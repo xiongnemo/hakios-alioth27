@@ -1,0 +1,159 @@
+# The Redmi K40 / POCO F3 (arch/arm64/boot/dts/alioth) on every push to the branch alioth, and by hand (Actions >
+# alioth > Run workflow):
+#   the kernel   kernel/build.sh, linked by theos' cctools as the team links phone kernels
+#                (BUILD/obj/mach.development.bcm2837: it knows the boards whose packages are here, alioth among them)
+#   the loader   arch/arm64/boot/build.sh, with the placeholder identity: there is no iPhone device tree here
+#   the image    tools/image.py build --board alioth --defconfig phone_first: alioth.payload (the loader, the kernel and
+#                the boot arguments, as the phone's UEFI starts them), manifest.json, README.md. No boot.img: the phone's
+#                UEFI build (firmware/alioth/uefi) carries its vendor's drivers and is never here. tools/image.py verify
+#                then holds the image to what publish takes: no identity, no system image, nothing of Apple's.
+#   the loader booted by a UEFI in QEMU (workbench/loader_boot_test.sh), and the kernel in QEMU (make qemu)
+# All of it is kept as the run's artifact alioth-dev. No IPSW, no iPhone identity and no firmware are ever part of this.
+name: alioth
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [alioth]
+    paths-ignore: ['**.md']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alioth-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - name: Where things go
+        run: |
+          {
+            echo "THEOS=$HOME/theos"
+            echo "DARWIN_SDK=$HOME/dl/iPhoneOS16.5.sdk"
+            echo "XNU_SRC=$HOME/xnu-12377-hakios"
+            echo "XNUDEPS=$HOME/xnu-12377-hakios-deps"
+            echo "XNU_CLANG_DIR=/usr/lib/llvm-20/bin"
+            echo "OUT=$RUNNER_TEMP/alioth-dev"
+          } >> "$GITHUB_ENV"
+          df -h / | tail -1
+      # the toolchains, fetched once: theos' Linux toolchain and iPhoneOS16.5.sdk (~/dl), what kernel/deps/stage1.sh
+      # fetches and builds, and the macOS 26.5 SDK's DriverKit headers kernel/build.sh takes
+      - name: Toolchains, from the cache
+        id: tc
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/dl
+            ~/xnu-12377-hakios-deps/stage1
+            ~/xnu-12377-hakios-deps/MacOSX26.5.sdk
+          key: alioth-tc-${{ runner.os }}-iostc210562a-${{ hashFiles('kernel/deps/stage1.sh', 'kernel/UPSTREAM') }}-v1
+      - name: Packages
+        # (as check.yml: the runner's package mirror has been seen to hang; three tries of four minutes each)
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 480 apt-get install -y -q build-essential git curl clang lld clang-20 lld-20 llvm-20 python3 \
+                   perl xz-utils flex bison m4 autoconf automake gawk zlib1g-dev libssl-dev qemu-system-arm qemu-efi-aarch64; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: theos' Linux toolchain (cctools' ld64) and iPhoneOS16.5.sdk
+        run: |
+          mkdir -p ~/dl "$THEOS/toolchain/linux/iphone" /tmp/tc
+          [ -s ~/dl/tc.tar.xz ] || curl -fsSL --retry 5 --retry-delay 15 --retry-all-errors -o ~/dl/tc.tar.xz \
+            https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz
+          tar -xJf ~/dl/tc.tar.xz -C /tmp/tc
+          c=$(find /tmp/tc -path '*/bin/clang' \( -type f -o -type l \) | head -1)
+          [ -n "$c" ] || { echo "no bin/clang in the toolchain archive"; find /tmp/tc -maxdepth 3; exit 1; }
+          cp -a "$(dirname "$(dirname "$c")")"/. "$THEOS/toolchain/linux/iphone/"
+          rm -rf /tmp/tc
+          [ -x "$THEOS/toolchain/linux/iphone/bin/ld" ] || { echo "no ld in the toolchain"; exit 1; }
+          { "$THEOS/toolchain/linux/iphone/bin/ld" -v 2>&1 || true; } | head -2
+          if [ ! -d "$DARWIN_SDK/usr/include" ]; then
+            git clone -q --filter=blob:none --sparse --depth 1 https://github.com/theos/sdks /tmp/sdks
+            git -C /tmp/sdks sparse-checkout set iPhoneOS16.5.sdk
+            mv /tmp/sdks/iPhoneOS16.5.sdk "$DARWIN_SDK"
+            rm -rf /tmp/sdks
+          fi
+          du -sh "$DARWIN_SDK"
+      - name: The kernel's dependencies (kernel/deps/stage1.sh)
+        run: kernel/deps/stage1.sh "$XNUDEPS/stage1"
+      - name: The kernel (theos' cctools)
+        id: kernel
+        env:
+          TOOLCHAIN: cctools
+        run: |
+          kernel/build.sh
+          file "$XNU_SRC/BUILD/obj/mach.development.bcm2837"
+      - name: Toolchains, whole
+        id: whole
+        if: always()
+        run: |
+          if [ -d ~/dl/iPhoneOS16.5.sdk/usr/include ] && [ -x "$XNUDEPS/stage1/host/bin/migcom" ] &&
+             [ -d "$XNUDEPS/MacOSX26.5.sdk/System/Library/Frameworks/Kernel.framework/Headers/DriverKit" ]; then
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Toolchains, into the cache
+        if: always() && steps.tc.outputs.cache-hit != 'true' && steps.whole.outputs.ok == '1'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/dl
+            ~/xnu-12377-hakios-deps/stage1
+            ~/xnu-12377-hakios-deps/MacOSX26.5.sdk
+          key: ${{ steps.tc.outputs.cache-primary-key }}
+      - name: The loader (the placeholder identity)
+        run: |
+          arch/arm64/boot/build.sh
+          grep -q -- '--placeholder' arch/arm64/boot/identity.h || { echo "the loader is not built with the placeholder identity"; exit 1; }
+      - name: The first-boot image of the K40 (phone_first)
+        run: |
+          tools/image.py build --board alioth --defconfig phone_first --kernel "$XNU_SRC/BUILD/obj/mach.development.bcm2837" \
+            --loader arch/arm64/boot/loader.efi --out "$OUT/image"
+          tools/image.py verify "$OUT/image"
+          tools/image.py show "$OUT/image/alioth.payload"
+      - name: The loader booted by a UEFI in QEMU (workbench/loader_boot_test.sh)
+        timeout-minutes: 15
+        run: |
+          workbench/loader_boot_test.sh arch/arm64/boot/loader.efi | tee "$RUNNER_TEMP/loader_boot_test.log"
+          grep -q '^loader_boot_test: ok' "$RUNNER_TEMP/loader_boot_test.log"
+      - name: The kernel booted in QEMU (make qemu)
+        timeout-minutes: 45
+        continue-on-error: true
+        run: make qemu KERNEL="$XNU_SRC/BUILD/obj/mach.development.bcm2837"
+      - name: The artifact
+        run: |
+          cp "$XNU_SRC/BUILD/obj/mach.development.bcm2837" arch/arm64/boot/loader.efi "$OUT/"
+          mkdir -p "$OUT/boards"
+          cp build/boards/*.h "$OUT/boards/"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+          ls -lR "$OUT"
+          df -h / | tail -1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: alioth-dev
+          path: ${{ env.OUT }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Logs
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: alioth-logs
+          path: |
+            ${{ env.XNUDEPS }}/*.log
+            ${{ env.XNUDEPS }}/stage1/*.log
+          if-no-files-found: ignore
+          retention-days: 7
