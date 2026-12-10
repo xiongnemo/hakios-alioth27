@@ -57,12 +57,14 @@ jobs:
             ~/xnu-12377-hakios-deps/MacOSX26.5.sdk
           key: alioth-tc-${{ runner.os }}-iostc210562a-${{ hashFiles('kernel/deps/stage1.sh', 'kernel/UPSTREAM') }}-v1
       - name: Packages
-        # (as check.yml: the runner's package mirror has been seen to hang; three tries of four minutes each)
+        # (Documentation/building.md's for Ubuntu, and uuid-dev: the kernel's host tools include <uuid/uuid.h>,
+        # kernel/deps/hostinc/hostcompat.h. As check.yml: the runner's package mirror has been seen to hang, three tries)
         run: |
           for attempt in 1 2 3; do
             if sudo timeout 240 apt-get update -q &&
                sudo timeout 480 apt-get install -y -q build-essential git curl clang lld clang-20 lld-20 llvm-20 python3 \
-                   perl xz-utils flex bison m4 autoconf automake gawk zlib1g-dev libssl-dev qemu-system-arm qemu-efi-aarch64; then
+                   perl xz-utils flex bison m4 autoconf automake gawk uuid-dev zlib1g-dev libssl-dev qemu-system-arm \
+                   qemu-efi-aarch64; then
               exit 0
             fi
             echo "attempt $attempt failed; waiting"
