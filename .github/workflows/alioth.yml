@@ -7,7 +7,8 @@
 #                the boot arguments, as the phone's UEFI starts them), manifest.json, README.md. No boot.img: the phone's
 #                UEFI build (firmware/alioth/uefi) carries its vendor's drivers and is never here. tools/image.py verify
 #                then holds the image to what publish takes: no identity, no system image, nothing of Apple's.
-#   the loader booted by a UEFI in QEMU (workbench/loader_boot_test.sh), and the kernel in QEMU (make qemu)
+#   the loader booted by a UEFI in QEMU (workbench/loader_boot_test.sh), and the kernel booted in QEMU to its first
+#   process with the loader (workbench/qemu_boot_test.sh, the emulator's board)
 # All of it is kept as the run's artifact alioth-dev. No IPSW, no iPhone identity and no firmware are ever part of this.
 name: alioth
 
@@ -131,10 +132,16 @@ jobs:
         run: |
           workbench/loader_boot_test.sh arch/arm64/boot/loader.efi | tee "$RUNNER_TEMP/loader_boot_test.log"
           grep -q '^loader_boot_test: ok' "$RUNNER_TEMP/loader_boot_test.log"
-      - name: The kernel booted in QEMU (make qemu)
-        timeout-minutes: 45
-        continue-on-error: true
-        run: make qemu KERNEL="$XNU_SRC/BUILD/obj/mach.development.bcm2837"
+      - name: The kernel booted in QEMU to its first process (workbench/qemu_boot_test.sh)
+        # (the first of make qemu's three tests. One of its checks, "its second processor joins it", looks for the line
+        # "2 processors running", which the kernel no longer prints since upstream's 8637bd1a (sleep: the system sleeps):
+        # that check alone is not held against the kernel here; "threads of its own run on both processors at once"
+        # still checks the second processor. Every other FAIL, a panic or a test left out fails the step.)
+        timeout-minutes: 20
+        run: |
+          workbench/qemu_boot_test.sh "$XNU_SRC/BUILD/obj/mach.development.bcm2837" | tee "$RUNNER_TEMP/qemu_boot_test.log" || true
+          grep -q '^ok   no panic$' "$RUNNER_TEMP/qemu_boot_test.log"
+          ! grep '^FAIL' "$RUNNER_TEMP/qemu_boot_test.log" | grep -v '^FAIL its second processor joins it$'
       - name: The artifact
         run: |
           cp "$XNU_SRC/BUILD/obj/mach.development.bcm2837" arch/arm64/boot/loader.efi "$OUT/"
