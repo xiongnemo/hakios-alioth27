@@ -22,7 +22,7 @@ void counted(arcturus_engine_cb* cb, void* context) {
 TEST(c_api_copy_and_callbacks) {
     arcturus_engine_device* d = arcturus_engine_open_fake();
     CHECK(d != nullptr);
-    CHECK_EQ(arcturus_engine_gpu_id(d), 0x06030500ull);
+    CHECK_EQ(arcturus_engine_gpu_id(d), ARCTURUS_ENGINE_CHIP == 635 ? 0x06030500ull : 0x06050002ull);
     arcturus_engine_buffer* a = arcturus_engine_buffer_new(d, 4096);
     arcturus_engine_buffer* b = arcturus_engine_buffer_new(d, 4096);
     CHECK_EQ(arcturus_engine_buffer_length(a), 4096ull);
@@ -61,7 +61,8 @@ TEST(c_api_copy_and_callbacks) {
     arcturus_engine_queue_free(q);
     arcturus_engine_close(d);
     CHECK(arcturus_engine_open() == nullptr);      // no kernel GPU on this machine
-    CHECK(arcturus_engine_chip_known(0x06030500));  // this phone's
+    CHECK(arcturus_engine_chip_known(ARCTURUS_ENGINE_CHIP == 635 ? 0x06030500 : 0x06050002));  // this phone's
+    CHECK(!arcturus_engine_chip_known(ARCTURUS_ENGINE_CHIP == 635 ? 0x06050002 : 0x06030500)); // the other chip's: not this build's tables
     CHECK(arcturus_engine_chip_known(0));           // a kernel that does not say
     CHECK(!arcturus_engine_chip_known(0x06060000)); // another Adreno: the tables here would hang it
     CHECK(strlen(arcturus_engine_error()) > 0);

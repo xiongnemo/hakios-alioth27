@@ -1525,6 +1525,9 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         width = std::min<uint64_t>(width, (sbr & 0xffff) + 1);
         rows = std::min<uint64_t>(rows, (sbr >> 16) + 1);
     }
+    // (what the draw reaches, for the depth and stencil buffers below as for the colour targets: in a tile no more than
+    // the screen scissor. On the A635 a bin, 32 wide, never passed a buffer's pitch of 64 texels; the A650's, 96 wide, does)
+    const uint64_t reachW = width, reachH = rows;
     // The sample count, one in all three blocks (tu6_emit_msaa): RAS and DEST alike, MSAA_DISABLE exactly when it is one,
     // at most four (the RB's own maximum here). A target's rows then hold that many samples a pixel.
     {
@@ -1889,7 +1892,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         if ((stencilInfo & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL) != 0) {
             const uint64_t spitch = uint64_t(reg(REG_A6XX_RB_STENCIL_INFO + 1) & 0xfff) << 6, sbase = reg64(REG_A6XX_RB_STENCIL_INFO + 3);
             const uint32_t br = reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR);
-            const uint64_t width = (br & 0x3fff) + 1, rows = ((br >> 16 & 0x3fff) + 1 + 31) / 32 * 32;
+            const uint64_t width = inTile_ ? reachW : (br & 0x3fff) + 1, rows = ((inTile_ ? reachH : (br >> 16 & 0x3fff) + 1) + 31) / 32 * 32;
             if (sbase % 4096 != 0 || spitch % 128 != 0 || spitch < width || at(sbase, rows * spitch) == nullptr) {
                 fault(text("the stencil buffer at %#llx with a pitch of %llu bytes, ", sbase, spitch) +
                       text("%llu rows: not 4096-aligned, not a multiple of 128, narrower than the window, or outside every buffer", rows));
@@ -1918,7 +1921,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
                                    << A6XX_RB_DEPTH_BUFFER_PITCH__SCALE;
             const uint64_t base = reg64(REG_A6XX_RB_DEPTH_BUFFER_BASE);
             const uint32_t br = reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR);
-            const uint64_t width = (br & 0x3fff) + 1, rows = ((br >> 16 & 0x3fff) + 1 + 15) / 16 * 16;
+            const uint64_t width = inTile_ ? reachW : (br & 0x3fff) + 1, rows = ((inTile_ ? reachH : (br >> 16 & 0x3fff) + 1) + 15) / 16 * 16;
             // (a multisample one holds the draw's sample count of 4-byte depths a texel: fdl6's cpp 4 * samples, its pitch a
             // multiple of 64 such texels)
             if (base % 4096 != 0 || pitch % (256 * d.samples) != 0 || pitch < width * 4 * d.samples || at(base, rows * pitch) == nullptr) {
