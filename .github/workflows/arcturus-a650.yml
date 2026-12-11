@@ -1,0 +1,184 @@
+# Arcturus Engine (graphics/arcturus) for the Redmi K40's Adreno 650, beside upstream's Adreno 7c+ Gen 3: the engine's
+# host tests, built for each chip (ARCTURUS_CHIP=650 and 635, include/arcturus-engine/a6xx.hpp "this chip"), on every
+# push to exp-arcturus-a650 and by hand (Actions > arcturus-a650 > Run workflow):
+#   host        make test: the whole test binary against the fake GPU, without Mesa (compileAir a refusal by name)
+#   mesa        tools/mk-mesa-host.sh: Mesa 25.0.7 for this machine with the AIR front end, kept in the cache
+#   mesa-tests  make test MESA=1: Mesa's compiler in the test binary; the fixtures made again for the build's chip
+#               (tools/kernels.mk, CHIP_ID), and their diff against the committed ones -- upstream's, made for the
+#               A635 -- kept, which says which shader words the A650's compiler writes otherwise; and
+#               tools/check-a6xx.py against the register headers that Mesa build generates
+# Every log, and the fixtures' diff, is kept as the run's artifacts. Nothing here runs on a phone, and nothing of
+# Apple's is fetched or made: Mesa from archive.mesa3d.org (its SHA-256 checked by mk-mesa-host.sh), the engine's own
+# kernels and fixtures.
+name: arcturus-a650
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [exp-arcturus-a650]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arcturus-a650-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: [635, 650]
+    steps:
+      - uses: actions/checkout@v5
+      - name: make test, ARCTURUS_CHIP=${{ matrix.chip }} (the fake GPU, no Mesa)
+        working-directory: graphics/arcturus
+        run: |
+          set -o pipefail
+          g++ --version | head -1
+          make test -j4 ARCTURUS_CHIP=${{ matrix.chip }} 2>&1 | tee "$RUNNER_TEMP/host-a${{ matrix.chip }}.log"
+      - name: Summary
+        if: always()
+        run: |
+          L="$RUNNER_TEMP/host-a${{ matrix.chip }}.log"
+          [ -f "$L" ] || exit 0
+          {
+            echo "### make test, ARCTURUS_CHIP=${{ matrix.chip }}"
+            echo '```'
+            grep -E '^(FAIL |[0-9]+ tests, )' "$L" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: host-a${{ matrix.chip }}
+          path: ${{ runner.temp }}/host-a${{ matrix.chip }}.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  mesa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Where things go
+        run: echo "XNUDEPS=$HOME/xnudeps" >> "$GITHUB_ENV"
+      - name: Mesa, from the cache
+        id: mesa
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/xnudeps/build/mesa-host
+          key: arcturus-mesa-host-${{ runner.os }}-${{ hashFiles('graphics/arcturus/tools/mk-mesa-host.sh', 'graphics/arcturus/tools/mesa/*.patch', 'graphics/arcturus/tools/kernels.mk') }}-v1
+      - name: Packages
+        # (what tools/mk-mesa-host.sh says it needs: meson, ninja, bison, flex, python3 with venv, libdrm. As the other
+        # workflows here: the runner's package mirror has been seen to hang, three tries)
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 480 apt-get install -y -q build-essential meson ninja-build bison flex python3-venv pkg-config \
+                   libdrm-dev zlib1g-dev; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: Mesa 25.0.7 for this machine (tools/mk-mesa-host.sh)
+        working-directory: graphics/arcturus
+        run: |
+          if ! nice tools/mk-mesa-host.sh; then
+            tail -60 "$XNUDEPS/build/mesa-host/meson-setup.log" 2> /dev/null || true
+            tail -80 "$XNUDEPS/build/mesa-host/ninja.log" 2> /dev/null || true
+            exit 1
+          fi
+          ls -la "$XNUDEPS/build/mesa-host/build/src/compiler/air/libair.a" "$XNUDEPS/build/mesa-host/build/src/gallium/drivers/freedreno/ir3_compiler"
+          du -sh "$XNUDEPS/build/mesa-host"
+      - name: Mesa, into the cache
+        if: steps.mesa.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/xnudeps/build/mesa-host
+          key: ${{ steps.mesa.outputs.cache-primary-key }}
+
+  mesa-tests:
+    needs: mesa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: [635, 650]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Where things go
+        run: |
+          echo "XNUDEPS=$HOME/xnudeps" >> "$GITHUB_ENV"
+          echo "OUT=$RUNNER_TEMP/mesa-a${{ matrix.chip }}" >> "$GITHUB_ENV"
+      - name: Mesa, from the cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/xnudeps/build/mesa-host
+          key: arcturus-mesa-host-${{ runner.os }}-${{ hashFiles('graphics/arcturus/tools/mk-mesa-host.sh', 'graphics/arcturus/tools/mesa/*.patch', 'graphics/arcturus/tools/kernels.mk') }}-v1
+          fail-on-cache-miss: true
+      - name: Packages
+        # (llvm-as for the kernels' .ll: tools/kernels.mk)
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 480 apt-get install -y -q build-essential meson ninja-build bison flex python3-venv pkg-config \
+                   libdrm-dev zlib1g-dev llvm-18; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: Mesa up to date (the front end's files are this checkout's)
+        working-directory: graphics/arcturus
+        run: nice tools/mk-mesa-host.sh || { tail -80 "$XNUDEPS/build/mesa-host/ninja.log"; exit 1; }
+      - name: make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}
+        working-directory: graphics/arcturus
+        run: |
+          set -o pipefail
+          mkdir -p "$OUT"
+          make test MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-18 2>&1 | tee "$OUT/test.log"
+      - name: The fixtures made again for the chip, against the committed ones (upstream's, the A635's)
+        if: always()
+        run: |
+          mkdir -p "$OUT"
+          git status --short -- graphics/arcturus/validation/fixtures > "$OUT/fixtures-status.txt"
+          git diff --stat=200 -- graphics/arcturus/validation/fixtures > "$OUT/fixtures-stat.txt"
+          git diff -- graphics/arcturus/validation/fixtures > "$OUT/fixtures.diff"
+          cp -r graphics/arcturus/out/host/kernels "$OUT/listings" 2> /dev/null || true
+          tail -3 "$OUT/fixtures-stat.txt"
+      - name: tools/check-a6xx.py against Mesa's generated register headers
+        if: always()
+        run: |
+          python3 -I graphics/arcturus/tools/check-a6xx.py "$XNUDEPS/build/mesa-host/build/src/freedreno/registers/adreno" \
+            > "$OUT/check-a6xx.log" 2>&1; echo "exit $?" >> "$OUT/check-a6xx.log"
+          tail -15 "$OUT/check-a6xx.log"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}"
+            echo '```'
+            grep -E '^(FAIL |[0-9]+ tests, )' "$OUT/test.log" 2> /dev/null || true
+            echo "fixtures changed: $(cat "$OUT/fixtures-status.txt" 2> /dev/null | wc -l)"
+            tail -1 "$OUT/check-a6xx.log" 2> /dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: mesa-a${{ matrix.chip }}
+          path: ${{ env.OUT }}
+          if-no-files-found: ignore
+          retention-days: 14
