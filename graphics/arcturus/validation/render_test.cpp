@@ -856,7 +856,8 @@ TEST(render_encodes_the_first_triangles_registers) {
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POINT_MINMAX), 0xffc00001u);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POINT_SIZE), 0x10u);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POLY_OFFSET_OFFSET_CLAMP), 0u);
-    CHECK_EQ(e.reg(REG_A6XX_RB_UNKNOWN_8A30), 0u);
+    // (only on a chip with has_legacy_pipeline_shading_rate: the A650 has not got it, and nothing writes them)
+    CHECK_EQ(e.reg(REG_A6XX_RB_UNKNOWN_8A30), a6xx::kHasLegacyPipelineShadingRate ? 0u : Encoded::kNone);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SC_CNTL), 2u);
     CHECK_EQ(e.reg(REG_A6XX_PC_PRIMITIVE_CNTL_0), 0u);
     // the viewport: offsets 32, x scale 32, y scale MINUS 32 (Metal's orientation: the probe's orientation line decides),
@@ -1005,7 +1006,7 @@ TEST(render_options_switch_each_group_and_each_alternative) {
         CHECK_EQ(e.find(CP_SET_DRAW_STATE), size_t(-1));
         CHECK_EQ(e.reg(REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR), Encoded::kNone);
         CHECK_EQ(e.writes(REG_A6XX_RB_ALPHA_CONTROL), 1u);   // blendZsa's alone
-        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), 0x10000000u);   // ccuCntl is its own group
+        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), ARCTURUS_ENGINE_CHIP == 635 ? 0x10000000u : 0x18000000u);   // ccuCntl is its own group
         CHECK(e.stream.size() < whole.stream.size());
     }
     {
@@ -1015,7 +1016,7 @@ TEST(render_options_switch_each_group_and_each_alternative) {
     }
     {
         Encoded e = with([](render::Options& o) { o.ccuConcurrentResolve = true; });
-        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), 0x10000004u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), ARCTURUS_ENGINE_CHIP == 635 ? 0x10000004u : 0x18000004u);
     }
     {
         Encoded e = with([](render::Options& o) { o.passBegin = false; });
@@ -1078,7 +1079,8 @@ TEST(render_options_switch_each_group_and_each_alternative) {
         CHECK_EQ(e.findLoad(CP_LOAD_STATE6_GEOM, ST6_SHADER, SB6_VS_SHADER), size_t(-1));
         CHECK(e.findLoad(CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER) != size_t(-1));
         Encoded f = with([](render::Options& o) { o.programFs = false; });
-        CHECK_EQ(f.reg(REG_A6XX_SP_FS_CTRL_REG0), Encoded::kNone);
+        // (a chip with the early preamble, the A650, has the batch start write it 0: fd6_emit.cc:1079-1081)
+        CHECK_EQ(f.reg(REG_A6XX_SP_FS_CTRL_REG0), a6xx::kHasEarlyPreamble ? 0u : Encoded::kNone);
         CHECK_EQ(f.findLoad(CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER), size_t(-1));
     }
     {
@@ -1295,7 +1297,9 @@ TEST(a_draw_of_tri_flat_holds_together_and_the_fake_does_not_rasterize_it) {
         CHECK_EQ(d.windowScissor[i], 0u);
         CHECK_EQ(d.screenScissor[i], 0u);
         CHECK_EQ(d.viewportScissor[i], 0u);
-        CHECK_EQ(d.windowScissor[2 + i], 63u);
+        // (the window of a tile is its whole bin: 64 wide on the A635, 96 on the A650, past the target's edge as
+        // turnip's are; what is drawn stops at the screen scissor)
+        CHECK_EQ(d.windowScissor[2 + i], ARCTURUS_ENGINE_CHIP == 635 || i == 1 ? 63u : 95u);
         CHECK_EQ(d.screenScissor[2 + i], 63u);
         CHECK_EQ(d.viewportScissor[2 + i], 63u);
     }
@@ -1899,7 +1903,8 @@ TEST(the_fake_refuses_a_draw_with_msaa_without_the_ccu_cntl_or_without_its_flush
         Twin w;
         size_t ccu = w.e.findReg(REG_A6XX_RB_CCU_CNTL);
         w.words[ccu - 2] = pm4::type7(pm4::kNop, 0);   // the WFI before it, gone
-        CHECK(has(w.fault(), "RB_CCU_CNTL (0x10000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"));
+        CHECK(has(w.fault(), ARCTURUS_ENGINE_CHIP == 635 ? "RB_CCU_CNTL (0x10000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"
+                                              : "RB_CCU_CNTL (0x18000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"));
     }
     {
         Twin w;
@@ -2218,7 +2223,7 @@ TEST(a_stage_that_wants_private_memory_gets_the_queues) {
     CHECK(scratch != nullptr);
     CHECK_EQ(pm.perFiber, 512u);
     CHECK_EQ(pm.perSp, 512u * 4096u);
-    CHECK_EQ(scratch->length(), 2ull * 512u * 4096u);
+    CHECK_EQ(scratch->length(), (ARCTURUS_ENGINE_CHIP == 635 ? 2ull : 3ull) * 512u * 4096u);   // (per SP, times its SPs: 2, the A650's 3)
     Bindings fsb;
     fsb.privateMemory = pm;
     Encoded e(r, p, pass, wholeDraw(3), render::Options{}, Bindings{}, fsb);
