@@ -753,11 +753,12 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
         fault("SP_CS_CTRL_REG0 and HLSQ_CS_CNTL_1 disagree about the thread size");
         return false;
     }
-    if (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1)) {
+    // (the copies are gen4's, has_lpac: a chip without them, the A650, reads the HLSQ's and SP_CS_CTRL_REG1 alone)
+    if (kHasLpac && (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1))) {
         fault("the HLSQ's and the SP's copies of the id registers (CS_CNTL_0, CS_CNTL_1) differ");
         return false;
     }
-    if (reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
+    if (kHasLpac && reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
         fault("SP_CS_CTRL_REG1 and HLSQ_CS_CTRL_REG1 differ about shared memory and the constant split");
         return false;
     }
@@ -1600,6 +1601,14 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         if (inTile_) {
             gmemSpans[t][0] = reg(regRbMrt(REG_A6XX_RB_MRT_BASE_GMEM, t));
             gmemSpans[t][1] = gmemSpans[t][0] + uint64_t(binW) * binH * bpp * d.samples;
+            // (and where it starts: both Mesa drivers start a bin on a whole number of num_ccu 4 KiB pages -- a6xx.hpp
+            // kGmemBaseAlign, 8 KiB on the A635, 12 KiB on the A650. Mesa's layout rule, held here; what the hardware does
+            // with a base between them is not measured -- the A650's three CCUs are the suspect of the stripes others saw)
+            if (gmemSpans[t][0] % kGmemBaseAlign != 0) {
+                fault("RB_MRT_BASE_GMEM[" + which + "] " + text("is %#llx: ", gmemSpans[t][0]) +
+                      text("not on a GMEM page of num_ccu x 4 KiB (%#llx)", uint64_t(kGmemBaseAlign)));
+                return false;
+            }
         } else if (reg(regRbMrt(REG_A6XX_RB_MRT_BASE_GMEM, t)) != 0) {
             fault("RB_MRT_BASE_GMEM[" + which + "] " + text("is %#llx: a sysmem draw has no GMEM base", reg(regRbMrt(REG_A6XX_RB_MRT_BASE_GMEM, t))));
             return false;
@@ -2091,6 +2100,11 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
                     zs[1][1] = stencilOn ? zs[1][0] + uint64_t(bw) * bh * d.samples : 0;
                     for (uint32_t k = 0; k < 2; k++) {
                         if (zs[k][1] == 0) continue;
+                        if (zs[k][0] % kGmemBaseAlign != 0) {   // (on a GMEM page, as a colour bin: above)
+                            fault(std::string(k == 0 ? "the depth's" : "the stencil's") + " bin in GMEM " +
+                                  text("at %#llx: not on a GMEM page of num_ccu x 4 KiB", zs[k][0]));
+                            return false;
+                        }
                         bool overlaps = zs[k][1] > at || (k == 1 && zs[0][1] != 0 && zs[0][0] < zs[1][1] && zs[1][0] < zs[0][1]);
                         for (uint32_t t = 0; t < d.mrtCount; t++) {
                             if (((unwrittenMask >> t) & 1) == 0 && gmemSpans[t][0] < zs[k][1] && zs[k][0] < gmemSpans[t][1]) overlaps = true;
