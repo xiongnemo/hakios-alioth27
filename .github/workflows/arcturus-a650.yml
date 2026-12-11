@@ -156,10 +156,16 @@ jobs:
         # runner's tools, in the 650 job it is the chip)
         if: always()
         working-directory: graphics/arcturus
+        # (-k: the stand-alone writer, ir3_compiler, refuses some of upstream's kernels for either chip -- clz_id's uclz,
+        # linked_fs's linked function, run 48706017262 --, which the committed fixtures were not made by; those are put
+        # back as committed and listed in fixtures-refused.txt)
         run: |
           mkdir -p "$OUT"
-          make -B MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 fixtures air-fixtures > "$OUT/fixtures-make.log" 2>&1 ||
-            { tail -40 "$OUT/fixtures-make.log"; exit 1; }
+          make -k -B MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 fixtures air-fixtures > "$OUT/fixtures-make.log" 2>&1 || true
+          grep -oE '^make: \*\*\* \[[^]]*: validation/fixtures/[^]]+\.hpp\]' "$OUT/fixtures-make.log" | sed -E 's/.*: (validation\/fixtures\/[^]]+)\]/\1/' |
+            sort -u > "$OUT/fixtures-refused.txt"
+          while read -r f; do git checkout -q -- "$f"; done < "$OUT/fixtures-refused.txt"
+          echo "refused by the writer: $(wc -l < "$OUT/fixtures-refused.txt")"; cat "$OUT/fixtures-refused.txt"
           git status --short -- validation/fixtures > "$OUT/fixtures-status.txt"
           git diff --stat=200 -- validation/fixtures > "$OUT/fixtures-stat.txt"
           git diff -- validation/fixtures > "$OUT/fixtures.diff"
@@ -173,12 +179,14 @@ jobs:
           make test MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 2>&1 | tee "$OUT/test-remade.log"
       - name: tools/check-a6xx.py against Mesa's generated register headers
         # (on a copy with each `A = x, B = y;` declaration on a line of its own: the script reads one constant a line,
-        # and upstream's a6xx.hpp has three such lines, which it stops at -- run 48704246280)
+        # and upstream's a6xx.hpp has three such lines, which it stops at -- run 48704246280; and without upstream's
+        # kGmemCcuColorOffset line, a division the script's evaluator does not do -- run 48706017262. Both are derived
+        # values, not register facts)
         if: always()
         run: |
           H="$RUNNER_TEMP/a6xx-split.hpp"
-          sed -E 's/^(inline constexpr [a-z0-9_]+ )(k[A-Za-z0-9]+) = ([^,;]+), (k[A-Za-z0-9]+) = ([^;]+);(.*)$/\1\2 = \3;\6\n\1\4 = \5;\6/' \
-            graphics/arcturus/include/arcturus-engine/a6xx.hpp > "$H"
+          sed -E -e 's/^(inline constexpr [a-z0-9_]+ )(k[A-Za-z0-9]+) = ([^,;]+), (k[A-Za-z0-9]+) = ([^;]+);(.*)$/\1\2 = \3;\6\n\1\4 = \5;\6/' \
+            -e '/^constexpr uint32_t kGmemCcuColorOffset = /d' graphics/arcturus/include/arcturus-engine/a6xx.hpp > "$H"
           python3 -I graphics/arcturus/tools/check-a6xx.py "$XNUDEPS/build/mesa-host/build/src/freedreno/registers/adreno" "$H" \
             > "$OUT/check-a6xx.log" 2>&1; echo "exit $?" >> "$OUT/check-a6xx.log"
           tail -15 "$OUT/check-a6xx.log"
