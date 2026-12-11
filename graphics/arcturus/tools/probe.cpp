@@ -6,10 +6,19 @@
 // the rule the probe computes from the shaders' text.
 // One line per check, "probe: ok ..." or "probe: FAIL ...", and a last line with the count; the exit status is the
 // number of failures. Run it from a job list (hakios: RC_JOBS, EXTRA=).
+//
+// For a first session on a chip (the Redmi K40's Adreno 650: ARCTURUS_CHIP=650), one run a step, least risky first:
+//   --upto N     end the run before the first stage past N: 4 = buffers, copies and fills alone; 5 = and compute;
+//                6 = and the compiler on the phone (MESA=1 builds); 7 = and textures; 9 = and the draws
+//   --no-gmem    every command buffer in sysmem (CommandQueue::setGmemDefault): the lines that judge tiles then FAIL
+//                by design; without it a pass that qualifies is drawn in GMEM, the first triangle among them
+//   --any-chip   run even when the kernel's chip id is not the one this build's tables are for (refused otherwise)
+// and --recover (the hang on purpose, last; with --upto, at the stop), --bisect, --bin-trace, --msaa-gmem, --notail.
 #include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -614,7 +623,8 @@ static void msaaGmemProbe(Gpu& gpu, CommandQueue& queue, bool srgb = false) {
 }
 
 int main(int argc, char** argv) {
-    bool recover = false, bisect = false, binTrace = false, msaaGmem = false;
+    bool recover = false, bisect = false, binTrace = false, msaaGmem = false, noGmem = false, anyChip = false;
+    int upto = 99;   // --upto N
     compute::Options chosen;   // what the dispatches of stage 5 are encoded with
     std::vector<std::pair<std::string, std::string>> metallibs;   // --metallib FILE FUNCTION: a kernel of the phone's own image
     for (int i = 1; i < argc; i++) {
@@ -622,6 +632,9 @@ int main(int argc, char** argv) {
         bisect = bisect || strcmp(argv[i], "--bisect") == 0;
         binTrace = binTrace || strcmp(argv[i], "--bin-trace") == 0;
         msaaGmem = msaaGmem || strcmp(argv[i], "--msaa-gmem") == 0;   // (that alone: msaaGmemProbe)
+        noGmem = noGmem || strcmp(argv[i], "--no-gmem") == 0;
+        anyChip = anyChip || strcmp(argv[i], "--any-chip") == 0;
+        if (strcmp(argv[i], "--upto") == 0 && i + 1 < argc) upto = int(std::strtol(argv[++i], nullptr, 10));
         // --notail: no end-of-dispatch events and waits of our own; the kernel's own CACHE_FLUSH_TS fence closes the
         // submission (28 October: with them every dispatch hung, without them end_only completed in 48 us)
         if (strcmp(argv[i], "--notail") == 0) chosen.tail = false;
@@ -645,6 +658,14 @@ int main(int argc, char** argv) {
     std::printf("probe: GPU %llu, chip id 0x%llx, %llu MHz, FAULTS %llu%s\n", (unsigned long long)id, (unsigned long long)chip,
                 (unsigned long long)(freq / 1000000), (unsigned long long)gpu.faults(),
                 recover ? "; the GPU will be hung on purpose at the end (--recover)" : "");
+    // the tables of this build are one chip's (a6xx.hpp): another chip's would be driven with the wrong CCUs, GMEM and
+    // magic values. 0 is a kernel that does not say. (The C API refuses the same way: arcturus_engine_chip_known.)
+    std::printf("probe: built for chip id 0x%x (ARCTURUS_ENGINE_CHIP %d)%s%s\n", unsigned(a6xx::kChipId), ARCTURUS_ENGINE_CHIP,
+                noGmem ? "; --no-gmem: every pass in sysmem" : "", upto < 99 ? ("; --upto " + std::to_string(upto)).c_str() : "");
+    if (uint32_t(chip) != 0 && uint32_t(chip) != a6xx::kChipId && !anyChip) {
+        std::printf("probe: the kernel's GPU is chip id 0x%x, not this build's: not run (--any-chip runs it anyway)\n", unsigned(uint32_t(chip)));
+        return 101;
+    }
     {
         // what this processor's writes and reads of a GPU buffer cost against its own memory: a draw writes some 3 KB
         // of descriptors into one, and an uncached mapping makes each store a bus transaction
@@ -667,6 +688,7 @@ int main(int argc, char** argv) {
         report(false, "a queue: " + why);
         return 1;
     }
+    if (noGmem) queue->setGmemDefault(false);
     if (msaaGmem) {
         msaaGmemProbe(gpu, *queue);
         msaaGmemProbe(gpu, *queue, true);
@@ -681,6 +703,65 @@ int main(int argc, char** argv) {
         report(false, "two buffers of a megabyte: " + why);
         return 1;
     }
+    // 12. (--recover; run at the end, or where --upto stops) the GPU is hung on purpose, and the kernel must bring it
+    // back. The hang is the measured one: 4 Mi words in one CP_MEMCPY stopped the command processor on 27 October (125 000 took 4.2 ms), and the run and
+    // the system with it. With boot-arg gpu_recover=1 the kernel resets the core when a wait of a second or more
+    // comes to nothing, FAULTS rises by one, and the next command buffer is the core's own again. This goes last,
+    // because without that boot-arg it is the end of the run; the line says which it was.
+    auto hangOnPurpose = [&]() {
+        auto big1 = newBuffer(gpu, 16 * mb, &why), big2 = newBuffer(gpu, 16 * mb, &why);
+        if (big1 && big2) {
+            memset(b->contents(), 0x33, 4096);
+            uint64_t before = gpu.faults();
+            pm4::Stream s;
+            s.memcpy(big2->gpuAddress(), big1->gpuAddress(), 4u << 20);
+            s.waitForIdle();
+            int e = 0;
+            auto commands = gpu.newBo(4096, kBoGpuReadOnly | kBoWriteCombined, &e);
+            memcpy(commands->cpu(), s.words().data(), 4 * s.words().size());
+            uint32_t fence = 0;
+            int64_t began = gpu.transport().nowNs();
+            int sub = gpu.submit(0, *commands, 0, uint32_t(s.words().size()), {BoUse{&big1->bo(), false}, BoUse{&big2->bo(), true}},
+                                 &fence);
+            int w = sub == 0 ? gpu.wait(0, fence, 2000000000) : -1;   // 2 s: over the kernel's one-second line
+            int64_t took = (gpu.transport().nowNs() - began) / 1000000;
+            uint64_t after = gpu.faults();
+            if (sub != 0) {
+                report(false, "hang on purpose: the submission was refused: " + std::string(strerror(sub)));
+            } else if (w == 0) {
+                report(false, "hang on purpose: 4 Mi words in one CP_MEMCPY COMPLETED in " + std::to_string(took) +
+                                  " ms; the 27 October hang did not reproduce, so nothing here tests the recovery");
+            } else {
+                report(after == before + 1, "hang on purpose: the wait ended with " + std::string(strerror(w)) + " after " +
+                                                std::to_string(took) + " ms, FAULTS " + std::to_string(before) + " -> " +
+                                                std::to_string(after) +
+                                                (after == before + 1 ? " (the kernel reset the GPU)"
+                                                 : after == before ? " (NO reset: gpu_recover=1 missing, or recovery failed)"
+                                                                   : " (MORE than one reset)"));
+            }
+            // and after it: a command buffer committed now must run, and its bytes must land
+            auto cb = queue->commandBuffer();
+            cb->fill(*b, 0, 4096, 0xc3);
+            cb->commit();
+            cb->waitUntilCompleted();
+            std::vector<uint8_t> back(4096);
+            memcpy(back.data(), b->contents(), 4096);
+            bool ok = cb->status() == CommandBuffer::kCompleted;
+            for (size_t i = 0; i < 4096; i++) ok = ok && back[i] == 0xc3;
+            report(ok, "after the hang: a fill of 4096 bytes " + std::string(ok ? "ran and landed" : "did NOT land") +
+                           (cb->error().empty() ? "" : " (" + cb->error() + ")") + ", FAULTS now " + std::to_string(gpu.faults()));
+        } else {
+            report(false, "two buffers of 16 MB for the hang: " + why);
+        }
+    };
+    // --upto N: the run ends before the first stage past N, after --recover's hang if that was asked
+    auto stopBefore = [&](int stage) {
+        if (stage <= upto) return false;
+        std::printf("probe: (--upto %d: stopped before stage %d)\n", upto, stage);
+        if (recover) hangOnPurpose();
+        std::printf("probe: %d failure%s\n", failures, failures == 1 ? "" : "s");
+        return true;
+    };
     std::vector<uint32_t> pattern(mb / 4);
     std::mt19937 rng(1);
     for (auto& w : pattern) w = rng();
@@ -768,6 +849,8 @@ int main(int argc, char** argv) {
             report(false, "two buffers of 16 MB: " + why);
         }
     }
+
+    if (stopBefore(5)) return failures;
 
     // 5. compute, in order of hazard: the first shader instructions this driver has ever had the GPU run. The fake GPU
     // checked that the dispatch holds together; only this says whether the GPU runs it, and what it writes.
@@ -1010,6 +1093,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    if (stopBefore(6)) return failures;
 
     // 6. the compiler on the phone: fill_id.ll's bitcode through the AIR front end and ir3 here, on the device, and the
     // result against what the host's compiler made of the same bitcode (tests/fixtures/fill_id_air.hpp): the same words,
@@ -1254,6 +1339,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    if (stopBefore(7)) return failures;
 
     // 7. textures and samplers: one new mechanism a line, each dispatch its own command buffer, so that a hang in a later
     // one (gpu_recover=1 resets the GPU and the wait says so) hides nothing of an earlier result. Every line is a
@@ -2010,6 +2097,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    if (stopBefore(9)) return failures;
 
     // 9. the first draw: one triangle, then the pair, then per-vertex colours, into a 64x64 RGBA8Unorm target in sysmem
     // mode. The fake GPU held every one of these streams together; only this says whether the GPU draws them, where, and
@@ -6611,6 +6700,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (stopBefore(10)) return failures;
+
     // 10. (--metallib FILE FUNCTION) a kernel of the image's own: read off the phone's filesystem, compiled here, and run
     // over the buffers, textures and samplers its metadata names, each buffer and texture prefilled with a canary. What
     // is known afterwards: whether the front end and ir3 took it, whether the GPU finished it, and which buffers and
@@ -6856,57 +6947,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 12. (--recover) the GPU is hung on purpose, and the kernel must bring it back. The hang is the measured one:
-    // 4 Mi words in one CP_MEMCPY stopped the command processor on 27 October (125 000 took 4.2 ms), and the run and
-    // the system with it. With boot-arg gpu_recover=1 the kernel resets the core when a wait of a second or more
-    // comes to nothing, FAULTS rises by one, and the next command buffer is the core's own again. This goes last,
-    // because without that boot-arg it is the end of the run; the line says which it was.
-    if (recover) {
-        auto big1 = newBuffer(gpu, 16 * mb, &why), big2 = newBuffer(gpu, 16 * mb, &why);
-        if (big1 && big2) {
-            memset(b->contents(), 0x33, 4096);
-            uint64_t before = gpu.faults();
-            pm4::Stream s;
-            s.memcpy(big2->gpuAddress(), big1->gpuAddress(), 4u << 20);
-            s.waitForIdle();
-            int e = 0;
-            auto commands = gpu.newBo(4096, kBoGpuReadOnly | kBoWriteCombined, &e);
-            memcpy(commands->cpu(), s.words().data(), 4 * s.words().size());
-            uint32_t fence = 0;
-            int64_t began = gpu.transport().nowNs();
-            int sub = gpu.submit(0, *commands, 0, uint32_t(s.words().size()), {BoUse{&big1->bo(), false}, BoUse{&big2->bo(), true}},
-                                 &fence);
-            int w = sub == 0 ? gpu.wait(0, fence, 2000000000) : -1;   // 2 s: over the kernel's one-second line
-            int64_t took = (gpu.transport().nowNs() - began) / 1000000;
-            uint64_t after = gpu.faults();
-            if (sub != 0) {
-                report(false, "hang on purpose: the submission was refused: " + std::string(strerror(sub)));
-            } else if (w == 0) {
-                report(false, "hang on purpose: 4 Mi words in one CP_MEMCPY COMPLETED in " + std::to_string(took) +
-                                  " ms; the 27 October hang did not reproduce, so nothing here tests the recovery");
-            } else {
-                report(after == before + 1, "hang on purpose: the wait ended with " + std::string(strerror(w)) + " after " +
-                                                std::to_string(took) + " ms, FAULTS " + std::to_string(before) + " -> " +
-                                                std::to_string(after) +
-                                                (after == before + 1 ? " (the kernel reset the GPU)"
-                                                 : after == before ? " (NO reset: gpu_recover=1 missing, or recovery failed)"
-                                                                   : " (MORE than one reset)"));
-            }
-            // and after it: a command buffer committed now must run, and its bytes must land
-            auto cb = queue->commandBuffer();
-            cb->fill(*b, 0, 4096, 0xc3);
-            cb->commit();
-            cb->waitUntilCompleted();
-            std::vector<uint8_t> back(4096);
-            memcpy(back.data(), b->contents(), 4096);
-            bool ok = cb->status() == CommandBuffer::kCompleted;
-            for (size_t i = 0; i < 4096; i++) ok = ok && back[i] == 0xc3;
-            report(ok, "after the hang: a fill of 4096 bytes " + std::string(ok ? "ran and landed" : "did NOT land") +
-                           (cb->error().empty() ? "" : " (" + cb->error() + ")") + ", FAULTS now " + std::to_string(gpu.faults()));
-        } else {
-            report(false, "two buffers of 16 MB for the hang: " + why);
-        }
-    }
+    if (recover) hangOnPurpose();   // 12. (--recover): defined after stage 1's buffers
 
     std::printf("probe: %d failure%s\n", failures, failures == 1 ? "" : "s");
     return failures;
