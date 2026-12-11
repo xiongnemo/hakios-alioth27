@@ -5965,14 +5965,16 @@ TEST(the_gmem_plan_fits_the_bins_in_gmem_and_covers_the_target) {
         CHECK(p.cols * p.binW >= w && (p.cols - 1) * p.binW < w && p.rows * p.binH >= h && (p.rows - 1) * p.binH < h);
         std::printf("       %ux%u %s: %u x %u tiles of %u x %u\n", w, h, t->info().name, p.cols, p.rows, p.binW, p.binH);
     }
-    // the screen at 4 bytes a pixel: two columns of 576 and twelve rows of 208, 24 tiles
+    // the screen at 4 bytes a pixel: two columns of 576 and twelve rows of 208, 24 tiles (the A635: 491,520 bytes below
+    // the colour cache, 491520 / (576 * 4) = 213 rows, 208 in 16s, 2436 in 12 rows of 203 -> 208). The A650: 1,130,496
+    // bytes, 1130496 / 2304 = 490 -> 480 rows, 2436 in 6 rows of 406 -> 416: six rows of 416, 12 tiles
     {
         auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
         RenderPass a;
         a.color0 = t.get();
         render::GmemPlan p;
         CHECK(render::gmemPlan(a, &p, nullptr));
-        CHECK(p.cols == 2 && p.rows == 12 && p.binW == 576 && p.binH == 208);
+        CHECK(p.cols == 2 && p.rows == (ARCTURUS_ENGINE_CHIP == 635 ? 12u : 6u) && p.binW == 576 && p.binH == (ARCTURUS_ENGINE_CHIP == 635 ? 208u : 416u));
     }
     // what stays in sysmem: a second colour attachment of another size, an integer target
     {
@@ -6148,7 +6150,10 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
         a.more[0].load = LoadAction::kLoad;
         render::GmemPlan p;
         CHECK(render::gmemPlan(a, &p, nullptr));
-        CHECK(p.binW == 576 && p.binH == 96 && p.base[0] == 0 && p.base[1] == 0x3c000 && p.room[0] == 0x3c000 && p.room[1] == 0x3c000);
+        // (two BGRA8 halves: the A635's 0x3c000 each, 245760 / 2304 = 106 -> 96 rows, 26 of 94 -> 96, 52 tiles; the A650's
+        // 1130496 / 2 = 0x8a000 each, 46 pages of 12 KiB, 565248 / 2304 = 245 -> 240 rows, 11 of 222 -> 224, 22 tiles)
+        const uint32_t half = ARCTURUS_ENGINE_CHIP == 635 ? 0x3c000u : 0x8a000u;
+        CHECK(p.binW == 576 && p.binH == (ARCTURUS_ENGINE_CHIP == 635 ? 96u : 224u) && p.base[0] == 0 && p.base[1] == half && p.room[0] == half && p.room[1] == half);
         auto cb = r.queue->commandBuffer();
         CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
         CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
@@ -6160,8 +6165,9 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
         if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
         CHECK_EQ(cb->counts().gmemPasses, 1u);
         const uint32_t per = both ? 2 : 1;
-        const uint32_t tiles = both ? p.tiles() : 24u;
-        CHECK_EQ(p.tiles(), 52u);
+        // (drawn into the first alone, its share is all of GMEM at the plan's 576: 24 tiles on the A635, 12 on the A650)
+        const uint32_t tiles = both ? p.tiles() : (ARCTURUS_ENGINE_CHIP == 635 ? 24u : 12u);
+        CHECK_EQ(p.tiles(), ARCTURUS_ENGINE_CHIP == 635 ? 52u : 22u);
         CHECK(s.tiles == tiles && s.tileLoads == per * tiles && s.tileStores == per * tiles);
         CHECK_EQ(coordsWrong(*t), 0u);
         CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
@@ -6191,12 +6197,15 @@ TEST(gmem_goes_to_the_attachments_the_tiles_touch) {
     CHECK(q.room[0] == p.base[2] && q.bpp[1] == 0 && q.room[2] == top - p.base[2]);
     // the bins of a plan given to attachment 0 alone: as tall as its room holds at the plan's width
     q = p;
-    q.binW = 832;
+    // (a width the chip's bins can have: 832 on the A635, 864 -- nine 96s -- on the A650)
+    q.binW = ARCTURUS_ENGINE_CHIP == 635 ? 832u : 864u;
     render::gmemShare(&q, 1);
     const uint32_t area[4] = {0, 0, 827, 1791};
     CHECK(render::gmemTiles(&q, area));
-    CHECK_EQ(q.rows, 13u);   // (144 rows of 832 pixels in 480 KiB; 56 bins when attachment 0 had its quarter)
-    CHECK(q.rows * q.binH >= 1792 && q.binH * 832 * 4 <= top);
+    // (144 rows of 832 pixels in 480 KiB; 56 bins when attachment 0 had its quarter. The A650: 1130496 / (864 * 4) = 327 ->
+    // 320 rows, 1792 in 6)
+    CHECK_EQ(q.rows, ARCTURUS_ENGINE_CHIP == 635 ? 13u : 6u);
+    CHECK(q.rows * q.binH >= 1792 && q.binH * q.binW * 4 <= top);
 }
 
 // GMEM shared among the attachments a pass's like touched (gmemPlan's LIKELY, CommandQueue::likelyTouched). The bases
@@ -6225,8 +6234,11 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
         render::gmemShare(&all, 3);
         render::gmemShare(&two, 3);
         CHECK(render::gmemTiles(&all, whole) && render::gmemTiles(&two, whole));
-        CHECK(all.tiles() == 56 && all.binH == 32);
-        CHECK(two.tiles() == 38 && two.binH == 48);
+        // (the A650, 828 wide in bins of 864: among all three the screen's room is 1130496 * 4 / 16 = 282624 = 23 pages,
+        // 282624 / (864 * 4) = 81 -> 80 rows, 1792 in 23 of 78 -> 80; among the two, 1130496 * 4 / 12 = 376832 -> 30 pages =
+        // 368640, / 3456 = 106 -> 96 rows (the second's 761856 / 6912 = 110 -> 96 too), 1792 in 19 of 95 -> 96)
+        CHECK(all.tiles() == (ARCTURUS_ENGINE_CHIP == 635 ? 56u : 23u) && all.binH == (ARCTURUS_ENGINE_CHIP == 635 ? 32u : 80u));
+        CHECK(two.tiles() == (ARCTURUS_ENGINE_CHIP == 635 ? 38u : 19u) && two.binH == (ARCTURUS_ENGINE_CHIP == 635 ? 48u : 96u));
         CHECK(two.room[0] >= two.binW * two.binH * 4 && two.room[1] >= two.binW * two.binH * 8 && two.base[0] + two.room[0] <= two.base[1]);
     }
     auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
@@ -6257,15 +6269,18 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
         tilesBefore = s.tiles;
         return std::make_pair(cb->counts(), tiles);
     };
-    // the first time, no like: shared among all three (102 bins of 48 rows); then among the two it drew into (78 of 64)
+    // the first time, no like: shared among all three (102 bins of 48 rows); then among the two it drew into (78 of 64).
+    // The A650, at 1125 x 2436 in bins of 576: all three, 282624 / 2304 = 122 -> 112 rows, 2436 in 22 of 111 -> 112, 44 bins;
+    // the two, 368640 / 2304 = 160 rows (761856 / 4608 = 165 -> 160), 2436 in 16 of 153 -> 160, 32 bins
+    const uint32_t allThree = ARCTURUS_ENGINE_CHIP == 635 ? 102u : 44u, theTwo = ARCTURUS_ENGINE_CHIP == 635 ? 78u : 32u;
     auto [c1, tiles1] = frame({&mrt, &mrt}, 0);
     auto [c2, tiles2] = frame({&mrt, &mrt}, 0);
     CHECK(c1.gmemPasses == 1 && c2.gmemPasses == 1 && c2.passes == 1);
-    CHECK_EQ(tiles1, 102u);
-    CHECK_EQ(tiles2, 78u);
+    CHECK_EQ(tiles1, allThree);
+    CHECK_EQ(tiles2, theTwo);
     // ...as before with metal_gmem_off 65536
     auto [c3, tiles3] = frame({&mrt, &mrt}, CommandBuffer::kGmemNoLikely);
-    CHECK_EQ(tiles3, 102u);
+    CHECK_EQ(tiles3, allThree);
     // a like that drew into the screen alone for a while (kLikelyTimes), then a draw into the second: the pass ends at it
     for (uint32_t i = 0; i < CommandQueue::kLikelyTimes; i++) frame({&flat, &flat}, 0);
     auto [c4, tiles4] = frame({&flat, &mrt, &mrt}, 0);
@@ -6274,7 +6289,7 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
     // ...and its like's next time has a bin for it: one pass
     auto [c5, tiles5] = frame({&flat, &mrt, &mrt}, 0);
     CHECK_EQ(c5.passes, 1u);
-    CHECK_EQ(tiles5, 78u);
+    CHECK_EQ(tiles5, theTwo);
     CHECK_EQ(coordsWrong(*t), 0u);
     CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
     CHECK_EQ(coordsWrong(*w, 0x40000000u), 0u);
@@ -6321,15 +6336,18 @@ TEST(an_attachment_written_for_nothing_has_no_bin) {
     auto [c2, tiles2] = frame(CommandBuffer::kGmemKeepDead);
     auto [c3, tiles3] = frame(0);
     auto [c4, tiles4] = frame(0);
-    CHECK_EQ(tiles1, 102u);
-    CHECK_EQ(tiles2, 78u);
+    // (the plans of gmem_is_shared_among_the_attachments_a_passs_like_touched: 102 and 78 bins on the A635, 44 and 32 on
+    // the A650)
+    const uint32_t allThree = ARCTURUS_ENGINE_CHIP == 635 ? 102u : 44u, theTwo = ARCTURUS_ENGINE_CHIP == 635 ? 78u : 32u;
+    CHECK_EQ(tiles1, allThree);
+    CHECK_EQ(tiles2, theTwo);
     CHECK(c3.gmemPasses == 1 && c3.passes == 1 && c4.passes == 1);
     CHECK(tiles3 < tiles2 && tiles3 * 2 < tiles2 + 8);
     CHECK_EQ(tiles4, tiles3);
     CHECK_EQ(coordsWrong(*t), 0u);
     // (kept as before: the second's bin again)
     auto [c5, tiles5] = frame(CommandBuffer::kGmemKeepDead);
-    CHECK_EQ(tiles5, 78u);
+    CHECK_EQ(tiles5, theTwo);
     (void)c1;
     (void)c2;
     (void)c5;
@@ -6692,7 +6710,10 @@ TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {
 // (CP_SET_BIN_DATA5) and draws USE_VISIBILITY; the target comes back as it was through the tiles' loads and stores
 TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     Rig r;
-    auto t = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    // (tall enough for three tiles at least, which the twin below needs: 300 rows are 2 x 2 bins of 160 on the A635; the
+    // A650's bins hold 480 rows, so 1000 rows, 2 x 3 bins of 336)
+    const uint32_t H = ARCTURUS_ENGINE_CHIP == 635 ? 300u : 1000u;
+    auto t = target(r, 1125, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
     fillCoords(*t);
     RenderPass a;
     a.color0 = t.get();
@@ -6701,7 +6722,7 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     render::Options o;
     o.gmemBinning = true;
     auto cb = r.queue->commandBuffer();
-    for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, o));
+    for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, H), Bindings{}, Bindings{}, o));
     cb->commit();
     cb->waitUntilCompleted();
     CHECK(cb->status() == CommandBuffer::kCompleted);
@@ -6718,7 +6739,7 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
         render::Options twin = o;
         twin.gmemBinningStage = 9;
         auto c2 = r.queue->commandBuffer();
-        for (int i = 0; i < 3; i++) CHECK(c2->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, twin));
+        for (int i = 0; i < 3; i++) CHECK(c2->draw(flatProgram(), a, wholeDraw(3, 1125, H), Bindings{}, Bindings{}, twin));
         c2->commit();
         c2->waitUntilCompleted();
         CHECK(r.fake->stats().faults > s.faults);
@@ -6847,7 +6868,9 @@ TEST(square_bins_draw_what_strips_draw) {
         CHECK(pq.cols * pq.binW >= 1125u && pq.rows * pq.binH >= 2436u);
     }
     {
-        // (Maps' main pass: 828 x 1792, 4x BGRA8 and a memoryless 4x Depth32Float_Stencil8: 112 strips of 832 x 16)
+        // (Maps' main pass: 828 x 1792, 4x BGRA8 and a memoryless 4x Depth32Float_Stencil8: 112 strips of 832 x 16. The
+        // A650: 16 + 16 + 4 bytes a pixel, the colour's room 1130496 * 16 / 36 -> 40 pages = 491520, / (864 * 16) = 35 -> 32
+        // rows, the depth's 503808 and the stencil's 135168 holding 32 too: 56 strips of 864 x 32)
         Rig r;
         TextureDesc cd;
         cd.type = TextureType::k2DMultisample;
@@ -6878,8 +6901,8 @@ TEST(square_bins_draw_what_strips_draw) {
         render::GmemPlan ps, pq;
         CHECK(render::gmemPlan(a, &ps, nullptr));
         CHECK(render::gmemPlan(a, &pq, nullptr, ~0u, true));
-        CHECK_EQ(ps.binH, 16u);
-        CHECK(pq.cols > 1u && pq.binH > 16u);
+        CHECK_EQ(ps.binH, ARCTURUS_ENGINE_CHIP == 635 ? 16u : 32u);
+        CHECK(pq.cols > 1u && pq.binH > ps.binH);
         CHECK(pq.tiles() <= ps.tiles() * 5 / 4);
         std::printf("       Maps' pass: strips %ux%u x %u, square %ux%u x %u\n", ps.binW, ps.binH, ps.tiles(), pq.binW, pq.binH, pq.tiles());
     }
