@@ -164,7 +164,10 @@ jobs:
           make -k -B MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 fixtures air-fixtures > "$OUT/fixtures-make.log" 2>&1 || true
           grep -oE '^make: \*\*\* \[[^]]*: validation/fixtures/[^]]+\.hpp\]' "$OUT/fixtures-make.log" | sed -E 's/.*: (validation\/fixtures\/[^]]+)\]/\1/' |
             sort -u > "$OUT/fixtures-refused.txt"
-          while read -r f; do git checkout -q -- "$f"; done < "$OUT/fixtures-refused.txt"
+          # (a committed one back as it was; one upstream never committed -- clz_id_air.hpp -- removed, a half-written file)
+          while read -r f; do
+            if git ls-files --error-unmatch -- "$f" > /dev/null 2>&1; then git checkout -q -- "$f"; else rm -f -- "$f"; fi
+          done < "$OUT/fixtures-refused.txt"
           echo "refused by the writer: $(wc -l < "$OUT/fixtures-refused.txt")"; cat "$OUT/fixtures-refused.txt"
           git status --short -- validation/fixtures > "$OUT/fixtures-status.txt"
           git diff --stat=200 -- validation/fixtures > "$OUT/fixtures-stat.txt"
