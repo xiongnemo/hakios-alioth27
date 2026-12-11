@@ -231,6 +231,10 @@ jobs:
             echo "SDK=$HOME/theos/sdks/iPhoneOS16.5.sdk"
             echo "TC=$HOME/theos/toolchain/linux/iphone/bin"
             echo "OUT=$RUNNER_TEMP/arcturus-probe-a650"
+            # (the runner's clang 20 for arm64-apple-ios16.0, linked by theos' ld64: what upstream's xnu-clang wrapper is,
+            # system clang plus cctools' ld64. theos' own clang is too old for a6xx.hpp: __builtin_signbit is not
+            # constexpr there, run 48776258808)
+            echo "IOSCXX=clang++-20 -target arm64-apple-ios16.0 -isysroot $HOME/theos/sdks/iPhoneOS16.5.sdk --ld-path=$HOME/theos/toolchain/linux/iphone/bin/ld"
           } >> "$GITHUB_ENV"
       - name: Mesa, from the cache (the host build, to make the A650's fixtures)
         uses: actions/cache/restore@v5
@@ -253,7 +257,7 @@ jobs:
           for attempt in 1 2 3; do
             if sudo timeout 240 apt-get update -q &&
                sudo timeout 480 apt-get install -y -q build-essential meson ninja-build bison flex python3-venv pkg-config \
-                   libdrm-dev zlib1g-dev llvm-20 libplist-dev libssl-dev; then
+                   libdrm-dev zlib1g-dev clang-20 llvm-20 libplist-dev libssl-dev; then
               exit 0
             fi
             echo "attempt $attempt failed; waiting"
@@ -285,7 +289,8 @@ jobs:
             rm -rf /tmp/sdks
           fi
           ln -sfn ~/dl/iPhoneOS16.5.sdk "$SDK"
-          "$TC/clang++" --version | head -2
+          clang++-20 --version | head -1; "$TC/ld" -v 2>&1 | head -2 || true
+          ls -d "$SDK/usr/include/c++/v1" 2> /dev/null || echo "no libc++ headers in the SDK"
           ls "$SDK/System/Library/Frameworks/IOKit.framework" | head; ls "$SDK/System/Library/Frameworks/IOKit.framework/Headers" 2> /dev/null | head -3
       - name: theos' toolchain and the SDK, into the cache
         if: steps.tc.outputs.cache-hit != 'true'
@@ -315,7 +320,7 @@ jobs:
         run: |
           set -o pipefail
           make ios -j4 ARCTURUS_CHIP=650 IOS_ARCH=arm64 SDK="$SDK" \
-            IOS_CXX="$TC/clang++ -target arm64-apple-ios16.0 -isysroot $SDK" IOS_AR="llvm-ar-20 --format=darwin rcs" \
+            IOS_CXX="$IOSCXX" IOS_AR="llvm-ar-20 --format=darwin rcs" \
             IOS_CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Wno-error -DARCTURUS_ENGINE_CHIP=650" 2>&1 | tee "$OUT/make-ios.log"
           echo "warnings: $(grep -c 'warning:' "$OUT/make-ios.log" || true)"
       - name: make out/ios/arcturus-engine-tests (render_test on the phone, for a draw's cost; not needed by the probe)
@@ -323,7 +328,7 @@ jobs:
         working-directory: graphics/arcturus
         run: |
           make out/ios/arcturus-engine-tests ARCTURUS_CHIP=650 IOS_ARCH=arm64 SDK="$SDK" \
-            IOS_CXX="$TC/clang++ -target arm64-apple-ios16.0 -isysroot $SDK" IOS_AR="llvm-ar-20 --format=darwin rcs" \
+            IOS_CXX="$IOSCXX" IOS_AR="llvm-ar-20 --format=darwin rcs" \
             IOS_CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Wno-error -DARCTURUS_ENGINE_CHIP=650" > "$OUT/make-ios-tests.log" 2>&1 ||
             { tail -30 "$OUT/make-ios-tests.log"; exit 1; }
       - name: Signed, and what it is
