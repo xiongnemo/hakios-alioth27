@@ -61,7 +61,9 @@
 // through an IBO. A load or a copy out of an image nothing wrote reads zeros.
 //
 // What it answers is what hakios's kernel driver answers (bsd/dev/hakios.adreno.c, hakios_gpu_parameter): GPU_ID 0,
-// the chip id 0x06030500 with a speed bin above it, 512 KiB of GMEM, 550 MHz. And it fails as that kernel fails. A
+// the chip id 0x06030500 with a speed bin above it, 512 KiB of GMEM, 550 MHz (a build for the A650, ARCTURUS_ENGINE_CHIP
+// 650: the chip id 0x06050002 and 1,179,648 bytes of GMEM, as hakios's 16.5 kernel answers for the Redmi K40; the speed
+// bin and the clock left as they are, the engine reading neither). And it fails as that kernel fails. A
 // submission the GPU never finishes is a hang there, found by the wait's timeout alone (the GPU raises no fault for
 // it, and none of the measured hangs set a fault register); then either the kernel resets the GPU and gives up what it
 // had (boot-arg gpu_recover=1: the fence word is set to the last submission's number, so every wait ends, and FAULTS
@@ -218,10 +220,11 @@ public:
     std::vector<DrawSeen> drawsSeen();
 
     // what the kernel says about this GPU, for the fake to say the same and for a test to check it does
-    static constexpr uint64_t kChipId = 0x06030500;      // dt qcom,chipid: an A635-family part, "Adreno 7c+ Gen 3" to Mesa
+    static constexpr uint64_t kChipId = a6xx::kChipId;   // dt qcom,chipid: 0x06030500, an A635-family part, "Adreno 7c+ Gen 3"
+                                                         // to Mesa; or the A650's 0x06050002 (a6xx.hpp, by the build's chip)
     static constexpr uint64_t kSpeedBin = 0x75;          // the phone's fuse value above the chip id, as the probe read it
                                                          // (0x7506030500 on 28 October); Mesa's named row for this part
-    static constexpr uint64_t kGmemBytes = 512 * 1024;
+    static constexpr uint64_t kGmemBytes = a6xx::kGmemBytes;   // 512 KiB, or the A650's 1,179,648
     static constexpr uint64_t kMaxFrequencyHz = 550000000;
 
 private:
