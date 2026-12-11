@@ -9,6 +9,8 @@
 #                then holds the image to what publish takes: no identity, no system image, nothing of Apple's.
 #   the loader booted by a UEFI in QEMU (workbench/loader_boot_test.sh), and the kernel booted in QEMU to its first
 #   process with the loader (workbench/qemu_boot_test.sh, the emulator's board)
+#   first of all, the host tests of what this branch changes over common (the pin controller in blocks, the touch
+#   driver on it, the trap emulator and its counters), as workbench/run.sh builds them
 # All of it is kept as the run's artifact alioth-dev. No IPSW, no iPhone identity and no firmware are ever part of this.
 name: alioth
 
@@ -72,6 +74,39 @@ jobs:
             sleep $((attempt * 30))
           done
           exit 1
+      - name: Host tests of what this branch changes
+        # (the files themselves compiled into workbench's tests as workbench/run.sh builds them, under the sanitizers:
+        # run.sh as a whole is not held against this branch, as upstream's own check does not pass on common either --
+        # boards_test refuses the packages common force-added. With the checks of the documents those changes touch.)
+        run: |
+          W=$(mktemp -d)
+          tools/kernel-view.sh "$W/kernel" > /dev/null
+          mkdir -p "$W/identity"
+          python3 arch/arm64/boot/mkidentity.py --placeholder > "$W/identity/identity.h"
+          tools/gen_headers.py --devices workbench/devices --out "$W/boards" hakios > /dev/null
+          (source kernel/lib.sh && focaltech_stub > "$W/boards/focaltech_fw.h")
+          flags=(-std=gnu11 -Wall -Wextra -Wno-unknown-pragmas -Wno-unused-parameter -O1 -pthread
+            -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+            -Iworkbench -Iworkbench/fakekernel -I"$W/kernel/bsd/dev" -I"$W/kernel/bsd" -I"$W/boards" -I"$W/identity"
+            -Iarch/arm64/boot workbench/fakekernel/fakekernel.c)
+          export ASAN_OPTIONS=detect_leaks=0
+          failed=0
+          for test in tlmm_test i2c_gpio_test touch_fts_wiring_test touch_fts_read_test touch_fts_reports_test \
+              touch_fts_thread_test camera_wiring_test a64emu_test a64emu_stats_test user_exception_trace_test; do
+            if ! cc "${flags[@]}" "workbench/$test.c" -o "$W/$test"; then
+              echo "FAIL $test does not compile"; failed=1; continue
+            fi
+            list=$("$W/$test")
+            [ -n "$list" ] || { echo "FAIL $test lists no scenario"; failed=1; }
+            for scenario in $list; do
+              timeout 120 "$W/$test" "$scenario" || failed=1
+            done
+          done
+          python3 workbench/maintainers_test.py 2>&1 | tail -3 || failed=1
+          python3 workbench/bootargs_test.py 2>&1 | tail -3 || failed=1
+          tools/bootargs.py --check || failed=1
+          tools/boards.py check || failed=1
+          exit $failed
       - name: theos' Linux toolchain (cctools' ld64) and iPhoneOS16.5.sdk
         run: |
           mkdir -p ~/dl "$THEOS/toolchain/linux/iphone" /tmp/tc
