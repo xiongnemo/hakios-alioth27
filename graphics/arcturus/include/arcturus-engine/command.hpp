@@ -563,6 +563,9 @@ public:
     ~CommandQueue();
 
     std::shared_ptr<CommandBuffer> commandBuffer();
+    // CommandBuffer::setGmem for every command buffer made from now on (on by default, as each buffer's own is): the
+    // probe's --no-gmem, so that a session on a new chip draws in sysmem alone until it asks for tiles
+    void setGmemDefault(bool on) { gmemDefault_.store(on, std::memory_order_relaxed); }
     // the number of command buffers held in quarantine: ones whose wait timed out with the GPU neither finishing nor
     // reset, their memory never reused (for tests and diagnostics)
     size_t quarantinedCount();
@@ -659,6 +662,7 @@ private:
     std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under lock_) programBuffer's
     uint64_t residentBytes_ = 0;
     std::atomic<bool> vscOverflowed_{false};
+    std::atomic<bool> gmemDefault_{true};   // (setGmemDefault)
     std::vector<std::shared_ptr<Buffer>> private_[2];   // (under lock_) privateMemory's, by layout, the last the current one
     uint32_t privatePerFiber_[2] = {0, 0};
     uint32_t id_;
