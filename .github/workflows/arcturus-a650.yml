@@ -7,9 +7,12 @@
 #               (tools/kernels.mk, CHIP_ID), and their diff against the committed ones -- upstream's, made for the
 #               A635 -- kept, which says which shader words the A650's compiler writes otherwise; and
 #               tools/check-a6xx.py against the register headers that Mesa build generates
-# Every log, and the fixtures' diff, is kept as the run's artifacts. Nothing here runs on a phone, and nothing of
-# Apple's is fetched or made: Mesa from archive.mesa3d.org (its SHA-256 checked by mk-mesa-host.sh), the engine's own
-# kernels and fixtures.
+#   ios-probe   the on-device probe (tools/probe.cpp, `make ios`) for iOS 16.5 arm64, ARCTURUS_CHIP=650, with the
+#               fixtures made again for the A650 first, ldid-signed ad hoc (16.5's HakiosGPU asks for no entitlement):
+#               the artifact arcturus-probe-a650 for the owner-present probe sessions
+# Every log, and the fixtures' diff, is kept as the run's artifacts. Nothing here runs on a phone. Mesa comes from
+# archive.mesa3d.org (its SHA-256 checked by mk-mesa-host.sh); theos' Linux toolchain and its iPhoneOS16.5.sdk are
+# fetched for the iOS build alone, as alioth.yml fetches them, and no file of the SDK goes into an artifact.
 name: arcturus-a650
 
 on:
@@ -213,3 +216,153 @@ jobs:
           path: ${{ env.OUT }}
           if-no-files-found: ignore
           retention-days: 14
+
+  ios-probe:
+    needs: mesa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Where things go
+        run: |
+          {
+            echo "XNUDEPS=$HOME/xnudeps"
+            echo "THEOS=$HOME/theos"
+            echo "SDK=$HOME/theos/sdks/iPhoneOS16.5.sdk"
+            echo "TC=$HOME/theos/toolchain/linux/iphone/bin"
+            echo "OUT=$RUNNER_TEMP/arcturus-probe-a650"
+          } >> "$GITHUB_ENV"
+      - name: Mesa, from the cache (the host build, to make the A650's fixtures)
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/xnudeps/build/mesa-host
+          key: arcturus-mesa-host-${{ runner.os }}-${{ hashFiles('graphics/arcturus/tools/mk-mesa-host.sh', 'graphics/arcturus/tools/mesa/*.patch', 'graphics/arcturus/tools/kernels.mk') }}-v1
+          fail-on-cache-miss: true
+      - name: theos' toolchain and the iOS 16.5 SDK, from the cache
+        id: tc
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/dl/tc.tar.xz
+            ~/dl/iPhoneOS16.5.sdk
+          key: arcturus-ios-tc-iostc210562a-sdk165-v1
+      - name: Packages
+        # (meson ... libdrm: mk-mesa-host.sh's; llvm-20: llvm-as and llvm-ar for the Darwin archive; libplist and libssl:
+        # ldid's, as hakios-alioth's dev.yml builds it)
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 480 apt-get install -y -q build-essential meson ninja-build bison flex python3-venv pkg-config \
+                   libdrm-dev zlib1g-dev llvm-20 libplist-dev libssl-dev; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: ldid (ProcursusTeam's, pinned as hakios-alioth's dev.yml pins it)
+        run: |
+          git init -q /tmp/ldid
+          git -C /tmp/ldid fetch -q --depth 1 https://github.com/ProcursusTeam/ldid.git af86971ae72ec3ed3d0a699107c4e882324c941b
+          git -C /tmp/ldid checkout -q FETCH_HEAD
+          make -C /tmp/ldid -j4 > /dev/null
+          sudo install -m 755 /tmp/ldid/ldid /usr/local/bin/ldid
+          command -v ldid
+      - name: theos' Linux toolchain (L1ghtmann iOSToolchain test-210562a) and iPhoneOS16.5.sdk (theos/sdks)
+        run: |
+          mkdir -p ~/dl "$THEOS/toolchain/linux/iphone" "$THEOS/sdks" /tmp/tc
+          [ -s ~/dl/tc.tar.xz ] || curl -fsSL --retry 5 --retry-delay 15 --retry-all-errors -o ~/dl/tc.tar.xz \
+            https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz
+          tar -xJf ~/dl/tc.tar.xz -C /tmp/tc
+          c=$(find /tmp/tc -path '*/bin/clang' \( -type f -o -type l \) | head -1)
+          [ -n "$c" ] || { echo "no bin/clang in the toolchain archive"; find /tmp/tc -maxdepth 3; exit 1; }
+          cp -a "$(dirname "$(dirname "$c")")"/. "$THEOS/toolchain/linux/iphone/"
+          rm -rf /tmp/tc
+          if [ ! -d ~/dl/iPhoneOS16.5.sdk/usr/include ]; then
+            git clone -q --filter=blob:none --sparse --depth 1 https://github.com/theos/sdks /tmp/sdks
+            git -C /tmp/sdks sparse-checkout set iPhoneOS16.5.sdk
+            mv /tmp/sdks/iPhoneOS16.5.sdk ~/dl/iPhoneOS16.5.sdk
+            rm -rf /tmp/sdks
+          fi
+          ln -sfn ~/dl/iPhoneOS16.5.sdk "$SDK"
+          "$TC/clang++" --version | head -2
+          ls "$SDK/System/Library/Frameworks/IOKit.framework" | head; ls "$SDK/System/Library/Frameworks/IOKit.framework/Headers" 2> /dev/null | head -3
+      - name: theos' toolchain and the SDK, into the cache
+        if: steps.tc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/dl/tc.tar.xz
+            ~/dl/iPhoneOS16.5.sdk
+          key: ${{ steps.tc.outputs.cache-primary-key }}
+      - name: Mesa up to date, then the fixtures made for the A650 (as mesa-tests does)
+        working-directory: graphics/arcturus
+        run: |
+          mkdir -p "$OUT"
+          nice tools/mk-mesa-host.sh || { tail -80 "$XNUDEPS/build/mesa-host/ninja.log"; exit 1; }
+          make -k -B MESA=1 -j4 ARCTURUS_CHIP=650 LLVM_AS=llvm-as-20 fixtures air-fixtures > "$OUT/fixtures-make.log" 2>&1 || true
+          grep -oE '^make: \*\*\* \[[^]]*: validation/fixtures/[^]]+\.hpp\]' "$OUT/fixtures-make.log" | sed -E 's/.*: (validation\/fixtures\/[^]]+)\]/\1/' |
+            sort -u > "$OUT/fixtures-refused.txt"
+          while read -r f; do
+            if git ls-files --error-unmatch -- "$f" > /dev/null 2>&1; then git checkout -q -- "$f"; else rm -f -- "$f"; fi
+          done < "$OUT/fixtures-refused.txt"
+          git diff --stat=200 -- validation/fixtures | tail -1
+          git diff -- validation/fixtures > "$OUT/fixtures-a650.diff"
+      - name: make ios ARCTURUS_CHIP=650 (libarcturus-engine.a and arcturus-engine-probe, arm64, iOS 16.0+)
+        # (theos' clang straight, for arm64-apple-ios, where upstream's darwin/userland/arcturus.sh has kernel/build.sh's
+        # xnu-clang wrapper; warnings shown, not fatal: the warning set of this clang is not upstream's)
+        working-directory: graphics/arcturus
+        run: |
+          set -o pipefail
+          make ios -j4 ARCTURUS_CHIP=650 IOS_ARCH=arm64 SDK="$SDK" \
+            IOS_CXX="$TC/clang++ -target arm64-apple-ios16.0 -isysroot $SDK" IOS_AR="llvm-ar-20 --format=darwin rcs" \
+            IOS_CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Wno-error -DARCTURUS_ENGINE_CHIP=650" 2>&1 | tee "$OUT/make-ios.log"
+          echo "warnings: $(grep -c 'warning:' "$OUT/make-ios.log" || true)"
+      - name: make out/ios/arcturus-engine-tests (render_test on the phone, for a draw's cost; not needed by the probe)
+        continue-on-error: true
+        working-directory: graphics/arcturus
+        run: |
+          make out/ios/arcturus-engine-tests ARCTURUS_CHIP=650 IOS_ARCH=arm64 SDK="$SDK" \
+            IOS_CXX="$TC/clang++ -target arm64-apple-ios16.0 -isysroot $SDK" IOS_AR="llvm-ar-20 --format=darwin rcs" \
+            IOS_CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Wno-error -DARCTURUS_ENGINE_CHIP=650" > "$OUT/make-ios-tests.log" 2>&1 ||
+            { tail -30 "$OUT/make-ios-tests.log"; exit 1; }
+      - name: Signed, and what it is
+        # (ad hoc, no entitlements: hakios-alioth's 16.5 kernel opens HakiosGPU to any process -- HakiosGPUUserClient's
+        # initWithTask checks nothing, only kHakiosShow wants root and only under gpu_fixes 0x100 -- and its AMFI stand-in
+        # takes an ad hoc signature as a platform binary's; its own metal_test and ca_metal_probe carry no entitlements)
+        working-directory: graphics/arcturus
+        run: |
+          cp out/ios/arcturus-engine-probe out/ios/libarcturus-engine.a "$OUT/"
+          [ -f out/ios/arcturus-engine-tests ] && cp out/ios/arcturus-engine-tests "$OUT/"
+          for f in "$OUT/arcturus-engine-probe" "$OUT/arcturus-engine-tests"; do
+            [ -f "$f" ] || continue
+            ldid -S "$f"
+            echo "== $(basename "$f")"; file "$f"
+            echo "-- entitlements"; ldid -e "$f"
+            echo "-- libraries"; "$TC/otool" -L "$f" 2> /dev/null || llvm-objdump-20 --macho --dylibs-used "$f"
+          done | tee "$OUT/what-it-is.txt"
+          git rev-parse HEAD > "$OUT/commit.txt"
+          cat > "$OUT/README.txt" <<'EOF'
+          arcturus-engine-probe: Arcturus Engine's on-device probe for the Redmi K40 (Adreno 650, ARCTURUS_ENGINE_CHIP 650),
+          iOS 16.5, arm64, signed ad hoc. Statically linked against libarcturus-engine.a: no dylib to install. The shader
+          words compiled in are the A650's own (made again from tools/kernels by Mesa's ir3 for chip 0x06050002:
+          fixtures-a650.diff). No compiler on the phone (not MESA=1): stage 6 and the checks that compile on the phone say
+          "(no compiler in this build ...)". It refuses to run on a GPU whose chip id is not 0x06050002 (--any-chip).
+          One run a step, least risky first:
+            arcturus-engine-probe --upto 4 --no-gmem              buffers, copies, fills, 40 command buffers, copy speed
+            arcturus-engine-probe --upto 4 --no-gmem --recover    ... and a hang on purpose: the kernel must reset the GPU
+            arcturus-engine-probe --upto 5 --no-gmem              ... and compute
+            arcturus-engine-probe --upto 7 --no-gmem              ... and textures and samplers
+            arcturus-engine-probe --upto 9 --no-gmem              ... and the draws, every pass in sysmem
+            arcturus-engine-probe --upto 9                        ... and GMEM (tiles) where a pass qualifies
+            arcturus-engine-probe --msaa-gmem                     a 4x pass in tiles against sysmem
+          Each line is "probe: ok ..." or "probe: FAIL ..."; the last says how many failed (the exit status).
+          EOF
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+          ls -l "$OUT"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: arcturus-probe-a650
+          path: ${{ env.OUT }}
+          if-no-files-found: error
+          retention-days: 30
