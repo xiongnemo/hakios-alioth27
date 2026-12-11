@@ -128,12 +128,13 @@ jobs:
           key: arcturus-mesa-host-${{ runner.os }}-${{ hashFiles('graphics/arcturus/tools/mk-mesa-host.sh', 'graphics/arcturus/tools/mesa/*.patch', 'graphics/arcturus/tools/kernels.mk') }}-v1
           fail-on-cache-miss: true
       - name: Packages
-        # (llvm-as for the kernels' .ll: tools/kernels.mk)
+        # (llvm-as for the kernels' .ll, tools/kernels.mk: LLVM 20, the release Documentation/building.md names. The
+        # front end's reader refused two of llvm-as-18's modules: "unsupported module record 20", run 48704246280)
         run: |
           for attempt in 1 2 3; do
             if sudo timeout 240 apt-get update -q &&
                sudo timeout 480 apt-get install -y -q build-essential meson ninja-build bison flex python3-venv pkg-config \
-                   libdrm-dev zlib1g-dev llvm-18; then
+                   libdrm-dev zlib1g-dev llvm-20; then
               exit 0
             fi
             echo "attempt $attempt failed; waiting"
@@ -143,25 +144,42 @@ jobs:
       - name: Mesa up to date (the front end's files are this checkout's)
         working-directory: graphics/arcturus
         run: nice tools/mk-mesa-host.sh || { tail -80 "$XNUDEPS/build/mesa-host/ninja.log"; exit 1; }
-      - name: make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}
+      - name: make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}, with the committed fixtures
         working-directory: graphics/arcturus
         run: |
           set -o pipefail
           mkdir -p "$OUT"
-          make test MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-18 2>&1 | tee "$OUT/test.log"
-      - name: The fixtures made again for the chip, against the committed ones (upstream's, the A635's)
+          make test MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 2>&1 | tee "$OUT/test-committed.log"
+      - name: The fixtures made again for the chip (make -B fixtures air-fixtures), against the committed ones
+        # (tools/kernels.mk's .SECONDARY leaves the tools that write them out of a plain make: -B makes them and the
+        # fixtures again. The committed ones are upstream's, made for the A635: in the 635 job any difference is the
+        # runner's tools, in the 650 job it is the chip)
         if: always()
+        working-directory: graphics/arcturus
         run: |
           mkdir -p "$OUT"
-          git status --short -- graphics/arcturus/validation/fixtures > "$OUT/fixtures-status.txt"
-          git diff --stat=200 -- graphics/arcturus/validation/fixtures > "$OUT/fixtures-stat.txt"
-          git diff -- graphics/arcturus/validation/fixtures > "$OUT/fixtures.diff"
-          cp -r graphics/arcturus/out/host/kernels "$OUT/listings" 2> /dev/null || true
+          make -B MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 fixtures air-fixtures > "$OUT/fixtures-make.log" 2>&1 ||
+            { tail -40 "$OUT/fixtures-make.log"; exit 1; }
+          git status --short -- validation/fixtures > "$OUT/fixtures-status.txt"
+          git diff --stat=200 -- validation/fixtures > "$OUT/fixtures-stat.txt"
+          git diff -- validation/fixtures > "$OUT/fixtures.diff"
+          mkdir -p "$OUT/listings" && cp out/host/kernels/*.listing "$OUT/listings/" 2> /dev/null || true
           tail -3 "$OUT/fixtures-stat.txt"
+      - name: make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}, with the fixtures made for the chip
+        if: always()
+        working-directory: graphics/arcturus
+        run: |
+          set -o pipefail
+          make test MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 2>&1 | tee "$OUT/test-remade.log"
       - name: tools/check-a6xx.py against Mesa's generated register headers
+        # (on a copy with each `A = x, B = y;` declaration on a line of its own: the script reads one constant a line,
+        # and upstream's a6xx.hpp has three such lines, which it stops at -- run 48704246280)
         if: always()
         run: |
-          python3 -I graphics/arcturus/tools/check-a6xx.py "$XNUDEPS/build/mesa-host/build/src/freedreno/registers/adreno" \
+          H="$RUNNER_TEMP/a6xx-split.hpp"
+          sed -E 's/^(inline constexpr [a-z0-9_]+ )(k[A-Za-z0-9]+) = ([^,;]+), (k[A-Za-z0-9]+) = ([^;]+);(.*)$/\1\2 = \3;\6\n\1\4 = \5;\6/' \
+            graphics/arcturus/include/arcturus-engine/a6xx.hpp > "$H"
+          python3 -I graphics/arcturus/tools/check-a6xx.py "$XNUDEPS/build/mesa-host/build/src/freedreno/registers/adreno" "$H" \
             > "$OUT/check-a6xx.log" 2>&1; echo "exit $?" >> "$OUT/check-a6xx.log"
           tail -15 "$OUT/check-a6xx.log"
       - name: Summary
@@ -170,8 +188,10 @@ jobs:
           {
             echo "### make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}"
             echo '```'
-            grep -E '^(FAIL |[0-9]+ tests, )' "$OUT/test.log" 2> /dev/null || true
-            echo "fixtures changed: $(cat "$OUT/fixtures-status.txt" 2> /dev/null | wc -l)"
+            echo "-- committed fixtures"
+            grep -E '^(FAIL |[0-9]+ tests, )' "$OUT/test-committed.log" 2> /dev/null || true
+            echo "-- fixtures made for the chip: $(cat "$OUT/fixtures-status.txt" 2> /dev/null | wc -l) changed"
+            grep -E '^(FAIL |[0-9]+ tests, )' "$OUT/test-remade.log" 2> /dev/null || true
             tail -1 "$OUT/check-a6xx.log" 2> /dev/null || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
