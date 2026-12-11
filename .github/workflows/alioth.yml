@@ -77,7 +77,10 @@ jobs:
       - name: Host tests of what this branch changes
         # (the files themselves compiled into workbench's tests as workbench/run.sh builds them, under the sanitizers:
         # run.sh as a whole is not held against this branch, as upstream's own check does not pass on common either --
-        # boards_test refuses the packages common force-added. With the checks of the documents those changes touch.)
+        # boards_test refuses the packages common force-added. With the checks of the documents those changes touch;
+        # of maintainers_test, the four failures common has itself are not held against the branch either: the part
+        # GPU AND METAL still names components/metal/, which upstream's 08b26a0a moved away, and tools/opencore.sh
+        # (upstream's ceffc6b3) is in no part and not in tools/README.md. Any other failure or error fails the step.)
         run: |
           W=$(mktemp -d)
           tools/kernel-view.sh "$W/kernel" > /dev/null
@@ -102,7 +105,12 @@ jobs:
               timeout 120 "$W/$test" "$scenario" || failed=1
             done
           done
-          python3 workbench/maintainers_test.py 2>&1 | tail -3 || failed=1
+          python3 workbench/maintainers_test.py > "$W/maintainers.log" 2>&1 || true
+          tail -3 "$W/maintainers.log"
+          grep -q -x -E 'OK|FAILED \(failures=[0-9]+\)' "$W/maintainers.log" || { echo "FAIL maintainers_test did not run through"; failed=1; }
+          if grep -E '^(ERROR|AssertionError)' "$W/maintainers.log" | grep -v -E 'GPU AND METAL: (F: components/metal/ names nothing|components/metal/plugin/Makefile is not there)$|tools/opencore\.sh (belongs to no part of MAINTAINERS|is not in tools/README\.md)$'; then
+            failed=1
+          fi
           python3 workbench/bootargs_test.py 2>&1 | tail -3 || failed=1
           tools/bootargs.py --check || failed=1
           tools/boards.py check || failed=1
