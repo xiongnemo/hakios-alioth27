@@ -1,107 +1,99 @@
-<p align="center">
-  <img src="graphics/arcturus/assets/banner.jpg" alt="Arcturus Engine Banner" width="100%">
-</p>
+# HakiOS kernel for the Redmi K40 / POCO F3 (`alioth`)
 
-# HakiOS kernel
+An iOS 27 port to the Redmi K40 / POCO F3 / Mi 11X (Snapdragon 870, codename `alioth`), on
+[HakiOS kernel](https://github.com/oosexgang/hakios-xnu-kernel): Apple's XNU (`xnu-12377.121.6`, Darwin 26 and 27)
+made to boot on Qualcomm phones and in QEMU. This repository is a copy of HakiOS with its full history:
 
-Apple's XNU kernel (`xnu-12377.121.6`, Darwin 26 and 27) made to boot on Qualcomm phones and in QEMU.
-On top of Apple's release there is a loader, drivers, and replacements for Apple's closed parts.
+- `alioth` (this branch, the default): HakiOS plus this phone.
+- `common`: HakiOS's `common` branch, unchanged, followed as it moves. Its README describes HakiOS as a whole.
 
-No Apple files are in this repository: no firmware, no IPSW, no system images, no screenshots. You make them on
-your own machine from files you have.
+The same phone runs iOS 16.5 every day on the earlier HakiOS kernel (xnu-8796), in
+[hakios-alioth](https://github.com/xiongnemo/hakios-alioth). That port is where this phone's drivers are worked out
+and proven. This one is a side track.
 
-Documentation in Simplified Chinese: [中文](Documentation/README.md#中文).
+No Apple files are in this repository: no firmware, no IPSW, no system images, no screenshots.
+
+Documentation in Simplified Chinese: [中文](#中文).
 
 ## Status
 
+**Not booted.** Nothing on this branch has been seen to work on the phone yet.
+
 | What | State |
 | --- | --- |
-| Darwin 27.2 (24B119) | Home screen on a Snapdragon 780G phone, booted from RAM, drawn in software (`gpu=0`). Lock screen in QEMU. |
-| Darwin 26.6.2 (23G90) | Home screen on the same phone, first on 31 October 2026. |
-| Written, not yet seen on a phone | Bluetooth (`bt=2`), the kernel's own UFS driver (`phone_perf`), one image for a phone. Covered by the host tests and, where possible, by QEMU. |
-| Not working | What Darwin draws with the GPU (app icons, Liquid Glass) while the GPU is off. |
+| The board package (`arch/arm64/boot/dts/alioth`) | Written, not booted. What each part still needs: its [README](arch/arm64/boot/dts/alioth/README.md) and `tools/boards.py status alioth`. |
+| CI (Actions > alioth) | Builds the kernel, the loader and the first image for this board, boots the loader under a UEFI in QEMU and the kernel in QEMU to its first process, and runs the host tests of what this branch changes. |
+| The iOS 27.2 system image | Not in this repository (it is Apple's). One small enough for a boot from RAM (under 4 GiB) has been made on our PC; it has not been booted. |
+| GPU (Adreno 650) | Not yet. The first boot is planned without it (`gpu=0`, Darwin drawn in software). |
+| Sound, Wi-Fi, modem, camera, NFC | No driver on this branch yet. |
 
-"Seen on a phone", "runs in QEMU" and "passes the host tests" are three different things here.
+"Seen on the phone", "runs in QEMU" and "passes the host tests" are three different things here, as upstream says.
 
-More: [booting Darwin](Documentation/darwin26-boot.md), [drivers](Documentation/drivers.md),
-[images](Documentation/images.md), [Metal and glass](Documentation/metal-glass.md).
+## What this phone needs beyond HakiOS
 
-## Build
+- **No pointer authentication.** The K40's CPU is ARMv8.2: Android's `/proc/cpuinfo` on this phone lists no PAC
+  (and no JSCVT or ILRCPC). HakiOS has a route for such phones: `arch/arm64/tools/pacstrip.c` rewrites the PAC
+  instructions in Darwin's files on your computer, and the kernel emulates the rest by trapping them
+  (`arch/arm64/kernel/a64emu.c`). This branch adds counts of those traps by CPU, kind and address, in the loader's log
+  (`a64emu_stats.c`), to see what the emulation costs once it runs.
+- **No `darwin` partition.** The system image is meant to live in an Android DSU image, which the loader serves as the
+  partition `dsu`, as the 16.5 port does.
+- **The phone's UEFI** (a Mu-Silicium build) carries its vendor's drivers, so it is not published.
 
-Unified product workflow (`envsetup.sh` / `out/target/product/<codename>/`):
+## What is on this branch
 
-    source ./envsetup.sh
-    lunch hakios_redwood-userdebug
-    mka bootimage        # OpenCore EFI + OpenDuet boot.img
-    mka package          # out/target/product/redwood/ bundle (manifest, SHA256SUMS, zip)
+Over `common`:
 
-Or directly step by step:
+- `arch/arm64/boot/dts/alioth/`: the board package. Started by `tools/boards.py new` from the phone's own device tree
+  (never committed), then checked by hand against the 16.5 port's drivers for this phone and Linux's SM8250 files.
+- `.github/workflows/alioth.yml`: the CI above. HakiOS's own check workflow does not run here; this one holds the
+  branch to what it changes.
+- `arch/arm64/kernel/a64emu_stats.c`: the trap emulator's counts.
+- From the POCO F4 (`munch`, also Snapdragon 870) port by [olzhas0986](https://github.com/olzhas0986), as its own
+  commits with its author: the pin controller in blocks, recount's arrays, and the arm64e CPU subtype for files linked
+  with theos' ld64 ([NOTICE.md](NOTICE.md)).
 
-1. Kernel: `kernel/build.sh` (or `make kernel-check`, with LLVM's tools).
-2. Loader & OpenCore/OpenDuet: `arch/arm64/boot/build.sh`, then `tools/opencore.sh` (or `make package DEVICE=redwood`).
-3. Darwin's images: `darwin/userland/inj26.sh`, then `darwin/userland/root26-darwin.sh`.
+## Building
 
-What each step needs: [Documentation/building.md](Documentation/building.md).
+- In CI: every push to `alioth`, or Actions > alioth > Run workflow. The artifact `alioth-dev` has the kernel, the
+  loader and `alioth.payload`. No IPSW, no iPhone identity and no firmware are ever part of it.
+- By hand: HakiOS's steps ([Documentation/building.md](Documentation/building.md)) with this board, e.g.
+  `tools/image.py build --board alioth --defconfig phone_first`.
 
-## Run
+A boot also needs what is never in this repository: the phone's UEFI build in `firmware/alioth/uefi/`, the firmware
+files taken from your own phone, and Apple's files. The plan is a boot from RAM only: the UEFI started with
+`fastboot boot`, nothing written to the phone's storage, Android back after a reboot.
 
-In QEMU:
+## Credits
 
-    make qemu
-
-On a phone:
-
-    ./bench enter
-    ./bench ramdisk IMAGE
-    BENCH_DEFCONFIG=NAME ./bench run
-
-On a phone's first day NAME goes `phone_first`, `phone_look`, `phone_metal`, `phone_ufs_check`, `phone_perf`.
-`tools/defconfig.py --list` names all the defconfigs. The runs in order and what each must say:
-[Documentation/phone-test.ru.md](Documentation/phone-test.ru.md).
-
-A new phone: [Documentation/porting.md](Documentation/porting.md), and on one page
-[Documentation/porting-checklist.md](Documentation/porting-checklist.md). The Redwood (POCO X5 Pro) files are kept in the
-separate `poco-x5-pro-device` and `poco-x5-pro-uefi` repositories; this kernel is not tied to one phone.
-
-## Layout
-
-| Directory | What |
-| --- | --- |
-| `boot/opencore/` | **HakiOS OpenCore** & **OpenDuet** UEFI boot kit (portable Snapdragon ADB dumper, `EFI/` builder, `boot.img` packager) |
-| `device/` | Declarative device and SoC product manifests (`device/common/`, `device/qcom/`, `device/xiaomi/redwood/`) |
-| `arch/arm64/` | The loader, the UEFI port, the boards (`boot/dts/`), the defconfigs (`configs/`) |
-| `drivers/` | The drivers (`board/`) and the IOKit replacements (`iokit/`) |
-| `fs/` | APFS, read and written, and the file system in memory |
-| `crypto/`, `security/` | The kernel's cryptography provider and the AMFI replacement |
-| `init/`, `lib/` | The first programs Darwin runs and their small C library |
-| `graphics/arcturus/` | **Arcturus Engine** GPU driver, PM4/GMEM scheduler, AIR→NIR→IR3 compiler, runtime plug-in & Rust helper |
-| `components/` | Parts of Darwin: Apple ID, the keystore, camera, sound, brightness, wallpaper, status bar, tweaks |
-| `kernel/` | Apple's release, the patches to it, and the tools that build the kernel |
-| `darwin/` | Darwin 26/27 user space: the image and library builders |
-| `tools/`, `workbench/`, `scripts/` | The tools, the tests that need no phone, and what you run by hand |
-| `samples/` | Starting points to copy: a phone's own repository, a defconfig |
-
-The whole map: [Documentation/layout.md](Documentation/layout.md). Who keeps what: `MAINTAINERS`.
-
-## Contributing
-
-* Change the file where it is kept (`drivers/board/thermal.c`), not a copy in an assembled tree.
-* `make check` must pass; for a kernel change also `kernel/verify.sh` and `kernel/syntax-check.sh`.
-* One topic a commit. The subject starts with what it touches (`drivers/board/thermal:`), the body says why.
-* Nothing of Apple's, of a phone maker's or of a vendor's is committed: `tools/check-publishable.sh` looks.
-
-More: [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Developers
-
-* @oodze
-* @netusd
-* @chainarb
-* @wryzzew
-* @hxfuxyyXD
-* 🇨🇳 @hualuo520, Rhaenja Hun｜杭润嘉, Developer / Sponsor
+- [HakiOS kernel](https://github.com/oosexgang/hakios-xnu-kernel) and its developers: @oodze, @netusd, @chainarb,
+  @wryzzew, @hxfuxyyXD, @hualuo520 (Rhaenja Hun｜杭润嘉). Apart from what is listed above, this repository is their
+  work, on Apple's XNU.
+- [olzhas0986](https://github.com/olzhas0986), for the POCO F4 port and its commits on this branch.
+- [hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q) (Galaxy S20 FE, also SM8250), for showing the
+  Adreno 650 under Metal.
 
 ## Licence
 
-Our work is MIT (`LICENSES/preferred/MIT`). What extends Apple's kernel and what came from HakiOS is APSL 2.0
-(`LICENSES/other/APSL-2.0`). The list: [NOTICE.md](NOTICE.md).
+As HakiOS: our work is MIT (`LICENSES/preferred/MIT`); what extends Apple's kernel and what came from HakiOS is
+APSL 2.0 (`LICENSES/other/APSL-2.0`). The list: [NOTICE.md](NOTICE.md).
+
+## 中文
+
+Redmi K40 / POCO F3 / Mi 11X（骁龙 870，代号 `alioth`）的 iOS 27 移植，基于
+[HakiOS kernel](https://github.com/oosexgang/hakios-xnu-kernel)（Apple 的 XNU `xnu-12377.121.6`，让 Darwin 26/27 在高通手机和
+QEMU 上启动）。这个仓库是 HakiOS 的完整历史副本：`alioth` 分支（默认）是 HakiOS 加上这台手机，`common` 分支原样跟随
+HakiOS 的 `common`。
+
+这台手机日常跑的是 iOS 16.5，在更早的 HakiOS 内核（xnu-8796）上，见
+[hakios-alioth](https://github.com/xiongnemo/hakios-alioth)；这个仓库是旁支。
+
+- **状态：还没有启动过。** 这个分支上的东西都还没在手机上验证过。CI 会编译内核、loader 和这台手机的第一个镜像，在 QEMU
+  里启动 loader 和内核，并跑这个分支改动部分的主机测试。
+- **这台手机比 HakiOS 多需要的：** CPU 是 ARMv8.2，没有指针认证（PAC）。HakiOS 的办法是在电脑上用 `pacstrip` 改写 Darwin
+  文件里的 PAC 指令，剩下的由内核陷入后模拟（`a64emu.c`）；这个分支加了按 CPU、类别和地址统计这些陷入的计数。系统镜像
+  打算放在 Android 的 DSU 镜像里。手机的 UEFI 带有厂商驱动，不公开。
+- **仓库里没有任何 Apple 的文件**：没有固件、IPSW、系统镜像或截图。启动还需要手机的 UEFI 构建、从自己手机取出的固件和
+  Apple 的文件，都不在仓库里。计划只从内存启动，不写手机的存储，重启回到 Android。
+- **致谢：** HakiOS 及其开发者；olzhas0986 的 POCO F4 移植（这个分支上有它的提交，保留作者）；hakios-r8q（Galaxy S20 FE）。
+- **许可证：** 同 HakiOS，见 [NOTICE.md](NOTICE.md)。
