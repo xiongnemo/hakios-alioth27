@@ -168,7 +168,9 @@ miniamfi_policy_syscall(struct proc *p, int call, user_addr_t arg)
 /*
  * mmap(2) of anonymous memory: a region for a JIT (MAP_JIT) is refused, so that JavaScriptCore runs its interpreter instead
  * of code whose every signed return and call traps (amfi_jit.h says why). mmap answers EINVAL then, which JavaScriptCore takes
- * for "no JIT here". The first refusal to each process is said on the console.
+ * for "no JIT here". The first refusal to each process is said in the loader's log (oem log on the phone), not on the
+ * console, as a64emu_stats.c's lines are: on the console it came in the middle of the QEMU boot test's shell answers
+ * (after a program run as set-user-ID and a script's interpreter), read there as their words, and three checks failed.
  * Boot-arg amfi_jit=1: MAP_JIT is allowed to every process, as before (the code the JIT writes then runs through a64emu.c,
  * and sysctl kern.hakios.a64emu counts its traps).
  */
@@ -177,6 +179,7 @@ static TUNABLE(uint32_t, miniamfi_jit, "amfi_jit", 0);
 static LCK_GRP_DECLARE(miniamfi_jit_grp, "miniamfi_jit");
 static LCK_MTX_DECLARE(miniamfi_jit_lock, &miniamfi_jit_grp);
 static struct amfi_jit_said miniamfi_jit_said;
+extern void loader_log_line(const char *line);
 
 static int
 miniamfi_proc_check_map_anon(struct proc *p, __unused kauth_cred_t cred, __unused user_addr_t u_addr,
@@ -191,8 +194,11 @@ miniamfi_proc_check_map_anon(struct proc *p, __unused kauth_cred_t cred, __unuse
 	say = amfi_jit_say(&miniamfi_jit_said, proc_getpid(p));
 	lck_mtx_unlock(&miniamfi_jit_lock);
 	if (say) {
-		printf("miniamfi: no JIT for %s[%d]: JavaScriptCore runs its interpreter (boot-arg amfi_jit=1 allows the JIT)\n",
+		char line[160];
+
+		snprintf(line, sizeof(line), "miniamfi: no JIT for %s[%d]: JavaScriptCore runs its interpreter (boot-arg amfi_jit=1 allows the JIT)\n",
 		    p->p_comm, proc_getpid(p));
+		loader_log_line(line);
 	}
 	return EPERM;
 }
