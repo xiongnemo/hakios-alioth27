@@ -227,6 +227,7 @@ T:	workbench/a64emu_stats_test.c
 T:	workbench/user_exception_trace_test.c
 T:	workbench/memory_floor_test.c
 T:	workbench/sandbox_blastdoor_test.c
+T:	workbench/amfi_jit_test.c
 T:	workbench/kconfig_test.py
 T:	workbench/drivers_kconfig_test.c
 T:	kernel/verify.sh (make verify-kernel; network)

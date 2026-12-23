@@ -14,6 +14,8 @@
  *            launchd panics if a system daemon is not one. There is no
  *            trust cache here, so every ad hoc signed binary is taken for
  *            a platform binary. Unsigned programs (our own) are not.
+ *            Memory for a JIT (mmap MAP_JIT) is refused to everyone (amfi_jit.h):
+ *            arm64e code written at run time traps at nearly every call here.
  *
  *   Sandbox  Every query (may this process look up that service?) is
  *            answered "allowed", and every request to apply a profile
@@ -43,7 +45,10 @@
 #include <vm/vm_map_xnu.h>  /* xnu-12377 internal VM API split */
 #include <security/mac_framework.h>
 #include <security/mac_policy.h>
+#include <sys/mman.h>
+#include <kern/locks.h>
 #include "sandbox_blastdoor.h"
+#include "amfi_jit.h"
 
 void minimac_policy_init(void);
 
@@ -160,9 +165,42 @@ miniamfi_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	return error;
 }
 
+/*
+ * mmap(2) of anonymous memory: a region for a JIT (MAP_JIT) is refused, so that JavaScriptCore runs its interpreter instead
+ * of code whose every signed return and call traps (amfi_jit.h says why). mmap answers EINVAL then, which JavaScriptCore takes
+ * for "no JIT here". The first refusal to each process is said on the console.
+ * Boot-arg amfi_jit=1: MAP_JIT is allowed to every process, as before (the code the JIT writes then runs through a64emu.c,
+ * and sysctl kern.hakios.a64emu counts its traps).
+ */
+_Static_assert(MAP_JIT == AMFI_JIT_MAP_JIT, "amfi_jit.h's MAP_JIT");
+static TUNABLE(uint32_t, miniamfi_jit, "amfi_jit", 0);
+static LCK_GRP_DECLARE(miniamfi_jit_grp, "miniamfi_jit");
+static LCK_MTX_DECLARE(miniamfi_jit_lock, &miniamfi_jit_grp);
+static struct amfi_jit_said miniamfi_jit_said;
+
+static int
+miniamfi_proc_check_map_anon(struct proc *p, __unused kauth_cred_t cred, __unused user_addr_t u_addr,
+    __unused user_size_t u_size, __unused int prot, int flags, __unused int *maxprot)
+{
+	int say;
+
+	if (!amfi_jit_refused(flags, miniamfi_jit)) {
+		return 0;
+	}
+	lck_mtx_lock(&miniamfi_jit_lock);
+	say = amfi_jit_say(&miniamfi_jit_said, proc_getpid(p));
+	lck_mtx_unlock(&miniamfi_jit_lock);
+	if (say) {
+		printf("miniamfi: no JIT for %s[%d]: JavaScriptCore runs its interpreter (boot-arg amfi_jit=1 allows the JIT)\n",
+		    p->p_comm, proc_getpid(p));
+	}
+	return EPERM;
+}
+
 static const struct mac_policy_ops miniamfi_ops = {
 	.mpo_vnode_check_signature = miniamfi_vnode_check_signature,
 	.mpo_policy_syscall = miniamfi_policy_syscall,
+	.mpo_proc_check_map_anon = miniamfi_proc_check_map_anon,
 };
 
 SECURITY_READ_ONLY_LATE(static struct mac_policy_conf) miniamfi_conf = {

@@ -10,7 +10,7 @@
 #   the loader booted by a UEFI in QEMU (workbench/loader_boot_test.sh), and the kernel booted in QEMU to its first
 #   process with the loader (workbench/qemu_boot_test.sh, the emulator's board)
 #   first of all, the host tests of what this branch changes over common (the pin controller in blocks, the touch
-#   driver on it, the trap emulator and its counters), as workbench/run.sh builds them
+#   driver on it, the trap emulator and its counters, the AMFI stand-in's refusal of a JIT), as workbench/run.sh builds them
 # All of it is kept as the run's artifact alioth-dev. No IPSW, no iPhone identity and no firmware are ever part of this.
 name: alioth
 
@@ -95,7 +95,7 @@ jobs:
           export ASAN_OPTIONS=detect_leaks=0
           failed=0
           for test in tlmm_test i2c_gpio_test touch_fts_wiring_test touch_fts_read_test touch_fts_reports_test \
-              touch_fts_thread_test camera_wiring_test a64emu_test a64emu_stats_test user_exception_trace_test; do
+              touch_fts_thread_test camera_wiring_test a64emu_test a64emu_stats_test user_exception_trace_test amfi_jit_test; do
             if ! cc "${flags[@]}" "workbench/$test.c" -o "$W/$test"; then
               echo "FAIL $test does not compile"; failed=1; continue
             fi
