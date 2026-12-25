@@ -115,7 +115,7 @@ if you made it:
 
 | Where | When | The code |
 | --- | --- | --- |
-| A partition named `logdump` | After a run, its log and the kernel's, so that a run that ends in a reset leaves something. A phone without such a partition keeps the log in RAM only. | `src/logstore.c` |
+| A partition named `logdump` | After a run, its log and the kernel's, so that a run that ends in a reset leaves something. A phone without such a partition keeps the log in RAM only. This fork builds the loader without the write (`LOG_PARTITION_WRITE=0`, 2026-12-25: the K40 port's rule is that a run changes nothing on the phone's storage, and the K40 has a `logdump`); the log stays in RAM and is fetched over USB. `LOADER_CFLAGS=-DLOG_PARTITION_WRITE=1` brings the write back. | `src/logstore.c` |
 | The Darwin system image stored as an Android DSU image (`system_gsi`) | Only on `fastboot oem dsu patch OFFSET` followed by a download: into the image's own extents, read back. | `src/dsu_write.c` |
 | The port's own partition `darwin` | Only for a kernel started with `ufs_write=1`, only past what the build wrote there, and only if the partition's GPT entry is in every field the one the board file's `storage { }` gives. A board without `storage { }` has no such partition. | `src/ufs_service.c`, `src/own_partition.c` |
 

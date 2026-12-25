@@ -2,6 +2,17 @@
 /* ------------------------------------------------------------------------ */
 /* Log persistence: raw write to a GPT partition (phone only)               */
 
+/*
+ * (hakios-alioth27, 2026-12-25) LOG_PARTITION_WRITE=0, this fork's default: the log is NOT written into the partition
+ * logdump. The K40 port's rule is that a run changes nothing on the phone's storage, and the K40 has a logdump (sda25,
+ * 64 MiB) that its own 16.5 loader never wrote. The log is composed as before and the computer fetches it over USB
+ * (fastboot get_staged, oem log). Without the partition (QEMU) the kernel's log is still said on the console. Building
+ * with -DLOG_PARTITION_WRITE=1 (LOADER_CFLAGS) brings back upstream's write.
+ */
+#ifndef LOG_PARTITION_WRITE
+#define LOG_PARTITION_WRITE 0
+#endif
+
 static efi_block_io *
 find_log_partition(void)
 {
@@ -121,6 +132,17 @@ write_logs(const char *klog, uint64_t klog_len)
 		}
 		return;
 	}
+#if !LOG_PARTITION_WRITE
+	{
+		static int said;
+
+		if (said++ == 0) {
+			print("log: kept in memory only, logdump not written (LOG_PARTITION_WRITE=0): fetched over USB\n");
+			compose_logs(klog, klog_len);
+		}
+		return;
+	}
+#endif
 	uint64_t bs = bio->media->block_size, len;
 	efi_status ws, fs = 0, rs = 0;
 	int same = 0;

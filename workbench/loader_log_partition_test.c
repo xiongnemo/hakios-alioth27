@@ -62,6 +62,8 @@ print(const char *format, ...)
 }
 
 #include "src/conventions.h"
+/* (the write itself is what is tested here: this fork builds the loader without it, LOG_PARTITION_WRITE=0) */
+#define LOG_PARTITION_WRITE 1
 #include "src/logstore.c"
 
 /* ... and whether UEFI's transfer list is the one in the UFS controller (ufs_block.c: the kernel may have put its own in) */
