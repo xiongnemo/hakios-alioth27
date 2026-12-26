@@ -1107,6 +1107,37 @@ TEST(a_kernel_counting_leading_zeros_compiles) {
     if (k == nullptr) std::printf("       %s\n", why.c_str());
 }
 
+// Compile the whole path to ir3. Some malformed NIR only aborts there.
+static void checkAirKernel(const char* entry) {
+    auto bc = bitcodeOf(entry);
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why);
+    CHECK(k && !k->words.empty());
+    if (!k) std::printf("       %s: %s\n", entry, why.c_str());
+}
+
+TEST(compiler_narrow_count_id) {
+    if (hasCompiler()) checkAirKernel("narrow_count_id");
+}
+
+TEST(compiler_bswap_id) {
+    if (hasCompiler()) checkAirKernel("bswap_id");
+}
+
+TEST(compiler_simd_reduce_id) {
+    if (hasCompiler()) checkAirKernel("simd_reduce_id");
+}
+
+TEST(compiler_quad_lane_id) {
+    if (hasCompiler()) checkAirKernel("quad_lane_id");
+}
+
+TEST(compiler_more_functions_id) {
+    if (hasCompiler()) checkAirKernel("more_functions_id");
+}
+
 // A word taken apart into its bytes and put back (bitcast 1 x 32 bits <-> 4 x 8), as mediaserverd's image kernels do:
 // the front end refused it and MPS aborted mediaserverd on the refusal, in a loop. It compiles now, through ir3 too.
 // simd_is_uniform (air.is_uniform, mediaserverd's CNN kernels): the front end refused it and MPS aborted the

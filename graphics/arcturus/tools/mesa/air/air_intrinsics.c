@@ -179,6 +179,43 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
 
 /* -- the families ------------------------------------------------------- */
 
+/* Use float intermediates for half too. Evaluate the two odd functions
+ * on the magnitude and restore the sign, avoiding cancellation for a
+ * large negative argument. */
+static nir_def *
+inverse_hyperbolic(nir_builder *b, nir_def *arg, bool acosh, bool atanh)
+{
+   nir_def *x = arg->bit_size == 16 ? nir_f2f32(b, arg) : arg;
+   nir_def *a = acosh ? x : nir_fabs(b, x);
+   nir_def *one = nir_imm_float(b, 1.0);
+   nir_def *r;
+   if (atanh) {
+      nir_def *ratio = nir_fdiv(b, nir_fadd(b, one, a), nir_fsub(b, one, a));
+      r = nir_fmul_imm(b, nir_flog2(b, ratio), 0.5 / M_LOG2E);
+   } else {
+      /* Factoring x*x-1 keeps the low bits next to acosh(1). At large
+       * magnitudes use ln(2a) without forming 2a or squaring a. */
+      nir_def *radicand = acosh
+         ? nir_fmul(b, nir_fsub(b, a, one), nir_fadd(b, a, one))
+         : nir_fadd(b, nir_fmul(b, a, a), one);
+      nir_def *sum = nir_fadd(b, a, nir_fsqrt(b, radicand));
+      nir_def *log2 = nir_bcsel(b, nir_fge_imm(b, a, 0x1p12),
+                                nir_fadd(b, nir_flog2(b, a), one), nir_flog2(b, sum));
+      r = nir_fmul_imm(b, log2, 1.0 / M_LOG2E);
+   }
+   if (!acosh) {
+      /* The log arguments approach 1 near zero. The first three odd
+       * terms keep small inputs accurate and preserve signed zero. */
+      nir_def *xx = nir_fmul(b, x, x);
+      nir_def *p = nir_fadd_imm(b, nir_fmul_imm(b, xx, atanh ? 1.0 / 5.0 : 3.0 / 40.0),
+                                atanh ? 1.0 / 3.0 : -1.0 / 6.0);
+      nir_def *small = nir_fmul(b, x, nir_fadd(b, one, nir_fmul(b, xx, p)));
+      r = nir_bcsel(b, nir_flt_imm(b, x, 0), nir_fneg(b, r), r);
+      r = nir_bcsel(b, nir_flt_imm(b, a, 0x1p-5), small, r);
+   }
+   return arg->bit_size == 16 ? nir_f2f16(b, r) : r;
+}
+
 static bool
 math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
 {
@@ -493,6 +530,12 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_bcsel(&c->b, regular,
                     nir_fdiv(&c->b, nir_fsub(&c->b, ex, enx), nir_fadd(&c->b, ex, enx)),
                     a[0]);
+   } else if (argc == 1 && is_float && (a[0]->bit_size == 16 || a[0]->bit_size == 32) &&
+              (!strcmp(op, "fast_asinh") || !strcmp(op, "asinh") ||
+               !strcmp(op, "fast_acosh") || !strcmp(op, "acosh") ||
+               !strcmp(op, "fast_atanh") || !strcmp(op, "atanh"))) {
+      const char *fn = !strncmp(op, "fast_", 5) ? op + 5 : op;
+      r = inverse_hyperbolic(&c->b, a[0], !strcmp(fn, "acosh"), !strcmp(fn, "atanh"));
    } else if (!strcmp(op, "fast_exp") || !strcmp(op, "exp")) {
       /* the natural one: Apple's compiler names exp and exp2 separately */
       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], M_LOG2E));
@@ -623,17 +666,34 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = is_signed ? nir_iadd_sat(&c->b, a[0], a[1]) : nir_uadd_sat(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "sub_sat")) {
       r = is_signed ? nir_isub_sat(&c->b, a[0], a[1]) : nir_usub_sat(&c->b, a[0], a[1]);
+   } else if ((!strcmp(op, "hadd") || !strcmp(op, "rhadd")) && argc == 2 && n->num >= 3 &&
+              (!strcmp(n->part[1], "s") || !strcmp(n->part[1], "u"))) {
+      /* NIR's half adds avoid overflowing the intermediate sum. */
+      if (op[0] == 'r')
+         r = is_signed ? nir_irhadd(&c->b, a[0], a[1]) : nir_urhadd(&c->b, a[0], a[1]);
+      else
+         r = is_signed ? nir_ihadd(&c->b, a[0], a[1]) : nir_uhadd(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "mul_hi")) {
       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
-   } else if (!strcmp(op, "popcount")) {
-      r = nir_bit_count(&c->b, a[0]);
-   } else if (!strcmp(op, "clz")) {
-      r = nir_uclz(&c->b, a[0]);
-   } else if (!strcmp(op, "ctz")) {
-      /* Metal's ctz returns the type's width when the value is zero */
-      nir_def *lsb = nir_find_lsb(&c->b, a[0]);
-      r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
-                    nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
+   } else if (!strcmp(op, "popcount") || !strcmp(op, "clz") || !strcmp(op, "ctz")) {
+      /* NIR counts in 32 bits, even on bytes and shorts. Selecting a narrow
+       * zero case against find_lsb's 32-bit result would abort in ir3.
+       * Extend the input unsigned and narrow only the final AIR value. */
+      unsigned bits = a[0]->bit_size;
+      nir_def *x = bits < 32 ? nir_u2u32(&c->b, a[0]) : a[0];
+      if (!strcmp(op, "popcount")) {
+         r = nir_bit_count(&c->b, x);
+      } else if (!strcmp(op, "ctz")) {
+         r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, x, 0),
+                       nir_imm_int(&c->b, bits), nir_find_lsb(&c->b, x));
+      } else {
+         r = nir_uclz(&c->b, x);
+         if (bits < 32)
+            r = nir_iadd_imm(&c->b, r, (int)bits - 32);
+      }
+      unsigned result_bits = air_nir_bit_size(c, in->base.type);
+      if (result_bits != 32)
+         r = nir_u2uN(&c->b, r, result_bits);
    } else if (!strcmp(op, "reverse_bits")) {
       r = nir_bitfield_reverse(&c->b, a[0]);
    } else if (!strcmp(op, "rotate")) {
@@ -659,45 +719,6 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
       r = nir_bany(&c->b, a[0]);
-   } else if (!strcmp(op, "simd_sum") || !strcmp(op, "simd_min") ||
-              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum")) {
-      /* A REDUCTION OVER THE SIMD GROUP, given to every lane. NIR's reduce with
-       * cluster_size 0 is that, and ir3 has it (nir_intrinsic_reduce in
-       * ir3_compiler_nir.c, emit_intrinsic_reduce) and splits a vector into
-       * scalars on the way (nir_lower_subgroups with lower_to_scalar). The
-       * prefix scan is nir_exclusive_scan, which the same ir3 function emits
-       * from the same `scan` instruction's third destination.
-       *
-       * FOUR OF APPLE'S SEVENTEEN, and the four are the ones with a customer.
-       * This used to read "only the sum, because only the sum occurs", which
-       * was true of the corpus and never checked against the image: of the
-       * image's 10 242 modules, 9 call air.simd_sum, 4 air.simd_max, 3
-       * air.simd_min and 2 air.simd_prefix_exclusive_sum, and the last three
-       * names were the FIRST wall of 4 of them (Portrait.framework and
-       * MPSImage). The thirteen still missing -- product, and, or, xor, ballot,
-       * the inclusive scans, the prefix products -- are called by nothing in
-       * either, so each would still be code with no case behind it.
-       *
-       * What no amount of this can be checked against: a float reduction has no
-       * defined order in Metal or in NIR, so a sum over the group is not a
-       * number any reference can predict bit-exactly, on the phone or
-       * anywhere. Min and max are better off -- they are order-independent for
-       * every input that is not a NaN -- and the prefix sum is worse, because
-       * it is an order written into the operation's name over a group whose
-       * width is the hardware's.
-       */
-      nir_op rop = is_float ? nir_op_fadd : nir_op_iadd;
-      if (!strcmp(op, "simd_min"))
-         rop = is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin;
-      else if (!strcmp(op, "simd_max"))
-         rop = is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
-      air_note(c, "air.%s is taken over the SIMD group this implementation has, which "
-                  "is not Metal's 32 lanes: ir3 runs 64 or 128 of them on this "
-                  "hardware, so the result is a reduction over more lanes than the "
-                  "shader was compiled for", op);
-      r = !strcmp(op, "simd_prefix_exclusive_sum")
-             ? nir_exclusive_scan(&c->b, a[0], .reduction_op = rop)
-             : nir_reduce(&c->b, a[0], .reduction_op = rop);
    } else if (!strcmp(op, "normalize_function_constant_predicate")) {
       /* Metal's compiler stores the predicates that say whether a dependent
        * function constant applies in `__metal_implicit_fc_pred_N` bytes, and
@@ -1247,6 +1268,54 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
 
 /* -- SIMD groups and quads ----------------------------------------------- */
 
+/* Group reductions and scans use the actual wave size. Quad reductions
+ * use four-lane clusters irrespective of the device's wave size. */
+static nir_def *
+group_arithmetic(struct air_ctx *c, const char *op, nir_def *x, bool fp, bool sign)
+{
+   /* The ir3 scan uses 16- or 32-bit operands. Keep unsupported widths
+    * on the named refusal path instead of reaching its size assertion. */
+   if (x->bit_size != 16 && x->bit_size != 32)
+      return NULL;
+   bool quad = !strncmp(op, "quad_", 5);
+   const char *name = op + 5;
+   bool inclusive = !strncmp(name, "prefix_inclusive_", 17);
+   bool exclusive = !strncmp(name, "prefix_exclusive_", 17);
+   if (inclusive || exclusive) {
+      if (quad)
+         return NULL;
+      name += 17;
+   }
+
+   nir_op reduce;
+   if (!strcmp(name, "sum"))
+      reduce = fp ? nir_op_fadd : nir_op_iadd;
+   else if (!strcmp(name, "product"))
+      reduce = fp ? nir_op_fmul : nir_op_imul;
+   else if (inclusive || exclusive)
+      return NULL;
+   else if (!strcmp(name, "min"))
+      reduce = fp ? nir_op_fmin : sign ? nir_op_imin : nir_op_umin;
+   else if (!strcmp(name, "max"))
+      reduce = fp ? nir_op_fmax : sign ? nir_op_imax : nir_op_umax;
+   else if (!fp && !strcmp(name, "and"))
+      reduce = nir_op_iand;
+   else if (!fp && !strcmp(name, "or"))
+      reduce = nir_op_ior;
+   else if (!fp && !strcmp(name, "xor"))
+      reduce = nir_op_ixor;
+   else
+      return NULL;
+
+   if (!quad)
+      air_note(c, "air.%s uses this device's SIMD group (64 or 128 lanes)", op);
+   if (inclusive)
+      return nir_inclusive_scan(&c->b, x, .reduction_op = reduce);
+   if (exclusive)
+      return nir_exclusive_scan(&c->b, x, .reduction_op = reduce);
+   return nir_reduce(&c->b, x, .reduction_op = reduce, .cluster_size = quad ? 4 : 0);
+}
+
 /* air.simd_* and air.quad_*: Metal's cross-lane operations.
  *
  * THE SIMD-GROUP HERE IS THE IMPLEMENTATION'S, NOT A 32-LANE ONE, and that is
@@ -1331,6 +1400,16 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    nir_def *a0 = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
    if (in->num_operands > 1 && !a0)
       return false;
+
+   if (in->num_operands == 2 && (!strncmp(op, "simd_", 5) || !strncmp(op, "quad_", 5))) {
+      bool fp = air_type_is_float(air_type_scalar(in->base.type));
+      bool sign = n->num < 3 || is_signed_part(n->part[1]);
+      nir_def *r = group_arithmetic(c, op, a0, fp, sign);
+      if (r) {
+         air_set(c, &in->base, air_val_ssa(c, r));
+         return true;
+      }
+   }
 
    if (!strcmp(op, "simd_ballot")) {
       /* Resident Evil 4's culling passes elect a lane with it (a ballot of the
@@ -1587,31 +1666,23 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    }
 
    if (!strcmp(op, "quad_shuffle_down") || !strcmp(op, "quad_shuffle_up")) {
-      /* quad_shuffle_{down,up}(data, delta): the lane `delta` along inside the
-       * quad, undefined when that leaves the quad. NIR has no quad-restricted
-       * shuffle, so this is nir_shuffle_{down,up} over the SIMD group -- which
-       * gives the same lane for every case the quad contains, and reads the
-       * neighbouring quad for the cases Metal leaves undefined.
-       *
-       * That substitution is sound in exactly the way the `and_fill` one above
-       * is not: there, the out-of-window case has a DEFINED result that this
-       * would get wrong; here it has none, so a real neighbour's value is as
-       * conforming as anything else. What it is not is identical to Apple's
-       * hardware, and a shader written against that hardware's actual
-       * behaviour out of range would differ -- which no reading of the bitcode
-       * can detect, so it is a note and not a check.
-       */
+      if (in->num_operands != 3)
+         return air_error(c, "intrinsic: air.%s needs data and a delta", op);
       nir_def *delta = air_get_ssa(c, in->operands[2]);
       if (!delta)
          return false;
       delta = nir_u2u32(&c->b, delta);
-      air_note(c, "air.%s is emitted as a SIMD-group shuffle, which agrees with it "
-                  "inside the quad and reads the neighbouring quad where Metal leaves "
-                  "the result undefined", n->part[0]);
-      air_set(c, &in->base,
-              air_val_ssa(c, !strcmp(op, "quad_shuffle_down")
-                                ? nir_shuffle_down(&c->b, a0, delta)
-                                : nir_shuffle_up(&c->b, a0, delta)));
+      bool down = !strcmp(op, "quad_shuffle_down");
+      nir_def *moved = down ? nir_shuffle_down(&c->b, a0, delta)
+                            : nir_shuffle_up(&c->b, a0, delta);
+      if (c->nir->info.stage == MESA_SHADER_COMPUTE) {
+         /* Four consecutive lanes per compute quad. Keep the original
+          * value when a shift would read the next or previous quad. */
+         nir_def *lane = nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+         nir_def *limit = down ? nir_isub(&c->b, nir_imm_int(&c->b, 3), lane) : lane;
+         moved = nir_bcsel(&c->b, nir_uge(&c->b, limit, delta), moved, a0);
+      }
+      air_set(c, &in->base, air_val_ssa(c, moved));
       return true;
    }
 
@@ -1806,6 +1877,28 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       if (!a)
          return false;
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
+      return true;
+   }
+   /* A reversed uchar2/4 bitcast can arrive as llvm.bswap. Swap adjacent
+    * bytes first and then the two halves of each 32-bit element. */
+   if (!strncmp(name, "llvm.bswap.", 11)) {
+      unsigned bits = air_nir_bit_size(c, in->base.type);
+      if (in->num_operands != 2 || air_type_scalar(in->base.type)->kind != AIR_TYPE_INT ||
+          (bits != 16 && bits != 32))
+         return air_error(c, "intrinsic: %s requires 16- or 32-bit integers", name);
+      nir_def *x = air_get_ssa(c, in->operands[1]);
+      if (!x)
+         return false;
+      if (x->bit_size != bits)
+         return air_error(c, "intrinsic: %s input and result widths differ", name);
+      nir_def *lo = bits == 32 ? nir_iand_imm(&c->b, x, 0x00ff00ff) : x;
+      nir_def *hi = nir_ushr_imm(&c->b, x, 8);
+      if (bits == 32)
+         hi = nir_iand_imm(&c->b, hi, 0x00ff00ff);
+      nir_def *r = nir_ior(&c->b, nir_ishl_imm(&c->b, lo, 8), hi);
+      if (bits == 32)
+         r = nir_ior(&c->b, nir_ishl_imm(&c->b, r, 16), nir_ushr_imm(&c->b, r, 16));
+      air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
    /* LLVM's integer minimum and maximum, which a later Metal compiler writes where an earlier wrote a compare
@@ -2895,9 +2988,7 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return sincos_op(c, in);
 
    bool handled = false;
-   /* before math_op, which resolves every argument as a number: these take a
-    * lane number or nothing at all, and air.simd_sum falls through to it
-    */
+   /* Resolve cross-lane operations before ordinary arithmetic. */
    if (!simd_op(c, in, &n, &handled))
       return false;
    if (handled)
