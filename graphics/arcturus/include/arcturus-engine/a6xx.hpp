@@ -127,7 +127,7 @@ enum a6xx_format : uint32_t {
     FMT6_8_8_8_8_UNORM = 48,       // a6xx.xml.h:86   RGBA8Unorm, RGBA8Unorm_sRGB, and with SWAP = WXYZ the BGRA8 pair
     FMT6_32_FLOAT = 74,            // a6xx.xml.h:105  R32Float
     FMT6_32_UINT = 75,             // a6xx.xml.h:106  a raw buffer: one dword per element; R32Uint
-    FMT6_9_9_9_E5_FLOAT = 53,      // a6xx.xml 0x35, fd6_format_table.c R9G9B9E5_FLOAT (TP only)
+    FMT6_9_9_9_E5_FLOAT = 53,      // a6xx.xml.h:91  RGB9E5Float, fd6_format_table.c R9G9B9E5_FLOAT (TP only)
     FMT6_10_10_10_2_UNORM = 54,    // a6xx.xml.h:92  RGB10A2 to the TP (fd6_format_table.c:202 FMT(R10G10B10A2_UNORM, ..., 10_10_10_2_UNORM_DEST))
     FMT6_10_10_10_2_UNORM_DEST = 55,   // a6xx.xml.h:93  ...and to the RB and the 2D engine's destination: the colour column
     FMT6_11_11_10_FLOAT = 66,      // a6xx.xml.h:97  R11G11B10 float, red in the low bits (fd6_format_table.c:216 VTC(R11G11B10_FLOAT, 11_11_10_FLOAT, WZYX))
