@@ -447,6 +447,17 @@ std::vector<uint8_t> readFile(const char* path) {
 }
 }  // namespace
 
+TEST(reflection_separates_device_and_threadgroup_slot_zero) {
+    if (!arcturus_engine_has_compiler()) return;
+    auto bc = readFile("out/host/kernels/tg_arg.bc");
+    CHECK(!bc.empty());
+    const char expected[] = "B\t0\t1\t1\t1\t4\t4\t1\tout\tuint\nG\t0\t4\t4\tt\t1\t1\n";
+    char text[sizeof expected] = {};
+    CHECK_EQ(arcturus_engine_function_reflection(bc.data(), bc.size(), nullptr, 0), int(sizeof expected - 1));
+    CHECK_EQ(arcturus_engine_function_reflection(bc.data(), bc.size(), text, sizeof text), int(sizeof expected - 1));
+    CHECK(std::memcmp(text, expected, sizeof text) == 0);
+}
+
 TEST(c_api_library_and_kernel) {
     // a library that does not hold together is refused with the reason
     uint8_t garbage[64] = {'M', 'T', 'L', 'B', 1, 0, 2, 0};

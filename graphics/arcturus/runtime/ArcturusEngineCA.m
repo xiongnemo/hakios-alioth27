@@ -1950,7 +1950,8 @@ hm_refl_bindings(NSData *air, NSString *function, BOOL typeInfo)
 			g->_arrayLength = 1;
 			g->_dataSize = hm_refl_uint(f, 2);
 			g->_alignment = hm_refl_uint(f, 3);
-			g->_used = YES;
+			g->_used = [f count] < 6 || hm_refl_uint(f, 5) != 0;
+			if ([f count] >= 7) g->_access = (MTLArgumentAccess)hm_refl_uint(f, 6);
 			[bindings addObject:g];
 			[g release];
 		}

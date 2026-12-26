@@ -1561,7 +1561,7 @@ translate_control_point_call(struct air_ctx *c, const struct air_inst *in)
  *        set itself (the members of what it points at follow, one deeper)
  *   T index count access used name type                         a texture
  *   S index count used name                                     a sampler
- *   G index size align name                                     threadgroup memory
+ *   G index size align name used access                         threadgroup memory
  *
  * count is the run of slots air.location_index gives (an array's length);
  * access is 0 read, 1 read-write, 2 write; used is 0 when the argument is
@@ -1696,6 +1696,10 @@ air_module_reflection(void *mem_ctx, const void *bitcode, size_t size, const cha
       ralloc_free(ctx);
       return -1;
    }
+   const struct air_function *fn = NULL;
+   if (entry->num_ops && entry->ops[0] && entry->ops[0]->kind == AIR_MD_VALUE &&
+       entry->ops[0]->value && entry->ops[0]->value->kind == AIR_VALUE_FUNCTION)
+      fn = (const struct air_function *)entry->ops[0]->value;
    const struct air_md *in_node = entry->num_ops > 2 ? entry->ops[2] : NULL;
    struct reflect_out o = { .len = 0, .cap = 256, .mem = mem_ctx };
    o.text = ralloc_size(mem_ctx, o.cap);
@@ -1716,8 +1720,20 @@ air_module_reflection(void *mem_ctx, const void *bitcode, size_t size, const cha
       }
       md_key_int(node, "air.arg_type_size", &bsize);
       md_key_int(node, "air.arg_type_align_size", &align);
-      md_key_int(node, "air.address_space", &as);
-      if (md_key(node, "air.indirect_buffer") >= 0 || md_key(node, "air.buffer") >= 0) {
+      /* A dynamic threadgroup allocation and a device buffer can legally share index
+       * zero. Match kernel lowering, including older AIR's pointer-only address space. */
+      uint64_t param = 0;
+      bool buffer = md_key(node, "air.buffer") >= 0;
+      if (!md_key_int(node, "air.address_space", &as) && buffer && fn && fn->args &&
+          md_int(node, 0, &param) && param < fn->num_args && fn->args[param].type &&
+          fn->args[param].type->kind == AIR_TYPE_POINTER)
+         as = fn->args[param].type->addrspace;
+      if ((buffer && as == 3) || md_key(node, "air.threadgroup") >= 0) {
+         reflect_append(&o.text, &o.len, &o.cap, o.mem, "G\t%llu\t%llu\t%llu\t%s\t%u\t%u\n",
+                        (unsigned long long)index, (unsigned long long)bsize,
+                        (unsigned long long)align, reflect_str(name), used, reflect_access(node));
+         count++;
+      } else if (md_key(node, "air.indirect_buffer") >= 0 || buffer) {
          bool set = md_key(node, "air.indirect_buffer") >= 0;
          uint64_t bs = 0;
          if (!bsize && md_key_int(node, "air.buffer_size", &bs))
@@ -1736,11 +1752,6 @@ air_module_reflection(void *mem_ctx, const void *bitcode, size_t size, const cha
       } else if (md_key(node, "air.sampler") >= 0) {
          reflect_append(&o.text, &o.len, &o.cap, o.mem, "S\t%llu\t%llu\t%u\t%s\n", (unsigned long long)index,
                         (unsigned long long)slots, used, reflect_str(name));
-         count++;
-      } else if (md_key(node, "air.threadgroup") >= 0) {
-         reflect_append(&o.text, &o.len, &o.cap, o.mem, "G\t%llu\t%llu\t%llu\t%s\n",
-                        (unsigned long long)index, (unsigned long long)bsize,
-                        (unsigned long long)align, reflect_str(name));
          count++;
       }
    }
