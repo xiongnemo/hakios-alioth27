@@ -2247,7 +2247,12 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool spli
     CacheWriter w;
     w.u32(kKernelCacheMagic);
     w.u32(a6xx::kChipId);
-    w.raw(&k.kernel, sizeof(k.kernel));
+    // The loader rebinds these to its own buffers. Never persist process
+    // addresses, which would also make identical kernels different seeds.
+    Kernel disk = k.kernel;
+    disk.name = disk.source = nullptr;
+    disk.words = disk.immediates = nullptr;
+    w.raw(&disk, sizeof(disk));
     w.u32(uint32_t(k.words.size()));
     w.raw(k.words.data(), k.words.size() * 4);
     w.u32(uint32_t(k.immediates.size()));

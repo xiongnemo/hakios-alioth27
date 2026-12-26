@@ -1895,10 +1895,16 @@ TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
             if (f != nullptr) {
                 uint32_t header[2] = {};
                 CHECK_EQ(fread(header, sizeof(header[0]), 2, f), size_t(2));
-                fclose(f);
                 CHECK_EQ(header[1], chip);
                 if (header[0] == 0x53434d48) stages++;
-                if (header[0] == 0x4b434d48) kernels++;
+                if (header[0] == 0x4b434d48) {
+                    kernels++;
+                    Kernel disk{};
+                    CHECK_EQ(fread(&disk, sizeof(disk), 1, f), size_t(1));
+                    CHECK(!disk.words && !disk.immediates && !disk.name && !disk.source);
+                    CHECK(disk.numWords != 0);
+                }
+                fclose(f);
             }
             std::printf("       chip=%08x file=%s\n", chip, e->d_name);
             remove(path.c_str());
