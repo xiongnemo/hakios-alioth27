@@ -149,6 +149,24 @@ To measure: `metal_fps=1` (every two seconds), `metal_fps=timeline` (a heavy fra
 this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `sweep -a MODULE.air -k 0=HEX -c ...`
 (`HAKIOS_METAL_PHASES=1` times each phase).
 
+## Testing four samples per pixel
+
+Boot with `metal_max_samples=4 metal_fps` to enable 4x MSAA. The device then advertises 1, 2 and 4 samples.
+Its heap plans, texture allocation, fragment compiler and render pipeline all use the requested count.
+The device reads its limit once at creation. A local `/private/var/tmp/hakios-max-samples` containing
+`2` or `4` overrides the boot argument. Restart the application after changing that file.
+
+The default and `metal_max_samples=2` keep the cheaper two-sample path for Maps. The device advertises
+only 1 and 2 samples. A client that requests four anyway gets a two-sample target and pipeline. The texture
+reports its actual count. Invalid counts such as 3 or 8 are refused in either mode.
+
+With `metal_fps` the first four-sample query and allocation in each process report the answer and backing
+sample count. Check for `msaa: supports 4 samples per pixel: YES` and `msaa: requested 4, allocated 4 samples per pixel`.
+Also verify a resolved 64×64 white triangle on black. For an edge on `x = y`, the interior must be white,
+the exterior black and the diagonal must include grey pixels. The two 2x sample locations both lie on that
+diagonal, so the two-sample control has no grey edge. The engine probe's `9ms` case also checks the two-sample
+path at slope 0.625. Host tests cover the policy and backing allocation. Pixel coverage requires the GPU.
+
 ## What is next
 
 - **Opening and closing an app.** The rasterized wallpaper is drawn again into its 896x1856 texture, by the path

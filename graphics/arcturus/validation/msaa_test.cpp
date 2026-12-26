@@ -1,0 +1,56 @@
+// Exercise the plug-in's sample-count policy without Mesa or a Metal framework.
+#include "arcturus-engine/arcturus_engine.h"
+#include "arcturus-engine/msaa_policy.h"
+#include "test.hpp"
+
+#include <cstdint>
+#include <initializer_list>
+
+TEST(msaa_caps_do_not_convert_unsupported_counts_to_two) {
+    CHECK_EQ(hm_msaa_limit(nullptr, nullptr), 2u);
+    CHECK_EQ(hm_msaa_limit("", ""), 2u);
+    CHECK_EQ(hm_msaa_limit("2", "4\n"), 4u);
+    CHECK_EQ(hm_msaa_limit("4", "2\r\n"), 2u);
+    CHECK_EQ(hm_msaa_limit("2", "4x"), 2u);
+    CHECK_EQ(hm_msaa_limit("4", "22"), 4u);
+    CHECK_EQ(hm_msaa_limit("40", "0"), 2u);
+    CHECK_EQ(hm_msaa_limit("4", ""), 4u);
+    for (unsigned limit : {2u, 4u}) {
+        for (unsigned asked : {1u, 2u}) {
+            CHECK(hm_supports_samples(limit, asked));
+            CHECK_EQ(hm_target_samples(limit, asked), asked);
+        }
+        CHECK_EQ(hm_supports_samples(limit, 4), limit == 4);
+        CHECK_EQ(hm_target_samples(limit, 4), limit);
+        for (uint64_t asked : {0ull, 3ull, 8ull, 0x100000004ull}) {
+            CHECK(!hm_supports_samples(limit, asked));
+            CHECK_EQ(hm_target_samples(limit, asked), 0u);
+        }
+    }
+}
+
+// The diagonal in the 64x64 BGRA8 resolve test passes through both 2x sample
+// locations. Claiming 4x while allocating 2x loses all the intermediate pixels.
+// Check the plan and GPU allocation here. The on-device probe 9ms checks coverage.
+TEST(msaa_four_sample_opt_in_reaches_the_heap_plan_and_gpu_allocation) {
+    arcturus_engine_device* d = arcturus_engine_open_fake();
+    CHECK(d != nullptr);
+    if (d == nullptr) return;
+    const unsigned usage = ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET;
+    for (const char* cap : {"", "2", "4"}) {
+        const unsigned limit = hm_msaa_limit(cap, nullptr);
+        const unsigned expected = *cap ? unsigned(*cap - '0') : 2u;
+        CHECK_EQ(hm_supports_samples(limit, 4), expected == 4);
+        const unsigned samples = hm_target_samples(limit, 4);
+        uint64_t planned = 0;
+        CHECK_EQ(arcturus_engine_texture_plan_bytes(4, 80, 64, 64, 1, 1, samples, usage, &planned), 0);
+        CHECK_EQ(planned, 64u * 64 * 4 * expected);
+        arcturus_engine_texture* ms = arcturus_engine_texture_new_multisample(d, 80, 64, 64, samples, usage);
+        CHECK(ms != nullptr);
+        if (ms == nullptr) continue;
+        CHECK_EQ(arcturus_engine_texture_samples(ms), expected);
+        CHECK_EQ(arcturus_engine_texture_allocated_bytes(ms), planned);
+        arcturus_engine_texture_free(ms);
+    }
+    arcturus_engine_close(d);
+}

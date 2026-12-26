@@ -111,6 +111,7 @@
 #include <unistd.h>
 
 #include "arcturus-engine/arcturus_engine.h"
+#include "arcturus-engine/msaa_policy.h"
 #include "ca_paths.h"
 
 static void hm_prewarm_start(void);
@@ -579,6 +580,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	io_service_t _acceleratorService;        /* the IOAcceleratorES service Metal handed us */
 	arcturus_engine_device *_gpu;               /* arcturus-engine's device: the kernel's HakiosGPU client */
 	struct MTLTargetDeviceArch _target;      /* answered by pointer: see -targetDeviceInfo */
+	unsigned _hmMaxSamples;                  /* fixed for the lifetime of this device, including its pipeline workers */
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
 	NSString *_name;
@@ -641,7 +643,6 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540), which it answers */
 	void *_deallocBytes;
 	NSUInteger _deallocLength;
-	NSUInteger _askedSamples;           /* a multisample texture given fewer samples than asked (hm_target_samples): what it answers */
 	MTLPixelFormat _askedFormat;        /* a Depth16Unorm texture, kept as Depth32Float (hm_depth16): the format it answers */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device texture:(arcturus_engine_texture *)texture
@@ -661,7 +662,6 @@ static void hm_fps_waited(double seconds);   /* metal_fps: time in -waitUntilCom
 static void hm_fps_drew(double seconds, unsigned cpu);   /* metal_fps: our time in a draw call */
 static void hm_fps_core(double seconds);   /* metal_fps: the core's time in a draw call */
 static BOOL hm_fps_on(void);                          /* metal_fps: command buffers timed pass by pass */
-static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_samples: the samples a multisample target is given */
 #define HM_CACHE_DIR  "/private/var/db/arcturus-engine-cache"     /* compiled stages, kept across boots by var_store */
 /* where the small image is mounted, every path of it below: /hakios as common's mkimage26.py mounts it; a tree that mounts
  * it elsewhere says so when it builds the plug-in (-DHM_IMAGE_ROOT=...) -- with the path written out, the seed of the
@@ -683,7 +683,6 @@ static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N:
 - (BOOL)hakiosMemoryless;         /* asked for with MTLStorageModeMemoryless */
 - (BOOL)hakiosApplySwizzle:(MTLTextureSwizzleChannels)swizzle;
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
-- (void)hakiosAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 - (void)hakiosAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
 @end
 
@@ -3126,6 +3125,22 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 	return true;
 }
 
+/* Read both switches once. A change takes effect on the next device, never between
+ * heap sizing, creating a texture and compiling its pipeline (possibly asynchronously). */
+static unsigned
+hm_device_sample_limit(void)
+{
+	char boot[8] = {0}, file[8] = {0};
+	hm_boot_arg_value("metal_max_samples=", boot, sizeof(boot));
+	const int fd = open("/private/var/tmp/hakios-max-samples", O_RDONLY);
+	if (fd >= 0) {
+		const ssize_t n = read(fd, file, sizeof(file));
+		close(fd);
+		if (n <= 0 || (size_t)n == sizeof(file) || memchr(file, '\0', (size_t)n) != NULL) file[0] = '\0';
+	}
+	return hm_msaa_limit(boot, file);
+}
+
 /* The stage timings follow the plug-in into the console even in apps whose stderr is /dev/null. */
 static void
 hm_phase_log(const char *line)
@@ -3443,6 +3458,7 @@ hm_shared_cache_parent(const char *dir)
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
 	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
+	_hmMaxSamples = hm_device_sample_limit();
 	_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#x)", arcturus_engine_chip_name(chip), chip];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
@@ -3458,6 +3474,7 @@ hm_shared_cache_parent(const char *dir)
 		 arcturus_engine_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
 		 _targetName);
 	hm_print("cache: chip=0x%08x generation=%08x\n", chip, arcturus_engine_cache_generation());
+	if (hm_fps_on()) hm_print("msaa: maximum %u samples per pixel\n", _hmMaxSamples);
 	hmd_install();
 	return self;
 }
@@ -4419,13 +4436,13 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260) is the stencil "
 						  "format served", (unsigned long)[d stencilAttachmentPixelFormat]];
 	}
-	if ([d rasterSampleCount] != 1 && [d rasterSampleCount] != 2 && [d rasterSampleCount] != 4) {
+	if (!hm_target_samples(_hmMaxSamples, [d rasterSampleCount])) {
 		return [NSString stringWithFormat:@"rasterSampleCount %lu; 1, 2 and 4 samples are served", (unsigned long)[d rasterSampleCount]];
 	}
 	/* the vertex descriptor is not judged here: it is handed to arcturus-engine after the compile (hm_set_vertex_descriptor),
 	 * which knows which attributes the vertex function reads and refuses an unserved one at the draw, by name */
 	if ([d isAlphaToCoverageEnabled] || [d isAlphaToOneEnabled]) {
-		return @"alphaToCoverage or alphaToOne is enabled; neither is served (no MSAA, no blend state)";
+		return @"alphaToCoverage or alphaToOne is enabled; neither is served";
 	}
 	if (![d isRasterizationEnabled]) {
 		return @"rasterizationEnabled is NO; a pipeline that rasterizes nothing has nothing to draw here (no stream-out)";
@@ -4564,6 +4581,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	if (!arcturus_engine_has_compiler()) {
 		return [self hakiosRefuse:error what:"a render pipeline" why:@"libarcturus-engine was built without the compiler (make ios MESA=1)"];
 	}
+	const unsigned samples = hm_target_samples(_hmMaxSamples, [descriptor rasterSampleCount]);
 	vs = [descriptor vertexFunction];
 	fs = [descriptor fragmentFunction];
 	if (![vs respondsToSelector:bitcode] || (fs != nil && ![fs respondsToSelector:bitcode])) {
@@ -4601,7 +4619,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		 * shores and hillshade blend with what is under them by fetching it) reads its own sample of it */
 		program = arcturus_engine_program_new_bitcode_samples([vsAir bytes], [vsAir length], vsConstants, vsCount,
 								   fsAir != nil ? [fsAir bytes] : NULL, fsAir != nil ? [fsAir length] : 0, fsConstants,
-								   fsCount, linked, linkedCount, format, (unsigned)hm_target_samples([descriptor rasterSampleCount]));
+								   fsCount, linked, linkedCount, format, samples);
 		if (hm_phases_on()) {
 			hm_print("pipeline: render name=%.96s total_ms=%.3f\n",
 				 program != NULL ? arcturus_engine_program_name(program) : "refused", (hm_now() - linkBegan) * 1e3);
@@ -4639,7 +4657,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 							       format, fc, arcturus_engine_error()]];
 		}
 	}
-	arcturus_engine_program_set_samples(program, (unsigned)hm_target_samples([descriptor rasterSampleCount]));   /* 1, 2 or 4: judged above */
+	arcturus_engine_program_set_samples(program, samples);   /* 1, 2 or 4: judged above */
 	if (!hm_set_vertex_descriptor(program, [descriptor vertexDescriptor])) {
 		NSString *why2 = [NSString stringWithFormat:@"the vertex descriptor: %s", arcturus_engine_error()];
 		arcturus_engine_program_free(program);
@@ -4963,45 +4981,6 @@ hm_refuse_texture(NSString *why)
  * read-only textures are most of what its heavy frames read, and compressed they read in half the time (probe "UBWC").
  * Boot-arg metal_noubwc makes every texture linear as before.
  */
-/*
- * The samples a multisample render target and a pipeline drawing into it are given: 2 where 4 are asked, unless boot-arg
- * metal_max_samples=4 -- or while /private/var/tmp/hakios-max-samples holds "4" ("2" the other way), read at each such
- * texture and pipeline, so that an application started again after it changes takes it. Maps alone asks for 4 (its
- * map, 828 x 1792 with a Depth32Float_Stencil8 of as many samples, whatever -supportsSampleCount: answers): its pass
- * was more than half the GPU's time in a frame while it panned (11.3 ms against the window server's 8.2), at 2 it is
- * 6.4 ms, its bins 56 not 112, and the panning 42 -> 60.5 frames a second (65 with gpu_fair_ms); the two screenshots
- * side by side differed in 0.17 % of their pixels, the clock most of them, and neither the user nor this eye told them
- * apart (26.11). The application is told the count it asked for -- the texture's -sampleCount and the pipeline as
- * described -- and the core draws, fetches and resolves with the one given, both sides alike.
- */
-static NSUInteger
-hm_target_samples(NSUInteger asked)
-{
-	static int boot = -1;
-
-	if (asked <= 2) {
-		return asked;
-	}
-	if (boot < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-		const char *at;
-
-		boot = 2;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_max_samples=")) != NULL) {
-			boot = atoi(at + strlen("metal_max_samples="));
-		}
-	}
-	int most = boot;
-	char word[8] = {0};
-	const int fd = open("/private/var/tmp/hakios-max-samples", O_RDONLY);
-	if (fd >= 0) {
-		if (read(fd, word, sizeof(word) - 1) > 0) most = atoi(word);
-		close(fd);
-	}
-	return most == 2 ? 2 : asked;
-}
-
 static BOOL
 hm_compress_ok(void)
 {
@@ -5214,9 +5193,10 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	}
 	/* a multisample texture is a render target of 2 or 4 samples a pixel, resolved at the end of its pass (the core's
 	 * arcturus_engine_texture_new_multisample refuses another count or use by name) */
-	if (([descriptor sampleCount] != 1) != ([descriptor textureType] == MTLTextureType2DMultisample)) {
-		return hm_refuse_texture([NSString stringWithFormat:@"%lu samples for texture type %lu; a count past 1 is a 2D multisample "
-							    "texture's (4) alone", (unsigned long)[descriptor sampleCount], (unsigned long)[descriptor textureType]]);
+	const unsigned samples = hm_target_samples(_hmMaxSamples, [descriptor sampleCount]);
+	if (!samples || (samples != 1) != ([descriptor textureType] == MTLTextureType2DMultisample)) {
+		return hm_refuse_texture([NSString stringWithFormat:@"%lu samples for texture type %lu; 2 or 4 for a 2D multisample "
+							    "texture (4), 1 otherwise", (unsigned long)[descriptor sampleCount], (unsigned long)[descriptor textureType]]);
 	}
 	if ([descriptor depth] != 1 && [descriptor textureType] != MTLTextureType3D) {
 		return hm_refuse_texture([NSString stringWithFormat:@"depth %lu for a 2D texture (it has depth 1)", (unsigned long)[descriptor depth]]);
@@ -5310,8 +5290,14 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		/* drawn into and resolved, never read or written by a shader here: the shader bits Metal's Unknown default
 		 * gives are dropped rather than refused */
 		texture = arcturus_engine_texture_new_multisample(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
-							       (unsigned)[descriptor height], (unsigned)hm_target_samples([descriptor sampleCount]),
+							       (unsigned)[descriptor height], samples,
 							       (unsigned)(usage & ~(MTLTextureUsage)MTLTextureUsageShaderWrite));
+		if (texture != NULL && [descriptor sampleCount] == 4 && hm_fps_on()) {
+			static dispatch_once_t firstFour;
+			dispatch_once(&firstFour, ^{
+				hm_print("msaa: requested 4, allocated %u samples per pixel\n", arcturus_engine_texture_samples(texture));
+			});
+		}
 	} else if ([descriptor textureType] == MTLTextureType1DArray || [descriptor textureType] == MTLTextureTypeCubeArray ||
 		   [descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureType2DArray) {
 		/* the layered types, with their mip levels (each layer the chain of them). A cube's and a cube array's slices
@@ -5374,9 +5360,6 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		return nil;
 	}
 	if (!remap && memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
-	if (made != nil && [descriptor textureType] == MTLTextureType2DMultisample && hm_target_samples([descriptor sampleCount]) != [descriptor sampleCount]) {
-		[made hakiosAskedSamples:[descriptor sampleCount]];
-	}
 	return made;
 }
 
@@ -5726,15 +5709,17 @@ hm_refuse_sampler(NSString *why)
 
 /* The whole of -supportsTextureSampleCount: as well: _MTLDevice's is one instruction that tail-calls this selector
  * (iOS 27.2's Metal, 0x1a5b45acc -> 0x1a8088c20), so this must not ask that one back -- it would be the other half of
- * an endless loop. One sample and two: the core makes two- and four-sample targets and resolves them. Two, because
- * iOS 27's own wallpaper will not draw without it -- its scene renderer (MercuryPoster's Celosia) asks for two and,
- * told no, gives up ("MTLDevice does not support sampleCount: 2", the coordinator's setupFailed): the gallery's and
- * the editor's iOS 27 were black but for the clock. Not four: a yes there is an application choosing MSAA where it
- * chose none before, a change of its own to measure (VFX's colour ramps ask before they make a target), and one that
- * asks for four anyway (Maps) is drawn with two (hm_target_samples). */
+ * an endless loop. The wallpaper needs two. Advertise four only when the texture and the pipeline really use four. */
 - (BOOL)supportsSampleCount:(NSUInteger)count
 {
-	return count == 1 || count == 2;
+	const BOOL supported = hm_supports_samples(_hmMaxSamples, count);
+	if (count == 4 && _hmMaxSamples && hm_fps_on()) {
+		static dispatch_once_t firstQuery;
+		dispatch_once(&firstQuery, ^{
+			hm_print("msaa: supports 4 samples per pixel: %s\n", supported ? "YES" : "NO");
+		});
+	}
+	return supported;
 }
 
 /* MTLArgumentDescriptor members, in the layout the front end reads back (ArcturusArgumentEncoder) */
@@ -5783,7 +5768,7 @@ hm_refuse_sampler(NSString *why)
 	}
 	if (arcturus_engine_texture_plan_bytes((unsigned)type, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 					    (unsigned)[descriptor height], layers, (unsigned)[descriptor mipmapLevelCount],
-					    (unsigned)hm_target_samples([descriptor sampleCount]), (unsigned)usage, &bytes) != 0) {
+					    hm_target_samples(_hmMaxSamples, [descriptor sampleCount]), (unsigned)usage, &bytes) != 0) {
 		hm_print("refused: -heapTextureSizeAndAlignWithDescriptor: of %lux%lu, pixel format %lu, type %lu: %s; it answers 0 bytes\n",
 			 (unsigned long)[descriptor width], (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat],
 			 (unsigned long)type, arcturus_engine_error());
@@ -6135,8 +6120,7 @@ HM_REFUSES_OUT_LOUD
 	return type == MTLTextureType2DArray || type == MTLTextureType1DArray ? arcturus_engine_texture_depth(_texture) :
 	       type == MTLTextureTypeCubeArray ? arcturus_engine_texture_depth(_texture) / 6 : 1;
 }
-- (NSUInteger)sampleCount           { return _askedSamples != 0 ? _askedSamples : arcturus_engine_texture_samples(_texture); }
-- (void)hakiosAskedSamples:(NSUInteger)count { _askedSamples = count; }
+- (NSUInteger)sampleCount           { return arcturus_engine_texture_samples(_texture); }
 - (BOOL)isFramebufferOnly           { return NO; }    /* every texture here can be read back and written by the processor */
 - (BOOL)allowGPUOptimizedContents   { return _allowGPUOptimizedContents; }
 - (id)parentTexture                 { return _parent; }
