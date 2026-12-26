@@ -70,12 +70,13 @@ fb_alioth_dma(uint64_t phys, uint64_t bytes)
 	    bytes != 0 && bytes <= 0x100000000ULL - phys;
 }
 
-/* The alioth test loader claims 128 MiB from EFI immediately below the XNU
- * window and emits both fields before the payload. Accept only that handoff,
+/* The alioth test loader claims 128 MiB from EFI below the payload. The XNU
+ * window follows the 64 MiB payload (boot/src/conventions.h). Accept only the loader prefix,
  * never a physical address supplied by the payload. Retain the first 94 MiB.
  * The last 34 MiB can hold a 10 MiB copy and four 6 MiB compositor buffers. */
 #define FB_ALIOTH_POOL_BASE    0xede00000ULL
 #define FB_ALIOTH_POOL_END     0xf0000000ULL
+#define FB_ALIOTH_XNU_BASE     (FB_ALIOTH_POOL_END + 0x04000000ULL)
 #define FB_ALIOTH_COPY_SIZE    (10u << 20)
 #define FB_ALIOTH_SLOT_SIZE    (6u << 20)
 
@@ -83,7 +84,7 @@ static inline bool
 fb_alioth_pool_ok(const char *args, uint64_t base, uint64_t length)
 {
 	static const char prefix[] = "debug=0x8 lowdma=0xe8000000 lowdma_mb=128 ";
-	if (base != FB_ALIOTH_POOL_END || length != FB_ALIOTH_COPY_SIZE || !args ||
+	if (base != FB_ALIOTH_XNU_BASE || length != FB_ALIOTH_COPY_SIZE || !args ||
 	    strncmp(args, prefix, sizeof(prefix) - 1) != 0) {
 		return false;
 	}
