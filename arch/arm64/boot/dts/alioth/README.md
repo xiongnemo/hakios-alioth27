@@ -20,7 +20,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Buttons | `buttons-pmic` / `buttons=1` | Listed (written 2026-12-26), not yet run on the phone; the same PMIC peripherals as the POCO F4 |
 | Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Listed (written 2026-12-26), not yet run on the phone. `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes; `touch { coordinates }` are the panel's pixels |
 | Brightness | `backlight { }` / `backlight=` | Not tried |
-| GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Not listed: the A650 needs changes in `board/adreno.c` |
+| GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Listed (written 2026-12-26), not yet run on the phone. `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Sound, Wi-Fi (QCA6390), modem (SDX55), camera, NFC | | No driver on this branch yet |
 
@@ -34,10 +34,12 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
   comment: the keys' power-on block, the pin controller.
 - The layout follows the POCO F4 (`munch`) package of [olzhas0986](https://github.com/olzhas0986) (same SoC, PMICs,
   touch wiring and framebuffer address). The kernel fork in the same account has the pin blocks and the Adreno 650
-  changes this phone will need. Its pin controller in blocks, recount fix and arm64e CPU subtype fix are on this
-  branch as its own commits, with its author (`NOTICE.md`); its Adreno 650 commit is not yet (the first boot is
-  without the GPU). [hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q) (Galaxy S20 FE,
-  SM8250) shows the Adreno 650 under Metal.
+  changes this phone will need. Its pin controller in blocks, recount fix, arm64e CPU subtype fix and Adreno 650
+  commit are on this branch as its own commits, with its author (`NOTICE.md`).
+  [hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q) (Galaxy S20 FE, SM8250) shows the Adreno 650 under
+  Metal; its kernel fork computes the UBWC registers from the highest bank bit, as `board/adreno.c` does now.
+- `gpu { }` and `adreno { }`: the phone's tree (`qcom,kgsl-3d0`, `qcom,gmu`, `kgsl-smmu`, `pil_gpu_region`, the
+  speed bin's `qcom,gpu-pwrlevels`), with the 16.5 port's driver for this phone (`hakios.adreno.c`) beside it.
 
 ## What a boot needs besides this package
 

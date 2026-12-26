@@ -18,7 +18,7 @@
 		dispcc-mdss-ahb-cbcr = <0x2080>; // disp_cc_mdss_ahb_clk
 		dispcc-mdss-pclk0-cbcr = <0x2004>; // disp_cc_mdss_pclk0_clk
 		dispcc-mdss-mdp-cbcr = <0x200c>; // disp_cc_mdss_mdp_clk
-		// gcc-xo-div4-cbcr = <0x4300c>; // for the GPU's frequency counter: a key this kernel does not have yet
+		gcc-xo-div4-cbcr = <0x4300c>;   // gcc_xo_div4_clk, the GPU's frequency counter's time base (as on the POCO F4)
 	};
 
 	display {
@@ -79,18 +79,19 @@
 
 	// The GPU's blocks, for the feature "gpu-a660" (an Adreno 650 here), from the phone's tree: qcom,kgsl-3d0@3d00000
 	// (reg "rscc"), qcom,gmu@3d6a000 (reg "kgsl_gmu_pdc_cfg"), qcom,gpucc@3d90000, kgsl-smmu@3da0000 (0x10000 long).
-	// Left commented: board/adreno.c runs the A660 family's sequence, and the A650 needs more than these addresses
-	// (the POCO F4's kernel fork has what it needed).
-	// adreno {
-		// gpu = <0x03d00000>;
-		// gmu = <0x03d6a000>;
-		// gpucc = <0x03d90000>;
-		// cx-misc = <0x03d9e000>;      // not in this tree: the A660 SoCs' place
-		// rscc = <0x03de0000>;
-		// smmu = <0x03da0000>;
-		// pdc = <0x0b290000>;
-		// qfprom = <0x00780000>;
-	// };
+	// board/adreno.c runs the A650 by its chip ID (the POCO F4's kernel fork's commit, and what the 16.5 port does on
+	// this phone); the same addresses as the POCO F4's package. Written 2026-12-26, not yet run with this kernel.
+	adreno {
+		gpu = <0x03d00000>;
+		gmu = <0x03d6a000>;
+		gpucc = <0x03d90000>;
+		cx-misc = <0x03d9e000>;         // not in this tree: the A660 SoCs' place, as on the POCO F4
+		rscc = <0x03de0000>;
+		smmu = <0x03da0000>;
+		smmu-size = <0x10000>;          // kgsl-smmu@3da0000's reg
+		pdc = <0x0b290000>;
+		qfprom = <0x00780000>;          // qfprom@780000, the fuses of the board's gpu { } speed-fuse
+	};
 
 	// Temperature, for a board's thermal { }.
 	thermal {

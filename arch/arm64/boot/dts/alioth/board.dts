@@ -14,7 +14,9 @@
 	// them, not yet run on the phone: the keys (buttons-pmic) and the touch screen (touch-ft3658u; the kernel
 	// reaches SM8250's pin blocks now: soc.dtsi, pins { }). Neither driver starts unless a boot argument asks:
 	// touchscreen=1 starts the touch screen, and the keys with it where no buttons= is given; buttons=1 the keys.
-	features = "buttons-pmic", "touch-ft3658u";
+	// The GPU (gpu-a660: an Adreno 650 here, gpu { } below), listed 2026-12-26, not yet run on the phone: it
+	// starts with gpu=1 alone, and its firmware in the small image's fw/.
+	features = "buttons-pmic", "touch-ft3658u", "gpu-a660";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -92,20 +94,44 @@
 		header-version = <1>;
 	};
 
+	// The GPU, for the feature "gpu-a660": an Adreno 650 (chip 0x06050002, qcom,kgsl-3d0 in the phone's tree), from
+	// that tree and Linux's adreno-gpulist / a6xx_catalog entry for the A650, laid out after the POCO F4 package's
+	// gpu { } (the same chip) and checked against the 16.5 port's driver, which runs this phone's GPU
+	// (hakios.adreno.c). Written 2026-12-26, not yet run with this kernel.
+	gpu {
+		model = "Adreno 650";
+		chip-id = <0x06050002>;         // qcom,chipid
+		firmware = "fw";                // the small image's fw/: a650_gmu.bin, a650_sqe.fw, this phone's a650_zap.*
+		firmware-prefix = "a650";
+		gmem-kb = <1152>;               // 0x120000 bytes (the A650's gmem_size; the 16.5 port tells Mesa 1179648)
+		primitive-fifo = <0x00300200>;  // the A650's prim_fifo_threshold (the 16.5 port writes 0x00300200 too)
+		hang-cycles = <0x1fffff>;
+		speed-fuse = <0x19b>;           // qfprom gpu_speed_bin@419b: bits 5-7 of the corrected copy's 0x19b
+		gaming-fuse = <0x19b>;          // (the A650 has none; board/adreno.c does not read it on the A650)
+		highest-bank-bit = <16>;        // qcom,highest-bank-bit (LPDDR5): the UBWC registers' bank field 3
+		gcc-debug-gpucc = <0x163>;      // the GPU clock controller in GCC's debug multiplexer (the POCO F4's value)
+		zap-memory = <0x8681a000>;      // reserved-memory pil_gpu_region@8681a000 (a K40 on HyperOS 1.0 has it at
+		zap-memory-size = <0x2000>;     // 0x8c41a000: boot-arg soc_pil_gpu=0x8c41a000 there)
+		// qcom,gpu-pwrlevels of speed bin 2 (this phone's: 305 to 670 MHz in seven), five of them, with their
+		// qcom,level; the slowest is the one it runs at until a boot has shown it working
+		speeds-khz = <305000 400000 490000 587000 670000>;
+		speed-levels = <64 128 192 256 320>;
+		default-speed = <1>;
+	};
+
 	// Left out on purpose, for now:
 	//   storage { }  this phone has no darwin partition: its system image is an Android DSU image (the loader's
 	//                partition "dsu", the kernel's /dev/ufs_dsu)
-	//   gpu { }      an Adreno 650, chip 0x06050002, speed bin 2 on this phone (370 to 670 MHz); the zap shader's
-	//                region is to come from the phone's tree (pil_gpu_region), not from board/adreno.c
 	//   thermal { }, screen { }: after the first boot
 
 	// what this phone's own bootloader answers to `fastboot getvar product` (read 2026-12-12 in ABL): ./bench
 	// starts nothing on a phone that answers another name. The block takes all three keys (tools/boards.py check):
 	// until the first boot, the most cautious plain run -- one core, and the GPU off (Darwin drawn in software, as
-	// upstream's first home screens were); both to be raised from what that boot shows
+	// upstream's first home screens were); both to be raised from what that boot shows. No argument for the GPU:
+	// board/adreno.c starts it with gpu=1 (or adreno=N) only, so without one it stays off as with gpu=0.
 	boot {
 		fastboot-product = "alioth";
 		cpus = <1>;
-		bootargs = "gpu=0";
+		bootargs = <>;
 	};
 };

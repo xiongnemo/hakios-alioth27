@@ -66,8 +66,14 @@ full, said by Darwin's power source in minutes from the charge and an averaged c
 The POCO F4 (munch, Snapdragon 870) port of olzhas0986 (https://github.com/olzhas0986, its kernel fork of this tree,
 under the same terms): a pin controller in blocks (`drivers/board/tlmm.h`, the SoC file's `pins { tiles; tile-of }` in
 `tools/boards.py`), recount's arrays as long as the highest kind of CPU (`kernel/patches/0004-mach.patch`), and the new
-arm64e CPU subtype for the files theos' ld64 links (`darwin/userland/env.sh`): its commits, taken with their author on
-the branch of the Redmi K40 (`arch/arm64/boot/dts/alioth`).
+arm64e CPU subtype for the files theos' ld64 links (`darwin/userland/env.sh`), and the Adreno 650 in
+`drivers/board/adreno.c` (the firmware prefix, the A650's clock controller without the hub, its debug selectors, the
+3D core's stream match with mask 0x401; `smmu-size`, `gcc-xo-div4-cbcr`): its commits, taken with their author on the
+branch of the Redmi K40 (`arch/arm64/boot/dts/alioth`).
+
+The Galaxy S20 FE (r8q, SM8250) port of LeSteakDePoulet (https://github.com/LeSteakDePoulet, its kernel fork of this
+tree, branch r8q-stm-fts): the UBWC registers computed from the board's highest bank bit (`drivers/board/adreno.c`,
+step 20), as it does.
 
 ## Excluded from this repository
 
