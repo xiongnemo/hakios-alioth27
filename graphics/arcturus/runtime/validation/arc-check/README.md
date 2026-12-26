@@ -40,21 +40,58 @@ clear/blit, omit `--compute` from the job and use `verify.py --mode clear`.
 A skipped computation cannot pass the normal test. Missing end markers,
 including an interrupted compilation, fail verification.
 
+## Add the UIKit bundle to a RAM test image
+
+The system image's existing `/Applications` directory is scanned at startup.
+Use a fresh RAM boot without a persistent LaunchServices database. The
+following Linux host commands require a C compiler, zlib, libcrypto, ldid,
+and apfsprogs' apfsck on PATH. Keep all images and SDKs local.
+
+```sh
+bundle=$OBJ/arc-check/ArcCheck.app
+python3 -I -B "$check/test_image.py" "$bundle"
+python3 -I -B "$check/system_image.py" "$base" "$bundle"
+python3 -I -B "$check/system_image.py" "$base" "$bundle" --output "$candidate"
+RC_JOBS="$check/rc.ui" bash darwin/userland/root26-darwin.sh
+```
+
+Set `base` to the original unsealed, unencrypted `mkapfs.py` System test
+image. Set `candidate` to a **new** path. Leave room on the host for one
+additional copy of the base image. The command without `--output` computes
+the entire APFS transaction in memory to check for sufficient blocks. It
+creates no image. With `--output`, the tool merges those blocks into one
+sequential copy. Only after `apfsck -cw` and a byte comparison through the
+independent Python APFS reader does the new path appear. Existing destinations
+and previously present apps are refused. The source stays read-only.
+
+The same helper accepts other small, self-built `.app` directories with a
+code directory, an executable, an Info.plist and optionally nested resources,
+up to 1 MiB combined. No symlinks. Available APFS space can impose a smaller
+limit. This packages files only. Signing and device policy still determine
+whether LaunchServices can register and open them.
+
 ## Foreground and resume
 
-`$OBJ/arc-check/ArcCheck.app` is a local UIKit bundle with an ad hoc executable
-and no special entitlements. For the foreground test, deploy it as an app
-using the test system's normal local installation process. The small-image
-command above only runs the console binary. For this separate run omit the
-console job. For an installed app under the user application containers, test
-with `metal_apps=1` and **without** the ArcCheck process override to exercise
-normal device selection. For a system app, retain the process override.
+Run the candidate system image with the new small image on a passcode-free
+test screen. Keep `gpu=1 metal=1 metal_procs=ArcCheck keep_words=ArcCheck`.
+Use only the UI job for this run. It swipes up after 180 seconds, asks
+SpringBoard to open `com.hakios.ArcCheck`, then returns home and reopens it
+after 120 seconds. Capture the screen every 30 seconds. The executable
+reports first activation, background transition and reactivation. A new
+process on the second launch fails the resume check.
 
-For an unattended test on a passcode-free lock screen, select `RC_JOBS="$check/rc.ui"`.
-It swipes up after 180 s, opens the bundle by identifier 10 s later,
-then returns home and reopens it after 120 s. Confirm a green field on the
-first activation and blue on the second, with the cycle number incremented,
-and run `verify.py --mode resume` on the log. This requires the same process
-across both cycles. Use `--mode ui` for a single foreground launch.
-Command completion only confirms a presentation request. The two visible
-frames need screenshot or panel confirmation separately.
+```sh
+python3 -I -B "$check/verify.py" "$log" --mode resume --shots
+```
+
+Use a final `k27-*-run.log` with the runner's unmodified `-shot-*.png` files
+beside it. The check requires a green field and then a blue field from
+that run in addition to the ordered GPU markers. Use `--mode ui` for a
+single foreground launch without checking screenshots. If only the
+rwtouch request is logged, check registration and launch errors before
+investigating the GPU.
+
+The system path exercises the explicit process list. To test automatic
+device selection separately, install the app through a supported user
+application workflow, enable `metal_apps=1`, and omit the ArcCheck process
+override. Keep the same resume and screen checks.

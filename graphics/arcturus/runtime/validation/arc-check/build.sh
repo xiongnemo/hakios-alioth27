@@ -16,7 +16,8 @@ $DYN "${flags[@]}" -DARC_UI -framework UIKit -framework CoreGraphics -o "$out/Ar
 cp "$here/Info.plist" "$out/ArcCheck.app/"
 for binary in "$out/ArcCheck" "$out/ArcCheck.app/ArcCheck"; do
 	pac_strip "$binary"
-	"$LDID" -S "$binary"
 	file "$binary"
 done
+"$LDID" -S "$out/ArcCheck"
+"$LDID" -S -Icom.hakios.ArcCheck "$out/ArcCheck.app/ArcCheck"
 printf 'EXTRA_BIN=%q RC_JOBS=%q\n' "$out/ArcCheck" "$here/rc.jobs"
