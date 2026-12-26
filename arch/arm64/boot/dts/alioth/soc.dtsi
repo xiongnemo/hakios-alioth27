@@ -23,7 +23,10 @@
 
 	display {
 		dsi0 = <0x0ae94000>;            // the first DSI controller (cell-index 0), reg "dsi_ctrl"
-		intf1 = <0x0ae6b800>;           // optional, for "display-scan": the same node's reg "mdp_intf_base"
+		intf1 = <0x0ae6b800>;           // INTF1, with the command panel's tear counter
+		scanout-pipe = <0x0ae05000>;   // VIG0 on DPU 6
+		ctl0 = <0x0ae02000>;
+		scanout-flush-bit = <0>;
 	};
 
 	// The SoC's own pins (TLMM). The generator took the audio subsystem's pin controller (0x033c0000). The SoC's is

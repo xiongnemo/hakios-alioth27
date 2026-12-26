@@ -16,7 +16,14 @@
 	// touchscreen=1 starts the touch screen, and the keys with it where no buttons= is given; buttons=1 the keys.
 	// The GPU (gpu-a660: an Adreno 650 here, gpu { } below), listed 2026-12-26, not yet run on the phone: it
 	// starts with gpu=1 alone, and its firmware in the small image's fw/.
-	features = "buttons-pmic", "touch-ft3658u", "gpu-a660";
+	// fb_alioth_flip defaults off. The generic clock-enabling path stays disabled on this board.
+	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan";
+
+	screen {
+		statusbar-leading-shift = <0>;
+		// The smaller cont_splash_region from the board DT. Only the firmware frame is used here.
+		flip-region = <0x2300000>;
+	};
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -122,7 +129,7 @@
 	// Left out on purpose, for now:
 	//   storage { }  this phone has no darwin partition: its system image is an Android DSU image (the loader's
 	//                partition "dsu", the kernel's /dev/ufs_dsu)
-	//   thermal { }, screen { }: after the first boot
+	//   thermal { }: after the first boot
 
 	// what this phone's own bootloader answers to `fastboot getvar product` (read 2026-12-12 in ABL): ./bench
 	// starts nothing on a phone that answers another name. The block takes all three keys (tools/boards.py check):

@@ -4651,6 +4651,159 @@ out:
 static bool scan_ready, scan_video;
 
 /*
+ * The K40 uses DPU 6 in command mode. No clock votes, DSI commands or control writes here.
+ * INTF1's tear counter counts panel edges and its frame counter counts transfers. Neither
+ * measures how many different frames the compositor supplies. Layout as on the same panel
+ * in the alioth display driver (alioth_dsi.c, alioth_dpu_probe and the half-second TE test).
+ */
+#define ALIOTH_TEAR_SYNC        0x288
+#define ALIOTH_TEAR_COUNT       0x298
+#define ALIOTH_TEAR_LINE        0x2b0
+#define ALIOTH_AUTOREFRESH      0x2b4
+
+struct alioth_display {
+	vm_offset_t gcc_ahb, gdsc, ahb, intf, vig, ctl;
+};
+static struct alioth_display alioth_scan;
+
+static bool
+alioth_board(const struct hakios_board *b)
+{
+	return b != NULL && b->name != NULL && strcmp(b->name, "alioth") == 0;
+}
+
+static bool
+alioth_layout(const struct hakios_board *b)
+{
+	return alioth_board(b) && b->soc != NULL && strcmp(b->soc, "sm8250") == 0 &&
+	    (b->features & HAKIOS_HAS_DISPLAY_SCAN) && b->backlight.type == HAKIOS_BACKLIGHT_DCS &&
+	    !b->backlight.video_mode && b->backlight.dsi == 0x0ae94000 &&
+	    b->clocks.gcc == 0x00100000 && b->clocks.gcc_disp_ahb_cbcr == 0xb00c &&
+	    b->clocks.dispcc == 0x0af00000 && b->clocks.dispcc_mdss_gdscr == 0x3000 &&
+	    b->clocks.dispcc_mdss_ahb_cbcr == 0x2080 && b->display.intf == 0x0ae6b800 &&
+	    b->display.scanout_pipe == 0x0ae05000 && b->display.ctl0 == 0x0ae02000 &&
+	    b->display.scanout_flush_bit == 0;
+}
+
+/* Bit 31 reports an inactive clock even on some enabled branches. In that case stop. */
+static bool
+alioth_clocked(const struct alioth_display *d)
+{
+	return d->gcc_ahb && d->gdsc && d->ahb &&
+	    (rd(d->gcc_ahb) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE &&
+	    (rd(d->gdsc) & GDSC_POWER_ON) && (rd(d->ahb) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
+}
+
+static bool
+alioth_sixty(uint32_t edges, uint32_t frames, uint64_t us)
+{
+	/* A frame either side of the sampling window, with a little margin for the panel clock.
+	 * Never accept a short measurement, a stale counter, or a panel outrunning the transfers. */
+	return us >= 450000 && us <= 1000000 &&
+	    edges * 1000000ull >= us * 56 && edges * 1000000ull <= us * 64 &&
+	    frames * 1000000ull >= us * 56 && frames * 1000000ull <= us * 64 &&
+	    (edges > frames ? edges - frames : frames - edges) <= 1;
+}
+
+static bool
+alioth_measure(const struct hakios_board *b, struct alioth_display *d)
+{
+	vm_offset_t g, c, mdss, i;
+	uint32_t size, addr, stride, xy, out, layer, flush, sync, automatic, video, te, frame, edges, sent;
+	uint64_t start, us;
+	bool ok;
+
+	if (!alioth_layout(b)) {
+		return false;
+	}
+	g = ml_io_map(b->clocks.gcc, 0xc000);
+	c = ml_io_map(b->clocks.dispcc, 0x4000);
+	if (!g || !c) {
+		return false;
+	}
+	d->gcc_ahb = g + b->clocks.gcc_disp_ahb_cbcr;
+	d->gdsc = c + b->clocks.dispcc_mdss_gdscr;
+	d->ahb = c + b->clocks.dispcc_mdss_ahb_cbcr;
+	if (!alioth_clocked(d)) {
+		printf("alioth-scan: missing bus clock or power, no display registers read\n");
+		return false;
+	}
+	mdss = ml_io_map(0x0ae00000, 0x8000);
+	i = ml_io_map(b->display.intf & ~0xfffu, 0x1000);
+	if (!mdss || !i || !alioth_clocked(d)) {
+		return false;
+	}
+	d->vig = mdss + (b->display.scanout_pipe - 0x0ae00000);
+	d->ctl = mdss + (b->display.ctl0 - 0x0ae00000);
+	d->intf = i + (b->display.intf & 0xfffu);
+	size = rd(d->vig);
+	xy = rd(d->vig + 0x08);
+	out = rd(d->vig + 0x0c);
+	addr = rd(d->vig + 0x14);
+	stride = rd(d->vig + 0x24);
+	layer = rd(d->ctl);
+	flush = rd(d->ctl + 0x18);
+	printf("alioth-scan: VIG0 %ux%u xy %#x out %ux%u addr %#x stride %u format %#x CTL0 layer %#x flush %#x\n",
+	    size & 0xffff, size >> 16, xy, out & 0xffff, out >> 16, addr, stride & 0xffff,
+	    rd(d->vig + 0x30), layer, flush);
+	if (!alioth_clocked(d)) {
+		return false;
+	}
+	video = rd(d->intf);
+	sync = rd(d->intf + ALIOTH_TEAR_SYNC);
+	automatic = rd(d->intf + ALIOTH_AUTOREFRESH);
+	printf("alioth-scan: INTF1 timing %#x tear %#x autorefresh %#x write line %u\n",
+	    video, sync, automatic, rd(d->intf + ALIOTH_TEAR_LINE) & 0xffff);
+	if (!alioth_clocked(d)) {
+		return false;
+	}
+	te = rd(d->intf + ALIOTH_TEAR_COUNT) >> 16;
+	frame = rd(d->intf + 0xac);
+	start = now_us();
+	sleep_ms(500);
+	if (!alioth_clocked(d)) {
+		printf("alioth-scan: clock lost during measurement\n");
+		return false;
+	}
+	edges = ((rd(d->intf + ALIOTH_TEAR_COUNT) >> 16) - te) & 0xffff;
+	sent = rd(d->intf + 0xac) - frame;
+	us = now_us() - start;
+	ok = !video && (sync & (3u << 19)) == (3u << 19) && automatic == 0x80000001 &&
+	    size == ((2400u << 16) | 1080u) && xy == 0 && out == size && addr == 0x9c000000 &&
+	    (stride & 0xffff) == 4320 && (layer & 7) != 0 && !(flush & 1) && alioth_sixty(edges, sent, us);
+	printf("alioth-scan: %u TE %u INTF frames in %llu us, 60 Hz command path %s\n",
+	    edges, sent, us, ok ? "verified" : "unverified");
+	return ok;
+}
+
+/* Boot-arg alioth_scan_probe=1: on alioth sample VIG0, CTL0 and INTF1 for 500 ms without
+ * writing the display. This takes priority over flips and leaves scan tracking off. */
+static bool
+alioth_probe_only(void)
+{
+	uint32_t probe = 0;
+	return PE_parse_boot_argn("alioth_scan_probe", &probe, sizeof(probe)) && probe != 0;
+}
+
+/* fb_alioth_flip=1 or 2 requires a matching 60 Hz measurement at framebuffer start. Keep the read-only probe's mappings independent
+ * of scan tracking and never fall through to the general clock-enabling path on this board. */
+bool
+hakios_alioth_flip_ready(void)
+{
+	struct alioth_display d = { 0 };
+	uint32_t mode = 0;
+
+	if (alioth_probe_only() || !PE_parse_boot_argn("fb_alioth_flip", &mode, sizeof(mode)) ||
+	    (mode != 1 && mode != 2) || !alioth_measure(hakios_board(), &d)) {
+		return false;
+	}
+	alioth_scan = d;
+	scan_video = false;
+	scan_ready = true;
+	return true;
+}
+
+/*
  * A video panel (redwood's, display_probe() there: intf1's timing engine on, 476 clocks a line, 2432 lines a refresh at
  * 119.93 Hz, the picture's rows on lines 12 to 2411) is read out without pause: the line counter goes 0 to 2431 and
  * round again, a row read 12 lines after its number. What follows is the same -- a band of rows written between two
@@ -4667,6 +4820,9 @@ hakios_display_scan_start(void)
 {
 	uint32_t clock;
 
+	if (alioth_board(hakios_board())) {
+		return scan_ready && alioth_clocked(&alioth_scan);
+	}
 	if (scan_ready) {
 		return true;
 	}
@@ -4710,6 +4866,15 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
 {
 	if (!scan_ready) {
 		return false;
+	}
+	if (alioth_scan.intf) {
+		if (!alioth_clocked(&alioth_scan)) {
+			scan_ready = false;
+			return false;
+		}
+		*line = rd(alioth_scan.intf + ALIOTH_TEAR_LINE) & 0xffff;
+		*frame = rd(alioth_scan.intf + 0xac);
+		return true;
 	}
 	if (dispcc.base == 0 || (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF)) {
 		scan_ready = false;             /* somebody took the registers' clock: never read them again */
@@ -4840,7 +5005,10 @@ hakios_adreno_init(void)
 			} else printf("display-clocks: upstream clock disabled; not reading DISPCC\n");
 		}
 	}
-	if (PE_parse_boot_argn("display_probe", &only, sizeof(only)) && only) {
+	if (alioth_probe_only() && alioth_board(hakios_board())) {
+		struct alioth_display probe = { 0 };
+		(void)alioth_measure(hakios_board(), &probe);
+	} else if (PE_parse_boot_argn("display_probe", &only, sizeof(only)) && only) {
 		if (display_layout_known()) {
 			display_probe();
 		} else {

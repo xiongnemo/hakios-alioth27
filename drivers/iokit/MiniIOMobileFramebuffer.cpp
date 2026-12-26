@@ -249,8 +249,8 @@ static TUNABLE(uint32_t, gFps, "fb_fps", 1);
  * drawn into.
  */
 static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
-/* Boot-arg fb_alioth_flip=1: opt into checked 60 Hz VIG0 flips on alioth. 2 also allows the window server's
- * own surface after a copied frame has latched (fb_scanout=0 keeps copying). Default 0, firmware buffer alone. */
+/* Boot-arg fb_alioth_flip=0 keeps the firmware buffer (default), 1 opts into checked 60 Hz VIG0 flips
+ * on alioth, 2 additionally permits direct scanout after a copied frame has latched. */
 static TUNABLE(uint32_t, gAliothFlip, "fb_alioth_flip", 0);
 #define FLIP_BUFFERS            3
 #define FLIP_NONE               (~0u)

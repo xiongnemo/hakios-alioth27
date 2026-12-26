@@ -82,10 +82,24 @@ writes_to(vm_offset_t from, vm_offset_t to)
 static bool clock_runs[256];            /* which of the GPU clock controller's debug selections has a running clock */
 static bool frames_run;                 /* the display interface's frame counter moves between any two reads */
 static unsigned frame_reads;
+#define CMD_INTF 0x0ae6b800ul
+static unsigned cmd_reads, cc_reads, cmd_frames, cmd_edges;
 
 uint32_t
 hakios_test_rd(vm_offset_t address)
 {
+	if (address >= 0x0ae00000 && address < DISPCC) {
+		cmd_reads++;
+	}
+	if (address >= DISPCC && address < DISPCC + 0x4000) {
+		cc_reads++;
+	}
+	if (address == CMD_INTF + 0xac) {
+		return (cmd_frames++ & 1) ? 20 : 0xfffffff6u;
+	}
+	if (address == CMD_INTF + 0x298) {
+		return (cmd_edges++ & 1) ? 20u << 16 : 0xfff60000u;
+	}
 	if (address == INTF + 0xac) {           /* INTF_FRAME_COUNT */
 		frame_reads++;
 		if (frames_run && frame_reads < 100000) {
@@ -533,6 +547,65 @@ display_probe_bounded(void)
 	CHECK(logged("the interface's counters"), "and the probe got to its end: %s", log_text);
 }
 
+/* A command panel whose tear and transfer counters wrap while the probe sleeps. */
+static void
+alioth_probe(void)
+{
+	struct hakios_board b = {
+		.name = "alioth", .soc = "sm8250", .features = HAKIOS_HAS_DISPLAY_SCAN,
+		.backlight = { .type = HAKIOS_BACKLIGHT_DCS, .dsi = 0x0ae94000 },
+		.display = { .intf = CMD_INTF, .scanout_pipe = 0x0ae05000, .ctl0 = 0x0ae02000 },
+		.clocks = { .gcc = GCC, .gcc_disp_ahb_cbcr = 0xb00c, .dispcc = DISPCC,
+		            .dispcc_mdss_gdscr = 0x3000, .dispcc_mdss_ahb_cbcr = 0x2080 },
+	};
+	uint32_t frame, line;
+	struct alioth_display probe = { 0 };
+
+	looked = true;
+	found = &b;
+	CHECK(!hakios_display_scan_start(), "adding display-scan alone does not enable the clocks");
+	CHECK(!hakios_alioth_flip_ready(), "flips default off");
+	boot_args = "alioth_scan_probe=1 fb_alioth_flip=1";
+	CHECK(!hakios_alioth_flip_ready(), "the probe wins over a flip request");
+	b.soc = "other";
+	CHECK(!alioth_measure(&b, &probe), "other SoC");
+	b.soc = "sm8250";
+	b.display.intf++;
+	CHECK(!alioth_measure(&b, &probe), "other interface");
+	b.display.intf--;
+	CHECK(!alioth_measure(&b, &probe), "no GCC clock");
+	CHECK(!cmd_reads && !cc_reads, "no unclocked reads");
+	*reg(GCC + 0xb00c) = CBCR_ENABLE;
+	CHECK(!alioth_measure(&b, &probe), "no display power");
+	*reg(DISPCC + 0x3000) = GDSC_POWER_ON;
+	*reg(DISPCC + 0x2080) = CBCR_ENABLE | CBCR_OFF;
+	CHECK(!alioth_measure(&b, &probe), "inactive AHB");
+	CHECK(!cmd_reads, "the controller was not read");
+	*reg(DISPCC + 0x2080) = CBCR_ENABLE;
+	*reg(b.display.scanout_pipe) = *reg(b.display.scanout_pipe + 0x0c) = (2400u << 16) | 1080u;
+	*reg(b.display.scanout_pipe + 0x14) = 0x9c000000;
+	*reg(b.display.scanout_pipe + 0x24) = 4320;
+	*reg(b.display.ctl0) = 1;
+	*reg(CMD_INTF + ALIOTH_TEAR_SYNC) = (3u << 19) | 89;
+	*reg(CMD_INTF + ALIOTH_AUTOREFRESH) = 0x80000001;
+	*reg(CMD_INTF + ALIOTH_TEAR_LINE) = 0xc0000123;
+	CHECK(alioth_sixty(30, 29, 500000) && !alioth_sixty(30, 28, 500000), "a single edge may straddle the reads");
+	CHECK(!alioth_sixty(30, 0, 500000) && !alioth_sixty(30, 30, 0) &&
+	    !alioth_sixty(60, 60, 500000) && !alioth_sixty(~0u, ~0u, 500000), "reject stopped, short and wrong-rate samples");
+	CHECK(alioth_measure(&b, &probe) && logged("60 Hz command path verified"), "two wrapping counters, %s", log_text);
+	CHECK(!hakios_display_scan_start(), "the read-only probe did not arm scan tracking");
+	boot_args = "fb_alioth_flip=1";
+	CHECK(hakios_alioth_flip_ready() && hakios_display_scan_start(), "explicit flip request, valid counters");
+	CHECK(hakios_display_scan(&frame, &line) && line == 0x123 && !hakios_display_scan_video(), "command write line");
+	unsigned before = cmd_reads;
+	*reg(GCC + 0xb00c) = CBCR_OFF;
+	CHECK(!hakios_display_scan(&frame, &line) && cmd_reads == before, "loss of the clock stops reads");
+	*reg(GCC + 0xb00c) = CBCR_ENABLE;
+	CHECK(!hakios_display_scan_start() && !hakios_display_scan(&frame, &line), "no automatic re-arm");
+	CHECK(write_count == 0, "no writes at any stage");
+	found = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -543,6 +616,7 @@ main(int argc, char **argv)
 		{ "stop_as_asked_keeps_cx", stop_as_asked_keeps_cx },
 		{ "stop_with_cx_not_ours", stop_with_cx_not_ours }, { "short_answer", short_answer }, { "error_text", error_text },
 		{ "zap_header_short", zap_header_short }, { "display_probe_bounded", display_probe_bounded },
+		{ "alioth_probe", alioth_probe },
 	};
 
 	if (argc < 2) {
