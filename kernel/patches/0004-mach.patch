@@ -606,3 +606,74 @@ diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -10022,6 +10022,20 @@ static uint16_t submap_ratios[Z_SUBMAP_IDX_COUNT] = {
+ #endif /* ZSECURITY_CONFIG(SAD_FENG_SHUI) */
+ };
+ 
++/*
++ * hakios: the zone map's address space, ZONE_MAP_VA_SIZE unless asked otherwise. On a kernel with 37-bit pointers
++ * and no KTRR (the alioth board's) the zone map's claim is most of the hole of kernel_map that every kmem range is
++ * carved from (vm_kern.c, kmem_scramble_ranges), and each data range gets a third of what the claims leave: 329 to
++ * 508 MB on 12-26's iOS 27 boots, where ramfs's slabs, the GPU's buffers, the IOSurfaces and the page-ins of the root
++ * (their UPLs mapped into the shared one) ran out of it, and every program faulting a page in died of SIGBUS.
++ * Boot-arg zone_va_gb=N: the zone map's address space N GB (8 to 24; 24, Apple's, by default). Each GB less is a
++ * third of a GB more in each kmem data range; the zones' memory itself (zsize) is not changed. "kmem: " lines in the
++ * loader's log say every claim's size.
++ */
++static TUNABLE(uint32_t, zone_va_gb, "zone_va_gb", 0);
++__startup_data
++static vm_size_t zone_map_va_size = ZONE_MAP_VA_SIZE;
++
+ __startup_func
+ static inline uint16_t
+ zone_submap_ratios_denom(void)
+@@ -10085,12 +10099,16 @@ zone_set_map_sizes(void)
+ 
+ 	zone_pages_wired_max = (uint32_t)atop(trunc_page(zsize));
+ 
++	/* hakios: boot-arg zone_va_gb (above submap_ratios) */
++	if (zone_va_gb != 0 && ((vm_size_t)zone_va_gb << 30) < ZONE_MAP_VA_SIZE) {
++		zone_map_va_size = (vm_size_t)(zone_va_gb < 8 ? 8 : zone_va_gb) << 30;
++	}
+ 
+ 	/*
+ 	 * Declare restrictions on zone max
+ 	 */
+ 	vm_offset_t vm_submap_size = round_page(
+-		(submap_ratios[Z_SUBMAP_IDX_VM] * ZONE_MAP_VA_SIZE) /
++		(submap_ratios[Z_SUBMAP_IDX_VM] * zone_map_va_size) /
+ 		zone_submap_ratios_denom()) +
+ 	    zone_submap_left_guard_size(Z_SUBMAP_IDX_VM) +
+ 	    zone_submap_right_guard_size(Z_SUBMAP_IDX_VM);
+@@ -10104,7 +10122,7 @@ zone_set_map_sizes(void)
+ 	vm_submap_restriction_size_debug = vm_submap_size;
+ #endif /* MACH_ASSERT */
+ 
+-	zone_meta_size = round_page(atop(ZONE_MAP_VA_SIZE) *
++	zone_meta_size = round_page(atop(zone_map_va_size) *
+ 	    sizeof(struct zone_page_metadata)) + ZONE_GUARD_SIZE * 2;
+ 
+ 	static_assert(ZONE_MAP_MAX / (CHAR_BIT * KALLOC_MINSIZE) <=
+@@ -10136,7 +10154,9 @@ STARTUP(KMEM, STARTUP_RANK_FIRST, zone_set_map_sizes);
+  * store the range of early pmap memory that was stolen to bootstrap the
+  * necessary VM zones.
+  */
+-KMEM_RANGE_REGISTER_STATIC(zones, &zone_map_range, ZONE_MAP_VA_SIZE);
++KMEM_RANGE_REGISTER_DYNAMIC(zones, &zone_map_range, ^{
++	return (vm_map_size_t)zone_map_va_size;         /* hakios: zone_va_gb */
++});
+ KMEM_RANGE_REGISTER_DYNAMIC(zone_meta, &zone_info.zi_meta_range, ^{
+ 	return zone_meta_size + zone_bits_size + zone_xtra_size;
+ });
+@@ -10149,7 +10169,7 @@ __startup_func
+ static void
+ zone_init(void)
+ {
+-	vm_size_t           remaining_size = ZONE_MAP_VA_SIZE;
++	vm_size_t           remaining_size = zone_map_va_size;
+ 	mach_vm_offset_t    submap_min = 0;
+ 	uint64_t            denom = zone_submap_ratios_denom();
+ 	/*

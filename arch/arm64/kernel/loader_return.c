@@ -148,7 +148,8 @@ loader_log_lock_take(void)
  * the way out (the stock daemons' chatter can push them out of the ring in a minute). ramfs's few about
  * its slabs too: where they come from, said at the first mount, and their refusals, the 1st, 2nd, 4th...
  * time (its line each minute is not kept: the ring's end has the last); apfs's page-ins and reads whose
- * pages could not be mapped into the kernel, the 1st, 2nd, 4th... time.
+ * pages could not be mapped into the kernel, the 1st, 2nd, 4th... time; and the kernel's address ranges as
+ * carved at boot (vm_kern.c's "kmem: " lines).
  */
 #define LOADER_KEEP_SIZE (96 * 1024)
 static char     loader_keep[LOADER_KEEP_SIZE];
@@ -162,7 +163,7 @@ loader_keep_wanted(const char *line)
 {
 	static const char *const prefixes[] = { "dtouch: ", "dgpu: ", "hakios26: ", "exec: ", "hakios: crash ", "hakios:   x0 ",
 		"hakios:   frame ", "ramfs: slabs ", "ramfs: ramfs_map=1 ", "ramfs: no new slab ", "ramfs: IOKit's ",
-		"apfs: no kernel mapping " };
+		"apfs: no kernel mapping ", "kmem: " };
 	static unsigned dyld_lines;
 
 	/* boot-arg keep_words="a,b": any line containing one of them (e.g. the wallpaper's: keep_words=oster,allpaper) */

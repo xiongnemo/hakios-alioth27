@@ -203,6 +203,7 @@ D:	Documentation/images.md
 
 KERNEL SOURCES
 F:	kernel/
+K:	zone_va_gb=
 F:	build.config.*
 F:	Kconfig
 F:	drivers/Kconfig

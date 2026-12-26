@@ -140,6 +140,62 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
  	case DYLD_CHAINED_PTR_64:
  		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
  		break;
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3136,11 +3136,14 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 	};
+ }
+ 
++extern void loader_log_line(const char *line);  /* hakios: osfmk/arm64/loader_return.c */
++
+ __startup_func
+ static void
+ kmem_scramble_ranges(void)
+ {
+ 	struct mach_vm_range km_range;
++	vm_map_size_t hakios_hole;
+ 
+ 	/*
+ 	 * Allocating the g_kext_map prior to randomizing the remaining submaps as
+@@ -3159,6 +3162,7 @@ kmem_scramble_ranges(void)
+ 	 * do not admit this address to be part of any zone submap.
+ 	 */
+ 	km_range = kmem_fuzz_start();
++	hakios_hole = mach_vm_range_size(&km_range);
+ 
+ 	/*
+ 	 * Add claims for ptr and data kmem ranges
+@@ -3278,6 +3282,29 @@ kmem_scramble_ranges(void)
+ 	}
+ #endif /* DEBUG || DEVELOPMENT */
+ 
++	/*
++	 * hakios: the claims into the loader's log as well (a printf this early reaches no log that is read): the data
++	 * ranges are a third each of what they leave of the hole -- 329 to 508 MB on the alioth board's boots of 12-26,
++	 * where ramfs, the GPU, the IOSurfaces and the page-ins of the root ran out of the shared one. Boot-arg
++	 * zone_va_gb= (kern/zalloc.c) makes the zone map's claim, most of the hole, smaller.
++	 */
++	{
++		char line[320];
++
++		snprintf(line, sizeof(line), "kmem: kernel_map's largest hole %llu MB, %u claims carved from it: the pointer "
++		    "range(s) and the two data ranges share what the others leave, a data range a third of it with one pointer "
++		    "range (zone_va_gb=N: the zone map's claim N GB instead of 24)\n",
++		    (unsigned long long)(hakios_hole >> 20), (unsigned)kmem_claim_count);
++		loader_log_line(line);
++		for (uint32_t i = 0; i < kmem_claim_count; i++) {
++			struct kmem_range_startup_spec sp = kmem_claims[i];
++
++			snprintf(line, sizeof(line), "kmem: %-24s %7llu MB at %p\n", sp.kc_name,
++			    (unsigned long long)(sp.kc_size >> 20), (void *)(uintptr_t)sp.kc_range->min_address);
++			loader_log_line(line);
++		}
++	}
++
+ #if MACH_ASSERT
+ 	/*
+ 	 * Since many parts of the claim infrastructure are marked as startup data
 diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
 --- a/osfmk/vm/vm_resident.c
 +++ b/osfmk/vm/vm_resident.c
