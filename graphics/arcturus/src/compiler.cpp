@@ -347,13 +347,13 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
 // One record per request. Time outside Mesa (including cache lookup, waiting for another compile and saving
 // the result) stays separate. Retry passes without a preamble accrue to the same record. No clock reads when off.
 struct Phases {
-    enum Part { Other, Air, Copy, Fold, Lower, Finalize, Post, Ir3, Assemble, Count };
+    enum Part { Other, Air, Copy, Fold, Lower, Finalize, Post, Ir3, Assemble, KeptLock, KeptWait, Count };
     using Clock = std::chrono::steady_clock;
     PhaseLog sink;
     Clock::time_point start, last;
     Part part = Other;
     double ms[Count]{};
-    unsigned attempts = 0;
+    unsigned attempts = 0, copies = 0;
 
     Phases() : sink(phaseLog.load()) {
         if (!sink) {
@@ -378,13 +378,14 @@ struct Phases {
     std::unique_ptr<T> result(std::unique_ptr<T> value, bool hit) {
         if (sink) {
             begin(Other);
-            char line[512];
+            char line[640];
             std::snprintf(line, sizeof(line),
                           "compile phases: chip=%#x name=%.96s status=%s attempts=%u total_ms=%.3f air_ms=%.3f copy_ms=%.3f fold_ms=%.3f "
-                          "lower_ms=%.3f finalize_ms=%.3f post_ms=%.3f ir3_ms=%.3f asm_ms=%.3f other_ms=%.3f",
+                          "lower_ms=%.3f finalize_ms=%.3f post_ms=%.3f ir3_ms=%.3f asm_ms=%.3f other_ms=%.3f "
+                          "kept_lock_ms=%.3f kept_wait_ms=%.3f copies=%u",
                           a6xx::kChipId, value ? value->name.c_str() : "-", !value ? "refused" : hit ? "hit" : "compiled", attempts,
                           std::chrono::duration<double, std::milli>(last - start).count(), ms[Air], ms[Copy], ms[Fold],
-                          ms[Lower], ms[Finalize], ms[Post], ms[Ir3], ms[Assemble], ms[Other]);
+                          ms[Lower], ms[Finalize], ms[Post], ms[Ir3], ms[Assemble], ms[Other], ms[KeptLock], ms[KeptWait], copies);
             sink(line);
         }
         return value;
@@ -449,7 +450,7 @@ bool foldKnownLoad(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
 // handed out must stay good): CoreAnimation's iOS 27 has two uber shaders.
 struct KeptTranslation {
     uint64_t key;
-    nir_shader* nir;
+    const nir_shader* nir;
     air_shader_info info;
 };
 // (never destroyed, as the contexts are not: the list is what holds them, and destroyed at exit it left them reachable
@@ -461,36 +462,62 @@ std::vector<KeptTranslation>& gKept = *new std::vector<KeptTranslation>;
 std::vector<uint64_t>& gTranslating = *new std::vector<uint64_t>;   // (under gKeptLock) the keys a thread is translating now: the others wait for it
 constexpr size_t kKeptTranslations = 6;
 
-// T a clone of KEY's kept NIR, true; or false, and KEY marked as this thread's to translate (doneTranslating after).
+// Mesa 25.0.7's whole-shader clone uses a private remap table, including the pending phi sources (nir_clone.c).
+// Only the destination's use lists and ralloc tree change. Each request has its own t.mem, so independent variants
+// can copy even the same immutable shader at once. Include the publishing thread's copy in the same measurement.
+void cloneKept(Translation& t, const nir_shader* source) {
+    if (t.timing) ++t.timing->copies;
+    t.begin(Phases::Copy);
+    t.nir = nir_shader_clone(t.mem, source);
+    t.begin(Phases::Other);
+    t.nir->options = ir3_get_compiler_options(theCompiler());
+}
+
+// Get a clone of KEY's kept NIR, or mark KEY as this thread's to translate (doneTranslating after).
 // A thread that asks while another translates KEY waits for that one: the first specialisations of a module came three
-// at a time, one to each queue of the plug-in, and each translated the whole uber shader (3.6 to 9.6 s on the phone)
-bool translatedAgain(uint64_t key, Translation& t) {
+// at a time, one to each queue of the plug-in, and each translated the whole uber shader (3.6 to 9.6 s on the phone).
+void translatedAgain(uint64_t key, Translation& t) {
+    t.begin(Phases::KeptLock);
     std::unique_lock<std::mutex> g(gKeptLock);
+    t.begin(Phases::Other);
     for (;;) {
         for (const KeptTranslation& k : gKept) {
             if (k.key != key) continue;
-            t.nir = nir_shader_clone(t.mem, k.nir);
-            t.nir->options = ir3_get_compiler_options(theCompiler());   // (this thread's compiler's: the kept one's may be gone)
+            // The vector can grow once unlocked. Only its values, never a reference to the entry, may escape.
+            const nir_shader* source = k.nir;
             t.info = k.info;
-            return true;
+            g.unlock();
+            cloneKept(t, source);
+            return;
         }
         if (std::find(gTranslating.begin(), gTranslating.end(), key) == gTranslating.end()) break;
+        t.begin(Phases::KeptWait);
         gKeptChanged.wait(g);
+        t.begin(Phases::Other);
     }
     gTranslating.push_back(key);
-    return false;
 }
 
-// KEY's translation by this thread over: T's NIR (made under its own context, with its info) kept, and T given a
-// clone, when there is room (false otherwise: the context is then T's to free); the threads waiting for it woken
-bool doneTranslating(uint64_t key, Translation* t) {
-    std::lock_guard<std::mutex> g(gKeptLock);
+// Publish the translation before making even the first copy. Wake waiters on every outcome, including a refusal or
+// a full cache: in those cases leave the caller responsible for freeing the original context.
+bool doneTranslating(uint64_t key, Translation& t) {
+    t.begin(Phases::KeptLock);
+    std::unique_lock<std::mutex> g(gKeptLock);
+    t.begin(Phases::Other);
     gTranslating.erase(std::remove(gTranslating.begin(), gTranslating.end(), key), gTranslating.end());
+    const bool keep = t.nir != nullptr && gKept.size() < kKeptTranslations;
+    if (keep) {
+        // The source may outlive every ThreadCompiler. Its options originally point into one, and its types into
+        // Mesa's shared GLSL table. Retain both for the lifetime of the kept shaders (one chip per build).
+        static const nir_shader_compiler_options options = *t.nir->options;
+        t.nir->options = &options;
+        if (gKept.empty()) glsl_type_singleton_init_or_ref();
+        gKept.push_back(KeptTranslation{key, t.nir, t.info});
+    }
+    g.unlock();
     gKeptChanged.notify_all();
-    if (t == nullptr || gKept.size() >= kKeptTranslations) return false;
-    gKept.push_back(KeptTranslation{key, t->nir, t->info});
-    t->nir = nir_shader_clone(t->mem, gKept.back().nir);
-    return true;
+    if (keep) cloneKept(t, t.nir);
+    return keep;
 }
 
 // store_scratch with no load_scratch anywhere: written and never read, taken away with the scratch size
@@ -628,9 +655,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             for (char ch : l.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
         }
         key ^= size;
-        t.begin(Phases::Copy);
         translatedAgain(key, t);
-        t.begin(Phases::Other);
     }
     if (t.nir == nullptr) {
         // (a first specialisation of its module translates into a context of its own, to be kept: keepTranslation)
@@ -684,17 +709,13 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         const char* error = nullptr;
         t.begin(Phases::Air);
         t.nir = air_to_nir(mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
-        if (t.nir == nullptr) {
-            if (mem != t.mem) {
-                doneTranslating(key, nullptr);
-                ralloc_free(mem);
-            }
-            return refuse(why, std::string("the front end refused it: ") + (error ? error : "no reason given"));
-        }
         t.begin(Phases::Other);
-        if (mem != t.mem && !doneTranslating(key, &t)) {
-            // (not kept: T takes the context over, freed with it)
+        if (mem != t.mem && !doneTranslating(key, t)) {
+            // The original stays with T, even on a refusal: the front end's error belongs to this context too.
             ralloc_steal(t.mem, mem);
+        }
+        if (t.nir == nullptr) {
+            return refuse(why, std::string("the front end refused it: ") + (error ? error : "no reason given"));
         }
     }
     // the known buffer's reads folded, its offsets folded first (a field's offset is the front end's arithmetic on the

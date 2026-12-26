@@ -111,9 +111,12 @@ reports `pipeline: render` and `pipeline: compute` from entry through the compil
 `ARCTURUS_ENGINE_PHASES=1 out/host-mesa-a650/tests compiler_links_the_two_programs` after the Mesa build.
 Timing is off by default.
 
-All durations are monotonic wall-clock milliseconds. Compare `air_ms` (AIR to NIR), `copy_ms` (looking up,
-waiting for and cloning reusable NIR), `fold_ms`, `lower_ms`, `finalize_ms` (ir3_finalize_nir), `post_ms`
-(framebuffer lowering and ir3_nir_post_finalize), `ir3_ms` (ir3_compile_shader_nir) and `asm_ms` (assembly).
+All durations are monotonic wall-clock milliseconds. Concurrent requests overlap. For specialisations, compare
+`air_ms` (AIR to NIR), `kept_lock_ms` (acquiring the translation table lock), `kept_wait_ms` (waiting for a
+worker translating the same module, including reacquiring the lock), and `copy_ms` (cloning NIR). The first
+worker publishes the immutable shader before cloning it. Its copy counts in both `copies` and `copy_ms`.
+The remaining passes report `fold_ms`, `lower_ms`, `finalize_ms` (ir3_finalize_nir), `post_ms` (framebuffer
+lowering and ir3_nir_post_finalize), `ir3_ms` (ir3_compile_shader_nir) and `asm_ms` (assembly).
 `other_ms` includes cache I/O, waiting for an identical request, metadata and result packing. A retry without
 a preamble increases `attempts` and contributes to the same totals. Cache hits have zero attempts.
 
