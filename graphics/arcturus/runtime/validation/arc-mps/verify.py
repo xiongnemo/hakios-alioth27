@@ -44,6 +44,15 @@ def parse(msg, cases):
     raise ValueError("unrecognised or invalid result " + msg)
 
 
+# The kernel names the process in a VM diagnostic. Match only that
+# record, with a timestamp and a range, never a bare ArcMPS message.
+UNNEST = re.compile(
+    r"\[\s*\d+\.\d+\]: ArcMPS\[\d+\] triggered unnest of range 0x[0-9a-f]+->0x[0-9a-f]+ "
+    r"of DYLD shared region in VM map 0x[0-9a-f]+\.(?: While not abnormal for debuggers, "
+    r"this increases system memory footprint almost permanently \(until the shared region is re-slid\)\.)?"
+)
+
+
 def verify(lines, fp32=False):
     cases = {**CASES, **FILTER} if fp32 else CASES
     order = FP_ORDER if fp32 else ORDER
@@ -61,7 +70,7 @@ def verify(lines, fp32=False):
         if switch:
             driver.add(switch[1])
         m = re.search(r"ArcMPS\[(\d+)\] (.*)", line)
-        if not m:
+        if not m or UNNEST.fullmatch(line.rstrip()):
             continue
         if pid is not None and pid != m[1]:
             raise ValueError("multiple ArcMPS processes")
@@ -98,11 +107,15 @@ def self_test():
         good.append("ArcMPS[501] " + msg)
     replay = ["--- kept lines replay ---"]
     verify(good)
+    vm = ("[  12.345678]: ArcMPS[501] triggered unnest of range 0x1000->0x2000 "
+          "of DYLD shared region in VM map 0xabcd.")
+    verify(good + replay + [vm] + good)
     verify(good[:1] + ["ArcMPS[501] INFO mps=1 float32_filter=0"] + good[1:])
     verify(good[6:] + replay + good[:8])
     wrong = [line.replace("PASS product count=256 bad=0", "FAIL product count=256 bad=250")
              .replace("PASS done cases=14 failures=0", "FAIL done cases=14 failures=1") for line in good]
-    for bad in ([], wrong, good[:-1], good[1:], good + good[-1:], good + replay + wrong,
+    for bad in ([], wrong, good + [vm.split("]: ", 1)[1]], good + [vm + " ArcMPS[501] FAIL timeout"],
+                good[:-1], good[1:], good + good[-1:], good + replay + wrong,
                 good + ["ArcMPS[501] FAIL timeout 150s"],
                 good[:6] + [good[7], good[6]] + good[8:],
                 good[:-1] + [good[-1].replace("[501]", "[502]")],

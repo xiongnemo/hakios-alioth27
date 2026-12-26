@@ -30,8 +30,10 @@ The normal eligibility checks still apply.
 Run `python3 verify.py run.log` on one complete log. Add `--route` to require the
 green-only additive draw and the three fetch slots 4, 6, 5 in `metal-color:` lines.
 Missing trace lines or a different slot allocation make the route inconclusive even
-when every pixel matches. A timeout, failed setup, duplicate case or missing result
-cannot pass verification.
+when every pixel matches. A timeout, failed setup, duplicate case within one
+section or missing result fails verification. The loader can replay a subset of
+the same process's lines in its kept section. The two sections must agree.
+Run the verifier with --self-test to check replay and rejection cases.
 
 Each row of the log counts bad pixels separately for targets 0, 1 and 2. The first
 mismatch per target includes its coordinates, channel, observed and expected values.
