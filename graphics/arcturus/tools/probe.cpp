@@ -13,7 +13,9 @@
 //   --no-gmem    every command buffer in sysmem (CommandQueue::setGmemDefault): the lines that judge tiles then FAIL
 //                by design; without it a pass that qualifies is drawn in GMEM, the first triangle among them
 //   --any-chip   run even when the kernel's chip id is not the one this build's tables are for (refused otherwise)
-// and --recover (the hang on purpose, last; with --upto, at the stop), --bisect, --bin-trace, --msaa-gmem, --notail.
+// and --recover (the hang on purpose, last; with --upto, at the stop), --bisect, --bin-trace, --msaa-gmem, --notail,
+// --sync-prog=0|1 (a wait for idle where a draw's program changes, CommandQueue::setSyncProgDefault: on by default for
+// the A650 alone).
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -625,6 +627,7 @@ static void msaaGmemProbe(Gpu& gpu, CommandQueue& queue, bool srgb = false) {
 int main(int argc, char** argv) {
     bool recover = false, bisect = false, binTrace = false, msaaGmem = false, noGmem = false, anyChip = false;
     int upto = 99;   // --upto N
+    int syncProg = -1;   // --sync-prog=0|1 (-1: CommandBuffer::kSyncProgDefault)
     compute::Options chosen;   // what the dispatches of stage 5 are encoded with
     std::vector<std::pair<std::string, std::string>> metallibs;   // --metallib FILE FUNCTION: a kernel of the phone's own image
     for (int i = 1; i < argc; i++) {
@@ -635,6 +638,7 @@ int main(int argc, char** argv) {
         noGmem = noGmem || strcmp(argv[i], "--no-gmem") == 0;
         anyChip = anyChip || strcmp(argv[i], "--any-chip") == 0;
         if (strcmp(argv[i], "--upto") == 0 && i + 1 < argc) upto = int(std::strtol(argv[++i], nullptr, 10));
+        if (strncmp(argv[i], "--sync-prog=", 12) == 0) syncProg = std::atoi(argv[i] + 12) != 0 ? 1 : 0;
         // --notail: no end-of-dispatch events and waits of our own; the kernel's own CACHE_FLUSH_TS fence closes the
         // submission (28 October: with them every dispatch hung, without them end_only completed in 48 us)
         if (strcmp(argv[i], "--notail") == 0) chosen.tail = false;
@@ -689,6 +693,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (noGmem) queue->setGmemDefault(false);
+    if (syncProg >= 0) queue->setSyncProgDefault(syncProg != 0);
+    std::printf("probe: sync_prog %s (a wait for idle before a draw whose program changes%s)\n",
+                (syncProg >= 0 ? syncProg != 0 : CommandBuffer::kSyncProgDefault) ? "on" : "off", syncProg >= 0 ? ", --sync-prog" : ", the default");
     if (msaaGmem) {
         msaaGmemProbe(gpu, *queue);
         msaaGmemProbe(gpu, *queue, true);

@@ -774,6 +774,7 @@ CommandQueue::~CommandQueue() {
 std::shared_ptr<CommandBuffer> CommandQueue::commandBuffer() {
     std::shared_ptr<CommandBuffer> cb(new CommandBuffer(shared_from_this()));
     cb->gmem_ = gmemDefault_.load(std::memory_order_relaxed);   // (setGmemDefault: true unless a caller turned it off)
+    cb->syncProg_ = syncProgDefault_.load(std::memory_order_relaxed);   // (setSyncProgDefault)
     {
         SpareUses& u = spareUses();
         std::lock_guard<std::mutex> g(u.lock);

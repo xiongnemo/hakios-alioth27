@@ -251,6 +251,16 @@ public:
     }
     // render::Options::gmemBinning for this buffer's draws besides each draw's own (either asks for it)
     void setGmemBinning(bool on) { gmemBinning_ = on; }
+    // A wait for idle before each draw whose programs are not the ones the draw before it in the pass had, and before a
+    // pass's first draw (render.cpp: draw). hakios 16.5's Mesa does the same on the A650 (fd6-syncprog.patch, boot-arg
+    // metal_fd_sync_prog), where two draws of different programs in flight hung the GPU. On by default for the A650
+    // alone (kSyncProgDefault); the plug-in's boot-arg metal_sync_prog= (arcturus_sync_prog=) sets it either way
+#if !defined(ARCTURUS_ENGINE_CHIP) || ARCTURUS_ENGINE_CHIP == 650
+    static constexpr bool kSyncProgDefault = true;
+#else
+    static constexpr bool kSyncProgDefault = false;
+#endif
+    void setSyncProg(bool on) { syncProg_ = on; }
     // every fragment texture the null texture (1x1, always in the texture cache): wrong pictures, but a draw's time then
     // says what its shader costs without its texture reads -- a measurement switch, as setGmemOff is a bisect's
     void setNullFsTextures(bool on) { nullFsTextures_ = on; }
@@ -285,6 +295,7 @@ private:
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
     bool gmemBinning_ = false;
+    bool syncProg_ = kSyncProgDefault;   // (setSyncProg)
     bool nullFsTextures_ = false;
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
     std::string gmemWhy_;
@@ -461,6 +472,7 @@ private:
         bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (render.cpp)
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         bool wroteSsbo = false;     // a shader wrote via UCHE/stib (needs CACHE_FLUSH_TS on close even before commit)
+        uint64_t lastVsProgram = 0, lastFsProgram = 0;   // the last draw's programs, by address (setSyncProg)
     };
     void closePass(bool flushCache = false);
     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
@@ -566,6 +578,9 @@ public:
     // CommandBuffer::setGmem for every command buffer made from now on (on by default, as each buffer's own is): the
     // probe's --no-gmem, so that a session on a new chip draws in sysmem alone until it asks for tiles
     void setGmemDefault(bool on) { gmemDefault_.store(on, std::memory_order_relaxed); }
+    // CommandBuffer::setSyncProg for every command buffer made from now on (CommandBuffer::kSyncProgDefault until it is
+    // set): the probe's --sync-prog=0 and =1, the same session with the waits and without
+    void setSyncProgDefault(bool on) { syncProgDefault_.store(on, std::memory_order_relaxed); }
     // the number of command buffers held in quarantine: ones whose wait timed out with the GPU neither finishing nor
     // reset, their memory never reused (for tests and diagnostics)
     size_t quarantinedCount();
@@ -663,6 +678,7 @@ private:
     uint64_t residentBytes_ = 0;
     std::atomic<bool> vscOverflowed_{false};
     std::atomic<bool> gmemDefault_{true};   // (setGmemDefault)
+    std::atomic<bool> syncProgDefault_{CommandBuffer::kSyncProgDefault};   // (setSyncProgDefault)
     std::vector<std::shared_ptr<Buffer>> private_[2];   // (under lock_) privateMemory's, by layout, the last the current one
     uint32_t privatePerFiber_[2] = {0, 0};
     uint32_t id_;

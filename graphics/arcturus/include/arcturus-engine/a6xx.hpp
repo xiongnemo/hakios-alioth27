@@ -49,8 +49,9 @@ inline constexpr bool kHasLegacyPipelineShadingRate = true;  // not-in-headers: 
 inline constexpr uint32_t kChipId = 0x06050002;             // not-in-headers: freedreno_devices.py GPUId(650) (FDP:667); hakios.adreno.c GPU_CHIP_ID_UMI
 inline constexpr bool kHasLpac = false;                      // not-in-headers: freedreno_devices.py a6xx_gen3 (FDP:388-409) has no has_lpac
 inline constexpr uint32_t kNumSpCores = 3;                   // not-in-headers: freedreno_devices.py num_sp_cores = num_ccu (FDP:157), num_ccu = 3 (FDP:671)
-// gen3 keeps a6xx_base's CP_REG_WRITE: Mesa writes RB_RENDER_CNTL through it with TRACK_RENDER_CNTL on this chip. Not
-// done here (render.cpp writes it as a plain type-4, as on the A635): an open item for a GMEM pass with binning
+// gen3 keeps a6xx_base's CP_REG_WRITE: Mesa writes RB_RENDER_CNTL through it with TRACK_RENDER_CNTL on this chip, and so
+// does render.cpp for a pass in tiles (encodeGmem: BINNING for the binning pass, the tiles' value after it; the draws of
+// such a pass leave the register alone). A sysmem draw writes it as a plain type-4, as turnip's r3d does on gen3
 inline constexpr bool kHasCpRegWrite = true;                 // not-in-headers: freedreno_devices.py a6xx_base.has_cp_reg_write = True (FDP:328), not overridden by gen3
 inline constexpr bool kHasLegacyPipelineShadingRate = false; // not-in-headers: freedreno_devices.py a6xx_gen3 has no has_legacy_pipeline_shading_rate (gen4 only, FDP:425)
 #else
@@ -389,6 +390,7 @@ enum Opcode : uint32_t {
     CP_SET_MARKER = 0x65,          // adreno_pm4.xml.h:290
     CP_REG_TEST = 0x39,            // adreno_pm4.xml.h:306  1 word: a register's bit into the predicate CP_COND_REG_EXEC tests
     CP_COND_REG_EXEC = 0x47,       // adreno_pm4.xml.h:284  2 words in PRED_TEST mode: the next DWORDS words run only if the predicate holds
+    CP_REG_WRITE = 0x6d,           // adreno_pm4.xml.h:333  3 words: a register written with a firmware tracker (kHasCpRegWrite chips alone)
     CP_MEM_TO_MEM = 0x73,          // adreno_pm4.xml.h:304
 };
 
@@ -1452,6 +1454,11 @@ inline constexpr uint32_t kNumCcu = 3;                            // not-in-head
 inline constexpr uint32_t kGmemBytes = 1024 * 1024 + 128 * 1024;  // not-in-headers: Linux adreno_device.c A650 .gmem = SZ_1M + SZ_128K (1179648)
 // 96 = three CCUs of 32: NOT a power of two, so every use rounds by division (render.cpp gmemTiles)
 inline constexpr uint32_t kTileAlignW = 96, kTileAlignH = 16;      // not-in-headers: freedreno_devices.py GPUId(650) tile_align_w/h (FDP:672-673)
+// (turnip doubles it, to 192, for a pass with a 1-byte GMEM attachment -- D32S8's separate stencil among them -- since
+// "texture pitch must be aligned to 64" for that attachment read as an input attachment (tu_pass.cc:598-605); fd6
+// never does (freedreno_gmem.c:165). gmemPlan admits no such fetch: its colour formats are 4 and 8 bytes, a bin row of
+// 384 or 768 bytes a 96, and the S8 stencil it keeps in the bins is read by no Metal shader ([[color(n)]] alone). A
+// 1-byte colour format admitted to GMEM, or a stencil fetch, would need it doubled)
 // the granule GMEM is shared out in: 12 KiB, Mesa's own for this chip (kGmemBaseAlign below), not a power of two either
 inline constexpr uint32_t kGmemPageAlign = 3 * 0x1000;            // not-in-headers: freedreno_gmem.c:533-534 gmem_page_align = num_ccu (4 KiB pages)
 #endif
@@ -4196,6 +4203,15 @@ constexpr uint32_t cpRegTest0(uint32_t reg, uint32_t bit, bool skipWaitForMe) { 
     return (reg & 0x3ffffu) | (bit & 31u) << 20 | (skipWaitForMe ? 1u << 25 : 0u);
 }
 inline constexpr uint32_t kCondRegExecPredTest = 1u << 28;   // CP_COND_REG_EXEC_0_MODE(PRED_TEST) (adreno_pm4.xml.h:2725, PRED_TEST = 1 at :558)
+// CP_REG_WRITE (tu6_emit_render_cntl<A6XX>, tu_cmd_buffer.cc:687-690; fd6_gmem.cc update_render_cntl): the tracker, then
+// the register and its value. With TRACK_RENDER_CNTL the firmware watches RB_RENDER_CNTL and puts in a WFI where a write
+// turns binning off after a draw left it on in BYPASS mode (adreno_pm4.xml's reg_tracker: "Presumably this is a hang
+// workaround?"). The A635's firmware has no CP_REG_WRITE (kHasCpRegWrite)
+enum reg_tracker : uint32_t {
+    TRACK_RENDER_CNTL = 2,         // adreno_pm4.xml.h:574
+};
+inline constexpr uint32_t CP_REG_WRITE_0_TRACKER__MASK = 0x0000000f;    // adreno_pm4.xml.h:2876
+inline constexpr uint32_t CP_REG_WRITE_0_TRACKER__SHIFT = 0;            // adreno_pm4.xml.h:2877
 
 // RB_MRT_BUF_INFO[i]: fd6_view.c:408-413 (no UNK10; A6XX has no LOSSLESSCOMPEN)
 constexpr uint32_t rbMrtBufInfo(a6xx_format fmt, a6xx_tile_mode tile, a3xx_color_swap swap) {

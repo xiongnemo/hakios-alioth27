@@ -672,6 +672,7 @@ static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_sample
 #define HM_CACHE_SEED HM_IMAGE_ROOT "/share/arcturus-engine-cache"     /* the same, baked into the image (read-only) */
 static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled rendering where a pass allows it */
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
+static int hm_sync_prog(void);                        /* metal_sync_prog=0/1: a wait for idle where a draw's program changes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
 static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N: tile cap for single-sample GMEM */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
@@ -7177,6 +7178,9 @@ hm_touch_lat_on(void)
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
 		arcturus_engine_cb_set_gmem_binning(_cb, hm_binning_on());
+		if (hm_sync_prog() >= 0) {
+			arcturus_engine_cb_set_sync_prog(_cb, hm_sync_prog());
+		}
 		arcturus_engine_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
 		/*
 		 * The static groups (the core's appendGrouped: a draw's program-and-pass state set as one draw-state group,
@@ -7832,6 +7836,28 @@ hm_binning_on(void)
 		}
 	}
 	return on != 0 && (hm_gmem_off() & 16) == 0;
+}
+
+/*
+ * boot-arg metal_sync_prog=0 (or arcturus_sync_prog=0): no wait for idle before a draw whose programs are not the draw
+ * before's (CommandBuffer::setSyncProg); metal_sync_prog=1 has them where the engine's default does not. That default is
+ * on for the A650 alone: hakios 16.5's Mesa waits so there (metal_fd_sync_prog, since 24.12), as two draws of different
+ * programs in flight hung its GPU. -1 when not given: the engine's default stands.
+ */
+static int
+hm_sync_prog(void)
+{
+	static int on = -2;
+
+	if (on == -2) {
+		char val[64] = "";
+
+		on = -1;
+		if (hm_boot_arg_value("metal_sync_prog=", val, sizeof(val))) {
+			on = atoi(val) != 0;
+		}
+	}
+	return on;
 }
 
 /* metal_fps=draws: each draw of a sysmem pass timed alone, by program (only sysmem passes are: without metal_gmem=1) */

@@ -1122,6 +1122,11 @@ void arcturus_engine_cb_set_gmem_binning(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmemBinning(on != 0);
 }
 
+void arcturus_engine_cb_set_sync_prog(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setSyncProg(on != 0); });
+    cb->cb->setSyncProg(on != 0);
+}
+
 void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setNullFsTextures(on != 0); });
     cb->cb->setNullFsTextures(on != 0);

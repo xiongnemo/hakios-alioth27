@@ -176,6 +176,7 @@ public:
         uint32_t tileClears = 0;    // ...and clears in GMEM
         uint32_t binningPasses = 0, binnedDraws = 0, binData = 0;   // binning passes, the draws in them, tiles told their streams
         uint32_t condSkipped = 0;   // CP_COND_REG_EXEC bodies left out, their predicate false (a tile's conditional load or store)
+        uint32_t regWrites = 0;     // CP_REG_WRITE packets (RB_RENDER_CNTL through TRACK_RENDER_CNTL: an A650 pass in tiles)
         uint32_t groupsSet = 0, groupsRun = 0;   // draw-state groups set (CP_SET_DRAW_STATE), and run before a draw
         uint32_t skippedDraws = 0;   // draws of tiles left out (setSkipInTiles)
         uint64_t storedPixels = 0;  // pixels the stores wrote: the whole target once, granule padding included, when the tiles tile it

@@ -678,6 +678,21 @@ Attachment attachmentOf(const RenderPass& p, uint32_t i) {
     return Attachment{c.texture, c.level, c.load, c.store, c.clearColor, c.slice, c.resolve, c.resolveLevel};
 }
 
+// RB_RENDER_CNTL.FLAG_MRTS for every slot a draw of the pass may write, each slot's target named as encodeDraw names it
+// (its attachment; with none, or a dead one -- DEAD, GmemPlan::dead --, the first attachment): a bit for each compressed
+// one. What a pass in tiles sets once where the register goes through CP_REG_WRITE (encodeGmem), as turnip sets the
+// subpass's UBWC attachments' bits (tu6_emit_render_cntl<A6XX>) and fd6 the framebuffer's (update_render_cntl)
+uint32_t gmemFlagMrts(const RenderPass& pass, uint32_t dead) {
+    const Texture* first = firstAttachment(pass) != pass.depth ? firstAttachment(pass) : nullptr;
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        const Texture* t = ((dead >> i) & 1) ? nullptr : attachmentOf(pass, i).texture;
+        if (t == nullptr) t = first;
+        if (t != nullptr && t->compressed()) bits |= 1u << i;
+    }
+    return bits;
+}
+
 bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, StageTextures* out, std::string* why, const GmemPlan* gmem = nullptr) {
     const Kernel& k = fs.k;
     const StageNameOf name{fs};
@@ -1829,8 +1844,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(sMsaa, REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL, 0);
     }
     // 7. RB_RENDER_CNTL: CCUSINGLECACHELINESIZE 2 in both pipelines (tu_cmd_buffer.cc:633-693; fd6_gmem.cc:531-552), 0 in
-    // r3d_dst (tu_clear_blit.cc:1408) -- renderCntlZero for the bisect. A plain type-4: has_cp_reg_write is false here.
-    if (o.renderCntl) {
+    // r3d_dst (tu_clear_blit.cc:1408) -- renderCntlZero for the bisect. A plain type-4 where has_cp_reg_write is false
+    // (the A635). Where it is true (the A650) a draw in tiles leaves it out: its words run in the binning pass too, where
+    // a plain write would clear the BINNING the pass set -- turnip guards its draw_cs write with CP_COND_REG_EXEC
+    // (RENDER_MODE, GMEM | SYSMEM, tu_cmd_buffer.cc:675-684), fd6 writes the register by the pass, not by the draw
+    // (fd6_gmem.cc:1163, 1216) -- and encodeGmem sets it once for the binning pass and once for the tiles, through
+    // CP_REG_WRITE. A sysmem draw writes it plain on both, as turnip's r3d does on gen3 (tu_clear_blit.cc:1409).
+    if (o.renderCntl && !(kHasCpRegWrite && gmem != nullptr)) {
         uint32_t flagMrts = 0;
         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
         reg(sRenderCntl, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
@@ -2374,7 +2394,8 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
         const Texture& t = *a.texture;
         const FormatInfo& f = t.info();
         const std::string which = "colour attachment " + n(i) + " (" + f.name + " " + n(t.width()) + "x" + n(t.height()) + ")";
-        // (the formats the phone's GMEM test draws; another size or class is left in sysmem until one does)
+        // (the formats the phone's GMEM test draws; another size or class is left in sysmem until one does. A 1-byte one
+        // read by a fetch would want the A650's bins 192 wide, not 96: a6xx.hpp kTileAlignW)
         if (t.samples() != S || f.depth || f.twoPlane || f.blockW != 1 || f.blockH != 1 || f.pvrtcBpp != 0 ||
             (f.bytesPerPixel != 4 && f.bytesPerPixel != 8) || f.element != kElemFloat) {
             return refuse(why, which + ": GMEM takes 4- and 8-byte float formats of the pass's one sample count");
@@ -2675,6 +2696,13 @@ static void condExec(pm4::Stream& stream, const pm4::Stream& body) {
     }
 }
 
+// a register written through the command processor's tracker (CP_REG_WRITE: the chips with kHasCpRegWrite alone) --
+// tu6_emit_render_cntl<A6XX>'s three words
+static void cpRegWrite(pm4::Stream& stream, reg_tracker tracker, uint32_t r, uint32_t value) {
+    const uint32_t w[3] = {(uint32_t(tracker) << CP_REG_WRITE_0_TRACKER__SHIFT) & CP_REG_WRITE_0_TRACKER__MASK, r, value};
+    stream.packet(CP_REG_WRITE, w, 3);
+}
+
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc,
                 uint32_t resolve) {
@@ -2735,6 +2763,12 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     if (vsc != 0) {
         // the binning pass (emit_binning_pass): the whole window, RM6_BIN_VISIBILITY, the bins' layout, every draw once
         regs(stream, REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL, {regXY(plan.x0, plan.y0), regXY(plan.x0 + plan.cols * plan.binW - 1, plan.y0 + plan.rows * plan.binH - 1)});
+        // (RB_RENDER_CNTL with BINNING, through the tracker, where the chip has CP_REG_WRITE: tu6_emit_render_cntl<A6XX>'s
+        // binning case before tu6_emit_binning_pass, tu_cmd_buffer.cc:2218; fd6's update_render_cntl, fd6_gmem.cc:1163.
+        // Turnip writes nothing here on a chip without it, the A635: tu_cmd_buffer.cc:643-644)
+        if (kHasCpRegWrite && o.renderCntl) {
+            cpRegWrite(stream, TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL, (o.renderCntlZero ? 0u : rbRenderCntlSysmem()) | A6XX_RB_RENDER_CNTL_BINNING);
+        }
         command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_VISIBILITY));
         command1(stream, CP_SET_VISIBILITY_OVERRIDE, 1);
         command1(stream, CP_SET_MODE, 1);
@@ -2798,6 +2832,13 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             const uint32_t w[3] = {(0x0c38u + 0x20u * k) | 32u << CP_REG_TO_MEM_0_CNT__SHIFT, uint32_t(at), uint32_t(at >> 32)};
             stream.packet(CP_REG_TO_MEM, w, 3);
         }
+    }
+    // (and the tiles' RB_RENDER_CNTL, BINNING off, FLAG_MRTS for the pass's compressed targets: where it goes through
+    // CP_REG_WRITE the draws in tiles leave the register to this -- encodeDraw's step 7 --, as fd6 writes it after its
+    // binning pass, fd6_gmem.cc:1216, and turnip's draw_cs at each subpass under RENDER_MODE GMEM, tu_cmd_buffer.cc:4761)
+    if (kHasCpRegWrite && o.renderCntl) {
+        cpRegWrite(stream, TRACK_RENDER_CNTL, REG_A6XX_RB_RENDER_CNTL,
+                   o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(gmemFlagMrts(pass, plan.dead)));
     }
     for (uint32_t ry = 0; ry < plan.rows; ry++) {
         for (uint32_t rx = 0; rx < plan.cols; rx++) {
@@ -4186,6 +4227,19 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
     open_->draws++;
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
+    // sync_prog (setSyncProg): a wait for idle before a draw whose programs are not the draw before's in the pass -- the
+    // pass's first draw among them, its words being each tile's first --, as hakios 16.5's Mesa has it on the A650
+    // (tools/mesa/metal/fd6-syncprog.patch there: OUT_WFI5 in fd6_draw.cc's draw_vbos where FD6_GROUP_PROG is dirty,
+    // boot-arg metal_fd_sync_prog). On that chip two draws of different programs in flight at once hung the GPU between
+    // the vertex and the fragment stage (Yamanote Rush, 24.12); the wait for idle let it run.
+    if (vsProgram != open_->lastVsProgram || fsProgram != open_->lastFsProgram) {
+        open_->lastVsProgram = vsProgram;
+        open_->lastFsProgram = fsProgram;
+        if (syncProg_) {
+            into.waitForIdle();
+            if (open_->dual) open_->sysStream.waitForIdle();
+        }
+    }
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
     const bool listed = profileDraws_ && drawsProfiled_.size() < kMaxProfiledDraws;
     const bool timed = listed && !open_->gmem;

@@ -6746,6 +6746,104 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     }
 }
 
+// RB_RENDER_CNTL in a pass in tiles (a6xx.hpp kHasCpRegWrite): on the A650 BINNING for the binning pass and the tiles'
+// value after it, each through CP_REG_WRITE with TRACK_RENDER_CNTL, and the draws in tiles writing none (their words run
+// in the binning pass too); on the A635 no CP_REG_WRITE at all, its firmware having none. The fake faults a binning
+// draw without BINNING on the A650, any other draw with it, and a CP_REG_WRITE on the A635.
+TEST(a_pass_in_tiles_sets_rb_render_cntl_as_the_chip_takes_it) {
+    using namespace a6xx;
+    Rig r;
+    const uint32_t H = ARCTURUS_ENGINE_CHIP == 635 ? 300u : 1000u;
+    auto t = target(r, 1125, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    fillCoords(*t);
+    RenderPass a;
+    a.color0 = t.get();
+    render::GmemPlan p;
+    CHECK(render::gmemPlan(a, &p, nullptr));
+    // the draw as a tile's: no RB_RENDER_CNTL of its own where the pass writes it through the tracker
+    {
+        Encoded e(r, flatProgram(), a, wholeDraw(3, 1125, H), render::Options{}, Bindings{}, Bindings{}, &p);
+        CHECK(e.ok);
+        if (kHasCpRegWrite) {
+            CHECK_EQ(e.reg(REG_A6XX_RB_RENDER_CNTL), Encoded::kNone);
+        } else {
+            CHECK_EQ(e.reg(REG_A6XX_RB_RENDER_CNTL), rbRenderCntlSysmem());
+        }
+    }
+    for (int binned = 1; binned >= 0; binned--) {
+        render::Options o;
+        o.gmemBinning = binned != 0;
+        const auto before = r.fake->stats();
+        auto cb = r.queue->commandBuffer();
+        for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, H), Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, before.faults);
+        if (s.faults != before.faults) std::printf("       %s\n", s.lastFault.c_str());
+        CHECK_EQ(s.binningPasses - before.binningPasses, binned ? 1u : 0u);
+        CHECK_EQ(s.tiles - before.tiles, p.tiles());
+        // (binned: the binning pass's and the tiles'; not binned: the tiles' alone)
+        CHECK_EQ(s.regWrites - before.regWrites, kHasCpRegWrite ? (binned ? 2u : 1u) : 0u);
+        CHECK_EQ(coordsWrong(*t), 0u);
+    }
+    // a sysmem draw with BINNING set: refused on either chip
+    {
+        Twin w;
+        w.at(REG_A6XX_RB_RENDER_CNTL) |= A6XX_RB_RENDER_CNTL_BINNING;
+        CHECK(has(w.fault(), "a draw outside the binning pass with RB_RENDER_CNTL.BINNING set"));
+    }
+    if (kHasCpRegWrite) {
+        // the binning pass without its CP_REG_WRITE (renderCntl off): its draws find BINNING clear
+        render::Options o;
+        o.gmemBinning = true;
+        o.renderCntl = false;
+        const uint32_t faults = r.fake->stats().faults;
+        auto cb = r.queue->commandBuffer();
+        for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, H), Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(r.fake->stats().faults, faults + 1);
+        CHECK(has(r.fake->stats().lastFault, "a draw of the binning pass with RB_RENDER_CNTL.BINNING clear"));
+    } else {
+        // a CP_REG_WRITE where the firmware has none
+        pm4::Stream s;
+        const uint32_t w[3] = {uint32_t(TRACK_RENDER_CNTL) << CP_REG_WRITE_0_TRACKER__SHIFT, REG_A6XX_RB_RENDER_CNTL, rbRenderCntlSysmem()};
+        s.packet(CP_REG_WRITE, w, 3);
+        CHECK(has(faultOf(r, s.words()), "CP_REG_WRITE on a chip whose firmware has none"));
+    }
+}
+
+// sync_prog (CommandBuffer::setSyncProg): a wait for idle before a pass's first draw and before each draw whose
+// programs are not the draw before's -- three draws of two programs, A B B, are two waits, one word each, more than
+// without --, on by default on the A650 alone. The fake runs all three either way.
+TEST(sync_prog_waits_for_idle_where_the_program_changes) {
+    size_t words[3] = {};   // off, on, the default
+    for (int k = 0; k < 3; k++) {
+        Rig r;
+        auto t = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        render::Options o;
+        o.gmem = false;
+        auto cb = r.queue->commandBuffer();
+        if (k < 2) cb->setSyncProg(k == 1);
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}, o));
+        CHECK(cb->draw(colorProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}, o));
+        CHECK(cb->draw(colorProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}, o));
+        words[k] = cb->streamWords();
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().draws, 3u);
+    }
+    CHECK_EQ(words[1], words[0] + 2);
+    CHECK_EQ(words[2], CommandBuffer::kSyncProgDefault ? words[1] : words[0]);
+    CHECK_EQ(CommandBuffer::kSyncProgDefault, ARCTURUS_ENGINE_CHIP == 650);
+}
+
 // Turnip's conditional loads and stores: in a binned pass a tile that no primitive reaches (its bit of VSC_STATE clear
 // after the binning pass) neither loads nor stores, its memory being what its bin would hold. The fake leaves what it
 // is told in VSC_STATE: every bin, as before -- every tile loads and stores; none -- every load and store left out and

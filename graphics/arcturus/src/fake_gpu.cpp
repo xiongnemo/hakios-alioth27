@@ -1465,8 +1465,19 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             fault("a draw of the binning pass without GRAS_BIN_CONTROL and VFD_MODE_CNTL in BINNING_PASS");
             return false;
         }
+        // (and, where the firmware has CP_REG_WRITE, RB_RENDER_CNTL.BINNING, which Mesa sets through it before the pass:
+        // tu_cmd_buffer.cc:2218, fd6_gmem.cc:1163. A draw's own plain write would have cleared it)
+        if (kHasCpRegWrite && (regs_[REG_A6XX_RB_RENDER_CNTL] & A6XX_RB_RENDER_CNTL_BINNING) == 0) {
+            fault("a draw of the binning pass with RB_RENDER_CNTL.BINNING clear: on this chip Mesa sets it through CP_REG_WRITE before the "
+                  "pass (TRACK_RENDER_CNTL), and a draw's plain write of the register clears it");
+            return false;
+        }
         stats_.binnedDraws++;
         return true;
+    }
+    if ((regs_[REG_A6XX_RB_RENDER_CNTL] & A6XX_RB_RENDER_CNTL_BINNING) != 0) {
+        fault("a draw outside the binning pass with RB_RENDER_CNTL.BINNING set: the tiles' value was not written after the binning pass");
+        return false;
     }
     uint32_t binW = 0, binH = 0, tileWin[4] = {};
     if (inTile_ && !tileState(&binW, &binH, tileWin)) {
@@ -2428,6 +2439,21 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     stats_.condSkipped++;
                     i += body;   // (and the packet itself, below)
                 }
+                break;
+            }
+            case CP_REG_WRITE: {
+                // a register written through the firmware's tracker (tu6_emit_render_cntl<A6XX>, fd6's update_render_cntl):
+                // the one form modelled, TRACK_RENDER_CNTL into RB_RENDER_CNTL, and only where the firmware has the
+                // packet -- the A635's has none (freedreno_devices.py a6xx_gen4.has_cp_reg_write = False)
+                if (!kHasCpRegWrite || h.count != 3 || (p[0] & CP_REG_WRITE_0_TRACKER__MASK) != (uint32_t(TRACK_RENDER_CNTL) << CP_REG_WRITE_0_TRACKER__SHIFT) ||
+                    p[1] != REG_A6XX_RB_RENDER_CNTL) {
+                    fault(kHasCpRegWrite ? "CP_REG_WRITE not of 3 words, or not RB_RENDER_CNTL with TRACK_RENDER_CNTL (the one form modelled)"
+                                         : "CP_REG_WRITE on a chip whose firmware has none (a6xx_gen4: has_cp_reg_write is false)");
+                    return false;
+                }
+                regs_[p[1]] = p[2];
+                written_.insert(p[1]);
+                stats_.regWrites++;
                 break;
             }
             case CP_COND_WRITE5: {
