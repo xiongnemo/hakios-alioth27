@@ -257,6 +257,12 @@ test_sleep_us(uint32_t us)
 }
 #define now_us() (cmd_model ? cmd_us : now_us())
 #define sleep_us test_sleep_us
+
+/* The optional array of table descriptors, separately from the pages that hold the hardware tables. */
+static unsigned index_allocations;
+static bool refuse_index;
+#undef kalloc_type
+#define kalloc_type(type, count, flags) (index_allocations++, refuse_index ? NULL : (type *)calloc((count), sizeof(type)))
 #include "board/adreno.c"
 
 /* The read-only probe may never acquire an RPMh vote. */
@@ -377,6 +383,8 @@ map_table_limit(void)
 	char reason[80], expected[80];
 
 	phone();
+	core_table_setup();
+	CHECK(index_allocations == 0, "without the argument there is no extra allocation");
 	while (core_space.table_count < SPACE_TABLES && at < GPU_ADDRESSES_START + GPU_ADDRESSES_SIZE) {
 		if (!hakios_gpu_map(at, 0x80000000, false)) {
 			break;
@@ -389,6 +397,73 @@ map_table_limit(void)
 	snprintf(expected, sizeof(expected), "why=table-limit tables=%u/%u table_kr=0", SPACE_TABLES, SPACE_TABLES);
 	CHECK(!strcmp(reason, expected), "table cap: %s", reason);
 	CHECK(hakios_gpu_map(GPU_ADDRESSES_START + 4096, 0x80001000, false), "an existing table still works");
+}
+
+static void
+map_full_tables(void)
+{
+	const uint64_t leaf = 2u << 20, end = GPU_ADDRESSES_START + GPU_ADDRESSES_SIZE;
+	char reason[80];
+
+	phone();
+	boot_args = "gpu_full_tables=1";
+	core_table_setup();
+	CHECK(index_allocations == 1 && allocations == 0, "only the index, no tables yet");
+	CHECK(core_space.table_limit == CORE_FULL_TABLES, "extended cap");
+	CHECK(hakios_gpu_map(CORE_RING_ADDRESS, 0x80000000, false) &&
+	    hakios_gpu_map(CORE_SQE_ADDRESS, 0x80000000, true) &&
+	    hakios_gpu_map(CORE_SCRATCH_ADDRESS, 0x80000000, false), "the startup blocks fit");
+	CHECK(core_space.table_count == 4, "root, level 2, two leaves");
+	fail_allocation = SPACE_TABLES / (PAGE_SIZE / 4096) + 1;
+	for (uint64_t at = GPU_ADDRESSES_START; at < end; at += leaf) {
+		if (core_space.table_count == SPACE_TABLES) {
+			CHECK(!hakios_gpu_map(at, 0x80000000, false), "the injected allocation failure blocks growth");
+			hakios_gpu_map_reason(reason, sizeof(reason), false);
+			CHECK(strstr(reason, "why=table-alloc tables=1024/1804 ") == reason, "the actual limit: %s", reason);
+		}
+		CHECK(hakios_gpu_map(at, 0x80000000, false), "a page per client leaf");
+	}
+	CHECK(core_space.table_count == 1799 && allocations > fail_allocation, "all client leaves and one retry");
+	for (uint64_t at = 0; at < TARGET_ROW * TARGET_HEIGHT; at += leaf) {
+		CHECK(hakios_gpu_map(CORE_TARGET_ADDRESS + at, 0x80000000, false), "step 22's optional frame fits");
+	}
+	CHECK(core_space.table_count == CORE_FULL_TABLES, "the whole range uses %u tables", core_space.table_count);
+	CHECK(!hakios_gpu_map(end, 0x80000000, false), "no growth beyond the bound");
+	hakios_gpu_map_reason(reason, sizeof(reason), false);
+	CHECK(!strcmp(reason, "why=table-limit tables=1804/1804 table_kr=0"), "the extended cap: %s", reason);
+	hakios_gpu_mapped();
+	snapshot_count = 0;
+	CHECK(hakios_gpu_map(end - 4096, 0x80001000, true), "the final page in an existing table");
+	uint64_t *last = core_space.last_table;
+	hakios_gpu_mapped();
+	CHECK((last[511] & PTE_ADDRESS) == 0x80001000 && (last[511] & PTE_READ_ONLY) && in_memory(last),
+	    "a page beyond the old cap reached memory read-only");
+	CHECK(hakios_gpu_unmap(end - 4096, 4096) && last[511] == 0 && in_memory(last), "and so did its unmap");
+	CHECK(hakios_gpu_map(end - 4096, 0x80002000, false) && core_space.last_table == last &&
+	    !(last[511] & PTE_READ_ONLY) && core_space.table_count == CORE_FULL_TABLES, "the leaf was reused");
+	core_table_setup();
+	CHECK(index_allocations == 1, "no replacement index while live");
+	CHECK(space_new_table(&gmu_space) && space_new_table(&second_space) &&
+	    gmu_space.table_limit == SPACE_TABLES && second_space.table_limit == SPACE_TABLES, "other limits are unchanged");
+}
+
+static void
+map_full_fallback(void)
+{
+	phone();
+	boot_args = "gpu_full_tables=0";
+	core_table_setup();
+	boot_args = "gpu_full_tables=2";
+	core_table_setup();
+	CHECK(index_allocations == 0, "off or unknown values leave the original index alone");
+	boot_args = "gpu_full_tables=1";
+	refuse_index = true;
+	core_table_setup();
+	CHECK(index_allocations == 1 && hakios_gpu_map(0, 0x80000000, false), "a failed index allocation still allows maps");
+	refuse_index = false;
+	core_table_setup();
+	CHECK(index_allocations == 1 && core_space.tables == core_space.original &&
+	    core_space.table_limit == SPACE_TABLES, "the original index and limit remain");
 }
 
 static void
@@ -711,6 +786,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
+		{ "map_full_tables", map_full_tables }, { "map_full_fallback", map_full_fallback },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },
 		{ "stale_stop_without_ahb", stale_stop_without_ahb }, { "stop_after_cx", stop_after_cx },
 		{ "stop_as_asked_keeps_cx", stop_as_asked_keeps_cx },

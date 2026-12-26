@@ -94,6 +94,7 @@
  */
 #include <sys/sysctl.h>
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
@@ -1331,19 +1332,23 @@ to_memory(vm_offset_t start, vm_size_t size)
 	hakios_barrier();
 }
 
-#define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
+#define SPACE_TABLES            1024            /* the original upper bound for each SMMU context */
+#define CORE_FULL_TABLES        1804u           /* the shared 3D context only, see core_table_setup() */
+
+struct gpu_table {
+	uint64_t phys;
+	uint64_t *table;
+	bool changed;                   /* since it was last written out of this processor's cache (space_commit()) */
+};
 
 struct gpu_space {
 	const char *name;
 	uint32_t context;               /* which of the SMMU's */
 	uint32_t control;               /* bits of its control register besides the usual */
-	uint32_t table_count;
+	uint32_t table_count, table_limit;
 	uint64_t *root;
-	struct {
-		uint64_t phys;
-		uint64_t *table;
-		bool changed;           /* since it was last written out of this processor's cache (space_commit()) */
-	} tables[SPACE_TABLES];
+	struct gpu_table *tables;
+	struct gpu_table original[SPACE_TABLES];
 	uint64_t *last_entry, *last_table;      /* the level 2 entry looked up last, and its table */
 	uint32_t last_changed;                  /* the table an entry was written in last */
 	const char *map_failure;                /* valid only immediately after a failed map, under the GPU lock */
@@ -1357,7 +1362,11 @@ space_new_table(struct gpu_space *space)
 	static unsigned spare_left;
 	uint64_t *table;
 
-	if (space->table_count == SPACE_TABLES) {
+	if (space->tables == NULL) {
+		space->tables = space->original;
+		space->table_limit = SPACE_TABLES;
+	}
+	if (space->table_count >= space->table_limit) {
 		space->map_failure = "table-limit";
 		space->table_kr = 0;
 		return NULL;
@@ -1381,6 +1390,9 @@ space_new_table(struct gpu_space *space)
 	 */
 	space->tables[space->table_count].changed = true;
 	space->tables[space->table_count++].table = table;
+	if (space->table_count == SPACE_TABLES + 1) {
+		printf("adreno: gpu_full_tables=1: first table beyond the old limit (%u/%u)\n", space->table_count, space->table_limit);
+	}
 	return table;
 }
 
@@ -2706,6 +2718,36 @@ put64(struct block *b, const char *name, uint32_t offset, uint64_t value)
 	put(b, name, offset + 4, (uint32_t)(value >> 32));
 }
 
+/*
+ * Boot-arg gpu_full_tables=1 lets the shared 3D context grow to 1804 SMMU tables on demand
+ * (default 0 keeps 1024, the same GPU address range and the same buffer limits).
+ *
+ * A leaf table covers 2 MiB and stays in its context after the last page is unmapped.
+ * The 3.5 GiB client range takes 1792 leaves. Below it the ring and SQE share one leaf,
+ * the scratch page uses one, and step 22's optional frame takes five. Add one root and
+ * four level-2 tables. The 780 extra tables cost at most 3120 KiB, plus this index.
+ * Pick the index once, before making even the root. No live table or entry ever moves.
+ */
+static void
+core_table_setup(void)
+{
+	uint32_t full = 0;
+	struct gpu_table *tables;
+
+	if (core_space.tables != NULL || !PE_parse_boot_argn("gpu_full_tables", &full, sizeof(full)) || full != 1) {
+		return;
+	}
+	tables = kalloc_type(struct gpu_table, CORE_FULL_TABLES, Z_WAITOK | Z_ZERO);
+	if (tables == NULL) {
+		printf("adreno: gpu_full_tables=1: no memory for the index, keeping %u tables\n", SPACE_TABLES);
+		return;
+	}
+	core_space.tables = tables;
+	core_space.table_limit = CORE_FULL_TABLES;
+	printf("adreno: gpu_full_tables=1: 3D table limit %u, index %u bytes\n",
+	    core_space.table_limit, (unsigned)(CORE_FULL_TABLES * sizeof(*tables)));
+}
+
 static bool
 step_core_space(void)
 {
@@ -2717,6 +2759,7 @@ step_core_space(void)
 	if (!cx_ready() || !core_is_on) {
 		return false;
 	}
+	core_table_setup();
 	PE_parse_boot_argn("adreno_stream1", &stream1, sizeof(stream1));
 	/*
 	 * gpu_private=1: the ring and the page of fences for the core's privileged accesses alone, as Linux maps them
@@ -3930,7 +3973,7 @@ void
 hakios_gpu_map_reason(char *out, unsigned room, bool no_page)
 {
 	snprintf(out, room, "why=%s tables=%u/%u table_kr=%d", no_page ? "physical-segment" : core_space.map_failure,
-	    core_space.table_count, SPACE_TABLES, no_page ? 0 : core_space.table_kr);
+	    core_space.table_count, core_space.table_limit, no_page ? 0 : core_space.table_kr);
 }
 
 void
