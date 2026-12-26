@@ -1202,6 +1202,12 @@ TEST(compiler_simd_vote_id) {
     CHECK(k->listing.find("movmsk.w64") != std::string::npos);
 }
 
+TEST(compiler_quad_broadcast_id) {
+    if (!hasCompiler()) return;
+    auto k = checkAirKernel("quad_broadcast_id");
+    if (k) CHECK(k->listing.find("quad_shuffle.brcst") == std::string::npos);
+}
+
 // A word taken apart into its bytes and put back (bitcast 1 x 32 bits <-> 4 x 8), as mediaserverd's image kernels do:
 // the front end refused it and MPS aborted mediaserverd on the refusal, in a loop. It compiles now, through ir3 too.
 // simd_is_uniform (air.is_uniform, mediaserverd's CNN kernels): the front end refused it and MPS aborted the
