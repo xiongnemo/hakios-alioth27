@@ -1333,6 +1333,58 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
     }
 }
 
+// The UCHE is emptied before a dispatch's first load (compute::Options::invalidateFirst): CP_LOAD_STATE6's indirect loads
+// read through it, and between two submissions of one process nothing else empties it -- on hakios 16.5 a constant
+// buffer given the address of a freed one a kernel had read loaded the freed one's words (12-26). The twin: switched
+// off, the one invalidate left is the one after the loads, as before.
+TEST(a_dispatch_empties_the_uche_before_its_first_load) {
+    Rig r;
+    auto out = buffer(r, 4096, 0);
+    auto c = buffer(r, 64, 0);
+    const uint32_t local[3] = {64, 1, 1};
+    const Bindings b{{Binding{out.get(), 0}, Binding{c.get(), 0}}, {}, {}, {}};
+    auto invalidates = [](const Encoded& e) {
+        std::vector<size_t> at;
+        const auto& w = e.stream.words();
+        for (size_t i = 0; i < w.size();) {
+            pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_EVENT_WRITE && h.count >= 1 && (w[i + 1] & 0x7f) == a6xx::CACHE_INVALIDATE) {
+                at.push_back(i);
+            }
+            i += 1 + h.count;
+        }
+        return at;
+    };
+    {
+        Encoded e(r, kernels::fill_id_air, kGroups16, local, b);
+        CHECK(e.ok);
+        const std::vector<size_t> at = invalidates(e);
+        const size_t load = e.find(a6xx::CP_LOAD_STATE6_FRAG), wfi = e.find(a6xx::CP_WAIT_FOR_IDLE);
+        CHECK(load != size_t(-1));
+        CHECK_EQ(at.size(), size_t(2));
+        if (!at.empty()) {
+            CHECK(at[0] < wfi);
+            CHECK(wfi < load);
+        }
+        // and it still runs on the fake
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(kernels::fill_id_air, kGroups16, local, {Binding{out.get(), 0}, Binding{c.get(), 0}}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+    {
+        compute::Options off;
+        off.invalidateFirst = false;
+        Encoded e(r, kernels::fill_id_air, kGroups16, local, b, off);
+        CHECK(e.ok);
+        const std::vector<size_t> at = invalidates(e);
+        CHECK_EQ(at.size(), size_t(1));
+        if (!at.empty()) CHECK(at[0] > e.find(a6xx::CP_LOAD_STATE6_FRAG));
+    }
+}
+
 // A dispatch that samples a compressed render target (one CoreAnimation drew, read by a kernel: compute_average_luma's
 // kind of read) reads it through its UBWC view, which the fake holds to the flag buffer its writer named; a kernel that
 // stores into one, or loads it as an image, is refused by name -- there is no UBWC through the IBO path before A7XX

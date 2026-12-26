@@ -115,6 +115,15 @@ struct Options {
                                         // fd6_compute.cc:119, :231 and computerator a6xx.cc:191 write them only with has_lpac)
     bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
     bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
+    // CACHE_INVALIDATE and a wait for idle FIRST, before any load of the dispatch's: CP_LOAD_STATE6's indirect loads (the
+    // constant ranges, the table's descriptors, the program) read memory through the UCHE, and `invalidate` above comes
+    // after them. Nothing else empties the UCHE between two submissions of one process (hakios's ring puts only the CCU
+    // invalidates ahead of each, as msm's a6xx_submit does; a switch of address space invalidates it), so a constant
+    // buffer given the address of a freed one a kernel had read was loaded as the freed one's words: on hakios 16.5
+    // (12-26) the probe's first tex_fill read its c as 7, in[0] of ptr_phi's input freed just before. Gallium's batch
+    // start invalidates first (fd6_emit_restore: fd6_cache_inv, then the WFI), turnip's too (tu6_init_hw), and so does
+    // the draw's here (render.cpp passStart)
+    bool invalidateFirst = true;
     bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
     bool tail = true;           // the end: RB_DONE_TS, a wait for it, CACHE_FLUSH_TS, a wait for it
     bool tailRbDone = true;     // ... the RB_DONE_TS half of it
