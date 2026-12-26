@@ -3094,6 +3094,108 @@ TEST(a_command_buffer_counts_its_passes_and_draws) {
     CHECK_EQ(c.dispatches, 0u);
 }
 
+// Logging a sysmem or tiled draw must leave a normally profiled stream
+// unchanged. A fake CP advances one tick per counter store.
+TEST(pass_log_reports_a_fence_and_complete_intervals_without_draw_waits) {
+    for (bool gmem : {false, true}) {
+        Rig r;
+        auto t = target(r), u = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        std::vector<std::string> lines;
+        auto collect = [](const char* line, void* p) {
+            static_cast<std::vector<std::string>*>(p)->emplace_back(line);
+            return 1;
+        };
+        size_t words = 0;
+        for (unsigned run = 0; run < 3; run++) {
+            auto cb = r.queue->commandBuffer();
+            cb->setProfile(true);
+            cb->setGmem(gmem);
+            if (run) cb->enablePassLog(run == 1 ? 64 : 80, 64);
+            CHECK(cb->draw(flatProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}));
+            CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
+            CHECK(cb->blit(*t, 0, render::BlitRect{0, 0, 16, 16}, *u, 0, render::BlitRect{0, 0, 16, 16}, false));
+            cb->logPasses(0, 0, collect, &lines);
+            CHECK(lines.empty());
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, gmem ? 1u : 0u);
+            CHECK(cb->drawTimes().empty());
+            if (run == 0) words = cb->streamWords();
+            CHECK_EQ(cb->streamWords(), words);
+            cb->logPasses(1, 0, collect, &lines);
+            cb->logPasses(0, 3, collect, &lines);
+            CHECK(lines.empty());
+            cb->logPasses(0, 0, collect, &lines);
+            CHECK_EQ(lines.size(), run == 1 ? size_t(1) : size_t(0));
+            if (lines.empty()) continue;
+            const std::string& log = lines[0];
+            CHECK(log.find(gmem ? " gmem tiles=1" : " sysmem tiles=0") != std::string::npos);
+            CHECK(log.find("draw 64x64") != std::string::npos);
+            CHECK(log.find("0:tri_flat/") != std::string::npos);
+            CHECK(log.find("1:tri_flat/") != std::string::npos);
+            CHECK(log.find("/6v/64x64") != std::string::npos);
+            unsigned f = 0;
+            unsigned long long s = 0, e = 0, start = 0, end = 0;
+            CHECK_EQ(sscanf(log.c_str(), "passlog: f=%u cb=%llu-%llu", &f, &s, &e), 3);
+            CHECK_EQ(f, cb->fenceNumber());
+            const char* at = strstr(log.c_str(), " p=0/2 pt=");
+            CHECK(at && sscanf(at, " p=0/2 pt=%llu-%llu", &start, &end) == 2);
+            CHECK(s && start == s + 1 && end == start + 1 && e == end + 3);
+            lines.clear();
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+TEST(pass_log_bounds_labels_and_stops_when_the_sink_is_full) {
+    Rig r;
+    auto t = target(r), u = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    auto cb = r.queue->commandBuffer();
+    cb->enablePassLog(0, 0);
+    Program p = flatProgram();
+    std::string longName = "test\n/" + std::string(200, 'x');
+    p.name = longName.c_str();
+    for (unsigned i = 0; i < 32; i++) CHECK(cb->draw(p, pass, wholeDraw(6), Bindings{}, Bindings{}));
+    CHECK(cb->blit(*t, 0, render::BlitRect{0, 0, 16, 16}, *u, 0, render::BlitRect{0, 0, 16, 16}, false));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    unsigned n = 0;
+    cb->logPasses(0, 0, [](const char* s, void* ptr) {
+        CHECK(strlen(s) < 880 && !strchr(s, '\n') && strstr(s, "0:test__"));
+        CHECK(strstr(s, "~/") && strstr(s, "omitted="));
+        ++*static_cast<unsigned*>(ptr);
+        return 0;
+    }, &n);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+TEST(pass_log_discards_the_shared_tail_after_profile_overflow) {
+    Rig r;
+    auto t = target(r), u = target(r);
+    auto cb = r.queue->commandBuffer();
+    cb->enablePassLog(0, 0);
+    for (unsigned i = 0; i < CommandBuffer::kMaxProfiled + 2; ++i)
+        CHECK(cb->blit(*t, 0, render::BlitRect{0, 0, 16, 16}, *u, 0, render::BlitRect{0, 0, 16, 16}, false));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    unsigned n = 0;
+    cb->logPasses(0, 0, [](const char* s, void* ptr) {
+        CHECK(strstr(s, " copy 16x16 - tiles=0 draws=0"));
+        ++*static_cast<unsigned*>(ptr);
+        return 1;
+    }, &n);
+    CHECK_EQ(n, CommandBuffer::kMaxProfiled - 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 // Profiling: a stamp at each pass's start and after its tail. The buffer still completes on the fake, and the passes
 // are described as they were recorded -- a draw pass of 64 x 64 with two draws, then a 16 x 16 copy
 TEST(a_profiled_command_buffer_lists_its_passes) {

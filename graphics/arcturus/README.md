@@ -165,3 +165,31 @@ The unadjusted submit and fence observations remain available from
 `arcturus_engine_cb_host_times`. Failed or unfinished buffers expose no
 timings. Check `metal.status`, `metal.gputime` and the counter diagnostic
 before comparing GPU workloads. These timings do not measure panel refresh.
+
+### Slow GPU passes
+
+The iOS pass log is off by default. To compare repeated 11-draw compositor passes, add these boot arguments.
+
+```text
+metal_passlog=backboardd metal_passlog_size=832x1856 metal_passlog_draws=11 metal_passlog_ms=4 metal_passlog_n=16
+```
+
+`metal_passlog` selects exact process names separated by commas. Omit the size and draw filters to see all
+pass types. The minimum duration is 15 ms by default and 0 includes every valid interval.
+`metal_passlog_after=100` starts recording 100 seconds after the process first creates a command buffer.
+Each process writes at most `metal_passlog_n` matching passes (default 16, range 0–32). Use `metal_fps`
+for additional summaries if needed. Leave `metal_fps=draws` off to avoid its per-draw waits.
+
+Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
+`cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
+Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.
+`host_us` gives host submit and fence observations on a separate uptime clock. `p` is the zero-based
+index and number of recorded passes. The log reuses the pass and stream stamps, enabling them if needed.
+No per-draw counters or waits are added. A GMEM interval covers all tiles together.
+
+The dimensions, final GMEM or sysmem choice, tile count, draw count and framebuffer fetch count precede
+the draw list. For example, `0:tri_flat/64w/6v/64x64` describes draw 0, its program name, fragment code
+length in words, vertex or index count and clipped area. A name ending in `~` was shortened. `omitted`
+counts entries left out by the 880-byte line budget or the recording limits of 16 draws per pass and 128
+per buffer. Only the first 64 passes have slots. If more are recorded, the shared last slot is discarded.
+Failed buffers and invalid counter intervals are skipped.

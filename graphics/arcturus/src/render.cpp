@@ -4376,6 +4376,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if (open_->dual) open_->sysStream.waitForIdle();
         }
     }
+    if (passLog_) recordPassDraw(program, pass, d);
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
     const bool listed = profileDraws_ && drawsProfiled_.size() < kMaxProfiledDraws;
     const bool timed = listed && !open_->gmem;
@@ -4608,6 +4609,32 @@ void CommandBuffer::useAttachments(const RenderPass& pass) {
         use(*a.texture->buffer(), true);
         keep(a.texture->buffer());
     }
+}
+
+// Copy bounded metadata only. Reading a live program after completion is
+// unsafe, and stamping each draw would serialize sysmem and replay per tile.
+void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pass, const Draw& d) {
+    if (profiled_.empty() || passLogOverflow_ || logDraws_.size() >= 128) return;
+    const auto& p = profiled_.back();
+    if (p.draws >= 16 || (logWidth_ && p.width != logWidth_) || (logHeight_ && p.height != logHeight_)) return;
+    uint32_t area[4];
+    PassDraw entry{};
+    entry.pass = uint32_t(profiled_.size() - 1);
+    entry.index = p.draws;
+    entry.fsWords = program.fs.k.numWords;
+    entry.vertices = d.vertexCount;
+    if (render::drawArea(pass, d, area)) {
+        entry.width = area[2] - area[0] + 1;
+        entry.height = area[3] - area[1] + 1;
+    }
+    const char* name = program.name ? program.name : "?";
+    size_t i = 0;
+    for (; i < sizeof(entry.name) - 1 && name[i]; i++) {
+        const unsigned char ch = name[i];
+        entry.name[i] = ch > 32 && ch < 127 && ch != '/' ? char(ch) : '_';
+    }
+    if (name[i]) entry.name[i - 1] = '~';
+    logDraws_.push_back(entry);
 }
 
 // the open pass's tail: what puts its colour and depth in memory, before anything else is recorded or the buffer runs

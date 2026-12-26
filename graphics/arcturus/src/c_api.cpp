@@ -1209,6 +1209,17 @@ void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb* cb, int on) {
     cb->cb->setNullFsTextures(on != 0);
 }
 
+void arcturus_engine_cb_enable_pass_log(arcturus_engine_cb* cb, unsigned width, unsigned height) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, width, height] { cb->cb->enablePassLog(width, height); });
+    cb->cb->enablePassLog(width, height);
+}
+
+void arcturus_engine_cb_log_passes(arcturus_engine_cb* cb, unsigned minUs, unsigned draws,
+                                   int (*emit)(const char*, void*), void* context) {
+    // Completion callback only. Do not wait on the deferrer or fence.
+    cb->cb->logPasses(minUs, draws, emit, context);
+}
+
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setProfileDraws(on != 0); });
     cb->cb->setProfileDraws(on != 0);

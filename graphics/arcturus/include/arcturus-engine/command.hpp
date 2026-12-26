@@ -193,6 +193,10 @@ public:
     struct DrawTime { std::string name; double us; uint32_t pass = 0, area[4] = {}; int32_t slot = -1; };
     static constexpr uint32_t kMaxProfiledDraws = 512;
     void setProfileDraws(bool on) { profileDraws_ = on; }
+    // The pass log lists programs without adding per-draw idle waits.
+    // Start before recording, read after successful completion.
+    void enablePassLog(uint32_t width, uint32_t height);
+    void logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const char*, void*), void* context) const;
     std::vector<DrawTime> drawTimes() const;
     // render::Options::gmem for this buffer's draws besides each draw's own (both must allow it): the C API's switch
     void setGmem(bool on) { gmem_ = on; }
@@ -297,6 +301,14 @@ private:
     bool profile_ = false;
     bool counterPair_ = false;   // two additional slots bracket the entire stream, including unprofiled work
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
+    struct PassDraw {
+        uint32_t pass, index, fsWords, vertices, width, height;
+        char name[49];
+    };
+    bool passLog_ = false, passLogOverflow_ = false;
+    uint32_t logWidth_ = 0, logHeight_ = 0;
+    std::vector<PassDraw> logDraws_;
+    void recordPassDraw(const Program&, const RenderPass&, const Draw&);
     bool profileDraws_ = false;
     std::vector<DrawTime> drawsProfiled_;
     uint32_t timedDraws_ = 0;   // (drawsProfiled_ with stamps: the next one's slot)

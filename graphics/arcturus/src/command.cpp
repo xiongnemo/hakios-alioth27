@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <map>
 #include <mutex>
+#include <cstdio>
 #include <cstring>
 #if defined(__APPLE__)
 #include <pthread.h>
@@ -507,6 +508,9 @@ void CommandQueue::tuned(uint64_t key, bool gmem, double us) {
 }
 
 void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
+    // Past the stamp limit later tails can reuse the last pair. Never
+    // attribute that slot to a particular pass in the interval log.
+    if (passLog_ && profiled_.size() == kMaxProfiled) passLogOverflow_ = true;
     if (!(profile_ || tuning_) || profiled_.size() >= kMaxProfiled) return;
     { PassTime t{}; t.kind = kind, t.width = width, t.height = height; profiled_.push_back(std::move(t)); }
     stamp(uint32_t(2 * (profiled_.size() - 1)));
@@ -515,6 +519,52 @@ void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
 void CommandBuffer::stampEnd() {
     if (!(profile_ || tuning_) || profiled_.empty()) return;
     stamp(uint32_t(2 * (profiled_.size() - 1) + 1));
+}
+
+void CommandBuffer::enablePassLog(uint32_t width, uint32_t height) {
+    if (!counterPair_) setProfile(true);
+    passLog_ = counterPair_;
+    logWidth_ = width;
+    logHeight_ = height;
+}
+
+void CommandBuffer::logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const char*, void*), void* context) const {
+    if (status() != kCompleted || !passLog_ || !emit || !profileStamps_ || !fence_) return;
+    const auto* ticks = static_cast<const uint64_t*>(profileStamps_->contents());
+    const uint64_t start = ticks[2 * kMaxProfiled], end = ticks[2 * kMaxProfiled + 1];
+    if (!start || end <= start) return;
+    const size_t count = profiled_.size() - (passLogOverflow_ ? 1 : 0);
+    // CP_ALWAYS_ON_COUNTER advances 96 ticks every five microseconds.
+    const uint64_t threshold = (uint64_t(minUs) * 96 + 4) / 5;
+    for (size_t i = 0; i < count; i++) {
+        const PassTime& p = profiled_[i];
+        if ((logWidth_ && p.width != logWidth_) || (logHeight_ && p.height != logHeight_) || (draws && p.draws != draws)) continue;
+        const uint64_t a = ticks[2 * i], b = ticks[2 * i + 1];
+        if (a < start || b <= a || b > end || b - a < threshold) continue;
+        // One write, including the draw list. Leave room for hm_print's process prefix and any omitted count.
+        char line[880];
+        const char* kind = p.kind == kPassDraw ? "draw" : p.kind == kPassCopy ? "copy" : p.kind == kPassClear ? "clear" : "dispatch";
+        const int n = snprintf(line, sizeof(line),
+            "passlog: f=%u cb=%llu-%llu host_us=%llu-%llu p=%zu/%zu pt=%llu-%llu us=%.2f %s %ux%u %s tiles=%u draws=%u fetch=%u",
+            fence_, (unsigned long long)start, (unsigned long long)end,
+            (unsigned long long)(hostTimes_.submit / 1000), (unsigned long long)(hostTimes_.fence / 1000),
+            i, count, (unsigned long long)a, (unsigned long long)b, double(b - a) / 19.2,
+            kind, p.width, p.height, p.tiles ? "gmem" : p.kind == kPassDraw ? "sysmem" : "-", p.tiles, p.draws, p.fetches);
+        if (n < 0 || size_t(n) >= sizeof(line)) continue;
+        size_t used = size_t(n);
+        uint32_t listed = 0;
+        for (const auto& d : logDraws_) {
+            if (d.pass != i) continue;
+            char label[128];
+            int len = snprintf(label, sizeof(label), " %u:%s/%uw/%uv/%ux%u", d.index, d.name, d.fsWords, d.vertices, d.width, d.height);
+            if (len < 0 || size_t(len) >= sizeof(label) || used + size_t(len) + 24 > sizeof(line)) break;
+            memcpy(line + used, label, size_t(len) + 1);
+            used += size_t(len);
+            listed++;
+        }
+        if (listed < p.draws) snprintf(line + used, sizeof(line) - used, " omitted=%u", p.draws - listed);
+        if (!emit(line, context)) break;
+    }
 }
 
 void CommandBuffer::drawStamp(uint32_t slot) {

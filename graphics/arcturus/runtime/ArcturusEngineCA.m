@@ -3283,6 +3283,54 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 	return true;
 }
 
+// The process must be named explicitly. Reserve a bounded number of
+// single-line writes across its command queues, without a GPU round trip.
+static struct {
+	unsigned width, height, draws, minUs, limit;
+	double after;
+} hm_passlog;
+static unsigned hm_passlog_written;
+
+static unsigned
+hm_passlog_number(const char *arg, unsigned fallback, unsigned max)
+{
+	char val[24], *end;
+	if (!hm_boot_arg_value(arg, val, sizeof(val)) || !val[0] || strlen(val) >= sizeof(val) - 1)
+		return fallback;
+	unsigned long n = strtoul(val, &end, 10);
+	return !*end && n <= max ? (unsigned)n : fallback;
+}
+
+static BOOL
+hm_passlog_active(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		char list[256], size[32], tail;
+		const char *name = getprogname();
+		if (!name || !hm_boot_arg_value("metal_passlog=", list, sizeof(list)) ||
+		    strlen(list) >= sizeof(list) - 1 || !hm_listed(list, name)) return;
+		if (hm_boot_arg_value("metal_passlog_size=", size, sizeof(size)) &&
+		    (strlen(size) >= sizeof(size) - 1 || sscanf(size, "%ux%u%c", &hm_passlog.width, &hm_passlog.height, &tail) != 2 ||
+		     !hm_passlog.width || !hm_passlog.height)) return;
+		hm_passlog.draws = hm_passlog_number("metal_passlog_draws=", 0, 65535);
+		hm_passlog.minUs = hm_passlog_number("metal_passlog_ms=", 15, 5000) * 1000;
+		hm_passlog.limit = hm_passlog_number("metal_passlog_n=", 16, 32);
+		hm_passlog.after = hm_now() + hm_passlog_number("metal_passlog_after=", 0, 86400);
+	});
+	return hm_passlog.limit && __atomic_load_n(&hm_passlog_written, __ATOMIC_RELAXED) < hm_passlog.limit &&
+	       hm_now() >= hm_passlog.after;
+}
+
+static int
+hm_passlog_emit(const char *line, void *unused)
+{
+	(void)unused;
+	unsigned n = __atomic_fetch_add(&hm_passlog_written, 1u, __ATOMIC_RELAXED);
+	if (n < hm_passlog.limit) hm_print("%s\n", line);
+	return n + 1 < hm_passlog.limit;
+}
+
 /* Read both switches once. A change takes effect on the next device, never between
  * heap sizing, creating a texture and compiling its pipeline (possibly asynchronously). */
 static unsigned
@@ -7679,6 +7727,7 @@ hm_touch_lat_on(void)
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
+		if (hm_passlog_active()) arcturus_engine_cb_enable_pass_log(_cb, hm_passlog.width, hm_passlog.height);
 		/* The draw threshold selects passes only after GMEM has been enabled. */
 		const BOOL gmem = hm_gmem_on() && hm_fb_path != HM_FB_SYSMEM;
 		const unsigned minDraws = hm_fb_path == HM_FB_GMEM ? 0u : hm_gmem_draws();
@@ -9256,6 +9305,9 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	if (hm_touch_lat_on()) {
 		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
 			[self hakiosCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
+	}
+	if (hm_passlog_active()) {
+		arcturus_engine_cb_log_passes(cb, hm_passlog.minUs, hm_passlog.draws, hm_passlog_emit, NULL);
 	}
 	if (hm_fps_on()) {
 		hm_fps_note(NO, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9, now - [self hakiosCommittedAt], cb);

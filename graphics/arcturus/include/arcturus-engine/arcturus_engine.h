@@ -623,6 +623,12 @@ void arcturus_engine_cb_set_gmem_binning(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_sync_prog(arcturus_engine_cb *cb, int on);
 /* every fragment texture of CB's draws the null texture (CommandBuffer::setNullFsTextures): for measuring only */
 void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb *cb, int on);
+/* Select the pass log before recording. Zero dimensions, minimum time
+ * or draw count mean no filter on that field. At successful completion,
+ * emit one bounded line per match until emit returns zero. No draw waits. */
+void arcturus_engine_cb_enable_pass_log(arcturus_engine_cb *cb, unsigned width, unsigned height);
+void arcturus_engine_cb_log_passes(arcturus_engine_cb *cb, unsigned min_us, unsigned draws,
+                                   int (*emit)(const char *, void *), void *context);
 /* each draw of CB's sysmem passes timed alone (CommandBuffer::setProfileDraws, before anything is recorded) and, once it
  * has completed, draw I's program name (valid while CB lives) and microseconds; the count is returned, -1 past them */
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb *cb, int on);
