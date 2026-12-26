@@ -1645,6 +1645,49 @@ unsigned arcturus_engine_program_color_writes(arcturus_engine_program* p) {
     return mask;
 }
 
+// The fragment stage's fbRead flag does not identify which colour(s) it reads. Match stageTextures:
+// fbTarget is one-based in the internal sampling table, independent of the app's texture bindings.
+static unsigned fetchSlots(const Stage& fs, unsigned output) {
+    unsigned slots = 0;
+    for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < fs.k.numTextureSlots; i++) {
+        const KernelTexture& t = fs.k.textures[i];
+        if (t.kind == kTexSampled && t.fbTarget == output + 1) slots |= 1u << i;
+    }
+    return slots;
+}
+
+unsigned arcturus_engine_program_color_reads(arcturus_engine_program* p) {
+    unsigned mask = 0;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if (fetchSlots(p->program->program.fs, i)) mask |= 1u << i;
+    }
+    return mask;
+}
+
+void arcturus_engine_texture_color_info(arcturus_engine_texture* t, char* out, size_t size) {
+    const Texture& texture = *t->texture;
+    const FormatInfo& f = texture.info();
+    const uint32_t d = texture.sampledDescriptor().dword[0];
+    // The *effective* selectors include constant alpha for an unorm mask, and any swizzle on the view.
+    const auto channel = [d](unsigned shift) { return "rgba01??"[(d >> shift) & 7u]; };
+    std::snprintf(out, size, "%ux%u/%u:%s/%c%c%c%c%s%s%s", texture.width(), texture.height(), unsigned(texture.format()), f.name,
+                  channel(a6xx::A6XX_TEX_CONST_0_SWIZ_X__SHIFT), channel(a6xx::A6XX_TEX_CONST_0_SWIZ_Y__SHIFT),
+                  channel(a6xx::A6XX_TEX_CONST_0_SWIZ_Z__SHIFT), channel(a6xx::A6XX_TEX_CONST_0_SWIZ_W__SHIFT),
+                  d & a6xx::A6XX_TEX_CONST_0_SRGB ? "+srgb" : "", texture.compressed() ? "+ubwc" : "", texture.surface() ? "+surface" : "");
+}
+
+void arcturus_engine_program_color_info(arcturus_engine_program* p, unsigned output, char* out, size_t size) {
+    if (output >= kMaxColorOutputs) {
+        if (size) out[0] = 0;
+        return;
+    }
+    const Program& program = p->program->program;
+    const ColorBlend& blend = output ? program.moreBlend[output - 1] : program.blend;
+    std::snprintf(out, size, "half=%u fb=%u mask=%x blend=%u rgb=%u:%u,%u a=%u:%u,%u fetch=%x", unsigned(program.fs.colorHalf[output]),
+                  unsigned(program.fs.fbRead), blend.writeMask, unsigned(blend.enabled), blend.rgbOp, blend.srcRgb, blend.dstRgb,
+                  blend.alphaOp, blend.srcAlpha, blend.dstAlpha, fetchSlots(program.fs, output));
+}
+
 // the C interface's pass as the core's: attachment 0, 1 to 7, the depth attachment and their actions
 static RenderPass passOf(const struct arcturus_engine_render_pass* pass) {
     RenderPass rp;
