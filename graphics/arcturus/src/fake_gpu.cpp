@@ -994,7 +994,7 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         want = R2D_FLOAT16;
         break;
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT: want = R2D_FLOAT32; break;
-    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: want = R2D_INT32; break;
+    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: case FMT6_32_32_32_32_SINT: want = R2D_INT32; break;
     case FMT6_8_UINT: want = R2D_INT8; break;
     default: break;
     }
