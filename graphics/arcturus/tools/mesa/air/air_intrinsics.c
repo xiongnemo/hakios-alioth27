@@ -1662,26 +1662,25 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return shuffle_window(c, in, op, a0, false, !strcmp(op, "simd_shuffle_rotate_down"));
 
    if (!strcmp(op, "quad_shuffle") || !strcmp(op, "quad_broadcast")) {
-      /* Apple's two names for one operation, and the header says so:
-       * metal_quadgroup declares `quad_shuffle(T data, ushort quad_lane_id)`
-       * and `quad_broadcast(T data, ushort broadcast_lane_id)` -- an absolute
-       * lane WITHIN the quad in both cases. NIR's quad_broadcast is that, and
-       * it is exact at any SIMD-group width because a quad is four consecutive
-       * lanes on both machines.
-       *
-       * NIR inherits SPIR-V's requirement that the index be uniform across the
-       * quad, and so does Metal's own quad_broadcast; `quad_shuffle` is the
-       * name for the non-uniform reading, which is why both are here and only
-       * a constant or a quad-uniform index is honest. Nothing enforces that:
-       * the index is not inspected, because a value this frontend cannot prove
-       * uniform is not a value it can prove non-uniform either, and refusing
-       * every non-constant index would refuse the uniform ones with it.
-       */
+      if (in->num_operands != 3)
+         return air_error(c, "intrinsic: air.%s needs data and a quad lane", op);
       nir_def *lane = air_get_ssa(c, in->operands[2]);
       if (!lane)
          return false;
-      air_set(c, &in->base,
-              air_val_ssa(c, nir_quad_broadcast(&c->b, a0, nir_u2u32(&c->b, lane))));
+      lane = nir_u2u32(&c->b, lane);
+      nir_def *r;
+      if (c->nir->info.stage == MESA_SHADER_COMPUTE) {
+         /* The native quad broadcast selected lane zero on A650 even
+          * with a constant index of two. A compute quad is a contiguous
+          * group of four. Give the wave shuffle an absolute lane, also
+          * supporting the per-invocation index of quad_shuffle. */
+         nir_def *base = nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), ~3u);
+         nir_def *src = nir_ior(&c->b, base, nir_iand_imm(&c->b, lane, 3));
+         r = nir_shuffle(&c->b, a0, src);
+      } else {
+         r = nir_quad_broadcast(&c->b, a0, lane);
+      }
+      air_set(c, &in->base, air_val_ssa(c, r));
       return true;
    }
 
