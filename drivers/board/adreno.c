@@ -69,8 +69,9 @@
  *   adreno_keep=1      with adreno=21: the GPU is not stopped again but kept for the system to draw
  *                      with, through the service HakiosGPU (see "the GPU kept on" below); it is
  *                      given back when the run ends (adreno_dirty=1: left as a panic leaves it)
- *   adreno_speed=N     step 17 asks the GMU for the 3D core's Nth speed: 1 315 MHz, 2 450 MHz,
- *                      3 550 MHz (the default: the most this phone's GPU is rated for)
+ *   adreno_speed=N     step 17 asks the GMU for entry N in the board's speeds-khz list (counting from 1),
+ *                      using default-speed for an absent or invalid index (on alioth
+ *                      305, 400, 490, 587 and 670 MHz, default 1 measured at 305 MHz)
  *   adreno_blind=1     step 20 starts the command processor with its microcode nowhere, and
  *   adreno_stream1=N   step 18 leaves the core's second stream out (0) or gives it an empty
  *                      context of its own (2): what the SMMU then records shows what the core
@@ -2422,8 +2423,8 @@ static uint32_t core_khz;               /* the 3D core's speed, as asked of the 
 
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
- * levels): the table of speeds of the 3D core with the supply level each needs -- the phone's
- * three lowest (dt: qcom,gpu-pwrlevels: 315, 450, 550 MHz at "levels" 64, 128, 192) -- and of the
+ * levels): the board's selected speeds of the 3D core and the supply level each needs
+ * (speeds-khz and speed-levels in the gpu node), and those of the
  * GMU itself; the table of bus bandwidth votes, of which Linux gets by with the one for "off"
  * (a6xx_hfi.c: adreno_7c3_build_bw_table); "start"; and the speed wanted now. Then the request
  * to keep the 3D core powered while we use it (a6xx_gmu_oob_set), and its registers can be read.

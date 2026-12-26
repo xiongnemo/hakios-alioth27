@@ -28,7 +28,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `adreno_protect` | adreno_protect=0 leaves the protection off, as before. |
 | `adreno_return` | adreno_return=1 when all is over, go back to the loader instead of starting the system |
 | `adreno_skip` | "adreno=21 adreno_skip=0x1c00 adreno_pause=0 adreno_keep=1" asks for at length: the steps that only look (10 to 12) left out, no pauses, no watch. |
-| `adreno_speed` | adreno_speed=N step 17 asks the GMU for the 3D core's Nth speed: 1 315 MHz, 2 450 MHz, 3 550 MHz (the default: the most this phone's GPU is rated for) |
+| `adreno_speed` | adreno_speed=N step 17 asks the GMU for entry N in the board's speeds-khz list (counting from 1), using default-speed for an absent or invalid index (on alioth 305, 400, 490, 587 and 670 MHz, default 1 measured at 305 MHz) |
 | `adreno_stream1` | adreno_stream1=N step 18 leaves the core's second stream out (0) or gives it an empty context of its own (2): what the SMMU then records shows what the core asks for. |
 | `adreno_watch` | adreno_watch=S after the last step, say once a second for S seconds (default 20) that the machine is still alive, and what was written last |
 | `alioth_panel` | alioth_panel=0 by default, 1 inspects clocks with the read-only scan probe, 120 requests experimental K11A timing and the 400 MHz display clock after a verified 60 Hz flip round trip, with the backlight driver explicitly off. |

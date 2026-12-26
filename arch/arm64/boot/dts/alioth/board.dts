@@ -14,8 +14,8 @@
 	// them, not yet run on the phone: the keys (buttons-pmic) and the touch screen (touch-ft3658u; the kernel
 	// reaches SM8250's pin blocks now: soc.dtsi, pins { }). Neither driver starts unless a boot argument asks:
 	// touchscreen=1 starts the touch screen, and the keys with it where no buttons= is given; buttons=1 the keys.
-	// The GPU (gpu-a660: an Adreno 650 here, gpu { } below), listed 2026-12-26, not yet run on the phone: it
-	// starts with gpu=1 alone, and its firmware in the small image's fw/.
+	// gpu-a660 selects the driver shared with the Adreno 650 below. The latter has run
+	// on alioth with gpu=1 and its firmware in the small image's fw/.
 	// fb_alioth_flip defaults off. The generic clock-enabling path stays disabled on this board.
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan";
 
@@ -120,7 +120,7 @@
 		zap-memory = <0x8681a000>;      // reserved-memory pil_gpu_region@8681a000 (a K40 on HyperOS 1.0 has it at
 		zap-memory-size = <0x2000>;     // 0x8c41a000: boot-arg soc_pil_gpu=0x8c41a000 there)
 		// qcom,gpu-pwrlevels of speed bin 2 (this phone's: 305 to 670 MHz in seven), five of them, with their
-		// qcom,level; the slowest is the one it runs at until a boot has shown it working
+		// qcom,level. Step 17 measured the default at 305 MHz on this board.
 		speeds-khz = <305000 400000 490000 587000 670000>;
 		speed-levels = <64 128 192 256 320>;
 		default-speed = <1>;
