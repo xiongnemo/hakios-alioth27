@@ -1523,6 +1523,48 @@ TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
     }
 }
 
+TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
+    if (!hasCompiler()) return;
+    auto vertex = bitcodeOf("tri_flat_vs"), compute = bitcodeOf("fill_id");
+    CHECK(!vertex.empty() && !compute.empty());
+    if (vertex.empty() || compute.empty()) return;
+    char base[] = "/tmp/arcturus-chip-cache-XXXXXX";
+    if (mkdtemp(base) == nullptr) { CHECK(false); return; }
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    std::string why;
+    CHECK(compileStage(vertex.data(), vertex.size(), &why) != nullptr);
+    CHECK(compileAir(compute.data(), compute.size(), &why) != nullptr);
+    char prefix[16];
+    snprintf(prefix, sizeof(prefix), "%08x-", stageCacheGen());
+    const uint32_t chip = ARCTURUS_ENGINE_CHIP == 635 ? 0x06030500u : 0x06050002u;
+    unsigned stages = 0, kernels = 0;
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] == '.') continue;
+            CHECK(strncmp(e->d_name, prefix, strlen(prefix)) == 0);
+            const std::string path = std::string(base) + "/" + e->d_name;
+            FILE* f = fopen(path.c_str(), "rb");
+            CHECK(f != nullptr);
+            if (f != nullptr) {
+                uint32_t header[2] = {};
+                CHECK_EQ(fread(header, sizeof(header[0]), 2, f), size_t(2));
+                fclose(f);
+                CHECK_EQ(header[1], chip);
+                if (header[0] == 0x53434d48) stages++;
+                if (header[0] == 0x4b434d48) kernels++;
+            }
+            std::printf("       chip=%08x file=%s\n", chip, e->d_name);
+            remove(path.c_str());
+        }
+        closedir(dir);
+    }
+    CHECK_EQ(stages, 1u);
+    CHECK_EQ(kernels, 1u);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    rmdir(base);
+}
+
 TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     if (!hasCompiler()) {
         std::printf("       (no compiler in this build: the cache did not run)\n");
@@ -1632,9 +1674,16 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
         CHECK_EQ(fwrite(bytes, 1, n, f), n);
         fclose(f);
     };
-    const long words = long(4 + sizeof(Stage));                       // (the magic, the Stage, then the words' count)
-    const long inputs = long(4 + offsetof(Stage, numInputs));
+    const long words = long(8 + sizeof(Stage));  // magic, chip ID, Stage, word count
+    const long inputs = long(8 + offsetof(Stage, numInputs));
     if (first != nullptr && !file.empty()) {
+        // Even an otherwise valid file copied to the right name from another chip must miss.
+        const uint32_t otherChip = ARCTURUS_ENGINE_CHIP == 635 ? 0x06050002u : 0x06030500u;
+        patched(4, &otherChip, sizeof(otherChip));
+        CHECK(compileStageCached(bc.data(), bc.size()) == nullptr);
+        auto fresh = compileStage(bc.data(), bc.size(), &why);
+        CHECK(fresh != nullptr && fresh->words == first->words);
+        CHECK(compileStageCached(bc.data(), bc.size()) != nullptr);
         const uint32_t huge = 0xfffffff0u, many = 1000;
         patched(words, &huge, 4);
         auto a = compileStage(bc.data(), bc.size(), &why);

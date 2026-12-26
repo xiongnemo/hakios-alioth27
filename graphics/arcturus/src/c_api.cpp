@@ -272,6 +272,14 @@ void arcturus_engine_draw_group_stats(uint64_t built[8], uint64_t words[8], uint
 
 // Tiles, GMEM offsets and the shader compiler are built for one chip (a6xx.hpp). A kernel that does not say (0) is taken at its
 // word that it is that one: only a chip it names as another is refused, so that the window server stays on OpenGL ES there.
+const char* arcturus_engine_chip_name(uint32_t chip) {
+    switch (chip) {
+        case 0x06050002: return "Adreno 650";
+        case 0x06030500: return "Adreno 642L";  // the upstream phone, Mesa's A635 tables
+        default: return "Adreno";
+    }
+}
+
 bool arcturus_engine_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::kChipId; }
 [[maybe_unused]] static bool chipKnown(uint32_t chip) { return arcturus_engine_chip_known(chip); }
 

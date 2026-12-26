@@ -3417,7 +3417,8 @@ hm_shared_cache_parent(const char *dir)
 	}
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
-	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
+	_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#x)", arcturus_engine_chip_name(chip), chip];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
 	 * the object because the pointer is handed out for as long as the device lives. */
@@ -3431,6 +3432,7 @@ hm_shared_cache_parent(const char *dir)
 		 [_name UTF8String], (unsigned)port,
 		 arcturus_engine_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
 		 _targetName);
+	hm_print("cache: chip=0x%08x generation=%08x\n", chip, arcturus_engine_cache_generation());
 	hmd_install();
 	return self;
 }

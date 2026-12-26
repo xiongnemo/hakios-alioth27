@@ -90,7 +90,9 @@ bool arcturus_engine_chip_known(uint32_t chip);
 /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
 arcturus_engine_device *arcturus_engine_open_fake(void);
 void arcturus_engine_close(arcturus_engine_device *device);
-/* the chip id (0x06030500 on the phone: the kernel's GPU_ID is 0, the chip id is what names the GPU) */
+/* The name for a kernel chip ID. An unreported or unfamiliar chip has no model suffix. */
+const char *arcturus_engine_chip_name(uint32_t chip);
+/* The kernel reports its Adreno chip ID separately from its GPU_ID (zero). */
 uint64_t arcturus_engine_gpu_id(arcturus_engine_device *device);
 /* whether kernels can be compiled in this build (MESA=1); without it arcturus_engine_kernel_compile* refuse by name */
 int arcturus_engine_has_compiler(void);

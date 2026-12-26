@@ -58,12 +58,6 @@ deviceInit(id self, SEL _cmd, unsigned int port)
 	return self;
 }
 
-static id
-deviceName(__unused id self, __unused SEL _cmd)
-{
-	return @"Adreno 642L (Arcturus Engine 2.0)";
-}
-
 static uint64_t
 deviceRegistryID(__unused id self, __unused SEL _cmd)
 {
@@ -139,6 +133,19 @@ gpu(void)
 	return gGPU;
 }
 #endif
+
+static id
+deviceName(__unused id self, __unused SEL _cmd)
+{
+#ifdef ARCTURUS_ENGINE_GPU
+	arcturus_engine_device *device = gpu();
+	if (device != NULL) {
+		const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(device);
+		return [NSString stringWithFormat:@"%s (Arcturus Engine 2.0, chip %#x)", arcturus_engine_chip_name(chip), chip];
+	}
+#endif
+	return @"Arcturus Engine 2.0";
+}
 
 static id
 queueDevice(__unused id self, __unused SEL _cmd)

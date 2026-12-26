@@ -1597,23 +1597,24 @@ const char* const kCacheBuild = ARCTURUS_ENGINE_CACHE_BUILD;
 const char* const kCacheBuild = __DATE__ " " __TIME__;
 #endif
 
-// This build's generation of the cache: a hash of kCacheBuild and the layout of Stage, the first part of every stage's
+// The compiler sources and Mesa archives can be identical for different Adrenos. Mix the target into the
+// generation (also used by the fold cache and seed warmup) and both file keys, and check it again on load.
+// This build's generation of the cache is the first part of every stage's
 // file name. A stage compiled by another build can never be found again (its name mixes that build in), and with no
 // sign of it in the name it was never taken away either: /private/var/db/arcturus-engine-cache came to 6750 stages of 18
 // builds, 116 MB of the memory /private/var lives in (26.11), where this build's were some 2000. With the generation
 // first, stageCachePrune takes the others away.
 static uint32_t stageCacheGeneration() {
-    static uint32_t g = 0;
-    if (g == 0) {
+    static const uint32_t g = [] {
         uint32_t h = 2166136261u;
         auto mix = [&](const void* p, size_t n) {
             for (size_t i = 0; i < n; i++) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 16777619u;
         };
-        const uint32_t layout[2] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel))};
+        const uint32_t layout[] = {a6xx::kChipId, uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel))};
         mix(kCacheBuild, strlen(kCacheBuild));
         mix(layout, sizeof(layout));
-        g = h | 1;
-    }
+        return h | 1u;
+    }();
     return g;
 }
 
@@ -1633,7 +1634,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
             h[1] = (h[1] ^ b) * 0x1000193ull + (h[1] >> 29);
         }
     };
-    const uint32_t layout[3] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase};
+    const uint32_t layout[] = {a6xx::kChipId, uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
     mix(bitcode, size);
@@ -1682,6 +1683,7 @@ std::string stageCacheWritable(const std::string& name) {
 void stageCacheSave(const std::string& path, const CompiledStage& s) {
     CacheWriter w;
     w.u32(kCacheMagic);
+    w.u32(a6xx::kChipId);
     w.raw(&s.stage, sizeof(s.stage));
     w.u32(uint32_t(s.words.size()));
     w.raw(s.words.data(), s.words.size() * 4);
@@ -1747,7 +1749,7 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     fclose(f);
     CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
     auto s = std::make_unique<CompiledStage>();
-    if (r.u32() != kCacheMagic || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
+    if (r.u32() != kCacheMagic || r.u32() != a6xx::kChipId || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
     s->words.resize(r.count(4));
     r.raw(s->words.data(), s->words.size() * 4);
     s->immediates.resize(r.count(4));
@@ -2093,7 +2095,7 @@ std::string kernelCacheName(const void* bitcode, size_t size, const FunctionCons
             h[1] = (h[1] ^ b) * 0x1000193ull + (h[1] >> 29);
         }
     };
-    const uint32_t layout[2] = {uint32_t(sizeof(CompiledKernel)), uint32_t(sizeof(Kernel))};
+    const uint32_t layout[] = {a6xx::kChipId, uint32_t(sizeof(CompiledKernel)), uint32_t(sizeof(Kernel))};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
     mix(bitcode, size);
@@ -2143,6 +2145,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
     if (path.empty()) return;
     CacheWriter w;
     w.u32(kKernelCacheMagic);
+    w.u32(a6xx::kChipId);
     w.raw(&k.kernel, sizeof(k.kernel));
     w.u32(uint32_t(k.words.size()));
     w.raw(k.words.data(), k.words.size() * 4);
@@ -2197,7 +2200,7 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     fclose(f);
     CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
     auto k = std::make_unique<CompiledKernel>();
-    if (r.u32() != kKernelCacheMagic || !r.raw(&k->kernel, sizeof(k->kernel))) return nullptr;
+    if (r.u32() != kKernelCacheMagic || r.u32() != a6xx::kChipId || !r.raw(&k->kernel, sizeof(k->kernel))) return nullptr;
     k->words.resize(r.count(4));
     r.raw(k->words.data(), k->words.size() * 4);
     k->immediates.resize(r.count(4));

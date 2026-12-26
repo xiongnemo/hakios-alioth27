@@ -19,6 +19,14 @@ void counted(arcturus_engine_cb* cb, void* context) {
 }
 }  // namespace
 
+TEST(chip_names_do_not_select_or_enable_a_driver) {
+    CHECK(strcmp(arcturus_engine_chip_name(0x06050002), "Adreno 650") == 0);
+    CHECK(strcmp(arcturus_engine_chip_name(0x06030500), "Adreno 642L") == 0);
+    CHECK(strcmp(arcturus_engine_chip_name(0), "Adreno") == 0);
+    CHECK(strcmp(arcturus_engine_chip_name(0x06060000), "Adreno") == 0);
+    CHECK(!arcturus_engine_chip_known(ARCTURUS_ENGINE_CHIP == 635 ? 0x06050002 : 0x06030500));
+}
+
 TEST(c_api_copy_and_callbacks) {
     arcturus_engine_device* d = arcturus_engine_open_fake();
     CHECK(d != nullptr);
