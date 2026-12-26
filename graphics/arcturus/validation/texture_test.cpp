@@ -1393,6 +1393,49 @@ TEST(linear_mip_views_alias_the_original_pitch_and_levels) {
     }
 }
 
+TEST(linear_packed_16_sampling_uses_the_tp_format_then_the_requested_swizzle) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+    const uint8_t maps[][4] = {{2, 3, 4, 5}, {5, 2, 1, 0}, {0, 5, 3, 1}, {4, 3, 2, 5}, {3, 3, 3, 3}};
+    struct Packed { PixelFormat format; uint32_t fmt, swap; uint16_t word; };
+    for (const Packed& f : {Packed{PixelFormat::kB5G6R5Unorm, 14, 1, 0x8217}, Packed{PixelFormat::kA1BGR5Unorm, 12, 1, 0x822e},
+                            Packed{PixelFormat::kABGR4Unorm, 8, 3, 0x84b1}, Packed{PixelFormat::kBGR5A1Unorm, 10, 1, 0xc117}}) {
+        auto t = make(r, f.format, 8, 4, kTextureUsageRead);
+        CHECK(t != nullptr);
+        if (!t) continue;
+        CHECK_EQ(t->info().bytesPerPixel, 2u);
+        for (const auto& map : maps) {
+            auto view = Texture::swizzled(t, map, &why);
+            CHECK(view != nullptr);
+            if (!view) continue;
+            uint16_t back = 0;
+            CHECK(view->replace(7, 3, 1, 1, &f.word, 2, &why));
+            CHECK(t->read(7, 3, 1, 1, &back, 2, &why));
+            CHECK_EQ(back, f.word);
+            const auto w = view->sampledDescriptor().dword[0];
+            CHECK_EQ((w & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, f.fmt);
+            CHECK_EQ((w & A6XX_TEX_CONST_0_SWAP__MASK) >> A6XX_TEX_CONST_0_SWAP__SHIFT, f.swap);
+            for (unsigned i = 0; i < 4; i++) {
+                const unsigned channel = map[i] == 0 ? 4 : map[i] == 1 || (map[i] == 5 && f.format == PixelFormat::kB5G6R5Unorm) ? 5 : map[i] - 2;
+                CHECK_EQ((w >> (A6XX_TEX_CONST_0_SWIZ_X__SHIFT + 3 * i)) & 7, channel);
+            }
+        }
+        if (f.format == PixelFormat::kA1BGR5Unorm || f.format == PixelFormat::kABGR4Unorm) {
+            TextureDesc d;
+            d.width = 8;
+            d.height = 4;
+            d.format = f.format;
+            for (unsigned usage : {kTextureUsageWrite, kTextureUsageRenderTarget}) {
+                d.usage = usage;
+                CHECK(!Texture::make(r.gpu, d, &why));
+                auto parent = make(r, PixelFormat::kR16Float, 8, 4, usage);
+                CHECK(parent && !Texture::view(parent, f.format, TextureType::k2D, 0, 1, 0, 1, &why));
+            }
+        }
+    }
+}
+
 TEST(shared_exponent_rgb_is_a_four_byte_sampled_format) {
     using namespace a6xx;
     Rig r;

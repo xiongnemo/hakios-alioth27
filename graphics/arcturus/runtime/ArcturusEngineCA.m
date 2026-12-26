@@ -5436,9 +5436,10 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		{
 			unsigned bw = 1, bh = 1, bytes = 0;
 
-			if ([descriptor pixelFormat] == MTLPixelFormatRGB9E5Float ||
+			if ([descriptor pixelFormat] == MTLPixelFormatA1BGR5Unorm || [descriptor pixelFormat] == MTLPixelFormatABGR4Unorm ||
+			    [descriptor pixelFormat] == MTLPixelFormatRGB9E5Float ||
 			    (arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1))) {
-				usage = MTLTextureUsageShaderRead;   /* a compressed format is sampled alone */
+				usage = MTLTextureUsageShaderRead;   /* only a sampling view is available */
 			} else if ([descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureTypeCubeArray ||
 				   [descriptor textureType] == MTLTextureType1DArray) {
 				/* their faces and layers are drawn into and sampled; a kernel does not store into them here */

@@ -34,6 +34,8 @@ namespace arcturus::engine {
 enum class PixelFormat : uint32_t {
     kA8Unorm = 1,
     kB5G6R5Unorm = 40,     // packed in 16 bits, named from the low bits as Gallium names them: B in 0..4, R in 11..15
+    kA1BGR5Unorm = 41,     // A bit 0, B 1..5, G 6..10, R 11..15
+    kABGR4Unorm = 42,      // A in the low nibble, R in the high nibble
     kBGR5A1Unorm = 43,     // B in 0..4, G 5..9, R 10..14, A 15 (CoreAnimation backs some layers with it)
     kR8Unorm = 10,
     // the integer and signed-normalised colour formats, one to four channels: each one FMT6 to the TP, the RB and the
@@ -178,7 +180,7 @@ constexpr uint32_t kTextureUsageRenderTarget = 4;   // MTLTextureUsageRenderTarg
 
 struct FormatInfo {
     PixelFormat format;
-    a6xx::a6xx_format fmt6;    // TEX_CONST_0.FMT: fd6_format_table.c's .tex column, which is also its storage format for every format here
+    a6xx::a6xx_format fmt6;    // TEX_CONST_0.FMT, from fd6_texture_format (linear layouts include a special case for A1B5G5R5)
     uint32_t bytesPerPixel;
     a6xx::a3xx_color_swap swap; // WZYX for RGBA-ordered formats, WXYZ for BGRA (fd6_format_table.c:163, 174)
     bool hasAlpha;             // without one SWIZ_W reads ONE (fdl6_format_swiz, fd6_view.c:117-120): Metal's (x, y, z, 1) for such formats

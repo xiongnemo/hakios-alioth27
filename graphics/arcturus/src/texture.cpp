@@ -61,6 +61,10 @@ constexpr FormatInfo kFormats[] = {
     // the two packed 16-bit formats: Metal names their channels from the low bits up, as Gallium does, so they are
     // Gallium's B5G6R5_UNORM and B5G5R5A1_UNORM, both WXYZ to the TP and the RB (fd6_format_table.c:108, 111)
     {PixelFormat::kB5G6R5Unorm, FMT6_5_6_5_UNORM, 2, WXYZ, false, false, kElemFloat, "B5G6R5Unorm"},
+    // fd6_texture_format and fd6_texture_swap special-case linear A1B5G5R5: the TP uses 1555
+    // with WXYZ, distinct from the RB's 5551 with XYZW. ABGR4 follows the ordinary table.
+    {PixelFormat::kA1BGR5Unorm, FMT6_1_5_5_5_UNORM, 2, WXYZ, true, false, kElemFloat, "A1BGR5Unorm"},
+    {PixelFormat::kABGR4Unorm, FMT6_4_4_4_4_UNORM, 2, XYZW, true, false, kElemFloat, "ABGR4Unorm"},
     {PixelFormat::kBGR5A1Unorm, FMT6_5_5_5_1_UNORM, 2, WXYZ, true, false, kElemFloat, "BGR5A1Unorm"},
     {PixelFormat::kR16Float, FMT6_16_FLOAT, 2, WZYX, false, false, kElemFloat, "R16Float"},
     {PixelFormat::kR16Unorm, FMT6_16_UNORM, 2, WZYX, false, false, kElemFloat, "R16Unorm"},
@@ -203,6 +207,17 @@ const FormatInfo* formatInfo(PixelFormat format) {
         if (f.format == format) return &f;
     }
     return nullptr;
+}
+
+// Only the linear sampling descriptions are served for these formats. Check all creation paths,
+// including aliases of writable surfaces and buffers, before treating a TP descriptor as writable.
+static bool samplingUsage(PixelFormat format, uint32_t usage, std::string* why) {
+    if ((usage & (kTextureUsageWrite | kTextureUsageRenderTarget)) &&
+        (format == PixelFormat::kRGB9E5Float || format == PixelFormat::kA1BGR5Unorm || format == PixelFormat::kABGR4Unorm)) {
+        refuse(why, std::string(formatInfo(format)->name) + " is a sampled format on A6xx");
+        return false;
+    }
+    return true;
 }
 
 uint64_t texturePitch(const FormatInfo& format, uint32_t width) {
@@ -360,10 +375,7 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         refuse(why, std::string("a ") + info->name + " texture of its own memory: the format is served over a two-plane IOSurface alone");
         return false;
     }
-    if (desc.format == PixelFormat::kRGB9E5Float && (desc.usage & (kTextureUsageWrite | kTextureUsageRenderTarget))) {
-        refuse(why, "RGB9E5Float is a sampled format on A6xx");
-        return false;
-    }
+    if (!samplingUsage(desc.format, desc.usage, why)) return false;
     // TEX_CONST_1's WIDTH and HEIGHT are 15 bits each (a6xx.hpp: A6XX_TEX_CONST_1_WIDTH__MASK)
     if (desc.width == 0 || desc.width > 32767 || desc.height == 0 || desc.height > 32767) {
         refuse(why, "a texture of " + n(desc.width) + " x " + n(desc.height) + ": each side is 1 to 32767 (the descriptor's fields are 15 bits)");
@@ -1036,6 +1048,7 @@ bool Texture::isShaped(const KernelTexture& t) const {
 }
 
 std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, std::string* why, const SurfacePlane* chroma) {
+    if (!samplingUsage(desc.format, desc.usage, why)) return nullptr;
     const FormatInfo* info = formatInfo(desc.format);
     if (info == nullptr || desc.type != TextureType::k2D) {
         refuse(why, "a texture over IOSurface " + n(surfaceId) + " of type " + n(uint32_t(desc.type)) + " and pixel format " + n(uint32_t(desc.format)) +
@@ -1148,6 +1161,7 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
 // wider one over the same row: the rule wrapSurface keeps for a single plane). The plane's rows as the caller read
 // them off the surface: 64-byte pitch and start, as for any linear texture here, and inside the surface's memory.
 std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, const PlaneView& plane, std::string* why) {
+    if (!samplingUsage(desc.format, desc.usage, why)) return nullptr;
     const FormatInfo* info = formatInfo(desc.format);
     const std::string name = "plane at " + n(plane.offset) + " of IOSurface " + n(surfaceId);
     if (info == nullptr || desc.type != TextureType::k2D || info->depth || info->blockW > 1 || info->twoPlane || desc.mipLevels > 1 ||
@@ -1228,6 +1242,7 @@ std::shared_ptr<Texture> Texture::wrapTwoPlanes(std::shared_ptr<Buffer> buffer, 
 }
 
 std::shared_ptr<Texture> Texture::overBuffer(std::shared_ptr<Buffer> buffer, uint64_t offset, uint64_t bytesPerRow, const TextureDesc& desc, std::string* why) {
+    if (!samplingUsage(desc.format, desc.usage, why)) return nullptr;
     const FormatInfo* info = formatInfo(desc.format);
     if (info == nullptr || info->depth || info->twoPlane || info->blockW > 1) {
         refuse(why, "a texture over a buffer of pixel format " + n(uint32_t(desc.format)) + ": one of the colour formats served (texture.hpp: PixelFormat) is what a buffer takes");
@@ -1269,6 +1284,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // (a view of a compressed texture is a view of its rows: their layout is the one a view reinterprets)
     if (parent->staging_ != nullptr) return view(parent->staging_, format, type, baseLevel, levels, baseSlice, slices, why);
     const Texture& p = *parent;
+    if (!samplingUsage(format, p.usage(), why)) return nullptr;
     // ...and of a compressed render target, which has no rows: the whole of it as it is, UBWC and all, in its own format
     // or its sRGB pair's (the same components, which Metal lets a texture without PixelFormatView usage be viewed as).
     // A view in another format of the same size would not read the bytes reinterpreted, as Metal promises: the tiled
@@ -1345,11 +1361,6 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     TextureDesc d = p.desc_;
     d.format = format;
     d.type = type;
-    // The TP has no colour or storage path for the shared-exponent format.
-    if (format == PixelFormat::kRGB9E5Float && (d.usage & (kTextureUsageRenderTarget | kTextureUsageWrite))) {
-        refuse(why, asked + ": RGB9E5Float is sampled only");
-        return nullptr;
-    }
     // Rebase a run at its first row. The linear pitch halves with rounding to 64 pixels, so the
     // following pitches are the same as the parent's even if the base width lost an odd pixel.
     // Keep these aliases in the parent's allocation. A tiled depth layout has different rules.

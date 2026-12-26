@@ -62,6 +62,7 @@ uint32_t bytesPerPixel(uint32_t fmt) {
     case a6xx::FMT6_16_UINT: return 2;
     case a6xx::FMT6_16_SINT: return 2;
     case a6xx::FMT6_8_8_UNORM: return 2;
+    case a6xx::FMT6_1_5_5_5_UNORM: case a6xx::FMT6_4_4_4_4_UNORM: return 2;
     case a6xx::FMT6_5_6_5_UNORM: return 2;
     case a6xx::FMT6_5_5_5_1_UNORM: return 2;
     case a6xx::FMT6_16_16_FLOAT: return 4;
