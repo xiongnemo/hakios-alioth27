@@ -669,45 +669,6 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
       r = nir_bany(&c->b, a[0]);
-   } else if (!strcmp(op, "simd_sum") || !strcmp(op, "simd_min") ||
-              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum")) {
-      /* A REDUCTION OVER THE SIMD GROUP, given to every lane. NIR's reduce with
-       * cluster_size 0 is that, and ir3 has it (nir_intrinsic_reduce in
-       * ir3_compiler_nir.c, emit_intrinsic_reduce) and splits a vector into
-       * scalars on the way (nir_lower_subgroups with lower_to_scalar). The
-       * prefix scan is nir_exclusive_scan, which the same ir3 function emits
-       * from the same `scan` instruction's third destination.
-       *
-       * FOUR OF APPLE'S SEVENTEEN, and the four are the ones with a customer.
-       * This used to read "only the sum, because only the sum occurs", which
-       * was true of the corpus and never checked against the image: of the
-       * image's 10 242 modules, 9 call air.simd_sum, 4 air.simd_max, 3
-       * air.simd_min and 2 air.simd_prefix_exclusive_sum, and the last three
-       * names were the FIRST wall of 4 of them (Portrait.framework and
-       * MPSImage). The thirteen still missing -- product, and, or, xor, ballot,
-       * the inclusive scans, the prefix products -- are called by nothing in
-       * either, so each would still be code with no case behind it.
-       *
-       * What no amount of this can be checked against: a float reduction has no
-       * defined order in Metal or in NIR, so a sum over the group is not a
-       * number any reference can predict bit-exactly, on the phone or
-       * anywhere. Min and max are better off -- they are order-independent for
-       * every input that is not a NaN -- and the prefix sum is worse, because
-       * it is an order written into the operation's name over a group whose
-       * width is the hardware's.
-       */
-      nir_op rop = is_float ? nir_op_fadd : nir_op_iadd;
-      if (!strcmp(op, "simd_min"))
-         rop = is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin;
-      else if (!strcmp(op, "simd_max"))
-         rop = is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
-      air_note(c, "air.%s is taken over the SIMD group this implementation has, which "
-                  "is not Metal's 32 lanes: ir3 runs 64 or 128 of them on this "
-                  "hardware, so the result is a reduction over more lanes than the "
-                  "shader was compiled for", op);
-      r = !strcmp(op, "simd_prefix_exclusive_sum")
-             ? nir_exclusive_scan(&c->b, a[0], .reduction_op = rop)
-             : nir_reduce(&c->b, a[0], .reduction_op = rop);
    } else if (!strcmp(op, "normalize_function_constant_predicate")) {
       /* Metal's compiler stores the predicates that say whether a dependent
        * function constant applies in `__metal_implicit_fc_pred_N` bytes, and
@@ -1257,6 +1218,54 @@ discard_op(struct air_ctx *c, const struct air_inst *in)
 
 /* -- SIMD groups and quads ----------------------------------------------- */
 
+/* Group reductions and scans use the actual wave size. Quad reductions
+ * use four-lane clusters irrespective of the device's wave size. */
+static nir_def *
+group_arithmetic(struct air_ctx *c, const char *op, nir_def *x, bool fp, bool sign)
+{
+   /* The ir3 scan uses 16- or 32-bit operands. Keep unsupported widths
+    * on the named refusal path instead of reaching its size assertion. */
+   if (x->bit_size != 16 && x->bit_size != 32)
+      return NULL;
+   bool quad = !strncmp(op, "quad_", 5);
+   const char *name = op + 5;
+   bool inclusive = !strncmp(name, "prefix_inclusive_", 17);
+   bool exclusive = !strncmp(name, "prefix_exclusive_", 17);
+   if (inclusive || exclusive) {
+      if (quad)
+         return NULL;
+      name += 17;
+   }
+
+   nir_op reduce;
+   if (!strcmp(name, "sum"))
+      reduce = fp ? nir_op_fadd : nir_op_iadd;
+   else if (!strcmp(name, "product"))
+      reduce = fp ? nir_op_fmul : nir_op_imul;
+   else if (inclusive || exclusive)
+      return NULL;
+   else if (!strcmp(name, "min"))
+      reduce = fp ? nir_op_fmin : sign ? nir_op_imin : nir_op_umin;
+   else if (!strcmp(name, "max"))
+      reduce = fp ? nir_op_fmax : sign ? nir_op_imax : nir_op_umax;
+   else if (!fp && !strcmp(name, "and"))
+      reduce = nir_op_iand;
+   else if (!fp && !strcmp(name, "or"))
+      reduce = nir_op_ior;
+   else if (!fp && !strcmp(name, "xor"))
+      reduce = nir_op_ixor;
+   else
+      return NULL;
+
+   if (!quad)
+      air_note(c, "air.%s uses this device's SIMD group (64 or 128 lanes)", op);
+   if (inclusive)
+      return nir_inclusive_scan(&c->b, x, .reduction_op = reduce);
+   if (exclusive)
+      return nir_exclusive_scan(&c->b, x, .reduction_op = reduce);
+   return nir_reduce(&c->b, x, .reduction_op = reduce, .cluster_size = quad ? 4 : 0);
+}
+
 /* air.simd_* and air.quad_*: Metal's cross-lane operations.
  *
  * THE SIMD-GROUP HERE IS THE IMPLEMENTATION'S, NOT A 32-LANE ONE, and that is
@@ -1341,6 +1350,16 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    nir_def *a0 = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
    if (in->num_operands > 1 && !a0)
       return false;
+
+   if (in->num_operands == 2 && (!strncmp(op, "simd_", 5) || !strncmp(op, "quad_", 5))) {
+      bool fp = air_type_is_float(air_type_scalar(in->base.type));
+      bool sign = n->num < 3 || is_signed_part(n->part[1]);
+      nir_def *r = group_arithmetic(c, op, a0, fp, sign);
+      if (r) {
+         air_set(c, &in->base, air_val_ssa(c, r));
+         return true;
+      }
+   }
 
    if (!strcmp(op, "simd_ballot")) {
       /* Resident Evil 4's culling passes elect a lane with it (a ballot of the
@@ -2927,9 +2946,7 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return sincos_op(c, in);
 
    bool handled = false;
-   /* before math_op, which resolves every argument as a number: these take a
-    * lane number or nothing at all, and air.simd_sum falls through to it
-    */
+   /* Resolve cross-lane operations before ordinary arithmetic. */
    if (!simd_op(c, in, &n, &handled))
       return false;
    if (handled)

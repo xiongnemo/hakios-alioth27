@@ -1126,6 +1126,10 @@ TEST(compiler_bswap_id) {
     if (hasCompiler()) checkAirKernel("bswap_id");
 }
 
+TEST(compiler_simd_reduce_id) {
+    if (hasCompiler()) checkAirKernel("simd_reduce_id");
+}
+
 // A word taken apart into its bytes and put back (bitcast 1 x 32 bits <-> 4 x 8), as mediaserverd's image kernels do:
 // the front end refused it and MPS aborted mediaserverd on the refusal, in a loop. It compiles now, through ir3 too.
 // simd_is_uniform (air.is_uniform, mediaserverd's CNN kernels): the front end refused it and MPS aborted the
