@@ -3126,6 +3126,122 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 }
 
 /* The stage timings follow the plug-in into the console even in apps whose stderr is /dev/null. */
+/* Diagnostics are opt-in by exact process name. Keep them separate: a descriptor label is supplied by the app,
+ * while a colour trace needs only the shader entry point and the formats the encoder actually binds. */
+static bool hm_color_on, hm_vertex_log_on;
+static char hm_color_match[64];
+
+static void
+hm_color_init(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const char *name = getprogname();
+		char list[256];
+
+		if (name == NULL || !*name) return;
+		hm_color_on = hm_boot_arg_value("metal_color=", list, sizeof(list)) && hm_listed(list, name);
+		hm_vertex_log_on = hm_boot_arg_value("metal_vertex_log=", list, sizeof(list)) && hm_listed(list, name);
+		if (hm_color_on) {
+			hm_boot_arg_value("metal_color_match=", hm_color_match, sizeof(hm_color_match));
+			hm_print("metal-color: enabled (80 distinct states at most, rgb/a=op:src,dst, swizzle after views)\n");
+		}
+	});
+}
+
+/* Read only the first 64 units of a label or function name. Never call -description on application objects. */
+static void
+hm_color_token(NSString *name, char out[65])
+{
+	if (![name isKindOfClass:[NSString class]] || [name length] == 0) {
+		strcpy(out, "-");
+		return;
+	}
+	NSUInteger n = MIN([name length], (NSUInteger)64);
+	unichar text[64];
+
+	[name getCharacters:text range:NSMakeRange(0, n)];
+	for (NSUInteger i = 0; i < n; i++) {
+		const unichar c = text[i];
+
+		if (c == '/' || c == '\\' || c == '@' ||
+		    (i && text[i - 1] == '0' && (c == 'x' || c == 'X'))) {
+			strcpy(out, "<redacted>");
+			return;
+		}
+		out[i] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		    (c != 0 && c < 128 && strchr("_-.:+", (int)c) != NULL) ? (char)c : '_';
+	}
+	out[n] = 0;
+}
+
+static void
+hm_vertex_log(MTLRenderPipelineDescriptor *descriptor)
+{
+	static unsigned seen;
+	char label[65], fragment[65];
+
+	if (!hm_vertex_log_on || __atomic_fetch_add(&seen, 1u, __ATOMIC_RELAXED) >= 12) return;
+	hm_color_token([descriptor label], label);
+	id function = [descriptor fragmentFunction];
+	hm_color_token([function respondsToSelector:@selector(name)] ? [function name] : nil, fragment);
+	hm_print("metal-vertex: no vertex, label=%s fragment=%s\n", label, fragment);
+}
+
+/* A bound texture is not necessarily sampled. No readback: the names, hardware swizzles and blend factors
+ * distinguish coverage masks and framebuffer fetch from ordinary alpha blending, even for half-float targets.
+ * Bound the work and the retained strings separately. The optional filter selects by shader name before either. */
+static void
+hm_color_trace(const char *name, arcturus_engine_program *program, const struct arcturus_engine_render_pass *pass,
+	       arcturus_engine_texture *const *textures, unsigned count)
+{
+	static unsigned attempts;
+	static NSMutableSet *seen;
+
+	if (hm_color_match[0] && (name == NULL || strstr(name, hm_color_match) == NULL)) return;
+	if (__atomic_load_n(&attempts, __ATOMIC_RELAXED) >= 4096 ||
+	    __atomic_fetch_add(&attempts, 1u, __ATOMIC_RELAXED) >= 4096) return;
+	@autoreleasepool {
+		char token[65], tex[96], state[128];
+		unsigned serial;
+
+		hm_color_token(name ? [[[NSString alloc] initWithBytes:name length:strnlen(name, 64)
+		    encoding:NSUTF8StringEncoding] autorelease] : nil, token);
+		NSMutableString *line = [NSMutableString stringWithFormat:@"%s %s", pass ? "draw" : "compute", token];
+		if (pass) {
+			const unsigned writes = arcturus_engine_program_color_writes(program);
+
+			[line appendFormat:@" writes=%x", writes];
+			for (unsigned i = 0; i < 8; i++) {
+				arcturus_engine_texture *rt = i ? pass->more[i - 1].texture : pass->color0;
+				if (rt == NULL || !(writes & (1u << i))) continue;
+				arcturus_engine_texture_color_info(rt, tex, sizeof(tex));
+				arcturus_engine_program_color_info(program, i, state, sizeof(state));
+				[line appendFormat:@" out%u=%s load=%u %s", i, tex, i ? pass->more[i - 1].load_action : pass->load_action, state];
+				if ([line length] > 440) break;
+			}
+		}
+		for (unsigned i = 0; i < count; i++) {
+			if (textures[i] == NULL) continue;
+			if ([line length] > 480) {
+				[line appendString:@" ..."];
+				break;
+			}
+			arcturus_engine_texture_color_info(textures[i], tex, sizeof(tex));
+			[line appendFormat:@" t%u=%s", i, tex];
+		}
+		@synchronized ([ArcturusDevice class]) {
+			if (seen == nil) seen = [[NSMutableSet alloc] init];
+			if ([seen count] >= 80 || [seen containsObject:line]) return;
+			[seen addObject:line];
+			serial = (unsigned)[seen count];
+			if (serial == 80) __atomic_store_n(&attempts, 4096u, __ATOMIC_RELAXED);
+		}
+		hm_print("metal-color: %u %s\n", serial, [line UTF8String]);
+	}
+}
+
 static void
 hm_phase_log(const char *line)
 {
@@ -3361,6 +3477,7 @@ hm_shared_cache_parent(const char *dir)
 		}
 	}
 	(void)hm_phases_on();
+	hm_color_init();
 	hm_library_stand_ins();
 	ca_prof_start();
 	/* (hakios) the window server's compiled stages kept on disk (arcturus-engine: compileStage's cache), so that a
@@ -3390,6 +3507,8 @@ hm_shared_cache_parent(const char *dir)
 		}
 		if (dir != NULL) {
 			setenv("ARCTURUS_ENGINE_CACHE", dir, 0);
+		} else {
+			HM_ONCE("shader cache: no writable directory selected (all three candidates unavailable)\n");
 		}
 	}
 	{
@@ -4386,6 +4505,7 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 						  d != nil ? class_getName(object_getClass(d)) : "nil"];
 	}
 	if ([d vertexFunction] == nil) {
+		hm_vertex_log(d);
 		return @"the descriptor names no vertex function";
 	}
 	if ([[d vertexFunction] functionType] != MTLFunctionTypeVertex) {
@@ -10054,6 +10174,9 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	for (unsigned i = 0; i < _highestTexture; i++) {
 		textures[i] = _textures[i] != nil ? [_textures[i] hakiosTexture] : NULL;
 	}
+	if (hm_color_on) {
+		hm_color_trace(arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, textures, _highestTexture);
+	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
 		samplers[i] = _samplers[i] != nil ? [_samplers[i] hakiosSampler] : NULL;
 	}
@@ -12052,6 +12175,9 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	}
 	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest];
 
+	if (hm_color_on) {
+		hm_color_trace(arcturus_engine_program_name(program), program, &_pass, _fsTexPtr, _fsHighestTexture);
+	}
 	hm_dump_config(arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
 	if (hm_trace_draw([_pipeline hakiosProgram], arcturus_engine_program_name([_pipeline hakiosProgram]), &_pass, _fsTexPtr, _fsHighestTexture, (unsigned)primitive, 0)) {

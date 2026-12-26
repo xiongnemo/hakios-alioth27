@@ -185,6 +185,24 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
   refuses another chip by name rather than hang it (`hakios_metal_chip_known`). Renoir's Adreno 642
   (0x06060010) needs its registers checked against `a6xx.hpp` before it is let through.
 
+### Following a colour error
+
+For one diagnostic boot, add `metal_color=iconservicesagent` and include `metal-color:` in `keep_words`. The
+value of `metal_color` is a comma-separated list of exact process names. The plug-in logs up to 80 distinct states from the first
+4096 matching draws and dispatches per process. Add `metal_color_match=custom_effect` to narrow it to program
+names containing that string, or `metal_color_match=ci_` for Core Image kernels. Both diagnostics are off by default.
+
+- `outN` names a written target and `tN` a bound fragment or compute texture. Dimensions and Metal format are
+  followed by the channel selectors of the sampling view (`rgb1` supplies constant alpha one). `+srgb` records the
+  hardware sRGB bit. Bound textures may go unused. A compute binding may be a destination. The trace does no
+  pixel readback and cannot infer the colour profile of the source image.
+- `half` describes the compiled fragment output, `fb` a shader reading the framebuffer, `mask` the Metal colour
+  write mask. With blending enabled, `rgb` and `a` give operation, source and destination factor in Metal's enum
+  values. Thus `rgb=0:1,5` adds the source to the destination scaled by one minus source alpha.
+- Separately, `metal_vertex_log=SpringBoard` includes a sanitised pipeline label and fragment name in at most
+  12 `metal-vertex:` lines for descriptors lacking a vertex function. Use only for local diagnostics since these
+  strings come from the application. The normal pipeline error is unchanged.
+
 ## The first generation
 
 `components/metal/src/metal_driver.m` and `components/metal/tools/mesa/air` are the Gallium-based plug-in and its front end

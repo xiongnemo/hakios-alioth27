@@ -424,6 +424,11 @@ int arcturus_engine_program_set_blend_at(arcturus_engine_program *program, unsig
  * write mask that lets something through (as arcturus_engine_program_set_blend_at left it) */
 unsigned arcturus_engine_program_color_writes(arcturus_engine_program *program);
 
+/* Bounded, single-line diagnostics, for metal_color=NAME. No addresses or resource contents. The texture describes
+ * its sampling view, including any swizzle; the pipeline describes OUTPUT after specialization, in Metal's enums. */
+void arcturus_engine_texture_color_info(arcturus_engine_texture *texture, char *out, size_t size);
+void arcturus_engine_program_color_info(arcturus_engine_program *program, unsigned output, char *out, size_t size);
+
 struct arcturus_engine_viewport { double x, y, width, height, znear, zfar; };   /* MTLViewport: origin top left, NDC y up */
 struct arcturus_engine_scissor { unsigned x, y, width, height; };              /* MTLScissorRect */
 

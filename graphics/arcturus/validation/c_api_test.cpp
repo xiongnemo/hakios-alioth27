@@ -424,6 +424,37 @@ TEST(c_api_library_and_kernel) {
 
 // --- textures and samplers through C -------------------------------------------------------------------------------------
 
+TEST(c_api_color_trace_describes_the_bound_view_without_readback) {
+    arcturus_engine_device* d = arcturus_engine_open_fake();
+    arcturus_engine_texture* mask = arcturus_engine_texture_new(d, 2, 10, 16, 8, 1);
+    arcturus_engine_texture* rgb = arcturus_engine_texture_new(d, 2, 71, 3, 5, 1);
+    arcturus_engine_texture* half = arcturus_engine_texture_new(d, 2, 115, 64, 64, 4);
+    char text[96];
+    CHECK(mask && rgb && half);
+    if (mask && rgb && half) {
+        arcturus_engine_texture_color_info(mask, text, sizeof(text));
+        CHECK(std::strcmp(text, "16x8/10:R8Unorm/rgb1") == 0);   // no alpha: sample one
+        arcturus_engine_texture_color_info(rgb, text, sizeof(text));
+        CHECK(std::strcmp(text, "3x5/71:RGBA8Unorm_sRGB/rgba+srgb") == 0);
+        arcturus_engine_texture_color_info(half, text, sizeof(text));
+        CHECK(std::strcmp(text, "64x64/115:RGBA16Float/rgba") == 0);
+        arcturus_engine_texture* view = arcturus_engine_texture_new_swizzled(rgb, 4, 3, 2, 0);
+        CHECK(view != nullptr);
+        if (view) {
+            arcturus_engine_texture_color_info(view, text, sizeof(text));
+            CHECK(std::strcmp(text, "3x5/71:RGBA8Unorm_sRGB/bgr0+srgb") == 0);
+            arcturus_engine_texture_free(view);
+        }
+        char shortText[] = "....";
+        arcturus_engine_texture_color_info(rgb, shortText, 3);
+        CHECK(shortText[2] == 0 && shortText[3] == '.');
+    }
+    arcturus_engine_texture_free(mask);
+    arcturus_engine_texture_free(rgb);
+    arcturus_engine_texture_free(half);
+    arcturus_engine_close(d);
+}
+
 TEST(c_api_texture_replace_and_read_convert_the_stride) {
     arcturus_engine_device* d = arcturus_engine_open_fake();
     // a 100 x 7 RGBA8Unorm (70), read and write: the GPU's rows are 512 bytes
@@ -629,6 +660,15 @@ TEST(c_api_program_and_draw) {
     CHECK_EQ(arcturus_engine_program_resource_count(p, 0), 0u);
     CHECK_EQ(arcturus_engine_program_resource_count(p, 1), 0u);
     CHECK_EQ(arcturus_engine_program_resource_count(p, 2), 0u);
+    char state[128];
+    arcturus_engine_program_color_info(p, 0, state, sizeof(state));
+    CHECK(std::strstr(state, "fb=0 mask=f blend=0 rgb=0:1,0 a=0:1,0") != nullptr);
+    CHECK_EQ(arcturus_engine_program_set_blend_at(p, 1, 1, 0, 2, 1, 5, 4, 7, 0x9), 0);
+    arcturus_engine_program_color_info(p, 1, state, sizeof(state));
+    CHECK(std::strstr(state, "fb=0 mask=9 blend=1 rgb=0:1,5 a=2:4,7") != nullptr);
+    CHECK_EQ(arcturus_engine_program_set_blend_at(p, 1, 0, 0, 0, 1, 0, 1, 0, 0xf), 0);
+    arcturus_engine_program_color_info(p, 8, state, sizeof(state));
+    CHECK(state[0] == 0);
     CHECK_EQ(arcturus_engine_program_resource(p, 0, 0, nullptr, nullptr, nullptr), -1);
     CHECK_EQ(arcturus_engine_program_resource(p, 7, 0, nullptr, nullptr, nullptr), -1);
     // the refusals of a program: the wrong format class, a kernel where a stage is wanted, garbage
