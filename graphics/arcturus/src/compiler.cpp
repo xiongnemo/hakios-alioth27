@@ -1935,12 +1935,23 @@ std::string stageMemKey(const std::string& dir, const std::string& name) {
     return dir + name;
 }
 
-std::unique_ptr<CompiledStage> lookupStageMem(const std::string& fullPath) {
+// (TRUSTED as stageCacheLoad's: a file of the writable cache is held to its rule here too -- this user's or root's, no
+// one else may write it. The copy kept in memory came from the file when it passed; a chmod since changes neither its
+// size nor its time, and stageCacheLoad would refuse it now: compiler_test's
+// a_cached_stage_that_does_not_hold_together_is_compiled_again, which the memory copy alone had passing it again)
+bool stageFileTrusted(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_uid == geteuid() || st.st_uid == 0) &&
+           (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
+std::unique_ptr<CompiledStage> lookupStageMem(const std::string& fullPath, bool trusted = true) {
     if (fullPath.empty()) return nullptr;
     off_t sz = 0;
     time_t sec = 0;
     long nsec = 0;
     if (!statStageFile(fullPath, &sz, &sec, &nsec)) return nullptr;
+    if (!trusted && !stageFileTrusted(fullPath)) return nullptr;
     std::lock_guard<std::mutex> lk(stageMemCache().mu);
     auto it = stageMemCache().mem.find(fullPath);
     if (it == stageMemCache().mem.end()) return nullptr;
@@ -1969,7 +1980,7 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
     const std::string cached = stageCacheWritable(name);
     if (!cached.empty()) {
-        if (std::unique_ptr<CompiledStage> s = lookupStageMem(cached)) {
+        if (std::unique_ptr<CompiledStage> s = lookupStageMem(cached, false)) {
             if (hitPath != nullptr) *hitPath = cached;
             return s;
         }
