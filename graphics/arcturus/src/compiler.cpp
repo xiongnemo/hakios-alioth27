@@ -1777,11 +1777,20 @@ std::string stageCacheWritable(const std::string& name) {
 static_assert(kMaxVertexAttributes <= 31);
 constexpr uint32_t kVertexInputTypes = 1u << 31;
 
+// Both loaders rebind these pointers to their own buffers. Do this on
+// the copy destined for disk to preserve the record layout and live shader.
+void clearCachePointers(Kernel& k) {
+    k.name = k.source = nullptr;
+    k.words = k.immediates = nullptr;
+}
+
 void stageCacheSave(const std::string& path, const CompiledStage& s) {
     CacheWriter w;
     w.u32(kCacheMagic);
     w.u32(a6xx::kChipId);
-    w.raw(&s.stage, sizeof(s.stage));
+    Stage disk = s.stage;
+    clearCachePointers(disk.k);
+    w.raw(&disk, sizeof(disk));
     w.u32(uint32_t(s.words.size()));
     w.raw(s.words.data(), s.words.size() * 4);
     w.u32(uint32_t(s.immediates.size()));
@@ -2261,11 +2270,8 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool spli
     CacheWriter w;
     w.u32(kKernelCacheMagic);
     w.u32(a6xx::kChipId);
-    // The loader rebinds these to its own buffers. Never persist process
-    // addresses, which would also make identical kernels different seeds.
     Kernel disk = k.kernel;
-    disk.name = disk.source = nullptr;
-    disk.words = disk.immediates = nullptr;
+    clearCachePointers(disk);
     w.raw(&disk, sizeof(disk));
     w.u32(uint32_t(k.words.size()));
     w.raw(k.words.data(), k.words.size() * 4);

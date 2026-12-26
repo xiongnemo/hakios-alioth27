@@ -1980,7 +1980,13 @@ TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
                 uint32_t header[2] = {};
                 CHECK_EQ(fread(header, sizeof(header[0]), 2, f), size_t(2));
                 CHECK_EQ(header[1], chip);
-                if (header[0] == 0x53434d48) stages++;
+                if (header[0] == 0x53434d48) {
+                    stages++;
+                    Stage disk{};
+                    CHECK_EQ(fread(&disk, sizeof(disk), 1, f), size_t(1));
+                    CHECK(!disk.k.words && !disk.k.immediates && !disk.k.name && !disk.k.source);
+                    CHECK(disk.k.numWords != 0);
+                }
                 if (header[0] == 0x4b434d48) {
                     kernels++;
                     Kernel disk{};
