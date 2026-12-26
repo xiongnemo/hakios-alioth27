@@ -1,0 +1,70 @@
+# ArcScale
+
+Two small console commands run the same MPS image scaling checks in separate
+processes in a single boot. The first executable, ArcScale, uses the device's
+normal capability answers. The second, ArcMPS, uses the existing opt-in that
+reports 32-bit float filtering on the K40. The commands use only public Metal
+and MPS calls. Neither changes any driver state or framework implementation.
+
+## Run locally
+
+Use the local SDK and environment of darwin/userland/arcturus.sh. Run these
+commands from the repository root for a dedicated test image.
+
+~~~sh
+check=$PWD/graphics/arcturus/runtime/validation/arc-scale
+bash "$check/build.sh"
+bins="$OBJ/arc-scale/ArcScale $OBJ/arc-scale/ArcMPS"
+EXTRA_BIN="$bins" RC_JOBS="$check/rc.jobs" bash darwin/userland/root26-darwin.sh
+python3 -I -B "$check/verify.py" "$log"
+~~~
+
+The binaries go into a new directory. ArcMPS needs that exact basename for
+the driver's existing opt-in. Include only one ArcMPS executable per image.
+For a combined test, append both binaries and run the two commands in the
+order in rc.jobs once the compiler service is available. The init job runner
+continues to the second command even if the first reports a numerical failure.
+Each command has its own 90-second timeout.
+
+Use a GPU and Metal test image with the FP32 probe driver. Merge these entries
+into existing lists, remove both processes from metal_not, and keep the same
+feature profile for each. Only one metal_fp32_filter token is allowed.
+
+~~~
+gpu=1 metal=1 metal_fps=1 metal_procs=ArcScale,ArcMPS metal_fp32_filter=ArcMPS keep_words=ArcScale,ArcMPS,fp32-probe:
+~~~
+
+## Interpret the result
+
+The prefix ArcScale[pid] is followed by base or probe. CAP gives the public
+FP32 filtering answer (minus one if absent), MPS support and hexadecimal masks
+of the Apple 1–9, Common 1–3, Mac 1–2 and Metal 3 families, in that order.
+The first family in each group occupies bit zero. The verifier reports both
+answers, requires equal families and requires the matching driver opt-in for
+the probe PID. Equal family answers cannot identify which capability a framework
+queried. With metal_fps enabled, inspect the driver's compiled pipeline names
+under each PID for any change in kernel selection.
+
+The same 32-by-16 ramp is scaled to 16 by 8 and 64 by 32, using R32Float and
+R16Float. Each result is checked against a single bilinear interpolation at the
+mapped pixel centre with zero borders. The count named twice measures a separate
+hypothesis. Four integer taps each fetch a four-texel average via a linear
+sampler before the shader interpolates them. The first downsample differs
+between the models, 0.0234375 versus 0.0087890625. Only the first model can
+pass an MPS case. The tolerances are 0.0002 for R32Float and 0.0006 for R16Float.
+
+The probe also compiles one independent kernel that places nearest and linear
+states at dynamic slots 0 and 3 and declares separate constexpr samplers. It
+compares four integer taps, four texel-centre taps, and a single sample at
+the mapped centre. A second dispatch swaps only the dynamic states. Each
+dispatch checks 1536 floats. Single linear samples must retain their usual
+filtering even if a framework has already applied its own interpolation.
+
+The verifier requires both processes and every result. It prints diagnostic
+counts before returning failure for any numerical mismatch. To run host checks
+
+~~~sh
+cc -std=c11 -O2 -Wall -Wextra -Werror "$check/reference_test.c" -lm -o "$OBJ/arc-scale/reference"
+"$OBJ/arc-scale/reference"
+python3 -I -B "$check/verify.py" --self-test
+~~~
