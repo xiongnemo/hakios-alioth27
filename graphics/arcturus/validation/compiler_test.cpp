@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -1534,7 +1535,8 @@ TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
     unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
     std::string why;
     CHECK(compileStage(vertex.data(), vertex.size(), &why) != nullptr);
-    CHECK(compileAir(compute.data(), compute.size(), &why) != nullptr);
+    // Use a fresh variant. Earlier tests can already have tex_fill in the process-wide compute cache.
+    CHECK(compileAir(compute.data(), compute.size(), &why, {{7, 0x12345678u}}) != nullptr);
     char prefix[16];
     snprintf(prefix, sizeof(prefix), "%08x-", stageCacheGen());
     const uint32_t chip = ARCTURUS_ENGINE_CHIP == 635 ? 0x06030500u : 0x06050002u;
@@ -1712,7 +1714,9 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
         closedir(dir);
     }
     CHECK(!file.empty());
-    // the file as compileStage wrote it, with N bytes at AT replaced
+    // On a coarse timestamp filesystem an immediate edit can retain the old mtime and hit the in-memory
+    // copy. Give each simulated external write a distinct timestamp so the file loader actually sees it.
+    time_t stamp = 1000000000;
     auto patched = [&](long at, const void* bytes, size_t n) {
         FILE* f = fopen(file.c_str(), "r+b");
         CHECK(f != nullptr);
@@ -1720,6 +1724,9 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
         CHECK(fseek(f, at, SEEK_SET) == 0);
         CHECK_EQ(fwrite(bytes, 1, n, f), n);
         fclose(f);
+        stamp += 2;
+        const struct utimbuf times = {stamp, stamp};
+        CHECK(utime(file.c_str(), &times) == 0);
     };
     const long words = long(8 + sizeof(Stage));  // magic, chip ID, Stage, word count
     const long inputs = long(8 + offsetof(Stage, numInputs));
