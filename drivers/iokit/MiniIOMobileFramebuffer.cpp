@@ -301,9 +301,16 @@ micros(uint64_t absolute)
 	return ns / 1000;
 }
 
+/* Set once before publishing modes. A boot argument alone never advertises the
+ * experimental panel timing to the compositor. Other boards retain fb_hz. */
+static bool gAliothFast;
+
 static inline uint32_t
 refreshHz(void)
 {
+	if (gAliothFast) {
+		return 120;
+	}
 	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
 }
 static inline uint32_t
@@ -332,6 +339,9 @@ recStep(void)
  */
 extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_alioth_flip_ready(void);
+extern "C" bool hakios_alioth_fast_requested(void);
+extern "C" bool hakios_alioth_fast_start(void);
+extern "C" void hakios_alioth_panel_quiesce(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
 extern "C" bool hakios_display_scan_video(void);
 static TUNABLE(uint32_t, gScan, "fb_scan", 1);
@@ -594,6 +604,8 @@ public:
 	struct fb_flush fFlush;
 	bool            fAliothLatched;
 	uint32_t        fAliothExpected, fAliothLatches, fAliothDirect;
+	uint32_t        fAliothLastFrame;
+	uint64_t        fAliothLastTime;
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
 	 * shownReading up, so that no GPU work draws into it while the controller may fetch it); the pipe as the firmware left it,
@@ -656,6 +668,7 @@ public:
 	void flipStart(void);
 	void flushAddress(uint64_t address);
 	void aliothStop(void);
+	bool aliothLatch(uint64_t address);
 	bool flipTaken(void);
 	MiniIOSurface * acceptFlip(void);
 	unsigned flipBack(void);
@@ -969,6 +982,16 @@ IOMobileFramebuffer::start(IOService * provider)
 	flipStart();
 	if (fFlipCount != 0) {
 		gFlipping = this;
+		/* Exercise both directions before the first timing change. The alternate is a copy
+		 * of the boot frame. No surface has been published or handed to the pipe yet. */
+		if (fFlush.alioth && fFlipCount == 2 && hakios_alioth_fast_requested()) {
+			if (aliothLatch(fFlipPhys[1]) && aliothLatch(fFlipPhys[0])) {
+				gAliothFast = hakios_alioth_fast_start();
+			} else {
+				IOLog("MiniIOMobileFramebuffer: alioth: failed 60 Hz latch trial, no timing change\n");
+				aliothStop();
+			}
+		}
 	}
 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
 	fScanLead = usToAbs(gScanLeadUs >= 1000 && gScanLeadUs <= 8000 ? gScanLeadUs : 2000);
@@ -1307,6 +1330,30 @@ IOMobileFramebuffer::flipTaken(void)
 	return taken;
 }
 
+/* Synchronous command-mode flush for the boot trial and restoration only. These
+ * paths do not compete with the window server. At exit only the boot CPU remains.
+ * Check both CTL_FLUSH and the source address, and require INTF to advance. */
+bool
+IOMobileFramebuffer::aliothLatch(uint64_t address)
+{
+	uint32_t first, frame, line;
+	if (!hakios_display_scan(&first, &line)) {
+		return false;
+	}
+	pipeUnscaled();
+	flushAddress(address);
+	for (unsigned i = 0; i < 250; i++) {
+		if (!hakios_display_scan(&frame, &line)) {
+			return false;
+		}
+		if (frame != first && flipTaken()) {
+			return true;
+		}
+		IODelay(100);
+	}
+	return false;
+}
+
 /* Stop presenting by address if the latch cannot be verified. Only release a surface after the
  * firmware buffer is known to be back. On a second timeout retain both possible DMA sources. */
 void
@@ -1317,14 +1364,7 @@ IOMobileFramebuffer::aliothStop(void)
 	fScanoutOK = false;
 	fBase = fFlipVirt[0];
 	IOLockUnlock(fFlipLock);
-	bool restored = false;
-	if (aliothDisplayClock()) {
-		pipeUnscaled();
-		flushAddress(fFlipPhys[0]);
-		for (unsigned i = 0; i < 250 && !(restored = flipTaken()); i++) {
-			delay_for_interval(100, NSEC_PER_USEC);
-		}
-	}
+	bool restored = aliothLatch(fFlipPhys[0]);
 	if (restored) {
 		MiniIOSurface * held[2] = { fFrontSurface, fPendingSurface };
 		fFrontSurface = fPendingSurface = NULL;
@@ -1620,7 +1660,11 @@ IOMobileFramebuffer::flipQuiesce(void)
 			}
 		}
 	}
-	flipShow(0);
+	if (fFlush.alioth) {
+		(void)aliothLatch(fFlipPhys[0]);
+	} else {
+		flipShow(0);
+	}
 	fBase = fFlipVirt[0];
 	fFlipCount = 0;
 	loader_screen_shown(0);
@@ -1640,6 +1684,8 @@ hakios_display_quiesce(void)
 	if (gFlipping != NULL) {
 		gFlipping->flipQuiesce();
 	}
+	/* Also covers a failed timing trial or a flip that stopped during the run. */
+	hakios_alioth_panel_quiesce();
 }
 
 void
@@ -2906,6 +2952,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				/* The DPU 7 underrun counter is unavailable here. Distinguish requests from confirmed latches. */
 				IOLog("MiniIOMobileFramebuffer: alioth: %u flips issued (%u direct), VIG0 latches since boot %u (%u direct)\n",
 				    fStatFlips, fStatScanned, fAliothLatches, fAliothDirect);
+				uint32_t count, line;
+				if (hakios_display_scan(&count, &line)) {
+					const uint64_t now = mach_absolute_time();
+					if (fAliothLastTime) {
+						IOLog("MiniIOMobileFramebuffer: alioth: %u panel transfers in %llu us, published %u Hz\n",
+						    count - fAliothLastFrame, micros(now - fAliothLastTime), refreshHz());
+					}
+					fAliothLastTime = now;
+					fAliothLastFrame = count;
+				} else {
+					fAliothLastTime = 0;
+				}
 			} else {
 				IOLog("MiniIOMobileFramebuffer: flipping: %u frames shown by address, %u of them the window server's surfaces as they are "
 				    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);

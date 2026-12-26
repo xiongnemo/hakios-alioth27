@@ -370,11 +370,23 @@ alioth_panel_restore(struct alioth_panel *p)
 	return true;
 }
 
+/* D0 measured the complete source format and route. Refuse a different plane,
+ * an armed flush or an address changed by another writer during the preflight. */
+static bool
+k11a_boot_frame(struct alioth_panel *p)
+{
+	vm_offset_t vig = p->display.vig, ctl = p->display.ctl;
+	uint32_t size = (2400u << 16) | 1080u;
+	return vig && ctl && k11a_live(p) && rd(vig) == size && !rd(vig + 8) &&
+	    rd(vig + 0xc) == size && rd(vig + 0x14) == 0x9c000000 && rd(vig + 0x24) == 4320 &&
+	    rd(vig + 0x30) == 0x237ff && rd(ctl) == 0x1000005 && !rd(ctl + 0x18);
+}
+
 static bool
 k11a_registers(struct alioth_panel *p)
 {
 	vm_offset_t i = p->display.intf, d = p->dsi;
-	return k11a_pll(p) && rd(p->cc + K11A_MDP_CMD) == 0 && rd(p->cc + K11A_MDP_CFG) == K11A_MDP300 &&
+	return k11a_boot_frame(p) && k11a_pll(p) && rd(p->cc + K11A_MDP_CMD) == 0 && rd(p->cc + K11A_MDP_CFG) == K11A_MDP300 &&
 	    rd(i) == 0 && rd(i + 0x288) == K11A_SYNC60 && rd(i + 0x28c) == 0xffff &&
 	    rd(i + 0x294) == 2400 && rd(i + 0x2a0) == 2400 && rd(i + 0x2b4) == 0x80000001 &&
 	    k11a_dsi(p) && !rd(d + K11A_TPG) && !(rd(d + K11A_INT) & 0x01000001) &&
@@ -447,7 +459,7 @@ alioth_panel_start(struct alioth_panel *p, const struct hakios_board *b, const s
 	if (!k11a_timing(p, true) || !k11a_tear(p, K11A_SYNC120)) goto restore;
 	sleep_ms(50);
 	p->error = "120 Hz transfers";
-	if (!k11a_sample(p, &p->after, 120, false) || !k11a_pll(p) ||
+	if (!k11a_sample(p, &p->after, 120, false) || !k11a_boot_frame(p) || !k11a_pll(p) ||
 	    rd(p->cc + K11A_MDP_CMD) || rd(p->cc + K11A_MDP_CFG) != K11A_MDP400 ||
 	    rd(display->intf + 0x288) != K11A_SYNC120 || rd(display->intf + 0x2b4) != 0x80000001u) goto restore;
 	p->active = true;

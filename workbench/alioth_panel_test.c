@@ -28,6 +28,7 @@ static bool alioth_clocked(const struct alioth_display *d) {
 	return rd(d->gcc_ahb) == 1 && (rd(d->gdsc) & (1u << 31)) && rd(d->ahb) == 1;
 }
 
+static uint32_t vig[16], ctl[16];
 static uint32_t cc[4096], dsi[256], intf[256], rsc[4096], db[0x20000 / 4], bus;
 static uint64_t us;
 static bool locked, stale_vote, timeout_vote, stuck_rcg, no_fast, no_frames, te_run, te_bad, lost, stuck_dma, frozen;
@@ -72,6 +73,8 @@ reg(vm_offset_t a)
 	if (a == GCC) return &bus;
 	if (a >= RSC && a < RSC + sizeof(rsc)) return &rsc[(a - RSC) / 4];
 	assert(bus && "display access without the GCC branch");
+	if (a >= display.vig && a < display.vig + sizeof(vig)) return &vig[(a - display.vig) / 4];
+	if (a >= display.ctl && a < display.ctl + sizeof(ctl)) return &ctl[(a - display.ctl) / 4];
 	if (a >= CC && a < CC + sizeof(cc)) return &cc[(a - CC) / 4];
 	if (a >= INTF && a < INTF + sizeof(intf)) return &intf[(a - INTF) / 4];
 	assert(a >= DSI && a < DSI + sizeof(dsi));
@@ -181,6 +184,13 @@ reset(void)
 	memset(rsc, 0, sizeof(rsc));
 	memset(db, 0, sizeof(db));
 	bus = 1; us = 0;
+	memset(vig, 0, sizeof(vig));
+	memset(ctl, 0, sizeof(ctl));
+	vig[0] = vig[3] = (2400u << 16) | 1080u;
+	vig[0x14 / 4] = 0x9c000000;
+	vig[0x24 / 4] = 4320;
+	vig[0x30 / 4] = 0x237ff;
+	ctl[0] = 0x1000005;
 	locked = stale_vote = timeout_vote = stuck_rcg = no_fast = no_frames = te_run = te_bad = lost = stuck_dma = frozen = false;
 	votes = packets = writes = fifo = fail_at = ignored = bad_mapping = update_reads = rpmh_seen = 0;
 	transfers = 0xfffffff0u;
@@ -268,6 +278,12 @@ guards(void)
 		reset(); *reg(corrupt[i]) ^= 1;
 		if (!i) *reg(corrupt[i]) = 0;
 		assert(!start() && !writes && !locked);
+	}
+	const vm_offset_t changed[] = { display.vig, display.vig + 8, display.vig + 0xc, display.vig + 0x14,
+	    display.vig + 0x24, display.vig + 0x30, display.ctl, display.ctl + 0x18 };
+	for (unsigned i = 0; i < sizeof(changed) / sizeof(changed[0]); ++i) {
+		reset(); *reg(changed[i]) ^= 1;
+		assert(!start() && !writes && !votes && !p.pending);
 	}
 	reset(); *reg(DSI + 8) = 2; assert(!start() && !writes);
 	reset(); *reg(DSI + 8) = 4; assert(!start() && !writes);

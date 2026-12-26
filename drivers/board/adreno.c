@@ -4805,8 +4805,9 @@ alioth_measure(const struct hakios_board *b, struct alioth_display *d)
 
 #include "alioth_panel.h"
 
-/* Boot-arg alioth_panel=1 alongside the read-only scan probe: inspect the firmware panel, clock and
- * command database after verifying the K40 scan. This does not request a different refresh rate. */
+/* Boot-arg alioth_panel=0 by default, 1 inspects clocks with the read-only scan probe,
+ * 120 requests experimental K11A timing and the 400 MHz display clock after a verified
+ * 60 Hz flip round trip, with the backlight driver explicitly off. */
 static void
 alioth_panel_probe(const struct alioth_display *d)
 {
@@ -4851,6 +4852,46 @@ hakios_alioth_flip_ready(void)
 	scan_video = false;
 	scan_ready = true;
 	return true;
+}
+
+/* flipStart and loader return are the only callers. A trial must leave the pipe scanning
+ * the original unscaled frame again before the first DCS command can go out. */
+static struct alioth_panel alioth_timing;
+
+/* Boot-arg backlight=0 reserves the command FIFO for panel timing on alioth. */
+bool
+hakios_alioth_fast_requested(void)
+{
+	uint32_t mode = 0, light = 0;
+	return scan_ready && !scan_video && alioth_scan.intf && !alioth_probe_only() &&
+	    !alioth_timing.tried && PE_parse_boot_argn("alioth_panel", &mode, sizeof(mode)) && mode == 120 &&
+	    PE_parse_boot_argn("backlight", &light, sizeof(light)) && light == 0;
+}
+
+bool
+hakios_alioth_fast_start(void)
+{
+	struct alioth_panel *p = &alioth_timing;
+	if (!hakios_alioth_fast_requested()) {
+		return false;
+	}
+	bool ok = alioth_panel_start(p, hakios_board(), &alioth_scan, 120, true);
+	printf("alioth-panel: %s, vote %u quarantine %u packets %u pending restore %u\n",
+	    ok ? "120 Hz verified" : p->error, (unsigned)p->voted, (unsigned)p->quarantined,
+	    p->packets, (unsigned)p->pending);
+	printf("alioth-panel: before %u transfers in %llu us (%u us period), after %u in %llu us (%u us period)\n",
+	    p->before.sent, (unsigned long long)p->before.us, p->before.period_us,
+	    p->after.sent, (unsigned long long)p->after.us, p->after.period_us);
+	return ok;
+}
+
+/* IRQs disabled. In particular never re-enter RPMh here. */
+void
+hakios_alioth_panel_quiesce(void)
+{
+	if (alioth_timing.pending) {
+		(void)alioth_panel_restore(&alioth_timing);
+	}
 }
 
 /*

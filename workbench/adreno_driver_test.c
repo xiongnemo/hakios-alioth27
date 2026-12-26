@@ -258,6 +258,10 @@ test_sleep_us(uint32_t us)
 #define now_us() (cmd_model ? cmd_us : now_us())
 #define sleep_us test_sleep_us
 #include "board/adreno.c"
+
+/* The read-only probe may never acquire an RPMh vote. */
+void hakios_rpmh_lock(void) { abort(); }
+void hakios_rpmh_unlock(void) { abort(); }
 #undef sleep_us
 #undef now_us
 #undef get
@@ -634,6 +638,16 @@ alioth_probe(void)
 	CHECK(!hakios_display_scan_start(), "the read-only probe did not arm scan tracking");
 	boot_args = "fb_alioth_flip=1";
 	CHECK(hakios_alioth_flip_ready() && hakios_display_scan_start(), "explicit flip request, valid counters");
+	CHECK(!hakios_alioth_fast_requested(), "page flips do not request a rate change");
+	boot_args = "alioth_panel=120";
+	CHECK(!hakios_alioth_fast_requested(), "require explicit backlight isolation");
+	boot_args = "alioth_panel=120 backlight=1";
+	CHECK(!hakios_alioth_fast_requested(), "backlight active");
+	boot_args = "alioth_panel=120 backlight=0 alioth_scan_probe=1";
+	CHECK(!hakios_alioth_fast_requested(), "read-only wins");
+	boot_args = "alioth_panel=120 backlight=0";
+	CHECK(hakios_alioth_fast_requested(), "request accepted after measured scan");
+	boot_args = "fb_alioth_flip=1";
 	CHECK(hakios_display_scan(&frame, &line) && line == 0x123 && !hakios_display_scan_video(), "command write line");
 	unsigned before = cmd_reads;
 	*reg(GCC + 0xb00c) = CBCR_OFF;
