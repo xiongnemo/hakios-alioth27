@@ -34,6 +34,14 @@ def verify(lines):
             last = -1
         if 'ArcReflect[' not in line:
             continue
+        # Both records name a client without being emitted by its test.
+        if re.fullmatch(r'(?:\[\s*\d+\.\d+\]: )?MiniIOSurface: opened by ArcReflect\[\d+\], type \d+$', line):
+            continue
+        if re.fullmatch(r'\[\s*\d+\.\d+\]: ArcReflect\[\d+\] triggered unnest of range '
+                        r'0x[0-9a-f]+->0x[0-9a-f]+ of DYLD shared region in VM map 0x[0-9a-f]+\.'
+                        r'(?: While not abnormal for debuggers, this increases system memory footprint '
+                        r'almost permanently \(until the shared region is re-slid\)\.)?', line.rstrip()):
+            continue
         marker = re.search(r'ArcReflect\[([1-9]\d*)\] (.+)', line)
         if not marker:
             raise ValueError('truncated marker')
@@ -56,7 +64,10 @@ def verify(lines):
 def self_test():
     good = ['ArcReflect[42] ' + m for m in EXPECTED]
     replay = ['--- kept lines replay ---']
+    notice = '[  23.456789]: ArcReflect[42] triggered unnest of range 0x1000->0x2000 of DYLD shared region in VM map 0xa.'
+    opened = 'MiniIOSurface: opened by ArcReflect[42], type 0'
     verify(good)
+    verify(good[:4] + [notice, opened] + good[4:] + replay + good)
     verify(good[5:] + replay + good[:7])
     verify(['== XNULOADER run 1 ==', 'ArcturusEngine[ArcReflect 42]: msaa: maximum 4 samples per pixel'] + good)
     rejected = [good[:i] + good[i + 1:] for i in range(len(good))]
@@ -64,6 +75,7 @@ def self_test():
                      good[:-2] + good[:-3:-1], good + replay + ['ArcReflect[42] FAIL bad reflection'],
                      good + ['== XNULOADER run 2 =='], good + ['ArcReflect[42]'],
                      good[:-1] + ['ArcReflect[43] PASS done']))
+    rejected.extend((good + [notice + ' ArcReflect[42] FAIL'], good + [opened + ' ArcReflect[42] FAIL']))
     for old, new in [('node=1', 'node=0'), ('tint=16', 'tint=8'), ('pixels=256', 'pixels=255'),
                      ('ffff00ff', 'ffffffff'), ('ffff00ff', 'ff000000'), ('words=16', 'words=15'),
                      ('threadgroup=0', 'threadgroup=1'), ('last=9', 'last=10')]:
@@ -74,7 +86,7 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError('accepted invalid evidence')
-    print(f'ArcReflect verifier PASS (3 valid, {len(rejected)} invalid)')
+    print(f'ArcReflect verifier PASS (4 valid, {len(rejected)} invalid)')
 
 
 if __name__ == '__main__':
