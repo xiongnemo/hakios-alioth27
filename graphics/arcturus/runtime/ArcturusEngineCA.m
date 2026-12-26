@@ -4656,8 +4656,16 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 	if (![d isRasterizationEnabled]) {
 		return @"rasterizationEnabled is NO; a pipeline that rasterizes nothing has nothing to draw here (no stream-out)";
 	}
-	if ([d inputPrimitiveTopology] != MTLPrimitiveTopologyClassUnspecified && [d inputPrimitiveTopology] != MTLPrimitiveTopologyClassTriangle) {
-		return [NSString stringWithFormat:@"input primitive topology class %lu; triangles (3, or unspecified 0) are what step one draws",
+	/* The draw selects the actual list or strip. The linker already routes
+	 * point size and replaces point coordinates for the rasterizer. */
+	switch ([d inputPrimitiveTopology]) {
+	case MTLPrimitiveTopologyClassUnspecified:
+	case MTLPrimitiveTopologyClassPoint:
+	case MTLPrimitiveTopologyClassLine:
+	case MTLPrimitiveTopologyClassTriangle:
+		break;
+	default:
+		return [NSString stringWithFormat:@"unknown input primitive topology class %lu",
 						  (unsigned long)[d inputPrimitiveTopology]];
 	}
 	if ([d maxVertexAmplificationCount] > 1) {
