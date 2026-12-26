@@ -1096,6 +1096,22 @@ int main(int argc, char** argv) {
                 Readback r = readBack(*big, n, c, cv);
                 bool ok = cb->status() == CommandBuffer::kCompleted && r.right == n;
                 report(ok, "fill_id_air over " + std::to_string(groups) + " groups (" + std::to_string(n) + " words): " + describe(r, n, 0) + status(*cb, gpu));
+                if (!ok && cb->status() == CommandBuffer::kCompleted) {
+                    // (hakios 16.5, 12-26: 64 groups, the first dispatch after long_chain_air's, came out all canary with
+                    // the dispatch completed.) Where the words went, and whether it was that dispatch alone: the previous
+                    // dispatch's buffer holding fill_id's words says this one wrote through that one's descriptor; the
+                    // same dispatch again, at once, landing says it was the first after the long program. A retry that
+                    // lands lets the larger sizes run.
+                    const Readback prev = readBack(*out, words, c, canary);
+                    for (uint32_t i = 0; i < n; i++) w[i] = cv;
+                    auto again = run(kernels::fill_id_air, groups, local, {Binding{big.get(), 0}, Binding{cbuf.get(), 0}}, nullptr);
+                    const Readback r2 = readBack(*big, n, c, cv);
+                    const bool ok2 = again->status() == CommandBuffer::kCompleted && r2.right == n;
+                    std::printf("probe: (fill_id_air over %u groups: the last dispatch's buffer holds %u of %u words of fill_id's; the same "
+                                "dispatch again: %s)\n",
+                                groups, prev.right, words, (describe(r2, n, 0) + status(*again, gpu)).c_str());
+                    ok = ok2;
+                }
                 if (!ok) break;
             }
         }
@@ -3718,7 +3734,12 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                // the refusal: a depth test with no depth attachment
+                // a depth test on a pass with no depth attachment: not run, as in Metal (and Vulkan) -- nothing to test
+                // against, every fragment passes, nothing is written (render.cpp: VectorKit sets depth states on passes it
+                // gives no depth buffer, and none of its map was drawn while the driver refused them). The probe still
+                // wanted the refusal and said ACCEPTED as a FAIL (hakios 16.5, 12-26). NEAR (T1 in red, Less + write)
+                // over the canary: T1 red, the rest canary, as with no depth state at all
+                fillBo(*t, dCanary);
                 RenderPass rp;
                 rp.color0 = t.get();
                 Draw d = drawOf(0, 3);
@@ -3726,9 +3747,30 @@ int main(int argc, char** argv) {
                 Bindings vsb;
                 vsb.buffers = {Binding{nearBuf.get(), 0}};
                 auto cb = queue->commandBuffer();
-                bool accepted = cb->draw(depthProg, rp, d, vsb, Bindings{});
-                report(!accepted && cb->error().find("with no depth attachment") != std::string::npos,
-                       "control, a depth test with no depth attachment: " + (accepted ? std::string("ACCEPTED") : "refused: " + cb->error()));
+                const bool accepted = cb->draw(depthProg, rp, d, vsb, Bindings{});
+                if (accepted) {
+                    cb->commit();
+                    cb->waitUntilCompleted();
+                }
+                const std::vector<uint8_t> nbo = textureBo(*t);
+                uint32_t nright = 0;
+                std::string nfirst;
+                for (uint32_t j = 0; j < H; j++) {
+                    for (uint32_t i = 0; i < W; i++) {
+                        uint32_t px;
+                        memcpy(&px, nbo.data() + j * t->bytesPerRow() + uint64_t(i) * 4, 4);
+                        const uint32_t want = j > i ? redWord : dCanary;
+                        if (px == want) {
+                            nright++;
+                        } else if (nfirst.empty()) {
+                            nfirst = "; the first off is (" + std::to_string(i) + "," + std::to_string(j) + "): " + hex8(px) + ", wanted " + hex8(want);
+                        }
+                    }
+                }
+                report(accepted && completed(*cb) && nright == W * H,
+                       "control, a depth test with no depth attachment: " +
+                           (accepted ? "drawn with the test off, " + std::to_string(nright) + " of 4096 as wanted (T1 red, the rest canary)" + nfirst + status(*cb, gpu)
+                                     : "refused: " + cb->error()));
             }
         }
         // 9n. indexed and instanced draws. (a) tri_attr's four corners as a TRISTRIP of 16-bit indices 0, 1, 2, 0xffff, 1,
@@ -5064,7 +5106,8 @@ int main(int argc, char** argv) {
                     snprintf(text, sizeof text, "memory bandwidth: a 16 MiB copy %.0f us (%.2f GB/s moved)", copyUs, ok ? 33.554432e6 / (copyUs * 1e3) : 0.0);
                     report(ok, text);
                 }
-                // (3g) GMEM against sysmem. A screen-sized BGRA8 target (1125 x 2436: 2 x 12 tiles) holding every pixel's own
+                // (3g) GMEM against sysmem. A screen-sized BGRA8 target (1125 x 2436: 2 x 12 tiles on the A635, 12 on the
+                // A650: fullTiles below) holding every pixel's own
                 // coordinates gets five blended triangles at viewports that cross the tiles' edges, once in sysmem and once
                 // in GMEM; the two must agree byte for byte. The twin: GMEM without its loads (gmemLoad off) must differ --
                 // what the triangles do not cover is then GMEM's leftovers -- or agreeing would say nothing about GMEM
@@ -5098,6 +5141,18 @@ int main(int argc, char** argv) {
                             memcpy(gt->contents(), rowsG.data(), rowsG.size());
                         };
                         const Viewport vps[] = {{0, 0, 1125, 2436, 0, 1}, {37, 513, 1000, 1500, 0, 1}, {500, 1000, 625, 1436, 0, 1}, {0, 200, 600, 300, 0, 1}, {560, 0, 40, 2436, 0, 1}};
+                        // the whole screen's tiles as this chip's GMEM plans them (gmemPlan, then gmemTiles over the window):
+                        // 24 on the A635's 512 KiB, 12 on the A650's 1.125 MiB. (The lines below wanted 24 and FAILED on the
+                        // A650 with every pixel agreeing, hakios 16.5, 12-26.)
+                        unsigned fullTiles = 0;
+                        {
+                            RenderPass prp;
+                            prp.color0 = gt.get();
+                            render::GmemPlan gp;
+                            std::string pw;
+                            const uint32_t whole[4] = {0, 0, 1124, 2435};
+                            if (render::gmemPlan(prp, &gp, &pw) && render::gmemTiles(&gp, whole)) fullTiles = gp.tiles();
+                        }
                         uint8_t gbStage = 0;
                         bool gbTrace = false, gbCover = false;
                         auto run = [&](bool gm, bool load, unsigned* tiles, bool binned = false) -> std::vector<uint8_t> {
@@ -5199,7 +5254,7 @@ int main(int argc, char** argv) {
                                    "GMEM binned by the hardware: " + std::to_string(poff) + " pixels differ from sysmem; the VSC wrote " +
                                        std::to_string(sizes[0]) + " and " + std::to_string(sizes[1]) + " bytes of draw stream for pipes 0 and 1");
                         }
-                        report(have && st == 0 && gtl == 24 && off == 0 && twinOff > 100000,
+                        report(have && st == 0 && fullTiles != 0 && gtl == fullTiles && off == 0 && twinOff > 100000,
                                "GMEM: 5 blended triangles over a 1125x2436 BGRA8 pattern in " + std::to_string(gtl) + " tiles: " + std::to_string(off) +
                                    " pixels differ from sysmem; twin without the loads: " + std::to_string(twinOff) + " differ (must be many)");
                         // framebuffer fetch across the tiles: tri_fb (the target's (g, b, r, 1) at each pixel) three times
@@ -5240,11 +5295,11 @@ int main(int argc, char** argv) {
                                                            cgm = runFb(true, &cg, {vps[3], Viewport{500, 1000, 625, 300, 0, 1}});
                                 const bool chave = !csys.empty() && !cgm.empty();
                                 const uint64_t coff = chave ? pixelsDiffer(csys, cgm) : ~0ull, cchanged = chave ? pixelsDiffer(start, cgm) : 0;
-                                report(chave && cs == 0 && cg > 0 && cg < 24 && coff == 0 && cchanged > 300000,
+                                report(chave && cs == 0 && cg > 0 && cg < fullTiles && coff == 0 && cchanged > 300000,
                                        "GMEM: framebuffer fetch over part of the screen in " + std::to_string(cg) + " tiles: " + std::to_string(coff) +
                                            " pixels differ from sysmem; " + std::to_string(cchanged) + " changed");
                             }
-                            report(fhave && fs == 0 && fg == 24 && foff == 0 && changed > 1400000 && changed <= 1500000,
+                            report(fhave && fs == 0 && fullTiles != 0 && fg == fullTiles && foff == 0 && changed > 1400000 && changed <= 1500000,
                                    "GMEM: framebuffer fetch 4 times over a 1125x2436 BGRA8 pattern in " + std::to_string(fg) + " tiles: " + std::to_string(foff) +
                                        " pixels differ from sysmem; " + std::to_string(changed) + " changed from the pattern");
                         }
@@ -6923,6 +6978,7 @@ int main(int argc, char** argv) {
         };
         compute::Options minimal;
         minimal.prelude = minimal.invalidateCmd = minimal.hlsqCopies = minimal.pvtmemZero = minimal.invalidate = minimal.marker = minimal.tail = false;
+        minimal.invalidateFirst = false;
         std::vector<Variant> variants = {{"the whole stream", compute::Options{}}};
         auto without = [&](const char* name, void (*off)(compute::Options&)) {
             compute::Options o;
