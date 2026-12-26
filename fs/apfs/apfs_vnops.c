@@ -23,11 +23,33 @@
 #include <sys/xattr.h>
 #include <os/atomic_private.h>
 #include <vfs/vfs_support.h>
+#include <dev/board/log.h>          /* hakios_say: the loader's log too */
 
 /* How much is read out of a file at a time when copying into a uio. */
 
 extern integer_t thread_kern_get_pri(thread_t thr);    /* the thread's base priority */
 extern void thread_runnable_and_run_self(uint64_t *runnable, uint64_t *run);
+
+/*
+ * A page-in's or a read's pages not mapped into the kernel, said the 1st, 2nd, 4th... time. ubc_upl_map maps them in
+ * kernel_map's shared data range (vm_map_kernel_flags_update_range_id), 508 MB on the alioth board, and with that full
+ * a page-in fails: the page fault that asked for it becomes SIGBUS. On 12-26's iOS 27 boot C2F some 25 programs,
+ * SpringBoard and backboardd among them, died so close together, each on a page of the dyld shared cache (translation
+ * faults, signal 10, esr 82000007 or 92000007), ramfs's slabs and the GPU's buffers having filled that range.
+ */
+static _Atomic uint64_t apfs_upl_map_failures;
+
+static void
+apfs_upl_map_failed(bool pagein, kern_return_t kr, uint64_t bytes)
+{
+	uint64_t n = os_atomic_inc(&apfs_upl_map_failures, relaxed);
+
+	if ((n & (n - 1)) == 0) {
+		hakios_say("apfs: no kernel mapping for a %s's pages (ubc_upl_map %d, %llu KB; %llu times): %s\n",
+		    pagein ? "page-in" : "read", kr, (unsigned long long)(bytes >> 10), n,
+		    pagein ? "the page fault becomes SIGBUS" : "the read gets EIO");
+	}
+}
 
 /* The statistics of the calling process (with the lock held) */
 static struct apfs_lock_proc *
@@ -563,7 +585,10 @@ apfs_read_cached(struct apfs_mount *am, vnode_t vp, struct uio *uio, struct apfs
 			error = EIO;
 			break;
 		}
-		if (ubc_upl_map(upl, &address) != KERN_SUCCESS || address == 0) {
+		kern_return_t kr = ubc_upl_map(upl, &address);
+
+		if (kr != KERN_SUCCESS || address == 0) {
+			apfs_upl_map_failed(false, kr, (uint64_t)upl_size);
 			ubc_upl_abort_range(upl, 0, (upl_size_t)upl_size, UPL_ABORT_FREE_ON_EMPTY);
 			error = EIO;
 			break;
@@ -748,7 +773,10 @@ apfs_vnop_pagein(struct vnop_pagein_args *ap)
 	} else {
 		ino = APFS_VP(vp)->an_ino;
 		size = APFS_VP(vp)->an_size;
-		if (ubc_upl_map(upl, &address) != KERN_SUCCESS) {
+		kern_return_t kr = ubc_upl_map(upl, &address);
+
+		if (kr != KERN_SUCCESS) {
+			apfs_upl_map_failed(true, kr, (uint64_t)ap->a_size);
 			error = ENOMEM;
 		}
 	}
