@@ -361,6 +361,7 @@ static struct block gcc = { "gcc", 0, 0x80000 };                        /* soc: 
 #define GCC_PLL_VOTE            0x52000         /* bit 15: gcc_gpu_gpll0_clk_src (600 MHz), bit 16: ..._div_clk_src (300 MHz) */
 #define GCC_PLL_VOTE_GPU_DIV    (1u << 16)
 #define GCC_GPU_CFG_AHB_CBCR    0x71004
+#define GCC_GPU_MISC            0x71028         /* the A650's: step 5 */
 #define GCC_GPU_MEMNOC_GFX_CBCR 0x7100c
 #define GCC_GPU_SNOC_DVM_GFX_CBCR 0x71018
 #define GCC_DDRSS_GPU_AXI_CBCR  0x71154
@@ -459,6 +460,22 @@ step_fuses(void)
 {
 	uint32_t bin, gaming;
 
+	if (GPU_IS_A650) {
+		/*
+		 * The A650's speed bin is three bits of one byte, and it has no gaming bin: SM8250's device tree has the cell
+		 * gpu_speed_bin@419b, bits <5 3> (the board's speed-fuse 0x19b in the corrected copy). The two bytes read below
+		 * for the A660 family would put bits of the next fuse into it. As the 16.5 port reads it on the Redmi K40
+		 * (https://github.com/xiongnemo/hakios-alioth, hakios.adreno.c, step_fuses: >> 5 & 7).
+		 */
+		announce("read the A650's speed bin in the error-corrected copy (0x784000): three bits of one byte");
+		bin = get8(&qfprom, "speed bin", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN) >> 5 & 7;
+		speed_bin = bin;
+		printf("adreno: %u: speed bin %u: %s (no gaming bin on the A650)\n", step, bin, gpu_profile->model);
+		announce("read the same fuse where the phone's device tree has it (0x780000)");
+		bin = get8(&qfprom, "raw speed bin", QFPROM_GPU_SPEED_BIN);
+		printf("adreno: %u: raw speed bin %u\n", step, bin >> 5 & 7);
+		return true;
+	}
 	announce("read the GPU's fuses in the error-corrected copy (0x784000), which Linux reads");
 	bin = get8(&qfprom, "speed bin, low", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN);
 	bin |= get8(&qfprom, "speed bin, high", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN + 1) << 8;
@@ -503,7 +520,7 @@ static struct block gpucc = { "gpucc", 0, 0x9000 };                     /* soc: 
 #define GPUCC_HUB_RCGR          0x117c          /* gpu_cc_hub_clk_src */
 #define GPUCC_HUB_CX_INT_CBCR   0x1204          /* gpu_cc_hub_cx_int_clk */
 #define GPUCC_CX_HW_CTRL        0x1540          /* dt: gpu_cx_hw_ctrl: bit 31 is where the vendor's driver sees CX come on */
-#define GPUCC_GX_DOMAIN_MISC    0x158c          /* dt: gpu_gx_domain_addr */
+#define GPUCC_GX_DOMAIN_MISC    (GPU_IS_A650 ? 0x1508 : 0x158c) /* dt: gpu_gx_domain_addr (SM8250: syscon@3d91508) */
 #define GPUCC_SMMU_VOTE_CBCR    0x5000          /* gpu_cc_hlos1_vote_gpu_smmu_clk: our vote for the SMMU's clock */
 
 #define GDSC_SW_COLLAPSE        (1u << 0)       /* a power switch's control register (gdsc.c): off, by software */
@@ -527,8 +544,15 @@ step_gpucc(void)
 	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
 	get(&gpucc, "gx_sw_reset", GPUCC_GX_SW_RESET);
 	get(&gpucc, "gx_domain_misc", GPUCC_GX_DOMAIN_MISC);
-	get(&gpucc, "pll0 mode", GPUCC_PLL0_MODE);
-	get(&gpucc, "pll0 multiplier", GPUCC_PLL0_MODE + 4);
+	/*
+	 * (not on the A650: SM8250's GPU clock controller has no PLL 0 of the 3D core's for software -- Linux's
+	 * gpucc-sm8250.c knows gpu_cc_pll1 alone -- and the 16.5 port leaves 0x0..0x4 unread on the Redmi K40,
+	 * hakios.adreno.c step_gpucc and its post-mortem)
+	 */
+	if (!GPU_IS_A650) {
+		get(&gpucc, "pll0 mode", GPUCC_PLL0_MODE);
+		get(&gpucc, "pll0 multiplier", GPUCC_PLL0_MODE + 4);
+	}
 	get(&gpucc, "pll1 mode", GPUCC_PLL1_MODE);
 	get(&gpucc, "pll1 multiplier", GPUCC_PLL1_MODE + 4);
 	get(&gpucc, "gmu_clk_src command", GPUCC_GMU_RCGR);
@@ -705,6 +729,14 @@ step_clocks(void)
 	gcc_ours.memnoc = gcc_ours.memnoc || !(rd(gcc.base + GCC_GPU_MEMNOC_GFX_CBCR) & CBCR_ENABLE);
 	gcc_ours.snoc = gcc_ours.snoc || !(rd(gcc.base + GCC_GPU_SNOC_DVM_GFX_CBCR) & CBCR_ENABLE);
 	gcc_ours.ddrss = gcc_ours.ddrss || !(rd(gcc.base + GCC_DDRSS_GPU_AXI_CBCR) & CBCR_ENABLE);
+	if (GPU_IS_A650) {
+		/*
+		 * (the A650: the two low bits of GCC_GPU_MISC, which Linux's gcc-sm8250.c sets when it starts -- "disable
+		 * the GPLL0 active input to NPU and GPU via MISC registers" -- and leaves set; the 16.5 port sets them here on
+		 * the Redmi K40, hakios.adreno.c step_clocks)
+		 */
+		set(&gcc, "gpu_misc", GCC_GPU_MISC, 3);
+	}
 	set(&gcc, "pll votes", GCC_PLL_VOTE, GCC_PLL_VOTE_GPU_DIV);
 	if (!clock_on(&gcc, "gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR, false) ||
 	    !clock_on(&gcc, "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_GFX_CBCR, true) ||
@@ -719,6 +751,15 @@ step_clocks(void)
 	}
 
 	announce("in the GPU's clock controller: the clocks of the GMU and of the SMMU on");
+	/*
+	 * (the A650: the GMU clock's wake and sleep delays, bits 4..11 of its control register, all set before it is
+	 * turned on, as Linux's gpucc-sm8250.c does when it starts -- "configure gpu_cc_cx_gmu_clk with recommended
+	 * wakeup/sleep settings"; the 16.5 port does the same on the Redmi K40, hakios.adreno.c step_clocks)
+	 */
+	if (GPU_IS_A650 && (set(&gpucc, "cx_gmu wake/sleep delays", GPUCC_CX_GMU_CBCR, 0xff0) & 0xff0) != 0xff0) {
+		printf("adreno: %u: the GMU's clock does not take its wake and sleep delays\n", step);
+		return false;
+	}
 	if ((GPUCC_HAS_HUB && !clock_on(&gpucc, "cb", GPUCC_CB_CBCR, false)) ||
 	    !clock_on(&gpucc, "cxo", GPUCC_CXO_CBCR, true) ||
 	    !clock_on(&gpucc, "ahb", GPUCC_AHB_CBCR, false) ||
@@ -857,6 +898,31 @@ measure_quietly(uint32_t select)
 }
 
 /*
+ * On the A650 the register bus clock's control register does tell: gpu_cc_ahb reads on and not off once step 5 has
+ * turned it on. The 16.5 port goes by it on the Redmi K40 (https://github.com/xiongnemo/hakios-alioth,
+ * hakios.adreno.c cx_ready: "Kona's AHB status"), where it has never needed the counter; the A660 family's phone is
+ * the one where it reads 0 whatever the clock does. So on the A650 it is enough by itself, and the counter, should it
+ * not finish or not be believable, does not stop the steps.
+ */
+static bool
+ahb_by_register(void)
+{
+	uint32_t ahb;
+
+	if (!GPU_IS_A650) {
+		return false;
+	}
+	ahb = rd(gpucc.base + GPUCC_AHB_CBCR);
+	if ((ahb & (CBCR_ENABLE | CBCR_OFF)) != CBCR_ENABLE) {
+		return false;
+	}
+	if (!quiet) {
+		printf("adreno: %u: the A650's register bus clock says it runs (gpu_cc_ahb %#x)\n", step, ahb);
+	}
+	return true;
+}
+
+/*
  * Measure the clocks step 5 has turned on. The crystal's comes first and aloud: its rate is known,
  * so it shows whether the counter can be believed; one that is off (the 3D core's) comes last.
  */
@@ -885,12 +951,12 @@ measure_clocks(void)
 	hz = measure(GPUCC_DEBUG_CXO);
 	if (hz == MEASURE_FAILED) {
 		printf("adreno: %u: the counter did not finish: it cannot be used as it is set up here\n", step);
-		return false;
+		return ahb_by_register();
 	}
 	printf("adreno: %u: measured: cxo runs at %u Hz (the crystal: 19200000)\n", step, hz);
 	if (hz < 18600000 || hz > 19800000) {
 		printf("adreno: %u: the counter does not show the crystal's rate: nothing it says can be used\n", step);
-		return false;
+		return ahb_by_register();
 	}
 	for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
 		if (clocks[i].hub && !GPUCC_HAS_HUB) {
@@ -910,6 +976,9 @@ measure_clocks(void)
 		printf("adreno: %u: THE REGISTER BUS OF THE GPU BLOCK HAS ITS CLOCK, whatever its control register says\n", step);
 		return true;
 	}
+	if (ahb_by_register()) {
+		return true;
+	}
 	/* for study: what else is there in the clock controller that could be its switch */
 	printf("adreno: %u: the register bus of the GPU block has no clock; what is not 0 in gpucc 0x1000..0x15fc:\n", step);
 	for (uint32_t offset = 0x1000; offset < 0x1600; offset += 16) {
@@ -926,7 +995,8 @@ measure_clocks(void)
 
 /*
  * What every later step stands on: CX powered, the GMU's clock running by its control register,
- * and the register bus's clock running by measurement (see above).
+ * and the register bus's clock running by measurement (see above) -- on the A650 by its control
+ * register, and by measurement where that does not say so.
  */
 static bool
 cx_ready(void)
@@ -941,6 +1011,9 @@ cx_ready(void)
 		printf("adreno: %u: needs CX on (it is %s) and the GMU's clock running (cx_gmu %#x): steps 4 and 5\n", step,
 		    cx_is_on() ? "on" : "off", gmu_clock);
 		return false;
+	}
+	if (ahb_by_register()) {
+		return true;
 	}
 	ahb_hz = measure_quietly(GPUCC_DEBUG_AHB);
 	if (ahb_hz == MEASURE_FAILED) {
@@ -2242,8 +2315,10 @@ gmu_post_mortem(void)
 	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
 	get(&gpucc, "gx_sw_reset", GPUCC_GX_SW_RESET);
 	get(&gpucc, "gx_domain_misc", GPUCC_GX_DOMAIN_MISC);
-	get(&gpucc, "pll0 mode", GPUCC_PLL0_MODE);
-	get(&gpucc, "pll0 multiplier", GPUCC_PLL0_MODE + 4);
+	if (!GPU_IS_A650) {                     /* (step 3: not on the A650) */
+		get(&gpucc, "pll0 mode", GPUCC_PLL0_MODE);
+		get(&gpucc, "pll0 multiplier", GPUCC_PLL0_MODE + 4);
+	}
 	get(&gpucc, "pll1 mode", GPUCC_PLL1_MODE);
 	get(&gpucc, "pll1 multiplier", GPUCC_PLL1_MODE + 4);
 	get(&gmu, "rpmh_power_state", GMU_RPMH_POWER_STATE);
@@ -3203,12 +3278,16 @@ gpucc_running(uint32_t cbcr)
 	return (rd(gpucc.base + cbcr) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
 }
 
-/* The register bus's clock, whose control register says nothing on this phone: measured, as cx_ready() does */
+/* The register bus's clock, whose control register says nothing on this phone: measured, as cx_ready() does (the A650: its register first) */
 static bool
 ahb_running(void)
 {
-	uint32_t hz = measure_quietly(GPUCC_DEBUG_AHB);
+	uint32_t hz;
 
+	if (ahb_by_register()) {
+		return true;
+	}
+	hz = measure_quietly(GPUCC_DEBUG_AHB);
 	return hz != MEASURE_FAILED && hz >= 1000000;
 }
 
