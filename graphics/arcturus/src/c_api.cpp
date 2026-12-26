@@ -1649,7 +1649,12 @@ int arcturus_engine_program_set_vertex_attribute(arcturus_engine_program* p, uns
         failed("vertex attribute " + std::to_string(index) + ": MTLVertexDescriptor's attributes are 0 to 30");
         return -1;
     }
-    p->program->program.vertexDescriptor.attributes[index] = VertexAttribute{VertexFormat(format), offset, bufferIndex};
+    VertexDescriptor& vd = p->program->program.vertexDescriptor;
+    if (!vd.canFetch(index, VertexFormat(format))) {
+        failed("vertex attribute " + std::to_string(index) + ": a 32-bit integer format cannot feed a floating-point input");
+        return -1;
+    }
+    vd.attributes[index] = VertexAttribute{VertexFormat(format), offset, bufferIndex};
     return 0;
 }
 

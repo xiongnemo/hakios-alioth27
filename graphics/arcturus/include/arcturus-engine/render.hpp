@@ -218,6 +218,13 @@ struct VertexLayout {
 struct VertexDescriptor {
     VertexAttribute attributes[kMaxVertexAttributes];
     VertexLayout layouts[kMaxVertexBuffers];
+    // The shader's input type comes from AIR, independently of the descriptor's format in memory.
+    uint32_t floatInputs = 0;
+    bool floatInput(uint32_t loc) const { return loc < kMaxVertexAttributes && (floatInputs & (1u << loc)) != 0; }
+    bool canFetch(uint32_t loc, VertexFormat format) const {
+        // Only 8- and 16-bit integer components widen to float. Int..UInt4 are the 32-bit integer formats.
+        return !floatInput(loc) || format < VertexFormat::kInt || format > VertexFormat::kUInt4;
+    }
 };
 
 // MTLRenderPipelineColorAttachmentDescriptor's blend state for attachment 0, Metal's numbers: MTLBlendOperation (Add 0,

@@ -454,10 +454,7 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         // one the last vertex, which an indexed draw names only in its index buffer -- there the check is the GPU's own
         // (VFD_FETCH_SIZE bounds the fetch: an index past it reads zeros, robust-buffer style, not what follows)
         // (an indirect draw's counts are the GPU's to read: every attribute is bounded by the fetch size alone, as above)
-        if ((!perInstance && draw.indexBuffer != nullptr) || draw.indirect != nullptr) {
-            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
-            f->stepRate[loc] = perInstance ? l.stepRate : 0;
-        } else {
+        if (draw.indirect == nullptr && (perInstance || draw.indexBuffer == nullptr)) {
             const uint64_t last = perInstance ? uint64_t(draw.baseInstance) + uint64_t(draw.instanceCount == 0 ? 0 : draw.instanceCount - 1) / l.stepRate
                                               : uint64_t(draw.vertexStart) + (draw.vertexCount == 0 ? 0 : draw.vertexCount - 1);
             const uint64_t need = last * l.stride + a.offset + fi->bytes;
@@ -465,11 +462,17 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
                 return refuse(why, name + ": [[attribute(" + n(loc) + ")]] of " + (perInstance ? "instance step " : "vertex ") + n(uint32_t(last)) + " ends at byte " +
                                        n(need) + " of buffer " + n(a.bufferIndex) + "; " + n(bytes) + " are bound");
             }
-            // per instance: INSTANCED and the divisor in VFD_DECODE_STEP_RATE (tu6_emit_vertex_input, tu_pipeline.cc:2345-2354);
-            // per vertex: turnip's divisor 0, unread when not INSTANCED (fd6 writes 1, fd6_context.cc:97-98)
-            f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, fi->isFloat);
-            f->stepRate[loc] = perInstance ? l.stepRate : 0;
         }
+        if (!vd.canFetch(loc, a.format)) {
+            return refuse(why, name + ": [[attribute(" + n(loc) + ")]] cannot read a 32-bit integer format as a float");
+        }
+        // Mesa's USCALED/SSCALED and UINT/SINT share FMT6 codes (fd6_format_table.c:97-100,151-154).
+        // FLOAT selects numeric conversion for floating shader inputs, preserving signedness and the
+        // unnormalized magnitude. Normalized and floating formats already have the bit set.
+        const bool asFloat = fi->isFloat || vd.floatInput(loc);
+        f->decode[loc] = vfdDecodeInstr(a.bufferIndex, a.offset, perInstance, fi->fmt6, fi->swap, asFloat);
+        // Per-instance divisor in VFD_DECODE_STEP_RATE, per-vertex divisor zero (tu_pipeline.cc:2345-2356).
+        f->stepRate[loc] = perInstance ? l.stepRate : 0;
         f->dest[loc] = vfdDestCntlInstr(in.compmask, in.regid);
         f->count = std::max(f->count, loc + 1);
         f->usedMask |= 1u << a.bufferIndex;
