@@ -7,12 +7,14 @@ import re
 
 STAGES = ('library', 'compute-desc', 'compute-fn', 'render', 'reject')
 DEVICE = 'PASS device Adreno 650 Arcturus'
+SNAPSHOTS = ('PASS snapshot compute-desc words=16 add=7', 'PASS snapshot render pixels=1024 bgra=ffff0000')
 DONE = 'PASS done calls=1,1,1,1,1'
-EXPECTED = [DEVICE] + [f'{kind} {stage}' for stage in STAGES for kind in ('BEGIN', 'return', 'callback')] + [DONE]
+EXPECTED = [DEVICE] + [f'{kind} {stage}' for stage in STAGES for kind in ('BEGIN', 'return', 'callback')]
+EXPECTED.extend((*SNAPSHOTS, DONE))
 
 
 def marker(msg):
-    if msg == DEVICE or msg == DONE or msg.startswith('BEGIN '):
+    if msg in (DEVICE, DONE, *SNAPSHOTS) or msg.startswith('BEGIN '):
         return msg
     ret = re.fullmatch(r'PASS return (\S+) ms=(\d+\.\d+)', msg)
     if ret and float(ret[2]) <= 2000:
@@ -58,11 +60,19 @@ def self_test():
         result = 'result=0 error=1 code=1' if stage == 'reject' else 'result=1 error=0 code=0'
         good.extend((f'ArcAsync[42] BEGIN {stage}', f'ArcAsync[42] PASS return {stage} ms=0.20',
                      f'ArcAsync[42] PASS callback {stage} count=1 main=0 {result} elapsed_ms=70000.00'))
-    good.append('ArcAsync[42] ' + DONE)
+    good.extend('ArcAsync[42] ' + msg for msg in (*SNAPSHOTS, DONE))
     verify(good)
     verify(good[6:] + ['--- kept lines replay ---'] + good[:8])
     for bad in (good[:-1], good[1:], good[:5] + good[6:], good + good[-1:],
                 good + ['ArcAsync[42] FAIL timeout 100s'],
+                good[:-3] + good[-1:], good[:-3] + [good[-2], good[-3], good[-1]],
+                good[:-3] + good[-2:], good[:-2] + good[-1:],
+                [s.replace('add=7', 'add=91') for s in good],
+                [s.replace('words=16', 'words=15') for s in good],
+                [s.replace('bgra=ffff0000', 'bgra=ff00ff00') for s in good],
+                [s.replace('bgra=ffff0000', 'bgra=ff0000ff') for s in good],
+                [s.replace('pixels=1024', 'pixels=1023') for s in good],
+                good + ['ArcAsync[42] FAIL mutate render'],
                 good + ['--- kept lines replay ---', 'ArcAsync[42] FAIL duplicate'],
                 [s.replace('main=0', 'main=1') for s in good],
                 [s.replace('count=1', 'count=2') for s in good],
