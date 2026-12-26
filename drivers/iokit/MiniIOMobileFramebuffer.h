@@ -116,6 +116,21 @@ fb_alioth_pool_ok(const char *args, uint64_t base, uint64_t length)
 	return seen == 7 && fb_alioth_dma(FB_ALIOTH_POOL_BASE, length);
 }
 
+/* Only expose the tail to the compositor in a direct scanout run. The first
+ * copy uses the same bytes in both modes. Nothing overlaps the XNU window. */
+static inline uint64_t
+fb_alioth_pool_limit(bool direct, uint64_t copy)
+{
+	if (copy != FB_ALIOTH_COPY_SIZE) {
+		return 0;
+	}
+	const uint64_t tail = FB_ALIOTH_POOL_BASE + copy;
+	if (!direct) {
+		return tail;
+	}
+	return FB_ALIOTH_POOL_END - tail == 4 * FB_ALIOTH_SLOT_SIZE ? FB_ALIOTH_POOL_END : 0;
+}
+
 /* The compositor's single layer observed on this port. Other sizes, formats and layouts use the copy. */
 static inline bool
 fb_alioth_frame(uint64_t address, uint32_t width, uint32_t height, uint32_t stride, uint32_t format,

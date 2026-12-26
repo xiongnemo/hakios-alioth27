@@ -124,6 +124,15 @@ test_loader_pool(void)
 	assert(!fb_alioth_pool_ok(PREFIX CLIENTS, 0xe8000000, FB_ALIOTH_COPY_SIZE));
 	assert(!fb_alioth_pool_ok(PREFIX CLIENTS, 0xf0000000, FB_ALIOTH_COPY_SIZE + 1));
 	assert(FB_ALIOTH_POOL_BASE + FB_ALIOTH_COPY_SIZE + 4 * FB_ALIOTH_SLOT_SIZE == FB_ALIOTH_POOL_END);
+	assert(!fb_alioth_pool_limit(true, 0) && !fb_alioth_pool_limit(false, ~0ULL));
+	assert(fb_alioth_pool_limit(false, 10u << 20) == 0xee800000);
+	assert(fb_alioth_pool_limit(true, 10u << 20) == 0xf0000000);
+	for (unsigned slot = 0; slot < 4; slot++) {
+		uint64_t at = 0xee800000ULL + slot * FB_ALIOTH_SLOT_SIZE;
+		assert(at >= FB_ALIOTH_POOL_BASE + FB_ALIOTH_COPY_SIZE && (at & 16383) == 0);
+		assert(at + FB_ALIOTH_SLOT_SIZE <= fb_alioth_pool_limit(true, FB_ALIOTH_COPY_SIZE));
+		assert(fb_alioth_frame(at + 16384, 828, 1792, 3328, 0x42475241, 0, FB_ALIOTH_SLOT_SIZE - 16384));
+	}
 #undef ALLOWED
 #undef CLIENTS
 #undef PREFIX

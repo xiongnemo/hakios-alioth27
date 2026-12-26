@@ -1087,13 +1087,16 @@ extern boolean_t pmap_valid_page(ppnum_t pn);
  * Reserve only the exact range in use. The WCOMB pmap patch selects Normal NC
  * for this interval so ordinary pixel stores and zero-fill are valid here. */
 static uint8_t *
-aliothPool(size_t length)
+aliothPool(size_t length, bool direct)
 {
 	if (!fb_alioth_pool_ok(PE_boot_args(), gPhysBase, length) || hakios_normal_nc_lo || hakios_normal_nc_hi) {
 		IOLog("MiniIOMobileFramebuffer: alioth: no exclusive low DMA pool, XNU at %#lx\n", gPhysBase);
 		return NULL;
 	}
-	const uint64_t end = FB_ALIOTH_POOL_BASE + length;
+	const uint64_t end = fb_alioth_pool_limit(direct, length);
+	if (!end) {
+		return NULL;
+	}
 	for (uint64_t pa = FB_ALIOTH_POOL_BASE; pa < end; pa += PAGE_SIZE) {
 		if (pmap_valid_page((ppnum_t)(pa >> PAGE_SHIFT))) {
 			IOLog("MiniIOMobileFramebuffer: alioth: pool overlaps managed RAM\n");
@@ -1102,7 +1105,7 @@ aliothPool(size_t length)
 	}
 	hakios_normal_nc_lo = FB_ALIOTH_POOL_BASE;
 	hakios_normal_nc_hi = end;
-	uint8_t *base = (uint8_t *)mapPhysical(FB_ALIOTH_POOL_BASE, length, kIOMapWriteCombineCache);
+	uint8_t *base = (uint8_t *)mapPhysical(FB_ALIOTH_POOL_BASE, end - FB_ALIOTH_POOL_BASE, kIOMapWriteCombineCache);
 	if (base == NULL) {
 		hakios_normal_nc_lo = hakios_normal_nc_hi = 0;
 		return NULL;
@@ -1194,8 +1197,10 @@ IOMobileFramebuffer::flipStart(void)
 	 * behind the panel's readout, as before flipping.
 	 */
 	unsigned scanSlots = gScanout && !fFlush.alioth ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
+	const bool direct = fFlush.alioth && gAliothFlip == 2 && gScanout && !gRecSeconds && !gDiff &&
+	    fWidth == 828 && fHeight == 1792;
 	if (fFlush.alioth) {
-		count = 2;      /* first prove one alternate, allocated by XNU. No write past the boot framebuffer */
+		count = 2;      /* first prove one alternate. No write past the boot framebuffer */
 	}
 	/*
 	 * (The rest of the firmware's reservation is not this kernel's: the first write into its second frame was an SError,
@@ -1205,7 +1210,7 @@ IOMobileFramebuffer::flipStart(void)
 	 */
 	for (unsigned i = 1; i < count; i++) {
 		if (fFlush.alioth && gAliothPool == 1 && i == 1) {
-			fFlipVirt[i] = aliothPool(frame);
+			fFlipVirt[i] = aliothPool(frame, direct);
 			fFlipPhys[i] = fFlipVirt[i] ? FB_ALIOTH_POOL_BASE : 0;
 		} else {
 			fFlipMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
@@ -1239,8 +1244,14 @@ IOMobileFramebuffer::flipStart(void)
 		}
 	}
 	fFlipBytes = frame;
-	if (fFlush.alioth && gAliothFlip == 2 && gScanout && !gRecSeconds && !gDiff && fWidth == 828 && fHeight == 1792) {
-		scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight);
+	if (direct) {
+		if (gAliothPool == 1) {
+			const minisurf_pool pool = { fFlipPhys[1] + frame, FB_ALIOTH_POOL_END - fFlipPhys[1] - frame,
+				FB_ALIOTH_SLOT_SIZE, fFlipVirt[1] + frame };
+			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight, &pool);
+		} else {
+			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight);
+		}
 	}
 	fFlipCount = count;
 	fFront = 0;
