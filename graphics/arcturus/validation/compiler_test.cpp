@@ -1108,14 +1108,15 @@ TEST(a_kernel_counting_leading_zeros_compiles) {
 }
 
 // Compile the whole path to ir3. Some malformed NIR only aborts there.
-static void checkAirKernel(const char* entry) {
+static std::unique_ptr<CompiledKernel> checkAirKernel(const char* entry) {
     auto bc = bitcodeOf(entry);
     CHECK(!bc.empty());
-    if (bc.empty()) return;
+    if (bc.empty()) return nullptr;
     std::string why;
     auto k = compileAir(bc.data(), bc.size(), &why);
     CHECK(k && !k->words.empty());
     if (!k) std::printf("       %s: %s\n", entry, why.c_str());
+    return k;
 }
 
 TEST(compiler_narrow_count_id) {
@@ -1136,6 +1137,18 @@ TEST(compiler_quad_lane_id) {
 
 TEST(compiler_more_functions_id) {
     if (hasCompiler()) checkAirKernel("more_functions_id");
+}
+
+TEST(compiler_simd_window_id) {
+    if (hasCompiler()) checkAirKernel("simd_window_id");
+}
+
+TEST(compiler_simd_vote_id) {
+    if (!hasCompiler()) return;
+    auto k = checkAirKernel("simd_vote_id");
+    if (!k) return;
+    CHECK(!k->kernel.doubleThreadsize);
+    CHECK(k->listing.find("movmsk.w64") != std::string::npos);
 }
 
 // A word taken apart into its bytes and put back (bitcast 1 x 32 bits <-> 4 x 8), as mediaserverd's image kernels do:
