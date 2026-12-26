@@ -10369,17 +10369,22 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
-	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads];
+	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads gridInThreads:NO];
 }
 
-/* both dispatches: GROUPS, or (ARGS not nil) the counts three words at OFFSET of ARGS, read by the GPU as it runs */
-- (void)hakiosDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads
+/* Direct counts are in groups or threads. An indirect dispatch reads three group counts on the GPU. */
+- (void)hakiosDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads gridInThreads:(BOOL)gridInThreads
 {
 	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
 	arcturus_engine_buffer *buffers[HM_MAX_BUFFERS];
 	uint64_t offsets[HM_MAX_BUFFERS];
 	arcturus_engine_texture *textures[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *samplers[HM_MAX_SAMPLERS];
+	if (groups.width > UINT32_MAX || groups.height > UINT32_MAX || groups.depth > UINT32_MAX ||
+	    threads.width > UINT32_MAX || threads.height > UINT32_MAX || threads.depth > UINT32_MAX) {
+		arcturus_engine_cb_refuse(cb, "a compute grid dimension exceeds 32 bits");
+		return;
+	}
 	const unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
 	const unsigned t[3] = { (unsigned)threads.width, (unsigned)threads.height, (unsigned)threads.depth };
 
@@ -10420,40 +10425,36 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 		arcturus_engine_cb_refuse(cb, "an indirect dispatch's argument buffer from another device");
 		return;
 	}
-	if (args != nil ? arcturus_engine_cb_dispatch_indirect(cb, [_pipeline hakiosKernel], [(ArcturusBuffer *)args hakiosBuffer], (uint64_t)offset, t,
-							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0
-			: arcturus_engine_cb_dispatch2(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
-						    samplers, _highestSampler) != 0) {
-		hm_print("refused: a dispatch of %s over %ux%ux%u groups of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
-			 arcturus_engine_kernel_name([_pipeline hakiosKernel]), g[0], g[1], g[2], t[0], t[1], t[2], _highest, _highestTexture,
-			 _highestSampler, arcturus_engine_error());
+	int result;
+	if (args != nil) {
+		result = arcturus_engine_cb_dispatch_indirect(cb, [_pipeline hakiosKernel], [(ArcturusBuffer *)args hakiosBuffer], (uint64_t)offset, t,
+		    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler);
+	} else if (gridInThreads) {
+		result = arcturus_engine_cb_dispatch_threads(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest,
+		    textures, _highestTexture, samplers, _highestSampler);
+	} else {
+		result = arcturus_engine_cb_dispatch2(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest,
+		    textures, _highestTexture, samplers, _highestSampler);
+	}
+	if (result != 0) {
+		hm_print("refused: a dispatch of %s over %ux%ux%u %s with groups of %ux%ux%u, %u buffer, %u texture and %u sampler slots: %s\n",
+			 arcturus_engine_kernel_name([_pipeline hakiosKernel]), g[0], g[1], g[2], gridInThreads ? "threads" : "groups",
+			 t[0], t[1], t[2], _highest, _highestTexture, _highestSampler, arcturus_engine_error());
 		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
 	}
 }
 
-/* Metal counts threads here and threadgroups above; a grid that does not divide evenly is refused rather than rounded,
- * because rounding would run threads the application did not ask for (arcturus-engine has no partial-group support) */
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
 {
-	MTLSize groups;
-
-	if (size.width == 0 || size.height == 0 || size.depth == 0 || threads.width % size.width != 0 ||
-	    threads.height % size.height != 0 || threads.depth % size.depth != 0) {
-		hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu; the command buffer is failed\n",
-			 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
-			 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);
-		arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], "a thread grid that does not divide into its threadgroups");
-		return;
-	}
-	groups = MTLSizeMake(threads.width / size.width, threads.height / size.height, threads.depth / size.depth);
-	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
+	if (threads.width == 0 || threads.height == 0 || threads.depth == 0) return;
+	[self hakiosDispatch:threads indirect:nil offset:0 threads:size gridInThreads:YES];
 }
 
 /* An indirect dispatch reads its grid out of GPU memory as it runs (CP_EXEC_CS_INDIRECT): an earlier dispatch may
  * write it, so nothing here reads it; the core copies it where the kernel's own grid constants load from */
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)size
 {
-	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size];
+	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size gridInThreads:NO];
 }
 
 /*

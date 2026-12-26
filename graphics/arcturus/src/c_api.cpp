@@ -429,7 +429,7 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_stage_in(const vo
 
 arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count) {
     std::string why;
-    std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count));
+    std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count), true);
     if (k == nullptr) {
         failed(why);
         return nullptr;
@@ -1384,6 +1384,16 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
     const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
     return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
+}
+
+int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb* cb, arcturus_engine_kernel* k, const unsigned grid[3], const unsigned local[3],
+                                       arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
+                                       arcturus_engine_texture* const* textures, unsigned textureCount,
+                                       arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
+    syncAll(cb);
+    if (!grid[0] || !grid[1] || !grid[2]) return 0;
+    return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
+                        [&](const Bindings& b) { return cb->cb->dispatchThreads(k->kernel->kernel, grid, local, b); });
 }
 
 int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* args, uint64_t argsOffset, const unsigned threads[3],

@@ -497,6 +497,9 @@ TEST(c_api_library_and_kernel) {
     cb = arcturus_engine_cb_new(q);
     arcturus_engine_buffer* both[2] = {out, c};
     uint64_t offsets[2] = {0, 0};
+    const unsigned partial[3] = {1000, 1, 1}, empty[3] = {1, 0, 1};
+    CHECK_EQ(arcturus_engine_cb_dispatch_threads(cb, k, empty, threads, nullptr, nullptr, 0, nullptr, 0, nullptr, 0), 0);
+    CHECK_EQ(arcturus_engine_cb_dispatch_threads(cb, k, partial, threads, both, offsets, 2, nullptr, 0, nullptr, 0), 0);
     CHECK_EQ(arcturus_engine_cb_dispatch(cb, k, groups, threads, both, offsets, 2), 0);
     arcturus_engine_kernel_free(k);   // the command buffer keeps what the dispatch needs
     arcturus_engine_cb_commit(cb, nullptr, nullptr);

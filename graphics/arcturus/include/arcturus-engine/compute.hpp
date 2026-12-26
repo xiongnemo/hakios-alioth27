@@ -105,6 +105,20 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
 // slot cannot read as a fault. (Gallium's zero dummy_view is blessed for the TEXTURE table only; no Mesa driver runs a
 // bound IBO table with a zero entry. The texture table's unused slots ARE zeros, as Gallium's are.)
 
+// Each non-divisible axis has a run of whole groups and one shorter group. Every region
+// runs a rectangular grid of full physical groups, so all lanes of each group can reach a barrier.
+struct ThreadRegion {
+    uint32_t groups[3] = {};          // physical CP_EXEC_CS counts
+    uint32_t local[3] = {};           // actual threadgroup dimensions, including short edges
+    uint32_t gridGroups[3] = {};      // whole logical grid, in groups
+    uint32_t gridBase[3] = {};        // split_grid_value: whole thread extent minus actual size on split axes
+};
+struct ThreadGrid {
+    ThreadRegion regions[8] = {};
+    uint32_t count = 0;
+};
+bool planThreads(const Kernel& kernel, const uint32_t threads[3], const uint32_t nominal[3], ThreadGrid* plan, std::string* why);
+
 // What the dispatch stream is made of, each part switchable. The defaults are the whole sequence; a part switched off
 // is for finding, on the phone, which part a hang needs (arcturus-engine-probe --bisect runs end_only under each), since
 // the fake GPU cannot tell: on 28 October every dispatch, end_only included, left the HLSQ busy and the SP idle.
@@ -144,6 +158,7 @@ struct Options {
     // A cap below a6xx::kInstrCacheSize (Mesa's instr_cache_size for this chip) on the program units CP_LOAD_STATE6
     // preloads; 0 is none. For a probe that has the GPU fetch the rest past the preload of a program that would fit.
     uint32_t preloadCap = 0;
+    const ThreadRegion* region = nullptr;   // direct dispatchThreads only, consumed during encoding
 };
 
 // The whole dispatch into STREAM: KERNEL over GROUPS work groups of LOCAL threads each, BUFFERS bound by index,

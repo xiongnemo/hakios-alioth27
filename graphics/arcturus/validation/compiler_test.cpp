@@ -1782,6 +1782,58 @@ TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
     }
 }
 
+TEST(dispatch_threads_compiles_global_grid_values_and_a_barrier_with_distinct_cache_variants) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("thread_grid");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto plain = compileAir(bc.data(), bc.size(), &why);
+    auto split = compileAir(bc.data(), bc.size(), &why, {}, true);
+    auto cached = compileAir(bc.data(), bc.size(), &why, {}, true);
+    CHECK(plain && split && cached);
+    if (!plain || !split || !cached) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK(plain->words != split->words);
+    CHECK(cached->words == split->words);
+    CHECK(split->kernel.localSizeVariable);
+    CHECK(split->kernel.driverParamsOffsetVec4 >= 0);
+    CHECK_EQ(split->threadgroupBytes, 256u);
+    CHECK_EQ(cached->threadgroupBytes, 256u);
+
+    auto fake = std::make_unique<FakeGpu>();
+    auto* hw = fake.get();
+    Gpu gpu(std::move(fake));
+    auto queue = CommandQueue::make(gpu, &why);
+    auto out = newBuffer(gpu, 5 * 1000 * 4, &why);
+    CHECK(queue && out);
+    if (!queue || !out) return;
+    Bindings bindings;
+    bindings.buffers = {Binding{out.get(), 0}};
+    auto cb = queue->commandBuffer();
+    const uint32_t n[] = {1000, 1, 1}, block[] = {64, 1, 1};
+    CHECK(cb->dispatchThreads(split->kernel, n, block, bindings));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto stats = hw->stats();
+    CHECK_EQ(stats.dispatches, 2u);
+    CHECK_EQ(stats.faults, 0u);
+    CHECK_EQ(stats.lastDispatch.groups[0], 1u);
+    CHECK_EQ(stats.lastDispatch.local[0], 40u);
+    bool seen = false;
+    for (const auto& load : stats.lastDispatch.consts) {
+        if (!load.direct || load.dstOffVec4 != uint32_t(split->kernel.driverParamsOffsetVec4) || load.words.size() != 16) continue;
+        seen = true;
+        CHECK_EQ(load.words[0], 16u);
+        CHECK_EQ(load.words[4], 960u);
+        CHECK_EQ(load.words[8], 40u);
+    }
+    CHECK(seen);
+}
+
 TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
     if (!hasCompiler()) return;
     auto vertex = bitcodeOf("tri_flat_vs"), compute = bitcodeOf("tex_fill");

@@ -96,6 +96,43 @@ bool encode(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], cons
     return encode(stream, k, groups, local, b, immediates, program, table, tableCpu, why, o);
 }
 
+bool planThreads(const Kernel& k, const uint32_t threads[3], const uint32_t nominal[3], ThreadGrid* plan, std::string* why) {
+    *plan = {};
+    if (!threads[0] || !threads[1] || !threads[2]) return true;
+    // Validate the requested shape before splitting. A small grid cannot make an illegal block legal,
+    // and a statically sized kernel cannot change its group shape to run a partial group.
+    uint32_t volume = 1;
+    uint32_t full[3], tail[3];
+    for (unsigned d = 0; d < 3; ++d) {
+        if (nominal[d] == 0 || nominal[d] > kMaxLocalThreads / volume)
+            return refuse(why, "dispatchThreads needs a nonzero threadgroup of at most " + n(kMaxLocalThreads) + " threads");
+        volume *= nominal[d];
+        full[d] = threads[d] / nominal[d];
+        tail[d] = threads[d] % nominal[d];
+        if (!k.localSizeVariable && (nominal[d] != k.localSize[d] || tail[d] != 0))
+            return refuse(why, "dispatchThreads cannot change a kernel's fixed threadgroup size");
+    }
+    // Bit d chooses the tail on axis d. A dimension shorter than its nominal group has only
+    // a tail, and a divisible one has only a full run. Never form the rounded-up thread count.
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        ThreadRegion r;
+        bool present = true;
+        for (unsigned d = 0; d < 3; ++d) {
+            const bool edge = (mask & (1u << d)) != 0;
+            if ((edge ? tail[d] : full[d]) == 0) {
+                present = false;
+                break;
+            }
+            r.groups[d] = edge ? 1u : full[d];
+            r.local[d] = edge ? tail[d] : nominal[d];
+            r.gridGroups[d] = full[d] + (tail[d] != 0);
+            r.gridBase[d] = tail[d] ? threads[d] - r.local[d] : 0;
+        }
+        if (present) plan->regions[plan->count++] = r;
+    }
+    return true;
+}
+
 namespace {
 // the dispatch, direct (GROUPS) or indirect (the counts at INDIRECT, GROUPS then zeros)
 bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], uint64_t indirect, const uint32_t local[3], const Bindings& bindings,
@@ -103,6 +140,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     static const char* const axis = "xyz";
     const std::vector<Binding>& buffers = bindings.buffers;
     // --- the grid ---
+    const uint32_t* logical = o.region ? o.region->gridGroups : groups;
+    if (o.region && (indirect || !std::equal(groups, groups + 3, o.region->groups) || !std::equal(local, local + 3, o.region->local)))
+        return refuse(why, "a dispatchThreads region belongs to its own direct launch");
     uint64_t threads = 1;
     for (int i = 0; i < 3; i++) {
         if (indirect == 0 && groups[i] == 0) {
@@ -370,7 +410,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         if (at < 0 || uint64_t(at) + 2 >= imm.size()) {
             return refuse(why, std::string(k.name) + ": the work group count's slot is outside its constants");
         }
-        for (int i = 0; i < 3; i++) imm[size_t(at) + i] = groups[i];
+        for (int i = 0; i < 3; i++) imm[size_t(at) + i] = logical[i];
         if (indirect != 0 && k.numwgConstRegid % 4 != 0) {
             // the counts reach the slot by a vec4 load of the copy (below), so the slot has to be a vec4's start
             return refuse(why, std::string(k.name) + ": its work group count is at c" + n(k.numwgConstRegid / 4) + "." + "xyzw"[k.numwgConstRegid % 4] +
@@ -383,7 +423,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     // struct ir3_driver_params_cs (Mesa ir3_shader.h), as Gallium's ir3_build_driver_params_cs fills it: a kernel whose
     // threadgroup size is a dispatch argument reads it from here, and reads garbage if this is left out
-    uint32_t params[16] = {groups[0], groups[1], groups[2], 3, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
+    // ir3_driver_params_cs (ir3_shader.h): num_work_groups is logical, local_group_size is physical.
+    // base_group is zero for plain and indirect grids. NDRANGE and CP_EXEC_CS below remain physical.
+    uint32_t params[16] = {logical[0], logical[1], logical[2], 3, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
+    if (o.region) std::copy_n(o.region->gridBase, 3, params + 4);
     if (k.driverParamsOffsetVec4 >= 0 && uint32_t(k.driverParamsOffsetVec4) + 4 > k.constlen) {
         return refuse(why, std::string(k.name) + ": its driver params at vec4 " + n(uint32_t(k.driverParamsOffsetVec4)) + " run past its constlen of " + n(k.constlen));
     }
@@ -674,6 +717,20 @@ bool CommandBuffer::dispatch(const Kernel& k, const uint32_t groups[3], const ui
 bool CommandBuffer::dispatch(const Kernel& k, const uint32_t groups[3], const uint32_t* local, const Bindings& bindings,
                              const uint32_t* immediates, const compute::Options& options) {
     return dispatchAny(k, groups, nullptr, 0, local, bindings, immediates, options);
+}
+
+bool CommandBuffer::dispatchThreads(const Kernel& k, const uint32_t threads[3], const uint32_t nominal[3], const Bindings& bindings) {
+    if (status_ > kEnqueued) return fail("dispatch after commit");
+    compute::ThreadGrid grid;
+    std::string why;
+    if (!compute::planThreads(k, threads, nominal, &grid, &why)) return refuseWork(why);
+    for (uint32_t i = 0; i < grid.count; ++i) {
+        const auto& r = grid.regions[i];
+        compute::Options options;
+        options.region = &r;
+        if (!dispatch(k, r.groups, r.local, bindings, nullptr, options)) return false;
+    }
+    return true;
 }
 
 bool CommandBuffer::dispatchIndirect(const Kernel& k, const Buffer& args, uint64_t offset, const uint32_t* local, const Bindings& bindings,

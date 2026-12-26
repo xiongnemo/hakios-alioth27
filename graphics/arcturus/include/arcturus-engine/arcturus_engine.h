@@ -658,6 +658,12 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb *cb, arcturus_engine_kernel 
     arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
     arcturus_engine_texture *const *textures, unsigned texture_count,
     arcturus_engine_sampler *const *samplers, unsigned sampler_count);
+/* dispatchThreads:threadsPerThreadgroup:. GRID counts individual threads. The last group on each axis
+ * has the size of the remainder, including when the grid is smaller than a single full group. */
+int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb *cb, arcturus_engine_kernel *kernel, const unsigned grid[3], const unsigned local[3],
+    arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
+    arcturus_engine_texture *const *textures, unsigned texture_count,
+    arcturus_engine_sampler *const *samplers, unsigned sampler_count);
 /* dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:: as arcturus_engine_cb_dispatch2
  * with the group counts three 32-bit words in ARGS at ARGS_OFFSET (a multiple of 4), read by the GPU when the dispatch
  * runs -- an earlier dispatch on the queue may write them. -1 with the reason, as the direct form. */

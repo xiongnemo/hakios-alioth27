@@ -81,7 +81,7 @@ StageInScope::~StageInScope() { tStageIn = saved_; }
 
 bool hasCompiler() { return false; }
 
-std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why, const FunctionConstants&) {
+std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why, const FunctionConstants&, bool) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return nullptr;
 }
@@ -636,7 +636,7 @@ bool scratchToLocal(nir_shader* nir) {
     return true;
 }
 
-bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr) {
+bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr, bool splitGrid = false) {
     if (t.timing) ++t.timing->attempts;
     t.mem = ralloc_context(nullptr);
     // A specialisation (KNOWN given) of a module and constants translated before starts from a copy of that NIR: an
@@ -686,6 +686,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             }
         }
         air_to_nir_options options{};
+        options.split_grid = splitGrid;
         options.constants = constants;
         options.num_constants = numConstants;
         air_stage_in stageIn{};
@@ -1577,13 +1578,13 @@ const char* className(uint8_t element) { return element == kElemFloat ? "floats"
 
 bool hasCompiler() { return theCompiler() != nullptr; }
 
-std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid) {
     if (theCompiler() == nullptr) {
         refuse(why, kNoCompiler);
         return nullptr;
     }
     Translation t(&timer);
-    if (!translate(bitcode, size, t, why, constants)) return nullptr;
+    if (!translate(bitcode, size, t, why, constants, nullptr, splitGrid)) return nullptr;
     if (t.nir->info.stage != MESA_SHADER_COMPUTE) {
         refuse(why, std::string(t.info.entry_point ? t.info.entry_point : "the function") +
                         " is not a compute kernel; a vertex or fragment function goes through compileStage");
@@ -2179,9 +2180,12 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
 
 namespace {
 constexpr uint32_t kKernelCacheMagic = 0x4b434d48;   // "HMCK"
+// Keep the common HMCK + chip header. A split-capable kernel carries a per-grid ABI tag
+// before the runtime-address count, which was at most eight in older records.
+constexpr uint32_t kSplitGridTag = 0x31445247;   // "GRD1"
 
 // Deterministic .kernel cache filename keyed on compiler build, kernel ABI layout, AIR bitcode, constants, and stageIn.
-std::string kernelCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, const KernelStageInput* stageIn) {
+std::string kernelCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, const KernelStageInput* stageIn, bool splitGrid) {
     uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
     auto mix = [&](const void* p, size_t n) {
         for (size_t i = 0; i < n; i++) {
@@ -2191,6 +2195,7 @@ std::string kernelCacheName(const void* bitcode, size_t size, const FunctionCons
         }
     };
     const uint32_t layout[] = {a6xx::kChipId, uint32_t(sizeof(CompiledKernel)), uint32_t(sizeof(Kernel))};
+    if (splitGrid) mix(&kSplitGridTag, sizeof(kSplitGridTag));
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
     mix(bitcode, size);
@@ -2236,7 +2241,7 @@ bool kernelWithinLimits(const CompiledKernel& c) {
 }
 
 // Atomically serialize a compiled compute kernel to disk for cross-boot reuse.
-void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
+void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool splitGrid) {
     if (path.empty()) return;
     CacheWriter w;
     w.u32(kKernelCacheMagic);
@@ -2267,6 +2272,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
     w.u32(k.threadgroupArgBase);
     w.u32(k.numThreadgroupArgs);
     w.u32(k.threadgroupBasesUbo);
+    if (splitGrid) w.u32(kSplitGridTag);
     w.u32(uint32_t(k.runtimeAddressBindings.size()));
     if (!k.runtimeAddressBindings.empty()) w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
     w.str(k.name);
@@ -2280,7 +2286,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k) {
 }
 
 // Deserialize and bounds-check a cached compute kernel from writable cache or read-only seed.
-std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool trusted) {
+std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool trusted, bool splitGrid) {
     FILE* f = fopen(path.c_str(), "rb");
     if (f == nullptr) return nullptr;
     struct stat st;
@@ -2323,6 +2329,7 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     k->threadgroupArgBase = r.u32();
     k->numThreadgroupArgs = r.u32();
     k->threadgroupBasesUbo = r.u32();
+    if (splitGrid && r.u32() != kSplitGridTag) return nullptr;
     k->runtimeAddressBindings.resize(r.count(4));
     if (!k->runtimeAddressBindings.empty()) r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
     k->name = r.str();
@@ -2350,7 +2357,7 @@ KernelMemCache& kernelMemCache() {
     return *c;
 }
 
-std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
+std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name, bool splitGrid) {
     if (name.empty()) return nullptr;
     {
         std::lock_guard<std::mutex> lk(kernelMemCache().mu);
@@ -2365,7 +2372,7 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
     };
     const std::string cached = stageCacheWritable(name);
     if (!cached.empty()) {
-        if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(cached, false)) {
+        if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(cached, false, splitGrid)) {
             store(std::make_shared<const CompiledKernel>(*cloneKernel(*k)));
             return k;
         }
@@ -2376,7 +2383,7 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
         const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
         p = colon != nullptr ? colon + 1 : nullptr;
         if (dir.empty()) continue;
-        if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(dir + name, true)) {
+        if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(dir + name, true, splitGrid)) {
             store(std::make_shared<const CompiledKernel>(*cloneKernel(*k)));
             return k;
         }
@@ -2385,14 +2392,14 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
 }
 }  // namespace
 
-std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid) {
     if (theCompiler() == nullptr) {
         refuse(why, kNoCompiler);
         return nullptr;
     }
     Phases timer;
-    const std::string name = kernelCacheName(bitcode, size, constants, tStageIn);
-    if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name)) return timer.result(std::move(k), true);
+    const std::string name = kernelCacheName(bitcode, size, constants, tStageIn, splitGrid);
+    if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name, splitGrid)) return timer.result(std::move(k), true);
     bool enteredInFlight = false;
     {
         KernelMemCache& c = kernelMemCache();
@@ -2400,7 +2407,7 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
         while (c.inFlight.count(name) != 0) {
             c.cv.wait(lk);
             lk.unlock();
-            if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name)) return timer.result(std::move(k), true);
+            if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name, splitGrid)) return timer.result(std::move(k), true);
             lk.lock();
         }
         c.inFlight.insert(name);
@@ -2420,10 +2427,10 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
         }
     } guard{name, enteredInFlight};
 
-    std::unique_ptr<CompiledKernel> out = compileAirOnce(timer, bitcode, size, why, constants);
+    std::unique_ptr<CompiledKernel> out = compileAirOnce(timer, bitcode, size, why, constants, splitGrid);
     if (out != nullptr) {
         const std::string cached = stageCacheWritable(name);
-        if (!cached.empty()) kernelCacheSave(cached, *out);
+        if (!cached.empty()) kernelCacheSave(cached, *out, splitGrid);
         KernelMemCache& c = kernelMemCache();
         std::lock_guard<std::mutex> lk(c.mu);
         if (c.mem.size() >= 1024 && c.mem.find(name) == c.mem.end()) c.mem.clear();

@@ -1749,9 +1749,44 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.patch_id", AIR_SV_PATCH_ID },
 };
 
+/* Split a nonuniform dispatch only at complete threadgroup boundaries. Per
+ * axis, N is the requested extent, G = ceil(N / nominal), and S is the
+ * physical local size for this launch. On a split axis base_group holds
+ * B = N - S. Unsplit axes and indirect launches supply zero.
+ *
+ * For interior groups (G - 1) * S >= B. For a short last group this product
+ * is strictly smaller than B, and B is exactly its first thread. This test
+ * never overflows, unlike G * S > N. G = 1 works even if S < nominal. The
+ * hardware's own group id and local id start at zero in each launch. */
+static nir_def *
+split_grid_value(struct air_ctx *c, enum air_sysval sv)
+{
+   nir_builder *b = &c->b;
+   nir_def *groups = nir_load_num_workgroups(b);
+   nir_def *local = nir_load_workgroup_size(b);
+   nir_def *base = nir_load_base_workgroup_id(b, 32);
+   if (sv == AIR_SV_THREADS_PER_GRID)
+      return nir_bcsel(b, nir_ine_imm(b, base, 0), nir_iadd(b, base, local),
+                       nir_imul(b, groups, local));
+
+   nir_def *last = nir_iadd_imm(b, groups, -1);
+   nir_def *edge = nir_ult(b, nir_imul(b, last, local), base);
+   nir_def *zero = nir_imm_zero(b, 3, 32);
+   nir_def *group = nir_load_workgroup_id(b);
+   if (sv == AIR_SV_TG_POS_GRID)
+      return nir_iadd(b, group, nir_bcsel(b, edge, last, zero));
+
+   /* load_global_invocation_id would multiply base_group by the local size. */
+   nir_def *id = nir_iadd(b, nir_imul(b, group, local), nir_load_local_invocation_id(b));
+   return nir_iadd(b, id, nir_bcsel(b, edge, base, zero));
+}
+
 static nir_def *
 load_sysval(struct air_ctx *c, enum air_sysval sv)
 {
+   if (c->options && c->options->split_grid && c->nir->info.stage == MESA_SHADER_COMPUTE &&
+       (sv == AIR_SV_THREAD_POS_GRID || sv == AIR_SV_TG_POS_GRID || sv == AIR_SV_THREADS_PER_GRID))
+      return split_grid_value(c, sv);
    switch (sv) {
    case AIR_SV_VERTEX_ID: return nir_load_vertex_id(&c->b);
    /* Metal's instance id counts from the base instance, GL's does not */
@@ -2970,7 +3005,7 @@ translate_kernel_stage_in(struct air_ctx *c, const struct air_md *node, unsigned
                           "this fetch does not decode", (unsigned)loc, a->format);
 
    /* (at the top of the entry point, where the parameters are read) */
-   nir_def *gid = nir_load_global_invocation_id(&c->b, 32);
+   nir_def *gid = load_sysval(c, AIR_SV_THREAD_POS_GRID);
    nir_def *index;
    switch (l->step_function) {
    case 0: index = nir_imm_int(&c->b, 0); break;                        /* constant */

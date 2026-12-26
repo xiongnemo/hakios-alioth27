@@ -2,6 +2,7 @@
 // test here proves the stream is well formed and names only memory the GPU was given; what the kernel writes is the
 // phone's to prove (arcturus-engine-probe). The second half shows the fake can fail, one fault class at a time, by
 // mutating a dispatch it accepts into one it must refuse.
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -129,6 +130,121 @@ struct Encoded {
 
 const uint32_t kGroups16[3] = {16, 1, 1};
 }  // namespace
+
+// Interpret the driver parameters as the AIR grid builtins do, then compare each thread to an
+// independent regular-grid enumeration. The fake validates the packets separately; it never runs ISA.
+TEST(dispatch_threads_uses_only_complete_physical_groups_and_covers_the_logical_grid_once) {
+    struct Shape { uint32_t n[3], block[3], launches; };
+    const Shape shapes[] = {
+        {{100, 37, 1}, {16, 16, 1}, 4}, {{1000, 1, 1}, {64, 1, 1}, 2},
+        {{17, 9, 5}, {8, 4, 2}, 8}, {{3, 2, 1}, {8, 4, 1}, 1}, {{24, 8, 1}, {8, 4, 1}, 1},
+        {{3, 11, 2}, {8, 4, 2}, 2}, {{1, 1, 1}, {1024, 1, 1}, 1},
+    };
+    for (const auto& shape : shapes) {
+        compute::ThreadGrid grid;
+        std::string why;
+        CHECK(compute::planThreads(kernels::fill_id_air, shape.n, shape.block, &grid, &why));
+        CHECK_EQ(grid.count, shape.launches);
+        std::vector<uint32_t> hits(shape.n[0] * shape.n[1] * shape.n[2]);
+        for (unsigned i = 0; i < grid.count; ++i) {
+            const auto& r = grid.regions[i];
+            uint32_t dims[3], origin[3], first[3];
+            for (unsigned d = 0; d < 3; ++d) {
+                const uint32_t local = r.local[d], groups = r.gridGroups[d], b = r.gridBase[d];
+                const bool edge = (groups - 1) * local < b;
+                CHECK_EQ(groups, (shape.n[d] + shape.block[d] - 1) / shape.block[d]);
+                CHECK_EQ(b ? b + local : groups * local, shape.n[d]);
+                origin[d] = edge ? b : 0;
+                first[d] = edge ? groups - 1 : 0;
+                dims[d] = r.groups[d] * local;
+            }
+            for (unsigned z = 0; z < dims[2]; ++z) for (unsigned y = 0; y < dims[1]; ++y) for (unsigned x = 0; x < dims[0]; ++x) {
+                const uint32_t raw[] = {x, y, z};
+                uint32_t id[3];
+                for (unsigned d = 0; d < 3; ++d) {
+                    id[d] = origin[d] + raw[d];
+                    CHECK(id[d] < shape.n[d]);
+                    const uint32_t group = id[d] / shape.block[d];
+                    CHECK_EQ(first[d] + raw[d] / r.local[d], group);
+                    CHECK_EQ(raw[d] % r.local[d], id[d] % shape.block[d]);
+                    CHECK_EQ(r.local[d], std::min(shape.block[d], shape.n[d] - group * shape.block[d]));
+                }
+                const uint32_t at = (id[2] * shape.n[1] + id[1]) * shape.n[0] + id[0];
+                if (at < hits.size()) ++hits[at];
+            }
+        }
+        for (const auto hit : hits) CHECK_EQ(hit, 1u);
+    }
+}
+
+TEST(dispatch_threads_validates_static_and_nominal_shapes_before_encoding_any_region) {
+    std::string why;
+    compute::ThreadGrid grid;
+    const uint32_t n[] = {1000, 1, 1}, block[] = {64, 1, 1}, zero[] = {1, 0, 1}, large[] = {64, 32, 1};
+    const uint32_t tiny[] = {1, 1, 1}, huge[] = {UINT32_MAX, 1, 1};
+    CHECK(!compute::planThreads(kernels::fill_id_air, n, zero, &grid, &why));
+    CHECK(!compute::planThreads(kernels::fill_id_air, tiny, large, &grid, &why));
+    CHECK(!compute::planThreads(kernels::fill_id_air, tiny, huge, &grid, &why));
+    CHECK(compute::planThreads(kernels::fill_id_air, zero, block, &grid, &why));
+    CHECK_EQ(grid.count, 0u);
+    CHECK(compute::planThreads(kernels::fill_id_air, huge, block, &grid, &why));
+    CHECK_EQ(grid.count, 2u);
+    CHECK_EQ(grid.regions[0].gridGroups[0], 67108864u);
+    CHECK_EQ(grid.regions[1].local[0], 63u);
+    CHECK_EQ(grid.regions[1].gridBase[0], UINT32_MAX - 63u);
+    Kernel fixed = kernels::fill_id_air;
+    fixed.localSizeVariable = false;
+    for (unsigned d = 0; d < 3; ++d) fixed.localSize[d] = block[d];
+    CHECK(!compute::planThreads(fixed, n, block, &grid, &why));
+    CHECK_EQ(grid.count, 0u);
+    CHECK(!compute::planThreads(fixed, tiny, tiny, &grid, &why));
+    CHECK(compute::planThreads(fixed, block, block, &grid, &why));
+    CHECK_EQ(grid.count, 1u);
+}
+
+TEST(dispatch_threads_encodes_physical_counts_and_whole_grid_params_without_leaking_to_the_next_dispatch) {
+    Rig r;
+    const uint32_t grid[] = {100, 37, 1}, local[] = {16, 16, 1};
+    auto out = buffer(r, 100 * 37 * 4, 0);
+    auto c = buffer(r, 64, 0);
+    Bindings b{{Binding{out.get(), 0}, Binding{c.get(), 0}}, {}, {}, {}};
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->dispatchThreads(kernels::fill_id_air, grid, local, b));
+    cb->commit();
+    cb->waitUntilCompleted();
+    const auto s = r.fake->stats();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(s.dispatches, 4u);
+    auto checkLast = [](const FakeGpu::Dispatch& d, uint32_t gx, uint32_t gy, uint32_t lx, uint32_t ly, uint32_t nx, uint32_t ny,
+                        uint32_t bx, uint32_t by) {
+        CHECK_EQ(d.groups[0], gx);
+        CHECK_EQ(d.groups[1], gy);
+        CHECK_EQ(d.local[0], lx);
+        CHECK_EQ(d.local[1], ly);
+        bool seen = false;
+        for (const auto& load : d.consts) {
+            if (!load.direct || load.dstOffVec4 != 0 || load.words.size() != 16) continue;
+            seen = true;
+            CHECK_EQ(load.words[0], nx);
+            CHECK_EQ(load.words[1], ny);
+            CHECK_EQ(load.words[4], bx);
+            CHECK_EQ(load.words[5], by);
+            CHECK_EQ(load.words[8], lx);
+            CHECK_EQ(load.words[9], ly);
+        }
+        CHECK(seen);
+    };
+    checkLast(s.lastDispatch, 1, 1, 4, 5, 7, 3, 96, 32);
+    const uint32_t counts[] = {3, 2, 1}, width[] = {8, 4, 1};
+    auto ordinary = r.queue->commandBuffer();
+    CHECK(ordinary->dispatchThreads(kernels::fill_id_air, grid, local, b));
+    CHECK(ordinary->dispatch(kernels::fill_id_air, counts, width, b));
+    ordinary->commit();
+    ordinary->waitUntilCompleted();
+    CHECK(ordinary->status() == CommandBuffer::kCompleted);
+    checkLast(r.fake->stats().lastDispatch, 3, 2, 8, 4, 3, 2, 0, 0);
+}
 
 // A kernel that spills (pvtmemSize) gets the queue's private memory in its CS registers as a draw's stage does, and
 // threadgroup memory the encoder sets (Bindings::sharedBytes) raises SHARED_SIZE past the kernel's own. The twins: no
