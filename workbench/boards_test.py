@@ -320,6 +320,20 @@ class Sandbox(unittest.TestCase):
 
 
 class Check(Sandbox):
+    def test_board_memory_defaults(self):
+        table = boards.table_text(*boards.load())
+        self.assertNotIn('.ramfs_map =', table)
+        self.assertNotIn('.zone_va_gb =', table)
+        self.board('\tloader {', '\tboot {\n\t\tfastboot-product = "phone";\n\t\tcpus = <8>;\n\t\tbootargs = <>;\n'
+                   '\t\tzone-va-gb = <16>;\n\t\tramfs-map;\n\t};\n\tloader {')
+        self.assertEqual(self.problems(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.zone_va_gb = 16,', table)
+        self.assertIn('.ramfs_map = true,', table)
+        for previous, current in ((16, 7), (7, 25)):
+            self.board(f'zone-va-gb = <{previous}>;', f'zone-va-gb = <{current}>;')
+            self.assertIn('zone-va-gb must be between 8 and 24', self.problems())
+
     def test_empty_thermal_needs_sensors_and_a_frequency_backend(self):
         self.scmi_thermal()
         self.assertEqual(self.problems(), '')

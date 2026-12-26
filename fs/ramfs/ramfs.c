@@ -53,6 +53,7 @@
 #include <miscfs/fifofs/fifo.h>          /* (after sys/vnode_internal.h: it needs vfs_context_t) */
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
+#include <dev/board/board.h>
 #include <dev/board/log.h>          /* hakios_say: the loader's log too */
 
 #define RAMFS_MAX_NAME          255
@@ -287,19 +288,31 @@ extern bool hakios_vm_privileged(void);
  * boots it said KERN_NO_SPACE with 136 slabs, 272 MB, held and 1.5 GB of memory available, the GPU in use or not:
  * from then on every write to /private/var was refused (ENOSPC), SpringBoard exiting on SQLITE_FULL.
  *
- * Boot-arg ramfs_map=1: the slabs of IOKit's pageable map first (IOMallocPageable's: a claim of its own of 1.5 GB
- * outside the data ranges, a submap with no guard objects in it), ramfs_map_mb of it at most; then of kernel_map.
+ * Boot-arg ramfs_map=1 uses IOKit's pageable map for up to ramfs_map_mb of slabs, then kernel_map (default on
+ * for alioth, off elsewhere, ramfs_map=0 uses kernel_map alone), reaching 170 slabs in C2H and 195 in C2I
+ * without refusals or SQLITE_FULL. The pageable map has its own 1.5 GB outside the data ranges.
  *
  * Boot-arg ramfs_map_mb=N: how much of IOKit's pageable map ramfs may take, in megabytes (default 1024 of its 1536).
  *
  * Said, with printf and into the loader's log (after init printf reaches only the kernel's message buffer, whose
  * start a session's log loses): at the first mount, where the slabs come from; each minute with the memory line,
- * once ramfs_map=1 is given or a slab has been refused, the slabs held, made and given back, where, and why IOKit's
+ * once ramfs_map=1 is in effect or a slab has been refused, the slabs held, made and given back, where, and why IOKit's
  * map is not used if it is not; IOKit's map refusing a slab, the 1st, 2nd, 4th... time. The loader keeps all but
  * the minute's line whatever its ring loses (loader_return.c, loader_keep_wanted).
  */
-static TUNABLE(uint32_t, ramfs_map_on, "ramfs_map", 0);
+static TUNABLE(uint32_t, ramfs_map_arg, "ramfs_map", UINT32_MAX);
 static TUNABLE(uint32_t, ramfs_map_mb, "ramfs_map_mb", 1024);
+/* Resolve an omitted argument from the board, including the explicit zero override on alioth. */
+static bool
+ramfs_map_enabled(void)
+{
+	if (ramfs_map_arg != UINT32_MAX) {
+		return ramfs_map_arg != 0;
+	}
+	const struct hakios_board *board = hakios_board();
+	return board != NULL && board->ramfs_map;
+}
+
 static _Atomic vm_map_t ramfs_map;              /* IOKit's pageable map (ramfs_map=1), set at the first mount */
 static uint32_t ramfs_map_room;                 /* the slabs ramfs may have in it (ramfs_map_mb) */
 static const char *ramfs_map_why = "no mount yet";
@@ -348,7 +361,7 @@ ramfs_map_refused(kern_return_t kr, bool wait)
 }
 
 /*
- * Each minute with the memory line (loader_return.c), once ramfs_map=1 is given or a slab has been refused: the slabs
+ * Each minute with the memory line (loader_return.c), once ramfs_map=1 is in effect or a slab has been refused: the slabs
  * held, the most held, how many were made and given back, where they are, and why IOKit's map is not used if not.
  */
 void ramfs_slabs_minute(void);
@@ -365,7 +378,7 @@ ramfs_slabs_minute(void)
 		    "%llu MB; no slab had %llu times\n", ramfs_nslabs, os_atomic_load(&ramfs_slab_bytes, relaxed) >> 20,
 		    ramfs_slabs_most, os_atomic_load(&ramfs_slabs_made, relaxed), os_atomic_load(&ramfs_slabs_freed, relaxed),
 		    ramfs_map_slabs, ramfs_map_mb, os_atomic_load(&ramfs_map_refusals, relaxed), shared, failures);
-	} else if (ramfs_map_on || failures != 0) {
+	} else if (ramfs_map_enabled() || failures != 0) {
 		hakios_say("ramfs: %u slabs, %llu MB (the most %u; %llu made, %llu given back), all in kernel_map's shared data "
 		    "range of %llu MB; no slab had %llu times; IOKit's pageable map not used: %s\n", ramfs_nslabs,
 		    os_atomic_load(&ramfs_slab_bytes, relaxed) >> 20, ramfs_slabs_most, os_atomic_load(&ramfs_slabs_made, relaxed),
@@ -393,7 +406,7 @@ ramfs_map_make(void)
 	if (os_atomic_xchg(&ramfs_map_tried, 1u, relaxed) != 0) {
 		return;
 	}
-	if (!ramfs_map_on) {
+	if (!ramfs_map_enabled()) {
 		ramfs_map_why = "not asked for (ramfs_map=0)";
 		hakios_say("ramfs: slabs from kernel_map, its shared data range of %llu MB (ramfs_map=1: IOKit's pageable map "
 		    "first)\n", shared);

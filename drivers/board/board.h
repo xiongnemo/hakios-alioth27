@@ -99,6 +99,8 @@ struct hakios_board {
 	const char *description;
 	const char *soc;
 	uint32_t features;                      /* HAKIOS_HAS_* */
+	uint32_t zone_va_gb;                    /* boot { } defaults, before boot arguments. Zero keeps XNU's size. */
+	bool ramfs_map;                         /* allocate ramfs slabs from IOKit's pageable map first */
 
 	/* the clocks the display block's registers need (soc: clocks { }) */
 	struct {

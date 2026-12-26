@@ -555,7 +555,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `ramfs_map` | ramfs_map=1: the slabs of IOKit's pageable map first (IOMallocPageable's: a claim of its own of 1.5 GB outside the data ranges, a submap with no guard objects in it), ramfs_map_mb of it at most; then of kernel_map. |
+| `ramfs_map` | ramfs_map=1 uses IOKit's pageable map for up to ramfs_map_mb of slabs, then kernel_map (default on for alioth, off elsewhere, ramfs_map=0 uses kernel_map alone), reaching 170 slabs in C2H and 195 in C2I without refusals or SQLITE_FULL. |
 | `ramfs_map_mb` | ramfs_map_mb=N: how much of IOKit's pageable map ramfs may take, in megabytes (default 1024 of its 1536). |
 | `var_apfs` | var_apfs=0: /private/var is "ramfs" to fileproviderd as well, and Files has no "On My iPhone". |
 
@@ -704,7 +704,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `zone_va_gb` | zone_va_gb=N: the zone map's address space N GB (8 to 24; 24, Apple's, by default). |
+| `zone_va_gb` | zone_va_gb=N sets the zone map VA in GB (8 to 24, default 16 on alioth and 24 elsewhere, 24 restores the original layout) so alioth has room for APFS page-ins (316 MB shared in C2H, 2986 MB in C2I, no SIGBUS in C2I or C2J). |
 
 ### `osfmk/vm/vm_resident.c`
 

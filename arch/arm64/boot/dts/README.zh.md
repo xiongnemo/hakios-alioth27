@@ -58,7 +58,8 @@
 
 ## 设备包放在哪里
 
-本分支上有模拟器的设备包（`arch/arm64/boot/dts/qemu-virt`）、模板，以及一台由其维护者放在这里的手机的设备包：
+本分支包含模拟器（`arch/arm64/boot/dts/qemu-virt`）、模板和两款手机的设备包，
+分别是 `arch/arm64/boot/dts/alioth`（Redmi K40 / POCO F3，SM8250）和
 `arch/arm64/boot/dts/redmi-note-10-je`（小米 Redmi Note 10 JE，SM4350）。其他手机是仓库
 [`devices` 分支](https://github.com/oosexgang/xnu-kernel-qcom/tree/devices)上的设备包：每台一个目录，不含任何代码。
 它们按自己的节奏变化，在那里添加一台手机不需要碰内核。

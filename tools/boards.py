@@ -183,7 +183,8 @@ BOARD_SCHEMA = {
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
                'banner': (str, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
-    'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
+    'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True),
+             'zone_va_gb': (int, False), 'ramfs_map': (bool, False)},
 }
 # every key and section name with an underscore, as a word: what as_written() writes with dashes
 KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
@@ -892,6 +893,9 @@ def load(problems=None):
             problems.add(rel, 'feature "virtio" is an emulator\'s: not beside the features of a phone')
         if data.get('screen', {}).get('statusbar_leading_shift', 0) > 200:
             problems.add(f'{rel} [screen]', 'statusbar_leading_shift is in points: some tens, not hundreds')
+        zone_va_gb = data.get('boot', {}).get('zone_va_gb', 24)
+        if not 8 <= zone_va_gb <= 24:
+            problems.add(f'{rel} [boot]', 'zone-va-gb must be between 8 and 24')
         for argument in data.get('boot', {}).get('bootargs', []):
             if not re.fullmatch(r'[A-Za-z0-9_-]+(=\S*)?', argument):
                 problems.add(f'{rel} [boot]', f'bootargs: "{argument}" is not NAME or NAME=VALUE')
@@ -1025,6 +1029,11 @@ def table_text(socs, boards):
             f'\t\t.soc = {c_string(board["soc"])},',
             f'\t\t.features = {features},',
         ]
+        boot = board.get('boot', {})
+        if 'zone_va_gb' in boot:
+            out.append(f'\t\t.zone_va_gb = {boot["zone_va_gb"]},')
+        if boot.get('ramfs_map'):
+            out.append('\t\t.ramfs_map = true,')
         if clocks:
             out += [
                 '\t\t.clocks = {',

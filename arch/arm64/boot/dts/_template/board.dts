@@ -310,6 +310,8 @@
 	// How ./bench and darwin/tools/boot26.py (--board NAME) start this phone. Optional; when it is there, all three keys are.
 	// boot {
 		// fastboot-product = "codename"; // what `fastboot getvar product` must answer: the tool refuses any other phone
+		// zone-va-gb = <16>;          // optional kernel zone map in GB (8 to 24, default 24, override zone_va_gb=N)
+		// ramfs-map;                  // take ramfs slabs from IOKit's pageable map first (override ramfs_map=0)
 		// cpus = <8>;                  // how many cores the kernel is given
 		// bootargs = "cpufreq=1", "backlight=1"; // the boot arguments of a plain run, NAME or NAME=VALUE each;
 		//                              // `--boot-arg NAME=VALUE` adds to these or replaces one (Documentation/boot-args.md)

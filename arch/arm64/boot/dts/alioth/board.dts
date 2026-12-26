@@ -133,5 +133,9 @@
 		fastboot-product = "alioth";
 		cpus = <1>;
 		bootargs = <>;
+		// The 37-bit kernel ran out of shared addresses for IOSurfaces and page-ins with the 24 GB zone map.
+		// Keep the ramfs slabs off that range too. Explicit boot arguments take precedence over both defaults.
+		zone-va-gb = <16>;
+		ramfs-map;
 	};
 };
