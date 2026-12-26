@@ -42,6 +42,11 @@ including an interrupted compilation, fail verification.
 
 ## Add the UIKit bundle to a RAM test image
 
+Use `--predict` for the expected SHA256 without saving a second image. Compare
+it with the copy before a run. Leave the input files and the source image's
+modification time unchanged between calls. Omit both switches for a quick
+space check.
+
 The system image's existing `/Applications` directory is scanned at startup.
 Use a fresh RAM boot without a persistent LaunchServices database. The
 following Linux host commands require a C compiler, zlib, libcrypto, ldid,
@@ -50,7 +55,7 @@ and apfsprogs' apfsck on PATH. Keep all images and SDKs local.
 ```sh
 bundle=$OBJ/arc-check/ArcCheck.app
 python3 -I -B "$check/test_image.py" "$bundle"
-python3 -I -B "$check/system_image.py" "$base" "$bundle"
+python3 -I -B "$check/system_image.py" "$base" "$bundle" --predict
 python3 -I -B "$check/system_image.py" "$base" "$bundle" --output "$candidate"
 RC_JOBS="$check/rc.ui" bash darwin/userland/root26-darwin.sh
 ```

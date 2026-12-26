@@ -41,6 +41,7 @@ def image(work, app):
     run(writer, src, app, None)
     run(writer, src, app, out)
     assert src.stat().st_size == out.stat().st_size
+    assert run(writer, src, app, None, predict=True) == hashlib.sha256(out.read_bytes()).hexdigest()
     assert hashlib.sha256(src.read_bytes()).digest() == digest
     cmd = [sys.executable, '-I', '-B', stage['TOOLS'] / 'apfs.py', 'cat', out, '/Applications/Fixture0.app/payload']
     assert subprocess.check_output(cmd) == data

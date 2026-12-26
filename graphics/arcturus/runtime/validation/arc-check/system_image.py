@@ -93,7 +93,23 @@ def check_image(path, app, files):
         image.close()
 
 
-def stage(writer, source, app, output):
+def merged_blocks(base, size, changes):
+    base.seek(0)
+    offsets = sorted(changes, reverse=True)
+    pos = 0
+    while pos < size:
+        length = min(4 * 1024**2, size - pos)
+        chunk = bytearray(base.read(length))
+        if len(chunk) != length:
+            raise ValueError('short input')
+        while offsets and offsets[-1] < pos + length:
+            offset = offsets.pop()
+            chunk[offset-pos:offset-pos+BLOCK] = changes[offset]
+        yield chunk
+        pos += length
+
+
+def stage(writer, source, app, output, predict=False):
     files = inspect_bundle(app)
     if not source.is_file() or not 0 < source.stat().st_size < 2**32:
         raise ValueError('expected a regular test image under 4 GiB')
@@ -104,6 +120,14 @@ def stage(writer, source, app, output):
         changes = make_changes(writer, base, app)
         print(f'{app.name}: {len(changes)} changed blocks, {before.st_size} bytes in the image')
         if output is None:
+            if predict:
+                digest = hashlib.sha256()
+                for chunk in merged_blocks(base, before.st_size, changes):
+                    digest.update(chunk)
+                if os.fstat(base.fileno()).st_mtime_ns != before.st_mtime_ns:
+                    raise ValueError('source changed during digest')
+                print(f'{digest.hexdigest()}  expected image')
+                return digest.hexdigest()
             print('dry run, no new image')
             return
         if shutil.disk_usage(output.parent).free < before.st_size:
@@ -113,19 +137,9 @@ def stage(writer, source, app, output):
             partial = Path(directory) / 'candidate.apfs'
             digest = hashlib.sha256()
             with partial.open('xb') as out:
-                offsets = sorted(changes, reverse=True)
-                pos = 0
-                while pos < before.st_size:
-                    length = min(4 * 1024**2, before.st_size - pos)
-                    chunk = bytearray(base.read(length))
-                    if len(chunk) != length:
-                        raise ValueError('short input')
-                    while offsets and offsets[-1] < pos + length:
-                        offset = offsets.pop()
-                        chunk[offset-pos:offset-pos+BLOCK] = changes[offset]
+                for chunk in merged_blocks(base, before.st_size, changes):
                     out.write(chunk)
                     digest.update(chunk)
-                    pos += length
             if os.fstat(base.fileno()).st_mtime_ns != before.st_mtime_ns:
                 raise ValueError('source changed during copy')
             partial.chmod(0o600)
@@ -138,12 +152,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('system', type=Path)
     parser.add_argument('app', type=Path)
-    parser.add_argument('--output', type=Path, help='new path, omit to test space in APFS without making a copy')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--predict', action='store_true', help='stream the expected SHA256 without storing the image')
+    mode.add_argument('--output', type=Path, help='new path, omit to test space in APFS without making a copy')
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory() as directory:
             writer = compile_writer(Path(directory))
-            stage(writer, args.system, args.app, args.output)
+            stage(writer, args.system, args.app, args.output, args.predict)
     except (OSError, ValueError, subprocess.CalledProcessError, struct.error) as error:
         parser.exit(1, f'system_image: {error}\n')
 

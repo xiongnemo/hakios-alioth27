@@ -92,7 +92,8 @@ main(int argc, char **argv)
 	    memcmp(sb->apfs_formatted_by.id, "mkapfs.py (hakios)", sizeof("mkapfs.py (hakios)"))) {
 		require(EINVAL, "expected a test System image from mkapfs.py");
 	}
-	volume.now = (uint64_t)time(NULL) * 1000000000;
+	/* The same local input must produce the same blocks in a dry run and a later copy. */
+	volume.now = (uint64_t)st.st_mtime * 1000000000;
 	require(apfs_fs_lookup(&volume, APFS_ROOT_DIR_INO_NUM, "Applications", 12, &apps, &type), "Applications");
 	if (type != APFS_DT_DIR) require(ENOTDIR, "Applications");
 	add(apps, AT_FDCWD, argv[1]);
