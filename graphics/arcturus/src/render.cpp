@@ -1650,6 +1650,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
         if (maxIndices > 0xffffffffull) maxIndices = 0xffffffffull;
     }
+    if (draw.depthClipMode > 1) {
+        return refuse(why, "depth clip mode " + n(draw.depthClipMode) + ": MTLDepthClipMode is Clip 0 or Clamp 1");
+    }
     if (draw.cullMode > 2 || draw.winding > 1) {
         return refuse(why, "cull mode " + n(draw.cullMode) + ", winding " + n(draw.winding) + ": MTLCullMode is 0 to 2, MTLWinding 0 or 1");
     }
@@ -2154,7 +2157,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // registers 0 (has_legacy_pipeline_shading_rate); GRAS_SC_CNTL for sysmem (:3351-3380); PC_PRIMITIVE_CNTL_0 0 (the
     // first vertex provokes, no restart)
     if (o.rast) {
-        reg(stream, REG_A6XX_GRAS_CL_CNTL, grasClCntl());
+        // Clamp keeps primitives beyond either Z plane even without a depth attachment. GRAS and RB use the
+        // same sorted viewport endpoints below; leave XY clipping and the Metal [0, 1] convention alone.
+        const bool clamp = draw.depthClipMode == 1;
+        reg(stream, REG_A6XX_GRAS_CL_CNTL, grasClCntl(true, true, clamp, clamp, clamp));
         reg(stream, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0));
         reg(stream, REG_A6XX_VPC_POLYGON_MODE, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
         reg(stream, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
@@ -2226,6 +2232,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         const uint32_t depthCntl = pass.depth == nullptr ? 0u
                                    : (depthTest ? A6XX_RB_DEPTH_CNTL_Z_TEST_ENABLE | A6XX_RB_DEPTH_CNTL_Z_READ_ENABLE : 0u) |
                                          (depthTest && draw.depth.write ? A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE : 0u) |
+                                         (draw.depthClipMode == 1 ? A6XX_RB_DEPTH_CNTL_Z_CLAMP_ENABLE : 0u) |
                                          A6XX_RB_DEPTH_CNTL_ZFUNC(adreno_compare_func(draw.depth.compare));
         regs(stream, REG_A6XX_RB_DEPTH_PLANE_CNTL, {A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(zmode), depthCntl});   // ..., RB_DEPTH_CNTL
         regs(stream, REG_A6XX_GRAS_SU_DEPTH_CNTL, {depthTest && pass.depth != nullptr ? A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE : 0u,

@@ -489,6 +489,7 @@ struct arcturus_engine_render_pass {
 	 * attachment's STORE_ACTION says whether its samples are kept besides (Store 1) or not (DontCare 0) */
 	arcturus_engine_texture *resolve[8];
 	unsigned resolve_level[8];
+	unsigned depth_clip_mode;                 /* per draw: MTLDepthClipModeClip 0 (default), Clamp 1 */
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,

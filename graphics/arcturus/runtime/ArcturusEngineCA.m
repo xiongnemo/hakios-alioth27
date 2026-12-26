@@ -11447,13 +11447,13 @@ hm_prewarm_start(void)
 	}
 }
 
-/* Clip is Metal's default and what GRAS_CL_CNTL has (near and far clip enabled); clamping is a bit nothing sets yet */
 - (void)setDepthClipMode:(MTLDepthClipMode)mode
 {
-	if (mode != MTLDepthClipModeClip) {
-		HM_ONCE("depth clip mode %lu (clamp) was set; step one clips, and without a depth attachment the difference is not visible\n",
-			(unsigned long)mode);
+	if (mode != MTLDepthClipModeClip && mode != MTLDepthClipModeClamp) {
+		snprintf(_refused, sizeof(_refused), "invalid depth clip mode %lu", (unsigned long)mode);
+		return;
 	}
+	_pass.depth_clip_mode = (unsigned)mode;
 }
 
 /* The depth test each later draw runs (nil: Metal's default, no test). A foreign object fails the next draw by name;

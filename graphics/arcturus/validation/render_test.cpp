@@ -3811,6 +3811,38 @@ TEST(a_depth32float_texture_is_tiled_and_an_attachment_only) {
     }
 }
 
+TEST(depth_clamp_keeps_both_z_planes_and_resets_to_clip_on_the_next_draw) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto d = depthTarget(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Draw dr = wholeDraw();
+    dr.viewport.znear = 0.75;  // reversed depth, sorted only for the clamp registers
+    dr.viewport.zfar = 0.25;
+    for (bool attached : {false, true}) {
+        pass.depth = attached ? d.get() : nullptr;
+        dr.depth = DepthState{7, attached};  // Always, write when attached, as in the far-plane probe
+        for (uint32_t mode : {0u, 1u, 0u}) {
+            dr.depthClipMode = mode;
+            Encoded e(r, flatProgram(), pass, dr);
+            CHECK(e.ok);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_CNTL), mode ? 0xe6u : 0xc0u);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_Z_CLAMP_MIN), fui(0.25f));
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_Z_CLAMP_MAX), fui(0.75f));
+            CHECK_EQ(e.reg(REG_A6XX_RB_Z_CLAMP_MIN), fui(0.25f));
+            CHECK_EQ(e.reg(REG_A6XX_RB_Z_CLAMP_MAX), fui(0.75f));
+            CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_CNTL), attached ? (mode ? 0x7fu : 0x5fu) : 0u);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_DEPTH_CNTL), attached ? 1u : 0u);
+        }
+    }
+    dr.depthClipMode = 2;
+    Encoded bad(r, flatProgram(), pass, dr);
+    CHECK(!bad.ok);
+    expectRefusal(bad.error, "depth clip mode 2: MTLDepthClipMode is Clip 0 or Clamp 1");
+}
+
 TEST(a_draw_tests_and_writes_depth_through_its_attachment) {
     using namespace a6xx;
     Rig r;
