@@ -1818,6 +1818,28 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
       return true;
    }
+   /* A reversed uchar2/4 bitcast can arrive as llvm.bswap. Swap adjacent
+    * bytes first and then the two halves of each 32-bit element. */
+   if (!strncmp(name, "llvm.bswap.", 11)) {
+      unsigned bits = air_nir_bit_size(c, in->base.type);
+      if (in->num_operands != 2 || air_type_scalar(in->base.type)->kind != AIR_TYPE_INT ||
+          (bits != 16 && bits != 32))
+         return air_error(c, "intrinsic: %s requires 16- or 32-bit integers", name);
+      nir_def *x = air_get_ssa(c, in->operands[1]);
+      if (!x)
+         return false;
+      if (x->bit_size != bits)
+         return air_error(c, "intrinsic: %s input and result widths differ", name);
+      nir_def *lo = bits == 32 ? nir_iand_imm(&c->b, x, 0x00ff00ff) : x;
+      nir_def *hi = nir_ushr_imm(&c->b, x, 8);
+      if (bits == 32)
+         hi = nir_iand_imm(&c->b, hi, 0x00ff00ff);
+      nir_def *r = nir_ior(&c->b, nir_ishl_imm(&c->b, lo, 8), hi);
+      if (bits == 32)
+         r = nir_ior(&c->b, nir_ishl_imm(&c->b, r, 16), nir_ushr_imm(&c->b, r, 16));
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
    /* LLVM's integer minimum and maximum, which a later Metal compiler writes where an earlier wrote a compare
     * and a select (iOS 27.2's stroke_arc_instanced_vert_*: llvm.umax.i32(n, 1)); scalars and vectors alike */
    static const struct { const char *prefix; nir_op op; } minmax[] = {
