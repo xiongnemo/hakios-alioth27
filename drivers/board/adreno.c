@@ -2859,10 +2859,35 @@ static const uint32_t cp_protect[] = {
 	PROTECT_NORDWR(0x1f8c0, 0x0000),        /* (the last: to the end, LAST_SPAN_INF_RANGE) */
 };
 
+/*
+ * The A650's (chip 6.5.x, SM8250): Linux's a650_protect_regs, the same 48 slots and the same way of writing them, the
+ * ranges its own -- no LPAC block (0x0d000), and others that end elsewhere (0x0ae50, 0x0b608, 0x0be20, 0x1a800,
+ * 0x1c800). The A660's table would leave registers of the A650 open and close others that are not where it thinks.
+ * (The 16.5 port's driver protects nothing on the Redmi K40; this is what Linux runs the A650 with.)
+ */
+static const uint32_t cp_protect_a650[] = {
+	PROTECT_RDONLY(0x00000, 0x04ff), PROTECT_RDONLY(0x00501, 0x0005), PROTECT_RDONLY(0x0050b, 0x02f4),
+	PROTECT_NORDWR(0x0050e, 0x0000), PROTECT_NORDWR(0x00510, 0x0000), PROTECT_NORDWR(0x00534, 0x0000),
+	PROTECT_NORDWR(0x00800, 0x0082), PROTECT_NORDWR(0x008a0, 0x0008), PROTECT_NORDWR(0x008ab, 0x0024),
+	PROTECT_RDONLY(0x008de, 0x00ae), PROTECT_NORDWR(0x00900, 0x004d), PROTECT_NORDWR(0x0098d, 0x0272),
+	PROTECT_NORDWR(0x00e00, 0x0001), PROTECT_NORDWR(0x00e03, 0x000c), PROTECT_NORDWR(0x03c00, 0x00c3),
+	PROTECT_RDONLY(0x03cc4, 0x1fff), PROTECT_NORDWR(0x08630, 0x01cf), PROTECT_NORDWR(0x08e00, 0x0000),
+	PROTECT_NORDWR(0x08e08, 0x0000), PROTECT_NORDWR(0x08e50, 0x001f), PROTECT_NORDWR(0x08e80, 0x027f),
+	PROTECT_NORDWR(0x09624, 0x01db), PROTECT_NORDWR(0x09e60, 0x0011), PROTECT_NORDWR(0x09e78, 0x0187),
+	PROTECT_NORDWR(0x0a630, 0x01cf), PROTECT_NORDWR(0x0ae02, 0x0000), PROTECT_NORDWR(0x0ae50, 0x032f),
+	PROTECT_NORDWR(0x0b604, 0x0000), PROTECT_NORDWR(0x0b608, 0x0007), PROTECT_NORDWR(0x0be02, 0x0001),
+	PROTECT_NORDWR(0x0be20, 0x17df), PROTECT_NORDWR(0x0f000, 0x0bff), PROTECT_RDONLY(0x0fc00, 0x1fff),
+	PROTECT_NORDWR(0x18400, 0x1fff), PROTECT_NORDWR(0x1a800, 0x1fff), PROTECT_NORDWR(0x1c800, 0x1fff),
+	PROTECT_NORDWR(0x1f400, 0x0443), PROTECT_RDONLY(0x1f844, 0x007b), PROTECT_NORDWR(0x1f887, 0x001b),
+	PROTECT_NORDWR(0x1f8c0, 0x0000),        /* (the last: to the end, LAST_SPAN_INF_RANGE) */
+};
+
 static void
 core_protect(void)
 {
-	const unsigned count = sizeof(cp_protect) / sizeof(cp_protect[0]);
+	const uint32_t *table = GPU_IS_A650 ? cp_protect_a650 : cp_protect;
+	const unsigned count = GPU_IS_A650 ? sizeof(cp_protect_a650) / sizeof(cp_protect_a650[0]) :
+	    sizeof(cp_protect) / sizeof(cp_protect[0]);
 	uint32_t protect = 1;
 
 	PE_parse_boot_argn("adreno_protect", &protect, sizeof(protect));
@@ -2871,9 +2896,9 @@ core_protect(void)
 	}
 	put(&gpu, "cp_protect_cntl", CP_PROTECT_CNTL, 1u << 3 | 1u << 1 | 1u << 0);     /* infinite last span, fault, on */
 	for (unsigned i = 0; i + 1 < count; i++) {
-		put(&gpu, "cp_protect", CP_PROTECT(i), cp_protect[i]);
+		put(&gpu, "cp_protect", CP_PROTECT(i), table[i]);
 	}
-	put(&gpu, "cp_protect", CP_PROTECT(CP_PROTECT_SLOTS - 1), cp_protect[count - 1]);
+	put(&gpu, "cp_protect", CP_PROTECT(CP_PROTECT_SLOTS - 1), table[count - 1]);
 }
 
 static bool
