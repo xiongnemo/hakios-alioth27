@@ -1916,6 +1916,20 @@ hm_layered(unsigned type)
 	return type == MTLTextureType2DArray || type == MTLTextureTypeCube || type == MTLTextureType1DArray || type == MTLTextureTypeCubeArray;
 }
 
+/* Return zero for an invalid cube. Check the face count before multiplying or narrowing a
+ * descriptor's NSUInteger. Creation and heap sizing must agree on the core's 2048-layer limit. */
+static unsigned
+hm_cube_faces(MTLTextureDescriptor *descriptor)
+{
+	const NSUInteger count = [descriptor arrayLength];
+
+	if (count == 0 || count > 2048 / 6 || ([descriptor textureType] == MTLTextureTypeCube && count != 1) ||
+	    [descriptor width] != [descriptor height]) {
+		return 0;
+	}
+	return (unsigned)count * 6;
+}
+
 @implementation ArcturusHeap
 /* MPS asks a heap Apple's SPI (-protectionOptions first, which raised and took mediaserverd down once heaps were sized
  * and made): what MTLHeapSPI declares is answered or named by the forwarding below, never an unrecognized selector */
@@ -5440,8 +5454,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 			    [descriptor pixelFormat] == MTLPixelFormatRGB9E5Float ||
 			    (arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1))) {
 				usage = MTLTextureUsageShaderRead;   /* only a sampling view is available */
-			} else if ([descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureTypeCubeArray ||
-				   [descriptor textureType] == MTLTextureType1DArray) {
+			} else if ([descriptor textureType] == MTLTextureTypeCubeArray || [descriptor textureType] == MTLTextureType1DArray) {
 				/* their faces and layers are drawn into and sampled; a kernel does not store into them here */
 				usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 			}
@@ -5504,7 +5517,10 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		 * are its faces, six a cube, as Metal's slice numbering has them; a 1D array is one row high */
 		const MTLTextureType type = [descriptor textureType];
 		const BOOL faces = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
-		const NSUInteger layers = type == MTLTextureTypeCube ? 6 : [descriptor arrayLength] * (faces ? 6 : 1);
+		const NSUInteger layers = faces ? hm_cube_faces(descriptor) : [descriptor arrayLength];
+		if (faces && layers == 0) {
+			return hm_refuse_texture(@"a cube needs six square faces per cube and at most 2048 faces in total");
+		}
 		texture = arcturus_engine_texture_new_layered(_gpu, (unsigned)type, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 							   faces ? (unsigned)[descriptor width] : type == MTLTextureType1DArray ? 1 : (unsigned)[descriptor height],
 							   (unsigned)layers, (unsigned)[descriptor mipmapLevelCount], (unsigned)usage);
@@ -5956,7 +5972,7 @@ hm_refuse_sampler(NSString *why)
 	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
 			   [descriptor pixelFormat] == MTLPixelFormatStencil8;
 	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray ? (unsigned)[descriptor arrayLength] :
-				type == MTLTextureTypeCubeArray ? (unsigned)[descriptor arrayLength] * 6 : type == MTLTextureTypeCube ? 6 :
+				type == MTLTextureTypeCubeArray || type == MTLTextureTypeCube ? hm_cube_faces(descriptor) :
 				type == MTLTextureType3D ? (unsigned)[descriptor depth] : 1;
 	uint64_t bytes = 0;
 

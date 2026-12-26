@@ -3200,15 +3200,19 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
-      /* A texture the shader writes is an image to Gallium, with its own
-       * binding space; one it only samples or reads is a sampler view.
-       */
+      /* A compute read of a cube by integer (x, y, face) needs an image load.
+       * A direction sample still uses the cube sampler. Restrict this rule to
+       * direct cube arguments: cube arrays have a different layer contract. */
+      const char *tn = md_key_str(node, "air.arg_type_name");
+      bool cube_read = c->nir->info.stage == MESA_SHADER_COMPUTE &&
+                       read && !sample && !write && tn && !strncmp(tn, "texturecube<", 12);
+      bool image = write || cube_read;
       struct air_ptr p = {
          .class = AIR_PTR_TEXTURE,
          .binding = index,
-         .is_image = write,
+         .is_image = image,
       };
-      struct air_resource *r = add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
+      struct air_resource *r = add_resource(c, image ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
                                             sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
       return note_computed_location(c, node, param, r);

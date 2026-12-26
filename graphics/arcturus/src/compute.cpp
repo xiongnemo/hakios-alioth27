@@ -221,14 +221,15 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             return refuse(why, std::string(k.name) + ": no texture bound at index " + n(i));
         }
         const Texture* tex = bindings.textures[i];
-        // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts (and a cube's
-        // faces, but Metal has no writable cube in a kernel's signature that reaches here as one); a sampled texture is
-        // read through the same descriptor a draw uses, so every type a draw takes
-        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D;
+        // Cube images take integer (x, y, face) through a six-layer 2D storage view. Keep the ordinary
+        // cube sampling descriptor (direction, one cube) separate, and never accept an array as one cube.
+        const bool cube = tex->type() == TextureType::kCube && tex->depth() == 6;
+        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray ||
+                              tex->type() == TextureType::k3D || cube;
         if (!tex->isShaped(t) || (t.kind == kTexImage && !storable)) {
             return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as " + dimName(t) + (t.kind == kTexImage ? " image" : "") +
                                    "; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +
-                                   ": a kernel stores into 2D, 2D-array and 3D textures and samples every type, each as itself");
+                                   ": a kernel stores into 2D, 2D-array, 3D and single cube textures and samples every type, each as itself");
         }
         if (t.element != tex->info().element) {
             return refuse(why, "texture " + n(i) + " is " + tex->info().name + " (" + elementName(tex->info().element) + "); " + k.name +

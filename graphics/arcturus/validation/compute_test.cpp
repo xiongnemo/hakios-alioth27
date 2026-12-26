@@ -838,6 +838,77 @@ TEST(a_kernel_samples_a_texture_past_slot_15_through_the_32_slot_tables) {
     }
 }
 
+TEST(cube_images_have_six_faces_and_do_not_alias_cube_arrays) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+    TextureDesc desc;
+    desc.type = TextureType::kCube;
+    desc.format = PixelFormat::kRGBA8Unorm;
+    desc.width = desc.height = 8;
+    desc.depth = 6;
+    desc.usage = kTextureUsageRead | kTextureUsageWrite;
+    auto cube = Texture::make(*r.gpu, desc, &why);
+    desc.usage = kTextureUsageRead;
+    auto readOnly = Texture::make(*r.gpu, desc, &why);
+    desc.depth = 7;
+    CHECK(!Texture::make(*r.gpu, desc, &why));
+    desc.depth = 6;
+    desc.width = 7;
+    CHECK(!Texture::make(*r.gpu, desc, &why));
+    desc.width = 8;
+    desc.type = TextureType::kCubeArray;
+    desc.depth = 6 * 342;
+    CHECK(!Texture::make(*r.gpu, desc, &why));
+    desc.depth = 12;
+    auto array = Texture::make(*r.gpu, desc, &why);
+    desc.usage |= kTextureUsageWrite;
+    CHECK(!Texture::make(*r.gpu, desc, &why));
+    CHECK(cube && array && readOnly);
+    if (!cube || !array || !readOnly) return;
+    auto second = Texture::view(array, desc.format, TextureType::kCube, 0, 1, 6, 6, &why);
+    CHECK(second && second->gpuAddress() == array->gpuAddress() + 6 * array->sliceBytes());
+    CHECK(!Texture::view(array, desc.format, TextureType::kCube, 0, 1, 7, 6, &why));
+    CHECK(!Texture::view(array, desc.format, TextureType::kCube, 0, 1, 0xffffffffu, 6, &why));
+    Kernel k = texFillLike();
+    auto& t = k.textures[0];
+    t.dim = kTexDimCube;
+    t.element = kElemFloat;
+    CHECK(has(refused(r, k, bind({}, {readOnly.get()})), "without shader-write usage"));
+    CHECK(has(refused(r, k, bind({}, {array.get()})), "type 6"));
+    t.isArray = 1;
+    CHECK(has(refused(r, k, bind({}, {cube.get()})), "type 5"));
+    CHECK(has(refused(r, k, bind({}, {array.get()})), "type 6"));
+    t.isArray = 0;
+    for (bool write : {true, false}) {
+        t.write = write;
+        t.read = !write;
+        auto* target = write ? cube.get() : readOnly.get();
+        auto stats = dispatched(r, k, bind({}, {target}));
+        CHECK_EQ(stats.lastDispatch.ibo.size(), size_t(1));
+        if (stats.lastDispatch.ibo.empty()) continue;
+        const auto& d = stats.lastDispatch.ibo[0];
+        CHECK_EQ(fieldOf(d.dword[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT), uint32_t(A6XX_TEX_2D));
+        CHECK_EQ(fieldOf(d.dword[5], A6XX_TEX_CONST_5_DEPTH__MASK, A6XX_TEX_CONST_5_DEPTH__SHIFT), 6u);
+        CHECK_EQ(uint64_t(fieldOf(d.dword[3], A6XX_TEX_CONST_3_ARRAY_PITCH__MASK, A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT))
+                     << A6XX_TEX_CONST_3_ARRAY_PITCH__SCALE, target->sliceBytes());
+        CHECK_EQ(d.dword[4], uint32_t(target->gpuAddress()));
+        CHECK_EQ(fieldOf(d.dword[0], A6XX_TEX_CONST_0_FMT__MASK, A6XX_TEX_CONST_0_FMT__SHIFT), uint32_t(FMT6_8_8_8_8_UNORM));
+    }
+    // Verify independent rows, guard the final face and leave face zero intact.
+    uint32_t pixel = 0;
+    for (uint32_t face = 0; face != 6; face++) {
+        pixel = 0xff000000u | (face * 40u << 16) | 0x0307u;
+        CHECK(cube->replaceSlices(0, 7, 3, face, 1, 1, 1, &pixel, 4, 4, &why));
+    }
+    CHECK(!cube->replaceSlices(0, 7, 3, 6, 1, 1, 1, &pixel, 4, 4, &why));
+    CHECK(!cube->readSlices(0, 7, 3, 0xffffffffu, 1, 1, 1, &pixel, 4, 4, &why));
+    for (uint32_t face = 0; face != 6; face++) {
+        CHECK(cube->readSlices(0, 7, 3, face, 1, 1, 1, &pixel, 4, 4, &why));
+        CHECK_EQ(pixel, 0xff000000u | (face * 40u << 16) | 0x0307u);
+    }
+}
+
 TEST(an_image_kernel_stores_into_a_2d_array_or_a_3d_texture_through_a_layered_descriptor) {
     // ir3 stores to both as stib.3d with the layer as z (tex_fill_arr, tex_fill_3d): what keeps layer z apart from layer
     // 0 is the descriptor's ARRAY_PITCH and DEPTH alone, so those are what is checked -- against the texture's own slice

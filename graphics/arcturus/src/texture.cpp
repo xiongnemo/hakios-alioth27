@@ -423,18 +423,17 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     // (a slice texture is sampled or stored by a kernel, and may be drawn into a slice at a time: the slices are 2D layouts
     // like any target, and a kernel's store reaches slice z through the storage view's ARRAY_PITCH -- a 1D array's
-    // through its rows, storageDescriptor says why. A cube is not stored: a kernel addressing one is refused at its
-    // dispatch, so its usage stays what is served)
-    const uint32_t sliceUsage = desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray
+    // through its rows. A single cube's storage view has six layers. Cube array images are not served.)
+    const uint32_t sliceUsage = desc.type == TextureType::kCubeArray
                                     ? kTextureUsageRead | kTextureUsageRenderTarget
-                                                               : kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+                                    : kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
     // (a depth 2D array -- a shadow map's cascades -- is each layer a tiled depth plane, drawn into and sampled: one level,
     // no stencil plane; what the depth check above already asked of its usage)
     const bool depthArray = info->depth && !info->stencil && desc.type == TextureType::k2DArray && desc.mipLevels == 1 && desc.samples == 1;
     if (slices && !depthArray && (info->depth || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
                    (desc.usage & ~sliceUsage) != 0)) {
-        refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
-                        ": one of an uncompressed colour format, sampled (1)" + (desc.type == TextureType::kCube ? "" : " or stored by a kernel (2)") +
+        refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : desc.type == TextureType::kCubeArray ? "cube array " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
+                        ": one of an uncompressed colour format, sampled (1)" + (desc.type == TextureType::kCubeArray ? "" : " or stored by a kernel (2)") +
                         ", and drawn into a slice at a time too (4), is served");
         return false;
     }

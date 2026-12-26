@@ -316,6 +316,22 @@ const Resource* resourceAt(const CompiledKernel& k, Resource::Kind kind, uint32_
 }
 }  // namespace
 
+TEST(compiler_reads_and_writes_cube_faces_as_images) {
+    if (!hasCompiler()) return;
+    auto k = compiled("tex_cube_copy");
+    CHECK(k != nullptr);
+    if (!k) return;
+    CHECK_EQ(k->kernel.numTextureSlots, 0u);
+    CHECK(resourceAt(*k, Resource::kImage, 0));
+    CHECK(resourceAt(*k, Resource::kImage, 1));
+    for (unsigned i = 0; i < 2; i++) {
+        const auto& t = k->kernel.textures[i];
+        CHECK(t.kind == kTexImage && t.dim == kTexDimCube && !t.isArray);
+        CHECK(t.element == kElemFloat && t.bits == 32);
+        CHECK(t.write == (i == 0) && t.read == (i == 1));
+    }
+}
+
 TEST(compiler_reads_the_image_only_kernel_off_the_nir) {
     if (!hasCompiler()) return;
     auto k = compiled("tex_fill");
