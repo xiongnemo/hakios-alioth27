@@ -7135,6 +7135,8 @@ TEST(each_profiled_pass_says_why_it_was_drawn_in_sysmem) {
         auto cb = r.queue->commandBuffer();
         cb->setProfile(true);
         cb->setGmem(false);
+        cb->setGmemMinDraws(32);  // the plug-in default must still allow an explicit sysmem-only run
+        cb->setGmemBinning(true);
         CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
         cb->commit();
         cb->waitUntilCompleted();

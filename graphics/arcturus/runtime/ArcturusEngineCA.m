@@ -674,6 +674,7 @@ static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled ren
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
 static int hm_sync_prog(void);                        /* metal_sync_prog=0/1: a wait for idle where a draw's program changes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
+static unsigned hm_gmem_draws(void);
 static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N: tile cap for single-sample GMEM */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
 - (void)hakiosRefreshShadow;
@@ -7208,10 +7209,19 @@ hm_touch_lat_on(void)
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
-		arcturus_engine_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
+		/* The draw threshold selects passes only after GMEM has been enabled. */
+		const BOOL gmem = hm_gmem_on();
+		const BOOL binning = gmem && hm_binning_on();
+		arcturus_engine_cb_set_gmem(_cb, gmem);
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
-		arcturus_engine_cb_set_gmem_binning(_cb, hm_binning_on());
+		arcturus_engine_cb_set_gmem_binning(_cb, binning);
+		if (hm_fps_on()) {
+			static dispatch_once_t report;
+			dispatch_once(&report, ^{
+				hm_print("first command buffer: gmem=%d binning=%d min_draws=%u\n", (int)gmem, (int)binning, hm_gmem_draws());
+			});
+		}
 		if (hm_sync_prog() >= 0) {
 			arcturus_engine_cb_set_sync_prog(_cb, hm_sync_prog());
 		}
@@ -7832,11 +7842,7 @@ static struct {
 	unsigned binnedPasses;   /* of the GMEM passes, those binned (arcturus_engine_cb_binned_passes) */
 } hm_fps = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {{0, 0, 0, 0, 0, 0}}, 0, "", {{"", 0, 0}}, NO, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0, {0}, {{0, 0, 0, 0}} };
 
-/* boot-arg metal_gmem=1: tiled rendering (render::Options::gmem) for a pass that can have it, GMEM or sysmem chosen by
- * what each cost such passes before (arcturus_engine_cb_set_gmem_tuned). Off by default: for CoreAnimation it won nothing
- * -- a pass of 23 draws took the GPU 5 ms in GMEM against 0.13 in sysmem, and SpringBoard's tour as a whole 7.1 ms a
- * command buffer against 6.5 -- since its passes touch little of the screen and read it back through framebuffer fetch,
- * which the texture unit does from GMEM at a quarter of its rate from memory. A game blending whole screens gains. */
+/* Hybrid rendering is on by default. metal_gmem=0 forces sysmem even with a nonzero draw threshold. */
 static BOOL
 hm_gmem_on(void)
 {
@@ -7984,7 +7990,7 @@ hm_gmem_off(void)
 }
 
 /* boot-arg metal_gmem_draws=N: GMEM for a pass whose like had at least N draws in the frame before
- * (arcturus_engine_cb_set_gmem_min_draws), sysmem for the rest; 56 when not given, 0 turns it off. SpringBoard's tour: its
+ * (arcturus_engine_cb_set_gmem_min_draws), sysmem for the rest. The default is 32, and 0 removes the threshold. SpringBoard's tour: its
  * heavy passes in GMEM 14 ms where 80 draws took 12 to 32 in sysmem, 18 where 141 took 19 to 23, the light ones left
  * in sysmem, the GPU's whole time the same (4.48 s against 4.43). */
 static unsigned
