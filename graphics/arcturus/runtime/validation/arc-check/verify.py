@@ -29,10 +29,22 @@ def expected(mode):
 
 
 def verify(lines, mode):
-    required = iter(expected(mode))
-    want = next(required)
-    pid = None
+    # The loader writes the tail of a ring first, then replays saved lines and
+    # the kernel message buffer. A late PASS in the tail may precede BEGIN.
+    want = list(expected(mode))
+    device = want[1]
+    sections = [[]]
+    pid = failure = None
+    started = False
     for line in lines:
+        if line.startswith('== XNULOADER run'):
+            if started or pid is not None:
+                raise ValueError('multiple boots in one capture')
+            started = True
+        if line.startswith(('--- kept lines ', '--- end of kept lines ',
+                            '--- kernel message buffer ', '== END OF LOG ==')):
+            sections.append([])
+            continue
         m = re.search(r'ArcCheck\[(\d+)\] ((?:BEGIN|END|PASS|FAIL|SKIP|BACKGROUND) .+)', line)
         if not m:
             continue
@@ -41,18 +53,37 @@ def verify(lines, mode):
             pid = current
         elif current != pid:
             raise ValueError('multiple processes in one capture')
-        if marker.startswith('FAIL ') or marker.endswith(' FAIL'):
-            raise ValueError(marker)
-        if not want:
+        if marker.startswith('FAIL '):
+            raise ValueError(marker[5:])
+        if marker.endswith(' FAIL'):
+            failure = marker
+        if marker.startswith('BEGIN compute '):
             continue
-        if marker == want or (want.startswith('PASS device ') and marker.startswith(want)):
-            want = next(required, None)
-        elif marker.startswith('BEGIN compute '):
-            continue
-        else:
-            raise ValueError(f'expected {want!r}, saw {marker!r}')
-    if want:
-        raise ValueError(f'missing {want!r}')
+        if marker.startswith(device + ' '):
+            marker = device
+        sections[-1].append(marker)
+    if failure:
+        raise ValueError(failure)
+
+    # Never supply a missing marker. Allow a truncated kept prefix only
+    # when the ring covers its end and every remaining step of the same run.
+    prefix = suffix = matched = 0
+    for section in sections:
+        common = 0
+        for step, found in zip(want, section):
+            if step != found:
+                break
+            common += 1
+        if common == len(want):
+            return
+        matched = max(matched, common)
+        if common == len(section):
+            prefix = max(prefix, common)
+        if section == want[-len(section):]:
+            suffix = max(suffix, len(section))
+    if prefix + suffix > len(want):
+        return
+    raise ValueError(f'incomplete or out of order at {want[matched]!r}')
 
 
 def field(path):
