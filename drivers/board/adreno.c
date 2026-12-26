@@ -134,8 +134,12 @@ fw_name(const char *rest)
  * the A650 (6.5.x, GEN3: SM8250) has none of it, and nothing of it is read or written there (gpucc-sm8250.c). Nor
  * are the 3D core's registers that Linux's a6xx_hw_init writes for the A660 family alone (adreno_is_a660_family):
  * CP_LPAC_PROG_FIFO_SIZE, CP_CHICKEN_DBG and the second RBBM_GBIF_CLIENT_QOS_CNTL.
+ * So the A650 is told apart by its chip ID, 0x0605xxxx, and every other chip keeps the A660 family's sequence: the
+ * 7c+ Gen 3 (Adreno 642L, chip 0x06030500, this driver's first GPU: GPU_CHIP_ID below) is of the family too, for
+ * Linux (adreno_is_a660_family: adreno_is_7c3) and here, though its second number is 3.
  */
-#define GPU_IS_A660_FAMILY      (gpu_profile == NULL || (gpu_profile->chip_id >> 16 & 0xff) >= 6)
+#define GPU_IS_A650             (gpu_profile != NULL && (gpu_profile->chip_id >> 16) == 0x0605)
+#define GPU_IS_A660_FAMILY      (!GPU_IS_A650)
 #define GPUCC_HAS_HUB           GPU_IS_A660_FAMILY
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
