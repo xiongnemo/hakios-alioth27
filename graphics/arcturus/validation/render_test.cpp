@@ -448,7 +448,12 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         }
         p = handProgram();
         p.vs.clipMask = 1;
-        refused(r, p, pass, d, "hand_vs writes clip or cull distances: not served");
+        refused(r, p, pass, d, "the vertex clip mask has no matching full-precision output");
+        p.vs.outputs[p.vs.numOutputs++] = StageOutput{17, 4, 1, 0};
+        refused(r, p, pass, d, "the vertex clip mask has no matching full-precision output");
+        p = handProgram();
+        p.vs.cullMask = 1;
+        refused(r, p, pass, d, "hand_vs writes cull distances: not served");
         p = handProgram();
         p.vs.writesLayer = 1;
         refused(r, p, pass, d, "hand_vs writes a layer or viewport index: not served");
@@ -937,6 +942,34 @@ TEST(render_encodes_the_first_triangles_registers) {
         CHECK_EQ(e.find(CP_WAIT_MEM_GTE, cache), cache + 5);
         CHECK_EQ(e.findEvent(RB_DONE_TS), size_t(-1));
         CHECK_EQ(e.find(CP_WAIT_MEM_GTE, cache) + 5, w.size());   // and nothing after the last wait
+    }
+}
+
+// One or two distances occupy the low vector. Six use both vectors. All three units must agree on the mask
+// and the next regular draw must clear it (covered by the position-only register checks above).
+TEST(render_encodes_clip_distances_in_vpc_gras_and_pc) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    for (unsigned count : {1u, 2u, 6u, 8u}) {
+        auto p = handProgram();
+        const uint32_t mask = (1u << count) - 1;
+        p.vs.clipMask = uint8_t(mask);
+        p.vs.k.maxReg = 3;
+        p.vs.outputs[p.vs.numOutputs++] = StageOutput{17, 8, 0, 0};
+        if (count > 4) p.vs.outputs[p.vs.numOutputs++] = StageOutput{18, 12, 0, 0};
+        Encoded e(r, p, pass, wholeDraw(3));
+        CHECK(e.ok);
+        const uint32_t clip = mask | (4u << 8) | ((count > 4 ? 8u : 0xffu) << 16);
+        CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL), clip);
+        CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL_V2), clip);
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_VS_CL_CNTL), mask);
+        CHECK_EQ(e.reg(REG_A6XX_PC_VS_OUT_CNTL), (mask << 16) | (4u + count));
+        CHECK_EQ(e.reg(regSpVsVpcDstReg(0)), count > 4 ? 0x00080400u : 0x00000400u);
+        CHECK_EQ(e.reg(regSpVsOutReg(0)), 0x00080f01u | ((mask & 0xf) << 24));
+        if (count > 4) CHECK_EQ(e.reg(regSpVsOutReg(1)), 0x0cu | ((mask >> 4) << 8));
     }
 }
 

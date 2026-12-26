@@ -104,7 +104,7 @@ struct Stage {
     uint32_t instanceIdRegid; // SYSTEM_VALUE_INSTANCE_ID -> VFD_CONTROL_1.REGID4INST
     uint32_t positionRegid;   // VARYING_SLOT_POS -> the linkage's position entry, VPC_VS_PACK.POSITIONLOC; refused when kRegidNone
     uint32_t pointSizeRegid;  // VARYING_SLOT_PSIZ; refused when valid
-    uint8_t clipMask, cullMask, writesLayer, writesViewport;   // refused when non-zero
+    uint8_t clipMask, cullMask, writesLayer, writesViewport;   // only clip distances are supported here
 
     // --- a fragment stage ---
     uint32_t totalIn;         // fs->total_in: VPC_CNTL_0.NUMNONPOSVAR and .VARYING, SP_FS_CTRL_REG0.VARYING, HLSQ_FS_CNTL_0.VARYINGS, RB_RENDER_CONTROL0.UNK10
@@ -139,6 +139,7 @@ struct Linkage {
     uint32_t interpMode[8];   // VPC_VARYING_INTERP_MODE[i]: 2 bits a component at inloc*2, INTERP_FLAT where the FS input is flat; else 0 (smooth)
     uint32_t psReplMode[8];   // VPC_VARYING_PS_REPL_MODE[i]: zeros (no point sprites); written as fd6 writes them, all eight
     uint32_t mrtComponents;   // SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS: 0xf per colour output written
+    uint32_t clipLoc[2] = {0xff, 0xff}; // VPC_VS_CLIP_CNTL: distances 0..3 and 4..7, after position and point size
     uint32_t psizeLoc = 0xff; // VPC_VS_PACK.PSIZELOC: the VS's [[point_size]], linked after the position (0xff: none written)
 };
 

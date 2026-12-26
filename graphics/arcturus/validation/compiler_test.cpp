@@ -832,6 +832,42 @@ TEST(compiler_refuses_a_kernel_as_a_stage_and_a_stage_as_a_kernel) {
     CHECK(why.find("the front end refused it") != std::string::npos);
 }
 
+// AIR [1 x float] and [2 x float] returns must survive lowering and reach the hardware link even with
+// no fragment inputs. linkProgram compares the table with Mesa's ir3_link_add on the compiled registers.
+TEST(compiler_links_vertex_clip_distances_after_position) {
+    if (!hasCompiler()) return;
+    std::string why;
+    auto compile = [&](const char* name) -> std::shared_ptr<CompiledStage> {
+        auto bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) return nullptr;
+        return compileStage(bc.data(), bc.size(), &why);
+    };
+    auto fs = compile("tri_flat_fs");
+    CHECK(fs);
+    if (!fs) return;
+    for (unsigned n : {1u, 2u}) {
+        auto vs = compile(n == 1 ? "tri_clip1_vs" : "tri_clip2_vs");
+        CHECK(vs);
+        if (!vs) continue;
+        const unsigned mask = (1u << n) - 1;
+        CHECK_EQ(vs->stage.clipMask, mask);
+        CHECK_EQ(vs->stage.cullMask, 0u);
+        auto p = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
+        CHECK(p);
+        if (!p) continue;
+        const auto& link = p->program.link;
+        CHECK_EQ(link.cnt, 2u);
+        CHECK_EQ(link.var[1].slot, 17u);
+        CHECK_EQ(link.var[1].compmask, mask);
+        CHECK_EQ(link.var[1].loc, 4u);
+        CHECK_EQ(link.clipLoc[0], 4u);
+        CHECK_EQ(link.clipLoc[1], 0xffu);
+        CHECK_EQ(link.maxLoc, 4 + n);
+        CHECK_EQ(link.varmask[0], 0u);
+    }
+}
+
 // linkProgram over the four: the Linkage air-vs-fs.md worked by hand, held to Mesa's ir3_link_shaders inside
 TEST(compiler_links_the_two_programs) {
     if (!hasCompiler()) {
