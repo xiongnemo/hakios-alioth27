@@ -139,6 +139,7 @@ struct hakios_board {
 		uint32_t qfprom;                /* the fuses, where the speed and gaming bins are */
 		uint32_t tsens;                 /* the TSENS controller with the GPU's two sensors; 0: not read */
 		uint32_t smmu_size;             /* the GPU's SMMU's register space; 0: 0x20000 (SC7280's) */
+		uint32_t tsens_tm[2];           /* first two SoC thermal monitors, independent of a CPU thermal policy */
 	} adreno;
 
 	/* the GPU (board: gpu { }) */

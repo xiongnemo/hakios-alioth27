@@ -1088,12 +1088,15 @@ def table_text(socs, boards):
                        + (f', .bus = {spmi["bus"]}' if spmi.get('bus') else '') + ' },')
         adreno = soc.get('adreno')
         if adreno:
+            tm = soc.get('thermal', {}).get('tsens', [])
             out += ['\t\t.adreno = {',
                     f'\t\t\t.gpu = {adreno["gpu"]:#010x}, .gmu = {adreno["gmu"]:#010x}, .gpucc = {adreno["gpucc"]:#010x},',
                     f'\t\t\t.cx_misc = {adreno["cx_misc"]:#010x}, .rscc = {adreno["rscc"]:#010x}, .smmu = {adreno["smmu"]:#010x},',
                     f'\t\t\t.pdc = {adreno["pdc"]:#010x}, .qfprom = {adreno["qfprom"]:#010x}, .tsens = {adreno.get("tsens", 0):#010x},',
-                    f'\t\t\t.smmu_size = {adreno.get("smmu_size", 0):#x},',
-                    '\t\t},']
+                    f'\t\t\t.smmu_size = {adreno.get("smmu_size", 0):#x},']
+            if len(tm) >= 2:
+                out.append(f'\t\t\t.tsens_tm = {{ {tm[0]:#010x}, {tm[1]:#010x} }},')
+            out.append('\t\t},')
         pins = soc.get('pins')
         if pins:
             triples = [pins.get('tile_of', [])[i:i + 3] for i in range(0, len(pins.get('tile_of', [])), 3)]

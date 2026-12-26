@@ -96,7 +96,8 @@
 		qfprom = <0x00780000>;          // qfprom@780000, the fuses of the board's gpu { } speed-fuse
 	};
 
-	// Temperature, for a board's thermal { }.
+	// /soc/thermal-zones: gpuss-0-usr is TSENS0 sensor 15 and gpuss-1-usr is TSENS1 sensor 8.
+	// Their optional read-only monitor does not require a board thermal policy.
 	thermal {
 		tsens = <0x0c263000 0x0c265000>; // the TSENS controllers (at most eight), reg "tsens_tm_physical"
 	};

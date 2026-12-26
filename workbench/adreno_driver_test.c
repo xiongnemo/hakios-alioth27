@@ -72,6 +72,10 @@ writes_to(vm_offset_t from, vm_offset_t to)
 }
 
 /* where the model's blocks are: the test's phone's SoC file, as blocks_of_board() takes them */
+static bool watch_tsens;
+static unsigned tsens_maps, tsens_reads, tsens_other;
+static vm_offset_t tsens_map_fail;
+
 #define GCC             0x00100000ul
 #define GPUCC           0x03d90000ul
 #define GMU             0x03d6a000ul
@@ -111,6 +115,10 @@ hakios_test_rd(vm_offset_t address)
 			(*reg(address))++;
 		}
 	}
+	if (watch_tsens) {
+		tsens_reads++;
+		tsens_other += address != 0x0c2630dc && address != 0x0c2650c0;
+	}
 	return *reg(address);
 }
 
@@ -137,7 +145,18 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 
 /* ---- what the driver has of the kernel and the rest of the system --------------------------------------- */
 
-vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+vm_offset_t
+ml_io_map(vm_offset_t phys, vm_size_t size)
+{
+	if (watch_tsens) {
+		tsens_maps++;
+		tsens_other += (phys != 0x0c263000 && phys != 0x0c265000) || size != 0x100;
+		if (phys == tsens_map_fail) {
+			return 0;
+		}
+	}
+	return phys;
+}
 vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 uint64_t kvtophys(vm_offset_t va) { return va; }
 
@@ -466,6 +485,76 @@ map_full_fallback(void)
 	    core_space.table_limit == SPACE_TABLES, "the original index and limit remain");
 }
 
+static struct hakios_board sensor_board = {
+	.name = "alioth", .soc = "sm8250", .features = HAKIOS_HAS_GPU_A660, .gpu = { .chip_id = 0x06050002 },
+	.adreno = { .tsens_tm = { 0x0c263000, 0x0c265000 } },
+};
+
+static void
+alioth_tsens_off(void)
+{
+	struct hakios_board b = sensor_board;
+	int32_t values[2];
+
+	watch_tsens = gpu_kept = true;
+	alioth_gpu_temp_start(&b);
+	boot_args = "alioth_tsens=0";
+	alioth_gpu_temp_start(&b);
+	boot_args = "alioth_tsens=2";
+	alioth_gpu_temp_start(&b);
+	boot_args = "alioth_tsens=1";
+	alioth_gpu_temp_start(NULL);
+	b.name = "other";
+	alioth_gpu_temp_start(&b);
+	b = sensor_board;
+	b.soc = "other";
+	alioth_gpu_temp_start(&b);
+	b = sensor_board;
+	b.gpu.chip_id++;
+	alioth_gpu_temp_start(&b);
+	b = sensor_board;
+	b.adreno.tsens_tm[1] = b.adreno.tsens_tm[0];
+	alioth_gpu_temp_start(&b);
+	hakios_adreno_minute();
+	CHECK(!tsens_maps && !tsens_reads && !write_count, "no accesses without the boot argument and an exact layout");
+
+	tsens_map_fail = 0x0c265000;
+	alioth_gpu_temp_start(&sensor_board);
+	CHECK(tsens_maps == 2 && !hakios_alioth_gpu_tenths(values) && values[0] == TH_NONE && values[1] == TH_NONE,
+	    "a missing second mapping leaves both unavailable");
+	hakios_adreno_minute();
+	CHECK(!tsens_reads && !tsens_other && !write_count && !logged("gpuss-0="), "no sampling through a partial mapping");
+}
+
+static void
+alioth_tsens_pair(void)
+{
+	int32_t values[2];
+
+	watch_tsens = gpu_kept = true;
+	boot_args = "alioth_tsens=1";
+	alioth_gpu_temp_start(&sensor_board);
+	*reg(0x0c2630dc) = TSENS_VALID | 478;
+	*reg(0x0c2650c0) = TSENS_VALID | (-3 & 0xfff);
+	CHECK(hakios_alioth_gpu_tenths(values) == 3 && values[0] == 478 && values[1] == -3,
+	    "gpuss-0 and gpuss-1 in order and sign extended");
+	CHECK(tsens_reads == 2 && !logged("gpuss-0="), "sampling by itself has no log");
+	hakios_adreno_minute();
+	CHECK(logged("gpuss-0=478 gpuss-1=-3 tenths C, valid mask 3"), "one periodic report");
+
+	*reg(0x0c2630dc) = 478;        /* no valid bit */
+	*reg(0x0c2650c0) = TSENS_VALID | 1501;
+	CHECK(!hakios_alioth_gpu_tenths(values) && values[0] == TH_NONE && values[1] == TH_NONE &&
+	    tsens_reads == 12, "four attempts per missing or implausible reading");
+	*reg(0x0c2650c0) = TSENS_VALID | 481;
+	hakios_adreno_minute();
+	CHECK(logged("gpuss-0=n/a gpuss-1=481 tenths C, valid mask 2"), "missing is distinct from cool");
+	gpu_kept = false;
+	hakios_adreno_minute();
+	CHECK(!hakios_alioth_gpu_tenths(values) && tsens_reads == 17, "no accesses after stopping");
+	CHECK(tsens_maps == 2 && !tsens_other && !write_count, "only the two verified status words, no writes");
+}
+
 static void
 map_failure_reasons(void)
 {
@@ -785,6 +874,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
+		{ "alioth_tsens_off", alioth_tsens_off }, { "alioth_tsens_pair", alioth_tsens_pair },
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
 		{ "map_full_tables", map_full_tables }, { "map_full_fallback", map_full_fallback },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },

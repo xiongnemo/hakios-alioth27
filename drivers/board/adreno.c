@@ -112,6 +112,7 @@
 #include "smmu.h"
 #include "cache.h"
 #include "adreno_profile.h"
+#include "thermal_core.h"
 
 #include "board.h"
 #include "log.h"
@@ -4435,7 +4436,7 @@ static bool(*const steps[])(void) = {
 /* ---- beside the steps: how warm the GPU is ------------------------------------------------------------------ */
 
 /*
- * The SoC's temperature sensors report by themselves, in a block that is always on (dt: tsens1,
+ * On the original board the SoC's temperature sensors report in a block that is always on (dt: tsens1,
  * whose readings are at 0xc265000; Linux's tsens-v2.c): a status word a sensor, the last reading
  * in its low 12 bits, signed, in tenths of a degree, and bit 21 when there is one. Sensors 1 and
  * 2 sit at the GPU (dt: gpuss-0, gpuss-1). Read, never written: once a minute while the GPU is
@@ -4445,13 +4446,86 @@ static bool(*const steps[])(void) = {
  */
 static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: adreno { } tsens; 0: none to read */
 #define TSENS_STATUS(sensor)    (0xa0 + 4 * (sensor))
-#define TSENS_VALID             (1u << 21)
+/*
+ * Boot-arg alioth_tsens=1 reads only the K40 GPU temperature sensors at GPU service start and
+ * once a minute while it is running (default off, no clock or thermal policy changes).
+ *
+ * The K40 tree's /soc/thermal-zones/gpuss-0-usr and gpuss-1-usr reference tsens@c222000
+ * sensor 15 and tsens@c223000 sensor 8 respectively. Use the tsens_tm_physical regions.
+ * On this board TSENS1 sensors 1 and 2 belong to cwlan-usr and video-usr.
+ */
+static vm_offset_t alioth_gpu_status[2];
+
+static void
+alioth_gpu_temp_start(const struct hakios_board *b)
+{
+	uint32_t enabled = 0;
+	vm_offset_t first, second;
+
+	if (alioth_gpu_status[0] || !PE_parse_boot_argn("alioth_tsens", &enabled, sizeof(enabled)) || enabled != 1) {
+		return;
+	}
+	if (b == NULL || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250") ||
+	    !(b->features & HAKIOS_HAS_GPU_A660) || b->gpu.chip_id != 0x06050002 ||
+	    b->adreno.tsens_tm[0] != 0x0c263000 || b->adreno.tsens_tm[1] != 0x0c265000) {
+		printf("adreno: alioth_tsens=1: unrecognised layout, no sensor read\n");
+		return;
+	}
+	first = ml_io_map(b->adreno.tsens_tm[0], 0x100);
+	second = first ? ml_io_map(b->adreno.tsens_tm[1], 0x100) : 0;
+	if (!second) {
+		printf("adreno: alioth_tsens=1: missing mapping, no sensor read\n");
+		return;
+	}
+	alioth_gpu_status[0] = first + TSENS_STATUS(15);
+	alioth_gpu_status[1] = second + TSENS_STATUS(8);
+}
+
+unsigned
+hakios_alioth_gpu_tenths(int32_t tenths[2])
+{
+	unsigned valid = 0;
+
+	tenths[0] = tenths[1] = TH_NONE;
+	if (!gpu_kept || !alioth_gpu_status[0] || !alioth_gpu_status[1]) {
+		return 0;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		for (unsigned attempt = 0; attempt < 4; attempt++) {
+			tenths[i] = th_tsens_tenths(rd(alioth_gpu_status[i]));
+			if (tenths[i] != TH_NONE) {
+				valid |= 1u << i;
+				break;
+			}
+		}
+	}
+	return valid;
+}
+
+static void
+alioth_gpu_temp_report(void)
+{
+	int32_t tenths[2];
+	unsigned valid = hakios_alioth_gpu_tenths(tenths);
+	char text[2][12] = { "n/a", "n/a" };
+
+	for (unsigned i = 0; i < 2; i++) {
+		if (valid & (1u << i)) {
+			snprintf(text[i], sizeof(text[i]), "%d", tenths[i]);
+		}
+	}
+	printf("adreno: alioth_tsens=1: gpuss-0=%s gpuss-1=%s tenths C, valid mask %u\n", text[0], text[1], valid);
+}
 
 void
 hakios_adreno_minute(void)
 {
 	int32_t tenths[2];
 
+	if (gpu_kept && alioth_gpu_status[0]) {
+		alioth_gpu_temp_report();
+		return;
+	}
 	if (!gpu_kept || tsens.phys == 0) {
 		return;
 	}
@@ -5228,6 +5302,7 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
 			/* before any client exists: gpu_address_span() must not change under a live buffer */
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
+			alioth_gpu_temp_start(hakios_board());
 			gpu_kept = true;
 			quiet = true;
 			printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
@@ -5237,6 +5312,9 @@ hakios_adreno_init(void)
 				    GPU_ADDRESSES_START + GPU_ADDRESSES_SIZE - 1, GPU_ADDRESS_GRANULE >> 10,
 				    gpu_va >= 2 ? ", with that much again left unmapped after every buffer" : "",
 				    gpu_va);
+			}
+			if (alioth_gpu_status[0]) {
+				alioth_gpu_temp_report();
 			}
 			HakiosGPUStart();
 			return;

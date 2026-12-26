@@ -747,6 +747,19 @@ class Check(Sandbox):
 
 
 class Generate(Sandbox):
+    def test_gpu_temperature_addresses_do_not_enable_cpu_policy(self):
+        self.board('"cpufreq-epss"', '"cpufreq-epss", "gpu-a660"')
+        self.board('\tthermal {\n\t\tfloor-mhz = <1000 1100 1100>;\n\t};\n', '')
+        self.soc('\tthermal {', GPU_SOC + '\tthermal {')
+        path = self.dir / 'devices/phone/board.dts'
+        path.write_text(path.read_text() + GPU)
+        self.assertEqual(self.problems(), '')
+        text = boards.table_text(*boards.load())
+        self.assertIn('.tsens_tm = { 0x0c263000, 0x0c265000 },', text)
+        self.assertNotIn('.thermal = {', text)
+        self.soc('tsens = <0xc263000 0xc265000>;', 'tsens = <0xc263000>;')
+        self.assertNotIn('.tsens_tm =', boards.table_text(*boards.load()))
+
     def test_empty_scmi_thermal_carries_all_eight_controllers(self):
         self.scmi_thermal()
         addresses = [0xc229000 + i * 0x1000 for i in range(8)]
