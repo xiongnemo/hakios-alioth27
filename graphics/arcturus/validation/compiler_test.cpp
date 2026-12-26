@@ -42,6 +42,10 @@
 #include "fixtures/tri_dpos_vs_air.hpp"
 #include "fixtures/tri_flat_vs_air.hpp"
 #include "arcturus-engine/a6xx.hpp"
+#ifdef ARCTURUS_ENGINE_MESA
+#include "air_module.h"
+#include "util/ralloc.h"
+#endif
 #include "test.hpp"
 
 using namespace arcturus::engine;
@@ -1423,6 +1427,23 @@ TEST(a_buffers_control_bytes_are_those_its_control_flow_reads) {
 }
 
 #ifdef ARCTURUS_ENGINE_MESA
+// A minimal LLVM bitstream keeps this covered when llvm-as predates GUIDLIST and regenerates the fixtures without it.
+// One MODULE block (ID 8, three-bit abbreviation IDs) with one unabbreviated record, one operand 17 and END_BLOCK.
+TEST(air_guidlist_does_not_declare_a_value_or_hide_an_unknown_record) {
+    void* mem = ralloc_context(nullptr);
+    const char* error = nullptr;
+    for (unsigned code : {20u, 31u}) {
+        const uint32_t words[] = {0xdec04342u, 1u | (8u << 2) | (3u << 10), 1u, 3u | (code << 3) | (1u << 9) | (17u << 15)};
+        const air_module* m = air_module_read(mem, words, sizeof(words), &error);
+        if (code == 20) {
+            CHECK(m && !error && m->num_module_values == 0);
+        } else {
+            CHECK(!m && error && strstr(error, "unsupported module record 31"));
+        }
+    }
+    ralloc_free(mem);
+}
+
 // A failed translation releases the key for the next request. The reason is owned by the temporary AIR context.
 TEST(a_refused_specialisation_keeps_its_diagnostic_and_releases_its_key) {
     const uint8_t invalid[16] = {};
