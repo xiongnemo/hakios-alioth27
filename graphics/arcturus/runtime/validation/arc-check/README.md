@@ -109,3 +109,19 @@ The system path exercises the explicit process list. To test automatic
 device selection separately, install the app through a supported user
 application workflow, enable `metal_apps=1`, and omit the ArcCheck process
 override. Keep the same resume and screen checks.
+
+## Stock application tour
+
+Set `RC_JOBS` to `rc.tour` in the small image. Use a configured RAM boot
+with `gpu=1 metal=1 metal_fps keep_words=open:,[Calculator,[Preferences,ci-overlay,rwtouch`.
+Allow 600 s and take a screenshot every 30 s. The job swipes up, asks
+SpringBoard for Calculator, switches to Settings, scrolls its list,
+returns to Calculator and goes Home. It leaves permission alerts alone.
+
+Run `python3 -I -B "$check/tour.py" "$log"` on one final log. The launch
+check only establishes that SpringBoard accepted those requests. Confirm
+the views, scrolling and return to Home in the screenshots. To require
+device creation and command buffers from each app itself, also use
+`--require-app-gpu`. System composition can run entirely in backboardd.
+A missing app log leaves that app's GPU work unconfirmed. Run
+`python3 -I -B "$check/test_tour.py"` for the parser tests.
