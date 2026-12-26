@@ -117,9 +117,47 @@ def markers(work):
         rgb = zlib.compress((b'\0' + bytes(color)*80)*100)
         (work / f'k27-test-shot-{i}s.png').write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
                                                      chunk(b'IDAT', rgb) + chunk(b'IEND', b''))
-    check['verify_shots'](work / 'k27-test-run.log')
+    shots = check['verify_shots']
+    log = work / 'k27-test-run.log'
+    shots(log)
+    refused(shots, log, True, False)  # two solid colours contain no label
+    refused(shots, log, False, True)
     (work / 'k27-test-shot-0s.png').unlink()
-    refused(check['verify_shots'], work / 'k27-test-run.log')
+    refused(shots, log)
+
+    def scene(stamp, blue, changed, right, shift=0, early=False):
+        # Abstract white marks, no font or platform renderer required.
+        w, h = 300, 600
+        rows = [bytearray(b'\0' + bytes((0, 102, 255) if blue else (0, 204, 128))*w) for _ in range(h)]
+
+        def rect(x, y, width, height, color=(255, 255, 255)):
+            for row in rows[y:y+height]:
+                row[1+x*3:1+(x+width)*3] = bytes(color)*width
+
+        rect(210 if right else 60, 225, 30, 30, (255, 255, 0) if right else (255, 0, 0))
+        rect(69+shift, 290, 76, 20)
+        rect(155+shift, 290, 5, 20)
+        if changed:
+            rect(160+shift, 290, 10, 5)
+            rect(160+shift, 305, 10, 5)
+        rect(185+shift, 290, 70 if early else 46, 20)
+        header = struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)
+        rgb = zlib.compress(b''.join(rows))
+        (work / f'k27-probe-shot-{stamp}s.png').write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
+                                                          chunk(b'IDAT', rgb) + chunk(b'IEND', b''))
+
+    log = work / 'k27-probe-run.log'
+    scene(1, False, False, False, early=True)
+    scene(3, True, True, True)
+    refused(shots, log, True, False)  # neighbouring groups changed
+    scene(2, False, False, False)
+    shots(log, True, True)
+    scene(4, True, False, True, shift=4)
+    refused(shots, log, True, False)  # latest frame, same glyph after translation
+    shots(log, False, True)
+    scene(4, True, True, False)
+    refused(shots, log, False, True)  # stale badge, updated text
+    shots(log, True, False)
 
 
 if __name__ == '__main__':
