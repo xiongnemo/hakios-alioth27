@@ -801,16 +801,67 @@ TEST(compiler_matches_the_stage_fixtures) {
         CHECK_EQ(s->stage.k.numUbos, 0u);
         CHECK_EQ(s->stage.k.numTextureSlots, 0u);
     }
-    // the varyings' names: the VS side carries the mangled name the front end recorded, VAR0 first; the FS side is
-    // left empty because air_shader_info only has air.arg_name ("color") for it, which cannot match the VS's string
-    // (src/compiler.cpp says so; air-vs-fs.md's varying-names gap)
-    if (colorVs != nullptr) {
-        CHECK_EQ(colorVs->varyingNames.size(), size_t(1));
-        if (!colorVs->varyingNames.empty()) CHECK(colorVs->varyingNames[0] == "generated(5colorDv4_f)");
+    // AIR's generated name is the same on both sides, independent of the local member name.
+    for (const auto& shader : {colorVs, colorFs}) {
+        if (!shader) continue;
+        CHECK_EQ(shader->varyingNames.size(), size_t(1));
+        if (!shader->varyingNames.empty()) CHECK(shader->varyingNames[0] == "generated(5colorDv4_f)");
     }
     if (flatVs != nullptr) CHECK(flatVs->varyingNames.empty());
-    if (colorFs != nullptr) CHECK(colorFs->varyingNames.empty());
     if (flatFs != nullptr) CHECK(flatFs->varyingNames.empty());
+}
+
+// The vertex exports TEXCOORD0, 5, 1. Removing the middle field or
+// swapping the last two must preserve both the FS locations and the
+// original VS export registers. Re-link as the draw does, too.
+TEST(compiler_links_varying_names_across_gaps_and_reordering) {
+    if (!hasCompiler()) return;
+    std::string why;
+    auto compile = [&](const char* entry) -> std::shared_ptr<CompiledStage> {
+        auto bc = bitcodeOf(entry);
+        CHECK(!bc.empty());
+        return bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+    };
+    auto vs = compile("vary_names_vs");
+    auto gap = compile("vary_gap_fs");
+    auto order = compile("vary_order_fs");
+    auto unnamed = compile("vary_unnamed_fs");
+    CHECK(vs && gap && order && unnamed);
+    if (!vs || !gap || !order || !unnamed) return;
+    const std::vector<std::string> expect{"user(TEXCOORD0)", "user(TEXCOORD1)", "user(TEXCOORD5)"};
+    CHECK(order->varyingNames == expect);
+    auto check = [&](const std::shared_ptr<CompiledStage>& fs, const std::vector<uint8_t>& slots) {
+        auto p = linkProgram(vs, fs, PixelFormat::kRGBA32Float, &why);
+        CHECK(p != nullptr);
+        if (!p) { std::printf("       %s\n", why.c_str()); return; }
+        Linkage again{};
+        CHECK(render::link(p->program.vs, p->program.fs, &again, &why));
+        for (const Linkage* l : {&p->program.link, &again}) {
+            CHECK_EQ(l->cnt, slots.size() + 1);
+            for (uint32_t j = 0; j < slots.size(); j++) {
+                CHECK_EQ(l->var[j].loc, 4u * j);
+                CHECK_EQ(l->var[j].slot, slots[j]);
+                uint32_t k = 0;
+                while (k < vs->stage.numOutputs && vs->stage.outputs[k].slot != slots[j]) ++k;
+                CHECK(k < vs->stage.numOutputs);
+                if (k < vs->stage.numOutputs) CHECK_EQ(l->var[j].regid, vs->stage.outputs[k].regid);
+            }
+        }
+    };
+    check(gap, {32, 34});
+    check(order, {32, 34, 33});
+    check(unnamed, {32});
+    check(order, {32, 34, 33});  // did not mutate the shared FS
+    if (vs->varyingNames.size() != 3 || order->varyingNames.size() != 3) { CHECK(false); return; }
+    order->varyingNames[1] = "user(MISSING)";
+    CHECK(!linkProgram(vs, order, PixelFormat::kRGBA32Float, &why));
+    CHECK(why.find("user(MISSING)") != std::string::npos);
+    order->varyingNames = expect;
+    vs->varyingNames[1] = vs->varyingNames[2];
+    CHECK(!linkProgram(vs, order, PixelFormat::kRGBA32Float, &why));
+    CHECK(why.find("ambiguous vertex varying") != std::string::npos);
+    vs->varyingNames.clear();
+    check(order, {32, 33, 34});  // legacy stage with no linkage names
 }
 
 // a kernel through compileStage and a stage through compileAir: each refused by name, not compiled into the other shape
@@ -1789,7 +1840,7 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
         std::printf("       (no compiler in this build: the cache did not run)\n");
         return;
     }
-    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    std::vector<uint8_t> bc = bitcodeOf("vary_order_fs");
     CHECK(!bc.empty());
     if (bc.empty()) return;
     char base[] = "/tmp/arcturus-engine-cache-test-XXXXXX";
@@ -1829,11 +1880,39 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
         setenv("ARCTURUS_ENGINE_CACHE_SEED", (std::string(base) + "/none:" + seed).c_str(), 1);
         auto seeded = compileStage(bc.data(), bc.size(), &why);
         CHECK(seeded != nullptr && first != nullptr && seeded->words == first->words);
+        CHECK(seeded && seeded->varyingNames.size() == 3 && first && seeded->varyingNames == first->varyingNames);
         CHECK(files(other).empty());   // found in the seed: not compiled, so not written
         // a seed only, no writable directory: still read
         unsetenv("ARCTURUS_ENGINE_CACHE");
         auto only = compileStage(bc.data(), bc.size(), &why);
         CHECK(only != nullptr && first != nullptr && only->words == first->words);
+        // Recreate the former FS payload: empty names, no marker. A copy
+        // of that payload under today's filename must miss in a new seed.
+        if (first && first->resources.empty()) {
+            FILE* src = fopen((seed + "/" + filed[0]).c_str(), "rb");
+            CHECK(src != nullptr);
+            if (src) {
+                const auto offset = sizeof(Stage) + 4 * (5 + first->words.size() + first->immediates.size());
+                size_t skip = 8;  // version and number of names
+                for (const auto& name : first->varyingNames) skip += 4 + name.size();
+                const std::string old = other + "/" + filed[0];
+                FILE* stale = fopen(old.c_str(), "wb");
+                CHECK(stale != nullptr);
+                if (stale) {
+                    std::vector<uint8_t> prefix(offset + 4);
+                    CHECK_EQ(fread(prefix.data(), 1, offset, src), offset);
+                    CHECK_EQ(fwrite(prefix.data(), 1, prefix.size(), stale), prefix.size());
+                    CHECK(fseek(src, long(skip), SEEK_CUR) == 0);
+                    for (int c; (c = fgetc(src)) != EOF;) fputc(c, stale);
+                    fclose(stale);
+                    setenv("ARCTURUS_ENGINE_CACHE_SEED", other.c_str(), 1);
+                    CHECK(compileStageCached(bc.data(), bc.size()) == nullptr);
+                    setenv("ARCTURUS_ENGINE_CACHE_SEED", seed.c_str(), 1);
+                    remove(old.c_str());
+                }
+                fclose(src);
+            }
+        }
         // and a damaged stage in the seed is not taken: compiled instead
         FILE* f = fopen((seed + "/" + filed[0]).c_str(), "r+b");
         CHECK(f != nullptr);

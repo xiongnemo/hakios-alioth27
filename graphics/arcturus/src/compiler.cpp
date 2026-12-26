@@ -1656,6 +1656,10 @@ struct CacheReader {
     }
 };
 constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
+// Before this marker an FS always had an empty name table. The compiler
+// build hash changes the generation, and this rejects stale seed contents
+// even if an old file has been placed under a current name.
+constexpr uint32_t kVaryingNamesMagic = 0x314e4156;   // "VAN1"
 // What the compiler is, for the cache's key: the Makefile's hash of this file, the driver's headers and the Mesa
 // archives linked in (ARCTURUS_ENGINE_CACHE_BUILD), so that a stage compiled before stays good across a rebuild of the
 // library that changed nothing of the compiler -- with __DATE__ and __TIME__ every rebuild of the plug-in (any file
@@ -1770,6 +1774,7 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
         w.u32(r.argbufSet);
         w.u32(r.argbufOffset);
     }
+    w.u32(kVaryingNamesMagic);
     w.u32(uint32_t(s.varyingNames.size()));
     for (const std::string& v : s.varyingNames) w.str(v);
     w.u32(uint32_t(s.inlineSamplers.size()));
@@ -1837,7 +1842,10 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
         res.argbufSet = r.u32();
         res.argbufOffset = r.u32();
     }
-    s->varyingNames.resize(r.count(4));
+    if (r.u32() != kVaryingNamesMagic) return nullptr;
+    const uint32_t names = r.count(4);
+    if (names > kMaxStageOutputs) return nullptr;
+    s->varyingNames.resize(names);
     for (std::string& v : s->varyingNames) v = r.str();
     s->inlineSamplers.resize(r.count(4 + sizeof(Sampler)));
     for (auto& is : s->inlineSamplers) {
@@ -2469,14 +2477,9 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
         out->stage.k.numTextureSlots = std::max(out->stage.k.numTextureSlots, i + 1);
         out->stage.fbRead = 1;
     }
-    // The varyings' names, VAR0 first. The front end records the VERTEX side as the mangled string after the
-    // air.vertex_output key ("generated(5colorDv4_f)", air_to_nir.c:2571-2573) and the FRAGMENT side as air.arg_name
-    // ("color", :2499-2511) -- two different strings for one varying, and air_shader_info has no field for the FS's
-    // mangled name (nir_air.h: air_varying holds one name). A by-name link needs the same string on both sides, so the
-    // FS's names are left EMPTY here rather than filled with a name that cannot match (the gap air-vs-fs.md names:
-    // the front end would have to record md_str(node, key + 1) for an air.fragment_input). With one varying both
-    // sides land on VAR0 by order and the link is by slot (render::link), which is what the milestone needs.
-    if (out->stage.kind == kStageVertex) {
+    // Keep the complete AIR linkage spelling (including generated/user)
+    // for each stage's own slots. The two local argument names may differ.
+    if (out->stage.kind == kStageVertex || out->stage.kind == kStageFragment) {
         for (unsigned i = 0; i < t.info.num_varyings; i++) {
             const air_varying& var = t.info.varyings[i];
             if (var.slot < VARYING_SLOT_VAR0 || var.slot >= VARYING_SLOT_VAR0 + 32) continue;
@@ -2486,6 +2489,41 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
         }
     }
     return out;
+}
+
+// ir3 assigns packed input locations independently of VS export slots.
+// Change just the lookup slot in this program's FS copy. The compiled
+// stages may be shared by several programs, and render::encode links the
+// program tables again when emitting the VPC registers.
+bool linkVaryingNames(const CompiledStage& vs, const CompiledStage& fs, Stage& linked, std::string* why) {
+    if (vs.varyingNames.empty() || fs.varyingNames.empty()) return true;
+    uint8_t owner[kMaxStageOutputs] = {};
+    for (uint32_t i = 0; i < linked.numInputs; i++) {
+        StageInput& in = linked.inputs[i];
+        if (!in.bary || !in.compmask || in.inloc >= linked.totalIn || in.slot < VARYING_SLOT_VAR0) continue;
+        const uint32_t index = in.slot - VARYING_SLOT_VAR0;
+        if (index >= kMaxStageOutputs) continue;
+        uint32_t target = index;
+        if (index < fs.varyingNames.size() && !fs.varyingNames[index].empty()) {
+            const std::string& name = fs.varyingNames[index];
+            bool found = false;
+            for (uint32_t j = 0; j < vs.varyingNames.size() && j < kMaxStageOutputs; j++) {
+                if (vs.varyingNames[j] != name) continue;
+                if (found) return refuse(why, "ambiguous vertex varying " + name);
+                target = j;
+                found = true;
+            }
+            // A genuinely unnamed endpoint keeps the legacy slot. Two
+            // different names must never silently exchange their data.
+            if (!found && index < vs.varyingNames.size() && !vs.varyingNames[index].empty())
+                return refuse(why, "the vertex stage does not export fragment varying " + name);
+        }
+        if (owner[target] && owner[target] != in.slot)
+            return refuse(why, "two fragment varyings map to vertex slot " + std::to_string(target));
+        owner[target] = in.slot;
+        in.slot = uint8_t(VARYING_SLOT_VAR0 + target);
+    }
+    return true;
 }
 }  // namespace
 
@@ -2575,7 +2613,9 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     }
     // --- the link, ours, then held to Mesa's own ir3_link_shaders over the same two tables ---
     auto out = std::make_unique<CompiledProgram>();
-    if (!render::link(V, F, &out->program.link, why)) return nullptr;
+    out->program.fs = F;
+    if (!linkVaryingNames(*vs, *fs, out->program.fs, why)) return nullptr;
+    if (!render::link(V, out->program.fs, &out->program.link, why)) return nullptr;
     {
         // ir3_link_shaders (ir3_shader.h:1311-1361) reads inputs[], inputs_count, outputs[], outputs_count and total_in,
         // which the Stage copied from the real variants verbatim (fillStage; compiler_test holds the copies to the
@@ -2607,7 +2647,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         static_assert(sizeof(ir3_shader_variant) < 65536, "two variants fit on the stack");
         ir3_shader_variant mv{}, mf{};
         fill(V, mv);
-        fill(F, mf);
+        fill(out->program.fs, mf);
         ir3_shader_linkage ml{};
         ir3_link_shaders(&ml, &mv, &mf, true);
         // the varmask as fd6 takes it, before the position (fd6_program.cc:654-658; src/link.cpp says why)
@@ -2648,7 +2688,6 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     out->fs = fs;
     out->name = vs->name + "+" + fs->name;
     out->program.vs = V;
-    out->program.fs = F;
     out->program.fsIboBase = fs->iboBase;
     out->program.ssboWrites = uint8_t((vs->writesMemory ? 1 : 0) | (fs->writesMemory ? 2 : 0));
     out->program.name = out->name.c_str();

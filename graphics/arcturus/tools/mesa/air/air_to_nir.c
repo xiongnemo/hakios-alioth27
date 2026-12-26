@@ -1917,6 +1917,10 @@ static void
 add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
             const struct air_md *node)
 {
+   /* A missing linkage string can leave another metadata key immediately
+    * after the direction tag. In that case retain positional linkage. */
+   if (name && !strncmp(name, "air.", 4))
+      name = NULL;
    struct air_shader_info *info = c->info;
    info->varyings = reralloc(c->mem_ctx, info->varyings, struct air_varying,
                              info->num_varyings + 1);
@@ -3498,7 +3502,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       var->data.centroid = md_key(node, "air.centroid") >= 0;
       var->data.sample = md_key(node, "air.sample") >= 0;
       if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
-         add_varying(c, name, slot, air_nir_components(t), node);
+         add_varying(c, md_key_str(node, "air.fragment_input"), slot,
+                     air_nir_components(t), node);
       nir_def *loaded = nir_load_var(&c->b, var);
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */
@@ -3588,7 +3593,7 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       location = VARYING_SLOT_VIEWPORT;
    } else if (md_key(node, "air.vertex_output") >= 0) {
       location = VARYING_SLOT_VAR0 + (*next_varying)++;
-      add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location,
+      add_varying(c, md_key_str(node, "air.vertex_output"), location,
                   air_nir_components(t), node);
    } else {
       for (unsigned i = 0; i < node->num_ops; i++) {
