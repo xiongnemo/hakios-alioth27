@@ -83,7 +83,10 @@ static bool clock_runs[256];            /* which of the GPU clock controller's d
 static bool frames_run;                 /* the display interface's frame counter moves between any two reads */
 static unsigned frame_reads;
 #define CMD_INTF 0x0ae6b800ul
-static unsigned cmd_reads, cc_reads, cmd_frames, cmd_edges;
+static unsigned cmd_reads, cc_reads, cmd_frames;
+static uint64_t cmd_us;
+static bool cmd_model, cmd_stuck, cmd_lose_clock;
+static uint32_t cmd_high_hz;
 
 uint32_t
 hakios_test_rd(vm_offset_t address)
@@ -98,7 +101,9 @@ hakios_test_rd(vm_offset_t address)
 		return (cmd_frames++ & 1) ? 20 : 0xfffffff6u;
 	}
 	if (address == CMD_INTF + 0x298) {
-		return (cmd_edges++ & 1) ? 20u << 16 : 0xfff60000u;
+		uint32_t hi = (uint32_t)(cmd_us * cmd_high_hz / 1000000) + 0xfff6u;
+		uint32_t lo = cmd_stuck ? 1500 : (uint32_t)(cmd_us * 60 % 1000000) * 2400 / 1000000;
+		return (hi << 16) | lo;
 	}
 	if (address == INTF + 0xac) {           /* INTF_FRAME_COUNT */
 		frame_reads++;
@@ -235,7 +240,26 @@ in_memory(const void *table)
 #define get adreno_get
 #define set adreno_set
 #include "board/board.c"
+#include "board/time.h"
+
+/* Drive the half-second display sample with synthetic time. Other scenarios keep the host clock. */
+static void
+test_sleep_us(uint32_t us)
+{
+	if (!cmd_model) {
+		sleep_us(us);
+		return;
+	}
+	cmd_us += us;
+	if (cmd_lose_clock && cmd_us >= 100000) {
+		*reg(GCC + 0xb00c) = 1u << 31;
+	}
+}
+#define now_us() (cmd_model ? cmd_us : now_us())
+#define sleep_us test_sleep_us
 #include "board/adreno.c"
+#undef sleep_us
+#undef now_us
 #undef get
 #undef set
 
@@ -561,6 +585,7 @@ alioth_probe(void)
 	uint32_t frame, line;
 	struct alioth_display probe = { 0 };
 
+	cmd_model = true;
 	looked = true;
 	found = &b;
 	CHECK(!hakios_display_scan_start(), "adding display-scan alone does not enable the clocks");
@@ -592,7 +617,20 @@ alioth_probe(void)
 	CHECK(alioth_sixty(30, 29, 500000) && !alioth_sixty(30, 28, 500000), "a single edge may straddle the reads");
 	CHECK(!alioth_sixty(30, 0, 500000) && !alioth_sixty(30, 30, 0) &&
 	    !alioth_sixty(60, 60, 500000) && !alioth_sixty(~0u, ~0u, 500000), "reject stopped, short and wrong-rate samples");
-	CHECK(alioth_measure(&b, &probe) && logged("60 Hz command path verified"), "two wrapping counters, %s", log_text);
+	CHECK(alioth_measure(&b, &probe) && logged("30 wraps period 16655 us, high delta 0, 30 INTF frames"),
+	    "an idle high word and moving read pointer, %s", log_text);
+	cmd_high_hz = 120;
+	CHECK(!alioth_measure(&b, &probe), "conflicting upper count");
+	cmd_high_hz = 60;
+	cmd_stuck = true;
+	CHECK(!alioth_measure(&b, &probe), "a stuck read pointer even with the right upper count");
+	cmd_stuck = false;
+	cmd_lose_clock = true;
+	cmd_us = 0;
+	CHECK(!alioth_measure(&b, &probe) && logged("clock lost"), "clock lost during measurement");
+	cmd_lose_clock = false;
+	cmd_frames = 0;
+	*reg(GCC + 0xb00c) = CBCR_ENABLE;
 	CHECK(!hakios_display_scan_start(), "the read-only probe did not arm scan tracking");
 	boot_args = "fb_alioth_flip=1";
 	CHECK(hakios_alioth_flip_ready() && hakios_display_scan_start(), "explicit flip request, valid counters");

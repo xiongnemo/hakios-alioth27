@@ -4652,7 +4652,7 @@ static bool scan_ready, scan_video;
 
 /*
  * The K40 uses DPU 6 in command mode. No clock votes, DSI commands or control writes here.
- * INTF1's tear counter counts panel edges and its frame counter counts transfers. Neither
+ * INTF1's tear read pointer wraps at panel edges and the frame counter counts transfers. Neither
  * measures how many different frames the compositor supplies. Layout as on the same panel
  * in the alioth display driver (alioth_dsi.c, alioth_dpu_probe and the half-second TE test).
  */
@@ -4757,22 +4757,49 @@ alioth_measure(const struct hakios_board *b, struct alioth_display *d)
 	if (!alioth_clocked(d)) {
 		return false;
 	}
-	te = rd(d->intf + ALIOTH_TEAR_COUNT) >> 16;
+	/* The K11A transfer counter advances even when the upper half of
+	 * TEAR_INT_COUNT_VAL reads zero throughout. Count the pin-synchronised
+	 * read pointer's wraps in its low half, as alioth_panel_frame_ns does.
+	 * Ignore a small backwards step. At 60 Hz a good wrap spans about 2400
+	 * lines. Independently time the complete periods inside this window. */
+	uint32_t raw = rd(d->intf + ALIOTH_TEAR_COUNT), prev = raw & 0xffff;
+	uint32_t wraps = 0;
+	uint64_t first = 0, last = 0;
+
+	te = raw >> 16;
 	frame = rd(d->intf + 0xac);
 	start = now_us();
-	sleep_ms(500);
-	if (!alioth_clocked(d)) {
-		printf("alioth-scan: clock lost during measurement\n");
-		return false;
+	for (unsigned n = 0; n < 1200; n++) {
+		sleep_us(500);
+		if (!alioth_clocked(d)) {
+			printf("alioth-scan: clock lost during measurement\n");
+			return false;
+		}
+		raw = rd(d->intf + ALIOTH_TEAR_COUNT);
+		uint32_t line = raw & 0xffff;
+		uint64_t at = now_us();
+		if (prev > line + 1024) {
+			if (wraps++ == 0) {
+				first = at;
+			}
+			last = at;
+		}
+		prev = line;
+		if (at - start >= 500000) {
+			break;
+		}
 	}
-	edges = ((rd(d->intf + ALIOTH_TEAR_COUNT) >> 16) - te) & 0xffff;
+	edges = ((raw >> 16) - te) & 0xffff;
 	sent = rd(d->intf + 0xac) - frame;
 	us = now_us() - start;
+	uint64_t period = wraps >= 2 ? (last - first) / (wraps - 1) : 0;
 	ok = !video && (sync & (3u << 19)) == (3u << 19) && automatic == 0x80000001 &&
 	    size == ((2400u << 16) | 1080u) && xy == 0 && out == size && addr == 0x9c000000 &&
-	    (stride & 0xffff) == 4320 && (layer & 7) != 0 && !(flush & 1) && alioth_sixty(edges, sent, us);
-	printf("alioth-scan: %u TE %u INTF frames in %llu us, 60 Hz command path %s\n",
-	    edges, sent, us, ok ? "verified" : "unverified");
+	    (stride & 0xffff) == 4320 && (layer & 7) != 0 && !(flush & 1) &&
+	    alioth_sixty(wraps, sent, us) && period >= 15800 && period <= 17500 &&
+	    (!edges || alioth_sixty(edges, sent, us));
+	printf("alioth-scan: %u wraps period %llu us, high delta %u, %u INTF frames in %llu us, 60 Hz command path %s\n",
+	    wraps, period, edges, sent, us, ok ? "verified" : "unverified");
 	return ok;
 }
 
