@@ -303,6 +303,7 @@ private:
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
     struct PassDraw {
         uint32_t pass, index, fsWords, vertices, width, height;
+        uint64_t selection;
         char name[49];
     };
     bool passLog_ = false, passLogOverflow_ = false;

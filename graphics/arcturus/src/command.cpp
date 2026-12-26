@@ -557,6 +557,12 @@ void CommandBuffer::logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const 
             if (d.pass != i) continue;
             char label[128];
             int len = snprintf(label, sizeof(label), " %u:%s/%uw/%uv/%ux%u", d.index, d.name, d.fsWords, d.vertices, d.width, d.height);
+            if (d.selection && len >= 0 && size_t(len) < sizeof(label)) {
+                const int nTag = snprintf(label + len, sizeof(label) - size_t(len), "@%u.%u%c",
+                                          uint32_t(d.selection >> 24), unsigned((d.selection >> 8) & 0xffff), int(d.selection & 0xff));
+                if (nTag < 0) break;
+                len += nTag;
+            }
             if (len < 0 || size_t(len) >= sizeof(label) || used + size_t(len) + 24 > sizeof(line)) break;
             memcpy(line + used, label, size_t(len) + 1);
             used += size_t(len);

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -823,6 +824,55 @@ TEST(c_api_device_vector_refusal_preserves_the_clear_and_later_draw) {
     arcturus_engine_queue_free(q);
     arcturus_engine_close(d);
     arcturus_engine_program_free(p);
+}
+
+// The pass-log selection belongs to exactly one draw. Deferred
+// recording must preserve the original order and unnamed draws.
+TEST(c_api_pass_log_keeps_selection_with_its_draw) {
+    if (!arcturus_engine_has_compiler()) return;
+    auto vs = readFile("out/host/kernels/tri_flat_vs.bc"), fs = readFile("out/host/kernels/tri_flat_fs.bc");
+    auto* p = arcturus_engine_program_new_bitcode(vs.data(), vs.size(), fs.data(), fs.size(), 70);
+    CHECK(p);
+    if (!p) return;
+    auto* d = arcturus_engine_open_fake();
+    arcturus_engine_render_pass pass{};
+    pass.color0 = arcturus_engine_texture_new(d, 2, 70, 64, 64, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET);
+    pass.load_action = pass.store_action = 1;
+    for (int deferred : {0, 1}) {
+        auto* q = arcturus_engine_queue_new(d);
+        arcturus_engine_queue_set_deferred(q, deferred);
+        auto* cb = arcturus_engine_cb_new(q);
+        arcturus_engine_cb_enable_pass_log(cb, 64, 64);
+        arcturus_engine_cb_set_gmem(cb, deferred);
+        auto draw = [&] {
+            CHECK_EQ(arcturus_engine_cb_draw3(cb, p, &pass, nullptr, nullptr, 3, 0, 3, 1, 0, nullptr, nullptr, 0,
+                                              nullptr, nullptr, 0, nullptr, 0, nullptr, 0), 0);
+        };
+        arcturus_engine_cb_note_selection(cb, 137, 4, 'Q');
+        draw();
+        draw();
+        arcturus_engine_cb_note_selection(cb, 137, 4, 'H');
+        draw();
+        arcturus_engine_cb_note_selection(cb, 137, 5, '\n');
+        draw();
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+        std::string log;
+        arcturus_engine_cb_log_passes(cb, 0, 0, [](const char* s, void* ctx) {
+            static_cast<std::string*>(ctx)->append(s);
+            return 1;
+        }, &log);
+        const auto queued = log.find("@137.4Q"), hit = log.find("@137.4H");
+        CHECK(queued < hit && hit != std::string::npos);
+        CHECK(log.find('@', queued + 1) == hit && log.find('@', hit + 1) == std::string::npos);
+        CHECK(log.find('\n') == std::string::npos);
+        arcturus_engine_cb_free(cb);
+        arcturus_engine_queue_free(q);
+    }
+    arcturus_engine_texture_free(pass.color0);
+    arcturus_engine_program_free(p);
+    arcturus_engine_close(d);
 }
 
 TEST(c_api_program_and_draw) {

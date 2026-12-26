@@ -168,6 +168,7 @@ struct arcturus_engine_cb {
     std::shared_ptr<Buffer> indirect;  // arcturus_engine_cb_set_indirect's, for the next draw alone
     std::vector<CommandBuffer::DrawTime> drawTimes;   // arcturus_engine_cb_draw_time's, read at its first call (I 0)
     uint64_t indirectOffset = 0;
+    uint64_t nextSelection = 0;         // optional pass-log annotation, consumed even on a refused draw
     std::shared_ptr<Deferrer> deferrer;   // the queue's, when it records deferred
     // jobs posted for this buffer and not yet done; shared so a job counting itself done keeps the counter alive even
     // if the command buffer was freed inside that job (a completion handler releasing the last reference)
@@ -1214,6 +1215,13 @@ void arcturus_engine_cb_enable_pass_log(arcturus_engine_cb* cb, unsigned width, 
     cb->cb->enablePassLog(width, height);
 }
 
+void arcturus_engine_cb_note_selection(arcturus_engine_cb* cb, unsigned pipeline, unsigned variant, char decision) {
+    if (!pipeline || variant > UINT16_MAX || decision < 'A' || decision > 'Z') return;
+    uint64_t tag = (uint64_t(pipeline) << 24) | (uint64_t(variant) << 8) | uint8_t(decision);
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, tag] { cb->nextSelection = tag; });
+    cb->nextSelection = tag;
+}
+
 void arcturus_engine_cb_log_passes(arcturus_engine_cb* cb, unsigned minUs, unsigned draws,
                                    int (*emit)(const char*, void*), void* context) {
     // Completion callback only. Do not wait on the deferrer or fence.
@@ -1890,6 +1898,8 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
                arcturus_engine_sampler* const* fsSamplers, unsigned fsSamplerCount) {
     // an indirect draw's words in place of the counts (arcturus_engine_cb_set_indirect): taken first, so that this draw
     // alone has them whether it is drawn or refused
+    const uint64_t selection = cb->nextSelection;
+    cb->nextSelection = 0;
     std::shared_ptr<Buffer> indirect = std::move(cb->indirect);
     cb->indirect = nullptr;
     // the two [[buffer(n)]] tables by Metal's index (setVertexBuffer / setFragmentBuffer); render::encode reads what each
@@ -1958,6 +1968,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         targetLevel = rp.depthLevel;
     }
     Draw d;
+    d.passSelection = selection;
     d.primitive = Primitive(primitive);
     d.vertexStart = vertexStart;
     d.vertexCount = vertexCount;
@@ -2135,7 +2146,7 @@ int arcturus_engine_cb_draw_indexed(arcturus_engine_cb* cb, arcturus_engine_prog
     if (deferring(cb) && indexBuffer == nullptr) {
         // (refused on the recording thread, in its place among the jobs: here it would write the command buffer's error
         // while that thread records into the same buffer)
-        cb->deferrer->post(cb->pending, [cb] { cb->cb->refuse("an indexed draw with no index buffer"); });
+        cb->deferrer->post(cb->pending, [cb] { cb->nextSelection = 0; cb->cb->refuse("an indexed draw with no index buffer"); });
         failed("an indexed draw with no index buffer");
         return -1;
     }
@@ -2152,6 +2163,7 @@ int arcturus_engine_cb_draw_indexed(arcturus_engine_cb* cb, arcturus_engine_prog
         return 0;
     }
     if (indexBuffer == nullptr) {
+        cb->nextSelection = 0;
         failed("an indexed draw with no index buffer");
         cb->cb->refuse("an indexed draw with no index buffer");
         return -1;

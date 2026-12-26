@@ -4623,6 +4623,7 @@ void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pas
     entry.index = p.draws;
     entry.fsWords = program.fs.k.numWords;
     entry.vertices = d.vertexCount;
+    entry.selection = d.passSelection;
     if (render::drawArea(pass, d, area)) {
         entry.width = area[2] - area[0] + 1;
         entry.height = area[3] - area[1] + 1;

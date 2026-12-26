@@ -197,3 +197,26 @@ length in words, vertex or index count and clipped area. A name ending in `~` wa
 counts entries left out by the 880-byte line budget or the recording limits of 16 draws per pass and 128
 per buffer. Only the first 64 passes have slots. If more are recorded, the shared last slot is discarded.
 Failed buffers and invalid counter intervals are skipped.
+
+### Fragment specialisation decisions
+
+For a local diagnostic run, add `metal_passlog_spec=1` to an active `metal_passlog` process list.
+The pass log appends a label such as `@137.4Q` to an eligible draw. The numbers identify pipeline
+137 in this process and variant 4 in that pipeline. The same folded buffer key keeps its number.
+A zero variant has no recorded key. No buffer values, object addresses or hashes are part of the label.
+
+| Code | Program selected for this draw |
+| --- | --- |
+| H, D, S | Specialised program from memory, the stage cache, or synchronous compilation |
+| Q | Base program, first request queued after a cache miss |
+| W | Base program, existing request awaiting a lookup or worker |
+| C | Base program, worker started and has yet to publish the result |
+| R | Base program, specialisation refused |
+| F, B, L | Base program, control mask pending, buffer unavailable, or variant limit reached |
+
+With `metal_fps`, existing successful background `specialise:` messages also include the pipeline
+and variant label and `queue_ms`, the delay from enqueue to worker start. The existing compile time
+excludes that delay. A completion line can precede publication of the result. To see a later hit on
+a now fast draw, narrow the target size and draw count and use `metal_passlog_ms=0` for that window.
+The selection rules, frame scheduling and variant limit stay unchanged. The trace adds host bookkeeping
+and no GPU waits.

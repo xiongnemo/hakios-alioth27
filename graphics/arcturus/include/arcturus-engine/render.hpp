@@ -383,6 +383,7 @@ struct Draw {
     uint32_t visibilityMode = 0;
     uint64_t visibilityOffset = 0;
     bool visibilityReset = false;
+    uint64_t passSelection = 0;                   // optional pass log only, never used for encoding
 };
 
 namespace render {

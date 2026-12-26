@@ -2205,6 +2205,11 @@ hm_slot_bind(struct hm_sampler_slot *slot, ArcturusSamplerState *state, const fl
 - (arcturus_engine_kernel *)hakiosKernel;
 @end
 
+struct hm_spec_note {
+	unsigned pipeline, variant;
+	char decision;
+};
+
 /* A render pipeline state: a vertex and a fragment function compiled and linked by arcturus-engine for one colour
  * attachment (arcturus_engine_program), under Metal's own base class. The ivar names are prefixed so that none shadows the
  * base's _device and _label, which its designated initialiser fills from the descriptor. */
@@ -2220,11 +2225,16 @@ hm_slot_bind(struct hm_sampler_slot *slot, ArcturusSamplerState *state, const fl
 	int _specBinding;
 	unsigned _specLength;
 	NSMutableDictionary *_specialised;
+	/* metal_passlog_spec only. Same keys as _specialised, independent of
+	 * its selection. Low 16 bits are ordinals, high bits indicate a worker
+	 * started or refused the variant. All accesses under _specLock. */
+	NSMutableDictionary *_specTrace;
 	struct {
 		uint64_t hash;
 		arcturus_engine_program *prog;
 		uint8_t bytes[64];
 		uint8_t len;
+		uint16_t variant;
 	} _specFast[32];
 	uint8_t _specFastNext;
 	pthread_mutex_t _specLock;
@@ -2256,7 +2266,7 @@ hm_slot_bind(struct hm_sampler_slot *slot, ArcturusSamplerState *state, const fl
 - (BOOL)hakiosPathZeroes;
 - (unsigned)hakiosColorWrites;
 - (void)hakiosKeepFragment:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count;
-- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count;
+- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count trace:(struct hm_spec_note *)note;
 - (void)hakiosSpecSaid:(unsigned)why;
 @end
 
@@ -3288,7 +3298,7 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 // The process must be named explicitly. Reserve a bounded number of
 // single-line writes across its command queues, without a GPU round trip.
 static struct {
-	unsigned width, height, draws, minUs, limit;
+	unsigned width, height, draws, minUs, limit, spec;
 	double after;
 } hm_passlog;
 static unsigned hm_passlog_written;
@@ -3318,6 +3328,7 @@ hm_passlog_active(void)
 		hm_passlog.draws = hm_passlog_number("metal_passlog_draws=", 0, 65535);
 		hm_passlog.minUs = hm_passlog_number("metal_passlog_ms=", 15, 5000) * 1000;
 		hm_passlog.limit = hm_passlog_number("metal_passlog_n=", 16, 32);
+		hm_passlog.spec = hm_passlog_number("metal_passlog_spec=", 0, 1);
 		hm_passlog.after = hm_now() + hm_passlog_number("metal_passlog_after=", 0, 86400);
 	});
 	return hm_passlog.limit && __atomic_load_n(&hm_passlog_written, __ATOMIC_RELAXED) < hm_passlog.limit &&
@@ -10958,6 +10969,7 @@ HM_REFUSES_OUT_LOUD
 	for (id v in [_specialised objectEnumerator]) {
 		if ([v isKindOfClass:[NSValue class]]) arcturus_engine_program_free((arcturus_engine_program *)[v pointerValue]);
 	}
+	[_specTrace release];
 	[_specialised release];
 	[_fsAir release];
 	if (_program != NULL) {
@@ -11321,13 +11333,17 @@ hm_prewarm_start(void)
 	[paths release];
 }
 
-- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
+- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count trace:(struct hm_spec_note *)note
 {
 	static dispatch_queue_t compiling[HM_SPEC_QUEUES];
 	static unsigned turn;
 	static dispatch_once_t once;
 
 	if (_specBinding < 0) return _program;
+	if (note) {
+		note->pipeline = (unsigned)_hakiosUniqueIdentifier;
+		note->decision = 'B';
+	}
 	if ((unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return [self hakiosSpecSaid:1], _program;
 	const uint8_t *bytes = (const uint8_t *)arcturus_engine_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = arcturus_engine_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
@@ -11383,7 +11399,10 @@ hm_prewarm_start(void)
 			[self release];
 		});
 	}
-	if (!__atomic_load_n(&_specFoldKnown, __ATOMIC_ACQUIRE)) return [self hakiosSpecSaid:2], _program;
+	if (!__atomic_load_n(&_specFoldKnown, __ATOMIC_ACQUIRE)) {
+		if (note) note->decision = 'F';
+		return [self hakiosSpecSaid:2], _program;
+	}
 	uint8_t chosen[256];
 	uint64_t fastHash = 0xcbf29ce484222325ull;
 	for (unsigned i = 0; i < _specLength; i++) {
@@ -11394,6 +11413,8 @@ hm_prewarm_start(void)
 	arcturus_engine_program *found = _program;
 	BOOL start = NO, cheap = NO, capped = NO;
 	const BOOL useFast = _specLength <= 64;
+	enum { SpecRunning = 1u << 16, SpecRefused = 1u << 17 };
+	unsigned variant = 0, progress = 0;
 
 	pthread_mutex_lock(&_specLock);
 	if (useFast) {
@@ -11401,6 +11422,7 @@ hm_prewarm_start(void)
 			if (_specFast[i].prog != NULL && _specFast[i].hash == fastHash && _specFast[i].len == _specLength &&
 			    memcmp(_specFast[i].bytes, chosen, _specLength) == 0) {
 				found = _specFast[i].prog;
+				if (note) variant = _specFast[i].variant;
 				break;
 			}
 		}
@@ -11410,6 +11432,10 @@ hm_prewarm_start(void)
 	} else {
 		NSData *key = [[NSData alloc] initWithBytes:chosen length:_specLength];
 		id have = [_specialised objectForKey:key];
+		if (note) {
+			progress = [[_specTrace objectForKey:key] unsignedIntValue];
+			variant = progress & 0xffffu;
+		}
 
 		if ([have isKindOfClass:[NSValue class]]) {
 			found = (arcturus_engine_program *)[have pointerValue];
@@ -11418,10 +11444,16 @@ hm_prewarm_start(void)
 				_specFast[slot].hash = fastHash;
 				_specFast[slot].prog = found;
 				_specFast[slot].len = (uint8_t)_specLength;
+				_specFast[slot].variant = (uint16_t)variant;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
 		} else if (have == nil && [_specialised count] < HM_SPEC_MAX) {
 			[_specialised setObject:[NSNull null] forKey:key];
+			if (note) {
+				if (!_specTrace) _specTrace = [[NSMutableDictionary alloc] init];
+				variant = (unsigned)[_specialised count];
+				[_specTrace setObject:@(variant) forKey:key];
+			}
 			start = YES;
 			unsigned fast = 0;
 			for (unsigned i = 0; i < 8; i++) fast += _specRecentNs[i] != 0 && _specRecentNs[i] <= (uint32_t)HM_SPEC_SYNC_US * 1000;
@@ -11433,6 +11465,11 @@ hm_prewarm_start(void)
 		[key release];
 	}
 	pthread_mutex_unlock(&_specLock);
+	if (note) {
+		note->variant = variant;
+		note->decision = found != _program ? 'H' : start ? 'Q' : capped ? 'L' :
+			(progress & SpecRefused) ? 'R' : (progress & SpecRunning) ? 'C' : 'W';
+	}
 	if (found != _program) {
 		[self hakiosSpecSaid:0];
 		return found;
@@ -11456,12 +11493,15 @@ hm_prewarm_start(void)
 				_specFast[slot].hash = fastHash;
 				_specFast[slot].prog = p;
 				_specFast[slot].len = (uint8_t)_specLength;
+				_specFast[slot].variant = (uint16_t)variant;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
 			_specRecentNs[_specCompiled % 8] = (uint32_t)MIN(ns, (uint64_t)UINT32_MAX);
 			_specCompiled++;
 			_specCompileNs += ns;
 		}
+		if (note) note->decision = p ? 'S' : 'R';
+		if (!p && variant) [_specTrace setObject:@(variant | SpecRefused) forKey:key];
 		/* (a refusal leaves its NSNull: that content is drawn by the pipeline's own program from now on) */
 		pthread_mutex_unlock(&_specLock);
 		if (p == NULL) {
@@ -11487,17 +11527,26 @@ hm_prewarm_start(void)
 				_specFast[slot].hash = fastHash;
 				_specFast[slot].prog = p;
 				_specFast[slot].len = (uint8_t)_specLength;
+				_specFast[slot].variant = (uint16_t)variant;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
+			if (note) note->decision = 'D';
 			pthread_mutex_unlock(&_specLock);
 			[self hakiosSpecSaid:0];
 			return p;
 		}
 	}
 	if (start) {
+		const double queuedAt = variant ? hm_now() : 0;
 		[self retain];
 		dispatch_async(compiling[__atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % HM_SPEC_QUEUES], ^{
 			struct timespec t0, t1;
+			const double queueMs = variant ? (hm_now() - queuedAt) * 1e3 : 0;
+			if (variant) {
+				pthread_mutex_lock(&_specLock);
+				[_specTrace setObject:@(variant | SpecRunning) forKey:key];
+				pthread_mutex_unlock(&_specLock);
+			}
 
 			clock_gettime(CLOCK_MONOTONIC, &t0);
 			arcturus_engine_program *p = arcturus_engine_program_specialize_part(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
@@ -11543,10 +11592,12 @@ hm_prewarm_start(void)
 					}
 					break;
 				}
+				char stamp[64] = "";
+				if (variant) snprintf(stamp, sizeof(stamp), " @%u.%u queue_ms=%.1f", (unsigned)_hakiosUniqueIdentifier, variant, queueMs);
 				hm_print("specialise: %s for %u bytes of its buffer %d: %u instruction words, not %u, in %.0f ms; from AIR of %lu bytes "
-					 "fnv %016llx, %s\n", arcturus_engine_program_name(_program), _specLength, _specBinding, arcturus_engine_program_stage_words(p, 1),
+					 "fnv %016llx, %s%s\n", arcturus_engine_program_name(_program), _specLength, _specBinding, arcturus_engine_program_stage_words(p, 1),
 					 arcturus_engine_program_stage_words(_program, 1), (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6,
-					 (unsigned long)[_fsAir length], (unsigned long long)fnv, what);
+					 (unsigned long)[_fsAir length], (unsigned long long)fnv, what, stamp);
 			}
 			pthread_mutex_lock(&_specLock);
 			if (p != NULL) {
@@ -11557,11 +11608,14 @@ hm_prewarm_start(void)
 					_specFast[slot].hash = fastHash;
 					_specFast[slot].prog = p;
 					_specFast[slot].len = (uint8_t)_specLength;
+					_specFast[slot].variant = (uint16_t)variant;
 					memcpy(_specFast[slot].bytes, [key bytes], _specLength);
 				}
 				_specRecentNs[_specCompiled % 8] = (uint32_t)MIN(ns, (uint64_t)UINT32_MAX);
 				_specCompiled++;
 				_specCompileNs += ns;
+			} else if (variant) {
+				[_specTrace setObject:@(variant | SpecRefused) forKey:key];
 			}
 			pthread_mutex_unlock(&_specLock);
 			[self release];
@@ -12676,7 +12730,11 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_set_vertex_textures(cb, _vsTexPtr, _vsHighestTexture, _vsSampPtr, _vsHighestSampler);
 		_vsTexDirty = NO;
 	}
-	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest];
+	struct hm_spec_note note = {0};
+	/* Start assigning ordinals before the capture window so a warm hit
+	 * can be matched to its earlier compile. No extra GPU work or waits. */
+	const BOOL trace = hm_passlog.spec && __atomic_load_n(&hm_passlog_written, __ATOMIC_RELAXED) < hm_passlog.limit;
+	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest trace:trace ? &note : NULL];
 
 	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_program_name(program), program, &_pass, _fsTexPtr, _fsHighestTexture);
 	if (hm_color_on) {
@@ -12717,6 +12775,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		}
 		arcturus_engine_cb_set_indirect(cb, [(ArcturusBuffer *)indirectArgs hakiosBuffer], (uint64_t)indirectOffset);
 	}
+	if (note.decision && hm_passlog_active()) arcturus_engine_cb_note_selection(cb, note.pipeline, note.variant, note.decision);
 	const double coreBegan = hm_fps_on() ? hm_now() : 0;
 	if (indexBuffer != nil) {
 		drawn = arcturus_engine_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
