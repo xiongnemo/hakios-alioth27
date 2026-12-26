@@ -20,6 +20,7 @@ struct adreno_board_profile {
 	uint32_t speed_fuse, gaming_fuse, highest_bank_bit;
 	uint32_t gcc_debug_gpucc;
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
+	uint32_t zap_memory, zap_memory_size;   /* the zap shader's reserved memory; 0: the driver's own (ZAP_MEMORY) */
 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
 	struct adreno_speed speeds[6];
 };
@@ -62,6 +63,8 @@ adreno_profile_for_board(void)
 	p->highest_bank_bit = board->gpu.highest_bank_bit;
 	p->gcc_debug_gpucc = board->gpu.gcc_debug_gpucc;
 	p->zap_must_authenticate = board->gpu.zap_must_authenticate != 0;
+	p->zap_memory = board->gpu.zap_memory;
+	p->zap_memory_size = board->gpu.zap_memory_size;
 	p->speed_count = board->gpu.speed_count + 1u;
 	p->default_speed = board->gpu.default_speed;
 	p->speeds[0] = (struct adreno_speed){ 0, 0 };

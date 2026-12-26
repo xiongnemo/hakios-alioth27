@@ -152,6 +152,7 @@ struct hakios_board {
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
+		uint32_t zap_memory, zap_memory_size;   /* the zap shader's reserved memory (pil_gpu_region); 0: 0x8b71a000, 0x2000 */
 		uint8_t speed_count, default_speed;     /* how many of speeds_khz; the one to run at, counted from 1 */
 		uint32_t speeds_khz[5], speed_levels[5];        /* the core clock's steps and their supply levels */
 	} gpu;

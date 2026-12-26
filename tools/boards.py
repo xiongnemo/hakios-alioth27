@@ -168,6 +168,7 @@ BOARD_SCHEMA = {
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
             'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
+            'zap_memory': (int, False), 'zap_memory_size': (int, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
             'alt_model': (str, False), 'alt_bins': ([int], False)},
     'mic': {'codec_reset': (int, True)},
@@ -856,6 +857,12 @@ def load(problems=None):
                 problems.add(f'{rel} [gpu]', 'chip_id must not be 0')
             if ('alt_model' in gpu) != ('alt_bins' in gpu) or not 1 <= len(gpu.get('alt_bins', [0])) <= 2:
                 problems.add(f'{rel} [gpu]', 'alt_model goes with alt_bins, one or two speed bins')
+            if 'zap_memory_size' in gpu and 'zap_memory' not in gpu:
+                problems.add(f'{rel} [gpu]', 'zap_memory_size goes with zap_memory')
+            if gpu.get('zap_memory', 0x1000) == 0 or gpu.get('zap_memory', 0) & 0xfff:
+                problems.add(f'{rel} [gpu]', 'zap_memory: where the zap shader\'s reserved memory is, on a page, not 0')
+            if not 0x1000 <= gpu.get('zap_memory_size', 0x2000) <= 0x100000 or gpu.get('zap_memory_size', 0) & 0xfff:
+                problems.add(f'{rel} [gpu]', 'zap_memory_size: whole pages, 0x1000 to 0x100000')
         if 'mic' in data and not 0 <= data['mic']['codec_reset'] <= 255:
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
         radio = data.get('wifi')
@@ -1250,6 +1257,7 @@ def table_text(socs, boards):
                 f'.highest_bank_bit = {gpu["highest_bank_bit"]},',
                 f'\t\t\t.gcc_debug_gpucc = {gpu["gcc_debug_gpucc"]:#x}, '
                 f'.zap_must_authenticate = {int(gpu.get("zap_must_authenticate", False))},',
+                f'\t\t\t.zap_memory = {gpu.get("zap_memory", 0):#010x}, .zap_memory_size = {gpu.get("zap_memory_size", 0):#x},',
                 f'\t\t\t.speed_count = {len(gpu["speeds_khz"])}, .default_speed = {gpu["default_speed"]},',
                 f'\t\t\t.speeds_khz = {{ {", ".join(str(v) for v in gpu["speeds_khz"])} }},',
                 f'\t\t\t.speed_levels = {{ {", ".join(str(v) for v in gpu["speed_levels"])} }},',

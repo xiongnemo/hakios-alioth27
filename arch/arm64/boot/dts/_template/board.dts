@@ -247,6 +247,11 @@
 		// gcc-debug-gpucc = <0x13c>;   // the GPU clock controller in GCC's debug multiplexer (Linux's debugcc)
 		// zap-must-authenticate;       // stop when TrustZone does not confirm the zap shader. Without it the driver
 		//                              // goes on with the one presumed to remain from the firmware
+		// zap-memory = <0x8681a000>;   // optional: where the zap shader goes, the reserved-memory node pil_gpu_region
+		//                              // (SM8250; gpu_micro_code on the A660's phone): its address. Left out: 0x8b71a000.
+		//                              // Boot-arg soc_pil_gpu= overrides it on a firmware that has moved the region
+		// zap-memory-size = <0x2000>;  // ... and its size, all of it given to TrustZone; left out: 0x2000
+		//                              // (soc_pil_gpu_size=)
 		// speeds-khz = <285000 365000 443000 490000>; // qcom,gpu-pwrlevels of the phone's speed bin, slowest first
 		// speed-levels = <64 80 128 144>; // the supply level of each (qcom,level / the OPP table's opp-level)
 		// default-speed = <4>;         // which of them to run at, counted from 1

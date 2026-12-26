@@ -366,9 +366,11 @@ Stated plainly, so nobody finds out the hard way:
   (`adreno { }` in the SoC file), so a third 642 or 642L is two sections to fill in. The sequence itself
   (the GMU's registers, the clock controller's layout, the zap shader's hand-over) has only been run on
   these two chips: another generation of Adreno needs work in the driver. The memory the zap shader is
-  written into before TrustZone takes it (`ZAP_MEMORY` in `board/adreno.c`, 0x8b71a000) is these phones'
-  `qcom,gpu-zap` reserved region; a phone whose memory map reserves it elsewhere needs it changed before
-  `gpu=1` reaches step 19, or the shader goes into RAM the kernel uses.
+  written into before TrustZone takes it is, left out, these phones' `qcom,gpu-zap` reserved region
+  (`ZAP_MEMORY` in `board/adreno.c`, 0x8b71a000); a phone whose memory map reserves it elsewhere says
+  where in `gpu { }` (`zap-memory`, `zap-memory-size`: on an SM8250 the reserved-memory node
+  `pil_gpu_region`) before `gpu=1` reaches step 19, or the shader goes into RAM the kernel uses. A
+  firmware that has moved it is answered with boot-args `soc_pil_gpu=` and `soc_pil_gpu_size=`.
 - **The memory bandwidth vote** (`ddr-rpmh`) has its addresses in the SoC file (`rpmh { }`), but expects
   what both phones have: the sequencer's first slot set is an active one, and the memory's bus clock
   managers are named MC0, SH0 and ACV. `ddr=1` only looks and prints what your SoC has.

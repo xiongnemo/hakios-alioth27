@@ -2677,7 +2677,8 @@ step_core_space(void)
  * The rest of what Linux does with the zap shader (mdt_loader.c: qcom_mdt_pas_init,
  * qcom_mdt_load; adreno_gpu.c: zap_shader_load_mdt): after the header (step 12), TrustZone is
  * told where the image will be -- the two pages the device tree reserves for it
- * (reserved-memory gpu_micro_code@8b71a000, the zap-shader node's memory-region) --, the image's
+ * (reserved-memory gpu_micro_code@8b71a000, the zap-shader node's memory-region; another phone's:
+ * zap_region() below) --, the image's
  * one segment (the file a660_zap.b02, relocatable: at the start of that memory) is put there,
  * and TrustZone is asked to authenticate it and run it. The vendor's driver does this before it
  * starts the 3D core's command processor (a6xx_rb_start: a6xx_microcode_load), Linux after;
@@ -2696,6 +2697,44 @@ step_core_space(void)
  */
 #define ZAP_MEMORY              0x8b71a000ull
 #define ZAP_MEMORY_SIZE         0x2000u
+
+/*
+ * Where those pages are differs from one phone to the next, and from one firmware of a phone to the next (the boot
+ * loader's reserved regions move): the board says it in gpu { } zap-memory and zap-memory-size (the reserved-memory
+ * node pil_gpu_region of an SM8250's tree), and a firmware that has moved it is answered with values read off that
+ * phone's own device tree:
+ *   soc_pil_gpu=ADDRESS      where the zap shader's reserved memory is, over the board's zap-memory.
+ *   soc_pil_gpu_size=BYTES   its size, whole pages, over the board's zap-memory-size.
+ * ZAP_MEMORY above is the A660's phone's: on the Redmi K40 it lies inside the sensor DSP's region, and its
+ * pil_gpu_region is at 0x8681a000 -- on a K40 with HyperOS 1.0 at 0x8c41a000 (the 16.5 port,
+ * https://github.com/xiongnemo/hakios-alioth, hakios.adreno.c: board_pil_gpu=, its issue #1). An image put in the
+ * wrong place stalls the phone.
+ */
+static uint64_t zap_phys;
+static uint32_t zap_size;
+
+static bool
+zap_region(void)
+{
+	bool given = gpu_profile != NULL && gpu_profile->zap_memory != 0;
+	uint64_t phys = given ? gpu_profile->zap_memory : ZAP_MEMORY;
+	uint32_t size = given && gpu_profile->zap_memory_size != 0 ? gpu_profile->zap_memory_size : ZAP_MEMORY_SIZE;
+	const char *from = given ? "the board's gpu { } zap-memory" : "the driver's own, the A660's phone's";
+
+	if (PE_parse_boot_argn("soc_pil_gpu", &phys, sizeof(phys))) {
+		from = "boot-arg soc_pil_gpu";
+	}
+	PE_parse_boot_argn("soc_pil_gpu_size", &size, sizeof(size));
+	if (phys == 0 || (phys & 0xfff) != 0 || size < 0x1000 || size > 0x100000 || (size & 0xfff) != 0) {
+		printf("adreno: %u: the zap shader's region %#llx, %#x bytes (%s) is not whole pages: not used\n", step, phys,
+		    size, from);
+		return false;
+	}
+	zap_phys = phys;
+	zap_size = size;
+	printf("adreno: %u: the zap shader's region: %#llx, %#x bytes (%s)\n", step, zap_phys, zap_size, from);
+	return true;
+}
 
 /* TrustZone is to give the zap shader up, and its memory with it. */
 static bool
@@ -2721,7 +2760,11 @@ step_zap_load(void)
 	printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
 	    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
 	segment = image_file(gpu_profile ? gpu_profile->firmware_directory : "fw", fw_name("zap.b02"), &size);
-	if (segment == NULL || size == 0 || size > 0x1000) {
+	if (segment == NULL || size == 0 || !zap_region()) {
+		return false;
+	}
+	if (size > zap_size) {
+		printf("adreno: %u: the zap shader (%llu bytes) does not fit in its region\n", step, size);
 		return false;
 	}
 	announce("hand the zap shader's header to TrustZone, tell it where the image goes, put the image there, and ask "
@@ -2740,7 +2783,11 @@ step_zap_load(void)
 		zap_is_loaded = true;
 		return true;
 	}
-	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, ZAP_MEMORY, 0x1000,
+	/*
+	 * (the region's whole size, as Linux's qcom_mdt_pas_init gives it -- the device tree's 0x2000 --, not one page: the
+	 * 16.5 port saw a K40 on HyperOS 1.0 stall at the first read past a 0x1000 setup, and has run with 0x2000 since)
+	 */
+	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, zap_phys, zap_size,
 	    &answer) != 0 || answer != 0) {
 		printf("adreno: %u: TrustZone does not take the place (%#llx)\n", step, answer);
 		if (gpu_profile != NULL && gpu_profile->zap_must_authenticate) {
@@ -2752,14 +2799,14 @@ step_zap_load(void)
 		return true;
 	}
 	/* (the memory is looked at only now: TrustZone has just said that it is not its own) */
-	memory = (volatile uint8_t *)ml_io_map_wcomb(ZAP_MEMORY, ZAP_MEMORY_SIZE);
+	memory = (volatile uint8_t *)ml_io_map_wcomb(zap_phys, zap_size);
 	printf("adreno: %u: the reserved memory begins %02x %02x %02x %02x, the zap shader %02x %02x %02x %02x\n", step,
 	    memory[0], memory[1], memory[2], memory[3], size > 0 ? segment[0] : 0, size > 1 ? segment[1] : 0,
 	    size > 2 ? segment[2] : 0, size > 3 ? segment[3] : 0);     /* (a file of fewer than four bytes: not read past) */
-	printf("adreno: %u: about to write %llu bytes at %#llx\n", step, size, ZAP_MEMORY);
-	snprintf(last_write, sizeof(last_write), "step %u wrote the zap shader into memory at %#llx", step, ZAP_MEMORY);
+	printf("adreno: %u: about to write %llu bytes at %#llx, and zeroes to %#x\n", step, size, zap_phys, zap_size);
+	snprintf(last_write, sizeof(last_write), "step %u wrote the zap shader into memory at %#llx", step, zap_phys);
 	hold(true);
-	for (uint64_t i = 0; i < 0x1000; i++) {
+	for (uint64_t i = 0; i < zap_size; i++) {
 		memory[i] = i < size ? segment[i] : 0;
 	}
 	hakios_barrier();
