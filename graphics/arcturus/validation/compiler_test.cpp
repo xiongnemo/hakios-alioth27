@@ -42,6 +42,10 @@
 #include "fixtures/tri_dpos_vs_air.hpp"
 #include "fixtures/tri_flat_vs_air.hpp"
 #include "arcturus-engine/a6xx.hpp"
+#ifdef ARCTURUS_ENGINE_MESA
+#include "air_module.h"
+#include "util/ralloc.h"
+#endif
 #include "test.hpp"
 
 using namespace arcturus::engine;
@@ -1422,6 +1426,91 @@ TEST(a_buffers_control_bytes_are_those_its_control_flow_reads) {
     unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
 }
 
+#ifdef ARCTURUS_ENGINE_MESA
+// A minimal LLVM bitstream keeps this covered when llvm-as predates GUIDLIST and regenerates the fixtures without it.
+// One MODULE block (ID 8, three-bit abbreviation IDs) with one unabbreviated record, one operand 17 and END_BLOCK.
+TEST(air_guidlist_does_not_declare_a_value_or_hide_an_unknown_record) {
+    void* mem = ralloc_context(nullptr);
+    const char* error = nullptr;
+    for (unsigned code : {20u, 31u}) {
+        const uint32_t words[] = {0xdec04342u, 1u | (8u << 2) | (3u << 10), 1u, 3u | (code << 3) | (1u << 9) | (17u << 15)};
+        const air_module* m = air_module_read(mem, words, sizeof(words), &error);
+        if (code == 20) {
+            CHECK(m && !error && m->num_module_values == 0);
+        } else {
+            CHECK(!m && error && strstr(error, "unsupported module record 31"));
+        }
+    }
+    ralloc_free(mem);
+}
+
+// A failed translation releases the key for the next request. The reason is owned by the temporary AIR context.
+TEST(a_refused_specialisation_keeps_its_diagnostic_and_releases_its_key) {
+    const uint8_t invalid[16] = {};
+    KnownBuffer known{};
+    std::string failures[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        known.bytes = {uint8_t(i)};
+        CHECK(!compileStage(invalid, sizeof(invalid), &failures[i], {}, 0, &known));
+        CHECK(failures[i].find("the front end refused it: reader: ") == 0);
+    }
+    CHECK(failures[0] == failures[1]);
+}
+
+// The initial worker exits before the other queues need the kept shader. Its loop has two phi nodes: each clone
+// must link its own uses. Compare every specialisation with a serial compile, including the first worker's copy.
+TEST(kept_loop_clones_outlive_the_translating_thread) {
+    const auto bc = bitcodeOf("tri_cloop_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    const FunctionConstants fresh = {FunctionConstant{98, 0xc10e}};
+    auto compile = [&](unsigned n) {
+        KnownBuffer known;
+        known.binding = 0;
+        known.bytes.resize(32);
+        known.bytes[0] = uint8_t(n);
+        const float colour[4] = {0.25f, 0.375f, 0.5f, 1.f};
+        memcpy(known.bytes.data() + 16, colour, sizeof(colour));
+        std::string why;
+        return compileStage(bc.data(), bc.size(), &why, fresh, 0, &known);
+    };
+
+    constexpr unsigned count = 7;
+    std::unique_ptr<CompiledStage> stages[count];
+    std::string lines[count];
+    static thread_local std::string* sample = nullptr;
+    arcturus_engine_set_phase_log([](const char* line) {
+        if (sample) *sample = line;
+    });
+    auto run = [&](unsigned i) {
+        sample = &lines[i];
+        stages[i] = compile(i + 1);
+        sample = nullptr;
+    };
+    std::thread(run, 0).join();
+    std::vector<std::thread> workers;
+    std::atomic<unsigned> ready{0};
+    for (unsigned i = 1; i < count; ++i) {
+        workers.emplace_back([&, i] {
+            ++ready;
+            while (ready.load() != count - 1) std::this_thread::yield();
+            run(i);
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    arcturus_engine_set_phase_log(nullptr);
+    for (unsigned i = 0; i < count; ++i) {
+        auto serial = compile(i + 1);
+        CHECK(stages[i] && serial && stages[i]->words == serial->words && stages[i]->immediates == serial->immediates);
+        CHECK(lines[i].find("status=compiled attempts=1") != std::string::npos);
+        CHECK(lines[i].find(" copies=1") != std::string::npos);
+        if (i) CHECK(lines[i].find(" air_ms=0.000 ") != std::string::npos);
+    }
+}
+#endif
+
 // Three specialisations of one module at once, as the plug-in's three queues start them: one thread translates the
 // module and the two others wait for it and take copies (compiler.cpp: translatedAgain), and each comes out with its own
 // buffer's values -- a copy that carried another's folded values, or a thread that took a half-made one, would show
@@ -1600,7 +1689,8 @@ TEST(compiler_phase_log_distinguishes_work_hits_and_refusals) {
         CHECK(lines[3].find("status=hit attempts=0") != std::string::npos);
         CHECK(lines[4].find("status=refused") != std::string::npos);
         for (auto& line : lines) {
-            for (auto key : {"compile phases:", "total_ms=", "air_ms=", "finalize_ms=", "post_ms=", "ir3_ms=", "asm_ms="}) {
+            for (auto key : {"compile phases:", "total_ms=", "air_ms=", "copy_ms=", "finalize_ms=", "post_ms=", "ir3_ms=", "asm_ms=",
+                             "kept_lock_ms=0.000", "kept_wait_ms=0.000", "copies=0"}) {
                 CHECK(line.find(key) != std::string::npos);
             }
         }
