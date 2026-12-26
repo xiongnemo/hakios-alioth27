@@ -93,14 +93,18 @@ class Sandbox(unittest.TestCase):
 
 
 class DarwinMetal(unittest.TestCase):
-    def test_pruned_image_keeps_the_icon_and_orb_libraries_only_with_metal(self):
+    def test_pruned_image_keeps_the_icon_orb_and_poster_libraries_only_with_metal(self):
         spec = importlib.util.spec_from_file_location('mkimage26', ROOT / 'darwin/tools/mkimage26.py')
         mk = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mk)
         core = 'System/Library/Frameworks/CoreImage.framework/'
         needed = {core + name + '.metallib' for name in ('ci_stdlib', 'ci_filters', 'ci_raw',
                                                          'ci_stdlib_stitchable', 'ci_filters_stitchable', 'ci_raw_stitchable')}
-        needed.add('System/Library/PrivateFrameworks/SiriUICore.framework/archive.metallib')
+        needed.update('System/Library/PrivateFrameworks/' + name for name in (
+            'SiriUICore.framework/archive.metallib',
+            'NanoUniverse.framework/default.metallib',
+            'NanoUniverse.framework/NUNICalliopeShadersCompanion.metallib',
+            'ClockKitUI.framework/default.metallib'))
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
             mk.I = directory
             mk.ROOT = directory + '/rootfs'
