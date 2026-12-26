@@ -4,7 +4,7 @@
 | --- | --- |
 | Device | Redmi K40 / POCO F3 |
 | SoC | Snapdragon 870 (sm8250, SM8250-AC); `soc.dtsi` |
-| State | **Not booted.** A skeleton: nothing in this package has been seen to work with this kernel. |
+| State | **Boots iOS 27.2 from RAM to the lock screen** (2026-12-26, GPU off). The touch and key features are on branch `w26-banner` for now. Pictures and details: the [top README](../../../../../README.md#status-on-the-redmi-k40-2026-12-26). |
 
 The same phone runs iOS 16.5 on the earlier HakiOS kernel (xnu-8796) in
 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth), with its own drivers for this phone. This package is the
@@ -15,10 +15,10 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 
 | What | Feature / boot argument | State |
 | --- | --- | --- |
-| Loader recognises the phone | `loader { }` | Not tried with this loader |
-| Boot to the home screen | `phone_first` | Not tried |
-| Buttons | `buttons-pmic` / `buttons=1` | Not tried; the same PMIC peripherals as the POCO F4 |
-| Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Not tried; not listed until it is. `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes |
+| Loader recognises the phone | `loader { }` | This loader started iOS 27.2 on the phone (2026-12-26) |
+| Boot to the home screen | `phone_first` | The lock screen with `gpu=0` (2026-12-26); the home screen with the touch feature of branch `w26-banner` |
+| Buttons | `buttons-pmic` / `buttons=1` | Listed on branch `w26-banner`, not tried yet; the same PMIC peripherals as the POCO F4 |
+| Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Works on branch `w26-banner` (2026-12-26: a swipe up reached the home screen; 155 finger positions, 0 bad reports); not listed on this branch yet. `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes |
 | Brightness | `backlight { }` / `backlight=` | Not tried |
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Not listed: the A650 needs changes in `board/adreno.c` |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
