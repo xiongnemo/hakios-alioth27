@@ -583,6 +583,10 @@ int arcturus_engine_cb_fill(arcturus_engine_cb *cb, arcturus_engine_buffer *buff
 int arcturus_engine_cb_blit(arcturus_engine_cb *cb, arcturus_engine_texture *from, unsigned from_level, unsigned sx, unsigned sy,
     unsigned sw, unsigned sh, arcturus_engine_texture *to, unsigned to_level, unsigned dx, unsigned dy, unsigned dw,
     unsigned dh, int linear);
+/* One D32S8 aspect (1 depth or 2 stencil) between a 2D texture's level zero and strided buffer rows.
+ * UPLOAD selects buffer to texture. A texture-to-texture blit above copies both planes. */
+int arcturus_engine_cb_copy_plane(arcturus_engine_cb *cb, arcturus_engine_texture *texture, unsigned x, unsigned y,
+    unsigned width, unsigned height, arcturus_engine_buffer *buffer, uint64_t offset, uint64_t stride, unsigned aspect, int upload);
 /* FROM's level 0 into TO's level 0 turned by the 2D engine (a6xx_rotation ROTATION: 1 and 3 quarter turns, which take
  * a TO of FROM's sides swapped, 2 a half turn, 4 and 5 the flips): one pixel format, copied pixel for pixel. A
  * framebuffer CoreAnimation renders landscape over the portrait display surface goes into it so. -1 with the reason. */

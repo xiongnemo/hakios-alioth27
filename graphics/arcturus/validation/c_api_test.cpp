@@ -264,6 +264,94 @@ TEST(c_api_a_buffer_holds_the_region_a_copy_reads_or_says_not) {
     arcturus_engine_close(d);
 }
 
+// Upload two different D32S8 images in a single encoder, move a 5x2 rectangle on both planes,
+// read them back and check every padding byte. Exercise tight, unaligned and direct GPU rows.
+TEST(c_api_d32s8_copies_both_planes_and_preserves_row_padding) {
+    auto* gpu = arcturus_engine_open_fake();
+    auto* queue = arcturus_engine_queue_new(gpu);
+    constexpr unsigned n = 4 * 320;
+    for (unsigned mode : {0u, 1u, 2u}) {
+        auto* cb = arcturus_engine_cb_new(queue);
+        auto* in = arcturus_engine_buffer_new(gpu, n);
+        auto* out = arcturus_engine_buffer_new(gpu, n);
+        auto* data = static_cast<uint8_t*>(arcturus_engine_buffer_contents(in));
+        auto* result = static_cast<uint8_t*>(arcturus_engine_buffer_contents(out));
+        std::vector<uint8_t> expected(n, 0xee);
+        memset(data, 0x61, n);
+        memset(result, 0xee, n);
+        arcturus_engine_texture* tex[2];
+        auto base = [=](unsigned k, unsigned p) { return (2 * k + p) * 320 + (mode == 1 ? 5 : 0); };
+        auto pitch = [=](unsigned p) { return mode == 2 ? 64 : (p ? 8 : 32) + (mode == 1 ? 7 : 0); };
+        for (int k = 1; k >= 0; k--) {
+            tex[k] = arcturus_engine_texture_new(gpu, 2, 260, 8, 4, 5);
+            CHECK(tex[k] != nullptr);
+            for (unsigned p = 0; p < 2; ++p) {
+                for (unsigned i = 0; i < 32; ++i) {
+                    auto* pixel = data + base(k, p) + (i / 8) * pitch(p) + (i % 8) * (p ? 1 : 4);
+                    const float z = k ? 0.5f + i / 128.0f : (i + 1) / 64.0f;
+                    if (p) *pixel = uint8_t(k ? (0xc0 ^ i) : 37 * i + 11);
+                    else memcpy(pixel, &z, 4);
+                }
+                CHECK_EQ(arcturus_engine_cb_copy_plane(cb, tex[k], 0, 0, 8, 4, in, base(k, p), pitch(p), p + 1, 1), 0);
+            }
+        }
+        CHECK_EQ(arcturus_engine_cb_blit(cb, tex[0], 0, 1, 1, 5, 2, tex[1], 0, 2, 2, 5, 2, 0), 0);
+        for (int k = 1; k >= 0; k--) {
+            for (unsigned p = 0; p < 2; ++p) {
+                const unsigned bytes = p ? 1 : 4;
+                for (unsigned y = 0; y < 4; ++y) {
+                    auto* row = expected.data() + base(k, p) + y * pitch(p);
+                    memcpy(row, data + base(k, p) + y * pitch(p), 8 * bytes);
+                    if (k && y >= 2) memcpy(row + 2 * bytes, data + base(0, p) + (y - 1) * pitch(p) + bytes, 5 * bytes);
+                }
+                CHECK_EQ(arcturus_engine_cb_copy_plane(cb, tex[k], 0, 0, 8, 4, out, base(k, p), pitch(p), p + 1, 0), 0);
+            }
+            arcturus_engine_texture_free(tex[k]);
+        }
+        arcturus_engine_buffer_free(in);
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_wait(cb);
+        if (arcturus_engine_cb_status(cb) != ARCTURUS_ENGINE_COMPLETED) printf("D32S8: %s\n", arcturus_engine_cb_error(cb));
+        CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+        CHECK_EQ(arcturus_engine_cb_skipped(cb, nullptr), 0u);
+        CHECK_EQ(memcmp(result, expected.data(), n), 0);
+        arcturus_engine_buffer_free(out);
+        arcturus_engine_cb_free(cb);
+    }
+    arcturus_engine_queue_free(queue);
+    arcturus_engine_close(gpu);
+}
+
+TEST(c_api_d32s8_rejects_wrong_aspects_and_short_rows_before_staging) {
+    auto* gpu = arcturus_engine_open_fake();
+    auto* q = arcturus_engine_queue_new(gpu);
+    auto* cb = arcturus_engine_cb_new(q);
+    auto* ds = arcturus_engine_texture_new(gpu, 2, 260, 8, 4, 5);
+    auto* colour = arcturus_engine_texture_new(gpu, 2, 70, 8, 4, 5);
+    auto* ms = arcturus_engine_texture_new_multisample(gpu, 260, 8, 4, 2, 4);
+    auto* b = arcturus_engine_buffer_new(gpu, 128);
+    arcturus_engine_cb_skip_refused(cb, 1);
+    for (int upload : {0, 1}) {
+        CHECK_EQ(arcturus_engine_cb_copy_plane(cb, ds, 0, 0, 8, 4, b, 0, 32, 3, upload), -1);
+        CHECK_EQ(arcturus_engine_cb_copy_plane(cb, ds, 0, 0, 8, 4, b, 1, 32, 1, upload), -1);
+        CHECK_EQ(arcturus_engine_cb_copy_plane(cb, ds, 0, 0, 8, 4, b, 0, 31, 1, upload), -1);
+        CHECK_EQ(arcturus_engine_cb_copy_plane(cb, ds, 0, 0, 8, 4, b, 0, 7, 2, upload), -1);
+        CHECK_EQ(arcturus_engine_cb_copy_plane(cb, ds, 0, 0, 8, 4, b, UINT64_MAX, 8, 2, upload), -1);
+        CHECK_EQ(arcturus_engine_cb_copy_plane(cb, ds, 0, 0, 8, 4, b, 0, UINT64_MAX, 2, upload), -1);
+        CHECK_EQ(arcturus_engine_cb_copy_plane(cb, ds, UINT32_MAX, 0, 8, 4, b, 0, 8, 2, upload), -1);
+        CHECK_EQ(arcturus_engine_cb_copy_plane(cb, colour, 0, 0, 8, 4, b, 0, 8, 2, upload), -1);
+        CHECK_EQ(arcturus_engine_cb_copy_plane(cb, ms, 0, 0, 8, 4, b, 0, 8, 2, upload), -1);
+    }
+    CHECK_EQ(arcturus_engine_cb_skipped(cb, nullptr), 18u);
+    arcturus_engine_cb_free(cb);
+    arcturus_engine_buffer_free(b);
+    arcturus_engine_texture_free(ds);
+    arcturus_engine_texture_free(ms);
+    arcturus_engine_texture_free(colour);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(gpu);
+}
+
 // With deferred recording an indexed draw with no index buffer and a clear with no pass were refused on the caller's
 // thread, into the command buffer the recording thread was recording the jobs before them into (a race under make
 // tsan), and ahead of those jobs: the buffer's error was the later refusal's. Posted, they come in their order.

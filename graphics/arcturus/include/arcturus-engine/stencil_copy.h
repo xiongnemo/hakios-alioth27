@@ -1,5 +1,5 @@
-/* A Stencil8 copy writes one byte per pixel. Validate the client's rows before
- * staging rounds the pitch up. A truncated last row is not a successful copy. */
+/* Validate the client's rows before staging rounds the pitch up. Width is in
+ * bytes, one per S8 pixel and four per D32 pixel. Reject a truncated last row. */
 #pragma once
 
 #include <stdbool.h>

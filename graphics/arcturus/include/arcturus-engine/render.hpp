@@ -685,14 +685,18 @@ struct BlitRect {
     uint32_t x = 0, y = 0, w = 0, h = 0;
 };
 
+// Buffer transfers select exactly one plane of a combined depth/stencil texture.
+// Ordinary texture copies select both planes and use neither plane as a colour format.
+enum class BlitPlane : uint8_t { kAll, kDepth, kStencil };
+
 // The 2D engine's copy, a pass of its own: rectangle S of SRC's mip level SL into rectangle D of DST's level DL, the two
 // of one pixel format (the sRGB pair counts as one), through turnip's r2d path (r2d_setup_common, r2d_src, r2d_dst,
 // r2d_coords, r2d_run). The same size is a copy texel for texel; another size a scale, LINEAR filtering it (FILTER in
 // SP_PS_2D_SRC_INFO, tu6_blit_image) or not; an sRGB format so filtered is filtered in linear space, as Metal's
-// generateMipmaps does it, and an unfiltered copy moves the stored bytes. False with *why: a level or a rectangle outside the texture, a depth
-// texture, another format, a linear scale of an integer format, a texture copied into the very rectangle it is read from.
+// generateMipmaps does it, and an unfiltered copy moves the stored bytes. D32S8 copies are unscaled and unfiltered.
+// False with *why for invalid levels, rectangles, formats, filtering or overlapping regions.
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
-                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o = Options{});
+                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o = Options{}, BlitPlane plane = BlitPlane::kAll);
 
 // LENGTH bytes from GPU address FROM to TO, at any alignment, by the 2D engine: what the command processor, which moves
 // words, cannot do (turnip's copy_buffer with a block of one byte). Each piece is one row of R8_UNORM texels -- the

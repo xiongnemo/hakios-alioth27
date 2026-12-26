@@ -1104,6 +1104,18 @@ int arcturus_engine_cb_blit(arcturus_engine_cb* cb, arcturus_engine_texture* fro
     return 0;
 }
 
+int arcturus_engine_cb_copy_plane(arcturus_engine_cb* cb, arcturus_engine_texture* texture, unsigned x, unsigned y,
+                                  unsigned width, unsigned height, arcturus_engine_buffer* buffer, uint64_t offset,
+                                  uint64_t stride, unsigned aspect, int upload) {
+    syncAll(cb);
+    const auto plane = aspect == 1 ? render::BlitPlane::kDepth : aspect == 2 ? render::BlitPlane::kStencil : render::BlitPlane::kAll;
+    if (!cb->cb->copyPlane(*texture->texture, {x, y, width, height}, buffer->buffer, offset, stride, plane, upload != 0)) {
+        failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+        return -1;
+    }
+    return 0;
+}
+
 int arcturus_engine_cb_blit_rotated(arcturus_engine_cb* cb, arcturus_engine_texture* from, arcturus_engine_texture* to, unsigned rotation) {
     syncAll(cb);
     render::Options o;

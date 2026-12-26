@@ -2672,6 +2672,53 @@ TEST(only_a_stencil_plane_to_uint_buffer_rows_uses_the_tiled_2d_readback) {
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_INFO), sp2dSrcInfo(FMT6_8_UNORM, WZYX, false, false));
 }
 
+// A logical round trip cannot detect a pair of wrong but matching tilings. Inspect both R2D
+// commands independently, with dimensions chosen to give the two textures different pitches.
+TEST(d32s8_region_copy_uses_both_tiled_addresses_and_pitches) {
+    using namespace a6xx;
+    Rig r;
+    auto from = target(r, 8, 4, 5, PixelFormat::kDepth32FloatStencil8);
+    auto to = target(r, 170, 65, 5, PixelFormat::kDepth32FloatStencil8);
+    std::string why;
+    auto table = newBuffer(*r.gpu, render::kTableBytes, &why);
+    CHECK(from && to && table);
+    if (!from || !to || !table) return;
+    pm4::Stream stream, state;
+    auto encode = [&](render::BlitRect dest, bool linear = false) {
+        stream.clear();
+        return render::encodeBlit(stream, *from, 0, {1, 1, 5, 2}, *to, 0, dest, linear, table->gpuAddress(),
+                                  static_cast<uint8_t*>(table->contents()), &why);
+    };
+    CHECK(!encode({2, 2, 5, 2}, true));
+    CHECK(!encode({2, 2, 4, 2}));
+    CHECK(!encode({166, 2, 5, 2}));
+    CHECK(encode({2, 2, 5, 2}));
+    const auto& words = stream.words();
+    unsigned count = 0;
+    auto address = [&](uint32_t reg) { return lastBlitReg(state, reg) | (uint64_t(lastBlitReg(state, reg + 1)) << 32); };
+    for (size_t i = 0; i < words.size();) {
+        const auto h = pm4::decode(words[i]);
+        if (h.kind == pm4::Header::kRegisters) state.registers(h.reg, &words[i + 1], h.count);
+        if (h.kind == pm4::Header::kCommand && h.opcode == CP_BLIT) {
+            const bool s8 = count++ == 1;
+            const auto fmt = s8 ? FMT6_8_UINT : FMT6_32_FLOAT;
+            const auto info = lastBlitReg(state, REG_A6XX_SP_PS_2D_SRC_INFO);
+            CHECK_EQ((info & A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) >> A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, TILE6_3);
+            CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK, fmt);
+            CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_FLAGS, 0u);
+            CHECK_EQ(lastBlitReg(state, REG_A6XX_RB_2D_DST_INFO), rb2dDstInfo(fmt, TILE6_3, WZYX, false));
+            CHECK_EQ(lastBlitReg(state, REG_A6XX_RB_2D_BLIT_CNTL), rb2dBlitCntlCopy(fmt, s8 ? R2D_INT8 : R2D_FLOAT32));
+            CHECK_EQ(address(REG_A6XX_SP_PS_2D_SRC), from->gpuAddress() + (s8 ? from->stencilOffset() : 0));
+            CHECK_EQ(address(REG_A6XX_RB_2D_DST), to->gpuAddress() + (s8 ? to->stencilOffset() : 0));
+            CHECK_EQ(lastBlitReg(state, REG_A6XX_SP_PS_2D_SRC_PITCH), sp2dSrcPitch(s8 ? 128 : 256));
+            CHECK_EQ(lastBlitReg(state, REG_A6XX_RB_2D_DST_PITCH), A6XX_RB_2D_DST_PITCH(s8 ? 256 : 768));
+            state.clear();
+        }
+        i += 1 + h.count;
+    }
+    CHECK_EQ(count, 2u);
+}
+
 TEST(a_clear_fills_the_target_through_the_2d_engine_before_the_draw) {
     using namespace a6xx;
     Rig r;

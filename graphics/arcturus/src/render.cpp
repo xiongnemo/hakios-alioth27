@@ -17,6 +17,7 @@
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/texture.hpp"
+#include "arcturus-engine/stencil_copy.h"
 
 namespace arcturus::engine {
 
@@ -3047,8 +3048,88 @@ bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
 
 uint32_t halfBitsOf(float f) { return halfOf(f); }
 
+// The D32 and S8 planes have distinct tilings and pitches. Require the whole allocation:
+// a prefix view of a mip chain would place S8 after the wrong last level.
+static bool dsAllocation(const Texture& t) {
+    return t.format() == PixelFormat::kDepth32FloatStencil8 && t.type() == TextureType::k2D && t.levels() == 1 && t.samples() == 1 &&
+           t.gpuAddress() == t.buffer()->gpuAddress() && t.gpuAddress() % 4096 == 0 &&
+           t.stencilOffset() + t.stencilPlaneBytes() == t.buffer()->length();
+}
+
+static bool dsRect(const Texture& t, BlitRect r) {
+    // Both sets of 2D coordinates must fit even for a rectangle at the far edge.
+    return r.w && r.h && t.width() <= 0x4000 && t.height() <= 0x4000 &&
+           uint64_t(r.x) + r.w <= t.width() && uint64_t(r.y) + r.h <= t.height();
+}
+
+// Mesa's copy_format and tu6_plane_format select Z32_FLOAT and S8_UINT. The 2D engine sees a
+// TILE6_3 image at each end that is D32S8 and linear rows only at a buffer end. No UBWC flags.
+static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, const Texture& dst, BlitRect d,
+                         uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane) {
+    const bool fromDs = dsAllocation(src), toDs = dsAllocation(dst);
+    auto rows = [&](const Texture& t) {
+        return t.type() == TextureType::k2D && t.overBufferRows() &&
+               ((plane == BlitPlane::kDepth && t.format() == PixelFormat::kR32Float) ||
+                (plane == BlitPlane::kStencil && t.format() == PixelFormat::kR8Uint));
+    };
+    const bool pair = fromDs && toDs && plane == BlitPlane::kAll;
+    if ((!pair && !(fromDs && rows(dst)) && !(toDs && rows(src))) || src.buffer() == dst.buffer() ||
+        !dsRect(src, s) || !dsRect(dst, d) || s.w != d.w || s.h != d.h) {
+        return refuse(why, "a D32S8 copy needs distinct 2D single-sample, single-level images of the same region size "
+                           "or matching buffer rows for exactly one selected plane");
+    }
+    tableStart(tableCpu);
+    passStart(stream, dst.width(), dst.height(), table, o);
+    auto emit = [&](bool stencil) {
+        const a6xx_format fmt = stencil ? FMT6_8_UINT : FMT6_32_FLOAT;
+        const uint32_t ctl = rb2dBlitCntlCopy(fmt, stencil ? R2D_INT8 : R2D_FLOAT32);
+        const uint64_t from = src.gpuAddress() + (stencil && fromDs ? src.stencilOffset() : 0);
+        const uint64_t to = dst.gpuAddress() + (stencil && toDs ? dst.stencilOffset() : 0);
+        const uint32_t sp = uint32_t(stencil && fromDs ? src.stencilPitch() : src.bytesPerRow());
+        const uint32_t dp = uint32_t(stencil && toDs ? dst.stencilPitch() : dst.bytesPerRow());
+        uint32_t srcInfo = sp2dSrcInfo(fmt, WZYX, false, false);
+        if (fromDs) {
+            srcInfo = (srcInfo & ~A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
+                      field(TILE6_3, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK);
+        }
+        reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
+        reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, ctl);
+        reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, ctl);
+        reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(fmt, false, stencil, false));
+        regs(stream, REG_A6XX_GRAS_2D_SRC_TL_X, {gras2dSrc(s.x), gras2dSrc(s.x + s.w - 1), gras2dSrc(s.y), gras2dSrc(s.y + s.h - 1),
+                                                 regXY(d.x, d.y), regXY(d.x + d.w - 1, d.y + d.h - 1)});
+        regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {srcInfo, sp2dSrcSize(src.width(), src.height()), uint32_t(from), uint32_t(from >> 32), sp2dSrcPitch(sp)});
+        regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
+        regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(fmt, toDs ? TILE6_3 : TILE6_LINEAR, WZYX, false),
+                                                uint32_t(to), uint32_t(to >> 32), A6XX_RB_2D_DST_PITCH(dp)});
+        regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
+        command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+    };
+    if (plane != BlitPlane::kStencil) emit(false);
+    if (plane != BlitPlane::kDepth) emit(true);
+    // R2D writes through the colour CCU. Depth tests access the same memory through the depth CCU,
+    // so hand it back with the same clean and invalidate sequence as depthClearStream.
+    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
+    waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
+    event(stream, PC_CCU_INVALIDATE_COLOR);
+    if (toDs) {
+        eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableDepthFlushAt, kDepthFlushValue, false);
+        waitForWord(stream, table + kTableDepthFlushAt, kDepthFlushValue);
+        event(stream, PC_CCU_INVALIDATE_DEPTH);
+    }
+    stream.waitForIdle();
+    Options end = o;
+    end.tailCcuFlush = false;
+    passTail(stream, table, end, false);
+    return true;
+}
+
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
-                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o) {
+                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane) {
+    if (plane != BlitPlane::kAll || (src.format() == PixelFormat::kDepth32FloatStencil8 && dst.format() == src.format())) {
+        if (srcLevel || dstLevel || linear || o.rotate2d) return refuse(why, "a D32S8 copy needs unfiltered, unrotated level zero");
+        return encodeDsBlit(stream, src, s, dst, d, table, tableCpu, why, o, plane);
+    }
     const FormatInfo &sf = src.info(), &df = dst.info();
     // The S8 plane of a D32S8 allocation, tiled like stencilClearStream's destination.
     // Read it only into linear R8Uint buffer rows. No conversion, filtering or resolve.
@@ -4372,6 +4453,41 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     return true;
 }
 
+bool CommandBuffer::copyPlane(const Texture& texture, render::BlitRect region, const std::shared_ptr<Buffer>& rows,
+                              uint64_t offset, uint64_t stride, render::BlitPlane plane, bool upload) {
+    if (status_ > kEnqueued) return fail("plane copy after commit");
+    const bool stencil = plane == render::BlitPlane::kStencil;
+    const uint64_t bytes = uint64_t(region.w) * (stencil ? 1 : 4);
+    if ((!stencil && plane != render::BlitPlane::kDepth) || !render::dsAllocation(texture) || !render::dsRect(texture, region) ||
+        !rows || texture.buffer() == rows || !hm_stencil_rows_fit(bytes, region.h, stride, offset, rows->length())) {
+        return refuseWork("a D32S8 transfer needs one selected plane, a valid 2D level-zero region and complete buffer rows");
+    }
+    // R2D needs 64-byte alignment. Stage only the active bytes: row padding belongs to the caller.
+    // The copies are GPU commands in this buffer, so a preceding pass can produce their inputs.
+    const bool stage = offset % 64 || stride % 64;
+    const uint64_t pitch = stage ? (bytes + 63) & ~uint64_t(63) : stride;
+    std::string why;
+    auto storage = stage ? newBuffer(queue_.gpu(), pitch * region.h, &why) : rows;
+    if (!storage) return fail("no staging buffer for a D32S8 plane: " + why);
+    TextureDesc desc;
+    desc.width = region.w;
+    desc.height = region.h;
+    desc.format = stencil ? PixelFormat::kR8Uint : PixelFormat::kR32Float;
+    auto linear = Texture::overBuffer(storage, stage ? 0 : offset, pitch, desc, &why);
+    if (!linear) return refuseWork("invalid D32S8 buffer rows: " + why);
+    const render::BlitRect all{0, 0, region.w, region.h};
+    if (stage) {
+        keep(storage);
+        keep(rows);
+    }
+    if (!upload && !blitInto(texture, 0, region, *linear, 0, all, false, {}, plane)) return false;
+    for (uint32_t y = 0; stage && y < region.h; y++) {
+        const uint64_t at = offset + stride * y;
+        if (upload ? !copy(*rows, at, *storage, pitch * y, bytes) : !copy(*storage, pitch * y, *rows, at, bytes)) return false;
+    }
+    return !upload || blitInto(*linear, 0, all, texture, 0, region, false, {}, plane);
+}
+
 bool CommandBuffer::blit(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
                          const render::Options& options) {
     // A compressed texture's rows are its truth (Texture::staging): a copy reads them and writes them, and a draw that
@@ -4400,7 +4516,7 @@ bool CommandBuffer::freshen(const Bindings& b, const render::Options& options) {
 }
 
 bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
-                             const render::Options& options) {
+                             const render::Options& options, render::BlitPlane plane) {
     if (status_ > kEnqueued) {
         return fail("blit after commit");
     }
@@ -4435,7 +4551,7 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     }
     static thread_local pm4::Stream added;
     added.clear();
-    if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, options)) {
+    if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, options, plane)) {
         return refuseWork(why);
     }
     counts_.copies++;

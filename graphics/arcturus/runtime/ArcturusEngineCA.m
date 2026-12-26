@@ -9748,6 +9748,11 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 	if (to == NULL) {
 		return;
 	}
+	if (sourceLevel > UINT32_MAX || destinationLevel > UINT32_MAX || sourceOrigin.x > UINT32_MAX || sourceOrigin.y > UINT32_MAX ||
+	    destinationOrigin.x > UINT32_MAX || destinationOrigin.y > UINT32_MAX || sourceSize.width > UINT32_MAX || sourceSize.height > UINT32_MAX) {
+		arcturus_engine_cb_refuse(cb, "a texture copy's level, origin or size exceeds the GPU's 32-bit limits");
+		return;
+	}
 	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
 
@@ -9837,19 +9842,53 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	return rows;
 }
 
-/* the same copy with blit options: MTLBlitOptionNone is the copy above; the others (a depth or stencil plane of a
- * combined format, PVRTC rows) are layouts this device does not have, refused by name */
+/* A D32S8 buffer copy selects exactly one aspect. Keep the no-options calls on their ordinary paths. */
+static void
+hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id texture, NSUInteger slice, NSUInteger level,
+		 MTLOrigin origin, MTLSize size, id buffer, NSUInteger offset, NSUInteger stride, MTLBlitOption options, BOOL upload)
+{
+	if ((options != MTLBlitOptionDepthFromDepthStencil && options != MTLBlitOptionStencilFromDepthStencil) ||
+	    slice || level || origin.z || size.depth != 1 || origin.x > UINT32_MAX || origin.y > UINT32_MAX ||
+	    size.width > UINT32_MAX || size.height > UINT32_MAX) {
+		arcturus_engine_cb_refuse(cb, "a plane copy needs one depth or stencil option and a 2D region at level and slice zero");
+		return;
+	}
+	arcturus_engine_texture *image = hm_blit_texture(cb, texture, upload ? "destination" : "source");
+	if (!image) return;
+	arcturus_engine_buffer *rows = hm_buffer_of(self, buffer, upload ? "source" : "destination");
+	if (!rows) {
+		arcturus_engine_cb_refuse(cb, "a depth/stencil copy named a buffer that is not this device's");
+		return;
+	}
+	if (arcturus_engine_cb_copy_plane(cb, image, (unsigned)origin.x, (unsigned)origin.y, (unsigned)size.width, (unsigned)size.height,
+					     rows, offset, stride, (unsigned)options, upload) != 0) {
+		hm_print("refused: a depth/stencil plane copy: %s\n", arcturus_engine_error());
+	}
+}
+
+- (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+	   sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+    destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(MTLBlitOption)options
+{
+	if (options != MTLBlitOptionNone) {
+		hm_blit_ds_plane(self, [_commandBuffer hakiosCommandBuffer], sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
+				 sourceSize, destinationBuffer, destinationOffset, destinationBytesPerRow, options, NO);
+		return;
+	}
+	[self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
+		    toBuffer:destinationBuffer destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+	    destinationBytesPerImage:destinationBytesPerImage];
+}
+
 - (void)copyFromBuffer:(id)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
    sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id)destinationTexture
       destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options
 {
 	if (options != MTLBlitOptionNone) {
-		char why[120];
-
-		snprintf(why, sizeof(why), "a buffer-to-texture copy with blit options %#lx: only MTLBlitOptionNone is served", (unsigned long)options);
-		hm_print("refused: %s\n", why);
-		arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], why);
+		hm_blit_ds_plane(self, [_commandBuffer hakiosCommandBuffer], destinationTexture, destinationSlice, destinationLevel,
+				 destinationOrigin, sourceSize, sourceBuffer, sourceOffset, sourceBytesPerRow, options, YES);
 		return;
 	}
 	[self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage

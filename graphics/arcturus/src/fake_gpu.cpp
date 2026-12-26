@@ -1105,10 +1105,6 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
 bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint64_t base, uint64_t pitch, bool tiled,
                        Ubwc* image) {
     using namespace a6xx;
-    if (tiled) {
-        fault("a copy into a tiled image: not modelled");
-        return false;
-    }
     const uint32_t info = reg(REG_A6XX_SP_PS_2D_SRC_INFO), size = reg(REG_A6XX_SP_PS_2D_SRC_SIZE);
     const uint32_t sfmt = info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK;
     const uint32_t stile = fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT);
@@ -1121,11 +1117,12 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
     // destination's, which is how a linear BGRA8 texture's rows reach a tiled layout's WZYX and come back
     const bool sameFormat = sfmt == fmt || (sfmt == FMT6_10_10_10_2_UNORM && fmt == FMT6_10_10_10_2_UNORM_DEST);
     const bool reorder = sswap != dswap;
-    if (!sameFormat || (stile != TILE6_LINEAR && !subwc) || (stile == TILE6_LINEAR && (info & A6XX_SP_PS_2D_SRC_INFO_FLAGS) != 0) ||
+    const bool zsSource = stile == TILE6_3 && !(info & A6XX_SP_PS_2D_SRC_INFO_FLAGS) && (sfmt == FMT6_8_UINT || sfmt == FMT6_32_FLOAT);
+    if (!sameFormat || (stile != TILE6_LINEAR && !subwc && !zsSource) || (stile == TILE6_LINEAR && (info & A6XX_SP_PS_2D_SRC_INFO_FLAGS) != 0) ||
         (reorder && (fmt != FMT6_8_8_8_8_UNORM || (sswap != WZYX && sswap != WXYZ) || (dswap != WZYX && dswap != WXYZ)))) {
         fault(text("a copy from format %llu into %llu, from tile mode %llu", sfmt, fmt, stile) +
               text(", swap %llu into %llu", sswap, dswap) +
-              ": one format, from linear rows or an RGBA8 UBWC image, across the two 8-bit RGBA orders at most, is what this model copies");
+              ": expected one format from linear rows, a depth or stencil plane or an RGBA8 UBWC image");
         return false;
     }
     const uint32_t sw = size & A6XX_SP_PS_2D_SRC_SIZE_WIDTH__MASK, sh = fieldOf(size, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__MASK, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__SHIFT);
@@ -1153,6 +1150,22 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
     }
     const uint32_t dw = x1 - x0 + 1, dh = y1 - y0 + 1, srw = sx1 - sx0 + 1, srh = sy1 - sy0 + 1;
     const bool filter = (info & A6XX_SP_PS_2D_SRC_INFO_FILTER) != 0;
+    if (tiled || zsSource) {
+        // Validate actual tiled addresses and extents as for a clear. Model the copy's logical texels
+        // as rows within each plane. The hardware's tile order is checked only on the device.
+        const bool s8 = fmt == FMT6_8_UINT;
+        auto planeFits = [&](uint64_t addr, uint64_t stride, uint64_t height) {
+            const uint64_t align = s8 ? 32 : 16;
+            const uint64_t rows = (height + align - 1) / align * align;
+            return addr % 4096 == 0 && stride % (s8 ? 128 : 256) == 0 && at(addr, rows * stride) != nullptr;
+        };
+        if (ns != 1 || filter || srw != dw || srh != dh || sswap != WZYX || dswap != WZYX ||
+            (reg(REG_A6XX_RB_2D_DST_INFO) & A6XX_RB_2D_DST_INFO_FLAGS) ||
+            (tiled && !planeFits(base, pitch, y1 + 1)) || (zsSource && !planeFits(sbase, spitch, sh))) {
+            fault("a depth or stencil copy needs unscaled, single-sample planes with aligned addresses, pitches and complete tiles");
+            return false;
+        }
+    }
     if (ns > 1 && (srw != dw || srh != dh || filter || (average && ifmt != R2D_UNORM8))) {
         fault("a resolve that scales, filters, or averages a format other than 8-bit unorm: not modelled");
         return false;
