@@ -1616,31 +1616,23 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    }
 
    if (!strcmp(op, "quad_shuffle_down") || !strcmp(op, "quad_shuffle_up")) {
-      /* quad_shuffle_{down,up}(data, delta): the lane `delta` along inside the
-       * quad, undefined when that leaves the quad. NIR has no quad-restricted
-       * shuffle, so this is nir_shuffle_{down,up} over the SIMD group -- which
-       * gives the same lane for every case the quad contains, and reads the
-       * neighbouring quad for the cases Metal leaves undefined.
-       *
-       * That substitution is sound in exactly the way the `and_fill` one above
-       * is not: there, the out-of-window case has a DEFINED result that this
-       * would get wrong; here it has none, so a real neighbour's value is as
-       * conforming as anything else. What it is not is identical to Apple's
-       * hardware, and a shader written against that hardware's actual
-       * behaviour out of range would differ -- which no reading of the bitcode
-       * can detect, so it is a note and not a check.
-       */
+      if (in->num_operands != 3)
+         return air_error(c, "intrinsic: air.%s needs data and a delta", op);
       nir_def *delta = air_get_ssa(c, in->operands[2]);
       if (!delta)
          return false;
       delta = nir_u2u32(&c->b, delta);
-      air_note(c, "air.%s is emitted as a SIMD-group shuffle, which agrees with it "
-                  "inside the quad and reads the neighbouring quad where Metal leaves "
-                  "the result undefined", n->part[0]);
-      air_set(c, &in->base,
-              air_val_ssa(c, !strcmp(op, "quad_shuffle_down")
-                                ? nir_shuffle_down(&c->b, a0, delta)
-                                : nir_shuffle_up(&c->b, a0, delta)));
+      bool down = !strcmp(op, "quad_shuffle_down");
+      nir_def *moved = down ? nir_shuffle_down(&c->b, a0, delta)
+                            : nir_shuffle_up(&c->b, a0, delta);
+      if (c->nir->info.stage == MESA_SHADER_COMPUTE) {
+         /* Four consecutive lanes per compute quad. Keep the original
+          * value when a shift would read the next or previous quad. */
+         nir_def *lane = nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+         nir_def *limit = down ? nir_isub(&c->b, nir_imm_int(&c->b, 3), lane) : lane;
+         moved = nir_bcsel(&c->b, nir_uge(&c->b, limit, delta), moved, a0);
+      }
+      air_set(c, &in->base, air_val_ssa(c, moved));
       return true;
    }
 
