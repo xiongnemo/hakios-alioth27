@@ -179,6 +179,43 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
 
 /* -- the families ------------------------------------------------------- */
 
+/* Use float intermediates for half too. Evaluate the two odd functions
+ * on the magnitude and restore the sign, avoiding cancellation for a
+ * large negative argument. */
+static nir_def *
+inverse_hyperbolic(nir_builder *b, nir_def *arg, bool acosh, bool atanh)
+{
+   nir_def *x = arg->bit_size == 16 ? nir_f2f32(b, arg) : arg;
+   nir_def *a = acosh ? x : nir_fabs(b, x);
+   nir_def *one = nir_imm_float(b, 1.0);
+   nir_def *r;
+   if (atanh) {
+      nir_def *ratio = nir_fdiv(b, nir_fadd(b, one, a), nir_fsub(b, one, a));
+      r = nir_fmul_imm(b, nir_flog2(b, ratio), 0.5 / M_LOG2E);
+   } else {
+      /* Factoring x*x-1 keeps the low bits next to acosh(1). At large
+       * magnitudes use ln(2a) without forming 2a or squaring a. */
+      nir_def *radicand = acosh
+         ? nir_fmul(b, nir_fsub(b, a, one), nir_fadd(b, a, one))
+         : nir_fadd(b, nir_fmul(b, a, a), one);
+      nir_def *sum = nir_fadd(b, a, nir_fsqrt(b, radicand));
+      nir_def *log2 = nir_bcsel(b, nir_fge_imm(b, a, 0x1p12),
+                                nir_fadd(b, nir_flog2(b, a), one), nir_flog2(b, sum));
+      r = nir_fmul_imm(b, log2, 1.0 / M_LOG2E);
+   }
+   if (!acosh) {
+      /* The log arguments approach 1 near zero. The first three odd
+       * terms keep small inputs accurate and preserve signed zero. */
+      nir_def *xx = nir_fmul(b, x, x);
+      nir_def *p = nir_fadd_imm(b, nir_fmul_imm(b, xx, atanh ? 1.0 / 5.0 : 3.0 / 40.0),
+                                atanh ? 1.0 / 3.0 : -1.0 / 6.0);
+      nir_def *small = nir_fmul(b, x, nir_fadd(b, one, nir_fmul(b, xx, p)));
+      r = nir_bcsel(b, nir_flt_imm(b, x, 0), nir_fneg(b, r), r);
+      r = nir_bcsel(b, nir_flt_imm(b, a, 0x1p-5), small, r);
+   }
+   return arg->bit_size == 16 ? nir_f2f16(b, r) : r;
+}
+
 static bool
 math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
 {
@@ -493,6 +530,12 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_bcsel(&c->b, regular,
                     nir_fdiv(&c->b, nir_fsub(&c->b, ex, enx), nir_fadd(&c->b, ex, enx)),
                     a[0]);
+   } else if (argc == 1 && is_float && (a[0]->bit_size == 16 || a[0]->bit_size == 32) &&
+              (!strcmp(op, "fast_asinh") || !strcmp(op, "asinh") ||
+               !strcmp(op, "fast_acosh") || !strcmp(op, "acosh") ||
+               !strcmp(op, "fast_atanh") || !strcmp(op, "atanh"))) {
+      const char *fn = !strncmp(op, "fast_", 5) ? op + 5 : op;
+      r = inverse_hyperbolic(&c->b, a[0], !strcmp(fn, "acosh"), !strcmp(fn, "atanh"));
    } else if (!strcmp(op, "fast_exp") || !strcmp(op, "exp")) {
       /* the natural one: Apple's compiler names exp and exp2 separately */
       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], M_LOG2E));
@@ -623,6 +666,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = is_signed ? nir_iadd_sat(&c->b, a[0], a[1]) : nir_uadd_sat(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "sub_sat")) {
       r = is_signed ? nir_isub_sat(&c->b, a[0], a[1]) : nir_usub_sat(&c->b, a[0], a[1]);
+   } else if ((!strcmp(op, "hadd") || !strcmp(op, "rhadd")) && argc == 2 && n->num >= 3 &&
+              (!strcmp(n->part[1], "s") || !strcmp(n->part[1], "u"))) {
+      /* NIR's half adds avoid overflowing the intermediate sum. */
+      if (op[0] == 'r')
+         r = is_signed ? nir_irhadd(&c->b, a[0], a[1]) : nir_urhadd(&c->b, a[0], a[1]);
+      else
+         r = is_signed ? nir_ihadd(&c->b, a[0], a[1]) : nir_uhadd(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "mul_hi")) {
       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "popcount") || !strcmp(op, "clz") || !strcmp(op, "ctz")) {
