@@ -115,6 +115,7 @@
 #include "arcturus-engine/commit_order.h"
 #include "arcturus-engine/stencil_copy.h"
 #include "ca_paths.h"
+#include "fp32_probe.h"
 
 static void hm_prewarm_start(void);
 
@@ -3563,6 +3564,38 @@ hm_shared_cache_parent(const char *dir)
 	return lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 0 && (st.st_mode & 07777) == 01777;
 }
 
+/* Mesa advertises linear filtering of these three float formats on A6xx
+ * (tu_formats.cc). Test that path through Metal before changing app policy.
+ * Install the selector on our own subclass only in this diagnostic process.
+ * Other processes retain the framework's inherited implementation, including
+ * its response to respondsToSelector: when the selector is absent. */
+static BOOL
+hm_probe_float_filtering(__unused id self, __unused SEL cmd)
+{
+	return YES;
+}
+
+static bool hm_fp32_probe;
+
+static void
+hm_enable_fp32_probe(uint32_t chip)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const char *name = getprogname();
+		if (!name || strcmp(name, "ArcMPS")) return;
+		char args[2048] = "";
+		size_t size = sizeof(args);
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+		    !size || size > sizeof(args) || args[size - 1] != 0 ||
+		    !hm_fp32_probe_requested(chip, name, args)) return;
+		SEL sel = @selector(supports32BitFloatFiltering);
+		hm_fp32_probe = class_addMethod([ArcturusDevice class], sel, (IMP)hm_probe_float_filtering, "B@:");
+		hm_print("fp32-probe: %s for ArcMPS\n", hm_fp32_probe ? "enabled" : "unable to install");
+	});
+}
+
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	/* (hakios) the window server is shown the device, and the processes of hm_shown(): every other client of this
@@ -3673,6 +3706,7 @@ hm_shared_cache_parent(const char *dir)
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
 	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
+	hm_enable_fp32_probe(chip);
 	_hmMaxSamples = hm_device_sample_limit();
 	_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#x)", arcturus_engine_chip_name(chip), chip];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
@@ -5898,6 +5932,12 @@ hm_refuse_sampler(NSString *why)
 	desc.max_anisotropy = (unsigned)[descriptor maxAnisotropy];
 	desc.compare_function = (unsigned)[descriptor compareFunction];
 	desc.border_color = (unsigned)[descriptor borderColor];
+	if (hm_fp32_probe) {
+		static unsigned seen;
+		unsigned index = __atomic_fetch_add(&seen, 1, __ATOMIC_RELAXED);
+		if (index < 24) hm_print("fp32-probe: sampler %u min=%u mag=%u mip=%u normalised=%u address=%u,%u\n",
+		    index, desc.min_filter, desc.mag_filter, desc.mip_filter, desc.normalized_coordinates, desc.s_address, desc.t_address);
+	}
 	if (desc.min_filter >= 3 || desc.mag_filter >= 3) {
 		return hm_refuse_sampler([NSString stringWithFormat:@"min filter %u, mag filter %u: MTLSamplerMinMagFilter is Nearest 0 or "
 							    "Linear 1 (invalid from 3 up)", desc.min_filter, desc.mag_filter]);

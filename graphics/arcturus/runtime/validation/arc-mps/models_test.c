@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "models.h"
+#include "filter_model.h"
 
 int
 main(void)
@@ -32,6 +33,19 @@ main(void)
 	}
 	make_matrix(16, 1, 16, 0, a, b);
 	assert(element(a, b, 16, 1, 2, 3) == -1);
+	for (unsigned c = 0; c < 4; ++c) {
+		unsigned near = 0;
+		for (unsigned i = 0; i < Width * Height / 4; ++i) {
+			unsigned x = i % (Width / 2), y = i / (Width / 2);
+			float ref = filter_reference(x, y, c, 4);
+			near += equalf(ref, filter_texel(2 * x + 1, 2 * y + 1, c));
+		}
+		assert(near < 10);
+	}
+	assert(filter_reference(0, 0, 0, 1) == -1.59765625f);
+	assert(filter_reference(0, 0, 1, 1) == 0);
+	assert(filter_reference(0, 0, 2, 2) == 0);
+	assert(filter_reference(0, 0, 3, 2) == 1);
 	puts("ArcMPS CPU references PASS");
 	return 0;
 }

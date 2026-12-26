@@ -47,3 +47,31 @@ MPS narrows the investigation to code and bindings particular to that path.
 A shared failure on an independent Metal control is evidence to check the
 driver's underlying sampler, atomic or buffer operations. These comparisons
 do not identify a particular instruction by themselves.
+
+## Opt-in Float32 linear filtering experiment
+
+Only the ArcMPS process on an A650 reporting chip ID 0x06050002 accepts the
+single boot token metal_fp32_filter=ArcMPS. Other names, lists, 1 and repeated
+values leave the device's inherited filtering policy alone. Use this setting
+to check whether declaring support changes MPS's choice of bilinear kernel.
+The diagnostic exposes the existing A6xx linear sampler to this probe and
+prints the first 24 sampler descriptors' filter and coordinate settings.
+
+Build with the separate output path below. Keep the executable name ArcMPS.
+Use this binary in place of the ordinary one in the local test image.
+
+```sh
+bash "$p/build.sh" --fp32
+EXTRA_BIN="$OBJ/arc-mps-fp32/ArcMPS" RC_JOBS="$p/rc.jobs" bash darwin/userland/root26-darwin.sh
+python3 -I -B "$p/verify.py" --fp32 "$log"
+```
+
+Expect "fp32-probe: enabled for ArcMPS" in the driver log and
+"PASS fp32-filter enabled" from the process. The latter checks the public
+property before creating a linear sampler. The 17-case build adds r32, rg32
+and rgba32. Each compares two separately bound linear samplers, one in pixel
+coordinates and one in normalised coordinates. Both address the centre of
+each 2 × 2 footprint of a signed 32 × 16 pattern. Each case checks all four
+returned components including missing colour channels and alpha, giving
+128 × 2 × 4 = 1024 comparisons. The MPS bilinear test stays independent of
+these checks. The verifier rejects a normal 14-case run in this mode.

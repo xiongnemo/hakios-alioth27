@@ -314,6 +314,10 @@ static NSString *const source =
      " for(uint i=0;i<16;i++) t+=a[16*p.y+i]*rows[4*i+p.x];"
      " v[4*p.y+p.x]=t; } }\n";
 
+#ifdef ARC_MPS_FP32
+#include "filter_controls.h"
+#endif
+
 int
 main(void)
 {
@@ -345,7 +349,16 @@ main(void)
 			multiply("padded", MatSize, MatSize, MatSize + 4, NO, NO);
 			report("BEGIN controls");
 			NSError *error = nil;
-			controls = [device newLibraryWithSource:source options:nil error:&error];
+			NSString *program = source;
+#ifdef ARC_MPS_FP32
+			if (filter != 1) {
+				report("FAIL fp32-filter unsupported");
+				return 2;
+			}
+			report("PASS fp32-filter enabled");
+			program = [program stringByAppendingString:filter_source];
+#endif
+			controls = [device newLibraryWithSource:program options:nil error:&error];
 			if (!controls) {
 				report("FAIL library code=%ld %.96s", (long)error.code, error.localizedDescription.UTF8String ?: "");
 				return 2;
@@ -353,6 +366,11 @@ main(void)
 			histogram("atomic", YES, NO, YES);
 			scale_test(YES);
 			multiply("multiply", MatSize, MatSize, MatSize, NO, YES);
+#ifdef ARC_MPS_FP32
+			linear_test("r32", MTLPixelFormatR32Float, 1);
+			linear_test("rg32", MTLPixelFormatRG32Float, 2);
+			linear_test("rgba32", MTLPixelFormatRGBA32Float, 4);
+#endif
 			report("%s done cases=%u failures=%u", failures ? "FAIL" : "PASS", cases, failures);
 			return failures ? 1 : 0;
 		} @catch (NSException *exception) {
