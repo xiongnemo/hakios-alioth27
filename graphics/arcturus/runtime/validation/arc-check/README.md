@@ -40,6 +40,13 @@ clear/blit, omit `--compute` from the job and use `verify.py --mode clear`.
 A skipped computation cannot pass the normal test. Missing end markers,
 including an interrupted compilation, fail verification.
 
+Give the verifier the whole loader log. The first ring may contain only
+the last steps, followed by saved lines that repeat them. The verifier
+checks each replay separately and can match an overlapping saved prefix
+and ring tail. It rejects missing evidence, explicit failures, mixed PIDs
+and multiple boots. Avoid adding broad log filters to the 96 KiB saved
+buffer. Once full, it can miss commands later in the run.
+
 ## Add the UIKit bundle to a RAM test image
 
 Use `--predict` for the expected SHA256 without saving a second image. Compare
@@ -94,7 +101,9 @@ beside it. The check requires a green field and then a blue field from
 that run in addition to the ordered GPU markers. Use `--mode ui` for a
 single foreground launch without checking screenshots. If only the
 rwtouch request is logged, check registration and launch errors before
-investigating the GPU.
+investigating the GPU. SpringBoard's FBSSystemService path logs an open
+request before the application has started. Require the application's
+own markers to confirm launch.
 
 The system path exercises the explicit process list. To test automatic
 device selection separately, install the app through a supported user

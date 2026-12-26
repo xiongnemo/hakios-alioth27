@@ -71,6 +71,28 @@ def markers(work):
         lines = [f'ArcCheck[123] {m}' for m in check['expected'](mode)]
         lines[1] += ' Engine 2.0, chip 0x6050002)'
         check['verify'](lines, mode)
+        boot = ['== XNULOADER run (usb) ==']
+        kept = ['--- kept lines (dtouch, hakios26, exec) ---']
+        tail = ['--- kernel message buffer ---', '== END OF LOG ==']
+        ring = boot + ['ArcCheck[123] BEGIN compute pipeline'] + lines[-3:]
+        replay = lines.copy()
+        replay[5] = 'unrecognised property key' + replay[5]
+        check['verify'](ring + kept + replay + tail, mode)
+        check['verify'](ring + kept + replay[:-2] + tail, mode)
+        refused(check['verify'], ring + kept + replay[:-4] + tail, mode)
+        refused(check['verify'], ring + kept + replay + tail + boot + lines, mode)
+        refused(check['verify'], ring + kept + replay + ['ArcCheck[123] FAIL gpu'], mode)
+        refused(check['verify'], ring + kept + replay + ['ArcCheck[123] END offscreen FAIL'], mode)
+        refused(check['verify'], ring + kept + [s.replace('123', '789') for s in lines], mode)
+        old = replay.copy()
+        old[1] = 'ArcCheck[123] FAIL device name=Adreno 642L'
+        old[-1] = old[-1].replace('PASS', 'FAIL')
+        try:
+            check['verify'](boot + old[-3:] + kept + old + tail, mode)
+        except ValueError as error:
+            assert str(error) == 'device name=Adreno 642L'
+        else:
+            raise AssertionError('accepted a failed device check')
         for bad in (lines[1:], lines[:-1], lines[:1] + ['ArcCheck[123] FAIL bad'] + lines[1:],
                     lines[:2] + lines[3:], [s.replace('650', '642L') for s in lines],
                     lines[:-1] + [lines[-1].replace('123', '789')]):
