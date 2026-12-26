@@ -1,0 +1,3 @@
+# Allow launchd and the system compositor to settle. No network, UI or input required.
+sleep 165
+/hakios/bin/ArcCheck --compute
