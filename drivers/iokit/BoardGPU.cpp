@@ -62,6 +62,7 @@ void hakios_gpu_space(uint64_t * used, uint32_t * live, uint64_t * largest, unsi
     uint64_t * lost, uint32_t * refused);
 extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
 bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+void hakios_gpu_map_reason(char * out, unsigned room, bool no_page);
 void hakios_gpu_mapped(void);
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
@@ -1460,12 +1461,18 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 		}
 
 		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
+		if (!mapped && gpuRefusalSaid()) {
+			char reason[80];
+
+			hakios_gpu_map_reason(reason, sizeof(reason), phys == 0);
+			IOLog("HakiosGPU: a buffer of %llu bytes cannot be entered into the GPU's address space: "
+			    "%s offset=%llu clientMB=%llu\n", size, reason, offset, fBufferBytes >> 20);
+		}
 	}
 	hakios_gpu_mapped();
 	if (!mapped) {
 		(void)hakios_gpu_unmap(b->address, size);
 		hakios_gpu_address_free(b->address, size);
-		IOLog("HakiosGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
 		return NULL;
 	}
 	b->size = size;

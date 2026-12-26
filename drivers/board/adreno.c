@@ -1345,6 +1345,8 @@ struct gpu_space {
 	} tables[SPACE_TABLES];
 	uint64_t *last_entry, *last_table;      /* the level 2 entry looked up last, and its table */
 	uint32_t last_changed;                  /* the table an entry was written in last */
+	const char *map_failure;                /* valid only immediately after a failed map, under the GPU lock */
+	int table_kr;
 };
 
 static uint64_t *
@@ -1355,11 +1357,16 @@ space_new_table(struct gpu_space *space)
 	uint64_t *table;
 
 	if (space->table_count == SPACE_TABLES) {
+		space->map_failure = "table-limit";
+		space->table_kr = 0;
 		return NULL;
 	}
 	if (spare_left == 0) {
-		if (kmem_alloc(kernel_map, &spare, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
-		    KERN_SUCCESS) {
+		int kr = kmem_alloc(kernel_map, &spare, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+
+		if (kr != KERN_SUCCESS) {
+			space->map_failure = "table-alloc";
+			space->table_kr = kr;
 			return NULL;
 		}
 		spare_left = PAGE_SIZE / 4096;
@@ -1417,6 +1424,10 @@ space_next(struct gpu_space *space, uint64_t *entry, bool make)
 				return space->tables[i].table;
 			}
 		}
+		if (make) {
+			space->map_failure = "table-lookup";
+			space->table_kr = 0;
+		}
 		return NULL;
 	}
 	if (!make) {
@@ -1438,6 +1449,8 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 	uint64_t *level2, *level3;
 
 	if (address >> 39) {
+		space->map_failure = "address-range";
+		space->table_kr = 0;
 		return false;
 	}
 	if (space->root == NULL && (unmap || (space->root = space_new_table(space)) == NULL)) {
@@ -3909,6 +3922,14 @@ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 		    read_only ? " (read only)" : "");
 	}
 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+}
+
+/* Called before rollback, with the GPU lock held. A missing physical segment never called the mapper. */
+void
+hakios_gpu_map_reason(char *out, unsigned room, bool no_page)
+{
+	snprintf(out, room, "why=%s tables=%u/%u table_kr=%d", no_page ? "physical-segment" : core_space.map_failure,
+	    core_space.table_count, SPACE_TABLES, no_page ? 0 : core_space.table_kr);
 }
 
 void

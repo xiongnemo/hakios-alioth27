@@ -369,6 +369,53 @@ map_fails_between_levels(void)
 	CHECK(tables_not_in_memory(&space) == 0 && in_memory(space.tables[3].table), "and after that commit, in memory");
 }
 
+/* Only the tables are allocated. Map the same fake page once per 2 MB of GPU addresses. */
+static void
+map_table_limit(void)
+{
+	uint64_t at = GPU_ADDRESSES_START;
+	char reason[80], expected[80];
+
+	phone();
+	while (core_space.table_count < SPACE_TABLES && at < GPU_ADDRESSES_START + GPU_ADDRESSES_SIZE) {
+		if (!hakios_gpu_map(at, 0x80000000, false)) {
+			break;
+		}
+		at += 2u << 20;
+	}
+	CHECK(core_space.table_count == SPACE_TABLES, "all tables in use (%u)", core_space.table_count);
+	CHECK(!hakios_gpu_map(at, 0x80000000, false), "a new table is refused");
+	hakios_gpu_map_reason(reason, sizeof(reason), false);
+	snprintf(expected, sizeof(expected), "why=table-limit tables=%u/%u table_kr=0", SPACE_TABLES, SPACE_TABLES);
+	CHECK(!strcmp(reason, expected), "table cap: %s", reason);
+	CHECK(hakios_gpu_map(GPU_ADDRESSES_START + 4096, 0x80001000, false), "an existing table still works");
+}
+
+static void
+map_failure_reasons(void)
+{
+	char reason[80], expected[80];
+
+	phone();
+	fail_allocation = 1;
+	CHECK(!hakios_gpu_map(0, 0x80000000, false), "no memory for the root");
+	hakios_gpu_map_reason(reason, sizeof(reason), false);
+	snprintf(expected, sizeof(expected), "why=table-alloc tables=0/%u table_kr=%d", SPACE_TABLES, KERN_FAILURE);
+	CHECK(!strcmp(reason, expected), "table allocation: %s", reason);
+	hakios_gpu_map_reason(reason, sizeof(reason), true);
+	snprintf(expected, sizeof(expected), "why=physical-segment tables=0/%u table_kr=0", SPACE_TABLES);
+	CHECK(!strcmp(reason, expected), "a missing segment cannot repeat an old error: %s", reason);
+
+	CHECK(hakios_gpu_map(0, 0x80000000, false), "a retry succeeds");
+	CHECK(!hakios_gpu_map(1ull << 39, 0x80000000, false), "out of range");
+	hakios_gpu_map_reason(reason, sizeof(reason), false);
+	CHECK(strstr(reason, "why=address-range ") == reason, "address range: %s", reason);
+	core_space.root[1] = PTE_TABLE;       /* marked as a table, but none of ours */
+	CHECK(!hakios_gpu_map(1ull << 30, 0x80000000, false), "table not found");
+	hakios_gpu_map_reason(reason, sizeof(reason), false);
+	CHECK(strstr(reason, "why=table-lookup ") == reason, "missing table: %s", reason);
+}
+
 /* hakios_gpu_unmap() of addresses nothing was mapped at: no tables are made for them */
 static void
 unmap_makes_no_tables(void)
@@ -663,6 +710,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
+		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },
 		{ "stale_stop_without_ahb", stale_stop_without_ahb }, { "stop_after_cx", stop_after_cx },
 		{ "stop_as_asked_keeps_cx", stop_as_asked_keeps_cx },
