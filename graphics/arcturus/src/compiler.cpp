@@ -1750,6 +1750,11 @@ std::string stageCacheWritable(const std::string& name) {
     return std::string(dir) + name;
 }
 
+// Vertex stages with attributes carry an extra tagged word. With the same filename, an older record
+// (including an all-integer stage) must miss, not turn floating inputs into raw integer bit patterns.
+static_assert(kMaxVertexAttributes <= 31);
+constexpr uint32_t kVertexInputTypes = 1u << 31;
+
 void stageCacheSave(const std::string& path, const CompiledStage& s) {
     CacheWriter w;
     w.u32(kCacheMagic);
@@ -1781,6 +1786,7 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     w.u32(s.writesMemory ? 1 : 0);
     w.str(s.name);
     w.str(s.listing);
+    if (s.stage.kind == kStageVertex && s.stage.numAttributes) w.u32(kVertexInputTypes | s.floatVertexAttributes);
     // (a name of this thread's own: two threads may compile the same stage at once, and each renames whole files)
     const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
@@ -1848,6 +1854,11 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     s->writesMemory = r.u32() != 0;
     s->name = r.str();
     s->listing = r.str();
+    if (s->stage.kind == kStageVertex && s->stage.numAttributes) {
+        const uint32_t types = r.u32();
+        if (!(types & kVertexInputTypes)) return nullptr;
+        s->floatVertexAttributes = types & ~kVertexInputTypes;
+    }
     if (!r.ok || r.p != r.end) return nullptr;
     s->stage.k.words = s->words.data();
     s->stage.k.numWords = uint32_t(s->words.size());
@@ -2454,6 +2465,16 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
+    // ir3 preserves a slot and register but not the source language type. AIR supplies the destination
+    // type of each fetch. Index by Metal location, not by argument order or the dense driver_location.
+    if (out->stage.kind == kStageVertex && out->stage.numAttributes) {
+        for (unsigned i = 0; i < t.info.num_vertex_attributes; ++i) {
+            const air_vertex_attribute& a = t.info.vertex_attributes[i];
+            if (a.used && a.index < kMaxVertexAttributes && a.base_type == AIR_ATTRIB_FLOAT) {
+                out->floatVertexAttributes |= 1u << a.index;
+            }
+        }
+    }
     // the fetch slots lowerFbRead made: sampled 2D floats the draw fills with the targets (2D multisample ones, read a
     // sample at a time, for a multisample target), and a stage that reads its targets (the barrier before its draws keys
     // on fbRead, which ir3 no longer sees: it has no txf_ms_fb left)
@@ -2650,6 +2671,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     out->program.vs = V;
     out->program.fs = F;
     out->program.fsIboBase = fs->iboBase;
+    out->program.vertexDescriptor.floatInputs = vs->floatVertexAttributes;
     out->program.ssboWrites = uint8_t((vs->writesMemory ? 1 : 0) | (fs->writesMemory ? 2 : 0));
     out->program.name = out->name.c_str();
     return out;

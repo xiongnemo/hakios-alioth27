@@ -978,6 +978,20 @@ arcturus_engine_sampler* arcturus_engine_sampler_new(arcturus_engine_device*, co
     return r;
 }
 
+arcturus_engine_sampler* arcturus_engine_sampler_with_lod(const arcturus_engine_sampler* source, float minimum, float maximum) {
+    if (!source) {
+        failed("no sampler for an LOD binding");
+        return nullptr;
+    }
+    Sampler bound;
+    std::string why;
+    if (!samplerWithLod(source->sampler, minimum, maximum, &bound, &why)) {
+        failed(why);
+        return nullptr;
+    }
+    return new arcturus_engine_sampler{bound};
+}
+
 void arcturus_engine_sampler_free(arcturus_engine_sampler* s) { delete s; }
 const uint32_t* arcturus_engine_sampler_words(arcturus_engine_sampler* s) { return s->sampler.words; }
 
@@ -1664,7 +1678,12 @@ int arcturus_engine_program_set_vertex_attribute(arcturus_engine_program* p, uns
         failed("vertex attribute " + std::to_string(index) + ": MTLVertexDescriptor's attributes are 0 to 30");
         return -1;
     }
-    p->program->program.vertexDescriptor.attributes[index] = VertexAttribute{VertexFormat(format), offset, bufferIndex};
+    VertexDescriptor& vd = p->program->program.vertexDescriptor;
+    if (!vd.canFetch(index, VertexFormat(format))) {
+        failed("vertex attribute " + std::to_string(index) + ": a 32-bit integer format cannot feed a floating-point input");
+        return -1;
+    }
+    vd.attributes[index] = VertexAttribute{VertexFormat(format), offset, bufferIndex};
     return 0;
 }
 
@@ -1930,6 +1949,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         if (pass->depth_state_set && pass->depth != nullptr) d.depth = DepthState{pass->depth_compare, pass->depth_write != 0};
         d.cullMode = pass->cull_mode;
         d.winding = pass->winding;
+        d.depthClipMode = pass->depth_clip_mode;
         if (pass->stencil_state_set) {
             auto face = [](const arcturus_engine_render_pass::arcturus_engine_stencil_face& f) {
                 return StencilFace{f.compare, f.stencil_fail, f.depth_fail, f.pass, f.read_mask, f.write_mask};

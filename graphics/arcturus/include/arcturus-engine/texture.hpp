@@ -438,11 +438,13 @@ struct SamplerDesc {
 // life of its own on the GPU and freeing one needs no in-flight case.
 struct Sampler {
     uint32_t words[4] = {};
-    uint64_t id = 0;   // makeSampler's: what an argument buffer encodes for it (gpuResourceID), never 0
+    uint64_t id = 0;   // nonzero gpuResourceID for makeSampler; zero for private encoder bindings
 };
 // the sampler makeSampler made with ID, as it was made (a copy kept for the process: samplers are 24 bytes and few);
 // nullptr for an id makeSampler never gave
 const Sampler* samplerById(uint64_t id);
+// An encoder's LOD range replaces the two LOD fields of this binding alone. The new words never enter the ID registry.
+bool samplerWithLod(const Sampler& source, float minimum, float maximum, Sampler* out, std::string* why);
 
 // Metal's descriptor as the a6xx sampler words, as Gallium's fd6_sampler_state_create encodes PIPE's (fd6_texture.cc:250-306):
 // NotMipmapped sets MIPFILTER_LINEAR_FAR as Gallium does for PIPE_TEX_MIPFILTER_NONE; ClampToZero and ClampToBorderColor

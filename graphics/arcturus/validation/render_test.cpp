@@ -2433,6 +2433,63 @@ TEST(each_vertex_format_family_decodes_as_metal_names_it) {
     }
 }
 
+TEST(vertex_integer_widening_depends_on_each_shader_input_and_not_the_storage_format_alone) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    std::string why;
+    const uint16_t indices[] = {0, 1, 2};
+    auto ib = newBuffer(*r.gpu, sizeof indices, &why);
+    CHECK(ib != nullptr);
+    if (ib) memcpy(ib->contents(), indices, sizeof indices);
+    auto vb = newBuffer(*r.gpu, 3 * 16, &why);
+    Bindings vsb;
+    vsb.buffers = {Binding{vb.get(), 0}};
+    struct Case {
+        VertexFormat format;
+        a6xx_format fmt;
+    };
+    const Case cases[] = {
+        {VertexFormat::kUChar2, FMT6_8_8_UINT}, {VertexFormat::kChar2, FMT6_8_8_SINT},
+        {VertexFormat::kUShort2, FMT6_16_16_UINT}, {VertexFormat::kShort2, FMT6_16_16_SINT},
+        {VertexFormat::kUChar4, FMT6_8_8_8_8_UINT}, {VertexFormat::kChar4, FMT6_8_8_8_8_SINT},
+        {VertexFormat::kUShort4, FMT6_16_16_16_16_UINT}, {VertexFormat::kShort4, FMT6_16_16_16_16_SINT},
+        {VertexFormat::kUChar, FMT6_8_UINT}, {VertexFormat::kShort3, FMT6_16_16_16_SINT},
+    };
+    Program p = attrProgram();
+    auto& vd = p.vertexDescriptor;
+    vd.layouts[0].stride = 16;
+    for (const Case& c : cases) {
+        vd.attributes[0].format = vd.attributes[1].format = c.format;
+        for (uint32_t mask : {0u, 1u, 2u, 3u}) {
+            vd.floatInputs = mask;
+            for (bool indexed : {false, true}) {
+                Draw dr = wholeDraw(3);
+                if (indexed) dr.indexBuffer = ib.get();
+                Encoded e(r, p, pass, dr, render::Options{}, vsb);
+                CHECK(e.ok);
+                for (uint32_t i = 0; i < 2; ++i) {
+                    const uint32_t want = vfdDecodeInstr(0, i * 8, false, c.fmt, WZYX, false) |
+                                          (mask & (1u << i) ? A6XX_VFD_DECODE_INSTR_FLOAT : 0u);
+                    CHECK_EQ(e.reg(regVfdDecodeInstr(i)), want);
+                }
+            }
+        }
+    }
+    vd.attributes[1].format = VertexFormat::kUChar4Normalized;
+    Encoded normalized(r, p, pass, wholeDraw(3), render::Options{}, vsb);
+    CHECK(normalized.ok);
+    CHECK_EQ(normalized.reg(regVfdDecodeInstr(1)), vfdDecodeInstr(0, 8, false, FMT6_8_8_8_8_UNORM, WZYX, true));
+    for (VertexFormat f : {VertexFormat::kInt, VertexFormat::kUInt2}) {
+        vd.attributes[1].format = f;
+        Encoded bad(r, p, pass, wholeDraw(3), render::Options{}, vsb);
+        CHECK(!bad.ok);
+        CHECK(has(bad.error, "32-bit integer format"));
+    }
+}
+
 TEST(a_draw_refuses_a_vertex_fetch_it_cannot_serve_by_name) {
     Rig r;
     auto t = target(r);
@@ -3842,6 +3899,38 @@ TEST(a_depth32float_texture_is_tiled_and_an_attachment_only) {
             CHECK_EQ(uint64_t(c.dword[4]), uint64_t(uint32_t(sd->gpuAddress())));
         }
     }
+}
+
+TEST(depth_clamp_keeps_both_z_planes_and_resets_to_clip_on_the_next_draw) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto d = depthTarget(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Draw dr = wholeDraw();
+    dr.viewport.znear = 0.75;  // reversed depth, sorted only for the clamp registers
+    dr.viewport.zfar = 0.25;
+    for (bool attached : {false, true}) {
+        pass.depth = attached ? d.get() : nullptr;
+        dr.depth = DepthState{7, attached};  // Always, write when attached, as in the far-plane probe
+        for (uint32_t mode : {0u, 1u, 0u}) {
+            dr.depthClipMode = mode;
+            Encoded e(r, flatProgram(), pass, dr);
+            CHECK(e.ok);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_CNTL), mode ? 0xe6u : 0xc0u);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_Z_CLAMP_MIN), fui(0.25f));
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_Z_CLAMP_MAX), fui(0.75f));
+            CHECK_EQ(e.reg(REG_A6XX_RB_Z_CLAMP_MIN), fui(0.25f));
+            CHECK_EQ(e.reg(REG_A6XX_RB_Z_CLAMP_MAX), fui(0.75f));
+            CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_CNTL), attached ? (mode ? 0x7fu : 0x5fu) : 0u);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_DEPTH_CNTL), attached ? 1u : 0u);
+        }
+    }
+    dr.depthClipMode = 2;
+    Encoded bad(r, flatProgram(), pass, dr);
+    CHECK(!bad.ok);
+    expectRefusal(bad.error, "depth clip mode 2: MTLDepthClipMode is Clip 0 or Clamp 1");
 }
 
 TEST(a_draw_tests_and_writes_depth_through_its_attachment) {

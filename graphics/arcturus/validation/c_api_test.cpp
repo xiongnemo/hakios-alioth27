@@ -272,7 +272,7 @@ TEST(c_api_deferred_refusals_of_a_missing_argument_keep_their_order) {
     arcturus_engine_queue* q = arcturus_engine_queue_new(d);
     arcturus_engine_queue_set_deferred(q, 1);
     arcturus_engine_texture* rt = arcturus_engine_texture_new(d, 2, 70, 64, 64, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET | 1);
-    struct arcturus_engine_render_pass green = {rt, 2, 1, {0.0, 1.0, 0.0, 0.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct arcturus_engine_render_pass green = {rt, 2, 1, {0.0, 1.0, 0.0, 0.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     for (int round = 0; round < 4; round++) {
         arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
         for (int i = 0; i < 16; i++) CHECK_EQ(arcturus_engine_cb_clear(cb, &green), 0);
@@ -548,6 +548,52 @@ TEST(c_api_texture_replace_and_read_convert_the_stride) {
     arcturus_engine_close(d);
 }
 
+TEST(c_api_lod_ranges_are_per_binding_and_preserve_the_sampler_and_resource_id) {
+    arcturus_engine_device* d = arcturus_engine_open_fake();
+    arcturus_engine_sampler_desc sd = {};
+    sd.min_filter = sd.mag_filter = sd.mip_filter = 1;
+    sd.normalized_coordinates = 1;
+    sd.max_anisotropy = 1;
+    sd.lod_min_clamp = 2.0f;
+    sd.lod_max_clamp = 3.0f;
+    sd.compare_function = 3;
+    sd.s_address = 5;
+    sd.border_color = 2;
+    auto* s = arcturus_engine_sampler_new(d, &sd);
+    CHECK(s);
+    if (s) {
+        const uint64_t id = arcturus_engine_sampler_resource_id(s);
+        uint32_t before[4];
+        memcpy(before, arcturus_engine_sampler_words(s), sizeof(before));
+        CHECK(id != 0);
+        CHECK_EQ(before[1] & 0xffffff00u, 0x20030000u);
+        auto* near = arcturus_engine_sampler_with_lod(s, 0, 1);
+        auto* far = arcturus_engine_sampler_with_lod(s, 1.5f, 3.4028235e38f);
+        CHECK(near && far);
+        CHECK(arcturus_engine_sampler_with_lod(s, 2, 1) == nullptr);
+        CHECK(arcturus_engine_sampler_with_lod(s, -1, 2) == nullptr);
+        CHECK(arcturus_engine_sampler_with_lod(s, 0, NAN) == nullptr);
+        CHECK(arcturus_engine_sampler_with_lod(nullptr, 0, 1) == nullptr);
+        CHECK_EQ(arcturus_engine_sampler_resource_id(s), id);
+        CHECK(memcmp(before, arcturus_engine_sampler_words(s), sizeof(before)) == 0);
+        arcturus_engine_sampler_free(s);
+        if (near && far) {
+            for (auto* b : {near, far}) {
+                CHECK_EQ(arcturus_engine_sampler_resource_id(b), 0u);
+                const uint32_t* w = arcturus_engine_sampler_words(b);
+                CHECK_EQ(w[0], before[0]);
+                CHECK_EQ(w[1] & 0xffu, before[1] & 0xffu);
+                CHECK_EQ(w[1] & 0xffffff00u, b == near ? 0x00010000u : 0x180fff00u);
+                CHECK_EQ(w[2], before[2]);
+                CHECK_EQ(w[3], before[3]);
+            }
+        }
+        arcturus_engine_sampler_free(near);
+        arcturus_engine_sampler_free(far);
+    }
+    arcturus_engine_close(d);
+}
+
 TEST(c_api_texture_dispatch) {
     std::vector<uint8_t> bc = readFile("out/host/kernels/tex_copy.bc");
     if (!arcturus_engine_has_compiler()) {
@@ -749,7 +795,7 @@ TEST(c_api_program_and_draw) {
     CHECK(arcturus_engine_error()[0] != '\0');
     // one draw: the whole target (NULL viewport and scissor), triangles (3), vertices 0..3, one instance, no buffers
     arcturus_engine_queue* q = arcturus_engine_queue_new(d);
-    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
     CHECK_EQ(arcturus_engine_cb_draw(cb, p, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
     arcturus_engine_program_free(p);   // the command buffer keeps what the draw needs
@@ -783,7 +829,7 @@ TEST(c_api_program_and_draw) {
             return true;
         };
         memset(bytes, 0xa5, pitch * 64);
-        struct arcturus_engine_render_pass clear = {rt, 2, 1, {1.0, 0.0, 0.5, 1.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+        struct arcturus_engine_render_pass clear = {rt, 2, 1, {1.0, 0.0, 0.5, 1.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
         cb = arcturus_engine_cb_new(q);
         CHECK_EQ(arcturus_engine_cb_draw(cb, p, &clear, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
         arcturus_engine_cb_commit(cb, nullptr, nullptr);
@@ -792,7 +838,7 @@ TEST(c_api_program_and_draw) {
         CHECK(everywhere(255, 0, 128, 255));
         arcturus_engine_cb_free(cb);
         memset(bytes, 0xa5, pitch * 64);
-        struct arcturus_engine_render_pass green = {rt, 2, 1, {0.0, 1.0, 0.0, 0.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+        struct arcturus_engine_render_pass green = {rt, 2, 1, {0.0, 1.0, 0.0, 0.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
         cb = arcturus_engine_cb_new(q);
         CHECK_EQ(arcturus_engine_cb_clear(cb, &green), 0);
         arcturus_engine_cb_commit(cb, nullptr, nullptr);
@@ -803,7 +849,7 @@ TEST(c_api_program_and_draw) {
         // blending through C: the program's setter and the pass's blend colour reach the registers; the fake runs the draw
         // (it cannot blend, so the bytes stay the clear's: the phone measures the blend)
         arcturus_engine_program_set_blend(p, 1, 0, 0, 11, 0, 1, 0, 0xf);   // rgb BlendColor * src + 0, alpha One
-        struct arcturus_engine_render_pass blended = {rt, 1, 1, {0, 0, 0, 0}, {0.25f, 0.5f, 0.75f, 1.0f}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+        struct arcturus_engine_render_pass blended = {rt, 1, 1, {0, 0, 0, 0}, {0.25f, 0.5f, 0.75f, 1.0f}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
         cb = arcturus_engine_cb_new(q);
         CHECK_EQ(arcturus_engine_cb_draw(cb, p, &blended, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
         arcturus_engine_cb_commit(cb, nullptr, nullptr);
@@ -893,18 +939,18 @@ TEST(c_api_program_and_draw) {
         arcturus_engine_program_free(ap);
     }
     arcturus_engine_texture* plain = arcturus_engine_texture_new(d, 2, 70, 64, 64, 3);
-    struct arcturus_engine_render_pass notRt = {plain, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct arcturus_engine_render_pass notRt = {plain, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     cb = arcturus_engine_cb_new(q);
     CHECK_EQ(arcturus_engine_cb_draw(cb, p, &notRt, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), -1);
     CHECK(strcmp(arcturus_engine_error(), "the 64 x 64 RGBA8Unorm texture was made without render-target usage (MTLTextureUsageRenderTarget, 4); a draw needs it") == 0);
     arcturus_engine_cb_free(cb);
     arcturus_engine_texture_free(plain);
-    struct arcturus_engine_render_pass nanClear = {rt, 2, 1, {0, 0, NAN, 1}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct arcturus_engine_render_pass nanClear = {rt, 2, 1, {0, 0, NAN, 1}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     cb = arcturus_engine_cb_new(q);
     CHECK_EQ(arcturus_engine_cb_draw(cb, p, &nanClear, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), -1);
     CHECK(strcmp(arcturus_engine_error(), "a clear colour with a non-finite channel (channel 2) into RGBA8Unorm") == 0);
     arcturus_engine_cb_free(cb);
-    struct arcturus_engine_render_pass none = {nullptr, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct arcturus_engine_render_pass none = {nullptr, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     cb = arcturus_engine_cb_new(q);
     CHECK_EQ(arcturus_engine_cb_draw(cb, p, &none, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), -1);
     CHECK(strcmp(arcturus_engine_error(), "a render pass with no attachment at all: nothing to draw into") == 0);
@@ -955,7 +1001,7 @@ TEST(c_api_draw_with_a_fragment_texture) {
     arcturus_engine_sampler* s = arcturus_engine_sampler_new(d, &sd);
     CHECK(rt != nullptr && tex != nullptr && s != nullptr);
     arcturus_engine_queue* q = arcturus_engine_queue_new(d);
-    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
     CHECK_EQ(arcturus_engine_cb_draw2(cb, p, &pass, nullptr, nullptr, 3, 0, 6, 1, nullptr, nullptr, 0, nullptr, nullptr, 0, &tex, 1, &s, 1), 0);
     arcturus_engine_texture_free(tex);   // the command buffer keeps what the draw samples
@@ -1008,7 +1054,7 @@ TEST(c_api_draw_with_a_vertex_texture) {
     arcturus_engine_sampler* s = arcturus_engine_sampler_new(d, &sd);
     CHECK(rt != nullptr && tex != nullptr && ints != nullptr && s != nullptr);
     arcturus_engine_queue* q = arcturus_engine_queue_new(d);
-    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
     arcturus_engine_cb_set_vertex_textures(cb, &ints, 1, &s, 1);
     CHECK_EQ(arcturus_engine_cb_draw(cb, p, &pass, nullptr, nullptr, 3, 0, 6, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), -1);
@@ -1150,7 +1196,7 @@ TEST(c_api_indexed_draw) {
     const uint16_t idx[3] = {0, 1, 2};
     memcpy(arcturus_engine_buffer_contents(ib), idx, sizeof idx);
     arcturus_engine_queue* q = arcturus_engine_queue_new(d);
-    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
     CHECK_EQ(arcturus_engine_cb_draw_indexed(cb, p, &pass, nullptr, nullptr, 3, 3, 0, ib, 0, 1, 3, 0, nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, 0,
                                           nullptr, 0), 0);
@@ -1190,7 +1236,7 @@ TEST(c_api_draw_with_a_constexpr_sampler) {
     arcturus_engine_texture* rt = arcturus_engine_texture_new(d, 2, 70, 64, 64, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET);
     arcturus_engine_texture* tex = arcturus_engine_texture_new(d, 2, 70, 4, 4, 1);
     arcturus_engine_queue* q = arcturus_engine_queue_new(d);
-    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct arcturus_engine_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
     CHECK_EQ(arcturus_engine_cb_draw2(cb, p, &pass, nullptr, nullptr, 3, 0, 6, 1, nullptr, nullptr, 0, nullptr, nullptr, 0, &tex, 1, nullptr, 0), 0);
     arcturus_engine_cb_commit(cb, nullptr, nullptr);

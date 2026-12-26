@@ -219,6 +219,13 @@ struct VertexLayout {
 struct VertexDescriptor {
     VertexAttribute attributes[kMaxVertexAttributes];
     VertexLayout layouts[kMaxVertexBuffers];
+    // The shader's input type comes from AIR, independently of the descriptor's format in memory.
+    uint32_t floatInputs = 0;
+    bool floatInput(uint32_t loc) const { return loc < kMaxVertexAttributes && (floatInputs & (1u << loc)) != 0; }
+    bool canFetch(uint32_t loc, VertexFormat format) const {
+        // Only 8- and 16-bit integer components widen to float. Int..UInt4 are the 32-bit integer formats.
+        return !floatInput(loc) || format < VertexFormat::kInt || format > VertexFormat::kUInt4;
+    }
 };
 
 // MTLRenderPipelineColorAttachmentDescriptor's blend state for attachment 0, Metal's numbers: MTLBlendOperation (Add 0,
@@ -345,6 +352,7 @@ struct Draw {
     Primitive primitive = Primitive::kTriangle;  // step one: kTriangle and kTriangleStrip (DI_PT_TRILIST / DI_PT_TRISTRIP)
     uint32_t cullMode = 0;                       // MTLCullMode: None 0, Front 1, Back 2
     uint32_t winding = 0;                        // MTLWinding, the front face's: Clockwise 0, CounterClockwise 1 (in Metal's y-up NDC)
+    uint32_t depthClipMode = 0;                  // MTLDepthClipMode: Clip 0, Clamp 1
     uint32_t vertexStart = 0;                    // VFD_INDEX_OFFSET: added to vertex_id by VFD_ADD_OFFSET.VERTEX (the static table)
     uint32_t vertexCount = 0;                    // CP_DRAW_INDX_OFFSET's NUM_INDICES (the index count of an indexed draw); 0 refused
     uint32_t instanceCount = 1;                  // NUM_INSTANCES, 1 or more

@@ -94,6 +94,7 @@ struct CompiledKernel {
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into
 struct CompiledStage {
     Stage stage{};
+    uint32_t floatVertexAttributes = 0;        // AIR float or half inputs, by [[attribute(n)]]; absent from ir3's input table
     std::vector<uint32_t> words;
     std::vector<uint32_t> immediates;
     std::vector<Resource> resources;

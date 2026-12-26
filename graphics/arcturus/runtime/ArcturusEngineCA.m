@@ -2047,6 +2047,44 @@ HM_REFUSES_OUT_LOUD
 - (arcturus_engine_sampler *)hakiosSampler;
 @end
 
+/* A direct binding keeps the original state alive. Ranged bindings own a private four-word copy instead;
+ * a draw or dispatch copies those words before returning. No aliases in the other stages or slots change. */
+struct hm_sampler_slot {
+	ArcturusSamplerState *state;
+	arcturus_engine_sampler *ranged;
+};
+
+static arcturus_engine_sampler *
+hm_slot_sampler(const struct hm_sampler_slot *slot)
+{
+	return slot->ranged != NULL ? slot->ranged : [slot->state hakiosSampler];
+}
+
+static void
+hm_slot_reset(struct hm_sampler_slot *slot)
+{
+	[slot->state release];
+	if (slot->ranged != NULL) arcturus_engine_sampler_free(slot->ranged);
+	slot->state = nil;
+	slot->ranged = NULL;
+}
+
+static BOOL
+hm_slot_bind(struct hm_sampler_slot *slot, ArcturusSamplerState *state, const float *lod)
+{
+	if (state != nil && lod != NULL) {
+		arcturus_engine_sampler *ranged = arcturus_engine_sampler_with_lod([state hakiosSampler], lod[0], lod[1]);
+		if (ranged == NULL) return NO;
+		hm_slot_reset(slot);
+		slot->ranged = ranged;
+	} else if (slot->ranged != NULL || slot->state != state) {
+		[state retain];
+		hm_slot_reset(slot);
+		slot->state = state;
+	}
+	return YES;
+}
+
 @interface ArcturusComputePipelineState : _MTLComputePipelineState {
 	ArcturusDevice *_device;
 	arcturus_engine_kernel *_kernel;
@@ -2192,7 +2230,7 @@ HM_REFUSES_OUT_LOUD
 	unsigned _highest;                          /* one past the highest index bound */
 	ArcturusTexture *_textures[HM_MAX_TEXTURES];         /* by Metal texture index: a sampled texture or an image, the kernel decides */
 	unsigned _highestTexture;
-	ArcturusSamplerState *_samplers[HM_MAX_SAMPLERS];    /* by Metal sampler index */
+	struct hm_sampler_slot _samplers[HM_MAX_SAMPLERS];    /* by Metal sampler index */
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
@@ -2230,12 +2268,12 @@ HM_REFUSES_OUT_LOUD
 	uint64_t _vsOffsets[HM_MAX_BUFFERS], _fsOffsets[HM_MAX_BUFFERS];
 	unsigned _vsHighest, _fsHighest;            /* one past the highest index bound, per stage */
 	ArcturusTexture *_fsTextures[HM_MAX_TEXTURES];         /* the fragment stage's [[texture(n)]], retained */
-	ArcturusSamplerState *_fsSamplers[HM_MAX_SAMPLERS];    /* ... and [[sampler(n)]] */
+	struct hm_sampler_slot _fsSamplers[HM_MAX_SAMPLERS];    /* ... and [[sampler(n)]] */
 	arcturus_engine_texture *_fsTexPtr[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *_fsSampPtr[HM_MAX_SAMPLERS];
 	unsigned _fsHighestTexture, _fsHighestSampler;
 	ArcturusTexture *_vsTextures[HM_MAX_TEXTURES];         /* the vertex stage's, the same way */
-	ArcturusSamplerState *_vsSamplers[HM_MAX_SAMPLERS];
+	struct hm_sampler_slot _vsSamplers[HM_MAX_SAMPLERS];
 	arcturus_engine_texture *_vsTexPtr[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *_vsSampPtr[HM_MAX_SAMPLERS];
 	unsigned _vsHighestTexture, _vsHighestSampler;
@@ -10061,7 +10099,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		[_textures[i] release];
 	}
 	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
-		[_samplers[i] release];
+		hm_slot_reset(&_samplers[i]);
 	}
 	[_scratch release];
 	[super dealloc];
@@ -10192,7 +10230,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
-- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
+- (void)hakiosSetSampler:(id)sampler atIndex:(NSUInteger)index lod:(const float *)lod
 {
 	if (index >= HM_MAX_SAMPLERS) {
 		hm_print("refused: sampler index %lu is past ArcturusEngine's table of %d\n", (unsigned long)index, HM_MAX_SAMPLERS);
@@ -10205,12 +10243,18 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		snprintf(_refused, sizeof(_refused), "the sampler at index %lu is not this device's", (unsigned long)index);
 		return;
 	}
-	[sampler retain];
-	[_samplers[index] release];
-	_samplers[index] = sampler;
+	if (!hm_slot_bind(&_samplers[index], sampler, lod)) {
+		snprintf(_refused, sizeof(_refused), "compute sampler %lu: %s", (unsigned long)index, arcturus_engine_error());
+		return;
+	}
 	if (sampler != nil && index + 1 > _highestSampler) {
 		_highestSampler = (unsigned)index + 1;
 	}
+}
+
+- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
+{
+	[self hakiosSetSampler:sampler atIndex:index lod:NULL];
 }
 
 - (void)setSamplerStates:(const id *)samplers withRange:(NSRange)range
@@ -10220,19 +10264,10 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
-/* The LOD clamps narrow a sampler's range per binding; on this GPU they are TEX_SAMP_1's MIN_LOD/MAX_LOD (Mesa
- * fd6_texture.cc:285-286), which arcturus-engine computes once per sampler state and the C interface takes no per-binding
- * variant of yet. So the sampler is bound as made, and the clamps are applied only when they ask for nothing the default
- * does not already give: a minimum of 0 and a maximum at or beyond 1000 (Metal's FLT_MAX default, far past any level a
- * one-level texture has). Anything narrower is said once, not silently dropped. */
 - (void)setSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	if (!(lodMinClamp == 0.0f && lodMaxClamp >= 1000.0f)) {
-		HM_ONCE("a sampler was bound with LOD clamps %g..%g at index %lu; this plug-in binds the sampler as it was made and "
-			"does NOT apply per-binding clamps yet (the textures here have one level, which the clamps could only hide)\n",
-			(double)lodMinClamp, (double)lodMaxClamp, (unsigned long)index);
-	}
-	[self setSamplerState:sampler atIndex:index];
+	const float lod[] = {lodMinClamp, lodMaxClamp};
+	[self hakiosSetSampler:sampler atIndex:index lod:lod];
 }
 
 - (void)setSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
@@ -10305,7 +10340,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		hm_color_trace(arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, textures, _highestTexture);
 	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
-		samplers[i] = _samplers[i] != nil ? [_samplers[i] hakiosSampler] : NULL;
+		samplers[i] = hm_slot_sampler(&_samplers[i]);
 	}
 	/* arcturus-engine judges the bindings against the kernel's own declaration (a missing buffer, texture or sampler, an
 	 * offset that is not a multiple of 4, a size the metadata contradicts, a texture whose format is not the kernel's
@@ -11337,8 +11372,8 @@ hm_prewarm_start(void)
 		[_vsTextures[i] release];
 	}
 	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
-		[_fsSamplers[i] release];
-		[_vsSamplers[i] release];
+		hm_slot_reset(&_fsSamplers[i]);
+		hm_slot_reset(&_vsSamplers[i]);
 	}
 	[_scratch release];
 	[_visibilityCounted release];
@@ -11557,7 +11592,7 @@ hm_prewarm_start(void)
 		*highest = (unsigned)index + 1;
 	}
 }
-- (void)hakiosSetSampler:(id)sampler atIndex:(NSUInteger)index vertex:(BOOL)vertex
+- (void)hakiosSetSampler:(id)sampler atIndex:(NSUInteger)index vertex:(BOOL)vertex lod:(const float *)lod
 {
 	const char *stage = vertex ? "vertex" : "fragment";
 	if (index >= HM_MAX_SAMPLERS) {
@@ -11571,15 +11606,14 @@ hm_prewarm_start(void)
 		snprintf(_refused, sizeof(_refused), "the %s sampler at index %lu is not this device's", stage, (unsigned long)index);
 		return;
 	}
-	ArcturusSamplerState **table = vertex ? _vsSamplers : _fsSamplers;
+	struct hm_sampler_slot *table = vertex ? _vsSamplers : _fsSamplers;
 	arcturus_engine_sampler **ptrs = vertex ? _vsSampPtr : _fsSampPtr;
 	unsigned *highest = vertex ? &_vsHighestSampler : &_fsHighestSampler;
-	if (table[index] != sampler) {
-		[sampler retain];
-		[table[index] release];
-		table[index] = sampler;
-		ptrs[index] = sampler != nil ? [(ArcturusSamplerState *)sampler hakiosSampler] : NULL;
+	if (!hm_slot_bind(&table[index], sampler, lod)) {
+		snprintf(_refused, sizeof(_refused), "%s sampler %lu: %s", stage, (unsigned long)index, arcturus_engine_error());
+		return;
 	}
+	ptrs[index] = hm_slot_sampler(&table[index]);
 	if (sampler != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}
@@ -11589,19 +11623,19 @@ hm_prewarm_start(void)
 }
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index           { [self hakiosSetTexture:texture atIndex:index vertex:YES]; }
 - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)index         { [self hakiosSetTexture:texture atIndex:index vertex:NO]; }
-- (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index      { [self hakiosSetSampler:sampler atIndex:index vertex:YES]; }
-- (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index    { [self hakiosSetSampler:sampler atIndex:index vertex:NO]; }
+- (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index      { [self hakiosSetSampler:sampler atIndex:index vertex:YES lod:NULL]; }
+- (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index    { [self hakiosSetSampler:sampler atIndex:index vertex:NO lod:NULL]; }
 
 - (void)setVertexSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	(void)lodMinClamp; (void)lodMaxClamp;
-	[self setVertexSamplerState:sampler atIndex:index];
+	const float lod[] = {lodMinClamp, lodMaxClamp};
+	[self hakiosSetSampler:sampler atIndex:index vertex:YES lod:lod];
 }
 
 - (void)setFragmentSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	(void)lodMinClamp; (void)lodMaxClamp;
-	[self setFragmentSamplerState:sampler atIndex:index];
+	const float lod[] = {lodMinClamp, lodMaxClamp};
+	[self hakiosSetSampler:sampler atIndex:index vertex:NO lod:lod];
 }
 
 - (void)setVertexTextures:(const id *)textures withRange:(NSRange)range
@@ -11634,14 +11668,16 @@ hm_prewarm_start(void)
 
 - (void)setVertexSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
 {
-	(void)lodMinClamps; (void)lodMaxClamps;
-	[self setVertexSamplerStates:samplers withRange:range];
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+	}
 }
 
 - (void)setFragmentSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
 {
-	(void)lodMinClamps; (void)lodMaxClamps;
-	[self setFragmentSamplerStates:samplers withRange:range];
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setFragmentSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+	}
 }
 
 /* The SPI that binds a texture and its sampler in one message (QuartzCore's image passes send it): the two public
@@ -11682,13 +11718,13 @@ hm_prewarm_start(void)
 	}
 }
 
-/* Clip is Metal's default and what GRAS_CL_CNTL has (near and far clip enabled); clamping is a bit nothing sets yet */
 - (void)setDepthClipMode:(MTLDepthClipMode)mode
 {
-	if (mode != MTLDepthClipModeClip) {
-		HM_ONCE("depth clip mode %lu (clamp) was set; step one clips, and without a depth attachment the difference is not visible\n",
-			(unsigned long)mode);
+	if (mode != MTLDepthClipModeClip && mode != MTLDepthClipModeClamp) {
+		snprintf(_refused, sizeof(_refused), "invalid depth clip mode %lu", (unsigned long)mode);
+		return;
 	}
+	_pass.depth_clip_mode = (unsigned)mode;
 }
 
 /* The depth test each later draw runs (nil: Metal's default, no test). A foreign object fails the next draw by name;

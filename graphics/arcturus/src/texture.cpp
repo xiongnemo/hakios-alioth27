@@ -1485,6 +1485,18 @@ void writeBorderColors(uint8_t* table) {
     }
 }
 
+bool samplerWithLod(const Sampler& source, float minimum, float maximum, Sampler* out, std::string* why) {
+    if (!(minimum >= 0 && maximum >= minimum)) {
+        return refuse(why, "sampler LOD clamps must be nonnegative and ordered");
+    }
+    *out = source;
+    out->id = 0;
+    uint32_t& w = out->words[REG_A6XX_TEX_SAMP_1];
+    w = (w & ~(A6XX_TEX_SAMP_1_MIN_LOD__MASK | A6XX_TEX_SAMP_1_MAX_LOD__MASK)) |
+        A6XX_TEX_SAMP_1_MIN_LOD(lodFixed(minimum)) | A6XX_TEX_SAMP_1_MAX_LOD(lodFixed(maximum));
+    return true;
+}
+
 bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
     SamplerFields f;
     // MTLSamplerMinMagFilter: Nearest 0, Linear 1 (MTLSampler.h)

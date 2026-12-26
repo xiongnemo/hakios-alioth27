@@ -309,6 +309,8 @@ struct arcturus_engine_sampler_desc {
 };
 /* NULL with the reason for a mode not served (texture.hpp: makeSampler) */
 arcturus_engine_sampler *arcturus_engine_sampler_new(arcturus_engine_device *device, const struct arcturus_engine_sampler_desc *desc);
+/* Binding-local copy, released with sampler_free when rebound. It has no gpuResourceID of its own. */
+arcturus_engine_sampler *arcturus_engine_sampler_with_lod(const arcturus_engine_sampler *source, float minimum, float maximum);
 void arcturus_engine_sampler_free(arcturus_engine_sampler *sampler);
 const uint32_t *arcturus_engine_sampler_words(arcturus_engine_sampler *sampler);   /* the four TEX_SAMP dwords, for the tests */
 
@@ -499,6 +501,7 @@ struct arcturus_engine_render_pass {
 	 * attachment's STORE_ACTION says whether its samples are kept besides (Store 1) or not (DontCare 0) */
 	arcturus_engine_texture *resolve[8];
 	unsigned resolve_level[8];
+	unsigned depth_clip_mode;                 /* per draw: MTLDepthClipModeClip 0 (default), Clamp 1 */
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,

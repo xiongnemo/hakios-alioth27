@@ -31,6 +31,8 @@
 #include "fixtures/tri_dbuf_fs_bc.hpp"
 #include "fixtures/tri_dwrite_fs_bc.hpp"
 #include "fixtures/tri_color_fs_air.hpp"
+#include "fixtures/tri_attr_vs_bc.hpp"
+#include "fixtures/tri_color_fs_bc.hpp"
 #include "fixtures/tri_color_vs_air.hpp"
 #include "fixtures/tri_flat_fs_air.hpp"
 #include "fixtures/tri_cflat_fs_air.hpp"
@@ -1842,6 +1844,42 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
         rmdir(d.c_str());
     }
     rmdir(base);
+}
+
+TEST(vertex_input_types_reach_the_link_and_survive_a_disk_cache_roundtrip) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the vertex input cache did not run)\n");
+        return;
+    }
+    char base[] = "/tmp/arcturus-attr-cache-XXXXXX";
+    if (!mkdtemp(base)) {
+        CHECK(false);
+        return;
+    }
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    std::string why;
+    const auto* bc = kernels::tri_attr_vs_bc;
+    const auto len = kernels::tri_attr_vs_bc_size;
+    auto first = compileStage(bc, len, &why);
+    CHECK(first && first->stage.numAttributes == 2 && first->floatVertexAttributes == 3);
+    const std::string file = std::string(base) + stageCacheFileName(bc, len, {}, 0, nullptr);
+    struct stat st{};
+    CHECK(stat(file.c_str(), &st) == 0);
+    // Force a disk read even in a build using the in-memory stage cache.
+    const struct utimbuf oldTime = {1000000000, 1000000000};
+    CHECK(utime(file.c_str(), &oldTime) == 0);
+    auto cached = compileStageCached(bc, len);
+    CHECK(cached && cached->floatVertexAttributes == 3);
+    // A stage written before the vertex input word existed must miss under the exact same name.
+    CHECK(st.st_size > 4 && truncate(file.c_str(), st.st_size - 4) == 0);
+    CHECK(compileStageCached(bc, len) == nullptr);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    unlink(file.c_str());
+    rmdir(base);
+    auto fs = compileStage(kernels::tri_color_fs_bc, kernels::tri_color_fs_bc_size, &why);
+    auto program = linkProgram(std::move(cached), std::move(fs), PixelFormat::kRGBA8Unorm, &why);
+    CHECK(program && program->program.vertexDescriptor.floatInputs == 3);
 }
 
 TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
