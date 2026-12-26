@@ -636,6 +636,14 @@ bool scratchToLocal(nir_shader* nir) {
     return true;
 }
 
+// Keep this opt-in per process. The ordinary variant keeps its existing
+// keys, including seeds prepared for the system compositor.
+constexpr uint32_t kSplitLocalsTag = 0x53504c32u;
+bool splitLocals() {
+    const char* flag = getenv("ARCTURUS_ENGINE_SPLIT_LOCALS");
+    return flag && strcmp(flag, "1") == 0 && getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") == nullptr;
+}
+
 bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr, bool splitGrid = false) {
     if (t.timing) ++t.timing->attempts;
     t.mem = ralloc_context(nullptr);
@@ -655,6 +663,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             for (char ch : l.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
         }
         key ^= size;
+        if (splitLocals()) key ^= kSplitLocalsTag;
         translatedAgain(key, t);
     }
     if (t.nir == nullptr) {
@@ -687,6 +696,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         }
         air_to_nir_options options{};
         options.split_grid = splitGrid;
+        options.split_locals = splitLocals();
         options.constants = constants;
         options.num_constants = numConstants;
         air_stage_in stageIn{};
@@ -1696,7 +1706,8 @@ static uint32_t stageCacheGeneration() {
         mix(layout, sizeof(layout));
         return h | 1u;
     }();
-    return g;
+    // Also isolates kernel, fold and read-only seed lookups.
+    return splitLocals() ? g ^ kSplitLocalsTag : g;
 }
 
 // The file name of a stage in the cache (no directory), "" when no cache is configured: the writable directory
@@ -1970,14 +1981,17 @@ unsigned stageCachePrune() {
     if (dir == nullptr || dir[0] == 0) return 0;
     DIR* d = opendir(dir);
     if (d == nullptr) return 0;
-    char mine[16];
-    snprintf(mine, sizeof(mine), "%08x-", stageCacheGeneration());
+    // Processes with and without split locals share this directory.
+    char mine[16], peer[16];
+    const uint32_t generation = stageCacheGeneration();
+    snprintf(mine, sizeof(mine), "%08x-", generation);
+    snprintf(peer, sizeof(peer), "%08x-", generation ^ kSplitLocalsTag);
     unsigned gone = 0;
     while (struct dirent* e = readdir(d)) {
         const size_t n = strlen(e->d_name);
         const bool isCacheFile = (n >= 6 && strcmp(e->d_name + n - 6, ".stage") == 0) ||
                                  (n >= 7 && strcmp(e->d_name + n - 7, ".kernel") == 0);
-        if (!isCacheFile || strncmp(e->d_name, mine, 9) == 0) continue;
+        if (!isCacheFile || strncmp(e->d_name, mine, 9) == 0 || strncmp(e->d_name, peer, 9) == 0) continue;
         const std::string path = std::string(dir) + "/" + e->d_name;
         if (unlink(path.c_str()) == 0) gone++;
     }

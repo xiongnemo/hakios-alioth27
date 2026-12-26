@@ -120,6 +120,20 @@ lowering and ir3_nir_post_finalize), `ir3_ms` (ir3_compile_shader_nir) and `asm_
 `other_ms` includes cache I/O, waiting for an identical request, metadata and result packing. A retry without
 a preamble increases `attempts` and contributes to the same totals. Cache hits have zero attempts.
 
+### Small local arrays
+
+The boot argument `metal_split_locals=SystemCheck` enables an experiment for that process.
+Use comma-separated process names to select others. Omit the argument to restore the
+original path. On a host build, set `ARCTURUS_ENGINE_SPLIT_LOCALS=1`. The existing
+`ARCTURUS_ENGINE_KEEP_SCRATCH` override takes precedence.
+
+An entry function with more than 256 bytes of fixed allocations can give ir3 its
+small arrays separately. Only arrays of up to 256 bytes with aligned 32-bit accesses
+qualify. Pointer merges, escapes and volatile accesses keep the array in scratch.
+The two modes have separate cache generations within one build. Compare the
+`metal.perf.arrays` GPU time and pixel checks in System Check with the same image and
+sample count. Also run `metal.local.arrays` for the compute path.
+
 ### Target Device Build (iOS / arm64e for hakios)
 From the parent kernel workspace (`hakios-gpu`):
 ```sh

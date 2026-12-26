@@ -3620,6 +3620,16 @@ hm_shared_cache_parent(const char *dir)
 			setenv("ARCTURUS_ENGINE_CACHE_SEED", HM_CACHE_SEED, 0);
 		}
 	}
+	{
+		char list[256];
+		const char *name = getprogname();
+
+		if (name && hm_boot_arg_value("metal_split_locals=", list, sizeof(list)) &&
+		    strlen(list) < sizeof(list) - 1 && hm_listed(list, name) &&
+		    setenv("ARCTURUS_ENGINE_SPLIT_LOCALS", "1", 1) == 0) {
+			hm_print("split locals: enabled for %s\n", name);
+		}
+	}
 	setenv("ARCTURUS_ENGINE_LISTING", "0", 0);
 	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
 	 * can never be found again, and the cache lives in memory with the rest of /private/var) */

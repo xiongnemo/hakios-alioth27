@@ -642,6 +642,9 @@ struct air_to_nir_options {
     * driver supplies the whole grid's group count and an axis correction in
     * ir3's base_group for launches covering only part of a nonuniform grid. */
    bool split_grid;
+
+   /* Keep independent, non-escaping small arrays addressable by ir3. */
+   bool split_locals;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

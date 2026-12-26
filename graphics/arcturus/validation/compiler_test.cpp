@@ -1271,6 +1271,59 @@ TEST(compiler_quad_broadcast_id) {
     if (k) CHECK(k->listing.find("quad_shuffle.brcst") == std::string::npos);
 }
 
+// Two 192 B tables do not fit as one scratch frame. The independent
+// version can keep each in registers. A select between them must still
+// use one address space. Reuse the module under both settings to exercise
+// the kept translation and the compiled-stage cache, including pruning.
+TEST(compiler_split_local_arrays_isolates_its_cache_and_preserves_pointer_merges) {
+    if (!hasCompiler()) return;
+    const auto arrays = bitcodeOf("tri_local_arrays_fs"), alias = bitcodeOf("tri_local_alias_fs");
+    CHECK(!arrays.empty() && !alias.empty());
+    if (arrays.empty() || alias.empty()) return;
+    char base[] = "/tmp/arcturus-engine-local-arrays-XXXXXX";
+    if (!mkdtemp(base)) {
+        CHECK(false);
+        return;
+    }
+
+    const char* flag = "ARCTURUS_ENGINE_SPLIT_LOCALS";
+    const char* env = getenv(flag);
+    const std::string saved = env ? env : "";
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    unsetenv(flag);
+    std::string why;
+    KnownBuffer known;
+    known.bytes = {1, 2, 3, 4};
+    auto table = [&] { return compileStage(arrays.data(), arrays.size(), &why, {}, 0, &known); };
+    auto merged = [&] { return compileStage(alias.data(), alias.size(), &why); };
+    auto lookup = [&] { return compileStageCached(arrays.data(), arrays.size(), {}, 0, &known); };
+    uint32_t generation = stageCacheGen();
+    auto old = table(), oldAlias = merged();
+    CHECK(old && old->stage.k.pvtmemSize && oldAlias && oldAlias->stage.k.pvtmemSize);
+    setenv(flag, "1", 1);
+    CHECK(stageCacheGen() != generation);
+    CHECK(!lookup());
+    auto split = table(), splitAlias = merged();
+    CHECK(split && split->stage.k.pvtmemSize == 0);
+    CHECK(splitAlias && oldAlias && splitAlias->words == oldAlias->words);
+    CHECK_EQ(stageCachePrune(), 0u);
+    auto warm = lookup();
+    CHECK(warm && split && warm->words == split->words);
+    unsetenv(flag);
+    auto back = lookup();
+    CHECK(back && old && back->words == old->words);
+    if (env) setenv(flag, saved.c_str(), 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') remove((std::string(base) + "/" + e->d_name).c_str());
+        }
+        closedir(dir);
+    }
+    rmdir(base);
+}
+
 // Run the 8x8 float, half, origin, transpose and initializer paths through
 // ir3. The pipeline must expose the same 32 lanes that its AIR reads.
 TEST(compiler_simd_matrix_id) {

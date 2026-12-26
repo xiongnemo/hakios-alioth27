@@ -63,6 +63,7 @@ struct air_ptr {
    bool is_image;                    /* a texture the shader writes: an image, not a view */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+   nir_variable *local;             /* non-escaping numeric alloca, offset relative to this array */
    nir_def *is_null;                 /* a carried phi one of whose operands is `null`: true when
                                       * that one was taken (resolve_pointer_phi); NULL: never null */
 };
@@ -289,6 +290,8 @@ struct air_ctx {
       nir_variable *var;
    } *outputs;
 
+   struct set *local_arrays;        /* entry allocas whose full set of uses is word-addressable */
+   bool made_local_arrays;
    unsigned scratch_size;
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
