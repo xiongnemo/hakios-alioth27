@@ -385,7 +385,7 @@ T:	workbench/ufs_driver_test.c
 T:	workbench/ufs_whitelist_test.c
 T:	workbench/ufs_native_read_test.c
 D:	Documentation/porting.md
-K:	ufs=, ufs_native=, ufs_write=, var_apfs=
+K:	ufs=, ufs_native=, ufs_write=, var_apfs=, ramfs_map=, ramfs_map_mb=
 
 THE DRIVERS' COMMON PARTS
 F:	drivers/board/kernel.h

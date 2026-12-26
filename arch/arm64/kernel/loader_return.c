@@ -857,6 +857,7 @@ extern uint32_t memorystatus_get_idle_exit_page_shortage_threshold(void);
 extern uint32_t memorystatus_get_critical_page_shortage_threshold(void);
 extern uint32_t c_segment_pages_compressed;
 extern _Atomic uint64_t ramfs_pages_in_use;
+extern void ramfs_slabs_minute(void);
 extern void MiniIOSurfaceUsage(uint32_t *count, uint64_t *bytes);
 extern void MiniIOSurfaceVolatile(uint32_t *idle, uint64_t *idle_bytes, uint32_t *marked, uint64_t *marked_bytes);
 
@@ -915,6 +916,7 @@ memory_report(void)
 	hakios_memory_line(line, sizeof(line));
 	printf("%s", line);
 	memory_volatile_surfaces("");
+	ramfs_slabs_minute();                  /* (and ramfs's slabs, once there is something to say of them) */
 	hakios_adreno_minute();                /* (and how warm the GPU is, if it is in use) */
 }
 
