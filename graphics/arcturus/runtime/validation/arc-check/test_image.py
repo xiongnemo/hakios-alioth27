@@ -72,10 +72,18 @@ def markers(work):
                    check=True)
     counts = subprocess.check_output([raster], text=True).splitlines()
     assert tuple(tuple(map(int, s.split())) for s in counts) == check['DRAW_COUNTS']
-    for mode in ('clear', 'offscreen', 'draw', 'ui', 'resume'):
+    timing = work / 'test_cadence'
+    subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', HERE / 'test_cadence.c', '-o', timing],
+                   check=True)
+    subprocess.run([timing], check=True)
+    for mode in ('clear', 'offscreen', 'draw', 'ui', 'resume', 'fps'):
         lines = [f'ArcCheck[123] {m}' for m in check['expected'](mode)]
         lines[1] += ' Engine 2.0, chip 0x6050002)'
         check['verify'](lines, mode)
+        if mode == 'fps':
+            for request in (0, 60, 120):
+                refused(check['verify'], [s for s in lines if not s.endswith(f'request={request}')], mode)
+            refused(check['verify'], lines[:4] + lines[6:8] + lines[4:6] + lines[-1:], mode)
         if mode == 'draw':
             for token in ('draws=32', 'checked=620736', 'outside=147456', 'blend=6896', 'depth-rejected=3520', 'far=3376'):
                 refused(check['verify'], [s.replace(token, 'missing') for s in lines], mode)
@@ -108,6 +116,23 @@ def markers(work):
                     lines[:2] + lines[3:], [s.replace('650', '642L') for s in lines],
                     lines[:-1] + [lines[-1].replace('123', '789')]):
             refused(check['verify'], bad, mode)
+
+    # A 120 request is allowed to yield 60 callbacks/s. Require real data for each phase.
+    data = []
+    for req in (0, 60, 120):
+        prefix = f'ArcCheck[123] FPS request={req} '
+        data.append(prefix + f'target-count={req*6} callbacks=360 busy=1 nil-drawable=2 failed=0 submitted=357 '
+                    'completed=357 submit-in-window=357 complete-in-window=356')
+        for name, count in (('callback-us', 359), ('link-stamp-us', 359), ('link-target-span-us', 360),
+                            ('link-duration-us', 360), ('extra-link-slots', 359),
+                            ('callback-to-commit-us', 357), ('commit-to-handler-us', 357)):
+            data.append(prefix + f'{name} n={count} p50=10 p95=20 p99=30 max=40')
+    check['measurements'](data, '123')
+    refused(check['measurements'], data, '456')
+    for wrong in (data[:-1], [line.replace('busy=1', 'busy=2') for line in data],
+                  [line.replace('p95=20', 'p95=31') for line in data],
+                  [line.replace('n=357', 'n=358') for line in data]):
+        refused(check['measurements'], wrong, '123')
 
     def chunk(kind, body):
         return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body))

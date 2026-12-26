@@ -43,6 +43,7 @@ fail(const char *stage, NSError *error)
 	return NO;
 }
 
+#ifndef ARC_UI_FPS
 static BOOL
 submit(id<MTLCommandBuffer> cb, const char *stage)
 {
@@ -60,6 +61,8 @@ submit(id<MTLCommandBuffer> cb, const char *stage)
 	return YES;
 }
 
+#endif
+
 static BOOL
 clear(id<MTLCommandBuffer> cb, id<MTLTexture> texture, MTLClearColor color)
 {
@@ -74,6 +77,9 @@ clear(id<MTLCommandBuffer> cb, id<MTLTexture> texture, MTLClearColor color)
 	return YES;
 }
 
+#ifdef ARC_UI_FPS
+#include "frame_probe.h"
+#else
 static BOOL
 pixels(id<MTLCommandQueue> queue)
 {
@@ -410,6 +416,7 @@ check(id<MTLDevice> device, BOOL withCompute, id<CAMetalDrawable> drawable, unsi
 	});
 }
 @end
+#endif
 #endif
 
 int main(int argc, char **argv)

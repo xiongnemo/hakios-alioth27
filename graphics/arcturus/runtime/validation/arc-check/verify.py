@@ -16,6 +16,14 @@ DRAW_COUNTS = ((31, 620736, 147456, 7395, 0, 0),
 
 
 def expected(mode):
+    if mode == 'fps':
+        yield 'BEGIN fps warm=1 seconds=6'
+        yield 'PASS device name=Adreno 650 (Arcturus'
+        for request in (0, 60, 120):
+            yield f'BEGIN fps request={request}'
+            yield f'PASS fps request={request}'
+        yield 'END fps PASS'
+        return
     if mode == 'draw':
         yield 'BEGIN draw'
         yield 'PASS device name=Adreno 650 (Arcturus'
@@ -94,15 +102,59 @@ def verify(lines, mode):
                 break
             common += 1
         if common == len(want):
-            return
+            return pid
         matched = max(matched, common)
         if common == len(section):
             prefix = max(prefix, common)
         if section == want[-len(section):]:
             suffix = max(suffix, len(section))
     if prefix + suffix > len(want):
-        return
+        return pid
     raise ValueError(f'incomplete or out of order at {want[matched]!r}')
+
+
+def measurements(lines, pid):
+    """Validate the measured data independently of the requested rate."""
+    wanted = ('callback-us', 'link-stamp-us', 'link-target-span-us', 'link-duration-us',
+              'extra-link-slots', 'callback-to-commit-us', 'commit-to-handler-us')
+    prefix = f'ArcCheck[{pid}] FPS request='
+    records = {}
+    for line in lines:
+        if prefix not in line:
+            continue
+        req, _, body = line.partition(prefix)[2].partition(' ')
+        if req not in ('0', '60', '120'):
+            continue
+        key = body.partition(' ')[0]
+        if key.startswith('target-count='):
+            key = 'counts'
+        elif key not in wanted:
+            continue
+        values = dict(re.findall(r'([a-z0-9-]+)=(\d+)(?= |$)', body))
+        if len(values) > len(records.get((int(req), key), {})):
+            records[int(req), key] = {k: int(v) for k, v in values.items()}
+    for req in (0, 60, 120):
+        try:
+            t = records[req, 'counts']
+            n, done = t['callbacks'], t['completed']
+            if (t['target-count'] != req * 6 or t['failed'] or done < 3 or t['submitted'] != done or
+                    t['busy'] + t['nil-drawable'] + done != n or
+                    not t['complete-in-window'] <= t['submit-in-window'] <= done):
+                raise ValueError(f'inconsistent counters for request={req}')
+            for name in wanted:
+                v = records[req, name]
+                count = v['n']
+                if not v['p50'] <= v['p95'] <= v['p99'] <= v['max'] or count > n:
+                    raise ValueError(f'inconsistent {name} quantiles for request={req}')
+                if ((name == 'callback-us' and count != n-1) or
+                        (name in ('link-stamp-us', 'link-target-span-us') and not count) or
+                        (name in ('callback-to-commit-us', 'commit-to-handler-us') and count != done)):
+                    raise ValueError(f'inconsistent {name} sample count for request={req}')
+            print(f"ArcCheck request={req or 'default'} callbacks/s={n/6:.2f} "
+                  f"submitted={done} completed-in-window={t['complete-in-window']} "
+                  f"callback-us-p95={records[req, 'callback-us']['p95']}")
+        except KeyError as error:
+            raise ValueError(f'missing measurements for request={req} {error}') from error
 
 
 def screenshot(path):
@@ -236,7 +288,7 @@ def verify_shots(log, check_label=False, check_layer=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path)
-    parser.add_argument('--mode', choices=('offscreen', 'clear', 'draw', 'ui', 'resume'), default='offscreen')
+    parser.add_argument('--mode', choices=('offscreen', 'clear', 'draw', 'ui', 'resume', 'fps'), default='offscreen')
     parser.add_argument('--shots', action='store_true', help='check green then blue in the same k27 run')
     parser.add_argument('--check-label', action='store_true', help='also require a change in the central glyph mask')
     parser.add_argument('--check-layer', action='store_true', help='also require the ARC_UI_PROBE square to move')
@@ -245,7 +297,10 @@ if __name__ == '__main__':
     if shots and args.mode != 'resume':
         parser.error('screenshot checks need --mode resume')
     try:
-        verify(args.log.read_text(errors='replace').splitlines(), args.mode)
+        lines = args.log.read_text(errors='replace').splitlines()
+        pid = verify(lines, args.mode)
+        if args.mode == 'fps':
+            measurements(lines, pid)
         if shots:
             verify_shots(args.log, args.check_label, args.check_layer)
     except (OSError, ValueError, zlib.error) as error:
