@@ -70,6 +70,52 @@ fb_alioth_dma(uint64_t phys, uint64_t bytes)
 	    bytes != 0 && bytes <= 0x100000000ULL - phys;
 }
 
+/* The alioth test loader claims 128 MiB from EFI immediately below the XNU
+ * window and emits both fields before the payload. Accept only that handoff,
+ * never a physical address supplied by the payload. Retain the first 94 MiB.
+ * The last 34 MiB can hold a 10 MiB copy and four 6 MiB compositor buffers. */
+#define FB_ALIOTH_POOL_BASE    0xede00000ULL
+#define FB_ALIOTH_POOL_END     0xf0000000ULL
+#define FB_ALIOTH_COPY_SIZE    (10u << 20)
+#define FB_ALIOTH_SLOT_SIZE    (6u << 20)
+
+static inline bool
+fb_alioth_pool_ok(const char *args, uint64_t base, uint64_t length)
+{
+	static const char prefix[] = "debug=0x8 lowdma=0xe8000000 lowdma_mb=128 ";
+	if (base != FB_ALIOTH_POOL_END || length != FB_ALIOTH_COPY_SIZE || !args ||
+	    strncmp(args, prefix, sizeof(prefix) - 1) != 0) {
+		return false;
+	}
+	/* A repeated field invalidates the handoff. Require each of the potential DMA
+	 * clients to be disabled explicitly and unambiguously. */
+	unsigned seen = 0;
+	for (const char *c = args + sizeof(prefix) - 1; *c;) {
+		const char *begin = c;
+		while (*c && *c != ' ' && *c != '\t') {
+			c++;
+		}
+		size_t n = (size_t)(c - begin);
+		if (n >= 6 && !strncmp(begin, "lowdma", 6)) {
+			return false;
+		}
+		static const char * const clients[] = { "wifi", "sound", "adsp" };
+		for (unsigned i = 0; i < 3; i++) {
+			size_t k = strlen(clients[i]);
+			if (n >= k && !strncmp(begin, clients[i], k) && (n == k || begin[k] == '=')) {
+				if ((seen & (1u << i)) || n != k + 2 || begin[k + 1] != '0') {
+					return false;
+				}
+				seen |= 1u << i;
+			}
+		}
+		if (*c) {
+			c++;
+		}
+	}
+	return seen == 7 && fb_alioth_dma(FB_ALIOTH_POOL_BASE, length);
+}
+
 /* The compositor's single layer observed on this port. Other sizes, formats and layouts use the copy. */
 static inline bool
 fb_alioth_frame(uint64_t address, uint32_t width, uint32_t height, uint32_t stride, uint32_t format,

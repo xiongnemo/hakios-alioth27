@@ -102,9 +102,37 @@ test_dma(void)
 	assert(!fb_alioth_frame(last, 828, 1791, 3328, bgra, 0, bytes));
 }
 
+static void
+test_loader_pool(void)
+{
+#define PREFIX "debug=0x8 lowdma=0xe8000000 lowdma_mb=128 "
+#define CLIENTS "wifi=0 sound=0 adsp=0"
+#define ALLOWED(s) fb_alioth_pool_ok((s), 0xf0000000, 10u << 20)
+	assert(ALLOWED(PREFIX CLIENTS));
+	assert(ALLOWED(PREFIX "abc=1 sound=0  adsp=0\twifi=0 wifi_verbose=1"));
+	assert(!ALLOWED(NULL) && !ALLOWED("") && !ALLOWED(CLIENTS));
+	assert(!ALLOWED("x " PREFIX CLIENTS));
+	assert(!ALLOWED("debug=0x8 lowdma=0xe8000000 lowdma_mb=64 " CLIENTS));
+	assert(!ALLOWED("debug=0x8 lowdma=0xe0000000 lowdma_mb=128 " CLIENTS));
+	assert(!ALLOWED(PREFIX CLIENTS " lowdma_mb=128"));
+	assert(!ALLOWED(PREFIX "sound=0 adsp=0"));
+	assert(!ALLOWED(PREFIX "wifi=0 sound=1 adsp=0"));
+	assert(!ALLOWED(PREFIX "wifi=0 sound=0 adsp=1"));
+	assert(!ALLOWED(PREFIX CLIENTS " wifi=1"));
+	assert(!ALLOWED(PREFIX CLIENTS " adsp"));
+	assert(!ALLOWED(PREFIX CLIENTS " sound=0"));
+	assert(!fb_alioth_pool_ok(PREFIX CLIENTS, 0xe8000000, FB_ALIOTH_COPY_SIZE));
+	assert(!fb_alioth_pool_ok(PREFIX CLIENTS, 0xf0000000, FB_ALIOTH_COPY_SIZE + 1));
+	assert(FB_ALIOTH_POOL_BASE + FB_ALIOTH_COPY_SIZE + 4 * FB_ALIOTH_SLOT_SIZE == FB_ALIOTH_POOL_END);
+#undef ALLOWED
+#undef CLIENTS
+#undef PREFIX
+}
+
 int
 main(void)
 {
+	test_loader_pool();
 	test_route();
 	test_boot();
 	test_dma();

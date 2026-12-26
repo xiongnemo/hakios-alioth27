@@ -252,6 +252,9 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 /* Boot-arg fb_alioth_flip=0 keeps the firmware buffer (default), 1 opts into checked 60 Hz VIG0 flips
  * on alioth, 2 additionally permits direct scanout after a copied frame has latched. */
 static TUNABLE(uint32_t, gAliothFlip, "fb_alioth_flip", 0);
+/* Boot-arg fb_alioth_pool=1 permits the alioth test loader's reserved RAM for display only with
+ * Wi-Fi, sound and ADSP explicitly disabled, the original loader handoff and the measured scan. */
+static TUNABLE(uint32_t, gAliothPool, "fb_alioth_pool", 0);
 #define FLIP_BUFFERS            3
 #define FLIP_NONE               (~0u)
 #define SSPP_SRC0_ADDR          0x14
@@ -1074,6 +1077,41 @@ mapPhysical(uint64_t phys, uint64_t length, IOOptionBits cache)
 	return map != NULL ? (void *) map->getVirtualAddress() : NULL;     /* (the map is kept: never released) */
 }
 
+extern "C" {
+extern unsigned long gPhysBase;
+extern uint64_t hakios_normal_nc_lo, hakios_normal_nc_hi;
+extern boolean_t pmap_valid_page(ppnum_t pn);
+}
+
+/* The memory belongs to the loader for its entire lifetime, outside XNU's RAM.
+ * Reserve only the exact range in use. The WCOMB pmap patch selects Normal NC
+ * for this interval so ordinary pixel stores and zero-fill are valid here. */
+static uint8_t *
+aliothPool(size_t length)
+{
+	if (!fb_alioth_pool_ok(PE_boot_args(), gPhysBase, length) || hakios_normal_nc_lo || hakios_normal_nc_hi) {
+		IOLog("MiniIOMobileFramebuffer: alioth: no exclusive low DMA pool, XNU at %#lx\n", gPhysBase);
+		return NULL;
+	}
+	const uint64_t end = FB_ALIOTH_POOL_BASE + length;
+	for (uint64_t pa = FB_ALIOTH_POOL_BASE; pa < end; pa += PAGE_SIZE) {
+		if (pmap_valid_page((ppnum_t)(pa >> PAGE_SHIFT))) {
+			IOLog("MiniIOMobileFramebuffer: alioth: pool overlaps managed RAM\n");
+			return NULL;
+		}
+	}
+	hakios_normal_nc_lo = FB_ALIOTH_POOL_BASE;
+	hakios_normal_nc_hi = end;
+	uint8_t *base = (uint8_t *)mapPhysical(FB_ALIOTH_POOL_BASE, length, kIOMapWriteCombineCache);
+	if (base == NULL) {
+		hakios_normal_nc_lo = hakios_normal_nc_hi = 0;
+		return NULL;
+	}
+	IOLog("MiniIOMobileFramebuffer: alioth: loader pool %#llx to %#llx for the display\n",
+	    FB_ALIOTH_POOL_BASE, (unsigned long long)end);
+	return base;
+}
+
 /*
  * Flipping's buffers and registers (gFlip), once the panel's geometry is known. Off -- frames written into the one buffer
  * as before -- unless the board names the pipe, the control path and the reservation, and the pipe is seen fetching the
@@ -1166,10 +1204,15 @@ IOMobileFramebuffer::flipStart(void)
 	 * first flips: an underrun at the interface, and flipping is undone, the firmware's buffer shown again.)
 	 */
 	for (unsigned i = 1; i < count; i++) {
-		fFlipMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, 0x00000000fffff000ULL);
-		fFlipPhys[i] = fFlipMemory[i] != NULL ? fFlipMemory[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
-		fFlipVirt[i] = fFlipMemory[i] != NULL ? (uint8_t *) fFlipMemory[i]->getBytesNoCopy() : NULL;
+		if (fFlush.alioth && gAliothPool == 1 && i == 1) {
+			fFlipVirt[i] = aliothPool(frame);
+			fFlipPhys[i] = fFlipVirt[i] ? FB_ALIOTH_POOL_BASE : 0;
+		} else {
+			fFlipMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, 0x00000000fffff000ULL);
+			fFlipPhys[i] = fFlipMemory[i] != NULL ? fFlipMemory[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+			fFlipVirt[i] = fFlipMemory[i] != NULL ? (uint8_t *) fFlipMemory[i]->getBytesNoCopy() : NULL;
+		}
 		if (fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL ||
 		    (fFlush.alioth && !fb_alioth_dma(fFlipPhys[i], frame))) {
 			IOLog("MiniIOMobileFramebuffer: flipping: no %zu KB in one piece below 4 GB for buffer %u (%#llx)%s\n", frame >> 10, i,
