@@ -625,15 +625,25 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = is_signed ? nir_isub_sat(&c->b, a[0], a[1]) : nir_usub_sat(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "mul_hi")) {
       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
-   } else if (!strcmp(op, "popcount")) {
-      r = nir_bit_count(&c->b, a[0]);
-   } else if (!strcmp(op, "clz")) {
-      r = nir_uclz(&c->b, a[0]);
-   } else if (!strcmp(op, "ctz")) {
-      /* Metal's ctz returns the type's width when the value is zero */
-      nir_def *lsb = nir_find_lsb(&c->b, a[0]);
-      r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
-                    nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
+   } else if (!strcmp(op, "popcount") || !strcmp(op, "clz") || !strcmp(op, "ctz")) {
+      /* NIR counts in 32 bits, even on bytes and shorts. Selecting a narrow
+       * zero case against find_lsb's 32-bit result would abort in ir3.
+       * Extend the input unsigned and narrow only the final AIR value. */
+      unsigned bits = a[0]->bit_size;
+      nir_def *x = bits < 32 ? nir_u2u32(&c->b, a[0]) : a[0];
+      if (!strcmp(op, "popcount")) {
+         r = nir_bit_count(&c->b, x);
+      } else if (!strcmp(op, "ctz")) {
+         r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, x, 0),
+                       nir_imm_int(&c->b, bits), nir_find_lsb(&c->b, x));
+      } else {
+         r = nir_uclz(&c->b, x);
+         if (bits < 32)
+            r = nir_iadd_imm(&c->b, r, (int)bits - 32);
+      }
+      unsigned result_bits = air_nir_bit_size(c, in->base.type);
+      if (result_bits != 32)
+         r = nir_u2uN(&c->b, r, result_bits);
    } else if (!strcmp(op, "reverse_bits")) {
       r = nir_bitfield_reverse(&c->b, a[0]);
    } else if (!strcmp(op, "rotate")) {
