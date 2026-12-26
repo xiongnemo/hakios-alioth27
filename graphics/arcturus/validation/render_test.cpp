@@ -5139,6 +5139,26 @@ TEST(a_stencil_attachment_is_the_s8_plane_and_its_test_the_draws_state) {
     Encoded e3(r, flatProgram(), other, d);
     CHECK(!e3.ok);
     expectRefusal(e3.error, "a stencil attachment that is not the depth attachment's own Depth32Float_Stencil8 texture: the S8 plane of that one texture is what is served");
+    // A split D32/S8 pass must bind both actual buffers. The same pairing
+    // without a standalone S8 attachment was rejected above.
+    other.standaloneStencil = true;
+    d.stencil.frontReference = 259;
+    d.stencil.backReference = 3;
+    Encoded split(r, flatProgram(), other, d);
+    CHECK(split.ok);
+    CHECK_EQ(split.reg(REG_A6XX_RB_STENCILREF), 0x03ffu);
+    CHECK_EQ(split.reg(REG_A6XX_RB_STENCILREF + 2), 0x0f0fu);
+    CHECK_EQ(uint64_t(split.reg(REG_A6XX_RB_STENCIL_INFO + 3)) | uint64_t(split.reg(REG_A6XX_RB_STENCIL_INFO + 4)) << 32, plane);
+    CHECK_EQ(uint64_t(split.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO + 3)) | uint64_t(split.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO + 4)) << 32, plain->gpuAddress());
+    d.stencil.frontReference = 0;
+    d.stencil.backReference = 0xffffffffu;
+    Encoded back(r, flatProgram(), other, d);
+    CHECK(back.ok);
+    CHECK_EQ(back.reg(REG_A6XX_RB_STENCILREF), 0xff00u);
+    d32.width = 128;
+    auto larger = Texture::make(*r.gpu, d32, &why);
+    other.depth = larger.get();
+    CHECK(!Encoded(r, flatProgram(), other, d).ok);
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
@@ -7273,6 +7293,52 @@ TEST(a_multisample_pass_in_tiles_clears_its_bins_and_the_store_resolves) {
     CHECK_EQ(s.fills, 0u);
     CHECK_EQ(s.copies, 0u);              // (no 2D resolve after it)
     CHECK_EQ(pixelsNot(*out, 0xffbf8040u), 0u);
+}
+
+// A fragment stage writing draw arguments is not replayable. A split here would lose
+// everything written to the stencil in GMEM. Require a single sysmem pass, including
+// the initial clears, the non-replayable draw and an indexed indirect draw at offset 4.
+TEST(msaa_stencil_survives_a_nonreplayable_draw_in_the_middle) {
+    Rig r;
+    auto ms = msTarget(r), ds = msDepth(r), out = target(r);
+    RenderPass pass = msPass(*ms, *ds, *out);
+    Program p = flatProgram();
+    p.samples = 4;
+    Draw d = wholeDraw(6);
+    d.stencil.enabled = true;
+    d.stencil.front = d.stencil.back = StencilFace{7, 0, 0, 2, 0xff, 0xff};
+    d.stencil.frontReference = d.stencil.backReference = 0x83;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMinDraws(32);
+    CHECK(cb->draw(p, pass, d, Bindings{}, Bindings{}));
+    pass.load = pass.depthLoad = pass.stencilLoad = LoadAction::kLoad;
+    const uint32_t words[] = {6, 1, 0, 0, 0}, indices[] = {99, 0, 1, 2, 3, 4, 5};
+    auto args = bufferWith(r, words, sizeof words);
+    auto index = bufferWith(r, indices, sizeof indices);
+    Program writer = p;
+    writer.fs.k.numSsbos = writer.fs.k.numIbos = 1;
+    writer.ssboWrites = 2;
+    Bindings fsb;
+    fsb.buffers = {Binding{args.get(), 0}};
+    d.stencil.front.pass = d.stencil.back.pass = 0;
+    CHECK(cb->draw(writer, pass, d, Bindings{}, fsb));
+    Draw indirect = d;
+    indirect.indexBuffer = index.get();
+    indirect.indexType = 1;
+    indirect.indexOffset = 4;
+    indirect.indirect = args.get();
+    CHECK(cb->draw(p, pass, indirect, Bindings{}, Bindings{}));
+    CHECK(cb->draw(p, pass, d, Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(cb->counts().gmemPasses, 0u);
+    CHECK_EQ(cb->counts().passes, 1u);
+    CHECK_EQ(r.fake->stats().draws, 4u);
+    CHECK_EQ(r.fake->stats().tiledFills, 2u);
+    CHECK_EQ(r.fake->stats().copies, 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
 // The same pass keeping its depth (Store) cannot be tiled: in sysmem, the samples written as it draws, and its resolve the
