@@ -1,6 +1,7 @@
 // Exercise the plug-in's sample-count policy without Mesa or a Metal framework.
 #include "arcturus-engine/arcturus_engine.h"
 #include "arcturus-engine/msaa_policy.h"
+#include "arcturus-engine/stencil_copy.h"
 #include "test.hpp"
 
 #include <cstdint>
@@ -90,4 +91,18 @@ TEST(stencil8_allocations_and_clear_cover_one_two_and_four_samples) {
     CHECK(arcturus_engine_texture_new(gpu, 2, 253, 64, 64, 6) == nullptr);
     arcturus_engine_queue_free(queue);
     arcturus_engine_close(gpu);
+}
+
+// Check the original client's stride and span, including the 32-byte rows that
+// the Metal blit encoder stages through 64-byte rows.
+TEST(stencil8_readback_rejects_short_rows_before_alignment) {
+    CHECK(hm_stencil_rows_fit(32, 32, 32, 0, 1024));
+    CHECK(hm_stencil_rows_fit(32, 32, 64, 7, 7 + 31 * 64 + 32));
+    CHECK(!hm_stencil_rows_fit(32, 32, 31, 0, 1024));
+    CHECK(!hm_stencil_rows_fit(32, 32, 32, 0, 1023));
+    CHECK(!hm_stencil_rows_fit(32, 32, 32, 1, 1024));
+    CHECK(!hm_stencil_rows_fit(32, 32, 0, 0, 1024));
+    CHECK(!hm_stencil_rows_fit(32, 32, UINT64_MAX, 0, UINT64_MAX));
+    CHECK(!hm_stencil_rows_fit(32, 32, 64, UINT64_MAX - 1, UINT64_MAX));
+    CHECK(!hm_stencil_rows_fit(32, UINT64_MAX, 64, 0, UINT64_MAX));
 }

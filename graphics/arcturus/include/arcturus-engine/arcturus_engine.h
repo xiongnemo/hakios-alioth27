@@ -466,8 +466,9 @@ struct arcturus_engine_render_pass {
 		unsigned slice;                   /* the 2D array's layer, cube's face or 3D texture's plane drawn into */
 	} more[7];
 	unsigned color0_level;                    /* color0's mip level drawn into (MTLRenderPassAttachmentDescriptor.level) */
-	/* the stencil attachment: the depth texture itself when it is Depth32Float_Stencil8 (260), or NULL; its MTLLoadAction,
-	 * MTLStoreAction and clear value (read for a Clear) */
+	/* The stencil attachment is NULL, the shared Depth32Float_Stencil8 texture (260), or Stencil8 (253)
+	 * alone or paired with a matching separate Depth32Float. A single-sample Stencil8 plane can be read
+	 * by shaders or copied to R8Uint rows over a buffer. Multisample Stencil8 is render-only. */
 	arcturus_engine_texture *stencil;
 	unsigned stencil_load_action, stencil_store_action;
 	unsigned clear_stencil;
@@ -478,7 +479,7 @@ struct arcturus_engine_render_pass {
 	struct arcturus_engine_stencil_face {
 		unsigned compare, stencil_fail, depth_fail, pass, read_mask, write_mask;
 	} stencil_front, stencil_back;
-	unsigned stencil_front_reference, stencil_back_reference;
+	unsigned stencil_front_reference, stencil_back_reference;  /* clamped to 255 before applying the masks */
 	/* the pass's visibilityResultBuffer and -setVisibilityResultMode:offset:, each draw reads them: VISIBILITY_MODE an
 	 * MTLVisibilityResultMode (Disabled 0, Boolean 1, Counting 2); a kept mode adds the samples the draw lets through to
 	 * the 64-bit word at VISIBILITY_OFFSET, zeroed first when VISIBILITY_RESET (the encoder's first draw into it) */
