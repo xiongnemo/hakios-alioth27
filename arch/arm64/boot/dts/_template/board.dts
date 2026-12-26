@@ -243,7 +243,8 @@
 		// uche-cmdq-config = <0x66906>; // written to UCHE_CMDQ_CONFIG if given
 		// speed-fuse = <0x1e1>;        // qcom,gpu-speed-bin: its place in the fuses
 		// gaming-fuse = <0x1ed>;       // qcom,gpu-gaming-bin
-		// highest-bank-bit = <14>;     // qcom,highest-bank-bit; 14 with LPDDR4X whatever the tree says (a6xx_init)
+		// highest-bank-bit = <14>;     // qcom,highest-bank-bit; 14 with LPDDR4X whatever the tree says (a6xx_init),
+		//                              // 16 on SM8250 (LPDDR5). The UBWC registers are computed from it (13 to 19)
 		// gcc-debug-gpucc = <0x13c>;   // the GPU clock controller in GCC's debug multiplexer (Linux's debugcc)
 		// zap-must-authenticate;       // stop when TrustZone does not confirm the zap shader. Without it the driver
 		//                              // goes on with the one presumed to remain from the firmware

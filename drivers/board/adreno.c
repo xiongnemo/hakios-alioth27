@@ -2912,13 +2912,21 @@ step_core_start(void)
 	put(&gpu, "cp_ahb_cntl", CP_AHB_CNTL, 1);
 	/*
 	 * How textures in the GPU's own tiled and compressed layouts are laid out in memory (Linux's
-	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
-	 * rest as below); Mesa is told the same (hakios_gpu_parameter()).
+	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config: the rest as below, the bank field from the board's
+	 * highest-bank-bit -- 13 subtracted, its low two bits in each register and its third in RB's, TPL1's and
+	 * SP's); Mesa is told the same (hakios_gpu_parameter()). 14, the A660 family's phones' with LPDDR4X, gives
+	 * the values written here before; the Redmi K40's SM8250 has 16 (its device tree, and Linux's for the
+	 * A650), bank field 3. Computed as the r8q port does (LeSteakDePoulet/hakios-xnu-kernel, branch
+	 * r8q-stm-fts: the fields from highest_bank_bit), and the values the 16.5 port writes on the K40
+	 * (https://github.com/xiongnemo/hakios-alioth, hakios.adreno.c: bank 3). A value outside 13 to 19: 14.
 	 */
-	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
-	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
-	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
-	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
+	unsigned bank_bit = gpu_profile != NULL && gpu_profile->highest_bank_bit >= 13 && gpu_profile->highest_bank_bit <= 19 ?
+	    gpu_profile->highest_bank_bit : 14;
+	unsigned bank_hi = (bank_bit - 13) >> 2, bank_lo = (bank_bit - 13) & 3;
+	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | bank_hi << 10 | 1u << 4 | bank_lo << 1);
+	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), bank_hi << 4 | bank_lo << 1);
+	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), bank_hi << 10 | 2u << 4 | bank_lo << 1);
+	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), bank_lo << 21);
 	put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
 	put(&gpu, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
 	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | (gpu_profile ? gpu_profile->hang_cycles : 0x1fffff));
