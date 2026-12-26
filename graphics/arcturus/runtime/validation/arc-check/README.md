@@ -219,3 +219,67 @@ device creation and command buffers from each app itself, also use
 `--require-app-gpu`. System composition can run entirely in backboardd.
 A missing app log leaves that app's GPU work unconfirmed. Run
 `python3 -I -B "$check/test_tour.py"` for the parser tests.
+
+## Measure display link and Metal cadence
+
+Build a separate variant of the same bundle with `ARC_UI_FPS=1`. It sets
+`CADisableMinimumFrameDurationOnPhone` in its own Info.plist only. Use a
+new output directory. The normal UIKit build and `ARC_UI_PROBE=1` are
+separate controls. The two probe switches are mutually exclusive.
+
+```sh
+OBJ="$fps_obj" ARC_UI_FPS=1 bash "$check/build.sh"
+bundle=$fps_obj/arc-check/ArcCheck.app
+python3 -I -B "$check/system_image.py" "$base" "$bundle" --predict
+```
+
+Use that bundle in a fresh RAM test image as described above. Use the
+`rc.fps` job alone, with the same display and GPU settings as the working
+UIKit test. Keep `metal_procs=ArcCheck keep_words=ArcCheck` in the argument
+list. Leave the app in the foreground until `END fps PASS`. Then run
+
+```sh
+python3 -I -B "$check/verify.py" "$log" --mode fps
+```
+
+Each phase creates its own CADisplayLink. Request 0 leaves its preferred
+range alone. Requests 60 and 120 set the minimum, maximum and preferred
+values equal. All three phases warm up for one second and count callbacks
+for exactly six seconds each. The request targets are unspecified (0),
+360 and 720 callbacks. The main thread records monotonic arrival times
+and returns without waiting for a drawable. A serial worker changes the
+clear colour and requests presentation of a CAMetalLayer drawable for
+each accepted tick, with up to two commands outstanding. The next phase
+waits for all the previous completion handlers.
+
+| Record | Meaning |
+| --- | --- |
+| `FPS screen` | UIScreen's reported ceiling, drawable dimensions, power state, the app's Info.plist setting and the integer policy in its environment (−1 if absent). |
+| `callbacks`, `callback-us` | Actual arrivals in the window and their wall-clock intervals from CACurrentMediaTime. |
+| `link-stamp-us`, `link-target-span-us`, `link-duration-us` | Deltas of CADisplayLink.timestamp, targetTimestamp minus timestamp, and the duration property. |
+| `link-gaps`, `extra-link-slots` | Count of gaps and estimated extra intervals on the link timeline. Divide successive timestamps' difference by the previous target span, round to the nearest integer and subtract one, clamping at zero. A change of policy can contribute here. |
+| `busy`, `nil-drawable` | Ticks skipped at the in-flight limit and unsuccessful drawable requests. |
+| `submitted`, `completed` | Commands from the measured callbacks, including the tail after the window drains. An error or drain timeout fails the phase. |
+| `submit-in-window`, `complete-in-window` | Subset of those commands submitted or completed before the six-second deadline. |
+| `callback-to-commit-us`, `commit-to-handler-us` | Lag before commit and delay until a successful completion handler. The latter includes scheduling and queueing. |
+
+Intervals report nearest-rank P50, P95, P99 and maximum. A pass verifies
+measurement coverage and consistency. A 120 request can yield 60 callbacks
+per second and still produce a valid measurement. These counters do not
+measure panel scans, physical dropped frames or GPU execution time alone.
+
+For a controlled comparison, hold the panel configuration and `fb_hz`
+fixed. Start without a policy override. Try each rule in a separate run.
+The kernel recognises one `exec_env` rule, which replaces any existing
+rule. Confirm delivery with the corresponding `exec:` records.
+
+| Question | Optional argument |
+| --- | --- |
+| Does the app process respond to the policy? | `exec_env=ArcCheck:CA_FRAME_RATE_POLICY=2` |
+| Does the window server respond? | `exec_env=backboardd:CA_FRAME_RATE_POLICY=2` |
+| What happens when the app, window server and shell share it? | `exec_env=backboardd,SpringBoard,ArcCheck:CA_FRAME_RATE_POLICY=2` |
+
+Test an advertised `fb_hz` change in a separate comparison. It changes
+the timing published by MiniIOMobileFramebuffer and the fallback timer.
+When the panel scan is available, the driver's notification schedule uses
+the observed panel period. Confirm physical refresh independently.
