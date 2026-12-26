@@ -1434,7 +1434,7 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 	NSString *_name;
 	MTLBindingType _type;
 	MTLArgumentAccess _access;
-	NSUInteger _index;
+	NSUInteger _index, _arrayLength;
 	BOOL _used;
 }
 @end
@@ -1553,7 +1553,6 @@ hm_refl_descriptor(MTLDataType type)
 	MTLTextureType _textureType;
 	MTLDataType _textureDataType;
 	BOOL _depth;
-	NSUInteger _arrayLength;
 }
 @end
 
@@ -1575,6 +1574,88 @@ hm_refl_descriptor(MTLDataType type)
 - (NSUInteger)threadgroupMemoryDataSize { return _dataSize; }
 @end
 
+/* SceneKit and SpriteKit enumerate the older argument arrays by name. An MTLBinding is not
+ * an MTLArgument: in particular, the latter asks for isActive rather than isUsed. Keep a
+ * reference to the exact binding (and its type graph), including unused declarations. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface HakiosReflArgument : MTLArgument {
+@public
+	HakiosReflBinding *_hmBinding;
+	MTLArgumentType _hmType;
+}
+@end
+
+@implementation HakiosReflArgument
+- (void)dealloc { [_hmBinding release]; [super dealloc]; }
+- (NSString *)name { return [_hmBinding name]; }
+- (MTLArgumentType)type { return _hmType; }
+- (MTLArgumentAccess)access { return [_hmBinding access]; }
+- (NSUInteger)index { return [_hmBinding index]; }
+- (BOOL)isActive { return [_hmBinding isUsed]; }
+- (NSUInteger)arrayLength { return _hmBinding->_arrayLength; }
+
+- (HakiosReflBufferBinding *)hmBuffer
+{
+	return _hmType == MTLArgumentTypeBuffer ? (HakiosReflBufferBinding *)_hmBinding : nil;
+}
+- (HakiosReflThreadgroupBinding *)hmThreadgroup
+{
+	return _hmType == MTLArgumentTypeThreadgroupMemory ? (HakiosReflThreadgroupBinding *)_hmBinding : nil;
+}
+- (HakiosReflTextureBinding *)hmTexture
+{
+	return _hmType == MTLArgumentTypeTexture ? (HakiosReflTextureBinding *)_hmBinding : nil;
+}
+- (NSUInteger)bufferAlignment { return [[self hmBuffer] bufferAlignment]; }
+- (NSUInteger)bufferDataSize { return [[self hmBuffer] bufferDataSize]; }
+- (MTLDataType)bufferDataType { return [[self hmBuffer] bufferDataType]; }
+- (MTLStructType *)bufferStructType { return [[self hmBuffer] bufferStructType]; }
+- (MTLPointerType *)bufferPointerType { return [[self hmBuffer] bufferPointerType]; }
+- (NSUInteger)threadgroupMemoryAlignment { return [[self hmThreadgroup] threadgroupMemoryAlignment]; }
+- (NSUInteger)threadgroupMemoryDataSize { return [[self hmThreadgroup] threadgroupMemoryDataSize]; }
+- (MTLTextureType)textureType { return [[self hmTexture] textureType]; }
+- (MTLDataType)textureDataType { return [[self hmTexture] textureDataType]; }
+- (BOOL)isDepthTexture { return [[self hmTexture] isDepthTexture]; }
+@end
+
+static NSArray *
+hm_refl_arguments(NSArray *bindings, const char *stage)
+{
+	/* Cache on the immutable array. The wrappers retain its elements, never the array. */
+	static char key;
+	NSArray *kept;
+	NSMutableArray *args;
+	NSUInteger active = 0;
+
+	if (![bindings count]) return @[];
+	if ((kept = objc_getAssociatedObject(bindings, &key)) != nil) return kept;
+	args = [NSMutableArray arrayWithCapacity:[bindings count]];
+	for (HakiosReflBinding *b in bindings) {
+		MTLArgumentType type;
+		switch ([b type]) {
+		case MTLBindingTypeBuffer: type = MTLArgumentTypeBuffer; break;
+		case MTLBindingTypeTexture: type = MTLArgumentTypeTexture; break;
+		case MTLBindingTypeSampler: type = MTLArgumentTypeSampler; break;
+		case MTLBindingTypeThreadgroupMemory: type = MTLArgumentTypeThreadgroupMemory; break;
+		default: continue; /* no legacy representation */
+		}
+		HakiosReflArgument *a = [[HakiosReflArgument alloc] init];
+		a->_hmBinding = [b retain];
+		a->_hmType = type;
+		active += [a isActive] != NO;
+		[args addObject:a];
+		[a release];
+	}
+	if (hm_fps_on()) {
+		hm_print("reflection: %s %lu arguments, %lu active\n", stage, (unsigned long)[args count], (unsigned long)active);
+	}
+	kept = [NSArray arrayWithArray:args];
+	objc_setAssociatedObject(bindings, &key, kept, OBJC_ASSOCIATION_RETAIN);
+	return kept;
+}
+#pragma clang diagnostic pop
+
 @interface HakiosReflRender : MTLRenderPipelineReflection {
 @public
 	NSArray *_vertex, *_fragment;
@@ -1588,8 +1669,8 @@ hm_refl_descriptor(MTLDataType type)
 - (NSArray *)tileBindings { return @[]; }
 - (NSArray *)objectBindings { return @[]; }
 - (NSArray *)meshBindings { return @[]; }
-- (NSArray *)vertexArguments { return @[]; }
-- (NSArray *)fragmentArguments { return @[]; }
+- (NSArray *)vertexArguments { return hm_refl_arguments(_vertex, "vertexArguments"); }
+- (NSArray *)fragmentArguments { return hm_refl_arguments(_fragment, "fragmentArguments"); }
 - (NSArray *)tileArguments { return @[]; }
 @end
 
@@ -1602,7 +1683,7 @@ hm_refl_descriptor(MTLDataType type)
 @implementation HakiosReflCompute
 - (void)dealloc { [_bindings release]; [super dealloc]; }
 - (NSArray *)bindings { return _bindings; }
-- (NSArray *)arguments { return @[]; }
+- (NSArray *)arguments { return hm_refl_arguments(_bindings, "arguments"); }
 @end
 
 /* a number's MTLDataType from its MSL name ("float4x4", "packed_half3", "uchar"); None for anything else */
@@ -1782,7 +1863,7 @@ hm_refl_members(NSArray *lines, NSUInteger *at, NSUInteger depth)
 
 /* a function's bindings, as its reflection lists them; nil (said) when its metadata cannot be read */
 static NSArray *
-hm_refl_bindings(NSData *air, NSString *function)
+hm_refl_bindings(NSData *air, NSString *function, BOOL typeInfo)
 {
 	NSMutableArray *lines = [NSMutableArray array], *bindings = [NSMutableArray array];
 	NSUInteger at = 0;
@@ -1795,7 +1876,10 @@ hm_refl_bindings(NSData *air, NSString *function)
 		return nil;
 	}
 	text = malloc((size_t)n + 1);
-	arcturus_engine_function_reflection([air bytes], [air length], text, (size_t)n + 1);
+	if (text == NULL || arcturus_engine_function_reflection([air bytes], [air length], text, (size_t)n + 1) != n) {
+		free(text);
+		return nil;
+	}
 	for (NSString *l in [[NSString stringWithUTF8String:text] componentsSeparatedByString:@"\n"]) {
 		if ([l length] != 0) [lines addObject:[l componentsSeparatedByString:@"\t"]];
 	}
@@ -1807,24 +1891,28 @@ hm_refl_bindings(NSData *air, NSString *function)
 		if ((tag == 'A' || tag == 'B') && [f count] >= 10) {
 			NSArray *members = hm_refl_members(lines, &at, 0);
 			HakiosReflBufferBinding *b = [[HakiosReflBufferBinding alloc] init];
-			HakiosReflPointer *p = [[HakiosReflPointer alloc] init];
 
 			b->_name = [f[8] copy];
 			b->_type = MTLBindingTypeBuffer;
 			b->_index = hm_refl_uint(f, 1);
+			b->_arrayLength = MAX(hm_refl_uint(f, 2), (NSUInteger)1);
 			b->_access = (MTLArgumentAccess)hm_refl_uint(f, 3);
 			b->_used = hm_refl_uint(f, 4) != 0;
 			b->_dataSize = hm_refl_uint(f, 5);
 			b->_alignment = hm_refl_uint(f, 6);
-			b->_struct = [members count] ? [hm_refl_struct(members) retain] : nil;
-			b->_dataType = b->_struct != nil ? MTLDataTypeStruct : hm_refl_number([f[9] UTF8String]);
-			p->_elementType = b->_dataType;
-			p->_access = b->_access;
-			p->_alignment = b->_alignment;
-			p->_dataSize = b->_dataSize;
-			p->_argumentBuffer = tag == 'A';
-			p->_struct = [b->_struct retain];
-			b->_pointer = p;
+			b->_dataType = [members count] ? MTLDataTypeStruct : hm_refl_number([f[9] UTF8String]);
+			if (typeInfo) {
+				HakiosReflPointer *p = [[HakiosReflPointer alloc] init];
+
+				b->_struct = [members count] ? [hm_refl_struct(members) retain] : nil;
+				p->_elementType = b->_dataType;
+				p->_access = b->_access;
+				p->_alignment = b->_alignment;
+				p->_dataSize = b->_dataSize;
+				p->_argumentBuffer = tag == 'A';
+				p->_struct = [b->_struct retain];
+				b->_pointer = p;
+			}
 			if (tag == 'A') [b hakiosLayOut:members];
 			[bindings addObject:b];
 			[b release];
@@ -1849,6 +1937,7 @@ hm_refl_bindings(NSData *air, NSString *function)
 			b->_name = [f[4] copy];
 			b->_type = MTLBindingTypeSampler;
 			b->_index = hm_refl_uint(f, 1);
+			b->_arrayLength = MAX(hm_refl_uint(f, 2), (NSUInteger)1);
 			b->_used = hm_refl_uint(f, 3) != 0;
 			[bindings addObject:b];
 			[b release];
@@ -1858,6 +1947,7 @@ hm_refl_bindings(NSData *air, NSString *function)
 			g->_name = [f[4] copy];
 			g->_type = MTLBindingTypeThreadgroupMemory;
 			g->_index = hm_refl_uint(f, 1);
+			g->_arrayLength = 1;
 			g->_dataSize = hm_refl_uint(f, 2);
 			g->_alignment = hm_refl_uint(f, 3);
 			g->_used = YES;
@@ -1865,29 +1955,34 @@ hm_refl_bindings(NSData *air, NSString *function)
 			[g release];
 		}
 	}
-	return bindings;
+	return [NSArray arrayWithArray:bindings];
 }
 
-/* a function's bindings, read once and kept on the function */
+/* A function may be reused with and without BufferTypeInfo. Never let the first request
+ * determine the presence of type details in subsequent reflection objects. */
 static NSArray *
-hm_refl_function(id function)
+hm_refl_function(id function, MTLPipelineOption options)
 {
-	static char key;
+	static char keys[2];
+	const BOOL typeInfo = (options & MTLPipelineOptionBufferTypeInfo) != 0;
+	const void *key = &keys[typeInfo];
 	SEL bitcode = sel_getUid("bitcodeData");
 	NSArray *kept;
 
+	if (!(options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) return nil;
 	if (function == nil) return @[];
-	if ((kept = objc_getAssociatedObject(function, &key)) != nil) return kept;
+	if ((kept = objc_getAssociatedObject(function, key)) != nil) return kept;
 	if (![function respondsToSelector:bitcode]) return nil;
-	kept = hm_refl_bindings(((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode), [function name]);
-	if (kept != nil) objc_setAssociatedObject(function, &key, kept, OBJC_ASSOCIATION_RETAIN);
+	kept = hm_refl_bindings(((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode), [function name], typeInfo);
+	if (kept != nil) objc_setAssociatedObject(function, key, kept, OBJC_ASSOCIATION_RETAIN);
 	return kept;
 }
 
 static MTLRenderPipelineReflection *
-hm_refl_render(MTLRenderPipelineDescriptor *descriptor)
+hm_refl_render(MTLRenderPipelineDescriptor *descriptor, MTLPipelineOption options)
 {
-	NSArray *vertex = hm_refl_function([descriptor vertexFunction]), *fragment = hm_refl_function([descriptor fragmentFunction]);
+	NSArray *vertex = hm_refl_function([descriptor vertexFunction], options);
+	NSArray *fragment = hm_refl_function([descriptor fragmentFunction], options);
 	HakiosReflRender *r;
 
 	if (vertex == nil || fragment == nil) return nil;
@@ -1898,9 +1993,9 @@ hm_refl_render(MTLRenderPipelineDescriptor *descriptor)
 }
 
 static MTLComputePipelineReflection *
-hm_refl_compute(id function)
+hm_refl_compute(id function, MTLPipelineOption options)
 {
-	NSArray *bindings = hm_refl_function(function);
+	NSArray *bindings = hm_refl_function(function, options);
 	HakiosReflCompute *r;
 
 	if (bindings == nil) return nil;
@@ -4475,9 +4570,8 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 {
 	id state = [self newComputePipelineStateWithFunction:function error:error];
 
-	(void)options;
 	if (reflection != NULL) {
-		*reflection = state != nil ? hm_refl_compute(function) : nil;   /* read off the function's metadata */
+		*reflection = state != nil ? hm_refl_compute(function, options) : nil;   /* read off the function's metadata */
 	}
 	return state;
 }
@@ -4554,9 +4648,8 @@ hm_compile_request(bool async, dispatch_block_t request)
 {
 	id state = [self hakiosPipelineForFunction:[descriptor computeFunction] descriptor:descriptor error:error];
 
-	(void)options;
 	if (reflection != NULL) {
-		*reflection = state != nil ? hm_refl_compute([descriptor computeFunction]) : nil;
+		*reflection = state != nil ? hm_refl_compute([descriptor computeFunction], options) : nil;
 	}
 	return state;
 }
@@ -5012,9 +5105,8 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 {
 	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 
-	(void)options;
 	if (reflection != NULL) {
-		*reflection = state != nil ? hm_refl_render(descriptor) : nil;
+		*reflection = state != nil ? hm_refl_render(descriptor, options) : nil;
 	}
 	return state;
 }
