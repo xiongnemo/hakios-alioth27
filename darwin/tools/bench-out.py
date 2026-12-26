@@ -2,13 +2,14 @@
 """Files a run handed the bench through /dev/hakios-out (init/to_bench.c), made into files again.
 
     bench-out.py RAW DIR [--stages]
-    bench-out.py RAW NEW_DIR --seed-generation 8HEX --chip 0x06050002 [--max-mib 16]
+    bench-out.py RAW NEW_DIR --seed-generation 8HEX --chip 0x06050002 [--max-mib 16] [--merge-capture MORE ...]
 
 RAW is what "bench out" fetched: "RWOUT001", then records of "RWF1", the name's length (32 bits), the file's
 (64 bits), the name, the bytes. A record cut short at the end (the device was full) is dropped. With --stages only
 the shader stages (*.stage) of the most frequent build are kept, and other builds' stages in DIR go.
 For a chip-tagged Arcturus build, use --seed-generation with the generation from the device log and a fresh
-directory. Only cache files of that generation are selected. A mismatched chip, a partial capture or conflicting
+directory. Repeat --merge-capture for later runs on the same build. Only cache files of that generation
+are selected, with identical names and data counted once against the combined size limit. A mismatched chip, a partial capture or conflicting
 duplicate names fail the whole import. Set ARCTURUS_CACHE_SEED=NEW_DIR for root26-darwin.sh on the next boot.
 """
 import argparse
@@ -46,16 +47,34 @@ MAGIC = {"stage": 0x53434D48, "kernel": 0x4B434D48}
 CACHE_NAME = re.compile(r"([0-9a-f]{8})-(?:[0-9a-f]{32}\.(stage|kernel)|fold-[0-9a-f]{16}\.stage)")
 
 
-def seed(data, out, generation, chip, limit):
+def read_capture(raw):
+    data = Path(raw).read_bytes()
+    if data[:8] != b"RWOUT001":
+        sys.exit(f"bench-out.py: {raw}: expected RWOUT001, got {data[:8]!r}. "
+                 "Fetch bench out (oem sound) after a run with out_mb=N and no rec_sound.")
+    return data
+
+
+def seed_entries(captures, generation):
+    for raw in captures:
+        if os.path.getsize(raw) > 256 << 20:
+            sys.exit(f"bench-out.py: {raw}: raw capture exceeds the 256 MiB device limit")
+        matched = False
+        for name, body in records(read_capture(raw), strict=True):
+            match = CACHE_NAME.fullmatch(name)
+            if match and match[1] == generation:
+                matched = True
+                yield name, body, match[2] or "fold"
+        if not matched:
+            sys.exit(f"bench-out.py: {raw}: no cache records for generation {generation}")
+
+
+def seed(captures, out, generation, chip, limit):
     if os.path.lexists(out):
         sys.exit("bench-out.py: use a new seed directory for each capture")
     selected, total = {}, 0
     counts = {"stage": 0, "kernel": 0, "fold": 0}
-    for name, body in records(data, strict=True):
-        match = CACHE_NAME.fullmatch(name)
-        if not match or match[1] != generation:
-            continue
-        kind = match[2] or "fold"
+    for name, body, kind in seed_entries(captures, generation):
         if kind == "fold":
             if not 1 <= len(body) <= 256 or any(v > 1 for v in body):
                 sys.exit(f"bench-out.py: invalid fold mask in {name}")
@@ -95,6 +114,8 @@ def main():
     mode.add_argument("--seed-generation", metavar="8HEX")
     parser.add_argument("--chip", type=lambda s: int(s, 0))
     parser.add_argument("--max-mib", type=int)
+    parser.add_argument("--merge-capture", action="append", default=[], metavar="MORE",
+                        help="add another local capture to the same seed (repeatable)")
     args = parser.parse_args()
     raw, out = args.raw, args.out
     if args.seed_generation is not None:
@@ -104,17 +125,11 @@ def main():
             parser.error("--seed-generation requires a nonzero 32-bit --chip")
         if args.max_mib is not None and not 1 <= args.max_mib <= 256:
             parser.error("--max-mib must be between 1 and 256")
-        if os.path.getsize(raw) > 256 << 20:
-            parser.error("raw capture exceeds the 256 MiB device limit")
-    elif args.chip is not None or args.max_mib is not None:
-        parser.error("--chip and --max-mib require --seed-generation")
-    data = Path(raw).read_bytes()
-    if data[:8] != b"RWOUT001":
-        sys.exit(f"bench-out.py: {raw}: expected RWOUT001, got {data[:8]!r}. "
-                 "Fetch bench out (oem sound) after a run with out_mb=N and no rec_sound.")
-    if args.seed_generation is not None:
-        seed(data, out, args.seed_generation.lower(), args.chip, (args.max_mib or 16) << 20)
+        seed([raw, *args.merge_capture], out, args.seed_generation.lower(), args.chip, (args.max_mib or 16) << 20)
         return
+    if args.chip is not None or args.max_mib is not None or args.merge_capture:
+        parser.error("--chip, --max-mib and --merge-capture require --seed-generation")
+    data = read_capture(raw)
     files = {os.path.basename(name): body for name, body in records(data, strict=False)}
     if args.stages:
         files = {n: b for n, b in files.items() if n.endswith(".stage")}

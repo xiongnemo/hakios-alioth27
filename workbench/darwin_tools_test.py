@@ -106,6 +106,35 @@ class ShaderSeed(unittest.TestCase):
         self.assertNotEqual(self.unpack(valid, *self.options).returncode, 0)
         self.assertEqual((self.out / self.kernel).read_bytes(), self.kernel_data)
 
+    def test_merge_preserves_distinct_entries_and_counts_repeated_bytes_once(self):
+        stage = self.stage_data + bytes(600000)
+        first = self.record(self.stage, stage)
+        more = self.raw.with_name('more.bin')
+        more.write_bytes(b'RWOUT001' + first + self.record(self.fold, b'\x00\x01'))
+        final = self.raw.with_name('final.bin')
+        final.write_bytes(b'RWOUT001' + self.record(self.kernel, self.kernel_data))
+        result = self.unpack(first, *self.options, '--merge-capture', str(more), '--merge-capture', str(final),
+                             '--max-mib', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('stage=1 kernel=1 fold=1', result.stdout)
+        self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()},
+                         {self.stage: stage, self.fold: b'\x00\x01', self.kernel: self.kernel_data})
+
+    def test_merge_failure_never_publishes_the_first_capture(self):
+        first = self.record(self.stage, self.stage_data + bytes(600000))
+        more = self.raw.with_name('more.bin')
+        for records in (b'OTHER001', b'RWOUT001' + first[:-1],
+                        b'RWOUT001' + self.record(self.stage, self.stage_data),
+                        b'RWOUT001' + self.record(self.kernel, self.kernel_data + bytes(600000)),
+                        b'RWOUT001' + self.record(self.kernel, struct.pack('<II', 0x4b434d48, 0x06030500) + b'cs'),
+                        b'RWOUT001' + self.record('00000003-' + 'c' * 32 + '.stage', self.stage_data)):
+            more.write_bytes(records)
+            result = self.unpack(first, *self.options, '--merge-capture', str(more), '--max-mib', '1')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.out.exists())
+        self.assertNotEqual(self.unpack(first, '--merge-capture', str(more)).returncode, 0)
+        self.assertFalse(self.out.exists())
+
     def test_wrong_loader_slot(self):
         self.raw.write_bytes(b'OTHER001')
         run = subprocess.run([sys.executable, str(ROOT / 'darwin/tools/bench-out.py'), str(self.raw),

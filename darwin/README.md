@@ -135,6 +135,20 @@ The seed contains the matching generation's chip-tagged stages and kernels and t
 The default limit is 16 MiB. A truncated record, invalid header or conflicting duplicate stops the import.
 Keep the capture, seed and seeded image local.
 
+To extend a lock-screen capture with programs first used during interaction, collect a second
+capture after unlocking, opening applications and scrolling. Use the same chip and generation.
+The second run can use the first seed. Its writable cache can contain only the extra variants.
+Repeat the option for additional captures. Each capture must have matching records. Identical
+entries count once toward the combined limit. Choose a new output directory for each merge.
+
+```sh
+python3 darwin/tools/bench-out.py "$RAW" "$COMBINED" --seed-generation "$GEN" --chip 0x06050002 \
+    --merge-capture "$INTERACTION"
+```
+
+Use the combined directory as the next image's `ARCTURUS_CACHE_SEED`. This reuses the local
+captures across RAM boots without writing to a persistent phone volume.
+
 For the warm run omit `out_mb`. Check for the same generation and `cache warmup: preloaded N stages (M folds)`.
 That count includes files found during the scan. To measure reuse, compare the first `compile phases:` result
 for the same process and stage name in each run. Look for `status=compiled` becoming `status=hit`, and compare
