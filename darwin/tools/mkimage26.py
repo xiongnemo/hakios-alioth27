@@ -110,9 +110,23 @@ LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # com.apple.MetalPerformanceShaders.MPSImage", Darwin 27 under QEMU). 56 MB before compression, with RenderBox's.
 # RenderBox (SwiftUI's renderer, in SpringBoard and iconservicesagent among others) draws with Metal as well and
 # aborts without its own shaders (Darwin 27 under QEMU, once MPS had its libraries).
+# CoreImage loads three pairs of libraries when iconservicesagent downsamples icons. On Darwin 27 the
+# Cryptex's CoreImage.metallib alone leaves all six missing and the agent faults in CoreImage. The orb also
+# looks for SiriUICore's archive. AegirPoster builds its render pipelines in NanoUniverse, called by ClockKitUI.
+# Without their shader libraries it gives Metal a descriptor with no vertex function and aborts on a nil pipeline.
+# The icon, orb and wallpaper libraries add about 13 MB before compression to a pruned Metal image.
 MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
-METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
-    tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
+COREIMAGE = 'System/Library/Frameworks/CoreImage.framework/'
+METAL_FILES = (
+    tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) +
+    tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive')) +
+    tuple(COREIMAGE + f'ci_{name}{suffix}.metallib'
+          for name in ('stdlib', 'filters', 'raw') for suffix in ('', '_stitchable')) +
+    ('System/Library/PrivateFrameworks/SiriUICore.framework/archive.metallib',
+     'System/Library/PrivateFrameworks/NanoUniverse.framework/default.metallib',
+     'System/Library/PrivateFrameworks/NanoUniverse.framework/NUNICalliopeShadersCompanion.metallib',
+     'System/Library/PrivateFrameworks/ClockKitUI.framework/default.metallib')
+)
 # --metal: the Metal libraries that stay out all the same, 0.26 GB of machine learning's and the GPU tools' that
 # nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
 # replayer)
