@@ -395,6 +395,10 @@ void arcturus_engine_buffer_counts(unsigned *made, unsigned *reused, unsigned lo
 const char *arcturus_engine_program_name(arcturus_engine_program *program);   /* "vs+fs" */
 /* STAGE 0 = vertex, 1 = fragment: the resources that stage binds, as arcturus_engine_kernel_resource reports a kernel's */
 unsigned arcturus_engine_program_resource_count(arcturus_engine_program *program, unsigned stage);
+/* Check direct device vector arguments before recording a draw, including when recording is deferred.
+ * Missing buffers and unsupported declarations are left to the normal draw validation. */
+int arcturus_engine_program_check_offsets(arcturus_engine_program *program, unsigned stage, arcturus_engine_buffer *const *buffers,
+    const uint64_t *offsets, unsigned count);
 int arcturus_engine_program_resource(arcturus_engine_program *program, unsigned stage, unsigned i,
     unsigned *kind, unsigned *index, unsigned *size_bytes);
 
@@ -681,7 +685,11 @@ int arcturus_engine_queue_fence_passed(arcturus_engine_queue *queue, uint32_t fe
 enum arcturus_engine_status arcturus_engine_cb_status(arcturus_engine_cb *cb);
 /* why it ended in ARCTURUS_ENGINE_ERROR, or "" */
 const char *arcturus_engine_cb_error(arcturus_engine_cb *cb);
-/* how long the GPU had it, in nanoseconds (commit to fence), once completed */
+/* Host uptime in nanoseconds at submit, return from successful submit, and observation of the fence.
+ * All zero until successful completion. These do not expose GPU counter values. */
+struct arcturus_engine_host_times { uint64_t submit, accepted, fence; };
+struct arcturus_engine_host_times arcturus_engine_cb_host_times(arcturus_engine_cb *cb);
+/* profiler interval in nanoseconds (commit preparation to fence), once completed */
 int64_t arcturus_engine_cb_gpu_nanoseconds(arcturus_engine_cb *cb);
 
 #ifdef __cplusplus

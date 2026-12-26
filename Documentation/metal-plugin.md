@@ -203,6 +203,22 @@ path at slope 0.625. Host tests cover the policy and backing allocation. Pixel c
   refuses another chip by name rather than hang it (`hakios_metal_chip_known`). Renoir's Adreno 642
   (0x06060010) needs its registers checked against `a6xx.hpp` before it is let through.
 
+### Checking command buffers
+
+Explicit `-enqueue` reserves a place before commit. A later commit on the same queue waits behind that
+reservation, including when it also waits for an event. Releasing an uncommitted buffer withdraws the
+reservation. The ordinary path with neither a reservation nor a pending event still submits synchronously.
+
+The command buffer reports zero times until successful completion. Kernel start and end bracket the host's
+submission call. GPU start and end report when that call returned successfully and when the host observed its
+fence. These are host uptime boundaries. Hardware may already be executing at the first observation and may
+finish before the waiter runs. The GPU counter used by per-pass profiling has a separate time origin.
+
+For a direct device vector argument such as `device const float4 *`, the render encoder checks the alignment of
+the declared type before recording the draw. A 16-byte offset is valid for that declaration. An offset of
+4 is valid for a scalar float, but misaligned for the vector. The usual skip or `metal_strict=1` policy applies.
+A skipped first draw leaves its clear pending for the encoder.
+
 ### Following a colour error
 
 For one diagnostic boot, add `metal_color=iconservicesagent` and include `metal-color:` in `keep_words`. The

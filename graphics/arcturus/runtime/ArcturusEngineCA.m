@@ -112,6 +112,7 @@
 
 #include "arcturus-engine/arcturus_engine.h"
 #include "arcturus-engine/msaa_policy.h"
+#include "arcturus-engine/commit_order.h"
 #include "ca_paths.h"
 
 static void hm_prewarm_start(void);
@@ -694,7 +695,7 @@ static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N:
  * looks inside one on this road (the encoder that binds it is ours), and _MTLDepthStencilState's initialiser is not one
  * this plug-in knows the contract of. */
 /* A fence: a name for an ordering this device already keeps. Every encoder of a command buffer runs in the order it
- * was encoded and every command buffer of the queue in commit order, each dispatch and pass flushing what it wrote
+ * was encoded and every command buffer of the queue in enqueue order, each dispatch and pass flushing what it wrote
  * before the next begins, so -updateFence: and -waitForFence: have nothing to add and the encoders take them as
  * no-ops. What Metal requires of the object is a device and a label. */
 @interface ArcturusFence : NSObject <MTLFence> {
@@ -2114,14 +2115,18 @@ HM_REFUSES_OUT_LOUD
 	arcturus_engine_queue *_queue;
 	NSUInteger _gpuPriority, _backgroundGPUPriority;
 	dispatch_queue_t _completionQueue;       /* only where Apple's own ivar is missing */
-	dispatch_queue_t _deferred;              /* commits held for an event, in commit order; made on the first one */
-	long _deferring;                         /* commits on _deferred not yet made (atomic) */
+	dispatch_queue_t _deferred;              /* submissions held for an event or an earlier reservation */
+	dispatch_queue_t _scheduleDelivery;      /* serial handler delivery independent of the submission worker */
+	struct arc_order _order;
+	long _deferring;                         /* reservations and pending submissions (atomic) */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device descriptor:(id)descriptor;
 - (arcturus_engine_queue *)hakiosQueue;
 - (dispatch_queue_t)hakiosCompletionQueue;
-- (BOOL)hakiosDeferring;
-- (void)hakiosDefer:(dispatch_block_t)commit;
+- (BOOL)hakiosReserve:(struct arc_ticket *)ticket required:(BOOL)required;
+- (void)hakiosWithdraw:(struct arc_ticket *)ticket;
+- (void)hakiosReady:(struct arc_ticket *)ticket commit:(dispatch_block_t)commit;
+- (dispatch_queue_t)hakiosScheduleDelivery;
 @end
 
 @interface ArcturusCommandBuffer : _MTLCommandBuffer {
@@ -2129,10 +2134,12 @@ HM_REFUSES_OUT_LOUD
 	arcturus_engine_cb *_cb;
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
-	BOOL _committed;
+	BOOL _committed, _enqueued;
+	struct arc_ticket _ticket;
+	dispatch_group_t _scheduledGroup;         /* scheduled handlers for a queued submission */
 	BOOL _completedTaken;                    /* (under @synchronized) hakiosCompletedNow has taken _completed: a handler now is run at once */
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
-	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
+	double _committedAt;                     /* caller clock for the commit latency diagnostics */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
 	NSUInteger _protectionOptions;
 	NSMutableArray *_signals, *_waits;       /* { ArcturusEvent, value }: applied at completion / met before the GPU sees it */
@@ -2151,6 +2158,7 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosTurnAtCommit:(id)texture;
 - (arcturus_engine_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
+- (double)hakiosCommittedAt;
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and
@@ -6984,6 +6992,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	[_device release];
 	[_completionQueue release];   /* only the plug-in's own copy; Apple's ivar is -[_MTLCommandQueue dealloc]'s */
+	if (_scheduleDelivery != NULL) dispatch_release(_scheduleDelivery);
 	if (_deferred != NULL) {
 		dispatch_release(_deferred);   /* every block on it holds a command buffer, which holds this queue: none is left */
 	}
@@ -7084,26 +7093,63 @@ HM_REFUSES_OUT_LOUD
 	return ivar != NULL ? (dispatch_queue_t)object_getIvar(self, ivar) : _completionQueue;
 }
 
-/* A command buffer that waits for an event is committed to the GPU on _deferred once the value has come; every buffer
- * committed after it, while one is held, goes the same way, so that the queue's order is the order they reach the GPU
- * in (Metal's: a queue's buffers run in commit order). */
-- (BOOL)hakiosDeferring
+/* An explicit enqueue reserves its place immediately. Later commits join the same order, including
+ * those held for an event. No worker waits for the caller to commit a reserved buffer. A queue with
+ * no outstanding reservations or events keeps the synchronous path used for scanout. */
+- (BOOL)hakiosReserve:(struct arc_ticket *)ticket required:(BOOL)required
 {
-	return __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE) != 0;
+	if (!required && __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE) == 0) return NO;
+	@synchronized (self) {
+		__atomic_add_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
+		arc_reserve(&_order, ticket);
+	}
+	return YES;
 }
 
-- (void)hakiosDefer:(dispatch_block_t)commit
+/* Caller holds the queue lock. The copied block keeps the committed buffer and its ticket alive. */
+- (void)hakiosDrain
 {
-	@synchronized (self) {
+	dispatch_block_t commit;
+
+	while ((commit = (dispatch_block_t)arc_next_ready(&_order)) != NULL) {
 		if (_deferred == NULL) {
 			_deferred = dispatch_queue_create("org.arcturus.engine.deferred-commits", DISPATCH_QUEUE_SERIAL);
 		}
+		dispatch_async(_deferred, ^{
+			commit();
+			__atomic_sub_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
+		});
+		[commit release];
 	}
-	__atomic_add_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
-	dispatch_async(_deferred, ^{
-		commit();
+}
+
+- (void)hakiosWithdraw:(struct arc_ticket *)ticket
+{
+	@synchronized (self) {
+		arc_withdraw(&_order, ticket);
 		__atomic_sub_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
-	});
+		[self hakiosDrain];
+	}
+}
+
+- (void)hakiosReady:(struct arc_ticket *)ticket commit:(dispatch_block_t)commit
+{
+	@synchronized (self) {
+		ticket->job = (void *)[commit copy];
+		[self hakiosDrain];
+	}
+}
+
+static char hm_delivery_key;
+- (dispatch_queue_t)hakiosScheduleDelivery
+{
+	@synchronized (self) {
+		if (_scheduleDelivery == NULL) {
+			_scheduleDelivery = dispatch_queue_create("org.arcturus.engine.scheduled", DISPATCH_QUEUE_SERIAL);
+			dispatch_queue_set_specific(_scheduleDelivery, &hm_delivery_key, self, NULL);
+		}
+		return _scheduleDelivery;
+	}
 }
 
 @end
@@ -7497,6 +7543,8 @@ hm_touch_lat_on(void)
 
 - (void)dealloc
 {
+	if (_enqueued && !_committed) [_queue hakiosWithdraw:&_ticket];
+	if (_scheduledGroup != NULL) dispatch_release(_scheduledGroup);
 	[self hakiosPaySlot];
 	if (_cb != NULL) {
 		arcturus_engine_cb_free(_cb);   /* one in flight is waited for inside; one completed is not */
@@ -7528,7 +7576,15 @@ hm_touch_lat_on(void)
 
 /* Metal's own numbers, which arcturus_engine_status copies: not enqueued 0, enqueued 1, committed 2, scheduled 3,
  * completed 4, error 5 */
-- (MTLCommandBufferStatus)status { return (MTLCommandBufferStatus)arcturus_engine_cb_status(_cb); }
+- (MTLCommandBufferStatus)status
+{
+	MTLCommandBufferStatus status = (MTLCommandBufferStatus)arcturus_engine_cb_status(_cb);
+	if (status != MTLCommandBufferStatusNotEnqueued) return status;
+	@synchronized (self) {
+		if (_committed) return MTLCommandBufferStatusCommitted;
+		return _enqueued ? MTLCommandBufferStatusEnqueued : status;
+	}
+}
 
 /* The status and the sentence are read before the lock is taken: with deferred recording they wait for the commit
  * still queued on the recording thread, and a commit that fails there completes the buffer on that thread, where
@@ -7557,14 +7613,15 @@ hm_touch_lat_on(void)
 	return nil;
 }
 
-/* The times Metal reports: the start is when the work was committed (host clock), the end that plus what the GPU
- * says it took (arcturus_engine_cb_gpu_nanoseconds: commit to fence). The kernel's times are the same two numbers --
- * there is no separate kernel scheduler clock to read on this port. */
-- (CFTimeInterval)GPUStartTime    { return _committedAt; }
+/* The kernel interval brackets the submission call. This driver exposes no absolute per-fence execution
+ * timestamps, so the GPU interval is host-observed, from acceptance to the successful fence wait. Work
+ * may have begun before acceptance, and waking the waiter may lag the hardware. No synthetic duration. */
 - (double)hakiosCreatedAt         { return _createdAt; }
-- (CFTimeInterval)GPUEndTime      { return _committedAt + (double)arcturus_engine_cb_gpu_nanoseconds(_cb) / 1e9; }
-- (CFTimeInterval)kernelStartTime { return [self GPUStartTime]; }
-- (CFTimeInterval)kernelEndTime   { return [self GPUEndTime]; }
+- (double)hakiosCommittedAt       { return _committedAt; }
+- (CFTimeInterval)kernelStartTime { return (double)arcturus_engine_cb_host_times(_cb).submit / 1e9; }
+- (CFTimeInterval)kernelEndTime   { return (double)arcturus_engine_cb_host_times(_cb).accepted / 1e9; }
+- (CFTimeInterval)GPUStartTime    { return (double)arcturus_engine_cb_host_times(_cb).accepted / 1e9; }
+- (CFTimeInterval)GPUEndTime      { return (double)arcturus_engine_cb_host_times(_cb).fence / 1e9; }
 
 /* --- the encoders --- */
 
@@ -8013,13 +8070,11 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 
 /* --- ordering --- */
 
-/* Metal's -enqueue reserves this buffer's place in the queue's order before it is committed. arcturus-engine runs
- * command buffers in COMMIT order, so a buffer enqueued first and committed second runs second: said once, because
- * that is the one case where the order an application asked for is not the order it gets. */
 - (void)enqueue
 {
-	HM_ONCE("a command buffer was enqueued; this plug-in runs command buffers in the order they are COMMITTED, so a "
-		"place reserved by enqueue is not kept\n");
+	@synchronized (self) {
+		if (!_committed && !_enqueued) _enqueued = [_queue hakiosReserve:&_ticket required:YES];
+	}
 }
 
 /*
@@ -8983,14 +9038,14 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	const double now = needTime ? hm_now() : 0.0;
 
 	if (hm_timeline_on()) {
-		hm_timeline([self hakiosCreatedAt], [self GPUStartTime], now, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9);
+		hm_timeline([self hakiosCreatedAt], [self hakiosCommittedAt], now, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9);
 	}
 	if (hm_touch_lat_on()) {
 		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
-			[self GPUStartTime] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
+			[self hakiosCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
 	}
 	if (hm_fps_on()) {
-		hm_fps_note(NO, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9, now - [self GPUStartTime], cb);
+		hm_fps_note(NO, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9, now - [self hakiosCommittedAt], cb);
 	}
 	/* arcturus-engine's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
@@ -9011,11 +9066,21 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	HM_MAIN_TIMED("commit");
 	BOOL met = YES;
 
-	if (_committed) {
-		HM_ONCE("a command buffer was committed twice; ArcturusEngine ignores duplicate commits\n");
-		return;
-	}
 	@synchronized (self) {
+		if (_committed) {
+			HM_ONCE("a command buffer was committed twice; ArcturusEngine ignores duplicate commits\n");
+			return;
+		}
+		for (NSArray *w in _waits) {
+			met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
+		}
+		if (_enqueued || [_queue hakiosReserve:&_ticket required:!met]) {
+			_sent = dispatch_semaphore_create(0);
+			if ([_scheduled count]) {
+				_scheduledGroup = dispatch_group_create();
+				dispatch_group_enter(_scheduledGroup);
+			}
+		}
 		_committed = YES;
 	}
 	const BOOL trackCommitTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on() || hm_canary_on();
@@ -9048,22 +9113,18 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		[t hakiosTurnInto:_cb];
 	}
 	[self retain];
-	for (NSArray *w in _waits) {
-		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
-	}
 	if (hm_fps_on()) {
-		hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
+		hm_fps_encoded(_committedAt - _createdAt, _sent != NULL);
 	}
-	if (!met || [_queue hakiosDeferring]) {
-		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
+	if (_sent != NULL) {
+		/* Submit in reservation order once every event this buffer waits for has arrived. */
 		NSArray *waits = [_waits copy];
 
-		_sent = dispatch_semaphore_create(0);
 		_wasHeld = YES;
 		[self retain];
 		const double heldAt = hm_now();
 		const BOOL ownWait = !met;
-		[_queue hakiosDefer:^{
+		[_queue hakiosReady:&_ticket commit:^{
 			for (NSArray *w in waits) {
 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 			}
@@ -9168,10 +9229,24 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	[self commit];
 }
 
+/* Pair a wait with publication of the submission semaphore and handler group by -commit. */
+- (BOOL)hakiosCommitStarted
+{
+	@synchronized (self) { return _committed; }
+}
+
+/* A scheduled handler can call a wait itself. Never wait for its own serial delivery queue. */
+- (void)hakiosWaitScheduledHandlers
+{
+	if (_scheduledGroup && dispatch_get_specific(&hm_delivery_key) != _queue) {
+		dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
+	}
+}
+
 - (void)waitUntilScheduled
 {
 	HM_MAIN_TIMED("waitUntilScheduled");
-	if (!_committed) {
+	if (![self hakiosCommitStarted]) {
 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; ArcturusEngine returns "
 			"immediately\n");
 		return;
@@ -9184,7 +9259,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	 * lower part missing below a straight line (30.11, filmed; the switcher's snapshot without its title, 29.11, the
 	 * same race seen from the processor's side). So: until the commit has run and reached the kernel.
 	 */
-	if (hm_sched_old()) {
+	if (hm_sched_old() && _sent == NULL) {
 		return;
 	}
 	if (_sent != NULL) {
@@ -9192,12 +9267,13 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		dispatch_semaphore_signal(_sent);
 	}
 	arcturus_engine_cb_wait_scheduled(_cb);
+	[self hakiosWaitScheduledHandlers];
 }
 
 - (void)waitUntilCompleted
 {
 	HM_MAIN_TIMED("waitUntilCompleted");
-	if (!_committed) {
+	if (![self hakiosCommitStarted]) {
 		HM_ONCE("a command buffer was waited on before it was committed; ArcturusEngine returns immediately\n");
 		return;
 	}
@@ -9210,6 +9286,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		const double began = hm_now();
 
 		arcturus_engine_cb_wait(_cb);   /* returns after the completion callback has run: the handlers are delivered by then */
+		[self hakiosWaitScheduledHandlers];
 		hm_fps_waited(hm_now() - began);
 	}
 }
@@ -9240,7 +9317,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		[scheduled release];
 		return;
 	}
-	if (hm_sched_old()) {
+	if (hm_sched_old() && !_scheduledGroup) {
 		for (id handler in scheduled) {
 			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
 		}
@@ -9250,12 +9327,14 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	/* (once the commit has reached the kernel, as -waitUntilScheduled waits for: off this thread, which a deferred
 	 * recording leaves free to go on, and in order with whatever the handlers tell) */
 	[self retain];
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+	dispatch_queue_t delivery = _scheduledGroup ? [_queue hakiosScheduleDelivery] : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+	dispatch_async(delivery, ^{
 		arcturus_engine_cb_wait_scheduled(_cb);
 		for (id handler in scheduled) {
 			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
 		}
 		[scheduled release];
+		if (_scheduledGroup) dispatch_group_leave(_scheduledGroup);
 		[self release];
 	});
 }
@@ -10264,7 +10343,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 
 /*
  * Served by construction, every one of these: arcturus-engine invalidates the GPU's caches before each dispatch and
- * flushes them after it, one queue runs its command buffers in commit order, and every allocation is resident for its
+ * flushes them after it, one queue runs its command buffers in enqueue order, and every allocation is resident for its
  * whole life. A barrier, a fence or a residency request asks for an ordering that is already the only one there is.
  */
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
@@ -12223,6 +12302,14 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_refuse(cb, "an indexed draw from a buffer that is not this device's");
 		return;
 	}
+	/* Validate before a deferred recorder can consume the load action. A rejected first draw still
+	 * owes the clear at -endEncoding, and a later valid draw can spend it as usual. */
+	if (arcturus_engine_program_check_offsets(program, 0, _vsBufPtr, _vsOffsets, _vsHighest) != 0 ||
+	    arcturus_engine_program_check_offsets(program, 1, _fsBufPtr, _fsOffsets, _fsHighest) != 0) {
+		hm_print("refused: a draw of %s: %s\n", arcturus_engine_program_name(program), arcturus_engine_error());
+		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
+		return;
+	}
 	/* a word this encoder has not counted into yet starts from zero: Metal's result is the pass's count */
 	if (_pass.visibility_mode != 0) {
 		if (_visibilityCounted == nil) _visibilityCounted = [[NSMutableIndexSet alloc] init];
@@ -12424,7 +12511,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 /*
  * Served by construction, as in the compute encoder: each draw here is a whole pass whose tail flushes the CCU and the
  * caches (PC_CCU_FLUSH_COLOR_TS, CACHE_FLUSH_TS) and whose head invalidates them, one queue runs its command buffers
- * in commit order, and every allocation is resident for its whole life. A barrier, a fence or a residency request asks
+ * in enqueue order, and every allocation is resident for its whole life. A barrier, a fence or a residency request asks
  * for an ordering that is already the only one there is.
  */
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages  { (void)fence; (void)stages; }
