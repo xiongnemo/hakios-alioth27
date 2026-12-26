@@ -106,6 +106,30 @@ BENCH_RAMDISK=../ios27/root26-darwin.apfs BENCH_CMDLINE="root_apfs=ufs_darwin uf
 The two FIPS values are 27.2's; another build's come from the first boot's log ("In variable" and "MAC
 generated"). The phone's own steps, and what it runs, are in its package's README.
 
+## Preloading the Arcturus cache on alioth
+
+For a local system-only measurement, start from an empty RAM data volume with no cache seed.
+Use the same chip-tagged plug-in for both runs. For the cold image set `RC_JOBS` to a local file
+with this command on one line. It waits for SpringBoard before copying just the named cache directories.
+
+```text
+/hakios/bin/to_bench --wait 360 /private/var/db/arcturus-engine-cache/501 /private/var/db/arcturus-engine-cache/0 /private/var/tmp/arcturus-engine-cache-501 /private/var/tmp/arcturus-engine-cache-0
+```
+
+Keep `metal_apps=0`, leave user apps closed, and compare the same lock-screen sequence with `metal_phases=1`.
+For a 600 s cold run add `out_mb=64` without `rec_sound`. Fetch the recording after the run into `$RAW`.
+Set `GEN` to the eight hexadecimal digits in the plug-in's generation log and `SEED` to a new local directory.
+
+```sh
+python3 darwin/tools/bench-out.py "$RAW" "$SEED" --seed-generation "$GEN" --chip 0x06050002
+ARCTURUS_CACHE_SEED="$SEED" RC_JOBS= bash darwin/userland/root26-darwin.sh
+```
+
+Only the matching generation's chip-tagged stages and kernels and their raw fold masks enter the seed.
+The default limit is 16 MiB of cache data. A truncated recording, invalid header or conflicting duplicate
+stops the import. Keep the capture and the seed local. For the warm run omit `out_mb` and compare
+`status=hit` counts and `pipeline:` times against the cold run.
+
 ## More
 
 - [Documentation/architecture.md](../Documentation/architecture.md): "Darwin user space", and "What is not in this repository".
