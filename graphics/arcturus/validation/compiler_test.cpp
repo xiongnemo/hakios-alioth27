@@ -1432,6 +1432,16 @@ TEST(compiler_simd_matrix_id) {
     checkWidth("fill_id", 64);
 }
 
+// Both AIR layouts address the same elements for a padded subregion,
+// transposed loads and stores, and normal half and float matrices.
+TEST(compiler_simd_matrix_element_strides) {
+    if (!hasCompiler()) return;
+    auto old = checkAirKernel("simd_matrix_id");
+    auto steps = checkAirKernel("simd_matrix_steps");
+    CHECK(steps && steps->matrix32);
+    CHECK(old && steps && old->words == steps->words);
+}
+
 // Report the actual dimensions before asking NIR for an origin channel.
 TEST(compiler_simd_matrix_rejects_scalar_origin) {
     if (!hasCompiler()) return;

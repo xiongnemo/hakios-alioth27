@@ -3084,28 +3084,46 @@ matrix_op(struct air_ctx *c, const struct air_inst *in, const char *op)
    } else if ((store || !strcmp(op, "load")) && in->num_operands == (store ? 6u : 5u)) {
       unsigned p = store ? 2 : 1;
       struct air_val *ptr = air_get(c, in->operands[p]);
-      nir_def *stride = air_get_ssa(c, in->operands[p + 1]);
-      nir_def *origin = air_get_ssa(c, in->operands[p + 2]);
-      nir_def *tr = air_get_ssa(c, in->operands[p + 3]);
+      nir_def *a = air_get_ssa(c, in->operands[p + 1]);
+      nir_def *d = air_get_ssa(c, in->operands[p + 2]);
+      nir_def *e = air_get_ssa(c, in->operands[p + 3]);
       nir_def *data = store ? matrix_pair(c, in->operands[1]) : NULL;
-      if (!ptr || !stride || !origin || !tr || (store && !data))
+      if (!ptr || !a || !d || !e || (store && !data))
          return false;
-      if (ptr->kind != AIR_VAL_PTR || stride->num_components != 1 ||
-          origin->num_components != 2 || tr->num_components != 1)
+
+      /* Older AIR supplies a row pitch, an origin and a transpose flag.
+       * Newer AIR supplies a shape, two element strides and an origin.
+       * The shape describes the layout, not the remaining storage after
+       * applying the origin. Use the strides even for a transposed store. */
+      bool scalar = a->num_components == 1 && d->num_components == 2 && e->num_components == 1;
+      bool vectors = a->num_components == 2 && d->num_components == 2 && e->num_components == 2 &&
+                     a->bit_size == 64 && d->bit_size == 64 && e->bit_size == 64;
+      if (ptr->kind != AIR_VAL_PTR || (!scalar && !vectors) ||
+          air_type_scalar(in->operands[p + 1]->type)->kind != AIR_TYPE_INT ||
+          air_type_scalar(in->operands[p + 2]->type)->kind != AIR_TYPE_INT ||
+          air_type_scalar(in->operands[p + 3]->type)->kind != AIR_TYPE_INT)
          return air_error(c, "intrinsic: invalid SIMD-group matrix %s arguments "
                              "(ptr=%u stride=%ux%u origin=%ux%u transpose=%ux%u)",
-                          op, (unsigned)ptr->kind, (unsigned)stride->num_components, (unsigned)stride->bit_size,
-                          (unsigned)origin->num_components, (unsigned)origin->bit_size,
-                          (unsigned)tr->num_components, (unsigned)tr->bit_size);
-      stride = nir_u2u32(b, stride);
-      origin = nir_u2u32(b, origin);
-      if (tr->bit_size != 1)
-         tr = nir_ine_imm(b, tr, 0);
+                          op, (unsigned)ptr->kind, (unsigned)a->num_components, (unsigned)a->bit_size,
+                          (unsigned)d->num_components, (unsigned)d->bit_size,
+                          (unsigned)e->num_components, (unsigned)e->bit_size);
+
+      nir_def *origin = nir_u2u32(b, vectors ? e : d);
+      nir_def *sx, *sy, *tr = NULL;
+      if (vectors) {
+         nir_def *steps = nir_u2u32(b, d);
+         sx = nir_channel(b, steps, 0);
+         sy = nir_channel(b, steps, 1);
+      } else {
+         sx = nir_imm_int(b, 1);
+         sy = nir_u2u32(b, a);
+         tr = e->bit_size == 1 ? e : nir_ine_imm(b, e, 0);
+      }
       for (unsigned j = 0; j < 2; j++) {
          nir_def *column = nir_iadd_imm(b, col, j);
-         nir_def *x = nir_iadd(b, nir_channel(b, origin, 0), nir_bcsel(b, tr, row, column));
-         nir_def *y = nir_iadd(b, nir_channel(b, origin, 1), nir_bcsel(b, tr, column, row));
-         nir_def *element = nir_iadd(b, nir_imul(b, y, stride), x);
+         nir_def *x = nir_iadd(b, nir_channel(b, origin, 0), tr ? nir_bcsel(b, tr, row, column) : column);
+         nir_def *y = nir_iadd(b, nir_channel(b, origin, 1), tr ? nir_bcsel(b, tr, column, row) : row);
+         nir_def *element = nir_iadd(b, nir_imul(b, y, sy), nir_imul(b, x, sx));
          struct air_ptr at = air_ptr_add(c, ptr->ptr, nir_imul_imm(b, element, bits / 8));
          if (store) {
             if (!air_store_ptr(c, at, nir_channel(b, data, j), bits / 8))
