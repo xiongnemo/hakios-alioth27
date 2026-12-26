@@ -279,6 +279,21 @@ check(id<MTLDevice> device, BOOL withCompute, id<CAMetalDrawable> drawable, unsi
 }
 
 #ifdef ARC_UI
+#ifdef ARC_UI_PROBE
+// Observe the same label on both activations. Never ask UIKit for a snapshot
+// or force a redraw here. Either could conceal a missed display invalidation.
+@interface ArcLabel : UILabel
+@end
+
+@implementation ArcLabel
+- (void)drawTextInRect:(CGRect)rect
+{
+	[super drawTextInRect:rect];
+	report("UI draw main=%d text=%s", (int)NSThread.isMainThread, self.text.UTF8String);
+}
+@end
+#endif
+
 @interface ArcDelegate : UIResponder <UIApplicationDelegate>
 @property(nonatomic, strong) UIWindow *window;
 @end
@@ -286,6 +301,9 @@ check(id<MTLDevice> device, BOOL withCompute, id<CAMetalDrawable> drawable, unsi
 @implementation ArcDelegate {
 	CAMetalLayer *_layer;
 	UILabel *_status;
+#ifdef ARC_UI_PROBE
+	CALayer *_badge;
+#endif
 	dispatch_queue_t _worker;
 	unsigned _cycle;
 }
@@ -301,7 +319,13 @@ check(id<MTLDevice> device, BOOL withCompute, id<CAMetalDrawable> drawable, unsi
 	_layer = [CAMetalLayer layer];
 	_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 	[view.layer addSublayer:_layer];
+#ifdef ARC_UI_PROBE
+	_badge = [CALayer layer];
+	[view.layer addSublayer:_badge];
+	_status = [[ArcLabel alloc] initWithFrame:CGRectZero];
+#else
 	_status = [[UILabel alloc] initWithFrame:CGRectZero];
+#endif
 	_status.textColor = UIColor.whiteColor;
 	_status.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
 	_status.font = [UIFont boldSystemFontOfSize:22];
@@ -316,6 +340,35 @@ check(id<MTLDevice> device, BOOL withCompute, id<CAMetalDrawable> drawable, unsi
 	report("BACKGROUND cycle=%u", _cycle);
 }
 
+#ifdef ARC_UI_PROBE
+- (void)showResult:(BOOL)pass cycle:(unsigned)cycle
+{
+	NSString *text = [NSString stringWithFormat:@"ArcCheck %u  %@", cycle, pass ? @"PASS" : @"FAIL"];
+	CGRect bounds = self.window.rootViewController.view.bounds;
+	CGFloat side = bounds.size.width * 0.10;
+	CGPoint point = CGPointMake(bounds.size.width * (cycle % 2 ? 0.25 : 0.75), bounds.size.height * 0.40);
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	[CATransaction setCompletionBlock:^{
+		report("UI completion cycle=%u main=%d", cycle, (int)NSThread.isMainThread);
+	}];
+	_status.text = text;
+	_badge.bounds = CGRectMake(0, 0, side, side);
+	_badge.position = point;
+	_badge.backgroundColor = (cycle % 2 ? UIColor.redColor : UIColor.yellowColor).CGColor;
+	report("UI assigned cycle=%u match=%d dirty=%d badge=%s", cycle, (int)[_status.text isEqualToString:text],
+	    (int)_status.layer.needsDisplay, cycle % 2 ? "left-red" : "right-yellow");
+	[CATransaction commit];
+	report("UI committed cycle=%u", cycle);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		CALayer *front = self->_badge.presentationLayer;
+		report("UI later cycle=%u current=%u match=%d dirty=%d badge-position=%s", cycle, self->_cycle,
+		    (int)[self->_status.text isEqualToString:text], (int)self->_status.layer.needsDisplay,
+		    !front ? "unknown" : CGPointEqualToPoint(front.position, point) ? "current" : "other");
+	});
+}
+#endif
+
 - (void)applicationDidBecomeActive:(UIApplication *)app
 {
 	unsigned cycle = ++_cycle;
@@ -323,6 +376,9 @@ check(id<MTLDevice> device, BOOL withCompute, id<CAMetalDrawable> drawable, unsi
 	CGRect bounds = self.window.rootViewController.view.bounds;
 	_status.frame = CGRectMake(0, CGRectGetMidY(bounds)-35, bounds.size.width, 70);
 	_status.text = [NSString stringWithFormat:@"ArcCheck %u  Testing", cycle];
+#ifdef ARC_UI_PROBE
+	report("UI active cycle=%u main=%d dirty=%d", cycle, (int)NSThread.isMainThread, (int)_status.layer.needsDisplay);
+#endif
 	_layer.frame = bounds;
 	_layer.contentsScale = self.window.screen.scale;
 	_layer.drawableSize = CGSizeMake(bounds.size.width * _layer.contentsScale, bounds.size.height * _layer.contentsScale);
@@ -341,9 +397,14 @@ check(id<MTLDevice> device, BOOL withCompute, id<CAMetalDrawable> drawable, unsi
 			BOOL pass = drawable ? check(device, YES, drawable, cycle) : fail("drawable", nil);
 			report("END ui cycle=%u %s", cycle, pass ? "PASS" : "FAIL");
 			dispatch_async(dispatch_get_main_queue(), ^{
+#ifdef ARC_UI_PROBE
+				report("UI callback cycle=%u current=%u main=%d", cycle, self->_cycle, (int)NSThread.isMainThread);
+				if (self->_cycle == cycle) [self showResult:pass cycle:cycle];
+#else
 				if (self->_cycle == cycle) {
 					self->_status.text = [NSString stringWithFormat:@"ArcCheck %u  %@", cycle, pass ? @"PASS" : @"FAIL"];
 				}
+#endif
 			});
 		}
 	});

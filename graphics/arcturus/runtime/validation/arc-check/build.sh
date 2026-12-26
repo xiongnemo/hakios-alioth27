@@ -8,11 +8,17 @@ root=$(cd "$here/../../../../.." && pwd)
 source "$root/darwin/userland/env.sh"
 out="$OBJ/arc-check"
 mkdir -p "$out/ArcCheck.app"
+probe=()
+case "${ARC_UI_PROBE:-0}" in
+	0) ;;
+	1) probe=(-DARC_UI_PROBE) ;;
+	*) echo 'ARC_UI_PROBE must be 0 or 1' >&2; exit 2 ;;
+esac
 flags=(-fobjc-arc -fblocks -Wall -Wextra -Wno-unused-parameter -framework Foundation -framework Metal -framework QuartzCore)
 # shellcheck disable=SC2086
 $DYN "${flags[@]}" -o "$out/ArcCheck" "$here/ArcCheck.m"
 # shellcheck disable=SC2086
-$DYN "${flags[@]}" -DARC_UI -framework UIKit -framework CoreGraphics -o "$out/ArcCheck.app/ArcCheck" "$here/ArcCheck.m"
+$DYN "${flags[@]}" -DARC_UI "${probe[@]}" -framework UIKit -framework CoreGraphics -o "$out/ArcCheck.app/ArcCheck" "$here/ArcCheck.m"
 cp "$here/Info.plist" "$out/ArcCheck.app/"
 for binary in "$out/ArcCheck" "$out/ArcCheck.app/ArcCheck"; do
 	pac_strip "$binary"

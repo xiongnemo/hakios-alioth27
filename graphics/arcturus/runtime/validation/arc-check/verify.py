@@ -105,8 +105,8 @@ def verify(lines, mode):
     raise ValueError(f'incomplete or out of order at {want[matched]!r}')
 
 
-def field(path):
-    """Read k27.py's single-IDAT, filter-0 RGB screenshots. Sample away from the status panel."""
+def screenshot(path):
+    """Read k27.py's single-IDAT, filter-0 RGB screenshots."""
     png = path.read_bytes()
     if len(png) < 57 or png[:8] != b'\x89PNG\r\n\x1a\n' or png[37:41] != b'IDAT':
         raise ValueError(f'{path.name} is not a k27 screenshot')
@@ -121,6 +121,12 @@ def field(path):
     rows = decoder.decompress(png[41:41+n], h*stride+1)
     if not decoder.eof or len(rows) != h*stride or any(rows[::stride]):
         raise ValueError('unexpected or incomplete screenshot scanlines')
+    return w, h, rows
+
+
+def field(path):
+    w, h, rows = screenshot(path)
+    stride = 1+3*w
     green = blue = 0
     for y in (20, 35, 65, 80):
         for x in (20, 35, 65, 80):
@@ -131,18 +137,100 @@ def field(path):
     return 'green' if green >= 14 else 'blue' if blue >= 14 else None
 
 
-def verify_shots(log):
+def label_groups(frame):
+    """White marks in the centre strip. Return three translation-independent masks."""
+    w, h, rows = frame
+    stride = 1 + 3*w
+    points = set()
+    for y in range(h*46//100, h*54//100):
+        row = 1 + y*stride
+        for x in range(w//8, w - w//8):
+            # Red is near zero on both field colours. Ignore their changes
+            # underneath antialiased white text and the translucent panel.
+            pos = row + 3*x
+            if rows[pos] >= 172 and rows[pos+1] >= 150 and rows[pos+2] >= 150:
+                points.add((x, y))
+    if len(points) < 40:
+        raise ValueError('no visible label in the centre band')
+    xs = sorted(set(x for x, _ in points))
+    ys = [y for _, y in points]
+    gap = max(2, (max(ys)-min(ys)+1)//5)
+    spaces = [r for l, r in zip(xs, xs[1:]) if r-l-1 >= gap]
+    if len(spaces) != 2:
+        raise ValueError('cannot isolate the three label groups')
+    groups = []
+    for start, stop in zip([xs[0]] + spaces, spaces + [w]):
+        part = {(x, y) for x, y in points if start <= x < stop}
+        top = min(y for _, y in part)
+        groups.append({(x-start, y-top) for x, y in part})
+    if not 8 <= len(groups[1]) < min(len(groups[0]), len(groups[2])):
+        raise ValueError('missing central label glyph or its neighbours')
+    return groups
+
+
+def glyph_change(first, second):
+    # Allow one pixel of rasterization jitter after aligning the top-left corners.
+    overlap = max(sum((x+dx, y+dy) in second for x, y in first)
+                  for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+    return 1 - 2*overlap / (len(first) + len(second))
+
+
+def check_label_frames(first, second):
+    left, middle, right = [glyph_change(a, b) for a, b in zip(label_groups(first), label_groups(second))]
+    if max(left, right) > 0.15:
+        raise ValueError('label neighbours changed, compare settled frames from the same phase')
+    if middle < 0.20:
+        raise ValueError('central label glyph unchanged after resume')
+    print(f'ArcCheck label masks changed by {left:.1%}, {middle:.1%}, {right:.1%}')
+
+
+def check_badge(frame, field_name):
+    w, h, rows = frame
+    first = field_name == 'green'
+    for fraction in (25, 75):
+        expected = (fraction == 25) == first
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                x = w*(fraction + 2*dx)//100
+                y = h*40//100 + dy*w//50
+                at = y*(1+3*w) + 1 + 3*x
+                r, g, b = rows[at:at+3]
+                if expected:
+                    ok = r > 200 and b < 60 and (g < 60 if first else g > 200)
+                else:
+                    ok = r < 65 and (g > 165 and b < g if first else b > 190 and g < b)
+                if not ok:
+                    raise ValueError(f'probe badge or exposed field mismatch at {fraction}% on {field_name}')
+
+
+def verify_shots(log, check_label=False, check_layer=False):
     if not log.name.endswith('-run.log'):
         raise ValueError('use the final k27 *-run.log for --shots')
     prefix = log.name[:-len('-run.log')]
-    want = 'green'
+    green = blue = None
     for png in sorted(log.parent.glob(prefix+'-shot-*.png')):
-        if field(png) == want:
-            print(f'ArcCheck {want} field in {png.name}')
-            if want == 'blue':
-                return
-            want = 'blue'
-    raise ValueError(f'missing {want} field in the screenshot sequence')
+        kind = field(png)
+        if kind == 'green' and blue is None:
+            green = png
+        elif kind == 'blue' and green is not None:
+            blue = png
+            if not (check_label or check_layer):
+                break
+    if not green or not blue:
+        raise ValueError('missing green then blue fields in the screenshot sequence')
+    print(f'ArcCheck green field in {green.name}, blue in {blue.name}')
+    if check_label or check_layer:
+        # The first green frame can still show Testing while the compiler runs.
+        # Compare the last green before the transition with the last blue.
+        frames = screenshot(green), screenshot(blue)
+        if frames[0][:2] != frames[1][:2]:
+            raise ValueError('screenshot size changed')
+        if check_layer:
+            check_badge(frames[0], 'green')
+            check_badge(frames[1], 'blue')
+            print('ArcCheck probe square moved from red on the left to yellow on the right')
+        if check_label:
+            check_label_frames(*frames)
 
 
 if __name__ == '__main__':
@@ -150,13 +238,16 @@ if __name__ == '__main__':
     parser.add_argument('log', type=Path)
     parser.add_argument('--mode', choices=('offscreen', 'clear', 'draw', 'ui', 'resume'), default='offscreen')
     parser.add_argument('--shots', action='store_true', help='check green then blue in the same k27 run')
+    parser.add_argument('--check-label', action='store_true', help='also require a change in the central glyph mask')
+    parser.add_argument('--check-layer', action='store_true', help='also require the ARC_UI_PROBE square to move')
     args = parser.parse_args()
-    if args.shots and args.mode != 'resume':
-        parser.error('--shots needs --mode resume')
+    shots = args.shots or args.check_label or args.check_layer
+    if shots and args.mode != 'resume':
+        parser.error('screenshot checks need --mode resume')
     try:
         verify(args.log.read_text(errors='replace').splitlines(), args.mode)
-        if args.shots:
-            verify_shots(args.log)
+        if shots:
+            verify_shots(args.log, args.check_label, args.check_layer)
     except (OSError, ValueError, zlib.error) as error:
         parser.exit(1, f'ArcCheck FAIL {error}\n')
     print(f'ArcCheck PASS {args.mode} markers')

@@ -150,3 +150,56 @@ The system path exercises the explicit process list. To test automatic
 device selection separately, install the app through a supported user
 application workflow, enable `metal_apps=1`, and omit the ArcCheck process
 override. Keep the same resume and screen checks.
+
+## Diagnose a stale status label on resume
+
+The worker writes the final GPU result before it queues the UI update.
+A green field followed by a blue one proves a visible change to the Metal
+layer. To check the overlaid label separately on either build, run
+
+```sh
+python3 -I -B "$check/verify.py" "$log" --mode resume --check-label
+```
+
+The check compares the last green frame before the transition with the
+last blue frame. The first green frame can still show Testing while the
+compiler works. It isolates three groups of white marks across the centre
+strip, aligns them and compares their shapes. The two outer groups must
+match closely and the middle one must change. Blank fields, a translated
+copy of the same label and frames from different phases fail. This checks
+a visible difference only. It cannot determine what the text says.
+
+For more evidence, build with a **new** local output directory and add the
+diagnostic bundle to a fresh test image using the procedure above.
+
+```sh
+OBJ="$probe_obj" ARC_UI_PROBE=1 bash "$check/build.sh"
+bundle=$probe_obj/arc-check/ArcCheck.app
+python3 -I -B "$check/system_image.py" "$base" "$bundle" --predict
+```
+
+Use the same resume job and keep the ArcCheck log filter. The diagnostic
+build retains one label across both activations. It observes the label's
+text drawing method and adds a solid Core Animation layer independent of
+the Metal drawable. At the main queue's result update the square moves
+from red on the left to yellow on the right. Check this independently with
+
+```sh
+python3 -I -B "$check/verify.py" "$log" --mode resume --check-layer
+```
+
+Both switches imply `--shots` and can be combined. To narrow down a
+failure, inspect the process's `UI` records in the same capture.
+
+| Evidence | Interpretation |
+| --- | --- |
+| `callback` with the expected cycle and `main=1` | The worker's completion reached the main queue. A different current cycle suppresses the stale update. |
+| `assigned` with `match=1`, then `committed` | The label model contains the requested text and the explicit transaction returned. |
+| `completion` and `later` | Core Animation called the completion handler and the main queue ran again. A missing presentation layer gives `unknown`. Screenshots remain the evidence of display. |
+| `draw` with the new text | The label subclass returned from UIKit's text drawing method. Without this record, check log truncation and label invalidation. |
+| New square, old glyph, new text drawn | Examine the label backing surface and its reuse by the compositor. The independent layer did update. |
+| Both overlays stale after commit | Check the wider layer transaction and composition path. |
+
+The diagnostic build does not request an extra redraw, take a snapshot or
+force a flush. A subclass or an explicit transaction can affect UIKit
+behaviour. Repeat the label check with the ordinary build as a control.
