@@ -145,7 +145,9 @@ loader_log_lock_take(void)
 /*
  * Lines worth keeping whatever the ring loses: a driver's or a library's of ours being brought up
  * ("dtouch: ", "dgpu: ", "hakios26: ", "exec: ") are copied here as they pass, and appended to the log on
- * the way out (the stock daemons' chatter can push them out of the ring in a minute).
+ * the way out (the stock daemons' chatter can push them out of the ring in a minute). ramfs's few about
+ * its slabs too: where they come from, said at the first mount, and their refusals, the 1st, 2nd, 4th...
+ * time (its line each minute is not kept: the ring's end has the last).
  */
 #define LOADER_KEEP_SIZE (96 * 1024)
 static char     loader_keep[LOADER_KEEP_SIZE];
@@ -158,7 +160,7 @@ static bool
 loader_keep_wanted(const char *line)
 {
 	static const char *const prefixes[] = { "dtouch: ", "dgpu: ", "hakios26: ", "exec: ", "hakios: crash ", "hakios:   x0 ",
-		"hakios:   frame " };
+		"hakios:   frame ", "ramfs: slabs ", "ramfs: ramfs_map=1 ", "ramfs: no new slab ", "ramfs: IOKit's " };
 	static unsigned dyld_lines;
 
 	/* boot-arg keep_words="a,b": any line containing one of them (e.g. the wallpaper's: keep_words=oster,allpaper) */

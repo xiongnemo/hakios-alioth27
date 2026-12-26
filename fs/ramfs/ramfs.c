@@ -53,6 +53,7 @@
 #include <miscfs/fifofs/fifo.h>          /* (after sys/vnode_internal.h: it needs vfs_context_t) */
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
+#include <dev/board/log.h>          /* hakios_say: the loader's log too */
 
 #define RAMFS_MAX_NAME          255
 #define RAMFS_MAX_XATTR         (16u * 1024 * 1024)  /* of a node's extended attributes together, names and values */
@@ -264,7 +265,7 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
 #define RAMFS_SLAB_PAGES        128u    /* 2 MB a slab */
 struct ramfs_slab {
 	vm_offset_t base;
-	vm_map_t    map;                                /* kernel_map, or ramfs's own (below) */
+	vm_map_t    map;                                /* kernel_map, or IOKit's pageable map (ramfs_map=1) */
 	uint64_t    used[RAMFS_SLAB_PAGES / 64];        /* given out */
 	uint64_t    touched[RAMFS_SLAB_PAGES / 64];     /* given out before: to be zeroed when given out again */
 	uint32_t    nused;
@@ -280,28 +281,35 @@ extern bool hakios_vm_privileged(void);
  * Where the slabs come from. kmem_alloc(kernel_map, KMA_DATA_SHARED) takes them from the kernel's shared data range
  * (vm_kern.c, kmem_apply_security_policy), and there, once launchd runs, each goes into a slot of a chunk of guard
  * objects (vm_map_store.c: with this kernel's 37-bit pointers a 2 MB allocation is one of the 8 slots of a 16 MB
- * chunk, 6 of them given out, one given back kept out of use for a while). On 12-26's iOS 27 boots of the alioth board
- * (8 GB) that range said KERN_NO_SPACE with 136 slabs, 272 MB, held and 1.5 GB of memory available, the GPU in use or
- * not: from then on every write to /private/var was refused (ENOSPC), SpringBoard exiting on SQLITE_FULL.
+ * chunk, 6 of them given out). That range is small here: 508 MB on the alioth board, what the zone map's 24 GB and the
+ * other claims leave of the kernel's address space split three ways (vm_kern.c, kmem_add_extra_claims), the private
+ * data range as small -- and IOKit's buffers, the IOSurfaces and the GPU's memory are in it too. On 12-26's iOS 27
+ * boots it said KERN_NO_SPACE with 136 slabs, 272 MB, held and 1.5 GB of memory available, the GPU in use or not:
+ * from then on every write to /private/var was refused (ENOSPC), SpringBoard exiting on SQLITE_FULL.
  *
- * Boot-arg ramfs_map=1: the slabs of a map of ramfs's own, made at the first mount in the kernel's private data range
- * (kmem_suballoc, as IOKit's pageable map: no guard objects in it, a slab given back free again at once), as big as
- * memory (a quarter of the range at most); once full, of kernel_map.
+ * Boot-arg ramfs_map=1: the slabs of IOKit's pageable map first (IOMallocPageable's: a claim of its own of 1.5 GB
+ * outside the data ranges, a submap with no guard objects in it), ramfs_map_mb of it at most; then of kernel_map.
  *
- * Boot-arg ramfs_map_mb=N: that map N megabytes (128 at least) instead of the machine's memory.
+ * Boot-arg ramfs_map_mb=N: how much of IOKit's pageable map ramfs may take, in megabytes (default 1024 of its 1536).
  *
- * Said: at the first mount, where the slabs come from and how big the two data ranges are; each minute with the
- * memory line, once there is a map of ramfs's own or a slab has been refused, the slabs held, made and given back
- * and where; ramfs's own map refusing one, the 1st, 2nd, 4th... time.
+ * Said, with printf and into the loader's log (after init printf reaches only the kernel's message buffer, whose
+ * start a session's log loses): at the first mount, where the slabs come from; each minute with the memory line,
+ * once ramfs_map=1 is given or a slab has been refused, the slabs held, made and given back, where, and why IOKit's
+ * map is not used if it is not; IOKit's map refusing a slab, the 1st, 2nd, 4th... time. The loader keeps all but
+ * the minute's line whatever its ring loses (loader_return.c, loader_keep_wanted).
  */
 static TUNABLE(uint32_t, ramfs_map_on, "ramfs_map", 0);
-static TUNABLE(uint32_t, ramfs_map_mb, "ramfs_map_mb", 0);
-static _Atomic vm_map_t ramfs_map;              /* ramfs's own, set once at the first mount */
-static vm_size_t ramfs_map_size;
+static TUNABLE(uint32_t, ramfs_map_mb, "ramfs_map_mb", 1024);
+static _Atomic vm_map_t ramfs_map;              /* IOKit's pageable map (ramfs_map=1), set at the first mount */
+static uint32_t ramfs_map_room;                 /* the slabs ramfs may have in it (ramfs_map_mb) */
+static const char *ramfs_map_why = "no mount yet";
 static _Atomic uint32_t ramfs_map_tried;
 static uint32_t ramfs_map_slabs;                /* of ramfs_nslabs, those of ramfs_map (ramfs_slab_lock) */
 static uint32_t ramfs_slabs_most;               /* (ramfs_slab_lock) */
 static _Atomic uint64_t ramfs_slabs_made, ramfs_slabs_freed, ramfs_map_refusals;
+
+/* IOKit's (iokit/Kernel/IOKitKernelInternal.h, not for bsd/): its pageable map, handed to the callback */
+extern kern_return_t IOIteratePageableMaps(vm_size_t size, kern_return_t (*callback)(vm_map_t map, void *ref), void *ref);
 
 /*
  * A slab not had, said the 1st, 2nd, 4th... time: which step failed, kmem_alloc's answer and who asked. On 12-26's
@@ -317,8 +325,8 @@ ramfs_slab_failed(const char *what, kern_return_t kr, bool wait)
 	uint64_t n = os_atomic_inc(&ramfs_slab_failures, relaxed);
 
 	if ((n & (n - 1)) == 0) {
-		printf("ramfs: no new slab (%llu times): %s (kmem_alloc %d), %s; %u slabs, %llu MB of them; %llu made, %llu given "
-		    "back; kernel_map's shared data range %llu MB\n", n, what, kr,
+		hakios_say("ramfs: no new slab (%llu times): %s (kmem_alloc %d), %s; %u slabs, %llu MB of them; %llu made, %llu "
+		    "given back; kernel_map's shared data range %llu MB\n", n, what, kr,
 		    wait ? "for a writer, waiting" : "for the pager, not waiting", ramfs_nslabs,
 		    os_atomic_load(&ramfs_slab_bytes, relaxed) >> 20, os_atomic_load(&ramfs_slabs_made, relaxed),
 		    os_atomic_load(&ramfs_slabs_freed, relaxed),
@@ -326,22 +334,22 @@ ramfs_slab_failed(const char *what, kern_return_t kr, bool wait)
 	}
 }
 
-/* ramfs's own map refused a slab, said the 1st, 2nd, 4th... time: the slab is asked of kernel_map then */
+/* IOKit's pageable map refused a slab, said the 1st, 2nd, 4th... time: the slab is asked of kernel_map then */
 static void
 ramfs_map_refused(kern_return_t kr, bool wait)
 {
 	uint64_t n = os_atomic_inc(&ramfs_map_refusals, relaxed);
 
 	if ((n & (n - 1)) == 0) {
-		printf("ramfs: its own map refused a slab (%llu times): kmem_alloc %d, %s; %u slabs in its %llu MB, %u in all; "
-		    "the slab asked of kernel_map\n", n, kr, wait ? "for a writer" : "for the pager", ramfs_map_slabs,
-		    (unsigned long long)(ramfs_map_size >> 20), ramfs_nslabs);
+		hakios_say("ramfs: IOKit's pageable map refused a slab (%llu times): kmem_alloc %d, %s; %u of ramfs's slabs in it, "
+		    "%u in all; the slab asked of kernel_map\n", n, kr, wait ? "for a writer" : "for the pager", ramfs_map_slabs,
+		    ramfs_nslabs);
 	}
 }
 
 /*
- * Each minute with the memory line (loader_return.c), once ramfs has a map of its own or a slab has been refused: the
- * slabs held, the most held, how many were made and given back, and where they are.
+ * Each minute with the memory line (loader_return.c), once ramfs_map=1 is given or a slab has been refused: the slabs
+ * held, the most held, how many were made and given back, where they are, and why IOKit's map is not used if not.
  */
 void ramfs_slabs_minute(void);
 
@@ -352,63 +360,58 @@ ramfs_slabs_minute(void)
 	const unsigned long long shared = (unsigned long long)(kmem_range_id_size(KMEM_RANGE_ID_DATA_SHARED) >> 20);
 
 	if (os_atomic_load(&ramfs_map, relaxed) != VM_MAP_NULL) {
-		printf("ramfs: %u slabs, %llu MB (the most %u; %llu made, %llu given back); %u of them in its own map of %llu MB, "
-		    "which refused %llu, the rest in kernel_map's shared data range of %llu MB; no slab had %llu times\n",
-		    ramfs_nslabs, os_atomic_load(&ramfs_slab_bytes, relaxed) >> 20, ramfs_slabs_most,
-		    os_atomic_load(&ramfs_slabs_made, relaxed), os_atomic_load(&ramfs_slabs_freed, relaxed), ramfs_map_slabs,
-		    (unsigned long long)(ramfs_map_size >> 20), os_atomic_load(&ramfs_map_refusals, relaxed), shared, failures);
-	} else if (failures != 0) {
-		printf("ramfs: %u slabs, %llu MB (the most %u; %llu made, %llu given back), all in kernel_map's shared data range "
-		    "of %llu MB; no slab had %llu times\n", ramfs_nslabs, os_atomic_load(&ramfs_slab_bytes, relaxed) >> 20,
+		hakios_say("ramfs: %u slabs, %llu MB (the most %u; %llu made, %llu given back); %u of them in IOKit's pageable map "
+		    "(ramfs_map=1, %u MB of it at most), which refused %llu, the rest in kernel_map's shared data range of "
+		    "%llu MB; no slab had %llu times\n", ramfs_nslabs, os_atomic_load(&ramfs_slab_bytes, relaxed) >> 20,
 		    ramfs_slabs_most, os_atomic_load(&ramfs_slabs_made, relaxed), os_atomic_load(&ramfs_slabs_freed, relaxed),
-		    shared, failures);
+		    ramfs_map_slabs, ramfs_map_mb, os_atomic_load(&ramfs_map_refusals, relaxed), shared, failures);
+	} else if (ramfs_map_on || failures != 0) {
+		hakios_say("ramfs: %u slabs, %llu MB (the most %u; %llu made, %llu given back), all in kernel_map's shared data "
+		    "range of %llu MB; no slab had %llu times; IOKit's pageable map not used: %s\n", ramfs_nslabs,
+		    os_atomic_load(&ramfs_slab_bytes, relaxed) >> 20, ramfs_slabs_most, os_atomic_load(&ramfs_slabs_made, relaxed),
+		    os_atomic_load(&ramfs_slabs_freed, relaxed), shared, failures, ramfs_map_why);
 	}
 }
 
-/*
- * At the first mount: ramfs's own map (ramfs_map=1), as big as asked, or half that and so on while the private data
- * range has no room for it; and where the slabs come from, said.
- */
+/* (IOIteratePageableMaps' callback: the map) */
+static kern_return_t
+ramfs_iokit_map(vm_map_t map, void *ref)
+{
+	*(vm_map_t *)ref = map;
+	return KERN_SUCCESS;
+}
+
+/* At the first mount: IOKit's pageable map for the slabs (ramfs_map=1), and where they come from, said */
 static void
 ramfs_map_make(void)
 {
-	const vm_size_t slab = RAMFS_SLAB_PAGES * PAGE_SIZE;
 	const unsigned long long shared = (unsigned long long)(kmem_range_id_size(KMEM_RANGE_ID_DATA_SHARED) >> 20);
-	const vm_map_size_t room = kmem_range_id_size(KMEM_RANGE_ID_DATA_PRIVATE);
-	kern_return_t kr = KERN_INVALID_ARGUMENT;
-	vm_size_t size, tried = 0;
+	const uint64_t slab = (uint64_t)RAMFS_SLAB_PAGES * PAGE_SIZE;
+	vm_map_t map = VM_MAP_NULL;
+	kern_return_t kr = KERN_SUCCESS;
 
 	if (os_atomic_xchg(&ramfs_map_tried, 1u, relaxed) != 0) {
 		return;
 	}
 	if (!ramfs_map_on) {
-		printf("ramfs: slabs from kernel_map, its shared data range of %llu MB (the private one %llu MB; ramfs_map=1: "
-		    "of a map of ramfs's own)\n", shared, (unsigned long long)(room >> 20));
+		ramfs_map_why = "not asked for (ramfs_map=0)";
+		hakios_say("ramfs: slabs from kernel_map, its shared data range of %llu MB (ramfs_map=1: IOKit's pageable map "
+		    "first)\n", shared);
 		return;
 	}
-	size = ramfs_map_mb != 0 ? (vm_size_t)ramfs_map_mb << 20 : (vm_size_t)max_mem;
-	if (size > room / 4) {
-		size = (vm_size_t)(room / 4);
+	ramfs_map_room = (uint32_t)(((uint64_t)ramfs_map_mb << 20) / slab);
+	kr = IOIteratePageableMaps((vm_size_t)slab, ramfs_iokit_map, &map);
+	if (kr != KERN_SUCCESS || map == VM_MAP_NULL || ramfs_map_room == 0) {
+		ramfs_map_why = kr != KERN_SUCCESS ? "IOIteratePageableMaps refused" :
+		    map == VM_MAP_NULL ? "IOKit has no pageable map" : "ramfs_map_mb is less than a slab";
+		hakios_say("ramfs: ramfs_map=1 but no slabs of IOKit's pageable map (%s, %d): slabs from kernel_map, its shared "
+		    "data range of %llu MB\n", ramfs_map_why, kr, shared);
+		return;
 	}
-	for (size = size / slab * slab; size >= 64 * slab; size = size / 2 / slab * slab) {
-		mach_vm_offset_t addr = 0;
-		kmem_return_t kmr = kmem_suballoc(kernel_map, &addr, size, VM_MAP_CREATE_DEFAULT, VM_FLAGS_ANYWHERE,
-		    KMS_DATA | KMS_NOSOFTLIMIT, VM_KERN_MEMORY_FILE);
-
-		tried = size;
-		kr = kmr.kmr_return;
-		if (kr == KERN_SUCCESS) {
-			ramfs_map_size = size;
-			os_atomic_store(&ramfs_map, kmr.kmr_submap, release);
-			printf("ramfs: slabs of a map of its own (ramfs_map=1), %llu MB in the kernel's private data range of "
-			    "%llu MB; once it is full, of kernel_map's shared data range of %llu MB\n",
-			    (unsigned long long)(size >> 20), (unsigned long long)(room >> 20), shared);
-			return;
-		}
-	}
-	printf("ramfs: no map of its own (kmem_suballoc %d, %llu MB the last tried; the kernel's private data range %llu MB): "
-	    "slabs from kernel_map, its shared data range of %llu MB\n", kr, (unsigned long long)(tried >> 20),
-	    (unsigned long long)(room >> 20), shared);
+	ramfs_map_why = "";
+	os_atomic_store(&ramfs_map, map, release);
+	hakios_say("ramfs: slabs of IOKit's pageable map (ramfs_map=1), %u MB of it at most; then of kernel_map's shared data "
+	    "range of %llu MB\n", ramfs_map_mb, shared);
 }
 
 /* the slab holding ADDR, by its base (ramfs_slab_lock held) */
@@ -482,7 +485,10 @@ ramfs_page_alloc(bool wait)
 		vm_map_t map = os_atomic_load(&ramfs_map, acquire);
 		kern_return_t kr = KERN_SUCCESS;
 
-		/* a slab more: its memory is the VM's to give when touched, zero; of ramfs's own map first, if it has one */
+		/* a slab more: its memory is the VM's to give when touched, zero; of IOKit's pageable map first (ramfs_map=1) */
+		if (map != VM_MAP_NULL && ramfs_map_slabs >= ramfs_map_room) {
+			map = VM_MAP_NULL;      /* (ramfs's share of it taken: of kernel_map) */
+		}
 		slab = wait ? kalloc_type(struct ramfs_slab, Z_WAITOK | Z_ZERO | Z_NOFAIL) : kalloc_type(struct ramfs_slab, Z_NOWAIT | Z_ZERO);
 		if (slab != NULL && map != VM_MAP_NULL &&
 		    (kr = kmem_alloc(map, &base, RAMFS_SLAB_PAGES * PAGE_SIZE, flags, VM_KERN_MEMORY_FILE)) != KERN_SUCCESS) {
@@ -3062,7 +3068,7 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	if (vfs_isupdate(mp)) {
 		return 0;
 	}
-	ramfs_map_make();               /* (the first mount: ramfs's own map, if asked for, and where the slabs come from) */
+	ramfs_map_make();               /* (the first mount: IOKit's pageable map, if asked for; where the slabs come from) */
 	rm = kalloc_type(struct ramfs_mount, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	lck_mtx_init(&rm->rm_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
 	rm->rm_mp = mp;

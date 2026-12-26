@@ -555,8 +555,8 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `ramfs_map` | ramfs_map=1: the slabs of a map of ramfs's own, made at the first mount in the kernel's private data range (kmem_suballoc, as IOKit's pageable map: no guard objects in it, a slab given back free again at once), as big as memory (a quarter of the range at most); once full, of kernel_map. |
-| `ramfs_map_mb` | ramfs_map_mb=N: that map N megabytes (128 at least) instead of the machine's memory. |
+| `ramfs_map` | ramfs_map=1: the slabs of IOKit's pageable map first (IOMallocPageable's: a claim of its own of 1.5 GB outside the data ranges, a submap with no guard objects in it), ramfs_map_mb of it at most; then of kernel_map. |
+| `ramfs_map_mb` | ramfs_map_mb=N: how much of IOKit's pageable map ramfs may take, in megabytes (default 1024 of its 1536). |
 | `var_apfs` | var_apfs=0: /private/var is "ramfs" to fileproviderd as well, and Files has no "On My iPhone". |
 
 ### `bsd/vfs/vfs_attrlist.c`
