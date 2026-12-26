@@ -1,0 +1,459 @@
+/*
+ * K11A 38 08 0a only. Include in adreno.c after alioth_measure(). The caller
+ * owns display start/stop and VIG0. No concurrent flips or DSI writers while
+ * changing timing. Switch only after the firmware scanout and flip buffers
+ * have been checked, before publishing a new mode. On the way out restore
+ * VIG0 first, then call alioth_panel_restore() while its clocks are still on.
+ *
+ * Timings, DCS packets, PLL1, DRV2 and MMCX from the same board's measured
+ * iOS 16.5 path (alioth_dsi.c and umi_rpmh.c). No PLL programming or changes
+ * to the GIC, DSI link rate, DPU fetch addresses or shared DDR bandwidth votes.
+ */
+#ifndef HAKIOS_ALIOTH_PANEL_H
+#define HAKIOS_ALIOTH_PANEL_H
+#include "cmd_db.h"
+#include "rpmh.h"
+
+enum {
+	K11A_SYNC60 = 0x180085, K11A_SYNC120 = 0x180040,
+	K11A_MDP300 = 0x100403, K11A_MDP400 = 0x100402,
+	K11A_MDP_CMD = 0x20c8, K11A_MDP_CFG = 0x20cc,
+	K11A_DMA = 0x03c, K11A_LENGTH = 0x04c, K11A_INT = 0x110,
+	K11A_TPG = 0x15c, K11A_FIFO = 0x17c, K11A_RESET = 0x1ec,
+	K11A_MMCX = 0x30080, K11A_ACTIVE1 = 0x2a0, K11A_CMD_STATUS = 0x3c
+};
+
+struct alioth_panel_sample {
+	uint32_t edges, sent, periods, period_us;
+	uint64_t us;
+};
+
+struct alioth_panel {
+	const char *error;
+	struct alioth_display display;
+	vm_offset_t cc, dsi, tcs;
+	uint32_t sync, cfg, irq, length, level, packets;
+	uint32_t version, ctrl, dma, trig, tpg, pll, rcg, solver, geometry, int_ctrl;
+	struct alioth_panel_sample before, after, restored;
+	bool tried, voted, quarantined, active;
+	volatile bool pending, panel_changed, fifo_dirty;
+};
+
+/* adreno.c uses exact ldr/str forms. Boundaries between devices and
+ * commands also need device barriers, including on the single-CPU exit. */
+static inline void
+k11a_write(vm_offset_t reg, uint32_t value)
+{
+#ifndef HAKIOS_MMIO_TEST
+	__asm__ volatile("dmb oshst" ::: "memory");
+#endif
+	wr(reg, value);
+#ifndef HAKIOS_MMIO_TEST
+	__asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static inline bool
+k11a_live(const struct alioth_panel *p)
+{
+	return alioth_clocked(&p->display) && rd(p->display.gdsc) != 0xffffffffu &&
+	    (rd(p->cc + 0x200c) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE;
+}
+
+static inline bool
+k11a_pll(const struct alioth_panel *p)
+{
+	/* Lucid PLL1: locked, output enabled, 19.2 MHz * (31 + 1/4). */
+	return k11a_live(p) && (rd(p->cc + 0x1000) & 0x80000001u) == 0x80000001u &&
+	    (rd(p->cc + 0x1004) & 0xffff) == 31 && (rd(p->cc + 0x1040) & 0xffff) == 0x4000;
+}
+
+/* K11A's write pointer climbs to 2400 and holds until the next
+ * transfer. Use that independent observation to reject a frozen or
+ * implausible counter even when the TE count field stays at zero. */
+static bool
+k11a_period(struct alioth_panel *p, struct alioth_panel_sample *s, uint32_t hz)
+{
+	uint64_t start = now_us(), last = 0;
+	uint32_t total = 0, previous = 0;
+	for (unsigned i = 0; i < 1500; i++) {
+		if (!k11a_live(p)) return false;
+		uint32_t line = rd(p->display.intf + 0x2b0) & 0xffff;
+		uint64_t now = now_us();
+		if (line > 2400) return false;
+		if (now - start > 60000) break;
+		if (previous == 2400 && line < 128) {
+			if (last) {
+				uint64_t interval = now - last;
+				if (interval * (hz - 5) >= 1000000 || interval * (hz + 6) <= 1000000) return false;
+				total += (uint32_t)interval;
+				s->periods++;
+			}
+			last = now;
+		}
+		previous = line;
+		spin_us(40);
+	}
+	if (s->periods) s->period_us = total / s->periods;
+	return s->periods >= (hz == 120 ? 4u : 2u);
+}
+
+static bool
+k11a_sample(struct alioth_panel *p, struct alioth_panel_sample *s, uint32_t hz, bool exiting)
+{
+	vm_offset_t i = p->display.intf;
+	if (!k11a_live(p)) return false;
+	uint32_t edges = rd(i + 0x298) >> 16, sent = rd(i + 0xac);
+	uint64_t start = now_us();
+	/* Keep the loader path bounded, with interrupts off. */
+	if (exiting) spin_us(68000);
+	else sleep_ms(500);
+	if (!k11a_live(p)) return false;
+	s->edges = ((rd(i + 0x298) >> 16) - edges) & 0xffff;
+	s->sent = rd(i + 0xac) - sent;
+	s->us = now_us() - start;
+	if (exiting) return s->us >= 68000 && s->us <= 76000 && s->sent >= 3 && s->sent <= 5;
+	/* The high half of 0x298 stayed zero even at 61 transfers in 501 ms
+	 * on K11A. A nonzero edge count must agree with INTF_FRAME_COUNT.
+	 * With TE from the pin and autorefresh=1, count transfers, not UI frames. */
+	uint32_t diff = s->edges > s->sent ? s->edges - s->sent : s->sent - s->edges;
+	return s->us >= 450000 && s->us <= 1000000 && (!s->edges || diff <= 1) &&
+	    (uint64_t)s->sent * 1000000 >= (hz - 4) * s->us &&
+	    (uint64_t)s->sent * 1000000 <= (hz + 5) * s->us &&
+	    k11a_period(p, s, hz);
+}
+
+/* Never use a hard-coded voltage index. The measured command database has
+ * a 32-byte table, containing 0,64,128,192,256,384 and padding. A different
+ * layout, an alias, a changed address or an unaudited level is diagnostic only. */
+static bool
+k11a_nom(const struct cmd_db_header *db, uint32_t size, uint32_t *index)
+{
+	static const uint16_t corners[16] = { 0, 64, 128, 192, 256, 384 };
+	unsigned matches = 0;
+	if (!db || size != 0x20000 || !hakios_cmd_db_valid(db) || db->version != 1 || (db->reserved & 1)) return false;
+	for (unsigned s = 0; s < CMD_DB_SLAVES; ++s) {
+		const struct cmd_db_slave *slave = &db->slave[s];
+		if (!slave->id) continue;
+		if (slave->id < CMD_DB_ARC || slave->id > CMD_DB_BCM || (slave->header_offset & 3) ||
+		    slave->count > CMD_DB_MOST_ENTRIES || slave->data_offset > size - sizeof(*db)) return false;
+		for (unsigned j = 0; j < slave->count; ++j) {
+			const struct cmd_db_entry *entry = hakios_cmd_db_entry(db, size, s, j);
+			if (!entry) return false;
+			if (memcmp(entry->id, "mmcx.lvl", 8)) continue;
+			unsigned length;
+			const uint8_t *data = hakios_cmd_db_data(db, size, s, entry, &length);
+			if (++matches > 1 || slave->id != CMD_DB_ARC || entry->address != K11A_MMCX ||
+			    !data || length != sizeof(corners) || memcmp(data, corners, sizeof(corners))) return false;
+		}
+	}
+	if (matches != 1) return false;
+	for (unsigned i = 0; i < 16; i++) {
+		if (corners[i] == 256) {
+			*index = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+k11a_sync(vm_offset_t addr, uint32_t value)
+{
+	k11a_write(addr, value);
+	for (unsigned i = 0; i < 1000; i++) {
+		if (rd(addr) == value) return true;
+		spin_us(1);
+	}
+	return false;
+}
+
+/* Require both ACTIVE slots idle under the common lock. Use only the second
+ * so an indeterminate command never leaves the generic clients' slot busy. */
+static bool
+k11a_slots(vm_offset_t tcs)
+{
+	if (rd(tcs + TCS_IRQ_ENABLE) == 0xffffffffu || (rd(tcs + TCS_IRQ_STATUS) & 3)) return false;
+	for (unsigned n = 0; n < 2; ++n) {
+		vm_offset_t slot = tcs + n * K11A_ACTIVE1;
+		if (rd(slot + TCS_STATUS) != 1 || (rd(slot + TCS_CONTROL) & ~TCS_CONTROL_ENABLE) ||
+		    rd(slot + TCS_WAIT_FOR_COMPLETION) || rd(slot + TCS_CMD_ENABLE)) return false;
+	}
+	return true;
+}
+
+/* board/rpmh.h's normal sender enables completion IRQs and can reuse the
+ * first slot after a timeout. Here require the stronger 16.5 conditions.
+ * Mask only our source. With no IRQ latch, require observed progress before
+ * trusting the command status. Never retry or dismantle an uncertain TCS. */
+static bool
+k11a_vote_locked(struct alioth_panel *p)
+{
+	vm_offset_t base = p->tcs, slot = base + K11A_ACTIVE1;
+	if (!k11a_slots(base) || p->quarantined) return false;
+	uint32_t irq = rd(base + TCS_IRQ_ENABLE), control = rd(slot + TCS_CONTROL);
+	p->quarantined = true;
+	if (!k11a_sync(base + TCS_IRQ_ENABLE, irq & ~2u)) return false;
+	if (!k11a_slots(base)) {
+		p->quarantined = !k11a_sync(base + TCS_IRQ_ENABLE, (rd(base + TCS_IRQ_ENABLE) & ~2u) | (irq & 2));
+		return false;
+	}
+	if (!k11a_sync(slot + TCS_CMD_MSGID(0), MSGID_WRITE_4_BYTES | MSGID_RESPONSE) ||
+	    !k11a_sync(slot + TCS_CMD_ADDR(0), K11A_MMCX) || !k11a_sync(slot + TCS_CMD_DATA(0), p->level) ||
+	    !k11a_sync(slot + TCS_WAIT_FOR_COMPLETION, 1) || !k11a_sync(slot + TCS_CMD_ENABLE, 1) ||
+	    !k11a_sync(slot + TCS_CONTROL, 0) || !k11a_sync(slot + TCS_CONTROL, TCS_CONTROL_ENABLE)) return false;
+	k11a_write(slot + TCS_CONTROL, TCS_CONTROL_ENABLE | TCS_CONTROL_TRIGGER);
+	bool progress = false, done = false;
+	for (unsigned i = 0; i < 100000; ++i) {
+		uint32_t idle = rd(slot + TCS_STATUS), cmd = rd(slot + K11A_CMD_STATUS), pending = rd(base + TCS_IRQ_STATUS);
+		if (idle == 0xffffffffu || cmd == 0xffffffffu || pending == 0xffffffffu) break;
+		bool complete = (cmd & 0x10100) == 0x10100;
+		progress |= !idle || !complete;
+		if (idle == 1 && complete && (progress || (pending & 2))) {
+			done = true;
+			break;
+		}
+		spin_us(1);
+	}
+	if (!done) return false;
+	p->voted = true;
+	if (!k11a_sync(slot + TCS_CONTROL, TCS_CONTROL_ENABLE) || !k11a_sync(slot + TCS_CONTROL, control) ||
+	    !k11a_sync(slot + TCS_CMD_ENABLE, 0) || !k11a_sync(slot + TCS_WAIT_FOR_COMPLETION, 0)) return false;
+	k11a_write(base + TCS_IRQ_CLEAR, 2);
+	if ((rd(base + TCS_IRQ_STATUS) & 2) ||
+	    !k11a_sync(base + TCS_IRQ_ENABLE, (rd(base + TCS_IRQ_ENABLE) & ~2u) | (irq & 2))) return false;
+	p->quarantined = false;
+	return true;
+}
+
+static bool
+k11a_update_idle(struct alioth_panel *p)
+{
+	for (unsigned i = 0; i < 500; ++i) {
+		if (!k11a_live(p)) return false;
+		if (rd(p->cc + K11A_MDP_CMD) == 0) return true;
+		spin_us(1);
+	}
+	return false;
+}
+
+static bool
+k11a_clock(struct alioth_panel *p, uint32_t cfg)
+{
+	if (!k11a_pll(p) || !k11a_update_idle(p)) return false;
+	uint32_t old = rd(p->cc + K11A_MDP_CFG);
+	if ((old != K11A_MDP300 && old != K11A_MDP400) || (cfg == K11A_MDP400 && !p->voted)) return false;
+	k11a_write(p->cc + K11A_MDP_CFG, cfg);
+	if (!k11a_live(p) || rd(p->cc + K11A_MDP_CFG) != cfg) return false;
+	k11a_write(p->cc + K11A_MDP_CMD, 1);
+	return k11a_update_idle(p) && k11a_pll(p) && rd(p->cc + K11A_MDP_CFG) == cfg;
+}
+
+static bool
+k11a_dsi(struct alioth_panel *p)
+{
+	return k11a_live(p) && rd(p->dsi) == 0x20040000 && rd(p->dsi + 4) == 0x1f5 &&
+	    rd(p->dsi + K11A_DMA) == 0x14000000 && rd(p->dsi + 0x84) == 4;
+}
+
+static bool
+k11a_idle(struct alioth_panel *p)
+{
+	for (unsigned i = 0; i < 1000; ++i) {
+		if (!k11a_live(p)) return false;
+		uint32_t status = rd(p->dsi + 8);
+		if (!(status & 6)) return true;
+		if ((status & 2) && i >= 249) return false;
+		spin_us(20);
+	}
+	return false;
+}
+
+static bool
+k11a_cleanup(struct alioth_panel *p)
+{
+	if (!p->fifo_dirty) return true;
+	if (!k11a_dsi(p) || !k11a_idle(p)) return false;
+	vm_offset_t d = p->dsi;
+	uint32_t irq = rd(d + K11A_INT);
+	if ((irq & 0xaaaaaaaau) != p->irq) return false;
+	k11a_write(d + K11A_INT, p->irq | 1);
+	k11a_write(d + K11A_TPG, 0);
+	k11a_write(d + K11A_RESET, 1);
+	spin_us(1);
+	if (!k11a_live(p)) return false;
+	k11a_write(d + K11A_RESET, 0);
+	k11a_write(d + K11A_LENGTH, p->length);
+	if (!k11a_live(p) || rd(d + K11A_LENGTH) != p->length || rd(d + K11A_TPG) ||
+	    (rd(d + K11A_INT) & 1)) return false;
+	p->fifo_dirty = false;
+	return true;
+}
+
+/* The K11A timing sets use LP 0x39 long packets even for two-byte
+ * commands. The firmware's DMA and trigger already have the required
+ * settings. The status bits are W1C. Do not acknowledge another event. */
+static bool
+k11a_packet(struct alioth_panel *p, uint32_t payload, unsigned length)
+{
+	vm_offset_t d = p->dsi;
+	if (!k11a_dsi(p) || !k11a_idle(p) || rd(d + K11A_TPG) || rd(d + K11A_LENGTH) != p->length ||
+	    (rd(d + K11A_INT) & 0xabaaaaabu) != p->irq) return false;
+	p->fifo_dirty = true;
+	k11a_write(d + K11A_TPG, 0x30006);
+	k11a_write(d + K11A_FIFO, 0xc0390000u | length);
+	k11a_write(d + K11A_FIFO, payload);
+	k11a_write(d + K11A_LENGTH, 8);
+	if (!k11a_live(p) || rd(d + K11A_LENGTH) != 8 || (rd(d + 8) & 6)) return false;
+	p->panel_changed = true;
+	k11a_write(d + 0x90, 1);
+	bool done = false;
+	for (unsigned i = 0; i < 1250; ++i) {
+		if (!k11a_live(p)) return false;
+		uint32_t irq = rd(d + K11A_INT);
+		if (irq & (1u << 24)) break;
+		if (irq & 1) {
+			done = true;
+			break;
+		}
+		spin_us(20);
+	}
+	if (!k11a_cleanup(p) || !done) return false;
+	++p->packets;
+	return true;
+}
+
+static bool
+k11a_timing(struct alioth_panel *p, bool fast)
+{
+	/* Little-endian payload words in the exact order of the panel DT.
+	 * If any vendor command fails, still try both closing commands. */
+	if (!k11a_packet(p, fast ? 0x1060 : 0x0060, 2)) return false;
+	bool ok = k11a_packet(p, 0x5a5af0, 3) && k11a_packet(p, 0x5a5afc, 3) &&
+	    k11a_packet(p, 0x16b0, 2) && k11a_packet(p, 0x2ed1, 2);
+	if (p->fifo_dirty && !k11a_cleanup(p)) return false;
+	if (!k11a_packet(p, 0xa5a5fc, 3)) ok = false;
+	if (p->fifo_dirty && !k11a_cleanup(p)) return false;
+	if (!k11a_packet(p, 0xa5a5f0, 3)) ok = false;
+	return ok;
+}
+
+static bool
+k11a_tear(struct alioth_panel *p, uint32_t sync)
+{
+	if (!k11a_live(p)) return false;
+	vm_offset_t i = p->display.intf;
+	uint32_t old = rd(i + 0x288);
+	if ((old != K11A_SYNC60 && old != K11A_SYNC120) || rd(i + 0x2b4) != 0x80000001u) return false;
+	k11a_write(i + 0x288, sync);
+	return k11a_live(p) && rd(i + 0x288) == sync;
+}
+
+/* No locks, sleeps, allocations, RPMh or console here. An incomplete
+ * restore keeps pending set and the fast clock until 60 Hz is confirmed.
+ * MMCX is a shared ACTIVE vote held to reset as on the verified 16.5 path.
+ * Neither zero nor any other previous aggregate vote is known to be safe. */
+static inline bool
+alioth_panel_restore(struct alioth_panel *p)
+{
+	if (!p->pending) return true;
+	p->active = false;
+	if (!k11a_cleanup(p)) return false;
+	if (p->panel_changed) {
+		if (!k11a_timing(p, false) || !k11a_tear(p, p->sync)) return false;
+		spin_us(50000);
+		if (!k11a_sample(p, &p->restored, 60, true)) return false;
+		p->panel_changed = false;
+	}
+	if (!k11a_clock(p, p->cfg)) return false;
+	p->pending = false;
+	return true;
+}
+
+static bool
+k11a_registers(struct alioth_panel *p)
+{
+	vm_offset_t i = p->display.intf, d = p->dsi;
+	return k11a_pll(p) && rd(p->cc + K11A_MDP_CMD) == 0 && rd(p->cc + K11A_MDP_CFG) == K11A_MDP300 &&
+	    rd(i) == 0 && rd(i + 0x288) == K11A_SYNC60 && rd(i + 0x28c) == 0xffff &&
+	    rd(i + 0x294) == 2400 && rd(i + 0x2a0) == 2400 && rd(i + 0x2b4) == 0x80000001 &&
+	    k11a_dsi(p) && !rd(d + K11A_TPG) && !(rd(d + K11A_INT) & 0x01000001) &&
+	    rd(d + K11A_LENGTH) <= 64 && k11a_idle(p);
+}
+
+/* Mode 0 is inert. Mode 1 only reads. Mode 120 requires safe page flips
+ * and backlight=0 so the DSI FIFO is exclusively ours. A single attempt
+ * per boot: no new request after an uncertain RPMh transaction. */
+static inline bool
+alioth_panel_start(struct alioth_panel *p, const struct hakios_board *b, const struct alioth_display *display,
+    unsigned mode, bool flips_ready)
+{
+	uint32_t light = 0;
+	if (mode == 0 || p->tried) return false;
+	p->tried = true;
+	p->error = "layout";
+	if ((mode != 1 && mode != 120) || !display || !alioth_layout(b) || b->clocks.dispcc_mdss_mdp_cbcr != 0x200c ||
+	    b->rpmh.rsc != 0x18220000 || b->rpmh.tcs_offset != 0xd00 ||
+	    b->rpmh.cmd_db != 0x80860000 || b->rpmh.cmd_db_size != 0x20000 ||
+	    !display->intf || !display->gdsc || !alioth_clocked(display)) return false;
+	p->error = "needs flips and exclusive DSI";
+	if (mode == 120 && (!flips_ready || !PE_parse_boot_argn("backlight", &light, sizeof(light)) || light)) return false;
+	p->display = *display;
+	p->cc = display->gdsc - b->clocks.dispcc_mdss_gdscr;
+	p->error = "unmapped";
+	p->dsi = ml_io_map(b->backlight.dsi, 0x400);
+	vm_offset_t rsc = ml_io_map(b->rpmh.rsc, 0x4000);
+	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
+	if (!p->dsi || !rsc || !db) return false;
+	p->tcs = rsc + b->rpmh.tcs_offset;
+	p->error = "DRV2 or MMCX";
+	p->solver = rd(rsc + 4);
+	p->geometry = rd(rsc + 0xc);
+	if (rd(rsc) != 0x20000 || p->solver != 0x4010100 || p->geometry != 0x800c8104u ||
+	    !k11a_nom(db, b->rpmh.cmd_db_size, &p->level)) return false;
+	p->error = "firmware state";
+	if (!k11a_live(p)) return false;
+	p->version = rd(p->dsi);
+	p->ctrl = rd(p->dsi + 4);
+	p->dma = rd(p->dsi + K11A_DMA);
+	p->trig = rd(p->dsi + 0x84);
+	p->tpg = rd(p->dsi + K11A_TPG);
+	p->pll = rd(p->cc + 0x1000);
+	p->rcg = rd(p->cc + K11A_MDP_CMD);
+	p->sync = rd(display->intf + 0x288);
+	p->cfg = rd(p->cc + K11A_MDP_CFG);
+	p->int_ctrl = rd(p->dsi + K11A_INT);
+	p->irq = p->int_ctrl & 0xaaaaaaaau;
+	p->length = rd(p->dsi + K11A_LENGTH);
+	if (p->sync != K11A_SYNC60 || p->cfg != K11A_MDP300 || p->length > 64 || !k11a_registers(p)) return false;
+	p->error = "60 Hz baseline";
+	if (!k11a_sample(p, &p->before, 60, false) || !k11a_registers(p)) return false;
+	if (mode == 1) {
+		p->error = "read-only";
+		return false;
+	}
+	p->error = "MMCX vote";
+	hakios_rpmh_lock();
+	bool ok = k11a_vote_locked(p);
+	hakios_rpmh_unlock();
+	if (!ok) return false;
+	p->error = "firmware changed";
+	if (!k11a_registers(p)) return false;
+	p->pending = true;
+	p->error = "MDP 400 MHz";
+	if (!k11a_clock(p, K11A_MDP400)) goto restore;
+	p->error = "K11A timing";
+	if (!k11a_timing(p, true) || !k11a_tear(p, K11A_SYNC120)) goto restore;
+	sleep_ms(50);
+	p->error = "120 Hz transfers";
+	if (!k11a_sample(p, &p->after, 120, false) || !k11a_pll(p) ||
+	    rd(p->cc + K11A_MDP_CMD) || rd(p->cc + K11A_MDP_CFG) != K11A_MDP400 ||
+	    rd(display->intf + 0x288) != K11A_SYNC120 || rd(display->intf + 0x2b4) != 0x80000001u) goto restore;
+	p->active = true;
+	p->error = NULL;
+	return true;
+restore:
+	(void)alioth_panel_restore(p);
+	return false;
+}
+#endif

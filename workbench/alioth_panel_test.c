@@ -1,0 +1,329 @@
+/* K11A timing and MMCX guards. No register mappings outside this model. */
+#include "fakekernel.h"
+#include "board/board.h"
+#include "board/time.h"
+#include "board/cmd_db.h"
+#ifndef HAKIOS_MMIO_TEST
+#define HAKIOS_MMIO_TEST 1
+#endif
+#include "board/mmio.h"
+#include <assert.h>
+
+enum { CC = 0xaf00000, DSI = 0xae94000, INTF = 0xae6b800, RSC = 0x18220000, GCC = 0x10b00c,
+       TCS = RSC + 0xd00, SLOT = TCS + 0x2a0, CBCR_ENABLE = 1 };
+#define CBCR_OFF (1u << 31)
+
+struct alioth_display {
+	vm_offset_t gcc_ahb, gdsc, ahb, intf, vig, ctl;
+};
+
+static const struct alioth_display display = { GCC, CC + 0x3000, CC + 0x2080, INTF, 0xae05000, 0xae02000 };
+static const struct hakios_board sample_board = {
+	.name = "alioth", .soc = "sm8250", .clocks = { .dispcc_mdss_gdscr = 0x3000, .dispcc_mdss_mdp_cbcr = 0x200c },
+	.backlight = { .dsi = DSI }, .rpmh = { .rsc = RSC, .tcs_offset = 0xd00, .cmd_db = 0x80860000, .cmd_db_size = 0x20000 }
+};
+
+static bool alioth_layout(const struct hakios_board *b) { return b && !strcmp(b->name, "alioth"); }
+static bool alioth_clocked(const struct alioth_display *d) {
+	return rd(d->gcc_ahb) == 1 && (rd(d->gdsc) & (1u << 31)) && rd(d->ahb) == 1;
+}
+
+static uint32_t cc[4096], dsi[256], intf[256], rsc[4096], db[0x20000 / 4], bus;
+static uint64_t us;
+static bool locked, stale_vote, timeout_vote, stuck_rcg, no_fast, no_frames, te_run, te_bad, lost, stuck_dma, frozen;
+static unsigned votes, packets, edges, transfers, writes, fifo, fail_at, ignored, bad_mapping;
+static uint32_t words[2], sent[32], first_addr, first_data;
+static unsigned rpmh_seen, update_reads;
+
+static vm_offset_t
+ml_io_map(uint32_t addr, uint32_t size)
+{
+	assert((addr == RSC && size == 0x4000) || (addr == DSI && size == 0x400));
+	return bad_mapping == addr ? 0 : addr;
+}
+
+static vm_offset_t
+ml_io_map_wcomb(uint32_t addr, uint32_t size)
+{
+	assert(addr == 0x80860000 && size == sizeof(db));
+	return bad_mapping == addr ? 0 : (vm_offset_t)db;
+}
+
+static void
+advance(unsigned delta)
+{
+	us += delta;
+	if (delta < 50000) return;
+	bool fast = intf[0x288 / 4] == 0x180040;
+	unsigned n = (unsigned)((uint64_t)delta * (fast ? 122 : 60) / 1000000);
+	if (!no_frames) transfers += (no_fast && fast) ? n / 2 : n;
+	if (te_run) edges += te_bad ? n / 2 : n;
+}
+
+#define sleep_ms(n) advance((n) * 1000)
+#define spin_us(n) advance(n)
+#define now_us() us
+#include "board/alioth_panel.h"
+
+static uint32_t *
+reg(vm_offset_t a)
+{
+	assert(!(a & 3));
+	if (a == GCC) return &bus;
+	if (a >= RSC && a < RSC + sizeof(rsc)) return &rsc[(a - RSC) / 4];
+	assert(bus && "display access without the GCC branch");
+	if (a >= CC && a < CC + sizeof(cc)) return &cc[(a - CC) / 4];
+	if (a >= INTF && a < INTF + sizeof(intf)) return &intf[(a - INTF) / 4];
+	assert(a >= DSI && a < DSI + sizeof(dsi));
+	return &dsi[(a - DSI) / 4];
+}
+
+void hakios_rpmh_lock(void) { assert(!locked); locked = true; }
+void hakios_rpmh_unlock(void) { assert(locked); locked = false; }
+
+uint32_t
+hakios_test_rd(vm_offset_t a)
+{
+	if (a == INTF + 0x298) return (edges << 16) | 0xa72;
+	if (a == INTF + 0xac) return transfers;
+	if (a == INTF + 0x2b0) {
+		if (frozen) return 2400;
+		bool fast = intf[0x288 / 4] == K11A_SYNC120;
+		unsigned line = (unsigned)(us % (fast ? 8235 : 16667)) * 2400 / (fast ? 6480 : 8640);
+		return line > 2400 ? 2400 : line;
+	}
+	if (a == CC + K11A_MDP_CMD && update_reads && !stuck_rcg && !--update_reads) *reg(a) = 0;
+	if (a == SLOT + TCS_STATUS && rpmh_seen && !timeout_vote && !--rpmh_seen) {
+		*reg(a) = 1;
+		*reg(SLOT + K11A_CMD_STATUS) = 0x10101;
+	}
+	return *reg(a);
+}
+
+void
+hakios_test_wr(vm_offset_t a, uint32_t v)
+{
+	++writes;
+	if (a == ignored) return;
+	if (a >= RSC) {
+		assert(locked && (a == TCS || a == TCS + 8 || (a >= SLOT && a < SLOT + 0x40)));
+		if (a == TCS + 8) {
+			assert(v == 2);
+			*reg(TCS + 4) &= ~v;
+			return;
+		}
+		if (a == SLOT + TCS_CONTROL && (v & TCS_CONTROL_TRIGGER)) {
+			assert(!votes++ && *reg(SLOT + TCS_CMD_MSGID(0)) == 0x10108);
+			first_addr = *reg(SLOT + TCS_CMD_ADDR(0));
+			first_data = *reg(SLOT + TCS_CMD_DATA(0));
+			assert(first_addr == 0x30080 && first_data == 4 && !(*reg(TCS) & 2));
+			assert(*reg(SLOT + TCS_WAIT_FOR_COMPLETION) == 1 && *reg(SLOT + TCS_CMD_ENABLE) == 1);
+			if (!stale_vote) {
+				*reg(SLOT + TCS_STATUS) = 0;
+				rpmh_seen = 2;
+			}
+		}
+	} else if (a >= CC) {
+		assert(!locked && votes && (a == CC + K11A_MDP_CFG || a == CC + K11A_MDP_CMD));
+		if (a == CC + K11A_MDP_CMD) {
+			assert(v == 1);
+			update_reads = 3;
+		} else {
+			assert(v == K11A_MDP400 || v == K11A_MDP300);
+			if (v == K11A_MDP300) assert(*reg(INTF + 0x288) == K11A_SYNC60);
+		}
+	} else if (a == INTF + 0x288) {
+		assert(v == K11A_SYNC60 || v == K11A_SYNC120);
+		assert(*reg(CC + K11A_MDP_CFG) == K11A_MDP400);
+	} else {
+		assert(a >= DSI && a < DSI + sizeof(dsi));
+		assert(*reg(CC + K11A_MDP_CFG) == K11A_MDP400 && !*reg(CC + K11A_MDP_CMD));
+		switch (a - DSI) {
+		case K11A_INT:
+			assert(v == 0x81);
+			*reg(a) &= ~1u;
+			return;
+		case K11A_FIFO:
+			assert(fifo < 2);
+			words[fifo++] = v;
+			break;
+		case K11A_RESET:
+			if (v) fifo = 0;
+			break;
+		case 0x90:
+			assert(v == 1 && fifo == 2 && *reg(DSI + K11A_LENGTH) == 8);
+			assert(*reg(DSI + K11A_TPG) == 0x30006 && packets < 32);
+			assert(words[0] == (words[1] > 65535 ? 0xc0390003u : 0xc0390002u));
+			sent[packets++] = words[1];
+			if (packets != fail_at) *reg(DSI + K11A_INT) |= 1;
+			if (lost) bus = 0;
+			if (stuck_dma) dsi[2] |= 2;
+			break;
+		case K11A_TPG:
+		case K11A_LENGTH:
+			break;
+		default: assert(0);
+		}
+	}
+	if (a == DSI + 0x90 && lost) return;
+	*reg(a) = v;
+}
+
+static struct alioth_panel p;
+
+static void
+reset(void)
+{
+	p = (struct alioth_panel){0};
+	memset(cc, 0, sizeof(cc));
+	memset(intf, 0, sizeof(intf));
+	memset(dsi, 0, sizeof(dsi));
+	memset(rsc, 0, sizeof(rsc));
+	memset(db, 0, sizeof(db));
+	bus = 1; us = 0;
+	locked = stale_vote = timeout_vote = stuck_rcg = no_fast = no_frames = te_run = te_bad = lost = stuck_dma = frozen = false;
+	votes = packets = writes = fifo = fail_at = ignored = bad_mapping = update_reads = rpmh_seen = 0;
+	transfers = 0xfffffff0u;
+	edges = 0xfff0;
+	boot_args = "backlight=0";
+	*reg(CC + 0x3000) = 0x80000000;
+	*reg(CC + 0x2080) = *reg(CC + 0x200c) = 1;
+	*reg(CC + 0x1000) = 0xd9000005;
+	*reg(CC + 0x1004) = 31;
+	*reg(CC + 0x1040) = 0x4000;
+	*reg(CC + K11A_MDP_CFG) = K11A_MDP300;
+	*reg(INTF + 0x288) = K11A_SYNC60;
+	*reg(INTF + 0x28c) = 0xffff;
+	*reg(INTF + 0x294) = *reg(INTF + 0x2a0) = 2400;
+	*reg(INTF + 0x2b4) = 0x80000001;
+	*reg(DSI) = 0x20040000;
+	*reg(DSI + 4) = 0x1f5;
+	*reg(DSI + K11A_DMA) = 0x14000000;
+	*reg(DSI + 0x84) = 4;
+	*reg(DSI + K11A_INT) = 0x80;
+	*reg(DSI + K11A_LENGTH) = 4;
+	*reg(RSC) = 0x20000;
+	*reg(RSC + 4) = 0x4010100;
+	*reg(RSC + 0xc) = 0x800c8104;
+	*reg(TCS) = 7;
+	*reg(TCS + TCS_STATUS) = *reg(SLOT + TCS_STATUS) = 1;
+	*reg(SLOT + TCS_CONTROL) = TCS_CONTROL_ENABLE;
+	*reg(SLOT + K11A_CMD_STATUS) = 0x10101;
+	struct cmd_db_header *hdr = (struct cmd_db_header *)db;
+	hdr->version = 1; db[1] = 0xc0330db;
+	hdr->slave[0] = (struct cmd_db_slave){ .id = 3, .count = 1, .data_offset = 24 };
+	struct cmd_db_entry entry = { .id = "mmcx.lvl", .address = 0x30080, .length = 32 };
+	uint16_t levels[16] = { 0, 64, 128, 192, 256, 384 };
+	memcpy(hdr->data, &entry, sizeof(entry));
+	memcpy(hdr->data + 24, levels, sizeof(levels));
+}
+
+static bool start(void) { return alioth_panel_start(&p, &sample_board, &display, 120, true); }
+
+static void
+normal(bool counter)
+{
+	reset();
+	te_run = counter;
+	assert(start() && p.active && p.pending && p.voted && !p.quarantined && !p.error);
+	assert(p.before.sent == 30 && p.after.sent == 61 && p.after.edges == (counter ? 61u : 0u));
+	assert(p.before.period_us >= 16620 && p.before.period_us <= 16710);
+	assert(p.after.period_us >= 8190 && p.after.period_us <= 8280);
+	assert(*reg(TCS) == 7 && *reg(SLOT + TCS_CONTROL) == TCS_CONTROL_ENABLE && !locked);
+	assert(*reg(CC + K11A_MDP_CFG) == K11A_MDP400 && *reg(INTF + 0x288) == K11A_SYNC120);
+	assert(packets == 7 && !start() && alioth_panel_restore(&p));
+	assert(!p.active && !p.pending && p.voted && packets == 14);
+	unsigned n = writes;
+	assert(alioth_panel_restore(&p) && writes == n);
+	assert(*reg(CC + K11A_MDP_CFG) == K11A_MDP300 && *reg(INTF + 0x288) == K11A_SYNC60);
+	assert(*reg(DSI + K11A_TPG) == 0 && *reg(DSI + K11A_LENGTH) == 4 && *reg(DSI + K11A_INT) == 0x80);
+	const uint32_t commands[] = { 0x1060, 0x5a5af0, 0x5a5afc, 0x16b0, 0x2ed1, 0xa5a5fc, 0xa5a5f0 };
+	for (unsigned i = 0; i < 7; ++i) {
+		assert(sent[i] == commands[i] && sent[7+i] == (i ? commands[i] : 0x60));
+	}
+}
+
+static void
+guards(void)
+{
+	reset();
+	assert(!alioth_panel_start(&p, NULL, NULL, 0, false) && !writes && !p.tried);
+	assert(!alioth_panel_start(&p, &sample_board, &display, 1, false) && !writes && p.before.sent == 30);
+	reset();
+	assert(!alioth_panel_start(&p, &sample_board, &display, 120, false) && !writes);
+	reset(); boot_args = "backlight=2"; assert(!start() && !writes);
+	reset(); boot_args = ""; assert(!start() && !writes);
+	reset(); bus = 0; assert(!start() && !writes);
+	reset(); frozen = true; assert(!start() && !writes);
+	reset(); no_frames = true; assert(!start() && !writes);
+	reset(); te_run = te_bad = true; assert(!start() && !writes);
+	reset(); bad_mapping = RSC; assert(!start() && !writes);
+	reset(); bad_mapping = DSI; assert(!start() && !writes);
+	reset(); bad_mapping = 0x80860000; assert(!start() && !writes);
+	const uint32_t corrupt[] = { CC + 0x3000, CC + 0x2080, CC + 0x200c, CC + 0x1004, CC + 0x1040,
+	    CC + K11A_MDP_CMD, CC + K11A_MDP_CFG, DSI, DSI + 4, DSI + K11A_TPG, DSI + K11A_DMA, DSI + 0x84,
+	    DSI + K11A_INT, INTF + 0x288, INTF + 0x2b4, INTF + 0x294, RSC, RSC + 0xc, TCS + TCS_STATUS,
+	    TCS + TCS_CMD_ENABLE, SLOT + TCS_CONTROL, SLOT + TCS_WAIT_FOR_COMPLETION, TCS + TCS_IRQ_STATUS };
+	for (unsigned i = 0; i < sizeof(corrupt)/sizeof(corrupt[0]); ++i) {
+		reset(); *reg(corrupt[i]) ^= 1;
+		if (!i) *reg(corrupt[i]) = 0;
+		assert(!start() && !writes && !locked);
+	}
+	reset(); *reg(DSI + 8) = 2; assert(!start() && !writes);
+	reset(); *reg(DSI + 8) = 4; assert(!start() && !writes);
+	reset(); db[1] ^= 1; assert(!start() && !writes);
+	reset(); db[40] ^= 16; assert(!start() && !writes);
+	reset(); db[44] ^= 1; assert(!start() && !writes);
+	reset(); db[10] = db[2]; db[11] = db[3]; assert(!start() && !writes);
+}
+
+static void
+failures(void)
+{
+	reset(); stale_vote = true;
+	assert(!start() && !p.voted && p.quarantined && !p.pending && !packets && !locked && votes == 1);
+	assert(!start() && votes == 1 && !(*reg(TCS) & 2));
+	reset(); timeout_vote = true;
+	assert(!start() && p.quarantined && !packets && !p.voted && !locked);
+	reset(); ignored = SLOT + TCS_CMD_DATA(0);
+	assert(!start() && !votes && p.quarantined && !packets);
+	reset(); stuck_rcg = true;
+	assert(!start() && p.voted && !packets && p.pending);
+	stuck_rcg = false;
+	assert(alioth_panel_restore(&p) && !p.pending);
+	reset(); ignored = CC + K11A_MDP_CFG;
+	assert(!start() && !packets && !p.pending);
+	reset(); ignored = INTF + 0x288;
+	assert(!start() && packets == 14 && !p.pending);
+	reset(); no_fast = true;
+	assert(!start() && p.after.sent == 30 && !p.pending && packets == 14);
+	for (unsigned packet = 1; packet <= 7; ++packet) {
+		reset(); fail_at = packet;
+		assert(!start() && !p.pending && !p.active && p.voted && packets >= 8);
+		assert(sent[packets - 7] == 0x60 && sent[packets - 1] == 0xa5a5f0);
+		assert(*reg(INTF + 0x288) == K11A_SYNC60 && *reg(CC + K11A_MDP_CFG) == K11A_MDP300);
+	}
+	reset(); lost = true;
+	assert(!start() && p.pending && p.fifo_dirty && !bus);
+	bus = 1; lost = false;
+	assert(alioth_panel_restore(&p) && !p.pending);
+	reset(); stuck_dma = true;
+	assert(!start() && p.pending && p.fifo_dirty && packets == 1);
+	stuck_dma = false; *reg(DSI + 8) = 0;
+	assert(alioth_panel_restore(&p) && !p.pending);
+	reset(); assert(start());
+	fail_at = 8;
+	assert(!alioth_panel_restore(&p) && p.pending && *reg(CC + K11A_MDP_CFG) == K11A_MDP400);
+	assert(alioth_panel_restore(&p) && !p.pending);
+}
+
+int
+main(void)
+{
+	guards();
+	normal(false);
+	normal(true);
+	failures();
+	puts("alioth_panel_test: guards, active vote, timing, counters and rollback passed");
+	return 0;
+}
