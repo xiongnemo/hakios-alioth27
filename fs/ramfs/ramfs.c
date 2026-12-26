@@ -275,6 +275,26 @@ _Atomic uint64_t ramfs_slab_bytes;              /* pageable memory held for page
 
 extern bool hakios_vm_privileged(void);
 
+/*
+ * A slab not had, said the 1st, 2nd, 4th... time: which step failed, kmem_alloc's answer and who asked. On 12-26's
+ * iOS 27 boots of the alioth board writes were refused from ~277 s on ("page allocation failed ... spare 0" with
+ * 11106 of 253920 pages used), SpringBoard exiting on SQLITE_FULL each time it was started, and nothing said why
+ * ramfs_page_alloc had come back empty.
+ */
+static _Atomic uint64_t ramfs_slab_failures;
+
+static void
+ramfs_slab_failed(const char *what, kern_return_t kr, bool wait)
+{
+	uint64_t n = os_atomic_inc(&ramfs_slab_failures, relaxed);
+
+	if ((n & (n - 1)) == 0) {
+		printf("ramfs: no new slab (%llu times): %s (kmem_alloc %d), %s; %u slabs, %llu MB of them\n", n, what, kr,
+		    wait ? "for a writer, waiting" : "for the pager, not waiting", ramfs_nslabs,
+		    os_atomic_load(&ramfs_slab_bytes, relaxed) >> 20);
+	}
+}
+
 /* the slab holding ADDR, by its base (ramfs_slab_lock held) */
 static struct ramfs_slab *
 ramfs_slab_of(vm_offset_t addr, uint32_t *at)
@@ -342,10 +362,13 @@ ramfs_page_alloc(bool wait)
 	page = ramfs_slab_take(wait, &zero);
 	lck_mtx_unlock(&ramfs_slab_lock);
 	if (page == NULL) {
+		kern_return_t kr = KERN_SUCCESS;
+
 		/* a slab more: its memory is the VM's to give when touched, zero */
 		slab = wait ? kalloc_type(struct ramfs_slab, Z_WAITOK | Z_ZERO | Z_NOFAIL) : kalloc_type(struct ramfs_slab, Z_NOWAIT | Z_ZERO);
-		if (slab == NULL || kmem_alloc(kernel_map, &base, RAMFS_SLAB_PAGES * PAGE_SIZE,
-		    KMA_PAGEABLE | KMA_DATA_SHARED | (wait ? KMA_NONE : KMA_NOPAGEWAIT), VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
+		if (slab == NULL || (kr = kmem_alloc(kernel_map, &base, RAMFS_SLAB_PAGES * PAGE_SIZE,
+		    KMA_PAGEABLE | KMA_DATA_SHARED | (wait ? KMA_NONE : KMA_NOPAGEWAIT), VM_KERN_MEMORY_FILE)) != KERN_SUCCESS) {
+			ramfs_slab_failed(slab == NULL ? "its record not had" : "its memory refused", kr, wait);
 			if (slab != NULL) {
 				kfree_type(struct ramfs_slab, slab);
 			}
@@ -360,6 +383,7 @@ ramfs_page_alloc(bool wait)
 
 			if (more == NULL) {
 				lck_mtx_unlock(&ramfs_slab_lock);
+				ramfs_slab_failed("the table of slabs not grown", KERN_SUCCESS, wait);
 				kmem_free(kernel_map, base, RAMFS_SLAB_PAGES * PAGE_SIZE);
 				kfree_type(struct ramfs_slab, slab);
 				return NULL;
@@ -383,6 +407,7 @@ ramfs_page_alloc(bool wait)
 		page = ramfs_slab_take(wait, &zero);
 		lck_mtx_unlock(&ramfs_slab_lock);
 		if (page == NULL) {
+			ramfs_slab_failed("no page in the new slab", KERN_SUCCESS, wait);
 			return NULL;
 		}
 	}
@@ -924,8 +949,9 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 			/* Count every failure without flooding the console under pressure. */
 			uint64_t failures = ++rm->rm_alloc_failures;
 			if ((failures & (failures - 1)) == 0) {
-				printf("ramfs: page allocation failed (%llu total): inode %llu, offset %llu, spare %p, pages %llu/%llu\n",
-				    failures, node->rn_ino, off, *spare, rm->rm_pages, rm->rm_max_pages);
+				printf("ramfs: page allocation failed (%llu total): inode %llu, offset %llu, spare %p, pages %llu/%llu, %s\n",
+				    failures, node->rn_ino, off, *spare, rm->rm_pages, rm->rm_max_pages,
+				    can_wait ? "writing (refused: ENOSPC)" : "paging out (the page stays dirty)");
 			}
 			return ENOSPC;
 		}
