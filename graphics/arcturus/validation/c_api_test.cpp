@@ -514,6 +514,52 @@ TEST(c_api_texture_replace_and_read_convert_the_stride) {
     arcturus_engine_close(d);
 }
 
+TEST(c_api_lod_ranges_are_per_binding_and_preserve_the_sampler_and_resource_id) {
+    arcturus_engine_device* d = arcturus_engine_open_fake();
+    arcturus_engine_sampler_desc sd = {};
+    sd.min_filter = sd.mag_filter = sd.mip_filter = 1;
+    sd.normalized_coordinates = 1;
+    sd.max_anisotropy = 1;
+    sd.lod_min_clamp = 2.0f;
+    sd.lod_max_clamp = 3.0f;
+    sd.compare_function = 3;
+    sd.s_address = 5;
+    sd.border_color = 2;
+    auto* s = arcturus_engine_sampler_new(d, &sd);
+    CHECK(s);
+    if (s) {
+        const uint64_t id = arcturus_engine_sampler_resource_id(s);
+        uint32_t before[4];
+        memcpy(before, arcturus_engine_sampler_words(s), sizeof(before));
+        CHECK(id != 0);
+        CHECK_EQ(before[1] & 0xffffff00u, 0x20030000u);
+        auto* near = arcturus_engine_sampler_with_lod(s, 0, 1);
+        auto* far = arcturus_engine_sampler_with_lod(s, 1.5f, 3.4028235e38f);
+        CHECK(near && far);
+        CHECK(arcturus_engine_sampler_with_lod(s, 2, 1) == nullptr);
+        CHECK(arcturus_engine_sampler_with_lod(s, -1, 2) == nullptr);
+        CHECK(arcturus_engine_sampler_with_lod(s, 0, NAN) == nullptr);
+        CHECK(arcturus_engine_sampler_with_lod(nullptr, 0, 1) == nullptr);
+        CHECK_EQ(arcturus_engine_sampler_resource_id(s), id);
+        CHECK(memcmp(before, arcturus_engine_sampler_words(s), sizeof(before)) == 0);
+        arcturus_engine_sampler_free(s);
+        if (near && far) {
+            for (auto* b : {near, far}) {
+                CHECK_EQ(arcturus_engine_sampler_resource_id(b), 0u);
+                const uint32_t* w = arcturus_engine_sampler_words(b);
+                CHECK_EQ(w[0], before[0]);
+                CHECK_EQ(w[1] & 0xffu, before[1] & 0xffu);
+                CHECK_EQ(w[1] & 0xffffff00u, b == near ? 0x00010000u : 0x180fff00u);
+                CHECK_EQ(w[2], before[2]);
+                CHECK_EQ(w[3], before[3]);
+            }
+        }
+        arcturus_engine_sampler_free(near);
+        arcturus_engine_sampler_free(far);
+    }
+    arcturus_engine_close(d);
+}
+
 TEST(c_api_texture_dispatch) {
     std::vector<uint8_t> bc = readFile("out/host/kernels/tex_copy.bc");
     if (!arcturus_engine_has_compiler()) {

@@ -978,6 +978,20 @@ arcturus_engine_sampler* arcturus_engine_sampler_new(arcturus_engine_device*, co
     return r;
 }
 
+arcturus_engine_sampler* arcturus_engine_sampler_with_lod(const arcturus_engine_sampler* source, float minimum, float maximum) {
+    if (!source) {
+        failed("no sampler for an LOD binding");
+        return nullptr;
+    }
+    Sampler bound;
+    std::string why;
+    if (!samplerWithLod(source->sampler, minimum, maximum, &bound, &why)) {
+        failed(why);
+        return nullptr;
+    }
+    return new arcturus_engine_sampler{bound};
+}
+
 void arcturus_engine_sampler_free(arcturus_engine_sampler* s) { delete s; }
 const uint32_t* arcturus_engine_sampler_words(arcturus_engine_sampler* s) { return s->sampler.words; }
 

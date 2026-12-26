@@ -309,6 +309,8 @@ struct arcturus_engine_sampler_desc {
 };
 /* NULL with the reason for a mode not served (texture.hpp: makeSampler) */
 arcturus_engine_sampler *arcturus_engine_sampler_new(arcturus_engine_device *device, const struct arcturus_engine_sampler_desc *desc);
+/* Binding-local copy, released with sampler_free when rebound. It has no gpuResourceID of its own. */
+arcturus_engine_sampler *arcturus_engine_sampler_with_lod(const arcturus_engine_sampler *source, float minimum, float maximum);
 void arcturus_engine_sampler_free(arcturus_engine_sampler *sampler);
 const uint32_t *arcturus_engine_sampler_words(arcturus_engine_sampler *sampler);   /* the four TEX_SAMP dwords, for the tests */
 
