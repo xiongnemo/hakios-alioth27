@@ -92,6 +92,17 @@ With a host Mesa build (`tools/mk-mesa-host.sh`):
 make test MESA=1 -j4
 ```
 
+### Completion handlers
+
+The experimental `metal_async=ArcAsync` setting moves source-library and render/compute pipeline
+completion-handler requests from ArcAsync onto a worker queue. A comma-separated list names more
+processes. Use `metal_async=1` for all processes or omit the option for inline delivery. The synchronous
+error-returning entry points keep their original behavior. The plug-in copies mutable descriptors, source
+and compile options before submission. A completed request delivers its state or error once on a worker.
+
+Use `metal_fps` for slow main-thread calls and `metal_phases=1` for compiler timings. Moving a callback
+off the calling thread can shorten that thread's stall even when compiling the source takes just as long.
+
 ### Compile timings
 
 Use `metal_phases=1` in the boot arguments for a local diagnostic run. Each `compile phases:` line
