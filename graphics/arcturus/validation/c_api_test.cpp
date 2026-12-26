@@ -662,7 +662,20 @@ TEST(c_api_program_and_draw) {
     CHECK_EQ(arcturus_engine_program_resource_count(p, 2), 0u);
     char state[128];
     arcturus_engine_program_color_info(p, 0, state, sizeof(state));
-    CHECK(std::strstr(state, "fb=0 mask=f blend=0 rgb=0:1,0 a=0:1,0") != nullptr);
+    CHECK(std::strstr(state, "fb=0 mask=f blend=0 rgb=0:1,0 a=0:1,0 fetch=0") != nullptr);
+    CHECK_EQ(arcturus_engine_program_color_reads(p), 0u);
+    // A fetch of colour 0 through internal slot 0. The shader's fbRead is shared by all its outputs.
+    auto fbBc = readFile("out/host/kernels/tri_fb_fs.bc");
+    auto* fb = arcturus_engine_program_new_bitcode(vsBc.data(), vsBc.size(), fbBc.data(), fbBc.size(), 70);
+    CHECK(fb != nullptr);
+    if (fb != nullptr) {
+        CHECK_EQ(arcturus_engine_program_color_reads(fb), 1u);
+        arcturus_engine_program_color_info(fb, 0, state, sizeof(state));
+        CHECK(std::strstr(state, "fb=1 ") && std::strstr(state, "fetch=1"));
+        arcturus_engine_program_color_info(fb, 1, state, sizeof(state));
+        CHECK(std::strstr(state, "fb=1 ") && std::strstr(state, "fetch=0"));
+        arcturus_engine_program_free(fb);
+    }
     CHECK_EQ(arcturus_engine_program_set_blend_at(p, 1, 1, 0, 2, 1, 5, 4, 7, 0x9), 0);
     arcturus_engine_program_color_info(p, 1, state, sizeof(state));
     CHECK(std::strstr(state, "fb=0 mask=9 blend=1 rgb=0:1,5 a=2:4,7") != nullptr);

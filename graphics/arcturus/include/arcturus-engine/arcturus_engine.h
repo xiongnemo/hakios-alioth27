@@ -426,6 +426,7 @@ unsigned arcturus_engine_program_color_writes(arcturus_engine_program *program);
 
 /* Bounded, single-line diagnostics, for metal_color=NAME. No addresses or resource contents. The texture describes
  * its sampling view, including any swizzle; the pipeline describes OUTPUT after specialization, in Metal's enums. */
+unsigned arcturus_engine_program_color_reads(arcturus_engine_program *program);  /* framebuffer fetch targets only */
 void arcturus_engine_texture_color_info(arcturus_engine_texture *texture, char *out, size_t size);
 void arcturus_engine_program_color_info(arcturus_engine_program *program, unsigned output, char *out, size_t size);
 

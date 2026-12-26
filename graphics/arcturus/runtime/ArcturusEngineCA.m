@@ -3130,6 +3130,18 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
  * while a colour trace needs only the shader entry point and the formats the encoder actually binds. */
 static bool hm_color_on, hm_vertex_log_on;
 static char hm_color_match[64];
+static enum hm_fb_path { HM_FB_AUTO, HM_FB_SYSMEM, HM_FB_GMEM } hm_fb_path;
+
+/* One exact process. Keep the others on their usual policy, including the compositor that displays the
+ * result. A malformed or truncated argument must not change rendering. */
+static enum hm_fb_path
+hm_color_fb_path(const char *arg, const char *name)
+{
+	if (name == NULL || !*name || arg == NULL) return HM_FB_AUTO;
+	if (strncmp(arg, "sysmem:", 7) == 0 && strcmp(arg + 7, name) == 0) return HM_FB_SYSMEM;
+	if (strncmp(arg, "gmem:", 5) == 0 && strcmp(arg + 5, name) == 0) return HM_FB_GMEM;
+	return HM_FB_AUTO;
+}
 
 static void
 hm_color_init(void)
@@ -3141,6 +3153,17 @@ hm_color_init(void)
 		char list[256];
 
 		if (name == NULL || !*name) return;
+		if (hm_boot_arg_value("metal_fb=", list, sizeof(list)) && strlen(list) < sizeof(list) - 1) {
+			hm_fb_path = hm_color_fb_path(list, name);
+			if (hm_fb_path == HM_FB_GMEM && !hm_gmem_on()) {
+				hm_print("metal-color: metal_fb=gmem ignored with metal_gmem=0\n");
+				hm_fb_path = HM_FB_AUTO;
+			}
+			if (hm_fb_path != HM_FB_AUTO) {
+				hm_print("metal-color: this process uses %s\n", hm_fb_path == HM_FB_GMEM ?
+				    "GMEM wherever eligible (no threshold or tuner)" : "sysmem only");
+			}
+		}
 		hm_color_on = hm_boot_arg_value("metal_color=", list, sizeof(list)) && hm_listed(list, name);
 		hm_vertex_log_on = hm_boot_arg_value("metal_vertex_log=", list, sizeof(list)) && hm_listed(list, name);
 		if (hm_color_on) {
@@ -3212,10 +3235,12 @@ hm_color_trace(const char *name, arcturus_engine_program *program, const struct 
 		if (pass) {
 			const unsigned writes = arcturus_engine_program_color_writes(program);
 
-			[line appendFormat:@" writes=%x", writes];
+			const unsigned reads = arcturus_engine_program_color_reads(program);
+
+			[line appendFormat:@" writes=%x reads=%x", writes, reads];
 			for (unsigned i = 0; i < 8; i++) {
 				arcturus_engine_texture *rt = i ? pass->more[i - 1].texture : pass->color0;
-				if (rt == NULL || !(writes & (1u << i))) continue;
+				if (rt == NULL || !((writes | reads) & (1u << i))) continue;
 				arcturus_engine_texture_color_info(rt, tex, sizeof(tex));
 				arcturus_engine_program_color_info(program, i, state, sizeof(state));
 				[line appendFormat:@" out%u=%s load=%u %s", i, tex, i ? pass->more[i - 1].load_action : pass->load_action, state];
@@ -7403,16 +7428,17 @@ hm_touch_lat_on(void)
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
 		/* The draw threshold selects passes only after GMEM has been enabled. */
-		const BOOL gmem = hm_gmem_on();
+		const BOOL gmem = hm_gmem_on() && hm_fb_path != HM_FB_SYSMEM;
+		const unsigned minDraws = hm_fb_path == HM_FB_GMEM ? 0u : hm_gmem_draws();
 		const BOOL binning = gmem && hm_binning_on();
 		arcturus_engine_cb_set_gmem(_cb, gmem);
-		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
+		arcturus_engine_cb_set_gmem_min_draws(_cb, minDraws);
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
 		arcturus_engine_cb_set_gmem_binning(_cb, binning);
 		if (hm_fps_on()) {
 			static dispatch_once_t report;
 			dispatch_once(&report, ^{
-				hm_print("first command buffer: gmem=%d binning=%d min_draws=%u\n", (int)gmem, (int)binning, hm_gmem_draws());
+				hm_print("first command buffer: gmem=%d binning=%d min_draws=%u\n", (int)gmem, (int)binning, minDraws);
 			});
 		}
 		if (hm_sync_prog() >= 0) {
@@ -7435,7 +7461,7 @@ hm_touch_lat_on(void)
 		 */
 		arcturus_engine_cb_set_gmem_off(_cb, hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u));
 		arcturus_engine_cb_set_statics_exclude(_cb, hm_statics_exclude());
-		arcturus_engine_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
+		arcturus_engine_cb_set_gmem_tuned(_cb, hm_fb_path != HM_FB_GMEM && (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 		arcturus_engine_cb_set_profile_draws(_cb, hm_fps_draws());
 	}
 	_owesSlot = YES;

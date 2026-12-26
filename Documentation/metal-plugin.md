@@ -192,16 +192,29 @@ value of `metal_color` is a comma-separated list of exact process names. The plu
 4096 matching draws and dispatches per process. Add `metal_color_match=custom_effect` to narrow it to program
 names containing that string, or `metal_color_match=ci_` for Core Image kernels. Both diagnostics are off by default.
 
-- `outN` names a written target and `tN` a bound fragment or compute texture. Dimensions and Metal format are
+- `writes` and `reads` are hexadecimal attachment masks for colour writes and framebuffer fetch. `outN` names an
+  attached target in either mask. `fetch` on that target is a hexadecimal mask of the internal texture slots
+  used for the fetch, so `fetch=4` means slot 2. `fb` applies to the entire fragment stage. The separate
+  `tN` entries are fragment or compute textures bound by the app. Dimensions and Metal format are
   followed by the channel selectors of the sampling view (`rgb1` supplies constant alpha one). `+srgb` records the
   hardware sRGB bit. Bound textures may go unused. A compute binding may be a destination. The trace does no
   pixel readback and cannot infer the colour profile of the source image.
-- `half` describes the compiled fragment output, `fb` a shader reading the framebuffer, `mask` the Metal colour
-  write mask. With blending enabled, `rgb` and `a` give operation, source and destination factor in Metal's enum
+- `half` describes the compiled fragment output. `mask` gives the Metal colour write mask, with `c` selecting
+  red and green. With blending enabled, `rgb` and `a` give operation, source and destination factor in Metal's enum
   values. Thus `rgb=0:1,5` adds the source to the destination scaled by one minus source alpha.
 - Separately, `metal_vertex_log=SpringBoard` includes a sanitised pipeline label and fragment name in at most
   12 `metal-vertex:` lines for descriptors lacking a vertex function. Use only for local diagnostics since these
   strings come from the application. The normal pipeline error is unchanged.
+
+To compare tile and system memory on the same scene, leave `metal_gmem=1` and all other settings unchanged.
+Boot once with `metal_fb=gmem:iconservicesagent` and once with `metal_fb=sysmem:iconservicesagent`. Each selects a
+single exact process name and applies to its command buffers, including passes without a fetch. Both keep Metal
+enabled. `gmem` drops the draw threshold and tuner, while retaining tile size, attachment and alignment checks.
+`sysmem` disables tiling in that process. With `metal_gmem=0`, a request for `gmem` is ignored.
+
+Look for `metal-color: this process uses` and use `metal_fps=1` to check that relevant passes actually changed
+paths. Ineligible passes remain in system memory, so an unchanged image alone cannot rule out a path-specific
+problem. Omit `metal_fb` for the normal policy. This comparison does not require `metal_color` tracing.
 
 ## The first generation
 

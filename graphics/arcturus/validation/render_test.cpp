@@ -4800,6 +4800,58 @@ TEST(a_draw_writes_two_colour_targets_each_into_its_own_attachment) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// Packet-level regression for a three-target path renderer. Use the fetch fixture's code and synthetic
+// stage metadata: this checks descriptor routing and precision, without executing any shader instructions.
+TEST(mixed_float_framebuffer_fetch_uses_each_targets_slot_mask_and_precision) {
+    using namespace a6xx;
+    Rig r;
+    auto a = target(r, 128, 128, kTextureUsageRenderTarget, PixelFormat::kRGBA16Float);
+    auto b = target(r, 128, 128, kTextureUsageRenderTarget, PixelFormat::kRG32Float);
+    auto c = target(r, 128, 128, kTextureUsageRenderTarget, PixelFormat::kRGBA16Float);
+    RenderPass pass;
+    pass.color0 = a.get();
+    pass.more[0].texture = b.get();
+    pass.more[1].texture = c.get();
+    Program p{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "mixed_fetch"};
+    p.moreBlend[0].writeMask = 0xc;   // Metal red and green
+    Stage& fs = p.fs;
+    fs.k.maxHalfReg = 2;
+    fs.numColorOutputs = fs.numOutputs = fs.k.numTextureSlots = fs.k.numSamp = 3;
+    // Assign fetch slots in a different order from the colour outputs. Each base must follow the
+    // attachment index, even for the two attachments with the same format.
+    const unsigned order[] = {1, 2, 0};
+    const Texture* targets[] = {a.get(), b.get(), c.get()};
+    for (unsigned i = 0; i < 3; i++) {
+        fs.k.textures[i] = fs.k.textures[0];
+        fs.k.textures[i].fbTarget = order[i] + 1;
+        fs.colorRegid[i] = regid(i, 0);
+        fs.colorHalf[i] = i != 1;
+        fs.outputs[i] = StageOutput{uint8_t(kFragData0 + i), uint8_t(fs.colorRegid[i]), fs.colorHalf[i], kElemFloat};
+    }
+    render::GmemPlan plan;
+    CHECK(render::gmemPlan(pass, &plan, nullptr));
+    for (bool tiled : {false, true}) {
+        Encoded e(r, p, pass, wholeDraw(3, 128, 128), {}, {}, {}, tiled ? &plan : nullptr);
+        CHECK(e.ok);
+        if (!e.ok) {
+            std::printf("       %s\n", e.error.c_str());
+            continue;
+        }
+        CHECK_EQ(e.reg(REG_A6XX_SP_FS_TEX_COUNT), 3u);
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK_EQ(e.reg(regSpFsOutputReg(i)), spFsOutputReg(regid(i, 0), i != 1));
+            CHECK_EQ(e.reg(regRbMrt(REG_A6XX_RB_MRT_CONTROL, i)), rbMrtControl(i == 1 ? 3 : 15));
+            const uint32_t* desc = e.tableWords() + render::kTableFsAt / 4 + 16 * i;
+            const TexConst want = targets[order[i]]->sampledDescriptor();
+            if (!tiled) CHECK(std::memcmp(desc, want.dword, sizeof want.dword) == 0);
+            else {
+                CHECK_EQ(desc[0], want.dword[0] | A6XX_TEX_CONST_0_TILE_MODE(TILE6_2));
+                CHECK_EQ(desc[4], plan.base[order[i]]);
+            }
+        }
+    }
+}
+
 // A framebuffer fetch: tri_fb_fs reads [[color(0)]] through ir3's isamm at the slot after its textures (it has none:
 // slot 0), so colour attachment 0's sampled descriptor goes there. Before the draw in sysmem the colour CCU is flushed on
 // the draw table's own word and the texture caches invalidated, so that it reads what the draws before it wrote, and

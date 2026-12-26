@@ -1645,6 +1645,25 @@ unsigned arcturus_engine_program_color_writes(arcturus_engine_program* p) {
     return mask;
 }
 
+// The fragment stage's fbRead flag does not identify which colour(s) it reads. Match stageTextures:
+// fbTarget is one-based in the internal sampling table, independent of the app's texture bindings.
+static unsigned fetchSlots(const Stage& fs, unsigned output) {
+    unsigned slots = 0;
+    for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < fs.k.numTextureSlots; i++) {
+        const KernelTexture& t = fs.k.textures[i];
+        if (t.kind == kTexSampled && t.fbTarget == output + 1) slots |= 1u << i;
+    }
+    return slots;
+}
+
+unsigned arcturus_engine_program_color_reads(arcturus_engine_program* p) {
+    unsigned mask = 0;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if (fetchSlots(p->program->program.fs, i)) mask |= 1u << i;
+    }
+    return mask;
+}
+
 void arcturus_engine_texture_color_info(arcturus_engine_texture* t, char* out, size_t size) {
     const Texture& texture = *t->texture;
     const FormatInfo& f = texture.info();
@@ -1664,9 +1683,9 @@ void arcturus_engine_program_color_info(arcturus_engine_program* p, unsigned out
     }
     const Program& program = p->program->program;
     const ColorBlend& blend = output ? program.moreBlend[output - 1] : program.blend;
-    std::snprintf(out, size, "half=%u fb=%u mask=%x blend=%u rgb=%u:%u,%u a=%u:%u,%u", unsigned(program.fs.colorHalf[output]),
+    std::snprintf(out, size, "half=%u fb=%u mask=%x blend=%u rgb=%u:%u,%u a=%u:%u,%u fetch=%x", unsigned(program.fs.colorHalf[output]),
                   unsigned(program.fs.fbRead), blend.writeMask, unsigned(blend.enabled), blend.rgbOp, blend.srcRgb, blend.dstRgb,
-                  blend.alphaOp, blend.srcAlpha, blend.dstAlpha);
+                  blend.alphaOp, blend.srcAlpha, blend.dstAlpha, fetchSlots(program.fs, output));
 }
 
 // the C interface's pass as the core's: attachment 0, 1 to 7, the depth attachment and their actions
