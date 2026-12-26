@@ -3092,7 +3092,11 @@ matrix_op(struct air_ctx *c, const struct air_inst *in, const char *op)
          return false;
       if (ptr->kind != AIR_VAL_PTR || stride->num_components != 1 ||
           origin->num_components != 2 || tr->num_components != 1)
-         return air_error(c, "intrinsic: invalid SIMD-group matrix %s arguments", op);
+         return air_error(c, "intrinsic: invalid SIMD-group matrix %s arguments "
+                             "(ptr=%u stride=%ux%u origin=%ux%u transpose=%ux%u)",
+                          op, (unsigned)ptr->kind, (unsigned)stride->num_components, (unsigned)stride->bit_size,
+                          (unsigned)origin->num_components, (unsigned)origin->bit_size,
+                          (unsigned)tr->num_components, (unsigned)tr->bit_size);
       stride = nir_u2u32(b, stride);
       origin = nir_u2u32(b, origin);
       if (tr->bit_size != 1)

@@ -1402,6 +1402,18 @@ TEST(compiler_simd_matrix_id) {
     checkWidth("fill_id", 64);
 }
 
+// Report the actual dimensions before asking NIR for an origin channel.
+TEST(compiler_simd_matrix_rejects_scalar_origin) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("simd_matrix_bad_origin");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    CHECK(!compileAir(bc.data(), bc.size(), &why));
+    CHECK(why.find("invalid SIMD-group matrix load arguments") != std::string::npos);
+    CHECK(why.find("origin=1x64") != std::string::npos);
+}
+
 // A native full-wave reduction must not silently combine two 8x8 tiles.
 TEST(compiler_simd_matrix_refuses_mixed_width) {
     if (!hasCompiler()) return;
