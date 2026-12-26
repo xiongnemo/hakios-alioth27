@@ -3025,7 +3025,14 @@ uint32_t halfBitsOf(float f) { return halfOf(f); }
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
                 uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o) {
     const FormatInfo &sf = src.info(), &df = dst.info();
-    if (sf.depth || df.depth) {
+    // The S8 plane of a D32S8 allocation, tiled like stencilClearStream's destination.
+    // Read it only into linear R8Uint buffer rows. No conversion, filtering or resolve.
+    const bool stencilRows = src.format() == PixelFormat::kX32Stencil8 && dst.format() == PixelFormat::kR8Uint &&
+                             src.type() == TextureType::k2D && dst.type() == TextureType::k2D && dst.overBufferRows() &&
+                             src.samples() == 1 && dst.samples() == 1 && srcLevel == 0 && dstLevel == 0 &&
+                             !linear && !o.rotate2d && s.w == d.w && s.h == d.h && src.buffer() != dst.buffer() &&
+                             src.gpuAddress() != src.buffer()->gpuAddress() && src.gpuAddress() % 4096 == 0 && src.bytesPerRow() % 128 == 0;
+    if ((sf.depth || df.depth) && !stencilRows) {
         return refuse(why, std::string("a copy of a ") + (sf.depth ? sf.name : df.name) + " texture: a depth texture is tiled, the 2D copy is written for linear ones");
     }
     // A compressed texture on either side (UBWC, read and written by the 2D engine through its flag buffer as turnip's
@@ -3084,7 +3091,9 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     a3xx_color_swap srcSwap = sf.swap, dstSwap = df.swap;
     bool dstInt = df.element == kElemInt, dstUint = df.element == kElemUint;
     uint32_t ifmt;
-    switch (df.fmt6) {
+    if (stencilRows) {
+        ifmt = R2D_INT8;
+    } else switch (df.fmt6) {
     case FMT6_A8_UNORM: case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
         ifmt = R2D_UNORM8;
         break;
@@ -3122,8 +3131,12 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
                                             regXY(d.x + d.w - 1, d.y + d.h - 1)});
     const uint64_t from = src.levelAddress(srcLevel), to = dst.levelAddress(dstLevel);
     const a3xx_msaa_samples srcSamples = src.samples() == 4 ? MSAA_FOUR : src.samples() == 2 ? MSAA_TWO : MSAA_ONE;
-    const uint32_t srcInfo = sp2dSrcInfo(srcFmt, srcSwap, srgb, linear && scaled) | A6XX_SP_PS_2D_SRC_INFO_SAMPLES(srcSamples) |
-                             (srcSamples != MSAA_ONE && sf.element == kElemFloat ? A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE : 0u);
+    uint32_t srcInfo = sp2dSrcInfo(srcFmt, srcSwap, srgb, linear && scaled) | A6XX_SP_PS_2D_SRC_INFO_SAMPLES(srcSamples) |
+                       (srcSamples != MSAA_ONE && sf.element == kElemFloat ? A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE : 0u);
+    if (stencilRows) {
+        srcInfo = (srcInfo & ~A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
+                  field(TILE6_3, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK);
+    }
     if (src.compressed()) {
         // out of a UBWC layout (r2d_src over a UBWC view, tu_clear_blit.cc:268-301; fdl6_view_init's SP_PS_2D_SRC_INFO,
         // fd6_view.c:320-332): TILE6_3, WZYX (the layout's order; the destination's swap puts a BGRA texture's back),

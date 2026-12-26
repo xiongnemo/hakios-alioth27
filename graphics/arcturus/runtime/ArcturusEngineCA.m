@@ -112,6 +112,7 @@
 
 #include "arcturus-engine/arcturus_engine.h"
 #include "arcturus-engine/msaa_policy.h"
+#include "arcturus-engine/stencil_copy.h"
 #include "ca_paths.h"
 
 static void hm_prewarm_start(void);
@@ -9521,7 +9522,7 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
  * staging ring puts it. The command buffer keeps every buffer and texture it names, so the handles go at once. */
 static arcturus_engine_texture *
 hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arcturus_engine_buffer *buffer, uint64_t offset,
-		uint64_t bytesPerRow, arcturus_engine_texture *like, MTLSize size, arcturus_engine_buffer **staging, uint64_t *stagedPitch)
+		uint64_t bytesPerRow, unsigned rowFormat, MTLSize size, arcturus_engine_buffer **staging, uint64_t *stagedPitch)
 {
 	arcturus_engine_texture *rows;
 
@@ -9535,7 +9536,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		}
 		offset = 0;
 	}
-	rows = arcturus_engine_texture_new_buffer(*staging != NULL ? *staging : buffer, MTLTextureType2D, arcturus_engine_texture_format(like),
+	rows = arcturus_engine_texture_new_buffer(*staging != NULL ? *staging : buffer, MTLTextureType2D, rowFormat,
 					       (unsigned)size.width, (unsigned)size.height, 1 | 2 | 4, offset, *stagedPitch);
 	(void)cb;
 	return rows;
@@ -9644,7 +9645,8 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 			return;
 		}
 	}
-	rows = hm_rows_texture(self, cb, from, sourceOffset, sourceBytesPerRow, to, sourceSize, &staging, &pitch);
+	rows = hm_rows_texture(self, cb, from, sourceOffset, sourceBytesPerRow, arcturus_engine_texture_format(to),
+			       sourceSize, &staging, &pitch);
 	if (rows == NULL) {
 		hm_print("refused: a buffer-to-texture copy of %lux%lu from offset %lu, %lu bytes a row: %s\n", (unsigned long)sourceSize.width,
 			 (unsigned long)sourceSize.height, (unsigned long)sourceOffset, (unsigned long)sourceBytesPerRow, arcturus_engine_error());
@@ -9710,7 +9712,21 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		arcturus_engine_cb_refuse(cb, why);
 		return;
 	}
-	rows = hm_rows_texture(self, cb, to, destinationOffset, destinationBytesPerRow, from, sourceSize, &staging, &pitch);
+	unsigned rowFormat = arcturus_engine_texture_format(from);
+	if (rowFormat == MTLPixelFormatStencil8) {
+		const NSUInteger width = arcturus_engine_texture_width(from), height = arcturus_engine_texture_height(from);
+		if (arcturus_engine_texture_samples(from) != 1 || sourceLevel != 0 ||
+		    sourceOrigin.x >= width || sourceSize.width > width - sourceOrigin.x ||
+		    sourceOrigin.y >= height || sourceSize.height > height - sourceOrigin.y ||
+		    !hm_stencil_rows_fit(sourceSize.width, sourceSize.height, destinationBytesPerRow,
+		                         destinationOffset, arcturus_engine_buffer_length(to))) {
+			arcturus_engine_cb_refuse(cb, "Stencil8 readback needs one sample, level zero and complete rows inside both resources");
+			return;
+		}
+		/* Its plane in the source is tiled. Only the destination buffer has linear R8Uint rows. */
+		rowFormat = MTLPixelFormatR8Uint;
+	}
+	rows = hm_rows_texture(self, cb, to, destinationOffset, destinationBytesPerRow, rowFormat, sourceSize, &staging, &pitch);
 	if (rows == NULL) {
 		hm_print("refused: a texture-to-buffer copy of %lux%lu to offset %lu, %lu bytes a row: %s\n", (unsigned long)sourceSize.width,
 			 (unsigned long)sourceSize.height, (unsigned long)destinationOffset, (unsigned long)destinationBytesPerRow, arcturus_engine_error());
