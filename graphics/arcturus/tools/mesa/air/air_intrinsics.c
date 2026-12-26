@@ -3109,21 +3109,26 @@ matrix_op(struct air_ctx *c, const struct air_inst *in, const char *op)
                           (unsigned)e->num_components, (unsigned)e->bit_size);
 
       nir_def *origin = nir_u2u32(b, vectors ? e : d);
-      nir_def *sx, *sy, *tr = NULL;
+      nir_def *ox = nir_channel(b, origin, 0);
+      nir_def *oy = nir_channel(b, origin, 1);
+      nir_def *base, *sx, *sy;
       if (vectors) {
          nir_def *steps = nir_u2u32(b, d);
          sx = nir_channel(b, steps, 0);
          sy = nir_channel(b, steps, 1);
+         base = nir_iadd(b, nir_imul(b, ox, sx), nir_imul(b, oy, sy));
       } else {
-         sx = nir_imm_int(b, 1);
-         sy = nir_u2u32(b, a);
-         tr = e->bit_size == 1 ? e : nir_ine_imm(b, e, 0);
+         /* The old transpose flag swaps the tile axes after selecting
+          * the origin in the original, untransposed memory layout. */
+         nir_def *pitch = nir_u2u32(b, a);
+         nir_def *tr = e->bit_size == 1 ? e : nir_ine_imm(b, e, 0);
+         base = nir_iadd(b, ox, nir_imul(b, oy, pitch));
+         sx = nir_bcsel(b, tr, pitch, nir_imm_int(b, 1));
+         sy = nir_bcsel(b, tr, nir_imm_int(b, 1), pitch);
       }
+      nir_def *first = nir_iadd(b, base, nir_iadd(b, nir_imul(b, row, sy), nir_imul(b, col, sx)));
       for (unsigned j = 0; j < 2; j++) {
-         nir_def *column = nir_iadd_imm(b, col, j);
-         nir_def *x = nir_iadd(b, nir_channel(b, origin, 0), tr ? nir_bcsel(b, tr, row, column) : column);
-         nir_def *y = nir_iadd(b, nir_channel(b, origin, 1), tr ? nir_bcsel(b, tr, column, row) : row);
-         nir_def *element = nir_iadd(b, nir_imul(b, y, sy), nir_imul(b, x, sx));
+         nir_def *element = j ? nir_iadd(b, first, sx) : first;
          struct air_ptr at = air_ptr_add(c, ptr->ptr, nir_imul_imm(b, element, bits / 8));
          if (store) {
             if (!air_store_ptr(c, at, nir_channel(b, data, j), bits / 8))
