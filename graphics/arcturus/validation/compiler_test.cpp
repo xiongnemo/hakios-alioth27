@@ -829,6 +829,20 @@ TEST(compiler_matches_the_stage_fixtures) {
     if (flatFs != nullptr) CHECK(flatFs->varyingNames.empty());
 }
 
+TEST(compiler_lowers_sample_position_for_the_requested_sample) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("sample_position_fs");
+    CHECK(!bc.empty());
+    std::string why;
+    auto s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, 4);
+    if (!s) std::printf("       sample_position_fs: %s\\n", why.c_str());
+    CHECK(s != nullptr);
+    if (!s) return;
+    CHECK_EQ(uint32_t(s->stage.perSamp), 1u);
+    CHECK(s->stage.sampleIdRegid != uint32_t(a6xx::kRegidNone));
+    CHECK(s->listing.find("rgetpos") != std::string::npos);
+}
+
 // The vertex exports TEXCOORD0, 5, 1. Removing the middle field or
 // swapping the last two must preserve both the FS locations and the
 // original VS export registers. Re-link as the draw does, too.

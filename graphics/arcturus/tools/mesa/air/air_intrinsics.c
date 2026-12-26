@@ -1742,29 +1742,24 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       }
    }
 
-   /* air.get_sample_position(index, 0): the position of one sample within the
-    * pixel, which the hardware's sample pattern decides.
-    *
-    * REFUSED BY NAME, and the reason is half a pixel. NIR has the operation
-    * and the Adreno has the instruction -- nir_load_sample_pos_from_id, which
-    * ir3 emits as RGETPOS -- but that intrinsic's convention is an OFFSET
-    * from the pixel's centre, in [-0.5, 0.5]: ir3's own lowering of
-    * gl_SamplePosition adds (0.5, 0.5) to it and cites the dEQP case that
-    * fixes the difference (ir3_nir_lower_load_barycentric_at_sample.c).
-    * Metal's convention is not stated by anything on this machine -- not by
-    * the metal_graphics header on the device, which only names the function
-    * and its MSL section, and not by any string in the compiler libraries --
-    * and the two readings differ by exactly half a pixel, which is the kind
-    * of wrongness that looks like a slightly soft image rather than like a
-    * bug. 4 of Resident Evil 4's 7 879 modules call it, and the way to settle
-    * it is a measurement on the phone (draw one multisampled pixel, read the
-    * positions back) rather than a choice made here.
-    */
-   if (!strcmp(op, "get_sample_position"))
-      return air_error(c, "intrinsic: air.%s -- NIR's sample position is an offset "
-                          "from the pixel centre and Metal's convention is not "
-                          "attested anywhere on this machine; the two differ by half "
-                          "a pixel, so this is left to a measurement", n->part[0]);
+   if (!strcmp(op, "get_sample_position")) {
+      /* RGETPOS gives an offset from the pixel centre. MTLSamplePosition
+       * measures from its top left, as does gl_SamplePosition in ir3's
+       * ir3_nir_lower_load_barycentric_at_sample.c. Look up the supplied
+       * sample index, which need not be the invoking sample. */
+      const struct air_type *ret = in->base.type;
+      if (c->nir->info.stage != MESA_SHADER_FRAGMENT || !a0 ||
+          a0->num_components != 1 || in->operands[1]->type->kind != AIR_TYPE_INT ||
+          ret->kind != AIR_TYPE_VECTOR || ret->count != 2 ||
+          (ret->elem->kind != AIR_TYPE_FLOAT && ret->elem->kind != AIR_TYPE_HALF))
+         return air_error(c, "intrinsic: air.%s needs a fragment sample index and a float2 or half2 result", op);
+      nir_def *offset = nir_load_sample_pos_from_id(&c->b, 32, nir_u2u32(&c->b, a0));
+      nir_def *pos = nir_fadd_imm(&c->b, offset, 0.5);
+      if (ret->elem->kind == AIR_TYPE_HALF)
+         pos = nir_f2f16(&c->b, pos);
+      air_set(c, &in->base, air_val_ssa(c, pos));
+      return true;
+   }
 
    *handled = false;
    return true;

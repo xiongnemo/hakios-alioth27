@@ -1038,10 +1038,15 @@ bool lowerHalfDerivative(nir_builder* b, nir_intrinsic_instr* intr, void*) {
 // a fragment function that reads a multisample colour attachment and as turnip runs one that reads a multisample input
 // attachment. False with *WHY when the slots would run past the table.
 bool lowerFbRead(nir_shader* nir, uint8_t fbTargets[kMaxTextureSlots], uint32_t samples, std::string* why) {
-    if (nir->info.stage != MESA_SHADER_FRAGMENT || !nir->info.fs.uses_fbfetch_output) return true;
+    if (nir->info.stage != MESA_SHADER_FRAGMENT) return true;
     const bool multisample = samples > 1;
+    if (!nir->info.fs.uses_fbfetch_output && !multisample) return true;
     FbReadCounts own;
     nir_shader_intrinsics_pass(nir, countLayerSample, nir_metadata_all, &own);
+    // A fragment that reads [[sample_id]] needs per-sample invocations even without
+    // framebuffer fetch. A lookup at a constant index alone does not request them.
+    if (own.sample && multisample) nir->info.fs.uses_sample_shading = true;
+    if (!nir->info.fs.uses_fbfetch_output) return true;
     own.keepSample = multisample;
     nir_lower_fb_read(nir);
     nir_shader_intrinsics_pass(nir, zeroLayerSample, nir_metadata_control_flow, &own);
