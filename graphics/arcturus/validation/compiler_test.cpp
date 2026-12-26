@@ -1379,6 +1379,36 @@ TEST(compiler_split_local_arrays_isolates_its_cache_and_preserves_pointer_merges
     rmdir(base);
 }
 
+// A wrapped index and a bit-scaled index should produce the same
+// instructions as their reduced forms. Sparse masks and larger factors
+// admit counterexamples, so those pairs must remain distinct.
+TEST(compiler_split_local_indices_preserve_carries_and_multi_bit_products) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("tri_local_indices_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const char* flag = "ARCTURUS_ENGINE_SPLIT_LOCALS";
+    const char* env = getenv(flag);
+    const std::string saved = env ? env : "";
+    setenv(flag, "1", 1);
+    auto code = [&](uint32_t offset, uint32_t mask, uint32_t bits, uint32_t reference) {
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why, {{0, offset}, {1, mask}, {2, bits}, {3, reference}});
+        CHECK(s && !s->stage.k.pvtmemSize);
+        if (!s) std::printf("       local indices: %s\n", why.c_str());
+        return s ? s->words : std::vector<uint32_t>{};
+    };
+    auto reduced = code(1, 3, 1, 1);
+    CHECK(!reduced.empty());
+    CHECK(code(5, 3, 1, 1) == reduced);
+    CHECK(code(1, 3, 1, 0) == reduced);
+    CHECK(code(0xfffffffdu, 3, 1, 0) == reduced);
+    CHECK(code(2, 5, 1, 0) != code(0, 5, 1, 0));  // x=2 gives 4 and 0
+    CHECK(code(1, 3, 3, 0) != code(1, 3, 3, 1));  // y=2 gives 12 and 6
+    if (env) setenv(flag, saved.c_str(), 1);
+    else unsetenv(flag);
+}
+
 // Run the 8x8 float, half, origin, transpose and initializer paths through
 // ir3. The pipeline must expose the same 32 lanes that its AIR reads.
 TEST(compiler_simd_matrix_id) {

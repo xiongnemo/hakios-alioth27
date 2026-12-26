@@ -130,6 +130,10 @@ original path. On a host build, set `ARCTURUS_ENGINE_SPLIT_LOCALS=1`. The existi
 An entry function with more than 256 bytes of fixed allocations can give ir3 its
 small arrays separately. Only arrays of up to 256 bytes with aligned 32-bit accesses
 qualify. Pointer merges, escapes and volatile accesses keep the array in scratch.
+Shaders with split arrays also simplify 32-bit scalar arithmetic before common
+subexpression elimination. A contiguous low-bit mask lets the compiler reduce
+a constant addend modulo a power of two. A single low bit multiplied by a
+constant can select that constant or zero.
 The two modes have separate cache generations within one build. Compare the
 `metal.perf.arrays` GPU time and pixel checks in System Check with the same image and
 sample count. Also run `metal.local.arrays` for the compute path.

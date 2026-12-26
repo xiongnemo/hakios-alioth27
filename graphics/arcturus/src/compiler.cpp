@@ -638,7 +638,7 @@ bool scratchToLocal(nir_shader* nir) {
 
 // Keep this opt-in per process. The ordinary variant keeps its existing
 // keys, including seeds prepared for the system compositor.
-constexpr uint32_t kSplitLocalsTag = 0x53504c32u;
+constexpr uint32_t kSplitLocalsTag = 0x53504c34u;
 bool splitLocals() {
     const char* flag = getenv("ARCTURUS_ENGINE_SPLIT_LOCALS");
     return flag && strcmp(flag, "1") == 0 && getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") == nullptr;

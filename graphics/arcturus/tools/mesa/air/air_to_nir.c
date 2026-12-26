@@ -4924,6 +4924,57 @@ split_local(struct air_ctx *c, const struct air_inst *in, uint64_t size, unsigne
    return nir_local_variable_create(c->b.impl, type, in->base.name ? in->base.name : "air_local");
 }
 
+/* Only after splitting local arrays. A scalar index expression with a
+ * constant on either side of a commutative operation. Do not treat a
+ * swizzled vector as a scalar variable. */
+static nir_def *
+index_operand(nir_def *expr, nir_op op, uint32_t *k)
+{
+   if (expr->num_components != 1 || expr->bit_size != 32 || expr->parent_instr->type != nir_instr_type_alu)
+      return NULL;
+   nir_alu_instr *alu = nir_instr_as_alu(expr->parent_instr);
+   if (alu->op != op)
+      return NULL;
+   unsigned a = nir_src_is_const(alu->src[0].src) ? 0 : 1;
+   if (!nir_src_is_const(alu->src[a].src) || nir_src_is_const(alu->src[1 - a].src))
+      return NULL;
+   *k = nir_alu_src_as_uint(alu->src[a]);
+   nir_def *x = alu->src[1 - a].src.ssa;
+   return x->num_components == 1 ? x : NULL;
+}
+
+static bool
+shorten_index_math(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   if (alu->op != nir_op_iand && alu->op != nir_op_imul)
+      return false;
+   uint32_t k, n;
+   nir_def *x = index_operand(&alu->def, alu->op, &k);
+   if (!x)
+      return false;
+   nir_def *result;
+   b->cursor = nir_before_instr(&alu->instr);
+   if (alu->op == nir_op_iand) {
+      /* Reduce an addend modulo a power of two before CSE. A loop's
+       * (i + 5) & 3 and (i + 1) & 3 then share both index and lane tests.
+       * Keep a shared add intact and never reduce through a sparse mask. */
+      nir_def *v = index_operand(x, nir_op_iadd, &n);
+      if (!v || !k || (k & (k + 1u)) || n == (n & k) || !list_is_singular(&x->uses))
+         return false;
+      result = nir_iand_imm(b, nir_iadd_imm(b, v, n & k), k);
+   } else {
+      /* An index step scaled by a single bit is either k or zero. On
+       * A6xx the general multiply becomes a low multiply and a high mad.
+       * Leave shifts and negation alone. */
+      if (!index_operand(x, nir_op_iand, &n) || n != 1 || !(k & (k - 1u)) || k == UINT32_MAX)
+         return false;
+      result = nir_bcsel(b, nir_ine_imm(b, x, 0), nir_imm_intN_t(b, k, 32), nir_imm_int(b, 0));
+   }
+   nir_def_rewrite_uses(&alu->def, result);
+   nir_instr_remove(&alu->instr);
+   return true;
+}
+
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
@@ -9232,6 +9283,7 @@ interface_read:
       /* Make a reload of the same element visible before shrinking
        * partially written vectors, then drop dead temporaries. */
       NIR_PASS(_, c.nir, nir_copy_prop);
+      NIR_PASS(_, c.nir, nir_shader_alu_pass, shorten_index_math, nir_metadata_control_flow, NULL);
       NIR_PASS(_, c.nir, nir_opt_cse);
       NIR_PASS(_, c.nir, nir_opt_dce);
       NIR_PASS(_, c.nir, nir_shrink_vec_array_vars, nir_var_function_temp);
