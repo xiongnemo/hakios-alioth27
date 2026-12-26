@@ -47,6 +47,47 @@ and ring tail. It rejects missing evidence, explicit failures, mixed PIDs
 and multiple boots. Avoid adding broad log filters to the 96 KiB saved
 buffer. Once full, it can miss commands later in the run.
 
+## Draw and read back triangles
+
+Use the console binary above with the separate draw job. Keep the same
+device selection, existing extra binaries and boot settings. Use one job
+per run. No UIKit installation or network access is needed.
+
+```sh
+EXTRA_BIN="$OBJ/arc-check/ArcCheck" RC_JOBS="$check/rc.draw" bash darwin/userland/root26-darwin.sh
+python3 -I -B "$check/verify.py" "$log" --mode draw
+```
+
+The job runs `ArcCheck --draw`. A single `newLibraryWithSource` compiles a
+vertex and a fragment shader. One render pipeline draws 31, 32 and 33
+triangles in separate passes on a private 1536 × 448 BGRA8 target. Each
+pass has its own command buffer, a Depth32Float attachment cleared to 1,
+and a blit to a shared buffer filled with a sentinel before submission.
+
+The color target alone uses more space than one A650 GMEM tile. A height
+below 512 keeps the engine's large-target heuristic from lowering the
+default 32-draw threshold. The pixel check is valid for both sysmem and
+GMEM. Establish which path ran with the driver's own counters.
+
+For each pass the test checks the blue border outside an inset viewport,
+the filled and empty halves of a grid of cells, and half-alpha red over
+blue. Opaque cells swap red and green on successive passes so that stale
+data fails. Only the blended red and blue channels allow one UNORM step
+of rounding. Cell edges and diagonals have a two-pixel exclusion band.
+In pass three a yellow triangle behind the first triangle must fail the
+depth test in the overlap and remain visible on the other side.
+
+A successful log includes three `PASS draw-blit completed` lines and
+three `PASS triangles` lines, with 620736, 620736 and 619738 checked
+pixels respectively. The last reports `depth-rejected=3520 far=3376`
+before `END draw PASS`. The first bad pixel is logged with coordinates
+and expected and actual BGRA words. A timeout or a missing pass fails.
+
+To exercise the vertex and pixel fixtures on a host without a device,
+compile and run `test_draw.c` as C11. It rasterizes the actual triangles
+in software and checks that deliberately damaged pixels are rejected.
+The host test below also compares those counts with the log verifier.
+
 ## Add the UIKit bundle to a RAM test image
 
 Use `--predict` for the expected SHA256 without saving a second image. Compare

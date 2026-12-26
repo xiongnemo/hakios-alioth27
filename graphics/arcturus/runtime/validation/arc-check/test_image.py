@@ -67,10 +67,21 @@ def image(work, app):
 
 
 def markers(work):
-    for mode in ('clear', 'offscreen', 'ui', 'resume'):
+    raster = work / 'test_draw'
+    subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', HERE / 'test_draw.c', '-o', raster],
+                   check=True)
+    counts = subprocess.check_output([raster], text=True).splitlines()
+    assert tuple(tuple(map(int, s.split())) for s in counts) == check['DRAW_COUNTS']
+    for mode in ('clear', 'offscreen', 'draw', 'ui', 'resume'):
         lines = [f'ArcCheck[123] {m}' for m in check['expected'](mode)]
         lines[1] += ' Engine 2.0, chip 0x6050002)'
         check['verify'](lines, mode)
+        if mode == 'draw':
+            for token in ('draws=32', 'checked=620736', 'outside=147456', 'blend=6896', 'depth-rejected=3520', 'far=3376'):
+                refused(check['verify'], [s.replace(token, 'missing') for s in lines], mode)
+            refused(check['verify'], lines, 'offscreen')
+        else:
+            refused(check['verify'], lines, 'draw')
         boot = ['== XNULOADER run (usb) ==']
         kept = ['--- kept lines (dtouch, hakios26, exec) ---']
         tail = ['--- kernel message buffer ---', '== END OF LOG ==']

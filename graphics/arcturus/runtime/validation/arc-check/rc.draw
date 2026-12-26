@@ -1,0 +1,3 @@
+# Use this job alone. It needs no application installation or user input.
+sleep 165
+/hakios/bin/ArcCheck --draw

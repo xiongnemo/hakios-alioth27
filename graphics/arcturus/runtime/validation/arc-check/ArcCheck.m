@@ -153,6 +153,104 @@ compute(id<MTLCommandQueue> queue)
 	return YES;
 }
 
+#ifndef ARC_UI
+#include "draw.h"
+
+static BOOL
+draw(id<MTLDevice> device)
+{
+	if (!device) return fail("no-device", nil);
+	BOOL nameOK = [device.name hasPrefix:@"Adreno 650 ("] && [device.name containsString:@"Arcturus"];
+	report("%s device name=%s", nameOK ? "PASS" : "FAIL", device.name.UTF8String ?: "(null)");
+	id<MTLCommandQueue> queue = [device newCommandQueue];
+	if (!queue) return fail("no-queue", nil);
+
+	NSError *error = nil;
+	NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+	    @"struct Point { float4 position [[position]]; };\n"
+	    @"vertex Point arc_vertex(uint i [[vertex_id]], constant float4 *v [[buffer(0)]])"
+	    @"{ Point p; p.position = v[i]; return p; }\n"
+	    @"fragment float4 arc_fragment(constant float4 &c [[buffer(0)]]) { return c; }\n";
+	report("BEGIN draw source");
+	id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+	if (!lib) return fail("draw-library", error);
+	MTLRenderPipelineDescriptor *pipeline = [MTLRenderPipelineDescriptor new];
+	pipeline.vertexFunction = [lib newFunctionWithName:@"arc_vertex"];
+	pipeline.fragmentFunction = [lib newFunctionWithName:@"arc_fragment"];
+	if (!pipeline.vertexFunction || !pipeline.fragmentFunction) return fail("draw-functions", nil);
+	MTLRenderPipelineColorAttachmentDescriptor *color = pipeline.colorAttachments[0];
+	color.pixelFormat = MTLPixelFormatBGRA8Unorm;
+	color.blendingEnabled = YES;
+	color.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+	color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+	color.sourceAlphaBlendFactor = MTLBlendFactorOne;
+	color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+	pipeline.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+	report("BEGIN draw pipeline");
+	id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+	if (!state) return fail("draw-pipeline", error);
+	MTLDepthStencilDescriptor *depth = [MTLDepthStencilDescriptor new];
+	depth.depthCompareFunction = MTLCompareFunctionLess;
+	depth.depthWriteEnabled = YES;
+	id<MTLDepthStencilState> less = [device newDepthStencilStateWithDescriptor:depth];
+	if (!less) return fail("draw-depth", nil);
+
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color.pixelFormat
+	    width:DrawWidth height:DrawHeight mipmapped:NO];
+	desc.usage = MTLTextureUsageRenderTarget;
+	desc.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> target = [device newTextureWithDescriptor:desc];
+	desc.pixelFormat = pipeline.depthAttachmentPixelFormat;
+	id<MTLTexture> z = [device newTextureWithDescriptor:desc];
+	id<MTLBuffer> dst = [device newBufferWithLength:DrawPitch * DrawHeight options:MTLResourceStorageModeShared];
+	if (!target || !z || !dst.contents) return fail("draw-storage", nil);
+
+	for (unsigned draws = DrawCells - 1; draws <= DrawCells + 1; ++draws) {
+		report("BEGIN triangles draws=%u", draws);
+		memset(dst.contents, 0x5a, dst.length);
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+		pass.colorAttachments[0].texture = target;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 1, 1);
+		pass.depthAttachment.texture = z;
+		pass.depthAttachment.loadAction = MTLLoadActionClear;
+		pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+		pass.depthAttachment.clearDepth = 1;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+		if (!enc) return fail("draw-encoder", cb.error);
+		[enc setRenderPipelineState:state];
+		[enc setDepthStencilState:less];
+		[enc setViewport:(MTLViewport){DrawX, DrawY, DrawViewW, DrawViewH, 0, 1}];
+		for (unsigned i = 0; i < draws; ++i) {
+			Triangle t = triangle(i, draws);
+			[enc setVertexBytes:t.positions length:sizeof(t.positions) atIndex:0];
+			[enc setFragmentBytes:t.color length:sizeof(t.color) atIndex:0];
+			[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
+		[enc endEncoding];
+		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+		if (!blit) return fail("draw-blit-encoder", cb.error);
+		[blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+		    sourceSize:MTLSizeMake(DrawWidth, DrawHeight, 1) toBuffer:dst destinationOffset:0
+		    destinationBytesPerRow:DrawPitch destinationBytesPerImage:DrawPitch * DrawHeight];
+		[blit endEncoding];
+		if (!submit(cb, "draw-blit")) return NO;
+
+		DrawStats stats;
+		if (!check_draw(dst.contents, draws, &stats)) {
+			report("FAIL triangles draws=%u x=%u y=%u got=%08x expected=%08x",
+			    draws, stats.x, stats.y, stats.actual, stats.expected);
+			return NO;
+		}
+		report("PASS triangles draws=%u size=%ux%u checked=%u outside=%u blend=%u depth-rejected=%u far=%u",
+		    draws, DrawWidth, DrawHeight, stats.checked, stats.outside, stats.blended, stats.rejected, stats.far);
+	}
+	return nameOK;
+}
+#endif
+
 static BOOL
 check(id<MTLDevice> device, BOOL withCompute, id<CAMetalDrawable> drawable, unsigned cycle)
 {
@@ -259,9 +357,15 @@ int main(int argc, char **argv)
 #ifdef ARC_UI
 		return UIApplicationMain(argc, argv, nil, NSStringFromClass(ArcDelegate.class));
 #else
+		if (argc == 2 && !strcmp(argv[1], "--draw")) {
+			report("BEGIN draw");
+			BOOL pass = draw(MTLCreateSystemDefaultDevice());
+			report("END draw %s", pass ? "PASS" : "FAIL");
+			return pass ? 0 : 1;
+		}
 		BOOL withCompute = argc == 2 && !strcmp(argv[1], "--compute");
 		if (argc != 1 && !withCompute) {
-			report("usage: ArcCheck [--compute]");
+			report("usage: ArcCheck [--compute | --draw]");
 			return 2;
 		}
 		report("BEGIN offscreen compute=%d", (int)withCompute);

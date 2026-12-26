@@ -8,7 +8,26 @@ import struct
 import zlib
 
 
+# Draw count, checked pixels, outside the viewport, blended, depth-rejected,
+# and visible only in the final (farther) triangle. See test_draw.c.
+DRAW_COUNTS = ((31, 620736, 147456, 7395, 0, 0),
+               (32, 620736, 147456, 7395, 0, 0),
+               (33, 619738, 147456, 6896, 3520, 3376))
+
+
 def expected(mode):
+    if mode == 'draw':
+        yield 'BEGIN draw'
+        yield 'PASS device name=Adreno 650 (Arcturus'
+        yield 'BEGIN draw source'
+        yield 'BEGIN draw pipeline'
+        for draws, count, outside, blended, rejected, far in DRAW_COUNTS:
+            yield f'BEGIN triangles draws={draws}'
+            yield 'PASS draw-blit completed'
+            yield (f'PASS triangles draws={draws} size=1536x448 checked={count} outside={outside} '
+                   f'blend={blended} depth-rejected={rejected} far={far}')
+        yield 'END draw PASS'
+        return
     ui = mode in ('ui', 'resume')
     for cycle in range(1, 3 if mode == 'resume' else 2):
         if cycle > 1:
@@ -129,7 +148,7 @@ def verify_shots(log):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path)
-    parser.add_argument('--mode', choices=('offscreen', 'clear', 'ui', 'resume'), default='offscreen')
+    parser.add_argument('--mode', choices=('offscreen', 'clear', 'draw', 'ui', 'resume'), default='offscreen')
     parser.add_argument('--shots', action='store_true', help='check green then blue in the same k27 run')
     args = parser.parse_args()
     if args.shots and args.mode != 'resume':
