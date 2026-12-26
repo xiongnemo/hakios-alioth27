@@ -36,6 +36,17 @@ and on the panel at 30 ms; what paces that burst is the presenter's copy (What i
 At rest the home screen's frame is 16–19 ms of GPU time, drawn when the clock icon's hand moves (10 a second). A
 week before these were 20 frames a second everywhere and 31–36 ms for the home screen's main pass alone.
 
+## GPU health on alioth
+
+After the 3D service starts, two read-only 32-bit sysctls count events since boot.
+`kern.hakios.gpu_hangs` counts a stall when the service reports a failed long wait
+or a ring that stayed full, including a stall followed by successful recovery.
+`kern.hakios.gpu_dropped` counts validated submissions that never obtained a fence
+after any retry. A command already in the ring when recovery begins has a fence
+and does not count as a dropped submission. Neither counter includes requests
+after shutdown. Reading a counter does not clear it. Compare readings before
+and after an operation, allowing time for an outstanding wait to time out.
+
 ## The pieces
 
 | Piece | Where | What it does |

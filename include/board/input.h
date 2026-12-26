@@ -167,6 +167,7 @@ bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 void hakios_gpu_report(const char *why);
+void hakios_gpu_submission_dropped(void);
 bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
 #endif

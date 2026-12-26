@@ -509,6 +509,42 @@ map_alioth_defaults(void)
 }
 
 static void
+gpu_health(void)
+{
+	struct hakios_board b = sensor_board;
+	struct sysctl_req req = { 0 };
+
+	phone();
+	gpu_kept = true;
+	gpu_health_start(NULL);
+	gpu_health_start(hakios_board());
+	b.gpu.chip_id++;
+	gpu_health_start(&b);
+	CHECK(sysctl_gpu_health(NULL, &gpu_hangs, 0, &req) == ENOENT, "no result for other profiles");
+	CHECK(fake_oid__kern_hakios_gpu_hangs.flags == CTLFLAG_RD &&
+	    fake_oid__kern_hakios_gpu_dropped.flags == CTLFLAG_RD, "both counters are read-only");
+	gpu_health_start(&sensor_board);
+	CHECK(!sysctl_gpu_health(NULL, &gpu_hangs, 0, &req) && req.oldidx == sizeof(uint32_t),
+	    "read returns one word");
+	CHECK(get("gpu_hangs") == 0 && get("gpu_dropped") == 0, "clean start");
+	gpu_gx_lost = true; /* report a stall without touching the unpowered core */
+	hakios_gpu_report("no answer");
+	CHECK(get("gpu_hangs") == 1 && get("gpu_dropped") == 0, "stall alone did not drop a new submission");
+	hakios_gpu_submission_dropped();
+	hakios_gpu_submission_dropped();
+	gpu_health_start(&sensor_board);
+	CHECK(get("gpu_hangs") == 1 && get("gpu_dropped") == 2, "distinct cumulative events");
+	gpu_kept = false;
+	hakios_gpu_submission_dropped();
+	hakios_gpu_report("late wait");
+	CHECK(get("gpu_hangs") == 1 && get("gpu_dropped") == 2, "no reports after shutdown");
+	gpu_kept = true;
+	gpu_dropped = UINT32_MAX;
+	hakios_gpu_submission_dropped();
+	CHECK(get("gpu_dropped") == UINT32_MAX, "saturates instead of wrapping through zero");
+}
+
+static void
 alioth_tsens_off(void)
 {
 	struct hakios_board b = sensor_board;
@@ -894,6 +930,7 @@ main(int argc, char **argv)
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "alioth_tsens_off", alioth_tsens_off }, { "alioth_tsens_pair", alioth_tsens_pair },
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
+		{ "gpu_health", gpu_health },
 		{ "map_alioth_defaults", map_alioth_defaults },
 		{ "map_full_tables", map_full_tables }, { "map_full_fallback", map_full_fallback },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },

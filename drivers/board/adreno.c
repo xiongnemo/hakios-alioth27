@@ -4041,6 +4041,59 @@ hakios_gpu_to_memory(void *start, uint64_t size)
  */
 uint32_t hakios_gpu_fair_ms = 30;
 SYSCTL_DECL(_kern_hakios);
+
+/*
+ * Count the service's decisions, without polling the core or clearing
+ * the five-second performance counters. Only publish a sample after
+ * starting the alioth 3D service. Keep the last counts across a reset.
+ * The GPU lock serializes writers. Readers do not take the driver lock.
+ */
+static bool gpu_health_started;
+static uint32_t gpu_hangs, gpu_dropped;
+
+static void
+gpu_health_start(const struct hakios_board *board)
+{
+	if (alioth_board(board) && board->gpu.chip_id == 0x06050002) {
+		__atomic_store_n(&gpu_health_started, true, __ATOMIC_RELEASE);
+	}
+}
+
+static void
+gpu_count_event(uint32_t *counter)
+{
+	if (gpu_kept && __atomic_load_n(&gpu_health_started, __ATOMIC_RELAXED)) {
+		uint32_t n = __atomic_load_n(counter, __ATOMIC_RELAXED);
+		if (n != UINT32_MAX) {
+			__atomic_store_n(counter, n + 1, __ATOMIC_RELAXED);
+		}
+	}
+}
+
+/* A well-formed submission for which the service could not get a fence,
+ * even after a possible reset and retry. */
+void
+hakios_gpu_submission_dropped(void)
+{
+	gpu_count_event(&gpu_dropped);
+}
+
+static int
+sysctl_gpu_health SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg2)
+	if (!__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE)) {
+		return ENOENT;
+	}
+	uint32_t value = __atomic_load_n((uint32_t *)arg1, __ATOMIC_RELAXED);
+	return SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_hangs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    &gpu_hangs, 0, sysctl_gpu_health, "IU", "3D core stalls reported by the GPU service since startup");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_dropped, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    &gpu_dropped, 0, sysctl_gpu_health, "IU", "valid submissions left without a fence after any retry since startup");
+
+
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gpu_fair_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_gpu_fair_ms, 0,
     "every program but the window server waits for its last GPU submission, at most this many ms (0: off)");
 
@@ -4284,6 +4337,7 @@ hakios_gpu_report(const char *why)
 		printf("adreno: gpu: %s: the GPU has been given back: nothing of it is read\n", why);
 		return;
 	}
+	gpu_count_event(&gpu_hangs);
 	if (!gx_on(why)) {
 		return;
 	}
@@ -5314,6 +5368,7 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
 			alioth_gpu_temp_start(hakios_board());
 			gpu_kept = true;
+			gpu_health_start(hakios_board());
 			quiet = true;
 			printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
 			if (gpu_va != 0) {
