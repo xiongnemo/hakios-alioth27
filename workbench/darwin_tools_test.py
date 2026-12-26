@@ -106,6 +106,47 @@ class ShaderSeed(unittest.TestCase):
         self.assertNotEqual(self.unpack(valid, *self.options).returncode, 0)
         self.assertEqual((self.out / self.kernel).read_bytes(), self.kernel_data)
 
+    def test_wrong_loader_slot(self):
+        self.raw.write_bytes(b'OTHER001')
+        run = subprocess.run([sys.executable, str(ROOT / 'darwin/tools/bench-out.py'), str(self.raw),
+                              str(self.out), *self.options], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('expected RWOUT001', run.stderr)
+        self.assertIn('oem sound', run.stderr)
+        self.assertFalse(self.out.exists())
+
+    def install(self, target):
+        return subprocess.run(['bash', str(ROOT / 'darwin/userland/seed-cache.sh'), str(self.out), str(target)],
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_private_seed_is_readable_in_the_image_only(self):
+        entries = {self.stage: self.stage_data, self.kernel: self.kernel_data, self.fold: bytes([0, 1])}
+        result = self.unpack(b''.join(self.record(n, d) for n, d in entries.items()), *self.options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for f in self.out.iterdir():
+            f.chmod(0o600)
+        (self.out / 'unrelated').write_bytes(b'ignored')
+        target = self.out.parent / 'image cache'
+        run = self.install(target)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('3 compiled cache entries', run.stdout)
+        self.assertEqual({f.name: f.read_bytes() for f in target.iterdir()}, entries)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        for f in target.iterdir():
+            self.assertEqual(f.stat().st_mode & 0o777, 0o644)
+            self.assertEqual((self.out / f.name).stat().st_mode & 0o777, 0o600)
+        self.assertNotEqual(self.install(target).returncode, 0)  # refuse to mix with an old seed
+
+    def test_missing_empty_and_symlinked_seeds(self):
+        target = self.out.parent / 'image'
+        self.assertEqual(self.install(target).returncode, 0)
+        self.out.mkdir()
+        self.assertEqual(self.install(target).returncode, 0)
+        self.assertFalse(target.exists())
+        (self.out / self.stage).symlink_to(self.raw)
+        self.assertNotEqual(self.install(target).returncode, 0)
+        self.assertFalse(target.exists())
+
     def test_legacy_extraction_and_stages(self):
         records = self.record('notes', b'text') + self.record(self.stage, b'old') + self.record(self.kernel, b'k')
         self.assertEqual(self.unpack(records, '--stages').returncode, 0)

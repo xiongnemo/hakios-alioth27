@@ -133,18 +133,10 @@ if [ -z "$SHARE" ] && [ -d "$OBJ/ssh-keys" ] && [ -f "$T/bin/dropbear" ]; then
 	chmod 600 "$T/etc/ssh/"*
 	echo "  ssh: the server, its shell and this machine's keys"
 fi
-# Metal's compiled stages from an earlier boot (darwin/tools/metal-cache-pull.sh takes them off a running phone into
-# $OBJ/metal-cache-seed): /private/var starts empty at every boot here, and without them every pipeline and every
-# specialisation of CoreAnimation's uber shader is compiled again the first time a frame needs it, mid-gesture. The
-# plug-in looks in /hakios/share/hakios-metal-cache after its own cache (HakiosMetalCA.m: HM_CACHE_SEED); a stage of
-# another build of the compiler is never taken (its name has the build in it), only room.
+# The read-only seed in /hakios/share is available before /private/var has any compiled stages.
+# bench-out.py --seed-generation extracts one chip's cache from a previous local run.
 SEED=${ARCTURUS_CACHE_SEED:-${METAL_CACHE_SEED:-$OBJ/metal-cache-seed}}
-if [ -d "$SEED" ] && { [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ] || [ -n "$(ls "$SEED"/*.kernel 2> /dev/null)" ]; }; then
-	mkdir -p "$T/share/arcturus-engine-cache"
-	cp "$SEED"/*.stage "$T/share/arcturus-engine-cache/" 2> /dev/null || true
-	cp "$SEED"/*.kernel "$T/share/arcturus-engine-cache/" 2> /dev/null || true
-	echo "  Arcturus: $(ls "$SEED"/*.stage "$SEED"/*.kernel 2>/dev/null | wc -l) compiled cache entries from an earlier boot ($(du -sh "$SEED" | cut -f1))"
-fi
+bash "$RN/userland/seed-cache.sh" "$SEED" "$T/share/arcturus-engine-cache"
 cp "$OBJ"/*.dylib "$T/lib/"
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"

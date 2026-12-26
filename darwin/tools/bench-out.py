@@ -110,7 +110,8 @@ def main():
         parser.error("--chip and --max-mib require --seed-generation")
     data = Path(raw).read_bytes()
     if data[:8] != b"RWOUT001":
-        sys.exit(f"bench-out.py: {raw}: not what /dev/hakios-out holds (magic {data[:8]!r})")
+        sys.exit(f"bench-out.py: {raw}: expected RWOUT001, got {data[:8]!r}. "
+                 "Fetch bench out (oem sound) after a run with out_mb=N and no rec_sound.")
     if args.seed_generation is not None:
         seed(data, out, args.seed_generation.lower(), args.chip, (args.max_mib or 16) << 20)
         return
