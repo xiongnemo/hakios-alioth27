@@ -491,6 +491,24 @@ static struct hakios_board sensor_board = {
 };
 
 static void
+map_alioth_defaults(void)
+{
+	phone();
+	looked = true;
+	found = &sensor_board;
+	boot_args = "gpu_full_tables=0";
+	core_table_setup();
+	CHECK(index_allocations == 0, "alioth opt-out keeps the original table limit");
+	boot_args = "gpu_full_tables=2";
+	core_table_setup();
+	CHECK(index_allocations == 0, "unknown values do not opt in");
+	boot_args = "";
+	core_table_setup();
+	CHECK(index_allocations == 1 && core_space.table_limit == CORE_FULL_TABLES && allocations == 0,
+	    "alioth gets a full index with no pages allocated until the first mapping");
+}
+
+static void
 alioth_tsens_off(void)
 {
 	struct hakios_board b = sensor_board;
@@ -876,6 +894,7 @@ main(int argc, char **argv)
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "alioth_tsens_off", alioth_tsens_off }, { "alioth_tsens_pair", alioth_tsens_pair },
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
+		{ "map_alioth_defaults", map_alioth_defaults },
 		{ "map_full_tables", map_full_tables }, { "map_full_fallback", map_full_fallback },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },
 		{ "stale_stop_without_ahb", stale_stop_without_ahb }, { "stop_after_cx", stop_after_cx },

@@ -2719,9 +2719,19 @@ put64(struct block *b, const char *name, uint32_t offset, uint64_t value)
 	put(b, name, offset + 4, (uint32_t)(value >> 32));
 }
 
+static bool
+alioth_board(const struct hakios_board *b)
+{
+	return b != NULL && b->name != NULL && strcmp(b->name, "alioth") == 0;
+}
+
 /*
  * Boot-arg gpu_full_tables=1 lets the shared 3D context grow to 1804 SMMU tables on demand
- * (default 0 keeps 1024, the same GPU address range and the same buffer limits).
+ * (the alioth default, 43296 bytes for the index plus up to 3120 KiB for extra tables),
+ * allowing 32 buffers of 48 MiB and a 4x depth texture on alioth where only 17 buffers fit
+ * with gpu_full_tables=0 (1024 tables, the default elsewhere).
+ *
+ * This does not change the GPU address range or individual buffer limits.
  *
  * A leaf table covers 2 MiB and stays in its context after the last page is unmapped.
  * The 3.5 GiB client range takes 1792 leaves. Below it the ring and SQE share one leaf,
@@ -2735,7 +2745,13 @@ core_table_setup(void)
 	uint32_t full = 0;
 	struct gpu_table *tables;
 
-	if (core_space.tables != NULL || !PE_parse_boot_argn("gpu_full_tables", &full, sizeof(full)) || full != 1) {
+	if (core_space.tables != NULL) {
+		return;
+	}
+	if (!PE_parse_boot_argn("gpu_full_tables", &full, sizeof(full))) {
+		full = alioth_board(hakios_board()) ? 1 : 0;
+	}
+	if (full != 1) {
 		return;
 	}
 	tables = kalloc_type(struct gpu_table, CORE_FULL_TABLES, Z_WAITOK | Z_ZERO);
@@ -4804,12 +4820,6 @@ struct alioth_display {
 	vm_offset_t gcc_ahb, gdsc, ahb, intf, vig, ctl;
 };
 static struct alioth_display alioth_scan;
-
-static bool
-alioth_board(const struct hakios_board *b)
-{
-	return b != NULL && b->name != NULL && strcmp(b->name, "alioth") == 0;
-}
 
 static bool
 alioth_layout(const struct hakios_board *b)
