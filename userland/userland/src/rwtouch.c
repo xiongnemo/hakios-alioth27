@@ -2,6 +2,7 @@
  * rwtouch: replay touches through /dev/hakios-touch (see board/input.h).
  *
  * usage: rwtouch STEP...
+ *   mark LABEL                   emit a timestamp for darwin/tools/cadence.py
  *   wait SECONDS                 pause
  *   tap X Y                      a short touch
  *   swipe X0 Y0 X1 Y1 [MS]       drag from one point to the other in MS milliseconds (default 300)
@@ -203,6 +204,20 @@ main(int argc, char **argv)
 		const char *step = argv[i];
 		int left = argc - i - 1;
 
+		if (strcmp(step, "mark") == 0 && left >= 1) {
+			const char *label = argv[++i];
+			const char *alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+			if (!*label || strlen(label) > 48 || strspn(label, alphabet) != strlen(label)) {
+				fprintf(stderr, "rwtouch: mark needs 1-48 letters, digits, underscores or dashes\n");
+				return 2;
+			}
+			uint64_t stamp = mach_absolute_time();
+			uint64_t ns = stamp / timebase.denom * timebase.numer +
+			    stamp % timebase.denom * timebase.numer / timebase.denom;
+			printf("fb-mark: %s %llu\n", label, (unsigned long long)(ns / 1000));
+			fflush(stdout);
+			continue;
+		}
 		if (strcmp(step, "wait") == 0 && left >= 1) {
 			usleep((useconds_t)(atof(argv[i + 1]) * 1e6));
 			i += 1;

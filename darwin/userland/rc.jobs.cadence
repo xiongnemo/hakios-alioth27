@@ -1,0 +1,14 @@
+# Use a configured, unlocked-by-swipe test phone with no outstanding prompts.
+# Match each phase to a screenshot or an open acknowledgement before interpreting its timings.
+sleep 180
+/hakios/bin/rwtouch mark unlock-start swipe 0.5 0.985 0.5 0.3 200 wait 3 mark unlock-end
+sleep 38
+/hakios/bin/rwtouch mark calculator-start open com.apple.calculator wait 3 mark calculator-end
+sleep 77
+/hakios/bin/rwtouch mark settings-start open com.apple.Preferences wait 3 mark settings-end
+sleep 67
+/hakios/bin/rwtouch mark scroll-start swipe 0.5 0.76 0.5 0.33 300 wait 3 mark scroll-end
+sleep 42
+/hakios/bin/rwtouch mark return-start open com.apple.calculator wait 3 mark return-end
+sleep 77
+/hakios/bin/rwtouch mark home-start swipe 0.5 0.995 0.5 0.55 150 wait 3 mark home-end

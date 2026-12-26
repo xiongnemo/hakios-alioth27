@@ -298,5 +298,70 @@ class AeaMetadata(unittest.TestCase):
         self.assertIsNotNone(handler.redirect_request(request, None, 302, 'Found', {}, 'https://example.com/k.pem'))
 
 
+class CadenceTests(unittest.TestCase):
+    tool = load('cadence')
+
+    def test_stall_in_middle_counts_even_across_idle_length_gaps(self):
+        for hz in (60, 120):
+            period = round(1000000 / hz)
+            gaps = [100000, 100000] + [period] * 4 + [period * 2, 200000] + [period] * 4 + [100000] * 2
+            stamps = [1]
+            for gap in gaps:
+                stamps.append(stamps[-1] + gap)
+            frames = [(t, j, hz) for j, t in enumerate([0] + stamps + [stamps[-1] + 1])]
+            r = self.tool.measure(frames, stamps[0], stamps[-1], hz)
+            self.assertEqual((r['on'], r['late'], r['long'], r['frames']), (8, 1, 1, 11))
+            self.assertEqual((r['worst'], r['p95'], r['raw_frames']), (200000, 200000, len(stamps)))
+            self.assertEqual((r['trim_start'], r['trim_end']), (200000, 200000))
+
+    def test_idle_missing_and_mixed_windows(self):
+        frames = [(i * 100000, i, 60) for i in range(10)]
+        for wrong in [frames, frames[:3] + frames[4:], frames[:8] + [(800000, 8, 120)] + frames[9:]]:
+            with self.assertRaises(ValueError):
+                self.tool.measure(wrong, 1, 850000)
+        with self.assertRaisesRegex(ValueError, 'bracket'):
+            self.tool.measure(frames, 1, 900000)
+        with self.assertRaisesRegex(ValueError, 'rate'):
+            self.tool.measure(frames, 1, 800000, 120)
+
+    def test_overlapping_logs_replays_and_conflicts(self):
+        def batch(end):
+            return ('fb-cad: %d 120 ' % end + ' '.join(str(16667 * n) for n in range(end - 7, end + 1))).encode()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'test.log'
+            saved = Path(tmp) / 'saved'
+            records = [batch(8), batch(16), b'fb-mark: return-start 66000', b'fb-mark: return-end 240000']
+            log.write_bytes(b'unrelated\n' + b'\r\n'.join(b'prefix ' + rec for rec in records * 2) + b'\n')
+            with saved.open('xb') as out:
+                seen = self.tool.read_records([log, log], False, out)
+            self.assertEqual(set(records), seen)
+            self.assertEqual(saved.read_bytes().splitlines(), records)
+            marks, frames = self.tool.decode(seen)
+            r = self.tool.measure(frames, marks['return-start'], marks['return-end'], 120)
+            self.assertEqual((r['frames'], r['on'], r['late']), (11, 0, 10))
+            with self.assertRaisesRegex(ValueError, 'batch'):
+                self.tool.decode(seen | {batch(8).replace(b'120 ', b'60 ')})
+            with self.assertRaisesRegex(ValueError, 'mark'):
+                self.tool.decode(seen | {b'fb-mark: return-start 66001'})
+
+    def test_script_and_report_agree(self):
+        actions = (ROOT / 'darwin/userland/rc.jobs.cadence').read_text().splitlines()
+        tokens = [line.split() for line in actions if line.startswith('/hakios/bin/rwtouch ')]
+        self.assertEqual(len(tokens), len(self.tool.PHASES))
+        records = []
+        for j, (phase, args) in enumerate(zip(self.tool.PHASES, tokens)):
+            self.assertEqual(args[1:3], ['mark', phase + '-start'])
+            self.assertEqual(args[-2:], ['mark', phase + '-end'])
+            self.assertLess(len(args), 64)
+            t = j * 4000000
+            records.append(('fb-cad: %d 60 ' % (8 * (j + 1)) + ' '.join(str(t + i * 16667) for i in range(8))).encode())
+            records.append(('fb-mark: %s-start %d' % (phase, t + 1)).encode())
+            records.append(('fb-mark: %s-end %d' % (phase, t + 110000)).encode())
+        with mock.patch('builtins.print'):
+            self.assertEqual(self.tool.report(records), 0)
+            self.assertEqual(self.tool.report(records[:-1]), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

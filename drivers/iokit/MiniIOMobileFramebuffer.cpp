@@ -237,6 +237,9 @@ swapQueue(void)
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
 /* boot-arg fb_fps (1, the default): a line a second while something moves, the frames shown in it ("fps:") */
 static TUNABLE(uint32_t, gFps, "fb_fps", 1);
+/* Boot-arg fb_cadence=1 logs the last swap number, advertised rate and eight driver completion
+ * times per line for darwin/tools/cadence.py. Off by default. See panel transfers for scanout. */
+static TUNABLE(uint32_t, gCadence, "fb_cadence", 0);
 /*
  * Flipping (boot-arg fb_flip, 1 by default where the board names the pipe the firmware scans its framebuffer out through,
  * soc: [display] scanout_pipe, ctl0; board: [screen] flip_region). Written into the one buffer the panel is read from,
@@ -523,6 +526,7 @@ public:
 	MiniIOSurface * fDefaultSurface;
 	uint32_t        fSwapID;
 	uint32_t        fSwapsShown;
+	uint64_t        fCadence[8];
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
 	bool            fGraphics;              /* the text console has been told to stop */
 	/*
@@ -2967,6 +2971,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		record(recorded);
 	}
 	fSwapsShown++;
+	if (gCadence) {
+		/* Same clock and completion point as "tl: v". The presenter serializes show().
+		 * Keep the line within hakios_tl's 192 bytes even with the longest boot time. */
+		fCadence[(fSwapsShown - 1) & 7] = micros(drawn);
+		if ((fSwapsShown & 7) == 0) {
+			hakios_tl("fb-cad: %u %u %llu %llu %llu %llu %llu %llu %llu %llu\n",
+			    fSwapsShown, refreshHz(), fCadence[0], fCadence[1], fCadence[2], fCadence[3],
+			    fCadence[4], fCadence[5], fCadence[6], fCadence[7]);
+		}
+	}
 	if (gTouchLat) {
 		hakios_tl("tl: v %u ready %llu shown %llu done %llu composed %llu target %llu late %u lead %llu\n",
 		    swapWord(swap, SWAP_ID), micros(ready), micros(shown), micros(drawn), micros(composed),
