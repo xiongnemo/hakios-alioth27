@@ -382,12 +382,13 @@ k11a_registers(struct alioth_panel *p)
 }
 
 /* Mode 0 is inert. Mode 1 only reads. Mode 120 requires safe page flips
- * and backlight=0 so the DSI FIFO is exclusively ours. A single attempt
+ * and an explicit request to leave the backlight driver off. A single attempt
  * per boot: no new request after an uncertain RPMh transaction. */
 static inline bool
 alioth_panel_start(struct alioth_panel *p, const struct hakios_board *b, const struct alioth_display *display,
     unsigned mode, bool flips_ready)
 {
+	/* Boot-arg backlight=0 is required before changing the panel timing, for exclusive access to the DSI FIFO. */
 	uint32_t light = 0;
 	if (mode == 0 || p->tried) return false;
 	p->tried = true;

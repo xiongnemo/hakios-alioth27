@@ -133,6 +133,12 @@ if echo 'int main(void) { return 0; }' | "$CC" -fsanitize=address,undefined -x c
 	SANITIZE=(-O1 '-fsanitize=address,undefined' -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
 	export ASAN_OPTIONS=detect_leaks=0
 fi
+echo "== alioth_panel_test"
+if "$CC" "${DRIVER_FLAGS[@]}" "${SANITIZE[@]}" "$HERE/alioth_panel_test.c" -o "$WORK/alioth_panel_test"; then
+	"$WORK/alioth_panel_test" || failed=1
+else
+	failed=1
+fi
 scenarios() {
 	local runner=$1 binary=$2 scenario list
 	list=$($runner "$binary")

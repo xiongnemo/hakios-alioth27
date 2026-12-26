@@ -4803,6 +4803,29 @@ alioth_measure(const struct hakios_board *b, struct alioth_display *d)
 	return ok;
 }
 
+#include "alioth_panel.h"
+
+/* Boot-arg alioth_panel=1 alongside the read-only scan probe: inspect the firmware panel, clock and
+ * command database after verifying the K40 scan. This does not request a different refresh rate. */
+static void
+alioth_panel_probe(const struct alioth_display *d)
+{
+	uint32_t mode = 0;
+	struct alioth_panel p = { 0 };
+	if (!PE_parse_boot_argn("alioth_panel", &mode, sizeof(mode)) || mode != 1) {
+		return;
+	}
+	/* Only mode 1 reaches this call. Never forward a boot argument to the transition code here. */
+	(void)alioth_panel_start(&p, hakios_board(), d, 1, false);
+	printf("alioth-panel: DRV2 %#x geometry %#x MMCX level %u PLL %#x RCG %#x cfg %#x TE %#x\n",
+	    p.solver, p.geometry, p.level, p.pll, p.rcg, p.cfg, p.sync);
+	printf("alioth-panel: DSI %#x ctrl %#x DMA %#x trigger %#x TPG %#x IRQ %#x length %u\n",
+	    p.version, p.ctrl, p.dma, p.trig, p.tpg, p.int_ctrl, p.length);
+	printf("alioth-panel: %s, %u transfers in %llu us, high delta %u, %u periods of %u us\n",
+	    p.error ? p.error : "unexpected", p.before.sent, (unsigned long long)p.before.us,
+	    p.before.edges, p.before.periods, p.before.period_us);
+}
+
 /* Boot-arg alioth_scan_probe=1: on alioth sample VIG0, CTL0 and INTF1 for 500 ms without
  * writing the display. This takes priority over flips and leaves scan tracking off. */
 static bool
@@ -5034,7 +5057,9 @@ hakios_adreno_init(void)
 	}
 	if (alioth_probe_only() && alioth_board(hakios_board())) {
 		struct alioth_display probe = { 0 };
-		(void)alioth_measure(hakios_board(), &probe);
+		if (alioth_measure(hakios_board(), &probe)) {
+			alioth_panel_probe(&probe);
+		}
 	} else if (PE_parse_boot_argn("display_probe", &only, sizeof(only)) && only) {
 		if (display_layout_known()) {
 			display_probe();
