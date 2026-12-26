@@ -1,0 +1,36 @@
+/* Shared by the Metal plug-in and its host tests. Counts from Metal are NSUInteger.
+ * Check them before narrowing to the engine's unsigned int. */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+static inline unsigned hm_msaa_option(const char *word, unsigned fallback)
+{
+	if (word == NULL) return fallback;
+	size_t n = strlen(word);
+	while (n && strchr(" \t\r\n", word[n - 1])) n--;
+	if (n == 1 && (*word == '2' || *word == '4')) return (unsigned)(*word - '0');
+	return fallback;
+}
+
+/* Four is opt-in. A valid local override wins over the boot argument. */
+static inline unsigned hm_msaa_limit(const char *boot, const char *file)
+{
+	return hm_msaa_option(file, hm_msaa_option(boot, 2));
+}
+
+/* Maps asks for four even with the two-sample limit. Keep its compatibility path,
+ * but never turn an invalid count (3, 8, ...) into a legal two-sample texture. */
+static inline unsigned hm_target_samples(unsigned limit, uint64_t asked)
+{
+	if (asked == 1 || asked == 2) return (unsigned)asked;
+	if (asked == 4) return limit == 4 ? 4u : 2u;
+	return 0;
+}
+
+static inline bool hm_supports_samples(unsigned limit, uint64_t asked)
+{
+	return asked != 0 && hm_target_samples(limit, asked) == asked;
+}
