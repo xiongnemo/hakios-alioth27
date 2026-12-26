@@ -332,6 +332,37 @@ TEST(compiler_reads_and_writes_cube_faces_as_images) {
     }
 }
 
+// A path renderer can read three attachments after four ordinary texture bindings.
+// Deliberately declare them 0, 2, 1, so assigning the saved colours by slot order would swap
+// a half4 and a float2. The render packet tests cover the translation from slots to pitches.
+TEST(compiler_mixed_fetch_preserves_input_slots_and_output_precision) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("arc_fetch_probe");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto fs = compileStage(bc.data(), bc.size(), &why);
+    CHECK(fs != nullptr);
+    if (!fs) {
+        std::printf("       arc_fetch_probe: %s\n", why.c_str());
+        return;
+    }
+    const Stage& stage = fs->stage;
+    CHECK(stage.fbRead);
+    CHECK_EQ(stage.numColorOutputs, 3u);
+    CHECK_EQ(stage.k.numTextureSlots, 7u);
+    const uint8_t targets[] = {0, 0, 0, 0, 1, 3, 2};  // 0 marks an ordinary texture
+    for (unsigned i = 0; i < 7; ++i) {
+        const auto& t = stage.k.textures[i];
+        CHECK(t.kind == kTexSampled && t.dim == kTexDim2D && !t.isArray);
+        CHECK_EQ(t.fbTarget, targets[i]);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(stage.colorRegid[i] != a6xx::kRegidNone);
+        CHECK_EQ(stage.colorHalf[i], i != 1);
+    }
+}
+
 TEST(compiler_reads_the_image_only_kernel_off_the_nir) {
     if (!hasCompiler()) return;
     auto k = compiled("tex_fill");
