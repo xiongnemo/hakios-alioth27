@@ -1,6 +1,7 @@
 # Arcturus Engine (graphics/arcturus) for the Redmi K40's Adreno 650, beside upstream's Adreno 7c+ Gen 3: the engine's
 # host tests, built for each chip (ARCTURUS_CHIP=650 and 635, include/arcturus-engine/a6xx.hpp "this chip"), on every
-# push to exp-arcturus-a650 and by hand (Actions > arcturus-a650 > Run workflow):
+# push to exp-arcturus-a650 or w26-arcturus (that branch rebased onto w25-sync) and by hand (Actions > arcturus-a650 >
+# Run workflow):
 #   host        make test: the whole test binary against the fake GPU, without Mesa (compileAir a refusal by name)
 #   mesa        tools/mk-mesa-host.sh: Mesa 25.0.7 for this machine with the AIR front end, kept in the cache
 #   mesa-tests  make test MESA=1: Mesa's compiler in the test binary; the fixtures made again for the build's chip
@@ -18,7 +19,7 @@ name: arcturus-a650
 on:
   workflow_dispatch:
   push:
-    branches: [exp-arcturus-a650]
+    branches: [exp-arcturus-a650, w26-arcturus]
 
 permissions:
   contents: read
@@ -147,7 +148,13 @@ jobs:
       - name: Mesa up to date (the front end's files are this checkout's)
         working-directory: graphics/arcturus
         run: nice tools/mk-mesa-host.sh || { tail -80 "$XNUDEPS/build/mesa-host/ninja.log"; exit 1; }
-      - name: make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}, with the committed fixtures
+      - name: make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}, with the committed fixtures (informational)
+        # (not the gate: upstream's committed bitcode fixtures, validation/fixtures/*_bc.hpp, were written by LLVM
+        # 23.1.7's llvm-as, whose MODULE block carries record 20, which the in-tree AIR reader refuses -- "reader:
+        # unsupported module record 20" in c_api_pipeline_without_a_fragment_function and
+        # a_stage_that_writes_its_device_buffers, run 48777058819, both chips. The run with the fixtures made again by
+        # llvm-as-20, below, is the gate)
+        continue-on-error: true
         working-directory: graphics/arcturus
         run: |
           set -o pipefail
@@ -188,14 +195,32 @@ jobs:
         # and upstream's a6xx.hpp has three such lines, which it stops at -- run 48704246280; and without upstream's
         # kGmemCcuColorOffset line, a division the script's evaluator does not do -- run 48706017262. Both are derived
         # values, not register facts)
+        # The gate: no MISMATCH, and no NOT FOUND or NO SOURCE past the 17 that upstream's own a6xx.hpp (w25-sync) has
+        # against these headers -- kCondRegExecPredTest, a CP_COND_REG_EXEC_0_MODE(PRED_TEST) the headers hold as an
+        # encoder alone, and 16 constants without a `file.xml.h:line` comment. Those are upstream's to settle; one more is
+        # this branch's. The log is shown either way (the script's status ended the step under bash -e before, unshown)
         if: always()
         run: |
           H="$RUNNER_TEMP/a6xx-split.hpp"
           sed -E -e 's/^(inline constexpr [a-z0-9_]+ )(k[A-Za-z0-9]+) = ([^,;]+), (k[A-Za-z0-9]+) = ([^;]+);(.*)$/\1\2 = \3;\6\n\1\4 = \5;\6/' \
             -e '/^constexpr uint32_t kGmemCcuColorOffset = /d' graphics/arcturus/include/arcturus-engine/a6xx.hpp > "$H"
+          rc=0
           python3 -I graphics/arcturus/tools/check-a6xx.py "$XNUDEPS/build/mesa-host/build/src/freedreno/registers/adreno" "$H" \
-            > "$OUT/check-a6xx.log" 2>&1; echo "exit $?" >> "$OUT/check-a6xx.log"
-          tail -15 "$OUT/check-a6xx.log"
+            > "$OUT/check-a6xx.log" 2>&1 || rc=$?
+          echo "exit $rc" >> "$OUT/check-a6xx.log"
+          grep -v '^  ' "$OUT/check-a6xx.log" | tail -40 || true
+          known=" kCondRegExecPredTest FMT6_ETC2_RG11_SNORM FMT6_ETC2_R11_UNORM FMT6_ETC2_R11_SNORM FMT6_ETC2_RGBA8 FMT6_ETC2_RGB8A1 RM6_BIN_END_OF_DRAWS CP_COND_WRITE5"
+          known="$known A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX__MASK A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX__SHIFT A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY__MASK"
+          known="$known A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY__SHIFT A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ__MASK A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ__SHIFT"
+          known="$known REG_A6XX_VSC_PRIM_STRM_PITCH REG_A6XX_VSC_DRAW_STRM_PITCH A6XX_RB_2D_BLIT_CNTL_ROTATE__MASK "
+          bad=0
+          grep -qE '^checked [0-9]+ constants' "$OUT/check-a6xx.log" || { echo "the script did not get to its count"; bad=1; }
+          if grep -q '^MISMATCH' "$OUT/check-a6xx.log"; then bad=1; fi
+          for n in $(sed -nE 's/^(NOT FOUND|NO SOURCE): ([A-Za-z0-9_]+) .*/\2/p' "$OUT/check-a6xx.log"); do
+            case "$known" in *" $n "*) ;; *) echo "not upstream's: $n"; bad=1 ;; esac
+          done
+          echo "gate: $([ "$bad" = 0 ] && echo "ok (upstream's 17 known gaps aside)" || echo FAIL)" | tee -a "$OUT/check-a6xx.log"
+          exit "$bad"
       - name: Summary
         if: always()
         run: |
@@ -362,6 +387,9 @@ jobs:
             arcturus-engine-probe --upto 9                        ... and GMEM (tiles) where a pass qualifies
             arcturus-engine-probe --msaa-gmem                     a 4x pass in tiles against sysmem
           Each line is "probe: ok ..." or "probe: FAIL ..."; the last says how many failed (the exit status).
+          --sync-prog=0 or =1: the wait for idle where a draw's program changes off or on (on by default here, the A650).
+          On hakios 16.5 the kernel's FAULTS is always 0 (hakios.adreno.c), so --recover's "hang on purpose" line says
+          FAIL ("NO reset") even where gpu_recover=1 brought the GPU back: leave --recover out there.
           EOF
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
           ls -l "$OUT"
