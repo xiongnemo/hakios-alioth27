@@ -50,5 +50,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 
 - `loader { fb-base }` is the POCO F4's as well. The loader tells boards apart by that address alone, so a build must
   not have both packages present.
+- `loader { banner }` is the line the loader shows under its HakiOS banner: the three names the phone is sold under
+  (Redmi K40, POCO F3, Xiaomi Mi 11X) and the port's author, its `<3` drawn as a heart on the phone's screen.
 - No `storage { }`: this phone has no `darwin` partition. Its system image is to live in an Android DSU image, which
   the loader serves as the partition `dsu` (`init/stage0dsu.c`, or `root_apfs=ufs_dsu`).

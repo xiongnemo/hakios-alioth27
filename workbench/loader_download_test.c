@@ -64,11 +64,45 @@ patch(void)
 	CHECK(download_room(2, 0, ~0ull, 0x1000, WINDOW, &before, &room) != NULL, "an offset near 2^64: refused");
 }
 
+/* how a download goes, said: a line each 256 MB of the way and none at its end (which has its own), the rate */
+static void
+progress(void)
+{
+	const uint64_t mb = 1ull << 20, freq = 19200000;       /* (the phone's counter: 19.2 MHz) */
+	uint64_t total = 3993 * mb, said = 0;
+	unsigned lines = 0;
+
+	for (uint64_t got = mb; got <= total; got += mb) {
+		lines += download_step(got, total, &said);
+	}
+	CHECK(lines == 15 && said == 3840 * mb, "3993 MB a MB at a time: at 256, 512, ... 3840 MB, 15, not %u", lines);
+	said = 0, lines = 0;
+	for (uint64_t got = 0; got < total;) {
+		got = got + 3 * mb + 12345 > total ? total : got + 3 * mb + 12345;
+		lines += download_step(got, total, &said);
+	}
+	CHECK(lines == 15, "in pieces that are no divisor of 256 MB: still one line a step, not %u", lines);
+	said = 0;
+	CHECK(download_step(DOWNLOAD_STEP - 1, total, &said) == 0 && said == 0, "nothing before the first step");
+	CHECK(download_step(DOWNLOAD_STEP + 4096, total, &said) == 1 && said == DOWNLOAD_STEP, "said: the step passed");
+	CHECK(download_step(2 * DOWNLOAD_STEP - 1, total, &said) == 0, "the next one not before the next step");
+	said = 0;
+	CHECK(download_step(DOWNLOAD_STEP, DOWNLOAD_STEP, &said) == 0, "not at the end: that has a line of its own");
+	CHECK(download_step(DOWNLOAD_SHOWN, DOWNLOAD_SHOWN, &said) == 0, "a small download: no step at all");
+	CHECK(download_rate(1024 * mb, 40 * freq, freq) == 25, "1 GB in 40 s: 25 MB/s, not %llu",
+	    (unsigned long long)download_rate(1024 * mb, 40 * freq, freq));
+	CHECK(download_rate(3993 * mb, 160 * freq, freq) == 24, "3993 MB in 160 s: 24 MB/s");
+	CHECK(download_rate(mb, 0, freq) == 0, "no time gone yet: 0, not a division by it");
+	CHECK(download_rate(mb, 100, 0) == 0 && download_ms(100, 999) == 0, "a counter with no frequency: 0");
+	CHECK(download_ms(freq * 3 / 2, freq) == 1500, "1.5 s");
+	CHECK(download_ms(600 * freq, freq) == 600000, "ten minutes, without an overflow");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "payload", payload }, { "resident", resident }, { "patch", patch },
+		{ "payload", payload }, { "resident", resident }, { "patch", patch }, { "progress", progress },
 	};
 
 	if (argc < 2) {

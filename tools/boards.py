@@ -177,7 +177,8 @@ BOARD_SCHEMA = {
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
-    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False)},
+    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
+               'banner': (str, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
@@ -895,6 +896,11 @@ def load(problems=None):
             elif soc['platform'].get('io_base') == 0:
                 problems.add(rel, 'soc.dtsi [platform]: io_base must not be 0 (XNU then takes the '
                                   'machine for one without a SoC)')
+            banner = data['loader'].get('banner')
+            if isinstance(banner, str) and not re.fullmatch(r'[ -~]{1,100}', banner):
+                # (the loader puts it on the screen a byte a character, and a firmware's font has ASCII)
+                problems.add(f'{rel} [loader]', 'banner: one line of printable ASCII, at most 100 characters '
+                                                '(a heart is written <3)')
         cores = soc.get('platform', {}).get('cores')
         if isinstance(cores, int) and not 1 <= cores <= 8:
             # (the loader keeps a table of eight cores' MPIDRs, arch/arm64/boot/src/run.c, and HAKIOS's boards have eight)
@@ -1295,7 +1301,10 @@ def platforms_text(socs, boards):
                    f'.cores = {platform["cores"]}', f'.core_shift = {platform["core_shift"]}',
                    f'.timeout_scale = {platform.get("timeout_scale", 0)}',
                    f'.small_cores = {platform.get("small_cores", 0):#x}',
-                   f'.fb_base = {loader.get("fb_base", 0):#010x}']
+                   f'.fb_base = {loader.get("fb_base", 0):#010x}',
+                   f'.description = {c_string(board["description"])}']
+        if 'banner' in loader:
+            fields.append(f'.banner = {c_string(loader["banner"])}')
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'

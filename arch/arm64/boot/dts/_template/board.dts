@@ -285,6 +285,10 @@
 		// log-other-cpu;               // keep notes in the log partition while a kernel starts on another core
 		// uefi-charger;                // the firmware has Qualcomm's charger protocols: the loader reads the battery
 		//                              // through them and hands it to the kernel (feature "battery-uefi")
+		// banner = "Maker Model  ported with <3"; // the line under the loader's banner: printable ASCII,
+		//                              // at most 100 characters, a "<3" in it shown as a heart where the
+		//                              // firmware's font can be given one. Left out: the loader's words and
+		//                              // the description ("Open XNU boot environment  /  Maker Model")
 	// };
 
 	// Its UEFI, as arch/arm64/boot/mkboot.py packs it for `fastboot boot`; the build itself is in firmware/NAME/uefi/.

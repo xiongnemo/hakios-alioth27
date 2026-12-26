@@ -39,3 +39,39 @@ download_room(int to, int append, uint64_t patch_at, uint64_t resident, uint64_t
 	*room = PAYLOAD_MAX_SIZE - 0x100000;
 	return NULL;
 }
+
+/*
+ * How a download goes, said on the screen and into the log (commands.c): a system image of 4 GB takes minutes over USB,
+ * and the screen stood still all that time. One of DOWNLOAD_SHOWN bytes or more says its size as it begins, how far it
+ * is and how fast at each DOWNLOAD_STEP, and its time at the end -- 17 lines for 4 GB; the small ones a run's payload
+ * or a patch comes in say nothing. One that stops short says so, whatever its size.
+ */
+#define DOWNLOAD_SHOWN  (16ULL << 20)
+#define DOWNLOAD_STEP   (256ULL << 20)
+
+/* whether GOT of TOTAL bytes is a step past *SAID, the last step said (which it then is); the end has its own line */
+static int
+download_step(uint64_t got, uint64_t total, uint64_t *said)
+{
+	if (got >= total || got - *said < DOWNLOAD_STEP) {
+		return 0;
+	}
+	*said = got - got % DOWNLOAD_STEP;
+	return 1;
+}
+
+/* milliseconds in TICKS of a counter that counts FREQ a second */
+static uint64_t
+download_ms(uint64_t ticks, uint64_t freq)
+{
+	return freq >= 1000 ? ticks / (freq / 1000) : 0;
+}
+
+/* MB a second of BYTES in that time (0 before a millisecond has gone) */
+static uint64_t
+download_rate(uint64_t bytes, uint64_t ticks, uint64_t freq)
+{
+	uint64_t ms = download_ms(ticks, freq);
+
+	return ms == 0 ? 0 : (bytes >> 20) * 1000 / ms;
+}

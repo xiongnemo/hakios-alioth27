@@ -8,6 +8,7 @@ static int screen_quiet;
 enum {
 	EFI_TEXT_LIGHTGRAY = 7,
 	EFI_TEXT_LIGHTCYAN = 11,
+	EFI_TEXT_LIGHTRED = 12,
 	EFI_TEXT_YELLOW = 14,
 	EFI_TEXT_BLACK = 0,
 };
@@ -22,22 +23,6 @@ console_attribute(uint64_t attribute)
 	if (ST->con_out != NULL && ST->con_out->set_attribute != NULL) {
 		ST->con_out->set_attribute(ST->con_out, attribute);
 	}
-}
-
-static void
-console_banner(void)
-{
-	if (ST->con_out != NULL && ST->con_out->clear_screen != NULL) {
-		ST->con_out->clear_screen(ST->con_out);
-	}
-	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
-	print("+--------------------------------------------------+\n");
-	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_YELLOW, EFI_TEXT_BLACK));
-	print("|  HakiOS                                          |\n");
-	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
-	print("+--------------------------------------------------+\n");
-	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
-	print("  Open XNU boot environment  /  POCO X5 Pro\n\n");
 }
 
 static void
@@ -74,6 +59,137 @@ print(const char *fmt, ...)
 	__builtin_va_start(ap, fmt);
 	format_with(console_put, NULL, fmt, ap);
 	__builtin_va_end(ap);
+}
+
+/*
+ * print(), and onto the screen even once the USB commands keep it quiet: what the person at the phone waits on while no
+ * kernel has the screen -- a download's progress (commands.c, which takes none while a kernel runs).
+ */
+static void
+print_shown(const char *fmt, ...)
+{
+	__builtin_va_list ap;
+	int quiet = screen_quiet;
+
+	screen_quiet = 0;
+	__builtin_va_start(ap, fmt);
+	format_with(console_put, NULL, fmt, ap);
+	__builtin_va_end(ap);
+	screen_quiet = quiet;
+}
+
+/*
+ * A heart for the banner's "<3". The console draws the glyphs its font has, and a UEFI's font has none for a heart;
+ * so the loader adds one to the system font the way EDK2's graphics console adds its own letters: a package list in
+ * the HII database holding a simple-font package of one narrow glyph (8 x 19, a byte a row, the highest bit the
+ * leftmost pixel). The list's GUID is the loader's own.
+ */
+#define HEART 0x2764                    /* U+2764 HEAVY BLACK HEART */
+
+struct heart_font {
+	efi_guid list;
+	uint32_t list_length;           /* the whole list, this header and the end's included */
+	uint32_t font_header;           /* the package's length (24 bits) and type (EFI_HII_PACKAGE_SIMPLE_FONTS, 7) */
+	uint16_t narrow, wide;          /* glyphs of each kind */
+	uint16_t weight;                /* EFI_NARROW_GLYPH: the character, */
+	uint8_t attributes;             /* not wide, not a combining mark, */
+	uint8_t rows[19];               /* its pixels */
+	uint32_t end_header;            /* EFI_HII_PACKAGE_END: 4 bytes, type 0xdf */
+} __attribute__((packed));
+
+static const struct heart_font heart_font = {
+	{ 0x15cbe422, 0x35cf, 0x48d4, { 0x9b, 0x02, 0xeb, 0x84, 0xad, 0x2f, 0x2c, 0x3c } },
+	sizeof(struct heart_font),
+	(uint32_t)(offsetof(struct heart_font, end_header) - offsetof(struct heart_font, font_header)) | 0x07u << 24,
+	1, 0, HEART, 0,
+	{ 0x00, 0x00, 0x00, 0x00,
+	  0x6c, 0xfe, 0xfe, 0xfe, 0xfe, 0x7c, 0x38, 0x10,       /* (rows 4 to 11: about where a capital letter is) */
+	  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+	4 | 0xdfu << 24,
+};
+
+/* whether the system font has a glyph for C (EFI_HII_FONT_PROTOCOL's GetGlyph, as EDK2's console asks in TestString) */
+static int
+font_has(efi_hii_font *font, char16 c)
+{
+	efi_image_output *glyph = NULL;
+
+	if (EFI_ERROR(font->get_glyph(font, c, NULL, &glyph, NULL)) || glyph == NULL) {
+		return 0;
+	}
+	if (glyph->bitmap != NULL) {
+		BS->free_pool(glyph->bitmap);
+	}
+	BS->free_pool(glyph);
+	return 1;
+}
+
+/* the heart in the system font: there already, or added. 0 without the HII protocols (U-Boot's EFI, say) */
+static int
+console_heart(void)
+{
+	static const efi_guid font_guid = EFI_HII_FONT_GUID, database_guid = EFI_HII_DATABASE_GUID;
+	efi_hii_font *font;
+	efi_hii_database *database;
+	void *handle;
+
+	if (EFI_ERROR(BS->locate_protocol(&font_guid, NULL, (void **)&font))) {
+		return 0;
+	}
+	if (font_has(font, HEART)) {
+		return 1;
+	}
+	if (EFI_ERROR(BS->locate_protocol(&database_guid, NULL, (void **)&database)) ||
+	    EFI_ERROR(database->new_package_list(database, &heart_font, NULL, &handle))) {
+		return 0;
+	}
+	return font_has(font, HEART);
+}
+
+/*
+ * The screen cleared, and the banner: HakiOS in its frame, and the board's line under it -- its own (BANNER, the
+ * board file's loader { banner }) or, without one, "Open XNU boot environment" and its DESCRIPTION. Where the firmware
+ * has a display (SCREEN) and its font can be given the heart, a "<3" of the line is shown as one, in red; the log
+ * keeps the "<3", and so does a console without a display (a serial line).
+ */
+static void
+console_banner(const char *banner, const char *description, int screen)
+{
+	static const char16 heart[2] = { HEART, 0 };
+	int hearts;
+
+	if (ST->con_out != NULL && ST->con_out->clear_screen != NULL) {
+		ST->con_out->clear_screen(ST->con_out);
+	}
+	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
+	print("+--------------------------------------------------+\n");
+	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_YELLOW, EFI_TEXT_BLACK));
+	print("|  HakiOS                                          |\n");
+	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
+	print("+--------------------------------------------------+\n");
+	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
+	if (banner == NULL) {
+		print("  Open XNU boot environment  /  %s\n\n", description);
+		return;
+	}
+	hearts = screen && ST->con_out != NULL && console_heart();
+	print("  ");
+	for (const char *c = banner; *c != 0; c++) {
+		if (hearts && c[0] == '<' && c[1] == '3') {
+			for (const char *k = "<3"; *k != 0; k++) {
+				if (log_len < sizeof(log_buf) - 1) {
+					log_buf[log_len++] = *k;
+				}
+			}
+			console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTRED, EFI_TEXT_BLACK));
+			ST->con_out->output_string(ST->con_out, heart);
+			console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
+			c++;
+			continue;
+		}
+		put_char(*c);
+	}
+	print("\n\n");
 }
 
 #define READ_SYSREG(name) ({ uint64_t _v; __asm__ volatile ("mrs %0, " #name : "=r" (_v)); _v; })

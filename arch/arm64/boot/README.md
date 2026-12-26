@@ -22,6 +22,25 @@ building the shared loader. The UEFI repository boots this same generic `loader.
 service; it holds the board-specific menu, USB fastboot and UEFI integration.
 
 At EFI entry, the loader clears the text screen and shows the colored HakiOS banner before its hardware and recovery status lines.
+Under the banner is the board's own line, `banner` in its `loader { }` (without one, "Open XNU boot environment" and the
+board's `description`); the loader knows the board before it says anything. A `<3` in that line is drawn as a heart, in
+red, where the firmware has a display and its font can be given one: the loader adds the glyph to the UEFI's HII
+database as EDK2's graphics console adds its own letters. The log, and a console without a display, keep the `<3`.
+
+Once the loader takes commands over USB, the screen is the kernel's, and what the loader says goes to its log alone,
+save one thing: a download of 16 MB or more says on the screen too how it goes, as a system image of 4 GB takes minutes.
+Its size as it begins, the amount and the rate every 256 MB, and the time at the end:
+
+```
+download: 3993 MB
+download: 256 / 3993 MB, 25 MB/s
+...
+download: 3840 / 3993 MB, 25 MB/s
+download: 3993 MB in 159.7 s, 25 MB/s
+```
+
+The same lines are in the log (`fastboot oem log`, then `get_staged`): 17 for 4 GB. A download that stops short says
+where, whatever its size.
 
 ## The parts
 

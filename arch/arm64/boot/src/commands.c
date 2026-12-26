@@ -217,6 +217,12 @@ fb_command(char *cmd)
 				resident_rd_size = before;      /* (what was after it is being written over) */
 			}
 			fb_reply_data(total);
+			/* how it goes, on the screen too: no kernel has it during a download (download.c) */
+			uint64_t began = READ_SYSREG(CNTVCT_EL0), freq = READ_SYSREG(CNTFRQ_EL0), said = 0;
+			int say = total >= DOWNLOAD_SHOWN;
+			if (say) {
+				print_shown("download: %d MB\n", total >> 20);
+			}
 			while (got < total) {
 				uint64_t want = total - got > USB_CHUNK ? USB_CHUNK : total - got;
 				int64_t r = usb_rx(usb_rx_buf, want);
@@ -226,6 +232,18 @@ fb_command(char *cmd)
 				memcpy(dest + got, usb_rx_buf, (size_t)r);
 				got += (uint64_t)r;
 				host_last_cmd = READ_SYSREG(CNTVCT_EL0);        /* (a host sending is a host there: the watchdog is petted) */
+				if (say && download_step(got, total, &said)) {
+					print_shown("download: %d / %d MB, %d MB/s\n", got >> 20, total >> 20,
+					    download_rate(got, host_last_cmd - began, freq));
+				}
+			}
+			if (got != total) {
+				print_shown("download: stopped at %d of %d MB\n", got >> 20, total >> 20);
+			} else if (say) {
+				uint64_t ticks = READ_SYSREG(CNTVCT_EL0) - began, ms = download_ms(ticks, freq);
+
+				print_shown("download: %d MB in %d.%d s, %d MB/s\n", total >> 20, ms / 1000,
+				    ms % 1000 / 100, download_rate(total, ticks, freq));
 			}
 			if (!to_ramdisk && (got != total || patch_data != NULL)) {
 				/* the payload's area holds no payload now -- part of one, or the patch's bytes: "oem run" says so */

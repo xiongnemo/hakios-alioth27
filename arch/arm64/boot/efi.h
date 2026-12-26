@@ -266,6 +266,35 @@ typedef struct {
 #define QCOM_CHARGER_EX_GUID     { 0x6edc8a6d, 0x2663, 0x43cd, { 0x90, 0xff, 0x46, 0x21, 0xff, 0xd1, 0x0d, 0xf5 } }
 #define QCOM_CHARGER_GUID        { 0x21bfb78b, 0x02ea, 0x4ab7, { 0x99, 0x40, 0xb5, 0x8a, 0x2a, 0xd6, 0x58, 0x29 } }
 
+/*
+ * HII: the firmware's database of fonts (and of forms and strings), and the font protocol that draws from it. EDK2's
+ * graphics console draws ConOut's characters with the glyphs of the system font there; the loader adds one to it the
+ * way that console adds its own letters, a package list holding a simple-font package (src/console.c).
+ */
+typedef struct efi_hii_database {
+	efi_status (EFIAPI *new_package_list)(struct efi_hii_database *self, const void *list, efi_handle driver,
+	    void **handle);
+	void *remove_package_list, *update_package_list, *list_package_lists, *export_package_lists;
+	void *register_package_notify, *unregister_package_notify;
+	void *find_keyboard_layouts, *get_keyboard_layout, *set_keyboard_layout, *get_package_list_handle;
+} efi_hii_database;
+
+/* a glyph as the font protocol gives it: its size and its pixels, both in the firmware's pool */
+typedef struct {
+	uint16_t width, height;
+	void *bitmap;
+} efi_image_output;
+
+typedef struct efi_hii_font {
+	void *string_to_image, *string_id_to_image;
+	/* INFO NULL: the system font, the one the console draws with */
+	efi_status (EFIAPI *get_glyph)(struct efi_hii_font *self, char16 c, const void *info, efi_image_output **glyph,
+	    uint64_t *baseline);
+	void *get_font_info;
+} efi_hii_font;
+#define EFI_HII_DATABASE_GUID    { 0xef9fc172, 0xa1b2, 0x4693, { 0xb3, 0x27, 0x6d, 0x32, 0xfc, 0x41, 0x60, 0x42 } }
+#define EFI_HII_FONT_GUID        { 0xe9ca4775, 0x8657, 0x47fc, { 0x97, 0xe7, 0x7e, 0xd6, 0x5a, 0x08, 0x43, 0x24 } }
+
 /* The firmware's random number generator (UEFI 2.4 and later, where the firmware has one). */
 typedef struct efi_rng {
 	efi_status (EFIAPI *get_info)(struct efi_rng *self, uint64_t *list_size, efi_guid *list);

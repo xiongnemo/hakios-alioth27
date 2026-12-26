@@ -75,9 +75,10 @@
 
 	// The UEFI's framebuffer: 1080 x 2400 at 0x9c000000 (ABL's display reservation), as the 16.5 port's loader
 	// recognises this phone. munch's package has the same address: the loader tells boards apart by it alone, so a
-	// build never has both packages.
+	// build never has both packages. The banner's line names the three models this phone is sold as, and the port.
 	loader {
 		fb-base = <0x9c000000>;
+		banner = "Redmi K40 / POCO F3 / Xiaomi Mi 11X  ported with <3 by GitHub @xiongnemo";
 	};
 
 	// The 16.5 port's Mu-Silicium UEFI (devices/redmi-k40/uefi there, Mu-Silicium 42fe563): FD_BASE and FD size of its

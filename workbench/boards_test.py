@@ -1396,6 +1396,17 @@ class Generate(Sandbox):
         listed = text[text.index('platforms[] = {'):]
         self.assertIn('&platform_phone,', listed)
         self.assertNotIn('&platform_emu,', listed)
+        # the line under the loader's banner: the board's own, or (none) its description after the loader's words
+        self.assertIn('.description = "A phone",', text)
+        self.assertNotIn('.banner = ', text)
+        banner = 'banner = "A phone  ported with <3 by someone";'
+        self.board('fb-base = <0xe1000000>;', 'fb-base = <0xe1000000>;\n\t\t' + banner)
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.banner = "A phone  ported with <3 by someone",', boards.platforms_text(*boards.load()))
+        for wrong in ('a\ttab', 'x' * 101, ''):
+            self.board(banner, f'banner = "{wrong}";')
+            self.assertIn('loader { }: banner: one line of printable ASCII, at most 100', self.problems(), repr(wrong))
+            self.board(f'banner = "{wrong}";', banner)
 
     def test_user_space_gets_what_it_is_told_of_each_board(self):
         text = boards.user_boards_text(*boards.load())
