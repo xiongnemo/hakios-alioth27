@@ -4215,28 +4215,71 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 	return state;
 }
 
+/* The base device has no compiler for these callbacks. Keep the synchronous
+ * builders as the single path for errors, reflection and the retained result.
+ * The experimental worker path snapshots mutable inputs before returning.
+ * dispatch_async copies its block, retaining self, the inputs and the handler.
+ * Use the system pool so a callback can start more work on the same device. */
+static bool
+hm_async_compilation(void)
+{
+	static dispatch_once_t once;
+	static bool enabled;
+
+	dispatch_once(&once, ^{
+		char value[256];
+		const char *name = getprogname();
+
+		if (hm_boot_arg_value("metal_async=", value, sizeof(value))) {
+			enabled = strcmp(value, "1") == 0 || (name != NULL && hm_listed(value, name));
+		}
+		if (enabled) {
+			hm_print("async compilation: source and pipeline handlers on workers\n");
+		}
+	});
+	return enabled;
+}
+
+static void
+hm_compile_request(bool async, dispatch_block_t request)
+{
+	if (!async) {
+		request();
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			request();
+		}
+	});
+}
+
 - (void)newComputePipelineStateWithFunction:(id)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler
 {
-	NSError *error = nil;
-	id state = [self newComputePipelineStateWithFunction:function error:&error];
+	hm_compile_request(hm_async_compilation(), ^{
+		NSError *error = nil;
+		id state = [self newComputePipelineStateWithFunction:function error:&error];
 
-	if (handler != NULL) {
-		handler(state, error);
-	}
-	[state release];
+		if (handler != NULL) {
+			handler(state, error);
+		}
+		[state release];
+	});
 }
 
 - (void)newComputePipelineStateWithFunction:(id)function options:(MTLPipelineOption)options
 			  completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
 {
-	NSError *error = nil;
-	MTLComputePipelineReflection *reflection = nil;
-	id state = [self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
+	hm_compile_request(hm_async_compilation(), ^{
+		NSError *error = nil;
+		MTLComputePipelineReflection *reflection = nil;
+		id state = [self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
 
-	if (handler != NULL) {
-		handler(state, reflection, error);
-	}
-	[state release];
+		if (handler != NULL) {
+			handler(state, reflection, error);
+		}
+		[state release];
+	});
 }
 
 - (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
@@ -4259,14 +4302,22 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 			    completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
 {
-	NSError *error = nil;
-	MTLComputePipelineReflection *reflection = nil;
-	id state = [self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
+	const bool async = hm_async_compilation();
+	MTLComputePipelineDescriptor *snapshot = async ? [descriptor copy] : descriptor;
 
-	if (handler != NULL) {
-		handler(state, reflection, error);
+	hm_compile_request(async, ^{
+		NSError *error = nil;
+		MTLComputePipelineReflection *reflection = nil;
+		id state = [self newComputePipelineStateWithDescriptor:snapshot options:options reflection:&reflection error:&error];
+
+		if (handler != NULL) {
+			handler(state, reflection, error);
+		}
+		[state release];
+	});
+	if (async) {
+		[snapshot release];
 	}
-	[state release];
 }
 
 /* --- render pipeline states: a vertex and a fragment function linked for one colour attachment --- */
@@ -4688,33 +4739,46 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	return state;
 }
 
-/* The handler forms are answered synchronously, inside the call: Metal promises only that the handler runs, not when,
- * and the earlier plug-in measured the alternative -- a form left to the base class sends to a nil compiler, returns,
- * and the handler never runs; a client building its pipelines asynchronously then waits for ever, the one failure no
- * log shows. The state is released after the handler, which has retained it if it wants it. */
+/* Use the same handler scheduling and input lifetime as the compute paths above. */
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 			   completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler
 {
-	NSError *error = nil;
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:&error];
+	const bool async = hm_async_compilation();
+	MTLRenderPipelineDescriptor *snapshot = async ? [descriptor copy] : descriptor;
 
-	if (handler != NULL) {
-		handler(state, error);
+	hm_compile_request(async, ^{
+		NSError *error = nil;
+		id state = [self newRenderPipelineStateWithDescriptor:snapshot error:&error];
+
+		if (handler != NULL) {
+			handler(state, error);
+		}
+		[state release];
+	});
+	if (async) {
+		[snapshot release];
 	}
-	[state release];
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 			   completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler
 {
-	NSError *error = nil;
-	MTLRenderPipelineReflection *reflection = nil;
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
+	const bool async = hm_async_compilation();
+	MTLRenderPipelineDescriptor *snapshot = async ? [descriptor copy] : descriptor;
 
-	if (handler != NULL) {
-		handler(state, reflection, error);
+	hm_compile_request(async, ^{
+		NSError *error = nil;
+		MTLRenderPipelineReflection *reflection = nil;
+		id state = [self newRenderPipelineStateWithDescriptor:snapshot options:options reflection:&reflection error:&error];
+
+		if (handler != NULL) {
+			handler(state, reflection, error);
+		}
+		[state release];
+	});
+	if (async) {
+		[snapshot release];
 	}
-	[state release];
 }
 
 /* The mesh and tile forms are _MTLDevice's own, and the mesh ones RE-ENTER the plain forms above on self with a render
@@ -4796,8 +4860,6 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	}
 }
 
-/* Metal source needs Metal's own compiler service, which this device has not got; what it compiles is AIR out of a
- * .metallib, and that road (newLibraryWithData:, newLibraryWithFile:) is the base class's and works */
 /* Metal Shading Language source is Metal's own to compile into AIR: _MTLDevice sends it to MTLCompilerService, which
  * runs under launchd, and the library that comes back holds AIR like any .metallib, which this plug-in's compiler then
  * takes function by function (bitcodeData). Without the service -- a program run before launchd -- there is no library,
@@ -4852,11 +4914,22 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 - (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
 	   completionHandler:(MTLNewLibraryCompletionHandler)handler
 {
-	NSError *error = nil;
-	id library = [self newLibraryWithSource:source options:options error:&error];
+	const bool async = hm_async_compilation();
+	NSString *text = async ? [source copy] : source;
+	MTLCompileOptions *settings = async ? [options copy] : options;
 
-	if (handler != NULL) {
-		handler(library, error);
+	hm_compile_request(async, ^{
+		NSError *error = nil;
+		id library = [self newLibraryWithSource:text options:settings error:&error];
+
+		if (handler != NULL) {
+			handler(library, error);
+		}
+		[library release];
+	});
+	if (async) {
+		[text release];
+		[settings release];
 	}
 }
 
