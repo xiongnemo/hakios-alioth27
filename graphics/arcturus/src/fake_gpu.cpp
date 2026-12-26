@@ -53,6 +53,7 @@ uint32_t fieldOf(uint32_t word, uint32_t mask, uint32_t shift) { return (word & 
 // the pixel size of the formats this model knows (texture.hpp's, by their FMT: fd6_format_table.c); 0 for another
 uint32_t bytesPerPixel(uint32_t fmt) {
     switch (fmt) {
+    case a6xx::FMT6_9_9_9_E5_FLOAT: return 4;
     case a6xx::FMT6_A8_UNORM: return 1;
     case a6xx::FMT6_8_UINT: return 1;
     case a6xx::FMT6_8_UNORM: return 1;

@@ -75,6 +75,7 @@ enum class PixelFormat : uint32_t {
     kRG32Float = 105,
     kRGBA16Float = 115,
     kRG11B10Float = 92,
+    kRGB9E5Float = 93,     // unsigned RGB with a shared exponent, sampled only
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
     kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target
     kRGBA32Uint = 123,
@@ -279,7 +280,7 @@ public:
     // -newTextureViewWithPixelFormat:textureType:levels:slices:: a texture over PARENT's memory (a write through either
     // is seen through the other), in FORMAT -- PARENT's, or another colour format of the same bytes a pixel -- of TYPE,
     // levels BASE_LEVEL .. + LEVELS - 1 and slices BASE_SLICE .. + SLICES - 1 of PARENT. Served: every level from 0 in
-    // PARENT's type (a prefix of its layout); one level L as a 2D texture (its rows are a 2D layout of their own); of
+    // PARENT's type, any consecutive levels of a linear 2D colour texture, one level as 2D, and of
     // a one-level 2D array or cube, a slice as 2D, or a run of slices as a 2D array, or six as a cube. nullptr with *why.
     static std::shared_ptr<Texture> view(const std::shared_ptr<Texture>& parent, PixelFormat format, TextureType type, uint32_t baseLevel, uint32_t levels,
                                          uint32_t baseSlice, uint32_t slices, std::string* why);

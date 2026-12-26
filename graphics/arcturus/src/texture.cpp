@@ -85,6 +85,7 @@ constexpr FormatInfo kFormats[] = {
     {PixelFormat::kBGRA10_XR_sRGB, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "BGRA10_XR_sRGB"},
     {PixelFormat::kBGR10_XR, FMT6_8_8_8_8_UNORM, 4, WXYZ, false, false, kElemFloat, "BGR10_XR"},
     {PixelFormat::kBGR10_XR_sRGB, FMT6_8_8_8_8_UNORM, 4, WXYZ, false, true, kElemFloat, "BGR10_XR_sRGB"},
+    {PixelFormat::kRGB9E5Float, FMT6_9_9_9_E5_FLOAT, 4, WZYX, false, false, kElemFloat, "RGB9E5Float"},
     {PixelFormat::kRG11B10Float, FMT6_11_11_10_FLOAT, 4, WZYX, false, false, kElemFloat, "RG11B10Float"},
     {PixelFormat::kRGB10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WZYX, true, false, kElemFloat, "RGB10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
     {PixelFormat::kBGR10A2Unorm, FMT6_10_10_10_2_UNORM, 4, WXYZ, true, false, kElemFloat, "BGR10A2Unorm", false, false, false, 1, 1, FMT6_10_10_10_2_UNORM_DEST},
@@ -212,9 +213,9 @@ uint64_t texturePitch(const FormatInfo& format, uint32_t width) {
     return (uint64_t(blocksAcross(format, width)) * format.bytesPerPixel + unit - 1) / unit * unit;
 }
 
-TextureLevel textureLevel(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t levels, uint32_t level) {
+// A subrange can begin at a level whose pitch is larger than the minimum for its width.
+static TextureLevel linearLevel(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t levels, uint32_t level, uint64_t pitch0) {
     const uint64_t align = 64ull * format.bytesPerPixel;   // 1 << pitchalign, pitchalign = cpp_shift + 6
-    const uint64_t pitch0 = texturePitch(format, width);
     uint64_t offset = 0;
     TextureLevel out{};
     for (uint32_t l = 0; l <= level; l++) {
@@ -226,6 +227,10 @@ TextureLevel textureLevel(const FormatInfo& format, uint32_t width, uint32_t hei
         offset += rows * pitch;
     }
     return out;
+}
+
+TextureLevel textureLevel(const FormatInfo& format, uint32_t width, uint32_t height, uint32_t levels, uint32_t level) {
+    return linearLevel(format, width, height, levels, level, texturePitch(format, width));
 }
 
 namespace {
@@ -353,6 +358,10 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     if (info->twoPlane) {
         refuse(why, std::string("a ") + info->name + " texture of its own memory: the format is served over a two-plane IOSurface alone");
+        return false;
+    }
+    if (desc.format == PixelFormat::kRGB9E5Float && (desc.usage & (kTextureUsageWrite | kTextureUsageRenderTarget))) {
+        refuse(why, "RGB9E5Float is a sampled format on A6xx");
         return false;
     }
     // TEX_CONST_1's WIDTH and HEIGHT are 15 bits each (a6xx.hpp: A6XX_TEX_CONST_1_WIDTH__MASK)
@@ -606,7 +615,7 @@ TextureLevel Texture::level(uint32_t l) const {
     // viewport, of the application's attachment level: answered as the last, not walked to, which for 0xffffffff never ended)
     l = std::min(l, desc_.mipLevels - 1);
     if (info_->depth) return depthLevel(*info_, desc_.width, desc_.height, l);
-    return textureLevel(*info_, desc_.width, desc_.height, desc_.mipLevels, l);
+    return linearLevel(*info_, desc_.width, desc_.height, desc_.mipLevels, l, pitch_);
 }
 
 uint64_t pvrtcBytes(uint32_t w, uint32_t h, uint32_t bpp) {
@@ -1336,6 +1345,29 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     TextureDesc d = p.desc_;
     d.format = format;
     d.type = type;
+    // The TP has no colour or storage path for the shared-exponent format.
+    if (format == PixelFormat::kRGB9E5Float && (d.usage & (kTextureUsageRenderTarget | kTextureUsageWrite))) {
+        refuse(why, asked + ": RGB9E5Float is sampled only");
+        return nullptr;
+    }
+    // Rebase a run at its first row. The linear pitch halves with rounding to 64 pixels, so the
+    // following pitches are the same as the parent's even if the base width lost an odd pixel.
+    // Keep these aliases in the parent's allocation. A tiled depth layout has different rules.
+    if (type == TextureType::k2D && p.type() == type && baseLevel != 0 && levels > 1 && !p.info().depth &&
+        !p.info().stencil && p.info().blockW == 1 && p.info().blockH == 1) {
+        const TextureLevel first = p.level(baseLevel);
+        d.width = first.width;
+        d.height = first.height;
+        d.mipLevels = levels;
+        const TextureLevel last = linearLevel(*info, d.width, d.height, levels, levels - 1, first.pitch);
+        const uint64_t start = p.offset_ + first.offset;
+        const uint64_t span = last.offset + last.height * last.pitch;
+        if (start > p.buffer_->length() || span > p.buffer_->length() - start) {
+            refuse(why, asked + ": level range exceeds the allocation");
+            return nullptr;
+        }
+        return adopt(new Texture(p.buffer_, d, info, first.pitch, start, p.pitchAlign_));
+    }
     // every level from 0, the slices all there, the type the parent's: the same layout, its first LEVELS levels
     if (type == p.type() && baseLevel == 0 && baseSlice == 0 && slices == parentSlices) {
         d.mipLevels = levels;
@@ -1415,7 +1447,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         t->layerPitch_ = p.sliceBytes();
         return t;
     }
-    refuse(why, asked + ": served are every level from 0 in the texture's own type, one level (or one slice of a one-level array or cube) as 2D, "
+    refuse(why, asked + ": served are a prefix, a linear 2D colour mip range, one level (or one slice of a one-level array or cube) as 2D, "
                         "one layer of a 1D array as 1D, one level of a 2D texture as a one-slice 2D array, and a run of a one-level array's "
                         "or cube's slices as an array of their kind, six as a cube or sixes as a cube array");
     return nullptr;

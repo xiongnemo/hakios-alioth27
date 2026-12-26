@@ -681,6 +681,7 @@ static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N:
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)hakiosMemoryless;         /* asked for with MTLStorageModeMemoryless */
+- (BOOL)hakiosApplySwizzle:(MTLTextureSwizzleChannels)swizzle;
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
 - (void)hakiosAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 - (void)hakiosAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
@@ -5259,7 +5260,8 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		{
 			unsigned bw = 1, bh = 1, bytes = 0;
 
-			if (arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1)) {
+			if ([descriptor pixelFormat] == MTLPixelFormatRGB9E5Float ||
+			    (arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1))) {
 				usage = MTLTextureUsageShaderRead;   /* a compressed format is sampled alone */
 			} else if ([descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureTypeCubeArray ||
 				   [descriptor textureType] == MTLTextureType1DArray) {
@@ -5285,12 +5287,8 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 							    "(lossless, 0, is what every texture here is)", (long)[descriptor compressionType]]);
 	}
 	swizzle = [descriptor swizzle];
-	if (swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen || swizzle.blue != MTLTextureSwizzleBlue ||
-	    swizzle.alpha != MTLTextureSwizzleAlpha) {
-		return hm_refuse_texture([NSString stringWithFormat:@"a swizzle of (%u %u %u %u); only the identity (red 2, green 3, blue 4, "
-							    "alpha 5) is served: the descriptor's own swizzle field carries the format's channel "
-							    "order", swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha]);
-	}
+	const BOOL remap = swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen ||
+	    swizzle.blue != MTLTextureSwizzleBlue || swizzle.alpha != MTLTextureSwizzleAlpha;
 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
 	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
@@ -5370,7 +5368,12 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
 	arcturus_engine_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
 	ArcturusTexture *made = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
-	if (memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
+	/* The pool key has no swizzle. A remapped handle must never return as an identity texture. */
+	if (remap && made != nil && ![made hakiosApplySwizzle:swizzle]) {
+		[made release];
+		return nil;
+	}
+	if (!remap && memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
 	if (made != nil && [descriptor textureType] == MTLTextureType2DMultisample && hm_target_samples([descriptor sampleCount]) != [descriptor sampleCount]) {
 		[made hakiosAskedSamples:[descriptor sampleCount]];
 	}
@@ -6364,17 +6367,34 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	return nil;
 }
 
-/* A view is a second descriptor over the same memory. The one this plug-in makes is the view that changes nothing --
- * same format, type, every level, every slice -- which is what sokol-gfx asks for every image it samples (it binds
- * views, never images): such a view IS the texture under a second object, so it shares the parent's hakios texture and
- * keeps the parent alive. A view that reinterprets the format or picks out levels needs a descriptor of its own, which
- * arcturus-engine does not make yet; LOUD because of what a quiet nil did in the earlier plug-in: CoreAnimation's
- * update_image stored it, unchecked, over a texture it already had, and images composited as nothing. */
+/* Both a descriptor and a view can specify sampled channels. Replace the handle only after
+ * the core has retained the shared allocation. Stores and CPU transfers keep the original layout. */
+- (BOOL)hakiosApplySwizzle:(MTLTextureSwizzleChannels)swizzle
+{
+	arcturus_engine_texture *next = arcturus_engine_texture_new_swizzled(_texture, swizzle.red, swizzle.green,
+	    swizzle.blue, swizzle.alpha);
+	if (next == NULL) {
+		hm_print("refused: a texture swizzled (%u %u %u %u): %s\n", swizzle.red, swizzle.green,
+		    swizzle.blue, swizzle.alpha, arcturus_engine_error());
+		return NO;
+	}
+	if (_parent == nil || _ownsView) arcturus_engine_texture_free(_texture);
+	_texture = next;
+	_ownsView = _parent != nil;
+	_swizzled = YES;
+	_swizzle = swizzle;
+	return YES;
+}
+
+/* A view has its own descriptor when the format, level range, slices or channel mapping change. */
 - (id)hakiosViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)type levels:(NSRange)levels
 			 slices:(NSRange)slices asked:(SEL)cmd
 {
 	ArcturusTexture *view;
 	arcturus_engine_texture *own = NULL;
+	if (levels.location > UINT32_MAX || levels.length > UINT32_MAX || slices.location > UINT32_MAX || slices.length > UINT32_MAX) {
+		return hm_refuse_texture(@"a view range exceeds the GPU's 32-bit level or slice count");
+	}
 	/* the texture's slices, as Metal counts a view's: a 2D array's layers, a cube's six faces, one for the rest */
 	const NSUInteger allSlices = [self textureType] == MTLTextureType2DArray || [self textureType] == MTLTextureType1DArray ? [self arrayLength] :
 				     [self textureType] == MTLTextureTypeCubeArray ? 6 * [self arrayLength] : [self textureType] == MTLTextureTypeCube ? 6 : 1;
@@ -6433,25 +6453,12 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 			    swizzle:(MTLTextureSwizzleChannels)swizzle
 {
 	ArcturusTexture *view = [self hakiosViewWithPixelFormat:pixelFormat textureType:type levels:levels slices:slices asked:_cmd];
-	arcturus_engine_texture *swizzled;
-
-	if (view == nil || (swizzle.red == MTLTextureSwizzleRed && swizzle.green == MTLTextureSwizzleGreen &&
-			    swizzle.blue == MTLTextureSwizzleBlue && swizzle.alpha == MTLTextureSwizzleAlpha)) {
-		return view;
-	}
-	/* the same memory through a descriptor of its own, its swizzle over the view's (the core composes them) */
-	swizzled = arcturus_engine_texture_new_swizzled(view->_texture, swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha);
-	if (swizzled == NULL) {
-		hm_print("refused: a view swizzled (%u %u %u %u): %s; it returns nil\n", swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha,
-			 arcturus_engine_error());
+	if (view != nil && (swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen ||
+	    swizzle.blue != MTLTextureSwizzleBlue || swizzle.alpha != MTLTextureSwizzleAlpha) &&
+	    ![view hakiosApplySwizzle:swizzle]) {
 		[view release];
 		return nil;
 	}
-	if (view->_ownsView) arcturus_engine_texture_free(view->_texture);
-	view->_texture = swizzled;
-	view->_ownsView = YES;
-	view->_swizzled = YES;
-	view->_swizzle = swizzle;
 	return view;
 }
 
