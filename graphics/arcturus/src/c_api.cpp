@@ -1581,6 +1581,35 @@ unsigned arcturus_engine_program_resource_count(arcturus_engine_program* p, unsi
     return s != nullptr ? unsigned(s->resources.size()) : 0;
 }
 
+// The raw IBO can start at any dword. The shader may require more: Metal's built-in unpacked
+// vector types have the alignment of 2 or 4 elements (3 aligns like 4). Only use exact declarations.
+// Do not infer an alignment from the element count of an instruction, a struct, or a packed vector.
+static unsigned deviceVectorAlignment(const std::string& type) {
+    if (type == "float4" || type == "float3" || type == "uint4" || type == "uint3" || type == "int4" || type == "int3") return 16;
+    if (type == "float2" || type == "uint2" || type == "int2" || type == "half4" || type == "half3" ||
+        type == "ushort4" || type == "ushort3" || type == "short4" || type == "short3") return 8;
+    return 1;
+}
+
+int arcturus_engine_program_check_offsets(arcturus_engine_program* p, unsigned stage, arcturus_engine_buffer* const* buffers,
+                                          const uint64_t* offsets, unsigned count) {
+    if (!offsets || !buffers) return 0;
+    const CompiledStage* s = stageOf(p, stage);
+    if (!s || !s->stage.k.numSsbos) return 0;
+    for (const auto& r : s->resources) {
+        if (r.kind != Resource::kDeviceBuffer || r.argbufSet != ~0u || r.index >= count || !buffers[r.index]) continue;
+        const uint64_t offset = offsets[r.index];
+        if ((offset & 15) == 0) continue;
+        const unsigned alignment = deviceVectorAlignment(r.typeName);
+        if (offset % alignment != 0) {
+            failed(s->name + ": device " + r.typeName + " buffer " + std::to_string(r.index) + " offset " +
+                   std::to_string(offset) + " requires " + std::to_string(alignment) + "-byte alignment");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int arcturus_engine_program_resource(arcturus_engine_program* p, unsigned stage, unsigned i, unsigned* kind, unsigned* index, unsigned* sizeBytes) {
     const CompiledStage* s = stageOf(p, stage);
     if (s == nullptr || i >= s->resources.size()) return -1;
@@ -2087,6 +2116,11 @@ const char* arcturus_engine_cb_error(arcturus_engine_cb* cb) {
     syncOne(cb);
     return cb->cb->error().c_str();
 }
+struct arcturus_engine_host_times arcturus_engine_cb_host_times(arcturus_engine_cb* cb) {
+    const auto t = cb->cb->hostTimes();   // intentionally nonblocking even with deferred recording
+    return {t.submit, t.accepted, t.fence};
+}
+
 int64_t arcturus_engine_cb_gpu_nanoseconds(arcturus_engine_cb* cb) {
     syncOne(cb);
     return cb->cb->gpuNanoseconds();

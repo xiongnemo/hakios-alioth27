@@ -10,6 +10,7 @@
 #include <cstring>
 #if defined(__APPLE__)
 #include <pthread.h>
+#include <time.h>
 #endif
 
 namespace arcturus::engine {
@@ -852,6 +853,17 @@ std::unique_ptr<Bo> CommandQueue::takeCommandBo(size_t bytes, int* error) {
     return gpu_.newBo(std::max(bytes, kCommandBo), kBoGpuReadOnly | kBoWriteCombined, error);
 }
 
+// Metal reports system uptime. Transport::nowNs on the phone includes sleep for kernel deadlines,
+// so it is a different clock. Per-pass GPU counter stamps keep their independent origin and units.
+static uint64_t hostUptimeNs(Gpu& gpu) {
+#if defined(__APPLE__)
+    (void)gpu;
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    return uint64_t(gpu.transport().nowNs());
+#endif
+}
+
 void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     cb->committedAt_ = gpu_.transport().nowNs();
     if (!cb->error_.empty()) {
@@ -888,7 +900,9 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;
     cb->faultsAtCommit_ = gpu_.faults();
+    cb->hostTimes_.submit = hostUptimeNs(gpu_);
     int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
+    cb->hostTimes_.accepted = hostUptimeNs(gpu_);
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
         idle_.push_back(std::move(cb->commands_));
@@ -919,6 +933,7 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         std::shared_ptr<CommandQueue> self = cb->owner_;
         g.unlock();
         int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
+        cb->hostTimes_.fence = hostUptimeNs(gpu_);
         cb->completedAt_ = gpu_.transport().nowNs();
         // A fence that passed is not yet a submission that ran. When the kernel resets a hung GPU (gpu_recover=1) it
         // gives up everything the GPU had been given, the hung submission and those behind it in the ring, by setting

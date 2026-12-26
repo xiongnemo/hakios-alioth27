@@ -624,6 +624,56 @@ TEST(c_api_texture_dispatch) {
 
 // --- programs and draws through C ------------------------------------------------------------------------------------------
 
+TEST(c_api_device_vector_refusal_preserves_the_clear_and_later_draw) {
+    if (!arcturus_engine_has_compiler()) return;
+    auto vs = readFile("out/host/kernels/tri_flat_vs.bc");
+    auto fs = readFile("out/host/kernels/tri_dbuf_fs.bc");   // device const float4*
+    auto* p = arcturus_engine_program_new_bitcode(vs.data(), vs.size(), fs.data(), fs.size(), 70);
+    CHECK(p != nullptr);
+    if (!p) return;
+    auto* d = arcturus_engine_open_fake();
+    auto* q = arcturus_engine_queue_new(d);
+    auto* b = arcturus_engine_buffer_new(d, 256);
+    auto* rt = arcturus_engine_texture_new(d, 2, 70, 16, 16, ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET);
+    CHECK(q && b && rt);
+    uint64_t aligned = 16, odd = 4;
+    CHECK_EQ(arcturus_engine_program_check_offsets(p, 1, &b, &aligned, 1), 0);
+    CHECK_EQ(arcturus_engine_program_check_offsets(p, 0, &b, &odd, 1), 0);
+    for (bool skip : {false, true}) {
+        auto* cb = arcturus_engine_cb_new(q);
+        arcturus_engine_cb_skip_refused(cb, skip);
+        CHECK_EQ(arcturus_engine_program_check_offsets(p, 1, &b, &odd, 1), -1);
+        CHECK(std::strstr(arcturus_engine_error(), "device float4 buffer 0 offset 4 requires 16-byte alignment"));
+        arcturus_engine_cb_refuse(cb, arcturus_engine_error());
+        if (skip) {
+            CHECK_EQ(arcturus_engine_cb_skipped(cb, nullptr), 1u);
+            CHECK_EQ(arcturus_engine_cb_error(cb)[0], 0);
+            arcturus_engine_render_pass pass{};
+            pass.color0 = rt;
+            pass.load_action = 2;
+            pass.store_action = 1;
+            pass.clear_color[0] = pass.clear_color[3] = 1;
+            CHECK_EQ(arcturus_engine_cb_clear(cb, &pass), 0);
+            pass.load_action = 1;
+            CHECK_EQ(arcturus_engine_cb_draw(cb, p, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, &b, &aligned, 1), 0);
+        }
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK_EQ(arcturus_engine_cb_status(cb), skip ? ARCTURUS_ENGINE_COMPLETED : ARCTURUS_ENGINE_ERROR);
+        if (skip) {
+            // The fake executes the clear and checks draw packets. Pixel shading is tested on the device.
+            const auto* px = static_cast<const uint8_t*>(arcturus_engine_texture_contents(rt)) + 8 * 4;
+            CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+        }
+        arcturus_engine_cb_free(cb);
+    }
+    arcturus_engine_texture_free(rt);
+    arcturus_engine_buffer_free(b);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(d);
+    arcturus_engine_program_free(p);
+}
+
 TEST(c_api_program_and_draw) {
     arcturus_engine_device* d = arcturus_engine_open_fake();
     // a render target through C: usage bit 4 (ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET) alone and with read; a bit above it refused

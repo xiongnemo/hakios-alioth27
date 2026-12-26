@@ -6,6 +6,7 @@
 #include <random>
 
 #include "arcturus-engine/command.hpp"
+#include "arcturus-engine/commit_order.h"
 #include "arcturus-engine/fake_gpu.hpp"
 #include "test.hpp"
 
@@ -189,6 +190,72 @@ TEST(copies_outside_a_buffer_and_unaligned_fills_are_refused) {
     CHECK_EQ(r.fake->stats().submits, 0u);    // nothing of it reached the GPU
     auto cb2 = r.queue->commandBuffer();
     CHECK(!cb2->fill(*b, 2, 4, 0));
+}
+
+TEST(enqueued_commands_hold_later_commits_and_withdraw_abandoned_reservations) {
+    Rig r(true, 1000);
+    auto data = buffer(r, 256);
+    auto a = r.queue->commandBuffer();
+    auto b = r.queue->commandBuffer();
+    CHECK(a->fill(*data, 0, 256, 0x5a));
+    CHECK(b->fill(*data, 0, 128, 0xba));
+    arc_order order{};
+    arc_ticket first{}, abandoned{}, second{};
+    arc_reserve(&order, &first);
+    arc_reserve(&order, &abandoned);
+    arc_reserve(&order, &second);
+    second.job = b.get();
+    CHECK(arc_next_ready(&order) == nullptr);
+    arc_withdraw(&order, &abandoned);
+    CHECK(arc_next_ready(&order) == nullptr);
+    first.job = a.get();
+    CHECK(arc_next_ready(&order) == a.get());
+    a->commit();
+    CHECK(arc_next_ready(&order) == b.get());
+    b->commit();
+    CHECK(!order.head && !order.tail && !first.job && !second.job);
+    b->waitUntilCompleted();
+    CHECK_EQ(a->status(), CommandBuffer::kCompleted);
+    CHECK_EQ(b->status(), CommandBuffer::kCompleted);
+    CHECK(a->fenceNumber() < b->fenceNumber());
+    const auto* bytes = static_cast<const uint8_t*>(data->contents());
+    CHECK_EQ(bytes[0], 0xba);
+    CHECK_EQ(bytes[255], 0x5a);
+
+    // Abandoning the first reservation makes the committed prefix ready, but an uncommitted
+    // final reservation must not delay it. The queue must also remain reusable afterwards.
+    arc_reserve(&order, &first);
+    arc_reserve(&order, &second);
+    arc_reserve(&order, &abandoned);
+    second.job = b.get();
+    arc_withdraw(&order, &first);
+    CHECK(arc_next_ready(&order) == b.get());
+    CHECK(arc_next_ready(&order) == nullptr);
+    arc_withdraw(&order, &abandoned);
+    CHECK(!order.head && !order.tail);
+}
+
+TEST(submission_and_fence_times_publish_only_on_success) {
+    Rig r(true, 2000);
+    auto b = buffer(r, 256);
+    auto cb = r.queue->commandBuffer();
+    CHECK_EQ(cb->hostTimes().submit, 0u);
+    CHECK(cb->fill(*b, 0, 256, 0x5a));
+    const auto before = uint64_t(r.fake->nowNs());
+    cb->commit();
+    cb->waitUntilCompleted();
+    const auto after = uint64_t(r.fake->nowNs());
+    CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+    const auto t = cb->hostTimes();
+    CHECK(before <= t.submit && t.submit <= t.accepted && t.accepted <= t.fence && t.fence <= after);
+    CHECK_EQ(static_cast<uint8_t*>(b->contents())[255], 0x5a);
+    auto bad = r.queue->commandBuffer();
+    bad->refuse("no work submitted");
+    bad->commit();
+    bad->waitUntilCompleted();
+    CHECK_EQ(bad->status(), CommandBuffer::kError);
+    const auto missing = bad->hostTimes();
+    CHECK(!missing.submit && !missing.accepted && !missing.fence);
 }
 
 TEST(handlers_run_in_commit_order_while_the_gpu_is_behind) {

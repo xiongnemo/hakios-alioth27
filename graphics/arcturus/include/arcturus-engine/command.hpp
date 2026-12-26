@@ -86,8 +86,12 @@ public:
     void enqueue();
     void commit();
     void waitUntilCompleted();
-    // how long the GPU had it: from commit to the fence, in nanoseconds (Metal's GPUStartTime..GPUEndTime, roughly)
-    int64_t gpuNanoseconds() const { return completedAt_ - committedAt_; }
+    // Existing profiler interval from command preparation to the host fence wait returning.
+    int64_t gpuNanoseconds() const { return status() == kCompleted ? completedAt_ - committedAt_ : 0; }
+    // Absolute host uptime observations for Metal. Publish all three together via finish's atomic status,
+    // so polling before completion cannot observe unfinished measurements or race the waiter.
+    struct HostTimes { uint64_t submit, accepted, fence; };
+    HostTimes hostTimes() const { return status() == kCompleted ? hostTimes_ : HostTimes{}; }
 
     // --- the blit encoder's work, recorded into this command buffer ---
     bool copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length);
@@ -565,6 +569,7 @@ private:
     uint64_t faultsAtCommit_ = 0;                       // the GPU's reset count then: one more by completion = given up, not run
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
+    HostTimes hostTimes_{};
 };
 
 class CommandQueue : public std::enable_shared_from_this<CommandQueue> {
