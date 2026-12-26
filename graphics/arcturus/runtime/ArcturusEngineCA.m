@@ -4575,11 +4575,14 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 						  "(260) and Depth16Unorm (250, kept as Depth32Float) are the depth formats served",
 				 (unsigned long)[d depthAttachmentPixelFormat]];
 	}
-	/* the stencil is the S8 plane of a Depth32Float_Stencil8 texture, so a stencil format is that one, alone or with the
-	 * same depth format beside it */
-	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8) {
-		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260) is the stencil "
-						  "format served", (unsigned long)[d stencilAttachmentPixelFormat]];
+	/* Independent Stencil8 is backed by the same S8 plane layout as D32S8. */
+	if ([d stencilAttachmentPixelFormat] == MTLPixelFormatStencil8) {
+		if ([d depthAttachmentPixelFormat] != MTLPixelFormatInvalid && [d depthAttachmentPixelFormat] != MTLPixelFormatDepth32Float) {
+			return @"a Stencil8 attachment is served alone or beside a separate Depth32Float";
+		}
+	} else if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8) {
+		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Stencil8 (253) and Depth32Float_Stencil8 "
+						  "(260) are served", (unsigned long)[d stencilAttachmentPixelFormat]];
 	}
 	if (!hm_target_samples(_hmMaxSamples, [d rasterSampleCount])) {
 		return [NSString stringWithFormat:@"rasterSampleCount %lu; 1, 2 and 4 samples are served", (unsigned long)[d rasterSampleCount]];
@@ -5379,7 +5382,8 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		HM_ONCE("a texture was asked for with usage Unknown (0); it is given shader read, shader write and render target, the "
 			"three uses one has here\n");
 		usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
-		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8) {
+		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+		    [descriptor pixelFormat] == MTLPixelFormatStencil8) {
 			usage = MTLTextureUsageRenderTarget;   /* a depth texture is tiled and is an attachment alone (arcturus-engine's texture.hpp) */
 		}
 		{
@@ -5394,6 +5398,9 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 				usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 			}
 		}
+	}
+	if ([descriptor pixelFormat] == MTLPixelFormatStencil8 && (usage & MTLTextureUsageShaderWrite)) {
+		return hm_refuse_texture(@"Stencil8 cannot be a shader write target");
 	}
 	/* Memoryless is a render target an Apple GPU keeps in tile memory alone, its contents undefined past the pass. This GPU
 	 * draws into memory (sysmem), so the texture is given memory like any other: what Metal leaves undefined is kept, which
@@ -5898,7 +5905,8 @@ hm_refuse_sampler(NSString *why)
 	}
 	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
 	const MTLTextureType type = [descriptor textureType];
-	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
+	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+			   [descriptor pixelFormat] == MTLPixelFormatStencil8;
 	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray ? (unsigned)[descriptor arrayLength] :
 				type == MTLTextureTypeCubeArray ? (unsigned)[descriptor arrayLength] * 6 : type == MTLTextureTypeCube ? 6 :
 				type == MTLTextureType3D ? (unsigned)[descriptor depth] : 1;
@@ -5908,7 +5916,7 @@ hm_refuse_sampler(NSString *why)
 	if (usage == MTLTextureUsageUnknown) {
 		usage = depth || type == MTLTextureType2DMultisample ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
 	}
-	if (type == MTLTextureType2DMultisample) {
+	if (type == MTLTextureType2DMultisample && [descriptor pixelFormat] != MTLPixelFormatStencil8) {
 		usage &= ~(MTLTextureUsage)MTLTextureUsageShaderWrite;
 	}
 	if (arcturus_engine_texture_plan_bytes((unsigned)type, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
@@ -7709,14 +7717,21 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	}
 	depth = [[d depthAttachment] texture];
 	stencil = [[d stencilAttachment] texture];
-	if (stencil != nil && stencil != depth) {
-		snprintf(why, size, "a stencil attachment (%s) that is not the depth attachment's texture; the stencil served is the S8 "
-			 "plane of the one Depth32Float_Stencil8 texture both name", class_getName(object_getClass(stencil)));
+	if (depth != nil && (![depth isKindOfClass:[ArcturusTexture class]] || [depth pixelFormat] == MTLPixelFormatStencil8)) {
+		snprintf(why, size, "the depth attachment is not a depth texture of this device");
 		return NO;
 	}
-	if (depth != nil && ![depth isKindOfClass:[ArcturusTexture class]]) {
-		snprintf(why, size, "the depth attachment is a %s, not a texture of this device", class_getName(object_getClass(depth)));
-		return NO;
+	if (stencil != nil) {
+		MTLRenderPassStencilAttachmentDescriptor *sa = [d stencilAttachment];
+		const BOOL ours = [stencil isKindOfClass:[ArcturusTexture class]];
+		const BOOL combined = ours && stencil == depth && [stencil pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
+		const BOOL separate = ours && [stencil pixelFormat] == MTLPixelFormatStencil8 &&
+			(depth == nil || [depth pixelFormat] == MTLPixelFormatDepth32Float);
+		if ((!combined && !separate) || [sa level] || [sa slice] || [sa depthPlane] || [sa resolveTexture] != nil) {
+			snprintf(why, size, "stencil needs the shared D32S8 texture or Stencil8 alone or beside Depth32Float, "
+				 "at level and slice zero without a stencil resolve");
+			return NO;
+		}
 	}
 	if ([d visibilityResultBuffer] != nil) {
 		/* occlusion queries: each draw's -setVisibilityResultMode:offset: counts into it (arcturus-engine's draw) */
@@ -7746,7 +7761,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	}
 	/* Unknown (4) is Metal's "decided later by -setColorStoreAction:"; until then it is a store, which is what sysmem does
 	 * anyway: the RB writes the memory as it draws, there is no tile to store from */
-	if (t0 == nil && depth == nil && pass->more[0].texture == NULL && pass->more[1].texture == NULL && pass->more[2].texture == NULL &&
+	if (t0 == nil && depth == nil && stencil == nil && pass->more[0].texture == NULL && pass->more[1].texture == NULL && pass->more[2].texture == NULL &&
 	    pass->more[3].texture == NULL && pass->more[4].texture == NULL && pass->more[5].texture == NULL && pass->more[6].texture == NULL) {
 		snprintf(why, size, "the pass has no attachment at all (no colour texture, no depth); nothing to draw into");
 		return NO;
@@ -11624,17 +11639,17 @@ hm_prewarm_start(void)
 	}
 }
 
-/* the references each later draw compares against (Metal's are 32 bits; the plane is 8, and the test reads the low 8) */
+/* Preserve both full references. The render backend saturates to 255 when it emits RB_STENCILREF. */
 - (void)setStencilReferenceValue:(uint32_t)value
 {
-	_pass.stencil_front_reference = value & 0xff;
-	_pass.stencil_back_reference = value & 0xff;
+	_pass.stencil_front_reference = value;
+	_pass.stencil_back_reference = value;
 }
 
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back
 {
-	_pass.stencil_front_reference = front & 0xff;
-	_pass.stencil_back_reference = back & 0xff;
+	_pass.stencil_front_reference = front;
+	_pass.stencil_back_reference = back;
 }
 
 /* the draws after this count into the pass's visibility result buffer at OFFSET (arcturus-engine checks the mode, the

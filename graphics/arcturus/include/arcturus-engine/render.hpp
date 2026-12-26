@@ -315,6 +315,8 @@ struct RenderPass {
     LoadAction stencilLoad = LoadAction::kDontCare;
     StoreAction stencilStore = StoreAction::kDontCare;
     uint32_t clearStencil = 0;
+    // Stencil8 has a private D32S8 backing. Only its S8 plane may be paired with a separate D32 attachment.
+    bool standaloneStencil = false;
 };
 
 // MTLDepthStencilDescriptor's depth half, the encoder's state each draw reads: COMPARE an MTLCompareFunction (Never 0,

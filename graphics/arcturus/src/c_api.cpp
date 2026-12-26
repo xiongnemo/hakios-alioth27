@@ -175,6 +175,7 @@ struct arcturus_engine_cb {
 };
 struct arcturus_engine_texture {
     std::shared_ptr<Texture> texture;   // its Buffer is kept by every command buffer that dispatched over it
+    std::shared_ptr<Texture> stencilBacking{};  // Stencil8 only. The RB uses its S8 plane, a shader reads the plane view above.
 };
 struct arcturus_engine_sampler {
     Sampler sampler;                    // four words, copied into each dispatch's table: nothing of it stays on the GPU
@@ -637,6 +638,37 @@ arcturus_engine_texture* arcturus_engine_texture_new_cube(arcturus_engine_device
     return r;
 }
 
+// Standalone Stencil8 (Metal format 253). The driver's tested layout has the S8 plane after
+// a D32 plane. Keep the latter private and disabled, and use the same S8 view as X32_Stencil8
+// for shader reads. The memory estimate includes both planes. MSAA is render-only.
+static constexpr unsigned kMetalStencil8 = 253;
+static bool planStencil8(TextureDesc& desc) {
+    if ((desc.type != TextureType::k2D && desc.type != TextureType::k2DMultisample) || desc.mipLevels != 1 ||
+        desc.depth != 1 || (desc.usage != kTextureUsageRenderTarget &&
+                            !(desc.samples == 1 && desc.usage == (kTextureUsageRenderTarget | kTextureUsageRead)))) {
+        failed("Stencil8 needs a single 2D render-target level, optionally shader-readable at one sample");
+        return false;
+    }
+    desc.format = PixelFormat::kDepth32FloatStencil8;
+    return true;
+}
+
+static arcturus_engine_texture* newStencil8(arcturus_engine_device* d, TextureDesc desc) {
+    if (!planStencil8(desc)) return nullptr;
+    std::string why;
+    auto backing = Texture::make(*d->gpu, desc, &why);
+    if (backing == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto plane = desc.samples == 1 ? Texture::view(backing, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why) : backing;
+    if (plane == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    return new arcturus_engine_texture{std::move(plane), std::move(backing)};
+}
+
 arcturus_engine_texture* arcturus_engine_texture_new_multisample(arcturus_engine_device* d, unsigned pixelFormat, unsigned width, unsigned height, unsigned samples,
                                                           unsigned usage) {
     TextureDesc desc;
@@ -646,6 +678,7 @@ arcturus_engine_texture* arcturus_engine_texture_new_multisample(arcturus_engine
     desc.height = height;
     desc.samples = samples;
     desc.usage = usage;
+    if (pixelFormat == kMetalStencil8) return newStencil8(d, desc);
     std::string why;
     std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
     if (t == nullptr) {
@@ -689,6 +722,7 @@ arcturus_engine_texture* arcturus_engine_texture_new_levels(arcturus_engine_devi
     desc.width = width;
     desc.height = height;
     desc.usage = usage;
+    if (pixelFormat == kMetalStencil8) return newStencil8(d, desc);
     std::string why;
     std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
     if (t == nullptr) {
@@ -835,6 +869,7 @@ int arcturus_engine_texture_plan_bytes(unsigned type, unsigned pixelFormat, unsi
     d.mipLevels = levels;
     d.samples = samples;
     d.usage = usage;
+    if (pixelFormat == kMetalStencil8 && !planStencil8(d)) return -1;
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0;
     std::string why;
@@ -858,10 +893,14 @@ uint64_t arcturus_engine_texture_bytes_per_row(arcturus_engine_texture* t) { ret
 uint64_t arcturus_engine_texture_gpu_address(arcturus_engine_texture* t) { return t->texture->gpuAddress(); }
 unsigned arcturus_engine_texture_width(arcturus_engine_texture* t) { return t->texture->width(); }
 unsigned arcturus_engine_texture_height(arcturus_engine_texture* t) { return t->texture->height(); }
-unsigned arcturus_engine_texture_format(arcturus_engine_texture* t) { return unsigned(t->texture->format()); }
+unsigned arcturus_engine_texture_format(arcturus_engine_texture* t) {
+    return t->stencilBacking ? kMetalStencil8 : unsigned(t->texture->format());
+}
 unsigned arcturus_engine_texture_type(arcturus_engine_texture* t) { return unsigned(t->texture->type()); }
 unsigned arcturus_engine_texture_usage(arcturus_engine_texture* t) { return t->texture->usage(); }
-unsigned arcturus_engine_texture_bytes_per_pixel(arcturus_engine_texture* t) { return t->texture->info().bytesPerPixel; }
+unsigned arcturus_engine_texture_bytes_per_pixel(arcturus_engine_texture* t) {
+    return t->stencilBacking ? 1u : t->texture->info().bytesPerPixel;
+}
 int arcturus_engine_format_block(unsigned pixelFormat, unsigned* blockW, unsigned* blockH, unsigned* bytes) {
     const FormatInfo* f = formatInfo(PixelFormat(pixelFormat));
     if (f == nullptr) {
@@ -1713,7 +1752,16 @@ static RenderPass passOf(const struct arcturus_engine_render_pass* pass) {
     rp.depthLoad = LoadAction(pass->depth_load_action);
     rp.depthStore = StoreAction(pass->depth_store_action);
     rp.clearDepth = pass->clear_depth;
-    rp.stencil = pass->stencil != nullptr ? pass->stencil->texture.get() : nullptr;
+    if (pass->stencil != nullptr) {
+        rp.standaloneStencil = pass->stencil->stencilBacking != nullptr;
+        rp.stencil = rp.standaloneStencil ? pass->stencil->stencilBacking.get() : pass->stencil->texture.get();
+        if (rp.standaloneStencil && rp.depth == nullptr) {
+            // Bind the private depth plane only to locate the adjacent stencil plane.
+            rp.depth = rp.stencil;
+            rp.depthLoad = LoadAction::kDontCare;
+            rp.depthStore = StoreAction::kDontCare;
+        }
+    }
     rp.stencilLoad = LoadAction(pass->stencil_load_action);
     rp.stencilStore = StoreAction(pass->stencil_store_action);
     rp.clearStencil = pass->clear_stencil;
@@ -1733,6 +1781,7 @@ static void keepPassAlive(arcturus_engine_cb* cb, const struct arcturus_engine_r
         if (m.texture != nullptr) cb->cb->keepAlive(m.texture->texture);
     }
     if (pass->depth != nullptr) cb->cb->keepAlive(pass->depth->texture);
+    if (pass->stencil != nullptr && pass->stencil->stencilBacking) cb->cb->keepAlive(pass->stencil->stencilBacking);
     for (const arcturus_engine_texture* r : pass->resolve) {
         if (r != nullptr) cb->cb->keepAlive(r->texture);   // (the resolveTextures the pass writes as it ends)
     }
@@ -1849,7 +1898,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
     }
     if (pass != nullptr) {
         for (int i = 0; i < 4; i++) d.blendColor[i] = pass->blend_color[i];
-        if (pass->depth_state_set) d.depth = DepthState{pass->depth_compare, pass->depth_write != 0};
+        if (pass->depth_state_set && pass->depth != nullptr) d.depth = DepthState{pass->depth_compare, pass->depth_write != 0};
         d.cullMode = pass->cull_mode;
         d.winding = pass->winding;
         if (pass->stencil_state_set) {

@@ -54,3 +54,40 @@ TEST(msaa_four_sample_opt_in_reaches_the_heap_plan_and_gpu_allocation) {
     }
     arcturus_engine_close(d);
 }
+
+// The descriptor plan, texture and command buffer must agree about the hidden D32
+// prefix and keep the S8 plane alive even after the client releases the texture.
+TEST(stencil8_allocations_and_clear_cover_one_two_and_four_samples) {
+    auto* gpu = arcturus_engine_open_fake();
+    auto* queue = arcturus_engine_queue_new(gpu);
+    for (const unsigned samples : {1u, 2u, 4u}) {
+        const unsigned usage = samples == 1 ? 5u : 4u;
+        uint64_t bytes = 0;
+        CHECK_EQ(arcturus_engine_texture_plan_bytes(samples == 1 ? 2 : 4, 253, 64, 64, 1, 1, samples, usage, &bytes), 0);
+        auto* s = samples == 1 ? arcturus_engine_texture_new(gpu, 2, 253, 64, 64, usage)
+                               : arcturus_engine_texture_new_multisample(gpu, 253, 64, 64, samples, usage);
+        CHECK(s != nullptr);
+        if (s == nullptr) continue;
+        CHECK_EQ(arcturus_engine_texture_format(s), 253u);
+        CHECK_EQ(arcturus_engine_texture_samples(s), samples);
+        CHECK_EQ(arcturus_engine_texture_allocated_bytes(s), bytes);
+        CHECK_EQ(arcturus_engine_texture_bytes_per_pixel(s), 1u);
+        arcturus_engine_render_pass pass{};
+        pass.stencil = s;
+        pass.stencil_load_action = 2;
+        pass.stencil_store_action = 1;
+        pass.clear_stencil = 0x5a;
+        auto* cb = arcturus_engine_cb_new(queue);
+        CHECK_EQ(arcturus_engine_cb_clear(cb, &pass), 0);
+        arcturus_engine_texture_free(s);
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+        arcturus_engine_cb_free(cb);
+    }
+    CHECK(arcturus_engine_texture_new_levels(gpu, 2, 253, 64, 64, 2, 4) == nullptr);
+    CHECK(arcturus_engine_texture_new_multisample(gpu, 253, 64, 64, 4, 5) == nullptr);
+    CHECK(arcturus_engine_texture_new(gpu, 2, 253, 64, 64, 6) == nullptr);
+    arcturus_engine_queue_free(queue);
+    arcturus_engine_close(gpu);
+}

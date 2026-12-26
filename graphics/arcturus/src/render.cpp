@@ -1174,7 +1174,15 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         }
     }
     if (pass.stencil != nullptr) {
-        if (pass.stencil != pass.depth || !pass.stencil->info().stencil) {
+        if (pass.standaloneStencil) {
+            const Texture& s = *pass.stencil;
+            if (s.format() != PixelFormat::kDepth32FloatStencil8 || s.levels() != 1 || pass.depth == nullptr ||
+                (pass.depth != pass.stencil && (pass.depth->format() != PixelFormat::kDepth32Float || pass.depth->type() != s.type())) ||
+                s.samples() != pass.depth->samples() || s.width() != pass.depth->width() || s.height() != pass.depth->height() ||
+                pass.depthLevel != 0 || pass.depthSlice != 0) {
+                return refuse(why, "Stencil8 requires its own plane or a separate matching 2D Depth32Float at level and slice zero");
+            }
+        } else if (pass.stencil != pass.depth || !pass.stencil->info().stencil) {
             return refuse(why, "a stencil attachment that is not the depth attachment's own Depth32Float_Stencil8 texture: the S8 plane of that one texture is what is served");
         }
         if (pass.stencilLoad != LoadAction::kLoad && pass.stencilLoad != LoadAction::kDontCare && pass.stencilLoad != LoadAction::kClear) {
@@ -1799,8 +1807,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (pass.stencil != nullptr) {
             // the S8 plane as a separate stencil buffer (tu6_emit_zs's D32_SFLOAT_S8_UINT branch): SEPARATE_STENCIL, its
             // pitch and layer, its base, BASE_GMEM 0; A6XX's RB_STENCIL_INFO has no tile field -- stencil is TILE6_3, as laid out
-            const uint64_t sb = d.gpuAddress() + d.stencilOffset();
-            regs(sZs, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL, uint32_t(d.stencilPitch() >> 6), uint32_t(d.stencilPlaneBytes() >> 6),
+            const Texture& stencil = *pass.stencil;
+            const uint64_t sb = stencil.gpuAddress() + stencil.stencilOffset();
+            regs(sZs, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL, uint32_t(stencil.stencilPitch() >> 6),
+                                                    uint32_t(stencil.stencilPlaneBytes() >> 6),
                                                     uint32_t(sb), uint32_t(sb >> 32), gmem != nullptr ? gmem->stencilBase : 0u});
         } else {
             reg(sZs, REG_A6XX_RB_STENCIL_INFO, 0);
@@ -2232,7 +2242,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                     A6XX_RB_STENCIL_CONTROL_ZPASS(adreno_stencil_op(f.pass)) | A6XX_RB_STENCIL_CONTROL_ZFAIL(adreno_stencil_op(f.depthFail)) |
                     A6XX_RB_STENCIL_CONTROL_FUNC_BF(adreno_compare_func(bk.compare)) | A6XX_RB_STENCIL_CONTROL_FAIL_BF(adreno_stencil_op(bk.stencilFail)) |
                     A6XX_RB_STENCIL_CONTROL_ZPASS_BF(adreno_stencil_op(bk.pass)) | A6XX_RB_STENCIL_CONTROL_ZFAIL_BF(adreno_stencil_op(bk.depthFail)));
-            regs(stream, REG_A6XX_RB_STENCILREF, {(st.frontReference & 0xffu) | (st.backReference & 0xffu) << 8, (f.readMask & 0xffu) | (bk.readMask & 0xffu) << 8,
+            // References saturate to S8 before comparison and Replace. Only the masks take their low byte.
+            regs(stream, REG_A6XX_RB_STENCILREF, {std::min(st.frontReference, 255u) | std::min(st.backReference, 255u) << 8,
+                                                   (f.readMask & 0xffu) | (bk.readMask & 0xffu) << 8,
                                                   (f.writeMask & 0xffu) | (bk.writeMask & 0xffu) << 8});
         } else {
             reg(stream, REG_A6XX_RB_STENCIL_CONTROL, 0);
@@ -3905,6 +3917,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             gmem = queue_.preferGmem(tuneKey);
             tunedChoice = true;
         }
+        // A later SSBO write or query cannot be replayed in every tile. Splitting at that
+        // draw would spill the colours but lose the stencil and depth, which live only
+        // in their bins. Keep a sysmem recording until the entire pass is known. The
+        // dual path executes just one recording, still using tiles for replayable MSAA.
+        if (gmem && pass.stencil != nullptr) dual = true;
         // GMEM shared among the attachments the pass's like has touched lately, and those this draw needs and the pass
         // clears, rather than among all it has (gmemPlan's LIKELY): CoreAnimation's main pass in 38 bins, not 56.
         // Not a pass with a depth or stencil: those live in the bins alone (gmemPlan), and a draw into an attachment its
@@ -4428,7 +4445,7 @@ bool CommandBuffer::generateMipmaps(const Texture& t, const render::Options& opt
 
 // every attachment of a pass, used for writing and kept until completion
 void CommandBuffer::useAttachments(const RenderPass& pass) {
-    for (const Texture* t : {pass.color0, pass.depth}) {
+    for (const Texture* t : {pass.color0, pass.depth, pass.stencil != pass.depth ? pass.stencil : nullptr}) {
         if (t == nullptr) continue;
         use(*t->buffer(), true);
         keep(t->buffer());
