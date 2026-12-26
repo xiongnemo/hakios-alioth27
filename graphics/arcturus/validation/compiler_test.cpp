@@ -1240,6 +1240,40 @@ TEST(compiler_quad_broadcast_id) {
     if (k) CHECK(k->listing.find("quad_shuffle.brcst") == std::string::npos);
 }
 
+// Run the 8x8 float, half, origin, transpose and initializer paths through
+// ir3. The pipeline must expose the same 32 lanes that its AIR reads.
+TEST(compiler_simd_matrix_id) {
+    if (!hasCompiler()) return;
+    auto k = checkAirKernel("simd_matrix_id");
+    if (k) {
+        CHECK(k->matrix32);
+        CHECK_EQ(k->resources.size(), size_t(8));
+    }
+    auto checkWidth = [](const char* entry, unsigned width) {
+        auto bc = bitcodeOf(entry);
+        CHECK(!bc.empty());
+        if (bc.empty()) return;
+        auto* obj = arcturus_engine_kernel_compile_bitcode(bc.data(), bc.size());
+        CHECK(obj != nullptr);
+        if (!obj) return;
+        CHECK_EQ(arcturus_engine_kernel_execution_width(obj), width);
+        arcturus_engine_kernel_free(obj);
+    };
+    checkWidth("simd_matrix_id", 32);
+    checkWidth("fill_id", 64);
+}
+
+// A native full-wave reduction must not silently combine two 8x8 tiles.
+TEST(compiler_simd_matrix_refuses_mixed_width) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("simd_matrix_mixed");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    CHECK(!compileAir(bc.data(), bc.size(), &why));
+    CHECK(why.find("together with a 32-lane SIMD-group matrix") != std::string::npos);
+}
+
 // A word taken apart into its bytes and put back (bitcast 1 x 32 bits <-> 4 x 8), as mediaserverd's image kernels do:
 // the front end refused it and MPS aborted mediaserverd on the refusal, in a loop. It compiles now, through ir3 too.
 // simd_is_uniform (air.is_uniform, mediaserverd's CNN kernels): the front end refused it and MPS aborted the

@@ -443,6 +443,9 @@ struct air_shader_info {
     * runtime_address_bindings[k], 0 when nothing is bound there. */
    unsigned num_runtime_addresses;
    unsigned runtime_address_bindings[8];
+
+   /* An 8x8 SIMD-group matrix spans two elements on each of 32 lanes. */
+   bool matrix32;
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call

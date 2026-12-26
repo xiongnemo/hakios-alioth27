@@ -716,7 +716,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width") ||
               !strcmp(op, "get_simdgroup_size")) {
       /* The implicit modulo of shuffle-and-fill is a ushort in AIR. */
-      r = nir_load_subgroup_size(&c->b);
+      r = c->info->matrix32 ? nir_imm_int(&c->b, 32) : nir_load_subgroup_size(&c->b);
       unsigned bits = air_nir_bit_size(c, in->base.type);
       if (bits != r->bit_size)
          r = nir_u2uN(&c->b, r, bits);
@@ -2972,6 +2972,153 @@ sincos_op(struct air_ctx *c, const struct air_inst *in)
    return true;
 }
 
+/* Compute SIMD-group matrices. Each 32-lane cluster owns its own 8x8
+ * tile. In the alioth layout the lane's bits 1, 2, 4 choose the row,
+ * and bits 0, 3 choose a pair of neighboring columns. Keep just those
+ * two elements of the AIR container, never a 64-component NIR vector. */
+static unsigned
+matrix_bits(const struct air_type *t)
+{
+   if (!t || t->kind != AIR_TYPE_VECTOR || t->count != 64 || !air_type_is_float(t->elem))
+      return 0;
+   unsigned bits = air_type_bit_size(t->elem);
+   return bits == 16 || bits == 32 ? bits : 0;
+}
+
+static nir_def *
+matrix_pair(struct air_ctx *c, const struct air_value *v)
+{
+   unsigned bits = matrix_bits(v->type);
+   if (!bits) {
+      air_error(c, "intrinsic: expected a float or half 8x8 SIMD-group matrix");
+      return NULL;
+   }
+   const struct air_constant *k = air_value_as_constant(v);
+   if (k) {
+      if (k->ckind == AIR_CONST_NULL)
+         return nir_imm_zero(&c->b, 2, bits);
+      if (k->ckind == AIR_CONST_DATA && k->num_elems == 64) {
+         nir_def *x = nir_imm_intN_t(&c->b, k->data[0], bits);
+         nir_def *y = nir_imm_intN_t(&c->b, k->data[1], bits);
+         return nir_vec2(&c->b, x, y);
+      }
+      air_error(c, "intrinsic: unsupported SIMD-group matrix constant");
+      return NULL;
+   }
+   nir_def *pair = air_get_ssa(c, v);
+   if (pair && (pair->num_components != 2 || pair->bit_size != bits)) {
+      air_error(c, "intrinsic: invalid SIMD-group matrix element pair");
+      return NULL;
+   }
+   return pair;
+}
+
+static nir_def *
+matrix_multiply(struct air_ctx *c, const struct air_inst *in, unsigned bits)
+{
+   nir_builder *b = &c->b;
+   nir_def *a = matrix_pair(c, in->operands[1]);
+   nir_def *rhs = matrix_pair(c, in->operands[2]);
+   nir_def *acc = in->num_operands == 4 ? matrix_pair(c, in->operands[3]) : nir_imm_zero(b, 2, bits);
+   if (!a || !rhs || !acc)
+      return NULL;
+
+   /* A row is split across four lanes. A column pair is split across
+    * eight. Preserve all lane bits above bit 4 so a second matrix in
+    * the same physical wave never contributes to the first. */
+   unsigned wide = MAX2(MAX2(a->bit_size, rhs->bit_size), MAX2(bits, acc->bit_size));
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *row = nir_iand_imm(b, lane, ~0x09u);
+   nir_def *cols = nir_iand_imm(b, lane, ~0x16u);
+   acc = nir_f2fN(b, acc, wide);
+   for (unsigned pair = 0; pair < 4; pair++) {
+      unsigned a_index = (pair & 1) | ((pair & 2) << 2);
+      nir_def *left = nir_shuffle(b, a, nir_ior_imm(b, row, a_index));
+      for (unsigned j = 0; j < 2; j++) {
+         unsigned k = 2 * pair + j;
+         unsigned b_index = ((k & 3) << 1) | ((k & 4) << 2);
+         nir_def *right = nir_shuffle(b, rhs, nir_ior_imm(b, cols, b_index));
+         nir_def *factor = nir_f2fN(b, nir_channel(b, left, j), wide);
+         acc = nir_ffma(b, factor, nir_f2fN(b, right, wide), acc);
+      }
+   }
+   return nir_f2fN(b, acc, bits);
+}
+
+static bool
+matrix_op(struct air_ctx *c, const struct air_inst *in, const char *op)
+{
+   if (!c->info->matrix32 || in->num_operands < 2)
+      return air_error(c, "intrinsic: invalid SIMD-group matrix %s", op);
+   nir_builder *b = &c->b;
+   bool store = !strcmp(op, "store");
+   unsigned bits = matrix_bits(store ? in->operands[1]->type : in->base.type);
+   if (!bits)
+      return air_error(c, "intrinsic: SIMD-group matrix %s requires a float or half 8x8 matrix", op);
+
+   if ((!strcmp(op, "multiply_accumulate") && in->num_operands == 4) ||
+       (!strcmp(op, "multiply") && in->num_operands == 3)) {
+      nir_def *result = matrix_multiply(c, in, bits);
+      if (!result)
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, result));
+      return true;
+   }
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *row = nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 3),
+                          nir_iand_imm(b, nir_ushr_imm(b, lane, 2), 4));
+   nir_def *col = nir_ior(b, nir_iand_imm(b, nir_ishl_imm(b, lane, 1), 2),
+                          nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 4));
+   nir_def *v[2];
+   if ((!strcmp(op, "init_diag") || !strcmp(op, "init_filled")) && in->num_operands == 2) {
+      nir_def *x = air_get_ssa(c, in->operands[1]);
+      if (!x)
+         return false;
+      if (x->bit_size != bits || x->num_components != 1)
+         return air_error(c, "intrinsic: SIMD-group matrix initializer of incompatible type");
+      for (unsigned j = 0; j < 2; j++) {
+         nir_def *on_diag = nir_ieq(b, row, nir_iadd_imm(b, col, j));
+         v[j] = !strcmp(op, "init_filled") ? x : nir_bcsel(b, on_diag, x, nir_imm_intN_t(b, 0, bits));
+      }
+   } else if ((store || !strcmp(op, "load")) && in->num_operands == (store ? 6u : 5u)) {
+      unsigned p = store ? 2 : 1;
+      struct air_val *ptr = air_get(c, in->operands[p]);
+      nir_def *stride = air_get_ssa(c, in->operands[p + 1]);
+      nir_def *origin = air_get_ssa(c, in->operands[p + 2]);
+      nir_def *tr = air_get_ssa(c, in->operands[p + 3]);
+      nir_def *data = store ? matrix_pair(c, in->operands[1]) : NULL;
+      if (!ptr || !stride || !origin || !tr || (store && !data))
+         return false;
+      if (ptr->kind != AIR_VAL_PTR || stride->num_components != 1 ||
+          origin->num_components != 2 || tr->num_components != 1)
+         return air_error(c, "intrinsic: invalid SIMD-group matrix %s arguments", op);
+      stride = nir_u2u32(b, stride);
+      origin = nir_u2u32(b, origin);
+      if (tr->bit_size != 1)
+         tr = nir_ine_imm(b, tr, 0);
+      for (unsigned j = 0; j < 2; j++) {
+         nir_def *column = nir_iadd_imm(b, col, j);
+         nir_def *x = nir_iadd(b, nir_channel(b, origin, 0), nir_bcsel(b, tr, row, column));
+         nir_def *y = nir_iadd(b, nir_channel(b, origin, 1), nir_bcsel(b, tr, column, row));
+         nir_def *element = nir_iadd(b, nir_imul(b, y, stride), x);
+         struct air_ptr at = air_ptr_add(c, ptr->ptr, nir_imul_imm(b, element, bits / 8));
+         if (store) {
+            if (!air_store_ptr(c, at, nir_channel(b, data, j), bits / 8))
+               return false;
+         } else if (!(v[j] = air_load_ptr(c, at, in->base.type->elem, bits / 8))) {
+            return false;
+         }
+      }
+      if (store)
+         return true;
+   } else {
+      return air_error(c, "intrinsic: unsupported SIMD-group matrix %s signature", op);
+   }
+   air_set(c, &in->base, air_val_ssa(c, nir_vec2(b, v[0], v[1])));
+   return true;
+}
+
 /* -- the dispatcher ----------------------------------------------------- */
 
 bool
@@ -2986,6 +3133,11 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    struct air_name n;
    if (!split_name(name, &n))
       return air_error(c, "intrinsic: %s (a name this cannot take apart)", name);
+
+   if (!strncmp(n.part[0], "simdgroup_matrix_8x8_", 21))
+      return matrix_op(c, in, n.part[0] + 21);
+   if (c->info->matrix32 && (!strncmp(n.part[0], "simd_", 5) || !strcmp(n.part[0], "is_uniform")))
+      return air_error(c, "intrinsic: %s together with a 32-lane SIMD-group matrix", name);
 
    if (!strcmp(n.part[0], "is_function_constant_defined"))
       return fc_defined_op(c, in);

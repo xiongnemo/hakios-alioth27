@@ -80,6 +80,7 @@ struct CompiledKernel {
     uint32_t threadgroupBytes = 0;   // static threadgroup memory the kernel declares
     // a [[threadgroup(0)]] argument the encoder sizes: it starts threadgroupArgBase bytes in, past the static arrays
     bool hasThreadgroupArg = false;
+    bool matrix32 = false;   // a matrix kernel maps each 32 lanes of the wave to one logical group
     uint32_t threadgroupArgBase = 0;
     // [[threadgroup(n)]] for n below numThreadgroupArgs, end to end from threadgroupArgBase in index order, each
     // 16-aligned; the second and later read their bases from constant buffer threadgroupBasesUbo - 1 (0: none), which

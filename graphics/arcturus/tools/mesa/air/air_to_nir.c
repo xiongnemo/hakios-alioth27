@@ -1806,19 +1806,33 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
    case AIR_SV_THREADS_PER_GRID:
       return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
-   case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
+   case AIR_SV_SIMD_LANE:
+      if (c->info->matrix32)
+         return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 31);
+      return nir_load_subgroup_invocation(&c->b);
    case AIR_SV_QUAD_LANE:
       if (c->nir->info.stage != MESA_SHADER_COMPUTE)
          return NULL;
       return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
-   case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
-   case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
+   case AIR_SV_SIMD_INDEX:
+      if (c->info->matrix32)
+         return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 5);
+      return nir_load_subgroup_id(&c->b);
+   case AIR_SV_SIMD_WIDTH:
+      return c->info->matrix32 ? nir_imm_int(&c->b, 32) : nir_load_subgroup_size(&c->b);
    /* ir3 has this one and computes it rather than reading a register:
     * ir3_nir_lower_subgroup_id_cs turns load_num_subgroups into
     * 1 + ((threads_per_threadgroup - 1) >> the SIMD-width shift), which folds
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
-   case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   case AIR_SV_SIMDS_PER_TG:
+      if (c->info->matrix32) {
+         nir_def *size = nir_load_workgroup_size(&c->b);
+         nir_def *xy = nir_imul(&c->b, nir_channel(&c->b, size, 0), nir_channel(&c->b, size, 1));
+         nir_def *count = nir_imul(&c->b, xy, nir_channel(&c->b, size, 2));
+         return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, count, 31), 5);
+      }
+      return nir_load_num_subgroups(&c->b);
    case AIR_SV_POSITION_IN_PATCH: return nir_load_tess_coord(&c->b);
    case AIR_SV_PATCH_ID: return nir_load_primitive_id(&c->b);
    }
@@ -8460,6 +8474,63 @@ keep_info(void *mem_ctx, struct air_shader_info *info)
    info->entry_point = ralloc_strdup(mem_ctx, info->entry_point);
 }
 
+/* Matrix intrinsics use a 64-element AIR container, two values per
+ * invocation. Only handle containers confined to those intrinsics:
+ * generic vector operations (including phi) cannot carry 64 NIR lanes.
+ * Do this before translating parameters, which already need the width. */
+static bool
+prepare_matrix_kernel(struct air_ctx *c, const struct air_function *entry)
+{
+   bool declared = false;
+   for (unsigned i = 0; i < c->m->num_functions; i++) {
+      const struct air_function *f = c->m->functions[i];
+      if (f->is_declaration && f->base.name && !strncmp(f->base.name, "air.simdgroup_matrix_8x8_", 25)) {
+         declared = true;
+         break;
+      }
+   }
+   if (!declared)
+      return true;
+   /* An unused library helper must not change the width of an ordinary
+    * kernel. Follow direct calls from this entry, at most once per body. */
+   const struct air_function **work = ralloc_array(c->mem_ctx, const struct air_function *, c->m->num_functions);
+   struct hash_table *seen = _mesa_pointer_hash_table_create(c->mem_ctx);
+   unsigned size = 1;
+   work[0] = entry;
+   _mesa_hash_table_insert(seen, entry, seen);
+   for (unsigned i = 0; i < size; i++) {
+      const struct air_function *f = work[i];
+      for (unsigned j = 0; j < f->num_blocks; j++) {
+         const struct air_block *block = &f->blocks[j];
+         for (unsigned k = 0; k < block->num_insts; k++) {
+            const struct air_inst *in = block->insts[k];
+            if (in->op == AIR_OP_CALL && in->num_operands && in->operands[0]->kind == AIR_VALUE_FUNCTION) {
+               const struct air_function *callee = (const struct air_function *)in->operands[0];
+               if (callee->base.name && !strncmp(callee->base.name, "air.simdgroup_matrix_8x8_", 25)) {
+                  if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+                     return air_error(c, "intrinsic: simdgroup_matrix outside a compute shader");
+                  c->info->matrix32 = true;
+                  continue;
+               }
+               if (!callee->is_declaration && !_mesa_hash_table_search(seen, callee)) {
+                  if (size >= c->m->num_functions)
+                     return air_error(c, "instruction: matrix call outside the module");
+                  work[size++] = callee;
+                  _mesa_hash_table_insert(seen, callee, seen);
+               }
+            }
+            for (unsigned n = 0; n <= in->num_operands; n++) {
+               const struct air_value *v = n ? in->operands[n - 1] : &in->base;
+               const struct air_type *t = v ? v->type : NULL;
+               if (t && t->kind == AIR_TYPE_VECTOR && t->count == 64)
+                  return air_error(c, "instruction: simdgroup_matrix container used outside a matrix intrinsic");
+            }
+         }
+      }
+   }
+   return true;
+}
+
 nir_shader *
 air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
            const struct air_to_nir_options *options,
@@ -8591,6 +8662,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
 
    c.info->stage = stage;
    c.info->entry_point = fn->base.name;
+   if (!prepare_matrix_kernel(&c, fn))
+      goto interface_read;
 
    /* the outputs: fields of the returned struct, in order. A wrapped library
     * function has none of this: its result is a value the wrapper stores to a

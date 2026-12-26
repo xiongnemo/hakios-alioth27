@@ -1600,6 +1600,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     out->threadgroupBytes = t.info.threadgroup_bytes;
+    out->matrix32 = t.info.matrix32;
     out->hasThreadgroupArg = t.info.has_threadgroup_arg;
     out->threadgroupArgBase = t.info.threadgroup_arg_base;
     out->numThreadgroupArgs = t.info.num_threadgroup_args;
@@ -2277,6 +2278,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool spli
     if (!k.runtimeAddressBindings.empty()) w.raw(k.runtimeAddressBindings.data(), k.runtimeAddressBindings.size() * 4);
     w.str(k.name);
     w.str(k.listing);
+    w.u32(k.matrix32 ? 32u : 0u);
     const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (f == nullptr) return;
@@ -2334,6 +2336,9 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     if (!k->runtimeAddressBindings.empty()) r.raw(k->runtimeAddressBindings.data(), k->runtimeAddressBindings.size() * 4);
     k->name = r.str();
     k->listing = r.str();
+    const uint32_t width = r.u32();
+    if (width != 0 && width != 32) return nullptr;
+    k->matrix32 = width == 32;
     if (!r.ok || r.p != r.end) return nullptr;
     k->kernel.words = k->words.data();
     k->kernel.numWords = uint32_t(k->words.size());
