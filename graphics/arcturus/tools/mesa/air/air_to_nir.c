@@ -7286,19 +7286,10 @@ stitch_graph(struct air_ctx *c)
  * back edge is then stored when the edge is, and checked to name the same
  * resource there (the phi stores below), not assumed to.
  *
- * `live` is why this is sound rather than optimistic: the blocks are
- * walked in reverse post order, so an operand coming in over a BACK edge has
- * not been translated yet. Skipping an operand merely because it is missing
- * would accept a loop-carried pointer by ignoring the edge that changes it, so
- * a missing operand from a live block is a refusal and only an edge the entry
- * cannot take at all is passed over.
- *
- * `live` is narrower than CFG reachability and that is the point: a block
- * reached only through a branch whose condition is decided while translating
- * is not entered, so a phi between two different resources has ONE operand
- * and resolves. That is how a shader specialised on its function constants
- * gets through here (translate_body, and components/metal/docs/air.md section 3), and nothing
- * about this function had to change for it -- only what it is told is live.
+ * A predecessor later in reverse postorder may be a loop latch. It may
+ * supply an offset even before any path into that block has been translated.
+ * Only exclude predecessors already skipped or pruned by a folded branch.
+ * Keep the final resource check until the back edge is known.
  */
 /* An `undef` or `poison` operand: the phi may be anything over that edge, so
  * it is whatever its other operands name. LLVM leaves one when it splits a
@@ -7338,16 +7329,25 @@ same_place(const struct air_ptr *a, const struct air_ptr *b)
    return a->class == b->class && a->binding == b->binding && a->is_image == b->is_image;
 }
 
+/* Check the same edge when choosing a resource and when storing its offset.
+ * A predecessor with a folded terminator survives even if this edge does not. */
 static bool
-resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const bool *live,
+phi_edge_possible(const struct air_block *pred, const bool *possible,
+                  const int *taken_succ, unsigned target)
+{
+   if (!pred || !possible[pred->index])
+      return false;
+   int taken = taken_succ[pred->index];
+   return taken < 0 || taken == (int)target;
+}
+
+static bool
+resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const bool *possible,
                            const int *taken_succ, unsigned my_block)
 {
    struct ptr_phi *pp = rzalloc(c->mem_ctx, struct ptr_phi);
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
-         continue;
-      int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)my_block)
+      if (!phi_edge_possible(in->targets[k], possible, taken_succ, my_block))
          continue;
       if (undef_operand(in->operands[k]))
          continue;
@@ -7414,27 +7414,14 @@ store_pointer_phi_places(struct air_ctx *c, const struct ptr_phi *pp, const stru
 }
 
 static bool
-resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
+resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *possible,
                     const int *taken_succ, unsigned my_block)
 {
    struct air_val *first = NULL;
    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
    bool nullable = false;  /* an operand that is `null` */
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
-         continue;
-      /* AND THE EDGE, not just the block. A block whose branch folded still
-       * EXECUTES -- it is live -- but one of its two edges does not exist, and
-       * a phi on the far side of the one that does not must not count the
-       * operand arriving over it. Getting this wrong is not academic: it is
-       * exactly what the fifteen texture phis of fixed_frag_lph_cph look like,
-       * where `br i1 %144, label %null, label %join` folds to the null side
-       * and `%join`'s phi still saw an operand from the branching block. The
-       * refusal then said "a phi between pointers that name different places"
-       * about a shader that names one.
-       */
-      int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)my_block)
+      if (!phi_edge_possible(in->targets[k], possible, taken_succ, my_block))
          continue;
       if (undef_operand(in->operands[k]))
          continue;
@@ -7464,7 +7451,7 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
          first = v;
       else if (first->ptr.class != v->ptr.class || first->ptr.binding != v->ptr.binding ||
                first->ptr.is_image != v->ptr.is_image)
-         return resolve_pointer_phi_places(c, in, live, taken_succ, my_block);
+         return resolve_pointer_phi_places(c, in, possible, taken_succ, my_block);
       else if (!same_ptr(&first->ptr, &v->ptr))
          carried = true;
    }
@@ -7677,10 +7664,20 @@ translate_body(struct air_ctx *c)
    for (unsigned i = 0; i < f->num_blocks; i++)
       taken_succ[i] = -1;
 
+   /* live[] answers whether a block has been entered yet. At a loop header
+    * its latch can still be unseen, e.g. two nested loops walking a matrix.
+    * A pointer phi must carry that edge's offset, or every iteration reads
+    * the first tile. Keep unseen CFG predecessors possible until visited. */
+   bool *possible = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   for (unsigned oi = 0; oi < num_order; oi++)
+      possible[order[oi]] = true;
+
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
-      if (!live[bi])
+      if (!live[bi]) {
+         possible[bi] = false;
          continue;
+      }
       const struct air_block *blk = &f->blocks[bi];
       nir_block *nb = nir_block_of(c, blk);
       c->b.cursor = nir_after_block(nb);
@@ -7691,7 +7688,7 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
-            if (!resolve_pointer_phi(c, in, live, taken_succ, bi))
+            if (!resolve_pointer_phi(c, in, possible, taken_succ, bi))
                return false;
             continue;
          }
@@ -7890,6 +7887,8 @@ translate_body(struct air_ctx *c)
 
    /* the phi stores, now that every value exists */
    for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+      if (!live[bi])
+         continue;
       const struct air_block *blk = &f->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
          const struct air_inst *in = blk->insts[i];
@@ -7898,6 +7897,8 @@ translate_body(struct air_ctx *c)
          struct hash_entry *pe2 = c->ptr_phis ? _mesa_hash_table_search(c->ptr_phis, in) : NULL;
          if (pe2) {
             for (unsigned k = 0; k < in->num_operands; k++) {
+               if (!phi_edge_possible(in->targets[k], live, taken_succ, bi))
+                  continue;
                struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
                if (!ce || undef_operand(in->operands[k]))
                   continue;
@@ -7913,6 +7914,8 @@ translate_body(struct air_ctx *c)
          if (!re)
             continue; /* a phi in an unreachable block, or one of pointers */
          for (unsigned k = 0; k < in->num_operands; k++) {
+            if (!phi_edge_possible(in->targets[k], live, taken_succ, bi))
+               continue;
             struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */

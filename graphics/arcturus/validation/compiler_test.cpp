@@ -46,6 +46,8 @@
 #include "arcturus-engine/a6xx.hpp"
 #ifdef ARCTURUS_ENGINE_MESA
 #include "air_module.h"
+#include "nir.h"
+#include "nir_air.h"
 #include "util/ralloc.h"
 #endif
 #include "test.hpp"
@@ -226,6 +228,59 @@ TEST(a_pointer_phi_into_one_buffer_compiles) {
     auto k = compareWithFixture("ptr_phi", kernels::ptr_phi_air, "ptr_phi", "ldib");
     if (k) CHECK_EQ(k->kernel.numSsbos, 2u);
 }
+
+#ifdef ARCTURUS_ENGINE_MESA
+// ptr_phi's back edge comes from the header itself. A separate latch is not yet known
+// live at the header. Check the actual load offset and the recurrence after register
+// lowering, before ir3 can unroll the loop. A frozen pointer was still compilable.
+TEST(a_pointer_phi_advances_over_a_separate_loop_latch) {
+    const auto bc = bitcodeOf("ptr_latch");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why);
+    CHECK(k != nullptr);
+    if (!k) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    nir_shader_compiler_options compiler{};
+    air_to_nir_options options{};
+    air_shader_info info{};
+    const char* error = nullptr;
+    glsl_type_singleton_init_or_ref();
+    void* mem = ralloc_context(nullptr);
+    nir_shader* shader = air_to_nir(mem, bc.data(), bc.size(), nullptr, &options, &compiler, &info, &error);
+    CHECK(shader != nullptr);
+    unsigned loads = 0, initial = 0, steps = 0;
+    if (shader) {
+        nir_lower_reg_intrinsics_to_ssa(shader);
+        nir_opt_constant_folding(shader);
+        nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const auto* in = nir_instr_as_intrinsic(instr);
+                if (in->intrinsic != nir_intrinsic_load_ssbo) continue;
+                ++loads;
+                nir_def* offset = in->src[1].ssa;
+                if (offset->parent_instr->type != nir_instr_type_phi) continue;
+                nir_foreach_phi_src(src, nir_instr_as_phi(offset->parent_instr)) {
+                    if (nir_src_is_const(src->src) && nir_src_as_uint(src->src) == 0) ++initial;
+                    if (src->src.ssa->parent_instr->type != nir_instr_type_alu) continue;
+                    const auto* add = nir_instr_as_alu(src->src.ssa->parent_instr);
+                    if (add->op == nir_op_iadd && add->src[0].src.ssa == offset &&
+                        nir_src_is_const(add->src[1].src) && nir_src_as_uint(add->src[1].src) == 32) ++steps;
+                }
+            }
+        }
+    }
+    ralloc_free(mem);
+    glsl_type_singleton_decref();
+    CHECK_EQ(loads, 1u);
+    CHECK_EQ(initial, 1u);
+    CHECK_EQ(steps, 1u);
+}
+#endif
 
 // The three texture kernels: the fixture writer's walk of the NIR (tools/mesa/ir3-dump.patch) and the core's
 // (src/compiler.cpp) must name the same slots, dimensions, element classes, widths and samplers, or the dispatch
