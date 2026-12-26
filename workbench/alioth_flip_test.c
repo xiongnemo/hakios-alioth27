@@ -1,0 +1,113 @@
+/* Host checks for the flip and scanout guards. No hardware registers are mapped. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../drivers/board/board.h"
+#include "../drivers/iokit/MiniIOMobileFramebuffer.h"
+
+static const struct hakios_board k40 = {
+	.name = "alioth",
+	.soc = "sm8250",
+	.features = HAKIOS_HAS_DISPLAY_SCAN,
+	.display = { .intf = 0x0ae6b800, .scanout_pipe = 0x0ae05000, .ctl0 = 0x0ae02000,
+	             .scanout_flush_bit = 0, .flip_region = 0x2300000 },
+	.backlight = { .type = HAKIOS_BACKLIGHT_DCS, .dsi = 0x0ae94000 },
+};
+
+static void
+test_route(void)
+{
+	struct fb_flush f;
+	struct hakios_board board;
+
+	assert(!fb_flush_for_board(NULL, 1, &f));
+	assert(!fb_flush_for_board(&k40, 0, &f));      /* adding the DTS alone cannot turn on flips */
+	assert(!fb_flush_for_board(&k40, 3, &f));
+	assert(!fb_flush_for_board(&k40, ~0u, &f));
+	for (unsigned mode = 1; mode <= 2; mode++) {
+		assert(fb_flush_for_board(&k40, mode, &f));
+		assert(f.alioth && f.pipe == 1 && f.trigger == 1 && f.intf == 0);
+	}
+
+#define REFUSE(field, value) do { board = k40; board.field = (value); assert(!fb_flush_for_board(&board, 1, &f)); } while (0)
+	REFUSE(name, NULL);
+	REFUSE(name, "other");           /* the old DPU 7 calculation shifted a 32-bit quantity by 55 */
+	REFUSE(soc, "other");
+	REFUSE(soc, NULL);
+	REFUSE(features, 0);
+	REFUSE(backlight.type, HAKIOS_BACKLIGHT_SOFT);
+	REFUSE(backlight.video_mode, 1);
+	REFUSE(backlight.dsi, 0);
+	REFUSE(display.intf, 0x0ae35000);
+	REFUSE(display.scanout_pipe, 0x0ae06000);
+	REFUSE(display.ctl0, 0x0ae03000);
+	REFUSE(display.scanout_flush_bit, 1);
+	REFUSE(display.scanout_flush_bit, 32);
+	REFUSE(display.flip_region, 0);
+	REFUSE(display.flip_region, 0x2000000);
+#undef REFUSE
+
+	/* A video path still triggers its pipe and its interface. */
+	board = k40;
+	board.name = "video";
+	board.backlight.video_mode = 1;
+	board.display.intf = 0x0ae35000;
+	board.display.scanout_flush_bit = 3;
+	assert(fb_flush_for_board(&board, 0, &f));
+	assert(!f.alioth && f.pipe == 8 && f.trigger == 0x80000008 && f.intf == 2);
+	board.display.intf = 0x0ae54000;
+	assert(!fb_flush_for_board(&board, 0, &f));
+}
+
+static void
+test_boot(void)
+{
+	const uint32_t panel = (2400u << 16) | 1080u;
+
+	assert(fb_alioth_boot(0x9c000000, 1080, 2400, 4320, 60));
+	assert(!fb_alioth_boot(0x19c000000ULL, 1080, 2400, 4320, 60));
+	assert(!fb_alioth_boot(0x9c000000, 1080, 2400, 4320, 120));
+	assert(!fb_alioth_boot(0x9c000000, 1080, 2400, 4352, 60));
+	assert(!fb_alioth_boot(0x9c000000, 828, 1792, 4320, 60));
+	assert(fb_alioth_source(panel, 0, 4320, panel, 0, 1, 0));
+	assert(!fb_alioth_source(panel + 1, 0, 4320, panel, 0, 1, 0));
+	assert(!fb_alioth_source(panel, 1, 4320, panel, 0, 1, 0));
+	assert(!fb_alioth_source(panel, 0, 4352, panel, 0, 1, 0));
+	assert(!fb_alioth_source(panel, 0, 4320, panel - 1, 0, 1, 0));
+	assert(!fb_alioth_source(panel, 0, 4320, panel, 1, 1, 0));
+	assert(!fb_alioth_source(panel, 0, 4320, panel, 0, 0, 0));
+	assert(!fb_alioth_source(panel, 0, 4320, panel, 0, 1, 1));
+}
+
+static void
+test_dma(void)
+{
+	const uint32_t bgra = 0x42475241, bytes = 3328 * 1792;
+	const uint64_t last = 0x100000000ULL - bytes;
+
+	assert(fb_alioth_dma(0xc0000000, 0xa00000));
+	assert(!fb_alioth_dma(0x9ca00000, 0xa00000));
+	assert(!fb_alioth_dma(0xffffffffffffffc0ULL, 128));
+	assert(!fb_alioth_dma(0xc0000000, 0));
+	assert(!fb_alioth_dma(0xc0000000, ~0ULL));
+	assert(!fb_alioth_dma(0xc0000001, bytes));
+	assert(fb_alioth_frame(last, 828, 1792, 3328, bgra, 0, bytes));
+	assert(!fb_alioth_frame(last + 64, 828, 1792, 3328, bgra, 0, bytes));
+	assert(!fb_alioth_frame(last, 828, 1792, 3328, bgra, 0, bytes - 1));
+	assert(!fb_alioth_frame(last, 828, 1792, 3328, bgra, 64, bytes + 64));
+	assert(!fb_alioth_frame(last, 828, 1792, 3328, 0, 0, bytes));
+	assert(!fb_alioth_frame(last, 828, 1792, 3312, bgra, 0, bytes));
+	assert(!fb_alioth_frame(last, 829, 1792, 3328, bgra, 0, bytes));
+	assert(!fb_alioth_frame(last, 828, 1791, 3328, bgra, 0, bytes));
+}
+
+int
+main(void)
+{
+	test_route();
+	test_boot();
+	test_dma();
+	puts("alioth_flip_test: ok");
+	return 0;
+}
