@@ -2618,6 +2618,13 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         if (V.pointSizeRegid != a6xx::kRegidNone) {
             ir3_link_add(&ml, VARYING_SLOT_PSIZ, uint8_t(V.pointSizeRegid), 0x1, uint8_t(ml.max_loc));
         }
+        // The rasterizer consumes these even with no matching FS input (tu6_emit_vpc).
+        for (unsigned group = 0; group < 2; ++group) {
+            const uint8_t mask = (V.clipMask >> (group * 4)) & 0xf;
+            if (!mask) continue;
+            const auto slot = gl_varying_slot(VARYING_SLOT_CLIP_DIST0 + group);
+            ir3_link_add(&ml, slot, ir3_find_output_regid(&mv, slot), mask, ml.max_loc);
+        }
         const Linkage& l = out->program.link;
         std::string differs;
         if (ml.cnt != l.cnt) differs = "cnt " + std::to_string(l.cnt) + " vs Mesa's " + std::to_string(ml.cnt);

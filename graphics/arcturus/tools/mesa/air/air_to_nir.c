@@ -3595,29 +3595,35 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       return air_error(c, "interface: an output with no key this translator knows");
    }
 
-   /* An output whose type is not a number has no varying here, and until this
-    * was checked it got one anyway: an `air.clip_distance` output arrives as
-    * an ARRAY of float, and air_type_scalar has no answer for an array, so the
-    * varying was declared with whatever air_nir_bit_size made of that. NIR's
-    * own form is an output of several slots, which this frontend does not
-    * build, so it is refused by name instead.
-    *
-    * The length is in the message because it decides how much work closing
-    * this is, and the measured length is not the one the general case
-    * suggests: over all 86 of Resident Evil 4's modules that stop here --
-    * every one a vertex shader -- the member is `[1 x float]`, an array of
-    * exactly ONE, and Metal's own `air.arg_type_name` on the node says
-    * `float`. So there is no module in reach that declares two clip planes,
-    * and the shape that is actually in the way is an array of one, which is a
-    * scalar wearing a bracket. Closing that is two things and not one: this
-    * declaration would take the element type, and emit_return would have to
-    * store elems[0] of a one-element aggregate instead of skipping a field
-    * that is not an AIR_VAL_SSA -- which is what silently drops the plane
-    * today. It is left refused rather than half built, because a clip distance
-    * that is written to nothing is a shader that draws without the clipping it
-    * asked for, and nothing in this tree can check a vertex clip distance
-    * numerically.
-    */
+   /* AIR returns clip distances as a float array even for one plane. NIR's
+    * compact array packs four consecutive scalar distances per output slot.
+    * ir3 uses the size in shader_info to set the rasterizer's clip mask. */
+   if (location == VARYING_SLOT_CLIP_DIST0) {
+      uint64_t count = 0;
+      if (c->nir->info.stage != MESA_SHADER_VERTEX || c->nir->info.clip_distance_array_size ||
+          t->kind != AIR_TYPE_ARRAY || !t->elem || t->elem->kind != AIR_TYPE_FLOAT ||
+          t->count < 1 || t->count > 8)
+         return air_error(c, "interface: expected one vertex clip distance array of 1 to 8 floats");
+      if (md_key(node, "air.clip_distance_array_size") >= 0 &&
+          (!md_key_int(node, "air.clip_distance_array_size", &count) || count != t->count))
+         return air_error(c, "interface: clip distance metadata disagrees with the result array");
+
+      unsigned n = (unsigned)t->count;
+      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
+                                              glsl_array_type(glsl_float_type(), n, 0),
+                                              name ? name : "clip_distance");
+      var->data.location = location;
+      var->data.compact = true;
+      var->data.driver_location = c->nir->num_outputs;
+      c->nir->num_outputs += DIV_ROUND_UP(n, 4);
+      c->nir->info.clip_distance_array_size = n;
+      c->nir->info.outputs_written |= VARYING_BIT_CLIP_DIST0 | (n > 4 ? VARYING_BIT_CLIP_DIST1 : 0);
+      c->outputs[field].location = location;
+      c->outputs[field].var = var;
+      return true;
+   }
+
+   /* Other aggregate outputs still have no varying representation here. */
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -5120,6 +5126,24 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       for (unsigned i = 0; i < v->num_elems; i++) {
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
+         /* Each plane is a separate scalar store. Silently skipping the aggregate
+          * as an undefined field would leave clipping disabled. */
+         nir_variable *var = c->outputs[i].var;
+         if (var->data.compact && var->data.location == VARYING_SLOT_CLIP_DIST0) {
+            const struct air_val *arr = v->elems[i];
+            unsigned n = glsl_get_length(var->type);
+            if (!arr || arr->kind != AIR_VAL_AGG || arr->num_elems != n)
+               return air_error(c, "interface: missing clip distance array");
+            nir_deref_instr *base = nir_build_deref_var(&c->b, var);
+            for (unsigned j = 0; j < n; j++) {
+               const struct air_val *plane = arr->elems[j];
+               if (!plane || plane->kind != AIR_VAL_SSA || plane->def->num_components != 1 ||
+                   plane->def->bit_size != 32 || plane->def->parent_instr->type == nir_instr_type_undef)
+                  return air_error(c, "interface: missing float clip distance %u", j);
+               nir_store_deref(&c->b, nir_build_deref_array_imm(&c->b, base, j), plane->def, 1);
+            }
+            continue;
+         }
          /* A POSITION left undefined: Metal's own specialiser makes such a vertex
           * function of VFX's custom_mesh_vert for a mesh with no positions
           * (has_vertex_position false) -- the 11 696 bytes it hands the driver
