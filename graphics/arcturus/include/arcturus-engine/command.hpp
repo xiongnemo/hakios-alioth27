@@ -91,6 +91,8 @@ public:
     // Absolute host uptime observations for Metal. Publish all three together via finish's atomic status,
     // so polling before completion cannot observe unfinished measurements or race the waiter.
     struct HostTimes { uint64_t submit, accepted, fence; };
+    struct DeviceTimes { uint64_t start, end; bool sampled; };
+    DeviceTimes deviceTimes() const { return status() == kCompleted ? deviceTimes_ : DeviceTimes{}; }
     HostTimes hostTimes() const { return status() == kCompleted ? hostTimes_ : HostTimes{}; }
 
     // --- the blit encoder's work, recorded into this command buffer ---
@@ -183,7 +185,7 @@ public:
     enum PassKind : uint32_t { kPassDraw = 0, kPassCopy = 1, kPassClear = 2, kPassDispatch = 3 };
     struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
     static constexpr uint32_t kMaxProfiled = 64;
-    void setProfile(bool on) { profile_ = on; }
+    void setProfile(bool on);
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which
     // draws of a heavy frame are heavy is read off these (metal_fps=draws).
@@ -293,6 +295,7 @@ private:
     bool skipRefused_ = false;
     Counts counts_;
     bool profile_ = false;
+    bool counterPair_ = false;   // two additional slots bracket the entire stream, including unprofiled work
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
     bool profileDraws_ = false;
     std::vector<DrawTime> drawsProfiled_;
@@ -576,6 +579,16 @@ private:
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
     HostTimes hostTimes_{};
+    DeviceTimes deviceTimes_{};
+};
+
+// Pair the 19.2 MHz counter with uptime observations on one queue's serial waiter.
+// Independent queues can execute concurrently. Never use one queue to order another.
+class QueueClock {
+public:
+    CommandBuffer::DeviceTimes observe(CommandBuffer::HostTimes host, uint64_t start, uint64_t end);
+private:
+    uint64_t tick_ = 0, uptime_ = 0, previous_ = 0;
 };
 
 class CommandQueue : public std::enable_shared_from_this<CommandQueue> {
@@ -705,6 +718,7 @@ private:
     std::unordered_map<uint64_t, Touched> touched_;
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;
+    QueueClock clock_;   // used by waiter() only
     // (under lock_) command buffers whose wait timed out with the GPU neither finishing nor reset: it may still be
     // reading their memory, so they are held here for the queue's life -- never freed, never returned to a pool
     std::vector<std::shared_ptr<CommandBuffer>> quarantined_;

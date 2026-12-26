@@ -2210,6 +2210,11 @@ const char* arcturus_engine_cb_error(arcturus_engine_cb* cb) {
     syncOne(cb);
     return cb->cb->error().c_str();
 }
+struct arcturus_engine_device_times arcturus_engine_cb_device_times(arcturus_engine_cb* cb) {
+    const auto t = cb->cb->deviceTimes();
+    return {t.start, t.end, t.sampled ? 1 : 0};
+}
+
 struct arcturus_engine_host_times arcturus_engine_cb_host_times(arcturus_engine_cb* cb) {
     const auto t = cb->cb->hostTimes();   // intentionally nonblocking even with deferred recording
     return {t.submit, t.accepted, t.fence};

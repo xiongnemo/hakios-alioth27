@@ -136,3 +136,18 @@ make ios SDK=/path/to/iPhoneOS16.5.sdk IOS_ARCH=arm64e
 
 Licensed under the **MIT License** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).  
 Hardware register definitions and PM4 encoding conventions are cross-referenced against [Mesa Freedreno](https://gitlab.freedesktop.org/mesa/mesa) (MIT).
+
+### Command buffer times
+
+With `metal_fps`, command buffers record the A6xx 19.2 MHz counter before
+encoding work runs and after the final wait for idle. Pass and draw profiling
+use separate slots. The queue maps the counter interval onto host uptime
+using its own successful fence observations. The absolute offset depends on
+host wakeup latency. A buffer that finished during submit can have a zero
+length interval after clamping to the host bounds.
+
+Without a valid counter pair the GPU properties report ordered host bounds.
+The unadjusted submit and fence observations remain available from
+`arcturus_engine_cb_host_times`. Failed or unfinished buffers expose no
+timings. Check `metal.status`, `metal.gputime` and the counter diagnostic
+before comparing GPU workloads. These timings do not measure panel refresh.

@@ -235,6 +235,56 @@ TEST(enqueued_commands_hold_later_commits_and_withdraw_abandoned_reservations) {
     CHECK(!order.head && !order.tail);
 }
 
+TEST(device_times_use_counter_deltas_even_if_host_fences_arrive_together) {
+    QueueClock clock;
+    // 1 ms at 19.2 MHz, then a 250 us buffer with 100 us of idle time in between.
+    const uint64_t base = uint64_t(1) << 58;   // converting this absolute count would overflow
+    const auto a = clock.observe({10, 20, 1010000}, base, base + 19200);
+    CHECK(a.sampled && a.start == 10000 && a.end == 1010000);
+    const auto b = clock.observe({100, 200, 1800000}, base + 21120, base + 25920);
+    CHECK(b.sampled && b.start == 1110000 && b.end == 1360000);
+    // Tighter host observation supersedes the old offset. Start cannot precede acceptance.
+    auto c = clock.observe({1400000, 1410000, 1550000}, base + 27840, base + 30720);
+    CHECK(c.sampled && c.start == 1410000 && c.end == 1550000);
+    // A restarted clock acquires a new host anchor.
+    auto d = clock.observe({1450000, 1500000, 1650000}, 100, 2020);
+    CHECK(d.sampled && d.start == 1550000 && d.end == 1650000);
+    auto e = clock.observe({1450000, 1500000, 1651000}, 0, 0);
+    CHECK(!e.sampled && e.start == d.end && e.end == 1651000);
+    auto f = clock.observe({1550000, 1600000, 1652000}, 300, 1);
+    CHECK(!f.sampled && f.start == e.end && f.end == 1652000);
+    auto g = clock.observe({1652000, 1652100, 1652200}, 70, UINT64_MAX);
+    CHECK(!g.sampled && g.start == 1652100 && g.end == 1652200);
+}
+
+TEST(device_counter_pair_brackets_an_entire_buffer_and_publishes_only_after_success) {
+    Rig r(true, 500);
+    auto b = buffer(r, 256);
+    uint64_t previous = 0;
+    for (int i = 0; i < 4; i++) {
+        auto cb = r.queue->commandBuffer();
+        cb->setProfile(i != 2);
+        CHECK_EQ(cb->deviceTimes().start, 0u);
+        CHECK(cb->fill(*b, 0, 256, 0x77));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        const auto h = cb->hostTimes();
+        const auto t = cb->deviceTimes();
+        CHECK(t.start >= previous && t.start >= h.accepted && t.end >= t.start && t.end <= h.fence);
+        CHECK(t.sampled == (i != 2));
+        CHECK_EQ(static_cast<uint8_t*>(b->contents())[0], 0x77);
+        previous = t.end;
+    }
+    auto bad = r.queue->commandBuffer();
+    bad->setProfile(true);
+    bad->refuse("no work submitted");
+    bad->commit();
+    bad->waitUntilCompleted();
+    const auto t = bad->deviceTimes();
+    CHECK(!t.sampled && !t.start && !t.end);
+}
+
 TEST(submission_and_fence_times_publish_only_on_success) {
     Rig r(true, 2000);
     auto b = buffer(r, 256);

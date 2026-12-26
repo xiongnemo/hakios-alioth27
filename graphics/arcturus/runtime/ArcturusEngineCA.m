@@ -7677,15 +7677,21 @@ hm_touch_lat_on(void)
 	return nil;
 }
 
-/* The kernel interval brackets the submission call. This driver exposes no absolute per-fence execution
- * timestamps, so the GPU interval is host-observed, from acceptance to the successful fence wait. Work
- * may have begun before acceptance, and waking the waiter may lag the hardware. No synthetic duration. */
+/* Kernel times bracket submit. With metal_fps, the queue maps the command processor's
+ * interval to host uptime. Without a valid counter pair, use ordered host bounds. */
 - (double)hakiosCreatedAt         { return _createdAt; }
 - (double)hakiosCommittedAt       { return _committedAt; }
 - (CFTimeInterval)kernelStartTime { return (double)arcturus_engine_cb_host_times(_cb).submit / 1e9; }
 - (CFTimeInterval)kernelEndTime   { return (double)arcturus_engine_cb_host_times(_cb).accepted / 1e9; }
-- (CFTimeInterval)GPUStartTime    { return (double)arcturus_engine_cb_host_times(_cb).accepted / 1e9; }
-- (CFTimeInterval)GPUEndTime      { return (double)arcturus_engine_cb_host_times(_cb).fence / 1e9; }
+- (CFTimeInterval)GPUStartTime
+{
+	struct arcturus_engine_device_times t = arcturus_engine_cb_device_times(_cb);
+	if (t.sampled && hm_fps_on()) {
+		HM_ONCE("GPU time: command processor counter, 19.2 MHz\n");
+	}
+	return (double)t.start / 1e9;
+}
+- (CFTimeInterval)GPUEndTime      { return (double)arcturus_engine_cb_device_times(_cb).end / 1e9; }
 
 /* --- the encoders --- */
 

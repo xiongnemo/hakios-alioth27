@@ -371,15 +371,24 @@ bool CommandBuffer::fail(const std::string& why) {
     return false;
 }
 
+void CommandBuffer::setProfile(bool on) {
+    profile_ = on;
+    // Start only before recording any work. A late profiling request can still time passes.
+    if (on && !counterPair_ && stream_.words().empty()) {
+        stamp(2 * kMaxProfiled);
+        counterPair_ = profileStamps_ != nullptr;
+    }
+}
+
 void CommandBuffer::stamp(uint32_t slot) {
     if (profileStamps_ == nullptr) {
         std::string why;
-        profileStamps_ = queue_.takeBuffer(16 * kMaxProfiled, &why);
+        profileStamps_ = queue_.takeBuffer(16 * (kMaxProfiled + 1), &why);
         if (profileStamps_ == nullptr) {
             profile_ = tuning_ = false;
             return;
         }
-        memset(profileStamps_->contents(), 0, 16 * kMaxProfiled);
+        memset(profileStamps_->contents(), 0, 16 * (kMaxProfiled + 1));
         keep(profileStamps_);
     }
     const uint64_t at = profileStamps_->gpuAddress() + 8ull * slot;
@@ -864,6 +873,35 @@ static uint64_t hostUptimeNs(Gpu& gpu) {
 #endif
 }
 
+CommandBuffer::DeviceTimes QueueClock::observe(CommandBuffer::HostTimes host, uint64_t start, uint64_t end) {
+    // The GPU and the host do not share an epoch. Start with the first observed fence as
+    // an upper bound, then tighten it when the waiter wakes with less delay. Only convert
+    // deltas, and re-anchor if the counter resets or the host clock stopped during sleep.
+    // One tick is 625/12 ns. Discard missing, reversed or implausibly long intervals.
+    const uint64_t floor = std::max(previous_, host.accepted);
+    CommandBuffer::DeviceTimes t{floor, host.fence, false};
+    if (start && end > start && end - start <= UINT64_MAX / 625) {
+        const uint64_t duration = (end - start) * 625 / 12;
+        if (duration <= host.fence - host.submit) {
+            uint64_t projected = host.fence;
+            if (tick_ && start >= tick_ && end - tick_ <= UINT64_MAX / 625) {
+                const uint64_t delta = (end - tick_) * 625 / 12;
+                if (delta <= host.fence - uptime_ && uptime_ + delta >= host.submit)
+                    projected = uptime_ + delta;
+            }
+            tick_ = end;
+            uptime_ = projected;
+            t.end = std::max(floor, projected);
+            t.start = std::max(floor, t.end - std::min(t.end, duration));
+            t.sampled = true;
+        }
+    }
+    // No counter pair (profiling off or no stamp storage): retain host bounds in queue order.
+    // Leave the kernel timestamps and the actual fence observation untouched.
+    previous_ = t.end;
+    return t;
+}
+
 void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     cb->committedAt_ = gpu_.transport().nowNs();
     if (!cb->error_.empty()) {
@@ -874,6 +912,10 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();
+    if (cb->counterPair_) {
+        cb->stamp(2 * CommandBuffer::kMaxProfiled + 1);
+        cb->stream_.waitMemWrites();
+    }
     const std::vector<uint32_t>& w = cb->stream_.words();
     // the stream as runs the GPU's IB_SIZE can count, cut between packets: one IB1 a run, run in order (a stream of
     // more than 2^20 words -- some thousands of draws in one command buffer -- was handed over as one, and the command
@@ -962,6 +1004,14 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
             g.lock();
             quarantined_.push_back(cb);
             g.unlock();
+        }
+        if (e == 0) {
+            // Do not touch the stamp buffer of a reset, failed or still-running submission.
+            const uint64_t* pair = cb->counterPair_ ?
+                static_cast<const uint64_t*>(cb->profileStamps_->contents()) + 2 * CommandBuffer::kMaxProfiled : nullptr;
+            cb->deviceTimes_ = clock_.observe(cb->hostTimes_, pair ? pair[0] : 0, pair ? pair[1] : 0);
+        } else {
+            clock_ = QueueClock{};
         }
         cb->finish(e == 0 ? CommandBuffer::kCompleted : CommandBuffer::kError, !poisoned);
         g.lock();

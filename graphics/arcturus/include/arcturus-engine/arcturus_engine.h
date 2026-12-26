@@ -703,6 +703,10 @@ const char *arcturus_engine_cb_error(arcturus_engine_cb *cb);
  * All zero until successful completion. These do not expose GPU counter values. */
 struct arcturus_engine_host_times { uint64_t submit, accepted, fence; };
 struct arcturus_engine_host_times arcturus_engine_cb_host_times(arcturus_engine_cb *cb);
+/* Execution interval on the host uptime axis, in ns. With profiling active the endpoints
+ * come from the GPU counter. Otherwise these are ordered host bounds. Zero until completion. */
+struct arcturus_engine_device_times { uint64_t start, end; int sampled; };
+struct arcturus_engine_device_times arcturus_engine_cb_device_times(arcturus_engine_cb *cb);
 /* profiler interval in nanoseconds (commit preparation to fence), once completed */
 int64_t arcturus_engine_cb_gpu_nanoseconds(arcturus_engine_cb *cb);
 
