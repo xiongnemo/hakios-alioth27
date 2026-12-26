@@ -713,8 +713,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "fwidth")) {
       r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
                    nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
-   } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {
+   } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width") ||
+              !strcmp(op, "get_simdgroup_size")) {
+      /* The implicit modulo of shuffle-and-fill is a ushort in AIR. */
       r = nir_load_subgroup_size(&c->b);
+      unsigned bits = air_nir_bit_size(c, in->base.type);
+      if (bits != r->bit_size)
+         r = nir_u2uN(&c->b, r, bits);
    } else if (!strcmp(op, "all")) {
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {
@@ -1316,6 +1321,44 @@ group_arithmetic(struct air_ctx *c, const char *op, nir_def *x, bool fp, bool si
    return nir_reduce(&c->b, x, .reduction_op = reduce, .cluster_size = quad ? 4 : 0);
 }
 
+/* The explicit modulo is a power-of-two window within the wave. Keep
+ * the window base, wrap the low bits, then read data or filling_data
+ * from that same source lane. A rotation always reads data. */
+static bool
+shuffle_window(struct air_ctx *c, const struct air_inst *in, const char *op,
+               nir_def *data, bool fill, bool down)
+{
+   unsigned d = fill ? 3 : 2;
+   if (c->nir->info.stage != MESA_SHADER_COMPUTE ||
+       (in->num_operands != d + 1 && in->num_operands != d + 2))
+      return air_error(c, "intrinsic: air.%s requires a compute shuffle signature", op);
+
+   nir_builder *b = &c->b;
+   nir_def *delta = air_get_ssa(c, in->operands[d]);
+   nir_def *width = in->num_operands == d + 2 ? air_get_ssa(c, in->operands[d + 1])
+                                               : nir_load_subgroup_size(b);
+   nir_def *padding = fill ? air_get_ssa(c, in->operands[2]) : data;
+   if (!delta || !width || !padding)
+      return false;
+   if (delta->num_components != 1 || width->num_components != 1 ||
+       padding->bit_size != data->bit_size || padding->num_components != data->num_components)
+      return air_error(c, "intrinsic: air.%s has incompatible shuffle operands", op);
+   delta = nir_u2u32(b, delta);
+   width = nir_u2u32(b, width);
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *mask = nir_iadd_imm(b, width, -1);
+   nir_def *pos = nir_iand(b, lane, mask);
+   nir_def *shifted = down ? nir_iadd(b, pos, delta) : nir_isub(b, pos, delta);
+   nir_def *src = nir_ior(b, nir_iand(b, lane, nir_inot(b, mask)), nir_iand(b, shifted, mask));
+   nir_def *r = nir_shuffle(b, data, src);
+   if (fill) {
+      nir_def *limit = down ? nir_isub(b, mask, pos) : pos;
+      r = nir_bcsel(b, nir_uge(b, limit, delta), r, nir_shuffle(b, padding, src));
+   }
+   air_set(c, &in->base, air_val_ssa(c, r));
+   return true;
+}
+
 /* air.simd_* and air.quad_*: Metal's cross-lane operations.
  *
  * THE SIMD-GROUP HERE IS THE IMPLEMENTATION'S, NOT A 32-LANE ONE, and that is
@@ -1405,6 +1448,48 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       bool fp = air_type_is_float(air_type_scalar(in->base.type));
       bool sign = n->num < 3 || is_signed_part(n->part[1]);
       nir_def *r = group_arithmetic(c, op, a0, fp, sign);
+      if (r) {
+         air_set(c, &in->base, air_val_ssa(c, r));
+         return true;
+      }
+   }
+
+   /* The compute variant runs a single 64-lane wave. Match the existing
+    * simd_ballot representation, also when a branch masks some lanes. */
+   if (c->nir->info.stage == MESA_SHADER_COMPUTE) {
+      nir_builder *b = &c->b;
+      nir_def *r = NULL;
+      if (!strcmp(op, "simd_active_threads_mask") && in->num_operands == 1) {
+         if (air_nir_bit_size(c, in->base.type) != 64)
+            return air_error(c, "intrinsic: air.%s requires a 64-bit mask", op);
+         r = nir_ballot(b, 1, 64, nir_imm_true(b));
+      } else if ((!strcmp(op, "simd_vote_all") || !strcmp(op, "simd_vote_any")) &&
+                 in->num_operands == 2 && a0->bit_size == 64) {
+         r = !strcmp(op, "simd_vote_all") ? nir_ieq_imm(b, a0, -1) : nir_ine_imm(b, a0, 0);
+      } else if ((!strcmp(op, "quad_active_threads_mask") && in->num_operands == 1) ||
+                 (!strcmp(op, "quad_ballot") && in->num_operands == 2) ||
+                 (!strcmp(op, "quad_is_first") && in->num_operands == 1) ||
+                 (!strcmp(op, "quad_broadcast_first") && in->num_operands == 2)) {
+         /* Extract this quad's nibble from the whole wave. In divergent
+          * control flow, bit zero need not be the first participating lane. */
+         nir_def *pred = !strcmp(op, "quad_ballot") ? a0 : nir_imm_true(b);
+         if (pred->bit_size != 1)
+            pred = nir_ine_imm(b, pred, 0);
+         nir_def *lane = nir_load_subgroup_invocation(b);
+         nir_def *base = nir_iand_imm(b, lane, ~3u);
+         nir_def *mask = nir_ballot(b, 1, 64, pred);
+         nir_def *quad = nir_iand_imm(b, nir_u2u32(b, nir_ushr(b, mask, base)), 15);
+         if (!strcmp(op, "quad_is_first") || !strcmp(op, "quad_broadcast_first")) {
+            nir_def *first = nir_ior(b, base, nir_find_lsb(b, quad));
+            r = !strcmp(op, "quad_is_first") ? nir_ieq(b, lane, first)
+                                             : nir_shuffle(b, a0, first);
+         } else {
+            unsigned bits = air_nir_bit_size(c, in->base.type);
+            if (bits != 16 && bits != 32)
+               return air_error(c, "intrinsic: air.%s requires a 16- or 32-bit mask", op);
+            r = nir_u2uN(b, quad, bits);
+         }
+      }
       if (r) {
          air_set(c, &in->base, air_val_ssa(c, r));
          return true;
@@ -1541,8 +1626,7 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        * UNDEFINED when the computed lane is outside the group -- SPIR-V's
        * OpGroupNonUniformShuffle{Up,Down,Xor} say so and Metal says so -- so
        * the pair agrees on the defined cases and neither promises anything
-       * about the rest. That is why these three are translated and
-       * air.simd_shuffle_and_fill_* below is not.
+       * about the rest. The fill and rotate forms below wrap explicitly.
        *
        * THE WIDTH IS WORSE HERE THAN FOR A VOTE, and the note says so. A
        * reduction written as a shuffle ladder -- deltas 16, 8, 4, 2, 1 -- puts
@@ -1571,75 +1655,11 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return true;
    }
 
-   if (!strcmp(op, "simd_shuffle_and_fill_down") ||
-       !strcmp(op, "simd_shuffle_and_fill_up")) {
-      /* REFUSED BY NAME, and the refusal says where the answer is rather than
-       * that there is none -- which is the difference between a wall and a
-       * shrug, and this one has an address.
-       *
-       * The signature is Apple's: metal_simdgroup on this device declares
-       * `simd_shuffle_and_fill_down(T data, T filling_data, ushort delta,
-       * ushort modulo)` and a two-argument overload that passes
-       * `__metal_get_simdgroup_size()` as the modulo. So `modulo` is a WINDOW
-       * width, and the operation shuffles within a window of that many lanes
-       * and takes `filling_data` where the source lane would leave it. What the
-       * header does not state is which lane of `filling_data` it takes, and the
-       * two readings -- the lane `delta` from the window's start, or the same
-       * lane the shuffle would have had, counted on past the window -- give
-       * different answers for every call.
-       *
-       * And the modulo is not a formality that could be ignored: Apple's own
-       * calls pass a LITERAL. CMISharpnessScore::sharpnessScoreCalculatorFloat
-       * passes 32 twice and 4 once; FRC's modules pass 4, 8 and a runtime
-       * value. A literal 32 is Apple's group width written into the shader, and
-       * on a 64- or 128-lane group a plain shuffle crosses that window instead
-       * of filling at it, which is a wrong value and not an undefined one. A
-       * literal 4 is not the group width at all and would be wrong on an Apple
-       * GPU too if it were read as one.
-       *
-       * WHERE THE ANSWER IS: AGXCompilerCore in this device's own cache lowers
-       * it, and the symbols are not hidden --
-       * `AGCLLVMGen::TargetLowerer::buildShuffleAndFill` (`0x1bbefa8a4`),
-       * `...::buildShuffleAndFillCore` (`0x1bbefaa1c`) and
-       * `...::buildShuffleAndFillIfModuloIsAlpha` (`0x1bbefaf74`). The first
-       * reads one byte at offset 0x10 of the `modulo` operand -- where
-       * `llvm::Value` keeps its SubclassID -- and takes `...Core` for one value
-       * of it and `...IfModuloIsAlpha` for the rest, so a constant modulo has a
-       * path of its own, which is the path every call in this image takes. That
-       * binary also carries the string `AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL`,
-       * which is why the rotate refusal below is this same wall and not another
-       * one. Reading `...Core` out is what would settle the fill's source lane;
-       * it has not been read, and inventing the formula instead is the thing
-       * this frontend does not do (components/metal/docs/air.md 10.3).
-       */
-      /* INSIDE air_error's 255 BYTES, counted rather than hoped: the name is 30
-       * of them and the tail is 198, so the whole sentence arrives. The detail
-       * that does not fit is the comment above and components/metal/docs/air.md 10.3.
-       */
-      return air_error(c, "intrinsic: air.%s -- the `modulo` lane window (Apple passes "
-                          "32, 4 and 8). Which lane of `filling_data` fills is settled "
-                          "by AGXCompilerCore buildShuffleAndFillCore 0x1bbefaa1c, "
-                          "unread: components/metal/docs/air.md 10.3", n->part[0]);
-   }
+   if (!strcmp(op, "simd_shuffle_and_fill_down") || !strcmp(op, "simd_shuffle_and_fill_up"))
+      return shuffle_window(c, in, op, a0, true, !strcmp(op, "simd_shuffle_and_fill_down"));
 
-   if (!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up")) {
-      /* A rotation inside the SIMD group: `(lane + delta) mod modulo`, which
-       * names a different lane at 32 than at 64 in EVERY lane rather than only
-       * near the edge. NIR has nir_rotate and ir3 lowers it
-       * (lower_rotate_clustered_to_shuffle), so the operation exists on both
-       * sides; what does not exist here is the window to rotate within.
-       *
-       * It is the fill's wall and not a second one, which Apple's own compiler
-       * says rather than this file inferring it: AGXCompilerCore carries
-       * `AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL`, so the rotate is built out of
-       * the operation above. No module of either the corpus or the image calls
-       * one, so this is a refusal with no customer rather than a gap in reach.
-       */
-      return air_error(c, "intrinsic: air.%s -- a rotation in the SIMD group, which "
-                          "AGXCompilerCore builds out of shuffle-and-fill "
-                          "(AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL), so it is that "
-                          "operation's wall: components/metal/docs/air.md 10.3", n->part[0]);
-   }
+   if (!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up"))
+      return shuffle_window(c, in, op, a0, false, !strcmp(op, "simd_shuffle_rotate_down"));
 
    if (!strcmp(op, "quad_shuffle") || !strcmp(op, "quad_broadcast")) {
       /* Apple's two names for one operation, and the header says so:
