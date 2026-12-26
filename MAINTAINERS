@@ -175,8 +175,10 @@ F:	drivers/iokit/BoardGPU.cpp
 F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
+F:	drivers/iokit/MiniIOMobileFramebuffer.h
 F:	components/metal/
 T:	workbench/adreno_driver_test.c
+T:	workbench/alioth_flip_test.c
 T:	workbench/board_test.c
 T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
 D:	Documentation/metal-glass.md
