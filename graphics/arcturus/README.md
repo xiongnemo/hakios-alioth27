@@ -92,6 +92,20 @@ With a host Mesa build (`tools/mk-mesa-host.sh`):
 make test MESA=1 -j4
 ```
 
+### Compile timings
+
+Use `metal_phases=1` in the boot arguments for a local diagnostic run. Each `compile phases:` line
+reports one graphics stage or compute kernel, including cached and refused requests. The iOS plug-in also
+reports `pipeline: render` and `pipeline: compute` from entry through the compiler call. On the host, run
+`ARCTURUS_ENGINE_PHASES=1 out/host-mesa-a650/tests compiler_links_the_two_programs` after the Mesa build.
+Timing is off by default.
+
+All durations are monotonic wall-clock milliseconds. Compare `air_ms` (AIR to NIR), `copy_ms` (looking up,
+waiting for and cloning reusable NIR), `fold_ms`, `lower_ms`, `finalize_ms` (ir3_finalize_nir), `post_ms`
+(framebuffer lowering and ir3_nir_post_finalize), `ir3_ms` (ir3_compile_shader_nir) and `asm_ms` (assembly).
+`other_ms` includes cache I/O, waiting for an identical request, metadata and result packing. A retry without
+a preamble increases `attempts` and contributes to the same totals. Cache hits have zero attempts.
+
 ### Target Device Build (iOS / arm64e for hakios)
 From the parent kernel workspace (`hakios-gpu`):
 ```sh

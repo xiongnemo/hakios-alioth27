@@ -3124,6 +3124,28 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 	return true;
 }
 
+/* The stage timings follow the plug-in into the console even in apps whose stderr is /dev/null. */
+static void
+hm_phase_log(const char *line)
+{
+	hm_print("%s\n", line);
+}
+
+static bool
+hm_phases_on(void)
+{
+	static dispatch_once_t once;
+	static bool on;
+
+	dispatch_once(&once, ^{
+		char value[8];
+
+		on = hm_boot_arg_value("metal_phases=", value, sizeof(value)) && strcmp(value, "1") == 0;
+		if (on) arcturus_engine_set_phase_log(hm_phase_log);
+	});
+	return on;
+}
+
 static bool
 hm_boot_arg_set(const char *what)
 {
@@ -3337,6 +3359,7 @@ hm_shared_cache_parent(const char *dir)
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
 	}
+	(void)hm_phases_on();
 	hm_library_stand_ins();
 	ca_prof_start();
 	/* (hakios) the window server's compiled stages kept on disk (arcturus-engine: compileStage's cache), so that a
@@ -4081,6 +4104,7 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 - (id)hakiosPipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
 	HM_MAIN_TIMED("newComputePipelineState");
+	const double compileBegan = hm_phases_on() ? hm_now() : 0.0;
 	SEL bitcode = sel_getUid("bitcodeData");
 	NSData *air;
 	arcturus_engine_kernel *kernel;
@@ -4139,6 +4163,10 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 		}
 		kernel = arcturus_engine_kernel_compile_bitcode_stage_in([air bytes], [air length], constants, count,
 								      haveStageIn ? &stageIn : NULL);
+		if (hm_phases_on()) {
+			hm_print("pipeline: compute name=%.96s total_ms=%.3f\n",
+				 kernel != NULL ? arcturus_engine_kernel_name(kernel) : "refused", (hm_now() - compileBegan) * 1e3);
+		}
 		if (kernel != NULL) {
 			hm_dump_function("cs", function, "metal_dump=fn", constants, count);
 		}
@@ -4521,6 +4549,10 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		program = arcturus_engine_program_new_bitcode_samples([vsAir bytes], [vsAir length], vsConstants, vsCount,
 								   fsAir != nil ? [fsAir bytes] : NULL, fsAir != nil ? [fsAir length] : 0, fsConstants,
 								   fsCount, linked, linkedCount, format, (unsigned)hm_target_samples([descriptor rasterSampleCount]));
+		if (hm_phases_on()) {
+			hm_print("pipeline: render name=%.96s total_ms=%.3f\n",
+				 program != NULL ? arcturus_engine_program_name(program) : "refused", (hm_now() - linkBegan) * 1e3);
+		}
 		if (program != NULL) {
 			hm_dump_function("vs", vs, "metal_dump=fn", vsConstants, vsCount);
 			if (fs != nil) hm_dump_function("fs", fs, "metal_dump=fn", fsConstants, fsCount);

@@ -1525,7 +1525,7 @@ TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
 
 TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
     if (!hasCompiler()) return;
-    auto vertex = bitcodeOf("tri_flat_vs"), compute = bitcodeOf("fill_id");
+    auto vertex = bitcodeOf("tri_flat_vs"), compute = bitcodeOf("tex_fill");
     CHECK(!vertex.empty() && !compute.empty());
     if (vertex.empty() || compute.empty()) return;
     char base[] = "/tmp/arcturus-chip-cache-XXXXXX";
@@ -1563,6 +1563,53 @@ TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
     CHECK_EQ(kernels, 1u);
     unsetenv("ARCTURUS_ENGINE_CACHE");
     rmdir(base);
+}
+
+TEST(compiler_phase_log_distinguishes_work_hits_and_refusals) {
+    if (!hasCompiler()) return;
+    const auto vs = bitcodeOf("tri_flat_vs"), cs = bitcodeOf("fill_id");
+    CHECK(!vs.empty() && !cs.empty());
+    if (vs.empty() || cs.empty()) return;
+    char base[] = "/tmp/arcturus-engine-phase-test-XXXXXX";
+    if (!mkdtemp(base)) {
+        CHECK(false);
+        return;
+    }
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    static std::vector<std::string> lines;
+    lines.clear();
+    arcturus_engine_set_phase_log([](const char* line) { lines.emplace_back(line); });
+    std::string why;
+    auto first = compileStage(vs.data(), vs.size(), &why);
+    auto cached = compileStage(vs.data(), vs.size(), &why);
+    auto compute = compileAir(cs.data(), cs.size(), &why);
+    auto warm = compileAir(cs.data(), cs.size(), &why);
+    CHECK(compileStage(cs.data(), cs.size(), &why) == nullptr);
+    arcturus_engine_set_phase_log(nullptr);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    auto plain = compileStage(vs.data(), vs.size(), &why);
+    CHECK(first && cached && plain && first->words == cached->words && first->words == plain->words);
+    CHECK(compute && warm && compute->words == warm->words);
+    CHECK_EQ(lines.size(), 5u);
+    if (lines.size() == 5) {
+        CHECK(lines[0].find("status=compiled attempts=1") != std::string::npos);
+        CHECK(lines[1].find("status=hit attempts=0") != std::string::npos);
+        CHECK(lines[3].find("status=hit attempts=0") != std::string::npos);
+        CHECK(lines[4].find("status=refused") != std::string::npos);
+        for (auto& line : lines) {
+            for (auto key : {"compile phases:", "total_ms=", "air_ms=", "finalize_ms=", "post_ms=", "ir3_ms=", "asm_ms="}) {
+                CHECK(line.find(key) != std::string::npos);
+            }
+        }
+    }
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') unlink((std::string(base) + "/" + e->d_name).c_str());
+        }
+        closedir(dir);
+    }
+    CHECK(rmdir(base) == 0);
 }
 
 TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {

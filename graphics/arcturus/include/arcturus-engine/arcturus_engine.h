@@ -96,6 +96,9 @@ const char *arcturus_engine_chip_name(uint32_t chip);
 uint64_t arcturus_engine_gpu_id(arcturus_engine_device *device);
 /* whether kernels can be compiled in this build (MESA=1); without it arcturus_engine_kernel_compile* refuse by name */
 int arcturus_engine_has_compiler(void);
+/* Per-process compile timing. A sink receives one borrowed line per request, on the compiling thread (possibly
+ * concurrent). It must stay callable for in-flight requests. NULL restores the host's ARCTURUS_ENGINE_PHASES setting. */
+void arcturus_engine_set_phase_log(void (*sink)(const char *line));
 
 arcturus_engine_buffer *arcturus_engine_buffer_new(arcturus_engine_device *device, uint64_t length);
 arcturus_engine_buffer *arcturus_engine_buffer_new_unzeroed(arcturus_engine_device *device, uint64_t length);

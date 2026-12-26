@@ -1,6 +1,7 @@
 #include "arcturus-engine/compiler.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -36,6 +37,8 @@ thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
 }
 
 void (*stageLookedUp)() = nullptr;
+static std::atomic<PhaseLog> phaseLog{nullptr};
+void setPhaseLog(PhaseLog sink) { phaseLog.store(sink); }
 
 LinkedScope::LinkedScope(std::vector<LinkedFunction> functions) : saved_(std::move(tLinked)) { tLinked = std::move(functions); }
 LinkedScope::~LinkedScope() { tLinked = std::move(saved_); }
@@ -341,6 +344,53 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
 }
 
 // --- the road from bitcode to an assembled variant, shared by compileAir and compileStage --------------------------------
+// One record per request. Time outside Mesa (including cache lookup, waiting for another compile and saving
+// the result) stays separate. Retry passes without a preamble accrue to the same record. No clock reads when off.
+struct Phases {
+    enum Part { Other, Air, Copy, Fold, Lower, Finalize, Post, Ir3, Assemble, Count };
+    using Clock = std::chrono::steady_clock;
+    PhaseLog sink;
+    Clock::time_point start, last;
+    Part part = Other;
+    double ms[Count]{};
+    unsigned attempts = 0;
+
+    Phases() : sink(phaseLog.load()) {
+        if (!sink) {
+            static const bool enabled = [] {
+                const char* value = getenv("ARCTURUS_ENGINE_PHASES");
+                return value && strcmp(value, "1") == 0;
+            }();
+            if (enabled) sink = [](const char* line) { std::fprintf(stderr, "%s\n", line); };
+        }
+        if (sink) start = last = Clock::now();
+    }
+
+    void begin(Part next) {
+        if (!sink) return;
+        auto now = Clock::now();
+        ms[part] += std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+        part = next;
+    }
+
+    template<typename T>
+    std::unique_ptr<T> result(std::unique_ptr<T> value, bool hit) {
+        if (sink) {
+            begin(Other);
+            char line[512];
+            std::snprintf(line, sizeof(line),
+                          "compile phases: chip=%#x name=%.96s status=%s attempts=%u total_ms=%.3f air_ms=%.3f copy_ms=%.3f fold_ms=%.3f "
+                          "lower_ms=%.3f finalize_ms=%.3f post_ms=%.3f ir3_ms=%.3f asm_ms=%.3f other_ms=%.3f",
+                          a6xx::kChipId, value ? value->name.c_str() : "-", !value ? "refused" : hit ? "hit" : "compiled", attempts,
+                          std::chrono::duration<double, std::milli>(last - start).count(), ms[Air], ms[Copy], ms[Fold],
+                          ms[Lower], ms[Finalize], ms[Post], ms[Ir3], ms[Assemble], ms[Other]);
+            sink(line);
+        }
+        return value;
+    }
+};
+
 // The front end's output and everything ir3 built on it, freed together when the compile is over (the Kernel and the
 // Stage copy what they keep: the words, the immediates, the tables).
 struct Translation {
@@ -352,7 +402,9 @@ struct Translation {
     uint32_t* bin = nullptr;              // the assembled binary (ralloc'd under the variant)
     uint8_t fbTargets[kMaxTextureSlots] = {};   // lowerFbRead's slots: n + 1 where colour attachment n is read
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
-    Translation() = default;
+    Phases* timing;
+    explicit Translation(Phases* phases = nullptr) : timing(phases) {}
+    void begin(Phases::Part part) { if (timing) timing->begin(part); }
     Translation(const Translation&) = delete;
     Translation& operator=(const Translation&) = delete;
     ~Translation() {
@@ -557,18 +609,8 @@ bool scratchToLocal(nir_shader* nir) {
     return true;
 }
 
-// ARCTURUS_ENGINE_PHASES=1: each phase of a stage's compile timed, on standard error (where a specialisation's time goes)
-void phase(const char* what) {
-    static const bool on = getenv("ARCTURUS_ENGINE_PHASES") != nullptr;
-    if (!on) return;
-    static thread_local std::chrono::steady_clock::time_point last;
-    const auto now = std::chrono::steady_clock::now();
-    if (what != nullptr) std::fprintf(stderr, "phase: %-28s %8.1f ms\n", what, std::chrono::duration<double, std::milli>(now - last).count());
-    last = now;
-}
-
 bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr) {
-    phase(nullptr);
+    if (t.timing) ++t.timing->attempts;
     t.mem = ralloc_context(nullptr);
     // A specialisation (KNOWN given) of a module and constants translated before starts from a copy of that NIR: an
     // uber shader's specialisations differ in the buffer alone, and the front end's 190 ms (this machine) of each was
@@ -586,9 +628,9 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             for (char ch : l.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
         }
         key ^= size;
-        if (translatedAgain(key, t)) {
-            phase("air_to_nir (a copy)");
-        }
+        t.begin(Phases::Copy);
+        translatedAgain(key, t);
+        t.begin(Phases::Other);
     }
     if (t.nir == nullptr) {
         // (a first specialisation of its module translates into a context of its own, to be kept: keepTranslation)
@@ -640,6 +682,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         options.linked = linked.empty() ? nullptr : linked.data();
         options.num_linked = unsigned(linked.size());
         const char* error = nullptr;
+        t.begin(Phases::Air);
         t.nir = air_to_nir(mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
         if (t.nir == nullptr) {
             if (mem != t.mem) {
@@ -648,7 +691,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             }
             return refuse(why, std::string("the front end refused it: ") + (error ? error : "no reason given"));
         }
-        phase("air_to_nir");
+        t.begin(Phases::Other);
         if (mem != t.mem && !doneTranslating(key, &t)) {
             // (not kept: T takes the context over, freed with it)
             ralloc_steal(t.mem, mem);
@@ -659,6 +702,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
     // (called directly, not under NIR_PASS: a debug build validates the whole shader after each, and an uber shader
     // takes rounds of this. nir_copy_prop's own answer does not count: on CoreAnimation's uber shader it says it made
     // progress every time, 21 000 rounds and on)
+    if (known) t.begin(Phases::Fold);
     for (bool progress = known != nullptr; progress;) {
         nir_copy_prop(t.nir);
         progress = nir_opt_constant_folding(t.nir);
@@ -680,7 +724,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         // second time without its preamble for that)
         dropUnreadScratch(t.nir);
     }
-    phase("the known buffer folded");
+    t.begin(Phases::Other);
     return true;
 }
 
@@ -1089,6 +1133,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
     // what the consumer owes before ir3: the front end emits NIR's own system values, as the SPIR-V one does
+    t.begin(Phases::Lower);
     nir_lower_system_values(nir);
     nir_lower_compute_system_values(nir, nullptr);   // a no-op outside compute, run for every stage as ir3_cmdline.c runs it
     // [[point_coord]] is a varying the hardware fills for a point sprite (VPC_VARYING_PS_REPL_MODE), not a system value
@@ -1108,8 +1153,9 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     nir_shader_instructions_pass(nir, lowerUclz, nir_metadata_control_flow, nullptr);
     ir3_nir_lower_io_to_temporaries(nir);
     scratchToLocal(nir);
+    t.begin(Phases::Finalize);
     ir3_finalize_nir(compiler, &nirOptions, nir);
-    phase("ir3_finalize_nir");
+    t.begin(Phases::Post);
     if (!lowerFbRead(nir, t.fbTargets, t.fbSamples, why)) return false;
 
     t.shader = static_cast<ir3_shader*>(rzalloc_size(nullptr, sizeof(ir3_shader)));
@@ -1117,7 +1163,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     t.shader->type = nir->info.stage;
     t.shader->nir = nir;
     ir3_nir_post_finalize(t.shader);
-    phase("ir3_nir_post_finalize");
+    t.begin(Phases::Lower);
     // (and what the widening left -- f2f16 of an f2f32 -- folded as ir3's own passes leave nothing to fold: its variant
     // lowering asserts that the loop has no more to do)
     if (nir_shader_intrinsics_pass(nir, widenHalfVarying, nir_metadata_control_flow, nullptr)) {
@@ -1162,13 +1208,16 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     t.shader->variants = v;
     t.shader->variant_count = 1;
     if (nir->info.stage == MESA_SHADER_FRAGMENT && needsQuadHelpers(nir)) nir->info.fs.needs_quad_helper_invocations = true;
+    t.begin(Phases::Ir3);
     if (ir3_compile_shader_nir(compiler, t.shader, v) != 0) return refuse(why, std::string("ir3 refused ") + t.name());
-    phase("ir3_compile_shader_nir");
+    t.begin(Phases::Other);
     {
         std::string name = t.name();
         if (!fixPrefetchSamplers(nir, v, &name, why)) return false;
     }
+    t.begin(Phases::Assemble);
     t.bin = static_cast<uint32_t*>(ir3_shader_assemble(v));
+    t.begin(Phases::Other);
     if (t.bin == nullptr) return refuse(why, std::string("ir3 compiled ") + t.name() + " and could not assemble it");
     return true;
 }
@@ -1502,12 +1551,12 @@ const char* className(uint8_t element) { return element == kElemFloat ? "floats"
 
 bool hasCompiler() { return theCompiler() != nullptr; }
 
-std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
+std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
     if (theCompiler() == nullptr) {
         refuse(why, kNoCompiler);
         return nullptr;
     }
-    Translation t;
+    Translation t(&timer);
     if (!translate(bitcode, size, t, why, constants)) return nullptr;
     if (t.nir->info.stage != MESA_SHADER_COMPUTE) {
         refuse(why, std::string(t.info.entry_point ? t.info.entry_point : "the function") +
@@ -1533,7 +1582,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
 }
 
 namespace {
-std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
+std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                                 const KnownBuffer* known, uint32_t fbSamples);
 }  // namespace
 
@@ -2031,7 +2080,8 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
             if (stageLookedUp != nullptr) stageLookedUp();
         }
     } lookedUp;
-    if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples)) return s;
+    Phases timer;
+    if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples)) return timer.result(std::move(s), true);
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
     const std::string cached = stageCacheWritable(name);
     // Deduplicate concurrent compiles of the identical specialization key across pipelines while still respecting
@@ -2043,7 +2093,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         while (c.inFlight.count(name) != 0) {
             c.cv.wait(lk);
             lk.unlock();
-            if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples)) return s;
+            if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples)) return timer.result(std::move(s), true);
             lk.lock();
         }
         c.inFlight.insert(name);
@@ -2063,7 +2113,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         }
     } guard{name, enteredInFlight};
 
-    std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known, fbSamples);
+    std::unique_ptr<CompiledStage> with = compileStageOnce(timer, bitcode, size, why, constants, iboBase, known, fbSamples);
     const bool tryWithoutPreamble = with != nullptr && with->stage.k.pvtmemSize != 0 && theCompiler()->has_preamble;
     std::unique_ptr<CompiledStage> chosen;
     if (!tryWithoutPreamble) {
@@ -2071,7 +2121,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     } else {
         theCompiler()->has_preamble = false;
         std::string whyNot;
-        std::unique_ptr<CompiledStage> without = compileStageOnce(bitcode, size, &whyNot, constants, iboBase, known, fbSamples);
+        std::unique_ptr<CompiledStage> without = compileStageOnce(timer, bitcode, size, &whyNot, constants, iboBase, known, fbSamples);
         theCompiler()->has_preamble = true;
         chosen = without != nullptr && preferWithoutPreamble(with->stage.k, without->stage.k) ? std::move(without) : std::move(with);
     }
@@ -2079,7 +2129,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         stageCacheSave(cached, *chosen);
         storeStageMem(cached, std::make_shared<const CompiledStage>(*cloneStage(*chosen)));
     }
-    return chosen;
+    return timer.result(std::move(chosen), false);
 }
 
 namespace {
@@ -2295,8 +2345,9 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
         refuse(why, kNoCompiler);
         return nullptr;
     }
+    Phases timer;
     const std::string name = kernelCacheName(bitcode, size, constants, tStageIn);
-    if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name)) return k;
+    if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name)) return timer.result(std::move(k), true);
     bool enteredInFlight = false;
     {
         KernelMemCache& c = kernelMemCache();
@@ -2304,7 +2355,7 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
         while (c.inFlight.count(name) != 0) {
             c.cv.wait(lk);
             lk.unlock();
-            if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name)) return k;
+            if (std::unique_ptr<CompiledKernel> k = lookupKernelCached(name)) return timer.result(std::move(k), true);
             lk.lock();
         }
         c.inFlight.insert(name);
@@ -2324,7 +2375,7 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
         }
     } guard{name, enteredInFlight};
 
-    std::unique_ptr<CompiledKernel> out = compileAirOnce(bitcode, size, why, constants);
+    std::unique_ptr<CompiledKernel> out = compileAirOnce(timer, bitcode, size, why, constants);
     if (out != nullptr) {
         const std::string cached = stageCacheWritable(name);
         if (!cached.empty()) kernelCacheSave(cached, *out);
@@ -2333,15 +2384,15 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
         if (c.mem.size() >= 1024 && c.mem.find(name) == c.mem.end()) c.mem.clear();
         c.mem[name] = std::make_shared<const CompiledKernel>(*cloneKernel(*out));
     }
-    return out;
+    return timer.result(std::move(out), false);
 }
 
 
 
 namespace {
-std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
+std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                                 const KnownBuffer* known, uint32_t fbSamples) {
-    Translation t;
+    Translation t(&timer);
     t.fbSamples = fbSamples;
     if (!translate(bitcode, size, t, why, constants, known)) return nullptr;
     // the stage is the module's named metadata (air.vertex / air.fragment / air.kernel: air_to_nir.c module_stage)
@@ -2378,13 +2429,10 @@ std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size
         t.nir->info.num_ssbos += iboBase;
         out->iboBase = iboBase;
     }
-    phase("walks before lowering");
     if (!compileVariant(t, PassOrder::kGraphics, why)) return nullptr;
-    phase("compileVariant (NIR, ir3)");
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
-    phase("fillKernel, fillStage");
     // the fetch slots lowerFbRead made: sampled 2D floats the draw fills with the targets (2D multisample ones, read a
     // sample at a time, for a multisample target), and a stage that reads its targets (the barrier before its draws keys
     // on fbRead, which ir3 no longer sees: it has no txf_ms_fb left)

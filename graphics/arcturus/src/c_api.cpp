@@ -373,6 +373,7 @@ void arcturus_engine_close(arcturus_engine_device* d) { delete d; }
 uint64_t arcturus_engine_gpu_id(arcturus_engine_device* d) { return d->gpu->chipId(); }
 
 int arcturus_engine_has_compiler(void) { return hasCompiler() ? 1 : 0; }
+void arcturus_engine_set_phase_log(void (*sink)(const char*)) { setPhaseLog(sink); }
 
 arcturus_engine_library* arcturus_engine_library_open(const void* data, size_t size) {
     auto* l = new arcturus_engine_library;
