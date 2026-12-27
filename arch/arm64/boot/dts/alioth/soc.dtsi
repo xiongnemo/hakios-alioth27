@@ -155,6 +155,8 @@
 		gic-redist = <0x17a60000>;      // ... its second
 		ufs = <0x01d84000>;             // optional: the UFS host controller (the ufshc node's reg "ufs_mem"), for the
 		                                // loader's and the kernel's own requests to the storage (ufs_native=)
+		watchdog = <0x17c10000>;        // optional: qcom,wdt@17c10000, for the loader's "oem watchdog" (this phone's hypervisor
+		                                // has none of its own)
 		psci = "smc";                   // the psci node's method: "smc" or "hvc"
 		cores = <8>;                    // the cpu@ nodes
 		core-shift = <8>;               // where the core's number is in its reg: 8 for 0x000, 0x100 ..., 0 for 0, 1 ...

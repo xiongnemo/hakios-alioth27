@@ -373,6 +373,11 @@ fb_command(char *cmd)
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
 			}
+		} else if (starts_with(cmd, "oem watchdog") && !busy) {
+			/* the SoC's own watchdog from here on: a phone that stands still for 30 s is reset (src/watchdog.c) */
+			const char *why = soc_wdt_on();
+
+			fb_reply(why == NULL ? "OKAY" : "FAIL", why == NULL ? "on: 30 s without this loader reset the phone" : why);
 		} else if (starts_with(cmd, "oem hang")) {
 			fb_reply("OKAY", "watchdog test: not petting any more");
 			for (;;) {

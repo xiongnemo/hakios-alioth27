@@ -389,7 +389,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			ba->commandLine[n++] = *c;
 		}
 	}
-	if (wdt_armed) {
+	if (wdt_armed == WDT_HYPERVISOR) {
 		for (const char *c = "hv_wdt_pet=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
 			ba->commandLine[n++] = *c;
 		}
@@ -822,6 +822,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				return 1;
 			}
 		} else {
+			soc_wdt_off();
 			jump_to_kernel(entry_va + slide, ba_pa);
 		}
 	}
