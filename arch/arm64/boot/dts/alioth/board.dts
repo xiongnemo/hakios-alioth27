@@ -22,7 +22,7 @@
 	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh",
 	           "battery-fg-gen4", "slpi", "haptic-aw8697",
-	           "adsp";
+	           "adsp", "speaker-cs35l41";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -78,6 +78,22 @@
 		reset = <130>;
 		interrupt = <129>;
 		f0-calibration = <0x05>;
+	};
+
+	// The speakers' two CS35L41 (cirrus,cs35l41@40 "RCV" at the top, @41 at the bottom) on the pins of serial engine 3, and the
+	// tertiary MI2S to them, all as the 16.5 port drives them on this phone. Off unless sound=N or speaker_probe=N asks. Their
+	// files are the phone's own, in the small image's fw/cs35l41/ (never published): README.md names them.
+	speaker {
+		sda = <119>;
+		scl = <120>;
+		addresses = <0x40 0x41>;
+		interrupts = <113 112>;
+		reset = <114>;
+		sound-pins = <133 135 137>;     // mi2s2_sck, mi2s2_ws, mi2s2_data1 (pinctrl-sm8250.c)
+		sound-function = <1>;
+		data-function = <3>;            // (mi2s2_data1 is that pin's third)
+		mi2s = <2>;                     // TERT_MI2S_RX: AFE port 0x1004
+		mi2s-line = <1>;                // SD1
 	};
 
 	// The separate sensor DSP (qcom,ssc@5c00000, pil_slpi_region), as on this board's 16.5 port.
