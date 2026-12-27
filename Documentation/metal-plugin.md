@@ -7,6 +7,39 @@ backboardd. iOS 27 has no OpenGL renderer left, and its software renderer leaves
 With `gpu=1 metal=1` and the pieces below, backboardd takes a Metal device of ours, and CoreAnimation draws
 the screen on the Adreno.
 
+## Alioth on iOS 27.2
+
+Build Arcturus for the K40 with `ARCTURUS_CHIP=650` and use a Metal system
+image and a matching plug-in. With `gpu=1 metal=1 metal_fps` check that
+the kernel and the plug-in both report Adreno 650 and chip 0x06050002.
+The device is obtained through `MTLCreateSystemDefaultDevice()`. Do not
+reuse device registration addresses from an older OS.
+
+Three defaults follow the chip reported by the kernel. They apply to
+clients that already receive a device. They do not expand the process list.
+
+| Default on 0x06050002 | Control for a comparison | What to verify |
+| --- | --- | --- |
+| Up to four samples per pixel | `metal_max_samples=2` | Resolve colours, sample positions, depth, stencil and reloading stored samples |
+| Native FP32 filtering for both capability queries | `metal_fp32_native=0` | R16 and R32 scaling, adjacent mip levels and the sampler LOD range |
+| Split eligible local arrays before shader compilation | `metal_split_locals=0` | Array digests, rendered pixels, GPU time and the cache generation |
+
+The filtering override requires both inherited methods with their expected
+Boolean signatures. Test an individual process with `metal_fp32_native=NAME`
+or `metal_split_locals=NAME`. An explicit name limits that feature to the
+selected process. Switching array lowering changes the shader cache
+generation. Compare cold starts separately from warm starts.
+
+On alioth at the 305 MHz boot setting, the Metal page of a local iOS 27
+adaptation of System Check build 74 reported 133 passes, five skips and
+no failures or crashes in each of two RAM boots. The first specified
+`metal_max_samples=4`. The second used all three defaults. The 100-draw
+local-array test at 4x measured 57.11 and 57.12 ms against its 60 ms limit.
+The skips were two older registration checks, the older supply-table
+check and two opt-in workloads. This run does not measure display refresh
+or establish support for every Metal feature. Check the Home icons, widgets
+and app transitions independently.
+
 ## State (redwood, iOS 27.2 24B119)
 
 Drawn by the GPU, as CoreAnimation means them to look:
@@ -151,12 +184,13 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
 
 ## Testing four samples per pixel
 
-Boot with `metal_max_samples=4 metal_fps` to enable 4x MSAA. The device then advertises 1, 2 and 4 samples.
+Alioth advertises 1, 2 and 4 samples by default. To test the same cap on other chips,
+boot with `metal_max_samples=4 metal_fps`.
 Its heap plans, texture allocation, fragment compiler and render pipeline all use the requested count.
 The device reads its limit once at creation. A local `/private/var/tmp/hakios-max-samples` containing
 `2` or `4` overrides the boot argument. Restart the application after changing that file.
 
-The default and `metal_max_samples=2` keep the cheaper two-sample path for Maps. The device advertises
+The two-sample mode (`metal_max_samples=2`, the default on other chips) keeps the cheaper path for Maps. The device advertises
 only 1 and 2 samples. A client that requests four anyway gets a two-sample target and pipeline. The texture
 reports its actual count. Invalid counts such as 3 or 8 are refused in either mode.
 
@@ -199,9 +233,11 @@ path at slope 0.625. Host tests cover the policy and backing allocation. Pixel c
   the same rows on every opening, with the icon cache moved aside or the agent restarted. With the device all ten
   rows of the first screen have their icons and the home screen's are whole.
 - **Tile shaders** stay refused while `supportsTileShaders` is NO, as it is.
-- **Other phones' GPUs.** The driver's tables are the A635's (chip 0x06030500, redwood's Adreno 642L). It
-  refuses another chip by name rather than hang it (`hakios_metal_chip_known`). Renoir's Adreno 642
-  (0x06060010) needs its registers checked against `a6xx.hpp` before it is let through.
+- **Other phones' GPUs.** Build the tables for one target, either A635
+  (`ARCTURUS_CHIP=635`, redwood's 0x06030500) or A650
+  (`ARCTURUS_CHIP=650`, alioth's 0x06050002). `arcturus_engine_chip_known`
+  rejects a different nonzero chip ID. Renoir's Adreno 642 (0x06060010)
+  still needs its registers checked against `a6xx.hpp`.
 
 ### Checking command buffers
 
