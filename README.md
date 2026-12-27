@@ -8,8 +8,7 @@ made to boot on Qualcomm phones and in QEMU. This repository is a copy of HakiOS
 
 - `alioth` (this branch, the default): HakiOS plus this phone.
 - `common`: HakiOS's `common` branch, unchanged, followed as it moves. Its README describes HakiOS as a whole.
-- `w26-arcverify` and `w26-periph`: where the work goes on now, the GPU and Metal in the first, the phone's other parts
-  in the second. What the table below says is on these two and not yet on `alioth`.
+- `w26-joint`: where the work goes on, merged into `alioth` step by step once it has run on the phone.
 
 The same phone runs iOS 16.5 every day on the earlier HakiOS kernel (xnu-8796), in
 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth). That port is where this phone's drivers are worked out
@@ -37,30 +36,33 @@ iOS 27.2 on a Redmi K40, 27 December 2026, drawn by the phone's GPU.
 
 ## Status
 
-As of 27 December 2026. **iOS 27.2 boots to the home screen and its apps open, all drawn by the GPU.** It runs from RAM
+As of 28 December 2026. **iOS 27.2 boots to the home screen and its apps open, all drawn by the GPU.** It runs from RAM
 only: nothing is written to the phone, nothing is kept over a reboot, and the reboot brings Android back.
 
 | What | State |
 | --- | --- |
 | Boot | To the lock screen in about a minute after the kernel starts, from RAM. |
 | Touch | Works. |
-| GPU (Adreno 650), Metal | Works, through the Arcturus Engine, HakiOS's own Metal driver. The Metal tests of our app [System Check](https://github.com/xiongnemo/ios-system-check): 133 passed, 0 failed, 5 skipped. The GPU runs at its lowest speed, 305 MHz. |
-| Smoothness | The screen runs at 60 Hz. Unlocking and scrolling come close to that; an app's first opening is slower while its shaders are compiled. 120 Hz has not been tried. |
+| GPU (Adreno 650), Metal | Works, through the Arcturus Engine, HakiOS's own Metal driver. The Metal tests of our app [System Check](https://github.com/xiongnemo/ios-system-check): 133 passed, 0 failed, 5 skipped. Its speed follows the load, 305 to 670 MHz, and is held back when it gets warm. |
+| Smoothness | The screen runs at 60 Hz. Unlocking and scrolling run at 59 to 60 frames a second once the shaders are there; an app's first opening is slower while they are compiled, and they are compiled again after every boot. 120 Hz (`alioth_panel=120`, off unless asked for): one run so far, on 28 December, held for five minutes and went back to 60 Hz by itself; what moved ran at 115 to 120 frames a second, opening the calculator and going back home at 91 to 96. Nobody has looked at the panel at 120 Hz yet. |
+| Brightness | Works, from Control Center and by itself; off unless asked for. |
 | CPU speeds and heat | Work: up to 2419 and 2841 MHz, by load, held back when the phone gets warm. |
 | Battery | The real charge, from the phone's fuel gauge. |
 | Speakers | iOS's own sounds come out of both, only at a very low level so far. Off unless asked for. |
 | Accelerometer, gyroscope | Work, off unless asked for. |
-| Light sensor | Not found by the driver yet. |
+| Light sensor | Found, and gives iOS its reading; tried only in the dark. Off unless asked for. |
 | Vibration motor | Set up; nothing has been played on it yet. |
 | Side and volume keys | A driver is there; not tried on the phone. |
-| Wi-Fi | A driver is written and passes the host tests; not run on the phone. |
-| Bluetooth, microphones, cameras, modem, NFC | Not working. |
+| Wi-Fi | Joins a network and carries traffic. Its speed has not been worked on yet. Off unless asked for. |
+| Bluetooth | The chip runs its firmware; iOS cannot use it yet. |
+| NFC | The chip answers; no card has been read yet with iOS 27. Off unless asked for. |
+| Infrared LED, flashlight | The infrared LED's engine sends a test signal, not tried on a television. The flashlight's module answers and has not been lit yet. Both off unless asked for. |
+| Microphones, cameras, modem | Not working. |
 | Notes and Calendar widgets | Empty. |
 
 "Seen on the phone", "runs in QEMU" and "passes the host tests" are three different things here, as upstream says. The
 table above is what was seen on the phone, unless it says otherwise. Details, boot arguments and the files each part needs:
-the board's README on the branch
-[`w26-periph`](https://github.com/xiongnemo/hakios-alioth27/blob/w26-periph/arch/arm64/boot/dts/alioth/README.md).
+[the board's README](arch/arm64/boot/dts/alioth/README.md).
 
 For a [display clock check](workbench/alioth-panel.md) at 60 Hz, set `alioth_scan_probe=1 alioth_panel=2`.
 This temporarily routes the MDP clock to a counter and disables page flips for that run.
@@ -88,6 +90,11 @@ Over `common`:
   under a UEFI in QEMU and the kernel in QEMU to its first process, and runs the host tests of what this branch changes.
   HakiOS's own check workflow does not run here.
 - `arch/arm64/kernel/a64emu_stats.c`: the trap emulator's counts.
+- The Adreno 650 in the kernel's GPU driver and in the Arcturus Engine, its speed by load, and the display's own scan-out
+  of the finished frames.
+- Drivers for this phone's parts, most of them after the 16.5 port's: the touch screen, the speakers' amplifiers, the
+  vibration motor, the sensors, the battery's gauge, Wi-Fi, Bluetooth, NFC, the infrared LED, the flashlight, the
+  panel's brightness.
 - From the POCO F4 (`munch`, also Snapdragon 870) port by [olzhas0986](https://github.com/olzhas0986), as its own
   commits with its author: the pin controller in blocks, recount's arrays, and the arm64e CPU subtype for files linked
   with theos' ld64 ([NOTICE.md](NOTICE.md)).
