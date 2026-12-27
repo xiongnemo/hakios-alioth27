@@ -250,3 +250,11 @@ short pixels counts affected locations, not the number of missing fragments.
 The independent CPU control uses signed triangle edges with a shared-edge
 tie break. Run it with `cc -std=c11 -Wall -Wextra -Werror test_prim.c -o
 /tmp/test_prim && /tmp/test_prim`.
+
+## `--winding`: the front face a fragment function reads
+
+`rc.winding` runs it. A star with a hole is filled by a fan from one centre, +1 where a triangle faces front and -1 where
+it faces back, through programmable blending: what the fan covers outside the shape cancels only if every fragment is
+told its triangle's side. The draw is made as RenderBox's path fill makes it (a 16-bit vertex id over one index buffer, 21
+segments an instance). Two target layouts, both contours' directions, both `setFrontFacingWinding:` values: 8 cases, every
+pixel but those within 1/50 pixel of an edge. `test_winding.c` checks the reference itself against the even-odd rule.
