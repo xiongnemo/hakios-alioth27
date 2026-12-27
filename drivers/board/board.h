@@ -519,4 +519,8 @@ extern const unsigned hakios_feature_count;
 /* Says in the log which board this is and what it has; called once while the system starts. */
 void hakios_board_init(void);
 
+/* the DSI controller's command FIFO, one owner at a time (board.c) */
+void hakios_dsi_fifo_take(void);
+void hakios_dsi_fifo_give(void);
+
 #endif /* _HAKIOS_BOARD_H */

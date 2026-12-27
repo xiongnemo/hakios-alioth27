@@ -10,6 +10,7 @@
  * The table is made when the kernel is built (tools/boards.py gen, by kernel/build.sh), with a row for
  * every device package that was there: a kernel knows the boards it was built with.
  */
+#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/device_tree.h>
@@ -162,3 +163,23 @@ SYSCTL_PROC(_hw_board, OID_AUTO, name, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOC
 SYSCTL_PROC(_hw_board, OID_AUTO, soc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_board, "A", "");
 SYSCTL_PROC(_hw_board, OID_AUTO, description, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 2, sysctl_board, "A", "");
 SYSCTL_PROC(_hw_board, OID_AUTO, features, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 3, sysctl_board, "A", "");
+
+/*
+ * The DSI controller's command FIFO has one owner at a time: what sends the panel its brightness (board/backlight.c) and
+ * what sends the K40's panel its timing (board/alioth_panel.h). Not taken on the way back to the loader: one processor is
+ * left then, its interrupts off, and whoever held this is stopped.
+ */
+static LCK_GRP_DECLARE(dsi_fifo_group, "dsi-fifo");
+static LCK_MTX_DECLARE(dsi_fifo_lock, &dsi_fifo_group);
+
+void
+hakios_dsi_fifo_take(void)
+{
+	lck_mtx_lock(&dsi_fifo_lock);
+}
+
+void
+hakios_dsi_fifo_give(void)
+{
+	lck_mtx_unlock(&dsi_fifo_lock);
+}

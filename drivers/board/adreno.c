@@ -5462,7 +5462,7 @@ static struct alioth_panel alioth_timing;
 
 /* Boot-arg alioth_panel=0 by default, 1 reads panel state, 2 with alioth_scan_probe set to 1
  * measures the 300 MHz MDP clock via temporary debug routing, 120 requests experimental
- * K11A timing and 400 MHz after a verified 60 Hz flip round trip with the backlight driver off. */
+ * K11A timing and 400 MHz after a verified 60 Hz flip round trip. */
 static uint32_t
 alioth_panel_mode(void)
 {
@@ -5531,14 +5531,11 @@ hakios_alioth_flip_ready(void)
 
 /* flipStart must leave the pipe scanning the original unscaled frame
  * before the first DCS command can go out. */
-/* Boot-arg backlight=0 reserves the command FIFO for panel timing on alioth. */
 bool
 hakios_alioth_fast_requested(void)
 {
-	uint32_t light = 0;
 	return scan_ready && !scan_video && alioth_scan.intf && !alioth_probe_only() &&
-	    !alioth_timing.tried && alioth_panel_mode() == 120 &&
-	    PE_parse_boot_argn("backlight", &light, sizeof(light)) && light == 0;
+	    !alioth_timing.tried && alioth_panel_mode() == 120;
 }
 
 bool
@@ -5548,7 +5545,10 @@ hakios_alioth_fast_start(void)
 	if (!hakios_alioth_fast_requested()) {
 		return false;
 	}
+	/* (the panel's brightness goes through the same FIFO: board/backlight.c waits while its timing is changed) */
+	hakios_dsi_fifo_take();
 	bool ok = alioth_panel_start(p, hakios_board(), &alioth_scan, 120, true);
+	hakios_dsi_fifo_give();
 	if (ok) __atomic_store_n(&alioth_panel_fast, true, __ATOMIC_RELEASE);
 	printf("alioth-panel: %s, vote %u quarantine %u packets %u pending restore %u\n",
 	    ok ? "120 Hz verified" : p->error, (unsigned)p->voted, (unsigned)p->quarantined,

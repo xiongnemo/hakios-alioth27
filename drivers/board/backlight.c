@@ -376,10 +376,14 @@ int_clear(uint32_t bits)
  * to take that for what was found and put it back so.
  */
 static bool found_known, found_cmd_mode;
-static uint32_t found_dma_control;
+static uint32_t found_dma_control, found_length;
+/* alioth_panel=120: the panel's timing goes through the same FIFO (board/alioth_panel.h), which wants the length register as
+ * the firmware left it; and at the run's end nobody is left to give the lock back */
+static uint32_t panel_timing;
+static bool leaving;
 
 static bool
-dcs_send(uint32_t raw)
+dcs_send_owned(uint32_t raw)
 {
 	uint32_t words[4], length = 0, control, dma_control;
 	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
@@ -411,6 +415,7 @@ dcs_send(uint32_t raw)
 	if (!found_known) {
 		found_dma_control = rd(dsi + DSI_COMMAND_MODE_DMA_CTRL);
 		found_cmd_mode = (control & DSI_CTRL_CMD_MODE) != 0;
+		found_length = panel_timing == 120 ? rd(dsi + DSI_DMA_CMD_LENGTH) : 0;
 		found_known = true;
 	}
 	if (!found_cmd_mode) {
@@ -443,6 +448,9 @@ dcs_send(uint32_t raw)
 	delay(1);
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
 	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, dma_control);
+	if (panel_timing == 120) {
+		wr(dsi + DSI_DMA_CMD_LENGTH, found_length);
+	}
 	if (!found_cmd_mode) {
 		wr(dsi + DSI_CTRL, rd(dsi + DSI_CTRL) & ~DSI_CTRL_CMD_MODE);
 	}
@@ -464,6 +472,21 @@ dcs_send(uint32_t raw)
 	error_said = error;
 	(void)began;
 	return true;
+}
+
+/* ... with the controller's FIFO ours for the time of it */
+static bool
+dcs_send(uint32_t raw)
+{
+	bool sent;
+
+	if (leaving) {
+		return dcs_send_owned(raw);
+	}
+	hakios_dsi_fifo_take();
+	sent = dcs_send_owned(raw);
+	hakios_dsi_fifo_give();
+	return sent;
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
@@ -755,6 +778,7 @@ hakios_backlight_init(void)
 		automatic = value != 0;
 	}
 	PE_parse_boot_argn("bl_trace", &trace, sizeof(trace));
+	PE_parse_boot_argn("alioth_panel", &panel_timing, sizeof(panel_timing));
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
 	}
@@ -790,6 +814,7 @@ hakios_backlight_quiesce(void)
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}
+	leaving = true;
 	if (dcs_send(profile.raw_restore)) {
 		say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);
 	}

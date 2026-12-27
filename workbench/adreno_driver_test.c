@@ -2242,13 +2242,11 @@ alioth_probe(void)
 	boot_args = "fb_alioth_flip=1";
 	CHECK(hakios_alioth_flip_ready() && hakios_display_scan_start(), "explicit flip request, valid counters");
 	CHECK(!hakios_alioth_fast_requested(), "page flips do not request a rate change");
-	boot_args = "alioth_panel=120";
-	CHECK(!hakios_alioth_fast_requested(), "require explicit backlight isolation");
-	boot_args = "alioth_panel=120 backlight=1";
-	CHECK(!hakios_alioth_fast_requested(), "backlight active");
-	boot_args = "alioth_panel=120 backlight=0 alioth_scan_probe=1";
+	boot_args = "alioth_panel=120 alioth_scan_probe=1";
 	CHECK(!hakios_alioth_fast_requested(), "read-only wins");
-	boot_args = "alioth_panel=120 backlight=0";
+	boot_args = "alioth_panel=120 backlight=2";
+	CHECK(hakios_alioth_fast_requested(), "the panel's brightness, in use, does not keep it from it");
+	boot_args = "alioth_panel=120";
 	CHECK(hakios_alioth_fast_requested(), "request accepted after measured scan");
 	boot_args = "fb_alioth_flip=1";
 	CHECK(hakios_display_scan(&frame, &line) && line == 0x123 && !hakios_display_scan_video(), "command write line");

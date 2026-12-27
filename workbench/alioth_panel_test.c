@@ -396,8 +396,7 @@ guards(void)
 	assert(!alioth_panel_start(&p, &sample_board, &display, 119, true) && !writes && !strcmp(p.error, "layout"));
 	reset();
 	assert(!alioth_panel_start(&p, &sample_board, &display, 120, false) && !writes);
-	reset(); boot_args = "backlight=2"; assert(!start() && !writes);
-	reset(); boot_args = ""; assert(!start() && !writes);
+	reset(); boot_args = "backlight=2"; assert(start() && p.active);
 	reset(); bus = 0; assert(!start() && !writes);
 	reset(); frozen = true; assert(!start() && !writes && !strcmp(p.error, "60 Hz baseline"));
 	reset(); no_frames = true; assert(!start() && !writes);

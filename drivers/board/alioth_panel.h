@@ -591,14 +591,12 @@ k11a_registers(struct alioth_panel *p)
 }
 
 /* Mode 0 is inert. Mode 1 only reads. Mode 120 requires safe page flips
- * and an explicit request to leave the backlight driver off. A single attempt
+ * and the DSI FIFO, which the caller has taken (hakios_dsi_fifo_take()). A single attempt
  * per boot: no new request after an uncertain RPMh transaction. */
 static inline bool
 alioth_panel_start(struct alioth_panel *p, const struct hakios_board *b, const struct alioth_display *display,
     unsigned mode, bool flips_ready)
 {
-	/* Boot-arg backlight=0 is required before changing the panel timing, for exclusive access to the DSI FIFO. */
-	uint32_t light = 0;
 	if (mode == 0 || p->tried) return false;
 	p->tried = true;
 	p->error = "layout";
@@ -606,8 +604,8 @@ alioth_panel_start(struct alioth_panel *p, const struct hakios_board *b, const s
 	    b->rpmh.rsc != 0x18220000 || b->rpmh.tcs_offset != 0xd00 ||
 	    b->rpmh.cmd_db != 0x80860000 || b->rpmh.cmd_db_size != 0x20000 ||
 	    !display->intf || !display->gdsc || !alioth_clocked(display)) return false;
-	p->error = "needs flips and exclusive DSI";
-	if (mode == 120 && (!flips_ready || !PE_parse_boot_argn("backlight", &light, sizeof(light)) || light)) return false;
+	p->error = "needs flips";
+	if (mode == 120 && !flips_ready) return false;
 	p->display = *display;
 	p->cc = display->gdsc - b->clocks.dispcc_mdss_gdscr;
 	p->error = "unmapped";

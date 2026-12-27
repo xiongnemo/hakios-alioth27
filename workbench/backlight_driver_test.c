@@ -143,6 +143,7 @@ hakios_test_rd(vm_offset_t a)
 			}
 			return m.status;
 		case 0x03c: return m.dma_ctrl;
+		case 0x04c: return m.length;
 		case 0x110:
 			if ((m.ctrl & 2) && !(m.int_status & 0x10000) && ++m.reads_since_clear > 3) {
 				m.int_status |= 0x10000;        /* the frame ends */
@@ -354,6 +355,39 @@ alioth_panel(void)
 	CHECK(m.dma_ctrl == 0x14000000, "the setup as the firmware left it: %#x", m.dma_ctrl);
 	hakios_backlight_quiesce();
 	CHECK(last_sent() == 175 && m.errors == 0, "left for the loader: %u, %s", last_sent(), m.error);
+}
+
+/*
+ * The K40's panel gets its 120 Hz timing through the same FIFO (alioth_panel=120): one at a time, and the length register
+ * back as the firmware left it, which the timing's code asks for. At the run's end nobody waits for the lock.
+ */
+static void
+fifo_shared_with_the_timing(void)
+{
+	unsigned sent;
+
+	phone("alioth", false);
+	m.version = 0x20040000;
+	m.low_power_panel = true;
+	m.dma_ctrl = 0x14000000;
+	m.length = 0x18;
+	boot_args = "backlight=2 bl_level=300 alioth_panel=120";
+	hakios_backlight_init();
+	WAIT_FOR(m.sent_n >= 1, 1000);
+	settle();
+	CHECK(m.length == 0x18, "the length as it was: %#x", m.length);
+	hakios_dsi_fifo_take();         /* (the timing is being changed) */
+	sent = m.sent_n;
+	set("level", 800);
+	usleep(300000);
+	CHECK(m.sent_n == sent, "nothing sent meanwhile: %u, %u", m.sent_n, sent);
+	hakios_dsi_fifo_give();
+	WAIT_FOR(last_sent() == bl_level_to_raw(800, 1, 2047), 3000);
+	settle();
+	CHECK(last_sent() == bl_level_to_raw(800, 1, 2047) && m.length == 0x18, "and then: %u, length %#x", last_sent(), m.length);
+	hakios_dsi_fifo_take();         /* (whoever had it is stopped at the run's end) */
+	hakios_backlight_quiesce();
+	CHECK(last_sent() == 175 && m.length == 0x18 && m.errors == 0, "left for the loader: %u, %#x, %s", last_sent(), m.length, m.error);
 }
 
 /* what the firmware left in the controller's setup for commands is put aside for a command and put back */
@@ -961,7 +995,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "command_panel", command_panel }, { "alioth_panel", alioth_panel }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
+		{ "command_panel", command_panel }, { "alioth_panel", alioth_panel }, { "fifo_shared_with_the_timing", fifo_shared_with_the_timing }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
 		{ "controller_2_2", controller_2_2 }, { "controller_2_1", controller_2_1 },
 		{ "controller_off", controller_off }, { "panel_of_the_other_mode", panel_of_the_other_mode }, { "video_panel", video_panel }, { "look_only", look_only }, { "look_only_clocks_off", look_only_clocks_off },
 		{ "off_by_default", off_by_default }, { "display_unpowered", display_unpowered },
