@@ -363,5 +363,107 @@ class CadenceTests(unittest.TestCase):
             self.assertEqual(self.tool.report(records[:-1]), 1)
 
 
+class SlpiImage(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.base = Path(root.name)
+        self.src = self.base / 'split'
+        self.src.mkdir()
+        self.dest = self.base / 'fw'
+        self.tool = load('slpi_image')
+        self.header = self.src / 'slpi.mdt'
+        self.make_image()
+
+    def make_image(self, address=0x1000, relocatable=True, last=None):
+        data = bytearray(52 + 32 * 4 + 8)
+        data[:7] = b'\x7fELF\x01\x01\x01'
+        struct.pack_into('<I', data, 28, 52)
+        struct.pack_into('<HH', data, 42, 32, 4)
+        flags = 1 << 27 if relocatable else 0
+        struct.pack_into('<8I', data, 84, 0, 0, 0, 0, 8, 8, 2 << 24, 0)
+        struct.pack_into('<8I', data, 116, 1, 0, 0, address, 3, 64, flags, 0)
+        struct.pack_into('<8I', data, 148, 1, 0, 0, address + 64 if last is None else last, 0, 128, flags, 0)
+        self.header.write_bytes(data)
+        (self.src / 'slpi.b02').write_bytes(b'abc')
+
+    def test_only_referenced_inputs(self):
+        for name in ['network', 'slpi.b00', 'slpi.b03', 'slpi.b99', 'other']:
+            (self.src / name).write_bytes(b'ignore')
+        self.assertEqual(self.tool.stage(self.src, self.dest), (2, 4096, 0))
+        self.assertEqual({p.name for p in self.dest.iterdir()}, {'slpi.b02', 'slpi.mdt'})
+        self.assertEqual((self.dest / 'slpi.b02').read_bytes(), b'abc')
+        self.assertRaises(ValueError, self.tool.stage, self.src, self.dest)
+
+    def test_header_and_span(self):
+        for kwargs in [dict(address=0xfffffff0, last=0x1000), dict(last=0x1020),
+                       dict(relocatable=False), dict(last=0x04000000)]:
+            self.make_image(**kwargs)
+            self.assertRaises(ValueError, self.tool.stage, self.src, self.dest)
+        self.make_image(address=self.tool.BASE, relocatable=False)
+        self.assertEqual(self.tool.image_files(self.src)[1:], (2, 4096))
+        raw = self.header.read_bytes()
+        for pos in [0, 28, 42, 44, 84 + 16, 116 + 20]:
+            self.header.write_bytes(raw[:pos] + b'\0' + raw[pos + 1:])
+            self.assertRaises(ValueError, self.tool.stage, self.src, self.dest)
+        self.header.write_bytes(raw[:-1])
+        self.assertRaises(ValueError, self.tool.stage, self.src, self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_missing_segment_and_links(self):
+        part = self.src / 'slpi.b02'
+        part.write_bytes(b'xx')
+        self.assertRaises(ValueError, self.tool.stage, self.src, self.dest)
+        part.unlink()
+        self.assertRaises(ValueError, self.tool.stage, self.src, self.dest)
+        (self.base / 'other').write_bytes(b'abc')
+        part.symlink_to(self.base / 'other')
+        self.assertRaises(ValueError, self.tool.stage, self.src, self.dest)
+        self.assertFalse(self.dest.exists())
+
+    def test_registry_needs_its_own_switch_and_cannot_follow_links(self):
+        self.assertRaises(ValueError, self.tool.stage, self.src, self.dest, True)
+        reg = self.src / 'sensors/vendor/etc/sensors'
+        reg.mkdir(parents=True)
+        (reg / 'config').write_bytes(b'example')
+        (reg.parent / 'other').write_bytes(b'omit')
+        (reg / 'link').symlink_to(reg.parent / 'other')
+        self.assertRaises(ValueError, self.tool.stage, self.src, self.dest, True)
+        (reg / 'link').unlink()
+        self.assertEqual(self.tool.stage(self.src, self.dest, True)[2], 1)
+        self.assertFalse((self.dest / 'sensors/vendor/etc/other').exists())
+        self.tool.stage(self.src, self.base / 'no-registry')
+        self.assertFalse((self.base / 'no-registry/sensors').exists())
+        (reg.parent / 'acdbdata').symlink_to(reg)
+        self.assertRaises(ValueError, self.tool.registry_files, self.src)
+
+    def test_image_builder_policy(self):
+        # Exercise the same shell selection without a device, SDK or assembled image.
+        script = (ROOT / 'darwin/userland/root26-darwin.sh').read_text()
+        section = script[script.index('PLAIN=()'):script.index("# the audio server's output device")]
+        generic = self.base / 'firmware/alioth/fw'
+        generic.mkdir(parents=True)
+        for name in ['SLPI.mdt', 'slpi.b02', 'gpu', 'network']:
+            (generic / name).write_bytes(b'generic')
+        (generic / 'sensors').mkdir()
+
+        def build(label, ok=True, **options):
+            target = self.base / label
+            target.mkdir()
+            env = dict(PATH=os.environ['PATH'], BOARD='alioth', T=str(target), RN=str(ROOT / 'darwin'),
+                       IOS_REPO=str(self.base))
+            env.update(options)
+            done = subprocess.run(['bash', '-ec', section], env=env, capture_output=True)
+            self.assertEqual(done.returncode == 0, ok, done.stderr)
+            return {p.name for p in (target / 'fw').iterdir()} if ok else None
+
+        self.assertEqual(build('default'), {'network', 'gpu'})
+        self.assertEqual(build('local', SLPI_FW_DIR=str(self.src)), {'gpu', 'network', 'slpi.mdt', 'slpi.b02'})
+        self.assertEqual(build('share', SHARE='1', SLPI_FW_DIR=str(self.src), SLPI_REGISTRY='1'), {'gpu'})
+        build('wrong', False, BOARD='other', SLPI_FW_DIR=str(self.src))
+        build('missing', False, SLPI_REGISTRY='1')
+        build('invalid', False, SLPI_REGISTRY='2', SLPI_FW_DIR=str(self.src))
+
+
 if __name__ == '__main__':
     unittest.main()

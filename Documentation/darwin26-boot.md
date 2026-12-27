@@ -60,6 +60,20 @@ cam=0 cam_stream_test=0 touchscreen=0 cpus=1 touch_lat=0 launchd_unsecure_cache=
 Diagnostic boot-args of the renoir patches: `trace_open=name,name` (0008: every path those processes
 look up, in the loader's log), `stacks=name,...` (up to four processes' threads when the run ends).
 
+### Optional alioth sensor image
+
+For a private build, set `BOARD=alioth` and point `SLPI_FW_DIR` at the handset's
+split sensor image when running `darwin/userland/root26-darwin.sh`. Keep the inputs
+outside the source tree. The builder checks the ELF32 metadata, load ranges and
+file lengths. It packs `slpi.mdt` and the referenced, nonempty load segments as
+plain files in `fw/`. A segment filled entirely with zeros needs no input file.
+These checks do not authenticate firmware or start the sensor DSP.
+
+Leave `SLPI_REGISTRY` unset for firmware inspection. `SLPI_REGISTRY=1` also stages
+the matching handset's sensor files from the selected directory's `sensors/`
+subtree. Keep the staging tree and image private. `SHARE=1` omits both inputs.
+Neither input is taken from the generic alioth firmware directory.
+
 ## What stood between Darwin 26 and its home screen, in order
 
 1. **Code signatures after the PAC rewrite.** pacstrip changes code pages, so their hashes no longer
