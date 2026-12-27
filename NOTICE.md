@@ -83,6 +83,14 @@ these amplifiers began as that of the Mi 10 (umi) port of JopangJovan (https://g
 sequences are those of Cirrus Logic's driver, as Linux and Xiaomi's kernel for these phones have it. The firmware, tuning and
 calibration are each phone's own and not here.
 
+The Redmi K40's Wi-Fi (`drivers/board/qca6390_pcie.h`, `drivers/board/pcie_phy_sm8250.h`, `drivers/board/mhi.h`,
+`drivers/board/wifi_qca6390.h`, and what `kernel/lx/src/lx_bus.c` and `lx_base.c` do for that radio): from the iOS 16.5 port
+of the phone (https://github.com/xiongnemo/hakios-alioth), whose code for the PCIe port, MHI and the radio began as that of
+the Mi 10 (umi) port of JopangJovan (https://github.com/JopangJovan). The driver of the radio itself
+is Linux's ath11k, BSD-3-Clause-Clear (Qualcomm Innovation Center, Inc. and its other authors), as for the other phones: it is
+fetched by `kernel/lx/build.sh`, not kept here. The radio's firmware, board data and regulatory database are each phone's own
+and not here.
+
 The Galaxy S20 FE (r8q, SM8250) port of LeSteakDePoulet (https://github.com/LeSteakDePoulet, its kernel fork of this
 tree, branch r8q-stm-fts): the UBWC registers computed from the board's highest bank bit (`drivers/board/adreno.c`,
 step 20), as it does.

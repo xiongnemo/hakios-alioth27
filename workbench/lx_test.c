@@ -74,6 +74,14 @@ bool hakios_wifi_radio_map(uint64_t physical __unused, uint64_t size __unused, u
 bool hakios_wifi_radio_window(uint64_t *window __unused, uint64_t *size __unused) { return false; }
 const uint8_t *hakios_wifi_driver_file(const char *name __unused, uint64_t *size __unused) { return NULL; }
 bool hakios_wifi_dsp_is_up(void) { return false; }
+int hakios_wifi_radio_up(void) { return ENXIO; }
+void hakios_wifi_radio_down(void) { }
+void hakios_wifi_radio_off_asked(void) { }
+uintptr_t hakios_wifi_radio_registers(uint32_t *size __unused) { return 0; }
+int hakios_wifi_radio_firmware_memory(uint32_t type __unused, uint64_t size __unused, void **memory __unused, unsigned long long *address __unused)
+{
+	return ENXIO;
+}
 bool hakios_wifi_radio_address(uint8_t *address __unused) { return false; }
 bool hakios_wifi_network(uint8_t *n __unused, unsigned *nl __unused, uint8_t *p __unused, unsigned *pl __unused) { return false; }
 bool hakios_wifi_radio_msi(unsigned long long *address __unused, uint32_t *data __unused, uint32_t *first __unused) { return false; }

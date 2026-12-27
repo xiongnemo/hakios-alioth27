@@ -173,6 +173,9 @@ void hakios_lx_net_early(void) { }
 int hakios_lx_prepare(void) { return 0; }
 int hakios_lx_start(void) { return ENXIO; }
 void hakios_lx_stop(void) { }
+void *lx_os_radio_memory(unsigned long size __unused, unsigned long long *address __unused) { return NULL; }
+void hakios_rpmh_lock(void) { }
+void hakios_rpmh_unlock(void) { }
 struct hakios_qrtr_ops;
 void hakios_qmi_set_transport(const struct hakios_qrtr_ops *ops __unused) { }
 struct hakios_sta_join;
