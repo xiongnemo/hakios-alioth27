@@ -382,6 +382,7 @@ static uint32_t found_dma_control, found_length;
  * the firmware left it; and at the run's end nobody is left to give the lock back */
 static uint32_t panel_timing;
 static bool leaving;
+static volatile bool half_sent;          /* ... a command of this driver's on its way: cut off there, what is left of it is ours */
 
 /*
  * With the panel's timing on the same FIFO a command has to leave the controller as it was found whatever becomes of it: the
@@ -437,6 +438,7 @@ shared_finish(uint32_t raw, bool sent, uint32_t enables)
 		broken = true;
 		return shared_lost(raw, "the registers are not as they were");
 	}
+	half_sent = false;
 	if (status & INT_ERROR) {
 		return shared_lost(raw, "the controller reports an error");
 	}
@@ -493,11 +495,12 @@ dcs_send_owned(uint32_t raw)
 	if (!found_cmd_mode) {
 		wr(dsi + DSI_CTRL, control | DSI_CTRL_CMD_MODE);       /* (Linux's driver does the same for a video panel) */
 	}
-	if (shared && ((rd(dsi + DSI_INT_CTRL) & INT_ERROR) || rd(dsi + DSI_TEST_PATTERN_GEN_CTRL) != 0 ||
+	if (shared && !(leaving && half_sent) && ((rd(dsi + DSI_INT_CTRL) & INT_ERROR) || rd(dsi + DSI_TEST_PATTERN_GEN_CTRL) != 0 ||
 	    rd(dsi + DSI_DMA_CMD_LENGTH) != found_length)) {
 		/* somebody else's fault, or their command half made: not this one's to clear away (a DONE alone is of one that ended) */
 		return shared_lost(raw, "the controller is not as it was found");
 	}
+	half_sent = shared;
 	/*
 	 * The error bit too: it stays set until it is cleared, and one the firmware left (or a command of
 	 * long ago) would otherwise be taken for this command's.

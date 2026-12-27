@@ -469,6 +469,21 @@ shared_fault_of_another(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* the run ends while a command of ours is half made: the last one clears that up, and the way back is open */
+static void
+shared_cut_off_half_way(void)
+{
+	shared_phone();
+	hakios_dsi_fifo_take();         /* (the thread that was sending is stopped, the lock never given back) */
+	half_sent = true;
+	m.tpg = (1u << 1) | (1u << 2) | (3u << 16);
+	m.fifo[0] = 0xc0390003, m.fifo[1] = 0xff000151, m.fifo_n = 2;
+	m.length = 8;
+	hakios_backlight_quiesce();
+	CHECK(last_sent() == 175 && way_back_open(), "left for the loader: %u, tpg %#x length %#x fifo %u", last_sent(), m.tpg, m.length, m.fifo_n);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 /* busy before a command: nothing is written; busy after one, for good: its FIFO is left to the controller */
 static void
 shared_busy_is_left_alone(void)
@@ -1100,7 +1115,8 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "command_panel", command_panel }, { "alioth_panel", alioth_panel }, { "fifo_shared_with_the_timing", fifo_shared_with_the_timing },
 		{ "shared_error_is_cleared", shared_error_is_cleared }, { "shared_busy_is_left_alone", shared_busy_is_left_alone },
-		{ "shared_fault_of_another", shared_fault_of_another }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
+		{ "shared_fault_of_another", shared_fault_of_another }, { "shared_cut_off_half_way", shared_cut_off_half_way },
+		{ "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
 		{ "controller_2_2", controller_2_2 }, { "controller_2_1", controller_2_1 },
 		{ "controller_off", controller_off }, { "panel_of_the_other_mode", panel_of_the_other_mode }, { "video_panel", video_panel }, { "look_only", look_only }, { "look_only_clocks_off", look_only_clocks_off },
 		{ "off_by_default", off_by_default }, { "display_unpowered", display_unpowered },
