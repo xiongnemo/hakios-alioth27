@@ -281,6 +281,7 @@ struct air_ctx {
     */
    struct air_slot {
       struct air_val *val;
+      struct air_targets *targets;       /* complete, immutable local dispatch table */
       const struct air_type *type;      /* what a whole load of it yields */
       const struct air_value *init;     /* a read-only global's initialiser, or NULL */
    } *slots;
@@ -362,6 +363,9 @@ struct air_ctx {
    struct hash_table *globals;
 
    char error[256];
+
+   unsigned target_arms;   /* limit expansion before inlining */
+   bool in_target;          /* no nesting or recursion through a table */
 };
 
 bool air_error(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);

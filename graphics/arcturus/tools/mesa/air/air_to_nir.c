@@ -5010,7 +5010,7 @@ derives_from(const struct air_value *v, const struct air_inst *a, unsigned depth
    return derives_from(in->operands[0], a, depth - 1);
 }
 
-/* Whether a local whose type holds a pointer needs a translation-time slot: a store into it of an AGGREGATE that holds
+/* Whether a local whose type holds a pointer needs a translation-time slot: a function pointer, an AGGREGATE holding
  * a pointer, or its address handed to a call (anything but llvm.lifetime.*, which writes nothing). Otherwise it is
  * plain scratch, which can take an index computed at run time, and a bare pointer stored into it at a constant offset
  * is kept beside it (scratch_ptr_store): RenderBox's stitched custom_fn fills the five float2 of an RB::Layer
@@ -5023,10 +5023,11 @@ alloca_gets_pointer(struct air_ctx *c, const struct air_inst *a)
       const struct air_block *blk = &f->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
          const struct air_inst *in = blk->insts[i];
-         /* (a bare pointer stored at a constant offset is kept beside the scratch: scratch_ptr_store) */
+         /* A function table needs proof across all uses. Other bare pointers use scratch_ptr_store. */
          if (in->op == AIR_OP_STORE && in->num_operands >= 2 && derives_from(in->operands[1], a, 16) &&
-             in->operands[0] && in->operands[0]->type && in->operands[0]->type->kind != AIR_TYPE_POINTER &&
-             type_has_pointer(in->operands[0]->type, 8))
+             in->operands[0] && (in->operands[0]->kind == AIR_VALUE_FUNCTION ||
+                                (in->operands[0]->type && in->operands[0]->type->kind != AIR_TYPE_POINTER &&
+                                 type_has_pointer(in->operands[0]->type, 8))))
             return true;
          if (in->op == AIR_OP_CALL && in->num_operands >= 1) {
             const struct air_value *callee = in->operands[0];
@@ -5040,6 +5041,112 @@ alloca_gets_pointer(struct air_ctx *c, const struct air_inst *a)
    }
    return false;
 }
+
+/* A small table of same-module function pointers, fully initialized in one
+ * block, then read here or by a direct helper. Keep only the declarations:
+ * there is no function address or code pointer in NIR. The table is shared
+ * by the helper's copy of the slot, so prove that copy cannot be modified.
+ */
+struct air_targets {
+   const struct air_function *fn[8];
+   unsigned count, stride;
+};
+
+/* Check every use of the local address, not only the accesses encountered
+ * so far by the CFG walk. A loaded pointer is legal only as a callee. */
+static bool
+target_uses(const struct air_function *f, const struct air_value *v,
+            const struct air_block *owner, bool loaded, unsigned *budget)
+{
+   if (!*budget)
+      return false;
+   (*budget)--;
+   for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+      const struct air_block *b = &f->blocks[bi];
+      for (unsigned i = 0; i < b->num_insts; i++) {
+         const struct air_inst *in = b->insts[i];
+         for (unsigned k = 0; k < in->num_operands; k++) {
+            if (in->operands[k] != v)
+               continue;
+            if (loaded) {
+               if (k || in->op != AIR_OP_CALL)
+                  return false;
+               continue;
+            }
+            if (!k && (in->op == AIR_OP_GEP ||
+                       (in->op == AIR_OP_CAST && (in->sub == AIR_CAST_BITCAST ||
+                                                   in->sub == AIR_CAST_ADDRSPACECAST)))) {
+               if (!target_uses(f, &in->base, owner, false, budget))
+                  return false;
+               continue;
+            }
+            if (in->is_volatile || (owner && owner != b))
+               return false;
+            if (in->op == AIR_OP_STORE && owner && k == 1 &&
+                in->operands[0]->kind == AIR_VALUE_FUNCTION)
+               continue;
+            if (in->op == AIR_OP_LOAD && !k && in->base.type->kind == AIR_TYPE_POINTER) {
+               if (!target_uses(f, &in->base, owner, true, budget))
+                  return false;
+               continue;
+            }
+            if (in->op != AIR_OP_CALL || !k || in->operands[0]->kind != AIR_VALUE_FUNCTION)
+               return false;
+            const struct air_function *to = (const struct air_function *)in->operands[0];
+            if (to->is_declaration && to->base.name && !strncmp(to->base.name, "llvm.lifetime.", 14))
+               continue;
+            if (!owner || to == f || to->is_declaration || !to->base.name || k > to->num_args ||
+                !strncmp(to->base.name, "air.", 4) || !strncmp(to->base.name, "llvm.", 5) ||
+                in->aux_type != to->fn_type || to->args[k - 1].type->kind != AIR_TYPE_POINTER ||
+                !target_uses(to, &to->args[k - 1], NULL, false, budget))
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+store_target(struct air_ctx *c, const struct air_inst *in, struct air_val *p)
+{
+   unsigned s;
+   uint64_t off;
+   const struct air_function *fn = (const struct air_function *)in->operands[0];
+   if (c->in_target || !slot_at_const(c, p, &s, &off) || c->slots[s].init || c->slots[s].val ||
+       fn == c->fn || !fn->base.name || fn->is_declaration || !fn->num_blocks || fn->fn_type->vararg)
+      return air_error(c, "instruction: not a local table of defined functions");
+
+   struct air_targets *t = c->slots[s].targets;
+   if (!t) {
+      const struct air_inst *a = air_value_as_inst(in->operands[1]);
+      for (unsigned i = 0; a && i < 16 && (a->op == AIR_OP_CAST || a->op == AIR_OP_GEP); i++)
+         a = air_value_as_inst(a->operands[0]);
+      const struct air_type *elem = c->slots[s].type;
+      uint64_t count = elem->kind == AIR_TYPE_ARRAY ? elem->count : 1;
+      if (elem->kind == AIR_TYPE_ARRAY)
+         elem = elem->elem;
+      unsigned budget = 48;
+      if (!a || a->op != AIR_OP_ALLOCA || !count || count > ARRAY_SIZE(t->fn) ||
+          elem->kind != AIR_TYPE_POINTER || elem->addrspace != fn->base.type->addrspace ||
+          !target_uses(c->fn, &a->base, in->parent, false, &budget))
+         return air_error(c, "instruction: function table escapes or has ambiguous writes");
+      t = c->slots[s].targets = rzalloc(c->mem_ctx, struct air_targets);
+      t->count = count;
+      t->stride = air_type_alloc_size(c->m, elem);
+   }
+   if (!t->stride || off % t->stride || off / t->stride >= t->count || t->fn[off / t->stride])
+      return air_error(c, "instruction: function table needs a single store per element");
+   t->fn[off / t->stride] = fn;
+   return true;
+}
+
+static struct air_targets *
+targets_at(struct air_ctx *c, const struct air_val *p)
+{
+   return air_is_slot(p) && p->ptr.binding < c->num_slots ? c->slots[p->ptr.binding].targets : NULL;
+}
+
+static bool call_target(struct air_ctx *c, const struct air_inst *in);
 
 /* a load or store of this type: 32-bit numbers, one to four of them */
 static bool
@@ -5740,6 +5847,15 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       struct air_val *p = air_get(c, in->operands[0]);
       if (!p)
          return false;
+      /* A table load is consumed only by call_target. Keep its byte offset
+       * in the pointer's own SSA definition and never invent address bits. */
+      struct air_targets *table = targets_at(c, p);
+      if (table) {
+         for (unsigned i = 0; i < table->count; i++)
+            if (!table->fn[i])
+               return air_error(c, "instruction: function table read before full initialization");
+         return true;
+      }
       unsigned slot;
       if (slot_base(c, p, &slot)) {
          struct air_val *v = slot_at_zero(c->slots[slot].val, in->base.type);
@@ -5846,6 +5962,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       struct air_val *p = air_get(c, in->operands[1]);
       if (!p)
          return false;
+      if (in->operands[0]->kind == AIR_VALUE_FUNCTION)
+         return store_target(c, in, p);
       /* A POINTER stored into memory. There is nothing to write: a pointer in
        * this frontend is a resolution -- a binding and a byte offset decided
        * while translating -- and not an address, so it has no bytes. Naming
@@ -5926,7 +6044,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
    }
    case AIR_OP_CALL: {
       const struct air_value *callee = in->operands[0];
-      if (callee->kind != AIR_VALUE_FUNCTION || !callee->name)
+      if (callee->kind != AIR_VALUE_FUNCTION)
+         return call_target(c, in);
+      if (!callee->name)
          return air_error(c, "instruction: a call through a pointer");
       if (c->cp_fn && callee == &c->cp_fn->base)
          return translate_control_point_call(c, in);
@@ -6902,6 +7022,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
                   sp.offset = nir_imm_int(&c->b, (int)moff);
             }
             c->slots[sp.binding].val = inner;
+            c->slots[sp.binding].targets = targets_at(c, argv[i]);
             air_set(c, &f->args[i], air_val_ptr(c, sp));
             continue;
          }
@@ -8060,6 +8181,89 @@ agg_phi_store(struct air_ctx *c, const struct air_type *t, const struct air_val 
       return air_error(c, "instruction: a phi of a struct whose operand has a member that is "
                           "not a value");
    nir_store_reg(&c->b, v->def, reg);
+   return true;
+}
+
+static nir_block *
+target_block(struct air_ctx *c)
+{
+   nir_block *b = nir_block_create(c->nir);
+   exec_list_push_tail(&c->b.impl->body, &b->cf_node.node);
+   b->cf_node.parent = &c->b.impl->cf_node;
+   return b;
+}
+
+static bool
+emit_target(struct air_ctx *c, const struct air_inst *in, const struct air_function *f)
+{
+   if (c->target_arms >= 64)
+      return air_error(c, "instruction: too many function table call arms");
+   c->target_arms++;
+   c->in_target = true;
+   bool ok = air_call_in_module(c, in, f->base.name);
+   c->in_target = false;
+   return ok;
+}
+
+/* A constant subscript is one ordinary call. A variable subscript needs
+ * control flow, not a select over the results: only that arm may execute.
+ * Use the same per-leaf registers as a phi on the result of a direct call.
+ */
+static bool
+call_target(struct air_ctx *c, const struct air_inst *in)
+{
+   const struct air_inst *ld = air_value_as_inst(in->operands[0]);
+   struct hash_entry *e = ld && ld->op == AIR_OP_LOAD ?
+      _mesa_hash_table_search(c->values, ld->operands[0]) : NULL;
+   struct air_val *p = e ? e->data : NULL;
+   struct air_targets *t = targets_at(c, p);
+   if (!t || c->in_target || c->b.impl->structured)
+      return air_error(c, "instruction: a call through a pointer");
+   for (unsigned i = 0; i < t->count; i++) {
+      const struct air_function *f = t->fn[i];
+      if (!f || f == c->fn || f->fn_type != in->aux_type || f->cc != in->cc ||
+          f->base.type->addrspace != ld->base.type->addrspace ||
+          type_has_pointer(f->fn_type->elem, 8))
+         return air_error(c, "instruction: incomplete function table or incompatible call signature");
+   }
+
+   unsigned s;
+   uint64_t off;
+   if (slot_at_const(c, p, &s, &off)) {
+      if (off % t->stride || off / t->stride >= t->count)
+         return air_error(c, "instruction: function table index out of bounds");
+      return emit_target(c, in, t->fn[off / t->stride]);
+   }
+
+   const struct air_type *rt = in->base.type;
+   bool returns = rt->kind != AIR_TYPE_VOID;
+   struct agg_phi a = {0};
+   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
+   if (returns && !agg_phi_declare(c, &entry, rt, &a))
+      return false;
+   /* An out-of-range load is undefined. On that edge take no call and
+    * leave the phi undefined, never dispatch to an arbitrary last arm. */
+   nir_block *join = target_block(c);
+   for (unsigned i = 0; i < t->count; i++) {
+      nir_block *arm = target_block(c);
+      nir_block *next = i + 1 == t->count ? join : target_block(c);
+      nir_goto_if(&c->b, arm, nir_ieq_imm(&c->b, p->ptr.offset, i * t->stride), next);
+      c->b.cursor = nir_after_block(arm);
+      if (!emit_target(c, in, t->fn[i]))
+         return false;
+      if (returns) {
+         unsigned at = 0;
+         struct air_val *v = air_get(c, &in->base);
+         if (!v || !agg_phi_store(c, rt, v, &a, &at))
+            return false;
+      }
+      nir_goto(&c->b, join);
+      c->b.cursor = nir_after_block(next);
+   }
+   if (returns) {
+      unsigned at = 0;
+      air_set(c, &in->base, agg_phi_load(c, rt, &a, &at));
+   }
    return true;
 }
 
