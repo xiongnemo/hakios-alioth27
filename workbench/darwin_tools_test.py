@@ -269,6 +269,40 @@ class Loctable(unittest.TestCase):
         self.assertFalse(os.path.exists(d / 'c.loctable'))
 
 
+class ModemFirmware(unittest.TestCase):
+    """MODEM_FW: which files of a modem go into the image."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        (self.dir / 'work').mkdir()
+
+    def placed(self, *files):
+        for name in files:
+            (self.dir / 'fw' / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.dir / 'fw' / name).write_bytes(b'made up')
+        with mock.patch.object(mkimage26, 'WORK', str(self.dir / 'work')), \
+                mock.patch.dict(os.environ, {'MODEM_FW': str(self.dir / 'fw')}), mock.patch('sys.stdout', io.StringIO()):
+            mkimage26.modem_firmware()
+        return {str(p.relative_to(self.dir / 'work')) for p in (self.dir / 'work').rglob('*') if p.is_file()}
+
+    def test_an_sdx55s_files_are_taken_as_they_are(self):
+        files = self.placed('sdx55m/sahara.txt', 'sdx55m/sbl1.mbn', 'mdm/modem_pr/a.dig', 'elsewhere/b')
+        self.assertEqual(files, {'fw/sdx55m/sahara.txt', 'fw/sdx55m/sbl1.mbn', 'fw/mdm/modem_pr/a.dig'})
+
+    def test_a_modem_in_the_soc_is_placed_as_before(self):
+        files = self.placed('image/modem.mdt', 'image/modem.b00', 'image/x.jsn')
+        self.assertEqual(files, {'fw/modem.mdt', 'fw/modem.b00', 'fw/image/modem.mdt', 'fw/image/modem.b00', 'fw/image/x.jsn'})
+
+    def test_neither_is_refused_and_nothing_asked_for_is_nothing(self):
+        with self.assertRaises(SystemExit):
+            self.placed('sdx55m/sbl1.mbn')
+        with mock.patch.dict(os.environ):
+            os.environ.pop('MODEM_FW', None)
+            mkimage26.modem_firmware()
+        self.assertEqual(list((self.dir / 'work').iterdir()), [])
+
+
 class Pacstrip(unittest.TestCase):
     """pacstrip is arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it there), or PACSTRIP"""
     def test_the_tools_find_it_where_it_is_built(self):
