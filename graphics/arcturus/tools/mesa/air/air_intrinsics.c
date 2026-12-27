@@ -732,6 +732,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "fwidth")) {
       r = nir_fadd(&c->b, nir_fabs(&c->b, nir_ddx(&c->b, a[0])),
                    nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
+   } else if (!strcmp(op, "get_thread_index_in_simdgroup") && !argc &&
+              in->base.type->kind == AIR_TYPE_INT && in->base.type->bits == 32) {
+      /* Same lane as the air.thread_index_in_simdgroup argument, including
+       * the 32-thread groups used by the matrix path. */
+      r = nir_load_subgroup_invocation(&c->b);
+      if (c->info->matrix32)
+         r = nir_iand_imm(&c->b, r, 31);
    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width") ||
               !strcmp(op, "get_simdgroup_size")) {
       /* The implicit modulo of shuffle-and-fill is a ushort in AIR. */
