@@ -266,3 +266,24 @@ Run with `metal_flow=ArcFetch` and either `metal_fb=sysmem:ArcFetch` or
 policy, the first command buffer and reuse of each set of attachments across
 all four directions. The selected policy alone cannot confirm where every
 individual pass ran.
+
+## Initial contents in the mixed-target fan
+
+Use `rc.winding-init` with the same process and tracing options as
+`--winding`. Add `metal_passlog=ArcFetch metal_passlog_size=256x256
+metal_passlog_ms=0 metal_passlog_n=32` and retain `passlog:` for the
+actual path of each draw. Run `python3 verify.py --winding-init --route
+RUN.log` to require all 32 cases to pass.
+
+The shader, indices and geometry are unchanged. The three textures are
+reused for the whole sweep. Each group draws the four fan directions.
+The groups clear to zero, clear to an integer tag, upload zero then load,
+and upload a tag then load. A second sweep reverses the group order.
+Each nonzero tag is unique to a trial and attachment. The sums are exact
+in binary16. The logged sample gives four 16-bit words in memory order.
+
+For each failing attachment, `prior` counts pixels whose entire tuple
+equals the previous readback plus this draw's contribution. Coincidental
+matches are possible, especially with a zero background. `nonfinite`
+counts pixels with NaN or infinity. `other` counts the remaining errors.
+All three count as failures. The first draw has no previous sample.

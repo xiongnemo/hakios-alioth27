@@ -2,7 +2,7 @@
 // The reference against the even simpler rule: a pixel of the ring between the two contours is wound once, all others not.
 #include <assert.h>
 #include <stdio.h>
-#include "winding_reference.h"
+#include "winding_init.h"
 
 static bool inside(const struct winding_segment *s, unsigned count, double x, double y)
 {
@@ -12,8 +12,36 @@ static bool inside(const struct winding_segment *s, unsigned count, double x, do
     return in;
 }
 
+static void checkInit(void)
+{
+    unsigned counts[4] = {0};
+    for (unsigned i = 0; i < WindingTrials; ++i) {
+        unsigned g = windingGroup(i);
+        assert(g < 4 && windingLoad(i) == (g >= 2));
+        ++counts[g];
+        for (unsigned slot = 0; slot < 3; ++slot) {
+            const int tag = (int)windingTag(i, slot);
+            assert(tag >= 0 && tag + WindingSegments <= 2048);
+            assert((tag != 0) == ((g & 1) != 0));
+            const struct winding_result back = {0, -1, false};
+            const float prior[] = {1, 1, 1, 1};
+            float now[] = {tag, tag - 1, tag + 1, tag - 1};
+            assert(windingMatch(now, prior, slot, tag, back, true) == WindingGood);
+            float stale[] = {1, 0, 2, 0};
+            assert(windingMatch(stale, prior, slot, tag, back, true) == WindingPrior);
+            assert(windingMatch(stale, prior, slot, tag, back, false) == WindingOther);
+            stale[3] = 9;
+            assert(windingMatch(stale, prior, slot, tag, back, true) == (slot == 1 ? WindingPrior : WindingOther));
+            now[1] = NAN;
+            assert(windingMatch(now, prior, slot, tag, back, true) == WindingNonfinite);
+        }
+    }
+    for (unsigned g = 0; g < 4; ++g) assert(counts[g] == 8);
+}
+
 int main(void)
 {
+    checkInit();
     for (unsigned reverse = 0; reverse < 2; ++reverse) {
         struct winding_segment s[WindingSegments];
         windingShape(s, reverse != 0);

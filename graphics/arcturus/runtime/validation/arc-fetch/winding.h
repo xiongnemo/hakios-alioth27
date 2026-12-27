@@ -27,12 +27,29 @@ static NSString *const windingShader =
     "  t.c = c + half4(half(front), half(d), half(in.tint.x), half(d)); return t;\n"
     "}\n";
 
-static unsigned windingCheck(id<MTLTexture> t, unsigned slot, const char *label, const struct winding_segment *s, BOOL cw, unsigned *closeOut)
+// Four ways to initialise a mixed-precision tile, using the original fan and
+// shader. The integer tags and the largest possible sums fit half exactly.
+#include "winding_init.h"
+
+static void windingFill(id<MTLTexture> texture, unsigned slot, unsigned tag)
+{
+    static unsigned char pixels[WindingPixels * 8];
+    float pair[2] = {tag, tag};
+    __fp16 quad[4] = {tag, tag, tag, tag};
+    const void *pixel = slot == 1 ? (const void *)pair : (const void *)quad;
+    for (unsigned i = 0; i < WindingPixels; ++i) memcpy(pixels + 8 * i, pixel, 8);
+    [texture replaceRegion:MTLRegionMake2D(0, 0, WindingSide, WindingSide) mipmapLevel:0
+                withBytes:pixels bytesPerRow:WindingSide * 8];
+}
+
+static unsigned windingCheck(id<MTLTexture> t, unsigned slot, const char *label, const struct winding_segment *s, BOOL cw, unsigned *closeOut, int trial)
 {
     static unsigned char data[WindingSide * WindingSide * 8];
     memset(data, 0xee, sizeof(data));
     [t getBytes:data bytesPerRow:WindingSide * 8 fromRegion:MTLRegionMake2D(0, 0, WindingSide, WindingSide) mipmapLevel:0];
-    unsigned bad = 0, faces = 0, count = 0, close = 0;
+    static float previous[3][WindingPixels][4];
+    unsigned bad = 0, faces = 0, count = 0, close = 0, old = 0, nonfinite = 0;
+    const unsigned tag = trial < 0 ? 0u : windingTag(trial, slot);
     for (unsigned y = 0; y < WindingSide; ++y) {
         for (unsigned x = 0; x < WindingSide; ++x) {
             const struct winding_result want = windingExpected(s, WindingSegments, x, y, cw);
@@ -47,6 +64,21 @@ static unsigned windingCheck(id<MTLTexture> t, unsigned slot, const char *label,
                 for (unsigned c = 0; c < 4; ++c) v[c] = half[c];
             }
             const int total = 2 * want.fronts - want.winding;   /* triangles over the pixel */
+            if (trial >= 0) {
+                float *prior = previous[slot][WindingSide * y + x];
+                enum winding_match match = windingMatch(v, prior, slot, tag, want, trial != 0);
+                memcpy(prior, v, sizeof(v));
+                if (match == WindingGood) continue;
+                if (match == WindingPrior) ++old;
+                if (match == WindingNonfinite) ++nonfinite;
+                if (!bad++) {
+                    uint16_t bits[4];
+                    memcpy(bits, raw, 8);
+                    report("wind-sample i=%d slot=%u xy=%u,%u bits=%04x.%04x.%04x.%04x tag=%u f=%d w=%d n=%d",
+                           trial, slot, x, y, bits[0], bits[1], bits[2], bits[3], tag, want.fronts, want.winding, total);
+                }
+                continue;
+            }
             if (v[0] == want.fronts && v[1] == want.winding && (slot == 1 || (v[2] == total && v[3] == want.winding))) continue;
             if (bad++ == 0)
                 report("mismatch %s slot=%u xy=%u,%u got=%.7g,%.7g,%.7g,%.7g expect fronts=%d winding=%d of %d", label, slot, x, y,
@@ -55,12 +87,14 @@ static unsigned windingCheck(id<MTLTexture> t, unsigned slot, const char *label,
             else ++count;
         }
     }
-    if (bad) report("mismatch %s slot=%u bad=%u wrong-face=%u wrong-count=%u", label, slot, bad, faces, count);
+    if (trial >= 0 && bad)
+        report("wind-error i=%d slot=%u bad=%u prior=%u nonfinite=%u other=%u", trial, slot, bad, old, nonfinite, bad - old - nonfinite);
+    else if (bad) report("mismatch %s slot=%u bad=%u wrong-face=%u wrong-count=%u", label, slot, bad, faces, count);
     *closeOut = close;
     return bad;
 }
 
-static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue)
+static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL init)
 {
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.languageVersion = MTLLanguageVersion2_4;
@@ -76,7 +110,7 @@ static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue)
     }
     report("PASS setup Adreno 650 Arcturus");
     unsigned good = 0;
-    for (unsigned layout = 0; layout < 2; ++layout) {
+    for (unsigned layout = init ? 1 : 0; layout < 2; ++layout) {
         const unsigned count = layout ? 3 : 1, offset = layout ? 0 : 1;
         MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
         p.vertexFunction = [lib newFunctionWithName:@"arc_wind_v"];
@@ -96,11 +130,15 @@ static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue)
         error = nil;
         id<MTLRenderPipelineState> ps = [device newRenderPipelineStateWithDescriptor:p error:&error];
         if (!ps) { report("FAIL winding pipeline %u code=%ld", layout, (long)error.code); continue; }
-        for (unsigned way = 0; way < 4; ++way) {
+        for (unsigned step = 0; step < (init ? WindingTrials : 4); ++step) {
             @autoreleasepool {
+                const unsigned way = step % 4;
+                const BOOL load = init && windingLoad(step);
                 const BOOL reverse = (way & 1) != 0, cw = (way & 2) == 0;
-                char label[32];
+                char label[64];
                 snprintf(label, sizeof(label), "winding-%s-%s-%s", layout ? "mrt" : "rg", reverse ? "turned" : "plain", cw ? "cw" : "ccw");
+                if (init) snprintf(label, sizeof(label), "init-%02u-%s-%s", step, load ? "load" : "clear",
+                                   windingTag(step, 0) ? "tag" : "zero");
                 struct winding_segment s[WindingSegments];
                 windingShape(s, reverse);
                 id<MTLBuffer> segments = [device newBufferWithBytes:s length:sizeof(s) options:MTLResourceStorageModeShared];
@@ -108,8 +146,10 @@ static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue)
                 for (unsigned i = 0; i < count; ++i) {
                     MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
                     a.texture = target[i];
-                    a.loadAction = MTLLoadActionClear;
-                    a.clearColor = MTLClearColorMake(0, 0, 0, 0);
+                    unsigned tag = init ? windingTag(step, i) : 0;
+                    if (load) windingFill(target[i], i, tag);
+                    a.loadAction = load ? MTLLoadActionLoad : MTLLoadActionClear;
+                    a.clearColor = MTLClearColorMake(tag, tag, tag, tag);
                     a.storeAction = MTLStoreActionStore;
                 }
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -130,7 +170,7 @@ static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue)
                     continue;
                 }
                 unsigned bad[3] = {0}, close = 0;
-                for (unsigned i = 0; i < count; ++i) bad[i] = windingCheck(target[i], i + offset, label, s, cw, &close);
+                for (unsigned i = 0; i < count; ++i) bad[i] = windingCheck(target[i], i + offset, label, s, cw, &close, init ? (int)step : -1);
                 const BOOL ok = !bad[0] && !bad[1] && !bad[2];
                 report("%s case=%s bad=%u,%u,%u pixels=%u", ok ? "PASS" : "FAIL", label, bad[0], bad[1], bad[2],
                        WindingSide * WindingSide - close);
@@ -138,6 +178,7 @@ static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue)
             }
         }
     }
-    report("%s done cases=%u/8", good == 8 ? "PASS" : "FAIL", good);
-    return good == 8 ? 0 : 1;
+    const unsigned cases = init ? WindingTrials : 8;
+    report("%s done cases=%u/%u", good == cases ? "PASS" : "FAIL", good, cases);
+    return good == cases ? 0 : 1;
 }
