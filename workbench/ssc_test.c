@@ -3,6 +3,7 @@
  * Neither a DSP nor a kernel worker starts. Run ssc_test SCENARIO.
  */
 #include "fakekernel.h"
+#define KERNEL 1
 #include "board/ssc.c"
 
 static int failures;
@@ -134,7 +135,7 @@ wire_format(void)
 	const uint8_t adsp[] = { 16, 1, 24, 1, 16, 1, 0, 1 };
 
 	wanted = 1u << LIGHT;
-	CHECK(hakios_ssc_slpi_open(&ops, 0) == 0);
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
 	CHECK(hakios_ssc_slpi_tick() == 0);
 	CHECK(sent_size == sizeof(expected) && !memcmp(expected, sent, sizeof(expected)));
 	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 1);
@@ -167,7 +168,7 @@ streams(void)
 	const uint8_t freq[] = { 13, 0, 0, 0x48, 0x42 }, value[] = { 10, 4, 0, 0, 0x48, 0x41 };
 	struct hakios_motion_sample *a = &ssc.motion.sample[ACCEL];
 
-	CHECK(hakios_ssc_slpi_open(&ops, 100) == 0);
+	CHECK(hakios_ssc_slpi_open(&ops, 100, HAKIOS_SSC_GIVE) == 0);
 	inline_reply = true;
 	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 1);
 	name("ambient_light", 0);
@@ -211,7 +212,7 @@ bad_frames(void)
 	size_t n;
 
 	wanted = 1u << LIGHT;
-	CHECK(hakios_ssc_slpi_open(&ops, 0) == 0);
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
 	CHECK(hakios_ssc_slpi_tick() == 0);
 	name("ambient_light", 3);
 	CHECK(ssc.motion.found == 0);
@@ -269,7 +270,7 @@ batch(void)
 	size_t n, record;
 
 	wanted = 1u << GYRO;
-	CHECK(hakios_ssc_slpi_open(&ops, 0) == 0);
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
 	server(NULL, false, 400, 1, 0, 5, 8);
 	server(NULL, true, 401, 1, 0, 5, 8);
 	CHECK(hakios_ssc_slpi_tick() == 0 && !sends);
@@ -299,22 +300,102 @@ batch(void)
 	hakios_ssc_slpi_close();
 }
 
+/* Only looked for: every sensor above is asked after, one at a time, and none is started or shown. */
+static void
+look_only(void)
+{
+	static const char *const types[] = { "ambient_light", "accel", "gyro", "mag", "proximity", "pedometer", "pickup" };
+	struct hakios_motion m;
+
+	wanted = 1u << ACCEL;
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_LOOK) == 0);
+	inline_reply = true;
+	for (unsigned i = 0; i < 7; i++) {
+		CHECK(hakios_ssc_slpi_tick() == 0 && sends == i + 1);
+		CHECK(!memcmp(sent + 49, types[i], strlen(types[i])));
+		name(types[i], i % 2 ? 0 : 3 + i);
+	}
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 7);
+	hakios_ssc_slpi_read(&m);
+	CHECK(m.found == (1u << LIGHT | 1u << GYRO | 1u << HAKIOS_MOTION_PROXIMITY | 1u << HAKIOS_MOTION_PICKUP) && !m.streaming);
+	CHECK(slpi_private());
+	hakios_ssc_slpi_close();
+	CHECK(!slpi_private() && opens == closes);
+}
+
+/* For the caller alone: the three stream whatever the system wants, and neither the sysctls nor the brightness has them. */
+static void
+try_alone(void)
+{
+	const uint8_t value[] = { 10, 4, 0, 0, 0x48, 0x41 }, accel[] = { 13, 0, 0, 0x80, 0x3f, 13, 0, 0, 0, 0xc0, 13, 0, 0, 0x40, 0x40 };
+	struct sysctl_req req = { 0 };
+	struct hakios_motion m, shown;
+	static struct hakios_motion_ring ring;
+
+	wanted = 0;
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_TRY) == 0);
+	inline_reply = true;
+	CHECK(hakios_ssc_slpi_tick() == 0);
+	name("ambient_light", 7);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 2 && sent[33] == 2 && sent[34] == 2);
+	CHECK(hakios_ssc_slpi_tick() == 0);
+	name("accel", 5);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 4 && sent[33] == 1 && sent[34] == 2);
+	deliver(7, 1025, value, sizeof(value));
+	deliver(5, 1025, accel, sizeof(accel));
+	hakios_ssc_slpi_read(&m);
+	CHECK(m.sample[LIGHT].count == 1 && m.sample[ACCEL].count == 1 && m.streaming == (1u << LIGHT | 1u << ACCEL));
+	CHECK(reports == 0);
+	memset(&shown, 0xee, sizeof(shown));
+	req.oldptr = &shown;
+	req.oldlen = sizeof(shown);
+	CHECK(sysctl_motion(NULL, NULL, 0, &req) == 0);
+	CHECK(shown.version == HAKIOS_MOTION_VERSION && !shown.found && !shown.streaming && !shown.sample[ACCEL].count && !shown.sample[ACCEL].v[0]);
+	memset(&ring, 0xee, sizeof(ring));
+	req = (struct sysctl_req){ .oldptr = &ring, .oldlen = sizeof(ring) };
+	CHECK(sysctl_motion_ring(NULL, NULL, 0, &req) == 0 && ring.version == HAKIOS_MOTION_VERSION && !ring.count[ACCEL] && !ring.sample[ACCEL][0].v[0]);
+	hakios_ssc_slpi_say("now");
+	CHECK(logged("accelerometer 1.000 -2.000 3.000 m/s2 (1)") && logged("light 12.500 lux (1)"));
+	hakios_ssc_slpi_close();
+}
+
+/* A hub that answers with the client number 0 has not told one: its reports, under another, are taken. */
+static void
+no_client_number(void)
+{
+	const uint8_t value[] = { 10, 4, 0, 0, 0x48, 0x41 };
+	uint8_t reply[] = { 2, 1, 0, 0x20, 0, 18, 0, 2, 4, 0, 0, 0, 0, 0, 0x10, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+	wanted = 1u << LIGHT;
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
+	CHECK(hakios_ssc_slpi_tick() == 0);
+	receive(NULL, 5, 8, reply, sizeof(reply));
+	CHECK(!hub.pending && !hub.have_client);
+	name("ambient_light", 7);               /* (its reports are for client 42) */
+	CHECK(ssc.motion.found == 1u << LIGHT && hakios_ssc_slpi_tick() == 0);
+	reply[1] = 2;
+	receive(NULL, 5, 8, reply, sizeof(reply));
+	deliver(7, 1025, value, sizeof(value));
+	CHECK(reports == 1 && light == 12500);
+	hakios_ssc_slpi_close();
+}
+
 static void
 ownership(void)
 {
 	CHECK(hakios_ssc_slpi_tick() == ENXIO);
-	CHECK(hakios_ssc_slpi_open(NULL, 1) == EINVAL && hakios_ssc_slpi_open(&ops, 101) == EINVAL);
+	CHECK(hakios_ssc_slpi_open(NULL, 1, HAKIOS_SSC_GIVE) == EINVAL && hakios_ssc_slpi_open(&ops, 101, HAKIOS_SSC_GIVE) == EINVAL);
 	ssc.runs = true;
-	CHECK(hakios_ssc_slpi_open(&ops, 0) == EBUSY && !opens);
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == EBUSY && !opens);
 	ssc.runs = false;
 	ssc.port = &endpoint;
-	CHECK(hakios_ssc_slpi_open(&ops, 0) == EBUSY && !opens);
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == EBUSY && !opens);
 	ssc.port = NULL;
 	lookup_error = EIO;
-	CHECK(hakios_ssc_slpi_open(&ops, 1) == EIO && closes == 1 && !endpoint.live);
+	CHECK(hakios_ssc_slpi_open(&ops, 1, HAKIOS_SSC_GIVE) == EIO && closes == 1 && !endpoint.live);
 	lookup_error = 0;
-	CHECK(hakios_ssc_slpi_open(&ops, 1) == 0);
-	CHECK(hakios_ssc_slpi_open(&ops, 2) == EBUSY && slpi.light_hz == 1 && opens == 2);
+	CHECK(hakios_ssc_slpi_open(&ops, 1, HAKIOS_SSC_GIVE) == 0);
+	CHECK(hakios_ssc_slpi_open(&ops, 2, HAKIOS_SSC_GIVE) == EBUSY && slpi.light_hz == 1 && opens == 2);
 	boot_args = "sensors=1";
 	hakios_ssc_dsp_up(&ops);
 	hakios_ssc_dsp_down();
@@ -337,7 +418,7 @@ ownership(void)
 	hakios_ssc_slpi_close();
 	hakios_ssc_slpi_close();
 	CHECK(opens == closes && !endpoint.live);
-	CHECK(hakios_ssc_slpi_open(&ops, 0) == 0);
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
 	CHECK(hakios_ssc_slpi_tick() == 0 && hub.pending == 512);
 	hakios_ssc_slpi_close();
 	CHECK(opens == closes && !endpoint.live && !hub.pending);
@@ -348,7 +429,8 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "wire_format", wire_format }, { "streams", streams }, { "bad_frames", bad_frames },
-		{ "batch", batch }, { "ownership", ownership },
+		{ "batch", batch }, { "ownership", ownership }, { "look_only", look_only }, { "try_alone", try_alone },
+		{ "no_client_number", no_client_number },
 	};
 
 	if (argc < 2) {

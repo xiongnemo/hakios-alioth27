@@ -78,12 +78,18 @@ void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport);
 void hakios_ssc_dsp_down(void);
 /* K40 SLPI only. Supply a live router until close. An existing SSC owner makes open return EBUSY.
  * light_hz is 0 for change notifications or 1..100 Hz. Accel and gyro run at 50 Hz when wanted.
+ * What it is for: LOOK asks the hub which of the sensors above it has and starts none. TRY streams the light,
+ * accelerometer and gyroscope for the caller alone (hakios_ssc_slpi_read(), _say()): the sysctls stay empty and the
+ * brightness hears nothing. GIVE has them for the system: what sensors_wanted says streams, and the sysctls have it.
  * Tick on a worker (e.g. every 100 ms), outside QRTR callbacks. It may send one request or return a
  * transient error such as ETIMEDOUT. Keep ticking for retries. Close before retiring the router.
  * None of these starts the DSP or a thread. The existing motion, motion_ring and sensors_wanted apply. */
-int hakios_ssc_slpi_open(const struct hakios_qrtr_ops *transport, uint32_t light_hz);
+enum hakios_ssc_slpi_use { HAKIOS_SSC_LOOK, HAKIOS_SSC_TRY, HAKIOS_SSC_GIVE };
+int hakios_ssc_slpi_open(const struct hakios_qrtr_ops *transport, uint32_t light_hz, enum hakios_ssc_slpi_use use);
 int hakios_ssc_slpi_tick(void);
 void hakios_ssc_slpi_close(void);
+void hakios_ssc_slpi_read(struct hakios_motion *motion);        /* what there is so far, whatever it is for */
+void hakios_ssc_slpi_say(const char *when);                     /* the same in the log, in a line */
 /* The sensors' domain on the audio DSP served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
 void hakios_fastrpc_dsp_up(void);
 void hakios_fastrpc_dsp_down(void);
