@@ -291,6 +291,13 @@ table(void)
 		CHECK(!(b->features & HAKIOS_HAS_SPEAKER_AW88261) || (b->speaker.sda != b->speaker.scl &&
 		    b->speaker.address[0] != 0 && b->speaker.address[1] != 0 && b->speaker.address[0] != b->speaker.address[1]),
 		    "%s: the speaker amplifiers' driver without their bus and addresses", b->name);
+		CHECK(!(b->features & HAKIOS_HAS_SPEAKER_CS35L41) || (b->speaker.sda != b->speaker.scl && b->speaker.address[0] != 0 &&
+		    b->speaker.address[1] != 0 && b->speaker.address[0] != b->speaker.address[1] && b->speaker.reset != b->speaker.sda &&
+		    b->speaker.reset != b->speaker.scl && b->speaker.sound_pin[0] != b->speaker.sound_pin[1] && b->speaker.sound_function != 0 &&
+		    b->speaker.mi2s <= 3 && b->speaker.mi2s_line <= 3 && b->pins.tlmm != 0 && b->smmu.apps != 0 && b->smmu.audio_stream[0] != 0),
+		    "%s: the CS35L41's driver without their bus, reset, interface or the DSP's stream", b->name);
+		CHECK((b->features & (HAKIOS_HAS_SPEAKER_AW88261 | HAKIOS_HAS_SPEAKER_CS35L41)) != (HAKIOS_HAS_SPEAKER_AW88261 | HAKIOS_HAS_SPEAKER_CS35L41),
+		    "%s: two kinds of amplifiers for the one speaker { }", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_TORCH_PM8350C) || (b->torch.flash != 0 && b->torch.temp_alarm != 0),
 		    "%s: the flashlight's driver without its peripherals", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_DDR_RPMH) || (b->rpmh.cmd_db != 0 && b->rpmh.cmd_db_size != 0 && b->rpmh.rsc != 0 &&

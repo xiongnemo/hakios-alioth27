@@ -18,6 +18,8 @@
 
 - `fs/apfs/libdeflate/` (the tree's `bsd/miscfs/apfs/libdeflate/`), `apfs_deflate.c`: libdeflate, MIT (Eric Biggers; Google LLC)
 - `fs/apfs/libzbitmap/`, `apfs_zbitmap.c`: libzbitmap, GPL-2.0+ OR MIT, taken under MIT (Corellium LLC)
+- `drivers/board/cs35l41_otp.h`: where the CS35L41 amplifier's fuses go, two tables of Linux's `cs35l41-tables.c`,
+  GPL-2.0-only (Cirrus Logic, Inc.)
 
 ## Linux
 
@@ -70,6 +72,12 @@ arm64e CPU subtype for the files theos' ld64 links (`darwin/userland/env.sh`), a
 `drivers/board/adreno.c` (the firmware prefix, the A650's clock controller without the hub, its debug selectors, the
 3D core's stream match with mask 0x401; `smmu-size`, `gcc-xo-div4-cbcr`): its commits, taken with their author on the
 branch of the Redmi K40 (`arch/arm64/boot/dts/alioth`).
+
+The Redmi K40's speakers (`drivers/board/speaker_cs35l41.h`, `drivers/board/cs35l41_core.h`, the MI2S side of
+`drivers/board/sound.c`): from the iOS 16.5 port of the phone (https://github.com/xiongnemo/hakios-alioth), whose code for
+these amplifiers began as that of the Mi 10 (umi) port of JopangJovan (https://github.com/JopangJovan). The amplifiers'
+sequences are those of Cirrus Logic's driver, as Linux and Xiaomi's kernel for these phones have it. The firmware, tuning and
+calibration are each phone's own and not here.
 
 The Galaxy S20 FE (r8q, SM8250) port of LeSteakDePoulet (https://github.com/LeSteakDePoulet, its kernel fork of this
 tree, branch r8q-stm-fts): the UBWC registers computed from the board's highest bank bit (`drivers/board/adreno.c`,

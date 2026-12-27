@@ -63,8 +63,8 @@ void hakios_camera_init(void);         /* boot-arg cam=N: the phone's cameras (b
 void hakios_camera_quiesce(void);      /* whatever of them was switched on, off: at the run's end and on a panic's way out */
 
 /*
- * The phone's speakers (bsd/dev/board/speaker.c): its two Awinic amplifiers, set up as
- * Android's driver sets them up, from Android's own configuration file (see there).
+ * The phone's speakers (bsd/dev/board/speaker.c): its two amplifiers, Awinic's or Cirrus's, set up as
+ * Android's driver sets them up, from Android's own files (see there; `acf' is the Awinic ones' alone).
  */
 bool hakios_speaker_prepare(const uint8_t *acf, uint64_t size);       /* found, reset, configured: powered down, muted */
 bool hakios_speaker_start(void);       /* powered up and unmuted at the lowest volume: only while the I2S clock runs */
@@ -73,6 +73,9 @@ bool hakios_speaker_healthy(void);     /* no fault reported; on one, both are po
 void hakios_speaker_stop(void);        /* faded out, muted, powered down, in Android's order; after a power-down at once
                                          * that did not read back, that tried again */
 void hakios_speaker_quiesce(void);     /* powered down at once, without sleeping: on a panic's way out */
+void hakios_speaker_abort(void);       /* the sound is being taken down: a preparing on its way gives up, and none begins */
+void hakios_speaker_shutdown(void);    /* at the sound's end: stopped, and the amplifiers' reset pin, if they have one, as found */
+bool hakios_speaker_calibrated(void);  /* the amplifiers' own protection has the speakers' calibration (CS35L41, once prepared) */
 /* the amplifiers' own temperature and battery voltage read (every second while they play): the reduction they call for */
 uint32_t hakios_speaker_monitor(bool tell);
 

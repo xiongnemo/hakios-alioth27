@@ -381,7 +381,7 @@ Stated plainly, so nobody finds out the hard way:
   - in the SoC file: where the blocks are (`pins { }`, `clocks { }`, `rpmh { }`, `ipc { }`, `lpass { }`,
     `camera { }`), the LPASS pins of the microphones' SoundWire (`lpass { }` `swr-tx-pins`), and the
     SMMU streams the parts' DMA comes in on (`smmu { }` `audio-stream`, `wifi-stream`, `camera-stream`);
-  - in the board file: the speakers' bus, addresses and sound pins and the TDM interface
+  - in the board file: the speakers' bus, addresses and sound pins and the TDM or MI2S interface
     (`speaker { }`), the codec's reset (`mic { }`), the radio's pins, supplies and firmware files
     (`wifi { }`), and the cameras (`camera { }`: the PMIC that feeds them, and a `sensor@N` node for each
     sensor with its chip, its pins, its MCLK, its CSI receiver, its supplies and its lens motor's).

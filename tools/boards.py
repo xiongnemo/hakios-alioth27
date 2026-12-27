@@ -158,7 +158,8 @@ BOARD_SCHEMA = {
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
-                'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
+                'sound_pins': ([int], True), 'sound_function': (int, True), 'data_function': (int, False), 'tdm': (int, False),
+                'mi2s': (int, False), 'mi2s_line': (int, False), 'reset': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'fuel_gauge': {'charge': (int, True), 'info': (int, True), 'charger': (int, True), 'usb': (int, True),
@@ -203,13 +204,13 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  # for a part's supply, and give a device its addresses in the SMMU
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
-                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
+                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-cs35l41': ('pins', 'smmu'), 'haptic-aw86927': ('pins',),
                  'haptic-aw8697': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'slpi': ('rpmh', 'ipc'), 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
-STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
+STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-cs35l41': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
 WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
@@ -230,6 +231,7 @@ FEATURE_BOOTARGS = {
     'touch-ft3658u': 'touchscreen=1',
     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
+    'speaker-cs35l41': 'speaker_probe=N looks; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
     'haptic-aw8697': 'haptic=N',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
@@ -246,11 +248,14 @@ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'came
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'slpi': 'slpi', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'battery-fg-gen4': 'fuel_gauge',
-                          'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
+# ... and what one kind of amplifiers' driver uses of [speaker] beyond what either needs; a board lists one kind
+SPEAKER_NEEDS = {'speaker-cs35l41': ('mi2s', 'mi2s_line', 'reset')}
+SPEAKER_CHIPS = ('speaker-aw88261', 'speaker-cs35l41')
 # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
 TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06')
 # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
@@ -358,6 +363,9 @@ def feature_needs(feature, board, soc):
     touch = board.get('touch')
     if isinstance(touch, dict) and any(key not in touch for key in TOUCH_NEEDS.get(feature, ())):
         needs.append(' and '.join(key for key in TOUCH_NEEDS[feature] if key not in touch) + ' in [touch] of the board file')
+    amplifiers = board.get('speaker')
+    if isinstance(amplifiers, dict) and any(key not in amplifiers for key in SPEAKER_NEEDS.get(feature, ())):
+        needs.append(' and '.join(key for key in SPEAKER_NEEDS[feature] if key not in amplifiers) + ' in [speaker] of the board file')
     wired = board.get('touch_i2c')
     if feature == 'touch-ft5x06' and isinstance(wired, dict) and ('io_supply' in wired or 'analog_supply' in wired) and \
             'rpmh' not in soc:
@@ -396,7 +404,8 @@ def feature_requirements(feature):
     of_board = {}
     section = FEATURE_NEEDS_OF_BOARD.get(feature)
     if section:
-        of_board[section] = [key for key, (_, needed) in BOARD_SCHEMA[section].items() if needed] + list(TOUCH_NEEDS.get(feature, ()))
+        of_board[section] = [key for key, (_, needed) in BOARD_SCHEMA[section].items() if needed] + \
+            list(TOUCH_NEEDS.get(feature, ())) + list(SPEAKER_NEEDS.get(feature, ()))
     if feature == 'wifi-wcn6750':
         of_board['wifi'] = ['radio_model', 'dsp_memory', 'dsp_memory_size']
     return of_soc, of_board
@@ -809,9 +818,23 @@ def load(problems=None):
         amps = data.get('speaker')
         if amps is not None:
             wires = [amps['sda'], amps['scl']] + list(amps['interrupts']) + list(amps['sound_pins'])
-            if len(amps['interrupts']) != 2 or len(amps['sound_pins']) != 4 or any(not 0 <= pin <= 255 for pin in wires) or \
+            if 'mi2s' in amps:
+                wires += [amps['reset']] if 'reset' in amps else []
+                if len(amps['interrupts']) != 2 or len(amps['sound_pins']) != 3 or any(not 0 <= pin <= 255 for pin in wires) or \
+                        len(set(wires)) != len(wires):
+                    problems.add(f'{rel} [speaker]', 'sda, scl, reset, the two interrupts and, on an MI2S interface, three sound_pins (bit clock, '
+                                 'word select, data out) are different pins of the SoC, 0 to 255')
+                if not 0 <= amps['mi2s'] <= 3 or not 0 <= amps.get('mi2s_line', 0) <= 3:
+                    problems.add(f'{rel} [speaker]', 'mi2s is the MI2S interface, 0 the primary to 3 the quaternary, and mi2s_line its data line, 0 to 3')
+                if 'tdm' in amps:
+                    problems.add(f'{rel} [speaker]', 'tdm and mi2s: the amplifiers are on one interface of the two kinds')
+            elif len(amps['interrupts']) != 2 or len(amps['sound_pins']) != 4 or any(not 0 <= pin <= 255 for pin in wires) or \
                     len(set(wires)) != len(wires):
                 problems.add(f'{rel} [speaker]', 'sda, scl, the two interrupts and the four sound_pins are eight different pins of the SoC, 0 to 255')
+            if not 0 <= amps.get('data_function', 0) <= 15:
+                problems.add(f'{rel} [speaker]', 'data_function is one of the data pin\'s functions, 1 to 15')
+            if 'speaker-aw88261' in data['features'] and 'mi2s' in amps:
+                problems.add(f'{rel} [speaker]', 'the AW88261 are driven on a TDM interface: leave mi2s out')
             if not 0 <= amps.get('tdm', 0) <= 4:
                 problems.add(f'{rel} [speaker]', 'tdm is the TDM interface: 0 the primary, 1 the secondary, 2 the tertiary, 3 the quaternary, '
                              '4 the quinary')
@@ -913,6 +936,9 @@ def load(problems=None):
         if all(chip in data.get('features', []) for chip in IMU_CHIPS):
             problems.add(rel, 'features "' + '" and "'.join(IMU_CHIPS) + '" are two chips for the one [imu]: a board has one motion '
                          'sensor, list the one it has')
+        if all(chip in data.get('features', []) for chip in SPEAKER_CHIPS):
+            problems.add(rel, 'features "' + '" and "'.join(SPEAKER_CHIPS) + '" are two kinds of amplifiers for the one [speaker]: list the one '
+                         'the board has')
         if sum(chip in data.get('features', []) for chip in TOUCH_CHIPS) > 1:
             problems.add(rel, 'features "' + '", "'.join(chip for chip in TOUCH_CHIPS if chip in data['features']) +
                          '" are drivers of different touch controllers: a board has one, list the one it has')
@@ -1240,11 +1266,14 @@ def table_text(socs, boards):
             ]
         amps = board.get('speaker')
         if amps:
+            # (an MI2S interface's three pins in the four's places, none for data in)
+            sound_pins = amps['sound_pins'] if 'mi2s' not in amps else amps['sound_pins'][:2] + [0] + amps['sound_pins'][2:]
+            more = ''.join(f', .{key} = {amps[key]}' for key in ('data_function', 'mi2s', 'mi2s_line', 'reset') if key in amps)
             out.append(f'\t\t.speaker = {{ .sda = {amps["sda"]}, .scl = {amps["scl"]}, '
                        f'.address = {{ {amps["addresses"][0]:#04x}, {amps["addresses"][1]:#04x} }}, '
                        f'.interrupt = {{ {amps["interrupts"][0]}, {amps["interrupts"][1]} }},\n\t\t\t'
-                       f'.sound_pin = {{ {", ".join(str(pin) for pin in amps["sound_pins"])} }}, '
-                       f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)} }},')
+                       f'.sound_pin = {{ {", ".join(str(pin) for pin in sound_pins)} }}, '
+                       f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)}{more} }},')
         torch = board.get('torch')
         if torch:
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')

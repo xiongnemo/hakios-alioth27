@@ -9,7 +9,9 @@
  * what the boot chain set up for somebody else is left alone, and so is what somebody took after it was put back;
  * once the amplifiers are given up on, none of what Darwin plays goes to the DSP; a period whose write could not
  * be sent is written again; and the amplifiers are neither stopped in the middle of the sound by a write that
- * comes as the watcher looks, nor turned up by Darwin turning its volume down.
+ * comes as the watcher looks, nor turned up by Darwin turning its volume down. On a board with two CS35L41: the
+ * MI2S interface's three pins and its port as the DSP is told of it, the levels from the pins to the tone, the
+ * first sound held back for the amplifiers, these set up again after a fault, and how loud they may be.
  *
  *   sound_driver_test SCENARIO
  */
@@ -21,8 +23,8 @@ extern char log_text[];
 
 /* ---- the pin controller: what was written where, and two pins that toggle ---------------------------- */
 
-#define TLMM_SIZE       0x100000u
-static uint32_t pin_regs[TLMM_SIZE / 4];
+#define PINS_BYTES      0x100000u
+static uint32_t pin_regs[PINS_BYTES / 4];
 static vm_offset_t tlmm_at;             /* where the driver mapped it (the fake maps a block at its address) */
 static unsigned toggling[2] = { ~0u, ~0u }, reads[2];
 static unsigned written_cfg[256], written_io[256];
@@ -60,7 +62,7 @@ hakios_test_rd(vm_offset_t address)
 			return reads[i]++ & 1;          /* a pin that changes at every read */
 		}
 	}
-	return offset < TLMM_SIZE ? pin_regs[offset / 4] : 0;
+	return offset < PINS_BYTES ? pin_regs[offset / 4] : 0;
 }
 
 void
@@ -79,7 +81,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		}
 		return;
 	}
-	if (offset < TLMM_SIZE) {
+	if (offset < PINS_BYTES) {
 		pin_regs[offset / 4] = value;
 		if (offset % 0x1000 == 0) {
 			written_cfg[offset / 0x1000]++;
@@ -125,7 +127,8 @@ struct fake_lock hakios_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
 enum dsp_answer { DSP_RESULT, DSP_SILENT, DSP_OWN_ANSWER, DSP_ANOTHER_RESULT };
 static struct { enum dsp_answer how; uint32_t status; } dsp_script[16];
 static unsigned dsp_put, dsp_asked;
-static struct { uint8_t service; uint16_t port; uint32_t opcode; } dsp_heard[16];
+static struct { uint8_t service; uint16_t port; uint32_t opcode; uint8_t payload[80]; } dsp_heard[64];
+static bool dsp_whole;                  /* every command answered as the DSP does, every period given back at once */
 
 static void
 dsp_will(enum dsp_answer how, uint32_t status)
@@ -140,23 +143,38 @@ static volatile bool writes_refused;
 static volatile unsigned writes_tried, writes_sent;
 
 bool
-hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token __unused, uint32_t opcode, const void *payload __unused,
-    uint32_t length __unused, uint32_t wait_ms __unused, struct hakios_apr_answer *answer)
+hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload,
+    uint32_t length, uint32_t wait_ms __unused, struct hakios_apr_answer *answer)
 {
 	unsigned n;
 
 	if (opcode == ASM_DATA_CMD_WRITE_V2) {
+		const uint32_t done[4] = { 0 };
+
 		writes_tried++;
 		writes_sent += !writes_refused;
+		if (dsp_whole) {
+			events(APR_SVC_ASM, 0, ASM_DATA_EVENT_WRITE_DONE_V2, token, done, sizeof(done));
+		}
 		return !writes_refused;
 	}
-	n = dsp_asked++ % 16;
-
+	n = dsp_asked++;
+	if (n >= sizeof(dsp_heard) / sizeof(dsp_heard[0])) {
+		return false;
+	}
 	dsp_heard[n].service = service;
 	dsp_heard[n].port = port;
 	dsp_heard[n].opcode = opcode;
+	if (payload != NULL) {
+		memcpy(dsp_heard[n].payload, payload, length < sizeof(dsp_heard[n].payload) ? length : sizeof(dsp_heard[n].payload));
+	}
 	memset(answer, 0, sizeof(*answer));
-	switch (dsp_script[n].how) {
+	if (dsp_whole && (opcode == ASM_CMD_SHARED_MEM_MAP_REGIONS || opcode == ADM_CMD_DEVICE_OPEN_V5)) {
+		answer->opcode = opcode == ADM_CMD_DEVICE_OPEN_V5 ? ADM_CMDRSP_DEVICE_OPEN_V5 : ASM_CMDRSP_SHARED_MEM_MAP_REGIONS;
+		answer->length = 8;
+		return true;
+	}
+	switch (n < sizeof(dsp_script) / sizeof(dsp_script[0]) ? dsp_script[n].how : DSP_RESULT) {
 	case DSP_SILENT:
 		return false;
 	case DSP_OWN_ANSWER:
@@ -167,8 +185,8 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token __unused, uint32_
 	case DSP_ANOTHER_RESULT:
 		answer->opcode = APR_BASIC_RSP_RESULT;
 		answer->length = 8;
-		answer->words[0] = dsp_script[n].how == DSP_ANOTHER_RESULT ? opcode + 1 : opcode;
-		answer->words[1] = dsp_script[n].status;
+		answer->words[0] = n < sizeof(dsp_script) / sizeof(dsp_script[0]) && dsp_script[n].how == DSP_ANOTHER_RESULT ? opcode + 1 : opcode;
+		answer->words[1] = n < sizeof(dsp_script) / sizeof(dsp_script[0]) ? dsp_script[n].status : 0;
 		return true;
 	}
 	return false;
@@ -183,10 +201,13 @@ void hakios_adsp_fw_free(const uint8_t *data __unused, uint64_t size __unused) {
 static volatile bool start_held, in_guard, speakers_play;
 static volatile unsigned speaker_stops;
 static volatile uint32_t least_asked = UINT32_MAX;
-bool hakios_speaker_prepare(const uint8_t *acf __unused, uint64_t size __unused) { return false; }
+static volatile bool speakers_prepare;          /* preparing them comes to its end */
+static volatile unsigned speaker_prepares, speaker_starts;
+bool hakios_speaker_prepare(const uint8_t *acf __unused, uint64_t size __unused) { speaker_prepares++; return speakers_prepare; }
 bool
 hakios_speaker_start(void)
 {
+	speaker_starts++;
 	for (int ms = 0; start_held && !in_guard && ms < 5000; ms++) {
 		usleep(1000);
 	}
@@ -203,6 +224,12 @@ hakios_speaker_volume(uint32_t level_below, uint32_t step_ms __unused)
 bool hakios_speaker_healthy(void) { return speakers_play; }
 void hakios_speaker_stop(void) { speaker_stops++; }
 void hakios_speaker_quiesce(void) { }
+static unsigned speakers_shut_at;       /* how many commands the DSP had heard when they were shut down */
+void hakios_speaker_shutdown(void) { speakers_shut_at = dsp_asked; hakios_speaker_stop(); }
+static volatile unsigned speaker_aborts;
+void hakios_speaker_abort(void) { speaker_aborts++; }
+static bool speakers_calibrated;
+bool hakios_speaker_calibrated(void) { return speakers_calibrated; }
 uint32_t hakios_speaker_monitor(bool tell __unused) { return 0; }
 void hakios_guard_configure(bool hpf __unused, uint32_t gain __unused) { }
 /* the level the guard was last told; a period in the guard can be held there until the guard is told it is silent */
@@ -831,6 +858,249 @@ far_under_and_darwin_under_that(void)
 	pthread_join(thread, NULL);
 }
 
+/* ---- two CS35L41 on an MI2S interface (phone-i2c's: the quaternary, SD0) ------------------------------------------------------- */
+
+static void
+cs35l41_phone(void)
+{
+	board = "phone-i2c";
+	start();
+	tlmm.size = (uint32_t)TLMM_SIZE;
+	cirrus = hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41);
+	CHECK(cirrus, "(the test phone lists them)");
+	pause_ms = 0;
+}
+
+/* three pins, the data's with a function of its own; no fourth is touched (pin 0, which the board does not give), and
+ * all are given back */
+static void
+the_mi2s_pins(void)
+{
+	static const struct { unsigned pin; uint32_t cfg, io; } wanted[] = { { 90, 2u << 2 | 3u << 6 | 1u << 9, 2 }, { 91, 2u << 2 | 3u << 6 | 1u << 9, 2 },
+		                                                              { 92, 5u << 2 | 3u << 6, 0 } };
+
+	cs35l41_phone();
+	for (unsigned i = 0; i < 3; i++) {
+		pin_regs[0x1000 * wanted[i].pin / 4] = 0x1;
+	}
+	pins_on();
+	for (unsigned pin = 0; pin < 256; pin++) {
+		const bool ours = pin >= 90 && pin <= 92;
+
+		CHECK(written_cfg[pin] == (ours ? 1u : 0u) && written_io[pin] == (ours ? 1u : 0u), "pin %u: %u, %u", pin, written_cfg[pin], written_io[pin]);
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		CHECK(pin_regs[0x1000 * wanted[i].pin / 4] == wanted[i].cfg && pin_regs[0x1000 * wanted[i].pin / 4 + 1] == wanted[i].io, "pin %u: %#x %#x",
+		    wanted[i].pin, pin_regs[0x1000 * wanted[i].pin / 4], pin_regs[0x1000 * wanted[i].pin / 4 + 1]);
+	}
+	pins_off();
+	for (unsigned i = 0; i < 3; i++) {
+		CHECK(pin_regs[0x1000 * wanted[i].pin / 4] == 0x1, "pin %u given back: %#x", wanted[i].pin, pin_regs[0x1000 * wanted[i].pin / 4]);
+	}
+	CHECK(written_cfg[0] == 0, "and pin 0 never touched");
+}
+
+/* what the DSP is told: the port's shape, the bit clock, the start; no TDM group; and at the end the port's stop, the clock off */
+static void
+the_mi2s_port(void)
+{
+	struct afe_i2s i2s;
+	struct afe_clock_set clock;
+
+	cs35l41_phone();
+	CHECK(afe_on() && dsp_asked == 3, "three commands: %u", dsp_asked);
+	memcpy(&i2s, dsp_heard[0].payload + 16 + sizeof(struct afe_param), sizeof(i2s));
+	CHECK(dsp_heard[0].opcode == AFE_PORT_CMD_SET_PARAM_V2 && *(uint16_t *)dsp_heard[0].payload == 0x1006 &&
+	    ((struct afe_param *)(dsp_heard[0].payload + 16))->param == AFE_PARAM_ID_I2S_CONFIG, "the shape of port 0x1006 first: %#x of %#x",
+	    dsp_heard[0].opcode, *(uint16_t *)dsp_heard[0].payload);
+	CHECK(i2s.version == 1 && i2s.bits == 16 && i2s.line == 1 && i2s.channels == 1 && i2s.word_select == 1 && i2s.rate == 48000 &&
+	    i2s.data_format == 0, "stereo of 16 bits on SD0: %u %u %u", i2s.bits, i2s.line, i2s.channels);
+	memcpy(&clock, dsp_heard[1].payload + 16 + sizeof(struct afe_param), sizeof(clock));
+	CHECK(dsp_heard[1].opcode == AFE_SVC_CMD_SET_PARAM && clock.id == 0x106 && clock.hz == 1536000 && clock.attribute == 1 && clock.enable == 1,
+	    "its bit clock, not inverted: %#x at %u, %u", clock.id, clock.hz, clock.attribute);
+	CHECK(dsp_heard[2].opcode == AFE_PORT_CMD_DEVICE_START && *(uint16_t *)dsp_heard[2].payload == 0x1006 && port_on && !group_on, "and the start");
+	afe_off();
+	memcpy(&clock, dsp_heard[4].payload + 16 + sizeof(struct afe_param), sizeof(clock));
+	CHECK(dsp_asked == 5 && dsp_heard[3].opcode == AFE_PORT_CMD_DEVICE_STOP && *(uint16_t *)dsp_heard[3].payload == 0x1006 &&
+	    clock.id == 0x106 && clock.enable == 0, "stopped, the clock off: %u commands", dsp_asked);
+	CHECK(logged("port 0x1006, data line SD0, its bit clock 0x106"), "said: %s", log_text);
+}
+
+/* sound=1 to 3, from the DSP's coming up to the end of the level: what each does with the amplifiers, and in which order all is undone */
+static void
+the_levels_on_cs35l41(void)
+{
+	static const char *const args[] = { "", "sound=1 sound_secs=0 sound_pause=0", "sound=2 sound_secs=1 sound_pause=0",
+		                            "sound=3 sound_secs=3 sound_pause=0 sound_below=8" };
+	const unsigned asked = (unsigned)atoi(getenv("SOUND_CASE")) + 1;
+	unsigned stopped = 0;
+
+	board = "phone-i2c";
+	tlmm_at = hakios_board()->pins.tlmm;
+	toggling[0] = 90;
+	toggling[1] = 91;
+	*smmu(SMMU_AT + SMMU_IDR0) = 16;
+	*smmu(SMMU_AT + SMMU_IDR1) = 6u << 28 | 8;
+	dsp_whole = speakers_prepare = speakers_play = true;
+	boot_args = args[asked];
+	hakios_sound_dsp_up();
+	WAIT_FOR(logged("LEVEL DONE") || logged("STOPPED SHORT"), 20000);
+	CHECK(logged("sound: LEVEL DONE") && logged("THE MI2S CLOCK AND WORD SELECT RUN at the pins"), "level %u: done: %s", asked, log_text);
+	CHECK(speaker_prepares == (asked == 3) && speaker_starts == (asked == 3), "level %u: the amplifiers set up %u times, started %u times", asked,
+	    speaker_prepares, speaker_starts);
+	CHECK(least_asked == UINT32_MAX, "level %u: and left at the level they start at, whatever sound_below says: %u", asked, least_asked);
+	CHECK(asked == 1 || writes_sent > 8, "level %u: a tone written: %u periods", asked, writes_sent);
+	CHECK(asked != 3 || (logged("and the amplifiers, for 1 s") && logged("THE TONE PLAYS NOW for 1 s, quietly")), "level %u: a second of it: %s", asked,
+	    log_text);
+	for (unsigned i = 0; i < dsp_asked && i < 64; i++) {
+		stopped = dsp_heard[i].opcode == AFE_PORT_CMD_DEVICE_STOP ? i : stopped;
+	}
+	CHECK(stopped != 0 && speakers_shut_at <= stopped && speaker_aborts != 0, "level %u: the amplifiers shut down (at %u) before their clock stops (at %u)",
+	    asked, speakers_shut_at, stopped);
+	CHECK(pin_regs[0x1000 * 90 / 4] == 0 && *smmu(SMMU_AT + SMMU_SMR(0)) == 0, "level %u: pins and SMMU as they were found", asked);
+	CHECK(logged("everything of the sound's is stopped and put back"), "level %u: said: %s", asked, log_text);
+}
+
+/*
+ * The amplifiers off, Darwin's first sound waits for them: silence goes out for amp_lead_ms while the ring keeps it, then
+ * it comes whole; what the ring lags after that is won back from silence, and no sound is ever dropped.
+ */
+static void
+a_first_sound_waits(void)
+{
+	static int16_t periods[4096 * 2 / 2] __attribute__((aligned(4096))), sound[2 * PERIOD_FRAMES], quiet[2 * PERIOD_FRAMES];
+	unsigned waited = 0;
+	bool whole = true;
+
+	for (unsigned i = 0; i < 2 * PERIOD_FRAMES; i++) {
+		sound[i] = (int16_t)(1000 + i);
+	}
+	buffer = (vm_offset_t)periods;
+	lead_ms = 40;
+	CHECK(darwin_sink(sound, PERIOD_FRAMES) == PERIOD_FRAMES, "Darwin plays");
+	while (waited < 100) {
+		period_fill_darwin(0);
+		if (!all_silence(periods)) {
+			break;
+		}
+		waited++;
+		usleep(20000);
+	}
+	CHECK(waited >= 1 && waited <= 3, "two periods of silence or so first: %u", waited);
+	for (unsigned i = 0; i < 2 * PERIOD_FRAMES; i++) {
+		whole &= periods[i] == sound[i];
+	}
+	CHECK(whole && lag_frames == waited * PERIOD_FRAMES, "then the sound, whole: %d %d; %u behind", periods[0], periods[1], lag_frames);
+	guard_on = true;                        /* (the amplifiers are up: more sound does not wait) */
+	CHECK(darwin_sink(sound, PERIOD_FRAMES) == PERIOD_FRAMES && darwin_sink(sound, PERIOD_FRAMES) == PERIOD_FRAMES, "more of it");
+	period_fill_darwin(0);
+	CHECK(periods[0] == sound[0] && periods[2 * PERIOD_FRAMES - 1] == sound[2 * PERIOD_FRAMES - 1] && dropped_silence == 0,
+	    "none of it is dropped to catch up: %d", periods[0]);
+	period_fill_darwin(0);
+	for (unsigned i = 0; i < waited + 1; i++) {
+		CHECK(darwin_sink(quiet, PERIOD_FRAMES) == PERIOD_FRAMES, "silence comes");
+	}
+	period_fill_darwin(0);
+	CHECK(lag_frames == 0 && ring_head == ring_tail, "and is what the lag is won back from: %u behind, %u left", lag_frames, ring_head - ring_tail);
+	guard_on = false;
+	lead_ms = 0;
+	CHECK(darwin_sink(sound, PERIOD_FRAMES) == PERIOD_FRAMES, "without a lead");
+	period_fill_darwin(0);
+	CHECK(periods[0] == sound[0], "the first sound goes at once: %d", periods[0]);
+}
+
+/*
+ * CS35L41 given up on are set up again when Darwin plays: until that has come to its end the DSP gets silence, then
+ * Darwin's sound again, the guard back at their level; and one set-up that fails is not the last.
+ */
+static void
+set_up_again_after_a_fault(void)
+{
+	static int16_t periods[4096 * 2 / 2] __attribute__((aligned(4096)));
+	const int16_t frames[] = { 1000, -1000, 2000, -2000, 3000, -3000 };
+	pthread_t thread;
+
+	cs35l41_phone();
+	buffer = (vm_offset_t)periods;
+	CHECK(darwin_sink(frames, 3) == 3, "Darwin plays");
+	pthread_create(&thread, NULL, watcher, NULL);
+	WAIT_FOR(logged("COULD NOT BE SET UP AGAIN"), 5000);
+	CHECK(logged("until they are set up again") && logged("COULD NOT BE SET UP AGAIN") && speaker_prepares == 1, "given up on, and tried once: %s", log_text);
+	memset(periods, 0x55, sizeof(periods));
+	period_fill_darwin(0);
+	CHECK(all_silence(periods) && guard_attenuation == HAKIOS_GUARD_SILENT, "silence meanwhile: %d", periods[0]);
+	usleep(200000);
+	CHECK(speaker_prepares == 1, "and not again at once: %u", speaker_prepares);
+	speakers_prepare = speakers_play = true;
+	for (unsigned i = 0; i < 600 && !logged("THE AMPLIFIERS ARE SET UP AGAIN"); i++) {
+		darwin_sink(frames, 3);
+		usleep(5000);
+	}
+	CHECK(logged("THE AMPLIFIERS ARE SET UP AGAIN (try 2)"), "two seconds later: %s", log_text);
+	darwin_sink(frames, 3);
+	WAIT_FOR(logged("the amplifiers are up"), 2000);
+	CHECK(logged("the amplifiers are up") && guard_attenuation == below, "started, the guard at their level: %u", guard_attenuation);
+	ring_tail = ring_head;
+	darwin_sink(frames, 3);
+	period_fill_darwin(0);
+	CHECK(periods[0] == 1000, "and Darwin's sound goes to them: %d", periods[0]);
+	stopping = true;
+	pthread_join(thread, NULL);
+}
+
+/* the AW88261 are not: given up on for the run, as before */
+static void
+no_set_up_again_without_a_reset(void)
+{
+	const int16_t frames[] = { 1000, -1000 };
+	pthread_t thread;
+
+	speakers_prepare = true;
+	darwin_sink(frames, 1);
+	pthread_create(&thread, NULL, watcher, NULL);
+	WAIT_FOR(logged("GIVEN UP ON"), 5000);
+	speakers_play = true;
+	for (unsigned i = 0; i < 40; i++) {
+		darwin_sink(frames, 1);
+		usleep(5000);
+	}
+	CHECK(speaker_prepares == 0 && logged("until the run ends"), "not prepared again: %u, %s", speaker_prepares, log_text);
+	stopping = true;
+	pthread_join(thread, NULL);
+}
+
+/* how loud they may be: 12 dB under full scale with both calibrations, or as asked; without them 30 dB under, whatever is asked */
+static void
+how_loud_they_may_be(void)
+{
+	static const struct { bool calibrated; const char *args; uint32_t given, loudest; } cases[] = {
+		{ true, "sound=4", 240, 96 }, { true, "sound=4 sound_below=40", 40, 40 }, { false, "sound=4", 240, 240 },
+		{ false, "sound=4 sound_below=0", 0, 240 }, { false, "sound=4 sound_below=400", 400, 400 },
+	};
+
+	cs35l41_phone();
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		boot_args = cases[i].args;
+		below = cases[i].given;
+		speakers_calibrated = cases[i].calibrated;
+		loudest();
+		CHECK(below == cases[i].loudest, "%s, %scalibrated: %u", cases[i].args, cases[i].calibrated ? "" : "not ", below);
+	}
+	CHECK(logged("A SPEAKER'S OWN CALIBRATION IS MISSING"), "said: %s", log_text);
+}
+
+/* the gain before the guard: none for these unless it is asked for; and their first sound's lead */
+static void
+their_gain_and_lead(void)
+{
+	board = "phone-i2c";
+	boot_args = "sound=1 sound_secs=0 sound_pause=0";
+	hakios_sound_dsp_up();
+	WAIT_FOR(logged("everything of the sound's is stopped"), 5000);
+	CHECK(gain == 0 && lead_ms == 40, "no gain, 40 ms: %u, %u", gain, lead_ms);
+	WAIT_FOR(logged("LEVEL DONE") || logged("STOPPED SHORT"), 5000);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -849,6 +1119,10 @@ main(int argc, char **argv)
 		{ "smmu_taken_meanwhile", smmu_taken_meanwhile, 1 }, { "a_write_not_sent_is_tried_again", a_write_not_sent_is_tried_again, 1 },
 		{ "a_write_as_the_watcher_looks", a_write_as_the_watcher_looks, 1 },
 		{ "far_under_and_darwin_under_that", far_under_and_darwin_under_that, 1 },
+		{ "the_mi2s_pins", the_mi2s_pins, 1 }, { "the_mi2s_port", the_mi2s_port, 1 }, { "the_levels_on_cs35l41", the_levels_on_cs35l41, 3 },
+		{ "a_first_sound_waits", a_first_sound_waits, 1 }, { "set_up_again_after_a_fault", set_up_again_after_a_fault, 1 },
+		{ "no_set_up_again_without_a_reset", no_set_up_again_without_a_reset, 1 }, { "how_loud_they_may_be", how_loud_they_may_be, 1 },
+		{ "their_gain_and_lead", their_gain_and_lead, 1 },
 	};
 	char name[64];
 	const char *colon;

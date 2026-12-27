@@ -20,6 +20,7 @@ struct i2c_gpio {
 	unsigned sda, scl;              /* the two pins, by number */
 	uint32_t found_cfg[2], found_io[2];     /* as they were when the bus was taken */
 	bool careful;                   /* a slower chip's timing: see i2c_gpio_start() */
+	bool fault;                     /* since the bus was taken a line was held low too long: what was read is not to be believed */
 };
 
 static inline void
@@ -53,14 +54,18 @@ i2c_gpio_set(const struct i2c_gpio *bus, unsigned pin, bool high)
 	}
 }
 
-/* the clock let go; a device may hold it low until it is ready */
+/* the clock let go; a device may hold it low until it is ready, half a millisecond at most */
 static inline void
-i2c_gpio_clock_up(const struct i2c_gpio *bus)
+i2c_gpio_clock_up(struct i2c_gpio *bus)
 {
+	unsigned stretched = 0;
+
 	i2c_gpio_set(bus, bus->scl, true);
-	for (unsigned stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 100; stretched++) {
+	while (!i2c_gpio_level(bus->scl) && stretched < 100) {
 		i2c_gpio_half_bit();
+		stretched++;
 	}
+	bus->fault |= stretched == 100;
 }
 
 /*
@@ -69,14 +74,18 @@ i2c_gpio_clock_up(const struct i2c_gpio *bus)
  * a chip could miss the START and take the read that follows for a write.
  */
 static inline void
-i2c_gpio_start(const struct i2c_gpio *bus)
+i2c_gpio_start(struct i2c_gpio *bus)
 {
 	if (bus->careful) {
+		unsigned waited = 0;
+
 		i2c_gpio_half_bit();
 		i2c_gpio_set(bus, bus->sda, true);
-		for (unsigned waited = 0; !i2c_gpio_level(bus->sda) && waited < 20; waited++) {
+		while (!i2c_gpio_level(bus->sda) && waited < 20) {
 			i2c_gpio_half_bit();
+			waited++;
 		}
+		bus->fault |= waited == 20;     /* (the other side holds the data line: no START can be made) */
 		spin_us(1);
 		i2c_gpio_clock_up(bus);
 	} else {
@@ -91,7 +100,7 @@ i2c_gpio_start(const struct i2c_gpio *bus)
 }
 
 static inline void
-i2c_gpio_stop(const struct i2c_gpio *bus)
+i2c_gpio_stop(struct i2c_gpio *bus)
 {
 	i2c_gpio_set(bus, bus->sda, false);
 	i2c_gpio_half_bit();
@@ -107,7 +116,7 @@ i2c_gpio_stop(const struct i2c_gpio *bus)
 
 /* One bit out (the other side's bit in, if we let the data line go): the clock goes up and down once. */
 static inline bool
-i2c_gpio_bit(const struct i2c_gpio *bus, bool out)
+i2c_gpio_bit(struct i2c_gpio *bus, bool out)
 {
 	bool in;
 
@@ -125,7 +134,7 @@ i2c_gpio_bit(const struct i2c_gpio *bus, bool out)
 
 /* A byte out. True if it was acknowledged. */
 static inline bool
-i2c_gpio_write(const struct i2c_gpio *bus, uint8_t byte)
+i2c_gpio_write(struct i2c_gpio *bus, uint8_t byte)
 {
 	for (int bit = 7; bit >= 0; bit--) {
 		i2c_gpio_bit(bus, (byte >> bit) & 1);
@@ -135,7 +144,7 @@ i2c_gpio_write(const struct i2c_gpio *bus, uint8_t byte)
 
 /* A byte in; `more': another is wanted after it (it is acknowledged). */
 static inline uint8_t
-i2c_gpio_read(const struct i2c_gpio *bus, bool more)
+i2c_gpio_read(struct i2c_gpio *bus, bool more)
 {
 	uint8_t byte = 0;
 
@@ -163,6 +172,7 @@ i2c_gpio_give_back(const struct i2c_gpio *bus)
 static inline bool
 i2c_gpio_take(struct i2c_gpio *bus)
 {
+	bus->fault = false;
 	bus->found_cfg[0] = rd(GPIO_CFG(bus->sda));
 	bus->found_cfg[1] = rd(GPIO_CFG(bus->scl));
 	bus->found_io[0] = rd(GPIO_IO(bus->sda));
@@ -190,6 +200,7 @@ i2c_gpio_take(struct i2c_gpio *bus)
 static inline bool
 i2c_gpio_unwedge(struct i2c_gpio *bus, unsigned *clocks)
 {
+	bus->fault = false;
 	bus->found_cfg[0] = rd(GPIO_CFG(bus->sda));
 	bus->found_cfg[1] = rd(GPIO_CFG(bus->scl));
 	bus->found_io[0] = rd(GPIO_IO(bus->sda));
@@ -221,7 +232,7 @@ i2c_gpio_unwedge(struct i2c_gpio *bus, unsigned *clocks)
  * both times and the register; else `values' are left as they were. The stop is made either way.
  */
 static inline bool __attribute__((unused))
-i2c_gpio_read_regs(const struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint8_t *values, unsigned count)
+i2c_gpio_read_regs(struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint8_t *values, unsigned count)
 {
 	bool answered;
 
@@ -240,7 +251,7 @@ i2c_gpio_read_regs(const struct i2c_gpio *bus, uint8_t addr, uint8_t reg, uint8_
 
 /* `count' registers written from `reg' on, on a bus taken: true if every byte was acknowledged; no byte after one that was not */
 static inline bool __attribute__((unused))
-i2c_gpio_write_regs(const struct i2c_gpio *bus, uint8_t addr, uint8_t reg, const uint8_t *values, unsigned count)
+i2c_gpio_write_regs(struct i2c_gpio *bus, uint8_t addr, uint8_t reg, const uint8_t *values, unsigned count)
 {
 	bool answered;
 

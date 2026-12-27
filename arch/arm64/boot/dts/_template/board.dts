@@ -28,8 +28,8 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) or an A650 behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, haptic-aw8697, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, speaker-cs35l41, haptic-aw86927, haptic-aw8697, imu-lsm6dso, imu-bmi160,
+	// torch-pm8350c, camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -168,6 +168,22 @@
 		// tdm = <0>;                   // optional: which TDM interface of the audio DSP that port is: 0 the primary (the
 		//                              // default), 1 the secondary, 2 the tertiary, 3 the quaternary, 4 the quinary
 		//                              // (the sound card's dai-tdm node: qcom,msm-dai-tdm-pri-rx is 0, ...-tert-rx 2)
+	// };
+	// Or two Cirrus CS35L41, for the feature "speaker-cs35l41" (one of the two, never both): the same keys but tdm, and an
+	// MI2S interface in its place. The first address is the top speaker's (the receiver, "RCV" in the tree: slot 0, left),
+	// the second the bottom one's. Their firmware, tuning and calibration are the phone's own (board/speaker_cs35l41.h).
+	// speaker {
+		// sda = <119>;                 // as above
+		// scl = <120>;
+		// addresses = <0x40 0x41>;     // the two cirrus,cs35l41@NN nodes' reg, the "RCV" one first
+		// interrupts = <113 112>;      // ... and their interrupt pins, in the same order
+		// reset = <114>;               // ... and the reset-gpios the two share
+		// sound-pins = <133 135 137>;  // three: the MI2S port's bit clock, word select, and the data line to the amplifiers
+		// sound-function = <1>;        // the first two's function (pinctrl-SOC.c: "mi2s2_sck")
+		// data-function = <3>;         // optional: the data pin's, where it is another ("mi2s2_data1")
+		// mi2s = <2>;                  // which MI2S interface of the audio DSP: 0 the primary, 1 the secondary, 2 the tertiary,
+		//                              // 3 the quaternary (the machine driver's back end: TERT_MI2S_RX is AFE port 0x1004)
+		// mi2s-line = <1>;             // which of its data lines, 0 to 3 (dai_mi2s2's qcom,msm-mi2s-rx-lines: 2 is SD1)
 	// };
 
 	// The cameras, for the feature "camera-sm7325": the sensors on an SM7325's camera blocks, their

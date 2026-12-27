@@ -1,5 +1,6 @@
 /*
- * The speakers: two Awinic AW88261 amplifiers. Their bus, addresses, interrupts and the pins of the
+ * The speakers: two Awinic AW88261 amplifiers, or two Cirrus CS35L41 (board/speaker_cs35l41.h, a part of
+ * this file: what follows here is the AW88261's). Their bus, addresses, interrupts and the pins of the
  * sound are the board's speaker { }; nothing here is touched unless a boot-arg asks for it.
  *
  * On the phone it was written for, each speaker has an amplifier of its own, an Awinic AW88261 (chip ID 0x2113, a "smart PA"),
@@ -686,9 +687,14 @@ faulty(struct amplifier *a, uint16_t *status)
 	return (*status & SYSST_FAULTS) != 0;
 }
 
+#include "speaker_cs35l41.h"         /* the other chip: the functions below go to it on a board that lists it */
+
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
+	if (cs_listed()) {
+		return cs_prepare();
+	}
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board()->pins.tlmm == 0) {
 		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\", or its SoC file has no pins { }\n");
 		return false;
@@ -787,6 +793,9 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 bool
 hakios_speaker_start(void)
 {
+	if (cs_listed()) {
+		return cs_start();
+	}
 	/*
 	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
 	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
@@ -869,6 +878,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
 	uint16_t status;
 
+	if (cs_listed()) {
+		return cs_volume(below, step_ms);
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below;
@@ -922,6 +934,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 bool
 hakios_speaker_healthy(void)
 {
+	if (cs_listed()) {
+		return cs_healthy();
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t status;
@@ -968,6 +983,9 @@ hakios_speaker_monitor(bool tell)
 {
 	uint32_t wanted = 0;
 
+	if (cs_listed()) {
+		return 0;               /* (the CS35L41's own protection sees to both) */
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t vbat = 0, temp = 0, pvdd = 0, isn = 0, vsn = 0;
@@ -1012,6 +1030,10 @@ hakios_speaker_monitor(bool tell)
 void
 hakios_speaker_stop(void)
 {
+	if (cs_listed()) {
+		cs_stop();
+		return;
+	}
 	if (broken) {
 		power_down_again();     /* (already powered down, but for one that was not read back so) */
 		return;
@@ -1045,12 +1067,43 @@ hakios_speaker_stop(void)
 	}
 }
 
+/* The sound is being taken down: a set-up on its way (a CS35L41's takes some seconds) ends, and none begins. */
+void
+hakios_speaker_abort(void)
+{
+	if (cs_listed()) {
+		cs.given_up = true;
+	}
+}
+
+/* The end of the sound: stopped, and what the amplifiers' reset pin was given back. */
+void
+hakios_speaker_shutdown(void)
+{
+	if (cs_listed()) {
+		cs_shutdown();
+	} else {
+		hakios_speaker_stop();
+	}
+}
+
+/* Whether the chips' own protection knows the speakers it is for; the AW88261 have none, and never do. */
+bool
+hakios_speaker_calibrated(void)
+{
+	return cs_listed() && cs_calibrated();
+}
+
 void
 hakios_speaker_quiesce(void)
 {
 	bool any = false, interrupted;
 	struct i2c_gpio as_found;
 
+	if (cs_listed()) {
+		cs_quiesce();
+		return;
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		any |= amplifiers[i].started || amplifiers[i].down_pending;
 	}
@@ -1165,9 +1218,13 @@ hakios_speaker_init(void)
 	if (!PE_parse_boot_argn("speaker_probe", &probe_level, sizeof(probe_level)) || probe_level == 0) {
 		return;
 	}
+	if (cs_listed()) {
+		cs_probe();
+		return;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\", nor \"speaker-cs35l41\"\n");
 		probe_level = 0;
 		return;
 	}

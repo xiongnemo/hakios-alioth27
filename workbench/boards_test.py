@@ -877,6 +877,39 @@ class Generate(Sandbox):
                       '.sound_pin = { 97, 100, 98, 99 }, .sound_function = 1, .tdm = 0 },',
                       boards.table_text(*boards.load()))
 
+    def test_two_cs35l41_are_on_an_mi2s_interface(self):
+        self.soc('\tthermal {', '\tpins {\n\t\ttlmm = <0xf100000>;\n\t};\n\tsmmu {\n\t\tapps = <0x15000000>;\n\t\taudio-stream = <0x1801 0x0>;\n\t};\n\tthermal {')
+        self.board('"cpufreq-epss"', '"cpufreq-epss", "speaker-cs35l41"')
+        self.assertIn('feature "speaker-cs35l41" needs speaker { } in the board file', self.problems())
+        path = self.dir / 'devices/phone/board.dts'
+        plain = path.read_text()
+
+        def speaker(**changed):
+            keys = {'sda': '119', 'scl': '120', 'addresses': '0x40 0x41', 'interrupts': '113 112', 'reset': '114', 'sound-pins': '133 135 137',
+                    'sound-function': '1', 'data-function': '3', 'mi2s': '2', 'mi2s-line': '1'}
+            keys.update({key.replace('_', '-'): value for key, value in changed.items()})
+            path.write_text(plain + '/ {\n\tspeaker {\n' + ''.join(f'\t\t{key} = <{value}>;\n' for key, value in keys.items() if value is not None) +
+                            '\t};\n};\n')
+            return self.problems()
+
+        self.assertIn('needs reset in speaker { } of the board file', speaker(reset=None))
+        self.assertIn('needs mi2s and mi2s-line in speaker { } of the board file', speaker(mi2s=None, mi2s_line=None, sound_pins='133 135 137 138'))
+        self.assertIn('three sound-pins', speaker(sound_pins='133 135 136 137'))        # (no pin for data in)
+        self.assertIn('are different pins', speaker(reset='119'))
+        self.assertIn('mi2s is the MI2S interface', speaker(mi2s='4'))
+        self.assertIn('mi2s is the MI2S interface', speaker(mi2s_line='4'))
+        self.assertIn('on one interface of the two kinds', speaker(tdm='0'))
+        self.assertIn('data-function is one of', speaker(data_function='16'))
+        self.assertEqual(speaker(), '')
+        self.assertIn('.speaker = { .sda = 119, .scl = 120, .address = { 0x40, 0x41 }, .interrupt = { 113, 112 },\n\t\t\t'
+                      '.sound_pin = { 133, 135, 0, 137 }, .sound_function = 1, .tdm = 0, .data_function = 3, .mi2s = 2, .mi2s_line = 1, .reset = 114 },',
+                      boards.table_text(*boards.load()))
+        # one kind of amplifiers a board, each with its own interface
+        path.write_text(path.read_text().replace('"speaker-cs35l41"', '"speaker-cs35l41", "speaker-aw88261"'))
+        said = self.problems()
+        self.assertIn('are two kinds of amplifiers for the one speaker { }', said)
+        self.assertIn('the AW88261 are driven on a TDM interface', said)
+
     def test_the_cameras_are_described_one_table_a_sensor(self):
         path = self.dir / 'devices/phone/board.dts'
         plain = path.read_text()

@@ -322,6 +322,56 @@ registers(void)
 	never();
 }
 
+/*
+ * A careful bus: a transfer in which the clock or the data line was held low too long says so, however its bytes came out;
+ * a device that is only slow does not; the next take begins anew.
+ */
+static void
+a_careful_bus_says_when_a_line_was_held(void)
+{
+	bool acked;
+
+	a_bus();
+	bus.careful = true;
+	device.reg[0x10] = 0x5a;
+	CHECK(i2c_gpio_take(&bus) && !bus.fault, "taken");
+	i2c_gpio_start(&bus);
+	acked = i2c_gpio_write(&bus, ADDRESS << 1) && i2c_gpio_write(&bus, 0x10);
+	i2c_gpio_start(&bus);
+	acked = acked && i2c_gpio_write(&bus, ADDRESS << 1 | 1);
+	CHECK(acked && i2c_gpio_read(&bus, false) == 0x5a && !bus.fault, "a byte read, nothing held");
+	i2c_gpio_stop(&bus);
+	i2c_gpio_give_back(&bus);
+	device.stretch = 20;
+	CHECK(i2c_gpio_take(&bus), "taken");
+	i2c_gpio_start(&bus);
+	CHECK(i2c_gpio_write(&bus, ADDRESS << 1) && !bus.fault, "a device that takes its time is no fault");
+	i2c_gpio_stop(&bus);
+	i2c_gpio_give_back(&bus);
+	device.stretch = 1000;
+	CHECK(i2c_gpio_take(&bus), "taken");
+	i2c_gpio_start(&bus);
+	(void)i2c_gpio_write(&bus, ADDRESS << 1);
+	CHECK(bus.fault, "a clock held for longer than half a millisecond is");
+	device.stretch = 0;                     /* (it lets go of both lines, and has forgotten the transfer) */
+	device.scl_low = device.sda_low = device.active = false;
+	changed();
+	i2c_gpio_stop(&bus);
+	i2c_gpio_give_back(&bus);
+	CHECK(i2c_gpio_take(&bus) && !bus.fault, "and is forgotten when the bus is taken again");
+	i2c_gpio_start(&bus);
+	(void)i2c_gpio_write(&bus, ADDRESS << 1);
+	device.stuck = true;
+	lines();
+	i2c_gpio_start(&bus);
+	CHECK(bus.fault, "a data line held: no second START");
+	device.stuck = false;
+	lines();
+	i2c_gpio_stop(&bus);
+	i2c_gpio_give_back(&bus);
+	never();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -330,6 +380,7 @@ main(int argc, char **argv)
 		{ "not_at_rest", not_at_rest }, { "stuck_midbyte", stuck_midbyte }, { "stuck_for_good", stuck_for_good },
 		{ "clock_held", clock_held }, { "clock_held_for_good", clock_held_for_good }, { "stuck_nine_clocks", stuck_nine_clocks }, { "given_back", given_back },
 		{ "registers", registers },
+		{ "a_careful_bus_says_when_a_line_was_held", a_careful_bus_says_when_a_line_was_held },
 	};
 
 	if (argc < 2) {

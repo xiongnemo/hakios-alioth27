@@ -27,10 +27,37 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Found, set up and its waveforms loaded (`haptic=3`, 2026-12-27); nothing played yet. The 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
 | Sensors | `slpi` / `slpi=1 sensors=1 slpi_step=N` | Not working yet: the sensor DSP's shared memory, supplies, image and catalogue are looked at (steps 1 to 3 pass, 2026-12-27), and it is never started |
-| Audio DSP | `adsp` / `adsp=1` | TrustZone takes its image and it starts (2026-12-27); GLINK did not come up, as nobody had made our queue: `glink-queue` in `adsp { }` does since, not yet run. No sound yet: the amplifiers (CS35L41) have no driver on this branch |
+| Audio DSP | `adsp` / `adsp=1` | Works (2026-12-27): TrustZone takes its image, it starts, GLINK and QRTR come up and its audio services answer; it stops when asked. `glink-queue` in `adsp { }` is what it had waited for. Run with `battmgr=0 mic=0` |
+| Speakers (two CS35L41) | `speaker-cs35l41` / `speaker_probe=N`, `sound=N` with `adsp=1` | Written 2026-12-27, not yet run on the phone with this kernel: the 16.5 port's driver for these amplifiers and its MI2S port. Off unless asked for. Needs the phone's own files in the small image's `fw/cs35l41/` (below) |
 | Wi-Fi (QCA6390), modem (SDX55), camera, NFC | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
+
+## The speakers' files and levels
+
+The amplifiers' own DSPs protect the speakers, with firmware and settings that are the phone's: read from it as root in
+Android, put into `firmware/alioth/fw/cs35l41/`, and never published.
+
+| File | From the phone's | What it is |
+| --- | --- | --- |
+| `cs35l41-dsp1-spk-prot-revb2.wmfw` | `/vendor/firmware/` | the protection's firmware, for both |
+| `cs35l41-dsp1-spk-prot-RCV-revb2.bin` | `/vendor/firmware/` | its tuning for the top speaker |
+| `cs35l41-dsp1-spk-prot-revb2.bin` | `/vendor/firmware/` | its tuning for the bottom speaker |
+| `cs35l41_cal_right.bin` | `/mnt/vendor/persist/` (where a search finds it) | the top speaker's calibration, made in the factory |
+| `cs35l41_cal.bin` | `/mnt/vendor/persist/` (likewise) | the bottom speaker's calibration |
+
+Without the first three nothing is started. Without a calibration sound is played, but never louder than 30 dB under full scale.
+
+| Boot argument | What it does |
+| --- | --- |
+| `speaker_probe=1` | reads the pins; `2` also asks both chips who they are, a thousand times; `3` also writes the firmware into them and reads it back. No output is switched on, and no `sound=` beside it |
+| `adsp=1 sound=1` | the MI2S port alone, for `sound_secs` seconds; the amplifiers are not touched |
+| `adsp=1 sound=2` | the port and a stream with a test tone nobody hears: the amplifiers are not touched |
+| `adsp=1 sound=3` | the amplifiers set up, and the tone for one second at 40 dB under full scale |
+| `adsp=1 sound=4` | what iOS plays, 12 dB under full scale at the loudest (`sound_below=`, in eighths of a dB) |
+
+The set-up takes some seconds of one core, as the firmware goes in by hand over I2C: give the kernel more than one.
+
 
 ## Where the values come from
 
