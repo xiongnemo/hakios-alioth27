@@ -42,6 +42,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `bluetooth-qca6390` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-qca6390 { }`: `serial-engine`, `clocks`, `clock-source`, `vote-register`, `votes`, `uart-pins`, `uart-function`, `enable-gpio`, `sw-ctrl`, `supplies`, `supply-mv` | `bt_step=1..5 from survey to temporary firmware. Experimental H4BC with bt=2 bt_handoff=1 bt_rx_byte=1 touchscreen=0 wifi=0` |
 | `nfc-sn100` | `pins { }` | `nfc { }`: `sda`, `scl`, `enable`, `download`, `interrupt`, `clock-request`, `address` | `nfc=1 asks the chip who it is; nfc=2 is the reader, /dev/hakios-nfc` |
 | `ir-geni-spi` | `pins { }`; `clocks { }`; `smmu { }` | `ir { }`: `serial-engine`, `wrapper`, `vote-register`, `clocks`, `clock-source`, `votes`, `pins`, `function`, `stream` | `ir=1 looks; ir=2 sends a program's frames, /dev/hakios-ir` |
+| `torch-pm8150l` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
