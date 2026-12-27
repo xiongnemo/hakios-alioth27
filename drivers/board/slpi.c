@@ -5,7 +5,7 @@
  *
  * Boot-arg slpi=1 requests the sensor DSP checks on alioth. Off by default.
  * Boot-arg sensors=1 must also be present for the SLPI checks.
- * Boot-arg slpi_step=1 reads SMEM and the command database, while slpi_step=2 also checks the image layout in place.
+ * Boot-arg slpi_step=1 reads SMEM and the command database, slpi_step=2 adds the in-place firmware layout, and slpi_step=3 checks the private sensor catalogue.
  * Missing or unsupported steps do nothing.
  */
 #include <libkern/libkern.h>
@@ -20,6 +20,7 @@
 #include "log.h"
 #include "mdt.h"
 #include "smem.h"
+#include "slpi_catalog.h"
 
 extern boolean_t pmap_valid_page(ppnum_t pn);
 void hakios_slpi_init(void);
@@ -258,6 +259,18 @@ slpi_firmware(const struct hakios_board *b)
 	return true;
 }
 
+static bool
+slpi_registry_check(void)
+{
+	struct slpi_catalog table;
+	int disk = mdevlookup(1) == (dev_t)-1 ? 0 : 1;
+	uint64_t size = 0;
+	const uint8_t *p = hakios_image_plain_file(disk, "fw", "slpi.registry", &size);
+	if (!slpi_catalog_open(&table, p, size)) return false;
+	hakios_say("slpi: checked %u private sensor records in place\n", table.count);
+	return true;
+}
+
 void
 hakios_slpi_init(void)
 {
@@ -265,14 +278,18 @@ hakios_slpi_init(void)
 
 	if (!PE_parse_boot_argn("slpi", &enable, sizeof(enable)) || enable != 1 ||
 	    !PE_parse_boot_argn("sensors", &sensors, sizeof(sensors)) || sensors != 1 ||
-	    !PE_parse_boot_argn("slpi_step", &step, sizeof(step)) || (step != 1 && step != 2)) {
+	    !PE_parse_boot_argn("slpi_step", &step, sizeof(step)) || (step < 1 || step > 3)) {
 		return;
 	}
 	const struct hakios_board *b = hakios_board();
 	bool ok = slpi_survey(b);
 	hakios_say("slpi: step 1 %s (read only, DSP not started)\n", ok ? "ok" : "failed");
-	if (ok && step == 2) {
+	if (ok && step >= 2) {
 		ok = slpi_firmware(b);
 		hakios_say("slpi: step 2 %s (layout only, DSP not started)\n", ok ? "ok" : "failed");
+	}
+	if (ok && step == 3) {
+		ok = slpi_registry_check();
+		hakios_say("slpi: step 3 %s (catalogue only, DSP not started)\n", ok ? "ok" : "failed");
 	}
 }

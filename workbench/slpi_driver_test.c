@@ -61,6 +61,46 @@ static uint8_t part_bytes[12];
 static const char *firmware_case;
 static unsigned pieces;
 
+#define REG_KEY "vendor/etc/sensors/test"
+#define EMPTY_KEY "sys/devices/soc0/test"
+static const uint8_t catalog[] = "SLPIFW01\002\0\0\0"
+    "\026\0\0\0\0" EMPTY_KEY "\0"
+    "\030\003\0\0\0" REG_KEY "\0" "abc";
+
+static void
+catalog_test(void)
+{
+	struct slpi_catalog table;
+	uint32_t n = 12;
+	uint8_t altered[sizeof(catalog)];
+	CHECK(sizeof(EMPTY_KEY) == 22 && sizeof(REG_KEY) == 24);
+	for (unsigned i = 0; i < sizeof(catalog) - 1; i++) {
+		CHECK(!slpi_catalog_open(&table, catalog, i));
+		CHECK(!slpi_catalog_lookup(&table, EMPTY_KEY, &n));
+	}
+	CHECK(!slpi_catalog_open(&table, catalog, sizeof(catalog)));
+	CHECK(slpi_catalog_open(&table, catalog, sizeof(catalog) - 1));
+	CHECK(table.count == 2);
+	CHECK(slpi_catalog_lookup(&table, EMPTY_KEY, &n) && n == 0);
+	const uint8_t *bytes = slpi_catalog_lookup(&table, REG_KEY, &n);
+	CHECK(bytes && n == 3 && !memcmp(bytes, "abc", 3));
+	CHECK(!slpi_catalog_lookup(&table, REG_KEY "x", &n));
+	CHECK(!slpi_catalog_lookup(&table, "/" REG_KEY, &n));
+	CHECK(!slpi_catalog_lookup(&table, "sys/devices/soc0/Test", &n));
+	CHECK(!slpi_catalog_lookup(&table, "sys/devices/soc0/../test", &n));
+	const unsigned change[] = { 0, 8, 12, 14, 17, 38, 39, 40, 44, 67 };
+	for (unsigned i = 0; i < sizeof(change) / sizeof(*change); i++) {
+		memcpy(altered, catalog, sizeof(catalog));
+		altered[change[i]] = 0xff;
+		CHECK(!slpi_catalog_open(&table, altered, sizeof(catalog) - 1));
+	}
+	/* Reject a second entry with the first one's exact name. */
+	memcpy(altered, catalog, 39);
+	memcpy(altered + 39, catalog + 12, 27);
+	CHECK(!slpi_catalog_open(&table, altered, 66));
+}
+
+
 dev_t
 mdevlookup(int disk)
 {
@@ -74,6 +114,11 @@ hakios_image_plain_file(int disk, const char *dir, const char *name, uint64_t *s
 	CHECK(firmware_case && !strcmp(dir, "fw"));
 	CHECK(disk == (strcmp(firmware_case, "fw_md0") != 0));
 	CHECK(strcmp(firmware_case, "fw_blocked") != 0);
+	if (strcmp(name, "slpi.registry") == 0) {
+		CHECK(!strncmp(firmware_case, "fw_catalog", 10));
+		*size = sizeof(catalog) - (!strcmp(firmware_case, "fw_catalog") ? 1 : 2);
+		return catalog;
+	}
 	if (strcmp(name, "slpi.mdt") == 0) {
 		*size = sizeof(mdt);
 		return mdt;
@@ -107,7 +152,10 @@ firmware(const char *name)
 	mdt[42] = MDT_SEGMENT;
 	mdt[44] = 5;
 	bool ok = false;
-	if (fixed || !strcmp(name, "fw_ok") || !strcmp(name, "fw_md0")) {
+	if (!strncmp(name, "fw_catalog", 10)) {
+		boot_args = "slpi=1 sensors=1 slpi_step=3";
+		ok = true;
+	} else if (fixed || !strcmp(name, "fw_ok") || !strcmp(name, "fw_md0")) {
 		ok = true;
 	} else if (!strcmp(name, "fw_overlap")) {
 		elf[4].paddr--;
@@ -208,6 +256,9 @@ survey(const char *name)
 	CHECK(maps == unmaps && maps == (fail_at ? 1u : 2u));
 	if (firmware_case) {
 		CHECK(logged(success) == !fail_at);
+		CHECK(logged("slpi: step 3 ok") == !strcmp(name, "fw_catalog"));
+		CHECK(logged("slpi: step 3 failed") == !strcmp(name, "fw_catalog_short"));
+		CHECK(!logged(REG_KEY) && !logged(EMPTY_KEY));
 		CHECK(logged("slpi: step 2 ok (layout only, DSP not started)") == ok);
 		CHECK(logged("slpi: step 2 failed") == (!ok && !fail_at));
 		if (ok) {
@@ -234,7 +285,9 @@ main(int argc, char **argv)
 	if (argc < 2) {
 		puts("off wrong_board managed cold private duplicate adsp bad_partition bad_level bad_mapping");
 		puts("fw_ok fw_fixed fw_md0 fw_missing fw_short fw_overlap fw_wrap fw_over fw_bad_hash fw_two_hashes");
-		puts("fw_bad_load fw_no_header fw_blocked");
+		puts("fw_bad_load fw_no_header fw_blocked fw_catalog fw_catalog_short catalog");
+	} else if (!strcmp(argv[1], "catalog")) {
+		catalog_test();
 	} else {
 		survey(argv[1]);
 	}

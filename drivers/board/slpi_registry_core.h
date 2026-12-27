@@ -10,7 +10,11 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#ifdef KERNEL
+#include <libkern/libkern.h>
+#else
 #include <string.h>
+#endif
 
 static inline bool
 slpi_registry_path(const char *wire, size_t bytes, char *out, size_t room)

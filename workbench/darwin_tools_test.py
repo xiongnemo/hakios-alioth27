@@ -433,10 +433,16 @@ class SlpiImage(unittest.TestCase):
         self.assertRaises(ValueError, self.tool.stage, self.src, self.dest, True)
         (reg / 'link').unlink()
         self.assertEqual(self.tool.stage(self.src, self.dest, True)[2], 1)
-        self.assertFalse((self.dest / 'sensors/vendor/etc/other').exists())
+        data = (self.dest / 'slpi.registry').read_bytes()
+        self.assertEqual(data[:12], struct.pack('<8sI', b'SLPIFW01', 1))
+        self.assertEqual(data[17:], b'vendor/etc/sensors/config\0example')
+        self.assertFalse((self.dest / 'sensors').exists())
         self.tool.stage(self.src, self.base / 'no-registry')
         self.assertFalse((self.base / 'no-registry/sensors').exists())
-        (reg.parent / 'acdbdata').symlink_to(reg)
+        self.assertFalse((self.base / 'no-registry/slpi.registry').exists())
+        soc = self.src / 'sensors/sys/devices'
+        soc.mkdir(parents=True)
+        (soc / 'soc0').symlink_to(reg)
         self.assertRaises(ValueError, self.tool.registry_files, self.src)
 
     def test_image_builder_policy(self):
