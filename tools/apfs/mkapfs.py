@@ -24,10 +24,13 @@ image clean: tools/apfs/check-image.sh).  Hard links are not made: a name is a f
 """
 import argparse
 import concurrent.futures
+import functools
 import hashlib
 import os
+import shutil
 import stat
 import struct
+import tempfile
 import unicodedata
 import zlib
 
@@ -331,8 +334,9 @@ class Volume:
         if self.compress:
             # compressed by as many processes as there are processors, taken in the files' order
             pool = concurrent.futures.ProcessPoolExecutor()
-            forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)],
-                             chunksize=16)
+            beside = tempfile.mkdtemp(prefix=os.path.basename(self.spool.name) + '.', dir=os.path.dirname(self.spool.name) or '.')
+            forks = pool.map(functools.partial(fork_kept, beside),
+                             [n.source for n in files if n.size > 0 and not self.is_plain(n)], chunksize=16)
         for node in files:
             if node.size == 0:
                 continue
@@ -344,13 +348,20 @@ class Volume:
                 if kind == 'rsrc':
                     sid = self.new_oid()
                     self.spool.seek(0, 2)
-                    self.data[sid] = ('spool', self.spool.tell(), len(rsrc))
-                    self.spool.write(rsrc)
+                    at = self.spool.tell()
+                    if isinstance(rsrc, str):
+                        with open(rsrc, 'rb') as f:
+                            shutil.copyfileobj(f, self.spool, 1 << 20)
+                        os.unlink(rsrc)
+                    else:
+                        self.spool.write(rsrc)
+                    self.data[sid] = ('spool', at, self.spool.tell() - at)
                     self.decmpfs[node.oid] = (struct.pack('<IIQ', DECMPFS_MAGIC, DECMPFS_ZLIB_RSRC, node.size), sid)
                     continue
             self.data[node.oid] = ('file', node.source, node.size)
         if self.compress:
             pool.shutdown()
+            shutil.rmtree(beside)
 
     def is_plain(self, node):
         return any(node.path.startswith(p) for p in self.plain)
@@ -490,6 +501,19 @@ def compressed_fork(path):
             return 'inline', z
     rsrc = zlib_rsrc(content)
     return ('rsrc', rsrc) if div_up(len(rsrc), BS) < div_up(len(content), BS) else (None, None)
+
+
+def fork_kept(beside, path):
+    """compressed_fork() in a process of its own: a large fork goes into a file in the directory BESIDE,
+    its name in the fork's place. Through the pool's pipe the parent reads it with a new buffer of all
+    that is left for each 64 KB that comes: minutes for a few hundred MB, most of an hour on WSL 1."""
+    kind, data = compressed_fork(path)
+    if kind != 'rsrc' or len(data) < 1 << 20:
+        return kind, data
+    fd, name = tempfile.mkstemp(dir=beside)
+    with open(fd, 'wb') as f:
+        f.write(data)
+    return kind, name
 
 
 def zlib_rsrc(content):
