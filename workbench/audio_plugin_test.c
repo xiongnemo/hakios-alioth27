@@ -1,7 +1,7 @@
 /*
  * Host tests of the audio server's plug-in (components/audio/audio_plugin.c), the file itself included here: what
  * it is given of CoreFoundation, CoreAudio and the Mach clock is this file's (just enough of each), and so are its
- * open(), ioctl() and write(), which reach no device; the HAL's calls are made through the plug-in's own table.
+ * open(), read(), close(), ioctl() and write(), which reach no device; the HAL's calls are made through the plug-in's own table.
  * Darwin's headers are not on a Linux host: workbench/run.sh builds this against empty ones of the same names
  * (CoreFoundation/CoreFoundation.h, CoreFoundation/CFPlugInCOM.h, CoreAudioTypes/CoreAudioTypes.h, mach/mach_time.h,
  * sys/ioccom.h) in a directory of its own, with -Wno-multichar for the HAL's four-character constants.
@@ -149,6 +149,37 @@ CFStringCreateWithCString(CFAllocatorRef allocator, const char *text, UInt32 enc
 	return (CFStringRef)strdup(text);
 }
 
+#ifdef HAKIOS_IOS27
+/* The only CF dictionary used here is the codec's one numeric MCCs entry. */
+typedef const int *CFNumberRef;
+static const int kCFNumberIntType = 1, kCFTypeDictionaryKeyCallBacks = 2, kCFTypeDictionaryValueCallBacks = 3;
+
+static CFNumberRef
+CFNumberCreate(__unused CFAllocatorRef allocator, int type, const int *n)
+{
+	static int number;
+
+	if (type != kCFNumberIntType) {
+		abort();
+	}
+	number = *n;
+	return CFRetain(&number);
+}
+
+static CFDictionaryRef
+CFDictionaryCreate(__unused CFAllocatorRef allocator, const void **keys, const void **values, int count,
+    __unused const void *key_callbacks, __unused const void *value_callbacks)
+{
+	static int channels;
+
+	if (count != 1 || strcmp(keys[0], "MaxInputChannelCount") != 0) {
+		abort();
+	}
+	channels = *(CFNumberRef)values[0];
+	return &channels;
+}
+#endif
+
 static const char *
 CFStringGetCStringPtr(CFStringRef string, UInt32 encoding)
 {
@@ -183,15 +214,78 @@ static int ioctls;
 static uint32_t ioctl_below, ioctl_muted;
 static char said_text[16384];
 
+#define FAKE_MIC        1001
+static unsigned mic_opens, mic_reads, mic_closes;
+static bool mic_opened;
+static int mic_flags, mic_open_error, mic_read_error;
+static size_t mic_available, mic_consumed;
+#ifdef HAKIOS_IOS27
+static const int16_t *mic_scratch;
+#endif
+
+/* Distinct, entirely synthetic samples, including both signs. */
+static int16_t
+test_sample(size_t index)
+{
+	return (int16_t)((int)(index % 257) - 128);
+}
+
 static int
 test_open(const char *path, int flags, ...)
 {
-	(void)flags;
+	if (strcmp(path, "/dev/hakios-mic") == 0) {
+		mic_opens++;
+		mic_flags = flags;
+		if (mic_open_error || mic_opened) {
+			errno = mic_open_error ? mic_open_error : EBUSY;
+			return -1;
+		}
+		mic_opened = true;
+		return FAKE_MIC;
+	}
 	if (strcmp(path, "/dev/hakios-audio") == 0) {
 		return FAKE_SINK;
 	}
 	errno = ENOENT;
 	return -1;
+}
+
+static ssize_t
+test_read(int fd, void *data, size_t size)
+{
+	int16_t *samples = data;
+	size_t n = size / sizeof(*samples);
+
+	mic_reads++;
+	if (fd != FAKE_MIC || !mic_opened || size % sizeof(*samples) != 0) {
+		abort();
+	}
+#ifdef HAKIOS_IOS27
+	mic_scratch = samples;
+#endif
+	if (mic_read_error) {
+		errno = mic_read_error;
+		return -1;
+	}
+	if (n > mic_available) {
+		n = mic_available;
+	}
+	for (size_t i = 0; i < n; i++) {
+		samples[i] = test_sample(mic_consumed++);
+	}
+	mic_available -= n;
+	return (ssize_t)(n * sizeof(*samples));
+}
+
+static int
+test_close(int fd)
+{
+	if (fd != FAKE_MIC || !mic_opened) {
+		abort();
+	}
+	mic_closes++;
+	mic_opened = false;
+	return 0;
 }
 
 static int
@@ -230,10 +324,14 @@ test_write(int fd, const void *data, size_t size)
 }
 
 #define open            test_open
+#define read            test_read
+#define close           test_close
 #define ioctl           test_ioctl
 #define write           test_write
 #include "../components/audio/audio_plugin.c"
 #undef open
+#undef read
+#undef close
 #undef ioctl
 #undef write
 
@@ -368,6 +466,7 @@ scenario_speaker_and_actuator(void)
 	AudioServerPlugInDriverRef d = plugin();
 	static int16_t samples[2 * 4800];
 
+	CHECK(mic_opens == 0, "initialization must leave the microphone closed");
 	CHECK((*d)->StartIO(d, OBJECT_SPEAKER, 1) == 0, "the speaker starts");
 	for (int i = 0; i < 10; i++) {
 		CHECK((*d)->DoIOOperation(d, OBJECT_SPEAKER, OBJECT_SPEAKER_OUTPUT, 1, kAudioServerPlugInIOOperationWriteMix, 4800, NULL,
@@ -384,8 +483,106 @@ scenario_speaker_and_actuator(void)
 	CHECK(written == 20 * 4800 && refused == 0, "the speaker: %llu frames written, %llu refused", (unsigned long long)written,
 	    (unsigned long long)refused);
 	CHECK((*d)->StopIO(d, OBJECT_SPEAKER, 1) == 0, "the speaker stops");
+	CHECK(mic_opens == 0 && mic_reads == 0 && mic_closes == 0, "playback must not access the microphone");
 	CHECK(strstr(said_text, "stopped after 2.00 s (0 frames") != NULL, "the speaker's line at its stop");
 	CHECK(times_said("hakios: audio: playing\n") == 1, "said to play %u times", times_said("hakios: audio: playing\n"));
+}
+
+/* The HAL asks for interleaved frames. Verify every channel and the entire
+ * silent tail, including a short read after the 4096-frame scratch boundary. */
+static void
+check_input(AudioServerPlugInDriverRef d, UInt32 client, UInt32 frames, UInt32 expected)
+{
+	static int16_t samples[4099 * CODEC_CHANNELS];
+	size_t from = mic_consumed;
+	bool correct = true;
+
+	memset(samples, 0x55, sizeof(samples));
+	CHECK((*d)->DoIOOperation(d, OBJECT_CODEC, OBJECT_CODEC_INPUT, client, kAudioServerPlugInIOOperationReadInput,
+	    frames, NULL, samples, NULL) == 0, "the HAL reads the codec");
+	CHECK(mic_consumed - from == expected, "expected %u frames from the device", expected);
+	for (UInt32 i = 0; i < frames; i++) {
+		int16_t want = i < expected ? test_sample(from + i) : 0;
+
+		for (UInt32 c = 0; c < CODEC_CHANNELS; c++) {
+			correct &= samples[i * CODEC_CHANNELS + c] == want;
+		}
+	}
+	CHECK(correct, "the same mono input on all channels, silence after the last available frame");
+#ifdef HAKIOS_IOS27
+	if (mic_scratch != NULL) {
+		bool cleared = true;
+
+		for (size_t i = 0; i < 4096; i++) {
+			cleared &= mic_scratch[i] == 0;
+		}
+		CHECK(cleared, "the mono scratch must not retain samples between I/O calls");
+	}
+#endif
+}
+
+static void
+scenario_codec(void)
+{
+	AudioServerPlugInDriverRef d = plugin();
+	AudioObjectPropertyAddress a = { kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, 0 };
+	AudioStreamBasicDescription format = { 0 };
+	UInt32 size = 0;
+
+	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC_INPUT, 0, &a, 0, NULL, sizeof(format), &size, &format) == 0 &&
+	    size == sizeof(format) && format.mSampleRate == 48000 && format.mBitsPerChannel == 16 &&
+	    format.mChannelsPerFrame == CODEC_CHANNELS && format.mBytesPerFrame == 2 * CODEC_CHANNELS, "codec PCM format");
+#ifdef HAKIOS_IOS27
+	CFDictionaryRef channels = NULL;
+
+	a.mSelector = CUSTOM_MAX_INPUT_CHANNELS;
+	CHECK((*d)->GetPropertyData(d, OBJECT_CODEC, 0, &a, 0, NULL, sizeof(channels), &size, &channels) == 0 &&
+	    size == sizeof(channels) && channels && *(const int *)channels == 4 && CODEC_CHANNELS == 4,
+	    "MCCs and the stream must both advertise four channels");
+	if (channels) {
+		CFRelease(channels);
+	}
+#else
+	CHECK(CODEC_CHANNELS == 1, "legacy codec stays mono");
+#endif
+	CHECK(!mic_opens, "property queries do not open input");
+	CHECK((*d)->StartIO(d, OBJECT_CODEC, 11) == 0 && mic_opened && mic_opens == 1, "first input opens");
+	CHECK((mic_flags & O_ACCMODE) == O_RDONLY && (mic_flags & O_NONBLOCK), "read-only, nonblocking input");
+#ifdef HAKIOS_IOS27
+	CHECK(mic_flags & O_CLOEXEC, "the microphone descriptor must not survive exec");
+#endif
+	CHECK((*d)->StartIO(d, OBJECT_CODEC, 12) == 0 && mic_opens == 1, "second input shares the open");
+	mic_available = 4097;
+	check_input(d, 11, 4099, 4097);
+	CHECK((*d)->StopIO(d, OBJECT_CODEC, 11) == 0 && !mic_closes && mic_opened, "one client is still listening");
+	mic_available = 3;
+	check_input(d, 12, 8, 3);
+	check_input(d, 12, 8, 0);
+	mic_read_error = EAGAIN;
+	check_input(d, 12, 8, 0);
+	CHECK((*d)->StopIO(d, OBJECT_CODEC, 12) == 0 && !mic_opened && mic_closes == 1, "last input closes");
+#ifdef HAKIOS_IOS27
+	CHECK(times_said("the microphone stops:") == 1 && !strstr(said_text, "peak "),
+	    "the microphone reports stopping without logging audio levels");
+#endif
+}
+
+static void
+scenario_codec_denied(void)
+{
+	AudioServerPlugInDriverRef d = plugin();
+
+	mic_open_error = EACCES;
+	mic_available = 8;
+	CHECK((*d)->StartIO(d, OBJECT_CODEC, 11) == 0 && mic_opens == 1 && !mic_opened, "denied device");
+	check_input(d, 11, 8, 0);
+	CHECK((*d)->StopIO(d, OBJECT_CODEC, 11) == 0 && !mic_reads && !mic_closes, "no descriptor to read or close");
+	mic_open_error = 0;
+	CHECK((*d)->StartIO(d, OBJECT_CODEC, 12) == 0 && mic_opens == 2 && mic_opened, "new session retries");
+	check_input(d, 12, 8, 8);
+	CHECK((*d)->StopIO(d, OBJECT_CODEC, 12) == 0 && mic_closes == 1 && !mic_opened, "successful session closed");
+	check_input(d, 12, 8, 0);
+	CHECK(mic_reads == 1, "no further device read after close");
 }
 
 int
@@ -394,6 +591,8 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "volume", scenario_volume },
 		{ "speaker_and_actuator", scenario_speaker_and_actuator },
+		{ "codec", scenario_codec },
+		{ "codec_denied", scenario_codec_denied },
 	};
 
 	if (argc < 2) {

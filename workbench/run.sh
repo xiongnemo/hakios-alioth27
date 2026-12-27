@@ -238,6 +238,15 @@ for test in audio_plugin_test record_analysis_test brightness_slider_test; do
 	fi
 done
 
+# The four-channel input and the mono scratch buffer exist only in this build.
+echo "== audio_plugin_test (iOS 27)"
+if "$CC" -DHAKIOS_IOS27 -std=gnu11 -Wall -Wextra -Werror -Wno-multichar -O2 -pthread "${SANITIZE[@]}" -I"$DARWIN_STUBS" \
+	"$HERE/audio_plugin_test.c" -o "$WORK/audio_plugin27" -lm; then
+	scenarios "" "$WORK/audio_plugin27"
+else
+	failed=1
+fi
+
 # Darwin's capture device in cameracaptured (components/camera/src/camera_device.c, with the picture processor it is built
 # with), the file itself included in a test that has what it needs of CoreFoundation, CoreMedia, CoreVideo and dlsym(), and a
 # /dev/hakios-camera of its own: with clang (CLANG), for the file's one block type, under the sanitizers where that clang

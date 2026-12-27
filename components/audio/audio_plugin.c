@@ -944,23 +944,35 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 static int mic = -1;
 static UInt64 mic_frames, mic_heard, mic_short;
 static UInt64 mic_first;                /* the frames asked for before the first samples came (said at the stop) */
+#ifndef HAKIOS_IOS27
 static int mic_peak;
+#endif
 
 static void
 codec_open(void)
 {
+#ifdef HAKIOS_IOS27
+	mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#else
 	mic = open("/dev/hakios-mic", O_RDONLY | O_NONBLOCK);
-	mic_frames = mic_heard = mic_short = mic_first = 0;
 	mic_peak = 0;
+#endif
+	mic_frames = mic_heard = mic_short = mic_first = 0;
 	say("hakios: audio: the microphone is listened to (/dev/hakios-mic: %s)\n", mic < 0 ? strerror(errno) : "open");
 }
 
 static void
 codec_close(void)
 {
+#ifdef HAKIOS_IOS27
+	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel, "
+	    "%llu reads short\n", mic_frames / HAKIOS_AUDIO_RATE, mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
+	    mic_heard / HAKIOS_AUDIO_RATE, mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_short);
+#else
 	say("hakios: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
 	    "%llu reads short\n", mic_frames / HAKIOS_AUDIO_RATE, mic_frames % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE,
 	    mic_heard / HAKIOS_AUDIO_RATE, mic_heard % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, mic_peak, mic_short);
+#endif
 	if (mic_heard > 0) {
 		say("hakios: audio: the microphone's first samples were %llu.%02llu s after the input started\n",
 		    mic_first / HAKIOS_AUDIO_RATE, mic_first % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE);
@@ -981,11 +993,13 @@ codec_read_mono(int16_t *samples, UInt32 frames)
 	if (have > 0 && mic_heard == 0) {
 		mic_first = mic_frames;
 	}
+#ifndef HAKIOS_IOS27
 	for (UInt32 i = 0; i < have; i++) {
 		int v = samples[i] < 0 ? -samples[i] : samples[i];
 
 		mic_peak = v > mic_peak ? v : mic_peak;
 	}
+#endif
 	if (have < frames) {
 		memset(samples + have, 0, (size_t)(frames - have) * 2);
 		mic_short += mic_heard > 0;
@@ -1009,6 +1023,8 @@ codec_read(int16_t *samples, UInt32 frames)
 			for (UInt32 c = 0; c < CODEC_CHANNELS; c++) {
 				samples[(done + i) * CODEC_CHANNELS + c] = mono[i];
 			}
+			/* Erase each sample after its last use, even under optimization. */
+			((volatile int16_t *)mono)[i] = 0;
 		}
 		done += n;
 	}
