@@ -66,7 +66,7 @@ disabled with this profile.
 ## Optional GCC observation on alioth
 
 The regular kernel calls the camera entry point at boot. On alioth that
-entry now returns before the SM7325 driver. The only opt-in is
+entry now returns before the SM7325 driver. The read-only option is
 `cam=0 alioth_cam_gcc=1` (`cam=0` is optional). Both arguments
 refer to kernel boot options. Leave `cam_fake` absent. A build without
 the camera entry point skips this observation entirely.
@@ -80,3 +80,27 @@ A refusal, mapping failure or missing line provides no clock evidence.
 This path does not request power, configure a pin, map CAMCC or create
 a camera thread. The host scenario `camera_wiring_test alioth_gates`
 checks the actual entry point and both MMIO addresses.
+
+## Optional bus check before identifying a sensor
+
+The earlier observation on alioth found both branches disabled, with
+only CLK_OFF set. A separate, synchronous trial follows the order in
+the 16.5 K40 driver's gcc_camera_bus and gcc_camera_bus_back functions.
+It requires the exact pair `cam=0 alioth_cam_bus=1`. Omit the GCC
+observation option and leave the generic camera feature off on this
+board. The regular build still needs the camera entry point.
+
+The trial only accepts two idle readings of 0x80000000, one per branch.
+It requests AHB before XO, checks for both clocks running, releases its
+requests in reverse order even after a timeout, then checks for the
+original idle state. Each check polls at most ten times at 10 us
+intervals. The camera bus check never maps CAMCC and has no GPIO,
+regulator, sensor or streaming operations.
+
+The only successful result is
+`camera: alioth bus running=1 restored=1 CAMCC untouched`.
+Treat a missing result or any zero as a failed trial. Stop if restoration
+is unconfirmed. Even success establishes neither a powered camera
+domain nor a sensor identity. The host scenario
+`camera_wiring_test alioth_bus` exercises the driver with simulated
+gate ownership, dropped writes and a clock that never starts.

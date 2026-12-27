@@ -25,14 +25,16 @@ static struct spmi_peripheral pgpio_model;
 static bool arbiter;
 static unsigned accesses;
 
-/* Camera gate observation uses a temporary, read-only IO mapping. */
+/* Only the separate bus trial may request a writable GCC page. */
 typedef uint64_t vm_map_offset_t;
 typedef int vm_prot_t;
 #define VM_WIMG_IO 2
 #define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
 #define PE_boot_args() boot_args
 static struct {
-	bool watching, fail_map;
+	bool watching, fail_map, cycle, stuck_off, foreign_xo;
+	unsigned ignore_write, sequence;
 	unsigned maps, unmaps, reads, writes, unexpected;
 	uint32_t ahb, xo;
 } gates;
@@ -43,7 +45,7 @@ io_map(vm_map_offset_t phys, vm_size_t size, unsigned int flags, vm_prot_t prot,
 {
 	gates.maps++;
 	if (!gates.watching || phys != 0x108000 || size != PAGE_SIZE ||
-	    flags != VM_WIMG_IO || prot != VM_PROT_READ || !temporary) {
+	    flags != VM_WIMG_IO || prot != (gates.cycle ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ) || !temporary) {
 		gates.unexpected++;
 		return 0;
 	}
@@ -54,7 +56,7 @@ void
 ml_io_unmap(vm_offset_t addr, vm_size_t size)
 {
 	gates.unmaps++;
-	if (addr != GCC_TEST_VA || size != PAGE_SIZE || gates.reads != 2) {
+	if (addr != GCC_TEST_VA || size != PAGE_SIZE || (!gates.cycle && gates.reads != 2)) {
 		gates.unexpected++;
 	}
 }
@@ -134,6 +136,13 @@ hakios_test_rd(vm_offset_t address)
 	if (gates.watching) {
 		unsigned n = gates.reads++;
 
+		if (gates.cycle) {
+			if (!gates.maps || gates.unmaps || n >= 64 ||
+			    (address != GCC_TEST_VA + 0x3008 && address != GCC_TEST_VA + 0x3040)) {
+				gates.unexpected++;
+			}
+			return address == GCC_TEST_VA + 0x3008 ? gates.ahb : gates.xo;
+		}
 		if (!gates.maps || gates.unmaps || address != GCC_TEST_VA + (n ? 0x3040 : 0x3008)) {
 			gates.unexpected++;
 		}
@@ -159,7 +168,20 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 {
 	accesses++;
 	if (gates.watching) {
-		gates.writes++;
+		bool ahb = address == GCC_TEST_VA + 0x3008;
+		uint32_t *reg = ahb ? &gates.ahb : &gates.xo;
+
+		if (!gates.cycle || !gates.maps || gates.unmaps || (!ahb && address != GCC_TEST_VA + 0x3040) ||
+		    ((*reg ^ value) & ~1u)) {
+			gates.unexpected++;
+		}
+		gates.sequence = gates.sequence * 10 + (ahb ? 1 : 2);
+		if (++gates.writes != gates.ignore_write) {
+			*reg = value & 1u ? (gates.stuck_off ? 0x80000001u : 1u) : 0x80000000u;
+		}
+		if (gates.writes == 1 && gates.foreign_xo) {
+			gates.xo = 1;
+		}
 		return;
 	}
 	if (in_rsc(address)) {
@@ -319,6 +341,84 @@ alioth_gates(void)
 		    !gates.unexpected && !level, "unexpected MMIO or capture on sample %u", i);
 		CHECK(strstr(start, i == 4 ? "both_enabled_and_running=1 CAMCC untouched" :
 		    "both_enabled_and_running=0 CAMCC untouched"), "incorrect summary: %s", start);
+	}
+}
+
+static void
+alioth_bus(void)
+{
+	struct hakios_board *b = board_to_change();
+	const char *valid = "cam=0 alioth_cam_bus=1";
+	const char *invalid[] = {
+		"alioth_cam_bus=1", "cam=1 alioth_cam_bus=1", "cam=0 alioth_cam_bus=1 cam_fake=1",
+		"cam=0 alioth_cam_bus=1 alioth_cam_gcc=1", "cam=0 alioth_cam_gcc=0 alioth_cam_bus=1",
+		"cam=0 alioth_cam_bus=1 cam=0", "cam=0 alioth_cam_bus=1 alioth_cam_bus=1",
+		"cam=0 alioth_cam_bus=1junk", "cam=0 alioth_cam_bus=4294967297", "cam=0 alioth_cam_bus=2",
+		"cam=0 alioth_cam_bus=0", "cam=0 alioth_cam_bus=1 cam_fake", "cam=00 alioth_cam_bus=1",
+	};
+
+	gates.watching = gates.cycle = true;
+	boot_args = valid;
+	hakios_camera_init(); /* another board */
+	b->name = "alioth";
+	b->soc = "sm8250";
+	b->clocks.gcc = 0x100000;
+	hakios_camera_init(); /* other driver's feature */
+	b->features &= ~HAKIOS_HAS_CAMERA_SM7325;
+	hakios_camera_init(); /* conflicting camera layout */
+	memset(&b->camera, 0, sizeof(b->camera));
+	hakios_camera_init(); /* sensors declared */
+	memset(&b->cameras, 0, sizeof(b->cameras));
+	b->clocks.gcc = 0;
+	hakios_camera_init();
+	b->clocks.gcc = 0x100000;
+	b->soc = "sm7325";
+	hakios_camera_init();
+	b->soc = "sm8250";
+	for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		boot_args = invalid[i];
+		hakios_camera_init();
+	}
+	CHECK(!gates.maps && !accesses, "invalid request reached hardware");
+	boot_args = valid;
+	gates.fail_map = true;
+	hakios_camera_init();
+	CHECK(gates.maps == 1 && !gates.unmaps && !accesses && !gates.unexpected, "failed mapping");
+	const uint32_t off = 0x80000000u;
+	static const struct {
+		uint32_t ahb, xo;
+		unsigned ignore, order;
+		bool stuck, foreign;
+		const char *expect;
+	} tests[] = {
+		{ 1, off, 0, 0, false, false, "gates not idle" },
+		{ off, 1, 0, 0, false, false, "gates not idle" },
+		{ 0, off, 0, 0, false, false, "gates not idle" },
+		{ off, off | 2, 0, 0, false, false, "gates not idle" },
+		{ off, off, 0, 1221, false, false, "running=1 restored=1" },
+		{ off, off, 0, 1221, true, false, "running=0 restored=1" },
+		{ off, off, 1, 11, false, false, "running=0 restored=1" },
+		{ off, off, 2, 1221, false, false, "running=0 restored=1" },
+		{ off, off, 3, 1221, false, false, "running=1 restored=0" },
+		{ off, off, 4, 1221, false, false, "running=1 restored=0" },
+		{ off, off, 0, 11, false, true, "running=0 restored=0" },
+	};
+	for (unsigned i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+		memset(&gates, 0, sizeof(gates));
+		gates.watching = gates.cycle = true;
+		gates.ahb = tests[i].ahb;
+		gates.xo = tests[i].xo;
+		gates.stuck_off = tests[i].stuck;
+		gates.foreign_xo = tests[i].foreign;
+		gates.ignore_write = tests[i].ignore;
+		const char *start = log_text + strlen(log_text);
+
+		hakios_camera_init();
+		hakios_camera_quiesce();
+		CHECK(gates.maps == 1 && gates.unmaps == 1 && !gates.unexpected && !level, "unbounded access on %u", i);
+		CHECK(gates.sequence == tests[i].order && strstr(start, tests[i].expect), "case %u sequence %u %s", i, gates.sequence, start);
+		CHECK(gates.ahb == (tests[i].ignore == 4 ? 1 : tests[i].ahb) &&
+		    gates.xo == (tests[i].ignore == 3 || tests[i].foreign ? 1 : tests[i].xo), "wrong final state on %u", i);
 	}
 }
 
@@ -995,7 +1095,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "alioth_gates", alioth_gates },
+		{ "alioth_gates", alioth_gates }, { "alioth_bus", alioth_bus },
 		{ "as_before", as_before }, { "pgpio_through_our_channel", pgpio_through_our_channel },
 		{ "pgpio_only_anothers_channel", pgpio_only_anothers_channel }, { "pgpio_five_registers", pgpio_five_registers },
 		{ "pgpio_dropped", pgpio_dropped }, { "pgpio_given_up", pgpio_given_up }, { "unknown_chip", unknown_chip }, { "no_such_clock", no_such_clock }, { "no_sensor", no_sensor },

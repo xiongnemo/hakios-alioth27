@@ -75,6 +75,7 @@ typedef uint64_t vm_map_offset_t;
 typedef int vm_prot_t;
 #define VM_WIMG_IO 2
 #define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
 #define PE_boot_args() boot_args
 vm_offset_t io_map(vm_map_offset_t p __unused, vm_size_t s __unused, unsigned int f __unused,
     vm_prot_t prot __unused, bool temporary __unused) { abort(); }

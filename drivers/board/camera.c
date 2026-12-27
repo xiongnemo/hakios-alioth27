@@ -4353,13 +4353,14 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 
 /*
  * Boot-arg alioth_cam_gcc=1 reads the two GCC camera gates on alioth with cam absent or zero.
+ * Boot-arg alioth_cam_bus=1 with cam=0 tests and restores the two idle alioth GCC camera gates.
  * CAMCC stays unmapped even with both gates on. Behind a closed gate even a read can abort.
  * Require a single, literal opt-in. Do not accept numbers truncated to 1 by the boot parser.
  */
 static bool
-alioth_cam_args(const char *args)
+alioth_cam_args(const char *args, bool cycle)
 {
-	bool requested = false;
+	bool requested = false, cam_off = false, fake_off = false;
 
 	while (args && *args) {
 		if (*args == ' ' || *args == '\t') {
@@ -4377,36 +4378,88 @@ alioth_cam_args(const char *args)
 		while (*args && *args != ' ' && *args != '\t') {
 			args++;
 		}
-		if (n == sizeof("alioth_cam_gcc") - 1 && !memcmp(key, "alioth_cam_gcc", n)) {
-			if (requested || args - value != 2 || memcmp(value, "=1", 2)) {
+		bool bus = n == sizeof("alioth_cam_bus") - 1 && !memcmp(key, "alioth_cam_bus", n);
+		if (bus || (n == sizeof("alioth_cam_gcc") - 1 && !memcmp(key, "alioth_cam_gcc", n))) {
+			if (bus != cycle || requested || args - value != 2 || memcmp(value, "=1", 2)) {
 				return false;
 			}
 			requested = true;
 		} else if ((n == 3 && !memcmp(key, "cam", n)) || (n == 8 && !memcmp(key, "cam_fake", n))) {
-			if (args - value != 2 || memcmp(value, "=0", 2)) {
+			bool *seen = n == 3 ? &cam_off : &fake_off;
+			if ((cycle && *seen) || args - value != 2 || memcmp(value, "=0", 2)) {
 				return false;
 			}
+			*seen = true;
 		}
 	}
-	return requested;
+	return requested && (!cycle || cam_off);
 }
 
-/* The ARM primitive behind ml_io_map_unmappable, with read-only protection. */
+/*
+ * SM8250 GCC_CAMERA_AHB_CBCR and GCC_CAMERA_XO_CBCR. The 16.5 alioth
+ * hakios.camera.c gcc_camera_bus() enables AHB then XO, waits 10 us
+ * and restores bit 0 in reverse order. Here require the exact idle
+ * signature recorded on this board and check CLK_OFF (bit 31) too.
+ * The early boot call is synchronous, before any camera owner starts.
+ */
+static bool
+alioth_cam_pair(vm_offset_t ahb, vm_offset_t xo, uint32_t want)
+{
+	for (unsigned i = 0; i < 10; i++) {
+		spin_us(10);
+		if (rd(ahb) == want && rd(xo) == want) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+alioth_cam_cycle(vm_offset_t ahb, vm_offset_t xo)
+{
+	const uint32_t off = 1u << 31;
+	bool running = false, wrote_xo = false;
+
+	if (rd(ahb) != off || rd(xo) != off) {
+		say("camera: alioth bus refused, gates not idle, no writes\n");
+		return;
+	}
+	wr(ahb, off | 1u);
+	if ((rd(ahb) & ~off) == 1 && rd(xo) == off) {
+		wrote_xo = true;
+		wr(xo, off | 1u);
+		running = alioth_cam_pair(ahb, xo, 1);
+	}
+	/* Even a timeout may have latched our request. Drop only our
+	 * enable bits, leaving any other changes alone. */
+	if (wrote_xo) {
+		wr(xo, rd(xo) & ~1u);
+	}
+	wr(ahb, rd(ahb) & ~1u);
+	bool restored = alioth_cam_pair(ahb, xo, off);
+	say("camera: alioth bus running=%u restored=%u CAMCC untouched\n", (unsigned)running, (unsigned)restored);
+}
+
+/* The ARM primitive behind ml_io_map_unmappable. */
 extern vm_offset_t io_map(vm_map_offset_t, vm_size_t, unsigned int, vm_prot_t, bool);
 
 static void
 alioth_cam_gcc(const struct hakios_board *b)
 {
-	uint32_t ask = 0, mode = 0;
+	uint32_t ask = 0, mode = 0, bus = 0;
 
 	(void)PE_parse_boot_argn("cam", &mode, sizeof(mode));
-	if (!PE_parse_boot_argn("alioth_cam_gcc", &ask, sizeof(ask)) || ask == 0) {
+	(void)PE_parse_boot_argn("alioth_cam_gcc", &ask, sizeof(ask));
+	(void)PE_parse_boot_argn("alioth_cam_bus", &bus, sizeof(bus));
+	if (!ask && !bus) {
 		if (mode != 0) {
 			say("camera: alioth capture disabled\n");
 		}
 		return;
 	}
-	if (ask != 1 || mode != 0 || !alioth_cam_args(PE_boot_args()) ||
+	bool cycle = bus == 1;
+	if ((cycle ? ask != 0 : ask != 1 || bus != 0) || mode != 0 || !alioth_cam_args(PE_boot_args(), cycle) ||
+	    (cycle && (b->camera.camcc || b->cameras.sensor_count || b->camera.gcc_ahb_branch || b->camera.gcc_xo_branch)) ||
 	    !b->soc || strcmp(b->soc, "sm8250") || b->clocks.gcc != 0x00100000 ||
 	    (b->features & HAKIOS_HAS_CAMERA_SM7325)) {
 		say("camera: alioth GCC probe refused, no hardware access\n");
@@ -4417,10 +4470,16 @@ alioth_cam_gcc(const struct hakios_board *b)
 	const vm_offset_t ahb = b->clocks.gcc + 0xb008;
 	const vm_offset_t xo = b->clocks.gcc + 0xb040;
 	const vm_offset_t page = ahb & ~(vm_offset_t)PAGE_MASK;
-	vm_offset_t map = io_map(page, PAGE_SIZE, VM_WIMG_IO, VM_PROT_READ, true);
+	vm_prot_t prot = cycle ? VM_PROT_READ | VM_PROT_WRITE : VM_PROT_READ;
+	vm_offset_t map = io_map(page, PAGE_SIZE, VM_WIMG_IO, prot, true);
 
 	if (!map) {
 		say("camera: alioth GCC map failed, no hardware access\n");
+		return;
+	}
+	if (cycle) {
+		alioth_cam_cycle(map + (ahb - page), map + (xo - page));
+		ml_io_unmap(map, PAGE_SIZE);
 		return;
 	}
 	uint32_t a = rd(map + (ahb - page));
