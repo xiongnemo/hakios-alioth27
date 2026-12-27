@@ -35,6 +35,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
 | `battery-fg-gen4` | `spmi { }` | `fuel-gauge { }`: `charge`, `info`, `charger`, `usb` | `battery=1` |
+| `slpi` | `rpmh { }`; `ipc { }` | `slpi { }`: `firmware`, `memory`, `memory-size` | `slpi=1 sensors=1 slpi_step=1 surveys the sensor DSP` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

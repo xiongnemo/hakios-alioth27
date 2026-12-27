@@ -163,6 +163,7 @@ BOARD_SCHEMA = {
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'fuel_gauge': {'charge': (int, True), 'info': (int, True), 'charger': (int, True), 'usb': (int, True),
                    'name': (str, False)},
+    'slpi': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'firmware_prefix': (str, False),
@@ -204,7 +205,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'slpi': ('rpmh', 'ipc'), 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
@@ -219,6 +220,7 @@ FEATURE_BOOTARGS = {
     'battery-uefi': 'battery=1',
     'battery-fg-gen4': 'battery=1',
     'buttons-pmic': 'buttons=1',
+    'slpi': 'slpi=1 sensors=1 slpi_step=1 surveys the sensor DSP',
     'adsp': 'adsp=1',
     'display-scan': 'fb_scan=1, the default',
     'gpu-a660': 'gpu=1',
@@ -240,7 +242,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'slpi': 'slpi', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'battery-fg-gen4': 'fuel_gauge',
                           'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
@@ -843,6 +845,13 @@ def load(problems=None):
                                                         "peripheral's registers (0x240: slave 2, registers 0x4000)")
             if len(set(blocks.values())) != len(blocks):
                 problems.add(f'{rel} [fuel_gauge]', 'charge, info, charger and usb are four peripherals')
+        slpi = data.get('slpi')
+        if slpi is not None:
+            base, size = slpi['memory'], slpi['memory_size']
+            if base <= 0 or size <= 0 or (base | size) & 0x3fff or base + size > 1 << 32:
+                problems.add(f'{rel} [slpi]', 'memory and memory_size: a nonempty reservation on 16K pages below 4 GB')
+            if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9._-]*', slpi['firmware']):
+                problems.add(f'{rel} [slpi]', 'firmware: one directory name at the root')
         adsp = data.get('adsp')
         if adsp is not None:
             if adsp['memory_size'] == 0 or adsp['memory_size'] & 0xfff:
@@ -1235,6 +1244,10 @@ def table_text(socs, boards):
         torch = board.get('torch')
         if torch:
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')
+        slpi = board.get('slpi')
+        if slpi:
+            out.append(f'\t\t.slpi = {{ .firmware = {c_string(slpi["firmware"])}, .memory = {slpi["memory"]:#010x}, '
+                       f'.memory_size = {slpi["memory_size"]:#010x} }},')
         adsp = board.get('adsp')
         if adsp:
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '

@@ -10,6 +10,7 @@
 # Writes $IOS/root26-darwin.apfs, $IOS/jobs26, $OBJ/stage0 (the system image's /sbin/launchd) and $IOS/flashboot.apfs
 # (the RAM part of a boot whose system image is on the flash).
 # JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
+# SLPI_FW_DIR points at a private alioth split image. SLPI_REGISTRY=1 includes its sensor tree.
 # SHARE=1: an image that is going to somebody else, without the Wi-Fi network and this machine's ssh keys.
 # (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
 set -eo pipefail
@@ -252,8 +253,21 @@ CONF
 # the phone's own firmware, where it was taken from that phone (firmware/BOARD/fw/: the GPU's, the Wi-Fi
 # DSP's, the network to join), uncompressed in the image: the drivers read it where it lies in memory
 PLAIN=()
+if [ "${SLPI_REGISTRY:-0}" != 0 ] && { [ "${SLPI_REGISTRY}" != 1 ] || [ -z "${SLPI_FW_DIR:-}" ]; }; then
+	echo "root26-darwin.sh: SLPI_REGISTRY=1 requires SLPI_FW_DIR" >&2
+	exit 1
+fi
+if [ -n "${SLPI_FW_DIR:-}" ] && [ "$BOARD" != alioth ]; then
+	echo "root26-darwin.sh: SLPI_FW_DIR is for alioth" >&2
+	exit 1
+fi
 if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
-	cp -r "$IOS_REPO/firmware/$BOARD/fw" "$T/fw"
+	if [ "$BOARD" = alioth ]; then
+		# Never inherit a registry or split sensor image from the generic copy.
+		python3 -I -B "$RN/tools/slpi_image.py" --base -- "$IOS_REPO/firmware/$BOARD/fw" "$T/fw"
+	else
+		cp -r "$IOS_REPO/firmware/$BOARD/fw" "$T/fw"
+	fi
 	# the network the radio is to join (its name, then its passphrase) is a secret, as userland/userland/build.sh
 	# treats it: left out with SHARE=1, and otherwise readable by its owner alone
 	rm -f "$T/fw/network"
@@ -268,6 +282,12 @@ if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 	echo "  firmware of $BOARD: $(find "$T/fw" -type f | wc -l) files"
 else
 	echo "root26-darwin.sh: no phone's firmware in the image (board: ${BOARD:-none}; firmware/BOARD/fw/): no GPU, no Wi-Fi" >&2
+fi
+if [ -n "${SLPI_FW_DIR:-}" ] && [ -z "${SHARE:-}" ]; then
+	slpi_args=()
+	if [ "${SLPI_REGISTRY:-0}" = 1 ]; then slpi_args+=(--registry); fi
+	python3 -I -B "$RN/tools/slpi_image.py" "${slpi_args[@]}" -- "$SLPI_FW_DIR" "$T/fw"
+	PLAIN=(--plain fw)
 fi
 # the audio server's output device (inj26.sh): arm64e, in place of 16.5's arm64 one, which the audio server cannot load;
 # the system image links /System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver to it (mkimage26.py)
@@ -648,6 +668,7 @@ fi
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
 secrets=
+[ -f "$T/fw/slpi.mdt" ] && secrets="$secrets private-SLPI"
 [ -f "$T/fw/network" ] && secrets="$secrets fw/network (the name and passphrase of your Wi-Fi)"
 [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ] && secrets="$secrets /etc/ssh/dropbear_ed25519_host_key (a private key)"
 (

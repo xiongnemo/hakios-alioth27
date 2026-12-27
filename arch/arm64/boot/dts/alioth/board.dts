@@ -20,7 +20,7 @@
 	// cpufreq-epss: the loader's firmware leaves the big cores at the bottom row of their table (16.5's log of this
 	// phone); cpufreq=1 asks for more, thermal=2 holds it back when hot.
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss",
-	           "battery-fg-gen4";
+	           "battery-fg-gen4", "slpi";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -66,6 +66,14 @@
 		io-supply = "ldoc1";            // L1C, 1.8 V
 		analog-supply = "ldoc10";       // L10C, 3.0 V on this phone
 		coordinates = <1079 2399>;      // the panel's pixels: the tree's display-coords are 8x these
+	};
+
+	// The separate sensor DSP (qcom,ssc@5c00000, pil_slpi_region), as on this board's 16.5 port.
+	// slpi=1 sensors=1 slpi_step=1 only surveys the shared tables. It does not start the DSP.
+	slpi {
+		firmware = "fw";
+		memory = <0x88c00000>;
+		memory-size = <0x02f00000>;
 	};
 
 	// The audio DSP, for the feature "adsp": its reserved memory is from the tree (pil_adsp_region@8bb00000); the

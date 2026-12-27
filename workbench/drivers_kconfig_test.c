@@ -16,7 +16,7 @@ static char started[1024];
 #define STARTS(name) void name(void); void name(void) { strcat(started, #name " "); }
 STARTS(hakios_bt_uart_init)
 STARTS(hakios_bt_wcn6750_init) STARTS(hakios_hid_init)
-STARTS(hakios_scmi_perf_init)
+STARTS(hakios_scmi_perf_init) STARTS(hakios_slpi_init)
 STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
 STARTS(hakios_ft5x06_init)
 STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init)
