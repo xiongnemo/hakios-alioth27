@@ -1534,11 +1534,19 @@ arcturus_engine_program* arcturus_engine_program_new_bitcode_constants(const voi
 
 namespace {
 // the two stages compiled and linked; SAMPLES the targets' count a fragment function that reads them is compiled for
-arcturus_engine_program* newProgram(const void* vsBitcode, size_t vsSize, const arcturus_engine_constant* vsConstants, unsigned vsCount,
-                                 const void* fsBitcode, size_t fsSize, const arcturus_engine_constant* fsConstants, unsigned fsCount,
-                                 unsigned colorPixelFormat, unsigned samples) {
+static arcturus_engine_program* compileProgram(const void* vsBitcode, size_t vsSize, const arcturus_engine_constant* vsConstants, unsigned vsCount,
+                                              const void* fsBitcode, size_t fsSize, const arcturus_engine_constant* fsConstants, unsigned fsCount,
+                                              unsigned colorPixelFormat, unsigned samples, std::vector<LinkedFunction>* vsLinks,
+                                              std::vector<LinkedFunction>* fsLinks) {
     std::string why;
-    std::unique_ptr<CompiledStage> vs = compileStage(vsBitcode, vsSize, &why, constantsOf(vsConstants, vsCount));
+    auto stage = [&](const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count,
+                     std::vector<LinkedFunction>* links, unsigned iboBase, unsigned fbSamples) {
+        // Legacy calls inherit the caller's LinkedScope. A scoped call installs even an empty list for just this compile.
+        std::optional<LinkedScope> scope;
+        if (links) scope.emplace(std::move(*links));
+        return compileStage(bitcode, size, &why, constantsOf(constants, count), iboBase, nullptr, fbSamples);
+    };
+    std::unique_ptr<CompiledStage> vs = stage(vsBitcode, vsSize, vsConstants, vsCount, vsLinks, 0, 1);
     if (vs == nullptr) {
         failed(why);
         return nullptr;
@@ -1552,14 +1560,76 @@ arcturus_engine_program* newProgram(const void* vsBitcode, size_t vsSize, const 
         fsCount = 0;
     }
     // the FS's device buffers past the VS's in the one IBO table the two share
-    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), vs->stage.k.numSsbos, nullptr, samples);
+    std::unique_ptr<CompiledStage> fs = stage(fsBitcode, fsSize, fsConstants, fsCount, fsLinks, vs->stage.k.numSsbos, samples);
     if (fs == nullptr) {
         failed(why);
         return nullptr;
     }
     return programOf(std::move(vs), std::move(fs), colorPixelFormat);
 }
+
+arcturus_engine_program* newProgram(const void* vsBitcode, size_t vsSize, const arcturus_engine_constant* vsConstants, unsigned vsCount,
+                                 const void* fsBitcode, size_t fsSize, const arcturus_engine_constant* fsConstants, unsigned fsCount,
+                                 unsigned colorPixelFormat, unsigned samples) {
+    return compileProgram(vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, samples, nullptr, nullptr);
+}
+
+static bool scopedConstantsValid(const arcturus_engine_constant* constants, unsigned count) {
+    return count <= 64 && (count == 0 || constants != nullptr);
+}
+
+static bool scopedLinksOf(const char* stage, const arcturus_engine_linked_scoped* links, unsigned count, std::vector<LinkedFunction>& out) {
+    if (count && !links) {
+        failed(std::string(stage) + " linked functions are missing");
+        return false;
+    }
+    for (unsigned i = 0; i < count; i++) {
+        const auto& f = links[i].function;
+        if (!f.name || !*f.name || !f.bitcode || !f.size || f.size > PTRDIFF_MAX || !scopedConstantsValid(links[i].constants, links[i].count)) {
+            failed(std::string(stage) + " linked function has invalid name, bitcode or constants");
+            return false;
+        }
+        for (const auto& other : out) {
+            if (other.name == f.name) {
+                failed(std::string(stage) + " duplicate linked function name");
+                return false;
+            }
+        }
+        const auto* bytes = static_cast<const uint8_t*>(f.bitcode);
+        out.push_back(LinkedFunction{f.name, std::vector<uint8_t>(bytes, bytes + f.size), constantsOf(links[i].constants, links[i].count), true});
+    }
+    return true;
+}
 }  // namespace
+
+arcturus_engine_program* arcturus_engine_program_new_bitcode_scoped(const void* vsBitcode, size_t vsSize,
+        const arcturus_engine_constant* vsConstants, unsigned vsCount, const void* fsBitcode, size_t fsSize,
+        const arcturus_engine_constant* fsConstants, unsigned fsCount, const arcturus_engine_linked_scoped* vsLinks,
+        unsigned vsLinkCount, const arcturus_engine_linked_scoped* fsLinks, unsigned fsLinkCount, unsigned colorPixelFormat, unsigned samples) {
+    if (samples != 1 && samples != 2 && samples != 4) {
+        failed("rasterSampleCount " + std::to_string(samples) + ": 1, 2 or 4 are served");
+        return nullptr;
+    }
+    if (!vsBitcode || !vsSize || vsSize > PTRDIFF_MAX || fsSize > PTRDIFF_MAX || (fsBitcode == nullptr) != (fsSize == 0) ||
+        (!fsBitcode && (fsCount || fsLinkCount))) {
+        failed("the render pipeline needs vertex bitcode and a fragment function for any fragment inputs");
+        return nullptr;
+    }
+    if (!scopedConstantsValid(vsConstants, vsCount) || !scopedConstantsValid(fsConstants, fsCount)) {
+        failed("invalid entry function constants (up to 64 per function)");
+        return nullptr;
+    }
+    if (vsLinkCount > 16 || fsLinkCount > 16 - vsLinkCount) {
+        failed("a render pipeline supports up to 16 linked functions across both stages");
+        return nullptr;
+    }
+    std::vector<LinkedFunction> vertex, fragment;
+    if (!scopedLinksOf("vertex", vsLinks, vsLinkCount, vertex) || !scopedLinksOf("fragment", fsLinks, fsLinkCount, fragment)) return nullptr;
+    arcturus_engine_program* p = compileProgram(vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount,
+                                                colorPixelFormat, samples, &vertex, &fragment);
+    if (p != nullptr) p->program->program.samples = samples;
+    return p;
+}
 
 arcturus_engine_program* arcturus_engine_program_specialize(arcturus_engine_program* base, const void* fsBitcode, size_t fsSize, const arcturus_engine_constant* fsConstants,
                                                      unsigned fsCount, unsigned binding, const void* bytes, size_t length) {

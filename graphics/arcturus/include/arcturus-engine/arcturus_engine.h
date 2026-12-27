@@ -364,6 +364,22 @@ arcturus_engine_program *arcturus_engine_program_new_bitcode_samples(const void 
     const arcturus_engine_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const arcturus_engine_constant *fs_constants, unsigned fs_count, const arcturus_engine_linked *linked, unsigned count,
     unsigned color_pixel_format, unsigned samples);
+/* A visible function's own constants. An empty set stays empty even if its
+ * caller supplies constants at the same indices. */
+typedef struct arcturus_engine_linked_scoped {
+    arcturus_engine_linked function;
+    const arcturus_engine_constant *constants;
+    unsigned count;
+} arcturus_engine_linked_scoped;
+/* As new_bitcode_samples, with separate link lists for the vertex and fragment stages.
+ * Names must be unique within each stage. At most 16 links in total and 64 constants per
+ * function, including each entry point. A nonzero count requires an array. For depth-only
+ * rendering pass NULL and zero for fragment bitcode, with no fragment constants or links. */
+arcturus_engine_program *arcturus_engine_program_new_bitcode_scoped(const void *vs_bitcode, size_t vs_size,
+    const arcturus_engine_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const arcturus_engine_constant *fs_constants, unsigned fs_count, const arcturus_engine_linked_scoped *vs_links,
+    unsigned vs_link_count, const arcturus_engine_linked_scoped *fs_links, unsigned fs_link_count,
+    unsigned color_pixel_format, unsigned samples);
 /* BASE again with its fragment stage (FS_BITCODE and FS_CONSTANTS, as BASE was made) compiled for the LENGTH BYTES its
  * constant buffer at [[buffer(BINDING)]] holds (compileStage's KnownBuffer): the branches those bytes decide are decided
  * at compile time. Draws whose buffer holds exactly these bytes may use it in BASE's place; BASE's blending, vertex
