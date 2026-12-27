@@ -675,6 +675,32 @@ regulator(struct spmi_peripheral *p, uint16_t id, uint8_t type, uint8_t subtype,
 }
 
 static void
+workqueue_idle_option(void)
+{
+	board = "alioth";
+	whole = true;
+	const struct hakios_board *b = hakios_board();
+	CHECK(b != NULL, "the alioth board is available");
+	if (!b) return;
+	const char *off[] = { "wifi=1", "wifi=1 wifi_wq_idle=0", "wifi=1 wifi_wq_idle=1",
+	                      "wifi=1 wifi_wq_idle=99", "wifi=1 wifi_wq_idle=101" };
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+		boot_args = off[i];
+		CHECK(!hakios_wifi_option("wifi_wq_idle"), "only the 100 ms option enables idle waits");
+	}
+	boot_args = "wifi=1 wifi_wq_idle=100";
+	CHECK(hakios_wifi_option("wifi_wq_idle") == 100, "enabled on the full alioth station");
+	struct hakios_board other = *b;
+	other.name = "phone-i2c";
+	CHECK(!alioth_station_option(&other, "wifi_wq_idle"), "no other board");
+	other = *b;
+	other.wifi.radio_model = LX_RADIO_WCN6750;
+	CHECK(!alioth_station_option(&other, "wifi_wq_idle"), "no other radio");
+	whole = false;
+	CHECK(!hakios_wifi_option("wifi_wq_idle"), "no diagnostic step");
+}
+
+static void
 second_bus(void)
 {
 	static struct spmi_peripheral s1, pin, s8, other[3];
@@ -741,6 +767,7 @@ static const struct {
 	{ "glink_reopened", glink_reopened },
 	{ "dsp_text_filtered", dsp_text_filtered },
 	{ "dsp_gives_up", dsp_gives_up },
+	{ "workqueue_idle_option", workqueue_idle_option },
 	{ "second_bus", second_bus },
 };
 

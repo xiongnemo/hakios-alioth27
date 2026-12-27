@@ -251,12 +251,21 @@ lx_os_thread(const char *name __attribute__((unused)), void (*function)(void *),
 void lx_os_lock(void) { pthread_mutex_lock(&os_lock); }
 void lx_os_unlock(void) { pthread_mutex_unlock(&os_lock); }
 
+/* Observe waits under os_lock, without relying on the host scheduler's timing.
+ * A broadcast for some other address must not count as the queue's wakeup.
+ */
+static unsigned wq_idle;
+static const void *watch;
+static unsigned long long watched_ns;
+static unsigned watched_wakes;
+
 int
-lx_os_sleep(const void *address __attribute__((unused)), unsigned long long nanoseconds)
+lx_os_sleep(const void *address, unsigned long long nanoseconds)
 {
 	struct timespec until;
 	unsigned long long at;
 
+	if (watch && address == watch) watched_ns = nanoseconds;
 	if (nanoseconds == 0) {
 		pthread_cond_wait(&os_woken, &os_lock);
 		return 0;
@@ -268,9 +277,19 @@ lx_os_sleep(const void *address __attribute__((unused)), unsigned long long nano
 	return pthread_cond_timedwait(&os_woken, &os_lock, &until) == ETIMEDOUT;
 }
 
-void lx_os_wakeup(const void *address __attribute__((unused))) { pthread_cond_broadcast(&os_woken); }
+void
+lx_os_wakeup(const void *address)
+{
+	if (watch && address == watch) watched_wakes++;
+	pthread_cond_broadcast(&os_woken);
+}
 void lx_os_random(void *buffer, unsigned long size) { memset(buffer, 0x5a, size); }
-unsigned lx_os_option(const char *name __attribute__((unused))) { return 0; }
+unsigned
+lx_os_option(const char *name)
+{
+	if (!strcmp(name, "wifi_wq_idle")) return wq_idle;
+	return 0;
+}
 unsigned lx_os_radio_model(void) { return LX_RADIO_WCN6750; }
 
 int
@@ -376,6 +395,38 @@ delayed_pending_on_queue(void)
 	CHECK(counted.runs == 1, "it ran once, not %d times", counted.runs);
 }
 
+static void
+check_empty_queue(unsigned idle_ms, unsigned expected_ms)
+{
+	struct workqueue_struct *wq;
+	unsigned long long observed = 0;
+
+	wq_idle = idle_ms;
+	linux_init_delayed_work(&counted.dwork, counted_runs);
+	lx_os_lock();
+	wq = linux_create_workqueue_common("idle-test", 1);
+	CHECK(wq != NULL, "a queue is made");
+	if (wq) watch = __containerof(wq, struct lx_workqueue, shown);
+	lx_os_unlock();
+	if (!wq) return;
+	for (int ms = 0; !observed && ms < 2000; ms++) {
+		ms_sleep(1);
+		lx_os_lock();
+		observed = watched_ns;
+		lx_os_unlock();
+	}
+	CHECK(observed == expected_ms * 1000000ull, "empty wait %llu ns, expected %u ms", observed, expected_ms);
+	CHECK(linux_queue_work_on(0, wq, &counted.dwork.work), "one piece queued");
+	lx_os_lock();
+	CHECK(watched_wakes == 1, "enqueue woke the worker on the queue address %u times", watched_wakes);
+	lx_os_unlock();
+	linux_destroy_workqueue(wq);
+	CHECK(counted.runs == 1, "work executed exactly once");
+}
+
+static void empty_queue_default(void) { check_empty_queue(0, 5); }
+static void empty_queue_idle(void) { check_empty_queue(100, 100); }
+
 /* Waiting for its time, queued again without a delay: pending, as Linux has it -- false, and it runs once, at its time. */
 static void
 delayed_pending_waiting(void)
@@ -438,6 +489,8 @@ static const struct {
 } scenarios[] = {
 	{ "delayed_pending_on_queue", delayed_pending_on_queue },
 	{ "delayed_pending_waiting", delayed_pending_waiting },
+	{ "empty_queue_default", empty_queue_default },
+	{ "empty_queue_idle", empty_queue_idle },
 	{ "kfree_null", kfree_null },
 	{ "sizes_past_the_largest", sizes_past_the_largest },
 };

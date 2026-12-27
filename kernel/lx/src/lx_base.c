@@ -646,14 +646,22 @@ worker(void *argument)
 {
 	struct lx_workqueue *queue = argument;
 	struct work_struct *work;
+	unsigned long long idle_ns = SLICE_NS;
 
+	/* Only the empty wait. queue_work_locked wakes this address under
+	 * the same lock that lx_os_sleep drops when it starts waiting.
+	 */
+	if (lx_os_option("wifi_wq_idle") == 100) {
+		idle_ns = 100 * 1000000ull;
+		lx_tell("lx: wifi_wq_idle=100: empty queue %s waits up to 100 ms\n", queue->name);
+	}
 	queue->thread = lx_os_thread_self();
 	for (;;) {
 		lx_os_lock();
 		queue->running = NULL;
 		lx_os_wakeup(&queue->running);
 		while (queue->count == 0) {
-			lx_os_sleep(queue, SLICE_NS);
+			lx_os_sleep(queue, idle_ns);
 		}
 		work = queue->waiting[queue->first];
 		queue->first = (queue->first + 1) % nitems(queue->waiting);
