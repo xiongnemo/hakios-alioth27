@@ -87,3 +87,17 @@ hm_split_locals_requested(uint32_t chip, const char *name, const char *args)
 	}
 	return match;
 }
+
+/* Match only the verified part and a single exact process. A caller
+ * override replaces the default. Raising worker QoS remains opt-in. */
+static inline bool
+hm_queue_option(uint32_t chip, const char *name, const char *args, bool worker)
+{
+	const char *value;
+	size_t n;
+	if (chip != 0x06050002u || !hm_device_process(name) ||
+	    !hm_device_option(args, worker ? "metal_queue_qos" : "metal_inline", &value, &n))
+		return false;
+	if (!value) return !worker && !strcmp(name, "backboardd");
+	return n == strlen(name) && !memcmp(value, name, n);
+}

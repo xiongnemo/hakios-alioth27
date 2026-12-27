@@ -3824,15 +3824,6 @@ static bool hm_fp32_probe, hm_linkfc_on;
 
 static bool hm_inline, hm_queue_qos;
 
-static bool
-hm_queue_option(const char *args, const char *key, const char *name)
-{
-	const char *v;
-	size_t len;
-	return hm_device_process(name) && hm_device_option(args, key, &v, &len) &&
-	    v && len == strlen(name) && !memcmp(v, name, len);
-}
-
 static void
 hm_device_policy(uint32_t chip)
 {
@@ -3846,8 +3837,8 @@ hm_device_policy(uint32_t chip)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		if (chip == 0x06050002u) {
-			hm_inline = hm_queue_option(args, "metal_inline", name);
-			hm_queue_qos = hm_queue_option(args, "metal_queue_qos", name);
+			hm_inline = hm_queue_option(chip, name, args, false);
+			hm_queue_qos = hm_queue_option(chip, name, args, true);
 			if (hm_inline || hm_queue_qos) hm_print("queue: caller=%d qos=%d\n", hm_inline, hm_queue_qos);
 		}
 		hm_linkfc_on = hm_linkfc_requested(name, args);

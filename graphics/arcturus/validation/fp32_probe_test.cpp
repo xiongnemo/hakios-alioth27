@@ -74,3 +74,27 @@ TEST(split_locals_only_accepts_complete_explicit_lists) {
                             "metal_split_locals=0,Viewer", "metal_split_locals=,Viewer"})
         CHECK(!hm_split_locals_requested(id, "Viewer", bad));
 }
+
+TEST(only_the_a650_compositor_uses_the_caller_by_default) {
+    constexpr uint32_t id = 0x06050002u;
+    for (auto key : {"", "gpu=1 metal=1", "metal_inline_on=0", "my_metal_inline=0"}) {
+        CHECK(hm_queue_option(id, "backboardd", key, false));
+        CHECK(!hm_queue_option(id, "backboardd", key, true));
+        for (auto client : {"Backboardd", "backboard", "backboarddX", "SystemCheck", "SpringBoard", "ArcOrder"})
+            CHECK(!hm_queue_option(id, client, key, false));
+    }
+    for (auto key : {"metal_inline=0", "metal_inline=1", "metal_inline", "metal_inline=", "metal_inline=App",
+                     "metal_inline=backboardd,App", "metal_inline=backboardd metal_inline=backboardd",
+                     "metal_inline=backboardd metal_inline=0", "metal_inline=0 metal_inline=backboardd"})
+        CHECK(!hm_queue_option(id, "backboardd", key, false));
+    CHECK(!hm_queue_option(id, "backboardd", nullptr, false));
+    CHECK(!hm_queue_option(id, nullptr, "", false));
+    CHECK(!hm_queue_option(id, "1", "metal_inline=1", false));
+    CHECK(!hm_queue_option(0x06030500u, "backboardd", "metal_inline=backboardd", false));
+    const char* args = "metal_inline=ArcOrder metal_queue_qos=SystemCheck";
+    CHECK(!hm_queue_option(id, "backboardd", args, false));
+    CHECK(hm_queue_option(id, "ArcOrder", args, false));
+    CHECK(!hm_queue_option(id, "ArcOrder", args, true));
+    CHECK(hm_queue_option(id, "SystemCheck", args, true));
+    CHECK(!hm_queue_option(id, "SystemCheck", args, false));
+}
