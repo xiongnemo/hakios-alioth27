@@ -1,0 +1,105 @@
+# 在 Redmi K40 / POCO F3 / 小米 Mi 11X（`alioth`）上运行 iOS 27
+
+[English](README.md) · 中文
+
+把 iOS 27 移植到 Redmi K40 / POCO F3 / 小米 Mi 11X（骁龙 870，代号 `alioth`），基于
+[HakiOS kernel](https://github.com/oosexgang/hakios-xnu-kernel)：让 Apple 的 XNU（`xnu-12377.121.6`，Darwin 26 和 27）在高通手机和
+QEMU 上启动。这个仓库是 HakiOS 的副本，带完整历史：
+
+- `alioth`（本分支，默认）：HakiOS 加上这台手机。
+- `common`：HakiOS 的 `common` 分支，原样跟随，不做改动。它的 README 介绍整个 HakiOS。
+- `w26-arcverify` 和 `w26-periph`：目前的工作都在这两个分支上，前者是 GPU 和 Metal，后者是手机的其他硬件。下面表格里写的
+  内容都在这两个分支上，还没有合进 `alioth`。
+
+这台手机日常跑的是 iOS 16.5，用的是更早的 HakiOS 内核（xnu-8796），见
+[hakios-alioth](https://github.com/xiongnemo/hakios-alioth)；这台手机的驱动都是在那边做出来、验证过的。这个仓库是旁支：
+**目前还没有可以安装的东西。**
+
+仓库里没有任何 Apple 的文件：没有固件、IPSW 或系统镜像。仅有的 iOS 画面是下面几张手机截图。
+
+## 截图
+
+Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日，画面由手机的 GPU 绘制。
+
+<table>
+  <tr>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-lock-screen-2026-12-27.jpg" width="250" alt="Redmi K40 上的 iOS 27.2 锁屏"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-home-screen-2026-12-27.jpg" width="250" alt="Redmi K40 上的 iOS 27.2 主屏幕"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-calculator-2026-12-27.jpg" width="250" alt="Redmi K40 上 iOS 27.2 的计算器"></td>
+  </tr>
+  <tr>
+    <td width="33%">锁屏。</td>
+    <td width="33%">主屏幕。两个白色方块是「备忘录」和「日历」小组件，一直是空白的，还没解决。</td>
+    <td width="33%">计算器。</td>
+  </tr>
+</table>
+
+## 状态
+
+截至 2026 年 12 月 27 日。**iOS 27.2 可以启动到主屏幕，App 能打开，画面全部由 GPU 绘制。** 只在内存里运行：不往手机里写任何
+东西，重启后什么都不保留，手机回到 Android。
+
+| 项目 | 状态 |
+| --- | --- |
+| 启动 | 从内存启动，内核启动后约一分钟到锁屏。 |
+| 触摸 | 能用。 |
+| GPU（Adreno 650）、Metal | 能用，走的是 HakiOS 自己的 Metal 驱动 Arcturus Engine。用我们的 [System Check](https://github.com/xiongnemo/ios-system-check) 跑 Metal 测试：133 项通过，0 项失败，5 项跳过。GPU 目前只用最低频率 305 MHz。 |
+| 流畅度 | 屏幕按 60 Hz 运行。解锁和滚动接近满帧；App 第一次打开时要编译着色器，会慢一些。120 Hz 还没试过。 |
+| CPU 频率和发热 | 能用：最高 2419 和 2841 MHz，按负载调节，手机发热时会降频。 |
+| 电量 | 真实电量，读自手机的电量计。 |
+| 扬声器 | iOS 自己的声音能从两个扬声器放出来，目前只试过很小的音量。默认关闭。 |
+| 加速度计、陀螺仪 | 能用，默认关闭。 |
+| 光线传感器 | 驱动还没找到它。 |
+| 振动马达 | 已经初始化，还没让它振过。 |
+| 侧边键、音量键 | 有驱动，还没在手机上试过。 |
+| Wi-Fi | 驱动已经写好，电脑上的测试通过，还没在手机上跑过。 |
+| 蓝牙、麦克风、相机、基带、NFC | 不能用。 |
+| 「备忘录」和「日历」小组件 | 空白。 |
+
+和上游一样，「在手机上看到」「在 QEMU 里能跑」「电脑上的测试通过」是三回事。上表除非另外注明，写的都是在手机上看到的。细节、
+启动参数和每个部分需要的文件，见 `w26-periph` 分支上的
+[板级 README](https://github.com/xiongnemo/hakios-alioth27/blob/w26-periph/arch/arm64/boot/dts/alioth/README.md)（英文）。
+
+## 这台手机比 HakiOS 多需要的
+
+- **没有指针认证（PAC）。** K40 的 CPU 是 ARMv8.2：这台手机上 Android 的 `/proc/cpuinfo` 里没有 PAC（也没有 JSCVT 和
+  ILRCPC）。HakiOS 为这类手机准备了办法：在电脑上用 `arch/arm64/tools/pacstrip.c` 改写 Darwin 文件里的 PAC 指令，剩下的由内核
+  陷入后模拟（`arch/arm64/kernel/a64emu.c`）。本分支加了统计：按 CPU、类别和地址给这些陷入计数，写进引导程序的日志
+  （`a64emu_stats.c`），用来看模拟的开销有多大。
+- **没有 `darwin` 分区。** 系统镜像打算放在 Android 的 DSU 镜像里，由引导程序当作 `dsu` 分区提供，和 16.5 移植的做法一样。
+  iOS 27 还没试过这条路：到目前为止都是把镜像装进内存启动，所以镜像必须小于 4 GiB。
+- **手机的 UEFI**（Mu-Silicium 构建）里带有厂商的驱动，所以不公开。
+
+## 本分支的内容
+
+在 `common` 之上：
+
+- `arch/arm64/boot/dts/alioth/`：板级包。先由 `tools/boards.py new` 根据手机自己的设备树生成（设备树从不提交），再对照 16.5
+  移植里这台手机的驱动和 Linux 的 SM8250 文件逐项手工核对。
+- `.github/workflows/alioth.yml`：编译内核、引导程序和这台手机的第一个镜像，在 QEMU 的 UEFI 里启动引导程序，在 QEMU 里把内核
+  启动到第一个进程，并跑本分支改动部分的主机测试。HakiOS 自己的检查流程不在这里运行。
+- `arch/arm64/kernel/a64emu_stats.c`：陷入模拟的计数。
+- 来自 [olzhas0986](https://github.com/olzhas0986) 的 POCO F4（`munch`，同样是骁龙 870）移植，保留原提交和作者：分块的引脚控制器、
+  recount 的数组，以及用 theos 的 ld64 链接的文件所需的 arm64e CPU 子类型（[NOTICE.md](NOTICE.md)）。
+
+## 编译
+
+- 用 CI：每次推送到 `alioth` 都会编译，也可以在 Actions > alioth > Run workflow 手动启动。产物 `alioth-dev` 里有内核、引导程序和
+  `alioth.payload`，绝不包含 IPSW、iPhone 身份信息或固件。
+- 手动编译：按 HakiOS 的步骤（[Documentation/building.zh.md](Documentation/building.zh.md)），板子选这一块，例如
+  `tools/image.py build --board alioth --defconfig phone_first`。
+
+启动还需要一些永远不会放进仓库的东西：放在 `firmware/alioth/uefi/` 的手机 UEFI 构建、从你自己手机里取出的固件，以及 Apple 的文件
+（在你自己的电脑上做成系统镜像）。UEFI 用 `fastboot boot` 启动。
+
+## 致谢
+
+- [HakiOS kernel](https://github.com/oosexgang/hakios-xnu-kernel) 及其开发者：@oodze、@netusd、@chainarb、@wryzzew、@hxfuxyyXD、
+  @hualuo520（Rhaenja Hun｜杭润嘉）。除了上面列出的内容，这个仓库都是他们在 Apple 的 XNU 上做的工作。
+- [olzhas0986](https://github.com/olzhas0986)：POCO F4 移植，以及本分支上来自该移植的提交。
+- [hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q)（Galaxy S20 FE，同样是 SM8250）：展示了 Adreno 650 在 Metal 下运行。
+
+## 许可证
+
+和 HakiOS 相同：我们自己的工作用 MIT（`LICENSES/preferred/MIT`）；扩展 Apple 内核的部分和来自 HakiOS 的部分用 APSL 2.0
+（`LICENSES/other/APSL-2.0`）。清单见 [NOTICE.md](NOTICE.md)。

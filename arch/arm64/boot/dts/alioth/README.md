@@ -4,7 +4,7 @@
 | --- | --- |
 | Device | Redmi K40 / POCO F3 |
 | SoC | Snapdragon 870 (sm8250, SM8250-AC); `soc.dtsi` |
-| State | **Boots iOS 27.2 from RAM to the lock screen** (2026-12-26, GPU off). The touch and key features are on branch `w26-banner` for now. Pictures and details: the [top README](../../../../../README.md#status-on-the-redmi-k40-2026-12-26). |
+| State | **Boots iOS 27.2 from RAM to the home screen** (2026-12-27), drawn by the GPU, on the branches `w26-arcverify` and `w26-periph`; this branch has the board without them. Pictures and details: the [top README](../../../../../README.md#status). |
 
 The same phone runs iOS 16.5 on the earlier HakiOS kernel (xnu-8796) in
 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth), with its own drivers for this phone. This package is the
