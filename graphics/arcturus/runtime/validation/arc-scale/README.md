@@ -68,3 +68,12 @@ cc -std=c11 -O2 -Wall -Wextra -Werror "$check/reference_test.c" -lm -o "$OBJ/arc
 "$OBJ/arc-scale/reference"
 python3 -I -B "$check/verify.py" --self-test
 ~~~
+
+### Paired device and pixel format queries on alioth
+
+The separate `metal_fp32_native=NAME` experiment reports float filtering
+through both device and pixel format queries to one named process on A650.
+It defaults off. Both methods must already be inherited with the expected
+Boolean signatures. Do not combine it with `metal_fp32_filter`.
+The switch leaves family answers, sampler states and sample coordinates
+unchanged. Compare half and float scaling as well as direct samples.

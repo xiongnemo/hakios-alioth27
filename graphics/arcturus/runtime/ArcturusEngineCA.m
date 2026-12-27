@@ -3719,6 +3719,30 @@ hm_probe_float_filtering(__unused id self, __unused SEL cmd)
 	return YES;
 }
 
+/* Both calls are BOOL instance methods with no explicit arguments.
+ * Use the framework's type encoding and keep inherited answers
+ * unchanged when the format query is absent or has another signature. */
+static Method
+hm_fp32_query(Class parent, SEL query)
+{
+	Method m = class_getInstanceMethod(parent, query);
+	char type[8] = "";
+	if (m == NULL || method_getNumberOfArguments(m) != 2) return NULL;
+	method_getReturnType(m, type, sizeof(type));
+	return strcmp(type, @encode(BOOL)) == 0 ? m : NULL;
+}
+
+/* A partially installed pair must still answer as the superclass does. */
+static bool hm_fp32_pair_ready;
+
+static BOOL
+hm_fp32_pair(id device, SEL query)
+{
+	if (__atomic_load_n(&hm_fp32_pair_ready, __ATOMIC_ACQUIRE)) return YES;
+	struct objc_super super_info = { device, class_getSuperclass([ArcturusDevice class]) };
+	return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super_info, query);
+}
+
 static bool hm_fp32_probe;
 
 static void
@@ -3728,13 +3752,30 @@ hm_enable_fp32_probe(uint32_t chip)
 
 	dispatch_once(&once, ^{
 		const char *name = getprogname();
-		if (!name || strcmp(name, "ArcMPS")) return;
+		if (!name || chip != 0x06050002u) return;
 		char args[2048] = "";
 		size_t size = sizeof(args);
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
-		    !size || size > sizeof(args) || args[size - 1] != 0 ||
-		    !hm_fp32_probe_requested(chip, name, args)) return;
+		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		SEL sel = @selector(supports32BitFloatFiltering);
+		if (hm_fp32_native_requested(chip, name, args)) {
+			/* In addition to the public device capability, Metal asks its
+			 * feature-set query whether a float format is filterable. Answer
+			 * both on our device. Do not rewrite a sampler or an AIR sample. */
+			Class cls = [ArcturusDevice class], parent = class_getSuperclass(cls);
+			SEL fmt = sel_getUid("isFloat32FilteringSupported");
+			Method a = hm_fp32_query(parent, sel), b = hm_fp32_query(parent, fmt);
+			if (!a || !b || class_getInstanceMethod(cls, sel) != a || class_getInstanceMethod(cls, fmt) != b) {
+				hm_print("fp32-native: incompatible capability methods for %s\n", name);
+				return;
+			}
+			bool device = class_addMethod(cls, sel, (IMP)hm_fp32_pair, method_getTypeEncoding(a));
+			bool format = device && class_addMethod(cls, fmt, (IMP)hm_fp32_pair, method_getTypeEncoding(b));
+			__atomic_store_n(&hm_fp32_pair_ready, device && format, __ATOMIC_RELEASE);
+			hm_print("fp32-native: %s device=%d format=%d\n", name, device, format);
+			return;
+		}
+		if (!hm_fp32_probe_requested(chip, name, args)) return;
 		hm_fp32_probe = class_addMethod([ArcturusDevice class], sel, (IMP)hm_probe_float_filtering, "B@:");
 		hm_print("fp32-probe: %s for ArcMPS\n", hm_fp32_probe ? "enabled" : "unable to install");
 	});
