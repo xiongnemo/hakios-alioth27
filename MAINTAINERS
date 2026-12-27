@@ -169,6 +169,7 @@ D:	Documentation/boot-args.md
 
 GPU AND METAL
 F:	drivers/board/adreno.c
+F:	drivers/board/adreno_hfi.h
 F:	drivers/board/adreno_profile.h
 F:	drivers/board/alioth_panel.h
 F:	drivers/board/gen8_regs.h
@@ -178,6 +179,7 @@ F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
 F:	drivers/iokit/MiniIOMobileFramebuffer.h
 F:	components/metal/
+T:	workbench/adreno_hfi_test.c
 T:	workbench/adreno_driver_test.c
 T:	workbench/alioth_flip_test.c
 T:	workbench/alioth_panel_test.c
