@@ -14,6 +14,9 @@ clock_us(void)
 	return micros(CACurrentMediaTime());
 }
 
+#ifdef ARC_UI_COMPARE
+#include "frame_compare.h"
+#else
 static void
 distribution(unsigned request, const char *name, Series *series)
 {
@@ -21,6 +24,7 @@ distribution(unsigned request, const char *name, Series *series)
 	report("FPS request=%u %s n=%u p50=%u p95=%u p99=%u max=%u", request, name, series->count,
 	    quantile(series, 50), quantile(series, 95), quantile(series, 99), quantile(series, 100));
 }
+#endif
 
 @interface ArcDelegate : UIResponder <UIApplicationDelegate>
 @property(nonatomic, strong) UIWindow *window;
@@ -38,6 +42,11 @@ distribution(unsigned request, const char *name, Series *series)
 	unsigned _request, _count;
 	uint64_t _start;
 	Tick _ticks[MaxTicks];
+#ifdef ARC_UI_COMPARE
+	unsigned _phase;
+	Timing _times[MaxTicks];
+	NSString *_payloads[3];
+#endif
 }
 
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options
@@ -64,7 +73,12 @@ distribution(unsigned request, const char *name, Series *series)
 	_finished = YES;
 	[_link invalidate];
 	_link = nil;
+#ifdef ARC_UI_COMPARE
+	for (unsigned i = 0; i < 3; ++i) dump_ticks(i, _payloads[i]);
+	report("END compare %s", ok ? "PASS" : "FAIL");
+#else
 	report("END fps %s", ok ? "PASS" : "FAIL");
+#endif
 	_status.text = ok ? @"ArcCheck  Sample complete\nSee the timing log" : @"ArcCheck  Sample failed";
 }
 
@@ -73,7 +87,14 @@ distribution(unsigned request, const char *name, Series *series)
 - (void)encode:(unsigned)i
 {
 	Tick *t = &_ticks[i];
+#ifdef ARC_UI_COMPARE
+	Timing *m = &_times[i];
+	m->acquire = clock_us();
+#endif
 	id<CAMetalDrawable> drawable = [_layer nextDrawable];
+#ifdef ARC_UI_COMPARE
+	m->acquired = clock_us();
+#endif
 	id<MTLCommandBuffer> cb = drawable ? [_queue commandBuffer] : nil;
 	double shade = 0.15 + (i % 90) / 135.0;
 	if (!cb || !clear(cb, drawable.texture, MTLClearColorMake(shade, 0.25, 1 - shade, 1))) {
@@ -89,8 +110,17 @@ distribution(unsigned request, const char *name, Series *series)
 		dispatch_semaphore_signal(self->_capacity);
 		dispatch_group_leave(self->_pending);
 	}];
+#ifdef ARC_UI_COMPARE
+	if (_phase == 1) {
+		m->enqueue = clock_us();
+		[cb enqueue];
+	}
+#endif
 	t->submit = clock_us();
 	[cb commit];
+#ifdef ARC_UI_COMPARE
+	m->returned = clock_us();
+#endif
 }
 
 - (void)tick:(CADisplayLink *)link
@@ -105,12 +135,21 @@ distribution(unsigned request, const char *name, Series *series)
 	Tick *t = &_ticks[i];
 	*t = (Tick){.arrival = now, .stamp = micros(link.timestamp), .target = micros(link.targetTimestamp),
 	    .duration = micros(link.duration)};
+#ifdef ARC_UI_COMPARE
+	_times[i] = (Timing){0};
+#endif
 	if (dispatch_semaphore_wait(_capacity, DISPATCH_TIME_NOW)) {
 		t->result = Busy;
 		return;
 	}
 	dispatch_group_enter(_pending);
+#ifdef ARC_UI_COMPARE
+	// A handler may run before commit returns. Keep a second reference to
+	// the group until the worker has captured the return timestamp.
+	dispatch_group_async(_pending, _worker, ^{
+#else
 	dispatch_async(_worker, ^{
+#endif
 		@autoreleasepool {
 			[self encode:i];
 		}
@@ -121,6 +160,16 @@ distribution(unsigned request, const char *name, Series *series)
 {
 	Cadence s;
 	BOOL ok = cadence(&s, _ticks, _count, _start);
+#ifdef ARC_UI_COMPARE
+	_payloads[_phase] = raw_ticks(_ticks, _times, _count);
+	ok = ok && _payloads[_phase].length;
+	unsigned blocks = (unsigned)((_payloads[_phase].length + Chunk - 1) / Chunk);
+	report("CMP %c start=%llu rows=%u blocks=%u target-count=%u callbacks=%u busy=%u nil-drawable=%u "
+	    "failed=%u submitted=%u completed=%u submit-in-window=%u complete-in-window=%u",
+	    'A' + _phase, (unsigned long long)_start, _count, blocks, _request * SampleSeconds, s.callbacks, s.busy,
+	    s.noDrawable, s.failed, s.submitted, s.completed, s.submitInWindow, s.completeInWindow);
+	report("%s compare %c", ok ? "PASS" : "FAIL", 'A' + _phase);
+#else
 	report("FPS request=%u target-count=%u callbacks=%u busy=%u nil-drawable=%u failed=%u "
 	    "submitted=%u completed=%u submit-in-window=%u complete-in-window=%u",
 	    _request, _request * SampleSeconds, s.callbacks, s.busy, s.noDrawable, s.failed,
@@ -135,6 +184,7 @@ distribution(unsigned request, const char *name, Series *series)
 	distribution(_request, "callback-to-commit-us", &s.submitLag);
 	distribution(_request, "commit-to-handler-us", &s.completionLag);
 	report("%s fps request=%u", ok ? "PASS" : "FAIL", _request);
+#endif
 	return ok;
 }
 
@@ -143,11 +193,20 @@ distribution(unsigned request, const char *name, Series *series)
 	_count = 0;
 	_request = request;
 	_status.text = request ? [NSString stringWithFormat:@"ArcCheck  Request %u/s", request] : @"ArcCheck  Default";
+#ifdef ARC_UI_COMPARE
+	const unsigned phase = _phase;
+	report("BEGIN compare %c method=%s request=%u", 'A' + phase, phase == 1 ? "enqueue+commit" : "commit", request);
+#else
 	report("BEGIN fps request=%u", request);
+#endif
 	_link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
 	if (request) _link.preferredFrameRateRange = CAFrameRateRangeMake(request, request, request);
 	CAFrameRateRange range = _link.preferredFrameRateRange;
+#ifdef ARC_UI_COMPARE
+	report("CMP %c configured=%.1f..%.1f preferred=%.1f", 'A' + phase, range.minimum, range.maximum, range.preferred);
+#else
 	report("FPS request=%u configured=%.1f..%.1f preferred=%.1f", request, range.minimum, range.maximum, range.preferred);
+#endif
 	_start = clock_us() + WarmSeconds * 1000000ull;
 	[_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (WarmSeconds + SampleSeconds) * NSEC_PER_SEC),
@@ -156,13 +215,25 @@ distribution(unsigned request, const char *name, Series *series)
 		[self->_link invalidate];
 		self->_link = nil;
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+#ifdef ARC_UI_COMPARE
+			if (!self->_finished && self->_phase == phase) [self finish:fail("fps-drain-timeout", nil)];
+#else
 			if (!self->_finished && self->_request == request) [self finish:fail("fps-drain-timeout", nil)];
+#endif
 		});
 		dispatch_group_notify(self->_pending, dispatch_get_main_queue(), ^{
 			if (self->_finished) return;
 			BOOL ok = [self summarize];
+#ifdef ARC_UI_COMPARE
+			if (!ok || phase == 2) [self finish:ok];
+			else {
+				self->_phase++;
+				[self sample:60];
+			}
+#else
 			if (!ok || request == 120) [self finish:ok];
 			else [self sample:request ? 120 : 60];
+#endif
 		});
 	});
 }
@@ -176,7 +247,11 @@ distribution(unsigned request, const char *name, Series *series)
 {
 	if (_started) return;
 	_started = YES;
+#ifdef ARC_UI_COMPARE
+	report("BEGIN compare warm=%u seconds=%u", WarmSeconds, SampleSeconds);
+#else
 	report("BEGIN fps warm=%u seconds=%u", WarmSeconds, SampleSeconds);
+#endif
 	CGRect bounds = self.window.rootViewController.view.bounds;
 	_status.frame = CGRectMake(0, CGRectGetMidY(bounds)-35, bounds.size.width, 70);
 	id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -203,6 +278,10 @@ distribution(unsigned request, const char *name, Series *series)
 	report("FPS screen maximumFramesPerSecond=%ld drawable=%.0fx%.0f low-power=%d min-disabled=%d policy=%d",
 	    (long)self.window.screen.maximumFramesPerSecond, _layer.drawableSize.width, _layer.drawableSize.height,
 	    (int)NSProcessInfo.processInfo.lowPowerModeEnabled, (int)key, policy ? atoi(policy) : -1);
+#ifdef ARC_UI_COMPARE
+	[self sample:60];
+#else
 	[self sample:0];
+#endif
 }
 @end

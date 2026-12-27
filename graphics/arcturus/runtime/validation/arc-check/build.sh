@@ -20,13 +20,19 @@ case "${ARC_UI_FPS:-0}" in
 	   probe=(-DARC_UI_FPS) ;;
 	*) echo 'ARC_UI_FPS must be 0 or 1' >&2; exit 2 ;;
 esac
+case "${ARC_UI_COMPARE:-0}" in
+	0) ;;
+	1) [ "${#probe[@]}" -eq 0 ] || { echo 'Select one UI probe' >&2; exit 2; }
+	   probe=(-DARC_UI_FPS -DARC_UI_COMPARE -lz) ;;
+	*) echo 'ARC_UI_COMPARE must be 0 or 1' >&2; exit 2 ;;
+esac
 flags=(-fobjc-arc -fblocks -Wall -Wextra -Wno-unused-parameter -framework Foundation -framework Metal -framework QuartzCore)
 # shellcheck disable=SC2086
 $DYN "${flags[@]}" -o "$out/ArcCheck" "$here/ArcCheck.m"
 # shellcheck disable=SC2086
 $DYN "${flags[@]}" -DARC_UI "${probe[@]}" -framework UIKit -framework CoreGraphics -o "$out/ArcCheck.app/ArcCheck" "$here/ArcCheck.m"
 cp "$here/Info.plist" "$out/ArcCheck.app/"
-if [ "${ARC_UI_FPS:-0}" = 1 ]; then
+if [ "${ARC_UI_FPS:-0}" = 1 ] || [ "${ARC_UI_COMPARE:-0}" = 1 ]; then
 	python3 -I -B - "$out/ArcCheck.app/Info.plist" <<'PYTHON'
 from pathlib import Path
 import plistlib

@@ -225,7 +225,7 @@ A missing app log leaves that app's GPU work unconfirmed. Run
 Build a separate variant of the same bundle with `ARC_UI_FPS=1`. It sets
 `CADisableMinimumFrameDurationOnPhone` in its own Info.plist only. Use a
 new output directory. The normal UIKit build and `ARC_UI_PROBE=1` are
-separate controls. The two probe switches are mutually exclusive.
+separate controls. All three UI probes are mutually exclusive.
 
 ```sh
 OBJ="$fps_obj" ARC_UI_FPS=1 bash "$check/build.sh"
@@ -283,3 +283,55 @@ Test an advertised `fb_hz` change in a separate comparison. It changes
 the timing published by MiniIOMobileFramebuffer and the fallback timer.
 When the panel scan is available, the driver's notification schedule uses
 the observed panel period. Confirm physical refresh independently.
+
+## Compare commit paths at the same requested rate
+
+Build the optional comparison client in its own directory. Use the same
+bundle and `rc.fps` launch job for both boots. Keep the app in front through
+`END compare PASS`. The viewport, layer, in-flight limit, colour sequence and
+display link request stay the same throughout the test.
+
+```sh
+OBJ="$compare_obj" ARC_UI_COMPARE=1 bash "$check/build.sh"
+bundle=$compare_obj/arc-check/ArcCheck.app
+python3 -I -B "$check/system_image.py" "$base" "$bundle" --predict
+```
+
+Use the system image procedure above. Set `metal_procs=ArcCheck` and
+`keep_words=ArcCheck`. Keep graphics, display and backboardd queue settings
+fixed. Use ordinary app queue settings on boot one. Enable caller submission
+for ArcCheck as well on boot two, leaving the QoS option off. Check the
+backboardd setting independently in the boot log. Capture the full loader
+log as soon as the job finishes. For each boot use a new CSV path.
+
+```sh
+python3 -I -B "$check/compare_frames.py" "$baseline" --csv baseline.csv
+python3 -I -B "$check/compare_frames.py" "$enabled" --caller --csv enabled.csv
+python3 -I -B "$check/test_compare_frames.py"
+```
+
+Each boot runs A (`commit`), B (`enqueue` immediately followed by `commit`)
+and C (`commit`) in one process. Each phase requests 60 callbacks per second,
+warms up for one second, samples six seconds and drains both the worker and
+the completion handlers. The target of 360 provides a reference. A pass
+checks data integrity and the same minimum coverage as the cadence probe.
+Compare B with both A and C in each log, then compare the changes between
+boots. A shift between A and C indicates drift over the course of the run.
+
+`--caller` requires `queue: caller=1 qos=0` from the same PID and a
+`queue: caller submit` record during B. Driver records apply to the whole
+process and only the first four submissions have markers. If the markers
+are exhausted before B, the path remains unconfirmed. The baseline check
+rejects an observed enabled mode or caller submission in ArcCheck.
+
+The client prints raw ticks only after sampling. Each phase's numbered
+blocks encode a zlib-compressed array of little-endian 64-bit columns in
+base64. Missing, damaged or conflicting blocks invalidate the capture.
+CSV records include warm-up (`measured=0`). Times are monotonic microseconds.
+`stamp`, `target` and `duration` come from CADisplayLink. `acquire` and
+`acquired` bracket `nextDrawable`. `enqueue` is its call time in B, `submit`
+is the time just before `commit`, `returned` is just after it, and `complete`
+is the handler entry, which can precede `returned`. Zero means the call did
+not occur. Result codes 1, 2 and 4 mean busy, nil drawable and completed.
+The host recomputes counts from the raw records and reports nearest-rank
+P50/P95/P99/max for measured ticks, including any completion tail.
