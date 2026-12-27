@@ -7166,6 +7166,57 @@ TEST(a_dontcare_attachment_is_loaded_only_when_the_granules_pass_its_last_row) {
 // rather than by the 2D engine into memory and loaded back. What the tiles store must be what the fill writes: the
 // same bytes for BGRA8 (whose swap the store puts back), sRGB RGBA8 and RGBA16Float. A format gmemClearWords does not
 // pack (R32Float) is filled as before and loaded.
+TEST(gmem_zero_fetch_disables_fast_clear_only_for_the_affected_pass) {
+    using namespace a6xx;
+    Rig r;
+    auto a = target(r, 256, 256, kTextureUsageRenderTarget, PixelFormat::kRGBA16Float);
+    auto b = target(r, 256, 256, kTextureUsageRenderTarget, PixelFormat::kRG32Float);
+    auto c = target(r, 256, 256, kTextureUsageRenderTarget, PixelFormat::kRGBA16Float);
+    auto rgba = target(r, 256, 256, kTextureUsageRenderTarget, PixelFormat::kRGBA8Unorm);
+    RenderPass pass;
+    pass.color0 = a.get();
+    pass.more[0].texture = b.get();
+    pass.more[1].texture = c.get();
+    uint32_t words[kMaxColorOutputs][4] = {};
+    const double zero[4] = {};
+    const double tag[4] = {16, 16, 16, 16};
+    CHECK(render::gmemClearWords(a->info(), zero, words[0]));
+    CHECK(!render::gmemClearWords(b->info(), zero, words[1]));
+    CHECK(render::gmemClearWords(c->info(), zero, words[2]));
+    auto check = [&](uint32_t clear, bool fetch, bool affected) {
+        render::GmemPlan plan;
+        CHECK(render::gmemPlan(pass, &plan, nullptr));
+        for (bool binned : {false, true}) {
+            pm4::Stream out;
+            render::Options opt;
+            opt.gmemBinning = binned;
+            render::encodeGmem(out, pass, plan, {{0x10000, 64}}, 0x20000, opt, 7u ^ clear, 7, fetch, clear, words, binned ? 0x100000 : 0);
+            const auto& w = out.words();
+            std::vector<uint32_t> values;
+            for (size_t i = 0; i < w.size();) {
+                const auto h = pm4::decode(w[i]);
+                if (h.kind == pm4::Header::kRegisters && h.reg == REG_A6XX_RB_CCU_CNTL) values.push_back(w.at(i + 1));
+                i += h.count + 1;
+            }
+            CHECK_EQ(values.size(), 2u);
+            if (values.size() != 2) continue;
+            const uint32_t bit = affected && ARCTURUS_ENGINE_CHIP == 650 ? A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE : 0u;
+            CHECK_EQ(values.front(), rbCcuCntlGmem() | bit);
+            CHECK_EQ(values.back(), rbCcuCntlSysmem() | (opt.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+        }
+    };
+    check(5, true, true);
+    check(5, false, false);
+    check(0, true, false);
+    CHECK(render::gmemClearWords(a->info(), tag, words[0]));
+    check(5, true, true);   // only slot 2 is zero
+    CHECK(render::gmemClearWords(c->info(), tag, words[2]));
+    check(5, true, false);
+    pass.color0 = rgba.get();
+    CHECK(render::gmemClearWords(rgba->info(), zero, words[0]));
+    check(1, true, false);
+}
+
 TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {
     for (const PixelFormat f : {PixelFormat::kBGRA8Unorm, PixelFormat::kRGBA8UnormSrgb, PixelFormat::kRGBA16Float, PixelFormat::kR32Float}) {
         std::vector<uint8_t> got[2];
