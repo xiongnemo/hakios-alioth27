@@ -36,6 +36,7 @@
 #include "lx_ht.h"
 #include "lx_wpa.h"
 #include "lx_prefer.h"
+#include "lx_held.h"
 
 /* the noise floor ath11k measures every signal against (ATH11K_DEFAULT_NOISE_FLOOR): it reports a signal as an SNR above it */
 #define LX_NOISE_FLOOR  (-95)
@@ -112,6 +113,7 @@ struct lx_radio {
 	struct lx_wpa wpa;
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
+	struct lx_held held;			/* its first message, come before the driver knew of the association */
 	struct work_struct group_work;		/* a new group key, later on */
 	/*
 	 * ... and the key it is to give, copied under lx_os_lock() as it came: the receive path writes the handshake's state
@@ -827,16 +829,15 @@ to_ethernet(struct sk_buff *skb, bool cipher_header_gone)
 	return (true);
 }
 
-/* A message of the handshake from the access point: answered at once; the keys are for join() to give to the driver. */
+/* A message of the handshake from the access point, answered; the keys are for join() to give to the driver. */
 static void
-handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
+handshake_answer(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
 	uint8_t reply[14 + LX_WPA_REPLY_MOST];
 	unsigned reply_length = 0;
 	const char *why = "";
 	int said;
 
-	radio->eapol++;
 	if (radio->sta == NULL || memcmp(frame + 6, radio->target.address, ETH_ALEN) != 0) {
 		return;
 	}
@@ -875,6 +876,43 @@ handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 		}
 		lx_os_wakeup(&radio->handshake);
 		lx_os_unlock();
+	}
+}
+
+/* A message of the handshake as it comes in: answered at once, but for one before the driver knows of the association. */
+static void
+handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
+{
+	bool early;
+
+	radio->eapol++;
+	lx_os_lock();
+	early = lx_held_keep(&radio->held, frame, length);
+	lx_os_unlock();
+	if (!early) {
+		handshake_answer(radio, frame, length);
+	}
+}
+
+/* The driver knows of the association: what the access point has sent of the handshake is answered (lx_held.h) */
+static void
+handshake_release(struct lx_radio *radio)
+{
+	uint8_t frame[sizeof(radio->held.frame)];
+	unsigned length, answered = 0;
+
+	for (;;) {
+		lx_os_lock();
+		length = lx_held_take(&radio->held, frame);
+		lx_os_unlock();
+		if (length == 0) {
+			break;
+		}
+		handshake_answer(radio, frame, length);
+		answered++;
+	}
+	if (answered != 0) {
+		lx_tell("lx: the access point began the handshake before the driver knew of the association: answered now\n");
 	}
 }
 
@@ -1969,6 +2007,9 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what, in
 	radio->wpa.target_rsn = e;
 	radio->wpa.target_rsn_length = e != NULL ? 2u + e[1] : 0;
 	radio->handshake = LX_WPA_NOTHING;
+	lx_os_lock();
+	lx_held_start(&radio->held, lx_os_option("wifi_hold_eapol") == 1);
+	lx_os_unlock();
 	printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
 	    name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
 
@@ -2109,6 +2150,7 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what, in
 
 	/* the handshake: the access point begins it; its messages come in as frames and are answered where they come in */
 	began = lx_os_nanoseconds();
+	handshake_release(radio);
 	lx_os_lock();
 	/*
 	 * (A message that is not good does not end the wait: it may be a forged frame, and a frame that fails its check is discarded

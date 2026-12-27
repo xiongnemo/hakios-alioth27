@@ -1557,6 +1557,12 @@ alioth_station(void)
 	CHECK(!alioth_station_option(&b, "wifi_mimo") && !alioth_station_option(&b, "wifi_ht_ampdu"), "default off");
 	CHECK(alioth_station_option(&b, "wifi_prefer5") == 1 && !hakios_wifi_option("wifi_prefer5"),
 	    "5 GHz is favoured on this board unless told otherwise");
+	CHECK(alioth_station_option(&b, "wifi_hold_eapol") == 1 && !hakios_wifi_option("wifi_hold_eapol"),
+	    "the handshake's first message is held on this board, on others at a boot argument's word");
+	boot_args = "wifi_hold_eapol=1";
+	CHECK(hakios_wifi_option("wifi_hold_eapol") == 1, "another board asked to hold it");
+	boot_args = "wifi_hold_eapol=0";
+	CHECK(!hakios_wifi_option("wifi_hold_eapol"), "nought answers at once");
 }
 
 /* A board without the radio: the arguments do nothing to a port it does not have. */
