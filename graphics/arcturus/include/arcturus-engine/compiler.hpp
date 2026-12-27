@@ -99,6 +99,8 @@ struct CompiledStage {
     std::vector<uint32_t> words;
     std::vector<uint32_t> immediates;
     std::vector<Resource> resources;
+    struct VaryingSpan { uint8_t slot, lane, width; };
+    std::vector<VaryingSpan> varyingSpans;   // wide interfaces only: physical VAR, component and width per AIR name
     std::vector<std::string> varyingNames;   // the front end's names of the varyings, VS outputs or FS inputs, in slot order (VAR0 first)
     std::vector<std::pair<uint32_t, Sampler>> inlineSamplers;   // as CompiledKernel's
     uint32_t iboBase = 0;                    // compileStage's IBO_BASE, as it took effect (0 for a stage with no device buffers)

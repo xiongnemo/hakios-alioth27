@@ -1764,6 +1764,21 @@ constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // build hash changes the generation, and this rejects stale seed contents
 // even if an old file has been placed under a current name.
 constexpr uint32_t kVaryingNamesMagic = 0x314e4156;   // "VAN1"
+constexpr uint32_t kPackedNamesMagic = 0x324e4156;   // "VAN2", packed name table followed by per-name spans
+static_assert(sizeof(CompiledStage::VaryingSpan) == 3, "packed cache uses three bytes per field");
+
+bool validVaryingSpans(const CompiledStage& s) {
+    if (s.varyingSpans.empty()) return s.varyingNames.size() <= kMaxStageOutputs;
+    if (s.varyingSpans.size() != s.varyingNames.size() || s.varyingNames.size() > 4 * kMaxStageOutputs) return false;
+    uint8_t used[kMaxStageOutputs] = {};
+    for (const auto& span : s.varyingSpans) {
+        if (span.slot >= kMaxStageOutputs || !span.width || span.lane + span.width > 4) return false;
+        unsigned mask = ((1u << span.width) - 1) << span.lane;
+        if (used[span.slot] & mask) return false;
+        used[span.slot] |= mask;
+    }
+    return true;
+}
 // What the compiler is, for the cache's key: the Makefile's hash of this file, the driver's headers and the Mesa
 // archives linked in (ARCTURUS_ENGINE_CACHE_BUILD), so that a stage compiled before stays good across a rebuild of the
 // library that changed nothing of the compiler -- with __DATE__ and __TIME__ every rebuild of the plug-in (any file
@@ -1897,9 +1912,10 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
         w.u32(r.argbufSet);
         w.u32(r.argbufOffset);
     }
-    w.u32(kVaryingNamesMagic);
+    w.u32(s.varyingSpans.empty() ? kVaryingNamesMagic : kPackedNamesMagic);
     w.u32(uint32_t(s.varyingNames.size()));
     for (const std::string& v : s.varyingNames) w.str(v);
+    if (!s.varyingSpans.empty()) w.raw(s.varyingSpans.data(), s.varyingSpans.size() * sizeof(CompiledStage::VaryingSpan));
     w.u32(uint32_t(s.inlineSamplers.size()));
     for (const auto& is : s.inlineSamplers) {
         w.u32(is.first);
@@ -1966,11 +1982,17 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
         res.argbufSet = r.u32();
         res.argbufOffset = r.u32();
     }
-    if (r.u32() != kVaryingNamesMagic) return nullptr;
+    const uint32_t magic = r.u32();
+    if (magic != kVaryingNamesMagic && magic != kPackedNamesMagic) return nullptr;
     const uint32_t names = r.count(4);
-    if (names > kMaxStageOutputs) return nullptr;
+    if (names > (magic == kPackedNamesMagic ? 4u : 1u) * kMaxStageOutputs) return nullptr;
     s->varyingNames.resize(names);
     for (std::string& v : s->varyingNames) v = r.str();
+    if (magic == kPackedNamesMagic) {
+        if (!names) return nullptr;
+        s->varyingSpans.resize(names);
+        if (!r.raw(s->varyingSpans.data(), names * sizeof(CompiledStage::VaryingSpan)) || !validVaryingSpans(*s)) return nullptr;
+    }
     s->inlineSamplers.resize(r.count(4 + sizeof(Sampler)));
     for (auto& is : s->inlineSamplers) {
         is.first = r.u32();
@@ -2564,6 +2586,97 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
 
 
 namespace {
+// AIR gives every generic value a new location, even when it is one scalar. There are only 32 generic
+// locations, and position etc. also count against ir3's 32 VS outputs. Compact wide interfaces BEFORE
+// lowering IO: location 64 already means a different builtin in ir3. Keep the two stages independent.
+bool packVaryings(Translation& t, CompiledStage& out, std::string* why) {
+    nir_shader* nir = t.nir;
+    const bool vs = nir->info.stage == MESA_SHADER_VERTEX;
+    if (!vs && nir->info.stage != MESA_SHADER_FRAGMENT) return true;
+    const unsigned n = t.info.num_varyings;
+    unsigned& count = vs ? nir->num_outputs : nir->num_inputs;
+    if (count <= kMaxStageOutputs && n <= kMaxStageOutputs) return true;
+    if (!n || n > 4 * kMaxStageOutputs || count < n)
+        return refuse(why, "unsupported varying count");
+    const nir_variable_mode mode = vs ? nir_var_shader_out : nir_var_shader_in;
+    std::vector<nir_variable*> vars(n);
+    unsigned fixed = 0;
+    nir_foreach_variable_with_modes(v, nir, mode) {
+        if (v->data.location < VARYING_SLOT_VAR0) {
+            v->data.driver_location = fixed;
+            fixed += v->data.compact ? (glsl_get_length(v->type) + 3) / 4 : 1;
+            continue;
+        }
+        const unsigned i = v->data.location - VARYING_SLOT_VAR0;
+        if (i >= n || vars[i] || v->data.location_frac || !glsl_type_is_vector_or_scalar(v->type))
+            return refuse(why, "unsupported varying layout");
+        vars[i] = v;
+    }
+    if (fixed + n != count) return refuse(why, "inconsistent varying count");
+
+    // Place vectors first so nearby scalars can fill their tails. Use full linkage names to break ties,
+    // independent of the AIR declaration order.
+    // Match Mesa's variables_can_merge. The other types keep their own slots.
+    std::vector<unsigned> order;
+    std::set<std::string> names;
+    for (unsigned i = 0; i < n; ++i) {
+        const air_varying& a = t.info.varyings[i];
+        if (!vars[i] || a.slot != VARYING_SLOT_VAR0 + i || !a.name || !*a.name ||
+            !a.components || a.components > 4 || glsl_get_vector_elements(vars[i]->type) != a.components)
+            return refuse(why, "a wide varying interface needs named scalars or vectors");
+        if (!names.insert(a.name).second) return refuse(why, "duplicate varying in wide interface");
+        out.varyingNames.emplace_back(a.name);
+        order.push_back(i);
+    }
+    std::sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {
+        const auto& fields = t.info.varyings;
+        if (fields[a].components != fields[b].components) return fields[a].components > fields[b].components;
+        return out.varyingNames[a] < out.varyingNames[b];
+    });
+    struct Pack { nir_variable* var; unsigned used; };
+    std::vector<Pack> packs;
+    out.varyingSpans.resize(n);
+    // ir3 appends FS sysvals after the generic inputs (add_sysval_input_compmask). Leave room for
+    // the seven IJ choices, frag coord, front face, sample ID/mask, primitive/view ID, shading rate
+    // and the point-coordinate input lowerPointCoord can add later.
+    constexpr unsigned maxPackedInputs = kMaxStageInputs - kIjCount - 8;
+    for (unsigned i : order) {
+        nir_variable* v = vars[i];
+        const unsigned width = t.info.varyings[i].components;
+        unsigned slot = 0;
+        for (; slot < packs.size(); ++slot) {
+            const Pack& p = packs[slot];
+            const auto& d = p.var->data;
+            if (p.used + width <= 4 && glsl_get_bit_size(v->type) == 32 &&
+                glsl_get_base_type(p.var->type) == glsl_get_base_type(v->type) &&
+                d.interpolation == v->data.interpolation && d.centroid == v->data.centroid && d.sample == v->data.sample)
+                break;
+        }
+        if (slot == packs.size()) packs.push_back({v, 0});
+        if (fixed + packs.size() > (vs ? kMaxStageOutputs : maxPackedInputs))
+            return refuse(why, "varying interface exceeds ir3 slots after packing");
+        v->data.location = VARYING_SLOT_VAR0 + slot;
+        v->data.driver_location = fixed + slot;
+        v->data.location_frac = packs[slot].used;
+        out.varyingSpans[i] = {uint8_t(slot), uint8_t(packs[slot].used), uint8_t(width)};
+        packs[slot].used += width;
+    }
+    count = fixed + packs.size();
+    nir_lower_io_to_vector(nir, mode);
+    // ir3 indexes inputs/outputs by driver location. Never pass overlapping or partial variables on.
+    unsigned seen = 0;
+    nir_foreach_variable_with_modes(v, nir, mode) {
+        if (v->data.location < VARYING_SLOT_VAR0) continue;
+        const unsigned slot = v->data.location - VARYING_SLOT_VAR0;
+        if (slot >= packs.size() || (seen & (1u << slot)) || v->data.location_frac ||
+            v->data.driver_location != fixed + slot || glsl_get_vector_elements(v->type) != packs[slot].used)
+            return refuse(why, "could not assemble packed varyings");
+        seen |= 1u << slot;
+    }
+    if (unsigned(__builtin_popcount(seen)) != packs.size()) return refuse(why, "missing packed varying");
+    return true;
+}
+
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                                 const KnownBuffer* known, uint32_t fbSamples) {
     Translation t(&timer);
@@ -2588,6 +2701,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
         return nullptr;
     }
     auto out = std::make_unique<CompiledStage>();
+    if (!packVaryings(t, *out, why)) return nullptr;
     // read off the NIR before any lowering touches it: the textures the instructions address and the outputs' classes
     uint32_t highestSampler = 0;
     if (!walkTextures(t.nir, out->stage.k, &highestSampler, why)) return nullptr;
@@ -2634,7 +2748,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     }
     // Keep the complete AIR linkage spelling (including generated/user)
     // for each stage's own slots. The two local argument names may differ.
-    if (out->stage.kind == kStageVertex || out->stage.kind == kStageFragment) {
+    if (out->varyingSpans.empty() && (out->stage.kind == kStageVertex || out->stage.kind == kStageFragment)) {
         for (unsigned i = 0; i < t.info.num_varyings; i++) {
             const air_varying& var = t.info.varyings[i];
             if (var.slot < VARYING_SLOT_VAR0 || var.slot >= VARYING_SLOT_VAR0 + 32) continue;
@@ -2644,6 +2758,88 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
         }
     }
     return out;
+}
+
+// The names still belong to the logical AIR fields. Each VPC entry can copy a run of consecutive VS
+// registers to the FS's chosen inloc. Rebuild only the link tables on the program's private copies,
+// splitting a run when the FS skipped a name or packed a different set of interpolation modes.
+// Do not shift barycentrics or substitute a neighbour for a missing export.
+bool linkPackedVaryings(const CompiledStage& vs, const CompiledStage& fs, Stage& v, Stage& f, std::string* why) {
+    if (!validVaryingSpans(vs) || !validVaryingSpans(fs)) return refuse(why, "invalid packed varying spans");
+    std::set<std::string> inputs;
+    for (const auto& name : fs.varyingNames)
+        if (!name.empty() && !inputs.insert(name).second) return refuse(why, "duplicate packed fragment varying");
+    v.numOutputs = 0;
+    for (unsigned i = 0; i < vs.stage.numOutputs; ++i) {
+        const StageOutput& o = vs.stage.outputs[i];
+        if (o.slot < VARYING_SLOT_VAR0) v.outputs[v.numOutputs++] = o;
+    }
+    f.numInputs = 0;
+    unsigned next = VARYING_SLOT_VAR0;
+    for (unsigned i = 0; i < fs.stage.numInputs; ++i) {
+        const StageInput& in = fs.stage.inputs[i];
+        if (!in.bary || in.slot < VARYING_SLOT_VAR0) {
+            if (f.numInputs >= kMaxStageInputs) return refuse(why, "too many packed inputs");
+            f.inputs[f.numInputs++] = in;
+            continue;
+        }
+        if (!in.compmask || in.inloc >= f.totalIn) continue;
+        if (in.compmask > 15 || (in.compmask & (in.compmask + 1)))
+            return refuse(why, "unsupported packed varying mask");
+        unsigned last = 0;
+        for (unsigned lane = 0; (in.compmask >> lane) != 0; ++lane) {
+            const unsigned slot = in.slot - VARYING_SLOT_VAR0;
+            unsigned field = slot, component = lane;
+            if (!fs.varyingSpans.empty()) {
+                for (field = 0; field < fs.varyingSpans.size(); ++field) {
+                    const auto& span = fs.varyingSpans[field];
+                    if (span.slot != slot || lane < span.lane || lane >= span.lane + span.width) continue;
+                    component = lane - span.lane;
+                    break;
+                }
+            }
+            if (field >= fs.varyingNames.size() || fs.varyingNames[field].empty())
+                return refuse(why, "missing packed fragment varying name");
+            const std::string& name = fs.varyingNames[field];
+            auto it = std::find(vs.varyingNames.begin(), vs.varyingNames.end(), name);
+            if (it == vs.varyingNames.end()) return refuse(why, "the vertex stage does not export fragment varying " + name);
+            if (std::find(it + 1, vs.varyingNames.end(), name) != vs.varyingNames.end())
+                return refuse(why, "ambiguous vertex varying " + name);
+            unsigned source = unsigned(it - vs.varyingNames.begin());
+            if (!vs.varyingSpans.empty()) {
+                const auto& span = vs.varyingSpans[source];
+                if (component >= span.width || (!fs.varyingSpans.empty() && span.width != fs.varyingSpans[field].width))
+                    return refuse(why, "fragment and vertex varying widths disagree for " + name);
+                source = span.slot;
+                component += span.lane;
+            }
+            const StageOutput* output = nullptr;
+            for (unsigned j = 0; j < vs.stage.numOutputs; ++j) {
+                const auto& o = vs.stage.outputs[j];
+                if (o.slot == VARYING_SLOT_VAR0 + source) output = &o;
+            }
+            if (!output || output->half || output->regid + component >= a6xx::kRegidNone)
+                return refuse(why, "no full-width register for vertex varying " + name);
+            if (lane && last + 1 == source * 4 + component && component != 0) {
+                auto& run = f.inputs[f.numInputs - 1];
+                run.compmask = (run.compmask << 1) | 1;
+            } else {
+                if (f.numInputs >= kMaxStageInputs || v.numOutputs >= kMaxStageOutputs ||
+                    unsigned(in.inloc) + lane >= 128)
+                    return refuse(why, "packed varying runs exceed the link tables");
+                StageOutput& src = v.outputs[v.numOutputs++];
+                StageInput& dst = f.inputs[f.numInputs++];
+                src = *output;
+                src.regid += component;
+                dst = in;
+                dst.inloc += lane;
+                dst.compmask = 1;
+                dst.slot = src.slot = next++;
+            }
+            last = source * 4 + component;
+        }
+    }
+    return true;
 }
 
 // ir3 assigns packed input locations independently of VS export slots.
@@ -2768,9 +2964,12 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     }
     // --- the link, ours, then held to Mesa's own ir3_link_shaders over the same two tables ---
     auto out = std::make_unique<CompiledProgram>();
+    out->program.vs = V;
     out->program.fs = F;
-    if (!linkVaryingNames(*vs, *fs, out->program.fs, why)) return nullptr;
-    if (!render::link(V, out->program.fs, &out->program.link, why)) return nullptr;
+    if (!vs->varyingSpans.empty() || !fs->varyingSpans.empty()) {
+        if (!linkPackedVaryings(*vs, *fs, out->program.vs, out->program.fs, why)) return nullptr;
+    } else if (!linkVaryingNames(*vs, *fs, out->program.fs, why)) return nullptr;
+    if (!render::link(out->program.vs, out->program.fs, &out->program.link, why)) return nullptr;
     {
         // ir3_link_shaders (ir3_shader.h:1311-1361) reads inputs[], inputs_count, outputs[], outputs_count and total_in,
         // which the Stage copied from the real variants verbatim (fillStage; compiler_test holds the copies to the
@@ -2801,7 +3000,7 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         };
         static_assert(sizeof(ir3_shader_variant) < 65536, "two variants fit on the stack");
         ir3_shader_variant mv{}, mf{};
-        fill(V, mv);
+        fill(out->program.vs, mv);
         fill(out->program.fs, mf);
         ir3_shader_linkage ml{};
         ir3_link_shaders(&ml, &mv, &mf, true);
@@ -2842,7 +3041,6 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     out->vs = vs;
     out->fs = fs;
     out->name = vs->name + "+" + fs->name;
-    out->program.vs = V;
     out->program.fsIboBase = fs->iboBase;
     out->program.vertexDescriptor.floatInputs = vs->floatVertexAttributes;
     out->program.ssboWrites = uint8_t((vs->writesMemory ? 1 : 0) | (fs->writesMemory ? 2 : 0));

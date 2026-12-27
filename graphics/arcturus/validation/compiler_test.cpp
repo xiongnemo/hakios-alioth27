@@ -2525,3 +2525,95 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
     }
     rmdir(base);
 }
+
+TEST(compiler_links_wide_varyings_by_name_and_component) {
+    if (!hasCompiler()) return;
+    std::string why;
+    auto compile = [&](const char* name) -> std::shared_ptr<CompiledStage> {
+        auto bc = bitcodeOf(name);
+        auto s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+        if (!s) std::printf("       %s: %s\n", name, why.c_str());
+        return s;
+    };
+    auto vs = compile("vary_many_vs");
+    auto fs = compile("vary_many_fs");
+    auto narrow = compile("vary_gap_fs");
+    CHECK(vs && fs && narrow);
+    if (!vs || !fs || !narrow) return;
+    CHECK_EQ(vs->varyingSpans.size(), 37u);
+    CHECK_EQ(fs->varyingSpans.size(), 33u);
+    CHECK(narrow->varyingSpans.empty());
+    auto p = linkProgram(vs, fs, PixelFormat::kRGBA32Float, &why);
+    if (!p) std::printf("       link: %s\n", why.c_str());
+    CHECK(p != nullptr);
+    if (!p) return;
+    if (vs->varyingSpans.size() != 37 || fs->varyingSpans.size() != 33) return;
+    CHECK(vs->stage.numOutputs <= 32);
+    CHECK(fs->stage.numInputs <= 34);
+    Linkage again{};
+    CHECK(render::link(p->program.vs, p->program.fs, &again, &why));
+    // Each read lane must still come from the register of the corresponding VS name. Work from the
+    // ORIGINAL stages and the final VPC table, including non-leading components and gaps in inloc.
+    auto regid = [&](unsigned slot) {
+        for (unsigned i = 0; i < vs->stage.numOutputs; ++i) {
+            const auto& o = vs->stage.outputs[i];
+            if (o.slot == 32 + slot) return unsigned(o.regid);
+        }
+        CHECK(false);
+        return 256u;
+    };
+    auto verify = [&](unsigned field, unsigned n, bool flat) {
+        const auto& dst = fs->varyingSpans[field];
+        const auto& src = vs->varyingSpans[n + 2];
+        CHECK_EQ(dst.width, 1);
+        CHECK_EQ(src.width, 1);
+        CHECK(fs->varyingNames[field] == vs->varyingNames[n + 2]);
+        unsigned loc = 128;
+        for (unsigned i = 0; i < fs->stage.numInputs; ++i) {
+            const auto& in = fs->stage.inputs[i];
+            if (in.bary && in.slot == 32 + dst.slot && (in.compmask & (1u << dst.lane))) loc = in.inloc + dst.lane;
+        }
+        CHECK(loc < 128);
+        if (loc >= 128) return;
+        for (const Linkage* l : {&p->program.link, &again}) {
+            unsigned hits = 0;
+            for (unsigned i = 0; i < l->cnt; ++i) {
+                const auto& x = l->var[i];
+                if (loc < x.loc || loc - x.loc >= 4 || !(x.compmask & (1u << (loc - x.loc)))) continue;
+                CHECK_EQ(x.regid + loc - x.loc, regid(src.slot) + src.lane);
+                ++hits;
+            }
+            CHECK_EQ(hits, 1u);
+            CHECK_EQ((l->interpMode[loc / 16] >> (2 * (loc % 16))) & 3, unsigned(flat));
+        }
+    };
+    verify(0, 34, true);
+    verify(32, 0, true);
+    verify(31, 2, false);
+    verify(22, 12, false);
+    verify(30, 3, false);
+    verify(29, 4, false);
+    verify(23, 10, false);
+    verify(2, 32, false);
+    CHECK(fs->varyingSpans[31].slot != fs->varyingSpans[30].slot);  // linear and perspective
+    CHECK(fs->varyingSpans[32].slot != fs->varyingSpans[31].slot);  // flat and linear
+
+    // The very same vertex stage can also feed an ordinary two-vector fragment interface.
+    auto q = linkProgram(vs, narrow, PixelFormat::kRGBA32Float, &why);
+    CHECK(q && q->program.link.cnt == 3);
+    if (q && q->program.link.cnt == 3) {
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK_EQ(q->program.link.var[i].regid, regid(vs->varyingSpans[i].slot));
+            CHECK_EQ(q->program.link.var[i].compmask, 15u);
+        }
+    }
+    fs->varyingNames[0] = "user(no_such_output)";
+    CHECK(!linkProgram(vs, fs, PixelFormat::kRGBA32Float, &why));
+    fs->varyingNames[0] = fs->varyingNames[32];
+    CHECK(!linkProgram(vs, fs, PixelFormat::kRGBA32Float, &why));
+    fs->varyingNames[0] = vs->varyingNames[36];
+    fs->varyingSpans[0].lane = 4;
+    CHECK(!linkProgram(vs, fs, PixelFormat::kRGBA32Float, &why));
+    fs->varyingSpans[0] = fs->varyingSpans[32];
+    CHECK(!linkProgram(vs, fs, PixelFormat::kRGBA32Float, &why));
+}

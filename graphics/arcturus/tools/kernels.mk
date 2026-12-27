@@ -110,7 +110,9 @@ KERNEL_BC        = $(patsubst tools/kernels/%.ll,out/host/kernels/%.bc,$(KERNEL_
 # These three inputs form one program. Only the linked-stage test has
 # the symbol table and constants needed to compile them together.
 LINK_SCOPE_LL    = $(addprefix tools/kernels/linked_fc_,fs.ll green.ll blue.ll)
-KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL),$(KERNEL_LL)))
+# Packing runs in the driver's compiler before ir3. The standalone fixture writer has no such pass.
+PACKED_LL        = $(addprefix tools/kernels/vary_many_,vs.ll fs.ll)
+KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL) $(PACKED_LL),$(KERNEL_LL)))
 
 out/host/ir3-dump/ir3_cmdline.c: tools/mesa/ir3-dump.patch $(IR3_CMDLINE_C)
 	@mkdir -p $(dir $@)
