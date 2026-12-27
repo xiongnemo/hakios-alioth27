@@ -221,3 +221,32 @@ middle of an encoder, a reported load can refer to a preceding draw in the
 same encoder. The driver consumes the original clears once, then marks the
 remaining draws as loads. The test makes no assertion about the contents
 of a discarded store or an uninitialized load.
+
+## Overlap inside a single draw
+
+Use `rc.prim-order` for a RAM-only ArcFetch run. Use the same image twice,
+with `metal_procs=ArcFetch metal_flow=ArcFetch metal_fps` and one of
+`metal_fb=sysmem:ArcFetch` or `metal_fb=gmem:ArcFetch`. Keep the
+`ArcFetch`, `metal-color:` and `metal-flow:` records. Leave the flow
+start trigger unset. Check each log with
+`python3 verify.py --prim-order --route RUN.log`. The path check verifies
+the process policy, first command buffer and six attachment traces.
+Eligibility for GMEM alone cannot establish where a specific pass ran.
+Check the pass counters or capture the pass trace for a placement claim.
+
+Each trial draws four nested squares covering the intervals [0,256),
+[16,240), [40,216) and [72,184) on each axis. One call uses 24 vertices,
+the other uses four instances of six vertices. Each fragment reads its
+target, multiplies the key by five and appends the layer number. A second
+channel counts the contributing layers. The correct keys from outside in
+are 1, 7, 38 and 194. All four-digit permutations fit exactly in half
+precision. A half target also checks the reverse digits. The three-target
+trial uses RGBA16Float, RG32Float with the red/green mask and RGBA16Float.
+
+A passing run checks all 65,536 pixel centres per target. A mismatch reports
+the first position per failing target and classifies the remaining errors by
+short counts, wrong key with correct count, or other errors. The number of
+short pixels counts affected locations, not the number of missing fragments.
+The independent CPU control uses signed triangle edges with a shared-edge
+tie break. Run it with `cc -std=c11 -Wall -Wextra -Werror test_prim.c -o
+/tmp/test_prim && /tmp/test_prim`.

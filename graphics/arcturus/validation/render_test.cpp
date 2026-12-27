@@ -5187,6 +5187,47 @@ TEST(mixed_float_framebuffer_fetch_uses_each_targets_slot_mask_and_precision) {
             std::printf("       %s\n", e.error.c_str());
             continue;
         }
+        // Feedback order is per draw, not part of a cached pipeline group.
+        // Check the last write and the part replayed by the binning path.
+        const uint32_t wantSc = tiled ? 0x1au : 0x0au;
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_SC_CNTL), wantSc);
+        CHECK(e.findLastReg(REG_A6XX_GRAS_SC_CNTL) < e.find(CP_DRAW_INDX_OFFSET));
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_LRZ_CNTL), 0u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_LRZ_CNTL), 0u);
+        if (tiled) {
+            pm4::Stream group;
+            for (bool reuse : {false, true}) {
+                pm4::Stream dynamic;
+                render::Options opts;
+                opts.visCullUse = true;
+                std::string why;
+                Draw draw = wholeDraw(reuse ? 6 : 24, 128, 128);
+                draw.instanceCount = reuse ? 4 : 1;
+                CHECK(render::encodeInPass(dynamic, p, pass, draw, Bindings{}, Bindings{}, e.vsProgram->gpuAddress(),
+                                           e.fsProgram->gpuAddress(), e.table->gpuAddress(), static_cast<uint8_t*>(e.table->contents()),
+                                           &why, opts, &plan, reuse, reuse ? nullptr : &group, reuse));
+                unsigned sc = 0, draws = 0;
+                for (auto* part : {&group, &dynamic}) {
+                    const auto& words = part->words();
+                    for (size_t at = 0; at < words.size();) {
+                        auto h = pm4::decode(words[at]);
+                        if (h.kind == pm4::Header::kRegisters && REG_A6XX_GRAS_SC_CNTL >= h.reg &&
+                            REG_A6XX_GRAS_SC_CNTL - h.reg < h.count) {
+                            CHECK(part == &dynamic);
+                            CHECK_EQ(words[at + 1 + (REG_A6XX_GRAS_SC_CNTL - h.reg)], wantSc);
+                            ++sc;
+                        }
+                        if (h.kind == pm4::Header::kCommand && h.opcode == CP_DRAW_INDX_OFFSET) {
+                            CHECK_EQ(sc, 1u);
+                            ++draws;
+                        }
+                        at += 1 + h.count;
+                    }
+                }
+                CHECK_EQ(draws, 1u);
+                CHECK_EQ(sc, 1u);
+            }
+        }
         CHECK_EQ(e.reg(REG_A6XX_SP_FS_TEX_COUNT), 3u);
         for (unsigned i = 0; i < 3; i++) {
             CHECK_EQ(e.reg(regSpFsOutputReg(i)), spFsOutputReg(regid(i, 0), i != 1));
