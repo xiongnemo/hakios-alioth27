@@ -127,6 +127,15 @@ def check_layers(text, pid):
     return None
 
 
+# The kernel names the process in a VM diagnostic. Match only that
+# record, with a timestamp and a range, never a bare ArcFetch message.
+UNNEST = re.compile(
+    r"\[\s*\d+\.\d+\]: ArcFetch\[\d+\] triggered unnest of range 0x[0-9a-f]+->0x[0-9a-f]+ "
+    r"of DYLD shared region in VM map 0x[0-9a-f]+\.(?: While not abnormal for debuggers, "
+    r"this increases system memory footprint almost permanently \(until the shared region is re-slid\)\.)?"
+)
+
+
 def check(text, route=False, switch=False, layers=False):
     # A wrapped main ring and the separately kept section can overlap.
     # Each section must be a strictly ordered subsequence from the same
@@ -140,6 +149,8 @@ def check(text, route=False, switch=False, layers=False):
             boot = True
         if line.startswith(SECTIONS):
             last = -1
+        if UNNEST.fullmatch(line):
+            continue
         match = re.search(r"ArcFetch\[([0-9]+)\] (.*)", line)
         if not match:
             continue
@@ -172,6 +183,13 @@ def check(text, route=False, switch=False, layers=False):
 def self_test():
     good = ["ArcFetch[9] " + s for s in expected_lines()]
     keep = ["--- kept lines (test) ---"]
+    vm = ("[  12.345678]: ArcFetch[9] triggered unnest of range 0x1000->0x2000 "
+          "of DYLD shared region in VM map 0xabcd.")
+    if check("\n".join(good[:2] + [vm] + good[2:])):
+        raise AssertionError("kernel VM message confused with a result")
+    for bad in (vm + " FAIL", vm.split("]: ")[1], vm.replace("0x1000", "not-an-address")):
+        if not check("\n".join(good + [bad])):
+            raise AssertionError("discarded an unexpected result")
     for lines in (good, good + keep + good, good[5:] + keep + good[:6]):
         if check("\n".join(lines)):
             raise AssertionError("rejected consistent ArcFetch output")
