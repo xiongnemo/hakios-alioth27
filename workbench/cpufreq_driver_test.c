@@ -126,7 +126,39 @@ void hakios_tl(const char *format __unused, ...) {}
  * scenario reads them. What is checked is what the driver sets at its start.)
  */
 #include "board/board.c"
+
+/* Interpose once on the last instruction before the scheduler blocks.
+ * A wake here must be effective even on a host too slow to race timers. */
+static void (*on_block)(void);
+static unsigned blocks, cancels, wakes;
+static wait_result_t
+nap_block(thread_continue_t cont)
+{
+	blocks++;
+	if (on_block) {
+		on_block();
+	}
+	return thread_block(cont);
+}
+static kern_return_t
+nap_clear(thread_t thread, wait_result_t why)
+{
+	cancels++;
+	return clear_wait(thread, why);
+}
+static void
+nap_wake(void *event)
+{
+	wakes++;
+	thread_wakeup(event);
+}
+#define thread_block nap_block
+#define clear_wait nap_clear
+#define thread_wakeup nap_wake
 #include "board/cpufreq.c"
+#undef thread_block
+#undef clear_wait
+#undef thread_wakeup
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
@@ -461,16 +493,18 @@ panel_default(void)
 	look(0);
 	CHECK(!gov_burst_span && gov_hint_at, "first frame boosts by default");
 	CHECK(!backlight_checks && !gov_dark_on, "does not consult the backlight by default");
+	CHECK(!gov_nap_on && !gov_events, "no idle backoff by default");
 }
 
 static void
 panel_other_board(void)
 {
-	panel_governor("phone-cmd", "cpu_sparse=1 cpu_dark=1");
+	panel_governor("phone-cmd", "cpu_sparse=1 cpu_dark=1 cpu_nap=1");
 	hakios_cpufreq_hint();
 	look(0);
 	CHECK(!gov_burst_span && gov_hint_at, "other boards keep their frame hint");
 	CHECK(!backlight_checks && !gov_dark_on, "no K40 backlight on another board");
+	CHECK(!gov_nap_on && !gov_events, "no backoff on another board");
 }
 
 static void
@@ -509,6 +543,54 @@ dark_ceiling(void)
 	look(100);
 	gov_quiesce();
 	CHECK(epss.wanted[1] == 8 && epss.wanted[2] == 6, "loader gets top even in the dark");
+}
+
+static void
+nap_eligibility(void)
+{
+	panel_governor("alioth", "cpu_nap=1");
+	CHECK(gov_nap_on && logged("cpu_nap=1"), "armed on K40");
+	CHECK(!gov_quiet(mach_absolute_time(), 0, true), "high rows still need normal looks");
+	for (unsigned n = 0; n < GOV_DOWN_LOOKS; ++n) {
+		look(0);
+	}
+	CHECK(gov_quiet(mach_absolute_time(), 29, true), "quiet at bottom");
+	CHECK(!gov_quiet(mach_absolute_time(), 0, false), "incomplete or not parked");
+	CHECK(!gov_quiet(mach_absolute_time(), 30, true), "busy core");
+	hakios_cpufreq_input();
+	CHECK(!gov_quiet(gov_hint_at + gov_hint_span - 1, 0, true), "moving, no backoff");
+	CHECK(gov_quiet(gov_hint_at + gov_hint_span, 0, true), "hint expired");
+}
+
+static void
+nap_hold(void)
+{
+	uint32_t top;
+	CHECK(hakios_cpufreq_hold(1, 1, &top), "the thermal group");
+}
+
+static void
+nap_wakeups(void)
+{
+	panel_governor("alioth", "cpu_sparse=1 cpu_nap=1");
+	uint64_t seen = gov_events;
+	hakios_cpufreq_input();
+	gov_nap_wait(seen);
+	CHECK(!gov_waiting && !blocks && cancels == 1 && !wakes, "event before wait cancelled the nap");
+	gov_hint_at = 0;
+	on_block = hakios_cpufreq_hint;
+	gov_nap_wait(gov_events);
+	CHECK(!gov_waiting && blocks == 1 && wakes == 1 && !gov_hint_at, "isolated frame woke without boosting");
+	on_block = hakios_cpufreq_input;
+	gov_nap_wait(gov_events);
+	CHECK(!gov_waiting && blocks == 2 && wakes == 2 && gov_hint_at, "touch woke with boost");
+	on_block = nap_hold;
+	gov_nap_wait(gov_events);
+	look(100);
+	CHECK(!gov_waiting && blocks == 3 && wakes == 3 && epss.wanted[1] == 1, "thermal change woke and capped");
+	on_block = NULL;
+	gov_nap_wait(gov_events);
+	CHECK(!gov_waiting && blocks == 4 && wakes == 3 && cancels == 1, "bounded quiet timeout");
 }
 
 /* each group the kernel has all of is governed, said with its table */
@@ -748,6 +830,7 @@ main(int argc, char **argv)
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_asked", governor_not_asked }, { "governor_held_back", governor_held_back }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
+		{ "nap_eligibility", nap_eligibility }, { "nap_wakeups", nap_wakeups },
 		{ "nothing_to_park", nothing_to_park }, { "dark_ceiling", dark_ceiling },
 		{ "sparse_frames", sparse_frames }, { "panel_default", panel_default }, { "panel_other_board", panel_other_board },
 	};

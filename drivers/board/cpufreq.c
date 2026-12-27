@@ -16,6 +16,7 @@
  * whose hardware is not in charge of its clock (the block's enable bit clear) is left alone, as Linux leaves it.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -498,6 +499,13 @@ static uint64_t gov_burst_span, gov_frame_at;
 extern bool hakios_alioth_dark(void);
 #define GOV_DARK_KHZ            1000000u
 static bool gov_dark_on;
+/* cpu_nap=1 (alioth): after eight quiet looks, wait up to five normal
+ * periods between looks. Work without a UI event still gets a bounded look. */
+#define GOV_NAP_MS              40
+#define GOV_NAP_LOOKS           8
+#define GOV_NAP_BUSY            30
+static uint32_t gov_nap_on, gov_waiting;
+static uint64_t gov_events;
 /*
  * The top speed itself: the Control Center opened and closed for 120 s, the floor changed every 10 s in the same boot
  * (sysctl, tour govab, 27.11): at 100 % 62.1 frames a second and 11 seconds of 41 under 55; at 80 % 59.9 and 19 of 52 --
@@ -604,7 +612,7 @@ gov_start(void)
 		    g->cores, g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000);
 	}
 	if (gov_on && gov_alioth(board)) {
-		uint32_t sparse = 0, dark = 0;
+		uint32_t sparse = 0, dark = 0, nap = 0;
 
 		if (PE_parse_boot_argn("cpu_sparse", &sparse, sizeof(sparse)) && sparse == 1) {
 			uint64_t span;
@@ -612,6 +620,10 @@ gov_start(void)
 			nanoseconds_to_absolutetime(GOV_BURST_MS * NSEC_PER_MSEC, &span);
 			os_atomic_store(&gov_burst_span, span, release);
 			tell("cpufreq: cpu_sparse=1 frame gap <= %u ms, input immediate, hint %u ms\n", GOV_BURST_MS, GOV_HINT_MS);
+		}
+		if (PE_parse_boot_argn("cpu_nap", &nap, sizeof(nap)) && nap == 1) {
+			os_atomic_store(&gov_nap_on, 1, release);
+			tell("cpufreq: cpu_nap=1 idle wait up to %u ms after %u quiet looks\n", GOV_NAP_MS, GOV_NAP_LOOKS);
 		}
 		if (PE_parse_boot_argn("cpu_dark", &dark, sizeof(dark)) && dark == 1) {
 			for (uint32_t d = 1; d <= 2; d++) {
@@ -643,12 +655,26 @@ gov_stamp(uint64_t *stamp, uint64_t now)
 	return old;
 }
 
+/* Publish a changed condition before looking for a waiter. The sequence
+ * also covers an event between sampling and arming the wait below. */
+static void
+gov_poke(void)
+{
+	if (os_atomic_load(&gov_nap_on, acquire)) {
+		os_atomic_inc(&gov_events, seq_cst);
+		if (os_atomic_load(&gov_waiting, seq_cst)) {
+			thread_wakeup(&gov_events);
+		}
+	}
+}
+
 /* Input keeps its immediate hint, independently of compositor traffic. */
 void hakios_cpufreq_input(void);
 void
 hakios_cpufreq_input(void)
 {
 	gov_stamp(&gov_hint_at, mach_absolute_time());
+	gov_poke();
 }
 
 static void
@@ -671,6 +697,7 @@ void
 hakios_cpufreq_hint(void)
 {
 	gov_frame(mach_absolute_time());
+	gov_poke();          /* even an isolated frame can bring work */
 }
 
 /*
@@ -685,7 +712,11 @@ hakios_cpufreq_hold(uint32_t d, uint32_t row, uint32_t *top)
 		return false;
 	}
 	*top = gov[d].top;
-	os_atomic_store(&gov[d].most_row, MIN(row, gov[d].top), relaxed);
+	row = MIN(row, gov[d].top);
+	if (row != os_atomic_load(&gov[d].most_row, relaxed)) {
+		os_atomic_store(&gov[d].most_row, row, relaxed);
+		gov_poke();           /* a tighter thermal cap cannot wait for a long look */
+	}
 	return true;
 }
 
@@ -764,6 +795,40 @@ gov_quiesce(void)
 	gov_on = false;
 }
 
+/* Only with a full set of samples, no hint, every governed group
+ * already at bottom, and no pending decision to unpark the small cores. */
+static bool
+gov_quiet(uint64_t now, uint32_t busiest, bool ready)
+{
+	uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
+
+	if (!ready || busiest >= GOV_NAP_BUSY || (hint && (now <= hint || now - hint < gov_hint_span))) {
+		return false;
+	}
+	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
+		if (gov[d].base && (gov[d].row || gov[d].down_looks)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void
+gov_nap_wait(uint64_t seen)
+{
+	/* Arm, publish, recheck. With sequential consistency the waker
+	 * sees the waiter or this check sees the event (possibly both).
+	 * An event after the check wakes the already declared wait. */
+	assert_wait_timeout(&gov_events, THREAD_UNINT, GOV_NAP_MS, NSEC_PER_MSEC);
+	os_atomic_store(&gov_waiting, 1, seq_cst);
+	if (os_atomic_load(&gov_events, seq_cst) != seen) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	os_atomic_store(&gov_waiting, 0, seq_cst);
+}
+
 static void
 park_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -771,6 +836,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time(), said = then, ten;
 	uint32_t big = 0, all = 0, calm = 0;
 	bool parked;
+	const bool nap = gov_on && os_atomic_load(&gov_nap_on, acquire);
+	uint64_t seen = 0;
+	uint32_t quiet = 0, waits = 0, events = 0;
 
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 		all |= 1u << i;
@@ -793,19 +861,36 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	for (;;) {
 		uint64_t now, least = 100;
-		uint32_t busy_of[32] = { 0 };
+		uint32_t busy_of[32] = { 0 }, busiest = 0;
+		bool complete = true;
 
-		delay_for_interval(PARK_MS, NSEC_PER_MSEC);
+		if (quiet == GOV_NAP_LOOKS) {
+			gov_nap_wait(seen);
+			waits++;
+			events += os_atomic_load(&gov_events, seq_cst) != seen;
+		} else {
+			delay_for_interval(PARK_MS, NSEC_PER_MSEC);
+		}
+		if (nap) {
+			seen = os_atomic_load(&gov_events, seq_cst);
+		}
 		now = mach_absolute_time();
+		if (now == then) {
+			quiet = 0;
+			continue;
+		}
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && i < 32; i++) {
 			uint64_t idle = 0, busy;
 
 			if (!ml_cpu_idle_time((int)i, &idle)) {
+				complete = false;
 				continue;
 			}
+			complete &= idle >= idle_before[i];
 			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
 			idle_before[i] = idle;
 			busy_of[i] = (uint32_t)MIN(100, 100 * busy / (now - then));
+			busiest = MAX(busiest, busy_of[i]);
 			if ((big >> i) & 1) {
 				least = MIN(least, 100 * busy / (now - then));
 			}
@@ -829,6 +914,9 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 				parked = true;
 				park_stat.parks++;
 			}
+		}
+		if (nap) {
+			quiet = gov_quiet(now, busiest, complete && (!parking || parked)) ? MIN(quiet + 1, GOV_NAP_LOOKS) : 0;
 		}
 		if (now - said >= ten) {
 			char rows[96] = "";
@@ -857,6 +945,10 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			    "timer reads trapped: %llu/s\n",
 			    park_stat.looks, gov_hinted, park_stat.unparked, park_stat.parks, !parking ? "never parked" : parked ? "parked" : "taken",
 			    rows, tb_ns >= 1000000 ? (tb_now - tb_said) * 1000ull / (tb_ns / 1000000ull) : 0ull);
+			if (nap) {
+				hakios_tl("tl: cpu_nap waits %u with events %u\n", waits, events);
+				waits = events = 0;
+			}
 			tb_said = tb_now;
 			gov_hinted = 0;
 			memset(&park_stat, 0, sizeof(park_stat));
