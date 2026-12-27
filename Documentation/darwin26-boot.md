@@ -78,6 +78,21 @@ eligible. The builder reports counts alone. With `slpi=1 sensors=1`,
 The DSP remains stopped. Keep the staging tree and image private. `SHARE=1` omits both inputs.
 Neither input is taken from the generic alioth firmware directory.
 
+The survey is off by default. A RAM boot on alioth with
+`slpi=1 sensors=1 slpi_step=2` (2026-12-27) completed both read-only steps.
+The AP and SLPI partition had 196,576 bytes free out of 196,608. Neither side
+had published its items. The command database listed level 384 for both
+LCX and LMX. The layout check found 20 load segments and 19 files with
+7,815,480 bytes in total, in addition to the MDT. This is a check of the
+reserved range and the image available to the kernel. It gives no motion
+or light samples.
+
+For an empty partition the survey can also calculate where the AP's SMP2P
+item and transmit queue would fit. This is an estimate from a snapshot.
+The test in `workbench/slpi_driver_test.c` constructs both items in private
+scratch memory. The driver makes no reservation, publishes no version and
+sends no signal. A nonempty or ambiguous layout yields no cold-start plan.
+
 ## What stood between Darwin 26 and its home screen, in order
 
 1. **Code signatures after the PAC rewrite.** pacstrip changes code pages, so their hashes no longer

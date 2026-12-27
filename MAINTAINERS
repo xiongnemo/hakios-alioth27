@@ -302,6 +302,7 @@ F:	drivers/board/lsm6dso_core.h
 F:	drivers/board/bmi160_core.h
 F:	drivers/board/slpi.c
 F:	drivers/board/slpi_image.h
+F:	drivers/board/slpi_link.h
 F:	drivers/board/slpi_registry_core.h
 F:	drivers/board/slpi_catalog.h
 F:	drivers/board/slpi_fastrpc_core.h

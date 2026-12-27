@@ -95,15 +95,16 @@ struct hakios_battery_state;
 void hakios_battery_report(const struct hakios_battery_state *state __unused) { }
 void hakios_sound_dsp_up(void) { }
 void hakios_sound_dsp_down(void) { }
-void hakios_sound_quiesce(void) { }
+static unsigned quiet_calls, ssc_stops, rpc_stops;
+void hakios_sound_quiesce(void) { quiet_calls++; }
 void hakios_mic_dsp_up(void) { }
 void hakios_mic_dsp_down(void) { }
 /* the sensor hub's two drivers (board/ssc.c, board/fastrpc.c), with sensors=1: not under test here */
 struct hakios_qrtr_ops;
 void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport __unused) { }
-void hakios_ssc_dsp_down(void) { }
+void hakios_ssc_dsp_down(void) { ssc_stops++; }
 void hakios_fastrpc_dsp_up(void) { }
-void hakios_fastrpc_dsp_down(void) { }
+void hakios_fastrpc_dsp_down(void) { rpc_stops++; }
 void hakios_fastrpc_input(const uint8_t *data __unused, uint32_t length __unused) { }
 void loader_return(void) { }
 
@@ -115,9 +116,36 @@ void loader_return(void) { }
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
+/* Keep the shutdown test entirely on the host, including on Arm hosts. */
+#include "board/scm.h"
+static unsigned shutdown_calls, unexpected_scm, quiesce_locks;
+static bool in_quiesce;
+static int
+test_scm(uint64_t fn, uint64_t args, uint64_t first, uint64_t second, uint64_t third, uint64_t *answer)
+{
+	if (fn != (SCM_64 | SCM_SIP | SCM_PAS_SHUTDOWN) || args != SCM_ONE_VALUE || first != 1 || second || third) {
+		unexpected_scm++;
+		return -1;
+	}
+	shutdown_calls++;
+	*answer = 0;
+	return 0;
+}
+
+static void
+test_lock(lck_mtx_t *lock)
+{
+	if (in_quiesce) quiesce_locks++;
+	lck_mtx_lock(lock);
+}
+
+#undef lck_mtx_lock
+#define lck_mtx_lock(lock) test_lock(lock)
+#define hakios_scm_call test_scm
 #define get adsp_get
 #include "board/adsp.c"
 #undef get
+#undef hakios_scm_call
 #undef printf
 
 static int failures;
@@ -572,6 +600,32 @@ intent_told_again(void)
 	CHECK(sending.error == ENOBUFS, "and not sent when the DSP refuses it: %d", sending.error);
 }
 
+/* On a panic the other cores may have stopped inside the sensor session mutex.
+ * Only an orderly return has a thread in which to retire the sensor and file ports. */
+static void
+stop_and_quiesce(void)
+{
+	phone();
+	shared_memory();
+
+	hakios_adsp_stop();
+	CHECK(ssc_stops == 1 && rpc_stops == 1, "the orderly stop retires both ports");
+	CHECK(!quiet_calls && !shutdown_calls, "nothing running yet");
+
+	in_quiesce = true;
+	hakios_adsp_quiesce();
+	CHECK(quiet_calls == 1 && !shutdown_calls, "quiet with the DSP off");
+	dsp_started = true;
+	hakios_adsp_quiesce();
+	CHECK(leaving && !dsp_started && quiet_calls == 2, "the running DSP was quiesced");
+	hakios_adsp_quiesce();
+	in_quiesce = false;
+
+	CHECK(shutdown_calls == 1 && !unexpected_scm, "one request to shut down the audio DSP");
+	CHECK(!quiesce_locks, "%u mutex requests on the panic path", quiesce_locks);
+	CHECK(ssc_stops == 1 && rpc_stops == 1, "the panic path leaves both sleeping port handlers alone");
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -581,6 +635,7 @@ static const struct {
 	{ "dsp_gives_up", dsp_gives_up },
 	{ "dsp_text_filtered", dsp_text_filtered },
 	{ "qrtr_hello_again", qrtr_hello_again },
+	{ "stop_and_quiesce", stop_and_quiesce },
 };
 
 int

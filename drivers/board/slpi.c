@@ -19,7 +19,7 @@
 #include "kernel.h"
 #include "log.h"
 #include "slpi_image.h"
-#include "smem.h"
+#include "slpi_link.h"
 #include "slpi_catalog.h"
 
 extern boolean_t pmap_valid_page(ppnum_t pn);
@@ -28,10 +28,8 @@ void hakios_slpi_init(void);
 /* The sensor DSP has its own endpoints. The GLINK queues use the same item
  * numbers on other edges, so search only the private partition of AP and SLPI.
  */
-#define SLPI_HOST               3u
 #define SLPI_PAS                12u
 #define SLPI_IPCC_CLIENT        4u
-#define SLPI_SMP2P_AP           430u
 #define SLPI_SMP2P_REMOTE       481u
 #define SLPI_REASON             424u
 #define SLPI_BOOT_LEVEL         384u
@@ -83,7 +81,7 @@ slpi_partition(const struct hakios_smem *area)
 	/* A cold DSP need not have published any of these. Report lengths, never
 	 * payloads. In particular, the crash item need not contain printable data.
 	 */
-	static const uint32_t ids[] = { SLPI_SMP2P_AP, SLPI_SMP2P_REMOTE, SLPI_REASON, 478, 479, 480 };
+	static const uint32_t ids[] = { SLPI_SMP2P_AP, SLPI_SMP2P_REMOTE, SLPI_REASON, 478, SLPI_QUEUE_AP, 480 };
 	uint32_t lengths[6] = { 0 };
 
 	for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
@@ -101,6 +99,16 @@ slpi_partition(const struct hakios_smem *area)
 	}
 	hakios_say("slpi: private item bytes 430=%u 481=%u 424=%u 478=%u 479=%u 480=%u\n",
 	    lengths[0], lengths[1], lengths[2], lengths[3], lengths[4], lengths[5]);
+
+	/* An occupied partition is a valid survey result. A cold-start plan
+	 * is optional, and conveys neither ownership nor permission to write. */
+	struct slpi_link_plan plan;
+	if (slpi_first_link(area, &plan)) {
+		hakios_say("slpi: cold link plan 430=+%u 479=+%u space=%u (read only)\n",
+		    plan.smp_data, plan.queue_data, plan.end - plan.initial);
+	} else {
+		hakios_say("slpi: no cold link plan (read only)\n");
+	}
 	return true;
 }
 

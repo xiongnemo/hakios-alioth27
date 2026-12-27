@@ -272,6 +272,7 @@ survey(const char *name)
 		CHECK(!logged("slpi: step 2"));
 	}
 	if (ok && !firmware_case) {
+		CHECK(logged(!strcmp(name, "cold") ? "cold link plan 430=+48 479=+408 space=16760" : "no cold link plan"));
 		CHECK(logged("lcx.lvl level=384 index=2") && logged("lmx.lvl level=384 index=2"));
 		CHECK(logged(strcmp(name, "cold") == 0 ? "481=0" : "481=64 424=0 478=0 479=64"));
 	}
@@ -400,6 +401,87 @@ scratch_from_mdt(void)
 	}
 }
 
+/* Replay the empty AP/SLPI partition observed on alioth. Only the host's
+ * private scratch array receives the proposed entries. Read the result
+ * through the same SMEM helpers used for the unmodified survey. */
+static void
+link_layout(const char *name)
+{
+	const uint32_t bytes = 0x200000, offset = 0x17f000;
+	uint8_t *buf = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(buf != MAP_FAILED);
+	struct smem_table *toc = (struct smem_table *)(buf + bytes - SMEM_TABLE_SIZE);
+	*toc = (struct smem_table){ .magic = "$TOC", .version = 1, .count = 2 };
+	struct smem_table_entry *e = (struct smem_table_entry *)(toc + 1);
+	e[0] = (struct smem_table_entry){ .offset = offset, .size = 0x30000, .host0 = 3, .host1 = 0, .cacheline = 32 };
+	e[1] = (struct smem_table_entry){ .offset = offset-0x1000, .size = 0x1000, .host0 = 0, .host1 = 2, .cacheline = 32 };
+	struct smem_partition *h = (struct smem_partition *)(buf + offset);
+	*h = (struct smem_partition){ .magic = "$PRT", .host0 = 0, .host1 = 3, .size = e->size,
+		.free_uncached = sizeof(*h), .free_cached = e->size };
+	bool allowed = false;
+	if (!strcmp(name, "link_cold")) {
+		allowed = true;
+	} else if (!strcmp(name, "link_malformed")) {
+		/* Invalid canary. The item walker sees zero items. The partition is still occupied. */
+		h->free_uncached += sizeof(struct smem_entry);
+	} else if (!strcmp(name, "link_cached")) {
+		h->free_cached -= 64;
+	} else if (!strcmp(name, "link_short")) {
+		h->size = h->free_cached = e->size = 0x4190;
+	} else if (!strcmp(name, "link_exact")) {
+		h->size = h->free_cached = e->size = 0x4198;
+		allowed = true;
+	} else if (!strcmp(name, "link_alias")) {
+		e[1].size++;
+	} else if (!strcmp(name, "link_duplicate")) {
+		e[1] = e[0];
+	} else if (!strcmp(name, "link_foreign")) {
+		h->host1 = 2;
+	} else if (!strcmp(name, "link_line")) {
+		e->cacheline = 64;
+	} else {
+		CHECK(false);
+	}
+	CHECK(mprotect(buf, bytes, PROT_READ) == 0);
+	struct hakios_smem view = { buf, bytes };
+	struct slpi_link_plan p;
+	memset(&p, 0xee, sizeof(p));
+	CHECK(slpi_first_link(&view, &p) == allowed);
+	if (!allowed) {
+		CHECK(!p.partition && !p.end && !p.smp_data && !p.queue_data);
+	} else {
+		CHECK(p.partition == offset && p.initial == 32 && p.smp_data == 48 && p.queue_data == 408 && p.end == 16792);
+		CHECK(p.smp.padding_data == 4 && p.tx.padding_data == 0 && p.end <= h->free_cached);
+		uint8_t *copy = malloc(bytes);
+		CHECK(copy != NULL);
+		memcpy(copy, buf, bytes);
+		struct hakios_smem staged = { copy, bytes };
+		uint8_t *base = copy + offset;
+		struct smp2p state;
+		uint32_t version = slpi_ap_state(&state);
+		CHECK(!state.version && version == 0x101 && state.local == 0 && state.remote == 3 && state.valid == 2);
+		CHECK(state.total == 16 && !state.flags && state.magic == SMP2P_MAGIC);
+		CHECK(smp2p_entry(&state, "master-kernel") == 0 && !state.entry[0].value);
+		CHECK(smp2p_entry(&state, "sleepstate") == 1 && state.entry[1].value == 1);
+		memcpy(base + p.initial, &p.smp, sizeof(p.smp));
+		memcpy(base + p.smp_data, &state, sizeof(state));
+		memcpy(base + p.queue_data - sizeof(p.tx), &p.tx, sizeof(p.tx));
+		((struct smem_partition *)base)->free_uncached = p.end;
+		memcpy(base + p.smp_data + SMP2P_AT_VERSION, &version, sizeof(version));
+		struct smem_item item;
+		CHECK(hakios_smem_items_of(&staged, offset, 32, &item, 1, 430) == 1);
+		CHECK(item.size == 340 && item.offset == offset + 48);
+		CHECK(hakios_smem_peek(&staged, item.offset, &state, sizeof(state)) && state.version == 0x101);
+		CHECK(hakios_smem_items_of(&staged, offset, 32, &item, 1, 479) == 1);
+		CHECK(item.size == 16384 && item.offset == offset + 408);
+		CHECK(hakios_smem_items_of(&staged, offset, 32, &item, 1, SMEM_ANY_ITEM) == 2);
+		CHECK(!memcmp(copy + offset + p.end, buf + offset + p.end, bytes - offset - p.end));
+		CHECK(!slpi_first_link(&staged, &p));
+		free(copy);
+	}
+	CHECK(munmap(buf, bytes) == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -408,6 +490,9 @@ main(int argc, char **argv)
 		puts("fw_ok fw_fixed fw_md0 fw_missing fw_short fw_overlap fw_wrap fw_over fw_bad_hash fw_two_hashes");
 		puts("fw_bad_load fw_no_header fw_blocked fw_catalog fw_catalog_short catalog");
 		puts("scratch_canaries scratch_refusals scratch_from_mdt");
+		puts("link_cold link_malformed link_cached link_short link_exact link_alias link_duplicate link_foreign link_line");
+	} else if (!strncmp(argv[1], "link_", 5)) {
+		link_layout(argv[1]);
 	} else if (!strcmp(argv[1], "catalog")) {
 		catalog_test();
 	} else if (!strcmp(argv[1], "scratch_canaries")) {
