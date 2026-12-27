@@ -509,6 +509,77 @@ static struct hakios_board sensor_board = {
 	.adreno = { .tsens_tm = { 0x0c263000, 0x0c265000 } },
 };
 
+/* The phone's active GPU at the end of step 18. Read back all four
+ * banks, including a disagreement invisible at the broadcast address. */
+static void
+llc_setup(void)
+{
+	board = "alioth";
+	gpu_profile = adreno_profile_for_board();
+	CHECK(gpu_profile && blocks_of_board(), "alioth GPU fixture");
+	smmu.base = smmu.phys;
+	gbif.base = gbif.phys;
+	smmu_pages = 8;
+	smmu_page = 4096;
+	core_is_on = core_space_is_on = core_takes_stream1 = true;
+	*reg(0x03da8030) = SMMU_TCR_39_BITS;
+	*reg(0x03da8038) = SMMU_MAIR0;
+	*reg(0x03da8000) = 0x127;
+	*reg(0x09630000) = 0x02000000;
+	for (unsigned i = 0; i < 4; i++) {
+		vm_offset_t b = 0x9200000 + 0x80000 * i;
+		*reg(b + 0x3000c) = 4u << 28;
+		*reg(b + 0xb004) = *reg(b + 0xc004) = 2;
+	}
+	boot_args = "gpu_llc_probe=1";
+}
+
+static void
+llc_off(void)
+{
+	llc_setup();
+	boot_args = "";
+	kll_probe();
+	boot_args = "gpu_llc_probe=2";
+	kll_probe();
+	boot_args = "gpu_llc_probe=1";
+	core_is_on = false;
+	kll_probe();
+	core_is_on = true;
+	gbif.phys += 4;
+	kll_probe();
+	CHECK(!kll_bank[0] && !kll_bc && !write_count, "no speculative mappings or writes");
+}
+
+static void
+llc_probe(void)
+{
+	llc_setup();
+	*reg(0x03d0f008) = 0x12345678;
+	kll_probe();
+	CHECK(logged("read-only gbif=0/0x12345678 cb0 tcr=0x803519 mair=0xf404ff44/0") &&
+	    logged("bank=3 ctrl=0/0 state=2/2") && logged("uniform=1 inactive=1") && !write_count, "snapshot: %s", log_text);
+}
+
+static void
+llc_mixed(void)
+{
+	llc_setup();
+	*reg(0x938c004) = 1;
+	*reg(0x92a1058) = 0xfff0000;
+	kll_probe();
+	CHECK(logged("uniform=0 inactive=0") && logged("bank=3 ctrl=0/0 state=2/1") && !write_count, "mixed state");
+}
+
+static void
+llc_geometry(void)
+{
+	llc_setup();
+	*reg(0x923000c) = 2u << 28;
+	kll_probe();
+	CHECK(!kll_bank[1] && logged("probe refused") && !write_count, "stop at bank zero");
+}
+
 static void
 map_alioth_defaults(void)
 {
@@ -2473,6 +2544,10 @@ main(int argc, char **argv)
 		{ "hfi_repeat_ok", hfi_repeat_ok }, { "hfi_repeat_late", hfi_repeat_late },
 		{ "hfi_repeat_unread", hfi_repeat_unread }, { "hfi_repeat_drained", hfi_repeat_drained },
 		{ "hfi_repeat_panic", hfi_repeat_panic },
+		{ "llc_off", llc_off },
+		{ "llc_probe", llc_probe },
+		{ "llc_mixed", llc_mixed },
+		{ "llc_geometry", llc_geometry },
 		{ "dvfs_top", dvfs_top }, { "dvfs_top_60", dvfs_top_60 },
 		{ "dvfs_top_default", dvfs_top_default }, { "dvfs_top_off", dvfs_top_off },
 		{ "dvfs_top_bad", dvfs_top_bad },

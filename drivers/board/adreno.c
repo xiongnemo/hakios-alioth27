@@ -2937,6 +2937,109 @@ core_table_setup(void)
 	    core_space.table_limit, (unsigned)(CORE_FULL_TABLES * sizeof(*tables)));
 }
 
+/*
+ * Boot-arg gpu_llc_probe=1 takes a read-only snapshot on the K40 after
+ * context 0 is up. No page attributes, routes or cache slices change.
+ * Keep it separate from the SC7280 processor-cache test. The Kona table
+ * (llcc-kona.c, llcc-slice.c) describes 4 banks of LLCC v2 and 1 MiB
+ * each for GPUHTW (11, fixed) and GPU (12, variable). The v500's walker
+ * route is firmware's. A matching layout alone says nothing about hits.
+ */
+#define KLL_BANKS       4u
+#define KLL_BANK(n)     (0x09200000u + 0x80000u * (n))
+#define KLL_BCAST       0x09600000u
+#define KLL_VERSION     0x30000u
+#define KLL_STATUS      0x3000cu
+#define KLL_ACT(i)      (0x1000u * (i))
+#define KLL_STATE(i)    (KLL_ACT(i) + 4u)
+#define KLL_A0(i)       (0x21000u + 8u * (i))
+#define KLL_A1(i)       (KLL_A0(i) + 4u)
+#define KLL_DIS         0x21f00u
+#define KLL_PCB         0x21f04u
+#define KLL_WRSC        0x21f20u
+#define KLL_SLICES      (3u << 11)
+#define KLL_IDS         0x00c6318cu   /* five copies of 12 */
+#define KLL_ID_MASK     0x01ffffffu
+#define GBIF_SCACHE_CNTL1 (4 * 0x02)
+
+struct kll_snapshot {
+	uint32_t control[2], state[2], a0[2], a1[2];
+	uint32_t dis, pcb, wrsc;
+};
+
+static vm_offset_t kll_bank[KLL_BANKS], kll_bc;
+
+static void
+kll_read(vm_offset_t base, struct kll_snapshot *s)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		s->control[i] = rd(base + KLL_ACT(11 + i));
+		s->state[i] = rd(base + KLL_STATE(11 + i)) & 3u;
+		s->a0[i] = rd(base + KLL_A0(11 + i));
+		s->a1[i] = rd(base + KLL_A1(11 + i));
+	}
+	s->dis = rd(base + KLL_DIS);
+	s->pcb = rd(base + KLL_PCB);
+	s->wrsc = rd(base + KLL_WRSC);
+}
+
+static bool
+kll_layout(void)
+{
+	const struct hakios_board *b = hakios_board();
+	return alioth_board(b) && b->soc && !strcmp(b->soc, "sm8250") && b->gpu.chip_id == 0x06050002 &&
+	    gpu_profile && gpu_profile->chip_id == b->gpu.chip_id && gbif.phys == 0x03d0f000 && gbif.base &&
+	    smmu.phys == 0x03da0000 && smmu.base && smmu.size == 0x10000 && smmu_page == 4096 && smmu_pages == 8 &&
+	    core_is_on && core_space_is_on && core_takes_stream1;
+}
+
+static bool
+kll_map(void)
+{
+	/* The live tree spans 0x1d0000 for the banks and 0x50000 for broadcast.
+	 * Touch only bank zero until it has confirmed the actual bank count. */
+	if (!kll_bank[0]) kll_bank[0] = ml_io_map(KLL_BANK(0), 0x31000);
+	if (!kll_bc) kll_bc = ml_io_map(KLL_BCAST, 0x31000);
+	if (!kll_bank[0] || !kll_bc) return false;
+	uint32_t version = rd(kll_bc + KLL_VERSION), count = rd(kll_bank[0] + KLL_STATUS) >> 28;
+	printf("gpu-llc: hw=%#x banks=%u\n", version, count);
+	if ((version >> 16) != 0x0200 || count != KLL_BANKS) return false;
+	for (unsigned i = 1; i < KLL_BANKS; i++) {
+		if (!kll_bank[i]) kll_bank[i] = ml_io_map(KLL_BANK(i), 0x31000);
+		if (!kll_bank[i] || rd(kll_bank[i] + KLL_STATUS) >> 28 != count) return false;
+	}
+	return true;
+}
+
+static void
+kll_probe(void)
+{
+	uint32_t option = 0;
+	if (!PE_parse_boot_argn("gpu_llc_probe", &option, sizeof(option)) || option != 1) return;
+	if (!kll_layout() || !kll_map()) {
+		printf("gpu-llc: read-only probe refused\n");
+		return;
+	}
+	vm_offset_t cb = smmu.base + smmu_context(&core_space);
+	uint32_t route = rd(gbif.base + GBIF_SCACHE_CNTL1);
+	printf("gpu-llc: read-only gbif=%#x/%#x cb0 tcr=%#x mair=%#x/%#x\n", rd(gbif.base + GBIF_SCACHE_CNTL0),
+	    route, rd(cb + SMMU_CB_TCR), rd(cb + SMMU_CB_MAIR0), rd(cb + SMMU_CB_MAIR1));
+	struct kll_snapshot first, s;
+	bool stable = true, idle = true;
+	kll_read(kll_bank[0], &first);
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		kll_read(kll_bank[i], &s);
+		printf("gpu-llc: bank=%u ctrl=%#x/%#x state=%u/%u a0=%#x/%#x a1=%#x/%#x dis=%#x pcb=%#x wrsc=%#x\n",
+		    i, s.control[0], s.control[1], s.state[0], s.state[1], s.a0[0], s.a0[1], s.a1[0], s.a1[1],
+		    s.dis, s.pcb, s.wrsc);
+		idle &= s.state[0] == 2 && s.state[1] == 2 && !((s.control[0] | s.control[1]) & 1u);
+		stable &= !memcmp(&first, &s, sizeof(s));
+	}
+	kll_read(kll_bank[0], &s);
+	stable &= !memcmp(&first, &s, sizeof(s)) && rd(gbif.base + GBIF_SCACHE_CNTL1) == route;
+	printf("gpu-llc: read-only uniform=%u inactive=%u\n", stable, idle);
+}
+
 static bool
 step_core_space(void)
 {
@@ -2993,7 +3096,9 @@ step_core_space(void)
 		}
 	}
 	get(&gpu, "rbbm_status", RBBM_STATUS);
-	return !space_faulted(&core_space);
+	if (space_faulted(&core_space)) return false;
+	kll_probe();
+	return true;
 }
 
 /* ---- step 19: the zap shader, loaded -------------------------------------------------------------------- */
