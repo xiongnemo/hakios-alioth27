@@ -349,6 +349,17 @@ view serials. A later swizzle can create another serial. These messages include 
 to 64 view changes per process from device creation, even if the draw trace starts
 later. No pixels are read back.
 
+With a start token or a skipped prefix, set `metal_history=iconservicesagent`
+for the same process to trace inputs across the start of a capture. Keep
+`metal-before:` alongside `metal-flow:`. The first 48 input matches can name a
+pre-trigger draw, compute image binding, 2D upload or texture blit. Each match
+uses the exact serial in a bounded table. A later collision drops the old entry.
+The table freezes at the trigger. These are candidate encoding sites only.
+Other views, clear-only passes, and subsequent writes can affect the same storage.
+For the first 48 encoders, the first captured draw with an RG32Float target in
+slot one also reports its load and store actions and the requested clear when
+present. No pixel values, shader constants or resource addresses are captured.
+
 For an A/B test, use `metal_flow=iconservicesagent` alone, then repeat with
 `metal_aux_zero=iconservicesagent` as well. Both flags must name the same process.
 For passes with a colour target at zero and an RG32Float, RGBA16Float pair at one and two,

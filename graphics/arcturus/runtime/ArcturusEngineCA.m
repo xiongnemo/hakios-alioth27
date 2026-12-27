@@ -117,6 +117,7 @@
 #include "ca_paths.h"
 #include "fp32_probe.h"
 #include "linked_fc.h"
+#include "flow_history.h"
 
 static void hm_prewarm_start(void);
 
@@ -3370,6 +3371,7 @@ hm_device_sample_limit(uint32_t chip)
  * while a colour trace needs only the shader entry point and the formats the encoder actually binds. */
 static bool hm_color_on, hm_vertex_log_on, hm_flow_on, hm_aux_zero;
 static unsigned hm_flow_skip;
+static struct hm_origins *hm_history;
 static char hm_color_match[64], hm_flow_from[64];
 static enum hm_fb_path { HM_FB_AUTO, HM_FB_SYSMEM, HM_FB_GMEM } hm_fb_path;
 
@@ -3420,6 +3422,12 @@ hm_color_init(void)
 					strlcpy(hm_flow_from, list, sizeof(hm_flow_from));
 					hm_print("metal-flow: waiting for a matching program\n");
 				}
+			}
+			if (hm_flow_on && (hm_flow_from[0] || hm_flow_skip) &&
+			    hm_boot_arg_value("metal_history=", list, sizeof(list)) &&
+			    strlen(list) < sizeof(list) - 1 && !strcmp(list, name)) {
+				hm_history = calloc(1, sizeof(*hm_history));
+				if (hm_history) hm_print("metal-before: tracking pre-trigger writers\n");
 			}
 			if (hm_flow_on) hm_print("metal-flow: enabled after %u events (192 at most)\n", hm_flow_skip);
 		}
@@ -3490,6 +3498,79 @@ hm_flow_event(unsigned *events, const char *from, const char *name, unsigned ski
 	return false;
 }
 
+/* A candidate is an encoding site. Nothing here commits a command buffer,
+ * inserts a barrier, reads a resource, or assumes a bound texture was read. */
+static pthread_mutex_t hm_origin_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+hm_origin_store(arcturus_engine_texture *out, arcturus_engine_texture *input, unsigned slot, const char *name)
+{
+	if (!hm_history || !out) return;
+	uint64_t id = arcturus_engine_texture_resource_id(out);
+	uint64_t src = input ? arcturus_engine_texture_resource_id(input) : 0;
+	pthread_mutex_lock(&hm_origin_lock);
+	hm_origin_note(hm_history, id, src, slot, name);
+	pthread_mutex_unlock(&hm_origin_lock);
+}
+
+static void
+hm_origin_before(const char *name, arcturus_engine_program *program, const struct arcturus_engine_render_pass *pass,
+                 arcturus_engine_kernel *kernel, arcturus_engine_texture *const *textures, unsigned count)
+{
+	if (!hm_history) return;
+	@autoreleasepool {
+		char token[65];
+		hm_color_token(name ? [[[NSString alloc] initWithBytes:name length:strnlen(name, 64)
+		    encoding:NSUTF8StringEncoding] autorelease] : nil, token);
+		arcturus_engine_texture *input = count ? textures[0] : NULL;
+		if (pass && program) {
+			unsigned writes = arcturus_engine_program_color_writes(program);
+			for (unsigned i = 0; i < 8; i++) {
+				if (!(writes & (1u << i))) continue;
+				hm_origin_store(i ? pass->more[i - 1].texture : pass->color0, input, i, token);
+			}
+		} else if (kernel) {
+			for (unsigned i = 0; i < arcturus_engine_kernel_resource_count(kernel); i++) {
+				unsigned kind, slot;
+				if (arcturus_engine_kernel_resource(kernel, i, &kind, &slot, NULL) == 0 &&
+				    kind == ARCTURUS_ENGINE_RESOURCE_IMAGE && slot < count)
+					hm_origin_store(textures[slot], input, slot, token);
+			}
+		}
+	}
+}
+
+static void
+hm_origin_report(unsigned event, unsigned slot, arcturus_engine_texture *texture)
+{
+	if (!texture) return;
+	struct hm_origin record;
+	pthread_mutex_lock(&hm_origin_lock);
+	bool found = hm_origin_lookup(hm_history, arcturus_engine_texture_resource_id(texture), &record);
+	pthread_mutex_unlock(&hm_origin_lock);
+	if (found) hm_print("metal-before: %u t%u=#%llu previously=%s slot=%u src0=#%llu\n",
+	    event, slot, (unsigned long long)record.id, record.writer, record.slot, (unsigned long long)record.input);
+}
+
+static void
+hm_origin_start(unsigned event, unsigned encoder, const struct arcturus_engine_render_pass *pass,
+                arcturus_engine_texture *const *textures, unsigned count)
+{
+	pthread_mutex_lock(&hm_origin_lock);
+	hm_history->frozen = true;
+	pthread_mutex_unlock(&hm_origin_lock);
+	for (unsigned i = 0; i < count; i++) hm_origin_report(event, i, textures[i]);
+	if (!encoder || !pass || !pass->more[0].texture || encoder > 48) return;
+	const struct arcturus_engine_color_attachment *a = &pass->more[0], *b = &pass->more[1];
+	if (arcturus_engine_texture_format(a->texture) != MTLPixelFormatRG32Float) return;
+	char rg[64] = "-";
+	if (a->load_action == MTLLoadActionClear)
+		snprintf(rg, sizeof(rg), "%.9g,%.9g", a->clear_color[0], a->clear_color[1]);
+	hm_print("metal-before: %u e%u coverage=#%llu load=%u store=%u clear=%s aux_load=%d aux_store=%d\n",
+	    event, encoder, (unsigned long long)arcturus_engine_texture_resource_id(a->texture),
+	    a->load_action, a->store_action, rg, b->texture ? (int)b->load_action : -1, b->texture ? (int)b->store_action : -1);
+}
+
 /* Connect mask views to their owners even when the draw trace starts
  * later. Both IDs are descriptor serials, including a swizzled child's. */
 static void
@@ -3515,6 +3596,7 @@ hm_mask_view(const char *kind, arcturus_engine_texture *src, arcturus_engine_tex
  * Bound the work and the retained strings separately. The optional filter selects by shader name before either. */
 static void
 hm_color_trace(unsigned *encoder, const char *name, arcturus_engine_program *program, const struct arcturus_engine_render_pass *pass,
+	       arcturus_engine_kernel *kernel,
 	       arcturus_engine_texture *const *textures, unsigned count)
 {
 	static unsigned attempts, events, encoders;
@@ -3524,8 +3606,14 @@ hm_color_trace(unsigned *encoder, const char *name, arcturus_engine_program *pro
 	/* In ordered mode avoid deduplication. Texture::adopt assigns a process-local
 	 * serial. Never print an address, IOSurface ID or texture contents. */
 	if (encoder) {
-		if (!hm_flow_event(&events, hm_flow_from, name, hm_flow_skip, &seq)) return;
-		if (!*encoder) *encoder = __atomic_add_fetch(&encoders, 1u, __ATOMIC_RELAXED);
+		if (!hm_flow_event(&events, hm_flow_from, name, hm_flow_skip, &seq)) {
+			if (hm_history && __atomic_load_n(&events, __ATOMIC_RELAXED) <= hm_flow_skip)
+				hm_origin_before(name, program, pass, kernel, textures, count);
+			return;
+		}
+		bool first = !*encoder;
+		if (first) *encoder = __atomic_add_fetch(&encoders, 1u, __ATOMIC_RELAXED);
+		if (hm_history) hm_origin_start(seq + 1, first ? *encoder : 0, pass, textures, count);
 	} else {
 		if (hm_color_match[0] && (name == NULL || strstr(name, hm_color_match) == NULL)) return;
 		if (__atomic_load_n(&attempts, __ATOMIC_RELAXED) >= 4096 ||
@@ -7165,6 +7253,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
 			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
 			 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, arcturus_engine_error());
+	} else if (hm_history) {
+		hm_origin_store(_texture, NULL, 0, "replaceRegion");
 	}
 }
 
@@ -10311,6 +10401,8 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 			 (unsigned long)sourceLevel, (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
 			 (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y, (void *)destinationTexture,
 			 (unsigned long)destinationLevel, (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y);
+	} else if (hm_history) {
+		hm_origin_store(to, from, 0, "blit");
 	}
 }
 
@@ -10944,9 +11036,9 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	for (unsigned i = 0; i < _highestTexture; i++) {
 		textures[i] = _textures[i] != nil ? [_textures[i] hakiosTexture] : NULL;
 	}
-	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, textures, _highestTexture);
+	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, [_pipeline hakiosKernel], textures, _highestTexture);
 	if (hm_color_on) {
-		hm_color_trace(NULL, arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, textures, _highestTexture);
+		hm_color_trace(NULL, arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, NULL, textures, _highestTexture);
 	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
 		samplers[i] = hm_slot_sampler(&_samplers[i]);
@@ -12990,9 +13082,9 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	const BOOL trace = hm_passlog.spec && __atomic_load_n(&hm_passlog_written, __ATOMIC_RELAXED) < hm_passlog.limit;
 	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest trace:trace ? &note : NULL];
 
-	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_program_name(program), program, &_pass, _fsTexPtr, _fsHighestTexture);
+	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_program_name(program), program, &_pass, NULL, _fsTexPtr, _fsHighestTexture);
 	if (hm_color_on) {
-		hm_color_trace(NULL, arcturus_engine_program_name(program), program, &_pass, _fsTexPtr, _fsHighestTexture);
+		hm_color_trace(NULL, arcturus_engine_program_name(program), program, &_pass, NULL, _fsTexPtr, _fsHighestTexture);
 	}
 	hm_dump_config(arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);

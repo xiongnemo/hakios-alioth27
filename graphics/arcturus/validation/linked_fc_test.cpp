@@ -54,3 +54,35 @@ TEST(linked_scopes_require_an_explicit_a650_process) {
                              "metal_linkscope=Viewer metal_linkscope=Other"})
         CHECK(!hm_linkscope_requested(0x06050002, "Viewer", args));
 }
+
+#include "../runtime/flow_history.h"
+
+TEST(ordered_flow_only_links_exact_serials_from_before_the_trigger) {
+    hm_origins h{};
+    hm_origin out{};
+    hm_origin_note(&h, 1, 11, 2, "first");
+    hm_origin_note(&h, 1, 12, 3, "last");
+    hm_origin_note(&h, 2, 19, 0, "other");
+    hm_origin_note(&h, 2 + HM_ORIGIN_SLOTS, 20, 1, "reuse");
+    CHECK(!hm_origin_lookup(&h, 2, &out));
+    CHECK(!hm_origin_lookup(&h, 0, &out));
+    hm_origin_note(&h, 1, 18, 4, "late");
+    CHECK(hm_origin_lookup(&h, 1, &out));
+    CHECK(out.id == 1 && out.input == 12 && out.slot == 3 && strcmp(out.writer, "last") == 0);
+    CHECK(!hm_origin_lookup(&h, 1, &out));
+    CHECK(hm_origin_lookup(&h, 2 + HM_ORIGIN_SLOTS, &out));
+    CHECK(h.reports == 2 && out.input == 20);
+}
+
+TEST(ordered_flow_history_bounds_its_reports_and_token_length) {
+    hm_origins h{};
+    hm_origin out{};
+    char name[80];
+    memset(name, 'q', sizeof(name));
+    for (unsigned i = 1; i <= 50; ++i) hm_origin_note(&h, i, 0, 0, name);
+    for (unsigned i = 1; i <= 50; ++i) {
+        CHECK(hm_origin_lookup(&h, i, &out) == (i <= HM_ORIGIN_LIMIT));
+        CHECK(strlen(out.writer) == 64);
+    }
+    CHECK(h.reports == HM_ORIGIN_LIMIT);
+}
