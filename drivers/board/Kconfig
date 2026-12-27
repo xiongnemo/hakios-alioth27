@@ -226,6 +226,13 @@ config WIFI_WCN6750
 	  driver (kernel/lx) behind a station boundary, Apple80211's requests answered (board/wifi.c, the board's
 	  "wifi-wcn6750", wifi=1).
 
+config QCOM_SLPI
+	bool "SM8250 separate sensor DSP survey"
+	default y
+	help
+	  Read the sensor DSP's shared tables on alioth only when requested with slpi=1 sensors=1 slpi_step=1.
+	  No DSP is started and no sensor is enabled.
+
 config AUDIO_DSP
 	bool "The audio DSP: sound, the microphones, the battery's details"
 	default y

@@ -67,6 +67,7 @@ enum {
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	HAKIOS_HAS_SLPI         = 1u << 23,     /* the separate sensor DSP on SM8250 (board/slpi.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -351,6 +352,12 @@ struct hakios_board {
 		uint16_t flash;                 /* the flash LED module */
 		uint16_t temp_alarm;            /* that PMIC's temperature alarm, which the driver watches while the light is on */
 	} torch;
+
+	/* the sensor DSP (board: slpi { }), distinct from the audio DSP */
+	struct {
+		const char *firmware;
+		uint32_t memory, memory_size;
+	} slpi;
 
 	/* the audio DSP (board: adsp { }) */
 	struct {
