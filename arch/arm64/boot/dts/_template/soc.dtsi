@@ -76,8 +76,32 @@
 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261" and "speaker-cs35l41": the stream the audio DSP reads our samples on,
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 		wifi-stream = <0x1c00 0x1>;     // for "wifi-wcn6750": the Wi-Fi DSP's (the iommus of qcom,wpss or its
-		                                // remoteproc node)
+		                                // remoteproc node); for "wifi-qca6390" the device's on the PCIe port, mask 0
+		                                // (its iommu-map: the entry for 0x100, bus 1)
 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+	};
+
+	// The PCIe port the Wi-Fi radio is behind, for the feature "wifi-qca6390" (board/qca6390_pcie.h): the SM8250's
+	// first, pcie@1c00000 (qcom,pci-msm). tools/boards.py new does not read this. The other ports are another part's.
+	pcie {
+		parf = <0x01c00000>;            // its reg, by reg-names: "parf"
+		phy = <0x01c06000>;             // "phy", a QMP PHY of version 4.4.14 (its register values are the driver's)
+		dbi = <0x60000000>;             // "dm_core"
+		atu = <0x60001000>;             // "iatu"
+		config = <0x60100000>;          // "conf": where the device's configuration space is to be seen
+		bar = <0x60300000>;             // the start of its memory "ranges": where the device's registers are to be seen
+		// What switches it, as offsets in the global clock controller (clocks { } gcc), from Linux's gcc-sm8250.c:
+		gdsc = <0x6b004>;               // pcie_0_gdsc
+		resets = <0x6b000 0x6c01c>;     // GCC_PCIE_0_BCR, GCC_PCIE_0_PHY_BCR
+		clock-sources = <0x6b038 0x6f014>;      // gcc_pcie_0_aux_clk_src, gcc_pcie_phy_refgen_clk_src
+		clocks = <0x8c004 0x6f02c 0x9000c 0x8d058>;     // gcc_pcie_wifi_clkref_en, gcc_pcie0_phy_refgen_clk,
+		                                // gcc_aggre_noc_pcie_tbu_clk, gcc_ddrss_pcie_sf_tbu_clk
+		voted-clocks = <0x6b010 0x6b014 0x6b01c 0x6b024 0x6b028 0x6b02c>;       // gcc_pcie_0_slv_q2a_axi_clk, _slv_axi_clk,
+		                                // _mstr_axi_clk, _cfg_ahb_clk, _aux_clk, _pipe_clk: each one's own register
+		vote-register = <0x52008>;      // ... and the enable_reg they share, with each one's bit there, in the same order
+		votes = <5 0 1 2 3 4>;
+		msi = <0x17a10040 768>;         // what a device writes to to raise an interrupt, a register of the GIC's (the reg of the
+		                                // port's msi-parent, qcom,pci-msi), and the first of the 32 SPIs it can raise there
 	};
 
 	// The camera subsystem's blocks, for the feature "camera-sm7325". From the SoC's -camera.dtsi (the

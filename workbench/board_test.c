@@ -223,7 +223,8 @@ table(void)
 {
 	CHECK(hakios_board_count >= 3, "%u boards", hakios_board_count);
 	CHECK(hakios_feature_count >= 12 && strcmp(hakios_feature_names[0], "cpufreq-epss") == 0 &&
-	    strcmp(hakios_feature_names[11], "wifi-wcn6750") == 0, "the features' names, by bit");
+	    strcmp(hakios_feature_names[11], "wifi-wcn6750") == 0 && strcmp(hakios_feature_names[27], "wifi-qca6390") == 0,
+	    "the features' names, by bit");
 	for (unsigned i = 0; i < hakios_board_count; i++) {
 		const struct hakios_board *b = &hakios_boards[i];
 
@@ -257,6 +258,12 @@ table(void)
 		    "%s: a driver that talks to another processor without ipc { }", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_WIFI_WCN6750) || (b->wifi.dsp_memory != 0 && b->wifi.dsp_memory_size != 0),
 		    "%s: a radio on the SoC's DSP without the DSP's memory", b->name);
+		CHECK(!(b->features & HAKIOS_HAS_WIFI_QCA6390) || (b->wifi.radio_model == 2 && b->wifi.rail_count != 0 && b->wifi.image != NULL &&
+		    b->wifi.enable != b->wifi.perst && b->pcie.parf != 0 && b->pcie.bar != 0 && b->pcie.gdscr != 0 && b->pcie.msi_register != 0 &&
+		    b->clocks.gcc != 0 && b->rpmh.rsc != 0 && b->pins.tlmm != 0 && b->smmu.apps != 0 && b->smmu.wifi_stream[0] != 0),
+		    "%s: a radio on PCIe without its port, its pins and supplies, or its stream", b->name);
+		CHECK((b->features & (HAKIOS_HAS_WIFI_WCN6750 | HAKIOS_HAS_WIFI_QCA6390)) != (HAKIOS_HAS_WIFI_WCN6750 | HAKIOS_HAS_WIFI_QCA6390),
+		    "%s: two radios for the one wifi { }", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_CAMERA_SM7325) || (b->camera.camcc != 0 && b->camera.ife != 0 && b->camera.csid != 0 &&
 		    b->camera.csiphy != 0), "%s: the cameras' driver without the camera subsystem's blocks", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_MIC_WCD938X) || (b->lpass.tx_macro != 0 && b->lpass.va_macro != 0 &&

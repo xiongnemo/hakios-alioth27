@@ -59,6 +59,9 @@ enum {
 	HAKIOS_HAS_CAMERA_SM7325   = 1u << 10,  /* cameras on an SM7325's camera blocks, powered by a PM8008, wired as
 	                                         * the board's camera { } says (board/camera.c) */
 	HAKIOS_HAS_WIFI_WCN6750    = 1u << 11,  /* a WCN6750 radio on the SoC's own Wi-Fi DSP (board/wifi.c) */
+	HAKIOS_HAS_WIFI_QCA6390    = 1u << 27,  /* ... or a QCA6390 behind one of the SoC's PCIe ports instead (soc: pcie { }), wired as the
+	                                         * board's wifi { } says: the same driver (and board/wifi_qca6390.h); a board lists one of
+	                                         * the two */
 	HAKIOS_HAS_MIC_WCD938X     = 1u << 12,  /* the microphones on a WCD938x codec, through the audio DSP (board/mic.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN_UART = 1u << 17, /* Qualcomm Bluetooth over a GENI UART (board/bt_uart.c) */
 	HAKIOS_HAS_MODEM_SM7325    = 1u << 18,  /* an SM7325's modem, its packet engine and the SIM as this phone has them
@@ -193,6 +196,22 @@ struct hakios_board {
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
 		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2];
 	} smmu;
+
+	/*
+	 * The PCIe port the Wi-Fi radio is behind (soc: pcie { }): the port's blocks, and where the global clock controller
+	 * (clocks { } gcc) has what switches it, as offsets
+	 */
+	struct {
+		uint32_t parf, phy, dbi, atu;   /* Qualcomm's part of the port, its PHY, its own registers, its address translation */
+		uint32_t config, bar;           /* where the device's configuration space and its registers are to be seen */
+		uint32_t gdscr, reset, phy_reset;       /* its power domain, and the resets of the port and of its PHY */
+		uint32_t aux_rcg, refgen_rcg;   /* the sources of its auxiliary clock and of its PHY's reference */
+		uint32_t refclk_branch, refgen_branch, tbu_branch[2];   /* the device's reference clock, the PHY's, the SMMU's two for it */
+		uint32_t branch[6];             /* clocks switched by votes: slave Q2A, slave AXI, master AXI, configuration AHB, auxiliary, PIPE */
+		uint32_t vote_register;
+		uint8_t vote[6];                /* ... and each one's bit there, in the same order */
+		uint32_t msi_register, msi_spi; /* what a device writes to to raise an interrupt, and the first of the 32 SPIs it can raise */
+	} pcie;
 
 	/* the camera subsystem's blocks (soc: camera { }) */
 	struct {
@@ -393,12 +412,19 @@ struct hakios_board {
 
 	/* the Wi-Fi radio (board: wifi { }), for the driver's layer under it (board/lx.c) */
 	struct {
-		uint32_t radio_model;           /* which radio: 0 a WCN6750 on the SoC's own bus, 1 a WCN6855 on PCIe */
+		uint32_t radio_model;           /* which radio: 0 a WCN6750 on the SoC's own bus, 1 a WCN6855 on PCIe, 2 a QCA6390 there */
 		uint32_t early_pool_mb;         /* memory in one piece kept for the radio's driver from early on; 0: none */
 		uint32_t dsp_memory, dsp_memory_size;   /* the Wi-Fi DSP's reserved memory, for a radio on the SoC's own DSP */
 		int16_t pin[3];                 /* the radio's enable, Bluetooth's reset and its sw-ctrl; -1: not said */
 		char supply[3][8];              /* RPMh's names of the radio's vdd-cx-mx, 1.8 V and 1.3 V; "": not said */
 		const char *board_data, *regdb; /* the radio's board data and regulatory database, in fw-wifi/ */
+		/* a QCA6390 (board/wifi_qca6390.h): its enable, and the PCIe port's reset, clock request and wake for it ... */
+		uint8_t enable, perst, clkreq, wake;
+		uint8_t rail_count;             /* ... the supplies it and the port's PHY run from, by RPMh's names, in millivolts ... */
+		const char *rail[8];
+		uint16_t rail_mv[8];
+		const char *firmware;           /* ... and the small image's directory with its files: its firmware's name, and the ... */
+		const char *image, *m3;         /* ... program for its smallest sleep; the board data and the database above are there too */
 	} wifi;
 
 	/* the cameras as the phone has them wired (board: camera { } and its sensor@N { }) */

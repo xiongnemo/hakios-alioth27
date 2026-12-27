@@ -38,6 +38,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `slpi` | `rpmh { }`; `ipc { }`; `smmu { }` | `slpi { }`: `firmware`, `memory`, `memory-size` | `slpi=1 sensors=1 slpi_step=1 surveys the sensor DSP; slpi_step=4 to 8 starts it and reads its sensors` |
 | `haptic-aw8697` | `pins { }` | `haptic { }`: `sda`, `scl`, `reset`, `interrupt`, `f0-calibration` | `haptic=N` |
 | `speaker-cs35l41` | `pins { }`; `smmu { }`: `audio-stream` | `speaker { }`: `sda`, `scl`, `addresses`, `interrupts`, `sound-pins`, `sound-function`, `mi2s`, `mi2s-line`, `reset` | `speaker_probe=N looks; sound=N with adsp=1` |
+| `wifi-qca6390` | `pcie { }`; `clocks { }`; `rpmh { }`; `pins { }`; `smmu { }`: `wifi-stream` | `wifi { }`: `radio-model`, `enable`, `perst`, `clkreq`, `wake`, `rails`, `rails-mv`, `firmware`, `image`, `m3` | `wifi_step=1 looks; wifi_step=2 to 5 goes on by steps, to a scan; wifi=1 is all of it for Darwin` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
