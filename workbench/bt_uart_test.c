@@ -105,6 +105,110 @@ namesake_looked(struct spmi_peripheral *p __unused, uint8_t reg __unused)
 	namesake_reads++;
 }
 
+/* Synthetic Hastings TLVs and controller responses. The two packing
+ * choices share the same byte stream. No file from a phone is used. */
+static const char *trial;
+static bool k_fw, k_fast, k_bad_baud, k_fast_reject, k_fw_ok;
+static unsigned k_post, k_fast_commands, k_lookups, k_acks;
+static uint8_t pristine[500];
+
+static bool
+trial_is(const char *name)
+{
+	return trial && !strcmp(trial, name);
+}
+
+static void
+k40_files(void)
+{
+	fw[0].name = "qca6390-bt/htbtfw20.tlv";
+	fw[1].name = "qca6390-bt/htnv20.bin";
+	fw[0].size = 486; /* Last segment is full and must still receive its ACK. */
+	fw[0].mode = trial_is("k_fw_all") ? 0 : 3;
+	fw[1].size = sizeof(pristine);
+	firmware_files();
+	fw[0].file[16] = 0x10;
+	fw[0].file[17] = fw[0].file[18] = 0;
+	fw[0].file[19] = 2;
+	uint8_t *n = fw[1].file;
+	/* HCI (3), deep sleep (1), then an unrelated record (456). */
+	memset(n+4, 0, 41);
+	n[4] = 17; n[6] = 3; n[16] = 5; n[17] = 10; n[18] = 42;
+	n[19] = 27; n[21] = 1; n[31] = 0x24;
+	n[32] = 40; n[34] = 200; n[35] = 1;
+	if (trial_is("k_fw_missing")) fw[1].there = false;
+	if (trial_is("k_fw_nopatch")) fw[0].there = false;
+	if (trial_is("k_fw_badrom")) fw[0].file[19]++;
+	if (trial_is("k_fw_badmode")) fw[0].file[14] = 7;
+	if (trial_is("k_fw_short")) fw[0].file[1]--;
+	if (trial_is("k_fw_overrun")) n[34]++;
+	if (trial_is("k_fw_dup")) n[32] = 17;
+	if (trial_is("k_fw_no_sleep")) n[19] = 31;
+	if (trial_is("k_fw_no_hci")) n[4] = 31;
+	if (trial_is("k_fw_reject")) refuse_segment = 1;
+	memcpy(pristine, n, sizeof(pristine));
+}
+
+static void
+k40_peer(void)
+{
+	static const uint8_t local[] = { 4, 14, 12, 1, 1, 16, 0, 9, 0, 0, 9, 29, 0, 1, 2 };
+	static const uint8_t rom[] = { 4, 14, 18, 1, 0, 0xfc, 0, 0x19, 0, 16, 0, 0, 0, 1, 0, 0, 2, 0, 2, 10, 64 };
+	static const uint8_t reset[] = { 4, 14, 4, 1, 3, 12, 0 };
+	static const uint8_t addr[] = { 4, 14, 10, 1, 9, 16, 0, 0xab, 0xcd, 0xef, 1, 2, 3 };
+	fifo_words = 0;
+	engine[0x610 / 4] = 1;
+	if (tx_size == 1 && tx[0] == 0xfc) {
+		k_acks++;
+		return;
+	}
+	rx_pos = rx_size = 0;
+	CHECK(tx_size >= 4 && tx[0] == 1, "H4 command");
+	unsigned op = tx[1] | (unsigned)tx[2] << 8;
+	if (op == 0xfc48) {
+		CHECK(k_fast && !segments_seen && k_fast_commands == 0 && tx_size == 5 && tx[4] == 14 &&
+		    engine[0x2ac/4] == 0x80000002u, "request 3 Mbaud only while RFR is held");
+		k_fast_commands++;
+		return;
+	}
+	if (op == 0xfc00) {
+		CHECK(k_fast && k_fast_commands == 1 && !segments_seen && tx_size == 5 && tx[4] == 0x19 &&
+		    read_starts == 3 && rx_cancels == 2 && engine[0x25c/4] == 0 && engine[0x2ac/4] == 0 &&
+		    engine[0x48/4] == 17 && engine[0x4c/4] == 17 && clocks[b->bluetooth.clock_source/4+2] == 4,
+		    "re-identify at 48 MHz / 16 with flow control before any segment");
+		k_fast_commands++;
+		memcpy(rx, rom, sizeof(rom));
+		rx_size = sizeof(rom);
+		if (k_fast_reject) rx[17]++;
+		return;
+	}
+	CHECK(firmware_done && tx_size == 4, "post commands follow both files");
+	switch (k_post++) {
+	case 0:
+		CHECK(op == 0x0c03, "post reset");
+		memcpy(rx, reset, sizeof(reset));
+		rx_size = sizeof(reset);
+		if (trial_is("k_fw_reset")) rx[6] = 1;
+		break;
+	case 1:
+		CHECK(op == 0x1001, "post local version");
+		if (trial_is("k_fw_ibs")) rx[rx_size++] = 0xfd;
+		memcpy(rx+rx_size, local, sizeof(local));
+		rx_size += sizeof(local);
+		if (trial_is("k_fw_cold")) {
+			rx[13] = 0x2b;
+			rx[14] = 0xd;
+		}
+		break;
+	default:
+		CHECK(op == 0x1009 && k_post == 3, "only one Read_BD_ADDR");
+		memcpy(rx, addr, sizeof(addr));
+		rx_size = sizeof(addr);
+		if (trial_is("k_fw_addr")) rx[2]--;
+		break;
+	}
+}
+
 static void
 peer(void)
 {
@@ -115,6 +219,11 @@ peer(void)
 	static const uint8_t complete[] = { 4, 0x0e, 16, 1, 0, 0xfc, 0, 0x50, 0x77, 0, 0, 0x34, 0x12, 0x78, 0x56, 0x44, 0x33, 0x22, 0x11 };
 	bool loopback = (engine[0x22c / 4] & 1) != 0;
 	if (tx_size >= 6 && tx[0] == 1 && tx[1] == 0x00 && tx[2] == 0xfc && tx[4] == 0x1e) {
+		if (k_fw) {
+			CHECK(tx_commands == 3 && (!k_fast || k_fast_commands == 2), "ROM identity before TLV");
+			CHECK(rx_pos == rx_size, "previous segment consumed");
+			fifo_words = 0;
+		}
 		/* a segment of the firmware: kept as the file it is part of, answered when the file's mode or its end says */
 		unsigned length = tx[5];
 
@@ -139,12 +248,22 @@ peer(void)
 				rx_size = sizeof(yes);
 				answers_given++;
 			}
+			if (k_fw && rx_size) {
+				uint8_t cc[] = { 4, 14, 5, 1, 0, 0xfc, rx[5], 0x1e };
+				if (trial_is("k_fw_bad_ack")) cc[7] = 0x19;
+				memcpy(rx, cc, sizeof(cc));
+				rx_size = sizeof(cc);
+			}
 			rx_pos = 0;
 			segments_seen++;
 			fw_now += last;
 			firmware_done = fw_now == 2 || (fw_now == 1 && !fw[1].there);
 		}
 		engine[0x610 / 4] = 1;
+		return;
+	}
+	if (k_fw && !loopback && tx_commands >= 3) {
+		k40_peer();
 		return;
 	}
 	if (firmware_done && tx_size == sizeof(reset_cmd) && memcmp(tx, reset_cmd, sizeof(reset_cmd)) == 0) {
@@ -338,7 +457,11 @@ hakios_test_rd(vm_offset_t address)
 			static unsigned looks;
 			unsigned words = fifo_words;
 
-			fifo_words -= fifo_words > 0 && ++looks % 4 == 0;
+			if (k_fw && tx_commands >= 3) {
+				if (!trial_is("k_fw_stall")) fifo_words -= fifo_words < 4 ? fifo_words : 4;
+			} else {
+				fifo_words -= fifo_words > 0 && ++looks % 4 == 0;
+			}
 			return words;
 		}
 		if (reg == 0x610 && done_after > 0) {
@@ -404,7 +527,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 			engine[0x610 / 4] |= value == 1u << 2 ? 1u << 4 : 1u << 5;     /* (cancelled, or aborted) */
 			fifo_words = 0;
 		} else if (reg == 0x630) {
-			CHECK(value == ((1u << 27) | (b->bluetooth.enable_gpio ? 0x80 : 0)), "UART RX opcode");
+			CHECK(value == ((1u << 27) | (b->bluetooth.enable_gpio && !(k_fast && read_starts == 2) ? 0x80 : 0)), "UART RX opcode");
 			read_starts++;
 		} else if (reg == 0x634) {
 			CHECK(value == 1u << 2 || value == 2, "RX cancel or cleanup abort");
@@ -509,9 +632,13 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys __unused, vm_size_t size __unused) 
 const uint8_t *
 hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out)
 {
-	(void)disk_out;
+	if (k_fw) {
+		CHECK(tx_commands == 3 && !k_wrong && !strcmp(dir, "fw"), "private files only after ROM confirmation");
+		k_lookups++;
+	}
 	for (unsigned i = 0; i < 2; i++) {
-		if (fw[i].there && strcmp(dir, b->bluetooth.firmware) == 0 && strcmp(name, fw[i].name) == 0) {
+		if (fw[i].there && strcmp(dir, k_fw ? "fw" : b->bluetooth.firmware) == 0 && strcmp(name, fw[i].name) == 0) {
+			if (disk_out) *disk_out = i && trial_is("k_fw_split") ? 0 : 1;
 			*size = fw[i].size;
 			return fw[i].file;
 		}
@@ -768,18 +895,25 @@ k40_probe(const char *scenario)
 	    "K40 QUP6 and distinct enables");
 	bool vote = !strcmp(scenario, "k_vote"), busy = !strcmp(scenario, "k_busy");
 	bool stuck = !strcmp(scenario, "k_stuck"), held = !strcmp(scenario, "k_held");
-	bool rom = !strncmp(scenario, "k_rom", 5);
+	trial = scenario;
+	k_fw = !strncmp(scenario, "k_fw", 4);
+	k_fast = !strncmp(scenario, "k_fw_fast", 9);
+	k_fast_reject = trial_is("k_fw_fast_reject");
+	k_bad_baud = trial_is("k_fw_bad_baud");
+	k_fw_ok = trial_is("k_fw") || trial_is("k_fw_all") || trial_is("k_fw_ibs") ||
+	    trial_is("k_fw_byte") || trial_is("k_fw_fast") || trial_is("k_fw_fast_byte");
+	bool rom = k_fw || !strncmp(scenario, "k_rom", 5);
 	bool occupied = !strcmp(scenario, "k_rom_owned");
 	bool foreign = !strcmp(scenario, "k_rom_foreign");
 	k_mux = !strcmp(scenario, "k_rom_mux");
 	k_pin = !strcmp(scenario, "k_rom_pin");
-	k_byte = !strncmp(scenario, "k_rom_byte", 10);
+	k_byte = !strncmp(scenario, "k_rom_byte", 10) || trial_is("k_fw_byte") || trial_is("k_fw_fast_byte");
 	k_latch = !strcmp(scenario, "k_rom_byte_latch");
 	k_partial = !strcmp(scenario, "k_rom_partial") || !strcmp(scenario, "k_rom_byte_partial");
 	k_vendor = !strcmp(scenario, "k_rom_vendor");
 	k_opcode = !strcmp(scenario, "k_rom_opcode");
 	k_extra = !strcmp(scenario, "k_rom_extra") || !strcmp(scenario, "k_rom_byte_extra");
-	k_wrong = !strcmp(scenario, "k_rom_wrong");
+	k_wrong = !strcmp(scenario, "k_rom_wrong") || trial_is("k_fw_identity");
 	short_version = !strcmp(scenario, "k_rom_short");
 	bad_reset = !strcmp(scenario, "k_rom_reset");
 	silent = !strcmp(scenario, "k_rom_silent");
@@ -805,13 +939,21 @@ k40_probe(const char *scenario)
 	bool off = !strcmp(scenario, "k_off") || !strcmp(scenario, "k_invalid");
 	bool missing = !strcmp(scenario, "k_missing") || !strcmp(scenario, "k_rom_missing");
 	clocks_off_until_voted = writes || !strcmp(scenario, "k_halted");
-	boot_args = !strcmp(scenario, "k_invalid") ? "bt_step=5 touchscreen=0 wifi=0" : off ? "bt=2" : touch ? "bt_step=3 touchscreen=1 wifi=0" : wifi ? "bt_step=2 touchscreen=0 wifi=1" :
+	boot_args = !strcmp(scenario, "k_invalid") ? "bt_step=6 touchscreen=0 wifi=0" : off ? "bt=2" : touch ? "bt_step=3 touchscreen=1 wifi=0" : wifi ? "bt_step=2 touchscreen=0 wifi=1" :
 	    pci ? "bt_step=2 touchscreen=0 wifi=0 wifi_step=2" : implicit ? "bt_step=2" :
 	    k_byte ? "bt_step=4 touchscreen=0 wifi=0 bt_rx_byte=1" : rom ? "bt_step=4 touchscreen=0 wifi=0" : loop ? "bt_step=3 touchscreen=0 wifi=0" : writes ? "bt_step=2 touchscreen=0 wifi=0" : "bt_step=1";
+	char options[112];
+	if (k_fw) {
+		k40_files();
+		snprintf(options, sizeof(options), "bt_step=5 touchscreen=0 wifi=0 bt_rx_byte=%u%s", (unsigned)k_byte,
+		    k_bad_baud ? " bt_baud=9600" : k_fast ? " bt_baud=3000000" : "");
+		boot_args = options;
+	}
 	tlmm_model_at(0x0f900000);
 	model.cfg[16] = model.cfg[17] = model.cfg[19] = model.cfg[21] = 1;
 	model.cfg[18] = foreign ? 8 : 3;
 	model.io[21] = occupied ? 2 : 0;
+	if (k_fast) engine[0x2ac/4] = 1;
 	clocks[b->bluetooth.clock_source / 4 + 1] = 0x100000;
 	struct resource list[4];
 	empty();
@@ -827,9 +969,9 @@ k40_probe(const char *scenario)
 			usleep(1000);
 		}
 		bool stop = missing || garbled || busy || stuck || held || k_dropped || k_sticky ||
-		    (rom && strcmp(scenario, "k_rom") && strcmp(scenario, "k_rom_byte"));
+		    (rom && !k_fw_ok && strcmp(scenario, "k_rom") && strcmp(scenario, "k_rom_byte"));
 		char expected[64];
-		snprintf(expected, sizeof(expected), "bt6390: step %u %s", rom ? 4 : loop ? 3 : writes ? 2 : 1, stop ? "stopped" : "done");
+		snprintf(expected, sizeof(expected), "bt6390: step %u %s", k_fw ? 5 : rom ? 4 : loop ? 3 : writes ? 2 : 1, stop ? "stopped" : "done");
 		CHECK(logged(expected) && (logged("restore failed") == rcg_stuck), "result: %s", log_text);
 		CHECK(!loop || missing || (logged(garbled ? "loopback mismatch" : "loopback 5/5") && loopbacks == 1), "loop result");
 		CHECK(clocks[b->bluetooth.vote_register / 4] == initial && clocks[b->bluetooth.clocks[1] / 4] == 2 &&
@@ -838,7 +980,7 @@ k40_probe(const char *scenario)
 		if (rom) {
 			bool early = missing || occupied || foreign;
 			bool powered = !(early || rcg_stuck || k_source || rsc.busy || k_latch);
-			CHECK(k40_rcg == (early ? 0u : rcg_stuck ? 5u : 10u), "clock switching confined to the version step");
+			CHECK(k40_rcg == (early ? 0u : rcg_stuck ? 5u : k_fast ? 15u : 10u), "clock switching confined to the version step");
 			CHECK(rcg_stuck || clocks[b->bluetooth.clock_source / 4 + 1] == 0x100000, "previous rate restored");
 			CHECK(k_enable == (unsigned)powered && rpmh_count == (powered ? 8u : 0u), "supplies and enable sequence");
 			CHECK(tx_commands == (!powered || k_mux || k_pin ? 0u : silent || bad_reset || k_partial ? 1u : k_vendor ? 2u : 3u),
@@ -846,6 +988,30 @@ k40_probe(const char *scenario)
 			CHECK(model.cfg[21] == 1 && model.io[21] == (occupied ? 2u : 0) && model.cfg[18] == (foreign ? 8u : 3) &&
 			    model.cfg[16] == 1 && model.cfg[17] == 1 && model.cfg[19] == 1 && !model.drove_wrong, "pins restored");
 			CHECK(!rsc.elsewhere && !rsc.changed_while_sent && !rpmh_locks && !spmi_locks, "no shared transport damage");
+			if (k_fw) {
+				CHECK(!trial_is("k_fw_stall") || logged("stopped at segment 1/2"), "bounded FIFO timeout");
+				CHECK(k_lookups == (k_wrong || k_bad_baud ? 0u : 2u), "both private files or neither");
+				CHECK(k_fast_commands == (k_fast ? 2u : 0u) && engine[0x2ac/4] == (unsigned)k_fast, "RFR restored");
+				CHECK(!memcmp(pristine, fw[1].file, sizeof(pristine)), "image stays untouched");
+				CHECK(k_acks == (unsigned)trial_is("k_fw_ibs"), "IBS wake acknowledged");
+				CHECK(logged("address present, 6 bytes") == k_fw_ok && !logged("ab cd ef") && !logged("ab:cd:ef"),
+				    "never log address bytes");
+				if (k_fw_ok) {
+					CHECK(fw_now == 2 && segments_seen == 5 && answers_given == (fw[0].mode ? 4u : 5u) &&
+					    k_post == 3 && !memcmp(fw[0].file, fw[0].came, fw[0].size), "whole patch and exact answer count");
+					pristine[16] |= 128;
+					pristine[17] = k_fast ? 14 : 0;
+					pristine[31] |= 1;
+					CHECK(!memcmp(pristine, fw[1].came, sizeof(pristine)), "only HCI/IBS and sleep fields changed");
+				} else if (trial_is("k_fw_reject") || trial_is("k_fw_bad_ack")) {
+					CHECK(segments_seen == 2 && !k_post, "no NVM after failed last patch ACK");
+				} else if (trial_is("k_fw_reset") || trial_is("k_fw_cold") || trial_is("k_fw_addr")) {
+					CHECK(k_post == (trial_is("k_fw_reset") ? 1u : trial_is("k_fw_cold") ? 2u : 3u),
+					    "stop at first failed post command");
+				} else {
+					CHECK(!segments_seen && !k_post, "no download on bad identity, pair, tag or speed");
+				}
+			}
 			CHECK(!k_byte || (engine[0x284 / 4] == 0 && engine[0x288 / 4] == 0 &&
 			    logged(k_latch ? "packing did not latch" : "ROM RX one byte per word")), "RX selection and restore");
 			CHECK(!tx_commands || (logged("reset-low enable_io=") && logged("reset-high enable_io=")), "reset samples");
@@ -883,6 +1049,10 @@ main(int argc, char **argv)
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
 	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice", "k_off", "k_halted", "k_idle", "k_missing",
 	    "k_vote", "k_held", "k_busy", "k_stuck", "k_loop", "k_bad_loop", "k_dropped", "k_sticky", "k_touch", "k_wifi", "k_pci", "k_implicit", "k_invalid",
+	    "k_fw", "k_fw_byte", "k_fw_all", "k_fw_ibs", "k_fw_fast", "k_fw_fast_byte", "k_fw_fast_reject",
+	    "k_fw_stall", "k_fw_identity", "k_fw_missing", "k_fw_nopatch", "k_fw_split", "k_fw_badrom", "k_fw_badmode", "k_fw_short",
+	    "k_fw_overrun", "k_fw_dup", "k_fw_no_sleep", "k_fw_no_hci", "k_fw_reject", "k_fw_bad_ack",
+	    "k_fw_reset", "k_fw_cold", "k_fw_addr", "k_fw_bad_baud",
 	    "k_rom_byte", "k_rom_byte_extra", "k_rom_byte_partial", "k_rom_byte_latch",
 	    "k_rom", "k_rom_missing", "k_rom_owned", "k_rom_foreign", "k_rom_mux", "k_rom_pin", "k_rom_vendor", "k_rom_opcode",
 	    "k_rom_extra", "k_rom_wrong", "k_rom_short", "k_rom_reset", "k_rom_silent", "k_rom_partial", "k_rom_stuck", "k_rom_rate", "k_rom_busy" };

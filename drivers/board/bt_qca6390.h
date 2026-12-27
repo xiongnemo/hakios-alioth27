@@ -149,8 +149,7 @@ bt6390_loopback(void)
 	return ok;
 }
 
-/* The H4 Reset and version commands fit in the FIFO in one go. There is no
- * firmware transfer, discovery, pairing or hand-off to the system here. */
+/* The H4 Reset and version commands fit in the FIFO in one go. */
 static bool bt6390_pins, bt6390_source;
 
 /* GPLL0 even at 300 MHz times 384 / 15625 gives 7.3728 MHz. Do not
@@ -229,6 +228,8 @@ bt6390_command(uint16_t opcode, bool version, uint8_t event[258])
 	return size;
 }
 
+#include "bt_qca6390_fw.h"
+
 static bool
 bt6390_rom(void)
 {
@@ -268,7 +269,7 @@ bt6390_rom(void)
 	wr(SE(0x4c), 0x41);
 	rsc_base = ml_io_map(b->rpmh.rsc, 0x10000);
 	hakios_say("bt6390: 115200, four RPMh votes held to reset, sideband untouched\n");
-	/* Boot-arg bt_rx_byte=1 tests one byte per receive word during the alioth ROM probe only (step 4, default off). */
+	/* Boot-arg bt_rx_byte=1 tests one byte per receive word on the external UART during alioth probes 4 and 5 (default off). */
 	int32_t byte_rx = 0;
 	PE_parse_boot_argn("bt_rx_byte", &byte_rx, sizeof(byte_rx));
 	if (byte_rx == 1) {
@@ -311,9 +312,10 @@ bt6390_rom(void)
 	}
 	wr(SE(0x648), ~0u);
 	wr(SE(0x630), START | 0x80);
-	if (bt6390_command(0x0c03, false, event) != 7 ||
-	    bt6390_command(0x1001, false, event) != 15 || event[11] != 29 || event[12] != 0 ||
-	    bt6390_command(0xfc00, true, event) != 21 || event[7] != 0x19 ||
+	bool local = bt6390_command(0x0c03, false, event) == 7 &&
+	    bt6390_command(0x1001, false, event) == 15 && event[11] == 29 && !event[12];
+	uint16_t subversion = local ? (uint16_t)(event[13] | (unsigned)event[14] << 8) : 0;
+	if (!local || bt6390_command(0xfc00, true, event) != 21 || event[7] != 0x19 ||
 	    rx_left || (rd(SE(0x804)) & 0x1ffffff)) {
 		bt6390_lines("command-end");
 		if (bt6390_live()) {
@@ -324,7 +326,8 @@ bt6390_rom(void)
 	}
 	uint32_t product = little32(event + 9), rom = event[15] | (uint32_t)event[16] << 8, soc = little32(event + 17);
 	hakios_say("bt6390: product %#x ROM %#x SoC %#x\n", product, rom, soc);
-	return product == 0x10 && rom == 0x200 && soc == 0x400a0200;
+	if (product != 0x10 || rom != 0x200 || soc != 0x400a0200) return false;
+	return bt6390_step == 4 || bt6390_firmware(subversion);
 }
 
 /* Also called at loader return with interrupts off. Never use the UART if
@@ -359,6 +362,10 @@ bt6390_cleanup(void)
 				for (unsigned i = 0; i < BT6390_COUNT; i++) {
 					wr(SE(bt6390_regs[i]), bt6390_saved[i]);
 				}
+				if (bt6390_fast_trial) {
+					wr(SE(0x2ac), bt6390_manual_rfr);
+					ok &= rd(SE(0x2ac)) == bt6390_manual_rfr;
+				}
 				wr(SE(0x618), ~0u);
 				wr(SE(0x648), ~0u);
 			} else {
@@ -367,6 +374,7 @@ bt6390_cleanup(void)
 		} else {
 			ok = false;
 		}
+		bt6390_fast_trial = false;
 		bt6390_byte_rx = false;
 		bt6390_configured = false;
 	}
@@ -414,7 +422,7 @@ bt6390_thread(__unused void *arg, __unused wait_result_t result)
 	if (ok && bt6390_step >= 3) {
 		ok = bt6390_loopback();
 	}
-	if (ok && bt6390_step == 4) {
+	if (ok && bt6390_step >= 4) {
 		ok = bt6390_rom();
 	}
 	if (bt6390_active) {
@@ -432,8 +440,8 @@ bt6390_init(void)
 	const struct hakios_board *b = hakios_board();
 	unsigned step = 0;
 	thread_t thread;
-	/* Boot-arg bt_step=1 inspects alioth's QCA6390 pins, supplies and clocks without writes, 2 temporarily votes for QUP6, 3 adds internal UART loopback, 4 powers the controller for a ROM version check (radio votes held to reset). For 2 to 4 set touchscreen=0 and wifi=0 without wifi_step. */
-	if (!PE_parse_boot_argn("bt_step", &step, sizeof(step)) || step == 0 || step > 4) {
+	/* Boot-arg bt_step=1 inspects alioth's QCA6390 pins, supplies and clocks without writes, 2 temporarily votes for QUP6, 3 adds internal UART loopback, 4 checks the ROM, 5 loads the private patch and NVM in RAM and checks HCI, then powers down (votes held to reset). For 2 to 5 set touchscreen=0 and wifi=0 without wifi_step. */
+	if (!PE_parse_boot_argn("bt_step", &step, sizeof(step)) || step == 0 || step > 5) {
 		return;
 	}
 	if (!b || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250") ||

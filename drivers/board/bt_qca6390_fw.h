@@ -1,0 +1,237 @@
+/*
+ * QCA6390 (Hastings) ROM download on the K40. Included by bt_qca6390.h.
+ * The temporary controller belongs to the probe until its common rollback.
+ * No vendor files or device addresses are built into the driver.
+ */
+#define BT6390_PATCH "qca6390-bt/htbtfw20.tlv"
+#define BT6390_NVM   "qca6390-bt/htnv20.bin"
+#define BT6390_FAST  3000000u
+#define BT6390_BAUD_CODE 14u
+
+/* The firmware file in the image may be mapped in place. Patch only this
+ * private copy, and only after checking all lengths and both tag locations.
+ * A single probe owns QUP6. Never put this much storage on the kernel stack. */
+static bool bt6390_fast_trial;
+static uint32_t bt6390_manual_rfr;
+static uint8_t bt6390_config[8192];
+
+static bool
+bt6390_tags(const uint8_t *file, uint32_t size, unsigned baud)
+{
+	unsigned hci = 0, sleep = 0;
+	for (unsigned pos = 4; pos < size;) {
+		if (size - pos < 12) return false;
+		unsigned id = file[pos] | (unsigned)file[pos+1] << 8;
+		unsigned n = file[pos+2] | (unsigned)file[pos+3] << 8;
+		pos += 12;
+		if (n > size - pos || (id == 2 && n != 6)) return false;
+		if (id == 17) {
+			if (n < 3 || hci) return false;
+			hci = pos;
+		} else if (id == 27) {
+			if (!n || sleep) return false;
+			sleep = pos;
+		}
+		pos += n;
+	}
+	if (!hci || !sleep) return false;
+	memcpy(bt6390_config, file, size);
+	/* As in Linux drivers/bluetooth/btqca.c, tags 17 and 27. Hastings
+	 * keeps the UART rate in byte one, beside the IBS enable flag. */
+	bt6390_config[hci] |= 0x80;
+	bt6390_config[hci+1] = baud == BT6390_FAST ? BT6390_BAUD_CODE : 0;
+	bt6390_config[sleep] |= 1;
+	return true;
+}
+
+/* This UART packs just one byte per TX word even with packed RX. Refill
+ * only the space reported free. A stalled CTS or clock loss aborts the
+ * entire probe, never retry a partially transmitted command. */
+static bool
+bt6390_write(const uint8_t *bytes, unsigned length)
+{
+	if (!bt6390_live() || !length || length > BT_QCA_COMMAND_MOST ||
+	    !wait_clear(SE(0x40), 1, 500) || (rd(SE(0x800)) & 0xfffffff)) return false;
+	unsigned depth = (rd(SE(0xe24)) >> 16) & 63;
+	if (!depth) return false;
+	wr(SE(0x618), ~0u);
+	wr(SE(0x270), length);
+	wr(SE(0x600), START);
+	uint64_t until = now_us() + 100000;
+	unsigned sent = 0;
+	while (bt6390_live() && now_us() < until) {
+		uint32_t irq = rd(SE(0x610));
+		if (irq & M_ERRORS) return false;
+		if (irq & M_DONE) return sent == length;
+		unsigned used = rd(SE(0x800)) & 0xfffffff;
+		if (used > depth) return false;
+		for (; used < depth && sent < length; used++) wr(SE(0x700), bytes[sent++]);
+		/* With the slow ROM UART a full FIFO takes over a millisecond
+		 * to empty. Yield during the long download. Keep the response
+		 * edge short for byte-wide RX, especially at 3 Mbaud. */
+		if (used == depth && sent < length && !bt6390_fast_trial) {
+			sleep_us(250);
+		} else {
+			spin_us(5);
+		}
+	}
+	return false;
+}
+
+/* IBS bytes belong only between H4 frames. Acknowledge a wake before
+ * consuming the response. Log no received data, even for a malformed
+ * Read_BD_ADDR response. All skipped indications share one deadline. */
+static int
+bt6390_event(uint8_t *event, uint64_t until)
+{
+	for (unsigned tries = 0; tries < 16 && now_us() < until; tries++) {
+		if (!receive_byte(event, until)) return 0;
+		if (event[0] == 0xfd) {
+			const uint8_t wake_ack = 0xfc;
+			if (!bt6390_write(&wake_ack, 1)) return 0;
+			continue;
+		}
+		if (event[0] == 0xfe || event[0] == 0xfc) continue;
+		if (event[0] != 4 || !receive_byte(event+1, until) || !receive_byte(event+2, until)) return 0;
+		unsigned n = 3u + event[2];
+		for (unsigned i = 3; i < n; i++) {
+			if (!receive_byte(event+i, until)) return 0;
+		}
+		return (int)n;
+	}
+	return 0;
+}
+
+static bool
+bt6390_complete(const uint8_t *e, unsigned n, unsigned opcode)
+{
+	return n >= 7 && e[1] == 0x0e && e[3] && (e[4] | (unsigned)e[5] << 8) == opcode && !e[6];
+}
+
+static bool
+bt6390_send_file(const uint8_t *file, uint32_t size, uint8_t mode)
+{
+	uint8_t cmd[BT_QCA_COMMAND_MOST], e[258];
+	uint32_t count = bt_qca_segments(size);
+	for (uint32_t i = 0; i < count; i++) {
+		unsigned bytes = bt_qca_segment(cmd, sizeof(cmd), file, size, i);
+		bool ack = bt_qca_answered(mode, size, i);
+		bool ok = bt6390_write(cmd, bytes);
+		if (ok && ack) {
+			int n = bt6390_event(e, now_us() + 2000000);
+			/* Hastings echoes the subcommand in Command Complete.
+			 * Older vendor events use response type 4. */
+			ok = (n == 8 && bt6390_complete(e, n, BT_QCA_OPCODE) && e[7] == BT_QCA_TLV_REQUEST) ||
+			    (n == 6 && e[1] == 0xff && !e[3] && e[4] == 4 && !e[5]);
+		}
+		if (!ok) {
+			hakios_say("bt6390: TLV %u stopped at segment %u/%u ack=%u\n", file[0], i+1, count, ack);
+			return false;
+		}
+	}
+	hakios_say("bt6390: TLV %u sent %u bytes in %u segments mode=%u\n", file[0], size, count, mode);
+	return true;
+}
+
+/* Switch only after the ROM is identified at 115200. Hold RFR not-ready
+ * across the change and restart RX with hardware flow control. Recheck the
+ * same ROM at the new rate before giving it a single byte of the patch. */
+static bool
+bt6390_fast(void)
+{
+	const uint8_t change[] = { 1, 0x48, 0xfc, 1, BT6390_BAUD_CODE };
+	const uint8_t version[] = { 1, 0, 0xfc, 1, 0x19 };
+	uint8_t e[258];
+	if (!bt6390_live()) return false;
+	bt6390_manual_rfr = rd(SE(0x2ac));
+	bt6390_fast_trial = true;
+	wr(SE(0x2ac), 0x80000002u);
+	if (rd(SE(0x2ac)) != 0x80000002u) return false;
+	if (!bt6390_write(change, sizeof(change))) return false;
+	sleep_ms(10);
+	if (!bt6390_live()) return false;
+	wr(SE(0x634), 4);
+	if (!wait_clear(SE(0x40), 0x1001, 500)) return false;
+	unsigned words = rd(SE(0x804)) & 0x1ffffff;
+	if (words > ((rd(SE(0xe28)) >> 16) & 63)) return false;
+	while (words--) (void)rd(SE(0x780));
+	rx_left = 0;
+	/* SM8250 GPLL0 even at 300 MHz, 4/25 for 48 MHz, 16 samples/bit. */
+	const uint32_t rate[] = { saved_rcg[0], 0x2601, 4, ~21u & 0xffff, ~25u & 0xffff };
+	if (!bt6390_rate(rate) || !bt6390_live()) return false;
+	wr(SE(0x48), 0x11);
+	wr(SE(0x4c), 0x11);
+	wr(SE(0x25c), 0);     /* CTS unmasked */
+	wr(SE(0x648), ~0u);
+	wr(SE(0x630), START);
+	wr(SE(0x2ac), 0);
+	if (rd(SE(0x48)) != 0x11 || rd(SE(0x4c)) != 0x11 || (rd(SE(0x25c)) & 2) ||
+	    rd(SE(0x2ac)) || !bt6390_write(version, sizeof(version))) return false;
+	uint64_t until = now_us() + 500000;
+	int n = bt6390_event(e, until);
+	if (bt6390_complete(e, n, 0xfc48)) n = bt6390_event(e, until);
+	return n == 21 && bt6390_complete(e, n, BT_QCA_OPCODE) && e[7] == 0x19 &&
+	    little32(e+9) == 0x10 && e[15] == 0 && e[16] == 2 && little32(e+17) == 0x400a0200;
+}
+
+static bool
+bt6390_probe_command(uint16_t op, uint8_t e[258], unsigned length)
+{
+	const uint8_t h4[] = { 1, (uint8_t)op, (uint8_t)(op >> 8), 0 };
+	return bt6390_write(h4, sizeof(h4)) && bt6390_event(e, now_us() + 2000000) == (int)length &&
+	    bt6390_complete(e, length, op);
+}
+
+static bool
+bt6390_firmware(uint16_t cold_subversion)
+{
+	uint8_t e[258];
+	uint64_t plen = 0, nlen = 0;
+	int pd = -1, nd = -1;
+	unsigned baud = 115200;
+	/* Boot-arg bt_baud=3000000 enables the K40 UART rate and flow-control trial during Bluetooth firmware download (default 115200). */
+	PE_parse_boot_argn("bt_baud", &baud, sizeof(baud));
+	if (baud != 115200 && baud != BT6390_FAST) {
+		hakios_say("bt6390: unsupported baud\n");
+		return false;
+	}
+	const uint8_t *patch = hakios_image_file("fw", BT6390_PATCH, &plen, &pd);
+	const uint8_t *nvm = hakios_image_file("fw", BT6390_NVM, &nlen, &nd);
+	if (!patch || !nvm) {
+		if (!patch) hakios_say("bt6390: missing fw/" BT6390_PATCH "\n");
+		if (!nvm) hakios_say("bt6390: missing fw/" BT6390_NVM "\n");
+		return false;
+	}
+	if (pd < 0 || nd != pd || plen < 28 || plen > 512 * 1024 || nlen < 4 || nlen > sizeof(bt6390_config) ||
+	    (little32(patch) >> 8) != plen - 4 || (little32(nvm) >> 8) != nlen - 4) {
+		hakios_say("bt6390: invalid file pair\n");
+		return false;
+	}
+	struct bt_qca_file p = bt_qca_identify(patch, (uint32_t)plen);
+	if (p.kind != BT_QCA_PATCH || p.product != 0x10 || p.rom_build != 0x200 ||
+	    (patch[14] != 0 && patch[14] != 3) || bt_qca_identify(nvm, (uint32_t)nlen).kind != BT_QCA_NVM ||
+	    !bt6390_tags(nvm, (uint32_t)nlen, baud)) {
+		hakios_say("bt6390: incompatible patch or NVM\n");
+		return false;
+	}
+	if (baud == BT6390_FAST && !bt6390_fast()) {
+		hakios_say("bt6390: new rate unconfirmed\n");
+		return false;
+	}
+	hakios_say("bt6390: firmware UART=%u flow=%u\n", baud, baud == BT6390_FAST);
+	if (!bt6390_send_file(patch, (uint32_t)plen, p.mode)) return false;
+	sleep_ms(10);
+	if (!bt6390_send_file(bt6390_config, (uint32_t)nlen, BT_QCA_ANSWERS_ALL)) return false;
+	if (!bt6390_probe_command(0x0c03, e, 7) || !bt6390_probe_command(0x1001, e, 15) ||
+	    e[11] != 29 || e[12] != 0 || (e[13] | (unsigned)e[14] << 8) == cold_subversion) {
+		hakios_say("bt6390: patched version not confirmed\n");
+		return false;
+	}
+	hakios_say("bt6390: reset complete, firmware running at %u\n", baud);
+	if (!bt6390_probe_command(0x1009, e, 13)) {
+		hakios_say("bt6390: address reply missing or malformed\n");
+		return false;
+	}
+	hakios_say("bt6390: address present, 6 bytes\n");
+	return true;
+}
