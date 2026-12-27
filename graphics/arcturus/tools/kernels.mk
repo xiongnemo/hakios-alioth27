@@ -111,8 +111,9 @@ KERNEL_BC        = $(patsubst tools/kernels/%.ll,out/host/kernels/%.bc,$(KERNEL_
 # the symbol table and constants needed to compile them together.
 LINK_SCOPE_LL    = $(addprefix tools/kernels/linked_fc_,fs.ll green.ll blue.ll)
 # Packing runs in the driver's compiler before ir3. The standalone fixture writer has no such pass.
-PACKED_LL        = $(addprefix tools/kernels/vary_many_,vs.ll fs.ll)
-KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL) $(PACKED_LL),$(KERNEL_LL)))
+# Likewise, the driver's barrier-local lowering is absent in the fixture writer.
+DRIVER_LL        = $(addprefix tools/kernels/,vary_many_vs.ll vary_many_fs.ll barrier_array.ll)
+KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL) $(DRIVER_LL),$(KERNEL_LL)))
 
 out/host/ir3-dump/ir3_cmdline.c: tools/mesa/ir3-dump.patch $(IR3_CMDLINE_C)
 	@mkdir -p $(dir $@)

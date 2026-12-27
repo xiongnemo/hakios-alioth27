@@ -681,6 +681,34 @@ bool scratchToLocal(nir_shader* nir) {
     return true;
 }
 
+// For a workgroup barrier, ir3 must fit all waves of the largest
+// allowed workgroup concurrently (ir3_ra.c: calc_limit_pressure_for_cs_with_barrier).
+// An indirect register array is pinned as a whole. Once it exceeds the
+// per-thread budget no spill can make room for it. Keep one vec4 for the
+// spill base and scalar operands, and use ir3's normal private-memory path
+// for oversized indirect locals, including those made by splitLocals.
+static void lowerBarrierArrays(nir_shader* nir, const ir3_compiler* compiler) {
+    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.workgroup_size_variable ||
+        !compiler->has_pvtmem) return;
+    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+        nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            const auto* in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_barrier || nir_intrinsic_execution_scope(in) < SCOPE_WORKGROUP) continue;
+            const unsigned lanes = compiler->threadsize_base * compiler->wave_granularity;
+            if (!lanes || !compiler->max_variable_workgroup_size) return;
+            const unsigned groups = DIV_ROUND_UP(compiler->max_variable_workgroup_size, lanes);
+            const unsigned vec4s = compiler->reg_size_vec4 / groups;
+            // The two supported chips use a whole number of double-sized wave pairs.
+            const unsigned bytes = vec4s > 1 ? (vec4s - 1) * 16 : 0;
+            if (bytes < 256)
+                nir_lower_vars_to_scratch(nir, nir_var_function_temp, bytes,
+                                          glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+            return;
+        }
+    }
+}
+
 // Keep this opt-in per process. The ordinary variant keeps its existing
 // keys, including seeds prepared for the system compositor.
 constexpr uint32_t kSplitLocalsTag = 0x53504c36u;
@@ -1272,6 +1300,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     scratchToLocal(nir);
     t.begin(Phases::Finalize);
     ir3_finalize_nir(compiler, &nirOptions, nir);
+    lowerBarrierArrays(nir, compiler);
     t.begin(Phases::Post);
     if (!lowerFbRead(nir, t.fbTargets, t.fbSamples, why)) return false;
 

@@ -1288,6 +1288,14 @@ static std::unique_ptr<CompiledKernel> checkAirKernel(const char* entry) {
     return k;
 }
 
+TEST(compiler_workgroup_barrier_keeps_room_for_an_indexed_local) {
+    if (!hasCompiler()) return;
+    auto k = checkAirKernel("barrier_array");
+    if (!k) return;
+    CHECK(k->kernel.localSizeVariable);
+    if (ARCTURUS_ENGINE_CHIP == 650) CHECK(k->kernel.pvtmemSize >= 32 * 4);
+}
+
 TEST(compiler_narrow_count_id) {
     if (hasCompiler()) checkAirKernel("narrow_count_id");
 }
