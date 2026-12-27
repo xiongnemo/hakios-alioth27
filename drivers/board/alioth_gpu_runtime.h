@@ -44,16 +44,26 @@ alioth_frame_hz(void)
 	return __atomic_load_n(&alioth_panel_fast, __ATOMIC_ACQUIRE) ? 120 : 60;
 }
 
+static bool dvfs_live(void);
+
 static void
 alioth_frame_done(uint32_t fence, uint64_t ticks)
 {
 	unsigned slot = fence % GPU_TIMES;
 	if (!fence || frame_jobs[slot].fence != fence) return;
 	frame_jobs[slot].fence = 0;
-	if (dvfs.policy.locked || dvfs.transitions != frame_jobs[slot].generation ||
-	    ticks > 19200u * ALIOTH_GPU_TIMEOUT_MS) return;
 	uint64_t ms = now_us() / 1000;
-	if (ms - frame_jobs[slot].issued_ms > ALIOTH_GPU_TIMEOUT_MS) return;
+	bool valid = !dvfs.policy.locked && dvfs.transitions == frame_jobs[slot].generation &&
+	    ticks <= 19200u * ALIOTH_GPU_TIMEOUT_MS && ms - frame_jobs[slot].issued_ms <= ALIOTH_GPU_TIMEOUT_MS;
+	if (alioth_frame_log) {
+		/* Last verified GX clock, not a fresh count. A vote anywhere
+		 * between tagging and collection makes attribution ambiguous,
+		 * even if two votes returned to the original level. */
+		bool known = valid && dvfs_live() && dvfs.confirmed && dvfs.measured;
+		hakios_tl("tl: GX %u hz=%u level=%u gen=%u\n", fence, known ? dvfs.measured : 0,
+		    known ? dvfs.confirmed : 0, dvfs.transitions);
+	}
+	if (!alioth_frame_enabled || !valid) return;
 	unsigned us = (unsigned)(ticks * 10 / 192);
 	/* The old maximum can age out just before the poll. Preserve the
 	 * latest qualifying completion without refreshing it on a cheap job. */
@@ -92,6 +102,7 @@ alioth_runtime_start(const struct hakios_board *b)
 	}
 	dvfs.touch_enabled = mode == ALIOTH_GPU_LOAD && alioth_runtime_touch_requested();
 	alioth_frame_enabled = mode == ALIOTH_GPU_LOAD && gpu_exact && alioth_runtime_frame_requested();
+	alioth_frame_log = alioth_runtime_log_hz();
 	dvfs.confirmed = 1;
 	dvfs.measured = gpu_opp.measured_hz;
 	__atomic_store_n(&dvfs_last_hz, dvfs.measured, __ATOMIC_RELEASE);

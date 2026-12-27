@@ -72,6 +72,7 @@
  *   adreno_gov=N       K40 only, 0 keeps the boot clock, 1 requests a fixed row, 2 follows load (normal GPU service default).
  *                      Explicit modes 1 and 2 require alioth_gpu_guard=1 plus adreno_max and start at 305 MHz.
  *   adreno_frame=1    K40 load mode, use completed compositor GPU durations to step up and hold for 300 ms (board policy default, 0 disables).
+ *   gpu_log_hz=1     K40 with exact timings and GPU logging, report the last verified Hz per compositor job (0 if uncertain, off by default).
  *   adreno_max=1..5    limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth (board policy defaults to 5).
  *   adreno_touch=1    lets a real finger request the current thermal ceiling for 500 ms in load mode (off by default)
  *   adreno_speed=N     step 17 asks the GMU for entry N in the board's speeds-khz list (counting from 1),
@@ -3832,7 +3833,7 @@ static uint64_t dvfs_ticks;             /* command processor ticks, never reset 
 static uint32_t dvfs_last_hz;
 static bool dvfs_armed, dvfs_blocked;
 static void alioth_runtime_fault(void);
-static bool alioth_frame_enabled, alioth_panel_fast;
+static bool alioth_frame_enabled, alioth_frame_log, alioth_panel_fast;
 static void alioth_frame_done(uint32_t fence, uint64_t ticks);
 static void alioth_frame_tag(uint32_t fence, bool compositor);
 static bool alioth_frame_submit(void);
@@ -4397,7 +4398,7 @@ gpu_times(void)
 			}
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
-			if (alioth_frame_enabled) alioth_frame_done(gpu_timed, ticks);
+			if (alioth_frame_enabled || alioth_frame_log) alioth_frame_done(gpu_timed, ticks);
 			dvfs_ticks += ticks;
 			gpu_timed_count++;
 		}
@@ -4507,7 +4508,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;
 	}
-	if (alioth_frame_enabled) alioth_frame_tag(gpu_fence, compositor);
+	if (alioth_frame_enabled || alioth_frame_log) alioth_frame_tag(gpu_fence, compositor);
 	ring_time(gpu_fence, 0);
 	ring_command(CP_EVENT_WRITE, 1);
 	ring(EVENT_INVALIDATE_DEPTH);
@@ -4942,6 +4943,13 @@ alioth_hfi_sample(uint64_t now_ms, bool fresh_pair, bool report)
 		bzero(count, sizeof(count));
 		consecutive = longest = 0;
 	}
+}
+
+static bool
+alioth_runtime_log_hz(void)
+{
+	uint32_t trace = 0;
+	return gpu_log && gpu_exact && PE_parse_boot_argn("gpu_log_hz", &trace, sizeof(trace)) && trace == 1;
 }
 
 static bool

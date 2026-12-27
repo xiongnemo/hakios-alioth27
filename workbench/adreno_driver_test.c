@@ -180,7 +180,15 @@ bool HakiosGPUStart(void) { return false; }
 void HakiosGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
 int hakios_gpu_memory_report(char *out, size_t room) { if (room > 0) { out[0] = 0; } return 0; }
-void hakios_tl(const char *format __unused, ...) {}
+static char clock_line[192];
+void
+hakios_tl(const char *format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	vsnprintf(clock_line, sizeof(clock_line), format, args);
+	va_end(args);
+}
 
 /* the small image's files: none, unless a scenario puts one there */
 static const uint8_t *image_data;
@@ -1728,6 +1736,70 @@ service_run(const char *args, bool enabled)
 	    "a lost sensor still locks at a measured floor and reports the failure");
 }
 
+static void
+clock_trace(bool fixed, bool exact, bool timeline, bool requested)
+{
+	uint32_t *scratch = gpu_hfi_start_args(fixed ?
+	    "gpu=1 alioth_gpu_guard=1 adreno_gov=1 adreno_max=2 gpu_log_hz=1" :
+	    requested ? "gpu=1 gpu_log_hz=1" : "gpu=1");
+	if (failures) return;
+	speed_bin = 2;
+	cmd_model = true;
+	cmd_us = 0;
+	gpu_log = timeline;
+	gpu_exact = exact;
+	clock_test.scenario = CLOCK_FRAME;
+	observe_write = runtime_clock_write;
+	observe_read = runtime_clock_read;
+	alioth_runtime_start(hakios_board());
+	gpu_opp_service(true);
+	uint32_t *done = &scratch[GPU_FENCE_AT / 4];
+	volatile uint64_t *t = (volatile uint64_t *)((vm_offset_t)scratch + GPU_TIMES_AT);
+	CHECK(alioth_frame_log == (timeline && exact && requested), "explicit exact trace only");
+	CHECK(alioth_frame_enabled == (!fixed && exact), "logging never enables frame votes");
+	if (!alioth_frame_log) return;
+	gpu_fence = *done = 1;
+	gpu_timed = 1;
+	runtime_clock_tick(250);
+	CHECK(dvfs.confirmed == (fixed ? 2u : 1u), "verified starting level");
+	cmd_us = 260000;
+	alioth_frame_tag(2, true);
+	t[4] = 100;
+	t[5] = 100 + 192000;
+	gpu_fence = *done = 2;
+	cmd_us = 271000;
+	unsigned before = write_count;
+	gpu_times();
+	char expected[192];
+	snprintf(expected, sizeof(expected), "tl: GX 2 hz=%u level=%u gen=%u\n", dvfs.measured, fixed ? 2 : 1, fixed ? 1 : 0);
+	CHECK(!strcmp(clock_line, expected) && before == write_count && dvfs.measured,
+	    "fence has its confirmed rate without a counter write");
+	CHECK(frame_peak_us == (fixed ? 0u : 10000u), "fixed trace cannot vote");
+	clock_line[0] = 0;
+	alioth_frame_done(2, 100);
+	alioth_frame_tag(3, false);
+	alioth_frame_done(3, 100);
+	CHECK(!clock_line[0], "no duplicates or background jobs");
+	alioth_frame_tag(4, true);
+	dvfs.transitions += 2;
+	alioth_frame_done(4, 100);
+	CHECK(strstr(clock_line, "tl: GX 4 hz=0 level=0 gen="), "a rate round trip cannot be counted as stable");
+	alioth_frame_tag(5, true);
+	cmd_us += 201000;
+	alioth_frame_done(5, 100);
+	CHECK(strstr(clock_line, "tl: GX 5 hz=0 level=0 gen="), "unknown when stale");
+	alioth_frame_tag(6, true);
+	dvfs.policy.locked = true;
+	alioth_frame_done(6, 100);
+	CHECK(strstr(clock_line, "tl: GX 6 hz=0 level=0 gen="), "unknown after failure");
+}
+
+static void dvfs_trace(void) { clock_trace(false, true, true, true); }
+static void dvfs_trace_fixed(void) { clock_trace(true, true, true, true); }
+static void dvfs_trace_off(void) { clock_trace(false, true, true, false); }
+static void dvfs_trace_no_log(void) { clock_trace(false, true, false, true); }
+static void dvfs_trace_inexact(void) { clock_trace(false, false, true, true); }
+
 static void dvfs_default(void) { service_run("gpu=1", true); }
 static void dvfs_disabled(void) { service_run("gpu=1 adreno_gov=0", false); }
 
@@ -2357,6 +2429,9 @@ main(int argc, char **argv)
 		{ "hfi_repeat_ok", hfi_repeat_ok }, { "hfi_repeat_late", hfi_repeat_late },
 		{ "hfi_repeat_unread", hfi_repeat_unread }, { "hfi_repeat_drained", hfi_repeat_drained },
 		{ "hfi_repeat_panic", hfi_repeat_panic },
+		{ "dvfs_trace", dvfs_trace }, { "dvfs_trace_fixed", dvfs_trace_fixed },
+		{ "dvfs_trace_off", dvfs_trace_off }, { "dvfs_trace_no_log", dvfs_trace_no_log },
+		{ "dvfs_trace_inexact", dvfs_trace_inexact },
 		{ "dvfs_default", dvfs_default }, { "dvfs_disabled", dvfs_disabled }, { "dvfs_overrides", dvfs_overrides },
 		{ "dvfs_fixed", dvfs_fixed }, { "dvfs_floor", dvfs_floor },
 		{ "dvfs_load", dvfs_load }, { "dvfs_busy", dvfs_busy },
