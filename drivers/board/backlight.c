@@ -48,6 +48,7 @@
  *   bl_dsi=ADDRESS     the DSI controller's registers (physical)
  *   bl_min= bl_max=    the panel's numbers for the lowest and the highest brightness
  *   bl_bytes=1|2       how many bytes the panel's 0x51 takes; bl_le=1: least significant first
+ *   bl_lp=0|1          the command at the DSI's high speed or in its low power mode
  *   bl_level=N         the level at boot (default 600)
  *   bl_auto=1          automatic brightness from the start
  *   bl_floor=N         backend soft: what is kept of a pixel at level 0, of 256 (default 24)
@@ -94,6 +95,7 @@ struct bl_profile {
 	uint32_t raw_restore;           /* what the panel is left at for the loader (qcom,mdss-brightness-init-level) */
 	uint8_t bytes;                  /* 0x51 takes 1 or 2 bytes */
 	bool little_endian;             /* (2 bytes) least significant first: no qcom,mdss-dsi-bl-inverted-dbv */
+	bool low_power;                 /* commands in the DSI's low power mode (default: at high speed) */
 	bool video_mode;                /* a video-mode panel: commands go between frames */
 	/* the clocks the DSI controller's registers need (the same chain as the display scan) */
 	uint32_t gcc, gcc_disp_ahb_cbcr;
@@ -134,6 +136,7 @@ bl_choose(void)
 		profile.raw_restore = board->backlight.raw_restore;
 		profile.bytes = board->backlight.bytes;
 		profile.little_endian = board->backlight.lsb_first != 0;
+		profile.low_power = board->backlight.low_power != 0;
 		profile.video_mode = board->backlight.video_mode != 0;
 		profile.gcc = board->clocks.gcc;
 		profile.gcc_disp_ahb_cbcr = board->clocks.gcc_disp_ahb_cbcr;
@@ -162,6 +165,9 @@ bl_choose(void)
 	}
 	if (PE_parse_boot_argn("bl_le", &value, sizeof(value))) {
 		profile.little_endian = value != 0;
+	}
+	if (PE_parse_boot_argn("bl_lp", &value, sizeof(value))) {
+		profile.low_power = value != 0;
 	}
 	if (mode == 0) {
 		profile.backend = BL_NONE;
@@ -417,13 +423,14 @@ dcs_send(uint32_t raw)
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 1);
 	delay(1);
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
-	/* the command into the FIFO, then the length, embedded mode, high speed, this controller alone, and go */
+	/* the command into the FIFO, then the length, embedded mode, the panel's speed, this controller alone, and go */
 	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, TPG_CMD_DMA_FIFO);
 	for (unsigned i = 0; i < n; i++) {
 		wr(dsi + DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, words[i]);
 	}
 	dma_control = found_dma_control;
-	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED);
+	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED |
+	    (profile.low_power ? DMA_CTRL_LOW_POWER : 0));
 	wr(dsi + DSI_DMA_CMD_LENGTH, length);
 	wr(dsi + DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
 	sent = int_wait(INT_CMD_DMA_DONE, 20000);
@@ -744,9 +751,10 @@ hakios_backlight_init(void)
 			profile.backend = BL_NONE;
 			return;
 		}
-		say("backlight: dcs: the panel's brightness is ours: %u to %u, %u byte%s%s, %s mode\n", profile.raw_min,
+		say("backlight: dcs: the panel's brightness is ours: %u to %u, %u byte%s%s, %s mode%s\n", profile.raw_min,
 		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s", profile.bytes == 2 ?
-		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command");
+		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command",
+		    profile.low_power ? ", low power commands" : "");
 	}
 	if (profile.backend == BL_NONE) {
 		return;

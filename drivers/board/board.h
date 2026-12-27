@@ -138,6 +138,7 @@ struct hakios_board {
 		uint8_t video_mode;             /* a video-mode panel: commands go between frames */
 		uint8_t bytes;                  /* DCS 0x51 takes 1 or 2 bytes */
 		uint8_t lsb_first;              /* (2 bytes) least significant first */
+		uint8_t low_power;              /* the panel's commands go in the DSI's low power mode, not at high speed */
 		uint32_t dsi;                   /* the DSI controller's registers */
 		uint32_t raw_min, raw_max;      /* the panel's numbers for the lowest and highest brightness */
 		uint32_t raw_restore;           /* what the panel is left at for the loader */

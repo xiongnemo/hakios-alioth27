@@ -46,6 +46,7 @@
 		// restore = <307>;             // qcom,mdss-brightness-init-level: the panel is left at this for the loader
 		// bytes = <2>;                 // 2 when max is above 255
 		// byte-order = "msb-first";    // "msb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv, else "lsb-first"
+		// low-power;                   // only for a panel that takes its commands in the DSI's low power mode
 	};
 
 	// Holding the processors back when hot (Documentation/thermal.md). Leave the section out until thermal { } and

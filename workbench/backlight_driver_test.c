@@ -28,6 +28,7 @@ struct dsi_model {
 	bool deaf;                      /* never says a command was sent */
 	unsigned deaf_for;              /* ... or not for so many commands, from the next on */
 	bool erring;                    /* every command ends with the error bit (INT_CTRL bit 24) set */
+	bool low_power_panel;           /* the panel takes its commands in low power mode */
 	unsigned reads_since_clear;     /* (video mode: a frame ends a few reads after VIDEO_DONE was cleared) */
 	unsigned busy_reads;            /* (command mode: so many reads of STATUS busy after a command) */
 	/* what the panel was sent */
@@ -43,7 +44,7 @@ struct dsi_model {
 
 struct clock_model {
 	uint32_t gcc_disp_ahb, gdsc, ahb;
-	uint32_t gdsc_offset, ahb_offset;
+	uint32_t gdsc_offset, ahb_offset, gcc_offset;
 	bool ahb_stuck;                         /* the display registers' clock does not come on when asked */
 } c;
 
@@ -74,8 +75,9 @@ model_trigger(void)
 	if ((m.dma_ctrl & (1u << 28)) == 0 || (m.dma_ctrl & (3u << 30)) != 0) {
 		model_error("triggered without embedded mode, or broadcast");
 	}
-	if (m.dma_ctrl & (1u << 26)) {
-		model_error("triggered in low power mode: a panel takes its brightness at high speed");
+	if (((m.dma_ctrl & (1u << 26)) != 0) != m.low_power_panel) {
+		model_error(m.low_power_panel ? "triggered at high speed: this panel takes its brightness in low power mode" :
+		    "triggered in low power mode: a panel takes its brightness at high speed");
 	}
 	/* a command goes between two frames: after one's end (video), not while one is on its way (command) */
 	if ((m.ctrl & 2) && !(m.int_status & 0x10000)) {
@@ -149,7 +151,7 @@ hakios_test_rd(vm_offset_t a)
 		default: return 0;
 		}
 	}
-	if (a == GCC_BASE + 0x27004) {
+	if (a == GCC_BASE + c.gcc_offset) {
 		return c.gcc_disp_ahb;
 	}
 	if (a == DISPCC_BASE + c.gdsc_offset) {
@@ -216,7 +218,7 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 			return;
 		}
 	}
-	if (a == GCC_BASE + 0x27004) {
+	if (a == GCC_BASE + c.gcc_offset) {
 		c.gcc_disp_ahb = v;
 		return;
 	}
@@ -281,8 +283,9 @@ phone(const char *name, bool video)
 	c.gcc_disp_ahb = 0x8000000b & ~1u;      /* (as the firmware leaves it: asked off) */
 	c.gdsc = 0x80000000;
 	c.ahb = 0x80000000;                     /* off */
-	c.gdsc_offset = strcmp(name, "phone-cmd") == 0 ? 0x3000 : 0x1004;
-	c.ahb_offset = strcmp(name, "phone-cmd") == 0 ? 0x2080 : 0x1050;
+	c.gcc_offset = strcmp(name, "alioth") == 0 ? 0xb00c : 0x27004;
+	c.gdsc_offset = strcmp(name, "phone-cmd") == 0 || strcmp(name, "alioth") == 0 ? 0x3000 : 0x1004;
+	c.ahb_offset = strcmp(name, "phone-cmd") == 0 || strcmp(name, "alioth") == 0 ? 0x2080 : 0x1050;
 }
 
 static void
@@ -321,6 +324,31 @@ command_panel(void)
 	CHECK(m.errors == 0, "%s", m.error);
 	hakios_backlight_quiesce();
 	CHECK(last_sent() == 0x133, "left at the init level for the loader: %u", last_sent());
+}
+
+/* the K40's own board: DSI 2.4, its commands in low power mode and the most significant byte first */
+static void
+alioth_panel(void)
+{
+	phone("alioth", false);
+	m.version = 0x20040000;
+	m.low_power_panel = true;
+	m.dma_ctrl = 0x14000000;                /* as its firmware leaves it: embedded, low power */
+	boot_args = "backlight=2 bl_level=300";
+	hakios_backlight_init();
+	CHECK(logged(": 1 to 2047, 2 bytes MSB first, command mode, low power commands"), "the profile said: %s", log_text);
+	WAIT_FOR(m.sent_n >= 1, 1000);
+	CHECK(m.sent_n >= 1 && last_sent() == bl_level_to_raw(300, 1, 2047), "boot level sent: %u", last_sent());
+	set("level", 1000);
+	WAIT_FOR(last_sent() == 2047, 2000);
+	settle();
+	for (unsigned i = 0; i < m.sent_n; i++) {
+		CHECK(m.sent[i] >= 1 && m.sent[i] <= 2047, "command %u: %u", i, m.sent[i]);
+	}
+	CHECK(m.errors == 0, "each in low power mode: %s", m.error);
+	CHECK(m.dma_ctrl == 0x14000000, "the setup as the firmware left it: %#x", m.dma_ctrl);
+	hakios_backlight_quiesce();
+	CHECK(last_sent() == 175 && m.errors == 0, "left for the loader: %u, %s", last_sent(), m.error);
 }
 
 /* what the firmware left in the controller's setup for commands is put aside for a command and put back */
@@ -928,7 +956,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "command_panel", command_panel }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
+		{ "command_panel", command_panel }, { "alioth_panel", alioth_panel }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
 		{ "controller_2_2", controller_2_2 }, { "controller_2_1", controller_2_1 },
 		{ "controller_off", controller_off }, { "panel_of_the_other_mode", panel_of_the_other_mode }, { "video_panel", video_panel }, { "look_only", look_only }, { "look_only_clocks_off", look_only_clocks_off },
 		{ "off_by_default", off_by_default }, { "display_unpowered", display_unpowered },

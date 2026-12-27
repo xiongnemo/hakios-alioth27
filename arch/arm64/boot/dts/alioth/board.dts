@@ -30,15 +30,19 @@
 		flip-region = <0x2300000>;
 	};
 
-	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
+	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode.
+	// As the 16.5 port gives this panel its brightness every day (alioth_dsi.c, AppleARMBacklight): 0x51 with the most
+	// significant byte first (the generator had it the other way round), in low power mode; 175 is the level that port
+	// leaves for the loader (the firmware's own 307 is bright for a picture that stands still).
 	backlight {
 		type = "dcs";
 		panel-mode = "command";
 		min = <1>;
 		max = <2047>;
-		restore = <307>;
+		restore = <175>;
 		bytes = <2>;
-		byte-order = "lsb-first";
+		byte-order = "msb-first";
+		low-power;
 	};
 
 	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the peripheral's
