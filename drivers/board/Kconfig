@@ -240,7 +240,8 @@ config QCOM_SLPI
 	default y
 	help
 	  Read the sensor DSP's shared tables on alioth with slpi=1 sensors=1 slpi_step=1. Step 2 also checks
-	  the firmware layout in the small RAM disk. Neither step starts a DSP or enables sensors.
+	  the firmware layout in the small RAM disk. Step 3 validates the local sensor catalogue.
+	  No step starts a DSP or enables sensors.
 
 config AUDIO_DSP
 	bool "The audio DSP: sound, the microphones, the battery's details"

@@ -1,0 +1,367 @@
+/*
+ * The SSC protocol on a fake QRTR port. All ids and samples below are synthetic.
+ * Neither a DSP nor a kernel worker starts. Run ssc_test SCENARIO.
+ */
+#include "fakekernel.h"
+#include "board/ssc.c"
+
+static int failures;
+#define CHECK(cond) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #cond); } } while (0)
+
+enum { LIGHT = HAKIOS_MOTION_LIGHT, ACCEL = HAKIOS_MOTION_ACCEL, GYRO = HAKIOS_MOTION_GYRO };
+struct hakios_qrtr_port { unsigned live; };
+static struct hakios_qrtr_port endpoint;
+static hakios_qrtr_receive_t receive;
+static hakios_qrtr_server_t server;
+static uint8_t sent[224];
+static size_t sent_size;
+static unsigned sends, opens, closes, reports;
+static uint32_t light;
+static int lookup_error, send_error;
+static bool inline_reply;
+
+void
+hakios_als_report(uint32_t millilux, const char *source)
+{
+	CHECK(!strcmp(source, "slpi"));
+	light = millilux;
+	reports++;
+}
+
+static void
+answer(unsigned result, unsigned hub_result)
+{
+	uint8_t reply[] = { 2, sent[1], sent[2], 0x20, 0, 25, 0, 2, 4, 0, result, 0, 0, 0,
+	    0x10, 8, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0x11, 4, 0, hub_result, 0, 0, 0 };
+
+	receive(NULL, 5, 8, reply, sizeof(reply));
+}
+
+static struct hakios_qrtr_port *
+open_port(hakios_qrtr_receive_t incoming, hakios_qrtr_server_t notify, void *context)
+{
+	CHECK(!endpoint.live);
+	receive = incoming;
+	server = notify;
+	opens++;
+	endpoint.live = 1;
+	return &endpoint;
+}
+
+static int
+send_packet(struct hakios_qrtr_port *port, uint32_t node, uint32_t peer, const void *data, size_t length)
+{
+	CHECK(port == &endpoint && endpoint.live && node == 5 && peer == 8);
+	CHECK(length <= sizeof(sent));
+	if (length > sizeof(sent)) return EMSGSIZE;
+	memset(sent, 0, sizeof(sent));
+	memcpy(sent, data, length);
+	sent_size = length;
+	sends++;
+	if (inline_reply) answer(0, 0);
+	return send_error;
+}
+
+static int
+lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
+{
+	CHECK(port == &endpoint && endpoint.live && service == 400 && version == 1 && instance == 0);
+	server(NULL, true, 400, 1, 0, 5, 8);
+	return lookup_error;
+}
+
+static void
+close_port(struct hakios_qrtr_port *port)
+{
+	CHECK(port == &endpoint && endpoint.live);
+	endpoint.live = 0;
+	closes++;
+}
+
+static const struct hakios_qrtr_ops ops = { open_port, send_packet, lookup, close_port };
+
+/* Construct reports without the driver's encoder. The source is either the lookup service or a
+ * test sensor whose low half is id and whose high half is 0x20. */
+static uint8_t packet[256];
+static size_t
+event(unsigned id, unsigned message, const uint8_t *body, size_t n)
+{
+	uint8_t head[] = { 4, 0, 0, id ? 0x22 : 0x21, 0, 54 + n, 0, 1, 8, 0, 42, 0, 0, 0, 0, 0, 0, 0,
+	    2, 40 + n, 0, 38 + n, 0, 0x0a, 18, 9, id, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x20, 0, 0, 0, 0, 0, 0, 0,
+	    0x12, 16 + n, 0x0d, message & 255, message >> 8, 0, 0, 0x11, 6, 0, 0, 0, 0, 0, 0, 1, 0x1a, n };
+
+	CHECK(n < 100 && sizeof(head) == 61);
+	memcpy(packet, head, sizeof(head));
+	if (!id) {
+		memset(packet + 26, 0xab, 8);
+		memset(packet + 35, 0xab, 8);
+	}
+	memcpy(packet + sizeof(head), body, n);
+	return sizeof(head) + n;
+}
+
+static void
+deliver(unsigned id, unsigned message, const uint8_t *body, size_t n)
+{
+	size_t size = event(id, message, body, n);
+
+	receive(NULL, 5, 8, packet, size);
+}
+
+static void
+name(const char *type, unsigned id)
+{
+	uint8_t b[64] = { 10 }, entry[] = { 0x12, 18, 9, id, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x20, 0, 0, 0, 0, 0, 0, 0 };
+	size_t n = strlen(type);
+
+	b[1] = (uint8_t)n;
+	memcpy(b + 2, type, n);
+	memcpy(b + n + 2, entry, sizeof(entry));
+	deliver(0, 768, b, n + 2 + (id ? sizeof(entry) : 0));
+}
+
+/* Exact lookup datagram. SLPI uses one counted TLV. ADSP also asks for large reports. */
+static void
+wire_format(void)
+{
+	const uint8_t expected[] = {
+	    0, 1, 0, 0x20, 0, 59, 0, 1, 56, 0, 54, 0, 0x0a, 18,
+	    9, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+	    0x11, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+	    0x15, 0, 2, 0, 0, 0x1a, 4, 8, 1, 16, 0, 0x22, 21, 0x12, 19,
+	    10, 13, 'a','m','b','i','e','n','t','_','l','i','g','h','t', 16, 0, 24, 1
+	};
+	const uint8_t adsp[] = { 16, 1, 24, 1, 16, 1, 0, 1 };
+
+	wanted = 1u << LIGHT;
+	CHECK(hakios_ssc_slpi_open(&ops, 0) == 0);
+	CHECK(hakios_ssc_slpi_tick() == 0);
+	CHECK(sent_size == sizeof(expected) && !memcmp(expected, sent, sizeof(expected)));
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 1);
+	answer(0, 0);
+	name("ambient_light", 0);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 1 && ssc.motion.found == 0);
+	name("ambient_light", 7);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 2);
+	CHECK(sent_size == 45 && sent[15] == 7 && sent[24] == 32 && sent[33] == 2 && sent[34] == 2 && !sent[44]);
+	CHECK(!hub.enabled);
+	answer(0, 0);
+	CHECK(hub.enabled == 1u << LIGHT);
+	hakios_ssc_slpi_close();
+
+	ssc.port = ops.open(ssc_receive, ssc_server, NULL);
+	ssc.transport = &ops;
+	ssc.node = 5;
+	ssc.peer = 8;
+	CHECK(ask_lookup("ambient_light", true) == 0);
+	CHECK(sent_size == sizeof(expected) + 4 && sent[5] == 63 && !memcmp(sent + 7, expected + 7, sizeof(expected) - 11));
+	CHECK(!memcmp(sent + sent_size - sizeof(adsp), adsp, sizeof(adsp)));
+	hakios_ssc_dsp_down();
+}
+
+static void
+streams(void)
+{
+	uint8_t packed[] = { 10, 12, 0, 0, 0x80, 0x3f, 0, 0, 0, 0xc0, 0, 0, 0x40, 0x40, 16, 3 };
+	uint8_t single[] = { 13, 0, 0, 0x80, 0x3f, 13, 0, 0, 0, 0xc0, 13, 0, 0, 0x40, 0x40 };
+	const uint8_t freq[] = { 13, 0, 0, 0x48, 0x42 }, value[] = { 10, 4, 0, 0, 0x48, 0x41 };
+	struct hakios_motion_sample *a = &ssc.motion.sample[ACCEL];
+
+	CHECK(hakios_ssc_slpi_open(&ops, 100) == 0);
+	inline_reply = true;
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 1);
+	name("ambient_light", 0);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 2);
+	CHECK(sent_size == 58 && !memcmp(sent + 49, "accel\020\001\030\001", 9));
+	name("accel", 5);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 3);
+	CHECK(sent_size == 52 && sent[33] == 1 && sent[34] == 2 && !memcmp(sent + 47, freq, sizeof(freq)));
+	deliver(5, 768, freq, sizeof(freq));
+	CHECK(ssc.motion.rate[ACCEL] == 0x42480000 && ssc.motion.streaming == 1u << ACCEL);
+	for (unsigned j = 0; j < 33; j++) deliver(5, 1025, packed, sizeof(packed));
+	CHECK(a->count == 33 && a->hub_time == 0x0100000000000006ull && a->accuracy == 3);
+	CHECK(a->v[0] == 0x3f800000 && a->v[1] == 0xc0000000 && a->v[2] == 0x40400000);
+	CHECK(ssc.ring.count[ACCEL] == 33 && ssc.ring.sample[ACCEL][0].time == a->time && a->time);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 3);
+	name("ambient_light", 7);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 4);
+	CHECK(sent_size == 52 && !memcmp(sent + 47, "\015\000\000\310\102", 5));
+	deliver(7, 1025, value, sizeof(value));
+	CHECK(reports == 1 && light == 12500 && ssc.motion.sample[LIGHT].v[0] == 0x41480000);
+	wanted |= 1u << GYRO;
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 5 && !memcmp(sent + 49, "gyro\020\001\030\001", 8));
+	name("gyro", 6);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 6 && !memcmp(sent + 47, freq, sizeof(freq)));
+	deliver(6, 1025, single, sizeof(single));
+	CHECK(!memcmp(ssc.motion.sample[GYRO].v, a->v, sizeof(a->v)) && ssc.motion.sample[GYRO].accuracy == -1);
+	wanted &= ~(1u << GYRO);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 7 && sent_size == 45 && sent[33] == 10 && !sent[34]);
+	deliver(6, 1025, single, sizeof(single));
+	CHECK(!(ssc.motion.streaming & 1u << GYRO) && ssc.ring.count[GYRO] == 1);
+	hakios_ssc_slpi_close();
+}
+
+static void
+bad_frames(void)
+{
+	const uint8_t valid[] = { 13, 0, 0, 0x80, 0x3f };
+	const uint8_t broken[] = { 10, 5, 0, 0, 0x80, 0x3f, 0 };
+	const uint8_t tiny[] = { 13, 0, 0, 0, 1 }, infinity[] = { 13, 0, 0, 0x80, 0x7f };
+	uint8_t reply[] = { 2, 1, 0, 0x20, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0 };
+	size_t n;
+
+	wanted = 1u << LIGHT;
+	CHECK(hakios_ssc_slpi_open(&ops, 0) == 0);
+	CHECK(hakios_ssc_slpi_tick() == 0);
+	name("ambient_light", 3);
+	CHECK(ssc.motion.found == 0);
+	for (size_t i = 0; i < sizeof(reply); i++) receive(NULL, 5, 8, reply, i);
+	receive(NULL, 6, 8, reply, sizeof(reply));
+	receive(NULL, 5, 9, reply, sizeof(reply));
+	reply[1]++;
+	receive(NULL, 5, 8, reply, sizeof(reply));
+	reply[1]--;
+	reply[8]++;
+	receive(NULL, 5, 8, reply, sizeof(reply));
+	CHECK(!hub.subscribed && hub.pending == 512 && !ssc.motion.found);
+	answer(0, 0);
+	CHECK(ssc.motion.found == 1u << LIGHT && hakios_ssc_slpi_tick() == 0);
+	deliver(3, 1025, valid, sizeof(valid));
+	answer(0, 1);
+	CHECK(!hub.enabled && !reports && !ssc.motion.streaming);
+	hub.sensor[LIGHT].retry = 0;
+	CHECK(hakios_ssc_slpi_tick() == 0);
+	answer(0, 0);
+	name("accel", 5);
+	CHECK(ssc.motion.found == 1u << LIGHT);
+	deliver(4, 1025, valid, sizeof(valid));
+	deliver(3, 1025, broken, sizeof(broken));
+	deliver(3, 1025, infinity, sizeof(infinity));
+	n = event(3, 1025, valid, sizeof(valid));
+	for (size_t i = 0; i < n; i++) receive(NULL, 5, 8, packet, i);
+	const unsigned offsets[] = { 5, 10, 19, 21, 24, 25, 35, 44, 45, 50, 60 };
+	for (unsigned j = 0; j < sizeof(offsets) / sizeof(offsets[0]); j++) {
+		packet[offsets[j]]++;
+		receive(NULL, 5, 8, packet, n);
+		packet[offsets[j]]--;
+	}
+	CHECK(!reports && !ssc.ring.count[LIGHT] && !ssc.motion.streaming);
+	deliver(3, 1025, tiny, sizeof(tiny));
+	CHECK(reports == 1 && light == 0);
+	deliver(3, 1025, valid, sizeof(valid));
+	CHECK(reports == 2 && light == 1000);
+	server(NULL, false, 400, 1, 0, 9, 8);
+	CHECK(ssc.motion.streaming == 1u << LIGHT);
+	server(NULL, false, 400, 1, 0, 5, 8);
+	deliver(3, 1025, valid, sizeof(valid));
+	CHECK(!ssc.motion.found && !ssc.motion.streaming && !ssc.ring.count[LIGHT] && reports == 2);
+	server(NULL, true, 400, 1, 0, 5, 8);
+	CHECK(hakios_ssc_slpi_tick() == 0 && hub.pending == 512 && sent[1] == 4);
+	hakios_ssc_slpi_close();
+}
+
+/* One jumbo datagram with two samples and the source field last. */
+static void
+batch(void)
+{
+	const uint8_t v[] = { 10, 12, 0, 0, 0x80, 0x3f, 0, 0, 0, 0xc0, 0, 0, 0x40, 0x40 };
+	uint8_t id[20];
+	size_t n, record;
+
+	wanted = 1u << GYRO;
+	CHECK(hakios_ssc_slpi_open(&ops, 0) == 0);
+	server(NULL, false, 400, 1, 0, 5, 8);
+	server(NULL, true, 401, 1, 0, 5, 8);
+	CHECK(hakios_ssc_slpi_tick() == 0 && !sends);
+	server(NULL, true, 400, 2, 3, 5, 8);
+	inline_reply = true;
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 1);
+	name("gyro", 6);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 2);
+	n = event(6, 1025, v, sizeof(v));
+	record = n - 43;
+	memcpy(id, packet + 23, sizeof(id));
+	memmove(packet + 23, packet + 43, record);
+	memcpy(packet + 23 + record, packet + 23, record);
+	packet[23 + record + 8] = 7;
+	memcpy(packet + 23 + 2 * record, id, sizeof(id));
+	packet[5] += record;
+	packet[19] += record;
+	packet[21] += record;
+	receive(NULL, 5, 8, packet, n + record);
+	CHECK(ssc.ring.count[GYRO] == 2 && ssc.motion.sample[GYRO].hub_time == 0x0100000000000007ull);
+	packet[n + record] = 0;
+	packet[5]++;
+	packet[19]++;
+	packet[21]++;
+	receive(NULL, 5, 8, packet, n + record + 1);
+	CHECK(ssc.ring.count[GYRO] == 2);
+	hakios_ssc_slpi_close();
+}
+
+static void
+ownership(void)
+{
+	CHECK(hakios_ssc_slpi_tick() == ENXIO);
+	CHECK(hakios_ssc_slpi_open(NULL, 1) == EINVAL && hakios_ssc_slpi_open(&ops, 101) == EINVAL);
+	ssc.runs = true;
+	CHECK(hakios_ssc_slpi_open(&ops, 0) == EBUSY && !opens);
+	ssc.runs = false;
+	ssc.port = &endpoint;
+	CHECK(hakios_ssc_slpi_open(&ops, 0) == EBUSY && !opens);
+	ssc.port = NULL;
+	lookup_error = EIO;
+	CHECK(hakios_ssc_slpi_open(&ops, 1) == EIO && closes == 1 && !endpoint.live);
+	lookup_error = 0;
+	CHECK(hakios_ssc_slpi_open(&ops, 1) == 0);
+	CHECK(hakios_ssc_slpi_open(&ops, 2) == EBUSY && slpi.light_hz == 1 && opens == 2);
+	boot_args = "sensors=1";
+	hakios_ssc_dsp_up(&ops);
+	hakios_ssc_dsp_down();
+	CHECK(!ssc.runs && !ssc.port && endpoint.live && opens == 2 && closes == 1);
+	wanted = 1u << ACCEL;
+	send_error = EIO;
+	CHECK(hakios_ssc_slpi_tick() == EIO && !hub.pending && !hub.enabled);
+	send_error = 0;
+	hub.sensor[ACCEL].retry = 0;
+	CHECK(hakios_ssc_slpi_tick() == 0 && hub.pending == 512);
+	hub.deadline = 0;
+	CHECK(hakios_ssc_slpi_tick() == ETIMEDOUT && !hub.pending);
+	answer(0, 0);
+	CHECK(!hub.subscribed);
+	hub.sensor[ACCEL].retry = 0;
+	CHECK(hakios_ssc_slpi_tick() == 0);
+	name("accel", 5);
+	answer(1, 0);
+	CHECK(!ssc.motion.found && !hub.subscribed && !hub.enabled && !hub.sensor[ACCEL].low);
+	hakios_ssc_slpi_close();
+	hakios_ssc_slpi_close();
+	CHECK(opens == closes && !endpoint.live);
+	CHECK(hakios_ssc_slpi_open(&ops, 0) == 0);
+	CHECK(hakios_ssc_slpi_tick() == 0 && hub.pending == 512);
+	hakios_ssc_slpi_close();
+	CHECK(opens == closes && !endpoint.live && !hub.pending);
+}
+
+int
+main(int argc, char **argv)
+{
+	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "wire_format", wire_format }, { "streams", streams }, { "bad_frames", bad_frames },
+		{ "batch", batch }, { "ownership", ownership },
+	};
+
+	if (argc < 2) {
+		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) printf("%s\n", scenarios[i].name);
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
+		if (!strcmp(argv[1], scenarios[i].name)) {
+			scenarios[i].run();
+			fprintf(stderr, "%-16s %s\n", argv[1], failures ? "FAILED" : "ok");
+			return failures ? 1 : 0;
+		}
+	}
+	fprintf(stderr, "no scenario %s\n", argv[1]);
+	return 2;
+}

@@ -71,7 +71,11 @@ These checks do not authenticate firmware or start the sensor DSP.
 
 Leave `SLPI_REGISTRY` unset for firmware inspection. `SLPI_REGISTRY=1` also stages
 the matching handset's sensor files from the selected directory's `sensors/`
-subtree. Keep the staging tree and image private. `SHARE=1` omits both inputs.
+subtree in one uncompressed file, `fw/slpi.registry`. Only canonical keys under
+`vendor/etc/sensors`, `mnt/vendor/persist/sensors` and `sys/devices/soc0` are
+eligible. The builder reports counts alone. With `slpi=1 sensors=1`,
+`slpi_step=3` checks that catalogue after the survey and firmware layout.
+The DSP remains stopped. Keep the staging tree and image private. `SHARE=1` omits both inputs.
 Neither input is taken from the generic alioth firmware directory.
 
 ## What stood between Darwin 26 and its home screen, in order

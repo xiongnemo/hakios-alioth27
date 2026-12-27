@@ -76,6 +76,14 @@ struct hakios_qrtr_ops;
 void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport);
 /* Before the DSP goes: the streams stopped and the port given back. */
 void hakios_ssc_dsp_down(void);
+/* K40 SLPI only. Supply a live router until close. An existing SSC owner makes open return EBUSY.
+ * light_hz is 0 for change notifications or 1..100 Hz. Accel and gyro run at 50 Hz when wanted.
+ * Tick on a worker (e.g. every 100 ms), outside QRTR callbacks. It may send one request or return a
+ * transient error such as ETIMEDOUT. Keep ticking for retries. Close before retiring the router.
+ * None of these starts the DSP or a thread. The existing motion, motion_ring and sensors_wanted apply. */
+int hakios_ssc_slpi_open(const struct hakios_qrtr_ops *transport, uint32_t light_hz);
+int hakios_ssc_slpi_tick(void);
+void hakios_ssc_slpi_close(void);
 /* The sensors' domain on the audio DSP served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
 void hakios_fastrpc_dsp_up(void);
 void hakios_fastrpc_dsp_down(void);

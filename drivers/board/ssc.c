@@ -1,9 +1,10 @@
 /*
  * The phone's sensors, from Qualcomm's sensor hub (SSC, "Snapdragon Sensor Core"): boot-arg sensors=1, with the
  * audio DSP up (adsp=1), on whose router the hub is QMI service 400. The hub knows them once its sensors' domain has
- * read its registry from us (board/fastrpc.c).
+ * read its registry from us (board/fastrpc.c). On K40 the caller supplies the SLPI router instead. The SLPI
+ * client below runs only when explicitly opened and polled.
  *
- * On this phone (redwood) the accelerometer and gyroscope (Bosch BMI3x0), the magnetometer and the rest hang on a bus
+ * On redwood the accelerometer and gyroscope (Bosch BMI3x0), the magnetometer and the rest hang on a bus
  * of the DSP's own; the application processor reaches them only through the hub, as Android does (sensors.ssc.so).
  * The hub speaks QMI with one request and two indications (libqmi's description of the service: data/
  * qmi-service-ssc.json):
@@ -16,7 +17,7 @@
  *             1 = the application processor, 2 suspend mode: 0 = wake it}, 4 the body {2 the message's own bytes}
  *   events    1 the sensor's id, 2 each event {1 message id (fixed32), 2 the hub's time (fixed64), 3 its bytes}
  * A sensor is found by its data type ("accel", "gyro", "mag") from the hub's lookup sensor, whose id is fixed
- * (0xabab...ab twice): message 512 {1 the type, 2 updates: no, 3 the default one only: yes}, answered by event 768
+ * (0xabab...ab twice): message 512 {1 the type, 2 default only, 3 updates}, answered by event 768
  * {1 the type, 2 the ids}. Its attributes: message 1, answered by event 128 {1 each: {1 id, 2 values {1 each: {2 a
  * string, 3 a float, 4 an integer, 5 a boolean}}}}. A stream: message 513 {1 the rate, Hz, float}, answered by event
  * 768 {1 the rate it runs at, 5 the mode} and then event 1025 for every sample {1 each value (float), 2 accuracy}.
@@ -66,6 +67,8 @@ extern void hakios_als_report(uint32_t millilux, const char *source);
 #define RATE_50_HZ              0x42480000u     /* 50.0f */
 
 static LCK_GRP_DECLARE(ssc_lock_group, "hakios-ssc");
+/* Open, poll and close are serialized. QRTR callbacks use ssc_lock only, including synchronous replies. */
+static LCK_MTX_DECLARE(ssc_owner, &ssc_lock_group);
 static LCK_MTX_DECLARE(ssc_lock, &ssc_lock_group);       /* what the receive side writes and the rest reads */
 
 static const struct {
@@ -180,7 +183,7 @@ milli(uint32_t bits)
 	uint64_t mantissa = (bits & 0x7fffff) | 0x800000;
 	long long value;
 
-	if (((bits >> 23) & 0xff) == 0) {
+	if (exponent < -40) {      /* smaller values would shift right by at least 64 */
 		return 0;
 	}
 	if (exponent > 30) {
@@ -265,6 +268,9 @@ pr_varint(struct pr *r, uint64_t *v)
 	for (unsigned shift = 0; shift < 64 && r->at < r->end; shift += 7) {
 		uint8_t b = *r->at++;
 
+		if (shift == 63 && b > 1) {
+			return false;
+		}
 		*v |= (uint64_t)(b & 0x7f) << shift;
 		if ((b & 0x80) == 0) {
 			return true;
@@ -279,7 +285,7 @@ pr_field(struct pr *r, unsigned *field, unsigned *wire, uint64_t *value, const u
 {
 	uint64_t key;
 
-	if (r->at >= r->end || !pr_varint(r, &key)) {
+	if (r->at >= r->end || !pr_varint(r, &key) || key < 8 || key > UINT32_MAX) {
 		return false;
 	}
 	*field = (unsigned)(key >> 3);
@@ -327,7 +333,11 @@ pr_id(const uint8_t *data, size_t length, uint64_t *low, uint64_t *high)
 	size_t n;
 	unsigned seen = 0;
 
-	while (pr_field(&r, &field, &wire, &value, &bytes, &n)) {
+	while (r.at < r.end) {
+		if (!pr_field(&r, &field, &wire, &value, &bytes, &n) ||
+		    ((field == 1 || field == 2) && (wire != 1 || (seen & field)))) {
+			return false;
+		}
 		if (field == 1 && wire == 1) {
 			*low = value;
 			seen |= 1;
@@ -342,16 +352,17 @@ pr_id(const uint8_t *data, size_t length, uint64_t *low, uint64_t *high)
 /* ---- requests ------------------------------------------------------------------------------------------ */
 
 /* One request to the hub: message MESSAGE to the sensor (LOW, HIGH), with BODY's bytes as its own. */
-static int
-ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, size_t body_length)
+static size_t
+ssc_encode(uint8_t frame[224], uint16_t transaction, bool large, uint64_t low, uint64_t high, uint32_t message,
+    const uint8_t *body, size_t body_length)
 {
-	uint8_t id[24], who[8], wrapped[96], request[192], frame[224];
+	uint8_t id[24], who[8], wrapped[96], request[192];
 	struct pb pid = { id, sizeof(id), 0, false }, pwho = { who, sizeof(who), 0, false };
 	struct pb pwrapped = { wrapped, sizeof(wrapped), 0, false }, preq = { request, sizeof(request), 0, false };
 	size_t n;
 
-	if (ssc.peer == 0) {
-		return ENXIO;
+	if (body_length > sizeof(wrapped) || (body_length && !body)) {
+		return 0;
 	}
 	pb_fixed(&pid, 1, low, 8);
 	pb_fixed(&pid, 2, high, 8);
@@ -367,10 +378,10 @@ ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, 
 	pb_bytes(&preq, 3, who, pwho.length);
 	pb_bytes(&preq, 4, wrapped, pwrapped.length);
 	if (pid.overflow || pwho.overflow || pwrapped.overflow || preq.overflow) {
-		return EMSGSIZE;
+		return 0;
 	}
 	/* the QMI frame: header (request, transaction, message, length), the request's bytes (TLV 0x01: a 16-bit count
-	 * and the bytes), the report type (TLV 0x10: large) */
+	 * and the bytes), ADSP also asks for large reports (TLV 0x10) */
 	n = 7;
 	frame[n++] = 0x01;
 	frame[n++] = (uint8_t)(preq.length + 2);
@@ -379,33 +390,48 @@ ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, 
 	frame[n++] = (uint8_t)(preq.length >> 8);
 	memcpy(frame + n, request, preq.length);
 	n += preq.length;
-	frame[n++] = 0x10;
-	frame[n++] = 1;
-	frame[n++] = 0;
-	frame[n++] = 1;
-	ssc.transaction = ssc.transaction == 0xffff ? 1 : ssc.transaction + 1;
+	if (large) {
+		frame[n++] = 0x10;
+		frame[n++] = 1;
+		frame[n++] = 0;
+		frame[n++] = 1;
+	}
 	frame[0] = 0;
-	frame[1] = (uint8_t)ssc.transaction;
-	frame[2] = (uint8_t)(ssc.transaction >> 8);
+	frame[1] = (uint8_t)transaction;
+	frame[2] = (uint8_t)(transaction >> 8);
 	frame[3] = (uint8_t)SSC_CONTROL;
 	frame[4] = 0;
 	frame[5] = (uint8_t)(n - 7);
 	frame[6] = (uint8_t)((n - 7) >> 8);
+	return n;
+}
+
+static int
+ssc_request(uint64_t low, uint64_t high, uint32_t message, const uint8_t *body, size_t body_length)
+{
+	uint8_t frame[224];
+	uint16_t tx = ssc.transaction == 0xffff ? 1 : ssc.transaction + 1;
+	size_t n;
+
+	if (!ssc.peer) return ENXIO;
+	n = ssc_encode(frame, tx, true, low, high, message, body, body_length);
+	if (!n) return EMSGSIZE;
+	ssc.transaction = tx;
 	return ssc.transport->send(ssc.port, ssc.node, ssc.peer, frame, n);
 }
 
-/* The lookup of data type TYPE: the default sensor of it; UPDATES: the hub tells again when that changes. */
+/* Ask for sensors of data type TYPE, including updates as they register. */
 static int
-ask_lookup(const char *type, bool updates)
+ask_lookup(const char *type, bool default_only)
 {
 	uint8_t body[48];
 	struct pb p = { body, sizeof(body), 0, false };
 
 	pb_bytes(&p, 1, type, strlen(type));
 	pb_tag(&p, 2, 0);
-	pb_varint(&p, updates ? 1 : 0);
+	pb_varint(&p, default_only ? 1 : 0);
 	pb_tag(&p, 3, 0);
-	pb_varint(&p, 1);                       /* the default one only */
+	pb_varint(&p, 1);                       /* register_updates */
 	return p.overflow ? EMSGSIZE : ssc_request(SSC_LOOKUP_ID, SSC_LOOKUP_ID, MSG_LOOKUP, body, p.length);
 }
 
@@ -500,7 +526,8 @@ lookup_event(const uint8_t *data, size_t length)
 				ssc.sensor[s].found = true;
 			}
 			if (ids != 0) {
-				tell("ssc: the hub's %s (\"%s\"): id %#llx %#llx\n", kinds[s].name, kinds[s].type, low, high);
+				tell("ssc: the hub's %s (\"%s\"): id %#llx %#llx\n", kinds[s].name, kinds[s].type,
+				    (unsigned long long)low, (unsigned long long)high);
 			}
 		}
 	}
@@ -631,19 +658,18 @@ config_event(unsigned s, const uint8_t *data, size_t length)
 }
 
 /* A sample {1 each value: a float, one by one or packed; 2 accuracy}. */
-static void
-sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
+static unsigned
+sample_values(const uint8_t *data, size_t length, uint32_t v[3], int32_t *accuracy, bool strict)
 {
 	struct pr r = { data, data + length };
 	unsigned field, wire, k = 0;
 	uint64_t value;
 	const uint8_t *bytes;
 	size_t n;
-	uint32_t v[3] = { 0, 0, 0 };
-	int32_t accuracy = -1;
-	uint32_t count;
 
-	while (pr_field(&r, &field, &wire, &value, &bytes, &n)) {
+	while (r.at < r.end) {
+		if (!pr_field(&r, &field, &wire, &value, &bytes, &n)) return strict ? 0 : k;
+		if (strict && ((field == 1 && wire != 5 && (wire != 2 || n % 4)) || (field == 2 && wire != 0))) return 0;
 		if (field == 1 && wire == 5 && k < 3) {
 			v[k++] = (uint32_t)value;
 		} else if (field == 1 && wire == 2) {
@@ -651,9 +677,20 @@ sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
 				v[k++] = (uint32_t)bytes[i] | (uint32_t)bytes[i + 1] << 8 | (uint32_t)bytes[i + 2] << 16 | (uint32_t)bytes[i + 3] << 24;
 			}
 		} else if (field == 2 && wire == 0) {
-			accuracy = (int32_t)value;
+			*accuracy = (int32_t)value;
 		}
 	}
+	return k;
+}
+
+static void
+sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
+{
+	uint32_t v[3] = { 0, 0, 0 };
+	int32_t accuracy = -1;
+	uint32_t count;
+	unsigned k = sample_values(data, length, v, &accuracy, false);
+
 	if (s == HAKIOS_MOTION_PROXIMITY && k >= 2) {
 		/* (Xiaomi's: the event's bytes are floats, near as 1.0, then its reading: kept as whole numbers) */
 		v[0] = milli(v[0]) >= 500 ? 1 : 0;
@@ -675,7 +712,8 @@ sample_event(unsigned s, uint64_t hub_time, const uint8_t *data, size_t length)
 		tell("ssc: proximity %u: %s (reading %u)\n", count, v[0] ? "near" : "far", v[1]);
 	} else if (count <= 2) {
 		tell("ssc: %s sample %u: %s%lld.%03d %s%lld.%03d %s%lld.%03d, accuracy %d (hub time %llu, ours %llu)\n", kinds[s].name, count,
-		    MILLI(v[0]), MILLI(v[1]), MILLI(v[2]), accuracy, hub_time, mach_absolute_time());
+		    MILLI(v[0]), MILLI(v[1]), MILLI(v[2]), accuracy, (unsigned long long)hub_time,
+		    (unsigned long long)mach_absolute_time());
 	}
 }
 
@@ -794,10 +832,11 @@ report(const uint8_t *data, size_t length)
 				} else if (s == HAKIOS_MOTION_STEPS || s == HAKIOS_MOTION_PICKUP) {
 					say_raw((unsigned)s, (uint32_t)message, body, body_length);
 				} else if (ssc.events <= 200) {
-					tell("ssc: the %s says event %llu (%zu bytes)\n", kinds[s].name, message, body_length);
+					tell("ssc: the %s says event %llu (%zu bytes)\n", kinds[s].name, (unsigned long long)message, body_length);
 				}
 			} else if (ssc.events <= 200) {
-				tell("ssc: event %llu of sensor %#llx %#llx (%zu bytes): not one of ours\n", message, low, high, body_length);
+				tell("ssc: event %llu of sensor %#llx %#llx (%zu bytes): not one of ours\n", (unsigned long long)message,
+				    (unsigned long long)low, (unsigned long long)high, body_length);
 			}
 		}
 	}
@@ -984,8 +1023,410 @@ out:
 	thread_terminate(current_thread());
 }
 
+/* ---- K40 SSC over the SLPI router -----------------------------------------------------------------------
+ *
+ * The SLPI owner supplies its router and calls tick from a worker. The receiver never waits for a reply.
+ * Each client has at most one outstanding control request. Only an accepted request changes the subscriptions.
+ * The lookup service may first return an empty set and then notify us as the registry becomes available.
+ */
+static const unsigned slpi_types[] = { HAKIOS_MOTION_LIGHT, HAKIOS_MOTION_ACCEL, HAKIOS_MOTION_GYRO };
+#define SLPI_TYPES (sizeof(slpi_types) / sizeof(slpi_types[0]))
+
+/* ssc_owner protects the local port and its lifetime. ssc_lock protects the session and the two motion records.
+ * Never call the router under ssc_lock: even lookup and send can call us back inline. */
+static struct {
+	const struct hakios_qrtr_ops *ops;
+	struct hakios_qrtr_port *port;
+	uint32_t light_hz;
+	uint16_t tx;
+} slpi;
+
+static struct {
+	uint32_t node, peer, subscribed, enabled;
+	uint64_t client;
+	bool have_client;
+	struct {
+		uint64_t low, high, retry;
+	} sensor[HAKIOS_MOTION_SENSORS];
+	unsigned pending, target;
+	uint64_t deadline;
+} hub;
+
+static void
+slpi_reset(void)
+{
+	memset(&hub, 0, sizeof(hub));
+	memset(&ssc.motion, 0, sizeof(ssc.motion));
+	memset(&ssc.ring, 0, sizeof(ssc.ring));
+	ssc.motion.version = ssc.ring.version = HAKIOS_MOTION_VERSION;
+}
+
+static void
+slpi_server(__unused void *ctx, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
+    uint32_t node, uint32_t port)
+{
+	/* Instance zero requests every instance of service 400, regardless of the version advertised. */
+	if (service != QMI_SSC || !port) return;
+	lck_mtx_lock(&ssc_lock);
+	if (arrived && !hub.peer) {
+		hub.node = node;
+		hub.peer = port;
+	} else if (!arrived && node == hub.node && port == hub.peer) {
+		slpi_reset();
+	}
+	lck_mtx_unlock(&ssc_lock);
+}
+
+/* A lookup's type and its first id. The light sensor asks for all candidates. The inertial sensors request
+ * only the default. A name may arrive before the control response, so defer publishing it until accepted. */
+static void
+slpi_names(struct pr r)
+{
+	const uint8_t *type = NULL, *bytes;
+	uint64_t low = 0, high = 0, value;
+	size_t size = 0, n;
+	unsigned field, wire;
+
+	while (r.at < r.end) {
+		if (!pr_field(&r, &field, &wire, &value, &bytes, &n)) return;
+		if (field == 1) {
+			if (wire != 2 || type) return;
+			type = bytes;
+			size = n;
+		} else if (field == 2) {
+			uint64_t l, h;
+
+			if (wire != 2 || !pr_id(bytes, n, &l, &h) || !(l | h) || (l == SSC_LOOKUP_ID && h == l)) return;
+			if (!(low | high)) {
+				low = l;
+				high = h;
+			}
+		}
+	}
+	if (!type || !(low | high)) return;
+	for (unsigned i = 0; i < SLPI_TYPES; i++) {
+		unsigned s = slpi_types[i];
+
+		if (hub.sensor[s].low == low && hub.sensor[s].high == high) return;
+	}
+	for (unsigned i = 0; i < SLPI_TYPES; i++) {
+		unsigned s = slpi_types[i], bit = 1u << s;
+
+		if (strlen(kinds[s].type) != size || memcmp(type, kinds[s].type, size)) continue;
+		if (ssc.motion.found & bit) return;
+		if (!(hub.subscribed & bit) && !(hub.pending == MSG_LOOKUP && hub.target == s)) return;
+		hub.sensor[s].low = low;
+		hub.sensor[s].high = high;
+		ssc.motion.found |= hub.subscribed & bit;
+		return;
+	}
+}
+
+static void
+slpi_event(uint64_t low, uint64_t high, struct pr r, int *millilux)
+{
+	unsigned field, wire, message = 0;
+	uint64_t value, timestamp = 0;
+	const uint8_t *bytes, *body = NULL;
+	size_t n, size = 0;
+	bool stamped = false;
+
+	while (r.at < r.end) {
+		if (!pr_field(&r, &field, &wire, &value, &bytes, &n)) return;
+		if (field == 1) {
+			if (wire != 5 || message || !value) return;
+			message = (unsigned)value;
+		} else if (field == 2) {
+			if (wire != 1 || stamped) return;
+			timestamp = value;
+			stamped = true;
+		} else if (field == 3) {
+			if (wire != 2 || body) return;
+			body = bytes;
+			size = n;
+		}
+	}
+	if (!body) return;
+	r = (struct pr){ body, body + size };
+	if (low == SSC_LOOKUP_ID && high == low && message == EVENT_LOOKUP) {
+		slpi_names(r);
+		return;
+	}
+	for (unsigned i = 0; i < SLPI_TYPES; i++) {
+		unsigned s = slpi_types[i], bit = 1u << s;
+
+		if (!(hub.enabled & bit) || low != hub.sensor[s].low || high != hub.sensor[s].high) continue;
+		if (message == EVENT_CONFIG) {
+			uint32_t rate = 0;
+
+			while (r.at < r.end) {
+				if (!pr_field(&r, &field, &wire, &value, &bytes, &n)) return;
+				if (field == 1 && wire == 5) rate = (uint32_t)value;
+			}
+			if (!rate || (rate & 0x80000000u) || (rate & 0x7f800000u) == 0x7f800000u) return;
+			ssc.motion.rate[s] = rate;
+		} else if (message == EVENT_SAMPLE && stamped) {
+			uint32_t v[3] = { 0 };
+			int32_t accuracy = -1;
+			unsigned count = sample_values(body, size, v, &accuracy, true);
+
+			if (count < (s == HAKIOS_MOTION_LIGHT ? 1u : 3u)) return;
+			for (unsigned j = 0; j < count; j++) {
+				if ((v[j] & 0x7f800000u) == 0x7f800000u) return;
+			}
+			keep_sample(s, timestamp, v, accuracy);
+			if (s == HAKIOS_MOTION_LIGHT) {
+				long long lux = milli(v[0]);
+
+				*millilux = lux < 0 ? 0 : lux > 2000000000 ? 2000000000 : (int)lux;
+			}
+		} else {
+			return;
+		}
+		ssc.motion.streaming |= bit;
+		return;
+	}
+}
+
+static void
+slpi_report(const uint8_t *data, size_t length, int *millilux)
+{
+	struct pr r = { data, data + length };
+	unsigned field, wire;
+	size_t n;
+	uint64_t value, low = 0, high = 0;
+	const uint8_t *bytes;
+	bool named = false;
+
+	/* Check the whole envelope before accepting events, including when the id comes last. */
+	while (r.at < r.end) {
+		if (!pr_field(&r, &field, &wire, &value, &bytes, &n)) return;
+		if (field == 1) {
+			if (wire != 2 || named || !pr_id(bytes, n, &low, &high)) return;
+			named = true;
+		} else if (field == 2 && wire != 2) {
+			return;
+		}
+	}
+	if (!named) return;
+	r.at = data;
+	while (pr_field(&r, &field, &wire, &value, &bytes, &n)) {
+		if (field == 2) slpi_event(low, high, (struct pr){ bytes, bytes + n }, millilux);
+	}
+}
+
+/* A failed action remains eligible for retry. Waiting for one missing sensor must not starve the others. */
+static void
+slpi_complete(bool accepted)
+{
+	unsigned s = hub.target, bit = 1u << s;
+
+	if (!accepted) {
+		hub.sensor[s].retry = now_ns() + 2000000000ull;
+		if (hub.pending == MSG_LOOKUP) hub.sensor[s].low = hub.sensor[s].high = 0;
+	} else if (hub.pending == MSG_LOOKUP) {
+		hub.subscribed |= bit;
+		if (hub.sensor[s].low | hub.sensor[s].high) ssc.motion.found |= bit;
+	} else if (hub.pending == MSG_DISABLE) {
+		hub.enabled &= ~bit;
+		ssc.motion.streaming &= ~bit;
+		ssc.motion.rate[s] = 0;
+	} else {
+		hub.enabled |= bit;
+	}
+	hub.pending = 0;
+}
+
+static uint16_t
+ssc_le16(const uint8_t *p)
+{
+	return (uint16_t)(p[0] | p[1] << 8);
+}
+
+static void
+slpi_receive(__unused void *ctx, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *frame = data, *payload = NULL;
+	bool ack, have_client = false, have_hub_result = false, refused = false;
+	uint64_t client = 0;
+	unsigned message;
+	size_t size = 0;
+	int millilux = -1;
+
+	if (!frame || length < 7 || length != 7u + ssc_le16(frame + 5)) return;
+	ack = frame[0] == 2;
+	message = ssc_le16(frame + 3);
+	if (ack ? message != SSC_CONTROL : frame[0] != 4 || (message != SSC_REPORT_SMALL && message != SSC_REPORT_LARGE)) return;
+	for (size_t at = 7; at < length; ) {
+		if (length - at < 3) return;
+		unsigned tag = frame[at];
+		size_t n = ssc_le16(frame + at + 1);
+		const uint8_t *v = frame + at + 3;
+
+		at += 3;
+		if (n > length - at) return;
+		if (tag == 2) {
+			if (payload || (ack ? n != 4 : n < 2 || n != 2u + ssc_le16(v))) return;
+			payload = v;
+			size = n;
+		} else if (tag == (ack ? 0x10u : 1u)) {
+			if (have_client || n != sizeof(client)) return;
+			memcpy(&client, v, sizeof(client));
+			have_client = true;
+		} else if (ack && tag == 0x11) {
+			if (n != 4 || have_hub_result) return;
+			have_hub_result = true;
+			refused = ssc_le16(v) || ssc_le16(v + 2);
+		}
+		at += n;
+	}
+	if (!payload) return;
+	lck_mtx_lock(&ssc_lock);
+	if (port && port == hub.peer && node == hub.node && (!have_client || !hub.have_client || client == hub.client)) {
+		if (ack && hub.pending && ssc_le16(frame + 1) == slpi.tx) {
+			bool ok = !refused && !ssc_le16(payload) && !ssc_le16(payload + 2);
+
+			if (ok && have_client) {
+				hub.client = client;
+				hub.have_client = true;
+			}
+			slpi_complete(ok);
+		} else if (!ack) {
+			slpi_report(payload + 2, size - 2, &millilux);
+		}
+	}
+	lck_mtx_unlock(&ssc_lock);
+	if (millilux >= 0) hakios_als_report((uint32_t)millilux, "slpi");
+}
+
+/* Called with ssc_lock held. Reserve a single transaction before letting the router deliver any reply. */
+static size_t
+slpi_next(uint8_t frame[224], uint64_t now)
+{
+	uint32_t mask = wanted;
+
+	for (unsigned i = 0; i < SLPI_TYPES; i++) {
+		unsigned s = slpi_types[i], bit = 1u << s, message;
+		uint64_t low = hub.sensor[s].low, high = hub.sensor[s].high;
+		uint8_t body[48];
+		struct pb p = { body, sizeof(body), 0, false };
+		size_t size;
+
+		if (now < hub.sensor[s].retry) continue;
+		if (!(mask & bit)) {
+			if (!(hub.enabled & bit)) continue;
+			message = MSG_DISABLE;
+		} else if (!(hub.subscribed & bit)) {
+			message = MSG_LOOKUP;
+			low = high = SSC_LOOKUP_ID;
+			pb_bytes(&p, 1, kinds[s].type, strlen(kinds[s].type));
+			pb_tag(&p, 2, 0);
+			pb_varint(&p, s != HAKIOS_MOTION_LIGHT);     /* default_only */
+			pb_tag(&p, 3, 0);
+			pb_varint(&p, 1);                           /* register_updates */
+		} else if (!(ssc.motion.found & bit) || (hub.enabled & bit)) {
+			continue;
+		} else if (s == HAKIOS_MOTION_LIGHT && !slpi.light_hz) {
+			message = MSG_ON_CHANGE;
+		} else {
+			uint32_t hz = s == HAKIOS_MOTION_LIGHT ? slpi.light_hz : 50;
+			unsigned exponent = 31u - (unsigned)__builtin_clz(hz);    /* 1..100 */
+
+			message = MSG_STREAM;
+			pb_fixed(&p, 1, ((exponent + 127) << 23) | ((hz << (23 - exponent)) & 0x7fffffu), 4);
+		}
+		slpi.tx = slpi.tx % 0xfff0 + 1;
+		size = ssc_encode(frame, slpi.tx, false, low, high, message, body, p.length);
+		if (p.overflow || !size) return 0;
+		hub.pending = message;
+		hub.target = s;
+		hub.deadline = now + 3000000000ull;
+		return size;
+	}
+	return 0;
+}
+
+int
+hakios_ssc_slpi_tick(void)
+{
+	uint8_t frame[224];
+	uint32_t node, port;
+	uint64_t now;
+	size_t size = 0;
+	int error = 0;
+
+	lck_mtx_lock(&ssc_owner);
+	lck_mtx_lock(&ssc_lock);
+	node = hub.node;
+	port = hub.peer;
+	now = now_ns();
+	if (!slpi.port) {
+		error = ENXIO;
+	} else if (port && !hub.pending) {
+		size = slpi_next(frame, now);
+	} else if (hub.pending && now >= hub.deadline) {
+		slpi_complete(false);
+		error = ETIMEDOUT;
+	}
+	lck_mtx_unlock(&ssc_lock);
+	if (size) {
+		error = slpi.ops->send(slpi.port, node, port, frame, size);
+		if (error) {
+			lck_mtx_lock(&ssc_lock);
+			if (hub.pending) slpi_complete(false);
+			lck_mtx_unlock(&ssc_lock);
+		}
+	}
+	lck_mtx_unlock(&ssc_owner);
+	return error;
+}
+
+static void
+slpi_release(void)
+{
+	slpi.ops->close(slpi.port);
+	slpi.port = NULL;
+	slpi.ops = NULL;
+	lck_mtx_lock(&ssc_lock);
+	slpi_reset();
+	lck_mtx_unlock(&ssc_lock);
+}
+
+int
+hakios_ssc_slpi_open(const struct hakios_qrtr_ops *ops, uint32_t light_hz)
+{
+	int error = 0;
+
+	if (!ops || !ops->open || !ops->lookup || !ops->send || !ops->close || light_hz > 100) return EINVAL;
+	lck_mtx_lock(&ssc_owner);
+	if (ssc.runs || ssc.port || slpi.port) {
+		error = EBUSY;
+	} else if (!(slpi.port = ops->open(slpi_receive, slpi_server, NULL))) {
+		error = ENXIO;
+	} else {
+		slpi.ops = ops;
+		slpi.light_hz = light_hz;
+		lck_mtx_lock(&ssc_lock);
+		slpi_reset();
+		lck_mtx_unlock(&ssc_lock);
+		error = ops->lookup(slpi.port, QMI_SSC, 1, 0);
+		if (error) slpi_release();
+	}
+	lck_mtx_unlock(&ssc_owner);
+	return error;
+}
+
 void
-hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
+hakios_ssc_slpi_close(void)
+{
+	lck_mtx_lock(&ssc_owner);
+	if (slpi.port) slpi_release();
+	lck_mtx_unlock(&ssc_owner);
+}
+
+
+static void
+ssc_adsp_up(const struct hakios_qrtr_ops *transport)
 {
 	uint32_t on = 0;
 	thread_t thread;
@@ -993,12 +1434,15 @@ hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
 	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0) {
 		return;
 	}
-	if (transport == NULL || ssc.runs) {
+	if (transport == NULL || ssc.runs || ssc.port) {
 		return;
 	}
 	ssc.transport = transport;
 	ssc.port = transport->open(ssc_receive, ssc_server, NULL);
 	if (ssc.port == NULL || transport->lookup(ssc.port, QMI_SSC, 1, 0) != 0) {
+		if (ssc.port) transport->close(ssc.port);
+		ssc.port = NULL;
+		ssc.peer = 0;
 		tell("ssc: no port on the audio DSP's router: no sensors\n");
 		return;
 	}
@@ -1006,14 +1450,17 @@ hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
 	ssc.wanted = true;
 	ssc.runs = true;
 	if (kernel_thread_start(ssc_thread, NULL, &thread) != KERN_SUCCESS) {
-		ssc.runs = false;
+		ssc.wanted = ssc.runs = false;
+		transport->close(ssc.port);
+		ssc.port = NULL;
+		ssc.peer = 0;
 		return;
 	}
 	thread_deallocate(thread);
 }
 
-void
-hakios_ssc_dsp_down(void)
+static void
+ssc_adsp_down(void)
 {
 	if (!ssc.runs && ssc.port == NULL) {
 		return;
@@ -1027,6 +1474,22 @@ hakios_ssc_dsp_down(void)
 		ssc.port = NULL;
 	}
 	ssc.peer = 0;
+}
+
+void
+hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport)
+{
+	lck_mtx_lock(&ssc_owner);
+	if (!slpi.port) ssc_adsp_up(transport);
+	lck_mtx_unlock(&ssc_owner);
+}
+
+void
+hakios_ssc_dsp_down(void)
+{
+	lck_mtx_lock(&ssc_owner);
+	if (!slpi.port) ssc_adsp_down();
+	lck_mtx_unlock(&ssc_owner);
 }
 
 static int

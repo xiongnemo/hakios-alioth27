@@ -6,6 +6,7 @@ structural checks precede packing. Authentication belongs to the DSP loader.
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 
@@ -13,7 +14,7 @@ BASE = 0x88C00000
 RESERVED = 0x02F00000
 REGISTRY_ROOTS = (
     'vendor/etc/sensors', 'mnt/vendor/persist/sensors',
-    'vendor/etc/acdbdata', 'sys/devices/soc0', 'usr/lib/qcom/adsp',
+    'sys/devices/soc0',
 )
 
 
@@ -94,22 +95,53 @@ def registry_files(src):
     return results
 
 
+def catalog(src):
+    """Encode only names accepted by the SLPI read service, in bytewise order."""
+    records = []
+    skipped = 0
+    for path in registry_files(src):
+        name = path.relative_to(src / 'sensors').as_posix()
+        if not re.fullmatch(r'[0-9A-Za-z_./-]+', name) or '..' in name:
+            skipped += 1
+            continue
+        key = name.encode('ascii') + b'\0'
+        check(len(key) <= 188, 'sensor key too long')
+        records.append((key, path))
+    check(0 < len(records) <= 1024, 'sensor file count outside limits')
+    result = bytearray(struct.pack('<8sI', b'SLPIFW01', len(records)))
+    for key, path in sorted(records):
+        size = path.stat().st_size
+        check(len(result) + 5 + len(key) + size <= 8 * 1024 * 1024, 'sensor files exceed limit')
+        result += struct.pack('<BI', len(key), size) + key
+        with path.open('rb') as f:
+            data = f.read(size + 1)
+        check(len(data) == size, 'sensor file changed during packing')
+        result += data
+    if skipped:
+        print(f'  SLPI omitted {skipped} names outside the registry protocol')
+    return result, len(records)
+
+
 def stage(src, dest, registry=False):
     files, segments, span = image_files(src)
-    extras = registry_files(src) if registry else []
+    packed, count = catalog(src) if registry else (None, 0)
     check(not dest.is_symlink() and (not dest.exists() or dest.is_dir()), 'invalid staging root')
     if dest.exists():
         check(not any(p.name.lower().startswith('slpi.') or p.name.lower() == 'sensors'
                       for p in dest.iterdir()), 'refusing to mix two sensor inputs')
     dest.mkdir(parents=True, exist_ok=True)
     # The build tree is private. Neither this tree nor the finished image is a shareable kit.
-    for path in files + extras:
+    for path in files:
         target = dest / path.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with path.open('rb') as reader, target.open('xb') as writer:
             os.fchmod(writer.fileno(), 0o600)
             shutil.copyfileobj(reader, writer)
-    return segments, span, len(extras)
+    if packed is not None:
+        with (dest / 'slpi.registry').open('xb') as writer:
+            os.fchmod(writer.fileno(), 0o600)
+            writer.write(packed)
+    return segments, span, count
 
 
 def copy_base(src, dest):
