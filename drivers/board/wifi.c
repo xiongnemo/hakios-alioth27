@@ -133,8 +133,8 @@
  *   wifi_station=1     with wifi_lx=2: the driver stays up and its station is the kernel's to
  *                      ask (sys/board/sta.h); nothing is joined by the driver itself
  *   wifi_file=0        with wifi=1: the network of fw/network is not joined at the start
- *   wifi_irq=1         the radio's interrupts (MSI through its SMMU context to the GIC) instead
- *                      of looking at its rings every millisecond (lx_bus.c); wifi=1 stands for it
+ *   wifi_irq=1         use CE and data interrupts (default on the integrated radio, opt-in on PCIe).
+ *   wifi_irq=2         alioth with wifi=1, also try MHI interrupts after calibration.
  *   wifi_prefer5=1     alioth with wifi=1, favour 5 GHz by 15 dB for an unpinned join (default off).
  *                      Only association refusal allows trying up to three more cached candidates.
  *   wifi_mimo=1        alioth with wifi=1, opt in to two RX streams if supported (default off).
@@ -371,7 +371,7 @@ alioth_station_option(const struct hakios_board *b, const char *name)
 /*
  * A number given to the kernel when it was started; with wifi=1 the ones that stands for are as if
  * given, unless given otherwise (wifi_irq=0: the rings looked at as before). A radio on PCIe has its
- * rings looked at unless wifi_irq=1 is given.
+ * rings looked at unless wifi_irq=1 or wifi_irq=2 is given.
  */
 uint32_t
 hakios_wifi_option(const char *name)

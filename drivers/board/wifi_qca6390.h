@@ -43,6 +43,7 @@
 static vm_offset_t qca_pins;
 #define HAKIOS_TLMM             qca_pins
 
+#include <kern/sched_prim.h>
 #include "mhi.h"
 #include "qca6390_pcie.h"
 #include "qca6390_power.h"
@@ -107,6 +108,141 @@ qca_option(const char *name, uint32_t *value)
 
 /* ---- the link's two ends ------------------------------------------------------------------------------ */
 
+/* wifi_irq=1 uses CE and data IRQs. On alioth wifi_irq=2 adds MHI after RX and a transfer edge coincide.
+ * After ten quiet looks, wait up to 100 ms. A missed edge restores polling.
+ * Attach only after a whole session's calibration and final restart.
+ * alioth's PCIe0 MSI controller gives 32 rising-edge SPIs from 768.
+ * pcie_msi_on already routes and unmasks vectors 0..2. The copy engines
+ * and data path start at vectors 3 and 14, handled separately by lx. */
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context);
+extern void gic_v3_spi_detach(uint32_t intid);
+#define QCA_MHI_FIRST   (768u + 32u)
+#define QCA_MHI_IDLE_MS 100u
+#define QCA_MHI_PROBE   2500u            /* polling looks, about 10 seconds at idle */
+
+/* qca_lock protects the link state. Only the edge counts and wakeup
+ * generation are shared with the interrupt handlers, which never touch
+ * the device, take the lock or process packets. */
+static struct {
+	unsigned attached, looks;
+	uint32_t edges[3], generation, transfers, received, waits;
+	bool verified;
+} qca_irq;
+
+static void
+qca_irq_kick(void)
+{
+	__atomic_add_fetch(&qca_irq.generation, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&qca_irq.generation);
+}
+
+static void
+qca_irq_edge(__unused void *context, uint32_t intid)
+{
+	unsigned v = intid - QCA_MHI_FIRST;
+
+	if (v < 3) {
+		__atomic_add_fetch(&qca_irq.edges[v], 1, __ATOMIC_RELAXED);
+		qca_irq_kick();
+	}
+}
+
+/* Normal thread context only. Detach masks and drains each handler.
+ * On panic gic_v3_irq_quiesce masks all attached SPIs without waiting. */
+static void
+qca_irq_off(const char *why)
+{
+	if (!qca_irq.attached) {
+		return;
+	}
+	while (qca_irq.attached) {
+		gic_v3_spi_detach(QCA_MHI_FIRST + --qca_irq.attached);
+	}
+	qca_irq_kick();
+	tell("wifi: wifi_irq=2 MHI %s, edges=%u/%u/%u verified=%u idle_waits=%u\n", why,
+	    qca_irq.edges[0], qca_irq.edges[1], qca_irq.edges[2], (unsigned)qca_irq.verified,
+	    __atomic_load_n(&qca_irq.waits, __ATOMIC_RELAXED));
+	qca_irq.verified = false;
+}
+
+static void
+qca_irq_start(void)
+{
+	const struct hakios_board *b = hakios_board();
+	uint32_t requested = 0;
+
+	if (!whole || !PE_parse_boot_argn("wifi_irq", &requested, sizeof(requested)) || requested != 2 ||
+	    !b || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250") ||
+	    !(b->features & HAKIOS_HAS_WIFI_QCA6390) || b->wifi.radio_model != LX_RADIO_QCA6390 ||
+	    b->pcie.msi_register != 0x17a10040 ||
+	    b->pcie.msi_spi != QCA_MHI_FIRST - 32 || mhi_event_rings[MHI_CHANNEL_EVENTS].vector != 2) {
+		return;
+	}
+	lck_mtx_lock(&qca_lock);
+	if (!ending && !leaving && link_wanted && link_runs && qca.on && qca.mhi.open && qca.mhi.ready &&
+	    qca.port.master && qca.port.msi && !qca_irq.attached) {
+		for (unsigned v = 0; v < 3; v++) {
+			if (gic_v3_spi_attach(QCA_MHI_FIRST + v, true, qca_irq_edge, NULL) != KERN_SUCCESS) {
+				qca_irq_off("partial attachment");
+				tell("wifi: wifi_irq=2 cannot attach MHI vector %u, keep polling\n", v);
+				lck_mtx_unlock(&qca_lock);
+				return;
+			}
+			qca_irq.attached++;
+		}
+		qca_irq.transfers = __atomic_load_n(&qca_irq.edges[2], __ATOMIC_ACQUIRE);
+		qca_irq.received = qca.mhi.received;
+		qca_irq.looks = 0;
+		tell("wifi: wifi_irq=2 MHI INTIDs 800-802 attached, polling until a transfer edge and RX coincide\n");
+	}
+	lck_mtx_unlock(&qca_lock);
+}
+
+/* An edge alone may be a send completion. A receive alone may have
+ * been found by polling. Require both since the previous look before
+ * extending the idle wait. A missed receive revokes that extension. */
+static bool
+qca_irq_idle(unsigned quiet_looks)
+{
+	if (!qca_irq.attached) {
+		return false;
+	}
+	if (!qca.mhi.open || qca.mhi.broken) {
+		qca_irq_off("link down");
+		return false;
+	}
+	uint32_t transfers = __atomic_load_n(&qca_irq.edges[2], __ATOMIC_ACQUIRE);
+	if (qca.mhi.received != qca_irq.received) {
+		if (transfers == qca_irq.transfers && qca_irq.verified) {
+			qca_irq_off("RX without transfer edge, keep polling");
+			return false;
+		}
+		if (!qca_irq.verified && transfers != qca_irq.transfers) {
+			qca_irq.verified = true;
+			tell("wifi: wifi_irq=2 MHI transfer edge and RX observed, idle wait at most %u ms\n", QCA_MHI_IDLE_MS);
+		}
+		qca_irq.received = qca.mhi.received;
+	}
+	qca_irq.transfers = transfers;
+	if (!qca_irq.verified && ++qca_irq.looks >= QCA_MHI_PROBE) {
+		qca_irq_off("unconfirmed, keep polling");
+	}
+	return qca_irq.verified && quiet_looks > 10 && !ending;
+}
+
+static void
+qca_irq_wait(uint32_t before)
+{
+	/* An edge or send between the look and the wait must not be lost. */
+	assert_wait_timeout((event_t)&qca_irq.generation, THREAD_UNINT, QCA_MHI_IDLE_MS, NSEC_PER_MSEC);
+	if (link_wanted && __atomic_load_n(&qca_irq.generation, __ATOMIC_ACQUIRE) == before) {
+		__atomic_add_fetch(&qca_irq.waits, 1, __ATOMIC_RELAXED);
+		thread_block(THREAD_CONTINUE_NULL);
+	} else {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	}
+}
+
 /* (from mhi_look(), with the lock held) */
 static void
 qca_message(__unused void *context, const uint8_t *data, uint32_t length)
@@ -143,6 +279,9 @@ qca_send(const void *data, uint32_t length)
 			return ENOTCONN;
 		}
 		problem = mhi_send(&qca.mhi, data, length);
+		if (!problem && qca_irq.attached) {
+			qca_irq_kick();
+		}
 		if (problem != NULL && strcmp(problem, MHI_SAYS_FULL) == 0) {
 			(void)mhi_look(&qca.mhi);
 		}
@@ -178,10 +317,7 @@ qca_services_gone(void)
 	lck_mtx_unlock(&qrtr_calling);
 }
 
-/*
- * What the radio says, looked for and handed on. Nothing tells us that it has said something (its interrupts are not taken
- * for this), so: every millisecond while there is a conversation, every four after ten quiet looks.
- */
+/* A millisecond between looks, four after ten quiet ones, unless there is a verified wakeup. */
 static void
 qca_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -193,11 +329,14 @@ qca_thread(__unused void *parameter, __unused wait_result_t result)
 		const char *broken = NULL;
 
 		lck_mtx_lock(&qca_lock);
+		uint32_t generation = qca_irq.attached ? __atomic_load_n(&qca_irq.generation, __ATOMIC_ACQUIRE) : 0;
 		if (qca.mhi.open) {
 			broken = mhi_look(&qca.mhi);
 		}
 		packet = qca.first;
 		qca.first = qca.last = NULL;
+		quiet_looks = packet != NULL ? 0 : quiet_looks + 1;
+		bool wait_for_irq = qca_irq_idle(quiet_looks) && !broken;
 		lck_mtx_unlock(&qca_lock);
 		if (broken != NULL && !said) {
 			said = true;
@@ -208,7 +347,6 @@ qca_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		said = said && broken != NULL;
-		quiet_looks = packet != NULL ? 0 : quiet_looks + 1;
 		while (packet != NULL) {
 			struct qca_packet *next = packet->next;
 
@@ -221,7 +359,11 @@ qca_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
-		sleep_ms(quiet_looks > 10 ? 4 : 1);
+		if (wait_for_irq) {
+			qca_irq_wait(generation);
+		} else {
+			sleep_ms(quiet_looks > 10 ? 4 : 1);
+		}
 	}
 	link_thread_is = NULL;                  /* (see link_thread()) */
 	link_runs = false;
@@ -277,6 +419,9 @@ qca_port_down(void)
 {
 	bool answered = false, asked = qca.port.master;        /* (it may have been reading and writing our memory) */
 
+	if (!leaving) {
+		qca_irq_off("radio down");
+	}
 	if (asked && !qca.port.spin && pcie_linked(&qca.port)) {
 		answered = mhi_stop(&qca.mhi);
 	}
@@ -419,6 +564,9 @@ qca_stop(const char *why)
 	if (!leaving) {
 		hakios_lx_stop();                       /* (the driver, if it is up: the network left, the firmware's mode "off") */
 		link_wanted = false;
+		if (hakios_wifi_option("wifi_irq") == 2) {
+			qca_irq_kick();
+		}
 		for (unsigned ms = 0; ms < 8000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
@@ -716,6 +864,7 @@ qca_whole_thread(__unused void *parameter, __unused wait_result_t result)
 	uint64_t began = now_us();
 
 	if (qca_run(2) == QCA_STEPS) {
+		qca_irq_start();
 		tell("wifi: THE RADIO IS UP, %llu.%llu s after the kernel began on it\n", (now_us() - began) / 1000000,
 		    (now_us() - began) / 100000 % 10);
 		join_given(began);

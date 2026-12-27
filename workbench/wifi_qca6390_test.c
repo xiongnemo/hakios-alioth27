@@ -1573,6 +1573,165 @@ the_drivers_files(void)
 	    hakios_wifi_driver_file("ath11k/QCA6390/hw2.0/amss.bin", &size) == NULL, "and no other");
 }
 
+/* The GIC model owns precisely the three MHI lines. Their handler may
+ * run as soon as attach unmasks the line, before it returns. */
+static struct {
+	unsigned attempts, detached, refuse;
+	void (*handler[3])(void *, uint32_t);
+} mhi_lines;
+
+kern_return_t
+gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context)
+{
+	unsigned i = intid - 800u;
+
+	CHECK(i < 3 && edge && handler && !context, "MHI rising edge only");
+	if (i >= 3 || !handler) return KERN_FAILURE;
+	CHECK(!mhi_lines.handler[i], "no duplicate registration");
+	if (++mhi_lines.attempts == mhi_lines.refuse) return KERN_FAILURE;
+	mhi_lines.handler[i] = handler;
+	handler(context, intid);
+	return KERN_SUCCESS;
+}
+
+void
+gic_v3_spi_detach(uint32_t intid)
+{
+	unsigned i = intid - 800u;
+
+	CHECK(i < 3 && mhi_lines.handler[i], "detach only an owned line");
+	if (i < 3) {
+		mhi_lines.handler[i] = NULL;
+		mhi_lines.detached++;
+	}
+}
+
+static void
+mhi_for_irq(void)
+{
+	board = "alioth";
+	boot_args = "wifi=1 wifi_irq=2";
+	whole = link_wanted = link_runs = qca.on = true;
+	qca.mhi.ready = qca.mhi.open = qca.port.master = true;
+	qca.port.msi = MSI_AT;
+}
+
+static void
+mhi_irq_options(void)
+{
+	mhi_for_irq();
+	const struct hakios_board *original = hakios_board();
+	CHECK(original != NULL, "generated K40 board");
+	if (!original) return;
+	struct hakios_board bad = *original;
+	found = &bad;
+	bad.pcie.msi_spi++;
+	qca_irq_start();
+	bad = *original;
+	bad.pcie.msi_register += 4;
+	qca_irq_start();
+	bad = *original;
+	bad.wifi.radio_model = LX_RADIO_WCN6750;
+	qca_irq_start();
+	bad = *original;
+	bad.name = "phone-i2c";
+	qca_irq_start();
+	found = original;
+	whole = false;
+	qca_irq_start();
+	whole = true;
+	qca.mhi.open = false;
+	qca_irq_start();
+	qca.mhi.open = true;
+	qca.port.master = false;
+	qca_irq_start();
+	qca.port.master = true;
+	ending = true;
+	qca_irq_start();
+	ending = false;
+	const char *args[] = { "wifi=1", "wifi=1 wifi_irq=0", "wifi=1 wifi_irq=1", "wifi=1 wifi_irq=3" };
+	for (unsigned i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+		boot_args = args[i];
+		qca_irq_start();
+	}
+	CHECK(!mhi_lines.attempts && !qca_irq_idle(100), "poll unless explicitly requested on the verified layout");
+}
+
+static void
+mhi_irq_partial(void)
+{
+	mhi_for_irq();
+	for (unsigned i = 1; i <= 3; i++) {
+		mhi_lines.attempts = mhi_lines.detached = 0;
+		mhi_lines.refuse = i;
+		qca_irq_start();
+		CHECK(mhi_lines.attempts == i && mhi_lines.detached == i - 1 && !qca_irq.attached,
+		    "rollback after refusal at line %u", i);
+		CHECK(!qca_irq_idle(100), "partial setup keeps polling");
+	}
+}
+
+static void
+mhi_irq_wakeup(void)
+{
+	mhi_for_irq();
+	qca_irq_start();
+	CHECK(qca_irq.attached == 3 && !qca_irq_idle(100), "attachment alone does not extend waits");
+	if (qca_irq.attached != 3) return;
+	mhi_lines.handler[0](NULL, 800);
+	mhi_lines.handler[1](NULL, 801);
+	qca.mhi.received++;
+	CHECK(!qca_irq_idle(20), "early or non-transfer edges do not verify RX");
+	mhi_lines.handler[2](NULL, 802);
+	CHECK(!qca_irq_idle(20), "a send completion alone does not verify RX");
+	mhi_lines.handler[2](NULL, 802);
+	qca.mhi.received++;
+	CHECK(!qca_irq_idle(0) && qca_irq.verified && !qca_irq_idle(10) && qca_irq_idle(11),
+	    "verified RX and ten quiet looks before a longer wait");
+	uint32_t before = qca_irq.generation;
+	mhi_lines.handler[2](NULL, 802);
+	qca_irq_wait(before);
+	CHECK(!qca_irq.waits, "an edge between polling and sleeping cancels the wait");
+	qca_irq_wait(qca_irq.generation);
+	CHECK(qca_irq.waits == 1, "quiet wait has a timeout");
+	before = qca_irq.generation;
+	qca_irq_kick();
+	qca_irq_wait(before);
+	link_wanted = false;
+	qca_irq_wait(qca_irq.generation);
+	CHECK(qca_irq.waits == 1, "a send or stop prevents sleep");
+	qca_irq_off("stop");
+	qca_irq_off("already stopped");
+	CHECK(!qca_irq.attached && !qca_irq.verified && mhi_lines.detached == 3, "stop drains once");
+}
+
+static void
+mhi_irq_silent(void)
+{
+	mhi_for_irq();
+	qca_irq_start();
+	for (unsigned i = 1; i <= QCA_MHI_PROBE; i++) {
+		CHECK(!qca_irq_idle(i), "no transfer evidence, no extended wait");
+	}
+	CHECK(mhi_lines.detached == 3 && !qca_irq.attached && !qca_irq.waits, "unverified lines released");
+}
+
+static void
+mhi_irq_lost(void)
+{
+	mhi_for_irq();
+	qca_irq_start();
+	CHECK(qca_irq.attached == 3, "three vectors");
+	if (qca_irq.attached != 3) return;
+	mhi_lines.handler[2](NULL, 802);
+	qca.mhi.received++;
+	CHECK(qca_irq_idle(11), "verified");
+	qca.mhi.received++;
+	CHECK(!qca_irq_idle(11) && !qca_irq.verified && !qca_irq.attached && mhi_lines.detached == 3,
+	    "a receive found only by polling revokes longer waits");
+	CHECK(!qca_irq_idle(100), "no automatic rearm");
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -1620,6 +1779,9 @@ static const struct {
 	{ "alioth_station", alioth_station },
 	{ "another_board", another_board },
 	{ "the_drivers_files", the_drivers_files },
+	{ "mhi_irq_silent", mhi_irq_silent },
+	{ "mhi_irq_options", mhi_irq_options }, { "mhi_irq_partial", mhi_irq_partial },
+	{ "mhi_irq_wakeup", mhi_irq_wakeup }, { "mhi_irq_lost", mhi_irq_lost },
 };
 
 int

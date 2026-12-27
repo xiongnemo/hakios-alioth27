@@ -201,6 +201,14 @@ void loader_return(void) { }
 #undef get
 #undef printf
 
+/* The integrated radio never requests PCIe MHI interrupts. */
+kern_return_t
+gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, void (*handler)(void *, uint32_t) __unused, void *context __unused)
+{
+	abort();
+}
+void gic_v3_spi_detach(uint32_t intid __unused) { abort(); }
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
