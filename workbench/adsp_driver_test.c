@@ -102,6 +102,8 @@ uint64_t kvtophys(vm_offset_t va) { return va; }
 
 /* (what adsp.c calls elsewhere: these scenarios reach none of it, or nothing of it that answers) */
 struct fake_lock hakios_aop_mailbox_lock = { PTHREAD_MUTEX_INITIALIZER }, hakios_smem_alloc_lock = { PTHREAD_MUTEX_INITIALIZER };
+struct fake_lock hakios_scm_lock = { PTHREAD_MUTEX_INITIALIZER };
+uint32_t hakios_dsp_rails_asked[2];
 void hakios_rpmh_lock(void) { }
 void hakios_rpmh_unlock(void) { }
 /* the small image's files: none, unless a scenario has made some */

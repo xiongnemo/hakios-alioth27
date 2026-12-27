@@ -30,6 +30,10 @@ The optional Wi-Fi build script (`kernel/lx/build.sh`) fetches Linux's ath11k
 Those fetched sources are not in this repository. The current Renoir configuration does not link
 an external Wi-Fi object.
 
+The sensor hub's messages and the calls its DSP reads its files with are written from what the open libssc and hexagonrpcd
+do, not from their code: `board/ssc.c`, `board/fastrpc.c`, `board/slpi_rpc.h`. The sensor DSP's bring-up on the Redmi K40
+(`board/slpi.c`) is that phone's 16.5 port's (https://github.com/xiongnemo/hakios-alioth).
+
 The Bluetooth controller's firmware is sent as Linux's Qualcomm Bluetooth driver (btqca.c) sends it (the files' TLV and ELF
 forms, the segments of the vendor command 0xfc00, which answers a download mode leaves out): `board/bt_qca.h` is written
 from what that driver does, not from its code.

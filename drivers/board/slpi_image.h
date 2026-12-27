@@ -20,6 +20,8 @@ struct slpi_image_plan {
 	uint32_t count;            /* zero until all files have been checked */
 	uint32_t span;             /* exact end of the last segment, before page rounding */
 	struct slpi_image_piece piece[SLPI_MAX_SEGMENTS];
+	const uint8_t *header;     /* the MDT itself, for TrustZone, and its length */
+	uint32_t header_size;
 };
 
 /* Ordinary RAM only. A caller must own the destination and keep the plan and

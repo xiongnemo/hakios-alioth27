@@ -311,10 +311,12 @@ F:	drivers/board/slpi_link.h
 F:	drivers/board/slpi_registry_core.h
 F:	drivers/board/slpi_catalog.h
 F:	drivers/board/slpi_fastrpc_core.h
+F:	drivers/board/slpi_rpc.h
 F:	drivers/board/ssc.c
 F:	drivers/board/fastrpc.c
 F:	include/board/motion.h
 T:	workbench/slpi_driver_test.c
+T:	workbench/slpi_start_test.c
 T:	workbench/slpi_registry_test.c
 T:	workbench/slpi_fastrpc_test.c
 T:	workbench/ssc_test.c
@@ -359,6 +361,8 @@ F:	drivers/board/scm.h
 F:	drivers/board/mdt.h
 F:	drivers/board/ipc.h
 F:	drivers/board/glink_queue.h
+F:	drivers/board/dsp_link.h
+F:	drivers/board/dsp_rails.h
 F:	drivers/board/qrtr_frame.h
 F:	drivers/board/qmi.c
 F:	include/board/qmi.h

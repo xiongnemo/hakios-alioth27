@@ -12,6 +12,7 @@
 #define SC(method, in, out) ((uint32_t)(method) << 24 | (uint32_t)(in) << 16 | (uint32_t)(out) << 8)
 #define TEMP "/mnt/vendor/persist/sensors/registry/registry/../temp.json"
 #define VERSION "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version"
+#define FOLDER "/vendor/etc/sensors"
 #define SAMPLE "/vendor/etc/sensors/test"
 
 static unsigned failures, lookups;
@@ -32,6 +33,19 @@ lookup(const void *root, const char *key, uint32_t *size)
 	lookups++;
 	*size = sizeof(image);
 	return !strcmp(key, &SAMPLE[1]) ? root : NULL;
+}
+
+/* two names in one directory, and nothing anywhere else */
+static bool
+list(const void *root, const char *key, uint32_t *cursor, char *name, size_t room)
+{
+	CHECK(root == image && room >= 256);
+	if (strcmp(key, &FOLDER[1]) || *cursor > 1) {
+		return false;
+	}
+	strcpy(name, *cursor ? "config" : "test");
+	++*cursor;
+	return true;
 }
 
 static bool
@@ -55,7 +69,7 @@ exchange(void *transport, const uint32_t previous[4], const uint8_t *answer, uin
 	return !p->gone;
 }
 
-static const struct slpi_rpc_link link = { &peer, exchange, image, lookup };
+static const struct slpi_rpc_link link = { &peer, exchange, image, lookup, list };
 
 static void
 arg(const void *data, uint32_t size)
@@ -173,11 +187,13 @@ discard_only(void)
 	fd_op(3, fd, SLPI_RPC_FAILED);
 	fd_op(3, open_file(false, VERSION, "w", 0), 0);
 	open_file(false, SAMPLE, "w", SLPI_RPC_UNSUPPORTED);
-	open_file(true, TEMP, "r", SLPI_RPC_BAD_PARAM);
+	open_file(true, TEMP, "r", SLPI_RPC_FAILED);
 	open_file(true, TEMP ".new", "w", SLPI_RPC_UNSUPPORTED);
 	open_file(true, VERSION, "r+", SLPI_RPC_UNSUPPORTED);
-	open_file(false, "/outside", "r", SLPI_RPC_BAD_PARAM);
-	open_file(true, "/vendor/etc/sensors/../test", "r", SLPI_RPC_BAD_PARAM);
+	open_file(false, "/outside", "r", SLPI_RPC_FAILED);
+	open_file(true, "oemconfig.so", "r", SLPI_RPC_FAILED);
+	CHECK(!strcmp(s.absent, "oemconfig.so"));
+	open_file(true, "/vendor/etc/sensors/../test", "r", SLPI_RPC_FAILED);
 	CHECK(lookups == 0);
 	open_file(false, "/vendor/etc/sensors/missing", "r", SLPI_RPC_FAILED);
 	write[0] = open_file(true, SAMPLE, "r", 0);
@@ -201,6 +217,22 @@ bad_frames(void)
 	call(SC(0, 6, 1), SLPI_RPC_BAD_PARAM, 0);
 	peer.bytes = SLPI_RPC_INPUT + 1;
 	call(SC(0, 3, 1), SLPI_RPC_BAD_PARAM, 0);
+	{
+		/* a write that is right in every other way, but for the one byte it says there is past the request's room */
+		uint32_t fd = open_file(true, TEMP, "w", 0), words[2] = { fd, SLPI_RPC_INPUT + 1 - 24 };
+
+		arg(words, 8);
+		memcpy(buffers.request, peer.request, 16);
+		memcpy(buffers.request + 16, &words[1], 4);
+		peer.bytes = SLPI_RPC_INPUT + 1;
+		call(SC(5, 2, 1), SLPI_RPC_BAD_PARAM, 0);
+		words[1]--;
+		arg(words, 8);
+		memcpy(peer.request + 16, &words[1], 4);
+		peer.bytes = SLPI_RPC_INPUT;
+		call(SC(5, 2, 1), 0, 16);
+		fd_op(3, fd, 0);
+	}
 	memcpy(peer.request, &huge, 4);
 	peer.bytes = 4;
 	call(SC(0, 3, 1), SLPI_RPC_BAD_PARAM, 0);
@@ -233,13 +265,148 @@ bad_frames(void)
 	CHECK(lookups == 0);
 }
 
+/* one name, with the method's number first where it has one of its own: opendir, stat */
+static void
+name_op(uint32_t method, const char *name, uint32_t status, uint32_t length)
+{
+	uint32_t words[] = { method, (uint32_t)strlen(name) + 1 };
+
+	arg(words + (method < 31), method < 31 ? 4 : 8);
+	arg(name, words[1]);
+	call(SC(method < 31 ? method : 31, 2, 1), status, status ? 0 : length);
+}
+
+static void
+directory(void)
+{
+	static char blank[264];
+	uint32_t handle[2] = { 0, 0 }, wide[2];
+
+	name_op(26, FOLDER, 0, 16);
+	CHECK(word(0) == 8 && word(12) == 0);
+	handle[0] = word(8);
+	for (unsigned i = 0; i < 3; i++) {
+		arg(handle, 8);
+		call(SC(28, 1, 1), 0, 8 + 264);
+		CHECK(word(0) == 264 && word(8) == 0);
+		CHECK(!strcmp((char *)buffers.answer + 12, i == 0 ? "test" : i == 1 ? "config" : ""));
+		CHECK(word(8 + 260) == (i == 2));
+	}
+	CHECK(!memcmp(buffers.answer + 12, blank, 256));
+	/* a directory is no file, a file no directory, and its handle's upper half is part of it */
+	read_file(handle[0], 1, SLPI_RPC_BAD_PARAM);
+	fd_op(3, handle[0], SLPI_RPC_BAD_PARAM);
+	wide[0] = handle[0], wide[1] = 1;
+	arg(wide, 8);
+	call(SC(28, 1, 1), SLPI_RPC_BAD_PARAM, 0);
+	arg(handle, 8);
+	call(SC(27, 1, 0), 0, 0);
+	arg(handle, 8);
+	call(SC(28, 1, 1), SLPI_RPC_FAILED, 0);
+	wide[0] = open_file(false, SAMPLE, "r", 0), wide[1] = 0;
+	arg(wide, 8);
+	call(SC(28, 1, 1), SLPI_RPC_BAD_PARAM, 0);
+	name_op(26, FOLDER "/none", SLPI_RPC_FAILED, 0);
+	name_op(26, "/vendor", SLPI_RPC_FAILED, 0);
+	CHECK(!strcmp(s.absent, "/vendor"));
+
+	name_op(31, SAMPLE, 0, 8 + 96);
+	CHECK(word(0) == 96 && word(8 + 24) == 0100644 && word(8 + 28) == 1 && word(8 + 40) == sizeof(image) && word(8 + 44) == 0);
+	name_op(31, FOLDER, 0, 8 + 96);
+	CHECK(word(8 + 24) == 0040755 && word(8 + 40) == 0);
+	name_op(31, "/vendor/etc/sensors/none", SLPI_RPC_FAILED, 0);
+}
+
+static void
+other_methods(void)
+{
+	static const char to[] = "/mnt/vendor/persist/sensors/registry/registry/made";
+	uint32_t fd = open_file(false, SAMPLE, "r", 0), scratch = open_file(true, TEMP, "w", 0);
+	uint32_t names[3] = { 33, sizeof(TEMP), sizeof(to) }, cut[3] = { 32, scratch, 0 }, odd = 30;
+
+	read_file(fd, 2, 0);
+	arg(&fd, 4);
+	call(SC(8, 1, 1), 0, 12);
+	CHECK(word(0) == 4 && word(8) == 2);
+	arg(&fd, 4);
+	call(SC(10, 1, 1), 0, 16);
+	CHECK(word(0) == 8 && word(8) == sizeof(image) && word(12) == 0);
+	arg(&fd, 4);
+	call(SC(12, 1, 1), 0, 12);
+	CHECK(word(8) == 0);
+	fd_op(11, fd, 0);
+	read_file(fd, 3, 0);
+	CHECK(word(8) == 3);
+	arg(&fd, 4);
+	call(SC(12, 1, 1), 0, 12);
+	CHECK(word(8) == 1);
+	/* the scratch file's lasting name is agreed to; any other file's is not */
+	arg(names, sizeof(names));
+	arg(TEMP, sizeof(TEMP));
+	arg(to, sizeof(to));
+	call(SC(31, 3, 0), 0, 0);
+	names[1] = sizeof(SAMPLE);
+	arg(names, sizeof(names));
+	arg(SAMPLE, sizeof(SAMPLE));
+	arg(to, sizeof(to));
+	call(SC(31, 3, 0), SLPI_RPC_UNSUPPORTED, 0);
+	arg(cut, sizeof(cut));
+	call(SC(31, 1, 0), 0, 0);
+	cut[1] = fd;
+	arg(cut, sizeof(cut));
+	call(SC(31, 1, 0), SLPI_RPC_BAD_PARAM, 0);
+	arg(&odd, 4);
+	call(SC(31, 1, 0), SLPI_RPC_BAD_PARAM, 0);      /* (a number that has a scalar of its own) */
+	odd = 24;
+	arg(&odd, 4);
+	call(SC(24, 1, 0), SLPI_RPC_UNSUPPORTED, 0);    /* fremove */
+	call(SC(31, 0, 0), SLPI_RPC_BAD_PARAM, 0);
+	CHECK(s.unserved >= 4 && s.handle == 1 && s.scalars == SC(31, 0, 0));
+}
+
+/* The DSP asks for our interfaces by name before anything else: it is given apps_std, as handle 1, and nothing more. */
+static void
+interfaces(void)
+{
+	uint32_t open[2] = { 9, 255 }, close[2] = { 1, 256 };
+
+	peer.handle = 0;
+	arg(open, 8);
+	arg("apps_std", 9);
+	call(SC(0, 2, 2), 0, 24 + 255);
+	CHECK(word(0) == 8 && word(8) == 1 && word(12) == 0 && word(16) == 255 && word(24) == 0);
+	open[1] = 0;
+	arg(open, 8);
+	arg("apps_std", 9);
+	call(SC(0, 2, 2), 0, 20);
+	arg(open, 8);
+	arg("apps_mem", 9);
+	call(SC(0, 2, 2), SLPI_RPC_NO_INTERFACE, 0);
+	open[0] = 8;
+	arg(open, 8);
+	arg("apps_std", 9);
+	call(SC(0, 2, 2), SLPI_RPC_BAD_PARAM, 0);
+	open[0] = 9;
+	open[1] = SLPI_RPC_READ + 1;
+	arg(open, 8);
+	arg("apps_std", 9);
+	call(SC(0, 2, 2), SLPI_RPC_NO_MEMORY, 0);
+	arg(close, 8);
+	call(SC(1, 1, 2), 0, 16 + 256);
+	CHECK(word(0) == 4 && word(8) == 0 && word(12) == 256);
+	arg(close, 8);
+	call(SC(2, 1, 2), SLPI_RPC_UNSUPPORTED, 0);
+	peer.handle = 1;
+	CHECK(lookups == 0);
+}
+
 static void
 sessions(void)
 {
 	static struct slpi_rpc other;
 	static struct slpi_rpc_buffers separate;
 	static struct peer second;
-	struct slpi_rpc_link alternate = { &second, exchange, image, lookup };
+	struct slpi_rpc_link alternate = { &second, exchange, image, lookup, list };
 
 	CHECK(!slpi_rpc_begin(&s, &alternate, &separate));
 	CHECK(slpi_rpc_begin(&other, &alternate, &separate));
@@ -277,6 +444,9 @@ static const struct {
 	{ "registry_discard", discard_only },
 	{ "bad_frames", bad_frames },
 	{ "independent_sessions", sessions },
+	{ "directory", directory },
+	{ "other_methods", other_methods },
+	{ "interfaces", interfaces },
 };
 
 int

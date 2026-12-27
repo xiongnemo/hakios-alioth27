@@ -127,7 +127,7 @@ hakios_drivers_init(void)
 		hakios_wifi_init();  /* boot-arg wifi=1 */
 	}
 	if (CONFIG_QCOM_SLPI) {
-		hakios_slpi_init();  /* slpi=1 sensors=1 slpi_step=1: survey the separate sensor DSP */
+		hakios_slpi_init();  /* slpi=1 sensors=1 slpi_step=N: the separate sensor DSP, looked at, started and its sensors read */
 	}
 	if (CONFIG_AUDIO_DSP) {
 		hakios_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */

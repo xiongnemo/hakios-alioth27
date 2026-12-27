@@ -1029,8 +1029,12 @@ out:
  * Each client has at most one outstanding control request. Only an accepted request changes the subscriptions.
  * The lookup service may first return an empty set and then notify us as the registry becomes available.
  */
-static const unsigned slpi_types[] = { HAKIOS_MOTION_LIGHT, HAKIOS_MOTION_ACCEL, HAKIOS_MOTION_GYRO };
+static const unsigned slpi_types[] = { HAKIOS_MOTION_LIGHT, HAKIOS_MOTION_ACCEL, HAKIOS_MOTION_GYRO,
+	/* only looked for (HAKIOS_SSC_LOOK), never started */
+	HAKIOS_MOTION_MAG, HAKIOS_MOTION_PROXIMITY, HAKIOS_MOTION_STEPS, HAKIOS_MOTION_PICKUP };
+#define SLPI_STARTED    3u      /* how many of them, from the first on, this client starts */
 #define SLPI_TYPES (sizeof(slpi_types) / sizeof(slpi_types[0]))
+#define SLPI_STARTED_BITS (1u << HAKIOS_MOTION_LIGHT | 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_GYRO)
 
 /* ssc_owner protects the local port and its lifetime. ssc_lock protects the session and the two motion records.
  * Never call the router under ssc_lock: even lookup and send can call us back inline. */
@@ -1039,7 +1043,15 @@ static struct {
 	struct hakios_qrtr_port *port;
 	uint32_t light_hz;
 	uint16_t tx;
+	enum hakios_ssc_slpi_use use;   /* written with ssc_lock held as well */
 } slpi;
+
+/* What the client has is not the system's (LOOK, TRY): with ssc_lock held. */
+static bool
+slpi_private(void)
+{
+	return slpi.port != NULL && slpi.use != HAKIOS_SSC_GIVE;
+}
 
 static struct {
 	uint32_t node, peer, subscribed, enabled;
@@ -1152,7 +1164,7 @@ slpi_event(uint64_t low, uint64_t high, struct pr r, int *millilux)
 		slpi_names(r);
 		return;
 	}
-	for (unsigned i = 0; i < SLPI_TYPES; i++) {
+	for (unsigned i = 0; i < SLPI_STARTED; i++) {
 		unsigned s = slpi_types[i], bit = 1u << s;
 
 		if (!(hub.enabled & bit) || low != hub.sensor[s].low || high != hub.sensor[s].high) continue;
@@ -1286,7 +1298,8 @@ slpi_receive(__unused void *ctx, uint32_t node, uint32_t port, const void *data,
 		if (ack && hub.pending && ssc_le16(frame + 1) == slpi.tx) {
 			bool ok = !refused && !ssc_le16(payload) && !ssc_le16(payload + 2);
 
-			if (ok && have_client) {
+			/* (0 is no number: the K40's hub was seen to answer with it, and its reports are held against none then) */
+			if (ok && have_client && client) {
 				hub.client = client;
 				hub.have_client = true;
 			}
@@ -1295,6 +1308,7 @@ slpi_receive(__unused void *ctx, uint32_t node, uint32_t port, const void *data,
 			slpi_report(payload + 2, size - 2, &millilux);
 		}
 	}
+	if (slpi_private()) millilux = -1;
 	lck_mtx_unlock(&ssc_lock);
 	if (millilux >= 0) hakios_als_report((uint32_t)millilux, "slpi");
 }
@@ -1303,9 +1317,9 @@ slpi_receive(__unused void *ctx, uint32_t node, uint32_t port, const void *data,
 static size_t
 slpi_next(uint8_t frame[224], uint64_t now)
 {
-	uint32_t mask = wanted;
+	uint32_t mask = slpi.use == HAKIOS_SSC_GIVE ? wanted : slpi.use == HAKIOS_SSC_TRY ? SLPI_STARTED_BITS : ~0u;
 
-	for (unsigned i = 0; i < SLPI_TYPES; i++) {
+	for (unsigned i = 0; i < (slpi.use == HAKIOS_SSC_LOOK ? SLPI_TYPES : SLPI_STARTED); i++) {
 		unsigned s = slpi_types[i], bit = 1u << s, message;
 		uint64_t low = hub.sensor[s].low, high = hub.sensor[s].high;
 		uint8_t body[48];
@@ -1324,7 +1338,7 @@ slpi_next(uint8_t frame[224], uint64_t now)
 			pb_varint(&p, s != HAKIOS_MOTION_LIGHT);     /* default_only */
 			pb_tag(&p, 3, 0);
 			pb_varint(&p, 1);                           /* register_updates */
-		} else if (!(ssc.motion.found & bit) || (hub.enabled & bit)) {
+		} else if (!(ssc.motion.found & bit) || (hub.enabled & bit) || slpi.use == HAKIOS_SSC_LOOK) {
 			continue;
 		} else if (s == HAKIOS_MOTION_LIGHT && !slpi.light_hz) {
 			message = MSG_ON_CHANGE;
@@ -1385,28 +1399,31 @@ static void
 slpi_release(void)
 {
 	slpi.ops->close(slpi.port);
+	lck_mtx_lock(&ssc_lock);
 	slpi.port = NULL;
 	slpi.ops = NULL;
-	lck_mtx_lock(&ssc_lock);
 	slpi_reset();
 	lck_mtx_unlock(&ssc_lock);
 }
 
 int
-hakios_ssc_slpi_open(const struct hakios_qrtr_ops *ops, uint32_t light_hz)
+hakios_ssc_slpi_open(const struct hakios_qrtr_ops *ops, uint32_t light_hz, enum hakios_ssc_slpi_use use)
 {
+	struct hakios_qrtr_port *port;
 	int error = 0;
 
 	if (!ops || !ops->open || !ops->lookup || !ops->send || !ops->close || light_hz > 100) return EINVAL;
 	lck_mtx_lock(&ssc_owner);
 	if (ssc.runs || ssc.port || slpi.port) {
 		error = EBUSY;
-	} else if (!(slpi.port = ops->open(slpi_receive, slpi_server, NULL))) {
+	} else if (!(port = ops->open(slpi_receive, slpi_server, NULL))) {
 		error = ENXIO;
 	} else {
+		lck_mtx_lock(&ssc_lock);
+		slpi.port = port;
 		slpi.ops = ops;
 		slpi.light_hz = light_hz;
-		lck_mtx_lock(&ssc_lock);
+		slpi.use = use;
 		slpi_reset();
 		lck_mtx_unlock(&ssc_lock);
 		error = ops->lookup(slpi.port, QMI_SSC, 1, 0);
@@ -1424,6 +1441,26 @@ hakios_ssc_slpi_close(void)
 	lck_mtx_unlock(&ssc_owner);
 }
 
+void
+hakios_ssc_slpi_read(struct hakios_motion *motion)
+{
+	lck_mtx_lock(&ssc_lock);
+	*motion = ssc.motion;
+	lck_mtx_unlock(&ssc_lock);
+}
+
+void
+hakios_ssc_slpi_say(const char *when)
+{
+	struct hakios_motion m;
+	const struct hakios_motion_sample *a = &m.sample[HAKIOS_MOTION_ACCEL], *g = &m.sample[HAKIOS_MOTION_GYRO];
+	const struct hakios_motion_sample *l = &m.sample[HAKIOS_MOTION_LIGHT];
+
+	hakios_ssc_slpi_read(&m);
+	tell("slpi: ssc: %s: found %#x, streaming %#x; accelerometer %s%lld.%03d %s%lld.%03d %s%lld.%03d m/s2 (%u), gyroscope "
+	    "%s%lld.%03d %s%lld.%03d %s%lld.%03d rad/s (%u), light %s%lld.%03d lux (%u)\n", when, m.found, m.streaming, MILLI(a->v[0]),
+	    MILLI(a->v[1]), MILLI(a->v[2]), a->count, MILLI(g->v[0]), MILLI(g->v[1]), MILLI(g->v[2]), g->count, MILLI(l->v[0]), l->count);
+}
 
 static void
 ssc_adsp_up(const struct hakios_qrtr_ops *transport)
@@ -1500,6 +1537,9 @@ sysctl_motion SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	lck_mtx_lock(&ssc_lock);
 	m = ssc.motion;
+	if (slpi_private()) {
+		memset(&m, 0, sizeof(m));
+	}
 	lck_mtx_unlock(&ssc_lock);
 	m.version = HAKIOS_MOTION_VERSION;
 	return SYSCTL_OUT(req, &m, sizeof(m));
@@ -1535,6 +1575,9 @@ sysctl_motion_ring SYSCTL_HANDLER_ARGS
 	}
 	lck_mtx_lock(&ssc_lock);
 	*r = ssc.ring;
+	if (slpi_private()) {
+		memset(r, 0, sizeof(*r));
+	}
 	lck_mtx_unlock(&ssc_lock);
 	r->version = HAKIOS_MOTION_VERSION;
 	error = SYSCTL_OUT(req, r, sizeof(*r));
