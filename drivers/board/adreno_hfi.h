@@ -1,6 +1,6 @@
 /*
  * Pure admission and reply checks for the A6xx GMU queues. Only workbench
- * includes this file. No hardware access, clock, retry, vote or lock lives here.
+ * runs the transaction model. The driver shares the room and echo checks. No hardware access, clock, retry, vote or lock lives here.
  * A caller must hold the service lock across admission and publication, supply
  * a stable receive snapshot and stop this session before teardown. A reply
  * confirms a message only. It does not measure a clock.

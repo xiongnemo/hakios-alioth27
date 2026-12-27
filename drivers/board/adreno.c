@@ -114,6 +114,7 @@
 #include "adreno_profile.h"
 #include "thermal_core.h"
 #include "alioth_gpu_guard.h"
+#include "adreno_hfi.h"
 
 #include "board.h"
 #include "log.h"
@@ -2249,11 +2250,6 @@ alioth_board(const struct hakios_board *b)
  * that the firmware echoed our request. Keep a separate, stricter result
  * without changing which messages the existing startup path accepts.
  */
-struct hfi_observation {
-	uint32_t request, matching, header, echo, verdict;
-	bool room;
-};
-
 static bool
 hfi_observe_vote(uint32_t id, uint32_t words)
 {
@@ -2268,15 +2264,9 @@ hfi_observe_vote(uint32_t id, uint32_t words)
 static bool
 hfi_vote_fits(uint32_t size, uint32_t r, uint32_t w)
 {
-	return size == HFI_QUEUE_WORDS && r < size && w < size && !((r | w) & 3) &&
-	    (w + 4) % size != r;
-}
-
-static bool
-hfi_observed_echo(const struct hfi_observation *o)
-{
-	return o->matching == 1 && o->echo == o->request &&
-	    ((o->header >> 8) & 0xff) >= 3 && o->verdict == 0;
+	_Static_assert(HFI_QUEUE_WORDS == HFI_RING_WORDS, "HFI queue size");
+	_Static_assert(HFI_ANSWER == HFI_TX_ANSWER, "HFI reply type");
+	return hfi_ring_fits((struct hfi_cursor){ .words = size, .read = r, .write = w }, 4);
 }
 
 /* Everything waiting in a queue of the GMU's; true if the answer to the message numbered `number` was among it. */
