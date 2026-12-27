@@ -11,6 +11,15 @@ CLIENT = re.compile(r"ArcOrder\[([1-9]\d*)\] (.*)")
 DRIVER = re.compile(r"ArcturusEngine\[ArcOrder ([1-9]\d*)\]: queue: (caller.*)")
 
 
+# The kernel names the process in a VM diagnostic. Match only that
+# record, with a timestamp and a range, never a bare ArcOrder message.
+UNNEST = re.compile(
+    r"\[\s*\d+\.\d+\]: ArcOrder\[\d+\] triggered unnest of range 0x[0-9a-f]+->0x[0-9a-f]+ "
+    r"of DYLD shared region in VM map 0x[0-9a-f]+\.(?: While not abnormal for debuggers, "
+    r"this increases system memory footprint almost permanently \(until the shared region is re-slid\)\.)?"
+)
+
+
 def expected(caller, nested):
     rows = ["BEGIN Adreno 650 Arcturus"]
     for name, order in (("head", "A"), ("event", "AB"), ("reserved", "ABC"), ("reenter", "AB")):
@@ -37,6 +46,8 @@ def check(text, caller=True, qos=False):
             boot = True
         if line.startswith(SECTIONS):
             last = -1
+        if UNNEST.fullmatch(line):
+            continue
         driver = DRIVER.search(line)
         match = driver or CLIENT.search(line)
         if not match:
@@ -68,13 +79,16 @@ def check(text, caller=True, qos=False):
 def self_test():
     prefix = "ArcturusEngine[ArcOrder 42]: queue: "
     keep = ["--- kept lines replay ---"]
+    vm = ("[  12.345678]: ArcOrder[42] triggered unnest of range 0x1000->0x2000 "
+          "of DYLD shared region in VM map 0xabcd.")
     for caller, qos in [(True, False), (True, True), (False, False), (False, True)]:
         for nested in ([False, True] if caller else [False]):
             good = [prefix + f"caller={int(caller)} qos={int(qos)}"]
             good += [(prefix if s.startswith("caller ") else "ArcOrder[42] ") + s for s in expected(caller, nested)]
-            for lines in (good, good + keep + good, good[4:] + keep + good[:6]):
+            for lines in (good, [vm] + good, good + keep + good, good[4:] + keep + good[:6]):
                 assert check("\n".join(lines), caller, qos) == (2 + nested if caller else 0)
-            invalid = [good + [good[-1]], good + keep + ["ArcOrder[42] FAIL timeout 15s"],
+            invalid = [good + [vm + " FAIL"], good + [vm.split("]: ")[1]],
+                       good + [good[-1]], good + keep + ["ArcOrder[42] FAIL timeout 15s"],
                        good + ["== XNULOADER run"], good + keep + ["ArcOrder[43] BEGIN head"],
                        good + [prefix + "caller submit 4"]]
             for i, row in enumerate(good):
