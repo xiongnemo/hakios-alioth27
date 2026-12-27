@@ -166,12 +166,49 @@ test_lock(lck_mtx_t *lock)
 	lck_mtx_lock(lock);
 }
 
+/* Inject work on either side of the final generation check. Keep the real
+ * fakekernel event and timeout, and never assert a scheduling duration. */
+static void (*on_declare)(void), (*on_block)(void);
+static uint64_t wait_ns;
+static unsigned wait_blocks, wait_wakes;
+static event_t wait_key;
+
+static void
+test_declare(event_t event, int how, uint32_t ticks, uint64_t unit)
+{
+	assert_wait_timeout(event, how, ticks, unit);
+	wait_key = event;
+	wait_ns = ticks * unit;
+	if (on_declare) on_declare();
+}
+
+static wait_result_t
+test_block(thread_continue_t continuation)
+{
+	wait_blocks++;
+	if (on_block) on_block();
+	return thread_block(continuation);
+}
+
+static void
+test_wake(event_t event)
+{
+	if (event == wait_key) wait_wakes++;
+	thread_wakeup(event);
+}
+
+#define assert_wait_timeout test_declare
+#define thread_block test_block
+#define thread_wakeup test_wake
 #undef lck_mtx_lock
 #define lck_mtx_lock(lock) test_lock(lock)
 #define hakios_scm_call test_scm
 #define get adsp_get
 #include "board/adsp.c"
 #undef get
+#undef assert_wait_timeout
+#undef thread_block
+#undef thread_wakeup
 #undef hakios_scm_call
 #undef printf
 
@@ -182,9 +219,9 @@ static int failures;
 
 /* the phone, with the driver's blocks where hakios_adsp_init() and the first steps put them, and no pauses */
 static void
-phone(void)
+phone_on(const char *name)
 {
-	board = "phone-video";
+	board = name;
 	boot_args = "";
 	fake_delay_divisor = 5;
 	aoss.phys = hakios_board()->ipc.aoss;
@@ -194,6 +231,12 @@ phone(void)
 	pause_ms = 0;
 	new_from = ~0u;
 	step = 9;
+}
+
+static void
+phone(void)
+{
+	phone_on("phone-video");
 }
 
 /* ---- the shared memory, laid out as a boot loader does (workbench/smem_test.c) ---------------------------- */
@@ -383,6 +426,124 @@ log_printable(void)
 }
 
 /* ---- scenarios -------------------------------------------------------------------------------------- */
+
+static bool
+audio_event(uint8_t service __unused, uint16_t port __unused, uint32_t opcode __unused,
+    uint32_t token __unused, const uint32_t *payload __unused, uint32_t length __unused)
+{
+	return true;
+}
+
+static void
+idle_send(void)
+{
+	CHECK(hakios_adsp_apr(APR_SVC_ADSP_CORE, 0, 123, AVCS_CMD_ADSP_EVENT_GET_STATE, NULL, 0, 0, NULL),
+	    "APR data sent during wait declaration");
+}
+
+static void
+idle_lookup(void)
+{
+	struct hakios_qrtr_port port = { .number = 0x4000 };
+	CHECK(qrtr_ops.lookup(&port, 400, 1, 0) == 0, "QRTR lookup while armed");
+}
+
+/* One listener, synthetic producer. The queue, IPCC, APR and QRTR are the
+ * driver's. No real DSP, IRQ or dependency on the host's timer resolution. */
+static void
+idle_polls(void)
+{
+	struct glink_poll p = { 0 };
+	unsigned counts[16];
+	uint32_t intent[2] = { 0x200, 3 };
+
+	phone_on("alioth");
+	shared_memory();
+	glink_queues();
+	link_taken_up();
+	glink.agreed = true;
+	channel_opened(CHANNEL_APR, 4);
+	dsp_says(GLINK_INTENT, 4, 1, intent, sizeof(intent));
+	pump();
+
+	glink_idle_start(&adsp_idle);
+	CHECK(!idle_ops, "default off");
+	boot_args = "glink_idle=10";
+	glink_idle_start(&adsp_idle);
+	CHECK(!idle_ops, "a duration is not an enable");
+	boot_args = "glink_idle=1";
+	glink_idle_start(&adsp_idle);
+	CHECK(idle_ops == &adsp_idle, "alioth opted in");
+	glink_idle_polled(&p, true);
+	for (unsigned i = 0; i < 10; i++) {
+		glink_idle_wait(&p);
+		glink_idle_polled(&p, false);
+	}
+	CHECK(p.fast == 10 && !p.slow && !wait_blocks, "ten quiet polls first");
+	glink_idle_wait(&p);
+	CHECK(p.slow == 1 && wait_blocks == 1 && wait_ns == 4000000, "bounded wait");
+
+	/* Data published after assert_wait, before the check. No block, even
+	 * if thread_wakeup did not yet see the waiter. */
+	on_declare = idle_send;
+	glink_idle_wait(&p);
+	on_declare = NULL;
+	CHECK(p.kicked == 1 && wait_blocks == 1 && !p.quiet, "racing APR send detected");
+	for (unsigned i = 0; i < 20; i++) glink_idle_polled(&p, false);
+	CHECK(!p.quiet, "outgoing data still unread by DSP");
+	dsp_reads(counts);
+	CHECK(counts[GLINK_DATA] == 1, "sent once");
+
+	/* Each form of unfinished work suppresses the longer wait. */
+	apr_waited_for = 71;
+	for (unsigned i = 0; i < 12; i++) glink_idle_polled(&p, false);
+	CHECK(!p.quiet, "an APR command needs its reply");
+	apr_waited_for = 0;
+	battmgr_waiting = true;
+	for (unsigned i = 0; i < 12; i++) glink_idle_polled(&p, false);
+	CHECK(!p.quiet, "a battery property needs its reply");
+	battmgr_waiting = false;
+	hakios_adsp_apr_events(audio_event);
+	for (unsigned i = 0; i < 12; i++) glink_idle_polled(&p, false);
+	CHECK(!p.quiet, "playback active");
+	hakios_adsp_apr_events(NULL);
+	hakios_adsp_apr_events_second(audio_event);
+	for (unsigned i = 0; i < 12; i++) glink_idle_polled(&p, false);
+	CHECK(!p.quiet, "capture active");
+	hakios_adsp_apr_events_second(NULL);
+
+	/* A different client is never acknowledged. Its presence does not
+	 * hide queue activity, even an incomplete message or a non-packet. */
+	pending[0] = IPCC_LPASS << 16 | IPCC_GLINK;
+	pending[1] = 4u << 16 | IPCC_SMP2P;
+	pending_count = 2;
+	for (unsigned i = 0; i < 10; i++) glink_idle_polled(&p, false);
+	glink_idle_polled(&p, doorbells());
+	CHECK(!p.quiet && doorbell.glink == 1 && pending_count == 1 && !doorbells(), "only our doorbell cleared");
+	dsp_says(GLINK_DATA, 4, 1, NULL, 0);
+	pump();
+	for (unsigned i = 0; i < 12; i++) glink_idle_polled(&p, false);
+	CHECK(!p.quiet, "incomplete inbound packet");
+	smem_set_u32(descriptor_at + GLINK_THEIR_HEAD, smem_u32(descriptor_at + GLINK_THEIR_TAIL));
+	for (unsigned i = 0; i < 10; i++) glink_idle_polled(&p, false);
+	dsp_says(GLINK_SIGNALS, 4, 0, NULL, 0);
+	pump();
+	glink_idle_polled(&p, false);
+	CHECK(!p.quiet, "a control message without a doorbell");
+
+	/* Lookup and stop after the final check must wake the matching event. */
+	for (unsigned i = 0; i < 10; i++) glink_idle_polled(&p, false);
+	on_block = idle_lookup;
+	glink_idle_wait(&p);
+	CHECK(!p.quiet && p.kicked == 2 && wait_wakes == 1, "lookup woke listener");
+	for (unsigned i = 0; i < 11; i++) glink_idle_polled(&p, false);
+	on_block = glink_idle_stop;
+	glink_idle_wait(&p);
+	on_block = NULL;
+	CHECK(!idle_ops && !idle_armed && wait_wakes == 2 && p.kicked == 3, "stop woke listener");
+	glink_idle_wait(&p);
+	CHECK(wait_blocks == 3, "no long waits after stop");
+}
 
 /* a message sent on a channel on a thread of its own, as the sound's and the battery's threads send */
 static struct {
@@ -782,6 +943,7 @@ static const struct {
 } scenarios[] = {
 		{ "our_queue", our_queue }, { "no_queue_of_ours", no_queue_of_ours }, { "a_relocatable_image", a_relocatable_image }, { "an_image_linked_elsewhere", an_image_linked_elsewhere },
 		{ "a_fixed_image", a_fixed_image },
+	{ "idle_polls", idle_polls },
 	{ "intent_answer_own_channel", intent_answer_own_channel },
 	{ "intent_told_again", intent_told_again },
 	{ "dsp_gives_up", dsp_gives_up },

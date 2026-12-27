@@ -80,6 +80,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
@@ -464,14 +465,14 @@ static struct {
  * processor's) is left for whoever listens for it: IPCC names the same one until it is cleared,
  * so the look ends there.
  */
-static void
+static bool
 doorbells(void)
 {
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
 		if (who == IPCC_NOBODY || who >> 16 != IPCC_LPASS) {
-			return;
+			return i != 0;
 		}
 		wr(ipcc.base + IPCC_CLEAR, who);
 		doorbell.glink += (who & 0xffff) == IPCC_GLINK;
@@ -484,6 +485,7 @@ doorbells(void)
 			    who & 0xffff);
 		}
 	}
+	return true;
 }
 
 static uint32_t our_box;                /* where in the message memory our mailbox is; 0: not open */
@@ -1753,8 +1755,8 @@ apr_input(const uint8_t *data, uint32_t length)
 	}
 	payload = (header.size < length ? header.size : length) - header_length;
 	apr_in++;
-	if (header.token != apr_waited_for || apr_waited_for == 0) {
-		hakios_apr_events_t events = apr_events;
+	if (header.token == 0 || header.token != __atomic_load_n(&apr_waited_for, __ATOMIC_ACQUIRE)) {
+		hakios_apr_events_t events = __atomic_load_n(&apr_events, __ATOMIC_ACQUIRE);
 		uint32_t words[64];
 
 		bzero(words, sizeof(words));
@@ -1845,6 +1847,7 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 	header->token = token;
 	apr_answer.there = false;
 	__atomic_store_n(&apr_waited_for, token, __ATOMIC_RELEASE);
+	glink_idle_kick();
 	error = glink_send(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length);
 	if (error != 0) {
 		printf("adsp: apr: > opcode %#x to service %u: NOT SENT (%d)\n", opcode, service, error);
@@ -1872,13 +1875,15 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 void
 hakios_adsp_apr_events(hakios_apr_events_t handler)
 {
-	apr_events = handler;
+	__atomic_store_n(&apr_events, handler, __ATOMIC_RELEASE);
+	if (handler) glink_idle_kick();
 }
 
 void
 hakios_adsp_apr_events_second(hakios_apr_events_t handler)
 {
 	__atomic_store_n(&apr_events_second, handler, __ATOMIC_RELEASE);
+	if (handler) glink_idle_kick();
 }
 
 /* A command to one of the DSP's services, and its answer waited for: true, and the answer in apr_answer, if it came. */
@@ -1977,8 +1982,10 @@ battmgr_input(const uint8_t *data, uint32_t length)
 }
 
 /* One property asked for and its answer waited for (a second at most); one thread asks at a time (battmgr_thread). */
+static bool battmgr_waiting;
+
 static bool
-battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
+battmgr_request(uint32_t opcode, uint32_t property, uint32_t *value)
 {
 	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, 0 } };
 	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
@@ -2001,6 +2008,16 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 		sleep_ms(1);
 	}
 	return false;
+}
+
+static bool
+battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
+{
+	__atomic_store_n(&battmgr_waiting, true, __ATOMIC_RELEASE);
+	glink_idle_kick();
+	bool ok = battmgr_request(opcode, property, value);
+	__atomic_store_n(&battmgr_waiting, false, __ATOMIC_RELEASE);
+	return ok;
 }
 
 /* Some gauges report the charge counter in 1/100 uAh, unlike their full and design capacity fields
@@ -2165,6 +2182,19 @@ battmgr_stop(void)
 
 /* ---- the link's thread ----------------------------------------------------------------------------- */
 
+/* Preserve the 1 ms cadence for APR commands and for the entire
+ * lifetime of the real-time playback and capture callbacks. */
+static bool
+adsp_busy(void)
+{
+	return __atomic_load_n(&battmgr_waiting, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&apr_waited_for, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&apr_events, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&apr_events_second, __ATOMIC_ACQUIRE);
+}
+
+static const struct glink_idle_ops adsp_idle = { .feature = HAKIOS_HAS_ADSP, .busy = adsp_busy };
+
 static volatile bool link_wanted, link_runs;
 
 static void
@@ -2173,14 +2203,18 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct smp2p words, last;
 	struct glink_packet *packet;
 	bool gave_up = false;
+	struct glink_poll poll = { 0 };
 
 	link_thread_is = current_thread();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
-	while (link_wanted) {
-		sleep_us(1000);
-		doorbells();
-		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+	while (__atomic_load_n(&link_wanted, __ATOMIC_ACQUIRE)) {
+		glink_idle_wait(&poll);
+		bool busy = doorbells();
+		if (!dsp_words(&words)) {
+			busy = true;
+		} else if (memcmp(&words, &last, sizeof(words)) != 0) {
+			busy = true;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
@@ -2212,10 +2246,13 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 					from = c;
 				}
 			}
-			lck_mtx_unlock(&glink_lock);
 			if (packet == NULL) {
+				glink_idle_polled(&poll, busy);
+				lck_mtx_unlock(&glink_lock);
 				break;
 			}
+			lck_mtx_unlock(&glink_lock);
+			busy = true;
 			if (from == CHANNEL_QRTR) {
 				lck_mtx_lock(&qrtr_calling);
 				qrtr_input(packet->data, packet->length);
@@ -2233,6 +2270,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
 	}
+	glink_idle_report(&poll);
 	link_runs = false;
 	thread_terminate(current_thread());
 }
@@ -2243,7 +2281,8 @@ link_stop(void)
 	struct glink_packet *packet;
 
 	if (link_runs) {
-		link_wanted = false;
+		__atomic_store_n(&link_wanted, false, __ATOMIC_RELEASE);
+		glink_idle_stop();
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
@@ -2464,6 +2503,7 @@ steps_over(uint32_t done)
 void
 hakios_adsp_stop(void)
 {
+	glink_idle_stop();
 	battmgr_stop();
 	hakios_ssc_dsp_down();                 /* (the sensors' streams stopped and their port given back first) */
 	hakios_fastrpc_dsp_down();             /* (and the sensors' domain no longer served) */
@@ -2536,6 +2576,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	if (step == STEPS && dsp_started) {
 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
+		glink_idle_start(&adsp_idle);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */

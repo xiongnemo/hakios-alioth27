@@ -516,6 +516,22 @@ link_layout(const char *name)
 	CHECK(munmap(buf, bytes) == 0);
 }
 
+/* Exercise the point at which the system takes the sensors. Even with
+ * none requested, every earlier step retains the normal cadence. */
+static void
+idle_handoff(const char *name)
+{
+	struct hakios_motion m = { 0 };
+
+	board = !strcmp(name, "idle_foreign") ? "phone-video" : "alioth";
+	boot_args = !strcmp(name, "idle_off") ? "" : !strcmp(name, "idle_invalid") ? "glink_idle=4" : "glink_idle=1";
+	ending = !strcmp(name, "idle_stopping");
+	CHECK(more_given(&m, 49) && !logged("glink_idle"));
+	CHECK(more_given(&m, 50));
+	CHECK(logged("slpi: glink_idle=1: 4 ms after 10 quiet polls") == !strcmp(name, "idle_on"));
+	CHECK(!maps && !probes);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -525,6 +541,9 @@ main(int argc, char **argv)
 		puts("fw_bad_load fw_no_header fw_blocked fw_catalog fw_catalog_short catalog");
 		puts("scratch_canaries scratch_refusals scratch_from_mdt");
 		puts("link_cold link_malformed link_cached link_short link_exact link_alias link_duplicate link_foreign link_line");
+		puts("idle_off idle_invalid idle_foreign idle_stopping idle_on");
+	} else if (!strncmp(argv[1], "idle_", 5)) {
+		idle_handoff(argv[1]);
 	} else if (!strncmp(argv[1], "link_", 5)) {
 		link_layout(argv[1]);
 	} else if (!strcmp(argv[1], "catalog")) {

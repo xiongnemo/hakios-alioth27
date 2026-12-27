@@ -643,14 +643,14 @@ static struct {
 } doorbell;
 
 /* The sensor DSP's rings, counted and cleared; another's is left for whoever listens for it (board/adsp.c). */
-static void
+static bool
 doorbells(void)
 {
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
 		if (who == IPCC_NOBODY || who >> 16 != SLPI_IPCC_CLIENT) {
-			return;
+			return i != 0;
 		}
 		wr(ipcc.base + IPCC_CLEAR, who);
 		doorbell.glink += (who & 0xffff) == IPCC_GLINK;
@@ -662,6 +662,7 @@ doorbells(void)
 			    who & 0xffff);
 		}
 	}
+	return true;
 }
 
 static void
@@ -949,20 +950,27 @@ enum { CHANNEL_QRTR, CHANNEL_FASTRPC, CHANNELS };
 
 static volatile bool link_wanted, link_runs;
 
-/* The link's thread: a look every millisecond, as the audio DSP's. */
+/* Service discovery and finite FastRPC setup calls stay at 1 ms.
+ * The listener's next2 then waits indefinitely for work from the DSP. */
+static const struct glink_idle_ops slpi_idle = { .feature = HAKIOS_HAS_SLPI };
+
 static void
 link_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	struct smp2p words, last;
 	struct glink_packet *packet;
+	struct glink_poll poll = { 0 };
 
 	link_thread_is = current_thread();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
-	while (link_wanted) {
-		sleep_us(1000);
-		doorbells();
-		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+	while (__atomic_load_n(&link_wanted, __ATOMIC_ACQUIRE)) {
+		glink_idle_wait(&poll);
+		bool busy = doorbells();
+		if (!dsp_words(&words)) {
+			busy = true;
+		} else if (memcmp(&words, &last, sizeof(words)) != 0) {
+			busy = true;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !glink.given_up) {
@@ -989,10 +997,13 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 					from = c;
 				}
 			}
-			lck_mtx_unlock(&glink_lock);
 			if (packet == NULL) {
+				glink_idle_polled(&poll, busy);
+				lck_mtx_unlock(&glink_lock);
 				break;
 			}
+			lck_mtx_unlock(&glink_lock);
+			busy = true;
 			if (from == CHANNEL_QRTR) {
 				lck_mtx_lock(&qrtr_calling);
 				qrtr_input(packet->data, packet->length);
@@ -1006,6 +1017,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
 	}
+	glink_idle_report(&poll);
 	link_runs = false;
 	thread_terminate(current_thread());
 }
@@ -1016,7 +1028,8 @@ link_stop(void)
 	struct glink_packet *packet;
 
 	if (link_runs) {
-		link_wanted = false;
+		__atomic_store_n(&link_wanted, false, __ATOMIC_RELEASE);
+		glink_idle_stop();
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
@@ -1486,6 +1499,11 @@ more_given(const struct hakios_motion *m, unsigned tenths)
 {
 	static uint32_t told;
 
+	/* Five seconds for initial lookups at full cadence. Only the sensors
+	 * requested by the system are looked up, sometimes none at all. */
+	if (tenths == 50 && !ending) {
+		glink_idle_start(&slpi_idle);
+	}
 	if (m->found & ~told) {
 		told |= m->found;
 		hakios_ssc_slpi_say("found");
@@ -1554,6 +1572,7 @@ hakios_slpi_stop(void)
 		return;
 	}
 	ending = true;
+	glink_idle_stop();
 	/* (the longest a step goes on for: a message waiting for an intent, 5 s; the DSP's own word for its stop, 5 s) */
 	for (unsigned ms = 0; ms < 20000 && steps_run; ms++) {
 		sleep_ms(1);

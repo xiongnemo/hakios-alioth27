@@ -74,6 +74,8 @@ static struct {
 	},
 };
 
+#include "glink_idle.h"
+
 static struct glink_channel *
 glink_theirs(uint32_t theirs)
 {
@@ -168,6 +170,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	hakios_barrier();
 	wr(ipcc.base + IPCC_SEND, DSP_LINK_CLIENT << 16 | IPCC_GLINK);
 	glink.said++;
+	glink_idle_kick();
 	return true;
 }
 
@@ -847,6 +850,7 @@ qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, u
 			port->lookups[l].instance = instance != 0 ? (version & 0xff) | instance << 8 : 0;
 			port->lookups[l].asked = true;
 			port->lookups[l].fresh = true;
+			glink_idle_kick();
 			error = 0;
 		}
 	}
