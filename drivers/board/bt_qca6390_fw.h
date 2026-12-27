@@ -202,7 +202,8 @@ bt6390_fast(const struct bt6390_line *line)
 	bt6390_manual_rfr = rd(SE(0x2ac));
 	bt6390_fast_trial = true;
 	wr(SE(0x2ac), 0x80000002u);
-	if (rd(SE(0x2ac)) != 0x80000002u) return bt6390_fast_failed("RFR held");
+	/* (of the two bits the K40 gives back the enable alone; the 16.5 port changes the rate without holding the line at all) */
+	if (!(rd(SE(0x2ac)) & 0x80000000u)) return bt6390_fast_failed("RFR held");
 	if (!bt6390_write(change, sizeof(change))) return bt6390_fast_failed("command");
 	sleep_ms(10);
 	if (!bt6390_live()) return bt6390_fast_failed("clocks after the command");

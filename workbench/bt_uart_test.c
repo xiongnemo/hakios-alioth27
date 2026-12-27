@@ -507,6 +507,7 @@ hakios_test_rd(vm_offset_t address)
 		/* the read does not take the cancel (what the K40 did), nor in k_host_abort_busy the abort */
 		if (k_host && reg == 0x40 && rx_cancels == 2 && (trial_is("k_host_abort_busy") ||
 		    ((trial_is("k_host_cancel_busy") || trial_is("k_host_abort_error")) && !rx_aborts))) return 0x41000;
+		if (reg == 0x2ac) return engine[0x2ac / 4] & 0x80000000u;       /* (what the K40 gives back) */
 		if (trial_is("k_fw_fast921") && reg == 0x40 && rx_cancels == 2 && !rx_aborts) return 0x41000;      /* (what the K40 does) */
 		if (k_host && trial_is("k_host_flow") && read_starts == 3 && reg == 0x25c) return 2;
 		if (reg == 0x284 && k_latch && engine[reg / 4] == 0xf) return 0;
