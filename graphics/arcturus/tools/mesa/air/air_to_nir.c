@@ -1657,6 +1657,42 @@ md_key_node(const struct air_md *node, const char *key)
    return node->ops[i + 1];
 }
 
+/* The key that says what an input or an output is, among those nobody served:
+ * the first of its "air." strings but the ones that only describe it and the
+ * predicate in front of it. */
+static const char *
+unserved_key(const struct air_md *node)
+{
+   for (unsigned i = 0; i < node->num_ops; i++) {
+      const char *s = md_str(node, i);
+      if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
+          strcmp(s, "air.arg_type_name") && strcmp(s, "air.function_constant"))
+         return s;
+   }
+   return NULL;
+}
+
+/* A part of the interface of a kind this device has not got, which a function
+ * constant takes in or leaves out. Every pipeline of a shader written for several
+ * GPUs has it: VectorKit's PolygonOverlay::polygonFill_fragment, Circle, Textured,
+ * SinglePassRouteLine and DaVinciTraffic declare tile memory (air.imageblock_data)
+ * as an input and as an output behind useFV2BlendLayer, which a GPU of family
+ * Apple2 is never given true for. (On a phone Metal's specialiser has taken it out
+ * before the module gets here; a library read as it lies, by sweep, still has it.)
+ * It is kept as absent, and check_gated refuses the module after all if the
+ * constant turns out to be true. */
+static bool
+note_gated(struct air_ctx *c, const struct air_md *node)
+{
+   const char *key = unserved_key(node);
+   const int g = md_op_global(c->m, md_key_node(node, "air.function_constant"), 0);
+
+   if (g < 0 || !key || c->num_gated >= ARRAY_SIZE(c->gated))
+      return false;
+   c->gated[c->num_gated++] = (struct air_gated) { .predicate = g, .key = key };
+   return true;
+}
+
 static const char *
 md_key_str(const struct air_md *node, const char *key)
 {
@@ -3597,6 +3633,80 @@ translate_global_bindings(struct air_ctx *c)
    }
 }
 
+/* What is in the colour target N under this fragment, as the argument type T (translate_input says how and why). */
+static struct air_val *
+fetch_target(struct air_ctx *c, const struct air_md *node, const struct air_type *t, uint64_t n)
+{
+   if (n >= MAX_DRAW_BUFFERS) {
+      air_error(c, "interface: air.render_target input %u", (unsigned)n);
+      return NULL;
+   }
+   /* Only a float target. The lowering hands back floats converted from the
+    * attachment's format, so an int4 or uint4 `[[color(n)]]` would arrive as the
+    * wrong value rather than the wrong type -- and nothing would say so. The corpus
+    * declares float4, half4 and float and nothing else, so the refusal is a guard on
+    * a case not yet seen rather than a gap with modules behind it.
+    */
+   unsigned bits = air_nir_bit_size(c, t);
+   if (!air_type_is_float(air_type_scalar(t)) || (bits != 16 && bits != 32)) {
+      const char *tn = md_key_str(node, "air.arg_type_name");
+      air_error(c, "interface: an air.render_target input of type %s", tn ? tn : "?");
+      return NULL;
+   }
+
+   nir_io_semantics sem = {
+      .location = FRAG_RESULT_DATA0 + n,
+      .num_slots = 1,
+      .fb_fetch_output = true,
+      /* Coherent, which is Metal's guarantee and not a safe default picked here: a
+       * `[[color(n)]]` read sees what the primitives already drawn left behind, which
+       * is the whole of how CoreAnimation blends a layer in place. On a6xx the flag
+       * is what makes the GMEM path flush per overlap instead of not at all
+       * (fd6_emit.cc); the sysmem path flushes either way.
+       */
+      .fb_fetch_output_coherent = true,
+   };
+   nir_def *fetched = nir_load_output(&c->b, 4, 32, nir_imm_int(&c->b, 0),
+                                      .dest_type = nir_type_float32,
+                                      .io_semantics = sem);
+   unsigned want = air_nir_components(t);
+   if (want < 4)
+      fetched = nir_trim_vector(&c->b, fetched, want);
+   if (bits == 16)
+      fetched = nir_f2f16(&c->b, fetched);
+
+   /* nir_shader_gather_info does not run on this path -- ir3 calls it only for a
+    * binning variant -- so what it would have set from the intrinsic
+    * (nir_gather_info.c) is set here. Without uses_fbfetch_output the draw gets no
+    * flush at all and the read returns whatever the tile buffer happened to hold.
+    */
+   c->nir->info.outputs_read |= BITFIELD64_BIT(sem.location);
+   c->nir->info.fs.uses_fbfetch_output = true;
+   c->nir->info.fs.fbfetch_coherent = true;
+   c->info->fbfetch_targets |= 1u << n;
+
+   /* The layer the fetch reads is not this frontend's to choose, and it is
+    * not safe by default, so it goes in the log rather than only in a
+    * document. nir_lower_fb_read builds the coordinate as (x, y, layer)
+    * with the layer from nir_load_layer_id, which ir3_nir_lower_layer_id
+    * turns into a flat varying read of VARYING_SLOT_LAYER. If the pipeline's
+    * vertex stage writes air.render_target_array_index, ir3_link_shaders
+    * finds it by slot and the fetch reads the right layer; if nothing wrote
+    * it, ir3_link_add skips the entry (regid(63, 0)) and the varying holds
+    * whatever the VPC location held. Which of the two it is cannot be known
+    * from this module -- the fragment shader is identical either way -- so
+    * the condition is stated for whoever builds the pipeline.
+    */
+   air_note(c, "the framebuffer fetch reads its layer from VARYING_SLOT_LAYER, which "
+               "nir_lower_fb_read asks for and this module cannot write: for a LAYERED "
+               "render target the pipeline's vertex stage must write "
+               "air.render_target_array_index, or the fetch reads an undefined layer. "
+               "A single-layer target is unaffected -- there is no second layer in the "
+               "descriptor to reach");
+
+   return air_val_ssa(c, fetched);
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -3937,75 +4047,23 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          return true;
       }
       uint64_t n = 0;
-      if (!md_int(node, rt_in + 1, &n))
-         return air_error(c, "interface: an air.render_target input without a target");
-      if (n >= MAX_DRAW_BUFFERS)
-         return air_error(c, "interface: air.render_target input %u", (unsigned)n);
-      /* Only a float target. The lowering hands back floats converted from the
-       * attachment's format, so an int4 or uint4 `[[color(n)]]` would arrive as the
-       * wrong value rather than the wrong type -- and nothing would say so. The corpus
-       * declares float4, half4 and float and nothing else, so the refusal is a guard on
-       * a case not yet seen rather than a gap with modules behind it.
-       */
-      unsigned bits = air_nir_bit_size(c, t);
-      if (!air_type_is_float(air_type_scalar(t)) || (bits != 16 && bits != 32)) {
-         const char *tn = md_key_str(node, "air.arg_type_name");
-         return air_error(c, "interface: an air.render_target input of type %s",
-                          tn ? tn : "?");
+      if (!md_int(node, rt_in + 1, &n)) {
+         /* `[[color(a function constant)]]`: a number once the initialisers have run */
+         const int g = md_op_global(c->m, node, (unsigned)rt_in + 1);
+         if (g < 0)
+            return air_error(c, "interface: an air.render_target input without a target");
+         if (c->num_late_targets >= ARRAY_SIZE(c->late_targets))
+            return air_error(c, "interface: more than %u air.render_target inputs whose target is computed",
+                             (unsigned)ARRAY_SIZE(c->late_targets));
+         c->late_targets[c->num_late_targets++] = (struct air_late_target) {
+            .param = (unsigned)param, .node = node, .type = t, .global = g,
+            .predicate = md_op_global(c->m, md_key_node(node, "air.function_constant"), 0),
+         };
+         c->params[param] = air_zero_val(c, t);
+         return c->params[param] != NULL;
       }
-
-      nir_io_semantics sem = {
-         .location = FRAG_RESULT_DATA0 + n,
-         .num_slots = 1,
-         .fb_fetch_output = true,
-         /* Coherent, which is Metal's guarantee and not a safe default picked here: a
-          * `[[color(n)]]` read sees what the primitives already drawn left behind, which
-          * is the whole of how CoreAnimation blends a layer in place. On a6xx the flag
-          * is what makes the GMEM path flush per overlap instead of not at all
-          * (fd6_emit.cc); the sysmem path flushes either way.
-          */
-         .fb_fetch_output_coherent = true,
-      };
-      nir_def *fetched = nir_load_output(&c->b, 4, 32, nir_imm_int(&c->b, 0),
-                                         .dest_type = nir_type_float32,
-                                         .io_semantics = sem);
-      unsigned want = air_nir_components(t);
-      if (want < 4)
-         fetched = nir_trim_vector(&c->b, fetched, want);
-      if (bits == 16)
-         fetched = nir_f2f16(&c->b, fetched);
-
-      /* nir_shader_gather_info does not run on this path -- ir3 calls it only for a
-       * binning variant -- so what it would have set from the intrinsic
-       * (nir_gather_info.c) is set here. Without uses_fbfetch_output the draw gets no
-       * flush at all and the read returns whatever the tile buffer happened to hold.
-       */
-      c->nir->info.outputs_read |= BITFIELD64_BIT(sem.location);
-      c->nir->info.fs.uses_fbfetch_output = true;
-      c->nir->info.fs.fbfetch_coherent = true;
-      c->info->fbfetch_targets |= 1u << n;
-
-      /* The layer the fetch reads is not this frontend's to choose, and it is
-       * not safe by default, so it goes in the log rather than only in a
-       * document. nir_lower_fb_read builds the coordinate as (x, y, layer)
-       * with the layer from nir_load_layer_id, which ir3_nir_lower_layer_id
-       * turns into a flat varying read of VARYING_SLOT_LAYER. If the pipeline's
-       * vertex stage writes air.render_target_array_index, ir3_link_shaders
-       * finds it by slot and the fetch reads the right layer; if nothing wrote
-       * it, ir3_link_add skips the entry (regid(63, 0)) and the varying holds
-       * whatever the VPC location held. Which of the two it is cannot be known
-       * from this module -- the fragment shader is identical either way -- so
-       * the condition is stated for whoever builds the pipeline.
-       */
-      air_note(c, "the framebuffer fetch reads its layer from VARYING_SLOT_LAYER, which "
-                  "nir_lower_fb_read asks for and this module cannot write: for a LAYERED "
-                  "render target the pipeline's vertex stage must write "
-                  "air.render_target_array_index, or the fetch reads an undefined layer. "
-                  "A single-layer target is unaffected -- there is no second layer in the "
-                  "descriptor to reach");
-
-      c->params[param] = air_val_ssa(c, fetched);
-      return true;
+      c->params[param] = fetch_target(c, node, t, n);
+      return c->params[param] != NULL;
    }
 
    if (md_key(node, "air.fragment_input") >= 0 || md_key(node, "air.vertex_input") >= 0 ||
@@ -4077,12 +4135,15 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return true;
    }
 
-   for (unsigned i = 0; i < node->num_ops; i++) {
-      const char *s = md_str(node, i);
-      if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
-          strcmp(s, "air.arg_type_name"))
-         return air_error(c, "interface: input %s", s);
+   /* (nor this, when a function constant leaves it out) */
+   if (note_gated(c, node)) {
+      c->params[param] = air_zero_val(c, t);
+      return c->params[param] != NULL;
    }
+
+   const char *key = unserved_key(node);
+   if (key)
+      return air_error(c, "interface: input %s", key);
    return air_error(c, "interface: an input with no key this translator knows");
 }
 
@@ -4096,11 +4157,20 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
    int rt = md_key(node, "air.render_target");
    if (rt >= 0) {
       uint64_t n = 0, dual = 0;
-      md_int(node, rt + 1, &n);
+      if (!md_int(node, rt + 1, &n)) {
+         /* `[[color(a function constant)]]` (PencilKit, RenderBox): resolve_late_targets gives it its number.
+          * Taken for 0, as it was, a second one drew over the first. */
+         const int g = md_op_global(c->m, node, (unsigned)rt + 1);
+         if (g < 0)
+            return air_error(c, "interface: an air.render_target output without a target");
+         c->outputs[field].target_plus1 = g + 1;
+         c->outputs[field].predicate = md_op_global(c->m, md_key_node(node, "air.function_constant"), 0);
+      } else {
+         c->info->num_render_targets = MAX2(c->info->num_render_targets, n + 1);
+      }
       md_int(node, rt + 2, &dual);
       location = FRAG_RESULT_DATA0 + n;
       index = dual;
-      c->info->num_render_targets = MAX2(c->info->num_render_targets, n + 1);
    } else if (md_key(node, "air.depth") >= 0) {
       location = FRAG_RESULT_DEPTH;
       const char *q = md_key_str(node, "air.depth_qualifier");
@@ -4126,13 +4196,13 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       location = VARYING_SLOT_VAR0 + (*next_varying)++;
       add_varying(c, md_key_str(node, "air.vertex_output"), location,
                   air_nir_components(t), node);
+   } else if (note_gated(c, node)) {
+      c->outputs[field].gated = true;
+      return true;
    } else {
-      for (unsigned i = 0; i < node->num_ops; i++) {
-         const char *s = md_str(node, i);
-         if (s && !strncmp(s, "air.", 4) && strcmp(s, "air.arg_name") &&
-             strcmp(s, "air.arg_type_name"))
-            return air_error(c, "interface: output %s", s);
-      }
+      const char *key = unserved_key(node);
+      if (key)
+         return air_error(c, "interface: output %s", key);
       return air_error(c, "interface: an output with no key this translator knows");
    }
 
@@ -6214,6 +6284,8 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       if (v->kind != AIR_VAL_AGG || v->num_elems != rt->num_members)
          return air_error(c, "instruction: a returned struct that was never built");
       for (unsigned i = 0; i < v->num_elems; i++) {
+         if (c->outputs[i].gated)
+            continue;   /* (note_gated: a field this specialisation has not got) */
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
          /* Each plane is a separate scalar store. Silently skipping the aggregate
@@ -9512,6 +9584,90 @@ resolve_computed_locations(struct air_ctx *c)
    return true;
 }
 
+/* The colour targets whose number is computed from function constants, given it: PencilKit's
+ * sixChannelBlend_fragment reads and writes `[[color(...)]]` of its constants, and so do RenderBox's
+ * accumulators, in a library as it lies (Metal's specialiser puts the numbers in for
+ * a pipeline). A target whose argument or field a false constant leaves out is not there: its
+ * number is then often one no attachment has. */
+static bool
+late_target(struct air_ctx *c, int global, int predicate, const char *what, bool *absent, unsigned *n)
+{
+   const struct air_global_plan *pred = folded_global(c, predicate);
+   const struct air_global_plan *gpl = folded_global(c, global);
+
+   *absent = pred && pred->bits == 0;
+   if (*absent)
+      return true;
+   if (!gpl)
+      return air_error(c, "interface: an air.render_target %s whose computed target is not known", what);
+   if (gpl->bits >= MAX_DRAW_BUFFERS)
+      return air_error(c, "interface: an air.render_target %s whose target comes to %llu", what,
+                       (unsigned long long)gpl->bits);
+   *n = (unsigned)gpl->bits;
+   return true;
+}
+
+static bool
+resolve_late_targets(struct air_ctx *c)
+{
+   bool absent;
+   unsigned n = 0;
+
+   for (unsigned i = 0; i < c->num_outputs; i++) {
+      __typeof__(*c->outputs) *o = &c->outputs[i];
+      if (!o->target_plus1)
+         continue;
+      if (!late_target(c, o->target_plus1 - 1, o->predicate, "output", &absent, &n))
+         return false;
+      if (absent) {
+         /* (and the locations after it move up: ir3 takes a hole in its table for a depth in r0.x) */
+         nir_foreach_shader_out_variable(var, c->nir) {
+            if (var->data.driver_location > o->var->data.driver_location)
+               var->data.driver_location--;
+         }
+         c->nir->num_outputs--;
+         exec_node_remove(&o->var->node);
+         o->var = NULL;
+         o->gated = true;
+         continue;
+      }
+      o->location = FRAG_RESULT_DATA0 + n;
+      o->var->data.location = o->location;
+      c->info->num_render_targets = MAX2(c->info->num_render_targets, n + 1);
+   }
+   for (unsigned i = 0; i < c->num_late_targets; i++) {
+      const struct air_late_target *l = &c->late_targets[i];
+      if (!late_target(c, l->global, l->predicate, "input", &absent, &n))
+         return false;
+      if (absent)
+         continue;   /* (the zero it has) */
+      const struct air_val *v = fetch_target(c, l->node, l->type, n);
+      if (!v)
+         return false;
+      *c->params[l->param] = *v;   /* (every use of the parameter has this pointer) */
+   }
+   return true;
+}
+
+/* note_gated's promise kept: each of those constants is false. One that is true
+ * asks for what this device has not got, and one whose value is not known here
+ * might: a shader drawn without a part it was given would draw wrong. */
+static bool
+check_gated(struct air_ctx *c)
+{
+   for (unsigned i = 0; i < c->num_gated; i++) {
+      const struct air_global_plan *pred = folded_global(c, c->gated[i].predicate);
+
+      if (!pred)
+         return air_error(c, "interface: %s behind a function constant whose value is not known",
+                          c->gated[i].key);
+      if (pred->bits)
+         return air_error(c, "interface: %s, which the pipeline's function constants ask for",
+                          c->gated[i].key);
+   }
+   return true;
+}
+
 static void
 run_static_initializers(struct air_ctx *c)
 {
@@ -9975,6 +10131,10 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       run_static_initializers(&c);
    if (!c.error[0])
       resolve_computed_locations(&c);
+   if (!c.error[0])
+      check_gated(&c);
+   if (!c.error[0])
+      resolve_late_targets(&c);
 
    if (!c.error[0]) {
       if (stitch) {

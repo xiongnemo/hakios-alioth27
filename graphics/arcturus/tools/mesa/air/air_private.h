@@ -319,7 +319,28 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      bool gated;             /* not in this specialisation (note_gated): what is returned here goes nowhere */
+      int target_plus1;       /* a colour target whose number is computed: c->m->globals[target_plus1 - 1] */
+      int predicate;          /* that one's air.function_constant global, or -1 */
    } *outputs;
+
+   /* framebuffer fetches of a target whose number is computed, made once it is known (resolve_late_targets) */
+   struct air_late_target {
+      unsigned param;         /* c->params[param], a zero until then */
+      const struct air_md *node;
+      const struct air_type *type;
+      int global;             /* the number: c->m->globals[global] */
+      int predicate;          /* the argument's air.function_constant global, or -1 */
+   } late_targets[8];
+   unsigned num_late_targets;
+
+   /* What the interface declares of a kind not served here, but behind a function
+    * constant (note_gated): absent, once the constant is known to be false. */
+   struct air_gated {
+      int predicate;          /* c->m->globals[predicate] */
+      const char *key;        /* what it would be: "air.imageblock_data" */
+   } gated[64];
+   unsigned num_gated;
 
    struct set *local_arrays;        /* entry allocas whose full set of uses is word-addressable */
    bool made_local_arrays;

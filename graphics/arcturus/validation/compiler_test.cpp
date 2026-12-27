@@ -1276,6 +1276,62 @@ TEST(compiler_specialises_a_stage_by_the_pipelines_function_constants) {
     }
 }
 
+// A part of the interface this device has not got (tile memory), behind a function constant: absent while the constant is
+// false, as Maps' polygonFill_fragment has it, and refused by its own name once it is true.
+TEST(compiler_leaves_out_what_a_false_function_constant_gates) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("tri_gated_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    for (const FunctionConstants& c : {FunctionConstants{{0, 0}}, FunctionConstants{}}) {
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why, c);
+        CHECK(s != nullptr);
+        if (s == nullptr) {
+            std::printf("       %s\n", why.c_str());
+            continue;
+        }
+        // (0.25, 0.5 and 0.75: the colour alone, with nothing of the tile memory's branch)
+        for (const char* word : {"0x3e800000", "0x3f000000", "0x3f400000"}) CHECK(s->listing.find(word) != std::string::npos);
+    }
+    std::string why;
+    CHECK(compileStage(bc.data(), bc.size(), &why, {{0, 1}}) == nullptr);
+    CHECK(why.find("air.imageblock_data, which the pipeline's function constants ask for") != std::string::npos);
+    if (why.find("air.imageblock_data") == std::string::npos) std::printf("       %s\n", why.c_str());
+}
+
+// Colour targets numbered by a function constant, written and fetched: each goes where the constants say, and one that a
+// false constant leaves out has no output and no fetch, whatever number it comes to.
+TEST(compiler_numbers_colour_targets_by_function_constants) {
+    if (!hasCompiler()) return;
+    std::vector<uint8_t> bc = bitcodeOf("tri_ctarget_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    struct Case {
+        FunctionConstants constants;
+        uint32_t outputs, fetches;   // masks of the targets written and read
+    };
+    const Case cases[] = {{{{0, 2}, {1, 1}}, 0x2c, 0x0c}, {{{0, 1}, {1, 0}}, 0x22, 0x02}};
+    for (const Case& c : cases) {
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why, c.constants);
+        CHECK(s != nullptr);
+        if (s == nullptr) {
+            std::printf("       %s\n", why.c_str());
+            continue;
+        }
+        uint32_t outputs = 0, fetches = 0;
+        for (unsigned i = 0; i < 8; i++) outputs |= s->stage.colorRegid[i] != a6xx::kRegidNone ? 1u << i : 0;
+        for (const auto& t : s->stage.k.textures) fetches |= t.fbTarget ? 1u << (t.fbTarget - 1) : 0;
+        CHECK_EQ(outputs, c.outputs);
+        CHECK_EQ(fetches, c.fetches);
+        CHECK_EQ(uint32_t(s->stage.depthRegid), uint32_t(a6xx::kRegidNone));
+    }
+    std::string why;
+    CHECK(compileStage(bc.data(), bc.size(), &why, {{0, 9}, {1, 0}}) == nullptr);
+    CHECK(why.find("whose target comes to 9") != std::string::npos);
+}
+
 // clz: the front end's uclz, which ir3 cannot translate -- it reported "Unhandled ALU op: uclz" and ended the process,
 // this test binary with it. Compiled now through 31 - ufind_msb, and the words carry no uclz left for ir3 to meet.
 TEST(a_kernel_counting_leading_zeros_compiles) {
