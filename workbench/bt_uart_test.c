@@ -211,7 +211,9 @@ k40_peer(void)
 		if (stuck_tx) engine[0x610 / 4] = 0;
 		return;
 	}
+	bool noise = k_slow_fast && read_starts == 3 && rx_pos < rx_size;       /* (still unread: it comes before the answer) */
 	rx_pos = rx_size = 0;
+	if (noise) rx[rx_size++] = 0x11;
 	CHECK(tx_size >= 4 && tx[0] == 1, "H4 command");
 	unsigned op = tx[1] | (unsigned)tx[2] << 8;
 	if (op == 0xfc48) {
@@ -226,9 +228,9 @@ k40_peer(void)
 		    engine[0x48/4] == 17 && engine[0x4c/4] == 17 && clocks[b->bluetooth.clock_source/4+2] == (k_slow_fast ? 768 : 4),
 		    "re-identify at sixteen samples a bit with flow control before any segment");
 		k_fast_commands++;
-		memcpy(rx, rom, sizeof(rom));
-		rx_size = sizeof(rom);
-		if (k_fast_reject) rx[17]++;
+		memcpy(rx + rx_size, rom, sizeof(rom));
+		if (k_fast_reject) rx[rx_size + 17]++;
+		rx_size += sizeof(rom);
 		return;
 	}
 	if (k_host && op == 0xfc17) {
@@ -611,6 +613,10 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		} else if (reg == 0x630) {
 			CHECK(value == ((1u << 27) | (b->bluetooth.enable_gpio && !((k_fast || k_host) && read_starts >= 2) ? 0x80 : 0)), "UART RX opcode");
 			read_starts++;
+			if (read_starts == 3 && k_slow_fast) {          /* (sent at the old rate, met at the new one) */
+				rx_pos = rx_size = 0;
+				rx[rx_size++] = 0x11;
+			}
 		} else if (reg == 0x634) {
 			CHECK(value == 1u << 2 || value == 2, "RX cancel or cleanup abort");
 			rx_cancels += value == 1u << 2;

@@ -212,11 +212,29 @@ bt6390_fast(const struct bt6390_line *line)
 	wr(SE(0x648), ~0u);
 	wr(SE(0x630), START);
 	wr(SE(0x2ac), 0);
-	if (rd(SE(0x48)) != 0x11 || rd(SE(0x4c)) != 0x11 || (rd(SE(0x25c)) & 2) ||
-	    rd(SE(0x2ac)) || !bt6390_write(version, sizeof(version))) return false;
+	if (rd(SE(0x48)) != 0x11 || rd(SE(0x4c)) != 0x11 || (rd(SE(0x25c)) & 2) || rd(SE(0x2ac))) {
+		hakios_say("bt6390: UART registers do not hold the new rate\n");
+		return false;
+	}
+	/* What was sent while the two ends were at different rates is noise (the
+	 * 16.5 port has seen an 0x11): dropped, with the errors it left. */
+	unsigned noise = 0;
+	sleep_ms(5);
+	for (unsigned i = 0; i < 16; i++, sleep_us(200)) {
+		words = rd(SE(0x804)) & 0x1ffffff;
+		if (words > ((rd(SE(0xe28)) >> 16) & 63)) return false;
+		for (; words; words--, noise++) (void)rd(SE(0x780));
+	}
+	rx_left = 0;
+	wr(SE(0x648), ~0u);
+	if (!bt6390_write(version, sizeof(version))) {
+		hakios_say("bt6390: nothing sent at the new rate, noise=%u cts=%u\n", noise, rd(GPIO_IO(W->uart_pins[0])) & 1);
+		return false;
+	}
 	uint64_t until = now_us() + 500000;
 	int n = bt6390_event(e, until);
 	if (bt6390_complete(e, n, 0xfc48)) n = bt6390_event(e, until);
+	hakios_say("bt6390: at the new rate: noise=%u, answer of %d bytes, s_irq=%#x\n", noise, n, rd(SE(0x640)));
 	return n == 21 && bt6390_complete(e, n, BT_QCA_OPCODE) && e[7] == 0x19 &&
 	    little32(e+9) == 0x10 && e[15] == 0 && e[16] == 2 && little32(e+17) == 0x400a0200;
 }
