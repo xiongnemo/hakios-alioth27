@@ -168,6 +168,12 @@ k40_files(void)
 	memcpy(pristine, n, sizeof(pristine));
 }
 
+static unsigned
+k40_expected_acks(void)
+{
+	return 1u + (trial_is("k_host_tail_wake") ? 1u : trial_is("k_host_wakes") ? 16u : 0u);
+}
+
 static void
 k40_peer(void)
 {
@@ -188,7 +194,7 @@ k40_peer(void)
 		}
 		CHECK(engine[0x25c / 4] == 0 && read_starts == 3 && rx_pos == rx_size, "flow control before wake");
 		k_wakes++;
-		if (trial_is("k_host_noack") || (trial_is("k_host_rewake") && k_registered)) return;
+		if (trial_is("k_host_noack") || trial_is("k_host_stale") || (trial_is("k_host_rewake") && k_registered)) return;
 		rx_pos = rx_size = 0;
 		/* Simultaneous wake, with an event pending during the second exchange. */
 		rx[rx_size++] = 0xfd;
@@ -234,7 +240,7 @@ k40_peer(void)
 		return;
 	}
 	if (k_host && k_post == 3) {
-		CHECK(k_wakes == 1 && k_acks == 1 && op == 0x1001 && tx_size == 4, "confirm version after IBS handshake");
+		CHECK(k_wakes == 1 && k_acks == k40_expected_acks() && op == 0x1001 && tx_size == 4, "confirm version after IBS handshake");
 		memcpy(rx, local, sizeof(local));
 		rx_size = sizeof(local);
 		if (trial_is("k_host_recheck")) rx[13]++;
@@ -266,6 +272,14 @@ k40_peer(void)
 		if (k_host) {
 			memcpy(rx + 7, k_little, 6);
 			if (trial_is("k_host_addr")) rx[9]++;
+			if (trial_is("k_host_stale")) rx[rx_size++] = 0xfc;
+			if (trial_is("k_host_tail")) rx[rx_size++] = 0xfe;
+			if (trial_is("k_host_tail_wake")) rx[rx_size++] = 0xfd;
+			if (trial_is("k_host_wakes") || trial_is("k_host_many")) {
+				unsigned count = trial_is("k_host_many") ? 17 : 16;
+				while (count--) rx[rx_size++] = 0xfd;
+			}
+			if (trial_is("k_host_tail_data")) rx[rx_size++] = 4; /* partial event */
 		}
 		if (trial_is("k_fw_addr")) rx[2]--;
 		break;
@@ -488,6 +502,7 @@ hakios_test_rd(vm_offset_t address)
 		if (reg == 0x68) {
 			return wrong_protocol ? 0x100 : 0x200;
 		}
+		if (k_host && reg == 0x40 && rx_cancels == 2 && trial_is("k_host_cancel_busy")) return 0x1000;
 		if (k_host && trial_is("k_host_flow") && read_starts == 3 && reg == 0x25c) return 2;
 		if (reg == 0x284 && k_latch && engine[reg / 4] == 0xf) return 0;
 		if (reg == 0x804) {
@@ -596,6 +611,13 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		} else if (reg == 0x634) {
 			CHECK(value == 1u << 2 || value == 2, "RX cancel or cleanup abort");
 			rx_cancels += value == 1u << 2;
+			if (k_host && rx_cancels == 2 && value == 4) {
+				if (trial_is("k_host_cancel_sleep")) rx[rx_size++] = 0xfe;
+				if (trial_is("k_host_cancel_error")) engine[0x640/4] |= 1u << 24;
+				if (trial_is("k_host_cancel_data")) {
+					rx[rx_size++] = 4; rx[rx_size++] = 0x10; rx[rx_size++] = 0;
+				}
+			}
 			engine[reg / 4] = value;
 		} else if (reg == 0x700) {
 			CHECK(fifo_words < 16, "a word written to a full TX FIFO");
@@ -987,7 +1009,10 @@ k40_handoff(unsigned original)
 	    trial_is("k_host_probe") || trial_is("k_host_packed") || trial_is("k_host_nofw") || trial_is("k_host_identity");
 	bool bad_file = trial_is("k_host_missing") || trial_is("k_host_notag") || trial_is("k_host_duptag") ||
 	    trial_is("k_host_shorttag");
-	bool refused = gate || bad_file || trial_is("k_host_addr") || trial_is("k_host_flow") || trial_is("k_host_recheck") ||
+	bool refused = gate || bad_file || trial_is("k_host_cancel_busy") || trial_is("k_host_rfr") ||
+	    trial_is("k_host_tail_data") || trial_is("k_host_many") ||
+	    trial_is("k_host_cancel_data") || trial_is("k_host_cancel_error") || trial_is("k_host_stale") ||
+	    trial_is("k_host_addr") || trial_is("k_host_flow") || trial_is("k_host_recheck") ||
 	    trial_is("k_host_logging") || trial_is("k_host_noack") || trial_is("k_host_refused");
 	bool race = trial_is("k_host_race");
 	uint8_t got[300];
@@ -1003,6 +1028,16 @@ k40_handoff(unsigned original)
 		    "failure cannot be published: %s", log_text);
 		CHECK(!gate || (!mappings && !touches && !k_enable), "reject before touching hardware");
 		CHECK(!bad_file || (!segments_seen && !k_post), "bad file never given to controller");
+		CHECK(!trial_is("k_host_rfr") || (!k_wakes && logged("handoff preflight") && engine[0x2ac/4] == 0x80000002u),
+		    "refuse manual RFR without altering it");
+		CHECK(!trial_is("k_host_tail_data") || (!k_wakes && logged("handoff before-cancel")), "pending H4 header refused");
+		CHECK(!(trial_is("k_host_cancel_data") || trial_is("k_host_cancel_error")) ||
+		    (!k_wakes && logged("handoff after-cancel")), "pending event or RX error during cancellation refused");
+		CHECK(!trial_is("k_host_cancel_busy") || (!k_wakes && logged("handoff cancel status=0x1000")), "cancel timeout");
+		CHECK(!trial_is("k_host_many") || (!k_wakes && !k_acks && logged("handoff before-cancel")), "IBS storm refused");
+		CHECK(!trial_is("k_host_flow") || (!k_wakes && logged("handoff cts")), "stuck CTS mask");
+		CHECK(!trial_is("k_host_stale") || (k_wakes == 1 && k_post == 3 && logged("handoff wake")), "old ACK not reused");
+		CHECK(!trial_is("k_host_recheck") || logged("handoff version"), "changed version rejected after wake");
 		CHECK(!trial_is("k_host_refused") || logged("registration failed"), "registration failure rolled back");
 		CHECK(!trial_is("k_host_addr") || logged("identity mismatch"), "wrong address rejected");
 		CHECK(!trial_is("k_host_logging") || logged("logging not disabled"), "controller log must be off");
@@ -1011,8 +1046,11 @@ k40_handoff(unsigned original)
 		CHECK(handed && board_bt_state == 2 && bt6390_active && model.io[21] == 2 && voted(),
 		    "controller stays live after the probe");
 		if (!handed || !handed->online) return 1;
-		CHECK(handed->online() && k_wakes == 1 && k_acks == 1 && k_post == 4 && k_logging == 1,
+		CHECK(handed->online() && k_wakes == 1 && k_acks == k40_expected_acks() && k_post == 4 && k_logging == 1,
 		    "awake, 115200 and CTS/RFR checked");
+		CHECK(!trial_is("k_host_tail") || logged("IBS before=1 after=0 sleep=1 wakes=0"), "sleep after address");
+		CHECK(!trial_is("k_host_tail_wake") || logged("IBS before=1 after=0 sleep=0 wakes=1"), "early wake acknowledged");
+		CHECK(!trial_is("k_host_cancel_sleep") || logged("IBS before=0 after=1 sleep=1 wakes=0"), "sleep at cancel");
 		memcpy(pristine + 44, k_little, 6);
 		pristine[16] |= 128;
 		pristine[17] = 0;
@@ -1166,6 +1204,7 @@ k40_probe(const char *scenario)
 	model.cfg[18] = foreign ? 8 : 3;
 	model.io[21] = occupied ? 2 : 0;
 	if (k_fast) engine[0x2ac/4] = 1;
+	if (trial_is("k_host_rfr")) engine[0x2ac/4] = 0x80000002u;
 	clocks[b->bluetooth.clock_source / 4 + 1] = 0x100000;
 	struct resource list[4];
 	empty();
@@ -1264,6 +1303,8 @@ main(int argc, char **argv)
 	    "k_vote", "k_held", "k_busy", "k_stuck", "k_loop", "k_bad_loop", "k_dropped", "k_sticky", "k_touch", "k_wifi", "k_pci", "k_implicit", "k_invalid",
 	    "k_host", "k_host_touch", "k_host_wifi", "k_host_packed", "k_host_nofw", "k_host_badbaud", "k_host_probe",
 	    "k_host_identity", "k_host_missing", "k_host_notag", "k_host_duptag", "k_host_shorttag", "k_host_addr",
+	    "k_host_tail", "k_host_tail_wake", "k_host_tail_data", "k_host_stale", "k_host_rfr",
+	    "k_host_wakes", "k_host_many", "k_host_cancel_busy", "k_host_cancel_data", "k_host_cancel_sleep", "k_host_cancel_error",
 	    "k_host_flow", "k_host_recheck", "k_host_logging", "k_host_noack", "k_host_refused", "k_host_race",
 	    "k_host_rewake", "k_host_partial", "k_host_error", "k_host_stall", "k_host_invalid", "k_host_clock",
 	    "k_fw", "k_fw_byte", "k_fw_all", "k_fw_ibs", "k_fw_fast", "k_fw_fast_byte", "k_fw_fast_reject",

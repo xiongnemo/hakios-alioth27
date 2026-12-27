@@ -65,12 +65,15 @@ bt6390_byte(uint8_t byte)
  * 115200 8N1 takes 87 us per byte. Allow twice that plus 250 ms for
  * scheduling, with a fixed deadline even if only a header arrives. */
 static bool
-bt6390_capture(void)
+bt6390_drain(unsigned *received)
 {
 	if (!bt6390_live()) return false;
 	uint32_t irq = rd(SE(0x640));
 	if (irq) wr(SE(0x648), irq);
-	if (irq & S_ERRORS) return false;
+	if (irq & S_ERRORS) {
+		if (received) hakios_say("bt6390: RX handoff error irq=%#x\n", irq);
+		return false;
+	}
 	if (link6390.have) {
 		unsigned size = bt_h4_length(link6390.frame, link6390.have);
 		if (now_us() >= link6390.frame_until + 180u * size) return false;
@@ -81,11 +84,18 @@ bt6390_capture(void)
 		unsigned words = rd(SE(0x804)) & 0x1ffffff;
 		if (words > link6390.rx_depth) return false;
 		if (!words) break;
+		if (received) *received += words;
 		while (words--) {
 			if (!bt6390_byte((uint8_t)rd(SE(0x780)))) return false;
 		}
 	}
 	return true;
+}
+
+static bool
+bt6390_capture(void)
+{
+	return bt6390_drain(NULL);
 }
 
 static bool
@@ -119,13 +129,13 @@ static bool
 bt6390_service(void)
 {
 	const uint8_t ack = QCA_WAKE_ACK;
-	for (unsigned n = 0; n < 16; n++) {
+	for (unsigned n = 0; ; n++) {
 		if (!bt6390_capture()) return false;
 		if (!link6390.acks) return true;
+		if (n == 16) return false;
 		link6390.acks--;
 		if (!bt6390_tx(&ack, 1)) return false;
 	}
-	return false;
 }
 
 static bool
@@ -197,6 +207,35 @@ static const struct board_bt_controller bt6390_controller = {
 	.name = "QCA6390", .send = bt6390_send, .receive = bt6390_receive, .online = bt6390_online,
 };
 
+/* Only status and counts here. Never log the receive data or an address.
+ * The failed phase may itself have lost the clock. */
+static bool
+bt6390_handoff_failure(const char *phase)
+{
+	if (!bt6390_live()) {
+		hakios_say("bt6390: handoff %s clocks off\n", phase);
+		return false;
+	}
+	hakios_say("bt6390: handoff %s status=%#x tx=%u rx=%u rfr=%#x cts_mask=%u byte_rx=%u buffered=%u partial=%u queued=%u\n",
+	    phase, rd(SE(0x40)), rd(SE(0x800)) & 0xfffffff, rd(SE(0x804)) & 0x1ffffff,
+	    rd(SE(0x2ac)), (rd(SE(0x25c)) >> 1) & 1, bt6390_byte_rx, rx_left, link6390.have, (unsigned)link6390.packets.count);
+	return false;
+}
+
+/* Read_BD_ADDR ended on a packet boundary. A final byte can surface
+ * during RX cancellation too. Accept only inter-packet IBS controls.
+ * No TX here: service a peer wake once CTS/RFR are active. In particular
+ * an ACK received before our own WAKE_IND cannot satisfy the handshake. */
+static bool
+bt6390_boundary(const char *phase, unsigned *received)
+{
+	if (!bt6390_drain(received) || link6390.have || link6390.packets.count ||
+	    (rd(SE(0x804)) & 0x1ffffff) || (rd(SE(0x640)) & S_ERRORS)) {
+		return bt6390_handoff_failure(phase);
+	}
+	return true;
+}
+
 /* Change from the ROM's open RFR to hardware CTS/RFR while idle. Demand
  * a two-way IBS exchange and a fresh HCI response with flow control on
  * before opening the host transport. Discard no pending data. */
@@ -204,25 +243,28 @@ static bool
 bt6390_publish(void)
 {
 	uint8_t e[258];
-	if (!bt6390_live() || !bt6390_byte_rx || rx_left || (rd(SE(0x804)) & 0x1ffffff) ||
-	    rd(SE(0x2ac)) || (rd(SE(0x800)) & 0xfffffff)) return false;
-	wr(SE(0x634), 4);
-	if (!wait_clear(SE(0x40), 0x1001, 500) || (rd(SE(0x804)) & 0x1ffffff)) return false;
-	wr(SE(0x25c), 0);
-	wr(SE(0x648), ~0u);
-	wr(SE(0x630), START);
-	if (rd(SE(0x25c)) & 2) return false;
+	if (!bt6390_live() || !bt6390_byte_rx || rx_left || rd(SE(0x2ac)) || (rd(SE(0x800)) & 0xfffffff))
+		return bt6390_handoff_failure("preflight");
 	link6390.packets.bytes = link6390.bytes;
 	link6390.packets.size = sizeof(link6390.bytes);
 	link6390.tx_depth = (rd(SE(0xe24)) >> 16) & 63;
 	link6390.rx_depth = (rd(SE(0xe28)) >> 16) & 63;
-	if (!link6390.tx_depth || !link6390.rx_depth || !bt6390_wake() ||
-	    link6390.have || link6390.packets.count ||
-	    !bt6390_probe_command(0x1001, e, 15) || e[11] != 29 || e[12] ||
-	    (e[13] | (unsigned)e[14] << 8) != bt6390_patched) {
-		hakios_say("bt6390: CTS/RFR or IBS handshake unconfirmed\n");
-		return false;
-	}
+	if (!link6390.tx_depth || !link6390.rx_depth) return bt6390_handoff_failure("fifo");
+	unsigned before = 0, after = 0;
+	if (!bt6390_boundary("before-cancel", &before)) return false;
+	wr(SE(0x634), 4);
+	if (!wait_clear(SE(0x40), 0x1001, 500)) return bt6390_handoff_failure("cancel");
+	if (!bt6390_boundary("after-cancel", &after)) return false;
+	wr(SE(0x25c), 0);
+	wr(SE(0x630), START);
+	if (rd(SE(0x25c)) & 2) return bt6390_handoff_failure("cts");
+	hakios_say("bt6390: handoff IBS before=%u after=%u sleep=%u wakes=%u\n",
+	    before, after, link6390.peer_asleep, link6390.acks);
+	if (!bt6390_wake()) return bt6390_handoff_failure("wake");
+	if (link6390.have || link6390.packets.count) return bt6390_handoff_failure("pending");
+	if (!bt6390_probe_command(0x1001, e, 15) || e[11] != 29 || e[12] ||
+	    (e[13] | (unsigned)e[14] << 8) != bt6390_patched)
+		return bt6390_handoff_failure("version");
 	link6390.last_tx = now_us();
 	__atomic_store_n(&bt6390_running, true, __ATOMIC_RELEASE);
 	int error = board_bt_start(&bt6390_controller);
