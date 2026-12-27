@@ -2,6 +2,7 @@
 #include "../runtime/fp32_probe.h"
 #include "test.hpp"
 #include <initializer_list>
+#include <string>
 
 TEST(fp32_probe_requires_one_exact_process_chip_and_opt_in_token) {
     constexpr uint32_t id = 0x06050002u;
@@ -84,7 +85,8 @@ TEST(only_the_a650_compositor_uses_the_caller_by_default) {
             CHECK(!hm_queue_option(id, client, key, false));
     }
     for (auto key : {"metal_inline=0", "metal_inline=1", "metal_inline", "metal_inline=", "metal_inline=App",
-                     "metal_inline=backboardd,App", "metal_inline=backboardd metal_inline=backboardd",
+                     "metal_inline=backboardd,App,", "metal_inline=backboardd,,App", "metal_inline=backboardd,0",
+                     "metal_inline=backboardd,App=0", "metal_inline=backboardd metal_inline=backboardd",
                      "metal_inline=backboardd metal_inline=0", "metal_inline=0 metal_inline=backboardd"})
         CHECK(!hm_queue_option(id, "backboardd", key, false));
     CHECK(!hm_queue_option(id, "backboardd", nullptr, false));
@@ -97,4 +99,17 @@ TEST(only_the_a650_compositor_uses_the_caller_by_default) {
     CHECK(!hm_queue_option(id, "ArcOrder", args, true));
     CHECK(hm_queue_option(id, "SystemCheck", args, true));
     CHECK(!hm_queue_option(id, "SystemCheck", args, false));
+}
+
+TEST(comparing_a_client_preserves_the_compositor_only_when_named) {
+    constexpr uint32_t id = 0x06050002u;
+    const char* args = "metal_inline=backboardd,ArcCheck metal_queue_qos=ArcCheck";
+    CHECK(hm_queue_option(id, "backboardd", args, false));
+    CHECK(hm_queue_option(id, "ArcCheck", args, false));
+    CHECK(!hm_queue_option(id, "ArcCheck2", args, false));
+    CHECK(!hm_queue_option(id, "backboard", args, false));
+    CHECK(!hm_queue_option(id, "backboardd", args, true));
+    CHECK(hm_queue_option(id, "ArcCheck", args, true));
+    CHECK(!hm_queue_option(id, "ArcCheck", "metal_inline=backboardd,ArcCheck,", false));
+    CHECK(!hm_queue_option(id, "ArcCheck", ("metal_inline=ArcCheck," + std::string(246, 'x')).c_str(), false));
 }

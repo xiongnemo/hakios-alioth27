@@ -40,6 +40,43 @@ check and two opt-in workloads. This run does not measure display refresh
 or establish support for every Metal feature. Check the Home icons, widgets
 and app transitions independently.
 
+## Submitting an enqueued command buffer on the A650
+
+On chip `0x06050002` the display compositor (`backboardd`) can submit
+its sole explicit reservation on the calling thread. This is the default
+for that process. Set `metal_inline=0` to use the serial worker again.
+An explicit list **replaces** the default. For example,
+`metal_inline=backboardd,ArcCheck` selects two clients that already have a
+device. An invalid or repeated selection disables this path. The separate
+`metal_queue_qos=NAME` experiment raises the two serial queues to interactive
+priority for a single process. It is off by default.
+
+The fast path requires a single pending reservation at the head, no job
+attached to it and no event wait. A job that has left the list but is
+waiting on the worker still counts. The unready head stays in place until
+the engine has received the commit. An error callback may run before
+commit returns. Only one of the callback and the caller signals submission,
+posts the scheduled handlers and releases the reservation for later jobs.
+Buffers without an explicit reservation still use the usual paths.
+
+With `metal_fps`, the `queue:` line counts direct submissions, explicit
+reservations sent on the caller, and arrivals at the serial worker.
+`waits` counts arrivals that have event dependencies. `to-worker-ms`
+sums the time from committing those queued buffers until the worker starts,
+before their own event waits. It includes delays behind earlier tickets.
+`max` is the largest such delay. Arrivals and GPU completions can belong
+to different reporting intervals.
+
+For a local check, see `graphics/arcturus/runtime/validation/arc-order`.
+A phone trial at 305 MHz passed all four cases including reentry and
+an earlier event wait. Two cold boots with the same 60 Hz scanout settings
+measured a median interval between driver completions of 48.57 ms with the
+worker and 16.73 ms on the caller while scrolling Settings. The corresponding
+median GPU work intervals were 10.81 and 10.35 ms. Both boots ran the same
+gesture sequence, one observation per configuration. These rates do not
+measure the physical panel. Cold full-screen shader variants still affect
+other animations.
+
 ## State (redwood, iOS 27.2 24B119)
 
 Drawn by the GPU, as CoreAnimation means them to look:

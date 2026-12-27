@@ -65,15 +65,12 @@ hm_fp32_native_requested(uint32_t chip, const char *name, const char *args)
 	return hm_fp32_option(chip, name, args, true);
 }
 
+/* Callers have validated the process and rejected duplicate or empty keys.
+ * Validate every component, even if the first one is already a match. */
 static inline bool
-hm_split_locals_requested(uint32_t chip, const char *name, const char *args)
+hm_named_process(const char *name, const char *list, size_t n)
 {
-	const char *list;
-	size_t n;
-	if (!hm_device_process(name) || !hm_device_option(args, "metal_split_locals", &list, &n)) return false;
-	if (!list || (n == 1 && list[0] == '1')) return chip == 0x06050002u;
-	/* Preserve explicit process lists on the other chips. */
-	if (n >= 255 || list[n - 1] == ',') return false;
+	if (!list || !n || n >= 255 || list[n - 1] == ',') return false;
 	const size_t length = strlen(name);
 	bool match = false;
 	while (n) {
@@ -88,7 +85,18 @@ hm_split_locals_requested(uint32_t chip, const char *name, const char *args)
 	return match;
 }
 
-/* Match only the verified part and a single exact process. A caller
+static inline bool
+hm_split_locals_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *list;
+	size_t n;
+	if (!hm_device_process(name) || !hm_device_option(args, "metal_split_locals", &list, &n)) return false;
+	if (!list || (n == 1 && list[0] == '1')) return chip == 0x06050002u;
+	/* Preserve explicit process lists on the other chips. */
+	return hm_named_process(name, list, n);
+}
+
+/* Match only the verified part and exact process names. A caller
  * override replaces the default. Raising worker QoS remains opt-in. */
 static inline bool
 hm_queue_option(uint32_t chip, const char *name, const char *args, bool worker)
@@ -99,5 +107,5 @@ hm_queue_option(uint32_t chip, const char *name, const char *args, bool worker)
 	    !hm_device_option(args, worker ? "metal_queue_qos" : "metal_inline", &value, &n))
 		return false;
 	if (!value) return !worker && !strcmp(name, "backboardd");
-	return n == strlen(name) && !memcmp(value, name, n);
+	return worker ? (n == strlen(name) && !memcmp(value, name, n)) : hm_named_process(name, value, n);
 }
