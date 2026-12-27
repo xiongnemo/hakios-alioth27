@@ -1530,7 +1530,9 @@ hakios_bt_wcn6750_init(void)
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_BLUETOOTH_WCN6750)) {
-		say("bt: bt=N is for a phone whose board.dts lists \"bluetooth-wcn6750\", and this is not one\n");
+		if (!hakios_board_has(HAKIOS_HAS_BLUETOOTH_QCA6390)) {
+			say("bt: bt=N is for a phone whose board.dts lists \"bluetooth-wcn6750\", and this is not one\n");
+		}
 		level = 0;
 		return;
 	}

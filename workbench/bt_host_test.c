@@ -4,7 +4,7 @@
  * Skywalk is a stand-in that never opens a channel (fakekernel/skywalk), so what reaches the controller is what was
  * written to the socket. What is tested: one socket at a time -- a second is refused while one is connected, and the
  * first one's half-written packet is not touched by it; what comes from a socket that is not the connected one is
- * refused, and changes nothing.
+ * refused, and changes nothing. Also the H4BC socket options and the read-only alioth loader check.
  *
  *   bt_host_test SCENARIO      one scenario a process: the file keeps its state in statics
  */
@@ -32,8 +32,9 @@ void mbuf_freem(mbuf_t m __unused) { }
 
 void read_random(void *buffer, u_int size) { memset(buffer, 0x5a, size); }
 
-/* the service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp): nothing here */
-int board_bt_publish(void) { return 0; }
+/* The service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp). */
+static unsigned publications;
+int board_bt_publish(void) { publications++; return 0; }
 void board_bt_unpublish(void) { }
 
 /* ---- the kernel control, kept as registered, and a socket's calls into it as XNU makes them -------------------- */
@@ -106,6 +107,36 @@ static const struct board_bt_controller controller_model = { "the model", contro
 /* (statics of the file under test are the test's to read) */
 #include "board/bt_host.c"
 
+/* Only the loader properties used by the probe. No controller or radio registers. */
+static const uint8_t identity[] = { 2, 1, 2, 3, 4, 5 }, other[] = { 2, 1, 2, 3, 4, 6 };
+static const uint8_t *bt_value = identity, *wifi_value = other;
+static unsigned bt_size = sizeof(identity), reads, steps;
+
+static int
+probe_property(const DTEntry entry, const char *name, const void **value, unsigned *size)
+{
+	reads++;
+	if (entry != (DTEntry)&board) {
+		return kError;
+	}
+	if (!strcmp(name, "mac-address-bluetooth0") && bt_value) {
+		*value = bt_value;
+		*size = bt_size;
+	} else if (!strcmp(name, "mac-address-wifi0") && wifi_value) {
+		*value = wifi_value;
+		*size = sizeof(other);
+	} else {
+		return kError;
+	}
+	return kSuccess;
+}
+
+#define SecureDTGetProperty probe_property
+#include "board/bt_host_probe.h"
+#undef SecureDTGetProperty
+
+static void step_init(void) { steps++; }
+
 /* what the controller was sent: exactly these bytes? */
 static bool
 sent_exactly(const uint8_t *bytes, unsigned length)
@@ -128,6 +159,80 @@ started(void)
 }
 
 /* ---- scenarios ---------------------------------------------------------------------------------- */
+
+static void
+alioth_probe(void)
+{
+	static const uint8_t empty[6], group[6] = { 3, 0, 0, 0, 0, 1 };
+
+	boot_args = "bt=1";
+	bt6390_host_or_step(step_init);
+	CHECK(reads == 2 && logged("identity=ok (read only, no controller handoff)"), "two loader addresses checked");
+	bt_value = NULL;
+	bt6390_host_or_step(step_init);
+	CHECK(logged("identity=missing"), "no property");
+	bt_value = empty;
+	CHECK(!strcmp(bt6390_loader_identity(), "invalid"), "empty address");
+	bt_value = group;
+	CHECK(!strcmp(bt6390_loader_identity(), "invalid"), "group address");
+	bt_value = identity;
+	bt_size = 5;
+	CHECK(!strcmp(bt6390_loader_identity(), "invalid"), "short property");
+	bt_size = sizeof(identity);
+	wifi_value = NULL;
+	CHECK(!strcmp(bt6390_loader_identity(), "wifi-unverified"), "missing peer");
+	wifi_value = identity;
+	CHECK(!strcmp(bt6390_loader_identity(), "duplicate"), "duplicate loader addresses");
+	CHECK(!steps && !publications && !pipe_ready && !controller && !registered.ctl_connect,
+	    "no UART diagnostic, service, Skywalk pipe, controller or socket");
+}
+
+static void
+alioth_precedence(void)
+{
+	static const char *const quiet[] = { "", "bt=0", "bt=-1", "bt=3" };
+	static const char *const overrides[] = { "bt_step=0 bt=1", "bt=1 bt_step=1", "bt_step=4 bt=2", "bt=1 bt_step=5" };
+
+	for (unsigned i = 0; i < sizeof(quiet) / sizeof(quiet[0]); i++) {
+		boot_args = quiet[i];
+		bt6390_host_or_step(step_init);
+	}
+	CHECK(!steps && !reads && !log_text[0], "no implicit probe");
+	for (unsigned i = 0; i < sizeof(overrides) / sizeof(overrides[0]); i++) {
+		boot_args = overrides[i];
+		bt6390_host_or_step(step_init);
+		CHECK(steps == i + 1 && !reads && !log_text[0], "step owns %s", boot_args);
+	}
+	boot_args = "bt=2";
+	bt6390_host_or_step(step_init);
+	CHECK(logged("bt=2 unavailable") && !reads && !publications && !pipe_ready && !controller && !registered.ctl_connect,
+	    "the host is not given an uninitialised controller");
+}
+
+/* As bluetoothd would open H4BC. Use the arm64 option values, independent of the driver's defines. */
+static void
+h4bc_control(void)
+{
+	uuid_t uuid = { 0 };
+	size_t n = sizeof(uuid);
+	struct program_termios settings = { .c_cflag = CS8, .c_ispeed = 115200, .c_ospeed = 115200 }, got = { 0 };
+
+	started();
+	CHECK(publications == 1 && !strcmp(registered.ctl_name, "com.apple.uart.sk.bluetooth") &&
+	    (registered.ctl_flags & CTL_FLAG_REG_SOCK_STREAM), "service and H4BC stream socket");
+	CHECK(connect_unit(1) == 0, "connect");
+	CHECK(registered.ctl_getopt(&registered, 2, NULL, 0x40105412, uuid, &n) == ENOTCONN && n == 0,
+	    "another socket cannot get the channel");
+	n = sizeof(uuid);
+	CHECK(registered.ctl_getopt(&registered, 1, NULL, 0x40105412, uuid, &n) == 0 && n == 16 &&
+	    !uuid_is_null(uuid) && !memcmp(uuid, pipe_instance, n), "the UUID of the channel made for this service");
+	CHECK(registered.ctl_setopt(&registered, 1, NULL, (int)0x80487414u, &settings, sizeof(settings)) == 0,
+	    "set arm64 termios");
+	n = sizeof(got);
+	CHECK(registered.ctl_getopt(&registered, 1, NULL, 0x40487413, &got, &n) == 0 && n == 72 &&
+	    !memcmp(&got, &settings, n) && !sent_packets, "the UART settings are local to the bridge");
+	CHECK(disconnect_unit(1) == 0, "close");
+}
 
 /* bluetoothd has the socket and is half-way through a packet: a second socket is refused, and the packet arrives whole */
 static void
@@ -178,6 +283,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "alioth_probe", alioth_probe }, { "alioth_precedence", alioth_precedence }, { "h4bc_control", h4bc_control },
 		{ "a_second_socket", a_second_socket }, { "not_the_connected_socket", not_the_connected_socket },
 	};
 

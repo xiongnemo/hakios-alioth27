@@ -76,6 +76,7 @@ F:	drivers/board/bt_qca6390_fw.h
 F:	drivers/board/bt_qca6390.h
 F:	drivers/board/bt_uart.c
 F:	drivers/board/bt_host.c
+F:	drivers/board/bt_host_probe.h
 F:	drivers/board/bt_wcn6750.c
 F:	drivers/board/bt_wcn6750_qca.h
 F:	drivers/board/bt_hci.h

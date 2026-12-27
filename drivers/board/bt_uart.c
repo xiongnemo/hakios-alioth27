@@ -871,6 +871,7 @@ static const struct board_bt_controller qualcomm_uart = {
 };
 
 #include "bt_qca6390.h"
+#include "bt_host_probe.h"
 
 void
 hakios_bt_uart_quiesce(void)
@@ -974,7 +975,7 @@ hakios_bt_uart_init(void)
 	thread_t thread;
 
 	if (hakios_board_has(HAKIOS_HAS_BLUETOOTH_QCA6390)) {
-		bt6390_init();
+		bt6390_host_or_step(bt6390_init);
 		return;
 	}
 	/* boot-arg bt=-1: read and log only; bt=1: power, UART and HCI identification; bt=2: then the controller
