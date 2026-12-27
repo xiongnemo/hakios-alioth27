@@ -25,6 +25,73 @@ struct hm_shot {
 static int hm_shots;                    /* 0 off, 1 each pass, 2 besides the draws of command buffers hm_shot_from to hm_shot_to */
 static unsigned hm_shot_from, hm_shot_to, hm_shot_cbs;
 
+/* RenderBox's own words for what it was asked to draw: every display list handed to an RBDrawable, beside the pictures
+ * (list-N.txt, N in the order asked) */
+static void
+hm_shot_list(id drawable, SEL sel, id list)
+{
+	static unsigned asked;
+	const char *dir = getenv("ARCTURUS_ENGINE_CACHE");
+	char path[512];
+	const unsigned n = __atomic_add_fetch(&asked, 1, __ATOMIC_RELAXED);
+	FILE *f;
+
+	if (dir == NULL || n > 600 || list == nil) return;
+	snprintf(path, sizeof(path), "%s/list-%05u.txt", dir, n);
+	if ((f = fopen(path, "w")) == NULL) return;
+	@autoreleasepool {
+		NSString *what = nil, *label = [drawable respondsToSelector:@selector(label)] ? [drawable label] : nil;
+
+		@try {
+			what = [list debugDescription];
+		} @catch (id e) {
+			what = @"(raised)";
+		}
+		fprintf(f, "%s label=%s next command buffer %u\n%s\n", sel_getName(sel), label != nil ? [[label description] UTF8String] : "-",
+			__atomic_load_n(&hm_shot_cbs, __ATOMIC_RELAXED) + 1, what != nil ? [what UTF8String] : "(nil)");
+	}
+	fclose(f);
+}
+
+static void
+hm_shot_hook(void)
+{
+	Class c = objc_getClass("RBDrawable");
+	SEL two = sel_getUid("renderDisplayList:flags:"), four = sel_getUid("renderDisplayList:sourceRect:destinationOffset:flags:"),
+	    items = sel_getUid("renderItems:flags:");
+	Method m;
+
+	if (c == Nil) {
+		hm_print("metal-shots: no RBDrawable here\n");
+		return;
+	}
+	if ((m = class_getInstanceMethod(c, two)) != NULL) {
+		void (*was)(id, SEL, id, unsigned long) = (void *)method_getImplementation(m);
+		method_setImplementation(m, imp_implementationWithBlock(^(id self, id list, unsigned long flags) {
+			hm_shot_list(self, two, list);
+			was(self, two, list, flags);
+		}));
+	}
+	if ((m = class_getInstanceMethod(c, four)) != NULL) {
+		void (*was)(id, SEL, id, CGRect, CGPoint, unsigned long) = (void *)method_getImplementation(m);
+		method_setImplementation(m, imp_implementationWithBlock(^(id self, id list, CGRect source, CGPoint offset, unsigned long flags) {
+			hm_shot_list(self, four, list);
+			was(self, four, list, source, offset, flags);
+		}));
+	}
+	if ((m = class_getInstanceMethod(c, items)) != NULL) {
+		void (*was)(id, SEL, id, unsigned long) = (void *)method_getImplementation(m);
+		method_setImplementation(m, imp_implementationWithBlock(^(id self, id list, unsigned long flags) {
+			for (id item in list) {
+				if ([item respondsToSelector:sel_getUid("displayList")])
+					hm_shot_list(self, items, ((id (*)(id, SEL))objc_msgSend)(item, sel_getUid("displayList")));
+			}
+			was(self, items, list, flags);
+		}));
+	}
+	hm_print("metal-shots: RBDrawable's display lists are written down\n");
+}
+
 static void
 hm_shot_setup(void)
 {
@@ -43,6 +110,7 @@ hm_shot_setup(void)
 		}
 		if (hm_shots == 2) hm_print("metal-shots: every draw of command buffers %u to %u, every pass of the others\n", hm_shot_from, hm_shot_to);
 		else hm_print("metal-shots: every pass\n");
+		hm_shot_hook();
 	});
 }
 

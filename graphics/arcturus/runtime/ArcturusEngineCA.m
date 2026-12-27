@@ -4076,6 +4076,7 @@ hm_device_policy(uint32_t chip)
 		[self release];
 		return nil;
 	}
+	hm_shot_setup();   /* (metal_shots: before the process draws its first display list) */
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
 	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
@@ -7982,7 +7983,6 @@ static unsigned hm_completed_out_of_order;              /* completions that came
 {
 	struct hm_shot **grown, *s;
 
-	if (hm_shots == 2 && (_shotCb < hm_shot_from || _shotCb > hm_shot_to)) return NULL;
 	if (*encoder == 0) *encoder = ++_shotEncoders;
 	s = calloc(1, sizeof(*s));
 	grown = s != NULL ? realloc(_shots, (_shotCount + 1) * sizeof(*_shots)) : NULL;
