@@ -2664,7 +2664,7 @@ argbuf_struct_member(struct air_ctx *c, const struct air_type *st, uint64_t off)
 }
 
 /* Whether every member of the module's struct type is one the metadata named
- * (its offset among AB's members) or padding: an array of bytes. */
+ * (its offset among AB's members) or padding. */
 static bool
 argbuf_struct_covered(struct air_ctx *c, const struct air_type *st, const struct air_argbuf *ab)
 {
@@ -2676,6 +2676,19 @@ argbuf_struct_covered(struct air_ctx *c, const struct air_type *st, const struct
       const struct air_type *t = st->members[k];
       bool padding = t->kind == AIR_TYPE_ARRAY && t->elem && t->elem->kind == AIR_TYPE_INT &&
                      t->elem->bits == 8;
+      /* A packed struct can spell a one-byte alignment gap as i8
+       * instead of [1 x i8]. Check both neighbours of that gap. */
+      if (!named && !padding && st->packed && k && k + 1 < st->num_members &&
+          t->kind == AIR_TYPE_INT && t->bits == 8 && (o & 1) &&
+          air_type_abi_align(c->m, st->members[k + 1]) == 2) {
+         bool before = false, after = false;
+         for (unsigned i = 0; i < ab->num_members; i++) {
+            const struct air_argbuf_member *m = &ab->members[i];
+            before |= m->data && m->offset + m->size == o;
+            after |= m->offset == o + 1;
+         }
+         padding = before && after;
+      }
       if (!named && !padding)
          return false;
    }
@@ -2684,96 +2697,65 @@ argbuf_struct_covered(struct air_ctx *c, const struct air_type *st, const struct
 
 static bool
 argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_type *st,
-               struct air_argbuf *ab)
+               struct air_argbuf *ab, unsigned depth)
 {
    unsigned n = 0;
    for (unsigned i = 0; i < sti->num_ops; n++) {
-      uint64_t off = 0, msize = 0, flag = 0;
+      uint64_t off = 0, msize = 0, array_len = 0;
 
-      /* A member whose own type is a STRUCT of numbers, written as Apple writes
-       * it: the key and the struct's own member table FIRST, then the five
-       * fields, then `air.indirect_argument` and the member's [[id]] as a bare
-       * integer where a descriptor node would be -- RealityKit's
-       * `clipping_index_slice` (two ushorts) in the entity constants of every
-       * VFX custom shader. It is inline constant data like an
-       * `air.indirect_constant` member, a few bytes of the set, and is read the
-       * same way; only a struct that holds a descriptor would be something else,
-       * and its table says so. */
+      /* A nested record starts with its own table. The five member
+       * fields follow, then a bare id in place of a descriptor node. */
       const char *lead = md_str(sti, i);
       if (lead && !strcmp(lead, "air.struct_type_info")) {
          uint64_t sid = 0;
          const char *stn = md_str(sti, i + 5), *smn = md_str(sti, i + 6);
          const char *skey = md_str(sti, i + 7);
          const struct air_md *inner = i + 1 < sti->num_ops ? sti->ops[i + 1] : NULL;
-         if (!md_int(sti, i + 2, &off) || !md_int(sti, i + 3, &msize) || !md_int(sti, i + 4, &flag) ||
+         if (!md_int(sti, i + 2, &off) || !md_int(sti, i + 3, &msize) || !md_int(sti, i + 4, &array_len) ||
              !stn || !smn || !skey || strcmp(skey, "air.indirect_argument") || !md_int(sti, i + 8, &sid) ||
              !inner || inner->kind != AIR_MD_NODE)
             return air_error(c, "interface: member %u of the argument buffer %s is a struct "
                                 "described in a shape this translator does not read",
                              n, ab->name ? ab->name : "unnamed");
-         /* A struct that holds DESCRIPTORS -- VFX's `texture2d_wrapper texture
-          * [[id(201)]]`, one texture inside -- is those descriptors, flattened:
-          * each inner member at the outer offset plus its own and [[id]] the
-          * outer id plus its own, which is how Metal numbers a struct member's
-          * fields. Numbers in it stay the struct's bytes (below). */
-         bool descriptors = false;
-         for (unsigned k = 0; k + 6 < inner->num_ops; k += 7) {
-            const struct air_md *d = inner->ops[k + 6];
-            if (!d || d->kind != AIR_MD_NODE)
-               return air_error(c, "interface: the struct member %s of the argument buffer %s "
-                                   "holds a member this translator cannot read", smn,
-                                ab->name ? ab->name : "unnamed");
-            if (md_key(d, "air.indirect_constant") < 0)
-               descriptors = true;
-         }
-         if (descriptors) {
-            for (unsigned k = 0; k + 6 < inner->num_ops; k += 7) {
-               const struct air_md *d = inner->ops[k + 6];
-               uint64_t ioff = 0, isize = 0, iid = 0;
-               const char *imn = md_str(inner, k + 4), *itn = md_str(inner, k + 3);
-               int ili = md_key(d, "air.location_index");
-               if (!md_int(inner, k, &ioff) || !md_int(inner, k + 1, &isize) || ili < 0 ||
-                   !md_int(d, ili + 1, &iid))
-                  return air_error(c, "interface: a member of the struct %s of the argument "
-                                      "buffer %s has no offset, size or air.location_index",
-                                   smn, ab->name ? ab->name : "unnamed");
-               bool ib = md_key(d, "air.buffer") >= 0, it = md_key(d, "air.texture") >= 0,
-                    is = md_key(d, "air.sampler") >= 0, ic = md_key(d, "air.indirect_constant") >= 0;
-               bool iw = md_key(d, "air.write") >= 0 || md_key(d, "air.read_write") >= 0;
-               uint64_t ias = 0;
-               if (ib && (!md_key_int(d, "air.address_space", &ias) || (ias != 1 && ias != 2)))
-                  return air_error(c, "interface: the buffer %s in the struct %s of the argument "
-                                      "buffer %s has no air.address_space of 1 or 2", imn ? imn : "?",
-                                   smn, ab->name ? ab->name : "unnamed");
-               if (ib + it + is + ic != 1)
-                  return air_error(c, "interface: the member %s of the struct %s of the argument "
-                                      "buffer %s is not one number, buffer, texture or sampler",
-                                   imn ? imn : "?", smn, ab->name ? ab->name : "unnamed");
-               unsigned m = ab->num_members;
-               ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, m + 1);
-               ab->members[m] = (struct air_argbuf_member) {
-                  .offset = off + ioff,
-                  .kind = ic ? AIR_RESOURCE_CONSTANT_BUFFER :
-                          ib ? (ias == 1 ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER) :
-                          is ? AIR_RESOURCE_SAMPLER : iw ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
-                  .metal_id = (unsigned)(sid + iid), .index = ~0u,
-                  .addrspace = ib ? (unsigned)ias : ic ? 2 : 0,
-                  .read = true, .write = iw, .name = imn, .type_name = itn, .node = d,
-                  .data = ic, .size = (unsigned)isize,
-               };
-               ab->num_members = m + 1;
-               ab->has_data |= ic;
-            }
-            /* (the struct's own entry in the type table is covered by its first
-             * field's offset) */
-            i += 9;
-            continue;
-         }
          const struct air_type *smt = st ? argbuf_struct_member(c, st, off) : NULL;
-         if (st && (!smt || air_type_alloc_size(c->m, smt) != msize || smt->kind != AIR_TYPE_STRUCT))
+         if (array_len || (st && (!smt || smt->kind != AIR_TYPE_STRUCT ||
+                                  air_type_alloc_size(c->m, smt) != msize)))
             return air_error(c, "interface: the struct member %s of the argument buffer %s is "
                                 "%u bytes at byte %u, and the module's struct type disagrees",
                              smn, ab->name ? ab->name : "unnamed", (unsigned)msize, (unsigned)off);
+         /* A record containing only numbers can be read as a block of
+          * inline bytes. In a mixed record, resolve descriptors and data at
+          * their field offsets. Metal numbers fields relative to the parent
+          * id, including when a field is itself a record. */
+         if (depth == 16 || !msize || msize > UINT32_MAX || sid > UINT32_MAX ||
+             off > UINT32_MAX - msize || !inner->num_ops)
+            return air_error(c, "interface: invalid nested record %s", smn);
+         struct air_argbuf child = { .name = smn, .size = msize };
+         if (!argbuf_members(c, inner, smt, &child, depth + 1))
+            return false;
+         bool descriptors = false;
+         for (unsigned k = 0; k < child.num_members; k++) {
+            const struct air_argbuf_member *m = &child.members[k];
+            if (m->offset >= msize || (m->data ? m->size : 8) > msize - m->offset ||
+                m->metal_id > UINT32_MAX - sid)
+               return air_error(c, "interface: field out of bounds in %s", smn);
+            descriptors |= !m->data;
+         }
+         if (descriptors) {
+            ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member,
+                                   ab->num_members + child.num_members);
+            for (unsigned k = 0; k < child.num_members; k++) {
+               struct air_argbuf_member m = child.members[k];
+               m.offset += off;
+               m.metal_id += sid;
+               ab->members[ab->num_members++] = m;
+            }
+            ab->has_data |= child.has_data;
+            ralloc_free(child.members);
+            i += 9;
+            continue;
+         }
+         ralloc_free(child.members);
          ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + 1);
          ab->members[ab->num_members] = (struct air_argbuf_member) {
             .offset = off, .kind = AIR_RESOURCE_CONSTANT_BUFFER, .metal_id = (unsigned)sid,
@@ -2789,7 +2771,7 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
 
       const char *mtype = md_str(sti, i + 3), *mname = md_str(sti, i + 4);
       if (!md_int(sti, i, &off) || !md_int(sti, i + 1, &msize) ||
-          !md_int(sti, i + 2, &flag) || !mtype || !mname) {
+          !md_int(sti, i + 2, &array_len) || !mtype || !mname) {
          const char *key = md_str(sti, i);
          return air_error(c, "interface: member %u of the argument buffer %s is "
                              "described by %s and not by five fields and a descriptor",
@@ -2832,6 +2814,14 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                                 "has no air.location_index", mname,
                              ab->name ? ab->name : "unnamed");
          const struct air_type *dt = st ? argbuf_struct_member(c, st, off) : NULL;
+         if (array_len) {
+            if (!msize || array_len > UINT32_MAX / msize ||
+                (st && (!dt || dt->kind != AIR_TYPE_ARRAY || dt->count != array_len ||
+                        dt->elem->kind == AIR_TYPE_POINTER ||
+                        air_type_alloc_size(c->m, dt->elem) != msize)))
+               return air_error(c, "interface: invalid constant array %s", mname);
+            msize *= array_len;
+         }
          if (st && (!dt || air_type_alloc_size(c->m, dt) != msize || dt->kind == AIR_TYPE_POINTER))
             return air_error(c, "interface: the constant member %s of the argument buffer %s "
                                 "is %u bytes at byte %u, and the module's struct type has "
@@ -2870,11 +2860,8 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
          return air_error(c, "interface: member %s of the argument buffer %s has no "
                              "air.location_index", mname,
                           ab->name ? ab->name : "unnamed");
-      /* An ARRAY of descriptors in one member: the shader could then pick one
-       * at run time, which no resolution can do. Every one of Resident Evil
-       * 4's 82 048 members spans exactly one index, so this is a guard on a
-       * shape not yet seen rather than a gap with modules behind it.
-       */
+      /* The descriptor describes one element. A C array gives its
+       * length in the third field of the member table instead. */
       if (md_int(desc, mli + 2, &mspan) && mspan != 1)
          return air_error(c, "interface: member %s of the argument buffer %s spans %u "
                              "descriptor indices", mname,
@@ -2883,6 +2870,18 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
       /* against the module's own struct type: the member that starts where the
        * metadata says, of the size it says */
       const struct air_type *mt = st ? argbuf_struct_member(c, st, off) : NULL;
+      unsigned count = 1;
+      if (array_len) {
+         /* Bound expansion even for a module with no declared set size. */
+         if (msize != 8 || array_len > 4096 || mid > UINT32_MAX - array_len ||
+             off > UINT32_MAX - array_len * 8 ||
+             (!st && (!ab->size || off >= ab->size || array_len > (ab->size - off) / msize)) ||
+             (st && (!mt || mt->kind != AIR_TYPE_ARRAY || mt->count != array_len)))
+            return air_error(c, "interface: invalid descriptor array %s", mname);
+         count = array_len;
+         if (mt)
+            mt = mt->elem;
+      }
       if (st && (!mt || air_type_alloc_size(c->m, mt) != msize))
          return air_error(c, "interface: member %s of the argument buffer %s is %u bytes "
                              "at byte %u, and the module's struct type has %s there",
@@ -2897,6 +2896,8 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
 
       uint64_t md_as = 0;
       bool has_md_as = md_key_int(desc, "air.address_space", &md_as);
+      if (is_buffer && mt && has_md_as && mt->addrspace != md_as)
+         return air_error(c, "interface: conflicting address spaces for %s", mname);
       if (is_buffer && !st) {
          /* no struct type: the metadata's own address space, which iOS 27
           * writes on every buffer member (and RE4's AIR never did) */
@@ -2946,13 +2947,14 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                          : write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE;
       }
 
-      ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + 1);
-      ab->members[ab->num_members] = (struct air_argbuf_member) {
-         .offset = off, .kind = rk, .metal_id = (unsigned)mid, .index = ~0u,
-         .addrspace = addrspace, .read = read, .write = write,
-         .name = mname, .type_name = mtype, .node = desc,
-      };
-      ab->num_members++;
+      ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + count);
+      for (unsigned j = 0; j < count; j++) {
+         ab->members[ab->num_members++] = (struct air_argbuf_member) {
+            .offset = off + j * msize, .kind = rk, .metal_id = (unsigned)mid + j, .index = ~0u,
+            .addrspace = addrspace, .read = read, .write = write,
+            .name = mname, .type_name = mtype, .node = desc,
+         };
+      }
    }
 
    if (st && !argbuf_struct_covered(c, st, ab))
@@ -3026,8 +3028,39 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
       .name = name, .type_name = tn, .device = set_as == 1,
    };
    ab->node = node;
-   if (!argbuf_members(c, sti, st, ab))
-      return false;
+   struct air_argbuf empty = *ab;
+   if (!argbuf_members(c, sti, st, ab, 0)) {
+      /* Linked modules may contain distinct types named struct.T and
+       * struct.T.N. Metadata keeps the source spelling. Require an exact
+       * match of the numbered type's size and all its fields. */
+      if (!st || !size)
+         return false;
+      size_t len = strlen(st->name);
+      char reason[sizeof(c->error)];
+      memcpy(reason, c->error, sizeof(reason));
+      bool found = false;
+      for (unsigned i = 0; i < c->m->num_types; i++) {
+         const struct air_type *alt = &c->m->types[i];
+         if (alt->kind != AIR_TYPE_STRUCT || alt->opaque || !alt->name ||
+             strncmp(alt->name, st->name, len) || alt->name[len] != '.' ||
+             air_type_alloc_size(c->m, alt) != size)
+            continue;
+         const char *suffix = alt->name + len + 1;
+         if (!*suffix || suffix[strspn(suffix, "0123456789")])
+            continue;
+         ralloc_free(ab->members);
+         c->error[0] = 0;
+         *ab = empty;
+         if (argbuf_members(c, sti, alt, ab, 0)) {
+            found = true;
+            break;
+         }
+      }
+      if (!found) {
+         memcpy(c->error, reason, sizeof(reason));
+         return false;
+      }
+   }
    /* The set is the struct's natural layout: each descriptor eight bytes, each
     * number its own size, at the offsets the struct type gives (checked member by
     * member in argbuf_members) -- which is what the runtime's MTLArgumentEncoder
@@ -3203,14 +3236,13 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    const char *abname = ab->name ? ab->name : "unnamed";
 
    uint64_t off = 0;
-   if (ptr.offset) {
-      if (!nir_src_is_const(nir_src_for_ssa(ptr.offset))) {
-         air_error(c, "instruction: a load through the argument buffer %s at an offset "
-                      "that is not constant, which is a descriptor chosen at run time",
-                   abname);
-         return NULL;
-      }
-      off = nir_src_as_uint(nir_src_for_ssa(ptr.offset));
+   /* The index may be computed from a function constant. Resolve only
+    * when its entire offset folds, with the same rules as a switch. */
+   if (ptr.offset && !uint_const(c, ptr.offset, &off)) {
+      air_error(c, "instruction: a load through the argument buffer %s at an offset "
+                   "that is not constant, which is a descriptor chosen at run time",
+                abname);
+      return NULL;
    }
 
    /* A number out of the set: a load INSIDE an `air.indirect_constant` member
