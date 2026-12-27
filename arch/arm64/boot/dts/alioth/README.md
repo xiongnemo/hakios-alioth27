@@ -4,7 +4,7 @@
 | --- | --- |
 | Device | Redmi K40 / POCO F3 |
 | SoC | Snapdragon 870 (sm8250, SM8250-AC); `soc.dtsi` |
-| State | **Boots from RAM to the home screen** (iOS 27.2, 2026-12-26), its apps drawn by the GPU. In progress: see the table. |
+| State | **Boots iOS 27.2 from RAM to the home screen** (2026-12-27), the system and its apps drawn by the GPU. Pictures: the [top README](../../../../../README.md#screenshots). |
 
 The same phone runs iOS 16.5 on the earlier HakiOS kernel (xnu-8796) in
 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth), with its own drivers for this phone. This package is the
