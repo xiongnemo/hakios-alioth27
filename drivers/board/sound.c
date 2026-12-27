@@ -821,7 +821,9 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 	bool ok;
 
 	lck_mtx_lock(&hakios_smmu_lock);
-	ok = shared_get(1);
+	/* A standalone TX stream has no playback startup to supply this base. */
+	if (!apps_smmu.phys) apps_smmu.phys = hakios_board()->smmu.apps;
+	ok = apps_smmu.phys && AUDIO_STREAM && shared_get(1);
 	lck_mtx_unlock(&hakios_smmu_lock);
 	if (ok) {
 		*memory = buffer + BUFFER_BYTES;

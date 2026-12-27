@@ -134,6 +134,8 @@ hakios_test_rd(vm_offset_t address)
 	return swr_model_rd(address, &value) ? value : *cell(address);
 }
 
+static bool synthetic_probe, unsafe_dec;
+
 void
 hakios_test_wr(vm_offset_t address, uint32_t value)
 {
@@ -154,6 +156,9 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 	}
 	swr_model_wr(address, value);
 	if (write_count + 1 != break_write) *cell(address) = value;
+	if (synthetic_probe && address >= K40_TX + 0x100 && address < K40_TX + 0x1000 &&
+	    (*cell(K40_TX + 0x400) & 0x20) && (!(*cell(K40_TX + 0x400) & 0x10) ||
+	    (*cell(K40_TX + 0x100) & 15) || (*cell(K40_TX + 0x104) & 3) != 1)) unsafe_dec = true;
 	if (write_count < CELLS) {
 		writes[write_count++] = address;
 	}
@@ -195,6 +200,10 @@ static void stop_probe(void) { stopping = true; }
 
 /* ---- the audio DSP: answers as a scenario tells it to, and what it was asked -------------------------- */
 
+static hakios_apr_events_t test_handler;
+static unsigned memory_got, memory_put, fed_calls;
+static bool zero_reply(uint8_t, uint16_t, uint32_t, uint32_t, const uint32_t *, uint32_t, struct hakios_apr_answer *);
+
 enum dsp_answer { DSP_SILENT, DSP_RESULT, DSP_OWN_ANSWER, DSP_ANOTHER_RESULT };
 static struct { bool put; enum dsp_answer how; uint32_t status, word; } dsp_script[16];
 static struct { uint32_t opcode, words[12]; } dsp_heard[16];
@@ -224,6 +233,7 @@ hakios_adsp_apr(uint8_t service __unused, uint16_t port __unused, uint32_t token
 	if (payload != NULL) {
 		memcpy(dsp_heard[n].words, payload, length < sizeof(dsp_heard[n].words) ? length : sizeof(dsp_heard[n].words));
 	}
+	if (synthetic_probe) return zero_reply(service, port, token, opcode, dsp_heard[n].words, length, answer);
 	if (answer == NULL) {
 		/* (a command not waited for, a read: sent, or not when the scenario says the DSP is silent) */
 		return !dsp_script[n].put || dsp_script[n].how != DSP_SILENT;
@@ -247,7 +257,7 @@ hakios_adsp_apr(uint8_t service __unused, uint16_t port __unused, uint32_t token
 	}
 	return false;
 }
-void hakios_adsp_apr_events_second(hakios_apr_events_t handler __unused) { }
+void hakios_adsp_apr_events_second(hakios_apr_events_t handler) { test_handler = handler; }
 
 /* the memory the DSP sees, where a scenario gives it (none otherwise) */
 static uint8_t dsp_memory[MIC_PERIODS * 4096];
@@ -256,6 +266,7 @@ static bool dsp_memory_there;
 bool
 hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *bytes)
 {
+	memory_got++;
 	if (!dsp_memory_there) {
 		return false;
 	}
@@ -264,9 +275,9 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 	*bytes = sizeof(dsp_memory);
 	return true;
 }
-void hakios_audio_dsp_memory_put(void) { }
+void hakios_audio_dsp_memory_put(void) { memory_put++; }
 bool hakios_audio_recording_mic(void) { return false; }
-void hakios_audio_record_fed(const int16_t *frames __unused, uint32_t count __unused) { }
+void hakios_audio_record_fed(const int16_t *frames __unused, uint32_t count __unused) { fed_calls++; }
 void hakios_haptic_pretend(uint32_t peak __unused) { }
 
 static int failures;
@@ -1240,7 +1251,7 @@ enum probe_case {
 };
 
 static void
-run_probe(enum probe_case which)
+setup_probe(void)
 {
 	board = "alioth";
 	boot_args = PROBE_ARGS;
@@ -1256,6 +1267,12 @@ run_probe(enum probe_case which)
 	swr.device_reg[4][0x3402] = 0x5a;
 	swr.device_reg[4][0x3410] = 3;
 	swr.device_reg[4][0x300e] = 7;
+}
+
+static void
+run_probe(enum probe_case which)
+{
+	setup_probe();
 	dsp_will(DSP_OWN_ANSWER, 0, 11);
 	dsp_will(DSP_OWN_ANSWER, 0, 12);
 	switch (which) {
@@ -1312,6 +1329,243 @@ run_probe(enum probe_case which)
 	if (which == FIFO_BUSY) CHECK(!swr.commands, "busy FIFO left alone");
 	if (which == SILENT_CODEC || which == STOPPING) CHECK(!swr.fifo_reads, "no stale read");
 }
+
+/* A synthetic stream never feeds samples to the host. Only the six completion words
+ * cross this interface. Drive the actual registered callback, including on bad replies. */
+enum zero_case {
+	Z_OK, Z_BUSY, Z_ADC, Z_MAP_SHORT, Z_MAP_NULL, Z_ADM_SHORT, Z_OPEN, Z_ENCODE, Z_ROUTE, Z_RUN,
+	Z_SHORT, Z_PARTIAL, Z_TOKEN, Z_PORT, Z_SERVICE, Z_ADDRESS, Z_HANDLE, Z_STATUS, Z_OFFSET,
+	Z_DUPLICATE, Z_TIMEOUT, Z_CLOSE, Z_COPP, Z_STOP, Z_UNMAP,
+};
+static enum zero_case fault;
+static unsigned reads_sent, unmaps_sent;
+static uint32_t zero_ops[48];
+
+static bool
+zero_ready(void)
+{
+	return (*cell(K40_TX + 0x400) & 63) == 0x34 && !(*cell(K40_TX + 0x100) & 15) &&
+	    (*cell(K40_TX + 0x104) & 3) == 1 && !(*cell(K40_TX + 0x404) & 0x86) &&
+	    (*cell(K40_TX + 0x42c) & 63) == 0x0a;
+}
+
+static bool
+zero_reply(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const uint32_t *w,
+    uint32_t length, struct hakios_apr_answer *answer)
+{
+	if (dsp_asked > sizeof(zero_ops) / sizeof(zero_ops[0])) {
+		CHECK(false, "unexpected command loop");
+		return false;
+	}
+	zero_ops[dsp_asked - 1] = opcode;
+	if (!answer) {
+		unsigned p = reads_sent++;
+		CHECK(p < 8 && opcode == ASM_DATA_CMD_READ_V2 && service == APR_SVC_ASM && port == MIC_STREAM_PORT &&
+		    token == (READ_TOKEN | p) && length == 20 && w[0] == 0x9e000000u + 4096 * p && !w[1] &&
+		    w[2] == 0x66 && w[3] == 1920 && w[4] == p, "one read of period %u", p);
+		CHECK(test_handler && zero_ready(), "muted, isolated and listening before each read");
+		if (!test_handler || p >= 8) return false;
+		uint32_t done[6] = { 0, w[0], w[1], w[2], w[3], 0 };
+		uint32_t bytes = sizeof(done);
+		if (p == 7) {
+			switch (fault) {
+			case Z_SHORT: bytes = 20; break;
+			case Z_PARTIAL: done[4] -= 2; break;
+			case Z_TOKEN: token = READ_TOKEN | MIC_PERIODS; break;
+			case Z_PORT: port++; break;
+			case Z_SERVICE: service = APR_SVC_ADM; break;
+			case Z_ADDRESS: done[1] -= 4096; break;
+			case Z_HANDLE: done[3]++; break;
+			case Z_STATUS: done[0] = 1; break;
+			case Z_OFFSET: done[5] = 2; break;
+			case Z_TIMEOUT: return true;
+			default: break;
+			}
+		}
+		bool taken = test_handler(service, port, ASM_DATA_EVENT_READ_DONE_V2, token, done, bytes);
+		CHECK(taken == (service == APR_SVC_ASM), "unrelated services left alone");
+		if (fault == Z_DUPLICATE && p == 7)
+			(void)test_handler(service, port, ASM_DATA_EVENT_READ_DONE_V2, token, done, bytes);
+		return true;
+	}
+	memset(answer, 0, sizeof(*answer));
+	answer->opcode = APR_BASIC_RSP_RESULT;
+	answer->length = 8;
+	answer->words[0] = opcode;
+	switch (opcode) {
+	case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+		answer->opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+		answer->length = 4;
+		answer->words[0] = w[0] + 8;
+		break;
+	case ASM_CMD_SHARED_MEM_MAP_REGIONS:
+		CHECK(memory_taken && !memory_put && service == APR_SVC_ASM, "mapping owned pages");
+		answer->opcode = ASM_CMDRSP_SHARED_MEM_MAP_REGIONS;
+		answer->length = fault == Z_MAP_SHORT ? 0 : 4;
+		answer->words[0] = fault == Z_MAP_NULL ? 0 : 0x66;
+		break;
+	case ADM_CMD_DEVICE_OPEN_V5:
+		answer->opcode = ADM_CMDRSP_DEVICE_OPEN_V5;
+		answer->length = fault == Z_ADM_SHORT ? 4 : 8;
+		answer->words[0] = 0;
+		answer->words[1] = 7;
+		break;
+	case AFE_PORT_CMD_SET_PARAM_V2:
+		CHECK(service == APR_SVC_AFE && length == 44 && (w[0] & 0xffff) == MIC_PORT &&
+		    w[4] == AFE_MODULE_AUDIO_DEV_INTERFACE && w[5] == AFE_PARAM_ID_CODEC_DMA_CONFIG &&
+		    w[6] == 16 && w[7] == 1 && w[8] == 48000 && w[9] == 16 && w[10] == 0x10001,
+		    "port configuration, mono DEC0 only");
+		break;
+	case ASM_SESSION_CMD_RUN_V2:
+		CHECK(service == APR_SVC_ASM && port == MIC_STREAM_PORT && test_handler && zero_ready(),
+		    "muted, isolated and listening before RUN");
+		answer->words[1] = fault == Z_RUN;
+		break;
+	case ASM_STREAM_CMD_CLOSE:
+		CHECK(service == APR_SVC_ASM && port == MIC_STREAM_PORT && !memory_put, "stream close");
+		answer->words[1] = fault == Z_CLOSE;
+		break;
+	case ADM_CMD_DEVICE_CLOSE_V5:
+		CHECK(service == APR_SVC_ADM && port == 7 && !memory_put, "close the COPP returned by ADM");
+		answer->words[1] = fault == Z_COPP;
+		break;
+	case AFE_PORT_CMD_DEVICE_STOP:
+		CHECK(service == APR_SVC_AFE && w[0] == MIC_PORT && !memory_put, "stop TX port");
+		answer->words[1] = fault == Z_STOP;
+		break;
+	case ASM_CMD_SHARED_MEM_UNMAP_REGIONS:
+		unmaps_sent++;
+		CHECK(service == APR_SVC_ASM && w[0] == 0x66 && !memory_put && !mic_stream_open,
+		    "unmap only after stream close, before returning pages");
+		answer->words[1] = fault == Z_UNMAP;
+		break;
+	default:
+		if ((fault == Z_OPEN && opcode == ASM_STREAM_CMD_OPEN_READ_V3) ||
+		    (fault == Z_ENCODE && opcode == ASM_STREAM_CMD_SET_ENCDEC_PARAM) ||
+		    (fault == Z_ROUTE && opcode == ADM_CMD_MATRIX_MAP_ROUTINGS_V5)) answer->words[0]++;
+		break;
+	}
+	return true;
+}
+
+#define ZERO_ARGS PROBE_ARGS " mic_zero=1"
+
+static void
+run_zero(enum zero_case which)
+{
+	static const uint16_t offsets[] = { 0x100, 0x104, 0x400, 0x404, 0x42c };
+	uint32_t saved[] = { 0xa3, 0x52, 0xc1, 0x87, 0xc5 };
+	bool precheck = which == Z_BUSY || which == Z_ADC;
+	bool held_pages = which == Z_MAP_SHORT || which == Z_MAP_NULL || which == Z_ADM_SHORT || which >= Z_CLOSE;
+
+	setup_probe();
+	boot_args = ZERO_ARGS;
+	fault = which;
+	synthetic_probe = dsp_memory_there = true;
+	if (which == Z_BUSY) saved[2] |= 0x20;
+	if (which == Z_ADC) swr.device_reg[4][0x3457] = 2;
+	for (unsigned i = 0; i < 5; i++) *cell(K40_TX + offsets[i]) = saved[i];
+	hakios_mic_dsp_up();
+	EVENTUALLY(logged("mic: done"), 4000, "zero test finished");
+	hakios_mic_dsp_down();
+	CHECK(!!logged("probe=OK") == (which == Z_OK) && !!logged("probe=FAILED") == (which != Z_OK),
+	    "zero outcome %d: %s", which, log_text);
+	CHECK(!unsafe_dec && !tx_hctl.base && !written(K40_SWR + 0x300) && !written(K40_TX + 0xd0) &&
+	    !written(K40_TX + 0xd4), "no live source, HCTL, codec writes or divider changes");
+	for (unsigned i = 0; i < write_count; i++) {
+		uint64_t a = writes[i];
+		CHECK(a < K40_SWR + 0x1100 || a >= K40_SWR + 0x2000, "no SoundWire data port");
+		if (a < K40_TX + 0x100 || a >= K40_TX + 0x1000) continue;
+		bool allowed = false;
+		for (unsigned j = 0; j < 5; j++) allowed |= a == K40_TX + offsets[j];
+		CHECK(!precheck && allowed, "only the five DEC0 fields after prechecks");
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		CHECK(*cell(K40_TX + offsets[i]) == saved[i], "restore full DEC0 register %#x", offsets[i]);
+		if (which == Z_OK) CHECK(written(K40_TX + offsets[i]) >= 2, "setup and restore %#x", offsets[i]);
+	}
+	CHECK(alioth_idle() && !swr.linked && !core_clock && !npl_clock && !voted[3] && !voted[4],
+	    "pins, link, clocks and votes released");
+	CHECK(!ring && !ring_written && !fed_calls && !test_handler, "no export or lingering callback");
+	CHECK(memory_got == !precheck && memory_put == (!precheck && !held_pages) && memory_taken == held_pages &&
+	    dsp_held == held_pages && restore_failed == held_pages && !!logged("release=unconfirmed") == held_pages,
+	    "pages retained only when ownership uncertain: %s", log_text);
+	if (precheck) CHECK(dsp_asked == 8, "only clocks and votes");
+	if (which == Z_CLOSE) CHECK(!unmaps_sent && mic_stream_open && mic_mapped, "no unmap after failed close");
+	if (which == Z_UNMAP) CHECK(unmaps_sent == 1 && mic_mapped, "failed unmap retained");
+	if (!held_pages) CHECK(!mic_mapped && !mic_stream_open && !mic_copp_open && !mic_port_on, "no DSP resources left");
+	CHECK(reads_sent == (which == Z_OK || which > Z_RUN ? 8u : 0u), "reads sent: %u", reads_sent);
+	if (which >= Z_SHORT && which <= Z_TIMEOUT && which != Z_DUPLICATE)
+		CHECK(logged("zero DMA frames=6720 periods=7"), "only complete periods counted");
+	if (which != Z_OK) return;
+	static const uint32_t expected[] = {
+		AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST, AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST,
+		AFE_SVC_CMD_SET_PARAM, AFE_SVC_CMD_SET_PARAM, ASM_CMD_SHARED_MEM_MAP_REGIONS,
+		ASM_STREAM_CMD_OPEN_READ_V3, ASM_STREAM_CMD_SET_ENCDEC_PARAM, ADM_CMD_DEVICE_OPEN_V5,
+		ADM_CMD_MATRIX_MAP_ROUTINGS_V5, AFE_PORT_CMD_SET_PARAM_V2, AFE_PORT_CMD_DEVICE_START, ASM_SESSION_CMD_RUN_V2,
+		ASM_DATA_CMD_READ_V2, ASM_DATA_CMD_READ_V2, ASM_DATA_CMD_READ_V2, ASM_DATA_CMD_READ_V2,
+		ASM_DATA_CMD_READ_V2, ASM_DATA_CMD_READ_V2, ASM_DATA_CMD_READ_V2, ASM_DATA_CMD_READ_V2,
+		ASM_STREAM_CMD_CLOSE, ADM_CMD_DEVICE_CLOSE_V5, AFE_PORT_CMD_DEVICE_STOP, ASM_CMD_SHARED_MEM_UNMAP_REGIONS,
+		AFE_SVC_CMD_SET_PARAM, AFE_SVC_CMD_SET_PARAM, AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST,
+		AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST,
+	};
+	CHECK(dsp_asked == sizeof(expected) / sizeof(expected[0]) && !memcmp(zero_ops, expected, sizeof(expected)),
+	    "one session, eight requests, acknowledged teardown in order");
+	CHECK(logged("zero DMA frames=7680 periods=8") &&
+	    logged("probe=OK stage=zero complete release=acknowledged no capture"), "zero stream complete");
+}
+
+static void
+zero_disabled(void)
+{
+	static const char *args[] = {
+		"adsp=1 battmgr=0 sound=0 mic=2 mic_zero=1",
+		"adsp=1 battmgr=0 sound=0 mic=2 mic_alioth_probe=2 mic_zero=1",
+		"adsp=1 battmgr=0 sound=0 mic=1 mic_alioth_probe=1 mic_zero=1",
+		"adsp=1 battmgr=0 sound=0 mic=3 mic_alioth_probe=1 mic_zero=1",
+		"adsp=1 sound=0 mic=2 mic_alioth_probe=1 mic_zero=1",
+		"adsp=1 battmgr=1 sound=0 mic=2 mic_alioth_probe=1 mic_zero=1",
+		"adsp=1 battmgr=0 sound=1 mic=2 mic_alioth_probe=1 mic_zero=1",
+		"adsp=0 battmgr=0 sound=0 mic=2 mic_alioth_probe=1 mic_zero=1",
+		PROBE_ARGS " mic_zero=2", ZERO_ARGS " mic_input=0", ZERO_ARGS " mic_adc=1", ZERO_ARGS " mic_main=1",
+		ZERO_ARGS " mic_test=1", ZERO_ARGS " mic_tap=1", ZERO_ARGS " rec_sound=1",
+	};
+	board = "alioth";
+	for (unsigned i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+		boot_args = args[i];
+		hakios_mic_dsp_up();
+		CHECK(!level && !fake_threads_started && !maps && !dsp_asked && !cell_count && !memory_got &&
+		    !test_handler, "no activity for %s", args[i]);
+		if (fake_threads_started) return;
+	}
+}
+
+#define ZERO_CASE(name, which) static void name(void) { run_zero(which); }
+ZERO_CASE(zero_ok, Z_OK)
+ZERO_CASE(zero_busy, Z_BUSY)
+ZERO_CASE(zero_adc, Z_ADC)
+ZERO_CASE(zero_map_short, Z_MAP_SHORT)
+ZERO_CASE(zero_map_null, Z_MAP_NULL)
+ZERO_CASE(zero_adm_short, Z_ADM_SHORT)
+ZERO_CASE(zero_open, Z_OPEN)
+ZERO_CASE(zero_encode, Z_ENCODE)
+ZERO_CASE(zero_route, Z_ROUTE)
+ZERO_CASE(zero_run_refused, Z_RUN)
+ZERO_CASE(zero_short, Z_SHORT)
+ZERO_CASE(zero_partial, Z_PARTIAL)
+ZERO_CASE(zero_token, Z_TOKEN)
+ZERO_CASE(zero_port, Z_PORT)
+ZERO_CASE(zero_service, Z_SERVICE)
+ZERO_CASE(zero_address, Z_ADDRESS)
+ZERO_CASE(zero_handle, Z_HANDLE)
+ZERO_CASE(zero_status, Z_STATUS)
+ZERO_CASE(zero_offset, Z_OFFSET)
+ZERO_CASE(zero_duplicate, Z_DUPLICATE)
+ZERO_CASE(zero_timeout, Z_TIMEOUT)
+ZERO_CASE(zero_close_refused, Z_CLOSE)
+ZERO_CASE(zero_copp, Z_COPP)
+ZERO_CASE(zero_stop, Z_STOP)
+ZERO_CASE(zero_unmap, Z_UNMAP)
 
 #define PROBE_CASE(name, which) static void name(void) { run_probe(which); }
 PROBE_CASE(probe_ok, PROBE_OK)
@@ -1476,6 +1730,32 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "nothing_after_the_run_ends", nothing_after_the_run_ends },
 		{ "alioth_route", alioth_route_test },
+		{ "zero_disabled", zero_disabled },
+		{ "zero_ok", zero_ok },
+		{ "zero_busy", zero_busy },
+		{ "zero_adc", zero_adc },
+		{ "zero_map_short", zero_map_short },
+		{ "zero_map_null", zero_map_null },
+		{ "zero_adm_short", zero_adm_short },
+		{ "zero_open", zero_open },
+		{ "zero_encode", zero_encode },
+		{ "zero_route", zero_route },
+		{ "zero_run_refused", zero_run_refused },
+		{ "zero_short", zero_short },
+		{ "zero_partial", zero_partial },
+		{ "zero_token", zero_token },
+		{ "zero_port", zero_port },
+		{ "zero_service", zero_service },
+		{ "zero_address", zero_address },
+		{ "zero_handle", zero_handle },
+		{ "zero_status", zero_status },
+		{ "zero_offset", zero_offset },
+		{ "zero_duplicate", zero_duplicate },
+		{ "zero_timeout", zero_timeout },
+		{ "zero_close_refused", zero_close_refused },
+		{ "zero_copp", zero_copp },
+		{ "zero_stop", zero_stop },
+		{ "zero_unmap", zero_unmap },
 		{ "probe_ok", probe_ok },
 		{ "probe_bias", probe_bias },
 		{ "probe_pending", probe_pending },

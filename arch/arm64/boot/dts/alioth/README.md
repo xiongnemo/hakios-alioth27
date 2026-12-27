@@ -28,7 +28,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Found, set up and its waveforms loaded (`haptic=3`, 2026-12-27); nothing played yet. The 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
 | Sensors (light, accelerometer, gyroscope) | `slpi` / `slpi=1 sensors=1 slpi_step=N` | The accelerometer and the gyroscope work (2026-12-27): the sensor DSP starts in 100 ms, is served its files, samples both (gravity 9.78 m/s2 at rest) and stops when asked; step 8 gives iOS what it asks for, the accelerometer for the whole of a run. The light sensor is found and gives iOS its reading (0 lux in the dark; not checked in the light). Off unless asked for. Needs the phone's own `slpi.mdt`, its parts and `slpi.registry` in the small image's `fw/` (never published) |
 | Audio DSP | `adsp` / `adsp=1` | Works (2026-12-27): TrustZone takes its image, it starts, GLINK and QRTR come up and its audio services answer; it stops when asked. `glink-queue` in `adsp { }` is what it had waited for. Run with `battmgr=0 mic=0` |
-| Microphone (WCD938x) | `mic-wcd938x` / `adsp=1 battmgr=0 sound=0 mic=1` | Disabled by default. Observation on hardware, optional link probe in host tests only. Capture stays disabled. |
+| Microphone (WCD938x) | `mic-wcd938x` / `adsp=1 battmgr=0 sound=0 mic=1` | Disabled by default. Observation and link probe verified. Muted digital DMA test optional. Capture stays disabled. |
 | Speakers (two CS35L41) | `speaker-cs35l41` / `sound=4` with `adsp=1 battmgr=0 mic=0` | Works (2026-12-27): iOS's own sounds come out of both, the amplifiers' protection running, 40 dB under full scale so far (`sound_below=320`); louder is not tried. The 16.5 port's driver for these amplifiers and its MI2S port. Off unless asked for. Needs the phone's own files in the small image's `fw/cs35l41/` (below) |
 | Wi-Fi (QCA6390) | `wifi-qca6390` / `wifi_step=N`, `wifi=1` | Step 1, which only reads, passes on the phone (2026-12-27); the rest is written and not yet run there: the 16.5 port's way to this radio (its PCIe port, MHI, the firmware started again after its calibration) under this tree's ath11k. Off unless asked for. Needs the phone's own files in the small image's `fw/qca6390/` (below) |
 | Bluetooth (QCA6390) | `bluetooth-qca6390` / `bt_step=1` | Step 5 loads the private firmware in RAM and powers down. H4BC handoff is experimental and off by default. See [Bluetooth](../../../../../Documentation/bluetooth.md). |
@@ -134,7 +134,7 @@ retained log may repeat these lines.
 
 ### Optional TX SoundWire probe
 
-Use `adsp=1 battmgr=0 sound=0 mic=2 mic_alioth_probe=1` on alioth for a single host-tested probe.
+Use `adsp=1 battmgr=0 sound=0 mic=2 mic_alioth_probe=1` on alioth for a single link probe.
 The explicit `sound=0` and `adsp=1` arguments are required. Remove the probe argument and return to `mic=1`
 for observation, or omit both microphone arguments to leave the microphone off. Capture modes 3 and 4
 remain blocked on this board.
@@ -160,6 +160,18 @@ FREQ_MCLK reads zero regardless of writes, so its reset write cannot be verified
 `probe=FAILED`, `release=unconfirmed`, refusal, missing result or stop is inconclusive for the link test.
 Keep playback off and investigate the reported stage before any further probe. No microphone samples
 are taken and this test cannot verify the analog path.
+
+### Optional muted DMA check
+
+The link probe above passed on hardware. To test the path from the digital zero source to DSP memory,
+add `mic_zero=1` to that exact line. Do not provide input, ADC, tap or recording options. This separate
+experiment is off by default. It keeps the ADC, bias and SoundWire data ports off, selects ZERO on MUX0,
+keeps DEC0 muted and selects channel mask 1 on port 0xb037. The DSP receives eight requests for 20 ms each.
+Only validated completion metadata is counted. No data is sent to the audio service, loader or log.
+
+Require `zero DMA frames=7680 periods=8` and `probe=OK stage=zero complete release=acknowledged no capture`.
+These show digital transfer completion and cleanup only. They establish neither analog input nor audio quality.
+If closure is uncertain the memory stays reserved until reset. Stop and investigate any failure.
 
 ## The speakers' files and levels
 

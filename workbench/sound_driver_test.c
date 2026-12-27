@@ -359,6 +359,24 @@ memory(uintptr_t *at, uint64_t *dsp, uint32_t *bytes)
 	return hakios_audio_dsp_memory(at, dsp, bytes);
 }
 
+static void
+smmu_input_only(void)
+{
+	uintptr_t at;
+	uint64_t dsp;
+	uint32_t bytes;
+
+	an_smmu();
+	apps_smmu.phys = 0;
+	boot_args = "sound=0";
+	hakios_sound_dsp_up();
+	CHECK(!apps_smmu.phys && !space_users, "no playback setup");
+	CHECK(memory(&at, &dsp, &bytes) && apps_smmu.phys == SMMU_AT && space_users == 2,
+	    "first and only client obtains the audio mapping");
+	hakios_audio_dsp_memory_put();
+	CHECK(!space_users && !space.on && *smmu(SMMU_AT + SMMU_SMR(2)) == 0x0333, "mapping returned");
+}
+
 /* nothing set up for the stream: the first free match register and the first unused context are ours, with
  * page tables that put our buffers at the DSP's addresses; given back, all is as it was */
 static void
@@ -1107,7 +1125,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); unsigned cases; } scenarios[] = {
 		{ "the_boards_pins", the_boards_pins, 1 }, { "the_clock_watched_at_the_boards_pins", the_clock_watched_at_the_boards_pins, 1 },
 		{ "not_at_the_first_phones", not_at_the_first_phones, 1 }, { "no_frames", no_frames, 1 },
-		{ "smmu_set_up", smmu_set_up, 1 }, { "smmu_let_through", smmu_let_through, 1 },
+		{ "smmu_input_only", smmu_input_only, 1 }, { "smmu_set_up", smmu_set_up, 1 }, { "smmu_let_through", smmu_let_through, 1 },
 		{ "smmu_left_alone", smmu_left_alone, 8 }, { "smmu_faults_said", smmu_faults_said, 1 },
 		{ "the_streams_events", the_streams_events, 1 }, { "the_dsps_answers", the_dsps_answers, 1 },
 		{ "darwins_frames_through_the_ring", darwins_frames_through_the_ring, 1 }, { "said_off", said_off, 2 },
