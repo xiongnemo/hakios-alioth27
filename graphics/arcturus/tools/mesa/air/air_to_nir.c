@@ -365,8 +365,8 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
     * is here so that a cyclic or malformed type cannot spin.
     */
    for (unsigned depth = 0; depth < 32; depth++) {
-      if (t && slot_type_same(t, want) && off == 0)
-         return cell;
+      if (t && off == 0 && (want ? slot_type_same(t, want) : t->kind == AIR_TYPE_POINTER))
+         return cell;      /* (want NULL: whatever pointer is there) */
       if (!t)
          return NULL;
 
@@ -411,6 +411,102 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
    return NULL;
 }
 
+/* The bytes [lo, hi) of a slot copied (llvm.memcpy) or cleared (llvm.memset):
+ * done member by member, because a slot has members and no bytes. SceneKit's
+ * and VFX's light contribution is such a local: a pointer to the surface, and
+ * beside it sixteen bytes of parameters copied in from a constant buffer (110
+ * of iOS 27.2's AvatarKit shaders). `other` is the pointer at the far end, in
+ * step with lo; `into` says which way. A range that ends inside a member, and
+ * a pointer that would have to come out of or go into memory, are refused.
+ */
+static bool
+slot_range(struct air_ctx *c, unsigned s, const struct air_type *t, uint64_t base,
+           uint64_t lo, uint64_t hi, const struct air_val *other, bool into)
+{
+   uint64_t size = t ? air_type_alloc_size(c->m, t) : 0;
+   if (!size)
+      return air_error(c, "instruction: a copy of a member of no size");
+   if (base >= hi || base + size <= lo)
+      return true;
+   if (t->kind == AIR_TYPE_STRUCT) {
+      for (unsigned i = 0; i < t->num_members; i++)
+         if (!slot_range(c, s, t->members[i], base + air_struct_member_offset(c->m, t, i),
+                         lo, hi, other, into))
+            return false;
+      return true;
+   }
+   if (t->kind == AIR_TYPE_ARRAY) {
+      uint64_t es = air_type_alloc_size(c->m, t->elem);
+      if (!es)
+         return air_error(c, "instruction: a copy of an array of nothing");
+      uint64_t i = base < lo ? (lo - base) / es : 0;
+      for (; i < t->count && base + i * es < hi; i++)
+         if (!slot_range(c, s, t->elem, base + i * es, lo, hi, other, into))
+            return false;
+      return true;
+   }
+
+   uint64_t bytes = t->kind == AIR_TYPE_POINTER ? size :
+                    (uint64_t)air_nir_components(t) * MAX2(air_nir_bit_size(c, t), 8) / 8;
+   if (base < lo || base + bytes > hi)
+      return air_error(c, "instruction: a copy that ends inside a member of a local that holds a pointer");
+   struct air_val **cell = slot_cell(c, s, base, t);
+   if (!cell)
+      return air_error(c, "instruction: a copy of a member no cell stands for");
+
+   if (!other) {
+      *cell = t->kind == AIR_TYPE_POINTER ?
+              air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_NONE }) :
+              air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t), air_nir_bit_size(c, t)));
+      return true;
+   }
+   unsigned os;
+   uint64_t ooff;
+   if (slot_at_const(c, other, &os, &ooff)) {
+      struct air_val **far = slot_cell(c, os, ooff + base - lo, t);
+      if (!far)
+         return air_error(c, "instruction: a copy between two locals whose members do not agree");
+      *(into ? cell : far) = *(into ? far : cell);
+      return true;
+   }
+   if (t->kind == AIR_TYPE_POINTER)
+      return air_error(c, "instruction: a copy of a pointer between a local and memory");
+   struct air_ptr p = air_ptr_add(c, other->ptr, nir_imm_int(&c->b, (int)(base - lo)));
+   unsigned align = MAX2(air_nir_bit_size(c, t), 8) / 8;
+   if (into) {
+      nir_def *v = air_load_ptr(c, p, t, align);
+      if (!v)
+         return false;
+      *cell = air_val_ssa(c, v);
+      return true;
+   }
+   /* (a member nothing has written is undef, and so are its bytes) */
+   if (!*cell || (*cell)->kind == AIR_VAL_NONE)
+      return true;
+   if ((*cell)->kind != AIR_VAL_SSA)
+      return air_error(c, "instruction: a copy out of a member that is not a number");
+   return air_store_ptr(c, p, (*cell)->def, align);
+}
+
+bool
+air_is_slot(const struct air_val *v)
+{
+   return v && v->kind == AIR_VAL_PTR && v->ptr.class == AIR_PTR_SLOT;
+}
+
+/* llvm.memcpy with a slot at either end, and with src NULL llvm.memset to zero. */
+bool
+air_slot_copy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes)
+{
+   bool into = air_is_slot(dst);
+   unsigned s;
+   uint64_t off;
+   if (!slot_at_const(c, into ? dst : src, &s, &off))
+      return air_error(c, "instruction: a copy at an offset computed at run time in a local that holds a pointer");
+   if (into && c->slots[s].init)
+      return air_error(c, "instruction: a copy into a read-only global");
+   return slot_range(c, s, c->slots[s].type, 0, off, off + bytes, into ? src : dst, into);
+}
 
 /* -- values ------------------------------------------------------------- */
 
@@ -1868,7 +1964,8 @@ enum air_sysval {
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
-   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
+   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_QUAD_INDEX, AIR_SV_QUADS_PER_TG,
+   AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1889,6 +1986,8 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.threads_per_grid", AIR_SV_THREADS_PER_GRID },
    { "air.thread_index_in_simdgroup", AIR_SV_SIMD_LANE },
    { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
+   { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
+   { "air.quadgroups_per_threadgroup", AIR_SV_QUADS_PER_TG },
    { "air.simdgroup_index_in_threadgroup", AIR_SV_SIMD_INDEX },
    { "air.threads_per_simdgroup", AIR_SV_SIMD_WIDTH },
    /* [[thread_execution_width]]: Metal's older name for the same number, the
@@ -1967,6 +2066,22 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
       if (c->nir->info.stage != MESA_SHADER_COMPUTE)
          return NULL;
       return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+   /* A quadgroup is four threads that follow one another in a SIMD-group, as
+    * AIR_SV_QUAD_LANE has it, so its number counts the quads of the SIMD-groups
+    * before this thread's as well. */
+   case AIR_SV_QUAD_INDEX: {
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+         return NULL;
+      nir_def *simd = load_sysval(c, AIR_SV_SIMD_INDEX), *width = load_sysval(c, AIR_SV_SIMD_WIDTH);
+      nir_def *lane = load_sysval(c, AIR_SV_SIMD_LANE);
+      return nir_iadd(&c->b, nir_imul(&c->b, simd, nir_ushr_imm(&c->b, width, 2)), nir_ushr_imm(&c->b, lane, 2));
+   }
+   case AIR_SV_QUADS_PER_TG: {
+      nir_def *size = nir_load_workgroup_size(&c->b);
+      nir_def *count = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, size, 0), nir_channel(&c->b, size, 1)),
+                                nir_channel(&c->b, size, 2));
+      return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, count, 3), 2);
+   }
    case AIR_SV_SIMD_INDEX:
       if (c->info->matrix32)
          return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 5);
@@ -3272,6 +3387,45 @@ translate_kernel_stage_in(struct air_ctx *c, const struct air_md *node, unsigned
    return true;
 }
 
+/* The resources a module names outside its functions: !air.global_bindings, each
+ * the global and a descriptor of the form an argument's has. Metal binds them at
+ * their index as it binds an argument there. iOS 27's Mercury wallpapers read
+ * their colour ramps so. */
+static void
+translate_global_bindings(struct air_ctx *c)
+{
+   const struct air_named_md *n = named_md(c->m, "air.global_bindings");
+   for (unsigned i = 0; i < (n ? n->num_ops : 0) && !c->error[0]; i++) {
+      const struct air_md *node = n->ops[i], *desc = node && node->num_ops > 2 ? node->ops[2] : NULL;
+      const struct air_md *gm = node && node->num_ops > 1 ? node->ops[1] : NULL;
+      if (!desc || desc->kind != AIR_MD_NODE || !gm || gm->kind != AIR_MD_VALUE || !gm->value ||
+          gm->value->kind != AIR_VALUE_GLOBAL) {
+         air_error(c, "interface: a global binding this translator cannot read");
+         return;
+      }
+      if (md_key(desc, "air.arg_unused") >= 0)
+         continue;
+      const char *what = md_key_str(desc, "air.arg_type_name");
+      uint64_t index = 0;
+      bool texture = md_key(desc, "air.texture") >= 0, sampler = md_key(desc, "air.sampler") >= 0;
+      if ((!texture && !sampler) || !md_key_int(desc, "air.location_index", &index)) {
+         air_error(c, "interface: a global binding of type %s", what ? what : "unknown");
+         return;
+      }
+      bool sample = md_key(desc, "air.sample") >= 0, read = md_key(desc, "air.read") >= 0;
+      bool write = md_key(desc, "air.write") >= 0 || md_key(desc, "air.read_write") >= 0;
+      struct air_ptr p = {
+         .class = texture ? AIR_PTR_TEXTURE : AIR_PTR_SAMPLER, .binding = (unsigned)index, .is_image = texture && write,
+      };
+      add_resource(c, sampler ? AIR_RESOURCE_SAMPLER : write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
+                   (unsigned)index, 0, sampler || sample || read, texture && write, ~0u, desc);
+      c->bound_globals = reralloc(c->mem_ctx, c->bound_globals, struct air_bound_global, c->num_bound_globals + 1);
+      c->bound_globals[c->num_bound_globals++] = (struct air_bound_global) {
+         .global = (const struct air_global *)gm->value, .val = air_val_ptr(c, p),
+      };
+   }
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -3811,20 +3965,22 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       return air_error(c, "interface: an output with no key this translator knows");
    }
 
-   /* AIR returns clip distances as a float array even for one plane. NIR's
-    * compact array packs four consecutive scalar distances per output slot.
+   /* AIR returns clip distances as a float array, or, where the shader declares
+    * one plane as `float d [[clip_distance]]`, as that float. NIR's compact
+    * array packs four consecutive scalar distances per output slot.
     * ir3 uses the size in shader_info to set the rasterizer's clip mask. */
    if (location == VARYING_SLOT_CLIP_DIST0) {
       uint64_t count = 0;
       if (c->nir->info.stage != MESA_SHADER_VERTEX || c->nir->info.clip_distance_array_size ||
-          t->kind != AIR_TYPE_ARRAY || !t->elem || t->elem->kind != AIR_TYPE_FLOAT ||
-          t->count < 1 || t->count > 8)
-         return air_error(c, "interface: expected one vertex clip distance array of 1 to 8 floats");
+          (t->kind != AIR_TYPE_FLOAT &&
+           (t->kind != AIR_TYPE_ARRAY || !t->elem || t->elem->kind != AIR_TYPE_FLOAT ||
+            t->count < 1 || t->count > 8)))
+         return air_error(c, "interface: expected one vertex clip distance, a float or an array of 1 to 8");
+      unsigned n = t->kind == AIR_TYPE_FLOAT ? 1 : (unsigned)t->count;
       if (md_key(node, "air.clip_distance_array_size") >= 0 &&
-          (!md_key_int(node, "air.clip_distance_array_size", &count) || count != t->count))
+          (!md_key_int(node, "air.clip_distance_array_size", &count) || count != n))
          return air_error(c, "interface: clip distance metadata disagrees with the result array");
 
-      unsigned n = (unsigned)t->count;
       nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
                                               glsl_array_type(glsl_float_type(), n, 0),
                                               name ? name : "clip_distance");
@@ -4180,6 +4336,25 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    /* an integer that is already a pointer here -- a descriptor loaded out of an
     * argument buffer as an i64 (argbuf_load) -- made a pointer again */
    if (in->sub == AIR_CAST_INTTOPTR && dt->kind == AIR_TYPE_POINTER) {
+      struct air_val *v = air_get(c, in->operands[0]);
+      if (v && val_is_pointerish(v)) {
+         air_set(c, &in->base, retype_choice(c, v, dt->elem));
+         return true;
+      }
+   }
+   /* ... and the other way: a pointer carried as an i64, which is how a struct
+    * around a texture is copied into a local (VFX's light contribution). It
+    * stays the pointer it is; arithmetic on it is refused where it is met. */
+   if (in->sub == AIR_CAST_PTRTOINT && dt->kind == AIR_TYPE_INT && dt->bits == 64) {
+      struct air_val *v = air_get(c, in->operands[0]);
+      if (v && val_is_pointerish(v)) {
+         air_set(c, &in->base, v);
+         return true;
+      }
+   }
+   /* A pointer named in another address space, the generic one (8) of a function
+    * that takes any: the same place. */
+   if (in->sub == AIR_CAST_ADDRSPACECAST && dt->kind == AIR_TYPE_POINTER) {
       struct air_val *v = air_get(c, in->operands[0]);
       if (v && val_is_pointerish(v)) {
          air_set(c, &in->base, retype_choice(c, v, dt->elem));
@@ -5452,6 +5627,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       uint64_t soff;
       if (slot_at_const(c, p, &slot, &soff)) {
          struct air_val **cell = slot_cell(c, slot, soff, in->base.type);
+         if (!cell && in->base.type->kind == AIR_TYPE_INT && in->base.type->bits == 64)
+            cell = slot_cell(c, slot, soff, NULL);
          if (cell && *cell) {
             air_set(c, &in->base, *cell);
             return true;
@@ -5565,7 +5742,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return air_error(c, "instruction: a store into a read-only global, which is "
                                 "where its own initialiser lives");
          struct air_val **cell = slot_cell(c, sslot, soff,
-                                           in->operands[0]->type);
+                                           val_is_pointerish(sv) && in->operands[0]->type->kind == AIR_TYPE_INT ?
+                                           NULL : in->operands[0]->type);
          if (cell) {
             *cell = sv;
             return true;
@@ -5707,15 +5885,26 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
          if (var->data.compact && var->data.location == VARYING_SLOT_CLIP_DIST0) {
             const struct air_val *arr = v->elems[i];
             unsigned n = glsl_get_length(var->type);
-            if (!arr || arr->kind != AIR_VAL_AGG || arr->num_elems != n)
+            bool lone = n == 1 && arr && arr->kind == AIR_VAL_SSA;    /* (declared as a float) */
+            /* A plane the shader leaves undefined on this path -- VFX writes its
+             * portal's only where a function constant says there is one -- cuts
+             * nothing: any positive distance is inside it. */
+            bool unset = !arr || arr->kind == AIR_VAL_NONE ||
+                         (!lone && arr->kind == AIR_VAL_SSA && arr->def->parent_instr->type == nir_instr_type_undef);
+            if (!lone && !unset && (arr->kind != AIR_VAL_AGG || arr->num_elems != n))
                return air_error(c, "interface: missing clip distance array");
             nir_deref_instr *base = nir_build_deref_var(&c->b, var);
             for (unsigned j = 0; j < n; j++) {
-               const struct air_val *plane = arr->elems[j];
-               if (!plane || plane->kind != AIR_VAL_SSA || plane->def->num_components != 1 ||
-                   plane->def->bit_size != 32 || plane->def->parent_instr->type == nir_instr_type_undef)
-                  return air_error(c, "interface: missing float clip distance %u", j);
-               nir_store_deref(&c->b, nir_build_deref_array_imm(&c->b, base, j), plane->def, 1);
+               const struct air_val *plane = unset ? NULL : lone ? arr : arr->elems[j];
+               nir_def *d;
+               if (!plane || plane->kind == AIR_VAL_NONE ||
+                   (plane->kind == AIR_VAL_SSA && plane->def->parent_instr->type == nir_instr_type_undef))
+                  d = nir_imm_float(&c->b, 1.0f);
+               else if (plane->kind == AIR_VAL_SSA && plane->def->num_components == 1 && plane->def->bit_size == 32)
+                  d = plane->def;
+               else
+                  return air_error(c, "interface: clip distance %u is not a float", j);
+               nir_store_deref(&c->b, nir_build_deref_array_imm(&c->b, base, j), d, 1);
             }
             continue;
          }
@@ -8576,7 +8765,27 @@ plan_globals(struct air_ctx *c, const struct air_constant_scope *scope)
          continue;
       }
 
-      if (g->externally_initialized) {
+      const struct air_val *bound = NULL;
+      for (unsigned k = 0; k < c->num_bound_globals; k++)
+         if (c->bound_globals[k].global == g)
+            bound = c->bound_globals[k].val;
+      if (bound) {
+         /* read as any local that holds a pointer is: metal::texture2d is a
+          * struct of one pointer */
+         struct air_val *v = air_val_ptr(c, bound->ptr);
+         unsigned deep = 0;
+         for (const struct air_type *t = g->value_type; t && t->kind == AIR_TYPE_STRUCT && t->num_members == 1 && deep < 8;
+              t = t->members[0])
+            deep++;
+         while (deep--) {
+            struct air_val *outer = air_val_agg(c, 1);
+            outer->elems[0] = v;
+            v = outer;
+         }
+         pl->class = AIR_PTR_SLOT;
+         pl->binding = new_slot(c, g->value_type, NULL);
+         c->slots[pl->binding].val = v;
+      } else if (g->externally_initialized) {
          int idx = function_constant_index(c, g);
          if (idx < 0) {
             air_error(c, "interface: an externally initialized variable that is not a "
@@ -9237,6 +9446,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    const struct air_md *in_node = (!wrap && entry->num_ops > 2) ? entry->ops[2] : NULL;
    for (unsigned i = 0; i < (in_node ? in_node->num_ops : 0) && !c.error[0]; i++)
       translate_input(&c, in_node->ops[i], &next_in_varying);
+   if (!c.error[0])
+      translate_global_bindings(&c);
 
    /* Now that every direct argument's Metal index is known, the members of the
     * argument buffers can be given bindings that cannot collide with them --

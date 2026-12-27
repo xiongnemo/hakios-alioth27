@@ -283,6 +283,15 @@ struct air_ctx {
     */
    int null_texture_index;
 
+   /* The program-scope resources of the entry point's module, `constant
+    * texture2d<half> lut [[texture(9)]];` outside any function (named by
+    * !air.global_bindings): what each such global stands for. */
+   struct air_bound_global {
+      const struct air_global *global;
+      struct air_val *val;
+   } *bound_globals;
+   unsigned num_bound_globals;
+
    /* what the entry point's parameters are */
    unsigned num_params;
    struct air_val **params;
@@ -388,6 +397,11 @@ int air_null_texture_slot(struct air_ctx *c);
 /* the binding of the sampler air.get_read_sampler() hands a texel read (iOS 26 and later): no sampler of the
  * shader's, and nothing a sample may name */
 #define AIR_READ_SAMPLER_BINDING 0xfffffffeu
+
+/* A local that holds a pointer (AIR_PTR_SLOT): is this one, and a memcpy with
+ * one at either end, member by member (src NULL: cleared). */
+bool air_is_slot(const struct air_val *v);
+bool air_slot_copy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes);
 
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);
