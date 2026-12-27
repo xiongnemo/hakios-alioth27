@@ -73,7 +73,7 @@
 	// (the speakers' audio path, the cameras, Wi-Fi). The GPU's own is in adreno { }.
 	smmu {
 		apps = <0x15000000>;            // apps_smmu (the vendor's apps-smmu@15000000; Linux's iommu@15000000)
-		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,
+		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261" and "speaker-cs35l41": the stream the audio DSP reads our samples on,
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 		wifi-stream = <0x1c00 0x1>;     // for "wifi-wcn6750": the Wi-Fi DSP's (the iommus of qcom,wpss or its
 		                                // remoteproc node)

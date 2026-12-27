@@ -21,6 +21,7 @@ section 时，`tools/boards.py check` 拒绝它；`tools/boards.py status NAME` 
 | `touch-goodix` | `pins { }`；`clocks { }`；`rpmh { }` | `touch { }`：`serial-engine`、`clocks`、`vote-register`、`votes`、`bus-pins`、`interrupt`、`reset`、`io-supply`、`analog-enable`、`vendor-pins`、`coordinates` | `touchscreen=1` |
 | `touch-ft3658u` | `pins { }`；`clocks { }`；`rpmh { }` | `touch { }`：`serial-engine`、`clocks`、`vote-register`、`votes`、`bus-pins`、`interrupt`、`reset`、`io-supply`、`analog-supply` | `touchscreen=1` |
 | `speaker-aw88261` | `pins { }`；`clocks { }`；`rpmh { }`；`smmu { }`：`audio-stream` | `speaker { }`：`sda`、`scl`、`addresses`、`interrupts`、`sound-pins`、`sound-function` | `speaker_probe=N` 只观察；`sound=N` 配合 `adsp=1` |
+| `speaker-cs35l41` | `pins { }`；`smmu { }`：`audio-stream` | `speaker { }`：`sda`、`scl`、`addresses`、`interrupts`、`sound-pins`、`sound-function`、`mi2s`、`mi2s-line`、`reset` | `speaker_probe=N` 只观察；`sound=N` 配合 `adsp=1` |
 | `haptic-aw86927` | `pins { }` | `haptic { }`：`sda`、`scl`、`reset`、`interrupt`、`f0-calibration` | `haptic=N` |
 | `haptic-aw8697` | `pins { }` | `haptic { }`：`sda`、`scl`、`reset`、`interrupt`、`f0-calibration` | `haptic=N` |
 | `torch-pm8350c` | `spmi { }`：`channels` | `torch { }`：`flash`、`alarm` | `torch=1` 只观察；`torch=3` 是给 Darwin 用的手电筒 |

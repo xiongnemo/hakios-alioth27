@@ -37,6 +37,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `battery-fg-gen4` | `spmi { }` | `fuel-gauge { }`: `charge`, `info`, `charger`, `usb` | `battery=1` |
 | `slpi` | `rpmh { }`; `ipc { }` | `slpi { }`: `firmware`, `memory`, `memory-size` | `slpi=1 sensors=1 slpi_step=1 surveys the sensor DSP` |
 | `haptic-aw8697` | `pins { }` | `haptic { }`: `sda`, `scl`, `reset`, `interrupt`, `f0-calibration` | `haptic=N` |
+| `speaker-cs35l41` | `pins { }`; `smmu { }`: `audio-stream` | `speaker { }`: `sda`, `scl`, `addresses`, `interrupts`, `sound-pins`, `sound-function`, `mi2s`, `mi2s-line`, `reset` | `speaker_probe=N looks; sound=N with adsp=1` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

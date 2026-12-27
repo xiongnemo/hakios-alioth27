@@ -2,13 +2,14 @@
 
 // A test phone whose touch controller is on I2C: a FocalTech chip of the FT5x06 family on two of the SoC's pins,
 // its two supplies RPMh's, on a made-up chip (soc.dtsi beside this file). For the test of that driver
-// (workbench/touch_ft5x06_test.c), and its motor's chip an AW8697 (haptic_driver_test.c); phone-keys has the same part wired otherwise, and no driver listed for it.
+// (workbench/touch_ft5x06_test.c), its motor's chip an AW8697 (haptic_driver_test.c) and its amplifiers two CS35L41 on an MI2S interface
+// (speaker_cs35l41_test.c, sound_driver_test.c); phone-keys has the same touch controller wired otherwise, and no driver listed for it.
 / {
 	name = "phone-i2c";
 	description = "Test phone, its touch controller on I2C";
 	soc = "soc-i2c";
 
-	features = "touch-ft5x06", "haptic-aw8697";
+	features = "touch-ft5x06", "haptic-aw8697", "speaker-cs35l41";
 
 	backlight {
 		type = "soft";
@@ -34,5 +35,18 @@
 		reset = <72>;
 		interrupt = <73>;
 		f0-calibration = <0x0a>;
+	};
+
+	speaker {
+		sda = <80>;
+		scl = <81>;
+		addresses = <0x42 0x43>;
+		interrupts = <82 83>;
+		reset = <84>;
+		sound-pins = <90 91 92>;
+		sound-function = <2>;
+		data-function = <5>;
+		mi2s = <3>;                     // the quaternary: port 0x1006, bit clock 0x106
+		mi2s-line = <0>;
 	};
 };

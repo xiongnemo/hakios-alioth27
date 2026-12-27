@@ -50,6 +50,8 @@ enum {
 	HAKIOS_HAS_TOUCH_GOODIX    = 1u << 5,   /* Goodix GT9916 or FocalTech FT3680 on SPI, wired as touch { } says (board/goodix.c) */
 	HAKIOS_HAS_TOUCH_FT3658U   = 1u << 6,   /* FocalTech FT3658U on SPI, wired as touch { } says (board/fts.c) */
 	HAKIOS_HAS_SPEAKER_AW88261 = 1u << 7,   /* two Awinic AW88261 amplifiers on I2C (board/speaker.c, board/sound.c) */
+	HAKIOS_HAS_SPEAKER_CS35L41 = 1u << 26,  /* ... or two Cirrus CS35L41 there instead, on an MI2S interface: the same speaker { }, the
+	                                         * same drivers (and board/speaker_cs35l41.h); a board lists one of the two */
 	HAKIOS_HAS_HAPTIC_AW86927  = 1u << 8,   /* an Awinic AW86927 vibration motor driver (board/haptic.c) */
 	HAKIOS_HAS_HAPTIC_AW8697   = 1u << 25,  /* ... or an AW8697 there instead: the same haptic { }, the same driver; a board
 	                                         * lists one of the two */
@@ -344,7 +346,12 @@ struct hakios_board {
 		uint8_t interrupt[2];           /* each one's interrupt pin (only looked at) */
 		uint8_t sound_pin[4];           /* the sound's own pins: bit clock, frame sync, data in, data out */
 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
+		uint8_t data_function;          /* ... data out's, where it is another than the clocks'; 0: the same */
 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */
+		/* two CS35L41 (feature "speaker-cs35l41"): on an MI2S interface, with no pin for data in (sound_pin[2] is not one) */
+		uint8_t mi2s;                   /* which of the audio DSP's MI2S interfaces: 0 the primary ... 3 the quaternary */
+		uint8_t mi2s_line;              /* which of that interface's data lines the sound goes out on: 0 SD0 ... 3 SD3 */
+		uint8_t reset;                  /* the reset the two share, low: both are held in it */
 	} speaker;
 
 	/*

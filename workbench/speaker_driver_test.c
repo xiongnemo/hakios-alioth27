@@ -93,6 +93,9 @@ amplifier_written(uint8_t index, uint8_t value)
 	amplifier_on[which] += reg == 0x04 && (index & 1) && !(value & 3);
 }
 
+/* (the CS35L41's files: no board here has those amplifiers -- speaker_cs35l41_test.c) */
+const uint8_t *hakios_image_file(const char *dir __unused, const char *name __unused, uint64_t *size __unused, int *disk __unused) { return NULL; }
+
 void hakios_speaker_init(void);
 void hakios_speaker_quiesce(void);
 

@@ -1,10 +1,10 @@
 /dts-v1/;
 
-// A made-up chip for the test of a touch controller on I2C (workbench/touch_ft5x06_test.c): the SoC's pins and RPMh,
-// at addresses where no real chip has them, and nothing else.
+// A made-up chip for the test of a touch controller on I2C (workbench/touch_ft5x06_test.c): the SoC's pins, RPMh and the
+// SMMU, at addresses where no real chip has them, and nothing else.
 / {
 	name = "soc-i2c";
-	description = "A made-up chip for the tests, with pins and RPMh only";
+	description = "A made-up chip for the tests, with pins, RPMh and an SMMU only";
 
 	pins {
 		tlmm = <0x03400000>;
@@ -15,5 +15,10 @@
 		cmd-db-size = <0x20000>;
 		rsc = <0x1a200000>;
 		tcs-offset = <0xd00>;
+	};
+
+	smmu {
+		apps = <0x16000000>;
+		audio-stream = <0x1902 0x0>;
 	};
 };
