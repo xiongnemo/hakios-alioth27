@@ -820,6 +820,8 @@ void loader_return(void) { returned++; }
 #include "board/board.c"
 #define get wifi_get
 #include "board/wifi.c"
+static struct hakios_lx_irq_stats mock_lx;
+void hakios_lx_irq_snapshot(struct hakios_lx_irq_stats *s) { *s = mock_lx; }
 #undef get
 #undef printf
 
@@ -1138,6 +1140,10 @@ whole_session(void)
 	CHECK(hakios_wifi_option("wifi_lx") == 2 && hakios_wifi_option("wifi_station") == 1 && hakios_wifi_option("wifi_scan") == 0 &&
 	    hakios_wifi_option("wifi_irq") == 0 && hakios_wifi_option("wifi_ba") == 1, "the driver's options");
 	CHECK(link_up() && (radio.config[1] & 4) && driver_stopped == 0 && link_runs, "the radio stays");
+	lck_mtx_lock(&qca_lock);
+	CHECK(qca.mhi.events_taken > qca.mhi.received && !qca_irq.survey,
+	    "command and transfer entries, no reporting by default");
+	lck_mtx_unlock(&qca_lock);
 	CHECK(dma(pool_address, 4096) != NULL && dma(0xa0fff000, 4096) == NULL, "it sees what it is shown and nothing else");
 	refused_dma = 0;
 	hakios_wifi_stop();
@@ -1658,6 +1664,88 @@ mhi_irq_options(void)
 }
 
 static void
+irq_stats(void)
+{
+	struct qca_survey s = { 0 };
+	struct qca_sample next;
+	mhi_for_irq();
+	const char *off[] = { "wifi=1 wifi_irq=1", "wifi=1 wifi_irq_stats=1", "wifi=1 wifi_irq=3 wifi_irq_stats=1",
+	                      "wifi=1 wifi_irq=1 wifi_irq_stats=2" };
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); ++i) {
+		boot_args = off[i];
+		qca_irq_start();
+		CHECK(!qca_irq.survey, "explicit supported modes only");
+	}
+	boot_args = "wifi=1 wifi_irq=1 wifi_irq_stats=1";
+	const struct hakios_board *b = hakios_board();
+	CHECK(b, "generated board");
+	if (!b) return;
+	struct hakios_board other = *b;
+	other.name = "phone-i2c";
+	CHECK(!alioth_station_option(&other, "wifi_irq_stats"), "not for another PCIe board");
+	whole = false;
+	CHECK(!hakios_wifi_option("wifi_irq_stats"), "not for steps");
+	whole = true;
+	qca_irq_start();
+	CHECK(qca_irq.survey == 1 && !mhi_lines.attempts, "mode one attaches no MHI handlers");
+	mock_lx = (struct hakios_lx_irq_stats){ .ce = 30, .dp = 22, .vectors = (1u << 3) | (1u << 14),
+	    .link_us = 200, .irq_us = 100, .rings_us = 350 };
+	qca.mhi.events_taken = UINT32_MAX - 1;
+	CHECK(qca_survey_look(&s, &next, 10), "baseline");
+	qca_survey_report(&s, &next);
+	CHECK(!qca_survey_look(&s, &next, 10000009) && !SAID("wifi-irq:"), "no premature output");
+	qca.mhi.events_taken = 2;
+	qca.mhi.received = 1;
+	mock_lx.ce += 7;
+	mock_lx.dp += 12;
+	mock_lx.link_us += 45;
+	mock_lx.irq_us += 207;
+	mock_lx.rings_us += 31;
+	s.wait_us = 9123456;
+	CHECK(qca_survey_look(&s, &next, 10000010), "ten seconds");
+	qca_survey_report(&s, &next);
+	CHECK(SAID("wifi-irq: mode=1 span_us=10000000 looks=2 wait_us=9123456 idle_waits=0 mhi_irq=0 mhi_entries=4 mhi_rx=1") &&
+	    SAID("ce_irq=7 dp_irq=12 link_cpu_us=45 irq_cpu_us=207 rings_cpu_us=31"),
+	    "MHI delta wraps, waits and CPU distinct, CE and DP separate");
+	mock_lx.rings_generation++;
+	mock_lx.vectors = 0;
+	mock_lx.irq_us = UINT64_MAX;
+	CHECK(qca_survey_look(&s, &next, 20100010), "overdue");
+	qca_survey_report(&s, &next);
+	CHECK(SAID("span_us=10100000 looks=1 wait_us=0") &&
+	    SAID("ce_irq=-1 dp_irq=-1 link_cpu_us=0 irq_cpu_us=-1 rings_cpu_us=-1"), "window reset and unknown sources");
+
+	qca.starts++;
+	qca.mhi.received = qca.mhi.events_taken = 0;
+	CHECK(qca_survey_look(&s, &next, 20100012), "new firmware needs a fresh baseline");
+	qca_survey_report(&s, &next);
+	CHECK(!SAID("span_us=2 ") && s.last.starts == qca.starts, "no unsigned delta across a restart");
+
+	boot_args = "wifi=1 wifi_irq=2 wifi_irq_stats=1";
+	qca_irq_start();
+	CHECK(qca_irq.survey == 2 && qca_irq.attached == 3, "normal mode two");
+	if (qca_irq.attached != 3) return;
+	s = (struct qca_survey){ 0 };
+	CHECK(qca_survey_look(&s, &next, 5), "mode two baseline");
+	qca_survey_report(&s, &next);
+	mhi_lines.handler[2](NULL, 802);
+	mhi_lines.handler[0](NULL, 800);
+	qca.mhi.received++;
+	qca.mhi.events_taken++;
+	CHECK(qca_irq_idle(11), "receive verified");
+	qca_irq.waits++;
+	CHECK(qca_survey_look(&s, &next, 10000005), "mode two interval");
+	qca_survey_report(&s, &next);
+	CHECK(SAID("wifi-irq: mode=2") && SAID("idle_waits=1 mhi_irq=2 mhi_entries=1 mhi_rx=1 attached=3 verified=1"),
+	    "delivered MHI edges differ from entries");
+	qca.mhi.received++;
+	CHECK(!qca_irq_idle(12) && !qca_irq.attached && qca_irq.survey == 2, "poll fallback retains survey");
+	CHECK(qca_survey_look(&s, &next, 20000005), "mode two after fallback");
+	qca_survey_report(&s, &next);
+	CHECK(SAID("mhi_irq=0 mhi_entries=0 mhi_rx=1 attached=0 verified=0"), "fallback visible");
+}
+
+static void
 mhi_irq_partial(void)
 {
 	mhi_for_irq();
@@ -1780,6 +1868,7 @@ static const struct {
 	{ "another_board", another_board },
 	{ "the_drivers_files", the_drivers_files },
 	{ "mhi_irq_silent", mhi_irq_silent },
+	{ "irq_stats", irq_stats },
 	{ "mhi_irq_options", mhi_irq_options }, { "mhi_irq_partial", mhi_irq_partial },
 	{ "mhi_irq_wakeup", mhi_irq_wakeup }, { "mhi_irq_lost", mhi_irq_lost },
 };

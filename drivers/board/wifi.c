@@ -135,6 +135,7 @@
  *   wifi_file=0        with wifi=1: the network of fw/network is not joined at the start
  *   wifi_irq=1         use CE and data interrupts (default on the integrated radio, opt-in on PCIe).
  *   wifi_irq=2         alioth with wifi=1, also try MHI interrupts after calibration.
+ *   wifi_irq_stats=1   on alioth with wifi=1 and wifi_irq set to 1 or 2, report IRQs, MHI events and CPU time every 10 s (default off).
  *   wifi_prefer5=1     alioth with wifi=1, favour 5 GHz by 15 dB for an unpinned join (default off).
  *                      Only association refusal allows trying up to three more cached candidates.
  *   wifi_mimo=1        alioth with wifi=1, opt in to two RX streams if supported (default off).
@@ -356,6 +357,11 @@ alioth_station_option(const struct hakios_board *b, const char *name)
 	    !(b->features & HAKIOS_HAS_WIFI_QCA6390) || b->wifi.radio_model != LX_RADIO_QCA6390) {
 		return 0;
 	}
+	if (!strcmp(name, "wifi_irq_stats")) {
+		if (!PE_parse_boot_argn("wifi_irq_stats", &v, sizeof(v)) || v != 1) return 0;
+		uint32_t mode = hakios_wifi_option("wifi_irq");
+		return mode == 1 || mode == 2;
+	}
 	if (!strcmp(name, "wifi_prefer5")) {
 		return PE_parse_boot_argn("wifi_prefer5", &v, sizeof(v)) && v == 1;
 	}
@@ -389,7 +395,8 @@ hakios_wifi_option(const char *name)
 	if (strcmp(name, "wifi_ending") == 0) {
 		return ending;                  /* (for the driver's start: it is cut short, see hakios_wifi_stop()) */
 	}
-	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu") || !strcmp(name, "wifi_prefer5")) {
+	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu") || !strcmp(name, "wifi_prefer5") ||
+	    !strcmp(name, "wifi_irq_stats")) {
 		return alioth_station_option(hakios_board(), name);
 	}
 	if (on_pcie() && qca_option(name, &value)) {

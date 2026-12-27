@@ -122,6 +122,7 @@ struct hakios_mhi {
 	uint32_t transfers;             /* of firmware, counted: the number each is told apart by */
 	uint32_t command_slot;
 	uint32_t event_read[MHI_EVENT_RINGS];
+	uint32_t events_taken;          /* all MHI event entries consumed, including state and command events */
 	uint32_t out_write, out_done;   /* messages given and gone, counted from the start */
 	uint32_t in_write;              /* the slot the next buffer is given in */
 	uint8_t in_buffer[MHI_SLOTS];   /* which buffer is in which slot */
@@ -555,6 +556,7 @@ mhi_look(struct hakios_mhi *m)
 			/* (the entry before the next to be read: free up to there) */
 			uint32_t free_to = (m->event_read[r] + count - 1) % count;
 
+			m->events_taken += taken;
 			mhi_put_address(context + 9, m->address + m->event_ring[r] + free_to * 16);
 			mhi_set_address(m, m->event_bells + r * 8, m->address + m->event_ring[r] + free_to * 16);
 		}

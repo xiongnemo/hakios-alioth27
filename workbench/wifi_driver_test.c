@@ -198,6 +198,7 @@ void loader_return(void) { }
 #include "board/board.c"
 #define get wifi_get
 #include "board/wifi.c"
+void hakios_lx_irq_snapshot(struct hakios_lx_irq_stats *s __unused) { abort(); }
 #undef get
 #undef printf
 

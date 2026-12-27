@@ -100,7 +100,16 @@ kern_return_t gic_v3_spi_attach(uint32_t intid __unused, bool edge __unused, voi
 void gic_v3_spi_mask(uint32_t intid __unused) { }
 void gic_v3_spi_unmask(uint32_t intid __unused) { }
 void gic_v3_spi_detach(uint32_t intid __unused) { }
-uint64_t gic_v3_spi_count(uint32_t intid __unused) { return 0; }
+uint64_t gic_v3_spi_count(uint32_t intid) { return intid - 800; }
+typedef struct { int seconds, microseconds; } time_value_t;
+static unsigned irq_tag, rings_tag;
+static uint64_t thread_get_runtime_self(void) { return 5012345; }
+static void
+thread_read_times(thread_t t, time_value_t *user, time_value_t *system, time_value_t *run __unused)
+{
+	*user = (time_value_t){ .microseconds = 11 };
+	*system = (time_value_t){ .seconds = 1, .microseconds = t == (thread_t)&irq_tag ? 15 : 26 };
+}
 
 /* (what lx.c has of XNU's that the fake kernel has not: the interrupts' part, which no scenario reaches) */
 #define VM_WIMG_IO                      2
@@ -189,12 +198,33 @@ attached_once(void)
 	CHECK(taken_out() == 8, "each frame is taken out once: %u out", taken_out());
 }
 
+static void
+irq_accounting(void)
+{
+	struct hakios_lx_irq_stats s;
+	hakios_lx_irq_snapshot(&s);
+	CHECK(s.link_us == 5012 && s.irq_us == UINT64_MAX && s.rings_us == UINT64_MAX && !s.vectors,
+	    "missing workers are not reported as idle");
+	lx_irq_first = 800;
+	lx_irq_thread = (thread_t)&irq_tag;
+	lx_rings_thread = (thread_t)&rings_tag;
+	lx_rings_generation = 7;
+	for (unsigned i = 0; i < LX_VECTORS; i++) lx_vector[i].attached = true;
+	lx_vector[7].attached = false;
+	hakios_lx_irq_snapshot(&s);
+	CHECK(s.ce == 68 && s.dp == 405 && !(s.vectors & ((1u << 13) | 7u)),
+	    "count attached CE and DP only, skip MHI and WAKE");
+	CHECK(s.irq_us == 1000026 && s.rings_us == 1000037 && s.rings_generation == 7,
+	    "CPU accounting adds system and user time");
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
 	{ "refused_then_attached", refused_then_attached },
 	{ "attached_once", attached_once },
+	{ "irq_accounting", irq_accounting },
 };
 
 int

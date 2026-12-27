@@ -124,7 +124,7 @@ extern void gic_v3_spi_detach(uint32_t intid);
  * generation are shared with the interrupt handlers, which never touch
  * the device, take the lock or process packets. */
 static struct {
-	unsigned attached, looks;
+	unsigned attached, looks, survey;
 	uint32_t edges[3], generation, transfers, received, waits;
 	bool verified;
 } qca_irq;
@@ -170,8 +170,10 @@ qca_irq_start(void)
 {
 	const struct hakios_board *b = hakios_board();
 	uint32_t requested = 0;
+	bool survey = hakios_wifi_option("wifi_irq_stats") != 0;
 
-	if (!whole || !PE_parse_boot_argn("wifi_irq", &requested, sizeof(requested)) || requested != 2 ||
+	if (!whole || !PE_parse_boot_argn("wifi_irq", &requested, sizeof(requested)) ||
+	    (requested != 2 && !(requested == 1 && survey)) ||
 	    !b || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250") ||
 	    !(b->features & HAKIOS_HAS_WIFI_QCA6390) || b->wifi.radio_model != LX_RADIO_QCA6390 ||
 	    b->pcie.msi_register != 0x17a10040 ||
@@ -181,6 +183,11 @@ qca_irq_start(void)
 	lck_mtx_lock(&qca_lock);
 	if (!ending && !leaving && link_wanted && link_runs && qca.on && qca.mhi.open && qca.mhi.ready &&
 	    qca.port.master && qca.port.msi && !qca_irq.attached) {
+		qca_irq.survey = survey ? requested : 0;
+		if (requested == 1) {
+			lck_mtx_unlock(&qca_lock);
+			return;
+		}
 		for (unsigned v = 0; v < 3; v++) {
 			if (gic_v3_spi_attach(QCA_MHI_FIRST + v, true, qca_irq_edge, NULL) != KERN_SUCCESS) {
 				qca_irq_off("partial attachment");
@@ -317,10 +324,77 @@ qca_services_gone(void)
 	lck_mtx_unlock(&qrtr_calling);
 }
 
+/* One reader, the MHI link thread. Neither a timer nor another wakeup.
+ * MHI entries are control-link events, not ath11k data packets. CE and
+ * DP count delivered interrupts, including those coalesced by the worker.
+ * Durations are in us. wait_us spans the explicit polling sleep or IRQ
+ * wait, including scheduler delay, and is not subtracted to estimate CPU. */
+struct qca_sample {
+	struct hakios_lx_irq_stats lx;
+	uint64_t at;
+	uint32_t mode, starts, edges, entries, rx, waits, attached, verified;
+};
+
+struct qca_survey {
+	struct qca_sample last;
+	uint64_t wait_us;
+	uint32_t looks;
+};
+
+/* Capture only the link's counters under qca_lock. */
+static bool
+qca_survey_look(struct qca_survey *s, struct qca_sample *next, uint64_t at)
+{
+	if (s->last.mode && s->last.starts == qca.starts) {
+		s->looks++;
+		if (at - s->last.at < 10000000) return false;
+	}
+	*next = (struct qca_sample){
+		.at = at, .mode = qca_irq.survey, .starts = qca.starts,
+		.attached = qca_irq.attached, .verified = qca_irq.verified,
+		.entries = qca.mhi.events_taken, .rx = qca.mhi.received,
+		.waits = __atomic_load_n(&qca_irq.waits, __ATOMIC_RELAXED),
+	};
+	for (unsigned v = 0; v < 3; v++) {
+		next->edges += __atomic_load_n(&qca_irq.edges[v], __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
+/* -1 means the source was absent, restarted or moved backwards. */
+static long long
+qca_delta(uint64_t prev, uint64_t cur)
+{
+	return cur == UINT64_MAX || cur < prev ? -1 : (long long)(cur - prev);
+}
+
+static void
+qca_survey_report(struct qca_survey *s, struct qca_sample *n)
+{
+	const struct qca_sample *p = &s->last;
+
+	hakios_lx_irq_snapshot(&n->lx);       /* no qca_lock while sampling worker threads or printing */
+	if (p->mode && n->starts == p->starts && n->mode == p->mode) {
+		bool same = n->lx.vectors == p->lx.vectors;
+		tell("wifi-irq: mode=%u span_us=%llu looks=%u wait_us=%llu idle_waits=%u mhi_irq=%u mhi_entries=%u mhi_rx=%u "
+		    "attached=%u verified=%u ce_irq=%lld dp_irq=%lld link_cpu_us=%lld irq_cpu_us=%lld rings_cpu_us=%lld\n",
+		    n->mode, (unsigned long long)(n->at - p->at), s->looks, (unsigned long long)s->wait_us,
+		    n->waits - p->waits, n->edges - p->edges, n->entries - p->entries, n->rx - p->rx,
+		    n->attached, n->verified,
+		    same && (n->lx.vectors & 0x1ff8) ? qca_delta(p->lx.ce, n->lx.ce) : -1LL,
+		    same && (n->lx.vectors >> 14) ? qca_delta(p->lx.dp, n->lx.dp) : -1LL,
+		    qca_delta(p->lx.link_us, n->lx.link_us), qca_delta(p->lx.irq_us, n->lx.irq_us),
+		    n->lx.rings_generation == p->lx.rings_generation ? qca_delta(p->lx.rings_us, n->lx.rings_us) : -1LL);
+	}
+	s->last = *n;
+	s->wait_us = s->looks = 0;
+}
+
 /* A millisecond between looks, four after ten quiet ones, unless there is a verified wakeup. */
 static void
 qca_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	struct qca_survey survey = { 0 };
 	unsigned quiet_looks = 0;
 	bool said = false;
 
@@ -337,7 +411,11 @@ qca_thread(__unused void *parameter, __unused wait_result_t result)
 		qca.first = qca.last = NULL;
 		quiet_looks = packet != NULL ? 0 : quiet_looks + 1;
 		bool wait_for_irq = qca_irq_idle(quiet_looks) && !broken;
+		struct qca_sample sample;
+		bool measure = qca_irq.survey && !ending;
+		bool due = measure && qca_survey_look(&survey, &sample, now_us());
 		lck_mtx_unlock(&qca_lock);
+		if (due) qca_survey_report(&survey, &sample);
 		if (broken != NULL && !said) {
 			said = true;
 			printf("wifi: the radio's link: %s (state %#x, environment %u)%s\n", broken, qca.mhi.state, qca.mhi.environment,
@@ -359,11 +437,13 @@ qca_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
+		uint64_t before = measure ? now_us() : 0;
 		if (wait_for_irq) {
 			qca_irq_wait(generation);
 		} else {
 			sleep_ms(quiet_looks > 10 ? 4 : 1);
 		}
+		if (measure) survey.wait_us += now_us() - before;
 	}
 	link_thread_is = NULL;                  /* (see link_thread()) */
 	link_runs = false;
@@ -420,6 +500,7 @@ qca_port_down(void)
 	bool answered = false, asked = qca.port.master;        /* (it may have been reading and writing our memory) */
 
 	if (!leaving) {
+		qca_irq.survey = 0;       /* mhi_begin() clears the ring counters on restart */
 		qca_irq_off("radio down");
 	}
 	if (asked && !qca.port.spin && pcie_linked(&qca.port)) {

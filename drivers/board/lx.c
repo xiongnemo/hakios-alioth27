@@ -181,7 +181,15 @@ lx_os_thread_self(void)
 	return current_thread();
 }
 
+/* Only the Wi-Fi data worker has this name (kernel/lx/src/lx_bus.c).
+ * Publish the thread while its function runs. The same lock protects a
+ * sample against worker exit, without retaining a thread at shutdown. */
+static LCK_MTX_DECLARE(lx_irq_lock, &lx_lock_group);
+static thread_t lx_rings_thread;
+static uint32_t lx_rings_generation;
+
 struct lx_thread {
+	bool rings;
 	void (*function)(void *);
 	void *argument;
 };
@@ -192,7 +200,18 @@ lx_thread_runs(void *parameter, __unused wait_result_t result)
 	struct lx_thread start = *(struct lx_thread *)parameter;
 
 	kfree_type(struct lx_thread, parameter);
+	if (start.rings) {
+		lck_mtx_lock(&lx_irq_lock);
+		lx_rings_thread = current_thread();
+		lx_rings_generation++;
+		lck_mtx_unlock(&lx_irq_lock);
+	}
 	start.function(start.argument);
+	if (start.rings) {
+		lck_mtx_lock(&lx_irq_lock);
+		if (lx_rings_thread == current_thread()) lx_rings_thread = THREAD_NULL;
+		lck_mtx_unlock(&lx_irq_lock);
+	}
 	thread_terminate(current_thread());
 }
 
@@ -205,6 +224,7 @@ lx_os_thread(const char *name, void (*function)(void *), void *argument)
 	if (start == NULL) {
 		return ENOMEM;
 	}
+	start->rings = name && !strcmp(name, "wifi-rings") && hakios_wifi_option("wifi_irq_stats");
 	start->function = function;
 	start->argument = argument;
 	if (kernel_thread_start(lx_thread_runs, start, &thread) != KERN_SUCCESS) {
@@ -486,7 +506,6 @@ static uint32_t lx_irq_first;                   /* the GIC's number of vector 0;
 static uint32_t lx_irq_pending;                 /* the vectors that have fired and are not dealt with yet */
 static uint32_t lx_irq_running;                 /* the vectors whose function the thread is in */
 static thread_t lx_irq_thread;
-static LCK_MTX_DECLARE(lx_irq_lock, &lx_lock_group);
 
 /* In interrupt context: the vector masked, and the thread told. */
 static void
@@ -637,6 +656,43 @@ unsigned long long
 lx_os_irq_count(unsigned vector)
 {
 	return vector < LX_VECTORS && lx_irq_first != 0 ? gic_v3_spi_count(lx_irq_first + vector) : 0;
+}
+
+/* XNU accounts running time, not elapsed time in a callback or a wait.
+ * A sample of another worker can lag until its next accounting update.
+ * wifi-irq keeps its kernel_thread_start reference for the entire boot. */
+static uint64_t
+lx_cpu_us(thread_t thread)
+{
+	time_value_t user, system;
+
+	if (thread == THREAD_NULL) return UINT64_MAX;
+	thread_read_times(thread, &user, &system, NULL);
+	return ((uint64_t)user.seconds + system.seconds) * 1000000 + user.microseconds + system.microseconds;
+}
+
+void
+hakios_lx_irq_snapshot(struct hakios_lx_irq_stats *s)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(thread_get_runtime_self(), &ns);
+	*s = (struct hakios_lx_irq_stats){ .link_us = ns / NSEC_PER_USEC };
+	lck_mtx_lock(&lx_irq_lock);
+	s->irq_us = lx_cpu_us(lx_irq_thread);
+	s->rings_us = lx_cpu_us(lx_rings_thread);
+	s->rings_generation = lx_rings_generation;
+	/* msi_base() in lx_bus.c on PCIe. MHI (0..2) and WAKE (13) are separate. */
+	for (unsigned v = 3; v < LX_VECTORS; v++) {
+		if (v == 13 || !lx_vector[v].attached) continue;
+		s->vectors |= 1u << v;
+		if (v < 13) {
+			s->ce += lx_os_irq_count(v);
+		} else {
+			s->dp += lx_os_irq_count(v);
+		}
+	}
+	lck_mtx_unlock(&lx_irq_lock);
 }
 
 /* ---- the station (sys/board/sta.h) --------------------------------------------------------------------- */
