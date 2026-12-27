@@ -72,6 +72,7 @@
  *   adreno_gov=N       K40 only, 1 for a fixed runtime target or 2 for load control, off by default.
  *                      Requires alioth_gpu_guard=1 plus adreno_max, and starts at 305 MHz
  *   adreno_max=1..5    limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth
+ *   adreno_touch=1    lets a real finger request the current thermal ceiling for 500 ms in load mode (off by default)
  *   adreno_speed=N     step 17 asks the GMU for entry N in the board's speeds-khz list (counting from 1),
  *                      using default-speed for an absent or invalid index (on alioth
  *                      305, 400, 490, 587 and 670 MHz, default 1 measured at 305 MHz)
@@ -3829,6 +3830,7 @@ static uint64_t dvfs_ticks;             /* command processor ticks, never reset 
 static uint32_t dvfs_last_hz;
 static bool dvfs_armed, dvfs_blocked;
 static void alioth_runtime_fault(void);
+static bool alioth_runtime_new_touch(void);
 static bool alioth_runtime_ring_ok(void);
 static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
 static uint32_t gpu_timed_count;
@@ -4490,7 +4492,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		}
 		sleep_us(100);
 	}
-	if (room < wanted) {
+	if (room < wanted || !alioth_runtime_new_touch()) {
 		return 0;
 	}
 	gpu_times();
@@ -4911,6 +4913,13 @@ alioth_hfi_sample(uint64_t now_ms, bool fresh_pair, bool report)
 }
 
 static bool
+alioth_runtime_touch_requested(void)
+{
+	uint32_t enable = 0;
+	return PE_parse_boot_argn("adreno_touch", &enable, sizeof(enable)) && enable == 1;
+}
+
+static bool
 alioth_runtime_args(uint32_t *mode, uint32_t *cap)
 {
 	uint32_t old = 0;
@@ -4983,7 +4992,7 @@ alioth_guard_tick(uint64_t now_ms)
 		peak = TH_NONE;
 	}
 	if (dvfs.policy.mode) {
-		dvfs_tick(now_ms, valid, pair);
+		dvfs_tick(now_ms, valid, pair, false);
 		return dvfs_live() || __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) == OPP_STAGED ?
 		    ALIOTH_GPU_PERIOD_MS : 0;
 	}

@@ -10,10 +10,12 @@
 
 static struct {
 	struct alioth_gpu_policy policy;
+	struct hfi_vote_epoch epoch;
 	unsigned confirmed, transitions;
-	uint32_t fence, pending, measured, last_request, last_level;
+	uint32_t fence, pending, completed, measured, last_request, last_level;
 	uint64_t ticks, at, report;
-	bool sampled, tested, published;
+	uint64_t touch_at;
+	bool sampled, tested, published, touch_enabled;
 } dvfs;
 
 /* Boot-arg adreno_gov=1 selects a fixed target, 2 follows load (alioth only, default off).
@@ -33,6 +35,7 @@ alioth_runtime_start(const struct hakios_board *b)
 		    mode, cap, speed_bin);
 		return;
 	}
+	dvfs.touch_enabled = mode == ALIOTH_GPU_LOAD && alioth_runtime_touch_requested();
 	dvfs.confirmed = 1;
 	dvfs.measured = gpu_opp.measured_hz;
 	__atomic_store_n(&dvfs_last_hz, dvfs.measured, __ATOMIC_RELEASE);
@@ -120,8 +123,8 @@ dvfs_good_rate(unsigned level, uint32_t hz)
 }
 
 /* One command, one deadline, one exact echo. The fallback can be behind an
- * unread command. Never reuse a sequence, even on timeout. Leave a sequence
- * for the final floor request and another for PREPARE_SLUMBER. */
+ * unread command. Change epochs only with confirmed, empty queues. Leave
+ * a sequence for the final floor request and one for PREPARE_SLUMBER. */
 static bool
 dvfs_exchange(unsigned level, bool fallback, struct hfi_transaction *tx)
 {
@@ -132,7 +135,7 @@ dvfs_exchange(unsigned level, bool fallback, struct hfi_transaction *tx)
 	hakios_barrier();
 	if (!hfi_watch_heads(b) || hfi_watch_compare(a, b) == HFI_WATCH_INVALID ||
 	    hfi_ring_used(a[2]) || (!fallback && (hfi_ring_used(a[0]) || hfi_ring_used(a[1]))) ||
-	    hfi_number >= (fallback ? 0xffeu : 0xffdu) ||
+	    hfi_number >= (fallback ? 0xffeu : HFI_VOTE_LAST + 1u) ||
 	    !dvfs_live() || (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED)) return false;
 
 	volatile uint32_t *out = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
@@ -146,6 +149,13 @@ dvfs_exchange(unsigned level, bool fallback, struct hfi_transaction *tx)
 	}
 	if (hfi_ring_used(a[1])) {
 		if (!dvfs.last_request || hfi_ring_used(a[1]) != 4 || (in[a[1].read + 1] >> 20) != hfi_number) return false;
+	}
+	/* Reuse follows a full epoch of confirmed, strictly ordered commands.
+	 * No timeout, fallback, nonempty queue or unexpected reply can wrap. */
+	if (!fallback && hfi_number == HFI_VOTE_LAST) {
+		if (!hfi_vote_rollover(&dvfs.epoch, &hfi_number, dvfs_live(), a, b)) return false;
+		printf("alioth-dvfs: rollover previous=%u next=%u changes=%u\n",
+		    HFI_VOTE_LAST, HFI_VOTE_SEED + 1, dvfs.transitions);
 	}
 	tx->issued = hfi_number;
 	if (!hfi_tx_begin(tx, dvfs_live(), a[0], HFI_GX_BW_PERF_VOTE, 4, now_us(), 3000)) return false;
@@ -210,6 +220,7 @@ dvfs_vote(unsigned level, bool fallback)
 	uint64_t reply = now_us() - start;
 	uint32_t hz = ack && dvfs_live() ? dvfs_clock() : 0;
 	bool ok = ack && dvfs_good_rate(level, hz);
+	if (!fallback) ok = hfi_vote_record(&dvfs.epoch, &tx, ok);
 	if (ok) {
 		dvfs.confirmed = level;
 		dvfs.measured = hz;
@@ -270,7 +281,7 @@ alioth_runtime_fault(void)
 static bool
 alioth_runtime_ring_ok(void)
 {
-	if (!dvfs.policy.mode) return true;
+	if (!dvfs.policy.mode || __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) == OPP_STAGED) return true;
 	if (!dvfs_live() || dvfs_blocked) return false;
 	if (dvfs.confirmed > 1 && now_us() / 1000 - dvfs.at >= 2 * ALIOTH_GPU_PERIOD_MS) {
 		dvfs_lock_floor("ring wait", false, false);
@@ -278,8 +289,19 @@ alioth_runtime_ring_ok(void)
 	return !dvfs_blocked && dvfs_live();
 }
 
+/* Absolute time, never wall clock. Input publishes only active physical
+ * touches. A missing or future sample is not an interaction. */
+static bool
+dvfs_recent(uint64_t at, uint64_t now)
+{
+	uint64_t ns;
+	if (!at || at > now) return false;
+	absolutetime_to_nanoseconds(now - at, &ns);
+	return ns < (uint64_t)ALIOTH_GPU_TOUCH_MS * NSEC_PER_MSEC;
+}
+
 static void
-dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2])
+dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 {
 	struct alioth_gpu_policy *policy = &dvfs.policy;
 	if (!dvfs_live() || policy->locked) return;
@@ -296,7 +318,13 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2])
 	}
 	gpu_times();    /* preserve the interval counters consumed by hakios_gpu_worked */
 	uint64_t elapsed = ms - dvfs.at, ticks = dvfs_ticks - dvfs.ticks;
+	bool progress = dvfs.sampled && (int32_t)(done - dvfs.completed) > 0;
+	if (!touched && dvfs.touch_enabled) {
+		dvfs.touch_at = hakios_alioth_touch_at();
+		touched = dvfs_recent(dvfs.touch_at, mach_absolute_time());
+	}
 	struct alioth_gpu_load load = {
+		.touch = touched,
 		.submitted = gpu_fence != dvfs.fence, .pending = done != gpu_fence,
 		.pending_full = dvfs.pending && (int32_t)(done - dvfs.pending) < 0 && done != gpu_fence
 	};
@@ -305,30 +333,40 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2])
 		load.busy_pct = ticks >= total ? 100 : (unsigned)(ticks * 100 / total);
 	}
 	dvfs.ticks = dvfs_ticks;
+	dvfs.completed = done;
 	dvfs.fence = gpu_fence;
 	dvfs.pending = done != gpu_fence ? gpu_fence : 0;
 	dvfs.at = ms;
 	dvfs.sampled = true;
 	struct alioth_gpu_sample sample = { .time_ms = ms, .tenths = { pair[0], pair[1] }, .valid = valid };
 	unsigned target = alioth_gpu_policy_step(policy, dvfs.confirmed, ms, &sample, &load);
-	if (policy->locked || hfi_number >= 0xffd) {
-		dvfs_lock_floor(policy->locked ? "temperature or sampling" : "sequence limit", false, false);
+	if (policy->locked) {
+		dvfs_lock_floor("temperature or sampling", false, false);
 		return;
 	}
 
 	bool probe = !dvfs.tested && policy->mode == ALIOTH_GPU_FIXED && policy->max_level == 1;
 	bool promote = probe || target > dvfs.confirmed;
-	/* Never hold up an urgent downshift for outstanding frames. Defer
-	 * promotion until a quiet boundary and a fresh sample. */
-	if (promote && (!gpu_fence || load.pending || !dvfs_live() || (rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0))) {
+	/* Fixed trials still start at an idle boundary. In load mode the
+	 * GMU can service a vote while commands run. Require an advancing
+	 * completion fence before promoting a nonempty queue. A stalled
+	 * workload cannot earn a boost by merely accumulating work. */
+	bool allow_busy = policy->mode == ALIOTH_GPU_LOAD && progress;
+	if (promote && (!gpu_fence || (load.pending && !allow_busy) || !dvfs_live() ||
+	    (rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0))) {
 		policy->target = dvfs.confirmed;
 		return;
 	}
 	bool change = probe || target != dvfs.confirmed;
 	if (change || !dvfs.report || ms - dvfs.report >= 10000) {
-		printf("alioth-dvfs: current=%u hz=%u target=%u ceiling=%u busy=%u pending=%u temp=%d/%d valid=%u changes=%u\n",
+		char detail[56] = "";
+		if (policy->mode == ALIOTH_GPU_LOAD) {
+			snprintf(detail, sizeof(detail), " advance=%u full=%u touch=%u",
+			    (unsigned)progress, (unsigned)load.pending_full, (unsigned)load.touch);
+		}
+		printf("alioth-dvfs: current=%u hz=%u target=%u ceiling=%u busy=%u pending=%u temp=%d/%d valid=%u changes=%u%s\n",
 		    dvfs.confirmed, dvfs.measured, target, policy->ceiling, load.busy_pct, (unsigned)load.pending,
-		    pair[0], pair[1], valid, dvfs.transitions);
+		    pair[0], pair[1], valid, dvfs.transitions, detail);
 		dvfs.report = ms;
 	}
 	if (!change) return;
@@ -341,6 +379,27 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2])
 	dvfs.tested = true;
 	if (!dvfs_vote(target, false)) dvfs_lock_floor("vote or counter", dvfs.published, true);
 	lck_mtx_unlock(&measure_lock);
+}
+
+/* A new gesture need not wait an entire 50 ms for the next poll. Only
+ * the first submission after a quiet touch window gets this extra check.
+ * Read both sensors again while holding the same lock as the timer. */
+static bool
+alioth_runtime_new_touch(void)
+{
+	if (!dvfs.touch_enabled || dvfs.policy.locked || !dvfs.sampled || !gpu_fence ||
+	    dvfs.confirmed == dvfs.policy.ceiling || !dvfs_live()) return !dvfs_blocked;
+	uint64_t at = hakios_alioth_touch_at();
+	if (!at || at == dvfs.touch_at) return true;
+	uint64_t now = mach_absolute_time();
+	if (!dvfs_recent(at, now) || dvfs_recent(dvfs.touch_at, now)) return true;
+	int32_t pair[2];
+	uint64_t ms = now_us() / 1000;
+	if (ms <= dvfs.at) return true;
+	dvfs.touch_at = at;
+	unsigned valid = hakios_alioth_gpu_tenths(pair);
+	dvfs_tick(ms, valid, pair, true);
+	return !dvfs_blocked && dvfs_live();
 }
 
 #endif /* HAKIOS_ALIOTH_GPU_RUNTIME_H */

@@ -22,6 +22,7 @@ enum {
 	ALIOTH_GPU_IDLE_MS = 100,
 	ALIOTH_GPU_LOW_MS = 150,
 	ALIOTH_GPU_COOL_MS = 500,
+	ALIOTH_GPU_TOUCH_MS = 500,
 	ALIOTH_GPU_POLICY_CLEAR = 550,
 	ALIOTH_GPU_POLICY_TRIP = 600,
 	ALIOTH_GPU_POLICY_STOP = 700
@@ -32,6 +33,7 @@ struct alioth_gpu_load {
 	bool submitted;         /* submission fence advanced */
 	bool pending;           /* some work remains outstanding */
 	bool pending_full;      /* work outstanding since before this interval */
+	bool touch;             /* fresh physical input, explicitly requested */
 };
 
 struct alioth_gpu_policy {
@@ -119,7 +121,11 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 		return alioth_gpu_policy_fail(p);
 	}
 	const unsigned elapsed = p->sampled ? (unsigned)(now_ms - p->last_ms) : 0;
-	if (p->sampled && elapsed < ALIOTH_GPU_PERIOD_MS) {
+	/* A touch at submission may precede the next scheduled tick. Allow an
+	 * immediate boost or thermal cut. Never count an interval twice. */
+	bool touch = p->mode == ALIOTH_GPU_LOAD && load->touch;
+	if (p->sampled && elapsed < ALIOTH_GPU_PERIOD_MS && hot < ALIOTH_GPU_POLICY_TRIP &&
+	    (!touch || !elapsed || confirmed == p->ceiling)) {
 		return confirmed;
 	}
 	if (p->sampled && p->sample_ms == s->time_ms) {
@@ -150,7 +156,10 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 		 * timestamps cannot make a whole interval of pending work idle.
 		 * Sustained light work drops one row, 100 ms idle goes to 1. */
 		want = confirmed;
-		if (elapsed && (load->pending_full || load->busy_pct >= 80)) {
+		if (touch) {
+			p->low_ms = p->idle_ms = 0;
+			want = p->ceiling;
+		} else if (elapsed && (load->pending_full || load->busy_pct >= 80)) {
 			p->low_ms = p->idle_ms = 0;
 			if (want < p->max_level) {
 				want++;

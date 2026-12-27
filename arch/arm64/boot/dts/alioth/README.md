@@ -55,9 +55,15 @@ the final slumber reply. A missing change or a truncated log is inconclusive.
 
 * Mode 1 asks for the selected row after the first completed submission.
   Mode 2 uses that row as a ceiling. It samples about every 50 ms and steps
-  up at 80% busy or sustained pending work, waiting for an idle boundary.
+  up at 80% busy or sustained pending work. When work is in flight a
+  promotion also needs progress on the completion fence. Mode 1 still
+  waits for an idle boundary.
   It drops a row after 150 ms under 30% and releases to 305 after 100 ms idle.
   Check both rising and falling votes under load before increasing the ceiling.
+  An optional `adreno_touch=1` in mode 2 requests the thermal ceiling for
+  500 ms after a physical finger goes down or moves. A new gesture can
+  trigger a fresh sensor check on the next submission. Buttons, lifts and
+  injected events never extend this window.
 * The hotter of the two GPU sensors sets the cap. At 60 °C the cap falls
   one row per sample. A ceiling can rise one row after 500 ms at or below
   55 °C. At 70 °C, invalid sensors or a gap over 200 ms the trial locks to
@@ -66,8 +72,11 @@ the final slumber reply. A missing change or a truncated log is inconclusive.
 * Each transition needs one matching GMU reply and two consistent counts
   of the live GX clock. The longer count must be within 1% of the target.
   The thermal log during a trial reports the last verified transition.
-  The startup OPP record always describes boot. The sequence budget reserves
-  the last two IDs for fallback and shutdown.
+  The startup OPP record always describes boot. After 4088 normal requests
+  (6 through 4093) the next request can start at 6 again only with a complete
+  history of single, ordered replies and two matching empty queue snapshots.
+  This assumes a single reply per request from the GMU. IDs 4094 and 4095
+  remain available for fallback and shutdown.
 * End the trial on refusal, a locked policy, an invalid reading, a hang
   or a dropped submission. Uncertain votes get at most one fresh floor
   request. A failed floor check blocks new submissions and reports the clock

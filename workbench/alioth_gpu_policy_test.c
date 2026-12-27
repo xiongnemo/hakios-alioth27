@@ -7,8 +7,8 @@
 static unsigned checks, failures;
 #define CHECK(expr) do { checks++; if (!(expr)) { failures++; fprintf(stderr, "FAIL %d: %s\n", __LINE__, #expr); } } while (0)
 
-static const struct alioth_gpu_load busy = { 80, true, false, false };
-static const struct alioth_gpu_load idle = { 0, false, false, false };
+static const struct alioth_gpu_load busy = { 80, true, false, false, false };
+static const struct alioth_gpu_load idle = { 0, false, false, false, false };
 
 static struct alioth_gpu_policy
 start(const struct hakios_board *b, unsigned mode, unsigned limit)
@@ -74,9 +74,9 @@ static void
 load_steps(const struct hakios_board *b)
 {
 	struct alioth_gpu_policy p = start(b, ALIOTH_GPU_LOAD, 5);
-	const struct alioth_gpu_load waiting = { 0, false, true, false };
-	const struct alioth_gpu_load pending = { 0, false, true, true };
-	struct alioth_gpu_load low = { 29, true, false, false };
+	const struct alioth_gpu_load waiting = { 0, false, true, false, false };
+	const struct alioth_gpu_load pending = { 0, false, true, true, false };
+	struct alioth_gpu_load low = { 29, true, false, false, false };
 
 	CHECK(tick(&p, 399, &busy) == 1);  /* one full interval before promoting */
 	CHECK(tick(&p, 399, &busy) == 2);
@@ -108,6 +108,22 @@ load_steps(const struct hakios_board *b)
 		CHECK(tick(&p, 399, i & 1 ? &idle : &low) == 1 && !p.locked);
 	}
 	CHECK(tick(&p, 399, &busy) == 2);
+}
+
+static void
+interaction(const struct hakios_board *b)
+{
+	struct alioth_gpu_load finger = { .touch = true, .pending = true };
+	for (unsigned cap = 1; cap <= 5; ++cap) {
+		struct alioth_gpu_policy p = start(b, ALIOTH_GPU_LOAD, cap);
+		CHECK(tick(&p, 420, &idle) == 1);
+		struct alioth_gpu_sample s = { .time_ms = p.last_ms + 1, .valid = 3, .tenths = {420, 420} };
+		CHECK(alioth_gpu_policy_step(&p, 1, s.time_ms, &s, &finger) == cap);
+		CHECK(tick(&p, 600, &finger) == (cap > 1 ? cap - 1 : 1));
+		CHECK(tick(&p, 590, &finger) == (cap > 1 ? cap - 1 : 1));
+		CHECK(tick(&p, 700, &finger) == 1 && p.locked);
+		CHECK(tick(&p, 420, &finger) == 1);
+	}
 }
 
 static void
@@ -169,10 +185,10 @@ blind(const struct hakios_board *b)
 		}
 	}
 	struct alioth_gpu_sample s = { 100, { 350, 360 }, 3 };
-	struct alioth_gpu_load corrupt = { 101, true, false, false };
+	struct alioth_gpu_load corrupt = { 101, true, false, false, false };
 	p = start(b, ALIOTH_GPU_LOAD, 5);
 	CHECK(alioth_gpu_policy_step(&p, 1, 100, &s, &corrupt) == 1 && p.locked);
-	corrupt = (struct alioth_gpu_load){ 0, false, false, true };
+	corrupt = (struct alioth_gpu_load){ 0, false, false, true, false };
 	p = start(b, ALIOTH_GPU_LOAD, 5);
 	CHECK(alioth_gpu_policy_step(&p, 1, 100, &s, &corrupt) == 1 && p.locked);
 	p = start(b, ALIOTH_GPU_LOAD, 5);
@@ -242,6 +258,7 @@ main(void)
 		return 1;
 	}
 	selection(b);
+	interaction(b);
 	load_steps(b);
 	heat(b);
 	blind(b);

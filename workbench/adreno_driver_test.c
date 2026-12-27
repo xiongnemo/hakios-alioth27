@@ -1539,14 +1539,22 @@ static void hfi_repeat_panic(void) { repeat_replay(REPEAT_PANIC); }
  * Check the packet on each doorbell and supply clock counts independently of
  * the driver's selected rate. Each scenario starts a fresh process.
  */
+static uint64_t physical_touch;
+
+uint64_t
+hakios_alioth_touch_at(void)
+{
+	return physical_touch;
+}
+
 enum clock_case {
 	CLOCK_FIXED, CLOCK_FLOOR, CLOCK_LOAD, CLOCK_BUSY, CLOCK_BAD_BIN,
 	CLOCK_SENSOR0, CLOCK_SENSOR1, CLOCK_REJECT, CLOCK_SILENT, CLOCK_ECHO,
-	CLOCK_MISMATCH, CLOCK_STUCK, CLOCK_NO_FLOOR, CLOCK_PANIC, CLOCK_RESET_MUX, CLOCK_RESET_COUNT, CLOCK_STALE, CLOCK_LATE, CLOCK_PREFILLED, CLOCK_RING, CLOCK_UNREAD
+	CLOCK_MISMATCH, CLOCK_STUCK, CLOCK_NO_FLOOR, CLOCK_PANIC, CLOCK_RESET_MUX, CLOCK_RESET_COUNT, CLOCK_STALE, CLOCK_LATE, CLOCK_PREFILLED, CLOCK_RING, CLOCK_UNREAD, CLOCK_FLOW, CLOCK_TOUCH, CLOCK_WRAP, CLOCK_WRAP_BAD, CLOCK_SWEEP
 };
 static struct {
 	enum clock_case scenario;
-	unsigned bells, counts[2], after_reset;
+	unsigned bells, counts[8], after_reset;
 	bool reset;
 } clock_test;
 
@@ -1564,10 +1572,15 @@ runtime_clock_read(vm_offset_t address)
 	}
 }
 
+/* Independent expected rows and measured counts from the 4.8 MHz
+ * reference. Four promotions, two thermal cuts and a hard floor. */
+static const unsigned sweep[] = { 2, 3, 4, 5, 4, 3, 1 };
+
 static void
 runtime_clock_write(vm_offset_t address, uint32_t value)
 {
 	enum clock_case which = clock_test.scenario;
+	unsigned limit = which == CLOCK_SWEEP ? sizeof(sweep) / sizeof(*sweep) : 2;
 
 	if (clock_test.reset) {
 		clock_test.after_reset++;
@@ -1578,14 +1591,19 @@ runtime_clock_write(vm_offset_t address, uint32_t value)
 		 * at 512 and 4096 ticks give 305.001 and 400.001 MHz. */
 		static const uint32_t counts[2][2] = { { 8187, 65121 }, { 10738, 85405 } };
 		unsigned n = clock_test.bells;
-		CHECK(n && n <= 2, "no counter until a speed request");
-		if (!n || n > 2) return;
+		CHECK(n && n <= limit, "no counter until a speed request");
+		if (!n || n > limit) return;
 		unsigned i = clock_test.counts[n - 1]++;
 		CHECK(i < 2 && (value & 0xfffff) == (i ? 4096u : 512u), "brief then full runtime count");
 		CHECK((*reg(GPUCC + GPUCC_DEBUG_MUX) & 0xff) == GPUCC_DEBUG_GX_GFX3D &&
 		    (*reg(GCC + GCC_DEBUG_MUX) & 0x3ff) == GCC_DEBUG_MUX_GPUCC, "measure the 3D core");
 		bool fast = n == 1 && which != CLOCK_FLOOR && which != CLOCK_MISMATCH;
 		uint32_t count = counts[fast][i != 0];
+		if (which == CLOCK_SWEEP) {
+			static const uint32_t khz[] = { 0, 305000, 400000, 490000, 587000, 670000 };
+			unsigned ticks = i ? 4096 : 512;
+			count = (uint32_t)((uint64_t)khz[sweep[n-1]] * (ticks * 10 + 35) / 192000) - 1;
+		}
 		if (n == 1 && which == CLOCK_STALE && !i) count = counts[0][0];
 		if (n == 1 && which == CLOCK_STUCK) count = counts[1][0];
 		*reg(GCC + GCC_MEASURE_STATUS) = MEASURE_DONE | count;
@@ -1603,11 +1621,11 @@ runtime_clock_write(vm_offset_t address, uint32_t value)
 		CHECK(ring[at] == 0x60041e && hfi_ring_used(boot_cursor(0)) == 8, "valid unread first command");
 		at = (at + 4) % HFI_RING_WORDS;
 	}
-	CHECK(n <= 2 && at <= HFI_RING_WORDS - 4 && q->write == (at + 4) % HFI_RING_WORDS,
-	    "one four-word request per bell, at most one return to the floor");
-	if (at > HFI_RING_WORDS - 4 || n > 2) return;
-	unsigned level = n == 1 && which != CLOCK_FLOOR ? 2 : 1;
-	CHECK(ring[at] == (n == 1 ? 0x60041eu : 0x70041eu) && ring[at + 1] == 1 &&
+	CHECK(n <= limit && at <= HFI_RING_WORDS - 4 && q->write == (at + 4) % HFI_RING_WORDS,
+	    "one four-word request per bell, no retries");
+	if (at > HFI_RING_WORDS - 4 || n > limit) return;
+	unsigned level = which == CLOCK_SWEEP ? sweep[n-1] : n == 1 && which != CLOCK_FLOOR ? 2 : 1;
+	CHECK(ring[at] == (((5u + n) << 20) | 0x41eu) && ring[at + 1] == 1 &&
 	    ring[at + 2] == level && ring[at + 3] == 255, "runtime request %u for level %u", n, level);
 	if (which == CLOCK_PANIC) {
 		hakios_adreno_quiesce();
@@ -1644,7 +1662,9 @@ runtime_clock(enum clock_case which)
 	struct gpu_opp_v1 boot = gpu_opp;
 	speed_bin = which == CLOCK_BAD_BIN ? 255 : 2;
 	alioth_hfi_watch = false;
-	boot_args = which == CLOCK_LOAD ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=2" :
+	boot_args = which == CLOCK_SWEEP ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=5" :
+	    which == CLOCK_TOUCH ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=2 adreno_touch=1" :
+	    (which == CLOCK_LOAD || which == CLOCK_FLOW) ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=2" :
 	    which == CLOCK_FLOOR ? "alioth_gpu_guard=1 adreno_gov=1 adreno_max=1" :
 	    "alioth_gpu_guard=1 adreno_gov=1 adreno_max=2";
 	cmd_model = true;
@@ -1662,7 +1682,79 @@ runtime_clock(enum clock_case which)
 		uint32_t future[] = { 0x31031e, 0x70041e, 0 };
 		answer(future, 3);
 	}
+	if (which == CLOCK_WRAP || which == CLOCK_WRAP_BAD) {
+		hfi_number = HFI_VOTE_LAST;
+		dvfs.epoch.acknowledged = hfi_number;
+		dvfs.epoch.last_us = 200000;
+		dvfs.epoch.command_end = hfi->queue[0].read;
+		dvfs.epoch.answer_end = hfi->queue[1].read;
+		if (which == CLOCK_WRAP_BAD) dvfs.epoch.answer_end ^= 4;
+	}
 	unsigned period = runtime_clock_tick(250);
+	if (which == CLOCK_SWEEP) {
+		CHECK(!clock_test.bells && period == 50, "baseline only");
+		for (unsigned i = 0; i < sizeof(sweep) / sizeof(*sweep); i++) {
+			if (i == 4) *reg(0x0c2630dc) = TSENS_VALID | 600;
+			if (i == 6) *reg(0x0c2650c0) = TSENS_VALID | 700;
+			dvfs_ticks += 900000;
+			*done = ++gpu_fence;
+			runtime_clock_tick(300 + i * 50);
+			CHECK(clock_test.bells == i + 1 && dvfs.confirmed == sweep[i] && clock_test.counts[i] == 2,
+			    "two clock counts and a confirmed row at step %u", i);
+		}
+		CHECK(!dvfs_blocked && dvfs.policy.locked && dvfs.confirmed == 1 && logged("fallback=1"),
+		    "hard trip locks to a measured floor despite heavy load");
+		*reg(0x0c2630dc) = *reg(0x0c2650c0) = TSENS_VALID | 400;
+		dvfs_ticks += 900000;
+		runtime_clock_tick(650);
+		CHECK(clock_test.bells == 7 && dvfs.confirmed == 1 && canary_whole(), "no rearm on cooling");
+		return;
+	}
+	if (which == CLOCK_WRAP_BAD) {
+		CHECK(!clock_test.bells && dvfs.policy.locked && hfi_number == HFI_VOTE_LAST,
+		    "no vote after ambiguous wrap");
+		return;
+	}
+	if (which == CLOCK_WRAP) {
+		CHECK(clock_test.bells == 1 && hfi_number == 6 && dvfs.epoch.acknowledged == 6 &&
+		    logged("rollover previous=4093 next=6") && dvfs.confirmed == 2, "reply verified across epoch");
+		return;
+	}
+	if (which == CLOCK_FLOW) {
+		gpu_fence = 4;
+		dvfs_ticks += 900000;
+		runtime_clock_tick(300);
+		CHECK(!clock_test.bells, "no progress yet");
+		dvfs_ticks += 1000;
+		runtime_clock_tick(350);
+		CHECK(!clock_test.bells, "never reward a stalled queue");
+		*done = 2;
+		runtime_clock_tick(400);
+		CHECK(clock_test.bells == 1 && dvfs.confirmed == 2 && logged("advance=1 full=1 touch=0"),
+		    "backlog with progress can promote between submissions");
+		*done = 4;
+		runtime_clock_tick(450);
+		runtime_clock_tick(500);
+		CHECK(clock_test.bells == 2 && dvfs.confirmed == 1 && !dvfs.policy.locked, "idle releases the vote");
+		return;
+	}
+	if (which == CLOCK_TOUCH) {
+		uint64_t half;
+		nanoseconds_to_absolutetime(500 * NSEC_PER_MSEC, &half);
+		CHECK(!dvfs_recent(0, 0) && !dvfs_recent(2, 1) && !dvfs_recent(1, 1 + half) &&
+		    dvfs_recent(1, half), "half-second real touch window, no boot or future event");
+		cmd_us = 251000;
+		CHECK(alioth_runtime_new_touch() && !clock_test.bells, "no finger yet");
+		physical_touch = mach_absolute_time();
+		CHECK(alioth_runtime_new_touch() && clock_test.bells == 1 && dvfs.confirmed == 2 && logged("touch=1"),
+		    "first active submission boosts within the timer interval");
+		runtime_clock_tick(300);
+		physical_touch = 0;
+		runtime_clock_tick(350);
+		runtime_clock_tick(400);
+		CHECK(clock_test.bells == 2 && dvfs.confirmed == 1 && !dvfs.policy.locked, "release after idle");
+		return;
+	}
 	if (which == CLOCK_LATE || which == CLOCK_PREFILLED) {
 		CHECK(!clock_test.bells && hfi_number == 5 && dvfs.policy.locked && !dvfs_blocked && dvfs.confirmed == 1,
 		    "stale sensor or pre-filled answer cannot publish any command");
@@ -1740,6 +1832,11 @@ static void dvfs_unread(void) { runtime_clock(CLOCK_UNREAD); }
 static void dvfs_late(void) { runtime_clock(CLOCK_LATE); }
 static void dvfs_prefilled(void) { runtime_clock(CLOCK_PREFILLED); }
 static void dvfs_ring(void) { runtime_clock(CLOCK_RING); }
+static void dvfs_touch(void) { runtime_clock(CLOCK_TOUCH); }
+static void dvfs_flow(void) { runtime_clock(CLOCK_FLOW); }
+static void dvfs_wrap(void) { runtime_clock(CLOCK_WRAP); }
+static void dvfs_wrap_bad(void) { runtime_clock(CLOCK_WRAP_BAD); }
+static void dvfs_sweep(void) { runtime_clock(CLOCK_SWEEP); }
 static void dvfs_fixed(void) { runtime_clock(CLOCK_FIXED); }
 static void dvfs_floor(void) { runtime_clock(CLOCK_FLOOR); }
 static void dvfs_load(void) { runtime_clock(CLOCK_LOAD); }
@@ -2043,6 +2140,11 @@ main(int argc, char **argv)
 		{ "dvfs_late", dvfs_late },
 		{ "dvfs_prefilled", dvfs_prefilled },
 		{ "dvfs_ring", dvfs_ring },
+		{ "dvfs_touch", dvfs_touch },
+		{ "dvfs_flow", dvfs_flow },
+		{ "dvfs_wrap", dvfs_wrap },
+		{ "dvfs_wrap_bad", dvfs_wrap_bad },
+		{ "dvfs_sweep", dvfs_sweep },
 		{ "dvfs_mismatch", dvfs_mismatch }, { "dvfs_stuck", dvfs_stuck },
 		{ "dvfs_no_floor", dvfs_no_floor }, { "dvfs_panic", dvfs_panic },
 		{ "hfi_ack_trace", hfi_ack_trace }, { "gpu_opp_race", gpu_opp_race },
