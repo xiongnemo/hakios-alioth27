@@ -17,6 +17,7 @@ section 时，`tools/boards.py check` 拒绝它；`tools/boards.py status NAME` 
 | `battery-fg-gen4` | `spmi { }` | `fuel-gauge { }`：`charge`、`info`、`charger`、`usb` | `battery=1` |
 | `buttons-pmic` | `spmi { }` | `buttons { }`：`pon`、`volume-up` | `buttons=1` |
 | `adsp` | `rpmh { }`；`ipc { }` | `adsp { }`：`firmware`、`memory`、`memory-size` | `adsp=1` |
+| `slpi` | `rpmh { }`；`ipc { }` | `slpi { }`：`firmware`、`memory`、`memory-size` | `slpi=1 sensors=1 slpi_step=1`（只看不启动） |
 | `touch-goodix` | `pins { }`；`clocks { }`；`rpmh { }` | `touch { }`：`serial-engine`、`clocks`、`vote-register`、`votes`、`bus-pins`、`interrupt`、`reset`、`io-supply`、`analog-enable`、`vendor-pins`、`coordinates` | `touchscreen=1` |
 | `touch-ft3658u` | `pins { }`；`clocks { }`；`rpmh { }` | `touch { }`：`serial-engine`、`clocks`、`vote-register`、`votes`、`bus-pins`、`interrupt`、`reset`、`io-supply`、`analog-supply` | `touchscreen=1` |
 | `speaker-aw88261` | `pins { }`；`clocks { }`；`rpmh { }`；`smmu { }`：`audio-stream` | `speaker { }`：`sda`、`scl`、`addresses`、`interrupts`、`sound-pins`、`sound-function` | `speaker_probe=N` 只观察；`sound=N` 配合 `adsp=1` |

@@ -19,6 +19,8 @@
 	// and spmi { } in the SoC file
 	// buttons-pmic    power and volume keys on the PMIC through the SPMI arbiter (buttons=1); needs buttons { },
 	// and spmi { } in the SoC file
+	// slpi            the sensor DSP of an SM8250 (slpi=1 sensors=1 slpi_step=1 looks); needs slpi { }, and rpmh { } and
+	// ipc { } in the SoC file
 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
 	// display-scan    a command-mode panel: frames are written ahead of its readout, read from the DSI
 	// interface's counters (fb_scan); needs intf1 in the SoC file's display { }
@@ -72,6 +74,14 @@
 		//                              // rtc@6000 of the PM8150 / PM8250 / PM8998 before it (0x060), on the slave its
 		//                              // PMIC is (qcom,pmk8350@0: 0)
 		// name = "the PMK8350's RTC";  // for the log
+	// };
+
+	// The sensor DSP, for the feature "slpi": a chip that has one apart from the audio DSP (qcom,ssc@5c00000). Only looked
+	// at so far (board/slpi.c): nothing is loaded and the DSP is not started.
+	// slpi {
+		// firmware = "fw";             // the root's directory with the DSP's image (slpi.mdt and its parts)
+		// memory = <0x88c00000>;       // its reserved memory: the reserved-memory node pil_slpi_region
+		// memory-size = <0x02f00000>;
 	// };
 
 	// The fuel gauge of the charger's PMIC, for the feature "battery-fg-gen4": a phone whose tree has a qcom,fg-gen4
