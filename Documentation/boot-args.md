@@ -49,7 +49,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `gpu_cached` | gpu_cached=1 uses ordinary CPU cacheable buffers and rules out the private-page experiment. |
 | `gpu_exact` | gpu_exact=0: the core does not wait to be idle before it notes the time |
 | `gpu_full_tables` | gpu_full_tables=1 lets the shared 3D context grow to 1804 SMMU tables on demand (the alioth default, 43296 bytes for the index plus up to 3120 KiB for extra tables), allowing 32 buffers of 48 MiB and a 4x depth texture on alioth where only 17 buffers fit with gpu_full_tables=0 (1024 tables, the defa… |
-| `gpu_llc` | gpu_llc=1 tries the K40 GPU cache for driver-owned write-combined buffers only (off by default). |
+| `gpu_llc` | gpu_llc=1 gives the K40's GPU its slices of the system cache, for driver-owned write-combined buffers only (the K40's board.dts asks for it; 0: not). |
 | `gpu_llc_probe` | gpu_llc_probe=1 takes a read-only snapshot on the K40 after context 0 is up. |
 | `gpu_log` | gpu_log=1: a line for every submission and the time the core spent on it |
 | `gpu_log_hz` | gpu_log_hz=1 K40 with exact timings and GPU logging, report the last verified Hz per compositor job (0 if uncertain, off by default). |

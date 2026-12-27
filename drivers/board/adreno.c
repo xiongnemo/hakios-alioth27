@@ -3085,8 +3085,8 @@ kll_probe(void)
 }
 
 /*
- * Boot-arg gpu_llc=1 tries the K40 GPU cache for driver-owned write-combined buffers only (off by default).
- * First inspect the idle banks in a different boot with gpu_llc_probe=1.
+ * Boot-arg gpu_llc=1 gives the K40's GPU its slices of the system cache, for driver-owned write-combined buffers only
+ * (the K40's board.dts asks for it; 0: not). On another board inspect the idle banks first, in a boot with gpu_llc_probe=1.
  * No overrides of the XBL page-walk route, no changes to CPU mappings,
  * the ring, fences, scanout, imported memory, or any other context.
  * Kona llcc-kona.c and llcc-slice.c, adreno_a6xx.c's SMMU-v500 branch,
