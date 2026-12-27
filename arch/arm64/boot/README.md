@@ -71,6 +71,7 @@ as when it was one file.
 | `src/ufs_service.c` | `ufs=2`, the service itself: the storage's units and partitions listed, the kernel's requests answered. |
 | `src/charger_start.c` | The firmware's charger protocols found, the first reading (`charger.c` reads). |
 | `src/othercore_start.c` | The kernel on another core: started through the firmware's power interface, watched. |
+| `src/alioth_tcs.c` | On alioth, `alioth_tcs=1` with the SoC watchdog and the kernel on another core records APPS DRV2 immediately before handoff and after normal return. Off by default. |
 | `src/watchdog.c` | The hypervisor's watchdog. |
 | `src/exception.c` | A fault of the loader into the log instead of onto the screen. |
 | `src/payload.c` | The payload: kernel, images and boot arguments, found and taken apart. |
@@ -85,6 +86,13 @@ as when it was one file.
 | `src/download.c` | Where a download over USB goes, and how much of it fits. |
 | `src/commands.c` | The commands taken over USB. |
 | `src/ramfb.c` | QEMU's display in the shape of the phone's screen. |
+
+The optional alioth snapshot reads only the existing device mapping. It checks the two ACTIVE
+sets twice, without clearing interrupts or writing any votes. Look for `alioth-tcs: before` and
+`alioth-tcs: after` with `stable=1 valid=1` in the loader log. A zero status means busy. A set
+trigger (bit 24 of control), an enabled command, a wait mask or a pending ACTIVE interrupt
+needs investigation. An empty idle set may retain bit 16 of control. A skipped or unstable
+sample is inconclusive. The log cannot establish voltages or what survives a reset.
 
 `workbench/loader_test.c` runs the parts that are plain C (`base.c`, `devicetree.c`, `identity_given.c`, `nvram.c`,
 `payload.c`, `unit.c`) on the host, and `workbench/loader_window_test.c`, `loader_download_test.c`, `loader_dsu_test.c` and

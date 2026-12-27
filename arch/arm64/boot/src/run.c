@@ -32,6 +32,8 @@ entropy(uint8_t *out, unsigned length)
  */
 static int starts_with(const char *s, const char *prefix);
 
+#include "alioth_tcs.c"
+
 /*
  * A core of the last kernel the firmware still says is on (the check at the end of run_kernel()): it runs that kernel's
  * code in the window the next kernel would be copied into, and would run the new one's bytes as its own. No kernel is
@@ -760,6 +762,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}
+	/* Only the USB bench with the loader still on its own core. */
+	int observe_tcs = checkpoint != CHECKPOINT_SELFTEST && kernel_mpidr != this_mpidr &&
+	    alioth_tcs_wanted(ba->commandLine) && alioth_tcs_log("before");
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
@@ -919,6 +924,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			set_result("early-exception", 0, loader_ctx[CTX_ELR]);
 			klog_len = klog_len > (1u << 20) ? 0 : klog_len;
 		} else {
+			if (observe_tcs && !cores_left_on && wdt_armed == WDT_SOC) {
+				(void)alioth_tcs_log("after");
+			}
 			set_result("returned", klog_len, 0);
 		}
 		if (klog != NULL && !IN_RAM((uint64_t)(uintptr_t)klog, klog_len)) {

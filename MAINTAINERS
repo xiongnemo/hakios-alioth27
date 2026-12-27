@@ -263,6 +263,7 @@ F:	bench
 F:	build.config.bench
 T:	workbench/loader_test.c
 T:	workbench/loader_window_test.c
+T:	workbench/loader_tcs_test.c
 T:	workbench/loader_watchdog_test.c
 T:	workbench/loader_download_test.c
 T:	workbench/loader_dsu_test.c
