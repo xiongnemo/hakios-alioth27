@@ -139,9 +139,9 @@
  *   wifi_prefer5=0     alioth with wifi=1, do not favour 5 GHz by 15 dB for an unpinned join (default on: a router
  *                      that steers to 5 GHz refuses and drops a phone on its 2.4 GHz).
  *                      Only association refusal allows trying up to three more cached candidates.
- *   wifi_hold_eapol=1  the handshake's first message, when it comes before the driver knows of the association, is
- *                      answered once it does (default on alioth, 0: at once; an early answer can lose the last message
- *                      and the network drops the phone after 3 s).
+ *   wifi_m4_ack=1      the keys go to the radio once the access point has acknowledged the handshake's last message
+ *                      (default on alioth, 0: after a fixed 30 ms; a message still queued then leaves ciphered, and the
+ *                      network drops the phone after 3 s).
  *   wifi_mimo=1        alioth with wifi=1, opt in to two RX streams if supported (default off).
  *   wifi_ht_ampdu=N    alioth with wifi=1, 1/2/3 select 16/32/64 KiB HT aggregates. Default 0 keeps the driver value.
  *   wifi_ba=1          block ack: the access point's requests to send aggregates are answered
@@ -369,7 +369,7 @@ alioth_station_option(const struct hakios_board *b, const char *name)
 	if (!strcmp(name, "wifi_prefer5")) {
 		return !PE_parse_boot_argn("wifi_prefer5", &v, sizeof(v)) || v == 1;
 	}
-	if (!strcmp(name, "wifi_hold_eapol")) {
+	if (!strcmp(name, "wifi_m4_ack")) {
 		return 1;
 	}
 	if (!strcmp(name, "wifi_mimo")) {
@@ -402,11 +402,11 @@ hakios_wifi_option(const char *name)
 	if (strcmp(name, "wifi_ending") == 0) {
 		return ending;                  /* (for the driver's start: it is cut short, see hakios_wifi_stop()) */
 	}
-	if (!strcmp(name, "wifi_hold_eapol") && PE_parse_boot_argn("wifi_hold_eapol", &value, sizeof(value))) {
+	if (!strcmp(name, "wifi_m4_ack") && PE_parse_boot_argn("wifi_m4_ack", &value, sizeof(value))) {
 		return value == 1;
 	}
 	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu") || !strcmp(name, "wifi_prefer5") ||
-	    !strcmp(name, "wifi_hold_eapol") || !strcmp(name, "wifi_irq_stats")) {
+	    !strcmp(name, "wifi_m4_ack") || !strcmp(name, "wifi_irq_stats")) {
 		return alioth_station_option(hakios_board(), name);
 	}
 	if (on_pcie() && qca_option(name, &value)) {

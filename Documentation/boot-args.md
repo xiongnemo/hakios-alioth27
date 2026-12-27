@@ -518,12 +518,12 @@ beside the code, so the file named in each heading has the full explanation.
 | `wifi_dirty` | A kernel that ends otherwise (or with wifi_dirty=1) leaves its match register for the stream valid, and a second one for the same stream is a conflict to the SMMU: the next kernel takes that one over, with its context, instead of adding one -- the stream sent to fault at once, as the tables it leads… |
 | `wifi_file` | wifi_file=0 with wifi=1: the network of fw/network is not joined at the start |
 | `wifi_fine` | wifi_fine=1 such a step waits like that before every single write and call |
-| `wifi_hold_eapol` | wifi_hold_eapol=1 the handshake's first message, when it comes before the driver knows of the association, is answered once it does (default on alioth, 0: at once; an early answer can lose the last message and the network drops the phone after 3 s). |
 | `wifi_ht_ampdu` | wifi_ht_ampdu=N alioth with wifi=1, 1/2/3 select 16/32/64 KiB HT aggregates. |
 | `wifi_irq_stats` | wifi_irq_stats=1 on alioth with wifi=1 and wifi_irq set to 1 or 2, report IRQs, MHI events and CPU time every 10 s (default off). |
 | `wifi_listen` | wifi_listen=S how long step 14 waits for the Wi-Fi firmware's service (default 3) |
 | `wifi_loud` | (wifi_loud=1 with it: nothing is kept back, for looking into a start that goes wrong.) The rest of this comment is about the steps one by one, wifi_step=N, which is how all this was found out. |
 | `wifi_lx` | With wifi_lx=2 and wifi_smmu=2, 100 words of ring set-up go into the registers of copy engines 0, 1, 2, 3, 4, 5 and 7 without an abort, 510 buffers are posted on each of the three receiving rings, and 9 ms later the firmware's first message is in a buffer of copy engine 2: HTC's "ready" (2 credits o… |
+| `wifi_m4_ack` | wifi_m4_ack=1 the keys go to the radio once the access point has acknowledged the handshake's last message (default on alioth, 0: after a fixed 30 ms; a message still queued then leaves ciphered, and the network drops the phone after 3 s). |
 | `wifi_mac` | wifi_mac=A the radio's own address for the driver (hakios_wifi_radio_address() below; bench takes it from a file that is not in the repository) |
 | `wifi_mimo` | wifi_mimo=1 alioth with wifi=1, opt in to two RX streams if supported (default off). |
 | `wifi_new` | wifi_new=K steps K and later have not been seen to work (default: the last one) |

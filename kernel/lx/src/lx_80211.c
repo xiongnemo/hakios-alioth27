@@ -36,7 +36,6 @@
 #include "lx_ht.h"
 #include "lx_wpa.h"
 #include "lx_prefer.h"
-#include "lx_held.h"
 
 /* the noise floor ath11k measures every signal against (ATH11K_DEFAULT_NOISE_FLOOR): it reports a signal as an SNR above it */
 #define LX_NOISE_FLOOR  (-95)
@@ -113,7 +112,9 @@ struct lx_radio {
 	struct lx_wpa wpa;
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
-	struct lx_held held;			/* its first message, come before the driver knew of the association */
+	/* the handshake's message 4 on its way, and what became of it: 0 not known yet, 1 acknowledged, 2 not (frame_done()) */
+	struct sk_buff *message4;
+	volatile int message4_fate;
 	struct work_struct group_work;		/* a new group key, later on */
 	/*
 	 * ... and the key it is to give, copied under lx_os_lock() as it came: the receive path writes the handshake's state
@@ -516,9 +517,31 @@ linuxkpi_ieee80211_handle_wake_tx_queue(struct ieee80211_hw *hw, struct ieee8021
 {
 }
 
+/*
+ * A frame the driver is done with: if it is message 4 of the handshake, the join is told whether the access point
+ * acknowledged it (station_join_once() gives the keys to the driver only then: see there).
+ */
+static void
+frame_done(struct ieee80211_hw *hw, struct sk_buff *skb, bool acknowledged)
+{
+	struct lx_radio *radio = radio_of(hw);
+
+	if (skb == NULL || skb != radio->message4) {
+		return;
+	}
+	lx_os_lock();
+	if (skb == radio->message4) {
+		radio->message4 = NULL;
+		radio->message4_fate = acknowledged ? 1 : 2;
+		lx_os_wakeup(&radio->message4_fate);
+	}
+	lx_os_unlock();
+}
+
 void
 linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)
 {
+	frame_done(hw, skb, (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_STAT_ACK) != 0);
 	dev_kfree_skb_any(skb);
 }
 
@@ -526,6 +549,7 @@ void
 linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_status *status)
 {
 	if (status->skb != NULL) {
+		frame_done(hw, status->skb, (IEEE80211_SKB_CB(status->skb)->flags & IEEE80211_TX_STAT_ACK) != 0);
 		dev_kfree_skb_any(status->skb);
 	}
 }
@@ -533,6 +557,7 @@ linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_st
 void
 linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int status)
 {
+	frame_done(hw, skb, false);
 	dev_kfree_skb_any(skb);
 }
 
@@ -775,9 +800,12 @@ management(struct lx_radio *radio, uint8_t *frame, unsigned kind)
 	return (frame + 24);
 }
 
-/* An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it, and ciphers it once there is a key. */
+/*
+ * An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it, and ciphers it once there is a key.
+ * message4: it is the handshake's message 4, whose fate the join waits for (frame_done()).
+ */
 static bool
-ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
+ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length, bool message4)
 {
 	struct sk_buff *skb;
 	uint8_t *bytes;
@@ -791,6 +819,12 @@ ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
 	radio->sent++;
 	radio->sent_at = lx_os_nanoseconds();
+	if (message4) {
+		lx_os_lock();
+		radio->message4 = skb;
+		radio->message4_fate = 0;
+		lx_os_unlock();
+	}
 	frame_send(radio, skb);
 	return (true);
 }
@@ -829,15 +863,16 @@ to_ethernet(struct sk_buff *skb, bool cipher_header_gone)
 	return (true);
 }
 
-/* A message of the handshake from the access point, answered; the keys are for join() to give to the driver. */
+/* A message of the handshake from the access point: answered at once; the keys are for join() to give to the driver. */
 static void
-handshake_answer(struct lx_radio *radio, const uint8_t *frame, unsigned length)
+handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
 	uint8_t reply[14 + LX_WPA_REPLY_MOST];
 	unsigned reply_length = 0;
 	const char *why = "";
 	int said;
 
+	radio->eapol++;
 	if (radio->sta == NULL || memcmp(frame + 6, radio->target.address, ETH_ALEN) != 0) {
 		return;
 	}
@@ -847,7 +882,8 @@ handshake_answer(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 		memcpy(reply + 6, radio->vif->addr, ETH_ALEN);
 		reply[12] = 0x88;
 		reply[13] = 0x8e;
-		ethernet_send(radio, reply, 14 + reply_length);
+		/* (message 3 sent again before the join is through: its answer is a message 4 like the first) */
+		ethernet_send(radio, reply, 14 + reply_length, said == LX_WPA_KEYS || (said == LX_WPA_AGAIN && !radio->joined));
 	}
 	printf("lx: the handshake: a message of %u bytes from the access point: %s%s\n", length - 14, said == LX_WPA_ANSWER ?
 	    "its first; answered with ours (message 2)" : said == LX_WPA_KEYS ? "its second, SIGNED WITH THE KEY WE HAVE TOO, and "
@@ -876,43 +912,6 @@ handshake_answer(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 		}
 		lx_os_wakeup(&radio->handshake);
 		lx_os_unlock();
-	}
-}
-
-/* A message of the handshake as it comes in: answered at once, but for one before the driver knows of the association. */
-static void
-handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
-{
-	bool early;
-
-	radio->eapol++;
-	lx_os_lock();
-	early = lx_held_keep(&radio->held, frame, length);
-	lx_os_unlock();
-	if (!early) {
-		handshake_answer(radio, frame, length);
-	}
-}
-
-/* The driver knows of the association: what the access point has sent of the handshake is answered (lx_held.h) */
-static void
-handshake_release(struct lx_radio *radio)
-{
-	uint8_t frame[sizeof(radio->held.frame)];
-	unsigned length, answered = 0;
-
-	for (;;) {
-		lx_os_lock();
-		length = lx_held_take(&radio->held, frame);
-		lx_os_unlock();
-		if (length == 0) {
-			break;
-		}
-		handshake_answer(radio, frame, length);
-		answered++;
-	}
-	if (answered != 0) {
-		lx_tell("lx: the access point began the handshake before the driver knew of the association: answered now\n");
 	}
 }
 
@@ -2007,9 +2006,8 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what, in
 	radio->wpa.target_rsn = e;
 	radio->wpa.target_rsn_length = e != NULL ? 2u + e[1] : 0;
 	radio->handshake = LX_WPA_NOTHING;
-	lx_os_lock();
-	lx_held_start(&radio->held, lx_os_option("wifi_hold_eapol") == 1);
-	lx_os_unlock();
+	radio->message4 = NULL;
+	radio->message4_fate = 0;
 	printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
 	    name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
 
@@ -2150,7 +2148,6 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what, in
 
 	/* the handshake: the access point begins it; its messages come in as frames and are answered where they come in */
 	began = lx_os_nanoseconds();
-	handshake_release(radio);
 	lx_os_lock();
 	/*
 	 * (A message that is not good does not end the wait: it may be a forged frame, and a frame that fails its check is discarded
@@ -2171,7 +2168,33 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what, in
 		error = EAUTH;
 		goto out;
 	}
-	lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
+	/*
+	 * Message 4 has to have left -- unciphered -- before there is a key to cipher with: the keys go to the driver once the
+	 * access point has acknowledged it (frame_done()). Not acknowledged: the access point sends message 3 again and it is
+	 * answered again, up to 2 s; no word of it at all: 500 ms. With a fixed 30 ms (wifi_m4_ack=0) a message 4 still queued
+	 * when the key came left ciphered, and the access point, with no key yet to read it with, dropped a Redmi K40 3 s after
+	 * the join with reason 15 (its handshake timed out): the 16.5 port in 2026-10, cured by this, and this one on 2026-12-28,
+	 * in both of the joins of fourteen whose handshake was through before the driver was done with the association.
+	 */
+	if (lx_os_option("wifi_m4_ack") == 1) {
+		unsigned long long waited = lx_os_nanoseconds();
+		int fate;
+
+		lx_os_lock();
+		while (radio->message4_fate != 1 && lx_os_nanoseconds() - waited < 2000000000ull &&
+		    !(radio->message4_fate == 0 && lx_os_nanoseconds() - waited >= 500000000ull)) {
+			lx_os_sleep(&radio->message4_fate, 20 * 1000000ull);
+		}
+		fate = radio->message4_fate;
+		radio->message4 = NULL;
+		lx_os_unlock();
+		lx_tell("lx: message 4 %s (%llu ms waited)\n", fate == 1 ? "acknowledged by the access point" : fate == 2 ?
+		    "NOT ACKNOWLEDGED, nor an answer to message 3 sent again" : "never reported by the driver",
+		    (lx_os_nanoseconds() - waited) / 1000000ull);
+		lx_pause_ms(5);
+	} else {
+		lx_pause_ms(30);
+	}
 	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 16, 0, true, &ret);
 	explicit_bzero(radio->wpa.pairwise, sizeof(radio->wpa.pairwise));	/* (the driver's now: no handshake after this one) */
 	if (ret == 0) {
@@ -2332,7 +2355,7 @@ lx_station_send(const unsigned char *frame, unsigned long length)
 		radio->told_arp++;
 		frame_told("sent", frame, (unsigned)length, 0);
 	}
-	error = ethernet_send(radio, frame, (unsigned)length) ? 0 : ENOBUFS;
+	error = ethernet_send(radio, frame, (unsigned)length, false) ? 0 : ENOBUFS;
 	station_done(radio);
 	return (error);
 }
