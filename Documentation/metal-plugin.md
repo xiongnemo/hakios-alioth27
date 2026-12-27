@@ -76,6 +76,37 @@ a failed start and shutdown return `ENOENT`. A successful reading is immutable
 across recovery. Reading issues no new hardware requests. Compare words 4 and 5
 after accounting for units. A difference between them remains visible.
 
+### Observing the 305 MHz request on alioth
+
+Add `alioth_gpu_guard=1 alioth_hfi_trace=1 alioth_hfi_watch=1` to a GPU boot.
+The watch is off by default and needs all three switches. It shares the
+250 ms guard timer and its sensor readings. The synchronous first callback
+runs before the service publishes the startup record and is excluded.
+
+Every 10 s the `alioth_hfi_watch=1` line counts each callback in that
+window once. Check `samples = ready + busy + queued + invalid` against the
+adjacent guard summary. `longest_unready` counts the longest consecutive
+run of non-ready samples within that window. Use the guard's `max_gap_ms`
+and `late` to check for delays.
+
+* `ready` requires two valid temperatures within 1 s of the previous callback,
+  the confirmed level 1 startup record and a measured clock rounding to
+  305 MHz, no hangs, recovery or dropped submissions, a completed nonzero
+  last fence and three stable empty HFI queues. The next four-word header
+  after the five startup requests must fit in a private copy of the state.
+* `busy` means the last submitted fence is still outstanding.
+* `queued` means the fence finished and at least one stable queue holds data.
+* `invalid` includes incomplete or late readings, missing startup evidence,
+  no submission yet, a GPU fault, malformed or moving queue indices and
+  an unexpected sequence number.
+
+Normal stop, recovery and the observer share the service lock. Panic
+disarms the observer without waiting for it. The watch reads the retained
+fence and HFI memory, leaves every packet and queue index alone, and never
+rings the doorbell. Two snapshots cannot detect a complete producer lap.
+A ready sample proves neither the current speed nor that firmware would
+accept a request. No request is submitted and no frequency changes.
+
 ## The pieces
 
 | Piece | Where | What it does |

@@ -613,9 +613,9 @@ static void
 alioth_guard_window(void)
 {
 	watch_tsens = core_is_on = core_runs = gmu_talks = true;
-	boot_args = "alioth_gpu_guard=1";
+	boot_args = "alioth_gpu_guard=1 alioth_hfi_trace=1";
 	alioth_gpu_temp_start(&sensor_board);
-	CHECK(hakios_alioth_gpu_guard_requested() && !alioth_guard_tick(0) && !tsens_reads,
+	CHECK(!alioth_hfi_watch && hakios_alioth_gpu_guard_requested() && !alioth_guard_tick(0) && !tsens_reads,
 	    "the GPU has yet to be kept");
 	gpu_kept = true;
 	boot_ack_level = 1;
@@ -657,7 +657,8 @@ static void
 alioth_guard_unmeasured(void)
 {
 	watch_tsens = gpu_kept = core_is_on = core_runs = gmu_talks = true;
-	boot_args = "alioth_tsens=1 alioth_gpu_guard=1";
+	board = "alioth";
+	boot_args = "alioth_tsens=1 alioth_gpu_guard=1 alioth_hfi_trace=1 alioth_hfi_watch=1";
 	boot_ack_level = 1;
 	core_khz = 305000;
 	boot_core_hz = MEASURE_FAILED;
@@ -666,10 +667,13 @@ alioth_guard_unmeasured(void)
 	    "a request and ACK alone are not a measured clock");
 	hakios_adreno_minute();
 	CHECK(logged("alioth_tsens=1: gpuss-0=n/a") && tsens_maps == 2, "both options share the mappings");
+	CHECK(alioth_hfi_watch && alioth_guard_tick(10001) == 250 &&
+	    logged("alioth_hfi_watch=1: samples=1 ready=0 busy=0 queued=0 invalid=1 longest_unready=1"),
+	    "missing readings never produce a candidate");
 	unsigned reads = tsens_reads;
 	cx_off = true;
 	hakios_adreno_quiesce();
-	CHECK(!hakios_alioth_gpu_guard_requested() && !alioth_guard_tick(1000) && tsens_reads == reads &&
+	CHECK(!hakios_alioth_gpu_guard_requested() && !alioth_guard_tick(10251) && tsens_reads == reads &&
 	    !tsens_other && !write_count, "panic quiesce disarms without waiting for the GPU lock");
 }
 
@@ -848,7 +852,9 @@ queues(void)
 	phone();
 	step = newest_step = 17;
 	hfi = calloc(1, HFI_QUEUE_AT(HFI_QUEUES));
+	hfi->queues = hfi->active_queues = HFI_QUEUES;
 	for (unsigned i = 0; i < HFI_QUEUES; i++) {
+		hfi->queue[i].status = 1;
 		hfi->queue[i].words = HFI_QUEUE_WORDS;
 	}
 }
@@ -1127,23 +1133,6 @@ boot_cursor(unsigned which)
 	return (struct hfi_cursor){ .words = q->words, .read = q->read, .write = q->write };
 }
 
-/* Plan a header in a private copy only. There is no runtime vote here. The
- * initial measurement cannot prove the current clock or permission to vote. */
-static bool
-floor_preflight(struct hfi_transaction *plan, uint64_t now)
-{
-	if (plan->state != HFI_TX_IDLE || __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) != OPP_READY ||
-	    gpu_opp.boot_index != 1 ||
-	    gpu_opp.requested_khz != ALIOTH_GPU_FLOOR_KHZ || ((uint64_t)gpu_opp.measured_hz + 500000) / 1000000 != 305 ||
-	    !gpu_kept || !core_runs || !core_is_on || !gmu_runs || !gmu_talks || gpu_gx_lost ||
-	    gpu_recoveries || gpu_hangs || !hakios_gpu_done(hakios_gpu_last()) ||
-	    hfi_ring_used(boot_cursor(0)) || hfi_ring_used(boot_cursor(1)) || hfi_ring_used(boot_cursor(2))) {
-		return false;
-	}
-	*plan = (struct hfi_transaction){ .issued = hfi_number };
-	return hfi_tx_begin(plan, true, boot_cursor(0), HFI_GX_BW_PERF_VOTE, 4, now, 1000);
-}
-
 static void
 floor_outcomes(struct hfi_transaction plan)
 {
@@ -1156,7 +1145,7 @@ floor_outcomes(struct hfi_transaction plan)
 		CHECK(false, "unexpected startup reply cursor");
 		return;
 	}
-	CHECK(!floor_preflight(&t, 101) && t.state == HFI_TX_WAIT, "cannot replace a pending request");
+	CHECK(floor_preflight(&t, 101) == HFI_WATCH_INVALID && t.state == HFI_TX_WAIT, "cannot replace a pending request");
 	next.read = next.write = plan.next_write;
 	received.write += 4;
 	ring[at] = 0x31031e;
@@ -1178,7 +1167,7 @@ floor_outcomes(struct hfi_transaction plan)
 	/* Even a future reduction from an already higher level remains unconfirmed
 	 * on timeout. A missing sensor sample cannot justify another submission. */
 	CHECK(alioth_gpu_guard_step(&reduction, hakios_board(), 2, 1, NULL) && reduction.ceiling == 1 &&
-	    !floor_preflight(&t, 1200) && t.state == HFI_TX_EXPIRED, "a requested reduction is not an ACK");
+	    floor_preflight(&t, 1200) == HFI_WATCH_INVALID && t.state == HFI_TX_EXPIRED, "a requested reduction is not an ACK");
 	t = plan;
 	ring[at + 2] = 1;
 	CHECK(hfi_tx_poll(&t, true, 102, received, ring, HFI_RING_WORDS) == HFI_TX_REFUSED, "GMU refusal");
@@ -1189,6 +1178,79 @@ floor_outcomes(struct hfi_transaction plan)
 	received.write += 4;
 	CHECK(hfi_tx_poll(&t, true, 102, received, ring, HFI_RING_WORDS) == HFI_TX_INVALID &&
 	    !hfi_tx_begin(&t, true, next, HFI_PREPARE_SLUMBER, 3, 103, 1000), "ambiguous replies poison this session");
+}
+
+/* Drive the real guard callback after the startup replay. Only the simulated
+ * producers change the counters and queues. The disabled guard stays silent. */
+static void
+hfi_watch_windows(uint32_t *done)
+{
+	struct hfi_cursor a[HFI_QUEUES], b[HFI_QUEUES];
+	struct hfi_transaction plan = { 0 };
+
+	CHECK(hfi_watch_heads(a) && hfi_watch_heads(b), "three active queues");
+	*done = gpu_fence + 1;
+	CHECK(floor_preflight(&plan, 100) == HFI_WATCH_INVALID, "impossible fence");
+	*done = gpu_fence;
+	hfi->active_queues--;
+	CHECK(floor_preflight(&plan, 100) == HFI_WATCH_INVALID, "incomplete queue table");
+	hfi->active_queues++;
+	for (unsigned i = 0; i < HFI_QUEUES; i++) {
+		b[i].read += 4;
+		b[i].write += 4;
+		CHECK(hfi_watch_compare(a, b) == HFI_WATCH_INVALID, "moving empty queue %u", i);
+		b[i] = a[i];
+	}
+	for (unsigned i = 1; i <= 40; i++) {
+		*done = i <= 2 ? gpu_fence - 1 : gpu_fence;
+		*reg(0x0c2630dc) = i == 7 ? 0 : TSENS_VALID | 420;
+		if (i >= 3 && i <= 5) {
+			hfi->queue[i - 3].write += 4;
+		}
+		if (i == 6) {
+			hfi->queue[2].write = HFI_QUEUE_WORDS;
+		}
+		CHECK(!logged("alioth_hfi_watch=1:") && alioth_guard_tick(i * 250) == 250, "no early report");
+		for (unsigned q = 0; q < HFI_QUEUES; q++) {
+			uint32_t expected = i == 6 && q == 2 ? HFI_QUEUE_WORDS : a[q].write + (i == q + 3 ? 4 : 0);
+			CHECK(hfi->queue[q].read == a[q].read && hfi->queue[q].write == expected, "no index changed");
+			hfi->queue[q].write = a[q].write;
+		}
+	}
+	CHECK(logged("alioth_hfi_watch=1: samples=40 ready=33 busy=2 queued=3 invalid=2 longest_unready=7"),
+	    "exclude the first callback, classify each remaining sample once");
+	for (unsigned i = 45; i <= 80; i++) {
+		CHECK(alioth_guard_tick(i * 250) == 250, "guard still running");
+	}
+	CHECK(logged("alioth_hfi_watch=1: samples=36 ready=35 busy=0 queued=0 invalid=1 longest_unready=1"),
+	    "one late sample in a fresh window");
+	CHECK(tsens_reads == 2 * (1 + 40 + 36) + 3 && !tsens_other, "only guard reads, one sensor retried three times");
+	gpu_hangs = 1;
+	CHECK(floor_preflight(&plan, 100) == HFI_WATCH_INVALID, "hang");
+	gpu_hangs = 0;
+	hakios_gpu_submission_dropped();
+	CHECK(floor_preflight(&plan, 100) == HFI_WATCH_INVALID, "submission dropped");
+	gpu_dropped = 0;
+}
+
+static void
+gpu_hfi_watch_off(void)
+{
+	struct hfi_perf_table perf = { 0 };
+	const struct hakios_board *b = opp_fixture(&perf);
+
+	if (!b) return;
+	watch_tsens = gpu_kept = core_is_on = gmu_talks = true;
+	boot_args = "alioth_hfi_watch=1 alioth_hfi_trace=1";
+	alioth_gpu_temp_start(b);
+	CHECK(!alioth_hfi_watch && !tsens_maps, "no guard, no mappings");
+	boot_args = "alioth_gpu_guard=1 alioth_hfi_watch=1";
+	alioth_gpu_temp_start(b);
+	CHECK(!alioth_hfi_watch && alioth_guard_tick(0) == 250 && alioth_guard_tick(10000) == 250 &&
+	    !logged("alioth_hfi_watch=1:"), "the watch also needs startup tracing");
+	cx_off = true;
+	hakios_adreno_quiesce();
+	CHECK(!alioth_guard_tick(10250) && !tsens_other && !write_count, "panic disarms the timer");
 }
 
 static void
@@ -1228,27 +1290,39 @@ gpu_hfi_preflight(void)
 	/* Service callback boundaries. The first timer call precedes OPP_READY. */
 	core_scratch.memory = (vm_offset_t)scratch;
 	core_runs = gpu_kept = true;
+	gpu_health_start(hakios_board());
+	boot_args = "alioth_gpu_guard=1 alioth_hfi_trace=1 alioth_hfi_watch=1";
+	alioth_gpu_temp_start(hakios_board());
+	CHECK(alioth_hfi_watch, "alioth observation explicitly enabled");
 	unsigned before = write_count;
 	memcpy(bytes, (const void *)hfi, sizeof(bytes));
-	CHECK(!floor_preflight(&plan, 100), "service start is still in progress");
+	watch_tsens = true;
+	*reg(0x0c2630dc) = TSENS_VALID | 420;
+	*reg(0x0c2650c0) = TSENS_VALID | 430;
+	CHECK(alioth_guard_tick(0) == 250 && floor_preflight(&plan, 100) == HFI_WATCH_INVALID, "service start is still in progress");
 	gpu_opp_service(true);
+	CHECK(floor_preflight(&plan, 100) == HFI_WATCH_INVALID, "no submission yet");
 	CHECK(!alioth_gpu_guard_step(&guard, hakios_board(), gpu_opp.boot_index, 1, NULL) && guard.ceiling == 1,
 	    "the thermal guard never requests the already active floor");
 	gpu_fence = 1;
-	CHECK(!floor_preflight(&plan, 100), "work in flight");
+	CHECK(floor_preflight(&plan, 100) == HFI_WATCH_BUSY, "work in flight");
 	scratch[GPU_FENCE_AT / 4] = gpu_fence;
-	CHECK(floor_preflight(&plan, 100) && plan.request == 0x60041e && !hfi_ring_used(boot_cursor(0)),
+	CHECK(floor_preflight(&plan, 100) == HFI_WATCH_READY && plan.request == 0x60041e && !hfi_ring_used(boot_cursor(0)),
 	    "an idle sixth header in the model only");
 	floor_outcomes(plan);
+	hfi_watch_windows(&scratch[GPU_FENCE_AT / 4]);
 	gpu_recoveries = 1;
 	scratch[GPU_FENCE_AT / 4] = ++gpu_fence; /* recovery abandons the fence and writes it as done */
 	gpu_timed = gpu_fence;
-	CHECK(hakios_gpu_done(gpu_fence) && !floor_preflight(&blocked, 100), "an abandoned fence does not establish idleness");
+	CHECK(hakios_gpu_done(gpu_fence) && floor_preflight(&blocked, 100) == HFI_WATCH_INVALID,
+	    "an abandoned fence does not establish idleness");
 	CHECK(write_count == before && hfi_number == 5 && !memcmp(bytes, (const void *)hfi, sizeof(bytes)),
 	    "planning never changes the driver's sequence, queue bytes or MMIO");
+	watch_tsens = false;
 	*reg(gbif.base + GBIF_HALT_ACK) = 3;
 	hakios_gpu_stop();
-	CHECK(hfi_number == 6 && !gmu_talks && !gpu_kept && gpu_opp_state == OPP_CLOSED && !floor_preflight(&blocked, 101),
+	CHECK(hfi_number == 6 && !gmu_talks && !gpu_kept && gpu_opp_state == OPP_CLOSED &&
+	    floor_preflight(&blocked, 101) == HFI_WATCH_INVALID,
 	    "real stop still uses sequence six since no extra message was sent");
 	CHECK(hfi_tx_poll(&plan, hakios_gpu_ready(), 102, boot_cursor(1), NULL, 0) == HFI_TX_STOPPED,
 	    "a pending operation sees stop before looking at any reply storage");
@@ -1464,7 +1538,7 @@ main(int argc, char **argv)
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
 		{ "gpu_health", gpu_health },
 		{ "gpu_opp_replies", gpu_opp_replies }, { "gpu_opp_record", gpu_opp_record },
-		{ "gpu_hfi_preflight", gpu_hfi_preflight },
+		{ "gpu_hfi_preflight", gpu_hfi_preflight }, { "gpu_hfi_watch_off", gpu_hfi_watch_off },
 		{ "gpu_opp_race", gpu_opp_race },
 		{ "gpu_opp_reject", gpu_opp_reject }, { "gpu_opp_stop", gpu_opp_stop },
 		{ "map_alioth_defaults", map_alioth_defaults },

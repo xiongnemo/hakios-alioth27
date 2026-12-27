@@ -4294,13 +4294,19 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_memory, CTLTYPE_STRING | CTLFLAG_RD | CT
     "what each program of the GPU holds: its own buffers, the surfaces it draws into, what it keeps; and the surfaces");
 
 /* How far the 3D core has got. */
-bool
-hakios_gpu_done(uint32_t fence)
+static uint32_t
+gpu_completed_fence(void)
 {
 	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
 
 	to_memory((vm_offset_t)word, 4);
-	return (int32_t)(*word - fence) >= 0;
+	return *word;
+}
+
+bool
+hakios_gpu_done(uint32_t fence)
+{
+	return (int32_t)(gpu_completed_fence() - fence) >= 0;
 }
 
 uint32_t
@@ -4691,12 +4697,12 @@ static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: 
  * On this board TSENS1 sensors 1 and 2 belong to cwlan-usr and video-usr.
  */
 static vm_offset_t alioth_gpu_status[2];
-static bool alioth_minute_enabled;
+static bool alioth_minute_enabled, alioth_hfi_watch;
 
 static void
 alioth_gpu_temp_start(const struct hakios_board *b)
 {
-	uint32_t enabled = 0, guard = 0;
+	uint32_t enabled = 0, guard = 0, watch = 0;
 	vm_offset_t first, second;
 	bool minute = PE_parse_boot_argn("alioth_tsens", &enabled, sizeof(enabled)) && enabled == 1;
 	bool poll = PE_parse_boot_argn("alioth_gpu_guard", &guard, sizeof(guard)) && guard == 1;
@@ -4720,6 +4726,8 @@ alioth_gpu_temp_start(const struct hakios_board *b)
 	alioth_gpu_status[0] = first + TSENS_STATUS(15);
 	alioth_gpu_status[1] = second + TSENS_STATUS(8);
 	alioth_minute_enabled = minute;
+	alioth_hfi_watch = poll && PE_parse_boot_argn("alioth_hfi_watch", &watch, sizeof(watch)) && watch == 1 &&
+	    hfi_observe_vote(HFI_GX_BW_PERF_VOTE, 4);
 	__atomic_store_n(&alioth_guard_enabled, poll, __ATOMIC_RELEASE);
 }
 
@@ -4755,9 +4763,115 @@ hakios_alioth_gpu_guard_requested(void)
 	return __atomic_load_n(&alioth_guard_enabled, __ATOMIC_ACQUIRE);
 }
 
-/* Called with gGPULock held, after the service started. Stop and recovery take the
- * same lock. A panic may interrupt us, so only the always-on sensor words are read,
- * never a GMU queue or a register that needs the GPU to stay powered. */
+/*
+ * Boot-arg alioth_hfi_watch=1 with alioth_gpu_guard=1 and alioth_hfi_trace=1
+ * reports 10 s windows of read-only checks for a same-level 305 MHz request
+ * on alioth (default off, no queue updates or runtime votes).
+ */
+enum hfi_readiness { HFI_WATCH_INVALID, HFI_WATCH_BUSY, HFI_WATCH_QUEUED, HFI_WATCH_READY, HFI_WATCH_COUNT };
+
+static bool
+hfi_watch_heads(struct hfi_cursor head[HFI_QUEUES])
+{
+	if (hfi->queues != HFI_QUEUES || hfi->active_queues != HFI_QUEUES) {
+		return false;
+	}
+	for (unsigned i = 0; i < HFI_QUEUES; i++) {
+		const volatile struct hfi_queue *q = &hfi->queue[i];
+		if (q->status != 1) {
+			return false;
+		}
+		head[i] = (struct hfi_cursor){ .words = q->words, .read = q->read, .write = q->write };
+	}
+	return true;
+}
+
+static enum hfi_readiness
+hfi_watch_compare(const struct hfi_cursor *a, const struct hfi_cursor *b)
+{
+	bool queued = false;
+	for (unsigned i = 0; i < HFI_QUEUES; i++) {
+		uint32_t used = hfi_ring_used(a[i]);
+		if (used == HFI_RING_WORDS || hfi_ring_used(b[i]) != used ||
+		    a[i].read != b[i].read || a[i].write != b[i].write) {
+			return HFI_WATCH_INVALID;
+		}
+		queued |= used != 0;
+	}
+	return queued ? HFI_WATCH_QUEUED : HFI_WATCH_READY;
+}
+
+/* Under gGPULock, like recovery and normal stop. The panic path closes the
+ * guard and OPP record without taking that lock. Only the retained scratch
+ * word and the uncached view of wired HFI RAM are needed here. Never check
+ * powered registers or consume a packet. A producer lap is not detectable.
+ * The caller owns a discarded plan. Its timeout is for host replay only. */
+static enum hfi_readiness
+floor_preflight(struct hfi_transaction *plan, uint64_t now)
+{
+	struct hfi_cursor a[HFI_QUEUES], b[HFI_QUEUES];
+
+	if (plan->state != HFI_TX_IDLE || !hakios_alioth_gpu_guard_requested() || !alioth_hfi_watch ||
+	    __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) != OPP_READY || gpu_opp.boot_index != 1 ||
+	    gpu_opp.requested_khz != ALIOTH_GPU_FLOOR_KHZ ||
+	    ((uint64_t)gpu_opp.measured_hz + 500000) / 1000000 != ALIOTH_GPU_FLOOR_KHZ / 1000 ||
+	    !gpu_kept || !core_is_on || !gmu_talks || gpu_gx_lost || gpu_recoveries ||
+	    !__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gpu_hangs, __ATOMIC_RELAXED) || __atomic_load_n(&gpu_dropped, __ATOMIC_RELAXED) ||
+	    !core_scratch.memory || !hfi || !gpu_fence || hfi_number != 5) {
+		return HFI_WATCH_INVALID;
+	}
+	/* Nothing can be ahead of the last submission under this lock. */
+	uint32_t done = gpu_completed_fence();
+	if (done != gpu_fence) {
+		return (int32_t)(done - gpu_fence) < 0 ? HFI_WATCH_BUSY : HFI_WATCH_INVALID;
+	}
+	if (!hfi_watch_heads(a)) {
+		return HFI_WATCH_INVALID;
+	}
+	hakios_barrier();
+	if (!hfi_watch_heads(b)) {
+		return HFI_WATCH_INVALID;
+	}
+	hakios_barrier();
+	if (!hakios_alioth_gpu_guard_requested() || __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) != OPP_READY) {
+		return HFI_WATCH_INVALID;
+	}
+	enum hfi_readiness status = hfi_watch_compare(a, b);
+	if (status != HFI_WATCH_READY) {
+		return status;
+	}
+	plan->issued = hfi_number;
+	return hfi_tx_begin(plan, true, a[0], HFI_GX_BW_PERF_VOTE, 4, now, 1000) ? HFI_WATCH_READY : HFI_WATCH_INVALID;
+}
+
+static void
+alioth_hfi_sample(uint64_t now_ms, bool fresh_pair, bool report)
+{
+	static unsigned count[HFI_WATCH_COUNT], consecutive, longest;
+	struct hfi_transaction plan = { 0 };
+	enum hfi_readiness status = fresh_pair ? floor_preflight(&plan, now_ms * 1000) : HFI_WATCH_INVALID;
+
+	if (!hakios_alioth_gpu_guard_requested()) {
+		return;
+	}
+	count[status]++;
+	consecutive = status == HFI_WATCH_READY ? 0 : consecutive + 1;
+	if (longest < consecutive) {
+		longest = consecutive;
+	}
+	if (report) {
+		unsigned samples = count[HFI_WATCH_READY] + count[HFI_WATCH_BUSY] + count[HFI_WATCH_QUEUED] + count[HFI_WATCH_INVALID];
+
+		printf("adreno: alioth_hfi_watch=1: samples=%u ready=%u busy=%u queued=%u invalid=%u longest_unready=%u\n",
+		    samples, count[HFI_WATCH_READY], count[HFI_WATCH_BUSY], count[HFI_WATCH_QUEUED], count[HFI_WATCH_INVALID], longest);
+		bzero(count, sizeof(count));
+		consecutive = longest = 0;
+	}
+}
+
+/* Called with gGPULock held. Only the always-on sensor words and, optionally,
+ * retained RAM are read. The initial synchronous callback precedes OPP_READY. */
 static unsigned
 alioth_guard_tick(uint64_t now_ms)
 {
@@ -4783,6 +4897,9 @@ alioth_guard_tick(uint64_t now_ms)
 		    "measured_hz=%u match_305=%u\n", boot_ack_level, core_khz, hz, (unsigned)floor);
 	} else {
 		uint64_t gap = now_ms - last;
+		if (alioth_hfi_watch) {
+			alioth_hfi_sample(now_ms, valid == 3 && gap && gap <= ALIOTH_GPU_MAX_AGE_MS, now_ms - report >= 10000);
+		}
 		late += gap > ALIOTH_GPU_MAX_AGE_MS;
 		if (gap > longest) {
 			longest = gap;
