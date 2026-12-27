@@ -1304,6 +1304,13 @@ TEST(compiler_quad_lane_id) {
     if (hasCompiler()) checkAirKernel("quad_lane_id");
 }
 
+// a struct of a texture and numbers handed by reference to a function called twice: the second call reads what the first
+// one wrote (its numbers were kept as values once, the 1 it adds lost; then as variables, a value of the first call's
+// function used in the second's)
+TEST(compiler_slot_copy_id) {
+    if (hasCompiler()) checkAirKernel("slot_copy_id");
+}
+
 TEST(compiler_more_functions_id) {
     if (hasCompiler()) checkAirKernel("more_functions_id");
 }

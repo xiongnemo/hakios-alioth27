@@ -408,7 +408,10 @@ slot_read(struct air_ctx *c, struct air_val *v, const void *block)
    if (!v)
       return NULL;
    if (v->kind == AIR_VAL_VAR)
-      return air_val_ssa(c, v->def && v->block == block && block ? v->def : nir_load_var(&c->b, v->var));
+      /* (a callee is translated anew at each call: the same block, and a def of another function's) */
+      return air_val_ssa(c, v->def && v->block == block && block &&
+                            nir_cf_node_get_function(&v->def->parent_instr->block->cf_node) == c->b.impl ?
+                            v->def : nir_load_var(&c->b, v->var));
    if (v->kind != AIR_VAL_AGG)
       return v;
    struct air_val *n = air_val_agg(c, v->num_elems);
