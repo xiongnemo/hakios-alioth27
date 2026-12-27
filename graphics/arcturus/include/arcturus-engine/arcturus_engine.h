@@ -13,6 +13,7 @@
 #ifndef ARCTURUS_ENGINE_H
 #define ARCTURUS_ENGINE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
