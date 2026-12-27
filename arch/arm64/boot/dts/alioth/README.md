@@ -18,12 +18,14 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Loader recognises the phone | `loader { }` | Works |
 | Boot to the home screen | | Works, from RAM; nothing is kept over a reboot |
 | Buttons | `buttons-pmic` / `buttons=1` | Listed (written 2026-12-26), not yet run on the phone; the same PMIC peripherals as the POCO F4 |
-| Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Listed (written 2026-12-26), not yet run on the phone. `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes; `touch { coordinates }` are the panel's pixels |
-| CPU speeds, heat | `cpufreq-epss`, `thermal { }` / `cpufreq=`, `thermal=` | Listed (written 2026-12-27), not yet run on the phone: `soc.dtsi` said the OSM's layout before, whose registers are not where this chip has them. `cpufreq=0` only reads |
-| Battery | `battery-fg-gen4` / `battery=1` | Listed (written 2026-12-27), not yet run on the phone: the PM8150B's fuel gauge read over SPMI, as the 16.5 port reads it. No temperature |
+| Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Works (2026-12-26). `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes; `touch { coordinates }` are the panel's pixels |
+| CPU speeds, heat | `cpufreq-epss`, `thermal { }` / `cpufreq=1`, `thermal=2` | Works (2026-12-27): the big cores from 710 MHz, where the firmware leaves them, to 2419, the prime one from 844 to 2841; the same loop runs 3.4 times as fast and the lock screen is up by the screenshot at 61 s, 123 to 154 s before. 69 C at most in a ten-minute run, held back only while booting. `thermal=1` only reads |
+| Memory bandwidth | `ddr-rpmh` / `ddr=` | Listed (written 2026-12-27), not yet run on the phone with this kernel; the 16.5 port votes the same way through the same RSC |
+| Battery | `battery-fg-gen4` / `battery=1` | Works (2026-12-27): the charge, voltage, current and charger from the PM8150B, read over SPMI, shown in the status bar. No temperature |
 | Brightness | `backlight { }` / `backlight=` | Not tried |
-| GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Listed (written 2026-12-26), not yet run on the phone. `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
+| GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Works (2026-12-27): the home screen and apps are drawn by it, through the Arcturus Engine of the branch `w26-arcverify`, at 305 MHz; some home screen icons come out too bright. `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
+| Sensors | `slpi` / `slpi=1 sensors=1 slpi_step=N` | Not working yet: the sensor DSP is only looked at, never started |
 | Sound, Wi-Fi (QCA6390), modem (SDX55), camera, NFC | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.

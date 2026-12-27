@@ -17,9 +17,10 @@
 	// gpu-a660 selects the driver shared with the Adreno 650 below. The latter has run
 	// on alioth with gpu=1 and its firmware in the small image's fw/.
 	// fb_alioth_flip defaults off. The generic clock-enabling path stays disabled on this board.
-	// cpufreq-epss: the loader's firmware leaves the big cores at the bottom row of their table (16.5's log of this
-	// phone); cpufreq=1 asks for more, thermal=2 holds it back when hot.
-	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss",
+	// cpufreq-epss: the loader's firmware leaves the big cores at the bottom row of their table (710 and 844 MHz, read
+	// with thermal=1); cpufreq=1 asks for more, thermal=2 holds it back when hot.
+	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
+	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh",
 	           "battery-fg-gen4", "slpi";
 
 	screen {
@@ -164,7 +165,9 @@
 	boot {
 		fastboot-product = "alioth";
 		cpus = <1>;
-		bootargs = <>;
+		// The cores at speed and held back when hot, and the battery read: run 2026-12-27. The speeds and the
+		// battery are as the 16.5 port has them every day.
+		bootargs = "cpufreq=1", "thermal=2", "battery=1";
 		// The 37-bit kernel ran out of shared addresses for IOSurfaces and page-ins with the 24 GB zone map.
 		// Keep the ramfs slabs off that range too. Explicit boot arguments take precedence over both defaults.
 		zone-va-gb = <16>;
