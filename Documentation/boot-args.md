@@ -665,7 +665,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `bt_baud` | bt_baud=115200 is the only physical UART speed for this handoff. |
+| `bt_baud` | bt_baud=115200 or 921600 is the physical UART speed for this handoff. |
 | `bt_fw` | bt_fw=0 is rejected on alioth because H4BC requires the RAM patch. |
 | `bt_rx_byte` | bt_rx_byte=1 tests one byte per receive word on the external UART during alioth probes 4 and 5 (default off). |
 | `bt_shared` | bt_shared=1 with bt=2 bt_handoff=1 lets the hand-over run beside the touch screen and Wi-Fi (off by default). |
@@ -678,7 +678,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `bt_baud` | bt_baud=3000000 enables the K40 UART rate and flow-control trial during Bluetooth firmware download (default 115200). |
+| `bt_baud` | bt_baud=921600 runs the K40 Bluetooth UART at that rate, with flow control, from the firmware download on (default 115200, 3000000 for bt_step=5 only). |
 
 ### `bsd/dev/board/cell.c`
 

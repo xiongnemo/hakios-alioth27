@@ -510,12 +510,12 @@ bt6390_host_init(void)
 	if (bt6390_step || !__atomic_compare_exchange_n(&board_bt_state, &idle, 1, false,
 	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
 	PE_parse_boot_argn("bt_rx_byte", &byte, sizeof(byte));
-	/* Boot-arg bt_baud=115200 is the only physical UART speed for this handoff. */
+	/* Boot-arg bt_baud=115200 or 921600 is the physical UART speed for this handoff. */
 	PE_parse_boot_argn("bt_baud", &baud, sizeof(baud));
 	/* Boot-arg bt_fw=0 is rejected on alioth because H4BC requires the RAM patch. */
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
-	if (byte != 1 || baud != 115200 || fw != 1 || PE_parse_boot_argn("wifi_step", &wifi_step, sizeof(wifi_step))) {
-		hakios_say("bt6390: H4BC needs byte RX, 115200 baud and firmware, without a Wi-Fi probe\n");
+	if (byte != 1 || (baud != 115200 && baud != 921600) || fw != 1 || PE_parse_boot_argn("wifi_step", &wifi_step, sizeof(wifi_step))) {
+		hakios_say("bt6390: H4BC needs byte RX, 115200 or 921600 baud and firmware, without a Wi-Fi probe\n");
 	} else if (strcmp(bt6390_loader_identity(bt6390_expected), "ok")) {
 		hakios_say("bt6390: H4BC loader identity rejected\n");
 	} else if (bt6390_start(5, true)) {

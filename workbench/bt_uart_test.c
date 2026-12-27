@@ -108,7 +108,7 @@ namesake_looked(struct spmi_peripheral *p __unused, uint8_t reg __unused)
 /* Synthetic Hastings TLVs and controller responses. The two packing
  * choices share the same byte stream. No file from a phone is used. */
 static const char *trial;
-static bool k_fw, k_fast, k_bad_baud, k_fast_reject, k_fw_ok;
+static bool k_fw, k_fast, k_slow_fast, k_bad_baud, k_fast_reject, k_fw_ok;
 static bool k_host, k_registered;
 static unsigned k_h4, k_wakes, k_sleeps, k_logging;
 /* Synthetic loader addresses. No host or controller identifiers in the test. */
@@ -192,7 +192,7 @@ k40_peer(void)
 			k_sleeps++;
 			return;
 		}
-		CHECK(engine[0x25c / 4] == 0 && read_starts == 3 && rx_pos == rx_size, "flow control before wake");
+		CHECK(engine[0x25c / 4] == 0 && read_starts == 3u + k_fast && rx_pos == rx_size, "flow control before wake");
 		k_wakes++;
 		if (trial_is("k_host_noack") || trial_is("k_host_stale") || (trial_is("k_host_rewake") && k_registered)) return;
 		rx_pos = rx_size = 0;
@@ -215,16 +215,16 @@ k40_peer(void)
 	CHECK(tx_size >= 4 && tx[0] == 1, "H4 command");
 	unsigned op = tx[1] | (unsigned)tx[2] << 8;
 	if (op == 0xfc48) {
-		CHECK(k_fast && !segments_seen && k_fast_commands == 0 && tx_size == 5 && tx[4] == 14 &&
-		    engine[0x2ac/4] == 0x80000002u, "request 3 Mbaud only while RFR is held");
+		CHECK(k_fast && !segments_seen && k_fast_commands == 0 && tx_size == 5 && tx[4] == (k_slow_fast ? 10 : 14) &&
+		    engine[0x2ac/4] == 0x80000002u, "request the new rate only while RFR is held");
 		k_fast_commands++;
 		return;
 	}
 	if (op == 0xfc00) {
 		CHECK(k_fast && k_fast_commands == 1 && !segments_seen && tx_size == 5 && tx[4] == 0x19 &&
 		    read_starts == 3 && rx_cancels == 2 && engine[0x25c/4] == 0 && engine[0x2ac/4] == 0 &&
-		    engine[0x48/4] == 17 && engine[0x4c/4] == 17 && clocks[b->bluetooth.clock_source/4+2] == 4,
-		    "re-identify at 48 MHz / 16 with flow control before any segment");
+		    engine[0x48/4] == 17 && engine[0x4c/4] == 17 && clocks[b->bluetooth.clock_source/4+2] == (k_slow_fast ? 768 : 4),
+		    "re-identify at sixteen samples a bit with flow control before any segment");
 		k_fast_commands++;
 		memcpy(rx, rom, sizeof(rom));
 		rx_size = sizeof(rom);
@@ -505,6 +505,7 @@ hakios_test_rd(vm_offset_t address)
 		/* the read does not take the cancel (what the K40 did), nor in k_host_abort_busy the abort */
 		if (k_host && reg == 0x40 && rx_cancels == 2 && (trial_is("k_host_abort_busy") ||
 		    ((trial_is("k_host_cancel_busy") || trial_is("k_host_abort_error")) && !rx_aborts))) return 0x41000;
+		if (trial_is("k_fw_fast921") && reg == 0x40 && rx_cancels == 2 && !rx_aborts) return 0x41000;      /* (what the K40 does) */
 		if (k_host && trial_is("k_host_flow") && read_starts == 3 && reg == 0x25c) return 2;
 		if (reg == 0x284 && k_latch && engine[reg / 4] == 0xf) return 0;
 		if (reg == 0x804) {
@@ -608,13 +609,13 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 			engine[0x610 / 4] |= value == 1u << 2 ? 1u << 4 : 1u << 5;     /* (cancelled, or aborted) */
 			fifo_words = 0;
 		} else if (reg == 0x630) {
-			CHECK(value == ((1u << 27) | (b->bluetooth.enable_gpio && !((k_fast || k_host) && read_starts == 2) ? 0x80 : 0)), "UART RX opcode");
+			CHECK(value == ((1u << 27) | (b->bluetooth.enable_gpio && !((k_fast || k_host) && read_starts >= 2) ? 0x80 : 0)), "UART RX opcode");
 			read_starts++;
 		} else if (reg == 0x634) {
 			CHECK(value == 1u << 2 || value == 2, "RX cancel or cleanup abort");
 			rx_cancels += value == 1u << 2;
 			rx_aborts += value == 2;
-			if (k_host && rx_cancels == 2) engine[0x640/4] |= value == 2 ? 1u << 5 : 0;
+			if ((k_host || k_fast) && rx_cancels >= 2) engine[0x640/4] |= value == 2 ? 1u << 5 : 0;
 			if (rx_cancels == 2 && value == 2 && trial_is("k_host_abort_error")) engine[0x640/4] |= 1u << 24;
 			if (k_host && rx_cancels == 2 && value == 4) {
 				if (trial_is("k_host_cancel_sleep")) rx[rx_size++] = 0xfe;
@@ -1062,7 +1063,7 @@ k40_handoff(unsigned original)
 		CHECK(!trial_is("k_host_cancel_sleep") || logged("IBS before=0 after=1 sleep=1 wakes=0"), "sleep at cancel");
 		memcpy(pristine + 44, k_little, 6);
 		pristine[16] |= 128;
-		pristine[17] = 0;
+		pristine[17] = k_slow_fast ? 10 : 0;
 		pristine[31] |= 1;
 		CHECK(!memcmp(pristine, fw[1].came, sizeof(pristine)), "only the selected NVM fields changed");
 		unsigned before = touches;
@@ -1109,12 +1110,17 @@ k40_handoff(unsigned original)
 			CHECK(!handed->receive(got, sizeof(got), 1), "part of an event withheld");
 			link6390.frame_until = 0;
 			CHECK(handed->receive(got, sizeof(got), 0) < 0, "truncated packet deadline");
-		} else if (!trial_is("k_host_shared")) {
+		} else if (!trial_is("k_host_shared") && !trial_is("k_host_fast")) {
 			if (trial_is("k_host_error")) rx_error = true;
 			else controller_says((const uint8_t[]){ 1, 1, 2, 0 }, 4);
 			CHECK(handed->receive(got, sizeof(got), 0) < 0, "RX error or bad frame");
 		}
-		if (trial_is("k_host_shared")) {
+		if (trial_is("k_host_fast")) {
+			CHECK(logged("firmware UART=921600 flow=1") && logged("firmware running at 921600"), "at the faster rate: %s", log_text);
+			CHECK(!handed->send(cmd, sizeof(cmd)), "and a command at it");
+			hakios_bt_uart_quiesce();
+			board_bt_state = 0;
+		} else if (trial_is("k_host_shared")) {
 			/* the touch screen comes to need the wrapper's bus clocks, and Bluetooth stops: they stay on for it */
 			struct hakios_cc_journal touch_votes = { 0 };
 			uint32_t word = b->bluetooth.vote_register / 4, wrapper = 1u << W->votes[0] | 1u << W->votes[1], mine = 1u << W->votes[2];
@@ -1158,10 +1164,11 @@ k40_probe(const char *scenario)
 	trial = scenario;
 	k_host = !strncmp(scenario, "k_host", 6);
 	k_fw = k_host || !strncmp(scenario, "k_fw", 4);
-	k_fast = !strncmp(scenario, "k_fw_fast", 9);
+	k_slow_fast = trial_is("k_fw_fast921") || trial_is("k_host_fast");
+	k_fast = !strncmp(scenario, "k_fw_fast", 9) || k_slow_fast;
 	k_fast_reject = trial_is("k_fw_fast_reject");
 	k_bad_baud = trial_is("k_fw_bad_baud");
-	k_fw_ok = trial_is("k_fw") || trial_is("k_fw_all") || trial_is("k_fw_ibs") ||
+	k_fw_ok = trial_is("k_fw") || trial_is("k_fw_fast921") || trial_is("k_fw_all") || trial_is("k_fw_ibs") ||
 	    trial_is("k_fw_byte") || trial_is("k_fw_fast") || trial_is("k_fw_fast_byte");
 	bool rom = k_fw || !strncmp(scenario, "k_rom", 5);
 	bool occupied = !strcmp(scenario, "k_rom_owned");
@@ -1207,11 +1214,12 @@ k40_probe(const char *scenario)
 	if (k_fw) {
 		k40_files();
 		snprintf(options, sizeof(options), "bt_step=5 touchscreen=0 wifi=0 bt_rx_byte=%u%s", (unsigned)k_byte,
-		    k_bad_baud ? " bt_baud=9600" : k_fast ? " bt_baud=3000000" : "");
+		    k_bad_baud ? " bt_baud=9600" : k_slow_fast ? " bt_baud=921600" : k_fast ? " bt_baud=3000000" : "");
 		boot_args = options;
 	}
 	if (k_host) {
-		boot_args = trial_is("k_host_shared") ? "bt=2 bt_handoff=1 bt_shared=1 touchscreen=1 wifi=1 bt_rx_byte=1" :
+		boot_args = trial_is("k_host_fast") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=0 bt_rx_byte=1 bt_baud=921600" :
+		    trial_is("k_host_shared") ? "bt=2 bt_handoff=1 bt_shared=1 touchscreen=1 wifi=1 bt_rx_byte=1" :
 		    trial_is("k_host_touch") ? "bt=2 bt_handoff=1 touchscreen=1 wifi=0 bt_rx_byte=1" :
 		    trial_is("k_host_wifi") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=1 bt_rx_byte=1" :
 		    trial_is("k_host_probe") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=0 bt_rx_byte=1 wifi_step=1" :
@@ -1273,7 +1281,7 @@ k40_probe(const char *scenario)
 					CHECK(fw_now == 2 && segments_seen == 5 && answers_given == (fw[0].mode ? 4u : 5u) &&
 					    k_post == 3 && !memcmp(fw[0].file, fw[0].came, fw[0].size), "whole patch and exact answer count");
 					pristine[16] |= 128;
-					pristine[17] = k_fast ? 14 : 0;
+					pristine[17] = k_slow_fast ? 10 : k_fast ? 14 : 0;
 					pristine[31] |= 1;
 					CHECK(!memcmp(pristine, fw[1].came, sizeof(pristine)), "only HCI/IBS and sleep fields changed");
 				} else if (trial_is("k_fw_reject") || trial_is("k_fw_bad_ack")) {
@@ -1322,13 +1330,13 @@ main(int argc, char **argv)
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
 	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice", "k_off", "k_halted", "k_idle", "k_missing",
 	    "k_vote", "k_held", "k_busy", "k_stuck", "k_loop", "k_bad_loop", "k_dropped", "k_sticky", "k_touch", "k_wifi", "k_pci", "k_implicit", "k_invalid",
-	    "k_host", "k_host_shared", "k_host_touch", "k_host_wifi", "k_host_packed", "k_host_nofw", "k_host_badbaud", "k_host_probe",
+	    "k_host", "k_host_shared", "k_host_fast", "k_host_touch", "k_host_wifi", "k_host_packed", "k_host_nofw", "k_host_badbaud", "k_host_probe",
 	    "k_host_identity", "k_host_missing", "k_host_notag", "k_host_duptag", "k_host_shorttag", "k_host_addr",
 	    "k_host_tail", "k_host_tail_wake", "k_host_tail_data", "k_host_stale", "k_host_rfr",
 	    "k_host_wakes", "k_host_many", "k_host_cancel_busy", "k_host_abort_busy", "k_host_abort_error", "k_host_cancel_data", "k_host_cancel_sleep", "k_host_cancel_error",
 	    "k_host_flow", "k_host_recheck", "k_host_logging", "k_host_noack", "k_host_refused", "k_host_race",
 	    "k_host_rewake", "k_host_partial", "k_host_error", "k_host_stall", "k_host_invalid", "k_host_clock",
-	    "k_fw", "k_fw_byte", "k_fw_all", "k_fw_ibs", "k_fw_fast", "k_fw_fast_byte", "k_fw_fast_reject",
+	    "k_fw", "k_fw_byte", "k_fw_all", "k_fw_ibs", "k_fw_fast", "k_fw_fast921", "k_fw_fast_byte", "k_fw_fast_reject",
 	    "k_fw_stall", "k_fw_identity", "k_fw_missing", "k_fw_nopatch", "k_fw_split", "k_fw_badrom", "k_fw_badmode", "k_fw_short",
 	    "k_fw_overrun", "k_fw_dup", "k_fw_no_sleep", "k_fw_no_hci", "k_fw_reject", "k_fw_bad_ack",
 	    "k_fw_reset", "k_fw_cold", "k_fw_addr", "k_fw_bad_baud",
