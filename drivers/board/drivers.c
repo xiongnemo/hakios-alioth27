@@ -18,6 +18,7 @@
 #include <sys/board/apfs_check.h>
 #include <sys/board/audio.h>
 #include <sys/board/input.h>
+#include <sys/board/nfc.h>
 #include <sys/board/sparse.h>
 #include <sys/board/virtio_blk.h>
 
@@ -146,6 +147,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_HAPTIC) {
 		hakios_haptic_init();  /* boot-arg haptic=N: the vibration motor */
+	}
+	if (CONFIG_NFC_SN100) {
+		hakios_nfc_init();  /* boot-arg nfc=N: the NFC chip, and with 2 the reader */
 	}
 	if (CONFIG_IMU_LSM6DSO) {
 		hakios_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */

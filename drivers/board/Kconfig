@@ -286,6 +286,14 @@ config HAPTIC
 	help
 	  The haptic driver chip on I2C and the motor Darwin plays (board/haptic.c, haptic=).
 
+config NFC_SN100
+	bool "An NXP SN100 NFC chip on I2C"
+	default y
+	select QCOM_TLMM
+	help
+	  The chip asked who it is, and the reader for programs, /dev/hakios-nfc: poll mode only (board/nfc.c, the board's
+	  "nfc-sn100", nfc=).
+
 config IMU_LSM6DSO
 	bool "An LSM6DSO or BMI160 accelerometer on I2C: the phone's orientation"
 	default y

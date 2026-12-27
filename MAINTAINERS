@@ -304,6 +304,12 @@ T:	workbench/loc_xtra_test.c
 T:	workbench/qmi/run.sh
 K:	mpss=; modem=; gnss
 
+NFC
+F:	drivers/board/nfc.c
+F:	include/board/nfc.h
+T:	workbench/nfc_driver_test.c
+K:	nfc-sn100; nfc=
+
 ORIENTATION AND SENSORS
 F:	drivers/board/imu.c
 F:	drivers/board/orientation_core.h

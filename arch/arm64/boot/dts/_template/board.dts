@@ -28,7 +28,7 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) or an A650 behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, speaker-cs35l41, haptic-aw86927, haptic-aw8697, imu-lsm6dso, imu-bmi160,
+	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, speaker-cs35l41, haptic-aw86927, haptic-aw8697, nfc-sn100, imu-lsm6dso, imu-bmi160,
 	// torch-pm8350c, camera-sm7325, wifi-wcn6750, wifi-qca6390, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
@@ -217,6 +217,17 @@
 			// upside-down;         // optional: its pictures come out turned half round from the way Darwin has that
 			//                      // camera's -- seen on the phone: add it when Darwin shows that camera upside down
 		// };
+	// };
+
+	// The NFC chip, for the feature "nfc-sn100": an NXP SN100 on two of the SoC's pins (I2C by hand).
+	// nfc {
+		// sda = <4>;                   // the I2C bus's data line: the first pin of the bus's pinctrl node
+		// scl = <5>;                   // ... and its clock
+		// enable = <83>;               // qcom,nq-ven
+		// download = <110>;            // qcom,nq-firm: never raised
+		// interrupt = <111>;           // qcom,nq-irq
+		// clock-request = <7>;         // qcom,nq-clkreq
+		// address = <0x28>;            // the node's reg
 	// };
 
 	// The vibration motor's chip, for the feature "haptic-aw86927" or "haptic-aw8697": an Awinic AW86927 or AW8697 on two of the SoC's

@@ -143,6 +143,8 @@ BOARD_SCHEMA = {
     'torch': {'flash': (int, True), 'alarm': (int, True)},
     'haptic': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'interrupt': (int, True),
                'f0_calibration': (int, True)},
+    'nfc': {'sda': (int, True), 'scl': (int, True), 'enable': (int, True), 'download': (int, True), 'interrupt': (int, True),
+            'clock_request': (int, True), 'address': (int, True)},
     'imu': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'address': (int, True),
             'full_scale': (int, True), 'mount': ([str], True)},
     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
@@ -214,7 +216,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-cs35l41': ('pins', 'smmu'), 'haptic-aw86927': ('pins',),
-                 'haptic-aw8697': ('pins',),
+                 'haptic-aw8697': ('pins',), 'nfc-sn100': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'slpi': ('rpmh', 'ipc', 'smmu'), 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'),
                  'wifi-qca6390': ('pcie', 'clocks', 'rpmh', 'pins', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
@@ -246,6 +248,7 @@ FEATURE_BOOTARGS = {
     'speaker-cs35l41': 'speaker_probe=N looks; sound=N with adsp=1',
     'haptic-aw86927': 'haptic=N',
     'haptic-aw8697': 'haptic=N',
+    'nfc-sn100': 'nfc=1 asks the chip who it is; nfc=2 is the reader, /dev/hakios-nfc',
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
@@ -258,11 +261,11 @@ FEATURE_BOOTARGS = {
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
-PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
+PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'nfc', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'slpi': 'slpi', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
                           'battery-fg-gen4': 'fuel_gauge',
-                          'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'nfc-sn100': 'nfc', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'bluetooth-qca6390': 'bt_qca6390',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
@@ -774,6 +777,13 @@ def load(problems=None):
                 problems.add(f'{rel} [haptic]', 'sda, scl, reset and interrupt are four different pins of the SoC, 0 to 255')
             if not 0 <= motor['f0_calibration'] <= 0x3f:
                 problems.add(f'{rel} [haptic]', 'f0_calibration is the six bits of the chip\'s trim register')
+        reader = data.get('nfc')
+        if reader is not None:
+            wires = [reader[key] for key in ('sda', 'scl', 'enable', 'download', 'interrupt', 'clock_request')]
+            if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
+                problems.add(f'{rel} [nfc]', 'sda, scl, enable, download, interrupt and clock_request are six different pins of the SoC, 0 to 255')
+            if not 0x08 <= reader['address'] <= 0x77:
+                problems.add(f'{rel} [nfc]', 'address is an I2C address of seven bits, 0x08 to 0x77')
         imu = data.get('imu')
         if imu is not None:
             wires = [imu[key] for key in ('sda', 'scl', 'interrupt')]
@@ -1296,6 +1306,10 @@ def table_text(socs, boards):
         if motor:
             out.append(f'\t\t.haptic = {{ .sda = {motor["sda"]}, .scl = {motor["scl"]}, .reset = {motor["reset"]}, '
                        f'.interrupt = {motor["interrupt"]}, .f0_calibration = {motor["f0_calibration"]:#04x} }},')
+        reader = board.get('nfc')
+        if reader:
+            out.append(f'\t\t.nfc = {{ .sda = {reader["sda"]}, .scl = {reader["scl"]}, .enable = {reader["enable"]}, .download = {reader["download"]}, '
+                       f'.interrupt = {reader["interrupt"]}, .clock_request = {reader["clock_request"]}, .address = {reader["address"]:#04x} }},')
         imu = board.get('imu')
         if imu:
             axis, sign = imu_mounting(imu['mount'])

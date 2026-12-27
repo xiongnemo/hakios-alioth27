@@ -22,7 +22,7 @@
 	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh", "mic-wcd938x",
 	           "battery-fg-gen4", "slpi", "haptic-aw8697",
-	           "adsp", "speaker-cs35l41", "wifi-qca6390", "bluetooth-qca6390";
+	           "adsp", "speaker-cs35l41", "wifi-qca6390", "bluetooth-qca6390", "nfc-sn100";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -82,6 +82,18 @@
 		reset = <130>;
 		interrupt = <129>;
 		f0-calibration = <0x05>;
+	};
+
+	// The NFC chip, an NXP SN100U (Android's nq@28: "qcom,nq-nci"), on the pins of QUP1 (north tile), as the 16.5 port
+	// drives it on this phone. Its supplies are always on: the tree's node has none.
+	nfc {
+		sda = <4>;
+		scl = <5>;
+		enable = <83>;
+		download = <110>;
+		interrupt = <111>;
+		clock-request = <7>;
+		address = <0x28>;
 	};
 
 	// The speakers' two CS35L41 (cirrus,cs35l41@40 "RCV" at the top, @41 at the bottom) on the pins of serial engine 3, and the

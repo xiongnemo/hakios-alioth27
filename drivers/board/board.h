@@ -75,6 +75,7 @@ enum {
 	HAKIOS_HAS_BLUETOOTH_QCA6390 = 1u << 28, /* K40 QCA6390, QUP6 with TLMM enable and sideband (board/bt_uart.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	HAKIOS_HAS_NFC_SN100       = 1u << 29,  /* an NXP SN100 NFC chip on I2C, wired as the board's nfc { } says (board/nfc.c) */
 	HAKIOS_HAS_SLPI         = 1u << 24,     /* the separate sensor DSP on SM8250 (board/slpi.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_BATTERY_FG_GEN4 = 1u << 23,  /* the battery through the fuel gauge of a PM8150B, over SPMI (board/fuel_gauge.c) */
@@ -289,6 +290,16 @@ struct hakios_board {
 		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
 		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
 	} haptic;
+
+	/* the NFC chip (board: nfc { }): which of the SoC's pins it is on, and its I2C address */
+	struct {
+		uint8_t sda, scl;               /* its I2C bus's two lines */
+		uint8_t enable;                 /* VEN, high: the chip runs */
+		uint8_t download;               /* FIRM, high: its firmware can be written; held low */
+		uint8_t interrupt;              /* high while the chip has a packet */
+		uint8_t clock_request;          /* the chip asking for a clock (only looked at) */
+		uint8_t address;                /* seven bits */
+	} nfc;
 
 	/*
 	 * The motion sensor (board: imu { }): an ST LSM6DSO or a Bosch BMI160 (the board's feature says which) on two

@@ -22,7 +22,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | CPU speeds, heat | `cpufreq-epss`, `thermal { }` / `cpufreq=1`, `thermal=2` | Works (2026-12-27): the big cores from 710 MHz, where the firmware leaves them, to 2419, the prime one from 844 to 2841; the same loop runs 3.4 times as fast and the lock screen is up by the screenshot at 61 s, 123 to 154 s before. 69 C at most in a ten-minute run, held back only while booting. By their load (`cpu_gov`, on by default) the animations were as smooth. `thermal=1` only reads |
 | Memory bandwidth | `ddr-rpmh` / on with `cpufreq=1`, `ddr=0` off | Works (2026-12-27): the vote at its most; the same GPU frames took 2 to 20 % less time |
 | Battery | `battery-fg-gen4` / `battery=1` | Works (2026-12-27): the charge, voltage, current and charger from the PM8150B, read over SPMI, shown in the status bar. No temperature |
-| Brightness | `backlight { }` / `backlight=` | Not tried |
+| Brightness | `backlight { }` / `backlight=2` | Written, not yet run on the phone with this kernel: DCS 0x51 as the 16.5 port sends it. Not together with `alioth_panel=120` |
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Works (2026-12-27): the home screen and apps are drawn by it, through the Arcturus Engine of the branch `w26-arcverify`, at 305 MHz. Icons need IconRendering's metallibs in the system image (`METAL=1 mkimage26.py` of that branch keeps them). `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Found, set up and its waveforms loaded (`haptic=3`, 2026-12-27); nothing played yet. The 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
@@ -32,7 +32,8 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Speakers (two CS35L41) | `speaker-cs35l41` / `sound=4` with `adsp=1 battmgr=0 mic=0` | Works (2026-12-27): iOS's own sounds come out of both, the amplifiers' protection running, 40 dB under full scale so far (`sound_below=320`); louder is not tried. The 16.5 port's driver for these amplifiers and its MI2S port. Off unless asked for. Needs the phone's own files in the small image's `fw/cs35l41/` (below) |
 | Wi-Fi (QCA6390) | `wifi-qca6390` / `wifi_step=N`, `wifi=1` | Step 1, which only reads, passes on the phone (2026-12-27); the rest is written and not yet run there: the 16.5 port's way to this radio (its PCIe port, MHI, the firmware started again after its calibration) under this tree's ath11k. Off unless asked for. Needs the phone's own files in the small image's `fw/qca6390/` (below) |
 | Bluetooth (QCA6390) | `bluetooth-qca6390` / `bt_step=1` | Not working yet: step 1 reads its pins, clocks and supplies and writes nothing (written 2026-12-27) |
-| Modem (SDX55), camera, NFC | | No driver on this branch yet |
+| NFC (SN100U) | `nfc-sn100` / `nfc=1`, `nfc=2` | Written 2026-12-28, not yet run on the phone with this kernel: the 16.5 port's driver, which reads cards there. `nfc=1` asks the chip who it is; `nfc=2` is a reader for programs, not Apple's Core NFC. Off unless asked for |
+| Modem (SDX55), camera | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
 
