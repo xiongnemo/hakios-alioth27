@@ -135,6 +135,8 @@
  *   wifi_file=0        with wifi=1: the network of fw/network is not joined at the start
  *   wifi_irq=1         the radio's interrupts (MSI through its SMMU context to the GIC) instead
  *                      of looking at its rings every millisecond (lx_bus.c); wifi=1 stands for it
+ *   wifi_prefer5=1     alioth with wifi=1, favour 5 GHz by 15 dB for an unpinned join (default off).
+ *                      Only association refusal allows trying up to three more cached candidates.
  *   wifi_mimo=1        alioth with wifi=1, opt in to two RX streams if supported (default off).
  *   wifi_ht_ampdu=N    alioth with wifi=1, 1/2/3 select 16/32/64 KiB HT aggregates. Default 0 keeps the driver value.
  *   wifi_ba=1          block ack: the access point's requests to send aggregates are answered
@@ -354,6 +356,9 @@ alioth_station_option(const struct hakios_board *b, const char *name)
 	    !(b->features & HAKIOS_HAS_WIFI_QCA6390) || b->wifi.radio_model != LX_RADIO_QCA6390) {
 		return 0;
 	}
+	if (!strcmp(name, "wifi_prefer5")) {
+		return PE_parse_boot_argn("wifi_prefer5", &v, sizeof(v)) && v == 1;
+	}
 	if (!strcmp(name, "wifi_mimo")) {
 		return PE_parse_boot_argn("wifi_mimo", &v, sizeof(v)) && v == 1;
 	}
@@ -384,7 +389,7 @@ hakios_wifi_option(const char *name)
 	if (strcmp(name, "wifi_ending") == 0) {
 		return ending;                  /* (for the driver's start: it is cut short, see hakios_wifi_stop()) */
 	}
-	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu")) {
+	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu") || !strcmp(name, "wifi_prefer5")) {
 		return alioth_station_option(hakios_board(), name);
 	}
 	if (on_pcie() && qca_option(name, &value)) {

@@ -1534,6 +1534,12 @@ alioth_station(void)
 	CHECK(!hakios_wifi_option("wifi_mimo") && !hakios_wifi_option("wifi_ht_ampdu"), "other PCIe board");
 	CHECK(alioth_station_option(&b, "wifi_mimo") == 1 && alioth_station_option(&b, "wifi_ht_ampdu") == 3,
 	    "K40, two streams and a 64 KiB aggregate");
+	boot_args = "wifi_prefer5=1";
+	CHECK(alioth_station_option(&b, "wifi_prefer5") == 1 && !hakios_wifi_option("wifi_prefer5") &&
+	    !alioth_station_option(&b, "wifi_mimo"), "band choice is a separate, board-specific request");
+	boot_args = "wifi_prefer5=2";
+	CHECK(!alioth_station_option(&b, "wifi_prefer5"), "only an explicit one selects the preference");
+	boot_args = "wifi_mimo=1 wifi_ht_ampdu=3";
 	b.wifi.radio_model = LX_RADIO_WCN6750;
 	CHECK(!alioth_station_option(&b, "wifi_ht_ampdu"), "other radio");
 	b.wifi.radio_model = LX_RADIO_QCA6390;

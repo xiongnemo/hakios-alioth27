@@ -35,6 +35,7 @@
 #include "lx.h"
 #include "lx_ht.h"
 #include "lx_wpa.h"
+#include "lx_prefer.h"
 
 /* the noise floor ath11k measures every signal against (ATH11K_DEFAULT_NOISE_FLOOR): it reports a signal as an SNR above it */
 #define LX_NOISE_FLOOR  (-95)
@@ -59,7 +60,7 @@ struct lx_heard {
 	uint8_t elements[ELEMENTS_MOST];
 };
 
-/* The access point of the wanted network that was heard best, with all it says of itself. */
+/* The chosen access point of the wanted network, with all it says of itself. */
 struct lx_target {
 	bool found;
 	uint8_t address[ETH_ALEN];
@@ -68,9 +69,6 @@ struct lx_target {
 	unsigned elements_length;
 	uint8_t elements[ELEMENTS_MOST];
 };
-
-/* What a management frame from the access point has answered (join() waits for these). */
-enum { ANSWER_NONE, ANSWER_AUTHENTICATED, ANSWER_ASSOCIATED, ANSWER_REFUSED, ANSWER_GONE };
 
 /* A radio: what stands behind the driver's "hw" and "wiphy". There is one. */
 struct lx_radio {
@@ -97,6 +95,8 @@ struct lx_radio {
 	bool target_fixed;			/* the join has chosen: heard() leaves `target` as it is */
 	unsigned width;				/* MHz of the channel joined: 20, or with wifi_wide=1 what the access point offers */
 	struct lx_target target;		/* ... and the best of it */
+
+	struct lx_preference prefer;		/* under lx_os_lock, for this join only */
 
 	/* the network joined */
 	struct ieee80211_sta *sta;		/* its access point, as the driver knows it */
@@ -587,7 +587,7 @@ static const uint8_t wmm[4] = { 0x00, 0x50, 0xf2, 0x02 };	/* Microsoft's, which 
  * management frame begins with -- the sender's network is the third address -- a time stamp, the
  * beacon interval, the capabilities, and then elements, of which the name (0), the channel the
  * sender says it is on (3) and whether it announces RSN (48) are taken. Of the network that is
- * wanted, the access point heard best is kept whole.
+ * wanted, the best candidate is kept whole.
  */
 static void
 heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned frequency, int signal)
@@ -596,10 +596,10 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 	const uint8_t *elements = frame + 36, *name = element(elements, length - 36, 0);
 
 	lx_os_lock();
-	if (name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
-	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
-	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL && !radio->target_fixed &&
-	    (is_zero_ether_addr(radio->want_bssid) || memcmp(radio->want_bssid, frame + 16, ETH_ALEN) == 0)) {
+	if (name != NULL && length - 36 <= ELEMENTS_MOST && radio->sta == NULL && !radio->target_fixed &&
+	    lx_prefer_match(&radio->prefer, radio->want, radio->want_length, radio->want_bssid, name + 2, name[1], frame + 16) &&
+	    (!radio->target.found || lx_prefer_score(&radio->prefer, frequency, signal) >
+	    lx_prefer_score(&radio->prefer, radio->target.frequency, radio->target.signal))) {
 		/*
 		 * (Only the access point that was asked for, if one was, and only until the join has chosen: a stronger beacon of
 		 * the same name must not replace the address, capability and elements of the one the join is made with.)
@@ -1051,7 +1051,7 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 	} else if (f[0] == 0x10 && length >= 30 && radio->reached == IEEE80211_STA_AUTH) {
 		/* association response: capabilities, status, our number, elements */
 		status = f[26] | f[27] << 8;
-		answer = status == 0 ? ANSWER_ASSOCIATED : ANSWER_REFUSED;
+		answer = status == 0 ? ANSWER_ASSOCIATED : ANSWER_ASSOC_REFUSED;
 		lx_os_lock();
 		if (radio->answer == ANSWER_NONE) {
 			radio->aid = (uint16_t)((f[28] | f[29] << 8) & 0x3fff);
@@ -1843,7 +1843,7 @@ station_width(struct lx_radio *radio, struct linuxkpi_ieee80211_channel *primary
  * the last scan, if that heard the network, or one made now.
  */
 static int
-station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
+station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what, int *association_answer)
 {
 	const uint8_t *name = what->ssid;
 	unsigned name_length = what->ssid_length;
@@ -1880,10 +1880,10 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	INIT_WORK(&radio->ba_work, ba_handle);
 	radio->ba_asked = 0;
 	bzero(radio->ba, sizeof(radio->ba));
+	/* Publish the requested name, pin and fresh target together to heard(). */
+	lx_os_lock();
 	memcpy(radio->want, name, name_length);
 	radio->want_length = (uint8_t)name_length;
-	/* (under the lock: heard() writes the target under it, from the receive thread) */
-	lx_os_lock();
 	bzero(target, sizeof(*target));
 	memcpy(radio->want_bssid, what->bssid, ETH_ALEN);
 	radio->target_fixed = false;
@@ -1896,9 +1896,10 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	for (unsigned i = 0; i < radio->heard_count; i++) {
 		const struct lx_heard *network = &radio->heard[i];
 
-		if (network->name_length == name_length && memcmp(network->name, name, name_length) == 0 && network->elements_length != 0 &&
-		    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, network->sender, ETH_ALEN) == 0) &&
-		    (!target->found || network->signal > target->signal)) {
+		if (network->elements_length != 0 && lx_prefer_match(&radio->prefer, name, name_length, what->bssid,
+		    network->name, network->name_length, network->sender) &&
+		    (!target->found || lx_prefer_score(&radio->prefer, network->frequency, network->signal) >
+		    lx_prefer_score(&radio->prefer, target->frequency, target->signal))) {
 			target->found = true;
 			memcpy(target->address, network->sender, ETH_ALEN);
 			target->frequency = network->frequency;
@@ -1908,6 +1909,12 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 			target->elements_length = network->elements_length;
 			memcpy(target->elements, network->elements, network->elements_length);
 		}
+	}
+	/* A fresh beacon may have invalidated the last cached alternative. */
+	if (radio->prefer.skipped && !target->found) {
+		radio->target_fixed = true;
+		lx_os_unlock();
+		return (ECONNREFUSED);
 	}
 	lx_os_unlock();
 	for (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {
@@ -1926,6 +1933,10 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	    linuxkpi_ieee80211_get_channel(hw->wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band)) != NULL) {
 		/* (a beacon can be heard on the channel next to its own: where it says it is counts) */
 		channel = linuxkpi_ieee80211_get_channel(hw->wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band));
+	}
+	if (radio->prefer.enabled) {
+		lx_tell("lx: wifi_prefer5=1 selected %u MHz rssi=%d score=%d retry=%u\n", target->frequency,
+		    target->signal, lx_prefer_score(&radio->prefer, target->frequency, target->signal), radio->prefer.skipped);
 	}
 	obstacle = protection(target, &group_cipher);
 	lx_tell("lx: the network that is wanted: an access point on channel %u (%u MHz) at %d dBm, capabilities %#x, beacons every "
@@ -2062,6 +2073,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	    ANSWER_ASSOCIATED ? "THE ACCESS POINT ACCEPTS" : answer == ANSWER_NONE ? "NO ANSWER from the access point to three "
 	    "requests" : "THE ACCESS POINT REFUSES", radio->answer_status, radio->aid, radio->answer_length);
 	if (answer != ANSWER_ASSOCIATED) {
+		*association_answer = answer;
 		error = answer == ANSWER_NONE ? ETIMEDOUT : ECONNREFUSED;
 		goto out;
 	}
@@ -2142,6 +2154,55 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	return (0);
 out:
 	station_leave(radio);
+	return (error);
+}
+
+/* The driver has released the previous station and channel. Only an
+ * explicit association denial can move to a different, already heard
+ * access point of the same network. Never rescan just to find a fallback. */
+static bool
+another_candidate(struct lx_radio *radio, const struct hakios_sta_join *what, int answer)
+{
+	bool found = false;
+
+	lx_os_lock();
+	if (lx_prefer_skip(&radio->prefer, answer, radio->target.address)) {
+		for (unsigned i = 0; i < radio->heard_count && !found; ++i) {
+			const struct lx_heard *network = &radio->heard[i];
+
+			found = network->elements_length != 0 && lx_prefer_match(&radio->prefer, what->ssid, what->ssid_length,
+			    what->bssid, network->name, network->name_length, network->sender);
+		}
+	}
+	lx_os_unlock();
+	return (found);
+}
+
+static int
+station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
+{
+	bool prefer = lx_prefer_enabled(lx_os_radio_model() == LX_RADIO_QCA6390, lx_os_option("wifi_prefer5"), what->bssid);
+	int error;
+
+	if (prefer) {
+		lx_os_lock();
+		radio->prefer.enabled = true;
+		lx_os_unlock();
+	}
+	for (;;) {
+		int answer = ANSWER_NONE;
+
+		error = station_join_once(radio, what, &answer);
+		if (!prefer || error != ECONNREFUSED || !another_candidate(radio, what, answer)) {
+			break;
+		}
+		lx_tell("lx: association declined, trying another access point of the same network\n");
+	}
+	if (prefer) {
+		lx_os_lock();
+		bzero(&radio->prefer, sizeof(radio->prefer));
+		lx_os_unlock();
+	}
 	return (error);
 }
 
