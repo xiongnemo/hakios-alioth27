@@ -595,6 +595,9 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
 
 	for (unsigned i = 0; i < length; i++) {
 		if (!receive_byte(&event[i], deadline)) {
+			if (W->enable_gpio) {
+				hakios_say("bt6390: H4 stopped at %u/%u bytes (header needs 3)\n", i, length);
+			}
 			return 0;
 		}
 		if (i == 0 && event[0] != 4) {

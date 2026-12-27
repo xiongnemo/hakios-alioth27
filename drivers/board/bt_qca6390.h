@@ -178,12 +178,21 @@ bt6390_rate(const uint32_t regs[5])
 
 static uint32_t bt6390_cfg[4], bt6390_enable;
 
+/* Input and output latch in bits 0 and 1. Never drive the shared sideband. */
+static void
+bt6390_lines(const char *when)
+{
+	hakios_say("bt6390: %s enable_io=%#x sw_ctrl_io=%#x\n", when,
+	    rd(GPIO_IO(W->enable_gpio)) & 3, rd(GPIO_IO(W->sw_ctrl)) & 3);
+}
+
 static int
 bt6390_command(uint16_t opcode, bool version, uint8_t event[258])
 {
 	const uint8_t command[] = { 1, (uint8_t)opcode, (uint8_t)(opcode >> 8), version, 0x19 };
 	unsigned n = version ? 5 : 4;
 	if (!bt6390_live() || !wait_clear(SE(0x40), 1, 500) || (rd(SE(0x800)) & 0xfffffff)) {
+		hakios_say("bt6390: HCI op=%#x not sent (clock or TX busy)\n", opcode);
 		return 0;
 	}
 	wr(SE(0x618), ~0u);
@@ -194,9 +203,27 @@ bt6390_command(uint16_t opcode, bool version, uint8_t event[258])
 	}
 	uint64_t deadline = now_us() + 500000;
 	int size = receive_event(event, deadline, false);
-	if (!bt6390_live() || size < 7 || event[1] != 0x0e || !event[3] || event[4] != command[1] ||
-	    event[5] != command[2] || event[6] != 0 || (rd(SE(0x610)) & (M_DONE | M_ERRORS)) != M_DONE) {
+	if (!bt6390_live()) {
+		hakios_say("bt6390: HCI op=%#x clock lost\n", opcode);
 		return 0;
+	}
+	uint32_t irq = rd(SE(0x610));
+	hakios_say("bt6390: HCI op=%#x bytes=%d m_irq=%#x buffered=%u\n", opcode, size, irq, rx_left);
+	/* Only decode known complete fields. A vendor event has a different layout. */
+	if (size >= 7 && event[1] == 0x0e) {
+		hakios_say("bt6390: complete echo=%#x status=%#x credit=%u\n",
+		    event[4] | (unsigned)event[5] << 8, event[6], event[3]);
+	} else if (size >= 3) {
+		hakios_say("bt6390: unexpected event code=%#x\n", event[1]);
+	}
+	if (size < 7 || event[1] != 0x0e || !event[3] || event[4] != command[1] ||
+	    event[5] != command[2] || event[6] != 0 || (irq & (M_DONE | M_ERRORS)) != M_DONE) {
+		return 0;
+	}
+	if (opcode == 0x1001 && size == 15) {
+		hakios_say("bt6390: manufacturer=%u\n", event[11] | (unsigned)event[12] << 8);
+	} else if (version && size == 21) {
+		hakios_say("bt6390: EDL reply=%#x\n", event[7]);
 	}
 	return size;
 }
@@ -250,8 +277,10 @@ bt6390_rom(void)
 		return false;
 	}
 	sleep_ms(56);
+	bt6390_lines("reset-low");
 	gpio_set(enable, true);
 	sleep_ms(56);
+	bt6390_lines("reset-high");
 	if (!(rd(GPIO_IO(enable)) & 2) || !bt6390_live()) {
 		return false;
 	}
@@ -268,6 +297,10 @@ bt6390_rom(void)
 	    bt6390_command(0x1001, false, event) != 15 || event[11] != 29 || event[12] != 0 ||
 	    bt6390_command(0xfc00, true, event) != 21 || event[7] != 0x19 ||
 	    rx_left || (rd(SE(0x804)) & 0x1ffffff)) {
+		bt6390_lines("command-end");
+		if (bt6390_live()) {
+			uart_state("ROM stopped");
+		}
 		hakios_say("bt6390: no complete ROM version\n");
 		return false;
 	}

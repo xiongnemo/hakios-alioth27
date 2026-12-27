@@ -17,7 +17,7 @@ static unsigned namesake_reads;
 static uint32_t engine[0x1000], clocks[0x60000 / 4];
 static unsigned k40_writes, k40_rcg;
 static bool k_dropped, k_sticky;
-static bool k_vendor, k_wrong, k_extra, k_opcode, k_mux, k_pin, k_source;
+static bool k_partial, k_vendor, k_wrong, k_extra, k_opcode, k_mux, k_pin, k_source;
 static unsigned k_enable;
 static unsigned touches, mappings, unexpected, pmic_reads, tx_commands, read_starts, rpmh_count;
 static unsigned loopbacks, rx_cancels;
@@ -176,6 +176,7 @@ peer(void)
 		    clocks[(b->bluetooth.clock_source + 8) / 4] == 384, "four supplies and fractional clock before H4");
 		rx_size = !c ? sizeof(reset_evt) : c == 1 ? sizeof(local) : sizeof(rom);
 		memcpy(rx, !c ? reset_evt : c == 1 ? local : rom, rx_size);
+		if (!c && k_partial) rx_size = 4;
 		if (!c && bad_reset) rx[6] = 1;
 		if (!c && silent) rx_size = 0;
 		if (c == 1 && k_vendor) rx[11]++;
@@ -760,6 +761,7 @@ k40_probe(const char *scenario)
 	bool foreign = !strcmp(scenario, "k_rom_foreign");
 	k_mux = !strcmp(scenario, "k_rom_mux");
 	k_pin = !strcmp(scenario, "k_rom_pin");
+	k_partial = !strcmp(scenario, "k_rom_partial");
 	k_vendor = !strcmp(scenario, "k_rom_vendor");
 	k_opcode = !strcmp(scenario, "k_rom_opcode");
 	k_extra = !strcmp(scenario, "k_rom_extra");
@@ -825,11 +827,19 @@ k40_probe(const char *scenario)
 			CHECK(k40_rcg == (early ? 0u : rcg_stuck ? 5u : 10u), "clock switching confined to the version step");
 			CHECK(rcg_stuck || clocks[b->bluetooth.clock_source / 4 + 1] == 0x100000, "previous rate restored");
 			CHECK(k_enable == (unsigned)powered && rpmh_count == (powered ? 8u : 0u), "supplies and enable sequence");
-			CHECK(tx_commands == (!powered || k_mux || k_pin ? 0u : silent || bad_reset ? 1u : k_vendor ? 2u : 3u),
+			CHECK(tx_commands == (!powered || k_mux || k_pin ? 0u : silent || bad_reset || k_partial ? 1u : k_vendor ? 2u : 3u),
 			    "no extra opcodes, got %u", tx_commands);
 			CHECK(model.cfg[21] == 1 && model.io[21] == (occupied ? 2u : 0) && model.cfg[18] == (foreign ? 8u : 3) &&
 			    model.cfg[16] == 1 && model.cfg[17] == 1 && model.cfg[19] == 1 && !model.drove_wrong, "pins restored");
 			CHECK(!rsc.elsewhere && !rsc.changed_while_sent && !rpmh_locks && !spmi_locks, "no shared transport damage");
+			CHECK(!tx_commands || (logged("reset-low enable_io=") && logged("reset-high enable_io=")), "reset samples");
+			CHECK(!silent || logged("H4 stopped at 0/3"), "no command response");
+			CHECK(!k_partial || logged("H4 stopped at 4/7"), "incomplete response");
+			CHECK(!bad_reset || logged("echo=0xc03 status=0x1"), "reset failure");
+			CHECK(!k_vendor || logged("manufacturer=30"), "foreign manufacturer");
+			CHECK(!k_opcode || logged("echo=0xfd00"), "wrong opcode");
+			CHECK(!short_version || logged("op=0xfc00 bytes=20"), "short version");
+			CHECK(stop || (logged("EDL reply=0x19") && !logged("ROM stopped")), "clean version");
 			CHECK(stop || logged("ROM 0x200 SoC 0x400a0200"), "expected device observed");
 		}
 		CHECK((rom || !k40_rcg) && (!(k_sticky || k_dropped) || !logged("clocked protocol")), "no root update or unclocked access");
@@ -858,7 +868,7 @@ main(int argc, char **argv)
 	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice", "k_off", "k_halted", "k_idle", "k_missing",
 	    "k_vote", "k_held", "k_busy", "k_stuck", "k_loop", "k_bad_loop", "k_dropped", "k_sticky", "k_touch", "k_wifi", "k_pci", "k_implicit", "k_invalid",
 	    "k_rom", "k_rom_missing", "k_rom_owned", "k_rom_foreign", "k_rom_mux", "k_rom_pin", "k_rom_vendor", "k_rom_opcode",
-	    "k_rom_extra", "k_rom_wrong", "k_rom_short", "k_rom_reset", "k_rom_silent", "k_rom_stuck", "k_rom_rate", "k_rom_busy" };
+	    "k_rom_extra", "k_rom_wrong", "k_rom_short", "k_rom_reset", "k_rom_silent", "k_rom_partial", "k_rom_stuck", "k_rom_rate", "k_rom_busy" };
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			puts(scenarios[i]);
