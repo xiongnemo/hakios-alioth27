@@ -67,7 +67,8 @@ split sensor image when running `darwin/userland/root26-darwin.sh`. Keep the inp
 outside the source tree. The builder checks the ELF32 metadata, load ranges and
 file lengths. It packs `slpi.mdt` and the referenced, nonempty load segments as
 plain files in `fw/`. A segment filled entirely with zeros needs no input file.
-These checks do not authenticate firmware or start the sensor DSP.
+These checks do not authenticate firmware or start the sensor DSP. The kernel does, with
+`slpi_step=4` and up.
 
 Leave `SLPI_REGISTRY` unset for firmware inspection. `SLPI_REGISTRY=1` also stages
 the matching handset's sensor files from the selected directory's `sensors/`
@@ -75,7 +76,10 @@ subtree in one uncompressed file, `fw/slpi.registry`. Only canonical keys under
 `vendor/etc/sensors`, `mnt/vendor/persist/sensors` and `sys/devices/soc0` are
 eligible. The builder reports counts alone. With `slpi=1 sensors=1`,
 `slpi_step=3` checks that catalogue after the survey and firmware layout.
-The DSP remains stopped. Keep the staging tree and image private. `SHARE=1` omits both inputs.
+The DSP remains stopped. `slpi_step=4` starts it, `5` links it, `6` serves it
+that catalogue, `7` samples its light sensor, accelerometer and gyroscope for the
+log, and `8` gives them to the system until the run ends (`board/slpi.c` has the
+whole list). Steps 6 and up need the catalogue in the image. Keep the staging tree and image private. `SHARE=1` omits both inputs.
 Neither input is taken from the generic alioth firmware directory.
 
 The survey is off by default. A RAM boot on alioth with

@@ -236,12 +236,17 @@ config WIFI_WCN6750
 	  "wifi-wcn6750", wifi=1).
 
 config QCOM_SLPI
-	bool "SM8250 separate sensor DSP survey"
+	bool "SM8250 separate sensor DSP: the motion and light sensors behind it"
 	default y
+	select QCOM_SCM
+	select QCOM_SMMU
+	select QCOM_QRTR
+	select QCOM_RPMH
 	help
-	  Read the sensor DSP's shared tables on alioth with slpi=1 sensors=1 slpi_step=1. Step 2 also checks
-	  the firmware layout in the small RAM disk. Step 3 validates the local sensor catalogue.
-	  No step starts a DSP or enables sensors.
+	  The sensor DSP of alioth, in steps (slpi=1 sensors=1 slpi_step=N, board/slpi.c). 1 to 3 read its shared tables,
+	  the firmware layout in the small RAM disk and the local sensor catalogue. 4 starts it, 5 links it, 6 serves its
+	  sensors' process those files over FastRPC, 7 samples the accelerometer, the gyroscope and the light sensor for the
+	  log, and 8 gives them to the system. Without the arguments nothing is read and nothing started.
 
 config AUDIO_DSP
 	bool "The audio DSP: sound, the microphones, the battery's details"

@@ -81,7 +81,8 @@
 	};
 
 	// The separate sensor DSP (qcom,ssc@5c00000, pil_slpi_region), as on this board's 16.5 port.
-	// slpi=1 sensors=1 slpi_step=1 only surveys the shared tables. It does not start the DSP.
+	// slpi=1 sensors=1 slpi_step=1 only surveys the shared tables. It does not start the DSP: slpi_step=4 and up do
+	// (board/slpi.c).
 	slpi {
 		firmware = "fw";
 		memory = <0x88c00000>;

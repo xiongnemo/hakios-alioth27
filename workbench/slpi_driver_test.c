@@ -9,8 +9,13 @@
 #define PAGE_SHIFT 14
 typedef unsigned int ppnum_t;
 _Static_assert((1u << PAGE_SHIFT) == PAGE_SIZE, "fake page size");
+#pragma GCC diagnostic ignored "-Wformat"
+#define __offsetof offsetof
+#define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
+#include "board/soc.c"
 #include "board/slpi.c"
+#undef printf
 
 static unsigned maps, unmaps, probes;
 static uint32_t managed, fail_at;
@@ -19,6 +24,19 @@ static const char args[] = "slpi=1 sensors=1 slpi_step=1";
 static const char success[] = "slpi: step 1 ok (read only, DSP not started)";
 
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #test); exit(1); } } while (0)
+
+/* What steps 4 and up use (workbench/slpi_start_test.c): the read-only steps reach none of it. */
+uint32_t hakios_test_rd(vm_offset_t at __unused) { CHECK(!"a register read"); return 0; }
+void hakios_test_wr(vm_offset_t at __unused, uint32_t value __unused) { CHECK(!"a register written"); }
+vm_offset_t ml_io_map(vm_offset_t phys __unused, vm_size_t size __unused) { CHECK(!"registers mapped"); return 0; }
+uint64_t kvtophys(vm_offset_t va __unused) { CHECK(!"a physical address"); return 0; }
+void hakios_rpmh_lock(void) { CHECK(!"a request to RPMh"); }
+void hakios_rpmh_unlock(void) { }
+int hakios_ssc_slpi_open(const struct hakios_qrtr_ops *t __unused, uint32_t hz __unused, enum hakios_ssc_slpi_use use __unused) { CHECK(false); return 0; }
+int hakios_ssc_slpi_tick(void) { CHECK(false); return 0; }
+void hakios_ssc_slpi_close(void) { CHECK(false); }
+void hakios_ssc_slpi_read(struct hakios_motion *m __unused) { CHECK(false); }
+void hakios_ssc_slpi_say(const char *when __unused) { CHECK(false); }
 
 boolean_t
 pmap_valid_page(ppnum_t pn)
@@ -88,6 +106,22 @@ catalog_test(void)
 	CHECK(!slpi_catalog_lookup(&table, "/" REG_KEY, &n));
 	CHECK(!slpi_catalog_lookup(&table, "sys/devices/soc0/Test", &n));
 	CHECK(!slpi_catalog_lookup(&table, "sys/devices/soc0/../test", &n));
+	{
+		uint32_t at = 0;
+		char name[8];
+
+		CHECK(slpi_catalog_list(&table, "sys/devices/soc0", &at, name, sizeof(name)) && !strcmp(name, "test"));
+		CHECK(!slpi_catalog_list(&table, "sys/devices/soc0", &at, name, sizeof(name)));
+		at = 0;
+		CHECK(slpi_catalog_list(&table, "vendor", &at, name, sizeof(name)) && !strcmp(name, "etc"));
+		CHECK(!slpi_catalog_list(&table, "vendor", &at, name, sizeof(name)));
+		at = 0;
+		CHECK(!slpi_catalog_list(&table, "vendor/et", &at, name, sizeof(name)) && at == 0);
+		CHECK(!slpi_catalog_list(&table, REG_KEY, &at, name, sizeof(name)));
+		CHECK(!slpi_catalog_list(&table, "vendor/etc/sensors", &at, name, 4) && at == 0);
+		at = ~0u;
+		CHECK(!slpi_catalog_list(&table, "vendor", &at, name, sizeof(name)));
+	}
 	const unsigned change[] = { 0, 8, 12, 14, 17, 38, 39, 40, 44, 67 };
 	for (unsigned i = 0; i < sizeof(change) / sizeof(*change); i++) {
 		memcpy(altered, catalog, sizeof(catalog));
