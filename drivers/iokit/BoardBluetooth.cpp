@@ -57,7 +57,7 @@ board_bt_publish(void)
 	uint32_t encoding = 3, speed = 3000000;     /* (bluetoothd asks for this speed; the bridge keeps it, the UART runs as it runs) */
 
 	if (published != NULL) {
-		return 0;
+		return EBUSY;
 	}
 	if (!loader_address(address)) {
 		IOLog("bt: no address in /chosen mac-address-bluetooth0: no service \"bluetooth\" (bluetoothd would leave)\n");
@@ -69,9 +69,12 @@ board_bt_publish(void)
 		return ENOMEM;
 	}
 	made->setName("bluetooth");
-	made->setProperty("local-mac-address", address, sizeof(address));
-	made->setProperty("transport-encoding", &encoding, sizeof(encoding));
-	made->setProperty("transport-speed", &speed, sizeof(speed));
+	if (!made->setProperty("local-mac-address", address, sizeof(address)) ||
+	    !made->setProperty("transport-encoding", &encoding, sizeof(encoding)) ||
+	    !made->setProperty("transport-speed", &speed, sizeof(speed))) {
+		made->release();
+		return ENOMEM;
+	}
 	if (!made->attach(platform)) {
 		made->release();
 		return ENXIO;
@@ -83,17 +86,20 @@ board_bt_publish(void)
 	}
 	made->registerService();
 	published = made;
-	IOLog("bt: service \"bluetooth\" registered (address %02x:%02x:%02x:%02x:%02x:%02x, transport H4BC)\n", address[0], address[1],
-	    address[2], address[3], address[4], address[5]);
+	IOLog("bt: service \"bluetooth\" registered (transport H4BC)\n");
 	return 0;
 }
 
-/* the service taken away (board_bt_start could not finish): bluetoothd is not to find a controller with nothing behind it */
+/* Also called from the carrier on link loss. Inactivate immediately even if
+ * open, but do not wait for clients to close before the carrier can exit. */
 void
 board_bt_unpublish(void)
 {
 	if (published != NULL) {
-		published->terminate(kIOServiceSynchronous);
+		if (!published->terminate(kIOServiceRequired)) {
+			IOLog("bt: unable to terminate the bluetooth service\n");
+			return;
+		}
 		OSSafeReleaseNULL(published);
 	}
 }

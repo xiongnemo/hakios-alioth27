@@ -257,7 +257,8 @@ FEATURE_BOOTARGS = {
     'wifi-qca6390': 'wifi_step=1 looks; wifi_step=2 to 5 goes on by steps, to a scan; wifi=1 is all of it for Darwin',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
-    'bluetooth-qca6390': 'bt_step=1 looks, 2 votes for the UART clock, 3 loops back internally, 4 asks for the ROM version',
+    'bluetooth-qca6390': 'bt_step=1..5 from survey to temporary firmware. '
+                         'Experimental H4BC with bt=2 bt_handoff=1 bt_rx_byte=1 touchscreen=0 wifi=0',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
@@ -510,6 +511,10 @@ def status_text(name, board, soc):
             line(feature, "one part's driver: only if this phone has that part wired the same way (Documentation/drivers.md)")
         else:
             line(feature, 'can be listed: what it needs is there' + (f' (then {how})' if how else ''))
+    if board.get('bt_qca6390') and 'bluetooth-qca6390' in listed:
+        out.append('')
+        line('bluetooth firmware', 'private fw/qca6390-bt/htbtfw20.tlv and htnv20.bin together for step 5 or H4BC. '
+             'Omit bt_step and wifi_step for handoff. See Documentation/bluetooth.md.')
     bt = board.get('bluetooth')
     if bt is not None:
         out.append('')

@@ -49,7 +49,33 @@
 
 HAKIOS_DEFINE_SAY(ml_get_interrupts_enabled())
 
+extern kern_return_t thread_terminate(thread_t thread);
+
+/* A single carrier owns teardown after registration. No callback may use
+ * its queues or call into the controller before the thread exists. A
+ * retired controller stays claimed for this boot, even if a socket remains. */
 static const struct board_bt_controller *controller;
+static bool host_started;
+
+static bool
+private_link(void)
+{
+	const struct board_bt_controller *c = __atomic_load_n(&controller, __ATOMIC_ACQUIRE);
+	return c && c->online;
+}
+
+static bool
+link_up(void)
+{
+	return !controller->online || controller->online();
+}
+
+static bool
+host_online(void)
+{
+	return __atomic_load_n(&host_started, __ATOMIC_ACQUIRE) && link_up();
+}
+
 static uint32_t quirks = BT_Q_DEFAULT;
 static uint32_t trace;          /* bt_trace=N: the first N packets each way said in the log (their heads) */
 static uint32_t said;           /* (how many have been) */
@@ -65,10 +91,14 @@ static int
 trace_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(arg1, arg2, oidp)
-	uint32_t left = trace > said ? trace - said : 0;
+	bool restricted = private_link();
+	uint32_t left = !restricted && trace > said ? trace - said : 0;
 	int error = sysctl_handle_int(oidp, &left, 0, req);
 
 	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (restricted) {
+			return EPERM;
+		}
 		trace_some = 1;
 		said = 0;
 		trace = left;
@@ -86,7 +116,7 @@ trace_packet(char way, const uint8_t *p, unsigned n)
 	char line[3 * 24 + 1];
 	unsigned at = 0;
 
-	if (said >= trace) {
+	if (private_link() || said >= trace) {
 		return;
 	}
 	if (trace_some && n >= 4 && p[0] == BT_H4_EVENT && p[1] == 0x3e && (p[3] == 0x02 || p[3] == 0x0d)) {
@@ -127,10 +157,15 @@ static errno_t
 pipe_pre_connect(__unused kern_nexus_provider_t p, proc_t who, kern_nexus_t nexus, __unused nexus_port_t port, kern_channel_t channel,
     void **context)
 {
+	if (!host_online()) {
+		return ENXIO;
+	}
 	errno_t error = kern_nexus_get_pbufpool(nexus, &tx_pool, &rx_pool);
 
 	*context = channel;
-	say("bt: the channel opened by pid %d (%d)\n", proc_pid(who), error);
+	if (!private_link()) {
+		say("bt: the channel opened by pid %d (%d)\n", proc_pid(who), error);
+	}
 	/* (without its pools a TX packet could not be given back, nor an RX one made: the channel is refused) */
 	return error != 0 ? error : (tx_pool == NULL || rx_pool == NULL) ? ENOMEM : 0;
 }
@@ -141,10 +176,17 @@ static errno_t
 pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c)
 {
 	lck_mtx_lock(&bt_host_lock);
+	if (!host_online()) {
+		lck_mtx_unlock(&bt_host_lock);
+		return ENXIO;
+	}
 	rx_ring_queue.head = rx_ring_queue.count = 0;
 	tx_line.count = 0;
 	channel_open = true;
 	lck_mtx_unlock(&bt_host_lock);
+	if (private_link()) {
+		say("bt: H4BC channel connected\n");
+	}
 	return 0;
 }
 static void pipe_pre_disconnect(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_t c) { }
@@ -163,6 +205,10 @@ pipe_ring_init(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unus
     boolean_t is_tx, void **context)
 {
 	lck_mtx_lock(&bt_host_lock);
+	if (!host_online()) {
+		lck_mtx_unlock(&bt_host_lock);
+		return ENXIO;
+	}
 	if (is_tx) {
 		tx_ring = ring;
 	} else {
@@ -189,6 +235,9 @@ static errno_t
 pipe_slot_init(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unused kern_channel_ring_t r, channel_slot_t slot,
     __unused uint32_t index, struct kern_slot_prop **properties, void **context)
 {
+	if (!host_online()) {
+		return ENXIO;
+	}
 	*properties = NULL;
 	*context = slot;
 	return 0;
@@ -218,6 +267,9 @@ tx_put_locked(const uint8_t *bytes, size_t length)
 static errno_t
 pipe_sync_tx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_channel_ring_t ring, __unused uint32_t flags)
 {
+	if (!host_online()) {
+		return ENXIO;
+	}
 	kern_channel_slot_t slot = kern_channel_get_next_slot(ring, NULL, NULL), last = NULL;
 
 	while (slot != NULL) {
@@ -231,7 +283,9 @@ pipe_sync_tx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_cha
 
 			if (length > 0) {
 				lck_mtx_lock(&bt_host_lock);
-				if (length <= tx_line.size && length > tx_line.size - tx_line.count) {
+				if (!host_online()) {
+					room = false;
+				} else if (length <= tx_line.size && length > tx_line.size - tx_line.count) {
 					room = false;
 					tx_waiting = true;
 				} else {
@@ -254,7 +308,10 @@ pipe_sync_tx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_cha
 		kern_channel_advance_slot(ring, last);
 	}
 	(void)kern_channel_reclaim(ring);
-	if (last != NULL && controller != NULL && controller->kick != NULL) {
+	if (!host_online()) {
+		return ENXIO;
+	}
+	if (last != NULL && controller->kick != NULL) {
 		controller->kick();     /* (the thread, waiting for the controller, takes what came) */
 	}
 	return 0;
@@ -266,10 +323,13 @@ pipe_sync_rx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_cha
 {
 	kern_channel_slot_t slot, last = NULL;
 
+	if (!host_online()) {
+		return ENXIO;
+	}
 	(void)kern_channel_reclaim(ring);
 	slot = kern_channel_get_next_slot(ring, NULL, NULL);
 	lck_mtx_lock(&bt_host_lock);
-	while (slot != NULL && rx_ring_queue.count > 0 && rx_pool != NULL) {
+	while (slot != NULL && rx_ring_queue.count > 0 && rx_pool != NULL && host_online()) {
 		kern_packet_t packet = 0;
 		kern_buflet_t buflet;
 		uint8_t *base;
@@ -305,7 +365,7 @@ pipe_sync_rx(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, kern_cha
 	if (last != NULL) {
 		kern_channel_advance_slot(ring, last);
 	}
-	return 0;
+	return host_online() ? 0 : ENXIO;
 }
 
 /*
@@ -318,7 +378,7 @@ static void
 deliver(const uint8_t *packet, unsigned length)
 {
 	lck_mtx_lock(&bt_host_lock);
-	if (!channel_open || !bt_ring_put(&rx_ring_queue, packet, length)) {
+	if (!host_online() || !channel_open || !bt_ring_put(&rx_ring_queue, packet, length)) {
 		rx_dropped++;
 	} else if (rx_ring != NULL) {
 		(void)kern_channel_notify(rx_ring, 0);
@@ -377,14 +437,15 @@ pipe_make(void)
 		pipe_unmake();
 		return error;
 	}
-	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_ANONYMOUS, 1);
-	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_RINGS, 1);
-	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_RX_RINGS, 1);
-	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_SLOTS, 64);
-	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_RX_SLOTS, 128);
-	(void)kern_nexus_attr_set(attributes, NEXUS_ATTR_SLOT_BUF_SIZE, 2048);
-	error = kern_nexus_controller_register_provider(pipe_controller, pipe_domain, (const uint8_t *)"com.apple.nexus.board_bt",
-	    &provider, sizeof(provider), attributes, &pipe_provider);
+	if ((error = kern_nexus_attr_set(attributes, NEXUS_ATTR_ANONYMOUS, 1)) == 0 &&
+	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_RINGS, 1)) == 0 &&
+	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_RX_RINGS, 1)) == 0 &&
+	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_TX_SLOTS, 64)) == 0 &&
+	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_RX_SLOTS, 128)) == 0 &&
+	    (error = kern_nexus_attr_set(attributes, NEXUS_ATTR_SLOT_BUF_SIZE, 2048)) == 0) {
+		error = kern_nexus_controller_register_provider(pipe_controller, pipe_domain, (const uint8_t *)"com.apple.nexus.board_bt",
+		    &provider, sizeof(provider), attributes, &pipe_provider);
+	}
 	kern_nexus_attr_destroy(attributes);
 	if (error == 0) {
 		error = kern_nexus_controller_alloc_provider_instance(pipe_controller, pipe_provider, (const void *)pipe_context, NULL,
@@ -445,6 +506,10 @@ control_connect(__unused kern_ctl_ref r, struct sockaddr_ctl *address, __unused 
 	bool busy;
 
 	lck_mtx_lock(&bt_host_lock);
+	if (!host_online()) {
+		lck_mtx_unlock(&bt_host_lock);
+		return ENXIO;
+	}
 	if (!(busy = client_connected)) {
 		client_connected = true;
 		client_unit = address->sc_unit;
@@ -453,6 +518,12 @@ control_connect(__unused kern_ctl_ref r, struct sockaddr_ctl *address, __unused 
 		had = client_unit;
 	}
 	lck_mtx_unlock(&bt_host_lock);
+	if (private_link()) {
+		if (!busy) {
+			say("bt: H4BC socket connected\n");
+		}
+		return busy ? EBUSY : 0;
+	}
 	proc_selfname(name, sizeof(name));
 	if (busy) {
 		say("bt: com.apple.uart.sk.bluetooth: %s (pid %d, unit %u) refused: unit %u has it\n", name, proc_selfpid(),
@@ -493,7 +564,9 @@ control_send(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, mb
 		total += mbuf_len(part);
 	}
 	lck_mtx_lock(&bt_host_lock);
-	if (!is_client_locked(unit)) {
+	if (!host_online()) {
+		error = ENXIO;
+	} else if (!is_client_locked(unit)) {
 		error = ENOTCONN;
 	} else if (total > tx_line.size - tx_line.count) {
 		tx_dropped += (uint32_t)total;
@@ -505,7 +578,7 @@ control_send(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, mb
 	}
 	lck_mtx_unlock(&bt_host_lock);
 	mbuf_freem(m);
-	if (error == 0 && controller != NULL && controller->kick != NULL) {
+	if (error == 0 && host_online() && controller->kick != NULL) {
 		controller->kick();
 	}
 	return error;
@@ -518,7 +591,9 @@ control_setopt(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, 
 	errno_t error = 0;
 
 	lck_mtx_lock(&bt_host_lock);
-	if (!is_client_locked(unit)) {
+	if (!host_online()) {
+		error = ENXIO;
+	} else if (!is_client_locked(unit)) {
 		error = ENOTCONN;
 	} else if ((o == OPTION_TIOCSETA || o == OPTION_TIOCSETAW || o == OPTION_TIOCSETAF) && data != NULL &&
 	    length == sizeof(termios)) {
@@ -535,8 +610,9 @@ control_getopt(__unused kern_ctl_ref r, u_int32_t unit, __unused void *context, 
 	errno_t error = 0;
 
 	lck_mtx_lock(&bt_host_lock);
-	if (!is_client_locked(unit)) {
-		error = ENOTCONN;
+	bool online = host_online();
+	if (!online || !is_client_locked(unit)) {
+		error = online ? ENOTCONN : ENXIO;
 		*length = 0;
 	} else if (o == OPTION_CHANNEL_UUID && data != NULL && *length >= sizeof(uuid_t) && pipe_ready) {
 		memcpy(data, pipe_instance, sizeof(uuid_t));
@@ -576,9 +652,32 @@ control_register(void)
 
 /* ---- /dev/btwake, /dev/btreset, /dev/btpoweroff: opened and written to by bluetoothd; nothing behind them --------- */
 
-static int node_open(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
-static int node_close(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p) { return 0; }
-static int node_read(__unused dev_t d, __unused struct uio *u, __unused int f) { return 0; }
+static unsigned node_opens;
+
+static int
+node_open(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p)
+{
+	lck_mtx_lock(&bt_host_lock);
+	bool ok = host_online();
+	if (ok) {
+		node_opens++;
+	}
+	lck_mtx_unlock(&bt_host_lock);
+	return ok ? 0 : ENXIO;
+}
+
+static int
+node_close(__unused dev_t d, __unused int f, __unused int t, __unused struct proc *p)
+{
+	lck_mtx_lock(&bt_host_lock);
+	if (node_opens) {
+		node_opens--;
+	}
+	lck_mtx_unlock(&bt_host_lock);
+	return 0;
+}
+
+static int node_read(__unused dev_t d, __unused struct uio *u, __unused int f) { return host_online() ? 0 : ENXIO; }
 static const char *const node_names[] = { "btwake", "btreset", "btpoweroff" };
 
 /* what bluetoothd writes is taken, and nothing done with it -- but said, the first times: what it asks of these nodes is
@@ -591,7 +690,10 @@ node_write(dev_t dev, struct uio *uio, __unused int f)
 	user_ssize_t length = uio_resid(uio);
 	int error = 0;
 
-	if (length > 0 && said < 40) {
+	if (!host_online()) {
+		return ENXIO;
+	}
+	if (!private_link() && length > 0 && said < 40) {
 		size_t n = length < (user_ssize_t)sizeof(bytes) ? (size_t)length : sizeof(bytes);
 
 		if ((error = uiomove((caddr_t)bytes, (int)n, uio)) == 0) {
@@ -608,6 +710,9 @@ static int node_select(__unused dev_t d, __unused int w, __unused void *wql, __u
 static int
 node_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flag, __unused struct proc *p)
 {
+	if (!host_online()) {
+		return ENXIO;
+	}
 	switch (command) {
 	case TIOCGETA: {
 		struct termios *t = (struct termios *)(void *)data;
@@ -649,7 +754,12 @@ nodes_remove(void)
 			node_handles[i] = NULL;
 		}
 	}
-	if (node_major >= 0) {
+	/* Removing a devfs name does not close the old file descriptions.
+	 * Do not let another device take over their major while in use. */
+	lck_mtx_lock(&bt_host_lock);
+	bool idle = !node_opens;
+	lck_mtx_unlock(&bt_host_lock);
+	if (idle && node_major >= 0) {
 		(void)cdevsw_remove(node_major, &node_cdevsw);
 		node_major = -1;
 	}
@@ -675,6 +785,28 @@ nodes_make(void)
 
 /* ---- the thread that carries the packets --------------------------------------------------------------------- */
 
+/* No host lock across IOKit, socket or Skywalk teardown. An attached
+ * socket can keep the control registered (EBUSY). Do not discard that
+ * reference or wait for userspace. Its remaining callbacks are gated. */
+static void
+host_teardown(void)
+{
+	lck_mtx_lock(&bt_host_lock);
+	channel_open = tx_waiting = client_connected = false;
+	tx_line.count = rx_ring_queue.head = rx_ring_queue.count = 0;
+	lck_mtx_unlock(&bt_host_lock);
+	if (control != NULL) {
+		int error = ctl_deregister(control);
+		if (!error) {
+			control = NULL;
+		} else {
+			say("bt: inactive kernel control retained (%d)\n", error);
+		}
+	}
+	pipe_unmake();
+	nodes_remove();
+}
+
 static uint8_t to_controller[BT_H4_MOST], from_controller[BT_H4_MOST], answer[300], translated[300];
 
 /* HCI commands sent in place of bluetoothd's vendor ones (bt_translate), whose answers go back under the vendor opcode */
@@ -693,7 +825,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 	uint64_t said_at = 0;
 	uint32_t said_sent = 0, said_received = 0;
 
-	for (;;) {
+	while (link_up()) {
 		int length;
 		uint64_t now = mach_absolute_time(), ns;
 
@@ -708,7 +840,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		}
 
 		/* what bluetoothd wrote: whole packets, to the controller or answered here */
-		for (;;) {
+		while (link_up()) {
 			unsigned have;
 			uint8_t first;
 			int n;
@@ -722,7 +854,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				(void)kern_channel_notify(tx_ring, 0);
 			}
 			lck_mtx_unlock(&bt_host_lock);
-			if (n < 0) {
+			if (n < 0 && !private_link()) {
 				say("bt: %u bytes from bluetoothd that begin with %#x, no H4 packet a host sends: dropped\n", have, first);
 			}
 			if (n <= 0) {
@@ -775,8 +907,8 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		 * in a busy place has the controller send reports back to back, and a command to stop it would wait behind them.
 		 * The first is waited for up to a second -- the UART's interrupt, or bluetoothd's write (kick), ends the wait --
 		 * the rest not at all; 5 ms each with a controller that cannot be kicked (its receive is a poll) */
-		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller),
-		    controller->kick == NULL ? 5 : k == 0 ? 1000 : 0)) > 0;
+		for (unsigned k = 0; k < 8 && link_up() && (length = controller->receive(from_controller, sizeof(from_controller),
+		    controller->kick == NULL ? 5 : k == 0 ? 1000 : 0)) > 0 && link_up();
 		    k++) {
 			received++;
 			trace_packet('<', from_controller, (unsigned)length);
@@ -824,56 +956,60 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 	}
+	/* The driver has already marked the link permanently offline
+	 * and owns the hardware shutdown. */
+	board_bt_unpublish();
+	host_teardown();
+	say("bt: carrier offline, host stopped\n");
+	thread_terminate(current_thread());
 }
 
-/*
- * The Darwin side, made in the order bluetoothd comes to it backwards -- the nodes, the pipe, the kernel control, and
- * the service it looks for last -- and, should a step fail, what the steps before it made taken away again: the
- * controller's driver powers the controller down then, and bluetoothd is not to find a service with nothing behind it.
- * (A second start, or one after a failed start, is refused or tried afresh.)
- */
+/* Publish last. Only a successfully started carrier accepts traffic. If
+ * registration fails there is no carrier and this thread owns rollback. */
 int
 board_bt_start(const struct board_bt_controller *given)
 {
 	thread_t thread;
 	int error;
+	const struct board_bt_controller *empty = NULL;
 
-	if (controller != NULL) {
+	if (!given || !given->send || !given->receive) {
+		return EINVAL;
+	}
+	if (given->online && !given->online()) {
+		return ENXIO;
+	}
+	if (!__atomic_compare_exchange_n(&controller, &empty, given, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		return EBUSY;
 	}
 	PE_parse_boot_argn("bt_quirks", &quirks, sizeof(quirks));
-	PE_parse_boot_argn("bt_trace", &trace, sizeof(trace));
-	if ((error = nodes_make()) != 0) {
-		return error;
+	if (!given->online) {
+		PE_parse_boot_argn("bt_trace", &trace, sizeof(trace));
+	} else {
+		trace = 0;
 	}
-	if ((error = pipe_make()) != 0) {
-		nodes_remove();
-		return error;
+	if ((error = nodes_make()) != 0 || (error = pipe_make()) != 0 ||
+	    (error = control_register()) != 0 || (error = board_bt_publish()) != 0) {
+		goto fail;
 	}
-	if ((error = control_register()) != 0) {
-		pipe_unmake();
-		nodes_remove();
-		return error;
-	}
-	if ((error = board_bt_publish()) != 0) {
-		(void)ctl_deregister(control);
-		control = NULL;
-		pipe_unmake();
-		nodes_remove();
-		return error;
-	}
-	controller = given;
-	if (kernel_thread_start(carry, NULL, &thread) != KERN_SUCCESS) {
-		controller = NULL;
+	if (!link_up() || kernel_thread_start(carry, NULL, &thread) != KERN_SUCCESS) {
+		error = link_up() ? ENOMEM : ENXIO;
 		board_bt_unpublish();
-		(void)ctl_deregister(control);
-		control = NULL;
-		pipe_unmake();
-		nodes_remove();
-		return ENOMEM;
+		goto fail;
 	}
+	/* The carrier owns teardown from now on, even if its first receive
+	 * already failed. Never return an error that gives ownership back. */
+	__atomic_store_n(&host_started, true, __ATOMIC_RELEASE);
 	thread_deallocate(thread);
-	say("bt: %s is Darwin's: service \"bluetooth\", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made "
-	    "(bt_quirks=%#x)\n", controller->name, quirks);
+	if (host_online()) {
+		say("bt: %s is Darwin's: service \"bluetooth\", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made "
+		    "(bt_quirks=%#x)\n", controller->name, quirks);
+	}
 	return 0;
+fail:
+	host_teardown();
+	if (!control) {
+		__atomic_store_n(&controller, NULL, __ATOMIC_RELEASE);
+	}
+	return error;
 }

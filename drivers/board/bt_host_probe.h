@@ -12,7 +12,7 @@
 #include "log.h"
 
 static const char *
-bt6390_loader_identity(void)
+bt6390_loader_identity(uint8_t *little)
 {
 	DTEntry chosen;
 	const void *bt, *wifi;
@@ -30,12 +30,21 @@ bt6390_loader_identity(void)
 	    size != 6 || !wifi || (*(const uint8_t *)wifi & 3) != 2) {
 		return "wifi-unverified";
 	}
-	return memcmp(bt, wifi, 6) == 0 ? "duplicate" : "ok";
+	if (memcmp(bt, wifi, 6) == 0) {
+		return "duplicate";
+	}
+	if (little) {
+		/* The loader stores the address MSB first, the controller's tag 2 and Read_BD_ADDR LSB first. */
+		for (unsigned i = 0; i < 6; i++) {
+			little[i] = ((const uint8_t *)bt)[5 - i];
+		}
+	}
+	return "ok";
 }
 
 /* Boot-arg bt_step=N takes precedence on alioth, including zero and unsupported steps. */
 static void
-bt6390_host_or_step(void (*step_init)(void))
+bt6390_host_or_step(void (*step_init)(void), void (*host_init)(void))
 {
 	unsigned step = 0;
 	int mode = 0;
@@ -44,14 +53,20 @@ bt6390_host_or_step(void (*step_init)(void))
 		step_init();      /* the diagnostic owns its own validation and all hardware access */
 		return;
 	}
-	/* Boot-arg bt=1 checks only alioth's H4BC loader identity. The radio stays off and bt=2 is unavailable. */
+	/* Boot-arg bt=1 checks only alioth's loader identity, bt=2 requires the separate experimental H4BC opt-in. */
 	if (!PE_parse_boot_argn("bt", &mode, sizeof(mode))) {
 		return;
 	}
 	if (mode == 1) {
-		hakios_say("bt6390: H4BC /chosen identity=%s (read only, no controller handoff)\n", bt6390_loader_identity());
+		hakios_say("bt6390: H4BC /chosen identity=%s (read only, no controller handoff)\n", bt6390_loader_identity(NULL));
 	} else if (mode == 2) {
-		hakios_say("bt6390: bt=2 unavailable, no controller handoff\n");
+		int allow = 0;
+		/* Boot-arg bt_handoff=1 with bt=2 opts into the alioth firmware and H4BC trial, requiring bt_rx_byte=1 touchscreen=0 wifi=0 and no bt_step or wifi_step. */
+		if (PE_parse_boot_argn("bt_handoff", &allow, sizeof(allow)) && allow == 1) {
+			host_init();
+		} else {
+			hakios_say("bt6390: bt=2 unavailable without bt_handoff=1, no controller handoff\n");
+		}
 	}
 }
 

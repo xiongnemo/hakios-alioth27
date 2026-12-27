@@ -1,8 +1,8 @@
 /*
  * Darwin's side of Bluetooth (drivers/board/bt_host.c), run as a host program: its kernel control
  * com.apple.uart.sk.bluetooth, called as XNU's sockets call it, in front of a controller that keeps what it is sent.
- * Skywalk is a stand-in that never opens a channel (fakekernel/skywalk), so what reaches the controller is what was
- * written to the socket. What is tested: one socket at a time -- a second is refused while one is connected, and the
+ * Skywalk is a stand-in with no slots (fakekernel/skywalk). The link-loss cases call its callbacks directly.
+ * Only bytes written to the socket reach the controller. What is tested: one socket at a time -- a second is refused while one is connected, and the
  * first one's half-written packet is not touched by it; what comes from a socket that is not the connected one is
  * refused, and changes nothing. Also the H4BC socket options and the read-only alioth loader check.
  *
@@ -13,6 +13,7 @@
 #include "fakekernel.h"
 #include <sys/kern_control.h>
 #include <sys/board/bt.h>
+#include <skywalk/os_skywalk_private.h>
 
 extern char log_text[];
 static int failures;
@@ -33,9 +34,29 @@ void mbuf_freem(mbuf_t m __unused) { }
 void read_random(void *buffer, u_int size) { memset(buffer, 0x5a, size); }
 
 /* The service bluetoothd finds the controller by (iokit/Kernel/BoardBluetooth.cpp). */
-static unsigned publications;
-int board_bt_publish(void) { publications++; return 0; }
-void board_bt_unpublish(void) { }
+static unsigned publications, withdrawals, deregistrations;
+static bool fail_publish, fail_control, fail_thread, fail_attr, busy_control, carrier_done;
+int board_bt_publish(void) { if (fail_publish) return ENXIO; publications++; return 0; }
+void board_bt_unpublish(void) { withdrawals++; }
+
+static kern_return_t
+start_carrier(thread_continue_t fn, void *arg, thread_t *thread)
+{
+	return fail_thread ? KERN_FAILURE : kernel_thread_start(fn, arg, thread);
+}
+
+static kern_return_t
+end_carrier(thread_t thread)
+{
+	__atomic_store_n(&carrier_done, true, __ATOMIC_RELEASE);
+	return thread_terminate(thread);
+}
+
+static errno_t
+set_attr(nexus_attr_t a, nexus_attr_type_t t, uint64_t v)
+{
+	return fail_attr && t == NEXUS_ATTR_RX_RINGS ? EINVAL : kern_nexus_attr_set(a, t, v);
+}
 
 /* ---- the kernel control, kept as registered, and a socket's calls into it as XNU makes them -------------------- */
 
@@ -44,12 +65,15 @@ static struct kern_ctl_reg registered;
 errno_t
 ctl_register(struct kern_ctl_reg *reg, kern_ctl_ref *ref)
 {
+	if (fail_control) {
+		return ENOMEM;
+	}
 	registered = *reg;
 	*ref = &registered;
 	return 0;
 }
 
-errno_t ctl_deregister(kern_ctl_ref ref __unused) { return 0; }
+errno_t ctl_deregister(kern_ctl_ref ref __unused) { deregistrations++; return busy_control ? EBUSY : 0; }
 
 /* a socket of UNIT connects: 0 or the control's errno -- and, refused, its disconnect called all the same, with its own
  * unit (XNU's ctl_connect does so) */
@@ -102,10 +126,41 @@ controller_receive(uint8_t *h4 __unused, unsigned room __unused, unsigned wait_m
 	return 0;
 }
 
-static const struct board_bt_controller controller_model = { "the model", controller_send, controller_receive };
+static const struct board_bt_controller controller_model = { "the model", controller_send, controller_receive, NULL, NULL };
+
+static int radio_up, lose_tx, lose_rx;
+static int radio_online(void) { return __atomic_load_n(&radio_up, __ATOMIC_ACQUIRE); }
+
+static int
+radio_send(const uint8_t *bytes, unsigned length)
+{
+	if (__atomic_exchange_n(&lose_tx, 0, __ATOMIC_ACQ_REL)) {
+		__atomic_store_n(&radio_up, 0, __ATOMIC_RELEASE);
+		return ENXIO;
+	}
+	return controller_send(bytes, length);
+}
+
+static int
+radio_receive(uint8_t *data, unsigned room, unsigned ms)
+{
+	if (__atomic_exchange_n(&lose_rx, 0, __ATOMIC_ACQ_REL)) {
+		__atomic_store_n(&radio_up, 0, __ATOMIC_RELEASE);
+		return -1;
+	}
+	return controller_receive(data, room, ms);
+}
+
+static const struct board_bt_controller monitored = { "monitored", radio_send, radio_receive, NULL, radio_online };
 
 /* (statics of the file under test are the test's to read) */
+#define kernel_thread_start start_carrier
+#define thread_terminate end_carrier
+#define kern_nexus_attr_set set_attr
 #include "board/bt_host.c"
+#undef kern_nexus_attr_set
+#undef thread_terminate
+#undef kernel_thread_start
 
 /* Only the loader properties used by the probe. No controller or radio registers. */
 static const uint8_t identity[] = { 2, 1, 2, 3, 4, 5 }, other[] = { 2, 1, 2, 3, 4, 6 };
@@ -136,6 +191,8 @@ probe_property(const DTEntry entry, const char *name, const void **value, unsign
 #undef SecureDTGetProperty
 
 static void step_init(void) { steps++; }
+static unsigned hosts;
+static void host_init(void) { hosts++; }
 
 /* what the controller was sent: exactly these bytes? */
 static bool
@@ -166,24 +223,24 @@ alioth_probe(void)
 	static const uint8_t empty[6], group[6] = { 3, 0, 0, 0, 0, 1 };
 
 	boot_args = "bt=1";
-	bt6390_host_or_step(step_init);
+	bt6390_host_or_step(step_init, host_init);
 	CHECK(reads == 2 && logged("identity=ok (read only, no controller handoff)"), "two loader addresses checked");
 	bt_value = NULL;
-	bt6390_host_or_step(step_init);
+	bt6390_host_or_step(step_init, host_init);
 	CHECK(logged("identity=missing"), "no property");
 	bt_value = empty;
-	CHECK(!strcmp(bt6390_loader_identity(), "invalid"), "empty address");
+	CHECK(!strcmp(bt6390_loader_identity(NULL), "invalid"), "empty address");
 	bt_value = group;
-	CHECK(!strcmp(bt6390_loader_identity(), "invalid"), "group address");
+	CHECK(!strcmp(bt6390_loader_identity(NULL), "invalid"), "group address");
 	bt_value = identity;
 	bt_size = 5;
-	CHECK(!strcmp(bt6390_loader_identity(), "invalid"), "short property");
+	CHECK(!strcmp(bt6390_loader_identity(NULL), "invalid"), "short property");
 	bt_size = sizeof(identity);
 	wifi_value = NULL;
-	CHECK(!strcmp(bt6390_loader_identity(), "wifi-unverified"), "missing peer");
+	CHECK(!strcmp(bt6390_loader_identity(NULL), "wifi-unverified"), "missing peer");
 	wifi_value = identity;
-	CHECK(!strcmp(bt6390_loader_identity(), "duplicate"), "duplicate loader addresses");
-	CHECK(!steps && !publications && !pipe_ready && !controller && !registered.ctl_connect,
+	CHECK(!strcmp(bt6390_loader_identity(NULL), "duplicate"), "duplicate loader addresses");
+	CHECK(!steps && !hosts && !publications && !pipe_ready && !controller && !registered.ctl_connect,
 	    "no UART diagnostic, service, Skywalk pipe, controller or socket");
 }
 
@@ -191,22 +248,25 @@ static void
 alioth_precedence(void)
 {
 	static const char *const quiet[] = { "", "bt=0", "bt=-1", "bt=3" };
-	static const char *const overrides[] = { "bt_step=0 bt=1", "bt=1 bt_step=1", "bt_step=4 bt=2", "bt=1 bt_step=5" };
+	static const char *const overrides[] = { "bt_step=0 bt=1", "bt=1 bt_step=1", "bt_step=4 bt=2 bt_handoff=1", "bt=1 bt_step=5" };
 
 	for (unsigned i = 0; i < sizeof(quiet) / sizeof(quiet[0]); i++) {
 		boot_args = quiet[i];
-		bt6390_host_or_step(step_init);
+		bt6390_host_or_step(step_init, host_init);
 	}
 	CHECK(!steps && !reads && !log_text[0], "no implicit probe");
 	for (unsigned i = 0; i < sizeof(overrides) / sizeof(overrides[0]); i++) {
 		boot_args = overrides[i];
-		bt6390_host_or_step(step_init);
+		bt6390_host_or_step(step_init, host_init);
 		CHECK(steps == i + 1 && !reads && !log_text[0], "step owns %s", boot_args);
 	}
 	boot_args = "bt=2";
-	bt6390_host_or_step(step_init);
-	CHECK(logged("bt=2 unavailable") && !reads && !publications && !pipe_ready && !controller && !registered.ctl_connect,
+	bt6390_host_or_step(step_init, host_init);
+	CHECK(!hosts && logged("bt=2 unavailable") && !reads && !publications && !pipe_ready && !controller && !registered.ctl_connect,
 	    "the host is not given an uninitialised controller");
+	boot_args = "bt=2 bt_handoff=1";
+	bt6390_host_or_step(step_init, host_init);
+	CHECK(hosts == 1 && !reads, "only this explicit combination reaches the separate hardware gate");
 }
 
 /* As bluetoothd would open H4BC. Use the arm64 option values, independent of the driver's defines. */
@@ -279,11 +339,95 @@ not_the_connected_socket(void)
 	EVENTUALLY(sent_exactly(acl, sizeof(acl)), 2000, "only it reaches the controller (%u bytes)", sent_length);
 }
 
+static bool
+unregistered(void)
+{
+	return !controller && !control && !host_online() && !pipe_ready && !pipe_controller &&
+	    uuid_is_null(pipe_instance) && uuid_is_null(pipe_provider) && uuid_is_null(pipe_domain) &&
+	    node_major < 0 && fake_dev_open("btwake", 0) == -1;
+}
+
+static void
+handoff_rollback(void)
+{
+	CHECK(board_bt_start(NULL) == EINVAL && board_bt_start(&monitored) == ENXIO && unregistered(),
+	    "no registration before the link is up");
+	radio_up = 1;
+	fail_attr = true;
+	CHECK(board_bt_start(&monitored) == EINVAL && unregistered() && !publications, "a failed Skywalk attribute rolls back");
+	fail_attr = false;
+	fail_control = true;
+	CHECK(board_bt_start(&monitored) == ENOMEM && unregistered() && !publications, "control registration rollback");
+	fail_control = false;
+	fail_publish = true;
+	CHECK(board_bt_start(&monitored) == ENXIO && unregistered() && !publications && !withdrawals &&
+	    deregistrations == 1, "publish failure removes only what we made");
+	fail_publish = false;
+	fail_thread = true;
+	CHECK(board_bt_start(&monitored) == ENOMEM && unregistered() && publications == 1 && withdrawals == 1 &&
+	    deregistrations == 2 && !fake_threads_started && connect_unit(1) == ENXIO, "no service without a carrier");
+}
+
+static void
+handoff_fault(bool transmit)
+{
+	void *context = NULL;
+	uint8_t data[2 * sizeof(acl)];
+	uuid_t uuid;
+	size_t n = sizeof(uuid);
+	struct program_termios settings = { 0 };
+	kern_channel_ring_t ring = (kern_channel_ring_t)(uintptr_t)1;
+
+	boot_args = "bt_trace=32";
+	busy_control = transmit;    /* XNU returns EBUSY from ctl_deregister while a socket remains. */
+	radio_up = 1;
+	CHECK(board_bt_start(&monitored) == 0 && publications == 1 && connect_unit(1) == 0 &&
+	    board_bt_start(&monitored) == EBUSY, "one live bridge");
+	CHECK(try_as_root("bt_trace", 4) == EPERM && get("bt_trace") == 0, "no boot or live packet trace");
+	CHECK(pipe_connected(NULL, NULL, NULL) == 0 && pipe_ring_init(NULL, NULL, NULL, ring, true, &context) == 0 &&
+	    pipe_sync_tx(NULL, NULL, ring, 0) == 0 && pipe_sync_rx(NULL, NULL, ring, 0) == 0, "fake channel online");
+	CHECK(write_unit(1, acl, sizeof(acl)) == 0, "live socket accepts traffic");
+	EVENTUALLY(sent_exactly(acl, sizeof(acl)), 2000, "healthy packet reached the controller");
+	deliver(acl, sizeof(acl));
+	if (transmit) {
+		memcpy(data, acl, sizeof(acl));
+		memcpy(data + sizeof(acl), acl, sizeof(acl));
+		__atomic_store_n(&lose_tx, 1, __ATOMIC_RELEASE);
+		CHECK(write_unit(1, data, sizeof(data)) == 0, "queued pair, first send fails");
+	} else {
+		CHECK(disconnect_unit(1) == 0, "client already closed");
+		__atomic_store_n(&lose_rx, 1, __ATOMIC_RELEASE);
+	}
+	EVENTUALLY(__atomic_load_n(&carrier_done, __ATOMIC_ACQUIRE), 2000, "carrier exited");
+	CHECK(!host_online() && !radio_online() && !channel_open && !client_connected && !pipe_ready && !pipe_controller &&
+	    uuid_is_null(pipe_instance) && !tx_line.count && !rx_ring_queue.count && sent_packets == 1 &&
+	    withdrawals == 1 && deregistrations == 1 && (control != NULL) == busy_control &&
+	    fake_threads_started == 1 && fake_threads_released == 1, "one teardown, no further traffic");
+	CHECK(fake_dev_open("btwake", 0) == -1 && fake_dev_open("btreset", 0) == -1 &&
+	    fake_dev_open("btpoweroff", 0) == -1 && node_open(0, 0, 0, NULL) == ENXIO, "retire device nodes");
+	CHECK(connect_unit(2) == ENXIO && write_unit(1, acl, sizeof(acl)) == ENXIO &&
+	    registered.ctl_getopt(&registered, 1, NULL, OPTION_CHANNEL_UUID, uuid, &n) == ENXIO && !n &&
+	    registered.ctl_setopt(&registered, 1, NULL, (int)OPTION_TIOCSETA, &settings, sizeof(settings)) == ENXIO &&
+	    disconnect_unit(1) == 0, "no socket revival or UUID after loss");
+	CHECK(pipe_pre_connect(NULL, NULL, NULL, 0, NULL, &context) == ENXIO && pipe_connected(NULL, NULL, NULL) == ENXIO &&
+	    pipe_ring_init(NULL, NULL, NULL, ring, false, &context) == ENXIO &&
+	    pipe_sync_tx(NULL, NULL, ring, 0) == ENXIO && pipe_sync_rx(NULL, NULL, ring, 0) == ENXIO,
+	    "stale and new channel callbacks fail closed");
+	pipe_ring_fini(NULL, NULL, ring);
+	pipe_disconnected(NULL, NULL, NULL);
+	CHECK(logged("H4BC socket connected") && logged("H4BC channel connected") && !logged("bt: >#") && !logged("pid ") && !logged("bytes: ") && !said &&
+	    logged("carrier offline") && board_bt_start(&controller_model) == EBUSY, "no packet data or reuse after a fault");
+}
+
+static void handoff_tx_fault(void) { handoff_fault(true); }
+static void handoff_rx_fault(void) { handoff_fault(false); }
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "alioth_probe", alioth_probe }, { "alioth_precedence", alioth_precedence }, { "h4bc_control", h4bc_control },
+		{ "handoff_rollback", handoff_rollback }, { "handoff_tx_fault", handoff_tx_fault }, { "handoff_rx_fault", handoff_rx_fault },
 		{ "a_second_socket", a_second_socket }, { "not_the_connected_socket", not_the_connected_socket },
 	};
 

@@ -38,7 +38,37 @@ What the bridge does when the two sides go at different speeds, or bluetoothd co
 - **A start that fails** takes away what it made: the nodes, the pipe, the kernel control, and the service, which is
   made last. The controller's driver powers the controller down then.
 
-## The levels
+## Alioth (QCA6390)
+
+Off by default. An explicit `bt_step` takes precedence, even when zero. Step 1 inspects the board. Steps 2
+and 3 add clocks and UART loopback. Step 4 reads the ROM. Step 5 downloads both private files into RAM,
+checks the patched version and reads the address, then powers the controller down. Use
+`bt_step=5 bt_rx_byte=1 touchscreen=0 wifi=0` as the preliminary check. Keep `wifi_step` absent.
+
+For the experimental handoff use the same local small image, containing both `fw/qca6390-bt/htbtfw20.tlv`
+and `fw/qca6390-bt/htnv20.bin` from the phone. Keep the system's bluetoothd and BlueTool jobs, the
+BlueTool library from `darwin/userland/root26-darwin.sh` and the default H4BC transport. Leave
+`bt_step` and `wifi_step` out. `bt=1` alone checks the loader identity without accessing the hardware.
+The full trial requires all of these arguments.
+
+```
+bt=2 bt_handoff=1 bt_rx_byte=1 touchscreen=0 wifi=0
+```
+
+The physical UART stays at 115200. The driver sets tag 2 in a private RAM copy to the loader's Bluetooth
+address and verifies the controller reports that same address. The hardware flow control, in-band wake
+acknowledgement and patched version must all work before registration. `bt_fw=0` is rejected. A successful
+registration sets `kern.hakios.bt_state` to 2 for BlueTool. Check separately for `bt: H4BC socket connected`,
+`bt: H4BC channel connected` and actual packets in **both** controller directions. Replies counted as
+`answered here` are local. The model tests do not establish discovery, pairing or audio on the phone.
+
+The host and controller signal sleep independently. A framing error, lost controller clock, transmit
+failure or missing wake acknowledgement stops the transport for the rest of this boot. Look for
+`state=-1` on bring-up failure or `H4 transport stopped` at runtime. The controller enable goes low
+and the driver restores its UART and clock configuration where possible. Shared radio supply votes
+stay until reset. Packet tracing is disabled on this transport.
+
+## The levels for bluetooth-wcn-uart
 
 | Boot argument | What happens |
 | --- | --- |

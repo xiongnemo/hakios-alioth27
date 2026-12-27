@@ -1,6 +1,6 @@
 /*
  * QCA6390 (Hastings) ROM download on the K40. Included by bt_qca6390.h.
- * The temporary controller belongs to the probe until its common rollback.
+ * The probe owns QUP6 until rollback or a successful handoff.
  * No vendor files or device addresses are built into the driver.
  */
 #define BT6390_PATCH "qca6390-bt/htbtfw20.tlv"
@@ -13,19 +13,23 @@
  * A single probe owns QUP6. Never put this much storage on the kernel stack. */
 static bool bt6390_fast_trial;
 static uint32_t bt6390_manual_rfr;
+static uint16_t bt6390_patched;
 static uint8_t bt6390_config[8192];
 
 static bool
 bt6390_tags(const uint8_t *file, uint32_t size, unsigned baud)
 {
-	unsigned hci = 0, sleep = 0;
+	unsigned hci = 0, sleep = 0, address = 0;
 	for (unsigned pos = 4; pos < size;) {
 		if (size - pos < 12) return false;
 		unsigned id = file[pos] | (unsigned)file[pos+1] << 8;
 		unsigned n = file[pos+2] | (unsigned)file[pos+3] << 8;
 		pos += 12;
 		if (n > size - pos || (id == 2 && n != 6)) return false;
-		if (id == 17) {
+		if (id == 2 && bt6390_handoff) {
+			if (address) return false;
+			address = pos;
+		} else if (id == 17) {
 			if (n < 3 || hci) return false;
 			hci = pos;
 		} else if (id == 27) {
@@ -34,8 +38,10 @@ bt6390_tags(const uint8_t *file, uint32_t size, unsigned baud)
 		}
 		pos += n;
 	}
-	if (!hci || !sleep) return false;
+	if (!hci || !sleep || (bt6390_handoff && !address)) return false;
 	memcpy(bt6390_config, file, size);
+	/* Match BoardBluetooth only for a real handoff. Never modify the image or publish this value in a log. */
+	if (address) memcpy(bt6390_config + address, bt6390_expected, 6);
 	/* As in Linux drivers/bluetooth/btqca.c, tags 17 and 27. Hastings
 	 * keeps the UART rate in byte one, beside the IBS enable flag. */
 	bt6390_config[hci] |= 0x80;
@@ -222,14 +228,28 @@ bt6390_firmware(uint16_t cold_subversion)
 	if (!bt6390_send_file(patch, (uint32_t)plen, p.mode)) return false;
 	sleep_ms(10);
 	if (!bt6390_send_file(bt6390_config, (uint32_t)nlen, BT_QCA_ANSWERS_ALL)) return false;
+	if (bt6390_handoff) {
+		/* As in the K40's 16.5 sequence, stop controller diagnostic traffic before reset. */
+		const uint8_t logging[] = { 1, 0x17, 0xfc, 2, 0x14, 0 };
+		if (!bt6390_write(logging, sizeof(logging)) ||
+		    !bt6390_complete(e, bt6390_event(e, now_us() + 2000000), 0xfc17)) {
+			hakios_say("bt6390: controller logging not disabled\n");
+			return false;
+		}
+	}
 	if (!bt6390_probe_command(0x0c03, e, 7) || !bt6390_probe_command(0x1001, e, 15) ||
 	    e[11] != 29 || e[12] != 0 || (e[13] | (unsigned)e[14] << 8) == cold_subversion) {
 		hakios_say("bt6390: patched version not confirmed\n");
 		return false;
 	}
+	if (bt6390_handoff) bt6390_patched = e[13] | (uint16_t)e[14] << 8;
 	hakios_say("bt6390: reset complete, firmware running at %u\n", baud);
 	if (!bt6390_probe_command(0x1009, e, 13)) {
 		hakios_say("bt6390: address reply missing or malformed\n");
+		return false;
+	}
+	if (bt6390_handoff && memcmp(e + 7, bt6390_expected, 6) != 0) {
+		hakios_say("bt6390: controller identity mismatch\n");
 		return false;
 	}
 	hakios_say("bt6390: address present, 6 bytes\n");

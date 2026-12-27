@@ -440,7 +440,7 @@ static bool bt6390_live(void);
 /* Keep unused bytes of a FIFO word, including when two H4 events share that word. */
 static uint32_t rx_word;
 static unsigned rx_left;
-static bool bt6390_byte_rx;     /* Only between the probe's external RX start and cleanup. */
+static bool bt6390_byte_rx;     /* Only after external RX starts and until the owner cleans up. */
 
 /*
  * A byte from the controller: one the FIFO's last word still holds whatever the time, else one that comes before
@@ -870,13 +870,18 @@ static const struct board_bt_controller qualcomm_uart = {
 	.name = "the Qualcomm controller on the UART", .send = controller_send, .receive = controller_receive,
 };
 
-#include "bt_qca6390.h"
 #include "bt_host_probe.h"
+#include "bt_qca6390.h"
 
 void
 hakios_bt_uart_quiesce(void)
 {
 	returning = true;
+	if (bt6390_handoff) {
+		/* loader_return stopped all other cores. Do not take host locks or wait for the carrier. */
+		__atomic_store_n(&bt6390_running, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&board_bt_state, 0, __ATOMIC_RELEASE);
+	}
 	if (bt6390_active) {
 		(void)bt6390_cleanup();
 	} else {
@@ -975,7 +980,7 @@ hakios_bt_uart_init(void)
 	thread_t thread;
 
 	if (hakios_board_has(HAKIOS_HAS_BLUETOOTH_QCA6390)) {
-		bt6390_host_or_step(bt6390_init);
+		bt6390_host_or_step(bt6390_init, bt6390_host_init);
 		return;
 	}
 	/* boot-arg bt=-1: read and log only; bt=1: power, UART and HCI identification; bt=2: then the controller

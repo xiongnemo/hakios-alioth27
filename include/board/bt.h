@@ -20,7 +20,13 @@ struct board_bt_controller {
 	int (*receive)(uint8_t *h4, unsigned room, unsigned wait_ms);
 	/* a receive that waits is to come back at once: bluetoothd has written something (NULL: receive is a poll) */
 	void (*kick)(void);
+	/* Optional, nonblocking and safe under the host lock. Once offline, stay offline for this boot.
+	 * The controller and this callback must outlive any open socket or channel. */
+	int (*online)(void);
 };
+
+/* Shared kern.hakios.bt_state. Only a controller's own driver changes its state. */
+extern int board_bt_state;
 
 /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
 int board_bt_start(const struct board_bt_controller *controller);

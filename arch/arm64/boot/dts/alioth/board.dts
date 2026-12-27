@@ -131,7 +131,7 @@
 	};
 
 	// The same chip's Bluetooth: its UART (QUP6), BT_EN and the sideband, on the north tile. The first three rails are shared
-	// with Wi-Fi: their votes stay until the phone restarts. Off unless bt_step is explicit. See board/bt_qca6390.h.
+	// with Wi-Fi: their votes stay until the phone restarts. Power only on explicit probes or opted-in H4BC. See board/bt_qca6390.h.
 	bt-qca6390 {
 		serial-engine = <0x00998000>;
 		clocks = <0x17004 0x17008 0x1772c>;

@@ -52,6 +52,8 @@ bt6390_live(void)
 	    !(rd(gcc + W->clocks[1]) & 2) && engine_clocked();
 }
 static unsigned bt6390_step;
+static bool bt6390_handoff;        /* stays false for all numbered probes */
+static uint8_t bt6390_expected[6]; /* loader address, HCI byte order, cleared before publication */
 static bool bt6390_active, bt6390_hwcg, bt6390_configured;
 static const uint16_t bt6390_regs[] = {
 	0x48, 0x4c, 0x22c, 0x258, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x270,
@@ -407,6 +409,8 @@ bt6390_cleanup(void)
 	return ok;
 }
 
+#include "bt_qca6390_host.h"
+
 static void
 bt6390_thread(__unused void *arg, __unused wait_result_t result)
 {
@@ -425,30 +429,38 @@ bt6390_thread(__unused void *arg, __unused wait_result_t result)
 	if (ok && bt6390_step >= 4) {
 		ok = bt6390_rom();
 	}
+	if (bt6390_handoff) {
+		memset(bt6390_expected, 0, sizeof(bt6390_expected));
+		memset(bt6390_config, 0, sizeof(bt6390_config));
+		if (ok && bt6390_publish()) {
+			thread_terminate(current_thread());
+			return;
+		}
+		__atomic_store_n(&board_bt_state, -1, __ATOMIC_RELEASE);
+	}
 	if (bt6390_active) {
 		bool clean = bt6390_cleanup();
 		hakios_say("bt6390: restore %s\n", clean ? "done" : "failed");
 		ok &= clean;
 	}
-	hakios_say("bt6390: step %u %s\n", bt6390_step, ok ? "done" : "stopped");
+	if (bt6390_handoff) {
+		hakios_say("bt6390: H4BC unavailable, state=-1\n");
+	} else {
+		hakios_say("bt6390: step %u %s\n", bt6390_step, ok ? "done" : "stopped");
+	}
 	thread_terminate(current_thread());
 }
 
-static void
-bt6390_init(void)
+static bool
+bt6390_start(unsigned step, bool handoff)
 {
 	const struct hakios_board *b = hakios_board();
-	unsigned step = 0;
 	thread_t thread;
-	/* Boot-arg bt_step=1 inspects alioth's QCA6390 pins, supplies and clocks without writes, 2 temporarily votes for QUP6, 3 adds internal UART loopback, 4 checks the ROM, 5 loads the private patch and NVM in RAM and checks HCI, then powers down (votes held to reset). For 2 to 5 set touchscreen=0 and wifi=0 without wifi_step. */
-	if (!PE_parse_boot_argn("bt_step", &step, sizeof(step)) || step == 0 || step > 5) {
-		return;
-	}
 	if (!b || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250") ||
 	    b->wifi.radio_model != 2 || !b->clocks.gcc || !b->pins.tlmm || !b->rpmh.cmd_db || !b->rpmh.cmd_db_size ||
 	    !W->serial_engine || W->supply_count != 4 || W->enable_gpio == b->wifi.enable) {
 		hakios_say("bt6390: unexpected wiring\n");
-		return;
+		return false;
 	}
 	if (step >= 2) {
 		int32_t touch = -1, wlan = -1, probe = 0;
@@ -457,11 +469,50 @@ bt6390_init(void)
 		PE_parse_boot_argn("wifi_step", &probe, sizeof(probe));
 		if (touch || wlan || probe) {
 			hakios_say("bt6390: step %u stopped: need touchscreen=0 wifi=0 without wifi_step\n", step);
-			return;
+			return false;
 		}
 	}
 	bt6390_step = step;
+	bt6390_handoff = handoff;
 	if (kernel_thread_start(bt6390_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+		return true;
 	}
+	return false;
+}
+
+static void
+bt6390_init(void)
+{
+	unsigned step = 0;
+	/* Boot-arg bt_step=1 inspects alioth's QCA6390 pins, supplies and clocks without writes, 2 temporarily votes for QUP6, 3 adds internal UART loopback, 4 checks the ROM, 5 loads the private patch and NVM in RAM and checks HCI, then powers down (votes held to reset). For 2 to 5 set touchscreen=0 and wifi=0 without wifi_step. */
+	if (!PE_parse_boot_argn("bt_step", &step, sizeof(step)) || step == 0 || step > 5) {
+		return;
+	}
+	if (!bt6390_handoff && !bt6390_step) (void)bt6390_start(step, false);
+}
+
+/* A persistent transport is a separate experiment. Reuse the firmware
+ * trial's guards and complete handshake, never its temporary ownership. */
+static void
+bt6390_host_init(void)
+{
+	int idle = 0, byte = 0, baud = 115200, fw = 1, wifi_step;
+	if (bt6390_step || !__atomic_compare_exchange_n(&board_bt_state, &idle, 1, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+	PE_parse_boot_argn("bt_rx_byte", &byte, sizeof(byte));
+	/* Boot-arg bt_baud=115200 is the only physical UART speed for this handoff. */
+	PE_parse_boot_argn("bt_baud", &baud, sizeof(baud));
+	/* Boot-arg bt_fw=0 is rejected on alioth because H4BC requires the RAM patch. */
+	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
+	if (byte != 1 || baud != 115200 || fw != 1 || PE_parse_boot_argn("wifi_step", &wifi_step, sizeof(wifi_step))) {
+		hakios_say("bt6390: H4BC needs byte RX, 115200 baud and firmware, without a Wi-Fi probe\n");
+	} else if (strcmp(bt6390_loader_identity(bt6390_expected), "ok")) {
+		hakios_say("bt6390: H4BC loader identity rejected\n");
+	} else if (bt6390_start(5, true)) {
+		return;
+	}
+	memset(bt6390_expected, 0, sizeof(bt6390_expected));
+	__atomic_store_n(&board_bt_state, -1, __ATOMIC_RELEASE);
+	hakios_say("bt6390: H4BC unavailable, state=-1\n");
 }
