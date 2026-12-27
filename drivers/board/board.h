@@ -56,6 +56,7 @@ enum {
 	HAKIOS_HAS_HAPTIC_AW8697   = 1u << 25,  /* ... or an AW8697 there instead: the same haptic { }, the same driver; a board
 	                                         * lists one of the two */
 	HAKIOS_HAS_TORCH_PM8350C   = 1u << 9,   /* the flash LED module of a PM8350C (board/torch.c) */
+	HAKIOS_HAS_TORCH_PM8150L   = 1u << 31,  /* ... or of a PM8150L there instead: the same torch { }, the same driver; a board lists one */
 	HAKIOS_HAS_CAMERA_SM7325   = 1u << 10,  /* cameras on an SM7325's camera blocks, powered by a PM8008, wired as
 	                                         * the board's camera { } says (board/camera.c) */
 	HAKIOS_HAS_WIFI_WCN6750    = 1u << 11,  /* a WCN6750 radio on the SoC's own Wi-Fi DSP (board/wifi.c) */

@@ -695,8 +695,8 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `ir` | ir_test=1 with ir=2, one frame at the start after the probe: 100 us of light, 100 of dark, 100 of light, which means nothing to any television, to see the whole way work without a program |
-| `ir_test` | ir_test=1 with ir=2, one frame at the start after the probe: 100 us of light, 100 of dark, 100 of light, which means nothing to any television, to see the whole way work without a program |
+| `ir` | ir=1: the infrared LED's engine looked at once, and /dev/hakios-ir without sending; ir=2: with it (default off) |
+| `ir_test` | ir_test=1 one frame at the start after the probe, where frames are sent: 100 us of light, 100 of dark, 100 of light, which means nothing to any television, to see the whole way work without a program |
 
 ### `bsd/dev/board/nfc.c`
 

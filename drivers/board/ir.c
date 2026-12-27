@@ -12,7 +12,7 @@
  *              reads the engine, the wrapper's version, the clock's presets and the SMMU, and withdraws the engine's clock
  *              vote: it writes nothing to the engine, the pins or the SMMU
  *   ir=2       SEND as well, by the engine's own DMA; the waveform's buffer (144 KB in one piece) taken at boot
- *   ir_test=1  with ir=2, one frame at the start after the probe: 100 us of light, 100 of dark, 100 of light, which means
+ *   ir_test=1  one frame at the start after the probe, where frames are sent: 100 us of light, 100 of dark, 100 of light, which means
  *              nothing to any television, to see the whole way work without a program
  *
  * A frame, under one lock:

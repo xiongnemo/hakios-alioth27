@@ -210,7 +210,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
 # what a feature needs of the SoC file: a board cannot list a feature its SoC has no addresses for
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
                  'battery-fg-gen4': ('spmi',),
-                 'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
+                 'torch-pm8350c': ('spmi',), 'torch-pm8150l': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
                  # the part drivers that drive the SoC's pins, switch a bus's clocks on in the GCC, ask RPMh
@@ -227,7 +227,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-cs35l41': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'wifi-qca6390': 'wifi_stream',
              'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm8150l', 'camera-sm7325')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -255,6 +255,7 @@ FEATURE_BOOTARGS = {
     'imu-lsm6dso': 'sensors=1 looks; sensors=2 follows the orientation',
     'imu-bmi160': 'sensors=1 looks; sensors=2 follows the orientation',
     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
+    'torch-pm8150l': 'torch=1 looks; torch=3 is the light for Darwin',
     'camera-sm7325': 'cam=N',
     'wifi-wcn6750': 'wifi=1',
     'wifi-qca6390': 'wifi_step=1 looks; wifi_step=2 to 5 goes on by steps, to a scan; wifi=1 is all of it for Darwin',
@@ -267,7 +268,7 @@ FEATURE_BOOTARGS = {
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'nfc', 'ir', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
-FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'slpi': 'slpi', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'slpi': 'slpi', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm8150l': 'torch',
                           'battery-fg-gen4': 'fuel_gauge',
                           'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'nfc-sn100': 'nfc', 'ir-geni-spi': 'ir', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
@@ -1882,7 +1883,7 @@ def new_board(name, soc_name, dts=None, panel=None, description=None, moved=Fals
                  "of its RTC_RW block's registers."), 'rtc', [(key, clock[key]) for key in ('peripheral', 'name') if key in clock])
     torch = board.get('torch', {})
     if 'flash' in torch and 'alarm' in torch:
-        section(('The flashlight\'s part on the PMIC, for the feature "torch-pm8350c": the flash LED module and that',
+        section(('The flashlight\'s part on the PMIC, for the feature "torch-pm8350c" or "torch-pm8150l": the flash LED module and that',
                  "PMIC's temperature alarm, each as SPMI slave << 8 | the high byte of its registers."), 'torch',
                 [('flash', torch['flash']), ('alarm', torch['alarm'])])
     bt = board.get('bluetooth', {})

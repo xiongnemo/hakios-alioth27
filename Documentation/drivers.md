@@ -124,7 +124,7 @@ side to see it by.
 | `bsd/dev/board/haptic.c` | An Awinic AW86927 or AW8697 vibration motor driver. | `haptic-aw86927` or `haptic-aw8697` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
 | `bsd/dev/board/nfc.c` | An NXP SN100 NFC chip: who it is, and a reader for programs (`/dev/hakios-nfc`), poll mode only. | `nfc-sn100` / `nfc=` | part; which pins it is on is data (`nfc { }`) |
 | `bsd/dev/board/ir.c` | An infrared LED on the data line of a serial engine's SPI bus, for remote controls (`/dev/hakios-ir`). | `ir-geni-spi` / `ir=` | part; the engine, its clocks, its pins and its stream at the SMMU are data (`ir { }`) |
-| `bsd/dev/board/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
+| `bsd/dev/board/torch.c` | The flash LED module of a PM8350C or a PM8150L. | `torch-pm8350c` or `torch-pm8150l` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
 | `bsd/dev/board/camera.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
 | `bsd/dev/board/virtio_sound.c` | QEMU's sound device as the sink. | QEMU only | any (QEMU) |
 

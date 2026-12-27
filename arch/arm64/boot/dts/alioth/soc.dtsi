@@ -43,7 +43,7 @@
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",
-	// "torch-pm8350c" and "camera-sm7325".
+	// "torch-pm8150l" and "camera-sm7325".
 	spmi {
 		core = <0x0c440000>;            // "core"
 		cnfg = <0x0c40a000>;            // "cnfg"

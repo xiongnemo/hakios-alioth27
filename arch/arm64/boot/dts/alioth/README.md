@@ -34,6 +34,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Bluetooth (QCA6390) | `bluetooth-qca6390` / `bt_step=1` | Step 5 loads the private firmware in RAM and powers down. H4BC handoff is experimental and off by default. See [Bluetooth](../../../../../Documentation/bluetooth.md). |
 | NFC (SN100U) | `nfc-sn100` / `nfc=1`, `nfc=2` | Written 2026-12-28, not yet run on the phone with this kernel: the 16.5 port's driver, which reads cards there. `nfc=1` asks the chip who it is; `nfc=2` is a reader for programs, not Apple's Core NFC. Off unless asked for |
 | Infrared LED | `ir-geni-spi` / `ir=1`, `ir=2` | Written 2026-12-28, not yet run on the phone with this kernel: the 16.5 port's driver, whose frames go out there. `ir=1` looks at the engine once; `ir=2` sends the frames programs give it (`/dev/hakios-ir`). Off unless asked for |
+| Flashlight (PM8150L) | `torch-pm8150l` / `torch=1`, `torch=3` | Written 2026-12-28, not yet run on the phone with this kernel: the 16.5 port's numbers in this tree's driver, 125 mA at most. `torch=1` only reads; `torch=3` is Control Center's flashlight. Off unless asked for |
 | Modem (SDX55), camera | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.

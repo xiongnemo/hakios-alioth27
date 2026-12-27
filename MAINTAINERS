@@ -138,7 +138,7 @@ T:	workbench/camera_driver_test.c
 T:	workbench/camera_isp_test.c
 T:	workbench/camera_wiring_test.c
 T:	workbench/torch_driver_test.c
-K:	camera-sm7325, torch-pm8350c; cam=, torch=
+K:	camera-sm7325, torch-pm8350c, torch-pm8150l; cam=, torch=
 
 CLOCK AND THE TIME OF DAY
 F:	drivers/board/rtc.c
@@ -220,6 +220,12 @@ T:	workbench/mkboot_test.py
 T:	workbench/identity_test.py
 T:	workbench/loader_test.c
 D:	Documentation/images.md
+
+INFRARED LED
+F:	drivers/board/ir.c
+F:	include/board/ir.h
+T:	workbench/ir_driver_test.c
+K:	ir-geni-spi; ir=
 
 KERNEL SOURCES
 F:	kernel/
@@ -304,12 +310,6 @@ T:	workbench/nas_test.c
 T:	workbench/loc_xtra_test.c
 T:	workbench/qmi/run.sh
 K:	mpss=; modem=; gnss
-
-INFRARED LED
-F:	drivers/board/ir.c
-F:	include/board/ir.h
-T:	workbench/ir_driver_test.c
-K:	ir-geni-spi; ir=
 
 NFC
 F:	drivers/board/nfc.c

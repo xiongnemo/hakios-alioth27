@@ -1,6 +1,7 @@
 /*
  * The flashlight: the flash LED module of a PM8350C ("qcom,pm8350c-flash-led", four channels), the
- * rear flash LED on its channel 0. Where the module and the PMIC's temperature alarm are on SPMI is
+ * rear flash LED on its channel 0; or of a PM8150L (the Redmi K40's, three channels), its registers elsewhere (struct
+ * module below, the numbers of the 16.5 port's driver for that phone). Where the module and the PMIC's temperature alarm are on SPMI is
  * the board's torch { }. The numbers below were found on the first phone, from Android's device tree, the vendor's
  * driver for it (drivers/leds/leds-qti-flash.c of the phone vendor's open kernel) and
  * what Android does when its own flashlight is switched on (its LED class devices read, nothing
@@ -138,8 +139,7 @@ struct peripheral {
 	vm_offset_t     write;          /* its write channel, mapped (only the flash module's) */
 };
 /* (which peripherals of which PMIC: the board's torch { }, at the start; 0x2ee and 0x20a where the PM8350C is slave 2) */
-static struct peripheral flash = { .name = "the PM8350C's flash LED module" };
-static struct peripheral alarm = { .name = "the PM8350C's temperature alarm" };
+static struct peripheral flash, alarm;
 
 static struct hakios_spmi arb;
 static uint8_t alarm_subtype;
@@ -199,22 +199,51 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 
 #define FLASH_REVISION1         0x00
 #define FLASH_TYPE              0x04            /* 0x18: a flash LED module */
-#define FLASH_SUBTYPE           0x05            /* 0x07: four channels */
-#define FLASH_STATUS1           0x06            /* a channel open or shorted */
-#define FLASH_STATUS2           0x07
-#define  STATUS2_OTST1          0x20            /* over-temperature, the first and the second threshold */
-#define  STATUS2_OTST2          0x10
-#define  STATUS2_VPH_LOW        0x01            /* the supply drooped */
+#define FLASH_SUBTYPE           0x05
+#define FLASH_STATUS1           (kind->status1)       /* a channel open or shorted */
+#define FLASH_STATUS2           (kind->status2)       /* over-temperature, the supply drooped: status2_bad */
 #define FLASH_INT_RT_STS        0x10
 #define  RT_STS_FAULT           0x01            /* open, short, or its supply not ready */
-#define FLASH_SAFETY_TIMER0     0x3e            /* [7] on */
-#define FLASH_ITARGET0          0x42            /* [6:0]: (code + 1) x the resolution */
+#define FLASH_SAFETY_TIMER0     (kind->safety_timer)  /* [7] on */
+#define FLASH_ITARGET0          (kind->itarget)       /* [6:0]: (code + 1) x the resolution */
 #define FLASH_MODULE_EN         0x46            /* [7] */
-#define FLASH_IRESOLUTION       0x49            /* a bit per channel: 0 12.5 mA, 1 5 mA */
-#define FLASH_STROBE_CTRL0      0x4a            /* [6:4] hardware strobe's kind, [2] hardware strobe */
-#define FLASH_EN_LED_CTRL       0x4e            /* a bit per channel */
-#define FLASH_OTST2_CFG1        0x78
-#define FLASH_OTST1_CFG1        0x7a
+#define FLASH_IRESOLUTION       (kind->resolution)    /* channel 0's bits 0: 12.5 mA */
+#define FLASH_STROBE_CTRL0      (kind->strobe)        /* [6:4] hardware strobe's kind, [2] hardware strobe */
+#define FLASH_EN_LED_CTRL       (kind->channels)      /* a bit per channel */
+
+/* what is another in the two PMICs' modules */
+struct flash_kind {
+	const char *name, *alarm, *says;
+	uint8_t subtype;
+	uint8_t status1, status2, status2_bad;
+	uint8_t safety_timer, safety_mask, safety_off;  /* the timer off: these bits to that */
+	uint8_t itarget;
+	uint8_t resolution, resolution_mask;
+	uint8_t strobe, strobe_mask;    /* 0: the software's */
+	uint8_t channels, channels_mask;
+	uint8_t headroom, inrush;       /* 0: not there */
+	uint8_t least;                  /* the lowest ITARGET code */
+};
+static const struct flash_kind pm8350c = {
+	.name = "the PM8350C's flash LED module", .alarm = "the PM8350C's temperature alarm",
+	.says = ": a flash LED module of four channels, as Android's driver expects", .subtype = 0x07,
+	.status1 = 0x06, .status2 = 0x07, .status2_bad = 0x31,  /* its two over-temperature thresholds, the supply's droop */
+	.safety_timer = 0x3e, .safety_mask = 0x80, .safety_off = 0x00, .itarget = 0x42, .resolution = 0x49, .resolution_mask = 0x01,
+	.strobe = 0x4a, .strobe_mask = 0x74, .channels = 0x4e, .channels_mask = 0x01,
+};
+/*
+ * leds-qpnp-flash-v2.c's module, as the 16.5 port lights it on the K40: Android's headroom mode (0) and its 192 us before a
+ * short is judged are written before the light (the firmware leaves the latter 0); 25 mA is the least, below which this PMIC
+ * needs a workaround. Channel 0 alone: channel 1 reads as open or shorted when it is lit, and is never touched.
+ */
+static const struct flash_kind pm8150l = {
+	.name = "the PM8150L's flash LED module", .alarm = "the PM8150L's temperature alarm",
+	.says = ": a PM8150L's flash LED module, as Android's driver expects", .subtype = 0x04,
+	.status1 = 0x08, .status2 = 0x09, .status2_bad = 0x10,  /* the supply's droop; the temperature is the PMIC's alarm's to say */
+	.safety_timer = 0x40, .safety_mask = 0xff, .safety_off = 0x13, .itarget = 0x43, .resolution = 0x47, .resolution_mask = 0x03,
+	.strobe = 0x49, .strobe_mask = 0x04, .channels = 0x4c, .channels_mask = 0x07, .headroom = 0x50, .inrush = 0x52, .least = 1,
+};
+static const struct flash_kind *kind = &pm8350c;  /* (which the board has: at the start) */
 
 #define ALARM_SUBTYPE           0x05            /* 0x08: the first generation, 0x09 the second */
 #define ALARM_STATUS            0x08            /* the over-temperature stage: [1:0] (first generation) or [6:4] */
@@ -225,9 +254,12 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 #define WARM_BATTERY_C          48              /* the light forbidden from here (Android: 48 C, thermal-normal.conf) */
 #define COOLED_BATTERY_C        46              /* ... until it is at this again (Android: 46 C) */
 
-static const uint8_t writable_regs[] = {
-	FLASH_SAFETY_TIMER0, FLASH_ITARGET0, FLASH_MODULE_EN, FLASH_IRESOLUTION, FLASH_STROBE_CTRL0, FLASH_EN_LED_CTRL,
-};
+static bool
+writable(uint8_t reg)
+{
+	return reg == FLASH_SAFETY_TIMER0 || reg == FLASH_ITARGET0 || reg == FLASH_MODULE_EN || reg == FLASH_IRESOLUTION ||
+	       reg == FLASH_STROBE_CTRL0 || reg == FLASH_EN_LED_CTRL || (reg != 0 && (reg == kind->headroom || reg == kind->inrush));
+}
 
 static void
 give_up(const char *why)
@@ -256,7 +288,7 @@ send(uint8_t reg, uint8_t value)
 }
 
 /*
- * One register of the flash module (and of the six above only) written and read back: false, and
+ * One register of the flash module (and of the ones above only) written and read back: false, and
  * no more writing, if it cannot be or does not read back.
  */
 static bool
@@ -264,11 +296,8 @@ put(uint8_t reg, uint8_t value)
 {
 	const char *problem;
 	uint8_t back = 0xff;
-	bool allowed = false;
+	bool allowed = writable(reg);
 
-	for (size_t i = 0; i < sizeof(writable_regs); i++) {
-		allowed |= writable_regs[i] == reg;
-	}
 	if (broken || !allowed || !flash.writable || flash.write == 0 || flash.id == 0) {
 		give_up(allowed ? "a write that may not be made" : "a register that is not to be written");
 		return false;
@@ -399,7 +428,7 @@ trouble(void)
 		return "a read of the flags that failed";
 	}
 	stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
-	if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & (STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW)) || stage != 0) {
+	if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & kind->status2_bad) || stage != 0) {
 		uint8_t more[8] = { 0 }, latched[2] = { 0 };
 
 		(void)spmi_read(&flash, 0x06, more, 8);
@@ -442,7 +471,8 @@ static bool configured, lit;
 static bool
 configure(void)
 {
-	if (!configured && put_bits(FLASH_STROBE_CTRL0, 0x74, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00)) {
+	if (!configured && (kind->headroom == 0 || put(kind->headroom, 0x00)) && (kind->inrush == 0 || put_bits(kind->inrush, 0x03, 0x03)) &&
+	    put_bits(FLASH_STROBE_CTRL0, kind->strobe_mask, 0x00) && put_bits(FLASH_SAFETY_TIMER0, kind->safety_mask, kind->safety_off)) {
 		configured = true;
 	}
 	return configured;
@@ -452,11 +482,11 @@ configure(void)
 static bool
 light(uint32_t permille)
 {
-	uint32_t ua = ANDROID_TORCH_MA * 1000 * permille / 1000, code;
+	uint32_t ua = ANDROID_TORCH_MA * 1000 * permille / 1000, least = (kind->least + 1u) * IRES_UA, code;
 	const char *why;
 
-	if (ua < IRES_UA) {
-		ua = IRES_UA;           /* (the driver's least: one step) */
+	if (ua < least) {
+		ua = least;             /* (the driver's least: one step, or two) */
 	}
 	code = (ua + IRES_UA / 2) / IRES_UA - 1;
 	if (code > ANDROID_ITARGET) {
@@ -467,7 +497,7 @@ light(uint32_t permille)
 		give_up("trouble before the light");
 		return false;
 	}
-	if (!configure() || !put_bits(FLASH_IRESOLUTION, 0x01, 0x00) || !put_bits(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
+	if (!configure() || !put_bits(FLASH_IRESOLUTION, kind->resolution_mask, 0x00) || !put_bits(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
 		return false;
 	}
 	if (!lit) {
@@ -476,7 +506,7 @@ light(uint32_t permille)
 		 * it lit all the same, and whatever ends this (the service, the run's end) switches it off only if lit is set.
 		 */
 		lit = true;
-		if (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, 0x01, 0x01)) {
+		if (!put(FLASH_MODULE_EN, 0x80) || !put_bits(FLASH_EN_LED_CTRL, kind->channels_mask, 0x01)) {
 			return false;
 		}
 	}
@@ -520,7 +550,7 @@ dark(void)
 		written = false;
 	}
 	broken = false;
-	ok = put_bits(FLASH_ITARGET0, 0x7f, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00) && off && written;
+	ok = put_bits(FLASH_ITARGET0, 0x7f, 0x00) && put_bits(FLASH_SAFETY_TIMER0, kind->safety_mask, kind->safety_off) && off && written;
 	broken = was_broken || !ok;
 	lit = lit && !off;
 	return ok;
@@ -712,7 +742,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	say("torch: the module says type %#x, subtype %#x, revision %#x%s\n", id[0], id[1], revision,
-	    id[0] == 0x18 && id[1] == 0x07 ? ": a flash LED module of four channels, as Android's driver expects" : ": NOT WHAT WAS EXPECTED");
+	    id[0] == 0x18 && id[1] == kind->subtype ? kind->says : ": NOT WHAT WAS EXPECTED");
 	show_registers();
 	if (alarm.found && get(&alarm, ALARM_SUBTYPE, &alarm_subtype) && get(&alarm, ALARM_STATUS, &alarm_status)) {
 		uint8_t stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
@@ -722,7 +752,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	} else {
 		alarm.found = false;
 	}
-	if (id[0] != 0x18 || id[1] != 0x07 || level < 2) {
+	if (id[0] != 0x18 || id[1] != kind->subtype || level < 2) {
 		goto out;
 	}
 	if (!flash.writable) {
@@ -783,9 +813,11 @@ hakios_torch_init(void)
 	if (!PE_parse_boot_argn("torch", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_TORCH_PM8350C)) {
+	if (hakios_board_has(HAKIOS_HAS_TORCH_PM8150L)) {
+		kind = &pm8150l;
+	} else if (!hakios_board_has(HAKIOS_HAS_TORCH_PM8350C)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("torch: disabled: this board's board.dts lists no \"torch-pm8350c\"\n");
+		say("torch: disabled: this board's board.dts lists no \"torch-pm8350c\" or \"torch-pm8150l\"\n");
 		level = 0;
 		return;
 	}
@@ -799,6 +831,8 @@ hakios_torch_init(void)
 		level = 0;
 		return;
 	}
+	flash.name = kind->name;
+	alarm.name = kind->alarm;
 	flash.id = hakios_board()->torch.flash;
 	alarm.id = hakios_board()->torch.temp_alarm;
 	level = level > 3 ? 3 : level;

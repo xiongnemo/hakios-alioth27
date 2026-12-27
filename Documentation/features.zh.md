@@ -27,6 +27,7 @@ section 时，`tools/boards.py check` 拒绝它；`tools/boards.py status NAME` 
 | `nfc-sn100` | `pins { }` | `nfc { }`：`sda`、`scl`、`enable`、`download`、`interrupt`、`clock-request`、`address` | `nfc=1`；`nfc=2` |
 | `ir-geni-spi` | `pins { }`；`clocks { }`；`smmu { }` | `ir { }`：`serial-engine`、`wrapper`、`vote-register`、`clocks`、`clock-source`、`votes`、`pins`、`function`、`stream` | `ir=1` 只观察；`ir=2` 发送程序给的红外帧 |
 | `torch-pm8350c` | `spmi { }`：`channels` | `torch { }`：`flash`、`alarm` | `torch=1` 只观察；`torch=3` 是给 Darwin 用的手电筒 |
+| `torch-pm8150l` | `spmi { }`：`channels` | `torch { }`：`flash`、`alarm` | `torch=1` 只观察；`torch=3` 是给 Darwin 用的手电筒 |
 | `camera-sm7325` | `spmi { }`：`channels`；`pins { }`；`clocks { }`；`rpmh { }`；`smmu { }`：`camera-stream`；`camera { }` | `camera { }`：`pmic-pins`、`pmic-reset`、`sensors` | `cam=N` |
 | `wifi-wcn6750` | `rpmh { }`；`pins { }`；`spmi { }`；`ipc { }`；`smmu { }`：`wifi-stream` | `wifi { }`：`radio-model`、`dsp-memory`、`dsp-memory-size` | `wifi=1` |
 | `wifi-qca6390` | `pcie { }`；`clocks { }`；`rpmh { }`；`pins { }`；`smmu { }`：`wifi-stream` | `wifi { }`：`radio-model`、`enable`、`perst`、`clkreq`、`wake`、`rails`、`rails-mv`、`firmware`、`image`、`m3` | `wifi_step=1` 只观察；`wifi_step=2` 到 `5` 逐步前进，直到一次扫描；`wifi=1` 是给 Darwin 用的全部 |

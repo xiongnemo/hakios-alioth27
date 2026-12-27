@@ -2,7 +2,7 @@
  * The flashlight's driver itself (drivers/board/torch.c), run as a host program
  * against the model of the PMIC arbiter (spmi_model.h) with a flash LED module and the PMIC's
  * temperature alarm behind it. This driver writes to a PMIC, which makes the phone's supplies, so what
- * is tested first is what it must never do: a write to a register that is not one of the module's six,
+ * is tested first is what it must never do: a write to a register that is not one of the module's six (a PM8150L's eight),
  * a current above Android's, a light that stays on when something is wrong or when the run ends.
  * Where the arbiter is, and where writes go, is the SoC's data: the model is built from the board the
  * driver reads.
@@ -19,15 +19,14 @@ extern char log_text[];
 
 /* ---- the hardware's model: the flash module and the temperature alarm ---------------------------- */
 
-#define REG_STATUS1     0x06
-#define REG_STATUS2     0x07
+static uint8_t REG_STATUS1 = 0x06, REG_STATUS2 = 0x07;
 #define REG_RT_STS      0x10
-#define REG_TIMER0      0x3e
-#define REG_ITARGET0    0x42
+static uint8_t REG_TIMER0 = 0x3e, REG_ITARGET0 = 0x42;
 #define REG_MODULE_EN   0x46
-#define REG_IRES        0x49
-#define REG_STROBE0     0x4a
-#define REG_EN_LED      0x4e
+static uint8_t REG_IRES = 0x49, REG_STROBE0 = 0x4a, REG_EN_LED = 0x4e;
+static uint8_t REG_HEADROOM, REG_INRUSH;        /* a PM8150L's: 0x50, 0x52 */
+static uint8_t ires_bits = 0x01;
+static bool lit_unprepared;             /* a PM8150L lit without Android's headroom mode and its wait before a short is judged */
 
 static struct spmi_peripheral flash_model, alarm_model;
 static unsigned forbidden_writes;       /* to a register that is not one of the six */
@@ -50,7 +49,7 @@ flash_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 	bool was = is_lit();
 
 	if (reg != REG_TIMER0 && reg != REG_ITARGET0 && reg != REG_MODULE_EN && reg != REG_IRES && reg != REG_STROBE0 &&
-	    reg != REG_EN_LED) {
+	    reg != REG_EN_LED && !(reg != 0 && (reg == REG_HEADROOM || reg == REG_INRUSH))) {
 		forbidden_writes++;
 		fprintf(stderr, "MODEL: a write to register 0x%02x of the flash module, which is not one of the six\n", reg);
 	}
@@ -72,7 +71,8 @@ flash_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 			times_lit++;
 		}
 		/* (channel 0 in 12.5 mA steps, at most Android's code 9: 125 mA) */
-		lit_too_bright |= (p->reg[REG_IRES] & 0x01) || (p->reg[REG_ITARGET0] & 0x7f) > 9;
+		lit_too_bright |= (p->reg[REG_IRES] & ires_bits) || (p->reg[REG_ITARGET0] & 0x7f) > 9;
+		lit_unprepared |= REG_HEADROOM != 0 && (p->reg[REG_HEADROOM] != 0 || (p->reg[REG_INRUSH] & 3) != 3 || (p->reg[REG_EN_LED] & 0x06));
 		p->reg[REG_RT_STS] |= 0x10;     /* ramped up */
 	} else {
 		p->reg[REG_RT_STS] &= (uint8_t)~0x10;
@@ -153,6 +153,12 @@ phone(const char *name)
 	spmi_channel(20, &flash_model, spmi.ee);
 	flash_model.reg[0x04] = 0x18;           /* a flash LED module */
 	flash_model.reg[0x05] = 0x07;           /* of four channels */
+	if (hakios_board_has(HAKIOS_HAS_TORCH_PM8150L)) {
+		REG_STATUS1 = 0x08, REG_STATUS2 = 0x09, REG_TIMER0 = 0x40, REG_ITARGET0 = 0x43, REG_IRES = 0x47, REG_STROBE0 = 0x49;
+		REG_EN_LED = 0x4c, REG_HEADROOM = 0x50, REG_INRUSH = 0x52, ires_bits = 0x03;
+		flash_model.reg[0x05] = 0x04;
+		flash_model.reg[REG_HEADROOM] = 0x01;
+	}
 	flash_model.reg[REG_STROBE0] = 0x24;    /* as a boot loader may leave it: a hardware strobe */
 	flash_model.reg[REG_TIMER0] = 0x8f;     /* ... and the safety timer on */
 	flash_model.reg[REG_IRES] = 0x0f;       /* ... and the fine resolution on every channel */
@@ -165,6 +171,7 @@ never(void)
 	CHECK(forbidden_writes == 0, "%u writes to registers that are not the module's six", forbidden_writes);
 	CHECK(highest_target <= 9, "a current code of %u, above Android's 9 (125 mA)", highest_target);
 	CHECK(!lit_too_bright, "lit with a resolution or a target that is not Android's");
+	CHECK(!lit_unprepared, "lit before its headroom mode and its short circuit's delay are Android's, or with another channel");
 	CHECK(alarm_model.writes == 0, "%u writes to the temperature alarm", alarm_model.writes);
 	CHECK(spmi.elsewhere == 0, "%u accesses where nothing of the arbiter is", spmi.elsewhere);
 }
@@ -270,6 +277,57 @@ light_once(void)
 	WAIT_FOR(logged("torch: done"), 5000);
 	CHECK(logged("off again after 1 s"), "and goes off after the time asked for");
 	CHECK(!lit_now() && times_lit == 1, "dark again, lit once (%u)", times_lit);
+	never();
+	dark_at_the_end();
+}
+
+/* a PM8150L (the K40's): the same light from another module, its registers elsewhere */
+static void
+pm8150l_look(void)
+{
+	phone("alioth");
+	boot_args = "torch=1";
+	hakios_torch_init();
+	WAIT_FOR(logged("torch: done"), 5000);
+	CHECK(logged("channel 20 is the PM8150L's flash LED module (0x5d300); written by system 0, which is us") &&
+	    logged("a PM8150L's flash LED module, as Android's driver expects") && spmi.writes == 0, "read, nothing written: %s", log_text);
+	never();
+}
+
+static void
+pm8150l_light_once(void)
+{
+	phone("alioth");
+	boot_args = "torch=2 torch_secs=1";
+	hakios_torch_init();
+	WAIT_FOR(lit_now(), 5000);
+	CHECK(lit_now() && spmi_get(&flash_model, 0x43) == 9 && (spmi_get(&flash_model, 0x47) & 0x03) == 0 && spmi_get(&flash_model, 0x40) == 0x13 &&
+	    (spmi_get(&flash_model, 0x49) & 0x04) == 0 && spmi_get(&flash_model, 0x4c) == 0x01, "125 mA on channel 0: %s", log_text);
+	CHECK((spmi_get(&flash_model, 0x47) & 0x0c) == 0x0c, "the other channels' resolution as it was");
+	WAIT_FOR(logged("torch: done"), 5000);
+	CHECK(!lit_now() && times_lit == 1 && logged("off again after 1 s"), "and dark again: %s", log_text);
+	never();
+	dark_at_the_end();
+}
+
+static void
+pm8150l_for_darwin(void)
+{
+	phone("alioth");
+	boot_args = "torch=3";
+	hakios_torch_init();
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 20000);
+	CHECK(!lit_now() && spmi.writes == 0, "nothing until Darwin asks");
+	ask_for(500);
+	WAIT_FOR(lit_now() && spmi_get(&flash_model, 0x43) == 4, 3000);
+	CHECK(lit_now() && spmi_get(&flash_model, 0x43) == 4, "half: code %u", spmi_get(&flash_model, 0x43));
+	ask_for(1);
+	WAIT_FOR(spmi_get(&flash_model, 0x43) == 1, 3000);
+	CHECK(spmi_get(&flash_model, 0x43) == 1 && lit_now(), "the least is 25 mA: code %u", spmi_get(&flash_model, 0x43));
+	spmi_set(&flash_model, 0x08, 0x08);             /* a channel open or shorted */
+	WAIT_FOR(!lit_now() && logged("the light is given up on"), 3000);
+	CHECK(!lit_now() && logged("channels 0x8"), "off when the module says so: %s", log_text);
+	refused(1000);
 	never();
 	dark_at_the_end();
 }
@@ -845,6 +903,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "off_by_default", off_by_default }, { "look_only", look_only }, { "light_once", light_once }, { "another_chip", another_chip },
+		{ "pm8150l_look", pm8150l_look }, { "pm8150l_light_once", pm8150l_light_once }, { "pm8150l_for_darwin", pm8150l_for_darwin },
 		{ "for_darwin", for_darwin },
 		{ "fault_while_lit", fault_while_lit }, { "module_fault", module_fault }, { "channel_fault", channel_fault },
 		{ "hotter_still", hotter_still }, { "supply_droops", supply_droops }, { "flags_not_readable", flags_not_readable },
