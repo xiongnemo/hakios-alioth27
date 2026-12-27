@@ -1528,6 +1528,7 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 		if (unmap) {
 			if (*leaf && !kll_ref(*leaf & PTE_ADDRESS, (*leaf & KLL_INDEX) != 0, false)) {
 				kll_tlb_failed = true;
+				hakios_say("gpu-llc: mapping mismatch, quarantine=1\n");
 				return false;
 			}
 		} else if (*leaf || !kll_ref(phys, (attributes & KLL_INDEX) != 0, true)) {
@@ -4129,7 +4130,9 @@ hakios_adreno_quiesce(void)
 		wr(smmu.base + SMMU_S2CR(CORE_MATCH), SMMU_S2CR_FAULT);
 		wr(smmu.base + smmu_context(&core_space) + SMMU_CB_SCTLR, 0);
 		if (kll_mair) {
-			wr(smmu.base + smmu_context(&core_space) + SMMU_CB_MAIR1, 0);
+			vm_offset_t regno = smmu.base + smmu_context(&core_space) + SMMU_CB_MAIR1;
+			wr(regno, 0);
+			hakios_say("gpu-llc: cb0 off mair1=%#x\n", rd(regno));
 			kll_mair = false;
 		}
 		core_space_is_on = false;
@@ -4590,7 +4593,10 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 		spin_us(10);
 	}
 	if (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1) {
-		if (kll_mapping) kll_tlb_failed = true;
+		if (kll_mapping && !kll_tlb_failed) {
+			kll_tlb_failed = true;
+			hakios_say("gpu-llc: TLB sync failed, quarantine=1\n");
+		}
 		printf("adreno: gpu: the SMMU's TLB did not say it had forgotten %#llx..%#llx: the 3D core may yet reach them, and they "
 		    "stay its own\n", address, address + size);
 		return false;

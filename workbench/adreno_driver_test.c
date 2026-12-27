@@ -706,7 +706,7 @@ llc_alias(void)
 	CHECK(hakios_gpu_map(v+4096, p+0x2000000, false) && !hakios_gpu_llc_quarantined(), "no stale tag");
 	gpu_kept = true;
 	*reg(SMMU + smmu_context(&core_space) + SMMU_CB_TLBSTATUS) = 1;
-	CHECK(!hakios_gpu_unmap(v, 4096) && hakios_gpu_llc_quarantined() &&
+	CHECK(!hakios_gpu_unmap(v, 4096) && hakios_gpu_llc_quarantined() && logged("TLB sync failed, quarantine=1") &&
 	    !hakios_gpu_map(v, p, false) && !hakios_gpu_map_owned(v, p+4096, true), "failed sync blocks new aliases");
 }
 
@@ -737,6 +737,7 @@ llc_quiesce(void)
 	*reg(gpu.base + RBBM_GBIF_HALT_ACK) = 1;
 	core_runs = true;
 	hakios_adreno_quiesce();
+	CHECK(logged("gpu-llc: cb0 off mair1=0") && !kll_mair && !*reg(0x03da803c), "confirmed context teardown");
 	llc_restored();
 }
 

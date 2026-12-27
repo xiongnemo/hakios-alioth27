@@ -1348,6 +1348,8 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 				hakios_gpu_address_free(b->address, b->size);
 			} else {
 				if (b->memory != NULL) b->memory->retain();    /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
+				/* MiniIOSurface::free can complete the client descriptor even with another reference to it. */
+				if (b->surface != NULL && hakios_gpu_llc_quarantined()) b->surface->retain();
 			}
 		}
 		if (b->map != NULL) {
@@ -1381,6 +1383,7 @@ HakiosGPUUserClient::reap(void)
 				hakios_gpu_address_free(left->address, left->size);
 			} else {
 				if (left->memory != NULL) left->memory->retain(); /* (the 3D core may still reach them: the pages, and the addresses, stay its own) */
+				if (left->surface != NULL && hakios_gpu_llc_quarantined()) left->surface->retain();
 			}
 		}
 		if (left->map != NULL) {
@@ -1835,6 +1838,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 {
 	MiniIOSurface * s = MiniIOSurfaceCopy(request->surface);
 	struct gpu_buffer * b = NULL;
+	bool pinned = false;
 	IOMemoryDescriptor * memory;
 	uint64_t size, began = mach_absolute_time();
 
@@ -1883,13 +1887,14 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size)) != NULL) {
+	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size, false, &pinned)) != NULL) {
 		b->memory = memory;
 		b->kernel = s->kbase + PAGE_SIZE;
 		b->flushSize = size;
 		b->surface = s;
 		gGPUStat.surfaces++;
 	}
+	if (pinned) s->retain();  /* keep the surface owner too if rollback could not flush this mapping */
 	gGPUStat.taking += mach_absolute_time() - began;
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
@@ -1913,6 +1918,7 @@ IOReturn
 HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surface * request, uint64_t began)
 {
 	struct gpu_buffer * b = NULL;
+	bool pinned = false;
 	uint64_t length = s->info.allocSize, shift = s->clientAddress & 4095, size;
 
 	/* (a page more than the memory: freedreno lays an image out with its height aligned to four
@@ -1959,7 +1965,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 
 		request->size = mapped;
 		request->offset = (uint32_t) s->info.offset;
-		if ((b = newBuffer(copy, 0, mapped, 0, &request->handle)) != NULL) {
+		if ((b = newBuffer(copy, 0, mapped, 0, &request->handle, 0, 0, false, &pinned)) != NULL) {
 			copy->retain();
 			b->memory = copy;
 			b->kernel = (uint8_t *) copy->getBytesNoCopy();
@@ -1985,7 +1991,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 			memcpy(copy->getBytesNoCopy(), s->kpixels, (size_t) length);
 			request->size = mapped;
 			request->offset = (uint32_t) s->info.offset;
-			if ((b = newBuffer(copy, 0, mapped, 0, &request->handle)) != NULL) {
+			if ((b = newBuffer(copy, 0, mapped, 0, &request->handle, 0, 0, false, &pinned)) != NULL) {
 				b->memory = copy;
 				b->kernel = (uint8_t *) copy->getBytesNoCopy();
 				b->surface = s;
@@ -1995,7 +2001,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 			}
 		}
 	} else if ((b = newBuffer(s->client, 0, size, s->clientReadOnly ? MSM_BO_GPU_READONLY : 0, &request->handle, shift,
-	    length)) != NULL) {
+	    length, false, &pinned)) != NULL) {
 		/* (pages its maker may only read are the GPU's to read only: it reaches them past the maker's mapping, and they
 		 * may be a file's, shared with every other program that maps it) */
 		s->client->retain();
@@ -2005,6 +2011,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 		b->surface = s;
 		gGPUStat.surfaces++;
 	}
+	if (pinned) s->retain();  /* keep the surface owner too if rollback could not flush this mapping */
 	gGPUStat.taking += mach_absolute_time() - began;
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
