@@ -5508,6 +5508,8 @@ hakios_alioth_fast_start(void)
 	printf("alioth-panel: %s, vote %u quarantine %u packets %u pending restore %u\n",
 	    ok ? "120 Hz verified" : p->error, (unsigned)p->voted, (unsigned)p->quarantined,
 	    p->packets, (unsigned)p->pending);
+	printf("alioth-panel: MDP Hz before %u fast %u rollback %u\n",
+	    p->before.mdp_hz, p->after.mdp_hz, p->restored.mdp_hz);
 	printf("alioth-panel: before %u transfers in %llu us (%u us period), after %u in %llu us (%u us period)\n",
 	    p->before.sent, (unsigned long long)p->before.us, p->before.period_us,
 	    p->after.sent, (unsigned long long)p->after.us, p->after.period_us);

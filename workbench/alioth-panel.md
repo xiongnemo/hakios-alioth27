@@ -21,28 +21,31 @@ cc -std=gnu11 -O2 -pthread -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unkn
 "$out/panel" --audit-strobe
 ```
 
-The last invocation runs a separate fault audit. Its exit status is 1 if the driver reports success
-with a different clock applied in the model, 0 if the fault is detected or the clock is correct.
-A bad command line returns 2. Keep the two results separate.
+The regular run includes both lost clock updates. The last invocation selects just this
+audit. It returns 0 if both faults are detected, 1 for a missed fault and 2 for bad arguments.
 
 ## What must happen on failure
 
 | Phase | Fault | Expected behaviour |
 | --- | --- | --- |
 | Preflight | Invalid layout, no flip buffers, backlight access, mapping failure, unexpected firmware, busy FIFO or frozen 60 Hz baseline | No writes. A read-only survey also ends before voting. |
+| Counter preflight | Absent pages, busy debug output, busy counter, held lock, bad or stale count | Refuse timing before any MMCX vote. Mode 1 never programs the counter. |
 | MMCX | Another slot becomes busy after IRQ masking | Restore the mask, leave the other IRQ alone and stop. |
 | MMCX | Drop each of the 15 writes in turn, including the trigger, cleanup and interrupt unmask | Stop with the slot quarantined. Do not retry the vote or start changing timing. A failure after the grant leaves the shared vote held. |
 | After the vote | A new flush is armed on the boot frame | Refuse the changed frame without sending a packet. |
-| MDP clock | Configuration write ignored or update stuck busy | No fast packet. If an update stays busy, keep restoration pending. |
+| MDP clock | Configuration ignored, update stuck or lost, clock absent, wrong rate or meter write lost | No fast packet. Request 300 MHz again if safe. Keep restoration pending until measured. |
 | DSI setup and transfer | Length write ignored, missing completion, display clock lost, DMA busy or foreign error IRQ | Do not consume a foreign event. If the FIFO is safe, attempt both vendor closing commands after a failed vendor command. Otherwise leave recovery pending. |
 | Fast timing | Tear setting ignored, transfer count too low, nonzero TE count disagrees or write pointer freezes | Reject the fast mode and attempt the full 60 Hz sequence. |
 | Restore | Packet failure, tear setting ignored, no 60 Hz transfers, lost PLL, ignored clock configuration or stuck update | Keep restoration pending. Do not request the slower clock before confirming 60 Hz transfers. A retry after confirmation only finishes the clock. |
 
 The packet matrix covers seven packet positions in each direction and four faults at every position.
 It checks payload order, attempted and completed counts, closing commands, restored FIFO state
-and the absence of new RPMh access, mappings or sleeps in the exit helper. A successful restore
-retains the shared MMCX vote and makes another restore a no-op. The simulated retry clears one
-injected fault and explicitly calls the helper again. The kernel's final quiesce calls it once.
+and the absence of new RPMh access, mappings or sleeps in the exit helper.
+
+The counter tests drop each of 63 individual writes across three measurements. The model checks
+the debug gates, selectors, dividers, XO branch, counter control and unrelated fields after cleanup.
+A successful restore retains the shared MMCX vote and makes another restore a no-op.
+The simulated retry clears one injected fault and explicitly calls the helper again. The kernel's final quiesce calls it once.
 
 ## Reading a log
 
@@ -50,22 +53,41 @@ The driver records `alioth-panel: <stage>, vote N quarantine N packets N pending
 The packet count includes completed rollback packets. A verified switch has seven completed packets
 and a pending restore. A failed switch can also have a pending restore. Check the stage and the
 before/after transfer and period samples together. That startup line cannot establish how the final
-return to the loader went. The exit helper counts transfers in a shorter window, without a second
-pointer-period or TE cross-check.
+return to the loader went. The startup line `alioth-panel: MDP Hz before N fast N rollback N`
+gives the longer window's reading for each measurement reached so far. A zero means no complete
+pair. A nonzero reading alone cannot establish success. Use the stage and pending state too.
+The exit helper counts transfers in a shorter window, without a second pointer-period
+or TE cross-check.
 
 ## Audit of dropped clock updates
 
-The model can accept an MDP configuration write but drop only the update request. The shadow
-configuration then reads as requested and the busy bit stays clear. An independent model variable
-changes only when an update completes. The audit checks the fast clock helper separately and
-then the full return from a clean simulated switch. The current helpers report success in both cases
-even though the model retains the previous clock.
+A dropped UPDATE can leave the intended CFG readable and the busy flag clear. The model
+derives the hardware count from a separate divider latched only on completion. Neither the
+shadow nor a sampled busy pulse decides success.
 
 ```text
-alioth_panel_test: lost fast clock strobe, acknowledged=1 applied=300 MHz
-alioth_panel_test: lost return strobe, restore=1 pending=0 applied=400 MHz
+alioth_panel_test: lost fast clock strobe, acknowledged=0 applied=300 MHz
+alioth_panel_test: lost return strobe, restore=0 pending=1 applied=400 MHz
 ```
 
-Here `acknowledged` is the helper's return value. No claim is made that this bus fault occurs on
-hardware. Requiring a sampled busy bit alone could reject an update that completed before the first
-read. An independent, documented indication of the active clock would resolve the ambiguity.
+The active timing path now measures the MDP branch at baseline, before issuing the fast panel
+commands, and after requesting the original rate. At exit it makes a single try for the shared
+GPU measurement lock, after requesting 300 MHz. Contention leaves the return unconfirmed.
+The counter waits use bounded spins. No exit logging, DDR vote or MMCX release is added.
+
+### SM8250 clock sources
+
+The references below are from Xiaomi's alioth-r-oss kernel.
+
+- [MDP branch](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/alioth-r-oss/drivers/clk/qcom/dispcc-kona.c#L1163-L1195)
+  at DISPCC +0x200c. The [MDP root](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/alioth-r-oss/drivers/clk/qcom/dispcc-kona.c#L659-L687)
+  lists 300 MHz. The 400 MHz trial uses the K40 port's 600 MHz PLL1 divided by 1.5.
+  Xiaomi's table does not list that trial rate.
+- [DISPCC mux](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/alioth-r-oss/drivers/clk/qcom/debugcc-kona.c#L312-L342)
+  selects 0x11 for MDP. The [GCC input](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/alioth-r-oss/drivers/clk/qcom/debugcc-kona.c#L497-L499)
+  selects 0x56. The DISPCC stage divides by four. The [GCC stage](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/alioth-r-oss/drivers/clk/qcom/debugcc-kona.c#L648-L658)
+  divides by two.
+- [XO/4 counting and conversion](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/alioth-r-oss/drivers/clk/qcom/clk-debug.c#L21-L108)
+  supply a 4.8 MHz reference. For bounded loader return, the trial uses 0x800 and 0x1000 ticks
+  (about 0.43 and 0.85 ms), shorter than Xiaomi's debugfs measurements.
+  Both estimates must be within 2% of the target. Real-device precision is unverified.

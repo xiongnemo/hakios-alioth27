@@ -13,6 +13,7 @@
 #endif
 
 enum { CC = 0xaf00000, DSI = 0xae94000, INTF = 0xae6b800, RSC = 0x18220000, GCC = 0x10b00c,
+       G = 0x100000, CONTROL = G + 0x62038, STATUS = G + 0x6203c, XO = G + 0x4300c,
        TCS = RSC + 0xd00, SLOT = TCS + 0x2a0, CBCR_ENABLE = 1 };
 #define CBCR_OFF (1u << 31)
 
@@ -22,7 +23,8 @@ struct alioth_display {
 
 static const struct alioth_display display = { GCC, CC + 0x3000, CC + 0x2080, INTF, 0xae05000, 0xae02000 };
 static const struct hakios_board sample_board = {
-	.name = "alioth", .soc = "sm8250", .clocks = { .dispcc_mdss_gdscr = 0x3000, .dispcc_mdss_mdp_cbcr = 0x200c },
+	.name = "alioth", .soc = "sm8250", .clocks = { .gcc = G, .dispcc = CC,
+	    .gcc_xo_div4_cbcr = 0x4300c, .dispcc_mdss_gdscr = 0x3000, .dispcc_mdss_mdp_cbcr = 0x200c },
 	.backlight = { .dsi = DSI }, .rpmh = { .rsc = RSC, .tcs_offset = 0xd00, .cmd_db = 0x80860000, .cmd_db_size = 0x20000 }
 };
 
@@ -32,6 +34,27 @@ static bool alioth_clocked(const struct alioth_display *d) {
 }
 
 static uint32_t vig[16], ctl[16];
+static LCK_GRP_DECLARE(measure_lck_grp, "test");
+static LCK_MTX_DECLARE(measure_lock, &measure_lck_grp);
+static unsigned meter_writes, drop_meter, measurements, fail_meter, fake_rate;
+static uint64_t completes;
+static bool stale_done, fixed_count;
+static uint32_t raw_count;
+static const struct {
+	uint32_t addr, mask, selected, initial;
+} debug[] = {
+	{ CC + 0x7000, 0xff, 0x11, 0x40000013 },    /* MDP, not the LUT */
+	{ CC + 0x5008, 0x3, 3, 0x4 },
+	{ CC + 0x500c, 1, 1, 0x80 },
+	{ G + 0x62000, 0x3ff, 0x56, 0x4146 },
+	{ G + 0x62004, 0xf, 1, 0x80 },
+	{ G + 0x62008, 1, 1, 0x80 },
+	{ XO, 1, 1, 0x40 },
+	{ CONTROL, 0x1fffff, 0, 0x80000200 },
+	{ STATUS, 0, 0, 0 }
+};
+enum { DEBUG_WORDS = sizeof(debug) / sizeof(debug[0]) };
+static uint32_t debug_values[DEBUG_WORDS];
 static uint32_t cc[4096], dsi[256], intf[256], rsc[4096], db[0x20000 / 4], bus;
 static uint64_t us;
 static bool locked, stale_vote, timeout_vote, stuck_rcg, no_fast, no_frames, te_run, te_bad, lost, stuck_dma, frozen;
@@ -49,7 +72,8 @@ static vm_offset_t
 ml_io_map(uint32_t addr, uint32_t size)
 {
 	assert(!exiting);
-	assert((addr == RSC && size == 0x4000) || (addr == DSI && size == 0x400));
+	assert(((addr == RSC || addr == CC + 0x4000 || addr == G + 0x60000 || addr == G + 0x40000) &&
+	    size == 0x4000) || (addr == DSI && size == 0x400));
 	return bad_mapping == addr ? 0 : addr;
 }
 
@@ -85,6 +109,12 @@ reg(vm_offset_t a)
 {
 	assert(!(a & 3));
 	if (a == GCC) return &bus;
+	for (unsigned i = 0; i < DEBUG_WORDS; ++i) {
+		if (a == debug[i].addr) {
+			assert(a < CC || bus);
+			return &debug_values[i];
+		}
+	}
 	if (a >= RSC && a < RSC + sizeof(rsc)) return &rsc[(a - RSC) / 4];
 	assert(bus && "display access without the GCC branch");
 	if (a >= display.vig && a < display.vig + sizeof(vig)) return &vig[(a - display.vig) / 4];
@@ -108,6 +138,13 @@ uint32_t
 hakios_test_rd(vm_offset_t a)
 {
 	assert(!exiting || a < RSC);
+	if (a == STATUS) {
+		if (stale_done) return K11A_COUNT_DONE;
+		if (completes && us >= completes) {
+			completes = 0;
+			*reg(a) = K11A_COUNT_DONE | raw_count;
+		}
+	}
 	if (a >= INTF && a < INTF + sizeof(intf)) assert(bus);
 	if (a == INTF + 0x298) return (edges << 16) | 0xa72;
 	if (a == INTF + 0xac) return transfers;
@@ -129,11 +166,50 @@ hakios_test_rd(vm_offset_t a)
 	return *reg(a);
 }
 
+/* The counter sees the applied divider only. The command register and
+ * shadow configuration never enter the rate calculation. */
+static bool
+meter_write(vm_offset_t a, uint32_t value)
+{
+	for (unsigned i = 0; i < DEBUG_WORDS; ++i) {
+		if (a != debug[i].addr) continue;
+		assert(!locked && a != STATUS && !((value ^ *reg(a)) & ~debug[i].mask));
+		if (++meter_writes == drop_meter) return true;
+		if (a == CONTROL) {
+			if (value & K11A_COUNT_RUN) {
+				for (unsigned j = 0; j < DEBUG_WORDS - 2; ++j) {
+					assert((*reg(debug[j].addr) & debug[j].mask) == debug[j].selected);
+				}
+				assert(!completes);
+				unsigned ticks = value & K11A_TICKS;
+				assert(ticks == 0x800 || ticks == 0x1000);
+				unsigned rate = fake_rate ? fake_rate : latched_mdp == K11A_MDP400 ? 400 : 300;
+				raw_count = fixed_count ? 32000 : (rate * ticks * 10 + 192) / 384;
+				if (++measurements != fail_meter) completes = us + (ticks * 10 + 47) / 48;
+			} else {
+				completes = 0;
+				*reg(STATUS) = 0;
+			}
+		}
+		*reg(a) = value;
+		return true;
+	}
+	return false;
+}
+
+static void
+meter_restored(void)
+{
+	assert(!completes && lck_mtx_try_lock(&measure_lock));
+	lck_mtx_unlock(&measure_lock);
+	for (unsigned i = 0; i < DEBUG_WORDS - 1; ++i) assert(*reg(debug[i].addr) == debug[i].initial);
+}
+
 void
 hakios_test_wr(vm_offset_t a, uint32_t v)
 {
 	++writes;
-	if (a == ignored) return;
+	if (a == ignored || meter_write(a, v)) return;
 	if (a >= RSC) {
 		assert(!exiting && locked && (a == TCS || a == TCS + 8 || (a >= SLOT && a < SLOT + 0x40)));
 		if (++tcs_writes == drop_tcs_write) return;
@@ -218,6 +294,10 @@ reset(void)
 	exiting = latch_irq = slot_contended = frame_changed = fail_fast_period = fail_fast_te = false;
 	tcs_writes = drop_tcs_write = 0;
 	latched_mdp = K11A_MDP300;
+	meter_writes = drop_meter = measurements = fail_meter = fake_rate = 0;
+	stale_done = fixed_count = false;
+	completes = 0;
+	for (unsigned i = 0; i < DEBUG_WORDS; ++i) debug_values[i] = debug[i].initial;
 	memset(cc, 0, sizeof(cc));
 	memset(intf, 0, sizeof(intf));
 	memset(dsi, 0, sizeof(dsi));
@@ -276,6 +356,9 @@ normal(bool counter)
 	reset();
 	te_run = counter;
 	assert(start() && p.active && p.pending && p.voted && !p.quarantined && !p.error);
+	assert(measurements == 4 && p.before.mdp_hz > 299000000 && p.before.mdp_hz < 301000000);
+	assert(p.after.mdp_hz > 399000000 && p.after.mdp_hz < 401000000);
+	meter_restored();
 	assert(p.before.sent == 30 && p.after.sent == 61 && p.after.edges == (counter ? 61u : 0u));
 	assert(p.before.period_us >= 16620 && p.before.period_us <= 16710);
 	assert(p.after.period_us >= 8190 && p.after.period_us <= 8280);
@@ -283,6 +366,8 @@ normal(bool counter)
 	assert(*reg(CC + K11A_MDP_CFG) == K11A_MDP400 && *reg(INTF + 0x288) == K11A_SYNC120);
 	assert(packets == 7 && !start() && alioth_panel_restore(&p));
 	assert(!p.active && !p.pending && p.voted && packets == 14);
+	assert(measurements == 6 && p.restored.mdp_hz > 299000000 && p.restored.mdp_hz < 301000000);
+	meter_restored();
 	unsigned n = writes;
 	assert(alioth_panel_restore(&p) && writes == n);
 	assert(*reg(CC + K11A_MDP_CFG) == K11A_MDP300 && *reg(INTF + 0x288) == K11A_SYNC60);
@@ -395,6 +480,8 @@ static void
 check_restored(void)
 {
 	assert(!p.pending && !p.active && !p.panel_changed && !p.fifo_dirty);
+	meter_restored();
+	assert(p.restored.mdp_hz > 299000000 && p.restored.mdp_hz < 301000000);
 	assert(p.voted && !p.quarantined && p.restored.sent == 4 && p.restored.us == 68000);
 	assert(latched_mdp == K11A_MDP300 && *reg(CC + K11A_MDP_CFG) == latched_mdp);
 	assert(*reg(INTF + 0x288) == K11A_SYNC60 && !*reg(CC + K11A_MDP_CMD));
@@ -414,7 +501,7 @@ vote_faults(void)
 	assert(*reg(TCS) == 7 && *reg(TCS + TCS_IRQ_STATUS) == 1 && !packets);
 	reset(); frame_changed = true;
 	assert(!start() && !strcmp(p.error, "firmware changed") && p.voted && !p.pending && !p.quarantined);
-	assert(votes == 1 && !locked && !packets && latched_mdp == K11A_MDP300 && writes == tcs_writes);
+	assert(votes == 1 && !locked && !packets && latched_mdp == K11A_MDP300 && writes == tcs_writes + meter_writes);
 	for (unsigned n = 1; n <= 15; ++n) {
 		reset();
 		latch_irq = true;
@@ -531,6 +618,85 @@ phase_faults(void)
 	puts("alioth_panel_test: FIFO setup, fast counters and pointer, return sync, transfers, PLL and clock retries checked");
 }
 
+static void
+meter_faults(void)
+{
+	const unsigned pages[] = { CC + 0x4000, G + 0x60000, G + 0x40000 };
+	for (unsigned i = 0; i < 3; ++i) {
+		reset(); bad_mapping = pages[i];
+		assert(!start() && !writes && !votes && !p.pending);
+	}
+	for (unsigned n = 0; n < DEBUG_WORDS - 1; ++n) {
+		reset(); *reg(debug[n].addr) = 0xffffffffu;
+		assert(!start() && !writes && !votes && !p.pending);
+	}
+	reset(); *reg(CONTROL) |= K11A_COUNT_RUN;
+	assert(!start() && !writes && !votes);
+	reset(); *reg(CC + 0x500c) |= 1;
+	assert(!start() && !writes && !votes);
+	reset(); *reg(G + 0x62008) |= 1;
+	assert(!start() && !writes && !votes);
+	reset(); lck_mtx_lock(&measure_lock);
+	assert(!start() && !writes && !votes);
+	lck_mtx_unlock(&measure_lock);
+
+	reset(); *reg(XO) |= 1;
+	assert(start() && try_exit() && (*reg(XO) & 1));
+	reset(); stale_done = true;
+	assert(!start() && !votes && !measurements);
+	meter_restored();
+	reset(); fixed_count = true;
+	assert(!start() && !votes && measurements == 2);
+	meter_restored();
+	reset(); fake_rate = 345;
+	assert(!start() && !votes && !packets && measurements == 2);
+	meter_restored();
+	reset(); fake_rate = 300;
+	assert(!start() && votes == 1 && !packets && !p.pending && measurements == 6);
+	meter_restored();
+
+	for (unsigned n = 1; n <= 6; ++n) {
+		reset(); fail_meter = n;
+		if (n <= 2) {
+			assert(!start() && !votes && !packets && !p.pending);
+		} else if (n <= 4) {
+			assert(!start() && p.voted && !packets && !p.pending && latched_mdp == K11A_MDP300);
+		} else {
+			assert(start() && !try_exit() && p.pending && p.voted && !p.panel_changed && packets == 14);
+			assert(try_exit() && packets == 14);
+		}
+		meter_restored();
+	}
+	/* Drop each mux, divider, branch and control write, including the
+	 * cleanup writes. Initial words have unrelated bits set. */
+	reset(); assert(start() && try_exit());
+	assert(meter_writes && meter_writes % 3 == 0);
+	unsigned per_rate = meter_writes / 3;
+	for (unsigned n = 1; n <= 3 * per_rate; ++n) {
+		reset(); drop_meter = n;
+		if (n <= per_rate) {
+			assert(!start() && !votes && !packets && !p.pending);
+		} else if (n <= 2 * per_rate) {
+			assert(!start() && p.voted && !packets && !p.pending && latched_mdp == K11A_MDP300);
+		} else {
+			assert(start() && !try_exit() && p.pending && !p.panel_changed && p.voted);
+			meter_restored();
+			assert(try_exit() && packets == 14);
+		}
+		meter_restored();
+	}
+	printf("alioth_panel_test: %u individual dropped meter writes detected and cleaned up\n", 3 * per_rate);
+	reset(); assert(start());
+	unsigned old = meter_writes;
+	lck_mtx_lock(&measure_lock);
+	assert(!try_exit() && p.pending && !p.panel_changed && p.voted && !p.restored.mdp_hz);
+	assert(meter_writes == old && latched_mdp == K11A_MDP300);
+	lck_mtx_unlock(&measure_lock);
+	assert(try_exit() && packets == 14);
+	check_restored();
+	puts("alioth_panel_test: both meter windows, untrusted routes, contention and exit retry checked");
+}
+
 /* A deliberately stronger failure model: the clock update strobe never
  * reaches the device, while CFG reads back from its shadow. Report any
  * undetected mismatch separately from the regression checks. */
@@ -552,7 +718,15 @@ audit_strobe(void)
 	bool restored = try_exit();
 	printf("alioth_panel_test: lost return strobe, restore=%u pending=%u applied=%u MHz\n",
 	    (unsigned)restored, (unsigned)p.pending, latched_mdp == K11A_MDP300 ? 300u : 400u);
-	return mismatched || (restored && latched_mdp != K11A_MDP300) ? 1 : 0;
+	if (mismatched || restored || !p.pending || !p.voted || latched_mdp != K11A_MDP400) return 1;
+	ignored = 0;
+	assert(try_exit() && packets == 14);
+	check_restored();
+	reset(); ignored = CC + K11A_MDP_CMD;
+	assert(!start() && !packets && p.voted && !p.pending && latched_mdp == K11A_MDP300);
+	assert(p.after.mdp_hz > 299000000 && p.after.mdp_hz < 301000000);
+	meter_restored();
+	return 0;
 }
 
 int
@@ -567,6 +741,8 @@ main(int argc, char **argv)
 	vote_faults();
 	packet_faults();
 	phase_faults();
-	puts("alioth_panel_test: host regressions passed, run --audit-strobe separately to check for lost updates");
+	meter_faults();
+	if (audit_strobe()) return 1;
+	puts("alioth_panel_test: host regressions passed, including lost clock updates");
 	return 0;
 }

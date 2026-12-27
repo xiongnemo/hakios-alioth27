@@ -24,7 +24,7 @@ enum {
 };
 
 struct alioth_panel_sample {
-	uint32_t edges, sent, periods, period_us;
+	uint32_t edges, sent, periods, period_us, mdp_hz;
 	uint64_t us;
 };
 
@@ -32,6 +32,7 @@ struct alioth_panel {
 	const char *error;
 	struct alioth_display display;
 	vm_offset_t cc, dsi, tcs;
+	vm_offset_t meter_cc, meter_gcc, meter_xo;
 	uint32_t sync, cfg, irq, length, level, packets;
 	uint32_t version, ctrl, dma, trig, tpg, pll, rcg, solver, geometry, int_ctrl;
 	struct alioth_panel_sample before, after, restored;
@@ -226,6 +227,151 @@ k11a_vote_locked(struct alioth_panel *p)
 	return true;
 }
 
+/*
+ * Independent clock observation. On SM8250 the MDP branch at DISPCC
+ * 0x200c reaches the XO/4 counter through
+ * two debug outputs. MiCode/Xiaomi_Kernel_OpenSource, alioth-r-oss,
+ * drivers/clk/qcom/{dispcc-kona.c:659-685,1163-1178,debugcc-kona.c:
+ * 58-62,313,325-335,499,648-657,clk-debug.c:21-61,91-107,167-169}.
+ * Neither the root's shadow CFG nor a low UPDATE bit proves a rate.
+ *
+ * The scan maps cover only GCC's low 48 KiB and DISPCC's first 16 KiB.
+ * Map the three other 16 KiB pages once, before voting. No new mapping
+ * in the exit path. All offsets below are relative to those pages.
+ */
+static bool
+k11a_map_meter(struct alioth_panel *p, const struct hakios_board *b)
+{
+	if (b->clocks.gcc_xo_div4_cbcr != 0x4300c) return false;
+	p->meter_cc = ml_io_map(b->clocks.dispcc + 0x4000, 0x4000);
+	p->meter_gcc = ml_io_map(b->clocks.gcc + 0x60000, 0x4000);
+	p->meter_xo = ml_io_map(b->clocks.gcc + 0x40000, 0x4000);
+	return p->meter_cc && p->meter_gcc && p->meter_xo;
+}
+
+enum {
+	K11A_CONTROL = 0x2038, K11A_STATUS = 0x203c,
+	K11A_COUNT_RUN = 1u << 20, K11A_COUNT_CLEAR = 1u << 21, K11A_COUNT_DONE = 1u << 25,
+	K11A_TICKS = 0xfffff, K11A_COUNT = 0x1ffffff
+};
+
+/* Do not write STATUS. Require a low-to-high DONE transition for each
+ * window and always stop the counter before restoring the debug route.
+ * Bound each wait by the poll count even with interrupts off. */
+static bool
+k11a_count(vm_offset_t g, uint32_t base, uint32_t ticks, uint32_t *hz)
+{
+	uint32_t stop = base | ticks, status = 0;
+	k11a_write(g + K11A_CONTROL, stop);
+	if (rd(g + K11A_CONTROL) != stop) return false;
+	for (unsigned n = 0; n < 16; n++) {
+		status = rd(g + K11A_STATUS);
+		if (status == 0xffffffffu) return false;
+		if (!(status & K11A_COUNT_DONE)) break;
+		spin_us(4);
+	}
+	if (status & K11A_COUNT_DONE) return false;
+	k11a_write(g + K11A_CONTROL, stop | K11A_COUNT_RUN);
+	for (unsigned n = 0; n < 320; n++) {
+		spin_us(4);
+		status = rd(g + K11A_STATUS);
+		if (status & K11A_COUNT_DONE) break;
+	}
+	k11a_write(g + K11A_CONTROL, stop);
+	if (rd(g + K11A_CONTROL) != stop || !(status & K11A_COUNT_DONE) || status == 0xffffffffu) return false;
+	/* 4.8 MHz reference. DISPCC divides by four, GCC by two. */
+	uint64_t rate = ((uint64_t)(status & K11A_COUNT) * 10 + 15) * 4800000 / (ticks * 10 + 35) * 8;
+	if (!rate || rate > 1000000000) return false;
+	*hz = (uint32_t)rate;
+	return true;
+}
+
+struct k11a_mux {
+	vm_offset_t reg;
+	uint32_t mask, select, saved;
+};
+
+/* CBCR contains live status bits. Only change and verify our own fields. */
+static bool
+k11a_field(const struct k11a_mux *m, uint32_t value)
+{
+	uint32_t old = rd(m->reg);
+	if (old == 0xffffffffu) return false;
+	k11a_write(m->reg, (old & ~m->mask) | value);
+	uint32_t check = rd(m->reg);
+	return check != 0xffffffffu && (check & m->mask) == value;
+}
+
+static bool
+k11a_rate_locked(struct alioth_panel *p, uint32_t want, uint32_t *hz)
+{
+	vm_offset_t c = p->meter_cc, g = p->meter_gcc;
+	struct k11a_mux route[] = {
+		{ c + 0x3000, 0xff, 0x11, 0 },   /* DISPCC 0x7000: disp_cc_mdss_mdp_clk */
+		{ c + 0x1008, 3, 3, 0 },
+		{ c + 0x100c, 1, 1, 0 },
+		{ g + 0x2000, 0x3ff, 0x56, 0 },  /* GCC 0x62000: disp_cc_debug_mux */
+		{ g + 0x2004, 0xf, 1, 0 },
+		{ g + 0x2008, 1, 1, 0 },
+		{ p->meter_xo + 0x300c, 1, 1, 0 }
+	};
+	const unsigned count = sizeof(route) / sizeof(route[0]);
+	if (!c || !g || !p->meter_xo || !k11a_pll(p)) return false;
+	uint32_t ctl = rd(g + K11A_CONTROL);
+	if (ctl & (K11A_COUNT_RUN | K11A_COUNT_CLEAR)) return false;
+	for (unsigned n = 0; n < count; n++) {
+		if (n < 3 && !alioth_clocked(&p->display)) return false;
+		uint32_t value = rd(route[n].reg);
+		if (value == 0xffffffffu) return false;
+		route[n].saved = value & route[n].mask;
+	}
+	if (route[2].saved || route[5].saved) return false;  /* another debug user */
+	bool ok = false;
+	uint32_t brief, full, base = ctl & ~K11A_TICKS;
+	unsigned changed = 0;
+	while (changed < count) {
+		if (changed < 3 && !alioth_clocked(&p->display)) goto restore;
+		const struct k11a_mux *m = &route[changed++];
+		if (!k11a_field(m, m->select)) goto restore;
+	}
+	/* Two unequal, short windows (about 0.43 and 0.85 ms). Reject a
+	 * frozen or gated counter and require both readings within 2%. */
+	if (k11a_count(g, base, 0x800, &brief) && k11a_count(g, base, 0x1000, &full)) {
+		*hz = full;
+		ok = brief >= want - want / 50 && brief <= want + want / 50 &&
+		    full >= want - want / 50 && full <= want + want / 50;
+	}
+	k11a_write(g + K11A_CONTROL, ctl);
+	if (rd(g + K11A_CONTROL) != ctl) {
+		k11a_write(g + K11A_CONTROL, ctl);
+		ok = false;
+	}
+restore:
+	while (changed) {
+		const struct k11a_mux *m = &route[--changed];
+		if (changed < 3 && !alioth_clocked(&p->display)) return false;
+		if (!k11a_field(m, m->saved)) {
+			if (changed < 3 && !alioth_clocked(&p->display)) return false;
+			(void)k11a_field(m, m->saved);
+			ok = false;
+		}
+	}
+	return ok && k11a_pll(p);
+}
+
+/* Share adreno.c's GCC counter lock. Try once even at loader return,
+ * where the owner may be a stopped CPU. Never wait or call the logging
+ * and sleeping GPU measurement helper from here. */
+static bool
+k11a_rate(struct alioth_panel *p, uint32_t want, uint32_t *hz)
+{
+	*hz = 0;
+	if (!lck_mtx_try_lock(&measure_lock)) return false;
+	bool ok = k11a_rate_locked(p, want, hz);
+	lck_mtx_unlock(&measure_lock);
+	return ok;
+}
+
 static bool
 k11a_update_idle(struct alioth_panel *p)
 {
@@ -240,13 +386,18 @@ k11a_update_idle(struct alioth_panel *p)
 static bool
 k11a_clock(struct alioth_panel *p, uint32_t cfg)
 {
-	if (!k11a_pll(p) || !k11a_update_idle(p)) return false;
+	bool fast = cfg == K11A_MDP400;
+	uint32_t *hz = fast ? &p->after.mdp_hz : &p->restored.mdp_hz;
+	*hz = 0;
+	if ((!fast && cfg != K11A_MDP300) || !k11a_pll(p) || !k11a_update_idle(p)) return false;
 	uint32_t old = rd(p->cc + K11A_MDP_CFG);
 	if ((old != K11A_MDP300 && old != K11A_MDP400) || (cfg == K11A_MDP400 && !p->voted)) return false;
 	k11a_write(p->cc + K11A_MDP_CFG, cfg);
 	if (!k11a_live(p) || rd(p->cc + K11A_MDP_CFG) != cfg) return false;
 	k11a_write(p->cc + K11A_MDP_CMD, 1);
-	return k11a_update_idle(p) && k11a_pll(p) && rd(p->cc + K11A_MDP_CFG) == cfg;
+	return k11a_update_idle(p) && k11a_pll(p) && rd(p->cc + K11A_MDP_CFG) == cfg &&
+	    k11a_rate(p, fast ? 400000000 : 300000000, hz) && !rd(p->cc + K11A_MDP_CMD) &&
+	    rd(p->cc + K11A_MDP_CFG) == cfg;
 }
 
 static bool
@@ -349,8 +500,10 @@ k11a_tear(struct alioth_panel *p, uint32_t sync)
 	return k11a_live(p) && rd(i + 0x288) == sync;
 }
 
-/* No locks, sleeps, allocations, RPMh or console here. An incomplete
+/* No blocking locks, sleeps, allocations, RPMh or console here. An incomplete
  * restore keeps pending set and the fast clock until 60 Hz is confirmed.
+ * Always request the slower clock after that, even if the counter lock
+ * is busy. Clear pending only when the branch really measures 300 MHz.
  * MMCX is a shared ACTIVE vote held to reset as on the verified 16.5 path.
  * Neither zero nor any other previous aggregate vote is known to be safe. */
 static inline bool
@@ -445,6 +598,10 @@ alioth_panel_start(struct alioth_panel *p, const struct hakios_board *b, const s
 		p->error = "read-only";
 		return false;
 	}
+	p->error = "MMCX vote";
+	if (!k11a_slots(p->tcs)) return false;
+	p->error = "MDP 300 MHz baseline";
+	if (!k11a_map_meter(p, b) || !k11a_rate(p, 300000000, &p->before.mdp_hz) || !k11a_registers(p)) return false;
 	p->error = "MMCX vote";
 	hakios_rpmh_lock();
 	bool ok = k11a_vote_locked(p);
