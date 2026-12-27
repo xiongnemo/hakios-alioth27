@@ -19,7 +19,7 @@
 | PMIC 的时钟（`board/rtc.c`） | `spmi { }`，以及板子的 `rtc { }`（PMIC 的 RTC_RW 模块） | 按键驱动认识的仲裁器版本；Linux 的 `rtc-pm8xxx.c` 读取的 RTC_RW 模块，PM8941 的布局（PM8998、PM8150、PM8250：`rtc@6000`）和 PMK8350 的布局（`rtc@6100`）：计数在 0x48，控制在 0x46 | 其他子类型的模块，或已停止的时钟：说出来，不读取（启动它会是一次写入） |
 | 电池（`board/battery.c`） | 什么也不需要：加载器从 UEFI 读到的内容 | 任何带有高通充电协议的 UEFI | 没有可读的：说出来 |
 | 温度（`board/thermal.c`） | `thermal { tsens }`：每个 TSENS 控制器的读数（`tsens_tm_physical`，Linux 中 `qcom,tsens-v2` 的第一个 reg） | TSENS 版本 2：MSM8996 以来的每一颗芯片；调频模块两种布局中各分组的行 | 硬件不负责其时钟的分组：查看，但从不限制 |
-| 核心频率（`board/cpufreq.c`） | `cpufreq { }`：调频模块、它的布局以及每个分组的核心 | EPSS（SM8350、SM7325、SC7280 以及之后的每一颗芯片）和在它之前的 OSM 固件（SDM845、SM8150、SM8250、SC7180、SM6350、SM7225）：`board/cpufreq_hw.h` | 硬件不负责其时钟的分组：说出来，不去动它 |
+| 核心频率（`board/cpufreq.c`） | `cpufreq { }`：调频模块、它的布局以及每个分组的核心 | EPSS（SM8250、SM8350、SM7325、SC7280 以及之后的每一颗芯片）和在它之前的 OSM 固件（SDM845、SM8150、SC7180、SM6350、SM7225）：`board/cpufreq_hw.h` | 硬件不负责其时钟的分组：说出来，不去动它 |
 | 由固件设置的核心频率（`board/scmi_perf.c`） | `scmi-perf { }`：共享内存、mailbox、doorbell | SCMI 的性能协议，用于固件自行设置核心频率的芯片 | — |
 | 内存投票（`board/ddr.c`） | `rpmh { }`：命令数据库和应用处理器的 RSC | RPMh 的总线投票，使用命令数据库给出的名称（`MC0`、`SH0`），经由 sequencer 的第一个槽位组：每一颗有 RPMh 的芯片，其设备树把 active 槽位列在最前（`qcom,tcs-config`） | 数据库中没有的名称：说出来，不投票。第一组槽位不是 active 的设备树：由 `tools/boards.py new --dts` 说出来 |
 | 面板亮度（`board/backlight.c`） | `display { dsi0 }`、`clocks { }`，以及板子的 `backlight { }` | 通过 MDSS DSI 2.2 及之后版本发送 DCS（任何接受 0x51 的面板），或者用软件实现 | DSI 控制器关闭：用软件调节亮度 |

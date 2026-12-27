@@ -224,6 +224,17 @@ read_table(unsigned d)
 	}
 }
 
+/* (every core's word where each votes for itself: cpufreq_hw_votes(); read once, at the start) */
+static uint32_t votes[TH_DOMAINS];
+
+static void
+ask_row(unsigned d, uint32_t row)
+{
+	for (uint32_t i = 0; i < votes[d]; i++) {
+		wr(epss[d] + layout->perf_state + 4 * i, row);
+	}
+}
+
 static void
 apply(uint32_t s)
 {
@@ -235,7 +246,7 @@ apply(uint32_t s)
 				row_now[d] = row;
 			}
 		} else if (epss[d] != 0 && row != row_now[d]) {
-			wr(epss[d] + layout->perf_state, row);
+			ask_row(d, row);
 			row_now[d] = row;
 		}
 	}
@@ -421,7 +432,8 @@ hakios_thermal_init(void)
 	for (unsigned d = 0; d < groups && !scmi && this_board->cpufreq.epss != 0; d++) {
 		epss[d] = ml_io_map(cpufreq_hw_domain(this_board, d), cpufreq_hw_map_size(this_board));
 		read_table(d);
-		if ((rd(epss[d] + layout->enable) & 1) == 0) {
+		votes[d] = cpufreq_hw_votes(this_board, d, layout->dcvs ? rd(epss[d] + layout->dcvs) : 0);
+		if (!cpufreq_hw_in_charge(this_board, rd(epss[d] + layout->enable))) {
 			/* (as board/cpufreq.c leaves it, and Linux: looked at; its floor its row, so that row is never written) */
 			say("thermal: group %u: the hardware is not in charge of its clock: looked at, never held back\n", d);
 			floor_row[d] = top_row[d];
@@ -455,7 +467,7 @@ hakios_thermal_quiesce(void)
 	}
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
 		if (epss[d] != 0 && row_now[d] != top_row[d]) {
-			wr(epss[d] + layout->perf_state, top_row[d]);
+			ask_row(d, top_row[d]);
 			row_now[d] = top_row[d];
 		}
 	}

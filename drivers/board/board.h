@@ -90,8 +90,8 @@ enum {
 
 /* the layouts of the cores' frequency hardware (soc: cpufreq { block }; board/cpufreq_hw.h) */
 enum {
-	HAKIOS_CPUFREQ_EPSS = 0,                /* "epss" (the default): SM8350, SM7325, SC7280 and every chip after */
-	HAKIOS_CPUFREQ_OSM  = 1,                /* "osm": the OSM's firmware of the SDM845 to the SM8250 */
+	HAKIOS_CPUFREQ_EPSS = 0,                /* "epss" (the default): SM8250, SM8350, SM7325, SC7280 and every chip after */
+	HAKIOS_CPUFREQ_OSM  = 1,                /* "osm": the OSM's firmware of the SDM845 to the SM8150 */
 };
 
 struct hakios_board {
@@ -411,6 +411,7 @@ struct hakios_board {
 		uint32_t domains[HAKIOS_CPU_GROUPS];    /* each group's block, where they are not one step apart; 0: by the step */
 		uint8_t domain_cores[HAKIOS_CPU_GROUPS]; /* how many cores each group has, in the cores' order; 0: no more */
 		uint8_t block;                          /* the registers' layout: HAKIOS_CPUFREQ_* (board/cpufreq_hw.h) */
+		bool skip_enable_check;                 /* the vendor's qcom,skip-enable-check: the enable bit says nothing here */
 	} cpufreq;
 
 	/* an emulator's virtio devices on its MMIO transports (soc: virtio { }) */

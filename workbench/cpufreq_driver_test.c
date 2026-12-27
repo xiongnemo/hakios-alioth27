@@ -25,6 +25,9 @@ static struct {
 	uint32_t table[GROUPS][ROWS];   /* [31:30] the clock source, [7:0] the multiple of 19.2 MHz */
 	uint32_t wanted[GROUPS];
 	uint32_t enable[GROUPS];        /* [0]: the hardware is in charge of the group's clock */
+	uint32_t dcvs[GROUPS];          /* (EPSS) [0]: each core of the group votes in a word of its own */
+	uint32_t core_wanted[GROUPS][8];
+	unsigned core_writes[GROUPS];
 	unsigned writes[GROUPS], elsewhere;
 } epss;
 
@@ -67,6 +70,9 @@ hakios_test_rd(vm_offset_t address)
 		if (offset == 0) {
 			return epss.enable[group];
 		}
+		if (offset == 0xb0 && epss.perf_at == 0x320) {
+			return epss.dcvs[group];
+		}
 	}
 	epss.elsewhere++;
 	fprintf(stderr, "MODEL: a read at %#lx, where nothing of the frequency block is\n", (unsigned long)address);
@@ -82,6 +88,12 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 	if (group < GROUPS && offset == epss.perf_at) {
 		epss.wanted[group] = value;
 		epss.writes[group]++;
+		return;
+	}
+	/* (per-core DCVS: the other cores' words) */
+	if (group < GROUPS && (epss.dcvs[group] & 1) && offset > epss.perf_at && offset < epss.perf_at + 4 * 8 && offset % 4 == 0) {
+		epss.core_wanted[group][(offset - epss.perf_at) / 4] = value;
+		epss.core_writes[group]++;
 		return;
 	}
 	epss.elsewhere++;
@@ -252,6 +264,47 @@ not_in_charge(void)
 	boot_args = "";
 	gov_start();
 	CHECK(gov[1].base == 0 && gov[0].base != 0, "and not governed");
+	CHECK(epss.elsewhere == 0, "%u accesses where nothing of the block is", epss.elsewhere);
+}
+
+/* where the vendor's tree says not to ask the enable bit (skip-enable-check, the Redmi K40), a group with it clear is raised */
+static void
+enable_not_asked(void)
+{
+	phone("alioth", 8);
+	epss.enable[0] = epss.enable[1] = epss.enable[2] = 0;
+	boot_args = "cpufreq=1 cpu_gov=0 park_small=0";
+	hakios_cpufreq_init();
+	CHECK(epss.perf_at == 0x320 && epss.base[0] == 0x18591000 && epss.base[2] == 0x18593000, "EPSS's layout: %#x at %#x", epss.perf_at,
+	    epss.base[0]);
+	CHECK(epss.wanted[0] == 7 && epss.wanted[1] == 8 && epss.wanted[2] == 6, "rows %u %u %u", epss.wanted[0], epss.wanted[1],
+	    epss.wanted[2]);
+	CHECK(epss.core_writes[0] + epss.core_writes[1] + epss.core_writes[2] == 0, "no per-core DCVS: one word a group");
+	boot_args = "";
+	gov_start();
+	CHECK(gov[0].base != 0 && gov[1].base != 0 && gov[2].base != 0, "and governed");
+	CHECK(epss.elsewhere == 0, "%u accesses where nothing of the block is", epss.elsewhere);
+}
+
+/* per-core DCVS: every core's word is written, by the raise, the governor and the way back; the other groups have one word */
+static void
+every_core_votes(void)
+{
+	phone("phone-cmd", 8);
+	epss.dcvs[1] = 1;
+	boot_args = "cpufreq=1 cpu_gov=0 park_small=0";
+	hakios_cpufreq_init();
+	CHECK(epss.wanted[1] == 8 && epss.core_wanted[1][1] == 8 && epss.core_wanted[1][2] == 8 && epss.core_writes[1] == 2,
+	    "the three big cores: %u %u %u, %u more writes", epss.wanted[1], epss.core_wanted[1][1], epss.core_wanted[1][2], epss.core_writes[1]);
+	CHECK(epss.core_writes[0] + epss.core_writes[2] == 0, "the others in one word");
+	boot_args = "";
+	gov_start();
+	gov_set(&gov[1], 3);
+	CHECK(epss.wanted[1] == 3 && epss.core_wanted[1][1] == 3 && epss.core_wanted[1][2] == 3, "governed: %u %u %u", epss.wanted[1],
+	    epss.core_wanted[1][1], epss.core_wanted[1][2]);
+	gov_quiesce();
+	CHECK(epss.wanted[1] == 8 && epss.core_wanted[1][1] == 8 && epss.core_wanted[1][2] == 8, "back at the top: %u %u %u", epss.wanted[1],
+	    epss.core_wanted[1][1], epss.core_wanted[1][2]);
 	CHECK(epss.elsewhere == 0, "%u accesses where nothing of the block is", epss.elsewhere);
 }
 
@@ -547,7 +600,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "every_group", every_group }, { "one_core", one_core }, { "some_cores", some_cores }, { "another_soc", another_soc },
-		{ "not_in_charge", not_in_charge }, { "core_counts_said", core_counts_said }, { "odd_tables", odd_tables }, { "off_by_default", off_by_default }, { "not_listed", not_listed },
+		{ "not_in_charge", not_in_charge }, { "enable_not_asked", enable_not_asked }, { "every_core_votes", every_core_votes }, { "core_counts_said", core_counts_said }, { "odd_tables", odd_tables }, { "off_by_default", off_by_default }, { "not_listed", not_listed },
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },

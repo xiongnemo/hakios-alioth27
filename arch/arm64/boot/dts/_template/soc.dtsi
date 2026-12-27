@@ -181,8 +181,8 @@
 		tsens = <0x0c263000 0x0c265000>; // the TSENS controllers (at most eight), reg "tsens_tm_physical"
 	};
 
-	// The cores' frequency hardware, for the feature "cpufreq-epss" and a board's thermal { }: EPSS on the SM8350,
-	// SM7325, SC7280 and every chip after them, the OSM's firmware before it (SDM845, SM8150, SM8250, SC7180,
+	// The cores' frequency hardware, for the feature "cpufreq-epss" and a board's thermal { }: EPSS on the SM8250,
+	// SM8350, SM7325, SC7280 and every chip after them, the OSM's firmware before it (SDM845, SM8150, SC7180,
 	// SM6350, SM7225). The node is qcom,cpufreq-epss or qcom,cpufreq-hw (the vendor's qcom,cpufreq-hw-epss or
 	// qcom,cpufreq-hw); tools/boards.py new --dts reads it, the layout with it.
 	cpufreq {
@@ -193,6 +193,8 @@
 		                                // from one to the next unless domains says otherwise
 		domains = <0x18591000 0x18592000 0x18593000>; // optional: each "freq-domainN", where they are not one
 		                                // size apart (an SM8150's are not); the first is epss
+		// skip-enable-check;           // only where the node has qcom,skip-enable-check: the hardware's enable
+		                                // bit is not asked before a group is driven
 		domain-cores = <4 3 1>;         // how many cores each group has, in the cores' order (the cpu@ nodes'
 		                                // qcom,freq-domain); one to four groups, together platform { } cores
 	};

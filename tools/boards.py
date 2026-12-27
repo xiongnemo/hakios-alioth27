@@ -116,7 +116,7 @@ SOC_SCHEMA = {
     'scmi_perf': {'shmem': (int, True), 'mailbox': (int, True), 'doorbell': (int, True)},
     'virtio': {'mmio': (int, True), 'transports': (int, True)},
     'cpufreq': {'block': (CPUFREQ_BLOCKS, False), 'epss': (int, True), 'epss_domain_size': (int, True),
-                'domains': ([int], False), 'domain_cores': ([int], True)},
+                'domains': ([int], False), 'domain_cores': ([int], True), 'skip_enable_check': (bool, False)},
 }
 # a camera sensor's supply: a regulator of the sensors' PMIC at a set point (a PM8008's LDO1 to LDO7: it has no more), or one
 # that a pin of the SoC switches
@@ -1078,6 +1078,8 @@ def table_text(socs, boards):
                 out.append('\t\t\t.domains = { ' + ', '.join(f'{a:#010x}' for a in cpufreq['domains']) + ' },')
             if cpufreq.get('block', 'epss') != 'epss':
                 out.append(f'\t\t\t.block = HAKIOS_CPUFREQ_{cpufreq["block"].upper()},')
+            if cpufreq.get('skip_enable_check'):
+                out.append('\t\t\t.skip_enable_check = true,')
             out.append('\t\t},')
         spmi = soc.get('spmi')
         if spmi:

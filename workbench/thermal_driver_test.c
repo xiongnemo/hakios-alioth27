@@ -46,6 +46,8 @@ temperature(unsigned controller, unsigned which, int tenths)
 	sensor[controller][which] = (1u << 21) | ((uint32_t)tenths & 0xfff);
 }
 
+static uint32_t per_core[3], core_perf[3][4];        /* per-core DCVS, and the other cores' words */
+
 uint32_t
 hakios_test_rd(vm_offset_t a)
 {
@@ -102,6 +104,9 @@ hakios_test_rd(vm_offset_t a)
 		if (off == 0) {
 			return enabled[d];
 		}
+		if (off == 0xb0) {
+			return per_core[d];
+		}
 	}
 	foreign++;
 	return 0;
@@ -120,6 +125,11 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 		same_again += perf[(a - EPSS) / 0x1000] == v;
 		perf[(a - EPSS) / 0x1000] = v;
 		writes++;
+		return;
+	}
+	if (!osm && a >= EPSS && a < EPSS + 0x3000 && per_core[(a - EPSS) / 0x1000] && (a - EPSS) % 0x1000 > 0x320 &&
+	    (a - EPSS) % 0x1000 < 0x330 && a % 4 == 0) {
+		core_perf[(a - EPSS) / 0x1000][((a - EPSS) % 0x1000 - 0x320) / 4] = v;
 		return;
 	}
 	foreign++;
@@ -758,6 +768,29 @@ quiesce_when_cool(void)
 	CHECK(writes == 0 && !logged("at the run's end"), "%u writes: %s", writes, log_text);
 }
 
+/* the Redmi K40: its enable bits say nothing (skip-enable-check), so its groups are held back; and a group whose cores each
+ * vote is held back, and given back at the end, in every core's word */
+static void
+enable_not_asked(void)
+{
+	phone(990);
+	board = "alioth";
+	enabled[0] = enabled[1] = enabled[2] = 0;
+	per_core[1] = 1;
+	boot_args = "thermal=2 th_period_ms=100";
+	hakios_thermal_init();
+	WAIT_FOR(perf[0] == 3 && perf[1] == 4 && perf[2] == 4, 2000);
+	usleep(20000);
+	CHECK(!logged("not in charge"), "held back whatever the bit says: %s", log_text);
+	CHECK(perf[0] == 3 && perf[1] == 4 && perf[2] == 4, "critical: the floors %u %u %u", perf[0], perf[1], perf[2]);
+	CHECK(core_perf[1][1] == 4 && core_perf[1][2] == 4 && core_perf[1][3] == 0, "the three cores of the big group: %u %u, a fourth %u",
+	    core_perf[1][1], core_perf[1][2], core_perf[1][3]);
+	hakios_thermal_quiesce();
+	CHECK(perf[1] == ROWS - 1 && core_perf[1][1] == ROWS - 1 && core_perf[1][2] == ROWS - 1, "given back: %u %u %u", perf[1], core_perf[1][1],
+	    core_perf[1][2]);
+	CHECK(foreign == 0, "%u accesses elsewhere", foreign);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -770,7 +803,7 @@ main(int argc, char **argv)
 		{ "bad_policy", bad_policy }, { "clear_at_the_trip", clear_at_the_trip }, { "said_off", said_off },
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
-		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
+		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool }, { "enable_not_asked", enable_not_asked },
 	};
 
 	if (argc < 2) {

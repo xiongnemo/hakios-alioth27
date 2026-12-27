@@ -2,9 +2,9 @@
  * The cores' frequency hardware of every Snapdragon since the SDM845, in its two layouts, as Linux's
  * drivers/cpufreq/qcom-cpufreq-hw.c knows them (qcom_soc_data and epss_soc_data):
  *
- *   EPSS           SM8350, SM7325, SC7280 and every chip after them: Linux's "qcom,cpufreq-epss", the
+ *   EPSS           SM8250, SM8350, SM7325, SC7280 and every chip after them: Linux's "qcom,cpufreq-epss", the
  *                  vendor's "qcom,cpufreq-hw-epss"
- *   OSM            the firmware of the OSM before it: SDM845, SM8150, SM8250, SC7180, SM6350, SM7225 and
+ *   OSM            the firmware of the OSM before it: SDM845, SM8150, SC7180, SM6350, SM7225 and
  *                  the like ("qcom,cpufreq-hw")
  *
  * Both have, a group of cores ("domain") a block of registers: a table of up to 40 rows, each a word with the
@@ -19,6 +19,7 @@
 #ifndef _HAKIOS_CPUFREQ_HW_H
 #define _HAKIOS_CPUFREQ_HW_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "board.h"
@@ -36,11 +37,12 @@ struct cpufreq_hw_layout {
 	uint16_t limit;         /* what LMh allows now, times 19.2 MHz */
 	uint16_t limit_mask;
 	uint16_t extent;        /* past the last register read or written: a group's block is at least so big */
+	uint16_t dcvs;          /* [0]: per-core DCVS, see cpufreq_hw_votes(); 0: the layout has none */
 };
 
 static const struct cpufreq_hw_layout cpufreq_hw_layouts[] = {
-	[HAKIOS_CPUFREQ_EPSS] = { "EPSS", 0x0, 0x100, 4, 0x320, 0x020, 0xff, 0x324 },
-	[HAKIOS_CPUFREQ_OSM] = { "OSM", 0x0, 0x110, 32, 0x920, 0x704, 0x3ff, 0x924 },
+	[HAKIOS_CPUFREQ_EPSS] = { "EPSS", 0x0, 0x100, 4, 0x320, 0x020, 0xff, 0x324, 0x0b0 },
+	[HAKIOS_CPUFREQ_OSM] = { "OSM", 0x0, 0x110, 32, 0x920, 0x704, 0x3ff, 0x924, 0 },
 };
 
 /* the layout of the board's block (EPSS's for a value the table does not know: that is what the SoC file's default is) */
@@ -67,6 +69,32 @@ cpufreq_hw_map_size(const struct hakios_board *board)
 	uint32_t extent = cpufreq_hw_layout(board)->extent;
 
 	return board->cpufreq.epss_domain_size > extent ? board->cpufreq.epss_domain_size : extent;
+}
+
+/*
+ * How many words the row wanted is written to, DCVS being the block's dcvs register. With per-core DCVS each core of the
+ * group votes in a word of its own from perf_state on, and the group runs at the highest of them (Linux:
+ * qcom_cpufreq_hw_target_index()): a word left at the boot loader's row would hold the group up whatever the first asks.
+ * Never past what is mapped.
+ */
+static inline uint32_t
+cpufreq_hw_votes(const struct hakios_board *board, unsigned group, uint32_t dcvs)
+{
+	const struct cpufreq_hw_layout *layout = cpufreq_hw_layout(board);
+	uint32_t cores = group < HAKIOS_CPU_GROUPS ? board->cpufreq.domain_cores[group] : 0;
+	uint32_t room = (cpufreq_hw_map_size(board) - layout->perf_state) / 4;
+
+	if (layout->dcvs == 0 || (dcvs & 1) == 0 || cores == 0) {
+		return 1;
+	}
+	return cores < room ? cores : room;
+}
+
+/* whether the hardware is in charge of a group's clock: its enable bit, except where the vendor's tree says not to ask it */
+static inline bool
+cpufreq_hw_in_charge(const struct hakios_board *board, uint32_t enable)
+{
+	return board->cpufreq.skip_enable_check || (enable & 1) != 0;
 }
 
 /* the offset of a row of the table (bounded: never past the table's last) */

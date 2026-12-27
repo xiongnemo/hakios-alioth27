@@ -5,8 +5,8 @@
  *   cpufreq=1      every group of cores that has a core of ours is asked for the top row of its table
  *
  * The boot loader leaves each group of cores at a modest frequency and expects the operating
- * system to ask for more. That is one register write: the hardware (EPSS on the SM8350 and every
- * chip after it, the OSM's firmware on the SDM845 to the SM8250) has a table of frequencies per
+ * system to ask for more. That is one register write: the hardware (EPSS on the SM8250 and every
+ * chip after it, the OSM's firmware on the SDM845 to the SM8150) has a table of frequencies per
  * group and switches the clock source and the supply voltage by itself when told which row is
  * wanted. There is no reason for us ever to want less than the
  * top row, for every group that has a core of ours in it (one core, unless boot-arg cpus=N
@@ -56,7 +56,18 @@ domain_map(uint32_t domain)
 	const struct hakios_board *board = hakios_board();
 	vm_offset_t base = ml_io_map(cpufreq_hw_domain(board, domain), cpufreq_hw_map_size(board));
 
-	return (rd(base + layout->enable) & 1) ? base : 0;
+	return cpufreq_hw_in_charge(board, rd(base + layout->enable)) ? base : 0;
+}
+
+/* the row a group is to run at: in every core's word where each core votes for itself (cpufreq_hw_votes()) */
+static void
+ask_row(vm_offset_t base, uint32_t domain, uint32_t row)
+{
+	uint32_t words = cpufreq_hw_votes(hakios_board(), domain, layout->dcvs ? rd(base + layout->dcvs) : 0);
+
+	for (uint32_t i = 0; i < words; i++) {
+		wr(base + layout->perf_state + 4 * i, row);
+	}
 }
 
 /*
@@ -124,7 +135,7 @@ raise_domain(uint32_t domain, uint32_t cores)
 	}
 	top = table_top(base, &top_khz, counts);
 	was = rd(base + layout->perf_state);
-	wr(base + layout->perf_state, top);
+	ask_row(base, domain, top);
 	sleep_ms(20);
 	tell("cpufreq: group %u (%u of our cores): row %u -> %u of the frequency table, %u MHz\n", domain, cores, was, top,
 	    top_khz / 1000);
@@ -343,8 +354,9 @@ llcc_setup(void)
 	if (mode == 0) {
 		return;
 	}
-	/* (an SM8250's OSM is where an SM7325's EPSS is, and its slices are not these) */
-	if (hakios_board()->cpufreq.epss != L3_EPSS + 0x1000 || hakios_board()->cpufreq.block != HAKIOS_CPUFREQ_EPSS) {
+	/* (an SM8250's EPSS is where an SM7325's is, and its slices are not these) */
+	if (hakios_board()->cpufreq.epss != L3_EPSS + 0x1000 || hakios_board()->cpufreq.block != HAKIOS_CPUFREQ_EPSS ||
+	    (hakios_board()->soc != NULL && strcmp(hakios_board()->soc, "sm8250") == 0)) {
 		tell("llcc: not this SoC (the cores' %s at %#x): left alone\n", layout->name, hakios_board()->cpufreq.epss);
 		return;
 	}
@@ -519,7 +531,7 @@ static void
 gov_set(struct gov_group *g, uint32_t row)
 {
 	if (row != g->row) {
-		wr(g->base + layout->perf_state, row);
+		ask_row(g->base, (uint32_t)(g - gov), row);
 		g->row = row;
 	}
 }
@@ -639,7 +651,7 @@ gov_quiesce(void)
 {
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		if (gov[d].base != 0) {
-			wr(gov[d].base + layout->perf_state, gov[d].top);
+			ask_row(gov[d].base, d, gov[d].top);
 		}
 	}
 	gov_on = false;
