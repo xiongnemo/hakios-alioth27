@@ -225,9 +225,22 @@ static uint8_t pm8008_read(uint8_t reg __unused) { return 0x01; }
 
 #define SMMU_CONTEXTS_AT        (hakios_board()->smmu.apps + 128 * 0x1000)     /* (the layout of the IDR1 below: 128 pages of 4K) */
 
+static bool audit_cci;
+static unsigned outside_cci;
+
+static bool
+on_cci(vm_offset_t address)
+{
+	return address == GPIO_CFG(101) || address == GPIO_IO(101) || address == GPIO_CFG(102) || address == GPIO_IO(102);
+}
+
 uint32_t
 hakios_test_rd(vm_offset_t address)
 {
+	if (audit_cci && !on_cci(address)) {
+		outside_cci++;
+		return 0;
+	}
 	const struct hakios_board *b = hakios_board();
 	uint32_t value;
 
@@ -263,6 +276,10 @@ hakios_test_rd(vm_offset_t address)
 void
 hakios_test_wr(vm_offset_t address, uint32_t value)
 {
+	if (audit_cci && !on_cci(address)) {
+		outside_cci++;
+		return;
+	}
 	const struct hakios_board *b = hakios_board();
 
 	if (address >= model.base && address < model.base + 0x1000 * PINS) {
@@ -698,13 +715,166 @@ no_tables_no_frames(void)
 	    (unsigned long long)((mach_absolute_time() - from) / 1000000));
 }
 
+/* Only the workbench provides the power evidence and the register
+ * contents. Exercise the real read_chip_id() with a two-byte address,
+ * a repeated start and a two-byte reply. No sensor writes, no CSI. */
+#include "board/alioth_camera_id.h"
+
+struct wide_prefix {
+	struct ctab_head head;
+	struct ctab_mode mode;
+	char up[8];
+	uint32_t nup;
+	struct ctab_entry start[7];
+	char down[8];
+	uint32_t ndown;
+	struct ctab_entry stop[6];
+};
+
+static const struct wide_prefix wide = {
+	.head = { "RWCTAB02", 0x20, 2, 2, 0x0016, 0x0582, 0xffffffff, 0x3210, 1 },
+	.mode = { .lanes = 4, .cphy = 0 },
+	.up = "pwrup", .nup = 7,
+	.start = {
+		{ .address = 8, .delay_us = 1000 }, { .address = 1, .data = 1 }, { .address = 6, .data = 1 },
+		{ .address = 2, .data = 1 }, { .address = 3, .data = 1, .delay_us = 1000 },
+		{ .address = 0, .data = 19200, .delay_us = 1000 }, { .address = 8, .data = 1, .delay_us = 2000 },
+	},
+	.down = "pwrdn", .ndown = 6,
+	.stop = {
+		{ .address = 8, .delay_us = 2000 }, { .address = 0 }, { .address = 3 },
+		{ .address = 2 }, { .address = 6 }, { .address = 1 },
+	},
+};
+
+static bool
+wide_id(const struct wide_prefix *prefix, const struct alioth_imx582_state *state)
+{
+	if (!alioth_imx582_prefix((const uint8_t *)prefix, sizeof(*prefix)) ||
+	    !alioth_imx582_ready(hakios_board(), state) || cci_bus.pins.sda != 101 || cci_bus.pins.scl != 102 ||
+	    !alioth_imx582_cci_idle(rd(GPIO_CFG(101)), rd(GPIO_CFG(102))) ||
+	    !i2c_gpio_level(101) || !i2c_gpio_level(102)) {
+		return false;
+	}
+	ctab = &prefix->head;
+	bool match = read_chip_id() && !cci_bus.pins.fault;
+	ctab = NULL;
+	return match;
+}
+
+static void
+alioth_imx582(void)
+{
+	const struct alioth_imx582_state ready = {
+		.sole_owner = true, .pins_verified = true, .cci_idle = true, .pm8008_enabled = true, .ldoc5_ready = true,
+		.reset_high = true, .settled = true, .ahb = 1, .xo = 1, .titan = 0x80000000u, .mclk0 = 1, .mclk0_hz = 19200000,
+		.l7_mv = 2900, .l6_mv = 1800, .l2_mv = 1100, .ldoc5_mv = 1800,
+		.l7_status = 0x87, .l6_status = 0x87, .l2_status = 0x87,
+	};
+
+	CHECK(!alioth_imx582_ready(hakios_board(), &ready), "accepted a different board");
+	for (unsigned i = 0; i < hakios_board_count; i++) {
+		if (!strcmp(hakios_boards[i].name, "alioth")) {
+			found = &hakios_boards[i];
+		}
+	}
+	if (!alioth_imx582_ready(hakios_board(), &ready)) {
+		CHECK(false, "missing alioth board");
+		return;
+	}
+	uint8_t bytes[sizeof(wide) + 1];
+	memcpy(bytes + 1, &wide, sizeof(wide));
+	CHECK(alioth_imx582_prefix(bytes + 1, sizeof(wide)), "unaligned prefix");
+	for (size_t n = 0; n < sizeof(wide); n++) {
+		CHECK(!alioth_imx582_prefix(bytes + 1, n), "accepted %zu bytes", n);
+		if (n < 40 || n >= 88 || (n >= 56 && n < 64)) {
+			bytes[1 + n] ^= 1;
+			CHECK(!alioth_imx582_prefix(bytes + 1, sizeof(wide)), "corrupt byte %zu", n);
+			bytes[1 + n] ^= 1;
+		}
+	}
+
+	/* The sensor is on the north tile. The PMIC's other bus is on
+	 * south and must not be involved in the transaction. */
+	const struct hakios_board *b = hakios_board();
+	sda_pin = 101;
+	scl_pin = 102;
+	pins();
+	model.base = b->pins.tiles[2];
+	audit_cci = true;
+	CHECK(GPIO_CFG(101) == model.base + 101 * 0x1000 && GPIO_CFG(102) == model.base + 102 * 0x1000 &&
+	    GPIO_CFG(93) == model.base + 93 * 0x1000 && GPIO_CFG(94) == model.base + 94 * 0x1000 &&
+	    GPIO_CFG(77) == model.base + 77 * 0x1000 && GPIO_CFG(48) == b->pins.tiles[1] + 48 * 0x1000 &&
+	    GPIO_CFG(49) == b->pins.tiles[1] + 49 * 0x1000, "TLMM placement");
+	sensors[0] = (struct sensor_hw){ .name = "IMX582", .bus_name = "CCI 0 master 0", .sda = 101, .scl = 102 };
+	select_sensor(0);
+	cci_bus.pins.careful = true;
+	device.address_b = 0x10;
+	device.register16 = true;
+	device.reg_b[0x16] = 0x05;
+	device.reg_b[0x17] = 0x82;
+
+#define REJECT(field, bad) do { struct alioth_imx582_state s = ready; s.field = (bad); \
+	CHECK(!wide_id(&wide, &s), "accepted " #field); } while (0)
+	REJECT(sole_owner, false);
+	REJECT(pins_verified, false);
+	REJECT(cci_idle, false);
+	REJECT(pm8008_enabled, false);
+	REJECT(ldoc5_ready, false);
+	REJECT(reset_high, false);
+	REJECT(settled, false);
+	REJECT(ahb, 0x80000000u);
+	REJECT(xo, 0x80000001u);
+	REJECT(titan, 0x80000001u);
+	REJECT(mclk0, 0x80000001u);
+	REJECT(mclk0_hz, 24000000);
+	REJECT(l7_mv, 2800);
+	REJECT(l6_mv, 0);
+	REJECT(l2_mv, 1200);
+	REJECT(ldoc5_mv, 0);
+	REJECT(l7_status, 0xff);
+	REJECT(l6_status, 0x07);
+	REJECT(l2_status, 0xa7);
+#undef REJECT
+	struct wide_prefix wrong = wide;
+	wrong.head.id_mask = 0;
+	CHECK(!wide_id(&wrong, &ready), "wildcard ID");
+	wrong = wide;
+	wrong.head.slave = 0x34;
+	CHECK(!wide_id(&wrong, &ready), "wrong slave");
+	wrong = wide;
+	wrong.head.modes = UINT32_MAX;
+	CHECK(!wide_id(&wrong, &ready), "mode count overflow");
+	model.cfg[101] |= 1u << 11;
+	CHECK(!wide_id(&wide, &ready), "upper TLMM configuration would be lost");
+	model.cfg[101] = 7;
+	model.cfg[102] |= CFG_OUTPUT;
+	CHECK(!wide_id(&wide, &ready), "pin in use as an output");
+	model.cfg[102] = 7;
+	device.stuck = true;
+	lines();
+	CHECK(!wide_id(&wide, &ready) && !device.starts && !model.writes, "transaction on non-idle bus");
+	device.stuck = false;
+	lines();
+	CHECK(wide_id(&wide, &ready), "no matching ID");
+	CHECK(device.starts == 2 && device.stops == 1 && device.bytes_in == 2 && device.bytes_out == 2 &&
+	    device.at == 0x18 && !device.master_acked, "IMX582 transaction framing");
+	device.reg_b[0x16] = 0x82;
+	device.reg_b[0x17] = 0x05;
+	CHECK(!wide_id(&wide, &ready) && device.starts == 4, "byte-swapped ID or retried mismatch");
+	device.absent = true;
+	CHECK(!wide_id(&wide, &ready) && device.starts == 24 && device.stops == 22, "no-response retry budget");
+	CHECK(!device.driven_high && !device.writes && !model.elsewhere && model.cfg[101] == 7 && model.cfg[102] == 7 &&
+	    !device.active && !outside_cci && !ife_model.streaming && !ctab, "side effect of read-only ID");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "long_frame_asked", long_frame_asked }, { "smmu_found_not_taken", smmu_found_not_taken },
 		{ "two_switched_supplies", two_switched_supplies }, { "no_tables_no_frames", no_tables_no_frames },
-		{ "second_bus", second_bus },
+		{ "second_bus", second_bus }, { "alioth_imx582", alioth_imx582 },
 	};
 
 	if (argc < 2) {

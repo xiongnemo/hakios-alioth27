@@ -24,6 +24,7 @@ static struct {
 	uint8_t address_b, reg_b[256];  /* a second device on the same lines, if the test gives it an address */
 	uint8_t *bank;                  /* the registers of the device that was addressed */
 	bool wide;                      /* registers of two bytes, the most significant first: register r is bytes 2r and 2r + 1 */
+	bool register16, expect_high;  /* optional 16-bit register address, only page zero is backed */
 	bool active, reading, first, expect_register, pending_read, master_acked;
 	unsigned bit;                   /* clock pulses seen of the nine a byte takes */
 	uint8_t shift, out;
@@ -114,8 +115,13 @@ changed(void)
 					    (device.address_b != 0 && (device.shift >> 1) == device.address_b));
 					device.bank = (device.shift >> 1) == I2C_DEVICE_ADDRESS ? device.reg : device.reg_b;
 					device.pending_read = device.shift & 1;
+					device.expect_high = device.register16 && !device.pending_read;
 					device.expect_register = !device.pending_read;
 					device.first = false;
+				} else if (device.expect_high) {
+					ours = device.shift == 0;
+					device.expect_high = false;
+					device.bytes_in++;
 				} else if (device.expect_register) {
 					device.at = device.wide ? (uint8_t)(device.shift * 2) : device.shift;
 					device.expect_register = false;

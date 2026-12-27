@@ -104,3 +104,40 @@ is unconfirmed. Even success establishes neither a powered camera
 domain nor a sensor identity. The host scenario
 `camera_wiring_test alioth_bus` exercises the driver with simulated
 gate ownership, dropped writes and a clock that never starts.
+
+## Primary ID model on the host
+
+Run `camera_driver_test alioth_imx582` under the workbench. This scenario
+uses synthetic power observations and an in-memory module prefix. There
+is no kernel entry point for the model. No sensor tables, camera modules
+or phone are needed.
+
+The checks follow the K40 16.5 driver's `sensors[]`, `power_step`,
+`healthy` and `read_chip_id`. Cell 0 needs the following sequence.
+
+1. Hold the sole camera lease and verify the idle pins. The PM8008
+   control bus uses the south tile, its reset and CCI0.0 use north.
+   Require an enabled PM8008, then hold the sensor in reset for 1 ms.
+2. Enable PM8008 L7 at 2900 mV, L6 at 1800 mV and L2 at 1100 mV,
+   followed by PM8150A L5 at 1800 mV. Wait 1 ms. L2 here belongs
+   to PM8008, never the display's supply. The shared L5 vote needs
+   its own owner and acknowledgement.
+3. With both GCC clocks verified, power the Titan top domain, start
+   MCLK0 at 19.2 MHz and wait 1 ms. Release reset, wait 2 ms and
+   check the three PM8008 outputs for ready and no overcurrent.
+4. On the model only, the existing driver sends the two address bytes
+   00 16 to slave 0x10 and reads 05 82 after a repeated start. An
+   unanswered address gets at most 20 attempts, 2 ms apart. A different
+   answer fails immediately. The model catches any payload write and
+   checks restoration of both pins.
+5. The power-down block must specify reset low for 2 ms, MCLK off and
+   then the four supplies in reverse order. Release only acquired
+   votes, preserve prior owners, and verify restoration even on error.
+
+A successful run validates the prefix, guards and simulated transfer
+only. Live use still needs exclusive ownership of both buses, a TLMM
+reset implementation for PM8008, verified voltage and clock handling,
+and rollback including partially acknowledged requests. The generic
+I2C helper overwrites high TLMM bits. This model refuses those and pins
+already configured as outputs. It does not model brownouts, actuator
+power, mode register tables or streaming.
