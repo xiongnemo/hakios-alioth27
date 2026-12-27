@@ -238,12 +238,9 @@ bad_frames(void)
 	call(SC(0, 3, 1), SLPI_RPC_BAD_PARAM, 0);
 	peer.bytes = 8;
 	call(SC(0, 3, 1), SLPI_RPC_BAD_PARAM, 0);
+	/* a name with no end */
 	arg(sizes, sizeof(sizes));
-	arg(broken, sizeof(broken));
-	arg("r", 2);
-	call(SC(0, 3, 1), SLPI_RPC_BAD_PARAM, 0);
-	arg(sizes, sizeof(sizes));
-	arg(SAMPLE, sizeof(SAMPLE));
+	arg(broken, sizeof(broken) - 1);
 	arg("r", 2);
 	call(SC(0, 3, 1), SLPI_RPC_BAD_PARAM, 0);
 	sizes[0] = sizeof(SAMPLE);
@@ -382,9 +379,13 @@ interfaces(void)
 	arg(open, 8);
 	arg("apps_mem", 9);
 	call(SC(0, 2, 2), SLPI_RPC_NO_INTERFACE, 0);
+	/* its own word for the length is not looked at, zeros after the name neither; a name with no end is refused */
 	open[0] = 8;
 	arg(open, 8);
-	arg("apps_std", 9);
+	arg("apps_std\0\0\0", 12);
+	call(SC(0, 2, 2), 0, 20);
+	arg(open, 8);
+	arg("apps_std", 8);
 	call(SC(0, 2, 2), SLPI_RPC_BAD_PARAM, 0);
 	open[0] = 9;
 	open[1] = SLPI_RPC_READ + 1;

@@ -440,7 +440,8 @@ rpc_listener(__unused void *parameter, __unused wait_result_t wait)
 		if (s->unserved != unserved) {
 			unserved = s->unserved;
 			if (unserved <= 16) {
-				printf("slpi: rpc: call %u, our handle %u, scalars %#x: answered with error %d\n", s->calls, s->handle, s->scalars,
+				printf("slpi: rpc: call %u, our handle %u, scalars %#x, %u bytes with inputs of %d, %d and %d: answered with "
+				    "error %d\n", s->calls, s->handle, s->scalars, s->bytes, (int)s->sizes[0], (int)s->sizes[1], (int)s->sizes[2],
 				    (int)s->previous[1]);
 			}
 		}
