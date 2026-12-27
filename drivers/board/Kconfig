@@ -294,6 +294,14 @@ config NFC_SN100
 	  The chip asked who it is, and the reader for programs, /dev/hakios-nfc: poll mode only (board/nfc.c, the board's
 	  "nfc-sn100", nfc=).
 
+config IR_GENI_SPI
+	bool "An infrared LED on a serial engine's SPI data line"
+	default y
+	select QCOM_TLMM
+	help
+	  An LED for remote controls as Xiaomi wires it: /dev/hakios-ir sends a program's frames (board/ir.c, the board's
+	  "ir-geni-spi", ir=).
+
 config IMU_LSM6DSO
 	bool "An LSM6DSO or BMI160 accelerometer on I2C: the phone's orientation"
 	default y

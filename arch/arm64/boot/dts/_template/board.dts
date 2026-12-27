@@ -28,7 +28,7 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) or an A650 behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, speaker-cs35l41, haptic-aw86927, haptic-aw8697, nfc-sn100, imu-lsm6dso, imu-bmi160,
+	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, speaker-cs35l41, haptic-aw86927, haptic-aw8697, nfc-sn100, ir-geni-spi, imu-lsm6dso, imu-bmi160,
 	// torch-pm8350c, camera-sm7325, wifi-wcn6750, wifi-qca6390, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
@@ -231,6 +231,20 @@
 		// interrupt = <111>;           // qcom,nq-irq
 		// clock-request = <7>;         // qcom,nq-clkreq
 		// address = <0x28>;            // the node's reg
+	// };
+
+	// An infrared LED for remote controls, for the feature "ir-geni-spi": on the data-out line of a serial engine's SPI bus that has
+	// nothing else on it (Xiaomi's ir-spi).
+	// ir {
+		// serial-engine = <0x00988000>;        // the spi@ node the ir-spi is a child of
+		// wrapper = <0x009c0000>;              // its QUP wrapper (qcom,qupv3_0_geni_se)
+		// vote-register = <0x52008>;           // the clock controller's vote register ...
+		// clocks = <0x17004 0x17008 0x23000 0x23008 0x1726c>;  // ... the branches: m_ahb, s_ahb, core, core_2x, the engine's
+		// clock-source = <0x17270>;            // the engine's rate generator
+		// votes = <6 7 8 9 12>;                // the vote register's bits for those five
+		// pins = <115 116 117 118>;            // data in, data out (the LED), clock, chip select
+		// function = <1>;                      // which function of those pins is the engine's
+		// stream = <0x5a3>;                    // the wrapper's iommus
 	// };
 
 	// The vibration motor's chip, for the feature "haptic-aw86927" or "haptic-aw8697": an Awinic AW86927 or AW8697 on two of the SoC's

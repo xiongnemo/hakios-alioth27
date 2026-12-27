@@ -33,6 +33,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Wi-Fi (QCA6390) | `wifi-qca6390` / `wifi_step=N`, `wifi=1` | Step 1, which only reads, passes on the phone (2026-12-27); the rest is written and not yet run there: the 16.5 port's way to this radio (its PCIe port, MHI, the firmware started again after its calibration) under this tree's ath11k. Off unless asked for. Needs the phone's own files in the small image's `fw/qca6390/` (below) |
 | Bluetooth (QCA6390) | `bluetooth-qca6390` / `bt_step=1` | Step 5 loads the private firmware in RAM and powers down. H4BC handoff is experimental and off by default. See [Bluetooth](../../../../../Documentation/bluetooth.md). |
 | NFC (SN100U) | `nfc-sn100` / `nfc=1`, `nfc=2` | Written 2026-12-28, not yet run on the phone with this kernel: the 16.5 port's driver, which reads cards there. `nfc=1` asks the chip who it is; `nfc=2` is a reader for programs, not Apple's Core NFC. Off unless asked for |
+| Infrared LED | `ir-geni-spi` / `ir=1`, `ir=2` | Written 2026-12-28, not yet run on the phone with this kernel: the 16.5 port's driver, whose frames go out there. `ir=1` looks at the engine once; `ir=2` sends the frames programs give it (`/dev/hakios-ir`). Off unless asked for |
 | Modem (SDX55), camera | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.

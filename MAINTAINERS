@@ -305,6 +305,12 @@ T:	workbench/loc_xtra_test.c
 T:	workbench/qmi/run.sh
 K:	mpss=; modem=; gnss
 
+INFRARED LED
+F:	drivers/board/ir.c
+F:	include/board/ir.h
+T:	workbench/ir_driver_test.c
+K:	ir-geni-spi; ir=
+
 NFC
 F:	drivers/board/nfc.c
 F:	include/board/nfc.h

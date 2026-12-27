@@ -22,7 +22,7 @@
 	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh", "mic-wcd938x",
 	           "battery-fg-gen4", "slpi", "haptic-aw8697",
-	           "adsp", "speaker-cs35l41", "wifi-qca6390", "bluetooth-qca6390", "nfc-sn100";
+	           "adsp", "speaker-cs35l41", "wifi-qca6390", "bluetooth-qca6390", "nfc-sn100", "ir-geni-spi";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -94,6 +94,20 @@
 		interrupt = <111>;
 		clock-request = <7>;
 		address = <0x28>;
+	};
+
+	// The infrared LED for remote controls: on the data-out line of serial engine 2 of QUP wrapper 0 (Android's spi@988000 with
+	// its child ir-spi@0), GPIO115 to 118, nothing else on that bus. As the 16.5 port drives it on this phone.
+	ir {
+		serial-engine = <0x00988000>;
+		wrapper = <0x009c0000>;
+		vote-register = <0x52008>;
+		clocks = <0x17004 0x17008 0x23000 0x23008 0x1726c>;     // wrapper 0's m_ahb, s_ahb, core, core_2x, engine 2's
+		clock-source = <0x17270>;
+		votes = <6 7 8 9 12>;
+		pins = <115 116 117 118>;
+		function = <1>;                 // qup2
+		stream = <0x5a3>;               // the wrapper's iommus
 	};
 
 	// The speakers' two CS35L41 (cirrus,cs35l41@40 "RCV" at the top, @41 at the bottom) on the pins of serial engine 3, and the

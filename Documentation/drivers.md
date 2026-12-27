@@ -123,6 +123,7 @@ side to see it by.
 | `bsd/dev/board/speaker.c` | Two Awinic AW88261 amplifiers on I2C, or two Cirrus CS35L41 with the protection their own DSPs run (`board/speaker_cs35l41.h`). | `speaker-aw88261` or `speaker-cs35l41` / `speaker_probe=` | part; the bus's pins, each amplifier's address and interrupt, the CS35L41's reset and the sound's pins are data (`speaker { }`) |
 | `bsd/dev/board/haptic.c` | An Awinic AW86927 or AW8697 vibration motor driver. | `haptic-aw86927` or `haptic-aw8697` / `haptic=` | part; which pins it is on and the motor's calibration are data (`haptic { }`) |
 | `bsd/dev/board/nfc.c` | An NXP SN100 NFC chip: who it is, and a reader for programs (`/dev/hakios-nfc`), poll mode only. | `nfc-sn100` / `nfc=` | part; which pins it is on is data (`nfc { }`) |
+| `bsd/dev/board/ir.c` | An infrared LED on the data line of a serial engine's SPI bus, for remote controls (`/dev/hakios-ir`). | `ir-geni-spi` / `ir=` | part; the engine, its clocks, its pins and its stream at the SMMU are data (`ir { }`) |
 | `bsd/dev/board/torch.c` | The flash LED module of a PM8350C. | `torch-pm8350c` / `torch=` | part; the arbiter and where the module is on the PMICs' bus are data (`spmi { }`, `torch { }`) |
 | `bsd/dev/board/camera.c` | cameras on an SM7325 as the board's `camera { }` wires them: sensors (four chips known), CSI, ISP. | `camera-sm7325` / `cam=` | part; each sensor's wiring and supplies, and which is Darwin's back and front camera, are data (`camera { }`), as are where the camera's clocks are in its clock controller and how its PLLs are configured (the SoC file's `camera { }`) |
 | `bsd/dev/board/virtio_sound.c` | QEMU's sound device as the sink. | QEMU only | any (QEMU) |
@@ -241,6 +242,7 @@ says what each test covers and what it leaves out.
 | `board/fuel_gauge.c` | `fuel_gauge_driver_test.c` | the PMIC arbiter with the gauge's and the charger's blocks behind it |
 | `board/haptic.c` | `haptic_driver_test.c` | the SoC's pins with an I2C chip on them |
 | `board/nfc.c` | `nfc_driver_test.c` | the SoC's pins with a chip that speaks NCI over I2C on them |
+| `board/ir.c` | `ir_driver_test.c` | the clock controller, the pins, a serial engine with its DMA and the SMMU it reads through |
 | `board/imu.c` | `imu_driver_test.c` | the SoC's pins with an LSM6DSO on them, or a BMI160 |
 | `board/speaker.c` | `speaker_driver_test.c`, `speaker_cs35l41_test.c` | the pins with two amplifiers of either kind, their files made up |
 | `board/guard.c` | `guard_test.c` | (none: tones in, samples out) |

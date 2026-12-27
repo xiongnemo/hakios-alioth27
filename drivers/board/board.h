@@ -76,6 +76,8 @@ enum {
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_NFC_SN100       = 1u << 29,  /* an NXP SN100 NFC chip on I2C, wired as the board's nfc { } says (board/nfc.c) */
+	HAKIOS_HAS_IR_GENI_SPI     = 1u << 30,  /* an infrared LED on a SPI engine's data line, wired as the board's ir { } says
+	                                         * (board/ir.c) */
 	HAKIOS_HAS_SLPI         = 1u << 24,     /* the separate sensor DSP on SM8250 (board/slpi.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_BATTERY_FG_GEN4 = 1u << 23,  /* the battery through the fuel gauge of a PM8150B, over SPMI (board/fuel_gauge.c) */
@@ -301,6 +303,18 @@ struct hakios_board {
 		uint8_t clock_request;          /* the chip asking for a clock (only looked at) */
 		uint8_t address;                /* seven bits */
 	} nfc;
+
+	/* the infrared LED (board: ir { }): the SPI engine whose data line it hangs on, with nothing else on that bus */
+	struct {
+		uint32_t serial_engine, wrapper;        /* its registers, and those of the QUP wrapper it is in */
+		uint32_t vote_register;         /* the clock controller's register the application processor votes in, as an offset */
+		uint32_t clocks[5];             /* offsets there: the wrapper's m_ahb, s_ahb, core and core 2x, the engine's own */
+		uint32_t clock_source;          /* ... and the engine's rate generator */
+		uint8_t votes[5];               /* the vote register's bits for those five */
+		uint8_t pins[4];                /* data in, data out (the LED), clock, chip select */
+		uint8_t function;               /* which of those pins' functions is the engine's */
+		uint16_t stream;                /* the wrapper's stream at the SMMU */
+	} ir;
 
 	/*
 	 * The motion sensor (board: imu { }): an ST LSM6DSO or a Bosch BMI160 (the board's feature says which) on two
