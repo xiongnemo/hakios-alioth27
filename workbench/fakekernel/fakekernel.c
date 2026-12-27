@@ -1049,3 +1049,8 @@ set_as_root(const char *name, int32_t value)
 		*(volatile int32_t *)oid->arg1 = value;
 	}
 }
+
+/* the clock controller's vote register, one for every driver (drivers/board/gcc_votes.h): board/soc.c's, for the tests without it */
+__attribute__((weak)) lck_spin_t hakios_gcc_vote_lock = { PTHREAD_MUTEX_INITIALIZER };
+__attribute__((weak)) uint32_t hakios_gcc_vote_ours;
+__attribute__((weak)) uint8_t hakios_gcc_vote_users[32];

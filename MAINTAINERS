@@ -403,6 +403,7 @@ T:	workbench/qrtr_frame_test.c
 T:	workbench/qmi/run.sh
 
 QUALCOMM'S CLOCKS AND POWER DOMAINS
+F:	drivers/board/gcc_votes.h
 F:	drivers/board/qcom_cc.h
 F:	drivers/board/qcom_pll.h
 T:	workbench/qcom_cc_test.c

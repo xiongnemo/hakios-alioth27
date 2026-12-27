@@ -1109,12 +1109,23 @@ k40_handoff(unsigned original)
 			CHECK(!handed->receive(got, sizeof(got), 1), "part of an event withheld");
 			link6390.frame_until = 0;
 			CHECK(handed->receive(got, sizeof(got), 0) < 0, "truncated packet deadline");
-		} else {
+		} else if (!trial_is("k_host_shared")) {
 			if (trial_is("k_host_error")) rx_error = true;
 			else controller_says((const uint8_t[]){ 1, 1, 2, 0 }, 4);
 			CHECK(handed->receive(got, sizeof(got), 0) < 0, "RX error or bad frame");
 		}
-		if (trial_is("k_host")) {
+		if (trial_is("k_host_shared")) {
+			/* the touch screen comes to need the wrapper's bus clocks, and Bluetooth stops: they stay on for it */
+			struct hakios_cc_journal touch_votes = { 0 };
+			uint32_t word = b->bluetooth.vote_register / 4, wrapper = 1u << W->votes[0] | 1u << W->votes[1], mine = 1u << W->votes[2];
+
+			CHECK(hakios_cc_votes_on(&touch_votes, &gcc_cc, W->vote_register, wrapper, "touch"), "the touch screen's votes");
+			hakios_bt_uart_quiesce();
+			CHECK((clocks[word] & (wrapper | mine)) == wrapper && !logged("restore failed"), "Bluetooth's alone is taken back: %#x", clocks[word]);
+			(void)hakios_cc_undo(&touch_votes);
+			CHECK(clocks[word] == original, "and the wrapper's with the last of them: %#x", clocks[word]);
+			board_bt_state = 0;
+		} else if (trial_is("k_host")) {
 			in_return = true;
 			hakios_bt_uart_quiesce();
 			in_return = false;
@@ -1200,7 +1211,8 @@ k40_probe(const char *scenario)
 		boot_args = options;
 	}
 	if (k_host) {
-		boot_args = trial_is("k_host_touch") ? "bt=2 bt_handoff=1 touchscreen=1 wifi=0 bt_rx_byte=1" :
+		boot_args = trial_is("k_host_shared") ? "bt=2 bt_handoff=1 bt_shared=1 touchscreen=1 wifi=1 bt_rx_byte=1" :
+		    trial_is("k_host_touch") ? "bt=2 bt_handoff=1 touchscreen=1 wifi=0 bt_rx_byte=1" :
 		    trial_is("k_host_wifi") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=1 bt_rx_byte=1" :
 		    trial_is("k_host_probe") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=0 bt_rx_byte=1 wifi_step=1" :
 		    trial_is("k_host_packed") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=0" :
@@ -1310,7 +1322,7 @@ main(int argc, char **argv)
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
 	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice", "k_off", "k_halted", "k_idle", "k_missing",
 	    "k_vote", "k_held", "k_busy", "k_stuck", "k_loop", "k_bad_loop", "k_dropped", "k_sticky", "k_touch", "k_wifi", "k_pci", "k_implicit", "k_invalid",
-	    "k_host", "k_host_touch", "k_host_wifi", "k_host_packed", "k_host_nofw", "k_host_badbaud", "k_host_probe",
+	    "k_host", "k_host_shared", "k_host_touch", "k_host_wifi", "k_host_packed", "k_host_nofw", "k_host_badbaud", "k_host_probe",
 	    "k_host_identity", "k_host_missing", "k_host_notag", "k_host_duptag", "k_host_shorttag", "k_host_addr",
 	    "k_host_tail", "k_host_tail_wake", "k_host_tail_data", "k_host_stale", "k_host_rfr",
 	    "k_host_wakes", "k_host_many", "k_host_cancel_busy", "k_host_abort_busy", "k_host_abort_error", "k_host_cancel_data", "k_host_cancel_sleep", "k_host_cancel_error",

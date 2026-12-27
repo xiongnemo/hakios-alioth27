@@ -38,6 +38,7 @@
 #include "log.h"
 #include "pcie_phy_sm8250.h"
 #include "time.h"
+#include "gcc_votes.h"
 #include "tlmm.h"
 
 #define PCIE_BIT(n)             (1u << (n))
@@ -194,6 +195,19 @@ pcie_change(struct pcie_port *p, vm_offset_t at, uint32_t clear, uint32_t set)
 	return true;
 }
 
+/* the port's votes, in the word all our drivers vote in (board/gcc_votes.h) */
+static bool
+pcie_vote(struct pcie_port *p, vm_offset_t at, uint32_t set)
+{
+	if (rd(at) == PCIE_NOBODY) {
+		p->at = (uint32_t)at;
+		p->read = PCIE_NOBODY;
+		return false;
+	}
+	hakios_gcc_votes_change(at, set, 0);
+	return true;
+}
+
 static bool
 pcie_wait(struct pcie_port *p, vm_offset_t at, uint32_t mask, uint32_t want, uint32_t us)
 {
@@ -275,7 +289,7 @@ pcie_clocks(struct pcie_port *p)
 	for (unsigned i = 0; i < 5; i++) {
 		votes |= PCIE_BIT(b->pcie.vote[i]);
 	}
-	if (!pcie_change(p, p->gcc + b->pcie.vote_register, 0, votes)) {
+	if (!pcie_vote(p, p->gcc + b->pcie.vote_register, votes)) {
 		return "the clock controller does not answer";
 	}
 	for (unsigned i = 0; i < 5; i++) {
@@ -379,7 +393,7 @@ pcie_train(struct pcie_port *p)
 	}
 	pcie_pause(p, 1000);
 	/* the PIPE clock is the PHY's: it runs once the PHY is ready, so its own word is not waited for */
-	if (!pcie_change(p, p->gcc + b->pcie.vote_register, 0, PCIE_BIT(b->pcie.vote[5]))) {
+	if (!pcie_vote(p, p->gcc + b->pcie.vote_register, PCIE_BIT(b->pcie.vote[5]))) {
 		return "the clock controller does not answer";
 	}
 	if (!pcie_wait(p, p->phy + PHY_STATUS, PCIE_BIT(6), 0, 100000)) {

@@ -54,10 +54,12 @@ void clock_get_calendar_microtime(clock_sec_t *seconds, clock_usec_t *micro);
 /* locks (kern/locks.h): one a declaration, a mutex of the host's behind each */
 struct fake_lock { pthread_mutex_t mutex; };
 typedef struct fake_lock lck_mtx_t;
+typedef struct fake_lock lck_spin_t;
 #define LCK_GRP_DECLARE(group, name)    int group __attribute__((unused))
 #define LCK_SPIN_DECLARE(lock, group)   struct fake_lock lock = { PTHREAD_MUTEX_INITIALIZER }
 #define lck_spin_lock(lock)             pthread_mutex_lock(&(lock)->mutex)
 #define lck_spin_unlock(lock)           pthread_mutex_unlock(&(lock)->mutex)
+#define lck_spin_try_lock(lock)         (pthread_mutex_trylock(&(lock)->mutex) == 0)
 #define LCK_MTX_DECLARE(lock, group)    struct fake_lock lock = { PTHREAD_MUTEX_INITIALIZER }
 #define lck_mtx_lock(lock)              pthread_mutex_lock(&(lock)->mutex)
 #define lck_mtx_unlock(lock)            pthread_mutex_unlock(&(lock)->mutex)

@@ -37,8 +37,11 @@ bt6390_survey(void)
 	return found == W->supply_count;
 }
 
-/* QUP0 (touch) and PCIe0 (WLAN) also update this GCC word by read/modify/write.
- * Only run a writing probe with both drivers disabled. Journal the new votes. */
+/* QUP0 (touch) and PCIe0 (WLAN) also update this GCC word. All of them do it
+ * under its lock now, and the wrapper's two bus votes are counted
+ * (gcc_votes.h). A probe still wants both drivers disabled. The hand-over
+ * may run beside them with bt_shared=1. */
+static bool bt6390_shared;
 static uint32_t bt6390_initial;
 static uint32_t bt6390_mask(void)
 {
@@ -81,7 +84,7 @@ bt6390_clock(void)
 	}
 	gcc_cc.base = gcc;
 	if (!hakios_cc_votes_on(&gcc_votes, &gcc_cc, W->vote_register, bt6390_mask(), "QUP6") ||
-	    rd(VOTE) != (bt6390_initial | bt6390_mask())) {
+	    (rd(VOTE) & bt6390_mask()) != bt6390_mask()) {
 		return false;
 	}
 	for (unsigned i = 0; i < 1000 && !bt6390_live(); i++) {
@@ -404,7 +407,9 @@ bt6390_cleanup(void)
 		ok &= !!(rd(slave) & 2);
 		bt6390_hwcg = false;
 	}
-	ok &= (rd(VOTE) & bt6390_mask()) == (bt6390_initial & bt6390_mask());
+	/* The wrapper's two may have another holder by now. The UART's own has none. */
+	const uint32_t mine = bt6390_shared ? 1u << W->votes[2] : bt6390_mask();
+	ok &= (rd(VOTE) & mine) == (bt6390_initial & mine);
 	bt6390_active = false;
 	return ok;
 }
@@ -462,7 +467,11 @@ bt6390_start(unsigned step, bool handoff)
 		hakios_say("bt6390: unexpected wiring\n");
 		return false;
 	}
-	if (step >= 2) {
+	/* Boot-arg bt_shared=1 with bt=2 bt_handoff=1 lets the hand-over run beside the touch screen and Wi-Fi (off by default). */
+	int32_t shared = 0;
+	PE_parse_boot_argn("bt_shared", &shared, sizeof(shared));
+	bt6390_shared = handoff && shared == 1;
+	if (step >= 2 && !bt6390_shared) {
 		int32_t touch = -1, wlan = -1, probe = 0;
 		PE_parse_boot_argn("touchscreen", &touch, sizeof(touch));
 		PE_parse_boot_argn("wifi", &wlan, sizeof(wlan));

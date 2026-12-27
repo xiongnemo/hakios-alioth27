@@ -40,6 +40,7 @@
 
 #include "log.h"
 #include "time.h"
+#include "gcc_votes.h"
 
 /* a branch's control register */
 #define CC_CBCR_ENABLE          (1u << 0)
@@ -102,7 +103,7 @@ struct hakios_cc {
 
 enum hakios_cc_kind {
 	CC_KIND_BRANCH = 1,     /* written: the CBCR as it was; undone: its enable cleared again, no wait */
-	CC_KIND_VOTE,           /* written: the vote register's bit; undone: cleared */
+	CC_KIND_VOTE,           /* written: the vote register's bits; undone: cleared once nobody of ours holds them (gcc_votes.h) */
 	CC_KIND_RCG,            /* written: CFG_RCGR and M/N/D as they were; undone: put back (M/N/D if set) and updated */
 	CC_KIND_GDSC,           /* written: the GDSCR as it was; undone: collapsed again, and waited for */
 	CC_KIND_REG,            /* a register of the controller's otherwise: put back */
@@ -256,6 +257,44 @@ hakios_cc_cbcr_ready(uint32_t cbcr)
 }
 
 /*
+ * Votes cast under the register's lock (board/gcc_votes.h). What this journal is to let go again -- the bits one of our
+ * drivers set, this one or another, that it had not asked for before -- is one entry, or one with the entry before it when that
+ * is a vote in the same register. `always': the register written also when all are cast already. (A driver with a write of its
+ * own does without the lock, as before there was one: that write may say something, which a spin lock's holder may not.)
+ */
+static inline bool __attribute__((unused))
+hakios_cc_cast(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint32_t vote, uint32_t mask, const char *name, bool always)
+{
+	bool taken = cc->put == NULL && hakios_gcc_votes_take(), kept = true;
+	uint32_t was = rd(cc->base + vote), asked = 0, held;
+
+	for (unsigned i = 0; j != NULL && i < j->count; i++) {
+		if (j->entry[i].kind == CC_KIND_VOTE && j->entry[i].offset == vote) {
+			asked |= j->entry[i].bit;
+		}
+	}
+	held = hakios_gcc_votes_held(was, mask & ~asked);
+	if (always || (mask & ~was)) {
+		kept = hakios_cc_write(cc, vote, was | mask, mask, name);
+	}
+	hakios_gcc_votes_give(taken);
+	if (held != 0) {
+		struct hakios_cc_entry *last = j != NULL && j->count > 0 ? &j->entry[j->count - 1] : NULL;
+
+		if (last != NULL && last->kind == CC_KIND_VOTE && last->cc == cc && last->offset == vote) {
+			last->bit |= held;
+		} else {
+			struct hakios_cc_entry *e = hakios_cc_note(j, cc, name, CC_KIND_VOTE, vote, was);
+
+			if (e != NULL) {
+				e->bit = held;
+			}
+		}
+	}
+	return kept;
+}
+
+/*
  * A shared branch: this processor's vote (bit `bit` of the register at `vote`), then the wait for the
  * branch itself (its CBCR at `cbcr`; 0: none to wait on). A vote already cast is left alone.
  */
@@ -263,8 +302,6 @@ static inline bool __attribute__((unused))
 hakios_cc_vote_on(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint32_t vote, unsigned bit, uint32_t cbcr,
     const char *name)
 {
-	uint32_t was;
-
 	if (!hakios_cc_mapped(cc, name)) {
 		return false;
 	}
@@ -272,16 +309,8 @@ hakios_cc_vote_on(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint3
 		hakios_say("cc: %s %s: no bit %u in a vote register\n", cc->name, name, bit);
 		return false;
 	}
-	was = rd(cc->base + vote);
-	if (!(was & 1u << bit)) {
-		struct hakios_cc_entry *e = hakios_cc_note(j, cc, name, CC_KIND_VOTE, vote, was);
-
-		if (e != NULL) {
-			e->bit = 1u << bit;
-		}
-		if (!hakios_cc_write(cc, vote, was | 1u << bit, 1u << bit, name)) {
-			return false;
-		}
+	if (!hakios_cc_cast(j, cc, vote, 1u << bit, name, false)) {
+		return false;
 	}
 	if (cbcr != 0 && !hakios_cc_wait(cc, cbcr, CC_CBCR_OFF, 0, CC_BRANCH_US)) {
 		hakios_say("cc: %s %s (vote %#x bit %u) does not come on: %#x\n", cc->name, name, vote, bit, rd(cc->base + cbcr));
@@ -293,32 +322,15 @@ hakios_cc_vote_on(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint3
 /*
  * Several votes in one register cast in one write, as the drivers of the serial engines cast them (the register
  * written with them added even when all are cast already), and not waited for: the driver waits for the branches
- * it needs. The bits that were not cast are journaled as one entry -- one with the entry before it, when that is
- * a vote in the same register: votes cast in steps go back in one write.
+ * it needs. Votes cast in steps go back in one write.
  */
 static inline bool __attribute__((unused))
 hakios_cc_votes_on(struct hakios_cc_journal *j, const struct hakios_cc *cc, uint32_t vote, uint32_t mask, const char *name)
 {
-	uint32_t was;
-
 	if (!hakios_cc_mapped(cc, name)) {
 		return false;
 	}
-	was = rd(cc->base + vote);
-	if (mask & ~was) {
-		struct hakios_cc_entry *last = j != NULL && j->count > 0 ? &j->entry[j->count - 1] : NULL;
-
-		if (last != NULL && last->kind == CC_KIND_VOTE && last->cc == cc && last->offset == vote) {
-			last->bit |= mask & ~was;
-		} else {
-			struct hakios_cc_entry *e = hakios_cc_note(j, cc, name, CC_KIND_VOTE, vote, was);
-
-			if (e != NULL) {
-				e->bit = mask & ~was;
-			}
-		}
-	}
-	return hakios_cc_write(cc, vote, was | mask, mask, name);
+	return hakios_cc_cast(j, cc, vote, mask, name, true);
 }
 
 /* An RCG's configuration: which of its parents, the divider in halves (2: divide by 1; 0: bypass), and
@@ -548,7 +560,16 @@ hakios_cc_undo(struct hakios_cc_journal *j)
 			wr(cc->base + e->offset, rd(cc->base + e->offset) & ~CC_CBCR_ENABLE);
 			break;
 		case CC_KIND_VOTE:
-			wr(cc->base + e->offset, rd(cc->base + e->offset) & ~e->bit);
+			{
+				/* (another driver of ours may have come to need them since) */
+				bool taken = hakios_gcc_votes_take();
+				uint32_t free = hakios_gcc_votes_let_go(e->bit);
+
+				if (free != 0) {
+					wr(cc->base + e->offset, rd(cc->base + e->offset) & ~free);
+				}
+				hakios_gcc_votes_give(taken);
+			}
 			break;
 		case CC_KIND_RCG:
 			if (e->bit != 0) {

@@ -68,6 +68,7 @@ HAKIOS_DEFINE_SAY(!leaving && ml_get_interrupts_enabled())
 #include "mmio.h"
 #include "time.h"
 #include "smmu.h"
+#include "gcc_votes.h"
 
 static vm_offset_t tlmm;
 #define HAKIOS_TLMM             tlmm
@@ -392,7 +393,7 @@ clocks_on(void)
 	bool gated = (rd(gcc + WIRES.clocks[CBCR_S_AHB]) & CBCR_HW_GATING) != 0;
 
 	if (add != 0) {
-		wr(gcc + GCC_VOTE, vote | add);
+		hakios_gcc_votes_change(gcc + GCC_VOTE, add, 0);
 	}
 	voted = true;
 	votes_added |= add & VOTE_WRAPPER;
@@ -434,7 +435,7 @@ clocks_off(void)
 		uint32_t vote = rd(gcc + GCC_VOTE);
 
 		if (vote & VOTE_ENGINE) {
-			wr(gcc + GCC_VOTE, vote & ~VOTE_ENGINE);
+			hakios_gcc_votes_change(gcc + GCC_VOTE, 0, VOTE_ENGINE);
 		}
 	}
 	voted = false;
@@ -1078,7 +1079,7 @@ quiesce_hardware(void)
 	smmu_put_back();
 	smmu_unlock();
 	if (gcc != 0 && found_taken && !(st.clock_vote & VOTE_ENGINE) && (rd(gcc + GCC_VOTE) & VOTE_ENGINE)) {
-		wr(gcc + GCC_VOTE, rd(gcc + GCC_VOTE) & ~VOTE_ENGINE);
+		hakios_gcc_votes_change(gcc + GCC_VOTE, 0, VOTE_ENGINE);
 		vote = true;
 	}
 	if (pins || engine || vote || smmu_back) {

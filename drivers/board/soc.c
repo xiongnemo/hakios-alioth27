@@ -18,4 +18,9 @@ LCK_MTX_DECLARE(hakios_rsc_lock, &hakios_soc_lock_group);
 LCK_MTX_DECLARE(hakios_smmu_lock, &hakios_soc_lock_group);
 LCK_MTX_DECLARE(hakios_scm_lock, &hakios_soc_lock_group);
 
+/* the clock controller's vote register, one word for every driver (board/gcc_votes.h) */
+LCK_SPIN_DECLARE(hakios_gcc_vote_lock, &hakios_soc_lock_group);
+uint32_t hakios_gcc_vote_ours;
+uint8_t hakios_gcc_vote_users[32];
+
 uint32_t hakios_dsp_rails_asked[DSP_RAILS_USERS];

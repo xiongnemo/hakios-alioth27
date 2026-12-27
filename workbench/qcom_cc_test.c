@@ -6,6 +6,7 @@
  *
  *   qcom_cc_test SCENARIO
  */
+#include <pthread.h>
 #include "fakekernel.h"
 
 #include "cc_model.h"
@@ -337,12 +338,83 @@ unmapped_and_reset(void)
 	CHECK(cc_model.reg[0].writes == 2 && cc_model_value(0x71000) == 0x10, "held and let go: %#x", cc_model_value(0x71000));
 }
 
+/* two drivers with bits in common: whoever stops first leaves what the other still needs, and the firmware's bit is nobody's */
+static void
+votes_shared(void)
+{
+	struct hakios_cc_journal touch = { 0 }, bluetooth = { 0 };
+	struct hakios_cc other = { .name = "gcc", .base = CC_MODEL_BASE };      /* (another mapping of the same controller) */
+
+	for (unsigned first = 0; first < 2; first++) {
+		fresh();
+		cc_model_add(0x52000, CCM_PLAIN, 1u << 6);
+		CHECK(hakios_cc_votes_on(&touch, &gcc, 0x52000, 7u << 6, "touch"), "the touch screen's");
+		CHECK(hakios_cc_votes_on(&bluetooth, &other, 0x52000, 3u << 6 | 1u << 16, "bluetooth"), "Bluetooth's");
+		CHECK(hakios_cc_votes_on(&bluetooth, &other, 0x52000, 3u << 6, "again"), "asked for twice by one, held once");
+		CHECK(cc_model_value(0x52000) == (7u << 6 | 1u << 16), "all on: %#x", cc_model_value(0x52000));
+		(void)hakios_cc_undo(first ? &touch : &bluetooth);
+		CHECK(cc_model_value(0x52000) == (first ? 3u << 6 | 1u << 16 : 7u << 6), "the other's stay: %#x", cc_model_value(0x52000));
+		(void)hakios_cc_undo(first ? &bluetooth : &touch);
+		CHECK(cc_model_value(0x52000) == 1u << 6 && hakios_gcc_vote_ours == 0, "and then as found: %#x", cc_model_value(0x52000));
+	}
+}
+
+/* two threads at the one word, each with a bit of its own: neither ever finds its bit changed by the other */
+static unsigned lost;
+static void *
+changes_its_bit(void *argument)
+{
+	uint32_t bit = (uint32_t)(uintptr_t)argument;
+
+	for (unsigned i = 0; i < 20000; i++) {
+		hakios_gcc_votes_change(CC_MODEL_BASE + 0x52000, bit, 0);
+		if (!(cc_model_value(0x52000) & bit)) {
+			__atomic_fetch_add(&lost, 1, __ATOMIC_RELAXED);
+		}
+		hakios_gcc_votes_change(CC_MODEL_BASE + 0x52000, 0, bit);
+		if (cc_model_value(0x52000) & bit) {
+			__atomic_fetch_add(&lost, 1, __ATOMIC_RELAXED);
+		}
+	}
+	return NULL;
+}
+
+static void
+votes_at_once(void)
+{
+	pthread_t thread[3];
+
+	fresh();
+	cc_model_add(0x52000, CCM_PLAIN, 1);
+	for (unsigned i = 0; i < 3; i++) {
+		CHECK(pthread_create(&thread[i], NULL, changes_its_bit, (void *)(uintptr_t)(2u << i)) == 0, "a thread");
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		pthread_join(thread[i], NULL);
+	}
+	CHECK(lost == 0 && cc_model_value(0x52000) == 1, "%u bits lost, %#x at the end", lost, cc_model_value(0x52000));
+}
+
+/* the lock's holder was stopped with it (the run's end): waited for a moment, then gone on without */
+static void
+votes_at_the_runs_end(void)
+{
+	fresh();
+	cc_model_add(0x52000, CCM_PLAIN, 0);
+	CHECK(hakios_cc_votes_on(&journal, &gcc, 0x52000, 1u << 9, "x"), "cast");
+	lck_spin_lock(&hakios_gcc_vote_lock);
+	(void)hakios_cc_undo(&journal);
+	CHECK(cc_model_value(0x52000) == 0, "taken back all the same");
+	lck_spin_unlock(&hakios_gcc_vote_lock);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "branches", branches }, { "ready_branches", ready_branches }, { "a_dead_branch", a_dead_branch }, { "votes", votes },
-		{ "votes_in_one_write", votes_in_one_write }, { "rcgs", rcgs },
+		{ "votes_in_one_write", votes_in_one_write }, { "rcgs", rcgs }, { "votes_shared", votes_shared },
+		{ "votes_at_once", votes_at_once }, { "votes_at_the_runs_end", votes_at_the_runs_end },
 		{ "a_stuck_rcg", a_stuck_rcg }, { "power_domains", power_domains }, { "undo_order", undo_order },
 		{ "undo_only_what_changed", undo_only_what_changed }, { "a_drivers_own_write", a_drivers_own_write },
 		{ "a_full_journal", a_full_journal },
