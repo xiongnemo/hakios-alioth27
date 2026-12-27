@@ -12,6 +12,9 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
   --prune the same, smaller for 6 GB of RAM (Documentation/ram-budget.md, scenario B): .loctable string
           tables cut to English and Base, the heavy apps nothing at boot needs and the poster apps
           left out, and Fonts/AppFonts
+  METAL=1 keeps the runtime shader libraries in the smaller RAM image, including
+          the matrix, icon, poster, SpriteKit and SceneKit libraries. METAL=0
+          leaves the minimal selection alone. Neither changes --min.
   --metal with the system's Metal libraries (.metallib), which select-system.py leaves out, for a boot
           with metal=1: CoreAnimation, Core Image and Metal Performance Shaders read their shaders from
           them (the machine-learning ones excepted: METAL_LEFT_OUT). About 0.3 GB more: an image for the
@@ -115,10 +118,13 @@ LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # looks for SiriUICore's archive. AegirPoster builds its render pipelines in NanoUniverse, called by ClockKitUI.
 # Without their shader libraries it gives Metal a descriptor with no vertex function and aborts on a nil pipeline.
 # The icon, orb and wallpaper libraries add about 13 MB before compression to a pruned Metal image.
+# Matrix multiplication, sprites and 3D scenes need three more default libraries
+# (about 5.6 MiB together). Keep these individual files on the RAM path as well.
 MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
 COREIMAGE = 'System/Library/Frameworks/CoreImage.framework/'
 METAL_FILES = (
-    tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) +
+    tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions', 'MPSMatrix')) +
+    tuple(f'System/Library/Frameworks/{name}.framework/default.metallib' for name in ('SpriteKit', 'SceneKit')) +
     tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive')) +
     tuple(COREIMAGE + f'ci_{name}{suffix}.metallib'
           for name in ('stdlib', 'filters', 'raw') for suffix in ('', '_stitchable')) +
@@ -258,7 +264,7 @@ def selection(minimal):
     # A launchd job is not usable without its executable. Framework-hosted daemons and large
     # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
     kept_files = set(KEPT_FILES)
-    if os.environ.get('METAL'):
+    if os.environ.get('METAL') not in (None, '', '0'):
         kept_files.update(METAL_FILES)
     jobs = os.environ.get('LAUNCHDAEMONS')
     if jobs:
