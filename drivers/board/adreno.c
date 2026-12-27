@@ -2071,6 +2071,7 @@ step_gmu_firmware(void)
 #define GMU_RSCC_CONTROL_REQ    GMU_WORD(0x9307)
 #define GMU_AO_AHB_FENCE_CTRL   GMU_WORD(0x9310)
 #define GMU_AHB_FENCE_RANGE_0   GMU_WORD(0x9311)
+#define GMU_AHB_FENCE_PROGRAM   (1u << 31 | (0xa << 2) << 18 | 0x8a0)
 #define GMU_CHIP                (gpu_profile ? adreno642_gmu_chip_id(gpu_profile->chip_id) : 0x06035000)
 #define GMU_STARTED_MASK        0x1ff           /* of fw_init_result, for firmware newer than core 0x20010004 */
 #define GMU_STARTED             0x100
@@ -2149,7 +2150,7 @@ step_gmu_start(void)
 	put(&gmu, "cm3_boot_config", GMU_CM3_BOOT_CONFIG, 2);
 	put(&gmu, "hfi_qtbl_addr", GMU_HFI_QTBL_ADDR, GMU_HFI_ADDRESS);
 	put(&gmu, "hfi_qtbl_info", GMU_HFI_QTBL_INFO, 1);
-	put(&gmu, "ahb_fence_range_0", GMU_AHB_FENCE_RANGE_0, 1u << 31 | (0xa << 2) << 18 | 0x8a0);
+	put(&gmu, "ahb_fence_range_0", GMU_AHB_FENCE_RANGE_0, GMU_AHB_FENCE_PROGRAM);
 	put(&gmu, "cm3_cfg", GMU_CM3_CFG, 0x4052);
 	put(&gbif, "halt", GBIF_HALT, 0);
 	put(&gmu, "pwr_col_cp_resp", GMU_PWR_COL_CP_RESP, 0);
@@ -4337,6 +4338,7 @@ gpu_address_span(uint64_t size)
 extern bool HakiosGPUStart(void);
 extern void HakiosGPUStop(void);       /* takes the clients' lock, then calls hakios_gpu_stop() */
 static void gpu_block_stop(void);
+static void gpu_rest_probe(const char *phase);
 
 /*
  * A run that ends in order -- its time is up, the host asks for the end, five fingers on the
@@ -4369,6 +4371,7 @@ hakios_gpu_stop(void)
 		core_stuck = !hakios_gpu_done(gpu_fence);
 		printf("adreno: the run is about to end: the GPU is given back (%s after %u us)\n",
 		    core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited);
+		gpu_rest_probe("stop");
 		gpu_block_stop();
 	}
 }
@@ -5318,6 +5321,67 @@ hfi_watch_compare(const struct hfi_cursor *a, const struct hfi_cursor *b)
 		queued |= used != 0;
 	}
 	return queued ? HFI_WATCH_QUEUED : HFI_WATCH_READY;
+}
+
+/*
+ * Boot-arg gpu_rest_probe=1: two read-only snapshots on alioth, before
+ * the service is published and under gGPULock before normal shutdown.
+ * No probes during a panic, a reset, or after the bus halt. The range
+ * is the value written at step 15, never a read of the fence range.
+ * An idle sequencer and unchanged empty cursors do not prove wakeup.
+ */
+static void
+gpu_rest_probe(const char *phase)
+{
+	uint32_t enabled = 0;
+	if (!PE_parse_boot_argn("gpu_rest_probe", &enabled, sizeof(enabled)) || enabled != 1) {
+		return;
+	}
+	const struct hakios_board *b = hakios_board();
+	if (!alioth_board(b) || !b->soc || strcmp(b->soc, "sm8250") || b->gpu.chip_id != 0x06050002 ||
+	    !gpu_profile || gpu_profile->chip_id != b->gpu.chip_id) {
+		return;
+	}
+	if (!gcc.base || !gpucc.base || !gmu.base || !rscc.base || !hfi || cx_off || !rsc_awake ||
+	    !core_space_is_on || !gmu_space_is_on || !core_is_on || !core_runs || !gmu_runs || !gmu_talks ||
+	    core_stuck || gpu_gx_lost || dvfs_blocked || gpu_recoveries || kll.poisoned ||
+	    __atomic_load_n(&gpu_hangs, __ATOMIC_RELAXED) || __atomic_load_n(&gpu_dropped, __ATOMIC_RELAXED)) {
+		hakios_say("adreno: gpu_rest_probe=1 %s skipped state\n", phase);
+		return;
+	}
+	/* All addresses already read during bring-up. No mapping, frequency
+	 * measurement, clock enable, retries or access to 3D registers. */
+	const uint32_t mask = CBCR_ENABLE | CBCR_OFF;
+	if ((rd(gcc.base + GCC_GPU_CFG_AHB_CBCR) & mask) != CBCR_ENABLE || !cx_is_on() ||
+	    (rd(gpucc.base + GPUCC_AHB_CBCR) & mask) != CBCR_ENABLE ||
+	    (rd(gpucc.base + GPUCC_CX_GMU_CBCR) & mask) != CBCR_ENABLE) {
+		hakios_say("adreno: gpu_rest_probe=1 %s skipped clocks\n", phase);
+		return;
+	}
+	uint32_t gx = rd(gpucc.base + GPUCC_GX_GDSCR);
+	uint32_t spt = (gx & GDSC_POWER_ON) ? rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) : 0;
+	if (!(gx & GDSC_POWER_ON) || (spt & 0xc0)) {
+		hakios_say("adreno: gpu_rest_probe=1 %s skipped GX\n", phase);
+		return;
+	}
+	struct hfi_cursor a[HFI_QUEUES], z[HFI_QUEUES];
+	bool first = hfi_watch_heads(a);
+	hakios_barrier();
+	uint32_t fence = rd(gmu.base + GMU_AHB_FENCE_STATUS);
+	uint32_t state = rd(rscc.base + RSCC_RSC_STATUS0_DRV0);
+	uint32_t busy = rd(rscc.base + RSCC_SEQ_BUSY_DRV0);
+	uint32_t ack = rd(gmu.base + GMU_RSCC_CONTROL_ACK);
+	hakios_barrier();
+	enum hfi_readiness queues = first && hfi_watch_heads(z) ? hfi_watch_compare(a, z) : HFI_WATCH_INVALID;
+	hakios_say("adreno: gpu_rest_probe=1 %s gx=%#x sptprac=%#x ahb_programmed=%#x ahb_status=%#x rscc=%#x seq_busy=%#x ack=%#x\n",
+	    phase, gx, spt, GMU_AHB_FENCE_PROGRAM, fence, state, busy, ack);
+	if (queues == HFI_WATCH_INVALID) {
+		hakios_say("adreno: gpu_rest_probe=1 %s hfi=invalid-or-moving\n", phase);
+		return;
+	}
+	hakios_say("adreno: gpu_rest_probe=1 %s hfi=%s sequence=%u read/write cmd=%u/%u reply=%u/%u debug=%u/%u\n",
+	    phase, queues == HFI_WATCH_READY ? "empty" : "queued", hfi_number,
+	    a[0].read, a[0].write, a[1].read, a[1].write, a[2].read, a[2].write);
 }
 
 /* Under gGPULock, like recovery and normal stop. The panic path closes the
@@ -6339,6 +6403,7 @@ hakios_adreno_init(void)
 	PE_parse_boot_argn("adreno_keep", &keep, sizeof(keep));
 	if (keep) {
 		if (done >= 21 && failed == 0 && core_runs) {        /* (step 22 asked for and failed: a core not to be kept) */
+			gpu_rest_probe("start");
 			gpu_free[0].start = GPU_ADDRESSES_START;
 			gpu_free[0].size = GPU_ADDRESSES_SIZE;
 			gpu_free_count = 1;

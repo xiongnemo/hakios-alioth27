@@ -1702,6 +1702,127 @@ gpu_hfi_start(void)
 	return gpu_hfi_start_args(NULL);
 }
 
+/* Only the previously sampled register set, once per snapshot. In
+ * particular GMU_AHB_FENCE_RANGE_0 is programmed but never read. */
+static unsigned rest_seen;
+static bool rest_move;
+static void
+rest_read(vm_offset_t address)
+{
+	const vm_offset_t expected[] = {
+		gcc.base + GCC_GPU_CFG_AHB_CBCR, gpucc.base + GPUCC_CX_GDSCR, gpucc.base + GPUCC_CX_HW_CTRL,
+		gpucc.base + GPUCC_AHB_CBCR, gpucc.base + GPUCC_CX_GMU_CBCR, gpucc.base + GPUCC_GX_GDSCR,
+		gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS, gmu.base + GMU_AHB_FENCE_STATUS,
+		rscc.base + RSCC_RSC_STATUS0_DRV0, rscc.base + RSCC_SEQ_BUSY_DRV0, gmu.base + GMU_RSCC_CONTROL_ACK,
+	};
+	for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+		if (expected[i] == address) {
+			CHECK(!(rest_seen & (1u << i)), "no polling, duplicate read %u", i);
+			rest_seen |= 1u << i;
+			if (rest_move && address == rscc.base + RSCC_SEQ_BUSY_DRV0) {
+				hfi->queue[1].write += 4;     /* simulated firmware */
+			}
+			return;
+		}
+	}
+	CHECK(false, "unexpected MMIO read %#lx", (unsigned long)address);
+}
+
+static void
+rest_fixture(void)
+{
+	(void)gpu_hfi_start_args("gpu_rest_probe=1");
+	rscc.base = rscc.phys;
+	rsc_awake = core_space_is_on = gmu_space_is_on = true;
+	*reg(gpucc.base + GPUCC_GX_GDSCR) = GDSC_POWER_ON;
+	*reg(gmu.base + GMU_AHB_FENCE_STATUS) = 3;
+	*reg(rscc.base + RSCC_RSC_STATUS0_DRV0) = 0x1000000;
+	*reg(gmu.base + GMU_RSCC_CONTROL_ACK) = 2;
+	CHECK(alioth_default_cap == 5, "the diagnostic preserves the normal governor");
+	observe_read = rest_read;
+}
+
+static void
+gpu_rest_snapshots(void)
+{
+	static uint8_t bytes[HFI_QUEUE_AT(HFI_QUEUES)];
+	rest_fixture();
+	unsigned before = write_count;
+	memcpy(bytes, (const void *)hfi, sizeof(bytes));
+	gpu_rest_probe("start");
+	CHECK(rest_seen == 0x7ff && logged("start gx=0x80000000 sptprac=0 ahb_programmed=0x80a008a0 ahb_status=0x3 ") &&
+	    logged("rscc=0x1000000 seq_busy=0 ack=0x2") && logged("start hfi=empty sequence=5"),
+	    "clock, RSCC, fence and queue snapshot");
+	CHECK(!memcmp(bytes, (const void *)hfi, sizeof(bytes)), "no HFI traffic");
+	rest_seen = 0;
+	hfi->queue[2].write = 4;
+	memcpy(bytes, (const void *)hfi, sizeof(bytes));
+	gpu_rest_probe("stop");
+	CHECK(rest_seen == 0x7ff && logged("stop hfi=queued sequence=5") && logged("debug=0/4"),
+	    "a debug message is not idle");
+	CHECK(!memcmp(bytes, (const void *)hfi, sizeof(bytes)), "do not consume debug messages");
+	rest_seen = 0;
+	rest_move = true;
+	gpu_rest_probe("stop");
+	CHECK(logged("stop hfi=invalid-or-moving"), "cursor moved between samples");
+	rest_seen = 0;
+	rest_move = false;
+	hfi->queue[0].read = HFI_QUEUE_WORDS;
+	gpu_rest_probe("start");
+	CHECK(logged("start hfi=invalid-or-moving"), "no wrap on malformed indices");
+	CHECK(write_count == before && hfi_number == 5 && canary_whole(), "no writes, packets or clobbered canaries");
+}
+
+static void
+gpu_rest_inert(void)
+{
+	rest_fixture();
+	unsigned before = write_count;
+	const char *off[] = { "", "gpu_rest_probe=0", "gpu_rest_probe=2" };
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); ++i) {
+		boot_args = off[i];
+		gpu_rest_probe("start");
+	}
+	boot_args = "gpu_rest_probe=1";
+	struct hakios_board other = *hakios_board();
+	found = &other;
+	other.name = "phone-cmd";
+	gpu_rest_probe("start");
+	other.name = "alioth";
+	other.soc = "other";
+	gpu_rest_probe("start");
+	other.soc = "sm8250";
+	other.gpu.chip_id++;
+	gpu_rest_probe("start");
+	CHECK(!rest_seen && !logged("gpu_rest_probe=1"), "silent unless selected on alioth A650");
+	other.gpu.chip_id--;
+	core_stuck = true;
+	gpu_rest_probe("stop");
+	core_stuck = false;
+	gpu_gx_lost = true;
+	gpu_rest_probe("stop");
+	gpu_gx_lost = false;
+	rscc.base = 0;
+	gpu_rest_probe("start");
+	CHECK(!rest_seen && !rscc.base && logged("stop skipped state"), "no mapping or reads with incomplete state");
+	rscc.base = rscc.phys;
+	*reg(gcc.base + GCC_GPU_CFG_AHB_CBCR) = CBCR_OFF;
+	gpu_rest_probe("stop");
+	CHECK(rest_seen == 1 && logged("stop skipped clocks"), "stop at the first clock gate");
+	rest_seen = 0;
+	*reg(gcc.base + GCC_GPU_CFG_AHB_CBCR) = CBCR_ENABLE;
+	*reg(gpucc.base + GPUCC_GX_GDSCR) = 0;
+	gpu_rest_probe("stop");
+	CHECK(rest_seen == 0x3f && logged("stop skipped GX"), "no GMU or RSCC reads with GX off");
+	rest_seen = 0;
+	*reg(gpucc.base + GPUCC_GX_GDSCR) = GDSC_POWER_ON;
+	*reg(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) = 0xc0;
+	gpu_rest_probe("start");
+	CHECK(rest_seen == 0x7f && logged("start skipped GX"), "stop at the power/clock status");
+	CHECK(write_count == before && hfi_number == 5 && canary_whole(), "no writes or packets on negative cases");
+	found = NULL;
+}
+
 static void
 gpu_hfi_preflight(void)
 {
@@ -2813,6 +2934,7 @@ main(int argc, char **argv)
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
 		{ "gpu_health", gpu_health },
 		{ "gpu_opp_replies", gpu_opp_replies }, { "gpu_opp_record", gpu_opp_record },
+		{ "gpu_rest_inert", gpu_rest_inert }, { "gpu_rest_snapshots", gpu_rest_snapshots },
 		{ "gpu_hfi_preflight", gpu_hfi_preflight }, { "gpu_hfi_watch_off", gpu_hfi_watch_off },
 		{ "hfi_repeat_ok", hfi_repeat_ok }, { "hfi_repeat_late", hfi_repeat_late },
 		{ "hfi_repeat_unread", hfi_repeat_unread }, { "hfi_repeat_drained", hfi_repeat_drained },
