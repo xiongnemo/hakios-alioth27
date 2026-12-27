@@ -263,6 +263,7 @@ gpuRefusalSaid(void)
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
+static bool gGPUTraceOwner;                     /* gpu_log_owner=1 adds client name, pid and guard timing in us to gpu_log=1. */
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 /*
  * boot-arg gpu_fair_ms=N: the GPU has one ring and no preemption, so a program that hands it frame after frame (the wallpaper's
@@ -556,15 +557,55 @@ HakiosGPU::start(IOService * provider)
  * disabled flag and neither reads the sensors nor schedules another call. */
 static thread_call_t gGPUGuardCall;
 
+/*
+ * One timer (THREAD_CALL_OPTIONS_ONCE), rearmed after this returns. Aggregate
+ * outside gGPULock. Flush a slow tick right away so the end of that interval
+ * can be placed on the same time axis as Q and display completions. Wait is
+ * time spent acquiring the lock, held is only the work inside the lock.
+ */
+static void
+gpuGuardTime(uint64_t start, uint64_t acquired, uint64_t done)
+{
+	static uint64_t first, wait, held, maxWait, maxHeld;
+	static unsigned count;
+	uint64_t w, h, at;
+
+	absolutetime_to_nanoseconds(acquired - start, &w);
+	absolutetime_to_nanoseconds(done - acquired, &h);
+	if (!count) {
+		first = start;
+	}
+	wait += w;
+	held += h;
+	maxWait = MAX(maxWait, w);
+	maxHeld = MAX(maxHeld, h);
+	if (++count == 20 || MAX(w, h) >= 500000) {
+		uint64_t from;
+		absolutetime_to_nanoseconds(first, &from);
+		absolutetime_to_nanoseconds(done, &at);
+		hakios_tl("tl: G %u from %llu at %llu: wait=%llu max=%llu held=%llu max=%llu\n",
+		    count, from / 1000, at / 1000, wait / 1000, maxWait / 1000, held / 1000, maxHeld / 1000);
+		count = 0;
+		wait = held = maxWait = maxHeld = 0;
+	}
+}
+
 static void
 gpuGuardTick(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
 {
 	uint64_t deadline;
+	bool trace = gGPUTraceOwner && gpu_log;
+	uint64_t start = trace ? mach_absolute_time() : 0;
 
 	IOLockLock(gGPULock);
+	uint64_t acquired = trace ? mach_absolute_time() : 0;
 	unsigned ms = gGPUReported ? 0 : hakios_alioth_gpu_guard_tick();
+	uint64_t done = trace ? mach_absolute_time() : 0;
 	IOLockUnlock(gGPULock);
 	if (ms) {
+		if (trace) {
+			gpuGuardTime(start, acquired, done);
+		}
 		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 		thread_call_enter_delayed(gGPUGuardCall, deadline);
 	}
@@ -577,8 +618,9 @@ HakiosGPUStart(void)
 {
 	IOService * provider = IOService::getPlatform();
 	HakiosGPU * gpu;
-	uint32_t cached = 0;
+	uint32_t cached = 0, owner = 0;
 
+	gGPUTraceOwner = PE_parse_boot_argn("gpu_log_owner", &owner, sizeof(owner)) && owner == 1;
 	gGPUCached = PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0;
 	(void)PE_parse_boot_argn("gpu_fair_ms", &gGPUFairMs, sizeof(gGPUFairMs));
 	hakios_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/board/cputop.c) */
@@ -926,6 +968,7 @@ class HakiosGPUUserClient : public IOUserClient
 	uint32_t                fLastFence;             /* this client's last submission */
 	bool                    fYields;                /* ... which the next waits for (gpu_fair_ms): not the window server */
 	char                    fName[32];              /* the program's, for what the log says of a submission that hangs */
+	char                    fLogName[32];           /* a single token made once, outside gGPULock */
 	int                     fPid;
 	struct gpu_left *       fLeft;                  /* fLeftRoom of them (GPU_LEFT, grown up to GPU_LEFT_MOST) */
 	uint32_t                fLeftCount, fLeftRoom;
@@ -1183,6 +1226,20 @@ HakiosGPUUserClient::start(IOService * provider)
 	fLeftRoom = fLeft != NULL ? GPU_LEFT : 0;
 	fPid = proc_selfpid();
 	proc_name(fPid, fName, sizeof(fName));
+	if (gGPUTraceOwner) {
+		/* The kernel's process name may contain whitespace and delimiters. Preserve
+		 * fName itself for exact comparisons and never let a client add a line. */
+		size_t i = 0;
+		for (; i < sizeof(fLogName) - 1 && fName[i]; i++) {
+			char c = fName[i];
+			fLogName[i] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			    (c >= '0' && c <= '9') || c == '-' || c == '.') ? c : '_';
+		}
+		if (i == 0) {
+			fLogName[i++] = '_';
+		}
+		fLogName[i] = 0;
+	}
 	fYields = strcmp(fName, "backboardd") != 0;
 	if (fBuffers != NULL) {
 		bool first = false;
@@ -2266,7 +2323,14 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			all_words += words[i];
 		}
 		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-		hakios_tl("tl: Q %u at %llu: %u buffers, %u big, %u words\n", request->fence, ns / 1000, request->nr_bos, big, all_words);
+		if (gGPUTraceOwner) {
+			/* Keep the original prefix and timestamp. A transferred connection
+			 * still belongs to its opener, so report the calling pid too. */
+			hakios_tl("tl: Q %u at %llu: %u buffers, %u big, %u words client=%s[%d] pid=%d\n",
+			    request->fence, ns / 1000, request->nr_bos, big, all_words, fLogName, fPid, proc_selfpid());
+		} else {
+			hakios_tl("tl: Q %u at %llu: %u buffers, %u big, %u words\n", request->fence, ns / 1000, request->nr_bos, big, all_words);
+		}
 	}
 	if (request->flags & MSM_SUBMIT_FENCE_FD_OUT) {
 		request->fence_fd = -1;
