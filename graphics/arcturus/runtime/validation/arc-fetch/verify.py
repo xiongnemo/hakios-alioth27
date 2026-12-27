@@ -7,10 +7,15 @@ import re
 
 CASES = ("seed", "green", "clear-fetch", "seed-fetch", "green-fetch", "overlap", "reload", "highlight")
 EXTRA = ("mask-fixed", "mask-manual", "mask-switch", "mask-reload")
+LAYERS = (("pack10", 130), ("to8", 96), ("relay8", 128), ("alpha-over", 130), ("alpha-twice", 130))
 SECTIONS = ("--- kept lines ", "--- end of kept lines ", "--- kernel message buffer ")
 
 
-def expected_lines(switch=False):
+def expected_lines(switch=False, layers=False):
+    if layers:
+        return ["begin layers", "PASS setup Adreno 650 Arcturus",
+                *(f"PASS case={name} bad=0,0,0 pixels={n*n}" for name, n in LAYERS),
+                "PASS done cases=5/5"]
     cases = CASES + EXTRA if switch else CASES
     return ["begin switch" if switch else "begin", "PASS setup Adreno 650 Arcturus",
             *(f"PASS case={name} bad=0,0,0 pixels=25600" for name in cases),
@@ -65,11 +70,68 @@ def check_switch(text, pid):
     return None
 
 
-def check(text, route=False, switch=False):
+def check_layers(text, pid):
+    prefix = f"ArcturusEngine[ArcFetch {pid}]: metal-flow: "
+    section, events = set(), {}
+    for line in text.splitlines():
+        if line.startswith(SECTIONS):
+            section.clear()
+        if prefix not in line:
+            continue
+        msg = line.split(prefix, 1)[1].strip()
+        if msg.startswith("enabled "):
+            continue
+        event = re.fullmatch(r"([1-6]) e([1-5]) draw arc_vertex\+arc_(pack|bgra|layers) writes=7 reads=7 (.+)", msg)
+        if not event:
+            return "invalid layers route " + msg
+        seq = int(event[1])
+        if seq in section or events.setdefault(seq, event.groups()[1:]) != event.groups()[1:]:
+            return "inconsistent or duplicate layer draw"
+        section.add(seq)
+    if len(events) != 6:
+        return "missing layers draw"
+    fp, rg, ten, eight = "115:RGBA16Float/rgba", "105:RG32Float/rgb1", "90:RGB10A2Unorm/rgba", "80:BGRA8Unorm/rgba"
+    outputs, over_inputs = [], None
+    for seq in range(1, 7):
+        enc, op, rest = events[seq]
+        if int(enc) != min(seq, 5) or op != ("pack", "bgra", "bgra", "layers", "layers", "layers")[seq-1]:
+            return "wrong layer sequence"
+        n = LAYERS[int(enc)-1][1]
+        formats = (ten, rg, fp) if seq == 1 else (eight, rg, eight) if seq <= 3 else (fp, rg, fp)
+        ids, slots = [], []
+        for i, fmt in enumerate(formats):
+            item = re.match(rf"#([1-9]\d*) out{i}={n}x{n}/{fmt} load={1 if seq == 6 else 2} "
+                            rf"half={int(i != 1)} fb=1 mask={'c' if i == 1 else 'f'} "
+                            r"blend=0 rgb=0:1,0 a=0:1,0 fetch=([a-f0-9]+) ", rest)
+            if not item:
+                return f"wrong target {i} on layer draw {seq}"
+            ids.append(item[1])
+            slots.append(int(item[2], 16))
+            rest = rest[item.end():]
+        if len(set(ids)) != 3 or len(set(slots)) != 3 or any(s < 2 or s & (s-1) for s in slots):
+            return "aliased targets or fetch slots"
+        if seq == 1:
+            if not re.fullmatch(r"t0=#[1-9]\d*/115", rest):
+                return "missing half source"
+        elif seq <= 3:
+            if rest != f"t0=#{outputs[-1][0]}/" + ("90" if seq == 2 else "80"):
+                return "broken packed texture chain"
+        else:
+            if slots != [16, 64, 32]:
+                return "expected layer fetch slots 4,6,5"
+            bindings = re.fullmatch(rf"t0=#([1-9]\d*)/1 t1=#{outputs[0][0]}/90 t2=#{outputs[2][0]}/80 t3=#([1-9]\d*)/80", rest)
+            if not bindings or (seq > 4 and rest != over_inputs) or (seq == 6 and ids != outputs[-1]):
+                return "incorrect layer bindings or overlap"
+            over_inputs = rest
+        outputs.append(ids)
+    return None
+
+
+def check(text, route=False, switch=False, layers=False):
     # A wrapped main ring and the separately kept section can overlap.
     # Each section must be a strictly ordered subsequence from the same
     # process. An explicit failure always rejects the whole run.
-    expected = expected_lines(switch)
+    expected = expected_lines(switch, layers)
     seen, pid, boot, last = set(), None, False, -1
     for line in text.splitlines():
         if line.startswith("== XNULOADER run"):
@@ -94,6 +156,8 @@ def check(text, route=False, switch=False):
         last = index
     if len(seen) != len(expected):
         return "missing ArcFetch results"
+    if layers:
+        return check_layers(text, pid) if route else None
     if route:
         states = [s for s in text.splitlines() if f"ArcturusEngine[ArcFetch {pid}]: metal-color:" in s]
         if not any("draw arc_vertex+arc_green writes=2 reads=0" in s and "mask=4 blend=1 rgb=0:1,1" in s for s in states):
@@ -155,13 +219,50 @@ def self_test():
     if not check("\n".join(run)):
         raise AssertionError("new log accepted as original run")
 
+    numeric = ["ArcFetch[9] " + s for s in expected_lines(layers=True)]
+    flow = []
+    for i, op in enumerate(("pack", "bgra", "bgra", "layers", "layers", "layers"), 1):
+        e = min(i, 5)
+        n = LAYERS[e-1][1]
+        line = f"ArcturusEngine[ArcFetch 9]: metal-flow: {i} e{e} draw arc_vertex+arc_{op} writes=7 reads=7"
+        for j, slot in enumerate((16, 64, 32) if i > 3 else (2, 8, 4)):
+            fmt = "115:RGBA16Float/rgba"
+            if i in (2, 3):
+                fmt = "80:BGRA8Unorm/rgba"
+            if i == 1 and j == 0:
+                fmt = "90:RGB10A2Unorm/rgba"
+            if j == 1:
+                fmt = "105:RG32Float/rgb1"
+            line += (f" #{10*e+j} out{j}={n}x{n}/{fmt} load={1 if i == 6 else 2} half={int(j != 1)} "
+                     f"fb=1 mask={'c' if j == 1 else 'f'} blend=0 rgb=0:1,0 a=0:1,0 fetch={slot:x}")
+        flow.append(line + " " + (("t0=#1/115", "t0=#10/90", "t0=#20/80")[i-1] if i <= 3 else
+                                  "t0=#2/1 t1=#10/90 t2=#30/80 t3=#3/80"))
+    run = numeric + flow
+    for lines in (run, run + keep + run, run[6:] + keep + run[:10]):
+        error = check("\n".join(lines), route=True, layers=True)
+        if error:
+            raise AssertionError(error)
+    invalid = [good, extended, numeric, run+flow[:1]]
+    invalid.extend(run[:i] + run[i+1:] for i in range(len(run)))
+    for a, b in (("reads=7", "reads=3"), ("fetch=40", "fetch=20"), ("t0=#2/1", "t0=#2/10"),
+                 ("t1=#10/90", "t1=#11/90"), ("t0=#20/80", "t0=#10/80"), ("load=1", "load=2"),
+                 ("6 e5", "6 e4"), ("pixels=16900", "pixels=16901"), ("bad=0,0,0", "bad=0,0,1")):
+        invalid.append([x.replace(a, b) for x in run])
+    for lines in invalid:
+        if not check("\n".join(lines), route=True, layers=True):
+            raise AssertionError("accepted invalid layers evidence")
+    if check("\n".join(numeric), layers=True) or not check("\n".join(numeric)):
+        raise AssertionError("confused numeric modes")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", nargs="?", type=Path)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--route", action="store_true", help="also require the recorded attachment masks and fetch slots")
-    parser.add_argument("--switch", action="store_true", help="require four mask trials and ordered metal-flow evidence")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--layers", action="store_true", help="five separate packed texture and source-over trials")
+    modes.add_argument("--switch", action="store_true", help="require four mask trials and ordered metal-flow evidence")
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -170,8 +271,10 @@ if __name__ == "__main__":
         if args.self_test:
             raise SystemExit(0)
         parser.error("provide a loader log or --self-test")
-    problem = check(args.log.read_text(encoding="utf-8", errors="replace"), args.route, args.switch)
+    problem = check(args.log.read_text(encoding="utf-8", errors="replace"), args.route, args.switch, args.layers)
     if problem:
         raise SystemExit(problem)
     summary = "twelve cases and mask transitions" if args.switch else "eight cases"
+    if args.layers:
+        summary = "five layer cases"
     print(f"ArcFetch passed all {summary}" + (" and route checks" if args.route else ""))

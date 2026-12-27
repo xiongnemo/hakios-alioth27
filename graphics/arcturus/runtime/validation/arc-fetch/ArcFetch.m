@@ -183,16 +183,19 @@ static BOOL verify(const struct plan *test)
     return ok;
 }
 
+#include "layers.h"
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
         BOOL switches = argc == 2 && strcmp(argv[1], "--switch") == 0;
-        if (argc != 1 && !switches) {
-            report("FAIL usage ArcFetch [--switch]");
+        BOOL layers = argc == 2 && strcmp(argv[1], "--layers") == 0;
+        if (argc != 1 && !switches && !layers) {
+            report("FAIL usage ArcFetch [--switch|--layers]");
             return 2;
         }
         const unsigned count = switches ? Trials : FixedOnly;
-        report("%s", switches ? "begin switch" : "begin");
+        report("%s", layers ? "begin layers" : switches ? "begin switch" : "begin");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC),
             dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 report("FAIL timeout 120s");
@@ -204,6 +207,7 @@ int main(int argc, char **argv)
             return 1;
         }
         id<MTLCommandQueue> q = [device newCommandQueue];
+        if (layers) return runLayers(device, q);
         if (!q || !setup(device, switches)) {
             report("FAIL setup");
             return 1;

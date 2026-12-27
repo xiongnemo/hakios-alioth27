@@ -101,3 +101,48 @@ even if all numerical cases pass. The separate --route option retains the
 original green-only and three-target checks in metal-color. If only the
 switch case fails, compare the transition to the reload case. For a tile
 comparison repeat with metal_fb=gmem:ArcFetch and confirm GMEM use locally.
+
+## Packed intermediates and extended colour
+
+Use the same build with rc.layers, or run /hakios/bin/ArcFetch --layers
+once. This mode is separate from both the original suite and --switch.
+Use a GPU and Metal image with ArcFetch in metal_procs. Set
+metal_flow=ArcFetch with metal_flow_skip unset and keep ArcFetch,metal-flow:.
+The ordered trace is sufficient here. Start with metal_fb=sysmem:ArcFetch
+to isolate the memory path.
+
+~~~sh
+EXTRA_BIN="$OBJ/arc-fetch/ArcFetch" RC_JOBS="$check/rc.layers" bash darwin/userland/root26-darwin.sh
+python3 -IB "$check/verify.py" --layers --route "$log"
+cc -std=c11 -O2 -Wall -Wextra -Werror "$check/test_layers.c" -o "$OBJ/arc-fetch/test_layers"
+"$OBJ/arc-fetch/test_layers"
+~~~
+
+Five cases use synthetic textures and six draws. Each draw reads and writes
+three initialized targets. The colour outputs are half4, float2 and half4.
+The middle target always stores RG32Float. The samples use unnormalized
+coordinates and clamp-to-edge addressing.
+
+| Case | Target 0 | Check |
+| --- | --- | --- |
+| pack10 | 130 by 130 RGB10A2Unorm | Sample an RGBA16Float source at texel centres. Clip only the normalized output, retain negative and extended blue on target 2 and exercise all four alpha codes. |
+| to8 | 96 by 96 BGRA8Unorm | Linearly sample the packed output at fractional weights 1/4 horizontally and 3/4 vertically. |
+| relay8 | 128 by 128 BGRA8Unorm | Repeat on the previous BGRA8 output. The second filter changes every red code. |
+| alpha-over | 130 by 130 RGBA16Float | Sample A8Unorm and BGRA8Unorm at slots 0 and 3. Apply premultiplied source-over to signed, extended colour. |
+| alpha-twice | 130 by 130 RGBA16Float | Repeat source-over in an overlapping scissor and check the unaffected border. |
+
+The last two cases map interpolated mask and tint codes to binary fractions.
+The mask uses 32/256 or 96/256 opacity. The tint represents extended RGB
+as code/64 minus one. Slot 1 reads the packed alpha and slot 2 reads the
+relay alpha as independent tags on target 2. The CPU checks every stored
+channel after each command buffer, using raw integer codes for normalized
+targets and exact finite values for the floats. The host test checks
+the code tables and a closed-form two-layer result.
+
+Require PASS done cases=5/5. The --route option also requires all ordered
+writes=7 reads=7 records with the expected formats and texture dependencies,
+including slots 4,6,5 for the last three draws. A different slot assignment
+can fail the route check separately from the numerical result. Inspect the
+first failing case before attributing a downstream mismatch. This test
+covers shared textures with defined loads. It does not test IOSurface
+conversion, unspecified attachment contents, or system shaders.
