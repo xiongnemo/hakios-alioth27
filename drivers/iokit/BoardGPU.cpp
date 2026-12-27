@@ -64,6 +64,8 @@ void hakios_gpu_space(uint64_t * used, uint32_t * live, uint64_t * largest, unsi
     uint64_t * lost, uint32_t * refused);
 extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
 bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+bool hakios_gpu_llc_quarantined(void);
+bool hakios_gpu_map_owned(uint64_t address, uint64_t phys, bool read_only);
 void hakios_gpu_map_reason(char * out, unsigned room, bool no_page);
 void hakios_gpu_mapped(void);
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
@@ -903,7 +905,7 @@ spareThread(void * parameter __unused, wait_result_t result __unused)
 			IOByteCount got = 0;
 			addr64_t phys = memory->getPhysicalSegment(offset, &got, kIOMemoryMapperNone);
 
-			mapped = phys != 0 && hakios_gpu_map(address + offset, phys, false);
+			mapped = phys != 0 && hakios_gpu_map_owned(address + offset, phys, false);
 			if (mapped && ((offset >> 12) + 1) % GPU_SPARE_RUN == 0 && offset + 4096 < size) {
 				hakios_gpu_mapped();
 				IOLockUnlock(gGPULock);
@@ -977,7 +979,7 @@ class HakiosGPUUserClient : public IOUserClient
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
-	    uint64_t shift = 0, uint64_t length = 0);
+	    uint64_t shift = 0, uint64_t length = 0, bool owned = false, bool * pinned = NULL);
 	void freeBuffer(struct gpu_buffer * b);
 	void giveBack(void);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
@@ -1498,7 +1500,7 @@ HakiosGPUUserClient::buffer(uint32_t handle)
  */
 struct gpu_buffer *
 HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle,
-    uint64_t shift, uint64_t length)
+    uint64_t shift, uint64_t length, bool owned, bool * pinned)
 {
 	struct gpu_buffer * b = NULL;
 	bool mapped = true;
@@ -1548,7 +1550,8 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 			phys = memory->getPhysicalSegment(from + offset, &got, kIOMemoryMapperNone);
 		}
 
-		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
+		mapped = phys != 0 && (owned ? hakios_gpu_map_owned(b->address + offset, phys, flags & MSM_BO_GPU_READONLY) :
+		    hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY));
 		if (!mapped && gpuRefusalSaid()) {
 			char reason[80];
 
@@ -1559,8 +1562,14 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	}
 	hakios_gpu_mapped();
 	if (!mapped) {
-		(void)hakios_gpu_unmap(b->address, size);
-		hakios_gpu_address_free(b->address, size);
+		if (hakios_gpu_unmap(b->address, size) || !hakios_gpu_llc_quarantined()) {
+			hakios_gpu_address_free(b->address, size);
+		} else {
+			/* Do not let a failed experiment release the VA or unwire
+			 * the pages while their old translation might survive. */
+			memory->retain();
+			if (pinned != NULL) *pinned = true;
+		}
 		return NULL;
 	}
 	b->size = size;
@@ -1747,7 +1756,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		return kIOReturnNoMemory;
 	}
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, 0, size, request->flags, &request->handle);
+	b = newBuffer(memory, 0, size, request->flags, &request->handle, 0, 0, true);
 	if (b != NULL) {
 		b->memory = memory;
 		b->kernel = NULL;               /* (no kernel mapping is kept: gpu_cached=1 and gpu_keep=2 have nothing to clear) */
@@ -1794,8 +1803,9 @@ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
 		memory->release();
 		return kIOReturnVMError;
 	}
+	bool pinned = false;
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (request->flags & MSM_BO_GPU_READONLY), &request->handle);
+	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (request->flags & MSM_BO_GPU_READONLY), &request->handle, 0, 0, false, &pinned);
 	if (b != NULL) {
 		b->memory = memory;
 		b->map = map;
@@ -1806,7 +1816,7 @@ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
 		map->release();
-		memory->complete();
+		if (!pinned) memory->complete();
 		memory->release();
 		return kIOReturnNoMemory;
 	}
@@ -2054,8 +2064,9 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 		}
 		return kIOReturnVMError;
 	}
+	bool pinned = false;
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, 0, request->size, request->flags, &request->handle);
+	b = newBuffer(memory, 0, request->size, request->flags, &request->handle, 0, 0, false, &pinned);
 	if (b != NULL) {
 		b->memory = memory;             /* (its pages unwired as it goes: IOGeneralMemoryDescriptor::free) */
 		b->kernel = NULL;
@@ -2072,7 +2083,7 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 			IOLog("HakiosGPU: pages at %#llx (%llu bytes) of the client's: no room for them in the GPU\n",
 			    request->address, request->size);
 		}
-		memory->complete();
+		if (!pinned) memory->complete();
 		memory->release();
 		return kIOReturnNoMemory;
 	}

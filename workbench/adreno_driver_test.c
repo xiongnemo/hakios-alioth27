@@ -580,6 +580,192 @@ llc_geometry(void)
 	CHECK(!kll_bank[1] && logged("probe refused") && !write_count, "stop at bank zero");
 }
 
+/* Model the broadcast port and a per-bank activation ACK, independently
+ * of the driver's tables. No test relies on broadcast status being an OR. */
+enum cache_fault { K_OK, K_ATTR, K_ACT, K_ROUTE, K_DRAIN, K_DEACT, K_LATE, K_RESTORE };
+static enum cache_fault cache_fault;
+
+static void
+llc_write(vm_offset_t addr, uint32_t value)
+{
+	if (addr == 0x03d0f008 && cache_fault == K_ROUTE) *reg(addr) = 0xa0000000;
+	if (addr == 0x03d0f008 && cache_fault == K_RESTORE && value == 0xa0000000) *reg(addr) = 0xa0c6318c;
+	if (addr == 0x03d0f114) *reg(addr + 4) = cache_fault == K_DRAIN ? 1 :
+	    (cache_fault == K_LATE && value == 1 ? 0 : (value ? 3 : 0));
+	if (addr < 0x09600000 || addr >= 0x09650000) return;
+	unsigned off = addr - 0x09600000;
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned a = 0x9200000 + 0x80000 * i + off;
+		if (cache_fault == K_ATTR && i == 2 && off == 0x21064 && value) continue;
+		*reg(a) = value;
+		if ((off == 0xb000 || off == 0xc000) && (value & 1)) {
+			if (cache_fault == K_ACT && off == 0xc000 && i == 3 && value == 3) continue;
+			if (cache_fault == K_DEACT && i == 0 && value == 5) continue;
+			*reg(a + 4) = value == 3 ? 1 : 2;
+		}
+	}
+}
+
+static void
+llc_prepare(enum cache_fault fault)
+{
+	llc_setup();
+	boot_args = "gpu_llc=1";
+	kll_mair = kll_requested();
+	*reg(0x03da803c) = 0xe4;
+	*reg(0x03d0f008) = 0xa0000000;
+	cache_fault = fault;
+	observe_write = llc_write;
+	for (unsigned i = 0; i < 4; i++) {
+		*reg(0x9221f20 + 0x80000*i) = 0x80;
+		*reg(0x9221f04 + 0x80000*i) = 0x04;
+	}
+}
+
+static void
+llc_restored(void)
+{
+	CHECK(!kll.changed && !kll.online && !kll.poisoned && *reg(0x03d0f008) == 0xa0000000, "restored route and ownership");
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned b = 0x9200000 + i * 0x80000;
+		CHECK(*reg(b + 0xb000) == 0 && *reg(b + 0xc000) == 0 && *reg(b + 0xb004) == 2 && *reg(b + 0xc004) == 2,
+		    "bank %u back to idle", i);
+		CHECK(!*reg(b + 0x21058) && !*reg(b + 0x2105c) && !*reg(b + 0x21060) && !*reg(b + 0x21064) &&
+		    *reg(b + 0x21f04) == 4 && *reg(b + 0x21f20) == 0x80, "bank %u exact restoration", i);
+	}
+	CHECK(!writes_to(0x03d0f000, 0x03d0f007) && !writes_to(0x03d9e000, 0x03d9e100), "no CX or CNTL0 writes");
+}
+
+static void
+llc_policy(void)
+{
+	llc_prepare(K_OK);
+	const char *off[] = { "", "gpu_llc=2", "gpu_llc=1 gpu_llc_probe=1", "gpu_llc=1 gpu_recover=1",
+	    "gpu_llc=1 gpu_cached=1", "gpu_llc=1 llcc=2", "gpu_llc=1 adreno_protect=0",
+	    "gpu_llc=1 adreno_dirty=1", "gpu_llc=1 adreno_blind=1" };
+	for (unsigned i = 0; i < sizeof(off)/sizeof(*off); i++) {
+		boot_args = off[i];
+		CHECK(!kll_requested(), "disabled for %s", off[i]);
+	}
+	*reg(0x03da803c) = 0;
+	CHECK(!kll_start(), "no NWA attribute");
+	*reg(0x03da803c) = 0xe4;
+	*reg(0x03d0f008) |= 3;
+	CHECK(!kll_start(), "another route");
+	*reg(0x03d0f008) = 0;
+	*reg(0x928b004) = 1;
+	CHECK(!kll_start(), "mixed bank status");
+	for (unsigned i = 0; i < 4; i++) *reg(0x920b004 + i*0x80000) = 1;
+	CHECK(!kll_start(), "all active");
+	for (unsigned i = 0; i < 4; i++) {
+		*reg(0x920b004 + i*0x80000) = 2;
+		*reg(0x922105c + i*0x80000) = 0x08000018;
+	}
+	CHECK(!kll_start() && !write_count, "incompatible slice geometry, no writes");
+}
+
+static void
+llc_owned(void)
+{
+	llc_prepare(K_OK);
+	CHECK(kll_start() && kll.online && *reg(0x03d0f008) == 0xa0c6318c, "five data IDs, high bits intact");
+	CHECK(*reg(0x93a1058) == 0xfff0000 && *reg(0x93a105c) == 0x10000018 && *reg(0x93a1064) == 0x10000010 &&
+	    *reg(0x93a1f04) == 0x1804 && *reg(0x93a1f20) == 0x1080, "Kona attributes, preserve unrelated bits");
+	CHECK(written(0x0960b000, 3, 0) < written(0x0960c000, 3, 0) &&
+	    written(0x0960c000, 3, 0) < written(0x03d0f008, 0xa0c6318c, 0), "activate before route");
+	CHECK(!hakios_gpu_map_owned(CORE_RING_ADDRESS, 0x80000000, false), "no control page");
+	CHECK(hakios_gpu_map_owned(GPU_ADDRESSES_START, 0x80000000, true) &&
+	    hakios_gpu_map(GPU_ADDRESSES_START+4096, 0x80001000, false) &&
+	    hakios_gpu_map_owned(GPU_ADDRESSES_START+8192, 0x80002000, false), "owned and imported mappings");
+	uint64_t *pte = core_space.last_table;
+	CHECK((pte[0] & (7u << 2)) == 16 && (pte[0] & PTE_READ_ONLY) && !(pte[1] & (7u << 2)) &&
+	    (pte[2] & (7u << 2)) == 16 && !(pte[2] & PTE_READ_ONLY) && kll.pages == 2, "index 4 only on owned pages");
+	CHECK(core_bus_halt(false), "drain");
+	CHECK(written(0x03d0f008, 0xa0000000, 0) < written(0x0960c000, 5, 0) &&
+	    written(0x0960c000, 5, 0) < written(0x0960b000, 5, 0) &&
+	    written(0x0960b000, 5, 0) < written(0x03d0f114, 0, 0), "restore in reverse order under halt");
+	llc_restored();
+}
+
+static void
+llc_alias(void)
+{
+	llc_prepare(K_OK);
+	CHECK(kll_start(), "online");
+	uint64_t v = GPU_ADDRESSES_START, p = 0x80000000;
+	CHECK(hakios_gpu_map_owned(v, p, false) && !hakios_gpu_map(v+4096, p, true) &&
+	    !hakios_gpu_map_owned(v+4096, p, true), "no aliases of a private page");
+	CHECK(hakios_gpu_unmap(v, 4096) && hakios_gpu_map(v, p, false) &&
+	    hakios_gpu_map(v+4096, p, true), "same attribute after release");
+	CHECK(!hakios_gpu_map_owned(v+8192, p, false) && hakios_gpu_unmap(v, 4096) &&
+	    !hakios_gpu_map_owned(v+8192, p, false), "imports pinned to the last alias");
+	CHECK(hakios_gpu_unmap(v+4096, 4096) && hakios_gpu_map_owned(v, p, false), "can reuse after both unmaps");
+	refuse_index = true;
+	CHECK(!hakios_gpu_map_owned(v+4096, p+0x2000000, false), "no tracking memory means no mapping");
+	refuse_index = false;
+	CHECK(hakios_gpu_map(v+4096, p+0x2000000, false) && !hakios_gpu_llc_quarantined(), "no stale tag");
+	gpu_kept = true;
+	*reg(SMMU + smmu_context(&core_space) + SMMU_CB_TLBSTATUS) = 1;
+	CHECK(!hakios_gpu_unmap(v, 4096) && hakios_gpu_llc_quarantined() &&
+	    !hakios_gpu_map(v, p, false) && !hakios_gpu_map_owned(v, p+4096, true), "failed sync blocks new aliases");
+}
+
+static void
+llc_late(void)
+{
+	llc_prepare(K_LATE);
+	CHECK(kll_start() && !core_bus_halt(false) && kll.poisoned && written(0x0960c000, 5, 0) < 0,
+	    "a late combined ACK does not certify the first halt");
+}
+
+static void
+llc_restore_fault(void)
+{
+	llc_prepare(K_RESTORE);
+	CHECK(kll_start() && !core_bus_halt(false) && kll.poisoned && kll.routed && written(0x0960c000, 5, 0) < 0,
+	    "keep slices up if the route could not be returned");
+}
+
+static void
+llc_quiesce(void)
+{
+	llc_prepare(K_OK);
+	CHECK(kll_start(), "online");
+	gpucc.base = GPUCC;
+	gpu.base = gpu.phys;
+	*reg(GPUCC + GPUCC_GX_GDSCR) = GDSC_POWER_ON;
+	*reg(gpu.base + RBBM_GBIF_HALT_ACK) = 1;
+	core_runs = true;
+	hakios_adreno_quiesce();
+	llc_restored();
+}
+
+static void
+llc_rollback(void)
+{
+	for (unsigned i = K_ATTR; i <= K_ROUTE; i++) {
+		llc_prepare((enum cache_fault)i);
+		CHECK(!kll_start(), "fault %u refused", i);
+		llc_restored();
+	}
+}
+
+static void
+llc_stuck(void)
+{
+	llc_prepare(K_DRAIN);
+	CHECK(kll_start() && !core_bus_halt(false) && kll.poisoned && !kll.online && kll.changed &&
+	    written(0x0960c000, 5, 0) < 0 && *reg(0x03d0f008) == 0xa0c6318c, "never disable under in-flight accesses");
+}
+
+static void
+llc_busy(void)
+{
+	llc_prepare(K_DEACT);
+	CHECK(kll_start() && !kll_stop(true) && kll.poisoned && !kll.online && *reg(0x03d0f008) == 0xa0000000 &&
+	    *reg(0x9221064) == 0x10000010 && !kll_start(), "no reconfiguration of a busy slice");
+}
+
 static void
 map_alioth_defaults(void)
 {
@@ -2548,6 +2734,15 @@ main(int argc, char **argv)
 		{ "llc_probe", llc_probe },
 		{ "llc_mixed", llc_mixed },
 		{ "llc_geometry", llc_geometry },
+		{ "llc_policy", llc_policy },
+		{ "llc_owned", llc_owned },
+		{ "llc_alias", llc_alias },
+		{ "llc_late", llc_late },
+		{ "llc_restore_fault", llc_restore_fault },
+		{ "llc_quiesce", llc_quiesce },
+		{ "llc_rollback", llc_rollback },
+		{ "llc_stuck", llc_stuck },
+		{ "llc_busy", llc_busy },
 		{ "dvfs_top", dvfs_top }, { "dvfs_top_60", dvfs_top_60 },
 		{ "dvfs_top_default", dvfs_top_default }, { "dvfs_top_off", dvfs_top_off },
 		{ "dvfs_top_bad", dvfs_top_bad },

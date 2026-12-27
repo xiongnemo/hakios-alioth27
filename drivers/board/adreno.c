@@ -1465,6 +1465,34 @@ space_next(struct gpu_space *space, uint64_t *entry, bool make)
 	return table;
 }
 
+/* Serialize these counts with the same GPU lock as the page-table edits.
+ * A client can pass its mapping of a private BO back as imported memory.
+ * Count by physical page across all clients, not by handle. One 16 KiB
+ * chunk covers 32 MiB of addresses. Allocate only in the experiment.
+ * Chunks stay with the page tables for the boot. */
+#define KLL_PAGES_PER_CHUNK 8192u
+#define KLL_OWNED 0x8000u
+#define KLL_INDEX (4ull << 2)
+static uint16_t *kll_refs[2048];    /* 36-bit PA */
+static bool kll_mapping, kll_tlb_failed;
+static bool
+kll_ref(uint64_t phys, bool owned, bool add)
+{
+	if ((phys & 4095) || (phys >> 36)) return false;
+	uint16_t **chunk = &kll_refs[phys >> 25];
+	if (!*chunk && add) *chunk = kalloc_type(uint16_t, KLL_PAGES_PER_CHUNK, Z_WAITOK | Z_ZERO);
+	if (!*chunk) return false;
+	uint16_t *r = &(*chunk)[(phys >> 12) % KLL_PAGES_PER_CHUNK];
+	if (add) {
+		if (kll_tlb_failed || (owned && *r) || *r >= KLL_OWNED - 1) return false;
+		*r = owned ? KLL_OWNED : *r + 1u;
+	} else {
+		if (!*r || (*r == KLL_OWNED) != owned) return false;
+		*r = owned ? 0 : *r - 1;
+	}
+	return true;
+}
+
 /* One 4K page; with phys and attributes 0, none there any more (an address without tables had none: none are made for it). */
 static bool
 space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t attributes)
@@ -1495,7 +1523,20 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 		space->last_entry = NULL;
 		return unmap;
 	}
-	level3[address >> 12 & 0x1ff] = unmap ? 0 : phys | attributes | PTE_PAGE;
+	uint64_t *leaf = &level3[address >> 12 & 0x1ff];
+	if (kll_mapping && !space->context && address >= 0x20000000ull && address < 0x100000000ull) {
+		if (unmap) {
+			if (*leaf && !kll_ref(*leaf & PTE_ADDRESS, (*leaf & KLL_INDEX) != 0, false)) {
+				kll_tlb_failed = true;
+				return false;
+			}
+		} else if (*leaf || !kll_ref(phys, (attributes & KLL_INDEX) != 0, true)) {
+			space->map_failure = "llc-conflict";
+			space->table_kr = 0;
+			return false;
+		}
+	}
+	*leaf = unmap ? 0 : phys | attributes | PTE_PAGE;
 	space_changed(space, level3);
 	return true;
 }
@@ -1585,6 +1626,8 @@ space_stream(struct gpu_space *space, uint32_t match, uint32_t stream)
 
 /* the 3D core's entry of the stream table matches its second stream too (space_on) */
 static bool core_takes_stream1;
+#define KLL_NWA 0xe4u
+static bool kll_mair; /* index 4 in context zero only, before enabling translations */
 
 /* Give a context our tables and send a stream through it; `match` is the entry of the stream table to use. */
 static bool
@@ -1606,7 +1649,7 @@ space_on(struct gpu_space *space, uint32_t match, uint32_t stream)
 	put(&smmu, "cb ttbr1, low", context + SMMU_CB_TTBR1, 0);
 	put(&smmu, "cb ttbr1, high", context + SMMU_CB_TTBR1 + 4, 0);
 	put(&smmu, "cb mair0", context + SMMU_CB_MAIR0, SMMU_MAIR0);
-	put(&smmu, "cb mair1", context + SMMU_CB_MAIR1, 0);
+	put(&smmu, "cb mair1", context + SMMU_CB_MAIR1, !space->context && kll_mair ? KLL_NWA : 0);
 	put(&smmu, "cb fsr", context + SMMU_CB_FSR, SMMU_FSR_ALL);
 	put(&smmu, "cb tlbiasid", context + SMMU_CB_TLBIASID, space->context);
 	put(&smmu, "cb tlbsync", context + SMMU_CB_TLBSYNC, 1);
@@ -3002,7 +3045,7 @@ kll_map(void)
 	if (!kll_bc) kll_bc = ml_io_map(KLL_BCAST, 0x31000);
 	if (!kll_bank[0] || !kll_bc) return false;
 	uint32_t version = rd(kll_bc + KLL_VERSION), count = rd(kll_bank[0] + KLL_STATUS) >> 28;
-	printf("gpu-llc: hw=%#x banks=%u\n", version, count);
+	hakios_say("gpu-llc: hw=%#x banks=%u\n", version, count);
 	if ((version >> 16) != 0x0200 || count != KLL_BANKS) return false;
 	for (unsigned i = 1; i < KLL_BANKS; i++) {
 		if (!kll_bank[i]) kll_bank[i] = ml_io_map(KLL_BANK(i), 0x31000);
@@ -3017,19 +3060,19 @@ kll_probe(void)
 	uint32_t option = 0;
 	if (!PE_parse_boot_argn("gpu_llc_probe", &option, sizeof(option)) || option != 1) return;
 	if (!kll_layout() || !kll_map()) {
-		printf("gpu-llc: read-only probe refused\n");
+		hakios_say("gpu-llc: read-only probe refused\n");
 		return;
 	}
 	vm_offset_t cb = smmu.base + smmu_context(&core_space);
 	uint32_t route = rd(gbif.base + GBIF_SCACHE_CNTL1);
-	printf("gpu-llc: read-only gbif=%#x/%#x cb0 tcr=%#x mair=%#x/%#x\n", rd(gbif.base + GBIF_SCACHE_CNTL0),
+	hakios_say("gpu-llc: read-only gbif=%#x/%#x cb0 tcr=%#x mair=%#x/%#x\n", rd(gbif.base + GBIF_SCACHE_CNTL0),
 	    route, rd(cb + SMMU_CB_TCR), rd(cb + SMMU_CB_MAIR0), rd(cb + SMMU_CB_MAIR1));
 	struct kll_snapshot first, s;
 	bool stable = true, idle = true;
 	kll_read(kll_bank[0], &first);
 	for (unsigned i = 0; i < KLL_BANKS; i++) {
 		kll_read(kll_bank[i], &s);
-		printf("gpu-llc: bank=%u ctrl=%#x/%#x state=%u/%u a0=%#x/%#x a1=%#x/%#x dis=%#x pcb=%#x wrsc=%#x\n",
+		hakios_say("gpu-llc: bank=%u ctrl=%#x/%#x state=%u/%u a0=%#x/%#x a1=%#x/%#x dis=%#x pcb=%#x wrsc=%#x\n",
 		    i, s.control[0], s.control[1], s.state[0], s.state[1], s.a0[0], s.a0[1], s.a1[0], s.a1[1],
 		    s.dis, s.pcb, s.wrsc);
 		idle &= s.state[0] == 2 && s.state[1] == 2 && !((s.control[0] | s.control[1]) & 1u);
@@ -3037,7 +3080,188 @@ kll_probe(void)
 	}
 	kll_read(kll_bank[0], &s);
 	stable &= !memcmp(&first, &s, sizeof(s)) && rd(gbif.base + GBIF_SCACHE_CNTL1) == route;
-	printf("gpu-llc: read-only uniform=%u inactive=%u\n", stable, idle);
+	hakios_say("gpu-llc: read-only uniform=%u inactive=%u\n", stable, idle);
+}
+
+/*
+ * Boot-arg gpu_llc=1 tries the K40 GPU cache for driver-owned write-combined buffers only (off by default).
+ * First inspect the idle banks in a different boot with gpu_llc_probe=1.
+ * No overrides of the XBL page-walk route, no changes to CPU mappings,
+ * the ring, fences, scanout, imported memory, or any other context.
+ * Kona llcc-kona.c and llcc-slice.c, adreno_a6xx.c's SMMU-v500 branch,
+ * io-pgtable-arm.c's LLC_NWA (outer cacheable, inner non-cacheable).
+ */
+static struct {
+	struct kll_snapshot saved;
+	uint32_t route, started;
+	bool changed, routed, online, poisoned;
+	uint64_t pages;
+} kll;
+
+/*
+ * gpu_cached=1 uses ordinary CPU cacheable buffers and rules out the private-page experiment.
+ * llcc=1 or 2 selects the independent CPU cache experiment and excludes GPU slice ownership.
+ */
+static bool
+kll_requested(void)
+{
+	uint32_t value = 0;
+	if (!PE_parse_boot_argn("gpu_llc", &value, sizeof(value)) || value != 1) return false;
+	if (PE_parse_boot_argn("gpu_llc_probe", &value, sizeof(value)) ||
+	    (PE_parse_boot_argn("adreno_dirty", &value, sizeof(value)) && value) ||
+	    (PE_parse_boot_argn("adreno_protect", &value, sizeof(value)) && !value) ||
+	    (PE_parse_boot_argn("adreno_blind", &value, sizeof(value)) && value) ||
+	    (PE_parse_boot_argn("gpu_cached", &value, sizeof(value)) && value) ||
+	    (PE_parse_boot_argn("gpu_recover", &value, sizeof(value)) && value) ||
+	    (PE_parse_boot_argn("llcc", &value, sizeof(value)) && value)) {
+		hakios_say("gpu-llc: conflicting arguments, off\n");
+		return false;
+	}
+	return true;
+}
+
+static bool
+kll_uniform(const struct kll_snapshot *want)
+{
+	struct kll_snapshot have;
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		kll_read(kll_bank[i], &have);
+		if (memcmp(&have, want, sizeof(have))) return false;
+	}
+	return true;
+}
+
+/* Change just the bits of slices 11 and 12. Even a rollback must
+ * preserve changes to other clients since the original snapshot. */
+static bool
+kll_bits(uint32_t regno, uint32_t value)
+{
+	uint32_t old = rd(kll_bank[0] + regno);
+	for (unsigned i = 1; i < KLL_BANKS; i++) {
+		if (rd(kll_bank[i] + regno) != old) return false;
+	}
+	uint32_t next = (old & ~KLL_SLICES) | (value & KLL_SLICES);
+	if (old != next) wr(kll_bc + regno, next);
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		if (rd(kll_bank[i] + regno) != next) return false;
+	}
+	return true;
+}
+
+static bool
+kll_slice(unsigned id, bool on)
+{
+	uint32_t op = on ? 2u : 4u;
+	wr(kll_bc + KLL_ACT(id), op | 1u);
+	wr(kll_bc + KLL_ACT(id), op);
+	for (unsigned n = 0; n < 200; n++) {
+		bool all = true;
+		for (unsigned i = 0; i < KLL_BANKS; i++) {
+			all &= (rd(kll_bank[i] + KLL_STATE(id)) & 3u) == (on ? 1u : 2u);
+		}
+		if (all) return true;
+		spin_us(5);
+	}
+	hakios_say("gpu-llc: slice=%u on=%u timed out\n", id, on);
+	return false;
+}
+
+static void
+kll_attrs(const struct kll_snapshot *values)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		wr(kll_bc + KLL_A1(11 + i), values->a1[i]);
+		wr(kll_bc + KLL_A0(11 + i), values->a0[i]);
+	}
+}
+
+/* Never take a cache away from an unconfirmed bus or rewrite the
+ * configuration of a slice whose deactivation has not completed. */
+static bool
+kll_stop(bool drained)
+{
+	if (!kll.changed || kll.poisoned) return !kll.poisoned;
+	kll.online = kll_mapping = false;
+	if (!drained) goto fault;
+	if (kll.routed) {
+		uint32_t now = rd(gbif.base + GBIF_SCACHE_CNTL1);
+		if (now != kll.route && now != ((kll.route & ~KLL_ID_MASK) | KLL_IDS)) goto fault;
+		if (now != kll.route) wr(gbif.base + GBIF_SCACHE_CNTL1, kll.route);
+		if (rd(gbif.base + GBIF_SCACHE_CNTL1) != kll.route) goto fault;
+		kll.routed = false;
+	}
+	while (kll.started) {
+		unsigned i = kll.started - 1;
+		if (!kll_slice(11 + i, false)) goto fault;
+		wr(kll_bc + KLL_ACT(11 + i), kll.saved.control[i]);
+		kll.started--;
+	}
+	if (!kll_bits(KLL_WRSC, kll.saved.wrsc) || !kll_bits(KLL_PCB, kll.saved.pcb)) goto fault;
+	kll_attrs(&kll.saved);
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		struct kll_snapshot now;
+		kll_read(kll_bank[i], &now);
+		now.wrsc &= KLL_SLICES;
+		now.pcb &= KLL_SLICES;
+		now.dis &= KLL_SLICES;
+		struct kll_snapshot old = kll.saved;
+		old.wrsc &= KLL_SLICES;
+		old.pcb &= KLL_SLICES;
+		old.dis &= KLL_SLICES;
+		if (memcmp(&old, &now, sizeof(now))) goto fault;
+	}
+	kll.changed = false;
+	hakios_say("gpu-llc: restored=1 route=%#x inactive=2/2 pages=%llu\n", kll.route, kll.pages);
+	return true;
+fault:
+	kll.poisoned = true;
+	hakios_say("gpu-llc: restored=0 drained=%u started=%u quarantine=1\n", drained, kll.started);
+	return false;
+}
+
+static bool
+kll_start(void)
+{
+	if (!kll_mair || kll.changed || kll.poisoned || kll_tlb_failed || !kll_layout() || !kll_map()) return false;
+	vm_offset_t cb = smmu.base + smmu_context(&core_space);
+	if (!(rd(cb + SMMU_CB_SCTLR) & 1) || rd(cb + SMMU_CB_MAIR0) != SMMU_MAIR0 ||
+	    rd(cb + SMMU_CB_MAIR1) != KLL_NWA || rd(cb + SMMU_CB_TCR) != SMMU_TCR_39_BITS) return false;
+
+	struct kll_snapshot *pre = &kll.saved;
+	kll_read(kll_bank[0], pre);
+	kll.route = rd(gbif.base + GBIF_SCACHE_CNTL1);
+	if ((kll.route & KLL_ID_MASK) || (pre->dis & KLL_SLICES) || !kll_uniform(pre)) return false;
+	struct kll_snapshot next = *pre;
+	for (unsigned i = 0; i < 2; i++) {
+		next.a0[i] = 0x0fff0000;
+		next.a1[i] = i ? 0x10000010 : 0x10000018;
+		if (pre->state[i] != 2 || (pre->control[i] != 0 && pre->control[i] != 4)) return false;
+		if ((pre->a0[i] || pre->a1[i]) && (pre->a0[i] != next.a0[i] || pre->a1[i] != next.a1[i])) return false;
+	}
+	next.pcb |= KLL_SLICES;
+	next.wrsc = (next.wrsc & ~KLL_SLICES) | (1u << 12);
+	if (rd(gbif.base + GBIF_SCACHE_CNTL1) != kll.route || !kll_uniform(pre)) return false;
+	kll.changed = true;
+	kll.pages = 0;
+	kll_attrs(&next);
+	if (!kll_bits(KLL_PCB, next.pcb) || !kll_bits(KLL_WRSC, next.wrsc) || !kll_uniform(&next)) goto undo;
+	for (unsigned i = 0; i < 2; i++) {
+		kll.started = i + 1;
+		if (!kll_slice(11 + i, true)) goto undo;
+		next.state[i] = 1;
+		next.control[i] = 2;
+	}
+	if (!kll_uniform(&next) || rd(gbif.base + GBIF_SCACHE_CNTL1) != kll.route) goto undo;
+	kll.routed = true;
+	wr(gbif.base + GBIF_SCACHE_CNTL1, kll.route | KLL_IDS);
+	if (rd(gbif.base + GBIF_SCACHE_CNTL1) != (kll.route | KLL_IDS)) goto undo;
+	kll.online = kll_mapping = true;
+	hakios_say("gpu-llc: active=1 banks=4 slices=11/12 route=%#x cb0 mair1=%#x private only\n", kll.route | KLL_IDS, KLL_NWA);
+	return true;
+undo:
+	/* The CP has not started and no buffer has used the new index. */
+	kll_stop(true);
+	return false;
 }
 
 static bool
@@ -3075,6 +3299,8 @@ step_core_space(void)
 	to_memory(core_sqe.memory, core_sqe.size);
 
 	announce("give the SMMU's context 0 these tables and send the 3D core's requests (stream 0) through it");
+	kll_mair = GPU_IS_A650 && alioth_board(hakios_board()) && gpu_profile->chip_id == 0x06050002 &&
+	    smmu.phys == 0x03da0000 && smmu.size == 0x10000 && kll_requested();
 	core_space_is_on = true;
 	if (!space_on(&core_space, CORE_MATCH, CORE_STREAM)) {
 		return false;
@@ -3098,6 +3324,10 @@ step_core_space(void)
 	get(&gpu, "rbbm_status", RBBM_STATUS);
 	if (space_faulted(&core_space)) return false;
 	kll_probe();
+	if (kll_mair && !kll_start()) {
+		hakios_say("gpu-llc: refused, active=0 quarantine=%u\n", kll.poisoned);
+		if (kll.poisoned) return false;
+	}
 	return true;
 }
 
@@ -3713,11 +3943,18 @@ core_bus_halt(bool for_good)
 	for (int i = 0; i < 10000 && !(rd(gbif.base + GBIF_HALT_ACK) & 1); i++) {
 		spin_us(10);
 	}
+	if (kll.changed && !(rd(gbif.base + GBIF_HALT_ACK) & 1)) {
+		hakios_say("gpu-llc: first halt ack missing\n");
+		acknowledged = false;
+	}
 	wr(gbif.base + GBIF_HALT, 2);
 	for (int i = 0; i < 10000 && !(rd(gbif.base + GBIF_HALT_ACK) & 2); i++) {
 		spin_us(10);
 	}
 	acknowledged &= (rd(gbif.base + GBIF_HALT_ACK) & 3) == 3;
+	/* The lease ends under the halt, never while transactions can restart.
+	 * GPU recovery is incompatible with the lease and was rejected up front. */
+	if (kll.changed && !kll.poisoned && !kll_stop(acknowledged)) acknowledged = false;
 	if (!for_good) {
 		wr(gbif.base + GBIF_HALT, 0);
 	}
@@ -3745,6 +3982,7 @@ gpu_block_stop(void)
 		    core_stuck ? ", the 3D core's side too, and stays so" : " and let go again", rd(gpu.base + RBBM_GBIF_HALT_ACK),
 		    rd(gbif.base + GBIF_HALT_ACK));
 	}
+	if (kll.changed && !kll.poisoned) kll_stop(!core_runs && core_is_on && !gpu_gx_lost);
 	if (core_is_on) {
 		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << 31);
 		core_is_on = false;
@@ -3799,6 +4037,12 @@ gpu_block_stop(void)
 	if (core_space_is_on) {
 		space_faulted(&core_space);
 		space_off(&core_space, CORE_MATCH);
+		if (kll_mair) {
+			vm_offset_t regno = smmu.base + smmu_context(&core_space) + SMMU_CB_MAIR1;
+			wr(regno, 0);
+			hakios_say("gpu-llc: cb0 off mair1=%#x\n", rd(regno));
+			kll_mair = false;
+		}
 		core_space_is_on = core_runs = false;
 	}
 	/*
@@ -3852,6 +4096,7 @@ hakios_adreno_quiesce(void)
 		wr(gmu.base + GMU_CM3_SYSRESET, 1);
 		gmu_runs = false;
 	}
+	if (kll.changed && !kll.poisoned && !core_runs && core_is_on && !gpu_gx_lost) kll_stop(true);
 	if (core_runs) {
 		/*
 		 * (only while the 3D core has its power: a stop that a panic cut short after gx_off() leaves core_runs set, and a
@@ -3883,6 +4128,10 @@ hakios_adreno_quiesce(void)
 		wr(smmu.base + SMMU_SMR(CORE_MATCH), 0);
 		wr(smmu.base + SMMU_S2CR(CORE_MATCH), SMMU_S2CR_FAULT);
 		wr(smmu.base + smmu_context(&core_space) + SMMU_CB_SCTLR, 0);
+		if (kll_mair) {
+			wr(smmu.base + smmu_context(&core_space) + SMMU_CB_MAIR1, 0);
+			kll_mair = false;
+		}
 		core_space_is_on = false;
 	}
 	if (second_space_is_on) {
@@ -4285,6 +4534,29 @@ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
 }
 
+bool
+hakios_gpu_llc_quarantined(void)
+{
+	return kll_tlb_failed;
+}
+
+/* Only BoardGPU's own allocations use this entry. No user flag can
+ * opt an imported, shared or scanout page into a second memory type. */
+bool
+hakios_gpu_map_owned(uint64_t address, uint64_t phys, bool read_only)
+{
+	if (!kll.online) return hakios_gpu_map(address, phys, read_only);
+	if (address < GPU_ADDRESSES_START || address >= GPU_ADDRESSES_START + GPU_ADDRESSES_SIZE ||
+	    ((address | phys) & 4095) || !pmap_valid_page((ppnum_t)(phys >> PAGE_SHIFT))) {
+		core_space.map_failure = "llc-page";
+		core_space.table_kr = 0;
+		return false;
+	}
+	if (!space_map(&core_space, address, phys, PTE_CORE | KLL_INDEX | (read_only ? PTE_READ_ONLY : 0))) return false;
+	if (++kll.pages == 1) hakios_say("gpu-llc: first owned mapping attr=4\n");
+	return true;
+}
+
 /* Called before rollback, with the GPU lock held. A missing physical segment never called the mapper. */
 void
 hakios_gpu_map_reason(char *out, unsigned room, bool no_page)
@@ -4305,7 +4577,7 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 	uint32_t context = smmu_context(&core_space);
 
 	for (uint64_t offset = 0; offset < size; offset += 4096) {
-		space_map(&core_space, address + offset, 0, 0);
+		if (!space_map(&core_space, address + offset, 0, 0) && kll_mapping) return false;
 	}
 	space_commit(&core_space);
 	if (!gpu_kept) {
@@ -4318,6 +4590,7 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 		spin_us(10);
 	}
 	if (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1) {
+		if (kll_mapping) kll_tlb_failed = true;
 		printf("adreno: gpu: the SMMU's TLB did not say it had forgotten %#llx..%#llx: the 3D core may yet reach them, and they "
 		    "stay its own\n", address, address + size);
 		return false;
@@ -4744,7 +5017,7 @@ hakios_gpu_recover(void)
 	uint32_t fence_status;
 
 	alioth_runtime_fault();
-	if (!gpu_kept || !gpu_recover || gpu_gx_lost || dvfs_blocked) {
+	if (!gpu_kept || !gpu_recover || gpu_gx_lost || dvfs_blocked || kll.changed || kll.poisoned) {
 		return false;
 	}
 	if (gpu_recoveries >= GPU_RECOVERIES) {
