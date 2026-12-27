@@ -260,13 +260,16 @@ alioth_precedence(void)
 		bt6390_host_or_step(step_init, host_init);
 		CHECK(steps == i + 1 && !reads && !log_text[0], "step owns %s", boot_args);
 	}
+	boot_args = "bt=2 bt_handoff=0";
+	bt6390_host_or_step(step_init, host_init);
+	CHECK(!hosts && logged("bt_handoff=0, no controller handoff") && !reads && !publications && !pipe_ready && !controller && !registered.ctl_connect,
+	    "the host is not given an uninitialised controller");
 	boot_args = "bt=2";
 	bt6390_host_or_step(step_init, host_init);
-	CHECK(!hosts && logged("bt=2 unavailable") && !reads && !publications && !pipe_ready && !controller && !registered.ctl_connect,
-	    "the host is not given an uninitialised controller");
+	CHECK(hosts == 1 && !reads, "bt=2 alone reaches the separate hardware gate");
 	boot_args = "bt=2 bt_handoff=1";
 	bt6390_host_or_step(step_init, host_init);
-	CHECK(hosts == 1 && !reads, "only this explicit combination reaches the separate hardware gate");
+	CHECK(hosts == 2 && !reads, "and as it was asked for before");
 }
 
 /* As bluetoothd would open H4BC. Use the arm64 option values, independent of the driver's defines. */
