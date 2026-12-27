@@ -18,18 +18,20 @@ QEMU 上启动。这个仓库是 HakiOS 的副本，带完整历史：
 
 ## 截图
 
-Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日，画面由手机的 GPU 绘制。
+Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日和 28 日，画面由手机的 GPU 绘制。
 
 <table>
   <tr>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-lock-screen-2026-12-27.jpg" width="250" alt="Redmi K40 上的 iOS 27.2 锁屏"></td>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-home-screen-2026-12-27.jpg" width="250" alt="Redmi K40 上的 iOS 27.2 主屏幕"></td>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-calculator-2026-12-27.jpg" width="250" alt="Redmi K40 上 iOS 27.2 的计算器"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-lock-screen-2026-12-27.jpg" width="195" alt="Redmi K40 上的 iOS 27.2 锁屏"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-home-screen-2026-12-27.jpg" width="195" alt="Redmi K40 上的 iOS 27.2 主屏幕"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-calculator-2026-12-27.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的计算器"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-about-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的「关于本机」"></td>
   </tr>
   <tr>
-    <td width="33%">锁屏。</td>
-    <td width="33%">主屏幕。两个白色方块是「备忘录」和「日历」小组件，一直是空白的，还没解决。</td>
-    <td width="33%">计算器。</td>
+    <td width="25%">锁屏。</td>
+    <td width="25%">主屏幕。两个白色方块是「备忘录」和「日历」小组件，一直是空白的，还没解决。</td>
+    <td width="25%">计算器。</td>
+    <td width="25%">设置 > 通用 > 关于本机。系统把这台手机当成 iPhone 11。目前在内存里运行，所以没有容量可显示；序列号已遮住。</td>
   </tr>
 </table>
 
@@ -43,7 +45,7 @@ Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日，画面由手机的 GPU 绘�
 | 启动 | 从内存启动，内核启动后约一分钟到锁屏。 |
 | 触摸 | 能用。 |
 | GPU（Adreno 650）、Metal | 能用，走的是 HakiOS 自己的 Metal 驱动 Arcturus Engine。用我们的 [System Check](https://github.com/xiongnemo/ios-system-check) 跑 Metal 测试：133 项通过，0 项失败，5 项跳过。频率按负载在 305 到 670 MHz 之间自动调节，发热时会降频。 |
-| 流畅度 | 屏幕按 60 Hz 运行。着色器准备好之后，解锁和滚动有 59 到 60 帧；App 第一次打开时要编译着色器，会慢一些，而且每次重启后都要重新编译。120 Hz（`alioth_panel=120`，默认关闭）目前只跑过一轮：12 月 28 日，连续运行 5 分钟，结束时自动回到 60 Hz；动画大多有 115 到 120 帧，打开计算器和返回主屏幕是 91 到 96 帧。还没有人亲眼看过屏幕在 120 Hz 下的样子。 |
+| 流畅度 | 屏幕按 60 Hz 运行。着色器准备好之后，解锁和滚动有 59 到 60 帧；App 第一次打开时要编译着色器，会慢一些，而且每次重启后都要重新编译。120 Hz（`alioth_panel=120`，默认关闭）目前跑过两轮：12 月 28 日，每轮 5 分钟，第二轮同时开着 Wi-Fi、声音、传感器和亮度调节，结束时都自动回到 60 Hz；动画大多有 115 到 120 帧，打开计算器和返回主屏幕是 91 到 96 帧。还没有人亲眼看过屏幕在 120 Hz 下的样子。 |
 | 屏幕亮度 | 能用，可以在控制中心调，也能自动调节；默认关闭。 |
 | CPU 频率和发热 | 能用：最高 2419 和 2841 MHz，按负载调节，手机发热时会降频。 |
 | 电量 | 真实电量，读自手机的电量计。 |

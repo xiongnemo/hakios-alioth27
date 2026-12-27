@@ -19,18 +19,20 @@ screenshots of the phone below.
 
 ## Screenshots
 
-iOS 27.2 on a Redmi K40, 27 December 2026, drawn by the phone's GPU.
+iOS 27.2 on a Redmi K40, 27 and 28 December 2026, drawn by the phone's GPU.
 
 <table>
   <tr>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-lock-screen-2026-12-27.jpg" width="250" alt="iOS 27.2 lock screen on the Redmi K40"></td>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-home-screen-2026-12-27.jpg" width="250" alt="iOS 27.2 home screen on the Redmi K40"></td>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-calculator-2026-12-27.jpg" width="250" alt="Calculator on iOS 27.2 on the Redmi K40"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-lock-screen-2026-12-27.jpg" width="195" alt="iOS 27.2 lock screen on the Redmi K40"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-home-screen-2026-12-27.jpg" width="195" alt="iOS 27.2 home screen on the Redmi K40"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-calculator-2026-12-27.jpg" width="195" alt="Calculator on iOS 27.2 on the Redmi K40"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-about-2026-12-28.jpg" width="195" alt="Settings, General, About on iOS 27.2 on the Redmi K40"></td>
   </tr>
   <tr>
-    <td width="33%">The lock screen.</td>
-    <td width="33%">The home screen. The two white squares are the Notes and Calendar widgets, which stay empty: not solved yet.</td>
-    <td width="33%">Calculator.</td>
+    <td width="25%">The lock screen.</td>
+    <td width="25%">The home screen. The two white squares are the Notes and Calendar widgets, which stay empty: not solved yet.</td>
+    <td width="25%">Calculator.</td>
+    <td width="25%">Settings > General > About. The system takes the phone for an iPhone 11. It runs from RAM, so there is no storage to show; the serial number is covered.</td>
   </tr>
 </table>
 
@@ -44,7 +46,7 @@ only: nothing is written to the phone, nothing is kept over a reboot, and the re
 | Boot | To the lock screen in about a minute after the kernel starts, from RAM. |
 | Touch | Works. |
 | GPU (Adreno 650), Metal | Works, through the Arcturus Engine, HakiOS's own Metal driver. The Metal tests of our app [System Check](https://github.com/xiongnemo/ios-system-check): 133 passed, 0 failed, 5 skipped. Its speed follows the load, 305 to 670 MHz, and is held back when it gets warm. |
-| Smoothness | The screen runs at 60 Hz. Unlocking and scrolling run at 59 to 60 frames a second once the shaders are there; an app's first opening is slower while they are compiled, and they are compiled again after every boot. 120 Hz (`alioth_panel=120`, off unless asked for): one run so far, on 28 December, held for five minutes and went back to 60 Hz by itself; what moved ran at 115 to 120 frames a second, opening the calculator and going back home at 91 to 96. Nobody has looked at the panel at 120 Hz yet. |
+| Smoothness | The screen runs at 60 Hz. Unlocking and scrolling run at 59 to 60 frames a second once the shaders are there; an app's first opening is slower while they are compiled, and they are compiled again after every boot. 120 Hz (`alioth_panel=120`, off unless asked for): two runs so far, on 28 December, of five minutes each, the second with Wi-Fi, sound, sensors and brightness on; both went back to 60 Hz by themselves; what moved ran at 115 to 120 frames a second, opening the calculator and going back home at 91 to 96. Nobody has looked at the panel at 120 Hz yet. |
 | Brightness | Works, from Control Center and by itself; off unless asked for. |
 | CPU speeds and heat | Work: up to 2419 and 2841 MHz, by load, held back when the phone gets warm. |
 | Battery | The real charge, from the phone's fuel gauge. |
