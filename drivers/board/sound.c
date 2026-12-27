@@ -1,6 +1,6 @@
 /*
- * The sound, step 3: what the audio DSP's services are told so that the speakers play. Which TDM
- * interface and pins the amplifiers are on is the board's speaker { }; nothing here happens
+ * The sound, step 3: what the audio DSP's services are told so that the speakers play. Which TDM or
+ * MI2S interface and pins the amplifiers are on is the board's speaker { }; nothing here happens
  * unless boot-arg sound=N asks for it, with adsp=1 (board/adsp.c), which starts the DSP and
  * calls hakios_sound_dsp_up() once its audio services are up.
  *
@@ -45,6 +45,19 @@
  *            Amplifiers given up on (one would not start, or reported a fault, or did not answer)
  *            may not have been seen to power down (board/speaker.c tries again, every 200 ms): from
  *            then on until the run ends the DSP is sent silence in place of what Darwin plays.
+ *
+ * On a board with two CS35L41 (feature speaker-cs35l41, board/speaker_cs35l41.h; from the 16.5 port of the
+ * Redmi K40) the levels are the same and these differ:
+ *   - the interface is an MI2S one: no group; the port (*_MI2S_RX, AFE 0x1000 and up) with stereo of 16
+ *     bits on one data line, its word select the SoC's, its bit clock 48000 x 16 x 2 = 1.536 MHz
+ *   - the chips' own DSPs protect the speakers. sound=3 plays the tone for one second and at the level the
+ *     amplifiers start at (-40 dB, whatever sound_below says). sound=4 plays 12 dB under full scale at
+ *     the loudest where both speakers' calibration is there and sound_below says nothing else; where it
+ *     is not, never louder than 30 dB under. The guard goes on as well, without a gain unless sound_gain asks
+ *   - amplifiers given up on are held in reset, and set up again from the beginning the next time Darwin
+ *     plays: after 2, 10 and 60 s where that fails, then every five minutes
+ *   - they take longer to start than the DSP has queued: amp_lead_ms=N (default 40 there, 0 elsewhere; 200
+ *     at most) milliseconds of silence go out first, and are won back from later silence
  *
  * The numbers are Android's own, from the phone's live device tree (qcom,msm-dai-tdm-pri-rx and
  * its port, the pins pri_tdm_*_active), its mixer paths (the speaker: PRI_TDM_RX_0 at 48 kHz,
@@ -99,7 +112,10 @@ extern lck_mtx_t hakios_smmu_lock;
 static LCK_GRP_DECLARE(sound_lock_group, "hakios-sound");
 static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up or taken down */
 
-static uint32_t level, seconds = 3, below = 240, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
+#define BRING_UP_BELOW          240             /* 30 dB: the loudest until something says that louder is safe */
+static uint32_t level, seconds = 3, below = BRING_UP_BELOW, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
+static bool cirrus;                     /* the amplifiers are CS35L41, on an MI2S interface (the board's "speaker-cs35l41") */
+#define ZERO_DB                 (cirrus ? "full scale" : "Android's level")     /* what `below' is under */
 static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
 static char last_write[96] = "nothing written";
 
@@ -163,20 +179,23 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 	wr(b->base + offset, value);
 }
 
-/* ---- the TDM pins ------------------------------------------------------------------------------------- */
+/* ---- the sound's pins ------------------------------------------------------------------------------------- */
 
-static struct block tlmm = { "pin controller", 0, 0x100000 };   /* where: the SoC file's pins { }, at the start */
-#define GPIO_CFG(n)             (0x1000u * (n))         /* [1:0] pull, [5:2] function, [8:6] drive (mA / 2 - 1), [9] output */
-#define GPIO_IO(n)              (0x1000u * (n) + 4)     /* bit 0 in, bit 1 out */
-#define CFG_8MA                 (3u << 6)
-#define CFG_OUTPUT              (1u << 9)
+static struct block tlmm = { "pin controller", 0, 0x100000 };   /* where, and how much: the SoC file's pins { }, at the start */
+#define HAKIOS_TLMM             0       /* (GPIO_CFG() and GPIO_IO() are offsets in that block here, for get() and put()) */
+#include "tlmm.h"
+#define PIN_CFG(n)              ((uint32_t)GPIO_CFG(n))
+#define PIN_IO(n)               ((uint32_t)GPIO_IO(n))
+#define CFG_8MA                 CFG_DRIVE_MA(8)
 
 /*
- * The sound's four pins. Which pins of the SoC they are, and which of a pin's functions is the sound's,
- * is the board file's speaker { } (sound_pins in this order, sound_function); what each is set to is
- * Android's active state for them.
+ * The sound's four pins (an MI2S interface's three: without data in). Which pins of the SoC they are, and which
+ * of a pin's functions is the sound's, is the board file's speaker { } (sound_pins in this order, sound_function,
+ * data_function); what each is set to is Android's active state for them.
  */
 #define TDM_PINS                4
+#define DATA_IN                 2
+#define DATA_OUT                3
 static struct {
 	unsigned pin;
 	char name[32];                  /* "gpioN (bit clock)" */
@@ -191,6 +210,21 @@ static struct {
 static uint32_t found_cfg[TDM_PINS], found_io[TDM_PINS];
 static bool pins_taken;
 
+static bool
+pin_there(unsigned i)
+{
+	return !(cirrus && i == DATA_IN);
+}
+
+/* a pin's function as its register has it */
+static uint32_t
+pin_function(unsigned i)
+{
+	const struct hakios_board *b = hakios_board();
+
+	return CFG_FUNCTION(i == DATA_OUT && b->speaker.data_function != 0 ? b->speaker.data_function : b->speaker.sound_function);
+}
+
 static void
 pins_on(void)
 {
@@ -199,13 +233,17 @@ pins_on(void)
 		snprintf(tdm_pins[i].name, sizeof(tdm_pins[i].name), "gpio%u (%s)", tdm_pins[i].pin, tdm_pins[i].what);
 	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
-		found_cfg[i] = get(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin));
-		found_io[i] = get(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin));
+		if (pin_there(i)) {
+			found_cfg[i] = get(&tlmm, tdm_pins[i].name, PIN_CFG(tdm_pins[i].pin));
+			found_io[i] = get(&tlmm, tdm_pins[i].name, PIN_IO(tdm_pins[i].pin));
+		}
 	}
 	pins_taken = true;
 	for (unsigned i = 0; i < TDM_PINS; i++) {
-		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), tdm_pins[i].io);
-		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), tdm_pins[i].cfg | (uint32_t)hakios_board()->speaker.sound_function << 2);
+		if (pin_there(i)) {
+			put(&tlmm, tdm_pins[i].name, PIN_IO(tdm_pins[i].pin), tdm_pins[i].io);
+			put(&tlmm, tdm_pins[i].name, PIN_CFG(tdm_pins[i].pin), tdm_pins[i].cfg | pin_function(i));
+		}
 	}
 }
 
@@ -216,9 +254,12 @@ pins_off(void)
 		return;
 	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
-		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), found_cfg[i]);
-		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), found_io[i] & 2);
-		get(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin));
+		if (!pin_there(i)) {
+			continue;
+		}
+		put(&tlmm, tdm_pins[i].name, PIN_CFG(tdm_pins[i].pin), found_cfg[i]);
+		put(&tlmm, tdm_pins[i].name, PIN_IO(tdm_pins[i].pin), found_io[i] & 2);
+		get(&tlmm, tdm_pins[i].name, PIN_CFG(tdm_pins[i].pin));
 	}
 	pins_taken = false;
 }
@@ -227,12 +268,12 @@ pins_off(void)
 static void
 pin_activity(unsigned pin, const char *name, uint32_t *changes, uint32_t *ones)
 {
-	uint32_t last = rd(tlmm.base + GPIO_IO(pin)) & 1, reads = 20000;
+	uint32_t last = rd(tlmm.base + PIN_IO(pin)) & 1, reads = 20000;
 	uint64_t began = now_us();
 
 	*changes = *ones = 0;
 	for (uint32_t i = 0; i < reads; i++) {
-		uint32_t now = rd(tlmm.base + GPIO_IO(pin)) & 1;
+		uint32_t now = rd(tlmm.base + PIN_IO(pin)) & 1;
 
 		*changes += now != last;
 		*ones += now;
@@ -298,6 +339,7 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 #define AFE_PORT_CMD_SET_PARAM_V2               0x000100efu
 #define AFE_SVC_CMD_SET_PARAM                   0x000100f3u
 #define AFE_MODULE_AUDIO_DEV_INTERFACE          0x0001020cu
+#define AFE_PARAM_ID_I2S_CONFIG                 0x0001020du
 #define AFE_PARAM_ID_TDM_CONFIG                 0x0001029du
 #define AFE_MODULE_TDM                          0x0001028au
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG   0x00010297u
@@ -314,8 +356,15 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
  * vendor's kernel has it, the port's number + 0x100).
  */
 #define TDM                     ((uint32_t)hakios_board()->speaker.tdm)
-#define PORT                    (0x9000u + 0x10u * TDM)         /* *_TDM_RX_0 */
-#define GROUP                   (PORT + 0x100u)                 /* *_TDM_RX */
+#define TDM_PORT                (0x9000u + 0x10u * TDM)         /* *_TDM_RX_0 */
+/* ... or which of its MI2S interfaces, speaker { } mi2s: the primary, secondary, tertiary and quaternary are numbered alike */
+#define MI2S                    ((uint32_t)hakios_board()->speaker.mi2s)
+#define MI2S_PORT               (0x1000u + 2u * MI2S)           /* *_MI2S_RX */
+#define CLOCK_MI2S_IBIT         (0x100u + 2u * MI2S)            /* Q6AFE_LPASS_CLK_ID_*_MI2S_IBIT */
+#define CLOCK_COUPLE_NO         1
+#define MI2S_BITS               16
+#define PORT                    (cirrus ? MI2S_PORT : TDM_PORT)
+#define GROUP                   (TDM_PORT + 0x100u)             /* *_TDM_RX */
 #define GROUP_OTHER_PORT        (PORT + 2u)                     /* *_TDM_RX_1 */
 #define PORT_INVALID            0xffff
 #define CLOCK_TDM_IBIT          (0x200u + 2u * TDM)             /* Q6AFE_LPASS_CLK_ID_*_TDM_IBIT */
@@ -353,6 +402,13 @@ struct afe_tdm {
 	uint32_t version, channels, rate, bits;
 	uint16_t data_format, sync_mode, sync_source, slots, data_out, invert_sync, data_delay, slot_bits;
 	uint32_t slot_mask;
+} __attribute__((packed));
+
+struct afe_i2s {
+	uint32_t version;
+	uint16_t bits, line, channels, word_select;     /* line: 1 for SD0 ...; channels: 1 stereo; word select: 1 the SoC's own */
+	uint32_t rate;
+	uint16_t data_format, reserved;
 } __attribute__((packed));
 
 struct afe_slot_mapping {
@@ -403,8 +459,38 @@ afe_clock(bool on)
 {
 	struct afe_clock_set clock = { 1, CLOCK_TDM_IBIT, RATE * SLOT_BITS * SLOTS, CLOCK_INVERT_COUPLE_NO, 0, on };
 
+	if (cirrus) {
+		clock.id = CLOCK_MI2S_IBIT;
+		clock.hz = RATE * MI2S_BITS * 2;
+		clock.attribute = CLOCK_COUPLE_NO;      /* (not inverted, as TDM's is) */
+		return afe_service_param(on ? "the MI2S bit clock at 1.536 MHz, on" : "the MI2S bit clock, off", AFE_MODULE_CLOCK_SET,
+		           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
+	}
 	return afe_service_param(on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off", AFE_MODULE_CLOCK_SET,
 	           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
+}
+
+/* The MI2S interface: the port's shape, its bit clock, and its start. */
+static bool
+mi2s_on(void)
+{
+	struct afe_i2s i2s = { .version = 1, .bits = MI2S_BITS, .line = (uint16_t)(1 + hakios_board()->speaker.mi2s_line), .channels = 1,
+		               .word_select = 1, .rate = RATE };
+	uint16_t start[2] = { (uint16_t)PORT, 0 };
+
+	say("sound: the amplifiers' MI2S interface: %u (speaker { } mi2s), its port %#x, data line SD%u, its bit clock %#x\n", MI2S, PORT,
+	    hakios_board()->speaker.mi2s_line, CLOCK_MI2S_IBIT);
+	announce("the DSP is asked for the MI2S port's shape, the interface's bit clock and the port's start (AFE)");
+	if (!afe_port_param("the port: stereo of 16 bits at 48 kHz, the word select ours", AFE_MODULE_AUDIO_DEV_INTERFACE,
+	    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
+		return false;
+	}
+	clock_on = afe_clock(true);
+	if (!clock_on) {
+		return false;
+	}
+	port_on = command("the port, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+	return port_on;
 }
 
 static bool
@@ -424,6 +510,9 @@ afe_on(void)
 		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
 	uint16_t start[2] = { PORT, 0 };
 
+	if (cirrus) {
+		return mi2s_on();
+	}
 	say("sound: the amplifiers' TDM interface: %u (speaker { } tdm), its port %#x in group %#x (with %#x), its bit clock %#x\n", TDM,
 	    PORT, GROUP, GROUP_OTHER_PORT, CLOCK_TDM_IBIT);
 	announce("the DSP is asked for the TDM interface's bit clock, the group, the port and its start (AFE)");
@@ -1045,6 +1134,16 @@ static volatile bool feeder_runs, watcher_runs;
 static uint64_t fed_frames, silent_frames, darwin_frames, dropped_frames;
 static volatile bool cut_off;                   /* the amplifiers given up on: none of Darwin's sound goes to the DSP */
 static volatile uint32_t darwin_peak;              /* the largest sample since the amplifiers last started */
+/*
+ * amp_lead_ms: two CS35L41 are up 170 to 182 ms after Darwin's first sound, which reaches them after 160 (PERIODS at the
+ * DSP): its first 15 ms, most of a key's click, were lost. So while they are off a first sound waits in the ring for that
+ * long, silence in its place, and what the ring then lags is won back by dropping silence from it, never sound.
+ */
+static uint32_t lead_ms;
+static volatile bool guard_on;                  /* the amplifiers are on: what the guard lets through is heard */
+static volatile uint64_t hold_until_us;         /* the ring is not taken from until then (0: it is) */
+static volatile uint32_t lag_frames;            /* how far it lags */
+static uint32_t held_periods, dropped_silence;
 
 /* From the writer's thread, under board/audio.c's lock: never waits. */
 static uint32_t
@@ -1068,13 +1167,25 @@ darwin_sink(const int16_t *frames, uint32_t count)
 	ring_head = head + taken;
 	darwin_frames += taken;
 	if (sound) {
-		last_sound_us = now_us();
+		uint64_t now = now_us();
+
+		if (lead_ms != 0 && !guard_on && hold_until_us == 0 && lag_frames == 0) {
+			hold_until_us = now + (uint64_t)lead_ms * 1000;
+		}
+		last_sound_us = now;
 	}
 	return taken;
 }
 
+static bool
+frame_silent(uint32_t at)
+{
+	int16_t left = ring[2 * (at % RING_FRAMES)], right = ring[2 * (at % RING_FRAMES) + 1];
+
+	return left <= SILENCE && left >= -SILENCE && right <= SILENCE && right >= -SILENCE;
+}
+
 static uint32_t guard_periods;                  /* periods through the guard */
-static volatile bool guard_on;                  /* the amplifiers are on: what the guard lets through is heard */
 
 /* tenths of a dB as text: "-5.7" */
 static const char *
@@ -1114,9 +1225,28 @@ period_fill_darwin(unsigned period)
 {
 	int16_t *samples = (int16_t *)(buffer + 4096 * period);
 	uint32_t tail = ring_tail, available = ring_head - tail, n = available < PERIOD_FRAMES ? available : PERIOD_FRAMES;
-	uint32_t kept = cut_off ? 0 : n;
+	uint64_t hold = hold_until_us;
+	uint32_t kept;
 
 	OSMemoryBarrier();
+	if (hold != 0 && !cut_off && now_us() < hold) {
+		n = 0;                          /* (amp_lead_ms: the first sound waits for the amplifiers) */
+		held_periods++;
+		lag_frames += PERIOD_FRAMES;
+	} else if (hold != 0) {
+		hold_until_us = 0;
+	}
+	if (lag_frames != 0 && n == PERIOD_FRAMES) {
+		uint32_t drop = 0;
+
+		while (drop < lag_frames && drop < available - n && frame_silent(tail + drop)) {
+			drop++;
+		}
+		tail += drop;
+		lag_frames -= drop;
+		dropped_silence += drop;
+	}
+	kept = cut_off ? 0 : n;
 	for (uint32_t i = 0; i < kept; i++) {
 		samples[2 * i] = ring[2 * ((tail + i) % RING_FRAMES)];
 		samples[2 * i + 1] = ring[2 * ((tail + i) % RING_FRAMES) + 1];
@@ -1234,17 +1364,37 @@ guard_off(bool unheard)
 /*
  * The amplifiers given up on, for the rest of the run: their power-down may not have read back (board/speaker.c
  * tries it again, here every 200 ms), so from now on none of Darwin's sound goes to the DSP -- silence in its
- * place -- and only then is the guard told that nothing reaches the speakers.
+ * place -- and only then is the guard told that nothing reaches the speakers. (CS35L41 are held in reset, and may
+ * be set up again: taken_back().)
  */
 static void
 give_up(void)
 {
 	if (!cut_off) {
-		say("sound: THE AMPLIFIERS ARE GIVEN UP ON: silence goes to the DSP in place of what Darwin plays, until the run ends\n");
+		say("sound: THE AMPLIFIERS ARE GIVEN UP ON: silence goes to the DSP in place of what Darwin plays, until %s\n", cirrus ?
+		    "they are set up again" : "the run ends");
 	}
 	cut_off = true;
 	OSMemoryBarrier();
 	guard_off(true);
+}
+
+/*
+ * Amplifiers given up on that have a reset (CS35L41): set up again from the beginning, on the sound's thread, which takes
+ * some seconds. One wrong look -- a transfer gone wrong, say -- is so not silence until the run ends. False if that
+ * failed, or the run is ending.
+ */
+static bool
+taken_back(uint32_t level_below)
+{
+	say_when("Darwin plays, and the amplifiers were given up on: they are set up again");
+	if (!hakios_speaker_prepare(NULL, 0)) {
+		return false;
+	}
+	guard_level(level_below);               /* (the guard at their level first, then Darwin's sound to them again) */
+	OSMemoryBarrier();
+	cut_off = false;
+	return true;
 }
 
 /*
@@ -1258,6 +1408,10 @@ watch(void)
 	bool on = false, given_up = false, muted = false;
 	uint64_t last_look = 0, last_monitor = 0;
 	uint32_t starts = 0, changes = 0, generation = 0, extra = 0, monitor = 0, monitor_looks = 0;
+	/* (after a set-up that failed, or was soon followed by another fault, the next one no sooner than this: the last for good) */
+	static const uint32_t again_after_s[] = { 2, 10, 60, 300 };
+	uint64_t set_up_at = 0, again_at = 0;
+	uint32_t set_ups = 0;
 
 	guard_level(below);                     /* (from the first sample on: see guard_off()) */
 
@@ -1281,8 +1435,8 @@ watch(void)
 			extra = extra_now;
 			muted = muted_now;
 			changes++;
-			say("sound: Darwin sets the volume: %s%u.%03u dB under the loudest, which is %u.%03u dB under Android's level%s\n",
-			    muted ? "muted (0), " : "", extra / 8, extra % 8 * 125, below / 8, below % 8 * 125,
+			say("sound: Darwin sets the volume: %s%u.%03u dB under the loudest, which is %u.%03u dB under %s%s\n",
+			    muted ? "muted (0), " : "", extra / 8, extra % 8 * 125, below / 8, below % 8 * 125, ZERO_DB,
 			    on ? (muted ? ": the amplifiers are stopped" : ": the amplifiers follow") : "");
 			if (muted) {
 				guard_off(true);
@@ -1302,6 +1456,22 @@ watch(void)
 				guard_level(below + extra);
 			}
 		}
+		if (cirrus && given_up && !muted && now >= again_at && sounded != 0 && now - sounded < 100000) {
+			uint32_t wait_s = again_after_s[set_ups < 3 ? set_ups : 3];
+
+			set_ups++;
+			given_up = !taken_back(below + extra);
+			set_up_at = now_us();
+			again_at = set_up_at + (uint64_t)wait_s * 1000000;
+			say("sound: %s (try %u)\n", !given_up ? "THE AMPLIFIERS ARE SET UP AGAIN" : stopping ? "the run is ending" :
+			    "THE AMPLIFIERS COULD NOT BE SET UP AGAIN: once more later, if Darwin plays then", set_ups);
+			continue;               /* (that took seconds: everything is looked at anew) */
+		}
+		if (set_ups != 0 && !given_up && now - set_up_at >= 600000000ull) {
+			say("sound: ten minutes well since the amplifiers were set up again: the count of tries begins anew\n");
+			set_ups = 0;
+			again_at = 0;
+		}
 		if (!on && !given_up && !muted && sounded != 0 && now - sounded < 100000) {
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
@@ -1319,8 +1489,8 @@ watch(void)
 				monitor_looks = 0;
 				/* (what is written now is heard after the periods already queued at the DSP: PERIODS x 20 ms) */
 				say("sound: the amplifiers are up %llu ms after the first write that was not silence; that write reaches "
-				    "them %u ms after it was made, behind the periods queued at the DSP\n", (last_look - sounded) / 1000,
-				    PERIODS * PERIOD_FRAMES / 48);
+				    "them %u ms after it was made, behind the periods queued at the DSP%s\n", (last_look - sounded) / 1000,
+				    PERIODS * PERIOD_FRAMES / 48 + lead_ms, lead_ms ? " and amp_lead_ms" : "");
 			}
 		} else if (on && now - sounded > QUIET_BEFORE_OFF_US) {
 			say_when("three seconds of silence: the amplifiers are stopped");
@@ -1363,6 +1533,10 @@ watch(void)
 	guard_off(true);
 	say("sound: the watcher stops; the amplifiers were started %u times, Darwin set the volume %u times%s\n", starts, changes,
 	    given_up ? ", and the amplifiers were then given up on" : "");
+	if (lead_ms != 0) {
+		say("sound: amp_lead_ms=%u: %u periods held back for the amplifiers, %u frames of silence dropped to catch up, %u still behind\n",
+		    lead_ms, held_periods, dropped_silence, lag_frames);
+	}
 	watcher_runs = false;
 }
 
@@ -1374,6 +1548,7 @@ static void
 take_down(void)
 {
 	stopping = true;
+	hakios_speaker_abort();                 /* (a preparing of some seconds on its way, under sound_lock or in the watcher, ends) */
 	if (level >= 4) {
 		hakios_audio_set_sink("nothing", NULL);
 	}
@@ -1396,7 +1571,7 @@ take_down(void)
 	}
 	if (running && !taken_down) {
 		taken_down = true;
-		hakios_speaker_stop();
+		hakios_speaker_shutdown();
 		stream_off();
 		afe_off();
 		pins_off();
@@ -1407,6 +1582,30 @@ take_down(void)
 		say("sound: everything of the sound's is stopped and put back\n");
 	}
 	lck_mtx_unlock(&sound_lock);
+}
+
+/*
+ * How loud sound=4 may be on two CS35L41, once they are set up: with both speakers' calibration in their protection 12 dB
+ * under full scale, or what sound_below asks; without it (the phone's persist lost its factory files, or they are not in
+ * the image) never louder than the bring-up level, whatever is asked.
+ */
+static void
+loudest(void)
+{
+	uint32_t asked;
+
+	if (hakios_speaker_calibrated()) {
+		if (!PE_parse_boot_argn("sound_below", &asked, sizeof(asked))) {
+			below = 12 * 8;
+		}
+		say("sound: both speakers' calibration is in the amplifiers' protection: the loudest is %u.%03u dB under full scale\n",
+		    below / 8, below % 8 * 125);
+		return;
+	}
+	below = below < BRING_UP_BELOW ? BRING_UP_BELOW : below;
+	say("sound: A SPEAKER'S OWN CALIBRATION IS MISSING, or out of range (cs35l41_cal.bin, cs35l41_cal_right.bin in fw/cs35l41/, from the "
+	    "phone's /mnt/vendor/persist): the loudest stays %u.%03u dB under full scale, which is quiet, to protect the speakers\n",
+	    below / 8, below % 8 * 125);
 }
 
 static void
@@ -1424,11 +1623,11 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	if (level == 4) {
 		say("sound: level 4: what Darwin plays, through the port, a stream and the amplifiers, until the run ends\n");
 	} else {
-		say("sound: level %u: %s, for %u s\n", level, level == 1 ? "the speakers' TDM port" : level == 2 ?
-		    "the port and a stream with a test tone, the amplifiers off" :
+		say("sound: level %u: %s, for %u s\n", level, level == 1 ? (cirrus ? "the speakers' MI2S port, the amplifiers not touched" :
+		    "the speakers' TDM port") : level == 2 ? "the port and a stream with a test tone, the amplifiers off" :
 		    "the port, a stream with a test tone, and the amplifiers", seconds);
 	}
-	if (level >= 3) {
+	if (level >= 3 && !cirrus) {
 		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
 		if (acf == NULL) {
 			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
@@ -1446,13 +1645,15 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		ok = false;
 		hakios_adsp_apr_events(events);
 	}
-	announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
+	announce(cirrus ? "the MI2S pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them" :
+	    "the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
 	pins_on();
 	if (!afe_on()) {
 		goto out;
 	}
 	sleep_ms(20);
-	say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
+	say("sound: %s\n", tdm_clock_runs() ? (cirrus ? "THE MI2S CLOCK AND WORD SELECT RUN at the pins" :
+	    "THE TDM CLOCK AND FRAME SYNC RUN at the pins") : cirrus ? "THE PINS DO NOT SHOW A RUNNING MI2S CLOCK" :
 	    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
 	if (level == 1) {
 		/* (the run's end waits for this under sound_lock: it is not held past it) */
@@ -1468,12 +1669,18 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	if (level == 4) {
 		thread_t feeder;
 
-		announce("the amplifiers, set up from Android's Music profile, powered down until Darwin plays");
+		announce(cirrus ? "the amplifiers, set up with their protection's firmware, their outputs off until Darwin plays" :
+		    "the amplifiers, set up from Android's Music profile, powered down until Darwin plays");
 		if (!hakios_speaker_prepare(acf, acf_size)) {
 			goto out;
 		}
-		hakios_adsp_fw_free(acf, acf_size);
-		acf = NULL;
+		if (acf != NULL) {
+			hakios_adsp_fw_free(acf, acf_size);
+			acf = NULL;
+		}
+		if (cirrus) {
+			loudest();
+		}
 		if (stopping) {
 			/* (the run ended while this was being set up: take_down() waits for the lock, and puts it all back) */
 			say("sound: the run has ended: Darwin's sound is not started\n");
@@ -1488,8 +1695,8 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_deallocate(feeder);
 		watcher_runs = true;
 		hakios_audio_set_sink("the speakers (the audio DSP, board/sound.c)", darwin_sink);
-		say("sound: WHAT DARWIN PLAYS GOES TO THE SPEAKERS from here on, %u.%03u dB under Android's level, until the run ends\n",
-		    below / 8, below % 8 * 125);
+		say("sound: WHAT DARWIN PLAYS GOES TO THE SPEAKERS from here on, %u.%03u dB under %s, until the run ends\n",
+		    below / 8, below % 8 * 125, ZERO_DB);
 		say("sound: through the guard (board/guard.c): %u.%03u dB of gain first (sound_gain), then high-pass at 200 Hz; peaks "
 		    "3 dB, the 0.2 s/3 s/60 s power 6/9/12 dB under full scale at Android's level\n", gain / 8, gain % 8 * 125);
 		if (guard_as < below) {
@@ -1502,16 +1709,20 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (level >= 3) {
 		/* the clock runs (the port is started, the stream as well): the amplifiers can lock to it */
-		announce("the amplifiers, set up from Android's Music profile, then started at the lowest volume");
+		announce(cirrus ? "the amplifiers, set up with their protection's firmware, then started at -40 dB" :
+		    "the amplifiers, set up from Android's Music profile, then started at the lowest volume");
 		if (!hakios_speaker_prepare(acf, acf_size) || !hakios_speaker_start()) {
 			goto out;
 		}
 	}
 	/* (the amplifiers are faded in before the tone begins: they fade in on silence, and the tone starts at that level) */
-	if (level >= 3 && !hakios_speaker_volume(below, 50)) {
+	if (level >= 3 && !cirrus && !hakios_speaker_volume(below, 50)) {
 		goto out;
 	}
-	if (level >= 3) {
+	if (level >= 3 && cirrus) {
+		/* (they stay at the level they start at) */
+		say("sound: THE TONE PLAYS NOW for 1 s, quietly: 1 kHz at -20 dBFS, both speakers, 40 dB under full scale\n");
+	} else if (level >= 3) {
 		say("sound: THE TONE PLAYS NOW for %u s: 1 kHz at -20 dBFS, both speakers, %u.%03u dB under Android's level\n",
 		    seconds, below / 8, below % 8 * 125);
 	}
@@ -1537,9 +1748,10 @@ hakios_sound_dsp_up(void)
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	cirrus = hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41);
+	if (!cirrus && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
 		/* what the DSP is told here is for those amplifiers and their wiring */
-		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\", nor \"speaker-cs35l41\"\n");
 		level = 0;
 		return;
 	}
@@ -1549,6 +1761,7 @@ hakios_sound_dsp_up(void)
 		return;
 	}
 	tlmm.phys = hakios_board()->pins.tlmm;
+	tlmm.size = (uint32_t)TLMM_SIZE;
 	apps_smmu.phys = hakios_board()->smmu.apps;
 	if (level > 4) {
 		level = 4;
@@ -1567,6 +1780,13 @@ hakios_sound_dsp_up(void)
 	/* boot-arg sound_pause=MS: the pause after each step is said, for the loader to note it (default 1000; 0: none) */
 	PE_parse_boot_argn("sound_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("sound_guard_as", &guard_as, sizeof(guard_as));
+	if (cirrus) {
+		/* (what Darwin plays reached full scale on this phone with 16.5: a gain only drove the guard's limiter) */
+		gain = 0;
+		lead_ms = 40;
+	}
+	PE_parse_boot_argn("amp_lead_ms", &lead_ms, sizeof(lead_ms));
+	lead_ms = lead_ms > 200 ? 200 : lead_ms;
 	PE_parse_boot_argn("sound_gain", &gain, sizeof(gain));
 	if (gain > HAKIOS_GUARD_MAX_GAIN) {
 		gain = HAKIOS_GUARD_MAX_GAIN;
@@ -1574,6 +1794,9 @@ hakios_sound_dsp_up(void)
 	hakios_guard_configure(true, gain);
 	if (level >= 2 && level <= 3 && seconds > 3) {
 		seconds = 3;            /* the test tone: three seconds at most */
+	}
+	if (cirrus && level == 3) {
+		seconds = 1;
 	}
 	running = true;
 	if (kernel_thread_start(sound_thread, NULL, &thread) != KERN_SUCCESS) {
