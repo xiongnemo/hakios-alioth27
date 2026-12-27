@@ -51,6 +51,7 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/board/input.h>        /* hakios_cpufreq_hold() */
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
