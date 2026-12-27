@@ -780,13 +780,59 @@ short_answer(void)
 
 	queues();
 	answer(two, 2);
-	answered = hfi_receive(1, 5, &verdict);
+	answered = hfi_receive(1, 5, &verdict, NULL);
 	CHECK(!(answered && verdict == 0), "an answer of two words is not taken for a yes (answered %d, verdict %#x)", answered,
 	    verdict);
 	CHECK(hfi->queue[1].read == hfi->queue[1].write, "it is read past");
 	verdict = ~0u;
 	answer(three, 3);
-	CHECK(hfi_receive(1, 6, &verdict) && verdict == 0, "one of three words with a 0 is (verdict %#x)", verdict);
+	CHECK(hfi_receive(1, 6, &verdict, NULL) && verdict == 0, "one of three words with a 0 is (verdict %#x)", verdict);
+}
+
+static void
+vote_observation(void)
+{
+	const uint32_t n = 0xfffu, request = n << 20 | 4 << 8 | HFI_GX_BW_PERF_VOTE;
+	uint32_t reply[] = { HFI_ANSWER << 16 | 3 << 8 | HFI_GX_BW_PERF_VOTE, request, 0 }, verdict;
+	struct hfi_observation o = { .request = request };
+	const unsigned size = HFI_QUEUE_WORDS;
+
+	queues();
+	boot_args = "alioth_hfi_trace=1";
+	CHECK(!hfi_observe_vote(HFI_GX_BW_PERF_VOTE, 4), "other boards");
+	looked = true;
+	found = &sensor_board;
+	CHECK(hfi_observe_vote(HFI_GX_BW_PERF_VOTE, 4) && !hfi_observe_vote(HFI_START, 4) &&
+	    !hfi_observe_vote(HFI_GX_BW_PERF_VOTE, 1), "only the speed vote");
+	boot_args = "";
+	CHECK(!hfi_observe_vote(HFI_GX_BW_PERF_VOTE, 4), "default off");
+	CHECK(hfi_vote_fits(size, 0, 0) && hfi_vote_fits(size, 4, size - 4), "empty and wrapped writes");
+	CHECK(!hfi_vote_fits(size, 0, size - 4) && !hfi_vote_fits(size, 4, 0), "keep a gap");
+	CHECK(!hfi_vote_fits(size, 1, 0) && !hfi_vote_fits(size, size, 0) &&
+	    !hfi_vote_fits(0, 0, 0) && !hfi_vote_fits(size, 0, size), "invalid queues");
+	hfi->queue[1].read = hfi->queue[1].write = size - 4;
+	answer(reply, 3);
+	CHECK(hfi_receive(1, n, &verdict, &o) && hfi_observed_echo(&o) &&
+	    hfi->queue[1].read == 0 && !verdict, "full echoed request at a wrap");
+	answer(reply, 3);
+	CHECK(hfi_receive(1, n, &verdict, &o) && !hfi_observed_echo(&o), "duplicate answer");
+	o.matching = 0;
+	reply[1] ^= 1;
+	answer(reply, 3);
+	CHECK(hfi_receive(1, n, &verdict, &o) && !verdict && !hfi_observed_echo(&o),
+	    "same sequence, different command does not confirm the vote");
+	o.matching = 0;
+	reply[1] = request;
+	reply[2] = 1;
+	answer(reply, 3);
+	CHECK(hfi_receive(1, n, &verdict, &o) && verdict && !hfi_observed_echo(&o), "firmware rejected");
+	o.matching = 0;
+	reply[0] = HFI_ANSWER << 16 | 2 << 8;
+	answer(reply, 2);
+	CHECK(hfi_receive(1, n, &verdict, &o) && !hfi_observed_echo(&o), "no verdict");
+	o.matching = 0;
+	answer(reply, 2);
+	CHECK(!hfi_receive(1, n - 1, &verdict, &o) && !o.matching, "unrelated sequence");
 }
 
 /* the GMU's report of an error: its text goes into the log without what is not a printable character */
@@ -803,7 +849,7 @@ error_text(void)
 		data[i] = message[i];
 	}
 	hfi->queue[2].write = 8;
-	hfi_receive(2, ~0u, &ignored);
+	hfi_receive(2, ~0u, &ignored, NULL);
 	CHECK(logged("THE GMU REPORTS AN ERROR: 7, 3, \"?[2Jbad???ok\""), "said, filtered: %s", log_text);
 	CHECK(strchr(log_text, 0x1b) == NULL && strchr(log_text, 0x7f) == NULL && strchr(log_text, (char)0xff) == NULL,
 	    "no escape, DEL or byte above 0x7e in the log");
@@ -936,7 +982,8 @@ main(int argc, char **argv)
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },
 		{ "stale_stop_without_ahb", stale_stop_without_ahb }, { "stop_after_cx", stop_after_cx },
 		{ "stop_as_asked_keeps_cx", stop_as_asked_keeps_cx },
-		{ "stop_with_cx_not_ours", stop_with_cx_not_ours }, { "short_answer", short_answer }, { "error_text", error_text },
+		{ "stop_with_cx_not_ours", stop_with_cx_not_ours }, { "vote_observation", vote_observation },
+		{ "short_answer", short_answer }, { "error_text", error_text },
 		{ "zap_header_short", zap_header_short }, { "display_probe_bounded", display_probe_bounded },
 		{ "alioth_probe", alioth_probe },
 	};

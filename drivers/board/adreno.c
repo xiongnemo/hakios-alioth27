@@ -2234,9 +2234,53 @@ struct hfi_bw_table {
 static uint32_t hfi_number;
 static bool post_mortem_done;
 
+static bool
+alioth_board(const struct hakios_board *b)
+{
+	return b != NULL && b->name != NULL && strcmp(b->name, "alioth") == 0;
+}
+
+/*
+ * Boot-arg alioth_hfi_trace=1 logs the existing startup GPU speed request,
+ * its queue space and the matching reply on alioth (default off).
+ *
+ * This observer sends nothing. A matching sequence alone cannot establish
+ * that the firmware echoed our request. Keep a separate, stricter result
+ * without changing which messages the existing startup path accepts.
+ */
+struct hfi_observation {
+	uint32_t request, matching, header, echo, verdict;
+	bool room;
+};
+
+static bool
+hfi_observe_vote(uint32_t id, uint32_t words)
+{
+	uint32_t enabled = 0;
+	return id == HFI_GX_BW_PERF_VOTE && words == 4 &&
+	    PE_parse_boot_argn("alioth_hfi_trace", &enabled, sizeof(enabled)) && enabled == 1 &&
+	    alioth_board(hakios_board());
+}
+
+/* HFI pads to four words. Leave one such unit empty so a full queue
+ * cannot look empty to the reader. */
+static bool
+hfi_vote_fits(uint32_t size, uint32_t r, uint32_t w)
+{
+	return size == HFI_QUEUE_WORDS && r < size && w < size && !((r | w) & 3) &&
+	    (w + 4) % size != r;
+}
+
+static bool
+hfi_observed_echo(const struct hfi_observation *o)
+{
+	return o->matching == 1 && o->echo == o->request &&
+	    ((o->header >> 8) & 0xff) >= 3 && o->verdict == 0;
+}
+
 /* Everything waiting in a queue of the GMU's; true if the answer to the message numbered `number` was among it. */
 static bool
-hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
+hfi_receive(unsigned which, uint32_t number, uint32_t *verdict, struct hfi_observation *observe)
 {
 	volatile struct hfi_queue *queue = &hfi->queue[which];
 	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(which));
@@ -2266,6 +2310,12 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict)
 		if ((message[0] >> 16 & 0xf) == HFI_ANSWER && message[1] >> 20 == number) {
 			/* (fewer than three words hold no verdict: the 0 in its place would be ours, not the GMU's yes) */
 			*verdict = words >= 3 ? message[2] : ~0u;
+			if (observe != NULL) {
+				observe->matching++;
+				observe->header = message[0];
+				observe->echo = message[1];
+				observe->verdict = *verdict;
+			}
 			answered = true;
 		} else {
 			if ((message[0] & 0xff) == HFI_ERROR) {         /* vendor's adreno_a6xx_receive_err_req */
@@ -2363,7 +2413,15 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	uint32_t at = queue->write % HFI_QUEUE_WORDS, number = ++hfi_number & 0xfff, verdict = 0, waiting = 0;
 	bool answered = false;
 
+	struct hfi_observation observation = { .verdict = ~0u };
+	bool trace = hfi_observe_vote(id, words);
+	uint64_t began = 0;
+
 	message[0] = id | words << 8 | number << 20;
+	if (trace) {
+		observation.request = message[0];
+		observation.room = hfi_vote_fits(queue->words, queue->read, queue->write);
+	}
 	printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
 	snprintf(last_write, sizeof(last_write), "step %u sent the GMU message %u (%s)", step, id, what);
 	hold(true);
@@ -2373,19 +2431,28 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	}
 	queue->write = at;
 	hakios_barrier();
+	if (trace) {
+		began = now_us();
+	}
 	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1);
 	for (int i = 0; i < 10000 && !answered; i++) {
 		sleep_us(100);
 		waiting = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
 		if (waiting & 1) {
 			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
-			answered = hfi_receive(1, number, &verdict);
+			answered = hfi_receive(1, number, &verdict, trace ? &observation : NULL);
 		}
 		if (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED) {
 			break;
 		}
 	}
-	hfi_receive(2, ~0u, &waiting);
+	if (trace) {
+		printf("adreno: alioth-hfi: level %u request %#x room %u replies %u header %#x echo %#x verdict %#x "
+		    "echo-ok %u in %llu us\n", message[2], observation.request, (unsigned)observation.room,
+		    observation.matching, observation.header, observation.echo, observation.verdict,
+		    (unsigned)hfi_observed_echo(&observation), (unsigned long long)(now_us() - began));
+	}
+	hfi_receive(2, ~0u, &waiting, NULL);
 	if (!answered || verdict != 0) {
 		printf("adreno: %u: the GMU %s (%#x) to %s; fw_init_result %#x, gmu2host_intr_info %#x\n", step,
 		    answered ? "says no" : "does not answer", verdict, what, rd(gmu.base + GMU_CM3_FW_INIT_RESULT),
@@ -2717,12 +2784,6 @@ put64(struct block *b, const char *name, uint32_t offset, uint64_t value)
 {
 	put(b, name, offset, (uint32_t)value);
 	put(b, name, offset + 4, (uint32_t)(value >> 32));
-}
-
-static bool
-alioth_board(const struct hakios_board *b)
-{
-	return b != NULL && b->name != NULL && strcmp(b->name, "alioth") == 0;
 }
 
 /*
