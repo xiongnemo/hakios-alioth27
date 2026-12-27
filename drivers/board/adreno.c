@@ -3095,7 +3095,7 @@ kll_probe(void)
 static struct {
 	struct kll_snapshot saved;
 	uint32_t route, started;
-	bool changed, routed, online, poisoned;
+	bool changed, routed, online, poisoned, dis_attempted;
 	uint64_t pages;
 } kll;
 
@@ -3149,6 +3149,31 @@ kll_bits(uint32_t regno, uint32_t value)
 	return true;
 }
 
+/* The K40 can come up with capacity allocation disabled for every
+ * slice. A failed broadcast can leave a subset of banks changed. Only
+ * repair that split if the other 30 clients still match the snapshot.
+ * This is called only after drain and both deactivations, or before
+ * activation on a refused setup. */
+static bool
+kll_dis_restore(void)
+{
+	if (!kll.dis_attempted) return true;
+	const uint32_t saved = kll.saved.dis;
+	bool repair = false;
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		uint32_t now = rd(kll_bank[i] + KLL_DIS);
+		if ((now ^ saved) & ~KLL_SLICES) return false;
+		repair |= now != saved;
+	}
+	if (repair) wr(kll_bc + KLL_DIS, saved);
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		if (rd(kll_bank[i] + KLL_DIS) != saved) return false;
+	}
+	kll.dis_attempted = false;
+	hakios_say("gpu-llc: capacity restored dis=%#x banks=4\n", saved);
+	return true;
+}
+
 static bool
 kll_slice(unsigned id, bool on)
 {
@@ -3197,8 +3222,12 @@ kll_stop(bool drained)
 		wr(kll_bc + KLL_ACT(11 + i), kll.saved.control[i]);
 		kll.started--;
 	}
-	if (!kll_bits(KLL_WRSC, kll.saved.wrsc) || !kll_bits(KLL_PCB, kll.saved.pcb)) goto fault;
+	/* Once idle, attempt all three restores even if one readback fails. */
+	bool ok = kll_dis_restore();
+	ok &= kll_bits(KLL_WRSC, kll.saved.wrsc);
+	ok &= kll_bits(KLL_PCB, kll.saved.pcb);
 	kll_attrs(&kll.saved);
+	if (!ok) goto fault;
 	for (unsigned i = 0; i < KLL_BANKS; i++) {
 		struct kll_snapshot now;
 		kll_read(kll_bank[i], &now);
@@ -3231,7 +3260,16 @@ kll_start(void)
 	struct kll_snapshot *pre = &kll.saved;
 	kll_read(kll_bank[0], pre);
 	kll.route = rd(gbif.base + GBIF_SCACHE_CNTL1);
-	if ((kll.route & KLL_ID_MASK) || (pre->dis & KLL_SLICES) || !kll_uniform(pre)) return false;
+	if ((kll.route & KLL_ID_MASK) || !kll_uniform(pre)) return false;
+	/* Keep the old already-enabled case. The only extra initial state
+	 * admitted is the idle, unconfigured Kona reset image seen on all
+	 * four banks. Never take over a partially disabled client. */
+	if (pre->dis & KLL_SLICES) {
+		if (pre->dis != 0xffffffffu || (pre->pcb & KLL_SLICES) != KLL_SLICES ||
+		    (pre->wrsc & KLL_SLICES) != KLL_SLICES) return false;
+		for (unsigned i = 0; i < 2; i++)
+			if (pre->control[i] || pre->a0[i] || pre->a1[i]) return false;
+	}
 	struct kll_snapshot next = *pre;
 	for (unsigned i = 0; i < 2; i++) {
 		next.a0[i] = 0x0fff0000;
@@ -3239,13 +3277,28 @@ kll_start(void)
 		if (pre->state[i] != 2 || (pre->control[i] != 0 && pre->control[i] != 4)) return false;
 		if ((pre->a0[i] || pre->a1[i]) && (pre->a0[i] != next.a0[i] || pre->a1[i] != next.a1[i])) return false;
 	}
+	/* Kona SCT entries (llcc-kona.c): capacity allocation and
+	 * retain-on-power-collapse for both, write caching for GPU only. */
+	next.dis &= ~KLL_SLICES;
 	next.pcb |= KLL_SLICES;
 	next.wrsc = (next.wrsc & ~KLL_SLICES) | (1u << 12);
 	if (rd(gbif.base + GBIF_SCACHE_CNTL1) != kll.route || !kll_uniform(pre)) return false;
 	kll.changed = true;
 	kll.pages = 0;
 	kll_attrs(&next);
-	if (!kll_bits(KLL_PCB, next.pcb) || !kll_bits(KLL_WRSC, next.wrsc) || !kll_uniform(&next)) goto undo;
+	if (!kll_bits(KLL_PCB, next.pcb) || !kll_bits(KLL_WRSC, next.wrsc)) goto undo;
+	if (next.dis != pre->dis) {
+		/* Recheck all banks immediately before using the broadcast port.
+		 * Remember the attempt before writing, even for a lost readback. */
+		for (unsigned i = 0; i < KLL_BANKS; i++)
+			if (rd(kll_bank[i] + KLL_DIS) != pre->dis) goto undo;
+		kll.dis_attempted = true;
+		wr(kll_bc + KLL_DIS, next.dis);
+	}
+	if (!kll_uniform(&next)) goto undo;
+	if (kll.dis_attempted)
+		hakios_say("gpu-llc: capacity dis=%#x->%#x pcb=%#x wrsc=%#x banks=4\n",
+		    pre->dis, next.dis, next.pcb, next.wrsc);
 	for (unsigned i = 0; i < 2; i++) {
 		kll.started = i + 1;
 		if (!kll_slice(11 + i, true)) goto undo;

@@ -582,7 +582,7 @@ llc_geometry(void)
 
 /* Model the broadcast port and a per-bank activation ACK, independently
  * of the driver's tables. No test relies on broadcast status being an OR. */
-enum cache_fault { K_OK, K_ATTR, K_ACT, K_ROUTE, K_DRAIN, K_DEACT, K_LATE, K_RESTORE };
+enum cache_fault { K_OK, K_ATTR, K_ACT, K_ROUTE, K_DRAIN, K_DEACT, K_LATE, K_RESTORE, K_DIS, K_DIS_BACK };
 static enum cache_fault cache_fault;
 
 static void
@@ -596,6 +596,8 @@ llc_write(vm_offset_t addr, uint32_t value)
 	unsigned off = addr - 0x09600000;
 	for (unsigned i = 0; i < 4; i++) {
 		unsigned a = 0x9200000 + 0x80000 * i + off;
+		if (off == 0x21f00 && i == 2 &&
+		    ((cache_fault == K_DIS && value == 0xffffe7ff) || (cache_fault == K_DIS_BACK && value == 0xffffffff))) continue;
 		if (cache_fault == K_ATTR && i == 2 && off == 0x21064 && value) continue;
 		*reg(a) = value;
 		if ((off == 0xb000 || off == 0xc000) && (value & 1)) {
@@ -739,6 +741,87 @@ llc_quiesce(void)
 	hakios_adreno_quiesce();
 	CHECK(logged("gpu-llc: cb0 off mair1=0") && !kll_mair && !*reg(0x03da803c), "confirmed context teardown");
 	llc_restored();
+}
+
+/* Values from the read-only probe on alioth. Model per-bank loss of a
+ * broadcast at both edges. All other clients must retain their bits. */
+static void
+llc_firmware(enum cache_fault fault)
+{
+	llc_prepare(fault);
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned b = 0x9200000 + i * 0x80000;
+		*reg(b + 0x21f00) = 0xffffffff;
+		*reg(b + 0x21f04) = 0xffffdfff;
+		*reg(b + 0x21f20) = 0x1800;
+	}
+}
+
+static void
+llc_firmware_restored(void)
+{
+	CHECK(!kll.changed && !kll.online && !kll.poisoned && *reg(0x03d0f008) == 0xa0000000, "route and ownership");
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned b = 0x9200000 + i * 0x80000;
+		CHECK(*reg(b + 0x21f00) == 0xffffffff && *reg(b + 0x21f04) == 0xffffdfff &&
+		    *reg(b + 0x21f20) == 0x1800 && !*reg(b + 0xb000) && !*reg(b + 0xc000) &&
+		    *reg(b + 0xb004) == 2 && *reg(b + 0xc004) == 2 && !*reg(b + 0x21058) &&
+		    !*reg(b + 0x2105c) && !*reg(b + 0x21060) && !*reg(b + 0x21064), "bank %u fully restored", i);
+	}
+}
+
+static void
+llc_firmware_off(void)
+{
+	llc_firmware(K_OK);
+	*reg(0x9221f00) = 0;
+	CHECK(!kll_start() && !write_count, "no mixed banks");
+	for (unsigned i = 0; i < 4; i++) *reg(0x9221f00 + 0x80000*i) = 0x1800;
+	CHECK(!kll_start() && !write_count, "no arbitrary disabled allocations");
+	llc_firmware(K_OK);
+	CHECK(kll_start(), "all-ones reset state accepted");
+	int clear = written(0x09621f00, 0xffffe7ff, 0);
+	CHECK(clear >= 0 && clear < written(0x0960b000, 3, 0), "enable allocation before activation");
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned b = 0x9200000 + i * 0x80000;
+		CHECK(*reg(b + 0x21f00) == 0xffffe7ff && *reg(b + 0x21f04) == 0xffffdfff &&
+		    *reg(b + 0x21f20) == 0x1000, "bank %u Kona settings", i);
+	}
+	gpucc.base = GPUCC;
+	gpu.base = gpu.phys;
+	*reg(GPUCC + GPUCC_GX_GDSCR) = GDSC_POWER_ON;
+	*reg(gpu.base + RBBM_GBIF_HALT_ACK) = 1;
+	core_runs = true;
+	hakios_adreno_quiesce();
+	CHECK(written(0x09621f00, 0xffffffff, 0) > written(0x0960b000, 5, 0) &&
+	    !kll_mair && logged("restored=1"), "restore after deactivation");
+	llc_firmware_restored();
+}
+
+static void
+llc_firmware_partial(void)
+{
+	llc_firmware(K_DIS);
+	CHECK(!kll_start() && written(0x09621f00, 0xffffe7ff, 0) >= 0 &&
+	    written(0x09621f00, 0xffffffff, 0) >= 0 && written(0x0960b000, 3, 0) < 0,
+	    "one dropped write requires repair before any activation");
+	llc_firmware_restored();
+}
+
+static void
+llc_firmware_activation(void)
+{
+	llc_firmware(K_ACT);
+	CHECK(!kll_start() && written(0x0960c000, 3, 0) >= 0 && logged("timed out"), "second activation failed");
+	llc_firmware_restored();
+}
+
+static void
+llc_firmware_stuck(void)
+{
+	llc_firmware(K_DIS_BACK);
+	CHECK(kll_start() && !kll_stop(true) && kll.poisoned && !kll_start() &&
+	    !logged("restored=1") && logged("quarantine=1"), "cannot verify original word, stay off");
 }
 
 static void
@@ -2741,6 +2824,10 @@ main(int argc, char **argv)
 		{ "llc_late", llc_late },
 		{ "llc_restore_fault", llc_restore_fault },
 		{ "llc_quiesce", llc_quiesce },
+		{ "llc_firmware_off", llc_firmware_off },
+		{ "llc_firmware_partial", llc_firmware_partial },
+		{ "llc_firmware_activation", llc_firmware_activation },
+		{ "llc_firmware_stuck", llc_firmware_stuck },
 		{ "llc_rollback", llc_rollback },
 		{ "llc_stuck", llc_stuck },
 		{ "llc_busy", llc_busy },
