@@ -54,6 +54,84 @@ ml_io_unmap(vm_offset_t at, vm_size_t size)
 	unmaps++;
 }
 
+/* A synthetic split ELF with two files and a trailing zero-filled segment. */
+enum { TABLE_BYTES = MDT_ELF_HEADER + 5 * MDT_SEGMENT };
+static uint8_t mdt[TABLE_BYTES + 40];
+static uint8_t part_bytes[12];
+static const char *firmware_case;
+static unsigned pieces;
+
+dev_t
+mdevlookup(int disk)
+{
+	CHECK(firmware_case && disk == 1);
+	return strcmp(firmware_case, "fw_md0") == 0 ? (dev_t)-1 : (dev_t)1;
+}
+
+const uint8_t *
+hakios_image_plain_file(int disk, const char *dir, const char *name, uint64_t *size)
+{
+	CHECK(firmware_case && !strcmp(dir, "fw"));
+	CHECK(disk == (strcmp(firmware_case, "fw_md0") != 0));
+	CHECK(strcmp(firmware_case, "fw_blocked") != 0);
+	if (strcmp(name, "slpi.mdt") == 0) {
+		*size = sizeof(mdt);
+		return mdt;
+	}
+	CHECK(strcmp(name, "slpi.b02") == 0 || strcmp(name, "slpi.b03") == 0);
+	pieces++;
+	if (strcmp(firmware_case, "fw_missing") == 0 && pieces == 2) {
+		return NULL;
+	}
+	*size = strcmp(firmware_case, "fw_short") == 0 ? 5 : sizeof(part_bytes);
+	return part_bytes;
+}
+
+static bool
+firmware(const char *name)
+{
+	int fixed = strcmp(name, "fw_fixed") == 0;
+	uint32_t base = fixed ? 0x88c00000 : 0x2000;
+	struct elf_segment elf[5] = {
+		{ 0 },
+		{ .type = MDT_LOAD, .flags = 2u << 24, .offset = fixed ? TABLE_BYTES : 4096, .file_size = 40 },
+		{ .type = MDT_LOAD, .flags = fixed ? 0 : SLPI_MDT_RELOCATABLE, .paddr = base, .file_size = 12, .memory_size = 4096 },
+		{ .type = MDT_LOAD, .paddr = base + 4096, .file_size = 12, .memory_size = 4096 },
+		{ .type = MDT_LOAD, .paddr = base + 8192, .memory_size = 8192 },
+	};
+
+	boot_args = "slpi=1 sensors=1 slpi_step=2";
+	firmware_case = name;
+	memcpy(mdt, "\177ELF\1\1", 6);
+	mdt[28] = MDT_ELF_HEADER;
+	mdt[42] = MDT_SEGMENT;
+	mdt[44] = 5;
+	bool ok = false;
+	if (fixed || !strcmp(name, "fw_ok") || !strcmp(name, "fw_md0")) {
+		ok = true;
+	} else if (!strcmp(name, "fw_overlap")) {
+		elf[4].paddr--;
+	} else if (!strcmp(name, "fw_wrap")) {
+		elf[4].paddr = 0xfffff000;
+	} else if (!strcmp(name, "fw_over")) {
+		elf[4].memory_size = 0x2f00000;
+	} else if (!strcmp(name, "fw_bad_hash")) {
+		elf[1].offset = TABLE_BYTES + 1;
+	} else if (!strcmp(name, "fw_two_hashes")) {
+		elf[0] = elf[1];
+	} else if (!strcmp(name, "fw_bad_load")) {
+		elf[3].file_size = elf[3].memory_size + 1;
+	} else if (!strcmp(name, "fw_no_header")) {
+		mdt[0] = 0;
+	} else if (!strcmp(name, "fw_blocked")) {
+		fail_at = 0x80860000;
+	} else {
+		CHECK(!strcmp(name, "fw_missing") || !strcmp(name, "fw_short"));
+	}
+	memcpy(mdt + MDT_ELF_HEADER, elf, sizeof(elf));
+	return ok;
+}
+
 static void
 survey(const char *name)
 {
@@ -104,7 +182,9 @@ survey(const char *name)
 	memcpy(db->data + 512, (uint16_t[]){ 0, 16, 384, 0, 0, 32, 384 }, 14);
 
 	bool ok = false;
-	if (strcmp(name, "cold") == 0) {
+	if (strncmp(name, "fw_", 3) == 0) {
+		ok = firmware(name);
+	} else if (strcmp(name, "cold") == 0) {
 		ok = true;
 	} else if (strcmp(name, "private") == 0 || strcmp(name, "duplicate") == 0) {
 		ok = strcmp(name, "private") == 0;
@@ -125,9 +205,22 @@ survey(const char *name)
 		CHECK(false);
 	}
 	hakios_slpi_init();
-	CHECK(logged(success) == ok && logged("slpi: step 1 failed") != ok);
 	CHECK(maps == unmaps && maps == (fail_at ? 1u : 2u));
-	if (ok) {
+	if (firmware_case) {
+		CHECK(logged(success) == !fail_at);
+		CHECK(logged("slpi: step 2 ok (layout only, DSP not started)") == ok);
+		CHECK(logged("slpi: step 2 failed") == (!ok && !fail_at));
+		if (ok) {
+			CHECK(pieces == 2 && logged("entries=5 loads=3 files=2 bytes=24 span=0x4000"));
+			CHECK(logged(!strcmp(name, "fw_fixed") ? " fixed" : " relocatable"));
+		} else if (strcmp(name, "fw_short") && strcmp(name, "fw_missing")) {
+			CHECK(!pieces);
+		}
+	} else {
+		CHECK(logged(success) == ok && logged("slpi: step 1 failed") != ok);
+		CHECK(!logged("slpi: step 2"));
+	}
+	if (ok && !firmware_case) {
 		CHECK(logged("lcx.lvl level=384 index=2") && logged("lmx.lvl level=384 index=2"));
 		CHECK(logged(strcmp(name, "cold") == 0 ? "481=0" : "481=64 424=0 478=0 479=64"));
 	}
@@ -140,6 +233,8 @@ main(int argc, char **argv)
 {
 	if (argc < 2) {
 		puts("off wrong_board managed cold private duplicate adsp bad_partition bad_level bad_mapping");
+		puts("fw_ok fw_fixed fw_md0 fw_missing fw_short fw_overlap fw_wrap fw_over fw_bad_hash fw_two_hashes");
+		puts("fw_bad_load fw_no_header fw_blocked");
 	} else {
 		survey(argv[1]);
 	}

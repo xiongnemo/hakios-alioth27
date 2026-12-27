@@ -5,7 +5,7 @@
  *
  * Boot-arg slpi=1 requests the sensor DSP checks on alioth. Off by default.
  * Boot-arg sensors=1 must also be present for the SLPI checks.
- * Boot-arg slpi_step=1 reads SMEM and the command database without starting the DSP or loading firmware.
+ * Boot-arg slpi_step=1 reads SMEM and the command database, while slpi_step=2 also checks the image layout in place.
  * Missing or unsupported steps do nothing.
  */
 #include <libkern/libkern.h>
@@ -15,8 +15,10 @@
 #include <vm/memory_types.h>
 #include "board.h"
 #include "cmd_db.h"
+#include "image.h"
 #include "kernel.h"
 #include "log.h"
+#include "mdt.h"
 #include "smem.h"
 
 extern boolean_t pmap_valid_page(ppnum_t pn);
@@ -154,6 +156,108 @@ slpi_survey(const struct hakios_board *b)
 	return partition && cx && mx;
 }
 
+/* The small image contains fw/slpi.mdt and one file for each backed load.
+ * Check the entire layout before looking up any of the pieces. No firmware
+ * bytes are copied into DSP memory and no authentication call is issued.
+ */
+#define SLPI_MDT_RELOCATABLE    (1u << 27)
+#define SLPI_MAX_SEGMENTS       48u
+
+static bool
+slpi_firmware(const struct hakios_board *b)
+{
+	const char *dir = b->slpi.firmware;
+	/* On a single-disk boot the small image is md0. Never combine disks. */
+	int disk = mdevlookup(1) == (dev_t)-1 ? 0 : 1;
+	uint64_t size = 0, high = 0, bytes = 0;
+	uint32_t low = ~0u, hashes = 0, loads = 0, files = 0;
+	bool relocatable = false;
+
+	if (!dir || strcmp(dir, "fw") != 0) {
+		hakios_say("slpi: expected the small image's fw directory\n");
+		return false;
+	}
+	const uint8_t *header = hakios_image_plain_file(disk, dir, "slpi.mdt", &size);
+	uint32_t count = mdt_segment_count(header, size, SLPI_MAX_SEGMENTS, PAGE_SIZE);
+	if (!count) {
+		hakios_say("slpi: md%d missing or invalid in-place fw/slpi.mdt\n", disk);
+		return false;
+	}
+	uint32_t table_end = MDT_ELF_HEADER + count * MDT_SEGMENT;
+	for (uint32_t i = 0; i < count; i++) {
+		struct elf_segment s;
+
+		mdt_segment(header, i, &s);
+		if (MDT_HASH(s.flags)) {
+			/* In the split file the hash block immediately follows the
+			 * table. Its original ELF offset can still be page aligned.
+			 */
+			if (hashes || !s.file_size || (uint64_t)table_end + s.file_size != size ||
+			    (s.offset != table_end && s.offset != ((table_end + 4095u) & ~4095u))) {
+				hakios_say("slpi: invalid MDT hash layout\n");
+				return false;
+			}
+			hashes = s.file_size;
+			continue;
+		}
+		if (s.type != MDT_LOAD) {
+			continue;
+		}
+		uint64_t end = (uint64_t)s.paddr + s.memory_size;
+		if (s.file_size > s.memory_size || end > 0xffffffffu) {
+			hakios_say("slpi: invalid MDT segment %u\n", i);
+			return false;
+		}
+		if (!s.memory_size) {
+			continue;
+		}
+		for (uint32_t j = 0; j < i; j++) {
+			struct elf_segment prev;
+
+			mdt_segment(header, j, &prev);
+			if (mdt_loaded(&prev) && !mdt_apart(s.paddr, s.memory_size, prev.paddr, prev.memory_size)) {
+				hakios_say("slpi: overlapping MDT segments %u and %u\n", j, i);
+				return false;
+			}
+		}
+		if (s.flags & SLPI_MDT_RELOCATABLE) {
+			relocatable = true;
+		}
+		low = s.paddr < low ? s.paddr : low;
+		high = end > high ? end : high;
+		loads++;
+		bytes += s.file_size;
+	}
+	uint32_t base = relocatable ? low : b->slpi.memory;
+	if (!hashes || !loads || !bytes || low < base || high <= base ||
+	    ((high - base + 4095u) & ~4095ull) > b->slpi.memory_size) {
+		hakios_say("slpi: incomplete MDT or image outside reservation\n");
+		return false;
+	}
+
+	for (uint32_t i = 0; i < count; i++) {
+		struct elf_segment s;
+		char name[16];
+		uint64_t length = 0;
+
+		mdt_segment(header, i, &s);
+		if (!mdt_loaded(&s) || !s.file_size) {
+			continue;       /* zero-filled memory has no backing file */
+		}
+		snprintf(name, sizeof(name), "slpi.b%02u", i);
+		if (!hakios_image_plain_file(disk, dir, name, &length) || length != s.file_size) {
+			hakios_say("slpi: md%d fw/%s missing, not in place or wrong length (got %llu, expected %u)\n",
+			    disk, name, (unsigned long long)length, s.file_size);
+			return false;
+		}
+		files++;
+	}
+	hakios_say("slpi: md%d in-place MDT=%u hash=%u entries=%u loads=%u files=%u bytes=%u span=%#x %s\n",
+	    disk, (uint32_t)size, hashes, count, loads, files, (uint32_t)bytes, (uint32_t)(high - base),
+	    relocatable ? "relocatable" : "fixed");
+	return true;
+}
+
 void
 hakios_slpi_init(void)
 {
@@ -161,9 +265,14 @@ hakios_slpi_init(void)
 
 	if (!PE_parse_boot_argn("slpi", &enable, sizeof(enable)) || enable != 1 ||
 	    !PE_parse_boot_argn("sensors", &sensors, sizeof(sensors)) || sensors != 1 ||
-	    !PE_parse_boot_argn("slpi_step", &step, sizeof(step)) || step != 1) {
+	    !PE_parse_boot_argn("slpi_step", &step, sizeof(step)) || (step != 1 && step != 2)) {
 		return;
 	}
-	bool ok = slpi_survey(hakios_board());
+	const struct hakios_board *b = hakios_board();
+	bool ok = slpi_survey(b);
 	hakios_say("slpi: step 1 %s (read only, DSP not started)\n", ok ? "ok" : "failed");
+	if (ok && step == 2) {
+		ok = slpi_firmware(b);
+		hakios_say("slpi: step 2 %s (layout only, DSP not started)\n", ok ? "ok" : "failed");
+	}
 }

@@ -138,7 +138,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `sensors` | sensors=1 must also be present for the SLPI checks. |
 | `slpi` | slpi=1 requests the sensor DSP checks on alioth. |
-| `slpi_step` | slpi_step=1 reads SMEM and the command database without starting the DSP or loading firmware. |
+| `slpi_step` | slpi_step=1 reads SMEM and the command database, while slpi_step=2 also checks the image layout in place. |
 
 ### `bsd/dev/board/ssc.c`
 
