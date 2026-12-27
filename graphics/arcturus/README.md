@@ -136,7 +136,9 @@ qualify. Pointer merges, escapes and volatile accesses keep the array in scratch
 Shaders with split arrays also simplify 32-bit scalar arithmetic before common
 subexpression elimination. A contiguous low-bit mask lets the compiler reduce
 a constant addend modulo a power of two. A single low bit multiplied by a
-constant can select that constant or zero.
+constant can select that constant or zero. A circular index initialized with
+`x % n` needs only one conditional subtraction after each increment if the
+compiler proves that every step around the loop is at most `n`.
 The two modes have separate cache generations within one build. Compare the
 `metal.perf.arrays` GPU time and pixel checks in System Check with the same image and
 sample count. Also run `metal.local.arrays` for the compute path.

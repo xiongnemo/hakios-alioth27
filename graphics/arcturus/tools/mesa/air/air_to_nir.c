@@ -4943,6 +4943,117 @@ index_operand(nir_def *expr, nir_op op, uint32_t *k)
    return x->num_components == 1 ? x : NULL;
 }
 
+/* The local index is a scalar u32. Do not conflate two different
+ * components of a vector in a match. */
+static nir_alu_instr *
+index_alu(nir_def *d, nir_op op)
+{
+   if (d->num_components != 1 || d->parent_instr->type != nir_instr_type_alu)
+      return NULL;
+   nir_alu_instr *a = nir_instr_as_alu(d->parent_instr);
+   return a->op == op ? a : NULL;
+}
+
+/* Match (x > n-1) ? x-n : x (or the >= n spelling), unsigned. */
+static nir_def *
+index_wrap(nir_def *d, uint32_t n)
+{
+   nir_alu_instr *sel = index_alu(d, nir_op_bcsel);
+   if (!sel || d->bit_size != 32)
+      return NULL;
+   nir_def *x = sel->src[2].src.ssa;
+   uint32_t k = 0;
+   if (index_operand(sel->src[1].src.ssa, nir_op_iadd, &k) != x || k != 0u - n)
+      return NULL;
+   nir_def *cond = sel->src[0].src.ssa;
+   nir_alu_instr *lt = index_alu(cond, nir_op_ult), *ge = index_alu(cond, nir_op_uge);
+   if (lt && lt->src[1].src.ssa == x && nir_src_is_const(lt->src[0].src) && nir_alu_src_as_uint(lt->src[0]) == n - 1)
+      return x;
+   if (ge && ge->src[0].src.ssa == x && nir_src_is_const(ge->src[1].src) && nir_alu_src_as_uint(ge->src[1]) == n)
+      return x;
+   return NULL;
+}
+
+/* Bound an increment that is constant, selected from two constants,
+ * or a short sum of those. Saturate unknowns and overflowing sums. */
+static uint32_t
+index_step(nir_def *d, unsigned depth)
+{
+   if (d->num_components != 1 || d->bit_size != 32)
+      return UINT32_MAX;
+   if (d->parent_instr->type == nir_instr_type_load_const)
+      return nir_instr_as_load_const(d->parent_instr)->value[0].u32;
+   nir_alu_instr *sel = index_alu(d, nir_op_bcsel);
+   if (sel && nir_src_is_const(sel->src[1].src) && nir_src_is_const(sel->src[2].src))
+      return MAX2(nir_alu_src_as_uint(sel->src[1]), nir_alu_src_as_uint(sel->src[2]));
+   nir_alu_instr *add = index_alu(d, nir_op_iadd);
+   if (add && depth) {
+      uint64_t sum = index_step(add->src[0].src.ssa, depth - 1);
+      sum += index_step(add->src[1].src.ssa, depth - 1);
+      return MIN2(sum, UINT32_MAX);
+   }
+   return UINT32_MAX;
+}
+
+/* An initial x % n and steps in [0,n] keep a circular index below n:
+ * the sum is below 2*n, and one conditional subtraction restores the
+ * invariant. Check the entire recurrence before removing any extra
+ * wraps. Stop on unfamiliar arithmetic or an overly long chain. */
+static bool
+shorten_index_wraps(nir_builder *b, nir_instr *instr, void *unused)
+{
+   (void)b;
+   (void)unused;
+   if (instr->type != nir_instr_type_phi)
+      return false;
+   nir_phi_instr *phi = nir_instr_as_phi(instr);
+   if (phi->def.bit_size != 32 || phi->def.num_components != 1)
+      return false;
+   uint32_t n = 0;
+   nir_def *d = NULL;
+   nir_foreach_phi_src(src, phi) {
+      nir_alu_instr *mod = index_alu(src->src.ssa, nir_op_umod);
+      if (!n && mod && nir_src_is_const(mod->src[1].src)) {
+         n = nir_alu_src_as_uint(mod->src[1]);
+         if (!n || n > UINT32_MAX / 2)
+            return false;
+      } else if (!d) {
+         d = src->src.ssa;
+      } else {
+         return false;
+      }
+   }
+   if (!n || !d)
+      return false;
+   nir_def *redundant[64];
+   unsigned count = 0, budget = 256;
+   while (d != &phi->def) {
+      nir_def *x = index_wrap(d, n);
+      if (!x || !budget--)
+         return false;
+      if (index_wrap(x, n)) {
+         if (count == ARRAY_SIZE(redundant))
+            return false;
+         redundant[count++] = d;
+      } else {
+         uint32_t limit = n;
+         nir_alu_instr *add;
+         while ((add = index_alu(x, nir_op_iadd))) {
+            unsigned i = index_step(add->src[0].src.ssa, 1) <= limit ? 0 : 1;
+            uint32_t step = index_step(add->src[i].src.ssa, 1);
+            if (!budget-- || step > limit)
+               return false;
+            limit -= step;
+            x = add->src[1 - i].src.ssa;
+         }
+      }
+      d = x;
+   }
+   for (unsigned i = 0; i < count; ++i)
+      nir_def_rewrite_uses(redundant[i], index_alu(redundant[i], nir_op_bcsel)->src[2].src.ssa);
+   return count != 0;
+}
+
 static bool
 shorten_index_math(nir_builder *b, nir_alu_instr *alu, void *unused)
 {
@@ -9284,6 +9395,7 @@ interface_read:
        * partially written vectors, then drop dead temporaries. */
       NIR_PASS(_, c.nir, nir_copy_prop);
       NIR_PASS(_, c.nir, nir_shader_alu_pass, shorten_index_math, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, c.nir, nir_shader_instructions_pass, shorten_index_wraps, nir_metadata_control_flow, NULL);
       NIR_PASS(_, c.nir, nir_opt_cse);
       NIR_PASS(_, c.nir, nir_opt_dce);
       NIR_PASS(_, c.nir, nir_shrink_vec_array_vars, nir_var_function_temp);

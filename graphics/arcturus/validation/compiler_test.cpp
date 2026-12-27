@@ -1409,6 +1409,35 @@ TEST(compiler_split_local_indices_preserve_carries_and_multi_bit_products) {
     else unsetenv(flag);
 }
 
+// Circular indices with a known initial range and a bounded dynamic
+// step only need one subtraction. Check that the proof rejects a larger
+// step, a different seed range and a non-equivalent second subtraction.
+TEST(compiler_split_local_wrap_requires_a_bounded_recurrence) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("tri_local_wrap_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const char* flag = "ARCTURUS_ENGINE_SPLIT_LOCALS";
+    const char* env = getenv(flag);
+    const std::string saved = env ? env : "";
+    setenv(flag, "1", 1);
+    auto code = [&](uint32_t step, uint32_t seed, uint32_t threshold, uint32_t once) {
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why, {{0, step}, {1, seed}, {2, threshold}, {3, once ? 0u : 0u - 9u}});
+        CHECK(s && !s->stage.k.pvtmemSize);
+        if (!s) std::printf("       local wrap: %s\n", why.c_str());
+        return s ? s->words : std::vector<uint32_t>{};
+    };
+    auto once = code(7, 9, 8, 1);
+    CHECK(!once.empty());
+    CHECK(code(7, 9, 8, 0) == once);  // start < 9, max step 7 + 2
+    CHECK(code(8, 9, 8, 0) != code(8, 9, 8, 1));    // 8 + 10 = 18
+    CHECK(code(7, 10, 8, 0) != code(7, 10, 8, 1));  // 9 + 9 = 18
+    CHECK(code(7, 9, 7, 0) != once);  // a result of 8 must change
+    if (env) setenv(flag, saved.c_str(), 1);
+    else unsetenv(flag);
+}
+
 // Run the 8x8 float, half, origin, transpose and initializer paths through
 // ir3. The pipeline must expose the same 32 lanes that its AIR reads.
 TEST(compiler_simd_matrix_id) {
