@@ -137,6 +137,7 @@
  *   wifi_irq=2         alioth with wifi=1, also try MHI interrupts after calibration.
  *   wifi_irq_stats=1   on alioth with wifi=1 and wifi_irq set to 1 or 2, report IRQs, MHI events and CPU time every 10 s (default off).
  *   wifi_wq_idle=100   alioth with wifi=1, recheck an empty work queue every 100 ms instead of 5. Enqueue still wakes it.
+ *   wifi_timer_idle=1  alioth with wifi=1, let the ticker wait 2 to 10 ms for timers and delayed work (default off).
  *   wifi_prefer5=0     alioth with wifi=1, do not favour 5 GHz by 15 dB for an unpinned join (default on: a router
  *                      that steers to 5 GHz refuses and drops a phone on its 2.4 GHz).
  *                      Only association refusal allows trying up to three more cached candidates.
@@ -370,6 +371,9 @@ alioth_station_option(const struct hakios_board *b, const char *name)
 	if (!strcmp(name, "wifi_wq_idle")) {
 		return PE_parse_boot_argn("wifi_wq_idle", &v, sizeof(v)) && v == 100 ? v : 0;
 	}
+	if (!strcmp(name, "wifi_timer_idle")) {
+		return PE_parse_boot_argn("wifi_timer_idle", &v, sizeof(v)) && v == 1;
+	}
 	if (!strcmp(name, "wifi_prefer5")) {
 		return !PE_parse_boot_argn("wifi_prefer5", &v, sizeof(v)) || v == 1;
 	}
@@ -410,7 +414,7 @@ hakios_wifi_option(const char *name)
 		return value == 1;
 	}
 	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu") || !strcmp(name, "wifi_prefer5") ||
-	    !strcmp(name, "wifi_m4_ack") || !strcmp(name, "wifi_irq_stats") || !strcmp(name, "wifi_wq_idle")) {
+	    !strcmp(name, "wifi_m4_ack") || !strcmp(name, "wifi_irq_stats") || !strcmp(name, "wifi_wq_idle") || !strcmp(name, "wifi_timer_idle")) {
 		return alioth_station_option(hakios_board(), name);
 	}
 	if (on_pcie() && qca_option(name, &value)) {

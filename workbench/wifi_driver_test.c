@@ -701,6 +701,27 @@ workqueue_idle_option(void)
 }
 
 static void
+ticker_idle_option(void)
+{
+	board = "alioth";
+	whole = true;
+	const char *off[] = { "wifi=1", "wifi=1 wifi_timer_idle=0", "wifi=1 wifi_timer_idle=2", "wifi=1 wifi_wq_idle=100" };
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+		boot_args = off[i];
+		CHECK(!hakios_wifi_option("wifi_timer_idle"), "timer changes need explicit opt-in");
+	}
+	boot_args = "wifi=1 wifi_timer_idle=1";
+	CHECK(hakios_wifi_option("wifi_timer_idle") == 1, "enabled on the full alioth station");
+	CHECK(!hakios_wifi_option("wifi_wq_idle"), "the queue wait is independent");
+	whole = false;
+	CHECK(!hakios_wifi_option("wifi_timer_idle"), "no diagnostic step");
+	whole = true;
+	found = NULL;
+	board = "phone-video";
+	CHECK(!hakios_wifi_option("wifi_timer_idle"), "no other board");
+}
+
+static void
 second_bus(void)
 {
 	static struct spmi_peripheral s1, pin, s8, other[3];
@@ -768,6 +789,7 @@ static const struct {
 	{ "dsp_text_filtered", dsp_text_filtered },
 	{ "dsp_gives_up", dsp_gives_up },
 	{ "workqueue_idle_option", workqueue_idle_option },
+	{ "ticker_idle_option", ticker_idle_option },
 	{ "second_bus", second_bus },
 };
 

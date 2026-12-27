@@ -262,19 +262,61 @@ static struct {
 	unsigned long when;
 } later[16];
 
+/* Protected by lx_os_lock. The ticker can sleep longer only while both
+ * lists allow it. Compare deadlines by signed distance as at expiry, also
+ * across tick wrap. The driver reads jiffies directly, so cap the coarser
+ * clock at 10 ms and keep the old 2 ms interval when something is due.
+ */
+static bool ticker_idle;
+static unsigned long long ticker_epoch;
+
+static unsigned long
+ticker_now(void)
+{
+	return (unsigned long)((lx_os_nanoseconds() - ticker_epoch) / 1000000ull);
+}
+
+static unsigned long
+ticker_wait_ms(unsigned long now)
+{
+	long next = 10;
+
+	for (unsigned i = 0; i < nitems(armed); i++) {
+		if (armed[i] != NULL) {
+			long left = (long)(armed[i]->expires - now);
+			if (left < next) next = left;
+		}
+	}
+	for (unsigned i = 0; i < nitems(later); i++) {
+		if (later[i].work != NULL) {
+			long left = (long)(later[i].when - now);
+			if (left < next) next = left;
+		}
+	}
+	return next < 2 ? 2 : (unsigned long)next;
+}
+
 static void
 ticker(void *argument)
 {
 	unsigned long long began = lx_os_nanoseconds();
 
 	ticker_self = lx_os_thread_self();
+	if (lx_os_option("wifi_timer_idle") == 1) {
+		lx_os_lock();
+		ticker_epoch = began;
+		ticker_idle = true;
+		lx_os_unlock();
+		lx_tell("lx: wifi_timer_idle=1: ticker waits 2 to 10 ms for timers and delayed work\n");
+	}
 	for (;;) {
 		struct timer_list *due = NULL;
 		struct delayed_work *work = NULL;
 		struct workqueue_struct *queue = NULL;
 
 		lx_os_lock();
-		lx_os_sleep(&jiffies, 2 * 1000000ull);
+		/* Both producers wake this key under the same lock. */
+		lx_os_sleep(&jiffies, ticks_to_ns(ticker_idle ? ticker_wait_ms(ticker_now()) : 2));
 		jiffies = (unsigned long)((lx_os_nanoseconds() - began) / 1000000ull);
 		for (unsigned i = 0; i < nitems(armed) && due == NULL; i++) {
 			if (armed[i] != NULL && (long)(jiffies - armed[i]->expires) >= 0) {
@@ -355,7 +397,9 @@ linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed
 	if (slot >= 0) {
 		later[slot].work = dwork;
 		later[slot].queue = wq;
-		later[slot].when = jiffies + delay;
+		/* A relative delay starts at enqueue, even in a long idle wait. */
+		later[slot].when = (ticker_idle ? ticker_now() : jiffies) + delay;
+		if (ticker_idle) lx_os_wakeup(&jiffies);
 	}
 	lx_os_unlock();
 	if (slot < 0) {
@@ -440,6 +484,7 @@ mod_timer(struct timer_list *timer, unsigned long expires)
 	timer->expires = expires;
 	if (slot >= 0) {
 		armed[slot] = timer;
+		if (ticker_idle) lx_os_wakeup(&jiffies);
 	}
 	lx_os_unlock();
 	if (slot < 0) {

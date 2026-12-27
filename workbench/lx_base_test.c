@@ -254,7 +254,7 @@ void lx_os_unlock(void) { pthread_mutex_unlock(&os_lock); }
 /* Observe waits under os_lock, without relying on the host scheduler's timing.
  * A broadcast for some other address must not count as the queue's wakeup.
  */
-static unsigned wq_idle;
+static unsigned wq_idle, timer_idle;
 static const void *watch;
 static unsigned long long watched_ns;
 static unsigned watched_wakes;
@@ -288,6 +288,7 @@ unsigned
 lx_os_option(const char *name)
 {
 	if (!strcmp(name, "wifi_wq_idle")) return wq_idle;
+	if (!strcmp(name, "wifi_timer_idle")) return timer_idle;
 	return 0;
 }
 unsigned lx_os_radio_model(void) { return LX_RADIO_WCN6750; }
@@ -395,6 +396,20 @@ delayed_pending_on_queue(void)
 	CHECK(counted.runs == 1, "it ran once, not %d times", counted.runs);
 }
 
+static unsigned long long
+first_wait(void)
+{
+	unsigned long long observed = 0;
+
+	for (int ms = 0; !observed && ms < 2000; ms++) {
+		ms_sleep(1);
+		lx_os_lock();
+		observed = watched_ns;
+		lx_os_unlock();
+	}
+	return (observed);
+}
+
 static void
 check_empty_queue(unsigned idle_ms, unsigned expected_ms)
 {
@@ -409,12 +424,7 @@ check_empty_queue(unsigned idle_ms, unsigned expected_ms)
 	if (wq) watch = __containerof(wq, struct lx_workqueue, shown);
 	lx_os_unlock();
 	if (!wq) return;
-	for (int ms = 0; !observed && ms < 2000; ms++) {
-		ms_sleep(1);
-		lx_os_lock();
-		observed = watched_ns;
-		lx_os_unlock();
-	}
+	observed = first_wait();
 	CHECK(observed == expected_ms * 1000000ull, "empty wait %llu ns, expected %u ms", observed, expected_ms);
 	CHECK(linux_queue_work_on(0, wq, &counted.dwork.work), "one piece queued");
 	lx_os_lock();
@@ -426,6 +436,86 @@ check_empty_queue(unsigned idle_ms, unsigned expected_ms)
 
 static void empty_queue_default(void) { check_empty_queue(0, 5); }
 static void empty_queue_idle(void) { check_empty_queue(100, 100); }
+
+static unsigned timer_runs;
+
+static void
+timer_fired(struct timer_list *timer __attribute__((unused)))
+{
+	__atomic_add_fetch(&timer_runs, 1, __ATOMIC_SEQ_CST);
+}
+
+static void
+check_ticker(unsigned on)
+{
+	struct timer_list timer = { .function_415 = timer_fired };
+	unsigned long long expected_ns = (on ? 10 : 2) * 1000000ull;
+
+	timer_idle = on;
+	watch = &jiffies;
+	struct workqueue_struct *wq = start();
+	if (!wq) return;
+	unsigned long long observed = first_wait();
+	CHECK(observed == expected_ns, "empty ticker waited %llu ns, expected %llu ns", observed, expected_ns);
+
+	/* A distant timer, then an earlier delayed work and a re-arm of the
+	 * original timer. Each insertion must wake the ticker on its own key.
+	 */
+	CHECK(!mod_timer(&timer, 60000), "first arm");
+	CHECK(linux_queue_delayed_work_on(0, wq, &counted.dwork, 4), "delayed work queued");
+	lx_os_lock();
+	unsigned long next = jiffies + 3;
+	lx_os_unlock();
+	CHECK(mod_timer(&timer, next), "earlier expiry replaces a pending timer");
+	lx_os_lock();
+	CHECK(watched_wakes == (on ? 3u : 0u), "ticker wakeups on arm, delayed enqueue and re-arm: %u", watched_wakes);
+	lx_os_unlock();
+	for (int ms = 0; ms < 2000 && (!__atomic_load_n(&timer_runs, __ATOMIC_SEQ_CST) ||
+	    !__atomic_load_n(&counted.runs, __ATOMIC_SEQ_CST)); ms++) {
+		ms_sleep(1);
+	}
+	CHECK(!timer_delete_sync(&timer), "timer expired");
+	linux_destroy_workqueue(wq);
+	CHECK(timer_runs == 1 && counted.runs == 1, "timer and work ran once (%u, %d)", timer_runs, counted.runs);
+}
+
+static void ticker_default(void) { check_ticker(0); }
+static void ticker_idle_enabled(void) { check_ticker(1); }
+
+/* No worker threads here: fixed tick values include an unsigned wrap. */
+static void
+ticker_deadlines(void)
+{
+	struct timer_list a = { .expires = 80 }, b = { .expires = 76 };
+
+	CHECK(ticker_wait_ms(70) == 10, "bounded idle");
+	armed[0] = &a;
+	armed[1] = &b;
+	CHECK(ticker_wait_ms(70) == 6, "the earlier timer wins");
+	later[3].work = &counted.dwork;
+	later[3].when = 74;
+	CHECK(ticker_wait_ms(70) == 4, "delayed work can be earlier");
+	CHECK(ticker_wait_ms(75) == 2, "overdue work keeps the old cadence");
+	later[3].work = NULL;
+	armed[1] = NULL;
+	a.expires = 3;
+	CHECK(ticker_wait_ms(ULONG_MAX - 2) == 6, "next deadline is beyond wrap");
+	a.expires = ULONG_MAX;
+	CHECK(ticker_wait_ms(3) == 2, "previous deadline is before wrap");
+	armed[0] = NULL;
+
+	/* Simulate a queued request eight ticks into a ten-tick idle sleep. */
+	struct lx_workqueue queue = { 0 };
+	ticker_idle = true;
+	ticker_epoch = lx_os_nanoseconds() - 8000000ull;
+	jiffies = 0;
+	linux_init_delayed_work(&counted.dwork, counted_runs);
+	CHECK(linux_queue_delayed_work_on(0, &queue.shown, &counted.dwork, 4), "delayed request accepted");
+	CHECK(later[0].when >= 12 && later[0].when <= ticker_now() + 4,
+	    "relative request uses enqueue time, not stale jiffies (%lu)", later[0].when);
+	CHECK(linux_cancel_delayed_work(&counted.dwork), "still cancellable before dispatch");
+	CHECK(ticker_wait_ms(8) == 10, "cancelled requests do not shorten the wait");
+}
 
 /* Waiting for its time, queued again without a delay: pending, as Linux has it -- false, and it runs once, at its time. */
 static void
@@ -491,6 +581,9 @@ static const struct {
 	{ "delayed_pending_waiting", delayed_pending_waiting },
 	{ "empty_queue_default", empty_queue_default },
 	{ "empty_queue_idle", empty_queue_idle },
+	{ "ticker_default", ticker_default },
+	{ "ticker_idle_enabled", ticker_idle_enabled },
+	{ "ticker_deadlines", ticker_deadlines },
 	{ "kfree_null", kfree_null },
 	{ "sizes_past_the_largest", sizes_past_the_largest },
 };
