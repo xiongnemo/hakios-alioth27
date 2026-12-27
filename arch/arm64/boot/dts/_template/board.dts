@@ -249,6 +249,8 @@
 		//                              // reserved-memory node the DSP's memory-region points at
 		// charge-counter-divisor = <100>; // 100 when the battery manager counts charge in 1/100 uAh (a gauge that is
 		//                              // not a BQ: Linux's qti_battery_charger.c); left out: in uAh
+		// glink-queue = <0x4000>;      // only for a DSP that waits for our GLINK queue to be made before it starts (an
+		//                              // SM8250's): step 8 of adsp_step= says that GLINK's items are not all there
 	// };
 
 	// The GPU, for the feature "gpu-a660" (Documentation/drivers.md). From the SoC's -gpu.dtsi in the Android device

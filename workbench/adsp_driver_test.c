@@ -35,6 +35,11 @@ in_smem(vm_offset_t address)
 	return smem_bytes != NULL && address >= (vm_offset_t)smem_bytes && address < (vm_offset_t)smem_bytes + SMEM_BYTES;
 }
 
+/* the shared memory's hardware lock: who has it */
+#define LOCK_AT         0x01f43000ul
+static uint32_t lock_owner;
+static unsigned lock_taken;
+
 uint32_t
 hakios_test_rd(vm_offset_t address)
 {
@@ -50,6 +55,9 @@ hakios_test_rd(vm_offset_t address)
 	if (address >= AOSS_AT && address < AOSS_AT + 0x400) {
 		return aoss_regs[(address - AOSS_AT) / 4];
 	}
+	if (address == LOCK_AT) {
+		return lock_owner;
+	}
 	return 0;
 }
 
@@ -58,6 +66,11 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 {
 	if (in_smem(address)) {
 		memcpy((void *)address, &value, 4);
+		return;
+	}
+	if (address == LOCK_AT) {                                       /* (taken while it is free, or given back) */
+		lock_owner = value == 0 || lock_owner == 0 ? value : lock_owner;
+		lock_taken += value != 0 && lock_owner == value;
 		return;
 	}
 	if (address == IPCC_AT + 0x1c) {                                /* (IPCC_CLEAR): that one heard, the next named */
@@ -638,6 +651,41 @@ stop_and_quiesce(void)
 	CHECK(ssc_stops == 1 && rpc_stops == 1, "the panic path leaves both sleeping port handlers alone");
 }
 
+/* our queue of GLINK's: made in our partition with the DSP, under the lock, where the board says that it is ours to make;
+ * found and used again the next time */
+static void
+our_queue(void)
+{
+	uint32_t cacheline = 0, size = 0, partition, queue;
+
+	phone();
+	shared_memory();
+	smem_lock.phys = LOCK_AT;
+	partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
+	lock_owner = 3;
+	CHECK(partition != 0 && !our_queue_made(partition) && smem_item(ITEM_GLINK_OUR_QUEUE, &size) == 0 && lock_owner == 3,
+	    "nothing made while another processor has the lock: %s", log_text);
+	lock_owner = 0;
+	CHECK(our_queue_made(partition) && lock_taken == 1 && lock_owner == 0, "made under the lock, and that given back: %s", log_text);
+	queue = smem_item(ITEM_GLINK_OUR_QUEUE, &size);
+	CHECK(queue != 0 && queue % 8 == 0 && size == 0x4000, "%u bytes at %#x", size, queue);
+	CHECK(our_queue_made(partition) && lock_taken == 1 && smem_item(ITEM_GLINK_OUR_QUEUE, &size) == queue, "found again, not made twice");
+}
+
+/* a board that does not say so: the DSP makes it, and nothing is written here */
+static void
+no_queue_of_ours(void)
+{
+	uint32_t cacheline = 0, size = 0, partition;
+
+	board = "phone-cmd";
+	shared_memory();
+	smem_lock.phys = LOCK_AT;
+	partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
+	CHECK(partition != 0 && hakios_board()->adsp.glink_queue == 0 && our_queue_made(partition), "nothing to do");
+	CHECK(lock_taken == 0 && smem_item(ITEM_GLINK_OUR_QUEUE, &size) == 0, "and nothing done");
+}
+
 /*
  * An image as the SM8250's is: relocatable, linked elsewhere than the DSP's memory, the hashes' place in the table the
  * unsplit file's (the next page), a segment that ends in the middle of eight bytes with nobody's bytes after it, and
@@ -730,7 +778,7 @@ static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
-		{ "a_relocatable_image", a_relocatable_image }, { "an_image_linked_elsewhere", an_image_linked_elsewhere },
+		{ "our_queue", our_queue }, { "no_queue_of_ours", no_queue_of_ours }, { "a_relocatable_image", a_relocatable_image }, { "an_image_linked_elsewhere", an_image_linked_elsewhere },
 		{ "a_fixed_image", a_fixed_image },
 	{ "intent_answer_own_channel", intent_answer_own_channel },
 	{ "intent_told_again", intent_told_again },

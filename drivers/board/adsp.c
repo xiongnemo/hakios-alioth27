@@ -1331,18 +1331,18 @@ static struct block smem_lock = { "shared memory's lock", 0, 0x1000 }; /* where:
 
 /* Our item made in the partition, as Linux's qcom_smem_alloc_private() makes one (board/wifi.c: our_item_make()). */
 static bool
-our_item_make(uint32_t partition)
+item_make(uint32_t partition, uint32_t item, uint32_t bytes)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
-	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
+	const uint32_t item_size = (bytes + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
 	uint32_t owner = ~0u, at;
 	bool made = false;
 
 	lck_mtx_lock(&hakios_smem_alloc_lock);         /* (the Wi-Fi's start allocates under the same hardware lock) */
 	need(&smem_lock);
 	printf("adsp: %u: about to take the lock (%#x), write an entry for item %u with %u bytes behind it at the partition's mark, "
-	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, ITEM_SMP2P_OURS, item_size, need_bytes);
+	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, item, item_size, need_bytes);
 	snprintf(last_write, sizeof(last_write), "step %u took the shared memory's lock", step);
 	for (uint32_t ms = 0; ms <= 1000; ms++) {
 		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
@@ -1363,7 +1363,7 @@ our_item_make(uint32_t partition)
 		goto out;
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
-		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == ITEM_SMP2P_OURS ||
+		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == item ||
 		    entry.size > header.size) {
 			break;
 		}
@@ -1378,9 +1378,9 @@ our_item_make(uint32_t partition)
 		printf("adsp: %u: no room: %u bytes wanted, %u free: nothing is written\n", step, need_bytes, header.free_cached - at);
 		goto out;
 	}
-	smem_poke(partition + at, SMEM_CANARY | ITEM_SMP2P_OURS << 16);
+	smem_poke(partition + at, SMEM_CANARY | item << 16);
 	smem_poke(partition + at + 4, item_size);
-	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
+	smem_poke(partition + at + 8, item_size - bytes);
 	smem_poke(partition + at + 12, 0);
 	hakios_barrier();
 	smem_poke(partition + __offsetof(struct smem_partition, free_uncached), at + need_bytes);
@@ -1394,6 +1394,37 @@ out:
 }
 
 static void glink_reset(void);
+
+#define ITEM_GLINK_OUR_QUEUE    479
+/*
+ * Our queue of GLINK's, where the board's adsp { } says that it is ours to make (glink-queue: its bytes): the SM8250's DSP
+ * makes the descriptor and its own queue once it runs, and waits for ours, which Linux makes on every chip
+ * (qcom_glink_smem_register()). Elsewhere the DSP has been seen to make all three, and none is made here.
+ */
+static bool
+our_queue_made(uint32_t partition)
+{
+	const uint32_t bytes = hakios_board()->adsp.glink_queue;
+	uint32_t size = 0, queue;
+
+	if (bytes == 0) {
+		return true;
+	}
+	queue = smem_item(ITEM_GLINK_OUR_QUEUE, &size);
+	if (queue == 0) {
+		if (!item_make(partition, ITEM_GLINK_OUR_QUEUE, bytes)) {
+			return false;
+		}
+		queue = smem_item(ITEM_GLINK_OUR_QUEUE, &size);
+	}
+	if (queue == 0 || size != bytes) {
+		printf("adsp: %u: OUR QUEUE (item %u) IS NOT AS IT SHOULD BE: %#x, %u bytes and not %u\n", step, ITEM_GLINK_OUR_QUEUE, queue,
+		    size, bytes);
+		return false;
+	}
+	printf("adsp: %u: our queue of GLINK's (item %u): %u bytes at %#lx\n", step, ITEM_GLINK_OUR_QUEUE, size, SMEM_PHYS + queue);
+	return true;
+}
 
 static bool
 step_our_item(void)
@@ -1413,7 +1444,7 @@ step_our_item(void)
 		printf("adsp: %u: item %u is there, at %#lx: a kernel before this one made it, and it is used again\n", step,
 		    ITEM_SMP2P_OURS, SMEM_PHYS + our_item);
 	} else {
-		if (!our_item_make(partition)) {
+		if (!item_make(partition, ITEM_SMP2P_OURS, sizeof(struct smp2p))) {
 			return false;
 		}
 		our_item = our_item_find();
@@ -1448,6 +1479,9 @@ step_our_item(void)
 		return false;
 	}
 	show_words("our item reads back", &ours);
+	if (!our_queue_made(partition)) {
+		return false;
+	}
 	glink_reset();
 	return true;
 }
@@ -1601,7 +1635,6 @@ step_start(void)
 /* ---- GLINK (board/wifi.c; items 478 to 480 of our partition with the audio DSP) ------------------- */
 
 #define ITEM_GLINK_DESCRIPTOR   478
-#define ITEM_GLINK_OUR_QUEUE    479
 #define ITEM_GLINK_THEIR_QUEUE  480
 #include "glink_queue.h"             /* the descriptor's words, and the arithmetic of the two queues' marks */
 

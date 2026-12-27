@@ -94,6 +94,7 @@
 		firmware = "fw";
 		memory = <0x8bb00000>;
 		memory-size = <0x02500000>;
+		glink-queue = <0x4000>;         // (without it the DSP came up and GLINK did not: 2026-12-27)
 	};
 
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.

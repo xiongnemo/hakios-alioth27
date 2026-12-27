@@ -165,7 +165,7 @@ BOARD_SCHEMA = {
                    'name': (str, False)},
     'slpi': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
-             'charge_counter_divisor': (int, False)},
+             'charge_counter_divisor': (int, False), 'glink_queue': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'firmware_prefix': (str, False),
             'gmem_kb': (int, True),
             'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
@@ -860,6 +860,8 @@ def load(problems=None):
                 problems.add(f'{rel} [adsp]', 'memory_size: whole pages, and not 0')
             if adsp['memory'] == 0 or adsp['memory'] & 0xfff:
                 problems.add(f'{rel} [adsp]', 'memory: the address of the DSP\'s reserved memory, on a page, and not 0')
+            if 'glink_queue' in adsp and (not 1024 <= adsp['glink_queue'] <= 0x10000 or adsp['glink_queue'] & 7):
+                problems.add(f'{rel} [adsp]', 'glink_queue: 1024 to 65536 bytes, a multiple of eight (Linux makes 0x4000)')
             if adsp.get('charge_counter_divisor', 1) == 0:
                 problems.add(f'{rel} [adsp]', 'charge_counter_divisor must not be 0')
             if not re.fullmatch(r'[A-Za-z0-9._-]+', adsp['firmware']):
@@ -1254,7 +1256,8 @@ def table_text(socs, boards):
         if adsp:
             out.append(f'\t\t.adsp = {{ .firmware = {c_string(adsp["firmware"])}, .memory = {adsp["memory"]:#010x}, '
                        f'.memory_size = {adsp["memory_size"]:#010x}, '
-                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)} }},')
+                       f'.charge_counter_divisor = {adsp.get("charge_counter_divisor", 1)}'
+                       + (f', .glink_queue = {adsp["glink_queue"]:#x}' if 'glink_queue' in adsp else '') + ' },')
         radio = board.get('wifi')
         if radio:
             supplies = ", ".join(c_string(name) for name in radio.get("supplies", ["", "", ""]))

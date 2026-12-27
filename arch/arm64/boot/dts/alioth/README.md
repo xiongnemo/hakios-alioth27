@@ -26,8 +26,8 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Works (2026-12-27): the home screen and apps are drawn by it, through the Arcturus Engine of the branch `w26-arcverify`, at 305 MHz; some home screen icons come out too bright. `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Found, set up and its waveforms loaded (`haptic=3`, 2026-12-27); nothing played yet. The 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
-| Sensors | `slpi` / `slpi=1 sensors=1 slpi_step=N` | Not working yet: the sensor DSP is only looked at, never started |
-| Audio DSP | `adsp` / `adsp=1` | Listed (written 2026-12-27), not yet run on the phone with this kernel. Its image is relocatable, which `board/adsp.c` takes now. No sound yet: the amplifiers (CS35L41) have no driver on this branch |
+| Sensors | `slpi` / `slpi=1 sensors=1 slpi_step=N` | Not working yet: the sensor DSP's shared memory, supplies, image and catalogue are looked at (steps 1 to 3 pass, 2026-12-27), and it is never started |
+| Audio DSP | `adsp` / `adsp=1` | TrustZone takes its image and it starts (2026-12-27); GLINK did not come up, as nobody had made our queue: `glink-queue` in `adsp { }` does since, not yet run. No sound yet: the amplifiers (CS35L41) have no driver on this branch |
 | Wi-Fi (QCA6390), modem (SDX55), camera, NFC | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
