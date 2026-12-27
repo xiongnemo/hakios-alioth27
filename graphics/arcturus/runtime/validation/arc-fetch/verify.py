@@ -11,7 +11,11 @@ LAYERS = (("pack10", 130), ("to8", 96), ("relay8", 128), ("alpha-over", 130), ("
 SECTIONS = ("--- kept lines ", "--- end of kept lines ", "--- kernel message buffer ")
 
 
-def expected_lines(switch=False, layers=False):
+def expected_lines(switch=False, layers=False, alpha_view=False):
+    if alpha_view:
+        return ["begin alpha-view", "PASS setup Adreno 650 Arcturus", "PASS case=r8-write bad=0 pixels=8643",
+                *(f"PASS case={name} bad=0,0,0 pixels=8643" for name in ("a8-view", "a8-direct", "r8-direct")),
+                "PASS done cases=4/4"]
     if layers:
         return ["begin layers", "PASS setup Adreno 650 Arcturus",
                 *(f"PASS case={name} bad=0,0,0 pixels={n*n}" for name, n in LAYERS),
@@ -127,6 +131,48 @@ def check_layers(text, pid):
     return None
 
 
+def check_alpha_route(text, pid):
+    prefix = f"ArcturusEngine[ArcFetch {pid}]: metal-flow: "
+    events, last = {}, 0
+    for line in text.splitlines():
+        if line.startswith(SECTIONS):
+            last = 0
+        if prefix not in line:
+            continue
+        msg = line.split(prefix, 1)[1].strip()
+        if msg.startswith("enabled "):
+            continue
+        draw = re.fullmatch(r"([1-4]) e\1 draw av_vertex\+av_(.+)", msg)
+        if not draw or int(draw[1]) <= last:
+            return "unexpected alpha-view draw " + msg
+        last = int(draw[1])
+        if events.setdefault(last, draw[2]) != draw[2]:
+            return "conflicting alpha-view replay"
+    if len(events) != 4:
+        return "missing alpha-view draws"
+    plain = "blend=0 rgb=0:1,0 a=0:1,0 fetch=0"
+    over = "blend=1 rgb=0:1,5 a=0:1,5 fetch=0"
+    writer = re.fullmatch(r"write writes=1 reads=0 #([1-9]\d*) out0=129x67/10:R8Unorm/rgb1 "
+                          r"load=2 half=0 fb=0 mask=8 " + plain, events[1])
+    if not writer:
+        return "unexpected R8 producer"
+    targets, sources = [], []
+    for seq in range(2, 5):
+        pattern = "read writes=7 reads=0"
+        for i in range(3):
+            pattern += (rf" #([1-9]\d*) out{i}=129x67/70:RGBA8Unorm/rgba load=2 half=0 fb=0 mask=f "
+                        + (over if i == 2 else plain))
+        fmt = 10 if seq == 4 else 1
+        state = re.fullmatch(pattern + rf" t0=#([1-9]\d*)/{fmt} t1=#\4/{fmt}", events[seq])
+        if not state or (targets and targets != state.groups()[:3]):
+            return f"wrong alpha-view targets, blend or source at draw {seq}"
+        targets = state.groups()[:3]
+        sources.append(state[4])
+    if len(set(targets).union(sources)) != 6 or sources[2] != writer[1]:
+        return "expected separate A8 view and A8 control followed by the original R8 texture"
+    return None
+
+
 # The kernel names the process in a VM diagnostic. Match only that
 # record, with a timestamp and a range, never a bare ArcFetch message.
 UNNEST = re.compile(
@@ -136,11 +182,11 @@ UNNEST = re.compile(
 )
 
 
-def check(text, route=False, switch=False, layers=False):
+def check(text, route=False, switch=False, layers=False, alpha_view=False):
     # A wrapped main ring and the separately kept section can overlap.
     # Each section must be a strictly ordered subsequence from the same
     # process. An explicit failure always rejects the whole run.
-    expected = expected_lines(switch, layers)
+    expected = expected_lines(switch, layers, alpha_view)
     seen, pid, boot, last = set(), None, False, -1
     for line in text.splitlines():
         if line.startswith("== XNULOADER run"):
@@ -167,6 +213,8 @@ def check(text, route=False, switch=False, layers=False):
         last = index
     if len(seen) != len(expected):
         return "missing ArcFetch results"
+    if alpha_view:
+        return check_alpha_route(text, pid) if route else None
     if layers:
         return check_layers(text, pid) if route else None
     if route:
@@ -272,6 +320,32 @@ def self_test():
     if check("\n".join(numeric), layers=True) or not check("\n".join(numeric)):
         raise AssertionError("confused numeric modes")
 
+    alpha = ["ArcFetch[9] " + s for s in expected_lines(alpha_view=True)]
+    prefix = "ArcturusEngine[ArcFetch 9]: metal-flow: "
+    plain = "blend=0 rgb=0:1,0 a=0:1,0 fetch=0"
+    over = "blend=1 rgb=0:1,5 a=0:1,5 fetch=0"
+    flow = [prefix + "1 e1 draw av_vertex+av_write writes=1 reads=0 #7 out0=129x67/10:R8Unorm/rgb1 "
+            "load=2 half=0 fb=0 mask=8 " + plain]
+    for i, source in enumerate(("11/1", "10/1", "7/10"), 2):
+        outputs = "".join(f" #{j+1} out{j}=129x67/70:RGBA8Unorm/rgba load=2 half=0 fb=0 mask=f "
+                          + (over if j == 2 else plain) for j in range(3))
+        flow.append(prefix + f"{i} e{i} draw av_vertex+av_read writes=7 reads=0{outputs} t0=#{source} t1=#{source}")
+    run = alpha + flow
+    if check("\n".join(alpha), alpha_view=True) or not check("\n".join(alpha)):
+        raise AssertionError("confused alpha-view with default")
+    for lines in (run, run + keep + run, run[-5:] + keep + run[:-4]):
+        error = check("\n".join(lines), route=True, alpha_view=True)
+        if error:
+            raise AssertionError(error)
+    invalid = [good, numeric, alpha, run + flow, run + keep + ["ArcFetch[9] FAIL setup"]]
+    invalid.extend(run[:i] + run[i+1:] for i in range(len(run)))
+    for a, b in (("bad=0,0,0", "bad=0,1,0"), ("pixels=8643", "pixels=8642"), ("blend=1", "blend=0"),
+                 ("t1=#11/1", "t1=#10/1"), ("#7/10", "#8/10"), ("#11/1", "#10/1"), ("mask=8", "mask=f")):
+        invalid.append([x.replace(a, b) for x in run])
+    for lines in invalid:
+        if not check("\n".join(lines), route=True, alpha_view=True):
+            raise AssertionError("accepted invalid alpha-view evidence")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -279,6 +353,7 @@ if __name__ == "__main__":
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--route", action="store_true", help="also require the recorded attachment masks and fetch slots")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--alpha-view", action="store_true", help="R8 draw and A8 view against both direct formats")
     modes.add_argument("--layers", action="store_true", help="five separate packed texture and source-over trials")
     modes.add_argument("--switch", action="store_true", help="require four mask trials and ordered metal-flow evidence")
     args = parser.parse_args()
@@ -289,10 +364,12 @@ if __name__ == "__main__":
         if args.self_test:
             raise SystemExit(0)
         parser.error("provide a loader log or --self-test")
-    problem = check(args.log.read_text(encoding="utf-8", errors="replace"), args.route, args.switch, args.layers)
+    problem = check(args.log.read_text(encoding="utf-8", errors="replace"), args.route, args.switch, args.layers, args.alpha_view)
     if problem:
         raise SystemExit(problem)
     summary = "twelve cases and mask transitions" if args.switch else "eight cases"
+    if args.alpha_view:
+        summary = "four alpha-view cases"
     if args.layers:
         summary = "five layer cases"
     print(f"ArcFetch passed all {summary}" + (" and route checks" if args.route else ""))

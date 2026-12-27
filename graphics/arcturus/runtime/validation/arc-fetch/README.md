@@ -158,3 +158,30 @@ can fail the route check separately from the numerical result. Inspect the
 first failing case before attributing a downstream mismatch. This test
 covers shared textures with defined loads. It does not test IOSurface
 conversion, unspecified attachment contents, or system shaders.
+
+## A8 view of an R8 drawing
+
+Use the opt-in command `/hakios/bin/ArcFetch --alpha-view`. Keep
+`gpu=1 metal=1 metal_procs=ArcFetch keep_words=ArcFetch`. For the optional
+route check, add `metal_flow=ArcFetch` without a filter or skip count.
+
+~~~sh
+EXTRA_BIN="$OBJ/arc-fetch/ArcFetch" RC_JOBS="$check/rc.alpha-view" bash darwin/userland/root26-darwin.sh
+python3 -IB "$check/verify.py" --alpha-view "$log"
+python3 -IB "$check/verify.py" --alpha-view --route "$log"
+cc -std=c11 -O2 -Wall -Wextra -Werror "$check/test_alpha.c" -o "$OBJ/arc-fetch/test_alpha"
+"$OBJ/arc-fetch/test_alpha"
+~~~
+
+Require `PASS done cases=4/4`. The first command buffer draws a 129 by 67
+R8Unorm mask with pixel format view usage, then consumes its A8Unorm view
+without a CPU round trip. `r8-write` checks all 8,643 original bytes after
+completion. `a8-view`, `a8-direct` and `r8-direct` test the view, an
+independent A8 upload and the original R8 texture. The three `bad` counts
+refer to integer texel reads, linear samples at texel centres and
+premultiplied magenta over opaque green using the sampled alpha.
+The A8 results must be (0, 0, 0, r) and (r, 255 - r, r, 255) after blending.
+R8 must return (r, 0, 0, 255) and produce opaque magenta. Compare every
+channel as an exact RGBA8Unorm code. The pattern visits all 256 values.
+`--route` additionally checks the four draw records, separate texture
+handles, input formats, blend state and reuse of the original R8 handle.
