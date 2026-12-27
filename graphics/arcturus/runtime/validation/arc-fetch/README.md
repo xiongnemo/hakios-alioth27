@@ -58,3 +58,46 @@ complete system icon renderer.
 For an independent host check of the reference arithmetic and scissor rectangles, run
 `cc -std=c11 -O2 -Wall -Wextra -Werror test_reference.c -o /tmp/test_arc_fetch && /tmp/test_arc_fetch`
 in this directory.
+
+## Fetching an attachment without writing it
+
+ArcFetch --switch keeps the eight original checks and adds four trials.
+No argument keeps the original shader library, pipelines and log format.
+Use the same build with rc.switch in place of rc.jobs. For a combined boot,
+run /hakios/bin/ArcFetch --switch once after the compiler service starts.
+
+~~~sh
+EXTRA_BIN="$OBJ/arc-fetch/ArcFetch" RC_JOBS="$check/rc.switch" bash darwin/userland/root26-darwin.sh
+python3 -IB "$check/verify.py" --switch --route "$log"
+~~~
+
+Use a plugin with the ordered trace enabled for ArcFetch. For a first run
+add these settings to the usual Metal image. Merge the process and keep
+lists. Leave metal_flow_skip and metal_color_match unset.
+
+~~~
+gpu=1 metal=1 metal_procs=ArcFetch metal_color=ArcFetch metal_flow=ArcFetch metal_fb=sysmem:ArcFetch keep_words=ArcFetch,metal-color:,metal-flow:
+~~~
+
+Each trial seeds all three targets and adds negative coverage to green on
+the RG32Float target. The next draws only write target 0. The CPU checks
+each pixel of all three targets, including retained coverage on target 1
+and the unchanged half4 on target 2. All values are exact binary fractions.
+
+| Case | Operation after seed and green |
+| --- | --- |
+| mask-fixed | Read target 1. Blend a premultiplied source with One and OneMinusSourceAlpha on target 0. |
+| mask-manual | Read targets 1 and 0. Compute source-over in the shader with a distinct source and fixed blending disabled. |
+| mask-switch | Alternate fixed and manual three times on overlapping scissors in a single encoder. |
+| mask-reload | Repeat that sequence, storing and loading all three attachments after the third source-over draw. |
+
+The verifier requires 12/12 and the 14 source-over draws in the ordered
+metal-flow trace for the same PID. It checks the encoder boundaries, texture
+IDs, format, masks, framebuffer reads, fetch slots and RGB and alpha factors.
+The fixed draw uses writes=1 reads=2 with attachment 1 in slot 0. The manual
+draw uses writes=1 reads=3 with attachment 1 in slot 0 and attachment 0 in
+slot 1. A missing trace or a different slot assignment fails verification
+even if all numerical cases pass. The separate --route option retains the
+original green-only and three-target checks in metal-color. If only the
+switch case fails, compare the transition to the reload case. For a tile
+comparison repeat with metal_fb=gmem:ArcFetch and confirm GMEM use locally.

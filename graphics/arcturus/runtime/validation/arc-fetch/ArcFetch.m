@@ -4,12 +4,13 @@
 #import <Metal/Metal.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 #include "reference.h"
 
 static const MTLPixelFormat formats[Targets] = {MTLPixelFormatRGBA16Float, MTLPixelFormatRG32Float, MTLPixelFormatRGBA16Float};
 static const unsigned start[Targets] = {0, 4, 6};
-static const char *const names[StepCount] = {"arc_seed", "arc_green", "arc_fetch", "arc_light"};
+static const char *const names[StepCount] = {"arc_seed", "arc_green", "arc_fetch", "arc_light", "arc_fixed", "arc_manual"};
 static id<MTLTexture> target[Targets], input[4];
 static id<MTLRenderPipelineState> programs[StepCount];
 
@@ -49,7 +50,19 @@ static NSString *const shader =
     "  return {half4(outA), outB, half4(outC)};\n"
     "}\n";
 
-static BOOL setup(id<MTLDevice> device)
+// Target 1 is fetched without being exported. The fixed-function path
+// emits a premultiplied source. The shader path fetches the destination
+// as well and performs source-over with a different source colour.
+static NSString *const switchShader =
+    @"fragment half4 arc_fixed(float2 b [[color(1)]]) {\n"
+    "  return half4(b.r * .5f, b.g * .5f, .125f, .5f);\n"
+    "}\n"
+    "fragment half4 arc_manual(float2 b [[color(1)]], half4 a [[color(0)]]) {\n"
+    "  float4 src = float4(b.g * .5f, .25f, b.r * .5f, .5f);\n"
+    "  return half4(src + float4(a) * (1.f - src.a));\n"
+    "}\n";
+
+static BOOL setup(id<MTLDevice> device, BOOL switches)
 {
     for (unsigned i = 0; i < Targets; ++i) {
         MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[i]
@@ -71,12 +84,13 @@ static BOOL setup(id<MTLDevice> device)
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.languageVersion = MTLLanguageVersion2_4;
     NSError *error = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:shader options:opts error:&error];
+    NSString *source = switches ? [shader stringByAppendingString:switchShader] : shader;
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:opts error:&error];
     if (!lib) {
         report("FAIL library code=%ld", (long)error.code);
         return NO;
     }
-    for (unsigned op = 0; op < StepCount; ++op) {
+    for (unsigned op = 0; op < (switches ? StepCount : FixedOver); ++op) {
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = [lib newFunctionWithName:@"arc_vertex"];
         d.fragmentFunction = [lib newFunctionWithName:[NSString stringWithUTF8String:names[op]]];
@@ -88,8 +102,8 @@ static BOOL setup(id<MTLDevice> device)
             MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
             c.pixelFormat = formats[i];
             c.writeMask = i == 1 ? MTLColorWriteMaskRed | MTLColorWriteMaskGreen : MTLColorWriteMaskAll;
-            if ((op == Green && i != 1) || (op == Light && i != 0)) c.writeMask = MTLColorWriteMaskNone;
-            if ((op == Green && i == 1) || (op == Light && i == 0)) {
+            if ((op == Green && i != 1) || ((op == Light || op == FixedOver || op == ShaderOver) && i != 0)) c.writeMask = MTLColorWriteMaskNone;
+            if ((op == Green && i == 1) || ((op == Light || op == FixedOver) && i == 0)) {
                 if (op == Green) c.writeMask = MTLColorWriteMaskGreen;
                 c.blendingEnabled = YES;
                 c.rgbBlendOperation = c.alphaBlendOperation = MTLBlendOperationAdd;
@@ -169,10 +183,16 @@ static BOOL verify(const struct plan *test)
     return ok;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     @autoreleasepool {
-        report("begin");
+        BOOL switches = argc == 2 && strcmp(argv[1], "--switch") == 0;
+        if (argc != 1 && !switches) {
+            report("FAIL usage ArcFetch [--switch]");
+            return 2;
+        }
+        const unsigned count = switches ? Trials : FixedOnly;
+        report("%s", switches ? "begin switch" : "begin");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC),
             dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 report("FAIL timeout 120s");
@@ -184,13 +204,13 @@ int main(void)
             return 1;
         }
         id<MTLCommandQueue> q = [device newCommandQueue];
-        if (!q || !setup(device)) {
+        if (!q || !setup(device, switches)) {
             report("FAIL setup");
             return 1;
         }
         report("PASS setup Adreno 650 Arcturus");
         unsigned good = 0;
-        for (unsigned j = 0; j < Trials; ++j) {
+        for (unsigned j = 0; j < count; ++j) {
             @autoreleasepool {
                 const struct plan *test = &plans[j];
                 id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -208,7 +228,7 @@ int main(void)
                 if (verify(test)) ++good;
             }
         }
-        report("%s done cases=%u/%u", good == Trials ? "PASS" : "FAIL", good, Trials);
-        return good == Trials ? 0 : 1;
+        report("%s done cases=%u/%u", good == count ? "PASS" : "FAIL", good, count);
+        return good == count ? 0 : 1;
     }
 }
