@@ -72,6 +72,7 @@ enum {
 	                                         * board lists one of the two */
 	HAKIOS_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
+	HAKIOS_HAS_BLUETOOTH_QCA6390 = 1u << 28, /* K40 QCA6390, QUP6 with TLMM enable and sideband (board/bt_uart.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_SLPI         = 1u << 24,     /* the separate sensor DSP on SM8250 (board/slpi.c) */
@@ -343,6 +344,7 @@ struct hakios_board {
 		uint32_t serial_engine, wrapper;
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
+		uint8_t enable_gpio;           /* QCA6390 only, instead of the PMIC enable below */
 		uint16_t enable_ppid;
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;

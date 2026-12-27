@@ -72,6 +72,7 @@ T:	workbench/plug_watch_test.c
 K:	battery-uefi, battery-fg-gen4; battery=
 
 BLUETOOTH
+F:	drivers/board/bt_qca6390.h
 F:	drivers/board/bt_uart.c
 F:	drivers/board/bt_host.c
 F:	drivers/board/bt_wcn6750.c
@@ -89,7 +90,7 @@ T:	workbench/bt_host_test.c
 T:	workbench/bt_wcn6750_test.c
 D:	Documentation/bluetooth.md
 D:	Documentation/drivers.md
-K:	bluetooth-wcn-uart, bluetooth-wcn6750; bt=, bt_fw=, bt_quirks=, bt_baud=, bt_nvm=, bt_nvm_file=
+K:	bluetooth-wcn-uart, bluetooth-wcn6750, bluetooth-qca6390; bt_step=, bt=, bt_fw=, bt_quirks=, bt_baud=, bt_nvm=, bt_nvm_file=
 
 BOARDS AND DEVICE PACKAGES
 F:	arch/arm64/boot/dts/

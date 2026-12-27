@@ -396,6 +396,21 @@
 		// nvm = "msnv11.bin";          // its configuration, sent after the patch; without either the ROM runs as it is
 	// };
 
+	// K40 QUP6 only, feature "bluetooth-qca6390". Use with its Wi-Fi wiring.
+	// bt-qca6390 {
+		// serial-engine = <0x00998000>;
+		// clocks = <0x17004 0x17008 0x1772c>;
+		// clock-source = <0x17730>;
+		// vote-register = <0x52008>;
+		// votes = <6 7 16>;
+		// uart-pins = <16 17 18 19>;
+		// uart-function = <1>;
+		// enable-gpio = <21>;
+		// sw-ctrl = <124>;
+		// supplies = "smpa6", "smpa5", "smpc8", "ldoa16";
+		// supply-mv = <950 1900 1350 3024>;
+	// };
+
 	// A WCN6750's Bluetooth wired as redwood has it (feature "bluetooth-wcn6750", drivers/board/bt_wcn6750.c): the
 	// pins, clock votes and supplies are that phone's, so only a phone wired the same way lists it; the clock
 	// controller, the pins and RPMh are the SoC file's. bt=2 hands the controller to Darwin.

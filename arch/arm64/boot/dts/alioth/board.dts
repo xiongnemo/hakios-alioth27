@@ -22,7 +22,7 @@
 	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh",
 	           "battery-fg-gen4", "slpi", "haptic-aw8697",
-	           "adsp", "speaker-cs35l41", "wifi-qca6390";
+	           "adsp", "speaker-cs35l41", "wifi-qca6390", "bluetooth-qca6390";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -112,6 +112,22 @@
 		memory = <0x8bb00000>;
 		memory-size = <0x02500000>;
 		glink-queue = <0x4000>;         // (without it the DSP came up and GLINK did not: 2026-12-27)
+	};
+
+	// The same chip's Bluetooth: its UART (QUP6), BT_EN and the sideband, on the north tile. The first three rails are shared
+	// with Wi-Fi: their votes stay until the phone restarts. Off unless bt_step=1 asks, which only reads (board/bt_qca6390.h).
+	bt-qca6390 {
+		serial-engine = <0x00998000>;
+		clocks = <0x17004 0x17008 0x1772c>;
+		clock-source = <0x17730>;
+		vote-register = <0x52008>;
+		votes = <6 7 16>;
+		uart-pins = <16 17 18 19>;
+		uart-function = <1>;
+		enable-gpio = <21>;
+		sw-ctrl = <124>;
+		supplies = "smpa6", "smpa5", "smpc8", "ldoa16";
+		supply-mv = <950 1900 1350 3024>;
 	};
 
 	// The Wi-Fi radio, a QCA6390 behind the first PCIe port (qcom,cnss-qca6390; soc.dtsi, pcie { }), as the 16.5 port drives it

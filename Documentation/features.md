@@ -39,6 +39,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `haptic-aw8697` | `pins { }` | `haptic { }`: `sda`, `scl`, `reset`, `interrupt`, `f0-calibration` | `haptic=N` |
 | `speaker-cs35l41` | `pins { }`; `smmu { }`: `audio-stream` | `speaker { }`: `sda`, `scl`, `addresses`, `interrupts`, `sound-pins`, `sound-function`, `mi2s`, `mi2s-line`, `reset` | `speaker_probe=N looks; sound=N with adsp=1` |
 | `wifi-qca6390` | `pcie { }`; `clocks { }`; `rpmh { }`; `pins { }`; `smmu { }`: `wifi-stream` | `wifi { }`: `radio-model`, `enable`, `perst`, `clkreq`, `wake`, `rails`, `rails-mv`, `firmware`, `image`, `m3` | `wifi_step=1 looks; wifi_step=2 to 5 goes on by steps, to a scan; wifi=1 is all of it for Darwin` |
+| `bluetooth-qca6390` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-qca6390 { }`: `serial-engine`, `clocks`, `clock-source`, `vote-register`, `votes`, `uart-pins`, `uart-function`, `enable-gpio`, `sw-ctrl`, `supplies`, `supply-mv` | `bt_step=1 inspects the QCA6390 UART without writing` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
