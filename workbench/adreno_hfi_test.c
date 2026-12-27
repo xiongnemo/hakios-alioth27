@@ -158,6 +158,162 @@ lifetime(void)
 	CHECK(!hfi_tx_begin(&t, true, empty, 30, 4, 4, 99) && t.issued == 0xfff);
 }
 
+/* One normal vote against an empty command queue. Vary ACK lengths and
+ * make the first answer straddle the ring boundary. */
+static struct hfi_transaction
+vote(struct hfi_vote_epoch e, uint32_t no, uint32_t words)
+{
+	uint32_t ring[N] = { 0 };
+	uint32_t command = e.acknowledged ? e.command_end : N - 4;
+	uint32_t start = e.acknowledged ? e.answer_end : N - 4;
+	struct hfi_cursor out = { .words = N, .read = command, .write = command };
+	struct hfi_cursor in = { .words = N, .read = start, .write = (start + ((words + 3) & ~3u)) % N };
+	struct hfi_transaction t = { .issued = no - 1 };
+	CHECK(hfi_tx_begin(&t, true, out, 30, 4, e.last_us + 1, 3000));
+	CHECK(t.request == ((no << 20) | 0x41e));
+	ring[start] = 0x10000 | (words << 8);
+	ring[start + 1] = t.request;
+	CHECK(hfi_tx_poll(&t, true, e.last_us + 2, in, ring, N) == HFI_TX_ACK);
+	CHECK(t.answer_start == start && t.answer_end == in.write);
+	return t;
+}
+
+static void
+rollover_failures(struct hfi_vote_epoch clean, const struct hfi_cursor heads[3])
+{
+	struct hfi_cursor copy[3] = { heads[0], heads[1], heads[2] };
+	/* A real mismatch and each corrupt cursor must poison the session.
+	 * Returning the cursors to their original positions cannot rescue it. */
+	for (unsigned i = 0; i < 3; i++) {
+		struct hfi_cursor q = heads[i], busy = q, lost = q, moved = q;
+		busy.write = (busy.write + 4) % N;
+		lost.lost = true;
+		moved.read = moved.write = (q.read + 4) % N;
+		struct hfi_cursor bad[] = { busy, lost, moved, { .words = 0 },
+		    { .words = N, .read = 1, .write = 1 }, { .words = N, .read = N, .write = N } };
+		for (unsigned j = 0; j < sizeof(bad) / sizeof(bad[0]); j++) {
+			struct hfi_vote_epoch e = clean;
+			uint32_t no = HFI_VOTE_LAST;
+			copy[i] = bad[j];
+			CHECK(!hfi_vote_rollover(&e, &no, true, heads, copy));
+			CHECK(e.failed && no == HFI_VOTE_LAST);
+			e = clean;
+			CHECK(!hfi_vote_rollover(&e, &no, true, copy, heads));
+			copy[i] = q;
+			CHECK(!hfi_vote_rollover(&e, &no, true, copy, heads));
+		}
+	}
+	/* A still-empty but wrong consumer position is insufficient. */
+	for (unsigned i = 0; i < 2; i++) {
+		struct hfi_vote_epoch e = clean;
+		uint32_t no = HFI_VOTE_LAST;
+		struct hfi_cursor second[3] = { heads[0], heads[1], heads[2] };
+		second[i].read = second[i].write = (heads[i].read + 4) % N;
+		copy[i] = second[i];
+		CHECK(!hfi_vote_rollover(&e, &no, true, copy, second) && no == HFI_VOTE_LAST);
+		copy[i] = heads[i];
+	}
+	uint32_t ids[] = { 0, 5, 0xffc, 0xffe, 0xfff, 0x1000, UINT32_MAX };
+	for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+		struct hfi_vote_epoch e = clean;
+		uint32_t no = ids[i];
+		CHECK(!hfi_vote_rollover(&e, &no, true, copy, heads) && no == ids[i]);
+	}
+	uint32_t no = HFI_VOTE_LAST;
+	struct hfi_vote_epoch e = clean;
+	CHECK(!hfi_vote_rollover(&e, &no, false, copy, heads));
+	e = clean;
+	CHECK(!hfi_vote_rollover(&e, &no, true, heads, heads));
+	e = clean;
+	e.acknowledged--;   /* issued but not yet acknowledged */
+	CHECK(!hfi_vote_rollover(&e, &no, true, copy, heads));
+	e = (struct hfi_vote_epoch){ 0 };
+	CHECK(!hfi_vote_rollover(&e, &no, true, copy, heads) && no == HFI_VOTE_LAST);
+}
+
+static void
+epochs(void)
+{
+	struct hfi_vote_epoch e = { 0 };
+	uint32_t no = HFI_VOTE_SEED;
+	struct hfi_transaction first = { 0 };
+	for (unsigned epoch = 0; epoch < 3; epoch++) {
+		struct hfi_transaction t = { 0 };
+		while (no < HFI_VOTE_LAST) {
+			no++;
+			t = vote(e, no, no == 6 ? 5 : no % 17 ? 3 : 255);
+			if (no == 6) first = t;
+			CHECK(hfi_vote_record(&e, &t, true));
+			CHECK(!e.failed && e.acknowledged == no && e.answer_end == t.answer_end);
+		}
+		struct hfi_cursor a[3] = {
+			{ .words = N, .read = t.next_write, .write = t.next_write },
+			{ .words = N, .read = t.answer_end, .write = t.answer_end },
+			empty,
+		};
+		struct hfi_cursor b[3] = { a[0], a[1], a[2] };
+		if (!epoch) rollover_failures(e, a);
+		struct hfi_vote_epoch bad = e;
+		struct hfi_transaction reserved = vote(e, 0xffe, 3);
+		CHECK(!hfi_vote_record(&bad, &reserved, true));
+		CHECK(!hfi_vote_rollover(&bad, &no, true, a, b) && no == 0xffd);
+		CHECK(hfi_vote_rollover(&e, &no, true, a, b));
+		CHECK(no == 5 && e.acknowledged == no && e.last_us == t.last_us);
+		CHECK(e.command_end == t.next_write && e.answer_end == t.answer_end);
+		/* The previous first transaction has exactly the next wire request.
+		 * Even correct-looking cursors cannot recycle a recorded old ACK. */
+		bad = e;
+		first.next_write = (e.command_end + 4) % N;
+		first.answer_start = e.answer_end;
+		first.answer_end = (e.answer_end + 8) % N;
+		CHECK(!hfi_vote_record(&bad, &first, true));
+	}
+}
+
+static void
+rejected_histories(void)
+{
+	struct hfi_vote_epoch e = { 0 };
+	struct hfi_transaction first = vote(e, 6, 3);
+	CHECK(hfi_vote_record(&e, &first, true));
+	struct hfi_transaction next = vote(e, 7, 3);
+	for (unsigned i = 0; i < 11; i++) {
+		struct hfi_vote_epoch bad = e;
+		struct hfi_transaction x = next;
+		switch (i) {
+		case 0: x.state = HFI_TX_WAIT; break;
+		case 1: x.state = HFI_TX_EXPIRED; break;
+		case 2: x.state = HFI_TX_REFUSED; break;
+		case 3: x.state = HFI_TX_INVALID; break;
+		case 4: x.state = HFI_TX_STOPPED; break;
+		case 5: x.request ^= 1; break;
+		case 6: x.next_write += 4; break;
+		case 7: x.answer_start += 8; break;
+		case 8: x = first; break;
+		case 9: x = vote(e, 8, 3); break;
+		default: break; /* caller rejected a successful ACK */
+		}
+		CHECK(!hfi_vote_record(&bad, &x, i != 10));
+		CHECK(bad.failed && !hfi_vote_record(&bad, &next, true));
+	}
+	/* Generic fallback may drain an old reply. Normal votes must disallow
+	 * that history even if the correct ACK follows in a separate poll. */
+	for (unsigned later = 0; later < 2; later++) {
+		struct hfi_vote_epoch bad = e;
+		struct hfi_transaction t = { .issued = 6 };
+		uint32_t ring[N] = { answer, first.request, 0, 0, answer, next.request, 0 };
+		struct hfi_cursor out = { .words = N, .read = e.command_end, .write = e.command_end };
+		struct hfi_cursor in = two;
+		CHECK(hfi_tx_begin(&t, true, out, 30, 4, 3, 3000));
+		if (later) {
+			CHECK(hfi_tx_poll(&t, true, 4, one, ring, N) == HFI_TX_WAIT);
+			in.read = 4;
+		}
+		CHECK(hfi_tx_poll(&t, true, 5, in, ring, N) == HFI_TX_ACK && t.unrelated);
+		CHECK(!hfi_vote_record(&bad, &t, true));
+	}
+}
+
 int
 main(void)
 {
@@ -165,6 +321,8 @@ main(void)
 	wrap();
 	replies();
 	lifetime();
+	epochs();
+	rejected_histories();
 	printf("adreno_hfi_test: %u checks, %u failed\n", checks, failures);
 	return failures != 0;
 }

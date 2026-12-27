@@ -63,11 +63,13 @@ struct hfi_transaction {
 	enum hfi_tx_state state;
 	uint32_t issued, request, next_write, polls;
 	uint64_t last_us, deadline_us;
+	uint32_t answer_start, answer_end; /* bounds of the committed ACK span */
+	bool unrelated;                  /* foreign traffic in this transaction */
 };
 
 /* Seed issued with the unmasked number of requests already sent in this
- * queue lifetime. No reuse of a 12-bit number, even after a timeout. A new
- * session needs freshly initialised queues, not just an empty read snapshot.
+ * epoch. This API never wraps. Only hfi_vote_rollover() can explicitly
+ * recycle a clean vote epoch. A timeout requires freshly initialised queues.
  * A pre-publication lack of space consumes no sequence number. */
 static inline bool
 hfi_tx_begin(struct hfi_transaction *t, bool running, struct hfi_cursor q, uint32_t id,
@@ -90,6 +92,8 @@ hfi_tx_begin(struct hfi_transaction *t, bool running, struct hfi_cursor q, uint3
 	t->request = (++t->issued << 20) | (words << 8) | id;
 	t->next_write = (q.write + ((words + 3) & ~3u)) % q.words;
 	t->polls = 0;
+	t->answer_start = t->answer_end = HFI_RING_WORDS;
+	t->unrelated = q.read != q.write;
 	t->last_us = now_us;
 	t->deadline_us = now_us + timeout_us;
 	t->state = HFI_TX_WAIT;
@@ -134,12 +138,16 @@ hfi_tx_poll(struct hfi_transaction *t, bool running, uint64_t now_us, struct hfi
 			o.header = header;
 			o.echo = echo;
 			o.verdict = snapshot[(at + 2) % q.words];
+		} else {
+			t->unrelated = true;
 		}
 		left -= padded;
 		at = (at + padded) % q.words;
 	}
 	if (o.matching) {
 		if (hfi_observed_echo(&o)) {
+			t->answer_start = q.read;
+			t->answer_end = q.write;
 			t->state = HFI_TX_ACK;
 		} else {
 			t->state = o.matching == 1 && o.echo == o.request ? HFI_TX_REFUSED : HFI_TX_INVALID;
@@ -148,6 +156,80 @@ hfi_tx_poll(struct hfi_transaction *t, bool running, uint64_t now_us, struct hfi
 		t->state = HFI_TX_EXPIRED;
 	}
 	return t->state;
+}
+
+/* A single owner starts after the five acknowledged startup commands.
+ * A normal GX vote uses 6..0xffd. The last two numbers remain available
+ * for an emergency floor request and slumber, even if rollover fails.
+ * Keep one zero-initialised record for the lifetime of these queues. */
+#define HFI_VOTE_SEED 5u
+#define HFI_VOTE_LAST 0xffdu
+
+struct hfi_vote_epoch {
+	uint64_t last_us;
+	uint32_t acknowledged, command_end, answer_end;
+	bool failed;
+};
+
+/* Call exactly once per normal attempt, including failures, under the
+ * submission lock. confirmed includes the caller's transport, consumption
+ * and clock checks. Fallback and teardown can never start a new epoch.
+ * A timeout, a skipped number or even an unrelated reply in an earlier
+ * poll makes this history ineligible, even if the queues are later empty. */
+static inline bool
+hfi_vote_record(struct hfi_vote_epoch *e, const struct hfi_transaction *t, bool confirmed)
+{
+	if (!e) {
+		return false;
+	}
+	uint32_t prev = e->acknowledged ? e->acknowledged : HFI_VOTE_SEED;
+	if (e->failed || !confirmed || !t || t->state != HFI_TX_ACK || !t->polls || t->unrelated ||
+	    prev < HFI_VOTE_SEED || prev >= HFI_VOTE_LAST || t->issued != prev + 1 ||
+	    t->request != ((t->issued << 20) | (4u << 8) | 30u) || t->last_us >= t->deadline_us ||
+	    t->answer_end >= HFI_RING_WORDS || t->answer_start >= HFI_RING_WORDS ||
+	    t->next_write >= HFI_RING_WORDS || ((t->answer_start | t->answer_end | t->next_write) & 3) ||
+	    t->answer_start == t->answer_end ||
+	    (e->acknowledged && (t->last_us <= e->last_us || t->answer_start != e->answer_end ||
+	        t->next_write != (e->command_end + 4) % HFI_RING_WORDS))) {
+		e->failed = true;
+		return false;
+	}
+	e->acknowledged = t->issued;
+	e->last_us = t->last_us;
+	e->command_end = t->next_write;
+	e->answer_end = t->answer_end;
+	return true;
+}
+
+/* After consuming the final answer and before admitting the next command,
+ * check two independent, barrier-separated snapshots of command, answer
+ * and debug cursors under the same lock. Preserve both cursor positions
+ * across rollover. The next begin() will issue 6, never zero.
+ *
+ * Requires an ordered, single-reply GMU and no hidden producer lap. A
+ * second, arbitrarily delayed copy of an already consumed answer with the
+ * same 12-bit number and message is indistinguishable on this wire. Do
+ * not call this for a transport that cannot uphold those guarantees. */
+static inline bool
+hfi_vote_rollover(struct hfi_vote_epoch *e, uint32_t *issued, bool running,
+    const struct hfi_cursor a[3], const struct hfi_cursor b[3])
+{
+	if (!e) {
+		return false;
+	}
+	if (!e->failed && e->last_us && running && issued && *issued == HFI_VOTE_LAST && e->acknowledged == *issued &&
+	    a && b && a != b && a[0].read == e->command_end && a[1].read == e->answer_end) {
+		for (unsigned i = 0; i < 3; i++) {
+			if (hfi_ring_used(a[i]) || hfi_ring_used(b[i]) || a[i].read != b[i].read) {
+				e->failed = true;
+				return false;
+			}
+		}
+		*issued = e->acknowledged = HFI_VOTE_SEED;
+		return true;
+	}
+	e->failed = true;
+	return false;
 }
 
 #endif /* HAKIOS_ADRENO_HFI_H */
