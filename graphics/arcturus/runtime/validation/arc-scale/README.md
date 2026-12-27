@@ -111,3 +111,41 @@ it run the two explicit linear and nearest sampler comparisons. Baseline
 numerical failures remain failures even if the measured values match the
 double-interpolation hypothesis. The family masks, all counts, both float
 tolerances and the original direct and swapped sampler checks are unchanged.
+
+### Opt-in normalized float filtering with mipmaps
+
+Use the separate --mips build for the enabled A650 configuration above.
+Install one ArcScale and use rc.query once, or add /hakios/bin/ArcScale to
+an existing job after the compiler service is available. Keep the same
+family answers and metal_fp32_native=ArcScale. Omit metal_fp32_filter.
+
+~~~sh
+bash "$check/build.sh" --mips
+EXTRA_BIN="$OBJ/arc-scale-mips/ArcScale" RC_JOBS="$check/rc.query" bash darwin/userland/root26-darwin.sh
+python3 -I -B "$check/verify.py" --mode mips "$log"
+cc -std=c11 -O2 -Wall -Wextra -Werror "$check/mip_reference_test.c" -lm -o "$OBJ/arc-scale-mips/reference"
+"$OBJ/arc-scale-mips/reference"
+python3 -I -B "$check/verify.py" --self-test
+~~~
+
+The mips role requires both capability answers to be 1 and runs all six
+enabled checks before testing R32Float, RG32Float and RGBA32Float. Each
+32 by 16 texture has six manually populated and read-back levels down to a
+single texel. Distinct patterns per channel and level include negative and
+greater-than-one values. Each compute dispatch evaluates 128 normalized
+points with clamp-to-edge addressing. These include texel centres, fractional
+positions, borders and a level beyond the tail. The three paths cover
+
+* bilinear samples at integer LOD across all six levels,
+* trilinear samples at 1/4, 1/2 and 3/4 between every adjacent pair,
+* the same trilinear samples with the encoder limiting LOD to [1, 3].
+
+The CPU compares all four components, including default channels, using the
+same finite-value check and absolute error below 0.0002 as the sampler
+controls. Each format contributes 1536 comparisons. The INFO fields
+within_bad, cross_bad and clamp_bad split errors by path. For a mismatch,
+divide first by 12 for the point, use (first / 4) % 3 for the path and
+first % 4 for the channel, all with integer arithmetic and zero-based indices.
+The sentinel 1536 means no mismatch. The verifier requires all nine cases
+and a final PASS done cases=9 failures=0. These checks exercise explicit LOD
+on 2D textures. Implicit derivatives and anisotropic filtering are untested.

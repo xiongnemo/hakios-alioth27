@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Verify an ArcScale comparison or a single dual-capability run."""
+"""Verify an ArcScale comparison or a single capability or mip filtering run."""
 
 import argparse
 import math
@@ -9,14 +9,9 @@ import re
 
 NATIVE = {"r32down": 128, "r32up": 2048, "r16down": 128, "r16up": 2048}
 CASES = {"base": NATIVE, "probe": {**NATIVE, "direct": 1536, "swapped": 1536}}
+MIPS = {"mip_r32": 1536, "mip_rg32": 1536, "mip_rgba32": 1536}
 CAP = r"CAP device=650 fp32=(-1|0|1) mps=1 masks_apple_common_mac_metal3=([a-f0-9]+,[a-f0-9]+,[a-f0-9]+,[a-f0-9]+)"
-MARKER = r"ArcScale\[([1-9]\d*)\] (base|probe|query) (.+)"
-ORDER = []
-for role, cases in CASES.items():
-    ORDER.append((role, "CAP"))
-    for name in cases:
-        ORDER.extend((role, key + name) for key in ("BEGIN ", "INFO ", "result "))
-    ORDER.append((role, "done"))
+MARKER = r"ArcScale\[([1-9]\d*)\] (base|probe|query|mips) (.+)"
 
 
 def parse(msg, cases):
@@ -41,6 +36,16 @@ def parse(msg, cases):
             if all(n or (math.isfinite(v) and abs(v - ref) < 0.0002)
                    for n, v, ref in zip(errors, first, signature)):
                 return "INFO " + taps[1], (sum(errors), taps[6])
+    mip = re.fullmatch(r"INFO (mip_\w+) levels=6 points=128 within_bad=(\d+) cross_bad=(\d+) clamp_bad=(\d+)"
+                       r" first=(\d+) got=(\S+) want=(\S+)", msg)
+    if mip and mip[1] in MIPS:
+        errors = tuple(int(x) for x in mip.groups()[1:4])
+        first, got, want = int(mip[5]), float(mip[6]), float(mip[7])
+        valid = first == MIPS[mip[1]] and got == want == 0
+        if sum(errors):
+            valid = first < MIPS[mip[1]] and errors[first // 4 % 3] and math.isfinite(want)
+        if max(errors) <= 512 and valid:
+            return "INFO " + mip[1], (sum(errors), msg.split(" points=128 ")[1])
     result = re.fullmatch(r"(PASS|FAIL) (\w+) count=(\d+) bad=(\d+)", msg)
     if result:
         name, count, bad = result[2], int(result[3]), int(result[4])
@@ -55,11 +60,18 @@ def parse(msg, cases):
 def verify(lines, emit=print, mode="pair"):
     # A standalone run must prove both answers through the existing queries.
     # The original paired probe is a separate experiment with its own driver marker.
-    standalone = mode in ("baseline", "enabled")
-    selected = "probe" if mode == "enabled" else "base"
+    standalone = mode in ("baseline", "enabled", "mips")
+    expected = int(mode in ("enabled", "mips"))
+    selected = "probe" if expected else "base"
     roles = {selected: CASES[selected]} if standalone else CASES
-    order = [key for key in ORDER if key[0] in roles]
-    expected = int(mode == "enabled")
+    if mode == "mips":
+        roles = {selected: {**CASES[selected], **MIPS}}
+    order = []
+    for role, cases in roles.items():
+        order.append((role, "CAP"))
+        for name in cases:
+            order.extend((role, key + name) for key in ("BEGIN ", "INFO ", "result "))
+        order.append((role, "done"))
     pids, driver, seen = {}, set(), {}
     boot, last = False, -1
     for line in lines:
@@ -73,13 +85,13 @@ def verify(lines, emit=print, mode="pair"):
         if switch:
             driver.add(switch[1])
         # Device services may also print "opened by ArcScale[pid], type 0".
-        if not re.search(r"ArcScale\[\d+\] (base|probe|query)\b", line):
+        if not re.search(r"ArcScale\[\d+\] (base|probe|query|mips)\b", line):
             continue
         marker = re.search(MARKER, line)
         if not marker:
             raise ValueError("incomplete marker")
         pid, role, msg = marker.groups()
-        if (role == "query") != standalone:
+        if (role in ("query", "mips")) != standalone or (role == "mips") != (mode == "mips"):
             raise ValueError("wrong probe type for " + mode)
         if standalone:
             role = selected
@@ -91,7 +103,7 @@ def verify(lines, emit=print, mode="pair"):
                 msg = msg.replace(" format_filter=" + dual[2], "")
         if pids.setdefault(role, pid) != pid:
             raise ValueError("more than one " + role + " process")
-        key, value = parse(msg.strip(), CASES[role])
+        key, value = parse(msg.strip(), roles[role])
         pair = (role, key)
         index = order.index(pair)
         if index <= last or seen.setdefault(pair, value) != value:
@@ -126,7 +138,7 @@ def verify(lines, emit=print, mode="pair"):
             else:
                 if bad != info[0]:
                     raise ValueError("inconsistent control counts " + name)
-                detail = "first=" + info[1]
+                detail = info[1] if name in MIPS else "first=" + info[1]
             emit(f"  {name} bad={bad}/{count} {detail}")
             if bad:
                 failures += 1
@@ -184,9 +196,17 @@ def self_test():
             continue
         raise AssertionError("accepted invalid evidence")
     total_bad = len(invalid)
-    for mode, role, flag in [("baseline", "base", "0"), ("enabled", "probe", "1")]:
+    for mode, role, flag in [("baseline", "base", "0"), ("enabled", "probe", "1"), ("mips", "probe", "1")]:
         data = [line.replace("] " + role + " ", "] query ").replace(" mps=", " format_filter=" + flag + " mps=")
                 for line in good if "] " + role + " " in line]
+        if mode == "mips":
+            data = [line.replace("] query ", "] mips ") for line in data[:-1]]
+            prefix = "ArcScale[42] mips "
+            for name, count in MIPS.items():
+                data.extend([prefix + f"BEGIN {name}",
+                             prefix + f"INFO {name} levels=6 points=128 within_bad=0 cross_bad=0 clamp_bad=0 first=1536 got=0 want=0",
+                             prefix + f"PASS {name} count={count} bad=0"])
+            data.append(prefix + "PASS done cases=9 failures=0")
         verify(data, quiet, mode)
         verify(data[4:] + replay + data[:5], quiet, mode)
         bad_cases = [data[:-1], data[1:], good, data + data[-1:]]
@@ -201,6 +221,26 @@ def self_test():
             for a, b in [("dynamic_bad=0,0", "dynamic_bad=0,1"), ("static_bad=0,0", "static_bad=1,0"),
                          ("swapped count=1536", "swapped count=1535")]:
                 bad_cases.append([line.replace(a, b) for line in data])
+        if mode == "mips":
+            bad_cases.extend(data[:i] + data[i + 1:] for i in range(len(data) - 10, len(data)))
+            for a, b in [("] mips ", "] query "), ("mip_r32 count=1536", "mip_r32 count=1535"),
+                         ("mip_rg32", "mip_rgba32"), ("first=1536", "first=0"), ("got=0", "got=nan"),
+                         ("levels=6", "levels=5"), ("points=128", "points=64"), ("cases=9", "cases=6")]:
+                bad_cases.append([line.replace(a, b) for line in data])
+            for j, field in enumerate(("within_bad", "cross_bad", "clamp_bad")):
+                mismatch = [line.replace(field + "=0", field + "=1").replace("first=1536 got=0", f"first={j * 4} got=1")
+                            if "INFO mip_rg32 " in line else line for line in data]
+                bad_cases.append(mismatch)
+                mismatch = [line.replace("PASS mip_rg32 count=1536 bad=0", "FAIL mip_rg32 count=1536 bad=1")
+                            .replace("PASS done cases=9 failures=0", "FAIL done cases=9 failures=1") for line in mismatch]
+                try:
+                    verify(mismatch, quiet, mode)
+                except ValueError as error:
+                    if "numerical mismatches probe mip_rg32" not in str(error):
+                        raise
+                    total_bad += 1
+                else:
+                    raise AssertionError("accepted a mip mismatch")
         for bad in bad_cases:
             try:
                 verify(bad, quiet, mode)
@@ -208,14 +248,14 @@ def self_test():
                 total_bad += 1
                 continue
             raise AssertionError("accepted invalid " + mode + " evidence")
-    print(f"ArcScale verifier PASS (9 valid, {total_bad} invalid)")
+    print(f"ArcScale verifier PASS (11 valid, {total_bad} invalid)")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", nargs="?", type=Path)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--mode", choices=("pair", "baseline", "enabled"), default="pair")
+    parser.add_argument("--mode", choices=("pair", "baseline", "enabled", "mips"), default="pair")
     args = parser.parse_args()
     if args.self_test:
         self_test()

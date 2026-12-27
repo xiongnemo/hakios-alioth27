@@ -13,7 +13,11 @@ static id<MTLCommandQueue> queue;
 #if SCALE_QUERY
 #import <objc/message.h>
 #import <objc/runtime.h>
+#if SCALE_MIPS
+#define ROLE "mips"
+#else
 #define ROLE "query"
+#endif
 #elif SCALE_PROBE
 #define ROLE "probe"
 #else
@@ -117,6 +121,9 @@ scale_case(const char *name, MTLPixelFormat fmt, unsigned w, unsigned h)
 }
 
 #if SCALE_PROBE
+#if SCALE_MIPS
+#include "mip_controls.h"
+#endif
 // Four samples at integer coordinates, four samples at texel centres, and a
 // single call at the destination pixel centre. Swap the two dynamic states
 // for the next dispatch without changing the kernel or the constexpr states.
@@ -139,7 +146,11 @@ static void
 controls(void)
 {
 	NSError *error = nil;
-	id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+	NSString *program = source;
+#if SCALE_MIPS
+	program = [source stringByAppendingString:mip_source];
+#endif
+	id<MTLLibrary> lib = [device newLibraryWithSource:program options:nil error:&error];
 	id<MTLFunction> fn = [lib newFunctionWithName:@"compare_taps"];
 	id<MTLComputePipelineState> pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
 	if (!pipeline) {
@@ -194,6 +205,9 @@ controls(void)
 		    bad[0], bad[1], bad[2], bad[3], got[0], got[1], got[2], got[3]);
 		result(name, words, bad[0] + bad[1] + bad[2] + bad[3]);
 	}
+#if SCALE_MIPS
+	mip_checks(lib);
+#endif
 }
 #endif
 
@@ -247,7 +261,7 @@ main(void)
 		int lower = format_filter();
 		report("CAP device=650 fp32=%d format_filter=%d mps=%d masks_apple_common_mac_metal3=%x,%x,%x,%x",
 		    filter, lower, (int)mps, families(1001, 9), families(3001, 3), families(2001, 2), families(5001, 1));
-		if (!mps || filter < 0 || lower < 0 || filter != lower) {
+		if (!mps || filter < 0 || lower < 0 || filter != lower || (SCALE_MIPS && filter != 1)) {
 #else
 		report("CAP device=650 fp32=%d mps=%d masks_apple_common_mac_metal3=%x,%x,%x,%x", filter, (int)mps,
 		    families(1001, 9), families(3001, 3), families(2001, 2), families(5001, 1));
