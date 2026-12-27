@@ -914,6 +914,39 @@ gpu_opp_replies(void)
 	}
 }
 
+/* The non-vote trace uses replies already read. It neither changes the
+ * original sequence check nor causes additional register accesses. */
+static void
+hfi_ack_trace(void)
+{
+	uint32_t msg[2] = { 0 };
+	unsigned reads = 0, writes_seen = 0;
+
+	queues();
+	looked = true;
+	found = &sensor_board;
+	gmu.base = GMU;
+	*reg(GMU + GMU_GMU2HOST_INTR_INFO) = 1;
+	watch_tsens = true;
+	for (unsigned i = 0; i < 3; i++) {
+		uint32_t header = (i + 1) << 20 | 2 << 8 | HFI_CORE_FW_START;
+		uint32_t reply[] = { HFI_ANSWER << 16 | 3 << 8, header ^ (i == 2), 0 };
+
+		boot_args = i == 0 ? "" : i == 1 ? "alioth_hfi_trace=2" : "alioth_hfi_trace=1";
+		answer(reply, 3);
+		write_count = tsens_reads = 0;
+		CHECK(hfi_send("test", HFI_CORE_FW_START, msg, 2, NULL), "tracing alone preserves acceptance");
+		CHECK(logged("alioth-hfi-ack:") == (i == 2) && !logged("alioth-hfi: level"), "independent opt-in trace");
+		if (!i) {
+			reads = tsens_reads;
+			writes_seen = write_count;
+		}
+		CHECK(reads == tsens_reads && writes_seen == write_count && hfi_number == i + 1, "no added MMIO");
+	}
+	CHECK(logged("alioth-hfi-ack: request 0x30020e replies 1 header 0x10300 echo 0x30020f verdict 0 "
+	    "incomplete 0 failed 0 echo-ok 0"), "distinguish a sequence match from the full echo");
+}
+
 /* Build the sent table from the generated alioth board and packed RPMh votes.
  * The rail and MX indices in the low half must never become the public levels. */
 static const struct hakios_board *
@@ -1291,6 +1324,9 @@ gpu_hfi_start(void)
 	CHECK(step_core_power() && hfi_number == 5 && gpu_opp_state == OPP_STAGED && canary_whole(),
 	    "completed the five HFI startup messages: %s", log_text);
 	CHECK(boot_core_hz == 305000080 && logged("table-echo=1 vote-echo=1 staged=1"), "startup evidence");
+	CHECK(logged("alioth-hfi-ack: request 0x103b04") && logged("alioth-hfi-ack: request 0x20a003") &&
+	    logged("alioth-hfi-ack: request 0x30020e") && logged("alioth-hfi-ack: request 0x50010a") &&
+	    !logged("alioth-hfi-ack: request 0x40041e"), "separate diagnostics for the non-speed replies");
 
 	/* Service callback boundaries. The first timer call precedes OPP_READY. */
 	core_scratch.memory = (vm_offset_t)scratch;
@@ -1340,6 +1376,8 @@ gpu_hfi_preflight(void)
 	CHECK(hfi_number == 6 && !gmu_talks && !gpu_kept && gpu_opp_state == OPP_CLOSED &&
 	    floor_preflight(&blocked, 101) == HFI_WATCH_INVALID,
 	    "real stop still uses sequence six since no extra message was sent");
+	CHECK(logged("alioth-hfi-ack: request 0x600321") && logged("echo 0x600321 verdict 0 incomplete 0 failed 0 echo-ok 1"),
+	    "slumber echo");
 	CHECK(hfi_tx_poll(&plan, hakios_gpu_ready(), 102, boot_cursor(1), NULL, 0) == HFI_TX_STOPPED,
 	    "a pending operation sees stop before looking at any reply storage");
 }
@@ -1710,7 +1748,7 @@ main(int argc, char **argv)
 		{ "hfi_repeat_ok", hfi_repeat_ok }, { "hfi_repeat_late", hfi_repeat_late },
 		{ "hfi_repeat_unread", hfi_repeat_unread }, { "hfi_repeat_drained", hfi_repeat_drained },
 		{ "hfi_repeat_panic", hfi_repeat_panic },
-		{ "gpu_opp_race", gpu_opp_race },
+		{ "hfi_ack_trace", hfi_ack_trace }, { "gpu_opp_race", gpu_opp_race },
 		{ "gpu_opp_reject", gpu_opp_reject }, { "gpu_opp_stop", gpu_opp_stop },
 		{ "map_alioth_defaults", map_alioth_defaults },
 		{ "map_full_tables", map_full_tables }, { "map_full_fallback", map_full_fallback },

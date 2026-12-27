@@ -76,6 +76,14 @@ a failed start and shutdown return `ENOENT`. A successful reading is immutable
 across recovery. Reading issues no new hardware requests. Compare words 4 and 5
 after accounting for units. A difference between them remains visible.
 
+With `alioth_hfi_trace=1` the `alioth-hfi-ack` lines describe the existing
+non-speed requests. On a normal GPU boot these are the frequency table,
+the bus table, core firmware start, HFI start and finally slumber. Compare
+`request` and `echo` and check for one complete answer with verdict zero,
+`failed 0` and `echo-ok 1`. The answer packet's own `header` can have a
+different sequence number. The speed request retains its separate
+`alioth-hfi: level` line. Tracing changes no acceptance rule.
+
 ### Observing the 305 MHz request on alioth
 
 Add `alioth_gpu_guard=1 alioth_hfi_trace=1 alioth_hfi_watch=1` to a GPU boot.

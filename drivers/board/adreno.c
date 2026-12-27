@@ -2243,20 +2243,25 @@ alioth_board(const struct hakios_board *b)
 }
 
 /*
- * Boot-arg alioth_hfi_trace=1 logs the existing startup GPU speed request,
- * its queue space and the matching reply on alioth (default off).
+ * Boot-arg alioth_hfi_trace=1 logs the existing GPU startup and slumber
+ * request echoes on alioth, plus queue space and timing for the speed
+ * request (default off, no extra messages).
  *
- * This observer sends nothing. A matching sequence alone cannot establish
- * that the firmware echoed our request. Keep a separate, stricter result
- * without changing which messages the existing startup path accepts.
+ * A matching sequence alone cannot establish that the firmware echoed
+ * our whole request. Tracing alone never changes acceptance.
  */
+static bool
+hfi_trace_enabled(void)
+{
+	uint32_t enabled = 0;
+	return PE_parse_boot_argn("alioth_hfi_trace", &enabled, sizeof(enabled)) && enabled == 1 &&
+	    alioth_board(hakios_board());
+}
+
 static bool
 hfi_observe_vote(uint32_t id, uint32_t words)
 {
-	uint32_t enabled = 0;
-	return id == HFI_GX_BW_PERF_VOTE && words == 4 &&
-	    PE_parse_boot_argn("alioth_hfi_trace", &enabled, sizeof(enabled)) && enabled == 1 &&
-	    alioth_board(hakios_board());
+	return id == HFI_GX_BW_PERF_VOTE && words == 4 && hfi_trace_enabled();
 }
 
 /* HFI pads to four words. Leave one such unit empty so a full queue
@@ -2417,12 +2422,14 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words, bool 
 
 	struct hfi_observation observation = { .verdict = ~0u };
 	bool trace = hfi_observe_vote(id, words);
+	bool trace_ack = id != HFI_GX_BW_PERF_VOTE && hfi_trace_enabled();
+	bool observe = trace || trace_ack || echoed != NULL;
 	uint64_t began = 0;
 
 	message[0] = id | words << 8 | number << 20;
 	/* The optional evidence uses the reply words the driver already copied.
 	 * Do not issue any extra reads, including of the uncached queue indices. */
-	if (trace || echoed != NULL) {
+	if (observe) {
 		observation.request = message[0];
 	}
 	if (trace) {
@@ -2446,7 +2453,7 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words, bool 
 		waiting = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
 		if (waiting & 1) {
 			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
-			answered = hfi_receive(1, number, &verdict, (trace || echoed != NULL) ? &observation : NULL);
+			answered = hfi_receive(1, number, &verdict, observe ? &observation : NULL);
 		}
 		if (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED) {
 			failed = true;
@@ -2461,6 +2468,11 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words, bool 
 		    "echo-ok %u in %llu us\n", message[2], observation.request, (unsigned)observation.room,
 		    observation.matching, observation.header, observation.echo, observation.verdict,
 		    (unsigned)hfi_observed_echo(&observation), (unsigned long long)(now_us() - began));
+	} else if (trace_ack) {
+		printf("adreno: alioth-hfi-ack: request %#x replies %u header %#x echo %#x verdict %#x "
+		    "incomplete %u failed %u echo-ok %u\n", observation.request, observation.matching,
+		    observation.header, observation.echo, observation.verdict, (unsigned)observation.incomplete,
+		    (unsigned)failed, (unsigned)(answered && !failed && hfi_observed_echo(&observation)));
 	}
 	hfi_receive(2, ~0u, &waiting, NULL);
 	if (!answered || verdict != 0) {

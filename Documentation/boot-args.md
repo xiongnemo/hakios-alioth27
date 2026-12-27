@@ -32,7 +32,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `adreno_stream1` | adreno_stream1=N step 18 leaves the core's second stream out (0) or gives it an empty context of its own (2): what the SMMU then records shows what the core asks for. |
 | `adreno_watch` | adreno_watch=S after the last step, say once a second for S seconds (default 20) that the machine is still alive, and what was written last |
 | `alioth_gpu_guard` | alioth_gpu_guard=1 observes both K40 GPU sensors every 250 ms, reporting the startup vote and clock measurement, then 10 s summaries (default off, no runtime votes, clock measurements or throttling). |
-| `alioth_hfi_trace` | alioth_hfi_trace=1 logs the existing startup GPU speed request, its queue space and the matching reply on alioth (default off). |
+| `alioth_hfi_trace` | alioth_hfi_trace=1 logs the existing GPU startup and slumber request echoes on alioth, plus queue space and timing for the speed request (default off, no extra messages). |
 | `alioth_hfi_watch` | alioth_hfi_watch=1 with alioth_gpu_guard=1 and alioth_hfi_trace=1 reports 10 s windows of read-only checks for a same-level 305 MHz request on alioth (default off, no queue updates or runtime votes). |
 | `alioth_panel` | alioth_panel=0 by default, 1 inspects clocks with the read-only scan probe, 120 requests experimental K11A timing and the 400 MHz display clock after a verified 60 Hz flip round trip, with the backlight driver explicitly off. |
 | `alioth_scan_probe` | alioth_scan_probe=1: on alioth sample VIG0, CTL0 and INTF1 for 500 ms without writing the display. |
