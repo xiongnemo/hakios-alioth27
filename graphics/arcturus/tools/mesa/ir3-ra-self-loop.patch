@@ -1,0 +1,28 @@
+ir3: restore live-in registers on an unconditional self-loop
+
+A collect in a loop can move a live scalar into a different register.
+The next iteration expects it back in its entry register. For a one-block
+loop the allocator has already saved the assignments, but the successor
+is still the current, unvisited block. Use the normal back-edge copy path
+in this case. This keeps the copies parallel with any phi transfers.
+
+On A650, compiling MPSImage's MIBox_Transpose exposed this as a texture
+coordinate with multiple reaching definitions in ir3_ra_validate.
+
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2223,7 +2223,13 @@
+       struct ir3_block *succ = ctx->block->successors[i];
+       struct ra_block_state *succ_state = &ctx->blocks[succ->index];
+
+-      if (!succ_state->visited)
++      /* A self-loop already has entry_regs from insert_live_in_moves().
++       * handle_block() marks it visited only after we emit these copies.
++       * Restore live-ins moved by the body on the back-edge. Only do this
++       * on an unconditional edge so no other successor sees the copies.
++       */
++      bool self_loop = succ == ctx->block && !ctx->block->successors[1];
++      if (!succ_state->visited && !self_loop)
+          continue;
+
+       struct hash_entry *entry = _mesa_hash_table_search(
