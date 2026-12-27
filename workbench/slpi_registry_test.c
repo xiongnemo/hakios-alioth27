@@ -38,8 +38,16 @@ refuse(const char *wire, size_t bytes)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc == 1) {
+		puts("registry_paths");
+		return 0;
+	}
+	if (argc != 2 || strcmp(argv[1], "registry_paths") != 0) {
+		return 1;
+	}
+
 	static const char version[] = "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version";
 	static const char *const rejected[] = {
 		"", "/", "//vendor/etc/sensors/file", "/vendor/etc/sensors//file",

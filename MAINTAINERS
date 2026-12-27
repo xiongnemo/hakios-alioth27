@@ -296,9 +296,13 @@ F:	drivers/board/sensor_axes_core.h
 F:	drivers/board/sensors_core.h
 F:	drivers/board/lsm6dso_core.h
 F:	drivers/board/bmi160_core.h
+F:	drivers/board/slpi.c
+F:	drivers/board/slpi_registry_core.h
 F:	drivers/board/ssc.c
 F:	drivers/board/fastrpc.c
 F:	include/board/motion.h
+T:	workbench/slpi_driver_test.c
+T:	workbench/slpi_registry_test.c
 T:	workbench/imu_driver_test.c
 T:	workbench/orientation_test.c
 T:	workbench/sensor_axes_test.c
