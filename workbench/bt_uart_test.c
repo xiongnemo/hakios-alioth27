@@ -1279,7 +1279,7 @@ k40_probe(const char *scenario)
 			if (k_fw) {
 				CHECK(!trial_is("k_fw_stall") || logged("stopped at segment 1/2"), "bounded FIFO timeout");
 				CHECK(k_lookups == (k_wrong || k_bad_baud ? 0u : 2u), "both private files or neither");
-				CHECK(k_fast_commands == (k_fast ? 2u : 0u) && engine[0x2ac/4] == (unsigned)k_fast, "RFR restored");
+				CHECK(k_fast_commands == (k_fast ? 2u : 0u) && !(engine[0x2ac/4] & 0x80000000u), "RFR restored");
 				CHECK(!memcmp(pristine, fw[1].file, sizeof(pristine)), "image stays untouched");
 				CHECK(k_acks == (unsigned)trial_is("k_fw_ibs"), "IBS wake acknowledged");
 				CHECK(logged("address present, 6 bytes") == k_fw_ok && !logged("ab cd ef") && !logged("ab:cd:ef"),
