@@ -80,43 +80,6 @@ fb_alioth_dma(uint64_t phys, uint64_t bytes)
 #define FB_ALIOTH_COPY_SIZE    (10u << 20)
 #define FB_ALIOTH_SLOT_SIZE    (6u << 20)
 
-static inline bool
-fb_alioth_pool_ok(const char *args, uint64_t base, uint64_t length)
-{
-	static const char prefix[] = "debug=0x8 lowdma=0xe8000000 lowdma_mb=128 ";
-	if (base != FB_ALIOTH_XNU_BASE || length != FB_ALIOTH_COPY_SIZE || !args ||
-	    strncmp(args, prefix, sizeof(prefix) - 1) != 0) {
-		return false;
-	}
-	/* A repeated field invalidates the handoff. Require each of the potential DMA
-	 * clients to be disabled explicitly and unambiguously. */
-	unsigned seen = 0;
-	for (const char *c = args + sizeof(prefix) - 1; *c;) {
-		const char *begin = c;
-		while (*c && *c != ' ' && *c != '\t') {
-			c++;
-		}
-		size_t n = (size_t)(c - begin);
-		if (n >= 6 && !strncmp(begin, "lowdma", 6)) {
-			return false;
-		}
-		static const char * const clients[] = { "wifi", "sound", "adsp" };
-		for (unsigned i = 0; i < 3; i++) {
-			size_t k = strlen(clients[i]);
-			if (n >= k && !strncmp(begin, clients[i], k) && (n == k || begin[k] == '=')) {
-				if ((seen & (1u << i)) || n != k + 2 || begin[k + 1] != '0') {
-					return false;
-				}
-				seen |= 1u << i;
-			}
-		}
-		if (*c) {
-			c++;
-		}
-	}
-	return seen == 7 && fb_alioth_dma(FB_ALIOTH_POOL_BASE, length);
-}
-
 /* Only expose the tail to the compositor in a direct scanout run. The first
  * copy uses the same bytes in both modes. Nothing overlaps the XNU window. */
 static inline uint64_t
@@ -130,6 +93,56 @@ fb_alioth_pool_limit(bool direct, uint64_t copy)
 		return tail;
 	}
 	return FB_ALIOTH_POOL_END - tail == 4 * FB_ALIOTH_SLOT_SIZE ? FB_ALIOTH_POOL_END : 0;
+}
+
+/* Disjoint half-open physical ranges in the 32-bit part of RAM. Do not
+ * mistake the radio's or the audio DSP's device addresses for physical RAM. */
+static inline bool
+fb_alioth_separate(uint64_t end, uint64_t start, uint64_t size)
+{
+	return start && start < 0x100000000ULL && size && size <= 0x100000000ULL - start &&
+	    (start >= end || start + size <= FB_ALIOTH_POOL_BASE);
+}
+
+/* The parts that can use fixed physical memory are checked even if their
+ * drivers start later. The QCA6390 uses lx_os_radio_memory (kernel pages
+ * mapped into the radio's SMMU), and sound uses kmem_alloc. The page walk
+ * in aliothPool excludes those allocations, including future ones. */
+static inline bool
+fb_alioth_pool_ok(const struct hakios_board *b, const char *args, uint64_t base, uint64_t length,
+    bool direct, uint64_t zap, uint32_t zap_size)
+{
+	static const char prefix[] = "debug=0x8 lowdma=0xe8000000 lowdma_mb=128 ";
+	const uint64_t end = fb_alioth_pool_limit(direct, length);
+	if (base != FB_ALIOTH_XNU_BASE || !end || !args || strncmp(args, prefix, sizeof(prefix) - 1) != 0 ||
+	    !b || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250")) {
+		return false;
+	}
+	/* Accept only the loader's single reservation, never a second handoff
+	 * appended by the payload. Client on/off switches do not own memory. */
+	for (const char *c = args + sizeof(prefix) - 1; *c;) {
+		if (!strncmp(c, "lowdma", 6)) {
+			return false;
+		}
+		while (*c && *c != ' ' && *c != '\t') {
+			c++;
+		}
+		if (*c) {
+			c++;
+		}
+	}
+	if ((b->features & HAKIOS_HAS_WIFI_WCN6750) ||
+	    ((b->features & HAKIOS_HAS_WIFI_QCA6390) && b->wifi.radio_model != 2)) {
+		return false;
+	}
+	return fb_alioth_dma(FB_ALIOTH_POOL_BASE, end - FB_ALIOTH_POOL_BASE) &&
+	    fb_alioth_separate(end, b->ipc.smem, b->ipc.smem_size) &&
+	    fb_alioth_separate(end, b->rpmh.cmd_db, b->rpmh.cmd_db_size) &&
+	    fb_alioth_separate(end, zap, zap_size) &&
+	    (!(b->features & HAKIOS_HAS_ADSP) || fb_alioth_separate(end, b->adsp.memory, b->adsp.memory_size)) &&
+	    (!(b->features & HAKIOS_HAS_SLPI) || fb_alioth_separate(end, b->slpi.memory, b->slpi.memory_size)) &&
+	    ((!b->wifi.dsp_memory && !b->wifi.dsp_memory_size) ||
+	    fb_alioth_separate(end, b->wifi.dsp_memory, b->wifi.dsp_memory_size));
 }
 
 /* The compositor's single layer observed on this port. Other sizes, formats and layouts use the copy. */

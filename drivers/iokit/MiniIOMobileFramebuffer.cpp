@@ -255,8 +255,8 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 /* Boot-arg fb_alioth_flip=0 keeps the firmware buffer (default), 1 opts into checked 60 Hz VIG0 flips
  * on alioth, 2 additionally permits direct scanout after a copied frame has latched. */
 static TUNABLE(uint32_t, gAliothFlip, "fb_alioth_flip", 0);
-/* Boot-arg fb_alioth_pool=1 permits the alioth test loader's reserved RAM for display only with
- * Wi-Fi, sound and ADSP explicitly disabled, the original loader handoff and the measured scan. */
+/* Boot-arg fb_alioth_pool=1 permits the tail of alioth's loader reservation for display after
+ * the measured scan, loader handoff and physical range checks, including with audio, sensors and QCA6390. */
 static TUNABLE(uint32_t, gAliothPool, "fb_alioth_pool", 0);
 #define FLIP_BUFFERS            3
 #define FLIP_NONE               (~0u)
@@ -1091,9 +1091,18 @@ extern boolean_t pmap_valid_page(ppnum_t pn);
  * Reserve only the exact range in use. The WCOMB pmap patch selects Normal NC
  * for this interval so ordinary pixel stores and zero-fill are valid here. */
 static uint8_t *
-aliothPool(size_t length, bool direct)
+aliothPool(const struct hakios_board *board, size_t length, bool direct)
 {
-	if (!fb_alioth_pool_ok(PE_boot_args(), gPhysBase, length) || hakios_normal_nc_lo || hakios_normal_nc_hi) {
+	/* Match zap_region() in adreno.c for firmware with a different layout.
+	 *   soc_pil_gpu=ADDRESS       exclude the overridden zap shader region from scanout
+	 *   soc_pil_gpu_size=BYTES    check the full size the GPU driver uses
+	 */
+	uint64_t zap = board->gpu.zap_memory;
+	uint32_t zapSize = board->gpu.zap_memory_size;
+	PE_parse_boot_argn("soc_pil_gpu", &zap, sizeof(zap));
+	PE_parse_boot_argn("soc_pil_gpu_size", &zapSize, sizeof(zapSize));
+	if (!fb_alioth_pool_ok(board, PE_boot_args(), gPhysBase, length, direct, zap, zapSize) ||
+	    hakios_normal_nc_lo || hakios_normal_nc_hi) {
 		IOLog("MiniIOMobileFramebuffer: alioth: no exclusive low DMA pool, XNU at %#lx\n", gPhysBase);
 		return NULL;
 	}
@@ -1214,7 +1223,7 @@ IOMobileFramebuffer::flipStart(void)
 	 */
 	for (unsigned i = 1; i < count; i++) {
 		if (fFlush.alioth && gAliothPool == 1 && i == 1) {
-			fFlipVirt[i] = aliothPool(frame, direct);
+			fFlipVirt[i] = aliothPool(board, frame, direct);
 			fFlipPhys[i] = fFlipVirt[i] ? FB_ALIOTH_POOL_BASE : 0;
 		} else {
 			fFlipMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
