@@ -44,13 +44,13 @@ hfi_ring_fits(struct hfi_cursor q, uint32_t words)
  * identified an answer by type and selected the echoed sequence. */
 struct hfi_observation {
 	uint32_t request, matching, header, echo, verdict;
-	bool room;
+	bool room, incomplete;   /* invalid or truncated receive span */
 };
 
 static inline bool
 hfi_observed_echo(const struct hfi_observation *o)
 {
-	return o->matching == 1 && o->echo == o->request &&
+	return !o->incomplete && o->matching == 1 && o->echo == o->request &&
 	    ((o->header >> 8) & 0xff) >= 3 && o->verdict == 0;
 }
 

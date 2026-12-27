@@ -80,7 +80,7 @@ static void gpuSayWhose(void);
 bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
 
-void HakiosGPUStart(void);
+bool HakiosGPUStart(void);
 void HakiosGPUStop(void);
 void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
 void MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height);
@@ -572,7 +572,7 @@ gpuGuardTick(thread_call_param_t unused0 __unused, thread_call_param_t unused1 _
 
 static void spareStart(void);
 
-void
+bool
 HakiosGPUStart(void)
 {
 	IOService * provider = IOService::getPlatform();
@@ -589,9 +589,10 @@ HakiosGPUStart(void)
 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
 		OSSafeReleaseNULL(gpu);
 		IOLog("HakiosGPU: cannot create the service\n");
-		return;
+		return false;
 	}
-	if (!gpu->start(provider)) {
+	bool started = gpu->start(provider);
+	if (!started) {
 		gpu->detach(provider);
 		IOLog("HakiosGPU: the service did not start\n");
 	} else if (gGPULock && hakios_alioth_gpu_guard_requested() && !gGPUGuardCall) {
@@ -603,6 +604,7 @@ HakiosGPUStart(void)
 		}
 	}
 	gpu->release();
+	return started && gGPULock != NULL;
 }
 
 /* The run is ending (board/adreno.c): nobody is in the middle of anything when the GPU goes. */

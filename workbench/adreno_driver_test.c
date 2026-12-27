@@ -168,7 +168,7 @@ boolean_t pmap_valid_page(ppnum_t pn) { (void)pn; return 1; }
 void loader_return(void) {}
 void MiniIOMobileFramebufferShow(const uint8_t *pixels __unused, uint32_t width __unused, uint32_t height __unused,
     uint32_t row_bytes __unused) {}
-void HakiosGPUStart(void) {}
+bool HakiosGPUStart(void) { return false; }
 void HakiosGPUStop(void) {}
 /* what the GPU's user clients hold, from BoardGPU.cpp (for the log at a fault): none here */
 int hakios_gpu_memory_report(char *out, size_t room) { if (room > 0) { out[0] = 0; } return 0; }
@@ -861,6 +861,217 @@ answer(uint32_t *words, unsigned count)
 	hfi->queue[1].write = (hfi->queue[1].write + 3) / 4 * 4 % HFI_QUEUE_WORDS;
 }
 
+/* Host-only GMU traffic. Verify the stricter evidence has no effect on
+ * startup acceptance or the number of MMIO reads and writes. */
+static void
+gpu_opp_replies(void)
+{
+	uint32_t msg[4] = { 0, 1, 1, HFI_NO_INDEX };
+	unsigned reads = 0, writes_seen = 0;
+
+	queues();
+	gmu.base = GMU;
+	*reg(GMU + GMU_GMU2HOST_INTR_INFO) = 1;
+	watch_tsens = true;    /* count every model register read */
+	for (unsigned i = 0; i < 6; i++) {
+		uint32_t header = ((i + 1) << 20) | (4 << 8) | HFI_GX_BW_PERF_VOTE;
+		uint32_t reply[] = { HFI_ANSWER << 16 | 3 << 8, header, 0 };
+		bool exact = false;
+		if (i == 2) {
+			reply[1] ^= 1;
+		}
+		if (i == 5) {
+			reply[0] = HFI_ANSWER << 16 | 5 << 8; /* exceeds the published span */
+		}
+		answer(reply, 3);
+		if (i == 3) {
+			answer(reply, 3);
+		}
+		*reg(GMU + GMU_CM3_FW_INIT_RESULT) = i == 4 ? GMU_FAILED : 0;
+		write_count = tsens_reads = 0;
+		CHECK(hfi_send("test", HFI_GX_BW_PERF_VOTE, msg, 4, i ? &exact : NULL), "unchanged startup decision");
+		CHECK(exact == (i == 1), "only one exact reply without a firmware fault confirms the vote");
+		if (!i) {
+			reads = tsens_reads;
+			writes_seen = write_count;
+		}
+		CHECK(tsens_reads == reads && reads && write_count == writes_seen && writes_seen && hfi_number == i + 1,
+		    "no extra I/O or messages");
+	}
+}
+
+/* Build the sent table from the generated alioth board and packed RPMh votes.
+ * The rail and MX indices in the low half must never become the public levels. */
+static const struct hakios_board *
+opp_fixture(struct hfi_perf_table *perf)
+{
+	const uint16_t rail[] = { 0, 16, 64, 128, 160, 192, 256, 320 };
+	const uint16_t mx[] = { 0, 16, 128, 320 };
+
+	board = "alioth";
+	const struct hakios_board *b = hakios_board();
+	if (!b || b->gpu.speed_count != 5) {
+		CHECK(false, "missing generated alioth table");
+		return NULL;
+	}
+	perf->gpu_levels = 6;
+	for (unsigned i = 0; i < 5; i++) {
+		perf->gpu[i + 1].khz = b->gpu.speeds_khz[i];
+		CHECK(rail_vote(b->gpu.speed_levels[i], rail, 8, mx, 4, &perf->gpu[i + 1].vote), "rail level %u", i + 1);
+	}
+	boot_ack_level = 1;
+	core_khz = 305000;
+	boot_core_hz = 304999640;
+	return b;
+}
+
+static void
+gpu_opp_record(void)
+{
+	struct hfi_perf_table perf = { 0 };
+	const struct hakios_board *b = opp_fixture(&perf);
+	const uint32_t expected[] = { 1, 0x06050002, 5, 1, 305000, 304999640,
+	    305000, 64, 400000, 128, 490000, 192, 587000, 256, 670000, 320 };
+	uint32_t out[16] = { 0 };
+	struct sysctl_req size = { 0 }, req = { .oldptr = out, .oldlen = sizeof(out) };
+
+	if (!b) return;
+	watch_tsens = true;
+	CHECK(fake_oid__kern_hakios_gpu_opp_v1.flags == CTLFLAG_RD, "read-only access");
+	CHECK(sysctl_gpu_opp_v1(NULL, NULL, 0, &req) == ENOENT, "no GPU evidence yet");
+	CHECK(gpu_opp_stage(b, &perf, true, true), "acknowledged 5-level table");
+	CHECK(sysctl_gpu_opp_v1(NULL, NULL, 0, &size) == ENOENT, "unavailable until service start");
+	gpu_opp_service(true);
+	CHECK(!sysctl_gpu_opp_v1(NULL, NULL, 0, &size) && size.oldidx == sizeof(out), "64 byte size query");
+	CHECK(!sysctl_gpu_opp_v1(NULL, NULL, 0, &req) && req.oldidx == sizeof(expected) &&
+	    !memcmp(expected, out, sizeof(out)), "all 16 words including Hz and qcom,level in order");
+
+	/* Recovery or a repeated startup cannot change even the raw counter value. */
+	boot_core_hz++;
+	CHECK(!gpu_opp_stage(b, &perf, true, true), "only one publication");
+	gpu_opp_service(false);
+	bzero(&perf, sizeof(perf));
+	bzero(out, sizeof(out));
+	req.oldidx = 0;
+	CHECK(!sysctl_gpu_opp_v1(NULL, NULL, 0, &req) && !memcmp(expected, out, sizeof(out)), "immutable private copy");
+	hakios_gpu_stop();
+	CHECK(sysctl_gpu_opp_v1(NULL, NULL, 0, &req) == ENOENT, "shutdown closes the record");
+	CHECK(!tsens_maps && !tsens_reads && !write_count && !hfi_number, "no hardware access on publication or read");
+}
+
+static void
+gpu_opp_reject(void)
+{
+	struct hfi_perf_table perf = { 0 };
+	const struct hakios_board *b = opp_fixture(&perf);
+	struct sysctl_req req = { 0 };
+	if (!b) return;
+
+	struct hakios_board other = *b;
+	other.name = "other";
+	CHECK(!gpu_opp_stage(&other, &perf, true, true), "other board");
+	other = *b;
+	other.gpu.chip_id++;
+	CHECK(!gpu_opp_stage(&other, &perf, true, true), "other chip");
+	CHECK(!gpu_opp_stage(b, &perf, false, true) && !gpu_opp_stage(b, &perf, true, false), "both echoes required");
+	perf.gpu_levels = 8;
+	CHECK(!gpu_opp_stage(b, &perf, true, true), "a seven-speed table cannot satisfy this ABI");
+	perf.gpu_levels = 6;
+	perf.gpu[5].vote ^= 1u << 16;
+	CHECK(!gpu_opp_stage(b, &perf, true, true), "sent level must match the board");
+	perf.gpu[5].vote ^= 1u << 16;
+	perf.gpu[2].khz++;
+	CHECK(!gpu_opp_stage(b, &perf, true, true), "sent frequency must match the board");
+	perf.gpu[2].khz--;
+	boot_ack_level = 0;
+	CHECK(!gpu_opp_stage(b, &perf, true, true), "off");
+	boot_ack_level = UINT32_MAX;
+	CHECK(!gpu_opp_stage(b, &perf, true, true), "out of range");
+	boot_ack_level = 5;
+	CHECK(!gpu_opp_stage(b, &perf, true, true), "request did not match the selected index");
+	core_khz = perf.gpu[5].khz;
+	boot_core_hz = MEASURE_FAILED;
+	CHECK(!gpu_opp_stage(b, &perf, true, true), "failed counter");
+	boot_core_hz = 0;
+	CHECK(!gpu_opp_stage(b, &perf, true, true), "stopped clock");
+	boot_core_hz = 304999640;
+	CHECK(gpu_opp_stage(b, &perf, true, true), "the observed clock need not equal the request");
+	gpu_opp_service(false);
+	gpu_opp_service(true);
+	CHECK(sysctl_gpu_opp_v1(NULL, NULL, 0, &req) == ENOENT, "failed service start permanently withholds evidence");
+}
+
+/* Only one writer may stage the startup evidence, even under competing
+ * calls. Readers see ENOENT or a complete, immutable set of words. */
+struct opp_reader {
+	const struct hakios_board *board;
+	const struct hfi_perf_table *perf;
+	bool published, bad;
+};
+
+static void *
+opp_thread(void *arg)
+{
+	struct opp_reader *r = arg;
+
+	r->published = gpu_opp_stage(r->board, r->perf, true, true);
+	if (r->published) {
+		gpu_opp_service(true);
+	}
+	for (unsigned i = 0; i < 1000; i++) {
+		struct gpu_opp_v1 copy = { 0 };
+		struct sysctl_req req = { .oldptr = &copy, .oldlen = sizeof(copy) };
+		int err = sysctl_gpu_opp_v1(NULL, NULL, 0, &req);
+		if (err == ENOENT && !r->published) {
+			continue;
+		}
+		if (err || req.oldidx != 64 || copy.version != 1 || copy.level_count != 5 ||
+		    copy.measured_hz != 304999640 || copy.levels[4].rail_level != 320) {
+			r->bad = true;
+		}
+	}
+	return NULL;
+}
+
+static void
+gpu_opp_race(void)
+{
+	struct hfi_perf_table perf = { 0 };
+	const struct hakios_board *b = opp_fixture(&perf);
+	pthread_t workers[4];
+	struct opp_reader readers[4];
+	unsigned started = 0, published = 0;
+
+	if (!b) return;
+	for (; started < 4; started++) {
+		readers[started] = (struct opp_reader){ .board = b, .perf = &perf };
+		if (pthread_create(&workers[started], NULL, opp_thread, &readers[started])) {
+			break;
+		}
+	}
+	for (unsigned i = 0; i < started; i++) {
+		pthread_join(workers[i], NULL);
+		published += readers[i].published;
+		CHECK(!readers[i].bad, "reader %u saw no partial data", i);
+	}
+	CHECK(started == 4 && published == 1, "exactly one publication");
+}
+
+static void
+gpu_opp_stop(void)
+{
+	struct hfi_perf_table perf = { 0 };
+	const struct hakios_board *b = opp_fixture(&perf);
+	struct sysctl_req req = { 0 };
+	if (!b) return;
+	CHECK(gpu_opp_stage(b, &perf, true, true), "staged before shutdown");
+	cx_off = true;
+	hakios_adreno_quiesce();
+	gpu_opp_service(true);
+	CHECK(!gpu_opp_stage(b, &perf, true, true) && sysctl_gpu_opp_v1(NULL, NULL, 0, &req) == ENOENT,
+	    "late service acknowledgement cannot reopen the record");
+}
+
 /* an answer of two words has no verdict: it is not a yes; one of three with a 0 in its third is */
 static void
 short_answer(void)
@@ -1070,6 +1281,9 @@ main(int argc, char **argv)
 		{ "alioth_tsens_off", alioth_tsens_off }, { "alioth_tsens_pair", alioth_tsens_pair },
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
 		{ "gpu_health", gpu_health },
+		{ "gpu_opp_replies", gpu_opp_replies }, { "gpu_opp_record", gpu_opp_record },
+		{ "gpu_opp_race", gpu_opp_race },
+		{ "gpu_opp_reject", gpu_opp_reject }, { "gpu_opp_stop", gpu_opp_stop },
 		{ "map_alioth_defaults", map_alioth_defaults },
 		{ "map_full_tables", map_full_tables }, { "map_full_fallback", map_full_fallback },
 		{ "unmap_makes_no_tables", unmap_makes_no_tables }, { "stale_stop_measures_ahb", stale_stop_measures_ahb },

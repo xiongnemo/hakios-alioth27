@@ -2282,9 +2282,19 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict, struct hfi_obser
 	 * where a message ends -- of firmware that does not round to four words, or of a GMU that has gone wrong -- would
 	 * never be reached)
 	 */
-	for (unsigned taken = 0; queue->read != queue->write; taken++) {
+	uint32_t r, w;
+	for (unsigned taken = 0; (r = queue->read) != (w = queue->write); taken++) {
 		uint32_t message[8] = { 0 }, at = queue->read % HFI_QUEUE_WORDS, words = data[at] >> 8 & 0xff;
 
+		/* Reuse the indices already loaded by the loop. Ignore a partial
+		 * packet as evidence, without changing how the driver drains it. */
+		if (observe != NULL) {
+			uint32_t left = hfi_ring_used((struct hfi_cursor){ .words = HFI_QUEUE_WORDS, .read = r, .write = w });
+			if (r != at || left == HFI_QUEUE_WORDS || !words || ((words + 3) & ~3u) > left ||
+			    taken >= HFI_QUEUE_WORDS / 4) {
+				observe->incomplete = true;
+			}
+		}
 		if (taken >= HFI_QUEUE_WORDS / 4) {
 			printf("adreno: %u: the GMU's queue %u does not end where it says (read %u, written %u): no more read of it\n",
 			    step, which, queue->read, queue->write);
@@ -2302,6 +2312,7 @@ hfi_receive(unsigned which, uint32_t number, uint32_t *verdict, struct hfi_obser
 			/* (fewer than three words hold no verdict: the 0 in its place would be ours, not the GMU's yes) */
 			*verdict = words >= 3 ? message[2] : ~0u;
 			if (observe != NULL) {
+				observe->incomplete |= words != ((message[0] >> 8) & 0xff);
 				observe->matching++;
 				observe->header = message[0];
 				observe->echo = message[1];
@@ -2397,20 +2408,24 @@ gmu_post_mortem(void)
 
 /* Send a message whose first word is yet to be made and wait for the GMU's verdict on it. */
 static bool
-hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
+hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words, bool *echoed)
 {
 	volatile struct hfi_queue *queue = &hfi->queue[0];
 	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
 	uint32_t at = queue->write % HFI_QUEUE_WORDS, number = ++hfi_number & 0xfff, verdict = 0, waiting = 0;
-	bool answered = false;
+	bool answered = false, failed = false;
 
 	struct hfi_observation observation = { .verdict = ~0u };
 	bool trace = hfi_observe_vote(id, words);
 	uint64_t began = 0;
 
 	message[0] = id | words << 8 | number << 20;
-	if (trace) {
+	/* The optional evidence uses the reply words the driver already copied.
+	 * Do not issue any extra reads, including of the uncached queue indices. */
+	if (trace || echoed != NULL) {
 		observation.request = message[0];
+	}
+	if (trace) {
 		observation.room = hfi_vote_fits(queue->words, queue->read, queue->write);
 	}
 	printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
@@ -2431,11 +2446,15 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 		waiting = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
 		if (waiting & 1) {
 			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
-			answered = hfi_receive(1, number, &verdict, trace ? &observation : NULL);
+			answered = hfi_receive(1, number, &verdict, (trace || echoed != NULL) ? &observation : NULL);
 		}
 		if (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED) {
+			failed = true;
 			break;
 		}
+	}
+	if (echoed != NULL) {
+		*echoed = answered && !failed && hfi_observed_echo(&observation);
 	}
 	if (trace) {
 		printf("adreno: alioth-hfi: level %u request %#x room %u replies %u header %#x echo %#x verdict %#x "
@@ -2494,6 +2513,63 @@ static uint32_t core_khz;               /* the 3D core's speed, as asked of the 
 static uint32_t boot_ack_level, boot_core_hz;    /* startup evidence only; never a live frequency */
 static bool alioth_guard_enabled;                /* panic quiesce cannot wait for the GPU lock */
 
+/* kern.hakios.gpu_opp_v1, native uint32_t words. The five active entries come from
+ * the acknowledged HFI table, excluding its off entry. The supply levels in the
+ * upper half of each vote are qcom,level values, not millivolts or RPMh indices. */
+struct gpu_opp_v1 {
+	uint32_t version, chip_id, level_count;
+	uint32_t boot_index;                    /* one-based, like HFI_GX_BW_PERF_VOTE */
+	uint32_t requested_khz, measured_hz;     /* step 17, no live clock read */
+	struct { uint32_t khz, rail_level; } levels[5];
+};
+_Static_assert(sizeof(struct gpu_opp_v1) == 16 * sizeof(uint32_t), "GPU OPP v1 ABI");
+
+static struct gpu_opp_v1 gpu_opp;
+enum opp_status { OPP_EMPTY, OPP_WRITING, OPP_STAGED, OPP_READY, OPP_CLOSED };
+static enum opp_status gpu_opp_state;
+
+/* Capture once after step 17. Leave this evidence private until the command test
+ * and the IOKit service have both started successfully. No recovery ever updates it. */
+static bool
+gpu_opp_stage(const struct hakios_board *b, const struct hfi_perf_table *perf, bool table_echo, bool vote_echo)
+{
+	if (!table_echo || !vote_echo || !alioth_board(b) || !b->soc || strcmp(b->soc, "sm8250") ||
+	    !(b->features & HAKIOS_HAS_GPU_A660) || b->gpu.chip_id != 0x06050002 ||
+	    b->gpu.speed_count != 5 || !perf || perf->gpu_levels != 6 || perf->gpu[0].khz ||
+	    !boot_ack_level || boot_ack_level > 5 || !core_khz || perf->gpu[boot_ack_level].khz != core_khz ||
+	    !boot_core_hz || boot_core_hz == MEASURE_FAILED) {
+		return false;
+	}
+	struct gpu_opp_v1 record = { .version = 1, .chip_id = b->gpu.chip_id, .level_count = 5,
+		.boot_index = boot_ack_level, .requested_khz = core_khz, .measured_hz = boot_core_hz };
+	for (unsigned i = 0; i < 5; i++) {
+		uint32_t khz = perf->gpu[i + 1].khz, level = perf->gpu[i + 1].vote >> 16;
+		if (khz != b->gpu.speeds_khz[i] || level != b->gpu.speed_levels[i] ||
+		    khz <= perf->gpu[i].khz || !level || (i && level <= record.levels[i - 1].rail_level)) {
+			return false;
+		}
+		record.levels[i].khz = khz;
+		record.levels[i].rail_level = level;
+	}
+
+	/* Shutdown can race the hand-off. Never reopen a closed record. */
+	enum opp_status expected = OPP_EMPTY;
+	if (!__atomic_compare_exchange_n(&gpu_opp_state, &expected, OPP_WRITING, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+		return false;
+	}
+	gpu_opp = record;
+	expected = OPP_WRITING;
+	return __atomic_compare_exchange_n(&gpu_opp_state, &expected, OPP_STAGED, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+static void
+gpu_opp_service(bool started)
+{
+	enum opp_status expected = OPP_STAGED;
+	(void)__atomic_compare_exchange_n(&gpu_opp_state, &expected, started ? OPP_READY : OPP_CLOSED, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
  * levels): the board's selected speeds of the 3D core and the supply level each needs
@@ -2511,6 +2587,9 @@ step_core_power(void)
 	uint32_t core_start[2] = { 0, 0 }, start[1] = { 0 }, vote[4] = { 0, 1, 3, HFI_NO_INDEX }, granted = 0, speed = 0;
 	uint16_t gfx[16], cx[16], mx[16];
 	unsigned gfx_levels, cx_levels, mx_levels;
+
+	bool table_echo = false, vote_echo = false;
+	bool capture = alioth_board(hakios_board());
 
 	boot_ack_level = boot_core_hz = 0;
 	if (gpu_profile == NULL) {
@@ -2570,10 +2649,10 @@ step_core_power(void)
 	printf("adreno: %u: the speed wanted: %u MHz\n", step, core_khz / 1000);
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
 	    "from here on it casts votes in RPMh by itself");
-	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
-	    !hfi_send("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4) ||
-	    !hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2) ||
-	    !hfi_send("the speed wanted", HFI_GX_BW_PERF_VOTE, vote, 4)) {
+	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4, capture ? &table_echo : NULL) ||
+	    !hfi_send("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4, NULL) ||
+	    !hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2, NULL) ||
+	    !hfi_send("the speed wanted", HFI_GX_BW_PERF_VOTE, vote, 4, capture ? &vote_echo : NULL)) {
 		return false;
 	}
 
@@ -2596,7 +2675,7 @@ step_core_power(void)
 		space_faulted(&gmu_space);
 		return false;
 	}
-	if (!hfi_send("\"start\"", HFI_START, start, 1)) {
+	if (!hfi_send("\"start\"", HFI_START, start, 1, NULL)) {
 		return false;
 	}
 	/* Only after the vote ACK, GX grant, power check and HFI_START ACK. Keep the
@@ -2612,7 +2691,17 @@ step_core_power(void)
 	get(&gpu, "rbbm_clock_cntl", RBBM_CLOCK_CNTL);
 	get(&gpu, "cp_rb_base", CP_RB_BASE);
 	printf("adreno: %u: THE 3D CORE HAS POWER AND ANSWERS\n", step);
-	return !space_faulted(&gmu_space);
+	if (space_faulted(&gmu_space)) {
+		return false;
+	}
+	if (capture) {
+		bool staged = gpu_opp_stage(hakios_board(), &perf, table_echo, vote_echo);
+		if (hfi_observe_vote(HFI_GX_BW_PERF_VOTE, 4)) {
+			printf("adreno: alioth-opp: table-echo=%u vote-echo=%u staged=%u\n",
+			    (unsigned)table_echo, (unsigned)vote_echo, (unsigned)staged);
+		}
+	}
+	return true;
 }
 
 /* ---- step 18: the 3D core's memory and its microcode -------------------------------------------------------- */
@@ -3532,7 +3621,7 @@ gpu_block_stop(void)
 		core_is_on = false;
 	}
 	if (gmu_talks) {
-		hfi_send("\"slumber\"", HFI_PREPARE_SLUMBER, slumber, 3);
+		hfi_send("\"slumber\"", HFI_PREPARE_SLUMBER, slumber, 3, NULL);
 		if (!wait_for(&gmu, GMU_AO_GPU_CX_BUSY_STATUS, 1u << 23, 0, 100)) {
 			get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
 		}
@@ -3625,6 +3714,7 @@ void
 hakios_adreno_quiesce(void)
 {
 	__atomic_store_n(&alioth_guard_enabled, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_opp_state, OPP_CLOSED, __ATOMIC_RELEASE);
 	if (cx_off) {
 		return;
 	}
@@ -3798,7 +3888,7 @@ gpu_address_span(uint64_t size)
 	return gpu_va >= 2 ? span + GPU_ADDRESS_GRANULE : span;
 }
 
-extern void HakiosGPUStart(void);
+extern bool HakiosGPUStart(void);
 extern void HakiosGPUStop(void);       /* takes the clients' lock, then calls hakios_gpu_stop() */
 static void gpu_block_stop(void);
 
@@ -3815,6 +3905,7 @@ void
 hakios_gpu_stop(void)
 {
 	__atomic_store_n(&alioth_guard_enabled, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_opp_state, OPP_CLOSED, __ATOMIC_RELEASE);
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
@@ -3842,6 +3933,7 @@ hakios_adreno_stop(void)
 	uint32_t dirty = 0;
 
 	__atomic_store_n(&alioth_guard_enabled, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_opp_state, OPP_CLOSED, __ATOMIC_RELEASE);
 	if (gpu_kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
 		HakiosGPUStop();
 	}
@@ -4103,6 +4195,18 @@ hakios_gpu_to_memory(void *start, uint64_t size)
  */
 uint32_t hakios_gpu_fair_ms = 30;
 SYSCTL_DECL(_kern_hakios);
+
+static int
+sysctl_gpu_opp_v1 SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (__atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) != OPP_READY) {
+		return ENOENT;
+	}
+	return SYSCTL_OUT(req, &gpu_opp, sizeof(gpu_opp));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gpu_opp_v1, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_gpu_opp_v1, "S,gpu_opp_v1", "alioth GPU startup frequencies and rail levels");
 
 /*
  * Count the service's decisions, without polling the core or clearing
@@ -5528,7 +5632,7 @@ hakios_adreno_init(void)
 			if (alioth_minute_enabled) {
 				alioth_gpu_temp_report();
 			}
-			HakiosGPUStart();
+			gpu_opp_service(HakiosGPUStart());
 			return;
 		}
 		if (!by_itself) {

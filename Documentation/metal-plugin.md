@@ -47,6 +47,35 @@ and does not count as a dropped submission. Neither counter includes requests
 after shutdown. Reading a counter does not clear it. Compare readings before
 and after an operation, allowing time for an outstanding wait to time out.
 
+### Startup operating points on alioth
+
+`kern.hakios.gpu_opp_v1` returns a read-only snapshot. Read 64 bytes with
+`sysctlbyname` and check the length, version and chip before decoding the
+16 native-endian `uint32_t` words. The index column below starts at zero.
+
+| Word | Meaning |
+| --- | --- |
+| 0 | Version 1 |
+| 1 | GPU chip ID `0x06050002` |
+| 2 | Five active entries, excluding the GMU off entry |
+| 3 | Startup selection, counting from 1 |
+| 4 | Requested GPU clock in kHz |
+| 5 | Counter measurement at startup in Hz, without rounding |
+| 6–15 | Five pairs of frequency in kHz and supply level, in GMU order |
+
+The expected pairs are `305000/64`, `400000/128`, `490000/192`, `587000/256`
+and `670000/320`. Each supply value is the `qcom,level` in the high 16 bits
+of the packed GPU vote. It is a rail level, with no conversion to millivolts.
+
+The driver takes the pairs from the sent table, checks them against the board
+and requires a single successful full request echo for both the table and the
+startup vote. With `alioth_hfi_trace=1`, `alioth-opp` reports these two checks
+and whether the snapshot was staged. The snapshot becomes readable only after
+the 3D service starts. Other boards, missing evidence, a failed clock measurement,
+a failed start and shutdown return `ENOENT`. A successful reading is immutable
+across recovery. Reading issues no new hardware requests. Compare words 4 and 5
+after accounting for units. A difference between them remains visible.
+
 ## The pieces
 
 | Piece | Where | What it does |
