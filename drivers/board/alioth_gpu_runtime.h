@@ -56,7 +56,7 @@ dvfs_live(void)
  * poll bound even on a broken counter. Unlike a bring-up measurement,
  * no sleeps, logging, changes to quiet, or waiting on the thermal task. */
 static uint32_t
-dvfs_count(uint32_t control, uint32_t ticks)
+dvfs_count(uint32_t control, uint32_t ticks, uint64_t began)
 {
 	const vm_offset_t ctl = gcc.base + GCC_MEASURE_CTL;
 	control &= ~(MEASURE_RUN | MEASURE_CLEAR | 0xfffffu);
@@ -69,7 +69,8 @@ dvfs_count(uint32_t control, uint32_t ticks)
 	uint64_t start = now_us();
 	for (unsigned i = 0; i < 500 && dvfs_live(); i++) {
 		spin_us(5);
-		if (!dvfs_live() || now_us() - start > 2500) break;
+		uint64_t now = now_us();
+		if (!dvfs_live() || now - start > 2500 || now - began > 5000) break;
 		uint32_t status = rd(gcc.base + GCC_MEASURE_STATUS);
 		if (!dvfs_live()) break;
 		if (status & MEASURE_DONE) {
@@ -80,11 +81,18 @@ dvfs_count(uint32_t control, uint32_t ticks)
 	return MEASURE_FAILED;
 }
 
+struct dvfs_reading {
+	uint32_t brief, full;
+	const char *reason;
+	bool repeatable;
+};
+
 /* Same selects, dividers and arithmetic as measure_locked(). Caller owns
  * measure_lock. This counter measures GX, independently of the HFI reply. */
 static uint32_t
-dvfs_clock(void)
+dvfs_clock(struct dvfs_reading *r, uint64_t began)
 {
+	*r = (struct dvfs_reading){ .reason = "inactive" };
 	const vm_offset_t regs[] = { gpucc.base + GPUCC_DEBUG_MUX, gpucc.base + GPUCC_DEBUG_DIV,
 	    gpucc.base + GPUCC_DEBUG_CBCR, gcc.base + GCC_DEBUG_MUX, gcc.base + GCC_DEBUG_DIV,
 	    gcc.base + GCC_DEBUG_CBCR, gcc.base + GCC_XO_DIV4_CBCR, gcc.base + GCC_MEASURE_CTL };
@@ -94,24 +102,49 @@ dvfs_clock(void)
 		if (!dvfs_live()) return 0;
 		old[i] = rd(regs[i]);
 	}
-	if (old[7] & MEASURE_RUN) return 0;
+	if (old[7] & MEASURE_RUN) {
+		r->reason = "counter-busy";
+		return 0;
+	}
 	uint32_t mux[] = { (old[0] & ~0xffu) | GPUCC_DEBUG_GX_GFX3D, (old[1] & ~0xfu) | 1,
 	    old[2] | CBCR_ENABLE, (old[3] & ~0x3ffu) | GCC_DEBUG_MUX_GPUCC, (old[4] & ~0xfu) | 1,
 	    old[5] | CBCR_ENABLE, old[6] | CBCR_ENABLE };
 	for (unsigned i = 0; i < 7 && dvfs_live(); i++) wr(regs[i], mux[i]);
-	uint32_t brief = dvfs_live() ? dvfs_count(old[7], 512) : MEASURE_FAILED;
-	uint32_t full = brief != MEASURE_FAILED && dvfs_live() ? dvfs_count(old[7], 4096) : MEASURE_FAILED;
+	uint32_t brief = dvfs_live() ? dvfs_count(old[7], 512, began) : MEASURE_FAILED;
+	uint32_t full = brief != MEASURE_FAILED && dvfs_live() ? dvfs_count(old[7], 4096, began) : MEASURE_FAILED;
 	/* A panic resets the GMU and cannot wait for this lock. No device
 	 * access after reset. Ordinary teardown waits for the service lock. */
 	for (int i = 7; i >= 0 && gmu_runs && core_is_on && !gpu_gx_lost; --i) {
 		if (__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE)) return 0;
 		wr(regs[i], old[i]);
 	}
-	if (!dvfs_live() || full == MEASURE_FAILED || !brief || full <= brief) return 0;
+	if (!dvfs_live()) return 0;
+	r->brief = brief;
+	r->full = full;
+	r->repeatable = true;
+	if (full == MEASURE_FAILED) {
+		r->reason = brief == MEASURE_FAILED ? "short-no-done" : "long-no-done";
+		return 0;
+	}
+	if (!brief || full <= brief) {
+		r->reason = "stale-count";
+		return 0;
+	}
 	uint64_t hz = ((uint64_t)full * 10 + 15) * 4800000 / (4096 * 10 + 35) * 4;
 	uint64_t initial = ((uint64_t)brief * 10 + 15) * 4800000 / (512 * 10 + 35) * 4;
 	/* Reject a stale first sample or a clock still slewing between windows. */
-	return hz <= 1000000000 && initial >= hz - hz / 50 && initial <= hz + hz / 50 ? (uint32_t)hz : 0;
+	if (hz > 1000000000) {
+		r->reason = "range";
+		r->repeatable = false;
+		return 0;
+	}
+	if (initial < hz - hz / 50 || initial > hz + hz / 50) {
+		r->reason = "windows-apart";
+		return 0;
+	}
+	r->repeatable = false;
+	r->reason = "ok";
+	return (uint32_t)hz;
 }
 
 static bool
@@ -218,8 +251,17 @@ dvfs_vote(unsigned level, bool fallback)
 	uint64_t start = now_us();
 	bool ack = dvfs_exchange(level, fallback, &tx);
 	uint64_t reply = now_us() - start;
-	uint32_t hz = ack && dvfs_live() ? dvfs_clock() : 0;
-	bool ok = ack && dvfs_good_rate(level, hz);
+	struct dvfs_reading first = { .reason = "no-ack" }, next = { .reason = "none" };
+	uint32_t hz = ack && dvfs_live() ? dvfs_clock(&first, start + reply) : 0;
+	/* The reply can precede a settled GX clock. Only reacquire a failed
+	 * count, never the vote. Each attempt saves and restores the whole
+	 * mux. No retry for a busy counter, a coherent wrong row or a stop. */
+	if (ack && !hz && first.repeatable && !fallback && level > dvfs.confirmed &&
+	    dvfs_live() && now_us() - start - reply < 3500) {
+		spin_us(50);
+		if (dvfs_live()) hz = dvfs_clock(&next, start + reply);
+	}
+	bool ok = ack && dvfs_live() && dvfs_good_rate(level, hz);
 	if (!fallback) ok = hfi_vote_record(&dvfs.epoch, &tx, ok);
 	if (ok) {
 		dvfs.confirmed = level;
@@ -228,9 +270,15 @@ dvfs_vote(unsigned level, bool fallback)
 		__atomic_store_n(&dvfs_last_hz, hz, __ATOMIC_RELEASE);
 	}
 	if (dvfs_live()) {
+		uint64_t elapsed = now_us() - start;
+		if (!ok || first.repeatable) {
+			printf("alioth-count: request=%#x first=%s %u/%u second=%s %u/%u check=%s\n",
+			    tx.request, first.reason, first.brief, first.full, next.reason, next.brief, next.full,
+			    ok ? "ok" : !ack ? "no-ack" : !hz ? "invalid" : !dvfs_good_rate(level, hz) ? "wrong-rate" : "history");
+		}
 		printf("alioth-dvfs: vote level=%u khz=%u request=%#x state=%u echo_ok=%u ack_us=%llu hz=%u match=%u fallback=%u elapsed_us=%llu\n",
 		    level, gpu_opp.levels[level - 1].khz, tx.request, (unsigned)tx.state, (unsigned)ack,
-		    (unsigned long long)reply, hz, (unsigned)ok, (unsigned)fallback, (unsigned long long)(now_us() - start));
+		    (unsigned long long)reply, hz, (unsigned)ok, (unsigned)fallback, (unsigned long long)elapsed);
 	}
 	return ok;
 }

@@ -71,6 +71,12 @@ the final slumber reply. A missing change or a truncated log is inconclusive.
   at 305 MHz. The software guard needs the kernel to keep scheduling work.
 * Each transition needs one matching GMU reply and two consistent counts
   of the live GX clock. The longer count must be within 1% of the target.
+  A stale count, a missing DONE or disagreeing short and long windows
+  on an acknowledged promotion allow one new pair after 50 microseconds
+  within a shared 5 ms polling budget. Never delay a downshift or a
+  fallback for a second pair. No GMU command is repeated. A busy counter, a coherent
+  wrong frequency or an invalid reply fails immediately. Check
+  `alioth-count:` for raw counts and the result of each attempt.
   The thermal log during a trial reports the last verified transition.
   The startup OPP record always describes boot. After 4088 normal requests
   (6 through 4093) the next request can start at 6 again only with a complete
