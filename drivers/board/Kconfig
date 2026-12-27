@@ -272,6 +272,20 @@ config MODEM_SM7325
 	  registration, the IPA's data path behind en1, the GNSS receiver through QMI LOC (board/mpss.c, board/ipa.c,
 	  board/nas.c, board/cell.c, board/loc.c, the board's "modem-sm7325", modem=1).
 
+config MODEM_SDX55
+	bool "An SDX55 modem behind a PCIe port: started, its files, its GNSS receiver"
+	default y
+	select QCOM_SPMI
+	select QCOM_RPMH
+	select QCOM_GCC
+	select QCOM_TLMM
+	select QCOM_SMMU
+	select QCOM_QRTR
+	help
+	  The modem outside the SoC reset through its PMIC, its PCIe port trained, its programs given over MHI and Sahara, its
+	  files served, and its GNSS receiver through QMI LOC (board/sdx55.c with board/gnss.c, the board's "modem-sdx55",
+	  mdm=N). No telephony.
+
 config SPEAKER_AMPS
 	bool "A look at the speaker amplifiers on I2C"
 	default y

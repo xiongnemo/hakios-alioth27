@@ -79,11 +79,12 @@
 		audio-stream = <0x1801 0x0>;    // for "speaker-cs35l41": the stream the audio DSP reads our samples on,
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 		wifi-stream = <0x1c01 0x0>;     // for "wifi-qca6390": the device behind PCIe port 0 (iommu-map <0x100 .. 0x1c01 1>)
+		modem-stream = <0x1d01 0x0>;    // for "modem-sdx55": the device behind PCIe port 2 (iommu-map <0x100 .. 0x1d01 1>)
 	};
 
 	// The first PCIe port (pcie@1c00000), which the Wi-Fi radio is behind, for the feature "wifi-qca6390". The addresses are
 	// the phone's tree's; what switches it in the clock controller from Linux's gcc-sm8250.c; all of it as the 16.5 port
-	// drives this port every day. The third port (pcie@1c10000) is the modem's and named nowhere here.
+	// drives this port every day. The third port (pcie@1c10000) is the modem's: pcie-modem { } below.
 	pcie {
 		parf = <0x01c00000>;            // reg "parf"
 		phy = <0x01c06000>;             // reg "phy"
@@ -99,6 +100,27 @@
 		vote-register = <0x52008>;
 		votes = <5 0 1 2 3 4>;
 		msi = <0x17a10040 768>;         // the GIC's register that raises an SPI, and the first of the radio's 32
+	};
+
+	// The third PCIe port (pcie@1c10000), which the modem is behind, for the feature "modem-sdx55": the same keys. The
+	// addresses are the phone's tree's (kona-pcie.dtsi, pcie2); what switches it from Linux's gcc-sm8250.c; all of it as the
+	// 16.5 port has driven this port since November 2026. The PHY's reference (0x6f014, 0x6f02c) and the SMMU's two clocks are
+	// the first port's as well.
+	pcie-modem {
+		parf = <0x01c10000>;            // reg "parf"
+		phy = <0x01c16000>;             // reg "phy": two lanes
+		dbi = <0x64000000>;             // reg "dm_core"
+		atu = <0x64001000>;             // reg "iatu"
+		config = <0x64100000>;          // reg "conf"
+		bar = <0x64300000>;             // the start of its memory ranges
+		gdsc = <0x6004>;                // pcie_2_gdsc
+		resets = <0x6000 0x1f01c>;      // GCC_PCIE_2_BCR, GCC_PCIE_2_PHY_BCR
+		clock-sources = <0x6038 0x6f014>;       // gcc_pcie_2_aux_clk_src, the PHYs' reference's
+		clocks = <0x8c00c 0x6f02c 0x9000c 0x8d058>;     // gcc_pcie_mdm_clkref_en, the PHY's, the SMMU's two
+		voted-clocks = <0x6010 0x6014 0x601c 0x6024 0x6028 0x602c>;     // slv_q2a, slv, mstr, cfg_ahb, aux, pipe
+		vote-register = <0x52010>;      // (not the word the Wi-Fi's port and the serial engines vote in here)
+		votes = <10 11 12 13 14 15>;
+		msi = <0x17a10040 832>;         // the port's qcom,pcie2_msi: SPIs 832 to 863
 	};
 
 	// The GPU's blocks, for the feature "gpu-a660" (an Adreno 650 here), from the phone's tree: qcom,kgsl-3d0@3d00000

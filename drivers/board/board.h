@@ -82,6 +82,8 @@ enum {
 	HAKIOS_HAS_SLPI         = 1u << 24,     /* the separate sensor DSP on SM8250 (board/slpi.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_BATTERY_FG_GEN4 = 1u << 23,  /* the battery through the fuel gauge of a PM8150B, over SPMI (board/fuel_gauge.c) */
+	HAKIOS_HAS_MODEM_SDX55     = 1ull << 32, /* an SDX55 modem of its own behind one of the SoC's PCIe ports (soc: pcie-modem { }),
+	                                         * wired as the board's modem { } says: its GNSS receiver (board/sdx55.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -106,6 +108,22 @@ enum {
 enum {
 	HAKIOS_CPUFREQ_EPSS = 0,                /* "epss" (the default): SM8250, SM8350, SM7325, SC7280 and every chip after */
 	HAKIOS_CPUFREQ_OSM  = 1,                /* "osm": the OSM's firmware of the SDM845 to the SM8150 */
+};
+
+/*
+ * A PCIe port with one device on it (soc: pcie { }, pcie-modem { }): the port's blocks, and where the global clock
+ * controller (clocks { } gcc) has what switches it, as offsets
+ */
+struct hakios_pcie_port {
+	uint32_t parf, phy, dbi, atu;           /* Qualcomm's part of the port, its PHY, its own registers, its address translation */
+	uint32_t config, bar;                   /* where the device's configuration space and its registers are to be seen */
+	uint32_t gdscr, reset, phy_reset;       /* its power domain, and the resets of the port and of its PHY */
+	uint32_t aux_rcg, refgen_rcg;           /* the sources of its auxiliary clock and of its PHY's reference */
+	uint32_t refclk_branch, refgen_branch, tbu_branch[2];   /* the device's reference clock, the PHY's, the SMMU's two for it */
+	uint32_t branch[6];                     /* clocks switched by votes: slave Q2A, slave AXI, master AXI, configuration AHB, auxiliary, PIPE */
+	uint32_t vote_register;
+	uint8_t vote[6];                        /* ... and each one's bit there, in the same order */
+	uint32_t msi_register, msi_spi;         /* what a device writes to to raise an interrupt, and the first of the 32 SPIs it can raise */
 };
 
 struct hakios_board {
@@ -201,24 +219,11 @@ struct hakios_board {
 	struct {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
-		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2];
+		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], modem_stream[2];
 	} smmu;
 
-	/*
-	 * The PCIe port the Wi-Fi radio is behind (soc: pcie { }): the port's blocks, and where the global clock controller
-	 * (clocks { } gcc) has what switches it, as offsets
-	 */
-	struct {
-		uint32_t parf, phy, dbi, atu;   /* Qualcomm's part of the port, its PHY, its own registers, its address translation */
-		uint32_t config, bar;           /* where the device's configuration space and its registers are to be seen */
-		uint32_t gdscr, reset, phy_reset;       /* its power domain, and the resets of the port and of its PHY */
-		uint32_t aux_rcg, refgen_rcg;   /* the sources of its auxiliary clock and of its PHY's reference */
-		uint32_t refclk_branch, refgen_branch, tbu_branch[2];   /* the device's reference clock, the PHY's, the SMMU's two for it */
-		uint32_t branch[6];             /* clocks switched by votes: slave Q2A, slave AXI, master AXI, configuration AHB, auxiliary, PIPE */
-		uint32_t vote_register;
-		uint8_t vote[6];                /* ... and each one's bit there, in the same order */
-		uint32_t msi_register, msi_spi; /* what a device writes to to raise an interrupt, and the first of the 32 SPIs it can raise */
-	} pcie;
+	/* the PCIe port the Wi-Fi radio is behind (soc: pcie { }), and the one an external modem is (soc: pcie-modem { }) */
+	struct hakios_pcie_port pcie, pcie_modem;
 
 	/* the camera subsystem's blocks (soc: camera { }) */
 	struct {
@@ -316,6 +321,20 @@ struct hakios_board {
 		uint8_t function;               /* which of those pins' functions is the engine's */
 		uint16_t stream;                /* the wrapper's stream at the SMMU */
 	} ir;
+
+	/* the external modem (board: modem { }): how it is wired, and where its files are */
+	struct {
+		uint16_t pon;                   /* the power-on block of the modem's own PMIC: SPMI slave << 8 | the high byte of its registers */
+		uint8_t status_out, error_out;  /* the pins that tell the modem that we run, and that we have given up */
+		uint8_t status_in, error_in;    /* ... and the ones it tells us the same on */
+		uint8_t perst, clkreq, wake;    /* the link's: the modem's reset (low: held), the port's clock request, the modem's wake */
+		uint8_t rail_count;             /* the supplies asked for before the link, by RPMh's names, in millivolts */
+		const char *rail[8];
+		uint16_t rail_mv[8];
+		const char *bus;                /* the bus clock manager on the port's way to the memory, by RPMh's name */
+		uint32_t window, window_size;   /* the addresses the modem is shown memory at (it has 32 bits of them) */
+		const char *firmware, *files;   /* the image's directories with its programs (and sahara.txt), and with the files it reads */
+	} modem;
 
 	/*
 	 * The motion sensor (board: imu { }): an ST LSM6DSO or a Bosch BMI160 (the board's feature says which) on two

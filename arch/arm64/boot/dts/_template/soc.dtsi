@@ -79,6 +79,7 @@
 		                                // remoteproc node); for "wifi-qca6390" the device's on the PCIe port, mask 0
 		                                // (its iommu-map: the entry for 0x100, bus 1)
 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+		// modem-stream = <0x1d01 0x0>; // for "modem-sdx55": the modem's on its PCIe port (its iommu-map: the entry for 0x100)
 	};
 
 	// The PCIe port the Wi-Fi radio is behind, for the feature "wifi-qca6390" (board/qca6390_pcie.h): the SM8250's
@@ -102,6 +103,25 @@
 		votes = <5 0 1 2 3 4>;
 		msi = <0x17a10040 768>;         // what a device writes to to raise an interrupt, a register of the GIC's (the reg of the
 		                                // port's msi-parent, qcom,pci-msi), and the first of the 32 SPIs it can raise there
+	};
+
+	// The PCIe port an external modem is behind, for the feature "modem-sdx55" (board/sdx55.c): the same keys as pcie { }, here the
+	// SM8250's third one, pcie@1c10000.
+	pcie-modem {
+		parf = <0x01c10000>;
+		phy = <0x01c16000>;          // two lanes: its register values are the driver's
+		dbi = <0x64000000>;
+		atu = <0x64001000>;
+		config = <0x64100000>;
+		bar = <0x64300000>;
+		gdsc = <0x6004>;             // pcie_2_gdsc
+		resets = <0x6000 0x1f01c>;
+		clock-sources = <0x6038 0x6f014>;
+		clocks = <0x8c00c 0x6f02c 0x9000c 0x8d058>;
+		voted-clocks = <0x6010 0x6014 0x601c 0x6024 0x6028 0x602c>;
+		vote-register = <0x52010>;
+		votes = <10 11 12 13 14 15>;
+		msi = <0x17a10040 832>;
 	};
 
 	// The camera subsystem's blocks, for the feature "camera-sm7325". From the SoC's -camera.dtsi (the

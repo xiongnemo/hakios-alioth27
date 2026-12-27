@@ -24,6 +24,7 @@ void hakios_adreno_stop(void) { gpu_stopped++; }
  * modem stop and PSCI reset -- none of which is under test here) */
 void hakios_cpufreq_hint(void) { }
 void hakios_mpss_stop(void) { }
+void hakios_sdx55_stop(void) { }
 void psci_system_reset(void) { }
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 void hakios_input_init(void);

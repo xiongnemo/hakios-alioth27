@@ -90,7 +90,7 @@ every_feature_said(void)
 	    b->imu.sign[1] == 1 && b->imu.sign[2] == -1, "the motion sensor's board data");
 	hakios_board_init();
 	for (unsigned bit = 0; b != NULL && bit < hakios_feature_count; bit++) {
-		if (b->features & (1u << bit)) {
+		if (b->features & (1ull << bit)) {
 			char name[64];
 
 			/* (as a word of its own: the name, then a space or the line's end) */
@@ -111,7 +111,7 @@ every_feature_said(void)
 static void
 features_cut_short(void)
 {
-	struct hakios_board all = { .features = 0xffffffffu };
+	struct hakios_board all = { .features = ~0ull };
 	char text[64];
 	size_t first = strlen(hakios_feature_names[0]);
 

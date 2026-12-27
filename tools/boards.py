@@ -84,6 +84,11 @@ CAMCC_SOURCES = ('pll0_even_source', 'pll0_odd_source', 'pll2_source')
 CPUFREQ_BLOCKS = ('epss', 'osm')
 CPUFREQ_EXTENT = {'epss': 0x324, 'osm': 0x924}
 
+# a PCIe port with one device on it, as struct hakios_pcie_port has it: the Wi-Fi radio's (pcie), an external modem's (pcie_modem)
+PCIE_PORT = {'parf': (int, True), 'phy': (int, True), 'dbi': (int, True), 'atu': (int, True), 'config': (int, True), 'bar': (int, True),
+             'gdsc': (int, True), 'resets': ([int], True), 'clock_sources': ([int], True), 'clocks': ([int], True),
+             'voted_clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True), 'msi': ([int], True)}
+
 SOC_SCHEMA = {
     '': {'name': (str, True), 'description': (str, True)},
     'platform': {'io_base': (U64, False), 'io_size': (U64, False), 'gic_dist': (U64, True), 'gic_redist': (U64, True),
@@ -104,10 +109,8 @@ SOC_SCHEMA = {
                'tsens': (int, False)},
     'pins': {'tlmm': (int, True), 'tiles': ([int], False), 'tile_of': ([int], False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
-             'camera_stream': ([int], False)},
-    'pcie': {'parf': (int, True), 'phy': (int, True), 'dbi': (int, True), 'atu': (int, True), 'config': (int, True), 'bar': (int, True),
-             'gdsc': (int, True), 'resets': ([int], True), 'clock_sources': ([int], True), 'clocks': ([int], True),
-             'voted_clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True), 'msi': ([int], True)},
+             'camera_stream': ([int], False), 'modem_stream': ([int], False)},
+    'pcie': PCIE_PORT, 'pcie_modem': PCIE_PORT,
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
@@ -147,6 +150,9 @@ BOARD_SCHEMA = {
             'clock_request': (int, True), 'address': (int, True)},
     'ir': {'serial_engine': (int, True), 'wrapper': (int, True), 'vote_register': (int, True), 'clocks': ([int], True),
            'clock_source': (int, True), 'votes': ([int], True), 'pins': ([int], True), 'function': (int, True), 'stream': (int, True)},
+    'modem': {'pon': (int, True), 'status_out': (int, True), 'error_out': (int, True), 'status_in': (int, True), 'error_in': (int, True),
+              'perst': (int, True), 'clkreq': (int, True), 'wake': (int, True), 'rails': ([str], True), 'rails_mv': ([int], True),
+              'bus': (str, True), 'window': ([int], True), 'firmware': (str, True), 'files': (str, True)},
     'imu': {'sda': (int, True), 'scl': (int, True), 'interrupt': (int, True), 'address': (int, True),
             'full_scale': (int, True), 'mount': ([str], True)},
     'touch': {'serial_engine': (int, True), 'clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True),
@@ -222,12 +228,13 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'slpi': ('rpmh', 'ipc', 'smmu'), 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'),
                  'wifi-qca6390': ('pcie', 'clocks', 'rpmh', 'pins', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'modem-sdx55': ('pcie_modem', 'clocks', 'rpmh', 'pins', 'spmi', 'smmu'),
                  'bluetooth-qca6390': ('pins', 'clocks', 'rpmh'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-cs35l41': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'wifi-qca6390': 'wifi_stream',
-             'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm8150l', 'camera-sm7325')    # ... these through the arbiter's channels as well
+             'camera-sm7325': 'camera_stream', 'modem-sdx55': 'modem_stream'}
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'torch-pm8150l', 'camera-sm7325', 'modem-sdx55')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -261,6 +268,7 @@ FEATURE_BOOTARGS = {
     'wifi-qca6390': 'wifi_step=1 looks; wifi_step=2 to 5 goes on by steps, to a scan; wifi=1 is all of it for Darwin',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
+    'modem-sdx55': 'mdm=1 looks; mdm=2 to 6 goes on by steps, to the modem\'s services; mdm=7 is its GNSS receiver for Darwin',
     'bluetooth-qca6390': 'bt_step=1..5 from survey to temporary firmware. '
                          'Experimental H4BC with bt=2 bt_handoff=1 bt_rx_byte=1 touchscreen=0 wifi=0',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
@@ -270,7 +278,7 @@ PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'nfc', 'ir', 'imu', '
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'slpi': 'slpi', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch', 'torch-pm8150l': 'torch',
                           'battery-fg-gen4': 'fuel_gauge',
-                          'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'nfc-sn100': 'nfc', 'ir-geni-spi': 'ir', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'nfc-sn100': 'nfc', 'ir-geni-spi': 'ir', 'modem-sdx55': 'modem', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'bluetooth-qca6390': 'bt_qca6390',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
@@ -702,22 +710,24 @@ def load_soc(path, problems):
                          'both or neither')
     smmu = data.get('smmu')
     if isinstance(smmu, dict):
-        for key in ('audio_stream', 'wifi_stream', 'camera_stream'):
+        for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'modem_stream'):
             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
                              'two numbers of 15 bits')
-    port = data.get('pcie')
-    if isinstance(port, dict) and all(isinstance(port.get(key), kind) for key, kind in
-                                      [(key, list) for key in PCIE_LISTS] + [('bar', int), ('config', int), ('vote_register', int)]):
+    for section in ('pcie', 'pcie_modem'):
+        port = data.get(section)
+        if not isinstance(port, dict) or not all(isinstance(port.get(key), kind) for key, kind in
+                                                 [(key, list) for key in PCIE_LISTS] + [('bar', int), ('config', int), ('vote_register', int)]):
+            continue
         for key, count in PCIE_LISTS.items():
             if len(port[key]) != count:
-                problems.add(f'{shown(path)} [pcie]', f'{key} is {count} numbers (arch/arm64/boot/dts/_template/soc.dtsi says which)')
+                problems.add(f'{shown(path)} [{section}]', f'{key} is {count} numbers (arch/arm64/boot/dts/_template/soc.dtsi says which)')
         offsets = [port['gdsc'], port['vote_register']] + port['resets'] + port['clock_sources'] + port['clocks'] + port['voted_clocks']
         if any(not 0 < v < 0xa0000 or v & 3 for v in offsets) or any(not 0 <= bit <= 31 for bit in port['votes']):
-            problems.add(f'{shown(path)} [pcie]', 'gdsc, resets, clocks and votes are the global clock controller\'s: offsets below 0xa0000, and bits')
+            problems.add(f'{shown(path)} [{section}]', 'gdsc, resets, clocks and votes are the global clock controller\'s: offsets below 0xa0000, and bits')
         if any(port[key] & 0xfff for key in ('parf', 'phy', 'dbi', 'atu', 'config')) or port['bar'] & 0xfffff or \
                 port['msi'][0:1] == [0]:
-            problems.add(f'{shown(path)} [pcie]', 'the port\'s blocks begin on pages, bar (the device\'s registers) on a megabyte, and msi '
+            problems.add(f'{shown(path)} [{section}]', 'the port\'s blocks begin on pages, bar (the device\'s registers) on a megabyte, and msi '
                          'has an address')
     return data
 
@@ -810,6 +820,28 @@ def load(problems=None):
                 problems.add(f'{rel} [ir]', 'serial_engine and wrapper are where their registers are: a page\'s address, not 0')
             if not 0 < led['stream'] <= 0x7fff:
                 problems.add(f'{rel} [ir]', 'stream is the wrapper\'s stream at the SMMU: the first number of its node\'s iommus')
+        modem = data.get('modem')
+        if modem is not None:
+            wires = [modem[key] for key in ('status_out', 'error_out', 'status_in', 'error_in', 'perst', 'clkreq', 'wake')]
+            if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
+                problems.add(f'{rel} [modem]', 'status_out, error_out, status_in, error_in, perst, clkreq and wake are seven different pins of the SoC, 0 to 255')
+            if not 0 < modem['pon'] <= 0xfff or modem['pon'] & 0xff == 0:
+                problems.add(f'{rel} [modem]', f'pon = {modem["pon"]:#x}: SPMI slave << 8 | the high byte of the power-on block\'s registers '
+                                               "(0x808: slave 8, registers 0x800)")
+            rails = modem['rails']
+            if not 1 <= len(rails) <= 8 or len(set(rails)) != len(rails) or len(rails) != len(modem['rails_mv']) or \
+                    any(not re.fullmatch(r'[a-z0-9.]{1,7}', name) for name in rails) or any(not 300 <= mv <= 4000 for mv in modem['rails_mv']):
+                problems.add(f'{rel} [modem]', 'rails are one to eight different names of RPMh\'s regulators ("ldoa9"), rails_mv the '
+                             'millivolts of each, in the same order')
+            if not re.fullmatch(r'[A-Z0-9]{2,8}', modem['bus']):
+                problems.add(f'{rel} [modem]', 'bus is the bus clock manager on the port\'s way to the memory, by RPMh\'s name ("SN12")')
+            window = modem['window']
+            if len(window) != 2 or window[0] & 0x1fffff or window[1] & 0x1fffff or not 0x1000000 <= window[1] <= 0x40000000 or \
+                    window[0] >> 30 != (window[0] + window[1] - 1) >> 30:
+                problems.add(f'{rel} [modem]', 'window is where in its addresses the modem is shown memory, and how much: multiples of 2 MB, '
+                             '16 MB to 1 GB, inside one gigabyte')
+            if any(not re.fullmatch(r'[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)?', modem[key]) for key in ('firmware', 'files')):
+                problems.add(f'{rel} [modem]', 'firmware and files are directories of the image ("fw/sdx55m")')
         imu = data.get('imu')
         if imu is not None:
             wires = [imu[key] for key in ('sda', 'scl', 'interrupt')]
@@ -1302,12 +1334,14 @@ def table_text(socs, boards):
                     '\t\t},']
         if 'smmu' in soc:
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
-                              for key in ('audio_stream', 'wifi_stream', 'camera_stream') if key in soc['smmu'])
+                              for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'modem_stream') if key in soc['smmu'])
             out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams} }},')
-        port = soc.get('pcie')
-        if port:
+        for section in ('pcie', 'pcie_modem'):
+            port = soc.get(section)
+            if not port:
+                continue
             one, two = '{:#x}'.format, lambda values: ', '.join(f'{v:#x}' for v in values)
-            out += ['\t\t.pcie = {',
+            out += [f'\t\t.{section} = {{',
                     '\t\t\t' + ', '.join(f'.{key} = {port[key]:#010x}' for key in ('parf', 'phy', 'dbi', 'atu', 'config', 'bar')) + ',',
                     f'\t\t\t.gdscr = {one(port["gdsc"])}, .reset = {one(port["resets"][0])}, .phy_reset = {one(port["resets"][1])}, '
                     f'.aux_rcg = {one(port["clock_sources"][0])}, .refgen_rcg = {one(port["clock_sources"][1])},',
@@ -1351,6 +1385,14 @@ def table_text(socs, boards):
             several = ', '.join(f'.{key} = {{ {", ".join(f"{n:#x}" if key == "clocks" else str(n) for n in led[key])} }}' for key in ('clocks', 'votes', 'pins'))
             out.append(f'\t\t.ir = {{ .serial_engine = {led["serial_engine"]:#010x}, .wrapper = {led["wrapper"]:#010x}, .vote_register = {led["vote_register"]:#x}, '
                        f'.clock_source = {led["clock_source"]:#x},\n\t\t\t{several}, .function = {led["function"]}, .stream = {led["stream"]:#x} }},')
+        modem = board.get('modem')
+        if modem:
+            out += [f'\t\t.modem = {{ .pon = {modem["pon"]:#05x}, '
+                    + ', '.join(f'.{key} = {modem[key]}' for key in ('status_out', 'error_out', 'status_in', 'error_in', 'perst', 'clkreq', 'wake')) + ',',
+                    f'\t\t\t.rail_count = {len(modem["rails"])}, .rail = {{ {", ".join(c_string(name) for name in modem["rails"])} }}, '
+                    f'.rail_mv = {{ {", ".join(str(mv) for mv in modem["rails_mv"])} }},',
+                    f'\t\t\t.bus = {c_string(modem["bus"])}, .window = {modem["window"][0]:#010x}, .window_size = {modem["window"][1]:#010x}, '
+                    f'.firmware = {c_string(modem["firmware"])}, .files = {c_string(modem["files"])} }},']
         imu = board.get('imu')
         if imu:
             axis, sign = imu_mounting(imu['mount'])

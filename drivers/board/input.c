@@ -128,6 +128,7 @@ exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t 
  */
 extern void psci_system_reset(void);
 extern void hakios_mpss_stop(void);
+extern void hakios_sdx55_stop(void);
 
 static int
 sysctl_restart_phone SYSCTL_HANDLER_ARGS
@@ -141,6 +142,7 @@ sysctl_restart_phone SYSCTL_HANDLER_ARGS
 	}
 	printf("\n--- kern.hakios.restart_phone: the whole phone restarts (PSCI SYSTEM_RESET), into Android ---\n");
 	hakios_mpss_stop();
+	hakios_sdx55_stop();
 	hakios_adreno_stop();
 	psci_system_reset();
 	return EIO;
