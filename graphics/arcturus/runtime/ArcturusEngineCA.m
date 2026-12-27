@@ -2284,6 +2284,7 @@ struct hm_spec_note {
 - (arcturus_engine_queue *)hakiosQueue;
 - (dispatch_queue_t)hakiosCompletionQueue;
 - (BOOL)hakiosReserve:(struct arc_ticket *)ticket required:(BOOL)required;
+- (BOOL)hakiosCanSubmitHere:(struct arc_ticket *)ticket waits:(BOOL)waits;
 - (void)hakiosWithdraw:(struct arc_ticket *)ticket;
 - (void)hakiosReady:(struct arc_ticket *)ticket commit:(dispatch_block_t)commit;
 - (dispatch_queue_t)hakiosScheduleDelivery;
@@ -2295,6 +2296,7 @@ struct hm_spec_note {
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
 	BOOL _committed, _enqueued;
+	unsigned _inlinePending;                 /* sole reservation, published once on submission or early completion */
 	struct arc_ticket _ticket;
 	dispatch_group_t _scheduledGroup;         /* scheduled handlers for a queued submission */
 	BOOL _completedTaken;                    /* (under @synchronized) hakiosCompletedNow has taken _completed: a handler now is run at once */
@@ -2319,6 +2321,8 @@ struct hm_spec_note {
 - (arcturus_engine_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
 - (double)hakiosCommittedAt;
+- (void)hakiosPublishInline;
+- (void)hakiosDeliverScheduled;
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and
@@ -3817,6 +3821,17 @@ hm_fp32_pair(id device, SEL query)
 
 static bool hm_fp32_probe;
 
+static bool hm_inline, hm_queue_qos;
+
+static bool
+hm_queue_option(const char *args, const char *key, const char *name)
+{
+	const char *v;
+	size_t len;
+	return hm_device_process(name) && hm_device_option(args, key, &v, &len) &&
+	    v && len == strlen(name) && !memcmp(v, name, len);
+}
+
 static void
 hm_device_policy(uint32_t chip)
 {
@@ -3829,6 +3844,11 @@ hm_device_policy(uint32_t chip)
 		size_t size = sizeof(args);
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
+		if (chip == 0x06050002u) {
+			hm_inline = hm_queue_option(args, "metal_inline", name);
+			hm_queue_qos = hm_queue_option(args, "metal_queue_qos", name);
+			if (hm_inline || hm_queue_qos) hm_print("queue: caller=%d qos=%d\n", hm_inline, hm_queue_qos);
+		}
 		/* The compiler generation depends on the array lowering mode.
 		 * Set it once using the kernel's chip ID, before pruning or warming. */
 		if (hm_split_locals_requested(chip, name, args) && !getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") &&
@@ -7470,6 +7490,20 @@ HM_REFUSES_OUT_LOUD
 	return YES;
 }
 
+- (BOOL)hakiosCanSubmitHere:(struct arc_ticket *)ticket waits:(BOOL)waits
+{
+	@synchronized (self) {
+		return arc_can_submit_here(&_order, ticket, __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE), waits);
+	}
+}
+
+static dispatch_queue_attr_t
+hm_submission_attr(void)
+{
+	return hm_queue_qos ? dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)
+	    : DISPATCH_QUEUE_SERIAL;
+}
+
 /* Caller holds the queue lock. The copied block keeps the committed buffer and its ticket alive. */
 - (void)hakiosDrain
 {
@@ -7477,7 +7511,7 @@ HM_REFUSES_OUT_LOUD
 
 	while ((commit = (dispatch_block_t)arc_next_ready(&_order)) != NULL) {
 		if (_deferred == NULL) {
-			_deferred = dispatch_queue_create("org.arcturus.engine.deferred-commits", DISPATCH_QUEUE_SERIAL);
+			_deferred = dispatch_queue_create("org.arcturus.engine.deferred-commits", hm_submission_attr());
 		}
 		dispatch_async(_deferred, ^{
 			commit();
@@ -7509,7 +7543,7 @@ static char hm_delivery_key;
 {
 	@synchronized (self) {
 		if (_scheduleDelivery == NULL) {
-			_scheduleDelivery = dispatch_queue_create("org.arcturus.engine.scheduled", DISPATCH_QUEUE_SERIAL);
+			_scheduleDelivery = dispatch_queue_create("org.arcturus.engine.scheduled", hm_submission_attr());
 			dispatch_queue_set_specific(_scheduleDelivery, &hm_delivery_key, self, NULL);
 		}
 		return _scheduleDelivery;
@@ -8499,6 +8533,8 @@ static struct {
 	double since;
 	unsigned presents, buffers;
 	double gpu, commit, latency, latencyMax;
+	unsigned directCount, inlineCount, queuedCount, eventCount;
+	double queuedTime, queuedMax;
 	unsigned passes, draws, dispatches, copies, gmemPasses, tiles;
 	double shadowIn, shadowOut;   /* seconds in surface copies: taken from the surface, written back into it */
 	unsigned shadowIns, shadowOuts;
@@ -8524,7 +8560,7 @@ static struct {
 	double sampledBytes[6];   /* metal_fps=timeline: the bound fragment textures' sizes, by hakiosStorageKind */
 	struct { unsigned w, h, origin; double bytes; } bySize[16];
 	unsigned binnedPasses;   /* of the GMEM passes, those binned (arcturus_engine_cb_binned_passes) */
-} hm_fps = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {{0, 0, 0, 0, 0, 0}}, 0, "", {{"", 0, 0}}, NO, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0, {0}, {{0, 0, 0, 0}} };
+} hm_fps = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 /* Hybrid rendering is on by default. metal_gmem=0 forces sysmem even with a nonzero draw threshold. */
 static BOOL
@@ -8993,6 +9029,13 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 			 hm_fps.commit * 1e3, hm_fps.buffers ? hm_fps.latency * 1e3 / hm_fps.buffers : 0.0, hm_fps.latencyMax * 1e3,
 			 hm_fps.passes / per, hm_fps.draws / per, hm_fps.dispatches / per, hm_fps.copies / per, hm_fps.gmemPasses / per,
 			 hm_fps.tiles / per, hm_fps.binnedPasses / per);
+		if (hm_fps.directCount || hm_fps.inlineCount || hm_fps.queuedCount) {
+			hm_print("queue: direct=%u caller=%u worker=%u waits=%u to-worker-ms=%.2f max=%.2f\n",
+			    hm_fps.directCount, hm_fps.inlineCount, hm_fps.queuedCount, hm_fps.eventCount,
+			    hm_fps.queuedTime * 1000.0, hm_fps.queuedMax * 1000.0);
+			hm_fps.directCount = hm_fps.inlineCount = hm_fps.queuedCount = hm_fps.eventCount = 0;
+			hm_fps.queuedTime = hm_fps.queuedMax = 0;
+		}
 		if (hm_fps.gapsOnTime + hm_fps.gapsLate + hm_fps.gapsStall != 0) {
 			hm_print("fps: ... gaps between commits while something moves: %u on time (20 ms at most), %u a frame late (to 50 ms), "
 				 "%u stalls (past 50); a buffer made to committed %.1f ms on average, %.1f at most; %u held for an event; "
@@ -9387,14 +9430,29 @@ hm_fps_encoded(double seconds, BOOL held)
 	pthread_mutex_unlock(&hm_fps.lock);
 }
 
+/* Arrival at the serial worker, before waiting for this buffer's own events.
+ * Includes time blocked behind earlier reservations and their waits. */
 static void
-hm_fps_commit(double seconds)
+hm_fps_worker(double seconds, BOOL waits)
+{
+	pthread_mutex_lock(&hm_fps.lock);
+	hm_fps.queuedCount++;
+	if (waits) hm_fps.eventCount++;
+	hm_fps.queuedTime += seconds;
+	if (seconds > hm_fps.queuedMax) hm_fps.queuedMax = seconds;
+	pthread_mutex_unlock(&hm_fps.lock);
+}
+
+static void
+hm_fps_commit(double seconds, BOOL inlineTicket)
 {
 	if (!hm_fps_on()) {
 		return;
 	}
 	pthread_mutex_lock(&hm_fps.lock);
 	hm_fps.commit += seconds;
+	if (inlineTicket) hm_fps.inlineCount++;
+	else hm_fps.directCount++;
 	{
 		const double now = hm_now(), gap = now - hm_fps.lastCommit;
 
@@ -9434,6 +9492,17 @@ hm_timeline(double created, double committed, double completed, double gpu)
 	hm_print("timeline: made %.1f committed %.1f done %.1f gpu %.2f\n", created * 1e3, committed * 1e3, completed * 1e3, gpu * 1e3);
 }
 
+/* A failed commit can deliver completion on the submitting thread. Release
+ * the head before running application handlers, which may reenter this queue.
+ * No queue or buffer lock is held across the call into the engine. */
+- (void)hakiosPublishInline
+{
+	if (!arc_claim_submission(&_inlinePending)) return;
+	dispatch_semaphore_signal(_sent);
+	[self hakiosDeliverScheduled];
+	[_queue hakiosWithdraw:&_ticket];
+}
+
 static void
 hm_completed(arcturus_engine_cb *cb, void *context)
 {
@@ -9457,6 +9526,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	/* arcturus-engine's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
 	@autoreleasepool {
+		if (hm_inline) [self hakiosPublishInline];
 		[self hakiosCompletedNow];
 	}
 	[self release];
@@ -9520,8 +9590,25 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		[t hakiosTurnInto:_cb];
 	}
 	[self retain];
+	const BOOL here = hm_inline && _enqueued && _sent != NULL &&
+	    [_queue hakiosCanSubmitHere:&_ticket waits:[_waits count] != 0];
 	if (hm_fps_on()) {
-		hm_fps_encoded(_committedAt - _createdAt, _sent != NULL);
+		hm_fps_encoded(_committedAt - _createdAt, _sent != NULL && !here);
+	}
+	if (here) {
+		static unsigned logged;
+		if (__atomic_load_n(&logged, __ATOMIC_RELAXED) < 4) {
+			const unsigned n = __atomic_add_fetch(&logged, 1u, __ATOMIC_RELAXED);
+			if (n <= 4) hm_print("queue: caller submit %u\n", n);
+		}
+		[self retain];
+		__atomic_store_n(&_inlinePending, 1u, __ATOMIC_RELEASE);
+		const double began = hm_fps_on() ? hm_now() : 0.0;
+		arcturus_engine_cb_commit(_cb, hm_completed, self);
+		if (began != 0.0) hm_fps_commit(hm_now() - began, YES);
+		[self hakiosPublishInline];
+		[self release];
+		return;
 	}
 	if (_sent != NULL) {
 		/* Submit in reservation order once every event this buffer waits for has arrived. */
@@ -9532,6 +9619,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		const double heldAt = hm_now();
 		const BOOL ownWait = !met;
 		[_queue hakiosReady:&_ticket commit:^{
+			if (hm_fps_on()) hm_fps_worker(hm_now() - heldAt, [waits count] != 0);
 			for (NSArray *w in waits) {
 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 			}
@@ -9560,7 +9648,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		const double began = hm_fps_on() ? hm_now() : 0.0;
 
 		arcturus_engine_cb_commit(_cb, hm_completed, self);
-		if (began != 0.0) hm_fps_commit(hm_now() - began);
+		if (began != 0.0) hm_fps_commit(hm_now() - began, NO);
 	}
 	if (_canaryCount != 0) {
 		const uint32_t fence = arcturus_engine_cb_fence(_cb);

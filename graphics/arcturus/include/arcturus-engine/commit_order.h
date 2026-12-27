@@ -36,3 +36,16 @@ static inline void *arc_next_ready(struct arc_order *q) {
     arc_withdraw(q, t);
     return job;
 }
+
+/* Under the order lock, pending includes work removed from the list and
+ * still running on the worker. Keep the unready head on the list until
+ * submission so a later reservation cannot pass it. */
+static inline int arc_can_submit_here(const struct arc_order *q, const struct arc_ticket *t, long pending, int waits) {
+    return !waits && pending == 1 && t && q->head == t && q->tail == t && !t->job;
+}
+
+/* A rejected submission can call back inside commit. Only one of the
+ * completion and caller paths may publish and withdraw its reservation. */
+static inline int arc_claim_submission(unsigned *pending) {
+    return __atomic_exchange_n(pending, 0u, __ATOMIC_ACQ_REL) != 0;
+}

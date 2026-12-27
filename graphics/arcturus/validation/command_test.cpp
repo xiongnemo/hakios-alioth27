@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <random>
+#include <thread>
 
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/commit_order.h"
@@ -233,6 +234,56 @@ TEST(enqueued_commands_hold_later_commits_and_withdraw_abandoned_reservations) {
     CHECK(arc_next_ready(&order) == nullptr);
     arc_withdraw(&order, &abandoned);
     CHECK(!order.head && !order.tail);
+}
+
+TEST(sole_ticket_blocks_a_later_commit_until_the_caller_submits) {
+    arc_order q{};
+    arc_ticket a{}, b{}, c{};
+    int job = 1;
+    CHECK(!arc_can_submit_here(&q, &a, 0, 0));
+    arc_reserve(&q, &a);
+    CHECK(arc_can_submit_here(&q, &a, 1, 0));
+    CHECK(!arc_can_submit_here(&q, &a, 1, 1));
+    CHECK(!arc_can_submit_here(&q, &b, 1, 0));
+
+    // While the caller is submitting A, B is reserved and committed. Neither
+    // its readiness nor destruction of another ticket can let it pass A.
+    arc_reserve(&q, &b);
+    arc_reserve(&q, &c);
+    CHECK(!arc_can_submit_here(&q, &b, 3, 0));
+    CHECK(!arc_can_submit_here(&q, &a, 3, 0));
+    b.job = &job;
+    CHECK(arc_next_ready(&q) == nullptr);
+    arc_withdraw(&q, &c);
+    CHECK(arc_next_ready(&q) == nullptr);
+    arc_withdraw(&q, &a);
+    CHECK(!arc_can_submit_here(&q, &b, 1, 0));
+    CHECK(arc_next_ready(&q) == &job);
+
+    // B has left the list but is still waiting on the serial worker.
+    arc_reserve(&q, &c);
+    CHECK(!arc_can_submit_here(&q, &c, 2, 0));
+    CHECK(arc_can_submit_here(&q, &c, 1, 0));
+    arc_withdraw(&q, &c);
+    CHECK(!q.head && !q.tail);
+}
+
+TEST(only_one_path_publishes_a_caller_submission) {
+    unsigned pending = 0;
+    CHECK(!arc_claim_submission(&pending));
+    // In particular an immediate failure can finish inside commit().
+    pending = 1;
+    CHECK(arc_claim_submission(&pending));
+    CHECK(!arc_claim_submission(&pending));
+    for (unsigned i = 0; i < 16; ++i) {
+        pending = 1;
+        int completion = 0;
+        std::thread waiter([&] { completion = arc_claim_submission(&pending); });
+        const int caller = arc_claim_submission(&pending);
+        waiter.join();
+        CHECK_EQ(caller + completion, 1);
+        CHECK(!arc_claim_submission(&pending));
+    }
 }
 
 TEST(device_times_use_counter_deltas_even_if_host_fences_arrive_together) {
