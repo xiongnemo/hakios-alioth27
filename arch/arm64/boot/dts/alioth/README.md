@@ -4,7 +4,7 @@
 | --- | --- |
 | Device | Redmi K40 / POCO F3 |
 | SoC | Snapdragon 870 (sm8250, SM8250-AC); `soc.dtsi` |
-| State | **Not booted.** A skeleton: nothing in this package has been seen to work with this kernel. |
+| State | **Boots from RAM to the home screen** (iOS 27.2, 2026-12-26), its apps drawn by the GPU. In progress: see the table. |
 
 The same phone runs iOS 16.5 on the earlier HakiOS kernel (xnu-8796) in
 [hakios-alioth](https://github.com/xiongnemo/hakios-alioth), with its own drivers for this phone. This package is the
@@ -15,10 +15,11 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 
 | What | Feature / boot argument | State |
 | --- | --- | --- |
-| Loader recognises the phone | `loader { }` | Not tried with this loader |
-| Boot to the home screen | `phone_first` | Not tried |
+| Loader recognises the phone | `loader { }` | Works |
+| Boot to the home screen | | Works, from RAM; nothing is kept over a reboot |
 | Buttons | `buttons-pmic` / `buttons=1` | Listed (written 2026-12-26), not yet run on the phone; the same PMIC peripherals as the POCO F4 |
 | Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Listed (written 2026-12-26), not yet run on the phone. `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes; `touch { coordinates }` are the panel's pixels |
+| CPU speeds, heat | `cpufreq-epss`, `thermal { }` / `cpufreq=`, `thermal=` | Listed (written 2026-12-27), not yet run on the phone: `soc.dtsi` said the OSM's layout before, whose registers are not where this chip has them. `cpufreq=0` only reads |
 | Brightness | `backlight { }` / `backlight=` | Not tried |
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Listed (written 2026-12-26), not yet run on the phone. `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |

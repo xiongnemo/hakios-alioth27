@@ -17,7 +17,9 @@
 	// gpu-a660 selects the driver shared with the Adreno 650 below. The latter has run
 	// on alioth with gpu=1 and its firmware in the small image's fw/.
 	// fb_alioth_flip defaults off. The generic clock-enabling path stays disabled on this board.
-	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan";
+	// cpufreq-epss: the loader's firmware leaves the big cores at the bottom row of their table (16.5's log of this
+	// phone); cpufreq=1 asks for more, thermal=2 holds it back when hot.
+	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -84,6 +86,12 @@
 		name = "the PM8150's RTC";
 	};
 
+	// The tables, from 16.5's log of this phone: the A55s to 1804 MHz, the three A77s to 2419, the prime one to 3187
+	// (the hardware gives it 2841). Held back when hot, no group goes under these.
+	thermal {
+		floor-mhz = <1000 1100 1100>;
+	};
+
 	// The UEFI's framebuffer: 1080 x 2400 at 0x9c000000 (ABL's display reservation), as the 16.5 port's loader
 	// recognises this phone. munch's package has the same address: the loader tells boards apart by it alone, so a
 	// build never has both packages. The banner's line names the three models this phone is sold as, and the port.
@@ -129,7 +137,6 @@
 	// Left out on purpose, for now:
 	//   storage { }  this phone has no darwin partition: its system image is an Android DSU image (the loader's
 	//                partition "dsu", the kernel's /dev/ufs_dsu)
-	//   thermal { }: after the first boot
 
 	// what this phone's own bootloader answers to `fastboot getvar product` (read 2026-12-12 in ABL): ./bench
 	// starts nothing on a phone that answers another name. The block takes all three keys (tools/boards.py check):
