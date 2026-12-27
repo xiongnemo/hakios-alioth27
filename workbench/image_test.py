@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.pop('HAKIOS_DEVICES', None)  # (the phones of the machine it runs on are not the test's)
@@ -89,6 +90,49 @@ class Sandbox(unittest.TestCase):
         (self.dir / 'uefi').mkdir(exist_ok=True)
         for name, data in (('SILICIUM_UEFI.fd', UEFI_IMAGE), ('BootShim.bin', SHIM), ('device-tree.dtb', DTB)):
             (self.dir / 'uefi' / name).write_bytes(data)
+
+
+class DarwinMetal(unittest.TestCase):
+    def test_pruned_image_keeps_the_runtime_libraries_only_with_metal(self):
+        spec = importlib.util.spec_from_file_location('mkimage26', ROOT / 'darwin/tools/mkimage26.py')
+        mk = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mk)
+        core = 'System/Library/Frameworks/CoreImage.framework/'
+        needed = {core + name + '.metallib' for name in ('ci_stdlib', 'ci_filters', 'ci_raw',
+                                                         'ci_stdlib_stitchable', 'ci_filters_stitchable', 'ci_raw_stitchable')}
+        frameworks = 'System/Library/Frameworks/'
+        mps = frameworks + 'MetalPerformanceShaders.framework/Frameworks/'
+        needed.update(mps + name + '.framework/default.metallib' for name in (
+            'MPSCore', 'MPSImage', 'MPSFunctions', 'MPSMatrix'))
+        needed.update(frameworks + name + '.framework/default.metallib' for name in ('SpriteKit', 'SceneKit'))
+        needed.update('System/Library/PrivateFrameworks/' + name for name in (
+            'RenderBox.framework/default.metallib', 'RenderBox.framework/archive.metallib',
+            'SiriUICore.framework/archive.metallib',
+            'NanoUniverse.framework/default.metallib',
+            'NanoUniverse.framework/NUNICalliopeShadersCompanion.metallib',
+            'ClockKitUI.framework/default.metallib',
+            'IconRendering.framework/default.metallib', 'IconRendering.framework/binary.metallib',
+            'DesignLibrary.framework/default.metallib', 'CoreMaterial3D.framework/default.metallib',
+            'VectorKit.framework/default.metallib', 'VFX.framework/default.metallib'))
+        # any other framework's library up to METALLIB_SMALL as well; a bigger one, and machine learning's, not
+        small = {'System/Library/PrivateFrameworks/PhotosUICore.framework/default.metallib',
+                 'System/Library/PrivateFrameworks/VectorKit.framework/metal_libraries/AlloyCommonLibrary.metallib'}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            mk.I = directory
+            mk.ROOT = directory + '/rootfs'
+            mk.METAL = False  # the full --metal image would keep all these files
+            omitted = {core + 'other.metallib', mps + 'MPSNeuralNetwork.framework/default.metallib',
+                       frameworks + 'SceneKit.framework/another.metallib'}
+            for relative in needed | omitted | small:
+                file = Path(mk.ROOT) / relative
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b'MTLB' + (b'' if relative in small else bytes(mk.METALLIB_SMALL)))
+            self.assertEqual(mk.selection(False), [])
+            os.environ['METAL'] = '0'
+            self.assertEqual(mk.selection(False), [])
+            os.environ['METAL'] = '1'
+            self.assertEqual({rel for rel, _ in mk.selection(False) if not mk.pruned(rel)}, needed | small)
+            self.assertEqual(mk.selection(True), [])
 
 
 class Payload(unittest.TestCase):

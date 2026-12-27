@@ -86,8 +86,14 @@ public:
     void enqueue();
     void commit();
     void waitUntilCompleted();
-    // how long the GPU had it: from commit to the fence, in nanoseconds (Metal's GPUStartTime..GPUEndTime, roughly)
-    int64_t gpuNanoseconds() const { return completedAt_ - committedAt_; }
+    // Existing profiler interval from command preparation to the host fence wait returning.
+    int64_t gpuNanoseconds() const { return status() == kCompleted ? completedAt_ - committedAt_ : 0; }
+    // Absolute host uptime observations for Metal. Publish all three together via finish's atomic status,
+    // so polling before completion cannot observe unfinished measurements or race the waiter.
+    struct HostTimes { uint64_t submit, accepted, fence; };
+    struct DeviceTimes { uint64_t start, end; bool sampled; };
+    DeviceTimes deviceTimes() const { return status() == kCompleted ? deviceTimes_ : DeviceTimes{}; }
+    HostTimes hostTimes() const { return status() == kCompleted ? hostTimes_ : HostTimes{}; }
 
     // --- the blit encoder's work, recorded into this command buffer ---
     bool copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length);
@@ -100,6 +106,9 @@ public:
     // the same with textures and samplers (compute.hpp: Bindings); the textures' memory is used and kept as buffers are
     bool dispatch(const Kernel& kernel, const uint32_t groups[3], const uint32_t* local, const Bindings& bindings,
                   const uint32_t* immediates = nullptr, const compute::Options& options = compute::Options{});
+    // Metal dispatchThreads. The kernel must have been compiled with splitGrid so that every
+    // physical launch observes global positions and counts for the original grid.
+    bool dispatchThreads(const Kernel& kernel, const uint32_t threads[3], const uint32_t nominal[3], const Bindings& bindings);
     // the group counts three 32-bit words in ARGS at OFFSET (a multiple of 4), read when the GPU runs it
     bool dispatchIndirect(const Kernel& kernel, const Buffer& args, uint64_t offset, const uint32_t* local, const Bindings& bindings,
                           const uint32_t* immediates = nullptr, const compute::Options& options = compute::Options{});
@@ -115,11 +124,14 @@ public:
     // of DST's level DL by the 2D engine, a pass of its own (render::encodeBlit says what it takes)
     bool blit(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
               const render::Options& options = render::Options{});
+    // A buffer holds only one D32S8 plane, in caller-strided rows. A short or unaligned pitch may require staging.
+    bool copyPlane(const Texture& texture, render::BlitRect region, const std::shared_ptr<Buffer>& rows,
+                   uint64_t offset, uint64_t stride, render::BlitPlane plane, bool upload);
     // the compressed textures among B's sampled ones made current (Texture::staging); a draw and a dispatch do it first
     bool freshen(const Bindings& b, const render::Options& options = {});
 private:
     bool blitInto(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
-                  const render::Options& options);
+                  const render::Options& options, render::BlitPlane plane = render::BlitPlane::kAll);
 public:
     // -generateMipmapsForTexture:: every level past 0 made from the one above it, halved with linear filtering, in order
     bool generateMipmaps(const Texture& texture, const render::Options& options = render::Options{});
@@ -173,7 +185,7 @@ public:
     enum PassKind : uint32_t { kPassDraw = 0, kPassCopy = 1, kPassClear = 2, kPassDispatch = 3 };
     struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
     static constexpr uint32_t kMaxProfiled = 64;
-    void setProfile(bool on) { profile_ = on; }
+    void setProfile(bool on);
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which
     // draws of a heavy frame are heavy is read off these (metal_fps=draws).
@@ -181,6 +193,10 @@ public:
     struct DrawTime { std::string name; double us; uint32_t pass = 0, area[4] = {}; int32_t slot = -1; };
     static constexpr uint32_t kMaxProfiledDraws = 512;
     void setProfileDraws(bool on) { profileDraws_ = on; }
+    // The pass log lists programs without adding per-draw idle waits.
+    // Start before recording, read after successful completion.
+    void enablePassLog(uint32_t width, uint32_t height);
+    void logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const char*, void*), void* context) const;
     std::vector<DrawTime> drawTimes() const;
     // render::Options::gmem for this buffer's draws besides each draw's own (both must allow it): the C API's switch
     void setGmem(bool on) { gmem_ = on; }
@@ -251,6 +267,16 @@ public:
     }
     // render::Options::gmemBinning for this buffer's draws besides each draw's own (either asks for it)
     void setGmemBinning(bool on) { gmemBinning_ = on; }
+    // A wait for idle before each draw whose programs are not the ones the draw before it in the pass had, and before a
+    // pass's first draw (render.cpp: draw). hakios 16.5's Mesa does the same on the A650 (fd6-syncprog.patch, boot-arg
+    // metal_fd_sync_prog), where two draws of different programs in flight hung the GPU. On by default for the A650
+    // alone (kSyncProgDefault); the plug-in's boot-arg metal_sync_prog= (arcturus_sync_prog=) sets it either way
+#if !defined(ARCTURUS_ENGINE_CHIP) || ARCTURUS_ENGINE_CHIP == 650
+    static constexpr bool kSyncProgDefault = true;
+#else
+    static constexpr bool kSyncProgDefault = false;
+#endif
+    void setSyncProg(bool on) { syncProg_ = on; }
     // every fragment texture the null texture (1x1, always in the texture cache): wrong pictures, but a draw's time then
     // says what its shader costs without its texture reads -- a measurement switch, as setGmemOff is a bisect's
     void setNullFsTextures(bool on) { nullFsTextures_ = on; }
@@ -273,7 +299,17 @@ private:
     bool skipRefused_ = false;
     Counts counts_;
     bool profile_ = false;
+    bool counterPair_ = false;   // two additional slots bracket the entire stream, including unprofiled work
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
+    struct PassDraw {
+        uint32_t pass, index, fsWords, vertices, width, height;
+        uint64_t selection;
+        char name[49];
+    };
+    bool passLog_ = false, passLogOverflow_ = false;
+    uint32_t logWidth_ = 0, logHeight_ = 0;
+    std::vector<PassDraw> logDraws_;
+    void recordPassDraw(const Program&, const RenderPass&, const Draw&);
     bool profileDraws_ = false;
     std::vector<DrawTime> drawsProfiled_;
     uint32_t timedDraws_ = 0;   // (drawsProfiled_ with stamps: the next one's slot)
@@ -285,6 +321,7 @@ private:
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
     bool gmemBinning_ = false;
+    bool syncProg_ = kSyncProgDefault;   // (setSyncProg)
     bool nullFsTextures_ = false;
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
     std::string gmemWhy_;
@@ -461,6 +498,7 @@ private:
         bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (render.cpp)
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         bool wroteSsbo = false;     // a shader wrote via UCHE/stib (needs CACHE_FLUSH_TS on close even before commit)
+        uint64_t lastVsProgram = 0, lastFsProgram = 0;   // the last draw's programs, by address (setSyncProg)
     };
     void closePass(bool flushCache = false);
     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
@@ -553,6 +591,17 @@ private:
     uint64_t faultsAtCommit_ = 0;                       // the GPU's reset count then: one more by completion = given up, not run
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
+    HostTimes hostTimes_{};
+    DeviceTimes deviceTimes_{};
+};
+
+// Pair the 19.2 MHz counter with uptime observations on one queue's serial waiter.
+// Independent queues can execute concurrently. Never use one queue to order another.
+class QueueClock {
+public:
+    CommandBuffer::DeviceTimes observe(CommandBuffer::HostTimes host, uint64_t start, uint64_t end);
+private:
+    uint64_t tick_ = 0, uptime_ = 0, previous_ = 0;
 };
 
 class CommandQueue : public std::enable_shared_from_this<CommandQueue> {
@@ -563,6 +612,12 @@ public:
     ~CommandQueue();
 
     std::shared_ptr<CommandBuffer> commandBuffer();
+    // CommandBuffer::setGmem for every command buffer made from now on (on by default, as each buffer's own is): the
+    // probe's --no-gmem, so that a session on a new chip draws in sysmem alone until it asks for tiles
+    void setGmemDefault(bool on) { gmemDefault_.store(on, std::memory_order_relaxed); }
+    // CommandBuffer::setSyncProg for every command buffer made from now on (CommandBuffer::kSyncProgDefault until it is
+    // set): the probe's --sync-prog=0 and =1, the same session with the waits and without
+    void setSyncProgDefault(bool on) { syncProgDefault_.store(on, std::memory_order_relaxed); }
     // the number of command buffers held in quarantine: ones whose wait timed out with the GPU neither finishing nor
     // reset, their memory never reused (for tests and diagnostics)
     size_t quarantinedCount();
@@ -659,6 +714,8 @@ private:
     std::unordered_multimap<const uint32_t*, Resident> resident_;   // (under lock_) programBuffer's
     uint64_t residentBytes_ = 0;
     std::atomic<bool> vscOverflowed_{false};
+    std::atomic<bool> gmemDefault_{true};   // (setGmemDefault)
+    std::atomic<bool> syncProgDefault_{CommandBuffer::kSyncProgDefault};   // (setSyncProgDefault)
     std::vector<std::shared_ptr<Buffer>> private_[2];   // (under lock_) privateMemory's, by layout, the last the current one
     uint32_t privatePerFiber_[2] = {0, 0};
     uint32_t id_;
@@ -674,6 +731,7 @@ private:
     std::unordered_map<uint64_t, Touched> touched_;
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;
+    QueueClock clock_;   // used by waiter() only
     // (under lock_) command buffers whose wait timed out with the GPU neither finishing nor reset: it may still be
     // reading their memory, so they are held here for the queue's life -- never freed, never returned to a pool
     std::vector<std::shared_ptr<CommandBuffer>> quarantined_;

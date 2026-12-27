@@ -28,10 +28,11 @@ namespace arcturus::engine::render {
 namespace {
 
 // gl_varying_slot numbers the Stage tables use (Mesa src/compiler/shader_enums.h:320, 359): POS is 0 and the generic
-// varyings start at 32, VARn = 32 + n; the slots between are GL's fixed-function ones, which the front end never emits
+// varyings start at 32, VARn = 32 + n. Point size and the two clip distance slots also have fixed locations.
 constexpr uint8_t kVaryingSlotPos = 0;
 constexpr uint8_t kVaryingSlotVar0 = 32;
 constexpr uint8_t kVaryingSlotPsiz = 12;   // gl_varying_slot's VARYING_SLOT_PSIZ: a VS's [[point_size]]
+constexpr uint8_t kVaryingSlotClip0 = 17;  // VARYING_SLOT_CLIP_DIST0, followed by VARYING_SLOT_CLIP_DIST1
 constexpr uint8_t kVaryingSlotPntc = 25;   // [[point_coord]] (compiler.cpp lowers it to this input), filled by the VPC
 // the VPC's locations: VPC_VAR_DISABLE's 4 x 32 bits (Linkage::varmask) and VPC_VARYING_INTERP_MODE's / PS_REPL_MODE's 8 x
 // 16 (Linkage::interpMode, psReplMode) -- what the stride, the position and the point size must fit in too
@@ -109,6 +110,9 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
             return refuse(why, "the fragment stage reads varying slot " + std::to_string(in.slot) + " (" + slotName(in.slot) + ") at location " +
                                    std::to_string(in.inloc) + ", past the VPC's " + std::to_string(kMaxLocations));
         }
+        if (in.slot == kVaryingSlotClip0 || in.slot == kVaryingSlotClip0 + 1) {
+            return refuse(why, "a fragment input reading the vertex clip distances is not served");
+        }
         if (in.slot == kVaryingSlotPntc) {
             // no VS register: the VPC writes S and T for a point sprite, and the z and w a vec4 read would see as 0 and
             // 1, at the input's packed components (tu6_vpc_varying_mode). Metal's point_coord has its origin at the
@@ -168,7 +172,6 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
     if (!linkAdd(l, kVaryingSlotPos, vs.positionRegid, 0xf, uint8_t(l.maxLoc))) {
         return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and has no room left for the position");
     }
-    for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
     // --- the point size after it, one component, when the VS writes one (tu6_emit_vpc, tu_pipeline.cc:944-947): what a
     // point is rasterized at; a line or a triangle ignores it
     if (vs.pointSizeRegid != a6xx::kRegidNone) {
@@ -176,8 +179,23 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
         if (!linkAdd(l, kVaryingSlotPsiz, uint8_t(vs.pointSizeRegid), 0x1, uint8_t(l.maxLoc))) {
             return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and has no room left for the point size");
         }
-        for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
     }
+    // Metal returns up to eight scalar distances. Turnip packs each group after position and point size
+    // when the fragment shader does not read it (tu_pipeline.cc:949-962). Only the FS's varyings go into varmask.
+    for (unsigned group = 0; group < 2; ++group) {
+        const uint8_t mask = (vs.clipMask >> (4 * group)) & 0xf;
+        if (!mask) continue;
+        const uint8_t slot = kVaryingSlotClip0 + group;
+        const int k = findOutput(vs, slot);
+        if (k < 0 || vs.outputs[k].half || vs.outputs[k].regid + lastBit(mask) > a6xx::kRegidNone)
+            return refuse(why, "the vertex clip mask has no matching full-precision output");
+        if (l.maxLoc + lastBit(mask) > kMaxLocations)
+            return refuse(why, "the VPC has no room left for the clip distances");
+        l.clipLoc[group] = l.maxLoc;
+        if (!linkAdd(l, slot, vs.outputs[k].regid, mask, uint8_t(l.maxLoc)))
+            return refuse(why, "the link has no room left for the clip distances");
+    }
+    for (uint32_t i = 0; i < 4; ++i) l.varmask[i] = varyingsOnly[i];
     // --- the colour outputs: 0xf per target written (SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS, tu_shader.cc:1877-1891)
     for (uint32_t i = 0; i < fs.numColorOutputs && i < kMaxColorOutputs; i++) {
         if (fs.colorRegid[i] != a6xx::kRegidNone) l.mrtComponents |= 0xfu << (i * 4);

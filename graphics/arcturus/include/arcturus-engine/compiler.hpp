@@ -80,6 +80,7 @@ struct CompiledKernel {
     uint32_t threadgroupBytes = 0;   // static threadgroup memory the kernel declares
     // a [[threadgroup(0)]] argument the encoder sizes: it starts threadgroupArgBase bytes in, past the static arrays
     bool hasThreadgroupArg = false;
+    bool matrix32 = false;   // a matrix kernel maps each 32 lanes of the wave to one logical group
     uint32_t threadgroupArgBase = 0;
     // [[threadgroup(n)]] for n below numThreadgroupArgs, end to end from threadgroupArgBase in index order, each
     // 16-aligned; the second and later read their bases from constant buffer threadgroupBasesUbo - 1 (0: none), which
@@ -94,6 +95,7 @@ struct CompiledKernel {
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into
 struct CompiledStage {
     Stage stage{};
+    uint32_t floatVertexAttributes = 0;        // AIR float or half inputs, by [[attribute(n)]]; absent from ir3's input table
     std::vector<uint32_t> words;
     std::vector<uint32_t> immediates;
     std::vector<Resource> resources;
@@ -114,6 +116,8 @@ struct CompiledProgram {
 
 // whether a compiler is in this build
 bool hasCompiler();
+// Set once at device creation, before the first compilation or cache lookup.
+bool compilerProbe(unsigned mask, unsigned* ir3Flags);
 
 // A function constant's value as the pipeline supplies it (MTLFunctionConstantValues): INDEX is the module's
 // [[function_constant(n)]], BITS the value as the bits of its type -- a bool 0 or 1, an integer or a float its own bits
@@ -166,6 +170,8 @@ unsigned stageCachePrune();
 // Called once for every stage compileStage() is asked for, as it returns (from a cache or compiled): the boot screen's
 // bar under the logo moves with them (c_api.cpp, the window server only). nullptr: nobody listens.
 extern void (*stageLookedUp)();
+using PhaseLog = void (*)(const char*);
+void setPhaseLog(PhaseLog sink);
 // Which bytes of the constant buffer at [[buffer(BINDING)]] (LENGTH of them) the function's control flow depends on: what
 // an if's or a loop's condition is computed from, and what a memory access's address is, followed back through the
 // arithmetic to reads of that buffer at constant offsets (*MASK: LENGTH bytes, 1 where so). Reads whose values only go
@@ -183,6 +189,10 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
 struct LinkedFunction {
     std::string name;
     std::vector<uint8_t> bitcode;
+    // A scoped link has its own assignments, including the empty set.
+    // Legacy links continue to use the entry's common table.
+    FunctionConstants constants{};
+    bool scoped = false;
 };
 class LinkedScope {
 public:
@@ -231,6 +241,8 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
 // One AIR module (the bitcode of one function, as metallib.hpp hands it out, or a .bc) compiled for this chip.
 // nullptr with *why: the front end's refusal, named by stage ("intrinsic: air.simd_sum not handled"), or ir3's, or
 // "not a compute kernel", or that no compiler is in this build.
-std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {});
+// splitGrid enables the driver's partial-workgroup parameters. Plain AIR fixtures use the standard NIR grid.
+std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
+                                           bool splitGrid = false);
 
 }  // namespace arcturus::engine

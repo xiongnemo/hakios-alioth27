@@ -12,6 +12,9 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
   --prune the same, smaller for 6 GB of RAM (Documentation/ram-budget.md, scenario B): .loctable string
           tables cut to English and Base, the heavy apps nothing at boot needs and the poster apps
           left out, and Fonts/AppFonts
+  METAL=1 keeps the runtime shader libraries in the smaller RAM image, including
+          the matrix, icon, poster, SpriteKit and SceneKit libraries. METAL=0
+          leaves the minimal selection alone. Neither changes --min.
   --metal with the system's Metal libraries (.metallib), which select-system.py leaves out, for a boot
           with metal=1: CoreAnimation, Core Image and Metal Performance Shaders read their shaders from
           them (the machine-learning ones excepted: METAL_LEFT_OUT). About 0.3 GB more: an image for the
@@ -110,9 +113,38 @@ LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # com.apple.MetalPerformanceShaders.MPSImage", Darwin 27 under QEMU). 56 MB before compression, with RenderBox's.
 # RenderBox (SwiftUI's renderer, in SpringBoard and iconservicesagent among others) draws with Metal as well and
 # aborts without its own shaders (Darwin 27 under QEMU, once MPS had its libraries).
+# CoreImage loads three pairs of libraries when iconservicesagent downsamples icons. On Darwin 27 the
+# Cryptex's CoreImage.metallib alone leaves all six missing and the agent faults in CoreImage. The orb also
+# looks for SiriUICore's archive. AegirPoster builds its render pipelines in NanoUniverse, called by ClockKitUI.
+# Without their shader libraries it gives Metal a descriptor with no vertex function and aborts on a nil pipeline.
+# The icon, orb and wallpaper libraries add about 13 MB before compression to a pruned Metal image.
+# Matrix multiplication, sprites and 3D scenes need three more default libraries
+# (about 5.6 MiB together). Keep these individual files on the RAM path as well.
+# IconRendering draws the glass of every icon layer through its own library (clampToEdges, a layer filter): without the
+# file RenderBox leaves that draw out without a word, the layer's height map stays empty and the home screen's icons come
+# out too bright, in straight-edged pieces or as white squares (iOS 27 on an Adreno 650, 2026-12-27). A library that is
+# missing seldom says so, hence METALLIB_SMALL: METAL=1 keeps every framework's library up to that size (136 of them,
+# 11 MB before compression), and by name the bigger ones of what the system draws with (Maps, the weather's skies).
 MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
-METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
-    tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
+COREIMAGE = 'System/Library/Frameworks/CoreImage.framework/'
+METAL_FILES = (
+    tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions', 'MPSMatrix')) +
+    tuple(f'System/Library/Frameworks/{name}.framework/default.metallib' for name in ('SpriteKit', 'SceneKit')) +
+    tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive')) +
+    tuple(COREIMAGE + f'ci_{name}{suffix}.metallib'
+          for name in ('stdlib', 'filters', 'raw') for suffix in ('', '_stitchable')) +
+    ('System/Library/PrivateFrameworks/SiriUICore.framework/archive.metallib',
+     'System/Library/PrivateFrameworks/NanoUniverse.framework/default.metallib',
+     'System/Library/PrivateFrameworks/NanoUniverse.framework/NUNICalliopeShadersCompanion.metallib',
+     'System/Library/PrivateFrameworks/ClockKitUI.framework/default.metallib',
+     'System/Library/PrivateFrameworks/IconRendering.framework/default.metallib',
+     'System/Library/PrivateFrameworks/IconRendering.framework/binary.metallib',
+     'System/Library/PrivateFrameworks/DesignLibrary.framework/default.metallib',
+     'System/Library/PrivateFrameworks/CoreMaterial3D.framework/default.metallib',
+     'System/Library/PrivateFrameworks/VectorKit.framework/default.metallib',
+     'System/Library/PrivateFrameworks/VFX.framework/default.metallib')
+)
+METALLIB_SMALL = 400_000
 # --metal: the Metal libraries that stay out all the same, 0.26 GB of machine learning's and the GPU tools' that
 # nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
 # replayer)
@@ -155,6 +187,12 @@ def flash_resource(sel, rel):
         return True
     return rel.startswith(sel.FRAMEWORKS) and not rel.endswith('.metallib') and \
         not rel.lower().endswith(FLASH_LEFT_OUT_EXT)
+
+
+def small_shader_library(sel, rel, size):
+    """METAL=1: a framework's Metal library small enough to keep without a reason (METALLIB_SMALL), machine learning's not"""
+    return rel.endswith('.metallib') and size <= METALLIB_SMALL and rel.startswith(sel.FRAMEWORKS) and \
+        not rel.startswith(METAL_LEFT_OUT)
 
 
 def pruned(rel):
@@ -244,7 +282,8 @@ def selection(minimal):
     # A launchd job is not usable without its executable. Framework-hosted daemons and large
     # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
     kept_files = set(KEPT_FILES)
-    if os.environ.get('METAL'):
+    metal_ram = os.environ.get('METAL') not in (None, '', '0')
+    if metal_ram:
         kept_files.update(METAL_FILES)
     jobs = os.environ.get('LAUNCHDAEMONS')
     if jobs:
@@ -268,6 +307,7 @@ def selection(minimal):
             elif rel.startswith('private/var/'):
                 continue
             if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+                    (metal_ram and small_shader_library(sel, rel, os.path.getsize(full))) or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
                     (METAL and flash_resource(sel, rel)):
                 chosen.append((rel, full))

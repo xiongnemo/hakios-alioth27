@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT
+// Device policy is selected before any background cache lookup.
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+/* A missing token has a NULL value. Bare, empty and repeated keys are
+ * ambiguous and must never turn a feature on. Scan the whole argument list. */
+static inline bool
+hm_device_option(const char *args, const char *key, const char **value, size_t *length)
+{
+	const char *space = " \t\r\n";
+	const size_t k = strlen(key);
+
+	*value = NULL;
+	*length = 0;
+	if (!args) return false;
+	for (const char *p = args; *p;) {
+		p += strspn(p, space);
+		const size_t n = strcspn(p, space);
+		if (n >= k && !memcmp(p, key, k) && (n == k || p[k] == '=')) {
+			if (*value || n <= k + 1) return false;
+			*value = p + k + 1;
+			*length = n - k - 1;
+		}
+		p += n;
+	}
+	return true;
+}
+
+static inline bool
+hm_device_process(const char *name)
+{
+	return name && *name && !strpbrk(name, ",= \t\r\n") && strcmp(name, "1") && strcmp(name, "0");
+}
+
+/* The older public-only experiment remains confined to its own client.
+ * Its presence suppresses the default pair throughout that comparison. */
+static inline bool
+hm_fp32_option(uint32_t chip, const char *name, const char *args, bool native)
+{
+	const char *pair, *probe;
+	size_t n, k;
+	if (chip != 0x06050002u || !hm_device_process(name) ||
+	    !hm_device_option(args, "metal_fp32_native", &pair, &n) ||
+	    !hm_device_option(args, "metal_fp32_filter", &probe, &k)) return false;
+	if (!native)
+		return !pair && probe && !strcmp(name, "ArcMPS") && k == strlen(name) && !memcmp(probe, name, k);
+	if (probe) return false;
+	if (!pair || (n == 1 && pair[0] == '1')) return true;
+	return n == strlen(name) && !memcmp(pair, name, n);
+}
+
+static inline bool
+hm_fp32_probe_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_fp32_option(chip, name, args, false);
+}
+
+static inline bool
+hm_fp32_native_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_fp32_option(chip, name, args, true);
+}
+
+/* Callers have validated the process and rejected duplicate or empty keys.
+ * Validate every component, even if the first one is already a match. */
+static inline bool
+hm_named_process(const char *name, const char *list, size_t n)
+{
+	if (!list || !n || n >= 255 || list[n - 1] == ',') return false;
+	const size_t length = strlen(name);
+	bool match = false;
+	while (n) {
+		const char *sep = (const char *)memchr(list, ',', n);
+		const size_t part = sep ? (size_t)(sep - list) : n;
+		if (!part || memchr(list, '=', part) || (part == 1 && (*list == '0' || *list == '1'))) return false;
+		if (part == length && !memcmp(list, name, length)) match = true;
+		if (!sep) break;
+		list += part + 1;
+		n -= part + 1;
+	}
+	return match;
+}
+
+static inline bool
+hm_split_locals_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *list;
+	size_t n;
+	if (!hm_device_process(name) || !hm_device_option(args, "metal_split_locals", &list, &n)) return false;
+	if (!list || (n == 1 && list[0] == '1')) return chip == 0x06050002u;
+	/* Preserve explicit process lists on the other chips. */
+	return hm_named_process(name, list, n);
+}
+
+/* Match only the verified part and exact process names. A caller
+ * override replaces the default. Raising worker QoS remains opt-in. */
+static inline bool
+hm_queue_option(uint32_t chip, const char *name, const char *args, bool worker)
+{
+	const char *value;
+	size_t n;
+	if (chip != 0x06050002u || !hm_device_process(name) ||
+	    !hm_device_option(args, worker ? "metal_queue_qos" : "metal_inline", &value, &n))
+		return false;
+	if (!value) return !worker && !strcmp(name, "backboardd");
+	return worker ? (n == strlen(name) && !memcmp(value, name, n)) : hm_named_process(name, value, n);
+}
+
+/* Decimal strings, partial matches and lists are deliberately rejected.
+ * Zero is a stats-only control, distinct from no diagnostic (-1). */
+static inline int
+hm_compat_mask(uint32_t chip, const char *name, const char *args)
+{
+	const char *value;
+	static const char prefix[] = "iconservicesagent:0x";
+	size_t n;
+	if (chip != 0x06050002u || !name || strcmp(name, "iconservicesagent") ||
+	    !hm_device_option(args, "metal_compat", &value, &n) || !value ||
+	    n < sizeof(prefix) || n > sizeof(prefix) + 1 ||
+	    memcmp(value, prefix, sizeof(prefix) - 1)) return -1;
+	int mask = 0;
+	for (size_t i = sizeof(prefix) - 1; i < n; ++i) {
+		char c = value[i];
+		int digit;
+		if (c >= '0' && c <= '9') digit = c - '0';
+		else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+		else return -1;
+		mask = mask * 16 + digit;
+	}
+	return mask;
+}

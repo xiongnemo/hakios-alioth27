@@ -53,6 +53,7 @@ uint32_t fieldOf(uint32_t word, uint32_t mask, uint32_t shift) { return (word & 
 // the pixel size of the formats this model knows (texture.hpp's, by their FMT: fd6_format_table.c); 0 for another
 uint32_t bytesPerPixel(uint32_t fmt) {
     switch (fmt) {
+    case a6xx::FMT6_9_9_9_E5_FLOAT: return 4;
     case a6xx::FMT6_A8_UNORM: return 1;
     case a6xx::FMT6_8_UINT: return 1;
     case a6xx::FMT6_8_UNORM: return 1;
@@ -61,6 +62,7 @@ uint32_t bytesPerPixel(uint32_t fmt) {
     case a6xx::FMT6_16_UINT: return 2;
     case a6xx::FMT6_16_SINT: return 2;
     case a6xx::FMT6_8_8_UNORM: return 2;
+    case a6xx::FMT6_1_5_5_5_UNORM: case a6xx::FMT6_4_4_4_4_UNORM: return 2;
     case a6xx::FMT6_5_6_5_UNORM: return 2;
     case a6xx::FMT6_5_5_5_1_UNORM: return 2;
     case a6xx::FMT6_16_16_FLOAT: return 4;
@@ -753,11 +755,12 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
         fault("SP_CS_CTRL_REG0 and HLSQ_CS_CNTL_1 disagree about the thread size");
         return false;
     }
-    if (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1)) {
+    // (the copies are gen4's, has_lpac: a chip without them, the A650, reads the HLSQ's and SP_CS_CTRL_REG1 alone)
+    if (kHasLpac && (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1))) {
         fault("the HLSQ's and the SP's copies of the id registers (CS_CNTL_0, CS_CNTL_1) differ");
         return false;
     }
-    if (reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
+    if (kHasLpac && reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
         fault("SP_CS_CTRL_REG1 and HLSQ_CS_CTRL_REG1 differ about shared memory and the constant split");
         return false;
     }
@@ -993,7 +996,7 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         want = R2D_FLOAT16;
         break;
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT: want = R2D_FLOAT32; break;
-    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: want = R2D_INT32; break;
+    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT: case FMT6_32_32_32_32_SINT: want = R2D_INT32; break;
     case FMT6_8_UINT: want = R2D_INT8; break;
     default: break;
     }
@@ -1102,10 +1105,6 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
 bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint64_t base, uint64_t pitch, bool tiled,
                        Ubwc* image) {
     using namespace a6xx;
-    if (tiled) {
-        fault("a copy into a tiled image: not modelled");
-        return false;
-    }
     const uint32_t info = reg(REG_A6XX_SP_PS_2D_SRC_INFO), size = reg(REG_A6XX_SP_PS_2D_SRC_SIZE);
     const uint32_t sfmt = info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK;
     const uint32_t stile = fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT);
@@ -1118,11 +1117,12 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
     // destination's, which is how a linear BGRA8 texture's rows reach a tiled layout's WZYX and come back
     const bool sameFormat = sfmt == fmt || (sfmt == FMT6_10_10_10_2_UNORM && fmt == FMT6_10_10_10_2_UNORM_DEST);
     const bool reorder = sswap != dswap;
-    if (!sameFormat || (stile != TILE6_LINEAR && !subwc) || (stile == TILE6_LINEAR && (info & A6XX_SP_PS_2D_SRC_INFO_FLAGS) != 0) ||
+    const bool zsSource = stile == TILE6_3 && !(info & A6XX_SP_PS_2D_SRC_INFO_FLAGS) && (sfmt == FMT6_8_UINT || sfmt == FMT6_32_FLOAT);
+    if (!sameFormat || (stile != TILE6_LINEAR && !subwc && !zsSource) || (stile == TILE6_LINEAR && (info & A6XX_SP_PS_2D_SRC_INFO_FLAGS) != 0) ||
         (reorder && (fmt != FMT6_8_8_8_8_UNORM || (sswap != WZYX && sswap != WXYZ) || (dswap != WZYX && dswap != WXYZ)))) {
         fault(text("a copy from format %llu into %llu, from tile mode %llu", sfmt, fmt, stile) +
               text(", swap %llu into %llu", sswap, dswap) +
-              ": one format, from linear rows or an RGBA8 UBWC image, across the two 8-bit RGBA orders at most, is what this model copies");
+              ": expected one format from linear rows, a depth or stencil plane or an RGBA8 UBWC image");
         return false;
     }
     const uint32_t sw = size & A6XX_SP_PS_2D_SRC_SIZE_WIDTH__MASK, sh = fieldOf(size, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__MASK, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__SHIFT);
@@ -1150,6 +1150,22 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
     }
     const uint32_t dw = x1 - x0 + 1, dh = y1 - y0 + 1, srw = sx1 - sx0 + 1, srh = sy1 - sy0 + 1;
     const bool filter = (info & A6XX_SP_PS_2D_SRC_INFO_FILTER) != 0;
+    if (tiled || zsSource) {
+        // Validate actual tiled addresses and extents as for a clear. Model the copy's logical texels
+        // as rows within each plane. The hardware's tile order is checked only on the device.
+        const bool s8 = fmt == FMT6_8_UINT;
+        auto planeFits = [&](uint64_t addr, uint64_t stride, uint64_t height) {
+            const uint64_t align = s8 ? 32 : 16;
+            const uint64_t rows = (height + align - 1) / align * align;
+            return addr % 4096 == 0 && stride % (s8 ? 128 : 256) == 0 && at(addr, rows * stride) != nullptr;
+        };
+        if (ns != 1 || filter || srw != dw || srh != dh || sswap != WZYX || dswap != WZYX ||
+            (reg(REG_A6XX_RB_2D_DST_INFO) & A6XX_RB_2D_DST_INFO_FLAGS) ||
+            (tiled && !planeFits(base, pitch, y1 + 1)) || (zsSource && !planeFits(sbase, spitch, sh))) {
+            fault("a depth or stencil copy needs unscaled, single-sample planes with aligned addresses, pitches and complete tiles");
+            return false;
+        }
+    }
     if (ns > 1 && (srw != dw || srh != dh || filter || (average && ifmt != R2D_UNORM8))) {
         fault("a resolve that scales, filters, or averages a format other than 8-bit unorm: not modelled");
         return false;
@@ -1464,8 +1480,19 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             fault("a draw of the binning pass without GRAS_BIN_CONTROL and VFD_MODE_CNTL in BINNING_PASS");
             return false;
         }
+        // (and, where the firmware has CP_REG_WRITE, RB_RENDER_CNTL.BINNING, which Mesa sets through it before the pass:
+        // tu_cmd_buffer.cc:2218, fd6_gmem.cc:1163. A draw's own plain write would have cleared it)
+        if (kHasCpRegWrite && (regs_[REG_A6XX_RB_RENDER_CNTL] & A6XX_RB_RENDER_CNTL_BINNING) == 0) {
+            fault("a draw of the binning pass with RB_RENDER_CNTL.BINNING clear: on this chip Mesa sets it through CP_REG_WRITE before the "
+                  "pass (TRACK_RENDER_CNTL), and a draw's plain write of the register clears it");
+            return false;
+        }
         stats_.binnedDraws++;
         return true;
+    }
+    if ((regs_[REG_A6XX_RB_RENDER_CNTL] & A6XX_RB_RENDER_CNTL_BINNING) != 0) {
+        fault("a draw outside the binning pass with RB_RENDER_CNTL.BINNING set: the tiles' value was not written after the binning pass");
+        return false;
     }
     uint32_t binW = 0, binH = 0, tileWin[4] = {};
     if (inTile_ && !tileState(&binW, &binH, tileWin)) {
@@ -1524,6 +1551,9 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         width = std::min<uint64_t>(width, (sbr & 0xffff) + 1);
         rows = std::min<uint64_t>(rows, (sbr >> 16) + 1);
     }
+    // (what the draw reaches, for the depth and stencil buffers below as for the colour targets: in a tile no more than
+    // the screen scissor. On the A635 a bin, 32 wide, never passed a buffer's pitch of 64 texels; the A650's, 96 wide, does)
+    const uint64_t reachW = width, reachH = rows;
     // The sample count, one in all three blocks (tu6_emit_msaa): RAS and DEST alike, MSAA_DISABLE exactly when it is one,
     // at most four (the RB's own maximum here). A target's rows then hold that many samples a pixel.
     {
@@ -1600,6 +1630,14 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         if (inTile_) {
             gmemSpans[t][0] = reg(regRbMrt(REG_A6XX_RB_MRT_BASE_GMEM, t));
             gmemSpans[t][1] = gmemSpans[t][0] + uint64_t(binW) * binH * bpp * d.samples;
+            // (and where it starts: both Mesa drivers start a bin on a whole number of num_ccu 4 KiB pages -- a6xx.hpp
+            // kGmemBaseAlign, 8 KiB on the A635, 12 KiB on the A650. Mesa's layout rule, held here; what the hardware does
+            // with a base between them is not measured -- the A650's three CCUs are the suspect of the stripes others saw)
+            if (gmemSpans[t][0] % kGmemBaseAlign != 0) {
+                fault("RB_MRT_BASE_GMEM[" + which + "] " + text("is %#llx: ", gmemSpans[t][0]) +
+                      text("not on a GMEM page of num_ccu x 4 KiB (%#llx)", uint64_t(kGmemBaseAlign)));
+                return false;
+            }
         } else if (reg(regRbMrt(REG_A6XX_RB_MRT_BASE_GMEM, t)) != 0) {
             fault("RB_MRT_BASE_GMEM[" + which + "] " + text("is %#llx: a sysmem draw has no GMEM base", reg(regRbMrt(REG_A6XX_RB_MRT_BASE_GMEM, t))));
             return false;
@@ -1880,7 +1918,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         if ((stencilInfo & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL) != 0) {
             const uint64_t spitch = uint64_t(reg(REG_A6XX_RB_STENCIL_INFO + 1) & 0xfff) << 6, sbase = reg64(REG_A6XX_RB_STENCIL_INFO + 3);
             const uint32_t br = reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR);
-            const uint64_t width = (br & 0x3fff) + 1, rows = ((br >> 16 & 0x3fff) + 1 + 31) / 32 * 32;
+            const uint64_t width = inTile_ ? reachW : (br & 0x3fff) + 1, rows = ((inTile_ ? reachH : (br >> 16 & 0x3fff) + 1) + 31) / 32 * 32;
             if (sbase % 4096 != 0 || spitch % 128 != 0 || spitch < width || at(sbase, rows * spitch) == nullptr) {
                 fault(text("the stencil buffer at %#llx with a pitch of %llu bytes, ", sbase, spitch) +
                       text("%llu rows: not 4096-aligned, not a multiple of 128, narrower than the window, or outside every buffer", rows));
@@ -1909,7 +1947,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
                                    << A6XX_RB_DEPTH_BUFFER_PITCH__SCALE;
             const uint64_t base = reg64(REG_A6XX_RB_DEPTH_BUFFER_BASE);
             const uint32_t br = reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR);
-            const uint64_t width = (br & 0x3fff) + 1, rows = ((br >> 16 & 0x3fff) + 1 + 15) / 16 * 16;
+            const uint64_t width = inTile_ ? reachW : (br & 0x3fff) + 1, rows = ((inTile_ ? reachH : (br >> 16 & 0x3fff) + 1) + 15) / 16 * 16;
             // (a multisample one holds the draw's sample count of 4-byte depths a texel: fdl6's cpp 4 * samples, its pitch a
             // multiple of 64 such texels)
             if (base % 4096 != 0 || pitch % (256 * d.samples) != 0 || pitch < width * 4 * d.samples || at(base, rows * pitch) == nullptr) {
@@ -2091,6 +2129,11 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
                     zs[1][1] = stencilOn ? zs[1][0] + uint64_t(bw) * bh * d.samples : 0;
                     for (uint32_t k = 0; k < 2; k++) {
                         if (zs[k][1] == 0) continue;
+                        if (zs[k][0] % kGmemBaseAlign != 0) {   // (on a GMEM page, as a colour bin: above)
+                            fault(std::string(k == 0 ? "the depth's" : "the stencil's") + " bin in GMEM " +
+                                  text("at %#llx: not on a GMEM page of num_ccu x 4 KiB", zs[k][0]));
+                            return false;
+                        }
                         bool overlaps = zs[k][1] > at || (k == 1 && zs[0][1] != 0 && zs[0][0] < zs[1][1] && zs[1][0] < zs[0][1]);
                         for (uint32_t t = 0; t < d.mrtCount; t++) {
                             if (((unwrittenMask >> t) & 1) == 0 && gmemSpans[t][0] < zs[k][1] && zs[k][0] < gmemSpans[t][1]) overlaps = true;
@@ -2411,6 +2454,21 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     stats_.condSkipped++;
                     i += body;   // (and the packet itself, below)
                 }
+                break;
+            }
+            case CP_REG_WRITE: {
+                // a register written through the firmware's tracker (tu6_emit_render_cntl<A6XX>, fd6's update_render_cntl):
+                // the one form modelled, TRACK_RENDER_CNTL into RB_RENDER_CNTL, and only where the firmware has the
+                // packet -- the A635's has none (freedreno_devices.py a6xx_gen4.has_cp_reg_write = False)
+                if (!kHasCpRegWrite || h.count != 3 || (p[0] & CP_REG_WRITE_0_TRACKER__MASK) != (uint32_t(TRACK_RENDER_CNTL) << CP_REG_WRITE_0_TRACKER__SHIFT) ||
+                    p[1] != REG_A6XX_RB_RENDER_CNTL) {
+                    fault(kHasCpRegWrite ? "CP_REG_WRITE not of 3 words, or not RB_RENDER_CNTL with TRACK_RENDER_CNTL (the one form modelled)"
+                                         : "CP_REG_WRITE on a chip whose firmware has none (a6xx_gen4: has_cp_reg_write is false)");
+                    return false;
+                }
+                regs_[p[1]] = p[2];
+                written_.insert(p[1]);
+                stats_.regWrites++;
                 break;
             }
             case CP_COND_WRITE5: {

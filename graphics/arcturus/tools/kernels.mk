@@ -18,7 +18,10 @@ MESA_BUILD ?= $(MESA_HOST)/build
 
 # The chip id the fixtures are assembled for: the phone's Adreno 7c+ Gen 3
 # (A635). Mesa's table matches it through its 0xffff06030500 wildcard row.
-CHIP_ID    ?= 0x06030500
+# With ARCTURUS_CHIP=650 (the Makefile's), the Redmi K40's Adreno 650, 0x06050002, which its GPUId(650) row
+# (0x060500ff, the last byte a wildcard) matches. The committed fixtures are upstream's, made for the A635: a build
+# for the A650 with the Mesa host build present makes them again for the A650 (and git diff says which words differ).
+CHIP_ID    ?= $(if $(filter 635,$(ARCTURUS_CHIP)),0x06030500,0x06050002)
 
 # Mesa's headers want the same -D flags its own objects were compiled with
 # (HAVE_* for what the host has, _GNU_SOURCE, and so on): a header compiled
@@ -104,7 +107,10 @@ IR3_COMPILER_LINK_ARGS = $(shell grep -s -m1 -A4 '^build src/gallium/drivers/fre
 	| grep -m1 ' LINK_ARGS = ' | sed 's/^ LINK_ARGS = //')
 KERNEL_LL        = $(wildcard tools/kernels/*.ll)
 KERNEL_BC        = $(patsubst tools/kernels/%.ll,out/host/kernels/%.bc,$(KERNEL_LL))
-KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(KERNEL_LL))
+# These three inputs form one program. Only the linked-stage test has
+# the symbol table and constants needed to compile them together.
+LINK_SCOPE_LL    = $(addprefix tools/kernels/linked_fc_,fs.ll green.ll blue.ll)
+KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL),$(KERNEL_LL)))
 
 out/host/ir3-dump/ir3_cmdline.c: tools/mesa/ir3-dump.patch $(IR3_CMDLINE_C)
 	@mkdir -p $(dir $@)

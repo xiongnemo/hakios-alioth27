@@ -44,6 +44,148 @@ def fat(cpus, path, big=False):
     path.write_bytes(struct.pack('>II', 0xcafebabf if big else 0xcafebabe, len(cpus)) + entries + bytes(64))
 
 
+class ShaderSeed(unittest.TestCase):
+    """Only synthetic module headers and mask bytes. No phone or SDK is needed."""
+    generation = '34fedc01'
+    stage = generation + '-' + 'a' * 32 + '.stage'
+    kernel = generation + '-' + 'b' * 32 + '.kernel'
+    fold = generation + '-fold-' + 'c' * 16 + '.stage'
+    stage_data = struct.pack('<II', 0x53434d48, 0x06050002) + b'vs'
+    kernel_data = struct.pack('<II', 0x4b434d48, 0x06050002) + b'cs'
+    options = ('--seed-generation', generation.upper(), '--chip', '0x06050002')
+
+    def setUp(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        self.raw, self.out = root / 'out.bin', root / 'seed'
+
+    @staticmethod
+    def record(name, data):
+        name = name.encode()
+        return b'RWF1' + struct.pack('<IQ', len(name), len(data)) + name + data
+
+    def unpack(self, records, *args):
+        self.raw.write_bytes(b'RWOUT001' + records)
+        return subprocess.run([sys.executable, str(ROOT / 'darwin/tools/bench-out.py'), str(self.raw),
+                               str(self.out), *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_explicit_generation_selects_both_cache_kinds_and_folds(self):
+        keep = {self.stage: self.stage_data, self.kernel: self.kernel_data, self.fold: b'\x01\x00'}
+        records = b''.join(self.record(name, data) for name, data in keep.items())
+        records += self.record(self.stage, self.stage_data)  # identical duplicate
+        for i in range(6):
+            records += self.record('00000003-' + f'{i:032x}.stage', b'old')
+        for unrelated in ('../' + self.stage, 'bad.stage', self.stage + '.tmp', self.fold.replace('fold', 'other')):
+            records += self.record(unrelated, b'not a cache')
+        result = self.unpack(records, *self.options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('stage=1 kernel=1 fold=1', result.stdout)
+        self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()}, keep)
+
+    def test_bad_headers_masks_conflicts_and_short_reads_reject_the_entire_seed(self):
+        valid = self.record(self.stage, self.stage_data)
+        for extra in (self.record(self.kernel, self.stage_data), self.record(self.stage, self.kernel_data),
+                      self.record(self.kernel, struct.pack('<II', 0x4b434d48, 0x06030500) + b'cs'),
+                      self.record(self.kernel, self.kernel_data[:8]), self.record(self.stage, self.stage_data + b'!'),
+                      self.record(self.fold, b''), self.record(self.fold, b'\x02'), self.record(self.fold, bytes(257)),
+                      valid[:-1], valid[:5], b'XXXX' + valid[4:]):
+            with self.subTest(extra=extra[:80]):
+                self.assertNotEqual(self.unpack(valid + extra, *self.options).returncode, 0)
+                self.assertFalse(self.out.exists())
+
+    def test_no_mixed_directory_or_unanchored_masks(self):
+        valid = self.record(self.kernel, self.kernel_data)
+        for args in (('--seed-generation', self.generation), ('--chip', '0x06050002'),
+                     ('--seed-generation', '34fedc0', '--chip', '0x06050002'), (*self.options, '--stages')):
+            self.assertNotEqual(self.unpack(valid, *args).returncode, 0)
+        self.assertNotEqual(self.unpack(self.record(self.fold, b'\x01'), *self.options).returncode, 0)
+        large = self.record(self.stage, self.stage_data + bytes(1 << 20))
+        self.assertNotEqual(self.unpack(large, *self.options, '--max-mib', '1').returncode, 0)
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self.unpack(valid, *self.options).returncode, 0)
+        self.assertNotEqual(self.unpack(valid, *self.options).returncode, 0)
+        self.assertEqual((self.out / self.kernel).read_bytes(), self.kernel_data)
+
+    def test_merge_preserves_distinct_entries_and_counts_repeated_bytes_once(self):
+        stage = self.stage_data + bytes(600000)
+        first = self.record(self.stage, stage)
+        more = self.raw.with_name('more.bin')
+        more.write_bytes(b'RWOUT001' + first + self.record(self.fold, b'\x00\x01'))
+        final = self.raw.with_name('final.bin')
+        final.write_bytes(b'RWOUT001' + self.record(self.kernel, self.kernel_data))
+        result = self.unpack(first, *self.options, '--merge-capture', str(more), '--merge-capture', str(final),
+                             '--max-mib', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('stage=1 kernel=1 fold=1', result.stdout)
+        self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()},
+                         {self.stage: stage, self.fold: b'\x00\x01', self.kernel: self.kernel_data})
+
+    def test_merge_failure_never_publishes_the_first_capture(self):
+        first = self.record(self.stage, self.stage_data + bytes(600000))
+        more = self.raw.with_name('more.bin')
+        for records in (b'OTHER001', b'RWOUT001' + first[:-1],
+                        b'RWOUT001' + self.record(self.stage, self.stage_data),
+                        b'RWOUT001' + self.record(self.kernel, self.kernel_data + bytes(600000)),
+                        b'RWOUT001' + self.record(self.kernel, struct.pack('<II', 0x4b434d48, 0x06030500) + b'cs'),
+                        b'RWOUT001' + self.record('00000003-' + 'c' * 32 + '.stage', self.stage_data)):
+            more.write_bytes(records)
+            result = self.unpack(first, *self.options, '--merge-capture', str(more), '--max-mib', '1')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.out.exists())
+        self.assertNotEqual(self.unpack(first, '--merge-capture', str(more)).returncode, 0)
+        self.assertFalse(self.out.exists())
+
+    def test_wrong_loader_slot(self):
+        self.raw.write_bytes(b'OTHER001')
+        run = subprocess.run([sys.executable, str(ROOT / 'darwin/tools/bench-out.py'), str(self.raw),
+                              str(self.out), *self.options], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('expected RWOUT001', run.stderr)
+        self.assertIn('oem sound', run.stderr)
+        self.assertFalse(self.out.exists())
+
+    def install(self, target):
+        return subprocess.run(['bash', str(ROOT / 'darwin/userland/seed-cache.sh'), str(self.out), str(target)],
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_private_seed_is_readable_in_the_image_only(self):
+        entries = {self.stage: self.stage_data, self.kernel: self.kernel_data, self.fold: bytes([0, 1])}
+        result = self.unpack(b''.join(self.record(n, d) for n, d in entries.items()), *self.options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for f in self.out.iterdir():
+            f.chmod(0o600)
+        (self.out / 'unrelated').write_bytes(b'ignored')
+        target = self.out.parent / 'image cache'
+        run = self.install(target)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('3 compiled cache entries', run.stdout)
+        self.assertEqual({f.name: f.read_bytes() for f in target.iterdir()}, entries)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        for f in target.iterdir():
+            self.assertEqual(f.stat().st_mode & 0o777, 0o644)
+            self.assertEqual((self.out / f.name).stat().st_mode & 0o777, 0o600)
+        self.assertNotEqual(self.install(target).returncode, 0)  # refuse to mix with an old seed
+
+    def test_missing_empty_and_symlinked_seeds(self):
+        target = self.out.parent / 'image'
+        self.assertEqual(self.install(target).returncode, 0)
+        self.out.mkdir()
+        self.assertEqual(self.install(target).returncode, 0)
+        self.assertFalse(target.exists())
+        (self.out / self.stage).symlink_to(self.raw)
+        self.assertNotEqual(self.install(target).returncode, 0)
+        self.assertFalse(target.exists())
+
+    def test_legacy_extraction_and_stages(self):
+        records = self.record('notes', b'text') + self.record(self.stage, b'old') + self.record(self.kernel, b'k')
+        self.assertEqual(self.unpack(records, '--stages').returncode, 0)
+        self.assertEqual([p.name for p in self.out.iterdir()], [self.stage])
+        self.assertEqual((self.out / self.stage).read_bytes(), b'old')
+        self.assertEqual(self.unpack(records + records[:-1]).returncode, 0)
+        self.assertEqual((self.out / 'notes').read_bytes(), b'text')
+        self.assertEqual((self.out / self.kernel).read_bytes(), b'k')
+
+
 class Stage0(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -97,14 +239,15 @@ class Arm64e(unittest.TestCase):
 
 class Pruned(unittest.TestCase):
     def test_what_a_pruned_image_leaves_out(self):
-        for rel in ('Applications/Setup.app/Setup', 'Applications/CollectionsPosterApp.app/x',
+        for rel in ('Applications/Bridge.app/Bridge', 'Applications/CollectionsPosterApp.app/x',
                     'System/Library/Isp/fw.bin', 'System/Library/Fonts/AppFonts/a.ttf',
                     'System/Library/CoreImage/PortraitFilters.cifilter/x.metallib',
                     'System/Library/PrivateFrameworks/CameraEffectsKit.framework/Assets.car'):
             self.assertTrue(mkimage26.pruned(rel), rel)
 
     def test_what_it_keeps(self):
-        for rel in ('Applications/Preferences.app/Preferences', 'Applications/Maps.app/Maps', 'Applications/MapsLike.app/x',
+        for rel in ('Applications/Setup.app/Setup', 'Applications/Preferences.app/Preferences',
+                    'Applications/Maps.app/Maps', 'Applications/MapsLike.app/x',
                     'System/Library/CoreImage/PortraitFilters.cifilter/Info.plist',
                     'System/Library/PrivateFrameworks/CameraEffectsKit.framework/Info.plist',
                     'System/Library/Fonts/Core/SFUI.ttf', 'usr/lib/dyld'):

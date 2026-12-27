@@ -2,6 +2,7 @@
 // test here proves the stream is well formed and names only memory the GPU was given; what the kernel writes is the
 // phone's to prove (arcturus-engine-probe). The second half shows the fake can fail, one fault class at a time, by
 // mutating a dispatch it accepts into one it must refuse.
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -130,6 +131,121 @@ struct Encoded {
 const uint32_t kGroups16[3] = {16, 1, 1};
 }  // namespace
 
+// Interpret the driver parameters as the AIR grid builtins do, then compare each thread to an
+// independent regular-grid enumeration. The fake validates the packets separately; it never runs ISA.
+TEST(dispatch_threads_uses_only_complete_physical_groups_and_covers_the_logical_grid_once) {
+    struct Shape { uint32_t n[3], block[3], launches; };
+    const Shape shapes[] = {
+        {{100, 37, 1}, {16, 16, 1}, 4}, {{1000, 1, 1}, {64, 1, 1}, 2},
+        {{17, 9, 5}, {8, 4, 2}, 8}, {{3, 2, 1}, {8, 4, 1}, 1}, {{24, 8, 1}, {8, 4, 1}, 1},
+        {{3, 11, 2}, {8, 4, 2}, 2}, {{1, 1, 1}, {1024, 1, 1}, 1},
+    };
+    for (const auto& shape : shapes) {
+        compute::ThreadGrid grid;
+        std::string why;
+        CHECK(compute::planThreads(kernels::fill_id_air, shape.n, shape.block, &grid, &why));
+        CHECK_EQ(grid.count, shape.launches);
+        std::vector<uint32_t> hits(shape.n[0] * shape.n[1] * shape.n[2]);
+        for (unsigned i = 0; i < grid.count; ++i) {
+            const auto& r = grid.regions[i];
+            uint32_t dims[3], origin[3], first[3];
+            for (unsigned d = 0; d < 3; ++d) {
+                const uint32_t local = r.local[d], groups = r.gridGroups[d], b = r.gridBase[d];
+                const bool edge = (groups - 1) * local < b;
+                CHECK_EQ(groups, (shape.n[d] + shape.block[d] - 1) / shape.block[d]);
+                CHECK_EQ(b ? b + local : groups * local, shape.n[d]);
+                origin[d] = edge ? b : 0;
+                first[d] = edge ? groups - 1 : 0;
+                dims[d] = r.groups[d] * local;
+            }
+            for (unsigned z = 0; z < dims[2]; ++z) for (unsigned y = 0; y < dims[1]; ++y) for (unsigned x = 0; x < dims[0]; ++x) {
+                const uint32_t raw[] = {x, y, z};
+                uint32_t id[3];
+                for (unsigned d = 0; d < 3; ++d) {
+                    id[d] = origin[d] + raw[d];
+                    CHECK(id[d] < shape.n[d]);
+                    const uint32_t group = id[d] / shape.block[d];
+                    CHECK_EQ(first[d] + raw[d] / r.local[d], group);
+                    CHECK_EQ(raw[d] % r.local[d], id[d] % shape.block[d]);
+                    CHECK_EQ(r.local[d], std::min(shape.block[d], shape.n[d] - group * shape.block[d]));
+                }
+                const uint32_t at = (id[2] * shape.n[1] + id[1]) * shape.n[0] + id[0];
+                if (at < hits.size()) ++hits[at];
+            }
+        }
+        for (const auto hit : hits) CHECK_EQ(hit, 1u);
+    }
+}
+
+TEST(dispatch_threads_validates_static_and_nominal_shapes_before_encoding_any_region) {
+    std::string why;
+    compute::ThreadGrid grid;
+    const uint32_t n[] = {1000, 1, 1}, block[] = {64, 1, 1}, zero[] = {1, 0, 1}, large[] = {64, 32, 1};
+    const uint32_t tiny[] = {1, 1, 1}, huge[] = {UINT32_MAX, 1, 1};
+    CHECK(!compute::planThreads(kernels::fill_id_air, n, zero, &grid, &why));
+    CHECK(!compute::planThreads(kernels::fill_id_air, tiny, large, &grid, &why));
+    CHECK(!compute::planThreads(kernels::fill_id_air, tiny, huge, &grid, &why));
+    CHECK(compute::planThreads(kernels::fill_id_air, zero, block, &grid, &why));
+    CHECK_EQ(grid.count, 0u);
+    CHECK(compute::planThreads(kernels::fill_id_air, huge, block, &grid, &why));
+    CHECK_EQ(grid.count, 2u);
+    CHECK_EQ(grid.regions[0].gridGroups[0], 67108864u);
+    CHECK_EQ(grid.regions[1].local[0], 63u);
+    CHECK_EQ(grid.regions[1].gridBase[0], UINT32_MAX - 63u);
+    Kernel fixed = kernels::fill_id_air;
+    fixed.localSizeVariable = false;
+    for (unsigned d = 0; d < 3; ++d) fixed.localSize[d] = block[d];
+    CHECK(!compute::planThreads(fixed, n, block, &grid, &why));
+    CHECK_EQ(grid.count, 0u);
+    CHECK(!compute::planThreads(fixed, tiny, tiny, &grid, &why));
+    CHECK(compute::planThreads(fixed, block, block, &grid, &why));
+    CHECK_EQ(grid.count, 1u);
+}
+
+TEST(dispatch_threads_encodes_physical_counts_and_whole_grid_params_without_leaking_to_the_next_dispatch) {
+    Rig r;
+    const uint32_t grid[] = {100, 37, 1}, local[] = {16, 16, 1};
+    auto out = buffer(r, 100 * 37 * 4, 0);
+    auto c = buffer(r, 64, 0);
+    Bindings b{{Binding{out.get(), 0}, Binding{c.get(), 0}}, {}, {}, {}};
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->dispatchThreads(kernels::fill_id_air, grid, local, b));
+    cb->commit();
+    cb->waitUntilCompleted();
+    const auto s = r.fake->stats();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(s.dispatches, 4u);
+    auto checkLast = [](const FakeGpu::Dispatch& d, uint32_t gx, uint32_t gy, uint32_t lx, uint32_t ly, uint32_t nx, uint32_t ny,
+                        uint32_t bx, uint32_t by) {
+        CHECK_EQ(d.groups[0], gx);
+        CHECK_EQ(d.groups[1], gy);
+        CHECK_EQ(d.local[0], lx);
+        CHECK_EQ(d.local[1], ly);
+        bool seen = false;
+        for (const auto& load : d.consts) {
+            if (!load.direct || load.dstOffVec4 != 0 || load.words.size() != 16) continue;
+            seen = true;
+            CHECK_EQ(load.words[0], nx);
+            CHECK_EQ(load.words[1], ny);
+            CHECK_EQ(load.words[4], bx);
+            CHECK_EQ(load.words[5], by);
+            CHECK_EQ(load.words[8], lx);
+            CHECK_EQ(load.words[9], ly);
+        }
+        CHECK(seen);
+    };
+    checkLast(s.lastDispatch, 1, 1, 4, 5, 7, 3, 96, 32);
+    const uint32_t counts[] = {3, 2, 1}, width[] = {8, 4, 1};
+    auto ordinary = r.queue->commandBuffer();
+    CHECK(ordinary->dispatchThreads(kernels::fill_id_air, grid, local, b));
+    CHECK(ordinary->dispatch(kernels::fill_id_air, counts, width, b));
+    ordinary->commit();
+    ordinary->waitUntilCompleted();
+    CHECK(ordinary->status() == CommandBuffer::kCompleted);
+    checkLast(r.fake->stats().lastDispatch, 3, 2, 8, 4, 3, 2, 0, 0);
+}
+
 // A kernel that spills (pvtmemSize) gets the queue's private memory in its CS registers as a draw's stage does, and
 // threadgroup memory the encoder sets (Bindings::sharedBytes) raises SHARED_SIZE past the kernel's own. The twins: no
 // private memory bound, or too little, and more threadgroup memory than a group has, are refused before any word.
@@ -180,7 +296,12 @@ TEST(a_dispatch_gets_private_memory_and_the_threadgroup_memory_its_encoder_sets)
     Encoded big(r, kernels::fill_id, kGroups16, nullptr, tg);
     CHECK(big.ok);
     CHECK_EQ(sharedField(big.stream.words()[big.findReg(REG_A6XX_SP_CS_CTRL_REG1)]), 7u);
-    CHECK_EQ(sharedField(big.stream.words()[big.findReg(REG_A6XX_HLSQ_CS_CTRL_REG1)]), 7u);
+    // (the HLSQ's copy is gen4's, has_lpac: the A650 has none, and none is written)
+    if (a6xx::kHasLpac) {
+        CHECK_EQ(sharedField(big.stream.words()[big.findReg(REG_A6XX_HLSQ_CS_CTRL_REG1)]), 7u);
+    } else {
+        CHECK_EQ(big.findReg(REG_A6XX_HLSQ_CS_CTRL_REG1), size_t(-1));
+    }
     tg.sharedBytes = 32 * 1024 + 1;
     Encoded over(r, kernels::fill_id, kGroups16, nullptr, tg);
     CHECK(!over.ok);
@@ -530,6 +651,10 @@ TEST(an_event_with_the_timestamp_bit_writes_a_timestamp_not_the_value) {
 }
 
 TEST(the_fake_refuses_id_registers_whose_two_copies_differ) {
+    if (!a6xx::kHasLpac) {
+        std::printf("       (a chip without has_lpac, the A650, has no SP copies of the id registers: not run)\n");
+        return;
+    }
     Rig r;
     auto out = buffer(r, 4096, 0);
     Encoded e(r, kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}});
@@ -826,6 +951,77 @@ TEST(a_kernel_samples_a_texture_past_slot_15_through_the_32_slot_tables) {
     if (st.lastDispatch.tex.size() == 21) {
         checkIs2d(st.lastDispatch.tex[20], *rgba, true);
         CHECK(allZero(st.lastDispatch.tex[19].dword, 16));
+    }
+}
+
+TEST(cube_images_have_six_faces_and_do_not_alias_cube_arrays) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+    TextureDesc desc;
+    desc.type = TextureType::kCube;
+    desc.format = PixelFormat::kRGBA8Unorm;
+    desc.width = desc.height = 8;
+    desc.depth = 6;
+    desc.usage = kTextureUsageRead | kTextureUsageWrite;
+    auto cube = Texture::make(*r.gpu, desc, &why);
+    desc.usage = kTextureUsageRead;
+    auto readOnly = Texture::make(*r.gpu, desc, &why);
+    desc.depth = 7;
+    CHECK(!Texture::make(*r.gpu, desc, &why));
+    desc.depth = 6;
+    desc.width = 7;
+    CHECK(!Texture::make(*r.gpu, desc, &why));
+    desc.width = 8;
+    desc.type = TextureType::kCubeArray;
+    desc.depth = 6 * 342;
+    CHECK(!Texture::make(*r.gpu, desc, &why));
+    desc.depth = 12;
+    auto array = Texture::make(*r.gpu, desc, &why);
+    desc.usage |= kTextureUsageWrite;
+    CHECK(!Texture::make(*r.gpu, desc, &why));
+    CHECK(cube && array && readOnly);
+    if (!cube || !array || !readOnly) return;
+    auto second = Texture::view(array, desc.format, TextureType::kCube, 0, 1, 6, 6, &why);
+    CHECK(second && second->gpuAddress() == array->gpuAddress() + 6 * array->sliceBytes());
+    CHECK(!Texture::view(array, desc.format, TextureType::kCube, 0, 1, 7, 6, &why));
+    CHECK(!Texture::view(array, desc.format, TextureType::kCube, 0, 1, 0xffffffffu, 6, &why));
+    Kernel k = texFillLike();
+    auto& t = k.textures[0];
+    t.dim = kTexDimCube;
+    t.element = kElemFloat;
+    CHECK(has(refused(r, k, bind({}, {readOnly.get()})), "without shader-write usage"));
+    CHECK(has(refused(r, k, bind({}, {array.get()})), "type 6"));
+    t.isArray = 1;
+    CHECK(has(refused(r, k, bind({}, {cube.get()})), "type 5"));
+    CHECK(has(refused(r, k, bind({}, {array.get()})), "type 6"));
+    t.isArray = 0;
+    for (bool write : {true, false}) {
+        t.write = write;
+        t.read = !write;
+        auto* target = write ? cube.get() : readOnly.get();
+        auto stats = dispatched(r, k, bind({}, {target}));
+        CHECK_EQ(stats.lastDispatch.ibo.size(), size_t(1));
+        if (stats.lastDispatch.ibo.empty()) continue;
+        const auto& d = stats.lastDispatch.ibo[0];
+        CHECK_EQ(fieldOf(d.dword[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT), uint32_t(A6XX_TEX_2D));
+        CHECK_EQ(fieldOf(d.dword[5], A6XX_TEX_CONST_5_DEPTH__MASK, A6XX_TEX_CONST_5_DEPTH__SHIFT), 6u);
+        CHECK_EQ(uint64_t(fieldOf(d.dword[3], A6XX_TEX_CONST_3_ARRAY_PITCH__MASK, A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT))
+                     << A6XX_TEX_CONST_3_ARRAY_PITCH__SCALE, target->sliceBytes());
+        CHECK_EQ(d.dword[4], uint32_t(target->gpuAddress()));
+        CHECK_EQ(fieldOf(d.dword[0], A6XX_TEX_CONST_0_FMT__MASK, A6XX_TEX_CONST_0_FMT__SHIFT), uint32_t(FMT6_8_8_8_8_UNORM));
+    }
+    // Verify independent rows, guard the final face and leave face zero intact.
+    uint32_t pixel = 0;
+    for (uint32_t face = 0; face != 6; face++) {
+        pixel = 0xff000000u | (face * 40u << 16) | 0x0307u;
+        CHECK(cube->replaceSlices(0, 7, 3, face, 1, 1, 1, &pixel, 4, 4, &why));
+    }
+    CHECK(!cube->replaceSlices(0, 7, 3, 6, 1, 1, 1, &pixel, 4, 4, &why));
+    CHECK(!cube->readSlices(0, 7, 3, 0xffffffffu, 1, 1, 1, &pixel, 4, 4, &why));
+    for (uint32_t face = 0; face != 6; face++) {
+        CHECK(cube->readSlices(0, 7, 3, face, 1, 1, 1, &pixel, 4, 4, &why));
+        CHECK_EQ(pixel, 0xff000000u | (face * 40u << 16) | 0x0307u);
     }
 }
 
@@ -1321,6 +1517,58 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
         Encoded f(r, kernels::chain160_air, kGroups16, local, b, cut);
         CHECK(f.ok);
         CHECK(f.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) != size_t(-1));
+    }
+}
+
+// The UCHE is emptied before a dispatch's first load (compute::Options::invalidateFirst): CP_LOAD_STATE6's indirect loads
+// read through it, and between two submissions of one process nothing else empties it -- on hakios 16.5 a constant
+// buffer given the address of a freed one a kernel had read loaded the freed one's words (12-26). The twin: switched
+// off, the one invalidate left is the one after the loads, as before.
+TEST(a_dispatch_empties_the_uche_before_its_first_load) {
+    Rig r;
+    auto out = buffer(r, 4096, 0);
+    auto c = buffer(r, 64, 0);
+    const uint32_t local[3] = {64, 1, 1};
+    const Bindings b{{Binding{out.get(), 0}, Binding{c.get(), 0}}, {}, {}, {}};
+    auto invalidates = [](const Encoded& e) {
+        std::vector<size_t> at;
+        const auto& w = e.stream.words();
+        for (size_t i = 0; i < w.size();) {
+            pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_EVENT_WRITE && h.count >= 1 && (w[i + 1] & 0x7f) == a6xx::CACHE_INVALIDATE) {
+                at.push_back(i);
+            }
+            i += 1 + h.count;
+        }
+        return at;
+    };
+    {
+        Encoded e(r, kernels::fill_id_air, kGroups16, local, b);
+        CHECK(e.ok);
+        const std::vector<size_t> at = invalidates(e);
+        const size_t load = e.find(a6xx::CP_LOAD_STATE6_FRAG), wfi = e.find(a6xx::CP_WAIT_FOR_IDLE);
+        CHECK(load != size_t(-1));
+        CHECK_EQ(at.size(), size_t(2));
+        if (!at.empty()) {
+            CHECK(at[0] < wfi);
+            CHECK(wfi < load);
+        }
+        // and it still runs on the fake
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(kernels::fill_id_air, kGroups16, local, {Binding{out.get(), 0}, Binding{c.get(), 0}}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+    {
+        compute::Options off;
+        off.invalidateFirst = false;
+        Encoded e(r, kernels::fill_id_air, kGroups16, local, b, off);
+        CHECK(e.ok);
+        const std::vector<size_t> at = invalidates(e);
+        CHECK_EQ(at.size(), size_t(1));
+        if (!at.empty()) CHECK(at[0] > e.find(a6xx::CP_LOAD_STATE6_FRAG));
     }
 }
 

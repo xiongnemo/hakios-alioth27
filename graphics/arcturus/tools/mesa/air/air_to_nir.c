@@ -181,7 +181,7 @@ cond_const(struct air_ctx *c, nir_def *def, bool *val)
  */
 static struct air_global_plan *foldable_global_plan(struct air_ctx *c,
                                                     const struct air_value *v);
-static const char *function_constant_decl(struct air_ctx *c, unsigned index,
+static const char *function_constant_decl(const struct air_module *m, unsigned index,
                                           bool *required);
 
 /* -- translation-time slots ---------------------------------------------- */
@@ -466,7 +466,7 @@ val_is_pointerish(const struct air_val *v)
 static bool
 same_ptr(const struct air_ptr *a, const struct air_ptr *b)
 {
-   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image)
+   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image || a->local != b->local)
       return false;
    if (a->offset == b->offset)
       return true;
@@ -973,6 +973,138 @@ ptr_offset(struct air_ctx *c, struct air_ptr ptr)
    return ptr.offset ? ptr.offset : nir_imm_int(&c->b, 0);
 }
 
+/* Split a byte offset into a constant and at most one dynamic term. */
+static bool
+split_offset(nir_def *d, uint32_t *k, nir_def **rest, unsigned depth)
+{
+   if (nir_src_is_const(nir_src_for_ssa(d))) {
+      *k += (uint32_t)nir_src_as_uint(nir_src_for_ssa(d));
+      return true;
+   }
+   nir_instr *ins = d->parent_instr;
+   if (depth < 8 && ins->type == nir_instr_type_alu && nir_instr_as_alu(ins)->op == nir_op_iadd &&
+       d->num_components == 1) {
+      nir_alu_instr *add = nir_instr_as_alu(ins);
+      if (add->src[0].swizzle[0] == 0 && add->src[1].swizzle[0] == 0 &&
+          add->src[0].src.ssa->num_components == 1 && add->src[1].src.ssa->num_components == 1)
+         return split_offset(add->src[0].src.ssa, k, rest, depth + 1) &&
+                split_offset(add->src[1].src.ssa, k, rest, depth + 1);
+   }
+   if (*rest)
+      return false;   /* two parts known at run time */
+   *rest = d;
+   return true;
+}
+
+static bool
+multiple_of_16(nir_def *d)
+{
+   if (d->num_components != 1 || d->parent_instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(d->parent_instr);
+   if (nir_op_infos[alu->op].num_inputs != 2)
+      return false;
+   for (unsigned s = 0; s < 2; s++) {
+      if (!nir_src_is_const(alu->src[s].src))
+         continue;
+      uint64_t k = nir_src_comp_as_uint(alu->src[s].src, alu->src[s].swizzle[0]);
+      if (alu->op == nir_op_imul && k % 16 == 0)
+         return true;
+      if (alu->op == nir_op_ishl && s == 1 && (k & 31) >= 4)
+         return true;
+   }
+   return false;
+}
+
+/* A vector array keeps the channels of its elements together, so
+ * nir_shrink_vec_array_vars can drop the channels the shader never writes.
+ * The offset is relative to this individual array. A component that is not
+ * statically known uses a vector extract or insert at run time. */
+static nir_def *
+local_access(struct air_ctx *c, struct air_ptr ptr, nir_def *rel, unsigned comps, nir_def *store)
+{
+   nir_deref_instr *var = nir_build_deref_var(&c->b, ptr.local);
+   nir_def *words[NIR_MAX_VEC_COMPONENTS];
+   /* the words a store actually gives a value: an undef one (`store <4 x float> <float 1.0, float undef, ...>`,
+    * HLSLcc's way of writing .x alone) leaves the word as it was, which undef allows, and is no write for
+    * nir_shrink_vec_array_vars to keep a component for */
+   unsigned defined = 0;
+   for (unsigned i = 0; store && i < comps; i++) {
+      nir_scalar s = nir_scalar_resolved(store, i);
+      if (s.def->parent_instr->type != nir_instr_type_undef)
+         defined |= 1u << i;
+   }
+
+   if (!glsl_type_is_vector(glsl_get_array_element(ptr.local->type))) {
+      nir_def *w = nir_ushr_imm(&c->b, rel, 2);
+      for (unsigned i = 0; i < comps; i++) {
+         if (store && !(defined & (1u << i)))
+            continue;
+         nir_deref_instr *e = nir_build_deref_array(&c->b, var, nir_iadd_imm(&c->b, w, i));
+         if (store)
+            nir_store_deref(&c->b, e, nir_channel(&c->b, store, i), 0x1);
+         else
+            words[i] = nir_load_deref(&c->b, e);
+      }
+      return store ? NULL : nir_vec(&c->b, words, comps);
+   }
+
+   uint32_t k = 0;
+   nir_def *d = NULL;
+   if (split_offset(rel, &k, &d, 0) && (!d || multiple_of_16(d)) && k % 4 == 0) {
+      /* every word's component known: one access an element. Either part may be negative on its own (`arr[i - 1]`:
+       * i * 16 and -16) while their sum, inside the alloca, is not -- so the parts are divided signed, the constant
+       * one rounding down */
+      nir_def *base = d ? nir_ishr_imm(&c->b, d, 4) : NULL;
+      for (unsigned i = 0; i < comps;) {
+         int32_t byte = (int32_t)(k + 4 * i);
+         int32_t at = byte / 16 - (byte % 16 < 0);
+         unsigned first = ((uint32_t)byte >> 2) & 3;
+         unsigned n = MIN2(comps - i, 4 - first);
+         unsigned mask = (((defined >> i) & BITFIELD_MASK(n)) << first) & 0xf;
+         if (store && !mask) {
+            i += n;
+            continue;
+         }
+         nir_def *idx = base ? nir_iadd_imm(&c->b, base, (int64_t)at) : nir_imm_int(&c->b, at);
+         nir_deref_instr *e = nir_build_deref_array(&c->b, var, idx);
+         if (store) {
+            if (first == 0 && n == 4 && store->num_components == 4) {
+               nir_store_deref(&c->b, e, store, mask);   /* the value itself: a component it took from a load of
+                                                          * this element stays one NIR sees is not written */
+            } else {
+               nir_def *v[4];
+               for (unsigned j = 0; j < 4; j++)
+                  v[j] = j >= first && j < first + n ? nir_channel(&c->b, store, i + j - first)
+                                                     : nir_undef(&c->b, 1, 32);
+               nir_store_deref(&c->b, e, nir_vec(&c->b, v, 4), mask);
+            }
+         } else {
+            nir_def *v = nir_load_deref(&c->b, e);
+            for (unsigned j = 0; j < n; j++)
+               words[i + j] = nir_channel(&c->b, v, first + j);
+         }
+         i += n;
+      }
+      return store ? NULL : nir_vec(&c->b, words, comps);
+   }
+
+   /* a component known only at run time */
+   for (unsigned i = 0; i < comps; i++) {
+      if (store && !(defined & (1u << i)))
+         continue;
+      nir_def *w = nir_iadd_imm(&c->b, nir_ushr_imm(&c->b, rel, 2), i);
+      nir_deref_instr *e = nir_build_deref_array(&c->b, var, nir_ushr_imm(&c->b, w, 2));
+      nir_def *v = nir_load_deref(&c->b, e);
+      nir_def *comp = nir_iand_imm(&c->b, w, 3);
+      if (store)
+         nir_store_deref(&c->b, e, nir_vector_insert(&c->b, v, nir_channel(&c->b, store, i), comp), 0xf);
+      else
+         words[i] = nir_vector_extract(&c->b, v, comp);
+   }
+   return store ? NULL : nir_vec(&c->b, words, comps);
+}
+
 nir_def *
 air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
 {
@@ -1003,6 +1135,12 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       res = nir_load_shared(&c->b, comps, bits, off, .base = 0, .align_mul = align);
       break;
    case AIR_PTR_SCRATCH:
+      if (ptr.local) {
+         if (bits != 32 || comps > 4)
+            return air_error(c, "instruction: unsupported local array load"), NULL;
+         res = local_access(c, ptr, off, comps, NULL);
+         break;
+      }
       res = nir_load_scratch(&c->b, comps, bits, off, .align_mul = align);
       break;
    case AIR_PTR_CONSTANT_DATA:
@@ -1011,12 +1149,10 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       break;
    case AIR_PTR_FUNCTION_CONSTANT: {
       /* its value is known at pipeline creation, so the load is that value */
-      const struct air_constant_value *v = NULL;
-      for (unsigned i = 0; c->options && i < c->options->num_constants; i++)
-         if (c->options->constants[i].index == ptr.binding)
-            v = &c->options->constants[i];
+      const struct air_constant_binding *fc = &c->constant_bindings[ptr.binding];
+      const struct air_constant_value *v = fc->value;
       if (!v)
-         return air_error(c, "interface: function constant %u has no value", ptr.binding), NULL;
+         return air_error(c, "interface: function constant %u has no value", fc->index), NULL;
       /* READ, AND NOBODY SUPPLIED IT. air_module_function_constants registers
        * every constant a module DECLARES, with bits = 0 and supplied = false
        * (nir_air.h), so a load here answers zero whether or not a pipeline ever
@@ -1039,7 +1175,7 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
        */
       if (!v->supplied) {
          bool required = false;
-         const char *fcname = function_constant_decl(c, ptr.binding, &required);
+         const char *fcname = function_constant_decl(fc->module, fc->index, &required);
          /* SHORT ON PURPOSE. 70 of these appear over the corpus, one per
           * constant, and the row that matters is the name beside the number of
           * modules -- a census. Repeating what it means 70 times would bury
@@ -1048,7 +1184,7 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
           */
          air_note(c, "the function constant %s (index %u, %s) is read and no pipeline "
                      "supplied a value, so it was taken as zero",
-                  fcname ? fcname : "(unnamed)", ptr.binding,
+                  fcname ? fcname : "(unnamed)", fc->index,
                   required ? "i1 true, which Metal obliges a pipeline to supply"
                            : "i1 false, so absent is legal");
       }
@@ -1172,6 +1308,12 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
                        .align_mul = align);
       return true;
    case AIR_PTR_SCRATCH:
+      if (ptr.local) {
+         if (value->bit_size != 32 || comps > 4)
+            return air_error(c, "instruction: unsupported local array store");
+         local_access(c, ptr, off, comps, value);
+         return true;
+      }
       nir_store_scratch(&c->b, value, off, .align_mul = align,
                         .write_mask = BITFIELD_MASK(comps));
       return true;
@@ -1417,7 +1559,7 @@ translate_control_point_call(struct air_ctx *c, const struct air_inst *in)
  *        set itself (the members of what it points at follow, one deeper)
  *   T index count access used name type                         a texture
  *   S index count used name                                     a sampler
- *   G index size align name                                     threadgroup memory
+ *   G index size align name used access                         threadgroup memory
  *
  * count is the run of slots air.location_index gives (an array's length);
  * access is 0 read, 1 read-write, 2 write; used is 0 when the argument is
@@ -1552,6 +1694,10 @@ air_module_reflection(void *mem_ctx, const void *bitcode, size_t size, const cha
       ralloc_free(ctx);
       return -1;
    }
+   const struct air_function *fn = NULL;
+   if (entry->num_ops && entry->ops[0] && entry->ops[0]->kind == AIR_MD_VALUE &&
+       entry->ops[0]->value && entry->ops[0]->value->kind == AIR_VALUE_FUNCTION)
+      fn = (const struct air_function *)entry->ops[0]->value;
    const struct air_md *in_node = entry->num_ops > 2 ? entry->ops[2] : NULL;
    struct reflect_out o = { .len = 0, .cap = 256, .mem = mem_ctx };
    o.text = ralloc_size(mem_ctx, o.cap);
@@ -1572,8 +1718,20 @@ air_module_reflection(void *mem_ctx, const void *bitcode, size_t size, const cha
       }
       md_key_int(node, "air.arg_type_size", &bsize);
       md_key_int(node, "air.arg_type_align_size", &align);
-      md_key_int(node, "air.address_space", &as);
-      if (md_key(node, "air.indirect_buffer") >= 0 || md_key(node, "air.buffer") >= 0) {
+      /* A dynamic threadgroup allocation and a device buffer can legally share index
+       * zero. Match kernel lowering, including older AIR's pointer-only address space. */
+      uint64_t param = 0;
+      bool buffer = md_key(node, "air.buffer") >= 0;
+      if (!md_key_int(node, "air.address_space", &as) && buffer && fn && fn->args &&
+          md_int(node, 0, &param) && param < fn->num_args && fn->args[param].type &&
+          fn->args[param].type->kind == AIR_TYPE_POINTER)
+         as = fn->args[param].type->addrspace;
+      if ((buffer && as == 3) || md_key(node, "air.threadgroup") >= 0) {
+         reflect_append(&o.text, &o.len, &o.cap, o.mem, "G\t%llu\t%llu\t%llu\t%s\t%u\t%u\n",
+                        (unsigned long long)index, (unsigned long long)bsize,
+                        (unsigned long long)align, reflect_str(name), used, reflect_access(node));
+         count++;
+      } else if (md_key(node, "air.indirect_buffer") >= 0 || buffer) {
          bool set = md_key(node, "air.indirect_buffer") >= 0;
          uint64_t bs = 0;
          if (!bsize && md_key_int(node, "air.buffer_size", &bs))
@@ -1592,11 +1750,6 @@ air_module_reflection(void *mem_ctx, const void *bitcode, size_t size, const cha
       } else if (md_key(node, "air.sampler") >= 0) {
          reflect_append(&o.text, &o.len, &o.cap, o.mem, "S\t%llu\t%llu\t%u\t%s\n", (unsigned long long)index,
                         (unsigned long long)slots, used, reflect_str(name));
-         count++;
-      } else if (md_key(node, "air.threadgroup") >= 0) {
-         reflect_append(&o.text, &o.len, &o.cap, o.mem, "G\t%llu\t%llu\t%llu\t%s\n",
-                        (unsigned long long)index, (unsigned long long)bsize,
-                        (unsigned long long)align, reflect_str(name));
          count++;
       }
    }
@@ -1715,7 +1868,7 @@ enum air_sysval {
    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
-   AIR_SV_SIMDS_PER_TG, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
+   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1735,6 +1888,7 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.thread_index_in_threadgroup", AIR_SV_THREAD_INDEX_TG },
    { "air.threads_per_grid", AIR_SV_THREADS_PER_GRID },
    { "air.thread_index_in_simdgroup", AIR_SV_SIMD_LANE },
+   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
    { "air.simdgroup_index_in_threadgroup", AIR_SV_SIMD_INDEX },
    { "air.threads_per_simdgroup", AIR_SV_SIMD_WIDTH },
    /* [[thread_execution_width]]: Metal's older name for the same number, the
@@ -1748,9 +1902,44 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
    { "air.patch_id", AIR_SV_PATCH_ID },
 };
 
+/* Split a nonuniform dispatch only at complete threadgroup boundaries. Per
+ * axis, N is the requested extent, G = ceil(N / nominal), and S is the
+ * physical local size for this launch. On a split axis base_group holds
+ * B = N - S. Unsplit axes and indirect launches supply zero.
+ *
+ * For interior groups (G - 1) * S >= B. For a short last group this product
+ * is strictly smaller than B, and B is exactly its first thread. This test
+ * never overflows, unlike G * S > N. G = 1 works even if S < nominal. The
+ * hardware's own group id and local id start at zero in each launch. */
+static nir_def *
+split_grid_value(struct air_ctx *c, enum air_sysval sv)
+{
+   nir_builder *b = &c->b;
+   nir_def *groups = nir_load_num_workgroups(b);
+   nir_def *local = nir_load_workgroup_size(b);
+   nir_def *base = nir_load_base_workgroup_id(b, 32);
+   if (sv == AIR_SV_THREADS_PER_GRID)
+      return nir_bcsel(b, nir_ine_imm(b, base, 0), nir_iadd(b, base, local),
+                       nir_imul(b, groups, local));
+
+   nir_def *last = nir_iadd_imm(b, groups, -1);
+   nir_def *edge = nir_ult(b, nir_imul(b, last, local), base);
+   nir_def *zero = nir_imm_zero(b, 3, 32);
+   nir_def *group = nir_load_workgroup_id(b);
+   if (sv == AIR_SV_TG_POS_GRID)
+      return nir_iadd(b, group, nir_bcsel(b, edge, last, zero));
+
+   /* load_global_invocation_id would multiply base_group by the local size. */
+   nir_def *id = nir_iadd(b, nir_imul(b, group, local), nir_load_local_invocation_id(b));
+   return nir_iadd(b, id, nir_bcsel(b, edge, base, zero));
+}
+
 static nir_def *
 load_sysval(struct air_ctx *c, enum air_sysval sv)
 {
+   if (c->options && c->options->split_grid && c->nir->info.stage == MESA_SHADER_COMPUTE &&
+       (sv == AIR_SV_THREAD_POS_GRID || sv == AIR_SV_TG_POS_GRID || sv == AIR_SV_THREADS_PER_GRID))
+      return split_grid_value(c, sv);
    switch (sv) {
    case AIR_SV_VERTEX_ID: return nir_load_vertex_id(&c->b);
    /* Metal's instance id counts from the base instance, GL's does not */
@@ -1770,15 +1959,33 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
    case AIR_SV_THREADS_PER_GRID:
       return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
-   case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
-   case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
-   case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
+   case AIR_SV_SIMD_LANE:
+      if (c->info->matrix32)
+         return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 31);
+      return nir_load_subgroup_invocation(&c->b);
+   case AIR_SV_QUAD_LANE:
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+         return NULL;
+      return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
+   case AIR_SV_SIMD_INDEX:
+      if (c->info->matrix32)
+         return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 5);
+      return nir_load_subgroup_id(&c->b);
+   case AIR_SV_SIMD_WIDTH:
+      return c->info->matrix32 ? nir_imm_int(&c->b, 32) : nir_load_subgroup_size(&c->b);
    /* ir3 has this one and computes it rather than reading a register:
     * ir3_nir_lower_subgroup_id_cs turns load_num_subgroups into
     * 1 + ((threads_per_threadgroup - 1) >> the SIMD-width shift), which folds
     * to a constant whenever the workgroup size is one (ir3_nir.c).
     */
-   case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
+   case AIR_SV_SIMDS_PER_TG:
+      if (c->info->matrix32) {
+         nir_def *size = nir_load_workgroup_size(&c->b);
+         nir_def *xy = nir_imul(&c->b, nir_channel(&c->b, size, 0), nir_channel(&c->b, size, 1));
+         nir_def *count = nir_imul(&c->b, xy, nir_channel(&c->b, size, 2));
+         return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, count, 31), 5);
+      }
+      return nir_load_num_subgroups(&c->b);
    case AIR_SV_POSITION_IN_PATCH: return nir_load_tess_coord(&c->b);
    case AIR_SV_PATCH_ID: return nir_load_primitive_id(&c->b);
    }
@@ -1912,6 +2119,10 @@ static void
 add_varying(struct air_ctx *c, const char *name, unsigned slot, unsigned comps,
             const struct air_md *node)
 {
+   /* A missing linkage string can leave another metadata key immediately
+    * after the direction tag. In that case retain positional linkage. */
+   if (name && !strncmp(name, "air.", 4))
+      name = NULL;
    struct air_shader_info *info = c->info;
    info->varyings = reralloc(c->mem_ctx, info->varyings, struct air_varying,
                              info->num_varyings + 1);
@@ -2961,7 +3172,7 @@ translate_kernel_stage_in(struct air_ctx *c, const struct air_md *node, unsigned
                           "this fetch does not decode", (unsigned)loc, a->format);
 
    /* (at the top of the entry point, where the parameters are read) */
-   nir_def *gid = nir_load_global_invocation_id(&c->b, 32);
+   nir_def *gid = load_sysval(c, AIR_SV_THREAD_POS_GRID);
    nir_def *index;
    switch (l->step_function) {
    case 0: index = nir_imm_int(&c->b, 0); break;                        /* constant */
@@ -3191,15 +3402,19 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
-      /* A texture the shader writes is an image to Gallium, with its own
-       * binding space; one it only samples or reads is a sampler view.
-       */
+      /* A compute read of a cube by integer (x, y, face) needs an image load.
+       * A direction sample still uses the cube sampler. Restrict this rule to
+       * direct cube arguments: cube arrays have a different layer contract. */
+      const char *tn = md_key_str(node, "air.arg_type_name");
+      bool cube_read = c->nir->info.stage == MESA_SHADER_COMPUTE &&
+                       read && !sample && !write && tn && !strncmp(tn, "texturecube<", 12);
+      bool image = write || cube_read;
       struct air_ptr p = {
          .class = AIR_PTR_TEXTURE,
          .binding = index,
-         .is_image = write,
+         .is_image = image,
       };
-      struct air_resource *r = add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
+      struct air_resource *r = add_resource(c, image ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
                                             sample || read, write, param, node);
       c->params[param] = air_val_ptr(c, p);
       return note_computed_location(c, node, param, r);
@@ -3493,7 +3708,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       var->data.centroid = md_key(node, "air.centroid") >= 0;
       var->data.sample = md_key(node, "air.sample") >= 0;
       if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
-         add_varying(c, name, slot, air_nir_components(t), node);
+         add_varying(c, md_key_str(node, "air.fragment_input"), slot,
+                     air_nir_components(t), node);
       nir_def *loaded = nir_load_var(&c->b, var);
       if (io_is_boolean(t))
          loaded = nir_ine_imm(&c->b, loaded, 0);   /* see io_is_boolean */
@@ -3583,7 +3799,7 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       location = VARYING_SLOT_VIEWPORT;
    } else if (md_key(node, "air.vertex_output") >= 0) {
       location = VARYING_SLOT_VAR0 + (*next_varying)++;
-      add_varying(c, md_str(node, md_key(node, "air.vertex_output") + 1), location,
+      add_varying(c, md_key_str(node, "air.vertex_output"), location,
                   air_nir_components(t), node);
    } else {
       for (unsigned i = 0; i < node->num_ops; i++) {
@@ -3595,29 +3811,35 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
       return air_error(c, "interface: an output with no key this translator knows");
    }
 
-   /* An output whose type is not a number has no varying here, and until this
-    * was checked it got one anyway: an `air.clip_distance` output arrives as
-    * an ARRAY of float, and air_type_scalar has no answer for an array, so the
-    * varying was declared with whatever air_nir_bit_size made of that. NIR's
-    * own form is an output of several slots, which this frontend does not
-    * build, so it is refused by name instead.
-    *
-    * The length is in the message because it decides how much work closing
-    * this is, and the measured length is not the one the general case
-    * suggests: over all 86 of Resident Evil 4's modules that stop here --
-    * every one a vertex shader -- the member is `[1 x float]`, an array of
-    * exactly ONE, and Metal's own `air.arg_type_name` on the node says
-    * `float`. So there is no module in reach that declares two clip planes,
-    * and the shape that is actually in the way is an array of one, which is a
-    * scalar wearing a bracket. Closing that is two things and not one: this
-    * declaration would take the element type, and emit_return would have to
-    * store elems[0] of a one-element aggregate instead of skipping a field
-    * that is not an AIR_VAL_SSA -- which is what silently drops the plane
-    * today. It is left refused rather than half built, because a clip distance
-    * that is written to nothing is a shader that draws without the clipping it
-    * asked for, and nothing in this tree can check a vertex clip distance
-    * numerically.
-    */
+   /* AIR returns clip distances as a float array even for one plane. NIR's
+    * compact array packs four consecutive scalar distances per output slot.
+    * ir3 uses the size in shader_info to set the rasterizer's clip mask. */
+   if (location == VARYING_SLOT_CLIP_DIST0) {
+      uint64_t count = 0;
+      if (c->nir->info.stage != MESA_SHADER_VERTEX || c->nir->info.clip_distance_array_size ||
+          t->kind != AIR_TYPE_ARRAY || !t->elem || t->elem->kind != AIR_TYPE_FLOAT ||
+          t->count < 1 || t->count > 8)
+         return air_error(c, "interface: expected one vertex clip distance array of 1 to 8 floats");
+      if (md_key(node, "air.clip_distance_array_size") >= 0 &&
+          (!md_key_int(node, "air.clip_distance_array_size", &count) || count != t->count))
+         return air_error(c, "interface: clip distance metadata disagrees with the result array");
+
+      unsigned n = (unsigned)t->count;
+      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
+                                              glsl_array_type(glsl_float_type(), n, 0),
+                                              name ? name : "clip_distance");
+      var->data.location = location;
+      var->data.compact = true;
+      var->data.driver_location = c->nir->num_outputs;
+      c->nir->num_outputs += DIV_ROUND_UP(n, 4);
+      c->nir->info.clip_distance_array_size = n;
+      c->nir->info.outputs_written |= VARYING_BIT_CLIP_DIST0 | (n > 4 ? VARYING_BIT_CLIP_DIST1 : 0);
+      c->outputs[field].location = location;
+      c->outputs[field].var = var;
+      return true;
+   }
+
+   /* Other aggregate outputs still have no varying representation here. */
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -4442,7 +4664,7 @@ struct scratch_ptr {
 static bool
 scratch_const_offset(const struct air_val *p, uint64_t *off)
 {
-   if (!p || p->kind != AIR_VAL_PTR || p->ptr.class != AIR_PTR_SCRATCH)
+   if (!p || p->kind != AIR_VAL_PTR || p->ptr.class != AIR_PTR_SCRATCH || p->ptr.local)
       return false;
    if (!p->ptr.offset) {
       *off = 0;
@@ -4511,6 +4733,355 @@ alloca_gets_pointer(struct air_ctx *c, const struct air_inst *a)
       }
    }
    return false;
+}
+
+/* a load or store of this type: 32-bit numbers, one to four of them */
+static bool
+split_word_type(const struct air_type *t)
+{
+   if (t && t->kind == AIR_TYPE_VECTOR) {
+      if (t->count < 1 || t->count > 4)
+         return false;
+      t = t->elem;
+   }
+   return t && (t->kind == AIR_TYPE_FLOAT || (t->kind == AIR_TYPE_INT && t->bits == 32));
+}
+
+static const struct air_inst *
+split_root(struct hash_table *root, const struct air_value *v)
+{
+   struct hash_entry *e = v ? _mesa_hash_table_search(root, v) : NULL;
+   return e ? e->data : NULL;
+}
+
+/* the byte offset of v from its alloca when every getelementptr on the way has constant indices (gep_into's walk);
+ * false otherwise. For llvm.memcpy / llvm.memset, which carry no alignment the reader keeps: their 4-byte pieces
+ * (air_intrinsics.c) must start on a word of the local. */
+static bool
+split_const_offset(struct air_ctx *c, struct hash_table *root, const struct air_value *v, uint64_t *off,
+                   unsigned depth)
+{
+   const struct air_inst *in = air_value_as_inst(v);
+   if (!in || depth > 64)
+      return false;
+   if (in->op == AIR_OP_ALLOCA) {
+      *off = 0;
+      return true;
+   }
+   if (in->op == AIR_OP_CAST)
+      return split_const_offset(c, root, in->operands[0], off, depth + 1);
+   if (in->op != AIR_OP_GEP || in->num_operands < 2 || !split_root(root, in->operands[0]) ||
+       !split_const_offset(c, root, in->operands[0], off, depth + 1))
+      return false;
+   const struct air_type *t = in->aux_type;
+   uint64_t idx;
+   if (!air_const_uint(in->operands[1], &idx))
+      return false;
+   *off += idx * air_type_alloc_size(c->m, t);
+   for (unsigned i = 2; i < in->num_operands; i++) {
+      if (!air_const_uint(in->operands[i], &idx))
+         return false;
+      if (t->kind == AIR_TYPE_STRUCT) {
+         if (idx >= t->num_members)
+            return false;
+         *off += air_struct_member_offset(c->m, t, (unsigned)idx);
+         t = t->members[idx];
+      } else if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_VECTOR) {
+         *off += idx * (t->kind == AIR_TYPE_ARRAY ? air_type_alloc_size(c->m, t->elem)
+                                                  : MAX2(air_type_bit_size(t->elem) / 8, 1));
+         t = t->elem;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Adapted from the alioth split_locals pass. Make the decision before
+ * translating the first access. Propagate each alloca's origin through
+ * GEPs and bitcasts. Any pointer escape, merge, volatile access or non-word
+ * use leaves all accesses to that alloca on the original scratch path. */
+static void
+plan_local_arrays(struct air_ctx *c, const struct air_function *f)
+{
+   c->local_arrays = _mesa_pointer_set_create(c->mem_ctx);
+   /* value -> the alloca it is the address of, or an address into */
+   struct hash_table *root = _mesa_pointer_hash_table_create(NULL);
+   struct set *unfit = _mesa_pointer_set_create(NULL);
+   uint64_t total = 0;
+
+   for (unsigned bi = 0; bi < f->num_blocks; bi++)
+      for (unsigned i = 0; i < f->blocks[bi].num_insts; i++) {
+         const struct air_inst *in = f->blocks[bi].insts[i];
+         uint64_t count;
+         if (in->op != AIR_OP_ALLOCA || !air_const_uint(in->operands[0], &count))
+            continue;
+         uint64_t bytes = air_type_alloc_size(c->m, in->aux_type);
+         if (!bytes || count > UINT32_MAX / bytes)
+            continue;
+         total += count * bytes;
+         if (count == 1 && bytes <= 256 && bytes % 4 == 0 &&
+             in->aux_type->kind == AIR_TYPE_ARRAY && split_word_type(in->aux_type->elem) &&
+             MAX2(in->align, air_type_abi_align(c->m, in->aux_type)) >= 4)
+            _mesa_hash_table_insert(root, &in->base, (void *)in);
+      }
+   /* Smaller frames already go through scratchToLocal. */
+   if (total <= 256)
+      goto done;
+   /* the getelementptrs and pointer bitcasts of them, to a fixed point (the blocks' order is not the order of
+    * definition across a back edge) */
+   for (bool grew = true; grew;) {
+      grew = false;
+      for (unsigned bi = 0; bi < f->num_blocks; bi++)
+         for (unsigned i = 0; i < f->blocks[bi].num_insts; i++) {
+            const struct air_inst *in = f->blocks[bi].insts[i];
+            bool derives = in->op == AIR_OP_GEP ||
+                           (in->op == AIR_OP_CAST && in->sub == AIR_CAST_BITCAST && in->base.type &&
+                            in->base.type->kind == AIR_TYPE_POINTER);
+            if (!derives || !in->num_operands || _mesa_hash_table_search(root, &in->base))
+               continue;
+            const struct air_inst *r = split_root(root, in->operands[0]);
+            if (r) {
+               _mesa_hash_table_insert(root, &in->base, (void *)r);
+               grew = true;
+            }
+         }
+   }
+   /* every use of every such address */
+   for (unsigned bi = 0; bi < f->num_blocks; bi++)
+      for (unsigned i = 0; i < f->blocks[bi].num_insts; i++) {
+         const struct air_inst *in = f->blocks[bi].insts[i];
+         for (unsigned k = 0; k < in->num_operands; k++) {
+            const struct air_inst *r = split_root(root, in->operands[k]);
+            if (!r)
+               continue;
+            bool fit = false;
+            switch (in->op) {
+            case AIR_OP_GEP:
+               fit = k == 0;
+               break;
+            case AIR_OP_CAST:
+               fit = k == 0 && in->sub == AIR_CAST_BITCAST && in->base.type &&
+                     in->base.type->kind == AIR_TYPE_POINTER;
+               break;
+            case AIR_OP_LOAD:
+               fit = k == 0 && !in->is_volatile && split_word_type(in->base.type) && (!in->align || in->align >= 4);
+               break;
+            case AIR_OP_STORE:
+               fit = k == 1 && !in->is_volatile && split_word_type(in->operands[0]->type) &&
+                     (!in->align || in->align >= 4);
+               break;
+            case AIR_OP_CALL: {
+               const char *name = in->operands[0] ? in->operands[0]->name : NULL;
+               uint64_t at;
+               fit = k > 0 && name && !strncmp(name, "llvm.lifetime.", 14);
+               if (k > 0 && name && ((!strncmp(name, "llvm.memset.", 12) && k == 1) ||
+                                     (!strncmp(name, "llvm.memcpy.", 12) && (k == 1 || k == 2)))) {
+                  uint64_t bytes, vol;
+                  fit = in->num_operands == 5 && air_const_uint(in->operands[3], &bytes) && bytes % 4 == 0 &&
+                        air_const_uint(in->operands[4], &vol) && !vol &&
+                        split_const_offset(c, root, in->operands[k], &at, 0) && at % 4 == 0;
+               }
+               break;
+            }
+            default:
+               break;
+            }
+            if (!fit)
+               _mesa_set_add(unfit, r);
+         }
+      }
+   for (unsigned bi = 0; bi < f->num_blocks; bi++)
+      for (unsigned i = 0; i < f->blocks[bi].num_insts; i++) {
+         const struct air_inst *in = f->blocks[bi].insts[i];
+         if (in->op == AIR_OP_ALLOCA && split_root(root, &in->base) && !_mesa_set_search(unfit, in))
+            _mesa_set_add(c->local_arrays, in);
+      }
+done:
+   _mesa_hash_table_destroy(root, NULL);
+   _mesa_set_destroy(unfit, NULL);
+}
+
+static nir_variable *
+split_local(struct air_ctx *c, const struct air_inst *in, uint64_t size, unsigned align)
+{
+   if (!c->options || !c->options->split_locals || !c->fn || !c->b.impl->function->is_entrypoint ||
+       in->aux_type->kind != AIR_TYPE_ARRAY || !size || size > 256)
+      return NULL;
+   if (!c->local_arrays)
+      plan_local_arrays(c, c->fn);
+   if (!_mesa_set_search(c->local_arrays, in))
+      return NULL;
+   const struct air_type *e = in->aux_type->elem;
+   bool vec4 = e->kind == AIR_TYPE_VECTOR && (e->count == 3 || e->count == 4) &&
+               air_type_alloc_size(c->m, e) == 16 && align >= 16;
+   const struct glsl_type *type =
+      vec4 ? glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 4), (unsigned)(size / 16), 16)
+           : glsl_array_type(glsl_uint_type(), (unsigned)(size / 4), 4);
+   c->made_local_arrays = true;
+   return nir_local_variable_create(c->b.impl, type, in->base.name ? in->base.name : "air_local");
+}
+
+/* Only after splitting local arrays. A scalar index expression with a
+ * constant on either side of a commutative operation. Do not treat a
+ * swizzled vector as a scalar variable. */
+static nir_def *
+index_operand(nir_def *expr, nir_op op, uint32_t *k)
+{
+   if (expr->num_components != 1 || expr->bit_size != 32 || expr->parent_instr->type != nir_instr_type_alu)
+      return NULL;
+   nir_alu_instr *alu = nir_instr_as_alu(expr->parent_instr);
+   if (alu->op != op)
+      return NULL;
+   unsigned a = nir_src_is_const(alu->src[0].src) ? 0 : 1;
+   if (!nir_src_is_const(alu->src[a].src) || nir_src_is_const(alu->src[1 - a].src))
+      return NULL;
+   *k = nir_alu_src_as_uint(alu->src[a]);
+   nir_def *x = alu->src[1 - a].src.ssa;
+   return x->num_components == 1 ? x : NULL;
+}
+
+/* The local index is a scalar u32. Do not conflate two different
+ * components of a vector in a match. */
+static nir_alu_instr *
+index_alu(nir_def *d, nir_op op)
+{
+   if (d->num_components != 1 || d->parent_instr->type != nir_instr_type_alu)
+      return NULL;
+   nir_alu_instr *a = nir_instr_as_alu(d->parent_instr);
+   return a->op == op ? a : NULL;
+}
+
+/* Match (x > n-1) ? x-n : x (or the >= n spelling), unsigned. */
+static nir_def *
+index_wrap(nir_def *d, uint32_t n)
+{
+   nir_alu_instr *sel = index_alu(d, nir_op_bcsel);
+   if (!sel || d->bit_size != 32)
+      return NULL;
+   nir_def *x = sel->src[2].src.ssa;
+   uint32_t k = 0;
+   if (index_operand(sel->src[1].src.ssa, nir_op_iadd, &k) != x || k != 0u - n)
+      return NULL;
+   nir_def *cond = sel->src[0].src.ssa;
+   nir_alu_instr *lt = index_alu(cond, nir_op_ult), *ge = index_alu(cond, nir_op_uge);
+   if (lt && lt->src[1].src.ssa == x && nir_src_is_const(lt->src[0].src) && nir_alu_src_as_uint(lt->src[0]) == n - 1)
+      return x;
+   if (ge && ge->src[0].src.ssa == x && nir_src_is_const(ge->src[1].src) && nir_alu_src_as_uint(ge->src[1]) == n)
+      return x;
+   return NULL;
+}
+
+/* Bound an increment that is constant, selected from two constants,
+ * or a short sum of those. Saturate unknowns and overflowing sums. */
+static uint32_t
+index_step(nir_def *d, unsigned depth)
+{
+   if (d->num_components != 1 || d->bit_size != 32)
+      return UINT32_MAX;
+   if (d->parent_instr->type == nir_instr_type_load_const)
+      return nir_instr_as_load_const(d->parent_instr)->value[0].u32;
+   nir_alu_instr *sel = index_alu(d, nir_op_bcsel);
+   if (sel && nir_src_is_const(sel->src[1].src) && nir_src_is_const(sel->src[2].src))
+      return MAX2(nir_alu_src_as_uint(sel->src[1]), nir_alu_src_as_uint(sel->src[2]));
+   nir_alu_instr *add = index_alu(d, nir_op_iadd);
+   if (add && depth) {
+      uint64_t sum = index_step(add->src[0].src.ssa, depth - 1);
+      sum += index_step(add->src[1].src.ssa, depth - 1);
+      return MIN2(sum, UINT32_MAX);
+   }
+   return UINT32_MAX;
+}
+
+/* An initial x % n and steps in [0,n] keep a circular index below n:
+ * the sum is below 2*n, and one conditional subtraction restores the
+ * invariant. Check the entire recurrence before removing any extra
+ * wraps. Stop on unfamiliar arithmetic or an overly long chain. */
+static bool
+shorten_index_wraps(nir_builder *b, nir_instr *instr, void *unused)
+{
+   (void)b;
+   (void)unused;
+   if (instr->type != nir_instr_type_phi)
+      return false;
+   nir_phi_instr *phi = nir_instr_as_phi(instr);
+   if (phi->def.bit_size != 32 || phi->def.num_components != 1)
+      return false;
+   uint32_t n = 0;
+   nir_def *d = NULL;
+   nir_foreach_phi_src(src, phi) {
+      nir_alu_instr *mod = index_alu(src->src.ssa, nir_op_umod);
+      if (!n && mod && nir_src_is_const(mod->src[1].src)) {
+         n = nir_alu_src_as_uint(mod->src[1]);
+         if (!n || n > UINT32_MAX / 2)
+            return false;
+      } else if (!d) {
+         d = src->src.ssa;
+      } else {
+         return false;
+      }
+   }
+   if (!n || !d)
+      return false;
+   nir_def *redundant[64];
+   unsigned count = 0, budget = 256;
+   while (d != &phi->def) {
+      nir_def *x = index_wrap(d, n);
+      if (!x || !budget--)
+         return false;
+      if (index_wrap(x, n)) {
+         if (count == ARRAY_SIZE(redundant))
+            return false;
+         redundant[count++] = d;
+      } else {
+         uint32_t limit = n;
+         nir_alu_instr *add;
+         while ((add = index_alu(x, nir_op_iadd))) {
+            unsigned i = index_step(add->src[0].src.ssa, 1) <= limit ? 0 : 1;
+            uint32_t step = index_step(add->src[i].src.ssa, 1);
+            if (!budget-- || step > limit)
+               return false;
+            limit -= step;
+            x = add->src[1 - i].src.ssa;
+         }
+      }
+      d = x;
+   }
+   for (unsigned i = 0; i < count; ++i)
+      nir_def_rewrite_uses(redundant[i], index_alu(redundant[i], nir_op_bcsel)->src[2].src.ssa);
+   return count != 0;
+}
+
+static bool
+shorten_index_math(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   if (alu->op != nir_op_iand && alu->op != nir_op_imul)
+      return false;
+   uint32_t k, n;
+   nir_def *x = index_operand(&alu->def, alu->op, &k);
+   if (!x)
+      return false;
+   nir_def *result;
+   b->cursor = nir_before_instr(&alu->instr);
+   if (alu->op == nir_op_iand) {
+      /* Reduce an addend modulo a power of two before CSE. A loop's
+       * (i + 5) & 3 and (i + 1) & 3 then share both index and lane tests.
+       * Keep a shared add intact and never reduce through a sparse mask. */
+      nir_def *v = index_operand(x, nir_op_iadd, &n);
+      if (!v || !k || (k & (k + 1u)) || n == (n & k) || !list_is_singular(&x->uses))
+         return false;
+      result = nir_iand_imm(b, nir_iadd_imm(b, v, n & k), k);
+   } else {
+      /* An index step scaled by a single bit is either k or zero. On
+       * A6xx the general multiply becomes a low multiply and a high mad.
+       * Leave shifts and negation alone. */
+      if (!index_operand(x, nir_op_iand, &n) || n != 1 || !(k & (k - 1u)) || k == UINT32_MAX)
+         return false;
+      result = nir_bcsel(b, nir_ine_imm(b, x, 0), nir_imm_intN_t(b, k, 32), nir_imm_int(b, 0));
+   }
+   nir_def_rewrite_uses(&alu->def, result);
+   nir_instr_remove(&alu->instr);
+   return true;
 }
 
 static bool
@@ -4827,6 +5398,16 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
 
       uint64_t size = air_type_alloc_size(c->m, in->aux_type) * count;
       unsigned align = MAX2(in->align, air_type_abi_align(c->m, in->aux_type));
+      nir_variable *local = split_local(c, in, size, align);
+      if (local) {
+         struct air_ptr p = {
+            .class = AIR_PTR_SCRATCH,
+            .pointee = in->aux_type,
+            .local = local,
+         };
+         air_set(c, &in->base, air_val_ptr(c, p));
+         return true;
+      }
       c->scratch_size = ALIGN_POT(c->scratch_size, MAX2(align, 1));
       struct air_ptr p = {
          .class = AIR_PTR_SCRATCH,
@@ -5120,6 +5701,24 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       for (unsigned i = 0; i < v->num_elems; i++) {
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
+         /* Each plane is a separate scalar store. Silently skipping the aggregate
+          * as an undefined field would leave clipping disabled. */
+         nir_variable *var = c->outputs[i].var;
+         if (var->data.compact && var->data.location == VARYING_SLOT_CLIP_DIST0) {
+            const struct air_val *arr = v->elems[i];
+            unsigned n = glsl_get_length(var->type);
+            if (!arr || arr->kind != AIR_VAL_AGG || arr->num_elems != n)
+               return air_error(c, "interface: missing clip distance array");
+            nir_deref_instr *base = nir_build_deref_var(&c->b, var);
+            for (unsigned j = 0; j < n; j++) {
+               const struct air_val *plane = arr->elems[j];
+               if (!plane || plane->kind != AIR_VAL_SSA || plane->def->num_components != 1 ||
+                   plane->def->bit_size != 32 || plane->def->parent_instr->type == nir_instr_type_undef)
+                  return air_error(c, "interface: missing float clip distance %u", j);
+               nir_store_deref(&c->b, nir_build_deref_array_imm(&c->b, base, j), plane->def, 1);
+            }
+            continue;
+         }
          /* A POSITION left undefined: Metal's own specialiser makes such a vertex
           * function of VFX's custom_mesh_vert for a mesh with no positions
           * (has_vertex_position false) -- the 11 696 bytes it hands the driver
@@ -5209,7 +5808,7 @@ static void materialise_globals(struct air_ctx *c);
  * shader is built from several, so these run once for each of them rather than
  * once for the shader (stitch_graph below).
  */
-static void plan_globals(struct air_ctx *c);
+static void plan_globals(struct air_ctx *c, const struct air_constant_scope *scope);
 static void run_static_initializers(struct air_ctx *c);
 
 /* Does this value hold a pointer anywhere inside it? */
@@ -5650,7 +6249,10 @@ linked_prepare_all(struct air_ctx *c)
       struct air_global_plan *saved_plan = c->global_plan;
       c->m = lf->m;
       c->global_plan = NULL;
-      plan_globals(c);
+      /* Bind before static initializers run. translate_callee reuses this
+       * plan, including on nested calls, without changing the caller's options.
+       */
+      plan_globals(c, c->options->linked_constants ? &c->options->linked_constants[i] : NULL);
       lf->plan = c->global_plan;
       /* its globals as values before its static initialisers read them, as the
        * entry point's are (VFX's vfx::curves::spline::filled_* read a function
@@ -6581,7 +7183,7 @@ stitch_prepare(struct air_ctx *c, struct stitch_fn *sf, const char *name,
    struct air_global_plan *saved_plan = c->global_plan;
    c->m = sf->m;
    c->global_plan = NULL;
-   plan_globals(c);
+   plan_globals(c, NULL);
    sf->plan = c->global_plan;
    if (!c->error[0])
       materialise_globals(c);         /* (what the initialisers read: linked_prepare_all) */
@@ -6858,19 +7460,10 @@ stitch_graph(struct air_ctx *c)
  * back edge is then stored when the edge is, and checked to name the same
  * resource there (the phi stores below), not assumed to.
  *
- * `live` is why this is sound rather than optimistic: the blocks are
- * walked in reverse post order, so an operand coming in over a BACK edge has
- * not been translated yet. Skipping an operand merely because it is missing
- * would accept a loop-carried pointer by ignoring the edge that changes it, so
- * a missing operand from a live block is a refusal and only an edge the entry
- * cannot take at all is passed over.
- *
- * `live` is narrower than CFG reachability and that is the point: a block
- * reached only through a branch whose condition is decided while translating
- * is not entered, so a phi between two different resources has ONE operand
- * and resolves. That is how a shader specialised on its function constants
- * gets through here (translate_body, and components/metal/docs/air.md section 3), and nothing
- * about this function had to change for it -- only what it is told is live.
+ * A predecessor later in reverse postorder may be a loop latch. It may
+ * supply an offset even before any path into that block has been translated.
+ * Only exclude predecessors already skipped or pruned by a folded branch.
+ * Keep the final resource check until the back edge is known.
  */
 /* An `undef` or `poison` operand: the phi may be anything over that edge, so
  * it is whatever its other operands name. LLVM leaves one when it splits a
@@ -6910,16 +7503,25 @@ same_place(const struct air_ptr *a, const struct air_ptr *b)
    return a->class == b->class && a->binding == b->binding && a->is_image == b->is_image;
 }
 
+/* Check the same edge when choosing a resource and when storing its offset.
+ * A predecessor with a folded terminator survives even if this edge does not. */
 static bool
-resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const bool *live,
+phi_edge_possible(const struct air_block *pred, const bool *possible,
+                  const int *taken_succ, unsigned target)
+{
+   if (!pred || !possible[pred->index])
+      return false;
+   int taken = taken_succ[pred->index];
+   return taken < 0 || taken == (int)target;
+}
+
+static bool
+resolve_pointer_phi_places(struct air_ctx *c, const struct air_inst *in, const bool *possible,
                            const int *taken_succ, unsigned my_block)
 {
    struct ptr_phi *pp = rzalloc(c->mem_ctx, struct ptr_phi);
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
-         continue;
-      int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)my_block)
+      if (!phi_edge_possible(in->targets[k], possible, taken_succ, my_block))
          continue;
       if (undef_operand(in->operands[k]))
          continue;
@@ -6986,27 +7588,14 @@ store_pointer_phi_places(struct air_ctx *c, const struct ptr_phi *pp, const stru
 }
 
 static bool
-resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
+resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *possible,
                     const int *taken_succ, unsigned my_block)
 {
    struct air_val *first = NULL;
    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
    bool nullable = false;  /* an operand that is `null` */
    for (unsigned k = 0; k < in->num_operands; k++) {
-      if (!in->targets[k] || !live[in->targets[k]->index])
-         continue;
-      /* AND THE EDGE, not just the block. A block whose branch folded still
-       * EXECUTES -- it is live -- but one of its two edges does not exist, and
-       * a phi on the far side of the one that does not must not count the
-       * operand arriving over it. Getting this wrong is not academic: it is
-       * exactly what the fifteen texture phis of fixed_frag_lph_cph look like,
-       * where `br i1 %144, label %null, label %join` folds to the null side
-       * and `%join`'s phi still saw an operand from the branching block. The
-       * refusal then said "a phi between pointers that name different places"
-       * about a shader that names one.
-       */
-      int taken = taken_succ[in->targets[k]->index];
-      if (taken >= 0 && taken != (int)my_block)
+      if (!phi_edge_possible(in->targets[k], possible, taken_succ, my_block))
          continue;
       if (undef_operand(in->operands[k]))
          continue;
@@ -7036,7 +7625,7 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
          first = v;
       else if (first->ptr.class != v->ptr.class || first->ptr.binding != v->ptr.binding ||
                first->ptr.is_image != v->ptr.is_image)
-         return resolve_pointer_phi_places(c, in, live, taken_succ, my_block);
+         return resolve_pointer_phi_places(c, in, possible, taken_succ, my_block);
       else if (!same_ptr(&first->ptr, &v->ptr))
          carried = true;
    }
@@ -7249,10 +7838,20 @@ translate_body(struct air_ctx *c)
    for (unsigned i = 0; i < f->num_blocks; i++)
       taken_succ[i] = -1;
 
+   /* live[] answers whether a block has been entered yet. At a loop header
+    * its latch can still be unseen, e.g. two nested loops walking a matrix.
+    * A pointer phi must carry that edge's offset, or every iteration reads
+    * the first tile. Keep unseen CFG predecessors possible until visited. */
+   bool *possible = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
+   for (unsigned oi = 0; oi < num_order; oi++)
+      possible[order[oi]] = true;
+
    for (unsigned oi = 0; oi < num_order; oi++) {
       unsigned bi = order[oi];
-      if (!live[bi])
+      if (!live[bi]) {
+         possible[bi] = false;
          continue;
+      }
       const struct air_block *blk = &f->blocks[bi];
       nir_block *nb = nir_block_of(c, blk);
       c->b.cursor = nir_after_block(nb);
@@ -7263,7 +7862,7 @@ translate_body(struct air_ctx *c)
          if (in->op != AIR_OP_PHI)
             continue;
          if (in->base.type->kind == AIR_TYPE_POINTER) {
-            if (!resolve_pointer_phi(c, in, live, taken_succ, bi))
+            if (!resolve_pointer_phi(c, in, possible, taken_succ, bi))
                return false;
             continue;
          }
@@ -7462,6 +8061,8 @@ translate_body(struct air_ctx *c)
 
    /* the phi stores, now that every value exists */
    for (unsigned bi = 0; bi < f->num_blocks; bi++) {
+      if (!live[bi])
+         continue;
       const struct air_block *blk = &f->blocks[bi];
       for (unsigned i = 0; i < blk->num_insts; i++) {
          const struct air_inst *in = blk->insts[i];
@@ -7470,6 +8071,8 @@ translate_body(struct air_ctx *c)
          struct hash_entry *pe2 = c->ptr_phis ? _mesa_hash_table_search(c->ptr_phis, in) : NULL;
          if (pe2) {
             for (unsigned k = 0; k < in->num_operands; k++) {
+               if (!phi_edge_possible(in->targets[k], live, taken_succ, bi))
+                  continue;
                struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
                if (!ce || undef_operand(in->operands[k]))
                   continue;
@@ -7485,6 +8088,8 @@ translate_body(struct air_ctx *c)
          if (!re)
             continue; /* a phi in an unreachable block, or one of pointers */
          for (unsigned k = 0; k < in->num_operands; k++) {
+            if (!phi_edge_possible(in->targets[k], live, taken_succ, bi))
+               continue;
             struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
             if (!ce)
                continue; /* an edge from a block the entry cannot reach */
@@ -7571,9 +8176,9 @@ function_constant_index(struct air_ctx *c, const struct air_global *g)
  * node cannot grow an operand.
  */
 static const char *
-function_constant_decl(struct air_ctx *c, unsigned index, bool *required)
+function_constant_decl(const struct air_module *m, unsigned index, bool *required)
 {
-   const struct air_named_md *n = named_md(c->m, "air.function_constants");
+   const struct air_named_md *n = named_md(m, "air.function_constants");
    for (unsigned i = 0; i < (n ? n->num_ops : 0); i++) {
       const struct air_md *node = n->ops[i];
       if (!node || node->kind != AIR_MD_NODE)
@@ -7946,8 +8551,16 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
 }
 
 static void
-plan_globals(struct air_ctx *c)
+plan_globals(struct air_ctx *c, const struct air_constant_scope *scope)
 {
+   const struct air_constant_value *constants = scope ? scope->constants :
+      (c->options ? c->options->constants : NULL);
+   const unsigned count = scope ? scope->num_constants : (c->options ? c->options->num_constants : 0);
+   if (count && !constants) {
+      air_error(c, "interface: missing function constant array");
+      return;
+   }
+
    c->global_plan = rzalloc_array(c->mem_ctx, struct air_global_plan,
                                   MAX2(c->m->num_globals, 1));
    for (unsigned i = 0; i < c->m->num_globals; i++) {
@@ -7970,8 +8583,22 @@ plan_globals(struct air_ctx *c)
                          "function constant");
             return;
          }
+         /* Resolve in the declaring module once. A missing declaration
+          * answers false to is_function_constant_defined and is diagnosed
+          * only on a load, as with the entry point's constants.
+          */
+         const struct air_constant_value *value = NULL;
+         for (unsigned k = 0; k < count; k++)
+            if (constants[k].index == (unsigned)idx)
+               value = &constants[k];
+
          pl->class = AIR_PTR_FUNCTION_CONSTANT;
-         pl->binding = idx;
+         pl->binding = c->num_constant_bindings++;
+         c->constant_bindings = reralloc(c->mem_ctx, c->constant_bindings,
+                                         struct air_constant_binding, c->num_constant_bindings);
+         c->constant_bindings[pl->binding] = (struct air_constant_binding){
+            .module = c->m, .index = (unsigned)idx, .value = value,
+         };
       } else if (!strncmp(name, "__air_sampler_state", 19)) {
          /* A sampler the shader declares itself. It needs a real index, not a
           * sentinel: the Adreno's texture instruction holds the sampler in a
@@ -8387,6 +9014,63 @@ keep_info(void *mem_ctx, struct air_shader_info *info)
    info->entry_point = ralloc_strdup(mem_ctx, info->entry_point);
 }
 
+/* Matrix intrinsics use a 64-element AIR container, two values per
+ * invocation. Only handle containers confined to those intrinsics:
+ * generic vector operations (including phi) cannot carry 64 NIR lanes.
+ * Do this before translating parameters, which already need the width. */
+static bool
+prepare_matrix_kernel(struct air_ctx *c, const struct air_function *entry)
+{
+   bool declared = false;
+   for (unsigned i = 0; i < c->m->num_functions; i++) {
+      const struct air_function *f = c->m->functions[i];
+      if (f->is_declaration && f->base.name && !strncmp(f->base.name, "air.simdgroup_matrix_8x8_", 25)) {
+         declared = true;
+         break;
+      }
+   }
+   if (!declared)
+      return true;
+   /* An unused library helper must not change the width of an ordinary
+    * kernel. Follow direct calls from this entry, at most once per body. */
+   const struct air_function **work = ralloc_array(c->mem_ctx, const struct air_function *, c->m->num_functions);
+   struct hash_table *seen = _mesa_pointer_hash_table_create(c->mem_ctx);
+   unsigned size = 1;
+   work[0] = entry;
+   _mesa_hash_table_insert(seen, entry, seen);
+   for (unsigned i = 0; i < size; i++) {
+      const struct air_function *f = work[i];
+      for (unsigned j = 0; j < f->num_blocks; j++) {
+         const struct air_block *block = &f->blocks[j];
+         for (unsigned k = 0; k < block->num_insts; k++) {
+            const struct air_inst *in = block->insts[k];
+            if (in->op == AIR_OP_CALL && in->num_operands && in->operands[0]->kind == AIR_VALUE_FUNCTION) {
+               const struct air_function *callee = (const struct air_function *)in->operands[0];
+               if (callee->base.name && !strncmp(callee->base.name, "air.simdgroup_matrix_8x8_", 25)) {
+                  if (c->nir->info.stage != MESA_SHADER_COMPUTE)
+                     return air_error(c, "intrinsic: simdgroup_matrix outside a compute shader");
+                  c->info->matrix32 = true;
+                  continue;
+               }
+               if (!callee->is_declaration && !_mesa_hash_table_search(seen, callee)) {
+                  if (size >= c->m->num_functions)
+                     return air_error(c, "instruction: matrix call outside the module");
+                  work[size++] = callee;
+                  _mesa_hash_table_insert(seen, callee, seen);
+               }
+            }
+            for (unsigned n = 0; n <= in->num_operands; n++) {
+               const struct air_value *v = n ? in->operands[n - 1] : &in->base;
+               const struct air_type *t = v ? v->type : NULL;
+               if (t && t->kind == AIR_TYPE_VECTOR && t->count == 64)
+                  return air_error(c, "instruction: simdgroup_matrix container used outside a matrix intrinsic");
+            }
+         }
+      }
+   }
+   return true;
+}
+
 nir_shader *
 air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_point,
            const struct air_to_nir_options *options,
@@ -8518,6 +9202,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
 
    c.info->stage = stage;
    c.info->entry_point = fn->base.name;
+   if (!prepare_matrix_kernel(&c, fn))
+      goto interface_read;
 
    /* the outputs: fields of the returned struct, in order. A wrapped library
     * function has none of this: its result is a value the wrapper stores to a
@@ -8571,7 +9257,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    }
 
    if (!c.error[0])
-      plan_globals(&c);
+      plan_globals(&c, NULL);
    if (!c.error[0]) {
       unsigned n = 0;
       for (unsigned i = 0; i < ARRAY_SIZE(c.tg_params_plus1); i++)
@@ -8725,6 +9411,19 @@ interface_read:
       NIR_PASS(_, c.nir, nir_lower_var_copies);
       NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, c.nir, nir_opt_dce);
+   }
+
+   if (c.made_local_arrays) {
+      /* Make a reload of the same element visible before shrinking
+       * partially written vectors, then drop dead temporaries. */
+      NIR_PASS(_, c.nir, nir_copy_prop);
+      NIR_PASS(_, c.nir, nir_shader_alu_pass, shorten_index_math, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, c.nir, nir_shader_instructions_pass, shorten_index_wraps, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, c.nir, nir_opt_cse);
+      NIR_PASS(_, c.nir, nir_opt_dce);
+      NIR_PASS(_, c.nir, nir_shrink_vec_array_vars, nir_var_function_temp);
+      NIR_PASS(_, c.nir, nir_opt_dce);
+      NIR_PASS(_, c.nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
    }
 
    nir_index_ssa_defs(nir_shader_get_entrypoint(c.nir));

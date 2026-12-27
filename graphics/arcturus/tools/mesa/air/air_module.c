@@ -52,6 +52,7 @@ enum {
    MODULE_CODE_VSTOFFSET = 13,
    MODULE_CODE_SOURCE_FILENAME = 16,
    MODULE_CODE_HASH = 17,
+   MODULE_CODE_GUIDLIST = 20,
 };
 
 /* type records */
@@ -2178,6 +2179,10 @@ read_module_block(struct reader *r)
          if (!read_function_record(r, &e))
             return false;
          break;
+      /* LLVM 23's GUIDLIST is a module index, not a declaration. It consumes
+       * no value IDs. The entry points and references come from the same
+       * FUNCTION, metadata and string-table records as before. */
+      case MODULE_CODE_GUIDLIST:
       case MODULE_CODE_VSTOFFSET:
       case MODULE_CODE_HASH:
       case MODULE_CODE_GCNAME:

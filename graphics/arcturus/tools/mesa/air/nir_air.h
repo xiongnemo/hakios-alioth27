@@ -443,6 +443,9 @@ struct air_shader_info {
     * runtime_address_bindings[k], 0 when nothing is bound there. */
    unsigned num_runtime_addresses;
    unsigned runtime_address_bindings[8];
+
+   /* An 8x8 SIMD-group matrix spans two elements on each of 32 lanes. */
+   bool matrix32;
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
@@ -474,6 +477,12 @@ struct air_constant_value {
     * "nothing was supplied", which is the truth about it.
     */
    bool supplied;
+};
+
+/* A single function's declarations and the values supplied for them. */
+struct air_constant_scope {
+   const struct air_constant_value *constants;
+   unsigned num_constants;
 };
 
 /* -- function stitching ----------------------------------------------------
@@ -634,6 +643,19 @@ struct air_to_nir_options {
     * air.simd_ballot), and the layout of a set is in the metadata alone.
     */
    bool interface_only;
+
+   /* Arcturus dispatchThreads: physical workgroups have their actual size. The
+    * driver supplies the whole grid's group count and an axis correction in
+    * ir3's base_group for launches covering only part of a nonuniform grid. */
+   bool split_grid;
+
+   /* Keep independent, non-escaping small arrays addressable by ir3. */
+   bool split_locals;
+
+   /* One complete scope per linked function, in linked[] order. An empty
+    * scope supplies nothing. NULL keeps the legacy shared entry-point scope.
+    */
+   const struct air_constant_scope *linked_constants;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may

@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -30,6 +31,8 @@
 #include "fixtures/tri_dbuf_fs_bc.hpp"
 #include "fixtures/tri_dwrite_fs_bc.hpp"
 #include "fixtures/tri_color_fs_air.hpp"
+#include "fixtures/tri_attr_vs_bc.hpp"
+#include "fixtures/tri_color_fs_bc.hpp"
 #include "fixtures/tri_color_vs_air.hpp"
 #include "fixtures/tri_flat_fs_air.hpp"
 #include "fixtures/tri_cflat_fs_air.hpp"
@@ -41,6 +44,12 @@
 #include "fixtures/tri_dpos_vs_air.hpp"
 #include "fixtures/tri_flat_vs_air.hpp"
 #include "arcturus-engine/a6xx.hpp"
+#ifdef ARCTURUS_ENGINE_MESA
+#include "air_module.h"
+#include "nir.h"
+#include "nir_air.h"
+#include "util/ralloc.h"
+#endif
 #include "test.hpp"
 
 using namespace arcturus::engine;
@@ -220,6 +229,59 @@ TEST(a_pointer_phi_into_one_buffer_compiles) {
     if (k) CHECK_EQ(k->kernel.numSsbos, 2u);
 }
 
+#ifdef ARCTURUS_ENGINE_MESA
+// ptr_phi's back edge comes from the header itself. A separate latch is not yet known
+// live at the header. Check the actual load offset and the recurrence after register
+// lowering, before ir3 can unroll the loop. A frozen pointer was still compilable.
+TEST(a_pointer_phi_advances_over_a_separate_loop_latch) {
+    const auto bc = bitcodeOf("ptr_latch");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why);
+    CHECK(k != nullptr);
+    if (!k) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    nir_shader_compiler_options compiler{};
+    air_to_nir_options options{};
+    air_shader_info info{};
+    const char* error = nullptr;
+    glsl_type_singleton_init_or_ref();
+    void* mem = ralloc_context(nullptr);
+    nir_shader* shader = air_to_nir(mem, bc.data(), bc.size(), nullptr, &options, &compiler, &info, &error);
+    CHECK(shader != nullptr);
+    unsigned loads = 0, initial = 0, steps = 0;
+    if (shader) {
+        nir_lower_reg_intrinsics_to_ssa(shader);
+        nir_opt_constant_folding(shader);
+        nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const auto* in = nir_instr_as_intrinsic(instr);
+                if (in->intrinsic != nir_intrinsic_load_ssbo) continue;
+                ++loads;
+                nir_def* offset = in->src[1].ssa;
+                if (offset->parent_instr->type != nir_instr_type_phi) continue;
+                nir_foreach_phi_src(src, nir_instr_as_phi(offset->parent_instr)) {
+                    if (nir_src_is_const(src->src) && nir_src_as_uint(src->src) == 0) ++initial;
+                    if (src->src.ssa->parent_instr->type != nir_instr_type_alu) continue;
+                    const auto* add = nir_instr_as_alu(src->src.ssa->parent_instr);
+                    if (add->op == nir_op_iadd && add->src[0].src.ssa == offset &&
+                        nir_src_is_const(add->src[1].src) && nir_src_as_uint(add->src[1].src) == 32) ++steps;
+                }
+            }
+        }
+    }
+    ralloc_free(mem);
+    glsl_type_singleton_decref();
+    CHECK_EQ(loads, 1u);
+    CHECK_EQ(initial, 1u);
+    CHECK_EQ(steps, 1u);
+}
+#endif
+
 // The three texture kernels: the fixture writer's walk of the NIR (tools/mesa/ir3-dump.patch) and the core's
 // (src/compiler.cpp) must name the same slots, dimensions, element classes, widths and samplers, or the dispatch
 // would bind a kernel compiled on the phone otherwise than the one the fixture describes
@@ -308,6 +370,53 @@ const Resource* resourceAt(const CompiledKernel& k, Resource::Kind kind, uint32_
     return nullptr;
 }
 }  // namespace
+
+TEST(compiler_reads_and_writes_cube_faces_as_images) {
+    if (!hasCompiler()) return;
+    auto k = compiled("tex_cube_copy");
+    CHECK(k != nullptr);
+    if (!k) return;
+    CHECK_EQ(k->kernel.numTextureSlots, 0u);
+    CHECK(resourceAt(*k, Resource::kImage, 0));
+    CHECK(resourceAt(*k, Resource::kImage, 1));
+    for (unsigned i = 0; i < 2; i++) {
+        const auto& t = k->kernel.textures[i];
+        CHECK(t.kind == kTexImage && t.dim == kTexDimCube && !t.isArray);
+        CHECK(t.element == kElemFloat && t.bits == 32);
+        CHECK(t.write == (i == 0) && t.read == (i == 1));
+    }
+}
+
+// A path renderer can read three attachments after four ordinary texture bindings.
+// Deliberately declare them 0, 2, 1, so assigning the saved colours by slot order would swap
+// a half4 and a float2. The render packet tests cover the translation from slots to pitches.
+TEST(compiler_mixed_fetch_preserves_input_slots_and_output_precision) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("arc_fetch_probe");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto fs = compileStage(bc.data(), bc.size(), &why);
+    CHECK(fs != nullptr);
+    if (!fs) {
+        std::printf("       arc_fetch_probe: %s\n", why.c_str());
+        return;
+    }
+    const Stage& stage = fs->stage;
+    CHECK(stage.fbRead);
+    CHECK_EQ(stage.numColorOutputs, 3u);
+    CHECK_EQ(stage.k.numTextureSlots, 7u);
+    const uint8_t targets[] = {0, 0, 0, 0, 1, 3, 2};  // 0 marks an ordinary texture
+    for (unsigned i = 0; i < 7; ++i) {
+        const auto& t = stage.k.textures[i];
+        CHECK(t.kind == kTexSampled && t.dim == kTexDim2D && !t.isArray);
+        CHECK_EQ(t.fbTarget, targets[i]);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        CHECK(stage.colorRegid[i] != a6xx::kRegidNone);
+        CHECK_EQ(stage.colorHalf[i], i != 1);
+    }
+}
 
 TEST(compiler_reads_the_image_only_kernel_off_the_nir) {
     if (!hasCompiler()) return;
@@ -796,16 +905,81 @@ TEST(compiler_matches_the_stage_fixtures) {
         CHECK_EQ(s->stage.k.numUbos, 0u);
         CHECK_EQ(s->stage.k.numTextureSlots, 0u);
     }
-    // the varyings' names: the VS side carries the mangled name the front end recorded, VAR0 first; the FS side is
-    // left empty because air_shader_info only has air.arg_name ("color") for it, which cannot match the VS's string
-    // (src/compiler.cpp says so; air-vs-fs.md's varying-names gap)
-    if (colorVs != nullptr) {
-        CHECK_EQ(colorVs->varyingNames.size(), size_t(1));
-        if (!colorVs->varyingNames.empty()) CHECK(colorVs->varyingNames[0] == "generated(5colorDv4_f)");
+    // AIR's generated name is the same on both sides, independent of the local member name.
+    for (const auto& shader : {colorVs, colorFs}) {
+        if (!shader) continue;
+        CHECK_EQ(shader->varyingNames.size(), size_t(1));
+        if (!shader->varyingNames.empty()) CHECK(shader->varyingNames[0] == "generated(5colorDv4_f)");
     }
     if (flatVs != nullptr) CHECK(flatVs->varyingNames.empty());
-    if (colorFs != nullptr) CHECK(colorFs->varyingNames.empty());
     if (flatFs != nullptr) CHECK(flatFs->varyingNames.empty());
+}
+
+TEST(compiler_lowers_sample_position_for_the_requested_sample) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("sample_position_fs");
+    CHECK(!bc.empty());
+    std::string why;
+    auto s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, 4);
+    if (!s) std::printf("       sample_position_fs: %s\\n", why.c_str());
+    CHECK(s != nullptr);
+    if (!s) return;
+    CHECK_EQ(uint32_t(s->stage.perSamp), 1u);
+    CHECK(s->stage.sampleIdRegid != uint32_t(a6xx::kRegidNone));
+    CHECK(s->listing.find("rgetpos") != std::string::npos);
+}
+
+// The vertex exports TEXCOORD0, 5, 1. Removing the middle field or
+// swapping the last two must preserve both the FS locations and the
+// original VS export registers. Re-link as the draw does, too.
+TEST(compiler_links_varying_names_across_gaps_and_reordering) {
+    if (!hasCompiler()) return;
+    std::string why;
+    auto compile = [&](const char* entry) -> std::shared_ptr<CompiledStage> {
+        auto bc = bitcodeOf(entry);
+        CHECK(!bc.empty());
+        return bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why);
+    };
+    auto vs = compile("vary_names_vs");
+    auto gap = compile("vary_gap_fs");
+    auto order = compile("vary_order_fs");
+    auto unnamed = compile("vary_unnamed_fs");
+    CHECK(vs && gap && order && unnamed);
+    if (!vs || !gap || !order || !unnamed) return;
+    const std::vector<std::string> expect{"user(TEXCOORD0)", "user(TEXCOORD1)", "user(TEXCOORD5)"};
+    CHECK(order->varyingNames == expect);
+    auto check = [&](const std::shared_ptr<CompiledStage>& fs, const std::vector<uint8_t>& slots) {
+        auto p = linkProgram(vs, fs, PixelFormat::kRGBA32Float, &why);
+        CHECK(p != nullptr);
+        if (!p) { std::printf("       %s\n", why.c_str()); return; }
+        Linkage again{};
+        CHECK(render::link(p->program.vs, p->program.fs, &again, &why));
+        for (const Linkage* l : {&p->program.link, &again}) {
+            CHECK_EQ(l->cnt, slots.size() + 1);
+            for (uint32_t j = 0; j < slots.size(); j++) {
+                CHECK_EQ(l->var[j].loc, 4u * j);
+                CHECK_EQ(l->var[j].slot, slots[j]);
+                uint32_t k = 0;
+                while (k < vs->stage.numOutputs && vs->stage.outputs[k].slot != slots[j]) ++k;
+                CHECK(k < vs->stage.numOutputs);
+                if (k < vs->stage.numOutputs) CHECK_EQ(l->var[j].regid, vs->stage.outputs[k].regid);
+            }
+        }
+    };
+    check(gap, {32, 34});
+    check(order, {32, 34, 33});
+    check(unnamed, {32});
+    check(order, {32, 34, 33});  // did not mutate the shared FS
+    if (vs->varyingNames.size() != 3 || order->varyingNames.size() != 3) { CHECK(false); return; }
+    order->varyingNames[1] = "user(MISSING)";
+    CHECK(!linkProgram(vs, order, PixelFormat::kRGBA32Float, &why));
+    CHECK(why.find("user(MISSING)") != std::string::npos);
+    order->varyingNames = expect;
+    vs->varyingNames[1] = vs->varyingNames[2];
+    CHECK(!linkProgram(vs, order, PixelFormat::kRGBA32Float, &why));
+    CHECK(why.find("ambiguous vertex varying") != std::string::npos);
+    vs->varyingNames.clear();
+    check(order, {32, 33, 34});  // legacy stage with no linkage names
 }
 
 // a kernel through compileStage and a stage through compileAir: each refused by name, not compiled into the other shape
@@ -825,6 +999,42 @@ TEST(compiler_refuses_a_kernel_as_a_stage_and_a_stage_as_a_kernel) {
     uint8_t garbage[16] = {'B', 'C', 0xc0, 0xde, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     CHECK(compileStage(garbage, sizeof garbage, &why) == nullptr);
     CHECK(why.find("the front end refused it") != std::string::npos);
+}
+
+// AIR [1 x float] and [2 x float] returns must survive lowering and reach the hardware link even with
+// no fragment inputs. linkProgram compares the table with Mesa's ir3_link_add on the compiled registers.
+TEST(compiler_links_vertex_clip_distances_after_position) {
+    if (!hasCompiler()) return;
+    std::string why;
+    auto compile = [&](const char* name) -> std::shared_ptr<CompiledStage> {
+        auto bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) return nullptr;
+        return compileStage(bc.data(), bc.size(), &why);
+    };
+    auto fs = compile("tri_flat_fs");
+    CHECK(fs);
+    if (!fs) return;
+    for (unsigned n : {1u, 2u}) {
+        auto vs = compile(n == 1 ? "tri_clip1_vs" : "tri_clip2_vs");
+        CHECK(vs);
+        if (!vs) continue;
+        const unsigned mask = (1u << n) - 1;
+        CHECK_EQ(vs->stage.clipMask, mask);
+        CHECK_EQ(vs->stage.cullMask, 0u);
+        auto p = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
+        CHECK(p);
+        if (!p) continue;
+        const auto& link = p->program.link;
+        CHECK_EQ(link.cnt, 2u);
+        CHECK_EQ(link.var[1].slot, 17u);
+        CHECK_EQ(link.var[1].compmask, mask);
+        CHECK_EQ(link.var[1].loc, 4u);
+        CHECK_EQ(link.clipLoc[0], 4u);
+        CHECK_EQ(link.clipLoc[1], 0xffu);
+        CHECK_EQ(link.maxLoc, 4 + n);
+        CHECK_EQ(link.varmask[0], 0u);
+    }
 }
 
 // linkProgram over the four: the Linkage air-vs-fs.md worked by hand, held to Mesa's ir3_link_shaders inside
@@ -1064,6 +1274,224 @@ TEST(a_kernel_counting_leading_zeros_compiles) {
     auto k = compileAir(bc.data(), bc.size(), &why, {});
     CHECK(k != nullptr);
     if (k == nullptr) std::printf("       %s\n", why.c_str());
+}
+
+// Compile the whole path to ir3. Some malformed NIR only aborts there.
+static std::unique_ptr<CompiledKernel> checkAirKernel(const char* entry) {
+    auto bc = bitcodeOf(entry);
+    CHECK(!bc.empty());
+    if (bc.empty()) return nullptr;
+    std::string why;
+    auto k = compileAir(bc.data(), bc.size(), &why);
+    CHECK(k && !k->words.empty());
+    if (!k) std::printf("       %s: %s\n", entry, why.c_str());
+    return k;
+}
+
+TEST(compiler_narrow_count_id) {
+    if (hasCompiler()) checkAirKernel("narrow_count_id");
+}
+
+TEST(compiler_bswap_id) {
+    if (hasCompiler()) checkAirKernel("bswap_id");
+}
+
+TEST(compiler_simd_reduce_id) {
+    if (hasCompiler()) checkAirKernel("simd_reduce_id");
+}
+
+TEST(compiler_quad_lane_id) {
+    if (hasCompiler()) checkAirKernel("quad_lane_id");
+}
+
+TEST(compiler_more_functions_id) {
+    if (hasCompiler()) checkAirKernel("more_functions_id");
+}
+
+TEST(compiler_simd_window_id) {
+    if (hasCompiler()) checkAirKernel("simd_window_id");
+}
+
+TEST(compiler_simd_vote_id) {
+    if (!hasCompiler()) return;
+    auto k = checkAirKernel("simd_vote_id");
+    if (!k) return;
+    CHECK(!k->kernel.doubleThreadsize);
+    CHECK(k->listing.find("movmsk.w64") != std::string::npos);
+}
+
+TEST(compiler_quad_broadcast_id) {
+    if (!hasCompiler()) return;
+    auto k = checkAirKernel("quad_broadcast_id");
+    if (k) CHECK(k->listing.find("quad_shuffle.brcst") == std::string::npos);
+}
+
+// Two 192 B tables do not fit as one scratch frame. The independent
+// version can keep each in registers. A select between them must still
+// use one address space. Reuse the module under both settings to exercise
+// the kept translation and the compiled-stage cache, including pruning.
+TEST(compiler_split_local_arrays_isolates_its_cache_and_preserves_pointer_merges) {
+    if (!hasCompiler()) return;
+    const auto arrays = bitcodeOf("tri_local_arrays_fs"), alias = bitcodeOf("tri_local_alias_fs");
+    CHECK(!arrays.empty() && !alias.empty());
+    if (arrays.empty() || alias.empty()) return;
+    char base[] = "/tmp/arcturus-engine-local-arrays-XXXXXX";
+    if (!mkdtemp(base)) {
+        CHECK(false);
+        return;
+    }
+
+    const char* flag = "ARCTURUS_ENGINE_SPLIT_LOCALS";
+    const char* env = getenv(flag);
+    const std::string saved = env ? env : "";
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    unsetenv(flag);
+    std::string why;
+    KnownBuffer known;
+    known.bytes = {1, 2, 3, 4};
+    auto table = [&] { return compileStage(arrays.data(), arrays.size(), &why, {}, 0, &known); };
+    auto merged = [&] { return compileStage(alias.data(), alias.size(), &why); };
+    auto lookup = [&] { return compileStageCached(arrays.data(), arrays.size(), {}, 0, &known); };
+    uint32_t generation = stageCacheGen();
+    auto old = table(), oldAlias = merged();
+    CHECK(old && old->stage.k.pvtmemSize && oldAlias && oldAlias->stage.k.pvtmemSize);
+    setenv(flag, "1", 1);
+    CHECK(stageCacheGen() != generation);
+    CHECK(!lookup());
+    auto split = table(), splitAlias = merged();
+    CHECK(split && split->stage.k.pvtmemSize == 0);
+    CHECK(splitAlias && oldAlias && splitAlias->words == oldAlias->words);
+    CHECK_EQ(stageCachePrune(), 0u);
+    auto warm = lookup();
+    CHECK(warm && split && warm->words == split->words);
+    unsetenv(flag);
+    auto back = lookup();
+    CHECK(back && old && back->words == old->words);
+    if (env) setenv(flag, saved.c_str(), 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') remove((std::string(base) + "/" + e->d_name).c_str());
+        }
+        closedir(dir);
+    }
+    rmdir(base);
+}
+
+// A wrapped index and a bit-scaled index should produce the same
+// instructions as their reduced forms. Sparse masks and larger factors
+// admit counterexamples, so those pairs must remain distinct.
+TEST(compiler_split_local_indices_preserve_carries_and_multi_bit_products) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("tri_local_indices_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const char* flag = "ARCTURUS_ENGINE_SPLIT_LOCALS";
+    const char* env = getenv(flag);
+    const std::string saved = env ? env : "";
+    setenv(flag, "1", 1);
+    auto code = [&](uint32_t offset, uint32_t mask, uint32_t bits, uint32_t reference) {
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why, {{0, offset}, {1, mask}, {2, bits}, {3, reference}});
+        CHECK(s && !s->stage.k.pvtmemSize);
+        if (!s) std::printf("       local indices: %s\n", why.c_str());
+        return s ? s->words : std::vector<uint32_t>{};
+    };
+    auto reduced = code(1, 3, 1, 1);
+    CHECK(!reduced.empty());
+    CHECK(code(5, 3, 1, 1) == reduced);
+    CHECK(code(1, 3, 1, 0) == reduced);
+    CHECK(code(0xfffffffdu, 3, 1, 0) == reduced);
+    CHECK(code(2, 5, 1, 0) != code(0, 5, 1, 0));  // x=2 gives 4 and 0
+    CHECK(code(1, 3, 3, 0) != code(1, 3, 3, 1));  // y=2 gives 12 and 6
+    if (env) setenv(flag, saved.c_str(), 1);
+    else unsetenv(flag);
+}
+
+// Circular indices with a known initial range and a bounded dynamic
+// step only need one subtraction. Check that the proof rejects a larger
+// step, a different seed range and a non-equivalent second subtraction.
+TEST(compiler_split_local_wrap_requires_a_bounded_recurrence) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("tri_local_wrap_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const char* flag = "ARCTURUS_ENGINE_SPLIT_LOCALS";
+    const char* env = getenv(flag);
+    const std::string saved = env ? env : "";
+    setenv(flag, "1", 1);
+    auto code = [&](uint32_t step, uint32_t seed, uint32_t threshold, uint32_t once) {
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why, {{0, step}, {1, seed}, {2, threshold}, {3, once ? 0u : 0u - 9u}});
+        CHECK(s && !s->stage.k.pvtmemSize);
+        if (!s) std::printf("       local wrap: %s\n", why.c_str());
+        return s ? s->words : std::vector<uint32_t>{};
+    };
+    auto once = code(7, 9, 8, 1);
+    CHECK(!once.empty());
+    CHECK(code(7, 9, 8, 0) == once);  // start < 9, max step 7 + 2
+    CHECK(code(8, 9, 8, 0) != code(8, 9, 8, 1));    // 8 + 10 = 18
+    CHECK(code(7, 10, 8, 0) != code(7, 10, 8, 1));  // 9 + 9 = 18
+    CHECK(code(7, 9, 7, 0) != once);  // a result of 8 must change
+    if (env) setenv(flag, saved.c_str(), 1);
+    else unsetenv(flag);
+}
+
+// Run the 8x8 float, half, origin, transpose and initializer paths through
+// ir3. The pipeline must expose the same 32 lanes that its AIR reads.
+TEST(compiler_simd_matrix_id) {
+    if (!hasCompiler()) return;
+    auto k = checkAirKernel("simd_matrix_id");
+    if (k) {
+        CHECK(k->matrix32);
+        CHECK_EQ(k->resources.size(), size_t(8));
+    }
+    auto checkWidth = [](const char* entry, unsigned width) {
+        auto bc = bitcodeOf(entry);
+        CHECK(!bc.empty());
+        if (bc.empty()) return;
+        auto* obj = arcturus_engine_kernel_compile_bitcode(bc.data(), bc.size());
+        CHECK(obj != nullptr);
+        if (!obj) return;
+        CHECK_EQ(arcturus_engine_kernel_execution_width(obj), width);
+        arcturus_engine_kernel_free(obj);
+    };
+    checkWidth("simd_matrix_id", 32);
+    checkWidth("fill_id", 64);
+}
+
+// Both AIR layouts address the same elements for a padded subregion,
+// transposed loads and stores, and normal half and float matrices.
+TEST(compiler_simd_matrix_element_strides) {
+    if (!hasCompiler()) return;
+    auto old = checkAirKernel("simd_matrix_id");
+    auto steps = checkAirKernel("simd_matrix_steps");
+    CHECK(steps && steps->matrix32);
+    CHECK(old && steps && old->words == steps->words);
+}
+
+// Report the actual dimensions before asking NIR for an origin channel.
+TEST(compiler_simd_matrix_rejects_scalar_origin) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("simd_matrix_bad_origin");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    CHECK(!compileAir(bc.data(), bc.size(), &why));
+    CHECK(why.find("invalid SIMD-group matrix load arguments") != std::string::npos);
+    CHECK(why.find("origin=1x64") != std::string::npos);
+}
+
+// A native full-wave reduction must not silently combine two 8x8 tiles.
+TEST(compiler_simd_matrix_refuses_mixed_width) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("simd_matrix_mixed");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    CHECK(!compileAir(bc.data(), bc.size(), &why));
+    CHECK(why.find("together with a 32-lane SIMD-group matrix") != std::string::npos);
 }
 
 // A word taken apart into its bytes and put back (bitcast 1 x 32 bits <-> 4 x 8), as mediaserverd's image kernels do:
@@ -1421,6 +1849,91 @@ TEST(a_buffers_control_bytes_are_those_its_control_flow_reads) {
     unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
 }
 
+#ifdef ARCTURUS_ENGINE_MESA
+// A minimal LLVM bitstream keeps this covered when llvm-as predates GUIDLIST and regenerates the fixtures without it.
+// One MODULE block (ID 8, three-bit abbreviation IDs) with one unabbreviated record, one operand 17 and END_BLOCK.
+TEST(air_guidlist_does_not_declare_a_value_or_hide_an_unknown_record) {
+    void* mem = ralloc_context(nullptr);
+    const char* error = nullptr;
+    for (unsigned code : {20u, 31u}) {
+        const uint32_t words[] = {0xdec04342u, 1u | (8u << 2) | (3u << 10), 1u, 3u | (code << 3) | (1u << 9) | (17u << 15)};
+        const air_module* m = air_module_read(mem, words, sizeof(words), &error);
+        if (code == 20) {
+            CHECK(m && !error && m->num_module_values == 0);
+        } else {
+            CHECK(!m && error && strstr(error, "unsupported module record 31"));
+        }
+    }
+    ralloc_free(mem);
+}
+
+// A failed translation releases the key for the next request. The reason is owned by the temporary AIR context.
+TEST(a_refused_specialisation_keeps_its_diagnostic_and_releases_its_key) {
+    const uint8_t invalid[16] = {};
+    KnownBuffer known{};
+    std::string failures[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        known.bytes = {uint8_t(i)};
+        CHECK(!compileStage(invalid, sizeof(invalid), &failures[i], {}, 0, &known));
+        CHECK(failures[i].find("the front end refused it: reader: ") == 0);
+    }
+    CHECK(failures[0] == failures[1]);
+}
+
+// The initial worker exits before the other queues need the kept shader. Its loop has two phi nodes: each clone
+// must link its own uses. Compare every specialisation with a serial compile, including the first worker's copy.
+TEST(kept_loop_clones_outlive_the_translating_thread) {
+    const auto bc = bitcodeOf("tri_cloop_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    const FunctionConstants fresh = {FunctionConstant{98, 0xc10e}};
+    auto compile = [&](unsigned n) {
+        KnownBuffer known;
+        known.binding = 0;
+        known.bytes.resize(32);
+        known.bytes[0] = uint8_t(n);
+        const float colour[4] = {0.25f, 0.375f, 0.5f, 1.f};
+        memcpy(known.bytes.data() + 16, colour, sizeof(colour));
+        std::string why;
+        return compileStage(bc.data(), bc.size(), &why, fresh, 0, &known);
+    };
+
+    constexpr unsigned count = 7;
+    std::unique_ptr<CompiledStage> stages[count];
+    std::string lines[count];
+    static thread_local std::string* sample = nullptr;
+    arcturus_engine_set_phase_log([](const char* line) {
+        if (sample) *sample = line;
+    });
+    auto run = [&](unsigned i) {
+        sample = &lines[i];
+        stages[i] = compile(i + 1);
+        sample = nullptr;
+    };
+    std::thread(run, 0).join();
+    std::vector<std::thread> workers;
+    std::atomic<unsigned> ready{0};
+    for (unsigned i = 1; i < count; ++i) {
+        workers.emplace_back([&, i] {
+            ++ready;
+            while (ready.load() != count - 1) std::this_thread::yield();
+            run(i);
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    arcturus_engine_set_phase_log(nullptr);
+    for (unsigned i = 0; i < count; ++i) {
+        auto serial = compile(i + 1);
+        CHECK(stages[i] && serial && stages[i]->words == serial->words && stages[i]->immediates == serial->immediates);
+        CHECK(lines[i].find("status=compiled attempts=1") != std::string::npos);
+        CHECK(lines[i].find(" copies=1") != std::string::npos);
+        if (i) CHECK(lines[i].find(" air_ms=0.000 ") != std::string::npos);
+    }
+}
+#endif
+
 // Three specialisations of one module at once, as the plug-in's three queues start them: one thread translates the
 // module and the two others wait for it and take copies (compiler.cpp: translatedAgain), and each comes out with its own
 // buffer's values -- a copy that carried another's folded values, or a thread that took a half-made one, would show
@@ -1523,12 +2036,272 @@ TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
     }
 }
 
+// The fragment entry sets red and the two linked functions set green and blue, each from its own index 0.
+// Alpha reports whether green was supplied. All four channels fold to exact binary fractions.
+TEST(linked_scope_separates_entry_and_visible_constants_in_both_stage_caches) {
+    if (!hasCompiler()) return;
+    const auto fs = bitcodeOf("linked_fc_fs"), green = bitcodeOf("linked_fc_green"), blue = bitcodeOf("linked_fc_blue");
+    CHECK(!fs.empty() && !green.empty() && !blue.empty());
+    if (fs.empty() || green.empty() || blue.empty()) return;
+    char base[] = "/tmp/arcturus-linked-scope-XXXXXX";
+    if (!mkdtemp(base)) {
+        CHECK(false);
+        return;
+    }
+    const char* cache = getenv("ARCTURUS_ENGINE_CACHE");
+    const char* seed = getenv("ARCTURUS_ENGINE_CACHE_SEED");
+    const std::string oldCache = cache ? cache : "", oldSeed = seed ? seed : "";
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+
+    const FunctionConstants entry{{0, 2}};
+    auto colour = [](const CompiledStage& stage, const char* g, const char* b, const char* a) {
+        const char* values[] = {"0x3e000000", g, b, a};
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto mov = std::string("mov.u32u32 r0.") + "xyzw"[i] + ", " + values[i] + "\n";
+            const bool found = stage.listing.find(mov) != std::string::npos;
+            CHECK(found);
+            if (!found) std::printf("       missing %s%s\n", mov.c_str(), stage.listing.c_str());
+        }
+    };
+    // A non-null KnownBuffer also exercises the retained translation key. Keep its bytes fixed between variants.
+    const KnownBuffer known{0, {1, 2, 3, 4}, {}};
+    std::vector<std::string> names;
+    std::vector<std::vector<uint32_t>> words;
+    auto variant = [&](const FunctionConstants& g, unsigned b, const char* wantG, const char* wantB, const char* wantA, bool scoped = true) {
+        LinkedScope scope({LinkedFunction{"custom_fn", green, g, scoped}, LinkedFunction{"other_fn", blue, {{0, b}}, true}});
+        const auto key = stageCacheFileName(fs.data(), fs.size(), entry, 0, &known);
+        CHECK(!key.empty() && std::find(names.begin(), names.end(), key) == names.end());
+        names.push_back(key);
+        CHECK(compileStageCached(fs.data(), fs.size(), entry, 0, &known) == nullptr);
+        std::string why;
+        auto stage = compileStage(fs.data(), fs.size(), &why, entry, 0, &known);
+        CHECK(stage != nullptr);
+        if (!stage) {
+            std::printf("       %s\n", why.c_str());
+            return;
+        }
+        colour(*stage, wantG, wantB, wantA);
+        CHECK(std::find(words.begin(), words.end(), stage->words) == words.end());
+        words.push_back(stage->words);
+        auto hit = compileStageCached(fs.data(), fs.size(), entry, 0, &known);
+        CHECK(hit && hit->words == stage->words && hit->immediates == stage->immediates);
+    };
+    variant({{0, 6}}, 10, "0x3ec00000", "0x3f200000", "0x3f800000");
+    variant({{0, 14}}, 10, "0x3f600000", "0x3f200000", "0x3f800000");   // only green changes
+    variant({{0, 6}}, 14, "0x3ec00000", "0x3f600000", "0x3f800000");    // only blue changes
+    variant({{0, 10}}, 6, "0x3f200000", "0x3ec00000", "0x3f800000");    // same values, different functions
+    variant({}, 10, "0", "0x3f200000", "0x3e800000");                   // explicitly empty
+    variant({{0, 0}}, 10, "0", "0x3f200000", "0x3f800000");             // explicitly zero
+    variant({}, 10, "0x3e000000", "0x3f200000", "0x3f800000", false);   // unscoped green inherits red
+    {
+        LinkedScope scope({LinkedFunction{"custom_fn", green, {{0, 6}}, true}, LinkedFunction{"other_fn", blue, {{0, 10}}, true}});
+        auto hit = compileStageCached(fs.data(), fs.size(), entry, 0, &known);
+        CHECK(hit != nullptr);
+        if (hit) colour(*hit, "0x3ec00000", "0x3f200000", "0x3f800000");
+    }
+    CHECK(compileStageCached(fs.data(), fs.size(), entry, 0, &known) == nullptr);
+
+    // Use the C entry point with links on the fragment stage only. Look up the stage it actually compiled
+    // by the equivalent C++ scope, without a KnownBuffer. The vertex cache entry must carry no fragment links.
+    const auto vs = bitcodeOf("tri_flat_vs");
+    CHECK(!vs.empty());
+    if (!vs.empty()) {
+        const arcturus_engine_constant redValue{0, 2, {}}, greenValue{0, 6, {}}, blueValue{0, 10, {}};
+        for (bool supplied : {true, false}) {
+            const arcturus_engine_linked_scoped links[] = {
+                {{"custom_fn", green.data(), green.size()}, supplied ? &greenValue : nullptr, unsigned(supplied)},
+                {{"other_fn", blue.data(), blue.size()}, &blueValue, 1},
+            };
+            auto* p = arcturus_engine_program_new_bitcode_scoped(vs.data(), vs.size(), nullptr, 0, fs.data(), fs.size(), &redValue, 1,
+                                                                 nullptr, 0, links, 2, 70, 1);
+            CHECK(p != nullptr);
+            if (p) arcturus_engine_program_free(p);
+            else if (const char* why = arcturus_engine_error()) std::printf("       %s\n", why);
+            CHECK(compileStageCached(vs.data(), vs.size()) != nullptr);
+            CHECK(compileStageCached(fs.data(), fs.size(), entry) == nullptr);
+            const FunctionConstants g = supplied ? FunctionConstants{{0, 6}} : FunctionConstants{};
+            LinkedScope scope({LinkedFunction{"custom_fn", green, g, true}, LinkedFunction{"other_fn", blue, {{0, 10}}, true}});
+            auto hit = compileStageCached(fs.data(), fs.size(), entry);
+            CHECK(hit != nullptr);
+            if (hit) colour(*hit, supplied ? "0x3ec00000" : "0", "0x3f200000", supplied ? "0x3f800000" : "0x3e800000");
+        }
+    }
+
+    if (cache) setenv("ARCTURUS_ENGINE_CACHE", oldCache.c_str(), 1);
+    else unsetenv("ARCTURUS_ENGINE_CACHE");
+    if (seed) setenv("ARCTURUS_ENGINE_CACHE_SEED", oldSeed.c_str(), 1);
+    else unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') CHECK(unlink((std::string(base) + "/" + e->d_name).c_str()) == 0);
+        }
+        closedir(dir);
+    }
+    CHECK(rmdir(base) == 0);
+}
+
+TEST(dispatch_threads_compiles_global_grid_values_and_a_barrier_with_distinct_cache_variants) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("thread_grid");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto plain = compileAir(bc.data(), bc.size(), &why);
+    auto split = compileAir(bc.data(), bc.size(), &why, {}, true);
+    auto cached = compileAir(bc.data(), bc.size(), &why, {}, true);
+    CHECK(plain && split && cached);
+    if (!plain || !split || !cached) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK(plain->words != split->words);
+    CHECK(cached->words == split->words);
+    CHECK(split->kernel.localSizeVariable);
+    CHECK(split->kernel.driverParamsOffsetVec4 >= 0);
+    CHECK_EQ(split->threadgroupBytes, 256u);
+    CHECK_EQ(cached->threadgroupBytes, 256u);
+
+    auto fake = std::make_unique<FakeGpu>();
+    auto* hw = fake.get();
+    Gpu gpu(std::move(fake));
+    auto queue = CommandQueue::make(gpu, &why);
+    auto out = newBuffer(gpu, 5 * 1000 * 4, &why);
+    CHECK(queue && out);
+    if (!queue || !out) return;
+    Bindings bindings;
+    bindings.buffers = {Binding{out.get(), 0}};
+    auto cb = queue->commandBuffer();
+    const uint32_t n[] = {1000, 1, 1}, block[] = {64, 1, 1};
+    CHECK(cb->dispatchThreads(split->kernel, n, block, bindings));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto stats = hw->stats();
+    CHECK_EQ(stats.dispatches, 2u);
+    CHECK_EQ(stats.faults, 0u);
+    CHECK_EQ(stats.lastDispatch.groups[0], 1u);
+    CHECK_EQ(stats.lastDispatch.local[0], 40u);
+    bool seen = false;
+    for (const auto& load : stats.lastDispatch.consts) {
+        if (!load.direct || load.dstOffVec4 != uint32_t(split->kernel.driverParamsOffsetVec4) || load.words.size() != 16) continue;
+        seen = true;
+        CHECK_EQ(load.words[0], 16u);
+        CHECK_EQ(load.words[4], 960u);
+        CHECK_EQ(load.words[8], 40u);
+    }
+    CHECK(seen);
+}
+
+TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
+    if (!hasCompiler()) return;
+    auto vertex = bitcodeOf("tri_flat_vs"), compute = bitcodeOf("tex_fill");
+    CHECK(!vertex.empty() && !compute.empty());
+    if (vertex.empty() || compute.empty()) return;
+    char base[] = "/tmp/arcturus-chip-cache-XXXXXX";
+    if (mkdtemp(base) == nullptr) { CHECK(false); return; }
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    std::string why;
+    CHECK(compileStage(vertex.data(), vertex.size(), &why) != nullptr);
+    // Use a fresh variant. Earlier tests can already have tex_fill in the process-wide compute cache.
+    CHECK(compileAir(compute.data(), compute.size(), &why, {{7, 0x12345678u}}) != nullptr);
+    char prefix[16];
+    snprintf(prefix, sizeof(prefix), "%08x-", stageCacheGen());
+    const uint32_t chip = ARCTURUS_ENGINE_CHIP == 635 ? 0x06030500u : 0x06050002u;
+    unsigned stages = 0, kernels = 0;
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] == '.') continue;
+            CHECK(strncmp(e->d_name, prefix, strlen(prefix)) == 0);
+            const std::string path = std::string(base) + "/" + e->d_name;
+            FILE* f = fopen(path.c_str(), "rb");
+            CHECK(f != nullptr);
+            if (f != nullptr) {
+                uint32_t header[2] = {};
+                CHECK_EQ(fread(header, sizeof(header[0]), 2, f), size_t(2));
+                CHECK_EQ(header[1], chip);
+                if (header[0] == 0x53434d48) {
+                    stages++;
+                    Stage disk{};
+                    CHECK_EQ(fread(&disk, sizeof(disk), 1, f), size_t(1));
+                    CHECK(!disk.k.words && !disk.k.immediates && !disk.k.name && !disk.k.source);
+                    CHECK(disk.k.numWords != 0);
+                }
+                if (header[0] == 0x4b434d48) {
+                    kernels++;
+                    Kernel disk{};
+                    CHECK_EQ(fread(&disk, sizeof(disk), 1, f), size_t(1));
+                    CHECK(!disk.words && !disk.immediates && !disk.name && !disk.source);
+                    CHECK(disk.numWords != 0);
+                }
+                fclose(f);
+            }
+            std::printf("       chip=%08x file=%s\n", chip, e->d_name);
+            remove(path.c_str());
+        }
+        closedir(dir);
+    }
+    CHECK_EQ(stages, 1u);
+    CHECK_EQ(kernels, 1u);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    rmdir(base);
+}
+
+TEST(compiler_phase_log_distinguishes_work_hits_and_refusals) {
+    if (!hasCompiler()) return;
+    const auto vs = bitcodeOf("tri_flat_vs"), cs = bitcodeOf("fill_id");
+    CHECK(!vs.empty() && !cs.empty());
+    if (vs.empty() || cs.empty()) return;
+    char base[] = "/tmp/arcturus-engine-phase-test-XXXXXX";
+    if (!mkdtemp(base)) {
+        CHECK(false);
+        return;
+    }
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    static std::vector<std::string> lines;
+    lines.clear();
+    arcturus_engine_set_phase_log([](const char* line) { lines.emplace_back(line); });
+    std::string why;
+    auto first = compileStage(vs.data(), vs.size(), &why);
+    auto cached = compileStage(vs.data(), vs.size(), &why);
+    auto compute = compileAir(cs.data(), cs.size(), &why);
+    auto warm = compileAir(cs.data(), cs.size(), &why);
+    CHECK(compileStage(cs.data(), cs.size(), &why) == nullptr);
+    arcturus_engine_set_phase_log(nullptr);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    auto plain = compileStage(vs.data(), vs.size(), &why);
+    CHECK(first && cached && plain && first->words == cached->words && first->words == plain->words);
+    CHECK(compute && warm && compute->words == warm->words);
+    CHECK_EQ(lines.size(), 5u);
+    if (lines.size() == 5) {
+        CHECK(lines[0].find("status=compiled attempts=1") != std::string::npos);
+        CHECK(lines[1].find("status=hit attempts=0") != std::string::npos);
+        CHECK(lines[3].find("status=hit attempts=0") != std::string::npos);
+        CHECK(lines[4].find("status=refused") != std::string::npos);
+        for (auto& line : lines) {
+            for (auto key : {"compile phases:", "total_ms=", "air_ms=", "copy_ms=", "finalize_ms=", "post_ms=", "ir3_ms=", "asm_ms=",
+                             "kept_lock_ms=0.000", "kept_wait_ms=0.000", "copies=0"}) {
+                CHECK(line.find(key) != std::string::npos);
+            }
+        }
+    }
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') unlink((std::string(base) + "/" + e->d_name).c_str());
+        }
+        closedir(dir);
+    }
+    CHECK(rmdir(base) == 0);
+}
+
 TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     if (!hasCompiler()) {
         std::printf("       (no compiler in this build: the cache did not run)\n");
         return;
     }
-    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    std::vector<uint8_t> bc = bitcodeOf("vary_order_fs");
     CHECK(!bc.empty());
     if (bc.empty()) return;
     char base[] = "/tmp/arcturus-engine-cache-test-XXXXXX";
@@ -1568,11 +2341,39 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
         setenv("ARCTURUS_ENGINE_CACHE_SEED", (std::string(base) + "/none:" + seed).c_str(), 1);
         auto seeded = compileStage(bc.data(), bc.size(), &why);
         CHECK(seeded != nullptr && first != nullptr && seeded->words == first->words);
+        CHECK(seeded && seeded->varyingNames.size() == 3 && first && seeded->varyingNames == first->varyingNames);
         CHECK(files(other).empty());   // found in the seed: not compiled, so not written
         // a seed only, no writable directory: still read
         unsetenv("ARCTURUS_ENGINE_CACHE");
         auto only = compileStage(bc.data(), bc.size(), &why);
         CHECK(only != nullptr && first != nullptr && only->words == first->words);
+        // Recreate the former FS payload: empty names, no marker. A copy
+        // of that payload under today's filename must miss in a new seed.
+        if (first && first->resources.empty()) {
+            FILE* src = fopen((seed + "/" + filed[0]).c_str(), "rb");
+            CHECK(src != nullptr);
+            if (src) {
+                const auto offset = sizeof(Stage) + 4 * (5 + first->words.size() + first->immediates.size());
+                size_t skip = 8;  // version and number of names
+                for (const auto& name : first->varyingNames) skip += 4 + name.size();
+                const std::string old = other + "/" + filed[0];
+                FILE* stale = fopen(old.c_str(), "wb");
+                CHECK(stale != nullptr);
+                if (stale) {
+                    std::vector<uint8_t> prefix(offset + 4);
+                    CHECK_EQ(fread(prefix.data(), 1, offset, src), offset);
+                    CHECK_EQ(fwrite(prefix.data(), 1, prefix.size(), stale), prefix.size());
+                    CHECK(fseek(src, long(skip), SEEK_CUR) == 0);
+                    for (int c; (c = fgetc(src)) != EOF;) fputc(c, stale);
+                    fclose(stale);
+                    setenv("ARCTURUS_ENGINE_CACHE_SEED", other.c_str(), 1);
+                    CHECK(compileStageCached(bc.data(), bc.size()) == nullptr);
+                    setenv("ARCTURUS_ENGINE_CACHE_SEED", seed.c_str(), 1);
+                    remove(old.c_str());
+                }
+                fclose(src);
+            }
+        }
         // and a damaged stage in the seed is not taken: compiled instead
         FILE* f = fopen((seed + "/" + filed[0]).c_str(), "r+b");
         CHECK(f != nullptr);
@@ -1594,6 +2395,42 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
         rmdir(d.c_str());
     }
     rmdir(base);
+}
+
+TEST(vertex_input_types_reach_the_link_and_survive_a_disk_cache_roundtrip) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the vertex input cache did not run)\n");
+        return;
+    }
+    char base[] = "/tmp/arcturus-attr-cache-XXXXXX";
+    if (!mkdtemp(base)) {
+        CHECK(false);
+        return;
+    }
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    std::string why;
+    const auto* bc = kernels::tri_attr_vs_bc;
+    const auto len = kernels::tri_attr_vs_bc_size;
+    auto first = compileStage(bc, len, &why);
+    CHECK(first && first->stage.numAttributes == 2 && first->floatVertexAttributes == 3);
+    const std::string file = std::string(base) + stageCacheFileName(bc, len, {}, 0, nullptr);
+    struct stat st{};
+    CHECK(stat(file.c_str(), &st) == 0);
+    // Force a disk read even in a build using the in-memory stage cache.
+    const struct utimbuf oldTime = {1000000000, 1000000000};
+    CHECK(utime(file.c_str(), &oldTime) == 0);
+    auto cached = compileStageCached(bc, len);
+    CHECK(cached && cached->floatVertexAttributes == 3);
+    // A stage written before the vertex input word existed must miss under the exact same name.
+    CHECK(st.st_size > 4 && truncate(file.c_str(), st.st_size - 4) == 0);
+    CHECK(compileStageCached(bc, len) == nullptr);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    unlink(file.c_str());
+    rmdir(base);
+    auto fs = compileStage(kernels::tri_color_fs_bc, kernels::tri_color_fs_bc_size, &why);
+    auto program = linkProgram(std::move(cached), std::move(fs), PixelFormat::kRGBA8Unorm, &why);
+    CHECK(program && program->program.vertexDescriptor.floatInputs == 3);
 }
 
 TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
@@ -1623,7 +2460,9 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
         closedir(dir);
     }
     CHECK(!file.empty());
-    // the file as compileStage wrote it, with N bytes at AT replaced
+    // On a coarse timestamp filesystem an immediate edit can retain the old mtime and hit the in-memory
+    // copy. Give each simulated external write a distinct timestamp so the file loader actually sees it.
+    time_t stamp = 1000000000;
     auto patched = [&](long at, const void* bytes, size_t n) {
         FILE* f = fopen(file.c_str(), "r+b");
         CHECK(f != nullptr);
@@ -1631,10 +2470,20 @@ TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
         CHECK(fseek(f, at, SEEK_SET) == 0);
         CHECK_EQ(fwrite(bytes, 1, n, f), n);
         fclose(f);
+        stamp += 2;
+        const struct utimbuf times = {stamp, stamp};
+        CHECK(utime(file.c_str(), &times) == 0);
     };
-    const long words = long(4 + sizeof(Stage));                       // (the magic, the Stage, then the words' count)
-    const long inputs = long(4 + offsetof(Stage, numInputs));
+    const long words = long(8 + sizeof(Stage));  // magic, chip ID, Stage, word count
+    const long inputs = long(8 + offsetof(Stage, numInputs));
     if (first != nullptr && !file.empty()) {
+        // Even an otherwise valid file copied to the right name from another chip must miss.
+        const uint32_t otherChip = ARCTURUS_ENGINE_CHIP == 635 ? 0x06050002u : 0x06030500u;
+        patched(4, &otherChip, sizeof(otherChip));
+        CHECK(compileStageCached(bc.data(), bc.size()) == nullptr);
+        auto fresh = compileStage(bc.data(), bc.size(), &why);
+        CHECK(fresh != nullptr && fresh->words == first->words);
+        CHECK(compileStageCached(bc.data(), bc.size()) != nullptr);
         const uint32_t huge = 0xfffffff0u, many = 1000;
         patched(words, &huge, 4);
         auto a = compileStage(bc.data(), bc.size(), &why);

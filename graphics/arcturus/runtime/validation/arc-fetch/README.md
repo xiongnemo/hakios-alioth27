@@ -1,0 +1,289 @@
+# ArcFetch
+
+This CLI checks mixed-precision framebuffer fetch using the system Metal device on alioth.
+It creates two RGBA16Float targets with a separate RG32Float attachment between them.
+It binds four ordinary input textures and requests the three saved colours in order 0, 2, 1.
+The optional route check verifies the actual fetch slots rather than assuming the compiler
+preserved that order.
+
+## Build and run
+
+Use the local toolchain and output environment of `darwin/userland/arcturus.sh`.
+Build the executable and supply both files to the test image builder.
+
+```sh
+check=$PWD/graphics/arcturus/runtime/validation/arc-fetch
+bash "$check/build.sh"
+EXTRA_BIN="$OBJ/arc-fetch/ArcFetch" RC_JOBS="$check/rc.jobs" bash darwin/userland/root26-darwin.sh
+```
+
+The jobs file keeps the three usual helpers and starts ArcFetch after 185 seconds.
+Use `gpu=1 metal=1 metal_procs=ArcFetch metal_color=ArcFetch`, adding ArcFetch to any
+existing lists and removing it from `metal_not`. Include `ArcFetch,metal-color:` in
+`keep_words`. Leave `metal_color_match` unset. Compare two boots with identical
+images and `metal_fb=gmem:ArcFetch` or `metal_fb=sysmem:ArcFetch`. For the former,
+keep GMEM enabled and check `metal_fps=1` logs for actual tile counts.
+The normal eligibility checks still apply.
+
+## Interpret the output
+
+Run `python3 verify.py run.log` on one complete log. Add `--route` to require the
+green-only additive draw and the three fetch slots 4, 6, 5 in `metal-color:` lines.
+Missing trace lines or a different slot allocation make the route inconclusive even
+when every pixel matches. A timeout, failed setup, duplicate case within one
+section or missing result fails verification. The loader can replay a subset of
+the same process's lines in its kept section. The two sections must agree.
+Run the verifier with --self-test to check replay and rejection cases.
+
+Each row of the log counts bad pixels separately for targets 0, 1 and 2. The first
+mismatch per target includes its coordinates, channel, observed and expected values.
+
+| Case | Operation under test |
+| --- | --- |
+| `seed` | Three outputs with mixed precision and RG-only writes to target 1 |
+| `green` | Negative additive coverage into target 1 green, keeping red |
+| `clear-fetch` | Fetch from three cleared targets with four live texture inputs |
+| `seed-fetch` | Fetch values written by a previous draw |
+| `green-fetch` | Read back the green-only coverage change |
+| `overlap` | Read the result of another fetching draw in the same pass |
+| `reload` | Repeat the overlap across a store and load boundary |
+| `highlight` | Premultiplied source-over on target 0 while the other two keep their contents |
+
+All draws have deterministic inputs and all computed channel values are exactly representable
+in binary16. Each case reads back all 25,600 pixels, including the unmodified border.
+The checks use shared textures after command buffer completion. They exercise no IOSurface
+conversion or system artwork. A passing run covers these operations and does not test the
+complete system icon renderer.
+
+For an independent host check of the reference arithmetic and scissor rectangles, run
+`cc -std=c11 -O2 -Wall -Wextra -Werror test_reference.c -o /tmp/test_arc_fetch && /tmp/test_arc_fetch`
+in this directory.
+
+## Fetching an attachment without writing it
+
+ArcFetch --switch keeps the eight original checks and adds four trials.
+No argument keeps the original shader library, pipelines and log format.
+Use the same build with rc.switch in place of rc.jobs. For a combined boot,
+run /hakios/bin/ArcFetch --switch once after the compiler service starts.
+
+~~~sh
+EXTRA_BIN="$OBJ/arc-fetch/ArcFetch" RC_JOBS="$check/rc.switch" bash darwin/userland/root26-darwin.sh
+python3 -IB "$check/verify.py" --switch --route "$log"
+~~~
+
+Use a plugin with the ordered trace enabled for ArcFetch. For a first run
+add these settings to the usual Metal image. Merge the process and keep
+lists. Leave metal_flow_skip and metal_color_match unset.
+
+~~~
+gpu=1 metal=1 metal_procs=ArcFetch metal_color=ArcFetch metal_flow=ArcFetch metal_fb=sysmem:ArcFetch keep_words=ArcFetch,metal-color:,metal-flow:
+~~~
+
+Each trial seeds all three targets and adds negative coverage to green on
+the RG32Float target. The next draws only write target 0. The CPU checks
+each pixel of all three targets, including retained coverage on target 1
+and the unchanged half4 on target 2. All values are exact binary fractions.
+
+| Case | Operation after seed and green |
+| --- | --- |
+| mask-fixed | Read target 1. Blend a premultiplied source with One and OneMinusSourceAlpha on target 0. |
+| mask-manual | Read targets 1 and 0. Compute source-over in the shader with a distinct source and fixed blending disabled. |
+| mask-switch | Alternate fixed and manual three times on overlapping scissors in a single encoder. |
+| mask-reload | Repeat that sequence, storing and loading all three attachments after the third source-over draw. |
+
+The verifier requires 12/12 and the 14 source-over draws in the ordered
+metal-flow trace for the same PID. It checks the encoder boundaries, texture
+IDs, format, masks, framebuffer reads, fetch slots and RGB and alpha factors.
+The fixed draw uses writes=1 reads=2 with attachment 1 in slot 0. The manual
+draw uses writes=1 reads=3 with attachment 1 in slot 0 and attachment 0 in
+slot 1. A missing trace or a different slot assignment fails verification
+even if all numerical cases pass. The separate --route option retains the
+original green-only and three-target checks in metal-color. If only the
+switch case fails, compare the transition to the reload case. For a tile
+comparison repeat with metal_fb=gmem:ArcFetch and confirm GMEM use locally.
+
+## Capturing a later draw or dispatch
+
+When tracing an application by exact process name with metal_flow, an
+optional metal_flow_from=TOKEN waits for a program name containing TOKEN
+(case sensitive, up to 63 bytes). The matching call is event 1. The
+following calls are kept regardless of name, so consumers of its results
+stay visible. metal_flow_skip counts from this first match. Up to 192
+events after the skip are logged. An absent match gives no event lines.
+The trace describes bound resources. It cannot identify which texels were
+read, establish a dependency on an unbound resource or prove GPU completion.
+Leave both options unset for the standard ArcFetch checks.
+
+## Packed intermediates and extended colour
+
+Use the same build with rc.layers, or run /hakios/bin/ArcFetch --layers
+once. This mode is separate from both the original suite and --switch.
+Use a GPU and Metal image with ArcFetch in metal_procs. Set
+metal_flow=ArcFetch with metal_flow_skip unset and keep ArcFetch,metal-flow:.
+The ordered trace is sufficient here. Start with metal_fb=sysmem:ArcFetch
+to isolate the memory path.
+
+~~~sh
+EXTRA_BIN="$OBJ/arc-fetch/ArcFetch" RC_JOBS="$check/rc.layers" bash darwin/userland/root26-darwin.sh
+python3 -IB "$check/verify.py" --layers --route "$log"
+cc -std=c11 -O2 -Wall -Wextra -Werror "$check/test_layers.c" -o "$OBJ/arc-fetch/test_layers"
+"$OBJ/arc-fetch/test_layers"
+~~~
+
+Five cases use synthetic textures and six draws. Each draw reads and writes
+three initialized targets. The colour outputs are half4, float2 and half4.
+The middle target always stores RG32Float. The samples use unnormalized
+coordinates and clamp-to-edge addressing.
+
+| Case | Target 0 | Check |
+| --- | --- | --- |
+| pack10 | 130 by 130 RGB10A2Unorm | Sample an RGBA16Float source at texel centres. Clip only the normalized output, retain negative and extended blue on target 2 and exercise all four alpha codes. |
+| to8 | 96 by 96 BGRA8Unorm | Linearly sample the packed output at fractional weights 1/4 horizontally and 3/4 vertically. |
+| relay8 | 128 by 128 BGRA8Unorm | Repeat on the previous BGRA8 output. The second filter changes every red code. |
+| alpha-over | 130 by 130 RGBA16Float | Sample A8Unorm and BGRA8Unorm at slots 0 and 3. Apply premultiplied source-over to signed, extended colour. |
+| alpha-twice | 130 by 130 RGBA16Float | Repeat source-over in an overlapping scissor and check the unaffected border. |
+
+The last two cases map interpolated mask and tint codes to binary fractions.
+The mask uses 32/256 or 96/256 opacity. The tint represents extended RGB
+as code/64 minus one. Slot 1 reads the packed alpha and slot 2 reads the
+relay alpha as independent tags on target 2. The CPU checks every stored
+channel after each command buffer, using raw integer codes for normalized
+targets and exact finite values for the floats. The host test checks
+the code tables and a closed-form two-layer result.
+
+Require PASS done cases=5/5. The --route option also requires all ordered
+writes=7 reads=7 records with the expected formats and texture dependencies,
+including slots 4,6,5 for the last three draws. A different slot assignment
+can fail the route check separately from the numerical result. Inspect the
+first failing case before attributing a downstream mismatch. This test
+covers shared textures with defined loads. It does not test IOSurface
+conversion, unspecified attachment contents, or system shaders.
+
+## A8 view of an R8 drawing
+
+Use the opt-in command `/hakios/bin/ArcFetch --alpha-view`. Keep
+`gpu=1 metal=1 metal_procs=ArcFetch keep_words=ArcFetch`. For the optional
+route check, add `metal_flow=ArcFetch` without a filter or skip count.
+
+~~~sh
+EXTRA_BIN="$OBJ/arc-fetch/ArcFetch" RC_JOBS="$check/rc.alpha-view" bash darwin/userland/root26-darwin.sh
+python3 -IB "$check/verify.py" --alpha-view "$log"
+python3 -IB "$check/verify.py" --alpha-view --route "$log"
+cc -std=c11 -O2 -Wall -Wextra -Werror "$check/test_alpha.c" -o "$OBJ/arc-fetch/test_alpha"
+"$OBJ/arc-fetch/test_alpha"
+~~~
+
+Require `PASS done cases=4/4`. The first command buffer draws a 129 by 67
+R8Unorm mask with pixel format view usage, then consumes its A8Unorm view
+without a CPU round trip. `r8-write` checks all 8,643 original bytes after
+completion. `a8-view`, `a8-direct` and `r8-direct` test the view, an
+independent A8 upload and the original R8 texture. The three `bad` counts
+refer to integer texel reads, linear samples at texel centres and
+premultiplied magenta over opaque green using the sampled alpha.
+The A8 results must be (0, 0, 0, r) and (r, 255 - r, r, 255) after blending.
+R8 must return (r, 0, 0, 255) and produce opaque magenta. Compare every
+channel as an exact RGBA8Unorm code. The pattern visits all 256 values.
+`--route` additionally checks the four draw records, separate texture
+handles, input formats, blend state and reuse of the original R8 handle.
+
+## Coverage, discard and masking
+
+Use `--coverage` to exercise RG32Float as a two-component mask. The first
+draw writes R and G in a scissor. A second draw adds a negative value to G
+alone in an overlapping scissor. The last draw reads those values, discards
+the fragment when R is below one half, and uses R minus G as the weight.
+Every pixel of a stored target is checked against the CPU result, including
+scissor boundaries and regions where the previous value should survive.
+
+| Case | Initial RG | Last draw | Stored attachments |
+| --- | --- | --- | --- |
+| cov-cut | 0, 0 | Multiply a colour by the weight | All |
+| cov-bias | 0.625, 0.5 | Same with nonzero initial coverage | All |
+| cov-mrt | 0, 0 | Fetch three targets and mix two colours | All |
+| cov-drop | 0, 0 | Same mix in a single encoder | Colour 0 only |
+| cov-reload | 0, 0 | End the encoder after the G update, reload, then mix | All |
+
+Run the CPU reference test as above. For the device run, use the same build,
+`rc.coverage` and these additional boot arguments on a diagnostic image.
+
+```text
+metal_procs=ArcFetch metal_flow=ArcFetch metal_flow_from=arc_cov_rg metal_history=ArcFetch keep_words=ArcFetch,metal-flow:,metal-before:
+```
+
+```sh
+python3 -IB "$check/verify.py" --coverage --route "$log"
+```
+
+The route check requires fifteen draws on six encoders with consistent
+attachment identities, masks, fetch slots, clear and store actions. In this
+trial the trigger matches the first draw. In a trace that begins in the
+middle of an encoder, a reported load can refer to a preceding draw in the
+same encoder. The driver consumes the original clears once, then marks the
+remaining draws as loads. The test makes no assertion about the contents
+of a discarded store or an uninitialized load.
+
+## Overlap inside a single draw
+
+Use `rc.prim-order` for a RAM-only ArcFetch run. Use the same image twice,
+with `metal_procs=ArcFetch metal_flow=ArcFetch metal_fps` and one of
+`metal_fb=sysmem:ArcFetch` or `metal_fb=gmem:ArcFetch`. Keep the
+`ArcFetch`, `metal-color:` and `metal-flow:` records. Leave the flow
+start trigger unset. Check each log with
+`python3 verify.py --prim-order --route RUN.log`. The path check verifies
+the process policy, first command buffer and six attachment traces.
+Eligibility for GMEM alone cannot establish where a specific pass ran.
+Check the pass counters or capture the pass trace for a placement claim.
+
+Each trial draws four nested squares covering the intervals [0,256),
+[16,240), [40,216) and [72,184) on each axis. One call uses 24 vertices,
+the other uses four instances of six vertices. Each fragment reads its
+target, multiplies the key by five and appends the layer number. A second
+channel counts the contributing layers. The correct keys from outside in
+are 1, 7, 38 and 194. All four-digit permutations fit exactly in half
+precision. A half target also checks the reverse digits. The three-target
+trial uses RGBA16Float, RG32Float with the red/green mask and RGBA16Float.
+
+A passing run checks all 65,536 pixel centres per target. A mismatch reports
+the first position per failing target and classifies the remaining errors by
+short counts, wrong key with correct count, or other errors. The number of
+short pixels counts affected locations, not the number of missing fragments.
+The independent CPU control uses signed triangle edges with a shared-edge
+tie break. Run it with `cc -std=c11 -Wall -Wextra -Werror test_prim.c -o
+/tmp/test_prim && /tmp/test_prim`.
+
+## `--winding`: the front face a fragment function reads
+
+`rc.winding` runs it. A star with a hole is filled by a fan from one centre, +1 where a triangle faces front and -1 where
+it faces back, through programmable blending: what the fan covers outside the shape cancels only if every fragment is
+told its triangle's side. The draw is made as RenderBox's path fill makes it (a 16-bit vertex id over one index buffer, 21
+segments an instance). Two target layouts, both contours' directions, both `setFrontFacingWinding:` values: 8 cases, every
+pixel but those within 1/50 pixel of an edge. `test_winding.c` checks the reference itself against the even-odd rule.
+
+Run with `metal_flow=ArcFetch` and either `metal_fb=sysmem:ArcFetch` or
+`metal_fb=gmem:ArcFetch`. Keep `ArcFetch,metal-flow:,metal-color:` and use
+`python3 verify.py --winding --route RUN.log`. Each of the eight cases checks
+65,426 pixel centres per attachment. Route checking also verifies the process
+policy, the first command buffer and reuse of each set of attachments across
+all four directions. The selected policy alone cannot confirm where every
+individual pass ran.
+
+## Initial contents in the mixed-target fan
+
+Use `rc.winding-init` with the same process and tracing options as
+`--winding`. Add `metal_passlog=ArcFetch metal_passlog_size=256x256
+metal_passlog_ms=0 metal_passlog_n=32` and retain `passlog:` for the
+actual path of each draw. Run `python3 verify.py --winding-init --route
+RUN.log` to require all 32 cases to pass.
+
+The shader, indices and geometry are unchanged. The three textures are
+reused for the whole sweep. Each group draws the four fan directions.
+The groups clear to zero, clear to an integer tag, upload zero then load,
+and upload a tag then load. A second sweep reverses the group order.
+Each nonzero tag is unique to a trial and attachment. The sums are exact
+in binary16. The logged sample gives four 16-bit words in memory order.
+
+For each failing attachment, `prior` counts pixels whose entire tuple
+equals the previous readback plus this draw's contribution. Coincidental
+matches are possible, especially with a zero background. `nonfinite`
+counts pixels with NaN or infinity. `other` counts the remaining errors.
+All three count as failures. The first draw has no previous sample.

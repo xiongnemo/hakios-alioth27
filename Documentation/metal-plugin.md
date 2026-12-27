@@ -7,6 +7,93 @@ backboardd. iOS 27 has no OpenGL renderer left, and its software renderer leaves
 With `gpu=1 metal=1` and the pieces below, backboardd takes a Metal device of ours, and CoreAnimation draws
 the screen on the Adreno.
 
+## Alioth on iOS 27.2
+
+Build Arcturus for the K40 with `ARCTURUS_CHIP=650` and use a Metal system
+image and a matching plug-in. With `gpu=1 metal=1 metal_fps` check that
+the kernel and the plug-in both report Adreno 650 and chip 0x06050002.
+The device is obtained through `MTLCreateSystemDefaultDevice()`. Do not
+reuse device registration addresses from an older OS.
+
+Three defaults follow the chip reported by the kernel. They apply to
+clients that already receive a device. They do not expand the process list.
+
+| Default on 0x06050002 | Control for a comparison | What to verify |
+| --- | --- | --- |
+| Up to four samples per pixel | `metal_max_samples=2` | Resolve colours, sample positions, depth, stencil and reloading stored samples |
+| Native FP32 filtering for both capability queries | `metal_fp32_native=0` | R16 and R32 scaling, adjacent mip levels and the sampler LOD range |
+| Split eligible local arrays before shader compilation | `metal_split_locals=0` | Array digests, rendered pixels, GPU time and the cache generation |
+
+The filtering override requires both inherited methods with their expected
+Boolean signatures. Test an individual process with `metal_fp32_native=NAME`
+or `metal_split_locals=NAME`. An explicit name limits that feature to the
+selected process. Switching array lowering changes the shader cache
+generation. Compare cold starts separately from warm starts.
+
+On alioth at the 305 MHz boot setting, the Metal page of a local iOS 27
+adaptation of System Check build 74 reported 133 passes, five skips and
+no failures or crashes in each of two RAM boots. The first specified
+`metal_max_samples=4`. The second used all three defaults. The 100-draw
+local-array test at 4x measured 57.11 and 57.12 ms against its 60 ms limit.
+The skips were two older registration checks, the older supply-table
+check and two opt-in workloads. This run does not measure display refresh
+or establish support for every Metal feature. Check the Home icons, widgets
+and app transitions independently.
+
+## Submitting an enqueued command buffer on the A650
+
+On chip `0x06050002` the display compositor (`backboardd`) can submit
+its sole explicit reservation on the calling thread. This is the default
+for that process. Set `metal_inline=0` to use the serial worker again.
+An explicit list **replaces** the default. For example,
+`metal_inline=backboardd,ArcCheck` selects two clients that already have a
+device. An invalid or repeated selection disables this path. The separate
+`metal_queue_qos=NAME` experiment raises the two serial queues to interactive
+priority for a single process. It is off by default.
+
+The fast path requires a single pending reservation at the head, no job
+attached to it and no event wait. A job that has left the list but is
+waiting on the worker still counts. The unready head stays in place until
+the engine has received the commit. An error callback may run before
+commit returns. Only one of the callback and the caller signals submission,
+posts the scheduled handlers and releases the reservation for later jobs.
+Buffers without an explicit reservation still use the usual paths.
+
+With `metal_fps`, the `queue:` line counts direct submissions, explicit
+reservations sent on the caller, and arrivals at the serial worker.
+`waits` counts arrivals that have event dependencies. `to-worker-ms`
+sums the time from committing those queued buffers until the worker starts,
+before their own event waits. It includes delays behind earlier tickets.
+`max` is the largest such delay. Arrivals and GPU completions can belong
+to different reporting intervals.
+
+For a local check, see `graphics/arcturus/runtime/validation/arc-order`.
+A phone trial at 305 MHz passed all four cases including reentry and
+an earlier event wait. Two cold boots with the same 60 Hz scanout settings
+measured a median interval between driver completions of 48.57 ms with the
+worker and 16.73 ms on the caller while scrolling Settings. The corresponding
+median GPU work intervals were 10.81 and 10.35 ms. Both boots ran the same
+gesture sequence, one observation per configuration. These rates do not
+measure the physical panel. Cold full-screen shader variants still affect
+other animations.
+
+A second pair of boots used the same 332-entry local shader seed. The
+median interval between driver completions while scrolling went from
+48.17 ms on the worker to 16.53 ms with the compositor default. The latter
+run counted 133 of 136 intervals under 25 ms during the scroll. Returning
+to the calculator still had an interval over 500 ms. A 60 Hz mode and a
+high fraction of direct scans do not imply stable animation at that rate.
+
+The ArcCheck comparison in
+`graphics/arcturus/runtime/validation/arc-check` tested the application
+separately. Each boot produced 360 callbacks per six-second phase. With
+explicit enqueue in phase B, 359 of 359 submitted commands completed with
+the worker and 360 of 360 with the caller. One callback found the client
+busy on the first boot. Within the six-second window 358 and 360 commands
+respectively had completed. The median time from commit to the handler was
+1.312 and 1.162 ms. Drawable wait times also changed in the control phases.
+Keep application caller submission opt-in while comparing heavier workloads.
+
 ## State (redwood, iOS 27.2 24B119)
 
 Drawn by the GPU, as CoreAnimation means them to look:
@@ -259,6 +346,25 @@ To measure: `metal_fps=1` (every two seconds), `metal_fps=timeline` (a heavy fra
 this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `sweep -a MODULE.air -k 0=HEX -c ...`
 (`HAKIOS_METAL_PHASES=1` times each phase).
 
+## Testing four samples per pixel
+
+Alioth advertises 1, 2 and 4 samples by default. To test the same cap on other chips,
+boot with `metal_max_samples=4 metal_fps`.
+Its heap plans, texture allocation, fragment compiler and render pipeline all use the requested count.
+The device reads its limit once at creation. A local `/private/var/tmp/hakios-max-samples` containing
+`2` or `4` overrides the boot argument. Restart the application after changing that file.
+
+The two-sample mode (`metal_max_samples=2`, the default on other chips) keeps the cheaper path for Maps. The device advertises
+only 1 and 2 samples. A client that requests four anyway gets a two-sample target and pipeline. The texture
+reports its actual count. Invalid counts such as 3 or 8 are refused in either mode.
+
+With `metal_fps` the first four-sample query and allocation in each process report the answer and backing
+sample count. Check for `msaa: supports 4 samples per pixel: YES` and `msaa: requested 4, allocated 4 samples per pixel`.
+Also verify a resolved 64×64 white triangle on black. For an edge on `x = y`, the interior must be white,
+the exterior black and the diagonal must include grey pixels. The two 2x sample locations both lie on that
+diagonal, so the two-sample control has no grey edge. The engine probe's `9ms` case also checks the two-sample
+path at slope 0.625. Host tests cover the policy and backing allocation. Pixel coverage requires the GPU.
+
 ## What is next
 
 - **Opening and closing an app.** The rasterized wallpaper is drawn again into its 896x1856 texture, by the path
@@ -291,9 +397,116 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
   the same rows on every opening, with the icon cache moved aside or the agent restarted. With the device all ten
   rows of the first screen have their icons and the home screen's are whole.
 - **Tile shaders** stay refused while `supportsTileShaders` is NO, as it is.
-- **Other phones' GPUs.** The driver's tables are the A635's (chip 0x06030500, redwood's Adreno 642L). It
-  refuses another chip by name rather than hang it (`hakios_metal_chip_known`). Renoir's Adreno 642
-  (0x06060010) needs its registers checked against `a6xx.hpp` before it is let through.
+- **Other phones' GPUs.** Build the tables for one target, either A635
+  (`ARCTURUS_CHIP=635`, redwood's 0x06030500) or A650
+  (`ARCTURUS_CHIP=650`, alioth's 0x06050002). `arcturus_engine_chip_known`
+  rejects a different nonzero chip ID. Renoir's Adreno 642 (0x06060010)
+  still needs its registers checked against `a6xx.hpp`.
+
+### Checking command buffers
+
+Explicit `-enqueue` reserves a place before commit. A later commit on the same queue waits behind that
+reservation, including when it also waits for an event. Releasing an uncommitted buffer withdraws the
+reservation. The ordinary path with neither a reservation nor a pending event still submits synchronously.
+
+The command buffer reports zero times until successful completion. Kernel start and end bracket the host's
+submission call. GPU start and end report when that call returned successfully and when the host observed its
+fence. These are host uptime boundaries. Hardware may already be executing at the first observation and may
+finish before the waiter runs. The GPU counter used by per-pass profiling has a separate time origin.
+
+For a direct device vector argument such as `device const float4 *`, the render encoder checks the alignment of
+the declared type before recording the draw. A 16-byte offset is valid for that declaration. An offset of
+4 is valid for a scalar float, but misaligned for the vector. The usual skip or `metal_strict=1` policy applies.
+A skipped first draw leaves its clear pending for the encoder.
+
+### Following a colour error
+
+To compare function constants supplied on pipeline entries and their linked functions,
+use `metal_linkfc=iconservicesagent` and keep `metal-linkfc:` lines. The diagnostic
+is off by default. It accepts one exact process name and reports up to 64 linked
+functions per process. Each `vs`, `fs` or `cs` descriptor stage has its own slots
+starting at zero, with private functions after public ones and a limit of 16 slots.
+The trace names only the entry point. It omits values, indices, labels and shader data.
+
+`entry_n` and `linked_n` count supplied records visible to the plug-in. Each linked
+record contributes to `same`, `conflict` or `missing` according to the last entry
+value for its index. The comparison uses all 256 zero-padded bits, independent
+of type. A missing entry value can be distinct from an explicit zero. `full=1`
+means either input reached the 64-record cap. The trace observes descriptor
+metadata, including compute descriptors, without changing compiler inputs or
+cache keys. A conflict does not establish that the shader read that constant.
+
+On chip `0x06050002`, set `metal_linkscope=iconservicesagent` to test per-function
+bindings for one named process. Omit the option to restore the shared entry bindings.
+The vertex and fragment stages take separate lists. Each linked function gets its
+own assignments, even when its list is empty or another function uses the same index.
+The compiler includes these assignments in both stage caches. The limit is 16 links
+across a render descriptor and 64 assignments per function. A linked fragment keeps
+the linked program when the entry-only buffer specialiser runs. Compute is unchanged.
+
+Keep `metal-linkscope:` to see the link counts, total assignments and compile result.
+The optional `metal-linkfc:` comparison still runs on the original descriptor, so
+`missing` counts differences from the entry even after a successful scoped link.
+
+Use `metal_flow=iconservicesagent` and keep `metal-flow:` for the ordered trace. This separate diagnostic is
+off by default. It takes one exact process name and records up to 192 draw and dispatch events. Set
+`metal_flow_skip=N` to omit the first N events (up to 100000). Sort by event number within one process.
+The e number groups events by encoder. Match an output `#ID outN` with later `tN=#ID/format` inputs to follow
+a texture through successive passes. IDs are texture object serials. Views can have separate IDs, bindings
+do not prove sampling, and encoding order may differ from execution order. Ellipses mark truncated binding
+lists. For R8Unorm or A8Unorm views, keep `metal-view:` to connect source and
+view serials. A later swizzle can create another serial. These messages include up
+to 64 view changes per process from device creation, even if the draw trace starts
+later. No pixels are read back.
+
+With a start token or a skipped prefix, set `metal_history=iconservicesagent`
+for the same process to trace inputs across the start of a capture. Keep
+`metal-before:` alongside `metal-flow:`. The first 48 input matches can name a
+pre-trigger draw, compute image binding, 2D upload or texture blit. Each match
+uses the exact serial in a bounded table. A later collision drops the old entry.
+The table freezes at the trigger. These are candidate encoding sites only.
+Other views, clear-only passes, and subsequent writes can affect the same storage.
+For the first 48 encoders, the first captured draw with an RG32Float target in
+slot one also reports its load and store actions and the requested clear when
+present. No pixel values, shader constants or resource addresses are captured.
+
+For an A/B test, use `metal_flow=iconservicesagent` alone, then repeat with
+`metal_aux_zero=iconservicesagent` as well. Both flags must name the same process.
+For passes with a colour target at zero and an RG32Float, RGBA16Float pair at one and two,
+the second run changes only `DontCare` loads of that pair to transparent black clears.
+Keep `metal-aux:` to check that the experiment ran. Bits 1 and 2 of `changed mask`
+identify the affected targets. The first target, explicit loads and clears, and store actions
+are left intact. Compare the same screen crop after each cold boot. This probes dependence
+on unspecified initial contents. A bound target alone does not establish that a shader read it.
+
+For one diagnostic boot, add `metal_color=iconservicesagent` and include `metal-color:` in `keep_words`. The
+value of `metal_color` is a comma-separated list of exact process names. The plug-in logs up to 80 distinct states from the first
+4096 matching draws and dispatches per process. Add `metal_color_match=custom_effect` to narrow it to program
+names containing that string, or `metal_color_match=ci_` for Core Image kernels. Both diagnostics are off by default.
+
+- `writes` and `reads` are hexadecimal attachment masks for colour writes and framebuffer fetch. `outN` names an
+  attached target in either mask. `fetch` on that target is a hexadecimal mask of the internal texture slots
+  used for the fetch, so `fetch=4` means slot 2. `fb` applies to the entire fragment stage. The separate
+  `tN` entries are fragment or compute textures bound by the app. Dimensions and Metal format are
+  followed by the channel selectors of the sampling view (`rgb1` supplies constant alpha one). `+srgb` records the
+  hardware sRGB bit. Bound textures may go unused. A compute binding may be a destination. The trace does no
+  pixel readback and cannot infer the colour profile of the source image.
+- `half` describes the compiled fragment output. `mask` gives the Metal colour write mask, with `c` selecting
+  red and green. With blending enabled, `rgb` and `a` give operation, source and destination factor in Metal's enum
+  values. Thus `rgb=0:1,5` adds the source to the destination scaled by one minus source alpha.
+- Separately, `metal_vertex_log=SpringBoard` includes a sanitised pipeline label and fragment name in at most
+  12 `metal-vertex:` lines for descriptors lacking a vertex function. Use only for local diagnostics since these
+  strings come from the application. The normal pipeline error is unchanged.
+
+To compare tile and system memory on the same scene, leave `metal_gmem=1` and all other settings unchanged.
+Boot once with `metal_fb=gmem:iconservicesagent` and once with `metal_fb=sysmem:iconservicesagent`. Each selects a
+single exact process name and applies to its command buffers, including passes without a fetch. Both keep Metal
+enabled. `gmem` drops the draw threshold and tuner, while retaining tile size, attachment and alignment checks.
+`sysmem` disables tiling in that process. With `metal_gmem=0`, a request for `gmem` is ignored.
+
+Look for `metal-color: this process uses` and use `metal_fps=1` to check that relevant passes actually changed
+paths. Ineligible passes remain in system memory, so an unchanged image alone cannot rule out a path-specific
+problem. Omit `metal_fb` for the normal policy. This comparison does not require `metal_color` tracing.
 
 ## The first generation
 

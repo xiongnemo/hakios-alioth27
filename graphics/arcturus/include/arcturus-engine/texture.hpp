@@ -34,6 +34,8 @@ namespace arcturus::engine {
 enum class PixelFormat : uint32_t {
     kA8Unorm = 1,
     kB5G6R5Unorm = 40,     // packed in 16 bits, named from the low bits as Gallium names them: B in 0..4, R in 11..15
+    kA1BGR5Unorm = 41,     // A bit 0, B 1..5, G 6..10, R 11..15
+    kABGR4Unorm = 42,      // A in the low nibble, R in the high nibble
     kBGR5A1Unorm = 43,     // B in 0..4, G 5..9, R 10..14, A 15 (CoreAnimation backs some layers with it)
     kR8Unorm = 10,
     // the integer and signed-normalised colour formats, one to four channels: each one FMT6 to the TP, the RB and the
@@ -75,6 +77,7 @@ enum class PixelFormat : uint32_t {
     kRG32Float = 105,
     kRGBA16Float = 115,
     kRG11B10Float = 92,
+    kRGB9E5Float = 93,     // unsigned RGB with a shared exponent, sampled only
     kRGB10A2Unorm = 90,    // red in the low 10 bits, alpha in the top 2 (Gallium's R10G10B10A2_UNORM)
     kBGR10A2Unorm = 94,    // blue in the low 10 bits (B10G10R10A2_UNORM): the same layout, the swap WXYZ    // three unsigned floats packed in 32 bits, red in the low 11 (Gallium's R11G11B10_FLOAT): an HDR target
     kRGBA32Uint = 123,
@@ -177,7 +180,7 @@ constexpr uint32_t kTextureUsageRenderTarget = 4;   // MTLTextureUsageRenderTarg
 
 struct FormatInfo {
     PixelFormat format;
-    a6xx::a6xx_format fmt6;    // TEX_CONST_0.FMT: fd6_format_table.c's .tex column, which is also its storage format for every format here
+    a6xx::a6xx_format fmt6;    // TEX_CONST_0.FMT, from fd6_texture_format (linear layouts include a special case for A1B5G5R5)
     uint32_t bytesPerPixel;
     a6xx::a3xx_color_swap swap; // WZYX for RGBA-ordered formats, WXYZ for BGRA (fd6_format_table.c:163, 174)
     bool hasAlpha;             // without one SWIZ_W reads ONE (fdl6_format_swiz, fd6_view.c:117-120): Metal's (x, y, z, 1) for such formats
@@ -279,7 +282,7 @@ public:
     // -newTextureViewWithPixelFormat:textureType:levels:slices:: a texture over PARENT's memory (a write through either
     // is seen through the other), in FORMAT -- PARENT's, or another colour format of the same bytes a pixel -- of TYPE,
     // levels BASE_LEVEL .. + LEVELS - 1 and slices BASE_SLICE .. + SLICES - 1 of PARENT. Served: every level from 0 in
-    // PARENT's type (a prefix of its layout); one level L as a 2D texture (its rows are a 2D layout of their own); of
+    // PARENT's type, any consecutive levels of a linear 2D colour texture, one level as 2D, and of
     // a one-level 2D array or cube, a slice as 2D, or a run of slices as a 2D array, or six as a cube. nullptr with *why.
     static std::shared_ptr<Texture> view(const std::shared_ptr<Texture>& parent, PixelFormat format, TextureType type, uint32_t baseLevel, uint32_t levels,
                                          uint32_t baseSlice, uint32_t slices, std::string* why);
@@ -437,11 +440,13 @@ struct SamplerDesc {
 // life of its own on the GPU and freeing one needs no in-flight case.
 struct Sampler {
     uint32_t words[4] = {};
-    uint64_t id = 0;   // makeSampler's: what an argument buffer encodes for it (gpuResourceID), never 0
+    uint64_t id = 0;   // nonzero gpuResourceID for makeSampler; zero for private encoder bindings
 };
 // the sampler makeSampler made with ID, as it was made (a copy kept for the process: samplers are 24 bytes and few);
 // nullptr for an id makeSampler never gave
 const Sampler* samplerById(uint64_t id);
+// An encoder's LOD range replaces the two LOD fields of this binding alone. The new words never enter the ID registry.
+bool samplerWithLod(const Sampler& source, float minimum, float maximum, Sampler* out, std::string* why);
 
 // Metal's descriptor as the a6xx sampler words, as Gallium's fd6_sampler_state_create encodes PIPE's (fd6_texture.cc:250-306):
 // NotMipmapped sets MIPFILTER_LINEAR_FAR as Gallium does for PIPE_TEX_MIPFILTER_NONE; ClampToZero and ClampToBorderColor

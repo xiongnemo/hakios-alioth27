@@ -1,4 +1,5 @@
 #include "arcturus-engine/command.hpp"
+#include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/texture.hpp"
 
 #include <algorithm>
@@ -6,9 +7,11 @@
 #include <cerrno>
 #include <map>
 #include <mutex>
+#include <cstdio>
 #include <cstring>
 #if defined(__APPLE__)
 #include <pthread.h>
+#include <time.h>
 #endif
 
 namespace arcturus::engine {
@@ -369,15 +372,24 @@ bool CommandBuffer::fail(const std::string& why) {
     return false;
 }
 
+void CommandBuffer::setProfile(bool on) {
+    profile_ = on;
+    // Start only before recording any work. A late profiling request can still time passes.
+    if (on && !counterPair_ && stream_.words().empty()) {
+        stamp(2 * kMaxProfiled);
+        counterPair_ = profileStamps_ != nullptr;
+    }
+}
+
 void CommandBuffer::stamp(uint32_t slot) {
     if (profileStamps_ == nullptr) {
         std::string why;
-        profileStamps_ = queue_.takeBuffer(16 * kMaxProfiled, &why);
+        profileStamps_ = queue_.takeBuffer(16 * (kMaxProfiled + 1), &why);
         if (profileStamps_ == nullptr) {
             profile_ = tuning_ = false;
             return;
         }
-        memset(profileStamps_->contents(), 0, 16 * kMaxProfiled);
+        memset(profileStamps_->contents(), 0, 16 * (kMaxProfiled + 1));
         keep(profileStamps_);
     }
     const uint64_t at = profileStamps_->gpuAddress() + 8ull * slot;
@@ -496,6 +508,9 @@ void CommandQueue::tuned(uint64_t key, bool gmem, double us) {
 }
 
 void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
+    // Past the stamp limit later tails can reuse the last pair. Never
+    // attribute that slot to a particular pass in the interval log.
+    if (passLog_ && profiled_.size() == kMaxProfiled) passLogOverflow_ = true;
     if (!(profile_ || tuning_) || profiled_.size() >= kMaxProfiled) return;
     { PassTime t{}; t.kind = kind, t.width = width, t.height = height; profiled_.push_back(std::move(t)); }
     stamp(uint32_t(2 * (profiled_.size() - 1)));
@@ -504,6 +519,58 @@ void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
 void CommandBuffer::stampEnd() {
     if (!(profile_ || tuning_) || profiled_.empty()) return;
     stamp(uint32_t(2 * (profiled_.size() - 1) + 1));
+}
+
+void CommandBuffer::enablePassLog(uint32_t width, uint32_t height) {
+    if (!counterPair_) setProfile(true);
+    passLog_ = counterPair_;
+    logWidth_ = width;
+    logHeight_ = height;
+}
+
+void CommandBuffer::logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const char*, void*), void* context) const {
+    if (status() != kCompleted || !passLog_ || !emit || !profileStamps_ || !fence_) return;
+    const auto* ticks = static_cast<const uint64_t*>(profileStamps_->contents());
+    const uint64_t start = ticks[2 * kMaxProfiled], end = ticks[2 * kMaxProfiled + 1];
+    if (!start || end <= start) return;
+    const size_t count = profiled_.size() - (passLogOverflow_ ? 1 : 0);
+    // CP_ALWAYS_ON_COUNTER advances 96 ticks every five microseconds.
+    const uint64_t threshold = (uint64_t(minUs) * 96 + 4) / 5;
+    for (size_t i = 0; i < count; i++) {
+        const PassTime& p = profiled_[i];
+        if ((logWidth_ && p.width != logWidth_) || (logHeight_ && p.height != logHeight_) || (draws && p.draws != draws)) continue;
+        const uint64_t a = ticks[2 * i], b = ticks[2 * i + 1];
+        if (a < start || b <= a || b > end || b - a < threshold) continue;
+        // One write, including the draw list. Leave room for hm_print's process prefix and any omitted count.
+        char line[880];
+        const char* kind = p.kind == kPassDraw ? "draw" : p.kind == kPassCopy ? "copy" : p.kind == kPassClear ? "clear" : "dispatch";
+        const int n = snprintf(line, sizeof(line),
+            "passlog: f=%u cb=%llu-%llu host_us=%llu-%llu p=%zu/%zu pt=%llu-%llu us=%.2f %s %ux%u %s tiles=%u draws=%u fetch=%u",
+            fence_, (unsigned long long)start, (unsigned long long)end,
+            (unsigned long long)(hostTimes_.submit / 1000), (unsigned long long)(hostTimes_.fence / 1000),
+            i, count, (unsigned long long)a, (unsigned long long)b, double(b - a) / 19.2,
+            kind, p.width, p.height, p.tiles ? "gmem" : p.kind == kPassDraw ? "sysmem" : "-", p.tiles, p.draws, p.fetches);
+        if (n < 0 || size_t(n) >= sizeof(line)) continue;
+        size_t used = size_t(n);
+        uint32_t listed = 0;
+        for (const auto& d : logDraws_) {
+            if (d.pass != i) continue;
+            char label[128];
+            int len = snprintf(label, sizeof(label), " %u:%s/%uw/%uv/%ux%u", d.index, d.name, d.fsWords, d.vertices, d.width, d.height);
+            if (d.selection && len >= 0 && size_t(len) < sizeof(label)) {
+                const int nTag = snprintf(label + len, sizeof(label) - size_t(len), "@%u.%u%c",
+                                          uint32_t(d.selection >> 24), unsigned((d.selection >> 8) & 0xffff), int(d.selection & 0xff));
+                if (nTag < 0) break;
+                len += nTag;
+            }
+            if (len < 0 || size_t(len) >= sizeof(label) || used + size_t(len) + 24 > sizeof(line)) break;
+            memcpy(line + used, label, size_t(len) + 1);
+            used += size_t(len);
+            listed++;
+        }
+        if (listed < p.draws) snprintf(line + used, sizeof(line) - used, " omitted=%u", p.draws - listed);
+        if (!emit(line, context)) break;
+    }
 }
 
 void CommandBuffer::drawStamp(uint32_t slot) {
@@ -772,6 +839,8 @@ CommandQueue::~CommandQueue() {
 
 std::shared_ptr<CommandBuffer> CommandQueue::commandBuffer() {
     std::shared_ptr<CommandBuffer> cb(new CommandBuffer(shared_from_this()));
+    cb->gmem_ = gmemDefault_.load(std::memory_order_relaxed);   // (setGmemDefault: true unless a caller turned it off)
+    cb->syncProg_ = syncProgDefault_.load(std::memory_order_relaxed);   // (setSyncProgDefault)
     {
         SpareUses& u = spareUses();
         std::lock_guard<std::mutex> g(u.lock);
@@ -804,9 +873,10 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
 }
 
 namespace {
-// the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
-constexpr uint32_t kSpCores = 2;
-constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
+// the chip's SP cores and fibers an SP (freedreno_devices.py: the 7c+ Gen 3 entry num_ccu 2, the A650's 3; fibers_per_sp
+// 128 * 2 * 16 in both -- a6xx.hpp, which the private memory is sized from: per SP, times the SPs, as fd6 and turnip do)
+constexpr uint32_t kSpCores = a6xx::kNumSpCores;
+constexpr uint32_t kFibersPerSp = a6xx::kFibersPerSp;
 }  // namespace
 
 std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
@@ -848,6 +918,46 @@ std::unique_ptr<Bo> CommandQueue::takeCommandBo(size_t bytes, int* error) {
     return gpu_.newBo(std::max(bytes, kCommandBo), kBoGpuReadOnly | kBoWriteCombined, error);
 }
 
+// Metal reports system uptime. Transport::nowNs on the phone includes sleep for kernel deadlines,
+// so it is a different clock. Per-pass GPU counter stamps keep their independent origin and units.
+static uint64_t hostUptimeNs(Gpu& gpu) {
+#if defined(__APPLE__)
+    (void)gpu;
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    return uint64_t(gpu.transport().nowNs());
+#endif
+}
+
+CommandBuffer::DeviceTimes QueueClock::observe(CommandBuffer::HostTimes host, uint64_t start, uint64_t end) {
+    // The GPU and the host do not share an epoch. Start with the first observed fence as
+    // an upper bound, then tighten it when the waiter wakes with less delay. Only convert
+    // deltas, and re-anchor if the counter resets or the host clock stopped during sleep.
+    // One tick is 625/12 ns. Discard missing, reversed or implausibly long intervals.
+    const uint64_t floor = std::max(previous_, host.accepted);
+    CommandBuffer::DeviceTimes t{floor, host.fence, false};
+    if (start && end > start && end - start <= UINT64_MAX / 625) {
+        const uint64_t duration = (end - start) * 625 / 12;
+        if (duration <= host.fence - host.submit) {
+            uint64_t projected = host.fence;
+            if (tick_ && start >= tick_ && end - tick_ <= UINT64_MAX / 625) {
+                const uint64_t delta = (end - tick_) * 625 / 12;
+                if (delta <= host.fence - uptime_ && uptime_ + delta >= host.submit)
+                    projected = uptime_ + delta;
+            }
+            tick_ = end;
+            uptime_ = projected;
+            t.end = std::max(floor, projected);
+            t.start = std::max(floor, t.end - std::min(t.end, duration));
+            t.sampled = true;
+        }
+    }
+    // No counter pair (profiling off or no stamp storage): retain host bounds in queue order.
+    // Leave the kernel timestamps and the actual fence observation untouched.
+    previous_ = t.end;
+    return t;
+}
+
 void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     cb->committedAt_ = gpu_.transport().nowNs();
     if (!cb->error_.empty()) {
@@ -858,6 +968,10 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();
+    if (cb->counterPair_) {
+        cb->stamp(2 * CommandBuffer::kMaxProfiled + 1);
+        cb->stream_.waitMemWrites();
+    }
     const std::vector<uint32_t>& w = cb->stream_.words();
     // the stream as runs the GPU's IB_SIZE can count, cut between packets: one IB1 a run, run in order (a stream of
     // more than 2^20 words -- some thousands of draws in one command buffer -- was handed over as one, and the command
@@ -884,7 +998,9 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;
     cb->faultsAtCommit_ = gpu_.faults();
+    cb->hostTimes_.submit = hostUptimeNs(gpu_);
     int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
+    cb->hostTimes_.accepted = hostUptimeNs(gpu_);
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
         idle_.push_back(std::move(cb->commands_));
@@ -915,6 +1031,7 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         std::shared_ptr<CommandQueue> self = cb->owner_;
         g.unlock();
         int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
+        cb->hostTimes_.fence = hostUptimeNs(gpu_);
         cb->completedAt_ = gpu_.transport().nowNs();
         // A fence that passed is not yet a submission that ran. When the kernel resets a hung GPU (gpu_recover=1) it
         // gives up everything the GPU had been given, the hung submission and those behind it in the ring, by setting
@@ -943,6 +1060,14 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
             g.lock();
             quarantined_.push_back(cb);
             g.unlock();
+        }
+        if (e == 0) {
+            // Do not touch the stamp buffer of a reset, failed or still-running submission.
+            const uint64_t* pair = cb->counterPair_ ?
+                static_cast<const uint64_t*>(cb->profileStamps_->contents()) + 2 * CommandBuffer::kMaxProfiled : nullptr;
+            cb->deviceTimes_ = clock_.observe(cb->hostTimes_, pair ? pair[0] : 0, pair ? pair[1] : 0);
+        } else {
+            clock_ = QueueClock{};
         }
         cb->finish(e == 0 ? CommandBuffer::kCompleted : CommandBuffer::kError, !poisoned);
         g.lock();

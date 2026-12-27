@@ -111,7 +111,13 @@
 #include <unistd.h>
 
 #include "arcturus-engine/arcturus_engine.h"
+#include "arcturus-engine/msaa_policy.h"
+#include "arcturus-engine/commit_order.h"
+#include "arcturus-engine/stencil_copy.h"
 #include "ca_paths.h"
+#include "fp32_probe.h"
+#include "linked_fc.h"
+#include "flow_history.h"
 
 static void hm_prewarm_start(void);
 
@@ -579,6 +585,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	io_service_t _acceleratorService;        /* the IOAcceleratorES service Metal handed us */
 	arcturus_engine_device *_gpu;               /* arcturus-engine's device: the kernel's HakiosGPU client */
 	struct MTLTargetDeviceArch _target;      /* answered by pointer: see -targetDeviceInfo */
+	unsigned _hmMaxSamples;                  /* fixed for the lifetime of this device, including its pipeline workers */
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
 	NSString *_name;
@@ -641,7 +648,6 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	MTLPixelFormat _ycbcrFormat;        /* ... and the private format it was asked as (500, 540), which it answers */
 	void *_deallocBytes;
 	NSUInteger _deallocLength;
-	NSUInteger _askedSamples;           /* a multisample texture given fewer samples than asked (hm_target_samples): what it answers */
 	MTLPixelFormat _askedFormat;        /* a Depth16Unorm texture, kept as Depth32Float (hm_depth16): the format it answers */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device texture:(arcturus_engine_texture *)texture
@@ -661,7 +667,6 @@ static void hm_fps_waited(double seconds);   /* metal_fps: time in -waitUntilCom
 static void hm_fps_drew(double seconds, unsigned cpu);   /* metal_fps: our time in a draw call */
 static void hm_fps_core(double seconds);   /* metal_fps: the core's time in a draw call */
 static BOOL hm_fps_on(void);                          /* metal_fps: command buffers timed pass by pass */
-static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_samples: the samples a multisample target is given */
 #define HM_CACHE_DIR  "/private/var/db/arcturus-engine-cache"     /* compiled stages, kept across boots by var_store */
 /* where the small image is mounted, every path of it below: /hakios as common's mkimage26.py mounts it; a tree that mounts
  * it elsewhere says so when it builds the plug-in (-DHM_IMAGE_ROOT=...) -- with the path written out, the seed of the
@@ -672,15 +677,17 @@ static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_sample
 #define HM_CACHE_SEED HM_IMAGE_ROOT "/share/arcturus-engine-cache"     /* the same, baked into the image (read-only) */
 static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled rendering where a pass allows it */
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
+static int hm_sync_prog(void);                        /* metal_sync_prog=0/1: a wait for idle where a draw's program changes */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
+static unsigned hm_gmem_draws(void);
 static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N: tile cap for single-sample GMEM */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
 - (void)hakiosRefreshShadow;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)hakiosMemoryless;         /* asked for with MTLStorageModeMemoryless */
+- (BOOL)hakiosApplySwizzle:(MTLTextureSwizzleChannels)swizzle;
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
-- (void)hakiosAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 - (void)hakiosAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
 @end
 
@@ -692,7 +699,7 @@ static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N:
  * looks inside one on this road (the encoder that binds it is ours), and _MTLDepthStencilState's initialiser is not one
  * this plug-in knows the contract of. */
 /* A fence: a name for an ordering this device already keeps. Every encoder of a command buffer runs in the order it
- * was encoded and every command buffer of the queue in commit order, each dispatch and pass flushing what it wrote
+ * was encoded and every command buffer of the queue in enqueue order, each dispatch and pass flushing what it wrote
  * before the next begins, so -updateFence: and -waitForFence: have nothing to add and the encoders take them as
  * no-ops. What Metal requires of the object is a device and a label. */
 @interface ArcturusFence : NSObject <MTLFence> {
@@ -1429,7 +1436,7 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 	NSString *_name;
 	MTLBindingType _type;
 	MTLArgumentAccess _access;
-	NSUInteger _index;
+	NSUInteger _index, _arrayLength;
 	BOOL _used;
 }
 @end
@@ -1548,7 +1555,6 @@ hm_refl_descriptor(MTLDataType type)
 	MTLTextureType _textureType;
 	MTLDataType _textureDataType;
 	BOOL _depth;
-	NSUInteger _arrayLength;
 }
 @end
 
@@ -1570,6 +1576,88 @@ hm_refl_descriptor(MTLDataType type)
 - (NSUInteger)threadgroupMemoryDataSize { return _dataSize; }
 @end
 
+/* SceneKit and SpriteKit enumerate the older argument arrays by name. An MTLBinding is not
+ * an MTLArgument: in particular, the latter asks for isActive rather than isUsed. Keep a
+ * reference to the exact binding (and its type graph), including unused declarations. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@interface HakiosReflArgument : MTLArgument {
+@public
+	HakiosReflBinding *_hmBinding;
+	MTLArgumentType _hmType;
+}
+@end
+
+@implementation HakiosReflArgument
+- (void)dealloc { [_hmBinding release]; [super dealloc]; }
+- (NSString *)name { return [_hmBinding name]; }
+- (MTLArgumentType)type { return _hmType; }
+- (MTLArgumentAccess)access { return [_hmBinding access]; }
+- (NSUInteger)index { return [_hmBinding index]; }
+- (BOOL)isActive { return [_hmBinding isUsed]; }
+- (NSUInteger)arrayLength { return _hmBinding->_arrayLength; }
+
+- (HakiosReflBufferBinding *)hmBuffer
+{
+	return _hmType == MTLArgumentTypeBuffer ? (HakiosReflBufferBinding *)_hmBinding : nil;
+}
+- (HakiosReflThreadgroupBinding *)hmThreadgroup
+{
+	return _hmType == MTLArgumentTypeThreadgroupMemory ? (HakiosReflThreadgroupBinding *)_hmBinding : nil;
+}
+- (HakiosReflTextureBinding *)hmTexture
+{
+	return _hmType == MTLArgumentTypeTexture ? (HakiosReflTextureBinding *)_hmBinding : nil;
+}
+- (NSUInteger)bufferAlignment { return [[self hmBuffer] bufferAlignment]; }
+- (NSUInteger)bufferDataSize { return [[self hmBuffer] bufferDataSize]; }
+- (MTLDataType)bufferDataType { return [[self hmBuffer] bufferDataType]; }
+- (MTLStructType *)bufferStructType { return [[self hmBuffer] bufferStructType]; }
+- (MTLPointerType *)bufferPointerType { return [[self hmBuffer] bufferPointerType]; }
+- (NSUInteger)threadgroupMemoryAlignment { return [[self hmThreadgroup] threadgroupMemoryAlignment]; }
+- (NSUInteger)threadgroupMemoryDataSize { return [[self hmThreadgroup] threadgroupMemoryDataSize]; }
+- (MTLTextureType)textureType { return [[self hmTexture] textureType]; }
+- (MTLDataType)textureDataType { return [[self hmTexture] textureDataType]; }
+- (BOOL)isDepthTexture { return [[self hmTexture] isDepthTexture]; }
+@end
+
+static NSArray *
+hm_refl_arguments(NSArray *bindings, const char *stage)
+{
+	/* Cache on the immutable array. The wrappers retain its elements, never the array. */
+	static char key;
+	NSArray *kept;
+	NSMutableArray *args;
+	NSUInteger active = 0;
+
+	if (![bindings count]) return @[];
+	if ((kept = objc_getAssociatedObject(bindings, &key)) != nil) return kept;
+	args = [NSMutableArray arrayWithCapacity:[bindings count]];
+	for (HakiosReflBinding *b in bindings) {
+		MTLArgumentType type;
+		switch ([b type]) {
+		case MTLBindingTypeBuffer: type = MTLArgumentTypeBuffer; break;
+		case MTLBindingTypeTexture: type = MTLArgumentTypeTexture; break;
+		case MTLBindingTypeSampler: type = MTLArgumentTypeSampler; break;
+		case MTLBindingTypeThreadgroupMemory: type = MTLArgumentTypeThreadgroupMemory; break;
+		default: continue; /* no legacy representation */
+		}
+		HakiosReflArgument *a = [[HakiosReflArgument alloc] init];
+		a->_hmBinding = [b retain];
+		a->_hmType = type;
+		active += [a isActive] != NO;
+		[args addObject:a];
+		[a release];
+	}
+	if (hm_fps_on()) {
+		hm_print("reflection: %s %lu arguments, %lu active\n", stage, (unsigned long)[args count], (unsigned long)active);
+	}
+	kept = [NSArray arrayWithArray:args];
+	objc_setAssociatedObject(bindings, &key, kept, OBJC_ASSOCIATION_RETAIN);
+	return kept;
+}
+#pragma clang diagnostic pop
+
 @interface HakiosReflRender : MTLRenderPipelineReflection {
 @public
 	NSArray *_vertex, *_fragment;
@@ -1583,8 +1671,8 @@ hm_refl_descriptor(MTLDataType type)
 - (NSArray *)tileBindings { return @[]; }
 - (NSArray *)objectBindings { return @[]; }
 - (NSArray *)meshBindings { return @[]; }
-- (NSArray *)vertexArguments { return @[]; }
-- (NSArray *)fragmentArguments { return @[]; }
+- (NSArray *)vertexArguments { return hm_refl_arguments(_vertex, "vertexArguments"); }
+- (NSArray *)fragmentArguments { return hm_refl_arguments(_fragment, "fragmentArguments"); }
 - (NSArray *)tileArguments { return @[]; }
 @end
 
@@ -1597,7 +1685,7 @@ hm_refl_descriptor(MTLDataType type)
 @implementation HakiosReflCompute
 - (void)dealloc { [_bindings release]; [super dealloc]; }
 - (NSArray *)bindings { return _bindings; }
-- (NSArray *)arguments { return @[]; }
+- (NSArray *)arguments { return hm_refl_arguments(_bindings, "arguments"); }
 @end
 
 /* a number's MTLDataType from its MSL name ("float4x4", "packed_half3", "uchar"); None for anything else */
@@ -1777,7 +1865,7 @@ hm_refl_members(NSArray *lines, NSUInteger *at, NSUInteger depth)
 
 /* a function's bindings, as its reflection lists them; nil (said) when its metadata cannot be read */
 static NSArray *
-hm_refl_bindings(NSData *air, NSString *function)
+hm_refl_bindings(NSData *air, NSString *function, BOOL typeInfo)
 {
 	NSMutableArray *lines = [NSMutableArray array], *bindings = [NSMutableArray array];
 	NSUInteger at = 0;
@@ -1790,7 +1878,10 @@ hm_refl_bindings(NSData *air, NSString *function)
 		return nil;
 	}
 	text = malloc((size_t)n + 1);
-	arcturus_engine_function_reflection([air bytes], [air length], text, (size_t)n + 1);
+	if (text == NULL || arcturus_engine_function_reflection([air bytes], [air length], text, (size_t)n + 1) != n) {
+		free(text);
+		return nil;
+	}
 	for (NSString *l in [[NSString stringWithUTF8String:text] componentsSeparatedByString:@"\n"]) {
 		if ([l length] != 0) [lines addObject:[l componentsSeparatedByString:@"\t"]];
 	}
@@ -1802,24 +1893,28 @@ hm_refl_bindings(NSData *air, NSString *function)
 		if ((tag == 'A' || tag == 'B') && [f count] >= 10) {
 			NSArray *members = hm_refl_members(lines, &at, 0);
 			HakiosReflBufferBinding *b = [[HakiosReflBufferBinding alloc] init];
-			HakiosReflPointer *p = [[HakiosReflPointer alloc] init];
 
 			b->_name = [f[8] copy];
 			b->_type = MTLBindingTypeBuffer;
 			b->_index = hm_refl_uint(f, 1);
+			b->_arrayLength = MAX(hm_refl_uint(f, 2), (NSUInteger)1);
 			b->_access = (MTLArgumentAccess)hm_refl_uint(f, 3);
 			b->_used = hm_refl_uint(f, 4) != 0;
 			b->_dataSize = hm_refl_uint(f, 5);
 			b->_alignment = hm_refl_uint(f, 6);
-			b->_struct = [members count] ? [hm_refl_struct(members) retain] : nil;
-			b->_dataType = b->_struct != nil ? MTLDataTypeStruct : hm_refl_number([f[9] UTF8String]);
-			p->_elementType = b->_dataType;
-			p->_access = b->_access;
-			p->_alignment = b->_alignment;
-			p->_dataSize = b->_dataSize;
-			p->_argumentBuffer = tag == 'A';
-			p->_struct = [b->_struct retain];
-			b->_pointer = p;
+			b->_dataType = [members count] ? MTLDataTypeStruct : hm_refl_number([f[9] UTF8String]);
+			if (typeInfo) {
+				HakiosReflPointer *p = [[HakiosReflPointer alloc] init];
+
+				b->_struct = [members count] ? [hm_refl_struct(members) retain] : nil;
+				p->_elementType = b->_dataType;
+				p->_access = b->_access;
+				p->_alignment = b->_alignment;
+				p->_dataSize = b->_dataSize;
+				p->_argumentBuffer = tag == 'A';
+				p->_struct = [b->_struct retain];
+				b->_pointer = p;
+			}
 			if (tag == 'A') [b hakiosLayOut:members];
 			[bindings addObject:b];
 			[b release];
@@ -1844,6 +1939,7 @@ hm_refl_bindings(NSData *air, NSString *function)
 			b->_name = [f[4] copy];
 			b->_type = MTLBindingTypeSampler;
 			b->_index = hm_refl_uint(f, 1);
+			b->_arrayLength = MAX(hm_refl_uint(f, 2), (NSUInteger)1);
 			b->_used = hm_refl_uint(f, 3) != 0;
 			[bindings addObject:b];
 			[b release];
@@ -1853,36 +1949,43 @@ hm_refl_bindings(NSData *air, NSString *function)
 			g->_name = [f[4] copy];
 			g->_type = MTLBindingTypeThreadgroupMemory;
 			g->_index = hm_refl_uint(f, 1);
+			g->_arrayLength = 1;
 			g->_dataSize = hm_refl_uint(f, 2);
 			g->_alignment = hm_refl_uint(f, 3);
-			g->_used = YES;
+			g->_used = [f count] < 6 || hm_refl_uint(f, 5) != 0;
+			if ([f count] >= 7) g->_access = (MTLArgumentAccess)hm_refl_uint(f, 6);
 			[bindings addObject:g];
 			[g release];
 		}
 	}
-	return bindings;
+	return [NSArray arrayWithArray:bindings];
 }
 
-/* a function's bindings, read once and kept on the function */
+/* A function may be reused with and without BufferTypeInfo. Never let the first request
+ * determine the presence of type details in subsequent reflection objects. */
 static NSArray *
-hm_refl_function(id function)
+hm_refl_function(id function, MTLPipelineOption options)
 {
-	static char key;
+	static char keys[2];
+	const BOOL typeInfo = (options & MTLPipelineOptionBufferTypeInfo) != 0;
+	const void *key = &keys[typeInfo];
 	SEL bitcode = sel_getUid("bitcodeData");
 	NSArray *kept;
 
+	if (!(options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) return nil;
 	if (function == nil) return @[];
-	if ((kept = objc_getAssociatedObject(function, &key)) != nil) return kept;
+	if ((kept = objc_getAssociatedObject(function, key)) != nil) return kept;
 	if (![function respondsToSelector:bitcode]) return nil;
-	kept = hm_refl_bindings(((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode), [function name]);
-	if (kept != nil) objc_setAssociatedObject(function, &key, kept, OBJC_ASSOCIATION_RETAIN);
+	kept = hm_refl_bindings(((NSData *(*)(id, SEL))objc_msgSend)(function, bitcode), [function name], typeInfo);
+	if (kept != nil) objc_setAssociatedObject(function, key, kept, OBJC_ASSOCIATION_RETAIN);
 	return kept;
 }
 
 static MTLRenderPipelineReflection *
-hm_refl_render(MTLRenderPipelineDescriptor *descriptor)
+hm_refl_render(MTLRenderPipelineDescriptor *descriptor, MTLPipelineOption options)
 {
-	NSArray *vertex = hm_refl_function([descriptor vertexFunction]), *fragment = hm_refl_function([descriptor fragmentFunction]);
+	NSArray *vertex = hm_refl_function([descriptor vertexFunction], options);
+	NSArray *fragment = hm_refl_function([descriptor fragmentFunction], options);
 	HakiosReflRender *r;
 
 	if (vertex == nil || fragment == nil) return nil;
@@ -1893,9 +1996,9 @@ hm_refl_render(MTLRenderPipelineDescriptor *descriptor)
 }
 
 static MTLComputePipelineReflection *
-hm_refl_compute(id function)
+hm_refl_compute(id function, MTLPipelineOption options)
 {
-	NSArray *bindings = hm_refl_function(function);
+	NSArray *bindings = hm_refl_function(function, options);
 	HakiosReflCompute *r;
 
 	if (bindings == nil) return nil;
@@ -1910,6 +2013,20 @@ static BOOL
 hm_layered(unsigned type)
 {
 	return type == MTLTextureType2DArray || type == MTLTextureTypeCube || type == MTLTextureType1DArray || type == MTLTextureTypeCubeArray;
+}
+
+/* Return zero for an invalid cube. Check the face count before multiplying or narrowing a
+ * descriptor's NSUInteger. Creation and heap sizing must agree on the core's 2048-layer limit. */
+static unsigned
+hm_cube_faces(MTLTextureDescriptor *descriptor)
+{
+	const NSUInteger count = [descriptor arrayLength];
+
+	if (count == 0 || count > 2048 / 6 || ([descriptor textureType] == MTLTextureTypeCube && count != 1) ||
+	    [descriptor width] != [descriptor height]) {
+		return 0;
+	}
+	return (unsigned)count * 6;
 }
 
 @implementation ArcturusHeap
@@ -2043,6 +2160,44 @@ HM_REFUSES_OUT_LOUD
 - (arcturus_engine_sampler *)hakiosSampler;
 @end
 
+/* A direct binding keeps the original state alive. Ranged bindings own a private four-word copy instead;
+ * a draw or dispatch copies those words before returning. No aliases in the other stages or slots change. */
+struct hm_sampler_slot {
+	ArcturusSamplerState *state;
+	arcturus_engine_sampler *ranged;
+};
+
+static arcturus_engine_sampler *
+hm_slot_sampler(const struct hm_sampler_slot *slot)
+{
+	return slot->ranged != NULL ? slot->ranged : [slot->state hakiosSampler];
+}
+
+static void
+hm_slot_reset(struct hm_sampler_slot *slot)
+{
+	[slot->state release];
+	if (slot->ranged != NULL) arcturus_engine_sampler_free(slot->ranged);
+	slot->state = nil;
+	slot->ranged = NULL;
+}
+
+static BOOL
+hm_slot_bind(struct hm_sampler_slot *slot, ArcturusSamplerState *state, const float *lod)
+{
+	if (state != nil && lod != NULL) {
+		arcturus_engine_sampler *ranged = arcturus_engine_sampler_with_lod([state hakiosSampler], lod[0], lod[1]);
+		if (ranged == NULL) return NO;
+		hm_slot_reset(slot);
+		slot->ranged = ranged;
+	} else if (slot->ranged != NULL || slot->state != state) {
+		[state retain];
+		hm_slot_reset(slot);
+		slot->state = state;
+	}
+	return YES;
+}
+
 @interface ArcturusComputePipelineState : _MTLComputePipelineState {
 	ArcturusDevice *_device;
 	arcturus_engine_kernel *_kernel;
@@ -2051,6 +2206,11 @@ HM_REFUSES_OUT_LOUD
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device kernel:(arcturus_engine_kernel *)kernel descriptor:(id)descriptor;
 - (arcturus_engine_kernel *)hakiosKernel;
 @end
+
+struct hm_spec_note {
+	unsigned pipeline, variant;
+	char decision;
+};
 
 /* A render pipeline state: a vertex and a fragment function compiled and linked by arcturus-engine for one colour
  * attachment (arcturus_engine_program), under Metal's own base class. The ivar names are prefixed so that none shadows the
@@ -2067,11 +2227,16 @@ HM_REFUSES_OUT_LOUD
 	int _specBinding;
 	unsigned _specLength;
 	NSMutableDictionary *_specialised;
+	/* metal_passlog_spec only. Same keys as _specialised, independent of
+	 * its selection. Low 16 bits are ordinals, high bits indicate a worker
+	 * started or refused the variant. All accesses under _specLock. */
+	NSMutableDictionary *_specTrace;
 	struct {
 		uint64_t hash;
 		arcturus_engine_program *prog;
 		uint8_t bytes[64];
 		uint8_t len;
+		uint16_t variant;
 	} _specFast[32];
 	uint8_t _specFastNext;
 	pthread_mutex_t _specLock;
@@ -2103,7 +2268,7 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)hakiosPathZeroes;
 - (unsigned)hakiosColorWrites;
 - (void)hakiosKeepFragment:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count;
-- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count;
+- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count trace:(struct hm_spec_note *)note;
 - (void)hakiosSpecSaid:(unsigned)why;
 @end
 
@@ -2112,14 +2277,19 @@ HM_REFUSES_OUT_LOUD
 	arcturus_engine_queue *_queue;
 	NSUInteger _gpuPriority, _backgroundGPUPriority;
 	dispatch_queue_t _completionQueue;       /* only where Apple's own ivar is missing */
-	dispatch_queue_t _deferred;              /* commits held for an event, in commit order; made on the first one */
-	long _deferring;                         /* commits on _deferred not yet made (atomic) */
+	dispatch_queue_t _deferred;              /* submissions held for an event or an earlier reservation */
+	dispatch_queue_t _scheduleDelivery;      /* serial handler delivery independent of the submission worker */
+	struct arc_order _order;
+	long _deferring;                         /* reservations and pending submissions (atomic) */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device descriptor:(id)descriptor;
 - (arcturus_engine_queue *)hakiosQueue;
 - (dispatch_queue_t)hakiosCompletionQueue;
-- (BOOL)hakiosDeferring;
-- (void)hakiosDefer:(dispatch_block_t)commit;
+- (BOOL)hakiosReserve:(struct arc_ticket *)ticket required:(BOOL)required;
+- (BOOL)hakiosCanSubmitHere:(struct arc_ticket *)ticket waits:(BOOL)waits;
+- (void)hakiosWithdraw:(struct arc_ticket *)ticket;
+- (void)hakiosReady:(struct arc_ticket *)ticket commit:(dispatch_block_t)commit;
+- (dispatch_queue_t)hakiosScheduleDelivery;
 @end
 
 @interface ArcturusCommandBuffer : _MTLCommandBuffer {
@@ -2127,10 +2297,13 @@ HM_REFUSES_OUT_LOUD
 	arcturus_engine_cb *_cb;
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
-	BOOL _committed;
+	BOOL _committed, _enqueued;
+	unsigned _inlinePending;                 /* sole reservation, published once on submission or early completion */
+	struct arc_ticket _ticket;
+	dispatch_group_t _scheduledGroup;         /* scheduled handlers for a queued submission */
 	BOOL _completedTaken;                    /* (under @synchronized) hakiosCompletedNow has taken _completed: a handler now is run at once */
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
-	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
+	double _committedAt;                     /* caller clock for the commit latency diagnostics */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
 	NSUInteger _protectionOptions;
 	NSMutableArray *_signals, *_waits;       /* { ArcturusEvent, value }: applied at completion / met before the GPU sees it */
@@ -2142,6 +2315,8 @@ HM_REFUSES_OUT_LOUD
 	unsigned _canaryCount;
 	uint64_t _commitSeq;                     /* (metal_canary) this process's commits, in order */
 	BOOL _wasHeld;                           /* (metal_canary) its commit was held for an event */
+	struct hm_shot **_shots;                 /* (metal_shots) taken in it, written as it completes */
+	unsigned _shotCount, _shotCb, _shotEncoders, _shotDraws;
 }
 - (instancetype)initWithHakiosQueue:(ArcturusCommandQueue *)queue;
 - (void)hakiosCanaryNote:(id)buffer offset:(uint64_t)offset stage:(unsigned)stage index:(unsigned)index;
@@ -2149,6 +2324,9 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosTurnAtCommit:(id)texture;
 - (arcturus_engine_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
+- (double)hakiosCommittedAt;
+- (void)hakiosPublishInline;
+- (void)hakiosDeliverScheduled;
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and
@@ -2174,6 +2352,7 @@ HM_REFUSES_OUT_LOUD
 @end
 
 @interface ArcturusComputeCommandEncoder : _MTLCommandEncoder {
+	unsigned _flowEncoder;
 	ArcturusCommandBuffer *_commandBuffer;   /* not retained, as above */
 	ArcturusComputePipelineState *_pipeline;
 	ArcturusBuffer *_buffers[HM_MAX_BUFFERS];
@@ -2181,7 +2360,7 @@ HM_REFUSES_OUT_LOUD
 	unsigned _highest;                          /* one past the highest index bound */
 	ArcturusTexture *_textures[HM_MAX_TEXTURES];         /* by Metal texture index: a sampled texture or an image, the kernel decides */
 	unsigned _highestTexture;
-	ArcturusSamplerState *_samplers[HM_MAX_SAMPLERS];    /* by Metal sampler index */
+	struct hm_sampler_slot _samplers[HM_MAX_SAMPLERS];    /* by Metal sampler index */
 	unsigned _highestSampler;
 	NSMutableArray *_scratch;                   /* the buffers -setBytes: made, alive until -endEncoding */
 	NSUInteger _threadgroupLength;              /* setThreadgroupMemoryLength: at index 0, given to each dispatch */
@@ -2198,6 +2377,8 @@ HM_REFUSES_OUT_LOUD
  * No _MTLRenderCommandEncoder exists to inherit from; the base is _MTLCommandEncoder, as for the compute encoder.
  */
 @interface ArcturusRenderCommandEncoder : _MTLCommandEncoder {
+	unsigned _flowEncoder;
+	unsigned _shotEncoder, _shotDrawn;         /* (metal_shots) its number in the command buffer from 1, and its draws */
 	ArcturusCommandBuffer *_commandBuffer;   /* not retained: the base class retains it until -endEncoding */
 	arcturus_engine_cb *_sub;                      /* a parallel encoder's sub-encoder: its own core command buffer, which
 	                                             * the parallel encoder appends in creation order; NULL otherwise */
@@ -2219,12 +2400,12 @@ HM_REFUSES_OUT_LOUD
 	uint64_t _vsOffsets[HM_MAX_BUFFERS], _fsOffsets[HM_MAX_BUFFERS];
 	unsigned _vsHighest, _fsHighest;            /* one past the highest index bound, per stage */
 	ArcturusTexture *_fsTextures[HM_MAX_TEXTURES];         /* the fragment stage's [[texture(n)]], retained */
-	ArcturusSamplerState *_fsSamplers[HM_MAX_SAMPLERS];    /* ... and [[sampler(n)]] */
+	struct hm_sampler_slot _fsSamplers[HM_MAX_SAMPLERS];    /* ... and [[sampler(n)]] */
 	arcturus_engine_texture *_fsTexPtr[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *_fsSampPtr[HM_MAX_SAMPLERS];
 	unsigned _fsHighestTexture, _fsHighestSampler;
 	ArcturusTexture *_vsTextures[HM_MAX_TEXTURES];         /* the vertex stage's, the same way */
-	ArcturusSamplerState *_vsSamplers[HM_MAX_SAMPLERS];
+	struct hm_sampler_slot _vsSamplers[HM_MAX_SAMPLERS];
 	arcturus_engine_texture *_vsTexPtr[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *_vsSampPtr[HM_MAX_SAMPLERS];
 	unsigned _vsHighestTexture, _vsHighestSampler;
@@ -3123,6 +3304,402 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 	return true;
 }
 
+// The process must be named explicitly. Reserve a bounded number of
+// single-line writes across its command queues, without a GPU round trip.
+static struct {
+	unsigned width, height, draws, minUs, limit, spec;
+	double after;
+} hm_passlog;
+static unsigned hm_passlog_written;
+
+static unsigned
+hm_passlog_number(const char *arg, unsigned fallback, unsigned max)
+{
+	char val[24], *end;
+	if (!hm_boot_arg_value(arg, val, sizeof(val)) || !val[0] || strlen(val) >= sizeof(val) - 1)
+		return fallback;
+	unsigned long n = strtoul(val, &end, 10);
+	return !*end && n <= max ? (unsigned)n : fallback;
+}
+
+static BOOL
+hm_passlog_active(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		char list[256], size[32], tail;
+		const char *name = getprogname();
+		if (!name || !hm_boot_arg_value("metal_passlog=", list, sizeof(list)) ||
+		    strlen(list) >= sizeof(list) - 1 || !hm_listed(list, name)) return;
+		if (hm_boot_arg_value("metal_passlog_size=", size, sizeof(size)) &&
+		    (strlen(size) >= sizeof(size) - 1 || sscanf(size, "%ux%u%c", &hm_passlog.width, &hm_passlog.height, &tail) != 2 ||
+		     !hm_passlog.width || !hm_passlog.height)) return;
+		hm_passlog.draws = hm_passlog_number("metal_passlog_draws=", 0, 65535);
+		hm_passlog.minUs = hm_passlog_number("metal_passlog_ms=", 15, 5000) * 1000;
+		hm_passlog.limit = hm_passlog_number("metal_passlog_n=", 16, 32);
+		hm_passlog.spec = hm_passlog_number("metal_passlog_spec=", 0, 1);
+		hm_passlog.after = hm_now() + hm_passlog_number("metal_passlog_after=", 0, 86400);
+	});
+	return hm_passlog.limit && __atomic_load_n(&hm_passlog_written, __ATOMIC_RELAXED) < hm_passlog.limit &&
+	       hm_now() >= hm_passlog.after;
+}
+
+static int
+hm_passlog_emit(const char *line, void *unused)
+{
+	(void)unused;
+	unsigned n = __atomic_fetch_add(&hm_passlog_written, 1u, __ATOMIC_RELAXED);
+	if (n < hm_passlog.limit) hm_print("%s\n", line);
+	return n + 1 < hm_passlog.limit;
+}
+
+/* Read both switches once. A change takes effect on the next device, never between
+ * heap sizing, creating a texture and compiling its pipeline (possibly asynchronously). */
+static unsigned
+hm_device_sample_limit(uint32_t chip)
+{
+	char boot[8] = {0}, file[8] = {0};
+	hm_boot_arg_value("metal_max_samples=", boot, sizeof(boot));
+	const int fd = open("/private/var/tmp/hakios-max-samples", O_RDONLY);
+	if (fd >= 0) {
+		const ssize_t n = read(fd, file, sizeof(file));
+		close(fd);
+		if (n <= 0 || (size_t)n == sizeof(file) || memchr(file, '\0', (size_t)n) != NULL) file[0] = '\0';
+	}
+	return hm_msaa_limit(chip, boot, file);
+}
+
+/* The stage timings follow the plug-in into the console even in apps whose stderr is /dev/null. */
+/* Diagnostics are opt-in by exact process name. Keep them separate: a descriptor label is supplied by the app,
+ * while a colour trace needs only the shader entry point and the formats the encoder actually binds. */
+static bool hm_color_on, hm_vertex_log_on, hm_flow_on, hm_aux_zero;
+static unsigned hm_flow_skip;
+static struct hm_origins *hm_history;
+static char hm_color_match[64], hm_flow_from[64];
+static enum hm_fb_path { HM_FB_AUTO, HM_FB_SYSMEM, HM_FB_GMEM } hm_fb_path;
+
+/* One exact process. Keep the others on their usual policy, including the compositor that displays the
+ * result. A malformed or truncated argument must not change rendering. */
+static enum hm_fb_path
+hm_color_fb_path(const char *arg, const char *name)
+{
+	if (name == NULL || !*name || arg == NULL) return HM_FB_AUTO;
+	if (strncmp(arg, "sysmem:", 7) == 0 && strcmp(arg + 7, name) == 0) return HM_FB_SYSMEM;
+	if (strncmp(arg, "gmem:", 5) == 0 && strcmp(arg + 5, name) == 0) return HM_FB_GMEM;
+	return HM_FB_AUTO;
+}
+
+static void
+hm_color_init(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const char *name = getprogname();
+		char list[256];
+
+		if (name == NULL || !*name) return;
+		if (hm_boot_arg_value("metal_fb=", list, sizeof(list)) && strlen(list) < sizeof(list) - 1) {
+			hm_fb_path = hm_color_fb_path(list, name);
+			if (hm_fb_path == HM_FB_GMEM && !hm_gmem_on()) {
+				hm_print("metal-color: metal_fb=gmem ignored with metal_gmem=0\n");
+				hm_fb_path = HM_FB_AUTO;
+			}
+			if (hm_fb_path != HM_FB_AUTO) {
+				hm_print("metal-color: this process uses %s\n", hm_fb_path == HM_FB_GMEM ?
+				    "GMEM wherever eligible (no threshold or tuner)" : "sysmem only");
+			}
+		}
+		hm_flow_on = hm_boot_arg_value("metal_flow=", list, sizeof(list)) &&
+		    strlen(list) < sizeof(list) - 1 && !strcmp(list, name);
+		if (hm_flow_on) {
+			hm_aux_zero = hm_boot_arg_value("metal_aux_zero=", list, sizeof(list)) &&
+			    strlen(list) < sizeof(list) - 1 && !strcmp(list, name);
+			if (hm_aux_zero) hm_print("metal-aux: clearing discarded RG32Float and RGBA16Float auxiliary targets\n");
+			hm_flow_skip = hm_passlog_number("metal_flow_skip=", 0, 100000);
+			if (hm_boot_arg_value("metal_flow_from=", list, sizeof(list)) && *list) {
+				if (strlen(list) >= sizeof(hm_flow_from)) {
+					hm_print("metal-flow: start token too long, trace disabled\n");
+					hm_flow_on = false;
+				} else {
+					strlcpy(hm_flow_from, list, sizeof(hm_flow_from));
+					hm_print("metal-flow: waiting for a matching program\n");
+				}
+			}
+			if (hm_flow_on && (hm_flow_from[0] || hm_flow_skip) &&
+			    hm_boot_arg_value("metal_history=", list, sizeof(list)) &&
+			    strlen(list) < sizeof(list) - 1 && !strcmp(list, name)) {
+				hm_history = calloc(1, sizeof(*hm_history));
+				if (hm_history) hm_print("metal-before: tracking pre-trigger writers\n");
+			}
+			if (hm_flow_on) hm_print("metal-flow: enabled after %u events (192 at most)\n", hm_flow_skip);
+		}
+		hm_color_on = hm_boot_arg_value("metal_color=", list, sizeof(list)) && hm_listed(list, name);
+		hm_vertex_log_on = hm_boot_arg_value("metal_vertex_log=", list, sizeof(list)) && hm_listed(list, name);
+		if (hm_color_on) {
+			hm_boot_arg_value("metal_color_match=", hm_color_match, sizeof(hm_color_match));
+			hm_print("metal-color: enabled (80 distinct states at most, rgb/a=op:src,dst, swizzle after views)\n");
+		}
+	});
+}
+
+#include "shots.h"
+
+/* Read only the first 64 units of a label or function name. Never call -description on application objects. */
+static void
+hm_color_token(NSString *name, char out[65])
+{
+	if (![name isKindOfClass:[NSString class]] || [name length] == 0) {
+		strcpy(out, "-");
+		return;
+	}
+	NSUInteger n = MIN([name length], (NSUInteger)64);
+	unichar text[64];
+
+	[name getCharacters:text range:NSMakeRange(0, n)];
+	for (NSUInteger i = 0; i < n; i++) {
+		const unichar c = text[i];
+
+		if (c == '/' || c == '\\' || c == '@' ||
+		    (i && text[i - 1] == '0' && (c == 'x' || c == 'X'))) {
+			strcpy(out, "<redacted>");
+			return;
+		}
+		out[i] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		    (c != 0 && c < 128 && strchr("_-.:+", (int)c) != NULL) ? (char)c : '_';
+	}
+	out[n] = 0;
+}
+
+static void
+hm_vertex_log(MTLRenderPipelineDescriptor *descriptor)
+{
+	static unsigned seen;
+	char label[65], fragment[65];
+
+	if (!hm_vertex_log_on || __atomic_fetch_add(&seen, 1u, __ATOMIC_RELAXED) >= 12) return;
+	hm_color_token([descriptor label], label);
+	id function = [descriptor fragmentFunction];
+	hm_color_token([function respondsToSelector:@selector(name)] ? [function name] : nil, fragment);
+	hm_print("metal-vertex: no vertex, label=%s fragment=%s\n", label, fragment);
+}
+
+/* The first matching program claims ordinal zero. Keep the following draws
+ * and dispatches regardless of their names so their dependencies remain
+ * visible. A counter shared with admission avoids a second thread racing
+ * ahead of the trigger between setting a flag and recording its ordinal. */
+static bool
+hm_flow_event(unsigned *events, const char *from, const char *name, unsigned skip, unsigned *ordinal)
+{
+	unsigned n = __atomic_load_n(events, __ATOMIC_RELAXED);
+	if (n == 0 && *from && (!name || !strstr(name, from))) return false;
+	while (n < skip + 192) {
+		if (__atomic_compare_exchange_n(events, &n, n + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			if (n < skip) return false;
+			*ordinal = n;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* A candidate is an encoding site. Nothing here commits a command buffer,
+ * inserts a barrier, reads a resource, or assumes a bound texture was read. */
+static pthread_mutex_t hm_origin_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+hm_origin_store(arcturus_engine_texture *out, arcturus_engine_texture *input, unsigned slot, const char *name)
+{
+	if (!hm_history || !out) return;
+	uint64_t id = arcturus_engine_texture_resource_id(out);
+	uint64_t src = input ? arcturus_engine_texture_resource_id(input) : 0;
+	pthread_mutex_lock(&hm_origin_lock);
+	hm_origin_note(hm_history, id, src, slot, name);
+	pthread_mutex_unlock(&hm_origin_lock);
+}
+
+static void
+hm_origin_before(const char *name, arcturus_engine_program *program, const struct arcturus_engine_render_pass *pass,
+                 arcturus_engine_kernel *kernel, arcturus_engine_texture *const *textures, unsigned count)
+{
+	if (!hm_history) return;
+	@autoreleasepool {
+		char token[65];
+		hm_color_token(name ? [[[NSString alloc] initWithBytes:name length:strnlen(name, 64)
+		    encoding:NSUTF8StringEncoding] autorelease] : nil, token);
+		arcturus_engine_texture *input = count ? textures[0] : NULL;
+		if (pass && program) {
+			unsigned writes = arcturus_engine_program_color_writes(program);
+			for (unsigned i = 0; i < 8; i++) {
+				if (!(writes & (1u << i))) continue;
+				hm_origin_store(i ? pass->more[i - 1].texture : pass->color0, input, i, token);
+			}
+		} else if (kernel) {
+			for (unsigned i = 0; i < arcturus_engine_kernel_resource_count(kernel); i++) {
+				unsigned kind, slot;
+				if (arcturus_engine_kernel_resource(kernel, i, &kind, &slot, NULL) == 0 &&
+				    kind == ARCTURUS_ENGINE_RESOURCE_IMAGE && slot < count)
+					hm_origin_store(textures[slot], input, slot, token);
+			}
+		}
+	}
+}
+
+static void
+hm_origin_report(unsigned event, unsigned slot, arcturus_engine_texture *texture)
+{
+	if (!texture) return;
+	struct hm_origin record;
+	pthread_mutex_lock(&hm_origin_lock);
+	bool found = hm_origin_lookup(hm_history, arcturus_engine_texture_resource_id(texture), &record);
+	pthread_mutex_unlock(&hm_origin_lock);
+	if (found) hm_print("metal-before: %u t%u=#%llu previously=%s slot=%u src0=#%llu\n",
+	    event, slot, (unsigned long long)record.id, record.writer, record.slot, (unsigned long long)record.input);
+}
+
+static void
+hm_origin_start(unsigned event, unsigned encoder, const struct arcturus_engine_render_pass *pass,
+                arcturus_engine_texture *const *textures, unsigned count)
+{
+	pthread_mutex_lock(&hm_origin_lock);
+	hm_history->frozen = true;
+	pthread_mutex_unlock(&hm_origin_lock);
+	for (unsigned i = 0; i < count; i++) hm_origin_report(event, i, textures[i]);
+	if (!encoder || !pass || !pass->more[0].texture || encoder > 48) return;
+	const struct arcturus_engine_color_attachment *a = &pass->more[0], *b = &pass->more[1];
+	if (arcturus_engine_texture_format(a->texture) != MTLPixelFormatRG32Float) return;
+	char rg[64] = "-";
+	if (a->load_action == MTLLoadActionClear)
+		snprintf(rg, sizeof(rg), "%.9g,%.9g", a->clear_color[0], a->clear_color[1]);
+	hm_print("metal-before: %u e%u coverage=#%llu load=%u store=%u clear=%s aux_load=%d aux_store=%d\n",
+	    event, encoder, (unsigned long long)arcturus_engine_texture_resource_id(a->texture),
+	    a->load_action, a->store_action, rg, b->texture ? (int)b->load_action : -1, b->texture ? (int)b->store_action : -1);
+}
+
+/* Connect mask views to their owners even when the draw trace starts
+ * later. Both IDs are descriptor serials, including a swizzled child's. */
+static void
+hm_mask_view(const char *kind, arcturus_engine_texture *src, arcturus_engine_texture *dst,
+             unsigned level, unsigned slice)
+{
+	static unsigned reports;
+	if (!hm_flow_on || src == NULL || dst == NULL || src == dst) return;
+	const unsigned a = arcturus_engine_texture_format(src), b = arcturus_engine_texture_format(dst);
+	if (a != MTLPixelFormatA8Unorm && a != MTLPixelFormatR8Unorm &&
+	    b != MTLPixelFormatA8Unorm && b != MTLPixelFormatR8Unorm) return;
+	if (!hm_linkfc_reserve(&reports)) return;
+	char from[96], to[96];
+	arcturus_engine_texture_color_info(src, from, sizeof(from));
+	arcturus_engine_texture_color_info(dst, to, sizeof(to));
+	hm_print("metal-view: %s #%llu %s -> #%llu %s level=%u slice=%u\n", kind,
+	    (unsigned long long)arcturus_engine_texture_resource_id(src), from,
+	    (unsigned long long)arcturus_engine_texture_resource_id(dst), to, level, slice);
+}
+
+/* A bound texture is not necessarily sampled. No readback: the names, hardware swizzles and blend factors
+ * distinguish coverage masks and framebuffer fetch from ordinary alpha blending, even for half-float targets.
+ * Bound the work and the retained strings separately. The optional filter selects by shader name before either. */
+static void
+hm_color_trace(unsigned *encoder, const char *name, arcturus_engine_program *program, const struct arcturus_engine_render_pass *pass,
+	       arcturus_engine_kernel *kernel,
+	       arcturus_engine_texture *const *textures, unsigned count)
+{
+	static unsigned attempts, events, encoders;
+	static NSMutableSet *seen;
+	unsigned seq = 0;
+
+	/* In ordered mode avoid deduplication. Texture::adopt assigns a process-local
+	 * serial. Never print an address, IOSurface ID or texture contents. */
+	if (encoder) {
+		if (!hm_flow_event(&events, hm_flow_from, name, hm_flow_skip, &seq)) {
+			if (hm_history && __atomic_load_n(&events, __ATOMIC_RELAXED) <= hm_flow_skip)
+				hm_origin_before(name, program, pass, kernel, textures, count);
+			return;
+		}
+		bool first = !*encoder;
+		if (first) *encoder = __atomic_add_fetch(&encoders, 1u, __ATOMIC_RELAXED);
+		if (hm_history) hm_origin_start(seq + 1, first ? *encoder : 0, pass, textures, count);
+	} else {
+		if (hm_color_match[0] && (name == NULL || strstr(name, hm_color_match) == NULL)) return;
+		if (__atomic_load_n(&attempts, __ATOMIC_RELAXED) >= 4096 ||
+		    __atomic_fetch_add(&attempts, 1u, __ATOMIC_RELAXED) >= 4096) return;
+	}
+	@autoreleasepool {
+		char token[65], tex[96], state[128];
+		unsigned serial;
+
+		hm_color_token(name ? [[[NSString alloc] initWithBytes:name length:strnlen(name, 64)
+		    encoding:NSUTF8StringEncoding] autorelease] : nil, token);
+		NSMutableString *line = [NSMutableString stringWithFormat:@"%s %s", pass ? "draw" : "compute", token];
+		if (pass) {
+			const unsigned writes = arcturus_engine_program_color_writes(program);
+
+			const unsigned reads = arcturus_engine_program_color_reads(program);
+
+			[line appendFormat:@" writes=%x reads=%x", writes, reads];
+			for (unsigned i = 0; i < 8; i++) {
+				arcturus_engine_texture *rt = i ? pass->more[i - 1].texture : pass->color0;
+				if (rt == NULL || !((writes | reads) & (1u << i))) continue;
+				arcturus_engine_texture_color_info(rt, tex, sizeof(tex));
+				arcturus_engine_program_color_info(program, i, state, sizeof(state));
+				if (encoder) [line appendFormat:@" #%llu", (unsigned long long)arcturus_engine_texture_resource_id(rt)];
+				[line appendFormat:@" out%u=%s load=%u %s", i, tex, i ? pass->more[i - 1].load_action : pass->load_action, state];
+				if ([line length] > 440) {
+					if (encoder) [line appendString:@" ..."];
+					break;
+				}
+			}
+		}
+		for (unsigned i = 0; i < count; i++) {
+			if (textures[i] == NULL) continue;
+			if ([line length] > 480) {
+				[line appendString:@" ..."];
+				break;
+			}
+			if (encoder) {
+				[line appendFormat:@" t%u=#%llu/%u", i, (unsigned long long)arcturus_engine_texture_resource_id(textures[i]),
+				    arcturus_engine_texture_format(textures[i])];
+			} else {
+				arcturus_engine_texture_color_info(textures[i], tex, sizeof(tex));
+				[line appendFormat:@" t%u=%s", i, tex];
+			}
+		}
+		if (encoder) {
+			hm_print("metal-flow: %u e%u %s\n", seq + 1, *encoder, [line UTF8String]);
+			return;
+		}
+		@synchronized ([ArcturusDevice class]) {
+			if (seen == nil) seen = [[NSMutableSet alloc] init];
+			if ([seen count] >= 80 || [seen containsObject:line]) return;
+			[seen addObject:line];
+			serial = (unsigned)[seen count];
+			if (serial == 80) __atomic_store_n(&attempts, 4096u, __ATOMIC_RELAXED);
+		}
+		hm_print("metal-color: %u %s\n", serial, [line UTF8String]);
+	}
+}
+
+static void
+hm_phase_log(const char *line)
+{
+	hm_print("%s\n", line);
+}
+
+static bool
+hm_phases_on(void)
+{
+	static dispatch_once_t once;
+	static bool on;
+
+	dispatch_once(&once, ^{
+		char value[8];
+
+		on = hm_boot_arg_value("metal_phases=", value, sizeof(value)) && strcmp(value, "1") == 0;
+		if (on) arcturus_engine_set_phase_log(hm_phase_log);
+	});
+	return on;
+}
+
 static bool
 hm_boot_arg_set(const char *what)
 {
@@ -3321,6 +3898,103 @@ hm_shared_cache_parent(const char *dir)
 	return lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == 0 && (st.st_mode & 07777) == 01777;
 }
 
+/* Mesa advertises linear filtering of these three float formats on A6xx
+ * (tu_formats.cc). Test that path through Metal before changing app policy.
+ * Install the selector on our own subclass only in this diagnostic process.
+ * Other processes retain the framework's inherited implementation, including
+ * its response to respondsToSelector: when the selector is absent. */
+static BOOL
+hm_probe_float_filtering(__unused id self, __unused SEL cmd)
+{
+	return YES;
+}
+
+/* Both calls are BOOL instance methods with no explicit arguments.
+ * Use the framework's type encoding and keep inherited answers
+ * unchanged when the format query is absent or has another signature. */
+static Method
+hm_fp32_query(Class parent, SEL query)
+{
+	Method m = class_getInstanceMethod(parent, query);
+	char type[8] = "";
+	if (m == NULL || method_getNumberOfArguments(m) != 2) return NULL;
+	method_getReturnType(m, type, sizeof(type));
+	return strcmp(type, @encode(BOOL)) == 0 ? m : NULL;
+}
+
+/* A partially installed pair must still answer as the superclass does. */
+static bool hm_fp32_pair_ready;
+
+static BOOL
+hm_fp32_pair(id device, SEL query)
+{
+	if (__atomic_load_n(&hm_fp32_pair_ready, __ATOMIC_ACQUIRE)) return YES;
+	struct objc_super super_info = { device, class_getSuperclass([ArcturusDevice class]) };
+	return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super_info, query);
+}
+
+static bool hm_fp32_probe, hm_linkfc_on, hm_linkscope_on;
+
+static bool hm_inline, hm_queue_qos, hm_compat_stats;
+
+static void
+hm_device_policy(uint32_t chip)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const char *name = getprogname();
+		if (!name) return;
+		char args[2048] = "";
+		size_t size = sizeof(args);
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+		    !size || size > sizeof(args) || args[size - 1] != 0) return;
+		if (chip == 0x06050002u) {
+			hm_inline = hm_queue_option(chip, name, args, false);
+			hm_queue_qos = hm_queue_option(chip, name, args, true);
+			if (hm_inline || hm_queue_qos) hm_print("queue: caller=%d qos=%d\n", hm_inline, hm_queue_qos);
+		}
+		hm_linkfc_on = hm_linkfc_requested(name, args);
+		hm_linkscope_on = hm_linkscope_requested(chip, name, args);
+		if (hm_linkscope_on) hm_print("metal-linkscope: enabled\n");
+		if (hm_linkfc_on) hm_print("metal-linkfc: enabled limit=%u\n", (unsigned)HM_LINKFC_LIMIT);
+		/* The compiler generation depends on the array lowering mode.
+		 * Set it once using the kernel's chip ID, before pruning or warming. */
+		int mask = hm_compat_mask(chip, name, args);
+		if (mask >= 0) {
+			unsigned flags = 0;
+			hm_compat_stats = arcturus_engine_compiler_probe((unsigned)mask, &flags);
+			hm_print("metal-compat: mask=0x%02x ir3=0x%x applied=%d\n", (unsigned)mask, flags, hm_compat_stats);
+		}
+		if (!(mask >= 0 && (mask & 0x20) && hm_compat_stats) &&
+		    hm_split_locals_requested(chip, name, args) && !getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") &&
+		    setenv("ARCTURUS_ENGINE_SPLIT_LOCALS", "1", 1) == 0) {
+			hm_print("split locals: enabled for %s\n", name);
+		}
+		SEL sel = @selector(supports32BitFloatFiltering);
+		if (hm_fp32_native_requested(chip, name, args)) {
+			/* In addition to the public device capability, Metal asks its
+			 * feature-set query whether a float format is filterable. Answer
+			 * both on our device. Do not rewrite a sampler or an AIR sample. */
+			Class cls = [ArcturusDevice class], parent = class_getSuperclass(cls);
+			SEL fmt = sel_getUid("isFloat32FilteringSupported");
+			Method a = hm_fp32_query(parent, sel), b = hm_fp32_query(parent, fmt);
+			if (!a || !b || class_getInstanceMethod(cls, sel) != a || class_getInstanceMethod(cls, fmt) != b) {
+				hm_print("fp32-native: incompatible capability methods for %s\n", name);
+				return;
+			}
+			bool device = class_addMethod(cls, sel, (IMP)hm_fp32_pair, method_getTypeEncoding(a));
+			bool format = device && class_addMethod(cls, fmt, (IMP)hm_fp32_pair, method_getTypeEncoding(b));
+			__atomic_store_n(&hm_fp32_pair_ready, device && format, __ATOMIC_RELEASE);
+			hm_print("fp32-native: %s device=%d format=%d\n", name, device, format);
+			return;
+		}
+		if (!hm_fp32_probe_requested(chip, name, args)) return;
+		hm_fp32_probe = class_addMethod([ArcturusDevice class], sel, (IMP)hm_probe_float_filtering, "B@:");
+		hm_print("fp32-probe: %s for ArcMPS\n", hm_fp32_probe ? "enabled" : "unable to install");
+	});
+}
+
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	/* (hakios) the window server is shown the device, and the processes of hm_shown(): every other client of this
@@ -3336,6 +4010,8 @@ hm_shared_cache_parent(const char *dir)
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
 	}
+	(void)hm_phases_on();
+	hm_color_init();
 	hm_library_stand_ins();
 	ca_prof_start();
 	/* (hakios) the window server's compiled stages kept on disk (arcturus-engine: compileStage's cache), so that a
@@ -3365,6 +4041,8 @@ hm_shared_cache_parent(const char *dir)
 		}
 		if (dir != NULL) {
 			setenv("ARCTURUS_ENGINE_CACHE", dir, 0);
+		} else {
+			HM_ONCE("shader cache: no writable directory selected (all three candidates unavailable)\n");
 		}
 	}
 	{
@@ -3375,22 +4053,6 @@ hm_shared_cache_parent(const char *dir)
 		}
 	}
 	setenv("ARCTURUS_ENGINE_LISTING", "0", 0);
-	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
-	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
-	if (strcmp(getprogname(), "backboardd") == 0) {
-		static dispatch_once_t pruned;
-
-		dispatch_once(&pruned, ^{
-			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-				const unsigned gone = arcturus_engine_cache_prune();
-
-				if (gone != 0) {
-					hm_print("the stage cache: %u stages of other builds of the compiler taken away\n", gone);
-				}
-				hm_prewarm_start();
-			});
-		});
-	}
 	hm_ensure_spi([self class]);
 	hm_functions_encode_from_metadata();
 	self = [super init];
@@ -3414,9 +4076,29 @@ hm_shared_cache_parent(const char *dir)
 		[self release];
 		return nil;
 	}
+	hm_shot_setup();   /* (metal_shots: before the process draws its first display list) */
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
-	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
+	hm_device_policy(chip);
+	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
+	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
+	if (strcmp(getprogname(), "backboardd") == 0) {
+		static dispatch_once_t pruned;
+
+		dispatch_once(&pruned, ^{
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				const unsigned gone = arcturus_engine_cache_prune();
+
+				if (gone != 0) {
+					hm_print("the stage cache: %u stages of other builds of the compiler taken away\n", gone);
+				}
+				hm_prewarm_start();
+			});
+		});
+	}
+	_hmMaxSamples = hm_device_sample_limit(chip);
+	_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#x)", arcturus_engine_chip_name(chip), chip];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
 	 * the object because the pointer is handed out for as long as the device lives. */
@@ -3430,6 +4112,8 @@ hm_shared_cache_parent(const char *dir)
 		 [_name UTF8String], (unsigned)port,
 		 arcturus_engine_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
 		 _targetName);
+	hm_print("cache: chip=0x%08x generation=%08x\n", chip, arcturus_engine_cache_generation());
+	if (hm_fps_on()) hm_print("msaa: maximum %u samples per pixel\n", _hmMaxSamples);
 	hmd_install();
 	return self;
 }
@@ -3932,7 +4616,7 @@ hm_data_type_bytes(MTLDataType t)
  * bool 0 or 1, fc_attachment_count 2 where the pass has two targets, fc_framebuffer_fetch 1 where it reads one -- and
  * that is the whole of the evidence. Every offset is checked against the size; a buffer that does not hold together
  * gives no constants, and says so. */
-static unsigned hm_function_constants_declared(id function, arcturus_engine_constant *out, unsigned max);
+static unsigned hm_function_constants_declared(id function, arcturus_engine_constant *out, unsigned max, bool quiet);
 
 /* a value's BYTES (at most 32, hm_data_type_bytes) as the constant's bits: the low word, then the rest */
 static void
@@ -3950,7 +4634,7 @@ static void hm_note_constants(const void *program, NSString *constants);
 static BOOL hm_tracing(void);
 
 static unsigned
-hm_script_constants(const uint8_t *b, size_t size, arcturus_engine_constant *out, unsigned max)
+hm_script_constants(const uint8_t *b, size_t size, arcturus_engine_constant *out, unsigned max, bool quiet)
 {
 #define HM_FITS(o, n) ((uint64_t)(o) + (n) <= size)
 	uint32_t root, sub, vec, n, count = 0;
@@ -3985,7 +4669,7 @@ hm_script_constants(const uint8_t *b, size_t size, arcturus_engine_constant *out
 	sub = (uint32_t)follow(field(root, 2));
 	vec = sub != 0 ? (uint32_t)follow(field(sub, 2)) : 0;
 	if (vec == 0 || !HM_FITS(vec, 4)) {
-		HM_ONCE("a specialization script that does not hold together (%zu bytes): its function is compiled with no constants\n", size);
+		if (!quiet) HM_ONCE("a specialization script that does not hold together (%zu bytes): its function is compiled with no constants\n", size);
 		return 0;
 	}
 	memcpy(&n, b + vec, 4);
@@ -4011,7 +4695,7 @@ hm_script_constants(const uint8_t *b, size_t size, arcturus_engine_constant *out
 }
 
 static unsigned
-hm_function_constants(id function, arcturus_engine_constant *out, unsigned max)
+hm_read_function_constants(id function, arcturus_engine_constant *out, unsigned max, bool quiet)
 {
 	SEL scriptSel = sel_getUid("specializationAirScript");
 
@@ -4022,19 +4706,19 @@ hm_function_constants(id function, arcturus_engine_constant *out, unsigned max)
 			const void *bytes = NULL;
 			size_t size = 0;
 			dispatch_data_t map = dispatch_data_create_map(script, &bytes, &size);
-			unsigned n = hm_script_constants(bytes, size, out, max);
+			unsigned n = hm_script_constants(bytes, size, out, max, quiet);
 
 			dispatch_release(map);
-			HM_ONCE("function constants: %s was specialised by a script of %zu bytes giving %u values (the first such function)\n",
+			if (!quiet) HM_ONCE("function constants: %s was specialised by a script of %zu bytes giving %u values (the first such function)\n",
 				[[function name] UTF8String], size, n);
 			return n;
 		}
 	}
-	return hm_function_constants_declared(function, out, max);
+	return hm_function_constants_declared(function, out, max, quiet);
 }
 
 static unsigned
-hm_function_constants_declared(id function, arcturus_engine_constant *out, unsigned max)
+hm_function_constants_declared(id function, arcturus_engine_constant *out, unsigned max, bool quiet)
 {
 	SEL baseSel = sel_getUid("baseFunctionConstantValues"), valueSel = sel_getUid("constantValueWithFunctionConstant:");
 	NSDictionary *declared;
@@ -4061,9 +4745,44 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 		hm_constant_bits(&out[n], v, bytes);
 		n++;
 	}
-	HM_ONCE("function constants: %s declares %lu and was given %u of them (the first function seen with constants)\n",
+	if (!quiet) HM_ONCE("function constants: %s declares %lu and was given %u of them (the first function seen with constants)\n",
 		[[function name] UTF8String], (unsigned long)[declared count], n);
 	return n;
+}
+
+static unsigned
+hm_function_constants(id function, arcturus_engine_constant *out, unsigned max)
+{
+	return hm_read_function_constants(function, out, max, false);
+}
+
+/* Observe only descriptor metadata. The slot is local to this stage,
+ * with private functions after public ones. This is independent of the
+ * compiler's filtering and does not imply that a function was called. */
+static void
+hm_linkfc_trace(const char *stage, id entry, const arcturus_engine_constant *values, unsigned n, id links)
+{
+	static unsigned used;
+	if (!links || !entry || __atomic_load_n(&used, __ATOMIC_RELAXED) >= HM_LINKFC_LIMIT) return;
+
+	unsigned slot = 0;
+	for (unsigned kind = 0; kind < 2; ++kind) {
+		SEL sel = kind ? @selector(privateFunctions) : @selector(functions);
+		if (![links respondsToSelector:sel]) continue;
+		NSArray *functions = ((id (*)(id, SEL))objc_msgSend)(links, sel);
+		for (id f in functions) {
+			if (slot >= HM_LINKFC_SLOTS || !hm_linkfc_reserve(&used)) return;
+			arcturus_engine_constant linked[HM_LINKFC_CONSTANTS];
+			const unsigned m = hm_read_function_constants(f, linked, HM_LINKFC_CONSTANTS, true);
+			const struct hm_linkfc_counts c = hm_linkfc_compare(values, n, linked, m);
+			const char *name = [[entry name] UTF8String];
+			if (!name || !*name || name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$:+-")])
+				name = "unknown";
+			hm_print("metal-linkfc: stage=%s entry=%.80s slot=%u entry_n=%u linked_n=%u "
+			         "same=%u conflict=%u missing=%u full=%u\n", stage, name, slot++, n, m,
+			         c.same, c.conflict, c.missing, (unsigned)(n == HM_LINKFC_CONSTANTS || m == HM_LINKFC_CONSTANTS));
+		}
+	}
 }
 
 - (id)hakiosRefuse:(NSError **)error what:(const char *)what why:(NSString *)why
@@ -4078,6 +4797,7 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 - (id)hakiosPipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
 	HM_MAIN_TIMED("newComputePipelineState");
+	const double compileBegan = hm_phases_on() ? hm_now() : 0.0;
 	SEL bitcode = sel_getUid("bitcodeData");
 	NSData *air;
 	arcturus_engine_kernel *kernel;
@@ -4100,6 +4820,8 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 	{
 		arcturus_engine_constant constants[64];
 		unsigned count = hm_function_constants(function, constants, 64);
+		if (hm_linkfc_on && [descriptor respondsToSelector:@selector(linkedFunctions)])
+			hm_linkfc_trace("cs", function, constants, count, [(MTLComputePipelineDescriptor *)descriptor linkedFunctions]);
 		/* the descriptor's stageInputDescriptor, for a kernel with [[stage_in]] (its attributes are fetched from the
 		 * buffers it names): every attribute and layout described, Metal's numbers as they are */
 		arcturus_engine_stage_in stageIn;
@@ -4136,6 +4858,10 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 		}
 		kernel = arcturus_engine_kernel_compile_bitcode_stage_in([air bytes], [air length], constants, count,
 								      haveStageIn ? &stageIn : NULL);
+		if (hm_phases_on()) {
+			hm_print("pipeline: compute name=%.96s total_ms=%.3f\n",
+				 kernel != NULL ? arcturus_engine_kernel_name(kernel) : "refused", (hm_now() - compileBegan) * 1e3);
+		}
 		if (kernel != NULL) {
 			hm_dump_function("cs", function, "metal_dump=fn", constants, count);
 		}
@@ -4176,35 +4902,77 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 {
 	id state = [self newComputePipelineStateWithFunction:function error:error];
 
-	(void)options;
 	if (reflection != NULL) {
-		*reflection = state != nil ? hm_refl_compute(function) : nil;   /* read off the function's metadata */
+		*reflection = state != nil ? hm_refl_compute(function, options) : nil;   /* read off the function's metadata */
 	}
 	return state;
 }
 
+/* The base device has no compiler for these callbacks. Keep the synchronous
+ * builders as the single path for errors, reflection and the retained result.
+ * The experimental worker path snapshots mutable inputs before returning.
+ * dispatch_async copies its block, retaining self, the inputs and the handler.
+ * Use the system pool so a callback can start more work on the same device. */
+static bool
+hm_async_compilation(void)
+{
+	static dispatch_once_t once;
+	static bool enabled;
+
+	dispatch_once(&once, ^{
+		char value[256];
+		const char *name = getprogname();
+
+		if (hm_boot_arg_value("metal_async=", value, sizeof(value))) {
+			enabled = strcmp(value, "1") == 0 || (name != NULL && hm_listed(value, name));
+		}
+		if (enabled) {
+			hm_print("async compilation: source and pipeline handlers on workers\n");
+		}
+	});
+	return enabled;
+}
+
+static void
+hm_compile_request(bool async, dispatch_block_t request)
+{
+	if (!async) {
+		request();
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			request();
+		}
+	});
+}
+
 - (void)newComputePipelineStateWithFunction:(id)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler
 {
-	NSError *error = nil;
-	id state = [self newComputePipelineStateWithFunction:function error:&error];
+	hm_compile_request(hm_async_compilation(), ^{
+		NSError *error = nil;
+		id state = [self newComputePipelineStateWithFunction:function error:&error];
 
-	if (handler != NULL) {
-		handler(state, error);
-	}
-	[state release];
+		if (handler != NULL) {
+			handler(state, error);
+		}
+		[state release];
+	});
 }
 
 - (void)newComputePipelineStateWithFunction:(id)function options:(MTLPipelineOption)options
 			  completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
 {
-	NSError *error = nil;
-	MTLComputePipelineReflection *reflection = nil;
-	id state = [self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
+	hm_compile_request(hm_async_compilation(), ^{
+		NSError *error = nil;
+		MTLComputePipelineReflection *reflection = nil;
+		id state = [self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
 
-	if (handler != NULL) {
-		handler(state, reflection, error);
-	}
-	[state release];
+		if (handler != NULL) {
+			handler(state, reflection, error);
+		}
+		[state release];
+	});
 }
 
 - (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
@@ -4212,9 +4980,8 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 {
 	id state = [self hakiosPipelineForFunction:[descriptor computeFunction] descriptor:descriptor error:error];
 
-	(void)options;
 	if (reflection != NULL) {
-		*reflection = state != nil ? hm_refl_compute([descriptor computeFunction]) : nil;
+		*reflection = state != nil ? hm_refl_compute([descriptor computeFunction], options) : nil;
 	}
 	return state;
 }
@@ -4227,14 +4994,22 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 			    completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
 {
-	NSError *error = nil;
-	MTLComputePipelineReflection *reflection = nil;
-	id state = [self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
+	const bool async = hm_async_compilation();
+	MTLComputePipelineDescriptor *snapshot = async ? [descriptor copy] : descriptor;
 
-	if (handler != NULL) {
-		handler(state, reflection, error);
+	hm_compile_request(async, ^{
+		NSError *error = nil;
+		MTLComputePipelineReflection *reflection = nil;
+		id state = [self newComputePipelineStateWithDescriptor:snapshot options:options reflection:&reflection error:&error];
+
+		if (handler != NULL) {
+			handler(state, reflection, error);
+		}
+		[state release];
+	});
+	if (async) {
+		[snapshot release];
 	}
-	[state release];
 }
 
 /* --- render pipeline states: a vertex and a fragment function linked for one colour attachment --- */
@@ -4303,6 +5078,7 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 						  d != nil ? class_getName(object_getClass(d)) : "nil"];
 	}
 	if ([d vertexFunction] == nil) {
+		hm_vertex_log(d);
 		return @"the descriptor names no vertex function";
 	}
 	if ([[d vertexFunction] functionType] != MTLFunctionTypeVertex) {
@@ -4329,25 +5105,36 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 						  "(260) and Depth16Unorm (250, kept as Depth32Float) are the depth formats served",
 				 (unsigned long)[d depthAttachmentPixelFormat]];
 	}
-	/* the stencil is the S8 plane of a Depth32Float_Stencil8 texture, so a stencil format is that one, alone or with the
-	 * same depth format beside it */
-	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8) {
-		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260) is the stencil "
-						  "format served", (unsigned long)[d stencilAttachmentPixelFormat]];
+	/* Independent Stencil8 is backed by the same S8 plane layout as D32S8. */
+	if ([d stencilAttachmentPixelFormat] == MTLPixelFormatStencil8) {
+		if ([d depthAttachmentPixelFormat] != MTLPixelFormatInvalid && [d depthAttachmentPixelFormat] != MTLPixelFormatDepth32Float) {
+			return @"a Stencil8 attachment is served alone or beside a separate Depth32Float";
+		}
+	} else if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8) {
+		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Stencil8 (253) and Depth32Float_Stencil8 "
+						  "(260) are served", (unsigned long)[d stencilAttachmentPixelFormat]];
 	}
-	if ([d rasterSampleCount] != 1 && [d rasterSampleCount] != 2 && [d rasterSampleCount] != 4) {
+	if (!hm_target_samples(_hmMaxSamples, [d rasterSampleCount])) {
 		return [NSString stringWithFormat:@"rasterSampleCount %lu; 1, 2 and 4 samples are served", (unsigned long)[d rasterSampleCount]];
 	}
 	/* the vertex descriptor is not judged here: it is handed to arcturus-engine after the compile (hm_set_vertex_descriptor),
 	 * which knows which attributes the vertex function reads and refuses an unserved one at the draw, by name */
 	if ([d isAlphaToCoverageEnabled] || [d isAlphaToOneEnabled]) {
-		return @"alphaToCoverage or alphaToOne is enabled; neither is served (no MSAA, no blend state)";
+		return @"alphaToCoverage or alphaToOne is enabled; neither is served";
 	}
 	if (![d isRasterizationEnabled]) {
 		return @"rasterizationEnabled is NO; a pipeline that rasterizes nothing has nothing to draw here (no stream-out)";
 	}
-	if ([d inputPrimitiveTopology] != MTLPrimitiveTopologyClassUnspecified && [d inputPrimitiveTopology] != MTLPrimitiveTopologyClassTriangle) {
-		return [NSString stringWithFormat:@"input primitive topology class %lu; triangles (3, or unspecified 0) are what step one draws",
+	/* The draw selects the actual list or strip. The linker already routes
+	 * point size and replaces point coordinates for the rasterizer. */
+	switch ([d inputPrimitiveTopology]) {
+	case MTLPrimitiveTopologyClassUnspecified:
+	case MTLPrimitiveTopologyClassPoint:
+	case MTLPrimitiveTopologyClassLine:
+	case MTLPrimitiveTopologyClassTriangle:
+		break;
+	default:
+		return [NSString stringWithFormat:@"unknown input primitive topology class %lu",
 						  (unsigned long)[d inputPrimitiveTopology]];
 	}
 	if ([d maxVertexAmplificationCount] > 1) {
@@ -4428,13 +5215,24 @@ hm_describe_function(id f)
  * (RenderBox's custom effects: custom_fn, custom_blend, the stitched wrappers of IconRendering's glass), and the
  * compiler links it in (arcturus_engine_program_new_bitcode_linked). Their AIR is kept alive by KEEP.
  */
+struct hm_scoped_links {
+	arcturus_engine_linked_scoped items[HM_LINKFC_SLOTS];
+	unsigned vertex, assignments;
+};
+
+/* Return MOST + 1 if a scoped descriptor cannot be captured in full.
+ * Both stages may name the same link. Each gets its own function and
+ * constants. KEEP owns the bytes until synchronous compilation returns. */
 static unsigned
-hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_linked *out, unsigned most, NSMutableArray *keep)
+hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_linked *out, unsigned most,
+             NSMutableArray *keep, struct hm_scoped_links *scoped)
 {
 	unsigned n = 0;
 	SEL bitcode = sel_getUid("bitcodeData");
 
-	for (id lf in @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ]) {
+	NSArray *stages = @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ];
+	for (unsigned i = 0; i < 2; i++) {
+		id lf = [stages objectAtIndex:i];
 		if (lf == [NSNull null]) {
 			continue;
 		}
@@ -4447,6 +5245,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 			const char *name = [[f name] UTF8String];
 
 			if (n == most || air == nil || [air length] == 0 || name == NULL) {
+				if (scoped) return most + 1;
 				HM_ONCE("a linked function %s was not taken (%s)\n", name ? name : "?",
 				    n == most ? "too many" : "no AIR to read");
 				continue;
@@ -4456,6 +5255,22 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 			out[n].name = name;
 			out[n].bitcode = [air bytes];
 			out[n].size = [air length];
+			if (scoped) {
+				arcturus_engine_constant values[HM_LINKFC_CONSTANTS + 1];
+				unsigned m = hm_read_function_constants(f, values, HM_LINKFC_CONSTANTS + 1, true);
+				if (m > HM_LINKFC_CONSTANTS) return most + 1;
+				arcturus_engine_linked_scoped *link = &scoped->items[n];
+				link->function = out[n];
+				link->count = m;
+				if (m) {
+					NSData *storage = [NSData dataWithBytes:values length:m * sizeof(*values)];
+					if (!storage) return most + 1;
+					[keep addObject:storage];
+					link->constants = [storage bytes];
+				}
+				scoped->assignments += m;
+				if (i == 0) scoped->vertex++;
+			}
 			n++;
 		}
 	}
@@ -4480,6 +5295,8 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	if (!arcturus_engine_has_compiler()) {
 		return [self hakiosRefuse:error what:"a render pipeline" why:@"libarcturus-engine was built without the compiler (make ios MESA=1)"];
 	}
+	const unsigned samples = hm_target_samples(_hmMaxSamples, [descriptor rasterSampleCount]);
+	BOOL linkedFragment = NO;
 	vs = [descriptor vertexFunction];
 	fs = [descriptor fragmentFunction];
 	if (![vs respondsToSelector:bitcode] || (fs != nil && ![fs respondsToSelector:bitcode])) {
@@ -4494,12 +5311,23 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	}
 	format = (unsigned)[[[descriptor colorAttachments] objectAtIndexedSubscript:0] pixelFormat];
 	{
-		arcturus_engine_constant vsConstants[64], fsConstants[64];
-		unsigned vsCount = hm_function_constants(vs, vsConstants, 64), fsCount = hm_function_constants(fs, fsConstants, 64);
+		arcturus_engine_constant vsConstants[HM_LINKFC_CONSTANTS + 1], fsConstants[HM_LINKFC_CONSTANTS + 1];
+		const unsigned cap = hm_linkscope_on ? HM_LINKFC_CONSTANTS + 1 : HM_LINKFC_CONSTANTS;
+		unsigned vsCount = hm_function_constants(vs, vsConstants, cap), fsCount = hm_function_constants(fs, fsConstants, cap);
+		if (vsCount > HM_LINKFC_CONSTANTS || fsCount > HM_LINKFC_CONSTANTS)
+			return [self hakiosRefuse:error what:"a render pipeline" why:@"too many entry function constants"];
 
-		arcturus_engine_linked linked[16];
+		arcturus_engine_linked linked[HM_LINKFC_SLOTS];
+		struct hm_scoped_links scoped = {0};
 		NSMutableArray *keep = [NSMutableArray array];
-		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, 16, keep);
+		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, HM_LINKFC_SLOTS,
+		    keep, hm_linkscope_on ? &scoped : NULL);
+		if (linkedCount > HM_LINKFC_SLOTS)
+			return [self hakiosRefuse:error what:"a render pipeline" why:@"incomplete linked function descriptor"];
+		if (hm_linkfc_on) {
+			hm_linkfc_trace("vs", vs, vsConstants, vsCount, [descriptor vertexLinkedFunctions]);
+			hm_linkfc_trace("fs", fs, fsConstants, fsCount, [descriptor fragmentLinkedFunctions]);
+		}
 
 		if (linkedCount != 0 && (hm_fps_on() || hm_tracing())) {
 			static unsigned told;
@@ -4515,9 +5343,24 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		}
 		/* for the pipeline's sample count: a fragment function that reads a multisample target (VectorKit's roads,
 		 * shores and hillshade blend with what is under them by fetching it) reads its own sample of it */
-		program = arcturus_engine_program_new_bitcode_samples([vsAir bytes], [vsAir length], vsConstants, vsCount,
-								   fsAir != nil ? [fsAir bytes] : NULL, fsAir != nil ? [fsAir length] : 0, fsConstants,
-								   fsCount, linked, linkedCount, format, (unsigned)hm_target_samples([descriptor rasterSampleCount]));
+		if (hm_linkscope_on && linkedCount) {
+			unsigned fragment = linkedCount - scoped.vertex;
+			linkedFragment = fragment != 0;
+			program = arcturus_engine_program_new_bitcode_scoped([vsAir bytes], [vsAir length], vsConstants, vsCount,
+			    [fsAir bytes], [fsAir length], fsConstants, fsCount, scoped.items, scoped.vertex,
+			    fragment ? scoped.items + scoped.vertex : NULL, fragment, format, samples);
+			static unsigned reports;
+			if (hm_linkfc_reserve(&reports))
+				hm_print("metal-linkscope: vertex=%u fragment=%u assignments=%u compiled=%d\n",
+				    scoped.vertex, fragment, scoped.assignments, program != NULL);
+		} else {
+			program = arcturus_engine_program_new_bitcode_samples([vsAir bytes], [vsAir length], vsConstants, vsCount,
+			    [fsAir bytes], [fsAir length], fsConstants, fsCount, linked, linkedCount, format, samples);
+		}
+		if (hm_phases_on()) {
+			hm_print("pipeline: render name=%.96s total_ms=%.3f\n",
+				 program != NULL ? arcturus_engine_program_name(program) : "refused", (hm_now() - linkBegan) * 1e3);
+		}
 		if (program != NULL) {
 			hm_dump_function("vs", vs, "metal_dump=fn", vsConstants, vsCount);
 			if (fs != nil) hm_dump_function("fs", fs, "metal_dump=fn", fsConstants, fsCount);
@@ -4551,7 +5394,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 							       format, fc, arcturus_engine_error()]];
 		}
 	}
-	arcturus_engine_program_set_samples(program, (unsigned)hm_target_samples([descriptor rasterSampleCount]));   /* 1, 2 or 4: judged above */
+	arcturus_engine_program_set_samples(program, samples);   /* 1, 2 or 4: judged above */
 	if (!hm_set_vertex_descriptor(program, [descriptor vertexDescriptor])) {
 		NSString *why2 = [NSString stringWithFormat:@"the vertex descriptor: %s", arcturus_engine_error()];
 		arcturus_engine_program_free(program);
@@ -4634,7 +5477,9 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		arcturus_engine_constant fc[64];
 		unsigned count = fs != nil ? hm_function_constants(fs, fc, 64) : 0;
 
-		if (state != nil && fsAir != nil) [state hakiosKeepFragment:fsAir constants:fc count:count];
+		/* The buffer specialiser recompiles the entry alone after the link
+		 * scope ends. A linked fragment must keep its original program. */
+		if (state != nil && fsAir != nil && !linkedFragment) [state hakiosKeepFragment:fsAir constants:fc count:count];
 		return state;
 	}
 }
@@ -4645,40 +5490,52 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 {
 	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 
-	(void)options;
 	if (reflection != NULL) {
-		*reflection = state != nil ? hm_refl_render(descriptor) : nil;
+		*reflection = state != nil ? hm_refl_render(descriptor, options) : nil;
 	}
 	return state;
 }
 
-/* The handler forms are answered synchronously, inside the call: Metal promises only that the handler runs, not when,
- * and the earlier plug-in measured the alternative -- a form left to the base class sends to a nil compiler, returns,
- * and the handler never runs; a client building its pipelines asynchronously then waits for ever, the one failure no
- * log shows. The state is released after the handler, which has retained it if it wants it. */
+/* Use the same handler scheduling and input lifetime as the compute paths above. */
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
 			   completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler
 {
-	NSError *error = nil;
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:&error];
+	const bool async = hm_async_compilation();
+	MTLRenderPipelineDescriptor *snapshot = async ? [descriptor copy] : descriptor;
 
-	if (handler != NULL) {
-		handler(state, error);
+	hm_compile_request(async, ^{
+		NSError *error = nil;
+		id state = [self newRenderPipelineStateWithDescriptor:snapshot error:&error];
+
+		if (handler != NULL) {
+			handler(state, error);
+		}
+		[state release];
+	});
+	if (async) {
+		[snapshot release];
 	}
-	[state release];
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 			   completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler
 {
-	NSError *error = nil;
-	MTLRenderPipelineReflection *reflection = nil;
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
+	const bool async = hm_async_compilation();
+	MTLRenderPipelineDescriptor *snapshot = async ? [descriptor copy] : descriptor;
 
-	if (handler != NULL) {
-		handler(state, reflection, error);
+	hm_compile_request(async, ^{
+		NSError *error = nil;
+		MTLRenderPipelineReflection *reflection = nil;
+		id state = [self newRenderPipelineStateWithDescriptor:snapshot options:options reflection:&reflection error:&error];
+
+		if (handler != NULL) {
+			handler(state, reflection, error);
+		}
+		[state release];
+	});
+	if (async) {
+		[snapshot release];
 	}
-	[state release];
 }
 
 /* The mesh and tile forms are _MTLDevice's own, and the mesh ones RE-ENTER the plain forms above on self with a render
@@ -4760,8 +5617,6 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	}
 }
 
-/* Metal source needs Metal's own compiler service, which this device has not got; what it compiles is AIR out of a
- * .metallib, and that road (newLibraryWithData:, newLibraryWithFile:) is the base class's and works */
 /* Metal Shading Language source is Metal's own to compile into AIR: _MTLDevice sends it to MTLCompilerService, which
  * runs under launchd, and the library that comes back holds AIR like any .metallib, which this plug-in's compiler then
  * takes function by function (bitcodeData). Without the service -- a program run before launchd -- there is no library,
@@ -4816,11 +5671,22 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 - (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
 	   completionHandler:(MTLNewLibraryCompletionHandler)handler
 {
-	NSError *error = nil;
-	id library = [self newLibraryWithSource:source options:options error:&error];
+	const bool async = hm_async_compilation();
+	NSString *text = async ? [source copy] : source;
+	MTLCompileOptions *settings = async ? [options copy] : options;
 
-	if (handler != NULL) {
-		handler(library, error);
+	hm_compile_request(async, ^{
+		NSError *error = nil;
+		id library = [self newLibraryWithSource:text options:settings error:&error];
+
+		if (handler != NULL) {
+			handler(library, error);
+		}
+		[library release];
+	});
+	if (async) {
+		[text release];
+		[settings release];
 	}
 }
 
@@ -4853,45 +5719,6 @@ hm_refuse_texture(NSString *why)
  * read-only textures are most of what its heavy frames read, and compressed they read in half the time (probe "UBWC").
  * Boot-arg metal_noubwc makes every texture linear as before.
  */
-/*
- * The samples a multisample render target and a pipeline drawing into it are given: 2 where 4 are asked, unless boot-arg
- * metal_max_samples=4 -- or while /private/var/tmp/hakios-max-samples holds "4" ("2" the other way), read at each such
- * texture and pipeline, so that an application started again after it changes takes it. Maps alone asks for 4 (its
- * map, 828 x 1792 with a Depth32Float_Stencil8 of as many samples, whatever -supportsSampleCount: answers): its pass
- * was more than half the GPU's time in a frame while it panned (11.3 ms against the window server's 8.2), at 2 it is
- * 6.4 ms, its bins 56 not 112, and the panning 42 -> 60.5 frames a second (65 with gpu_fair_ms); the two screenshots
- * side by side differed in 0.17 % of their pixels, the clock most of them, and neither the user nor this eye told them
- * apart (26.11). The application is told the count it asked for -- the texture's -sampleCount and the pipeline as
- * described -- and the core draws, fetches and resolves with the one given, both sides alike.
- */
-static NSUInteger
-hm_target_samples(NSUInteger asked)
-{
-	static int boot = -1;
-
-	if (asked <= 2) {
-		return asked;
-	}
-	if (boot < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-		const char *at;
-
-		boot = 2;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_max_samples=")) != NULL) {
-			boot = atoi(at + strlen("metal_max_samples="));
-		}
-	}
-	int most = boot;
-	char word[8] = {0};
-	const int fd = open("/private/var/tmp/hakios-max-samples", O_RDONLY);
-	if (fd >= 0) {
-		if (read(fd, word, sizeof(word) - 1) > 0) most = atoi(word);
-		close(fd);
-	}
-	return most == 2 ? 2 : asked;
-}
-
 static BOOL
 hm_compress_ok(void)
 {
@@ -5104,9 +5931,10 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	}
 	/* a multisample texture is a render target of 2 or 4 samples a pixel, resolved at the end of its pass (the core's
 	 * arcturus_engine_texture_new_multisample refuses another count or use by name) */
-	if (([descriptor sampleCount] != 1) != ([descriptor textureType] == MTLTextureType2DMultisample)) {
-		return hm_refuse_texture([NSString stringWithFormat:@"%lu samples for texture type %lu; a count past 1 is a 2D multisample "
-							    "texture's (4) alone", (unsigned long)[descriptor sampleCount], (unsigned long)[descriptor textureType]]);
+	const unsigned samples = hm_target_samples(_hmMaxSamples, [descriptor sampleCount]);
+	if (!samples || (samples != 1) != ([descriptor textureType] == MTLTextureType2DMultisample)) {
+		return hm_refuse_texture([NSString stringWithFormat:@"%lu samples for texture type %lu; 2 or 4 for a 2D multisample "
+							    "texture (4), 1 otherwise", (unsigned long)[descriptor sampleCount], (unsigned long)[descriptor textureType]]);
 	}
 	if ([descriptor depth] != 1 && [descriptor textureType] != MTLTextureType3D) {
 		return hm_refuse_texture([NSString stringWithFormat:@"depth %lu for a 2D texture (it has depth 1)", (unsigned long)[descriptor depth]]);
@@ -5144,20 +5972,25 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		HM_ONCE("a texture was asked for with usage Unknown (0); it is given shader read, shader write and render target, the "
 			"three uses one has here\n");
 		usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
-		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8) {
+		if ([descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+		    [descriptor pixelFormat] == MTLPixelFormatStencil8) {
 			usage = MTLTextureUsageRenderTarget;   /* a depth texture is tiled and is an attachment alone (arcturus-engine's texture.hpp) */
 		}
 		{
 			unsigned bw = 1, bh = 1, bytes = 0;
 
-			if (arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1)) {
-				usage = MTLTextureUsageShaderRead;   /* a compressed format is sampled alone */
-			} else if ([descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureTypeCubeArray ||
-				   [descriptor textureType] == MTLTextureType1DArray) {
+			if ([descriptor pixelFormat] == MTLPixelFormatA1BGR5Unorm || [descriptor pixelFormat] == MTLPixelFormatABGR4Unorm ||
+			    [descriptor pixelFormat] == MTLPixelFormatRGB9E5Float ||
+			    (arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1))) {
+				usage = MTLTextureUsageShaderRead;   /* only a sampling view is available */
+			} else if ([descriptor textureType] == MTLTextureTypeCubeArray || [descriptor textureType] == MTLTextureType1DArray) {
 				/* their faces and layers are drawn into and sampled; a kernel does not store into them here */
 				usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 			}
 		}
+	}
+	if ([descriptor pixelFormat] == MTLPixelFormatStencil8 && (usage & MTLTextureUsageShaderWrite)) {
+		return hm_refuse_texture(@"Stencil8 cannot be a shader write target");
 	}
 	/* Memoryless is a render target an Apple GPU keeps in tile memory alone, its contents undefined past the pass. This GPU
 	 * draws into memory (sysmem), so the texture is given memory like any other: what Metal leaves undefined is kept, which
@@ -5176,12 +6009,8 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 							    "(lossless, 0, is what every texture here is)", (long)[descriptor compressionType]]);
 	}
 	swizzle = [descriptor swizzle];
-	if (swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen || swizzle.blue != MTLTextureSwizzleBlue ||
-	    swizzle.alpha != MTLTextureSwizzleAlpha) {
-		return hm_refuse_texture([NSString stringWithFormat:@"a swizzle of (%u %u %u %u); only the identity (red 2, green 3, blue 4, "
-							    "alpha 5) is served: the descriptor's own swizzle field carries the format's channel "
-							    "order", swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha]);
-	}
+	const BOOL remap = swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen ||
+	    swizzle.blue != MTLTextureSwizzleBlue || swizzle.alpha != MTLTextureSwizzleAlpha;
 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
 	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
@@ -5203,15 +6032,24 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 		/* drawn into and resolved, never read or written by a shader here: the shader bits Metal's Unknown default
 		 * gives are dropped rather than refused */
 		texture = arcturus_engine_texture_new_multisample(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
-							       (unsigned)[descriptor height], (unsigned)hm_target_samples([descriptor sampleCount]),
+							       (unsigned)[descriptor height], samples,
 							       (unsigned)(usage & ~(MTLTextureUsage)MTLTextureUsageShaderWrite));
+		if (texture != NULL && [descriptor sampleCount] == 4 && hm_fps_on()) {
+			static dispatch_once_t firstFour;
+			dispatch_once(&firstFour, ^{
+				hm_print("msaa: requested 4, allocated %u samples per pixel\n", arcturus_engine_texture_samples(texture));
+			});
+		}
 	} else if ([descriptor textureType] == MTLTextureType1DArray || [descriptor textureType] == MTLTextureTypeCubeArray ||
 		   [descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureType2DArray) {
 		/* the layered types, with their mip levels (each layer the chain of them). A cube's and a cube array's slices
 		 * are its faces, six a cube, as Metal's slice numbering has them; a 1D array is one row high */
 		const MTLTextureType type = [descriptor textureType];
 		const BOOL faces = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
-		const NSUInteger layers = type == MTLTextureTypeCube ? 6 : [descriptor arrayLength] * (faces ? 6 : 1);
+		const NSUInteger layers = faces ? hm_cube_faces(descriptor) : [descriptor arrayLength];
+		if (faces && layers == 0) {
+			return hm_refuse_texture(@"a cube needs six square faces per cube and at most 2048 faces in total");
+		}
 		texture = arcturus_engine_texture_new_layered(_gpu, (unsigned)type, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 							   faces ? (unsigned)[descriptor width] : type == MTLTextureType1DArray ? 1 : (unsigned)[descriptor height],
 							   (unsigned)layers, (unsigned)[descriptor mipmapLevelCount], (unsigned)usage);
@@ -5261,10 +6099,12 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
 	arcturus_engine_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
 	ArcturusTexture *made = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
-	if (memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
-	if (made != nil && [descriptor textureType] == MTLTextureType2DMultisample && hm_target_samples([descriptor sampleCount]) != [descriptor sampleCount]) {
-		[made hakiosAskedSamples:[descriptor sampleCount]];
+	/* The pool key has no swizzle. A remapped handle must never return as an identity texture. */
+	if (remap && made != nil && ![made hakiosApplySwizzle:swizzle]) {
+		[made release];
+		return nil;
 	}
+	if (!remap && memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
 	return made;
 }
 
@@ -5569,6 +6409,12 @@ hm_refuse_sampler(NSString *why)
 	desc.max_anisotropy = (unsigned)[descriptor maxAnisotropy];
 	desc.compare_function = (unsigned)[descriptor compareFunction];
 	desc.border_color = (unsigned)[descriptor borderColor];
+	if (hm_fp32_probe) {
+		static unsigned seen;
+		unsigned index = __atomic_fetch_add(&seen, 1, __ATOMIC_RELAXED);
+		if (index < 24) hm_print("fp32-probe: sampler %u min=%u mag=%u mip=%u normalised=%u address=%u,%u\n",
+		    index, desc.min_filter, desc.mag_filter, desc.mip_filter, desc.normalized_coordinates, desc.s_address, desc.t_address);
+	}
 	if (desc.min_filter >= 3 || desc.mag_filter >= 3) {
 		return hm_refuse_sampler([NSString stringWithFormat:@"min filter %u, mag filter %u: MTLSamplerMinMagFilter is Nearest 0 or "
 							    "Linear 1 (invalid from 3 up)", desc.min_filter, desc.mag_filter]);
@@ -5614,15 +6460,17 @@ hm_refuse_sampler(NSString *why)
 
 /* The whole of -supportsTextureSampleCount: as well: _MTLDevice's is one instruction that tail-calls this selector
  * (iOS 27.2's Metal, 0x1a5b45acc -> 0x1a8088c20), so this must not ask that one back -- it would be the other half of
- * an endless loop. One sample and two: the core makes two- and four-sample targets and resolves them. Two, because
- * iOS 27's own wallpaper will not draw without it -- its scene renderer (MercuryPoster's Celosia) asks for two and,
- * told no, gives up ("MTLDevice does not support sampleCount: 2", the coordinator's setupFailed): the gallery's and
- * the editor's iOS 27 were black but for the clock. Not four: a yes there is an application choosing MSAA where it
- * chose none before, a change of its own to measure (VFX's colour ramps ask before they make a target), and one that
- * asks for four anyway (Maps) is drawn with two (hm_target_samples). */
+ * an endless loop. The wallpaper needs two. Advertise four only when the texture and the pipeline really use four. */
 - (BOOL)supportsSampleCount:(NSUInteger)count
 {
-	return count == 1 || count == 2;
+	const BOOL supported = hm_supports_samples(_hmMaxSamples, count);
+	if (count == 4 && _hmMaxSamples && hm_fps_on()) {
+		static dispatch_once_t firstQuery;
+		dispatch_once(&firstQuery, ^{
+			hm_print("msaa: supports 4 samples per pixel: %s\n", supported ? "YES" : "NO");
+		});
+	}
+	return supported;
 }
 
 /* MTLArgumentDescriptor members, in the layout the front end reads back (ArcturusArgumentEncoder) */
@@ -5656,9 +6504,10 @@ hm_refuse_sampler(NSString *why)
 	}
 	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
 	const MTLTextureType type = [descriptor textureType];
-	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
+	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 ||
+			   [descriptor pixelFormat] == MTLPixelFormatStencil8;
 	const unsigned layers = type == MTLTextureType2DArray || type == MTLTextureType1DArray ? (unsigned)[descriptor arrayLength] :
-				type == MTLTextureTypeCubeArray ? (unsigned)[descriptor arrayLength] * 6 : type == MTLTextureTypeCube ? 6 :
+				type == MTLTextureTypeCubeArray || type == MTLTextureTypeCube ? hm_cube_faces(descriptor) :
 				type == MTLTextureType3D ? (unsigned)[descriptor depth] : 1;
 	uint64_t bytes = 0;
 
@@ -5666,12 +6515,12 @@ hm_refuse_sampler(NSString *why)
 	if (usage == MTLTextureUsageUnknown) {
 		usage = depth || type == MTLTextureType2DMultisample ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderRead;
 	}
-	if (type == MTLTextureType2DMultisample) {
+	if (type == MTLTextureType2DMultisample && [descriptor pixelFormat] != MTLPixelFormatStencil8) {
 		usage &= ~(MTLTextureUsage)MTLTextureUsageShaderWrite;
 	}
 	if (arcturus_engine_texture_plan_bytes((unsigned)type, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 					    (unsigned)[descriptor height], layers, (unsigned)[descriptor mipmapLevelCount],
-					    (unsigned)hm_target_samples([descriptor sampleCount]), (unsigned)usage, &bytes) != 0) {
+					    hm_target_samples(_hmMaxSamples, [descriptor sampleCount]), (unsigned)usage, &bytes) != 0) {
 		hm_print("refused: -heapTextureSizeAndAlignWithDescriptor: of %lux%lu, pixel format %lu, type %lu: %s; it answers 0 bytes\n",
 			 (unsigned long)[descriptor width], (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat],
 			 (unsigned long)type, arcturus_engine_error());
@@ -6023,8 +6872,7 @@ HM_REFUSES_OUT_LOUD
 	return type == MTLTextureType2DArray || type == MTLTextureType1DArray ? arcturus_engine_texture_depth(_texture) :
 	       type == MTLTextureTypeCubeArray ? arcturus_engine_texture_depth(_texture) / 6 : 1;
 }
-- (NSUInteger)sampleCount           { return _askedSamples != 0 ? _askedSamples : arcturus_engine_texture_samples(_texture); }
-- (void)hakiosAskedSamples:(NSUInteger)count { _askedSamples = count; }
+- (NSUInteger)sampleCount           { return arcturus_engine_texture_samples(_texture); }
 - (BOOL)isFramebufferOnly           { return NO; }    /* every texture here can be read back and written by the processor */
 - (BOOL)allowGPUOptimizedContents   { return _allowGPUOptimizedContents; }
 - (id)parentTexture                 { return _parent; }
@@ -6255,17 +7103,35 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	return nil;
 }
 
-/* A view is a second descriptor over the same memory. The one this plug-in makes is the view that changes nothing --
- * same format, type, every level, every slice -- which is what sokol-gfx asks for every image it samples (it binds
- * views, never images): such a view IS the texture under a second object, so it shares the parent's hakios texture and
- * keeps the parent alive. A view that reinterprets the format or picks out levels needs a descriptor of its own, which
- * arcturus-engine does not make yet; LOUD because of what a quiet nil did in the earlier plug-in: CoreAnimation's
- * update_image stored it, unchecked, over a texture it already had, and images composited as nothing. */
+/* Both a descriptor and a view can specify sampled channels. Replace the handle only after
+ * the core has retained the shared allocation. Stores and CPU transfers keep the original layout. */
+- (BOOL)hakiosApplySwizzle:(MTLTextureSwizzleChannels)swizzle
+{
+	arcturus_engine_texture *next = arcturus_engine_texture_new_swizzled(_texture, swizzle.red, swizzle.green,
+	    swizzle.blue, swizzle.alpha);
+	if (next == NULL) {
+		hm_print("refused: a texture swizzled (%u %u %u %u): %s\n", swizzle.red, swizzle.green,
+		    swizzle.blue, swizzle.alpha, arcturus_engine_error());
+		return NO;
+	}
+	hm_mask_view("swizzle", _texture, next, 0, 0);
+	if (_parent == nil || _ownsView) arcturus_engine_texture_free(_texture);
+	_texture = next;
+	_ownsView = _parent != nil;
+	_swizzled = YES;
+	_swizzle = swizzle;
+	return YES;
+}
+
+/* A view has its own descriptor when the format, level range, slices or channel mapping change. */
 - (id)hakiosViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)type levels:(NSRange)levels
 			 slices:(NSRange)slices asked:(SEL)cmd
 {
 	ArcturusTexture *view;
 	arcturus_engine_texture *own = NULL;
+	if (levels.location > UINT32_MAX || levels.length > UINT32_MAX || slices.location > UINT32_MAX || slices.length > UINT32_MAX) {
+		return hm_refuse_texture(@"a view range exceeds the GPU's 32-bit level or slice count");
+	}
 	/* the texture's slices, as Metal counts a view's: a 2D array's layers, a cube's six faces, one for the rest */
 	const NSUInteger allSlices = [self textureType] == MTLTextureType2DArray || [self textureType] == MTLTextureType1DArray ? [self arrayLength] :
 				     [self textureType] == MTLTextureTypeCubeArray ? 6 * [self arrayLength] : [self textureType] == MTLTextureTypeCube ? 6 : 1;
@@ -6295,6 +7161,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	view->_device = [_device retain];
 	view->_texture = own != NULL ? own : _texture;
 	view->_ownsView = own != NULL;
+	if (own != NULL) hm_mask_view("view", _texture, own, (unsigned)levels.location, (unsigned)slices.location);
 	view->_parentLevel = levels.location;
 	view->_parentSlice = slices.location;
 	view->_usage = _usage;
@@ -6324,25 +7191,12 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 			    swizzle:(MTLTextureSwizzleChannels)swizzle
 {
 	ArcturusTexture *view = [self hakiosViewWithPixelFormat:pixelFormat textureType:type levels:levels slices:slices asked:_cmd];
-	arcturus_engine_texture *swizzled;
-
-	if (view == nil || (swizzle.red == MTLTextureSwizzleRed && swizzle.green == MTLTextureSwizzleGreen &&
-			    swizzle.blue == MTLTextureSwizzleBlue && swizzle.alpha == MTLTextureSwizzleAlpha)) {
-		return view;
-	}
-	/* the same memory through a descriptor of its own, its swizzle over the view's (the core composes them) */
-	swizzled = arcturus_engine_texture_new_swizzled(view->_texture, swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha);
-	if (swizzled == NULL) {
-		hm_print("refused: a view swizzled (%u %u %u %u): %s; it returns nil\n", swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha,
-			 arcturus_engine_error());
+	if (view != nil && (swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen ||
+	    swizzle.blue != MTLTextureSwizzleBlue || swizzle.alpha != MTLTextureSwizzleAlpha) &&
+	    ![view hakiosApplySwizzle:swizzle]) {
 		[view release];
 		return nil;
 	}
-	if (view->_ownsView) arcturus_engine_texture_free(view->_texture);
-	view->_texture = swizzled;
-	view->_ownsView = YES;
-	view->_swizzled = YES;
-	view->_swizzle = swizzle;
 	return view;
 }
 
@@ -6412,6 +7266,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
 			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
 			 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, arcturus_engine_error());
+	} else if (hm_history) {
+		hm_origin_store(_texture, NULL, 0, "replaceRegion");
 	}
 }
 
@@ -6731,6 +7587,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	[_device release];
 	[_completionQueue release];   /* only the plug-in's own copy; Apple's ivar is -[_MTLCommandQueue dealloc]'s */
+	if (_scheduleDelivery != NULL) dispatch_release(_scheduleDelivery);
 	if (_deferred != NULL) {
 		dispatch_release(_deferred);   /* every block on it holds a command buffer, which holds this queue: none is left */
 	}
@@ -6831,26 +7688,77 @@ HM_REFUSES_OUT_LOUD
 	return ivar != NULL ? (dispatch_queue_t)object_getIvar(self, ivar) : _completionQueue;
 }
 
-/* A command buffer that waits for an event is committed to the GPU on _deferred once the value has come; every buffer
- * committed after it, while one is held, goes the same way, so that the queue's order is the order they reach the GPU
- * in (Metal's: a queue's buffers run in commit order). */
-- (BOOL)hakiosDeferring
+/* An explicit enqueue reserves its place immediately. Later commits join the same order, including
+ * those held for an event. No worker waits for the caller to commit a reserved buffer. A queue with
+ * no outstanding reservations or events keeps the synchronous path used for scanout. */
+- (BOOL)hakiosReserve:(struct arc_ticket *)ticket required:(BOOL)required
 {
-	return __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE) != 0;
+	if (!required && __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE) == 0) return NO;
+	@synchronized (self) {
+		__atomic_add_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
+		arc_reserve(&_order, ticket);
+	}
+	return YES;
 }
 
-- (void)hakiosDefer:(dispatch_block_t)commit
+- (BOOL)hakiosCanSubmitHere:(struct arc_ticket *)ticket waits:(BOOL)waits
 {
 	@synchronized (self) {
-		if (_deferred == NULL) {
-			_deferred = dispatch_queue_create("org.arcturus.engine.deferred-commits", DISPATCH_QUEUE_SERIAL);
-		}
+		return arc_can_submit_here(&_order, ticket, __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE), waits);
 	}
-	__atomic_add_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
-	dispatch_async(_deferred, ^{
-		commit();
+}
+
+static dispatch_queue_attr_t
+hm_submission_attr(void)
+{
+	return hm_queue_qos ? dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)
+	    : DISPATCH_QUEUE_SERIAL;
+}
+
+/* Caller holds the queue lock. The copied block keeps the committed buffer and its ticket alive. */
+- (void)hakiosDrain
+{
+	dispatch_block_t commit;
+
+	while ((commit = (dispatch_block_t)arc_next_ready(&_order)) != NULL) {
+		if (_deferred == NULL) {
+			_deferred = dispatch_queue_create("org.arcturus.engine.deferred-commits", hm_submission_attr());
+		}
+		dispatch_async(_deferred, ^{
+			commit();
+			__atomic_sub_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
+		});
+		[commit release];
+	}
+}
+
+- (void)hakiosWithdraw:(struct arc_ticket *)ticket
+{
+	@synchronized (self) {
+		arc_withdraw(&_order, ticket);
 		__atomic_sub_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
-	});
+		[self hakiosDrain];
+	}
+}
+
+- (void)hakiosReady:(struct arc_ticket *)ticket commit:(dispatch_block_t)commit
+{
+	@synchronized (self) {
+		ticket->job = (void *)[commit copy];
+		[self hakiosDrain];
+	}
+}
+
+static char hm_delivery_key;
+- (dispatch_queue_t)hakiosScheduleDelivery
+{
+	@synchronized (self) {
+		if (_scheduleDelivery == NULL) {
+			_scheduleDelivery = dispatch_queue_create("org.arcturus.engine.scheduled", hm_submission_attr());
+			dispatch_queue_set_specific(_scheduleDelivery, &hm_delivery_key, self, NULL);
+		}
+		return _scheduleDelivery;
+	}
 }
 
 @end
@@ -7067,6 +7975,37 @@ static unsigned hm_completed_out_of_order;              /* completions that came
 	}
 }
 
+/* (metal_shots) whether this command buffer's draws are taken one by one, or its passes */
+- (BOOL)hakiosShotDraws { return hm_shots == 2 && _shotCb >= hm_shot_from && _shotCb <= hm_shot_to; }
+
+/* (metal_shots) a new shot of this command buffer, or NULL; ENCODER is its encoder's number, 0 for one not numbered yet */
+- (struct hm_shot *)hakiosShot:(unsigned *)encoder
+{
+	struct hm_shot **grown, *s;
+
+	if (*encoder == 0) *encoder = ++_shotEncoders;
+	s = calloc(1, sizeof(*s));
+	grown = s != NULL ? realloc(_shots, (_shotCount + 1) * sizeof(*_shots)) : NULL;
+	if (grown == NULL) {
+		free(s);
+		return NULL;
+	}
+	_shots = grown;
+	_shots[_shotCount++] = s;
+	s->enc = *encoder;
+	s->draw = ++_shotDraws;
+	hm_shot_say(s, "shot cb=%u encoder=%u n=%u\n", _shotCb, s->enc, s->draw);
+	return s;
+}
+
+- (void)hakiosShotsWrite
+{
+	for (unsigned k = 0; k < _shotCount; k++) hm_shot_write(_shots[k], _shotCb);
+	free(_shots);
+	_shots = NULL;
+	_shotCount = 0;
+}
+
 /* at completion, before the handlers: the same bytes again */
 - (void)hakiosCanaryCheck
 {
@@ -7167,16 +8106,32 @@ hm_touch_lat_on(void)
 	}
 	_queue = [queue retain];
 	_cb = arcturus_engine_cb_new([queue hakiosQueue]);
+	hm_shot_setup();
+	if (hm_shots) _shotCb = __atomic_add_fetch(&hm_shot_cbs, 1, __ATOMIC_RELAXED);
 	if (hm_fps_on() || hm_timeline_on() || hm_touch_lat_on()) {
 		_createdAt = hm_now();
 	}
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
-		arcturus_engine_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
-		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
+		if (hm_passlog_active()) arcturus_engine_cb_enable_pass_log(_cb, hm_passlog.width, hm_passlog.height);
+		/* The draw threshold selects passes only after GMEM has been enabled. */
+		const BOOL gmem = hm_gmem_on() && hm_fb_path != HM_FB_SYSMEM;
+		const unsigned minDraws = hm_fb_path == HM_FB_GMEM ? 0u : hm_gmem_draws();
+		const BOOL binning = gmem && hm_binning_on();
+		arcturus_engine_cb_set_gmem(_cb, gmem);
+		arcturus_engine_cb_set_gmem_min_draws(_cb, minDraws);
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
-		arcturus_engine_cb_set_gmem_binning(_cb, hm_binning_on());
+		arcturus_engine_cb_set_gmem_binning(_cb, binning);
+		if (hm_fps_on()) {
+			static dispatch_once_t report;
+			dispatch_once(&report, ^{
+				hm_print("first command buffer: gmem=%d binning=%d min_draws=%u\n", (int)gmem, (int)binning, minDraws);
+			});
+		}
+		if (hm_sync_prog() >= 0) {
+			arcturus_engine_cb_set_sync_prog(_cb, hm_sync_prog());
+		}
 		arcturus_engine_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
 		/*
 		 * The static groups (the core's appendGrouped: a draw's program-and-pass state set as one draw-state group,
@@ -7194,7 +8149,7 @@ hm_touch_lat_on(void)
 		 */
 		arcturus_engine_cb_set_gmem_off(_cb, hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u));
 		arcturus_engine_cb_set_statics_exclude(_cb, hm_statics_exclude());
-		arcturus_engine_cb_set_gmem_tuned(_cb, (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
+		arcturus_engine_cb_set_gmem_tuned(_cb, hm_fb_path != HM_FB_GMEM && (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 		arcturus_engine_cb_set_profile_draws(_cb, hm_fps_draws());
 	}
 	_owesSlot = YES;
@@ -7231,6 +8186,8 @@ hm_touch_lat_on(void)
 
 - (void)dealloc
 {
+	if (_enqueued && !_committed) [_queue hakiosWithdraw:&_ticket];
+	if (_scheduledGroup != NULL) dispatch_release(_scheduledGroup);
 	[self hakiosPaySlot];
 	if (_cb != NULL) {
 		arcturus_engine_cb_free(_cb);   /* one in flight is waited for inside; one completed is not */
@@ -7262,7 +8219,15 @@ hm_touch_lat_on(void)
 
 /* Metal's own numbers, which arcturus_engine_status copies: not enqueued 0, enqueued 1, committed 2, scheduled 3,
  * completed 4, error 5 */
-- (MTLCommandBufferStatus)status { return (MTLCommandBufferStatus)arcturus_engine_cb_status(_cb); }
+- (MTLCommandBufferStatus)status
+{
+	MTLCommandBufferStatus status = (MTLCommandBufferStatus)arcturus_engine_cb_status(_cb);
+	if (status != MTLCommandBufferStatusNotEnqueued) return status;
+	@synchronized (self) {
+		if (_committed) return MTLCommandBufferStatusCommitted;
+		return _enqueued ? MTLCommandBufferStatusEnqueued : status;
+	}
+}
 
 /* The status and the sentence are read before the lock is taken: with deferred recording they wait for the commit
  * still queued on the recording thread, and a commit that fails there completes the buffer on that thread, where
@@ -7291,14 +8256,21 @@ hm_touch_lat_on(void)
 	return nil;
 }
 
-/* The times Metal reports: the start is when the work was committed (host clock), the end that plus what the GPU
- * says it took (arcturus_engine_cb_gpu_nanoseconds: commit to fence). The kernel's times are the same two numbers --
- * there is no separate kernel scheduler clock to read on this port. */
-- (CFTimeInterval)GPUStartTime    { return _committedAt; }
+/* Kernel times bracket submit. With metal_fps, the queue maps the command processor's
+ * interval to host uptime. Without a valid counter pair, use ordered host bounds. */
 - (double)hakiosCreatedAt         { return _createdAt; }
-- (CFTimeInterval)GPUEndTime      { return _committedAt + (double)arcturus_engine_cb_gpu_nanoseconds(_cb) / 1e9; }
-- (CFTimeInterval)kernelStartTime { return [self GPUStartTime]; }
-- (CFTimeInterval)kernelEndTime   { return [self GPUEndTime]; }
+- (double)hakiosCommittedAt       { return _committedAt; }
+- (CFTimeInterval)kernelStartTime { return (double)arcturus_engine_cb_host_times(_cb).submit / 1e9; }
+- (CFTimeInterval)kernelEndTime   { return (double)arcturus_engine_cb_host_times(_cb).accepted / 1e9; }
+- (CFTimeInterval)GPUStartTime
+{
+	struct arcturus_engine_device_times t = arcturus_engine_cb_device_times(_cb);
+	if (t.sampled && hm_fps_on()) {
+		HM_ONCE("GPU time: command processor counter, 19.2 MHz\n");
+	}
+	return (double)t.start / 1e9;
+}
+- (CFTimeInterval)GPUEndTime      { return (double)arcturus_engine_cb_device_times(_cb).end / 1e9; }
 
 /* --- the encoders --- */
 
@@ -7369,6 +8341,30 @@ hm_store_of(MTLRenderPassColorAttachmentDescriptor *c, NSUInteger i, unsigned *s
 		*store = (unsigned)MTLStoreActionStore;
 	}
 	return YES;
+}
+
+/* Diagnostic only. Limit the experiment to the pair of extra targets made
+ * by the icon renderer. Change the private pass copy before deciding which
+ * clears to issue. Leave explicit loads and the caller's descriptors alone. */
+static unsigned
+hm_zero_discarded_aux(struct arcturus_engine_render_pass *pass)
+{
+	unsigned mask = 0;
+
+	if (!pass->color0 || !pass->more[0].texture || !pass->more[1].texture ||
+	    arcturus_engine_texture_format(pass->more[0].texture) != MTLPixelFormatRG32Float ||
+	    arcturus_engine_texture_format(pass->more[1].texture) != MTLPixelFormatRGBA16Float) {
+		return 0;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		struct arcturus_engine_color_attachment *a = &pass->more[i];
+		if (a->load_action == MTLLoadActionDontCare) {
+			a->load_action = MTLLoadActionClear;
+			memset(a->clear_color, 0, sizeof(a->clear_color));
+			mask |= 1u << (i + 1);
+		}
+	}
+	return mask;
 }
 
 static BOOL
@@ -7451,14 +8447,21 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	}
 	depth = [[d depthAttachment] texture];
 	stencil = [[d stencilAttachment] texture];
-	if (stencil != nil && stencil != depth) {
-		snprintf(why, size, "a stencil attachment (%s) that is not the depth attachment's texture; the stencil served is the S8 "
-			 "plane of the one Depth32Float_Stencil8 texture both name", class_getName(object_getClass(stencil)));
+	if (depth != nil && (![depth isKindOfClass:[ArcturusTexture class]] || [depth pixelFormat] == MTLPixelFormatStencil8)) {
+		snprintf(why, size, "the depth attachment is not a depth texture of this device");
 		return NO;
 	}
-	if (depth != nil && ![depth isKindOfClass:[ArcturusTexture class]]) {
-		snprintf(why, size, "the depth attachment is a %s, not a texture of this device", class_getName(object_getClass(depth)));
-		return NO;
+	if (stencil != nil) {
+		MTLRenderPassStencilAttachmentDescriptor *sa = [d stencilAttachment];
+		const BOOL ours = [stencil isKindOfClass:[ArcturusTexture class]];
+		const BOOL combined = ours && stencil == depth && [stencil pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
+		const BOOL separate = ours && [stencil pixelFormat] == MTLPixelFormatStencil8 &&
+			(depth == nil || [depth pixelFormat] == MTLPixelFormatDepth32Float);
+		if ((!combined && !separate) || [sa level] || [sa slice] || [sa depthPlane] || [sa resolveTexture] != nil) {
+			snprintf(why, size, "stencil needs the shared D32S8 texture or Stencil8 alone or beside Depth32Float, "
+				 "at level and slice zero without a stencil resolve");
+			return NO;
+		}
 	}
 	if ([d visibilityResultBuffer] != nil) {
 		/* occlusion queries: each draw's -setVisibilityResultMode:offset: counts into it (arcturus-engine's draw) */
@@ -7488,7 +8491,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	}
 	/* Unknown (4) is Metal's "decided later by -setColorStoreAction:"; until then it is a store, which is what sysmem does
 	 * anyway: the RB writes the memory as it draws, there is no tile to store from */
-	if (t0 == nil && depth == nil && pass->more[0].texture == NULL && pass->more[1].texture == NULL && pass->more[2].texture == NULL &&
+	if (t0 == nil && depth == nil && stencil == nil && pass->more[0].texture == NULL && pass->more[1].texture == NULL && pass->more[2].texture == NULL &&
 	    pass->more[3].texture == NULL && pass->more[4].texture == NULL && pass->more[5].texture == NULL && pass->more[6].texture == NULL) {
 		snprintf(why, size, "the pass has no attachment at all (no colour texture, no depth); nothing to draw into");
 		return NO;
@@ -7530,6 +8533,15 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	pass->clear_color[1] = clear.green;
 	pass->clear_color[2] = clear.blue;
 	pass->clear_color[3] = clear.alpha;
+	if (hm_aux_zero) {
+		static unsigned count;
+		unsigned mask = hm_zero_discarded_aux(pass);
+		if (mask) {
+			unsigned n = __atomic_add_fetch(&count, 1u, __ATOMIC_RELAXED);
+			if (n <= 4 || (n & (n - 1)) == 0)
+				hm_print("metal-aux: pass %u changed mask=%x\n", n, mask);
+		}
+	}
 	if (depth != nil) {
 		/* the depth attachment: Metal's actions passed through (Unknown, 4, is a store until -setDepthStoreAction: says
 		 * otherwise, as for colour), the clear depth read only for a Clear; arcturus-engine judges the format and size */
@@ -7740,13 +8752,11 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 
 /* --- ordering --- */
 
-/* Metal's -enqueue reserves this buffer's place in the queue's order before it is committed. arcturus-engine runs
- * command buffers in COMMIT order, so a buffer enqueued first and committed second runs second: said once, because
- * that is the one case where the order an application asked for is not the order it gets. */
 - (void)enqueue
 {
-	HM_ONCE("a command buffer was enqueued; this plug-in runs command buffers in the order they are COMMITTED, so a "
-		"place reserved by enqueue is not kept\n");
+	@synchronized (self) {
+		if (!_committed && !_enqueued) _enqueued = [_queue hakiosReserve:&_ticket required:YES];
+	}
 }
 
 /*
@@ -7767,6 +8777,8 @@ static struct {
 	double since;
 	unsigned presents, buffers;
 	double gpu, commit, latency, latencyMax;
+	unsigned directCount, inlineCount, queuedCount, eventCount;
+	double queuedTime, queuedMax;
 	unsigned passes, draws, dispatches, copies, gmemPasses, tiles;
 	double shadowIn, shadowOut;   /* seconds in surface copies: taken from the surface, written back into it */
 	unsigned shadowIns, shadowOuts;
@@ -7792,13 +8804,9 @@ static struct {
 	double sampledBytes[6];   /* metal_fps=timeline: the bound fragment textures' sizes, by hakiosStorageKind */
 	struct { unsigned w, h, origin; double bytes; } bySize[16];
 	unsigned binnedPasses;   /* of the GMEM passes, those binned (arcturus_engine_cb_binned_passes) */
-} hm_fps = { PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {{0, 0, 0, 0, 0, 0}}, 0, "", {{"", 0, 0}}, NO, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0, {0}, {{0, 0, 0, 0}} };
+} hm_fps = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
-/* boot-arg metal_gmem=1: tiled rendering (render::Options::gmem) for a pass that can have it, GMEM or sysmem chosen by
- * what each cost such passes before (arcturus_engine_cb_set_gmem_tuned). Off by default: for CoreAnimation it won nothing
- * -- a pass of 23 draws took the GPU 5 ms in GMEM against 0.13 in sysmem, and SpringBoard's tour as a whole 7.1 ms a
- * command buffer against 6.5 -- since its passes touch little of the screen and read it back through framebuffer fetch,
- * which the texture unit does from GMEM at a quarter of its rate from memory. A game blending whole screens gains. */
+/* Hybrid rendering is on by default. metal_gmem=0 forces sysmem even with a nonzero draw threshold. */
 static BOOL
 hm_gmem_on(void)
 {
@@ -7832,6 +8840,28 @@ hm_binning_on(void)
 		}
 	}
 	return on != 0 && (hm_gmem_off() & 16) == 0;
+}
+
+/*
+ * boot-arg metal_sync_prog=0 (or arcturus_sync_prog=0): no wait for idle before a draw whose programs are not the draw
+ * before's (CommandBuffer::setSyncProg); metal_sync_prog=1 has them where the engine's default does not. That default is
+ * on for the A650 alone: hakios 16.5's Mesa waits so there (metal_fd_sync_prog, since 24.12), as two draws of different
+ * programs in flight hung its GPU. -1 when not given: the engine's default stands.
+ */
+static int
+hm_sync_prog(void)
+{
+	static int on = -2;
+
+	if (on == -2) {
+		char val[64] = "";
+
+		on = -1;
+		if (hm_boot_arg_value("metal_sync_prog=", val, sizeof(val))) {
+			on = atoi(val) != 0;
+		}
+	}
+	return on;
 }
 
 /* metal_fps=draws: each draw of a sysmem pass timed alone, by program (only sysmem passes are: without metal_gmem=1) */
@@ -7924,7 +8954,7 @@ hm_gmem_off(void)
 }
 
 /* boot-arg metal_gmem_draws=N: GMEM for a pass whose like had at least N draws in the frame before
- * (arcturus_engine_cb_set_gmem_min_draws), sysmem for the rest; 56 when not given, 0 turns it off. SpringBoard's tour: its
+ * (arcturus_engine_cb_set_gmem_min_draws), sysmem for the rest. The default is 32, and 0 removes the threshold. SpringBoard's tour: its
  * heavy passes in GMEM 14 ms where 80 draws took 12 to 32 in sysmem, 18 where 141 took 19 to 23, the light ones left
  * in sysmem, the GPU's whole time the same (4.48 s against 4.43). */
 static unsigned
@@ -8243,6 +9273,13 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 			 hm_fps.commit * 1e3, hm_fps.buffers ? hm_fps.latency * 1e3 / hm_fps.buffers : 0.0, hm_fps.latencyMax * 1e3,
 			 hm_fps.passes / per, hm_fps.draws / per, hm_fps.dispatches / per, hm_fps.copies / per, hm_fps.gmemPasses / per,
 			 hm_fps.tiles / per, hm_fps.binnedPasses / per);
+		if (hm_fps.directCount || hm_fps.inlineCount || hm_fps.queuedCount) {
+			hm_print("queue: direct=%u caller=%u worker=%u waits=%u to-worker-ms=%.2f max=%.2f\n",
+			    hm_fps.directCount, hm_fps.inlineCount, hm_fps.queuedCount, hm_fps.eventCount,
+			    hm_fps.queuedTime * 1000.0, hm_fps.queuedMax * 1000.0);
+			hm_fps.directCount = hm_fps.inlineCount = hm_fps.queuedCount = hm_fps.eventCount = 0;
+			hm_fps.queuedTime = hm_fps.queuedMax = 0;
+		}
 		if (hm_fps.gapsOnTime + hm_fps.gapsLate + hm_fps.gapsStall != 0) {
 			hm_print("fps: ... gaps between commits while something moves: %u on time (20 ms at most), %u a frame late (to 50 ms), "
 				 "%u stalls (past 50); a buffer made to committed %.1f ms on average, %.1f at most; %u held for an event; "
@@ -8637,14 +9674,29 @@ hm_fps_encoded(double seconds, BOOL held)
 	pthread_mutex_unlock(&hm_fps.lock);
 }
 
+/* Arrival at the serial worker, before waiting for this buffer's own events.
+ * Includes time blocked behind earlier reservations and their waits. */
 static void
-hm_fps_commit(double seconds)
+hm_fps_worker(double seconds, BOOL waits)
+{
+	pthread_mutex_lock(&hm_fps.lock);
+	hm_fps.queuedCount++;
+	if (waits) hm_fps.eventCount++;
+	hm_fps.queuedTime += seconds;
+	if (seconds > hm_fps.queuedMax) hm_fps.queuedMax = seconds;
+	pthread_mutex_unlock(&hm_fps.lock);
+}
+
+static void
+hm_fps_commit(double seconds, BOOL inlineTicket)
 {
 	if (!hm_fps_on()) {
 		return;
 	}
 	pthread_mutex_lock(&hm_fps.lock);
 	hm_fps.commit += seconds;
+	if (inlineTicket) hm_fps.inlineCount++;
+	else hm_fps.directCount++;
 	{
 		const double now = hm_now(), gap = now - hm_fps.lastCommit;
 
@@ -8684,6 +9736,17 @@ hm_timeline(double created, double committed, double completed, double gpu)
 	hm_print("timeline: made %.1f committed %.1f done %.1f gpu %.2f\n", created * 1e3, committed * 1e3, completed * 1e3, gpu * 1e3);
 }
 
+/* A failed commit can deliver completion on the submitting thread. Release
+ * the head before running application handlers, which may reenter this queue.
+ * No queue or buffer lock is held across the call into the engine. */
+- (void)hakiosPublishInline
+{
+	if (!arc_claim_submission(&_inlinePending)) return;
+	dispatch_semaphore_signal(_sent);
+	[self hakiosDeliverScheduled];
+	[_queue hakiosWithdraw:&_ticket];
+}
+
 static void
 hm_completed(arcturus_engine_cb *cb, void *context)
 {
@@ -8692,18 +9755,22 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	const double now = needTime ? hm_now() : 0.0;
 
 	if (hm_timeline_on()) {
-		hm_timeline([self hakiosCreatedAt], [self GPUStartTime], now, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9);
+		hm_timeline([self hakiosCreatedAt], [self hakiosCommittedAt], now, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9);
 	}
 	if (hm_touch_lat_on()) {
 		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
-			[self GPUStartTime] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
+			[self hakiosCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
+	}
+	if (hm_passlog_active()) {
+		arcturus_engine_cb_log_passes(cb, hm_passlog.minUs, hm_passlog.draws, hm_passlog_emit, NULL);
 	}
 	if (hm_fps_on()) {
-		hm_fps_note(NO, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9, now - [self GPUStartTime], cb);
+		hm_fps_note(NO, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9, now - [self hakiosCommittedAt], cb);
 	}
 	/* arcturus-engine's queue thread has no autorelease pool of its own, and the NSError built here and whatever a
 	 * handler autoreleases would otherwise leak, silently, once per command buffer */
 	@autoreleasepool {
+		if (hm_inline) [self hakiosPublishInline];
 		[self hakiosCompletedNow];
 	}
 	[self release];
@@ -8720,11 +9787,21 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	HM_MAIN_TIMED("commit");
 	BOOL met = YES;
 
-	if (_committed) {
-		HM_ONCE("a command buffer was committed twice; ArcturusEngine ignores duplicate commits\n");
-		return;
-	}
 	@synchronized (self) {
+		if (_committed) {
+			HM_ONCE("a command buffer was committed twice; ArcturusEngine ignores duplicate commits\n");
+			return;
+		}
+		for (NSArray *w in _waits) {
+			met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
+		}
+		if (_enqueued || [_queue hakiosReserve:&_ticket required:!met]) {
+			_sent = dispatch_semaphore_create(0);
+			if ([_scheduled count]) {
+				_scheduledGroup = dispatch_group_create();
+				dispatch_group_enter(_scheduledGroup);
+			}
+		}
 		_committed = YES;
 	}
 	const BOOL trackCommitTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on() || hm_canary_on();
@@ -8757,22 +9834,36 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		[t hakiosTurnInto:_cb];
 	}
 	[self retain];
-	for (NSArray *w in _waits) {
-		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
-	}
+	const BOOL here = hm_inline && _enqueued && _sent != NULL &&
+	    [_queue hakiosCanSubmitHere:&_ticket waits:[_waits count] != 0];
 	if (hm_fps_on()) {
-		hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
+		hm_fps_encoded(_committedAt - _createdAt, _sent != NULL && !here);
 	}
-	if (!met || [_queue hakiosDeferring]) {
-		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
+	if (here) {
+		static unsigned logged;
+		if (__atomic_load_n(&logged, __ATOMIC_RELAXED) < 4) {
+			const unsigned n = __atomic_add_fetch(&logged, 1u, __ATOMIC_RELAXED);
+			if (n <= 4) hm_print("queue: caller submit %u\n", n);
+		}
+		[self retain];
+		__atomic_store_n(&_inlinePending, 1u, __ATOMIC_RELEASE);
+		const double began = hm_fps_on() ? hm_now() : 0.0;
+		arcturus_engine_cb_commit(_cb, hm_completed, self);
+		if (began != 0.0) hm_fps_commit(hm_now() - began, YES);
+		[self hakiosPublishInline];
+		[self release];
+		return;
+	}
+	if (_sent != NULL) {
+		/* Submit in reservation order once every event this buffer waits for has arrived. */
 		NSArray *waits = [_waits copy];
 
-		_sent = dispatch_semaphore_create(0);
 		_wasHeld = YES;
 		[self retain];
 		const double heldAt = hm_now();
 		const BOOL ownWait = !met;
-		[_queue hakiosDefer:^{
+		[_queue hakiosReady:&_ticket commit:^{
+			if (hm_fps_on()) hm_fps_worker(hm_now() - heldAt, [waits count] != 0);
 			for (NSArray *w in waits) {
 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 			}
@@ -8801,7 +9892,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		const double began = hm_fps_on() ? hm_now() : 0.0;
 
 		arcturus_engine_cb_commit(_cb, hm_completed, self);
-		if (began != 0.0) hm_fps_commit(hm_now() - began);
+		if (began != 0.0) hm_fps_commit(hm_now() - began, NO);
 	}
 	if (_canaryCount != 0) {
 		const uint32_t fence = arcturus_engine_cb_fence(_cb);
@@ -8877,10 +9968,24 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	[self commit];
 }
 
+/* Pair a wait with publication of the submission semaphore and handler group by -commit. */
+- (BOOL)hakiosCommitStarted
+{
+	@synchronized (self) { return _committed; }
+}
+
+/* A scheduled handler can call a wait itself. Never wait for its own serial delivery queue. */
+- (void)hakiosWaitScheduledHandlers
+{
+	if (_scheduledGroup && dispatch_get_specific(&hm_delivery_key) != _queue) {
+		dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
+	}
+}
+
 - (void)waitUntilScheduled
 {
 	HM_MAIN_TIMED("waitUntilScheduled");
-	if (!_committed) {
+	if (![self hakiosCommitStarted]) {
 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; ArcturusEngine returns "
 			"immediately\n");
 		return;
@@ -8893,7 +9998,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	 * lower part missing below a straight line (30.11, filmed; the switcher's snapshot without its title, 29.11, the
 	 * same race seen from the processor's side). So: until the commit has run and reached the kernel.
 	 */
-	if (hm_sched_old()) {
+	if (hm_sched_old() && _sent == NULL) {
 		return;
 	}
 	if (_sent != NULL) {
@@ -8901,12 +10006,13 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		dispatch_semaphore_signal(_sent);
 	}
 	arcturus_engine_cb_wait_scheduled(_cb);
+	[self hakiosWaitScheduledHandlers];
 }
 
 - (void)waitUntilCompleted
 {
 	HM_MAIN_TIMED("waitUntilCompleted");
-	if (!_committed) {
+	if (![self hakiosCommitStarted]) {
 		HM_ONCE("a command buffer was waited on before it was committed; ArcturusEngine returns immediately\n");
 		return;
 	}
@@ -8919,6 +10025,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		const double began = hm_now();
 
 		arcturus_engine_cb_wait(_cb);   /* returns after the completion callback has run: the handlers are delivered by then */
+		[self hakiosWaitScheduledHandlers];
 		hm_fps_waited(hm_now() - began);
 	}
 }
@@ -8949,7 +10056,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		[scheduled release];
 		return;
 	}
-	if (hm_sched_old()) {
+	if (hm_sched_old() && !_scheduledGroup) {
 		for (id handler in scheduled) {
 			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
 		}
@@ -8959,12 +10066,14 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	/* (once the commit has reached the kernel, as -waitUntilScheduled waits for: off this thread, which a deferred
 	 * recording leaves free to go on, and in order with whatever the handlers tell) */
 	[self retain];
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+	dispatch_queue_t delivery = _scheduledGroup ? [_queue hakiosScheduleDelivery] : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+	dispatch_async(delivery, ^{
 		arcturus_engine_cb_wait_scheduled(_cb);
 		for (id handler in scheduled) {
 			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
 		}
 		[scheduled release];
+		if (_scheduledGroup) dispatch_group_leave(_scheduledGroup);
 		[self release];
 	});
 }
@@ -8989,6 +10098,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		}
 	}
 	if (_canaryCount != 0) [self hakiosCanaryCheck];
+	if (_shotCount != 0) [self hakiosShotsWrite];
 
 	[self error];   /* built now, on the completing thread, so that a handler reading -error gets the sentence */
 	/* the events this buffer signals, now that its work is done: before its handlers, which may read them */
@@ -9314,6 +10424,11 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 	if (to == NULL) {
 		return;
 	}
+	if (sourceLevel > UINT32_MAX || destinationLevel > UINT32_MAX || sourceOrigin.x > UINT32_MAX || sourceOrigin.y > UINT32_MAX ||
+	    destinationOrigin.x > UINT32_MAX || destinationOrigin.y > UINT32_MAX || sourceSize.width > UINT32_MAX || sourceSize.height > UINT32_MAX) {
+		arcturus_engine_cb_refuse(cb, "a texture copy's level, origin or size exceeds the GPU's 32-bit limits");
+		return;
+	}
 	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
 
@@ -9333,6 +10448,8 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 			 (unsigned long)sourceLevel, (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
 			 (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y, (void *)destinationTexture,
 			 (unsigned long)destinationLevel, (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y);
+	} else if (hm_history) {
+		hm_origin_store(to, from, 0, "blit");
 	}
 }
 
@@ -9383,7 +10500,7 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
  * staging ring puts it. The command buffer keeps every buffer and texture it names, so the handles go at once. */
 static arcturus_engine_texture *
 hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arcturus_engine_buffer *buffer, uint64_t offset,
-		uint64_t bytesPerRow, arcturus_engine_texture *like, MTLSize size, arcturus_engine_buffer **staging, uint64_t *stagedPitch)
+		uint64_t bytesPerRow, unsigned rowFormat, MTLSize size, arcturus_engine_buffer **staging, uint64_t *stagedPitch)
 {
 	arcturus_engine_texture *rows;
 
@@ -9397,25 +10514,59 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		}
 		offset = 0;
 	}
-	rows = arcturus_engine_texture_new_buffer(*staging != NULL ? *staging : buffer, MTLTextureType2D, arcturus_engine_texture_format(like),
+	rows = arcturus_engine_texture_new_buffer(*staging != NULL ? *staging : buffer, MTLTextureType2D, rowFormat,
 					       (unsigned)size.width, (unsigned)size.height, 1 | 2 | 4, offset, *stagedPitch);
 	(void)cb;
 	return rows;
 }
 
-/* the same copy with blit options: MTLBlitOptionNone is the copy above; the others (a depth or stencil plane of a
- * combined format, PVRTC rows) are layouts this device does not have, refused by name */
+/* A D32S8 buffer copy selects exactly one aspect. Keep the no-options calls on their ordinary paths. */
+static void
+hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id texture, NSUInteger slice, NSUInteger level,
+		 MTLOrigin origin, MTLSize size, id buffer, NSUInteger offset, NSUInteger stride, MTLBlitOption options, BOOL upload)
+{
+	if ((options != MTLBlitOptionDepthFromDepthStencil && options != MTLBlitOptionStencilFromDepthStencil) ||
+	    slice || level || origin.z || size.depth != 1 || origin.x > UINT32_MAX || origin.y > UINT32_MAX ||
+	    size.width > UINT32_MAX || size.height > UINT32_MAX) {
+		arcturus_engine_cb_refuse(cb, "a plane copy needs one depth or stencil option and a 2D region at level and slice zero");
+		return;
+	}
+	arcturus_engine_texture *image = hm_blit_texture(cb, texture, upload ? "destination" : "source");
+	if (!image) return;
+	arcturus_engine_buffer *rows = hm_buffer_of(self, buffer, upload ? "source" : "destination");
+	if (!rows) {
+		arcturus_engine_cb_refuse(cb, "a depth/stencil copy named a buffer that is not this device's");
+		return;
+	}
+	if (arcturus_engine_cb_copy_plane(cb, image, (unsigned)origin.x, (unsigned)origin.y, (unsigned)size.width, (unsigned)size.height,
+					     rows, offset, stride, (unsigned)options, upload) != 0) {
+		hm_print("refused: a depth/stencil plane copy: %s\n", arcturus_engine_error());
+	}
+}
+
+- (void)copyFromTexture:(id)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel
+	   sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+    destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(MTLBlitOption)options
+{
+	if (options != MTLBlitOptionNone) {
+		hm_blit_ds_plane(self, [_commandBuffer hakiosCommandBuffer], sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
+				 sourceSize, destinationBuffer, destinationOffset, destinationBytesPerRow, options, NO);
+		return;
+	}
+	[self copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize
+		    toBuffer:destinationBuffer destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow
+	    destinationBytesPerImage:destinationBytesPerImage];
+}
+
 - (void)copyFromBuffer:(id)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
    sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id)destinationTexture
       destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin options:(MTLBlitOption)options
 {
 	if (options != MTLBlitOptionNone) {
-		char why[120];
-
-		snprintf(why, sizeof(why), "a buffer-to-texture copy with blit options %#lx: only MTLBlitOptionNone is served", (unsigned long)options);
-		hm_print("refused: %s\n", why);
-		arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], why);
+		hm_blit_ds_plane(self, [_commandBuffer hakiosCommandBuffer], destinationTexture, destinationSlice, destinationLevel,
+				 destinationOrigin, sourceSize, sourceBuffer, sourceOffset, sourceBytesPerRow, options, YES);
 		return;
 	}
 	[self copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage
@@ -9506,7 +10657,8 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 			return;
 		}
 	}
-	rows = hm_rows_texture(self, cb, from, sourceOffset, sourceBytesPerRow, to, sourceSize, &staging, &pitch);
+	rows = hm_rows_texture(self, cb, from, sourceOffset, sourceBytesPerRow, arcturus_engine_texture_format(to),
+			       sourceSize, &staging, &pitch);
 	if (rows == NULL) {
 		hm_print("refused: a buffer-to-texture copy of %lux%lu from offset %lu, %lu bytes a row: %s\n", (unsigned long)sourceSize.width,
 			 (unsigned long)sourceSize.height, (unsigned long)sourceOffset, (unsigned long)sourceBytesPerRow, arcturus_engine_error());
@@ -9572,7 +10724,21 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		arcturus_engine_cb_refuse(cb, why);
 		return;
 	}
-	rows = hm_rows_texture(self, cb, to, destinationOffset, destinationBytesPerRow, from, sourceSize, &staging, &pitch);
+	unsigned rowFormat = arcturus_engine_texture_format(from);
+	if (rowFormat == MTLPixelFormatStencil8) {
+		const NSUInteger width = arcturus_engine_texture_width(from), height = arcturus_engine_texture_height(from);
+		if (arcturus_engine_texture_samples(from) != 1 || sourceLevel != 0 ||
+		    sourceOrigin.x >= width || sourceSize.width > width - sourceOrigin.x ||
+		    sourceOrigin.y >= height || sourceSize.height > height - sourceOrigin.y ||
+		    !hm_stencil_rows_fit(sourceSize.width, sourceSize.height, destinationBytesPerRow,
+		                         destinationOffset, arcturus_engine_buffer_length(to))) {
+			arcturus_engine_cb_refuse(cb, "Stencil8 readback needs one sample, level zero and complete rows inside both resources");
+			return;
+		}
+		/* Its plane in the source is tiled. Only the destination buffer has linear R8Uint rows. */
+		rowFormat = MTLPixelFormatR8Uint;
+	}
+	rows = hm_rows_texture(self, cb, to, destinationOffset, destinationBytesPerRow, rowFormat, sourceSize, &staging, &pitch);
 	if (rows == NULL) {
 		hm_print("refused: a texture-to-buffer copy of %lux%lu to offset %lu, %lu bytes a row: %s\n", (unsigned long)sourceSize.width,
 			 (unsigned long)sourceSize.height, (unsigned long)destinationOffset, (unsigned long)destinationBytesPerRow, arcturus_engine_error());
@@ -9675,7 +10841,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		[_textures[i] release];
 	}
 	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
-		[_samplers[i] release];
+		hm_slot_reset(&_samplers[i]);
 	}
 	[_scratch release];
 	[super dealloc];
@@ -9806,7 +10972,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
-- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
+- (void)hakiosSetSampler:(id)sampler atIndex:(NSUInteger)index lod:(const float *)lod
 {
 	if (index >= HM_MAX_SAMPLERS) {
 		hm_print("refused: sampler index %lu is past ArcturusEngine's table of %d\n", (unsigned long)index, HM_MAX_SAMPLERS);
@@ -9819,12 +10985,18 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		snprintf(_refused, sizeof(_refused), "the sampler at index %lu is not this device's", (unsigned long)index);
 		return;
 	}
-	[sampler retain];
-	[_samplers[index] release];
-	_samplers[index] = sampler;
+	if (!hm_slot_bind(&_samplers[index], sampler, lod)) {
+		snprintf(_refused, sizeof(_refused), "compute sampler %lu: %s", (unsigned long)index, arcturus_engine_error());
+		return;
+	}
 	if (sampler != nil && index + 1 > _highestSampler) {
 		_highestSampler = (unsigned)index + 1;
 	}
+}
+
+- (void)setSamplerState:(id)sampler atIndex:(NSUInteger)index
+{
+	[self hakiosSetSampler:sampler atIndex:index lod:NULL];
 }
 
 - (void)setSamplerStates:(const id *)samplers withRange:(NSRange)range
@@ -9834,19 +11006,10 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
-/* The LOD clamps narrow a sampler's range per binding; on this GPU they are TEX_SAMP_1's MIN_LOD/MAX_LOD (Mesa
- * fd6_texture.cc:285-286), which arcturus-engine computes once per sampler state and the C interface takes no per-binding
- * variant of yet. So the sampler is bound as made, and the clamps are applied only when they ask for nothing the default
- * does not already give: a minimum of 0 and a maximum at or beyond 1000 (Metal's FLT_MAX default, far past any level a
- * one-level texture has). Anything narrower is said once, not silently dropped. */
 - (void)setSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	if (!(lodMinClamp == 0.0f && lodMaxClamp >= 1000.0f)) {
-		HM_ONCE("a sampler was bound with LOD clamps %g..%g at index %lu; this plug-in binds the sampler as it was made and "
-			"does NOT apply per-binding clamps yet (the textures here have one level, which the clamps could only hide)\n",
-			(double)lodMinClamp, (double)lodMaxClamp, (unsigned long)index);
-	}
-	[self setSamplerState:sampler atIndex:index];
+	const float lod[] = {lodMinClamp, lodMaxClamp};
+	[self hakiosSetSampler:sampler atIndex:index lod:lod];
 }
 
 - (void)setSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
@@ -9884,17 +11047,22 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
-	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads];
+	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads gridInThreads:NO];
 }
 
-/* both dispatches: GROUPS, or (ARGS not nil) the counts three words at OFFSET of ARGS, read by the GPU as it runs */
-- (void)hakiosDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads
+/* Direct counts are in groups or threads. An indirect dispatch reads three group counts on the GPU. */
+- (void)hakiosDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads gridInThreads:(BOOL)gridInThreads
 {
 	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
 	arcturus_engine_buffer *buffers[HM_MAX_BUFFERS];
 	uint64_t offsets[HM_MAX_BUFFERS];
 	arcturus_engine_texture *textures[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *samplers[HM_MAX_SAMPLERS];
+	if (groups.width > UINT32_MAX || groups.height > UINT32_MAX || groups.depth > UINT32_MAX ||
+	    threads.width > UINT32_MAX || threads.height > UINT32_MAX || threads.depth > UINT32_MAX) {
+		arcturus_engine_cb_refuse(cb, "a compute grid dimension exceeds 32 bits");
+		return;
+	}
 	const unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
 	const unsigned t[3] = { (unsigned)threads.width, (unsigned)threads.height, (unsigned)threads.depth };
 
@@ -9915,8 +11083,12 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	for (unsigned i = 0; i < _highestTexture; i++) {
 		textures[i] = _textures[i] != nil ? [_textures[i] hakiosTexture] : NULL;
 	}
+	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, [_pipeline hakiosKernel], textures, _highestTexture);
+	if (hm_color_on) {
+		hm_color_trace(NULL, arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, NULL, textures, _highestTexture);
+	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
-		samplers[i] = _samplers[i] != nil ? [_samplers[i] hakiosSampler] : NULL;
+		samplers[i] = hm_slot_sampler(&_samplers[i]);
 	}
 	/* arcturus-engine judges the bindings against the kernel's own declaration (a missing buffer, texture or sampler, an
 	 * offset that is not a multiple of 4, a size the metadata contradicts, a texture whose format is not the kernel's
@@ -9932,45 +11104,41 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 		arcturus_engine_cb_refuse(cb, "an indirect dispatch's argument buffer from another device");
 		return;
 	}
-	if (args != nil ? arcturus_engine_cb_dispatch_indirect(cb, [_pipeline hakiosKernel], [(ArcturusBuffer *)args hakiosBuffer], (uint64_t)offset, t,
-							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0
-			: arcturus_engine_cb_dispatch2(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
-						    samplers, _highestSampler) != 0) {
-		hm_print("refused: a dispatch of %s over %ux%ux%u groups of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
-			 arcturus_engine_kernel_name([_pipeline hakiosKernel]), g[0], g[1], g[2], t[0], t[1], t[2], _highest, _highestTexture,
-			 _highestSampler, arcturus_engine_error());
+	int result;
+	if (args != nil) {
+		result = arcturus_engine_cb_dispatch_indirect(cb, [_pipeline hakiosKernel], [(ArcturusBuffer *)args hakiosBuffer], (uint64_t)offset, t,
+		    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler);
+	} else if (gridInThreads) {
+		result = arcturus_engine_cb_dispatch_threads(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest,
+		    textures, _highestTexture, samplers, _highestSampler);
+	} else {
+		result = arcturus_engine_cb_dispatch2(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest,
+		    textures, _highestTexture, samplers, _highestSampler);
+	}
+	if (result != 0) {
+		hm_print("refused: a dispatch of %s over %ux%ux%u %s with groups of %ux%ux%u, %u buffer, %u texture and %u sampler slots: %s\n",
+			 arcturus_engine_kernel_name([_pipeline hakiosKernel]), g[0], g[1], g[2], gridInThreads ? "threads" : "groups",
+			 t[0], t[1], t[2], _highest, _highestTexture, _highestSampler, arcturus_engine_error());
 		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
 	}
 }
 
-/* Metal counts threads here and threadgroups above; a grid that does not divide evenly is refused rather than rounded,
- * because rounding would run threads the application did not ask for (arcturus-engine has no partial-group support) */
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
 {
-	MTLSize groups;
-
-	if (size.width == 0 || size.height == 0 || size.depth == 0 || threads.width % size.width != 0 ||
-	    threads.height % size.height != 0 || threads.depth % size.depth != 0) {
-		hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu; the command buffer is failed\n",
-			 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
-			 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);
-		arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], "a thread grid that does not divide into its threadgroups");
-		return;
-	}
-	groups = MTLSizeMake(threads.width / size.width, threads.height / size.height, threads.depth / size.depth);
-	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
+	if (threads.width == 0 || threads.height == 0 || threads.depth == 0) return;
+	[self hakiosDispatch:threads indirect:nil offset:0 threads:size gridInThreads:YES];
 }
 
 /* An indirect dispatch reads its grid out of GPU memory as it runs (CP_EXEC_CS_INDIRECT): an earlier dispatch may
  * write it, so nothing here reads it; the core copies it where the kernel's own grid constants load from */
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)size
 {
-	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size];
+	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size gridInThreads:NO];
 }
 
 /*
  * Served by construction, every one of these: arcturus-engine invalidates the GPU's caches before each dispatch and
- * flushes them after it, one queue runs its command buffers in commit order, and every allocation is resident for its
+ * flushes them after it, one queue runs its command buffers in enqueue order, and every allocation is resident for its
  * whole life. A barrier, a fence or a residency request asks for an ordering that is already the only one there is.
  */
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
@@ -10194,6 +11362,7 @@ HM_REFUSES_OUT_LOUD
 	for (id v in [_specialised objectEnumerator]) {
 		if ([v isKindOfClass:[NSValue class]]) arcturus_engine_program_free((arcturus_engine_program *)[v pointerValue]);
 	}
+	[_specTrace release];
 	[_specialised release];
 	[_fsAir release];
 	if (_program != NULL) {
@@ -10557,13 +11726,17 @@ hm_prewarm_start(void)
 	[paths release];
 }
 
-- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
+- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count trace:(struct hm_spec_note *)note
 {
 	static dispatch_queue_t compiling[HM_SPEC_QUEUES];
 	static unsigned turn;
 	static dispatch_once_t once;
 
 	if (_specBinding < 0) return _program;
+	if (note) {
+		note->pipeline = (unsigned)_hakiosUniqueIdentifier;
+		note->decision = 'B';
+	}
 	if ((unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return [self hakiosSpecSaid:1], _program;
 	const uint8_t *bytes = (const uint8_t *)arcturus_engine_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = arcturus_engine_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
@@ -10619,7 +11792,10 @@ hm_prewarm_start(void)
 			[self release];
 		});
 	}
-	if (!__atomic_load_n(&_specFoldKnown, __ATOMIC_ACQUIRE)) return [self hakiosSpecSaid:2], _program;
+	if (!__atomic_load_n(&_specFoldKnown, __ATOMIC_ACQUIRE)) {
+		if (note) note->decision = 'F';
+		return [self hakiosSpecSaid:2], _program;
+	}
 	uint8_t chosen[256];
 	uint64_t fastHash = 0xcbf29ce484222325ull;
 	for (unsigned i = 0; i < _specLength; i++) {
@@ -10630,6 +11806,8 @@ hm_prewarm_start(void)
 	arcturus_engine_program *found = _program;
 	BOOL start = NO, cheap = NO, capped = NO;
 	const BOOL useFast = _specLength <= 64;
+	enum { SpecRunning = 1u << 16, SpecRefused = 1u << 17 };
+	unsigned variant = 0, progress = 0;
 
 	pthread_mutex_lock(&_specLock);
 	if (useFast) {
@@ -10637,6 +11815,7 @@ hm_prewarm_start(void)
 			if (_specFast[i].prog != NULL && _specFast[i].hash == fastHash && _specFast[i].len == _specLength &&
 			    memcmp(_specFast[i].bytes, chosen, _specLength) == 0) {
 				found = _specFast[i].prog;
+				if (note) variant = _specFast[i].variant;
 				break;
 			}
 		}
@@ -10646,6 +11825,10 @@ hm_prewarm_start(void)
 	} else {
 		NSData *key = [[NSData alloc] initWithBytes:chosen length:_specLength];
 		id have = [_specialised objectForKey:key];
+		if (note) {
+			progress = [[_specTrace objectForKey:key] unsignedIntValue];
+			variant = progress & 0xffffu;
+		}
 
 		if ([have isKindOfClass:[NSValue class]]) {
 			found = (arcturus_engine_program *)[have pointerValue];
@@ -10654,10 +11837,16 @@ hm_prewarm_start(void)
 				_specFast[slot].hash = fastHash;
 				_specFast[slot].prog = found;
 				_specFast[slot].len = (uint8_t)_specLength;
+				_specFast[slot].variant = (uint16_t)variant;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
 		} else if (have == nil && [_specialised count] < HM_SPEC_MAX) {
 			[_specialised setObject:[NSNull null] forKey:key];
+			if (note) {
+				if (!_specTrace) _specTrace = [[NSMutableDictionary alloc] init];
+				variant = (unsigned)[_specialised count];
+				[_specTrace setObject:@(variant) forKey:key];
+			}
 			start = YES;
 			unsigned fast = 0;
 			for (unsigned i = 0; i < 8; i++) fast += _specRecentNs[i] != 0 && _specRecentNs[i] <= (uint32_t)HM_SPEC_SYNC_US * 1000;
@@ -10669,6 +11858,11 @@ hm_prewarm_start(void)
 		[key release];
 	}
 	pthread_mutex_unlock(&_specLock);
+	if (note) {
+		note->variant = variant;
+		note->decision = found != _program ? 'H' : start ? 'Q' : capped ? 'L' :
+			(progress & SpecRefused) ? 'R' : (progress & SpecRunning) ? 'C' : 'W';
+	}
 	if (found != _program) {
 		[self hakiosSpecSaid:0];
 		return found;
@@ -10692,12 +11886,15 @@ hm_prewarm_start(void)
 				_specFast[slot].hash = fastHash;
 				_specFast[slot].prog = p;
 				_specFast[slot].len = (uint8_t)_specLength;
+				_specFast[slot].variant = (uint16_t)variant;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
 			_specRecentNs[_specCompiled % 8] = (uint32_t)MIN(ns, (uint64_t)UINT32_MAX);
 			_specCompiled++;
 			_specCompileNs += ns;
 		}
+		if (note) note->decision = p ? 'S' : 'R';
+		if (!p && variant) [_specTrace setObject:@(variant | SpecRefused) forKey:key];
 		/* (a refusal leaves its NSNull: that content is drawn by the pipeline's own program from now on) */
 		pthread_mutex_unlock(&_specLock);
 		if (p == NULL) {
@@ -10723,17 +11920,26 @@ hm_prewarm_start(void)
 				_specFast[slot].hash = fastHash;
 				_specFast[slot].prog = p;
 				_specFast[slot].len = (uint8_t)_specLength;
+				_specFast[slot].variant = (uint16_t)variant;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
+			if (note) note->decision = 'D';
 			pthread_mutex_unlock(&_specLock);
 			[self hakiosSpecSaid:0];
 			return p;
 		}
 	}
 	if (start) {
+		const double queuedAt = variant ? hm_now() : 0;
 		[self retain];
 		dispatch_async(compiling[__atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % HM_SPEC_QUEUES], ^{
 			struct timespec t0, t1;
+			const double queueMs = variant ? (hm_now() - queuedAt) * 1e3 : 0;
+			if (variant) {
+				pthread_mutex_lock(&_specLock);
+				[_specTrace setObject:@(variant | SpecRunning) forKey:key];
+				pthread_mutex_unlock(&_specLock);
+			}
 
 			clock_gettime(CLOCK_MONOTONIC, &t0);
 			arcturus_engine_program *p = arcturus_engine_program_specialize_part(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
@@ -10779,10 +11985,12 @@ hm_prewarm_start(void)
 					}
 					break;
 				}
+				char stamp[64] = "";
+				if (variant) snprintf(stamp, sizeof(stamp), " @%u.%u queue_ms=%.1f", (unsigned)_hakiosUniqueIdentifier, variant, queueMs);
 				hm_print("specialise: %s for %u bytes of its buffer %d: %u instruction words, not %u, in %.0f ms; from AIR of %lu bytes "
-					 "fnv %016llx, %s\n", arcturus_engine_program_name(_program), _specLength, _specBinding, arcturus_engine_program_stage_words(p, 1),
+					 "fnv %016llx, %s%s\n", arcturus_engine_program_name(_program), _specLength, _specBinding, arcturus_engine_program_stage_words(p, 1),
 					 arcturus_engine_program_stage_words(_program, 1), (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6,
-					 (unsigned long)[_fsAir length], (unsigned long long)fnv, what);
+					 (unsigned long)[_fsAir length], (unsigned long long)fnv, what, stamp);
 			}
 			pthread_mutex_lock(&_specLock);
 			if (p != NULL) {
@@ -10793,11 +12001,14 @@ hm_prewarm_start(void)
 					_specFast[slot].hash = fastHash;
 					_specFast[slot].prog = p;
 					_specFast[slot].len = (uint8_t)_specLength;
+					_specFast[slot].variant = (uint16_t)variant;
 					memcpy(_specFast[slot].bytes, [key bytes], _specLength);
 				}
 				_specRecentNs[_specCompiled % 8] = (uint32_t)MIN(ns, (uint64_t)UINT32_MAX);
 				_specCompiled++;
 				_specCompileNs += ns;
+			} else if (variant) {
+				[_specTrace setObject:@(variant | SpecRefused) forKey:key];
 			}
 			pthread_mutex_unlock(&_specLock);
 			[self release];
@@ -10948,8 +12159,8 @@ hm_prewarm_start(void)
 		[_vsTextures[i] release];
 	}
 	for (unsigned i = 0; i < HM_MAX_SAMPLERS; i++) {
-		[_fsSamplers[i] release];
-		[_vsSamplers[i] release];
+		hm_slot_reset(&_fsSamplers[i]);
+		hm_slot_reset(&_vsSamplers[i]);
 	}
 	[_scratch release];
 	[_visibilityCounted release];
@@ -11168,7 +12379,7 @@ hm_prewarm_start(void)
 		*highest = (unsigned)index + 1;
 	}
 }
-- (void)hakiosSetSampler:(id)sampler atIndex:(NSUInteger)index vertex:(BOOL)vertex
+- (void)hakiosSetSampler:(id)sampler atIndex:(NSUInteger)index vertex:(BOOL)vertex lod:(const float *)lod
 {
 	const char *stage = vertex ? "vertex" : "fragment";
 	if (index >= HM_MAX_SAMPLERS) {
@@ -11182,15 +12393,14 @@ hm_prewarm_start(void)
 		snprintf(_refused, sizeof(_refused), "the %s sampler at index %lu is not this device's", stage, (unsigned long)index);
 		return;
 	}
-	ArcturusSamplerState **table = vertex ? _vsSamplers : _fsSamplers;
+	struct hm_sampler_slot *table = vertex ? _vsSamplers : _fsSamplers;
 	arcturus_engine_sampler **ptrs = vertex ? _vsSampPtr : _fsSampPtr;
 	unsigned *highest = vertex ? &_vsHighestSampler : &_fsHighestSampler;
-	if (table[index] != sampler) {
-		[sampler retain];
-		[table[index] release];
-		table[index] = sampler;
-		ptrs[index] = sampler != nil ? [(ArcturusSamplerState *)sampler hakiosSampler] : NULL;
+	if (!hm_slot_bind(&table[index], sampler, lod)) {
+		snprintf(_refused, sizeof(_refused), "%s sampler %lu: %s", stage, (unsigned long)index, arcturus_engine_error());
+		return;
 	}
+	ptrs[index] = hm_slot_sampler(&table[index]);
 	if (sampler != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;
 	}
@@ -11200,19 +12410,19 @@ hm_prewarm_start(void)
 }
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index           { [self hakiosSetTexture:texture atIndex:index vertex:YES]; }
 - (void)setFragmentTexture:(id)texture atIndex:(NSUInteger)index         { [self hakiosSetTexture:texture atIndex:index vertex:NO]; }
-- (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index      { [self hakiosSetSampler:sampler atIndex:index vertex:YES]; }
-- (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index    { [self hakiosSetSampler:sampler atIndex:index vertex:NO]; }
+- (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index      { [self hakiosSetSampler:sampler atIndex:index vertex:YES lod:NULL]; }
+- (void)setFragmentSamplerState:(id)sampler atIndex:(NSUInteger)index    { [self hakiosSetSampler:sampler atIndex:index vertex:NO lod:NULL]; }
 
 - (void)setVertexSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	(void)lodMinClamp; (void)lodMaxClamp;
-	[self setVertexSamplerState:sampler atIndex:index];
+	const float lod[] = {lodMinClamp, lodMaxClamp};
+	[self hakiosSetSampler:sampler atIndex:index vertex:YES lod:lod];
 }
 
 - (void)setFragmentSamplerState:(id)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index
 {
-	(void)lodMinClamp; (void)lodMaxClamp;
-	[self setFragmentSamplerState:sampler atIndex:index];
+	const float lod[] = {lodMinClamp, lodMaxClamp};
+	[self hakiosSetSampler:sampler atIndex:index vertex:NO lod:lod];
 }
 
 - (void)setVertexTextures:(const id *)textures withRange:(NSRange)range
@@ -11245,14 +12455,16 @@ hm_prewarm_start(void)
 
 - (void)setVertexSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
 {
-	(void)lodMinClamps; (void)lodMaxClamps;
-	[self setVertexSamplerStates:samplers withRange:range];
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+	}
 }
 
 - (void)setFragmentSamplerStates:(const id *)samplers lodMinClamps:(const float *)lodMinClamps lodMaxClamps:(const float *)lodMaxClamps withRange:(NSRange)range
 {
-	(void)lodMinClamps; (void)lodMaxClamps;
-	[self setFragmentSamplerStates:samplers withRange:range];
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setFragmentSamplerState:samplers[i] lodMinClamp:lodMinClamps[i] lodMaxClamp:lodMaxClamps[i] atIndex:range.location + i];
+	}
 }
 
 /* The SPI that binds a texture and its sampler in one message (QuartzCore's image passes send it): the two public
@@ -11293,13 +12505,13 @@ hm_prewarm_start(void)
 	}
 }
 
-/* Clip is Metal's default and what GRAS_CL_CNTL has (near and far clip enabled); clamping is a bit nothing sets yet */
 - (void)setDepthClipMode:(MTLDepthClipMode)mode
 {
-	if (mode != MTLDepthClipModeClip) {
-		HM_ONCE("depth clip mode %lu (clamp) was set; step one clips, and without a depth attachment the difference is not visible\n",
-			(unsigned long)mode);
+	if (mode != MTLDepthClipModeClip && mode != MTLDepthClipModeClamp) {
+		snprintf(_refused, sizeof(_refused), "invalid depth clip mode %lu", (unsigned long)mode);
+		return;
 	}
+	_pass.depth_clip_mode = (unsigned)mode;
 }
 
 /* The depth test each later draw runs (nil: Metal's default, no test). A foreign object fails the next draw by name;
@@ -11345,17 +12557,17 @@ hm_prewarm_start(void)
 	}
 }
 
-/* the references each later draw compares against (Metal's are 32 bits; the plane is 8, and the test reads the low 8) */
+/* Preserve both full references. The render backend saturates to 255 when it emits RB_STENCILREF. */
 - (void)setStencilReferenceValue:(uint32_t)value
 {
-	_pass.stencil_front_reference = value & 0xff;
-	_pass.stencil_back_reference = value & 0xff;
+	_pass.stencil_front_reference = value;
+	_pass.stencil_back_reference = value;
 }
 
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back
 {
-	_pass.stencil_front_reference = front & 0xff;
-	_pass.stencil_back_reference = back & 0xff;
+	_pass.stencil_front_reference = front;
+	_pass.stencil_back_reference = back;
 }
 
 /* the draws after this count into the pass's visibility result buffer at OFFSET (arcturus-engine checks the mode, the
@@ -11911,8 +13123,24 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_set_vertex_textures(cb, _vsTexPtr, _vsHighestTexture, _vsSampPtr, _vsHighestSampler);
 		_vsTexDirty = NO;
 	}
-	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest];
+	struct hm_spec_note note = {0};
+	/* Start assigning ordinals before the capture window so a warm hit
+	 * can be matched to its earlier compile. No extra GPU work or waits. */
+	const BOOL trace = hm_passlog.spec && __atomic_load_n(&hm_passlog_written, __ATOMIC_RELAXED) < hm_passlog.limit;
+	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest trace:trace ? &note : NULL];
 
+	if (hm_compat_stats && strstr(arcturus_engine_program_name(program), "fa16dhipa4")) {
+		static dispatch_once_t first;
+		dispatch_once(&first, ^{
+			char info[192];
+			arcturus_engine_program_fragment_info(program, info, sizeof(info));
+			hm_print("metal-compat: fs=fa16dhipa4 %s\n", info);
+		});
+	}
+	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_program_name(program), program, &_pass, NULL, _fsTexPtr, _fsHighestTexture);
+	if (hm_color_on) {
+		hm_color_trace(NULL, arcturus_engine_program_name(program), program, &_pass, NULL, _fsTexPtr, _fsHighestTexture);
+	}
 	hm_dump_config(arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
 	if (hm_trace_draw([_pipeline hakiosProgram], arcturus_engine_program_name([_pipeline hakiosProgram]), &_pass, _fsTexPtr, _fsHighestTexture, (unsigned)primitive, 0)) {
@@ -11924,6 +13152,14 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	if (indexBuffer != nil && ![indexBuffer isKindOfClass:[ArcturusBuffer class]]) {
 		hm_print("refused: an indexed draw from a %s, not a buffer of this device; the command buffer is failed\n", class_getName(object_getClass(indexBuffer)));
 		arcturus_engine_cb_refuse(cb, "an indexed draw from a buffer that is not this device's");
+		return;
+	}
+	/* Validate before a deferred recorder can consume the load action. A rejected first draw still
+	 * owes the clear at -endEncoding, and a later valid draw can spend it as usual. */
+	if (arcturus_engine_program_check_offsets(program, 0, _vsBufPtr, _vsOffsets, _vsHighest) != 0 ||
+	    arcturus_engine_program_check_offsets(program, 1, _fsBufPtr, _fsOffsets, _fsHighest) != 0) {
+		hm_print("refused: a draw of %s: %s\n", arcturus_engine_program_name(program), arcturus_engine_error());
+		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
 		return;
 	}
 	/* a word this encoder has not counted into yet starts from zero: Metal's result is the pass's count */
@@ -11939,6 +13175,41 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 			return;
 		}
 		arcturus_engine_cb_set_indirect(cb, [(ArcturusBuffer *)indirectArgs hakiosBuffer], (uint64_t)indirectOffset);
+	}
+	if (note.decision && hm_passlog_active()) arcturus_engine_cb_note_selection(cb, note.pipeline, note.variant, note.decision);
+	struct hm_shot *shot = hm_shots == 2 && [_commandBuffer hakiosShotDraws] ? [_commandBuffer hakiosShot:&_shotEncoder] : NULL;
+	if (shot != NULL) {
+		hm_shot_say(shot, "draw %s primitive=%u start=%u count=%u instances=%u base_instance=%u base_vertex=%d index=%d index_offset=%llu "
+			    "cull=%u winding=%u viewport=%s%g,%g,%g,%g scissor=%s%u,%u,%u,%u\n", arcturus_engine_program_name(program), (unsigned)primitive,
+			    (unsigned)start, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, (int)baseVertex,
+			    indexBuffer != nil ? (int)indexType : -1, (unsigned long long)indexOffset, _pass.cull_mode, _pass.winding,
+			    _hasViewport ? "" : "none:", (double)_viewport.x, (double)_viewport.y, (double)_viewport.width, (double)_viewport.height,
+			    _hasScissor ? "" : "none:", _scissor.x, _scissor.y, _scissor.width, _scissor.height);
+		if (indexBuffer != nil) hm_shot_bytes(shot, (id<MTLBuffer>)indexBuffer, indexOffset, "index", 0);
+		for (unsigned i = 0; i < _vsHighest; i++) hm_shot_bytes(shot, (id<MTLBuffer>)_vsBuffers[i], _vsOffsets[i], "vs", i);
+		for (unsigned i = 0; i < _fsHighest; i++) hm_shot_bytes(shot, (id<MTLBuffer>)_fsBuffers[i], _fsOffsets[i], "fs", i);
+		for (unsigned i = 0; i < _fsHighestTexture; i++) {
+			char info[160];
+
+			if (_fsTexPtr[i] == NULL) continue;
+			arcturus_engine_texture_color_info(_fsTexPtr[i], info, sizeof(info));
+			hm_shot_say(shot, "view in%u %s\n", i, info);
+			hm_shot_image(shot, [(ArcturusDevice *)[self device] hakiosDevice], cb, _fsTexPtr[i], 0, 0, "in", i);
+		}
+		for (unsigned i = 0; i < _fsHighestSampler; i++) {
+			const uint32_t *w = _fsSampPtr[i] != NULL ? arcturus_engine_sampler_words(_fsSampPtr[i]) : NULL;
+
+			if (w != NULL) hm_shot_say(shot, "sampler %u %08x %08x %08x %08x\n", i, w[0], w[1], w[2], w[3]);
+		}
+		for (unsigned i = 0; i < 8; i++) {
+			const unsigned load = i ? _pass.more[i - 1].load_action : _pass.load_action, store = i ? _pass.more[i - 1].store_action : _pass.store_action;
+			const double *clear = i ? _pass.more[i - 1].clear_color : _pass.clear_color;
+			char info[160];
+
+			if ((i ? _pass.more[i - 1].texture : _pass.color0) == NULL) continue;
+			arcturus_engine_program_color_info(program, i, info, sizeof(info));
+			hm_shot_say(shot, "target %u load=%u store=%u clear=%g,%g,%g,%g %s\n", i, load, store, clear[0], clear[1], clear[2], clear[3], info);
+		}
 	}
 	const double coreBegan = hm_fps_on() ? hm_now() : 0;
 	if (indexBuffer != nil) {
@@ -11963,6 +13234,20 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		return;
 	}
 	hm_spend_clears(&_pass);   /* the fills are recorded: the pass's later draws load what they left */
+	_shotDrawn++;
+	if (shot != NULL) [self hakiosShotTargets:shot count:8];
+}
+
+/* (metal_shots) the first COUNT colour attachments as they are now */
+- (void)hakiosShotTargets:(struct hm_shot *)shot count:(unsigned)count
+{
+	arcturus_engine_device *device = [(ArcturusDevice *)[self device] hakiosDevice];
+	arcturus_engine_cb *cb = [self hakiosCb];
+
+	hm_shot_image(shot, device, cb, _pass.color0, _pass.color0_level, _pass.color0_slice, "out", 0);
+	for (unsigned i = 1; i < count; i++) {
+		hm_shot_image(shot, device, cb, _pass.more[i - 1].texture, _pass.more[i - 1].level, _pass.more[i - 1].slice, "out", i);
+	}
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
@@ -12127,7 +13412,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 /*
  * Served by construction, as in the compute encoder: each draw here is a whole pass whose tail flushes the CCU and the
  * caches (PC_CCU_FLUSH_COLOR_TS, CACHE_FLUSH_TS) and whose head invalidates them, one queue runs its command buffers
- * in commit order, and every allocation is resident for its whole life. A barrier, a fence or a residency request asks
+ * in enqueue order, and every allocation is resident for its whole life. A barrier, a fence or a residency request asks
  * for an ordering that is already the only one there is.
  */
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages  { (void)fence; (void)stages; }
@@ -12195,6 +13480,14 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 					 (unsigned)[_resolveFrom[i] width], (unsigned)[_resolveFrom[i] height], 0) != 0) {
 			hm_print("refused: the resolve of colour attachment %u: %s\n", i, arcturus_engine_error());
 			arcturus_engine_cb_refuse([self hakiosCb], arcturus_engine_error());
+		}
+	}
+	if (hm_shots != 0 && ![_commandBuffer hakiosShotDraws] && arcturus_engine_cb_error([self hakiosCb])[0] == '\0') {
+		struct hm_shot *shot = [_commandBuffer hakiosShot:&_shotEncoder];
+
+		if (shot != NULL) {
+			hm_shot_say(shot, "pass draws=%u last=%s\n", _shotDrawn, _pipeline != nil ? arcturus_engine_program_name([_pipeline hakiosProgram]) : "-");
+			[self hakiosShotTargets:shot count:1];
 		}
 	}
 	/* the bindings were handed to arcturus-engine at each draw, which holds them until the GPU is done */

@@ -6,10 +6,21 @@
 // the rule the probe computes from the shaders' text.
 // One line per check, "probe: ok ..." or "probe: FAIL ...", and a last line with the count; the exit status is the
 // number of failures. Run it from a job list (hakios: RC_JOBS, EXTRA=).
+//
+// For a first session on a chip (the Redmi K40's Adreno 650: ARCTURUS_CHIP=650), one run a step, least risky first:
+//   --upto N     end the run before the first stage past N: 4 = buffers, copies and fills alone; 5 = and compute;
+//                6 = and the compiler on the phone (MESA=1 builds); 7 = and textures; 9 = and the draws
+//   --no-gmem    every command buffer in sysmem (CommandQueue::setGmemDefault): the lines that judge tiles then FAIL
+//                by design; without it a pass that qualifies is drawn in GMEM, the first triangle among them
+//   --any-chip   run even when the kernel's chip id is not the one this build's tables are for (refused otherwise)
+// and --recover (the hang on purpose, last; with --upto, at the stop), --bisect, --bin-trace, --msaa-gmem, --notail,
+// --sync-prog=0|1 (a wait for idle where a draw's program changes, CommandQueue::setSyncProgDefault: on by default for
+// the A650 alone).
 #include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -614,7 +625,9 @@ static void msaaGmemProbe(Gpu& gpu, CommandQueue& queue, bool srgb = false) {
 }
 
 int main(int argc, char** argv) {
-    bool recover = false, bisect = false, binTrace = false, msaaGmem = false;
+    bool recover = false, bisect = false, binTrace = false, msaaGmem = false, noGmem = false, anyChip = false;
+    int upto = 99;   // --upto N
+    int syncProg = -1;   // --sync-prog=0|1 (-1: CommandBuffer::kSyncProgDefault)
     compute::Options chosen;   // what the dispatches of stage 5 are encoded with
     std::vector<std::pair<std::string, std::string>> metallibs;   // --metallib FILE FUNCTION: a kernel of the phone's own image
     for (int i = 1; i < argc; i++) {
@@ -622,6 +635,10 @@ int main(int argc, char** argv) {
         bisect = bisect || strcmp(argv[i], "--bisect") == 0;
         binTrace = binTrace || strcmp(argv[i], "--bin-trace") == 0;
         msaaGmem = msaaGmem || strcmp(argv[i], "--msaa-gmem") == 0;   // (that alone: msaaGmemProbe)
+        noGmem = noGmem || strcmp(argv[i], "--no-gmem") == 0;
+        anyChip = anyChip || strcmp(argv[i], "--any-chip") == 0;
+        if (strcmp(argv[i], "--upto") == 0 && i + 1 < argc) upto = int(std::strtol(argv[++i], nullptr, 10));
+        if (strncmp(argv[i], "--sync-prog=", 12) == 0) syncProg = std::atoi(argv[i] + 12) != 0 ? 1 : 0;
         // --notail: no end-of-dispatch events and waits of our own; the kernel's own CACHE_FLUSH_TS fence closes the
         // submission (28 October: with them every dispatch hung, without them end_only completed in 48 us)
         if (strcmp(argv[i], "--notail") == 0) chosen.tail = false;
@@ -645,6 +662,14 @@ int main(int argc, char** argv) {
     std::printf("probe: GPU %llu, chip id 0x%llx, %llu MHz, FAULTS %llu%s\n", (unsigned long long)id, (unsigned long long)chip,
                 (unsigned long long)(freq / 1000000), (unsigned long long)gpu.faults(),
                 recover ? "; the GPU will be hung on purpose at the end (--recover)" : "");
+    // the tables of this build are one chip's (a6xx.hpp): another chip's would be driven with the wrong CCUs, GMEM and
+    // magic values. 0 is a kernel that does not say. (The C API refuses the same way: arcturus_engine_chip_known.)
+    std::printf("probe: built for chip id 0x%x (ARCTURUS_ENGINE_CHIP %d)%s%s\n", unsigned(a6xx::kChipId), ARCTURUS_ENGINE_CHIP,
+                noGmem ? "; --no-gmem: every pass in sysmem" : "", upto < 99 ? ("; --upto " + std::to_string(upto)).c_str() : "");
+    if (uint32_t(chip) != 0 && uint32_t(chip) != a6xx::kChipId && !anyChip) {
+        std::printf("probe: the kernel's GPU is chip id 0x%x, not this build's: not run (--any-chip runs it anyway)\n", unsigned(uint32_t(chip)));
+        return 101;
+    }
     {
         // what this processor's writes and reads of a GPU buffer cost against its own memory: a draw writes some 3 KB
         // of descriptors into one, and an uncached mapping makes each store a bus transaction
@@ -667,6 +692,10 @@ int main(int argc, char** argv) {
         report(false, "a queue: " + why);
         return 1;
     }
+    if (noGmem) queue->setGmemDefault(false);
+    if (syncProg >= 0) queue->setSyncProgDefault(syncProg != 0);
+    std::printf("probe: sync_prog %s (a wait for idle before a draw whose program changes%s)\n",
+                (syncProg >= 0 ? syncProg != 0 : CommandBuffer::kSyncProgDefault) ? "on" : "off", syncProg >= 0 ? ", --sync-prog" : ", the default");
     if (msaaGmem) {
         msaaGmemProbe(gpu, *queue);
         msaaGmemProbe(gpu, *queue, true);
@@ -681,6 +710,65 @@ int main(int argc, char** argv) {
         report(false, "two buffers of a megabyte: " + why);
         return 1;
     }
+    // 12. (--recover; run at the end, or where --upto stops) the GPU is hung on purpose, and the kernel must bring it
+    // back. The hang is the measured one: 4 Mi words in one CP_MEMCPY stopped the command processor on 27 October (125 000 took 4.2 ms), and the run and
+    // the system with it. With boot-arg gpu_recover=1 the kernel resets the core when a wait of a second or more
+    // comes to nothing, FAULTS rises by one, and the next command buffer is the core's own again. This goes last,
+    // because without that boot-arg it is the end of the run; the line says which it was.
+    auto hangOnPurpose = [&]() {
+        auto big1 = newBuffer(gpu, 16 * mb, &why), big2 = newBuffer(gpu, 16 * mb, &why);
+        if (big1 && big2) {
+            memset(b->contents(), 0x33, 4096);
+            uint64_t before = gpu.faults();
+            pm4::Stream s;
+            s.memcpy(big2->gpuAddress(), big1->gpuAddress(), 4u << 20);
+            s.waitForIdle();
+            int e = 0;
+            auto commands = gpu.newBo(4096, kBoGpuReadOnly | kBoWriteCombined, &e);
+            memcpy(commands->cpu(), s.words().data(), 4 * s.words().size());
+            uint32_t fence = 0;
+            int64_t began = gpu.transport().nowNs();
+            int sub = gpu.submit(0, *commands, 0, uint32_t(s.words().size()), {BoUse{&big1->bo(), false}, BoUse{&big2->bo(), true}},
+                                 &fence);
+            int w = sub == 0 ? gpu.wait(0, fence, 2000000000) : -1;   // 2 s: over the kernel's one-second line
+            int64_t took = (gpu.transport().nowNs() - began) / 1000000;
+            uint64_t after = gpu.faults();
+            if (sub != 0) {
+                report(false, "hang on purpose: the submission was refused: " + std::string(strerror(sub)));
+            } else if (w == 0) {
+                report(false, "hang on purpose: 4 Mi words in one CP_MEMCPY COMPLETED in " + std::to_string(took) +
+                                  " ms; the 27 October hang did not reproduce, so nothing here tests the recovery");
+            } else {
+                report(after == before + 1, "hang on purpose: the wait ended with " + std::string(strerror(w)) + " after " +
+                                                std::to_string(took) + " ms, FAULTS " + std::to_string(before) + " -> " +
+                                                std::to_string(after) +
+                                                (after == before + 1 ? " (the kernel reset the GPU)"
+                                                 : after == before ? " (NO reset: gpu_recover=1 missing, or recovery failed)"
+                                                                   : " (MORE than one reset)"));
+            }
+            // and after it: a command buffer committed now must run, and its bytes must land
+            auto cb = queue->commandBuffer();
+            cb->fill(*b, 0, 4096, 0xc3);
+            cb->commit();
+            cb->waitUntilCompleted();
+            std::vector<uint8_t> back(4096);
+            memcpy(back.data(), b->contents(), 4096);
+            bool ok = cb->status() == CommandBuffer::kCompleted;
+            for (size_t i = 0; i < 4096; i++) ok = ok && back[i] == 0xc3;
+            report(ok, "after the hang: a fill of 4096 bytes " + std::string(ok ? "ran and landed" : "did NOT land") +
+                           (cb->error().empty() ? "" : " (" + cb->error() + ")") + ", FAULTS now " + std::to_string(gpu.faults()));
+        } else {
+            report(false, "two buffers of 16 MB for the hang: " + why);
+        }
+    };
+    // --upto N: the run ends before the first stage past N, after --recover's hang if that was asked
+    auto stopBefore = [&](int stage) {
+        if (stage <= upto) return false;
+        std::printf("probe: (--upto %d: stopped before stage %d)\n", upto, stage);
+        if (recover) hangOnPurpose();
+        std::printf("probe: %d failure%s\n", failures, failures == 1 ? "" : "s");
+        return true;
+    };
     std::vector<uint32_t> pattern(mb / 4);
     std::mt19937 rng(1);
     for (auto& w : pattern) w = rng();
@@ -768,6 +856,8 @@ int main(int argc, char** argv) {
             report(false, "two buffers of 16 MB: " + why);
         }
     }
+
+    if (stopBefore(5)) return failures;
 
     // 5. compute, in order of hazard: the first shader instructions this driver has ever had the GPU run. The fake GPU
     // checked that the dispatch holds together; only this says whether the GPU runs it, and what it writes.
@@ -1006,10 +1096,28 @@ int main(int argc, char** argv) {
                 Readback r = readBack(*big, n, c, cv);
                 bool ok = cb->status() == CommandBuffer::kCompleted && r.right == n;
                 report(ok, "fill_id_air over " + std::to_string(groups) + " groups (" + std::to_string(n) + " words): " + describe(r, n, 0) + status(*cb, gpu));
+                if (!ok && cb->status() == CommandBuffer::kCompleted) {
+                    // (hakios 16.5, 12-26: 64 groups, the first dispatch after long_chain_air's, came out all canary with
+                    // the dispatch completed.) Where the words went, and whether it was that dispatch alone: the previous
+                    // dispatch's buffer holding fill_id's words says this one wrote through that one's descriptor; the
+                    // same dispatch again, at once, landing says it was the first after the long program. A retry that
+                    // lands lets the larger sizes run.
+                    const Readback prev = readBack(*out, words, c, canary);
+                    for (uint32_t i = 0; i < n; i++) w[i] = cv;
+                    auto again = run(kernels::fill_id_air, groups, local, {Binding{big.get(), 0}, Binding{cbuf.get(), 0}}, nullptr);
+                    const Readback r2 = readBack(*big, n, c, cv);
+                    const bool ok2 = again->status() == CommandBuffer::kCompleted && r2.right == n;
+                    std::printf("probe: (fill_id_air over %u groups: the last dispatch's buffer holds %u of %u words of fill_id's; the same "
+                                "dispatch again: %s)\n",
+                                groups, prev.right, words, (describe(r2, n, 0) + status(*again, gpu)).c_str());
+                    ok = ok2;
+                }
                 if (!ok) break;
             }
         }
     }
+
+    if (stopBefore(6)) return failures;
 
     // 6. the compiler on the phone: fill_id.ll's bitcode through the AIR front end and ir3 here, on the device, and the
     // result against what the host's compiler made of the same bitcode (tests/fixtures/fill_id_air.hpp): the same words,
@@ -1254,6 +1362,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    if (stopBefore(7)) return failures;
 
     // 7. textures and samplers: one new mechanism a line, each dispatch its own command buffer, so that a hang in a later
     // one (gpu_recover=1 resets the GPU and the wait says so) hides nothing of an earlier result. Every line is a
@@ -2010,6 +2120,8 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    if (stopBefore(9)) return failures;
 
     // 9. the first draw: one triangle, then the pair, then per-vertex colours, into a 64x64 RGBA8Unorm target in sysmem
     // mode. The fake GPU held every one of these streams together; only this says whether the GPU draws them, where, and
@@ -3622,7 +3734,12 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                // the refusal: a depth test with no depth attachment
+                // a depth test on a pass with no depth attachment: not run, as in Metal (and Vulkan) -- nothing to test
+                // against, every fragment passes, nothing is written (render.cpp: VectorKit sets depth states on passes it
+                // gives no depth buffer, and none of its map was drawn while the driver refused them). The probe still
+                // wanted the refusal and said ACCEPTED as a FAIL (hakios 16.5, 12-26). NEAR (T1 in red, Less + write)
+                // over the canary: T1 red, the rest canary, as with no depth state at all
+                fillBo(*t, dCanary);
                 RenderPass rp;
                 rp.color0 = t.get();
                 Draw d = drawOf(0, 3);
@@ -3630,9 +3747,30 @@ int main(int argc, char** argv) {
                 Bindings vsb;
                 vsb.buffers = {Binding{nearBuf.get(), 0}};
                 auto cb = queue->commandBuffer();
-                bool accepted = cb->draw(depthProg, rp, d, vsb, Bindings{});
-                report(!accepted && cb->error().find("with no depth attachment") != std::string::npos,
-                       "control, a depth test with no depth attachment: " + (accepted ? std::string("ACCEPTED") : "refused: " + cb->error()));
+                const bool accepted = cb->draw(depthProg, rp, d, vsb, Bindings{});
+                if (accepted) {
+                    cb->commit();
+                    cb->waitUntilCompleted();
+                }
+                const std::vector<uint8_t> nbo = textureBo(*t);
+                uint32_t nright = 0;
+                std::string nfirst;
+                for (uint32_t j = 0; j < H; j++) {
+                    for (uint32_t i = 0; i < W; i++) {
+                        uint32_t px;
+                        memcpy(&px, nbo.data() + j * t->bytesPerRow() + uint64_t(i) * 4, 4);
+                        const uint32_t want = j > i ? redWord : dCanary;
+                        if (px == want) {
+                            nright++;
+                        } else if (nfirst.empty()) {
+                            nfirst = "; the first off is (" + std::to_string(i) + "," + std::to_string(j) + "): " + hex8(px) + ", wanted " + hex8(want);
+                        }
+                    }
+                }
+                report(accepted && completed(*cb) && nright == W * H,
+                       "control, a depth test with no depth attachment: " +
+                           (accepted ? "drawn with the test off, " + std::to_string(nright) + " of 4096 as wanted (T1 red, the rest canary)" + nfirst + status(*cb, gpu)
+                                     : "refused: " + cb->error()));
             }
         }
         // 9n. indexed and instanced draws. (a) tri_attr's four corners as a TRISTRIP of 16-bit indices 0, 1, 2, 0xffff, 1,
@@ -4968,7 +5106,8 @@ int main(int argc, char** argv) {
                     snprintf(text, sizeof text, "memory bandwidth: a 16 MiB copy %.0f us (%.2f GB/s moved)", copyUs, ok ? 33.554432e6 / (copyUs * 1e3) : 0.0);
                     report(ok, text);
                 }
-                // (3g) GMEM against sysmem. A screen-sized BGRA8 target (1125 x 2436: 2 x 12 tiles) holding every pixel's own
+                // (3g) GMEM against sysmem. A screen-sized BGRA8 target (1125 x 2436: 2 x 12 tiles on the A635, 12 on the
+                // A650: fullTiles below) holding every pixel's own
                 // coordinates gets five blended triangles at viewports that cross the tiles' edges, once in sysmem and once
                 // in GMEM; the two must agree byte for byte. The twin: GMEM without its loads (gmemLoad off) must differ --
                 // what the triangles do not cover is then GMEM's leftovers -- or agreeing would say nothing about GMEM
@@ -5002,6 +5141,18 @@ int main(int argc, char** argv) {
                             memcpy(gt->contents(), rowsG.data(), rowsG.size());
                         };
                         const Viewport vps[] = {{0, 0, 1125, 2436, 0, 1}, {37, 513, 1000, 1500, 0, 1}, {500, 1000, 625, 1436, 0, 1}, {0, 200, 600, 300, 0, 1}, {560, 0, 40, 2436, 0, 1}};
+                        // the whole screen's tiles as this chip's GMEM plans them (gmemPlan, then gmemTiles over the window):
+                        // 24 on the A635's 512 KiB, 12 on the A650's 1.125 MiB. (The lines below wanted 24 and FAILED on the
+                        // A650 with every pixel agreeing, hakios 16.5, 12-26.)
+                        unsigned fullTiles = 0;
+                        {
+                            RenderPass prp;
+                            prp.color0 = gt.get();
+                            render::GmemPlan gp;
+                            std::string pw;
+                            const uint32_t whole[4] = {0, 0, 1124, 2435};
+                            if (render::gmemPlan(prp, &gp, &pw) && render::gmemTiles(&gp, whole)) fullTiles = gp.tiles();
+                        }
                         uint8_t gbStage = 0;
                         bool gbTrace = false, gbCover = false;
                         auto run = [&](bool gm, bool load, unsigned* tiles, bool binned = false) -> std::vector<uint8_t> {
@@ -5103,7 +5254,7 @@ int main(int argc, char** argv) {
                                    "GMEM binned by the hardware: " + std::to_string(poff) + " pixels differ from sysmem; the VSC wrote " +
                                        std::to_string(sizes[0]) + " and " + std::to_string(sizes[1]) + " bytes of draw stream for pipes 0 and 1");
                         }
-                        report(have && st == 0 && gtl == 24 && off == 0 && twinOff > 100000,
+                        report(have && st == 0 && fullTiles != 0 && gtl == fullTiles && off == 0 && twinOff > 100000,
                                "GMEM: 5 blended triangles over a 1125x2436 BGRA8 pattern in " + std::to_string(gtl) + " tiles: " + std::to_string(off) +
                                    " pixels differ from sysmem; twin without the loads: " + std::to_string(twinOff) + " differ (must be many)");
                         // framebuffer fetch across the tiles: tri_fb (the target's (g, b, r, 1) at each pixel) three times
@@ -5144,11 +5295,11 @@ int main(int argc, char** argv) {
                                                            cgm = runFb(true, &cg, {vps[3], Viewport{500, 1000, 625, 300, 0, 1}});
                                 const bool chave = !csys.empty() && !cgm.empty();
                                 const uint64_t coff = chave ? pixelsDiffer(csys, cgm) : ~0ull, cchanged = chave ? pixelsDiffer(start, cgm) : 0;
-                                report(chave && cs == 0 && cg > 0 && cg < 24 && coff == 0 && cchanged > 300000,
+                                report(chave && cs == 0 && cg > 0 && cg < fullTiles && coff == 0 && cchanged > 300000,
                                        "GMEM: framebuffer fetch over part of the screen in " + std::to_string(cg) + " tiles: " + std::to_string(coff) +
                                            " pixels differ from sysmem; " + std::to_string(cchanged) + " changed");
                             }
-                            report(fhave && fs == 0 && fg == 24 && foff == 0 && changed > 1400000 && changed <= 1500000,
+                            report(fhave && fs == 0 && fullTiles != 0 && fg == fullTiles && foff == 0 && changed > 1400000 && changed <= 1500000,
                                    "GMEM: framebuffer fetch 4 times over a 1125x2436 BGRA8 pattern in " + std::to_string(fg) + " tiles: " + std::to_string(foff) +
                                        " pixels differ from sysmem; " + std::to_string(changed) + " changed from the pattern");
                         }
@@ -6611,6 +6762,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (stopBefore(10)) return failures;
+
     // 10. (--metallib FILE FUNCTION) a kernel of the image's own: read off the phone's filesystem, compiled here, and run
     // over the buffers, textures and samplers its metadata names, each buffer and texture prefilled with a canary. What
     // is known afterwards: whether the front end and ir3 took it, whether the GPU finished it, and which buffers and
@@ -6825,6 +6978,7 @@ int main(int argc, char** argv) {
         };
         compute::Options minimal;
         minimal.prelude = minimal.invalidateCmd = minimal.hlsqCopies = minimal.pvtmemZero = minimal.invalidate = minimal.marker = minimal.tail = false;
+        minimal.invalidateFirst = false;
         std::vector<Variant> variants = {{"the whole stream", compute::Options{}}};
         auto without = [&](const char* name, void (*off)(compute::Options&)) {
             compute::Options o;
@@ -6856,57 +7010,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 12. (--recover) the GPU is hung on purpose, and the kernel must bring it back. The hang is the measured one:
-    // 4 Mi words in one CP_MEMCPY stopped the command processor on 27 October (125 000 took 4.2 ms), and the run and
-    // the system with it. With boot-arg gpu_recover=1 the kernel resets the core when a wait of a second or more
-    // comes to nothing, FAULTS rises by one, and the next command buffer is the core's own again. This goes last,
-    // because without that boot-arg it is the end of the run; the line says which it was.
-    if (recover) {
-        auto big1 = newBuffer(gpu, 16 * mb, &why), big2 = newBuffer(gpu, 16 * mb, &why);
-        if (big1 && big2) {
-            memset(b->contents(), 0x33, 4096);
-            uint64_t before = gpu.faults();
-            pm4::Stream s;
-            s.memcpy(big2->gpuAddress(), big1->gpuAddress(), 4u << 20);
-            s.waitForIdle();
-            int e = 0;
-            auto commands = gpu.newBo(4096, kBoGpuReadOnly | kBoWriteCombined, &e);
-            memcpy(commands->cpu(), s.words().data(), 4 * s.words().size());
-            uint32_t fence = 0;
-            int64_t began = gpu.transport().nowNs();
-            int sub = gpu.submit(0, *commands, 0, uint32_t(s.words().size()), {BoUse{&big1->bo(), false}, BoUse{&big2->bo(), true}},
-                                 &fence);
-            int w = sub == 0 ? gpu.wait(0, fence, 2000000000) : -1;   // 2 s: over the kernel's one-second line
-            int64_t took = (gpu.transport().nowNs() - began) / 1000000;
-            uint64_t after = gpu.faults();
-            if (sub != 0) {
-                report(false, "hang on purpose: the submission was refused: " + std::string(strerror(sub)));
-            } else if (w == 0) {
-                report(false, "hang on purpose: 4 Mi words in one CP_MEMCPY COMPLETED in " + std::to_string(took) +
-                                  " ms; the 27 October hang did not reproduce, so nothing here tests the recovery");
-            } else {
-                report(after == before + 1, "hang on purpose: the wait ended with " + std::string(strerror(w)) + " after " +
-                                                std::to_string(took) + " ms, FAULTS " + std::to_string(before) + " -> " +
-                                                std::to_string(after) +
-                                                (after == before + 1 ? " (the kernel reset the GPU)"
-                                                 : after == before ? " (NO reset: gpu_recover=1 missing, or recovery failed)"
-                                                                   : " (MORE than one reset)"));
-            }
-            // and after it: a command buffer committed now must run, and its bytes must land
-            auto cb = queue->commandBuffer();
-            cb->fill(*b, 0, 4096, 0xc3);
-            cb->commit();
-            cb->waitUntilCompleted();
-            std::vector<uint8_t> back(4096);
-            memcpy(back.data(), b->contents(), 4096);
-            bool ok = cb->status() == CommandBuffer::kCompleted;
-            for (size_t i = 0; i < 4096; i++) ok = ok && back[i] == 0xc3;
-            report(ok, "after the hang: a fill of 4096 bytes " + std::string(ok ? "ran and landed" : "did NOT land") +
-                           (cb->error().empty() ? "" : " (" + cb->error() + ")") + ", FAULTS now " + std::to_string(gpu.faults()));
-        } else {
-            report(false, "two buffers of 16 MB for the hang: " + why);
-        }
-    }
+    if (recover) hangOnPurpose();   // 12. (--recover): defined after stage 1's buffers
 
     std::printf("probe: %d failure%s\n", failures, failures == 1 ? "" : "s");
     return failures;

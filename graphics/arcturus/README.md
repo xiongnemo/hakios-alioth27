@@ -92,6 +92,104 @@ With a host Mesa build (`tools/mk-mesa-host.sh`):
 make test MESA=1 -j4
 ```
 
+### Completion handlers
+
+The experimental `metal_async=ArcAsync` setting moves source-library and render/compute pipeline
+completion-handler requests from ArcAsync onto a worker queue. A comma-separated list names more
+processes. Use `metal_async=1` for all processes or omit the option for inline delivery. The synchronous
+error-returning entry points keep their original behavior. The plug-in copies mutable descriptors, source
+and compile options before submission. A completed request delivers its state or error once on a worker.
+
+Use `metal_fps` for slow main-thread calls and `metal_phases=1` for compiler timings. Moving a callback
+off the calling thread can shorten that thread's stall even when compiling the source takes just as long.
+
+### Compile timings
+
+Use `metal_phases=1` in the boot arguments for a local diagnostic run. Each `compile phases:` line
+reports one graphics stage or compute kernel, including cached and refused requests. The iOS plug-in also
+reports `pipeline: render` and `pipeline: compute` from entry through the compiler call. On the host, run
+`ARCTURUS_ENGINE_PHASES=1 out/host-mesa-a650/tests compiler_links_the_two_programs` after the Mesa build.
+Timing is off by default.
+
+All durations are monotonic wall-clock milliseconds. Concurrent requests overlap. For specialisations, compare
+`air_ms` (AIR to NIR), `kept_lock_ms` (acquiring the translation table lock), `kept_wait_ms` (waiting for a
+worker translating the same module, including reacquiring the lock), and `copy_ms` (cloning NIR). The first
+worker publishes the immutable shader before cloning it. Its copy counts in both `copies` and `copy_ms`.
+The remaining passes report `fold_ms`, `lower_ms`, `finalize_ms` (ir3_finalize_nir), `post_ms` (framebuffer
+lowering and ir3_nir_post_finalize), `ir3_ms` (ir3_compile_shader_nir) and `asm_ms` (assembly).
+`other_ms` includes cache I/O, waiting for an identical request, metadata and result packing. A retry without
+a preamble increases `attempts` and contributes to the same totals. Cache hits have zero attempts.
+
+### Multisampling on alioth
+
+Chip 0x06050002 advertises support for up to four samples per pixel.
+One- and two-sample requests still allocate one and two samples respectively.
+Use `metal_max_samples=2` to restore the two-sample cap. Other chips retain
+a two-sample cap unless `metal_max_samples=4` is supplied. The existing
+local test file `/private/var/tmp/hakios-max-samples` takes precedence
+when it holds a valid 2 or 4. The device picks its limit once, before any
+texture planning or allocation. With `metal_fps` the `msaa: maximum`
+line reports the cap. Verify the multisample resolve, stencil, depth,
+tile reload and sample-position cases together.
+
+### A process's pictures, step by step
+
+`metal_shots=PROCESS` keeps colour attachment 0 as each render pass of that process left it, one file a pass beside its
+shader cache (`shot-CB-ENCODER-N.bin`), for `init/to_bench.c` to hand to the host. `metal_shots_cb=FROM[-TO]` takes the
+command buffers of those numbers draw by draw instead: the bound buffers' bytes, the fragment textures and samplers, and
+every colour attachment after each draw. A copy after a draw ends the pass, so keep the process out of tiles beside it:
+`metal_fb=sysmem:PROCESS`. RenderBox's own words for each display list it is
+handed go into `list-N.txt` beside them. Off without the boot-arg; the files hold the process's own pictures and stay local.
+
+### Icon rendering diagnostics
+
+On alioth, `metal_compat=iconservicesagent:0x00` records the unmodified
+compiler settings and the first matching fragment program. Only that
+process and chip 0x06050002 accept the option. Supply one or two hex digits.
+Duplicate keys, invalid bytes and process lists leave the diagnostic off.
+
+| Bit | Change for this process |
+| --- | --- |
+| 01 | Disable early preambles |
+| 02 | Disable the ir3 preamble pass |
+| 04 | Disable mediump lowering to fp16. Explicit half operations remain |
+| 08 | Disable UBO promotion |
+| 10 | Add ir3 instruction synchronisation after dependency producers |
+| 20 | Keep local arrays in scratch, skipping splitting and promotion |
+| 40 | Force the s2en texture addressing path |
+| 80 | Expand ir3 repeat instructions where supported |
+
+Compare the same build and input with and without each group of bits.
+Require `metal-compat:` with `applied=1` and a matching fragment line.
+Check that the process ran on the GPU and drew the complete scene. The
+raw ir3 flags exclude bit 20's front-end choice. For all eight options
+the expected ir3 value in Mesa 25.0.7 is `0xaa700`. Each nonzero mask
+changes the stage, compute and fold cache generation. Omit the option
+to return to normal operation.
+
+### Small local arrays
+
+The alioth chip (0x06050002) splits eligible arrays by default. Use
+`metal_split_locals=0` to disable the transformation or
+`metal_split_locals=SystemCheck` to restrict it to a single process.
+A comma-separated list selects several. Other chips retain their original
+default. The kernel chip ID selects the mode before the window server
+prunes the cache or starts its warmup. On a host build, set `ARCTURUS_ENGINE_SPLIT_LOCALS=1`. The existing
+`ARCTURUS_ENGINE_KEEP_SCRATCH` override takes precedence.
+
+An entry function with more than 256 bytes of fixed allocations can give ir3 its
+small arrays separately. Only arrays of up to 256 bytes with aligned 32-bit accesses
+qualify. Pointer merges, escapes and volatile accesses keep the array in scratch.
+Shaders with split arrays also simplify 32-bit scalar arithmetic before common
+subexpression elimination. A contiguous low-bit mask lets the compiler reduce
+a constant addend modulo a power of two. A single low bit multiplied by a
+constant can select that constant or zero. A circular index initialized with
+`x % n` needs only one conditional subtraction after each increment if the
+compiler proves that every step around the loop is at most `n`.
+The two modes have separate cache generations within one build. Compare the
+`metal.perf.arrays` GPU time and pixel checks in System Check with the same image and
+sample count. Also run `metal.local.arrays` for the compute path.
+
 ### Target Device Build (iOS / arm64e for hakios)
 From the parent kernel workspace (`hakios-gpu`):
 ```sh
@@ -108,3 +206,69 @@ make ios SDK=/path/to/iPhoneOS16.5.sdk IOS_ARCH=arm64e
 
 Licensed under the **MIT License** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).  
 Hardware register definitions and PM4 encoding conventions are cross-referenced against [Mesa Freedreno](https://gitlab.freedesktop.org/mesa/mesa) (MIT).
+
+### Command buffer times
+
+With `metal_fps`, command buffers record the A6xx 19.2 MHz counter before
+encoding work runs and after the final wait for idle. Pass and draw profiling
+use separate slots. The queue maps the counter interval onto host uptime
+using its own successful fence observations. The absolute offset depends on
+host wakeup latency. A buffer that finished during submit can have a zero
+length interval after clamping to the host bounds.
+
+Without a valid counter pair the GPU properties report ordered host bounds.
+The unadjusted submit and fence observations remain available from
+`arcturus_engine_cb_host_times`. Failed or unfinished buffers expose no
+timings. Check `metal.status`, `metal.gputime` and the counter diagnostic
+before comparing GPU workloads. These timings do not measure panel refresh.
+
+### Slow GPU passes
+
+The iOS pass log is off by default. To compare repeated 11-draw compositor passes, add these boot arguments.
+
+```text
+metal_passlog=backboardd metal_passlog_size=832x1856 metal_passlog_draws=11 metal_passlog_ms=4 metal_passlog_n=16
+```
+
+`metal_passlog` selects exact process names separated by commas. Omit the size and draw filters to see all
+pass types. The minimum duration is 15 ms by default and 0 includes every valid interval.
+`metal_passlog_after=100` starts recording 100 seconds after the process first creates a command buffer.
+Each process writes at most `metal_passlog_n` matching passes (default 16, range 0–32). Use `metal_fps`
+for additional summaries if needed. Leave `metal_fps=draws` off to avoid its per-draw waits.
+
+Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
+`cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
+Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.
+`host_us` gives host submit and fence observations on a separate uptime clock. `p` is the zero-based
+index and number of recorded passes. The log reuses the pass and stream stamps, enabling them if needed.
+No per-draw counters or waits are added. A GMEM interval covers all tiles together.
+
+The dimensions, final GMEM or sysmem choice, tile count, draw count and framebuffer fetch count precede
+the draw list. For example, `0:tri_flat/64w/6v/64x64` describes draw 0, its program name, fragment code
+length in words, vertex or index count and clipped area. A name ending in `~` was shortened. `omitted`
+counts entries left out by the 880-byte line budget or the recording limits of 16 draws per pass and 128
+per buffer. Only the first 64 passes have slots. If more are recorded, the shared last slot is discarded.
+Failed buffers and invalid counter intervals are skipped.
+
+### Fragment specialisation decisions
+
+For a local diagnostic run, add `metal_passlog_spec=1` to an active `metal_passlog` process list.
+The pass log appends a label such as `@137.4Q` to an eligible draw. The numbers identify pipeline
+137 in this process and variant 4 in that pipeline. The same folded buffer key keeps its number.
+A zero variant has no recorded key. No buffer values, object addresses or hashes are part of the label.
+
+| Code | Program selected for this draw |
+| --- | --- |
+| H, D, S | Specialised program from memory, the stage cache, or synchronous compilation |
+| Q | Base program, first request queued after a cache miss |
+| W | Base program, existing request awaiting a lookup or worker |
+| C | Base program, worker started and has yet to publish the result |
+| R | Base program, specialisation refused |
+| F, B, L | Base program, control mask pending, buffer unavailable, or variant limit reached |
+
+With `metal_fps`, existing successful background `specialise:` messages also include the pipeline
+and variant label and `queue_ms`, the delay from enqueue to worker start. The existing compile time
+excludes that delay. A completion line can precede publication of the result. To see a later hit on
+a now fast draw, narrow the target size and draw count and use `metal_passlog_ms=0` for that window.
+The selection rules, frame scheduling and variant limit stay unchanged. The trace adds host bookkeeping
+and no GPU waits.

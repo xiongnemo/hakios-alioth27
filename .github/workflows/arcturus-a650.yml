@@ -1,0 +1,401 @@
+# Arcturus Engine (graphics/arcturus) for the Redmi K40's Adreno 650, beside upstream's Adreno 7c+ Gen 3: the engine's
+# host tests, built for each chip (ARCTURUS_CHIP=650 and 635, include/arcturus-engine/a6xx.hpp "this chip"), on every
+# push to exp-arcturus-a650 or w26-arcturus (that branch rebased onto w25-sync) and by hand (Actions > arcturus-a650 >
+# Run workflow):
+#   host        make test: the whole test binary against the fake GPU, without Mesa (compileAir a refusal by name)
+#   mesa        tools/mk-mesa-host.sh: Mesa 25.0.7 for this machine with the AIR front end, kept in the cache
+#   mesa-tests  make test MESA=1: Mesa's compiler in the test binary; the fixtures made again for the build's chip
+#               (tools/kernels.mk, CHIP_ID), and their diff against the committed ones -- upstream's, made for the
+#               A635 -- kept, which says which shader words the A650's compiler writes otherwise; and
+#               tools/check-a6xx.py against the register headers that Mesa build generates
+#   ios-probe   the on-device probe (tools/probe.cpp, `make ios`) for iOS 16.5 arm64, ARCTURUS_CHIP=650, with the
+#               fixtures made again for the A650 first, ldid-signed ad hoc (16.5's HakiosGPU asks for no entitlement):
+#               the artifact arcturus-probe-a650 for the owner-present probe sessions
+# Every log, and the fixtures' diff, is kept as the run's artifacts. Nothing here runs on a phone. Mesa comes from
+# archive.mesa3d.org (its SHA-256 checked by mk-mesa-host.sh); theos' Linux toolchain and its iPhoneOS16.5.sdk are
+# fetched for the iOS build alone, as alioth.yml fetches them, and no file of the SDK goes into an artifact.
+name: arcturus-a650
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [exp-arcturus-a650, w26-arcturus]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arcturus-a650-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: [635, 650]
+    steps:
+      - uses: actions/checkout@v5
+      - name: make test, ARCTURUS_CHIP=${{ matrix.chip }} (the fake GPU, no Mesa)
+        working-directory: graphics/arcturus
+        run: |
+          set -o pipefail
+          g++ --version | head -1
+          make test -j4 ARCTURUS_CHIP=${{ matrix.chip }} 2>&1 | tee "$RUNNER_TEMP/host-a${{ matrix.chip }}.log"
+      - name: Summary
+        if: always()
+        run: |
+          L="$RUNNER_TEMP/host-a${{ matrix.chip }}.log"
+          [ -f "$L" ] || exit 0
+          {
+            echo "### make test, ARCTURUS_CHIP=${{ matrix.chip }}"
+            echo '```'
+            grep -E '^(FAIL |[0-9]+ tests, )' "$L" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: host-a${{ matrix.chip }}
+          path: ${{ runner.temp }}/host-a${{ matrix.chip }}.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  mesa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Where things go
+        run: echo "XNUDEPS=$HOME/xnudeps" >> "$GITHUB_ENV"
+      - name: Mesa, from the cache
+        id: mesa
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/xnudeps/build/mesa-host
+          key: arcturus-mesa-host-${{ runner.os }}-${{ hashFiles('graphics/arcturus/tools/mk-mesa-host.sh', 'graphics/arcturus/tools/mesa/*.patch', 'graphics/arcturus/tools/kernels.mk') }}-v1
+      - name: Packages
+        # (what tools/mk-mesa-host.sh says it needs: meson, ninja, bison, flex, python3 with venv, libdrm. As the other
+        # workflows here: the runner's package mirror has been seen to hang, three tries)
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 480 apt-get install -y -q build-essential meson ninja-build bison flex python3-venv pkg-config \
+                   libdrm-dev zlib1g-dev; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: Mesa 25.0.7 for this machine (tools/mk-mesa-host.sh)
+        working-directory: graphics/arcturus
+        run: |
+          if ! nice tools/mk-mesa-host.sh; then
+            tail -60 "$XNUDEPS/build/mesa-host/meson-setup.log" 2> /dev/null || true
+            tail -80 "$XNUDEPS/build/mesa-host/ninja.log" 2> /dev/null || true
+            exit 1
+          fi
+          ls -la "$XNUDEPS/build/mesa-host/build/src/compiler/air/libair.a" "$XNUDEPS/build/mesa-host/build/src/gallium/drivers/freedreno/ir3_compiler"
+          du -sh "$XNUDEPS/build/mesa-host"
+      - name: Mesa, into the cache
+        if: steps.mesa.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/xnudeps/build/mesa-host
+          key: ${{ steps.mesa.outputs.cache-primary-key }}
+
+  mesa-tests:
+    needs: mesa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: [635, 650]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Where things go
+        run: |
+          echo "XNUDEPS=$HOME/xnudeps" >> "$GITHUB_ENV"
+          echo "OUT=$RUNNER_TEMP/mesa-a${{ matrix.chip }}" >> "$GITHUB_ENV"
+      - name: Mesa, from the cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/xnudeps/build/mesa-host
+          key: arcturus-mesa-host-${{ runner.os }}-${{ hashFiles('graphics/arcturus/tools/mk-mesa-host.sh', 'graphics/arcturus/tools/mesa/*.patch', 'graphics/arcturus/tools/kernels.mk') }}-v1
+          fail-on-cache-miss: true
+      - name: Packages
+        # (llvm-as for the kernels' .ll, tools/kernels.mk: LLVM 20, the release Documentation/building.md names. The
+        # front end's reader refused two of llvm-as-18's modules: "unsupported module record 20", run 48704246280)
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 480 apt-get install -y -q build-essential meson ninja-build bison flex python3-venv pkg-config \
+                   libdrm-dev zlib1g-dev llvm-20; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: Mesa up to date (the front end's files are this checkout's)
+        working-directory: graphics/arcturus
+        run: nice tools/mk-mesa-host.sh || { tail -80 "$XNUDEPS/build/mesa-host/ninja.log"; exit 1; }
+      - name: make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}, with the committed fixtures (informational)
+        # (not the gate: upstream's committed bitcode fixtures, validation/fixtures/*_bc.hpp, were written by LLVM
+        # 23.1.7's llvm-as, whose MODULE block carries record 20, which the in-tree AIR reader refuses -- "reader:
+        # unsupported module record 20" in c_api_pipeline_without_a_fragment_function and
+        # a_stage_that_writes_its_device_buffers, run 48777058819, both chips. The run with the fixtures made again by
+        # llvm-as-20, below, is the gate)
+        continue-on-error: true
+        working-directory: graphics/arcturus
+        run: |
+          set -o pipefail
+          mkdir -p "$OUT"
+          make test MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 2>&1 | tee "$OUT/test-committed.log"
+      - name: The fixtures made again for the chip (make -B fixtures air-fixtures), against the committed ones
+        # (tools/kernels.mk's .SECONDARY leaves the tools that write them out of a plain make: -B makes them and the
+        # fixtures again. The committed ones are upstream's, made for the A635: in the 635 job any difference is the
+        # runner's tools, in the 650 job it is the chip)
+        if: always()
+        working-directory: graphics/arcturus
+        # (-k: the stand-alone writer, ir3_compiler, refuses some of upstream's kernels for either chip -- clz_id's uclz,
+        # linked_fs's linked function, run 48706017262 --, which the committed fixtures were not made by; those are put
+        # back as committed and listed in fixtures-refused.txt)
+        run: |
+          mkdir -p "$OUT"
+          make -k -B MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 fixtures air-fixtures > "$OUT/fixtures-make.log" 2>&1 || true
+          grep -oE '^make: \*\*\* \[[^]]*: validation/fixtures/[^]]+\.hpp\]' "$OUT/fixtures-make.log" | sed -E 's/.*: (validation\/fixtures\/[^]]+)\]/\1/' |
+            sort -u > "$OUT/fixtures-refused.txt"
+          # (a committed one back as it was; one upstream never committed -- clz_id_air.hpp -- removed, a half-written file)
+          while read -r f; do
+            if git ls-files --error-unmatch -- "$f" > /dev/null 2>&1; then git checkout -q -- "$f"; else rm -f -- "$f"; fi
+          done < "$OUT/fixtures-refused.txt"
+          echo "refused by the writer: $(wc -l < "$OUT/fixtures-refused.txt")"; cat "$OUT/fixtures-refused.txt"
+          git status --short -- validation/fixtures > "$OUT/fixtures-status.txt"
+          git diff --stat=200 -- validation/fixtures > "$OUT/fixtures-stat.txt"
+          git diff -- validation/fixtures > "$OUT/fixtures.diff"
+          mkdir -p "$OUT/listings" && cp out/host/kernels/*.listing "$OUT/listings/" 2> /dev/null || true
+          tail -3 "$OUT/fixtures-stat.txt"
+      - name: make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}, with the fixtures made for the chip
+        if: always()
+        working-directory: graphics/arcturus
+        run: |
+          set -o pipefail
+          make test MESA=1 -j4 ARCTURUS_CHIP=${{ matrix.chip }} LLVM_AS=llvm-as-20 2>&1 | tee "$OUT/test-remade.log"
+      - name: tools/check-a6xx.py against Mesa's generated register headers
+        # (on a copy with each `A = x, B = y;` declaration on a line of its own: the script reads one constant a line,
+        # and upstream's a6xx.hpp has three such lines, which it stops at -- run 48704246280; and without upstream's
+        # kGmemCcuColorOffset line, a division the script's evaluator does not do -- run 48706017262. Both are derived
+        # values, not register facts)
+        # The gate: no MISMATCH, and no NOT FOUND or NO SOURCE past the 17 that upstream's own a6xx.hpp (w25-sync) has
+        # against these headers -- kCondRegExecPredTest, a CP_COND_REG_EXEC_0_MODE(PRED_TEST) the headers hold as an
+        # encoder alone, and 16 constants without a `file.xml.h:line` comment. Those are upstream's to settle; one more is
+        # this branch's. The log is shown either way (the script's status ended the step under bash -e before, unshown)
+        if: always()
+        run: |
+          H="$RUNNER_TEMP/a6xx-split.hpp"
+          sed -E -e 's/^(inline constexpr [a-z0-9_]+ )(k[A-Za-z0-9]+) = ([^,;]+), (k[A-Za-z0-9]+) = ([^;]+);(.*)$/\1\2 = \3;\6\n\1\4 = \5;\6/' \
+            -e '/^constexpr uint32_t kGmemCcuColorOffset = /d' graphics/arcturus/include/arcturus-engine/a6xx.hpp > "$H"
+          rc=0
+          python3 -I graphics/arcturus/tools/check-a6xx.py "$XNUDEPS/build/mesa-host/build/src/freedreno/registers/adreno" "$H" \
+            > "$OUT/check-a6xx.log" 2>&1 || rc=$?
+          echo "exit $rc" >> "$OUT/check-a6xx.log"
+          grep -v '^  ' "$OUT/check-a6xx.log" | tail -40 || true
+          known=" kCondRegExecPredTest FMT6_ETC2_RG11_SNORM FMT6_ETC2_R11_UNORM FMT6_ETC2_R11_SNORM FMT6_ETC2_RGBA8 FMT6_ETC2_RGB8A1 RM6_BIN_END_OF_DRAWS CP_COND_WRITE5"
+          known="$known A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX__MASK A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX__SHIFT A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY__MASK"
+          known="$known A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY__SHIFT A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ__MASK A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ__SHIFT"
+          known="$known REG_A6XX_VSC_PRIM_STRM_PITCH REG_A6XX_VSC_DRAW_STRM_PITCH A6XX_RB_2D_BLIT_CNTL_ROTATE__MASK "
+          bad=0
+          grep -qE '^checked [0-9]+ constants' "$OUT/check-a6xx.log" || { echo "the script did not get to its count"; bad=1; }
+          if grep -q '^MISMATCH' "$OUT/check-a6xx.log"; then bad=1; fi
+          for n in $(sed -nE 's/^(NOT FOUND|NO SOURCE): ([A-Za-z0-9_]+) .*/\2/p' "$OUT/check-a6xx.log"); do
+            case "$known" in *" $n "*) ;; *) echo "not upstream's: $n"; bad=1 ;; esac
+          done
+          echo "gate: $([ "$bad" = 0 ] && echo "ok (upstream's 17 known gaps aside)" || echo FAIL)" | tee -a "$OUT/check-a6xx.log"
+          exit "$bad"
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### make test MESA=1, ARCTURUS_CHIP=${{ matrix.chip }}"
+            echo '```'
+            echo "-- committed fixtures"
+            grep -E '^(FAIL |[0-9]+ tests, )' "$OUT/test-committed.log" 2> /dev/null || true
+            echo "-- fixtures made for the chip: $(cat "$OUT/fixtures-status.txt" 2> /dev/null | wc -l) changed"
+            grep -E '^(FAIL |[0-9]+ tests, )' "$OUT/test-remade.log" 2> /dev/null || true
+            tail -1 "$OUT/check-a6xx.log" 2> /dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: mesa-a${{ matrix.chip }}
+          path: ${{ env.OUT }}
+          if-no-files-found: ignore
+          retention-days: 14
+
+  ios-probe:
+    needs: mesa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Where things go
+        run: |
+          {
+            echo "XNUDEPS=$HOME/xnudeps"
+            echo "THEOS=$HOME/theos"
+            echo "SDK=$HOME/theos/sdks/iPhoneOS16.5.sdk"
+            echo "TC=$HOME/theos/toolchain/linux/iphone/bin"
+            echo "OUT=$RUNNER_TEMP/arcturus-probe-a650"
+            # (the runner's clang 20 for arm64-apple-ios16.0, linked by theos' ld64: what upstream's xnu-clang wrapper is,
+            # system clang plus cctools' ld64. theos' own clang is too old for a6xx.hpp: __builtin_signbit is not
+            # constexpr there, run 48776258808)
+            echo "IOSCXX=clang++-20 -target arm64-apple-ios16.0 -isysroot $HOME/theos/sdks/iPhoneOS16.5.sdk --ld-path=$HOME/theos/toolchain/linux/iphone/bin/ld"
+          } >> "$GITHUB_ENV"
+      - name: Mesa, from the cache (the host build, to make the A650's fixtures)
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/xnudeps/build/mesa-host
+          key: arcturus-mesa-host-${{ runner.os }}-${{ hashFiles('graphics/arcturus/tools/mk-mesa-host.sh', 'graphics/arcturus/tools/mesa/*.patch', 'graphics/arcturus/tools/kernels.mk') }}-v1
+          fail-on-cache-miss: true
+      - name: theos' toolchain and the iOS 16.5 SDK, from the cache
+        id: tc
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/dl/tc.tar.xz
+            ~/dl/iPhoneOS16.5.sdk
+          key: arcturus-ios-tc-iostc210562a-sdk165-v1
+      - name: Packages
+        # (meson ... libdrm: mk-mesa-host.sh's; llvm-20: llvm-as and llvm-ar for the Darwin archive; libplist and libssl:
+        # ldid's, as hakios-alioth's dev.yml builds it)
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 480 apt-get install -y -q build-essential meson ninja-build bison flex python3-venv pkg-config \
+                   libdrm-dev zlib1g-dev clang-20 llvm-20 libplist-dev libssl-dev; then
+              exit 0
+            fi
+            echo "attempt $attempt failed; waiting"
+            sleep $((attempt * 30))
+          done
+          exit 1
+      - name: ldid (ProcursusTeam's, pinned as hakios-alioth's dev.yml pins it)
+        run: |
+          git init -q /tmp/ldid
+          git -C /tmp/ldid fetch -q --depth 1 https://github.com/ProcursusTeam/ldid.git af86971ae72ec3ed3d0a699107c4e882324c941b
+          git -C /tmp/ldid checkout -q FETCH_HEAD
+          make -C /tmp/ldid -j4 > /dev/null
+          sudo install -m 755 /tmp/ldid/ldid /usr/local/bin/ldid
+          command -v ldid
+      - name: theos' Linux toolchain (L1ghtmann iOSToolchain test-210562a) and iPhoneOS16.5.sdk (theos/sdks)
+        run: |
+          mkdir -p ~/dl "$THEOS/toolchain/linux/iphone" "$THEOS/sdks" /tmp/tc
+          [ -s ~/dl/tc.tar.xz ] || curl -fsSL --retry 5 --retry-delay 15 --retry-all-errors -o ~/dl/tc.tar.xz \
+            https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz
+          tar -xJf ~/dl/tc.tar.xz -C /tmp/tc
+          c=$(find /tmp/tc -path '*/bin/clang' \( -type f -o -type l \) | head -1)
+          [ -n "$c" ] || { echo "no bin/clang in the toolchain archive"; find /tmp/tc -maxdepth 3; exit 1; }
+          cp -a "$(dirname "$(dirname "$c")")"/. "$THEOS/toolchain/linux/iphone/"
+          rm -rf /tmp/tc
+          if [ ! -d ~/dl/iPhoneOS16.5.sdk/usr/include ]; then
+            git clone -q --filter=blob:none --sparse --depth 1 https://github.com/theos/sdks /tmp/sdks
+            git -C /tmp/sdks sparse-checkout set iPhoneOS16.5.sdk
+            mv /tmp/sdks/iPhoneOS16.5.sdk ~/dl/iPhoneOS16.5.sdk
+            rm -rf /tmp/sdks
+          fi
+          ln -sfn ~/dl/iPhoneOS16.5.sdk "$SDK"
+          clang++-20 --version | head -1; "$TC/ld" -v 2>&1 | head -2 || true
+          ls -d "$SDK/usr/include/c++/v1" 2> /dev/null || echo "no libc++ headers in the SDK"
+          ls "$SDK/System/Library/Frameworks/IOKit.framework" | head; ls "$SDK/System/Library/Frameworks/IOKit.framework/Headers" 2> /dev/null | head -3
+      - name: theos' toolchain and the SDK, into the cache
+        if: steps.tc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/dl/tc.tar.xz
+            ~/dl/iPhoneOS16.5.sdk
+          key: ${{ steps.tc.outputs.cache-primary-key }}
+      - name: Mesa up to date, then the fixtures made for the A650 (as mesa-tests does)
+        working-directory: graphics/arcturus
+        run: |
+          mkdir -p "$OUT"
+          nice tools/mk-mesa-host.sh || { tail -80 "$XNUDEPS/build/mesa-host/ninja.log"; exit 1; }
+          make -k -B MESA=1 -j4 ARCTURUS_CHIP=650 LLVM_AS=llvm-as-20 fixtures air-fixtures > "$OUT/fixtures-make.log" 2>&1 || true
+          grep -oE '^make: \*\*\* \[[^]]*: validation/fixtures/[^]]+\.hpp\]' "$OUT/fixtures-make.log" | sed -E 's/.*: (validation\/fixtures\/[^]]+)\]/\1/' |
+            sort -u > "$OUT/fixtures-refused.txt"
+          while read -r f; do
+            if git ls-files --error-unmatch -- "$f" > /dev/null 2>&1; then git checkout -q -- "$f"; else rm -f -- "$f"; fi
+          done < "$OUT/fixtures-refused.txt"
+          git diff --stat=200 -- validation/fixtures | tail -1
+          git diff -- validation/fixtures > "$OUT/fixtures-a650.diff"
+      - name: make ios ARCTURUS_CHIP=650 (libarcturus-engine.a and arcturus-engine-probe, arm64, iOS 16.0+)
+        # (theos' clang straight, for arm64-apple-ios, where upstream's darwin/userland/arcturus.sh has kernel/build.sh's
+        # xnu-clang wrapper; warnings shown, not fatal: the warning set of this clang is not upstream's)
+        working-directory: graphics/arcturus
+        run: |
+          set -o pipefail
+          make ios -j4 ARCTURUS_CHIP=650 IOS_ARCH=arm64 SDK="$SDK" \
+            IOS_CXX="$IOSCXX" IOS_AR="llvm-ar-20 --format=darwin rcs" \
+            IOS_CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Wno-error -DARCTURUS_ENGINE_CHIP=650" 2>&1 | tee "$OUT/make-ios.log"
+          echo "warnings: $(grep -c 'warning:' "$OUT/make-ios.log" || true)"
+      - name: make out/ios/arcturus-engine-tests (render_test on the phone, for a draw's cost; not needed by the probe)
+        continue-on-error: true
+        working-directory: graphics/arcturus
+        run: |
+          make out/ios/arcturus-engine-tests ARCTURUS_CHIP=650 IOS_ARCH=arm64 SDK="$SDK" \
+            IOS_CXX="$IOSCXX" IOS_AR="llvm-ar-20 --format=darwin rcs" \
+            IOS_CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Wno-error -DARCTURUS_ENGINE_CHIP=650" > "$OUT/make-ios-tests.log" 2>&1 ||
+            { tail -30 "$OUT/make-ios-tests.log"; exit 1; }
+      - name: Signed, and what it is
+        # (ad hoc, no entitlements: hakios-alioth's 16.5 kernel opens HakiosGPU to any process -- HakiosGPUUserClient's
+        # initWithTask checks nothing, only kHakiosShow wants root and only under gpu_fixes 0x100 -- and its AMFI stand-in
+        # takes an ad hoc signature as a platform binary's; its own metal_test and ca_metal_probe carry no entitlements)
+        working-directory: graphics/arcturus
+        run: |
+          cp out/ios/arcturus-engine-probe out/ios/libarcturus-engine.a "$OUT/"
+          [ -f out/ios/arcturus-engine-tests ] && cp out/ios/arcturus-engine-tests "$OUT/"
+          for f in "$OUT/arcturus-engine-probe" "$OUT/arcturus-engine-tests"; do
+            [ -f "$f" ] || continue
+            ldid -S "$f"
+            echo "== $(basename "$f")"; file "$f"
+            echo "-- entitlements"; ldid -e "$f"
+            echo "-- libraries"; "$TC/otool" -L "$f" 2> /dev/null || llvm-objdump-20 --macho --dylibs-used "$f"
+          done | tee "$OUT/what-it-is.txt"
+          git rev-parse HEAD > "$OUT/commit.txt"
+          cat > "$OUT/README.txt" <<'EOF'
+          arcturus-engine-probe: Arcturus Engine's on-device probe for the Redmi K40 (Adreno 650, ARCTURUS_ENGINE_CHIP 650),
+          iOS 16.5, arm64, signed ad hoc. Statically linked against libarcturus-engine.a: no dylib to install. The shader
+          words compiled in are the A650's own (made again from tools/kernels by Mesa's ir3 for chip 0x06050002:
+          fixtures-a650.diff). No compiler on the phone (not MESA=1): stage 6 and the checks that compile on the phone say
+          "(no compiler in this build ...)". It refuses to run on a GPU whose chip id is not 0x06050002 (--any-chip).
+          One run a step, least risky first:
+            arcturus-engine-probe --upto 4 --no-gmem              buffers, copies, fills, 40 command buffers, copy speed
+            arcturus-engine-probe --upto 4 --no-gmem --recover    ... and a hang on purpose: the kernel must reset the GPU
+            arcturus-engine-probe --upto 5 --no-gmem              ... and compute
+            arcturus-engine-probe --upto 7 --no-gmem              ... and textures and samplers
+            arcturus-engine-probe --upto 9 --no-gmem              ... and the draws, every pass in sysmem
+            arcturus-engine-probe --upto 9                        ... and GMEM (tiles) where a pass qualifies
+            arcturus-engine-probe --msaa-gmem                     a 4x pass in tiles against sysmem
+          Each line is "probe: ok ..." or "probe: FAIL ..."; the last says how many failed (the exit status).
+          --sync-prog=0 or =1: the wait for idle where a draw's program changes off or on (on by default here, the A650).
+          On hakios 16.5 the kernel's FAULTS is always 0 (hakios.adreno.c), so --recover's "hang on purpose" line says
+          FAIL ("NO reset") even where gpu_recover=1 brought the GPU back: leave --recover out there.
+          EOF
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+          ls -l "$OUT"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: arcturus-probe-a650
+          path: ${{ env.OUT }}
+          if-no-files-found: error
+          retention-days: 30

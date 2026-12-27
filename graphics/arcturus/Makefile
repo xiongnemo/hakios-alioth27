@@ -9,17 +9,25 @@
 #   make ios             the library and the probe for iOS 16.5 on the phone (needs the iPhoneOS 16.5 SDK; THEOS
 #                        or SDK= says where), into out/ios/ (make darwin: the same)
 #   make clean
+#
+# ARCTURUS_CHIP= says which Adreno every target is built for (include/arcturus-engine/a6xx.hpp, "this chip"): 650, the
+# Redmi K40's Adreno 650 (the default on this branch), or 635, upstream's Adreno 7c+ Gen 3. The tests' binaries of the
+# two go to their own out/host*-a635 and -a650; the fixtures' chip id (tools/kernels.mk CHIP_ID) follows it.
 
+ARCTURUS_CHIP ?= 650
+ifeq ($(filter 635 650,$(ARCTURUS_CHIP)),)
+$(error ARCTURUS_CHIP is 635 or 650, not "$(ARCTURUS_CHIP)")
+endif
 CXX       ?= c++
 CXXFLAGS  ?= -O2 -g
 # `override`: a CXXFLAGS given on the command line replaces the variable, and the flags below used to go with it
 # (make test CXXFLAGS=-O1 then found no headers)
-override CXXFLAGS += -std=c++17 -Wall -Wextra -Werror -Iinclude
+override CXXFLAGS += -std=c++17 -Wall -Wextra -Werror -Iinclude -DARCTURUS_ENGINE_CHIP=$(ARCTURUS_CHIP)
 SAN       ?=
 ifneq ($(SAN),)
 override CXXFLAGS += -fsanitize=$(SAN) -fno-omit-frame-pointer
 endif
-HOSTOUT   = out/host$(if $(SAN),-$(SAN))
+HOSTOUT   = out/host$(if $(SAN),-$(SAN))-a$(ARCTURUS_CHIP)
 .DEFAULT_GOAL := test
 
 # The host tools that make shader kernels into fixtures (tools/kernels.mk), and the link of Mesa's compiler libraries
@@ -41,7 +49,7 @@ IOS_ARCH  ?= arm64
 ifneq ($(strip $(MESA)),)
 override CXXFLAGS += -DARCTURUS_ENGINE_MESA $(ARCTURUS_ENGINE_MESA_CXXFLAGS)
 HOSTLIBS  += $(ARCTURUS_ENGINE_MESA_LIBS)
-HOSTOUT   = out/host-mesa$(if $(SAN),-$(SAN))
+HOSTOUT   = out/host-mesa$(if $(SAN),-$(SAN))-a$(ARCTURUS_CHIP)
 endif
 # the SDK: DARWIN_SDK (as kernel/build.sh takes it), or as hakios lays it out: theos, or on macOS xnu-deps/theos-mac
 SDK       ?= $(abspath $(firstword $(wildcard $(DARWIN_SDK) $(THEOS)/sdks/iPhoneOS16.5.sdk $(HAKIOS)/xnu-deps/theos-mac/sdks/iPhoneOS16.5.sdk $(HOME)/theos/sdks/iPhoneOS16.5.sdk)))
@@ -66,7 +74,7 @@ TESTS     = $(wildcard validation/*_test.cpp) validation/main.cpp
 .PHONY: test tsan asan check ios darwin clean sweep helper helper-test
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
-$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp) $(wildcard validation/fixtures/*.hpp) validation/test.hpp runtime/ca_paths.c runtime/ca_paths.h \
+$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp include/arcturus-engine/*.h) $(wildcard validation/fixtures/*.hpp) validation/test.hpp runtime/ca_paths.c runtime/ca_paths.h \
 		$(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -pthread -o $@ $(HOST) $(TESTS) $(HOSTLIBS)
@@ -101,7 +109,7 @@ ios: out/ios/libarcturus-engine.a out/ios/arcturus-engine-probe
 darwin: ios
 
 # with MESA=1 the compiler goes to the phone too, against the iOS build of Mesa's libraries (IOS_MESA_BUILD, tools/compiler.mk)
-IOS_CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -Werror
+IOS_CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -Werror -DARCTURUS_ENGINE_CHIP=$(ARCTURUS_CHIP)
 IOS_LIBS     =
 ifneq ($(strip $(MESA)),)
 IOS_CXXFLAGS += -DARCTURUS_ENGINE_MESA $(ARCTURUS_ENGINE_IOS_MESA_CXXFLAGS)
@@ -120,7 +128,15 @@ IOS_CXXFLAGS += -DARCTURUS_ENGINE_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'
 endif
 endif
 
-out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/arcturus-engine/*.hpp)
+# The bundle and probe use one fixed output path. Rebuild the core when changing chips or architectures
+# in the same checkout, even if none of the source files changed.
+.PHONY: ios-config
+out/ios/.target: ios-config
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(IOS_ARCH) $(ARCTURUS_CHIP) $(MESA) $(IOS_CACHE_BUILD)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/arcturus-engine/*.hpp include/arcturus-engine/*.h) out/ios/.target
 	@mkdir -p out/ios/obj
 	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done

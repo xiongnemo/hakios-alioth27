@@ -3,7 +3,7 @@
  * out_mb=N). The loader hands what was written to the host after the run ("bench out"), where
  * darwin/tools/bench-out.py makes files of it again: the way off a phone with no network.
  *
- *   to_bench [--wait SECS] DIR...   each regular file directly in each DIR (no deeper), after SECS seconds
+ *   to_bench [--wait SECS] DIR...   regular files in each DIR and its immediate children, after SECS seconds
  *
  * Each file is one record: "RWF1", the name's length (32 bits), the file's (64 bits), the name, the bytes. When the
  * device is full the last record is cut short; the host drops it.
@@ -13,7 +13,9 @@
 #define OUT     "/dev/hakios-out"
 
 static char buf[1 << 16];
-static char names[1 << 16];
+/* Each parent is still walking its batch when scan_dir reads a user's cache. */
+#define SCAN_DEPTH 1
+static _Alignas(struct dirent) char names[SCAN_DEPTH + 1][1 << 16];
 
 static int
 put_file(int out, const char *dir, const char *name, uint64_t *bytes)
@@ -77,9 +79,9 @@ scan_dir(int out, const char *dir, int depth, int *files, uint64_t *bytes)
 	if (dfd < 0) {
 		return -2;
 	}
-	while (!done && (n = getdirentries(dfd, names, sizeof(names), &position)) > 0) {
+	while (!done && (n = getdirentries(dfd, names[depth], sizeof(names[depth]), &position)) > 0) {
 		for (ssize_t at = 0; at < n;) {
-			struct dirent *d = (struct dirent *)(names + at);
+			struct dirent *d = (struct dirent *)(names[depth] + at);
 			struct stat st;
 
 			at += d->d_reclen;
@@ -140,7 +142,7 @@ main(int argc, char **argv, char **envp)
 		return 1;
 	}
 	for (; i < argc; i++) {
-		int r = scan_dir(out, argv[i], 1, &files, &bytes);
+		int r = scan_dir(out, argv[i], SCAN_DEPTH, &files, &bytes);
 
 		if (r == -2) {
 			printf("to_bench: %s: %s\n", argv[i], strerror(errno));

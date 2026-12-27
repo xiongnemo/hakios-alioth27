@@ -104,14 +104,14 @@ struct Stage {
     uint32_t instanceIdRegid; // SYSTEM_VALUE_INSTANCE_ID -> VFD_CONTROL_1.REGID4INST
     uint32_t positionRegid;   // VARYING_SLOT_POS -> the linkage's position entry, VPC_VS_PACK.POSITIONLOC; refused when kRegidNone
     uint32_t pointSizeRegid;  // VARYING_SLOT_PSIZ; refused when valid
-    uint8_t clipMask, cullMask, writesLayer, writesViewport;   // refused when non-zero
+    uint8_t clipMask, cullMask, writesLayer, writesViewport;   // only clip distances are supported here
 
     // --- a fragment stage ---
     uint32_t totalIn;         // fs->total_in: VPC_CNTL_0.NUMNONPOSVAR and .VARYING, SP_FS_CTRL_REG0.VARYING, HLSQ_FS_CNTL_0.VARYINGS, RB_RENDER_CONTROL0.UNK10
     uint32_t fragCoordRegid;  // SYSTEM_VALUE_FRAG_COORD -> HLSQ_CONTROL_4_REG.XYCOORDREGID (ZWCOORDREGID = +2); kRegidNone when unread
     uint8_t fragcoordCompmask;   // GRAS_CNTL.COORD_MASK, RB_RENDER_CONTROL0.COORD_MASK
     uint8_t pad1[3];
-    uint32_t ijRegid[kIjCount];  // SYSTEM_VALUE_BARYCENTRIC_* -> HLSQ_CONTROL_3/4_REG, GRAS_CNTL, RB_RENDER_CONTROL0; sample/centroid ones refused
+    uint32_t ijRegid[kIjCount];  // SYSTEM_VALUE_BARYCENTRIC_* -> HLSQ_CONTROL_3/4_REG, GRAS_CNTL, RB_RENDER_CONTROL0; centroid on single-sample targets
     uint32_t faceRegid;       // SYSTEM_VALUE_FRONT_FACE -> HLSQ_CONTROL_2_REG.FACEREGID, RB_RENDER_CONTROL1.FACENESS
     uint32_t sampleIdRegid, sampleMaskInRegid;   // the sample id read (a stage run once a sample); the mask refused when valid
     uint32_t colorRegid[kMaxColorOutputs];       // FRAG_RESULT_DATA0 + i -> SP_FS_OUTPUT_REG[i].REGID (| HALF_PRECISION when colorHalf)
@@ -139,6 +139,7 @@ struct Linkage {
     uint32_t interpMode[8];   // VPC_VARYING_INTERP_MODE[i]: 2 bits a component at inloc*2, INTERP_FLAT where the FS input is flat; else 0 (smooth)
     uint32_t psReplMode[8];   // VPC_VARYING_PS_REPL_MODE[i]: zeros (no point sprites); written as fd6 writes them, all eight
     uint32_t mrtComponents;   // SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS: 0xf per colour output written
+    uint32_t clipLoc[2] = {0xff, 0xff}; // VPC_VS_CLIP_CNTL: distances 0..3 and 4..7, after position and point size
     uint32_t psizeLoc = 0xff; // VPC_VS_PACK.PSIZELOC: the VS's [[point_size]], linked after the position (0xff: none written)
 };
 
@@ -218,6 +219,13 @@ struct VertexLayout {
 struct VertexDescriptor {
     VertexAttribute attributes[kMaxVertexAttributes];
     VertexLayout layouts[kMaxVertexBuffers];
+    // The shader's input type comes from AIR, independently of the descriptor's format in memory.
+    uint32_t floatInputs = 0;
+    bool floatInput(uint32_t loc) const { return loc < kMaxVertexAttributes && (floatInputs & (1u << loc)) != 0; }
+    bool canFetch(uint32_t loc, VertexFormat format) const {
+        // Only 8- and 16-bit integer components widen to float. Int..UInt4 are the 32-bit integer formats.
+        return !floatInput(loc) || format < VertexFormat::kInt || format > VertexFormat::kUInt4;
+    }
 };
 
 // MTLRenderPipelineColorAttachmentDescriptor's blend state for attachment 0, Metal's numbers: MTLBlendOperation (Add 0,
@@ -314,6 +322,8 @@ struct RenderPass {
     LoadAction stencilLoad = LoadAction::kDontCare;
     StoreAction stencilStore = StoreAction::kDontCare;
     uint32_t clearStencil = 0;
+    // Stencil8 has a private D32S8 backing. Only its S8 plane may be paired with a separate D32 attachment.
+    bool standaloneStencil = false;
 };
 
 // MTLDepthStencilDescriptor's depth half, the encoder's state each draw reads: COMPARE an MTLCompareFunction (Never 0,
@@ -342,6 +352,7 @@ struct Draw {
     Primitive primitive = Primitive::kTriangle;  // step one: kTriangle and kTriangleStrip (DI_PT_TRILIST / DI_PT_TRISTRIP)
     uint32_t cullMode = 0;                       // MTLCullMode: None 0, Front 1, Back 2
     uint32_t winding = 0;                        // MTLWinding, the front face's: Clockwise 0, CounterClockwise 1 (in Metal's y-up NDC)
+    uint32_t depthClipMode = 0;                  // MTLDepthClipMode: Clip 0, Clamp 1
     uint32_t vertexStart = 0;                    // VFD_INDEX_OFFSET: added to vertex_id by VFD_ADD_OFFSET.VERTEX (the static table)
     uint32_t vertexCount = 0;                    // CP_DRAW_INDX_OFFSET's NUM_INDICES (the index count of an indexed draw); 0 refused
     uint32_t instanceCount = 1;                  // NUM_INSTANCES, 1 or more
@@ -372,6 +383,7 @@ struct Draw {
     uint32_t visibilityMode = 0;
     uint64_t visibilityOffset = 0;
     bool visibilityReset = false;
+    uint64_t passSelection = 0;                   // optional pass log only, never used for encoding
 };
 
 namespace render {
@@ -674,14 +686,18 @@ struct BlitRect {
     uint32_t x = 0, y = 0, w = 0, h = 0;
 };
 
+// Buffer transfers select exactly one plane of a combined depth/stencil texture.
+// Ordinary texture copies select both planes and use neither plane as a colour format.
+enum class BlitPlane : uint8_t { kAll, kDepth, kStencil };
+
 // The 2D engine's copy, a pass of its own: rectangle S of SRC's mip level SL into rectangle D of DST's level DL, the two
 // of one pixel format (the sRGB pair counts as one), through turnip's r2d path (r2d_setup_common, r2d_src, r2d_dst,
 // r2d_coords, r2d_run). The same size is a copy texel for texel; another size a scale, LINEAR filtering it (FILTER in
 // SP_PS_2D_SRC_INFO, tu6_blit_image) or not; an sRGB format so filtered is filtered in linear space, as Metal's
-// generateMipmaps does it, and an unfiltered copy moves the stored bytes. False with *why: a level or a rectangle outside the texture, a depth
-// texture, another format, a linear scale of an integer format, a texture copied into the very rectangle it is read from.
+// generateMipmaps does it, and an unfiltered copy moves the stored bytes. D32S8 copies are unscaled and unfiltered.
+// False with *why for invalid levels, rectangles, formats, filtering or overlapping regions.
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
-                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o = Options{});
+                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o = Options{}, BlitPlane plane = BlitPlane::kAll);
 
 // LENGTH bytes from GPU address FROM to TO, at any alignment, by the 2D engine: what the command processor, which moves
 // words, cannot do (turnip's copy_buffer with a block of one byte). Each piece is one row of R8_UNORM texels -- the

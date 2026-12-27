@@ -448,7 +448,12 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         }
         p = handProgram();
         p.vs.clipMask = 1;
-        refused(r, p, pass, d, "hand_vs writes clip or cull distances: not served");
+        refused(r, p, pass, d, "the vertex clip mask has no matching full-precision output");
+        p.vs.outputs[p.vs.numOutputs++] = StageOutput{17, 4, 1, 0};
+        refused(r, p, pass, d, "the vertex clip mask has no matching full-precision output");
+        p = handProgram();
+        p.vs.cullMask = 1;
+        refused(r, p, pass, d, "hand_vs writes cull distances: not served");
         p = handProgram();
         p.vs.writesLayer = 1;
         refused(r, p, pass, d, "hand_vs writes a layer or viewport index: not served");
@@ -529,8 +534,8 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
             CHECK(sid.reg(REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL) & A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID);
         }
         p = handProgram();
-        p.fs.ijRegid[a6xx::IJ_PERSP_CENTROID] = regid(1, 0);
-        refused(r, p, pass, d, "hand_fs reads centroid or per-sample barycentrics: no multisampling is served");
+        p.fs.ijRegid[a6xx::IJ_PERSP_SAMPLE] = regid(1, 0);
+        refused(r, p, pass, d, "hand_fs reads per-sample barycentrics: not served");
         p = handProgram();
         p.fs.perSamp = 1;   // served: PER_SAMP_MODE in both sample registers, the fragment coordinate at the sample
         {
@@ -697,11 +702,11 @@ TEST(render_encodes_the_first_triangles_registers) {
     CHECK_EQ(e.reg(REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR), uint32_t(border));
     CHECK_EQ(e.reg(REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR + 1), uint32_t(border >> 32));
     CHECK_EQ(e.reg(REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR), uint32_t(border));
-    // RB_CCU_CNTL 0x10000000 right after a WFI
+    // RB_CCU_CNTL 0x10000000 right after a WFI (the A650's three CCUs: 0x18000000)
     {
         size_t ccu = e.findReg(REG_A6XX_RB_CCU_CNTL);
         CHECK(ccu != size_t(-1));
-        CHECK_EQ(w[ccu], 0x10000000u);
+        CHECK_EQ(w[ccu], ARCTURUS_ENGINE_CHIP == 635 ? 0x10000000u : 0x18000000u);
         pm4::Header before = pm4::decode(w[ccu - 2]);
         CHECK(before.kind == pm4::Header::kCommand && before.opcode == pm4::kWaitForIdle && before.count == 0);
     }
@@ -856,7 +861,8 @@ TEST(render_encodes_the_first_triangles_registers) {
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POINT_MINMAX), 0xffc00001u);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POINT_SIZE), 0x10u);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_POLY_OFFSET_OFFSET_CLAMP), 0u);
-    CHECK_EQ(e.reg(REG_A6XX_RB_UNKNOWN_8A30), 0u);
+    // (only on a chip with has_legacy_pipeline_shading_rate: the A650 has not got it, and nothing writes them)
+    CHECK_EQ(e.reg(REG_A6XX_RB_UNKNOWN_8A30), a6xx::kHasLegacyPipelineShadingRate ? 0u : Encoded::kNone);
     CHECK_EQ(e.reg(REG_A6XX_GRAS_SC_CNTL), 2u);
     CHECK_EQ(e.reg(REG_A6XX_PC_PRIMITIVE_CNTL_0), 0u);
     // the viewport: offsets 32, x scale 32, y scale MINUS 32 (Metal's orientation: the probe's orientation line decides),
@@ -939,6 +945,34 @@ TEST(render_encodes_the_first_triangles_registers) {
     }
 }
 
+// One or two distances occupy the low vector. Six use both vectors. All three units must agree on the mask
+// and the next regular draw must clear it (covered by the position-only register checks above).
+TEST(render_encodes_clip_distances_in_vpc_gras_and_pc) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    for (unsigned count : {1u, 2u, 6u, 8u}) {
+        auto p = handProgram();
+        const uint32_t mask = (1u << count) - 1;
+        p.vs.clipMask = uint8_t(mask);
+        p.vs.k.maxReg = 3;
+        p.vs.outputs[p.vs.numOutputs++] = StageOutput{17, 8, 0, 0};
+        if (count > 4) p.vs.outputs[p.vs.numOutputs++] = StageOutput{18, 12, 0, 0};
+        Encoded e(r, p, pass, wholeDraw(3));
+        CHECK(e.ok);
+        const uint32_t clip = mask | (4u << 8) | ((count > 4 ? 8u : 0xffu) << 16);
+        CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL), clip);
+        CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL_V2), clip);
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_VS_CL_CNTL), mask);
+        CHECK_EQ(e.reg(REG_A6XX_PC_VS_OUT_CNTL), (mask << 16) | (4u + count));
+        CHECK_EQ(e.reg(regSpVsVpcDstReg(0)), count > 4 ? 0x00080400u : 0x00000400u);
+        CHECK_EQ(e.reg(regSpVsOutReg(0)), 0x00080f01u | ((mask & 0xf) << 24));
+        if (count > 4) CHECK_EQ(e.reg(regSpVsOutReg(1)), 0x0cu | ((mask >> 4) << 8));
+    }
+}
+
 TEST(render_encodes_the_varying_link_of_tri_color) {
     // pair 2's numbers from air-vs-fs.md worked by hand over the fixtures' tables: the FS's VAR0 at inloc 0 takes the VS's
     // r4.y (0x11), the position r3.y (0x0d) is appended at location 4, stride 8; the FS reads the perspective pixel
@@ -1005,7 +1039,7 @@ TEST(render_options_switch_each_group_and_each_alternative) {
         CHECK_EQ(e.find(CP_SET_DRAW_STATE), size_t(-1));
         CHECK_EQ(e.reg(REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR), Encoded::kNone);
         CHECK_EQ(e.writes(REG_A6XX_RB_ALPHA_CONTROL), 1u);   // blendZsa's alone
-        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), 0x10000000u);   // ccuCntl is its own group
+        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), ARCTURUS_ENGINE_CHIP == 635 ? 0x10000000u : 0x18000000u);   // ccuCntl is its own group
         CHECK(e.stream.size() < whole.stream.size());
     }
     {
@@ -1015,7 +1049,7 @@ TEST(render_options_switch_each_group_and_each_alternative) {
     }
     {
         Encoded e = with([](render::Options& o) { o.ccuConcurrentResolve = true; });
-        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), 0x10000004u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), ARCTURUS_ENGINE_CHIP == 635 ? 0x10000004u : 0x18000004u);
     }
     {
         Encoded e = with([](render::Options& o) { o.passBegin = false; });
@@ -1078,7 +1112,8 @@ TEST(render_options_switch_each_group_and_each_alternative) {
         CHECK_EQ(e.findLoad(CP_LOAD_STATE6_GEOM, ST6_SHADER, SB6_VS_SHADER), size_t(-1));
         CHECK(e.findLoad(CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER) != size_t(-1));
         Encoded f = with([](render::Options& o) { o.programFs = false; });
-        CHECK_EQ(f.reg(REG_A6XX_SP_FS_CTRL_REG0), Encoded::kNone);
+        // (a chip with the early preamble, the A650, has the batch start write it 0: fd6_emit.cc:1079-1081)
+        CHECK_EQ(f.reg(REG_A6XX_SP_FS_CTRL_REG0), a6xx::kHasEarlyPreamble ? 0u : Encoded::kNone);
         CHECK_EQ(f.findLoad(CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER), size_t(-1));
     }
     {
@@ -1295,7 +1330,9 @@ TEST(a_draw_of_tri_flat_holds_together_and_the_fake_does_not_rasterize_it) {
         CHECK_EQ(d.windowScissor[i], 0u);
         CHECK_EQ(d.screenScissor[i], 0u);
         CHECK_EQ(d.viewportScissor[i], 0u);
-        CHECK_EQ(d.windowScissor[2 + i], 63u);
+        // (the window of a tile is its whole bin: 64 wide on the A635, 96 on the A650, past the target's edge as
+        // turnip's are; what is drawn stops at the screen scissor)
+        CHECK_EQ(d.windowScissor[2 + i], ARCTURUS_ENGINE_CHIP == 635 || i == 1 ? 63u : 95u);
         CHECK_EQ(d.screenScissor[2 + i], 63u);
         CHECK_EQ(d.viewportScissor[2 + i], 63u);
     }
@@ -1899,7 +1936,8 @@ TEST(the_fake_refuses_a_draw_with_msaa_without_the_ccu_cntl_or_without_its_flush
         Twin w;
         size_t ccu = w.e.findReg(REG_A6XX_RB_CCU_CNTL);
         w.words[ccu - 2] = pm4::type7(pm4::kNop, 0);   // the WFI before it, gone
-        CHECK(has(w.fault(), "RB_CCU_CNTL (0x10000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"));
+        CHECK(has(w.fault(), ARCTURUS_ENGINE_CHIP == 635 ? "RB_CCU_CNTL (0x10000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"
+                                              : "RB_CCU_CNTL (0x18000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"));
     }
     {
         Twin w;
@@ -2218,7 +2256,7 @@ TEST(a_stage_that_wants_private_memory_gets_the_queues) {
     CHECK(scratch != nullptr);
     CHECK_EQ(pm.perFiber, 512u);
     CHECK_EQ(pm.perSp, 512u * 4096u);
-    CHECK_EQ(scratch->length(), 2ull * 512u * 4096u);
+    CHECK_EQ(scratch->length(), (ARCTURUS_ENGINE_CHIP == 635 ? 2ull : 3ull) * 512u * 4096u);   // (per SP, times its SPs: 2, the A650's 3)
     Bindings fsb;
     fsb.privateMemory = pm;
     Encoded e(r, p, pass, wholeDraw(3), render::Options{}, Bindings{}, fsb);
@@ -2395,6 +2433,63 @@ TEST(each_vertex_format_family_decodes_as_metal_names_it) {
     }
 }
 
+TEST(vertex_integer_widening_depends_on_each_shader_input_and_not_the_storage_format_alone) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    std::string why;
+    const uint16_t indices[] = {0, 1, 2};
+    auto ib = newBuffer(*r.gpu, sizeof indices, &why);
+    CHECK(ib != nullptr);
+    if (ib) memcpy(ib->contents(), indices, sizeof indices);
+    auto vb = newBuffer(*r.gpu, 3 * 16, &why);
+    Bindings vsb;
+    vsb.buffers = {Binding{vb.get(), 0}};
+    struct Case {
+        VertexFormat format;
+        a6xx_format fmt;
+    };
+    const Case cases[] = {
+        {VertexFormat::kUChar2, FMT6_8_8_UINT}, {VertexFormat::kChar2, FMT6_8_8_SINT},
+        {VertexFormat::kUShort2, FMT6_16_16_UINT}, {VertexFormat::kShort2, FMT6_16_16_SINT},
+        {VertexFormat::kUChar4, FMT6_8_8_8_8_UINT}, {VertexFormat::kChar4, FMT6_8_8_8_8_SINT},
+        {VertexFormat::kUShort4, FMT6_16_16_16_16_UINT}, {VertexFormat::kShort4, FMT6_16_16_16_16_SINT},
+        {VertexFormat::kUChar, FMT6_8_UINT}, {VertexFormat::kShort3, FMT6_16_16_16_SINT},
+    };
+    Program p = attrProgram();
+    auto& vd = p.vertexDescriptor;
+    vd.layouts[0].stride = 16;
+    for (const Case& c : cases) {
+        vd.attributes[0].format = vd.attributes[1].format = c.format;
+        for (uint32_t mask : {0u, 1u, 2u, 3u}) {
+            vd.floatInputs = mask;
+            for (bool indexed : {false, true}) {
+                Draw dr = wholeDraw(3);
+                if (indexed) dr.indexBuffer = ib.get();
+                Encoded e(r, p, pass, dr, render::Options{}, vsb);
+                CHECK(e.ok);
+                for (uint32_t i = 0; i < 2; ++i) {
+                    const uint32_t want = vfdDecodeInstr(0, i * 8, false, c.fmt, WZYX, false) |
+                                          (mask & (1u << i) ? A6XX_VFD_DECODE_INSTR_FLOAT : 0u);
+                    CHECK_EQ(e.reg(regVfdDecodeInstr(i)), want);
+                }
+            }
+        }
+    }
+    vd.attributes[1].format = VertexFormat::kUChar4Normalized;
+    Encoded normalized(r, p, pass, wholeDraw(3), render::Options{}, vsb);
+    CHECK(normalized.ok);
+    CHECK_EQ(normalized.reg(regVfdDecodeInstr(1)), vfdDecodeInstr(0, 8, false, FMT6_8_8_8_8_UNORM, WZYX, true));
+    for (VertexFormat f : {VertexFormat::kInt, VertexFormat::kUInt2}) {
+        vd.attributes[1].format = f;
+        Encoded bad(r, p, pass, wholeDraw(3), render::Options{}, vsb);
+        CHECK(!bad.ok);
+        CHECK(has(bad.error, "32-bit integer format"));
+    }
+}
+
 TEST(a_draw_refuses_a_vertex_fetch_it_cannot_serve_by_name) {
     Rig r;
     auto t = target(r);
@@ -2474,6 +2569,17 @@ RenderPass clearPass(const Texture* t, double r, double g, double b, double a) {
 }
 }  // namespace
 
+static uint32_t lastBlitReg(const pm4::Stream& st, uint32_t reg) {
+    uint32_t v = 0xdeadbeef;
+    const auto& w = st.words();
+    for (size_t i = 0; i < w.size();) {
+        pm4::Header h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kRegisters && reg >= h.reg && reg < h.reg + h.count) v = w[i + 1 + (reg - h.reg)];
+        i += 1 + h.count;
+    }
+    return v;
+}
+
 // a copy turned by a quarter: RB_2D_BLIT_CNTL and GRAS_2D_BLIT_CNTL carry the a6xx_rotation in bits 0..2, the
 // destination is the source's sides swapped, and a destination of the source's own size (a scale, turned) is refused
 TEST(a_turned_copy_sets_the_2d_rotation_and_takes_the_sides_swapped) {
@@ -2493,25 +2599,15 @@ TEST(a_turned_copy_sets_the_2d_rotation_and_takes_the_sides_swapped) {
     CHECK(src != nullptr && dst != nullptr && same != nullptr);
     if (src == nullptr || dst == nullptr || same == nullptr) return;
     auto table = newBuffer(*r.gpu, render::kTableBytes, &why);
-    auto lastReg = [](const pm4::Stream& st, uint32_t reg) {
-        uint32_t v = 0xdeadbeef;
-        const auto& w = st.words();
-        for (size_t i = 0; i < w.size();) {
-            pm4::Header h = pm4::decode(w[i]);
-            if (h.kind == pm4::Header::kRegisters && reg >= h.reg && reg < h.reg + h.count) v = w[i + 1 + (reg - h.reg)];
-            i += 1 + h.count;
-        }
-        return v;
-    };
     for (uint32_t rot : {1u, 3u}) {
         render::Options o;
         o.rotate2d = rot;
         pm4::Stream st;
         CHECK(render::encodeBlit(st, *src, 0, render::BlitRect{0, 0, 64, 32}, *dst, 0, render::BlitRect{0, 0, 32, 64}, false, table->gpuAddress(),
                                  static_cast<uint8_t*>(table->contents()), &why, o));
-        CHECK_EQ(lastReg(st, REG_A6XX_RB_2D_BLIT_CNTL) & 7u, rot);
-        CHECK_EQ(lastReg(st, REG_A6XX_GRAS_2D_BLIT_CNTL) & 7u, rot);
-        CHECK_EQ(lastReg(st, REG_A6XX_GRAS_2D_DST_BR), (63u << 16) | 31u);
+        CHECK_EQ(lastBlitReg(st, REG_A6XX_RB_2D_BLIT_CNTL) & 7u, rot);
+        CHECK_EQ(lastBlitReg(st, REG_A6XX_GRAS_2D_BLIT_CNTL) & 7u, rot);
+        CHECK_EQ(lastBlitReg(st, REG_A6XX_GRAS_2D_DST_BR), (63u << 16) | 31u);
         pm4::Stream bad;
         CHECK(!render::encodeBlit(bad, *src, 0, render::BlitRect{0, 0, 64, 32}, *same, 0, render::BlitRect{0, 0, 64, 32}, false, table->gpuAddress(),
                                   static_cast<uint8_t*>(table->contents()), &why, o));
@@ -2519,7 +2615,108 @@ TEST(a_turned_copy_sets_the_2d_rotation_and_takes_the_sides_swapped) {
     pm4::Stream plain;
     CHECK(render::encodeBlit(plain, *src, 0, render::BlitRect{0, 0, 64, 32}, *same, 0, render::BlitRect{0, 0, 64, 32}, false, table->gpuAddress(),
                              static_cast<uint8_t*>(table->contents()), &why, render::Options{}));
-    CHECK_EQ(lastReg(plain, REG_A6XX_RB_2D_BLIT_CNTL) & 7u, 0u);
+    CHECK_EQ(lastBlitReg(plain, REG_A6XX_RB_2D_BLIT_CNTL) & 7u, 0u);
+}
+
+// The fake does not implement depth/stencil tiling. Check the packet stream,
+// in particular that an S8 plane is read at its actual address and pitch.
+TEST(only_a_stencil_plane_to_uint_buffer_rows_uses_the_tiled_2d_readback) {
+    using namespace a6xx;
+    Rig r;
+    std::string why;
+    TextureDesc ds;
+    ds.width = ds.height = 32;
+    ds.format = PixelFormat::kDepth32FloatStencil8;
+    ds.usage = kTextureUsageRenderTarget;
+    auto backing = Texture::make(*r.gpu, ds, &why);
+    CHECK(backing != nullptr);
+    if (!backing) return;
+    auto src = Texture::view(backing, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why);
+    auto bytes = newBuffer(*r.gpu, 4096, &why);
+    auto table = newBuffer(*r.gpu, render::kTableBytes, &why);
+    TextureDesc row = ds;
+    row.format = PixelFormat::kR8Uint;
+    auto rows = Texture::overBuffer(bytes, 64, 64, row, &why);
+    CHECK(!Texture::overBuffer(bytes, 64, 32, row, &why));
+    auto ordinary = Texture::make(*r.gpu, row, &why);
+    row.format = PixelFormat::kR8Unorm;
+    auto wrong = Texture::overBuffer(bytes, 64, 64, row, &why);
+    CHECK(src && rows && ordinary && wrong && table);
+    if (!src || !rows || !ordinary || !wrong || !table) return;
+    const render::BlitRect all{0, 0, 32, 32};
+    pm4::Stream stream;
+    auto encode = [&](const Texture& from, const Texture& to, bool linear = false, uint32_t width = 32) {
+        stream.clear();
+        return render::encodeBlit(stream, from, 0, all, to, 0, render::BlitRect{0, 0, width, 32}, linear,
+                                  table->gpuAddress(), static_cast<uint8_t*>(table->contents()), &why, render::Options{});
+    };
+    CHECK(encode(*src, *rows));
+    const uint32_t info = lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_INFO);
+    CHECK_EQ((info & A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) >> A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, TILE6_3);
+    CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK, FMT6_8_UINT);
+    CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_FLAGS, 0u);
+    CHECK_EQ(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_PITCH), sp2dSrcPitch(128));
+    CHECK_EQ(uint64_t(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC)) | (uint64_t(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC + 1)) << 32),
+             backing->gpuAddress() + backing->stencilOffset());
+    CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_INFO), rb2dDstInfo(FMT6_8_UINT, TILE6_LINEAR, WZYX, false));
+    CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_PITCH), A6XX_RB_2D_DST_PITCH(64));
+    CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_BLIT_CNTL), rb2dBlitCntlCopy(FMT6_8_UINT, R2D_INT8));
+    CHECK(!encode(*backing, *rows));
+    CHECK(!encode(*src, *wrong));
+    CHECK(!encode(*src, *ordinary));
+    CHECK(!encode(*src, *rows, true));
+    CHECK(!encode(*src, *rows, false, 31));
+    CHECK(!encode(*rows, *src));
+    // An ordinary R8Uint texture retains its linear byte-copy encoding.
+    CHECK(encode(*ordinary, *rows));
+    CHECK_EQ(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_INFO), sp2dSrcInfo(FMT6_8_UNORM, WZYX, false, false));
+}
+
+// A logical round trip cannot detect a pair of wrong but matching tilings. Inspect both R2D
+// commands independently, with dimensions chosen to give the two textures different pitches.
+TEST(d32s8_region_copy_uses_both_tiled_addresses_and_pitches) {
+    using namespace a6xx;
+    Rig r;
+    auto from = target(r, 8, 4, 5, PixelFormat::kDepth32FloatStencil8);
+    auto to = target(r, 170, 65, 5, PixelFormat::kDepth32FloatStencil8);
+    std::string why;
+    auto table = newBuffer(*r.gpu, render::kTableBytes, &why);
+    CHECK(from && to && table);
+    if (!from || !to || !table) return;
+    pm4::Stream stream, state;
+    auto encode = [&](render::BlitRect dest, bool linear = false) {
+        stream.clear();
+        return render::encodeBlit(stream, *from, 0, {1, 1, 5, 2}, *to, 0, dest, linear, table->gpuAddress(),
+                                  static_cast<uint8_t*>(table->contents()), &why);
+    };
+    CHECK(!encode({2, 2, 5, 2}, true));
+    CHECK(!encode({2, 2, 4, 2}));
+    CHECK(!encode({166, 2, 5, 2}));
+    CHECK(encode({2, 2, 5, 2}));
+    const auto& words = stream.words();
+    unsigned count = 0;
+    auto address = [&](uint32_t reg) { return lastBlitReg(state, reg) | (uint64_t(lastBlitReg(state, reg + 1)) << 32); };
+    for (size_t i = 0; i < words.size();) {
+        const auto h = pm4::decode(words[i]);
+        if (h.kind == pm4::Header::kRegisters) state.registers(h.reg, &words[i + 1], h.count);
+        if (h.kind == pm4::Header::kCommand && h.opcode == CP_BLIT) {
+            const bool s8 = count++ == 1;
+            const auto fmt = s8 ? FMT6_8_UINT : FMT6_32_FLOAT;
+            const auto info = lastBlitReg(state, REG_A6XX_SP_PS_2D_SRC_INFO);
+            CHECK_EQ((info & A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) >> A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, TILE6_3);
+            CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK, fmt);
+            CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_FLAGS, 0u);
+            CHECK_EQ(lastBlitReg(state, REG_A6XX_RB_2D_DST_INFO), rb2dDstInfo(fmt, TILE6_3, WZYX, false));
+            CHECK_EQ(lastBlitReg(state, REG_A6XX_RB_2D_BLIT_CNTL), rb2dBlitCntlCopy(fmt, s8 ? R2D_INT8 : R2D_FLOAT32));
+            CHECK_EQ(address(REG_A6XX_SP_PS_2D_SRC), from->gpuAddress() + (s8 ? from->stencilOffset() : 0));
+            CHECK_EQ(address(REG_A6XX_RB_2D_DST), to->gpuAddress() + (s8 ? to->stencilOffset() : 0));
+            CHECK_EQ(lastBlitReg(state, REG_A6XX_SP_PS_2D_SRC_PITCH), sp2dSrcPitch(s8 ? 128 : 256));
+            CHECK_EQ(lastBlitReg(state, REG_A6XX_RB_2D_DST_PITCH), A6XX_RB_2D_DST_PITCH(s8 ? 256 : 768));
+            state.clear();
+        }
+        i += 1 + h.count;
+    }
+    CHECK_EQ(count, 2u);
 }
 
 TEST(a_clear_fills_the_target_through_the_2d_engine_before_the_draw) {
@@ -2575,6 +2772,27 @@ TEST(a_clear_fills_the_target_through_the_2d_engine_before_the_draw) {
     CHECK_EQ(r.fake->stats().fills, 1u);
 }
 
+TEST(integer_varying_draw_accepts_a_half_clear_on_rgba32) {
+    for (auto format : {PixelFormat::kRGBA32Sint, PixelFormat::kRGBA32Uint}) {
+        Rig r;
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, format);
+        if (!t) { CHECK(false); continue; }
+        seed(*t);
+        Program p = handProgram();
+        p.fs.outputs[0].pad = kElemUint;  // AIR classifies integer FS outputs together
+        render::Options sysmem;
+        sysmem.gmem = false;
+        auto cb = drawOnce(r, p, clearPass(t.get(), 0.5, 0.5, 0.5, 0.5), wholeDraw(), sysmem);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        // The model executes the clear and validates the draw packets.
+        const uint8_t zero[16] = {};
+        CHECK(allPixels(*t, zero, 16));
+        CHECK_EQ(r.fake->stats().fills, 1u);
+        CHECK_EQ(r.fake->stats().draws, 1u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
 TEST(a_clear_packs_the_colour_as_each_format_holds_it) {
     struct Case {
         PixelFormat format;
@@ -2598,6 +2816,9 @@ TEST(a_clear_packs_the_colour_as_each_format_holds_it) {
         {PixelFormat::kRGBA32Float, {1.5, -0.0, 0.0, 1.0}, 16, {0, 0, 0xc0, 0x3f, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0x80, 0x3f}},
         {PixelFormat::kR32Uint, {7.0, 0.0, 0.0, 0.0}, 4, {7, 0, 0, 0}},
         {PixelFormat::kRGBA32Uint, {1.0, 2.0, 4294967295.0, 0.0}, 16, {1, 0, 0, 0, 2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0}},
+        {PixelFormat::kRGBA32Uint, {0.5, 1.75, -4.0, 4294967296.0}, 16, {0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}},
+        {PixelFormat::kRGBA32Sint, {-3.75, 0.5, -2147483649.0, 2147483648.0}, 16,
+         {0xfd, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0xff, 0xff, 0x7f}},
     };
     for (const Case& c : cases) {
         Rig r;
@@ -2871,6 +3092,108 @@ TEST(a_command_buffer_counts_its_passes_and_draws) {
     CHECK_EQ(c.draws, 3u);
     CHECK_EQ(c.copies, 1u);
     CHECK_EQ(c.dispatches, 0u);
+}
+
+// Logging a sysmem or tiled draw must leave a normally profiled stream
+// unchanged. A fake CP advances one tick per counter store.
+TEST(pass_log_reports_a_fence_and_complete_intervals_without_draw_waits) {
+    for (bool gmem : {false, true}) {
+        Rig r;
+        auto t = target(r), u = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        std::vector<std::string> lines;
+        auto collect = [](const char* line, void* p) {
+            static_cast<std::vector<std::string>*>(p)->emplace_back(line);
+            return 1;
+        };
+        size_t words = 0;
+        for (unsigned run = 0; run < 3; run++) {
+            auto cb = r.queue->commandBuffer();
+            cb->setProfile(true);
+            cb->setGmem(gmem);
+            if (run) cb->enablePassLog(run == 1 ? 64 : 80, 64);
+            CHECK(cb->draw(flatProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}));
+            CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
+            CHECK(cb->blit(*t, 0, render::BlitRect{0, 0, 16, 16}, *u, 0, render::BlitRect{0, 0, 16, 16}, false));
+            cb->logPasses(0, 0, collect, &lines);
+            CHECK(lines.empty());
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, gmem ? 1u : 0u);
+            CHECK(cb->drawTimes().empty());
+            if (run == 0) words = cb->streamWords();
+            CHECK_EQ(cb->streamWords(), words);
+            cb->logPasses(1, 0, collect, &lines);
+            cb->logPasses(0, 3, collect, &lines);
+            CHECK(lines.empty());
+            cb->logPasses(0, 0, collect, &lines);
+            CHECK_EQ(lines.size(), run == 1 ? size_t(1) : size_t(0));
+            if (lines.empty()) continue;
+            const std::string& log = lines[0];
+            CHECK(log.find(gmem ? " gmem tiles=1" : " sysmem tiles=0") != std::string::npos);
+            CHECK(log.find("draw 64x64") != std::string::npos);
+            CHECK(log.find("0:tri_flat/") != std::string::npos);
+            CHECK(log.find("1:tri_flat/") != std::string::npos);
+            CHECK(log.find("/6v/64x64") != std::string::npos);
+            unsigned f = 0;
+            unsigned long long s = 0, e = 0, start = 0, end = 0;
+            CHECK_EQ(sscanf(log.c_str(), "passlog: f=%u cb=%llu-%llu", &f, &s, &e), 3);
+            CHECK_EQ(f, cb->fenceNumber());
+            const char* at = strstr(log.c_str(), " p=0/2 pt=");
+            CHECK(at && sscanf(at, " p=0/2 pt=%llu-%llu", &start, &end) == 2);
+            CHECK(s && start == s + 1 && end == start + 1 && e == end + 3);
+            lines.clear();
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+TEST(pass_log_bounds_labels_and_stops_when_the_sink_is_full) {
+    Rig r;
+    auto t = target(r), u = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    auto cb = r.queue->commandBuffer();
+    cb->enablePassLog(0, 0);
+    Program p = flatProgram();
+    std::string longName = "test\n/" + std::string(200, 'x');
+    p.name = longName.c_str();
+    for (unsigned i = 0; i < 32; i++) CHECK(cb->draw(p, pass, wholeDraw(6), Bindings{}, Bindings{}));
+    CHECK(cb->blit(*t, 0, render::BlitRect{0, 0, 16, 16}, *u, 0, render::BlitRect{0, 0, 16, 16}, false));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    unsigned n = 0;
+    cb->logPasses(0, 0, [](const char* s, void* ptr) {
+        CHECK(strlen(s) < 880 && !strchr(s, '\n') && strstr(s, "0:test__"));
+        CHECK(strstr(s, "~/") && strstr(s, "omitted="));
+        ++*static_cast<unsigned*>(ptr);
+        return 0;
+    }, &n);
+    CHECK_EQ(n, 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+TEST(pass_log_discards_the_shared_tail_after_profile_overflow) {
+    Rig r;
+    auto t = target(r), u = target(r);
+    auto cb = r.queue->commandBuffer();
+    cb->enablePassLog(0, 0);
+    for (unsigned i = 0; i < CommandBuffer::kMaxProfiled + 2; ++i)
+        CHECK(cb->blit(*t, 0, render::BlitRect{0, 0, 16, 16}, *u, 0, render::BlitRect{0, 0, 16, 16}, false));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    unsigned n = 0;
+    cb->logPasses(0, 0, [](const char* s, void* ptr) {
+        CHECK(strstr(s, " copy 16x16 - tiles=0 draws=0"));
+        ++*static_cast<unsigned*>(ptr);
+        return 1;
+    }, &n);
+    CHECK_EQ(n, CommandBuffer::kMaxProfiled - 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
 // Profiling: a stamp at each pass's start and after its tail. The buffer still completes on the fake, and the passes
@@ -3749,6 +4072,38 @@ TEST(a_depth32float_texture_is_tiled_and_an_attachment_only) {
             CHECK_EQ(uint64_t(c.dword[4]), uint64_t(uint32_t(sd->gpuAddress())));
         }
     }
+}
+
+TEST(depth_clamp_keeps_both_z_planes_and_resets_to_clip_on_the_next_draw) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto d = depthTarget(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Draw dr = wholeDraw();
+    dr.viewport.znear = 0.75;  // reversed depth, sorted only for the clamp registers
+    dr.viewport.zfar = 0.25;
+    for (bool attached : {false, true}) {
+        pass.depth = attached ? d.get() : nullptr;
+        dr.depth = DepthState{7, attached};  // Always, write when attached, as in the far-plane probe
+        for (uint32_t mode : {0u, 1u, 0u}) {
+            dr.depthClipMode = mode;
+            Encoded e(r, flatProgram(), pass, dr);
+            CHECK(e.ok);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_CNTL), mode ? 0xe6u : 0xc0u);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_Z_CLAMP_MIN), fui(0.25f));
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_CL_Z_CLAMP_MAX), fui(0.75f));
+            CHECK_EQ(e.reg(REG_A6XX_RB_Z_CLAMP_MIN), fui(0.25f));
+            CHECK_EQ(e.reg(REG_A6XX_RB_Z_CLAMP_MAX), fui(0.75f));
+            CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_CNTL), attached ? (mode ? 0x7fu : 0x5fu) : 0u);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_DEPTH_CNTL), attached ? 1u : 0u);
+        }
+    }
+    dr.depthClipMode = 2;
+    Encoded bad(r, flatProgram(), pass, dr);
+    CHECK(!bad.ok);
+    expectRefusal(bad.error, "depth clip mode 2: MTLDepthClipMode is Clip 0 or Clamp 1");
 }
 
 TEST(a_draw_tests_and_writes_depth_through_its_attachment) {
@@ -4795,6 +5150,99 @@ TEST(a_draw_writes_two_colour_targets_each_into_its_own_attachment) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// Packet-level regression for a three-target path renderer. Use the fetch fixture's code and synthetic
+// stage metadata: this checks descriptor routing and precision, without executing any shader instructions.
+TEST(mixed_float_framebuffer_fetch_uses_each_targets_slot_mask_and_precision) {
+    using namespace a6xx;
+    Rig r;
+    auto a = target(r, 128, 128, kTextureUsageRenderTarget, PixelFormat::kRGBA16Float);
+    auto b = target(r, 128, 128, kTextureUsageRenderTarget, PixelFormat::kRG32Float);
+    auto c = target(r, 128, 128, kTextureUsageRenderTarget, PixelFormat::kRGBA16Float);
+    RenderPass pass;
+    pass.color0 = a.get();
+    pass.more[0].texture = b.get();
+    pass.more[1].texture = c.get();
+    Program p{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "mixed_fetch"};
+    p.moreBlend[0].writeMask = 0xc;   // Metal red and green
+    Stage& fs = p.fs;
+    fs.k.maxHalfReg = 2;
+    fs.numColorOutputs = fs.numOutputs = fs.k.numTextureSlots = fs.k.numSamp = 3;
+    // Assign fetch slots in a different order from the colour outputs. Each base must follow the
+    // attachment index, even for the two attachments with the same format.
+    const unsigned order[] = {1, 2, 0};
+    const Texture* targets[] = {a.get(), b.get(), c.get()};
+    for (unsigned i = 0; i < 3; i++) {
+        fs.k.textures[i] = fs.k.textures[0];
+        fs.k.textures[i].fbTarget = order[i] + 1;
+        fs.colorRegid[i] = regid(i, 0);
+        fs.colorHalf[i] = i != 1;
+        fs.outputs[i] = StageOutput{uint8_t(kFragData0 + i), uint8_t(fs.colorRegid[i]), fs.colorHalf[i], kElemFloat};
+    }
+    render::GmemPlan plan;
+    CHECK(render::gmemPlan(pass, &plan, nullptr));
+    for (bool tiled : {false, true}) {
+        Encoded e(r, p, pass, wholeDraw(3, 128, 128), {}, {}, {}, tiled ? &plan : nullptr);
+        CHECK(e.ok);
+        if (!e.ok) {
+            std::printf("       %s\n", e.error.c_str());
+            continue;
+        }
+        // Feedback order is per draw, not part of a cached pipeline group.
+        // Check the last write and the part replayed by the binning path.
+        const uint32_t wantSc = tiled ? 0x1au : 0x0au;
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_SC_CNTL), wantSc);
+        CHECK(e.findLastReg(REG_A6XX_GRAS_SC_CNTL) < e.find(CP_DRAW_INDX_OFFSET));
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_LRZ_CNTL), 0u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_LRZ_CNTL), 0u);
+        if (tiled) {
+            pm4::Stream group;
+            for (bool reuse : {false, true}) {
+                pm4::Stream dynamic;
+                render::Options opts;
+                opts.visCullUse = true;
+                std::string why;
+                Draw draw = wholeDraw(reuse ? 6 : 24, 128, 128);
+                draw.instanceCount = reuse ? 4 : 1;
+                CHECK(render::encodeInPass(dynamic, p, pass, draw, Bindings{}, Bindings{}, e.vsProgram->gpuAddress(),
+                                           e.fsProgram->gpuAddress(), e.table->gpuAddress(), static_cast<uint8_t*>(e.table->contents()),
+                                           &why, opts, &plan, reuse, reuse ? nullptr : &group, reuse));
+                unsigned sc = 0, draws = 0;
+                for (auto* part : {&group, &dynamic}) {
+                    const auto& words = part->words();
+                    for (size_t at = 0; at < words.size();) {
+                        auto h = pm4::decode(words[at]);
+                        if (h.kind == pm4::Header::kRegisters && REG_A6XX_GRAS_SC_CNTL >= h.reg &&
+                            REG_A6XX_GRAS_SC_CNTL - h.reg < h.count) {
+                            CHECK(part == &dynamic);
+                            CHECK_EQ(words[at + 1 + (REG_A6XX_GRAS_SC_CNTL - h.reg)], wantSc);
+                            ++sc;
+                        }
+                        if (h.kind == pm4::Header::kCommand && h.opcode == CP_DRAW_INDX_OFFSET) {
+                            CHECK_EQ(sc, 1u);
+                            ++draws;
+                        }
+                        at += 1 + h.count;
+                    }
+                }
+                CHECK_EQ(draws, 1u);
+                CHECK_EQ(sc, 1u);
+            }
+        }
+        CHECK_EQ(e.reg(REG_A6XX_SP_FS_TEX_COUNT), 3u);
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK_EQ(e.reg(regSpFsOutputReg(i)), spFsOutputReg(regid(i, 0), i != 1));
+            CHECK_EQ(e.reg(regRbMrt(REG_A6XX_RB_MRT_CONTROL, i)), rbMrtControl(i == 1 ? 3 : 15));
+            const uint32_t* desc = e.tableWords() + render::kTableFsAt / 4 + 16 * i;
+            const TexConst want = targets[order[i]]->sampledDescriptor();
+            if (!tiled) CHECK(std::memcmp(desc, want.dword, sizeof want.dword) == 0);
+            else {
+                CHECK_EQ(desc[0], want.dword[0] | A6XX_TEX_CONST_0_TILE_MODE(TILE6_2));
+                CHECK_EQ(desc[4], plan.base[order[i]]);
+            }
+        }
+    }
+}
+
 // A framebuffer fetch: tri_fb_fs reads [[color(0)]] through ir3's isamm at the slot after its textures (it has none:
 // slot 0), so colour attachment 0's sampled descriptor goes there. Before the draw in sysmem the colour CCU is flushed on
 // the draw table's own word and the texture caches invalidated, so that it reads what the draws before it wrote, and
@@ -4923,7 +5371,8 @@ TEST(a_draw_that_reads_its_target_gets_the_target_as_a_texture_and_a_barrier_bef
     if (gd.size() == 64) memcpy(gw, gd.data(), 64);
     CHECK_EQ((gw[0] & A6XX_TEX_CONST_0_TILE_MODE__MASK) >> A6XX_TEX_CONST_0_TILE_MODE__SHIFT, uint32_t(TILE6_2));
     CHECK_EQ(gw[0] & A6XX_TEX_CONST_0_SWAP__MASK, 0u);
-    CHECK_EQ((gw[2] & A6XX_TEX_CONST_2_PITCH__MASK) >> A6XX_TEX_CONST_2_PITCH__SHIFT, 64u * 4);
+    // (the fetch's pitch is the bin's rows: 64 wide on the A635, 96 on the A650, whose bins are whole 96s)
+    CHECK_EQ((gw[2] & A6XX_TEX_CONST_2_PITCH__MASK) >> A6XX_TEX_CONST_2_PITCH__SHIFT, (ARCTURUS_ENGINE_CHIP == 635 ? 64u : 96u) * 4);
     CHECK(gw[4] == 0 && (gw[5] & A6XX_TEX_CONST_5_BASE_HI__MASK) == 0);
     pm4::Stream gb;
     std::string gwhy;
@@ -5133,6 +5582,26 @@ TEST(a_stencil_attachment_is_the_s8_plane_and_its_test_the_draws_state) {
     Encoded e3(r, flatProgram(), other, d);
     CHECK(!e3.ok);
     expectRefusal(e3.error, "a stencil attachment that is not the depth attachment's own Depth32Float_Stencil8 texture: the S8 plane of that one texture is what is served");
+    // A split D32/S8 pass must bind both actual buffers. The same pairing
+    // without a standalone S8 attachment was rejected above.
+    other.standaloneStencil = true;
+    d.stencil.frontReference = 259;
+    d.stencil.backReference = 3;
+    Encoded split(r, flatProgram(), other, d);
+    CHECK(split.ok);
+    CHECK_EQ(split.reg(REG_A6XX_RB_STENCILREF), 0x03ffu);
+    CHECK_EQ(split.reg(REG_A6XX_RB_STENCILREF + 2), 0x0f0fu);
+    CHECK_EQ(uint64_t(split.reg(REG_A6XX_RB_STENCIL_INFO + 3)) | uint64_t(split.reg(REG_A6XX_RB_STENCIL_INFO + 4)) << 32, plane);
+    CHECK_EQ(uint64_t(split.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO + 3)) | uint64_t(split.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO + 4)) << 32, plain->gpuAddress());
+    d.stencil.frontReference = 0;
+    d.stencil.backReference = 0xffffffffu;
+    Encoded back(r, flatProgram(), other, d);
+    CHECK(back.ok);
+    CHECK_EQ(back.reg(REG_A6XX_RB_STENCILREF), 0xff00u);
+    d32.width = 128;
+    auto larger = Texture::make(*r.gpu, d32, &why);
+    other.depth = larger.get();
+    CHECK(!Encoded(r, flatProgram(), other, d).ok);
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
@@ -5246,6 +5715,35 @@ std::shared_ptr<Texture> msTarget(Rig& r, uint32_t samples = 4) {
     return t;
 }
 }  // namespace
+
+TEST(centroid_barycentrics_follow_the_single_sample_target) {
+    using namespace a6xx;
+    Rig r;
+    auto one = target(r);
+    auto ms = msTarget(r);
+    for (const bool linear : {false, true}) {
+        Program p = handProgram();
+        const uint32_t ij = regid(1, 0);
+        p.fs.k.maxReg = 1;
+        p.fs.ijRegid[linear ? IJ_LINEAR_CENTROID : IJ_PERSP_CENTROID] = ij;
+        RenderPass pass;
+        pass.color0 = one.get();
+        Encoded e(r, p, pass, wholeDraw());
+        CHECK(e.ok);
+        if (!e.ok) continue;
+        CHECK_EQ(e.reg(REG_A6XX_HLSQ_CONTROL_3_REG),
+                 hlsqControl3Reg(kRegidNone, kRegidNone, linear ? kRegidNone : ij, linear ? ij : kRegidNone));
+        const uint32_t bit = linear ? A6XX_GRAS_CNTL_IJ_LINEAR_CENTROID : A6XX_GRAS_CNTL_IJ_PERSP_CENTROID;
+        CHECK(e.reg(REG_A6XX_GRAS_CNTL) & bit);
+        CHECK(e.reg(REG_A6XX_RB_RENDER_CONTROL0) & bit);
+        CHECK(drawOnce(r, p, pass, wholeDraw())->status() == CommandBuffer::kCompleted);
+        pass.color0 = ms.get();
+        Encoded multi(r, p, pass, wholeDraw());
+        CHECK(!multi.ok);
+        expectRefusal(multi.error, "hand_fs reads centroid barycentrics on a multisample target: not served");
+    }
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
 
 TEST(a_multisample_pass_draws_under_its_count) {
     using namespace a6xx;
@@ -5959,14 +6457,16 @@ TEST(the_gmem_plan_fits_the_bins_in_gmem_and_covers_the_target) {
         CHECK(p.cols * p.binW >= w && (p.cols - 1) * p.binW < w && p.rows * p.binH >= h && (p.rows - 1) * p.binH < h);
         std::printf("       %ux%u %s: %u x %u tiles of %u x %u\n", w, h, t->info().name, p.cols, p.rows, p.binW, p.binH);
     }
-    // the screen at 4 bytes a pixel: two columns of 576 and twelve rows of 208, 24 tiles
+    // the screen at 4 bytes a pixel: two columns of 576 and twelve rows of 208, 24 tiles (the A635: 491,520 bytes below
+    // the colour cache, 491520 / (576 * 4) = 213 rows, 208 in 16s, 2436 in 12 rows of 203 -> 208). The A650: 1,130,496
+    // bytes, 1130496 / 2304 = 490 -> 480 rows, 2436 in 6 rows of 406 -> 416: six rows of 416, 12 tiles
     {
         auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
         RenderPass a;
         a.color0 = t.get();
         render::GmemPlan p;
         CHECK(render::gmemPlan(a, &p, nullptr));
-        CHECK(p.cols == 2 && p.rows == 12 && p.binW == 576 && p.binH == 208);
+        CHECK(p.cols == 2 && p.rows == (ARCTURUS_ENGINE_CHIP == 635 ? 12u : 6u) && p.binW == 576 && p.binH == (ARCTURUS_ENGINE_CHIP == 635 ? 208u : 416u));
     }
     // what stays in sysmem: a second colour attachment of another size, an integer target
     {
@@ -6142,7 +6642,10 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
         a.more[0].load = LoadAction::kLoad;
         render::GmemPlan p;
         CHECK(render::gmemPlan(a, &p, nullptr));
-        CHECK(p.binW == 576 && p.binH == 96 && p.base[0] == 0 && p.base[1] == 0x3c000 && p.room[0] == 0x3c000 && p.room[1] == 0x3c000);
+        // (two BGRA8 halves: the A635's 0x3c000 each, 245760 / 2304 = 106 -> 96 rows, 26 of 94 -> 96, 52 tiles; the A650's
+        // 1130496 / 2 = 0x8a000 each, 46 pages of 12 KiB, 565248 / 2304 = 245 -> 240 rows, 11 of 222 -> 224, 22 tiles)
+        const uint32_t half = ARCTURUS_ENGINE_CHIP == 635 ? 0x3c000u : 0x8a000u;
+        CHECK(p.binW == 576 && p.binH == (ARCTURUS_ENGINE_CHIP == 635 ? 96u : 224u) && p.base[0] == 0 && p.base[1] == half && p.room[0] == half && p.room[1] == half);
         auto cb = r.queue->commandBuffer();
         CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
         CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
@@ -6154,8 +6657,9 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
         if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
         CHECK_EQ(cb->counts().gmemPasses, 1u);
         const uint32_t per = both ? 2 : 1;
-        const uint32_t tiles = both ? p.tiles() : 24u;
-        CHECK_EQ(p.tiles(), 52u);
+        // (drawn into the first alone, its share is all of GMEM at the plan's 576: 24 tiles on the A635, 12 on the A650)
+        const uint32_t tiles = both ? p.tiles() : (ARCTURUS_ENGINE_CHIP == 635 ? 24u : 12u);
+        CHECK_EQ(p.tiles(), ARCTURUS_ENGINE_CHIP == 635 ? 52u : 22u);
         CHECK(s.tiles == tiles && s.tileLoads == per * tiles && s.tileStores == per * tiles);
         CHECK_EQ(coordsWrong(*t), 0u);
         CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
@@ -6185,12 +6689,15 @@ TEST(gmem_goes_to_the_attachments_the_tiles_touch) {
     CHECK(q.room[0] == p.base[2] && q.bpp[1] == 0 && q.room[2] == top - p.base[2]);
     // the bins of a plan given to attachment 0 alone: as tall as its room holds at the plan's width
     q = p;
-    q.binW = 832;
+    // (a width the chip's bins can have: 832 on the A635, 864 -- nine 96s -- on the A650)
+    q.binW = ARCTURUS_ENGINE_CHIP == 635 ? 832u : 864u;
     render::gmemShare(&q, 1);
     const uint32_t area[4] = {0, 0, 827, 1791};
     CHECK(render::gmemTiles(&q, area));
-    CHECK_EQ(q.rows, 13u);   // (144 rows of 832 pixels in 480 KiB; 56 bins when attachment 0 had its quarter)
-    CHECK(q.rows * q.binH >= 1792 && q.binH * 832 * 4 <= top);
+    // (144 rows of 832 pixels in 480 KiB; 56 bins when attachment 0 had its quarter. The A650: 1130496 / (864 * 4) = 327 ->
+    // 320 rows, 1792 in 6)
+    CHECK_EQ(q.rows, ARCTURUS_ENGINE_CHIP == 635 ? 13u : 6u);
+    CHECK(q.rows * q.binH >= 1792 && q.binH * q.binW * 4 <= top);
 }
 
 // GMEM shared among the attachments a pass's like touched (gmemPlan's LIKELY, CommandQueue::likelyTouched). The bases
@@ -6219,8 +6726,11 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
         render::gmemShare(&all, 3);
         render::gmemShare(&two, 3);
         CHECK(render::gmemTiles(&all, whole) && render::gmemTiles(&two, whole));
-        CHECK(all.tiles() == 56 && all.binH == 32);
-        CHECK(two.tiles() == 38 && two.binH == 48);
+        // (the A650, 828 wide in bins of 864: among all three the screen's room is 1130496 * 4 / 16 = 282624 = 23 pages,
+        // 282624 / (864 * 4) = 81 -> 80 rows, 1792 in 23 of 78 -> 80; among the two, 1130496 * 4 / 12 = 376832 -> 30 pages =
+        // 368640, / 3456 = 106 -> 96 rows (the second's 761856 / 6912 = 110 -> 96 too), 1792 in 19 of 95 -> 96)
+        CHECK(all.tiles() == (ARCTURUS_ENGINE_CHIP == 635 ? 56u : 23u) && all.binH == (ARCTURUS_ENGINE_CHIP == 635 ? 32u : 80u));
+        CHECK(two.tiles() == (ARCTURUS_ENGINE_CHIP == 635 ? 38u : 19u) && two.binH == (ARCTURUS_ENGINE_CHIP == 635 ? 48u : 96u));
         CHECK(two.room[0] >= two.binW * two.binH * 4 && two.room[1] >= two.binW * two.binH * 8 && two.base[0] + two.room[0] <= two.base[1]);
     }
     auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
@@ -6251,15 +6761,18 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
         tilesBefore = s.tiles;
         return std::make_pair(cb->counts(), tiles);
     };
-    // the first time, no like: shared among all three (102 bins of 48 rows); then among the two it drew into (78 of 64)
+    // the first time, no like: shared among all three (102 bins of 48 rows); then among the two it drew into (78 of 64).
+    // The A650, at 1125 x 2436 in bins of 576: all three, 282624 / 2304 = 122 -> 112 rows, 2436 in 22 of 111 -> 112, 44 bins;
+    // the two, 368640 / 2304 = 160 rows (761856 / 4608 = 165 -> 160), 2436 in 16 of 153 -> 160, 32 bins
+    const uint32_t allThree = ARCTURUS_ENGINE_CHIP == 635 ? 102u : 44u, theTwo = ARCTURUS_ENGINE_CHIP == 635 ? 78u : 32u;
     auto [c1, tiles1] = frame({&mrt, &mrt}, 0);
     auto [c2, tiles2] = frame({&mrt, &mrt}, 0);
     CHECK(c1.gmemPasses == 1 && c2.gmemPasses == 1 && c2.passes == 1);
-    CHECK_EQ(tiles1, 102u);
-    CHECK_EQ(tiles2, 78u);
+    CHECK_EQ(tiles1, allThree);
+    CHECK_EQ(tiles2, theTwo);
     // ...as before with metal_gmem_off 65536
     auto [c3, tiles3] = frame({&mrt, &mrt}, CommandBuffer::kGmemNoLikely);
-    CHECK_EQ(tiles3, 102u);
+    CHECK_EQ(tiles3, allThree);
     // a like that drew into the screen alone for a while (kLikelyTimes), then a draw into the second: the pass ends at it
     for (uint32_t i = 0; i < CommandQueue::kLikelyTimes; i++) frame({&flat, &flat}, 0);
     auto [c4, tiles4] = frame({&flat, &mrt, &mrt}, 0);
@@ -6268,7 +6781,7 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
     // ...and its like's next time has a bin for it: one pass
     auto [c5, tiles5] = frame({&flat, &mrt, &mrt}, 0);
     CHECK_EQ(c5.passes, 1u);
-    CHECK_EQ(tiles5, 78u);
+    CHECK_EQ(tiles5, theTwo);
     CHECK_EQ(coordsWrong(*t), 0u);
     CHECK_EQ(coordsWrong(*u, 0x80000000u), 0u);
     CHECK_EQ(coordsWrong(*w, 0x40000000u), 0u);
@@ -6315,15 +6828,18 @@ TEST(an_attachment_written_for_nothing_has_no_bin) {
     auto [c2, tiles2] = frame(CommandBuffer::kGmemKeepDead);
     auto [c3, tiles3] = frame(0);
     auto [c4, tiles4] = frame(0);
-    CHECK_EQ(tiles1, 102u);
-    CHECK_EQ(tiles2, 78u);
+    // (the plans of gmem_is_shared_among_the_attachments_a_passs_like_touched: 102 and 78 bins on the A635, 44 and 32 on
+    // the A650)
+    const uint32_t allThree = ARCTURUS_ENGINE_CHIP == 635 ? 102u : 44u, theTwo = ARCTURUS_ENGINE_CHIP == 635 ? 78u : 32u;
+    CHECK_EQ(tiles1, allThree);
+    CHECK_EQ(tiles2, theTwo);
     CHECK(c3.gmemPasses == 1 && c3.passes == 1 && c4.passes == 1);
     CHECK(tiles3 < tiles2 && tiles3 * 2 < tiles2 + 8);
     CHECK_EQ(tiles4, tiles3);
     CHECK_EQ(coordsWrong(*t), 0u);
     // (kept as before: the second's bin again)
     auto [c5, tiles5] = frame(CommandBuffer::kGmemKeepDead);
-    CHECK_EQ(tiles5, 78u);
+    CHECK_EQ(tiles5, theTwo);
     (void)c1;
     (void)c2;
     (void)c5;
@@ -6686,7 +7202,10 @@ TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {
 // (CP_SET_BIN_DATA5) and draws USE_VISIBILITY; the target comes back as it was through the tiles' loads and stores
 TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     Rig r;
-    auto t = target(r, 1125, 300, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    // (tall enough for three tiles at least, which the twin below needs: 300 rows are 2 x 2 bins of 160 on the A635; the
+    // A650's bins hold 480 rows, so 1000 rows, 2 x 3 bins of 336)
+    const uint32_t H = ARCTURUS_ENGINE_CHIP == 635 ? 300u : 1000u;
+    auto t = target(r, 1125, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
     fillCoords(*t);
     RenderPass a;
     a.color0 = t.get();
@@ -6695,7 +7214,7 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
     render::Options o;
     o.gmemBinning = true;
     auto cb = r.queue->commandBuffer();
-    for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, o));
+    for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, H), Bindings{}, Bindings{}, o));
     cb->commit();
     cb->waitUntilCompleted();
     CHECK(cb->status() == CommandBuffer::kCompleted);
@@ -6712,11 +7231,109 @@ TEST(a_binned_gmem_pass_bins_its_draws_then_tells_each_tile_its_streams) {
         render::Options twin = o;
         twin.gmemBinningStage = 9;
         auto c2 = r.queue->commandBuffer();
-        for (int i = 0; i < 3; i++) CHECK(c2->draw(flatProgram(), a, wholeDraw(3, 1125, 300), Bindings{}, Bindings{}, twin));
+        for (int i = 0; i < 3; i++) CHECK(c2->draw(flatProgram(), a, wholeDraw(3, 1125, H), Bindings{}, Bindings{}, twin));
         c2->commit();
         c2->waitUntilCompleted();
         CHECK(r.fake->stats().faults > s.faults);
     }
+}
+
+// RB_RENDER_CNTL in a pass in tiles (a6xx.hpp kHasCpRegWrite): on the A650 BINNING for the binning pass and the tiles'
+// value after it, each through CP_REG_WRITE with TRACK_RENDER_CNTL, and the draws in tiles writing none (their words run
+// in the binning pass too); on the A635 no CP_REG_WRITE at all, its firmware having none. The fake faults a binning
+// draw without BINNING on the A650, any other draw with it, and a CP_REG_WRITE on the A635.
+TEST(a_pass_in_tiles_sets_rb_render_cntl_as_the_chip_takes_it) {
+    using namespace a6xx;
+    Rig r;
+    const uint32_t H = ARCTURUS_ENGINE_CHIP == 635 ? 300u : 1000u;
+    auto t = target(r, 1125, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    fillCoords(*t);
+    RenderPass a;
+    a.color0 = t.get();
+    render::GmemPlan p;
+    CHECK(render::gmemPlan(a, &p, nullptr));
+    // the draw as a tile's: no RB_RENDER_CNTL of its own where the pass writes it through the tracker
+    {
+        Encoded e(r, flatProgram(), a, wholeDraw(3, 1125, H), render::Options{}, Bindings{}, Bindings{}, &p);
+        CHECK(e.ok);
+        if (kHasCpRegWrite) {
+            CHECK_EQ(e.reg(REG_A6XX_RB_RENDER_CNTL), Encoded::kNone);
+        } else {
+            CHECK_EQ(e.reg(REG_A6XX_RB_RENDER_CNTL), rbRenderCntlSysmem());
+        }
+    }
+    for (int binned = 1; binned >= 0; binned--) {
+        render::Options o;
+        o.gmemBinning = binned != 0;
+        const auto before = r.fake->stats();
+        auto cb = r.queue->commandBuffer();
+        for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, H), Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, before.faults);
+        if (s.faults != before.faults) std::printf("       %s\n", s.lastFault.c_str());
+        CHECK_EQ(s.binningPasses - before.binningPasses, binned ? 1u : 0u);
+        CHECK_EQ(s.tiles - before.tiles, p.tiles());
+        // (binned: the binning pass's and the tiles'; not binned: the tiles' alone)
+        CHECK_EQ(s.regWrites - before.regWrites, kHasCpRegWrite ? (binned ? 2u : 1u) : 0u);
+        CHECK_EQ(coordsWrong(*t), 0u);
+    }
+    // a sysmem draw with BINNING set: refused on either chip
+    {
+        Twin w;
+        w.at(REG_A6XX_RB_RENDER_CNTL) |= A6XX_RB_RENDER_CNTL_BINNING;
+        CHECK(has(w.fault(), "a draw outside the binning pass with RB_RENDER_CNTL.BINNING set"));
+    }
+    if (kHasCpRegWrite) {
+        // the binning pass without its CP_REG_WRITE (renderCntl off): its draws find BINNING clear
+        render::Options o;
+        o.gmemBinning = true;
+        o.renderCntl = false;
+        const uint32_t faults = r.fake->stats().faults;
+        auto cb = r.queue->commandBuffer();
+        for (int i = 0; i < 3; i++) CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 1125, H), Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(r.fake->stats().faults, faults + 1);
+        CHECK(has(r.fake->stats().lastFault, "a draw of the binning pass with RB_RENDER_CNTL.BINNING clear"));
+    } else {
+        // a CP_REG_WRITE where the firmware has none
+        pm4::Stream s;
+        const uint32_t w[3] = {uint32_t(TRACK_RENDER_CNTL) << CP_REG_WRITE_0_TRACKER__SHIFT, REG_A6XX_RB_RENDER_CNTL, rbRenderCntlSysmem()};
+        s.packet(CP_REG_WRITE, w, 3);
+        CHECK(has(faultOf(r, s.words()), "CP_REG_WRITE on a chip whose firmware has none"));
+    }
+}
+
+// sync_prog (CommandBuffer::setSyncProg): a wait for idle before a pass's first draw and before each draw whose
+// programs are not the draw before's -- three draws of two programs, A B B, are two waits, one word each, more than
+// without --, on by default on the A650 alone. The fake runs all three either way.
+TEST(sync_prog_waits_for_idle_where_the_program_changes) {
+    size_t words[3] = {};   // off, on, the default
+    for (int k = 0; k < 3; k++) {
+        Rig r;
+        auto t = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        render::Options o;
+        o.gmem = false;
+        auto cb = r.queue->commandBuffer();
+        if (k < 2) cb->setSyncProg(k == 1);
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}, o));
+        CHECK(cb->draw(colorProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}, o));
+        CHECK(cb->draw(colorProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}, o));
+        words[k] = cb->streamWords();
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().draws, 3u);
+    }
+    CHECK_EQ(words[1], words[0] + 2);
+    CHECK_EQ(words[2], CommandBuffer::kSyncProgDefault ? words[1] : words[0]);
+    CHECK_EQ(CommandBuffer::kSyncProgDefault, ARCTURUS_ENGINE_CHIP == 650);
 }
 
 // Turnip's conditional loads and stores: in a binned pass a tile that no primitive reaches (its bit of VSC_STATE clear
@@ -6841,7 +7458,9 @@ TEST(square_bins_draw_what_strips_draw) {
         CHECK(pq.cols * pq.binW >= 1125u && pq.rows * pq.binH >= 2436u);
     }
     {
-        // (Maps' main pass: 828 x 1792, 4x BGRA8 and a memoryless 4x Depth32Float_Stencil8: 112 strips of 832 x 16)
+        // (Maps' main pass: 828 x 1792, 4x BGRA8 and a memoryless 4x Depth32Float_Stencil8: 112 strips of 832 x 16. The
+        // A650: 16 + 16 + 4 bytes a pixel, the colour's room 1130496 * 16 / 36 -> 40 pages = 491520, / (864 * 16) = 35 -> 32
+        // rows, the depth's 503808 and the stencil's 135168 holding 32 too: 56 strips of 864 x 32)
         Rig r;
         TextureDesc cd;
         cd.type = TextureType::k2DMultisample;
@@ -6872,8 +7491,8 @@ TEST(square_bins_draw_what_strips_draw) {
         render::GmemPlan ps, pq;
         CHECK(render::gmemPlan(a, &ps, nullptr));
         CHECK(render::gmemPlan(a, &pq, nullptr, ~0u, true));
-        CHECK_EQ(ps.binH, 16u);
-        CHECK(pq.cols > 1u && pq.binH > 16u);
+        CHECK_EQ(ps.binH, ARCTURUS_ENGINE_CHIP == 635 ? 16u : 32u);
+        CHECK(pq.cols > 1u && pq.binH > ps.binH);
         CHECK(pq.tiles() <= ps.tiles() * 5 / 4);
         std::printf("       Maps' pass: strips %ux%u x %u, square %ux%u x %u\n", ps.binW, ps.binH, ps.tiles(), pq.binW, pq.binH, pq.tiles());
     }
@@ -7008,6 +7627,8 @@ TEST(each_profiled_pass_says_why_it_was_drawn_in_sysmem) {
         auto cb = r.queue->commandBuffer();
         cb->setProfile(true);
         cb->setGmem(false);
+        cb->setGmemMinDraws(32);  // the plug-in default must still allow an explicit sysmem-only run
+        cb->setGmemBinning(true);
         CHECK(cb->draw(flatProgram(), a, wholeDraw(6), Bindings{}, Bindings{}));
         cb->commit();
         cb->waitUntilCompleted();
@@ -7144,6 +7765,52 @@ TEST(a_multisample_pass_in_tiles_clears_its_bins_and_the_store_resolves) {
     CHECK_EQ(s.fills, 0u);
     CHECK_EQ(s.copies, 0u);              // (no 2D resolve after it)
     CHECK_EQ(pixelsNot(*out, 0xffbf8040u), 0u);
+}
+
+// A fragment stage writing draw arguments is not replayable. A split here would lose
+// everything written to the stencil in GMEM. Require a single sysmem pass, including
+// the initial clears, the non-replayable draw and an indexed indirect draw at offset 4.
+TEST(msaa_stencil_survives_a_nonreplayable_draw_in_the_middle) {
+    Rig r;
+    auto ms = msTarget(r), ds = msDepth(r), out = target(r);
+    RenderPass pass = msPass(*ms, *ds, *out);
+    Program p = flatProgram();
+    p.samples = 4;
+    Draw d = wholeDraw(6);
+    d.stencil.enabled = true;
+    d.stencil.front = d.stencil.back = StencilFace{7, 0, 0, 2, 0xff, 0xff};
+    d.stencil.frontReference = d.stencil.backReference = 0x83;
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMinDraws(32);
+    CHECK(cb->draw(p, pass, d, Bindings{}, Bindings{}));
+    pass.load = pass.depthLoad = pass.stencilLoad = LoadAction::kLoad;
+    const uint32_t words[] = {6, 1, 0, 0, 0}, indices[] = {99, 0, 1, 2, 3, 4, 5};
+    auto args = bufferWith(r, words, sizeof words);
+    auto index = bufferWith(r, indices, sizeof indices);
+    Program writer = p;
+    writer.fs.k.numSsbos = writer.fs.k.numIbos = 1;
+    writer.ssboWrites = 2;
+    Bindings fsb;
+    fsb.buffers = {Binding{args.get(), 0}};
+    d.stencil.front.pass = d.stencil.back.pass = 0;
+    CHECK(cb->draw(writer, pass, d, Bindings{}, fsb));
+    Draw indirect = d;
+    indirect.indexBuffer = index.get();
+    indirect.indexType = 1;
+    indirect.indexOffset = 4;
+    indirect.indirect = args.get();
+    CHECK(cb->draw(p, pass, indirect, Bindings{}, Bindings{}));
+    CHECK(cb->draw(p, pass, d, Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(cb->counts().gmemPasses, 0u);
+    CHECK_EQ(cb->counts().passes, 1u);
+    CHECK_EQ(r.fake->stats().draws, 4u);
+    CHECK_EQ(r.fake->stats().tiledFills, 2u);
+    CHECK_EQ(r.fake->stats().copies, 1u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
 // The same pass keeping its depth (Store) cannot be tiled: in sysmem, the samples written as it draws, and its resolve the

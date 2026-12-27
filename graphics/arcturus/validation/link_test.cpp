@@ -289,6 +289,16 @@ TEST(link_refuses_varyings_that_leave_no_location_for_the_position) {
     CHECK(render::link(vs, fs, &l, &why));
     CHECK_EQ(l.positionLoc, 122u);
     CHECK_EQ(l.maxLoc, 126u);
+    // Exactly two more distances fit. A third would overrun the last word of varmask in linkAdd.
+    vs.outputs[vs.numOutputs++] = StageOutput{17, 4, 0, 0};
+    vs.clipMask = 3;
+    CHECK(render::link(vs, fs, &l, &why));
+    CHECK_EQ(l.maxLoc, 128u);
+    CHECK_EQ(l.clipLoc[0], 126u);
+    vs.clipMask = 7;
+    CHECK(!render::link(vs, fs, &l, &why));
+    expectRefusal(why, "the VPC has no room left for the clip distances");
+    vs.clipMask = 0;
     build(31);
     l = Linkage{};
     why.clear();

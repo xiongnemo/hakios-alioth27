@@ -13,6 +13,7 @@
 #ifndef ARCTURUS_ENGINE_H
 #define ARCTURUS_ENGINE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -90,10 +91,15 @@ bool arcturus_engine_chip_known(uint32_t chip);
 /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
 arcturus_engine_device *arcturus_engine_open_fake(void);
 void arcturus_engine_close(arcturus_engine_device *device);
-/* the chip id (0x06030500 on the phone: the kernel's GPU_ID is 0, the chip id is what names the GPU) */
+/* The name for a kernel chip ID. An unreported or unfamiliar chip has no model suffix. */
+const char *arcturus_engine_chip_name(uint32_t chip);
+/* The kernel reports its Adreno chip ID separately from its GPU_ID (zero). */
 uint64_t arcturus_engine_gpu_id(arcturus_engine_device *device);
 /* whether kernels can be compiled in this build (MESA=1); without it arcturus_engine_kernel_compile* refuse by name */
 int arcturus_engine_has_compiler(void);
+/* Per-process compile timing. A sink receives one borrowed line per request, on the compiling thread (possibly
+ * concurrent). It must stay callable for in-flight requests. NULL restores the host's ARCTURUS_ENGINE_PHASES setting. */
+void arcturus_engine_set_phase_log(void (*sink)(const char *line));
 
 arcturus_engine_buffer *arcturus_engine_buffer_new(arcturus_engine_device *device, uint64_t length);
 arcturus_engine_buffer *arcturus_engine_buffer_new_unzeroed(arcturus_engine_device *device, uint64_t length);
@@ -304,6 +310,8 @@ struct arcturus_engine_sampler_desc {
 };
 /* NULL with the reason for a mode not served (texture.hpp: makeSampler) */
 arcturus_engine_sampler *arcturus_engine_sampler_new(arcturus_engine_device *device, const struct arcturus_engine_sampler_desc *desc);
+/* Binding-local copy, released with sampler_free when rebound. It has no gpuResourceID of its own. */
+arcturus_engine_sampler *arcturus_engine_sampler_with_lod(const arcturus_engine_sampler *source, float minimum, float maximum);
 void arcturus_engine_sampler_free(arcturus_engine_sampler *sampler);
 const uint32_t *arcturus_engine_sampler_words(arcturus_engine_sampler *sampler);   /* the four TEX_SAMP dwords, for the tests */
 
@@ -356,6 +364,22 @@ arcturus_engine_program *arcturus_engine_program_new_bitcode_samples(const void 
     const arcturus_engine_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const arcturus_engine_constant *fs_constants, unsigned fs_count, const arcturus_engine_linked *linked, unsigned count,
     unsigned color_pixel_format, unsigned samples);
+/* A visible function's own constants. An empty set stays empty even if its
+ * caller supplies constants at the same indices. */
+typedef struct arcturus_engine_linked_scoped {
+    arcturus_engine_linked function;
+    const arcturus_engine_constant *constants;
+    unsigned count;
+} arcturus_engine_linked_scoped;
+/* As new_bitcode_samples, with separate link lists for the vertex and fragment stages.
+ * Names must be unique within each stage. At most 16 links in total and 64 constants per
+ * function, including each entry point. A nonzero count requires an array. For depth-only
+ * rendering pass NULL and zero for fragment bitcode, with no fragment constants or links. */
+arcturus_engine_program *arcturus_engine_program_new_bitcode_scoped(const void *vs_bitcode, size_t vs_size,
+    const arcturus_engine_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const arcturus_engine_constant *fs_constants, unsigned fs_count, const arcturus_engine_linked_scoped *vs_links,
+    unsigned vs_link_count, const arcturus_engine_linked_scoped *fs_links, unsigned fs_link_count,
+    unsigned color_pixel_format, unsigned samples);
 /* BASE again with its fragment stage (FS_BITCODE and FS_CONSTANTS, as BASE was made) compiled for the LENGTH BYTES its
  * constant buffer at [[buffer(BINDING)]] holds (compileStage's KnownBuffer): the branches those bytes decide are decided
  * at compile time. Draws whose buffer holds exactly these bytes may use it in BASE's place; BASE's blending, vertex
@@ -378,6 +402,9 @@ const char *arcturus_engine_compiler_build(void);
 unsigned arcturus_engine_cache_prune(void);
 /* the stage cache's generation: its files' names begin with it as 8 hex digits (0: no compiler) */
 unsigned arcturus_engine_cache_generation(void);
+/* Process-local diagnostic. A zero mask requests the unmodified compiler. */
+int arcturus_engine_compiler_probe(unsigned mask, unsigned *ir3_flags);
+void arcturus_engine_program_fragment_info(arcturus_engine_program *program, char *out, size_t size);
 /* Which of the LENGTH bytes of the fragment function's constant buffer at [[buffer(BINDING)]] its control flow depends on
  * (compiler.hpp: knownBufferControlBytes): MASK gets LENGTH bytes, 1 where so. 0, or -1 with the reason. */
 int arcturus_engine_function_control_bytes(const void *fs_bitcode, size_t fs_size, const arcturus_engine_constant *fs_constants,
@@ -390,6 +417,10 @@ void arcturus_engine_buffer_counts(unsigned *made, unsigned *reused, unsigned lo
 const char *arcturus_engine_program_name(arcturus_engine_program *program);   /* "vs+fs" */
 /* STAGE 0 = vertex, 1 = fragment: the resources that stage binds, as arcturus_engine_kernel_resource reports a kernel's */
 unsigned arcturus_engine_program_resource_count(arcturus_engine_program *program, unsigned stage);
+/* Check direct device vector arguments before recording a draw, including when recording is deferred.
+ * Missing buffers and unsupported declarations are left to the normal draw validation. */
+int arcturus_engine_program_check_offsets(arcturus_engine_program *program, unsigned stage, arcturus_engine_buffer *const *buffers,
+    const uint64_t *offsets, unsigned count);
 int arcturus_engine_program_resource(arcturus_engine_program *program, unsigned stage, unsigned i,
     unsigned *kind, unsigned *index, unsigned *size_bytes);
 
@@ -418,6 +449,12 @@ int arcturus_engine_program_set_blend_at(arcturus_engine_program *program, unsig
 /* the colour attachments a draw of PROGRAM writes, as a mask: those its fragment function writes ([[color(n)]]) with a
  * write mask that lets something through (as arcturus_engine_program_set_blend_at left it) */
 unsigned arcturus_engine_program_color_writes(arcturus_engine_program *program);
+
+/* Bounded, single-line diagnostics, for metal_color=NAME. No addresses or resource contents. The texture describes
+ * its sampling view, including any swizzle; the pipeline describes OUTPUT after specialization, in Metal's enums. */
+unsigned arcturus_engine_program_color_reads(arcturus_engine_program *program);  /* framebuffer fetch targets only */
+void arcturus_engine_texture_color_info(arcturus_engine_texture *texture, char *out, size_t size);
+void arcturus_engine_program_color_info(arcturus_engine_program *program, unsigned output, char *out, size_t size);
 
 struct arcturus_engine_viewport { double x, y, width, height, znear, zfar; };   /* MTLViewport: origin top left, NDC y up */
 struct arcturus_engine_scissor { unsigned x, y, width, height; };              /* MTLScissorRect */
@@ -451,8 +488,9 @@ struct arcturus_engine_render_pass {
 		unsigned slice;                   /* the 2D array's layer, cube's face or 3D texture's plane drawn into */
 	} more[7];
 	unsigned color0_level;                    /* color0's mip level drawn into (MTLRenderPassAttachmentDescriptor.level) */
-	/* the stencil attachment: the depth texture itself when it is Depth32Float_Stencil8 (260), or NULL; its MTLLoadAction,
-	 * MTLStoreAction and clear value (read for a Clear) */
+	/* The stencil attachment is NULL, the shared Depth32Float_Stencil8 texture (260), or Stencil8 (253)
+	 * alone or paired with a matching separate Depth32Float. A single-sample Stencil8 plane can be read
+	 * by shaders or copied to R8Uint rows over a buffer. Multisample Stencil8 is render-only. */
 	arcturus_engine_texture *stencil;
 	unsigned stencil_load_action, stencil_store_action;
 	unsigned clear_stencil;
@@ -463,7 +501,7 @@ struct arcturus_engine_render_pass {
 	struct arcturus_engine_stencil_face {
 		unsigned compare, stencil_fail, depth_fail, pass, read_mask, write_mask;
 	} stencil_front, stencil_back;
-	unsigned stencil_front_reference, stencil_back_reference;
+	unsigned stencil_front_reference, stencil_back_reference;  /* clamped to 255 before applying the masks */
 	/* the pass's visibilityResultBuffer and -setVisibilityResultMode:offset:, each draw reads them: VISIBILITY_MODE an
 	 * MTLVisibilityResultMode (Disabled 0, Boolean 1, Counting 2); a kept mode adds the samples the draw lets through to
 	 * the 64-bit word at VISIBILITY_OFFSET, zeroed first when VISIBILITY_RESET (the encoder's first draw into it) */
@@ -483,6 +521,7 @@ struct arcturus_engine_render_pass {
 	 * attachment's STORE_ACTION says whether its samples are kept besides (Store 1) or not (DontCare 0) */
 	arcturus_engine_texture *resolve[8];
 	unsigned resolve_level[8];
+	unsigned depth_clip_mode;                 /* per draw: MTLDepthClipModeClip 0 (default), Clamp 1 */
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,
@@ -564,6 +603,10 @@ int arcturus_engine_cb_fill(arcturus_engine_cb *cb, arcturus_engine_buffer *buff
 int arcturus_engine_cb_blit(arcturus_engine_cb *cb, arcturus_engine_texture *from, unsigned from_level, unsigned sx, unsigned sy,
     unsigned sw, unsigned sh, arcturus_engine_texture *to, unsigned to_level, unsigned dx, unsigned dy, unsigned dw,
     unsigned dh, int linear);
+/* One D32S8 aspect (1 depth or 2 stencil) between a 2D texture's level zero and strided buffer rows.
+ * UPLOAD selects buffer to texture. A texture-to-texture blit above copies both planes. */
+int arcturus_engine_cb_copy_plane(arcturus_engine_cb *cb, arcturus_engine_texture *texture, unsigned x, unsigned y,
+    unsigned width, unsigned height, arcturus_engine_buffer *buffer, uint64_t offset, uint64_t stride, unsigned aspect, int upload);
 /* FROM's level 0 into TO's level 0 turned by the 2D engine (a6xx_rotation ROTATION: 1 and 3 quarter turns, which take
  * a TO of FROM's sides swapped, 2 a half turn, 4 and 5 the flips): one pixel format, copied pixel for pixel. A
  * framebuffer CoreAnimation renders landscape over the portrait display surface goes into it so. -1 with the reason. */
@@ -595,8 +638,20 @@ void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb *cb, unsigned draw
 void arcturus_engine_cb_set_gmem_max_tiles(arcturus_engine_cb *cb, unsigned tiles);
 /* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning) */
 void arcturus_engine_cb_set_gmem_binning(arcturus_engine_cb *cb, int on);
+/* a wait for idle before each of CB's draws whose programs are not the draw before's (CommandBuffer::setSyncProg): on by
+ * default for the A650 alone */
+void arcturus_engine_cb_set_sync_prog(arcturus_engine_cb *cb, int on);
 /* every fragment texture of CB's draws the null texture (CommandBuffer::setNullFsTextures): for measuring only */
 void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb *cb, int on);
+/* Select the pass log before recording. Zero dimensions, minimum time
+ * or draw count mean no filter on that field. At successful completion,
+ * emit one bounded line per match until emit returns zero. No draw waits. */
+void arcturus_engine_cb_enable_pass_log(arcturus_engine_cb *cb, unsigned width, unsigned height);
+/* Diagnostic selection for the next draw alone. Pipeline and variant
+ * are process-local ordinal numbers. No key or shader data is logged. */
+void arcturus_engine_cb_note_selection(arcturus_engine_cb *cb, unsigned pipeline, unsigned variant, char decision);
+void arcturus_engine_cb_log_passes(arcturus_engine_cb *cb, unsigned min_us, unsigned draws,
+                                   int (*emit)(const char *, void *), void *context);
 /* each draw of CB's sysmem passes timed alone (CommandBuffer::setProfileDraws, before anything is recorded) and, once it
  * has completed, draw I's program name (valid while CB lives) and microseconds; the count is returned, -1 past them */
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb *cb, int on);
@@ -629,6 +684,12 @@ int arcturus_engine_cb_dispatch(arcturus_engine_cb *cb, arcturus_engine_kernel *
  * a declared texture or sampler missing, a texture whose dimension or element class is not the kernel's, one made without
  * write usage where the kernel writes. arcturus_engine_cb_dispatch is this with no textures and no samplers. */
 int arcturus_engine_cb_dispatch2(arcturus_engine_cb *cb, arcturus_engine_kernel *kernel, const unsigned groups[3], const unsigned threads[3],
+    arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
+    arcturus_engine_texture *const *textures, unsigned texture_count,
+    arcturus_engine_sampler *const *samplers, unsigned sampler_count);
+/* dispatchThreads:threadsPerThreadgroup:. GRID counts individual threads. The last group on each axis
+ * has the size of the remainder, including when the grid is smaller than a single full group. */
+int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb *cb, arcturus_engine_kernel *kernel, const unsigned grid[3], const unsigned local[3],
     arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
     arcturus_engine_texture *const *textures, unsigned texture_count,
     arcturus_engine_sampler *const *samplers, unsigned sampler_count);
@@ -667,7 +728,15 @@ int arcturus_engine_queue_fence_passed(arcturus_engine_queue *queue, uint32_t fe
 enum arcturus_engine_status arcturus_engine_cb_status(arcturus_engine_cb *cb);
 /* why it ended in ARCTURUS_ENGINE_ERROR, or "" */
 const char *arcturus_engine_cb_error(arcturus_engine_cb *cb);
-/* how long the GPU had it, in nanoseconds (commit to fence), once completed */
+/* Host uptime in nanoseconds at submit, return from successful submit, and observation of the fence.
+ * All zero until successful completion. These do not expose GPU counter values. */
+struct arcturus_engine_host_times { uint64_t submit, accepted, fence; };
+struct arcturus_engine_host_times arcturus_engine_cb_host_times(arcturus_engine_cb *cb);
+/* Execution interval on the host uptime axis, in ns. With profiling active the endpoints
+ * come from the GPU counter. Otherwise these are ordered host bounds. Zero until completion. */
+struct arcturus_engine_device_times { uint64_t start, end; int sampled; };
+struct arcturus_engine_device_times arcturus_engine_cb_device_times(arcturus_engine_cb *cb);
+/* profiler interval in nanoseconds (commit preparation to fence), once completed */
 int64_t arcturus_engine_cb_gpu_nanoseconds(arcturus_engine_cb *cb);
 
 #ifdef __cplusplus

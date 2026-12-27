@@ -106,6 +106,55 @@ BENCH_RAMDISK=../ios27/root26-darwin.apfs BENCH_CMDLINE="root_apfs=ufs_darwin uf
 The two FIPS values are 27.2's; another build's come from the first boot's log ("In variable" and "MAC
 generated"). The phone's own steps, and what it runs, are in its package's README.
 
+## Preloading the Arcturus cache on alioth
+
+Use a local RAM volume without `var_store`, the same chip-tagged plug-in, `metal_apps=0 metal_phases=1 arcturus_hud=0`
+and the same lock-screen sequence for both runs. Leave user apps closed. For the cold image point
+`ARCTURUS_CACHE_SEED` at an empty directory so the builder cannot pick up a previous seed from `$OBJ`.
+Set `RC_JOBS` to a local file with this command on one line. The root job waits 360 seconds before copying
+the two system users' private directories and the three possible fallback locations.
+
+```text
+/hakios/bin/to_bench --wait 360 /private/var/db/arcturus-engine-cache/501 /private/var/db/arcturus-engine-cache/0 /private/var/tmp/arcturus-engine-cache /private/var/tmp/arcturus-engine-cache-501 /private/var/tmp/arcturus-engine-cache-0
+```
+
+For a 600 s cold run add `out_mb=64` without `rec_sound`. Check for `hakios-out: /dev/hakios-out takes 64 MB`
+and `to_bench: ... so far N files` with a nonzero count. Some fallback directories can be absent. If the
+device is full, discard the capture. Before leaving the loader, fetch `$RAW` with `bench out "$RAW"`.
+Files use the loader's `oem sound` slot. The capture starts with `RWOUT001`.
+Set `GEN` to the eight hexadecimal digits in `cache: chip=0x06050002 generation=...` and `SEED` to a fresh
+local path. Rebuild the small image in the original build environment.
+
+```sh
+python3 darwin/tools/bench-out.py "$RAW" "$SEED" --seed-generation "$GEN" --chip 0x06050002
+ARCTURUS_CACHE_SEED="$SEED" RC_JOBS= bash darwin/userland/root26-darwin.sh
+diff -qr "$SEED" "$IOS/root26-darwin-tree/share/arcturus-engine-cache"
+```
+
+The seed contains the matching generation's chip-tagged stages and kernels and their raw fold masks.
+The default limit is 16 MiB. A truncated record, invalid header or conflicting duplicate stops the import.
+Keep the capture, seed and seeded image local.
+
+To extend a lock-screen capture with programs first used during interaction, collect a second
+capture after unlocking, opening applications and scrolling. Use the same chip and generation.
+The second run can use the first seed. Its writable cache can contain only the extra variants.
+Repeat the option for additional captures. Each capture must have matching records. Identical
+entries count once toward the combined limit. Choose a new output directory for each merge.
+
+```sh
+python3 darwin/tools/bench-out.py "$RAW" "$COMBINED" --seed-generation "$GEN" --chip 0x06050002 \
+    --merge-capture "$INTERACTION"
+```
+
+Use the combined directory as the next image's `ARCTURUS_CACHE_SEED`. This reuses the local
+captures across RAM boots without writing to a persistent phone volume.
+
+For the warm run omit `out_mb`. Check for the same generation and `cache warmup: preloaded N stages (M folds)`.
+That count includes files found during the scan. To measure reuse, compare the first `compile phases:` result
+for the same process and stage name in each run. Look for `status=compiled` becoming `status=hit`, and compare
+`pipeline: render` times for the same name. Count all hits as a fraction of hits plus compiles in the same
+time window, with `status=refused` reported separately. Later hits in one run can come from its own cache.
+
 ## More
 
 - [Documentation/architecture.md](../Documentation/architecture.md): "Darwin user space", and "What is not in this repository".

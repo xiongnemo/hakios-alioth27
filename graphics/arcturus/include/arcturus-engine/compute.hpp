@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/kernel.hpp"
 #include "arcturus-engine/pm4.hpp"
 
@@ -104,15 +105,39 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
 // slot cannot read as a fault. (Gallium's zero dummy_view is blessed for the TEXTURE table only; no Mesa driver runs a
 // bound IBO table with a zero entry. The texture table's unused slots ARE zeros, as Gallium's are.)
 
+// Each non-divisible axis has a run of whole groups and one shorter group. Every region
+// runs a rectangular grid of full physical groups, so all lanes of each group can reach a barrier.
+struct ThreadRegion {
+    uint32_t groups[3] = {};          // physical CP_EXEC_CS counts
+    uint32_t local[3] = {};           // actual threadgroup dimensions, including short edges
+    uint32_t gridGroups[3] = {};      // whole logical grid, in groups
+    uint32_t gridBase[3] = {};        // split_grid_value: whole thread extent minus actual size on split axes
+};
+struct ThreadGrid {
+    ThreadRegion regions[8] = {};
+    uint32_t count = 0;
+};
+bool planThreads(const Kernel& kernel, const uint32_t threads[3], const uint32_t nominal[3], ThreadGrid* plan, std::string* why);
+
 // What the dispatch stream is made of, each part switchable. The defaults are the whole sequence; a part switched off
 // is for finding, on the phone, which part a hang needs (arcturus-engine-probe --bisect runs end_only under each), since
 // the fake GPU cannot tell: on 28 October every dispatch, end_only included, left the HLSQ busy and the SP idle.
 struct Options {
     bool prelude = true;        // SP_MODE_CONTROL, SP_PERFCTR_ENABLE, SP_FLOAT_CNTL, as computerator opens with
     bool invalidateCmd = true;  // HLSQ_INVALIDATE_CMD before the program
-    bool hlsqCopies = true;     // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1
+    bool hlsqCopies = a6xx::kHasLpac;   // the gen4 (has_lpac) copies: HLSQ_CS_CTRL_REG1, SP_CS_CNTL_0/1 (not on the A650's gen3:
+                                        // fd6_compute.cc:119, :231 and computerator a6xx.cc:191 write them only with has_lpac)
     bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
     bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
+    // CACHE_INVALIDATE and a wait for idle FIRST, before any load of the dispatch's: CP_LOAD_STATE6's indirect loads (the
+    // constant ranges, the table's descriptors, the program) read memory through the UCHE, and `invalidate` above comes
+    // after them. Nothing else empties the UCHE between two submissions of one process (hakios's ring puts only the CCU
+    // invalidates ahead of each, as msm's a6xx_submit does; a switch of address space invalidates it), so a constant
+    // buffer given the address of a freed one a kernel had read was loaded as the freed one's words: on hakios 16.5
+    // (12-26) the probe's first tex_fill read its c as 7, in[0] of ptr_phi's input freed just before. Gallium's batch
+    // start invalidates first (fd6_emit_restore: fd6_cache_inv, then the WFI), turnip's too (tu6_init_hw), and so does
+    // the draw's here (render.cpp passStart)
+    bool invalidateFirst = true;
     bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
     bool tail = true;           // the end: RB_DONE_TS, a wait for it, CACHE_FLUSH_TS, a wait for it
     bool tailRbDone = true;     // ... the RB_DONE_TS half of it
@@ -133,6 +158,7 @@ struct Options {
     // A cap below a6xx::kInstrCacheSize (Mesa's instr_cache_size for this chip) on the program units CP_LOAD_STATE6
     // preloads; 0 is none. For a probe that has the GPU fetch the rest past the preload of a program that would fit.
     uint32_t preloadCap = 0;
+    const ThreadRegion* region = nullptr;   // direct dispatchThreads only, consumed during encoding
 };
 
 // The whole dispatch into STREAM: KERNEL over GROUPS work groups of LOCAL threads each, BUFFERS bound by index,
