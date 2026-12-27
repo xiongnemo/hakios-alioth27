@@ -320,6 +320,29 @@ class Sandbox(unittest.TestCase):
 
 
 class Check(Sandbox):
+    def test_alioth_mic_route(self):
+        src = ROOT / 'arch/arm64/boot/dts/alioth'
+        device = self.dir / 'devices/alioth'
+        device.mkdir()
+        shutil.copyfile(src / 'soc.dtsi', device / 'soc.dtsi')
+        board = device / 'board.dts'
+        original = (src / 'board.dts').read_text()
+        board.write_text(original)
+        self.assertEqual(self.problems(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.codec_dp = 1, .master_port = 2, .interval = 1, .offset1 = 1, .lane = 0, .amic_reset = 6, '
+                      '.adc = 1, .adc_mode = 3, .gain = 20, .adc_mux = 0, .decimator = 0, .dma_mask = 1', table)
+        for old, new in (('tx-port = <1 2 1 1 0 6>;', ''), ('tx-path = <1 3 20 0 0 1>;', ''),
+                         ('tx-port = <1 2 1 1 0 6>;', 'tx-port = <1 2 1 1 1 6>;'),
+                         ('tx-path = <1 3 20 0 0 1>;', 'tx-path = <2 3 20 0 0 1>;')):
+            self.assertIn(old, original)
+            board.write_text(original.replace(old, new))
+            self.assertIn('complete alioth WCD938x route', self.problems())
+        board.write_text(original)
+        self.board('\tloader {', '\tmic { codec-reset = <32>; tx-port = <1 2 1 1 0 6>; '
+                   'tx-path = <1 3 20 0 0 1>; };\n\tloader {')
+        self.assertIn('complete alioth WCD938x route', self.problems())
+
     def test_board_memory_defaults(self):
         table = boards.table_text(*boards.load())
         self.assertNotIn('.ramfs_map =', table)

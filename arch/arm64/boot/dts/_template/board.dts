@@ -154,6 +154,9 @@
 	// The microphones' codec, for the feature "mic-wcd938x": a WCD938x on the SoC's SoundWire.
 	// mic {
 		// codec-reset = <83>;          // the codec's node: reset-gpios (qcom,wcd-rst-gpio-node's pin in vendor trees)
+		// Only on alioth with codec-reset GPIO32, the following pair describes the planned TX route.
+		// tx-port = <1 2 1 1 0 6>;    // codec DP, master port, sample interval, offset1, lane, AMIC divider at reset
+		// tx-path = <1 3 20 0 0 1>;   // ADC, mode, gain, TX ADC mux, decimator, TX_CDC_DMA_TX_3 mask
 	// };
 
 	// The speaker's two amplifiers, for the feature "speaker-aw88261": Awinic AW88261 on two of the SoC's

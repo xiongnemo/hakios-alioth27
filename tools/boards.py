@@ -184,7 +184,7 @@ BOARD_SCHEMA = {
             'zap_memory': (int, False), 'zap_memory_size': (int, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
             'alt_model': (str, False), 'alt_bins': ([int], False)},
-    'mic': {'codec_reset': (int, True)},
+    'mic': {'codec_reset': (int, True), 'tx_port': ([int], False), 'tx_path': ([int], False)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
     'screen': {'statusbar_leading_shift': (int, True), 'flip_region': (int, False)},
@@ -983,6 +983,11 @@ def load(problems=None):
                 problems.add(f'{rel} [gpu]', 'zap_memory_size: whole pages, 0x1000 to 0x100000')
         if 'mic' in data and not 0 <= data['mic']['codec_reset'] <= 255:
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
+        mic = data.get('mic', {})
+        if 'tx_port' in mic or 'tx_path' in mic:
+            if name != 'alioth' or data.get('soc') != 'sm8250' or mic.get('codec_reset') != 32 or \
+                    mic.get('tx_port') != [1, 2, 1, 1, 0, 6] or mic.get('tx_path') != [1, 3, 20, 0, 0, 1]:
+                problems.add(f'{rel} [mic]', 'tx-port and tx-path require the complete alioth WCD938x route')
         radio = data.get('wifi')
         if radio is not None:
             if radio['radio_model'] not in (0, 1, 2):
@@ -1317,7 +1322,13 @@ def table_text(socs, boards):
                        f'.address = {imu["address"]:#04x}, .full_scale = {imu["full_scale"]}, '
                        f'.axis = {{ {", ".join(map(str, axis))} }}, .sign = {{ {", ".join(map(str, sign))} }} }},')
         if board.get('mic'):
-            out.append(f'\t\t.mic = {{ .wired = 1, .codec_reset = {board["mic"]["codec_reset"]} }},')
+            mic = board["mic"]
+            route = ''
+            if 'tx_port' in mic:
+                fields = ('codec_dp', 'master_port', 'interval', 'offset1', 'lane', 'amic_reset',
+                          'adc', 'adc_mode', 'gain', 'adc_mux', 'decimator', 'dma_mask')
+                route = ''.join(f', .{key} = {v}' for key, v in zip(fields, mic['tx_port'] + mic['tx_path']))
+            out.append(f'\t\t.mic = {{ .wired = 1, .codec_reset = {mic["codec_reset"]}{route} }},')
         own = board.get('storage')
         if own:
             out.append(f'\t\t.storage = {{ .first_lba = {own["first_lba"]}ULL, .blocks = {own["last_lba"] - own["first_lba"] + 1}ULL, '

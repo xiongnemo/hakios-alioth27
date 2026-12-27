@@ -28,7 +28,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Found, set up and its waveforms loaded (`haptic=3`, 2026-12-27); nothing played yet. The 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
 | Sensors (light, accelerometer, gyroscope) | `slpi` / `slpi=1 sensors=1 slpi_step=N` | The accelerometer and the gyroscope work (2026-12-27): the sensor DSP starts in 100 ms, is served its files, samples both (gravity 9.78 m/s2 at rest) and stops when asked; step 8 gives iOS what it asks for, the accelerometer for the whole of a run. The light sensor is found and gives iOS its reading (0 lux in the dark; not checked in the light). Off unless asked for. Needs the phone's own `slpi.mdt`, its parts and `slpi.registry` in the small image's `fw/` (never published) |
 | Audio DSP | `adsp` / `adsp=1` | Works (2026-12-27): TrustZone takes its image, it starts, GLINK and QRTR come up and its audio services answer; it stops when asked. `glink-queue` in `adsp { }` is what it had waited for. Run with `battmgr=0 mic=0` |
-| Microphone (WCD938x) | `mic-wcd938x` / `adsp=1 battmgr=0 sound=0 mic=1` | Host-tested observation only. Disabled by default. No recording or codec setup yet. |
+| Microphone (WCD938x) | `mic-wcd938x` / `adsp=1 battmgr=0 sound=0 mic=1` | Disabled by default. Observation on hardware, optional link probe in host tests only. Capture stays disabled. |
 | Speakers (two CS35L41) | `speaker-cs35l41` / `sound=4` with `adsp=1 battmgr=0 mic=0` | Works (2026-12-27): iOS's own sounds come out of both, the amplifiers' protection running, 40 dB under full scale so far (`sound_below=320`); louder is not tried. The 16.5 port's driver for these amplifiers and its MI2S port. Off unless asked for. Needs the phone's own files in the small image's `fw/cs35l41/` (below) |
 | Wi-Fi (QCA6390) | `wifi-qca6390` / `wifi_step=N`, `wifi=1` | Step 1, which only reads, passes on the phone (2026-12-27); the rest is written and not yet run there: the 16.5 port's way to this radio (its PCIe port, MHI, the firmware started again after its calibration) under this tree's ath11k. Off unless asked for. Needs the phone's own files in the small image's `fw/qca6390/` (below) |
 | Bluetooth (QCA6390) | `bluetooth-qca6390` / `bt_step=1` | Not working yet: step 1 reads its pins, clocks and supplies and writes nothing (written 2026-12-27) |
@@ -112,8 +112,36 @@ or SoundWire writes. The temporary votes and clock requests still go through the
 
 Check for `mic: alioth: observed`, the master version (`COMP_HW_VERSION`), both clocks off and votes returned.
 A refused, missing or malformed reply is a failure even if the thread says `mic: done`. During shutdown the
-retained log may repeat these lines. Modes 2–4 are refused until the SM8250 port, divider and ADC path are
-implemented and tested.
+retained log may repeat these lines.
+
+### Optional TX SoundWire probe
+
+Use `adsp=1 battmgr=0 sound=0 mic=2 mic_alioth_probe=1` on alioth for a single host-tested probe.
+The explicit `sound=0` and `adsp=1` arguments are required. Remove the probe argument and return to `mic=1`
+for observation, or omit both microphone arguments to leave the microphone off. Capture modes 3 and 4
+remain blocked on this board.
+
+The `mic` node records the main microphone route from the same board's 16.5 port. `tx-port` gives WCD938x
+DP1, master port 2, sample interval field 1, offset1 1, lane 0 and the AMIC divider reset field 6 seen in
+both registers during the 27 survey. `tx-path` gives ADC1, normal mode 3, gain 20, TX ADC mux 0, DEC0
+and channel mask 1 on TX_CDC_DMA_TX_3. The `PLAN ONLY` line reports this configuration. The probe leaves
+the dividers, ports, ADC path, bias, DMA and recording services untouched.
+
+After the two LPASS votes and TX core and NPL clocks, the driver checks the idle layout and dividers.
+Only then can it pulse GPIO32, borrow LPASS pins 0–2, start the macro clocks and bring up the TX master
+without HCTL. It relies on existing rail power and never changes PMIC settings. It waits for the expected
+TX device and reads its digital identity twice, then reads bias, ADC request, mode and gain. No codec
+register writes are issued. A missing device could still indicate missing power.
+
+Require `observed idle v1.5.1 without HCTL, AMIC reset fields 6/6`, `the SoundWire link IS UP`,
+`observed TX identity stable, bias=0 ADC request=0` and finally
+`mic: alioth: probe=OK stage=read complete release=acknowledged no capture`. Observed mode and gain can
+differ from the planned values. The driver resets the master, stops the macro clocks, restores the
+pins and reset, then releases the two clocks and votes. It checks readable idle state and DSP replies.
+FREQ_MCLK reads zero regardless of writes, so its reset write cannot be verified by readback. Any
+`probe=FAILED`, `release=unconfirmed`, refusal, missing result or stop is inconclusive for the link test.
+Keep playback off and investigate the reported stage before any further probe. No microphone samples
+are taken and this test cannot verify the analog path.
 
 ## The speakers' files and levels
 

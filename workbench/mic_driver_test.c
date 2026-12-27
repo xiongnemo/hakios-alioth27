@@ -41,6 +41,13 @@ cell(uint64_t address)
 
 /* ---- the TX SoundWire master, where a scenario wants it: its link, its command FIFO and a device's registers - */
 
+#define K40_SWR         0x03230000u
+#define K40_TX          0x03220000u
+#define K40_SLEW        0x0355a000u
+static bool no_codec, stuck_on_release, fifo_busy_after_link;
+static unsigned break_write;
+static void stop_probe(void);
+static bool end_at_read;
 #define SWR             0x04230000u     /* the made-up SoC's tx-swr */
 static struct {
 	bool modelled, answers, wrong_id, fifo_full, reads_unanswered;
@@ -121,6 +128,8 @@ hakios_test_rd(vm_offset_t address)
 {
 	uint32_t value;
 
+	if (address >= K40_SWR && address < K40_SWR + 0x2000 &&
+	    swr_model_rd(address - K40_SWR + SWR, &value)) return value;
 	swr.slave_status_reads += address == SWR + 0x1090;     /* (MCP_SLV_STATUS, modelled or not) */
 	return swr_model_rd(address, &value) ? value : *cell(address);
 }
@@ -128,8 +137,23 @@ hakios_test_rd(vm_offset_t address)
 void
 hakios_test_wr(vm_offset_t address, uint32_t value)
 {
+	if (address >= K40_SWR && address < K40_SWR + 0x2000) {
+		swr_model_wr(address - K40_SWR + SWR, value);
+		if (address == K40_SWR + 4 && value == 3 && swr.linked && !no_codec) {
+			if (fifo_busy_after_link) swr.fifo_full = true;
+			*cell(K40_SWR + 0x550) = 0x01170223;
+			*cell(K40_SWR + 0x554) = 0xd;
+			*cell(K40_SWR + 0x1090) = 1u << 8;
+		}
+		if (address == K40_SWR + 8 && value == 1) {
+			*cell(K40_SWR + 0x1090) = *cell(K40_SWR + 0x500) = 0;
+			*cell(K40_SWR + 0x1044) = *cell(K40_SWR + 0x314) = 0;
+			if (!stuck_on_release) *cell(K40_SWR + 0x101c) = 0;
+		}
+		if (end_at_read && address == K40_SWR + 0x304) stop_probe();
+	}
 	swr_model_wr(address, value);
-	*cell(address) = value;
+	if (write_count + 1 != break_write) *cell(address) = value;
 	if (write_count < CELLS) {
 		writes[write_count++] = address;
 	}
@@ -165,6 +189,7 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 #include "board/board.c"
 #define get mic_get
 #include "board/mic.c"
+static void stop_probe(void) { stopping = true; }
 #undef get
 #undef printf
 
@@ -1174,10 +1199,149 @@ a_read_that_faults(void)
 }
 
 /* Run through the real entry point and the generated K40 row. No vote, mapping or write on refusal. */
+#define PROBE_ARGS "adsp=1 battmgr=0 sound=0 mic=2 mic_alioth_probe=1"
+
+static void
+alioth_route_test(void)
+{
+	board = "alioth";
+	boot_args = PROBE_ARGS;
+	const struct hakios_board *b = hakios_board();
+	CHECK(b && alioth_route(b), "generated K40 DP1, port 2, interval/offset 1, lane 0, divider 6, ADC1 normal gain 20, DEC0");
+	if (!b) return;
+	struct hakios_board changed;
+	found = &changed;
+	for (unsigned i = 0; i < 12; ++i) {
+		changed = *b;
+		switch (i) {
+		case 0: changed.mic.codec_dp++; break;
+		case 1: changed.mic.master_port--; break;
+		case 2: changed.mic.interval = 7; break;
+		case 3: changed.mic.offset1 = 0; break;
+		case 4: changed.mic.lane++; break;
+		case 5: changed.mic.amic_reset = 12; break;
+		case 6: changed.mic.adc++; break;
+		case 7: changed.mic.adc_mode = 5; break;
+		case 8: changed.mic.gain = 6; break;
+		case 9: changed.mic.adc_mux++; break;
+		case 10: changed.mic.decimator++; break;
+		case 11: changed.mic.dma_mask = 2; break;
+		}
+		hakios_mic_dsp_up();
+		CHECK(level == 0 && !fake_threads_started && !dsp_asked && !maps, "reject route field %u", i);
+	}
+	found = b;
+}
+
+enum probe_case {
+	PROBE_OK, BAD_VERSION, IN_USE, BAD_DIVIDER, MISSING_MAP, IRQ_ACTIVE, FIFO_PENDING, BAD_CLOCK, BAD_PIN,
+	NO_LINK, NO_CODEC, FIFO_BUSY, ACTIVE_BIAS,
+	SILENT_CODEC, MISMATCH, UNREADABLE, ACTIVE_ADC, STOPPING, STUCK_MASTER, RELEASE_ERROR,
+};
+
+static void
+run_probe(enum probe_case which)
+{
+	board = "alioth";
+	boot_args = PROBE_ARGS;
+	swr.modelled = swr.answers = true;
+	*cell(K40_SWR) = 0x01050001;
+	*cell(K40_SWR + 0x100) = 0x036840c1;
+	*cell(K40_SWR + 0x104) = 3;
+	*cell(K40_SWR + 0x1048) = 0x3fff00;
+	*cell(K40_TX + 0xd0) = *cell(K40_TX + 0xd4) = 6;
+	*cell(0x0f520000) = 1;
+	for (unsigned i = 0; i < 3; i++) *cell(0x033c0000 + i * 0x1000) = 0xc01;
+	*cell(K40_SLEW) = 0xe2;
+	swr.device_reg[4][0x3402] = 0x5a;
+	swr.device_reg[4][0x3410] = 3;
+	swr.device_reg[4][0x300e] = 7;
+	dsp_will(DSP_OWN_ANSWER, 0, 11);
+	dsp_will(DSP_OWN_ANSWER, 0, 12);
+	switch (which) {
+	case BAD_VERSION: (*cell(K40_SWR))++; break;
+	case IN_USE: *cell(K40_SWR + 4) = 1; break;
+	case BAD_DIVIDER: *cell(K40_TX + 0xd4) = 12; break;
+	case MISSING_MAP: fail_map = K40_SLEW; break;
+	case BAD_CLOCK: short_reply = 4; break;
+	case BAD_PIN: break_write = 4; break;
+	case NO_LINK: swr.answers = false; break;
+	case NO_CODEC: no_codec = true; break;
+	case IRQ_ACTIVE: *cell(K40_SWR + 0x210) = 1; break;
+	case FIFO_PENDING: swr.waiting = true; break;
+	case FIFO_BUSY: fifo_busy_after_link = true; break;
+	case ACTIVE_BIAS: swr.device_reg[4][0x3022] = 0x40; break;
+	case SILENT_CODEC: swr.reads_unanswered = true; break;
+	case MISMATCH: swr.wrong_id = true; break;
+	case UNREADABLE: swr.device_reg[4][0x3402] = 0; break;
+	case ACTIVE_ADC: swr.device_reg[4][0x3457] = 2; break;
+	case STOPPING: end_at_read = true; break;
+	case STUCK_MASTER: stuck_on_release = true; break;
+	case RELEASE_ERROR: short_reply = 5; break;
+	default: break;
+	}
+	hakios_mic_dsp_up();
+	EVENTUALLY(logged("mic: done"), 2000, "probe finished");
+	hakios_mic_dsp_down();
+	CHECK(!!logged("probe=OK") == (which == PROBE_OK) && !!logged("probe=FAILED") == (which != PROBE_OK), "outcome %d", which);
+	CHECK(!!logged("release=unconfirmed") == (which == STUCK_MASTER || which == RELEASE_ERROR), "release %d", which);
+	CHECK(!tx_hctl.base && !written(K40_SWR + 0x300) && !written(K40_TX + 0xd0) && !written(K40_TX + 0xd4),
+	    "no HCTL, codec writes or divider changes");
+	CHECK(!mic_stream_open && !mic_copp_open && !mic_port_on && !mic_mapped && !memory_taken &&
+	    !core_clock && !npl_clock && !voted[3] && !voted[4], "no stream or outstanding ownership");
+	CHECK(dsp_asked == 8 && dsp_heard[6].words[1] == 12 && dsp_heard[7].words[1] == 11, "only clocks and votes");
+	for (unsigned i = 2; i <= 5; i++) {
+		CHECK(dsp_heard[i].opcode == AFE_SVC_CMD_SET_PARAM && dsp_heard[i].words[4] == AFE_MODULE_CLOCK_SET &&
+		    dsp_heard[i].words[8] == (i == 2 || i == 5 ? CLOCK_TX_CORE : CLOCK_TX_NPL) &&
+		    dsp_heard[i].words[11] == (i < 4), "clock order %u", i);
+	}
+	for (unsigned i = 0; i < write_count; i++) {
+		uint64_t a = writes[i];
+		CHECK(!(a >= K40_SWR + 0x1100 && a < K40_SWR + 0x2000) && !(a >= K40_TX + 0x100 && a < K40_TX + 0x1000),
+		    "no data ports or decimator");
+	}
+	if (which == PROBE_OK) {
+		CHECK(logged("PLAN ONLY DP1 to master 2") && logged("observed TX identity stable, bias=0 ADC request=0 mode=3 gain=7") &&
+		    written(K40_SWR + 0x304) == 12, "observations distinct from planned gain");
+	}
+	if (which >= BAD_VERSION && which <= BAD_CLOCK) {
+		CHECK(!write_count, "no writes on refusal");
+	} else {
+		CHECK(alioth_idle() && *cell(K40_SLEW) == 0xe2 && !swr.linked, "pins, reset and clocks back");
+	}
+	if (which == FIFO_BUSY) CHECK(!swr.commands, "busy FIFO left alone");
+	if (which == SILENT_CODEC || which == STOPPING) CHECK(!swr.fifo_reads, "no stale read");
+}
+
+#define PROBE_CASE(name, which) static void name(void) { run_probe(which); }
+PROBE_CASE(probe_ok, PROBE_OK)
+PROBE_CASE(probe_bias, ACTIVE_BIAS)
+PROBE_CASE(probe_pending, FIFO_PENDING)
+PROBE_CASE(probe_irq, IRQ_ACTIVE)
+PROBE_CASE(probe_version, BAD_VERSION)
+PROBE_CASE(probe_owned, IN_USE)
+PROBE_CASE(probe_divider, BAD_DIVIDER)
+PROBE_CASE(probe_map, MISSING_MAP)
+PROBE_CASE(probe_clock, BAD_CLOCK)
+PROBE_CASE(probe_pin, BAD_PIN)
+PROBE_CASE(probe_link, NO_LINK)
+PROBE_CASE(probe_missing, NO_CODEC)
+PROBE_CASE(probe_busy, FIFO_BUSY)
+PROBE_CASE(probe_silent, SILENT_CODEC)
+PROBE_CASE(probe_reply, MISMATCH)
+PROBE_CASE(probe_identity, UNREADABLE)
+PROBE_CASE(probe_active, ACTIVE_ADC)
+PROBE_CASE(probe_stop, STOPPING)
+PROBE_CASE(probe_reset, STUCK_MASTER)
+PROBE_CASE(probe_release, RELEASE_ERROR)
+
 static void
 alioth_off(void)
 {
-	static const char *args[] = { "", "mic=0", "mic=2", "mic=3", "mic=4", "mic=99", "mic=1 sound=4" };
+	static const char *args[] = { "", "mic=0", "mic=2", "mic=3", "mic=4", "mic=99", "mic=1 sound=4",
+		"adsp=1 sound=0 mic=2", "adsp=1 mic=2 mic_alioth_probe=1", "sound=0 mic=2 mic_alioth_probe=1",
+		"adsp=1 sound=4 mic=2 mic_alioth_probe=1", "adsp=1 sound=0 mic=2 mic_alioth_probe=2",
+		"adsp=1 sound=0 mic=3 mic_alioth_probe=1", "adsp=1 sound=0 mic=4 mic_alioth_probe=1" };
 
 	board = "alioth";
 	for (unsigned i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
@@ -1311,6 +1475,27 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "nothing_after_the_run_ends", nothing_after_the_run_ends },
+		{ "alioth_route", alioth_route_test },
+		{ "probe_ok", probe_ok },
+		{ "probe_bias", probe_bias },
+		{ "probe_pending", probe_pending },
+		{ "probe_irq", probe_irq },
+		{ "probe_version", probe_version },
+		{ "probe_owned", probe_owned },
+		{ "probe_divider", probe_divider },
+		{ "probe_map", probe_map },
+		{ "probe_clock", probe_clock },
+		{ "probe_pin", probe_pin },
+		{ "probe_link", probe_link },
+		{ "probe_missing", probe_missing },
+		{ "probe_busy", probe_busy },
+		{ "probe_silent", probe_silent },
+		{ "probe_reply", probe_reply },
+		{ "probe_identity", probe_identity },
+		{ "probe_active", probe_active },
+		{ "probe_stop", probe_stop },
+		{ "probe_reset", probe_reset },
+		{ "probe_release", probe_release },
 		{ "alioth_off", alioth_off }, { "alioth_bad_wiring", alioth_bad_wiring }, { "alioth_observe", alioth_observe },
 		{ "alioth_short_vote", alioth_short_vote }, { "alioth_clock_refused", alioth_clock_refused },
 		{ "alioth_clock_failure", alioth_clock_failure },

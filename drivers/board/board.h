@@ -422,6 +422,8 @@ struct hakios_board {
 	struct {
 		uint8_t wired;                  /* the board gives the section */
 		uint8_t codec_reset;            /* the SoC's pin the codec's reset is on */
+		uint8_t codec_dp, master_port, interval, offset1, lane, amic_reset;
+		uint8_t adc, adc_mode, gain, adc_mux, decimator, dma_mask;
 	} mic;
 
 	/* the Wi-Fi radio (board: wifi { }), for the driver's layer under it (board/lx.c) */

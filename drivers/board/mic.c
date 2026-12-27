@@ -3,7 +3,8 @@
  * mic { }, the LPASS blocks the SoC file's lpass { }. The numbers below were found on the first phone,
  * from Android's own live device tree, its mixer paths (fw-audio/android/) and the vendor's open kernel (techpack/audio: asoc/codecs/bolero/, asoc/codecs/wcd938x/,
  * soc/swr-mstr-ctrl.c, soc/pinctrl-lpi.c, dsp/q6afe.c, asoc/codecs/audio-ext-clk-up.c).
- * Boot-arg mic=N (off by default) requires adsp=1 and on alioth supports only mic=1 with playback off.
+ * Boot-arg mic=N is off by default and requires adsp=1, with alioth limited to observation (1) or the explicit link probe (2).
+ * Boot-arg mic_alioth_probe=1 with mic=2 adsp=1 sound=0 on alioth enables one temporary SoundWire link and codec reads without capture.
  * board/adsp.c calls hakios_mic_dsp_up() once the DSP's audio services are up.
  *
  * The main microphone under Android (mixer paths "handset-mic" = "amic1", "audio-record"): the
@@ -81,6 +82,8 @@ static LCK_MTX_DECLARE(mic_lock, &mic_lock_group);      /* what is asked for, an
 
 static uint32_t level;
 static bool running;
+static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_down()) */
+static bool alioth_probe, restoring, restore_failed;
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -172,7 +175,7 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value, uint32_t
 {
 	uint32_t back;
 
-	if (broken) {
+	if (!restoring && (broken || (alioth_probe && stopping))) {
 		return false;
 	}
 	if (b->base == 0) {
@@ -183,6 +186,7 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value, uint32_t
 	back = rd(b->base + offset);
 	if ((back & check) != (value & check)) {
 		say("mic: %s %s (%#x) <- %#x, but it reads %#x: STOPPING HERE\n", b->name, name, b->phys + offset, value, back);
+		if (restoring) restore_failed = true;   /* still attempt every remaining release */
 		broken = true;
 		return false;
 	}
@@ -323,6 +327,8 @@ vote(uint32_t block, const char *client)
 	    AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST, &answer)) {
 		if (unanswered) {
 			held(what);
+		} else if (alioth_probe && answer.opcode == AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST) {
+			held(what);     /* truncated handle */
 		}
 		return false;
 	}
@@ -342,7 +348,8 @@ devote(uint32_t block)
 		return;
 	}
 	snprintf(what, sizeof(what), "the LPASS's vote for block %u, given back", block);
-	(void)command(what, APR_SVC_AFE, AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST, request, sizeof(request), 0, NULL);
+	if (!command(what, APR_SVC_AFE, AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST, request, sizeof(request), 0, NULL) &&
+	    restoring) restore_failed = true;
 	voted[block] = false;
 }
 
@@ -368,11 +375,11 @@ static void
 clocks_off(void)
 {
 	if (npl_clock) {
-		(void)afe_clock("the TX macro's NPL clock, off", CLOCK_TX_NPL, false);
+		if (!afe_clock("the TX macro's NPL clock, off", CLOCK_TX_NPL, false) && restoring) restore_failed = true;
 		npl_clock = false;
 	}
 	if (core_clock) {
-		(void)afe_clock("the TX macro's core clock, off", CLOCK_TX_CORE, false);
+		if (!afe_clock("the TX macro's core clock, off", CLOCK_TX_CORE, false) && restoring) restore_failed = true;
 		core_clock = false;
 	}
 	devote(LPASS_HW_DCODEC_BLOCK);
@@ -633,7 +640,7 @@ pins_restore(void)
 #define SWRS_SCP_INT_STATUS_MASK_1      0x41
 
 static bool tx_clocks_taken, master_taken;
-static uint32_t found_hctl;
+static uint32_t found_hctl, found_fifo_cfg;
 static uint8_t read_id = 0;
 
 static bool
@@ -665,7 +672,7 @@ tx_clocks_off(void)
 		return;
 	}
 	broken = false;
-	(void)put_bits(&tx_macro, "SWR_CONTROL: clock off", TX_SWR_CONTROL, 0x01, 0x00);
+	(void)put_bits(&tx_macro, "SWR_CONTROL: clock off", TX_SWR_CONTROL, alioth_probe ? 0x03 : 0x01, 0x00);
 	(void)put_bits(&tx_macro, "FS_CNT_CONTROL: off", TX_FS_CNT_CONTROL, 0x01, 0x00);
 	(void)put_bits(&tx_macro, "MCLK_CONTROL: off", TX_MCLK_CONTROL, 0x01, 0x00);
 	(void)put(&tx_macro, "FREQ_MCLK: as at reset", TX_FREQ_MCLK, 0, 0);
@@ -690,16 +697,21 @@ master_on(void)
 	uint32_t ssp = SWR_BUS_HZ * 2 / (SWR_ROWS * SWR_COLUMNS * SWR_FRAME_SYNC_HZ), cfg;
 	bool linked = false;
 
-	if (tx_hctl.base == 0) {
-		tx_hctl.base = ml_io_map(tx_hctl.phys, tx_hctl.size);
+	if (!alioth_probe) {
+		if (tx_hctl.base == 0) {
+			tx_hctl.base = ml_io_map(tx_hctl.phys, tx_hctl.size);
+		}
+		found_hctl = rd(tx_hctl.base + HCTL);
+		master_taken = true;
+		/* "SW workaround to gate hw_ctl for SWR version >= 1.6" */
+		if (!put(&tx_hctl, "HCTL: bit 1 cleared", HCTL, found_hctl & ~2u, 0x3)) {
+			return false;
+		}
+		spin_us(505);
+	} else {
+		/* SM8250 v1.5.1, checked before reset_release(). There is no HCTL. */
+		master_taken = true;
 	}
-	found_hctl = rd(tx_hctl.base + HCTL);
-	master_taken = true;
-	/* "SW workaround to gate hw_ctl for SWR version >= 1.6" */
-	if (!put(&tx_hctl, "HCTL: bit 1 cleared", HCTL, found_hctl & ~2u, 0x3)) {
-		return false;
-	}
-	spin_us(505);
 	/* swrm_runtime_resume(): the reset written twice, as it does */
 	if (!put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0) || !put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0) ||
 	    !put(&tx_swr, "MCP_BUS_CTRL", SWRM_MCP_BUS_CTRL, 1, 0)) {
@@ -744,7 +756,16 @@ master_off(void)
 	(void)put(&tx_swr, "INTERRUPT_EN: none", SWRM_INTERRUPT_EN, 0, 0);
 	(void)put(&tx_swr, "CPU1_INTERRUPT_EN: none", SWRM_CPU1_INTERRUPT_EN, 0, 0);
 	(void)put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0);
-	(void)put(&tx_hctl, "HCTL, as it was found", HCTL, found_hctl, 0x3);
+	if (!alioth_probe) {
+		(void)put(&tx_hctl, "HCTL, as it was found", HCTL, found_hctl, 0x3);
+	} else {
+		/* Check the idle master before releasing its clock. */
+		spin_us(510);
+		if (swr_rd(SWRM_COMP_CFG) || swr_rd(SWRM_COMP_STATUS) || swr_rd(SWRM_INTERRUPT_EN) ||
+		    swr_rd(SWRM_CPU1_INTERRUPT_EN) || swr_rd(SWRM_ENUMERATOR_CFG) || swr_rd(SWRM_MCP_FRAME_CTRL_BANK0) ||
+		    swr_rd(SWRM_MCP_BUS_CTRL) || swr_rd(SWRM_MCP_CFG) != 0x3fff00 || swr_rd(SWRM_MCP_SLV_STATUS) ||
+		    swr_rd(SWRM_CMD_FIFO_CFG) != found_fifo_cfg) restore_failed = true;
+	}
 	master_taken = false;
 }
 
@@ -769,6 +790,12 @@ swr_read(uint8_t device, uint16_t reg, uint8_t *value)
 {
 	uint32_t answer = 0;
 
+	/* Do not consume an old reply or issue a command with a full FIFO. */
+	if (alioth_probe) {
+		if (stopping) return false;
+		uint32_t status = swr_rd(SWRM_CMD_FIFO_STATUS);
+		if (((status >> 16) & 0x1f) || ((status >> 8) & 0x1f) >= 16) return false;
+	}
 	read_id = read_id < 14 ? read_id + 1 : 0;
 	wr(tx_swr.base + SWRM_CMD_FIFO_RD_CMD, reg | (uint32_t)read_id << 16 | (uint32_t)device << 20 | 1u << 24);
 	spin_us(255);
@@ -776,11 +803,13 @@ swr_read(uint8_t device, uint16_t reg, uint8_t *value)
 		for (int i = 0; i < 20 && ((swr_rd(SWRM_CMD_FIFO_STATUS) >> 16) & 0x1f) == 0; i++) {
 			spin_us(500);
 		}
+		if (alioth_probe && (stopping || ((swr_rd(SWRM_CMD_FIFO_STATUS) >> 16) & 0x1f) != 1)) return false;
 		answer = swr_rd(SWRM_CMD_FIFO_RD_FIFO);
 		if (((answer >> 8) & 0xf) == read_id) {
 			*value = (uint8_t)answer;
 			return true;
 		}
+		if (alioth_probe) return false;
 		spin_us(505);
 	}
 	say("mic: SoundWire: device %u register %#x: no answer (fifo %#x, last %#x)\n", device, reg, swr_rd(SWRM_CMD_FIFO_STATUS),
@@ -795,11 +824,13 @@ static uint8_t
 codec_wait(void)
 {
 	for (int waited = 0; waited < 200; waited++) {
+		if (alioth_probe && stopping) return 0;
 		for (uint8_t d = 1; d <= 11; d++) {
 			uint64_t id = (uint64_t)swr_rd(SWRM_ENUMERATOR_SLAVE_DEV_ID_2(d)) << 32 | swr_rd(SWRM_ENUMERATOR_SLAVE_DEV_ID_1(d));
 			uint32_t status = (swr_rd(SWRM_MCP_SLV_STATUS) >> (2 * d)) & 3;
 
 			if ((id & 0xffffffffffffull) == CODEC_TX_ID && (status == 1 || status == 2)) {
+				if (alioth_probe) return d;
 				say("mic: the codec's TX device is device %u on the bus (ID %#llx, status %u) after %d ms\n", d,
 				    id & 0xffffffffffffull, status, waited);
 				return d;
@@ -807,6 +838,7 @@ codec_wait(void)
 		}
 		sleep_ms(1);
 	}
+	if (alioth_probe) return 0;
 	say("mic: the codec's TX device did not show up; the master has seen:\n");
 	for (uint8_t d = 1; d <= 11; d++) {
 		uint64_t id = (uint64_t)swr_rd(SWRM_ENUMERATOR_SLAVE_DEV_ID_2(d)) << 32 | swr_rd(SWRM_ENUMERATOR_SLAVE_DEV_ID_1(d));
@@ -1547,7 +1579,6 @@ static uint64_t ring_read;                      /* frames taken from it (one rea
 static bool ring_primed;                        /* the reader is RING_KEEP behind; false after it ran dry */
 static uint64_t ring_skipped, ring_dry;         /* frames skipped, reads that found too little: said when Darwin stops */
 static volatile uint32_t darwin_wants;             /* the device is open */
-static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_down()) */
 
 static void
 ring_put(const int16_t *samples, uint32_t count)
@@ -1795,6 +1826,133 @@ undo(void)
 	clocks_off();
 }
 
+/* K40 only. These are the route on this phone's 16.5 port and the AMIC clock
+ * fields observed in the initial 27 survey. No port, divider or ADC is set here. */
+static bool
+alioth_route(const struct hakios_board *b)
+{
+	return b->mic.codec_dp == 1 && b->mic.master_port == 2 && b->mic.interval == 1 &&
+	       b->mic.offset1 == 1 && !b->mic.lane && b->mic.amic_reset == 6 &&
+	       b->mic.adc == 1 && b->mic.adc_mode == 3 && b->mic.gain == 20 &&
+	       !b->mic.adc_mux && !b->mic.decimator && b->mic.dma_mask == 1;
+}
+
+/* The registers that the existing shutdown path returns to reset must be idle
+ * before starting. Never claim an already running bus or a pin driven high. */
+static bool
+alioth_idle(void)
+{
+	const unsigned divider = hakios_board()->mic.amic_reset;
+
+	if (rd(tlmm.base + TLMM_CFG_RESET) != 1 || (rd(tlmm.base + TLMM_IO_RESET) & 3)) return false;
+	for (unsigned i = 0; i < SWR_PINS; i++) {
+		vm_offset_t pin = lpi.base + 0x1000 * SWR_PIN(i);
+		if (rd(pin) != 0xc01 || (rd(pin + 4) & 2)) return false;
+	}
+	return !rd(tx_macro.base + TX_MCLK_CONTROL) && !rd(tx_macro.base + TX_FS_CNT_CONTROL) &&
+	       !rd(tx_macro.base + TX_SWR_CONTROL) && !rd(tx_macro.base + TX_FREQ_MCLK) &&
+	       !rd(tx_macro.base + TX_TOP_CSR_SWR_CTRL) &&
+	       rd(tx_macro.base + TX_SWR_MIC0_CTL) == divider && rd(tx_macro.base + TX_SWR_MIC1_CTL) == divider &&
+	       !rd(va_macro.base + VA_MCLK_CONTROL) && !rd(va_macro.base + VA_FS_CNT_CONTROL) &&
+	       !rd(va_macro.base + VA_TOP_CFG0);
+}
+
+static bool
+alioth_preflight(void)
+{
+	struct block *blocks[] = { &tx_macro, &va_macro, &tlmm, &lpi, &lpi_slew, &tx_swr };
+
+	for (unsigned i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+		struct block *b = blocks[i];
+
+		if (stopping) return false;
+		if (!b->base) b->base = ml_io_map(b->phys, b->size);
+		if (!b->base) return false;
+	}
+	if (!alioth_idle() || swr_rd(0) != 0x01050001 || swr_rd(0x100) != 0x036840c1 || swr_rd(0x104) != 3) return false;
+	if (swr_rd(SWRM_COMP_CFG) || swr_rd(SWRM_COMP_STATUS) || swr_rd(0x200) ||
+	    swr_rd(SWRM_ENUMERATOR_CFG) || swr_rd(0x504) || swr_rd(SWRM_MCP_FRAME_CTRL_BANK0) ||
+	    swr_rd(SWRM_MCP_BUS_CTRL) || swr_rd(SWRM_MCP_CFG) != 0x3fff00 ||
+	    swr_rd(SWRM_MCP_STATUS) || swr_rd(SWRM_MCP_SLV_STATUS)) return false;
+	if (swr_rd(SWRM_INTERRUPT_EN) || swr_rd(SWRM_CPU1_INTERRUPT_EN) ||
+	    (swr_rd(SWRM_CMD_FIFO_STATUS) & 0x1f1f00)) {
+		say("mic: alioth: TX master IRQ enabled or queued FIFO data before reset\n");
+		return false;
+	}
+	found_fifo_cfg = swr_rd(SWRM_CMD_FIFO_CFG);
+	return true;
+}
+
+/* Require a matching enumerated TX slave and two coherent digital chip
+ * reads. Do not issue a broadcast, write the codec or print identifiers. */
+static bool
+alioth_codec_idle(void)
+{
+	uint8_t id[4], bias, request, mode, gain;
+	uint32_t bits = 0;
+
+	for (unsigned i = 0; i < 4; i++) {
+		if (!swr_read(codec_device, 0x3401 + i, &id[i])) return false;
+		bits = bits << 8 | id[i];
+	}
+	if (!bits || bits == UINT32_MAX) return false;
+	for (unsigned i = 0; i < 4; i++) {
+		uint8_t again;
+		if (!swr_read(codec_device, 0x3401 + i, &again) || id[i] != again) return false;
+	}
+	if (!swr_read(codec_device, WCD_ANA_MICB1, &bias) || !swr_read(codec_device, WCD_CDC_REQ_CTL, &request) ||
+	    !swr_read(codec_device, WCD_CDC_TX_ANA_MODE_0_1, &mode) || !swr_read(codec_device, WCD_ANA_TX_CH1, &gain)) {
+		return false;
+	}
+	say("mic: alioth: observed TX identity stable, bias=%u ADC request=%u mode=%u gain=%u\n",
+	    (unsigned)(bias >> 6), (unsigned)(request & 2) >> 1, (unsigned)(mode & 15), (unsigned)(gain & 31));
+	return !(bias & 0xc0) && !(request & 2);
+}
+
+static const char *
+alioth_enumerate(void)
+{
+	const struct hakios_board *b = hakios_board();
+
+	if (!clocks_on()) return "DSP clocks";
+	sleep_ms(10);
+	if (!alioth_preflight()) return "idle layout";
+	say("mic: alioth: observed idle v1.5.1 without HCTL, AMIC reset fields %u/%u\n",
+	    rd(tx_macro.base + TX_SWR_MIC0_CTL), rd(tx_macro.base + TX_SWR_MIC1_CTL));
+	say("mic: alioth: PLAN ONLY DP%u to master %u interval=%u offset1=%u lane=%u, ADC%u mode=%u gain=%u mux=%u DEC%u DMA mask=%u\n",
+	    b->mic.codec_dp, b->mic.master_port, b->mic.interval, b->mic.offset1, b->mic.lane, b->mic.adc,
+	    b->mic.adc_mode, b->mic.gain, b->mic.adc_mux, b->mic.decimator, b->mic.dma_mask);
+	if (stopping || !reset_release()) return "codec reset";
+	if (stopping || !pins_on()) return "LPASS pins";
+	if (stopping || !tx_clocks_on()) return "macro clocks";
+	if (stopping || !master_on()) return "master";
+	sleep_ms(5);
+	codec_device = codec_wait();
+	if (!codec_device) return "TX enumeration";
+	if (!alioth_codec_idle()) return "codec read or active ADC";
+	return stopping ? "stopping" : NULL;
+}
+
+static void
+alioth_probe_once(void)
+{
+	const char *failure = alioth_enumerate();
+	bool changed = reset_taken;
+
+	restoring = true;
+	/* Inspect the pins and macros while LPASS still answers. */
+	master_off();
+	tx_clocks_off();
+	pins_restore();
+	reset_restore();
+	if (changed && !alioth_idle()) restore_failed = true;
+	clocks_off();
+	restoring = false;
+	say("mic: alioth: probe=%s stage=%s release=%s no capture\n",
+	    failure || restore_failed || dsp_held || stopping ? "FAILED" : "OK", failure ? failure : "read complete",
+	    restore_failed || dsp_held ? "unconfirmed" : "acknowledged");
+}
+
 /*
  * Everything up to the stream's run, in a recording's order; false if any of it fails. (Not all of it
  * sets `broken': a vote refused, a link that does not come up, a codec that does not show up do not.)
@@ -1907,6 +2065,8 @@ mic_thread(__unused void *parameter, __unused wait_result_t result)
 		if (stopping) {
 			/* (the run ended before this began: nothing is brought up after hakios_mic_dsp_down() has undone it) */
 			say("mic: the run has ended: nothing brought up\n");
+		} else if (alioth_probe) {
+			alioth_probe_once();
 		} else if (level == 1) {
 			if (clocks_on()) {
 				sleep_ms(10);
@@ -1952,6 +2112,15 @@ hakios_mic_dsp_up(void)
 		return;
 	}
 	const struct hakios_board *b = hakios_board();
+	uint32_t probe = 0;
+
+	alioth_probe = false;
+	PE_parse_boot_argn("mic_alioth_probe", &probe, sizeof(probe));
+	if (probe && (probe != 1 || level != 2 || !alioth_mic_layout() || !alioth_route(b))) {
+		say("mic: disabled: the alioth probe needs mic=2 and the verified main-mic route\n");
+		level = 0;
+		return;
+	}
 	if (strcmp(b->name, "alioth") == 0 || strcmp(b->soc, "sm8250") == 0 || b->lpass.tx_swr_hctl < 0x1000) {
 		uint32_t sound = 0;
 
@@ -1960,10 +2129,13 @@ hakios_mic_dsp_up(void)
 			level = 0;
 			return;
 		}
-		/* Boot-arg sound=0 is required for the alioth microphone survey. No codec, pin or SoundWire writes. */
-		PE_parse_boot_argn("sound", &sound, sizeof(sound));
-		if (level != 1 || sound != 0) {
-			say("mic: alioth: only mic=1 with sound=0 is supported\n");
+		/* Boot-arg sound=0 is required for the alioth microphone survey and link probe. */
+		uint32_t adsp = 0;
+		bool sound_given = PE_parse_boot_argn("sound", &sound, sizeof(sound));
+		alioth_probe = probe == 1 && sound_given && !sound &&
+		    PE_parse_boot_argn("adsp", &adsp, sizeof(adsp)) && adsp == 1;
+		if (!alioth_probe && (level != 1 || sound != 0)) {
+			say("mic: alioth: only mic=1 with sound=0 or the explicit SoundWire probe is supported\n");
 			level = 0;
 			return;
 		}

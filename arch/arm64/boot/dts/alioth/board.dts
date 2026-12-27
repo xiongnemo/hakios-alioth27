@@ -165,9 +165,14 @@
 		regdb = "regdb.bin";
 	};
 
-	// WCD938x, observation only (adsp=1 mic=1 sound=0). GPIO32 is on the south tile.
+	// WCD938x main microphone. GPIO32 is on the south tile. The port and path are the
+	// 16.5 K40 settings (hakios.mic.c), planned only. The probe never applies them.
 	mic {
 		codec-reset = <32>;
+		// Codec DP, master port, sample interval field, offset1, lane, AMIC divider reset value.
+		tx-port = <1 2 1 1 0 6>;
+		// ADC, normal mode bits, gain, TX ADC mux, decimator, TX_CDC_DMA_TX_3 channel mask.
+		tx-path = <1 3 20 0 0 1>;
 	};
 
 	// The PM8150's real-time clock (rtc@6000 on SID 0), as on munch
