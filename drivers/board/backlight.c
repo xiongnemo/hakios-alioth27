@@ -557,6 +557,7 @@ dcs_send_owned(uint32_t raw)
 
 /* A request alone cannot certify that the DCS controller took it. A
  * new wake request immediately releases consumers of this hint. */
+extern void hakios_ddr_dark(bool dark);
 bool hakios_alioth_dark(void);
 bool
 hakios_alioth_dark(void)
@@ -690,6 +691,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			/* dark once the panel was told; until then tried again every tick (no use once broken) */
 			if (!dark) {
 				dark = apply_dark();
+				if (dark && hakios_alioth_dark()) hakios_ddr_dark(true);
 				if (dark && trace) {
 					say("backlight: display off: the panel at 0, %u commands sent\n", sent_count);
 					told = UINT32_MAX;
@@ -708,6 +710,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			thread_block(THREAD_CONTINUE_NULL);
 			continue;
 		}
+		if (dark) hakios_ddr_dark(false);
 		dark = false;
 
 		if (by_hand) {

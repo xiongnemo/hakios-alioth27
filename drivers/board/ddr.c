@@ -7,6 +7,7 @@
  * granted beyond that, as on both phones so far: the sequencer's first slot set is an active one,
  * and the BCMs are named MC0, SH0 and ACV.
  *
+ *   ddr_dark=1  alioth votes 1024 on MC0 and SH0 only while confirmed dark, restoring the acknowledged startup vote on wake
  *   ddr=1      what the command database has for the memory, and what the sequencer's slots hold: read only
  *   ddr=2      (the default, with cpufreq=1) vote for the most
  *
@@ -183,6 +184,38 @@ ddr_vote(uint32_t vote)
 	return ddr_rpmh_send(address, data, 3);
 }
 
+/* One writer, the backlight worker, after it has released the DSI
+ * FIFO. The boot vote is already complete. A failed request can still
+ * have reached the BCM, so try to put the lit vote back and inhibit
+ * further lowering. The loader keeps its own lock-free exit policy. */
+static uint32_t lit_vote;
+static bool lowered, inhibited;
+
+void hakios_ddr_dark(bool dark);
+void
+hakios_ddr_dark(bool dark)
+{
+	if (!lit_vote || !ddr_voted || dark == lowered || (dark && inhibited)) return;
+	uint32_t address[2] = { ddr_mc0, ddr_sh0 };
+	uint32_t vote = dark ? DDR_REST : lit_vote;
+	uint32_t data[2] = { BCM_VOTE(vote, vote), BCM_VOTE(vote, vote) };
+	hakios_rpmh_lock();
+	bool ok = ddr_rpmh_write(address, data, 2);
+	if (ok) {
+		lowered = dark;
+	} else {
+		inhibited = true;
+		data[0] = data[1] = BCM_VOTE(lit_vote, lit_vote);
+		lowered = !ddr_rpmh_write(address, data, 2);   /* pending a restore on the next wake */
+	}
+	hakios_rpmh_unlock();
+	if (ok) {
+		tell("ddr-dark: %s MC0 SH0 %u acknowledged\n", dark ? "dark" : "lit", vote);
+	} else {
+		tell("ddr-dark: FAILED vote %u, disabled, restore %u %s\n", vote, lit_vote, lowered ? "pending" : "acknowledged");
+	}
+}
+
 static void
 ddr_raise(void)
 {
@@ -206,6 +239,13 @@ ddr_raise(void)
 	 * like one that was answered (else the loader and the next kernel run with the memory at its top)
 	 */
 	ddr_voted = problem == NULL || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;     /* (the words, not where they are) */
+	uint32_t dark = 0;
+	const struct hakios_board *b = hakios_board();
+	if (!problem && vote > DDR_REST && !strcmp(b->name, "alioth") && !strcmp(b->soc, "sm8250") &&
+	    PE_parse_boot_argn("ddr_dark", &dark, sizeof(dark)) && dark == 1) {
+		lit_vote = vote;
+		tell("ddr-dark: ready, lit %u dark %u\n", vote, DDR_REST);
+	}
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0,
 	    problem == NULL ? "" : ddr_voted ? ": FAILED, or perhaps not: given back at the run's end all the same" : ": FAILED");
 }

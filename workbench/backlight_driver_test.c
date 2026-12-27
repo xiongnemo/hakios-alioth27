@@ -254,6 +254,15 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 #define HAKIOS_MMIO_TEST 1
 #include "board/backlight.c"
 
+static uint32_t last_sent(void);
+static volatile unsigned ddr_edges;
+void hakios_ddr_dark(bool off)
+{
+	if (profile.board && !strcmp(profile.board, "alioth")) {
+		ddr_edges = ddr_edges * 10 + (off && last_sent() == 0 ? 1 : !off && last_sent() == 0 ? 2 : 9);
+	}
+}
+
 /* ---- the scenarios ------------------------------------------------------------------------------ */
 
 static int failures;
@@ -360,6 +369,7 @@ alioth_observed(void)
 	CHECK(!hakios_alioth_dark(), "dim request releases the hint immediately");
 	WAIT_FOR((hakios_rest_light & 3) == REST_LIT, 1000);
 	CHECK((hakios_rest_light & 3) == REST_LIT && last_sent() != 0, "lit again");
+	CHECK(ddr_edges == 12, "lower after dark and restore before the first lit command: %u", ddr_edges);
 }
 
 static void

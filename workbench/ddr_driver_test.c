@@ -336,10 +336,68 @@ not_listed_not_asked(void)
 	CHECK(rsc.writes == 0 && rsc.elsewhere == 0 && database_maps == 0, "nothing mapped, read or written");
 }
 
+static void
+dark_votes(void)
+{
+	phone("alioth", true);
+	boot_args = "ddr_vote=5000 ddr_dark=1";
+	hakios_ddr_init(true);
+	hakios_ddr_dark(false);
+	hakios_ddr_dark(true);
+	hakios_ddr_dark(true);
+	CHECK(rsc.triggers == 2 && rsc.sends == 5 && rsc.sent[3].address == 0x50000 && rsc.sent[4].address == 0x50004 &&
+	    rsc.sent[3].data == VOTE(1024) && rsc.sent[4].data == VOTE(1024), "lower both once, keep ACV: %s", log_text);
+	hakios_ddr_dark(false);
+	hakios_ddr_dark(false);
+	CHECK(rsc.sends == 7 && rsc.sent[5].data == VOTE(5000) && rsc.sent[6].data == VOTE(5000),
+	    "restore the actual vote once: %s", log_text);
+	hakios_ddr_dark(true);
+	hakios_ddr_quiesce();
+	hakios_ddr_dark(false);
+	CHECK(rsc.sends == 11 && rsc.sent[10].data == VOTE(1024) && locks == 4 && locks == unlocks, "exit independent");
+	as_found();
+}
+
+static void
+dark_failure(void)
+{
+	phone("alioth", true);
+	boot_args = "ddr_dark=1";
+	hakios_ddr_init(true);
+	rsc.deaf = true;
+	hakios_ddr_dark(true);
+	CHECK(rsc.sends == 7 && rsc.sent[5].data == VOTE(16383) && logged("restore 16383 pending"), "immediate recovery attempted");
+	rsc.deaf = false;
+	hakios_ddr_dark(false);
+	hakios_ddr_dark(true);
+	CHECK(rsc.sends == 9 && rsc.sent[7].data == VOTE(16383) && rsc.sent[8].data == VOTE(16383) &&
+	    logged("lit MC0 SH0 16383 acknowledged") && locks == unlocks, "retry on wake, never lower again");
+	as_found();
+}
+
+static void
+dark_inert(const char *name, const char *args, bool deaf)
+{
+	phone(name, true);
+	boot_args = args;
+	rsc.deaf = deaf;
+	hakios_ddr_init(true);
+	hakios_ddr_dark(true);
+	hakios_ddr_dark(false);
+	CHECK(rsc.sends == 3 && rsc.triggers == 1, "only initial vote: %s", log_text);
+	as_found();
+}
+static void dark_off(void) { dark_inert("alioth", "", false); }
+static void dark_low(void) { dark_inert("alioth", "ddr_dark=1 ddr_vote=1024", false); }
+static void dark_unknown(void) { dark_inert("alioth", "ddr_dark=1", true); }
+static void dark_foreign(void) { dark_inert("phone-cmd", "ddr_dark=1", false); }
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "dark_votes", dark_votes }, { "dark_failure", dark_failure }, { "dark_off", dark_off }, { "dark_low", dark_low },
+		{ "dark_unknown", dark_unknown }, { "dark_foreign", dark_foreign },
 		{ "not_listed_not_asked", not_listed_not_asked }, { "the_most", the_most }, { "given_back", given_back }, { "other_votes", other_votes }, { "rest_too_much", rest_too_much }, { "too_much", too_much },
 		{ "not_asked", not_asked }, { "look_only", look_only }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
 		{ "one_missing", one_missing }, { "no_database", no_database }, { "another_soc", another_soc }, { "not_listed", not_listed },
