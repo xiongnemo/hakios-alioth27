@@ -3490,6 +3490,26 @@ hm_flow_event(unsigned *events, const char *from, const char *name, unsigned ski
 	return false;
 }
 
+/* Connect mask views to their owners even when the draw trace starts
+ * later. Both IDs are descriptor serials, including a swizzled child's. */
+static void
+hm_mask_view(const char *kind, arcturus_engine_texture *src, arcturus_engine_texture *dst,
+             unsigned level, unsigned slice)
+{
+	static unsigned reports;
+	if (!hm_flow_on || src == NULL || dst == NULL || src == dst) return;
+	const unsigned a = arcturus_engine_texture_format(src), b = arcturus_engine_texture_format(dst);
+	if (a != MTLPixelFormatA8Unorm && a != MTLPixelFormatR8Unorm &&
+	    b != MTLPixelFormatA8Unorm && b != MTLPixelFormatR8Unorm) return;
+	if (!hm_linkfc_reserve(&reports)) return;
+	char from[96], to[96];
+	arcturus_engine_texture_color_info(src, from, sizeof(from));
+	arcturus_engine_texture_color_info(dst, to, sizeof(to));
+	hm_print("metal-view: %s #%llu %s -> #%llu %s level=%u slice=%u\n", kind,
+	    (unsigned long long)arcturus_engine_texture_resource_id(src), from,
+	    (unsigned long long)arcturus_engine_texture_resource_id(dst), to, level, slice);
+}
+
 /* A bound texture is not necessarily sampled. No readback: the names, hardware swizzles and blend factors
  * distinguish coverage masks and framebuffer fetch from ordinary alpha blending, even for half-float targets.
  * Bound the work and the retained strings separately. The optional filter selects by shader name before either. */
@@ -6993,6 +7013,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		    swizzle.blue, swizzle.alpha, arcturus_engine_error());
 		return NO;
 	}
+	hm_mask_view("swizzle", _texture, next, 0, 0);
 	if (_parent == nil || _ownsView) arcturus_engine_texture_free(_texture);
 	_texture = next;
 	_ownsView = _parent != nil;
@@ -7039,6 +7060,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	view->_device = [_device retain];
 	view->_texture = own != NULL ? own : _texture;
 	view->_ownsView = own != NULL;
+	if (own != NULL) hm_mask_view("view", _texture, own, (unsigned)levels.location, (unsigned)slices.location);
 	view->_parentLevel = levels.location;
 	view->_parentSlice = slices.location;
 	view->_usage = _usage;

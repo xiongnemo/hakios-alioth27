@@ -344,7 +344,10 @@ off by default. It takes one exact process name and records up to 192 draw and d
 The e number groups events by encoder. Match an output `#ID outN` with later `tN=#ID/format` inputs to follow
 a texture through successive passes. IDs are texture object serials. Views can have separate IDs, bindings
 do not prove sampling, and encoding order may differ from execution order. Ellipses mark truncated binding
-lists. No pixels are read back.
+lists. For R8Unorm or A8Unorm views, keep `metal-view:` to connect source and
+view serials. A later swizzle can create another serial. These messages include up
+to 64 view changes per process from device creation, even if the draw trace starts
+later. No pixels are read back.
 
 For an A/B test, use `metal_flow=iconservicesagent` alone, then repeat with
 `metal_aux_zero=iconservicesagent` as well. Both flags must name the same process.
