@@ -185,3 +185,39 @@ R8 must return (r, 0, 0, 255) and produce opaque magenta. Compare every
 channel as an exact RGBA8Unorm code. The pattern visits all 256 values.
 `--route` additionally checks the four draw records, separate texture
 handles, input formats, blend state and reuse of the original R8 handle.
+
+## Coverage, discard and masking
+
+Use `--coverage` to exercise RG32Float as a two-component mask. The first
+draw writes R and G in a scissor. A second draw adds a negative value to G
+alone in an overlapping scissor. The last draw reads those values, discards
+the fragment when R is below one half, and uses R minus G as the weight.
+Every pixel of a stored target is checked against the CPU result, including
+scissor boundaries and regions where the previous value should survive.
+
+| Case | Initial RG | Last draw | Stored attachments |
+| --- | --- | --- | --- |
+| cov-cut | 0, 0 | Multiply a colour by the weight | All |
+| cov-bias | 0.625, 0.5 | Same with nonzero initial coverage | All |
+| cov-mrt | 0, 0 | Fetch three targets and mix two colours | All |
+| cov-drop | 0, 0 | Same mix in a single encoder | Colour 0 only |
+| cov-reload | 0, 0 | End the encoder after the G update, reload, then mix | All |
+
+Run the CPU reference test as above. For the device run, use the same build,
+`rc.coverage` and these additional boot arguments on a diagnostic image.
+
+```text
+metal_procs=ArcFetch metal_flow=ArcFetch metal_flow_from=arc_cov_rg metal_history=ArcFetch keep_words=ArcFetch,metal-flow:,metal-before:
+```
+
+```sh
+python3 -IB "$check/verify.py" --coverage --route "$log"
+```
+
+The route check requires fifteen draws on six encoders with consistent
+attachment identities, masks, fetch slots, clear and store actions. In this
+trial the trigger matches the first draw. In a trace that begins in the
+middle of an encoder, a reported load can refer to a preceding draw in the
+same encoder. The driver consumes the original clears once, then marks the
+remaining draws as loads. The test makes no assertion about the contents
+of a discarded store or an uninitialized load.

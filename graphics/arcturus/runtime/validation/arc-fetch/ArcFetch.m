@@ -10,7 +10,8 @@
 
 static const MTLPixelFormat formats[Targets] = {MTLPixelFormatRGBA16Float, MTLPixelFormatRG32Float, MTLPixelFormatRGBA16Float};
 static const unsigned start[Targets] = {0, 4, 6};
-static const char *const names[StepCount] = {"arc_seed", "arc_green", "arc_fetch", "arc_light", "arc_fixed", "arc_manual"};
+static const char *const names[StepCount] = {"arc_seed", "arc_green", "arc_fetch", "arc_light", "arc_fixed", "arc_manual",
+    "arc_cov_rg", "arc_cov_cut", "arc_cov_mrt"};
 static id<MTLTexture> target[Targets], input[4];
 static id<MTLRenderPipelineState> programs[StepCount];
 
@@ -62,7 +63,18 @@ static NSString *const switchShader =
     "  return half4(src + float4(a) * (1.f - src.a));\n"
     "}\n";
 
-static BOOL setup(id<MTLDevice> device, BOOL switches)
+static NSString *const coverageShader =
+    @"fragment Mask arc_cov_rg() { return {float2(.75f,.25f)}; }\n"
+    "fragment half4 arc_cov_cut(float2 b [[color(1)]]) {\n"
+    "  if (b.r < .5f) discard_fragment();\n"
+    "  return half4(float4(b.r,b.g,.25f,1.f) * (b.r-b.g));\n"
+    "}\n"
+    "fragment Triple arc_cov_mrt(half4 a [[color(0)]], half4 c [[color(2)]], float2 b [[color(1)]]) {\n"
+    "  if (b.r < .5f) discard_fragment();\n"
+    "  return {half4(mix(float4(a),float4(c),b.r-b.g)), b, c};\n"
+    "}\n";
+
+static BOOL setup(id<MTLDevice> device, BOOL switches, BOOL cover)
 {
     for (unsigned i = 0; i < Targets; ++i) {
         MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[i]
@@ -85,12 +97,14 @@ static BOOL setup(id<MTLDevice> device, BOOL switches)
     opts.languageVersion = MTLLanguageVersion2_4;
     NSError *error = nil;
     NSString *source = switches ? [shader stringByAppendingString:switchShader] : shader;
+    if (cover) source = [source stringByAppendingString:coverageShader];
     id<MTLLibrary> lib = [device newLibraryWithSource:source options:opts error:&error];
     if (!lib) {
         report("FAIL library code=%ld", (long)error.code);
         return NO;
     }
-    for (unsigned op = 0; op < (switches ? StepCount : FixedOver); ++op) {
+    for (unsigned op = 0; op < (cover ? StepCount : switches ? CoverRG : FixedOver); ++op) {
+        if (cover && op != Green && op < CoverRG) continue;
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = [lib newFunctionWithName:@"arc_vertex"];
         d.fragmentFunction = [lib newFunctionWithName:[NSString stringWithUTF8String:names[op]]];
@@ -102,7 +116,9 @@ static BOOL setup(id<MTLDevice> device, BOOL switches)
             MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
             c.pixelFormat = formats[i];
             c.writeMask = i == 1 ? MTLColorWriteMaskRed | MTLColorWriteMaskGreen : MTLColorWriteMaskAll;
-            if ((op == Green && i != 1) || ((op == Light || op == FixedOver || op == ShaderOver) && i != 0)) c.writeMask = MTLColorWriteMaskNone;
+            if (((op == Green || op == CoverRG) && i != 1) ||
+                ((op == Light || op == FixedOver || op == ShaderOver || op == Cut) && i != 0))
+                c.writeMask = MTLColorWriteMaskNone;
             if ((op == Green && i == 1) || ((op == Light || op == FixedOver) && i == 0)) {
                 if (op == Green) c.writeMask = MTLColorWriteMaskGreen;
                 c.blendingEnabled = YES;
@@ -124,13 +140,14 @@ static BOOL setup(id<MTLDevice> device, BOOL switches)
 
 static BOOL encode(id<MTLCommandBuffer> cb, const struct plan *test, unsigned first, unsigned end)
 {
+    const struct pixel clear = initial(test);
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     for (unsigned i = 0; i < Targets; ++i) {
         MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
         a.texture = target[i];
-        a.storeAction = MTLStoreActionStore;
+        a.storeAction = test == &coverage[CovDrop] && i ? MTLStoreActionDontCare : MTLStoreActionStore;
         a.loadAction = first ? MTLLoadActionLoad : MTLLoadActionClear;
-        const float *v = clearPixel.v + start[i];
+        const float *v = clear.v + start[i];
         a.clearColor = MTLClearColorMake(v[0], v[1], i == 1 ? 0 : v[2], i == 1 ? 1 : v[3]);
     }
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
@@ -153,6 +170,7 @@ static BOOL verify(const struct plan *test)
     static unsigned char bytes[Width * Height * 8];
     unsigned bad[Targets] = {0};
     for (unsigned i = 0; i < Targets; ++i) {
+        if (test == &coverage[CovDrop] && i) continue; // never read back a discarded store
         memset(bytes, 0xee, sizeof(bytes));
         [target[i] getBytes:bytes bytesPerRow:Width * 8 fromRegion:MTLRegionMake2D(0, 0, Width, Height) mipmapLevel:0];
         for (unsigned y = 0; y < Height; ++y) {
@@ -178,6 +196,10 @@ static BOOL verify(const struct plan *test)
             }
         }
     }
+    if (test == &coverage[CovDrop]) {
+        report("%s case=%s bad=%u stored=1 pixels=%u", bad[0] ? "FAIL" : "PASS", test->name, bad[0], Width * Height);
+        return !bad[0];
+    }
     BOOL ok = !bad[0] && !bad[1] && !bad[2];
     report("%s case=%s bad=%u,%u,%u pixels=%u", ok ? "PASS" : "FAIL", test->name, bad[0], bad[1], bad[2], Width * Height);
     return ok;
@@ -192,12 +214,13 @@ int main(int argc, char **argv)
         BOOL switches = argc == 2 && strcmp(argv[1], "--switch") == 0;
         BOOL layers = argc == 2 && strcmp(argv[1], "--layers") == 0;
         BOOL alphaView = argc == 2 && strcmp(argv[1], "--alpha-view") == 0;
-        if (argc != 1 && !switches && !layers && !alphaView) {
-            report("FAIL usage ArcFetch [--switch|--layers|--alpha-view]");
+        BOOL cover = argc == 2 && strcmp(argv[1], "--coverage") == 0;
+        if (argc != 1 && !switches && !layers && !alphaView && !cover) {
+            report("FAIL usage ArcFetch [--switch|--layers|--alpha-view|--coverage]");
             return 2;
         }
-        const unsigned count = switches ? Trials : FixedOnly;
-        report("%s", alphaView ? "begin alpha-view" : layers ? "begin layers" : switches ? "begin switch" : "begin");
+        const unsigned count = cover ? CoverageCount : switches ? Trials : FixedOnly;
+        report("%s", cover ? "begin coverage" : alphaView ? "begin alpha-view" : layers ? "begin layers" : switches ? "begin switch" : "begin");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC),
             dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 report("FAIL timeout 120s");
@@ -211,7 +234,7 @@ int main(int argc, char **argv)
         id<MTLCommandQueue> q = [device newCommandQueue];
         if (alphaView) return runAlphaView(device, q);
         if (layers) return runLayers(device, q);
-        if (!q || !setup(device, switches)) {
+        if (!q || !setup(device, switches, cover)) {
             report("FAIL setup");
             return 1;
         }
@@ -219,7 +242,7 @@ int main(int argc, char **argv)
         unsigned good = 0;
         for (unsigned j = 0; j < count; ++j) {
             @autoreleasepool {
-                const struct plan *test = &plans[j];
+                const struct plan *test = cover ? &coverage[j] : &plans[j];
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 if (!cb || !encode(cb, test, 0, test->reload ? test->reload : test->count) ||
                     (test->reload && !encode(cb, test, test->reload, test->count))) {

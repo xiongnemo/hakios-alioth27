@@ -57,6 +57,35 @@ int main(void)
     struct plan shortPlan = plans[Switch];
     --shortPlan.count;
     assert(reference(&shortPlan, 80, 80).v[3] * 1024 == 1016);
+    // Exhaust both scissor boundaries. The discarded part, including the
+    // outside of the first rectangle where only G changed, preserves colour.
+    unsigned kept = 0, overlap = 0;
+    for (unsigned y = 0; y < Height; ++y) {
+        for (unsigned x = 0; x < Width; ++x) {
+            bool hit = x >= 13 && x < 134 && y >= 9 && y < 128;
+            bool green = x >= 35 && x < 137 && y >= 26 && y < 147;
+            struct pixel cut = reference(&coverage[CovCut], x, y);
+            struct pixel bias = reference(&coverage[CovBias], x, y);
+            struct pixel mrt = reference(&coverage[CovMRT], x, y);
+            struct pixel drop = reference(&coverage[CovDrop], x, y);
+            struct pixel load = reference(&coverage[CovReload], x, y);
+            float weight = green ? .5625f : .5f;
+            assert(cut.v[4] == (hit ? .75f : 0));
+            assert(cut.v[5] == (hit ? .25f : 0) - (green ? .0625f : 0));
+            assert(cut.v[3] == (hit ? weight : .875f));
+            assert(bias.v[3] == (hit ? weight : green ? .1875f : .125f));
+            assert(mrt.v[0] == (hit ? .25f - weight / 16 : .25f));
+            for (unsigned i = 0; i < Channels; ++i) {
+                assert(mrt.v[i] == drop.v[i] && drop.v[i] == load.v[i]);
+                if (!hit && i < 4) assert(mrt.v[i] == clearPixel.v[i] && cut.v[i] == clearPixel.v[i]);
+                if (i >= 4) assert(mrt.v[i] == cut.v[i]);
+                if (hit) assert(cut.v[i] == bias.v[i]);
+            }
+            kept += hit;
+            overlap += hit && green;
+        }
+    }
+    assert(kept == 121 * 119 && overlap == 99 * 102);
     puts("ArcFetch CPU reference passed");
     return 0;
 }

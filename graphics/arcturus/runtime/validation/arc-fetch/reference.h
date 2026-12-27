@@ -4,7 +4,7 @@
 #include <stdbool.h>
 
 enum { Width = 160, Height = 160, Channels = 10, Targets = 3 };
-enum step { Seed, Green, Fetch, Light, FixedOver, ShaderOver, StepCount };
+enum step { Seed, Green, Fetch, Light, FixedOver, ShaderOver, CoverRG, Cut, MaskMRT, StepCount };
 enum trial { Plain, Winding, Cleared, FromSeed, FromGreen, Overlap, Reload, Highlight, FixedOnly, ManualOnly, Switch, SwitchLoad, Trials };
 struct box { unsigned x, y, w, h; };
 struct draw { enum step op; unsigned box; };
@@ -27,13 +27,30 @@ static const struct plan plans[Trials] = {
     {"mask-reload", 8, 5, {{Seed, 0}, {Green, 1}, {FixedOver, 2}, {ShaderOver, 3},
                            {FixedOver, 2}, {ShaderOver, 3}, {FixedOver, 2}, {ShaderOver, 3}}},
 };
+// A first draw writes only RG, then the existing additive green draw changes G.
+// Coverage is never sampled from an attachment with undefined initial contents.
+enum cover_trial { CovCut, CovBias, CovMRT, CovDrop, CovReload, CoverageCount };
+static const struct plan coverage[CoverageCount] = {
+    {"cov-cut", 3, 0, {{CoverRG, 1}, {Green, 2}, {Cut, 0}}},
+    {"cov-bias", 3, 0, {{CoverRG, 1}, {Green, 2}, {Cut, 0}}},
+    {"cov-mrt", 3, 0, {{CoverRG, 1}, {Green, 2}, {MaskMRT, 0}}},
+    {"cov-drop", 3, 0, {{CoverRG, 1}, {Green, 2}, {MaskMRT, 0}}},
+    {"cov-reload", 3, 2, {{CoverRG, 1}, {Green, 2}, {MaskMRT, 0}}},
+};
 static const struct pixel clearPixel = {{.25f, .125f, .625f, .875f, .625f, .5f, .1875f, .375f, .5f, .625f}};
 static const struct pixel seedPixel = {{.125f, .25f, .375f, .75f, .8125f, .375f, .5f, .625f, .25f, .5f}};
 static const float inputs[4] = {.125f, .25f, .375f, .5f};
 
-static inline struct pixel reference(const struct plan *test, unsigned x, unsigned y)
+static inline struct pixel initial(const struct plan *test)
 {
     struct pixel p = clearPixel;
+    if (test->draws[0].op == CoverRG && test != &coverage[CovBias]) p.v[4] = p.v[5] = 0;
+    return p;
+}
+
+static inline struct pixel reference(const struct plan *test, unsigned x, unsigned y)
+{
+    struct pixel p = initial(test);
     for (unsigned i = 0; i < test->count; ++i) {
         const struct draw d = test->draws[i];
         const struct box r = boxes[d.box];
@@ -42,6 +59,20 @@ static inline struct pixel reference(const struct plan *test, unsigned x, unsign
             p = seedPixel;
         } else if (d.op == Green) {
             p.v[5] -= .0625f;
+        } else if (d.op == CoverRG) {
+            p.v[4] = .75f;
+            p.v[5] = .25f;
+        } else if (d.op == Cut || d.op == MaskMRT) {
+            if (p.v[4] < .5f) continue; // discard preserves the previous colour, mask and auxiliary target
+            float w = p.v[4] - p.v[5];
+            if (d.op == Cut) {
+                p.v[0] = p.v[4] * w;
+                p.v[1] = p.v[5] * w;
+                p.v[2] = .25f * w;
+                p.v[3] = w;
+            } else {
+                for (unsigned c = 0; c < 4; ++c) p.v[c] += (p.v[c+6] - p.v[c]) * w;
+            }
         } else if (d.op == Fetch) {
             const struct pixel old = p;
             const float *a = old.v, *b = old.v + 4, *c = old.v + 6;

@@ -11,7 +11,12 @@ LAYERS = (("pack10", 130), ("to8", 96), ("relay8", 128), ("alpha-over", 130), ("
 SECTIONS = ("--- kept lines ", "--- end of kept lines ", "--- kernel message buffer ")
 
 
-def expected_lines(switch=False, layers=False, alpha_view=False):
+def expected_lines(switch=False, layers=False, alpha_view=False, coverage=False):
+    if coverage:
+        return ["begin coverage", "PASS setup Adreno 650 Arcturus",
+                *(f"PASS case=cov-{name} bad=0,0,0 pixels=25600" for name in ("cut", "bias", "mrt")),
+                "PASS case=cov-drop bad=0 stored=1 pixels=25600",
+                "PASS case=cov-reload bad=0,0,0 pixels=25600", "PASS done cases=5/5"]
     if alpha_view:
         return ["begin alpha-view", "PASS setup Adreno 650 Arcturus", "PASS case=r8-write bad=0 pixels=8643",
                 *(f"PASS case={name} bad=0,0,0 pixels=8643" for name in ("a8-view", "a8-direct", "r8-direct")),
@@ -182,11 +187,73 @@ UNNEST = re.compile(
 )
 
 
-def check(text, route=False, switch=False, layers=False, alpha_view=False):
+def coverage_route(ids):
+    # The fragment signatures specify fetch order. A store may be omitted
+    # only on the two scratch attachments in the fourth trial.
+    a, b, c = ids
+    for i in range(5):
+        n, e = 3*i+1, i+1
+        keep = int(i != 3)
+        clear = "0.625,0.5" if i == 1 else "0,0"
+        yield f"metal-before: {n} e{e} coverage=#{b} load=2 store={keep} clear={clear} aux_load=2 aux_store={keep}"
+        rg = f"#{b} out1=160x160/105:RG32Float/rgb1"
+        plain = "blend=0 rgb=0:1,0 a=0:1,0 fetch="
+        yield (f"metal-flow: {n} e{e} draw arc_vertex+arc_cov_rg writes=2 reads=0 "
+               f"{rg} load=2 half=0 fb=0 mask=c {plain}0")
+        yield (f"metal-flow: {n+1} e{e} draw arc_vertex+arc_green writes=2 reads=0 "
+               f"{rg} load=1 half=0 fb=0 mask=4 blend=1 rgb=0:1,1 a=0:1,1 fetch=0")
+        if i == 4:
+            e += 1
+            yield f"metal-before: {n+2} e{e} coverage=#{b} load=1 store=1 clear=- aux_load=1 aux_store=1"
+        end = f"metal-flow: {n+2} e{e} draw arc_vertex+arc_cov_"
+        rgba = "160x160/115:RGBA16Float/rgba load=1 half=1 fb=1 mask=f " + plain
+        if i < 2:
+            yield (f"{end}cut writes=1 reads=2 #{a} out0={rgba}0 "
+                   f"{rg} load=1 half=0 fb=1 mask=0 {plain}1")
+        else:
+            yield (f"{end}mrt writes=7 reads=7 #{a} out0={rgba}1 "
+                   f"{rg} load=1 half=0 fb=1 mask=c {plain}4 #{c} out2={rgba}2")
+
+
+def check_coverage(text, pid):
+    prefix = f"ArcturusEngine[ArcFetch {pid}]: "
+    records, ids = [[]], {}
+    for line in text.splitlines():
+        if line.startswith(SECTIONS):
+            records.append([])
+        if prefix not in line:
+            continue
+        msg = line.split(prefix, 1)[1].strip()
+        if not re.match(r"metal-(?:before|flow): \d", msg):
+            continue
+        for serial, slot in re.findall(r"#([1-9]\d*) out([012])=", msg):
+            if ids.setdefault(slot, serial) != serial:
+                return "attachment changed within coverage run"
+        records[-1].append(msg)
+    if len(ids) != 3 or len(set(ids.values())) != 3:
+        return "expected three distinct coverage attachments"
+    expected = list(coverage_route([ids[str(i)] for i in range(3)]))
+    unique = set()
+    for stream in records:
+        last = -1
+        for msg in stream:
+            if msg not in expected:
+                return "unexpected coverage route " + msg
+            index = expected.index(msg)
+            if index <= last:
+                return "duplicate or unordered coverage record"
+            unique.add(index)
+            last = index
+    if len(unique) != len(expected):
+        return "incomplete coverage route"
+    return None
+
+
+def check(text, route=False, switch=False, layers=False, alpha_view=False, coverage=False):
     # A wrapped main ring and the separately kept section can overlap.
     # Each section must be a strictly ordered subsequence from the same
     # process. An explicit failure always rejects the whole run.
-    expected = expected_lines(switch, layers, alpha_view)
+    expected = expected_lines(switch, layers, alpha_view, coverage)
     seen, pid, boot, last = set(), None, False, -1
     for line in text.splitlines():
         if line.startswith("== XNULOADER run"):
@@ -213,6 +280,8 @@ def check(text, route=False, switch=False, layers=False, alpha_view=False):
         last = index
     if len(seen) != len(expected):
         return "missing ArcFetch results"
+    if coverage:
+        return check_coverage(text, pid) if route else None
     if alpha_view:
         return check_alpha_route(text, pid) if route else None
     if layers:
@@ -347,12 +416,29 @@ def self_test():
             raise AssertionError("accepted invalid alpha-view evidence")
 
 
+    cov = ["ArcFetch[9] " + s for s in expected_lines(coverage=True)]
+    cov += ["ArcturusEngine[ArcFetch 9]: " + s for s in coverage_route((11, 42, 33))]
+    for lines in (cov, cov + keep + cov, cov[8:] + keep + cov[:10]):
+        reason = check("\n".join(lines), route=True, coverage=True)
+        if reason:
+            raise AssertionError(reason)
+    invalid = [cov+cov[-1:], cov+keep+["ArcFetch[9] FAIL timeout"], alpha]
+    invalid.extend(cov[:i] + cov[i+1:] for i in range(len(cov)))
+    for a, b in (("mask=c", "mask=4"), ("clear=0,0", "clear=1,0"), ("#11", "#42"), ("fetch=4", "fetch=2"),
+                 ("store=0", "store=1"), ("e6 ", "e5 "), ("bad=0 stored=1", "bad=1 stored=1")):
+        invalid.append([line.replace(a, b) for line in cov])
+    for lines in invalid:
+        if not check("\n".join(lines), route=True, coverage=True):
+            raise AssertionError("accepted invalid mask or coverage evidence")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", nargs="?", type=Path)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--route", action="store_true", help="also require the recorded attachment masks and fetch slots")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--coverage", action="store_true", help="RG32 mask, discard and colour multiplication")
     modes.add_argument("--alpha-view", action="store_true", help="R8 draw and A8 view against both direct formats")
     modes.add_argument("--layers", action="store_true", help="five separate packed texture and source-over trials")
     modes.add_argument("--switch", action="store_true", help="require four mask trials and ordered metal-flow evidence")
@@ -364,12 +450,14 @@ if __name__ == "__main__":
         if args.self_test:
             raise SystemExit(0)
         parser.error("provide a loader log or --self-test")
-    problem = check(args.log.read_text(encoding="utf-8", errors="replace"), args.route, args.switch, args.layers, args.alpha_view)
+    problem = check(args.log.read_text(encoding="utf-8", errors="replace"), args.route, args.switch, args.layers, args.alpha_view, args.coverage)
     if problem:
         raise SystemExit(problem)
     summary = "twelve cases and mask transitions" if args.switch else "eight cases"
     if args.alpha_view:
         summary = "four alpha-view cases"
+    if args.coverage:
+        summary = "five coverage cases"
     if args.layers:
         summary = "five layer cases"
     print(f"ArcFetch passed all {summary}" + (" and route checks" if args.route else ""))
