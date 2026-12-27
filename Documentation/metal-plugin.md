@@ -107,6 +107,37 @@ rings the doorbell. Two snapshots cannot detect a complete producer lap.
 A ready sample proves neither the current speed nor that firmware would
 accept a request. No request is submitted and no frequency changes.
 
+### Same-level HFI replay on the host
+
+There is no runtime voting switch. The `hfi_repeat_*` scenarios in
+`workbench/adreno_driver_test.c` replay the step 17 level 1 payload once
+against the fake register bank. They run the existing sender and normal stop
+and compare the replies with the private transaction model. A 1 ms deadline
+in these tests is synthetic. Startup confirms the original choice only.
+Repeating its bytes cannot establish that the live clock would stay unchanged.
+
+| Host case | Observation |
+| --- | --- |
+| `ok` | Request 6 and its reply wrap the queues. A full echo allows slumber 7 in the model. Without the extra request, slumber remains 6. |
+| `late` | The startup sender accepts an exact echo at the model deadline. The bounded transaction expires. |
+| `unread`, `drained` | The same missing reply can leave the request queued or consumed. The normal stop sends slumber in both cases, even behind an unread vote. The model blocks further submissions. |
+| `panic` | Quiescing after the doorbell resets the model GMU. The sender still attempts another register read. |
+
+Before a device trial, the following questions need hardware or driver evidence.
+
+* How can the current operating point and the effect of repeating a vote
+  be verified without overriding a firmware reduction?
+* Who owns the command and reply queues after a missed or ambiguous ACK?
+  The service lock serializes normal stop and recovery with the observer.
+  Recovery abandons fences and resets the 3D core. It does not resolve GMU
+  transactions. A safe handoff to slumber or independent shutdown needs
+  an explicit outcome for the unresolved case, without retries.
+* How is each register access bounded through panic? The sender uses direct
+  accesses outside the 300 ms bus logger. A poll count cannot bound a stalled
+  access. The hypervisor watchdog can still be fed by another thread.
+  `psci_smp_stop_others()` can time out with a CPU still running, and
+  `loader_return()` then quiesces the GPU without the service lock.
+
 ## The pieces
 
 | Piece | Where | What it does |

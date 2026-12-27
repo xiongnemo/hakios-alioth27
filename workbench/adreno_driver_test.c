@@ -73,6 +73,7 @@ writes_to(vm_offset_t from, vm_offset_t to)
 
 /* where the model's blocks are: the test's phone's SoC file, as blocks_of_board() takes them */
 static void (*observe_write)(vm_offset_t, uint32_t);
+static void (*observe_read)(vm_offset_t);
 static bool watch_tsens;
 static unsigned tsens_maps, tsens_reads, tsens_other;
 static vm_offset_t tsens_map_fail;
@@ -96,6 +97,9 @@ static uint32_t cmd_high_hz;
 uint32_t
 hakios_test_rd(vm_offset_t address)
 {
+	if (observe_read) {
+		observe_read(address);
+	}
 	if (address >= 0x0ae00000 && address < DISPCC) {
 		cmd_reads++;
 	}
@@ -265,7 +269,7 @@ in_memory(const void *table)
 #include "board/board.c"
 #include "board/time.h"
 
-/* Drive the half-second display sample with synthetic time. Other scenarios keep the host clock. */
+/* Drive the half-second display sample and the HFI timeout replay with synthetic time. */
 static void
 test_sleep_us(uint32_t us)
 {
@@ -1086,6 +1090,7 @@ gpu_opp_stop(void)
  * The driver builds the messages from the generated board and a model command
  * database. The answers except the recorded startup vote are synthetic. */
 #include "cmd_db_image.h"
+static uint32_t startup_vote[4];
 
 static void
 boot_hfi_write(vm_offset_t address, uint32_t value)
@@ -1118,6 +1123,9 @@ boot_hfi_write(vm_offset_t address, uint32_t value)
 	if (n == 4) {
 		CHECK(at + 3 < HFI_QUEUE_WORDS && packet[at + 1] == 1 && packet[at + 2] == 1 &&
 		    packet[at + 3] == HFI_NO_INDEX, "only the 305 MHz startup request");
+		if (at <= HFI_QUEUE_WORDS - 4) {
+			for (unsigned i = 0; i < 4; i++) startup_vote[i] = packet[at + i];
+		}
 		reply[0] = 0x31031e;  /* outer number 3, request number 4 in the echo */
 		reply[1] = 0x40041e;
 	}
@@ -1253,8 +1261,8 @@ gpu_hfi_watch_off(void)
 	CHECK(!alioth_guard_tick(10250) && !tsens_other && !write_count, "panic disarms the timer");
 }
 
-static void
-gpu_hfi_preflight(void)
+static uint32_t *
+gpu_hfi_start(void)
 {
 	static const uint16_t levels[] = { 0, 48, 64, 128, 160, 192, 256, 320 };
 	static const struct resource rails[] = {
@@ -1263,9 +1271,6 @@ gpu_hfi_preflight(void)
 	};
 	static const struct resource buses[] = { { "SH0", 1 }, { "MC0", 2 }, { "ACV", 3 }, { "CN0", 4 } };
 	static uint32_t scratch[1024];
-	static uint8_t bytes[HFI_QUEUE_AT(HFI_QUEUES)];
-	struct hfi_transaction plan = { 0 }, blocked = { 0 };
-	struct alioth_gpu_guard guard = { 0 };
 
 	queues();
 	board = "alioth";
@@ -1294,11 +1299,22 @@ gpu_hfi_preflight(void)
 	boot_args = "alioth_gpu_guard=1 alioth_hfi_trace=1 alioth_hfi_watch=1";
 	alioth_gpu_temp_start(hakios_board());
 	CHECK(alioth_hfi_watch, "alioth observation explicitly enabled");
-	unsigned before = write_count;
-	memcpy(bytes, (const void *)hfi, sizeof(bytes));
-	watch_tsens = true;
 	*reg(0x0c2630dc) = TSENS_VALID | 420;
 	*reg(0x0c2650c0) = TSENS_VALID | 430;
+	return scratch;
+}
+
+static void
+gpu_hfi_preflight(void)
+{
+	static uint8_t bytes[HFI_QUEUE_AT(HFI_QUEUES)];
+	struct hfi_transaction plan = { 0 }, blocked = { 0 };
+	struct alioth_gpu_guard guard = { 0 };
+	uint32_t *scratch = gpu_hfi_start();
+	unsigned before = write_count;
+
+	memcpy(bytes, (const void *)hfi, sizeof(bytes));
+	watch_tsens = true;
 	CHECK(alioth_guard_tick(0) == 250 && floor_preflight(&plan, 100) == HFI_WATCH_INVALID, "service start is still in progress");
 	gpu_opp_service(true);
 	CHECK(floor_preflight(&plan, 100) == HFI_WATCH_INVALID, "no submission yet");
@@ -1327,6 +1343,158 @@ gpu_hfi_preflight(void)
 	CHECK(hfi_tx_poll(&plan, hakios_gpu_ready(), 102, boot_cursor(1), NULL, 0) == HFI_TX_STOPPED,
 	    "a pending operation sees stop before looking at any reply storage");
 }
+
+/*
+ * Host-only counterexamples to using the startup sender during rendering.
+ * Replay the level-1 packet against fake MMIO. One process per scenario.
+ * The strong check sees the same reply bytes as the legacy sender. Its 1 ms
+ * deadline is a replay parameter, not a measured firmware response bound.
+ */
+enum repeat_case { REPEAT_OK, REPEAT_LATE, REPEAT_UNREAD, REPEAT_DRAINED, REPEAT_PANIC };
+static enum repeat_case repeat_case;
+static unsigned repeat_bells, repeat_polls, repeat_after_reset;
+
+static void
+repeat_reply(uint32_t header)
+{
+	uint32_t reply[] = { HFI_ANSWER << 16 | 3 << 8, header, 0 };
+
+	answer(reply, 3);
+	*reg(GMU + GMU_GMU2HOST_INTR_INFO) |= 1;
+}
+
+static void
+repeat_read(vm_offset_t address)
+{
+	if (address != GMU + GMU_GMU2HOST_INTR_INFO) {
+		return;
+	}
+	repeat_polls++;
+	if (!gmu_runs) {
+		repeat_after_reset++;
+	}
+	if (repeat_case == REPEAT_LATE && repeat_polls == 10) {
+		repeat_reply(0x60041e);
+	}
+}
+
+static void
+repeat_write(vm_offset_t address, uint32_t value)
+{
+	if (address != GMU + GMU_HOST2GMU_INTR_SET || value != 1) {
+		boot_hfi_write(address, value);
+		return;
+	}
+	volatile struct hfi_queue *q = &hfi->queue[0];
+	const volatile uint32_t *ring = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	uint32_t at = (q->write + HFI_RING_WORDS - 4) % HFI_RING_WORDS;
+	repeat_bells++;
+	CHECK(at <= HFI_RING_WORDS - 4, "padded four-word position");
+	if (at > HFI_RING_WORDS - 4) return;
+
+	if (repeat_bells == 1) {
+		CHECK(hfi_number == 6 && ring[at] == 0x60041e && q->read == at, "one extra speed packet");
+		for (unsigned i = 1; i < 4; i++) {
+			CHECK(ring[at + i] == startup_vote[i], "same vote word %u as at startup", i);
+		}
+		if (repeat_case == REPEAT_PANIC) {
+			/* Another CPU disarms the observer and resets the GMU between
+			 * the doorbell and the first poll. No real concurrency required. */
+			hakios_adreno_quiesce();
+			return;
+		}
+		if (repeat_case == REPEAT_UNREAD) return;
+		q->read = q->write;
+		if (repeat_case == REPEAT_OK) repeat_reply(ring[at]);
+		return;
+	}
+
+	CHECK(repeat_bells == 2 && hfi_number == 7 && ring[at] == 0x700321, "slumber with the next number");
+	CHECK(hfi_ring_used(boot_cursor(0)) == (repeat_case == REPEAT_UNREAD ? 8u : 4u),
+	    "slumber can follow an unread vote");
+	if (repeat_case == REPEAT_UNREAD || repeat_case == REPEAT_DRAINED) {
+		repeat_reply(0x60041e);  /* the missing answer appears only now */
+	}
+	q->read = q->write;
+	repeat_reply(ring[at]);
+}
+
+static void
+repeat_replay(enum repeat_case which)
+{
+	static uint32_t log[GMU_LOG_SIZE / 4];
+	uint32_t vote[4], snapshot[HFI_RING_WORDS];
+	struct hfi_transaction plan = { 0 }, again = { 0 };
+	uint32_t *scratch = gpu_hfi_start();
+	bool echoed = false;
+	bool timeout = which == REPEAT_UNREAD || which == REPEAT_DRAINED;
+
+	if (failures) return;
+	CHECK(alioth_guard_tick(0) == 250, "initial callback");
+	gpu_opp_service(true);
+	scratch[GPU_FENCE_AT / 4] = gpu_fence = 1;
+	if (which == REPEAT_OK) {
+		/* End a padded request and its answer exactly at the wrap. */
+		for (unsigned i = 0; i < 2; i++) {
+			hfi->queue[i].write = hfi->queue[i].read = HFI_RING_WORDS - 4;
+		}
+	}
+	if (alioth_guard_tick(250) != 250 || floor_preflight(&plan, 0) != HFI_WATCH_READY ||
+	    startup_vote[2] != 1 || core_khz != ALIOTH_GPU_FLOOR_KHZ) {
+		CHECK(false, "requires the confirmed 305 MHz startup");
+		return;
+	}
+	struct hfi_cursor answers = boot_cursor(1);
+	memcpy(vote, startup_vote, sizeof(vote));
+	gmu_log.memory = (vm_offset_t)log;
+	repeat_case = which;
+	cmd_us = 0;
+	cmd_model = true;
+	observe_write = repeat_write;
+	observe_read = repeat_read;
+	bool accepted = hfi_send("host replay", HFI_GX_BW_PERF_VOTE, vote, 4, &echoed);
+	observe_read = NULL;
+	CHECK(vote[0] == plan.request && hfi_number == 6 && repeat_bells == 1 &&
+	    hfi->queue[0].write == plan.next_write, "one planned packet, no retry");
+	CHECK(floor_preflight(&again, cmd_us) == HFI_WATCH_INVALID, "cannot plan a second vote");
+
+	/* Read the unchanged bytes behind the receiver's advanced index. */
+	memcpy(snapshot, (const void *)((vm_offset_t)hfi + HFI_QUEUE_AT(1)), sizeof(snapshot));
+	answers.write = hfi->queue[1].write;
+	enum hfi_tx_state state = hfi_tx_poll(&plan, hakios_alioth_gpu_guard_requested(), cmd_us,
+	    answers, snapshot, HFI_RING_WORDS);
+	if (which == REPEAT_PANIC) {
+		CHECK(!accepted && !echoed && state == HFI_TX_STOPPED && !gmu_runs && repeat_after_reset &&
+		    *reg(GMU + GMU_CM3_SYSRESET) == 1, "startup sender still polls after panic reset in the model");
+		return;
+	}
+	if (which == REPEAT_LATE) {
+		CHECK(accepted && echoed && cmd_us == plan.deadline_us && state == HFI_TX_EXPIRED,
+		    "exact echo at the deadline is late even when startup accepts it");
+	} else if (timeout) {
+		CHECK(!accepted && !echoed && state == HFI_TX_EXPIRED && cmd_us == 1000000 && gmu_talks &&
+		    hfi_ring_used(boot_cursor(0)) == (which == REPEAT_UNREAD ? 4u : 0u),
+		    "the same timeout with and without a consumed vote");
+	} else {
+		CHECK(accepted && echoed && state == HFI_TX_ACK && !plan.next_write && !answers.write, "acknowledged wrap");
+	}
+	bool can_follow = hfi_tx_begin(&plan, true, boot_cursor(0), HFI_PREPARE_SLUMBER, 3, cmd_us + 1, 1000);
+	CHECK(can_follow == (which == REPEAT_OK) && (!can_follow || plan.request == 0x700321),
+	    "only the confirmed transaction admits another message in the private model");
+
+	/* Exercise the *existing* stop path, including the unresolved case. It
+	 * has no such interlock. This is why there is no runtime switch. */
+	*reg(gbif.base + GBIF_HALT_ACK) = 3;
+	hakios_gpu_stop();
+	CHECK(repeat_bells == 2 && hfi_number == 7 && !gmu_talks && !hfi_ring_used(boot_cursor(1)) &&
+	    logged("the GMU accepts \"slumber\""), "actual driver attempts slumber even after an uncertain vote");
+}
+
+static void hfi_repeat_ok(void) { repeat_replay(REPEAT_OK); }
+static void hfi_repeat_late(void) { repeat_replay(REPEAT_LATE); }
+static void hfi_repeat_unread(void) { repeat_replay(REPEAT_UNREAD); }
+static void hfi_repeat_drained(void) { repeat_replay(REPEAT_DRAINED); }
+static void hfi_repeat_panic(void) { repeat_replay(REPEAT_PANIC); }
 
 /* an answer of two words has no verdict: it is not a yes; one of three with a 0 in its third is */
 static void
@@ -1539,6 +1707,9 @@ main(int argc, char **argv)
 		{ "gpu_health", gpu_health },
 		{ "gpu_opp_replies", gpu_opp_replies }, { "gpu_opp_record", gpu_opp_record },
 		{ "gpu_hfi_preflight", gpu_hfi_preflight }, { "gpu_hfi_watch_off", gpu_hfi_watch_off },
+		{ "hfi_repeat_ok", hfi_repeat_ok }, { "hfi_repeat_late", hfi_repeat_late },
+		{ "hfi_repeat_unread", hfi_repeat_unread }, { "hfi_repeat_drained", hfi_repeat_drained },
+		{ "hfi_repeat_panic", hfi_repeat_panic },
 		{ "gpu_opp_race", gpu_opp_race },
 		{ "gpu_opp_reject", gpu_opp_reject }, { "gpu_opp_stop", gpu_opp_stop },
 		{ "map_alioth_defaults", map_alioth_defaults },
