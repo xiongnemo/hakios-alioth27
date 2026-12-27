@@ -221,6 +221,14 @@ A skipped first draw leaves its clear pending for the encoder.
 
 ### Following a colour error
 
+Use `metal_flow=iconservicesagent` and keep `metal-flow:` for the ordered trace. This separate diagnostic is
+off by default. It takes one exact process name and records up to 192 draw and dispatch events. Set
+`metal_flow_skip=N` to omit the first N events (up to 100000). Sort by event number within one process.
+The e number groups events by encoder. Match an output `#ID outN` with later `tN=#ID/format` inputs to follow
+a texture through successive passes. IDs are texture object serials. Views can have separate IDs, bindings
+do not prove sampling, and encoding order may differ from execution order. Ellipses mark truncated binding
+lists. No pixels are read back.
+
 For one diagnostic boot, add `metal_color=iconservicesagent` and include `metal-color:` in `keep_words`. The
 value of `metal_color` is a comma-separated list of exact process names. The plug-in logs up to 80 distinct states from the first
 4096 matching draws and dispatches per process. Add `metal_color_match=custom_effect` to narrow it to program

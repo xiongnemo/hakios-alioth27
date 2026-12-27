@@ -2334,6 +2334,7 @@ hm_slot_bind(struct hm_sampler_slot *slot, ArcturusSamplerState *state, const fl
 @end
 
 @interface ArcturusComputeCommandEncoder : _MTLCommandEncoder {
+	unsigned _flowEncoder;
 	ArcturusCommandBuffer *_commandBuffer;   /* not retained, as above */
 	ArcturusComputePipelineState *_pipeline;
 	ArcturusBuffer *_buffers[HM_MAX_BUFFERS];
@@ -2358,6 +2359,7 @@ hm_slot_bind(struct hm_sampler_slot *slot, ArcturusSamplerState *state, const fl
  * No _MTLRenderCommandEncoder exists to inherit from; the base is _MTLCommandEncoder, as for the compute encoder.
  */
 @interface ArcturusRenderCommandEncoder : _MTLCommandEncoder {
+	unsigned _flowEncoder;
 	ArcturusCommandBuffer *_commandBuffer;   /* not retained: the base class retains it until -endEncoding */
 	arcturus_engine_cb *_sub;                      /* a parallel encoder's sub-encoder: its own core command buffer, which
 	                                             * the parallel encoder appends in creation order; NULL otherwise */
@@ -3350,7 +3352,8 @@ hm_device_sample_limit(void)
 /* The stage timings follow the plug-in into the console even in apps whose stderr is /dev/null. */
 /* Diagnostics are opt-in by exact process name. Keep them separate: a descriptor label is supplied by the app,
  * while a colour trace needs only the shader entry point and the formats the encoder actually binds. */
-static bool hm_color_on, hm_vertex_log_on;
+static bool hm_color_on, hm_vertex_log_on, hm_flow_on;
+static unsigned hm_flow_skip;
 static char hm_color_match[64];
 static enum hm_fb_path { HM_FB_AUTO, HM_FB_SYSMEM, HM_FB_GMEM } hm_fb_path;
 
@@ -3385,6 +3388,12 @@ hm_color_init(void)
 				hm_print("metal-color: this process uses %s\n", hm_fb_path == HM_FB_GMEM ?
 				    "GMEM wherever eligible (no threshold or tuner)" : "sysmem only");
 			}
+		}
+		hm_flow_on = hm_boot_arg_value("metal_flow=", list, sizeof(list)) &&
+		    strlen(list) < sizeof(list) - 1 && !strcmp(list, name);
+		if (hm_flow_on) {
+			hm_flow_skip = hm_passlog_number("metal_flow_skip=", 0, 100000);
+			hm_print("metal-flow: enabled after %u events (192 at most)\n", hm_flow_skip);
 		}
 		hm_color_on = hm_boot_arg_value("metal_color=", list, sizeof(list)) && hm_listed(list, name);
 		hm_vertex_log_on = hm_boot_arg_value("metal_vertex_log=", list, sizeof(list)) && hm_listed(list, name);
@@ -3438,15 +3447,25 @@ hm_vertex_log(MTLRenderPipelineDescriptor *descriptor)
  * distinguish coverage masks and framebuffer fetch from ordinary alpha blending, even for half-float targets.
  * Bound the work and the retained strings separately. The optional filter selects by shader name before either. */
 static void
-hm_color_trace(const char *name, arcturus_engine_program *program, const struct arcturus_engine_render_pass *pass,
+hm_color_trace(unsigned *encoder, const char *name, arcturus_engine_program *program, const struct arcturus_engine_render_pass *pass,
 	       arcturus_engine_texture *const *textures, unsigned count)
 {
-	static unsigned attempts;
+	static unsigned attempts, events, encoders;
 	static NSMutableSet *seen;
+	unsigned seq = 0;
 
-	if (hm_color_match[0] && (name == NULL || strstr(name, hm_color_match) == NULL)) return;
-	if (__atomic_load_n(&attempts, __ATOMIC_RELAXED) >= 4096 ||
-	    __atomic_fetch_add(&attempts, 1u, __ATOMIC_RELAXED) >= 4096) return;
+	/* In ordered mode avoid deduplication. Texture::adopt assigns a process-local
+	 * serial. Never print an address, IOSurface ID or texture contents. */
+	if (encoder) {
+		if (__atomic_load_n(&events, __ATOMIC_RELAXED) >= hm_flow_skip + 192) return;
+		seq = __atomic_fetch_add(&events, 1u, __ATOMIC_RELAXED);
+		if (seq < hm_flow_skip || seq >= hm_flow_skip + 192) return;
+		if (!*encoder) *encoder = __atomic_add_fetch(&encoders, 1u, __ATOMIC_RELAXED);
+	} else {
+		if (hm_color_match[0] && (name == NULL || strstr(name, hm_color_match) == NULL)) return;
+		if (__atomic_load_n(&attempts, __ATOMIC_RELAXED) >= 4096 ||
+		    __atomic_fetch_add(&attempts, 1u, __ATOMIC_RELAXED) >= 4096) return;
+	}
 	@autoreleasepool {
 		char token[65], tex[96], state[128];
 		unsigned serial;
@@ -3465,8 +3484,12 @@ hm_color_trace(const char *name, arcturus_engine_program *program, const struct 
 				if (rt == NULL || !((writes | reads) & (1u << i))) continue;
 				arcturus_engine_texture_color_info(rt, tex, sizeof(tex));
 				arcturus_engine_program_color_info(program, i, state, sizeof(state));
+				if (encoder) [line appendFormat:@" #%llu", (unsigned long long)arcturus_engine_texture_resource_id(rt)];
 				[line appendFormat:@" out%u=%s load=%u %s", i, tex, i ? pass->more[i - 1].load_action : pass->load_action, state];
-				if ([line length] > 440) break;
+				if ([line length] > 440) {
+					if (encoder) [line appendString:@" ..."];
+					break;
+				}
 			}
 		}
 		for (unsigned i = 0; i < count; i++) {
@@ -3475,8 +3498,17 @@ hm_color_trace(const char *name, arcturus_engine_program *program, const struct 
 				[line appendString:@" ..."];
 				break;
 			}
-			arcturus_engine_texture_color_info(textures[i], tex, sizeof(tex));
-			[line appendFormat:@" t%u=%s", i, tex];
+			if (encoder) {
+				[line appendFormat:@" t%u=#%llu/%u", i, (unsigned long long)arcturus_engine_texture_resource_id(textures[i]),
+				    arcturus_engine_texture_format(textures[i])];
+			} else {
+				arcturus_engine_texture_color_info(textures[i], tex, sizeof(tex));
+				[line appendFormat:@" t%u=%s", i, tex];
+			}
+		}
+		if (encoder) {
+			hm_print("metal-flow: %u e%u %s\n", seq + 1, *encoder, [line UTF8String]);
+			return;
 		}
 		@synchronized ([ArcturusDevice class]) {
 			if (seen == nil) seen = [[NSMutableSet alloc] init];
@@ -10647,8 +10679,9 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	for (unsigned i = 0; i < _highestTexture; i++) {
 		textures[i] = _textures[i] != nil ? [_textures[i] hakiosTexture] : NULL;
 	}
+	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, textures, _highestTexture);
 	if (hm_color_on) {
-		hm_color_trace(arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, textures, _highestTexture);
+		hm_color_trace(NULL, arcturus_engine_kernel_name([_pipeline hakiosKernel]), NULL, NULL, textures, _highestTexture);
 	}
 	for (unsigned i = 0; i < _highestSampler; i++) {
 		samplers[i] = hm_slot_sampler(&_samplers[i]);
@@ -12645,8 +12678,9 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	}
 	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest];
 
+	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_program_name(program), program, &_pass, _fsTexPtr, _fsHighestTexture);
 	if (hm_color_on) {
-		hm_color_trace(arcturus_engine_program_name(program), program, &_pass, _fsTexPtr, _fsHighestTexture);
+		hm_color_trace(NULL, arcturus_engine_program_name(program), program, &_pass, _fsTexPtr, _fsHighestTexture);
 	}
 	hm_dump_config(arcturus_engine_program_name(program), _fsBufPtr, _fsOffsets, _fsHighest);
 	hm_geom(arcturus_engine_program_name(program), _vsBufPtr, _vsOffsets, _vsHighest, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, &_pass);
