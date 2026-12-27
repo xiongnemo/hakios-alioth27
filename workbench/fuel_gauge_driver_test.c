@@ -274,13 +274,14 @@ rest_window(void)
 	fake_cores = 2;
 	fake_idle_kept = true;
 	rest_sample(sec, true, 10000, 0, 0);
+	hakios_rest_light = 4 + REST_LIT;
 	rest_change_at(1, 2 * sec);
 	rest_change_at(5, 7 * sec);
 	rest_job(1920000, 0);
 	for (unsigned i = 1; i <= 5; i++) rest_sample((i * 5 + 1) * sec, true, 400000, 0, 0);
 	CHECK(!logged("power-rest:"), "no early line");
 	rest_sample(31 * sec, true, -200000, 1, 1);
-	CHECK(logged("power-rest: ms=30000 avg_out_ua=300000 n=6 bad=0 usb=2 charging=2 suspend=hw-only"),
+	CHECK(logged("power-rest: ms=30000 avg_out_ua=300000 n=6 bad=0 usb=2 charging=2 suspend=hw-only light=2"),
 	    "net current and mixed supply: %s", log_text);
 	CHECK(logged("gpu_ms_1_5=5000,0,0,0,24000 unknown=1000 work_us=100000 lost=0"), "closed and open rows: %s", log_text);
 	rest_job(0, 4);

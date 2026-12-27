@@ -494,6 +494,10 @@ static bool park_wanted;
  * burst. Leave isolated 100 ms updates to the load governor. */
 #define GOV_BURST_MS            40
 static uint64_t gov_burst_span, gov_frame_at;
+/* cpu_dark=1: a separate ceiling, applied to governed A77s only. */
+extern bool hakios_alioth_dark(void);
+#define GOV_DARK_KHZ            1000000u
+static bool gov_dark_on;
 /*
  * The top speed itself: the Control Center opened and closed for 120 s, the floor changed every 10 s in the same boot
  * (sysctl, tour govab, 27.11): at 100 % 62.1 frames a second and 11 seconds of 41 under 55; at 80 % 59.9 and 19 of 52 --
@@ -516,6 +520,7 @@ static struct gov_group {
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
 	uint32_t hint_pct;              /* ...for that floor */
+	uint32_t dark_row;              /* highest row up to GOV_DARK_KHZ (or hardware minimum) */
 	uint32_t most_row;              /* no row above this one: the top, or less while the phone is hot (thermal=2) */
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 } gov[CPUFREQ_GROUPS];
@@ -599,7 +604,7 @@ gov_start(void)
 		    g->cores, g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000);
 	}
 	if (gov_on && gov_alioth(board)) {
-		uint32_t sparse = 0;
+		uint32_t sparse = 0, dark = 0;
 
 		if (PE_parse_boot_argn("cpu_sparse", &sparse, sizeof(sparse)) && sparse == 1) {
 			uint64_t span;
@@ -607,6 +612,21 @@ gov_start(void)
 			nanoseconds_to_absolutetime(GOV_BURST_MS * NSEC_PER_MSEC, &span);
 			os_atomic_store(&gov_burst_span, span, release);
 			tell("cpufreq: cpu_sparse=1 frame gap <= %u ms, input immediate, hint %u ms\n", GOV_BURST_MS, GOV_HINT_MS);
+		}
+		if (PE_parse_boot_argn("cpu_dark", &dark, sizeof(dark)) && dark == 1) {
+			for (uint32_t d = 1; d <= 2; d++) {
+				struct gov_group *g = &gov[d];
+
+				if (!g->base) {
+					continue;
+				}
+				while (g->dark_row < g->top && g->khz[g->dark_row + 1] <= GOV_DARK_KHZ) {
+					g->dark_row++;
+				}
+				gov_dark_on = true;
+				tell("cpufreq: cpu_dark=1 group %u ceiling %u MHz with backlight off\n",
+				    d, g->khz[g->dark_row] / 1000);
+			}
 		}
 	}
 }
@@ -675,6 +695,7 @@ gov_look(const uint32_t *busy)
 {
 	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
 	const bool moving = hint != 0 && mach_absolute_time() - hint < gov_hint_span;
+	const bool dark = gov_dark_on && hakios_alioth_dark();
 
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
@@ -703,9 +724,17 @@ gov_look(const uint32_t *busy)
 			want = g->hint_row;
 		}
 		most_row = os_atomic_load(&g->most_row, relaxed);
+		if (gov_dark_on && (d == 1 || d == 2)) {
+			if (dark) {
+				most_row = MIN(most_row, g->dark_row);
+			}
+			/* The fourth look may install a request saved before this
+			 * ceiling (or a thermal one) took effect. Bound that too. */
+			g->down_most = MIN(g->down_most, most_row);
+		}
 		want = MIN(want, most_row);
 		if (g->row > most_row) {
-			gov_set(g, most_row);           /* (too hot for the row it is at: at once, not after GOV_DOWN_LOOKS) */
+			gov_set(g, most_row);           /* a lower ceiling applies immediately */
 		}
 		if (want >= g->row) {
 			gov_set(g, want);

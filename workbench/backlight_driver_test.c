@@ -343,6 +343,43 @@ static unsigned times_logged(const char *text);
 
 /* the K40's own board: DSI 2.4, its commands in low power mode and the most significant byte first */
 static void
+alioth_observed(void)
+{
+	phone("alioth", false);
+	m.version = 0x20040000;
+	m.low_power_panel = true;
+	m.dma_ctrl = 0x14000000;
+	boot_args = "backlight=2 bl_level=300";
+	hakios_backlight_init();
+	WAIT_FOR((hakios_rest_light & 3) == REST_LIT, 1000);
+	CHECK(!hakios_alioth_dark() && (hakios_rest_light & 3) == REST_LIT, "on");
+	set("power", 0);
+	WAIT_FOR(hakios_alioth_dark(), 1000);
+	CHECK(hakios_alioth_dark() && last_sent() == 0 && !m.errors, "successful dark command");
+	set("power", 2);
+	CHECK(!hakios_alioth_dark(), "dim request releases the hint immediately");
+	WAIT_FOR((hakios_rest_light & 3) == REST_LIT, 1000);
+	CHECK((hakios_rest_light & 3) == REST_LIT && last_sent() != 0, "lit again");
+}
+
+static void
+dark_requires_success(void)
+{
+	profile.board = "alioth";
+	power = 0;
+	CHECK(!hakios_alioth_dark(), "zero-initialized raw value is no proof");
+	light_observed(0, false);
+	CHECK(!hakios_alioth_dark(), "failed command");
+	error_said = true;
+	light_observed(0, true);
+	CHECK(!hakios_alioth_dark(), "controller error");
+	error_said = false;
+	profile.board = "phone-cmd";
+	light_observed(0, true);
+	CHECK(!hakios_alioth_dark(), "other phone");
+}
+
+static void
 alioth_panel(void)
 {
 	phone("alioth", false);
@@ -1113,6 +1150,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "alioth_observed", alioth_observed }, { "dark_requires_success", dark_requires_success },
 		{ "command_panel", command_panel }, { "alioth_panel", alioth_panel }, { "fifo_shared_with_the_timing", fifo_shared_with_the_timing },
 		{ "shared_error_is_cleared", shared_error_is_cleared }, { "shared_busy_is_left_alone", shared_busy_is_left_alone },
 		{ "shared_fault_of_another", shared_fault_of_another }, { "shared_cut_off_half_way", shared_cut_off_half_way },

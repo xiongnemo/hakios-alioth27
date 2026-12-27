@@ -74,6 +74,7 @@
 #include "kernel.h"
 #include "backlight_core.h"
 #include "board.h"
+#include "power_rest.h"
 #include "log.h"
 
 #define say hakios_say
@@ -554,6 +555,27 @@ dcs_send_owned(uint32_t raw)
 	return true;
 }
 
+/* A request alone cannot certify that the DCS controller took it. A
+ * new wake request immediately releases consumers of this hint. */
+bool hakios_alioth_dark(void);
+bool
+hakios_alioth_dark(void)
+{
+	return (__atomic_load_n(&hakios_rest_light, __ATOMIC_ACQUIRE) & 3) == REST_DARK && power == 0;
+}
+
+static void
+light_observed(uint32_t raw, bool sent)
+{
+	if (profile.board && !strcmp(profile.board, "alioth")) {
+		uint32_t before = __atomic_load_n(&hakios_rest_light, __ATOMIC_RELAXED);
+		uint32_t state = !sent || error_said ? REST_UNKNOWN : raw ? REST_LIT : REST_DARK;
+		if ((before & 3) != state) {
+			__atomic_store_n(&hakios_rest_light, ((before + 4) & ~3u) | state, __ATOMIC_RELEASE);
+		}
+	}
+}
+
 /* ... with the controller's FIFO ours for the time of it */
 static bool
 dcs_send(uint32_t raw)
@@ -566,6 +588,7 @@ dcs_send(uint32_t raw)
 	hakios_dsi_fifo_take();
 	sent = dcs_send_owned(raw);
 	hakios_dsi_fifo_give();
+	light_observed(raw, sent);
 	return sent;
 }
 

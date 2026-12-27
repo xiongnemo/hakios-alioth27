@@ -109,6 +109,9 @@ void hakios_cpuload_start(void) { load_meters++; }
 void hakios_ddr_init(bool with_cpufreq) { memory_votes++; vote_with_cpufreq = with_cpufreq; }
 void hakios_membench(void) { benchmarks++; }
 void hakios_cpufreq_init(void);
+static bool backlight_off;
+static unsigned backlight_checks;
+bool hakios_alioth_dark(void) { backlight_checks++; return backlight_off; }
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
@@ -455,15 +458,57 @@ panel_default(void)
 {
 	panel_governor("alioth", "");
 	hakios_cpufreq_hint();
+	look(0);
 	CHECK(!gov_burst_span && gov_hint_at, "first frame boosts by default");
+	CHECK(!backlight_checks && !gov_dark_on, "does not consult the backlight by default");
 }
 
 static void
 panel_other_board(void)
 {
-	panel_governor("phone-cmd", "cpu_sparse=1");
+	panel_governor("phone-cmd", "cpu_sparse=1 cpu_dark=1");
 	hakios_cpufreq_hint();
+	look(0);
 	CHECK(!gov_burst_span && gov_hint_at, "other boards keep their frame hint");
+	CHECK(!backlight_checks && !gov_dark_on, "no K40 backlight on another board");
+}
+
+static void
+dark_ceiling(void)
+{
+	uint32_t top = 0;
+
+	panel_governor("alioth", "cpu_dark=1");
+	CHECK(gov_dark_on && logged("cpu_dark=1 group 1 ceiling 940 MHz") &&
+	    logged("cpu_dark=1 group 2 ceiling 844 MHz"), "different tables: %s", log_text);
+	hakios_cpufreq_input();
+	look(100);
+	CHECK(epss.wanted[1] == 8 && epss.wanted[2] == 6, "no cap while lit");
+	backlight_off = true;
+	unsigned small_writes = epss.writes[0];
+	look(100);
+	CHECK(epss.wanted[1] == 2 && epss.wanted[2] == 1 && epss.writes[0] == small_writes,
+	    "one look: first A77 %u, prime %u, small unchanged", epss.wanted[1], epss.wanted[2]);
+	CHECK(hakios_cpufreq_hold(1, 1, &top) && top == 8, "thermal hold");
+	look(100);
+	CHECK(epss.wanted[1] == 1, "stricter thermal ceiling");
+	backlight_off = false;
+	look(100);
+	CHECK(epss.wanted[1] == 1 && epss.wanted[2] == 6, "relight leaves thermal cap intact");
+	CHECK(hakios_cpufreq_hold(1, UINT32_MAX, &top), "thermal release");
+	look(100);
+	CHECK(epss.wanted[1] == 8 && backlight_checks == 5, "original demand after both caps released");
+	gov_hint_at = 0;
+	for (unsigned i = 1; i < GOV_DOWN_LOOKS; ++i) {
+		look(50);
+	}
+	CHECK(gov[1].down_most > 2, "a pending downshift would still be too high in the dark");
+	backlight_off = true;
+	look(0);
+	CHECK(epss.wanted[1] <= 2 && epss.wanted[2] <= 1, "pending requests respect the new cap");
+	look(100);
+	gov_quiesce();
+	CHECK(epss.wanted[1] == 8 && epss.wanted[2] == 6, "loader gets top even in the dark");
 }
 
 /* each group the kernel has all of is governed, said with its table */
@@ -703,7 +748,7 @@ main(int argc, char **argv)
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_asked", governor_not_asked }, { "governor_held_back", governor_held_back }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
-		{ "nothing_to_park", nothing_to_park },
+		{ "nothing_to_park", nothing_to_park }, { "dark_ceiling", dark_ceiling },
 		{ "sparse_frames", sparse_frames }, { "panel_default", panel_default }, { "panel_other_board", panel_other_board },
 	};
 

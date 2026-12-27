@@ -12,6 +12,11 @@ struct rest_gpu {
 extern struct rest_gpu hakios_rest_gpu;
 extern bool hakios_rest_enabled;
 
+/* Sole writer: the K40 DCS worker. The upper bits count edges so even
+ * a whole off/on between two gauge polls invalidates a steady window. */
+extern uint32_t hakios_rest_light;
+enum { REST_UNKNOWN, REST_LIT, REST_DARK };
+
 static inline bool
 rest_enabled(void)
 {
