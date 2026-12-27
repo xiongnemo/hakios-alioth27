@@ -110,22 +110,28 @@ class DarwinMetal(unittest.TestCase):
             'SiriUICore.framework/archive.metallib',
             'NanoUniverse.framework/default.metallib',
             'NanoUniverse.framework/NUNICalliopeShadersCompanion.metallib',
-            'ClockKitUI.framework/default.metallib'))
+            'ClockKitUI.framework/default.metallib',
+            'IconRendering.framework/default.metallib', 'IconRendering.framework/binary.metallib',
+            'DesignLibrary.framework/default.metallib', 'CoreMaterial3D.framework/default.metallib',
+            'VectorKit.framework/default.metallib', 'VFX.framework/default.metallib'))
+        # any other framework's library up to METALLIB_SMALL as well; a bigger one, and machine learning's, not
+        small = {'System/Library/PrivateFrameworks/PhotosUICore.framework/default.metallib',
+                 'System/Library/PrivateFrameworks/VectorKit.framework/metal_libraries/AlloyCommonLibrary.metallib'}
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
             mk.I = directory
             mk.ROOT = directory + '/rootfs'
             mk.METAL = False  # the full --metal image would keep all these files
             omitted = {core + 'other.metallib', mps + 'MPSNeuralNetwork.framework/default.metallib',
                        frameworks + 'SceneKit.framework/another.metallib'}
-            for relative in needed | omitted:
+            for relative in needed | omitted | small:
                 file = Path(mk.ROOT) / relative
                 file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(b'MTLB')
+                file.write_bytes(b'MTLB' + (b'' if relative in small else bytes(mk.METALLIB_SMALL)))
             self.assertEqual(mk.selection(False), [])
             os.environ['METAL'] = '0'
             self.assertEqual(mk.selection(False), [])
             os.environ['METAL'] = '1'
-            self.assertEqual({rel for rel, _ in mk.selection(False) if not mk.pruned(rel)}, needed)
+            self.assertEqual({rel for rel, _ in mk.selection(False) if not mk.pruned(rel)}, needed | small)
             self.assertEqual(mk.selection(True), [])
 
 
