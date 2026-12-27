@@ -3820,7 +3820,7 @@ hm_fp32_pair(id device, SEL query)
 	return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super_info, query);
 }
 
-static bool hm_fp32_probe, hm_linkfc_on;
+static bool hm_fp32_probe, hm_linkfc_on, hm_linkscope_on;
 
 static bool hm_inline, hm_queue_qos;
 
@@ -3842,6 +3842,8 @@ hm_device_policy(uint32_t chip)
 			if (hm_inline || hm_queue_qos) hm_print("queue: caller=%d qos=%d\n", hm_inline, hm_queue_qos);
 		}
 		hm_linkfc_on = hm_linkfc_requested(name, args);
+		hm_linkscope_on = hm_linkscope_requested(chip, name, args);
+		if (hm_linkscope_on) hm_print("metal-linkscope: enabled\n");
 		if (hm_linkfc_on) hm_print("metal-linkfc: enabled limit=%u\n", (unsigned)HM_LINKFC_LIMIT);
 		/* The compiler generation depends on the array lowering mode.
 		 * Set it once using the kernel's chip ID, before pruning or warming. */
@@ -5092,13 +5094,24 @@ hm_describe_function(id f)
  * (RenderBox's custom effects: custom_fn, custom_blend, the stitched wrappers of IconRendering's glass), and the
  * compiler links it in (arcturus_engine_program_new_bitcode_linked). Their AIR is kept alive by KEEP.
  */
+struct hm_scoped_links {
+	arcturus_engine_linked_scoped items[HM_LINKFC_SLOTS];
+	unsigned vertex, assignments;
+};
+
+/* Return MOST + 1 if a scoped descriptor cannot be captured in full.
+ * Both stages may name the same link. Each gets its own function and
+ * constants. KEEP owns the bytes until synchronous compilation returns. */
 static unsigned
-hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_linked *out, unsigned most, NSMutableArray *keep)
+hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_linked *out, unsigned most,
+             NSMutableArray *keep, struct hm_scoped_links *scoped)
 {
 	unsigned n = 0;
 	SEL bitcode = sel_getUid("bitcodeData");
 
-	for (id lf in @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ]) {
+	NSArray *stages = @[ [d vertexLinkedFunctions] ?: [NSNull null], [d fragmentLinkedFunctions] ?: [NSNull null] ];
+	for (unsigned i = 0; i < 2; i++) {
+		id lf = [stages objectAtIndex:i];
 		if (lf == [NSNull null]) {
 			continue;
 		}
@@ -5111,6 +5124,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 			const char *name = [[f name] UTF8String];
 
 			if (n == most || air == nil || [air length] == 0 || name == NULL) {
+				if (scoped) return most + 1;
 				HM_ONCE("a linked function %s was not taken (%s)\n", name ? name : "?",
 				    n == most ? "too many" : "no AIR to read");
 				continue;
@@ -5120,6 +5134,22 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 			out[n].name = name;
 			out[n].bitcode = [air bytes];
 			out[n].size = [air length];
+			if (scoped) {
+				arcturus_engine_constant values[HM_LINKFC_CONSTANTS + 1];
+				unsigned m = hm_read_function_constants(f, values, HM_LINKFC_CONSTANTS + 1, true);
+				if (m > HM_LINKFC_CONSTANTS) return most + 1;
+				arcturus_engine_linked_scoped *link = &scoped->items[n];
+				link->function = out[n];
+				link->count = m;
+				if (m) {
+					NSData *storage = [NSData dataWithBytes:values length:m * sizeof(*values)];
+					if (!storage) return most + 1;
+					[keep addObject:storage];
+					link->constants = [storage bytes];
+				}
+				scoped->assignments += m;
+				if (i == 0) scoped->vertex++;
+			}
 			n++;
 		}
 	}
@@ -5145,6 +5175,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		return [self hakiosRefuse:error what:"a render pipeline" why:@"libarcturus-engine was built without the compiler (make ios MESA=1)"];
 	}
 	const unsigned samples = hm_target_samples(_hmMaxSamples, [descriptor rasterSampleCount]);
+	BOOL linkedFragment = NO;
 	vs = [descriptor vertexFunction];
 	fs = [descriptor fragmentFunction];
 	if (![vs respondsToSelector:bitcode] || (fs != nil && ![fs respondsToSelector:bitcode])) {
@@ -5159,12 +5190,19 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	}
 	format = (unsigned)[[[descriptor colorAttachments] objectAtIndexedSubscript:0] pixelFormat];
 	{
-		arcturus_engine_constant vsConstants[64], fsConstants[64];
-		unsigned vsCount = hm_function_constants(vs, vsConstants, 64), fsCount = hm_function_constants(fs, fsConstants, 64);
+		arcturus_engine_constant vsConstants[HM_LINKFC_CONSTANTS + 1], fsConstants[HM_LINKFC_CONSTANTS + 1];
+		const unsigned cap = hm_linkscope_on ? HM_LINKFC_CONSTANTS + 1 : HM_LINKFC_CONSTANTS;
+		unsigned vsCount = hm_function_constants(vs, vsConstants, cap), fsCount = hm_function_constants(fs, fsConstants, cap);
+		if (vsCount > HM_LINKFC_CONSTANTS || fsCount > HM_LINKFC_CONSTANTS)
+			return [self hakiosRefuse:error what:"a render pipeline" why:@"too many entry function constants"];
 
-		arcturus_engine_linked linked[16];
+		arcturus_engine_linked linked[HM_LINKFC_SLOTS];
+		struct hm_scoped_links scoped = {0};
 		NSMutableArray *keep = [NSMutableArray array];
-		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, 16, keep);
+		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, HM_LINKFC_SLOTS,
+		    keep, hm_linkscope_on ? &scoped : NULL);
+		if (linkedCount > HM_LINKFC_SLOTS)
+			return [self hakiosRefuse:error what:"a render pipeline" why:@"incomplete linked function descriptor"];
 		if (hm_linkfc_on) {
 			hm_linkfc_trace("vs", vs, vsConstants, vsCount, [descriptor vertexLinkedFunctions]);
 			hm_linkfc_trace("fs", fs, fsConstants, fsCount, [descriptor fragmentLinkedFunctions]);
@@ -5184,9 +5222,20 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		}
 		/* for the pipeline's sample count: a fragment function that reads a multisample target (VectorKit's roads,
 		 * shores and hillshade blend with what is under them by fetching it) reads its own sample of it */
-		program = arcturus_engine_program_new_bitcode_samples([vsAir bytes], [vsAir length], vsConstants, vsCount,
-								   fsAir != nil ? [fsAir bytes] : NULL, fsAir != nil ? [fsAir length] : 0, fsConstants,
-								   fsCount, linked, linkedCount, format, samples);
+		if (hm_linkscope_on && linkedCount) {
+			unsigned fragment = linkedCount - scoped.vertex;
+			linkedFragment = fragment != 0;
+			program = arcturus_engine_program_new_bitcode_scoped([vsAir bytes], [vsAir length], vsConstants, vsCount,
+			    [fsAir bytes], [fsAir length], fsConstants, fsCount, scoped.items, scoped.vertex,
+			    fragment ? scoped.items + scoped.vertex : NULL, fragment, format, samples);
+			static unsigned reports;
+			if (hm_linkfc_reserve(&reports))
+				hm_print("metal-linkscope: vertex=%u fragment=%u assignments=%u compiled=%d\n",
+				    scoped.vertex, fragment, scoped.assignments, program != NULL);
+		} else {
+			program = arcturus_engine_program_new_bitcode_samples([vsAir bytes], [vsAir length], vsConstants, vsCount,
+			    [fsAir bytes], [fsAir length], fsConstants, fsCount, linked, linkedCount, format, samples);
+		}
 		if (hm_phases_on()) {
 			hm_print("pipeline: render name=%.96s total_ms=%.3f\n",
 				 program != NULL ? arcturus_engine_program_name(program) : "refused", (hm_now() - linkBegan) * 1e3);
@@ -5307,7 +5356,9 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		arcturus_engine_constant fc[64];
 		unsigned count = fs != nil ? hm_function_constants(fs, fc, 64) : 0;
 
-		if (state != nil && fsAir != nil) [state hakiosKeepFragment:fsAir constants:fc count:count];
+		/* The buffer specialiser recompiles the entry alone after the link
+		 * scope ends. A linked fragment must keep its original program. */
+		if (state != nil && fsAir != nil && !linkedFragment) [state hakiosKeepFragment:fsAir constants:fc count:count];
 		return state;
 	}
 }

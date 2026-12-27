@@ -326,6 +326,18 @@ means either input reached the 64-record cap. The trace observes descriptor
 metadata, including compute descriptors, without changing compiler inputs or
 cache keys. A conflict does not establish that the shader read that constant.
 
+On chip `0x06050002`, set `metal_linkscope=iconservicesagent` to test per-function
+bindings for one named process. Omit the option to restore the shared entry bindings.
+The vertex and fragment stages take separate lists. Each linked function gets its
+own assignments, even when its list is empty or another function uses the same index.
+The compiler includes these assignments in both stage caches. The limit is 16 links
+across a render descriptor and 64 assignments per function. A linked fragment keeps
+the linked program when the entry-only buffer specialiser runs. Compute is unchanged.
+
+Keep `metal-linkscope:` to see the link counts, total assignments and compile result.
+The optional `metal-linkfc:` comparison still runs on the original descriptor, so
+`missing` counts differences from the entry even after a successful scoped link.
+
 Use `metal_flow=iconservicesagent` and keep `metal-flow:` for the ordered trace. This separate diagnostic is
 off by default. It takes one exact process name and records up to 192 draw and dispatch events. Set
 `metal_flow_skip=N` to omit the first N events (up to 100000). Sort by event number within one process.

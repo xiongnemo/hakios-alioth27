@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Metadata only. Never alter the constants supplied to the compiler.
+// Metadata diagnostics and selection of per-function binding.
 #pragma once
 
 #include "arcturus-engine/arcturus_engine.h"
@@ -18,6 +18,17 @@ hm_linkfc_requested(const char *name, const char *args)
 	    (!!value == !!alias)) return false;
 	return value ? n == strlen(name) && !memcmp(value, name, n)
 	             : k == strlen(name) && !memcmp(alias, name, k);
+}
+
+/* Explicit comparison only. No global selector or process-list prefix. */
+static inline bool
+hm_linkscope_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *value;
+	size_t n;
+	return chip == 0x06050002u && hm_device_process(name) &&
+	    hm_device_option(args, "metal_linkscope", &value, &n) && value &&
+	    n == strlen(name) && !memcmp(value, name, n);
 }
 
 struct hm_linkfc_counts {

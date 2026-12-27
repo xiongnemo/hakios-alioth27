@@ -44,3 +44,13 @@ TEST(linked_fc_bounds_parallel_pipeline_reports) {
     CHECK_EQ(used, unsigned(HM_LINKFC_LIMIT));
     CHECK(!hm_linkfc_reserve(&used));
 }
+
+TEST(linked_scopes_require_an_explicit_a650_process) {
+    CHECK(hm_linkscope_requested(0x06050002, "Viewer", "metal_linkscope=Viewer"));
+    CHECK(!hm_linkscope_requested(0x06050001, "Viewer", "metal_linkscope=Viewer"));
+    CHECK(!hm_linkscope_requested(0x06050002, nullptr, "metal_linkscope=Viewer"));
+    for (const char* args : {"", "metal_linkfc=Viewer", "metal_linkscope=1", "metal_linkscope=0",
+                             "metal_linkscope=Viewer2", "metal_linkscope=Viewer,Other",
+                             "metal_linkscope=Viewer metal_linkscope=Other"})
+        CHECK(!hm_linkscope_requested(0x06050002, "Viewer", args));
+}
