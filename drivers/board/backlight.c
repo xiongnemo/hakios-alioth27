@@ -430,7 +430,7 @@ shared_finish(uint32_t raw, bool sent, uint32_t enables)
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
 	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, found_dma_control);
 	wr(dsi + DSI_DMA_CMD_LENGTH, found_length);
-	int_clear(INT_CMD_DMA_DONE | INT_ERROR);        /* (both were clear before it: they are this command's) */
+	int_clear(INT_CMD_DMA_DONE | INT_ERROR);        /* (no error was there before it: dcs_send_owned()) */
 	if (rd(dsi + DSI_TEST_PATTERN_GEN_CTRL) != 0 || rd(dsi + DSI_COMMAND_MODE_DMA_CTRL) != found_dma_control ||
 	    rd(dsi + DSI_DMA_CMD_LENGTH) != found_length ||
 	    (rd(dsi + DSI_INT_CTRL) & (INT_CMD_DMA_DONE | INT_ERROR | ~INT_STATUS_BITS)) != enables) {
@@ -492,6 +492,11 @@ dcs_send_owned(uint32_t raw)
 	}
 	if (!found_cmd_mode) {
 		wr(dsi + DSI_CTRL, control | DSI_CTRL_CMD_MODE);       /* (Linux's driver does the same for a video panel) */
+	}
+	if (shared && ((rd(dsi + DSI_INT_CTRL) & INT_ERROR) || rd(dsi + DSI_TEST_PATTERN_GEN_CTRL) != 0 ||
+	    rd(dsi + DSI_DMA_CMD_LENGTH) != found_length)) {
+		/* somebody else's fault, or their command half made: not this one's to clear away (a DONE alone is of one that ended) */
+		return shared_lost(raw, "the controller is not as it was found");
 	}
 	/*
 	 * The error bit too: it stays set until it is cleared, and one the firmware left (or a command of

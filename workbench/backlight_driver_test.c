@@ -444,6 +444,31 @@ shared_error_is_cleared(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* an error, or a FIFO left on, from before the command: somebody else's, and left as it is */
+static void
+shared_fault_of_another(void)
+{
+	unsigned writes, sent;
+
+	shared_phone();
+	m.int_status |= 0x1000000;
+	writes = m.writes, sent = m.sent_n;
+	set("level", 800);
+	WAIT_FOR(logged("the controller is not as it was found"), 2000);
+	CHECK(m.writes == writes && m.sent_n == sent && (m.int_status & 0x1000000), "left alone: %u writes, %u sent, int %#x",
+	    m.writes - writes, m.sent_n - sent, m.int_status);
+	m.int_status &= ~0x1000000u;
+	WAIT_FOR(last_sent() == bl_level_to_raw(800, 1, 2047), 3000);
+	settle();
+	CHECK(last_sent() == bl_level_to_raw(800, 1, 2047) && way_back_open() && !broken, "sent once it is gone: %u", last_sent());
+	m.tpg = (1u << 1) | (1u << 2) | (3u << 16);
+	sent = m.sent_n;
+	set("level", 400);
+	WAIT_FOR(broken, 3000);
+	CHECK(broken && m.sent_n == sent && m.tpg != 0, "given up with the FIFO of another on: %u sent", m.sent_n - sent);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 /* busy before a command: nothing is written; busy after one, for good: its FIFO is left to the controller */
 static void
 shared_busy_is_left_alone(void)
@@ -1074,7 +1099,8 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "command_panel", command_panel }, { "alioth_panel", alioth_panel }, { "fifo_shared_with_the_timing", fifo_shared_with_the_timing },
-		{ "shared_error_is_cleared", shared_error_is_cleared }, { "shared_busy_is_left_alone", shared_busy_is_left_alone }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
+		{ "shared_error_is_cleared", shared_error_is_cleared }, { "shared_busy_is_left_alone", shared_busy_is_left_alone },
+		{ "shared_fault_of_another", shared_fault_of_another }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
 		{ "controller_2_2", controller_2_2 }, { "controller_2_1", controller_2_1 },
 		{ "controller_off", controller_off }, { "panel_of_the_other_mode", panel_of_the_other_mode }, { "video_panel", video_panel }, { "look_only", look_only }, { "look_only_clocks_off", look_only_clocks_off },
 		{ "off_by_default", off_by_default }, { "display_unpowered", display_unpowered },
