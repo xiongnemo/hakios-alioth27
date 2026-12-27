@@ -113,6 +113,7 @@
 #include "cache.h"
 #include "adreno_profile.h"
 #include "thermal_core.h"
+#include "alioth_gpu_guard.h"
 
 #include "board.h"
 #include "log.h"
@@ -2500,6 +2501,8 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
+static uint32_t boot_ack_level, boot_core_hz;    /* startup evidence only; never a live frequency */
+static bool alioth_guard_enabled;                /* panic quiesce cannot wait for the GPU lock */
 
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
@@ -2519,6 +2522,7 @@ step_core_power(void)
 	uint16_t gfx[16], cx[16], mx[16];
 	unsigned gfx_levels, cx_levels, mx_levels;
 
+	boot_ack_level = boot_core_hz = 0;
 	if (gpu_profile == NULL) {
 		return false;           /* (the driver does not start without one: hakios_adreno_init) */
 	}
@@ -2605,8 +2609,12 @@ step_core_power(void)
 	if (!hfi_send("\"start\"", HFI_START, start, 1)) {
 		return false;
 	}
+	/* Only after the vote ACK, GX grant, power check and HFI_START ACK. Keep the
+	 * measurement already made here. Sampling TSENS must never touch the debug mux. */
+	boot_ack_level = vote[2];
+	boot_core_hz = measure_quietly(GPUCC_DEBUG_GX_GFX3D);
 	printf("adreno: %u: measured: the 3D core's clock runs at %u Hz (%u MHz was asked for), the GMU's in it at %u Hz\n", step,
-	    measure_quietly(GPUCC_DEBUG_GX_GFX3D), core_khz / 1000, measure_quietly(GPUCC_DEBUG_GX_GMU));
+	    boot_core_hz, core_khz / 1000, measure_quietly(GPUCC_DEBUG_GX_GMU));
 
 	announce("read registers of the 3D core itself: the first time it has power");
 	get(&gpu, "rbbm_status", RBBM_STATUS);
@@ -3626,6 +3634,7 @@ gpu_block_stop(void)
 void
 hakios_adreno_quiesce(void)
 {
+	__atomic_store_n(&alioth_guard_enabled, false, __ATOMIC_RELEASE);
 	if (cx_off) {
 		return;
 	}
@@ -3815,6 +3824,7 @@ static void gpu_block_stop(void);
 void
 hakios_gpu_stop(void)
 {
+	__atomic_store_n(&alioth_guard_enabled, false, __ATOMIC_RELEASE);
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
@@ -3841,6 +3851,7 @@ hakios_adreno_stop(void)
 {
 	uint32_t dirty = 0;
 
+	__atomic_store_n(&alioth_guard_enabled, false, __ATOMIC_RELEASE);
 	if (gpu_kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
 		HakiosGPUStop();
 	}
@@ -4586,30 +4597,36 @@ static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: 
  * On this board TSENS1 sensors 1 and 2 belong to cwlan-usr and video-usr.
  */
 static vm_offset_t alioth_gpu_status[2];
+static bool alioth_minute_enabled;
 
 static void
 alioth_gpu_temp_start(const struct hakios_board *b)
 {
-	uint32_t enabled = 0;
+	uint32_t enabled = 0, guard = 0;
 	vm_offset_t first, second;
+	bool minute = PE_parse_boot_argn("alioth_tsens", &enabled, sizeof(enabled)) && enabled == 1;
+	bool poll = PE_parse_boot_argn("alioth_gpu_guard", &guard, sizeof(guard)) && guard == 1;
+	const char *option = minute ? "alioth_tsens" : "alioth_gpu_guard";
 
-	if (alioth_gpu_status[0] || !PE_parse_boot_argn("alioth_tsens", &enabled, sizeof(enabled)) || enabled != 1) {
+	if (alioth_gpu_status[0] || (!minute && !poll)) {
 		return;
 	}
 	if (b == NULL || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250") ||
 	    !(b->features & HAKIOS_HAS_GPU_A660) || b->gpu.chip_id != 0x06050002 ||
 	    b->adreno.tsens_tm[0] != 0x0c263000 || b->adreno.tsens_tm[1] != 0x0c265000) {
-		printf("adreno: alioth_tsens=1: unrecognised layout, no sensor read\n");
+		printf("adreno: %s=1: unrecognised layout, no sensor read\n", option);
 		return;
 	}
 	first = ml_io_map(b->adreno.tsens_tm[0], 0x100);
 	second = first ? ml_io_map(b->adreno.tsens_tm[1], 0x100) : 0;
 	if (!second) {
-		printf("adreno: alioth_tsens=1: missing mapping, no sensor read\n");
+		printf("adreno: %s=1: missing mapping, no sensor read\n", option);
 		return;
 	}
 	alioth_gpu_status[0] = first + TSENS_STATUS(15);
 	alioth_gpu_status[1] = second + TSENS_STATUS(8);
+	alioth_minute_enabled = minute;
+	__atomic_store_n(&alioth_guard_enabled, poll, __ATOMIC_RELEASE);
 }
 
 unsigned
@@ -4633,6 +4650,83 @@ hakios_alioth_gpu_tenths(int32_t tenths[2])
 	return valid;
 }
 
+/*
+ * Boot-arg alioth_gpu_guard=1 observes both K40 GPU sensors every 250 ms, reporting
+ * the startup vote and clock measurement, then 10 s summaries (default off,
+ * no runtime votes, clock measurements or throttling).
+ */
+bool
+hakios_alioth_gpu_guard_requested(void)
+{
+	return __atomic_load_n(&alioth_guard_enabled, __ATOMIC_ACQUIRE);
+}
+
+/* Called with gGPULock held, after the service started. Stop and recovery take the
+ * same lock. A panic may interrupt us, so only the always-on sensor words are read,
+ * never a GMU queue or a register that needs the GPU to stay powered. */
+static unsigned
+alioth_guard_tick(uint64_t now_ms)
+{
+	static uint64_t last, report, longest;
+	static unsigned samples, incomplete, late;
+	static int32_t peak = TH_NONE;
+	static bool started;
+	int32_t pair[2];
+	unsigned valid;
+
+	if (!hakios_alioth_gpu_guard_requested() || !gpu_kept || !core_is_on ||
+	    gpu_gx_lost || !gmu_talks || !alioth_gpu_status[0] || !alioth_gpu_status[1]) {
+		return 0;
+	}
+	valid = hakios_alioth_gpu_tenths(pair);
+	if (!started) {
+		/* The existing counter rounds to MHz. A vote alone does not prove a clock. */
+		uint32_t hz = boot_core_hz == MEASURE_FAILED ? 0 : boot_core_hz;
+		bool floor = boot_ack_level == 1 && core_khz == ALIOTH_GPU_FLOOR_KHZ &&
+		    ((uint64_t)hz + 500000) / 1000000 == ALIOTH_GPU_FLOOR_KHZ / 1000;
+
+		printf("adreno: alioth_gpu_guard=1: observe only, startup ack_level=%u requested_khz=%u "
+		    "measured_hz=%u match_305=%u\n", boot_ack_level, core_khz, hz, (unsigned)floor);
+	} else {
+		uint64_t gap = now_ms - last;
+		late += gap > ALIOTH_GPU_MAX_AGE_MS;
+		if (gap > longest) {
+			longest = gap;
+		}
+	}
+	last = now_ms;
+	samples++;
+	incomplete += valid != 3;
+	int32_t hottest = th_hottest(pair, 2);
+	if (hottest > peak) {
+		peak = hottest;
+	}
+	if (!started || now_ms - report >= 10000) {
+		char values[3][12] = { "n/a", "n/a", "n/a" };
+
+		for (unsigned i = 0; i < 3; i++) {
+			int32_t v = i == 2 ? peak : pair[i];
+			if (v != TH_NONE) {
+				snprintf(values[i], sizeof(values[i]), "%d", v);
+			}
+		}
+		printf("adreno: alioth_gpu_guard=1: gpuss-0=%s gpuss-1=%s peak=%s tenths C, valid=%u "
+		    "samples=%u incomplete=%u max_gap_ms=%llu late=%u\n", values[0], values[1], values[2],
+		    valid, samples, incomplete, (unsigned long long)longest, late);
+		started = true;
+		report = now_ms;
+		longest = samples = incomplete = late = 0;
+		peak = TH_NONE;
+	}
+	return 250;
+}
+
+unsigned
+hakios_alioth_gpu_guard_tick(void)
+{
+	return alioth_guard_tick(now_us() / 1000);
+}
+
 static void
 alioth_gpu_temp_report(void)
 {
@@ -4654,7 +4748,9 @@ hakios_adreno_minute(void)
 	int32_t tenths[2];
 
 	if (gpu_kept && alioth_gpu_status[0]) {
-		alioth_gpu_temp_report();
+		if (alioth_minute_enabled) {
+			alioth_gpu_temp_report();
+		}
 		return;
 	}
 	if (!gpu_kept || tsens.phys == 0) {
@@ -5439,7 +5535,7 @@ hakios_adreno_init(void)
 				    gpu_va >= 2 ? ", with that much again left unmapped after every buffer" : "",
 				    gpu_va);
 			}
-			if (alioth_gpu_status[0]) {
+			if (alioth_minute_enabled) {
 				alioth_gpu_temp_report();
 			}
 			HakiosGPUStart();

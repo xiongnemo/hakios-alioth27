@@ -55,6 +55,8 @@ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" {
 /* bsd/dev/board/adreno.c ("the GPU kept on"; declared in bsd/sys/board/input.h, which is not seen from here) */
 bool hakios_gpu_ready(void);
+bool hakios_alioth_gpu_guard_requested(void);
+unsigned hakios_alioth_gpu_guard_tick(void);
 bool hakios_gpu_parameter(uint32_t which, uint64_t * value);
 uint64_t hakios_gpu_address(uint64_t size);
 void hakios_gpu_address_free(uint64_t address, uint64_t size);
@@ -549,6 +551,25 @@ HakiosGPU::start(IOService * provider)
 	return true;
 }
 
+/* Single service lifetime, same locking as stop and recovery. No wait for a
+ * callback while holding gGPULock. A pending callback after stop sees the
+ * disabled flag and neither reads the sensors nor schedules another call. */
+static thread_call_t gGPUGuardCall;
+
+static void
+gpuGuardTick(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
+{
+	uint64_t deadline;
+
+	IOLockLock(gGPULock);
+	unsigned ms = gGPUReported ? 0 : hakios_alioth_gpu_guard_tick();
+	IOLockUnlock(gGPULock);
+	if (ms) {
+		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(gGPUGuardCall, deadline);
+	}
+}
+
 static void spareStart(void);
 
 void
@@ -573,6 +594,13 @@ HakiosGPUStart(void)
 	if (!gpu->start(provider)) {
 		gpu->detach(provider);
 		IOLog("HakiosGPU: the service did not start\n");
+	} else if (gGPULock && hakios_alioth_gpu_guard_requested() && !gGPUGuardCall) {
+		gGPUGuardCall = thread_call_allocate_with_options(gpuGuardTick, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+		if (gGPUGuardCall) {
+			gpuGuardTick(NULL, NULL);
+		} else {
+			IOLog("HakiosGPU: alioth_gpu_guard=1: no timer, not sampling\n");
+		}
 	}
 	gpu->release();
 }

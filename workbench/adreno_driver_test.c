@@ -581,6 +581,95 @@ alioth_tsens_off(void)
 }
 
 static void
+alioth_guard_off(void)
+{
+	struct hakios_board b = sensor_board;
+
+	watch_tsens = gpu_kept = core_is_on = core_runs = gmu_talks = true;
+	alioth_gpu_temp_start(&b);
+	boot_args = "alioth_gpu_guard=0";
+	alioth_gpu_temp_start(&b);
+	boot_args = "alioth_gpu_guard=2";
+	alioth_gpu_temp_start(&b);
+	boot_args = "alioth_gpu_guard=1";
+	b.name = "other";
+	alioth_gpu_temp_start(&b);
+	b = sensor_board;
+	b.adreno.tsens_tm[0] += 4;
+	alioth_gpu_temp_start(&b);
+	CHECK(!hakios_alioth_gpu_guard_requested() && !alioth_guard_tick(0) && !tsens_maps,
+	    "no timer or mapping until explicitly requested on the right board");
+	tsens_map_fail = 0x0c263000;
+	alioth_gpu_temp_start(&sensor_board);
+	CHECK(!hakios_alioth_gpu_guard_requested() && !alioth_guard_tick(10) && tsens_maps == 1 &&
+	    !tsens_reads && !write_count, "a partial mapping cannot arm the monitor");
+}
+
+static void
+alioth_guard_window(void)
+{
+	watch_tsens = core_is_on = core_runs = gmu_talks = true;
+	boot_args = "alioth_gpu_guard=1";
+	alioth_gpu_temp_start(&sensor_board);
+	CHECK(hakios_alioth_gpu_guard_requested() && !alioth_guard_tick(0) && !tsens_reads,
+	    "the GPU has yet to be kept");
+	gpu_kept = true;
+	boot_ack_level = 1;
+	core_khz = 305000;
+	boot_core_hz = 304999640;
+	*reg(0x0c2630dc) = TSENS_VALID | 346;
+	*reg(0x0c2650c0) = TSENS_VALID | 347;
+	CHECK(alioth_guard_tick(0) == 250 && logged("startup ack_level=1 requested_khz=305000 measured_hz=304999640 match_305=1") &&
+	    logged("gpuss-0=346 gpuss-1=347 peak=347") && tsens_reads == 2, "first reading and startup evidence");
+	hakios_adreno_minute();
+	CHECK(!logged("alioth_tsens=1") && tsens_reads == 2, "the independent minute option stays off");
+	for (unsigned i = 1; i < 40; i++) {
+		*reg(0x0c2630dc) = i == 1 ? 0 : TSENS_VALID | 380;
+		*reg(0x0c2650c0) = TSENS_VALID | (i == 1 ? 950 : 390);
+		CHECK(alioth_guard_tick(250 * i) == 250 && !logged("peak=950"), "no intermediate report");
+	}
+	CHECK(alioth_guard_tick(10000) == 250 && logged("peak=950 tenths C, valid=3 samples=40 incomplete=1 max_gap_ms=250 late=0"),
+	    "a transient peak on either channel survives a missing neighbour");
+	*reg(0x0c2630dc) = *reg(0x0c2650c0) = 0;
+	CHECK(alioth_guard_tick(20001) == 250 && logged("gpuss-0=n/a gpuss-1=n/a peak=n/a") &&
+	    logged("samples=1 incomplete=1 max_gap_ms=10001 late=1"), "invalid windows and delays stay visible");
+	unsigned reads = tsens_reads;
+	core_is_on = false;
+	CHECK(!alioth_guard_tick(20100) && tsens_reads == reads, "no access without core power");
+	core_is_on = true;
+	gmu_talks = false;
+	CHECK(!alioth_guard_tick(20100) && tsens_reads == reads, "no access after slumber");
+	gmu_talks = true;
+	gpu_gx_lost = true;
+	CHECK(!alioth_guard_tick(20100) && tsens_reads == reads, "no rearm after power loss");
+	gpu_gx_lost = false;
+	hakios_adreno_stop();
+	CHECK(!hakios_alioth_gpu_guard_requested() && !hakios_alioth_gpu_guard_tick() && tsens_reads == reads,
+	    "a pending callback sees stop even before the service tears down");
+	CHECK(!tsens_other && !write_count && !hfi_number && core_khz == 305000, "two sensor words only, no votes or writes");
+}
+
+static void
+alioth_guard_unmeasured(void)
+{
+	watch_tsens = gpu_kept = core_is_on = core_runs = gmu_talks = true;
+	boot_args = "alioth_tsens=1 alioth_gpu_guard=1";
+	boot_ack_level = 1;
+	core_khz = 305000;
+	boot_core_hz = MEASURE_FAILED;
+	alioth_gpu_temp_start(&sensor_board);
+	CHECK(alioth_guard_tick(1) == 250 && logged("measured_hz=0 match_305=0"),
+	    "a request and ACK alone are not a measured clock");
+	hakios_adreno_minute();
+	CHECK(logged("alioth_tsens=1: gpuss-0=n/a") && tsens_maps == 2, "both options share the mappings");
+	unsigned reads = tsens_reads;
+	cx_off = true;
+	hakios_adreno_quiesce();
+	CHECK(!hakios_alioth_gpu_guard_requested() && !alioth_guard_tick(1000) && tsens_reads == reads &&
+	    !tsens_other && !write_count, "panic quiesce disarms without waiting for the GPU lock");
+}
+
+static void
 alioth_tsens_pair(void)
 {
 	int32_t values[2];
@@ -590,6 +679,8 @@ alioth_tsens_pair(void)
 	alioth_gpu_temp_start(&sensor_board);
 	*reg(0x0c2630dc) = TSENS_VALID | 478;
 	*reg(0x0c2650c0) = TSENS_VALID | (-3 & 0xfff);
+	CHECK(!hakios_alioth_gpu_guard_requested() && !alioth_guard_tick(0) && !tsens_reads,
+	    "the minute option does not arm the faster timer");
 	CHECK(hakios_alioth_gpu_tenths(values) == 3 && values[0] == 478 && values[1] == -3,
 	    "gpuss-0 and gpuss-1 in order and sign extended");
 	CHECK(tsens_reads == 2 && !logged("gpuss-0="), "sampling by itself has no log");
@@ -973,6 +1064,8 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "alioth_guard_off", alioth_guard_off }, { "alioth_guard_window", alioth_guard_window },
+		{ "alioth_guard_unmeasured", alioth_guard_unmeasured },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },
 		{ "alioth_tsens_off", alioth_tsens_off }, { "alioth_tsens_pair", alioth_tsens_pair },
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
