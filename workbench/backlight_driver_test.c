@@ -326,6 +326,8 @@ command_panel(void)
 	CHECK(last_sent() == 0x133, "left at the init level for the loader: %u", last_sent());
 }
 
+static unsigned times_logged(const char *text);
+
 /* the K40's own board: DSI 2.4, its commands in low power mode and the most significant byte first */
 static void
 alioth_panel(void)
@@ -334,7 +336,7 @@ alioth_panel(void)
 	m.version = 0x20040000;
 	m.low_power_panel = true;
 	m.dma_ctrl = 0x14000000;                /* as its firmware leaves it: embedded, low power */
-	boot_args = "backlight=2 bl_level=300";
+	boot_args = "backlight=2 bl_level=300 bl_trace=1";
 	hakios_backlight_init();
 	CHECK(logged(": 1 to 2047, 2 bytes MSB first, command mode, low power commands"), "the profile said: %s", log_text);
 	WAIT_FOR(m.sent_n >= 1, 1000);
@@ -346,6 +348,9 @@ alioth_panel(void)
 		CHECK(m.sent[i] >= 1 && m.sent[i] <= 2047, "command %u: %u", i, m.sent[i]);
 	}
 	CHECK(m.errors == 0, "each in low power mode: %s", m.error);
+	WAIT_FOR(logged("backlight: level 1000 reached"), 4000);       /* (the last steps of the ramp change no number) */
+	CHECK(times_logged("backlight: level 300 reached: the panel at 147,") == 1, "the boot level traced once: %s", log_text);
+	CHECK(times_logged("backlight: level 1000 reached: the panel at 2047,") == 1, "and the next: %s", log_text);
 	CHECK(m.dma_ctrl == 0x14000000, "the setup as the firmware left it: %#x", m.dma_ctrl);
 	hakios_backlight_quiesce();
 	CHECK(last_sent() == 175 && m.errors == 0, "left for the loader: %u, %s", last_sent(), m.error);

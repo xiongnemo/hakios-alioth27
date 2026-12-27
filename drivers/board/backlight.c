@@ -51,6 +51,7 @@
  *   bl_lp=0|1          the command at the DSI's high speed or in its low power mode
  *   bl_level=N         the level at boot (default 600)
  *   bl_auto=1          automatic brightness from the start
+ *   bl_trace=1         log every level the panel was brought to, with the number it was given
  *   bl_floor=N         backend soft: what is kept of a pixel at level 0, of 256 (default 24)
  *
  * Adding a device: backlight { } in its arch/arm64/boot/dts/NAME/board.dts -- the panel's
@@ -202,6 +203,8 @@ static volatile uint32_t soft_dim = 256;        /* backend soft: what the displa
 static uint32_t soft_floor = 24;
 static bool broken;                             /* backend dcs: something went wrong, nothing more is written */
 static uint32_t unsent;                         /* backend dcs: commands not sent in time, one after another */
+static uint32_t sent_count;                     /* backend dcs: commands the controller reported sent */
+static uint32_t trace;                          /* bl_trace=1 */
 static bool error_said;                         /* backend dcs: the controller's error said, for the commands since */
 static int poke;                                /* the thread's wait channel */
 static void (*soft_redraw)(void);
@@ -452,6 +455,7 @@ dcs_send(uint32_t raw)
 		return false;
 	}
 	unsent = 0;
+	sent_count++;
 	/* said once, not again for every command after it while the controller keeps saying it */
 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
 	if (error && !error_said) {
@@ -544,6 +548,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
 	bool dark = false;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
+	uint32_t told = UINT32_MAX;             /* (bl_trace) the level last logged */
 
 	for (;;) {
 		/*
@@ -559,6 +564,10 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			/* dark once the panel was told; until then tried again every tick (no use once broken) */
 			if (!dark) {
 				dark = apply_dark();
+				if (dark && trace) {
+					say("backlight: display off: the panel at 0, %u commands sent\n", sent_count);
+					told = UINT32_MAX;
+				}
 			}
 			behind = true;                  /* lit again at once, where it was, when it is switched on */
 			if (dark || broken) {
@@ -592,6 +601,10 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		}
 		if (behind) {
 			behind = !apply((now + 512) >> 10);
+		}
+		if (trace && now == goal << 10 && !behind && told != goal) {
+			told = goal;
+			say("backlight: level %u reached: the panel at %u, %u commands sent\n", goal, shown_raw, sent_count);
 		}
 		/* asleep until poked only with nothing more to do: a send that failed is tried again at the next tick */
 		if (now == goal << 10 && by_hand && (!behind || broken)) {
@@ -741,6 +754,7 @@ hakios_backlight_init(void)
 	if (PE_parse_boot_argn("bl_auto", &value, sizeof(value))) {
 		automatic = value != 0;
 	}
+	PE_parse_boot_argn("bl_trace", &trace, sizeof(trace));
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;
 	}
