@@ -10,7 +10,7 @@ static NSString *const orderShader =
     "}\n"
     "float2 advance_order(float2 x, float d) { return x * float2(5,1) + float2(d,1); }\n"
     "half4 advance_h(half4 x, float d) {\n"
-    "  return half4(advance_order(float2(x.xy),d), advance_order(float2(x.zw),5.f-d));\n"
+    "  return half4(half2(advance_order(float2(x.xy),d)), half2(advance_order(float2(x.zw),5.f-d)));\n"
     "}\n"
     "fragment float2 arc_order_rg(V in [[stage_in]], float2 b [[color(0)]]) {\n"
     "  return advance_order(b,in.digit);\n"
