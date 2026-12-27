@@ -111,6 +111,7 @@ void hakios_battery_reporter(const char *name);  /* whose readings those are, fo
 int hakios_battery_temperature(void);
 void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */
 void hakios_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
+bool hakios_cpufreq_hold(uint32_t group, uint32_t row, uint32_t *top);  /* no row above that one, for a group governed by its load */
 void hakios_ddr_init(bool with_cpufreq); /* boot-arg ddr=: the memory's bandwidth, asked of RPMh (bsd/dev/board/ddr.c) */
 void hakios_ddr_quiesce(void);         /* ... and given back on the way to the loader */
 void hakios_cpuload_start(void);        /* boot-arg cpuload=MS: how busy each core is, to the loader's log (bsd/dev/board/bench.c) */

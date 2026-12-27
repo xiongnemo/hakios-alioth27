@@ -502,16 +502,49 @@ governor_leaves_a_shared_group(void)
 	look(0);
 }
 
-/* thermal=2 holds the rows back itself, and cpu_gov=0 asks for none: no governor */
+/* cpu_gov=0: no governor, and nothing for board/thermal.c to hold through it */
 static void
-governor_not_with_thermal(void)
+governor_not_asked(void)
 {
+	uint32_t top = 77;
+
 	phone("phone-cmd", 8);
 	boot_args = "cpufreq=1 cpu_gov=0";
 	hakios_cpufreq_init();
-	boot_args = "thermal=2";
 	gov_start();
 	CHECK(!gov_on && gov[1].base == 0, "a group governed");
+	CHECK(!hakios_cpufreq_hold(1, 3, &top) && top == 77, "the row is the caller's to write");
+}
+
+/* the phone hot: a group goes no higher than it is allowed, however busy its cores and whatever moves; at once down to it,
+ * and back up when it is allowed again. The other groups are as they were; at the run's end all at their tops */
+static void
+governor_held_back(void)
+{
+	uint32_t top = 0;
+
+	governed();
+	look(100);
+	CHECK(gov[1].row == 8, "busy, at the top: %u", gov[1].row);
+	CHECK(hakios_cpufreq_hold(1, 5, &top) && top == 8, "held: its top is %u", top);
+	look(100);
+	CHECK(gov[1].row == 5 && epss.wanted[1] == 5 && epss.wanted[0] == 7, "at the row allowed at the next look: %u", epss.wanted[1]);
+	hakios_cpufreq_hint();
+	look(100);
+	CHECK(gov[1].row == 5, "no higher while the interface moves: %u", gov[1].row);
+	for (unsigned i = 0; i < 2 * GOV_DOWN_LOOKS; i++) {
+		os_atomic_store(&gov_hint_at, 0, relaxed);
+		look(0);
+	}
+	CHECK(gov[1].row == 0, "idle, down as ever: %u", gov[1].row);
+	CHECK(hakios_cpufreq_hold(1, UINT32_MAX, &top), "given back");
+	look(100);
+	CHECK(gov[1].row == 8, "at the top again: %u", gov[1].row);
+	CHECK(!hakios_cpufreq_hold(CPUFREQ_GROUPS, 0, &top), "a group there is not");
+	CHECK(hakios_cpufreq_hold(1, 2, &top), "held at the run's end");
+	gov_quiesce();
+	CHECK(epss.wanted[0] == 7 && epss.wanted[1] == 8 && epss.wanted[2] == 6, "all at their tops for the loader: %u %u %u", epss.wanted[0],
+	    epss.wanted[1], epss.wanted[2]);
 }
 
 /*
@@ -604,7 +637,7 @@ main(int argc, char **argv)
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
-		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
+		{ "governor_not_asked", governor_not_asked }, { "governor_held_back", governor_held_back }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
 		{ "nothing_to_park", nothing_to_park },
 	};

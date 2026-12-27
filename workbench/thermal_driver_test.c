@@ -181,6 +181,21 @@ hakios_scmi_perf_set(unsigned domain, uint32_t level)
 	return 0;
 }
 
+/* board/cpufreq.c's side: the groups governed by their load (a bit each), each one's top row, and the row it may go to */
+static uint32_t by_load, load_top = ROWS - 1;
+static volatile uint32_t held_at[3] = { ROWS - 1, ROWS - 1, ROWS - 1 };
+bool hakios_cpufreq_hold(uint32_t group, uint32_t row, uint32_t *top);
+bool
+hakios_cpufreq_hold(uint32_t group, uint32_t row, uint32_t *top)
+{
+	if (group >= 3 || (by_load >> group & 1) == 0) {
+		return false;
+	}
+	*top = load_top;
+	held_at[group] = row < load_top ? row : load_top;
+	return true;
+}
+
 #include "board/board.c"
 #define HAKIOS_MMIO_TEST 1
 #include "board/thermal.c"
@@ -293,6 +308,28 @@ heat_and_cool(void)
 	CHECK(cap == 1000, "the panel too: %u", cap);
 	CHECK(foreign == 0, "no other register");
 	CHECK(scmi_asked == 0, "an EPSS board never asks SCMI: %u", scmi_asked);
+}
+
+/* two groups governed by their load, idle at row 0 as this starts: their tops are the governor's, and what they are held
+ * back to is said to it, never written; the third is written as before */
+static void
+governed_groups_held(void)
+{
+	phone(720);
+	by_load = 6;
+	perf[1] = perf[2] = 0;
+	boot_args = "thermal=2 th_period_ms=100";
+	hakios_thermal_init();
+	CHECK(get("most") == 5, "from their tops, not from the rows they were at: %u", get("most"));
+	WAIT_FOR(get("step") == 5 && perf[0] == 3 && held_at[1] == 4 && held_at[2] == 4, 3000);
+	CHECK(perf[0] == 3 && held_at[1] == 4 && held_at[2] == 4, "at the floors: %u, %u and %u allowed", perf[0], held_at[1], held_at[2]);
+	CHECK(perf[1] == 0 && perf[2] == 0 && writes == 5, "their rows are not written here: %u %u, %u writes", perf[1], perf[2], writes);
+	phone(550);
+	perf[1] = perf[2] = 0;
+	WAIT_FOR(get("step") == 0 && held_at[1] == ROWS - 1 && held_at[2] == ROWS - 1, 3000);
+	CHECK(held_at[1] == ROWS - 1 && held_at[2] == ROWS - 1, "all given back: %u %u", held_at[1], held_at[2]);
+	hakios_thermal_quiesce();
+	CHECK(perf[1] == 0 && perf[2] == 0, "nor at the run's end");
 }
 
 /* a chip of the OSM's layout (SDM845 to SM8250), its two groups' blocks not one size apart: looked at and held back the same */
@@ -796,7 +833,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "looks_by_default", looks_by_default }, { "off_when_asked", off_when_asked },
-		{ "throttled_by_the_hardware", throttled_by_the_hardware }, { "look_only", look_only }, { "heat_and_cool", heat_and_cool },
+		{ "throttled_by_the_hardware", throttled_by_the_hardware }, { "look_only", look_only }, { "heat_and_cool", heat_and_cool }, { "governed_groups_held", governed_groups_held },
 		{ "osm_chip", osm_chip }, { "group_not_in_charge", group_not_in_charge },
 		{ "critical", critical }, { "never_raises", never_raises }, { "row_past_the_table", row_past_the_table }, { "sensor_between_readings", sensor_between_readings }, { "silent_sensors", silent_sensors }, { "hottest_sensor_silent", hottest_sensor_silent }, { "silence_said_once_each_time", silence_said_once_each_time },
 		{ "tuned_while_running", tuned_while_running }, { "thresholds_held_to_sense", thresholds_held_to_sense }, { "unknown_board", unknown_board }, { "board_without_thermal", board_without_thermal },

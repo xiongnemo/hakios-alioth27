@@ -474,7 +474,7 @@ static bool park_wanted;
  * at the speed it had, with GOV_HEADROOM_PCT to spare: up at once, to the top at once from GOV_UP_BUSY, and down
  * only after GOV_DOWN_LOOKS looks wanted it, to the most any of them wanted. A group with a core the kernel has
  * not got -- the small one, whose core 0 is the loader's, serving the flash while the kernel runs -- stays at
- * its top row. Not with thermal=2, which holds the rows back itself. At the run's end every group is put back
+ * its top row. With thermal=2 no group goes above the row board/thermal.c allows it (hakios_cpufreq_hold()). At the run's end every group is put back
  * at its top row (hakios_ddr_quiesce, on every way back).
  */
 #define GOV_HEADROOM_PCT        125
@@ -512,6 +512,7 @@ static struct gov_group {
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
 	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
 	uint32_t hint_pct;              /* ...for that floor */
+	uint32_t most_row;              /* no row above this one: the top, or less while the phone is hot (thermal=2) */
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
@@ -542,12 +543,11 @@ gov_start(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	const struct hakios_board *board = hakios_board();
-	uint32_t on = 1, thermal = 1, had[CPUFREQ_GROUPS] = { 0 };
+	uint32_t on = 1, had[CPUFREQ_GROUPS] = { 0 };
 
 	PE_parse_boot_argn("cpu_gov", &on, sizeof(on));
-	PE_parse_boot_argn("thermal", &thermal, sizeof(thermal));
-	if (!on || thermal >= 2) {
-		printf("cpufreq: every group at its top row (%s)\n", !on ? "cpu_gov=0" : "thermal=2 holds them back itself");
+	if (!on) {
+		printf("cpufreq: every group at its top row (cpu_gov=0)\n");
 		return;
 	}
 	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
@@ -578,7 +578,7 @@ gov_start(void)
 			g->khz[row] = top_khz = khz;
 			g->rows = row + 1;
 		}
-		g->top = g->rows - 1;
+		g->top = g->most_row = g->rows - 1;
 		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
 		gov_hint_row(g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
@@ -596,6 +596,22 @@ hakios_cpufreq_hint(void)
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
+/*
+ * For board/thermal.c with thermal=2: group D at no row above ROW from its next look on (a few milliseconds), and its top
+ * row in *TOP. False for a group that is not governed (cpu_gov=0, or one with a core of the loader's): its row is the
+ * caller's to write.
+ */
+bool
+hakios_cpufreq_hold(uint32_t d, uint32_t row, uint32_t *top)
+{
+	if (!gov_on || d >= CPUFREQ_GROUPS || gov[d].base == 0) {
+		return false;
+	}
+	*top = gov[d].top;
+	os_atomic_store(&gov[d].most_row, MIN(row, gov[d].top), relaxed);
+	return true;
+}
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)
@@ -606,7 +622,7 @@ gov_look(const uint32_t *busy)
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
-		uint32_t most = 0, want, need;
+		uint32_t most = 0, want, need, most_row;
 
 		if (g->base == 0) {
 			continue;
@@ -628,6 +644,11 @@ gov_look(const uint32_t *busy)
 		}
 		if (moving && want < g->hint_row) {
 			want = g->hint_row;
+		}
+		most_row = os_atomic_load(&g->most_row, relaxed);
+		want = MIN(want, most_row);
+		if (g->row > most_row) {
+			gov_set(g, most_row);           /* (too hot for the row it is at: at once, not after GOV_DOWN_LOOKS) */
 		}
 		if (want >= g->row) {
 			gov_set(g, want);

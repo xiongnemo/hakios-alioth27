@@ -194,11 +194,14 @@ tell_look(int32_t t, unsigned which)
 	    limits[0] ? limits : "-", asked[0] ? asked : "-", hakios_adreno_core_mhz());
 }
 
+/* a group whose row board/cpufreq.c sets by its load: this driver says how high it may go (hakios_cpufreq_hold()) */
+static bool governed[TH_DOMAINS];
+
 /* a group's frequency table: its top row and the first row at or above its floor */
 static void
 read_table(unsigned d)
 {
-	uint32_t top_khz = 0, last = 0;
+	uint32_t top_khz = 0, last = 0, top = 0;
 
 	floor_row[d] = UINT32_MAX;
 	for (uint32_t row = 0; row < CPUFREQ_HW_ROWS; row++) {
@@ -216,9 +219,10 @@ read_table(unsigned d)
 	/*
 	 * never above where the group is now: this only holds back, it does not raise -- nor past the table's last row,
 	 * whatever the register reads (Linux's qcom_cpufreq_get_freq() bounds it the same way); the rows written are between
-	 * the floor and this one
+	 * the floor and this one. A governed group's row is the load's at this moment: its top is the governor's
 	 */
-	top_row[d] = row_now[d] = MIN(rd(epss[d] + layout->perf_state), last);
+	governed[d] = mode >= 2 && hakios_cpufreq_hold(d, UINT32_MAX, &top);
+	top_row[d] = row_now[d] = MIN(governed[d] ? top : rd(epss[d] + layout->perf_state), last);
 	if (floor_row[d] == UINT32_MAX || floor_row[d] > top_row[d]) {
 		floor_row[d] = top_row[d];
 	}
@@ -246,7 +250,11 @@ apply(uint32_t s)
 				row_now[d] = row;
 			}
 		} else if (epss[d] != 0 && row != row_now[d]) {
-			ask_row(d, row);
+			uint32_t top;
+
+			if (!governed[d] || !hakios_cpufreq_hold(d, row, &top)) {
+				ask_row(d, row);
+			}
 			row_now[d] = row;
 		}
 	}
@@ -467,7 +475,9 @@ hakios_thermal_quiesce(void)
 	}
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
 		if (epss[d] != 0 && row_now[d] != top_row[d]) {
-			ask_row(d, top_row[d]);
+			if (!governed[d]) {             /* (the governor puts its own back: hakios_cpufreq_quiesce()) */
+				ask_row(d, top_row[d]);
+			}
 			row_now[d] = top_row[d];
 		}
 	}
