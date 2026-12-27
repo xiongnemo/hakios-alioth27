@@ -7166,7 +7166,7 @@ TEST(a_dontcare_attachment_is_loaded_only_when_the_granules_pass_its_last_row) {
 // rather than by the 2D engine into memory and loaded back. What the tiles store must be what the fill writes: the
 // same bytes for BGRA8 (whose swap the store puts back), sRGB RGBA8 and RGBA16Float. A format gmemClearWords does not
 // pack (R32Float) is filled as before and loaded.
-TEST(gmem_zero_fetch_disables_fast_clear_only_for_the_affected_pass) {
+TEST(gmem_clear_and_fetch_disables_fast_clear_only_for_that_pass) {
     using namespace a6xx;
     Rig r;
     auto a = target(r, 256, 256, kTextureUsageRenderTarget, PixelFormat::kRGBA16Float);
@@ -7211,10 +7211,12 @@ TEST(gmem_zero_fetch_disables_fast_clear_only_for_the_affected_pass) {
     CHECK(render::gmemClearWords(a->info(), tag, words[0]));
     check(5, true, true);   // only slot 2 is zero
     CHECK(render::gmemClearWords(c->info(), tag, words[2]));
-    check(5, true, false);
+    check(5, true, true);   // nor is the value looked at
     pass.color0 = rgba.get();
     CHECK(render::gmemClearWords(rgba->info(), zero, words[0]));
-    check(1, true, false);
+    check(1, true, true);
+    check(1, false, false);
+    check(0, true, false);
 }
 
 TEST(a_clear_in_gmem_comes_out_as_the_fill_does) {

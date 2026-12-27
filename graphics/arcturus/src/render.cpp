@@ -2748,19 +2748,10 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
     uint32_t ccu = rbCcuCntlGmem();
-    // On A650 an RGBA16F fetch after a tile clear to zero can see an old texel
-    // (ArcFetch --winding-init). Clearing to a nonzero tag and loading zeros
-    // both work. Keep the blits but request a full clear for this pass only.
-    if (ARCTURUS_ENGINE_CHIP == 650 && fetch && clear && clearWords != nullptr) {
-        for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
-            if (!((clear >> i) & 1)) continue;
-            const auto* t = attachmentOf(pass, i).texture;
-            if (t != nullptr && t->info().fmt6 == FMT6_16_16_16_16_FLOAT && (clearWords[i][0] | clearWords[i][1]) == 0) {
-                ccu |= A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE;
-                break;
-            }
-        }
-    }
+    // On A650 a fetch after a tile clear to zero can see an old texel, now and then: in RGBA16F and in BGRA8 targets
+    // (ArcFetch --winding-init, --winding-u8). Clearing to a nonzero tag and loading zeros both work. Keep the blits
+    // but request a full clear for a pass that clears and fetches, whatever the format and the value.
+    if (ARCTURUS_ENGINE_CHIP == 650 && fetch && clear != 0) ccu |= A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE;
     reg(stream, REG_A6XX_RB_CCU_CNTL, ccu);
     // the event blit's state common to every load and store (event_blit_setup): over the render area in granules
     // (tu6_emit_blit_scissor with align), single-sampled
