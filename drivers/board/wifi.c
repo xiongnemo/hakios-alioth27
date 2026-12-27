@@ -421,8 +421,8 @@ hakios_wifi_option(const char *name)
 		return value == 1;
 	}
 	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu") || !strcmp(name, "wifi_prefer5") ||
-	    !strcmp(name, "wifi_m4_ack") || !strcmp(name, "wifi_irq_stats") || !strcmp(name, "wifi_wq_idle") || !strcmp(name, "wifi_timer_idle") ||
-	    !strcmp(name, "wifi_ps_dark")) {
+	    !strcmp(name, "wifi_m4_ack") || !strcmp(name, "wifi_irq_stats") || !strcmp(name, "wifi_wq_idle") ||
+	    !strcmp(name, "wifi_timer_idle") || !strcmp(name, "wifi_ps_dark")) {
 		return alioth_station_option(hakios_board(), name);
 	}
 	if (on_pcie() && qca_option(name, &value)) {
