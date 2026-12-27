@@ -17,7 +17,7 @@ static unsigned namesake_reads;
 static uint32_t engine[0x1000], clocks[0x60000 / 4];
 static unsigned k40_writes, k40_rcg;
 static bool k_dropped, k_sticky;
-static bool k_partial, k_vendor, k_wrong, k_extra, k_opcode, k_mux, k_pin, k_source;
+static bool k_byte, k_latch, k_partial, k_vendor, k_wrong, k_extra, k_opcode, k_mux, k_pin, k_source;
 static unsigned k_enable;
 static unsigned touches, mappings, unexpected, pmic_reads, tx_commands, read_starts, rpmh_count;
 static unsigned loopbacks, rx_cancels;
@@ -167,6 +167,8 @@ peer(void)
 		static const uint8_t rom[] = { 4, 0x0e, 18, 1, 0, 0xfc, 0, 0x19, 0, 0x10, 0, 0, 0, 1, 0, 0, 2, 0, 2, 0x0a, 0x40 };
 		static const uint8_t read_local[] = { 1, 1, 0x10, 0 };
 		unsigned c = tx_commands++;
+		CHECK(engine[0x284 / 4] == (k_byte ? 0xfu : 0x4380eu) && engine[0x288 / 4] == (k_byte ? 0 : 0xc3e0e) &&
+		    engine[0x260 / 4] == 0xf, "only external receive packing changes");
 		CHECK(c < 3 && read_starts == 2 && loopbacks == 1 && rx_cancels == 1, "HCI follows loopback and RX restart");
 		CHECK(tx_size == (c == 2 ? 5u : 4u) && !memcmp(tx, !c ? reset_cmd : c == 1 ? read_local : ver_cmd, tx_size),
 		    "only reset, read local version, EDL version, in order");
@@ -304,14 +306,24 @@ hakios_test_rd(vm_offset_t address)
 		if (reg == 0x68) {
 			return wrong_protocol ? 0x100 : 0x200;
 		}
+		if (reg == 0x284 && k_latch && engine[reg / 4] == 0xf) return 0;
 		if (reg == 0x804) {
 			unsigned left = rx_size - rx_pos;
+			if (left && k_byte && engine[0x284 / 4] == 0xf) {
+				/* Keep the final word separate. No stale IRQ is needed.
+				 * There can be more bytes in flight than FIFO slots. */
+				return left > 1 ? (left > 16 ? 16 : left - 1) : 0x90000001u;
+			}
 			/* (the last word's valid bytes: 1 to 3, and for a whole word 0 -- or 4, as an engine may say it) */
 			unsigned valid = left % 4 != 0 ? left % 4 : last_word_four ? 4 : 0;
 
 			return left ? (left + 3) / 4 | (1u << 31) | (valid << 28) : 0;
 		}
 		if (reg == 0x780) {
+			if (k_byte && engine[0x284 / 4] == 0xf) {
+				CHECK(rx_pos < rx_size, "no overread");
+				return rx_pos < rx_size ? 0xdddddd00u | rx[rx_pos++] : 0;
+			}
 			uint32_t word = 0;
 			for (unsigned j = 0; j < 4 && rx_pos < rx_size; j++) {
 				word |= (uint32_t)rx[rx_pos++] << (8 * j);
@@ -761,10 +773,12 @@ k40_probe(const char *scenario)
 	bool foreign = !strcmp(scenario, "k_rom_foreign");
 	k_mux = !strcmp(scenario, "k_rom_mux");
 	k_pin = !strcmp(scenario, "k_rom_pin");
-	k_partial = !strcmp(scenario, "k_rom_partial");
+	k_byte = !strncmp(scenario, "k_rom_byte", 10);
+	k_latch = !strcmp(scenario, "k_rom_byte_latch");
+	k_partial = !strcmp(scenario, "k_rom_partial") || !strcmp(scenario, "k_rom_byte_partial");
 	k_vendor = !strcmp(scenario, "k_rom_vendor");
 	k_opcode = !strcmp(scenario, "k_rom_opcode");
-	k_extra = !strcmp(scenario, "k_rom_extra");
+	k_extra = !strcmp(scenario, "k_rom_extra") || !strcmp(scenario, "k_rom_byte_extra");
 	k_wrong = !strcmp(scenario, "k_rom_wrong");
 	short_version = !strcmp(scenario, "k_rom_short");
 	bad_reset = !strcmp(scenario, "k_rom_reset");
@@ -793,7 +807,7 @@ k40_probe(const char *scenario)
 	clocks_off_until_voted = writes || !strcmp(scenario, "k_halted");
 	boot_args = !strcmp(scenario, "k_invalid") ? "bt_step=5 touchscreen=0 wifi=0" : off ? "bt=2" : touch ? "bt_step=3 touchscreen=1 wifi=0" : wifi ? "bt_step=2 touchscreen=0 wifi=1" :
 	    pci ? "bt_step=2 touchscreen=0 wifi=0 wifi_step=2" : implicit ? "bt_step=2" :
-	    rom ? "bt_step=4 touchscreen=0 wifi=0" : loop ? "bt_step=3 touchscreen=0 wifi=0" : writes ? "bt_step=2 touchscreen=0 wifi=0" : "bt_step=1";
+	    k_byte ? "bt_step=4 touchscreen=0 wifi=0 bt_rx_byte=1" : rom ? "bt_step=4 touchscreen=0 wifi=0" : loop ? "bt_step=3 touchscreen=0 wifi=0" : writes ? "bt_step=2 touchscreen=0 wifi=0" : "bt_step=1";
 	tlmm_model_at(0x0f900000);
 	model.cfg[16] = model.cfg[17] = model.cfg[19] = model.cfg[21] = 1;
 	model.cfg[18] = foreign ? 8 : 3;
@@ -813,7 +827,7 @@ k40_probe(const char *scenario)
 			usleep(1000);
 		}
 		bool stop = missing || garbled || busy || stuck || held || k_dropped || k_sticky ||
-		    (rom && strcmp(scenario, "k_rom"));
+		    (rom && strcmp(scenario, "k_rom") && strcmp(scenario, "k_rom_byte"));
 		char expected[64];
 		snprintf(expected, sizeof(expected), "bt6390: step %u %s", rom ? 4 : loop ? 3 : writes ? 2 : 1, stop ? "stopped" : "done");
 		CHECK(logged(expected) && (logged("restore failed") == rcg_stuck), "result: %s", log_text);
@@ -823,7 +837,7 @@ k40_probe(const char *scenario)
 		CHECK(!held || !k40_writes, "an owned UART left alone");
 		if (rom) {
 			bool early = missing || occupied || foreign;
-			bool powered = !(early || rcg_stuck || k_source || rsc.busy);
+			bool powered = !(early || rcg_stuck || k_source || rsc.busy || k_latch);
 			CHECK(k40_rcg == (early ? 0u : rcg_stuck ? 5u : 10u), "clock switching confined to the version step");
 			CHECK(rcg_stuck || clocks[b->bluetooth.clock_source / 4 + 1] == 0x100000, "previous rate restored");
 			CHECK(k_enable == (unsigned)powered && rpmh_count == (powered ? 8u : 0u), "supplies and enable sequence");
@@ -832,6 +846,8 @@ k40_probe(const char *scenario)
 			CHECK(model.cfg[21] == 1 && model.io[21] == (occupied ? 2u : 0) && model.cfg[18] == (foreign ? 8u : 3) &&
 			    model.cfg[16] == 1 && model.cfg[17] == 1 && model.cfg[19] == 1 && !model.drove_wrong, "pins restored");
 			CHECK(!rsc.elsewhere && !rsc.changed_while_sent && !rpmh_locks && !spmi_locks, "no shared transport damage");
+			CHECK(!k_byte || (engine[0x284 / 4] == 0 && engine[0x288 / 4] == 0 &&
+			    logged(k_latch ? "packing did not latch" : "ROM RX one byte per word")), "RX selection and restore");
 			CHECK(!tx_commands || (logged("reset-low enable_io=") && logged("reset-high enable_io=")), "reset samples");
 			CHECK(!silent || logged("H4 stopped at 0/3"), "no command response");
 			CHECK(!k_partial || logged("H4 stopped at 4/7"), "incomplete response");
@@ -867,6 +883,7 @@ main(int argc, char **argv)
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
 	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice", "k_off", "k_halted", "k_idle", "k_missing",
 	    "k_vote", "k_held", "k_busy", "k_stuck", "k_loop", "k_bad_loop", "k_dropped", "k_sticky", "k_touch", "k_wifi", "k_pci", "k_implicit", "k_invalid",
+	    "k_rom_byte", "k_rom_byte_extra", "k_rom_byte_partial", "k_rom_byte_latch",
 	    "k_rom", "k_rom_missing", "k_rom_owned", "k_rom_foreign", "k_rom_mux", "k_rom_pin", "k_rom_vendor", "k_rom_opcode",
 	    "k_rom_extra", "k_rom_wrong", "k_rom_short", "k_rom_reset", "k_rom_silent", "k_rom_partial", "k_rom_stuck", "k_rom_rate", "k_rom_busy" };
 	if (argc < 2) {

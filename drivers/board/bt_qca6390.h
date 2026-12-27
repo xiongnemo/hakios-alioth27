@@ -201,14 +201,15 @@ bt6390_command(uint16_t opcode, bool version, uint8_t event[258])
 	for (unsigned i = 0; i < n; i++) {
 		wr(SE(0x700), command[i]);
 	}
-	uint64_t deadline = now_us() + 500000;
-	int size = receive_event(event, deadline, false);
+	uint64_t began = now_us();
+	int size = receive_event(event, began + 500000, false);
+	unsigned elapsed = (unsigned)(now_us() - began);
 	if (!bt6390_live()) {
 		hakios_say("bt6390: HCI op=%#x clock lost\n", opcode);
 		return 0;
 	}
 	uint32_t irq = rd(SE(0x610));
-	hakios_say("bt6390: HCI op=%#x bytes=%d m_irq=%#x buffered=%u\n", opcode, size, irq, rx_left);
+	hakios_say("bt6390: HCI op=%#x bytes=%d m_irq=%#x buffered=%u rx_us=%u\n", opcode, size, irq, rx_left, elapsed);
 	/* Only decode known complete fields. A vendor event has a different layout. */
 	if (size >= 7 && event[1] == 0x0e) {
 		hakios_say("bt6390: complete echo=%#x status=%#x credit=%u\n",
@@ -267,6 +268,23 @@ bt6390_rom(void)
 	wr(SE(0x4c), 0x41);
 	rsc_base = ml_io_map(b->rpmh.rsc, 0x10000);
 	hakios_say("bt6390: 115200, four RPMh votes held to reset, sideband untouched\n");
+	/* Boot-arg bt_rx_byte=1 tests one byte per receive word during the alioth ROM probe only (step 4, default off). */
+	int32_t byte_rx = 0;
+	PE_parse_boot_argn("bt_rx_byte", &byte_rx, sizeof(byte_rx));
+	if (byte_rx == 1) {
+		/* The ROM's 7/15/21 byte replies all end in a partial packed
+		 * word. Isolate the stale timeout by ending the RX packing
+		 * vector after one 8-bit lane (geni_se.h). RX is stopped,
+		 * the internal loopback used normal packing, and TX is unchanged. */
+		wr(SE(0x284), 0xf);
+		wr(SE(0x288), 0);
+		if (rd(SE(0x284)) != 0xf || rd(SE(0x288)) != 0) {
+			hakios_say("bt6390: RX packing did not latch\n");
+			return false;
+		}
+		bt6390_byte_rx = true;
+		hakios_say("bt6390: ROM RX one byte per word\n");
+	}
 	if (!qca6390_power((const struct cmd_db_header *)db, rsc_base, true, bt6390_step) ||
 	    (rd(GPIO_IO(enable)) & 3) || rd(GPIO_CFG(enable)) != bt6390_enable) {
 		return false;
@@ -349,6 +367,7 @@ bt6390_cleanup(void)
 		} else {
 			ok = false;
 		}
+		bt6390_byte_rx = false;
 		bt6390_configured = false;
 	}
 	if (bt6390_pins) {

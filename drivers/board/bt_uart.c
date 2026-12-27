@@ -440,6 +440,7 @@ static bool bt6390_live(void);
 /* Keep unused bytes of a FIFO word, including when two H4 events share that word. */
 static uint32_t rx_word;
 static unsigned rx_left;
+static bool bt6390_byte_rx;     /* Only between the probe's external RX start and cleanup. */
 
 /*
  * A byte from the controller: one the FIFO's last word still holds whatever the time, else one that comes before
@@ -476,6 +477,10 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 			uint32_t status = rd(SE(0x804)), words = status & 0x1ffffff;
 
 			if (words) {
+				if (bt6390_byte_rx) {
+					*byte = (uint8_t)rd(SE(0x780));
+					return true;
+				}
 				rx_left = 4;
 				if (words == 1 && (status & (1u << 31))) {
 					unsigned valid = (status >> 28) & 7;
