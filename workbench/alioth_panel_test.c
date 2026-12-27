@@ -8,6 +8,9 @@
 #endif
 #include "board/mmio.h"
 #include <assert.h>
+#ifdef NDEBUG
+#error "alioth_panel_test requires assertions"
+#endif
 
 enum { CC = 0xaf00000, DSI = 0xae94000, INTF = 0xae6b800, RSC = 0x18220000, GCC = 0x10b00c,
        TCS = RSC + 0xd00, SLOT = TCS + 0x2a0, CBCR_ENABLE = 1 };
@@ -35,10 +38,17 @@ static bool locked, stale_vote, timeout_vote, stuck_rcg, no_fast, no_frames, te_
 static unsigned votes, packets, edges, transfers, writes, fifo, fail_at, ignored, bad_mapping;
 static uint32_t words[2], sent[32], first_addr, first_data;
 static unsigned rpmh_seen, update_reads;
+/* One fault at a time. Count attempts separately from the driver's completed packets. */
+enum packet_fault { MISSING_COMPLETION, CLOCK_LOST, DMA_BUSY, FOREIGN_IRQ };
+static enum packet_fault fault;
+static bool exiting, latch_irq, slot_contended, frame_changed, fail_fast_period, fail_fast_te;
+static unsigned tcs_writes, drop_tcs_write;
+static uint32_t latched_mdp;     /* separate the applied clock from the configuration register */
 
 static vm_offset_t
 ml_io_map(uint32_t addr, uint32_t size)
 {
+	assert(!exiting);
 	assert((addr == RSC && size == 0x4000) || (addr == DSI && size == 0x400));
 	return bad_mapping == addr ? 0 : addr;
 }
@@ -46,7 +56,7 @@ ml_io_map(uint32_t addr, uint32_t size)
 static vm_offset_t
 ml_io_map_wcomb(uint32_t addr, uint32_t size)
 {
-	assert(addr == 0x80860000 && size == sizeof(db));
+	assert(!exiting && addr == 0x80860000 && size == sizeof(db));
 	return bad_mapping == addr ? 0 : (vm_offset_t)db;
 }
 
@@ -56,12 +66,16 @@ advance(unsigned delta)
 	us += delta;
 	if (delta < 50000) return;
 	bool fast = intf[0x288 / 4] == 0x180040;
+	if (fast && delta == 500000) {
+		frozen = fail_fast_period;
+		te_bad = fail_fast_te;
+	}
 	unsigned n = (unsigned)((uint64_t)delta * (fast ? 122 : 60) / 1000000);
 	if (!no_frames) transfers += (no_fast && fast) ? n / 2 : n;
 	if (te_run) edges += te_bad ? n / 2 : n;
 }
 
-#define sleep_ms(n) advance((n) * 1000)
+#define sleep_ms(n) do { assert(!exiting); advance((n) * 1000); } while (0)
 #define spin_us(n) advance(n)
 #define now_us() us
 #include "board/alioth_panel.h"
@@ -81,12 +95,20 @@ reg(vm_offset_t a)
 	return &dsi[(a - DSI) / 4];
 }
 
-void hakios_rpmh_lock(void) { assert(!locked); locked = true; }
-void hakios_rpmh_unlock(void) { assert(locked); locked = false; }
+void hakios_rpmh_lock(void) { assert(!exiting && !locked); locked = true; }
+void
+hakios_rpmh_unlock(void)
+{
+	assert(locked);
+	locked = false;
+	if (frame_changed) ctl[0x18 / 4] = 1;     /* another writer armed a flush during the vote */
+}
 
 uint32_t
 hakios_test_rd(vm_offset_t a)
 {
+	assert(!exiting || a < RSC);
+	if (a >= INTF && a < INTF + sizeof(intf)) assert(bus);
 	if (a == INTF + 0x298) return (edges << 16) | 0xa72;
 	if (a == INTF + 0xac) return transfers;
 	if (a == INTF + 0x2b0) {
@@ -95,10 +117,14 @@ hakios_test_rd(vm_offset_t a)
 		unsigned line = (unsigned)(us % (fast ? 8235 : 16667)) * 2400 / (fast ? 6480 : 8640);
 		return line > 2400 ? 2400 : line;
 	}
-	if (a == CC + K11A_MDP_CMD && update_reads && !stuck_rcg && !--update_reads) *reg(a) = 0;
+	if (a == CC + K11A_MDP_CMD && update_reads && !stuck_rcg && !--update_reads) {
+		*reg(a) = 0;
+		latched_mdp = *reg(CC + K11A_MDP_CFG);
+	}
 	if (a == SLOT + TCS_STATUS && rpmh_seen && !timeout_vote && !--rpmh_seen) {
 		*reg(a) = 1;
 		*reg(SLOT + K11A_CMD_STATUS) = 0x10101;
+		if (latch_irq) *reg(TCS + TCS_IRQ_STATUS) |= 2;
 	}
 	return *reg(a);
 }
@@ -109,7 +135,9 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 	++writes;
 	if (a == ignored) return;
 	if (a >= RSC) {
-		assert(locked && (a == TCS || a == TCS + 8 || (a >= SLOT && a < SLOT + 0x40)));
+		assert(!exiting && locked && (a == TCS || a == TCS + 8 || (a >= SLOT && a < SLOT + 0x40)));
+		if (++tcs_writes == drop_tcs_write) return;
+		if (slot_contended && tcs_writes == 1) *reg(TCS + TCS_IRQ_STATUS) |= 1;
 		if (a == TCS + 8) {
 			assert(v == 2);
 			*reg(TCS + 4) &= ~v;
@@ -158,7 +186,15 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 			assert(*reg(DSI + K11A_TPG) == 0x30006 && packets < 32);
 			assert(words[0] == (words[1] > 65535 ? 0xc0390003u : 0xc0390002u));
 			sent[packets++] = words[1];
-			if (packets != fail_at) *reg(DSI + K11A_INT) |= 1;
+			if (packets != fail_at) {
+				*reg(DSI + K11A_INT) |= 1;
+			} else if (fault == CLOCK_LOST) {
+				lost = true;
+			} else if (fault == DMA_BUSY) {
+				stuck_dma = true;
+			} else if (fault == FOREIGN_IRQ) {
+				*reg(DSI + K11A_INT) |= (1u << 24) | 1;
+			}
 			if (lost) bus = 0;
 			if (stuck_dma) dsi[2] |= 2;
 			break;
@@ -178,6 +214,10 @@ static void
 reset(void)
 {
 	p = (struct alioth_panel){0};
+	fault = MISSING_COMPLETION;
+	exiting = latch_irq = slot_contended = frame_changed = fail_fast_period = fail_fast_te = false;
+	tcs_writes = drop_tcs_write = 0;
+	latched_mdp = K11A_MDP300;
 	memset(cc, 0, sizeof(cc));
 	memset(intf, 0, sizeof(intf));
 	memset(dsi, 0, sizeof(dsi));
@@ -259,15 +299,18 @@ guards(void)
 	reset();
 	assert(!alioth_panel_start(&p, NULL, NULL, 0, false) && !writes && !p.tried);
 	assert(!alioth_panel_start(&p, &sample_board, &display, 1, false) && !writes && p.before.sent == 30);
+	assert(!strcmp(p.error, "read-only") && !p.voted && !p.pending && !start() && !writes);
+	reset();
+	assert(!alioth_panel_start(&p, &sample_board, &display, 119, true) && !writes && !strcmp(p.error, "layout"));
 	reset();
 	assert(!alioth_panel_start(&p, &sample_board, &display, 120, false) && !writes);
 	reset(); boot_args = "backlight=2"; assert(!start() && !writes);
 	reset(); boot_args = ""; assert(!start() && !writes);
 	reset(); bus = 0; assert(!start() && !writes);
-	reset(); frozen = true; assert(!start() && !writes);
+	reset(); frozen = true; assert(!start() && !writes && !strcmp(p.error, "60 Hz baseline"));
 	reset(); no_frames = true; assert(!start() && !writes);
 	reset(); te_run = te_bad = true; assert(!start() && !writes);
-	reset(); bad_mapping = RSC; assert(!start() && !writes);
+	reset(); bad_mapping = RSC; assert(!start() && !writes && !strcmp(p.error, "unmapped"));
 	reset(); bad_mapping = DSI; assert(!start() && !writes);
 	reset(); bad_mapping = 0x80860000; assert(!start() && !writes);
 	const uint32_t corrupt[] = { CC + 0x3000, CC + 0x2080, CC + 0x200c, CC + 0x1004, CC + 0x1040,
@@ -287,7 +330,7 @@ guards(void)
 	}
 	reset(); *reg(DSI + 8) = 2; assert(!start() && !writes);
 	reset(); *reg(DSI + 8) = 4; assert(!start() && !writes);
-	reset(); db[1] ^= 1; assert(!start() && !writes);
+	reset(); db[1] ^= 1; assert(!start() && !writes && !strcmp(p.error, "DRV2 or MMCX"));
 	reset(); db[40] ^= 16; assert(!start() && !writes);
 	reset(); db[44] ^= 1; assert(!start() && !writes);
 	reset(); db[10] = db[2]; db[11] = db[3]; assert(!start() && !writes);
@@ -304,13 +347,13 @@ failures(void)
 	reset(); ignored = SLOT + TCS_CMD_DATA(0);
 	assert(!start() && !votes && p.quarantined && !packets);
 	reset(); stuck_rcg = true;
-	assert(!start() && p.voted && !packets && p.pending);
+	assert(!start() && p.voted && !packets && p.pending && !strcmp(p.error, "MDP 400 MHz"));
 	stuck_rcg = false;
 	assert(alioth_panel_restore(&p) && !p.pending);
 	reset(); ignored = CC + K11A_MDP_CFG;
 	assert(!start() && !packets && !p.pending);
 	reset(); ignored = INTF + 0x288;
-	assert(!start() && packets == 14 && !p.pending);
+	assert(!start() && packets == 14 && !p.pending && !strcmp(p.error, "K11A timing"));
 	reset(); no_fast = true;
 	assert(!start() && p.after.sent == 30 && !p.pending && packets == 14);
 	for (unsigned packet = 1; packet <= 7; ++packet) {
@@ -333,13 +376,197 @@ failures(void)
 	assert(alioth_panel_restore(&p) && !p.pending);
 }
 
-int
-main(void)
+/* Run the header's exit path with no sleeps, new mappings or RPMh access.
+ * A second call below is a host retry after a fault is removed. The kernel
+ * currently attempts the restore just once at loader return. */
+static bool
+try_exit(void)
 {
+	uint64_t began = us;
+	exiting = true;
+	bool restored = alioth_panel_restore(&p);
+	exiting = false;
+	assert(us - began < 500000 && !p.active && !locked && votes == 1);
+	assert(restored == !p.pending);
+	return restored;
+}
+
+static void
+check_restored(void)
+{
+	assert(!p.pending && !p.active && !p.panel_changed && !p.fifo_dirty);
+	assert(p.voted && !p.quarantined && p.restored.sent == 4 && p.restored.us == 68000);
+	assert(latched_mdp == K11A_MDP300 && *reg(CC + K11A_MDP_CFG) == latched_mdp);
+	assert(*reg(INTF + 0x288) == K11A_SYNC60 && !*reg(CC + K11A_MDP_CMD));
+	assert(*reg(DSI + K11A_LENGTH) == 4 && !*reg(DSI + K11A_TPG) && *reg(DSI + K11A_INT) == 0x80);
+	unsigned previous = writes;
+	assert(try_exit() && !start() && writes == previous);
+}
+
+/* Lose one write at a time from setup through unmasking. Seed the old
+ * control word so its restoration (write 11) is observable. The unrelated
+ * pending IRQ must remain set, including on a missed write-one-to-clear. */
+static void
+vote_faults(void)
+{
+	reset(); slot_contended = true;
+	assert(!start() && !votes && !p.voted && !p.quarantined && !locked && tcs_writes == 2);
+	assert(*reg(TCS) == 7 && *reg(TCS + TCS_IRQ_STATUS) == 1 && !packets);
+	reset(); frame_changed = true;
+	assert(!start() && !strcmp(p.error, "firmware changed") && p.voted && !p.pending && !p.quarantined);
+	assert(votes == 1 && !locked && !packets && latched_mdp == K11A_MDP300 && writes == tcs_writes);
+	for (unsigned n = 1; n <= 15; ++n) {
+		reset();
+		latch_irq = true;
+		*reg(TCS + TCS_IRQ_STATUS) = 4;
+		if (n == 11) *reg(SLOT + TCS_CONTROL) = 0;
+		drop_tcs_write = n;
+		assert(!start() && !strcmp(p.error, "MMCX vote") && !locked);
+		assert(tcs_writes == n && p.quarantined && !p.pending && !p.active);
+		assert(p.voted == (n > 9) && votes == (n > 9) && !packets);
+		assert((*reg(TCS + TCS_IRQ_STATUS) & 4) && latched_mdp == K11A_MDP300);
+		unsigned previous = writes;
+		assert(!start() && alioth_panel_restore(&p) && writes == previous);
+	}
+	puts("alioth_panel_test: all 15 dropped MMCX writes quarantined, no timing change or retry");
+}
+
+static void
+packet_faults(void)
+{
+	static const uint32_t sequence[7] = { 0x1060, 0x5a5af0, 0x5a5afc, 0x16b0, 0x2ed1, 0xa5a5fc, 0xa5a5f0 };
+	for (unsigned direction = 0; direction < 2; ++direction) {
+		for (unsigned n = 1; n <= 7; ++n) {
+			for (unsigned kind = MISSING_COMPLETION; kind <= FOREIGN_IRQ; ++kind) {
+				reset();
+				if (direction) assert(start());
+				unsigned first = packets;
+				fail_at = first + n;
+				fault = (enum packet_fault)kind;
+				if (direction) {
+					assert(!try_exit());
+				} else {
+					assert(!start() && !strcmp(p.error, "K11A timing"));
+				}
+				for (unsigned i = 0; i < n; ++i) {
+					assert(sent[first + i] == (direction && !i ? 0x60 : sequence[i]));
+				}
+				/* A lost completion with clean FIFO still permits the vendor
+				 * close commands. Never send them into an unavailable FIFO. */
+				unsigned next = fail_at;
+				if (kind == MISSING_COMPLETION && n > 1) {
+					if (n < 6) assert(sent[next++] == sequence[5]);
+					if (n < 7) assert(sent[next++] == sequence[6]);
+				}
+				assert(!p.active && votes == 1 && p.voted && !p.quarantined);
+				assert(p.packets + 1 == packets);
+				if (direction || kind != MISSING_COMPLETION) {
+					assert(p.pending && p.panel_changed && latched_mdp == K11A_MDP400 && packets == next);
+					assert(p.fifo_dirty == (kind == CLOCK_LOST || kind == DMA_BUSY));
+					if (kind != MISSING_COMPLETION) {
+						unsigned previous = writes;
+						assert(!try_exit() && writes == previous && packets == next);
+						if (kind == FOREIGN_IRQ) assert(*reg(DSI + K11A_INT) & (1u << 24));
+					}
+					/* Release the fault outside the code under test. */
+					lost = stuck_dma = false;
+					bus = 1;
+					*reg(DSI + 8) = 0;
+					*reg(DSI + K11A_INT) &= ~(1u << 24);
+					assert(try_exit());
+				}
+				assert(packets == next + 7 && sent[next] == 0x60);
+				for (unsigned i = 1; i < 7; i++) assert(sent[next + i] == sequence[i]);
+				check_restored();
+			}
+		}
+	}
+	puts("alioth_panel_test: 7 packets x 2 directions x 4 faults, checked completion loss, clock loss, DMA busy and foreign IRQ");
+}
+
+static void
+phase_faults(void)
+{
+	reset(); ignored = DSI + K11A_LENGTH;
+	assert(!start() && !strcmp(p.error, "K11A timing") && !packets && !p.pending && !p.fifo_dirty);
+	assert(latched_mdp == K11A_MDP300 && *reg(DSI + K11A_LENGTH) == 4 && !*reg(DSI + K11A_TPG));
+
+	for (unsigned period = 0; period < 2; ++period) {
+		reset();
+		te_run = true;
+		fail_fast_te = !period;
+		fail_fast_period = period;
+		assert(!start() && !strcmp(p.error, "120 Hz transfers") && p.after.sent == 61 && packets == 14);
+		assert(period ? !p.after.periods : p.after.edges == 30);
+		check_restored();
+	}
+
+	reset(); assert(start()); ignored = INTF + 0x288;
+	assert(!try_exit() && p.panel_changed && *reg(INTF + 0x288) == K11A_SYNC120);
+	assert(!p.restored.us && latched_mdp == K11A_MDP400);
+	ignored = 0;
+	assert(try_exit() && packets == 21);
+	check_restored();
+
+	reset(); assert(start()); no_frames = true;
+	assert(!try_exit() && p.panel_changed && !p.restored.sent && latched_mdp == K11A_MDP400);
+	no_frames = false;
+	assert(try_exit() && packets == 21);
+	check_restored();
+
+	/* Once 60 Hz transfers were confirmed, a retry only finishes the clock.
+	 * A new configuration word is not proof the update was applied. */
+	for (unsigned n = 0; n < 3; ++n) {
+		reset(); assert(start());
+		if (n == 0) *reg(CC + 0x1000) = 0;
+		if (n == 1) ignored = CC + K11A_MDP_CFG;
+		if (n == 2) stuck_rcg = true;
+		assert(!try_exit() && !p.panel_changed && p.restored.sent == 4 && latched_mdp == K11A_MDP400);
+		*reg(CC + 0x1000) = 0xd9000005;
+		ignored = 0;
+		stuck_rcg = false;
+		assert(try_exit() && packets == 14);
+		check_restored();
+	}
+	puts("alioth_panel_test: FIFO setup, fast counters and pointer, return sync, transfers, PLL and clock retries checked");
+}
+
+/* A deliberately stronger failure model: the clock update strobe never
+ * reaches the device, while CFG reads back from its shadow. Report any
+ * undetected mismatch separately from the regression checks. */
+static int
+audit_strobe(void)
+{
+	/* Isolate the clock helper. Do not assume what frame rate a panel
+	 * would deliver if the faster clock had failed to take effect. */
+	reset();
+	assert(start() && try_exit());
+	ignored = CC + K11A_MDP_CMD;
+	bool faster = k11a_clock(&p, K11A_MDP400);
+	bool mismatched = faster && latched_mdp != K11A_MDP400;
+	printf("alioth_panel_test: lost fast clock strobe, acknowledged=%u applied=%u MHz\n",
+	    (unsigned)faster, latched_mdp == K11A_MDP300 ? 300u : 400u);
+	reset();
+	assert(start());
+	ignored = CC + K11A_MDP_CMD;
+	bool restored = try_exit();
+	printf("alioth_panel_test: lost return strobe, restore=%u pending=%u applied=%u MHz\n",
+	    (unsigned)restored, (unsigned)p.pending, latched_mdp == K11A_MDP300 ? 300u : 400u);
+	return mismatched || (restored && latched_mdp != K11A_MDP300) ? 1 : 0;
+}
+
+int
+main(int argc, char **argv)
+{
+	if (argc == 2 && !strcmp(argv[1], "--audit-strobe")) return audit_strobe();
+	if (argc != 1) return 2;
 	guards();
 	normal(false);
 	normal(true);
 	failures();
-	puts("alioth_panel_test: guards, active vote, timing, counters and rollback passed");
+	vote_faults();
+	packet_faults();
+	phase_faults();
+	puts("alioth_panel_test: host regressions passed, run --audit-strobe separately to check for lost updates");
 	return 0;
 }
