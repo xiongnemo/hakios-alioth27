@@ -72,6 +72,7 @@ writes_to(vm_offset_t from, vm_offset_t to)
 }
 
 /* where the model's blocks are: the test's phone's SoC file, as blocks_of_board() takes them */
+static void (*observe_write)(vm_offset_t, uint32_t);
 static bool watch_tsens;
 static unsigned tsens_maps, tsens_reads, tsens_other;
 static vm_offset_t tsens_map_fail;
@@ -141,6 +142,9 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		*reg(GCC + 0x6203c) = 1u << 25 | (clock_runs[select] ? (value & 0xfffff) * 10 : 0);
 	}
 	*reg(address) = value;
+	if (observe_write) {
+		observe_write(address, value);
+	}
 }
 
 /* ---- what the driver has of the kernel and the rest of the system --------------------------------------- */
@@ -1072,6 +1076,184 @@ gpu_opp_stop(void)
 	    "late service acknowledgement cannot reopen the record");
 }
 
+/* Replay only the HFI exchange at step 17 and the normal slumber at stop.
+ * The driver builds the messages from the generated board and a model command
+ * database. The answers except the recorded startup vote are synthetic. */
+#include "cmd_db_image.h"
+
+static void
+boot_hfi_write(vm_offset_t address, uint32_t value)
+{
+	if (address == GCC + GCC_MEASURE_CTL && value == (MEASURE_RUN | MEASURE_FULL) &&
+	    (*reg(GPUCC + GPUCC_DEBUG_MUX) & 0xff) == GPUCC_DEBUG_GX_GFX3D) {
+		*reg(GCC + GCC_MEASURE_STATUS) = MEASURE_DONE | 2082188;   /* 305000080 Hz */
+	}
+	if (address == GMU + GMU_GMU2HOST_INTR_CLR) {
+		*reg(GMU + GMU_GMU2HOST_INTR_INFO) &= ~value;
+	}
+	if (address != GMU + GMU_HOST2GMU_INTR_SET) {
+		return;
+	}
+	if (value == GMU_CORE_REQUEST) {
+		*reg(GMU + GMU_GMU2HOST_INTR_INFO) |= GMU_CORE_GRANTED;
+	}
+	if (value != 1) {
+		return;
+	}
+	const uint32_t headers[] = { 0, 0x103b04, 0x20a003, 0x30020e, 0x40041e, 0x50010a, 0x600321 };
+	volatile struct hfi_queue *q = &hfi->queue[0];
+	const volatile uint32_t *packet = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	uint32_t at = q->read, sent = packet[at], n = sent >> 20;
+	uint32_t reply[] = { HFI_ANSWER << 16 | 3 << 8, sent, 0 };
+
+	CHECK(n && n < sizeof(headers) / sizeof(headers[0]) && headers[n] == sent && n == hfi_number,
+	    "step 17 then slumber, no intervening vote (header %#x)", sent);
+	CHECK(q->write == at + ((((sent >> 8) & 255) + 3) & ~3u), "published padded span");
+	if (n == 4) {
+		CHECK(at + 3 < HFI_QUEUE_WORDS && packet[at + 1] == 1 && packet[at + 2] == 1 &&
+		    packet[at + 3] == HFI_NO_INDEX, "only the 305 MHz startup request");
+		reply[0] = 0x31031e;  /* outer number 3, request number 4 in the echo */
+		reply[1] = 0x40041e;
+	}
+	q->read = q->write;
+	answer(reply, 3);
+	*reg(GMU + GMU_GMU2HOST_INTR_INFO) |= 1;
+}
+
+static struct hfi_cursor
+boot_cursor(unsigned which)
+{
+	const volatile struct hfi_queue *q = &hfi->queue[which];
+	return (struct hfi_cursor){ .words = q->words, .read = q->read, .write = q->write };
+}
+
+/* Plan a header in a private copy only. There is no runtime vote here. The
+ * initial measurement cannot prove the current clock or permission to vote. */
+static bool
+floor_preflight(struct hfi_transaction *plan, uint64_t now)
+{
+	if (plan->state != HFI_TX_IDLE || __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) != OPP_READY ||
+	    gpu_opp.boot_index != 1 ||
+	    gpu_opp.requested_khz != ALIOTH_GPU_FLOOR_KHZ || ((uint64_t)gpu_opp.measured_hz + 500000) / 1000000 != 305 ||
+	    !gpu_kept || !core_runs || !core_is_on || !gmu_runs || !gmu_talks || gpu_gx_lost ||
+	    gpu_recoveries || gpu_hangs || !hakios_gpu_done(hakios_gpu_last()) ||
+	    hfi_ring_used(boot_cursor(0)) || hfi_ring_used(boot_cursor(1)) || hfi_ring_used(boot_cursor(2))) {
+		return false;
+	}
+	*plan = (struct hfi_transaction){ .issued = hfi_number };
+	return hfi_tx_begin(plan, true, boot_cursor(0), HFI_GX_BW_PERF_VOTE, 4, now, 1000);
+}
+
+static void
+floor_outcomes(struct hfi_transaction plan)
+{
+	struct hfi_transaction t = plan;
+	struct hfi_cursor received = boot_cursor(1), next = boot_cursor(0);
+	uint32_t ring[HFI_RING_WORDS] = { 0 }, at = received.read;
+	struct alioth_gpu_guard reduction = { 0 };
+
+	if (at > HFI_RING_WORDS - 16 || at != received.write) {
+		CHECK(false, "unexpected startup reply cursor");
+		return;
+	}
+	CHECK(!floor_preflight(&t, 101) && t.state == HFI_TX_WAIT, "cannot replace a pending request");
+	next.read = next.write = plan.next_write;
+	received.write += 4;
+	ring[at] = 0x31031e;
+	ring[at + 1] = 0x40041e;
+	CHECK(!hfi_tx_begin(&t, true, next, HFI_PREPARE_SLUMBER, 3, 101, 1000), "one request in flight");
+	CHECK(hfi_tx_poll(&t, true, 102, received, ring, HFI_RING_WORDS) == HFI_TX_WAIT, "late startup echo");
+	at = received.read = received.write;
+	received.write += 4;
+	ring[at] = 0x31031e;
+	ring[at + 1] = plan.request;
+	CHECK(hfi_tx_poll(&t, true, 103, received, ring, HFI_RING_WORDS) == HFI_TX_ACK, "exact hypothetical echo");
+	CHECK(hfi_tx_begin(&t, true, next, HFI_PREPARE_SLUMBER, 3, 104, 1000) && t.request == 0x700321,
+	    "a published sixth message would require slumber number seven");
+
+	t = plan;
+	CHECK(hfi_tx_poll(&t, true, plan.deadline_us, received, ring, HFI_RING_WORDS) == HFI_TX_EXPIRED &&
+	    hfi_tx_poll(&t, true, plan.deadline_us + 1, received, ring, HFI_RING_WORDS) != HFI_TX_ACK &&
+	    !hfi_tx_begin(&t, true, next, HFI_GX_BW_PERF_VOTE, 4, 1200, 1000), "no retry or late confirmation");
+	/* Even a future reduction from an already higher level remains unconfirmed
+	 * on timeout. A missing sensor sample cannot justify another submission. */
+	CHECK(alioth_gpu_guard_step(&reduction, hakios_board(), 2, 1, NULL) && reduction.ceiling == 1 &&
+	    !floor_preflight(&t, 1200) && t.state == HFI_TX_EXPIRED, "a requested reduction is not an ACK");
+	t = plan;
+	ring[at + 2] = 1;
+	CHECK(hfi_tx_poll(&t, true, 102, received, ring, HFI_RING_WORDS) == HFI_TX_REFUSED, "GMU refusal");
+	t = plan;
+	ring[at + 2] = 0;
+	ring[at + 4] = ring[at];
+	ring[at + 5] = plan.request;
+	received.write += 4;
+	CHECK(hfi_tx_poll(&t, true, 102, received, ring, HFI_RING_WORDS) == HFI_TX_INVALID &&
+	    !hfi_tx_begin(&t, true, next, HFI_PREPARE_SLUMBER, 3, 103, 1000), "ambiguous replies poison this session");
+}
+
+static void
+gpu_hfi_preflight(void)
+{
+	static const uint16_t levels[] = { 0, 48, 64, 128, 160, 192, 256, 320 };
+	static const struct resource rails[] = {
+		{ "gfx.lvl", 1, levels, sizeof(levels) }, { "cx.lvl", 2, levels, sizeof(levels) },
+		{ "mx.lvl", 3, levels, sizeof(levels) },
+	};
+	static const struct resource buses[] = { { "SH0", 1 }, { "MC0", 2 }, { "ACV", 3 }, { "CN0", 4 } };
+	static uint32_t scratch[1024];
+	static uint8_t bytes[HFI_QUEUE_AT(HFI_QUEUES)];
+	struct hfi_transaction plan = { 0 }, blocked = { 0 };
+	struct alioth_gpu_guard guard = { 0 };
+
+	queues();
+	board = "alioth";
+	looked = false;
+	found = NULL;
+	gpu_profile = adreno_profile_for_board();
+	CHECK(gpu_profile && GPU_IS_A650 && blocks_of_board(), "generated K40 GPU profile");
+	empty();
+	slave(0, CMD_DB_ARC, rails, 3);
+	slave(1, CMD_DB_BCM, buses, 4);
+	cmd_db = DB;
+	gmu.base = GMU;
+	*reg(GPUCC + GPUCC_CX_GDSCR) = GDSC_POWER_ON;
+	*reg(GPUCC + GPUCC_CX_GMU_CBCR) = *reg(GPUCC + GPUCC_AHB_CBCR) = CBCR_ENABLE;
+	gmu_runs = gmu_talks = true;
+	observe_write = boot_hfi_write;
+	boot_args = "alioth_hfi_trace=1";
+	CHECK(step_core_power() && hfi_number == 5 && gpu_opp_state == OPP_STAGED && canary_whole(),
+	    "completed the five HFI startup messages: %s", log_text);
+	CHECK(boot_core_hz == 305000080 && logged("table-echo=1 vote-echo=1 staged=1"), "startup evidence");
+
+	/* Service callback boundaries. The first timer call precedes OPP_READY. */
+	core_scratch.memory = (vm_offset_t)scratch;
+	core_runs = gpu_kept = true;
+	unsigned before = write_count;
+	memcpy(bytes, (const void *)hfi, sizeof(bytes));
+	CHECK(!floor_preflight(&plan, 100), "service start is still in progress");
+	gpu_opp_service(true);
+	CHECK(!alioth_gpu_guard_step(&guard, hakios_board(), gpu_opp.boot_index, 1, NULL) && guard.ceiling == 1,
+	    "the thermal guard never requests the already active floor");
+	gpu_fence = 1;
+	CHECK(!floor_preflight(&plan, 100), "work in flight");
+	scratch[GPU_FENCE_AT / 4] = gpu_fence;
+	CHECK(floor_preflight(&plan, 100) && plan.request == 0x60041e && !hfi_ring_used(boot_cursor(0)),
+	    "an idle sixth header in the model only");
+	floor_outcomes(plan);
+	gpu_recoveries = 1;
+	scratch[GPU_FENCE_AT / 4] = ++gpu_fence; /* recovery abandons the fence and writes it as done */
+	gpu_timed = gpu_fence;
+	CHECK(hakios_gpu_done(gpu_fence) && !floor_preflight(&blocked, 100), "an abandoned fence does not establish idleness");
+	CHECK(write_count == before && hfi_number == 5 && !memcmp(bytes, (const void *)hfi, sizeof(bytes)),
+	    "planning never changes the driver's sequence, queue bytes or MMIO");
+	*reg(gbif.base + GBIF_HALT_ACK) = 3;
+	hakios_gpu_stop();
+	CHECK(hfi_number == 6 && !gmu_talks && !gpu_kept && gpu_opp_state == OPP_CLOSED && !floor_preflight(&blocked, 101),
+	    "real stop still uses sequence six since no extra message was sent");
+	CHECK(hfi_tx_poll(&plan, hakios_gpu_ready(), 102, boot_cursor(1), NULL, 0) == HFI_TX_STOPPED,
+	    "a pending operation sees stop before looking at any reply storage");
+}
+
 /* an answer of two words has no verdict: it is not a yes; one of three with a 0 in its third is */
 static void
 short_answer(void)
@@ -1282,6 +1464,7 @@ main(int argc, char **argv)
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
 		{ "gpu_health", gpu_health },
 		{ "gpu_opp_replies", gpu_opp_replies }, { "gpu_opp_record", gpu_opp_record },
+		{ "gpu_hfi_preflight", gpu_hfi_preflight },
 		{ "gpu_opp_race", gpu_opp_race },
 		{ "gpu_opp_reject", gpu_opp_reject }, { "gpu_opp_stop", gpu_opp_stop },
 		{ "map_alioth_defaults", map_alioth_defaults },
