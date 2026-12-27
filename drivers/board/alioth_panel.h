@@ -36,7 +36,8 @@ struct alioth_panel {
 	uint32_t sync, cfg, irq, length, level, packets;
 	uint32_t version, ctrl, dma, trig, tpg, pll, rcg, solver, geometry, int_ctrl;
 	struct alioth_panel_sample before, after, restored;
-	bool tried, voted, quarantined, active;
+	uint32_t brief_hz, disp_sel, gcc_sel;
+	bool tried, voted, quarantined, active, meter_only, measured;
 	volatile bool pending, panel_changed, fifo_dirty;
 };
 
@@ -327,18 +328,24 @@ k11a_rate_locked(struct alioth_panel *p, uint32_t want, uint32_t *hz)
 	}
 	if (route[2].saved || route[5].saved) return false;  /* another debug user */
 	bool ok = false;
-	uint32_t brief, full, base = ctl & ~K11A_TICKS;
+	uint32_t full, base = ctl & ~K11A_TICKS;
 	unsigned changed = 0;
 	while (changed < count) {
 		if (changed < 3 && !alioth_clocked(&p->display)) goto restore;
 		const struct k11a_mux *m = &route[changed++];
 		if (!k11a_field(m, m->select)) goto restore;
 	}
+	/* Read both selectors again with the route enabled. The MDP and
+	 * LUT branches could have indistinguishable frequencies. */
+	if (!alioth_clocked(&p->display)) goto restore;
+	p->disp_sel = rd(route[0].reg) & route[0].mask;
+	p->gcc_sel = rd(route[3].reg) & route[3].mask;
+	if (p->disp_sel != route[0].select || p->gcc_sel != route[3].select) goto restore;
 	/* Two unequal, short windows (about 0.43 and 0.85 ms). Reject a
 	 * frozen or gated counter and require both readings within 2%. */
-	if (k11a_count(g, base, 0x800, &brief) && k11a_count(g, base, 0x1000, &full)) {
+	if (k11a_count(g, base, 0x800, &p->brief_hz) && k11a_count(g, base, 0x1000, &full)) {
 		*hz = full;
-		ok = brief >= want - want / 50 && brief <= want + want / 50 &&
+		ok = p->brief_hz >= want - want / 50 && p->brief_hz <= want + want / 50 &&
 		    full >= want - want / 50 && full <= want + want / 50;
 	}
 	k11a_write(g + K11A_CONTROL, ctl);
@@ -365,7 +372,7 @@ restore:
 static bool
 k11a_rate(struct alioth_panel *p, uint32_t want, uint32_t *hz)
 {
-	*hz = 0;
+	*hz = p->brief_hz = p->disp_sel = p->gcc_sel = 0;
 	if (!lck_mtx_try_lock(&measure_lock)) return false;
 	bool ok = k11a_rate_locked(p, want, hz);
 	lck_mtx_unlock(&measure_lock);
@@ -533,6 +540,43 @@ k11a_boot_frame(struct alioth_panel *p)
 	return vig && ctl && k11a_live(p) && rd(vig) == size && !rd(vig + 8) &&
 	    rd(vig + 0xc) == size && rd(vig + 0x14) == 0x9c000000 && rd(vig + 0x24) == 4320 &&
 	    rd(vig + 0x30) == 0x237ff && rd(ctl) == 0x1000005 && !rd(ctl + 0x18);
+}
+
+/* P0 is separate from timing setup. It never maps the panel FIFO,
+ * the RPMh controller or the command database. Recheck the measured
+ * 60 Hz route on both sides of the counter transaction. */
+static bool
+k11a_probe_state(struct alioth_panel *p)
+{
+	vm_offset_t i = p->display.intf;
+	return k11a_boot_frame(p) && k11a_pll(p) && !rd(p->cc + K11A_MDP_CMD) &&
+	    rd(p->cc + K11A_MDP_CFG) == K11A_MDP300 && !rd(i) &&
+	    rd(i + 0x288) == K11A_SYNC60 && rd(i + 0x2b4) == 0x80000001u;
+}
+
+static inline bool
+alioth_panel_meter(struct alioth_panel *p, const struct hakios_board *b,
+    const struct alioth_display *display, uint32_t scan)
+{
+	if (scan != 1 || p->tried) return false;
+	p->meter_only = true;
+	p->tried = true;
+	p->error = "layout";
+	if (!display || !alioth_layout(b) || b->clocks.dispcc_mdss_mdp_cbcr != 0x200c ||
+	    !display->intf || !display->gdsc || !alioth_clocked(display)) return false;
+	p->display = *display;
+	p->cc = display->gdsc - b->clocks.dispcc_mdss_gdscr;
+	p->error = "60 Hz state";
+	if (!k11a_probe_state(p)) return false;
+	p->error = "meter mapping";
+	if (!k11a_map_meter(p, b)) return false;
+	p->error = "counter";
+	if (!k11a_rate(p, 300000000, &p->before.mdp_hz)) return false;
+	p->error = "state changed";
+	if (!k11a_probe_state(p)) return false;
+	p->error = NULL;
+	p->measured = true;
+	return true;
 }
 
 static bool

@@ -60,6 +60,9 @@ Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日，画面由手机的 GPU 绘�
 启动参数和每个部分需要的文件，见 `w26-periph` 分支上的
 [板级 README](https://github.com/xiongnemo/hakios-alioth27/blob/w26-periph/arch/arm64/boot/dts/alioth/README.md)（英文）。
 
+在 60 Hz 下[测量显示时钟](workbench/alioth-panel.md)可用 `alioth_scan_probe=1 alioth_panel=2`。
+这项检查默认关闭。开启后会暂时把 MDP 时钟接到计数器，本轮停用翻页显示。检查过程不向屏幕发送命令，也不申请调整电压。
+
 ## 这台手机比 HakiOS 多需要的
 
 - **没有指针认证（PAC）。** K40 的 CPU 是 ARMv8.2：这台手机上 Android 的 `/proc/cpuinfo` 里没有 PAC（也没有 JSCVT 和

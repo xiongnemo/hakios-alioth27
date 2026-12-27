@@ -5434,18 +5434,34 @@ alioth_measure(const struct hakios_board *b, struct alioth_display *d)
 
 #include "alioth_panel.h"
 
-/* Boot-arg alioth_panel=0 by default, 1 inspects clocks with the read-only scan probe,
- * 120 requests experimental K11A timing and the 400 MHz display clock after a verified
- * 60 Hz flip round trip, with the backlight driver explicitly off. */
-static void
-alioth_panel_probe(const struct alioth_display *d)
+static struct alioth_panel alioth_timing;
+
+/* Boot-arg alioth_panel=0 by default, 1 reads panel state, 2 with alioth_scan_probe set to 1
+ * measures the 300 MHz MDP clock via temporary debug routing, 120 requests experimental
+ * K11A timing and 400 MHz after a verified 60 Hz flip round trip with the backlight driver off. */
+static uint32_t
+alioth_panel_mode(void)
 {
 	uint32_t mode = 0;
-	struct alioth_panel p = { 0 };
-	if (!PE_parse_boot_argn("alioth_panel", &mode, sizeof(mode)) || mode != 1) {
+	return PE_parse_boot_argn("alioth_panel", &mode, sizeof(mode)) ? mode : 0;
+}
+
+static void
+alioth_panel_probe(const struct alioth_display *d, uint32_t scan)
+{
+	uint32_t mode = alioth_panel_mode();
+	if (mode == 2) {
+		struct alioth_panel *meter = &alioth_timing;
+		if (scan != 1 || meter->tried) return;
+		bool ok = alioth_panel_meter(meter, hakios_board(), d, scan);
+		printf("alioth-panel: P0 %s DISPCC %#x GCC %#x MDP Hz short %u full %u\n",
+		    ok ? "verified" : meter->error, meter->disp_sel, meter->gcc_sel,
+		    meter->brief_hz, meter->before.mdp_hz);
 		return;
 	}
-	/* Only mode 1 reaches this call. Never forward a boot argument to the transition code here. */
+	if (!scan || mode != 1) return;
+	struct alioth_panel p = { 0 };
+	/* Never forward an unchecked boot argument to the transition code. */
 	(void)alioth_panel_start(&p, hakios_board(), d, 1, false);
 	printf("alioth-panel: DRV2 %#x geometry %#x MMCX level %u PLL %#x RCG %#x cfg %#x TE %#x\n",
 	    p.solver, p.geometry, p.level, p.pll, p.rcg, p.cfg, p.sync);
@@ -5456,13 +5472,19 @@ alioth_panel_probe(const struct alioth_display *d)
 	    p.before.edges, p.before.periods, p.before.period_us);
 }
 
-/* Boot-arg alioth_scan_probe=1: on alioth sample VIG0, CTL0 and INTF1 for 500 ms without
- * writing the display. This takes priority over flips and leaves scan tracking off. */
+/* Boot-arg alioth_scan_probe=1 samples VIG0, CTL0 and INTF1 for 500 ms with flips and
+ * tracking disabled, leaving debug clocks untouched unless paired with alioth_panel=2. */
+static uint32_t
+alioth_scan_probe_mode(void)
+{
+	uint32_t probe = 0;
+	return PE_parse_boot_argn("alioth_scan_probe", &probe, sizeof(probe)) ? probe : 0;
+}
+
 static bool
 alioth_probe_only(void)
 {
-	uint32_t probe = 0;
-	return PE_parse_boot_argn("alioth_scan_probe", &probe, sizeof(probe)) && probe != 0;
+	return alioth_scan_probe_mode() != 0;
 }
 
 /* fb_alioth_flip=1 or 2 requires a matching 60 Hz measurement at framebuffer start. Keep the read-only probe's mappings independent
@@ -5483,17 +5505,15 @@ hakios_alioth_flip_ready(void)
 	return true;
 }
 
-/* flipStart and loader return are the only callers. A trial must leave the pipe scanning
- * the original unscaled frame again before the first DCS command can go out. */
-static struct alioth_panel alioth_timing;
-
+/* flipStart must leave the pipe scanning the original unscaled frame
+ * before the first DCS command can go out. */
 /* Boot-arg backlight=0 reserves the command FIFO for panel timing on alioth. */
 bool
 hakios_alioth_fast_requested(void)
 {
-	uint32_t mode = 0, light = 0;
+	uint32_t light = 0;
 	return scan_ready && !scan_video && alioth_scan.intf && !alioth_probe_only() &&
-	    !alioth_timing.tried && PE_parse_boot_argn("alioth_panel", &mode, sizeof(mode)) && mode == 120 &&
+	    !alioth_timing.tried && alioth_panel_mode() == 120 &&
 	    PE_parse_boot_argn("backlight", &light, sizeof(light)) && light == 0;
 }
 
@@ -5516,13 +5536,27 @@ hakios_alioth_fast_start(void)
 	return ok;
 }
 
-/* IRQs disabled. In particular never re-enter RPMh here. */
+/* IRQs disabled. Never re-enter RPMh or the console here. loader_log_line
+ * preserves DAIF and bounds lock acquisition even if a CPU stopped in
+ * the log writer. The loader linearizes its log after display quiesce. */
 void
 hakios_alioth_panel_quiesce(void)
 {
-	if (alioth_timing.pending) {
-		(void)alioth_panel_restore(&alioth_timing);
+	struct alioth_panel *p = &alioth_timing;
+	char line[208];
+	if (!p->tried) return;
+	if (p->meter_only) {
+		snprintf(line, sizeof(line), "alioth-panel: exit P0 verified %u DISPCC %#x GCC %#x MDP Hz short %u full %u\n",
+		    (unsigned)p->measured, p->disp_sel, p->gcc_sel, p->brief_hz, p->before.mdp_hz);
+	} else {
+		bool active = p->active, needed = p->pending;
+		if (needed) (void)alioth_panel_restore(p);
+		snprintf(line, sizeof(line), "alioth-panel: exit active %u needed %u pending %u vote %u quarantine %u "
+		    "transfers %u in %llu us MDP Hz restored %u\n", (unsigned)active, (unsigned)needed,
+		    (unsigned)p->pending, (unsigned)p->voted, (unsigned)p->quarantined, p->restored.sent,
+		    (unsigned long long)p->restored.us, p->restored.mdp_hz);
 	}
+	loader_log_line(line);
 }
 
 /*
@@ -5727,10 +5761,11 @@ hakios_adreno_init(void)
 			} else printf("display-clocks: upstream clock disabled; not reading DISPCC\n");
 		}
 	}
-	if (alioth_probe_only() && alioth_board(hakios_board())) {
+	uint32_t scan_mode = alioth_scan_probe_mode();
+	if (scan_mode && alioth_board(hakios_board())) {
 		struct alioth_display probe = { 0 };
 		if (alioth_measure(hakios_board(), &probe)) {
-			alioth_panel_probe(&probe);
+			alioth_panel_probe(&probe, scan_mode);
 		}
 	} else if (PE_parse_boot_argn("display_probe", &only, sizeof(only)) && only) {
 		if (display_layout_known()) {

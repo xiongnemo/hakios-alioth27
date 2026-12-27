@@ -1871,6 +1871,68 @@ display_probe_bounded(void)
 	CHECK(logged("the interface's counters"), "and the probe got to its end: %s", log_text);
 }
 
+/* Model the display counter only while the alioth probe owns this hook.
+ * The full panel model separately checks every address written. */
+static void
+probe_count(vm_offset_t address, uint32_t value)
+{
+	if (address == GCC + GCC_MEASURE_CTL) {
+		uint32_t ticks = value & 0xfffff;
+		*reg(GCC + GCC_MEASURE_STATUS) = value & MEASURE_RUN ? MEASURE_DONE | (ticks * 125 / 16) : 0;
+	}
+	if (address == DISPCC + K11A_MDP_CMD) *reg(address) = 0;
+}
+
+static void
+probe_meter(struct hakios_board *b, const struct alioth_display *d)
+{
+	b->clocks.gcc_xo_div4_cbcr = 0x4300c;
+	b->clocks.dispcc_mdss_mdp_cbcr = 0x200c;
+	*reg(DISPCC + 0x200c) = CBCR_ENABLE;
+	*reg(DISPCC + 0x1000) = 0xd9000005;
+	*reg(DISPCC + 0x1004) = 31;
+	*reg(DISPCC + 0x1040) = 0x4000;
+	*reg(DISPCC + K11A_MDP_CFG) = K11A_MDP300;
+	*reg(d->intf + ALIOTH_TEAR_SYNC) = K11A_SYNC60;
+	*reg(d->vig + 0x30) = 0x237ff;
+	*reg(d->ctl) = 0x1000005;
+	observe_write = probe_count;
+	const char *off[] = { "", "alioth_panel=2", "alioth_scan_probe=1", "alioth_scan_probe=2 alioth_panel=2",
+	    "alioth_scan_probe=1 alioth_panel=120 backlight=0", "alioth_scan_probe=1 alioth_panel=3" };
+	for (unsigned n = 0; n < sizeof(off) / sizeof(off[0]); ++n) {
+		boot_args = off[n];
+		alioth_panel_probe(d, alioth_scan_probe_mode());
+		CHECK(!write_count && !alioth_timing.tried, "inert: %s", boot_args);
+	}
+	boot_args = "alioth_scan_probe=1 alioth_panel=2 fb_alioth_flip=1";
+	CHECK(!hakios_alioth_flip_ready() && !hakios_alioth_fast_requested(), "P0 excludes flips and timing");
+	alioth_panel_probe(d, alioth_scan_probe_mode());
+	CHECK(alioth_timing.measured && logged("P0 verified DISPCC 0x11 GCC 0x56 MDP Hz"), "meter readback: %s", log_text);
+	CHECK(write_count && !writes_to(DISPCC + 0x2000, DISPCC + 0x4000) &&
+	    !writes_to(0x0ae00000, DISPCC), "no display controls written");
+	unsigned done = write_count;
+	alioth_panel_probe(d, alioth_scan_probe_mode());
+	hakios_alioth_panel_quiesce();
+	CHECK(done == write_count && logged("exit P0 verified 1 DISPCC 0x11 GCC 0x56"), "one measurement, exit record");
+
+	/* A stopped owner cannot prevent the return request. Without a
+	 * measurement the loader must still see pending=1. */
+	alioth_timing.meter_only = false;
+	alioth_timing.measured = false;
+	alioth_timing.cfg = K11A_MDP300;
+	alioth_timing.pending = alioth_timing.voted = true;
+	*reg(DISPCC + K11A_MDP_CFG) = K11A_MDP400;
+	lck_mtx_lock(&measure_lock);
+	hakios_alioth_panel_quiesce();
+	lck_mtx_unlock(&measure_lock);
+	CHECK(*reg(DISPCC + K11A_MDP_CFG) == K11A_MDP300 && alioth_timing.pending &&
+	    logged("exit active 0 needed 1 pending 1 vote 1"), "unverified return");
+	hakios_alioth_panel_quiesce();
+	CHECK(!alioth_timing.pending && alioth_timing.restored.mdp_hz > 299000000 &&
+	    logged("exit active 0 needed 1 pending 0 vote 1"), "confirmed return");
+	observe_write = NULL;
+}
+
 /* A command panel whose tear and transfer counters wrap while the probe sleeps. */
 static void
 alioth_probe(void)
@@ -1951,6 +2013,7 @@ alioth_probe(void)
 	*reg(GCC + 0xb00c) = CBCR_ENABLE;
 	CHECK(!hakios_display_scan_start() && !hakios_display_scan(&frame, &line), "no automatic re-arm");
 	CHECK(write_count == 0, "no writes at any stage");
+	probe_meter(&b, &probe);
 	found = NULL;
 }
 

@@ -47,7 +47,27 @@ the debug gates, selectors, dividers, XO branch, counter control and unrelated f
 A successful restore retains the shared MMCX vote and makes another restore a no-op.
 The simulated retry clears one injected fault and explicitly calls the helper again. The kernel's final quiesce calls it once.
 
-## Reading a log
+## Measuring the firmware clock at 60 Hz
+
+Use `alioth_scan_probe=1 alioth_panel=2` together for the P0 check. It leaves page flips
+and scan tracking off for this run. After the existing 60 Hz scan passes, it checks
+the firmware plane, panel timing and PLL, then measures the active MDP branch once
+with two counter windows. It writes only the temporary DISPCC and GCC debug route,
+the XO/4 gate and the counter control. It never maps the DSI FIFO, RPMh or command
+database and sends no panel command. Mode 1 with the scan probe remains read-only.
+Mode 2 alone does not start the meter.
+
+Look for `alioth-panel: P0 verified DISPCC 0x11 GCC 0x56 MDP Hz short N full N`.
+These are the selectors read back after enabling the route. Both rates must be between
+294 and 306 MHz. The MDP and LUT clocks have the same parent, so frequency alone cannot
+distinguish those branches. The check also verifies restoration of the debug controls
+and rechecks the firmware state. A stage name in place of `verified` identifies a failed
+check. Missing output gives no evidence of a valid rate.
+
+The loader records `alioth-panel: exit P0 verified 1` with the stored selectors and rates.
+This repeats the result without touching the counter again. A zero means verification failed.
+
+## Reading a timing run log
 
 The driver records `alioth-panel: <stage>, vote N quarantine N packets N pending restore N` at startup.
 The packet count includes completed rollback packets. A verified switch has seven completed packets
@@ -57,7 +77,12 @@ return to the loader went. The startup line `alioth-panel: MDP Hz before N fast 
 gives the longer window's reading for each measurement reached so far. A zero means no complete
 pair. A nonzero reading alone cannot establish success. Use the stage and pending state too.
 The exit helper counts transfers in a shorter window, without a second pointer-period
-or TE cross-check.
+or TE cross-check. After quiesce it records `alioth-panel: exit active N needed N pending N`
+in the loader log, followed by the vote, quarantine, transfer count, elapsed microseconds
+and measured MDP rate. For a successful fast run and verified 60 Hz return, expect
+`active 1 needed 1 pending 0` with a restored rate near 300 MHz. A pending value of 1
+means that the return remains unverified. A needed value of 0 means there was no outstanding
+restore request when the loader started quiescing the panel.
 
 ## Audit of dropped clock updates
 
@@ -73,7 +98,8 @@ alioth_panel_test: lost return strobe, restore=0 pending=1 applied=400 MHz
 The active timing path now measures the MDP branch at baseline, before issuing the fast panel
 commands, and after requesting the original rate. At exit it makes a single try for the shared
 GPU measurement lock, after requesting 300 MHz. Contention leaves the return unconfirmed.
-The counter waits use bounded spins. No exit logging, DDR vote or MMCX release is added.
+The counter waits use bounded spins. The exit record goes directly to the loader with
+interrupts disabled. No DDR vote or MMCX release is added.
 
 ### SM8250 clock sources
 

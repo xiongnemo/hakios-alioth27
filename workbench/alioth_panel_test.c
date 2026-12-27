@@ -38,7 +38,7 @@ static LCK_GRP_DECLARE(measure_lck_grp, "test");
 static LCK_MTX_DECLARE(measure_lock, &measure_lck_grp);
 static unsigned meter_writes, drop_meter, measurements, fail_meter, fake_rate;
 static uint64_t completes;
-static bool stale_done, fixed_count;
+static bool stale_done, fixed_count, meter_scope, wrong_route;
 static uint32_t raw_count;
 static const struct {
 	uint32_t addr, mask, selected, initial;
@@ -72,6 +72,7 @@ static vm_offset_t
 ml_io_map(uint32_t addr, uint32_t size)
 {
 	assert(!exiting);
+	if (meter_scope) assert(addr != RSC && addr != DSI);
 	assert(((addr == RSC || addr == CC + 0x4000 || addr == G + 0x60000 || addr == G + 0x40000) &&
 	    size == 0x4000) || (addr == DSI && size == 0x400));
 	return bad_mapping == addr ? 0 : addr;
@@ -80,7 +81,7 @@ ml_io_map(uint32_t addr, uint32_t size)
 static vm_offset_t
 ml_io_map_wcomb(uint32_t addr, uint32_t size)
 {
-	assert(!exiting && addr == 0x80860000 && size == sizeof(db));
+	assert(!meter_scope && !exiting && addr == 0x80860000 && size == sizeof(db));
 	return bad_mapping == addr ? 0 : (vm_offset_t)db;
 }
 
@@ -125,7 +126,7 @@ reg(vm_offset_t a)
 	return &dsi[(a - DSI) / 4];
 }
 
-void hakios_rpmh_lock(void) { assert(!exiting && !locked); locked = true; }
+void hakios_rpmh_lock(void) { assert(!meter_scope && !exiting && !locked); locked = true; }
 void
 hakios_rpmh_unlock(void)
 {
@@ -138,6 +139,8 @@ uint32_t
 hakios_test_rd(vm_offset_t a)
 {
 	assert(!exiting || a < RSC);
+	if (meter_scope) assert(a < RSC && (a < DSI || a >= DSI + sizeof(dsi)));
+	if (wrong_route && a == CC + 0x7000 && meter_writes == 7) return 0x13; /* same-rate LUT */
 	if (a == STATUS) {
 		if (stale_done) return K11A_COUNT_DONE;
 		if (completes && us >= completes) {
@@ -209,6 +212,10 @@ void
 hakios_test_wr(vm_offset_t a, uint32_t v)
 {
 	++writes;
+	if (meter_scope) {
+		assert(meter_write(a, v));  /* exhaustive whitelist, including cleanup */
+		return;
+	}
 	if (a == ignored || meter_write(a, v)) return;
 	if (a >= RSC) {
 		assert(!exiting && locked && (a == TCS || a == TCS + 8 || (a >= SLOT && a < SLOT + 0x40)));
@@ -295,7 +302,7 @@ reset(void)
 	tcs_writes = drop_tcs_write = 0;
 	latched_mdp = K11A_MDP300;
 	meter_writes = drop_meter = measurements = fail_meter = fake_rate = 0;
-	stale_done = fixed_count = false;
+	stale_done = fixed_count = wrong_route = false;
 	completes = 0;
 	for (unsigned i = 0; i < DEBUG_WORDS; ++i) debug_values[i] = debug[i].initial;
 	memset(cc, 0, sizeof(cc));
@@ -619,6 +626,46 @@ phase_faults(void)
 }
 
 static void
+probe_only(void)
+{
+	meter_scope = true;
+	reset();
+	assert(!alioth_panel_meter(&p, &sample_board, &display, 0));
+	assert(!alioth_panel_meter(&p, &sample_board, &display, 2) && !writes && !p.tried);
+	assert(alioth_panel_meter(&p, &sample_board, &display, 1));
+	assert(p.meter_only && p.measured && !p.error && p.disp_sel == 0x11 && p.gcc_sel == 0x56);
+	assert(p.brief_hz > 299000000 && p.brief_hz < 301000000);
+	assert(p.before.mdp_hz > 299000000 && p.before.mdp_hz < 301000000);
+	assert(measurements == 2 && writes && writes == meter_writes);
+	assert(!p.voted && !p.pending && !p.active && !p.quarantined && !packets && !tcs_writes && !votes);
+	assert(!p.dsi && !p.tcs && latched_mdp == K11A_MDP300);
+	unsigned previous = writes;
+	assert(!alioth_panel_meter(&p, &sample_board, &display, 1));
+	assert(alioth_panel_restore(&p) && writes == previous);
+	meter_restored();
+	for (unsigned n = 1; n <= previous; ++n) {
+		reset(); drop_meter = n;
+		assert(!alioth_panel_meter(&p, &sample_board, &display, 1));
+		assert(!p.measured && !p.pending && !votes && !packets && writes == meter_writes);
+		meter_restored();
+	}
+	reset(); *reg(CC + K11A_MDP_CFG) = K11A_MDP400;
+	assert(!alioth_panel_meter(&p, &sample_board, &display, 1) && !writes);
+	reset(); *reg(INTF + 0x288) = K11A_SYNC120;
+	assert(!alioth_panel_meter(&p, &sample_board, &display, 1) && !writes);
+	reset(); wrong_route = true;
+	assert(!alioth_panel_meter(&p, &sample_board, &display, 1));
+	assert(!p.measured && p.disp_sel == 0x13 && !measurements && writes == meter_writes);
+	meter_restored();
+	reset(); fake_rate = 400;
+	assert(!alioth_panel_meter(&p, &sample_board, &display, 1));
+	assert(!p.measured && !p.pending && writes == meter_writes && !votes && !packets);
+	meter_restored();
+	meter_scope = false;
+	puts("alioth_panel_test: P0 writes confined to the counter and its debug route");
+}
+
+static void
 meter_faults(void)
 {
 	const unsigned pages[] = { CC + 0x4000, G + 0x60000, G + 0x40000 };
@@ -741,6 +788,7 @@ main(int argc, char **argv)
 	vote_faults();
 	packet_faults();
 	phase_faults();
+	probe_only();
 	meter_faults();
 	if (audit_strobe()) return 1;
 	puts("alioth_panel_test: host regressions passed, including lost clock updates");

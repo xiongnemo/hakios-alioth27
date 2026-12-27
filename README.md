@@ -62,6 +62,10 @@ table above is what was seen on the phone, unless it says otherwise. Details, bo
 the board's README on the branch
 [`w26-periph`](https://github.com/xiongnemo/hakios-alioth27/blob/w26-periph/arch/arm64/boot/dts/alioth/README.md).
 
+For a [display clock check](workbench/alioth-panel.md) at 60 Hz, set `alioth_scan_probe=1 alioth_panel=2`.
+This temporarily routes the MDP clock to a counter and disables page flips for that run.
+It sends no panel commands and makes no voltage request. The check is off by default.
+
 ## What this phone needs beyond HakiOS
 
 - **No pointer authentication.** The K40's CPU is ARMv8.2: Android's `/proc/cpuinfo` on this phone lists no PAC
