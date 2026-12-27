@@ -381,7 +381,7 @@ class SlpiImage(unittest.TestCase):
         struct.pack_into('<I', data, 28, 52)
         struct.pack_into('<HH', data, 42, 32, 4)
         flags = 1 << 27 if relocatable else 0
-        struct.pack_into('<8I', data, 84, 0, 0, 0, 0, 8, 8, 2 << 24, 0)
+        struct.pack_into('<8I', data, 84, 0, 4096, 0, 0, 8, 8, 2 << 24, 0)
         struct.pack_into('<8I', data, 116, 1, 0, 0, address, 3, 64, flags, 0)
         struct.pack_into('<8I', data, 148, 1, 0, 0, address + 64 if last is None else last, 0, 128, flags, 0)
         self.header.write_bytes(data)
@@ -403,9 +403,11 @@ class SlpiImage(unittest.TestCase):
         self.make_image(address=self.tool.BASE, relocatable=False)
         self.assertEqual(self.tool.image_files(self.src)[1:], (2, 4096))
         raw = self.header.read_bytes()
-        for pos in [0, 28, 42, 44, 84 + 16, 116 + 20]:
+        for pos in [0, 28, 42, 44, 84 + 5, 84 + 16, 116 + 20]:
             self.header.write_bytes(raw[:pos] + b'\0' + raw[pos + 1:])
             self.assertRaises(ValueError, self.tool.stage, self.src, self.dest)
+        self.header.write_bytes(raw[:88] + struct.pack('<I', 52 + 4 * 32) + raw[92:])
+        self.assertEqual(self.tool.image_files(self.src)[1:], (2, 4096))
         self.header.write_bytes(raw[:-1])
         self.assertRaises(ValueError, self.tool.stage, self.src, self.dest)
         self.assertFalse(self.dest.exists())

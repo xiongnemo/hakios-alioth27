@@ -40,8 +40,9 @@ def image_files(src):
     files, spans, hashes = [mdt], [], []
     relocatable = False
     for index in range(count):
-        kind, _, _, address, size, memory, flags, _ = struct.unpack_from('<8I', data, 52 + 32 * index)
+        kind, file_offset, _, address, size, memory, flags, _ = struct.unpack_from('<8I', data, 52 + 32 * index)
         if (flags >> 24) & 7 == 2:
+            check(file_offset in (table, (table + 4095) & ~4095), 'invalid split hash offset')
             hashes.append(size)
             continue
         if kind != 1:

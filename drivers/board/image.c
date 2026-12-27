@@ -21,6 +21,7 @@
 #include <miscfs/apfs/apfs_lib.h>
 
 #include "kernel.h"
+#include "image.h"
 
 const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
@@ -53,7 +54,7 @@ static struct {
 } kept[64];
 
 static const uint8_t *
-apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const char *name, uint64_t *size)
+apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const char *name, uint64_t *size, bool in_place)
 {
 	struct mem_dev m = { .base = base, .length = length };
 	struct apfs_dev dev = { .ctx = &m, .size = length, .read = mem_read, .read_data = mem_read };
@@ -77,7 +78,7 @@ apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const
 		return NULL;
 	}
 	lck_mtx_lock(&image_lock);
-	for (i = 0; i < sizeof(kept) / sizeof(kept[0]) && kept[i].data != NULL; i++) {
+	for (i = 0; !in_place && i < sizeof(kept) / sizeof(kept[0]) && kept[i].data != NULL; i++) {
 		if (kept[i].disk == disk && strcmp(kept[i].path, path) == 0) {
 			*size = kept[i].size;
 			lck_mtx_unlock(&image_lock);
@@ -121,6 +122,10 @@ apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const
 			apfs_nx_close(nx);
 			*size = fsize;
 			data = __DECONST(uint8_t *, base) + addr * nx->block_size;
+			goto out;
+		}
+		if (in_place) {
+			apfs_nx_close(nx);
 			goto out;
 		}
 		if (i == sizeof(kept) / sizeof(kept[0])) {
@@ -179,7 +184,7 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_o
 		if (dev == (dev_t)-1 || mdevgetkernelrange(dev, &base, &length) != 0) {
 			continue;
 		}
-		data = apfs_file(disk, (const uint8_t *)base, length, dir, name, size);
+		data = apfs_file(disk, (const uint8_t *)base, length, dir, name, size, false);
 		if (data != NULL) {
 			if (disk_out != NULL) {
 				*disk_out = disk;
@@ -188,4 +193,17 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_o
 		}
 	}
 	return NULL;
+}
+
+const uint8_t *
+hakios_image_plain_file(int disk, const char *dir, const char *name, uint64_t *size)
+{
+	vm_offset_t base = 0;
+	uint64_t length = 0;
+	dev_t dev = mdevlookup(disk);
+
+	if (dev == (dev_t)-1 || mdevgetkernelrange(dev, &base, &length) != 0 || !base) {
+		return NULL;
+	}
+	return apfs_file(disk, (const uint8_t *)base, length, dir, name, size, true);
 }

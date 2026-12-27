@@ -123,12 +123,19 @@ main(int argc, char **argv)
 	    (const void *)data, (unsigned long long)size);
 	CHECK(data != NULL && inside(1, data, size), "where it lies in md1's memory");
 
+	CHECK(hakios_image_plain_file(1, "fw", "a660_zap.mbn", &size2) == data && size == size2,
+	    "plain firmware is borrowed from the same disk");
+	CHECK(!hakios_image_plain_file(1, "fw", "only0.bin", &size2), "a pinned lookup cannot fall back to md0");
+	CHECK(!hakios_image_plain_file(1, "etc", "big.txt", &size2) && !kept[0].data, "no decompression or cache entry");
+
 	/* a file stored compressed: read out once into memory of its own, and kept */
 	data = hakios_image_file("etc", "big.txt", &size, &from);
 	CHECK(data != NULL && same(argv[3], "etc", "big.txt", data, size), "etc/big.txt, decompressed: %llu bytes", (unsigned long long)size);
 	CHECK(data != NULL && !inside(1, data, size), "in memory of its own");
 	again = hakios_image_file("etc", "big.txt", &size2, NULL);
 	CHECK(again == data && size2 == size, "asked again: the same copy, not another");
+
+	CHECK(!hakios_image_plain_file(1, "etc", "big.txt", &size2), "a cached copy is still not in place");
 
 	/* one in a directory below, and a small one whole in its attribute */
 	data = hakios_image_file("etc/deep/er", "random.bin", &size, NULL);
@@ -145,6 +152,8 @@ main(int argc, char **argv)
 	data = hakios_image_file("fw", "only0.bin", &size, &from);
 	CHECK(data != NULL && from == 0 && inside(0, data, size), "a file only md0 has comes from md0: %d", from);
 	no_md1 = true;
+	CHECK(!hakios_image_plain_file(1, "fw", "a660_zap.mbn", &size2), "missing md1 remains missing");
+	CHECK(hakios_image_plain_file(0, "fw", "only0.bin", &size2) == data, "pinned md0 when it is the only disk");
 	data = hakios_image_file("fw", "a660_zap.mbn", &size, &from);
 	CHECK(data != NULL && from == 0 && inside(0, data, size), "without md1, md0's own copy: %d", from);
 	no_md1 = false;
