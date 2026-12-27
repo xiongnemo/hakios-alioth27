@@ -116,6 +116,7 @@
 #include "arcturus-engine/stencil_copy.h"
 #include "ca_paths.h"
 #include "fp32_probe.h"
+#include "linked_fc.h"
 
 static void hm_prewarm_start(void);
 
@@ -3819,7 +3820,7 @@ hm_fp32_pair(id device, SEL query)
 	return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&super_info, query);
 }
 
-static bool hm_fp32_probe;
+static bool hm_fp32_probe, hm_linkfc_on;
 
 static bool hm_inline, hm_queue_qos;
 
@@ -3849,6 +3850,8 @@ hm_device_policy(uint32_t chip)
 			hm_queue_qos = hm_queue_option(args, "metal_queue_qos", name);
 			if (hm_inline || hm_queue_qos) hm_print("queue: caller=%d qos=%d\n", hm_inline, hm_queue_qos);
 		}
+		hm_linkfc_on = hm_linkfc_requested(name, args);
+		if (hm_linkfc_on) hm_print("metal-linkfc: enabled limit=%u\n", (unsigned)HM_LINKFC_LIMIT);
 		/* The compiler generation depends on the array lowering mode.
 		 * Set it once using the kernel's chip ID, before pruning or warming. */
 		if (hm_split_locals_requested(chip, name, args) && !getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") &&
@@ -4499,7 +4502,7 @@ hm_data_type_bytes(MTLDataType t)
  * bool 0 or 1, fc_attachment_count 2 where the pass has two targets, fc_framebuffer_fetch 1 where it reads one -- and
  * that is the whole of the evidence. Every offset is checked against the size; a buffer that does not hold together
  * gives no constants, and says so. */
-static unsigned hm_function_constants_declared(id function, arcturus_engine_constant *out, unsigned max);
+static unsigned hm_function_constants_declared(id function, arcturus_engine_constant *out, unsigned max, bool quiet);
 
 /* a value's BYTES (at most 32, hm_data_type_bytes) as the constant's bits: the low word, then the rest */
 static void
@@ -4517,7 +4520,7 @@ static void hm_note_constants(const void *program, NSString *constants);
 static BOOL hm_tracing(void);
 
 static unsigned
-hm_script_constants(const uint8_t *b, size_t size, arcturus_engine_constant *out, unsigned max)
+hm_script_constants(const uint8_t *b, size_t size, arcturus_engine_constant *out, unsigned max, bool quiet)
 {
 #define HM_FITS(o, n) ((uint64_t)(o) + (n) <= size)
 	uint32_t root, sub, vec, n, count = 0;
@@ -4552,7 +4555,7 @@ hm_script_constants(const uint8_t *b, size_t size, arcturus_engine_constant *out
 	sub = (uint32_t)follow(field(root, 2));
 	vec = sub != 0 ? (uint32_t)follow(field(sub, 2)) : 0;
 	if (vec == 0 || !HM_FITS(vec, 4)) {
-		HM_ONCE("a specialization script that does not hold together (%zu bytes): its function is compiled with no constants\n", size);
+		if (!quiet) HM_ONCE("a specialization script that does not hold together (%zu bytes): its function is compiled with no constants\n", size);
 		return 0;
 	}
 	memcpy(&n, b + vec, 4);
@@ -4578,7 +4581,7 @@ hm_script_constants(const uint8_t *b, size_t size, arcturus_engine_constant *out
 }
 
 static unsigned
-hm_function_constants(id function, arcturus_engine_constant *out, unsigned max)
+hm_read_function_constants(id function, arcturus_engine_constant *out, unsigned max, bool quiet)
 {
 	SEL scriptSel = sel_getUid("specializationAirScript");
 
@@ -4589,19 +4592,19 @@ hm_function_constants(id function, arcturus_engine_constant *out, unsigned max)
 			const void *bytes = NULL;
 			size_t size = 0;
 			dispatch_data_t map = dispatch_data_create_map(script, &bytes, &size);
-			unsigned n = hm_script_constants(bytes, size, out, max);
+			unsigned n = hm_script_constants(bytes, size, out, max, quiet);
 
 			dispatch_release(map);
-			HM_ONCE("function constants: %s was specialised by a script of %zu bytes giving %u values (the first such function)\n",
+			if (!quiet) HM_ONCE("function constants: %s was specialised by a script of %zu bytes giving %u values (the first such function)\n",
 				[[function name] UTF8String], size, n);
 			return n;
 		}
 	}
-	return hm_function_constants_declared(function, out, max);
+	return hm_function_constants_declared(function, out, max, quiet);
 }
 
 static unsigned
-hm_function_constants_declared(id function, arcturus_engine_constant *out, unsigned max)
+hm_function_constants_declared(id function, arcturus_engine_constant *out, unsigned max, bool quiet)
 {
 	SEL baseSel = sel_getUid("baseFunctionConstantValues"), valueSel = sel_getUid("constantValueWithFunctionConstant:");
 	NSDictionary *declared;
@@ -4628,9 +4631,44 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 		hm_constant_bits(&out[n], v, bytes);
 		n++;
 	}
-	HM_ONCE("function constants: %s declares %lu and was given %u of them (the first function seen with constants)\n",
+	if (!quiet) HM_ONCE("function constants: %s declares %lu and was given %u of them (the first function seen with constants)\n",
 		[[function name] UTF8String], (unsigned long)[declared count], n);
 	return n;
+}
+
+static unsigned
+hm_function_constants(id function, arcturus_engine_constant *out, unsigned max)
+{
+	return hm_read_function_constants(function, out, max, false);
+}
+
+/* Observe only descriptor metadata. The slot is local to this stage,
+ * with private functions after public ones. This is independent of the
+ * compiler's filtering and does not imply that a function was called. */
+static void
+hm_linkfc_trace(const char *stage, id entry, const arcturus_engine_constant *values, unsigned n, id links)
+{
+	static unsigned used;
+	if (!links || !entry || __atomic_load_n(&used, __ATOMIC_RELAXED) >= HM_LINKFC_LIMIT) return;
+
+	unsigned slot = 0;
+	for (unsigned kind = 0; kind < 2; ++kind) {
+		SEL sel = kind ? @selector(privateFunctions) : @selector(functions);
+		if (![links respondsToSelector:sel]) continue;
+		NSArray *functions = ((id (*)(id, SEL))objc_msgSend)(links, sel);
+		for (id f in functions) {
+			if (slot >= HM_LINKFC_SLOTS || !hm_linkfc_reserve(&used)) return;
+			arcturus_engine_constant linked[HM_LINKFC_CONSTANTS];
+			const unsigned m = hm_read_function_constants(f, linked, HM_LINKFC_CONSTANTS, true);
+			const struct hm_linkfc_counts c = hm_linkfc_compare(values, n, linked, m);
+			const char *name = [[entry name] UTF8String];
+			if (!name || !*name || name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$:+-")])
+				name = "unknown";
+			hm_print("metal-linkfc: stage=%s entry=%.80s slot=%u entry_n=%u linked_n=%u "
+			         "same=%u conflict=%u missing=%u full=%u\n", stage, name, slot++, n, m,
+			         c.same, c.conflict, c.missing, (unsigned)(n == HM_LINKFC_CONSTANTS || m == HM_LINKFC_CONSTANTS));
+		}
+	}
 }
 
 - (id)hakiosRefuse:(NSError **)error what:(const char *)what why:(NSString *)why
@@ -4668,6 +4706,8 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 	{
 		arcturus_engine_constant constants[64];
 		unsigned count = hm_function_constants(function, constants, 64);
+		if (hm_linkfc_on && [descriptor respondsToSelector:@selector(linkedFunctions)])
+			hm_linkfc_trace("cs", function, constants, count, [(MTLComputePipelineDescriptor *)descriptor linkedFunctions]);
 		/* the descriptor's stageInputDescriptor, for a kernel with [[stage_in]] (its attributes are fetched from the
 		 * buffers it names): every attribute and layout described, Metal's numbers as they are */
 		arcturus_engine_stage_in stageIn;
@@ -5134,6 +5174,10 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		arcturus_engine_linked linked[16];
 		NSMutableArray *keep = [NSMutableArray array];
 		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, 16, keep);
+		if (hm_linkfc_on) {
+			hm_linkfc_trace("vs", vs, vsConstants, vsCount, [descriptor vertexLinkedFunctions]);
+			hm_linkfc_trace("fs", fs, fsConstants, fsCount, [descriptor fragmentLinkedFunctions]);
+		}
 
 		if (linkedCount != 0 && (hm_fps_on() || hm_tracing())) {
 			static unsigned told;

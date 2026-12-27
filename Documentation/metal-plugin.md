@@ -257,6 +257,21 @@ A skipped first draw leaves its clear pending for the encoder.
 
 ### Following a colour error
 
+To compare function constants supplied on pipeline entries and their linked functions,
+use `metal_linkfc=iconservicesagent` and keep `metal-linkfc:` lines. The diagnostic
+is off by default. It accepts one exact process name and reports up to 64 linked
+functions per process. Each `vs`, `fs` or `cs` descriptor stage has its own slots
+starting at zero, with private functions after public ones and a limit of 16 slots.
+The trace names only the entry point. It omits values, indices, labels and shader data.
+
+`entry_n` and `linked_n` count supplied records visible to the plug-in. Each linked
+record contributes to `same`, `conflict` or `missing` according to the last entry
+value for its index. The comparison uses all 256 zero-padded bits, independent
+of type. A missing entry value can be distinct from an explicit zero. `full=1`
+means either input reached the 64-record cap. The trace observes descriptor
+metadata, including compute descriptors, without changing compiler inputs or
+cache keys. A conflict does not establish that the shader read that constant.
+
 Use `metal_flow=iconservicesagent` and keep `metal-flow:` for the ordered trace. This separate diagnostic is
 off by default. It takes one exact process name and records up to 192 draw and dispatch events. Set
 `metal_flow_skip=N` to omit the first N events (up to 100000). Sort by event number within one process.
