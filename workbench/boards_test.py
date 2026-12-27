@@ -615,6 +615,8 @@ class Check(Sandbox):
             ('speeds-khz = <285000 490000>;', 'speeds-khz = <490000 285000>;', 'from the slowest up'),
             ('speeds-khz = <285000 490000>;', 'speeds-khz = <>;', 'one to 5 speeds'),
             ('default-speed = <2>;', 'default-speed = <3>;', 'which of speeds-khz, 1 to 2'),
+            ('default-speed = <2>;', 'default-speed = <2>; governor-max = <1>;', 'requires the A650'),
+            ('default-speed = <2>;', 'default-speed = <1>; governor-max = <3>;', 'must name a row'),
             ('default-speed = <2>;', 'default-speed = <0>;', 'which of speeds-khz, 1 to 2'),
             ('chip-id = <0x06060010>;', 'chip-id = <0>;', 'chip-id must not be 0'),
             ('chip-id = <0x06060010>;\n', '', '"chip-id" is missing'),

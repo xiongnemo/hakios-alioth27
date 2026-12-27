@@ -1298,7 +1298,7 @@ gpu_hfi_watch_off(void)
 }
 
 static uint32_t *
-gpu_hfi_start(void)
+gpu_hfi_start_args(const char *service)
 {
 	static const uint16_t levels[] = { 0, 48, 64, 128, 160, 192, 256, 320 };
 	static const struct resource rails[] = {
@@ -1323,11 +1323,11 @@ gpu_hfi_start(void)
 	*reg(GPUCC + GPUCC_CX_GMU_CBCR) = *reg(GPUCC + GPUCC_AHB_CBCR) = CBCR_ENABLE;
 	gmu_runs = gmu_talks = true;
 	observe_write = boot_hfi_write;
-	boot_args = "alioth_hfi_trace=1";
+	boot_args = service ? service : "alioth_hfi_trace=1";
 	CHECK(step_core_power() && hfi_number == 5 && gpu_opp_state == OPP_STAGED && canary_whole(),
 	    "completed the five HFI startup messages: %s", log_text);
-	CHECK(boot_core_hz == 305000080 && logged("table-echo=1 vote-echo=1 staged=1"), "startup evidence");
-	CHECK(logged("alioth-hfi-ack: request 0x103b04") && logged("alioth-hfi-ack: request 0x20a003") &&
+	CHECK(boot_core_hz == 305000080 && (service || logged("table-echo=1 vote-echo=1 staged=1")), "startup evidence");
+	if (!service) CHECK(logged("alioth-hfi-ack: request 0x103b04") && logged("alioth-hfi-ack: request 0x20a003") &&
 	    logged("alioth-hfi-ack: request 0x30020e") && logged("alioth-hfi-ack: request 0x50010a") &&
 	    !logged("alioth-hfi-ack: request 0x40041e"), "separate diagnostics for the non-speed replies");
 
@@ -1335,12 +1335,22 @@ gpu_hfi_start(void)
 	core_scratch.memory = (vm_offset_t)scratch;
 	core_runs = gpu_kept = true;
 	gpu_health_start(hakios_board());
-	boot_args = "alioth_gpu_guard=1 alioth_hfi_trace=1 alioth_hfi_watch=1";
+	if (service) {
+		alioth_default_cap = alioth_service_cap(hakios_board(), true);
+	} else {
+		boot_args = "alioth_gpu_guard=1 alioth_hfi_trace=1 alioth_hfi_watch=1";
+	}
 	alioth_gpu_temp_start(hakios_board());
-	CHECK(alioth_hfi_watch, "alioth observation explicitly enabled");
+	CHECK(alioth_hfi_watch == !service, "only the explicit watcher observes HFI");
 	*reg(0x0c2630dc) = TSENS_VALID | 420;
 	*reg(0x0c2650c0) = TSENS_VALID | 430;
 	return scratch;
+}
+
+static uint32_t *
+gpu_hfi_start(void)
+{
+	return gpu_hfi_start_args(NULL);
 }
 
 static void
@@ -1672,6 +1682,78 @@ runtime_clock_tick(unsigned ms)
 {
 	cmd_us = (uint64_t)ms * 1000;
 	return alioth_guard_tick(ms);
+}
+
+/* Use the actual generated board, including the real step 17 echo check,
+ * without enabling the diagnostic queues or boot-time clock tracing. */
+static void
+service_run(const char *args, bool enabled)
+{
+	uint32_t *scratch = gpu_hfi_start_args(args);
+	if (failures) return;
+	uint32_t *done = &scratch[GPU_FENCE_AT / 4];
+	speed_bin = 2;
+	cmd_model = true;
+	cmd_us = 0;
+	clock_test.scenario = CLOCK_FRAME;
+	observe_write = runtime_clock_write;
+	observe_read = runtime_clock_read;
+	alioth_runtime_start(hakios_board());
+	CHECK(hakios_alioth_gpu_guard_requested() == enabled && alioth_frame_enabled == enabled &&
+	    !dvfs.touch_enabled && !alioth_hfi_watch && !logged("alioth-hfi") && !logged("alioth-opp:"),
+	    "plain guard and frame vote, no touch or trace");
+	CHECK(!clock_test.bells && hfi_number == 5 && boot_ack_level == 1, "boot at the floor");
+	runtime_clock_tick(0);
+	gpu_opp_service(true);
+	gpu_fence = *done = 1;
+	if (!enabled) {
+		CHECK(!runtime_clock_tick(250) && !dvfs_armed && !dvfs.policy.mode && !clock_test.bells &&
+		    !logged("alioth-dvfs:"), "opt-out never probes the floor or arms the timer");
+		return;
+	}
+	CHECK(dvfs.policy.mode == ALIOTH_GPU_LOAD && dvfs.policy.max_level == 5 &&
+	    runtime_clock_tick(250) == 50 && !clock_test.bells, "guarded load control, ceiling 5, idle at boot");
+	cmd_us = 253000;
+	alioth_frame_tag(2, true);
+	gpu_fence = *done = 2;
+	cmd_us = 267000;
+	alioth_frame_done(2, 192000);
+	CHECK(alioth_frame_submit() && dvfs.confirmed == 2 && clock_test.bells == 1,
+	    "a 10 ms window server submission raises by one row");
+	CHECK(!logged("alioth_gpu_guard=1:") && !logged("alioth-dvfs: current=") && !logged("alioth-dvfs: vote") &&
+	    logged("armed mode=2 max=5"), "no periodic or per-change diagnostics");
+	*reg(0x0c2650c0) = 0;
+	runtime_clock_tick(320);
+	CHECK(dvfs.policy.locked && dvfs.confirmed == 1 && clock_test.bells == 2 && logged("alioth-dvfs: locked"),
+	    "a lost sensor still locks at a measured floor and reports the failure");
+}
+
+static void dvfs_default(void) { service_run("gpu=1", true); }
+static void dvfs_disabled(void) { service_run("gpu=1 adreno_gov=0", false); }
+
+static void
+dvfs_overrides(void)
+{
+	board = "alioth";
+	looked = false;
+	found = NULL;
+	const struct hakios_board *b = hakios_board();
+	CHECK(b && b->gpu.governor_max == 5, "generated governor ceiling");
+	if (!b) return;
+	struct hakios_board other = *b;
+	other.name = "other";
+	boot_args = "gpu=1";
+	CHECK(!alioth_service_cap(&other, true) && !alioth_service_cap(b, false), "board and automatic start only");
+	const char *off[] = { "adreno_speed=1", "adreno_speed=2", "adreno_only=21", "adreno_dirty=1",
+	    "adreno_gov=1", "adreno_gov=2", "alioth_hfi_watch=1", "alioth_gpu_guard=0", "alioth_gpu_guard=1",
+	    "alioth_tsens=1", "adreno_max=0", "adreno_max=6" };
+	for (unsigned i = 0; i < sizeof(off) / sizeof(*off); i++) {
+		boot_args = off[i];
+		CHECK(!alioth_service_cap(b, true), "no implicit policy with %s", boot_args);
+	}
+	boot_args = "gpu=1 adreno_max=2 adreno_frame=0";
+	alioth_default_cap = alioth_service_cap(b, true);
+	CHECK(alioth_default_cap == 2 && !alioth_runtime_frame_requested(), "explicit lower cap and frame opt-out");
 }
 
 static void
@@ -2275,6 +2357,7 @@ main(int argc, char **argv)
 		{ "hfi_repeat_ok", hfi_repeat_ok }, { "hfi_repeat_late", hfi_repeat_late },
 		{ "hfi_repeat_unread", hfi_repeat_unread }, { "hfi_repeat_drained", hfi_repeat_drained },
 		{ "hfi_repeat_panic", hfi_repeat_panic },
+		{ "dvfs_default", dvfs_default }, { "dvfs_disabled", dvfs_disabled }, { "dvfs_overrides", dvfs_overrides },
 		{ "dvfs_fixed", dvfs_fixed }, { "dvfs_floor", dvfs_floor },
 		{ "dvfs_load", dvfs_load }, { "dvfs_busy", dvfs_busy },
 		{ "dvfs_bad_bin", dvfs_bad_bin }, { "dvfs_sensor0", dvfs_sensor0 },

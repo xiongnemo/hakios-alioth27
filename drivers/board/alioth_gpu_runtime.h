@@ -6,8 +6,6 @@
 #ifndef HAKIOS_ALIOTH_GPU_RUNTIME_H
 #define HAKIOS_ALIOTH_GPU_RUNTIME_H
 
-#include "alioth_gpu_policy.h"
-
 static struct {
 	struct alioth_gpu_policy policy;
 	struct hfi_vote_epoch epoch;
@@ -76,9 +74,8 @@ alioth_frame_peak(uint64_t ms)
 	return ms - frame_latest_slow_ms <= ALIOTH_GPU_PERIOD_MS ? frame_latest_slow_us : 0;
 }
 
-/* Boot-arg adreno_gov=1 selects a fixed target, 2 follows load (alioth only, default off).
- * Boot-arg adreno_max=1..5 limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth.
- * Both arguments and alioth_gpu_guard=1 are required. */
+/* The board policy and explicit trials share the same start checks,
+ * guard timer, reply validation, measured clock and locked fallback. */
 static void
 alioth_runtime_start(const struct hakios_board *b)
 {
@@ -246,7 +243,7 @@ dvfs_exchange(unsigned level, bool fallback, struct hfi_transaction *tx)
 	 * No timeout, fallback, nonempty queue or unexpected reply can wrap. */
 	if (!fallback && hfi_number == HFI_VOTE_LAST) {
 		if (!hfi_vote_rollover(&dvfs.epoch, &hfi_number, dvfs_live(), a, b)) return false;
-		printf("alioth-dvfs: rollover previous=%u next=%u changes=%u\n",
+		if (!alioth_default_cap) printf("alioth-dvfs: rollover previous=%u next=%u changes=%u\n",
 		    HFI_VOTE_LAST, HFI_VOTE_SEED + 1, dvfs.transitions);
 	}
 	tx->issued = hfi_number;
@@ -329,7 +326,7 @@ dvfs_vote(unsigned level, bool fallback)
 		dvfs.transitions++;
 		__atomic_store_n(&dvfs_last_hz, hz, __ATOMIC_RELEASE);
 	}
-	if (dvfs_live()) {
+	if (dvfs_live() && (!alioth_default_cap || !ok || fallback)) {
 		uint64_t elapsed = now_us() - start;
 		if (!ok || first.repeatable) {
 			printf("alioth-count: request=%#x first=%s %u/%u second=%s %u/%u check=%s\n",
@@ -477,7 +474,7 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 		return;
 	}
 	bool change = probe || target != dvfs.confirmed;
-	if (change || !dvfs.report || ms - dvfs.report >= 10000) {
+	if (!alioth_default_cap && (change || !dvfs.report || ms - dvfs.report >= 10000)) {
 		char detail[120] = "";
 		if (policy->mode == ALIOTH_GPU_LOAD) {
 			snprintf(detail, sizeof(detail), " advance=%u full=%u touch=%u",

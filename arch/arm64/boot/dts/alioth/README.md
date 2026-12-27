@@ -23,7 +23,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Memory bandwidth | `ddr-rpmh` / on with `cpufreq=1`, `ddr=0` off | Works (2026-12-27): the vote at its most; the same GPU frames took 2 to 20 % less time |
 | Battery | `battery-fg-gen4` / `battery=1` | Works (2026-12-27): the charge, voltage, current and charger from the PM8150B, read over SPMI, shown in the status bar. No temperature |
 | Brightness | `backlight { }` / `backlight=2` | Written, not yet run on the phone with this kernel: DCS 0x51 as the 16.5 port sends it |
-| GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Works (2026-12-27): the home screen and apps are drawn by it, through the Arcturus Engine of the branch `w26-arcverify`, at 305 MHz. Icons need IconRendering's metallibs in the system image (`METAL=1 mkimage26.py` of that branch keeps them). `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
+| GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Works (2026-12-27): the home screen and apps are drawn by it, through the Arcturus Engine of the branch `w26-arcverify`, starting at 305 MHz. Icons need IconRendering's metallibs in the system image (`METAL=1 mkimage26.py` of that branch keeps them). `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Found, set up and its waveforms loaded (`haptic=3`, 2026-12-27); nothing played yet. The 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
 | Sensors (light, accelerometer, gyroscope) | `slpi` / `slpi=1 sensors=1 slpi_step=N` | The accelerometer and the gyroscope work (2026-12-27): the sensor DSP starts in 100 ms, is served its files, samples both (gravity 9.78 m/s2 at rest) and stops when asked; step 8 gives iOS what it asks for, the accelerometer for the whole of a run. The light sensor is found and gives iOS its reading (0 lux in the dark; not checked in the light). Off unless asked for. Needs the phone's own `slpi.mdt`, its parts and `slpi.registry` in the small image's `fw/` (never published) |
@@ -39,7 +39,26 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 
 ## Experimental GPU clocks
 
-The K40 boots at 305 MHz by default. Runtime changes are off. The five local
+The K40 starts the GPU at 305 MHz. With `gpu=1` the board's `governor-max`
+selects guarded load control and compositor frame timing up to row 5. It
+does not turn the GPU on. The default uses both temperature sensors and
+checks replies and actual clock rates without requiring `alioth_hfi_trace`.
+It reports arming and errors. Detailed vote and temperature logs are for
+explicit trials. Touch boost remains off.
+
+* `adreno_gov=0` leaves the boot clock alone. `adreno_max=2` alone limits
+  the board policy to 400 MHz. `adreno_frame=0` leaves only the load
+  response. Inexact GPU timing also disables the frame response.
+* An explicit `adreno_speed`, manual bring-up or `adreno_dirty=1` bypasses
+  the board policy. The standalone guard, temperature and queue probes
+  (`alioth_gpu_guard`, `alioth_tsens`, `alioth_hfi_watch`) also bypass it.
+  This keeps old observation runs passive.
+* Explicit `adreno_gov=1` and `adreno_gov=2` require `alioth_gpu_guard=1`
+  and `adreno_max` as before. Add `adreno_frame=1` to the latter to test
+  the same frame policy with detailed logs. `alioth_hfi_trace=1` adds
+  startup and shutdown diagnostics.
+
+The five local
 rows are 305, 400, 490, 587 and 670 MHz. Use the row number in **this** table.
 The older seven-row table also contains 441.6 and 525 MHz. The GMU receives
 the existing rail votes and an unchanged bandwidth selector of 0xff. The
@@ -81,8 +100,7 @@ the final slumber reply. A missing change or a truncated log is inconclusive.
 * The hotter of the two GPU sensors sets the cap. At 60 °C the cap falls
   one row per sample. A ceiling can rise one row after 500 ms at or below
   55 °C. At 70 °C, invalid sensors or a gap over 200 ms the trial locks to
-  row 1. These are conservative test limits above the observed 35–44 °C
-  at 305 MHz. The software guard needs the kernel to keep scheduling work.
+  row 1. A 305 MHz run also reached 54.1 °C during the fixed-row tests. The software guard needs the kernel to keep scheduling work.
 * Each transition needs one matching GMU reply and two consistent counts
   of the live GX clock. The longer count must be within 1% of the target.
   A stale count, a missing DONE or disagreeing short and long windows

@@ -69,10 +69,10 @@
  *   adreno_keep=1      with adreno=21: the GPU is not stopped again but kept for the system to draw
  *                      with, through the service HakiosGPU (see "the GPU kept on" below); it is
  *                      given back when the run ends (adreno_dirty=1: left as a panic leaves it)
- *   adreno_gov=N       K40 only, 1 for a fixed runtime target or 2 for load control, off by default.
- *                      Requires alioth_gpu_guard=1 plus adreno_max, and starts at 305 MHz
- *   adreno_frame=1    K40 load mode only, use completed compositor GPU durations to step up and hold for 300 ms.
- *   adreno_max=1..5    limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth
+ *   adreno_gov=N       K40 only, 0 keeps the boot clock, 1 requests a fixed row, 2 follows load (normal GPU service default).
+ *                      Explicit modes 1 and 2 require alioth_gpu_guard=1 plus adreno_max and start at 305 MHz.
+ *   adreno_frame=1    K40 load mode, use completed compositor GPU durations to step up and hold for 300 ms (board policy default, 0 disables).
+ *   adreno_max=1..5    limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth (board policy defaults to 5).
  *   adreno_touch=1    lets a real finger request the current thermal ceiling for 500 ms in load mode (off by default)
  *   adreno_speed=N     step 17 asks the GMU for entry N in the board's speeds-khz list (counting from 1),
  *                      using default-speed for an absent or invalid index (on alioth
@@ -119,6 +119,7 @@
 #include "adreno_profile.h"
 #include "thermal_core.h"
 #include "alioth_gpu_guard.h"
+#include "alioth_gpu_policy.h"
 #include "adreno_hfi.h"
 
 #include "board.h"
@@ -4748,6 +4749,30 @@ static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: 
  */
 static vm_offset_t alioth_gpu_status[2];
 static bool alioth_minute_enabled, alioth_hfi_watch;
+static unsigned alioth_default_cap;
+
+/* Only the ordinary GPU service inherits the board policy. A raw command
+ * line and a board-generated one have the same opt-out. Explicit trials
+ * keep their own prerequisites. Never turn a passive probe into a vote. */
+/* Boot-arg adreno_gov=0 keeps the boot clock on K40. Explicit 1 (fixed) or 2 (load) requires guard and ceiling. The board defaults to guarded load control. */
+static unsigned
+alioth_service_cap(const struct hakios_board *b, bool automatic)
+{
+	uint32_t value;
+	if (!automatic || !alioth_board(b) || !b->gpu.governor_max ||
+	    b->gpu.governor_max > b->gpu.speed_count ||
+	    PE_parse_boot_argn("adreno_gov", &value, sizeof(value)) ||
+	    PE_parse_boot_argn("adreno_speed", &value, sizeof(value)) ||
+	    PE_parse_boot_argn("adreno_only", &value, sizeof(value)) ||
+	    PE_parse_boot_argn("alioth_gpu_guard", &value, sizeof(value)) ||
+	    PE_parse_boot_argn("alioth_hfi_watch", &value, sizeof(value)) ||
+	    PE_parse_boot_argn("alioth_tsens", &value, sizeof(value)) ||
+	    (PE_parse_boot_argn("adreno_dirty", &value, sizeof(value)) && value)) return 0;
+	if (PE_parse_boot_argn("adreno_max", &value, sizeof(value))) {
+		return value <= b->gpu.governor_max ? value : 0;
+	}
+	return b->gpu.governor_max;
+}
 
 static void
 alioth_gpu_temp_start(const struct hakios_board *b)
@@ -4755,7 +4780,7 @@ alioth_gpu_temp_start(const struct hakios_board *b)
 	uint32_t enabled = 0, guard = 0, watch = 0;
 	vm_offset_t first, second;
 	bool minute = PE_parse_boot_argn("alioth_tsens", &enabled, sizeof(enabled)) && enabled == 1;
-	bool poll = PE_parse_boot_argn("alioth_gpu_guard", &guard, sizeof(guard)) && guard == 1;
+	bool poll = alioth_default_cap || (PE_parse_boot_argn("alioth_gpu_guard", &guard, sizeof(guard)) && guard == 1);
 	const char *option = minute ? "alioth_tsens" : "alioth_gpu_guard";
 
 	if (alioth_gpu_status[0] || (!minute && !poll)) {
@@ -4803,9 +4828,8 @@ hakios_alioth_gpu_tenths(int32_t tenths[2])
 }
 
 /*
- * Boot-arg alioth_gpu_guard=1 observes both K40 GPU sensors every 250 ms (50 ms during an armed trial), reporting
- * the startup vote and clock measurement, then 10 s summaries (default off,
- * no runtime votes unless adreno_gov and adreno_max separately request them).
+ * Boot-arg alioth_gpu_guard=1 selects the explicit K40 monitor with 10 s reports (observation only unless a runtime mode and ceiling are given).
+ * The board governor uses both sensors at 50 ms without this logging.
  */
 bool
 hakios_alioth_gpu_guard_requested(void)
@@ -4924,7 +4948,7 @@ static bool
 alioth_runtime_frame_requested(void)
 {
 	uint32_t enable = 0;
-	return PE_parse_boot_argn("adreno_frame", &enable, sizeof(enable)) && enable == 1;
+	return PE_parse_boot_argn("adreno_frame", &enable, sizeof(enable)) ? enable == 1 : alioth_default_cap != 0;
 }
 
 static bool
@@ -4938,6 +4962,11 @@ static bool
 alioth_runtime_args(uint32_t *mode, uint32_t *cap)
 {
 	uint32_t old = 0;
+	if (alioth_default_cap) {
+		*mode = ALIOTH_GPU_LOAD;
+		*cap = alioth_default_cap;
+		return true;
+	}
 	if (!PE_parse_boot_argn("adreno_gov", mode, sizeof(*mode)) || !*mode) return false;
 	if (!PE_parse_boot_argn("adreno_max", cap, sizeof(*cap)) ||
 	    (PE_parse_boot_argn("adreno_speed", &old, sizeof(old)) && old > 1)) *cap = 0;
@@ -4946,23 +4975,14 @@ alioth_runtime_args(uint32_t *mode, uint32_t *cap)
 
 #include "alioth_gpu_runtime.h"
 
-/* Called with gGPULock held. Observation stays read-only unless a separate
- * runtime policy was armed. The synchronous callback precedes OPP_READY. */
-static unsigned
-alioth_guard_tick(uint64_t now_ms)
+static void
+alioth_guard_report(uint64_t now_ms, unsigned valid, int32_t pair[2])
 {
 	static uint64_t last, report, longest;
 	static unsigned samples, incomplete, late;
 	static int32_t peak = TH_NONE;
 	static bool started;
-	int32_t pair[2];
-	unsigned valid;
 
-	if (!hakios_alioth_gpu_guard_requested() || !gpu_kept || !core_is_on ||
-	    gpu_gx_lost || !gmu_talks || !alioth_gpu_status[0] || !alioth_gpu_status[1]) {
-		return 0;
-	}
-	valid = hakios_alioth_gpu_tenths(pair);
 	if (!started) {
 		/* The existing counter rounds to MHz. A vote alone does not prove a clock. */
 		uint32_t hz = boot_core_hz == MEASURE_FAILED ? 0 : boot_core_hz;
@@ -5006,6 +5026,22 @@ alioth_guard_tick(uint64_t now_ms)
 		longest = samples = incomplete = late = 0;
 		peak = TH_NONE;
 	}
+}
+
+/* Called with gGPULock held. Observation stays read-only unless a separate
+ * runtime policy was armed. The synchronous callback precedes OPP_READY. */
+static unsigned
+alioth_guard_tick(uint64_t now_ms)
+{
+	int32_t pair[2];
+	unsigned valid;
+
+	if (!hakios_alioth_gpu_guard_requested() || !gpu_kept || !core_is_on ||
+	    gpu_gx_lost || !gmu_talks || !alioth_gpu_status[0] || !alioth_gpu_status[1]) {
+		return 0;
+	}
+	valid = hakios_alioth_gpu_tenths(pair);
+	if (!alioth_default_cap) alioth_guard_report(now_ms, valid, pair);
 	if (dvfs.policy.mode) {
 		dvfs_tick(now_ms, valid, pair, false);
 		return dvfs_live() || __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) == OPP_STAGED ?
@@ -5854,6 +5890,7 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
 			/* before any client exists: gpu_address_span() must not change under a live buffer */
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
+			alioth_default_cap = alioth_service_cap(hakios_board(), by_itself);
 			alioth_gpu_temp_start(hakios_board());
 			gpu_kept = true;
 			gpu_health_start(hakios_board());

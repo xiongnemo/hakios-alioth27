@@ -183,7 +183,7 @@ BOARD_SCHEMA = {
             'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
             'zap_memory': (int, False), 'zap_memory_size': (int, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
-            'alt_model': (str, False), 'alt_bins': ([int], False)},
+            'governor_max': (int, False), 'alt_model': (str, False), 'alt_bins': ([int], False)},
     'mic': {'codec_reset': (int, True), 'tx_port': ([int], False), 'tx_path': ([int], False)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
@@ -972,6 +972,11 @@ def load(problems=None):
                 problems.add(f'{rel} [gpu]', 'speeds_khz: from the slowest up, none of them 0')
             elif not 1 <= gpu['default_speed'] <= len(speeds):
                 problems.add(f'{rel} [gpu]', f'default_speed: which of speeds_khz, 1 to {len(speeds)}')
+            if 'governor_max' in gpu:
+                if not 1 <= gpu['governor_max'] <= len(speeds):
+                    problems.add(f'{rel} [gpu]', 'governor-max must name a row of speeds-khz')
+                if gpu['chip_id'] != 0x06050002 or gpu['default_speed'] != 1:
+                    problems.add(f'{rel} [gpu]', 'governor-max requires the A650 and default-speed 1')
             if 'firmware_prefix' in gpu and not re.fullmatch(r'a6[0-9]{2}', gpu['firmware_prefix']):
                 problems.add(f'{rel} [gpu]', 'firmware_prefix: the start of the firmware files\' names, a650, a660 ...')
             if not re.fullmatch(r'[A-Za-z0-9._-]+', gpu['firmware']):
@@ -1465,6 +1470,7 @@ def table_text(socs, boards):
                 f'.zap_must_authenticate = {int(gpu.get("zap_must_authenticate", False))},',
                 f'\t\t\t.zap_memory = {gpu.get("zap_memory", 0):#010x}, .zap_memory_size = {gpu.get("zap_memory_size", 0):#x},',
                 f'\t\t\t.speed_count = {len(gpu["speeds_khz"])}, .default_speed = {gpu["default_speed"]},',
+                *([f'\t\t\t.governor_max = {gpu["governor_max"]},'] if 'governor_max' in gpu else []),
                 f'\t\t\t.speeds_khz = {{ {", ".join(str(v) for v in gpu["speeds_khz"])} }},',
                 f'\t\t\t.speed_levels = {{ {", ".join(str(v) for v in gpu["speed_levels"])} }},',
                 '\t\t},',

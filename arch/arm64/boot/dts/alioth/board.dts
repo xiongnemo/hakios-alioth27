@@ -236,6 +236,9 @@
 		speeds-khz = <305000 400000 490000 587000 670000>;
 		speed-levels = <64 128 192 256 320>;
 		default-speed = <1>;
+		// Start at 305 MHz. The normal GPU service can then follow load and compositor
+		// time up to this row, with both temperature sensors. adreno_gov=0 keeps row 1.
+		governor-max = <5>;
 	};
 
 	// Left out on purpose, for now:

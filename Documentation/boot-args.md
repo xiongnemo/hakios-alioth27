@@ -22,10 +22,10 @@ beside the code, so the file named in each heading has the full explanation.
 | `adreno_blind` | adreno_blind=1: the command processor is started with its microcode at an address where nothing is. |
 | `adreno_dirty` | adreno_dirty=1 makes every ending a panic's in this respect, to see that work. |
 | `adreno_fine` | adreno_fine=1 the newest step waits like that before every single access |
-| `adreno_frame` | adreno_frame=1 K40 load mode only, use completed compositor GPU durations to step up and hold for 300 ms. |
-| `adreno_gov` | adreno_gov=N K40 only, 1 for a fixed runtime target or 2 for load control, off by default. |
+| `adreno_frame` | adreno_frame=1 K40 load mode, use completed compositor GPU durations to step up and hold for 300 ms (board policy default, 0 disables). |
+| `adreno_gov` | adreno_gov=N K40 only, 0 keeps the boot clock, 1 requests a fixed row, 2 follows load (normal GPU service default). |
 | `adreno_keep` | With boot-arg adreno_keep=1 the steps are not undone: the GPU block stays as step 21 leaves it, the 3D core powered and taking commands, and the service HakiosGPU (iokit/Kernel/BoardGPU.cpp) hands it to programs through the interface of Linux's msm driver, which is what Mesa's freedreno speaks. |
-| `adreno_max` | adreno_max=1..5 limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth |
+| `adreno_max` | adreno_max=1..5 limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth (board policy defaults to 5). |
 | `adreno_only` | adreno_only=K step K alone (what steps 6 to 10 need, they check for themselves: within one session of the loader, power and clocks stay as an earlier run left them) |
 | `adreno_pause` | "adreno=21 adreno_skip=0x1c00 adreno_pause=0 adreno_keep=1" asks for at length: the steps that only look (10 to 12) left out, no pauses, no watch. |
 | `adreno_protect` | adreno_protect=0 leaves the protection off, as before. |
@@ -35,7 +35,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `adreno_stream1` | adreno_stream1=N step 18 leaves the core's second stream out (0) or gives it an empty context of its own (2): what the SMMU then records shows what the core asks for. |
 | `adreno_touch` | adreno_touch=1 lets a real finger request the current thermal ceiling for 500 ms in load mode (off by default) |
 | `adreno_watch` | adreno_watch=S after the last step, say once a second for S seconds (default 20) that the machine is still alive, and what was written last |
-| `alioth_gpu_guard` | alioth_gpu_guard=1 observes both K40 GPU sensors every 250 ms (50 ms during an armed trial), reporting the startup vote and clock measurement, then 10 s summaries (default off, no runtime votes unless adreno_gov and adreno_max separately request them). |
+| `alioth_gpu_guard` | alioth_gpu_guard=1 selects the explicit K40 monitor with 10 s reports (observation only unless a runtime mode and ceiling are given). |
 | `alioth_hfi_trace` | alioth_hfi_trace=1 logs the existing GPU startup and slumber request echoes on alioth, plus queue space and timing for the speed request (default off, no extra messages). |
 | `alioth_hfi_watch` | alioth_hfi_watch=1 with alioth_gpu_guard=1 and alioth_hfi_trace=1 reports 10 s windows of read-only checks for a same-level 305 MHz request on alioth (default off, no queue updates or runtime votes). |
 | `alioth_panel` | alioth_panel=0 by default, 1 reads panel state, 2 with alioth_scan_probe set to 1 measures the 300 MHz MDP clock via temporary debug routing, 120 requests experimental K11A timing and 400 MHz after a verified 60 Hz flip round trip. |
