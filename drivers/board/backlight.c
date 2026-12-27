@@ -226,6 +226,7 @@ bl_poke(void)
 #define   DSI_CTRL_VIDEO_MODE           (1u << 1)
 #define   DSI_CTRL_CMD_MODE             (1u << 2)
 #define DSI_STATUS                      0x008
+#define   DSI_STATUS_CMD_DMA_BUSY       (1u << 1)
 #define   DSI_STATUS_CMD_MDP_BUSY       (1u << 2)
 #define DSI_COMMAND_MODE_DMA_CTRL       0x03c
 #define   DMA_CTRL_EMBEDDED             (1u << 28)
@@ -382,12 +383,78 @@ static uint32_t found_dma_control, found_length;
 static uint32_t panel_timing;
 static bool leaving;
 
+/*
+ * With the panel's timing on the same FIFO a command has to leave the controller as it was found whatever becomes of it: the
+ * way back to 60 Hz sends nothing past a status bit, a length or a FIFO it does not know (board/alioth_panel.h), and the
+ * loader needs that way back. So the FIFO is not touched while a transfer or a command is still on its way, only what this
+ * command itself set is cleared, and one that ended with an error, or does not leave the registers right, was not sent.
+ */
+static bool
+shared_idle(uint32_t us)
+{
+	uint64_t until = now_us() + us;
+
+	while (rd(dsi + DSI_STATUS) & (DSI_STATUS_CMD_DMA_BUSY | DSI_STATUS_CMD_MDP_BUSY)) {
+		if (now_us() > until) {
+			return false;
+		}
+		delay(20);
+	}
+	return true;
+}
+
+static bool
+shared_lost(uint32_t raw, const char *why)
+{
+	broken = broken || ++unsent >= DCS_UNSENT_MAX;
+	say("backlight: dcs: brightness %u NOT SENT: %s (int %#x, status %#x)%s\n", raw, why, rd(dsi + DSI_INT_CTRL),
+	    rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
+	return false;
+}
+
+/* after a command: true if it went out without an error and the registers are as they were found */
+static bool
+shared_finish(uint32_t raw, bool sent, uint32_t enables)
+{
+	uint32_t status;
+	bool idle = shared_idle(20000);
+
+	if (!idle) {
+		broken = true;          /* (still on its way: its FIFO and registers are the controller's) */
+		return shared_lost(raw, "the controller stays busy");
+	}
+	status = rd(dsi + DSI_INT_CTRL) & (INT_CMD_DMA_DONE | INT_ERROR);
+	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, 0);
+	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 1);
+	delay(1);
+	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
+	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, found_dma_control);
+	wr(dsi + DSI_DMA_CMD_LENGTH, found_length);
+	int_clear(INT_CMD_DMA_DONE | INT_ERROR);        /* (both were clear before it: they are this command's) */
+	if (rd(dsi + DSI_TEST_PATTERN_GEN_CTRL) != 0 || rd(dsi + DSI_COMMAND_MODE_DMA_CTRL) != found_dma_control ||
+	    rd(dsi + DSI_DMA_CMD_LENGTH) != found_length ||
+	    (rd(dsi + DSI_INT_CTRL) & (INT_CMD_DMA_DONE | INT_ERROR | ~INT_STATUS_BITS)) != enables) {
+		broken = true;
+		return shared_lost(raw, "the registers are not as they were");
+	}
+	if (status & INT_ERROR) {
+		return shared_lost(raw, "the controller reports an error");
+	}
+	if (!sent && !(status & INT_CMD_DMA_DONE)) {
+		return shared_lost(raw, "no answer in 20 ms");
+	}
+	unsent = 0;
+	sent_count++;
+	return true;
+}
+
 static bool
 dcs_send_owned(uint32_t raw)
 {
 	uint32_t words[4], length = 0, control, dma_control;
 	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
-	bool sent, error;
+	bool sent, error, shared = panel_timing == 120 && !profile.video_mode;
+	uint32_t enables = 0;
 	uint64_t began = now_us();
 
 	/* (`broken' is the caller's to look at: the run's end tries once more even so) */
@@ -404,6 +471,11 @@ dcs_send_owned(uint32_t raw)
 		/* between two frames: the end of one, then the command in the blanking after it */
 		int_clear(INT_VIDEO_DONE);
 		(void)int_wait(INT_VIDEO_DONE, 40000);
+	} else if (shared) {
+		if (!shared_idle(20000)) {
+			return shared_lost(raw, "the controller is busy");
+		}
+		enables = rd(dsi + DSI_INT_CTRL) & ~INT_STATUS_BITS;
 	} else {
 		/* not while a frame is on its way to a command-mode panel (about half of every frame) */
 		uint64_t until = now_us() + 20000;
@@ -415,7 +487,7 @@ dcs_send_owned(uint32_t raw)
 	if (!found_known) {
 		found_dma_control = rd(dsi + DSI_COMMAND_MODE_DMA_CTRL);
 		found_cmd_mode = (control & DSI_CTRL_CMD_MODE) != 0;
-		found_length = panel_timing == 120 ? rd(dsi + DSI_DMA_CMD_LENGTH) : 0;
+		found_length = shared ? rd(dsi + DSI_DMA_CMD_LENGTH) : 0;
 		found_known = true;
 	}
 	if (!found_cmd_mode) {
@@ -442,15 +514,15 @@ dcs_send_owned(uint32_t raw)
 	wr(dsi + DSI_DMA_CMD_LENGTH, length);
 	wr(dsi + DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
 	sent = int_wait(INT_CMD_DMA_DONE, 20000);
+	if (shared) {
+		return shared_finish(raw, sent, enables);
+	}
 	/* the FIFO emptied and the pattern generator off, as after every command of Linux's */
 	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, 0);
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 1);
 	delay(1);
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
 	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, dma_control);
-	if (panel_timing == 120) {
-		wr(dsi + DSI_DMA_CMD_LENGTH, found_length);
-	}
 	if (!found_cmd_mode) {
 		wr(dsi + DSI_CTRL, rd(dsi + DSI_CTRL) & ~DSI_CTRL_CMD_MODE);
 	}

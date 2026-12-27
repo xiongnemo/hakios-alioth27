@@ -29,6 +29,9 @@ struct dsi_model {
 	unsigned deaf_for;              /* ... or not for so many commands, from the next on */
 	bool erring;                    /* every command ends with the error bit (INT_CTRL bit 24) set */
 	bool low_power_panel;           /* the panel takes its commands in low power mode */
+	uint32_t stuck_status;          /* these bits of STATUS stay set */
+	uint32_t busy_after;            /* ... from the next command on */
+	bool shared;                    /* the panel's timing goes through the FIFO as well: it is not touched while busy */
 	unsigned reads_since_clear;     /* (video mode: a frame ends a few reads after VIDEO_DONE was cleared) */
 	unsigned busy_reads;            /* (command mode: so many reads of STATUS busy after a command) */
 	/* what the panel was sent */
@@ -71,6 +74,9 @@ model_trigger(void)
 	}
 	if (m.tpg != ((1u << 1) | (1u << 2) | (3u << 16))) {
 		model_error("triggered without the TPG DMA FIFO selected");
+	}
+	if (m.shared && (m.int_status & 0x1000001)) {
+		model_error("triggered with a status of a command before it");
 	}
 	if ((m.dma_ctrl & (1u << 28)) == 0 || (m.dma_ctrl & (3u << 30)) != 0) {
 		model_error("triggered without embedded mode, or broadcast");
@@ -126,6 +132,8 @@ model_trigger(void)
 		m.int_status |= 0x1000000;      /* DSI_ERROR */
 	}
 	m.busy_reads = 3;
+	m.stuck_status |= m.busy_after;
+	m.busy_after = 0;
 }
 
 uint32_t
@@ -139,11 +147,12 @@ hakios_test_rd(vm_offset_t a)
 		case 0x008:
 			if (m.busy_reads) {
 				m.busy_reads--;
-				return m.status | 4;
+				return m.status | m.stuck_status | 4;
 			}
-			return m.status;
+			return m.status | m.stuck_status;
 		case 0x03c: return m.dma_ctrl;
 		case 0x04c: return m.length;
+		case 0x15c: return m.tpg;
 		case 0x110:
 			if ((m.ctrl & 2) && !(m.int_status & 0x10000) && ++m.reads_since_clear > 3) {
 				m.int_status |= 0x10000;        /* the frame ends */
@@ -174,6 +183,9 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 	if (a >= DSI_BASE && a < DSI_BASE + 0x400) {
 		m.accesses++;
 		m.writes++;
+		if (m.shared && m.stuck_status) {
+			model_error("written into while the controller is busy");
+		}
 		switch (a - DSI_BASE) {
 		case 0x004:
 			m.ctrl = v;
@@ -371,6 +383,8 @@ fifo_shared_with_the_timing(void)
 	m.low_power_panel = true;
 	m.dma_ctrl = 0x14000000;
 	m.length = 0x18;
+	m.shared = true;
+	m.int_enables = 0x02000002;            /* (as the firmware leaves them: kept) */
 	boot_args = "backlight=2 bl_level=300 alioth_panel=120";
 	hakios_backlight_init();
 	WAIT_FOR(m.sent_n >= 1, 1000);
@@ -388,6 +402,70 @@ fifo_shared_with_the_timing(void)
 	hakios_dsi_fifo_take();         /* (whoever had it is stopped at the run's end) */
 	hakios_backlight_quiesce();
 	CHECK(last_sent() == 175 && m.length == 0x18 && m.errors == 0, "left for the loader: %u, %#x, %s", last_sent(), m.length, m.error);
+}
+
+/* what the way back to 60 Hz asks of the controller before it sends anything (k11a_dsi(), k11a_packet()) */
+static bool
+way_back_open(void)
+{
+	return m.dma_ctrl == 0x14000000 && m.tpg == 0 && m.length == 0x18 && m.fifo_n == 0 && !(m.status | m.stuck_status) &&
+	    (m.int_status & 0x1000001) == 0 && m.int_enables == 0x02000002;
+}
+
+static void
+shared_phone(void)
+{
+	phone("alioth", false);
+	m.version = 0x20040000;
+	m.low_power_panel = m.shared = true;
+	m.dma_ctrl = 0x14000000;
+	m.length = 0x18;
+	m.int_enables = 0x02000002;
+	boot_args = "backlight=2 bl_level=300 alioth_panel=120";
+	hakios_backlight_init();
+	WAIT_FOR(m.sent_n >= 1, 1000);
+	settle();
+	CHECK(way_back_open(), "after a command that went well: %#x %#x %#x int %#x/%#x", m.dma_ctrl, m.tpg, m.length, m.int_status, m.int_enables);
+}
+
+/* every command ends with the error bit beside the done one: none counts as sent, and nothing of it is left behind */
+static void
+shared_error_is_cleared(void)
+{
+	shared_phone();
+	m.erring = true;
+	set("level", 800);
+	WAIT_FOR(logged("no more commands this run"), 3000);
+	settle();
+	CHECK(logged("the controller reports an error") && get("raw") == bl_level_to_raw(300, 1, 2047), "not taken for sent: %u, %s", get("raw"), log_text);
+	CHECK(way_back_open(), "the way back is open: int %#x/%#x length %#x", m.int_status, m.int_enables, m.length);
+	hakios_backlight_quiesce();     /* (the last one of the run too) */
+	CHECK(way_back_open() && !logged("at the run's end"), "and after the run's last: int %#x, %s", m.int_status, log_text);
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
+/* busy before a command: nothing is written; busy after one, for good: its FIFO is left to the controller */
+static void
+shared_busy_is_left_alone(void)
+{
+	unsigned writes, sent;
+
+	shared_phone();
+	m.stuck_status = 2;             /* a command of somebody's still on its way */
+	writes = m.writes, sent = m.sent_n;
+	set("level", 800);
+	WAIT_FOR(logged("the controller is busy"), 2000);
+	CHECK(m.writes == writes && m.sent_n == sent && !broken, "nothing written: %u, %u", m.writes - writes, m.sent_n - sent);
+	m.stuck_status = 0;
+	WAIT_FOR(last_sent() == bl_level_to_raw(800, 1, 2047), 3000);
+	settle();
+	CHECK(last_sent() == bl_level_to_raw(800, 1, 2047) && way_back_open(), "sent once it is free: %u", last_sent());
+	m.busy_after = 2;               /* the next one never gets off the wire */
+	set("level", 500);
+	WAIT_FOR(logged("the controller stays busy"), 2000);
+	settle();
+	CHECK(broken && logged("no more commands this run"), "given up: %s", log_text);
+	CHECK(m.errors == 0, "and its FIFO not touched: %s", m.error);
 }
 
 /* what the firmware left in the controller's setup for commands is put aside for a command and put back */
@@ -995,7 +1073,8 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "command_panel", command_panel }, { "alioth_panel", alioth_panel }, { "fifo_shared_with_the_timing", fifo_shared_with_the_timing }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
+		{ "command_panel", command_panel }, { "alioth_panel", alioth_panel }, { "fifo_shared_with_the_timing", fifo_shared_with_the_timing },
+		{ "shared_error_is_cleared", shared_error_is_cleared }, { "shared_busy_is_left_alone", shared_busy_is_left_alone }, { "setup_put_back", setup_put_back }, { "controller_not_usable", controller_not_usable },
 		{ "controller_2_2", controller_2_2 }, { "controller_2_1", controller_2_1 },
 		{ "controller_off", controller_off }, { "panel_of_the_other_mode", panel_of_the_other_mode }, { "video_panel", video_panel }, { "look_only", look_only }, { "look_only_clocks_off", look_only_clocks_off },
 		{ "off_by_default", off_by_default }, { "display_unpowered", display_unpowered },
