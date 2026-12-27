@@ -20,7 +20,7 @@ static bool k_dropped, k_sticky;
 static bool k_byte, k_latch, k_partial, k_vendor, k_wrong, k_extra, k_opcode, k_mux, k_pin, k_source;
 static unsigned k_enable;
 static unsigned touches, mappings, unexpected, pmic_reads, tx_commands, read_starts, rpmh_count;
-static unsigned loopbacks, rx_cancels;
+static unsigned loopbacks, rx_cancels, rx_aborts;
 static unsigned rpmh_locks, spmi_locks, lock_at_return, power_steps;
 static bool in_return, silent, wrong_protocol, stuck_clock, stuck_tx, bad_reset, short_version, cc_version, garbled;
 /* the engine's clocks off until the driver votes for them, and its registers read meanwhile (none is to be: such a read
@@ -502,7 +502,9 @@ hakios_test_rd(vm_offset_t address)
 		if (reg == 0x68) {
 			return wrong_protocol ? 0x100 : 0x200;
 		}
-		if (k_host && reg == 0x40 && rx_cancels == 2 && trial_is("k_host_cancel_busy")) return 0x1000;
+		/* the read does not take the cancel (what the K40 did), nor in k_host_abort_busy the abort */
+		if (k_host && reg == 0x40 && rx_cancels == 2 && (trial_is("k_host_abort_busy") ||
+		    ((trial_is("k_host_cancel_busy") || trial_is("k_host_abort_error")) && !rx_aborts))) return 0x41000;
 		if (k_host && trial_is("k_host_flow") && read_starts == 3 && reg == 0x25c) return 2;
 		if (reg == 0x284 && k_latch && engine[reg / 4] == 0xf) return 0;
 		if (reg == 0x804) {
@@ -611,6 +613,9 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		} else if (reg == 0x634) {
 			CHECK(value == 1u << 2 || value == 2, "RX cancel or cleanup abort");
 			rx_cancels += value == 1u << 2;
+			rx_aborts += value == 2;
+			if (k_host && rx_cancels == 2) engine[0x640/4] |= value == 2 ? 1u << 5 : 0;
+			if (rx_cancels == 2 && value == 2 && trial_is("k_host_abort_error")) engine[0x640/4] |= 1u << 24;
 			if (k_host && rx_cancels == 2 && value == 4) {
 				if (trial_is("k_host_cancel_sleep")) rx[rx_size++] = 0xfe;
 				if (trial_is("k_host_cancel_error")) engine[0x640/4] |= 1u << 24;
@@ -1009,7 +1014,7 @@ k40_handoff(unsigned original)
 	    trial_is("k_host_probe") || trial_is("k_host_packed") || trial_is("k_host_nofw") || trial_is("k_host_identity");
 	bool bad_file = trial_is("k_host_missing") || trial_is("k_host_notag") || trial_is("k_host_duptag") ||
 	    trial_is("k_host_shorttag");
-	bool refused = gate || bad_file || trial_is("k_host_cancel_busy") || trial_is("k_host_rfr") ||
+	bool refused = gate || bad_file || trial_is("k_host_abort_busy") || trial_is("k_host_abort_error") || trial_is("k_host_rfr") ||
 	    trial_is("k_host_tail_data") || trial_is("k_host_many") ||
 	    trial_is("k_host_cancel_data") || trial_is("k_host_cancel_error") || trial_is("k_host_stale") ||
 	    trial_is("k_host_addr") || trial_is("k_host_flow") || trial_is("k_host_recheck") ||
@@ -1033,7 +1038,8 @@ k40_handoff(unsigned original)
 		CHECK(!trial_is("k_host_tail_data") || (!k_wakes && logged("handoff before-cancel")), "pending H4 header refused");
 		CHECK(!(trial_is("k_host_cancel_data") || trial_is("k_host_cancel_error")) ||
 		    (!k_wakes && logged("handoff after-cancel")), "pending event or RX error during cancellation refused");
-		CHECK(!trial_is("k_host_cancel_busy") || (!k_wakes && logged("handoff cancel status=0x1000")), "cancel timeout");
+		CHECK(!trial_is("k_host_abort_busy") || (!k_wakes && logged("handoff abort status=0x41000")), "neither cancel nor abort taken");
+		CHECK(!trial_is("k_host_abort_error") || (!k_wakes && logged("handoff after-cancel")), "an RX error beside the abort refused");
 		CHECK(!trial_is("k_host_many") || (!k_wakes && !k_acks && logged("handoff before-cancel")), "IBS storm refused");
 		CHECK(!trial_is("k_host_flow") || (!k_wakes && logged("handoff cts")), "stuck CTS mask");
 		CHECK(!trial_is("k_host_stale") || (k_wakes == 1 && k_post == 3 && logged("handoff wake")), "old ACK not reused");
@@ -1050,6 +1056,9 @@ k40_handoff(unsigned original)
 		    "awake, 115200 and CTS/RFR checked");
 		CHECK(!trial_is("k_host_tail") || logged("IBS before=1 after=0 sleep=1 wakes=0"), "sleep after address");
 		CHECK(!trial_is("k_host_tail_wake") || logged("IBS before=1 after=0 sleep=0 wakes=1"), "early wake acknowledged");
+		CHECK(!trial_is("k_host_cancel_busy") || (rx_aborts == 1 && logged("cancel not taken, status=0x41000") && read_starts == 3),
+		    "a read that takes no cancel is aborted and started anew (%u aborts)", rx_aborts);
+		CHECK(trial_is("k_host_cancel_busy") || rx_aborts == 0, "no abort where the cancel is taken (%u)", rx_aborts);
 		CHECK(!trial_is("k_host_cancel_sleep") || logged("IBS before=0 after=1 sleep=1 wakes=0"), "sleep at cancel");
 		memcpy(pristine + 44, k_little, 6);
 		pristine[16] |= 128;
@@ -1304,7 +1313,7 @@ main(int argc, char **argv)
 	    "k_host", "k_host_touch", "k_host_wifi", "k_host_packed", "k_host_nofw", "k_host_badbaud", "k_host_probe",
 	    "k_host_identity", "k_host_missing", "k_host_notag", "k_host_duptag", "k_host_shorttag", "k_host_addr",
 	    "k_host_tail", "k_host_tail_wake", "k_host_tail_data", "k_host_stale", "k_host_rfr",
-	    "k_host_wakes", "k_host_many", "k_host_cancel_busy", "k_host_cancel_data", "k_host_cancel_sleep", "k_host_cancel_error",
+	    "k_host_wakes", "k_host_many", "k_host_cancel_busy", "k_host_abort_busy", "k_host_abort_error", "k_host_cancel_data", "k_host_cancel_sleep", "k_host_cancel_error",
 	    "k_host_flow", "k_host_recheck", "k_host_logging", "k_host_noack", "k_host_refused", "k_host_race",
 	    "k_host_rewake", "k_host_partial", "k_host_error", "k_host_stall", "k_host_invalid", "k_host_clock",
 	    "k_fw", "k_fw_byte", "k_fw_all", "k_fw_ibs", "k_fw_fast", "k_fw_fast_byte", "k_fw_fast_reject",

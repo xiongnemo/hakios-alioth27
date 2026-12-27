@@ -236,6 +236,31 @@ bt6390_boundary(const char *phase, unsigned *received)
 	return true;
 }
 
+/* Stop the ROM's open-ended read between two packets: a cancel, and an
+ * abort when the sequencer does not take it, as qcom_geni_serial.c stops a
+ * read. On the K40 the cancel was not taken in 5 ms (2026-12-28, status
+ * 0x41000), while cleanup's abort always was. The FIFO is left for
+ * bt6390_boundary(). Clear only these two commands' own status bits: any
+ * error beside them is still refused there. */
+#define S_CANCELLED     (1u << 4)
+#define S_ABORTED       (1u << 5)
+static bool
+bt6390_stop_read(void)
+{
+	wr(SE(0x634), 4);
+	if (!wait_clear(SE(0x40), 0x1001, 500)) {
+		hakios_say("bt6390: cancel not taken, status=%#x s_irq=%#x lines rx=%u cts=%u, abort\n", rd(SE(0x40)), rd(SE(0x640)),
+		    rd(GPIO_IO(W->uart_pins[3])) & 1, rd(GPIO_IO(W->uart_pins[0])) & 1);
+		wr(SE(0x634), 2);
+		if (!wait_clear(SE(0x40), 0x1001, 500)) return bt6390_handoff_failure("abort");
+		/* its status bit may follow the idle state */
+		for (unsigned i = 0; i < 100 && !(rd(SE(0x640)) & S_ABORTED); i++) bt_wait_us(10);
+		wr(SE(0x20), 1);
+	}
+	wr(SE(0x648), rd(SE(0x640)) & (S_CANCELLED | S_ABORTED));
+	return true;
+}
+
 /* Change from the ROM's open RFR to hardware CTS/RFR while idle. Demand
  * a two-way IBS exchange and a fresh HCI response with flow control on
  * before opening the host transport. Discard no pending data. */
@@ -252,8 +277,7 @@ bt6390_publish(void)
 	if (!link6390.tx_depth || !link6390.rx_depth) return bt6390_handoff_failure("fifo");
 	unsigned before = 0, after = 0;
 	if (!bt6390_boundary("before-cancel", &before)) return false;
-	wr(SE(0x634), 4);
-	if (!wait_clear(SE(0x40), 0x1001, 500)) return bt6390_handoff_failure("cancel");
+	if (!bt6390_stop_read()) return false;
 	if (!bt6390_boundary("after-cancel", &after)) return false;
 	wr(SE(0x25c), 0);
 	wr(SE(0x630), START);
