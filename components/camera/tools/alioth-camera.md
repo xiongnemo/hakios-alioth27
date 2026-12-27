@@ -60,6 +60,23 @@ No actuator operation is part of the power check.
 
 Before live integration the existing camera driver needs a Kona clock
 layout, a TLMM PMIC reset path, support for the four sensor identities,
-CUSTOM1 and RPMh supply ownership. The next check should stay read-only,
-reporting GCC gate state with CAMCC skipped whenever either gate is
-uncertain. Do not enable the existing camera feature with this profile.
+CUSTOM1 and RPMh supply ownership. Leave the existing camera feature
+disabled with this profile.
+
+## Optional GCC observation on alioth
+
+The regular kernel calls the camera entry point at boot. On alioth that
+entry now returns before the SM7325 driver. The only opt-in is
+`cam=0 alioth_cam_gcc=1` (`cam=0` is optional). Both arguments
+refer to kernel boot options. Leave `cam_fake` absent. A build without
+the camera entry point skips this observation entirely.
+
+A successful observation has one line containing `camera: alioth GCC ahb=`,
+`xo=`, `both_enabled_and_running=` and `CAMCC untouched`. The two raw values
+come from one temporary read-only page mapping of GCC. The summary is
+one only when both bit 0 values are set and both bit 31 values are clear.
+Zero is a valid observation. Neither value authorises a CAMCC access.
+A refusal, mapping failure or missing line provides no clock evidence.
+This path does not request power, configure a pin, map CAMCC or create
+a camera thread. The host scenario `camera_wiring_test alioth_gates`
+checks the actual entry point and both MMIO addresses.
