@@ -2,9 +2,9 @@
  * The microphones on a WCD938x codec, through the audio DSP. The codec's reset pin is the board's
  * mic { }, the LPASS blocks the SoC file's lpass { }. The numbers below were found on the first phone,
  * from Android's own live device tree, its mixer paths (fw-audio/android/) and the vendor's open kernel (techpack/audio: asoc/codecs/bolero/, asoc/codecs/wcd938x/,
- * soc/swr-mstr-ctrl.c, soc/pinctrl-lpi.c, dsp/q6afe.c, asoc/codecs/audio-ext-clk-up.c). Nothing
- * here happens unless boot-arg mic=N asks for it, with adsp=1 (board/adsp.c), which calls
- * hakios_mic_dsp_up() once the DSP's audio services are up.
+ * soc/swr-mstr-ctrl.c, soc/pinctrl-lpi.c, dsp/q6afe.c, asoc/codecs/audio-ext-clk-up.c).
+ * Boot-arg mic=N (off by default) requires adsp=1 and on alioth supports only mic=1 with playback off.
+ * board/adsp.c calls hakios_mic_dsp_up() once the DSP's audio services are up.
  *
  * The main microphone under Android (mixer paths "handset-mic" = "amic1", "audio-record"): the
  * analog microphone at ADC1 of the WCD938x codec, whose samples go over SoundWire (the TX master
@@ -253,7 +253,7 @@ command(const char *what, uint8_t service, uint32_t opcode, const void *payload,
 		say("mic: %s (opcode %#x): NO ANSWER\n", what, opcode);
 		return false;
 	}
-	if (answer->opcode == APR_BASIC_RSP_RESULT && answer->words[0] == opcode) {
+	if (answer->opcode == APR_BASIC_RSP_RESULT && answer->length >= 8 && answer->words[0] == opcode) {
 		if (answer->words[1] == 0) {
 			note("mic: %s: done\n", what);
 		} else {
@@ -261,7 +261,7 @@ command(const char *what, uint8_t service, uint32_t opcode, const void *payload,
 		}
 		return answer->words[1] == 0 && wanted == 0;
 	}
-	if (wanted != 0 && answer->opcode == wanted) {
+	if (wanted != 0 && answer->opcode == wanted && answer->length >= 4) {
 		return true;
 	}
 	say("mic: %s: an answer not expected: opcode %#x, %u bytes: %#x %#x\n", what, answer->opcode, answer->length,
@@ -397,8 +397,10 @@ static struct block tlmm = { "the pin controller", 0, 0x100000 };       /* where
 
 /* The codec's reset: which of the SoC's pins it is on is the board's mic { } (the codec node's reset-gpios). */
 #define RESET_PIN               ((uint32_t)hakios_board()->mic.codec_reset)
-#define TLMM_CFG_RESET          (0x1000 * RESET_PIN)
-#define TLMM_IO_RESET           (0x1000 * RESET_PIN + 4)
+#define HAKIOS_TLMM             tlmm.base
+#include "tlmm.h"
+#define TLMM_CFG_RESET          ((uint32_t)tlmm_pin_offset(RESET_PIN))
+#define TLMM_IO_RESET           (TLMM_CFG_RESET + 4)
 
 /* "gpio83 " and what is said of it (for one line at a time: the text is the last asked for) */
 static const char *
@@ -408,6 +410,23 @@ reset_name(const char *what)
 
 	snprintf(name, sizeof(name), "gpio%u %s", RESET_PIN, what);
 	return name;
+}
+
+/* The K40's v1.5.1 master has no HCTL. Check the same wiring that the 16.5 port reads, including
+ * which tile the reset pin falls on. Do this before the first DSP vote or any mapping. */
+static bool
+alioth_mic_layout(void)
+{
+	const struct hakios_board *b = hakios_board();
+
+	return strcmp(b->name, "alioth") == 0 && strcmp(b->soc, "sm8250") == 0 &&
+	       (b->features & HAKIOS_HAS_ADSP) && b->mic.codec_reset == 32 &&
+	       b->pins.tlmm == 0x0f100000 && b->pins.tlmm + TLMM_CFG_RESET == 0x0f520000 &&
+	       b->lpass.tx_macro == 0x03220000 && b->lpass.va_macro == 0x03370000 &&
+	       b->lpass.tx_swr == 0x03230000 && b->lpass.tx_swr_hctl == 0 &&
+	       b->lpass.lpi == 0x033c0000 && b->lpass.lpi_slew == 0x0355a000 &&
+	       SWR_PINS == 3 && SWR_PIN(0) == 0 && SWR_PIN(1) == 1 && SWR_PIN(2) == 2 &&
+	       SWR_SLEW_BIT(0) == 0 && SWR_SLEW_BIT(1) == 2 && SWR_SLEW_BIT(2) == 4;
 }
 
 static void
@@ -424,6 +443,21 @@ look(void)
 		{ "ENUMERATOR_STATUS", 0x504 }, { "MCP_FRAME_CTRL_BANK0", 0x101c }, { "MCP_BUS_CTRL", 0x1044 },
 		{ "MCP_CFG", 0x1048 }, { "MCP_STATUS", 0x104c }, { "MCP_SLV_STATUS", 0x1090 },
 	};
+	/* A failure to map even one block leaves the whole survey unread. */
+	struct block *blocks[] = { &tx_macro, &va_macro, &lpi, &tlmm, &tx_swr, &tx_hctl };
+	for (size_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+		struct block *b = blocks[i];
+		if (b == &tx_hctl && b->phys == 0) {
+			continue;
+		}
+		if (b->base == 0) {
+			b->base = ml_io_map(b->phys, b->size);
+		}
+		if (!b->base) {
+			say("mic: cannot map %s, survey stopped\n", b->name);
+			return;
+		}
+	}
 	for (size_t i = 0; i < sizeof(tx) / sizeof(tx[0]); i++) {
 		(void)get(&tx_macro, tx[i].name, tx[i].offset);
 	}
@@ -444,7 +478,11 @@ look(void)
 	for (size_t i = 0; i < sizeof(swr) / sizeof(swr[0]); i++) {
 		(void)get(&tx_swr, swr[i].name, swr[i].offset);
 	}
-	(void)get(&tx_hctl, "HCTL", HCTL);
+	if (tx_hctl.phys != 0) {
+		(void)get(&tx_hctl, "HCTL", HCTL);
+	} else {
+		say("mic: alioth: observed TX, VA, LPASS GPIO0-2, south GPIO32 and TX SoundWire without HCTL\n");
+	}
 }
 
 /* ---- the codec's reset, the master's pins ------------------------------------------------------------ */
@@ -496,6 +534,7 @@ static void
 blocks_from_board(void)
 {
 	tlmm.phys = hakios_board()->pins.tlmm;
+	tlmm.size = (uint32_t)TLMM_SIZE;
 	tx_macro.phys = hakios_board()->lpass.tx_macro;
 	va_macro.phys = hakios_board()->lpass.va_macro;
 	tx_swr.phys = hakios_board()->lpass.tx_swr;
@@ -1911,6 +1950,23 @@ hakios_mic_dsp_up(void)
 		say("mic: disabled: the board file does not say which pin the codec's reset is on (mic { })\n");
 		level = 0;
 		return;
+	}
+	const struct hakios_board *b = hakios_board();
+	if (strcmp(b->name, "alioth") == 0 || strcmp(b->soc, "sm8250") == 0 || b->lpass.tx_swr_hctl < 0x1000) {
+		uint32_t sound = 0;
+
+		if (!alioth_mic_layout()) {
+			say("mic: disabled: unsupported TX SoundWire layout\n");
+			level = 0;
+			return;
+		}
+		/* Boot-arg sound=0 is required for the alioth microphone survey. No codec, pin or SoundWire writes. */
+		PE_parse_boot_argn("sound", &sound, sizeof(sound));
+		if (level != 1 || sound != 0) {
+			say("mic: alioth: only mic=1 with sound=0 is supported\n");
+			level = 0;
+			return;
+		}
 	}
 	blocks_from_board();
 	level = level > 4 ? 4 : level;

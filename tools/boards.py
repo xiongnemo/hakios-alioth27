@@ -657,6 +657,8 @@ def load_soc(path, problems):
                 any(not 0 <= pin < 16 for pin in pins) or any(bit > 30 or bit & 1 for bit in slew):
             problems.add(f'{shown(path)} [lpass]', 'swr_tx_pins are the TX SoundWire\'s clock and data pins of the LPASS '
                          '(two to four, 0 to 15), swr_tx_slew each one\'s field in the slew register (an even bit, 0 to 30)')
+    if isinstance(lpass, dict) and lpass.get('tx_swr_hctl') == 0 and (data.get('name') != 'sm8250' or path.parent.name != 'alioth'):
+        problems.add(f'{shown(path)} [lpass]', 'a missing tx_swr_hctl is supported only on alioth (SM8250)')
     if isinstance(lpass, dict) and isinstance(lpass.get('tx_swr_hctl'), int) and lpass['tx_swr_hctl'] & 3:
         problems.add(f'{shown(path)} [lpass]', 'tx_swr_hctl is a register: its address is a multiple of 4')
     camera = data.get('camera')

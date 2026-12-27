@@ -267,7 +267,8 @@ table(void)
 		CHECK(!(b->features & HAKIOS_HAS_CAMERA_SM7325) || (b->camera.camcc != 0 && b->camera.ife != 0 && b->camera.csid != 0 &&
 		    b->camera.csiphy != 0), "%s: the cameras' driver without the camera subsystem's blocks", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_MIC_WCD938X) || (b->lpass.tx_macro != 0 && b->lpass.va_macro != 0 &&
-		    b->lpass.tx_swr != 0 && b->lpass.tx_swr_hctl != 0 && b->lpass.lpi != 0 && b->lpass.lpi_slew != 0),
+		    b->lpass.tx_swr != 0 && b->lpass.lpi != 0 && b->lpass.lpi_slew != 0 &&
+		    ((b->lpass.tx_swr_hctl == 0) == (!strcmp(b->name, "alioth") && !strcmp(b->soc, "sm8250")))),
 		    "%s: the microphones' driver without the audio subsystem's blocks", b->name);
 		CHECK(!(b->features & HAKIOS_HAS_HAPTIC_AW86927) || (b->haptic.sda != b->haptic.scl && b->haptic.reset != b->haptic.sda &&
 		    b->haptic.reset != b->haptic.scl), "%s: the vibration motor's driver without its pins", b->name);

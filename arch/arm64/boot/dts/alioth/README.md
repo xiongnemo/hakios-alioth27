@@ -28,12 +28,25 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Found, set up and its waveforms loaded (`haptic=3`, 2026-12-27); nothing played yet. The 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
 | Sensors (light, accelerometer, gyroscope) | `slpi` / `slpi=1 sensors=1 slpi_step=N` | The accelerometer and the gyroscope work (2026-12-27): the sensor DSP starts in 100 ms, is served its files, samples both (gravity 9.78 m/s2 at rest) and stops when asked; step 8 gives iOS what it asks for, the accelerometer for the whole of a run. The light sensor is found and gives iOS its reading (0 lux in the dark; not checked in the light). Off unless asked for. Needs the phone's own `slpi.mdt`, its parts and `slpi.registry` in the small image's `fw/` (never published) |
 | Audio DSP | `adsp` / `adsp=1` | Works (2026-12-27): TrustZone takes its image, it starts, GLINK and QRTR come up and its audio services answer; it stops when asked. `glink-queue` in `adsp { }` is what it had waited for. Run with `battmgr=0 mic=0` |
+| Microphone (WCD938x) | `mic-wcd938x` / `adsp=1 battmgr=0 sound=0 mic=1` | Host-tested observation only. Disabled by default. No recording or codec setup yet. |
 | Speakers (two CS35L41) | `speaker-cs35l41` / `sound=4` with `adsp=1 battmgr=0 mic=0` | Works (2026-12-27): iOS's own sounds come out of both, the amplifiers' protection running, 40 dB under full scale so far (`sound_below=320`); louder is not tried. The 16.5 port's driver for these amplifiers and its MI2S port. Off unless asked for. Needs the phone's own files in the small image's `fw/cs35l41/` (below) |
 | Wi-Fi (QCA6390) | `wifi-qca6390` / `wifi_step=N`, `wifi=1` | Step 1, which only reads, passes on the phone (2026-12-27); the rest is written and not yet run there: the 16.5 port's way to this radio (its PCIe port, MHI, the firmware started again after its calibration) under this tree's ath11k. Off unless asked for. Needs the phone's own files in the small image's `fw/qca6390/` (below) |
 | Bluetooth (QCA6390) | `bluetooth-qca6390` / `bt_step=1` | Not working yet: step 1 reads its pins, clocks and supplies and writes nothing (written 2026-12-27) |
 | Modem (SDX55), camera, NFC | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
+
+## Checking the microphone wiring
+
+The first check uses the same ADSP image as the speakers. Leave playback off. After both LPASS votes and
+both 19.2 MHz clocks are acknowledged, the driver reads the TX and VA macros, LPASS pins 0–2, the codec reset
+(GPIO32 on the south tile), and the TX SoundWire master. Version 1.5.1 has no HCTL. There are no GPIO, codec
+or SoundWire writes. The temporary votes and clock requests still go through the DSP.
+
+Check for `mic: alioth: observed`, the master version (`COMP_HW_VERSION`), both clocks off and votes returned.
+A refused, missing or malformed reply is a failure even if the thread says `mic: done`. During shutdown the
+retained log may repeat these lines. Modes 2–4 are refused until the SM8250 port, divider and ADC path are
+implemented and tested.
 
 ## The speakers' files and levels
 

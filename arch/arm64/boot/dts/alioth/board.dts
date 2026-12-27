@@ -20,7 +20,7 @@
 	// cpufreq-epss: the loader's firmware leaves the big cores at the bottom row of their table (710 and 844 MHz, read
 	// with thermal=1); cpufreq=1 asks for more, thermal=2 holds it back when hot.
 	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
-	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh",
+	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh", "mic-wcd938x",
 	           "battery-fg-gen4", "slpi", "haptic-aw8697",
 	           "adsp", "speaker-cs35l41", "wifi-qca6390", "bluetooth-qca6390";
 
@@ -149,7 +149,7 @@
 		regdb = "regdb.bin";
 	};
 
-	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	// WCD938x, observation only (adsp=1 mic=1 sound=0). GPIO32 is on the south tile.
 	mic {
 		codec-reset = <32>;
 	};
