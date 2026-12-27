@@ -72,10 +72,12 @@ python3 -I -B "$check/verify.py" --self-test
 
 ## Float filtering on alioth
 
-The separate `metal_fp32_native=NAME` experiment reports float filtering
-through both device and pixel format queries to one named process on A650.
-It defaults off. Both methods must already be inherited with the expected
-Boolean signatures. Do not combine it with `metal_fp32_filter`.
+On the measured A650 (0x06050002), both float-filtering capability queries
+default to enabled. Both methods must already be inherited with the expected
+Boolean signatures. `metal_fp32_native=0` restores inherited answers.
+`metal_fp32_native=NAME` limits this to a single process. The presence of the
+old `metal_fp32_filter` experiment suppresses the new default, including in
+its unmodified control. Combining both arguments disables both overrides.
 The switch leaves family answers, sampler states and sample coordinates
 unchanged. Compare half and float scaling as well as direct samples.
 
@@ -98,8 +100,8 @@ python3 -I -B "$check/verify.py" --mode enabled "$enabled_log"
 
 Include ArcScale in metal_procs and keep_words. Keep the normal Apple1,
 Apple2, Common1 profile for both boots. Omit the earlier per-process FP32
-probe. The baseline runs with no additional capability enabled. For the
-enabled run add `metal_fp32_native=ArcScale` on the tested A650.
+probe. For the baseline add `metal_fp32_native=0`. For the enabled run omit
+the switch or use `metal_fp32_native=ArcScale` on the tested A650.
 
 The query marker must name both fields, fp32 and format_filter. Baseline
 requires 0 and 0, enabled requires 1 and 1. The client treats contradictory

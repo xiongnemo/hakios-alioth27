@@ -122,9 +122,12 @@ a preamble increases `attempts` and contributes to the same totals. Cache hits h
 
 ### Small local arrays
 
-The boot argument `metal_split_locals=SystemCheck` enables an experiment for that process.
-Use comma-separated process names to select others. Omit the argument to restore the
-original path. On a host build, set `ARCTURUS_ENGINE_SPLIT_LOCALS=1`. The existing
+The alioth chip (0x06050002) splits eligible arrays by default. Use
+`metal_split_locals=0` to disable the transformation or
+`metal_split_locals=SystemCheck` to restrict it to a single process.
+A comma-separated list selects several. Other chips retain their original
+default. The kernel chip ID selects the mode before the window server
+prunes the cache or starts its warmup. On a host build, set `ARCTURUS_ENGINE_SPLIT_LOCALS=1`. The existing
 `ARCTURUS_ENGINE_KEEP_SCRATCH` override takes precedence.
 
 An entry function with more than 256 bytes of fixed allocations can give ir3 its

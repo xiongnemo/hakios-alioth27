@@ -30,11 +30,47 @@ TEST(fp32_native_matches_one_process_and_refuses_mixed_experiments) {
     CHECK(!hm_fp32_native_requested(id, "Viewer", nullptr));
     CHECK(!hm_fp32_native_requested(0x06030500, "Viewer", args));
     CHECK(!hm_fp32_native_requested(id, "1", "metal_fp32_native=1"));
-    for (const char* bad : {"", "metal_fp32_native", "other_metal_fp32_native=Viewer", "metal_fp32_native=Viewer2",
+    for (const char* bad : {"metal_fp32_native=0", "metal_fp32_native", "metal_fp32_native=", "metal_fp32_native=Viewer2",
                             "metal_fp32_native=Viewer,Other", "metal_fp32_native=Viewer metal_fp32_native=Viewer",
                             "metal_fp32_native=Viewer metal_fp32_native=Other",
                             "metal_fp32_native=Viewer metal_fp32_filter=ArcMPS"}) {
         CHECK(!hm_fp32_native_requested(id, "Viewer", bad));
     }
     CHECK(!hm_fp32_probe_requested(id, "ArcMPS", "metal_fp32_filter=ArcMPS metal_fp32_native=Viewer"));
+}
+
+TEST(a650_defaults_preserve_explicit_device_experiments_and_opt_outs) {
+    constexpr uint32_t id = 0x06050002u;
+    for (const char* args : {"", " ", "gpu=1 metal=1", "other_metal_fp32_native=0 other_metal_split_locals=0",
+                             "metal_split_locals=1\tmetal_fp32_native=1\r\n"}) {
+        CHECK(hm_fp32_native_requested(id, "Window", args));
+        CHECK(hm_split_locals_requested(id, "Window", args));
+        for (uint32_t other : {0u, 0x06030500u, 0x06050001u, 0x06050003u}) {
+            CHECK(!hm_fp32_native_requested(other, "Window", args));
+            CHECK(!hm_split_locals_requested(other, "Window", args));
+        }
+    }
+    CHECK(!hm_fp32_native_requested(id, "Window", "metal_fp32_filter=ArcMPS"));
+    CHECK(!hm_fp32_native_requested(id, "ArcMPS", "metal_fp32_filter=ArcMPS"));
+    CHECK(!hm_fp32_native_requested(id, "Window", "metal_fp32_native=0"));
+    CHECK(hm_split_locals_requested(id, "Window", "metal_fp32_native=0"));
+    CHECK(hm_fp32_native_requested(id, "Window", "metal_split_locals=0"));
+    CHECK(!hm_split_locals_requested(id, "Window", "metal_split_locals=0"));
+}
+
+TEST(split_locals_only_accepts_complete_explicit_lists) {
+    constexpr uint32_t id = 0x06050002u;
+    const char* list = "metal=1 metal_split_locals=A,Viewer,App gpu=1";
+    for (const char* name : {"A", "Viewer", "App"}) {
+        CHECK(hm_split_locals_requested(id, name, list));
+        CHECK(hm_split_locals_requested(0x06030500u, name, list));
+    }
+    CHECK(!hm_split_locals_requested(id, "View", list));
+    CHECK(!hm_split_locals_requested(id, "Viewer", nullptr));
+    CHECK(!hm_split_locals_requested(id, nullptr, list));
+    for (const char* bad : {"metal_split_locals", "metal_split_locals=", "metal_split_locals=A,Viewer,",
+                            "metal_split_locals=Viewer,,A", "metal_split_locals=Viewer,A=x",
+                            "metal_split_locals=Viewer metal_split_locals=0", "metal_split_locals=1,Viewer",
+                            "metal_split_locals=0,Viewer", "metal_split_locals=,Viewer"})
+        CHECK(!hm_split_locals_requested(id, "Viewer", bad));
 }

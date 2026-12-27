@@ -3789,17 +3789,23 @@ hm_fp32_pair(id device, SEL query)
 static bool hm_fp32_probe;
 
 static void
-hm_enable_fp32_probe(uint32_t chip)
+hm_device_policy(uint32_t chip)
 {
 	static dispatch_once_t once;
 
 	dispatch_once(&once, ^{
 		const char *name = getprogname();
-		if (!name || chip != 0x06050002u) return;
+		if (!name) return;
 		char args[2048] = "";
 		size_t size = sizeof(args);
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
+		/* The compiler generation depends on the array lowering mode.
+		 * Set it once using the kernel's chip ID, before pruning or warming. */
+		if (hm_split_locals_requested(chip, name, args) && !getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") &&
+		    setenv("ARCTURUS_ENGINE_SPLIT_LOCALS", "1", 1) == 0) {
+			hm_print("split locals: enabled for %s\n", name);
+		}
 		SEL sel = @selector(supports32BitFloatFiltering);
 		if (hm_fp32_native_requested(chip, name, args)) {
 			/* In addition to the public device capability, Metal asks its
@@ -3881,33 +3887,7 @@ hm_enable_fp32_probe(uint32_t chip)
 			setenv("ARCTURUS_ENGINE_CACHE_SEED", HM_CACHE_SEED, 0);
 		}
 	}
-	{
-		char list[256];
-		const char *name = getprogname();
-
-		if (name && hm_boot_arg_value("metal_split_locals=", list, sizeof(list)) &&
-		    strlen(list) < sizeof(list) - 1 && hm_listed(list, name) &&
-		    setenv("ARCTURUS_ENGINE_SPLIT_LOCALS", "1", 1) == 0) {
-			hm_print("split locals: enabled for %s\n", name);
-		}
-	}
 	setenv("ARCTURUS_ENGINE_LISTING", "0", 0);
-	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
-	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
-	if (strcmp(getprogname(), "backboardd") == 0) {
-		static dispatch_once_t pruned;
-
-		dispatch_once(&pruned, ^{
-			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-				const unsigned gone = arcturus_engine_cache_prune();
-
-				if (gone != 0) {
-					hm_print("the stage cache: %u stages of other builds of the compiler taken away\n", gone);
-				}
-				hm_prewarm_start();
-			});
-		});
-	}
 	hm_ensure_spi([self class]);
 	hm_functions_encode_from_metadata();
 	self = [super init];
@@ -3934,7 +3914,23 @@ hm_enable_fp32_probe(uint32_t chip)
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
 	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
-	hm_enable_fp32_probe(chip);
+	hm_device_policy(chip);
+	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
+	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
+	if (strcmp(getprogname(), "backboardd") == 0) {
+		static dispatch_once_t pruned;
+
+		dispatch_once(&pruned, ^{
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				const unsigned gone = arcturus_engine_cache_prune();
+
+				if (gone != 0) {
+					hm_print("the stage cache: %u stages of other builds of the compiler taken away\n", gone);
+				}
+				hm_prewarm_start();
+			});
+		});
+	}
 	_hmMaxSamples = hm_device_sample_limit();
 	_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#x)", arcturus_engine_chip_name(chip), chip];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
