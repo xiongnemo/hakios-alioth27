@@ -1544,7 +1544,9 @@ alioth_station(void)
 	CHECK(alioth_station_option(&b, "wifi_prefer5") == 1 && !hakios_wifi_option("wifi_prefer5") &&
 	    !alioth_station_option(&b, "wifi_mimo"), "band choice is a separate, board-specific request");
 	boot_args = "wifi_prefer5=2";
-	CHECK(!alioth_station_option(&b, "wifi_prefer5"), "only an explicit one selects the preference");
+	CHECK(!alioth_station_option(&b, "wifi_prefer5"), "no other number selects the preference");
+	boot_args = "wifi_prefer5=0";
+	CHECK(!alioth_station_option(&b, "wifi_prefer5"), "nought turns the preference off");
 	boot_args = "wifi_mimo=1 wifi_ht_ampdu=3";
 	b.wifi.radio_model = LX_RADIO_WCN6750;
 	CHECK(!alioth_station_option(&b, "wifi_ht_ampdu"), "other radio");
@@ -1553,6 +1555,8 @@ alioth_station(void)
 	CHECK(!alioth_station_option(&b, "wifi_mimo") && !alioth_station_option(&b, "wifi_ht_ampdu"), "out of bounds");
 	boot_args = "";
 	CHECK(!alioth_station_option(&b, "wifi_mimo") && !alioth_station_option(&b, "wifi_ht_ampdu"), "default off");
+	CHECK(alioth_station_option(&b, "wifi_prefer5") == 1 && !hakios_wifi_option("wifi_prefer5"),
+	    "5 GHz is favoured on this board unless told otherwise");
 }
 
 /* A board without the radio: the arguments do nothing to a port it does not have. */

@@ -527,7 +527,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `wifi_mimo` | wifi_mimo=1 alioth with wifi=1, opt in to two RX streams if supported (default off). |
 | `wifi_new` | wifi_new=K steps K and later have not been seen to work (default: the last one) |
 | `wifi_pause` | wifi_pause=MS how long such a step waits after announcing a group of accesses (default 2200: the loader, watching from another core, notes the end of our log every two seconds, and after a silent reset that is all there is) |
-| `wifi_prefer5` | wifi_prefer5=1 alioth with wifi=1, favour 5 GHz by 15 dB for an unpinned join (default off). |
+| `wifi_prefer5` | wifi_prefer5=0 alioth with wifi=1, do not favour 5 GHz by 15 dB for an unpinned join (default on: a router that steers to 5 GHz refuses and drops a phone on its 2.4 GHz). |
 | `wifi_radio_read` | with wifi_radio_read=1, and only with the firmware in mission mode (outside it a read there has ended the kernel) Steps 1 to 5 are the survey; they write to nothing but the arbiter's command word. |
 | `wifi_return` | wifi_return=1 when all is over, go back to the loader instead of starting the system |
 | `wifi_step` | wifi_step=N performs steps 1 to N and stops; a step says what it is about to touch before it touches it and what it found after, reads come before writes, and a step that does not find what it needs ends the sequence instead of going on blind. |

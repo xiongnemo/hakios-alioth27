@@ -136,7 +136,8 @@
  *   wifi_irq=1         use CE and data interrupts (default on the integrated radio, opt-in on PCIe).
  *   wifi_irq=2         alioth with wifi=1, also try MHI interrupts after calibration.
  *   wifi_irq_stats=1   on alioth with wifi=1 and wifi_irq set to 1 or 2, report IRQs, MHI events and CPU time every 10 s (default off).
- *   wifi_prefer5=1     alioth with wifi=1, favour 5 GHz by 15 dB for an unpinned join (default off).
+ *   wifi_prefer5=0     alioth with wifi=1, do not favour 5 GHz by 15 dB for an unpinned join (default on: a router
+ *                      that steers to 5 GHz refuses and drops a phone on its 2.4 GHz).
  *                      Only association refusal allows trying up to three more cached candidates.
  *   wifi_mimo=1        alioth with wifi=1, opt in to two RX streams if supported (default off).
  *   wifi_ht_ampdu=N    alioth with wifi=1, 1/2/3 select 16/32/64 KiB HT aggregates. Default 0 keeps the driver value.
@@ -363,7 +364,7 @@ alioth_station_option(const struct hakios_board *b, const char *name)
 		return mode == 1 || mode == 2;
 	}
 	if (!strcmp(name, "wifi_prefer5")) {
-		return PE_parse_boot_argn("wifi_prefer5", &v, sizeof(v)) && v == 1;
+		return !PE_parse_boot_argn("wifi_prefer5", &v, sizeof(v)) || v == 1;
 	}
 	if (!strcmp(name, "wifi_mimo")) {
 		return PE_parse_boot_argn("wifi_mimo", &v, sizeof(v)) && v == 1;
