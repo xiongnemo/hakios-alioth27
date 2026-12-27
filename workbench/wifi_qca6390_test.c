@@ -1521,6 +1521,28 @@ a_panic_anywhere(void)
 	fprintf(stderr, "%u panics\n", tried);
 }
 
+static void
+alioth_station(void)
+{
+	struct hakios_board b = { .name = "alioth", .soc = "sm8250", .features = HAKIOS_HAS_WIFI_QCA6390,
+		.wifi = { .radio_model = LX_RADIO_QCA6390 } };
+
+	board = "phone-i2c";
+	boot_args = "wifi_mimo=1 wifi_ht_ampdu=3";
+	CHECK(!alioth_station_option(&b, "wifi_mimo"), "no change to individual steps");
+	whole = true;
+	CHECK(!hakios_wifi_option("wifi_mimo") && !hakios_wifi_option("wifi_ht_ampdu"), "other PCIe board");
+	CHECK(alioth_station_option(&b, "wifi_mimo") == 1 && alioth_station_option(&b, "wifi_ht_ampdu") == 3,
+	    "K40, two streams and a 64 KiB aggregate");
+	b.wifi.radio_model = LX_RADIO_WCN6750;
+	CHECK(!alioth_station_option(&b, "wifi_ht_ampdu"), "other radio");
+	b.wifi.radio_model = LX_RADIO_QCA6390;
+	boot_args = "wifi_mimo=2 wifi_ht_ampdu=4";
+	CHECK(!alioth_station_option(&b, "wifi_mimo") && !alioth_station_option(&b, "wifi_ht_ampdu"), "out of bounds");
+	boot_args = "";
+	CHECK(!alioth_station_option(&b, "wifi_mimo") && !alioth_station_option(&b, "wifi_ht_ampdu"), "default off");
+}
+
 /* A board without the radio: the arguments do nothing to a port it does not have. */
 static void
 another_board(void)
@@ -1589,6 +1611,7 @@ static const struct {
 	{ "seven_hundred_messages", seven_hundred_messages },
 	{ "the_run_ends_meanwhile", the_run_ends_meanwhile },
 	{ "a_panic_anywhere", a_panic_anywhere },
+	{ "alioth_station", alioth_station },
 	{ "another_board", another_board },
 	{ "the_drivers_files", the_drivers_files },
 };

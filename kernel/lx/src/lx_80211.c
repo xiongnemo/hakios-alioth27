@@ -33,6 +33,7 @@
 
 #include <lx_os.h>
 #include "lx.h"
+#include "lx_ht.h"
 #include "lx_wpa.h"
 
 /* the noise floor ath11k measures every signal against (ATH11K_DEFAULT_NOISE_FLOOR): it reports a signal as an SNR above it */
@@ -1532,9 +1533,14 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 		*at++ = 45;
 		*at++ = 26;
 		bzero(at, 26);
-		at[0] = (uint8_t)cap;
-		at[1] = (uint8_t)(cap >> 8);
-		at[2] = (uint8_t)(band->ht_cap.ampdu_factor | band->ht_cap.ampdu_density << 2);
+		unsigned mimo = lx_os_option("wifi_mimo"), ampdu = lx_os_option("wifi_ht_ampdu");
+		lx_ht_encode(at, cap, band->ht_cap.ampdu_factor, band->ht_cap.ampdu_density, band->ht_cap.mcs.rx_mask,
+		    mimo, ampdu);
+		if (mimo || ampdu) {
+			lx_tell("lx: HT association smps=%u->%u factor=%u->%u density=%u rx_mcs=%02x,%02x\n",
+			    (cap >> 2) & 3u, (at[0] >> 2) & 3u, (unsigned)band->ht_cap.ampdu_factor, at[2] & 3u,
+			    (unsigned)(at[2] >> 2), band->ht_cap.mcs.rx_mask[0], band->ht_cap.mcs.rx_mask[1]);
+		}
 		memcpy(at + 3, &band->ht_cap.mcs, sizeof(band->ht_cap.mcs));
 		at += 26;
 	}

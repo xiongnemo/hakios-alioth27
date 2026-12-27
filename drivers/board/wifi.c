@@ -135,6 +135,8 @@
  *   wifi_file=0        with wifi=1: the network of fw/network is not joined at the start
  *   wifi_irq=1         the radio's interrupts (MSI through its SMMU context to the GIC) instead
  *                      of looking at its rings every millisecond (lx_bus.c); wifi=1 stands for it
+ *   wifi_mimo=1        alioth with wifi=1, opt in to two RX streams if supported (default off).
+ *   wifi_ht_ampdu=N    alioth with wifi=1, 1/2/3 select 16/32/64 KiB HT aggregates. Default 0 keeps the driver value.
  *   wifi_ba=1          block ack: the access point's requests to send aggregates are answered
  *                      (lx_80211.c); without, the link carries about a fifth; wifi=1 stands for it
  *   wifi_wide=1        the channel as wide as the access point offers (40 or 80 MHz) instead of
@@ -341,6 +343,26 @@ static int qca_send(const void *data, uint32_t length);
 static void qca_stop(const char *why);
 static void qca_init(void);
 
+/* Association experiments are local to the K40's full station. Do not
+ * forward these options to a diagnostic step or to another radio. */
+static uint32_t
+alioth_station_option(const struct hakios_board *b, const char *name)
+{
+	uint32_t v = 0;
+
+	if (!whole || !b || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250") ||
+	    !(b->features & HAKIOS_HAS_WIFI_QCA6390) || b->wifi.radio_model != LX_RADIO_QCA6390) {
+		return 0;
+	}
+	if (!strcmp(name, "wifi_mimo")) {
+		return PE_parse_boot_argn("wifi_mimo", &v, sizeof(v)) && v == 1;
+	}
+	if (!strcmp(name, "wifi_ht_ampdu") && PE_parse_boot_argn("wifi_ht_ampdu", &v, sizeof(v)) && v <= 3) {
+		return v;
+	}
+	return 0;
+}
+
 /*
  * A number given to the kernel when it was started; with wifi=1 the ones that stands for are as if
  * given, unless given otherwise (wifi_irq=0: the rings looked at as before). A radio on PCIe has its
@@ -361,6 +383,9 @@ hakios_wifi_option(const char *name)
 	}
 	if (strcmp(name, "wifi_ending") == 0) {
 		return ending;                  /* (for the driver's start: it is cut short, see hakios_wifi_stop()) */
+	}
+	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu")) {
+		return alioth_station_option(hakios_board(), name);
 	}
 	if (on_pcie() && qca_option(name, &value)) {
 		return value;
