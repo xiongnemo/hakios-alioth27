@@ -57,7 +57,7 @@ alioth_gpu_guard_step(struct alioth_gpu_guard *g, const struct hakios_board *b, 
 	 * takes the same path as a critical sample, including on the first look. */
 	if (!sample || sample->valid != 3 || sample->time_ms > now_ms ||
 	    now_ms - sample->time_ms > ALIOTH_GPU_MAX_AGE_MS ||
-	    (g->sampled && sample->time_ms < g->last_ms) ||
+	    (g->sampled && (sample->time_ms < g->last_ms || sample->time_ms - g->last_ms > ALIOTH_GPU_MAX_AGE_MS)) ||
 	    sample->tenths[0] < TH_PLAUSIBLE_LOW || sample->tenths[0] > TH_PLAUSIBLE_HIGH ||
 	    sample->tenths[1] < TH_PLAUSIBLE_LOW || sample->tenths[1] > TH_PLAUSIBLE_HIGH) {
 		g->ceiling = 1;

@@ -61,6 +61,17 @@ blind(const struct hakios_board *b)
 	CHECK(alioth_gpu_guard_step(&g, b, 4, 1101, &s) && g.ceiling == 1); /* backwards, even though fresh */
 	g = (struct alioth_gpu_guard){ 0 };
 	CHECK(alioth_gpu_guard_step(&g, b, 4, 2000, NULL) && g.ceiling == 1);
+
+	/* A stalled sampler can still return a fresh, cool value on its first tick back. */
+	g = (struct alioth_gpu_guard){ 0 };
+	s.time_ms = 100;
+	CHECK(!alioth_gpu_guard_step(&g, b, 2, 100, &s));
+	s.time_ms += ALIOTH_GPU_MAX_AGE_MS;
+	CHECK(!alioth_gpu_guard_step(&g, b, 2, s.time_ms, &s));
+	s.time_ms += ALIOTH_GPU_MAX_AGE_MS + 1;
+	CHECK(alioth_gpu_guard_step(&g, b, 2, s.time_ms, &s) && g.ceiling == 1);
+	s.time_ms++;
+	CHECK(alioth_gpu_guard_step(&g, b, 2, s.time_ms, &s) && g.ceiling == 1);
 }
 
 static void
