@@ -27,9 +27,23 @@ static NSString *const windingShader =
     "  t.c = c + half4(half(front), half(d), half(in.tint.x), half(d)); return t;\n"
     "}\n";
 
+// The two outside attachments count in units of 1/255. The float
+// attachment remains an independent signed winding reference.
+static NSString *const windingBytes =
+    @"fragment T arc_wind_u8(V in [[stage_in]], half4 a [[color(0)]], half4 c [[color(2)]], float2 b [[color(1)]],\n"
+    "    bool front [[front_facing]]) {\n"
+    "  T t; half4 add = half4(half(front), half(!front), half(in.tint.x), half(2.f)) * half(1.f/255.f);\n"
+    "  t.a = a + add; t.c = c + add; t.b = b + float2(front ? 1.f : 0.f, front ? 1.f : -1.f); return t;\n"
+    "}\n";
+
 // Four ways to initialise a mixed-precision tile, using the original fan and
 // shader. The integer tags and the largest possible sums fit half exactly.
 #include "winding_init.h"
+
+static bool windingIsByte(id<MTLTexture> texture)
+{
+    return texture.pixelFormat == MTLPixelFormatRGBA8Unorm || texture.pixelFormat == MTLPixelFormatBGRA8Unorm;
+}
 
 static void windingFill(id<MTLTexture> texture, unsigned slot, unsigned tag)
 {
@@ -37,27 +51,33 @@ static void windingFill(id<MTLTexture> texture, unsigned slot, unsigned tag)
     float pair[2] = {tag, tag};
     __fp16 quad[4] = {tag, tag, tag, tag};
     const void *pixel = slot == 1 ? (const void *)pair : (const void *)quad;
-    for (unsigned i = 0; i < WindingPixels; ++i) memcpy(pixels + 8 * i, pixel, 8);
+    unsigned stride = windingIsByte(texture) ? 4 : 8;
+    if (stride == 4) memset(pixels, tag, 4 * WindingPixels);
+    else for (unsigned i = 0; i < WindingPixels; ++i) memcpy(pixels + 8 * i, pixel, 8);
     [texture replaceRegion:MTLRegionMake2D(0, 0, WindingSide, WindingSide) mipmapLevel:0
-                withBytes:pixels bytesPerRow:WindingSide * 8];
+                withBytes:pixels bytesPerRow:WindingSide * stride];
 }
 
 static unsigned windingCheck(id<MTLTexture> t, unsigned slot, const char *label, const struct winding_segment *s, BOOL cw, unsigned *closeOut, int trial)
 {
     static unsigned char data[WindingSide * WindingSide * 8];
+    const bool bytes = windingIsByte(t);
+    const unsigned stride = bytes ? 4 : 8;
     memset(data, 0xee, sizeof(data));
-    [t getBytes:data bytesPerRow:WindingSide * 8 fromRegion:MTLRegionMake2D(0, 0, WindingSide, WindingSide) mipmapLevel:0];
+    [t getBytes:data bytesPerRow:WindingSide * stride fromRegion:MTLRegionMake2D(0, 0, WindingSide, WindingSide) mipmapLevel:0];
     static float previous[3][WindingPixels][4];
     unsigned bad = 0, faces = 0, count = 0, close = 0, old = 0, nonfinite = 0;
-    const unsigned tag = trial < 0 ? 0u : windingTag(trial, slot);
+    const unsigned tag = trial < 0 ? 0u : windingTag(trial, slot) / (bytes ? 16 : 1);
     for (unsigned y = 0; y < WindingSide; ++y) {
         for (unsigned x = 0; x < WindingSide; ++x) {
             const struct winding_result want = windingExpected(s, WindingSegments, x, y, cw);
-            const unsigned char *raw = data + 8 * (WindingSide * y + x);
+            const unsigned char *raw = data + stride * (WindingSide * y + x);
             float v[4] = {0};
             if (want.close) { ++close; continue; }
             if (slot == 1) {
                 memcpy(v, raw, 8);
+            } else if (bytes) {
+                windingReadBytes(v, raw, t.pixelFormat == MTLPixelFormatBGRA8Unorm);
             } else {
                 __fp16 half[4];
                 memcpy(half, raw, 8);
@@ -66,14 +86,17 @@ static unsigned windingCheck(id<MTLTexture> t, unsigned slot, const char *label,
             const int total = 2 * want.fronts - want.winding;   /* triangles over the pixel */
             if (trial >= 0) {
                 float *prior = previous[slot][WindingSide * y + x];
-                enum winding_match match = windingMatch(v, prior, slot, tag, want, trial != 0);
+                enum winding_match match = bytes ? windingMatchFormat(v, prior, slot, tag, want, trial != 0, true)
+                                                 : windingMatch(v, prior, slot, tag, want, trial != 0);
                 memcpy(prior, v, sizeof(v));
                 if (match == WindingGood) continue;
                 if (match == WindingPrior) ++old;
                 if (match == WindingNonfinite) ++nonfinite;
                 if (!bad++) {
-                    uint16_t bits[4];
-                    memcpy(bits, raw, 8);
+                    uint16_t bits[4] = {0};
+                    if (bytes) {
+                        for (unsigned j = 0; j < 4; ++j) bits[j] = (uint16_t)v[j];
+                    } else memcpy(bits, raw, 8);
                     report("wind-sample i=%d slot=%u xy=%u,%u bits=%04x.%04x.%04x.%04x tag=%u f=%d w=%d n=%d",
                            trial, slot, x, y, bits[0], bits[1], bits[2], bits[3], tag, want.fronts, want.winding, total);
                 }
@@ -94,12 +117,13 @@ static unsigned windingCheck(id<MTLTexture> t, unsigned slot, const char *label,
     return bad;
 }
 
-static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL init)
+static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL init, BOOL unorm)
 {
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.languageVersion = MTLLanguageVersion2_4;
     NSError *error = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:windingShader options:opts error:&error];
+    NSString *source = unorm ? [windingShader stringByAppendingString:windingBytes] : windingShader;
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:opts error:&error];
     uint16_t index[3 * WindingPerInstance];
     for (unsigned i = 0; i < 3 * WindingPerInstance; ++i) index[i] = (uint16_t)(4 * (i / 3) + i % 3);
     id<MTLBuffer> indices = [device newBufferWithBytes:index length:sizeof(index) options:MTLResourceStorageModeShared];
@@ -114,13 +138,16 @@ static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL init
         const unsigned count = layout ? 3 : 1, offset = layout ? 0 : 1;
         MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
         p.vertexFunction = [lib newFunctionWithName:@"arc_wind_v"];
-        p.fragmentFunction = [lib newFunctionWithName:layout ? @"arc_wind_mrt" : @"arc_wind_rg"];
+        p.fragmentFunction = [lib newFunctionWithName:unorm ? @"arc_wind_u8" : layout ? @"arc_wind_mrt" : @"arc_wind_rg"];
         if (!p.vertexFunction || !p.fragmentFunction) { report("FAIL winding entries"); return 1; }
         for (unsigned i = 0; i < count; ++i) {
             const unsigned slot = i + offset;
-            p.colorAttachments[i].pixelFormat = formats[slot];
+            MTLPixelFormat fmt = formats[slot];
+            if (unorm && slot == 0) fmt = MTLPixelFormatRGBA8Unorm;
+            if (unorm && slot == 2) fmt = MTLPixelFormatBGRA8Unorm;
+            p.colorAttachments[i].pixelFormat = fmt;
             p.colorAttachments[i].writeMask = slot == 1 ? MTLColorWriteMaskRed | MTLColorWriteMaskGreen : MTLColorWriteMaskAll;
-            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[slot]
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
                 width:WindingSide height:WindingSide mipmapped:NO];
             d.storageMode = MTLStorageModeShared;
             d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -147,9 +174,11 @@ static int runWinding(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL init
                     MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[i];
                     a.texture = target[i];
                     unsigned tag = init ? windingTag(step, i) : 0;
+                    if (unorm && i != 1) tag /= 16;
+                    const double value = unorm && i != 1 ? tag / 255.0 : tag;
                     if (load) windingFill(target[i], i, tag);
                     a.loadAction = load ? MTLLoadActionLoad : MTLLoadActionClear;
-                    a.clearColor = MTLClearColorMake(tag, tag, tag, tag);
+                    a.clearColor = MTLClearColorMake(value, value, value, value);
                     a.storeAction = MTLStoreActionStore;
                 }
                 id<MTLCommandBuffer> cb = [queue commandBuffer];

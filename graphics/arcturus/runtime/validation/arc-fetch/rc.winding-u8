@@ -1,0 +1,5 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+/hakios/bin/xtra_fetch >> /var/xtra.log &
+sleep 100
+/hakios/bin/ArcFetch --winding-u8
