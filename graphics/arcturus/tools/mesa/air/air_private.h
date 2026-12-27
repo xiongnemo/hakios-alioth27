@@ -26,7 +26,7 @@ enum air_ptr_class {
    AIR_PTR_SHARED,        /* threadgroup memory */
    AIR_PTR_SCRATCH,       /* an alloca, or a program-scope variable */
    AIR_PTR_CONSTANT_DATA, /* a constant global: nir->constant_data */
-   AIR_PTR_FUNCTION_CONSTANT, /* a function constant: .binding is its index */
+   AIR_PTR_FUNCTION_CONSTANT, /* .binding indexes air_ctx.constant_bindings */
    AIR_PTR_TEXTURE,       /* a texture handle; offset unused */
    AIR_PTR_SAMPLER,       /* a sampler handle */
 
@@ -252,6 +252,16 @@ struct air_ctx {
       uint64_t bits;
       unsigned bit_size;
    } *global_plan;
+
+   /* A Metal index belongs to its module. Give each declaration its own
+    * binding so a pointer passed to a callee keeps its original meaning.
+    */
+   struct air_constant_binding {
+      const struct air_module *module;
+      unsigned index;
+      const struct air_constant_value *value;
+   } *constant_bindings;
+   unsigned num_constant_bindings;
 
    /* The translation-time slots: locals and read-only globals that hold a
     * POINTER. Grown as allocas are met; the read-only globals reserve theirs

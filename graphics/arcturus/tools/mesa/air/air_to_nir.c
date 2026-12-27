@@ -181,7 +181,7 @@ cond_const(struct air_ctx *c, nir_def *def, bool *val)
  */
 static struct air_global_plan *foldable_global_plan(struct air_ctx *c,
                                                     const struct air_value *v);
-static const char *function_constant_decl(struct air_ctx *c, unsigned index,
+static const char *function_constant_decl(const struct air_module *m, unsigned index,
                                           bool *required);
 
 /* -- translation-time slots ---------------------------------------------- */
@@ -1149,12 +1149,10 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
       break;
    case AIR_PTR_FUNCTION_CONSTANT: {
       /* its value is known at pipeline creation, so the load is that value */
-      const struct air_constant_value *v = NULL;
-      for (unsigned i = 0; c->options && i < c->options->num_constants; i++)
-         if (c->options->constants[i].index == ptr.binding)
-            v = &c->options->constants[i];
+      const struct air_constant_binding *fc = &c->constant_bindings[ptr.binding];
+      const struct air_constant_value *v = fc->value;
       if (!v)
-         return air_error(c, "interface: function constant %u has no value", ptr.binding), NULL;
+         return air_error(c, "interface: function constant %u has no value", fc->index), NULL;
       /* READ, AND NOBODY SUPPLIED IT. air_module_function_constants registers
        * every constant a module DECLARES, with bits = 0 and supplied = false
        * (nir_air.h), so a load here answers zero whether or not a pipeline ever
@@ -1177,7 +1175,7 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
        */
       if (!v->supplied) {
          bool required = false;
-         const char *fcname = function_constant_decl(c, ptr.binding, &required);
+         const char *fcname = function_constant_decl(fc->module, fc->index, &required);
          /* SHORT ON PURPOSE. 70 of these appear over the corpus, one per
           * constant, and the row that matters is the name beside the number of
           * modules -- a census. Repeating what it means 70 times would bury
@@ -1186,7 +1184,7 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
           */
          air_note(c, "the function constant %s (index %u, %s) is read and no pipeline "
                      "supplied a value, so it was taken as zero",
-                  fcname ? fcname : "(unnamed)", ptr.binding,
+                  fcname ? fcname : "(unnamed)", fc->index,
                   required ? "i1 true, which Metal obliges a pipeline to supply"
                            : "i1 false, so absent is legal");
       }
@@ -5810,7 +5808,7 @@ static void materialise_globals(struct air_ctx *c);
  * shader is built from several, so these run once for each of them rather than
  * once for the shader (stitch_graph below).
  */
-static void plan_globals(struct air_ctx *c);
+static void plan_globals(struct air_ctx *c, const struct air_constant_scope *scope);
 static void run_static_initializers(struct air_ctx *c);
 
 /* Does this value hold a pointer anywhere inside it? */
@@ -6251,7 +6249,10 @@ linked_prepare_all(struct air_ctx *c)
       struct air_global_plan *saved_plan = c->global_plan;
       c->m = lf->m;
       c->global_plan = NULL;
-      plan_globals(c);
+      /* Bind before static initializers run. translate_callee reuses this
+       * plan, including on nested calls, without changing the caller's options.
+       */
+      plan_globals(c, c->options->linked_constants ? &c->options->linked_constants[i] : NULL);
       lf->plan = c->global_plan;
       /* its globals as values before its static initialisers read them, as the
        * entry point's are (VFX's vfx::curves::spline::filled_* read a function
@@ -7182,7 +7183,7 @@ stitch_prepare(struct air_ctx *c, struct stitch_fn *sf, const char *name,
    struct air_global_plan *saved_plan = c->global_plan;
    c->m = sf->m;
    c->global_plan = NULL;
-   plan_globals(c);
+   plan_globals(c, NULL);
    sf->plan = c->global_plan;
    if (!c->error[0])
       materialise_globals(c);         /* (what the initialisers read: linked_prepare_all) */
@@ -8175,9 +8176,9 @@ function_constant_index(struct air_ctx *c, const struct air_global *g)
  * node cannot grow an operand.
  */
 static const char *
-function_constant_decl(struct air_ctx *c, unsigned index, bool *required)
+function_constant_decl(const struct air_module *m, unsigned index, bool *required)
 {
-   const struct air_named_md *n = named_md(c->m, "air.function_constants");
+   const struct air_named_md *n = named_md(m, "air.function_constants");
    for (unsigned i = 0; i < (n ? n->num_ops : 0); i++) {
       const struct air_md *node = n->ops[i];
       if (!node || node->kind != AIR_MD_NODE)
@@ -8550,8 +8551,16 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
 }
 
 static void
-plan_globals(struct air_ctx *c)
+plan_globals(struct air_ctx *c, const struct air_constant_scope *scope)
 {
+   const struct air_constant_value *constants = scope ? scope->constants :
+      (c->options ? c->options->constants : NULL);
+   const unsigned count = scope ? scope->num_constants : (c->options ? c->options->num_constants : 0);
+   if (count && !constants) {
+      air_error(c, "interface: missing function constant array");
+      return;
+   }
+
    c->global_plan = rzalloc_array(c->mem_ctx, struct air_global_plan,
                                   MAX2(c->m->num_globals, 1));
    for (unsigned i = 0; i < c->m->num_globals; i++) {
@@ -8574,8 +8583,22 @@ plan_globals(struct air_ctx *c)
                          "function constant");
             return;
          }
+         /* Resolve in the declaring module once. A missing declaration
+          * answers false to is_function_constant_defined and is diagnosed
+          * only on a load, as with the entry point's constants.
+          */
+         const struct air_constant_value *value = NULL;
+         for (unsigned k = 0; k < count; k++)
+            if (constants[k].index == (unsigned)idx)
+               value = &constants[k];
+
          pl->class = AIR_PTR_FUNCTION_CONSTANT;
-         pl->binding = idx;
+         pl->binding = c->num_constant_bindings++;
+         c->constant_bindings = reralloc(c->mem_ctx, c->constant_bindings,
+                                         struct air_constant_binding, c->num_constant_bindings);
+         c->constant_bindings[pl->binding] = (struct air_constant_binding){
+            .module = c->m, .index = (unsigned)idx, .value = value,
+         };
       } else if (!strncmp(name, "__air_sampler_state", 19)) {
          /* A sampler the shader declares itself. It needs a real index, not a
           * sentinel: the Adreno's texture instruction holds the sampler in a
@@ -9234,7 +9257,7 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    }
 
    if (!c.error[0])
-      plan_globals(&c);
+      plan_globals(&c, NULL);
    if (!c.error[0]) {
       unsigned n = 0;
       for (unsigned i = 0; i < ARRAY_SIZE(c.tg_params_plus1); i++)

@@ -920,19 +920,14 @@ fc_defined_op(struct air_ctx *c, const struct air_inst *in)
    /*
     * Defined means SUPPLIED BY THE PIPELINE, not "declared by the module".
     *
-    * This loop used to answer true whenever the index was in the array, and the array is
+    * This used to answer true whenever the index was in the array, and the array is
     * every constant the module declares -- so the answer was always true, and the value
     * handed over with it was the zero nobody had filled in. The question these 80
     * constants of the corpus ask is exactly the one that was being answered wrongly:
     * each is guarded by this intrinsic and has a branch for not having been supplied.
     */
-   bool defined = false;
-   for (unsigned i = 0; c->options && i < c->options->num_constants; i++) {
-      if (c->options->constants[i].index == p->ptr.binding) {
-         defined = c->options->constants[i].supplied;
-         break;
-      }
-   }
+   const struct air_constant_value *v = c->constant_bindings[p->ptr.binding].value;
+   bool defined = v && v->supplied;
    air_set(c, &in->base, air_val_ssa(c, nir_imm_bool(&c->b, defined)));
    return true;
 }

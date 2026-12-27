@@ -479,6 +479,12 @@ struct air_constant_value {
    bool supplied;
 };
 
+/* A single function's declarations and the values supplied for them. */
+struct air_constant_scope {
+   const struct air_constant_value *constants;
+   unsigned num_constants;
+};
+
 /* -- function stitching ----------------------------------------------------
  *
  * Metal's own way of using an air.visible library function: the runtime hands
@@ -645,6 +651,11 @@ struct air_to_nir_options {
 
    /* Keep independent, non-escaping small arrays addressable by ir3. */
    bool split_locals;
+
+   /* One complete scope per linked function, in linked[] order. An empty
+    * scope supplies nothing. NULL keeps the legacy shared entry-point scope.
+    */
+   const struct air_constant_scope *linked_constants;
 };
 
 /* Translates one AIR module (one function of a .metallib). entry_point may
