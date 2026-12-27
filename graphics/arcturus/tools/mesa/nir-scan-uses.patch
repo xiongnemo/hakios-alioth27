@@ -1,0 +1,28 @@
+nir: visit only the original uses when folding exclusive scans
+
+Rewriting an add's users to its scan appends them to that scan's use
+list. With two or more adds the forward loop can reach a newly appended
+store or if condition that never passed the ALU checks. Walk from the
+tail instead. Leave the obsolete adds for DCE, since one can be next in
+the outer instruction walk. Keep all validation and precision checks.
+
+--- a/src/compiler/nir/nir_opt_intrinsics.c
++++ b/src/compiler/nir/nir_opt_intrinsics.c
+@@ -311,10 +311,14 @@
+    /* Convert to inclusive scan. */
+    intrin->intrinsic = nir_intrinsic_inclusive_scan;
+
+-   nir_foreach_use_including_if_safe(src, &intrin->def) {
+-      /* Remove alu. */
++   /* nir_src_rewrite appends the ALU's consumers to this same list.
++    * Walk backwards so only the original, checked uses are visited.
++    * The ALU can be the outer instruction walk's saved next instruction,
++    * so leave its removal to DCE.
++    */
++   list_for_each_entry_rev(nir_src, src, &intrin->def.uses, use_link) {
+       nir_alu_instr *alu = nir_instr_as_alu(nir_src_parent_instr(src));
+-      nir_def_replace(&alu->def, &intrin->def);
++      nir_def_rewrite_uses(&alu->def, &intrin->def);
+    }
+
+    return true;

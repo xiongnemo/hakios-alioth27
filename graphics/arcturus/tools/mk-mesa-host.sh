@@ -7,8 +7,8 @@
 #                               back to tools/mesa/air: an edit of the front end needs no copying) and build/
 #
 # What comes out, in build/: the archives the driver links (tools/compiler.mk), ir3_compiler (AIR -> NIR -> Adreno)
-# and air2nir (the front end alone). Only air-*.patch and ir3-*.patch are applied: the front end, its ir3 entry
-# point and ir3's fixes, as in the cross build; freedreno-darwin.patch is the Darwin build's alone.
+# and air2nir (the front end alone). Both builds apply the same AIR, ir3 and NIR fixes.
+# The Darwin SDK and freedreno-darwin patches apply only to the cross build.
 #
 # XNUDEPS as kernel/env.sh sets it. Needs meson, ninja, bison, flex, python3 with venv, libdrm (freedreno's).
 set -euo pipefail
@@ -20,7 +20,7 @@ B=$XNUDEPS/build/mesa-host
 SRC=$B/mesa-$VERSION
 mkdir -p "$B"
 cd "$B"
-PATCHES=$(cd "$HERE/mesa" && cat air-*.patch ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch ir3-ra-self-loop.patch | sha256sum | cut -d' ' -f1)
+PATCHES=$(cd "$HERE/mesa" && cat air-*.patch ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch ir3-ra-self-loop.patch nir-scan-uses.patch | sha256sum | cut -d' ' -f1)
 if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.hakios-patches" 2>/dev/null)" != "$PATCHES" ]; then
 	if [ ! -f mesa-$VERSION.tar.xz ]; then
 		# (the cross build may have it already)
@@ -33,7 +33,7 @@ if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.hakios-patches" 2>/dev/null)" != "$PATCHES
 	echo "$SHA256  mesa-$VERSION.tar.xz" | sha256sum -c --quiet
 	rm -rf "$SRC" build
 	tar xJf mesa-$VERSION.tar.xz
-	for p in air-frontend.patch air-ir3.patch ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch ir3-ra-self-loop.patch; do
+	for p in air-frontend.patch air-ir3.patch ir3-round-default.patch ir3-shift-split.patch ir3-ssbo-subdword.patch ir3-ra-self-loop.patch nir-scan-uses.patch; do
 		patch -s --no-backup-if-mismatch -d "$SRC" -p1 < "$HERE/mesa/$p"
 	done
 	# glibc 2.43 and later declare C11's once_flag and call_once in <stdlib.h>, which clashes with Mesa 25.0's own
