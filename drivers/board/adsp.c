@@ -105,10 +105,12 @@
 #include "cache.h"
 #include "board.h"
 #include "time.h"
+#include "dsp_rails.h"
 
-/* What the Wi-Fi's DSP and this one both use (board/wifi.c). */
+/* What the Wi-Fi's DSP and this one both use (board/wifi.c), and the sensor DSP (board/slpi.c). */
 extern lck_mtx_t hakios_aop_mailbox_lock;
 extern lck_mtx_t hakios_smem_alloc_lock;
+extern lck_mtx_t hakios_scm_lock;
 
 static LCK_GRP_DECLARE(adsp_lock_group, "hakios-adsp");
 
@@ -684,7 +686,11 @@ rails(uint32_t level)
 {
 	bool done;
 	if (!leaving) hakios_rpmh_lock();
-	done = rails_locked(level);
+	/* (the sensor DSP of an SM8250 runs from the same two, and may be starting: board/dsp_rails.h) */
+	done = rails_locked(dsp_rails_level(DSP_RAILS_AUDIO, level));
+	if (!done) {
+		(void)dsp_rails_level(DSP_RAILS_AUDIO, 0);
+	}
 	if (!leaving) hakios_rpmh_unlock();
 	return done;
 }
@@ -1047,7 +1053,13 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	printf("adsp: %u: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", step, what, function, first,
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
+	if (!leaving) {
+		lck_mtx_lock(&hakios_scm_lock);
+	}
 	result = hakios_scm_call(function, arguments, first, second, third, answer);
+	if (!leaving) {
+		lck_mtx_unlock(&hakios_scm_lock);
+	}
 	if (result == SCM_GAVE_UP) {
 		printf("adsp: %u: TrustZone keeps saying the call was interrupted\n", step);
 		return -1;
@@ -2527,8 +2539,10 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
-		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
-		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
+		if (!hakios_board_has(HAKIOS_HAS_SLPI)) {       /* (there the hub is on the sensor DSP: board/slpi.c) */
+			hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
+			hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
+		}
 	} else {
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);
