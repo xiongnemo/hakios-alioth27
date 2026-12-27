@@ -187,6 +187,10 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
 struct LinkedFunction {
     std::string name;
     std::vector<uint8_t> bitcode;
+    // A scoped link has its own assignments, including the empty set.
+    // Legacy links continue to use the entry's common table.
+    FunctionConstants constants{};
+    bool scoped = false;
 };
 class LinkedScope {
 public:

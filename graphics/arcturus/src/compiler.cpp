@@ -644,6 +644,34 @@ bool splitLocals() {
     return flag && strcmp(flag, "1") == 0 && getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") == nullptr;
 }
 
+// Include the link slot and all value words in both the kept translation and
+// the on-disk stage identity. Do not perturb an unscoped client's cache keys.
+template <class Mix>
+void mixLinkAssignments(Mix mix) {
+    for (size_t slot = 0; slot < tLinked.size(); ++slot) {
+        const LinkedFunction& l = tLinked[slot];
+        if (!l.scoped) continue;
+        const uint64_t scope[] = {0x53434f5045464301ull, slot, l.name.size(), l.bitcode.size(), l.constants.size()};
+        mix(scope, sizeof scope);
+        for (const FunctionConstant& c : l.constants) {
+            mix(&c.index, sizeof c.index);
+            mix(&c.bits, sizeof c.bits);
+            mix(c.more, sizeof c.more);
+        }
+    }
+}
+
+void assignConstants(air_constant_value* values, unsigned count, const FunctionConstants& supplied) {
+    for (const FunctionConstant& f : supplied) {
+        for (unsigned i = 0; i < count; ++i) {
+            if (values[i].index != f.index) continue;
+            values[i].bits = f.bits;
+            for (unsigned j = 0; j < 3; ++j) values[i].more[j] = f.more[j];
+            values[i].supplied = true;
+        }
+    }
+}
+
 bool translate(const void* bitcode, size_t size, Translation& t, std::string* why, const FunctionConstants& supplied, const KnownBuffer* known = nullptr, bool splitGrid = false) {
     if (t.timing) ++t.timing->attempts;
     t.mem = ralloc_context(nullptr);
@@ -662,6 +690,10 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             for (uint8_t b : l.bitcode) key = (key ^ b) * 0x100000001b3ull;
             for (char ch : l.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
         }
+        mixLinkAssignments([&key](const void* data, size_t length) {
+            const auto* bytes = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < length; ++i) key = (key ^ bytes[i]) * 0x100000001b3ull;
+        });
         key ^= size;
         if (splitLocals()) key ^= kSplitLocalsTag;
         translatedAgain(key, t);
@@ -674,9 +706,17 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         // and the constants the linked functions' modules declare that this one does not: a pipeline's constants are
         // its functions' (VFX's vfx::curves::spline::filled_* read kCurveFunctionConstantSpline_FillRule, which the
         // fragment function that links them never declares)
-        for (const LinkedFunction& l : tLinked) {
+        std::vector<air_constant_scope> scopes;
+        for (size_t slot = 0; slot < tLinked.size(); ++slot) {
+            const auto& l = tLinked[slot];
             air_constant_value* more = nullptr;
             const unsigned numMore = air_module_function_constants(mem, l.bitcode.data(), l.bitcode.size(), &more);
+            if (l.scoped) {
+                if (scopes.empty()) scopes.resize(tLinked.size());
+                assignConstants(more, numMore, l.constants);
+                scopes[slot] = {more, numMore};
+                continue;
+            }
             for (unsigned j = 0; j < numMore; j++) {
                 bool have = false;
                 for (unsigned i = 0; i < numConstants && !have; i++) have = constants[i].index == more[j].index;
@@ -685,14 +725,11 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
                 constants[numConstants++] = more[j];
             }
         }
-        for (const FunctionConstant& f : supplied) {
-            for (unsigned i = 0; i < numConstants; i++) {
-                if (constants[i].index == f.index) {
-                    constants[i].bits = f.bits;
-                    for (unsigned m = 0; m < 3; m++) constants[i].more[m] = f.more[m];
-                    constants[i].supplied = true;
-                }
-            }
+        assignConstants(constants, numConstants, supplied);
+        // Assign legacy links only after reralloc has finished moving the
+        // common table. An explicitly empty scope stays empty.
+        for (size_t i = 0; i < scopes.size(); ++i) {
+            if (!tLinked[i].scoped) scopes[i] = {constants, numConstants};
         }
         air_to_nir_options options{};
         options.split_grid = splitGrid;
@@ -717,6 +754,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         for (const LinkedFunction& l : tLinked) linked.push_back(air_stitch_function{l.name.c_str(), l.bitcode.data(), l.bitcode.size()});
         options.linked = linked.empty() ? nullptr : linked.data();
         options.num_linked = unsigned(linked.size());
+        options.linked_constants = scopes.empty() ? nullptr : scopes.data();
         const char* error = nullptr;
         t.begin(Phases::Air);
         t.nir = air_to_nir(mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
@@ -1740,6 +1778,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
         mix(l.name.data(), l.name.size() + 1);
         mix(l.bitcode.data(), l.bitcode.size());
     }
+    mixLinkAssignments(mix);
     for (const FunctionConstant& c : constants) {
         mix(&c.index, sizeof(c.index));
         mix(&c.bits, sizeof(c.bits));
