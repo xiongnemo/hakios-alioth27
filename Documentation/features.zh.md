@@ -14,6 +14,7 @@ section 时，`tools/boards.py check` 拒绝它；`tools/boards.py status NAME` 
 | `cpufreq-epss` | `cpufreq { }` | 无 | `cpufreq=1` |
 | `ddr-rpmh` | `rpmh { }` | 无 | `ddr=1` 只观察；`ddr=2` 配合 `cpufreq=1` 投票 |
 | `battery-uefi` | 无 | 无 | `battery=1` |
+| `battery-fg-gen4` | `spmi { }` | `fuel-gauge { }`：`charge`、`info`、`charger`、`usb` | `battery=1` |
 | `buttons-pmic` | `spmi { }` | `buttons { }`：`pon`、`volume-up` | `buttons=1` |
 | `adsp` | `rpmh { }`；`ipc { }` | `adsp { }`：`firmware`、`memory`、`memory-size` | `adsp=1` |
 | `touch-goodix` | `pins { }`；`clocks { }`；`rpmh { }` | `touch { }`：`serial-engine`、`clocks`、`vote-register`、`votes`、`bus-pins`、`interrupt`、`reset`、`io-supply`、`analog-enable`、`vendor-pins`、`coordinates` | `touchscreen=1` |

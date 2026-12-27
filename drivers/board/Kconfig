@@ -121,6 +121,15 @@ config BATTERY_FROM_LOADER
 	  What Qualcomm's UEFI reports of the battery, read by the loader and given to Darwin's power source
 	  (board/battery.c, battery=1). Any phone whose UEFI has those protocols.
 
+config QCOM_FG_GEN4
+	bool "The battery through a PM8150B's fuel gauge"
+	default y
+	select QCOM_SPMI
+	help
+	  The charge, the voltage, the current and the charger's state, read (never written) through the SPMI arbiter where
+	  the board file's fuel-gauge { } names the PMIC's blocks, for a phone whose gauge is not behind the audio DSP
+	  (board/fuel_gauge.c, battery=1).
+
 config QCOM_THERMAL
 	bool "Temperatures (TSENS) and holding the processors and the panel back when hot"
 	default y

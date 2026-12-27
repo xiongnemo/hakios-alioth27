@@ -107,6 +107,8 @@ struct hakios_battery_state {
 	int32_t minutes_to_empty, minutes_to_full;
 };
 void hakios_battery_report(const struct hakios_battery_state *state);
+void hakios_battery_reporter(const char *name);  /* whose readings those are, for the log: said once, before the first */
+int hakios_battery_temperature(void);
 void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/board/net.h */
 void hakios_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
 void hakios_ddr_init(bool with_cpufreq); /* boot-arg ddr=: the memory's bandwidth, asked of RPMh (bsd/dev/board/ddr.c) */

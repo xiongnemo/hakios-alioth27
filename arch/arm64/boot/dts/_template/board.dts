@@ -15,6 +15,8 @@
 	// ddr-rpmh        memory bandwidth votes through RPMh (ddr=); needs rpmh { } in the SoC file
 	// battery-uefi    the battery as the firmware reports it to the loader (battery=1); needs uefi-charger in
 	// loader { }
+	// battery-fg-gen4 the battery through the fuel gauge of a PM8150B, read over SPMI (battery=1); needs fuel-gauge { },
+	// and spmi { } in the SoC file
 	// buttons-pmic    power and volume keys on the PMIC through the SPMI arbiter (buttons=1); needs buttons { },
 	// and spmi { } in the SoC file
 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
@@ -70,6 +72,17 @@
 		//                              // rtc@6000 of the PM8150 / PM8250 / PM8998 before it (0x060), on the slave its
 		//                              // PMIC is (qcom,pmk8350@0: 0)
 		// name = "the PMK8350's RTC";  // for the log
+	// };
+
+	// The fuel gauge of the charger's PMIC, for the feature "battery-fg-gen4": a phone whose tree has a qcom,fg-gen4
+	// node (a PM8150B's qpnp,fg), not a qcom,battery-charger behind the audio DSP. Read, never written
+	// (board/fuel_gauge.c). Peripherals as in buttons { }.
+	// fuel-gauge {
+		// charge = <0x240>;            // qcom,fg-batt-soc@4000, on the slave its PMIC is (qcom,pm8150b@2: 2)
+		// info = <0x241>;              // qcom,fg-batt-info@4100
+		// charger = <0x210>;           // the charger's (qcom,qpnp-smb5) qcom,chgr@1000
+		// usb = <0x213>;               // ... and its qcom,usb@1300
+		// name = "the PM8150B's fuel gauge"; // for the log
 	// };
 
 	// The port's own partition on the phone's storage: the one partition the kernel may write (ufs_write=1),

@@ -19,7 +19,8 @@
 	// fb_alioth_flip defaults off. The generic clock-enabling path stays disabled on this board.
 	// cpufreq-epss: the loader's firmware leaves the big cores at the bottom row of their table (16.5's log of this
 	// phone); cpufreq=1 asks for more, thermal=2 holds it back when hot.
-	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss";
+	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss",
+	           "battery-fg-gen4";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -84,6 +85,15 @@
 	rtc {
 		peripheral = <0x060>;
 		name = "the PM8150's RTC";
+	};
+
+	// The PM8150B's fuel gauge and charger (SID 2), as the 16.5 port reads them on this phone. No audio DSP is needed.
+	fuel-gauge {
+		charge = <0x240>;
+		info = <0x241>;
+		charger = <0x210>;
+		usb = <0x213>;
+		name = "the PM8150B's fuel gauge";
 	};
 
 	// The tables, from 16.5's log of this phone: the A55s to 1804 MHz, the three A77s to 2419, the prime one to 3187

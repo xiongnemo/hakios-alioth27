@@ -33,6 +33,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void hakios_fuel_gauge_init(void);       /* bsd/dev/board/fuel_gauge.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -102,6 +103,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_BATTERY_FROM_LOADER) {
 		hakios_battery_init();  /* boot-arg battery=1: the charger's state, from the loader */
+	}
+	if (CONFIG_QCOM_FG_GEN4) {
+		hakios_fuel_gauge_init();  /* boot-arg battery=1: the battery, from the PMIC's fuel gauge */
 	}
 	if (CONFIG_QCOM_UFS) {
 		hakios_ufs_init();  /* the phone's storage, read only */

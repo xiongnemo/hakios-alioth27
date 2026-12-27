@@ -20,6 +20,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Buttons | `buttons-pmic` / `buttons=1` | Listed (written 2026-12-26), not yet run on the phone; the same PMIC peripherals as the POCO F4 |
 | Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Listed (written 2026-12-26), not yet run on the phone. `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes; `touch { coordinates }` are the panel's pixels |
 | CPU speeds, heat | `cpufreq-epss`, `thermal { }` / `cpufreq=`, `thermal=` | Listed (written 2026-12-27), not yet run on the phone: `soc.dtsi` said the OSM's layout before, whose registers are not where this chip has them. `cpufreq=0` only reads |
+| Battery | `battery-fg-gen4` / `battery=1` | Listed (written 2026-12-27), not yet run on the phone: the PM8150B's fuel gauge read over SPMI, as the 16.5 port reads it. No temperature |
 | Brightness | `backlight { }` / `backlight=` | Not tried |
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Listed (written 2026-12-26), not yet run on the phone. `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |

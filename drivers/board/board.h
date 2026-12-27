@@ -68,6 +68,7 @@ enum {
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+	HAKIOS_HAS_BATTERY_FG_GEN4 = 1u << 23,  /* the battery through the fuel gauge of a PM8150B, over SPMI (board/fuel_gauge.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -247,6 +248,13 @@ struct hakios_board {
 		uint16_t peripheral;            /* its RTC_RW block: the seconds counter and its control register */
 		const char *name;               /* for the log: "the PMK8350's RTC" */
 	} rtc;
+
+	/* the fuel gauge of the charger's PMIC (board: fuel-gauge { }); peripherals as in buttons { } */
+	struct {
+		uint16_t charge, info;          /* the gauge's two: its charge, and its readings of voltage and current */
+		uint16_t charger, usb;          /* the charger's state, and the USB port's */
+		const char *name;               /* for the log: "the PM8150B's fuel gauge" */
+	} fuel_gauge;
 
 	/* the vibration motor's chip (board: haptic { }): which of the SoC's pins it is on, and this motor's calibration */
 	struct {

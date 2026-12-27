@@ -10,7 +10,8 @@
 	description = "Test phone, its parts wired otherwise";
 	soc = "soc-test";
 
-	features = "cpufreq-epss", "cpufreq-scmi", "ddr-rpmh", "buttons-pmic", "haptic-aw86927", "torch-pm8350c", "speaker-aw88261";
+	features = "cpufreq-epss", "cpufreq-scmi", "ddr-rpmh", "buttons-pmic", "haptic-aw86927", "torch-pm8350c", "speaker-aw88261",
+	           "battery-fg-gen4";
 
 	backlight {
 		type = "soft";
@@ -84,5 +85,14 @@
 	rtc {
 		peripheral = <0x260>;
 		name = "the PMX200's RTC";
+	};
+
+	// (its gauge and charger on two chips, no two of the four blocks where a PM8150B has them)
+	fuel-gauge {
+		charge = <0x350>;
+		info = <0x352>;
+		charger = <0x120>;
+		usb = <0x124>;
+		name = "the PMX300's fuel gauge";
 	};
 };

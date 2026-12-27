@@ -161,6 +161,8 @@ BOARD_SCHEMA = {
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
+    'fuel_gauge': {'charge': (int, True), 'info': (int, True), 'charger': (int, True), 'usb': (int, True),
+                   'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False)},
     'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'firmware_prefix': (str, False),
@@ -192,6 +194,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
      if '_' in key} | {key for key in CAMERA_SENSOR if '_' in key}, key=len, reverse=True)) + r')(?![\w(=])')
 # what a feature needs of the SoC file: a board cannot list a feature its SoC has no addresses for
 FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
+                 'battery-fg-gen4': ('spmi',),
                  'torch-pm8350c': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
@@ -214,6 +217,7 @@ FEATURE_BOOTARGS = {
     'cpufreq-epss': 'cpufreq=1',
     'ddr-rpmh': 'ddr=1 looks; ddr=2 with cpufreq=1 votes',
     'battery-uefi': 'battery=1',
+    'battery-fg-gen4': 'battery=1',
     'buttons-pmic': 'buttons=1',
     'adsp': 'adsp=1',
     'display-scan': 'fb_scan=1, the default',
@@ -237,6 +241,7 @@ FEATURE_BOOTARGS = {
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
+                          'battery-fg-gen4': 'fuel_gauge',
                           'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
@@ -829,6 +834,15 @@ def load(problems=None):
         if clock is not None and (not 0 < clock['peripheral'] <= 0xfff or clock['peripheral'] & 0xff == 0):
             problems.add(f'{rel} [rtc]', f'peripheral = {clock["peripheral"]:#x}: SPMI slave << 8 | the high byte of the '
                                          "RTC's registers (0x061: slave 0, registers 0x6100)")
+        gauge = data.get('fuel_gauge')
+        if gauge is not None:
+            blocks = {key: gauge[key] for key in ('charge', 'info', 'charger', 'usb')}
+            for key, block in blocks.items():
+                if not 0 < block <= 0xfff or block & 0xff == 0:
+                    problems.add(f'{rel} [fuel_gauge]', f'{key} = {block:#x}: SPMI slave << 8 | the high byte of the '
+                                                        "peripheral's registers (0x240: slave 2, registers 0x4000)")
+            if len(set(blocks.values())) != len(blocks):
+                problems.add(f'{rel} [fuel_gauge]', 'charge, info, charger and usb are four peripherals')
         adsp = data.get('adsp')
         if adsp is not None:
             if adsp['memory_size'] == 0 or adsp['memory_size'] & 0xfff:
@@ -1146,6 +1160,11 @@ def table_text(socs, boards):
         if clock:
             name = f', .name = {c_string(clock["name"])}' if 'name' in clock else ''
             out.append(f'\t\t.rtc = {{ .peripheral = {clock["peripheral"]:#05x}{name} }},')
+        gauge = board.get('fuel_gauge')
+        if gauge:
+            blocks = ', '.join(f'.{key} = {gauge[key]:#05x}' for key in ('charge', 'info', 'charger', 'usb'))
+            name = c_string(gauge.get('name', "the PMIC's fuel gauge"))
+            out.append(f'\t\t.fuel_gauge = {{ {blocks}, .name = {name} }},')
         motor = board.get('haptic')
         if motor:
             out.append(f'\t\t.haptic = {{ .sda = {motor["sda"]}, .scl = {motor["scl"]}, .reset = {motor["reset"]}, '

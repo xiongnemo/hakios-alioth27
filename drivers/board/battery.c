@@ -103,6 +103,14 @@ battery_snapshot(struct loader_battery *out)
 }
 
 static int battery_source_dsp;
+/* who hakios_battery_report() speaks for: the audio DSP's battery manager, or a fuel gauge the kernel reads itself */
+static const char *battery_reporter = "the audio DSP's battery manager";
+
+void
+hakios_battery_reporter(const char *name)
+{
+	battery_reporter = name;
+}
 
 /*
  * When the source in use last said something new (mach_absolute_time): the loader's cache when its polls or its
@@ -119,7 +127,7 @@ static uint32_t loader_polls, loader_sequence;  /* the cache's at the last whole
 static const char *
 battery_source_name(void)
 {
-	return battery_source_dsp ? "the audio DSP's battery manager" : "xnuloader's cache";
+	return battery_source_dsp ? battery_reporter : "xnuloader's cache";
 }
 
 /* nothing new from the source in use for BATTERY_QUIET_SECONDS, at `now` */
@@ -393,7 +401,7 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_design_uah, CTLFLAG_RD | CTLFLAG_LOCK
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_cycles, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_cycles, 0, "the battery's charge cycles (0 if unknown)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager");
+    &battery_source_dsp, 0, "1 when the values come from the audio DSP's battery manager, or a fuel gauge the kernel reads");
 
 void
 hakios_battery_report(const struct hakios_battery_state *b)
@@ -438,7 +446,7 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	HakiosBatteryReport(&told, sizeof(told));
 	lck_mtx_unlock(&battery_report_lock);
 	if (back) {
-		printf("battery: the audio DSP's battery manager speaks again: its readings are passed on again\n");
+		printf("battery: %s speaks again: its readings are passed on again\n", battery_reporter);
 	}
 	(void)battery_quiet();          /* (that it speaks again, if it had gone quiet) */
 }

@@ -1,0 +1,270 @@
+/*
+ * The fuel gauge's driver itself (drivers/board/fuel_gauge.c), run as a host program: the kernel's interfaces are
+ * workbench/fakekernel, the registers a model of the SoC's PMIC arbiter (spmi_model.h) with the gauge's and the
+ * charger's four blocks behind it, and what the driver hands on is caught here in place of board/battery.c.
+ *
+ *   fuel_gauge_driver_test SCENARIO      one scenario a process: the driver keeps what it found in statics
+ */
+#include <unistd.h>
+
+#include "fakekernel.h"
+
+extern char log_text[];
+
+#include "spmi_model.h"
+
+static struct spmi_peripheral charge_model, info_model, charger_model, usb_model;
+
+uint32_t hakios_test_rd(vm_offset_t address) { return spmi_model_rd(address); }
+void hakios_test_wr(vm_offset_t address, uint32_t value) { spmi_model_wr(address, value); }
+vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+
+static int bus_held;
+void hakios_spmi_lock(void) { bus_held++; }
+void hakios_spmi_unlock(void) { bus_held--; }
+
+#pragma GCC diagnostic ignored "-Wformat"
+#define KERNEL 1
+#define HAKIOS_MMIO_TEST 1
+#include "board/board.c"
+#include "board/fuel_gauge.c"
+
+static int failures_seen;
+#define CHECK(cond, ...) do { if (!(cond)) { failures_seen++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
+	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
+
+/* board/battery.c's side */
+static struct hakios_battery_state told;
+static unsigned times_told, times_looked;
+static const char *reporter;
+void hakios_battery_report(const struct hakios_battery_state *state) { told = *state; times_told++; }
+void hakios_battery_reporter(const char *name) { reporter = name; }
+int hakios_battery_temperature(void) { times_looked++; return -273; }
+
+static void
+bytes(struct spmi_peripheral *p, uint8_t reg, uint8_t low, uint8_t high)
+{
+	p->reg[reg] = low;
+	p->reg[reg + 1] = high;
+}
+
+/* a phone: 50 %, 4003.8 mV, 250 mA out of the battery, nothing plugged in; another system's channels first */
+static void
+phone(const char *name)
+{
+	const struct hakios_board *b;
+
+	board = name;
+	boot_args = "battery=1";
+	b = hakios_board();
+	if (b == NULL) {
+		return;
+	}
+	spmi.core = b->spmi.core;
+	spmi.cnfg = b->spmi.cnfg;
+	spmi.channels = b->spmi.channels;
+	spmi.ee = b->spmi.ee;
+	spmi.observer = b->spmi.observer + 0x10000 * spmi.ee;
+	charge_model.id = b->fuel_gauge.charge;
+	info_model.id = b->fuel_gauge.info;
+	charger_model.id = b->fuel_gauge.charger;
+	usb_model.id = b->fuel_gauge.usb;
+	spmi_channel(3, &charge_model, 5);
+	spmi_channel(7, &charge_model, spmi.ee);
+	spmi_channel(9, &info_model, spmi.ee);
+	spmi_channel(11, &charger_model, spmi.ee);
+	spmi_channel(12, &usb_model, 5);        /* (read through another system's channel: reading is anybody's) */
+	bytes(&charge_model, 0x09, 128, 128);
+	bytes(&info_model, 0xa0, 0x20, 0x80);
+	bytes(&info_model, 0xa2, 0x00, 0x02);
+}
+
+static void
+no_write(void)
+{
+	CHECK(spmi.writes == 0 && spmi.denied == 0 && charge_model.writes + info_model.writes + charger_model.writes + usb_model.writes == 0,
+	    "the driver wrote to the PMIC (%u writes, %u refused)", spmi.writes, spmi.denied);
+	CHECK(spmi.elsewhere == 0, "the driver read or wrote where nothing of the arbiter is (%u)", spmi.elsewhere);
+	CHECK(bus_held == 0, "the bus given back as often as it was taken (%d)", bus_held);
+}
+
+/* ---- scenarios ---------------------------------------------------------------------------------- */
+
+static void
+reads_the_battery(void)
+{
+	phone("phone-keys");
+	CHECK(fg_find(), "found: %s", log_text);
+	CHECK(logged("the PMX300's fuel gauge on channels 7 and 9, the charger on 11, the USB port on 12"), "said: %s", log_text);
+	CHECK(reporter != NULL && strcmp(reporter, "the PMX300's fuel gauge") == 0, "whose readings they are");
+	CHECK(fg_poll(true) && times_told == 1, "a reading handed on");
+	CHECK(told.size == sizeof(told) && told.percent_hundredths == 5000, "the charge: %d", told.percent_hundredths);
+	CHECK(told.voltage_uv == 4003896, "the voltage: %d", told.voltage_uv);
+	CHECK(told.current_ua == -249999, "out of the battery is less than 0: %d", told.current_ua);
+	CHECK(told.temperature_hundredths == -27300, "the temperature is not known: %d", told.temperature_hundredths);
+	CHECK(told.present == 1 && told.external == 0 && told.status == 2, "there, no charger, giving charge: %d %d %d", told.present,
+	    told.external, told.status);
+	CHECK(logged("battery: 50% (raw 0x80), 4003 mV, -249 mA, battery 1, charger 0, status 2"), "said: %s", log_text);
+	no_write();
+}
+
+/* the ends of the vendor's scale: only 255 is full, only 0 is empty */
+static void
+the_scale(void)
+{
+	static const struct { uint8_t raw; int percent; } points[] = { { 0, 0 }, { 1, 1 }, { 2, 1 }, { 128, 50 }, { 253, 98 }, { 254, 99 }, { 255, 100 } };
+
+	phone("phone-keys");
+	CHECK(fg_find(), "found");
+	for (unsigned i = 0; i < sizeof(points) / sizeof(points[0]); i++) {
+		bytes(&charge_model, 0x09, points[i].raw, points[i].raw);
+		CHECK(fg_poll(false) && told.percent_hundredths == points[i].percent * 100, "%u is %d: %d", points[i].raw, points[i].percent,
+		    told.percent_hundredths);
+	}
+	no_write();
+}
+
+/* a small charge current: 16 bits with a sign. Taken as 15, 0xffe8 is a discharge of 16 A (seen on the K40, 16.5) */
+static void
+charging(void)
+{
+	static const struct { uint8_t state; int status; } states[] = { { 0, 3 }, { 1, 1 }, { 3, 1 }, { 4, 1 }, { 5, 4 }, { 6, 3 }, { 7, 3 }, { 0xf3, 1 } };
+
+	phone("phone-keys");
+	bytes(&info_model, 0xa2, 0xe8, 0xff);
+	usb_model.reg[0x10] = 0x10;
+	CHECK(fg_find(), "found");
+	for (unsigned i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+		charger_model.reg[0x06] = states[i].state;
+		CHECK(fg_poll(false) && told.external == 1 && told.status == states[i].status, "state %#x is %d: %d", states[i].state,
+		    states[i].status, told.status);
+		CHECK(told.current_ua == 11718, "11.7 mA into the battery: %d", told.current_ua);
+	}
+	usb_model.reg[0x10] = 0xef;             /* the port's other bits say nothing of a plug */
+	CHECK(fg_poll(false) && told.external == 0 && told.status == 2, "pulled out: %d %d", told.external, told.status);
+	no_write();
+}
+
+/* the gauge writes a new charge between the two bytes' reads: not a charge, and nothing is handed on */
+static void
+copies_differ(void)
+{
+	phone("phone-keys");
+	bytes(&charge_model, 0x09, 128, 127);
+	CHECK(fg_find() && !fg_poll(true) && times_told == 0, "not handed on");
+	CHECK(logged("its two copies differ (1 of 1 reads)") && times_looked == 1, "said, and looked at for quiet: %s", log_text);
+	no_write();
+}
+
+/* one dropped transfer is asked again; two in a row are a reading missed, not a charge of 0 */
+static void
+dropped(void)
+{
+	phone("phone-keys");
+	CHECK(fg_find(), "found");
+	spmi.drop_reads = 1;
+	CHECK(fg_poll(false) && told.percent_hundredths == 5000, "asked again");
+	times_told = 0;
+	spmi.drop_reads = 2;
+	CHECK(!fg_poll(true) && times_told == 0 && logged("the transfer was dropped"), "not handed on: %s", log_text);
+	no_write();
+}
+
+/* the port not answering for once does not pull the charger out; the charger not answering is no charge going in */
+static void
+silent_charger(void)
+{
+	phone("phone-keys");
+	usb_model.reg[0x10] = 0x10;
+	charger_model.reg[0x06] = 3;
+	CHECK(fg_find() && fg_poll(false) && told.external == 1 && told.status == 1, "charging");
+	usb_model.silent = true;
+	CHECK(fg_poll(false) && told.external == 1 && told.status == 1, "still plugged in: %d %d", told.external, told.status);
+	charger_model.silent = true;
+	CHECK(fg_poll(false) && told.external == 1 && told.status == 3, "not charging, as far as is known: %d", told.status);
+	no_write();
+}
+
+/* no battery: the readings of nothing are not taken for a voltage */
+static void
+no_battery(void)
+{
+	phone("phone-keys");
+	info_model.reg[0x07] = 0x02;
+	CHECK(fg_find() && fg_poll(false) && told.present == 0 && told.voltage_uv == 0 && told.current_ua == 0, "%d %d %d", told.present,
+	    told.voltage_uv, told.current_ua);
+	no_write();
+}
+
+/* a tree whose charger has no channel: the gauge alone is read */
+static void
+gauge_alone(void)
+{
+	phone("phone-keys");
+	spmi.map[11] = spmi.map[12] = 0;
+	CHECK(fg_find() && logged("the charger on -1, the USB port on -1"), "said: %s", log_text);
+	CHECK(fg_poll(false) && told.percent_hundredths == 5000 && told.external == 0 && told.status == 2, "the charge");
+	no_write();
+}
+
+static void
+no_gauge(void)
+{
+	phone("phone-keys");
+	spmi.map[9] = 0;
+	CHECK(!fg_find() && reporter == NULL && spmi.transfers == 0, "not read");
+	CHECK(logged("no channel of the arbiter is the PMX300's fuel gauge (0x350, 0x352)"), "said: %s", log_text);
+	no_write();
+}
+
+/* off without battery=1, and on a board that does not list it: not a read, not a word */
+static void
+off_when_not_asked(void)
+{
+	phone("phone-keys");
+	boot_args = "";
+	hakios_fuel_gauge_init();
+	boot_args = "battery=0";
+	hakios_fuel_gauge_init();
+	CHECK(spmi.transfers == 0 && log_text[0] == 0 && reporter == NULL, "said: %s", log_text);
+	no_write();
+}
+
+static void
+board_without(void)
+{
+	phone("phone-cmd");
+	hakios_fuel_gauge_init();
+	CHECK(spmi.transfers == 0 && log_text[0] == 0 && reporter == NULL, "said: %s", log_text);
+	no_write();
+}
+
+int
+main(int argc, char **argv)
+{
+	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "reads_the_battery", reads_the_battery }, { "the_scale", the_scale }, { "charging", charging },
+		{ "copies_differ", copies_differ }, { "dropped", dropped }, { "silent_charger", silent_charger },
+		{ "no_battery", no_battery }, { "gauge_alone", gauge_alone }, { "no_gauge", no_gauge },
+		{ "off_when_not_asked", off_when_not_asked }, { "board_without", board_without },
+	};
+
+	if (argc < 2) {
+		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
+			printf("%s\n", scenarios[i].name);
+		}
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
+		if (strcmp(argv[1], scenarios[i].name) == 0) {
+			if (freopen("/dev/null", "w", stdout) == NULL) {
+				return 2;
+			}
+			scenarios[i].run();
+			fprintf(stderr, "%-20s %s\n", argv[1], failures_seen ? "FAILED" : "ok");
+			return failures_seen ? 1 : 0;
+		}
+	}
+	fprintf(stderr, "no scenario %s\n", argv[1]);
+	return 2;
+}

@@ -69,12 +69,13 @@ global surfaces.
 
 | File | Part | Feature / boot argument | Portability |
 | --- | --- | --- | --- |
-| `bsd/dev/board/cpufreq.c` | CPU frequency through EPSS (SM8350 and later) or the OSM's firmware before it (SDM845 to SM8250). | `cpufreq-epss` / `cpufreq=1` | data (`cpufreq { }`) |
+| `bsd/dev/board/cpufreq.c` | CPU frequency through EPSS (SM8250 and later) or the OSM's firmware before it (SDM845 to SM8150). | `cpufreq-epss` / `cpufreq=1` | data (`cpufreq { }`) |
 | `bsd/dev/board/scmi_perf.c` | CPU performance levels and limits through SCMI. | `cpufreq-scmi` / `scmi-perf=1` | data (`scmi-perf { }`) |
 | `bsd/dev/board/ddr.c` | Memory bandwidth votes through RPMh. | `ddr-rpmh` / `ddr=` | data (`rpmh { }`), with the slot layout and BCM names of the 7-series |
 | `bsd/dev/board/bench.c` | Measurements: how fast the cores get at memory, how busy each core is. | — / `membench=`, `cpuload=` | any |
 | `bsd/dev/board/thermal.c` | Reads TSENS; holds CPU groups and the panel back when hot. | `thermal { }` / `thermal=` | data |
 | `bsd/dev/board/battery.c` | The battery as the UEFI's charger drivers report it to the loader. | `battery-uefi` / `battery=1` | any phone whose loader provides it |
+| `bsd/dev/board/fuel_gauge.c` | The battery through the fuel gauge of the charger's PMIC (a PM8150B's, the vendor's `qcom,fg-gen4`), over SPMI: the charge, the voltage, the current, the charger's state; read, never written, the temperature not known. | `battery-fg-gen4` / `battery=1` | data (`spmi { }`, `fuel-gauge { }`) |
 | `bsd/dev/board/cputop.c` | Which processes use the CPU (`cputop=S`). | — | any |
 
 The frequency table of a group is read as Linux's `qcom-cpufreq-hw.c` reads it for the source and the multiplier, up
@@ -212,6 +213,7 @@ says what each test covers and what it leaves out.
 | `board/rtc.c` | `rtc_driver_test.c` | the PMIC arbiter with a clock's block behind it |
 | `board/torch.c` | `torch_driver_test.c` | the PMIC arbiter with a flash module behind it |
 | `board/battery.c` | `battery_driver_test.c` | the page the loader writes the battery's state into |
+| `board/fuel_gauge.c` | `fuel_gauge_driver_test.c` | the PMIC arbiter with the gauge's and the charger's blocks behind it |
 | `board/haptic.c` | `haptic_driver_test.c` | the SoC's pins with an I2C chip on them |
 | `board/imu.c` | `imu_driver_test.c` | the SoC's pins with an LSM6DSO on them, or a BMI160 |
 | `board/speaker.c` | `speaker_driver_test.c` | the pins with two amplifiers, a configuration file |
