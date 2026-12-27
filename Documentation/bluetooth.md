@@ -40,7 +40,8 @@ What the bridge does when the two sides go at different speeds, or bluetoothd co
 
 ## Alioth (QCA6390)
 
-Off by default. An explicit `bt_step` takes precedence, even when zero. Step 1 inspects the board. Steps 2
+Off by default. Without an ordinary use yet: no device has been found, paired or listened to, and at 115200
+the UART is too slow for sound. An explicit `bt_step` takes precedence, even when zero. Step 1 inspects the board. Steps 2
 and 3 add clocks and UART loopback. Step 4 reads the ROM. Step 5 downloads both private files into RAM,
 checks the patched version and reads the address, then powers the controller down. Use
 `bt_step=5 bt_rx_byte=1 touchscreen=0 wifi=0` as the preliminary check. Keep `wifi_step` absent.
@@ -54,6 +55,11 @@ The full trial requires all of these arguments.
 ```
 bt=2 bt_handoff=1 bt_rx_byte=1 touchscreen=0 wifi=0
 ```
+
+With `bt_shared=1` as well, `touchscreen=1` and `wifi=1` may stay: these drivers change the clock controller's vote
+register under one lock and count who holds its shared bits (`drivers/board/gcc_votes.h`). Seen on the phone on
+28 December 2026: registered, both H4BC lines, bluetoothd one process to the end, Settings says On, no packet
+dropped. The K40's read does not take the cancel before the hand-over and is aborted, which the log says.
 
 The physical UART stays at 115200. The driver sets tag 2 in a private RAM copy to the loader's Bluetooth
 address and verifies the controller reports that same address. The hardware flow control, in-band wake
