@@ -72,6 +72,7 @@
  *   adreno_gov=N       K40 only, 0 keeps the boot clock, 1 requests a fixed row, 2 follows load (normal GPU service default).
  *                      Explicit modes 1 and 2 require alioth_gpu_guard=1 plus adreno_max and start at 305 MHz.
  *   adreno_frame=1    K40 load mode, use completed compositor GPU durations to step up and hold for 300 ms (board policy default, 0 disables).
+ *   adreno_frame_top=1  At verified 120 Hz on K40, let a slow compositor job request the thermal ceiling in load mode (off by default).
  *   gpu_log_hz=1     K40 with exact timings and GPU logging, report the last verified Hz per compositor job (0 if uncertain, off by default).
  *   adreno_max=1..5    limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth (board policy defaults to 5).
  *   adreno_touch=1    lets a real finger request the current thermal ceiling for 500 ms in load mode (off by default)
@@ -4957,6 +4958,13 @@ alioth_runtime_frame_requested(void)
 {
 	uint32_t enable = 0;
 	return PE_parse_boot_argn("adreno_frame", &enable, sizeof(enable)) ? enable == 1 : alioth_default_cap != 0;
+}
+
+static bool
+alioth_runtime_frame_top(void)
+{
+	uint32_t enable = 0;
+	return PE_parse_boot_argn("adreno_frame_top", &enable, sizeof(enable)) && enable == 1;
 }
 
 static bool

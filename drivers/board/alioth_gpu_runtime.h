@@ -13,7 +13,7 @@ static struct {
 	uint32_t fence, pending, completed, measured, last_request, last_level;
 	uint64_t ticks, at, report;
 	uint64_t touch_at;
-	bool sampled, tested, published, touch_enabled;
+	bool sampled, tested, published, touch_enabled, frame_top;
 } dvfs;
 
 /* The timing ring is shared by all clients. A tag is only valid for
@@ -102,11 +102,13 @@ alioth_runtime_start(const struct hakios_board *b)
 	}
 	dvfs.touch_enabled = mode == ALIOTH_GPU_LOAD && alioth_runtime_touch_requested();
 	alioth_frame_enabled = mode == ALIOTH_GPU_LOAD && gpu_exact && alioth_runtime_frame_requested();
+	dvfs.frame_top = alioth_frame_enabled && alioth_runtime_frame_top();
 	alioth_frame_log = alioth_runtime_log_hz();
 	dvfs.confirmed = 1;
 	dvfs.measured = gpu_opp.measured_hz;
 	__atomic_store_n(&dvfs_last_hz, dvfs.measured, __ATOMIC_RELEASE);
 	__atomic_store_n(&dvfs_armed, true, __ATOMIC_RELEASE);
+	if (dvfs.frame_top) printf("adreno_frame_top=1 enabled for verified 120 Hz compositor demand\n");
 	printf("alioth-dvfs: armed mode=%u max=%u bin=%u period_ms=%u boot_hz=%u\n",
 	    mode, cap, speed_bin, ALIOTH_GPU_PERIOD_MS, dvfs.measured);
 }
@@ -447,6 +449,7 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 	}
 	struct alioth_gpu_load load = {
 		.frame = alioth_gpu_frame_slow(peak, hz),
+		.frame_top = dvfs.frame_top && hz == 120,
 		.touch = touched,
 		.submitted = gpu_fence != dvfs.fence, .pending = done != gpu_fence,
 		.pending_full = dvfs.pending && (int32_t)(done - dvfs.pending) < 0 && done != gpu_fence

@@ -1574,7 +1574,7 @@ enum clock_case {
 	CLOCK_MISMATCH, CLOCK_STUCK, CLOCK_NO_FLOOR, CLOCK_PANIC, CLOCK_RESET_MUX, CLOCK_RESET_COUNT, CLOCK_STALE, CLOCK_LATE, CLOCK_PREFILLED, CLOCK_RING, CLOCK_UNREAD, CLOCK_FLOW, CLOCK_TOUCH, CLOCK_WRAP, CLOCK_WRAP_BAD, CLOCK_SWEEP,
 	CLOCK_RECOUNT, CLOCK_RECOUNT_WRONG, CLOCK_NO_DONE, CLOCK_RECOUNT_TIMEOUT, CLOCK_COUNTER_BUSY,
 	CLOCK_RESET_RECOUNT, CLOCK_FLOOR_COUNT,
-	CLOCK_FRAME, CLOCK_FRAME_HOT, CLOCK_FRAME_120, CLOCK_FRAME_OFF, CLOCK_FRAME_STALL, CLOCK_FRAME_FIXED
+	CLOCK_FRAME, CLOCK_FRAME_HOT, CLOCK_FRAME_120, CLOCK_FRAME_OFF, CLOCK_FRAME_STALL, CLOCK_FRAME_FIXED, CLOCK_FRAME_TOP
 };
 static struct {
 	enum clock_case scenario;
@@ -1630,10 +1630,10 @@ runtime_clock_write(vm_offset_t address, uint32_t value)
 		    (*reg(GCC + GCC_DEBUG_MUX) & 0x3ff) == GCC_DEBUG_MUX_GPUCC, "measure the 3D core");
 		bool fast = n == 1 && which != CLOCK_FLOOR && which != CLOCK_MISMATCH;
 		uint32_t count = counts[fast][i != 0];
-		if (which == CLOCK_SWEEP) {
+		if (which == CLOCK_SWEEP || which == CLOCK_FRAME_TOP) {
 			static const uint32_t khz[] = { 0, 305000, 400000, 490000, 587000, 670000 };
 			unsigned ticks = i ? 4096 : 512;
-			count = (uint32_t)((uint64_t)khz[sweep[n-1]] * (ticks * 10 + 35) / 192000) - 1;
+			count = (uint32_t)((uint64_t)khz[which == CLOCK_FRAME_TOP ? (n == 1 ? 5 : 1) : sweep[n-1]] * (ticks * 10 + 35) / 192000) - 1;
 		}
 		if (n == 1 && which == CLOCK_STALE && !i) count = counts[0][0];
 		if (n == 1 && which == CLOCK_STUCK) count = counts[1][0];
@@ -1664,6 +1664,7 @@ runtime_clock_write(vm_offset_t address, uint32_t value)
 	    "one four-word request per bell, no retries");
 	if (at > HFI_RING_WORDS - 4 || n > limit) return;
 	unsigned level = which == CLOCK_SWEEP ? sweep[n-1] : n == 1 && which != CLOCK_FLOOR ? 2 : 1;
+	if (which == CLOCK_FRAME_TOP && n == 1) level = 5;
 	CHECK(ring[at] == (((5u + n) << 20) | 0x41eu) && ring[at + 1] == 1 &&
 	    ring[at + 2] == level && ring[at + 3] == 255, "runtime request %u for level %u", n, level);
 	if (which == CLOCK_PANIC) {
@@ -1799,6 +1800,49 @@ static void dvfs_trace_fixed(void) { clock_trace(true, true, true, true); }
 static void dvfs_trace_off(void) { clock_trace(false, true, true, false); }
 static void dvfs_trace_no_log(void) { clock_trace(false, true, false, true); }
 static void dvfs_trace_inexact(void) { clock_trace(false, false, true, true); }
+
+/* The same input at 60 Hz, on an ordinary 120 Hz boot, or after an
+ * explicit frame opt-out cannot produce the experimental 1 -> 5 vote. */
+static void
+frame_boost(const char *args, bool fast, unsigned expected)
+{
+	uint32_t *scratch = gpu_hfi_start_args(args);
+	if (failures) return;
+	uint32_t *done = &scratch[GPU_FENCE_AT / 4];
+	speed_bin = 2;
+	cmd_model = true;
+	cmd_us = 0;
+	clock_test.scenario = expected == 5 ? CLOCK_FRAME_TOP : CLOCK_FRAME;
+	observe_write = runtime_clock_write;
+	observe_read = runtime_clock_read;
+	alioth_runtime_start(hakios_board());
+	gpu_opp_service(true);
+	gpu_fence = *done = 1;
+	CHECK(runtime_clock_tick(250) == 50 && !clock_test.bells && !dvfs.touch_enabled, "no speculative start");
+	alioth_panel_fast = fast;
+	cmd_us = 253000;
+	alioth_frame_tag(2, true);
+	gpu_fence = *done = 2;
+	cmd_us = 264000;
+	alioth_frame_done(2, fast ? 96000 : 192000);
+	CHECK(alioth_frame_submit() && dvfs.confirmed == expected && clock_test.bells == (unsigned)(expected > 1) &&
+	    !dvfs.policy.locked, "one verified vote on the next compositor submission, if eligible");
+	CHECK(logged("adreno_frame_top=1 enabled") == dvfs.frame_top && !dvfs.touch_enabled, "independent switches");
+	if (expected == 5) {
+		CHECK(dvfs.measured >= 669500000 && dvfs.measured < 670500000 && clock_test.counts[0] == 2,
+		    "top row requires both count windows");
+		*reg(0x0c2650c0) = 0;
+		runtime_clock_tick(300);
+		CHECK(dvfs.policy.locked && dvfs.confirmed == 1 && clock_test.bells == 2,
+		    "lost sensor overrides the hold at the ceiling");
+	}
+}
+
+static void dvfs_top(void) { frame_boost("gpu=1 adreno_frame_top=1", true, 5); }
+static void dvfs_top_60(void) { frame_boost("gpu=1 adreno_frame_top=1", false, 2); }
+static void dvfs_top_default(void) { frame_boost("gpu=1", true, 2); }
+static void dvfs_top_off(void) { frame_boost("gpu=1 adreno_frame=0 adreno_frame_top=1", true, 1); }
+static void dvfs_top_bad(void) { frame_boost("gpu=1 adreno_frame_top=2", true, 2); }
 
 static void dvfs_default(void) { service_run("gpu=1", true); }
 static void dvfs_disabled(void) { service_run("gpu=1 adreno_gov=0", false); }
@@ -2429,6 +2473,9 @@ main(int argc, char **argv)
 		{ "hfi_repeat_ok", hfi_repeat_ok }, { "hfi_repeat_late", hfi_repeat_late },
 		{ "hfi_repeat_unread", hfi_repeat_unread }, { "hfi_repeat_drained", hfi_repeat_drained },
 		{ "hfi_repeat_panic", hfi_repeat_panic },
+		{ "dvfs_top", dvfs_top }, { "dvfs_top_60", dvfs_top_60 },
+		{ "dvfs_top_default", dvfs_top_default }, { "dvfs_top_off", dvfs_top_off },
+		{ "dvfs_top_bad", dvfs_top_bad },
 		{ "dvfs_trace", dvfs_trace }, { "dvfs_trace_fixed", dvfs_trace_fixed },
 		{ "dvfs_trace_off", dvfs_trace_off }, { "dvfs_trace_no_log", dvfs_trace_no_log },
 		{ "dvfs_trace_inexact", dvfs_trace_inexact },

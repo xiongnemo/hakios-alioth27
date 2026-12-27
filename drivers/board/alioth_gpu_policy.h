@@ -36,6 +36,7 @@ struct alioth_gpu_load {
 	bool pending_full;      /* work outstanding since before this interval */
 	bool touch;             /* fresh physical input, explicitly requested */
 	bool frame;             /* new compositor work at least 60% of a refresh */
+	bool frame_top;         /* optional 120 Hz response, never a demand on its own */
 };
 
 struct alioth_gpu_policy {
@@ -178,7 +179,9 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 		if (elapsed && frame && hot <= ALIOTH_GPU_POLICY_CLEAR) {
 			p->frame_ms = now_ms;
 		}
-		if (touch) {
+		/* Skip intermediate votes only for a fresh, qualifying job.
+		 * A hold, a pending queue or a busy sample alone cannot do it. */
+		if (touch || (elapsed && frame && load->frame_top)) {
 			p->low_ms = p->idle_ms = 0;
 			want = p->ceiling;
 		} else if (elapsed && (frame || load->pending_full || load->busy_pct >= 80)) {
