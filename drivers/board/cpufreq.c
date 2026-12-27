@@ -482,7 +482,7 @@ static bool park_wanted;
 #define GOV_DOWN_LOOKS          4
 #define GOV_ROWS                40
 /*
- * And while the interface moves -- a finger on the screen, or a frame shown (hakios_cpufreq_hint(): the touch driver's
+ * And while the interface moves -- a finger on the screen, or a frame shown (hakios_cpufreq_input and hakios_cpufreq_hint: the touch driver's
  * samples, the display's swaps) in the last GOV_HINT_MS -- no governed group below GOV_HINT_PCT of its top speed. By
  * load alone a frame's work came in bursts of a few milliseconds every 8.3, half the look busy or less, and the governor
  * held the big cores at 691-806 MHz between gestures and well into each: on the home screen's pages a frame in six
@@ -490,6 +490,10 @@ static bool park_wanted;
  * (tour warm2, 25.11). Up at the next look (PARK_MS) after the hint, down as before once the hints stop.
  */
 #define GOV_HINT_MS             200
+/* cpu_sparse=1 (alioth): a second frame at 25 fps or faster starts a
+ * burst. Leave isolated 100 ms updates to the load governor. */
+#define GOV_BURST_MS            40
+static uint64_t gov_burst_span, gov_frame_at;
 /*
  * The top speed itself: the Control Center opened and closed for 120 s, the floor changed every 10 s in the same boot
  * (sysctl, tour govab, 27.11): at 100 % 62.1 frames a second and 11 seconds of 41 under 55; at 80 % 59.9 and 19 of 52 --
@@ -535,6 +539,13 @@ gov_set(struct gov_group *g, uint32_t row)
 		ask_row(g->base, (uint32_t)(g - gov), row);
 		g->row = row;
 	}
+}
+
+static bool
+gov_alioth(const struct hakios_board *b)
+{
+	return b->name && !strcmp(b->name, "alioth") && b->soc && !strcmp(b->soc, "sm8250") &&
+	       b->cpufreq.block == HAKIOS_CPUFREQ_EPSS;
 }
 
 /* the groups the kernel has every core of: their tables, and the governor on (cpufreq=1 has raised them) */
@@ -587,13 +598,59 @@ gov_start(void)
 		printf("cpufreq: group %u (cores %#x) by its load: %u rows, %u to %u MHz; %u MHz at least while the interface moves\n", d,
 		    g->cores, g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000);
 	}
+	if (gov_on && gov_alioth(board)) {
+		uint32_t sparse = 0;
+
+		if (PE_parse_boot_argn("cpu_sparse", &sparse, sizeof(sparse)) && sparse == 1) {
+			uint64_t span;
+
+			nanoseconds_to_absolutetime(GOV_BURST_MS * NSEC_PER_MSEC, &span);
+			os_atomic_store(&gov_burst_span, span, release);
+			tell("cpufreq: cpu_sparse=1 frame gap <= %u ms, input immediate, hint %u ms\n", GOV_BURST_MS, GOV_HINT_MS);
+		}
+	}
 }
 
-/* The interface moves: a touch sample, a frame shown (see GOV_HINT_MS). Any context but an interrupt's; cheap. */
+/* A delayed writer must not shorten a newer hint or rewind the frame clock. */
+static uint64_t
+gov_stamp(uint64_t *stamp, uint64_t now)
+{
+	uint64_t old;
+
+	do {
+		old = os_atomic_load(stamp, relaxed);
+	} while (now > old && !os_atomic_cmpxchg(stamp, old, now, relaxed));
+	return old;
+}
+
+/* Input keeps its immediate hint, independently of compositor traffic. */
+void hakios_cpufreq_input(void);
+void
+hakios_cpufreq_input(void)
+{
+	gov_stamp(&gov_hint_at, mach_absolute_time());
+}
+
+static void
+gov_frame(uint64_t now)
+{
+	uint64_t span = os_atomic_load(&gov_burst_span, acquire);
+
+	if (span) {
+		uint64_t prev = gov_stamp(&gov_frame_at, now);
+
+		if (!prev || now <= prev || now - prev > span) {
+			return;
+		}
+	}
+	gov_stamp(&gov_hint_at, now);
+}
+
+/* Keep the display entry point, including its original behaviour on other boards. */
 void
 hakios_cpufreq_hint(void)
 {
-	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
+	gov_frame(mach_absolute_time());
 }
 
 /*

@@ -402,6 +402,70 @@ look(uint32_t big_busy)
 	gov_look(busy_of);
 }
 
+/* Run the governor one look at a time. Use synthetic timestamps for the
+ * frame cadence so a busy host cannot change the pass/fail boundary. */
+static void
+panel_governor(const char *model, const char *args)
+{
+	phone(model, 8);
+	boot_args = "cpufreq=1 cpu_gov=0 park_small=0";
+	hakios_cpufreq_init();
+	boot_args = args;
+	gov_start();
+	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+}
+
+static void
+sparse_frames(void)
+{
+	panel_governor("alioth", "cpu_sparse=1");
+	CHECK(gov_burst_span && logged("cpu_sparse=1"), "sparse policy starts");
+	uint64_t ms;
+	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &ms);
+	for (unsigned n = 1; n <= 10; ++n) {
+		gov_frame(n * 100 * ms);
+		look(0);
+	}
+	CHECK(!gov_hint_at && !gov[1].row && !gov[2].row, "ten isolated frames keep no floor");
+	gov_frame(1041 * ms);
+	CHECK(!gov_hint_at, "41 ms remains sparse");
+	gov_frame(1081 * ms);
+	CHECK(gov_hint_at == 1081 * ms, "40 ms starts a burst");
+	gov_frame(1097 * ms);
+	gov_frame(1082 * ms);
+	CHECK(gov_hint_at == 1097 * ms && gov_frame_at == gov_hint_at, "16 ms renews, stale frame ignored");
+	gov_frame(1197 * ms);
+	CHECK(gov_hint_at == 1097 * ms, "isolated frame neither renews nor cancels");
+	gov_frame_at = gov_hint_at = 0;
+	hakios_cpufreq_input();
+	look(0);
+	CHECK(gov_hint_at && !gov_frame_at && gov[1].row == 8 && gov[2].row == 6, "input has no frame gate");
+	gov_hint_at = 0;
+	hakios_cpufreq_hint();
+	CHECK(!gov_hint_at && gov_frame_at, "the display uses the frame gate");
+	for (unsigned i = 0; i < GOV_DOWN_LOOKS; ++i) {
+		look(0);
+	}
+	look(100);
+	CHECK(gov[1].row == 8, "independent load demand still rises");
+}
+
+static void
+panel_default(void)
+{
+	panel_governor("alioth", "");
+	hakios_cpufreq_hint();
+	CHECK(!gov_burst_span && gov_hint_at, "first frame boosts by default");
+}
+
+static void
+panel_other_board(void)
+{
+	panel_governor("phone-cmd", "cpu_sparse=1");
+	hakios_cpufreq_hint();
+	CHECK(!gov_burst_span && gov_hint_at, "other boards keep their frame hint");
+}
+
 /* each group the kernel has all of is governed, said with its table */
 static void
 governor_starts(void)
@@ -640,6 +704,7 @@ main(int argc, char **argv)
 		{ "governor_not_asked", governor_not_asked }, { "governor_held_back", governor_held_back }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },
 		{ "nothing_to_park", nothing_to_park },
+		{ "sparse_frames", sparse_frames }, { "panel_default", panel_default }, { "panel_other_board", panel_other_board },
 	};
 
 	if (argc < 2) {

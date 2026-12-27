@@ -176,7 +176,7 @@ count_fingers(uint32_t type, uint32_t finger)
 	}
 }
 
-extern void hakios_cpufreq_hint(void);         /* board/cpufreq.c */
+extern void hakios_cpufreq_input(void);         /* board/cpufreq.c */
 
 /* Publish only the timestamp inside the kernel. The reader can
  * hold the GPU lock and must not take the input queue's lock. */
@@ -194,7 +194,7 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 {
 	struct hakios_touch *t;
 
-	hakios_cpufreq_hint();          /* (the interface is about to move: board/cpufreq.c GOV_HINT_MS) */
+	hakios_cpufreq_input();          /* (the interface is about to move: board/cpufreq.c GOV_HINT_MS) */
 
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {

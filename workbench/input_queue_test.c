@@ -22,7 +22,8 @@ void loader_return(void) { returned++; }
 void hakios_adreno_stop(void) { gpu_stopped++; }
 /* (what the queue calls of other drivers: the governor's hint as the interface moves, and kern.hakios.restart_phone's
  * modem stop and PSCI reset -- none of which is under test here) */
-void hakios_cpufreq_hint(void) { }
+static unsigned cpu_inputs;
+void hakios_cpufreq_input(void) { cpu_inputs++; }
 void hakios_mpss_stop(void) { }
 void hakios_sdx55_stop(void) { }
 void psci_system_reset(void) { }
@@ -134,6 +135,7 @@ panel_hint(void)
 	CHECK(take(got, 1) == 1 && moved > down && moved == got[0].time, "motion refreshes the hint");
 	hakios_touch_post(HAKIOS_TOUCH_UP, 0, 1, 1);
 	CHECK(!inject(HAKIOS_TOUCH_MOVE, 0, 2, 2) && hakios_alioth_touch_at() == moved, "no refresh on lift or replay");
+	CHECK(cpu_inputs == 9, "the CPU sees all input immediately, including keys and replays: %u", cpu_inputs);
 	CHECK(!logged("tl: "), "hint does not turn on tracing");
 }
 
