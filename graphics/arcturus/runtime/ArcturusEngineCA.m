@@ -2315,6 +2315,8 @@ struct hm_spec_note {
 	unsigned _canaryCount;
 	uint64_t _commitSeq;                     /* (metal_canary) this process's commits, in order */
 	BOOL _wasHeld;                           /* (metal_canary) its commit was held for an event */
+	struct hm_shot **_shots;                 /* (metal_shots) taken in it, written as it completes */
+	unsigned _shotCount, _shotCb, _shotEncoders, _shotDraws;
 }
 - (instancetype)initWithHakiosQueue:(ArcturusCommandQueue *)queue;
 - (void)hakiosCanaryNote:(id)buffer offset:(uint64_t)offset stage:(unsigned)stage index:(unsigned)index;
@@ -2376,6 +2378,7 @@ struct hm_spec_note {
  */
 @interface ArcturusRenderCommandEncoder : _MTLCommandEncoder {
 	unsigned _flowEncoder;
+	unsigned _shotEncoder, _shotDrawn;         /* (metal_shots) its number in the command buffer from 1, and its draws */
 	ArcturusCommandBuffer *_commandBuffer;   /* not retained: the base class retains it until -endEncoding */
 	arcturus_engine_cb *_sub;                      /* a parallel encoder's sub-encoder: its own core command buffer, which
 	                                             * the parallel encoder appends in creation order; NULL otherwise */
@@ -3439,6 +3442,8 @@ hm_color_init(void)
 		}
 	});
 }
+
+#include "shots.h"
 
 /* Read only the first 64 units of a label or function name. Never call -description on application objects. */
 static void
@@ -7969,6 +7974,38 @@ static unsigned hm_completed_out_of_order;              /* completions that came
 	}
 }
 
+/* (metal_shots) whether this command buffer's draws are taken one by one, or its passes */
+- (BOOL)hakiosShotDraws { return hm_shots == 2 && _shotCb >= hm_shot_from && _shotCb <= hm_shot_to; }
+
+/* (metal_shots) a new shot of this command buffer, or NULL; ENCODER is its encoder's number, 0 for one not numbered yet */
+- (struct hm_shot *)hakiosShot:(unsigned *)encoder
+{
+	struct hm_shot **grown, *s;
+
+	if (hm_shots == 2 && (_shotCb < hm_shot_from || _shotCb > hm_shot_to)) return NULL;
+	if (*encoder == 0) *encoder = ++_shotEncoders;
+	s = calloc(1, sizeof(*s));
+	grown = s != NULL ? realloc(_shots, (_shotCount + 1) * sizeof(*_shots)) : NULL;
+	if (grown == NULL) {
+		free(s);
+		return NULL;
+	}
+	_shots = grown;
+	_shots[_shotCount++] = s;
+	s->enc = *encoder;
+	s->draw = ++_shotDraws;
+	hm_shot_say(s, "shot cb=%u encoder=%u n=%u\n", _shotCb, s->enc, s->draw);
+	return s;
+}
+
+- (void)hakiosShotsWrite
+{
+	for (unsigned k = 0; k < _shotCount; k++) hm_shot_write(_shots[k], _shotCb);
+	free(_shots);
+	_shots = NULL;
+	_shotCount = 0;
+}
+
 /* at completion, before the handlers: the same bytes again */
 - (void)hakiosCanaryCheck
 {
@@ -8069,6 +8106,8 @@ hm_touch_lat_on(void)
 	}
 	_queue = [queue retain];
 	_cb = arcturus_engine_cb_new([queue hakiosQueue]);
+	hm_shot_setup();
+	if (hm_shots) _shotCb = __atomic_add_fetch(&hm_shot_cbs, 1, __ATOMIC_RELAXED);
 	if (hm_fps_on() || hm_timeline_on() || hm_touch_lat_on()) {
 		_createdAt = hm_now();
 	}
@@ -10059,6 +10098,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		}
 	}
 	if (_canaryCount != 0) [self hakiosCanaryCheck];
+	if (_shotCount != 0) [self hakiosShotsWrite];
 
 	[self error];   /* built now, on the completing thread, so that a handler reading -error gets the sentence */
 	/* the events this buffer signals, now that its work is done: before its handlers, which may read them */
@@ -13137,6 +13177,40 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_set_indirect(cb, [(ArcturusBuffer *)indirectArgs hakiosBuffer], (uint64_t)indirectOffset);
 	}
 	if (note.decision && hm_passlog_active()) arcturus_engine_cb_note_selection(cb, note.pipeline, note.variant, note.decision);
+	struct hm_shot *shot = hm_shots == 2 && [_commandBuffer hakiosShotDraws] ? [_commandBuffer hakiosShot:&_shotEncoder] : NULL;
+	if (shot != NULL) {
+		hm_shot_say(shot, "draw %s primitive=%u start=%u count=%u instances=%u base_instance=%u base_vertex=%d index=%d index_offset=%llu "
+			    "cull=%u winding=%u viewport=%s%g,%g,%g,%g scissor=%s%u,%u,%u,%u\n", arcturus_engine_program_name(program), (unsigned)primitive,
+			    (unsigned)start, (unsigned)count, (unsigned)instances, (unsigned)baseInstance, (int)baseVertex,
+			    indexBuffer != nil ? (int)indexType : -1, (unsigned long long)indexOffset, _pass.cull_mode, _pass.winding,
+			    _hasViewport ? "" : "none:", (double)_viewport.x, (double)_viewport.y, (double)_viewport.width, (double)_viewport.height,
+			    _hasScissor ? "" : "none:", _scissor.x, _scissor.y, _scissor.width, _scissor.height);
+		if (indexBuffer != nil) hm_shot_bytes(shot, (id<MTLBuffer>)indexBuffer, indexOffset, "index", 0);
+		for (unsigned i = 0; i < _vsHighest; i++) hm_shot_bytes(shot, (id<MTLBuffer>)_vsBuffers[i], _vsOffsets[i], "vs", i);
+		for (unsigned i = 0; i < _fsHighest; i++) hm_shot_bytes(shot, (id<MTLBuffer>)_fsBuffers[i], _fsOffsets[i], "fs", i);
+		for (unsigned i = 0; i < _fsHighestTexture; i++) {
+			char info[160];
+
+			if (_fsTexPtr[i] == NULL) continue;
+			arcturus_engine_texture_color_info(_fsTexPtr[i], info, sizeof(info));
+			hm_shot_say(shot, "view in%u %s\n", i, info);
+			hm_shot_image(shot, [(ArcturusDevice *)[self device] hakiosDevice], cb, _fsTexPtr[i], 0, 0, "in", i);
+		}
+		for (unsigned i = 0; i < _fsHighestSampler; i++) {
+			const uint32_t *w = _fsSampPtr[i] != NULL ? arcturus_engine_sampler_words(_fsSampPtr[i]) : NULL;
+
+			if (w != NULL) hm_shot_say(shot, "sampler %u %08x %08x %08x %08x\n", i, w[0], w[1], w[2], w[3]);
+		}
+		for (unsigned i = 0; i < 8; i++) {
+			const unsigned load = i ? _pass.more[i - 1].load_action : _pass.load_action, store = i ? _pass.more[i - 1].store_action : _pass.store_action;
+			const double *clear = i ? _pass.more[i - 1].clear_color : _pass.clear_color;
+			char info[160];
+
+			if ((i ? _pass.more[i - 1].texture : _pass.color0) == NULL) continue;
+			arcturus_engine_program_color_info(program, i, info, sizeof(info));
+			hm_shot_say(shot, "target %u load=%u store=%u clear=%g,%g,%g,%g %s\n", i, load, store, clear[0], clear[1], clear[2], clear[3], info);
+		}
+	}
 	const double coreBegan = hm_fps_on() ? hm_now() : 0;
 	if (indexBuffer != nil) {
 		drawn = arcturus_engine_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
@@ -13160,6 +13234,20 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		return;
 	}
 	hm_spend_clears(&_pass);   /* the fills are recorded: the pass's later draws load what they left */
+	_shotDrawn++;
+	if (shot != NULL) [self hakiosShotTargets:shot count:8];
+}
+
+/* (metal_shots) the first COUNT colour attachments as they are now */
+- (void)hakiosShotTargets:(struct hm_shot *)shot count:(unsigned)count
+{
+	arcturus_engine_device *device = [(ArcturusDevice *)[self device] hakiosDevice];
+	arcturus_engine_cb *cb = [self hakiosCb];
+
+	hm_shot_image(shot, device, cb, _pass.color0, _pass.color0_level, _pass.color0_slice, "out", 0);
+	for (unsigned i = 1; i < count; i++) {
+		hm_shot_image(shot, device, cb, _pass.more[i - 1].texture, _pass.more[i - 1].level, _pass.more[i - 1].slice, "out", i);
+	}
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
@@ -13392,6 +13480,14 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 					 (unsigned)[_resolveFrom[i] width], (unsigned)[_resolveFrom[i] height], 0) != 0) {
 			hm_print("refused: the resolve of colour attachment %u: %s\n", i, arcturus_engine_error());
 			arcturus_engine_cb_refuse([self hakiosCb], arcturus_engine_error());
+		}
+	}
+	if (hm_shots != 0 && ![_commandBuffer hakiosShotDraws] && arcturus_engine_cb_error([self hakiosCb])[0] == '\0') {
+		struct hm_shot *shot = [_commandBuffer hakiosShot:&_shotEncoder];
+
+		if (shot != NULL) {
+			hm_shot_say(shot, "pass draws=%u last=%s\n", _shotDrawn, _pipeline != nil ? arcturus_engine_program_name([_pipeline hakiosProgram]) : "-");
+			[self hakiosShotTargets:shot count:1];
 		}
 	}
 	/* the bindings were handed to arcturus-engine at each draw, which holds them until the GPU is done */

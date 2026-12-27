@@ -132,6 +132,14 @@ texture planning or allocation. With `metal_fps` the `msaa: maximum`
 line reports the cap. Verify the multisample resolve, stencil, depth,
 tile reload and sample-position cases together.
 
+### A process's pictures, step by step
+
+`metal_shots=PROCESS` keeps colour attachment 0 as each render pass of that process left it, one file a pass beside its
+shader cache (`shot-CB-ENCODER-N.bin`), for `init/to_bench.c` to hand to the host. `metal_shots_cb=FROM[-TO]` takes the
+command buffers of those numbers draw by draw instead: the bound buffers' bytes, the fragment textures and samplers, and
+every colour attachment after each draw. A copy after a draw ends the pass, so keep the process out of tiles beside it:
+`metal_fb=sysmem:PROCESS`. Off without the boot-arg; the files hold the process's own pictures and stay local.
+
 ### Icon rendering diagnostics
 
 On alioth, `metal_compat=iconservicesagent:0x00` records the unmodified
