@@ -33,7 +33,8 @@ every pixel is black), and a tap or the button lights it again at the slider's l
 
 CoreBrightness has no panel it recognises here, so the library takes the two properties in `setProperty:forKey:`
 and answers them in `copyPropertyForKey:`. The kernel is the single source of truth: every process sees the same
-values, and the slider follows the light when brightness is automatic.
+values, and the slider follows the light when brightness is automatic. It also says that the brightness can be set
+(`CBBrightnessControlAvailable`): without that answer iOS 27's Control Center does not let its slider move.
 
 ## Boot arguments
 

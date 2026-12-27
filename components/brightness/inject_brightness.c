@@ -15,6 +15,12 @@
  *   set DisplayBrightnessAuto      hw.backlight.auto
  *   copy DisplayBrightness         the light on the panel now (it moves when the brightness is automatic)
  *   copy DisplayBrightnessAuto     the kernel's switch
+ *   copy CBBrightnessControlAvailable   yes: there is a panel, and the kernel moves it. iOS 27's Control Center asks
+ *                                  (through BackBoardServices and backboardd) before its slider moves at all, and
+ *                                  SpringBoard too; CoreBrightness knows no panel here and answers nothing, which is no
+ *
+ * iOS 27's backboardd sets DisplayBrightness to a dictionary, { Brightness = the number, Commit, CommitType }; the client
+ * and earlier systems to the number itself. Both are taken.
  *
  * so the kernel decides, and every process sees the same values. Nothing else is touched. A method that is
  * not there, or whose types are not the expected ones, is left alone and said so on standard error. A class
@@ -88,6 +94,14 @@ key_is(CFTypeRef key, CFStringRef name)
 	return key != NULL && CFGetTypeID(key) == CFStringGetTypeID() && CFEqual(key, name);
 }
 
+/* DisplayBrightness as it is set: the number, or the dictionary it is in */
+static CFTypeRef
+brightness_in(CFTypeRef value)
+{
+	return value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Brightness")) : value;
+}
+
 static void
 trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 {
@@ -100,7 +114,7 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 	if (key != NULL && CFGetTypeID(key) == CFStringGetTypeID()) {
 		CFStringGetCString((CFStringRef)key, k, sizeof(k), kCFStringEncodingUTF8);
 	}
-	if (number_of(value, &number)) {
+	if (number_of(key_is(key, CFSTR("DisplayBrightness")) ? brightness_in(value) : value, &number)) {
 		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s = %g\n", process, class_names[which], what, k, number);
 	} else {
 		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s%s\n", process, class_names[which], what, k,
@@ -115,6 +129,9 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 {
 	double number;
 
+	if (key_is(key, CFSTR("DisplayBrightness"))) {
+		value = brightness_in(value);
+	}
 	if (!number_of(value, &number)) {
 		return;
 	}
@@ -155,6 +172,9 @@ from_kernel(CFTypeRef key)
 			return NULL;
 		}
 		return CFRetain(value ? kCFBooleanTrue : kCFBooleanFalse);
+	}
+	if (key_is(key, CFSTR("CBBrightnessControlAvailable"))) {
+		return CFRetain(kCFBooleanTrue);        /* (this library does nothing where the kernel has no backlight) */
 	}
 	return NULL;
 }

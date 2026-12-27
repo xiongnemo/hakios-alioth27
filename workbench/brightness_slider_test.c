@@ -39,24 +39,27 @@ typedef uint32_t CFStringEncoding;
 typedef const void *CFTypeRef, *CFAllocatorRef;
 typedef enum { kCFNumberFloatType = 5, kCFNumberDoubleType = 6 } CFNumberType;
 
-enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING };
+enum { TYPE_BOOLEAN = 1, TYPE_NUMBER, TYPE_STRING, TYPE_DICTIONARY };
 struct test_cf {
 	CFTypeID type;
 	double number;                  /* a boolean's value, a number's */
-	const char *string;
+	const char *string;             /* a string's text; a dictionary's one key */
+	const struct test_cf *held;     /* ... and what is under it */
 };
-typedef const struct test_cf *CFStringRef, *CFBooleanRef, *CFNumberRef;
+typedef const struct test_cf *CFStringRef, *CFBooleanRef, *CFNumberRef, *CFDictionaryRef;
 
 #define kCFAllocatorDefault     NULL
 #define kCFStringEncodingUTF8   0x08000100
-#define CFSTR(s)                ((CFStringRef)&(const struct test_cf){ TYPE_STRING, 0, (s) })
-static const struct test_cf true_object = { TYPE_BOOLEAN, 1, NULL }, false_object = { TYPE_BOOLEAN, 0, NULL };
+#define CFSTR(s)                ((CFStringRef)&(const struct test_cf){ TYPE_STRING, 0, (s), NULL })
+static const struct test_cf true_object = { TYPE_BOOLEAN, 1, NULL, NULL }, false_object = { TYPE_BOOLEAN, 0, NULL, NULL };
 #define kCFBooleanTrue          (&true_object)
 #define kCFBooleanFalse         (&false_object)
 
 static CFTypeID CFBooleanGetTypeID(void) { return TYPE_BOOLEAN; }
 static CFTypeID CFNumberGetTypeID(void) { return TYPE_NUMBER; }
 static CFTypeID CFStringGetTypeID(void) { return TYPE_STRING; }
+static CFTypeID CFDictionaryGetTypeID(void) { return TYPE_DICTIONARY; }
+static const void *CFDictionaryGetValue(CFDictionaryRef d, const void *key) { return strcmp(d->string, ((const struct test_cf *)key)->string) == 0 ? d->held : NULL; }
 static CFTypeID CFGetTypeID(CFTypeRef object) { return ((const struct test_cf *)object)->type; }
 static Boolean CFBooleanGetValue(CFBooleanRef b) { return b->number != 0; }
 static CFTypeRef CFRetain(CFTypeRef object) { return object; }
@@ -414,6 +417,37 @@ scenario_not_a_number(void)
 	CHECK(*sysctl_value("hw.backlight.level") == 640, "a slider that is -NaN: level %d", *sysctl_value("hw.backlight.level"));
 }
 
+/* iOS 27's backboardd: the level in a dictionary; one without it, or with no number there, tells the kernel nothing */
+static void
+scenario_dictionary(void)
+{
+	struct test_cf *v = number(0.37), level = { TYPE_DICTIONARY, 0, "Brightness", v }, commit = { TYPE_DICTIONARY, 0, "Commit", kCFBooleanTrue },
+	    text = { TYPE_DICTIONARY, 0, "Brightness", CFSTR("bright") };
+	int writes;
+
+	set("DisplayBrightness", &level);
+	CHECK(*sysctl_value("hw.backlight.level") == 370, "from the dictionary: %d", *sysctl_value("hw.backlight.level"));
+	writes = sysctl_writes();
+	set("DisplayBrightness", &commit);
+	set("DisplayBrightness", &text);
+	set("DisplayBrightnessAuto", &level);
+	CHECK(sysctl_writes() == writes && *sysctl_value("hw.backlight.level") == 370, "the kernel told something else");
+	CFRelease(v);
+}
+
+/* asked whether the brightness can be set at all: yes, not CoreBrightness's nothing (Control Center's slider stays put on it) */
+static void
+scenario_available(void)
+{
+	for (int which = CLIENT; which <= SERVER; which++) {
+		copy_fn method = (copy_fn)classes[which].methods[1].imp;
+
+		their_copies = 0;
+		CHECK(method(the_client, sel_registerName("copyPropertyForKey:"), (id)(void *)CFSTR("CBBrightnessControlAvailable")) ==
+		    (id)(void *)kCFBooleanTrue && their_copies == 0, "class %d", which);
+	}
+}
+
 /* the switch of Auto-Brightness, as a boolean or a number; another key, or no number, tells the kernel nothing */
 static void
 scenario_auto(void)
@@ -471,6 +505,8 @@ main(int argc, char **argv)
 		{ "hooked", scenario_hooked },
 		{ "level", scenario_level },
 		{ "not_a_number", scenario_not_a_number },
+		{ "dictionary", scenario_dictionary },
+		{ "available", scenario_available },
 		{ "auto", scenario_auto },
 		{ "copy", scenario_copy },
 	};
