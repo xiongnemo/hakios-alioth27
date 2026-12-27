@@ -120,6 +120,18 @@ lowering and ir3_nir_post_finalize), `ir3_ms` (ir3_compile_shader_nir) and `asm_
 `other_ms` includes cache I/O, waiting for an identical request, metadata and result packing. A retry without
 a preamble increases `attempts` and contributes to the same totals. Cache hits have zero attempts.
 
+### Multisampling on alioth
+
+Chip 0x06050002 advertises support for up to four samples per pixel.
+One- and two-sample requests still allocate one and two samples respectively.
+Use `metal_max_samples=2` to restore the two-sample cap. Other chips retain
+a two-sample cap unless `metal_max_samples=4` is supplied. The existing
+local test file `/private/var/tmp/hakios-max-samples` takes precedence
+when it holds a valid 2 or 4. The device picks its limit once, before any
+texture planning or allocation. With `metal_fps` the `msaa: maximum`
+line reports the cap. Verify the multisample resolve, stencil, depth,
+tile reload and sample-position cases together.
+
 ### Small local arrays
 
 The alioth chip (0x06050002) splits eligible arrays by default. Use

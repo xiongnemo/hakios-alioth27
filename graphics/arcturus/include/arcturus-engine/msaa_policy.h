@@ -15,10 +15,11 @@ static inline unsigned hm_msaa_option(const char *word, unsigned fallback)
 	return fallback;
 }
 
-/* Four is opt-in. A valid local override wins over the boot argument. */
-static inline unsigned hm_msaa_limit(const char *boot, const char *file)
+/* The measured A650 can store and resolve four samples. On other chips
+ * retain the previous two-sample limit. A valid local override wins. */
+static inline unsigned hm_msaa_limit(uint32_t chip, const char *boot, const char *file)
 {
-	return hm_msaa_option(file, hm_msaa_option(boot, 2));
+	return hm_msaa_option(file, hm_msaa_option(boot, chip == 0x06050002u ? 4u : 2u));
 }
 
 /* Maps asks for four even with the two-sample limit. Keep its compatibility path,

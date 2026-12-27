@@ -8,14 +8,14 @@
 #include <initializer_list>
 
 TEST(msaa_caps_do_not_convert_unsupported_counts_to_two) {
-    CHECK_EQ(hm_msaa_limit(nullptr, nullptr), 2u);
-    CHECK_EQ(hm_msaa_limit("", ""), 2u);
-    CHECK_EQ(hm_msaa_limit("2", "4\n"), 4u);
-    CHECK_EQ(hm_msaa_limit("4", "2\r\n"), 2u);
-    CHECK_EQ(hm_msaa_limit("2", "4x"), 2u);
-    CHECK_EQ(hm_msaa_limit("4", "22"), 4u);
-    CHECK_EQ(hm_msaa_limit("40", "0"), 2u);
-    CHECK_EQ(hm_msaa_limit("4", ""), 4u);
+    CHECK_EQ(hm_msaa_limit(0, nullptr, nullptr), 2u);
+    CHECK_EQ(hm_msaa_limit(0, "", ""), 2u);
+    CHECK_EQ(hm_msaa_limit(0, "2", "4\n"), 4u);
+    CHECK_EQ(hm_msaa_limit(0, "4", "2\r\n"), 2u);
+    CHECK_EQ(hm_msaa_limit(0, "2", "4x"), 2u);
+    CHECK_EQ(hm_msaa_limit(0, "4", "22"), 4u);
+    CHECK_EQ(hm_msaa_limit(0, "40", "0"), 2u);
+    CHECK_EQ(hm_msaa_limit(0, "4", ""), 4u);
     for (unsigned limit : {2u, 4u}) {
         for (unsigned asked : {1u, 2u}) {
             CHECK(hm_supports_samples(limit, asked));
@@ -30,17 +30,32 @@ TEST(msaa_caps_do_not_convert_unsupported_counts_to_two) {
     }
 }
 
+TEST(msaa_alioth_reports_and_allocates_the_same_default) {
+    constexpr uint32_t id = 0x06050002u;
+    for (uint32_t chip : {0u, 0x06030500u, 0x06050001u, id, 0x06050003u}) {
+        const unsigned expected = chip == id ? 4u : 2u;
+        CHECK_EQ(hm_msaa_limit(chip, nullptr, nullptr), expected);
+        CHECK_EQ(hm_msaa_limit(chip, "", ""), expected);
+        CHECK_EQ(hm_msaa_limit(chip, "40", "8"), expected);
+        CHECK_EQ(hm_msaa_limit(chip, "2", nullptr), 2u);
+        CHECK_EQ(hm_msaa_limit(chip, "4", nullptr), 4u);
+        CHECK_EQ(hm_msaa_limit(chip, "2", "4\n"), 4u);
+        CHECK_EQ(hm_msaa_limit(chip, "4", "2\r\n"), 2u);
+    }
+}
+
 // The diagonal in the 64x64 BGRA8 resolve test passes through both 2x sample
 // locations. Claiming 4x while allocating 2x loses all the intermediate pixels.
 // Check the plan and GPU allocation here. The on-device probe 9ms checks coverage.
-TEST(msaa_four_sample_opt_in_reaches_the_heap_plan_and_gpu_allocation) {
+TEST(msaa_sample_limit_reaches_the_heap_plan_and_gpu_allocation) {
     arcturus_engine_device* d = arcturus_engine_open_fake();
     CHECK(d != nullptr);
     if (d == nullptr) return;
     const unsigned usage = ARCTURUS_ENGINE_TEXTURE_USAGE_RENDER_TARGET;
     for (const char* cap : {"", "2", "4"}) {
-        const unsigned limit = hm_msaa_limit(cap, nullptr);
-        const unsigned expected = *cap ? unsigned(*cap - '0') : 2u;
+        const uint32_t chip = uint32_t(arcturus_engine_gpu_id(d));
+        const unsigned limit = hm_msaa_limit(chip, cap, nullptr);
+        const unsigned expected = *cap ? unsigned(*cap - '0') : (chip == 0x06050002u ? 4u : 2u);
         CHECK_EQ(hm_supports_samples(limit, 4), expected == 4);
         const unsigned samples = hm_target_samples(limit, 4);
         uint64_t planned = 0;

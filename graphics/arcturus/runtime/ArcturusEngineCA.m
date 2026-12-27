@@ -3347,7 +3347,7 @@ hm_passlog_emit(const char *line, void *unused)
 /* Read both switches once. A change takes effect on the next device, never between
  * heap sizing, creating a texture and compiling its pipeline (possibly asynchronously). */
 static unsigned
-hm_device_sample_limit(void)
+hm_device_sample_limit(uint32_t chip)
 {
 	char boot[8] = {0}, file[8] = {0};
 	hm_boot_arg_value("metal_max_samples=", boot, sizeof(boot));
@@ -3357,7 +3357,7 @@ hm_device_sample_limit(void)
 		close(fd);
 		if (n <= 0 || (size_t)n == sizeof(file) || memchr(file, '\0', (size_t)n) != NULL) file[0] = '\0';
 	}
-	return hm_msaa_limit(boot, file);
+	return hm_msaa_limit(chip, boot, file);
 }
 
 /* The stage timings follow the plug-in into the console even in apps whose stderr is /dev/null. */
@@ -3931,7 +3931,7 @@ hm_device_policy(uint32_t chip)
 			});
 		});
 	}
-	_hmMaxSamples = hm_device_sample_limit();
+	_hmMaxSamples = hm_device_sample_limit(chip);
 	_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#x)", arcturus_engine_chip_name(chip), chip];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
