@@ -51,6 +51,7 @@ said(const char *format, ...)
 #pragma GCC diagnostic ignored "-Wformat"
 LCK_MTX_DECLARE(hakios_rsc_lock, 0);       /* (board/soc.c's, which this test does not take in: the RPMh slots' lock) */
 #define printf said
+#include "board/board.c"
 #include "board/input.c"
 #undef printf
 #pragma GCC diagnostic pop
@@ -107,6 +108,42 @@ in_order(void)
 	/* a position past the panel is held at its edge */
 	hakios_touch_post(HAKIOS_TOUCH_DOWN, 1, 70000, 1u << 31);
 	CHECK(take(got, 1) == 1 && got[0].x == 65535 && got[0].y == 65535, "past the edge: %u, %u", got[0].x, got[0].y);
+}
+
+/* An activity hint identifies a panel event solely by the queue's existing clock. */
+static void
+panel_hint(void)
+{
+	struct hakios_touch got[8];
+
+	board = "alioth";
+	hakios_input_init();
+	CHECK(!hakios_alioth_touch_at(), "no activity at boot");
+	CHECK(!inject(HAKIOS_TOUCH_DOWN, 0, 0, 0) && !inject(HAKIOS_TOUCH_MOVE, 0, 1, 1), "posted from userspace");
+	hakios_touch_post(HAKIOS_BUTTON_DOWN, HAKIOS_BUTTON_LOCK, 0, 0);
+	hakios_touch_post(HAKIOS_BUTTON_UP, HAKIOS_BUTTON_LOCK, 0, 0);
+	hakios_touch_post(HAKIOS_TOUCH_UP, 0, 0, 0);
+	CHECK(take(got, 8) == 5 && !hakios_alioth_touch_at(), "only a real active contact can start the hint");
+	hakios_touch_post(HAKIOS_TOUCH_DOWN, 0, 0, 0);
+	uint64_t down = hakios_alioth_touch_at();
+	CHECK(take(got, 1) == 1 && down && down == got[0].time, "new contact uses its queue timestamp");
+	usleep(1000);
+	hakios_touch_post(HAKIOS_TOUCH_MOVE, 0, 1, 1);
+	uint64_t moved = hakios_alioth_touch_at();
+	CHECK(take(got, 1) == 1 && moved > down && moved == got[0].time, "motion refreshes the hint");
+	hakios_touch_post(HAKIOS_TOUCH_UP, 0, 1, 1);
+	CHECK(!inject(HAKIOS_TOUCH_MOVE, 0, 2, 2) && hakios_alioth_touch_at() == moved, "no refresh on lift or replay");
+	CHECK(!logged("tl: "), "hint does not turn on tracing");
+}
+
+static void
+other_panel(void)
+{
+	board = "phone-cmd";     /* same touch controller, another board */
+	hakios_input_init();
+	CHECK(hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U), "same controller");
+	hakios_touch_post(HAKIOS_TOUCH_DOWN, 0, 1, 1);
+	CHECK(!hakios_alioth_touch_at(), "no alioth hint on a different panel");
 }
 
 /* nobody reads: the queue keeps the newest 512, and a reader that comes later gets those */
@@ -334,6 +371,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "panel_hint", panel_hint }, { "other_panel", other_panel },
 		{ "in_order", in_order }, { "nobody_reads", nobody_reads }, { "written_samples", written_samples },
 		{ "five_fingers_end_the_run", five_fingers_end_the_run }, { "lifted_in_time", lifted_in_time },
 		{ "written_fingers_do_not_count", written_fingers_do_not_count }, { "latency_lines_on", latency_lines_on },

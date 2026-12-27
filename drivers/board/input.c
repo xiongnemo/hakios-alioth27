@@ -29,6 +29,7 @@
 #include <pexpert/pexpert.h>
 
 #include "kernel.h"
+#include "board.h"
 
 #define TOUCH_QUEUE     512             /* records; a power of two */
 
@@ -175,6 +176,17 @@ count_fingers(uint32_t type, uint32_t finger)
 
 extern void hakios_cpufreq_hint(void);         /* board/cpufreq.c */
 
+/* Publish only the timestamp inside the kernel. The reader can
+ * hold the GPU lock and must not take the input queue's lock. */
+static bool alioth_panel;
+static uint64_t alioth_touch_at;
+
+uint64_t
+hakios_alioth_touch_at(void)
+{
+	return __atomic_load_n(&alioth_touch_at, __ATOMIC_ACQUIRE);
+}
+
 static void
 touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
 {
@@ -188,6 +200,11 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	}
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
 	t->time = mach_absolute_time();
+	/* FT3658U reports DOWN and changed positions here. Key events, lifts
+	 * (including releases on read errors) and writes to the node do not count. */
+	if (alioth_panel && from_driver && (type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_MOVE)) {
+		__atomic_store_n(&alioth_touch_at, t->time, __ATOMIC_RELEASE);
+	}
 	if (latency_lines()) {
 		uint64_t ns;
 
@@ -328,7 +345,13 @@ static const struct cdevsw touch_cdevsw = {
 void
 hakios_input_init(void)
 {
+	const struct hakios_board *b = hakios_board();
 	int major = cdevsw_add(-1, &touch_cdevsw);
+
+	/* Before starting any input driver. A virtual pointer shares the
+	 * same posting function, so exclude boards that can have one. */
+	alioth_panel = b && b->name && !strcmp(b->name, "alioth") && b->soc && !strcmp(b->soc, "sm8250") &&
+	    (b->features & HAKIOS_HAS_TOUCH_FT3658U) && !(b->features & HAKIOS_HAS_VIRTIO);
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
