@@ -181,6 +181,14 @@ bt6390_stop_read(void)
 	return true;
 }
 
+static bool
+bt6390_fast_failed(const char *at)
+{
+	hakios_say("bt6390: new rate: stopped at \"%s\": s_irq=%#x m_irq=%#x status=%#x rx=%#x rfr=%#x\n", at, rd(SE(0x640)),
+	    rd(SE(0x610)), rd(SE(0x40)), rd(SE(0x804)), rd(SE(0x2ac)));
+	return false;
+}
+
 /* Switch only after the ROM is identified at 115200. Hold RFR not-ready
  * across the change and restart RX with hardware flow control. Recheck the
  * same ROM at the new rate before giving it a single byte of the patch. */
@@ -190,22 +198,26 @@ bt6390_fast(const struct bt6390_line *line)
 	const uint8_t change[] = { 1, 0x48, 0xfc, 1, line->code };
 	const uint8_t version[] = { 1, 0, 0xfc, 1, 0x19 };
 	uint8_t e[258];
-	if (!bt6390_live()) return false;
+	if (!bt6390_live()) return bt6390_fast_failed("clocks before");
 	bt6390_manual_rfr = rd(SE(0x2ac));
 	bt6390_fast_trial = true;
 	wr(SE(0x2ac), 0x80000002u);
-	if (rd(SE(0x2ac)) != 0x80000002u) return false;
-	if (!bt6390_write(change, sizeof(change))) return false;
+	if (rd(SE(0x2ac)) != 0x80000002u) return bt6390_fast_failed("RFR held");
+	if (!bt6390_write(change, sizeof(change))) return bt6390_fast_failed("command");
 	sleep_ms(10);
-	if (!bt6390_live()) return false;
-	if (!bt6390_stop_read()) return false;
+	if (!bt6390_live()) return bt6390_fast_failed("clocks after the command");
+	if (!bt6390_stop_read()) return bt6390_fast_failed("read not stopped");
 	unsigned words = rd(SE(0x804)) & 0x1ffffff;
-	if (words > ((rd(SE(0xe28)) >> 16) & 63)) return false;
+	if (words > ((rd(SE(0xe28)) >> 16) & 63)) return bt6390_fast_failed("FIFO count");
 	while (words--) (void)rd(SE(0x780));
 	rx_left = 0;
 	/* SM8250 GPLL0 even at 300 MHz times M/N, 16 samples/bit. */
 	const uint32_t rate[] = { saved_rcg[0], 0x2601, line->m, ~((uint32_t)line->n - line->m) & 0xffff, ~(uint32_t)line->n & 0xffff };
-	if (!bt6390_rate(rate) || !bt6390_live()) return false;
+	if (!bt6390_rate(rate)) {
+		hakios_say("bt6390: RCG cmd=%#x cfg=%#x m=%#x n=%#x d=%#x\n", rd(RCG(0)), rd(RCG(4)), rd(RCG(8)), rd(RCG(12)), rd(RCG(16)));
+		return bt6390_fast_failed("clock rate");
+	}
+	if (!bt6390_live()) return bt6390_fast_failed("clocks at the new rate");
 	wr(SE(0x48), 0x11);
 	wr(SE(0x4c), 0x11);
 	wr(SE(0x25c), 0);     /* CTS unmasked */
@@ -222,7 +234,7 @@ bt6390_fast(const struct bt6390_line *line)
 	sleep_ms(5);
 	for (unsigned i = 0; i < 16; i++, sleep_us(200)) {
 		words = rd(SE(0x804)) & 0x1ffffff;
-		if (words > ((rd(SE(0xe28)) >> 16) & 63)) return false;
+		if (words > ((rd(SE(0xe28)) >> 16) & 63)) return bt6390_fast_failed("FIFO count at the new rate");
 		for (; words; words--, noise++) (void)rd(SE(0x780));
 	}
 	rx_left = 0;
