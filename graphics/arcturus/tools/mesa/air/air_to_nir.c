@@ -2209,6 +2209,43 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    return NULL;
 }
 
+/* Library helpers may query a single axis without declaring an entry
+ * argument. Use the same values as the entry, including partial dispatches
+ * and the 32-lane matrix path. */
+bool
+air_grid_query(struct air_ctx *c, const struct air_inst *in, const char *name, bool *handled)
+{
+   static const struct { const char *name; enum air_sysval sv; bool axis; } queries[] = {
+      { "air.get_local_id.i32",    AIR_SV_THREAD_POS_TG,    true },
+      { "air.get_global_id.i32",   AIR_SV_THREAD_POS_GRID,  true },
+      { "air.get_local_size.i32",  AIR_SV_THREADS_PER_TG,   true },
+      { "air.get_global_size.i32", AIR_SV_THREADS_PER_GRID, true },
+      { "air.get_simdgroup_index_in_threadgroup.i16",     AIR_SV_SIMD_INDEX,    false },
+      { "air.get_dispatch_simdgroups_per_threadgroup.i16", AIR_SV_SIMDS_PER_TG, false },
+   };
+   *handled = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(queries); i++) {
+      if (strcmp(queries[i].name, name))
+         continue;
+      *handled = true;
+      bool axis = queries[i].axis;
+      if (c->nir->info.stage != MESA_SHADER_COMPUTE ||
+          in->base.type->kind != AIR_TYPE_INT || in->base.type->bits != (axis ? 32 : 16) ||
+          in->num_operands != (axis ? 2 : 1))
+         return air_error(c, "intrinsic: invalid compute query %s", name);
+      uint64_t dim = 0;
+      if (axis && (in->operands[1]->type->kind != AIR_TYPE_INT ||
+                   in->operands[1]->type->bits != 32 ||
+                   !air_const_uint(in->operands[1], &dim) || dim >= 3))
+         return air_error(c, "intrinsic: %s needs a constant axis from 0 to 2", name);
+      nir_def *v = load_sysval(c, queries[i].sv);
+      nir_def *r = axis ? nir_channel(&c->b, v, dim) : nir_u2u16(&c->b, v);
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
+   return true;
+}
+
 /* a system value cut or widened to the type the shader declared */
 static nir_def *
 fit(struct air_ctx *c, nir_def *def, const struct air_type *t)

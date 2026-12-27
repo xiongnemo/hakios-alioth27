@@ -3287,6 +3287,12 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return sincos_op(c, in);
 
    bool handled = false;
+   if (!strncmp(name, "air.get_", 8)) {
+      if (!air_grid_query(c, in, name, &handled))
+         return false;
+      if (handled)
+         return true;
+   }
    /* Resolve cross-lane operations before ordinary arithmetic. */
    if (!simd_op(c, in, &n, &handled))
       return false;

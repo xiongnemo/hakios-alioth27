@@ -2172,6 +2172,20 @@ TEST(linked_scope_separates_entry_and_visible_constants_in_both_stage_caches) {
     CHECK(rmdir(base) == 0);
 }
 
+TEST(compute_queries_follow_the_dispatch_grid_in_library_helpers) {
+    if (!hasCompiler()) return;
+    auto plain = checkAirKernel("grid_calls");
+    if (!plain) return;
+    auto bc = bitcodeOf("grid_calls");
+    std::string why;
+    auto split = compileAir(bc.data(), bc.size(), &why, {}, true);
+    CHECK(split != nullptr);
+    if (!split) return;
+    CHECK(plain->words != split->words);
+    CHECK(split->kernel.localSizeVariable);
+    CHECK(split->kernel.driverParamsOffsetVec4 >= 0);
+}
+
 TEST(dispatch_threads_compiles_global_grid_values_and_a_barrier_with_distinct_cache_variants) {
     if (!hasCompiler()) return;
     const auto bc = bitcodeOf("thread_grid");
