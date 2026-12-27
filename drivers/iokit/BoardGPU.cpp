@@ -68,7 +68,7 @@ void hakios_gpu_map_reason(char * out, unsigned room, bool no_page);
 void hakios_gpu_mapped(void);
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
-uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
+uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count, bool compositor);
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
@@ -2290,7 +2290,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		IOLockUnlock(gGPULock);
 		goto out;
 	}
-	request->fence = hakios_gpu_submit(addresses, words, count);
+	request->fence = hakios_gpu_submit(addresses, words, count, !fYields && proc_selfpid() == fPid);
 	/*
 	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
 	 * reset and given this submission again -- after a reset the ring is empty, so there is
@@ -2300,7 +2300,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (request->fence == 0 && !gGPUReported) {
 		gpuStopped("the ring is full");
 		if (!gGPUReported) {
-			request->fence = hakios_gpu_submit(addresses, words, count);
+			request->fence = hakios_gpu_submit(addresses, words, count, !fYields && proc_selfpid() == fPid);
 		}
 	}
 	if (request->fence == 0) {

@@ -22,6 +22,7 @@ enum {
 	ALIOTH_GPU_IDLE_MS = 100,
 	ALIOTH_GPU_LOW_MS = 150,
 	ALIOTH_GPU_COOL_MS = 500,
+	ALIOTH_GPU_FRAME_HOLD_MS = 300,
 	ALIOTH_GPU_TOUCH_MS = 500,
 	ALIOTH_GPU_POLICY_CLEAR = 550,
 	ALIOTH_GPU_POLICY_TRIP = 600,
@@ -34,12 +35,14 @@ struct alioth_gpu_load {
 	bool pending;           /* some work remains outstanding */
 	bool pending_full;      /* work outstanding since before this interval */
 	bool touch;             /* fresh physical input, explicitly requested */
+	bool frame;             /* new compositor work at least 60% of a refresh */
 };
 
 struct alioth_gpu_policy {
 	unsigned mode, max_level, ceiling, target;
 	bool sampled, locked;
 	uint64_t last_ms, sample_ms;
+	uint64_t frame_ms;      /* last slow compositor submission, 0 before the first */
 	unsigned idle_ms, low_ms, cool_ms;
 };
 
@@ -67,6 +70,21 @@ alioth_gpu_policy_init(struct alioth_gpu_policy *p, const struct hakios_board *b
 	p->max_level = p->ceiling = max_level;
 	p->target = 1;
 	return true;
+}
+
+/* A single buffer can leave little time for composition and scanout
+ * even with low utilisation over three refreshes. Reserve 40 percent
+ * for the rest of the frame. Use the clock of the verified panel. */
+static inline bool
+alioth_gpu_frame_slow(unsigned us, unsigned hz)
+{
+	return (hz == 60 || hz == 120) && us >= 600000u / hz;
+}
+
+static inline bool
+alioth_gpu_frame_held(const struct alioth_gpu_policy *p, uint64_t ms)
+{
+	return p->frame_ms && ms >= p->frame_ms && ms - p->frame_ms < ALIOTH_GPU_FRAME_HOLD_MS;
 }
 
 /* Report any monitor, transport, ACK, timeout or clock verification failure
@@ -121,11 +139,12 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 		return alioth_gpu_policy_fail(p);
 	}
 	const unsigned elapsed = p->sampled ? (unsigned)(now_ms - p->last_ms) : 0;
-	/* A touch at submission may precede the next scheduled tick. Allow an
+	/* A touch or measured frame at submission may precede the next scheduled tick. Allow an
 	 * immediate boost or thermal cut. Never count an interval twice. */
 	bool touch = p->mode == ALIOTH_GPU_LOAD && load->touch;
+	bool frame = p->mode == ALIOTH_GPU_LOAD && load->frame;
 	if (p->sampled && elapsed < ALIOTH_GPU_PERIOD_MS && hot < ALIOTH_GPU_POLICY_TRIP &&
-	    (!touch || !elapsed || confirmed == p->ceiling)) {
+	    (!(touch || frame) || !elapsed || confirmed == p->ceiling)) {
 		return confirmed;
 	}
 	if (p->sampled && p->sample_ms == s->time_ms) {
@@ -156,14 +175,21 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 		 * timestamps cannot make a whole interval of pending work idle.
 		 * Sustained light work drops one row, 100 ms idle goes to 1. */
 		want = confirmed;
+		if (elapsed && frame && hot <= ALIOTH_GPU_POLICY_CLEAR) {
+			p->frame_ms = now_ms;
+		}
 		if (touch) {
 			p->low_ms = p->idle_ms = 0;
 			want = p->ceiling;
-		} else if (elapsed && (load->pending_full || load->busy_pct >= 80)) {
+		} else if (elapsed && (frame || load->pending_full || load->busy_pct >= 80)) {
 			p->low_ms = p->idle_ms = 0;
 			if (want < p->max_level) {
 				want++;
 			}
+		} else if (alioth_gpu_frame_held(p, now_ms)) {
+			/* Hold alone cannot raise a vote. The thermal ceiling is
+			 * applied even on the first tick after a frame boost. */
+			p->low_ms = p->idle_ms = 0;
 		} else if (load->busy_pct < 30 && !load->pending) {
 			if (load->submitted || load->busy_pct) {
 				p->idle_ms = 0;

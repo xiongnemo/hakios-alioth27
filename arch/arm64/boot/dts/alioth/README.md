@@ -64,6 +64,19 @@ the final slumber reply. A missing change or a truncated log is inconclusive.
   500 ms after a physical finger goes down or moves. A new gesture can
   trigger a fresh sensor check on the next submission. Buttons, lifts and
   injected events never extend this window.
+* For a separate load trial, `adreno_frame=1` considers the longest
+  completed submission from backboardd since the previous sample. Leave
+  exact GPU timing enabled. An individual job using at least 60% of a
+  refresh can request one more row on the next compositor submission
+  or timer tick. This leaves room for other work in the same refresh.
+  The threshold is 10 ms at 60 Hz, 5 ms only after verified 120 Hz.
+  While the 300 ms hold is active, light load alone cannot lower the
+  rate. Heat can still lower it immediately. A hold alone cannot boost.
+  The trigger measures GPU execution, excluding time waiting in the
+  queue. It does not measure the presentation time of a whole frame.
+  Compare `frame_us`, `frame_hz` and `frame_hold` with the trace from
+  the same workload without this option. Check the two temperature
+  streams and every acknowledgement as in the ordinary load trial.
 * The hotter of the two GPU sensors sets the cap. At 60 °C the cap falls
   one row per sample. A ceiling can rise one row after 500 ms at or below
   55 °C. At 70 °C, invalid sensors or a gap over 200 ms the trial locks to

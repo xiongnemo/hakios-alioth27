@@ -1555,7 +1555,8 @@ enum clock_case {
 	CLOCK_SENSOR0, CLOCK_SENSOR1, CLOCK_REJECT, CLOCK_SILENT, CLOCK_ECHO,
 	CLOCK_MISMATCH, CLOCK_STUCK, CLOCK_NO_FLOOR, CLOCK_PANIC, CLOCK_RESET_MUX, CLOCK_RESET_COUNT, CLOCK_STALE, CLOCK_LATE, CLOCK_PREFILLED, CLOCK_RING, CLOCK_UNREAD, CLOCK_FLOW, CLOCK_TOUCH, CLOCK_WRAP, CLOCK_WRAP_BAD, CLOCK_SWEEP,
 	CLOCK_RECOUNT, CLOCK_RECOUNT_WRONG, CLOCK_NO_DONE, CLOCK_RECOUNT_TIMEOUT, CLOCK_COUNTER_BUSY,
-	CLOCK_RESET_RECOUNT, CLOCK_FLOOR_COUNT
+	CLOCK_RESET_RECOUNT, CLOCK_FLOOR_COUNT,
+	CLOCK_FRAME, CLOCK_FRAME_HOT, CLOCK_FRAME_120, CLOCK_FRAME_OFF, CLOCK_FRAME_STALL, CLOCK_FRAME_FIXED
 };
 static struct {
 	enum clock_case scenario;
@@ -1682,7 +1683,11 @@ runtime_clock(enum clock_case which)
 	struct gpu_opp_v1 boot = gpu_opp;
 	speed_bin = which == CLOCK_BAD_BIN ? 255 : 2;
 	alioth_hfi_watch = false;
-	boot_args = which == CLOCK_SWEEP ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=5" :
+	bool frame_case = which >= CLOCK_FRAME;
+	if (which == CLOCK_FRAME_OFF) gpu_exact = 0;
+	boot_args = which == CLOCK_FRAME_FIXED ? "alioth_gpu_guard=1 adreno_gov=1 adreno_max=2 adreno_frame=1" :
+	    frame_case ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=2 adreno_frame=1" :
+	    which == CLOCK_SWEEP ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=5" :
 	    which == CLOCK_TOUCH ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=2 adreno_touch=1" :
 	    (which == CLOCK_LOAD || which == CLOCK_FLOW) ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=2" :
 	    which == CLOCK_FLOOR ? "alioth_gpu_guard=1 adreno_gov=1 adreno_max=1" :
@@ -1711,7 +1716,87 @@ runtime_clock(enum clock_case which)
 		if (which == CLOCK_WRAP_BAD) dvfs.epoch.answer_end ^= 4;
 	}
 	if (which == CLOCK_COUNTER_BUSY) *reg(GCC + GCC_MEASURE_CTL) = MEASURE_RUN;
+	CHECK(alioth_frame_enabled == (frame_case && which != CLOCK_FRAME_OFF && which != CLOCK_FRAME_FIXED),
+	    "frame samples require load mode, exact time and opt in");
 	unsigned period = runtime_clock_tick(250);
+	if (which == CLOCK_FRAME_OFF) {
+		CHECK(!clock_test.bells && !logged("frame_us="), "inexact CP stamps cannot change the policy");
+		return;
+	}
+	if (alioth_frame_enabled) {
+		CHECK(period == 50 && !clock_test.bells, "baseline with no frame");
+		cmd_us = 100000;
+		alioth_frame_tag(3, true);
+		alioth_frame_done(3, 230400);
+		cmd_us = 145000;
+		alioth_frame_tag(4, true);
+		alioth_frame_done(4, 19200);
+		CHECK(!alioth_frame_peak(151), "a short job cannot refresh old demand");
+		alioth_frame_tag(5, true);
+		alioth_frame_done(5, 211200);
+		CHECK(alioth_frame_peak(150) == 12000 && alioth_frame_peak(151) == 11000,
+		    "expiry of the maximum leaves a fresh smaller slow job");
+		frame_peak_us = frame_latest_slow_us = 0;
+		cmd_us = 252000;
+		alioth_frame_tag(2, true);
+		alioth_frame_tag(2 + GPU_TIMES, false);
+		alioth_frame_done(2, 320000);
+		alioth_frame_tag(3, false);
+		alioth_frame_done(3, 320000);
+		CHECK(!frame_peak_us, "reused slots and background work cannot vote");
+		alioth_frame_tag(2, true);
+		alioth_frame_done(2, 190000);
+		alioth_frame_done(2, 380000);
+		CHECK(frame_peak_us == 9895 && !alioth_frame_peak(303) && alioth_frame_submit() &&
+		    !clock_test.bells, "smaller duration, duplicate and expired result");
+		if (which == CLOCK_FRAME_120) {
+			alioth_panel_fast = true;
+			frame_peak_us = 0;
+		}
+		/* Exercise the actual CP timing collector. The same completion
+		 * can arrive on either a stats read or the next submission. */
+		volatile uint64_t *t = (volatile uint64_t *)((vm_offset_t)scratch + GPU_TIMES_AT);
+		unsigned ticks = which == CLOCK_FRAME_120 ? 96000 : 192000;
+		alioth_frame_tag(2, true);
+		t[4] = 100000;
+		t[5] = 100000 + ticks;
+		gpu_fence = 2;
+		*done = 2;
+		cmd_us = 267000;
+		gpu_times();
+		CHECK(frame_peak_us == ticks * 10 / 192 && !clock_test.bells, "statistics alone never issue a vote");
+		if (which == CLOCK_FRAME_HOT) {
+			*reg(0x0c2630dc) = TSENS_VALID | 700;
+			CHECK(alioth_frame_submit() && dvfs.policy.locked && !clock_test.bells, "fresh heat check overrides submission");
+			return;
+		}
+		if (which == CLOCK_FRAME_STALL) {
+			dvfs.completed = 2;
+			gpu_fence = 3;
+			CHECK(alioth_frame_submit() && !dvfs.policy.locked && !clock_test.bells, "no progress, no boost");
+			return;
+		}
+		alioth_frame_tag(3, true);
+		CHECK(alioth_frame_submit() && dvfs.confirmed == 2 && clock_test.bells == 1 &&
+		    logged(which == CLOCK_FRAME_120 ? "frame_us=5000 frame_hz=120 frame_hold=1" :
+		    "frame_us=10000 frame_hz=60 frame_hold=1"), "next submission sees slow work before the timer");
+		alioth_frame_done(3, 290000);
+		CHECK(!frame_peak_us, "previous speed's sample cannot boost twice");
+		cmd_us = 289000;
+		alioth_frame_tag(4, true);
+		alioth_frame_done(4, 192000);
+		runtime_clock_tick(300);
+		CHECK(frame_peak_us == 10000 && clock_test.bells == 1,
+		    "an early tick after a boost cannot consume the next sample");
+		for (unsigned ms = 350; ms <= 550; ms += 50) {
+			runtime_clock_tick(ms);
+			CHECK(dvfs.confirmed == 2 && clock_test.bells == 1, "no downshift during hold");
+		}
+		runtime_clock_tick(600);
+		runtime_clock_tick(650);
+		CHECK(dvfs.confirmed == 1 && clock_test.bells == 2 && !dvfs.policy.locked, "idle after hold");
+		return;
+	}
 	if (which == CLOCK_SWEEP) {
 		CHECK(!clock_test.bells && period == 50, "baseline only");
 		for (unsigned i = 0; i < sizeof(sweep) / sizeof(*sweep); i++) {
@@ -1867,7 +1952,7 @@ runtime_clock(enum clock_case which)
 	if (which == CLOCK_NO_FLOOR) {
 		CHECK(dvfs_blocked && !dvfs.confirmed && !dvfs.measured && !hakios_adreno_core_mhz(),
 		    "no claimed floor following a second refusal");
-		CHECK(!hakios_gpu_submit(NULL, NULL, 0) && !hakios_gpu_recover(), "no further submissions or recovery");
+		CHECK(!hakios_gpu_submit(NULL, NULL, 0, false) && !hakios_gpu_recover(), "no further submissions or recovery");
 	} else if (fault || sensor) {
 		CHECK(!dvfs_blocked && dvfs.policy.locked && dvfs.confirmed == 1 && hakios_adreno_core_mhz() == 305,
 		    "positive fallback requires the measured floor and locks it");
@@ -1882,6 +1967,12 @@ static void dvfs_recount_timeout(void) { runtime_clock(CLOCK_RECOUNT_TIMEOUT); }
 static void dvfs_counter_busy(void) { runtime_clock(CLOCK_COUNTER_BUSY); }
 static void dvfs_reset_recount(void) { runtime_clock(CLOCK_RESET_RECOUNT); }
 static void dvfs_floor_count(void) { runtime_clock(CLOCK_FLOOR_COUNT); }
+static void dvfs_frame(void) { runtime_clock(CLOCK_FRAME); }
+static void dvfs_frame_hot(void) { runtime_clock(CLOCK_FRAME_HOT); }
+static void dvfs_frame_120(void) { runtime_clock(CLOCK_FRAME_120); }
+static void dvfs_frame_off(void) { runtime_clock(CLOCK_FRAME_OFF); }
+static void dvfs_frame_stall(void) { runtime_clock(CLOCK_FRAME_STALL); }
+static void dvfs_frame_fixed(void) { runtime_clock(CLOCK_FRAME_FIXED); }
 static void dvfs_stale(void) { runtime_clock(CLOCK_STALE); }
 static void dvfs_reset_mux(void) { runtime_clock(CLOCK_RESET_MUX); }
 static void dvfs_reset_count(void) { runtime_clock(CLOCK_RESET_COUNT); }
@@ -2198,6 +2289,12 @@ main(int argc, char **argv)
 		{ "dvfs_counter_busy", dvfs_counter_busy },
 		{ "dvfs_reset_recount", dvfs_reset_recount },
 		{ "dvfs_floor_count", dvfs_floor_count },
+		{ "dvfs_frame", dvfs_frame },
+		{ "dvfs_frame_hot", dvfs_frame_hot },
+		{ "dvfs_frame_120", dvfs_frame_120 },
+		{ "dvfs_frame_off", dvfs_frame_off },
+		{ "dvfs_frame_stall", dvfs_frame_stall },
+		{ "dvfs_frame_fixed", dvfs_frame_fixed },
 		{ "dvfs_stale", dvfs_stale }, { "dvfs_reset_mux", dvfs_reset_mux },
 		{ "dvfs_reset_count", dvfs_reset_count },
 		{ "dvfs_unread", dvfs_unread },

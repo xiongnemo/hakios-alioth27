@@ -18,6 +18,64 @@ static struct {
 	bool sampled, tested, published, touch_enabled;
 } dvfs;
 
+/* The timing ring is shared by all clients. A tag is only valid for
+ * one complete fence at one confirmed rate. Reusing a slot, changing
+ * rates or waiting more than a guard timeout invalidates its evidence.
+ * Keep this outside the counters reset by the statistics readers. */
+static struct {
+	uint32_t fence, generation;
+	uint64_t issued_ms;
+} frame_jobs[GPU_TIMES];
+static unsigned frame_peak_us, frame_latest_slow_us;
+static uint64_t frame_seen_ms, frame_latest_slow_ms;
+
+static void
+alioth_frame_tag(uint32_t fence, bool compositor)
+{
+	unsigned slot = fence % GPU_TIMES;
+	frame_jobs[slot].fence = compositor ? fence : 0;
+	if (compositor) {
+		frame_jobs[slot].generation = dvfs.transitions;
+		frame_jobs[slot].issued_ms = now_us() / 1000;
+	}
+}
+
+static unsigned
+alioth_frame_hz(void)
+{
+	return __atomic_load_n(&alioth_panel_fast, __ATOMIC_ACQUIRE) ? 120 : 60;
+}
+
+static void
+alioth_frame_done(uint32_t fence, uint64_t ticks)
+{
+	unsigned slot = fence % GPU_TIMES;
+	if (!fence || frame_jobs[slot].fence != fence) return;
+	frame_jobs[slot].fence = 0;
+	if (dvfs.policy.locked || dvfs.transitions != frame_jobs[slot].generation ||
+	    ticks > 19200u * ALIOTH_GPU_TIMEOUT_MS) return;
+	uint64_t ms = now_us() / 1000;
+	if (ms - frame_jobs[slot].issued_ms > ALIOTH_GPU_TIMEOUT_MS) return;
+	unsigned us = (unsigned)(ticks * 10 / 192);
+	/* The old maximum can age out just before the poll. Preserve the
+	 * latest qualifying completion without refreshing it on a cheap job. */
+	if (alioth_gpu_frame_slow(us, alioth_frame_hz())) {
+		frame_latest_slow_us = us;
+		frame_latest_slow_ms = ms;
+	}
+	if (ms - frame_seen_ms > ALIOTH_GPU_PERIOD_MS || us > frame_peak_us) {
+		frame_peak_us = us;
+		frame_seen_ms = ms;
+	}
+}
+
+static unsigned
+alioth_frame_peak(uint64_t ms)
+{
+	if (ms - frame_seen_ms <= ALIOTH_GPU_PERIOD_MS) return frame_peak_us;
+	return ms - frame_latest_slow_ms <= ALIOTH_GPU_PERIOD_MS ? frame_latest_slow_us : 0;
+}
+
 /* Boot-arg adreno_gov=1 selects a fixed target, 2 follows load (alioth only, default off).
  * Boot-arg adreno_max=1..5 limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth.
  * Both arguments and alioth_gpu_guard=1 are required. */
@@ -36,6 +94,7 @@ alioth_runtime_start(const struct hakios_board *b)
 		return;
 	}
 	dvfs.touch_enabled = mode == ALIOTH_GPU_LOAD && alioth_runtime_touch_requested();
+	alioth_frame_enabled = mode == ALIOTH_GPU_LOAD && gpu_exact && alioth_runtime_frame_requested();
 	dvfs.confirmed = 1;
 	dvfs.measured = gpu_opp.measured_hz;
 	__atomic_store_n(&dvfs_last_hz, dvfs.measured, __ATOMIC_RELEASE);
@@ -266,6 +325,7 @@ dvfs_vote(unsigned level, bool fallback)
 	if (ok) {
 		dvfs.confirmed = level;
 		dvfs.measured = hz;
+		frame_peak_us = frame_latest_slow_us = 0;
 		dvfs.transitions++;
 		__atomic_store_n(&dvfs_last_hz, hz, __ATOMIC_RELEASE);
 	}
@@ -371,7 +431,14 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 		dvfs.touch_at = hakios_alioth_touch_at();
 		touched = dvfs_recent(dvfs.touch_at, mach_absolute_time());
 	}
+	unsigned peak = 0, hz = alioth_frame_hz();
+	if (alioth_frame_enabled) {
+		/* Completion collection may cross a millisecond boundary. Keep
+		 * the earlier timestamp for the temperature guard. */
+		peak = alioth_frame_peak(now_us() / 1000);
+	}
 	struct alioth_gpu_load load = {
+		.frame = alioth_gpu_frame_slow(peak, hz),
 		.touch = touched,
 		.submitted = gpu_fence != dvfs.fence, .pending = done != gpu_fence,
 		.pending_full = dvfs.pending && (int32_t)(done - dvfs.pending) < 0 && done != gpu_fence
@@ -387,7 +454,11 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 	dvfs.at = ms;
 	dvfs.sampled = true;
 	struct alioth_gpu_sample sample = { .time_ms = ms, .tenths = { pair[0], pair[1] }, .valid = valid };
+	uint64_t previous = policy->last_ms;
 	unsigned target = alioth_gpu_policy_step(policy, dvfs.confirmed, ms, &sample, &load);
+	if (alioth_frame_enabled && policy->last_ms != previous) {
+		frame_peak_us = frame_latest_slow_us = 0;
+	}
 	if (policy->locked) {
 		dvfs_lock_floor("temperature or sampling", false, false);
 		return;
@@ -407,10 +478,15 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 	}
 	bool change = probe || target != dvfs.confirmed;
 	if (change || !dvfs.report || ms - dvfs.report >= 10000) {
-		char detail[56] = "";
+		char detail[120] = "";
 		if (policy->mode == ALIOTH_GPU_LOAD) {
 			snprintf(detail, sizeof(detail), " advance=%u full=%u touch=%u",
 			    (unsigned)progress, (unsigned)load.pending_full, (unsigned)load.touch);
+		}
+		if (alioth_frame_enabled) {
+			size_t used = strlen(detail);
+			snprintf(detail + used, sizeof(detail) - used, " frame_us=%u frame_hz=%u frame_hold=%u",
+			    peak, hz, (unsigned)alioth_gpu_frame_held(policy, ms));
 		}
 		printf("alioth-dvfs: current=%u hz=%u target=%u ceiling=%u busy=%u pending=%u temp=%d/%d valid=%u changes=%u%s\n",
 		    dvfs.confirmed, dvfs.measured, target, policy->ceiling, load.busy_pct, (unsigned)load.pending,
@@ -427,6 +503,22 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 	dvfs.tested = true;
 	if (!dvfs_vote(target, false)) dvfs_lock_floor("vote or counter", dvfs.published, true);
 	lck_mtx_unlock(&measure_lock);
+}
+
+/* gpu_times() has already collected any recent completions. Reuse
+ * the timer path, including its in-flight progress requirement, with
+ * fresh thermal data before publishing this compositor submission. */
+static bool
+alioth_frame_submit(void)
+{
+	if (!dvfs.sampled || dvfs.policy.locked || dvfs.confirmed >= dvfs.policy.ceiling ||
+	    !frame_peak_us || !dvfs_live()) return !dvfs_blocked;
+	uint64_t ms = now_us() / 1000;
+	if (ms <= dvfs.at || !alioth_gpu_frame_slow(alioth_frame_peak(ms), alioth_frame_hz())) return true;
+	int32_t pair[2];
+	unsigned valid = hakios_alioth_gpu_tenths(pair);
+	dvfs_tick(ms, valid, pair, false);
+	return !dvfs_blocked && dvfs_live();
 }
 
 /* A new gesture need not wait an entire 50 ms for the next poll. Only

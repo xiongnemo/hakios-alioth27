@@ -71,6 +71,7 @@
  *                      given back when the run ends (adreno_dirty=1: left as a panic leaves it)
  *   adreno_gov=N       K40 only, 1 for a fixed runtime target or 2 for load control, off by default.
  *                      Requires alioth_gpu_guard=1 plus adreno_max, and starts at 305 MHz
+ *   adreno_frame=1    K40 load mode only, use completed compositor GPU durations to step up and hold for 300 ms.
  *   adreno_max=1..5    limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth
  *   adreno_touch=1    lets a real finger request the current thermal ceiling for 500 ms in load mode (off by default)
  *   adreno_speed=N     step 17 asks the GMU for entry N in the board's speeds-khz list (counting from 1),
@@ -3830,6 +3831,10 @@ static uint64_t dvfs_ticks;             /* command processor ticks, never reset 
 static uint32_t dvfs_last_hz;
 static bool dvfs_armed, dvfs_blocked;
 static void alioth_runtime_fault(void);
+static bool alioth_frame_enabled, alioth_panel_fast;
+static void alioth_frame_done(uint32_t fence, uint64_t ticks);
+static void alioth_frame_tag(uint32_t fence, bool compositor);
+static bool alioth_frame_submit(void);
 static bool alioth_runtime_new_touch(void);
 static bool alioth_runtime_ring_ok(void);
 static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
@@ -4391,6 +4396,7 @@ gpu_times(void)
 			}
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
+			if (alioth_frame_enabled) alioth_frame_done(gpu_timed, ticks);
 			dvfs_ticks += ticks;
 			gpu_timed_count++;
 		}
@@ -4464,7 +4470,7 @@ gx_on(const char *when)
  * full and the core is not reading it.
  */
 uint32_t
-hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count, bool compositor)
 {
 	uint32_t wanted, room = 0;
 
@@ -4496,9 +4502,11 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		return 0;
 	}
 	gpu_times();
+	if (alioth_frame_enabled && compositor && !alioth_frame_submit()) return 0;
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;
 	}
+	if (alioth_frame_enabled) alioth_frame_tag(gpu_fence, compositor);
 	ring_time(gpu_fence, 0);
 	ring_command(CP_EVENT_WRITE, 1);
 	ring(EVENT_INVALIDATE_DEPTH);
@@ -4910,6 +4918,13 @@ alioth_hfi_sample(uint64_t now_ms, bool fresh_pair, bool report)
 		bzero(count, sizeof(count));
 		consecutive = longest = 0;
 	}
+}
+
+static bool
+alioth_runtime_frame_requested(void)
+{
+	uint32_t enable = 0;
+	return PE_parse_boot_argn("adreno_frame", &enable, sizeof(enable)) && enable == 1;
 }
 
 static bool
@@ -5534,6 +5549,7 @@ hakios_alioth_fast_start(void)
 		return false;
 	}
 	bool ok = alioth_panel_start(p, hakios_board(), &alioth_scan, 120, true);
+	if (ok) __atomic_store_n(&alioth_panel_fast, true, __ATOMIC_RELEASE);
 	printf("alioth-panel: %s, vote %u quarantine %u packets %u pending restore %u\n",
 	    ok ? "120 Hz verified" : p->error, (unsigned)p->voted, (unsigned)p->quarantined,
 	    p->packets, (unsigned)p->pending);
