@@ -820,6 +820,7 @@ void loader_return(void) { returned++; }
 #include "board/board.c"
 #define get wifi_get
 #include "board/wifi.c"
+bool hakios_alioth_dark(void) { abort(); } /* none of these scenarios opt into panel power save */
 static struct hakios_lx_irq_stats mock_lx;
 void hakios_lx_irq_snapshot(struct hakios_lx_irq_stats *s) { *s = mock_lx; }
 #undef get

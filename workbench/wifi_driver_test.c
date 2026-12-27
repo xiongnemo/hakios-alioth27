@@ -198,6 +198,9 @@ void loader_return(void) { }
 #include "board/board.c"
 #define get wifi_get
 #include "board/wifi.c"
+static bool panel_dark;
+static unsigned panel_checks;
+bool hakios_alioth_dark(void) { panel_checks++; return panel_dark; }
 void hakios_lx_irq_snapshot(struct hakios_lx_irq_stats *s __unused) { abort(); }
 #undef get
 #undef printf
@@ -722,6 +725,44 @@ ticker_idle_option(void)
 }
 
 static void
+station_panel_option(void)
+{
+	board = "alioth";
+	whole = true;
+	panel_dark = true;
+	const char *off[] = { "wifi=1", "wifi=1 wifi_ps_dark=0", "wifi=1 wifi_ps_dark=2", "wifi=1 wifi_timer_idle=1" };
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+		boot_args = off[i];
+		CHECK(!hakios_wifi_option("wifi_ps_dark"), "requires explicit opt-in");
+	}
+	boot_args = "wifi=1 wifi_ps_dark=1";
+	struct hakios_board other = *hakios_board();
+	other.wifi.radio_model = LX_RADIO_WCN6750;
+	CHECK(!alioth_station_option(&other, "wifi_ps_dark"), "not the QCA6390");
+	other = *hakios_board();
+	other.name = "other";
+	CHECK(!alioth_station_option(&other, "wifi_ps_dark"), "not alioth");
+	whole = false;
+	CHECK(!hakios_wifi_option("wifi_ps_dark"), "no diagnostic run");
+	whole = true;
+	CHECK(panel_checks == 0, "no panel queries outside the opt-in");
+	panel_dark = false;
+	CHECK(!hakios_wifi_option("wifi_ps_dark"), "lit at startup");
+	panel_dark = true;
+	CHECK(hakios_wifi_option("wifi_ps_dark"), "dark while in use");
+	panel_dark = false;
+	CHECK(!hakios_wifi_option("wifi_ps_dark"), "lit again");
+	CHECK(panel_checks == 3, "the state must not be cached");
+	panel_dark = true;
+	ending = true;
+	CHECK(!hakios_wifi_option("wifi_ps_dark"), "no new request while stopping");
+	ending = false;
+	leaving = true;
+	CHECK(!hakios_wifi_option("wifi_ps_dark"), "no new request on panic");
+	CHECK(panel_checks == 3, "no backlight query on the way out");
+}
+
+static void
 second_bus(void)
 {
 	static struct spmi_peripheral s1, pin, s8, other[3];
@@ -790,6 +831,7 @@ static const struct {
 	{ "dsp_gives_up", dsp_gives_up },
 	{ "workqueue_idle_option", workqueue_idle_option },
 	{ "ticker_idle_option", ticker_idle_option },
+	{ "station_panel_option", station_panel_option },
 	{ "second_bus", second_bus },
 };
 

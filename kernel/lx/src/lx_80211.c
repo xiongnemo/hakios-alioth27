@@ -13,7 +13,7 @@
  * given to the driver --, after which Ethernet frames pass between the kernel and the driver
  * (the firmware puts them into 802.11 and ciphers them: the driver's "frame mode" Ethernet).
  *
- * What is not: more than one network, roaming, power saving, 40 MHz and wider channels, HE,
+ * What is not: more than one network, roaming, 40 MHz and wider channels, HE,
  * protected management frames, and the check of the packet numbers of the group's frames that
  * the driver leaves to this layer.
  *
@@ -136,6 +136,7 @@ struct lx_radio {
 	struct ieee80211_key_conf *pairwise_key, *group_key;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
+	bool panel_ps;				/* this station requested power save for a dark panel */
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
 	int8_t signal;				/* dBm: of the network joined, its last beacon or (quality) the driver's average */
 	/* what the driver last said of the network joined (boundary_quality): its rate, how it is sent */
@@ -1755,6 +1756,32 @@ bss_changed(struct lx_radio *radio, u64 what)
 	mutex_unlock(&radio->wiphy->mtx);
 }
 
+/*
+ * On the station thread's existing quality tick (normally every two seconds), never from a
+ * display callback, IRQ or ring poll. The board reports darkness only with wifi_ps_dark=1.
+ * QCA6390's ath11k uses the beacon interval for the inactivity timeout. bss_info_changed
+ * has no return value: this records requests only, and ath11k reports WMI failures separately.
+ */
+static void
+station_panel_ps(struct lx_radio *radio, bool allow)
+{
+	struct ieee80211_vif *vif = radio->vif;
+	bool on;
+
+	if (vif == NULL || vif->type != NL80211_IFTYPE_STATION || !radio->started || !radio->registered) {
+		return;
+	}
+	on = allow && radio->joined && !radio->joining && radio->sta != NULL && vif->cfg.assoc &&
+	    radio->reached == IEEE80211_STA_AUTHORIZED && vif->bss_conf.beacon_int != 0 &&
+	    lx_os_radio_model() == LX_RADIO_QCA6390 && lx_os_option("wifi_ps_dark") == 1;
+	if (on == radio->panel_ps || (on && (vif->cfg.ps || !radio->joined))) {
+		return;
+	}
+	radio->panel_ps = vif->cfg.ps = on;
+	bss_changed(radio, BSS_CHANGED_PS);
+	lx_tell("lx: wifi_ps_dark=1: station power save requested %s\n", on ? "ON" : "off");
+}
+
 /* Everything a join has made, undone in mac80211's order; as far as it got. */
 static void
 station_leave(struct lx_radio *radio)
@@ -1762,6 +1789,9 @@ station_leave(struct lx_radio *radio)
 	struct ieee80211_hw *hw = &radio->hw;
 	struct ieee80211_vif *vif = radio->vif;
 	int state = radio->reached;
+
+	/* Clear our request before disassociation, including on a rejoin after the AP dropped us. */
+	station_panel_ps(radio, false);
 
 	/* (a reply the receive path was making to the access point finished, and no other begun, before the handshake's state
 	 * is cleared and the station freed) */
@@ -2395,6 +2425,10 @@ boundary_scan(const struct hakios_sta_scan *what)
 	if ((error = station_up(radio)) != 0) {
 		return (error);
 	}
+	/* A lost link stops the quality tick. Do not carry its power save into a scan. */
+	if (radio->panel_ps) {
+		station_panel_ps(radio, true);
+	}
 	began = lx_os_nanoseconds();
 	error = station_scan(radio, what->ssid, what->ssid_length <= sizeof(what->ssid) ? what->ssid_length : 0, what->passive, what);
 	if (said < 24) {			/* (the first few are told: whoever asks goes on asking as long as the system runs) */
@@ -2556,7 +2590,11 @@ boundary_quality(void)
 	struct station_info *info;
 	bool changed = false;
 
-	if (radio == NULL || !radio->joined || radio->sta == NULL || radio->ops->sta_statistics == NULL ||
+	if (radio == NULL) {
+		return (false);
+	}
+	station_panel_ps(radio, true);
+	if (!radio->joined || radio->sta == NULL || radio->ops->sta_statistics == NULL ||
 	    (info = kzalloc(sizeof(*info), GFP_KERNEL)) == NULL) {
 		return (false);
 	}
