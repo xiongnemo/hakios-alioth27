@@ -4906,6 +4906,40 @@ air_value_kind_name(const struct air_value *v)
    return "a constant of an unknown kind";
 }
 
+/* Some kernels keep a private vector in a loop, e.g. ten floats in
+ * CMImaging. NIR has no ten-component register. Pad only the SSA chain
+ * phi -> insertelement -> extractelement: each defined index still denotes
+ * its own lane and an out-of-range index is poison in AIR. Never change
+ * the width of a load, store, call, cast or arithmetic operation.
+ */
+static bool
+needs_vector_padding(const struct air_type *t)
+{
+   return t && t->kind == AIR_TYPE_VECTOR &&
+          (t->count > NIR_MAX_VEC_COMPONENTS || !nir_num_components_valid(t->count));
+}
+
+static nir_def *
+get_lane_vector(struct air_ctx *c, const struct air_value *v)
+{
+   if (!v || !needs_vector_padding(v->type))
+      return air_get_ssa(c, v);
+   const struct air_type *t = v->type;
+   if (!t->count || t->count > NIR_MAX_VEC_COMPONENTS)
+      return air_error(c, "instruction: vector too wide for a NIR register"), NULL;
+   unsigned n = nir_round_up_components(t->count);
+   const struct air_constant *k = air_value_as_constant(v);
+   if (k && k->ckind == AIR_CONST_NULL)
+      return nir_imm_zero(&c->b, n, air_narrow_bits(c, t));
+   if (k && (k->ckind == AIR_CONST_UNDEF || k->ckind == AIR_CONST_POISON))
+      return nir_undef(&c->b, n, air_narrow_bits(c, t));
+   const struct air_inst *src = air_value_as_inst(v);
+   if (!src || (src->op != AIR_OP_PHI && src->op != AIR_OP_INSERTELT))
+      return air_error(c, "instruction: unsupported producer of a %u-lane vector",
+                       (unsigned)t->count), NULL;
+   return air_get_ssa(c, v);
+}
+
 /* The one place a value of a width NIR has no register for is let through.
  *
  * Such a value is carried in the next width up with the bits above it zero
@@ -4934,6 +4968,17 @@ narrow_int_gate(struct air_ctx *c, const struct air_inst *in)
 
    for (unsigned i = 0; i < in->num_operands; i++) {
       const struct air_value *v = in->operands[i];
+      /* The same pass over operands guards padded vectors. A padding
+       * lane may never reach arithmetic, memory or a function boundary.
+       * Phis are handled by the CFG walk, which also uses get_lane_vector.
+       */
+      if (v && needs_vector_padding(v->type) &&
+          !(i == 0 && (in->op == AIR_OP_INSERTELT || in->op == AIR_OP_EXTRACTELT))) {
+         const struct air_inst *src = air_value_as_inst(v);
+         if (src && (src->op == AIR_OP_PHI || src->op == AIR_OP_INSERTELT))
+            return air_error(c, "instruction: opcode %u consuming a padded %u-lane vector",
+                             in->op, (unsigned)v->type->count);
+      }
       unsigned m = v ? narrow_int_bits(v->type) : 0;
       if (!m)
          continue;
@@ -5617,7 +5662,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_EXTRACTELT: {
-      nir_def *v = air_get_ssa(c, in->operands[0]);
+      nir_def *v = get_lane_vector(c, in->operands[0]);
       nir_def *i = air_get_ssa(c, in->operands[1]);
       if (!v || !i)
          return false;
@@ -5635,7 +5680,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       return true;
    }
    case AIR_OP_INSERTELT: {
-      nir_def *v = air_get_ssa(c, in->operands[0]);
+      nir_def *v = get_lane_vector(c, in->operands[0]);
       nir_def *x = air_get_ssa(c, in->operands[1]);
       nir_def *i = air_get_ssa(c, in->operands[2]);
       if (!v || !x || !i)
@@ -6456,6 +6501,23 @@ ptr_offset_to_pass(struct air_val *v)
    return nir_src_is_const(nir_src_for_ssa(v->ptr.offset)) ? NULL : v->ptr.offset;
 }
 
+/* Keep a nullable pointer's predicate alongside its dynamic byte offset.
+ * Both are SSA values of the caller. Testing the offset against NULL_OFFSET
+ * again in the callee would lose the predicate after pointer arithmetic.
+ * An i64 GEP can leave a wider offset; the parameter still takes 32 bits.
+ */
+static bool
+pass_ptr_offset(struct air_ctx *c, struct air_val *v, nir_call_instr *call, unsigned *idx)
+{
+   nir_def *off = ptr_offset_to_pass(v);
+   if (!off)
+      return false;
+   call->params[(*idx)++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
+   if (v->ptr.is_null)
+      call->params[(*idx)++] = nir_src_for_ssa(v->ptr.is_null);
+   return true;
+}
+
 /* A SLOT PASSED TO A CALL, and the parameters it costs.
  *
  * A slot NUMBER means the same thing in a callee as in a caller -- air_ctx.slots
@@ -6834,7 +6896,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    for (unsigned i = 0; i < f->num_args; i++) {
       if (!is_param[i]) {
          if (ptr_offset_to_pass(argv ? argv[i] : NULL)) {
-            nargparams++;
+            nargparams += argv[i]->ptr.is_null ? 2 : 1;
             continue;
          }
          /* a slot's value leaves, which are the caller's defs: slot_arg_leaves */
@@ -6886,6 +6948,8 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
          /* a bound pointer whose byte offset is a value: see ptr_offset_to_pass */
          if (ptr_offset_to_pass(argv ? argv[i] : NULL)) {
             fn->params[idx++] = (nir_parameter){ .num_components = 1, .bit_size = 32 };
+            if (argv[i]->ptr.is_null)
+               fn->params[idx++] = (nir_parameter){ .num_components = 1, .bit_size = 1 };
             continue;
          }
          /* a slot's value leaves. Each parameter is declared from its own def's
@@ -6982,6 +7046,8 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
             /* the binding from the caller, the offset from a parameter */
             struct air_ptr pp = argv[i]->ptr;
             pp.offset = nir_load_param(&c->b, pidx++);
+            if (pp.is_null)
+               pp.is_null = nir_load_param(&c->b, pidx++);
             air_set(c, &f->args[i], air_val_ptr(c, pp));
             continue;
          }
@@ -7218,16 +7284,8 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
     */
    for (unsigned i = 0; i < f->num_args; i++) {
       if (!is_param[i]) {
-         /* a bound pointer's byte offset, if it is a value: ptr_offset_to_pass.
-          * Narrowed to the 32 bits air_ptr documents an offset as and the
-          * parameter declares, because a gep of an i64 index can leave a wider
-          * def behind and a call source must match its parameter exactly.
-          */
-         nir_def *off = ptr_offset_to_pass(argv[i]);
-         if (off) {
-            call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
+         if (pass_ptr_offset(c, argv[i], call, &idx))
             continue;
-         }
          /* a slot's value leaves, in the order translate_callee declared them
           * (slot_leaves), and unconverted because each parameter was declared
           * from the def that fills it
@@ -7493,11 +7551,8 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
           * did, so the source is pushed here rather than left to the count
           * check below to catch
           */
-         nir_def *off = ptr_offset_to_pass(argv[i]);
-         if (off) {
-            call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
+         if (pass_ptr_offset(c, argv[i], call, &idx))
             continue;
-         }
          /* and no argument this wrapper supplies is a slot either, for the same
           * reason: a slot is something a module's own code allocates
           */
@@ -7832,11 +7887,8 @@ stitch_graph(struct air_ctx *c)
             /* as in the wrapper above: a bound pointer takes no parameter
              * unless its byte offset is a value (ptr_offset_to_pass)
              */
-            nir_def *off = ptr_offset_to_pass(argv[a]);
-            if (off) {
-               call->params[idx++] = nir_src_for_ssa(nir_u2u32(&c->b, off));
+            if (pass_ptr_offset(c, argv[a], call, &idx))
                continue;
-            }
             nir_def *sv[AIR_MAX_SLOT_LEAVES];
             unsigned ns = 0;
             if (!slot_arg_leaves(c, argv[a], sv, &ns))
@@ -8309,7 +8361,11 @@ translate_body(struct air_ctx *c)
           * with it afterwards is narrow_int_gate's business, and every use
           * of it goes through there.
           */
-         nir_def *reg = nir_decl_reg(&entry, air_nir_components(in->base.type),
+         const struct air_type *t = in->base.type;
+         if (t->kind == AIR_TYPE_VECTOR && (!t->count || t->count > NIR_MAX_VEC_COMPONENTS))
+            return air_error(c, "instruction: vector phi does not fit a NIR register");
+         unsigned n = air_nir_components(t);
+         nir_def *reg = nir_decl_reg(&entry, nir_round_up_components(n),
                                      air_narrow_bits(c, in->base.type), 0);
          _mesa_hash_table_insert(c->phi_regs, in, reg);
       }
@@ -8652,7 +8708,7 @@ translate_body(struct air_ctx *c)
                                       "depends on the path taken");
                val = ov->ptr.offset ? nir_u2u32(&c->b, ov->ptr.offset) : nir_imm_int(&c->b, 0);
             } else {
-               val = air_get_ssa(c, in->operands[k]);
+               val = get_lane_vector(c, in->operands[k]);
             }
             if (!val)
                return false;
