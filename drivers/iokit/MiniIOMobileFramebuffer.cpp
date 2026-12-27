@@ -1686,6 +1686,15 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	*address = MiniIOSurfaceScanoutAddress(s);
 	if (fFlush.alioth && (!fAliothLatched || s->drawn == 0 || !fb_alioth_frame(*address, s->info.width,
 	    s->info.height, s->info.bytesPerRow, s->info.pixelFormat, s->info.offset, s->info.allocSize))) {
+		/* (why, once the display has been shown a frame of its own: HZ3 of 2026-12-28 copied every third) */
+		static uint32_t told, last;
+
+		if (fAliothLatched && s->sid != last && told < 12) {
+			told++;
+			last = s->sid;
+			IOLog("MiniIOMobileFramebuffer: alioth: a frame of surface %u is copied: address %#llx, drawn %u, %ux%u stride %u\n", s->sid,
+			    *address, s->drawn != 0, s->info.width, s->info.height, (uint32_t) s->info.bytesPerRow);
+		}
 		return NULL;
 	}
 	return *address != 0 && (*address & 63) == 0 ? s : NULL;

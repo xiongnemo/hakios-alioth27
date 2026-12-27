@@ -924,6 +924,17 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes): %s (%#llx)\n", width, height, alloc,
 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
 			    (unsigned long long) s->scanoutPhys);
+		} else if (strcmp(who, "backboardd") == 0) {
+			/*
+			 * One of its own of that size, made without the region: not for the display, as far as known. In one run of
+			 * seven (HZ3, 2026-12-28) a third of the frames shown had no piece and no line above said why.
+			 */
+			static SInt32 told;
+
+			if (OSIncrementAtomic(&told) < 12) {
+				IOLog("MiniIOSurface: a %ux%u surface of the window server's, region %s: made as any other\n", width, height,
+				    region != NULL ? region->getCStringNoCopy() : "none");
+			}
 		}
 	}
 	if (s->memory == NULL) {
