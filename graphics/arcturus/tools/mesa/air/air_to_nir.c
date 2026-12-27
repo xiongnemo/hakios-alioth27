@@ -10017,6 +10017,15 @@ interface_read:
       NIR_PASS(_, c.nir, nir_lower_var_copies);
       NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, c.nir, nir_opt_dce);
+   } else {
+      /* Even an entry point with no callees may return inside a loop.
+       * ir3 divergence analysis accepts break/continue but no return.
+       * Avoid a whole-shader phi cleanup on unrelated entry points. */
+      nir_function_impl *entry = nir_shader_get_entrypoint(c.nir);
+      if (nir_lower_returns_impl(entry)) {
+         NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, c.nir, nir_opt_dce);
+      }
    }
 
    /* the numbers of slots, now that every function that used them is in the one */
