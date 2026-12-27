@@ -38,6 +38,7 @@ section 时，`tools/boards.py check` 拒绝它；`tools/boards.py status NAME` 
 | `cpufreq-scmi` | `scmi-perf { }` | 无 | `scmi_perf=1` |
 | `bluetooth-wcn-uart` | `pins { }`；`clocks { }`；`rpmh { }`；`spmi { }`：`channels` | `bluetooth { }`：`serial-engine`、`wrapper`、`clocks`、`clock-source`、`vote-register`、`votes`、`uart-pins`、`uart-function`、`enable-ppid`、`sw-ctrl`、`supplies`、`supply-mv`、`rf-clock` | `bt=-1` 只观察；`bt=1` 上电并识别；`bt=2` 再交给 Darwin |
 | `modem-sm7325` | 无 | 无 | `modem=1` |
+| `modem-sdx55` | `pcie-modem { }`；`clocks { }`；`rpmh { }`；`pins { }`；`spmi { }`：`channels`；`smmu { }`：`modem-stream` | `modem { }`：`pon`、`status-out`、`error-out`、`status-in`、`error-in`、`perst`、`clkreq`、`wake`、`rails`、`rails-mv`、`bus`、`window`、`firmware`、`files` | `mdm=1` 只观察；`mdm=2` 到 `6` 逐步前进，直到调制解调器的服务；`mdm=7` 是给 Darwin 用的 GNSS 接收器 |
 | `imu-lsm6dso` | `pins { }` | `imu { }`：`sda`、`scl`、`interrupt`、`address`、`full-scale`、`mount` | `sensors=1` 只观察；`sensors=2` 跟随屏幕方向 |
 | `imu-bmi160` | `pins { }` | `imu { }`：`sda`、`scl`、`interrupt`、`address`、`full-scale`、`mount` | `sensors=1` 只观察；`sensors=2` 跟随屏幕方向 |
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`：`sda`、`scl`、`interrupt`、`reset`、`address`、`contacts`、`coordinates` | `touchscreen=-1` 只观察；`touchscreen=1` |

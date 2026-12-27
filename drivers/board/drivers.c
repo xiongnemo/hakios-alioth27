@@ -37,6 +37,7 @@ extern void hakios_slpi_init(void);             /* bsd/dev/board/slpi.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_fuel_gauge_init(void);       /* bsd/dev/board/fuel_gauge.c */
+extern void hakios_sdx55_init(void);            /* bsd/dev/board/sdx55.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -136,6 +137,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_MODEM_SM7325) {
 		hakios_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */
+	}
+	if (CONFIG_MODEM_SDX55) {
+		hakios_sdx55_init();  /* boot-arg mdm=N: an external SDX55, step by step up to its GNSS receiver (board feature "modem-sdx55") */
 	}
 
 	/* sound, and the parts that are looked at or switched by hand */

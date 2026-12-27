@@ -303,6 +303,11 @@ F:	drivers/board/cell.c
 F:	drivers/board/ipa.c
 F:	drivers/board/loc.c
 F:	drivers/board/gnss.c
+F:	drivers/board/sdx55.c
+F:	drivers/board/sdx55_pcie.h
+F:	drivers/board/mhi_sdx55.h
+F:	drivers/board/sahara.h
+F:	drivers/board/pcie_phy_sm8250_x2.h
 F:	include/board/ipa.h
 F:	include/board/loc.h
 F:	include/board/gnss.h
@@ -312,7 +317,7 @@ T:	workbench/mpss_driver_test.c
 T:	workbench/nas_test.c
 T:	workbench/loc_xtra_test.c
 T:	workbench/qmi/run.sh
-K:	mpss=; modem=; gnss
+K:	mpss=; modem=; modem-sdx55; mdm=; gnss
 
 NFC
 F:	drivers/board/nfc.c

@@ -22,7 +22,8 @@
 	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh", "mic-wcd938x",
 	           "battery-fg-gen4", "slpi", "haptic-aw8697",
-	           "adsp", "speaker-cs35l41", "wifi-qca6390", "bluetooth-qca6390", "nfc-sn100", "ir-geni-spi", "torch-pm8150l";
+	           "adsp", "speaker-cs35l41", "wifi-qca6390", "bluetooth-qca6390", "nfc-sn100", "ir-geni-spi", "torch-pm8150l",
+	           "modem-sdx55";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -184,6 +185,29 @@
 		m3 = "m3.bin";
 		board-data = "bd_k11a.elf";
 		regdb = "regdb.bin";
+	};
+
+	// The modem, an SDX55 outside the SoC (qcom,mdm0, "qcom,ext-sdx55m") behind the third PCIe port (soc.dtsi, pcie-modem { }), for
+	// its GNSS receiver, as the 16.5 port has driven it on this phone since November 2026. Off unless mdm=N asks
+	// (board/sdx55.c). Its files are the phone's own, in the image's fw/sdx55m/ and fw/mdm/ (never published): README.md
+	// names them.
+	modem {
+		pon = <0x808>;                  // the PMX55's power-on block (qcom,pmxprairie@8, qcom,power-on@800 with qcom,modem-reset)
+		status-out = <56>;              // ap2mdm-status-gpio
+		error-out = <57>;               // ap2mdm-errfatal-gpio
+		status-in = <3>;                // mdm2ap-status-gpio
+		error-in = <1>;                 // mdm2ap-errfatal-gpio
+		perst = <85>;                   // the port's perst-gpio, its clock request and its wake-gpio
+		clkreq = <86>;
+		wake = <87>;
+		// The last two are the port's: vreg-1p8 (1.2 V, whatever its name) and vreg-0p9. The others are the Wi-Fi's, which the
+		// 16.5 port asks for with them, and has never been without.
+		rails = "smpa4", "smpa6", "smpa5", "smpc8", "ldoa9", "ldoa5";
+		rails-mv = <1800 950 1900 1350 1200 880>;
+		bus = "SN12";                   // Linux's sm8250 interconnect: qns_pcie_modem_mem_noc, which nothing else keeps alive
+		window = <0x20000000 0x04000000>;       // of the 512 MB of its qcom,iommu-dma-addr-pool (kona-mhi.dtsi)
+		firmware = "fw/sdx55m";
+		files = "fw/mdm";
 	};
 
 	// WCD938x main microphone. GPIO32 is on the south tile. The port and path are the

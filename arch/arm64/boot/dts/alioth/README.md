@@ -36,7 +36,8 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | NFC (SN100U) | `nfc-sn100` / `nfc=1`, `nfc=2` | `nfc=1` works (2026-12-28): the chip says who it is, an SN100 with firmware 10.36, and is switched off again. `nfc=2`, not yet run with this kernel, is a reader for programs, not Apple's Core NFC. Off unless asked for |
 | Infrared LED | `ir-geni-spi` / `ir=1`, `ir=2` | Works as far as it can be seen without a receiver (2026-12-28): with `ir=2 ir_test=1` a frame of 300 us went out in 343 us, the pins, the clock vote and the SMMU as found afterwards; not tried on a television with this kernel. `ir=1` looks at the engine once; `ir=2` sends the frames programs give it (`/dev/hakios-ir`). Off unless asked for |
 | Flashlight (PM8150L) | `torch-pm8150l` / `torch=1`, `torch=3` | `torch=1`, which only reads, passes (2026-12-28): the module and the PMIC's temperature alarm answer. Not lit yet with this kernel: `torch=3` is Control Center's flashlight, 125 mA at most, the 16.5 port's numbers. Off unless asked for |
-| Modem (SDX55), camera | | No driver on this branch yet |
+| Modem (SDX55): its GNSS receiver | `modem-sdx55` / `mdm=1` to `mdm=7` | Listed (written 2026-12-28), not yet run on the phone: the 16.5 port's way to this modem (its PCIe port, its programs over MHI, its files), for the satellite receiver in it. No telephony: it is held in its low power mode. Off unless asked for. Needs the phone's own files in the image's `fw/sdx55m/` and `fw/mdm/` (below) |
+| Camera | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
 
@@ -253,6 +254,31 @@ The kernel wants ath11k in it for steps 4 and 5 and for `wifi=1`: `kernel/lx/bui
 
 Every step ends with the radio in reset and the system going on; `wifi_return=1` goes back to the loader instead. Steps wait 2.2 s
 after each thing they announce (`wifi_pause=0`: not). The other PCIe port in use on this phone is the modem's, and is not touched.
+
+## The modem's files and steps
+
+The modem has no storage of its own that is used here: every program it runs is given to it at each start. The files are the phone's and
+hold its identity and calibration, so they are never published. They take about 150 MB, more than the loader has room for beside the
+kernel (64 MB for both), so they belong into the system image's `/fw/`; the kernel looks there after the small image's.
+
+| File | From the phone's | What it is |
+| --- | --- | --- |
+| `fw/sdx55m/sahara.txt` | written by hand | which file each program the modem asks for is: `bhi FILE` for the first, then `NUMBER FILE` a line |
+| `fw/sdx55m/*.mbn`, `*.elf` | `/vendor/firmware_mnt/image/sdx55m/` | the modem's programs, as its first one asks for them by number |
+| `fw/sdx55m/mdm1m9kefs1.img` to `3`, `mdmddr.img` | the partitions of those names | copies of the modem's file systems and its memory's training. Given from memory; what the modem writes is thrown away |
+| `fw/mdm/modem_pr/`, `fw/mdm/h/` | `/vendor/firmware_mnt/image/modem_pr/` | the modem's own configurations, which it reads over TFTP: without them it stays offline and its receiver off. Names in lower case; one longer than 80 characters (`modem_pr/...`) lies as `h/` and the FNV-1a hash of it in eight digits |
+
+| Boot argument | What it does |
+| --- | --- |
+| `mdm=1` | reads only: the modem's PMIC, the port, the pins, the SMMU, and whether the files are there; ends with `mdm: step 1: done` |
+| `mdm=2` | the modem's reset, and its two pins watched for two seconds |
+| `mdm=3` | the supplies, the PCIe link and who is behind it: `behind the link is 17cb:0306: THE SDX55`; it reaches no memory |
+| `mdm=4` | its first program given and started: `THE MODEM'S FIRST PROGRAM RUNS, MHI IN M0` |
+| `mdm=5` | the other programs, as it asks for them: `THE MODEM IS IN MISSION MODE` |
+| `mdm=6` | its services and its files; it stays on until the run ends |
+| `mdm=7` | the receiver for iOS (`kern.hakios.gnss`, which gpsd's device reads), on by itself for the first 15 minutes, then while gpsd asks. The log says how many satellites and how good a fix is, never where |
+
+Steps 1 to 5 alone, and any that fails, end with the modem in reset and the system going on (`mdm: over after step N of N`).
 
 ## Where the values come from
 
