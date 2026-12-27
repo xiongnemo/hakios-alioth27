@@ -359,7 +359,7 @@ def perhaps(word, choices):
 
 def feature_bits():
     """The features the kernel knows, HAKIOS_HAS_* of board/board.h: [(bit, name as board.dts spells it)]."""
-    found = re.findall(r'^\s*HAKIOS_HAS_([A-Z0-9_]+)\s*=\s*1u\s*<<\s*(\d+)', BOARD_HEADER.read_text(), re.M)
+    found = re.findall(r'^\s*HAKIOS_HAS_([A-Z0-9_]+)\s*=\s*1u(?:ll)?\s*<<\s*(\d+)', BOARD_HEADER.read_text(), re.M)
     return sorted((int(bit), name.lower().replace('_', '-')) for name, bit in found)
 
 

@@ -28,7 +28,7 @@
 /*
  * What a board can have a driver started for. The names in board.dts's `features` are these in
  * lower case with dashes ("cpufreq-epss"); tools/boards.py reads this list, so a new one is added
- * here and nowhere else.
+ * here and nowhere else. The first 32 bits are taken: a new one is 1ull << 32 and on.
  */
 enum {
 	HAKIOS_HAS_CPUFREQ_EPSS = 1u << 0,      /* CPU frequency through Qualcomm's EPSS (bsd/dev/board/cpufreq.c) */
@@ -112,7 +112,7 @@ struct hakios_board {
 	const char *name;                       /* /chosen/darwin-board */
 	const char *description;
 	const char *soc;
-	uint32_t features;                      /* HAKIOS_HAS_* */
+	uint64_t features;                      /* HAKIOS_HAS_* */
 	uint32_t zone_va_gb;                    /* boot { } defaults, before boot arguments. Zero keeps XNU's size. */
 	bool ramfs_map;                         /* allocate ramfs slabs from IOKit's pageable map first */
 
@@ -519,7 +519,7 @@ struct hakios_board {
 const struct hakios_board *hakios_board(void);
 
 /* Has this board the feature (one HAKIOS_HAS_*)? Never, on a board that is not known. */
-bool hakios_board_has(uint32_t feature);
+bool hakios_board_has(uint64_t feature);
 
 /*
  * The groups of cores with a clock of their own (soc: cpufreq { } domain_cores): how many there are, and
