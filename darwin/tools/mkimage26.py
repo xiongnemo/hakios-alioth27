@@ -104,8 +104,14 @@ EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # do without: linkd dies at its start without the App Intents schema database ("AppIntentSchemas/
 # Database.swift:80: Fatal error: Failed to open database connection: databaseFileMissing"); and
 # QuartzCore's shader resource stays beside its bundle, even with hardware graphics disabled.
+# safetyalertsd makes its settings from the strings of this bundle; without them a nil went into a dictionary and it
+# aborted at every start, 22 times in six minutes on a Redmi K40. All of it but the sound and the pictures, 0.3 MB.
+SAFETY_ALERTS = 'System/Library/UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle/'
 KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
-              'System/Library/Frameworks/QuartzCore.framework/default.metallib')
+              'System/Library/Frameworks/QuartzCore.framework/default.metallib') + \
+    tuple(SAFETY_ALERTS + name for name in (
+        'Info.plist', 'com.apple.safetyalerts.gen', 'com.apple.safetyalerts.gen.plist', 'haptics.plist',
+        'safetyAlertsSettings.loctable', 'safetyAlertTranslation.loctable', 'safety_alerts.loctable'))
 LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
