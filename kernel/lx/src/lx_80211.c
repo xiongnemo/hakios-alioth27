@@ -666,7 +666,11 @@ linuxkpi_ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_
 	lx_os_unlock();
 }
 
-/* What was heard, the strongest first. Names and addresses of other people's networks: for the log of the run only. */
+/*
+ * What was heard, the strongest first. Names and addresses of other people's networks: for the log of the run only. With a
+ * QCA6390 not even there: the channel, the strength and the kind of protection say whether the radio hears, and logs are
+ * passed on.
+ */
 static void
 say_heard(struct lx_radio *radio)
 {
@@ -707,6 +711,11 @@ say_heard(struct lx_radio *radio)
 		/* (nor is its address said: the BSSID of the user's own access point says where the user is) */
 		snprintf(address, sizeof(address), "%02x:%02x:%02x:%02x:%02x:%02x", network->sender[0], network->sender[1],
 		    network->sender[2], network->sender[3], network->sender[4], network->sender[5]);
+		if (lx_os_radio_model() == LX_RADIO_QCA6390) {
+			printf("lx: heard: channel %3u (%u MHz) %4d dBm  %s, %u times\n", channel, network->frequency, network->signal,
+			    !(network->capability & 0x10) ? "open" : network->protected ? "RSN" : "protected", network->times);
+			continue;
+		}
 		printf("lx: heard: channel %3u (%u MHz) %4d dBm  %s  %s, %u times  \"%s\"\n", channel,
 		    network->frequency, network->signal, wanted ? "xx:xx:xx:xx:xx:xx" : address, !(network->capability & 0x10) ? "open" :
 		    network->protected ? "RSN" : "protected", network->times, wanted ? "(the network that is wanted)" : name);
@@ -881,7 +890,10 @@ frame_told(const char *what, const uint8_t *e, unsigned length, unsigned flags)
 	    ", to everybody on the air too, deciphered with the group's key" : flags & RX_FLAG_8023 ? ", to us alone on the air (the "
 	    "access point made it so)" : "";
 
-	if (e[12] == 0x08 && e[13] == 0x06 && length >= 42) {
+	if (lx_os_radio_model() == LX_RADIO_QCA6390) {
+		/* (whose they are stays out of this radio's log: say_heard()) */
+		lx_tell("lx: %s: type 0x%02x%02x, %u bytes%s\n", what, e[12], e[13], length, how);
+	} else if (e[12] == 0x08 && e[13] == 0x06 && length >= 42) {
 		lx_tell("lx: %s: ARP %s, %u.%u.%u.%u (%02x:%02x:%02x:%02x:%02x:%02x) asks for %u.%u.%u.%u, %u bytes%s\n", what,
 		    e[21] == 1 ? "request" : e[21] == 2 ? "REPLY" : "of an unknown kind", e[28], e[29], e[30], e[31], e[22], e[23],
 		    e[24], e[25], e[26], e[27], e[38], e[39], e[40], e[41], length, how);
