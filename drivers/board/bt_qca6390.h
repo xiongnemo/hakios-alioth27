@@ -3,7 +3,7 @@
  * The controller's four votes are looked up together, even though only three
  * rails also appear in the WLAN list. The WLAN enable is never BT_EN.
  */
-#include "qcom_vreg.h"
+#include "qca6390_power.h"
 
 static bool
 bt6390_survey(void)
@@ -37,6 +37,316 @@ bt6390_survey(void)
 	return found == W->supply_count;
 }
 
+/* QUP0 (touch) and PCIe0 (WLAN) also update this GCC word by read/modify/write.
+ * Only run a writing probe with both drivers disabled. Journal the new votes. */
+static uint32_t bt6390_initial;
+static uint32_t bt6390_mask(void)
+{
+	return (1u << W->votes[0]) | (1u << W->votes[1]) | (1u << W->votes[2]);
+}
+
+static bool
+bt6390_live(void)
+{
+	return (rd(VOTE) & bt6390_mask()) == bt6390_mask() &&
+	    !(rd(gcc + W->clocks[1]) & 2) && engine_clocked();
+}
+static unsigned bt6390_step;
+static bool bt6390_active, bt6390_hwcg, bt6390_configured;
+static const uint16_t bt6390_regs[] = {
+	0x48, 0x4c, 0x22c, 0x258, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x270,
+	0x280, 0x284, 0x288, 0x28c, 0x294, 0x2a4, 0x2a8, 0x80c, 0x810, 0x814
+};
+#define BT6390_COUNT (sizeof(bt6390_regs) / sizeof(bt6390_regs[0]))
+static uint32_t bt6390_saved[BT6390_COUNT];
+
+static bool
+bt6390_clock(void)
+{
+	bt6390_initial = rd(VOTE);
+	if ((bt6390_initial & (1u << W->votes[2])) || (rd(RCG(0)) & 1)) {
+		hakios_say("bt6390: UART owned or clock update pending\n");
+		return false;
+	}
+	bt6390_active = true;
+	vm_offset_t slave = gcc + W->clocks[1];
+	if (rd(slave) & 2) {
+		bt6390_hwcg = true;
+		wr(slave, rd(slave) & ~2u);
+		if (rd(slave) & 2) {
+			return false;
+		}
+	}
+	gcc_cc.base = gcc;
+	if (!hakios_cc_votes_on(&gcc_votes, &gcc_cc, W->vote_register, bt6390_mask(), "QUP6") ||
+	    rd(VOTE) != (bt6390_initial | bt6390_mask())) {
+		return false;
+	}
+	for (unsigned i = 0; i < 1000 && !bt6390_live(); i++) {
+		bt_wait_us(10);
+	}
+	if (!bt6390_live()) {
+		hakios_say("bt6390: UART still halted\n");
+		return false;
+	}
+	uint32_t protocol = rd(SE(0x68)) >> 8 & 255;
+	uint32_t status = rd(SE(0x40)), tx = rd(SE(0x800)), rx = rd(SE(0x804));
+	hakios_say("bt6390: clocked protocol %u status %#x TX %#x RX %#x\n", protocol, status, tx, rx);
+	return protocol == 2 && !(status & 0x1001) && !(rd(SE(0x64)) & 1) &&
+	    !(tx & 0x0fffffff) && !(rx & 0x01ffffff);
+}
+
+/* Keep the firmware clock source and pins for the internal loopback. */
+static bool
+bt6390_loopback(void)
+{
+	static const uint8_t probe[] = { 0x55, 0xa5, 0x0f, 0xf0, 0x3c };
+	uint8_t got[sizeof(probe)];
+	if (!bt6390_live() || (rd(SE(0x40)) & 0x1001) ||
+	    ((rd(SE(0xe24)) >> 16) & 0x3f) < sizeof(probe) || ((rd(SE(0xe28)) >> 16) & 0x3f) < 8 ||
+	    (rd(RCG(0)) & 1)) {
+		return false;
+	}
+	for (unsigned i = 0; i < BT6390_COUNT; i++) {
+		bt6390_saved[i] = rd(SE(bt6390_regs[i]));
+	}
+	bt6390_configured = true;
+	wr(SE(0x48), 0x41);
+	wr(SE(0x4c), 0x41);
+	wr(SE(0x22c), 1);
+	wr(SE(0x258), 0);
+	wr(SE(0x25c), 2);
+	wr(SE(0x280), 0);
+	wr(SE(0x260), 0xf);
+	wr(SE(0x264), 0);
+	wr(SE(0x284), 0x4380e);
+	wr(SE(0x288), 0xc3e0e);
+	wr(SE(0x268), 8);
+	wr(SE(0x28c), 8);
+	wr(SE(0x26c), 0);
+	wr(SE(0x294), 160);
+	wr(SE(0x2a4), 0);
+	wr(SE(0x2a8), 0);
+	wr(SE(0x80c), 1);
+	wr(SE(0x810), 0);
+	wr(SE(0x814), 6);
+	wr(SE(0x618), ~0u);
+	wr(SE(0x648), ~0u);
+	wr(SE(0x630), START | 0x80);
+	wr(SE(0x270), sizeof(probe));
+	wr(SE(0x600), START);
+	for (unsigned i = 0; i < sizeof(probe); i++) {
+		wr(SE(0x700), probe[i]);
+	}
+	uint64_t deadline = now_us() + 100000;
+	for (unsigned i = 0; i < sizeof(probe); i++) {
+		if (!receive_byte(&got[i], deadline)) {
+			return false;
+		}
+	}
+	bool ok = !memcmp(got, probe, sizeof(got)) && (rd(SE(0x610)) & (M_DONE | M_ERRORS)) == M_DONE;
+	hakios_say("bt6390: loopback %s\n", ok ? "5/5" : "mismatch");
+	return ok;
+}
+
+/* The H4 Reset and version commands fit in the FIFO in one go. There is no
+ * firmware transfer, discovery, pairing or hand-off to the system here. */
+static bool bt6390_pins, bt6390_source;
+
+/* GPLL0 even at 300 MHz times 384 / 15625 gives 7.3728 MHz. Do not
+ * overwrite a pending update, including on the error path. */
+static bool
+bt6390_rate(const uint32_t regs[5])
+{
+	if (!wait_clear(RCG(0), 1, 500)) {
+		return false;
+	}
+	for (unsigned i = 4; i; i--) {
+		wr(RCG(i * 4), regs[i]);
+	}
+	wr(RCG(0), (regs[0] & 2u) | 1u);
+	if (!wait_clear(RCG(0), 1, 500)) {
+		return false;
+	}
+	for (unsigned i = 1; i < 5; i++) {
+		if ((rd(RCG(i * 4)) ^ regs[i]) & (i == 1 ? 0x371f : 0xffff)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static uint32_t bt6390_cfg[4], bt6390_enable;
+
+static int
+bt6390_command(uint16_t opcode, bool version, uint8_t event[258])
+{
+	const uint8_t command[] = { 1, (uint8_t)opcode, (uint8_t)(opcode >> 8), version, 0x19 };
+	unsigned n = version ? 5 : 4;
+	if (!bt6390_live() || !wait_clear(SE(0x40), 1, 500) || (rd(SE(0x800)) & 0xfffffff)) {
+		return 0;
+	}
+	wr(SE(0x618), ~0u);
+	wr(SE(0x270), n);
+	wr(SE(0x600), START);
+	for (unsigned i = 0; i < n; i++) {
+		wr(SE(0x700), command[i]);
+	}
+	uint64_t deadline = now_us() + 500000;
+	int size = receive_event(event, deadline, false);
+	if (!bt6390_live() || size < 7 || event[1] != 0x0e || !event[3] || event[4] != command[1] ||
+	    event[5] != command[2] || event[6] != 0 || (rd(SE(0x610)) & (M_DONE | M_ERRORS)) != M_DONE) {
+		return 0;
+	}
+	return size;
+}
+
+static bool
+bt6390_rom(void)
+{
+	const struct hakios_board *b = hakios_board();
+	uint8_t event[258];
+	const unsigned enable = W->enable_gpio;
+
+	/* The sideband (124) and the WLAN enable (20) belong to neither this
+	 * experiment nor its cleanup. Do not reset a controller already high. */
+	bt6390_enable = rd(GPIO_CFG(enable));
+	if ((bt6390_enable & 0x3c) || (rd(GPIO_IO(enable)) & 3) || !b->rpmh.rsc ||
+	    !bt6390_live() || (rd(SE(0x804)) & 0x01ffffff) || rx_left) {
+		return false;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		bt6390_cfg[i] = rd(GPIO_CFG(W->uart_pins[i]));
+		unsigned fn = (bt6390_cfg[i] >> 2) & 15;
+		if (fn != 0 && fn != W->uart_function) {
+			return false;
+		}
+	}
+	/* End the loopback before changing the pin mux. */
+	wr(SE(0x634), 4);
+	if (!wait_clear(SE(0x40), 0x1001, 500)) {
+		return false;
+	}
+	wr(SE(0x22c), 0);
+	for (unsigned i = 0; i < 5; i++) {
+		saved_rcg[i] = rd(RCG(i * 4));
+	}
+	const uint32_t rate[] = { saved_rcg[0], 0x2601, 384, ~(15625u - 384) & 0xffff, ~15625u & 0xffff };
+	bt6390_source = true;
+	if (!bt6390_rate(rate) || !bt6390_live()) {
+		return false;
+	}
+	wr(SE(0x48), 0x41);
+	wr(SE(0x4c), 0x41);
+	rsc_base = ml_io_map(b->rpmh.rsc, 0x10000);
+	hakios_say("bt6390: 115200, four RPMh votes held to reset, sideband untouched\n");
+	if (!qca6390_power((const struct cmd_db_header *)db, rsc_base, true, bt6390_step) ||
+	    (rd(GPIO_IO(enable)) & 3) || rd(GPIO_CFG(enable)) != bt6390_enable) {
+		return false;
+	}
+	bt6390_pins = true;
+	gpio_output(enable, false, PULL_DOWN, 2);
+	if ((rd(GPIO_CFG(enable)) & 0x3ff) != (PULL_DOWN | CFG_OUTPUT) || (rd(GPIO_IO(enable)) & 2)) {
+		return false;
+	}
+	sleep_ms(56);
+	gpio_set(enable, true);
+	sleep_ms(56);
+	if (!(rd(GPIO_IO(enable)) & 2) || !bt6390_live()) {
+		return false;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned pull = i == 1 ? PULL_DOWN : i == 2 ? PULL_UP : PULL_NONE;
+		gpio_configure(W->uart_pins[i], W->uart_function, pull, 2, false);
+		if ((rd(GPIO_CFG(W->uart_pins[i])) & 0x3ff) != (CFG_FUNCTION(W->uart_function) | pull)) {
+			return false;
+		}
+	}
+	wr(SE(0x648), ~0u);
+	wr(SE(0x630), START | 0x80);
+	if (bt6390_command(0x0c03, false, event) != 7 ||
+	    bt6390_command(0x1001, false, event) != 15 || event[11] != 29 || event[12] != 0 ||
+	    bt6390_command(0xfc00, true, event) != 21 || event[7] != 0x19 ||
+	    rx_left || (rd(SE(0x804)) & 0x1ffffff)) {
+		hakios_say("bt6390: no complete ROM version\n");
+		return false;
+	}
+	uint32_t product = little32(event + 9), rom = event[15] | (uint32_t)event[16] << 8, soc = little32(event + 17);
+	hakios_say("bt6390: product %#x ROM %#x SoC %#x\n", product, rom, soc);
+	return product == 0x10 && rom == 0x200 && soc == 0x400a0200;
+}
+
+/* Also called at loader return with interrupts off. Never use the UART if
+ * clocks have gone away. Never touch a vote the wrapper already held. */
+static bool
+bt6390_cleanup(void)
+{
+	bool ok = true;
+	if (bt6390_pins) {
+		gpio_set(W->enable_gpio, false);
+		ok &= !(rd(GPIO_IO(W->enable_gpio)) & 2);
+	}
+	if (bt6390_configured) {
+		if (bt6390_live()) {
+			wr(SE(0x604), 4);
+			wr(SE(0x634), 4);
+			if (!wait_clear(SE(0x40), 0x1001, 300)) {
+				wr(SE(0x604), 2);
+				wr(SE(0x634), 2);
+			}
+			if (wait_clear(SE(0x40), 0x1001, 300)) {
+				uint32_t words = rd(SE(0x804)) & 0x1ffffff;
+				if (words > ((rd(SE(0xe28)) >> 16) & 0x3f)) {
+					ok = false;
+				} else {
+					while (words--) {
+						(void)rd(SE(0x780));
+					}
+				}
+				rx_left = 0;
+				ok &= !(rd(SE(0x804)) & 0x1ffffff) && !(rd(SE(0x800)) & 0xfffffff);
+				for (unsigned i = 0; i < BT6390_COUNT; i++) {
+					wr(SE(bt6390_regs[i]), bt6390_saved[i]);
+				}
+				wr(SE(0x618), ~0u);
+				wr(SE(0x648), ~0u);
+			} else {
+				ok = false;
+			}
+		} else {
+			ok = false;
+		}
+		bt6390_configured = false;
+	}
+	if (bt6390_pins) {
+		for (unsigned i = 0; i < 4; i++) {
+			wr(GPIO_CFG(W->uart_pins[i]), bt6390_cfg[i]);
+			ok &= rd(GPIO_CFG(W->uart_pins[i])) == bt6390_cfg[i];
+		}
+		wr(GPIO_CFG(W->enable_gpio), bt6390_enable);
+		ok &= rd(GPIO_CFG(W->enable_gpio)) == bt6390_enable &&
+		    !(rd(GPIO_IO(W->enable_gpio)) & 2);
+		bt6390_pins = false;
+	}
+	if (bt6390_source) {
+		if (!bt6390_rate(saved_rcg)) {
+			hakios_say("bt6390: UART source restore unconfirmed\n");
+			ok = false;
+		}
+		bt6390_source = false;
+	}
+	ok &= hakios_cc_undo(&gcc_votes) == 0;
+	if (bt6390_hwcg) {
+		vm_offset_t slave = gcc + W->clocks[1];
+		wr(slave, rd(slave) | 2);
+		ok &= !!(rd(slave) & 2);
+		bt6390_hwcg = false;
+	}
+	ok &= (rd(VOTE) & bt6390_mask()) == (bt6390_initial & bt6390_mask());
+	bt6390_active = false;
+	return ok;
+}
+
 static void
 bt6390_thread(__unused void *arg, __unused wait_result_t result)
 {
@@ -46,7 +356,21 @@ bt6390_thread(__unused void *arg, __unused wait_result_t result)
 	tlmm = ml_io_map(b->pins.tlmm, TLMM_SIZE);
 	db = ml_io_map_wcomb(b->rpmh.cmd_db, b->rpmh.cmd_db_size);
 	bool ok = se && gcc && tlmm && db && bt6390_survey();
-	hakios_say("bt6390: step 1 %s\n", ok ? "done" : "stopped");
+	if (ok && bt6390_step >= 2) {
+		ok = bt6390_clock();
+	}
+	if (ok && bt6390_step >= 3) {
+		ok = bt6390_loopback();
+	}
+	if (ok && bt6390_step == 4) {
+		ok = bt6390_rom();
+	}
+	if (bt6390_active) {
+		bool clean = bt6390_cleanup();
+		hakios_say("bt6390: restore %s\n", clean ? "done" : "failed");
+		ok &= clean;
+	}
+	hakios_say("bt6390: step %u %s\n", bt6390_step, ok ? "done" : "stopped");
 	thread_terminate(current_thread());
 }
 
@@ -56,8 +380,8 @@ bt6390_init(void)
 	const struct hakios_board *b = hakios_board();
 	unsigned step = 0;
 	thread_t thread;
-	/* Boot-arg bt_step=1 inspects alioth's QCA6390 pins, supplies and clocks without writing, reading the UART only if clocked. */
-	if (!PE_parse_boot_argn("bt_step", &step, sizeof(step)) || step != 1) {
+	/* Boot-arg bt_step=1 inspects alioth's QCA6390 pins, supplies and clocks without writes, 2 temporarily votes for QUP6, 3 adds internal UART loopback, 4 powers the controller for a ROM version check (radio votes held to reset). For 2 to 4 set touchscreen=0 and wifi=0 without wifi_step. */
+	if (!PE_parse_boot_argn("bt_step", &step, sizeof(step)) || step == 0 || step > 4) {
 		return;
 	}
 	if (!b || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250") ||
@@ -66,6 +390,17 @@ bt6390_init(void)
 		hakios_say("bt6390: unexpected wiring\n");
 		return;
 	}
+	if (step >= 2) {
+		int32_t touch = -1, wlan = -1, probe = 0;
+		PE_parse_boot_argn("touchscreen", &touch, sizeof(touch));
+		PE_parse_boot_argn("wifi", &wlan, sizeof(wlan));
+		PE_parse_boot_argn("wifi_step", &probe, sizeof(probe));
+		if (touch || wlan || probe) {
+			hakios_say("bt6390: step %u stopped: need touchscreen=0 wifi=0 without wifi_step\n", step);
+			return;
+		}
+	}
+	bt6390_step = step;
 	if (kernel_thread_start(bt6390_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

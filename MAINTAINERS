@@ -499,6 +499,7 @@ WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c
 F:	drivers/board/wifi_qca6390.h
 F:	drivers/board/qca6390_pcie.h
+F:	drivers/board/qca6390_power.h
 F:	drivers/board/pcie_phy_sm8250.h
 F:	drivers/board/mhi.h
 F:	drivers/board/wlfw.c

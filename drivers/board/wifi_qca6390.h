@@ -45,7 +45,7 @@ static vm_offset_t qca_pins;
 
 #include "mhi.h"
 #include "qca6390_pcie.h"
-#include "qcom_vreg.h"
+#include "qca6390_power.h"
 
 #define QCA_STEPS               5u
 
@@ -244,37 +244,11 @@ qca_supply(unsigned i)
 static bool
 qca_supplies(void)
 {
-	const struct hakios_board *b = hakios_board();
-	struct hakios_vreg rail[8];
-
-	if (!cmd_db_there() || b->wifi.rail_count == 0 || b->wifi.rail_count > 8) {
-		printf("wifi: %u: RPMh's list of supplies is not there\n", step);
+	if (!cmd_db_there()) {
 		return false;
 	}
-	bzero(rail, sizeof(rail));
-	for (unsigned i = 0; i < b->wifi.rail_count; i++) {
-		if (!hakios_vreg_find(&rail[i], cmd_db, CMD_DB_SIZE, b->wifi.rail[i], CMD_DB_VRM)) {
-			printf("wifi: %u: RPMh does not have the radio's supply \"%s\": none is asked for\n", step, b->wifi.rail[i]);
-			return false;
-		}
-	}
 	need(&rsc);
-	for (unsigned i = 0; i < b->wifi.rail_count; i++) {
-		struct hakios_vreg_request request = { 0 };
-		const char *problem;
-
-		(void)hakios_vreg_add(&request, &rail[i], VRM_VOLTAGE, b->wifi.rail_mv[i], true);
-		(void)hakios_vreg_add(&request, &rail[i], VRM_ENABLE, 1, true);
-		hakios_rpmh_lock();
-		problem = hakios_vreg_send(rsc.base, hakios_board()->rpmh.tcs_offset, &request);
-		hakios_rpmh_unlock();
-		if (problem != NULL) {
-			printf("wifi: %u: RPMh does not give %s at %u mV: %s\n", step, b->wifi.rail[i], b->wifi.rail_mv[i], problem);
-			return false;
-		}
-		printf("wifi: %u: RPMh gives %s (%#x) at %u mV\n", step, b->wifi.rail[i], rail[i].address, b->wifi.rail_mv[i]);
-	}
-	return true;
+	return qca6390_power(cmd_db, rsc.base, false, step);
 }
 
 /* The link up and the radio found: from the pins on, as after a restart of the phone or after pcie_quiet(). */

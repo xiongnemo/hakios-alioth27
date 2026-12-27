@@ -435,6 +435,8 @@ transmit(const uint8_t *bytes, unsigned length)
 	return transmit_failed();
 }
 
+static bool bt6390_live(void);
+
 /* Keep unused bytes of a FIFO word, including when two H4 events share that word. */
 static uint32_t rx_word;
 static unsigned rx_left;
@@ -457,6 +459,9 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 			rx_word >>= 8;
 			rx_left--;
 			return true;
+		}
+		if (W->enable_gpio && !bt6390_live()) {
+			return false;
 		}
 		irq = rd(SE(0x640));
 
@@ -857,11 +862,17 @@ static const struct board_bt_controller qualcomm_uart = {
 	.name = "the Qualcomm controller on the UART", .send = controller_send, .receive = controller_receive,
 };
 
+#include "bt_qca6390.h"
+
 void
 hakios_bt_uart_quiesce(void)
 {
 	returning = true;
-	bt_cleanup();
+	if (bt6390_active) {
+		(void)bt6390_cleanup();
+	} else {
+		bt_cleanup();
+	}
 	returning = false;
 }
 
@@ -947,8 +958,6 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	hakios_say("bt-uart: done\n");
 	thread_terminate(current_thread());
 }
-
-#include "bt_qca6390.h"
 
 void
 hakios_bt_uart_init(void)

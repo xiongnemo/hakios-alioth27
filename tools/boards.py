@@ -254,7 +254,7 @@ FEATURE_BOOTARGS = {
     'wifi-qca6390': 'wifi_step=1 looks; wifi_step=2 to 5 goes on by steps, to a scan; wifi=1 is all of it for Darwin',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
-    'bluetooth-qca6390': 'bt_step=1 inspects the QCA6390 UART without writing',
+    'bluetooth-qca6390': 'bt_step=1 looks, 2 votes for the UART clock, 3 loops back internally, 4 asks for the ROM version',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names

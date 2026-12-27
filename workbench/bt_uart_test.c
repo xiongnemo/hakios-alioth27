@@ -15,7 +15,10 @@ static bool on_second_bus;
 static struct spmi_peripheral namesake;
 static unsigned namesake_reads;
 static uint32_t engine[0x1000], clocks[0x60000 / 4];
-static unsigned k40_writes;
+static unsigned k40_writes, k40_rcg;
+static bool k_dropped, k_sticky;
+static bool k_vendor, k_wrong, k_extra, k_opcode, k_mux, k_pin, k_source;
+static unsigned k_enable;
 static unsigned touches, mappings, unexpected, pmic_reads, tx_commands, read_starts, rpmh_count;
 static unsigned loopbacks, rx_cancels;
 static unsigned rpmh_locks, spmi_locks, lock_at_return, power_steps;
@@ -159,6 +162,44 @@ peer(void)
 		done_after = tx_size;
 		return;
 	}
+	if (b->bluetooth.enable_gpio && !loopback) {
+		static const uint8_t local[] = { 4, 0x0e, 12, 1, 1, 0x10, 0, 9, 0, 0, 9, 29, 0, 0x2b, 0xd };
+		static const uint8_t rom[] = { 4, 0x0e, 18, 1, 0, 0xfc, 0, 0x19, 0, 0x10, 0, 0, 0, 1, 0, 0, 2, 0, 2, 0x0a, 0x40 };
+		static const uint8_t read_local[] = { 1, 1, 0x10, 0 };
+		unsigned c = tx_commands++;
+		CHECK(c < 3 && read_starts == 2 && loopbacks == 1 && rx_cancels == 1, "HCI follows loopback and RX restart");
+		CHECK(tx_size == (c == 2 ? 5u : 4u) && !memcmp(tx, !c ? reset_cmd : c == 1 ? read_local : ver_cmd, tx_size),
+		    "only reset, read local version, EDL version, in order");
+		CHECK(model.cfg[21] == 0x201 && model.io[21] == 2 && model.cfg[16] == 4 && model.cfg[17] == 5 &&
+		    model.cfg[18] == 7 && model.cfg[19] == 4, "only the K40 UART mux and Bluetooth enabled");
+		CHECK(power_steps == 4 && rpmh_count == 8 && clocks[(b->bluetooth.clock_source + 4) / 4] == 0x2601 &&
+		    clocks[(b->bluetooth.clock_source + 8) / 4] == 384, "four supplies and fractional clock before H4");
+		rx_size = !c ? sizeof(reset_evt) : c == 1 ? sizeof(local) : sizeof(rom);
+		memcpy(rx, !c ? reset_evt : c == 1 ? local : rom, rx_size);
+		if (!c && bad_reset) rx[6] = 1;
+		if (!c && silent) rx_size = 0;
+		if (c == 1 && k_vendor) rx[11]++;
+		if (c == 2 && k_wrong) rx[17]++;
+		if (c == 2 && short_version) rx[2] = 17;
+		if (c == 2 && k_extra) rx[rx_size++] = 0x42;
+		if (c == 2 && k_opcode) rx[5] ^= 1;
+		fifo_words = rx_pos = 0;
+		engine[0x610 / 4] = 1;
+		return;
+	}
+	if (b->bluetooth.enable_gpio && loopback) {
+		const uint8_t wanted[] = { 0x55, 0xa5, 0x0f, 0xf0, 0x3c };
+		CHECK(!model.writes && !rpmh_count, "internal loopback without pins or supplies");
+		CHECK(engine[0x22c / 4] == 1 && tx_size == sizeof(wanted) && !memcmp(tx, wanted, tx_size), "K40 loopback");
+		loopbacks++;
+		memcpy(rx, tx, tx_size);
+		if (garbled) rx[3] ^= 0x80;
+		fifo_words = 0;
+		rx_size = tx_size;
+		rx_pos = 0;
+		engine[0x610 / 4] = 1;
+		return;
+	}
 	if (loopback) {
 		static const uint8_t probe[] = { 0x55, 0xa5, 0x0f, 0xf0, 0x3c };
 		loopbacks++;
@@ -243,7 +284,7 @@ voted(void)
 {
 	uint32_t mask = 0;
 
-	for (unsigned i = 0; i < 5; i++) {
+	for (unsigned i = 0; i < (b->bluetooth.enable_gpio ? 3u : 5u); i++) {
 		mask |= 1u << b->bluetooth.votes[i];
 	}
 	return (clocks[b->bluetooth.vote_register / 4] & mask) == mask;
@@ -303,7 +344,7 @@ hakios_test_rd(vm_offset_t address)
 		}
 		if (clocks_off_until_voted && !voted() &&
 		    (reg == b->bluetooth.clocks[0] || reg == b->bluetooth.clocks[1] || reg == b->bluetooth.clocks[2])) {
-			return 1u << 31;        /* (the halt register: off) */
+			return (1u << 31) | clocks[reg / 4];        /* (the halt register: off) */
 		}
 		return clocks[reg / 4];
 	}
@@ -350,7 +391,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 			engine[0x610 / 4] |= value == 1u << 2 ? 1u << 4 : 1u << 5;     /* (cancelled, or aborted) */
 			fifo_words = 0;
 		} else if (reg == 0x630) {
-			CHECK(value == 1u << 27, "UART RX opcode");
+			CHECK(value == ((1u << 27) | (b->bluetooth.enable_gpio ? 0x80 : 0)), "UART RX opcode");
 			read_starts++;
 		} else if (reg == 0x634) {
 			CHECK(value == 1u << 2 || value == 2, "RX cancel or cleanup abort");
@@ -359,7 +400,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		} else if (reg == 0x700) {
 			CHECK(fifo_words < 16, "a word written to a full TX FIFO");
 			fifo_words++;
-			for (unsigned i = 0; i < 4 && tx_size < engine[0x270 / 4]; i++) {
+			for (unsigned i = 0; i < (b->bluetooth.enable_gpio ? 1u : 4u) && tx_size < engine[0x270 / 4]; i++) {
 				CHECK(tx_size < sizeof(tx), "TX buffer bounds");
 				if (tx_size < sizeof(tx)) {
 					tx[tx_size++] = (uint8_t)(value >> (8 * i));
@@ -375,7 +416,19 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 	}
 	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x60000) {
 		unsigned reg = (unsigned)(address - b->clocks.gcc);
-		if (reg == b->bluetooth.vote_register || (reg >= b->bluetooth.clock_source && reg <= b->bluetooth.clock_source + 16)) {
+		if ((b->bluetooth.enable_gpio && reg == b->bluetooth.clocks[1]) || reg == b->bluetooth.vote_register || (reg >= b->bluetooth.clock_source && reg <= b->bluetooth.clock_source + 16)) {
+			if (b->bluetooth.enable_gpio) {
+				if (reg == b->bluetooth.vote_register && k_dropped) value &= ~(1u << 16);
+				if (reg == b->bluetooth.clocks[1]) {
+					value &= ~(1u << 31);   /* halt status is read-only */
+					if (k_sticky) value |= 2;
+				}
+				if (reg >= b->bluetooth.clock_source && reg <= b->bluetooth.clock_source + 16) {
+					CHECK(!(clocks[b->bluetooth.clock_source / 4] & 1), "never alter a pending RCG");
+					k40_rcg++;
+					if (k_source && reg == b->bluetooth.clock_source + 8) value = 0;
+				}
+			}
 			clocks[reg / 4] = reg == b->bluetooth.clock_source && !rcg_stuck ? value & ~1u : value;
 		} else {
 			unexpected++;
@@ -383,6 +436,16 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		return;
 	}
 	if (address >= model.base && address < model.base + 0x100000) {
+		if (b->bluetooth.enable_gpio) {
+			unsigned pin = (unsigned)(address - model.base) >> 12;
+			CHECK((pin >= 16 && pin <= 19) || pin == 21, "no sideband or WLAN writes even transiently");
+			if (pin == 21 && (address & 4) && value) {
+				CHECK(power_steps == 4 && model.cfg[21] == 0x201, "BT_EN low first, supplies on");
+				k_enable++;
+				if (k_pin) return;
+			}
+			if (k_mux && pin == 17 && value == 5) return;
+		}
 		tlmm_model_wr(address, value);
 		return;
 	}
@@ -399,7 +462,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 					votes[rpmh_count++].value = rsc.data[i];
 				}
 			}
-			if (power_steps < 7) {
+			if (power_steps < (b->bluetooth.enable_gpio ? 4u : 7u)) {
 				unsigned i = power_steps++;
 				uint32_t base = 0x40000 + i * 0x100;
 				CHECK(rsc.address[0] == base + (i == 6 ? 4 : 0), "supply/RF order %u", i);
@@ -690,11 +753,50 @@ k40_probe(const char *scenario)
 	b = hakios_board();
 	CHECK(b && b->bluetooth.serial_engine == 0x998000 && b->wifi.enable == 20 && b->bluetooth.enable_gpio == 21,
 	    "K40 QUP6 and distinct enables");
-	bool off = !strcmp(scenario, "k_off");
-	bool missing = !strcmp(scenario, "k_missing");
-	clocks_off_until_voted = !strcmp(scenario, "k_halted");
-	boot_args = off ? "bt=2" : "bt_step=1";
+	bool vote = !strcmp(scenario, "k_vote"), busy = !strcmp(scenario, "k_busy");
+	bool stuck = !strcmp(scenario, "k_stuck"), held = !strcmp(scenario, "k_held");
+	bool rom = !strncmp(scenario, "k_rom", 5);
+	bool occupied = !strcmp(scenario, "k_rom_owned");
+	bool foreign = !strcmp(scenario, "k_rom_foreign");
+	k_mux = !strcmp(scenario, "k_rom_mux");
+	k_pin = !strcmp(scenario, "k_rom_pin");
+	k_vendor = !strcmp(scenario, "k_rom_vendor");
+	k_opcode = !strcmp(scenario, "k_rom_opcode");
+	k_extra = !strcmp(scenario, "k_rom_extra");
+	k_wrong = !strcmp(scenario, "k_rom_wrong");
+	short_version = !strcmp(scenario, "k_rom_short");
+	bad_reset = !strcmp(scenario, "k_rom_reset");
+	silent = !strcmp(scenario, "k_rom_silent");
+	rcg_stuck = !strcmp(scenario, "k_rom_stuck");
+	k_source = !strcmp(scenario, "k_rom_rate");
+	rsc.base = b->rpmh.rsc + b->rpmh.tcs_offset;
+	rsc.busy = !strcmp(scenario, "k_rom_busy");
+	bool loop = rom || !strcmp(scenario, "k_loop") || !strcmp(scenario, "k_bad_loop");
+	k_dropped = !strcmp(scenario, "k_dropped");
+	k_sticky = !strcmp(scenario, "k_sticky");
+	bool touch = !strcmp(scenario, "k_touch"), wifi = !strcmp(scenario, "k_wifi");
+	bool pci = !strcmp(scenario, "k_pci"), implicit = !strcmp(scenario, "k_implicit");
+	bool blocked = touch || wifi || pci || implicit;
+	bool writes = vote || busy || stuck || held || loop || k_dropped || k_sticky || blocked;
+	garbled = !strcmp(scenario, "k_bad_loop");
+	stuck_clock = stuck;
+	unsigned initial = 0x410437f | (held ? (1u << 16) | (1u << 7) : 0);
+	clocks[b->bluetooth.vote_register / 4] = initial;
+	clocks[b->bluetooth.clocks[1] / 4] = 2;
+	engine[0xe24 / 4] = engine[0xe28 / 4] = 16u << 16;
+	engine[0x40 / 4] = busy;
+	engine[0x48 / 4] = 0x55;
+	bool off = !strcmp(scenario, "k_off") || !strcmp(scenario, "k_invalid");
+	bool missing = !strcmp(scenario, "k_missing") || !strcmp(scenario, "k_rom_missing");
+	clocks_off_until_voted = writes || !strcmp(scenario, "k_halted");
+	boot_args = !strcmp(scenario, "k_invalid") ? "bt_step=5 touchscreen=0 wifi=0" : off ? "bt=2" : touch ? "bt_step=3 touchscreen=1 wifi=0" : wifi ? "bt_step=2 touchscreen=0 wifi=1" :
+	    pci ? "bt_step=2 touchscreen=0 wifi=0 wifi_step=2" : implicit ? "bt_step=2" :
+	    rom ? "bt_step=4 touchscreen=0 wifi=0" : loop ? "bt_step=3 touchscreen=0 wifi=0" : writes ? "bt_step=2 touchscreen=0 wifi=0" : "bt_step=1";
 	tlmm_model_at(0x0f900000);
+	model.cfg[16] = model.cfg[17] = model.cfg[19] = model.cfg[21] = 1;
+	model.cfg[18] = foreign ? 8 : 3;
+	model.io[21] = occupied ? 2 : 0;
+	clocks[b->bluetooth.clock_source / 4 + 1] = 0x100000;
 	struct resource list[4];
 	empty();
 	for (unsigned i = 0; i < 4; i++) {
@@ -702,18 +804,44 @@ k40_probe(const char *scenario)
 	}
 	slave(0, 4, list, missing ? 3 : 4);
 	hakios_bt_uart_init();
-	if (!off) {
+	if (blocked) {
+		CHECK(logged("stopped: need") && !mappings && !touches, "refuse concurrent GCC writers");
+	} else if (!off) {
 		for (unsigned i = 0; i < 3000 && !logged("bt6390: step "); i++) {
 			usleep(1000);
 		}
-		CHECK(logged(missing ? "step 1 stopped" : "step 1 done"), "survey result: %s", log_text);
+		bool stop = missing || garbled || busy || stuck || held || k_dropped || k_sticky ||
+		    (rom && strcmp(scenario, "k_rom"));
+		char expected[64];
+		snprintf(expected, sizeof(expected), "bt6390: step %u %s", rom ? 4 : loop ? 3 : writes ? 2 : 1, stop ? "stopped" : "done");
+		CHECK(logged(expected) && (logged("restore failed") == rcg_stuck), "result: %s", log_text);
+		CHECK(!loop || missing || (logged(garbled ? "loopback mismatch" : "loopback 5/5") && loopbacks == 1), "loop result");
+		CHECK(clocks[b->bluetooth.vote_register / 4] == initial && clocks[b->bluetooth.clocks[1] / 4] == 2 &&
+		    engine[0x48 / 4] == 0x55 && (rom || (!model.writes && !rpmh_count)), "shared hardware preserved");
+		CHECK(!held || !k40_writes, "an owned UART left alone");
+		if (rom) {
+			bool early = missing || occupied || foreign;
+			bool powered = !(early || rcg_stuck || k_source || rsc.busy);
+			CHECK(k40_rcg == (early ? 0u : rcg_stuck ? 5u : 10u), "clock switching confined to the version step");
+			CHECK(rcg_stuck || clocks[b->bluetooth.clock_source / 4 + 1] == 0x100000, "previous rate restored");
+			CHECK(k_enable == (unsigned)powered && rpmh_count == (powered ? 8u : 0u), "supplies and enable sequence");
+			CHECK(tx_commands == (!powered || k_mux || k_pin ? 0u : silent || bad_reset ? 1u : k_vendor ? 2u : 3u),
+			    "no extra opcodes, got %u", tx_commands);
+			CHECK(model.cfg[21] == 1 && model.io[21] == (occupied ? 2u : 0) && model.cfg[18] == (foreign ? 8u : 3) &&
+			    model.cfg[16] == 1 && model.cfg[17] == 1 && model.cfg[19] == 1 && !model.drove_wrong, "pins restored");
+			CHECK(!rsc.elsewhere && !rsc.changed_while_sent && !rpmh_locks && !spmi_locks, "no shared transport damage");
+			CHECK(stop || logged("ROM 0x200 SoC 0x400a0200"), "expected device observed");
+		}
+		CHECK((rom || !k40_rcg) && (!(k_sticky || k_dropped) || !logged("clocked protocol")), "no root update or unclocked access");
 		CHECK(logged(missing ? "3 of 4" : "4 of 4"), "all rails accounted for");
-		CHECK(logged(clocks_off_until_voted ? "UART skipped" : "UART protocol 2"), "UART read only if clocked");
+		CHECK(logged(clocks_off_until_voted && !held ? "UART skipped" : "UART protocol 2"), "UART read only if clocked");
 		CHECK(logged("pin 21 ") && logged("pin 124 "), "both sideband pins");
 	}
+	unsigned prior = k40_writes;
 	hakios_bt_uart_quiesce();
+	CHECK(k40_writes == prior, "second cleanup leaves the system alone");
 	CHECK(!off || (!mappings && !touches), "no access without an explicit step");
-	CHECK(!se_reads_off && !k40_writes && !unexpected && !model.elsewhere && !spmi.elsewhere,
+	CHECK(!se_reads_off && (writes || !k40_writes) && !unexpected && !model.elsewhere && !spmi.elsewhere,
 	    "no writes or unexpected reads: %s", log_text);
 	return failures ? 1 : 0;
 }
@@ -727,7 +855,10 @@ main(int argc, char **argv)
 	    "not_an_event", "darwins", "not_darwins", "firmware", "firmware_elf", "firmware_refused", "firmware_missing", "firmware_rom",
 	    "firmware_junk", "firmware_no_reset",
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
-	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice", "k_off", "k_halted", "k_idle", "k_missing" };
+	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice", "k_off", "k_halted", "k_idle", "k_missing",
+	    "k_vote", "k_held", "k_busy", "k_stuck", "k_loop", "k_bad_loop", "k_dropped", "k_sticky", "k_touch", "k_wifi", "k_pci", "k_implicit", "k_invalid",
+	    "k_rom", "k_rom_missing", "k_rom_owned", "k_rom_foreign", "k_rom_mux", "k_rom_pin", "k_rom_vendor", "k_rom_opcode",
+	    "k_rom_extra", "k_rom_wrong", "k_rom_short", "k_rom_reset", "k_rom_silent", "k_rom_stuck", "k_rom_rate", "k_rom_busy" };
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			puts(scenarios[i]);
