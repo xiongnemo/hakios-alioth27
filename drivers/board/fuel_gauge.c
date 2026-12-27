@@ -97,7 +97,8 @@ static struct {
 	bool started;
 	int usb, charger;
 	int64_t sum;
-	unsigned good, bad;
+	unsigned good, bad, seq;
+	int samples[6];
 } meter;
 
 static unsigned
@@ -156,6 +157,7 @@ rest_sample(uint64_t now, bool valid, int ua, int usb, int charger)
 		return;
 	}
 	if (valid) {
+		if (meter.good < 6) meter.samples[meter.good] = ua;
 		meter.sum += ua;
 		meter.good++;
 	} else {
@@ -175,15 +177,21 @@ rest_sample(uint64_t now, bool valid, int ua, int usb, int charger)
 		level[i] = s->gpu_valid && e.gpu_valid && e.level[i] >= s->level[i] ?
 		    (int)rest_ms(e.level[i] - s->level[i]) : -1;
 	}
-	char average[20] = "na";
+	/* Keep the six currents so a median over all samples can be
+	 * compared with the 16.5 trace. Never pool medians of means. */
+	char average[20] = "na", raw[80] = "-";
+	unsigned at = 0;
+	for (unsigned i = 0; i < meter.good && i < 6 && at < sizeof(raw); i++) {
+		at += snprintf(raw + at, sizeof(raw) - at, "%s%d", i ? "," : "", meter.samples[i]);
+	}
 	if (meter.good) snprintf(average, sizeof(average), "%d", (int)(meter.sum / meter.good));
 	say("power-rest: ms=%u avg_out_ua=%s n=%u bad=%u usb=%d charging=%d suspend=hw-only light=%d "
-	    "cpu_idle_ms=%d,%d,%d,%d,%d,%d,%d,%d gpu_ms_1_5=%d,%d,%d,%d,%d unknown=%d work_us=%llu lost=%llu\n",
+	    "cpu_idle_ms=%d,%d,%d,%d,%d,%d,%d,%d gpu_ms_1_5=%d,%d,%d,%d,%d unknown=%d work_us=%llu lost=%llu seq=%u out_ua=%s end\n",
 	    span, average, meter.good, meter.bad, meter.usb, meter.charger,
 	    s->light != e.light ? 2 : (e.light & 3) == REST_DARK ? 0 : (e.light & 3) == REST_LIT ? 1 : -1,
 	    idle[0], idle[1], idle[2], idle[3], idle[4], idle[5], idle[6], idle[7],
 	    level[1], level[2], level[3], level[4], level[5], level[0],
-	    (unsigned long long)((e.ticks - s->ticks) * 10 / 192), (unsigned long long)(e.lost - s->lost));
+	    (unsigned long long)((e.ticks - s->ticks) * 10 / 192), (unsigned long long)(e.lost - s->lost), ++meter.seq, raw);
 	*s = e;
 	meter.sum = meter.good = meter.bad = 0;
 	meter.usb = usb;

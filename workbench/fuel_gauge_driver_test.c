@@ -284,10 +284,11 @@ rest_window(void)
 	CHECK(logged("power-rest: ms=30000 avg_out_ua=300000 n=6 bad=0 usb=2 charging=2 suspend=hw-only light=2"),
 	    "net current and mixed supply: %s", log_text);
 	CHECK(logged("gpu_ms_1_5=5000,0,0,0,24000 unknown=1000 work_us=100000 lost=0"), "closed and open rows: %s", log_text);
+	CHECK(logged("seq=1 out_ua=400000,400000,400000,400000,400000,-200000 end"), "unaveraged samples");
 	rest_job(0, 4);
 	fake_idle_kept = false;
 	rest_sample(61 * sec, false, 123, -1, -1);
-	CHECK(logged("avg_out_ua=na n=0 bad=1 usb=-1 charging=-1"), "no fabricated zero");
+	CHECK(logged("seq=2 out_ua=- end") && logged("avg_out_ua=na n=0 bad=1 usb=-1 charging=-1"), "no fabricated zero");
 	CHECK(logged("cpu_idle_ms=-1,-1,-1,-1,-1,-1,-1,-1 gpu_ms_1_5=0,0,0,0,30000 unknown=0 work_us=0 lost=4"),
 	    "unavailable / crossing an edge: %s", log_text);
 	hakios_rest_gpu.version++;
