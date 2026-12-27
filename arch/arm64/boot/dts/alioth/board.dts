@@ -187,7 +187,7 @@
 	};
 
 	// WCD938x main microphone. GPIO32 is on the south tile. The port and path are the
-	// 16.5 K40 settings (hakios.mic.c), planned only. The probe never applies them.
+	// 16.5 K40 settings (hakios.mic.c). Only explicit live input applies the ADC path.
 	mic {
 		codec-reset = <32>;
 		// Codec DP, master port, sample interval field, offset1, lane, AMIC divider reset value.

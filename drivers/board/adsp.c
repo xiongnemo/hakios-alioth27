@@ -1763,7 +1763,7 @@ apr_input(const uint8_t *data, uint32_t length)
 		    payload < sizeof(words) ? payload : sizeof(words))) {
 			return;
 		}
-		events = apr_events_second;
+		events = __atomic_load_n(&apr_events_second, __ATOMIC_ACQUIRE);
 		if (events != NULL && events(header.from_service, header.from_port, header.opcode, header.token, words,
 		    payload < sizeof(words) ? payload : sizeof(words))) {
 			return;
@@ -1878,7 +1878,7 @@ hakios_adsp_apr_events(hakios_apr_events_t handler)
 void
 hakios_adsp_apr_events_second(hakios_apr_events_t handler)
 {
-	apr_events_second = handler;
+	__atomic_store_n(&apr_events_second, handler, __ATOMIC_RELEASE);
 }
 
 /* A command to one of the DSP's services, and its answer waited for: true, and the answer in apr_answer, if it came. */

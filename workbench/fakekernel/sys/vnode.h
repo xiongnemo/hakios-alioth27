@@ -20,8 +20,17 @@ static vnode_t rootvnode __attribute__((unused)) = NULLVP;
 static inline vfs_context_t vfs_context_kernel(void) { return NULL; }
 static inline kauth_cred_t vfs_context_ucred(vfs_context_t context __unused) { return NULL; }
 static inline proc_t vfs_context_proc(vfs_context_t context __unused) { return NULL; }
+#define VNODE_LOOKUP_NOFOLLOW_ANY 8
+static vnode_t fake_system_executable;
+static bool fake_readonly;
+static inline int vnode_vfsisrdonly(vnode_t vp __unused) { return fake_readonly; }
+static inline int vnode_isreg(vnode_t vp) { return vp != NULLVP; }
 static inline int vnode_lookup(const char *path __unused, int flags __unused, vnode_t *vnode __unused, vfs_context_t context __unused)
 {
+	if (fake_system_executable && flags == VNODE_LOOKUP_NOFOLLOW_ANY && !strcmp(path, "/usr/libexec/audiomxd")) {
+		*vnode = fake_system_executable;
+		return 0;
+	}
 	return ENOENT;
 }
 static inline int vnode_getattr(vnode_t vnode __unused, struct vnode_attr *attributes __unused, vfs_context_t context __unused)
