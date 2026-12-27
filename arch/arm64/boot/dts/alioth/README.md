@@ -25,6 +25,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Brightness | `backlight { }` / `backlight=` | Not tried |
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Works (2026-12-27): the home screen and apps are drawn by it, through the Arcturus Engine of the branch `w26-arcverify`, at 305 MHz; some home screen icons come out too bright. `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
+| Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Listed (written 2026-12-27), not yet run on the phone with this kernel: the 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
 | Sensors | `slpi` / `slpi=1 sensors=1 slpi_step=N` | Not working yet: the sensor DSP is only looked at, never started |
 | Sound, Wi-Fi (QCA6390), modem (SDX55), camera, NFC | | No driver on this branch yet |
 

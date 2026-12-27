@@ -22,6 +22,7 @@ section 时，`tools/boards.py check` 拒绝它；`tools/boards.py status NAME` 
 | `touch-ft3658u` | `pins { }`；`clocks { }`；`rpmh { }` | `touch { }`：`serial-engine`、`clocks`、`vote-register`、`votes`、`bus-pins`、`interrupt`、`reset`、`io-supply`、`analog-supply` | `touchscreen=1` |
 | `speaker-aw88261` | `pins { }`；`clocks { }`；`rpmh { }`；`smmu { }`：`audio-stream` | `speaker { }`：`sda`、`scl`、`addresses`、`interrupts`、`sound-pins`、`sound-function` | `speaker_probe=N` 只观察；`sound=N` 配合 `adsp=1` |
 | `haptic-aw86927` | `pins { }` | `haptic { }`：`sda`、`scl`、`reset`、`interrupt`、`f0-calibration` | `haptic=N` |
+| `haptic-aw8697` | `pins { }` | `haptic { }`：`sda`、`scl`、`reset`、`interrupt`、`f0-calibration` | `haptic=N` |
 | `torch-pm8350c` | `spmi { }`：`channels` | `torch { }`：`flash`、`alarm` | `torch=1` 只观察；`torch=3` 是给 Darwin 用的手电筒 |
 | `camera-sm7325` | `spmi { }`：`channels`；`pins { }`；`clocks { }`；`rpmh { }`；`smmu { }`：`camera-stream`；`camera { }` | `camera { }`：`pmic-pins`、`pmic-reset`、`sensors` | `cam=N` |
 | `wifi-wcn6750` | `rpmh { }`；`pins { }`；`spmi { }`；`ipc { }`；`smmu { }`：`wifi-stream` | `wifi { }`：`radio-model`、`dsp-memory`、`dsp-memory-size` | `wifi=1` |

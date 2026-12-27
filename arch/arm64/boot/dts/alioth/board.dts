@@ -21,7 +21,7 @@
 	// with thermal=1); cpufreq=1 asks for more, thermal=2 holds it back when hot.
 	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh",
-	           "battery-fg-gen4", "slpi";
+	           "battery-fg-gen4", "slpi", "haptic-aw8697";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -67,6 +67,16 @@
 		io-supply = "ldoc1";            // L1C, 1.8 V
 		analog-supply = "ldoc10";       // L10C, 3.0 V on this phone
 		coordinates = <1079 2399>;      // the panel's pixels: the tree's display-coords are 8x these
+	};
+
+	// The motor's AW8697 on the pins of QUP11 (south tile), as the 16.5 port drives it on this phone. The calibration is
+	// what works there; each motor has its own (Android: /mnt/vendor/persist/haptics/vib_cal_f0).
+	haptic {
+		sda = <60>;
+		scl = <61>;
+		reset = <130>;
+		interrupt = <129>;
+		f0-calibration = <0x05>;
 	};
 
 	// The separate sensor DSP (qcom,ssc@5c00000, pil_slpi_region), as on this board's 16.5 port.

@@ -194,9 +194,10 @@ K:	gpu-a660; gpu=, metal=
 
 HAPTICS
 F:	drivers/board/haptic.c
+F:	drivers/board/haptic_aw8697.h
 F:	drivers/iokit/BoardHaptics.cpp
 T:	workbench/haptic_driver_test.c
-K:	haptic-aw86927; haptic=
+K:	haptic-aw86927, haptic-aw8697; haptic=
 
 IMAGES
 F:	tools/image.py

@@ -51,9 +51,85 @@ clock_ms(void)
 	return mach_absolute_time() / 1000000;
 }
 
+/*
+ * The other chip, an AW8697: its state at 0x46, its RAM opened by 0x04 [5], in standby while 0x04 [0] is set. As the
+ * real one, in standby it reports its supply low, in its status and in its flags; the flags are cleared by a read.
+ */
+static bool is_aw8697, supply_low, never_measured;
+static unsigned soft_resets, started_in_standby;
+static struct { uint8_t waveform, loop, gain; } starts[8];      /* the first starts, as the registers were */
+static unsigned short_at;                                       /* the start that trips the boost's protection, from 1 */
+
+static void
+aw8697_registers(void)
+{
+	memset(device.reg, 0, sizeof(device.reg));
+	device.reg[0x00] = 0x97;
+	device.reg[0x04] = 0x01;
+}
+
+static void
+aw8697_written(uint8_t reg, uint8_t value)
+{
+	register_written[reg] = true;
+	if (reg == 0x00) {
+		soft_resets += value == 0xaa;
+		aw8697_registers();
+		return;
+	}
+	if (reg == 0x40) {
+		ram_at = (unsigned)value << 8 | (ram_at & 0xff);
+	} else if (reg == 0x41) {
+		ram_at = (ram_at & 0xff00) | value;
+	} else if (reg == 0x42) {
+		ram_written_closed += (device.reg[0x04] & 0x20) == 0;
+		ram[ram_at++ % sizeof(ram)] = value;
+	} else if (reg == 0x5f && (value & 3) != 0 && !never_measured) {
+		device.reg[0x62] = (value & 2) != 0 && (device.reg[0x04] & 0x20) != 0 ? 0xb0 : device.reg[0x62];
+		value &= 0xfc;                  /* (done: the bit clears itself) */
+	} else if (reg == 0x05 && value == 0x01) {
+		started_in_standby += device.reg[0x04] & 1;
+		if (waveforms_started < 8) {
+			starts[waveforms_started].waveform = device.reg[0x07];
+			starts[waveforms_started].loop = device.reg[0x0f];
+			starts[waveforms_started].gain = device.reg[0x39];
+		}
+		if (++waveforms_started == short_at) {
+			device.reg[0x02] = 0x80;
+		}
+		device.reg[0x46] = device.reg[0x0f] == 0xf0 ? 7 : 0;
+	} else if (reg == 0x05) {
+		device.reg[0x46] = 0;
+	}
+	device.reg[reg] = value;
+}
+
+static uint8_t
+aw8697_read(uint8_t reg)
+{
+	const bool standby = device.reg[0x04] & 1;
+	uint8_t value = device.reg[reg];
+
+	if (reg == 0x42) {
+		return ram[ram_at++ % sizeof(ram)];
+	}
+	if (reg == 0x01) {
+		return standby ? 0x30 : supply_low ? 0x20 : 0x00;
+	}
+	if (reg == 0x02) {
+		device.reg[0x02] = 0;
+		value |= standby ? 0x20 : 0x00;
+	}
+	return value;
+}
+
 static void
 chip_written(uint8_t reg, uint8_t value)
 {
+	if (is_aw8697) {
+		aw8697_written(reg, value);
+		return;
+	}
 	register_written[reg] = true;
 	analog_while_closed += reg >= 0x70 && device.reg[0x5b] != 0x7d;
 	if (reg == 0x40) {
@@ -79,6 +155,9 @@ chip_written(uint8_t reg, uint8_t value)
 static uint8_t
 chip_read(uint8_t reg)
 {
+	if (is_aw8697) {
+		return aw8697_read(reg);
+	}
 	if (reg == 0x42) {
 		uint8_t value = ram[ram_at % sizeof(ram)];
 
@@ -902,6 +981,156 @@ a_fault_after_a_tap(void)
 	EVENTUALLY(haptics_gone == 1, 1000, "the service taken away (%u times)", haptics_gone);
 }
 
+/* ---- the AW8697 --------------------------------------------------------------------------------- */
+
+static void
+phone_with_aw8697(const char *boot)
+{
+	phone("phone-i2c", 0);
+	is_aw8697 = true;
+	aw8697_registers();
+	boot_args = boot;
+	hakios_haptic_init();
+}
+
+/* a look: the chip held in reset, and it stays there */
+static void
+aw8697_look_only(void)
+{
+	phone_with_aw8697("haptic=1");
+	WAIT_FOR(logged("haptic: done"), 5000);
+	CHECK(sda_pin == 70 && logged("nobody answers at 0x5a on the bus of gpio70/71"), "said: %s", log_text);
+	CHECK(model.cfg[RESET] == HELD_IN_RESET && resets_released == 0, "the reset pin is as it was found: %#x", model.cfg[RESET]);
+	never();
+}
+
+/* haptic=3: the stock driver's configuration, the motor's calibration, the waveforms; in standby, and nothing started */
+static void
+aw8697_configured(void)
+{
+	/* (written down a second time: the boost's voltage and currents are the motor's limits) */
+	static const uint8_t wanted[][2] = {
+		{ 0x03, 0xff }, { 0x04, 0x03 }, { 0x2e, 0x40 }, { 0x5f, 0x20 }, { 0x66, 0x40 }, { 0x31, 0x30 }, { 0x32, 0xeb }, { 0x33, 0xd4 },
+		{ 0x4d, 0x12 }, { 0x5d, 0x68 }, { 0x35, 0x0c }, { 0x34, 0x05 }, { 0x47, 0x00 }, { 0x3a, 0x22 }, { 0x5b, 0x0a },
+		{ 0x74, 0x00 }, { 0x75, 0x08 }, { 0x76, 0x03 }, { 0x77, 0xf8 },
+		{ 0x21, 0x08 }, { 0x22, 0x00 }, { 0x23, 0x02 }, { 0x24, 0x00 }, { 0x25, 0x06 }, { 0x26, 0x00 },
+	};
+
+	make_waveforms(3, 40);
+	phone_with_aw8697("haptic=3");
+	WAIT_FOR(logged("haptic: done"), 20000);
+	CHECK(logged("the chip at 0x5a is 0x97, an AW8697") && soft_resets == 1, "found, and reset once: %u: %s", soft_resets, log_text);
+	CHECK(logged("the chip's supply is at 4193 mV"), "its supply measured: %s", log_text);
+	for (unsigned i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+		CHECK(register_written[wanted[i][0]] && device.reg[wanted[i][0]] == wanted[i][1], "register 0x%02x holds 0x%02x, not 0x%02x",
+		    wanted[i][0], device.reg[wanted[i][0]], wanted[i][1]);
+	}
+	CHECK(memcmp(ram + 0x800, waveforms + 4, waveforms_size - 4) == 0 && ram_written_closed == 0, "the waveforms in its RAM (%u written closed)",
+	    ram_written_closed);
+	CHECK(waveforms_started == 0 && !in_reset() && device.driven_high == 0 && model.elsewhere == 0, "nothing played, nothing wrong");
+	hakios_haptic_quiesce();
+	CHECK(in_reset(), "back in reset at the run's end");
+}
+
+static void
+aw8697_effect(void)
+{
+	make_waveforms(11, 8);
+	phone_with_aw8697("haptic=4 haptic_effect=3");
+	WAIT_FOR(logged("haptic: done"), 20000);
+	CHECK(waveforms_started == 1 && starts[0].waveform == 3 && starts[0].loop == 0 && starts[0].gain == 0x80, "waveform 3 once at 0x80: %u %u %#x",
+	    waveforms_started, starts[0].waveform, starts[0].gain);
+	CHECK(started_in_standby == 0 && logged("the waveform has played") && !in_reset(), "out of standby first, and nothing wrong: %s", log_text);
+}
+
+/* haptic=5: a waveform nobody feels first; then taps, waveform 2 at the full gain, a soft one too */
+static void
+aw8697_taps(void)
+{
+	make_waveforms(11, 8);
+	phone_with_aw8697("haptic=5");
+	WAIT_FOR(logged("THE MOTOR PLAYS WHAT DARWIN PLAYS"), 20000);
+	CHECK(waveforms_started == 1 && starts[0].waveform == 11 && starts[0].loop == 0 && starts[0].gain == 0x08, "the first at 0x08: %u %u %#x",
+	    waveforms_started, starts[0].waveform, starts[0].gain);
+	darwin_plays(20000, 20);
+	WAIT_FOR(logged("haptic: tap 1:"), 2000);
+	usleep(150000);
+	darwin_plays(1500, 20);
+	WAIT_FOR(logged("haptic: tap 2:"), 2000);
+	CHECK(waveforms_started == 3 && starts[1].waveform == 2 && starts[1].gain == 0x80 && starts[2].waveform == 2 && starts[2].gain == 0x80,
+	    "two taps, both at 0x80: %u %#x %#x", waveforms_started, starts[1].gain, starts[2].gain);
+	CHECK(started_in_standby == 0 && !logged("PUT INTO RESET"), "nothing wrong: %s", log_text);
+}
+
+static void
+aw8697_vibration(void)
+{
+	make_waveforms(11, 8);
+	phone_with_aw8697("haptic=5");
+	WAIT_FOR(logged("THE MOTOR PLAYS WHAT DARWIN PLAYS"), 20000);
+	darwin_plays(20000, 300);
+	WAIT_FOR(logged("haptic: vibration 1:"), 2000);
+	WAIT_FOR(logged("Darwin stopped, and so does the motor"), 2000);
+	CHECK(waveforms_started >= 3 && starts[2].waveform == 11 && starts[2].loop == 0xf0, "waveform 11 until told to stop: %u %#x",
+	    starts[2].waveform, starts[2].loop);
+	CHECK(logged("Darwin stopped, and so does the motor") && device.reg[0x46] == 0 && (device.reg[0x04] & 1), "stopped, in standby: %s", log_text);
+	CHECK(!logged("PUT INTO RESET"), "nothing wrong");
+}
+
+/* a boost short circuit alone: into reset at once, set up again with less gain, and the next tap plays */
+static void
+aw8697_boost_short(void)
+{
+	make_waveforms(11, 8);
+	short_at = 2;
+	phone_with_aw8697("haptic=5");
+	WAIT_FOR(logged("THE MOTOR PLAYS WHAT DARWIN PLAYS"), 20000);
+	darwin_plays(20000, 20);
+	WAIT_FOR(logged("the chip is set up again (1 of 3)"), 3000);
+	CHECK(logged("BOOST SHORT CIRCUIT") && logged("THE CHIP IS PUT INTO RESET"), "said, and into reset: %s", log_text);
+	WAIT_FOR(waveforms_started == 3, 5000);
+	usleep(300000);
+	darwin_plays(20000, 20);
+	WAIT_FOR(logged("haptic: tap 2:"), 3000);
+	CHECK(waveforms_started == 4 && starts[2].gain == 0x08 && starts[3].waveform == 2 && starts[3].gain == 0x60,
+	    "the quiet one, then the tap at 0x60: %u %#x %#x", waveforms_started, starts[2].gain, starts[3].gain);
+	CHECK(soft_resets == 2 && haptics_gone == 0 && !in_reset(), "the motor is still Darwin's (%u resets, %u gone)", soft_resets, haptics_gone);
+}
+
+/* its supply low once it is active: not started, and into reset */
+static void
+aw8697_supply_low(void)
+{
+	make_waveforms(11, 8);
+	supply_low = true;
+	phone_with_aw8697("haptic=4");
+	WAIT_FOR(logged("haptic: done"), 20000);
+	CHECK(logged("its supply is low: THE CHIP IS PUT INTO RESET") && waveforms_started == 0 && in_reset(), "said: %s", log_text);
+}
+
+/* a measurement that never ends: nothing loaded, and into reset */
+static void
+aw8697_never_measured(void)
+{
+	make_waveforms(11, 8);
+	never_measured = true;
+	phone_with_aw8697("haptic=5");
+	WAIT_FOR(logged("haptic: done"), 20000);
+	CHECK(logged("measuring the supply did not end") && logged("setting it up failed: THE CHIP IS PUT INTO RESET") && in_reset(), "said: %s", log_text);
+	CHECK(!register_written[0x42] && waveforms_started == 0 && haptics_published == 0, "nothing loaded or played, no motor for Darwin");
+}
+
+static void
+aw8697_another_chip(void)
+{
+	phone("phone-i2c", 0x9270);
+	boot_args = "haptic=3";
+	hakios_haptic_init();
+	WAIT_FOR(logged("haptic: done"), 10000);
+	CHECK(logged("the chip at 0x5a is 0x00: NOT THE AW8697 EXPECTED") && in_reset(), "said, and back in reset: %s", log_text);
+	never();
+}
+
 /* a board that does not list the part, and a SoC file without the pins */
 static void
 not_listed(void)
@@ -936,6 +1165,10 @@ main(int argc, char **argv)
 		{ "an_effect_cut_on_a_slow_bus", an_effect_cut_on_a_slow_bus }, { "a_fault_after_a_tap", a_fault_after_a_tap },
 		{ "a_tap_at_a_fixed_gain", a_tap_at_a_fixed_gain }, { "a_tap_by_default_unchanged", a_tap_by_default_unchanged },
 		{ "a_tap_gain_bounded", a_tap_gain_bounded },
+		{ "aw8697_look_only", aw8697_look_only }, { "aw8697_configured", aw8697_configured }, { "aw8697_effect", aw8697_effect },
+		{ "aw8697_taps", aw8697_taps }, { "aw8697_vibration", aw8697_vibration }, { "aw8697_boost_short", aw8697_boost_short },
+		{ "aw8697_supply_low", aw8697_supply_low }, { "aw8697_never_measured", aw8697_never_measured },
+		{ "aw8697_another_chip", aw8697_another_chip },
 	};
 
 	if (argc < 2) {

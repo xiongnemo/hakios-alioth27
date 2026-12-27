@@ -19,6 +19,7 @@
 struct i2c_gpio {
 	unsigned sda, scl;              /* the two pins, by number */
 	uint32_t found_cfg[2], found_io[2];     /* as they were when the bus was taken */
+	bool careful;                   /* a slower chip's timing: see i2c_gpio_start() */
 };
 
 static inline void
@@ -41,26 +42,66 @@ i2c_gpio_level(unsigned pin)
 	return rd(GPIO_IO(pin)) & 1;
 }
 
+/* ... and, on a careful bus, seen to have reached the pin before its delay counts: the write is posted, and is there once
+ * the register is read back */
+static inline void
+i2c_gpio_set(const struct i2c_gpio *bus, unsigned pin, bool high)
+{
+	i2c_gpio_line(pin, high);
+	if (bus->careful) {
+		(void)rd(GPIO_CFG(pin));
+	}
+}
+
+/* the clock let go; a device may hold it low until it is ready */
+static inline void
+i2c_gpio_clock_up(const struct i2c_gpio *bus)
+{
+	i2c_gpio_set(bus, bus->scl, true);
+	for (unsigned stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 100; stretched++) {
+		i2c_gpio_half_bit();
+	}
+}
+
+/*
+ * A careful bus (the 16.5 port of the Redmi K40, for its amplifiers and its motor's chip) has the clock low for a whole
+ * low time before a repeated START. Without that the clock went up within a microsecond of the acknowledge's fall, and
+ * a chip could miss the START and take the read that follows for a write.
+ */
 static inline void
 i2c_gpio_start(const struct i2c_gpio *bus)
 {
-	i2c_gpio_line(bus->sda, true);
-	i2c_gpio_line(bus->scl, true);
+	if (bus->careful) {
+		i2c_gpio_half_bit();
+		i2c_gpio_set(bus, bus->sda, true);
+		for (unsigned waited = 0; !i2c_gpio_level(bus->sda) && waited < 20; waited++) {
+			i2c_gpio_half_bit();
+		}
+		spin_us(1);
+		i2c_gpio_clock_up(bus);
+	} else {
+		i2c_gpio_line(bus->sda, true);
+		i2c_gpio_line(bus->scl, true);
+	}
 	i2c_gpio_half_bit();
-	i2c_gpio_line(bus->sda, false);
+	i2c_gpio_set(bus, bus->sda, false);
 	i2c_gpio_half_bit();
-	i2c_gpio_line(bus->scl, false);
+	i2c_gpio_set(bus, bus->scl, false);
 	i2c_gpio_half_bit();
 }
 
 static inline void
 i2c_gpio_stop(const struct i2c_gpio *bus)
 {
-	i2c_gpio_line(bus->sda, false);
+	i2c_gpio_set(bus, bus->sda, false);
 	i2c_gpio_half_bit();
-	i2c_gpio_line(bus->scl, true);
+	if (bus->careful) {
+		i2c_gpio_clock_up(bus);
+	} else {
+		i2c_gpio_line(bus->scl, true);
+	}
 	i2c_gpio_half_bit();
-	i2c_gpio_line(bus->sda, true);
+	i2c_gpio_set(bus, bus->sda, true);
 	i2c_gpio_half_bit();
 }
 
@@ -70,15 +111,15 @@ i2c_gpio_bit(const struct i2c_gpio *bus, bool out)
 {
 	bool in;
 
-	i2c_gpio_line(bus->sda, out);
+	i2c_gpio_set(bus, bus->sda, out);
 	i2c_gpio_half_bit();
-	i2c_gpio_line(bus->scl, true);
-	for (unsigned stretched = 0; !i2c_gpio_level(bus->scl) && stretched < 100; stretched++) {
-		i2c_gpio_half_bit();    /* (a device may hold the clock low until it is ready) */
-	}
+	i2c_gpio_clock_up(bus);
 	i2c_gpio_half_bit();
 	in = i2c_gpio_level(bus->sda);
-	i2c_gpio_line(bus->scl, false);
+	i2c_gpio_set(bus, bus->scl, false);
+	if (bus->careful) {
+		spin_us(1);             /* (the data line held past the clock's fall before it changes) */
+	}
 	return in;
 }
 
