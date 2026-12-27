@@ -102,6 +102,18 @@ original green-only and three-target checks in metal-color. If only the
 switch case fails, compare the transition to the reload case. For a tile
 comparison repeat with metal_fb=gmem:ArcFetch and confirm GMEM use locally.
 
+## Capturing a later draw or dispatch
+
+When tracing an application by exact process name with metal_flow, an
+optional metal_flow_from=TOKEN waits for a program name containing TOKEN
+(case sensitive, up to 63 bytes). The matching call is event 1. The
+following calls are kept regardless of name, so consumers of its results
+stay visible. metal_flow_skip counts from this first match. Up to 192
+events after the skip are logged. An absent match gives no event lines.
+The trace describes bound resources. It cannot identify which texels were
+read, establish a dependency on an unbound resource or prove GPU completion.
+Leave both options unset for the standard ArcFetch checks.
+
 ## Packed intermediates and extended colour
 
 Use the same build with rc.layers, or run /hakios/bin/ArcFetch --layers

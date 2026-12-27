@@ -3365,7 +3365,7 @@ hm_device_sample_limit(uint32_t chip)
  * while a colour trace needs only the shader entry point and the formats the encoder actually binds. */
 static bool hm_color_on, hm_vertex_log_on, hm_flow_on, hm_aux_zero;
 static unsigned hm_flow_skip;
-static char hm_color_match[64];
+static char hm_color_match[64], hm_flow_from[64];
 static enum hm_fb_path { HM_FB_AUTO, HM_FB_SYSMEM, HM_FB_GMEM } hm_fb_path;
 
 /* One exact process. Keep the others on their usual policy, including the compositor that displays the
@@ -3407,7 +3407,16 @@ hm_color_init(void)
 			    strlen(list) < sizeof(list) - 1 && !strcmp(list, name);
 			if (hm_aux_zero) hm_print("metal-aux: clearing discarded RG32Float and RGBA16Float auxiliary targets\n");
 			hm_flow_skip = hm_passlog_number("metal_flow_skip=", 0, 100000);
-			hm_print("metal-flow: enabled after %u events (192 at most)\n", hm_flow_skip);
+			if (hm_boot_arg_value("metal_flow_from=", list, sizeof(list)) && *list) {
+				if (strlen(list) >= sizeof(hm_flow_from)) {
+					hm_print("metal-flow: start token too long, trace disabled\n");
+					hm_flow_on = false;
+				} else {
+					strlcpy(hm_flow_from, list, sizeof(hm_flow_from));
+					hm_print("metal-flow: waiting for a matching program\n");
+				}
+			}
+			if (hm_flow_on) hm_print("metal-flow: enabled after %u events (192 at most)\n", hm_flow_skip);
 		}
 		hm_color_on = hm_boot_arg_value("metal_color=", list, sizeof(list)) && hm_listed(list, name);
 		hm_vertex_log_on = hm_boot_arg_value("metal_vertex_log=", list, sizeof(list)) && hm_listed(list, name);
@@ -3457,6 +3466,25 @@ hm_vertex_log(MTLRenderPipelineDescriptor *descriptor)
 	hm_print("metal-vertex: no vertex, label=%s fragment=%s\n", label, fragment);
 }
 
+/* The first matching program claims ordinal zero. Keep the following draws
+ * and dispatches regardless of their names so their dependencies remain
+ * visible. A counter shared with admission avoids a second thread racing
+ * ahead of the trigger between setting a flag and recording its ordinal. */
+static bool
+hm_flow_event(unsigned *events, const char *from, const char *name, unsigned skip, unsigned *ordinal)
+{
+	unsigned n = __atomic_load_n(events, __ATOMIC_RELAXED);
+	if (n == 0 && *from && (!name || !strstr(name, from))) return false;
+	while (n < skip + 192) {
+		if (__atomic_compare_exchange_n(events, &n, n + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			if (n < skip) return false;
+			*ordinal = n;
+			return true;
+		}
+	}
+	return false;
+}
+
 /* A bound texture is not necessarily sampled. No readback: the names, hardware swizzles and blend factors
  * distinguish coverage masks and framebuffer fetch from ordinary alpha blending, even for half-float targets.
  * Bound the work and the retained strings separately. The optional filter selects by shader name before either. */
@@ -3471,9 +3499,7 @@ hm_color_trace(unsigned *encoder, const char *name, arcturus_engine_program *pro
 	/* In ordered mode avoid deduplication. Texture::adopt assigns a process-local
 	 * serial. Never print an address, IOSurface ID or texture contents. */
 	if (encoder) {
-		if (__atomic_load_n(&events, __ATOMIC_RELAXED) >= hm_flow_skip + 192) return;
-		seq = __atomic_fetch_add(&events, 1u, __ATOMIC_RELAXED);
-		if (seq < hm_flow_skip || seq >= hm_flow_skip + 192) return;
+		if (!hm_flow_event(&events, hm_flow_from, name, hm_flow_skip, &seq)) return;
 		if (!*encoder) *encoder = __atomic_add_fetch(&encoders, 1u, __ATOMIC_RELAXED);
 	} else {
 		if (hm_color_match[0] && (name == NULL || strstr(name, hm_color_match) == NULL)) return;
