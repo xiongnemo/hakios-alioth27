@@ -160,6 +160,20 @@ class CompareTests(unittest.TestCase):
                      [line for line in second if ' block=' not in line]):
             self.assertRaises(ValueError, probe.pair, first, logs)
 
+    def test_check_boot(self):
+        mode = 'ArcturusEngine[backboardd 17]: queue: caller=1 qos=0'
+        base = 'cmdline: epoch=20 gpu=1 metal=1'
+        second = 'cmdline: epoch=30 gpu=1 metal=1 metal_inline=backboardd,ArcCheck'
+        first = loader([base, mode, *fixture()])
+        ticks = fixture(True, offset=731)
+        probe.pair(iter(first), iter(loader([second, mode, *ticks])), check_boot=True)
+        for prefix in ([mode], [second], [second, second, mode], [second, mode, mode.replace('17', '18')],
+                       [second, mode.replace('qos=0', 'qos=1')], [second.replace('epoch=30', 'epoch=3x'), mode],
+                       [second + ' epoch=31', mode], [second.replace('gpu=1', 'gpu=0'), mode],
+                       [second.replace('backboardd,', ''), mode], [second + ' metal_inline=ArcCheck', mode],
+                       [second + ' metal_queue_qos=ArcCheck', mode]):
+            self.assertRaises(ValueError, probe.pair, first, loader([*prefix, *ticks]), check_boot=True)
+
     def test_pair_cli(self):
         with TemporaryDirectory() as tmp:
             f2, f3 = Path(tmp) / 'baseline', Path(tmp) / 'enabled'

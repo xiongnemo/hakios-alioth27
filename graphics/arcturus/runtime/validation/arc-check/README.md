@@ -348,3 +348,11 @@ return or handler past the deadline, or zero if all three stayed inside.
 A warm-up callback remains outside the counts even if its command finishes
 in the window. Verify the backboardd and other boot settings independently
 before interpreting any difference.
+
+On alioth, add `--check-boot` to the paired command to verify the loader
+options and the compositor's queue mode as well. Use the default selection
+for F2 and exactly `metal_inline=backboardd,ArcCheck` for F3. The check
+expects one numeric loader epoch on each boot, identical remaining arguments
+in order, and one backboardd process reporting caller submission with default
+worker priority per boot. The command does not print the command lines.
+Compare the image, kernel and loader hashes separately.

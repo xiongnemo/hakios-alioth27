@@ -77,6 +77,23 @@ gesture sequence, one observation per configuration. These rates do not
 measure the physical panel. Cold full-screen shader variants still affect
 other animations.
 
+A second pair of boots used the same 332-entry local shader seed. The
+median interval between driver completions while scrolling went from
+48.17 ms on the worker to 16.53 ms with the compositor default. The latter
+run counted 133 of 136 intervals under 25 ms during the scroll. Returning
+to the calculator still had an interval over 500 ms. A 60 Hz mode and a
+high fraction of direct scans do not imply stable animation at that rate.
+
+The ArcCheck comparison in
+`graphics/arcturus/runtime/validation/arc-check` tested the application
+separately. Each boot produced 360 callbacks per six-second phase. With
+explicit enqueue in phase B, 359 of 359 submitted commands completed with
+the worker and 360 of 360 with the caller. One callback found the client
+busy on the first boot. Within the six-second window 358 and 360 commands
+respectively had completed. The median time from commit to the handler was
+1.312 and 1.162 ms. Drawable wait times also changed in the control phases.
+Keep application caller submission opt-in while comparing heavier workloads.
+
 ## State (redwood, iOS 27.2 24B119)
 
 Drawn by the GPU, as CoreAnimation means them to look:

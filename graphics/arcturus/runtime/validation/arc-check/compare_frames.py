@@ -197,7 +197,42 @@ def check(lines, caller):
     return pid, records[2,], measurements(records)
 
 
-def pair(baseline, enabled):
+def boot_settings(lines, enabled):
+    """The A650 trials may differ in epoch and application caller selection."""
+    commands = [l.split()[1:] for l in lines if l.startswith('cmdline: ')]
+    if len(commands) != 1:
+        raise ValueError('missing or ambiguous loader command line')
+    kept, inline, epoch, compositor = [], [], [], set()
+    for word in commands[0]:
+        key = word.partition('=')[0]
+        if key == 'metal_inline':
+            inline.append(word)
+        elif key == 'epoch':
+            epoch.append(word)
+        elif key == 'metal_queue_qos':
+            raise ValueError('the reference test requires default worker priority')
+        else:
+            kept.append(word)
+    if inline != (['metal_inline=backboardd,ArcCheck'] if enabled else []):
+        raise ValueError('unexpected caller selection')
+    if len(epoch) != 1 or not re.fullmatch('epoch=[0-9]+', epoch[0]):
+        raise ValueError('expected one numeric loader epoch')
+    for l in lines:
+        m = re.search(r'ArcturusEngine\[backboardd ([1-9]\d*)\]: queue: (caller=.*)', l)
+        if m:
+            if m[2].strip() != 'caller=1 qos=0':
+                raise ValueError('changed backboardd submission mode')
+            compositor.add(m[1])
+    if len(compositor) != 1:
+        raise ValueError('missing or ambiguous backboardd mode')
+    return kept
+
+
+def pair(baseline, enabled, *, check_boot=False):
+    if check_boot:
+        baseline, enabled = list(baseline), list(enabled)
+        if boot_settings(baseline, False) != boot_settings(enabled, True):
+            raise ValueError('boot settings differ outside the requested comparison')
     pid, first = capture(baseline, False, full=True)
     other, second = capture(enabled, True, full=True)
     if first[1,] != second[1,] or first[2,] != second[2,]:
@@ -235,9 +270,12 @@ def metrics(result):
     return row
 
 
-def report_pair(pid, other, screen, baseline, enabled):
+def report_pair(pid, other, screen, baseline, enabled, *, check_boot=False):
     print(f'F2[{pid}] F3[{other}] {screen}')
-    print('Counts and timings only. Check backboardd and other boot settings separately.')
+    if check_boot:
+        print('Loader options matched and both compositor modes were observed. Check image identities separately.')
+    else:
+        print('Counts and timings only. Check backboardd and other boot settings separately.')
     labels = ('A commit', 'B enqueue+commit', 'C commit')
     rows = [(metrics(baseline[p]), metrics(enabled[p])) for p in 'ABC']
     print(' ' * 28 + ''.join(f'{label:^30}' for label in labels))
@@ -258,14 +296,17 @@ def main():
     parser.add_argument('--caller', action='store_true', help='require app caller mode and a phase B driver hit')
     parser.add_argument('--csv', type=Path, help='new output file, including warm-up')
     parser.add_argument('--pair', type=Path, metavar='F3', help='compare complete F2 and caller-enabled F3 logs')
+    parser.add_argument('--check-boot', action='store_true', help='also match A650 loader options and compositor mode')
     args = parser.parse_args()
+    if args.check_boot and not args.pair:
+        parser.error('--check-boot requires --pair')
     if args.pair and (args.caller or args.csv):
         parser.error('--pair takes the baseline first and cannot be combined with --caller or --csv')
     try:
         with args.log.open(encoding='utf8', errors='replace') as lines:
             if args.pair:
                 with args.pair.open(encoding='utf8', errors='replace') as second:
-                    report_pair(*pair(lines, second))
+                    report_pair(*pair(lines, second, check_boot=args.check_boot), check_boot=args.check_boot)
                 return
             pid, screen, results = check(lines, args.caller)
         if args.csv:
