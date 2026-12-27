@@ -4,7 +4,8 @@
  * satellites, and the help it is given -- a rough position and the time, as Android's location HAL gives
  * them before a session. Wire IDs and TLVs follow Qualcomm's location_service_v02.h (Register Events 0x21,
  * Start 0x22, Stop 0x23, Position Report 0x24, GNSS SV Info 0x25, Engine State 0x2b, Inject UTC Time 0x38,
- * Inject Position 0x39, Set Operation Mode 0x4a; for XTRA, the predicted orbits: Inject XTRA Data 0xa7 (this modem
+ * Inject Position 0x39, Set Operation Mode 0x4a, and for a client that asks Inform Client Revision 0x20 and Set Engine
+ * Lock 0x3a; for XTRA, the predicted orbits: Inject XTRA Data 0xa7 (this modem
  * refuses the older Inject Predicted Orbits Data 0x35: QMI error 94, not supported), Get Predicted Orbits Data Source
  * 0x36 and Validity 0x37, and the receiver's request for them 0x29).
  * Transport-independent like board/nas.h.
@@ -130,6 +131,7 @@ struct hakios_loc_client {
 	uint32_t answers;          /* LOC frames received */
 	bool connected;            /* the modem's LOC server is there */
 	bool running;              /* a session was started and not stopped */
+	bool unlock;               /* set after open(): a session begins with who we are and the engine lock taken off */
 };
 
 int hakios_loc_client_open(struct hakios_loc_client *client, const struct hakios_qrtr_ops *transport,
@@ -139,6 +141,8 @@ int hakios_loc_client_open(struct hakios_loc_client *client, const struct hakios
  * assistance server here); a periodic session (1 s, high accuracy).
  */
 int hakios_loc_client_start(struct hakios_loc_client *client);
+/* The session alone started again, after the modem ended it (a timeout). */
+int hakios_loc_client_again(struct hakios_loc_client *client);
 /* Give the receiver a rough position or the time (struct hakios_gnss_hint). */
 int hakios_loc_client_hint(struct hakios_loc_client *client, const struct hakios_gnss_hint *hint);
 int hakios_loc_client_stop(struct hakios_loc_client *client);

@@ -8,13 +8,15 @@
  * to work (Set Operation Mode) and asked for the satellites as well (GNSS SV Info). With nothing of that,
  * a session here had the modem report cell-based guesses and no satellite, where Android on the same spot
  * had thirteen satellites tracked within ten seconds. The engine lock and the modem's other settings are
- * left as they are.
+ * left as they are, but for a client with `unlock' set: an SDX55 ends every session at once (status 7, "engine
+ * locked") until the lock is said to be none, and is told the client's revision first, as the 16.5 port does.
  */
 #include <sys/board/loc.h>
 #include <sys/systm.h>
 #include <sys/board/qrtr.h>
 
 #define QMI_LOC                 16
+#define LOC_INFORM_REVISION     0x0020
 #define LOC_REGISTER_EVENTS     0x0021
 #define LOC_START               0x0022
 #define LOC_STOP                0x0023
@@ -28,6 +30,7 @@
 #define LOC_GET_XTRA_VALIDITY   0x0037
 #define LOC_INJECT_UTC_TIME     0x0038
 #define LOC_INJECT_POSITION     0x0039
+#define LOC_SET_ENGINE_LOCK     0x003a
 #define LOC_SET_OPERATION_MODE  0x004a
 
 #define LOC_EVENT_POSITION_REPORT       (1ull << 0)
@@ -350,6 +353,12 @@ hakios_loc_client_start(struct hakios_loc_client *client)
 	int error;
 
 	if (client == NULL || client->port == NULL || !client->connected) return -1;
+	if (client->unlock) {
+		n = put_tlv(tlvs, 0x01, 2, 4);
+		error = loc_send(client, LOC_INFORM_REVISION, tlvs, n);
+		if (error != 0) return error;
+		n = 0;
+	}
 	n += put_tlv(tlvs + n, 0x01, LOC_EVENT_POSITION_REPORT | LOC_EVENT_GNSS_SV_INFO | LOC_EVENT_ENGINE_STATE |
 	    LOC_EVENT_FIX_SESSION_STATE | LOC_EVENT_XTRA_REQUEST, 8);
 	/*
@@ -365,7 +374,22 @@ hakios_loc_client_start(struct hakios_loc_client *client)
 	n = put_tlv(tlvs, 0x01, LOC_OPER_MODE_STANDALONE, 4);
 	error = loc_send(client, LOC_SET_OPERATION_MODE, tlvs, n);
 	if (error != 0) return error;
-	n = 0;
+	if (client->unlock) {
+		n = put_tlv(tlvs, 0x01, 1, 4);      /* lock: none */
+		error = loc_send(client, LOC_SET_ENGINE_LOCK, tlvs, n);
+		if (error != 0) return error;
+	}
+	return hakios_loc_client_again(client);
+}
+
+int
+hakios_loc_client_again(struct hakios_loc_client *client)
+{
+	uint8_t tlvs[48];
+	size_t n = 0;
+	int error;
+
+	if (client == NULL || client->port == NULL || !client->connected) return -1;
 	n += put_tlv(tlvs + n, 0x01, LOC_SESSION_ID, 1);
 	n += put_tlv(tlvs + n, 0x10, 1, 4);         /* fix recurrence: periodic */
 	n += put_tlv(tlvs + n, 0x11, 3, 4);         /* horizontal accuracy: high */
