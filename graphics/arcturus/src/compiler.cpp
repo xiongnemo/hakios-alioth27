@@ -261,7 +261,7 @@ uint8_t elementOf(nir_alu_type t) {
 // nir_tex_instr_need_sampler); an image intrinsic addresses src[0], a constant the front end wrote from the binding
 // (air_intrinsics.c:2306-2347), through IBO slot numSsbos + index (ir3_image.c:50-52). The front end emits no deref,
 // no handle and no texture_offset, so a non-constant index is refused by name rather than guessed at.
-bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::string* why, const air_shader_info* info = nullptr) {
+bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::string* why, const air_shader_info& info) {
     const std::string name = nir->info.name ? nir->info.name : "the kernel";
     *highestSampler = 0;
     bool anySampler = false;
@@ -297,9 +297,20 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                     t->kind = kTexSampled;
                     t->dim = dim;
                     t->isArray = tex->is_array ? 1 : 0;
-                    // a query's result is an integer whatever the texture holds (txs, query_levels...): the class comes
-                    // from what reads its texels, as the fixture writer takes it
-                    if (!nir_tex_instr_is_query(tex)) t->element = elementOf(tex->dest_type);
+                    // Size and LOD queries say nothing about the texel class. If we only have
+                    // queries, use the declaration. An actual texel read still takes precedence
+                    // and is checked against that declaration below.
+                    if (!nir_tex_instr_is_query(tex)) {
+                        t->element = elementOf(tex->dest_type);
+                    } else if (!t->read) {
+                        for (unsigned i = 0; i < info.num_resources; i++) {
+                            const air_resource& r = info.resources[i];
+                            if (r.kind == AIR_RESOURCE_TEXTURE && r.index == tex->texture_index && r.type_name) {
+                                declaredElement(r.type_name, &t->element);
+                                break;
+                            }
+                        }
+                    }
                     t->bits = 0;
                     t->read = 1;
                     if (nir_tex_instr_need_sampler(tex)) {
@@ -323,8 +334,8 @@ bool walkTextures(nir_shader* nir, Kernel& k, uint32_t* highestSampler, std::str
                         // an image at a mip level known only at run time (the front end's level slots): every slot of every
                         // such binding takes this access's shape, each naming its level of the binding (KernelTexture)
                         bool levels = false;
-                        for (unsigned r = 0; info != nullptr && r < info->num_resources; r++) {
-                            const air_resource& res = info->resources[r];
+                        for (unsigned r = 0; nir->info.stage == MESA_SHADER_COMPUTE && r < info.num_resources; r++) {
+                            const air_resource& res = info.resources[r];
                             if (res.level_of_plus1 == 0) continue;
                             KernelTexture* t = nullptr;
                             if (!slot(res.index, "image", &t)) return false;
@@ -1719,7 +1730,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
     // the textures, images and samplers as the instructions address them, before any lowering touches them
     auto out = std::make_unique<CompiledKernel>();
     uint32_t highestSampler = 0;
-    if (!walkTextures(t.nir, out->kernel, &highestSampler, why, &t.info)) return nullptr;
+    if (!walkTextures(t.nir, out->kernel, &highestSampler, why, t.info)) return nullptr;
     nullTextures(t, out->kernel);
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
@@ -2733,7 +2744,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     if (!packVaryings(t, *out, why)) return nullptr;
     // read off the NIR before any lowering touches it: the textures the instructions address and the outputs' classes
     uint32_t highestSampler = 0;
-    if (!walkTextures(t.nir, out->stage.k, &highestSampler, why)) return nullptr;
+    if (!walkTextures(t.nir, out->stage.k, &highestSampler, why, t.info)) return nullptr;
     OutputClasses classes;
     if (!walkOutputClasses(t.nir, classes, why)) return nullptr;
     out->writesMemory = writesMemoryOf(t.nir);

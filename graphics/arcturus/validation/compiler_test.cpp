@@ -387,6 +387,22 @@ TEST(compiler_reads_and_writes_cube_faces_as_images) {
     }
 }
 
+TEST(compiler_keeps_an_unsigned_texture_for_a_floating_lod_query) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("uint_lod_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto fs = compileStage(bc.data(), bc.size(), &why);
+    CHECK(fs != nullptr);
+    if (!fs) {
+        std::printf("       uint_lod_fs: %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(fs->stage.k.numTextureSlots, 1u);
+    CHECK_EQ(fs->stage.k.textures[0].element, uint8_t(kElemUint));
+}
+
 // A path renderer can read three attachments after four ordinary texture bindings.
 // Deliberately declare them 0, 2, 1, so assigning the saved colours by slot order would swap
 // a half4 and a float2. The render packet tests cover the translation from slots to pitches.
