@@ -21,7 +21,8 @@
 	// with thermal=1); cpufreq=1 asks for more, thermal=2 holds it back when hot.
 	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh",
-	           "battery-fg-gen4", "slpi", "haptic-aw8697";
+	           "battery-fg-gen4", "slpi", "haptic-aw8697",
+	           "adsp";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -87,13 +88,13 @@
 		memory-size = <0x02f00000>;
 	};
 
-	// The audio DSP, for the feature "adsp": its reserved memory is from the tree (pil_adsp_region@8bb00000); the
-	// directory with this phone's adsp.mdt and its parts is yours to name (arch/arm64/boot/dts/_template/board.dts).
-	// adsp {
-		// firmware = "fw-audio-alioth";
-		// memory = <0x8bb00000>;
-		// memory-size = <0x02500000>;
-	// };
+	// The audio DSP (pil_adsp_region@8bb00000), whose image is relocatable: linked for 0x89500000, loaded here. Its
+	// adsp.mdt and parts are the phone's own, in the small image's fw/ (never published).
+	adsp {
+		firmware = "fw";
+		memory = <0x8bb00000>;
+		memory-size = <0x02500000>;
+	};
 
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
 	mic {

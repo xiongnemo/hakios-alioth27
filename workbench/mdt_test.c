@@ -122,6 +122,34 @@ within(void)
 	CHECK(mdt_within(&s, 0xfff00000ull, 0x100000), "and inside a region that reaches it");
 }
 
+/* a relocatable image counts from its lowest segment, whatever the order; another from the memory it is linked for. The
+ * hashes' place in the table is where they are, or the unsplit file's: the next page, and nowhere else */
+static void
+relocatable(void)
+{
+	const uint32_t table_end = MDT_ELF_HEADER + 4 * MDT_SEGMENT;
+	uint32_t hashes = 0;
+	uint64_t size = header(4, 200);
+	struct elf_segment hash = { .type = 0, .offset = 0x1000, .paddr = 0x100, .file_size = 200, .memory_size = 0x1000, .flags = 2u << 24 };
+
+	segment(1, MDT_LOAD, MDT_RELOCATABLE, 0x89510000, 0x100, 0x100);
+	segment(2, MDT_LOAD, MDT_RELOCATABLE, 0x89500000, 0x100, 0x100);
+	segment(3, MDT_LOAD, MDT_RELOCATABLE, 0x100, 0, 0);     /* (empty: not the lowest) */
+	memcpy(file + MDT_ELF_HEADER, &hash, sizeof(hash));
+	CHECK(mdt_base(file, 4, 0x8bb00000) == 0x89500000, "from the lowest: %#x", mdt_base(file, 4, 0x8bb00000));
+	CHECK(mdt_header_whole(file, 4, size, &hashes) && hashes == 200, "the unsplit file's place taken");
+	hash.offset = table_end;
+	memcpy(file + MDT_ELF_HEADER, &hash, sizeof(hash));
+	CHECK(mdt_header_whole(file, 4, size, &hashes), "and right after the table");
+	hash.offset = 0x2000;
+	memcpy(file + MDT_ELF_HEADER, &hash, sizeof(hash));
+	CHECK(!mdt_header_whole(file, 4, size, &hashes), "another page is not");
+	segment(1, MDT_LOAD, 0, 0x89510000, 0x100, 0x100);
+	segment(2, MDT_LOAD, 0, 0x89500000, 0x100, 0x100);
+	segment(3, MDT_LOAD, 0, 0x100, 0, 0);
+	CHECK(mdt_base(file, 4, 0x8bb00000) == 0x8bb00000, "linked for its place: that place");
+}
+
 /* exactly at each limit: the least a header can be, the most the driver is handed, three segments and the most it
  * takes; a segment with as much in its file as in memory, and an empty one at the memory's very end */
 static void
@@ -190,7 +218,7 @@ apart(void)
 int
 main(int argc, char **argv)
 {
-	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+	static const struct { const char *name; void (*run)(void); } scenarios[] = { { "relocatable", relocatable },
 		{ "headers", headers }, { "segments", segments }, { "within", within }, { "whole", whole }, { "boundaries", boundaries },
 		{ "apart", apart },
 	};

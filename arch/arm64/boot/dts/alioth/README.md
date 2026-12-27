@@ -27,7 +27,8 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Listed (written 2026-12-27), not yet run on the phone with this kernel: the 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
 | Sensors | `slpi` / `slpi=1 sensors=1 slpi_step=N` | Not working yet: the sensor DSP is only looked at, never started |
-| Sound, Wi-Fi (QCA6390), modem (SDX55), camera, NFC | | No driver on this branch yet |
+| Audio DSP | `adsp` / `adsp=1` | Listed (written 2026-12-27), not yet run on the phone with this kernel. Its image is relocatable, which `board/adsp.c` takes now. No sound yet: the amplifiers (CS35L41) have no driver on this branch |
+| Wi-Fi (QCA6390), modem (SDX55), camera, NFC | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
 

@@ -19,6 +19,7 @@ struct elf_segment {
 #define MDT_SEGMENT             32                              /* one entry of the table */
 #define MDT_LOAD                1                               /* a segment's type: one that is loaded */
 #define MDT_HASH(flags)         (((flags) >> 24 & 7) == 2)      /* the segment that is the block of hashes */
+#define MDT_RELOCATABLE         (1u << 27)                      /* a segment's flag: see mdt_base() */
 
 /*
  * How many segments the header file describes, when it is one: a 32-bit little-endian ELF whose table of
@@ -61,6 +62,28 @@ mdt_loaded(const struct elf_segment *segment)
 	return segment->type == MDT_LOAD && !MDT_HASH(segment->flags) && segment->memory_size != 0;
 }
 
+/*
+ * What the loaded segments' addresses count from. A relocatable image's (Linux: qcom_mdt_load(), QCOM_MDT_RELOCATABLE)
+ * count from its lowest one, which goes at the start of the processor's memory, wherever the image was linked to be; any
+ * other image's are the addresses it is loaded at, and `memory' is where they begin.
+ */
+static inline uint32_t
+mdt_base(const uint8_t *header, uint32_t count, uint32_t memory)
+{
+	struct elf_segment segment;
+	uint32_t lowest = ~0u;
+	bool relocatable = false;
+
+	for (uint32_t i = 0; i < count; i++) {
+		mdt_segment(header, i, &segment);
+		if (mdt_loaded(&segment)) {
+			lowest = segment.paddr < lowest ? segment.paddr : lowest;
+			relocatable = relocatable || (segment.flags & MDT_RELOCATABLE) != 0;
+		}
+	}
+	return relocatable ? lowest : memory;
+}
+
 /* Does a loaded segment lie wholly in the memory [base, base + size), with no more in its file than in memory? */
 static inline bool
 mdt_within(const struct elf_segment *segment, uint64_t base, uint64_t size)
@@ -79,11 +102,13 @@ mdt_apart(uint32_t a, uint32_t a_size, uint32_t b, uint32_t b_size)
 /*
  * Is the header file the ELF header, the table and the block of hashes, and nothing else: one segment of hashes
  * and only one, of some bytes, whose place in the file is right after the table, and the file ending with it?
- * `hashes': its size, or 0.
+ * `hashes': its size, or 0. (The place the table gives them may still be the unsplit image's, the next page of 4 KiB:
+ * the SM8250's DSPs' are; Linux takes them from after the table all the same.)
  */
 static inline bool
 mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t *hashes)
 {
+	const uint64_t end = MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count;
 	struct elf_segment segment, found = { 0 };
 	uint32_t seen = 0;
 
@@ -95,8 +120,8 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t 
 		}
 	}
 	*hashes = seen == 1 ? found.file_size : 0;
-	return seen == 1 && found.file_size != 0 && found.offset == MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
-	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
+	return seen == 1 && found.file_size != 0 && (found.offset == end || found.offset == ((end + 0xfff) & ~0xfffull)) &&
+	       end + found.file_size == size;
 }
 
 #endif /* HAKIOS_MDT_H */

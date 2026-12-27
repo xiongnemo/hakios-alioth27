@@ -75,10 +75,14 @@ vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; 
 vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 void ml_io_unmap(vm_offset_t address __unused, vm_size_t size __unused) { }
 
+/* the DSP's memory, for the scenarios that load an image into it */
+static uint8_t *dsp_bytes;
+static size_t dsp_size;
+
 vm_offset_t
 ml_io_map_unmappable(vm_offset_t phys __unused, vm_size_t size, unsigned int flags __unused)
 {
-	return size == SMEM_BYTES ? (vm_offset_t)smem_bytes : 0;
+	return size == SMEM_BYTES ? (vm_offset_t)smem_bytes : size == dsp_size ? (vm_offset_t)dsp_bytes : 0;
 }
 
 uint64_t kvtophys(vm_offset_t va) { return va; }
@@ -87,8 +91,16 @@ uint64_t kvtophys(vm_offset_t va) { return va; }
 struct fake_lock hakios_aop_mailbox_lock = { PTHREAD_MUTEX_INITIALIZER }, hakios_smem_alloc_lock = { PTHREAD_MUTEX_INITIALIZER };
 void hakios_rpmh_lock(void) { }
 void hakios_rpmh_unlock(void) { }
-const uint8_t *hakios_image_file(const char *dir __unused, const char *name __unused, uint64_t *size __unused, int *disk __unused)
+/* the small image's files: none, unless a scenario has made some */
+static struct { char name[16]; const uint8_t *data; uint64_t size; } fw_files[8];
+const uint8_t *hakios_image_file(const char *dir __unused, const char *name, uint64_t *size, int *disk __unused)
 {
+	for (unsigned i = 0; i < 8 && fw_files[i].name[0] != 0; i++) {
+		if (strcmp(fw_files[i].name, name) == 0) {
+			*size = fw_files[i].size;
+			return fw_files[i].data;
+		}
+	}
 	return NULL;
 }
 struct hakios_battery_state;
@@ -626,10 +638,100 @@ stop_and_quiesce(void)
 	CHECK(ssc_stops == 1 && rpc_stops == 1, "the panic path leaves both sleeping port handlers alone");
 }
 
+/*
+ * An image as the SM8250's is: relocatable, linked elsewhere than the DSP's memory, the hashes' place in the table the
+ * unsplit file's (the next page), a segment that ends in the middle of eight bytes with nobody's bytes after it, and
+ * one with more memory than file.
+ */
+#define LINKED_AT       0x89500000u
+
+static uint8_t mdt_file[0x400], first_part[0x1804], second_part[0x7c];
+
+static void
+image_made(uint32_t flags, uint32_t linked_at)
+{
+	const uint32_t table_end = MDT_ELF_HEADER + 4 * MDT_SEGMENT, hashes = 100;
+	const struct elf_segment made[4] = {
+		{ .type = 0, .file_size = table_end, .flags = 7u << 24 },
+		{ .type = 0, .offset = 0x1000, .paddr = linked_at + 0x100000, .file_size = hashes, .memory_size = 0x1000, .flags = 2u << 24 },
+		{ .type = MDT_LOAD, .paddr = linked_at, .file_size = sizeof(first_part), .memory_size = 0x3000, .flags = flags },
+		{ .type = MDT_LOAD, .paddr = linked_at + 0x4000, .file_size = sizeof(second_part), .memory_size = sizeof(second_part), .flags = flags },
+	};
+
+	memcpy(mdt_file, "\177ELF\1\1\1", 7);
+	mdt_file[28] = MDT_ELF_HEADER;
+	mdt_file[42] = MDT_SEGMENT;
+	mdt_file[44] = 4;
+	memcpy(mdt_file + MDT_ELF_HEADER, made, sizeof(made));
+	for (unsigned i = 0; i < sizeof(first_part); i++) {
+		first_part[i] = (uint8_t)(i * 7 + 1);
+	}
+	for (unsigned i = 0; i < sizeof(second_part); i++) {
+		second_part[i] = (uint8_t)(i * 3 + 5);
+	}
+	snprintf(fw_files[0].name, sizeof(fw_files[0].name), "adsp.mdt");
+	fw_files[0].data = mdt_file, fw_files[0].size = table_end + hashes;
+	snprintf(fw_files[1].name, sizeof(fw_files[1].name), "adsp.b02");
+	fw_files[1].data = first_part, fw_files[1].size = sizeof(first_part);
+	snprintf(fw_files[2].name, sizeof(fw_files[2].name), "adsp.b03");
+	fw_files[2].data = second_part, fw_files[2].size = sizeof(second_part);
+	adsp_firmware = "fw";
+	adsp_memory = 0x8bb00000;
+	adsp_memory_size = 0x10000;
+	dsp_size = adsp_memory_size;
+	dsp_bytes = malloc(dsp_size);
+	memset(dsp_bytes, 0xee, dsp_size);
+}
+
+static void
+a_relocatable_image(void)
+{
+	bool right = true;
+
+	phone();
+	image_made(MDT_RELOCATABLE, LINKED_AT);
+	CHECK(step_firmware() && image.segments == 2 && image.size == 0x5000, "taken: %u segments, %#x bytes: %s", image.segments, image.size,
+	    log_text);
+	CHECK(image.segment[0].at == 0 && image.segment[1].at == 0x4000, "from the DSP's memory on: %#x %#x", image.segment[0].at,
+	    image.segment[1].at);
+	CHECK(step_image(), "written and read back: %s", log_text);
+	CHECK(memcmp(dsp_bytes, first_part, sizeof(first_part)) == 0 && memcmp(dsp_bytes + 0x4000, second_part, sizeof(second_part)) == 0,
+	    "each where it goes");
+	for (unsigned i = sizeof(first_part); i < 0x3000; i++) {
+		right = right && dsp_bytes[i] == 0;
+	}
+	CHECK(right, "zeroes where the memory is longer than the file");
+	for (unsigned i = 0; i < 0x1000; i++) {
+		right = right && dsp_bytes[0x3000 + i] == 0xee && dsp_bytes[0x4000 + sizeof(second_part) + i] == 0xee;
+	}
+	CHECK(right, "nothing written between the segments, or past the end of the one that ends in the middle of eight bytes");
+}
+
+/* the same addresses without the flag: an image for another place, not loaded */
+static void
+an_image_linked_elsewhere(void)
+{
+	phone();
+	image_made(0, LINKED_AT);
+	CHECK(!step_firmware() && image.segments == 0, "refused");
+	CHECK(logged("is not within the DSP's memory"), "said: %s", log_text);
+}
+
+/* linked where it goes, the flag not set: as before */
+static void
+a_fixed_image(void)
+{
+	phone();
+	image_made(0, 0x8bb00000);
+	CHECK(step_firmware() && image.segment[1].at == 0x4000 && step_image(), "taken: %s", log_text);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+		{ "a_relocatable_image", a_relocatable_image }, { "an_image_linked_elsewhere", an_image_linked_elsewhere },
+		{ "a_fixed_image", a_fixed_image },
 	{ "intent_answer_own_channel", intent_answer_own_channel },
 	{ "intent_told_again", intent_told_again },
 	{ "dsp_gives_up", dsp_gives_up },
