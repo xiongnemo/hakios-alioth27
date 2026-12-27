@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Compare a baseline and an FP32 opt-in from one ArcScale boot."""
+"""Verify an ArcScale comparison or a single dual-capability run."""
 
 import argparse
 import math
@@ -10,7 +10,7 @@ import re
 NATIVE = {"r32down": 128, "r32up": 2048, "r16down": 128, "r16up": 2048}
 CASES = {"base": NATIVE, "probe": {**NATIVE, "direct": 1536, "swapped": 1536}}
 CAP = r"CAP device=650 fp32=(-1|0|1) mps=1 masks_apple_common_mac_metal3=([a-f0-9]+,[a-f0-9]+,[a-f0-9]+,[a-f0-9]+)"
-MARKER = r"ArcScale\[([1-9]\d*)\] (base|probe) (.+)"
+MARKER = r"ArcScale\[([1-9]\d*)\] (base|probe|query) (.+)"
 ORDER = []
 for role, cases in CASES.items():
     ORDER.append((role, "CAP"))
@@ -52,7 +52,14 @@ def parse(msg, cases):
     raise ValueError("invalid marker " + msg)
 
 
-def verify(lines, emit=print):
+def verify(lines, emit=print, mode="pair"):
+    # A standalone run must prove both answers through the existing queries.
+    # The original paired probe is a separate experiment with its own driver marker.
+    standalone = mode in ("baseline", "enabled")
+    selected = "probe" if mode == "enabled" else "base"
+    roles = {selected: CASES[selected]} if standalone else CASES
+    order = [key for key in ORDER if key[0] in roles]
+    expected = int(mode == "enabled")
     pids, driver, seen = {}, set(), {}
     boot, last = False, -1
     for line in lines:
@@ -66,29 +73,42 @@ def verify(lines, emit=print):
         if switch:
             driver.add(switch[1])
         # Device services may also print "opened by ArcScale[pid], type 0".
-        if not re.search(r"ArcScale\[\d+\] (base|probe)\b", line):
+        if not re.search(r"ArcScale\[\d+\] (base|probe|query)\b", line):
             continue
         marker = re.search(MARKER, line)
         if not marker:
             raise ValueError("incomplete marker")
         pid, role, msg = marker.groups()
+        if (role == "query") != standalone:
+            raise ValueError("wrong probe type for " + mode)
+        if standalone:
+            role = selected
+            if msg.startswith("CAP "):
+                dual = re.fullmatch(r"CAP device=650 fp32=(-?\d+) format_filter=(-?\d+) mps=1 masks_apple_common_mac_metal3=(\S+)", msg)
+                if not dual or dual[1] != str(expected) or dual[2] != str(expected):
+                    raise ValueError("expected both filtering answers " + str(expected) + ", got " + msg)
+                emit(f"{mode} pid={pid} fp32={dual[1]} format_filter={dual[2]}")
+                msg = msg.replace(" format_filter=" + dual[2], "")
         if pids.setdefault(role, pid) != pid:
             raise ValueError("more than one " + role + " process")
         key, value = parse(msg.strip(), CASES[role])
         pair = (role, key)
-        index = ORDER.index(pair)
+        index = order.index(pair)
         if index <= last or seen.setdefault(pair, value) != value:
             raise ValueError("inconsistent, repeated or misplaced " + str(pair))
         last = index
-    for pair in ORDER:
+    for pair in order:
         if pair not in seen:
             raise ValueError("missing " + str(pair))
-    if pids["base"] == pids["probe"] or driver != {pids["probe"]}:
-        raise ValueError("expected two processes and only the probe driver switch")
-    if seen["probe", "CAP"][0] != "1" or seen["base", "CAP"][1] != seen["probe", "CAP"][1]:
-        raise ValueError("different GPU families or missing FP32 opt-in")
+    if not standalone:
+        if pids["base"] == pids["probe"] or driver != {pids["probe"]}:
+            raise ValueError("expected two processes and only the probe driver switch")
+        if seen["probe", "CAP"][0] != "1" or seen["base", "CAP"][1] != seen["probe", "CAP"][1]:
+            raise ValueError("different GPU families or missing FP32 opt-in")
+    elif seen[selected, "CAP"][1] != "3,1,0,0":
+        raise ValueError("expected the same Apple1/Apple2/Common1 feature profile")
     failed = []
-    for role, cases in CASES.items():
+    for role, cases in roles.items():
         cap, masks = seen[role, "CAP"]
         emit(f"{role} pid={pids[role]} fp32={cap} family masks={masks}")
         failures = 0
@@ -163,19 +183,45 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError("accepted invalid evidence")
-    print(f"ArcScale verifier PASS (5 valid, {len(invalid)} invalid)")
+    total_bad = len(invalid)
+    for mode, role, flag in [("baseline", "base", "0"), ("enabled", "probe", "1")]:
+        data = [line.replace("] " + role + " ", "] query ").replace(" mps=", " format_filter=" + flag + " mps=")
+                for line in good if "] " + role + " " in line]
+        verify(data, quiet, mode)
+        verify(data[4:] + replay + data[:5], quiet, mode)
+        bad_cases = [data[:-1], data[1:], good, data + data[-1:]]
+        for a, b in [("fp32=" + flag, "fp32=" + str(1 - int(flag))),
+                     ("format_filter=" + flag, "format_filter=" + str(1 - int(flag))),
+                     ("format_filter=" + flag, "format_filter=-1"),
+                     ("format_filter=" + flag, "format_filter=-2"),
+                     (" format_filter=" + flag, ""), ("=3,1,0,0", "=7,1,0,0"),
+                     ("r32down count=128", "r32down count=127"), ("r16up count=2048", "r16up count=2047")]:
+            bad_cases.append([line.replace(a, b) for line in data])
+        if flag == "1":
+            for a, b in [("dynamic_bad=0,0", "dynamic_bad=0,1"), ("static_bad=0,0", "static_bad=1,0"),
+                         ("swapped count=1536", "swapped count=1535")]:
+                bad_cases.append([line.replace(a, b) for line in data])
+        for bad in bad_cases:
+            try:
+                verify(bad, quiet, mode)
+            except ValueError:
+                total_bad += 1
+                continue
+            raise AssertionError("accepted invalid " + mode + " evidence")
+    print(f"ArcScale verifier PASS (9 valid, {total_bad} invalid)")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", nargs="?", type=Path)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--mode", choices=("pair", "baseline", "enabled"), default="pair")
     args = parser.parse_args()
     if args.self_test:
         self_test()
     if args.log:
         try:
-            verify(args.log.read_text(errors="replace").splitlines())
+            verify(args.log.read_text(errors="replace").splitlines(), mode=args.mode)
         except ValueError as error:
             parser.error(str(error))
         print("ArcScale PASS")

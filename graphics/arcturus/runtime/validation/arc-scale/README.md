@@ -69,7 +69,8 @@ cc -std=c11 -O2 -Wall -Wextra -Werror "$check/reference_test.c" -lm -o "$OBJ/arc
 python3 -I -B "$check/verify.py" --self-test
 ~~~
 
-### Paired device and pixel format queries on alioth
+
+## Float filtering on alioth
 
 The separate `metal_fp32_native=NAME` experiment reports float filtering
 through both device and pixel format queries to one named process on A650.
@@ -77,3 +78,34 @@ It defaults off. Both methods must already be inherited with the expected
 Boolean signatures. Do not combine it with `metal_fp32_filter`.
 The switch leaves family answers, sampler states and sample coordinates
 unchanged. Compare half and float scaling as well as direct samples.
+
+### Measuring both FP32 capability routes
+
+A second build mode places a single ArcScale in a separate directory. Use it
+for two independent boots, leaving the original paired commands unchanged.
+This client reads the public supports32BitFloatFiltering property and the
+device implementation's isFloat32FilteringSupported getter. The second query
+requires an existing selector with the Objective-C BOOL signature. It reports
+minus one if absent and minus two if the method or ABI cannot be confirmed.
+The probe installs no methods and changes no capability or sampler state.
+
+~~~sh
+bash "$check/build.sh" --query
+EXTRA_BIN="$OBJ/arc-scale-query/ArcScale" RC_JOBS="$check/rc.query" bash darwin/userland/root26-darwin.sh
+python3 -I -B "$check/verify.py" --mode baseline "$baseline_log"
+python3 -I -B "$check/verify.py" --mode enabled "$enabled_log"
+~~~
+
+Include ArcScale in metal_procs and keep_words. Keep the normal Apple1,
+Apple2, Common1 profile for both boots. Omit the earlier per-process FP32
+probe. The baseline runs with no additional capability enabled. For the
+enabled run add `metal_fp32_native=ArcScale` on the tested A650.
+
+The query marker must name both fields, fp32 and format_filter. Baseline
+requires 0 and 0, enabled requires 1 and 1. The client treats contradictory
+or unavailable answers as failures. Both modes retain all four original
+MPS colour and geometry checks. Only when both answers are affirmative does
+it run the two explicit linear and nearest sampler comparisons. Baseline
+numerical failures remain failures even if the measured values match the
+double-interpolation hypothesis. The family masks, all counts, both float
+tolerances and the original direct and swapped sampler checks are unchanged.

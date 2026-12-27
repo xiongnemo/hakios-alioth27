@@ -10,7 +10,11 @@
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 
-#if SCALE_PROBE
+#if SCALE_QUERY
+#import <objc/message.h>
+#import <objc/runtime.h>
+#define ROLE "query"
+#elif SCALE_PROBE
 #define ROLE "probe"
 #else
 #define ROLE "base"
@@ -203,6 +207,24 @@ families(NSInteger first, unsigned count)
 	return mask;
 }
 
+#if SCALE_QUERY
+// The device's public feature query and the per-format capability route can
+// disagree. Read the driver's existing BOOL getter only if its ABI matches.
+// No method installation, replacement, or value injection in this process.
+static int
+format_filter(void)
+{
+	SEL sel = sel_registerName("isFloat32FilteringSupported");
+	if (![device respondsToSelector:sel]) return -1;
+	Method method = class_getInstanceMethod(object_getClass(device), sel);
+	if (!method || method_getNumberOfArguments(method) != 2) return -2;
+	char type[16] = {};
+	method_getReturnType(method, type, sizeof(type));
+	if (strcmp(type, @encode(BOOL))) return -2;
+	return ((BOOL (*)(id, SEL))objc_msgSend)(device, sel) ? 1 : 0;
+}
+#endif
+
 int
 main(void)
 {
@@ -221,9 +243,16 @@ main(void)
 		const int filter = [device respondsToSelector:@selector(supports32BitFloatFiltering)]
 		    ? (int)device.supports32BitFloatFiltering : -1;
 		const BOOL mps = MPSSupportsMTLDevice(device);
+#if SCALE_QUERY
+		int lower = format_filter();
+		report("CAP device=650 fp32=%d format_filter=%d mps=%d masks_apple_common_mac_metal3=%x,%x,%x,%x",
+		    filter, lower, (int)mps, families(1001, 9), families(3001, 3), families(2001, 2), families(5001, 1));
+		if (!mps || filter < 0 || lower < 0 || filter != lower) {
+#else
 		report("CAP device=650 fp32=%d mps=%d masks_apple_common_mac_metal3=%x,%x,%x,%x", filter, (int)mps,
 		    families(1001, 9), families(3001, 3), families(2001, 2), families(5001, 1));
 		if (!mps || (SCALE_PROBE && filter != 1)) {
+#endif
 			report("FAIL capabilities");
 			return 2;
 		}
@@ -233,7 +262,7 @@ main(void)
 			scale_case("r16down", MTLPixelFormatR16Float, 16, 8);
 			scale_case("r16up", MTLPixelFormatR16Float, 64, 32);
 #if SCALE_PROBE
-			controls();
+			if (filter == 1) controls();
 #endif
 		} @catch (NSException *exception) {
 			report("FAIL exception %.80s", exception.name.UTF8String);
