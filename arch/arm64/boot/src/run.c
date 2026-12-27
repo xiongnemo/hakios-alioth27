@@ -227,6 +227,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (c[5] == 0 || c[5] == ' ')) {
 			ufs_requested = c[4] - '0';
 		}
+		if (starts_with(c, "dsu_name=") && (c == pi.cmdline || c[-1] == ' ') && !dsu_name_given(c + 9)) {
+			print("dsu: dsu_name= is no partition's name: still %s\n", dsu_name);
+		}
 		block_probe_requested |= starts_with(c, "ufs_probe=1") && (c == pi.cmdline || c[-1] == ' ');
 		block_write_requested |= starts_with(c, "ufs_write=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[11] == 0 || c[11] == ' ');

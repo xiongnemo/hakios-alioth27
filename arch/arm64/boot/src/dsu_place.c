@@ -1,5 +1,5 @@
 /* Part of the loader (included by loader.c, not compiled alone): the DSU image found on the phone, and read through its extents. */
-/* Find system_gsi's extents; 1 if there is exactly one plausible copy of the metadata (older ones a rename left are ignored when they agree, extent by extent). */
+/* Find the extents of the partition dsu_name; 1 if there is exactly one plausible copy of the metadata (older ones a rename left are ignored when they agree, extent by extent). */
 static int
 dsu_find(efi_block_io **userdata_out)
 {
@@ -28,8 +28,8 @@ dsu_find(efi_block_io **userdata_out)
 			    !dsu_parse(ufs_buffer + b, n - b, (data->media->last_block + 1) * data->media->block_size / 512)) {
 				continue;
 			}
-			print("dsu: lp_metadata at %x of metadata: system_gsi %d bytes in %d extents, the first at sector %x\n",
-			    at + b, dsu_bytes, (uint64_t)dsu_extents, dsu_extent[0].sector);
+			print("dsu: lp_metadata at %x of metadata: %s %d bytes in %d extents, the first at sector %x\n",
+			    at + b, dsu_name, dsu_bytes, (uint64_t)dsu_extents, dsu_extent[0].sector);
 			if (found++ == 0) {
 				first_bytes = dsu_bytes, first_extents = dsu_extents;
 				memcpy(first_table, dsu_extent, dsu_extents * sizeof(dsu_extent[0]));
@@ -41,7 +41,7 @@ dsu_find(efi_block_io **userdata_out)
 		}
 	}
 	if (found == 0) {
-		print("dsu: no lp_metadata with a system_gsi in the metadata partition\n");
+		print("dsu: no lp_metadata with a %s in the metadata partition\n", dsu_name);
 		return 0;
 	}
 	*userdata_out = data;

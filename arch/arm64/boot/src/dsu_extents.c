@@ -12,6 +12,37 @@ static unsigned dsu_extents;
 static uint64_t dsu_bytes;
 
 /*
+ * The partition looked for. Android names an image system_gsi; one installed beside it under another name leaves that one,
+ * and whatever boots it, alone (a second system_gsi would be refused by both: "two different copies").
+ * "oem dsu name NAME", or dsu_name=NAME on the run's command line, says which one is meant.
+ */
+#define DSU_NAME_MOST 35        /* a liblp partition's name: 36 bytes with its end */
+static char dsu_name[DSU_NAME_MOST + 1] = "system_gsi";
+
+/* take the name at `c`, up to its end or a space: letters, digits and _; 0 and the one before kept if it is none */
+static int
+dsu_name_given(const char *c)
+{
+	unsigned n = 0;
+
+	while (c[n] != 0 && c[n] != ' ') {
+		char x = c[n];
+
+		if (n == DSU_NAME_MOST || !((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '_')) {
+			return 0;
+		}
+		n++;
+	}
+	if (n == 0) {
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof(dsu_name); i++) {
+		dsu_name[i] = i < n ? c[i] : 0;
+	}
+	return 1;
+}
+
+/*
  * A 64-bit number of the metadata, a byte at a time: an extent is 24 bytes packed, so its sector (at 12)
  * lies on a 4-byte boundary only, and an unaligned load is no load to make (it faults in Device memory).
  */
@@ -26,7 +57,7 @@ dsu_u64(const uint8_t *p)
 	return v;
 }
 
-/* The extents of system_gsi from one lp_metadata found at `at` in buffer `p` (geometry first); 0 = none. */
+/* The extents of the partition dsu_name from one lp_metadata found at `at` in buffer `p` (geometry first); 0 = none. */
 static int
 dsu_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors)
 {
@@ -50,15 +81,14 @@ dsu_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors)
 	}
 	for (uint32_t i = 0; i < pn; i++) {
 		const uint8_t *e = t + po + (uint64_t)i * ps;
-		static const char want[] = "system_gsi";
 		uint32_t first, n;
 		uint64_t bytes = 0;
 		unsigned k = 0;
 
-		while (k < sizeof(want) && e[k] == (uint8_t)want[k]) {
+		while (k < sizeof(dsu_name) && e[k] == (uint8_t)dsu_name[k] && dsu_name[k] != 0) {
 			k++;
 		}
-		if (k != sizeof(want)) {
+		if (k == sizeof(dsu_name) || e[k] != 0 || dsu_name[k] != 0) {
 			continue;
 		}
 		first = *(const uint32_t *)(e + 40);

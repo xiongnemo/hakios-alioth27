@@ -12,6 +12,7 @@
  * file is small, and its blocks are found by their magic in the raw partition.
  *
  * "oem dsu"            say what was found (read only)
+ * "oem dsu name NAME"  look for the partition NAME from now on, not for system_gsi (dsu_extents.c)
  * "oem dsu load N"     read the first N bytes (hex) of system_gsi into the resident area: the image
  *                      the kernel mounts as /dev/md0, as "oem ramdisk" would have had it over USB
  * "oem dsu patch OFF"  the next download is written into system_gsi at byte OFF (hex), through its
@@ -40,6 +41,13 @@ dsu_command(char *cmd)
 		dsu_patch_data = NULL;
 		fb_reply("FAIL", "the storage is not UEFI's now (see oem log)");
 		return;
+	}
+	if (starts_with(cmd, "oem dsu name ")) {
+		dsu_patch_data = NULL;  /* (a patch armed before was for the other one) */
+		if (!dsu_name_given(cmd + 13)) {
+			fb_reply("FAIL", "bad name");
+			return;
+		}
 	}
 	if (!dsu_find(&data)) {
 		dsu_patch_data = NULL;  /* (a patch armed before is not written by a table this look refused) */

@@ -158,6 +158,19 @@ another_name(void)
 	CHECK(dsu_parse(copy, metadata(copy, "system_gs", two, 2), USERDATA_SECTORS) == 0, "nor is system_gs");
 	CHECK(dsu_parse(copy, metadata(copy, "xsystem_gsi", two, 2), USERDATA_SECTORS) == 0, "nor xsystem_gsi");
 	CHECK(dsu_extents == 0 && dsu_bytes == 0, "nothing is kept of them");
+	/* another name asked for: that one is taken and system_gsi is not (two systems on one phone) */
+	CHECK(dsu_name_given("ios27_gsi ufs=2") == 1 && strcmp(dsu_name, "ios27_gsi") == 0, "a name up to the space: %s", dsu_name);
+	CHECK(dsu_parse(copy, metadata(copy, "ios27_gsi", two, 2), USERDATA_SECTORS) == 1 && dsu_extents == 2, "ios27_gsi is taken");
+	CHECK(dsu_parse(copy, metadata(copy, "system_gsi", two, 2), USERDATA_SECTORS) == 0, "and system_gsi is not then");
+	CHECK(dsu_parse(copy, metadata(copy, "ios27_gsi_b", two, 2), USERDATA_SECTORS) == 0, "nor one that only begins so");
+	static const char *const none[] = { "", " x", "a-b", "a/b", "abcdefghijklmnopqrstuvwxyz0123456789" };
+	for (unsigned i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+		CHECK(dsu_name_given(none[i]) == 0 && strcmp(dsu_name, "ios27_gsi") == 0, "\"%s\" is no name, the one before stays: %s", none[i], dsu_name);
+	}
+	/* a name as long as they get, with no end in its 36 bytes on the phone */
+	CHECK(dsu_name_given("abcdefghijklmnopqrstuvwxyz012345678") == 1, "35 characters");
+	CHECK(dsu_parse(copy, metadata(copy, "abcdefghijklmnopqrstuvwxyz012345678", two, 2), USERDATA_SECTORS) == 1, "are found");
+	CHECK(dsu_name_given("system_gsi") == 1 && strcmp(dsu_name, "system_gsi") == 0, "back: %s", dsu_name);
 }
 
 /* an extent that does not lie in userdata, however it is written: nothing of the description is used */
@@ -404,7 +417,7 @@ copies(void)
 	}
 	phone();
 	metadata(metadata_bytes + 0x3000, "system_gsi_b", two, 2);
-	CHECK(dsu_find(&data) == 0 && strstr(said, "no lp_metadata with a system_gsi") != NULL, "none: %s", said);
+	CHECK(dsu_find(&data) == 0 && strstr(said, "no lp_metadata with a %s") != NULL, "none: %s", said);
 	phone();
 	metadata(metadata_bytes + 0x3000, "system_gsi", two, 2);
 	read_status = EFI_ERROR_BIT | 7;
