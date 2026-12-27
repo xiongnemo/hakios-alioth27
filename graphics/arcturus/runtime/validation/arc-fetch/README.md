@@ -287,3 +287,15 @@ equals the previous readback plus this draw's contribution. Coincidental
 matches are possible, especially with a zero background. `nonfinite`
 counts pixels with NaN or infinity. `other` counts the remaining errors.
 All three count as failures. The first draw has no previous sample.
+
+## Unsigned colour feedback
+
+Run `rc.winding-u8` with the same tracing options as the initialisation
+sweep. Check the capture with `python3 verify.py --winding-u8 --route RUN.log`
+and confirm all 32 actual paths in the pass log. Slot 0 holds RGBA8Unorm
+and slot 2 holds BGRA8Unorm. The middle slot still accumulates the signed
+winding in RG32Float. The two byte targets count front faces, back faces,
+all triangles and twice that total, in units of 1/255. Each nonzero tag
+is a byte from 1 to 96, leaving room for the counts without saturation.
+The four sample fields for byte targets are unpacked RGBA byte values,
+printed in hexadecimal. This checks the linear UNORM formats only.

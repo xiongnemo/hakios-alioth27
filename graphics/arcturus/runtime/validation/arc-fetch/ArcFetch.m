@@ -219,13 +219,14 @@ int main(int argc, char **argv)
         BOOL cover = argc == 2 && strcmp(argv[1], "--coverage") == 0;
         BOOL order = argc == 2 && strcmp(argv[1], "--prim-order") == 0;
         BOOL winding = argc == 2 && strcmp(argv[1], "--winding") == 0;
-        BOOL init = argc == 2 && strcmp(argv[1], "--winding-init") == 0;
+        BOOL unorm = argc == 2 && strcmp(argv[1], "--winding-u8") == 0;
+        BOOL init = unorm || (argc == 2 && strcmp(argv[1], "--winding-init") == 0);
         if (argc != 1 && !init && !switches && !layers && !alphaView && !cover && !order && !winding) {
-            report("FAIL usage ArcFetch [--switch|--layers|--alpha-view|--coverage|--prim-order|--winding|--winding-init]");
+            report("FAIL usage ArcFetch [--switch|--layers|--alpha-view|--coverage|--prim-order|--winding|--winding-init|--winding-u8]");
             return 2;
         }
         const unsigned count = cover ? CoverageCount : switches ? Trials : FixedOnly;
-        report("%s", init ? "begin winding-init" : winding ? "begin winding" : order ? "begin prim-order" : cover ? "begin coverage" : alphaView ? "begin alpha-view" : layers ? "begin layers" : switches ? "begin switch" : "begin");
+        report("%s", unorm ? "begin winding-u8" : init ? "begin winding-init" : winding ? "begin winding" : order ? "begin prim-order" : cover ? "begin coverage" : alphaView ? "begin alpha-view" : layers ? "begin layers" : switches ? "begin switch" : "begin");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC),
             dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 report("FAIL timeout 120s");
@@ -238,7 +239,7 @@ int main(int argc, char **argv)
         }
         id<MTLCommandQueue> q = [device newCommandQueue];
         if (order) return runOrder(device, q);
-        if (winding || init) return runWinding(device, q, init);
+        if (winding || init) return runWinding(device, q, init, unorm);
         if (alphaView) return runAlphaView(device, q);
         if (layers) return runLayers(device, q);
         if (!q || !setup(device, switches, cover)) {

@@ -32,6 +32,19 @@ static void checkInit(void)
             assert(windingMatch(stale, prior, slot, tag, back, false) == WindingOther);
             stale[3] = 9;
             assert(windingMatch(stale, prior, slot, tag, back, true) == (slot == 1 ? WindingPrior : WindingOther));
+            if (slot != 1) {
+                const unsigned u = (unsigned)tag / 16;
+                assert(u + 2 * WindingSegments <= 255);
+                const unsigned char rgba[4] = {u, u + 1, u + 1, u + 2};
+                const unsigned char bgra[4] = {u + 1, u + 1, u, u + 2};
+                float decoded[4];
+                windingReadBytes(decoded, slot == 0 ? rgba : bgra, slot == 2);
+                assert(windingMatchFormat(decoded, prior, slot, u, back, true, true) == WindingGood);
+                windingReadBytes(decoded, slot == 0 ? rgba : bgra, slot != 2);
+                assert(windingMatchFormat(decoded, prior, slot, u, back, true, true) == WindingOther);
+                const float wrong[] = {1, 2, 2, 3};
+                assert(windingMatchFormat(wrong, prior, slot, u, back, true, true) == WindingPrior);
+            }
             now[1] = NAN;
             assert(windingMatch(now, prior, slot, tag, back, true) == WindingNonfinite);
         }
