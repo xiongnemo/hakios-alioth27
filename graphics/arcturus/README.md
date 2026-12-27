@@ -132,6 +132,32 @@ texture planning or allocation. With `metal_fps` the `msaa: maximum`
 line reports the cap. Verify the multisample resolve, stencil, depth,
 tile reload and sample-position cases together.
 
+### Icon rendering diagnostics
+
+On alioth, `metal_compat=iconservicesagent:0x00` records the unmodified
+compiler settings and the first matching fragment program. Only that
+process and chip 0x06050002 accept the option. Supply one or two hex digits.
+Duplicate keys, invalid bytes and process lists leave the diagnostic off.
+
+| Bit | Change for this process |
+| --- | --- |
+| 01 | Disable early preambles |
+| 02 | Disable the ir3 preamble pass |
+| 04 | Disable mediump lowering to fp16. Explicit half operations remain |
+| 08 | Disable UBO promotion |
+| 10 | Add ir3 instruction synchronisation after dependency producers |
+| 20 | Keep local arrays in scratch, skipping splitting and promotion |
+| 40 | Force the s2en texture addressing path |
+| 80 | Expand ir3 repeat instructions where supported |
+
+Compare the same build and input with and without each group of bits.
+Require `metal-compat:` with `applied=1` and a matching fragment line.
+Check that the process ran on the GPU and drew the complete scene. The
+raw ir3 flags exclude bit 20's front-end choice. For all eight options
+the expected ir3 value in Mesa 25.0.7 is `0xaa700`. Each nonzero mask
+changes the stage, compute and fold cache generation. Omit the option
+to return to normal operation.
+
 ### Small local arrays
 
 The alioth chip (0x06050002) splits eligible arrays by default. Use

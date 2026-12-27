@@ -80,6 +80,7 @@ StageInScope::~StageInScope() { tStageIn = saved_; }
 #ifndef ARCTURUS_ENGINE_MESA
 
 bool hasCompiler() { return false; }
+bool compilerProbe(unsigned, unsigned*) { return false; }
 
 std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why, const FunctionConstants&, bool) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
@@ -159,6 +160,50 @@ struct ThreadCompiler {
 ir3_compiler* theCompiler() {
     thread_local ThreadCompiler mine;   // (made at a thread's first compilation, gone with the thread)
     return mine.compiler;
+}
+
+// ir3 reads IR3_SHADER_DEBUG once per process. Configure it before the first
+// compiler on the device thread. The flag names are fixed, never user input.
+// Record the bits ir3 actually accepted, even when the requested run must be
+// rejected (for example, if another client initialized Mesa first).
+struct Probe {
+    unsigned mask = 0, flags = 0;
+    bool ready = false;
+};
+
+const Probe& probe(unsigned requested = 0) {
+    static const Probe mode = [requested] {
+        Probe out;
+        if (!requested || a6xx::kChipId != 0x06050002u || requested > 255 || getenv("IR3_SHADER_DEBUG")) return out;
+        static constexpr struct { unsigned bit, flag; const char* name; } settings[] = {
+            {0x01, IR3_DBG_NOEARLYPREAMBLE, "noearlypreamble"},
+            {0x02, IR3_DBG_NOPREAMBLE,      "nopreamble"},
+            {0x04, IR3_DBG_NOFP16,          "nofp16"},
+            {0x08, IR3_DBG_NOUBOOPT,        "nouboopt"},
+            {0x10, IR3_DBG_FULLSYNC,        "fullsync"},
+            {0x40, IR3_DBG_FORCES2EN,       "forces2en"},
+            {0x80, IR3_DBG_EXPANDRPT,       "expandrpt"},
+        };
+        std::string names;
+        unsigned expected = 0;
+        for (auto s : settings) {
+            if (!(s.bit & requested)) continue;
+            if (!names.empty()) names += ',';
+            names += s.name;
+            expected |= s.flag;
+        }
+        if (!names.empty() && setenv("IR3_SHADER_DEBUG", names.c_str(), 0)) return out;
+        auto* compiler = theCompiler();
+        if (!names.empty()) unsetenv("IR3_SHADER_DEBUG");
+        if (!compiler) return out;
+        out.flags = unsigned(ir3_shader_debug);
+        out.mask = requested & 0x20u;  // front-end scratch policy
+        for (auto s : settings)
+            if (out.flags & s.flag) out.mask |= s.bit;
+        out.ready = out.flags == expected;
+        return out;
+    }();
+    return mode;
 }
 
 bool refuse(std::string* why, const std::string& text) {
@@ -556,7 +601,7 @@ bool dropUnreadScratch(nir_shader* nir) {
 // 64-bit ones as two dwords, an 8- or 16-bit scalar inside one dword (a store read, merged and written back); else the
 // scratch is left as it is. ARCTURUS_ENGINE_KEEP_SCRATCH=1: never (a bisect).
 bool scratchToLocal(nir_shader* nir) {
-    if (nir->scratch_size == 0 || nir->scratch_size > 256 || getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") != nullptr) return false;
+    if (nir->scratch_size == 0 || nir->scratch_size > 256 || (probe().mask & 0x20u) || getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") != nullptr) return false;
     nir_function_impl* entry = nir_shader_get_entrypoint(nir);
     if (entry == nullptr) return false;
     std::vector<nir_intrinsic_instr*> uses;
@@ -641,7 +686,7 @@ bool scratchToLocal(nir_shader* nir) {
 constexpr uint32_t kSplitLocalsTag = 0x53504c36u;
 bool splitLocals() {
     const char* flag = getenv("ARCTURUS_ENGINE_SPLIT_LOCALS");
-    return flag && strcmp(flag, "1") == 0 && getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") == nullptr;
+    return flag && strcmp(flag, "1") == 0 && !(probe().mask & 0x20u) && getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") == nullptr;
 }
 
 // Include the link slot and all value words in both the kept translation and
@@ -696,6 +741,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         });
         key ^= size;
         if (splitLocals()) key ^= kSplitLocalsTag;
+        key ^= probe().mask << 1;
         translatedAgain(key, t);
     }
     if (t.nir == nullptr) {
@@ -1626,6 +1672,13 @@ const char* className(uint8_t element) { return element == kElemFloat ? "floats"
 
 bool hasCompiler() { return theCompiler() != nullptr; }
 
+bool compilerProbe(unsigned mask, unsigned* ir3Flags) {
+    if (!ir3Flags || mask > 255 || a6xx::kChipId != 0x06050002u) return false;
+    const Probe& mode = probe(mask);
+    *ir3Flags = mode.flags;
+    return mode.mask == mask && (mask ? mode.ready : !getenv("IR3_SHADER_DEBUG") && theCompiler() && !ir3_shader_debug);
+}
+
 std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid) {
     if (theCompiler() == nullptr) {
         refuse(why, kNoCompiler);
@@ -1745,7 +1798,10 @@ static uint32_t stageCacheGeneration() {
         return h | 1u;
     }();
     // Also isolates kernel, fold and read-only seed lookups.
-    return splitLocals() ? g ^ kSplitLocalsTag : g;
+    // Both normal generations are odd. The 8 probe bits keep that
+    // invariant and cannot alias the split-locals tag.
+    static_assert(kSplitLocalsTag > (255u << 1));
+    return (splitLocals() ? g ^ kSplitLocalsTag : g) ^ (probe().mask << 1);
 }
 
 // The file name of a stage in the cache (no directory), "" when no cache is configured: the writable directory
@@ -2025,6 +2081,7 @@ uint32_t stageCacheGen() { return stageCacheGeneration(); }
 // Every stage of the writable cache (ARCTURUS_ENGINE_CACHE) that is not of this build's generation, taken away: those of
 // other builds, and those named before the generation was in the name. How many went.
 unsigned stageCachePrune() {
+    if (probe().mask) return 0;
     const char* dir = getenv("ARCTURUS_ENGINE_CACHE");
     if (dir == nullptr || dir[0] == 0) return 0;
     DIR* d = opendir(dir);

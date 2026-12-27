@@ -3930,7 +3930,7 @@ hm_fp32_pair(id device, SEL query)
 
 static bool hm_fp32_probe, hm_linkfc_on, hm_linkscope_on;
 
-static bool hm_inline, hm_queue_qos;
+static bool hm_inline, hm_queue_qos, hm_compat_stats;
 
 static void
 hm_device_policy(uint32_t chip)
@@ -3955,7 +3955,14 @@ hm_device_policy(uint32_t chip)
 		if (hm_linkfc_on) hm_print("metal-linkfc: enabled limit=%u\n", (unsigned)HM_LINKFC_LIMIT);
 		/* The compiler generation depends on the array lowering mode.
 		 * Set it once using the kernel's chip ID, before pruning or warming. */
-		if (hm_split_locals_requested(chip, name, args) && !getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") &&
+		int mask = hm_compat_mask(chip, name, args);
+		if (mask >= 0) {
+			unsigned flags = 0;
+			hm_compat_stats = arcturus_engine_compiler_probe((unsigned)mask, &flags);
+			hm_print("metal-compat: mask=0x%02x ir3=0x%x applied=%d\n", (unsigned)mask, flags, hm_compat_stats);
+		}
+		if (!(mask >= 0 && (mask & 0x20) && hm_compat_stats) &&
+		    hm_split_locals_requested(chip, name, args) && !getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") &&
 		    setenv("ARCTURUS_ENGINE_SPLIT_LOCALS", "1", 1) == 0) {
 			hm_print("split locals: enabled for %s\n", name);
 		}
@@ -13082,6 +13089,14 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	const BOOL trace = hm_passlog.spec && __atomic_load_n(&hm_passlog_written, __ATOMIC_RELAXED) < hm_passlog.limit;
 	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest trace:trace ? &note : NULL];
 
+	if (hm_compat_stats && strstr(arcturus_engine_program_name(program), "fa16dhipa4")) {
+		static dispatch_once_t first;
+		dispatch_once(&first, ^{
+			char info[192];
+			arcturus_engine_program_fragment_info(program, info, sizeof(info));
+			hm_print("metal-compat: fs=fa16dhipa4 %s\n", info);
+		});
+	}
 	if (hm_flow_on) hm_color_trace(&_flowEncoder, arcturus_engine_program_name(program), program, &_pass, NULL, _fsTexPtr, _fsHighestTexture);
 	if (hm_color_on) {
 		hm_color_trace(NULL, arcturus_engine_program_name(program), program, &_pass, NULL, _fsTexPtr, _fsHighestTexture);

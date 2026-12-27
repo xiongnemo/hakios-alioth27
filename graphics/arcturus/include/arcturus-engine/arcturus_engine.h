@@ -402,6 +402,9 @@ const char *arcturus_engine_compiler_build(void);
 unsigned arcturus_engine_cache_prune(void);
 /* the stage cache's generation: its files' names begin with it as 8 hex digits (0: no compiler) */
 unsigned arcturus_engine_cache_generation(void);
+/* Process-local diagnostic. A zero mask requests the unmodified compiler. */
+int arcturus_engine_compiler_probe(unsigned mask, unsigned *ir3_flags);
+void arcturus_engine_program_fragment_info(arcturus_engine_program *program, char *out, size_t size);
 /* Which of the LENGTH bytes of the fragment function's constant buffer at [[buffer(BINDING)]] its control flow depends on
  * (compiler.hpp: knownBufferControlBytes): MASK gets LENGTH bytes, 1 where so. 0, or -1 with the reason. */
 int arcturus_engine_function_control_bytes(const void *fs_bitcode, size_t fs_size, const arcturus_engine_constant *fs_constants,

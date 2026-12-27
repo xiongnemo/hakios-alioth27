@@ -1705,6 +1705,20 @@ const char* arcturus_engine_compiler_build(void) { return compilerBuild(); }
 unsigned arcturus_engine_cache_prune(void) { return stageCachePrune(); }
 unsigned arcturus_engine_cache_generation(void) { return stageCacheGen(); }
 
+int arcturus_engine_compiler_probe(unsigned mask, unsigned* ir3Flags) { return compilerProbe(mask, ir3Flags); }
+
+void arcturus_engine_program_fragment_info(arcturus_engine_program* p, char* out, size_t size) {
+    if (!out || !size) return;
+    out[0] = 0;
+    if (!p) return;
+    const auto& fs = p->program->program.fs;
+    const auto& k = fs.k;
+    std::snprintf(out, size, "words=%u reg=%d half=%d merged=%u pvt=%u wave=%u const=%u early=%u coord=%x sample=%u kill=%u",
+                  unsigned(k.numWords), int(k.maxReg), int(k.maxHalfReg), unsigned(k.mergedRegs), unsigned(k.pvtmemSize),
+                  unsigned(k.pvtmemPerWave), unsigned(k.constlen), unsigned(k.earlyPreamble), unsigned(fs.fragcoordCompmask),
+                  unsigned(fs.perSamp), unsigned(fs.hasKill));
+}
+
 unsigned arcturus_engine_program_stage_words(arcturus_engine_program* p, unsigned stage) {
     if (p == nullptr || stage > 1) return 0;
     return (stage == 0 ? p->program->program.vs : p->program->program.fs).k.numWords;

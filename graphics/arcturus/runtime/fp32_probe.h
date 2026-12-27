@@ -109,3 +109,28 @@ hm_queue_option(uint32_t chip, const char *name, const char *args, bool worker)
 	if (!value) return !worker && !strcmp(name, "backboardd");
 	return worker ? (n == strlen(name) && !memcmp(value, name, n)) : hm_named_process(name, value, n);
 }
+
+/* Decimal strings, partial matches and lists are deliberately rejected.
+ * Zero is a stats-only control, distinct from no diagnostic (-1). */
+static inline int
+hm_compat_mask(uint32_t chip, const char *name, const char *args)
+{
+	const char *value;
+	static const char prefix[] = "iconservicesagent:0x";
+	size_t n;
+	if (chip != 0x06050002u || !name || strcmp(name, "iconservicesagent") ||
+	    !hm_device_option(args, "metal_compat", &value, &n) || !value ||
+	    n < sizeof(prefix) || n > sizeof(prefix) + 1 ||
+	    memcmp(value, prefix, sizeof(prefix) - 1)) return -1;
+	int mask = 0;
+	for (size_t i = sizeof(prefix) - 1; i < n; ++i) {
+		char c = value[i];
+		int digit;
+		if (c >= '0' && c <= '9') digit = c - '0';
+		else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+		else return -1;
+		mask = mask * 16 + digit;
+	}
+	return mask;
+}

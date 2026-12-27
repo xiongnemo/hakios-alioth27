@@ -113,3 +113,26 @@ TEST(comparing_a_client_preserves_the_compositor_only_when_named) {
     CHECK(!hm_queue_option(id, "ArcCheck", "metal_inline=backboardd,ArcCheck,", false));
     CHECK(!hm_queue_option(id, "ArcCheck", ("metal_inline=ArcCheck," + std::string(246, 'x')).c_str(), false));
 }
+
+TEST(compat_is_a_single_exact_icon_process_and_one_hex_byte) {
+    constexpr uint32_t id = 0x06050002u;
+    constexpr const char* name = "iconservicesagent";
+    const char* args = "metal=1 metal_compat=iconservicesagent:0x";
+    for (int n = 0; n < 256; ++n) {
+        const char* hex = "0123456789aBcDeF";
+        std::string word = std::string(args) + hex[n >> 4] + hex[n & 15] + " gpu=1";
+        CHECK(hm_compat_mask(id, name, word.c_str()) == n);
+    }
+    CHECK(hm_compat_mask(id, name, "metal_compat=iconservicesagent:0xA") == 10);
+    CHECK(hm_compat_mask(id, name, nullptr) == -1);
+    for (auto tail : {"", "0x1", "1 metal_compat", "f+", "xyz", "100", "fff", "g", "10,abc", "1 metal_compat=iconservicesagent:0x2"})
+        CHECK(hm_compat_mask(id, name, (std::string(args) + tail).c_str()) == -1);
+    const char* key = "metal_compat=iconservicesagent:0xff";
+    for (auto proc : {"iconservicesagent2", "backboardd", "", "SpringBoard"})
+        CHECK(hm_compat_mask(id, proc, key) == -1);
+    CHECK(hm_compat_mask(0x06030500u, name, key) == -1);
+    CHECK(hm_compat_mask(id, nullptr, key) == -1);
+    for (auto bad : {"", "metal_compat=1", "metal_compat=iconservicesagent:255", "metal_compat=foo:0xff",
+                     "metal_compat=iconservicesagent,SpringBoard:0xf", "nometal_compat=iconservicesagent:0xff"})
+        CHECK(hm_compat_mask(id, name, bad) == -1);
+}
