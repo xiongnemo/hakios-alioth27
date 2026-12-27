@@ -1,11 +1,11 @@
 /dts-v1/;
 
 // A made-up chip for the tests of a touch controller on I2C (workbench/touch_ft5x06_test.c) and of a Wi-Fi radio behind a PCIe
-// port (workbench/wifi_qca6390_test.c): the SoC's pins, RPMh, the SMMU, the clock controller and the port, at addresses where
-// no real chip has them, and nothing else.
+// port (workbench/wifi_qca6390_test.c), and of a modem behind another (workbench/sdx55_driver_test.c): the SoC's pins, RPMh, the
+// PMICs' bus, the SMMU, the clock controller and the two ports, at addresses where no real chip has them, and nothing else.
 / {
 	name = "soc-i2c";
-	description = "A made-up chip for the tests, with pins, RPMh, an SMMU and a PCIe port only";
+	description = "A made-up chip for the tests, with pins, RPMh, a PMIC arbiter, an SMMU and two PCIe ports only";
 
 	pins {
 		tlmm = <0x03400000>;
@@ -22,10 +22,19 @@
 		apps = <0x16000000>;
 		audio-stream = <0x1902 0x0>;
 		wifi-stream = <0x1d03 0x0>;
+		modem-stream = <0x1e05 0x0>;
 	};
 
 	clocks {
 		gcc = <0x02100000>;
+	};
+
+	spmi {
+		core = <0x1c440000>;
+		cnfg = <0x1c40a000>;
+		observer = <0x1e600000>;
+		channels = <0x1c600000>;
+		ee = <0>;
 	};
 
 	// a port of a made-up chip's, its switches at offsets of their own
@@ -44,5 +53,23 @@
 		vote-register = <0x62010>;
 		votes = <15 10 11 12 13 14>;
 		msi = <0x18a10040 640>;
+	};
+
+	// ... and another, the modem's, whose votes are in another word
+	pcie-modem {
+		parf = <0x02d10000>;
+		phy = <0x02d16000>;
+		dbi = <0x54000000>;
+		atu = <0x54001000>;
+		config = <0x54100000>;
+		bar = <0x54300000>;
+		gdsc = <0x9004>;
+		resets = <0x9000 0x2f01c>;
+		clock-sources = <0x9038 0x7f014>;
+		clocks = <0x9c00c 0x7f02c 0x91000 0x9d058>;
+		voted-clocks = <0x9010 0x9014 0x901c 0x9024 0x9028 0x902c>;
+		vote-register = <0x62018>;
+		votes = <4 5 6 7 8 9>;
+		msi = <0x18a10040 672>;
 	};
 };
