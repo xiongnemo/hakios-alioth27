@@ -50,7 +50,7 @@ slpi_catalog_open(struct slpi_catalog *table, const uint8_t *data, uint64_t byte
 	return true;
 }
 
-/* Directly usable as the read-only lookup callback of slpi_rpc_link. */
+/* Directly usable as the read-only lookup and list callbacks of slpi_rpc_link. */
 static inline const uint8_t *
 slpi_catalog_lookup(const void *root, const char *key, uint32_t *size)
 {
@@ -70,5 +70,42 @@ slpi_catalog_lookup(const void *root, const char *key, uint32_t *size)
 		p += length;
 	}
 	return NULL;
+}
+
+/*
+ * The names directly in a directory, one at a time: *cursor is 0 at first, and where the next look begins. The records
+ * are sorted, so what lies under one subdirectory is together: it is told once, by its first file. A name longer than
+ * the room is left out. False when there is no further name, or nothing in a directory of that name.
+ */
+static inline bool
+slpi_catalog_list(const void *root, const char *key, uint32_t *cursor, char *name, size_t room)
+{
+	const struct slpi_catalog *table = root;
+	size_t prefix;
+
+	if (!table || !key || !cursor || !name || !room || !table->begin ||
+	    *cursor > (size_t)(table->end - table->begin)) return false;
+	prefix = strlen(key);
+	for (const uint8_t *p = table->begin + *cursor; p < table->end; ) {
+		const char *path = (const char *)(p + 5), *child = path + prefix + 1;
+		const uint8_t *next = p + 5 + p[0] + slpi_size32(p + 1);
+		size_t n;
+
+		p = next;
+		if (strncmp(path, key, prefix) != 0 || path[prefix] != '/') continue;
+		for (n = 0; child[n] && child[n] != '/'; n++) {
+		}
+		if (child[n] == '/') {
+			while (p < table->end && strncmp((const char *)(p + 5), path, prefix + 1 + n + 1) == 0) {
+				p += 5 + p[0] + slpi_size32(p + 1);
+			}
+		}
+		if (n >= room) continue;
+		memcpy(name, child, n);
+		name[n] = 0;
+		*cursor = (uint32_t)(p - table->begin);
+		return true;
+	}
+	return false;
 }
 #endif
