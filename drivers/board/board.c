@@ -21,6 +21,10 @@
 #include "kernel.h"
 #include "board.h"
 #include "board_table.h"
+#include "power_rest.h"
+
+struct rest_gpu hakios_rest_gpu;
+bool hakios_rest_enabled;
 
 static const struct hakios_board *found;
 static bool looked;

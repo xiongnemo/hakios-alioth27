@@ -125,6 +125,7 @@
 #include "adreno_hfi.h"
 
 #include "board.h"
+#include "power_rest.h"
 #include "log.h"
 #include "time.h"
 
@@ -4813,6 +4814,7 @@ gpu_times(void)
 	to_memory(core_scratch.memory, 4096);
 	done = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
 	if (done - gpu_timed > GPU_TIMES) {
+		rest_job(0, done - gpu_timed - GPU_TIMES);
 		gpu_timed = done - GPU_TIMES;           /* (the older ones have been written over) */
 	}
 	while (gpu_timed != done) {
@@ -4835,10 +4837,13 @@ gpu_times(void)
 				by++;
 			}
 			gpu_timed_by[by]++;
+			rest_job(ticks, 0);
 			gpu_ticks += ticks;
 			if (alioth_frame_enabled || alioth_frame_log) alioth_frame_done(gpu_timed, ticks);
 			dvfs_ticks += ticks;
 			gpu_timed_count++;
+		} else {
+			rest_job(0, 1);
 		}
 	}
 }
@@ -4895,6 +4900,7 @@ gx_on(const char *when)
 		}
 	}
 	gpu_gx_lost = true;
+	if (rest_enabled()) rest_change_at(0, mach_absolute_time());
 	printf("adreno: gpu: THE 3D CORE HAS LOST ITS POWER OR CLOCK (%s, submission %u, the core has done %u): sptprac %#x "
 	    "(bit 6 power, 7 clock), gx_gdscr %#x, rpmh_power_state %#x, cx_busy %#x, gmu2host %#x, fence status %#x, fw_init "
 	    "%#x: nothing of it is touched again, nothing more is given it\n", when, gpu_fence,
@@ -6360,7 +6366,14 @@ hakios_adreno_init(void)
 				alioth_gpu_temp_report();
 			}
 			alioth_runtime_start(hakios_board());
+			if (rest_enabled() && __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) == OPP_STAGED &&
+			    gpu_opp.boot_index && gpu_opp.boot_index <= 5 && dvfs_good_rate(gpu_opp.boot_index, gpu_opp.measured_hz)) {
+				rest_change_at(gpu_opp.boot_index, mach_absolute_time());
+			}
 			gpu_opp_service(HakiosGPUStart());
+			if (rest_enabled() && __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) == OPP_CLOSED) {
+				rest_change_at(0, mach_absolute_time());
+			}
 			return;
 		}
 		if (!by_itself) {

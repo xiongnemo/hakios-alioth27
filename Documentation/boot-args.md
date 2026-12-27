@@ -692,6 +692,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `battery` | battery=1 starts it, on a board that lists the feature and has a fuel-gauge { } |
+| `power_rest` | power_rest=1 alioth reports existing gauge samples, CPU idle and GPU work and OPP time every 30 s. |
 
 ### `bsd/dev/board/ipa.c`
 

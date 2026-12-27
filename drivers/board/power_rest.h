@@ -1,0 +1,47 @@
+/* Passive accounting on alioth. The fuel gauge starts the window before
+ * the graphics service comes up. Its gauge thread is the sole reader.
+ * GPU times come from fences already retired, never a request to drain. */
+#ifndef HAKIOS_POWER_REST_H
+#define HAKIOS_POWER_REST_H
+
+struct rest_gpu {
+	uint32_t version, level;             /* 0 unknown, 1..5 last confirmed OPP */
+	uint64_t change, residence[6];       /* absolute ticks */
+	uint64_t ticks, lost;                /* 19.2 MHz work ticks and unmeasured jobs */
+};
+extern struct rest_gpu hakios_rest_gpu;
+extern bool hakios_rest_enabled;
+
+static inline bool
+rest_enabled(void)
+{
+	return __atomic_load_n(&hakios_rest_enabled, __ATOMIC_ACQUIRE);
+}
+
+/* Single writer: startup before publication, then under the GPU lock.
+ * The reader cannot block a submission. It discards a racing snapshot. */
+static inline void
+rest_change_at(unsigned level, uint64_t now)
+{
+	struct rest_gpu *g = &hakios_rest_gpu;
+	if (level > 5) level = 0;
+	unsigned old = __atomic_load_n(&g->level, __ATOMIC_RELAXED);
+	uint64_t last = __atomic_load_n(&g->change, __ATOMIC_RELAXED);
+	if (level == old || now < last) return;
+	__atomic_fetch_add(&g->version, 1, __ATOMIC_ACQ_REL);
+	__atomic_fetch_add(&g->residence[old], now - last, __ATOMIC_RELAXED);
+	__atomic_store_n(&g->change, now, __ATOMIC_RELAXED);
+	__atomic_store_n(&g->level, level, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&g->version, 1, __ATOMIC_RELEASE);
+}
+
+static inline void
+rest_job(uint64_t ticks, unsigned lost)
+{
+	if (rest_enabled()) {
+		if (lost) __atomic_fetch_add(&hakios_rest_gpu.lost, lost, __ATOMIC_RELAXED);
+		else __atomic_fetch_add(&hakios_rest_gpu.ticks, ticks, __ATOMIC_RELAXED);
+	}
+}
+
+#endif

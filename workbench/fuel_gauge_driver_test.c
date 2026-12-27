@@ -239,10 +239,88 @@ board_without(void)
 	no_write();
 }
 
+static void
+rest_off(void)
+{
+	phone("alioth");
+	rest_start();
+	CHECK(!rest_enabled(), "opt in");
+	boot_args = "battery=1 power_rest=2";
+	rest_start();
+	CHECK(!rest_enabled(), "exact value");
+	no_write();
+}
+
+static void
+rest_foreign(void)
+{
+	phone("phone-keys");
+	boot_args = "battery=1 power_rest=1";
+	rest_start();
+	CHECK(!rest_enabled(), "board scope");
+	no_write();
+}
+
+static void
+rest_window(void)
+{
+	phone("alioth");
+	boot_args = "battery=1 power_rest=1";
+	CHECK(fg_find(), "find");
+	rest_start();
+	CHECK(rest_enabled(), "alioth");
+	/* fake absolute ticks are ns */
+	const uint64_t sec = 1000000000;
+	fake_cores = 2;
+	fake_idle_kept = true;
+	rest_sample(sec, true, 10000, 0, 0);
+	rest_change_at(1, 2 * sec);
+	rest_change_at(5, 7 * sec);
+	rest_job(1920000, 0);
+	for (unsigned i = 1; i <= 5; i++) rest_sample((i * 5 + 1) * sec, true, 400000, 0, 0);
+	CHECK(!logged("power-rest:"), "no early line");
+	rest_sample(31 * sec, true, -200000, 1, 1);
+	CHECK(logged("power-rest: ms=30000 avg_out_ua=300000 n=6 bad=0 usb=2 charging=2 suspend=hw-only"),
+	    "net current and mixed supply: %s", log_text);
+	CHECK(logged("gpu_ms_1_5=5000,0,0,0,24000 unknown=1000 work_us=100000 lost=0"), "closed and open rows: %s", log_text);
+	rest_job(0, 4);
+	fake_idle_kept = false;
+	rest_sample(61 * sec, false, 123, -1, -1);
+	CHECK(logged("avg_out_ua=na n=0 bad=1 usb=-1 charging=-1"), "no fabricated zero");
+	CHECK(logged("cpu_idle_ms=-1,-1,-1,-1,-1,-1,-1,-1 gpu_ms_1_5=0,0,0,0,30000 unknown=0 work_us=0 lost=4"),
+	    "unavailable / crossing an edge: %s", log_text);
+	hakios_rest_gpu.version++;
+	rest_sample(91 * sec, true, 0, 0, 0);
+	CHECK(logged("gpu_ms_1_5=-1,-1,-1,-1,-1 unknown=-1"), "writer in flight");
+	no_write();
+}
+
+static void
+rest_polls(void)
+{
+	phone("alioth");
+	boot_args = "battery=1 power_rest=1";
+	CHECK(fg_find(), "find");
+	rest_start();
+	CHECK(fg_poll(false) && fg_poll(false), "two valid");
+	CHECK(meter.sum == 249999 && meter.good == 1 && meter.usb == 0, "gauge sign");
+	bytes(&info_model, 0xa2, 0, 0);
+	bytes(&usb_model, USB_STATE, USB_PLUGGED, 0);
+	bytes(&charger_model, CHARGER_STATE, 3, 0);
+	CHECK(fg_poll(false) && meter.good == 2 && meter.sum == 249999 && meter.usb == 2 && meter.charger == 2,
+	    "current zero counts, a charger appeared");
+	bytes(&info_model, FG_INFO_STATUS, FG_INFO_MISSING, 0);
+	CHECK(fg_poll(false) && meter.bad == 1 && meter.good == 2, "missing pack");
+	bytes(&charge_model, FG_CHARGE, 1, 2);
+	CHECK(!fg_poll(false) && meter.bad == 2 && meter.usb == -1 && meter.charger == -1, "missed read");
+	no_write();
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "rest_off", rest_off }, { "rest_foreign", rest_foreign }, { "rest_window", rest_window }, { "rest_polls", rest_polls },
 		{ "reads_the_battery", reads_the_battery }, { "the_scale", the_scale }, { "charging", charging },
 		{ "copies_differ", copies_differ }, { "dropped", dropped }, { "silent_charger", silent_charger },
 		{ "no_battery", no_battery }, { "gauge_alone", gauge_alone }, { "no_gauge", no_gauge },

@@ -332,6 +332,7 @@ dvfs_vote(unsigned level, bool fallback)
 	}
 	bool ok = ack && dvfs_live() && dvfs_good_rate(level, hz);
 	if (!fallback) ok = hfi_vote_record(&dvfs.epoch, &tx, ok);
+	if (rest_enabled()) rest_change_at(ok ? level : 0, mach_absolute_time());
 	if (ok) {
 		dvfs.confirmed = level;
 		dvfs.measured = hz;
@@ -376,6 +377,7 @@ dvfs_lock_floor(const char *why, bool uncertain, bool own_mux)
 	if (!known) {
 		dvfs_blocked = true;
 		dvfs.confirmed = dvfs.measured = 0;
+		if (rest_enabled()) rest_change_at(0, mach_absolute_time());
 		__atomic_store_n(&dvfs_last_hz, 0, __ATOMIC_RELEASE);
 	}
 	if (dvfs_live()) {

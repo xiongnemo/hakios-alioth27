@@ -64,6 +64,7 @@ BATTERY
 F:	drivers/board/battery.c
 F:	drivers/board/battery_core.h
 F:	drivers/board/fuel_gauge.c
+F:	drivers/board/power_rest.h
 F:	drivers/board/plug_watch_core.h
 F:	drivers/iokit/BoardBattery.cpp
 T:	workbench/battery_driver_test.c

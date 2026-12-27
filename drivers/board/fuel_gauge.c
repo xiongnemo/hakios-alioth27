@@ -5,6 +5,7 @@
  * on are read and handed to board/battery.c (hakios_battery_report()), which passes them on to Darwin's power source.
  *
  *   battery=1  starts it, on a board that lists the feature and has a fuel-gauge { }
+ *   power_rest=1   alioth reports existing gauge samples, CPU idle and GPU work and OPP time every 30 s.
  *
  * THIS DRIVER ONLY READS. The gauge, the charger and their limits stay the firmware's: the one thing written is the
  * command word that asks the arbiter for a read. What needs more than that is not read: the battery's temperature is
@@ -22,12 +23,14 @@
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>        /* hakios_spmi_lock(), hakios_battery_report() */
 #include <sys/systm.h>
 
 #include "kernel.h"
 #include "board.h"
+#include "power_rest.h"
 #include "log.h"
 
 HAKIOS_DEFINE_SAY(true)
@@ -77,6 +80,125 @@ fg_percent(uint8_t raw)
 	return raw == 255 ? 100 : raw == 0 ? 0 : ((int)raw - 1) * 98 / 253 + 1;
 }
 
+/* Observe the ordinary five-second gauge polls. The sign here is the one
+ * useful when comparing unplugged runs: positive out of the battery.
+ * USBIN_SUSPEND exists on SMB5 (USBIN_CMD_IL bit 0). No access to that
+ * register here, even when the meter is requested. */
+extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+
+struct rest_edge {
+	uint64_t time, idle[8], level[6], ticks, lost;
+	unsigned idle_valid;
+	bool gpu_valid;
+};
+
+static struct {
+	struct rest_edge start;
+	bool started;
+	int usb, charger;
+	int64_t sum;
+	unsigned good, bad;
+} meter;
+
+static unsigned
+rest_ms(uint64_t ticks)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return (unsigned)(ns / NSEC_PER_MSEC);
+}
+
+static void
+rest_edge(struct rest_edge *e, uint64_t now)
+{
+	const ml_topology_info_t *t = ml_get_topology_info();
+	struct rest_gpu *g = &hakios_rest_gpu;
+	*e = (struct rest_edge){ .time = now };
+	for (unsigned i = 0; t && i < t->num_cpus && i < 8; i++) {
+		if (ml_cpu_idle_time((int)i, &e->idle[i])) e->idle_valid |= 1u << i;
+	}
+	e->ticks = __atomic_load_n(&g->ticks, __ATOMIC_RELAXED);
+	e->lost = __atomic_load_n(&g->lost, __ATOMIC_RELAXED);
+	for (unsigned retry = 0; retry < 3; retry++) {
+		unsigned v = __atomic_load_n(&g->version, __ATOMIC_ACQUIRE);
+		if (v & 1) continue;
+		unsigned row = __atomic_load_n(&g->level, __ATOMIC_RELAXED);
+		uint64_t since = __atomic_load_n(&g->change, __ATOMIC_RELAXED);
+		for (unsigned i = 0; i < 6; i++) {
+			e->level[i] = __atomic_load_n(&g->residence[i], __ATOMIC_RELAXED);
+		}
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (v == __atomic_load_n(&g->version, __ATOMIC_RELAXED) && since <= now && row < 6) {
+			e->level[row] += now - since;
+			e->gpu_valid = true;
+			break;
+		}
+	}
+}
+
+/* -1 unreadable, 0 off, 1 on, 2 changed in the window. */
+static int
+rest_merge(int old, int value)
+{
+	return old < 0 || value < 0 ? -1 : old == value ? old : 2;
+}
+
+static void
+rest_sample(uint64_t now, bool valid, int ua, int usb, int charger)
+{
+	struct rest_edge *s = &meter.start, e;
+	if (!meter.started) {
+		meter.started = true;
+		rest_edge(s, now);
+		meter.usb = usb;
+		meter.charger = charger;
+		return;
+	}
+	if (valid) {
+		meter.sum += ua;
+		meter.good++;
+	} else {
+		meter.bad++;
+	}
+	meter.usb = rest_merge(meter.usb, usb);
+	meter.charger = rest_merge(meter.charger, charger);
+	unsigned span = rest_ms(now - s->time);
+	if (span < 30000) return;
+	rest_edge(&e, now);
+	int idle[8], level[6];
+	for (unsigned i = 0; i < 8; i++) {
+		idle[i] = (s->idle_valid & e.idle_valid & (1u << i)) && e.idle[i] >= s->idle[i] ?
+		    (int)rest_ms(e.idle[i] - s->idle[i]) : -1;
+	}
+	for (unsigned i = 0; i < 6; i++) {
+		level[i] = s->gpu_valid && e.gpu_valid && e.level[i] >= s->level[i] ?
+		    (int)rest_ms(e.level[i] - s->level[i]) : -1;
+	}
+	char average[20] = "na";
+	if (meter.good) snprintf(average, sizeof(average), "%d", (int)(meter.sum / meter.good));
+	say("power-rest: ms=%u avg_out_ua=%s n=%u bad=%u usb=%d charging=%d suspend=hw-only "
+	    "cpu_idle_ms=%d,%d,%d,%d,%d,%d,%d,%d gpu_ms_1_5=%d,%d,%d,%d,%d unknown=%d work_us=%llu lost=%llu\n",
+	    span, average, meter.good, meter.bad, meter.usb, meter.charger,
+	    idle[0], idle[1], idle[2], idle[3], idle[4], idle[5], idle[6], idle[7],
+	    level[1], level[2], level[3], level[4], level[5], level[0],
+	    (unsigned long long)((e.ticks - s->ticks) * 10 / 192), (unsigned long long)(e.lost - s->lost));
+	*s = e;
+	meter.sum = meter.good = meter.bad = 0;
+	meter.usb = usb;
+	meter.charger = charger;
+}
+
+static void
+rest_start(void)
+{
+	const struct hakios_board *b = hakios_board();
+	uint32_t enabled = 0;
+	if (b && !strcmp(b->name, "alioth") && !strcmp(b->soc, "sm8250") &&
+	    PE_parse_boot_argn("power_rest", &enabled, sizeof(enabled)) && enabled == 1) {
+		__atomic_store_n(&hakios_rest_enabled, true, __ATOMIC_RELEASE);
+	}
+}
+
 static bool
 fg_poll(bool say_it)
 {
@@ -91,6 +213,7 @@ fg_poll(bool say_it)
 			say("battery: %s's charge was not read: %s (%u of %u reads)\n", hakios_board()->fuel_gauge.name,
 			    problem != NULL ? problem : "its two copies differ", failures, reads);
 		}
+		if (rest_enabled()) rest_sample(mach_absolute_time(), false, 0, -1, -1);
 		(void)hakios_battery_temperature();     /* (looks whether it has been so for long, and says so) */
 		return false;
 	}
@@ -98,26 +221,33 @@ fg_poll(bool say_it)
 	state.size = sizeof(state);
 	state.percent_hundredths = fg_percent(charge[0]) * 100;
 	state.temperature_hundredths = FG_UNKNOWN_C * 100;
-	state.present = fg_read(info_channel, FG_INFO_STATUS, &b, 1) != NULL || (b & FG_INFO_MISSING) == 0;
+	bool status_ok = fg_read(info_channel, FG_INFO_STATUS, &b, 1) == NULL;
+	state.present = !status_ok || (b & FG_INFO_MISSING) == 0;
 	if (state.present && fg_read(info_channel, FG_INFO_VOLTAGE, voltage, 2) == NULL) {
 		state.voltage_uv = (int)((int64_t)(voltage[0] | voltage[1] << 8) * 122070 / 1000);
 	}
-	if (state.present && fg_read(info_channel, FG_INFO_CURRENT, current, 2) == NULL) {
+	bool current_ok = state.present && fg_read(info_channel, FG_INFO_CURRENT, current, 2) == NULL;
+	if (current_ok) {
 		/* (the gauge's is more than 0 while the battery gives charge, Darwin's while it takes it) */
 		state.current_ua = -(int)((int64_t)(int16_t)(current[0] | current[1] << 8) * 488281 / 1000);
 	}
-	if (fg_read(usb_channel, USB_STATE, &b, 1) == NULL) {
+	bool usb_ok = fg_read(usb_channel, USB_STATE, &b, 1) == NULL;
+	if (usb_ok) {
 		plugged = (b & USB_PLUGGED) != 0;
 	}
+	int charging = usb_ok && !plugged ? 0 : -1;
 	state.external = plugged;
 	state.status = DISCHARGING;
 	if (plugged) {
 		state.status = NOT_CHARGING;
 		if (fg_read(charger_channel, CHARGER_STATE, &b, 1) == NULL) {
 			b &= 7;
+			if (usb_ok) charging = b >= 1 && b <= 4;
 			state.status = b >= 1 && b <= 4 ? CHARGING : b == 5 ? FULL : NOT_CHARGING;
 		}
 	}
+	if (rest_enabled()) rest_sample(mach_absolute_time(), status_ok && current_ok, -state.current_ua,
+	    usb_ok ? plugged : -1, charging);
 	hakios_battery_report(&state);
 	if (say_it) {
 		say("battery: %d%% (raw %#x), %d mV, %d mA, battery %d, charger %d, status %d (%u reads, %u failed)\n",
@@ -171,6 +301,7 @@ hakios_fuel_gauge_init(void)
 	    !fg_find()) {
 		return;
 	}
+	rest_start();
 	if (kernel_thread_start(fg_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "fuel gauge");
 		thread_deallocate(thread);

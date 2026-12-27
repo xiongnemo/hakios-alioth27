@@ -2100,6 +2100,7 @@ clock_trace(bool fixed, bool exact, bool timeline, bool requested)
 	CHECK(alioth_frame_log == (timeline && exact && requested), "explicit exact trace only");
 	CHECK(alioth_frame_enabled == (!fixed && exact), "logging never enables frame votes");
 	if (!alioth_frame_log) return;
+	hakios_rest_enabled = true;
 	gpu_fence = *done = 1;
 	gpu_timed = 1;
 	runtime_clock_tick(250);
@@ -2112,6 +2113,8 @@ clock_trace(bool fixed, bool exact, bool timeline, bool requested)
 	cmd_us = 271000;
 	unsigned before = write_count;
 	gpu_times();
+	CHECK(hakios_rest_gpu.ticks == 192000 && !hakios_rest_gpu.lost, "retirement counted once");
+	if (fixed) CHECK(hakios_rest_gpu.level == 2, "account the confirmed rise");
 	char expected[192];
 	snprintf(expected, sizeof(expected), "tl: GX 2 hz=%u level=%u gen=%u\n", dvfs.measured, fixed ? 2 : 1, fixed ? 1 : 0);
 	CHECK(!strcmp(clock_line, expected) && before == write_count && dvfs.measured,
