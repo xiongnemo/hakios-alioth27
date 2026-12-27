@@ -44,7 +44,7 @@ if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.hakios-patches" 2>/dev/null)" != "$PATCHES
 		p = root + '/src/c11/threads.h'
 		s = open(p).read()
 		old = "typedef pthread_once_t  once_flag;\n#  define ONCE_FLAG_INIT PTHREAD_ONCE_INIT\n"
-		new = ("#  if defined(__GLIBC__) && __GLIBC_USE(ISOC23) && !defined(__cplusplus)\n"
+		new = ("#  if defined(__GLIBC__) && __GLIBC_PREREQ(2, 43) && __GLIBC_USE(ISOC23) && !defined(__cplusplus)\n"
 		       "#    define C11_LIBC_HAS_CALL_ONCE 1\n"
 		       "#  else\n"
 		       "typedef pthread_once_t  once_flag;\n"
