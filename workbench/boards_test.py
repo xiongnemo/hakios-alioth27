@@ -2541,6 +2541,12 @@ class Repository(unittest.TestCase):
         finally:
             shutil.rmtree(out)
 
+    def test_every_driver_is_in_the_kernels_list_of_files(self):
+        # one that is not compiles in its host test and leaves a kernel that does not link
+        patch = (ROOT / 'kernel/patches/0001-build.patch').read_text()
+        listed = set(re.findall(r'(?m)^\+bsd/dev/board/(\w+\.c)\s', patch))
+        self.assertEqual({path.name for path in (ROOT / 'drivers/board').glob('*.c')}, listed)
+
     def test_the_page_of_what_each_feature_needs_is_what_the_checker_asks(self):
         # the page is the tool's own output
         self.assertEqual((ROOT / 'Documentation/features.md').read_text(), boards.features_text(),
