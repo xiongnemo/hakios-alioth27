@@ -2036,6 +2036,111 @@ TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
     }
 }
 
+// The fragment entry sets red and the two linked functions set green and blue, each from its own index 0.
+// Alpha reports whether green was supplied. All four channels fold to exact binary fractions.
+TEST(linked_scope_separates_entry_and_visible_constants_in_both_stage_caches) {
+    if (!hasCompiler()) return;
+    const auto fs = bitcodeOf("linked_fc_fs"), green = bitcodeOf("linked_fc_green"), blue = bitcodeOf("linked_fc_blue");
+    CHECK(!fs.empty() && !green.empty() && !blue.empty());
+    if (fs.empty() || green.empty() || blue.empty()) return;
+    char base[] = "/tmp/arcturus-linked-scope-XXXXXX";
+    if (!mkdtemp(base)) {
+        CHECK(false);
+        return;
+    }
+    const char* cache = getenv("ARCTURUS_ENGINE_CACHE");
+    const char* seed = getenv("ARCTURUS_ENGINE_CACHE_SEED");
+    const std::string oldCache = cache ? cache : "", oldSeed = seed ? seed : "";
+    setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+
+    const FunctionConstants entry{{0, 2}};
+    auto colour = [](const CompiledStage& stage, const char* g, const char* b, const char* a) {
+        const char* values[] = {"0x3e000000", g, b, a};
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto mov = std::string("mov.u32u32 r0.") + "xyzw"[i] + ", " + values[i] + "\n";
+            const bool found = stage.listing.find(mov) != std::string::npos;
+            CHECK(found);
+            if (!found) std::printf("       missing %s%s\n", mov.c_str(), stage.listing.c_str());
+        }
+    };
+    // A non-null KnownBuffer also exercises the retained translation key. Keep its bytes fixed between variants.
+    const KnownBuffer known{0, {1, 2, 3, 4}, {}};
+    std::vector<std::string> names;
+    std::vector<std::vector<uint32_t>> words;
+    auto variant = [&](const FunctionConstants& g, unsigned b, const char* wantG, const char* wantB, const char* wantA, bool scoped = true) {
+        LinkedScope scope({LinkedFunction{"custom_fn", green, g, scoped}, LinkedFunction{"other_fn", blue, {{0, b}}, true}});
+        const auto key = stageCacheFileName(fs.data(), fs.size(), entry, 0, &known);
+        CHECK(!key.empty() && std::find(names.begin(), names.end(), key) == names.end());
+        names.push_back(key);
+        CHECK(compileStageCached(fs.data(), fs.size(), entry, 0, &known) == nullptr);
+        std::string why;
+        auto stage = compileStage(fs.data(), fs.size(), &why, entry, 0, &known);
+        CHECK(stage != nullptr);
+        if (!stage) {
+            std::printf("       %s\n", why.c_str());
+            return;
+        }
+        colour(*stage, wantG, wantB, wantA);
+        CHECK(std::find(words.begin(), words.end(), stage->words) == words.end());
+        words.push_back(stage->words);
+        auto hit = compileStageCached(fs.data(), fs.size(), entry, 0, &known);
+        CHECK(hit && hit->words == stage->words && hit->immediates == stage->immediates);
+    };
+    variant({{0, 6}}, 10, "0x3ec00000", "0x3f200000", "0x3f800000");
+    variant({{0, 14}}, 10, "0x3f600000", "0x3f200000", "0x3f800000");   // only green changes
+    variant({{0, 6}}, 14, "0x3ec00000", "0x3f600000", "0x3f800000");    // only blue changes
+    variant({{0, 10}}, 6, "0x3f200000", "0x3ec00000", "0x3f800000");    // same values, different functions
+    variant({}, 10, "0", "0x3f200000", "0x3e800000");                   // explicitly empty
+    variant({{0, 0}}, 10, "0", "0x3f200000", "0x3f800000");             // explicitly zero
+    variant({}, 10, "0x3e000000", "0x3f200000", "0x3f800000", false);   // unscoped green inherits red
+    {
+        LinkedScope scope({LinkedFunction{"custom_fn", green, {{0, 6}}, true}, LinkedFunction{"other_fn", blue, {{0, 10}}, true}});
+        auto hit = compileStageCached(fs.data(), fs.size(), entry, 0, &known);
+        CHECK(hit != nullptr);
+        if (hit) colour(*hit, "0x3ec00000", "0x3f200000", "0x3f800000");
+    }
+    CHECK(compileStageCached(fs.data(), fs.size(), entry, 0, &known) == nullptr);
+
+    // Use the C entry point with links on the fragment stage only. Look up the stage it actually compiled
+    // by the equivalent C++ scope, without a KnownBuffer. The vertex cache entry must carry no fragment links.
+    const auto vs = bitcodeOf("tri_flat_vs");
+    CHECK(!vs.empty());
+    if (!vs.empty()) {
+        const arcturus_engine_constant redValue{0, 2, {}}, greenValue{0, 6, {}}, blueValue{0, 10, {}};
+        for (bool supplied : {true, false}) {
+            const arcturus_engine_linked_scoped links[] = {
+                {{"custom_fn", green.data(), green.size()}, supplied ? &greenValue : nullptr, unsigned(supplied)},
+                {{"other_fn", blue.data(), blue.size()}, &blueValue, 1},
+            };
+            auto* p = arcturus_engine_program_new_bitcode_scoped(vs.data(), vs.size(), nullptr, 0, fs.data(), fs.size(), &redValue, 1,
+                                                                 nullptr, 0, links, 2, 70, 1);
+            CHECK(p != nullptr);
+            if (p) arcturus_engine_program_free(p);
+            else if (const char* why = arcturus_engine_error()) std::printf("       %s\n", why);
+            CHECK(compileStageCached(vs.data(), vs.size()) != nullptr);
+            CHECK(compileStageCached(fs.data(), fs.size(), entry) == nullptr);
+            const FunctionConstants g = supplied ? FunctionConstants{{0, 6}} : FunctionConstants{};
+            LinkedScope scope({LinkedFunction{"custom_fn", green, g, true}, LinkedFunction{"other_fn", blue, {{0, 10}}, true}});
+            auto hit = compileStageCached(fs.data(), fs.size(), entry);
+            CHECK(hit != nullptr);
+            if (hit) colour(*hit, supplied ? "0x3ec00000" : "0", "0x3f200000", supplied ? "0x3f800000" : "0x3e800000");
+        }
+    }
+
+    if (cache) setenv("ARCTURUS_ENGINE_CACHE", oldCache.c_str(), 1);
+    else unsetenv("ARCTURUS_ENGINE_CACHE");
+    if (seed) setenv("ARCTURUS_ENGINE_CACHE_SEED", oldSeed.c_str(), 1);
+    else unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') CHECK(unlink((std::string(base) + "/" + e->d_name).c_str()) == 0);
+        }
+        closedir(dir);
+    }
+    CHECK(rmdir(base) == 0);
+}
+
 TEST(dispatch_threads_compiles_global_grid_values_and_a_barrier_with_distinct_cache_variants) {
     if (!hasCompiler()) return;
     const auto bc = bitcodeOf("thread_grid");
