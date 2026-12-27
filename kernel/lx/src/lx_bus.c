@@ -23,6 +23,12 @@
  * What the phone said, 13 October: all of that happens, 270 ms from the start of the bus to
  * "unified ready", with the copy engines looked at once a millisecond, and the scan hears the
  * networks around (drivers/wifi/hakios_wifi.c, step_driver(), has the account).
+ *
+ * A QCA6390 behind a PCIe port (lx_os_radio_model()) takes the same way, with what pci.c has otherwise for it:
+ * one window that moves, interrupt vectors at other places, memory for its firmware asked for over QMI, and
+ * the firmware started again once its calibration is over -- the kernel's side does that
+ * (board/wifi_qca6390.h). As the iOS 16.5 port of the Redmi K40 runs that radio every day. wifi_lx=1 ends for
+ * it where the firmware is ready to be asked for mission mode. No name and no address goes into its log.
  */
 #define LX_QMI_AS_IT_IS				/* (this file is where the driver's requests go past) */
 #include <linux/kernel.h>
@@ -46,6 +52,10 @@
 
 static struct {
 	unsigned how;				/* wifi_lx */
+	bool pcie;				/* the radio is a QCA6390 behind a PCIe port */
+	struct mutex window;			/* its one window: held from its being moved to the access through it */
+	bool ready;				/* its firmware has come as far as wifi_lx=1 goes */
+	bool off;				/* the last mode asked for was "off" */
 	bool mission;				/* the firmware has been asked for mission mode, and for no other since */
 	bool closed;				/* the driver has stopped the bus: the registers are not touched again */
 	unsigned reads, writes, said, refused;
@@ -73,6 +83,17 @@ static struct ath11k_msi_user msi_users[] = {
 	{ .name = "DP", .num_vectors = 18, .base_vector = 10 },
 };
 static void irq_say(void);
+
+/* The vector a user's begin at. A QCA6390 has all 32 (pci.c): MHI's three, the copy engines', one to wake us, the data path's. */
+static unsigned
+msi_base(unsigned user)
+{
+	if (bus.pcie) {
+		return (user == 0 ? 3 : 14);
+	}
+	return (msi_users[user].base_vector);
+}
+#define QCA_WAKE_VECTOR	13
 
 static const struct ath11k_msi_config msi_config = {
 	.total_vectors = 28,
@@ -164,6 +185,9 @@ window(struct ath11k_base *ab, u32 offset)
 	if (offset < ATH11K_PCI_WINDOW_START) {
 		return (offset);
 	}
+	if (bus.pcie) {
+		return (ATH11K_PCI_WINDOW_START + (offset & ATH11K_PCI_WINDOW_RANGE_MASK));
+	}
 	if ((offset ^ HAL_SEQ_WCSS_UMAC_OFFSET) < ATH11K_PCI_WINDOW_RANGE_MASK) {
 		return (ATH11K_PCI_WINDOW_START + (offset & ATH11K_PCI_WINDOW_RANGE_MASK));
 	}
@@ -171,6 +195,17 @@ window(struct ath11k_base *ab, u32 offset)
 		return (2 * ATH11K_PCI_WINDOW_START + (offset & ATH11K_PCI_WINDOW_RANGE_MASK));
 	}
 	return (0);				/* (refused() has kept such a one out) */
+}
+
+/* A QCA6390's second 512K show what its register says (pci.c: ath11k_pci_select_window()): moved there first. */
+static void
+window_move(struct ath11k_base *ab, u32 offset)
+{
+	if (bus.pcie && offset >= ATH11K_PCI_WINDOW_START) {
+		iowrite32(ATH11K_PCI_WINDOW_ENABLE_BIT | FIELD_GET(ATH11K_PCI_WINDOW_VALUE_MASK, offset),
+		    (u8 *)ab->mem + ATH11K_PCI_WINDOW_REG_ADDRESS);
+		ioread32((u8 *)ab->mem + ATH11K_PCI_WINDOW_REG_ADDRESS);
+	}
 }
 
 /*
@@ -185,6 +220,9 @@ refused(struct ath11k_base *ab, u32 offset)
 	bool known = offset < ATH11K_PCI_WINDOW_START || (offset ^ HAL_SEQ_WCSS_UMAC_OFFSET) < ATH11K_PCI_WINDOW_RANGE_MASK ||
 	    (offset ^ HAL_SEQ_WCSS_UMAC_CE0_SRC_REG(ab)) < ATH11K_PCI_WINDOW_RANGE_MASK;
 
+	if (bus.pcie) {
+		known = (offset & 3) == 0 && offset <= (ATH11K_PCI_WINDOW_VALUE_MASK | ATH11K_PCI_WINDOW_RANGE_MASK);
+	}
 	if (known && bus.mission && !bus.closed) {
 		return (false);
 	}
@@ -251,7 +289,14 @@ bus_read32(struct ath11k_base *ab, u32 offset)
 	}
 	bus.reads++;
 	if (bus.how >= 2 && ab->mem != NULL) {
+		if (bus.pcie) {
+			mutex_lock(&bus.window);
+			window_move(ab, offset);
+		}
 		value = ioread32((u8 *)ab->mem + window(ab, offset));
+		if (bus.pcie) {
+			mutex_unlock(&bus.window);
+		}
 	}
 	if (bus.said < SAID_FIRST) {
 		say_repeats();
@@ -275,8 +320,15 @@ bus_write32(struct ath11k_base *ab, u32 offset, u32 value)
 		    offset, window(ab, offset), value);
 	}
 	if (bus.how >= 2 && ab->mem != NULL) {
+		if (bus.pcie) {
+			mutex_lock(&bus.window);
+			window_move(ab, offset);
+		}
 		__asm __volatile("dsb sy");	/* (what was written to a ring is in memory before the radio is told of it) */
 		iowrite32(value, (u8 *)ab->mem + window(ab, offset));
+		if (bus.pcie) {
+			mutex_unlock(&bus.window);
+		}
 	}
 }
 
@@ -388,6 +440,89 @@ bus_quiet(void)
 }
 
 /*
+ * Three requests a QCA6390's firmware gets otherwise than the driver makes them, as the phone's own driver has them: the
+ * memory it asked for is the kernel's, at the addresses that driver gives it (lx_os_radio_firmware_memory(); the driver's own,
+ * from the pool, is left lying), and so is its small program's (m3.bin); and of the host it is told which vector wakes it, and
+ * nothing of a laptop's clocks.
+ */
+static int
+qca_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_txn *txn, int msg_id, size_t largest,
+    const struct qmi_elem_info *ei, const void *structure)
+{
+	struct ath11k_qmi *wlfw = container_of(qmi, struct ath11k_qmi, handle);
+	unsigned long long address = 0;
+	void *memory = NULL;
+
+	if (msg_id == QMI_WLANFW_HOST_CAP_REQ_V01) {
+		struct qmi_wlanfw_host_cap_req_msg_v01 host = *(const struct qmi_wlanfw_host_cap_req_msg_v01 *)structure;
+		unsigned data;
+
+		if (!lx_os_irq_msi(&address, &data)) {
+			return (-ENXIO);
+		}
+		host.nm_modem_valid = 0;
+		host.mem_cfg_mode_valid = 0;
+		host.wake_msi_valid = 1;
+		host.wake_msi = data + QCA_WAKE_VECTOR;
+		return (qmi_send_request(qmi, sq, txn, msg_id, largest, ei, &host));
+	}
+	if (msg_id == QMI_WLANFW_M3_INFO_REQ_V01) {
+		struct qmi_wlanfw_m3_info_req_msg_v01 m3 = *(const struct qmi_wlanfw_m3_info_req_msg_v01 *)structure;
+
+		if (wlfw->m3_mem.vaddr == NULL || lx_os_radio_firmware_memory(M3_DUMP_REGION_TYPE, m3.size, &memory, &address) != 0) {
+			return (-ENOMEM);
+		}
+		memcpy(memory, wlfw->m3_mem.vaddr, m3.size);
+		__asm __volatile("dsb sy");
+		m3.addr = address;
+		return (qmi_send_request(qmi, sq, txn, msg_id, largest, ei, &m3));
+	}
+	struct qmi_wlanfw_respond_mem_req_msg_v01 *answer = kzalloc(sizeof(*answer), GFP_KERNEL);
+	unsigned types = 0;
+	int ret = 0;
+
+	if (answer == NULL) {
+		return (-ENOMEM);
+	}
+	*answer = *(const struct qmi_wlanfw_respond_mem_req_msg_v01 *)structure;
+	for (unsigned i = 0; i < answer->mem_seg_len && i < nitems(answer->mem_seg) && ret == 0; i++) {
+		unsigned type = answer->mem_seg[i].type;
+
+		/* (one piece of a kind: two would be the same memory) */
+		if (type > 31 || (types & 1u << type) || lx_os_radio_firmware_memory(type, answer->mem_seg[i].size, &memory, &address) != 0) {
+			ret = -ENOMEM;
+			break;
+		}
+		types |= 1u << type;
+		answer->mem_seg[i].addr = address;
+		printf("lx: the firmware asks for %u KB of memory of type %u, and gets it at %#llx\n", answer->mem_seg[i].size >> 10, type,
+		    address);
+	}
+	if (ret == 0) {
+		ret = qmi_send_request(qmi, sq, txn, msg_id, largest, ei, answer);
+	}
+	kfree(answer);
+	return (ret);
+}
+
+/*
+ * The driver's wait for an answer. A QCA6390's firmware asked for the mode "off" gives none, and falls into MHI's error state:
+ * after 300 ms the driver is told what Linux tells it of a service that has gone, which it takes for done (qmi.c:
+ * ath11k_qmi_wlanfw_mode_send()); the ten seconds it would wait were every run's end, on the 16.5 port.
+ */
+int
+lx_qmi_txn_wait(struct qmi_txn *txn, unsigned long long milliseconds)
+{
+	int ret;
+
+	if (!bus.pcie || !bus.off) {
+		return (hakios_qmi_txn_wait_ms(txn, milliseconds));
+	}
+	ret = hakios_qmi_txn_wait_ms(txn, milliseconds < 300 ? milliseconds : 300);
+	return (ret == -ETIMEDOUT ? -ENETRESET : ret);
+}
+
+/*
  * A request of the driver's to the firmware, on its way out (linux/soc/qcom/qmi.h, ours). One
  * matters here: the mode. With any mode but mission the radio's registers stop answering, and
  * the driver does not always let go of the copy engines first -- where its start fails late,
@@ -398,9 +533,24 @@ int
 lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_txn *txn, int msg_id, size_t largest,
     const struct qmi_elem_info *ei, const void *structure)
 {
+	if (bus.pcie && (msg_id == QMI_WLANFW_HOST_CAP_REQ_V01 || msg_id == QMI_WLANFW_RESPOND_MEM_REQ_V01 ||
+	    msg_id == QMI_WLANFW_M3_INFO_REQ_V01)) {
+		return (qca_request(qmi, sq, txn, msg_id, largest, ei, structure));
+	}
 	if (msg_id == QMI_WLANFW_WLAN_MODE_REQ_V01) {
 		u32 mode = ((const struct qmi_wlanfw_wlan_mode_req_msg_v01 *)structure)->mode;
 
+		if (bus.pcie && bus.how < 2 && mode == ATH11K_FIRMWARE_MODE_NORMAL) {
+			/* (what the driver says of its request failing, right after this, is this) */
+			lx_tell("lx: THE FIRMWARE IS READY TO BE A WI-FI RADIO: mission mode is what the driver asks for next, and that is not "
+			    "passed on (wifi_lx=1)\n");
+			bus.ready = true;
+			return (-ECANCELED);
+		}
+		bus.off = mode == ATH11K_FIRMWARE_MODE_OFF;
+		if (bus.off) {
+			lx_os_radio_off_asked();
+		}
 		if (mode != ATH11K_FIRMWARE_MODE_NORMAL && bus.looking) {
 			printf("lx: the driver asks for mode %u while the copy engines are still looked at: they are let go of first\n",
 			    mode);
@@ -462,7 +612,7 @@ irq_attach(struct ath11k_base *ab)
 		if (ath11k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR) {
 			continue;
 		}
-		bus.ce_vector[i] = (int)(index++ % msi_users[0].num_vectors + msi_users[0].base_vector);
+		bus.ce_vector[i] = (int)(index++ % msi_users[0].num_vectors + msi_base(0));
 		if ((ret = lx_os_irq_attach((unsigned)bus.ce_vector[i], irq_ce, &ab->ce.ce_pipe[i])) != 0) {
 			return (ret);
 		}
@@ -476,7 +626,7 @@ irq_attach(struct ath11k_base *ab)
 		    mask->rxdma2host[i] || mask->host2rxdma[i] || mask->rx_mon_status[i])) {
 			continue;
 		}
-		bus.group_vector[i] = (int)(i % msi_users[1].num_vectors + msi_users[1].base_vector);
+		bus.group_vector[i] = (int)(i % msi_users[1].num_vectors + msi_base(1));
 		if ((ret = lx_os_irq_attach((unsigned)bus.group_vector[i], irq_group, &ab->ext_irq_grp[i])) != 0) {
 			return (ret);
 		}
@@ -490,15 +640,16 @@ irq_say(void)
 {
 	char line[400] = "";
 
-	for (unsigned v = 0; v < msi_config.total_vectors; v++) {
+	for (unsigned v = 0; v < (bus.pcie ? 32u : msi_config.total_vectors); v++) {
 		unsigned long long count = lx_os_irq_count(v);
 
 		if (count != 0) {
 			snprintf(line + strlen(line), sizeof(line) - strlen(line), " %u: %llu,", v, count);
 		}
 	}
-	lx_tell("lx: the radio's interrupts by vector (copy engines 0-9, the data path's groups 10-27):%s the thread found %llu "
-	    "times work no interrupt had brought\n", line[0] ? line : " NONE", bus.late);
+	lx_tell("lx: the radio's interrupts by vector (copy engines %u-%u, the data path's groups %u-%u):%s the thread found %llu "
+	    "times work no interrupt had brought\n", msi_base(0), msi_base(0) + 9, msi_base(1), msi_base(1) + 17, line[0] ? line :
+	    " NONE", bus.late);
 }
 
 static int
@@ -507,8 +658,8 @@ bus_get_user_msi_vector(struct ath11k_base *ab, char *user, int *count, u32 *use
 	for (unsigned i = 0; i < nitems(msi_users); i++) {
 		if (strcmp(user, msi_users[i].name) == 0) {
 			*count = (int)msi_users[i].num_vectors;
-			*base_vector = msi_users[i].base_vector;
-			*user_base_data = msi_users[i].base_vector + ab->pci.msi.ep_base_data;
+			*base_vector = msi_base(i);
+			*user_base_data = msi_base(i) + ab->pci.msi.ep_base_data;
 			return (0);
 		}
 	}
@@ -616,6 +767,9 @@ bus_power_up(struct ath11k_base *ab)
 static void
 bus_power_down(struct ath11k_base *ab, bool is_suspend)
 {
+	if (bus.pcie) {
+		lx_os_rproc_shutdown();
+	}
 }
 
 /* pcic.c: ath11k_pcic_ext_irq_enable(): the data path's rings are set up, and are looked at from here on */
@@ -713,9 +867,14 @@ say_radio(struct ath11k_base *ab)
 	    t->txrx_chainmask, t->max_num_scan_channels, t->max_supported_macs, (int)t->hw_min_tx_power, (int)t->hw_max_tx_power,
 	    t->phy_capability, t->ht_cap_info, t->vht_cap_info, t->vht_supp_mcs, t->sys_cap_info);
 	/* (the second number is from the same structure of "ready" as the address: it shows that was read) */
-	printf("lx: its address, by the firmware: %02x:%02x:%02x:%02x:%02x:%02x (and its check sum of the packet log's "
-	    "definitions: %#x)\n", ab->mac_addr[0], ab->mac_addr[1], ab->mac_addr[2], ab->mac_addr[3], ab->mac_addr[4],
-	    ab->mac_addr[5], ab->pktlog_defs_checksum);
+	if (bus.pcie) {
+		printf("lx: the firmware %s an address of its own (and its check sum of the packet log's definitions: %#x)\n",
+		    is_zero_ether_addr(ab->mac_addr) ? "has not" : "has", ab->pktlog_defs_checksum);
+	} else {
+		printf("lx: its address, by the firmware: %02x:%02x:%02x:%02x:%02x:%02x (and its check sum of the packet log's "
+		    "definitions: %#x)\n", ab->mac_addr[0], ab->mac_addr[1], ab->mac_addr[2], ab->mac_addr[3], ab->mac_addr[4],
+		    ab->mac_addr[5], ab->pktlog_defs_checksum);
+	}
 	for (unsigned i = 0; i < ab->num_radios && i < MAX_RADIOS; i++) {
 		const struct ath11k_hal_reg_capabilities_ext *r = &ab->hal_reg_cap[i];
 		const struct ath11k_pdev_cap *c = &ab->pdevs[i].cap;
@@ -769,17 +928,62 @@ start_cut_short(void)
 	return (stop || lx_os_option("wifi_ending"));
 }
 
+/*
+ * A QCA6390's firmware started again, its memory kept: once its calibration is over, and where it does not get ready
+ * after that. Three tries, each one's outcome said. By the 16.5 port's count about one cold start in twenty left the radio down;
+ * in the six logs of it looked at the calibration is done, the firmware is started again, and says nothing for a minute. What
+ * that start came back with is not looked at by the driver (qmi.c: ath11k_qmi_fwreset_from_cold_boot()), and is here.
+ */
+static bool
+qca_again(struct ath11k_base *ab, const char *why)
+{
+	lx_tell("lx: %s: the firmware is started again\n", why);
+	for (unsigned attempt = 1; attempt <= 3 && !start_cut_short(); attempt++) {
+		ath11k_hif_power_down(ab, false);
+		clear_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+		if (ath11k_hif_power_up(ab) == 0) {
+			return (true);
+		}
+		lx_tell("lx: the firmware does not start, try %u of 3\n", attempt);
+	}
+	return (false);
+}
+
+/* pci.c: ath11k_pci_probe()'s end, qmi.c's ath11k_qmi_fwreset_from_cold_boot(): the calibration waited for (4 s), then the start. */
+static bool
+qca_calibrated(struct ath11k_base *ab)
+{
+	unsigned long long began = lx_os_nanoseconds();
+
+	while (!READ_ONCE(ab->qmi.cal_done) && !test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags) &&
+	    lx_os_nanoseconds() - began < 30000000000ull && !start_cut_short()) {
+		lx_pause_ms(10);
+	}
+	if (!READ_ONCE(ab->qmi.cal_done)) {
+		lx_tell("lx: THE CALIBRATION IS NOT DONE after %llu ms%s\n", (lx_os_nanoseconds() - began) / 1000000ull,
+		    test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags) ? ": the exchange with the firmware failed" : start_cut_short() ?
+		    ": the run ends" : "");
+		return (false);
+	}
+	lx_tell("lx: the exchange and the calibration are done, %llu ms\n", (lx_os_nanoseconds() - began) / 1000000ull);
+	return (qca_again(ab, "calibrated"));
+}
+
 static int
 bring_up(void)
 {
 	static struct device device;
 	static struct device_node node;
 	struct ath11k_base *ab;
-	unsigned long long began;
-	bool up;
+	unsigned long long began, since;
+	unsigned again = 0;
+	bool up, goes_on = true;
 	int ret;
 
 	bus.how = lx_os_option("wifi_lx");
+	bus.pcie = lx_os_radio_model() == LX_RADIO_QCA6390;
+	bus.ready = bus.off = bus.mission = false;
+	mutex_init(&bus.window);
 	bus.closed = false;     /* (a start opens what an earlier stop -- of a driver that was never up, say -- closed) */
 	if (lx_prepare() != 0) {
 		lx_tell("lx: no thread, or no memory the radio can be given\n");
@@ -789,6 +993,8 @@ bring_up(void)
 	if (lx_os_option("wifi_quiet")) {
 		ath11k_debug_mask = 0;
 		bus.said = SAID_FIRST;
+	} else if (bus.pcie) {
+		ath11k_debug_mask = ATH11K_DBG_QMI | ATH11K_DBG_BOOT;	/* (the other kinds say addresses) */
 	} else {
 		ath11k_debug_mask = ATH11K_DBG_QMI | ATH11K_DBG_BOOT | ATH11K_DBG_AHB | ATH11K_DBG_WMI | ATH11K_DBG_REG | ATH11K_DBG_MAC;
 	}
@@ -802,7 +1008,7 @@ bring_up(void)
 	device.kobj.name = "wifi";
 
 	/* ahb.c: ath11k_ahb_probe(), for this chip */
-	ab = ath11k_core_alloc(&device, 0, ATH11K_BUS_AHB);
+	ab = ath11k_core_alloc(&device, 0, bus.pcie ? ATH11K_BUS_PCI : ATH11K_BUS_AHB);
 	if (ab == NULL) {
 		return (ENOMEM);
 	}
@@ -826,9 +1032,35 @@ bring_up(void)
 			lx_tell("lx: wifi_irq: the radio cannot be shown where to raise an interrupt: the rings are looked at, as before\n");
 		}
 	}
-	ab->hw_rev = ATH11K_HW_WCN6750_HW10;
+	if (bus.pcie) {
+		unsigned long long address;
+		unsigned long size;
+		unsigned data;
+
+		/* (pci.c: the rings are set up with their vectors whether those are taken or the rings looked at) */
+		ab->mem = lx_os_radio_registers(&size);
+		if (ab->mem == NULL || !lx_os_irq_msi(&address, &data)) {
+			lx_tell("lx: the radio's link is not up, or it has nowhere to raise an interrupt\n");
+			return (ENXIO);
+		}
+		ab->mem_len = size;
+		ab->mem_ce = ab->mem;
+		ab->pci.msi.addr_lo = (u32)address;
+		ab->pci.msi.addr_hi = (u32)(address >> 32);
+		ab->pci.msi.ep_base_data = data;
+		set_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags);
+		ab->hif.ops = &bus_ops_irq;
+	}
+	ab->hw_rev = bus.pcie ? ATH11K_HW_QCA6390_HW20 : ATH11K_HW_WCN6750_HW10;
 	ab->fw_mode = ATH11K_FIRMWARE_MODE_NORMAL;
-	if ((ret = ath11k_core_pre_init(ab)) != 0 || (ret = ath11k_hal_srng_init(ab)) != 0 || (ret = ath11k_ce_alloc_pipes(ab)) != 0) {
+	ret = ath11k_core_pre_init(ab);
+	if (ret == 0 && bus.pcie) {
+		/* a phone's firmware, not a laptop's: a regulatory database of its own, and calibrated at each start of the phone */
+		ab->hw_params.supports_regdb = true;
+		ab->hw_params.coldboot_cal_mm = true;
+		ab->hw_params.cbcal_restart_fw = true;
+	}
+	if (ret != 0 || (ret = ath11k_hal_srng_init(ab)) != 0 || (ret = ath11k_ce_alloc_pipes(ab)) != 0) {
 		lx_tell("lx: the driver does not get as far as its exchange with the firmware: %d\n", ret);
 		return (-ret);
 	}
@@ -851,18 +1083,46 @@ bring_up(void)
 	 * meanwhile ("wifi_ending", board/wifi.c), or an lx_stop() that comes, does not wait for it:
 	 * what was started is wound down below, before the DSP under it is shut down.
 	 */
-	began = lx_os_nanoseconds();
-	while (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) && !test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags) &&
+	if (bus.pcie) {
+		goes_on = qca_calibrated(ab);
+	}
+	began = since = lx_os_nanoseconds();
+	while (goes_on && !bus.ready && !test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) &&
 	    lx_os_nanoseconds() - began < 60000000000ull && !start_cut_short()) {
+		bool failed = test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+		unsigned long long waited = lx_os_nanoseconds() - since;
+
+		/*
+		 * (a QCA6390's firmware that does not get ready, in a quarter of a second as a rule, and has not been asked for mission
+		 * mode. After a restart the driver's work may still wait for an answer of the firmware before it, ten seconds, and
+		 * then says that it failed: that is not the new one's)
+		 */
+		if (bus.pcie && !bus.mission && again < 2 && (waited > 15000000000ull || (failed && (again == 0 || waited > 12000000000ull)))) {
+			again++;
+			goes_on = qca_again(ab, "it does not get ready");
+			since = lx_os_nanoseconds();
+			continue;
+		}
+		if (failed && (!bus.pcie || bus.mission || again >= 2)) {
+			break;
+		}
 		lx_pause_ms(10);
 	}
 	up = test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) && bus.looks;
 	lx_tell("lx: %llu ms after its start the driver %s; its flags: %#lx\n", (lx_os_nanoseconds() - began) / 1000000ull,
-	    up ? "IS UP as far as it is built: the firmware has said \"unified ready\"" : test_bit(ATH11K_FLAG_REGISTERED,
-	    &ab->dev_flags) ? "HAS GIVEN UP on the way and wound itself down" : "HAS NOT GOT THROUGH its exchange with the firmware",
+	    up ? "IS UP as far as it is built: the firmware has said \"unified ready\"" : bus.ready ? "is as far as it was to go" :
+	    test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) ? "HAS GIVEN UP on the way and wound itself down" : "HAS NOT GOT THROUGH "
+	    "its exchange with the firmware",
 	    ab->dev_flags);
 	if (!up) {
 		lx_pause_ms(600);		/* (for core.c to have wound down: the mode "off") */
+		if (bus.pcie) {
+			/* (the driver's work may be waiting out the minute it has for a calibration; and what the radio's going brings it
+			 * is no crash to recover from) */
+			set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
+			ab->qmi.cal_done = 1;
+			wake_up(&ab->qmi.cold_boot_waitq);
+		}
 		/*
 		 * (core.c may have started the bus -- mission mode asked for -- and left the rings' thread at the copy engines: it
 		 * is stopped, and the registers closed, before the DSP is shut down under them: a register of a radio without its
@@ -871,6 +1131,9 @@ bring_up(void)
 		bus_quiet();
 		bus.closed = true;
 		ath11k_qmi_deinit_service(ab);
+		if (bus.ready) {
+			return (0);		/* (wifi_lx=1 on a QCA6390: as far as it goes) */
+		}
 		return (test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) ? ETIMEDOUT : EIO);
 	}
 	lx_pause_ms(1000);			/* (for what the firmware says unasked once it is ready) */
@@ -878,6 +1141,9 @@ bring_up(void)
 
 	if (start_cut_short()) {
 		/* (the run has ended meanwhile: the driver is not taken up but goes down again at once, before its DSP does) */
+		if (bus.pcie) {
+			set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
+		}
 		ath11k_core_deinit(ab);
 		lx_tell("lx: the run ends: the driver is down again\n");
 		return (EIO);
@@ -972,6 +1238,10 @@ driver_down(void)
 	}
 	lx_station_withdraw();
 	lx_station_leave();
+	if (bus.pcie) {
+		/* (pci.c's removal: the firmware's service going is not a crash to recover from, on a driver half taken apart) */
+		set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
+	}
 	ath11k_core_deinit(ab);
 	lx_tell("lx: the driver is down again\n");
 }

@@ -222,9 +222,10 @@ config ADRENO_A6XX
 	  (board/adreno.c, the board's "gpu-a660", gpu=1).
 
 config WIFI_WCN6750
-	bool "WCN6750 Wi-Fi on the SoC's Wi-Fi DSP"
+	bool "WCN6750 Wi-Fi on the SoC's Wi-Fi DSP, or a QCA6390 behind a PCIe port"
 	default y
 	select QCOM_SCM
+	select QCOM_GCC
 	select QCOM_SMMU
 	select QCOM_QRTR
 	select QCOM_RPMH
@@ -233,7 +234,8 @@ config WIFI_WCN6750
 	help
 	  The Wi-Fi DSP started through TrustZone, the radio's firmware and calibration given through QMI, Linux's ath11k
 	  driver (kernel/lx) behind a station boundary, Apple80211's requests answered (board/wifi.c, the board's
-	  "wifi-wcn6750", wifi=1).
+	  "wifi-wcn6750", wifi=1). Or the PCIe port trained and the radio's own processor given its firmware over MHI, and the
+	  same from there (board/wifi_qca6390.h, the board's "wifi-qca6390", wifi_step=N or wifi=1).
 
 config QCOM_SLPI
 	bool "SM8250 separate sensor DSP: the motion and light sensors behind it"

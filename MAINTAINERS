@@ -494,6 +494,10 @@ K:	touch-goodix, touch-ft3658u, touch-ft5x06; touchscreen=
 
 WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c
+F:	drivers/board/wifi_qca6390.h
+F:	drivers/board/qca6390_pcie.h
+F:	drivers/board/pcie_phy_sm8250.h
+F:	drivers/board/mhi.h
 F:	drivers/board/wlfw.c
 F:	drivers/board/lx.c
 F:	drivers/board/sta.c
@@ -508,10 +512,11 @@ F:	kernel/lx/src/lx_80211.c
 F:	kernel/lx/src/lx_wpa.c
 F:	kernel/lx/src/lx_wpa.h
 T:	workbench/wifi_driver_test.c
+T:	workbench/wifi_qca6390_test.c
 T:	workbench/apple80211_test.c
 T:	workbench/station_test.c
 T:	workbench/lx_test.c
 T:	workbench/lx_base_test.c
 T:	workbench/lx_wpa_test.c
 D:	Documentation/drivers.md
-K:	wifi-wcn6750; wifi=
+K:	wifi-wcn6750; wifi-qca6390; wifi=; wifi_step=

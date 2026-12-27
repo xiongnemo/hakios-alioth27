@@ -286,7 +286,42 @@ lx_os_firmware(const char *name, const void **data, unsigned long *size)
 int
 lx_os_rproc_boot(void)
 {
+	if (lx_os_radio_model() == LX_RADIO_QCA6390) {
+		return hakios_wifi_radio_up();
+	}
 	return hakios_wifi_dsp_is_up() ? 0 : ENXIO;
+}
+
+/* ---- a radio on PCIe (board/wifi_qca6390.h) ----------------------------------------------------------- */
+
+void
+lx_os_rproc_shutdown(void)
+{
+	if (lx_os_radio_model() == LX_RADIO_QCA6390) {
+		hakios_wifi_radio_down();
+	}
+}
+
+void *
+lx_os_radio_registers(unsigned long *size)
+{
+	uint32_t bytes = 0;
+	void *registers = (void *)hakios_wifi_radio_registers(&bytes);
+
+	*size = bytes;
+	return registers;
+}
+
+int
+lx_os_radio_firmware_memory(unsigned type, unsigned long size, void **memory, unsigned long long *address)
+{
+	return hakios_wifi_radio_firmware_memory(type, size, memory, address);
+}
+
+void
+lx_os_radio_off_asked(void)
+{
+	hakios_wifi_radio_off_asked();
 }
 
 int

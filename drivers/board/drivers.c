@@ -124,7 +124,7 @@ hakios_drivers_init(void)
 
 	/* what talks to the other processors */
 	if (CONFIG_WIFI_WCN6750) {
-		hakios_wifi_init();  /* boot-arg wifi=1 */
+		hakios_wifi_init();  /* boot-arg wifi=1; wifi_step=N: the first N steps of it */
 	}
 	if (CONFIG_QCOM_SLPI) {
 		hakios_slpi_init();  /* slpi=1 sensors=1 slpi_step=N: the separate sensor DSP, looked at, started and its sensors read */

@@ -170,6 +170,27 @@ the station's leaving (`station_leave`, the network lost or the run's end) waits
 before it frees the station and its key; none starts after. The count takes no lock, so the leaving still waits for the
 driver's work (`cancel_work_sync`) as before.
 
+A QCA6390 behind a PCIe port (`wifi-qca6390`, the Redmi K40; `board/wifi_qca6390.h`) has its firmware's processor on the chip:
+no DSP and no TrustZone. `wifi_step=N` goes N steps and switches the radio off again, `wifi=1` is all of it for Darwin:
+
+| Step | What it does |
+| --- | --- |
+| 1 | Reads: the port's switches in the clock controller, the radio's pins, whether RPMh knows its supplies, the SMMU's match registers. The port's own registers only where its power domain and clocks are on. Nothing is written. |
+| 2 | The supplies, the enable, the port's clocks and PHY, the link, who is behind it. The radio can reach no memory. |
+| 3 | A context of the SMMU for the radio, and its firmware over MHI until it runs. |
+| 4 | MHI's channel, QRTR, and ath11k's own exchange over QMI: memory, board data, calibration, the firmware started again after it, until it is ready for mission mode, which is not asked for. The radio's registers are not touched. |
+| 5 | ath11k for real, for one scan that only listens. The log has channels, strengths and counts, no name and no address. |
+
+A register of the port reached while its domain or clocks are off, or one of the radio's while the link is down, hangs the bus:
+`pcie_dark()` and `pcie_linked()` are asked before. The clocks, the domain and the supplies stay on once they are, so that a late
+access is answered. The memory it uses is ordinary memory of the kernel's behind the SMMU context, 78 MB in five pieces (5.4 MB
+for MHI and the firmware's file, 7.5 MB the firmware runs in, 64 MB for ath11k), mapped a second time uncached: 156 MB of the
+kernel's address space, which the K40's `zone-va-gb = <16>` has room for. Nothing of the low window the loader keeps
+(`lowdma=`) is used. At every ending the radio is quieted before its context goes: ath11k down, the firmware's mode "off" (which
+it does not answer, and is given 300 ms for), MHI's reset, no more requests, reset and enable low, the port reset; on a panic's
+way back the pins and the port alone, without a lock. Its rings are looked at every millisecond; `wifi_irq=1` takes its
+interrupts instead (vectors 3 to 12 the copy engines', 14 to 31 the data path's), not yet run with this kernel.
+
 
 | File | Part | Feature / boot argument | Portability |
 | --- | --- | --- | --- |
@@ -178,6 +199,7 @@ driver's work (`cancel_work_sync`) as before.
 | `bsd/dev/board/bt_wcn6750.c`, `board/bt_wcn6750_qca.h` | A WCN6750's Bluetooth wired as redwood has it (serial engine 7 of the first QUP, BT_EN on pin 85): power through RPMh, the UART at 3.2 Mbit/s, the phone's patch and NVM, Qualcomm's in-band sleep answered; the controller handed to Darwin. What ran on the phone; `bt_uart.c` takes the wiring from the board instead. | `bluetooth-wcn6750` / `bt=2` | parts |
 | `bsd/dev/board/hid.c`, `iokit/Kernel/MiniIOHIDResource.cpp` | The HID devices programs make through IOHIDUserDevice (bluetoothd's, for a keyboard or a game controller), to `/dev/hakios-hid` for backboardd. | — | any |
 | `bsd/dev/board/wifi.c`, `board/wlfw.c` | A WCN6750 on the SoC's Wi-Fi DSP: firmware load, bring-up. | `wifi-wcn6750` / `wifi=1` | part; the DSP's memory, the radio's pins and its supplies' names are data (`wifi { }`) |
+| `board/wifi_qca6390.h` (part of `board/wifi.c`), `board/qca6390_pcie.h`, `board/mhi.h`, `board/pcie_phy_sm8250.h` | A QCA6390 behind a PCIe port: the port and its PHY, the radio's firmware over MHI, QRTR over MHI's channel. | `wifi-qca6390` / `wifi_step=N`, `wifi=1` | part; the port and what switches it are data (`pcie { }`), and so are the radio's pins, supplies and files (`wifi { }`); the PHY's values are an SM8250's |
 | `bsd/dev/board/lx.c`, `board/qmi.c`, `board/sta.c` | The kernel's side of the Linux Wi-Fi driver's object; QMI; the station boundary. | — | any |
 | `bsd/dev/board/apple80211.c` | Apple80211 requests of Darwin's Wi-Fi daemon, answered in the kernel; the link's quality (event 39, the 592-byte LQM of IO80211 27.2) every 2 s, from which wifid draws the status bar's bars. | — | any |
 | `bsd/dev/board/net.c` | `en0`, an Ethernet interface as far as Darwin can tell. | — | any |
@@ -230,6 +252,7 @@ says what each test covers and what it leaves out.
 | `board/camera.c` (its sensors, its PMIC GPIO, the PM8008i's writes, its tables) | `camera_wiring_test.c` | the PMIC arbiter with the PM8008i's reset GPIO behind it (`spmi_model.h`); a sensor's table as the small image would hold it; otherwise where it takes its sensors from |
 | `board/sound.c` (its pins, the SMMU, the stream's events) | `sound_driver_test.c` | the pin controller's registers, with pins that toggle; the apps SMMU's, with what the boot chain set up |
 | `board/wifi.c` (the radio's SMMU match, the doorbells, GLINK's channel, the DSP's text, its giving up) | `wifi_driver_test.c` | the apps SMMU's registers, as the boot chain or a kernel before left them; IPCC's doorbells; the shared memory with GLINK's queues and the DSP's items, the DSP's side played by the test |
+| `board/wifi_qca6390.h`, `board/qca6390_pcie.h`, `board/mhi.h` | `wifi_qca6390_test.c` | the clock controller, pins and RPMh; the PCIe port with its PHY and link; the SMMU, walked through the driver's own tables; the radio's boot ROM, MHI with its rings, and QRTR's first words |
 | `board/mic.c` (its blocks, pins, DSP, SoundWire, codec) | `mic_driver_test.c` | registers that keep what is written; the DSP as a script of answers; the TX SoundWire master's link and command FIFO, with the codec's registers behind it |
 | `board/input.c` | `input_queue_test.c` | (none: the drivers' posts in, a program's reads and writes of `/dev/hakios-touch` out) |
 | `board/sparse.c` | `sparse_driver_test.c` | the RAM disk's memory, with the image at its end as the build writes it and as it must not be believed |

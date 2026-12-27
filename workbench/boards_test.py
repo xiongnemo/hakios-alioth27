@@ -450,7 +450,7 @@ class Check(Sandbox):
             (self.board, 'floor-mhz = <1000 1100 1100>;', 'floor-mhz = <1000 1100>;', 'one value for each of the 3 groups'),
             (self.soc, 'psci = "smc";', 'psci = "telepathy";', 'one of smc, hvc'),
             (self.board, '"cpufreq-epss"', '"cpufreq-epss", "virtio"', 'feature "virtio" is an emulator'),
-            (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <2>;\n\t};\n\tloader {', 'radio-model: 0 (a WCN6750'),
+            (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <3>;\n\t};\n\tloader {', 'radio-model: 0 (a WCN6750'),
             (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <1>;\n\t\tearly-pool-mb = <80>;\n\t};\n\tloader {', None),
             (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <0>;\n\t\tpins = <84 85 86>;\n\t\tsupplies = "smpb7", "smpb1", "smpb8";\n\t};\n\tloader {', None),
             (self.board, '\tloader {', '\twifi {\n\t\tradio-model = <0>;\n\t\tpins = <84 85 85>;\n\t};\n\tloader {', 'pins are three different pins'),
@@ -909,6 +909,59 @@ class Generate(Sandbox):
         said = self.problems()
         self.assertIn('are two kinds of amplifiers for the one speaker { }', said)
         self.assertIn('the AW88261 are driven on a TDM interface', said)
+
+    def test_a_radio_behind_a_pcie_port_needs_the_port(self):
+        self.board('"cpufreq-epss"', '"cpufreq-epss", "wifi-qca6390"')
+        said = self.problems()
+        for need in ('pcie { } in soc.dtsi', 'rpmh { } in soc.dtsi', 'pins { } in soc.dtsi', 'smmu { } in soc.dtsi',
+                     'enable, perst, clkreq, wake, rails, rails-mv, firmware, image, m3 in wifi { } of the board file'):
+            self.assertIn(f'feature "wifi-qca6390" needs {need}', said)
+        soc_path, path = self.dir / 'devices/phone/soc.dtsi', self.dir / 'devices/phone/board.dts'
+        plain_soc = soc_path.read_text().replace('\tthermal {', '\tpins {\n\t\ttlmm = <0xf100000>;\n\t};\n\tsmmu {\n\t\tapps = <0x15000000>;\n\t\t'
+                                                 'wifi-stream = <0x1c01 0x0>;\n\t};\n' + GPU_SOC[GPU_SOC.index('\trpmh {'):] + '\tthermal {', 1)
+        plain = path.read_text()
+
+        def port(**changed):
+            keys = {'parf': '0x1c00000', 'phy': '0x1c06000', 'dbi': '0x60000000', 'atu': '0x60001000', 'config': '0x60100000',
+                    'bar': '0x60300000', 'gdsc': '0x6b004', 'resets': '0x6b000 0x6c01c', 'clock-sources': '0x6b038 0x6f014',
+                    'clocks': '0x8c004 0x6f02c 0x9000c 0x8d058', 'voted-clocks': '0x6b010 0x6b014 0x6b01c 0x6b024 0x6b028 0x6b02c',
+                    'vote-register': '0x52008', 'votes': '5 0 1 2 3 4', 'msi': '0x17a10040 768'}
+            keys.update({key.replace('_', '-'): value for key, value in changed.items()})
+            soc_path.write_text(plain_soc.replace('\tthermal {', '\tpcie {\n' + ''.join(f'\t\t{key} = <{value}>;\n' for key, value in keys.items()) +
+                                                  '\t};\n\tthermal {', 1))
+            return self.problems()
+
+        def radio(**changed):
+            keys = {'radio-model': '<2>', 'enable': '<20>', 'perst': '<79>', 'clkreq': '<80>', 'wake': '<81>', 'rails': '"smpa4", "ldoa9"',
+                    'rails-mv': '<1800 1200>', 'firmware': '"fw/qca6390"', 'image': '"amss20.bin"', 'm3': '"m3.bin"'}
+            path.write_text(plain + '/ {\n\twifi {\n' + ''.join(
+                f'\t\t{key} = {value};\n' for key, value in {**keys, **{k.replace('_', '-'): v for k, v in changed.items()}}.items()
+                if value is not None) + '\t};\n};\n')
+            return self.problems()
+
+        radio()
+        self.assertEqual(port(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.gdscr = 0x6b004, .reset = 0x6b000, .phy_reset = 0x6c01c, .aux_rcg = 0x6b038, .refgen_rcg = 0x6f014,', table)
+        self.assertIn('.vote = { 5, 0, 1, 2, 3, 4 },\n\t\t\t.msi_register = 0x17a10040, .msi_spi = 768,', table)
+        self.assertIn('.enable = 20, .perst = 79, .clkreq = 80, .wake = 81,\n\t\t\t.rail_count = 2, .rail = { "smpa4", "ldoa9" }, '
+                      '.rail_mv = { 1800, 1200 },\n\t\t\t.firmware = "fw/qca6390", .image = "amss20.bin", .m3 = "m3.bin" },', table)
+        self.assertIn('needs wake, image in wifi { } of the board file', radio(wake=None, image=None))
+        self.assertIn('go together', radio(radio_model='<1>'))
+        self.assertIn('four different pins', radio(perst='<20>'))
+        self.assertIn('rails are up to eight', radio(rails_mv='<1800>'))
+        self.assertIn('rails are up to eight', radio(rails='"smpa4", "smpa4"'))
+        self.assertIn('is a directory of the small image', radio(firmware='"/etc/fw"'))
+        self.assertIn('is a directory of the small image', radio(image='"../amss20.bin"'))
+        self.assertEqual(radio(), '')
+        self.assertIn('voted-clocks is 6 numbers', port(voted_clocks='0x6b010'))
+        self.assertIn('offsets below 0xa0000', port(gdsc='0x16b004'))         # (an address, not an offset in the clock controller)
+        self.assertIn('offsets below 0xa0000', port(votes='5 0 1 2 3 40'))
+        self.assertIn('begin on pages', port(bar='0x60310000'))
+        self.assertEqual(port(), '')
+        # one radio a board
+        path.write_text(path.read_text().replace('"wifi-qca6390"', '"wifi-qca6390", "wifi-wcn6750"'))
+        self.assertIn('are two radios for the one wifi { }', self.problems())
 
     def test_the_cameras_are_described_one_table_a_sensor(self):
         path = self.dir / 'devices/phone/board.dts'

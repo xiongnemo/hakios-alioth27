@@ -854,18 +854,23 @@ iounmap(void *address)
  * the radio and says the radio's address of (lx_os_radio_memory()). That piece is not behind
  * the processor's cache: there is nothing to do between our writing and the radio's reading,
  * or the other way round. The first part of it is handed out for good, a stretch at a time
- * (rings); the rest is slots of one size, taken and given back (buffers).
+ * (rings); the rest is slots of one size, taken and given back (buffers). A QCA6390 gets more of both:
+ * its driver also takes the memory the firmware runs in from the first part (7 MB), and its two receiving
+ * MACs have twice the buffers posted.
  */
-#define POOL_SIZE	(44u << 20)
-#define POOL_RINGS	(12u << 20)		/* (the data path's rings and link descriptors come to about 6 MB) */
+#define POOL_SIZE	(pool.rings + POOL_BUFFERS)
+#define POOL_RINGS	(pool.rings)
+#define POOL_BUFFERS	(pool.slots * POOL_SLOT)
 #define POOL_SLOT	4096u
-#define POOL_SLOTS	((POOL_SIZE - POOL_RINGS) / POOL_SLOT)
+#define POOL_SLOTS	(pool.slots)
+#define POOL_SLOTS_MOST	((40u << 20) / POOL_SLOT)
 
 static struct {
 	uint8_t *memory;
 	unsigned long long address;		/* the radio's, of the first byte */
+	uint32_t rings, slots;			/* how much of it is for rings, and how many buffers follow */
 	uint32_t rings_used;
-	uint32_t free_slots[POOL_SLOTS], free_count;
+	uint32_t free_slots[POOL_SLOTS_MOST], free_count;
 } pool;
 
 int
@@ -874,6 +879,9 @@ lx_pool_init(void)
 	if (pool.memory != NULL) {
 		return (0);
 	}
+	/* (the data path's rings and link descriptors come to about 6 MB) */
+	pool.rings = (lx_os_radio_model() == LX_RADIO_QCA6390 ? 24u : 12u) << 20;
+	pool.slots = lx_os_radio_model() == LX_RADIO_QCA6390 ? POOL_SLOTS_MOST : (32u << 20) / POOL_SLOT;
 	pool.memory = lx_os_radio_memory(POOL_SIZE, &pool.address);
 	if (pool.memory == NULL) {
 		return (ENOMEM);
