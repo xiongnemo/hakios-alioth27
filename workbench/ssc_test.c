@@ -359,6 +359,26 @@ try_alone(void)
 	hakios_ssc_slpi_close();
 }
 
+/* A sensor the hub has not got yet is asked for again: the next type's question took its updates away. */
+static void
+asked_again(void)
+{
+	wanted = 1u << LIGHT | 1u << ACCEL;
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
+	inline_reply = true;
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 1);       /* the light: taken, and not named */
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 2);       /* the accelerometer does not wait for it */
+	name("accel", 5);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 3 && ssc.motion.found == 1u << ACCEL);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 3);       /* not at once */
+	hub.sensor[LIGHT].retry = 1;                            /* later */
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 4 && sent[15] == 0xab && sent[33] == 0 && sent[34] == 2);
+	name("ambient_light", 7);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 5 && sent[15] == 7);
+	CHECK(ssc.motion.found == (1u << LIGHT | 1u << ACCEL) && hub.enabled == (1u << LIGHT | 1u << ACCEL));
+	hakios_ssc_slpi_close();
+}
+
 /* A hub that answers with the client number 0 has not told one: its reports, under another, are taken. */
 static void
 no_client_number(void)
@@ -430,7 +450,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "wire_format", wire_format }, { "streams", streams }, { "bad_frames", bad_frames },
 		{ "batch", batch }, { "ownership", ownership }, { "look_only", look_only }, { "try_alone", try_alone },
-		{ "no_client_number", no_client_number },
+		{ "asked_again", asked_again }, { "no_client_number", no_client_number },
 	};
 
 	if (argc < 2) {

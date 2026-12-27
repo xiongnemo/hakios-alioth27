@@ -61,7 +61,7 @@
 		cmd-db-size = <0x00020000>;     // ... and size
 	};
 
-	// The way to the SoC's other processors, for the features "adsp" and "wifi-wcn6750".
+	// The way to the SoC's other processors, for the feature "adsp" (the Wi-Fi radio is none of the SoC's: pcie { }).
 	ipc {
 		aoss = <0x0c300000>;            // the always-on processor's mailbox: qcom,qmp-mbox (Linux: qcom,aoss-qmp), its reg
 		ipcc = <0x00408000>;            // qcom,ipcc, its reg: what the processors ring each other through
@@ -78,6 +78,27 @@
 		camera-stream = <0x800 0x400>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
 		audio-stream = <0x1801 0x0>;    // for "speaker-cs35l41": the stream the audio DSP reads our samples on,
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
+		wifi-stream = <0x1c01 0x0>;     // for "wifi-qca6390": the device behind PCIe port 0 (iommu-map <0x100 .. 0x1c01 1>)
+	};
+
+	// The first PCIe port (pcie@1c00000), which the Wi-Fi radio is behind, for the feature "wifi-qca6390". The addresses are
+	// the phone's tree's; what switches it in the clock controller from Linux's gcc-sm8250.c; all of it as the 16.5 port
+	// drives this port every day. The third port (pcie@1c10000) is the modem's and named nowhere here.
+	pcie {
+		parf = <0x01c00000>;            // reg "parf"
+		phy = <0x01c06000>;             // reg "phy"
+		dbi = <0x60000000>;             // reg "dm_core"
+		atu = <0x60001000>;             // reg "iatu"
+		config = <0x60100000>;          // reg "conf"
+		bar = <0x60300000>;             // the start of its memory ranges
+		gdsc = <0x6b004>;               // pcie_0_gdsc (the tree's qcom,gdsc@16b004)
+		resets = <0x6b000 0x6c01c>;     // the port's, its PHY's
+		clock-sources = <0x6b038 0x6f014>;      // the auxiliary clock's, the PHY reference's
+		clocks = <0x8c004 0x6f02c 0x9000c 0x8d058>;     // the radio's reference clock, the PHY's, the SMMU's two for the port
+		voted-clocks = <0x6b010 0x6b014 0x6b01c 0x6b024 0x6b028 0x6b02c>;       // slv_q2a, slv, mstr, cfg_ahb, aux, pipe
+		vote-register = <0x52008>;
+		votes = <5 0 1 2 3 4>;
+		msi = <0x17a10040 768>;         // the GIC's register that raises an SPI, and the first of the radio's 32
 	};
 
 	// The GPU's blocks, for the feature "gpu-a660" (an Adreno 650 here), from the phone's tree: qcom,kgsl-3d0@3d00000
@@ -113,19 +134,18 @@
 		domain-cores = <4 3 1>;         // A55 x4, A77 x3, the A77 prime core (the cpu@ nodes' qcom,freq-domain)
 	};
 
-	// The low-power audio subsystem's blocks on the microphones' path, for the feature "mic-wcd938x". From the
-	// SoC's -audio.dtsi (the vendor's). tools/boards.py new finds the addresses and leaves the section commented
-	// out, with the SoundWire pins to fill in.
-	// lpass {
-		// tx-macro = <0x03220000>;     // tx-macro@3220000 (qcom,tx-macro): the codec macro of the capture side
-		// va-macro = <0x03370000>;     // va-macro@3370000 (qcom,va-macro)
-		// tx-swr = <0x03230000>;       // the SoundWire master under the TX macro (qcom,swr-mstr): its reg
-		// tx-swr-hctl = <0x...>;       // TO FILL IN: ... and its hardware control register, its qcom,swrm-hctl-reg
-		// lpi = <0x033c0000>;          // the subsystem's own pins: lpi_pinctrl@33c0000 (qcom,lpi-pinctrl)
-		// lpi-slew = <0x0355a000>;     // ... and that node's qcom,slew-reg
-		// swr-tx-pins = <0x...>;       // TO FILL IN: the TX SoundWire master's pins among them, its clock first, then its data
-		// swr-tx-slew = <0x...>;       // TO FILL IN: each pin's field in that slew register (the vendor's pinctrl-lpi.c)
-	// };
+	// The K40's TX SoundWire, as in the 16.5 port's hakios.mic.c. Master v1.5.1 has no HCTL.
+	// The clock is on LPASS GPIO0, the two data lines on GPIO1 and GPIO2.
+	lpass {
+		tx-macro = <0x03220000>;
+		va-macro = <0x03370000>;
+		tx-swr = <0x03230000>;
+		tx-swr-hctl = <0>;             // absent, never mapped
+		lpi = <0x033c0000>;
+		lpi-slew = <0x0355a000>;
+		swr-tx-pins = <0 1 2>;
+		swr-tx-slew = <0 2 4>;
+	};
 
 	// What the loader (arch/arm64/boot/) tells the kernel of the machine, for boards with a loader { } section.
 	platform {

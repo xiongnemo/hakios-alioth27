@@ -17,8 +17,12 @@
  */
 int lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_txn *txn, int msg_id, size_t largest,
     const struct qmi_elem_info *ei, const void *structure);
+/* ... and its wait for the answer: one radio gives none to the last request of all */
+int lx_qmi_txn_wait(struct qmi_txn *txn, unsigned long long milliseconds);
 #ifndef LX_QMI_AS_IT_IS
 #define qmi_send_request	lx_qmi_send_request
+#undef qmi_txn_wait
+#define qmi_txn_wait(txn, timeout)	lx_qmi_txn_wait((txn), jiffies_to_msecs(timeout))
 #endif
 #else
 #include <linux/socket.h>

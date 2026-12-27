@@ -25,7 +25,8 @@ Documentation in Simplified Chinese: [中文](#中文).
 | CI (Actions > alioth) | Builds the kernel, the loader and the first image for this board, boots the loader under a UEFI in QEMU and the kernel in QEMU to its first process, and runs the host tests of what this branch changes. |
 | The iOS 27.2 system image | Not in this repository (it is Apple's). One small enough for a boot from RAM (under 4 GiB) has been made on our PC; it has not been booted. |
 | GPU (Adreno 650) | Not yet. The first boot is planned without it (`gpu=0`, Darwin drawn in software). |
-| Sound, Wi-Fi, modem, camera, NFC | No driver on this branch yet. |
+| Wi-Fi (QCA6390) | Written, off unless asked for, passes the host tests. Not seen on the phone. Its steps, files and boot arguments: the board's [README](arch/arm64/boot/dts/alioth/README.md). |
+| Sound, modem, camera, NFC | No driver on this branch yet. |
 
 "Seen on the phone", "runs in QEMU" and "passes the host tests" are three different things here, as upstream says.
 

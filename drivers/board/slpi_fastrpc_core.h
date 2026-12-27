@@ -61,6 +61,7 @@ struct slpi_rpc {
 	 * name that was not found, the DSP's own (in the request, until the next step), or NULL */
 	uint32_t calls, failed, unserved, handle, scalars;
 	const char *absent;
+	uint32_t bytes, sizes[3];       /* of the call it did not serve: its length, and its first inputs' (~0: not there) */
 };
 
 struct slpi_rpc_arg {
@@ -117,7 +118,7 @@ slpi_rpc_unpack(const uint8_t *data, uint32_t bytes, struct slpi_rpc_arg *args, 
 		args[i] = (struct slpi_rpc_arg){ data + at, size };
 		at += size;
 	}
-	return at == bytes;
+	return true;            /* (what the DSP sends after its last argument is nobody's) */
 }
 
 /* A primary output occupies one packed argument: one word or two, or the first two of a longer one. */
@@ -161,7 +162,7 @@ slpi_rpc_long(struct slpi_rpc *s, uint32_t size)
 static inline bool
 slpi_rpc_string(struct slpi_rpc_arg a)
 {
-	return a.size && !a.data[a.size - 1] && !memchr(a.data, 0, a.size - 1);
+	return a.size && !a.data[a.size - 1];   /* (the text ends at its first zero; the DSP may send more of them) */
 }
 
 /* A free handle, or SLPI_RPC_FILES. */
@@ -323,14 +324,7 @@ slpi_rpc_apps_std(struct slpi_rpc *s, uint32_t scalars, uint32_t bytes)
 		return SLPI_RPC_BAD_PARAM;
 	}
 	memcpy(words, args[0].data, args[0].size);
-	/* a string's length is told in the primary input and again with its bytes: the two must agree */
-	if (method == 0 || method == 19 || method == 26 || method == 31 || method == 33) {
-		for (uint32_t i = 1; i < in; i++) {
-			if (words[at + i - 1] != args[i].size) {
-				return SLPI_RPC_BAD_PARAM;
-			}
-		}
-	}
+	/* (a string's length is told in the primary input and again with its bytes: only what came is used) */
 	switch (method) {
 	case 19:        /* the variable and the delimiter of a search path: strings, and never followed */
 		if (!slpi_rpc_string(args[1]) || !slpi_rpc_string(args[2])) {
@@ -450,12 +444,13 @@ slpi_rpc_remotectl(struct slpi_rpc *s, uint32_t scalars, uint32_t bytes)
 	if (method > 1) {
 		return SLPI_RPC_UNSUPPORTED;
 	}
-	if (in != (method == 0 ? 2u : 1u) || out != 2 || args[0].size != sizeof(words)) {
+	if (in < (method == 0 ? 2u : 1u) || out != 2 || args[0].size < sizeof(words)) {
 		return SLPI_RPC_BAD_PARAM;
 	}
 	memcpy(words, args[0].data, sizeof(words));     /* open: the name's length, the room for an error's text; close: a handle, the room */
 	if (method == 0) {
-		if (words[0] != args[1].size || !slpi_rpc_string(args[1])) {
+		/* (the length is the DSP's own word for the name; the name is what came with it) */
+		if (!slpi_rpc_string(args[1])) {
 			return SLPI_RPC_BAD_PARAM;
 		}
 		if (strcmp((const char *)args[1].data, "apps_std") != 0) {
@@ -496,6 +491,15 @@ slpi_rpc_step(struct slpi_rpc *s)
 		s->unserved++;
 		s->handle = next[1];
 		s->scalars = next[2];
+		s->bytes = next[3];
+		/* how long its first inputs are, for the log: never what is in them */
+		struct slpi_rpc_arg args[5] = { { NULL, 0 } };
+		uint32_t in = (next[2] >> 16) & 255;
+		bool whole = slpi_rpc_unpack(s->buffers->request, next[3], args, in < 5 ? in : 5);
+
+		for (uint32_t i = 0; i < 3; i++) {
+			s->sizes[i] = whole && i < in ? args[i].size : ~0u;
+		}
 	}
 	return true;
 }

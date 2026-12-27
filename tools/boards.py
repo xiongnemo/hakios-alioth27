@@ -105,6 +105,9 @@ SOC_SCHEMA = {
     'pins': {'tlmm': (int, True), 'tiles': ([int], False), 'tile_of': ([int], False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False)},
+    'pcie': {'parf': (int, True), 'phy': (int, True), 'dbi': (int, True), 'atu': (int, True), 'config': (int, True), 'bar': (int, True),
+             'gdsc': (int, True), 'resets': ([int], True), 'clock_sources': ([int], True), 'clocks': ([int], True),
+             'voted_clocks': ([int], True), 'vote_register': (int, True), 'votes': ([int], True), 'msi': ([int], True)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
@@ -156,6 +159,10 @@ BOARD_SCHEMA = {
                   'uart_pins': ([int], True), 'uart_function': (int, True), 'enable_ppid': (int, True),
                   'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True), 'rf_clock': (str, True),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
+    'bt_qca6390': {'serial_engine': (int, True), 'clocks': ([int], True), 'clock_source': (int, True),
+                   'vote_register': (int, True), 'votes': ([int], True), 'uart_pins': ([int], True),
+                   'uart_function': (int, True), 'enable_gpio': (int, True), 'sw_ctrl': (int, True),
+                   'supplies': ([str], True), 'supply_mv': ([int], True)},
     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'data_function': (int, False), 'tdm': (int, False),
@@ -181,7 +188,9 @@ BOARD_SCHEMA = {
     'screen': {'statusbar_leading_shift': (int, True), 'flip_region': (int, False)},
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
-             'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
+             'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False),
+             'enable': (int, False), 'perst': (int, False), 'clkreq': (int, False), 'wake': (int, False),
+             'rails': ([str], False), 'rails_mv': ([int], False), 'firmware': (str, False), 'image': (str, False), 'm3': (str, False)},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
@@ -207,10 +216,13 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-cs35l41': ('pins', 'smmu'), 'haptic-aw86927': ('pins',),
                  'haptic-aw8697': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
-                 'slpi': ('rpmh', 'ipc', 'smmu'), 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'slpi': ('rpmh', 'ipc', 'smmu'), 'adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'),
+                 'wifi-qca6390': ('pcie', 'clocks', 'rpmh', 'pins', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
+                 'bluetooth-qca6390': ('pins', 'clocks', 'rpmh'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
-STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-cs35l41': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
+STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-cs35l41': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'wifi-qca6390': 'wifi_stream',
+             'camera-sm7325': 'camera_stream'}
 WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
@@ -239,8 +251,10 @@ FEATURE_BOOTARGS = {
     'torch-pm8350c': 'torch=1 looks; torch=3 is the light for Darwin',
     'camera-sm7325': 'cam=N',
     'wifi-wcn6750': 'wifi=1',
+    'wifi-qca6390': 'wifi_step=1 looks; wifi_step=2 to 5 goes on by steps, to a scan; wifi=1 is all of it for Darwin',
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
+    'bluetooth-qca6390': 'bt_step=1 inspects the QCA6390 UART without writing',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
@@ -250,12 +264,18 @@ FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 
                           'battery-fg-gen4': 'fuel_gauge',
                           'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
+                          'bluetooth-qca6390': 'bt_qca6390',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
 TOUCH_NEEDS = {'touch-goodix': ('analog_enable', 'vendor_pins', 'coordinates'), 'touch-ft3658u': ('analog_supply',)}
 # ... and what one kind of amplifiers' driver uses of [speaker] beyond what either needs; a board lists one kind
 SPEAKER_NEEDS = {'speaker-cs35l41': ('mi2s', 'mi2s_line', 'reset')}
 SPEAKER_CHIPS = ('speaker-aw88261', 'speaker-cs35l41')
+# ... and what each radio's part of the Wi-Fi driver uses of [wifi]; a board lists one radio, and says which with radio_model
+RADIO_NEEDS = {'wifi-wcn6750': ('dsp_memory', 'dsp_memory_size'),
+               'wifi-qca6390': ('enable', 'perst', 'clkreq', 'wake', 'rails', 'rails_mv', 'firmware', 'image', 'm3')}
+RADIOS_ON_PCIE = {'wifi-qca6390': 2}
+PCIE_LISTS = {'resets': 2, 'clock_sources': 2, 'clocks': 4, 'voted_clocks': 6, 'votes': 6, 'msi': 2}    # (how many of each a port has)
 # the touch controllers' drivers, each a feature: a board has one controller (board/drivers.c starts one)
 TOUCH_CHIPS = ('touch-goodix', 'touch-ft3658u', 'touch-ft5x06')
 # what a chip of the FT5x06 family can say (board/ft5x06_report.h): so many fingers, coordinates of 12 bits; and the
@@ -383,8 +403,9 @@ def feature_needs(feature, board, soc):
     if feature == 'gpu-a660' and clocks_missing(soc, ('gcc_disp_ahb_cbcr',)):
         needs.append(f'gcc_disp_ahb_cbcr in [clocks] of {soc_file}')
     radio = board.get('wifi')
-    if feature == 'wifi-wcn6750' and not (isinstance(radio, dict) and 'dsp_memory' in radio and 'dsp_memory_size' in radio):
-        needs.append('dsp_memory and dsp_memory_size in [wifi] of the board file')
+    if feature in RADIO_NEEDS and not (isinstance(radio, dict) and all(key in radio for key in RADIO_NEEDS[feature])):
+        missing = [key for key in RADIO_NEEDS[feature] if not isinstance(radio, dict) or key not in radio]
+        needs.append(('dsp_memory and dsp_memory_size' if feature == 'wifi-wcn6750' else ', '.join(missing)) + ' in [wifi] of the board file')
     return needs
 
 
@@ -406,8 +427,8 @@ def feature_requirements(feature):
     if section:
         of_board[section] = [key for key, (_, needed) in BOARD_SCHEMA[section].items() if needed] + \
             list(TOUCH_NEEDS.get(feature, ())) + list(SPEAKER_NEEDS.get(feature, ()))
-    if feature == 'wifi-wcn6750':
-        of_board['wifi'] = ['radio_model', 'dsp_memory', 'dsp_memory_size']
+    if feature in RADIO_NEEDS:
+        of_board['wifi'] = ['radio_model', *RADIO_NEEDS[feature]]
     return of_soc, of_board
 
 
@@ -636,6 +657,8 @@ def load_soc(path, problems):
                 any(not 0 <= pin < 16 for pin in pins) or any(bit > 30 or bit & 1 for bit in slew):
             problems.add(f'{shown(path)} [lpass]', 'swr_tx_pins are the TX SoundWire\'s clock and data pins of the LPASS '
                          '(two to four, 0 to 15), swr_tx_slew each one\'s field in the slew register (an even bit, 0 to 30)')
+    if isinstance(lpass, dict) and lpass.get('tx_swr_hctl') == 0 and (data.get('name') != 'sm8250' or path.parent.name != 'alioth'):
+        problems.add(f'{shown(path)} [lpass]', 'a missing tx_swr_hctl is supported only on alioth (SM8250)')
     if isinstance(lpass, dict) and isinstance(lpass.get('tx_swr_hctl'), int) and lpass['tx_swr_hctl'] & 3:
         problems.add(f'{shown(path)} [lpass]', 'tx_swr_hctl is a register: its address is a multiple of 4')
     camera = data.get('camera')
@@ -671,6 +694,19 @@ def load_soc(path, problems):
             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
                              'two numbers of 15 bits')
+    port = data.get('pcie')
+    if isinstance(port, dict) and all(isinstance(port.get(key), kind) for key, kind in
+                                      [(key, list) for key in PCIE_LISTS] + [('bar', int), ('config', int), ('vote_register', int)]):
+        for key, count in PCIE_LISTS.items():
+            if len(port[key]) != count:
+                problems.add(f'{shown(path)} [pcie]', f'{key} is {count} numbers (arch/arm64/boot/dts/_template/soc.dtsi says which)')
+        offsets = [port['gdsc'], port['vote_register']] + port['resets'] + port['clock_sources'] + port['clocks'] + port['voted_clocks']
+        if any(not 0 < v < 0xa0000 or v & 3 for v in offsets) or any(not 0 <= bit <= 31 for bit in port['votes']):
+            problems.add(f'{shown(path)} [pcie]', 'gdsc, resets, clocks and votes are the global clock controller\'s: offsets below 0xa0000, and bits')
+        if any(port[key] & 0xfff for key in ('parf', 'phy', 'dbi', 'atu', 'config')) or port['bar'] & 0xfffff or \
+                port['msi'][0:1] == [0]:
+            problems.add(f'{shown(path)} [pcie]', 'the port\'s blocks begin on pages, bar (the device\'s registers) on a megabyte, and msi '
+                         'has an address')
     return data
 
 
@@ -772,6 +808,27 @@ def load(problems=None):
                     if sensor['mclk'] >= len(blocks.get('mclk_rcg', [])) or sensor['csiphy'] >= len(blocks.get('csiphy_branch', [])):
                         problems.add(f'{rel} [camera] sensors[{i}]', f'mclk {sensor["mclk"]} or csiphy {sensor["csiphy"]}: '
                                      'soc.dtsi [camera] has not that many')
+        qca = data.get('bt_qca6390')
+        if qca:
+            # The only layout tried for this driver is QUP6 on the K40.
+            radio = data.get('wifi', {})
+            if data.get('bluetooth') or data.get('bt_wcn6750') or radio.get('radio_model') != 2:
+                problems.add(rel, 'bt-qca6390 needs the QCA6390 Wi-Fi radio and exclusive Bluetooth wiring')
+            if any(qca[key] != value for key, value in {
+                    'serial_engine': 0x998000, 'clock_source': 0x17730, 'vote_register': 0x52008,
+                    'clocks': [0x17004, 0x17008, 0x1772c], 'votes': [6, 7, 16],
+                    'uart_pins': [16, 17, 18, 19], 'uart_function': 1, 'enable_gpio': 21, 'sw_ctrl': 124,
+                    'supplies': ['smpa6', 'smpa5', 'smpc8', 'ldoa16'], 'supply_mv': [950, 1900, 1350, 3024]
+            }.items()):
+                problems.add(rel, 'bt-qca6390 expects the alioth QUP6, pins and supply table')
+            wlan = dict(zip(radio.get('rails', []), radio.get('rails_mv', [])))
+            shared = dict(zip(qca['supplies'], qca['supply_mv']))
+            if any(wlan.get(k) != shared.get(k) for k in ('smpa6', 'smpa5', 'smpc8')) or (
+                    'ldoa16' in wlan and wlan['ldoa16'] != shared.get('ldoa16')):
+                problems.add(rel, 'bt-qca6390 shared rails must match Wi-Fi')
+            if any(radio.get(key) in qca['uart_pins'] + [qca['enable_gpio'], qca['sw_ctrl']]
+                   for key in ('enable', 'perst', 'clkreq', 'wake')):
+                problems.add(rel, 'bt-qca6390 pins overlap Wi-Fi')
         bt = data.get('bluetooth')
         if bt is not None:
             bluetooth_problems(f'{rel} [bluetooth]', bt, problems)
@@ -918,8 +975,22 @@ def load(problems=None):
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
         radio = data.get('wifi')
         if radio is not None:
-            if radio['radio_model'] not in (0, 1):
-                problems.add(f'{rel} [wifi]', 'radio_model: 0 (a WCN6750 on the SoC\'s own bus) or 1 (a WCN6855 on PCIe)')
+            if radio['radio_model'] not in (0, 1, 2):
+                problems.add(f'{rel} [wifi]', 'radio_model: 0 (a WCN6750 on the SoC\'s own bus), 1 (a WCN6855 on PCIe) or 2 (a QCA6390 on PCIe)')
+            for feature, model in RADIOS_ON_PCIE.items():
+                if (feature in data['features']) != (radio['radio_model'] == model):
+                    problems.add(f'{rel} [wifi]', f'radio_model = {model} and the feature "{feature}" go together')
+            wires = [radio[key] for key in ('enable', 'perst', 'clkreq', 'wake') if key in radio]
+            if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
+                problems.add(f'{rel} [wifi]', 'enable, perst, clkreq and wake are four different pins of the SoC, 0 to 255')
+            rails = radio.get('rails', [])
+            if len(rails) > 8 or len(set(rails)) != len(rails) or len(rails) != len(radio.get('rails_mv', [])) or \
+                    any(not re.fullmatch(r'[a-z0-9.]{1,7}', name) for name in rails) or any(not 300 <= mv <= 4000 for mv in radio.get('rails_mv', [])):
+                problems.add(f'{rel} [wifi]', 'rails are up to eight different names of RPMh\'s regulators ("smpa4"), rails_mv the '
+                             'millivolts of each, in the same order')
+            if not re.fullmatch(r'[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)?', radio.get('firmware', 'fw')) or \
+                    any('/' in radio.get(key, '') for key in ('image', 'm3', 'board_data', 'regdb')):
+                problems.add(f'{rel} [wifi]', 'firmware is a directory of the small image ("fw/qca6390"); the files in it are named without one')
             if radio.get('early_pool_mb', 0) > 512:
                 problems.add(f'{rel} [wifi]', 'early_pool_mb is in megabytes: some tens')
             if ('dsp_memory' in radio) != ('dsp_memory_size' in radio) or radio.get('dsp_memory', 0x1000) & 0xfff or \
@@ -939,6 +1010,8 @@ def load(problems=None):
         if all(chip in data.get('features', []) for chip in SPEAKER_CHIPS):
             problems.add(rel, 'features "' + '" and "'.join(SPEAKER_CHIPS) + '" are two kinds of amplifiers for the one [speaker]: list the one '
                          'the board has')
+        if all(radio in data.get('features', []) for radio in RADIO_NEEDS):
+            problems.add(rel, 'features "' + '" and "'.join(RADIO_NEEDS) + '" are two radios for the one [wifi]: list the one the board has')
         if sum(chip in data.get('features', []) for chip in TOUCH_CHIPS) > 1:
             problems.add(rel, 'features "' + '", "'.join(chip for chip in TOUCH_CHIPS if chip in data['features']) +
                          '" are drivers of different touch controllers: a board has one, list the one it has')
@@ -1183,6 +1256,19 @@ def table_text(socs, boards):
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
                               for key in ('audio_stream', 'wifi_stream', 'camera_stream') if key in soc['smmu'])
             out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams} }},')
+        port = soc.get('pcie')
+        if port:
+            one, two = '{:#x}'.format, lambda values: ', '.join(f'{v:#x}' for v in values)
+            out += ['\t\t.pcie = {',
+                    '\t\t\t' + ', '.join(f'.{key} = {port[key]:#010x}' for key in ('parf', 'phy', 'dbi', 'atu', 'config', 'bar')) + ',',
+                    f'\t\t\t.gdscr = {one(port["gdsc"])}, .reset = {one(port["resets"][0])}, .phy_reset = {one(port["resets"][1])}, '
+                    f'.aux_rcg = {one(port["clock_sources"][0])}, .refgen_rcg = {one(port["clock_sources"][1])},',
+                    f'\t\t\t.refclk_branch = {one(port["clocks"][0])}, .refgen_branch = {one(port["clocks"][1])}, '
+                    f'.tbu_branch = {{ {two(port["clocks"][2:])} }},',
+                    f'\t\t\t.branch = {{ {two(port["voted_clocks"])} }}, .vote_register = {one(port["vote_register"])}, '
+                    f'.vote = {{ {", ".join(str(bit) for bit in port["votes"])} }},',
+                    f'\t\t\t.msi_register = {port["msi"][0]:#010x}, .msi_spi = {port["msi"][1]},',
+                    '\t\t},']
         ipc = soc.get('ipc')
         if ipc:
             out.append(f'\t\t.ipc = {{ .aoss = {ipc["aoss"]:#010x}, .ipcc = {ipc["ipcc"]:#010x}, .smem = {ipc["smem"]:#010x}, '
@@ -1220,15 +1306,18 @@ def table_text(socs, boards):
         if own:
             out.append(f'\t\t.storage = {{ .first_lba = {own["first_lba"]}ULL, .blocks = {own["last_lba"] - own["first_lba"] + 1}ULL, '
                        f'.write_first = {own["write_first"]}ULL }},')
-        bt = board.get('bluetooth')
+        bt = board.get('bluetooth') or board.get('bt_qca6390')
         if bt:
             out.append('\t\t.bluetooth = {')
-            for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'sw_ctrl'):
+            for key in ('serial_engine', 'wrapper', 'clock_source', 'vote_register', 'uart_function', 'enable_ppid', 'enable_gpio', 'sw_ctrl'):
+                if key not in bt:
+                    continue
                 out.append(f'\t\t\t.{key} = {bt[key]:#x},')
             for key in ('clocks', 'votes', 'uart_pins', 'supply_mv'):
                 out.append(f'\t\t\t.{key} = {{ {", ".join(str(n) for n in bt[key])} }},')
             out.append(f'\t\t\t.supply_count = {len(bt["supplies"])}, .supplies = {{ {", ".join(c_string(n) for n in bt["supplies"])} }},')
-            out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
+            if 'rf_clock' in bt:
+                out.append(f'\t\t\t.rf_clock = {c_string(bt["rf_clock"])},')
             files = ', '.join(f'.{key} = {c_string(bt[key])}' for key in ('firmware', 'rampatch', 'nvm') if key in bt)
             out.append((f'\t\t\t{files},\n' if files else '') + '\t\t},')
         wcn = board.get('bt_wcn6750')
@@ -1294,7 +1383,12 @@ def table_text(socs, boards):
                        f'.dsp_memory = {radio.get("dsp_memory", 0):#010x}, .dsp_memory_size = {radio.get("dsp_memory_size", 0):#010x},\n\t\t\t'
                        f'.pin = {{ {", ".join(str(pin) for pin in radio.get("pins", [-1, -1, -1]))} }}, '
                        f'.supply = {{ {supplies} }},\n\t\t\t'
-                       f'.board_data = {c_string(radio.get("board_data", "board.bin"))}, .regdb = {c_string(radio.get("regdb", "regdb.bin"))} }},')
+                       f'.board_data = {c_string(radio.get("board_data", "board.bin"))}, .regdb = {c_string(radio.get("regdb", "regdb.bin"))}'
+                       + (''.join(f', .{key} = {radio[key]}' for key in ('enable', 'perst', 'clkreq', 'wake') if key in radio)
+                          + (f',\n\t\t\t.rail_count = {len(radio["rails"])}, .rail = {{ {", ".join(c_string(name) for name in radio["rails"])} }}, '
+                             f'.rail_mv = {{ {", ".join(str(mv) for mv in radio["rails_mv"])} }}' if 'rails' in radio else '')
+                          + ''.join(f'{",{0}{1}{1}{1}".format(chr(10), chr(9)) if key == "firmware" else ", "}.{key} = {c_string(radio[key])}'
+                                    for key in ('firmware', 'image', 'm3') if key in radio)) + ' },')
         cameras = board.get('camera')
         if cameras:
             names = [sensor['name'] for sensor in cameras['sensors']]

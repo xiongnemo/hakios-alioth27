@@ -1,0 +1,82 @@
+# Alioth camera preflight
+
+The two scripts in this directory run on the host. They add no boot argument,
+board feature or kernel code. Keep the phone's DTB and converted module files
+outside the source tree. For an offline check with Python 3 and `fdtget` from
+device-tree-compiler, run from the repository root
+
+```sh
+python3 -B components/camera/tools/test_alioth_camera.py
+python3 -B components/camera/tools/alioth_camera.py --dtb "$DTB" --tables "$TABLES"
+```
+
+Use the **fitted Android DTB**, including its overlays. The table directory is
+the one with the four local `camera-*.tab` files produced by the 16.5 alioth
+converter. The reference for chip names, addresses, wiring and operation is
+`hakios.camera.c` in the earlier [alioth port](https://github.com/xiongnemo/hakios-alioth/tree/alioth/devices/redmi-k40).
+The UMI diagnostic in that tree belongs to a different phone.
+
+## Fitted modules
+
+Here the index is Android's sensor cell. The 16.5 port lists the same sensors
+in cell order 3, 0, 1, 2. The I2C addresses below are seven-bit. The DT
+identifies the slots and rails. Module identity comes from the 16.5 port and
+is checked against each table header.
+
+| Cell | Lens | Chip | CCI.master and SDA/SCL | Slave | ID register, expected | Reset | MCLK, GPIO | CSI PHY, D-PHY lanes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | Primary wide | IMX582 | 0.0 101/102 | 0x10 | 0x16, 0x0582 | 93 | 0, 94 | 1, 4 |
+| 1 | Front | S5K3T2 | 1.1 107/108 | 0x10 | 0, 0x3142 | 109 | 3, 97 | 4, 4 |
+| 2 | Ultra-wide | IMX355 | 1.0 105/106 | 0x1a | 0x16, 0x0355 | 78 | 2, 96 | 2, 4 |
+| 3 | Macro | S5K5E9 | 0.1 103/104 | 0x2d | 0, 0x559b | 92 | 1, 95 | 0, 2 |
+
+The rear module sometimes called telemacro is the macro slot. The tree
+references actuator nodes on slots 0 and 3 with a shared `ldoc7` supply.
+Only the primary has a verified DW9800 lens path in the earlier port.
+No actuator operation is part of the power check.
+
+## Checks and limits
+
+* Resolve the supplies by phandle in each tree. Compare both ends of each
+  sensor voltage request and the regulator limits. The PM8008 is on SE16,
+  GPIO 48/49, with reset on TLMM 77. The L6 and L7 nodes have misleading
+  unit addresses in the fitted tree. Their actual register offsets are
+  0x4500 and 0x4600.
+* Check each RWCTAB02 header, lane wiring and exact power-up and power-down
+  order, values, reserved fields and waits. The primary has an extra
+  CUSTOM1 rail. The ultra-wide stops its clock before asserting reset.
+  The front and macro stop the clock last. The reader stops at the end
+  of the power-down block. It cannot validate mode settings, register
+  writes, streaming or the rest of the container.
+* Exercise the one-owner model separately in the synthetic tests. The
+  sensors and EEPROMs share VIO (`ldoc5`). Macro VDIG (`ldoc2`, 1.2 V) is
+  also panel DVDD. Preserve an acknowledged vote on that rail even after
+  a later fault. Leave all pre-existing rails alone.
+* **Even reading CAMCC with its bus gated can cause an external abort.**
+  The model rejects access unless the GCC camera AHB and XO branch
+  readbacks (offsets 0xb008 and 0xb040) both show enable and no CLK_OFF.
+  It refuses an in-use MCLK. Model inputs are synthetic. There is no
+  evidence here of clock, regulator or sensor state under the new kernel.
+
+Before live integration the existing camera driver needs a Kona clock
+layout, a TLMM PMIC reset path, support for the four sensor identities,
+CUSTOM1 and RPMh supply ownership. Leave the existing camera feature
+disabled with this profile.
+
+## Optional GCC observation on alioth
+
+The regular kernel calls the camera entry point at boot. On alioth that
+entry now returns before the SM7325 driver. The only opt-in is
+`cam=0 alioth_cam_gcc=1` (`cam=0` is optional). Both arguments
+refer to kernel boot options. Leave `cam_fake` absent. A build without
+the camera entry point skips this observation entirely.
+
+A successful observation has one line containing `camera: alioth GCC ahb=`,
+`xo=`, `both_enabled_and_running=` and `CAMCC untouched`. The two raw values
+come from one temporary read-only page mapping of GCC. The summary is
+one only when both bit 0 values are set and both bit 31 values are clear.
+Zero is a valid observation. Neither value authorises a CAMCC access.
+A refusal, mapping failure or missing line provides no clock evidence.
+This path does not request power, configure a pin, map CAMCC or create
+a camera thread. The host scenario `camera_wiring_test alioth_gates`
+checks the actual entry point and both MMIO addresses.

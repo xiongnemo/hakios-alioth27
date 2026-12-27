@@ -23,15 +23,30 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Memory bandwidth | `ddr-rpmh` / on with `cpufreq=1`, `ddr=0` off | Works (2026-12-27): the vote at its most; the same GPU frames took 2 to 20 % less time |
 | Battery | `battery-fg-gen4` / `battery=1` | Works (2026-12-27): the charge, voltage, current and charger from the PM8150B, read over SPMI, shown in the status bar. No temperature |
 | Brightness | `backlight { }` / `backlight=` | Not tried |
-| GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Works (2026-12-27): the home screen and apps are drawn by it, through the Arcturus Engine of the branch `w26-arcverify`, at 305 MHz; some home screen icons come out too bright. `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
+| GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Works (2026-12-27): the home screen and apps are drawn by it, through the Arcturus Engine of the branch `w26-arcverify`, at 305 MHz. Icons need IconRendering's metallibs in the system image (`METAL=1 mkimage26.py` of that branch keeps them). `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Found, set up and its waveforms loaded (`haptic=3`, 2026-12-27); nothing played yet. The 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
-| Sensors (light, accelerometer, gyroscope) | `slpi` / `slpi=1 sensors=1 slpi_step=N` | Not working yet: the sensor DSP's shared memory, supplies, image and catalogue are looked at (steps 1 to 3 pass, 2026-12-27). Written since and not yet run: step 4 starts it, 5 links it, 6 serves it its files, 7 samples the three for the log, 8 gives them to the system. Needs the phone's own `slpi.mdt`, its parts and `slpi.registry` in the small image's `fw/` (never published) |
+| Sensors (light, accelerometer, gyroscope) | `slpi` / `slpi=1 sensors=1 slpi_step=N` | The accelerometer and the gyroscope work (2026-12-27): the sensor DSP starts in 100 ms, is served its files, samples both (gravity 9.78 m/s2 at rest) and stops when asked; step 8 gives iOS what it asks for, the accelerometer for the whole of a run. The light sensor is found and gives iOS its reading (0 lux in the dark; not checked in the light). Off unless asked for. Needs the phone's own `slpi.mdt`, its parts and `slpi.registry` in the small image's `fw/` (never published) |
 | Audio DSP | `adsp` / `adsp=1` | Works (2026-12-27): TrustZone takes its image, it starts, GLINK and QRTR come up and its audio services answer; it stops when asked. `glink-queue` in `adsp { }` is what it had waited for. Run with `battmgr=0 mic=0` |
-| Speakers (two CS35L41) | `speaker-cs35l41` / `speaker_probe=N`, `sound=N` with `adsp=1` | Written 2026-12-27, not yet run on the phone with this kernel: the 16.5 port's driver for these amplifiers and its MI2S port. Off unless asked for. Needs the phone's own files in the small image's `fw/cs35l41/` (below) |
-| Wi-Fi (QCA6390), modem (SDX55), camera, NFC | | No driver on this branch yet |
+| Microphone (WCD938x) | `mic-wcd938x` / `adsp=1 battmgr=0 sound=0 mic=1` | Host-tested observation only. Disabled by default. No recording or codec setup yet. |
+| Speakers (two CS35L41) | `speaker-cs35l41` / `sound=4` with `adsp=1 battmgr=0 mic=0` | Works (2026-12-27): iOS's own sounds come out of both, the amplifiers' protection running, 40 dB under full scale so far (`sound_below=320`); louder is not tried. The 16.5 port's driver for these amplifiers and its MI2S port. Off unless asked for. Needs the phone's own files in the small image's `fw/cs35l41/` (below) |
+| Wi-Fi (QCA6390) | `wifi-qca6390` / `wifi_step=N`, `wifi=1` | Step 1, which only reads, passes on the phone (2026-12-27); the rest is written and not yet run there: the 16.5 port's way to this radio (its PCIe port, MHI, the firmware started again after its calibration) under this tree's ath11k. Off unless asked for. Needs the phone's own files in the small image's `fw/qca6390/` (below) |
+| Bluetooth (QCA6390) | `bluetooth-qca6390` / `bt_step=1` | Not working yet: step 1 reads its pins, clocks and supplies and writes nothing (written 2026-12-27) |
+| Modem (SDX55), camera, NFC | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
+
+## Checking the microphone wiring
+
+The first check uses the same ADSP image as the speakers. Leave playback off. After both LPASS votes and
+both 19.2 MHz clocks are acknowledged, the driver reads the TX and VA macros, LPASS pins 0–2, the codec reset
+(GPIO32 on the south tile), and the TX SoundWire master. Version 1.5.1 has no HCTL. There are no GPIO, codec
+or SoundWire writes. The temporary votes and clock requests still go through the DSP.
+
+Check for `mic: alioth: observed`, the master version (`COMP_HW_VERSION`), both clocks off and votes returned.
+A refused, missing or malformed reply is a failure even if the thread says `mic: done`. During shutdown the
+retained log may repeat these lines. Modes 2–4 are refused until the SM8250 port, divider and ADC path are
+implemented and tested.
 
 ## The speakers' files and levels
 
@@ -58,6 +73,31 @@ Without the first three nothing is started. Without a calibration sound is playe
 
 The set-up takes some seconds of one core, as the firmware goes in by hand over I2C: give the kernel more than one.
 
+
+## The Wi-Fi radio's files and steps
+
+The radio's firmware and what belongs to it are the phone's: put into `firmware/alioth/fw/qca6390/`, and never published.
+
+| File | From the phone's | What it is |
+| --- | --- | --- |
+| `amss20.bin` | `/vendor/firmware_mnt/image/qca6390/`, or `/vendor/firmware/qca6390/` | the radio's firmware, both of its parts |
+| `m3.bin` | the same | the program for its smallest sleep |
+| `bd_k11a.elf` | the same | this phone's board data |
+| `regdb.bin` | the same | the regulatory database |
+
+The kernel wants ath11k in it for steps 4 and 5 and for `wifi=1`: `kernel/lx/build.sh` before `kernel/build.sh`.
+
+| Boot argument | What it does |
+| --- | --- |
+| `wifi_step=1` | reads only; ends with `wifi: step 1: done` |
+| `wifi_step=2` | the supplies, the PCIe link and the radio's name: `A QCA6390 IS BEHIND THE LINK`; the radio reaches no memory |
+| `wifi_step=3` | the firmware given and started: `THE RADIO'S FIRMWARE RUNS` |
+| `wifi_step=4` | the exchange with it, calibrated and started again: `THE FIRMWARE IS READY for a driver` |
+| `wifi_step=5` | one scan, listening: `THE SCAN HEARD ...`, with channels and strengths and never a name or an address |
+| `wifi=1` | all of it for iOS, beside the system's start; `wifi_mac=` is the radio's address, without which iOS gets no interface |
+
+Every step ends with the radio in reset and the system going on; `wifi_return=1` goes back to the loader instead. Steps wait 2.2 s
+after each thing they announce (`wifi_pause=0`: not). The other PCIe port in use on this phone is the modem's, and is not touched.
 
 ## Where the values come from
 

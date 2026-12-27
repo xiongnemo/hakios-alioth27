@@ -31,7 +31,8 @@ if [ -z "$KERNEL" ] || [ ! -f "$KERNEL" ] || ! command -v qemu-system-aarch64 > 
 	exit 0
 fi
 W=$(mktemp -d)
-trap 'rm -rf "$W"' EXIT
+# QEMU_BOOT_LOGS=DIR keeps the serial log and the shell's answers there (qemu_boot_*.log)
+trap '[ -z "${QEMU_BOOT_LOGS:-}" ] || for l in serial shell; do cp "$W/$l.log" "$QEMU_BOOT_LOGS/qemu_boot_$l.log"; done 2> /dev/null; rm -rf "$W"' EXIT
 failed=0
 check() {
 	local what=$1
@@ -350,7 +351,7 @@ log=$W/serial.log
 shell=$W/shell.log
 # (taken out wherever they came, in the middle of a line typed too: what is left of it is joined up again)
 python3 -c 'import re, sys; text = open(sys.argv[1], "rb").read().replace(b"\r", b"")
-open(sys.argv[2], "wb").write(re.sub(rb"memory: free [^\n]*\(anybody\)\n|net: so far [^\n]*\n", b"", text))' "$log" "$shell"
+open(sys.argv[2], "wb").write(re.sub(rb"memory: free [^\n]*\(anybody\)\n|net: (?:[a-z]+[0-9]+ )?so far [^\n]*\n", b"", text))' "$log" "$shell"
 check "the loader takes the kernel and jumps to it" grep -aq "jumping to" "$log"
 check "the kernel starts and says its version" grep -aq "^Darwin Kernel Version" "$log"
 check "it finds the emulator's board" grep -aq "^board: qemu-virt" "$log"

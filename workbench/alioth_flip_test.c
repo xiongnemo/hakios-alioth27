@@ -9,7 +9,13 @@
 static const struct hakios_board k40 = {
 	.name = "alioth",
 	.soc = "sm8250",
-	.features = HAKIOS_HAS_DISPLAY_SCAN,
+	.features = HAKIOS_HAS_DISPLAY_SCAN | HAKIOS_HAS_ADSP | HAKIOS_HAS_SLPI | HAKIOS_HAS_WIFI_QCA6390,
+	.ipc = { .smem = 0x80900000, .smem_size = 0x00200000 },
+	.rpmh = { .cmd_db = 0x80860000, .cmd_db_size = 0x20000 },
+	.adsp = { .memory = 0x8bb00000, .memory_size = 0x02500000 },
+	.slpi = { .memory = 0x88c00000, .memory_size = 0x02f00000 },
+	.wifi = { .radio_model = 2 },
+	.gpu = { .zap_memory = 0x8681a000, .zap_memory_size = 0x2000 },
 	.display = { .intf = 0x0ae6b800, .scanout_pipe = 0x0ae05000, .ctl0 = 0x0ae02000,
 	             .scanout_flush_bit = 0, .flip_region = 0x2300000 },
 	.backlight = { .type = HAKIOS_BACKLIGHT_DCS, .dsi = 0x0ae94000 },
@@ -107,7 +113,9 @@ test_loader_pool(void)
 {
 #define PREFIX "debug=0x8 lowdma=0xe8000000 lowdma_mb=128 "
 #define CLIENTS "wifi=0 sound=0 adsp=0"
-#define ALLOWED(s) fb_alioth_pool_ok((s), 0xf4000000, 10u << 20)
+#define ALL_ON "wifi=1 adsp=1 sound=4 slpi=1 slpi_step=8 sensors=1"
+#define CHECK_POOL(b, s, base, length, direct) fb_alioth_pool_ok(&(b), s, base, length, direct, (b).gpu.zap_memory, (b).gpu.zap_memory_size)
+#define ALLOWED(s) CHECK_POOL(k40, s, 0xf4000000, 10u << 20, true)
 	assert(ALLOWED(PREFIX CLIENTS));
 	assert(ALLOWED(PREFIX "abc=1 sound=0  adsp=0\twifi=0 wifi_verbose=1"));
 	assert(!ALLOWED(NULL) && !ALLOWED("") && !ALLOWED(CLIENTS));
@@ -115,17 +123,44 @@ test_loader_pool(void)
 	assert(!ALLOWED("debug=0x8 lowdma=0xe8000000 lowdma_mb=64 " CLIENTS));
 	assert(!ALLOWED("debug=0x8 lowdma=0xe0000000 lowdma_mb=128 " CLIENTS));
 	assert(!ALLOWED(PREFIX CLIENTS " lowdma_mb=128"));
-	assert(!ALLOWED(PREFIX "sound=0 adsp=0"));
-	assert(!ALLOWED(PREFIX "wifi=0 sound=1 adsp=0"));
-	assert(!ALLOWED(PREFIX "wifi=0 sound=0 adsp=1"));
-	assert(!ALLOWED(PREFIX CLIENTS " wifi=1"));
-	assert(!ALLOWED(PREFIX CLIENTS " adsp"));
-	assert(!ALLOWED(PREFIX CLIENTS " sound=0"));
-	assert(!fb_alioth_pool_ok(PREFIX CLIENTS, 0xe8000000, FB_ALIOTH_COPY_SIZE));
-	assert(!fb_alioth_pool_ok(PREFIX CLIENTS, 0xf0000000, FB_ALIOTH_COPY_SIZE));
-	assert(!fb_alioth_pool_ok(PREFIX CLIENTS, 0xf2000000, FB_ALIOTH_COPY_SIZE));
-	assert(!fb_alioth_pool_ok(PREFIX CLIENTS, 0xf6000000, FB_ALIOTH_COPY_SIZE));
-	assert(!fb_alioth_pool_ok(PREFIX CLIENTS, 0xf4000000, FB_ALIOTH_COPY_SIZE + 1));
+	assert(!ALLOWED(PREFIX ALL_ON "\t lowdma=0xe8000000"));
+	assert(ALLOWED(PREFIX));
+	assert(ALLOWED(PREFIX ALL_ON));
+	assert(ALLOWED(PREFIX "adsp=1 sound=4 slpi=1 sensors=1 wifi=0"));
+	assert(CHECK_POOL(k40, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, false));
+	const uint64_t wrong[] = { 0xe8000000, 0xf0000000, 0xf2000000, 0xf6000000 };
+	for (unsigned i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+		assert(!CHECK_POOL(k40, PREFIX CLIENTS, wrong[i], FB_ALIOTH_COPY_SIZE, false));
+	}
+	assert(!CHECK_POOL(k40, PREFIX CLIENTS, 0xf4000000, FB_ALIOTH_COPY_SIZE + 1, true));
+
+	struct hakios_board b;
+#define REJECT(field, v) do { b = k40; b.field = (v); assert(!CHECK_POOL(b, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, true)); } while (0)
+	REJECT(name, "other");
+	REJECT(soc, NULL);
+	REJECT(ipc.smem, 0xeddfffff);
+	REJECT(rpmh.cmd_db, 0xefffffff);
+	REJECT(adsp.memory, 0xede00000);
+	REJECT(slpi.memory_size, 0);
+	REJECT(gpu.zap_memory, 0xede00000);
+	REJECT(wifi.radio_model, 0);
+	REJECT(wifi.dsp_memory, 0xede00000);
+	REJECT(features, k40.features | HAKIOS_HAS_WIFI_WCN6750);
+	REJECT(adsp.memory, 0xffffffff);
+#undef REJECT
+	b = k40;
+	b.adsp.memory = FB_ALIOTH_POOL_BASE - b.adsp.memory_size;
+	assert(CHECK_POOL(b, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, true));
+	b.adsp.memory++;
+	assert(!CHECK_POOL(b, PREFIX CLIENTS, 0xf4000000, FB_ALIOTH_COPY_SIZE, true));
+	b = k40;
+	b.slpi.memory = FB_ALIOTH_POOL_BASE + FB_ALIOTH_COPY_SIZE;
+	assert(CHECK_POOL(b, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, false));
+	assert(!CHECK_POOL(b, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, true));
+	assert(fb_alioth_separate(FB_ALIOTH_POOL_END, FB_ALIOTH_POOL_END, 0x1000));
+	assert(!fb_alioth_separate(FB_ALIOTH_POOL_END, ~0ULL - 3, 8));
+	assert(!fb_alioth_separate(FB_ALIOTH_POOL_END, 1, ~0ULL));
+	assert(!fb_alioth_pool_ok(&k40, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, true, 0xee800000, 0x2000));
 	assert(FB_ALIOTH_POOL_BASE + FB_ALIOTH_COPY_SIZE + 4 * FB_ALIOTH_SLOT_SIZE == FB_ALIOTH_POOL_END);
 	assert(!fb_alioth_pool_limit(true, 0) && !fb_alioth_pool_limit(false, ~0ULL));
 	assert(fb_alioth_pool_limit(false, 10u << 20) == 0xee800000);
@@ -136,6 +171,8 @@ test_loader_pool(void)
 		assert(at + FB_ALIOTH_SLOT_SIZE <= fb_alioth_pool_limit(true, FB_ALIOTH_COPY_SIZE));
 		assert(fb_alioth_frame(at + 16384, 828, 1792, 3328, 0x42475241, 0, FB_ALIOTH_SLOT_SIZE - 16384));
 	}
+#undef CHECK_POOL
+#undef ALL_ON
 #undef ALLOWED
 #undef CLIENTS
 #undef PREFIX

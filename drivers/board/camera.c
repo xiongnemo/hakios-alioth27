@@ -4351,11 +4351,96 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/*
+ * Boot-arg alioth_cam_gcc=1 reads the two GCC camera gates on alioth with cam absent or zero.
+ * CAMCC stays unmapped even with both gates on. Behind a closed gate even a read can abort.
+ * Require a single, literal opt-in. Do not accept numbers truncated to 1 by the boot parser.
+ */
+static bool
+alioth_cam_args(const char *args)
+{
+	bool requested = false;
+
+	while (args && *args) {
+		if (*args == ' ' || *args == '\t') {
+			args++;
+			continue;
+		}
+		const char *key = args;
+
+		while (*args && *args != ' ' && *args != '\t' && *args != '=') {
+			args++;
+		}
+		size_t n = (size_t)(args - key);
+		const char *value = args;
+
+		while (*args && *args != ' ' && *args != '\t') {
+			args++;
+		}
+		if (n == sizeof("alioth_cam_gcc") - 1 && !memcmp(key, "alioth_cam_gcc", n)) {
+			if (requested || args - value != 2 || memcmp(value, "=1", 2)) {
+				return false;
+			}
+			requested = true;
+		} else if ((n == 3 && !memcmp(key, "cam", n)) || (n == 8 && !memcmp(key, "cam_fake", n))) {
+			if (args - value != 2 || memcmp(value, "=0", 2)) {
+				return false;
+			}
+		}
+	}
+	return requested;
+}
+
+/* The ARM primitive behind ml_io_map_unmappable, with read-only protection. */
+extern vm_offset_t io_map(vm_map_offset_t, vm_size_t, unsigned int, vm_prot_t, bool);
+
+static void
+alioth_cam_gcc(const struct hakios_board *b)
+{
+	uint32_t ask = 0, mode = 0;
+
+	(void)PE_parse_boot_argn("cam", &mode, sizeof(mode));
+	if (!PE_parse_boot_argn("alioth_cam_gcc", &ask, sizeof(ask)) || ask == 0) {
+		if (mode != 0) {
+			say("camera: alioth capture disabled\n");
+		}
+		return;
+	}
+	if (ask != 1 || mode != 0 || !alioth_cam_args(PE_boot_args()) ||
+	    !b->soc || strcmp(b->soc, "sm8250") || b->clocks.gcc != 0x00100000 ||
+	    (b->features & HAKIOS_HAS_CAMERA_SM7325)) {
+		say("camera: alioth GCC probe refused, no hardware access\n");
+		return;
+	}
+
+	/* Kona GCC_CAMERA_AHB_CBCR and GCC_CAMERA_XO_CBCR, as on the 16.5 port. */
+	const vm_offset_t ahb = b->clocks.gcc + 0xb008;
+	const vm_offset_t xo = b->clocks.gcc + 0xb040;
+	const vm_offset_t page = ahb & ~(vm_offset_t)PAGE_MASK;
+	vm_offset_t map = io_map(page, PAGE_SIZE, VM_WIMG_IO, VM_PROT_READ, true);
+
+	if (!map) {
+		say("camera: alioth GCC map failed, no hardware access\n");
+		return;
+	}
+	uint32_t a = rd(map + (ahb - page));
+	uint32_t x = rd(map + (xo - page));
+
+	ml_io_unmap(map, PAGE_SIZE);
+	say("camera: alioth GCC ahb=%#x xo=%#x both_enabled_and_running=%u CAMCC untouched\n",
+	    a, x, (unsigned)((a & 0x80000001u) == 1 && (x & 0x80000001u) == 1));
+}
+
 void
 hakios_camera_init(void)
 {
 	thread_t thread;
+	const struct hakios_board *b = hakios_board();
 
+	if (b && b->name && !strcmp(b->name, "alioth")) {
+		alioth_cam_gcc(b);
+		return;
+	}
 	if (!PE_parse_boot_argn("cam", &level, sizeof(level)) || level == 0) {
 		return;
 	}

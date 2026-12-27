@@ -948,12 +948,18 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+#include "bt_qca6390.h"
+
 void
 hakios_bt_uart_init(void)
 {
 	int mode = 0;
 	thread_t thread;
 
+	if (hakios_board_has(HAKIOS_HAS_BLUETOOTH_QCA6390)) {
+		bt6390_init();
+		return;
+	}
 	/* boot-arg bt=-1: read and log only; bt=1: power, UART and HCI identification; bt=2: then the controller
 	 * Darwin's (bluetoothd's); bt=0/absent: off. */
 	if (!PE_parse_boot_argn("bt", &mode, sizeof(mode)) || (mode != -1 && mode != 1 && mode != 2)) {

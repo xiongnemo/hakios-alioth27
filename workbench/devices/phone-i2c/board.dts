@@ -3,13 +3,13 @@
 // A test phone whose touch controller is on I2C: a FocalTech chip of the FT5x06 family on two of the SoC's pins,
 // its two supplies RPMh's, on a made-up chip (soc.dtsi beside this file). For the test of that driver
 // (workbench/touch_ft5x06_test.c), its motor's chip an AW8697 (haptic_driver_test.c) and its amplifiers two CS35L41 on an MI2S interface
-// (speaker_cs35l41_test.c, sound_driver_test.c); phone-keys has the same touch controller wired otherwise, and no driver listed for it.
+// (speaker_cs35l41_test.c, sound_driver_test.c), its Wi-Fi radio behind a PCIe port; phone-keys has the same touch controller wired otherwise, and no driver listed for it.
 / {
 	name = "phone-i2c";
 	description = "Test phone, its touch controller on I2C";
 	soc = "soc-i2c";
 
-	features = "touch-ft5x06", "haptic-aw8697", "speaker-cs35l41";
+	features = "touch-ft5x06", "haptic-aw8697", "speaker-cs35l41", "wifi-qca6390";
 
 	backlight {
 		type = "soft";
@@ -48,5 +48,21 @@
 		data-function = <5>;
 		mi2s = <3>;                     // the quaternary: port 0x1006, bit clock 0x106
 		mi2s-line = <0>;
+	};
+
+	// A QCA6390 behind the made-up chip's PCIe port (wifi_qca6390_test.c): five supplies, its files made up
+	wifi {
+		radio-model = <2>;
+		enable = <100>;
+		perst = <101>;
+		clkreq = <102>;
+		wake = <103>;
+		rails = "smpa2", "smpa3", "smpc1", "ldoa3", "ldoa4";
+		rails-mv = <1804 948 1356 1200 880>;
+		firmware = "fw/radio";
+		image = "radio.bin";
+		m3 = "sleep.bin";
+		board-data = "board.elf";
+		regdb = "rules.bin";
 	};
 };

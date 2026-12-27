@@ -1034,6 +1034,7 @@ static const unsigned slpi_types[] = { HAKIOS_MOTION_LIGHT, HAKIOS_MOTION_ACCEL,
 	HAKIOS_MOTION_MAG, HAKIOS_MOTION_PROXIMITY, HAKIOS_MOTION_STEPS, HAKIOS_MOTION_PICKUP };
 #define SLPI_STARTED    3u      /* how many of them, from the first on, this client starts */
 #define SLPI_TYPES (sizeof(slpi_types) / sizeof(slpi_types[0]))
+#define SLPI_ASK_AGAIN 5000000000ull            /* a sensor nobody has named yet is asked for again after so long */
 #define SLPI_STARTED_BITS (1u << HAKIOS_MOTION_LIGHT | 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_GYRO)
 
 /* ssc_owner protects the local port and its lifetime. ssc_lock protects the session and the two motion records.
@@ -1130,6 +1131,7 @@ slpi_names(struct pr r)
 		hub.sensor[s].low = low;
 		hub.sensor[s].high = high;
 		ssc.motion.found |= hub.subscribed & bit;
+		hub.sensor[s].retry = 0;        /* (named: nothing to ask again, it can be started) */
 		return;
 	}
 }
@@ -1239,6 +1241,9 @@ slpi_complete(bool accepted)
 	} else if (hub.pending == MSG_LOOKUP) {
 		hub.subscribed |= bit;
 		if (hub.sensor[s].low | hub.sensor[s].high) ssc.motion.found |= bit;
+		/* not named yet: asked for again in a while. The lookup keeps one question of ours at a time, so the next
+		 * type's took this one's updates away (the K40's light sensor registers after the inertial ones). */
+		else hub.sensor[s].retry = now_ns() + SLPI_ASK_AGAIN;
 	} else if (hub.pending == MSG_DISABLE) {
 		hub.enabled &= ~bit;
 		ssc.motion.streaming &= ~bit;
@@ -1330,7 +1335,7 @@ slpi_next(uint8_t frame[224], uint64_t now)
 		if (!(mask & bit)) {
 			if (!(hub.enabled & bit)) continue;
 			message = MSG_DISABLE;
-		} else if (!(hub.subscribed & bit)) {
+		} else if (!(ssc.motion.found & bit)) {
 			message = MSG_LOOKUP;
 			low = high = SSC_LOOKUP_ID;
 			pb_bytes(&p, 1, kinds[s].type, strlen(kinds[s].type));
@@ -1338,7 +1343,7 @@ slpi_next(uint8_t frame[224], uint64_t now)
 			pb_varint(&p, s != HAKIOS_MOTION_LIGHT);     /* default_only */
 			pb_tag(&p, 3, 0);
 			pb_varint(&p, 1);                           /* register_updates */
-		} else if (!(ssc.motion.found & bit) || (hub.enabled & bit) || slpi.use == HAKIOS_SSC_LOOK) {
+		} else if ((hub.enabled & bit) || slpi.use == HAKIOS_SSC_LOOK) {
 			continue;
 		} else if (s == HAKIOS_MOTION_LIGHT && !slpi.light_hz) {
 			message = MSG_ON_CHANGE;

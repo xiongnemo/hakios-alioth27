@@ -25,6 +25,41 @@ static struct spmi_peripheral pgpio_model;
 static bool arbiter;
 static unsigned accesses;
 
+/* Camera gate observation uses a temporary, read-only IO mapping. */
+typedef uint64_t vm_map_offset_t;
+typedef int vm_prot_t;
+#define VM_WIMG_IO 2
+#define VM_PROT_READ 1
+#define PE_boot_args() boot_args
+static struct {
+	bool watching, fail_map;
+	unsigned maps, unmaps, reads, writes, unexpected;
+	uint32_t ahb, xo;
+} gates;
+#define GCC_TEST_VA 0x40000000ul
+
+vm_offset_t
+io_map(vm_map_offset_t phys, vm_size_t size, unsigned int flags, vm_prot_t prot, bool temporary)
+{
+	gates.maps++;
+	if (!gates.watching || phys != 0x108000 || size != PAGE_SIZE ||
+	    flags != VM_WIMG_IO || prot != VM_PROT_READ || !temporary) {
+		gates.unexpected++;
+		return 0;
+	}
+	return gates.fail_map ? 0 : GCC_TEST_VA;
+}
+
+void
+ml_io_unmap(vm_offset_t addr, vm_size_t size)
+{
+	gates.unmaps++;
+	if (addr != GCC_TEST_VA || size != PAGE_SIZE || gates.reads != 2) {
+		gates.unexpected++;
+	}
+}
+
+
 /* (and camcc, for the scenarios of its registers: memory that keeps what is written, but at one offset) */
 #define CAMCC_AT        0x30000000ul
 static uint32_t camcc_memory[0x10000 / 4];
@@ -96,6 +131,14 @@ uint32_t
 hakios_test_rd(vm_offset_t address)
 {
 	accesses++;
+	if (gates.watching) {
+		unsigned n = gates.reads++;
+
+		if (!gates.maps || gates.unmaps || address != GCC_TEST_VA + (n ? 0x3040 : 0x3008)) {
+			gates.unexpected++;
+		}
+		return n ? gates.xo : gates.ahb;
+	}
 	if (in_camcc(address)) {
 		long at = (long)(address - CAMCC_AT);
 		uint32_t v = camcc_memory[at / 4];
@@ -115,6 +158,10 @@ void
 hakios_test_wr(vm_offset_t address, uint32_t value)
 {
 	accesses++;
+	if (gates.watching) {
+		gates.writes++;
+		return;
+	}
 	if (in_rsc(address)) {
 		rsc_wr((uint32_t)(address - RSC_AT), value);
 		return;
@@ -140,8 +187,16 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		spmi_model_wr(address, value);
 	}
 }
-vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
-vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size __unused, unsigned int flags __unused) { return phys; }
+vm_offset_t
+ml_io_map(vm_offset_t phys, vm_size_t size __unused)
+{
+	if (gates.watching) {
+		gates.unexpected++;
+		return 0;
+	}
+	return phys;
+}
+vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size __unused, unsigned int flags __unused) { return ml_io_map(phys, size); }
 uint64_t kvtophys(vm_offset_t va) { return va; }
 int kmem_alloc(void *map __unused, vm_offset_t *address __unused, vm_size_t size __unused, int flags __unused, int tag __unused) { return 1; }
 void kmem_free(void *map __unused, vm_offset_t address __unused, vm_size_t size __unused) { }
@@ -212,6 +267,60 @@ board_to_change(void)
 }
 
 /* ---- scenarios ---------------------------------------------------------------------------------------- */
+
+static void
+alioth_gates(void)
+{
+	struct hakios_board *b = board_to_change();
+	const char *off[] = {
+		"", "cam=1", "cam=5 cam_fake=1", "alioth_cam_gcc=0", "alioth_cam_gcc=2", "alioth_cam_gcc=1junk",
+		"alioth_cam_gcc=1 cam=2", "cam_fake=1 alioth_cam_gcc=1", "alioth_cam_gcc=1 alioth_cam_gcc=1",
+		"alioth_cam_gcc=4294967297", "cam=0 alioth_cam_gcc=1 cam=5", "alioth_cam_gcc=1 cam",
+	};
+
+	gates.watching = true;
+	boot_args = "alioth_cam_gcc=1";
+	hakios_camera_init();  /* phone-video keeps its own entry point */
+	b->name = "alioth";
+	b->soc = "sm8250";
+	b->clocks.gcc = 0x100000;
+	hakios_camera_init();  /* reject a board still declaring the other camera */
+	b->features &= ~HAKIOS_HAS_CAMERA_SM7325;
+	b->soc = "sm7325";
+	hakios_camera_init();
+	b->soc = "sm8250";
+	b->clocks.gcc = 0;
+	hakios_camera_init();
+	b->clocks.gcc = 0x100000;
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+		boot_args = off[i];
+		hakios_camera_init();
+		hakios_camera_quiesce();
+	}
+	CHECK(gates.maps == 0 && gates.unmaps == 0 && accesses == 0 && !gates.unexpected && !level, "inactive paths touched hardware");
+	boot_args = "cam=0 alioth_cam_gcc=1 cam_fake=0";
+	gates.fail_map = true;
+	hakios_camera_init();
+	CHECK(gates.maps == 1 && gates.unmaps == 0 && !gates.unexpected && accesses == 0 &&
+	    strstr(log_text, "GCC map failed"), "mapping failure");
+	static const uint32_t samples[][2] = { { 0, 1 }, { 1, 0 }, { 0x80000001u, 1 }, { 1, 0x80000001u }, { 3, 1 } };
+
+	for (unsigned i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {
+		memset(&gates, 0, sizeof(gates));
+		gates.watching = true;
+		gates.ahb = samples[i][0];
+		gates.xo = samples[i][1];
+		const char *start = log_text + strlen(log_text);
+
+		boot_args = i ? "cam=0 alioth_cam_gcc=1" : "alioth_cam_gcc=1";
+		hakios_camera_init();
+		hakios_camera_quiesce();
+		CHECK(gates.maps == 1 && gates.unmaps == 1 && gates.reads == 2 && !gates.writes &&
+		    !gates.unexpected && !level, "unexpected MMIO or capture on sample %u", i);
+		CHECK(strstr(start, i == 4 ? "both_enabled_and_running=1 CAMCC untouched" :
+		    "both_enabled_and_running=0 CAMCC untouched"), "incorrect summary: %s", start);
+	}
+}
 
 /* the four sensors of the test phone, as the driver had them in its own table */
 static void
@@ -886,6 +995,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "alioth_gates", alioth_gates },
 		{ "as_before", as_before }, { "pgpio_through_our_channel", pgpio_through_our_channel },
 		{ "pgpio_only_anothers_channel", pgpio_only_anothers_channel }, { "pgpio_five_registers", pgpio_five_registers },
 		{ "pgpio_dropped", pgpio_dropped }, { "pgpio_given_up", pgpio_given_up }, { "unknown_chip", unknown_chip }, { "no_such_clock", no_such_clock }, { "no_sensor", no_sensor },

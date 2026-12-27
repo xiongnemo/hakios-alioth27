@@ -146,7 +146,17 @@ written(uint64_t address)
 	return n;
 }
 
-vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+static unsigned dsp_asked, maps, first_map_after;
+static vm_offset_t fail_map = UINT64_MAX;
+
+vm_offset_t
+ml_io_map(vm_offset_t phys, vm_size_t size __unused)
+{
+	if (maps++ == 0) {
+		first_map_after = dsp_asked;
+	}
+	return phys == fail_map ? 0 : phys;
+}
 
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
@@ -162,8 +172,8 @@ vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; 
 
 enum dsp_answer { DSP_SILENT, DSP_RESULT, DSP_OWN_ANSWER, DSP_ANOTHER_RESULT };
 static struct { bool put; enum dsp_answer how; uint32_t status, word; } dsp_script[16];
-static unsigned dsp_asked;
-static struct { uint32_t opcode, words[4]; } dsp_heard[16];
+static struct { uint32_t opcode, words[12]; } dsp_heard[16];
+static unsigned short_reply;     /* 1-based, zero for none */
 
 /* the next command's answer: as the scenario put it, or "done" when it put none */
 static void
@@ -200,13 +210,13 @@ hakios_adsp_apr(uint8_t service __unused, uint16_t port __unused, uint32_t token
 	case DSP_RESULT:
 	case DSP_ANOTHER_RESULT:
 		answer->opcode = APR_BASIC_RSP_RESULT;
-		answer->length = 8;
+		answer->length = short_reply == n + 1 ? 4 : 8;
 		answer->words[0] = dsp_script[n].how == DSP_ANOTHER_RESULT ? opcode + 1 : opcode;
 		answer->words[1] = dsp_script[n].status;
 		return true;
 	case DSP_OWN_ANSWER:
 		answer->opcode = opcode + 1;    /* (the vote's answer is the request's opcode and one) */
-		answer->length = 4;
+		answer->length = short_reply == n + 1 ? 0 : 4;
 		answer->words[0] = dsp_script[n].word;
 		return true;
 	}
@@ -1163,11 +1173,148 @@ a_read_that_faults(void)
 	CHECK(read_frames(380, RING_FRAMES, &in_order) == 380 && in_order, "the rest the next read's");
 }
 
+/* Run through the real entry point and the generated K40 row. No vote, mapping or write on refusal. */
+static void
+alioth_off(void)
+{
+	static const char *args[] = { "", "mic=0", "mic=2", "mic=3", "mic=4", "mic=99", "mic=1 sound=4" };
+
+	board = "alioth";
+	for (unsigned i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+		boot_args = args[i];
+		hakios_mic_dsp_up();
+		CHECK(level == 0 && fake_threads_started == 0, "no thread for %s", args[i]);
+	}
+	CHECK(logged("only mic=1 with sound=0") && !maps && !dsp_asked && !cell_count, "no activity");
+}
+
+static void
+alioth_bad_wiring(void)
+{
+	board = "alioth";
+	boot_args = "mic=1";
+	const struct hakios_board *real = hakios_board();
+	if (!real) {
+		CHECK(false, "no K40 board");
+		return;
+	}
+	struct hakios_board bad;
+	found = &bad;
+	for (unsigned i = 0; i < 7; i++) {
+		bad = *real;
+		switch (i) {
+		case 0: bad.lpass.tx_swr_hctl = HCTL_REGISTER; break;
+		case 1: bad.pins.tile_ranges = 0; break;
+		case 2: bad.lpass.swr_tx_pins[2] = 14; break;
+		case 3: bad.lpass.tx_swr = SWR; break;
+		case 4: bad.mic.codec_reset = 83; break;
+		case 5: bad.name = "other"; break;
+		case 6: bad.soc = "other"; break;
+		}
+		hakios_mic_dsp_up();
+		CHECK(level == 0 && fake_threads_started == 0, "no thread for bad wiring %u", i);
+	}
+	found = real;
+	CHECK(logged("unsupported TX SoundWire layout") && !maps && !dsp_asked && !cell_count, "no activity");
+}
+
+/* The first two answers grant the votes. The clock requests have ordinary result packets. */
+static void
+alioth_run(void)
+{
+	board = "alioth";
+	boot_args = "adsp=1 battmgr=0 sound=0 mic=1";
+	hakios_mic_dsp_up();
+	EVENTUALLY(logged("mic: done"), 2000, "survey thread finished");
+	hakios_mic_dsp_down();
+	CHECK(!write_count && !core_clock && !npl_clock && !voted[3] && !voted[4], "no writes or outstanding resources");
+}
+
+static void
+alioth_observe(void)
+{
+	dsp_will(DSP_OWN_ANSWER, 0, 11);
+	dsp_will(DSP_OWN_ANSWER, 0, 12);
+	alioth_run();
+	CHECK(logged("alioth: observed") && maps == 5 && first_map_after == 4 && !tx_hctl.base, "only five blocks mapped");
+	CHECK(dsp_asked == 8 && dsp_heard[0].words[0] == 3 && dsp_heard[1].words[0] == 4 &&
+	    dsp_heard[6].words[1] == 12 && dsp_heard[7].words[1] == 11, "votes returned in reverse order");
+	for (unsigned i = 2; i <= 5; i++) {
+		CHECK(dsp_heard[i].opcode == AFE_SVC_CMD_SET_PARAM && dsp_heard[i].words[4] == AFE_MODULE_CLOCK_SET &&
+		    dsp_heard[i].words[8] == (i == 2 || i == 5 ? CLOCK_TX_CORE : CLOCK_TX_NPL) &&
+		    dsp_heard[i].words[9] == 19200000 && dsp_heard[i].words[11] == (i < 4), "clock request %u", i);
+	}
+	/* The entire set of reads, including both reset registers in the south tile. */
+	static const uint64_t expected[] = {
+		0x03220000, 0x03220004, 0x03220008, 0x03220080, 0x03220088, 0x03220090, 0x032200d0, 0x032200d4,
+		0x03370000, 0x03370004, 0x03370080,
+		0x033c0000, 0x033c0004, 0x033c1000, 0x033c1004, 0x033c2000, 0x033c2004, 0x0f520000, 0x0f520004,
+		0x03230000, 0x03230004, 0x03230014, 0x03230100, 0x03230104, 0x03230200, 0x03230500, 0x03230504,
+		0x0323101c, 0x03231044, 0x03231048, 0x0323104c, 0x03231090,
+	};
+	CHECK(cell_count == sizeof(expected) / sizeof(expected[0]), "%u registers read", cell_count);
+	for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+		CHECK(cells[i].address == expected[i], "read %u", i);
+	}
+}
+
+static void
+alioth_short_vote(void)
+{
+	short_reply = 2;
+	dsp_will(DSP_OWN_ANSWER, 0, 11);
+	dsp_will(DSP_OWN_ANSWER, 0, 12);
+	alioth_run();
+	CHECK(!maps && !cell_count && dsp_asked == 3 && dsp_heard[2].words[1] == 11, "only the known handle returned");
+}
+
+static void
+alioth_clock_refused(void)
+{
+	dsp_will(DSP_OWN_ANSWER, 0, 11);
+	dsp_will(DSP_OWN_ANSWER, 0, 12);
+	dsp_will(DSP_RESULT, 3, 0);
+	alioth_run();
+	CHECK(!maps && !cell_count && dsp_asked == 6 && logged("REFUSED"), "no NPL request or MMIO");
+}
+
+static void
+alioth_clock_failure(void)
+{
+	dsp_will(DSP_OWN_ANSWER, 0, 11);
+	dsp_will(DSP_OWN_ANSWER, 0, 12);
+	dsp_will(DSP_RESULT, 0, 0);
+	dsp_will(short_reply ? DSP_RESULT : DSP_SILENT, 0, 0);
+	alioth_run();
+	CHECK(!maps && !cell_count && dsp_asked == 8 && logged("the clocks were not all given"), "no MMIO");
+}
+
+static void
+alioth_short_clock(void)
+{
+	short_reply = 4;
+	alioth_clock_failure();
+}
+
+static void
+alioth_map_failure(void)
+{
+	fail_map = 0x03230000;
+	dsp_will(DSP_OWN_ANSWER, 0, 11);
+	dsp_will(DSP_OWN_ANSWER, 0, 12);
+	alioth_run();
+	CHECK(!cell_count && maps == 5 && dsp_asked == 8 && logged("survey stopped"), "no MMIO on failed mapping");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "nothing_after_the_run_ends", nothing_after_the_run_ends },
+		{ "alioth_off", alioth_off }, { "alioth_bad_wiring", alioth_bad_wiring }, { "alioth_observe", alioth_observe },
+		{ "alioth_short_vote", alioth_short_vote }, { "alioth_clock_refused", alioth_clock_refused },
+		{ "alioth_clock_failure", alioth_clock_failure },
+		{ "alioth_short_clock", alioth_short_clock }, { "alioth_map_failure", alioth_map_failure },
 		{ "the_socs_pins", the_socs_pins }, { "the_socs_hctl", the_socs_hctl },
 		{ "nothing_to_say_again", nothing_to_say_again }, { "the_run_said_again", the_run_said_again },
 		{ "the_latest_lines_said_again", the_latest_lines_said_again }, { "the_dsps_answers", the_dsps_answers },

@@ -5,7 +5,7 @@ A device is described by data, in two files of its package:
 | What | Where | What it says |
 | --- | --- | --- |
 | The **board file** | `NAME/board.dts`, with the phone's README and notes beside it | What the device has: its SoC, the drivers it may start (`features`), its panel's brightness control (`backlight { }`), thermal floors (`thermal { }`), the one partition of its storage that may be written (`storage { }`), its keys, its PMIC's clock, fuel gauge, touch controller, flashlight, vibration motor, motion sensor, speaker amplifiers, microphones' codec, cameras, audio DSP, sensor DSP, GPU, Wi-Fi radio and Bluetooth (`buttons { }`, `rtc { }`, `fuel-gauge { }`, `slpi { }`, `touch { }`, `touch-i2c { }`, `torch { }`, `haptic { }`, `imu { }`, `speaker { }`, `mic { }`, `camera { }` with a `sensor@N { }` table each, `adsp { }`, `gpu { }`, `wifi { }`, `bluetooth { }`, `bt-wcn6750 { }`), what Darwin's interface is told of its screen (`screen { }`), how the loader recognises it (`loader { }`), where its UEFI runs (`uefi { }`), its default boot arguments (`boot { }`). |
-| The **SoC file** | `NAME/soc.dtsi` | Where the blocks of its chip are: the interrupt controller and cores (`platform { }`), clock controllers (`clocks { }`), the DSI controller (`display { }`), its own pins (`pins { }`), the PMIC arbiter (`spmi { }`), its SMMU (`smmu { }`), the camera subsystem's blocks (`camera { }`), the audio subsystem's blocks on the microphones' path (`lpass { }`), the way to its other processors (`ipc { }`), RPMh (`rpmh { }`), the GPU's blocks (`adreno { }`), temperature sensors (`thermal { }`), the CPU frequency block and its groups of cores (`cpufreq { }`), its SCMI performance mailbox (`scmi-perf { }`), and an emulator's virtio transports (`virtio { }`). |
+| The **SoC file** | `NAME/soc.dtsi` | Where the blocks of its chip are: the interrupt controller and cores (`platform { }`), clock controllers (`clocks { }`), the DSI controller (`display { }`), its own pins (`pins { }`), the PMIC arbiter (`spmi { }`), its SMMU (`smmu { }`), the camera subsystem's blocks (`camera { }`), the audio subsystem's blocks on the microphones' path (`lpass { }`), the way to its other processors (`ipc { }`), RPMh (`rpmh { }`), the GPU's blocks (`adreno { }`), temperature sensors (`thermal { }`), the PCIe port a Wi-Fi radio is behind (`pcie { }`), the CPU frequency block and its groups of cores (`cpufreq { }`), its SCMI performance mailbox (`scmi-perf { }`), and an emulator's virtio transports (`virtio { }`). |
 
 `arch/arm64/boot/dts/_template/board.dts` and `arch/arm64/boot/dts/_template/soc.dtsi` explain every key;
 `arch/arm64/boot/dts/_template/README.md` is the form of a package's README, which `tools/boards.py new` copies
@@ -122,6 +122,10 @@ millivolts, and the RF VRM clock name. `bt=-1` inspects first; `bt=1` powers and
 `tools/boards.py new --dts` extracts a Bluetooth child's UART and PMIC/TLMM GPIO references when
 unambiguous. Vendor power nodes without a UART link require manual association; clock votes and
 resource names still need checking against the clock/power drivers. See the template for every key.
+
+The K40 uses `bt-qca6390 { }` with `wifi { }`. Its QUP6 appears on the north tile along with
+BT_EN and the sideband. Compare the shared voltages before listing `bluetooth-qca6390`.
+Keep WLAN_EN separate. A generic `bt=` request leaves this port off.
 
 A WCN6750 wired as redwood's has a driver of its own (feature `bluetooth-wcn6750`, `drivers/board/bt_wcn6750.c`): its
 pins, clock votes and supplies are that phone's, so the board names only where its UART is, `bt-wcn6750 { }` with the

@@ -15,6 +15,7 @@ static bool on_second_bus;
 static struct spmi_peripheral namesake;
 static unsigned namesake_reads;
 static uint32_t engine[0x1000], clocks[0x60000 / 4];
+static unsigned k40_writes;
 static unsigned touches, mappings, unexpected, pmic_reads, tx_commands, read_starts, rpmh_count;
 static unsigned loopbacks, rx_cancels;
 static unsigned rpmh_locks, spmi_locks, lock_at_return, power_steps;
@@ -321,6 +322,7 @@ hakios_test_rd(vm_offset_t address)
 void
 hakios_test_wr(vm_offset_t address, uint32_t value)
 {
+	k40_writes++;
 	touches++;
 	if (address >= b->bluetooth.serial_engine && address < b->bluetooth.serial_engine + 0x4000) {
 		unsigned reg = (unsigned)(address - b->bluetooth.serial_engine);
@@ -524,7 +526,10 @@ static void
 run(void)
 {
 	hakios_bt_uart_init();
-	for (unsigned i = 0; i < 3000 && !logged("bt-uart: done"); i++) {
+	/* tx_timeout exercises eight bounded waits of over 1000 sleeps each.
+	 * A host may round even a 100 us sleep to a full millisecond. */
+	unsigned polls = stuck_tx ? 12000 : 3000;
+	for (unsigned i = 0; i < polls && !logged("bt-uart: done"); i++) {
 		usleep(1000);
 	}
 	CHECK(logged("bt-uart: done"), "worker finished: %s", log_text);
@@ -678,6 +683,41 @@ darwins(void)
 	darwins_turn = false;
 }
 
+static int
+k40_probe(const char *scenario)
+{
+	board = "alioth";
+	b = hakios_board();
+	CHECK(b && b->bluetooth.serial_engine == 0x998000 && b->wifi.enable == 20 && b->bluetooth.enable_gpio == 21,
+	    "K40 QUP6 and distinct enables");
+	bool off = !strcmp(scenario, "k_off");
+	bool missing = !strcmp(scenario, "k_missing");
+	clocks_off_until_voted = !strcmp(scenario, "k_halted");
+	boot_args = off ? "bt=2" : "bt_step=1";
+	tlmm_model_at(0x0f900000);
+	struct resource list[4];
+	empty();
+	for (unsigned i = 0; i < 4; i++) {
+		list[i] = (struct resource){ b->bluetooth.supplies[i], 0x40000 + i * 0x100, NULL, 0 };
+	}
+	slave(0, 4, list, missing ? 3 : 4);
+	hakios_bt_uart_init();
+	if (!off) {
+		for (unsigned i = 0; i < 3000 && !logged("bt6390: step "); i++) {
+			usleep(1000);
+		}
+		CHECK(logged(missing ? "step 1 stopped" : "step 1 done"), "survey result: %s", log_text);
+		CHECK(logged(missing ? "3 of 4" : "4 of 4"), "all rails accounted for");
+		CHECK(logged(clocks_off_until_voted ? "UART skipped" : "UART protocol 2"), "UART read only if clocked");
+		CHECK(logged("pin 21 ") && logged("pin 124 "), "both sideband pins");
+	}
+	hakios_bt_uart_quiesce();
+	CHECK(!off || (!mappings && !touches), "no access without an explicit step");
+	CHECK(!se_reads_off && !k40_writes && !unexpected && !model.elsewhere && !spmi.elsewhere,
+	    "no writes or unexpected reads: %s", log_text);
+	return failures ? 1 : 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -687,7 +727,7 @@ main(int argc, char **argv)
 	    "not_an_event", "darwins", "not_darwins", "firmware", "firmware_elf", "firmware_refused", "firmware_missing", "firmware_rom",
 	    "firmware_junk", "firmware_no_reset",
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
-	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice" };
+	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice", "k_off", "k_halted", "k_idle", "k_missing" };
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			puts(scenarios[i]);
@@ -696,6 +736,7 @@ main(int argc, char **argv)
 	}
 	const char *scenario = argv[1];
 	if (!freopen("/dev/null", "w", stdout)) { return 2; }
+	if (!strncmp(scenario, "k_", 2)) return k40_probe(scenario);
 	if (!strcmp(scenario, "no_feature")) {
 		board = "phone-cmd";
 		boot_args = "bt=1";

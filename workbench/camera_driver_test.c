@@ -70,6 +70,15 @@ struct fake_lock hakios_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
+/* Camera gate observation uses a temporary, read-only IO mapping. */
+typedef uint64_t vm_map_offset_t;
+typedef int vm_prot_t;
+#define VM_WIMG_IO 2
+#define VM_PROT_READ 1
+#define PE_boot_args() boot_args
+vm_offset_t io_map(vm_map_offset_t p __unused, vm_size_t s __unused, unsigned int f __unused,
+    vm_prot_t prot __unused, bool temporary __unused) { abort(); }
+void ml_io_unmap(vm_offset_t addr __unused, vm_size_t size __unused) { abort(); }
 #include "board/camera.c"
 #undef printf
 #include "cmd_db_image.h"               /* (RPMh's database, where the camera's rails are looked up) */

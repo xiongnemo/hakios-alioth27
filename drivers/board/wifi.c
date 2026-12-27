@@ -90,6 +90,9 @@
  * wrong.) The rest of this comment is about the steps one by one, wifi_step=N, which is how
  * all this was found out.
  *
+ * The other radio this brings up, a QCA6390 behind a PCIe port with its firmware's processor on the chip
+ * itself, has steps of its own and nothing of the above but the last: board/wifi_qca6390.h.
+ *
  * More boot-args, for wifi_step=N:
  *   wifi_new=K         steps K and later have not been seen to work (default: the last one)
  *   wifi_pause=MS      how long such a step waits after announcing a group of accesses
@@ -166,6 +169,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/board/input.h>
+#include <sys/board/lx.h>
 #include <sys/board/qrtr.h>
 #include <sys/board/sta.h>
 #include <sys/stat.h>
@@ -330,9 +334,17 @@ static bool whole;                      /* wifi=1: all of it, by itself (see the
 static volatile bool whole_runs;        /* ... and the thread that does it is at work */
 static volatile bool ending;            /* the run ends (hakios_wifi_stop()): no step more is taken, nor the driver kept */
 
+/* the radio behind a PCIe port (board/wifi_qca6390.h, part of this file), where a board has that one */
+static bool on_pcie(void);
+static bool qca_option(const char *name, uint32_t *value);
+static int qca_send(const void *data, uint32_t length);
+static void qca_stop(const char *why);
+static void qca_init(void);
+
 /*
  * A number given to the kernel when it was started; with wifi=1 the ones that stands for are as if
- * given, unless given otherwise (wifi_irq=0: the rings looked at as before).
+ * given, unless given otherwise (wifi_irq=0: the rings looked at as before). A radio on PCIe has its
+ * rings looked at unless wifi_irq=1 is given.
  */
 uint32_t
 hakios_wifi_option(const char *name)
@@ -350,11 +362,14 @@ hakios_wifi_option(const char *name)
 	if (strcmp(name, "wifi_ending") == 0) {
 		return ending;                  /* (for the driver's start: it is cut short, see hakios_wifi_stop()) */
 	}
+	if (on_pcie() && qca_option(name, &value)) {
+		return value;
+	}
 	if (PE_parse_boot_argn(name, &value, sizeof(value))) {
 		return value;
 	}
 	for (unsigned i = 0; whole && i < sizeof(stands_for) / sizeof(stands_for[0]); i++) {
-		if (strcmp(name, stands_for[i].name) == 0) {
+		if (strcmp(name, stands_for[i].name) == 0 && !(on_pcie() && strcmp(name, "wifi_irq") == 0)) {
 			return stands_for[i].value;
 		}
 	}
@@ -2521,7 +2536,8 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	packet->to_node = to_node;
 	packet->to_port = to_port;
 	memcpy(packet + 1, data, length);
-	error = glink_send(packet, (uint32_t)sizeof(*packet) + padded);
+	error = on_pcie() ? qca_send(packet, (uint32_t)sizeof(*packet) + padded) :
+	    glink_send(packet, (uint32_t)sizeof(*packet) + padded);
 	kfree_data(packet, sizeof(*packet) + padded);
 	qrtr_out += error == 0;
 	return error;
@@ -3154,6 +3170,11 @@ step_exchange(void)
 bool
 hakios_wifi_radio_window(uint64_t *physical, uint64_t *size)
 {
+	if (on_pcie()) {
+		*physical = hakios_board()->pcie.bar;
+		*size = 2 * RADIO_WINDOW;
+		return true;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {
 		return false;
 	}
@@ -3372,7 +3393,8 @@ smmu_look(void)
  */
 #define RADIO_ADDRESSES         0xa0000000ull
 #define RADIO_ADDRESSES_SIZE    0x10000000u
-#define RADIO_TABLES            32              /* of 4K: the root, one of the second level, and 2 MB of addresses each other */
+#define RADIO_TABLES            (on_pcie() ? 64u : 32u) /* of 4K: the root, one of the second level, and 2 MB of addresses each other;
+	                                                 * a radio on PCIe is shown 78 MB of them */
 #define RADIO_PTE               (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11) /* a page; for requests of either
 	                                                                                  * privilege; shared, accessed, not
 	                                                                                  * global: Linux's for a device */
@@ -3382,10 +3404,11 @@ smmu_look(void)
 /*
  * Where the radio raises an interrupt by writing (its "MSI"): resource "msi_addr" of the device
  * tree's node for it, a register of the GIC that raises the SPI whose number is written; the
- * node's interrupts are SPI 768..799, so vector v is the GIC's number 800 + v.
+ * node's interrupts are SPI 768..799, so vector v is the GIC's number 800 + v. A radio on PCIe has
+ * the port's place for it (the SoC file's pcie { } msi).
  */
-#define RADIO_MSI_REGISTER      0x17a10040ull
-#define RADIO_FIRST_SPI         768u
+#define RADIO_MSI_REGISTER      (on_pcie() ? (uint64_t)hakios_board()->pcie.msi_register : 0x17a10040ull)
+#define RADIO_FIRST_SPI         (on_pcie() ? hakios_board()->pcie.msi_spi : 768u)
 #define PTE_ADDRESS             0x0000fffffffff000ull
 #define SMMU_SGFSYNR0           0x050
 /* on; faults recorded, no interrupt, and a fault does not hold up the requests after it */
@@ -3705,6 +3728,14 @@ radio_map(uint64_t physical, uint64_t size, uint64_t attributes, unsigned long l
 	lck_mtx_unlock(&hakios_smmu_lock);
 	put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, radio_space.context);
 	put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+	/* (a boot ROM is told the address next, and has it once: waited for, for a radio on PCIe) */
+	for (unsigned us = 0; on_pcie() && (rd(apps_smmu_context.base + SMMU_CB_TLBSTATUS) & 1); us += 10) {
+		if (us >= 100000) {
+			printf("wifi: %u: the SMMU does not finish forgetting old translations\n", step);
+			return false;
+		}
+		spin_us(10);
+	}
 	return true;
 }
 
@@ -3782,6 +3813,13 @@ hakios_wifi_driver_file(const char *name, uint64_t *size)
 	const char *last = strrchr(name, '/');
 
 	last = last == NULL ? name : last + 1;
+	if (on_pcie()) {
+		/* (all in one directory; its firmware is MHI's to give, before the driver: board/wifi_qca6390.h) */
+		const char *own = strcmp(last, "board.bin") == 0 ? hakios_board()->wifi.board_data : strcmp(last, "regdb.bin") == 0 ?
+		    hakios_board()->wifi.regdb : strcmp(last, "m3.bin") == 0 ? hakios_board()->wifi.m3 : NULL;
+
+		return own != NULL ? hakios_image_file(hakios_board()->wifi.firmware, own, size, NULL) : NULL;
+	}
 	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
 		if (strcmp(last, files[i][0]) == 0) {
 			return image_file(files[i][1], size);
@@ -3917,6 +3955,14 @@ hakios_wifi_stop(void)
 	}
 	hakios_apple80211_summary();
 	lck_mtx_lock(&dsp_lock);
+	if (on_pcie()) {
+		qca_stop("the run is about to end");
+		if (whole) {
+			tell("wifi: the radio is off: in reset, off the bus, its context of the SMMU given back\n");
+		}
+		lck_mtx_unlock(&dsp_lock);
+		return;
+	}
 	if (dsp_started && !dirty) {
 		bool down = dsp_shutdown("the run is about to end");
 
@@ -3940,6 +3986,12 @@ void
 hakios_wifi_quiesce(void)
 {
 	hakios_apple80211_summary();           /* (also when the run is ended from the phone: five fingers) */
+	if (on_pcie()) {
+		leaving = true;
+		new_from = ~0u;                 /* (no pauses) */
+		qca_stop("the kernel is on its way back to the loader");
+		return;
+	}
 	if (!dsp_started && !dirty) {
 		/* (with wifi=1 the radio is shown its memory before the DSP is started: a run that ends before that, or whose
 		 * bring-up gave up before it, leaves the mapping -- and the next kernel would find a match for the radio's stream
@@ -4076,6 +4128,10 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/* ---- the radio behind a PCIe port ------------------------------------------------------------------ */
+
+#include "wifi_qca6390.h"
+
 /*
  * Called while the system starts, before there is a root file system. With wifi_step=N the start
  * waits until the steps are over (see hakios_adreno_init()); with wifi=1 it does not.
@@ -4087,6 +4143,10 @@ hakios_wifi_init(void)
 	uint64_t size = 0;
 	thread_t thread;
 
+	if (on_pcie()) {
+		qca_init();
+		return;
+	}
 	PE_parse_boot_argn("wifi_step", &last_step, sizeof(last_step));
 	if (last_step == 0 && (!PE_parse_boot_argn("wifi", &on, sizeof(on)) || on == 0)) {
 		return;
@@ -4102,7 +4162,8 @@ hakios_wifi_init(void)
 			    "it needs a radio\n");
 			printf("wifi: the driver's start returns %d\n", hakios_lx_start());
 		} else {
-			printf("wifi: wifi=1 and wifi_step=N are for a phone whose board.dts lists \"wifi-wcn6750\", and this is not one\n");
+			printf("wifi: wifi=1 and wifi_step=N are for a phone whose board.dts lists \"wifi-wcn6750\" or \"wifi-qca6390\", and "
+			    "this is not one\n");
 		}
 		return;
 	}

@@ -52,12 +52,24 @@ void	 lx_os_wakeup(const void *address);			/* everyone asleep on it */
 void	 lx_os_random(void *buffer, unsigned long size);	/* bytes nobody can guess */
 /* a number given to the kernel when it was started ("wifi_lx=2"); 0 if it was not */
 unsigned lx_os_option(const char *name);
-/* Physical radio model: 0 WCN6750/AHB, 1 WCN6855 HW2.0/PCIe. */
+/* Physical radio model: 0 WCN6750/AHB, 1 WCN6855 HW2.0/PCIe, 2 QCA6390 HW2.0/PCIe. */
+#define LX_RADIO_WCN6750	0
+#define LX_RADIO_WCN6855	1
+#define LX_RADIO_QCA6390	2
 unsigned lx_os_radio_model(void);
 /* a file the driver asks for by the name Linux has for it, in place: 0, or an errno (ENOENT) */
 int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
 /* the processor that runs the radio's firmware: started, and up when this returns; 0 or an errno */
 int	 lx_os_rproc_boot(void);
+/*
+ * A radio on PCIe (LX_RADIO_QCA6390), whose firmware's processor is its own: stopped, the radio in reset (lx_os_rproc_boot()
+ * starts it again, with the memory it had); its registers, already mapped, or NULL while its link is not up; memory its
+ * firmware asks for by type, the same at every start, 0 or an errno; and that the mode "off" is the next thing asked of it.
+ */
+void	 lx_os_rproc_shutdown(void);
+void	*lx_os_radio_registers(unsigned long *size);
+int	 lx_os_radio_firmware_memory(unsigned type, unsigned long size, void **memory, unsigned long long *address);
+void	 lx_os_radio_off_asked(void);
 /* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */
 int	 lx_os_radio_address(unsigned char *address);
 /*

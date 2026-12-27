@@ -2,6 +2,7 @@
 # alioth > Run workflow):
 #   the kernel   kernel/build.sh, linked by theos' cctools as the team links phone kernels
 #                (BUILD/obj/mach.development.bcm2837: it knows the boards whose packages are here, alioth among them)
+#                By hand also with Linux's ath11k in it, unless its input wifi is off (kernel/lx/build.sh)
 #   the loader   arch/arm64/boot/build.sh, with the placeholder identity: there is no iPhone device tree here
 #   the image    tools/image.py build --board alioth --defconfig phone_first: alioth.payload (the loader, the kernel and
 #                the boot arguments, as the phone's UEFI starts them), manifest.json, README.md. No boot.img: the phone's
@@ -16,6 +17,11 @@ name: alioth
 
 on:
   workflow_dispatch:
+    inputs:
+      wifi:
+        description: "Linux's ath11k in the kernel (kernel/lx/build.sh), for wifi=1 and wifi_step=4, 5"
+        type: boolean
+        default: true
   push:
     branches: [alioth]
     paths-ignore: ['**.md']
@@ -143,6 +149,28 @@ jobs:
         run: |
           kernel/build.sh
           file "$XNU_SRC/BUILD/obj/mach.development.bcm2837"
+      # Linux's ath11k and FreeBSD's LinuxKPI under it, from their own releases (kernel/lx/build.sh checks the sums): 400 MB,
+      # kept. Fetched here with retries, which build.sh's own curl does not have.
+      - name: The Wi-Fi driver's sources, from the cache
+        id: lx
+        if: inputs.wifi
+        uses: actions/cache@v5
+        with:
+          path: ~/dl-lx
+          key: lx-linux7014-fbsd151-v1
+      - name: The Wi-Fi driver (kernel/lx/build.sh), and the kernel with it
+        if: inputs.wifi
+        env:
+          TOOLCHAIN: cctools
+        run: |
+          B=$XNUDEPS/build/ath11k; mkdir -p "$B" ~/dl-lx
+          get() { [ -s ~/dl-lx/"$1" ] || curl -fsSL --retry 6 --retry-delay 20 --retry-all-errors -o ~/dl-lx/"$1" "$2"; ln -f ~/dl-lx/"$1" "$B/$1"; }
+          get linux-7.0.14.tar.xz https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.0.14.tar.xz
+          get freebsd-15.1-src.txz https://download.freebsd.org/releases/amd64/15.1-RELEASE/src.txz
+          kernel/lx/build.sh
+          ls -l "$B/out"; kernel/build.sh
+          "$XNU_CLANG_DIR/llvm-nm" "$XNU_SRC/BUILD/obj/mach.development.bcm2837" 2> /dev/null | grep -c -i ath11k ||
+            grep -c -a ath11k "$XNU_SRC/BUILD/obj/mach.development.bcm2837"
       - name: Toolchains, whole
         id: whole
         if: always()
@@ -182,10 +210,12 @@ jobs:
         # still checks the second processor. Every other FAIL, a panic or a test left out fails the step.)
         timeout-minutes: 20
         run: |
-          workbench/qemu_boot_test.sh "$XNU_SRC/BUILD/obj/mach.development.bcm2837" | tee "$RUNNER_TEMP/qemu_boot_test.log" || true
+          QEMU_BOOT_LOGS=$XNUDEPS workbench/qemu_boot_test.sh "$XNU_SRC/BUILD/obj/mach.development.bcm2837" | tee "$RUNNER_TEMP/qemu_boot_test.log" || true
           grep -q '^ok   no panic$' "$RUNNER_TEMP/qemu_boot_test.log"
           ! grep '^FAIL' "$RUNNER_TEMP/qemu_boot_test.log" | grep -v '^FAIL its second processor joins it$'
+      # (a kernel that failed a test in QEMU is kept as well, to look into it: the run is a failure all the same)
       - name: The artifact
+        if: success() || failure()
         run: |
           cp "$XNU_SRC/BUILD/obj/mach.development.bcm2837" arch/arm64/boot/loader.efi "$OUT/"
           mkdir -p "$OUT/boards"
@@ -194,6 +224,7 @@ jobs:
           ls -lR "$OUT"
           df -h / | tail -1
       - uses: actions/upload-artifact@v6
+        if: success() || failure()
         with:
           name: alioth-dev
           path: ${{ env.OUT }}
