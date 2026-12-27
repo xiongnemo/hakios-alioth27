@@ -265,6 +265,15 @@ a texture through successive passes. IDs are texture object serials. Views can h
 do not prove sampling, and encoding order may differ from execution order. Ellipses mark truncated binding
 lists. No pixels are read back.
 
+For an A/B test, use `metal_flow=iconservicesagent` alone, then repeat with
+`metal_aux_zero=iconservicesagent` as well. Both flags must name the same process.
+For passes with a colour target at zero and an RG32Float, RGBA16Float pair at one and two,
+the second run changes only `DontCare` loads of that pair to transparent black clears.
+Keep `metal-aux:` to check that the experiment ran. Bits 1 and 2 of `changed mask`
+identify the affected targets. The first target, explicit loads and clears, and store actions
+are left intact. Compare the same screen crop after each cold boot. This probes dependence
+on unspecified initial contents. A bound target alone does not establish that a shader read it.
+
 For one diagnostic boot, add `metal_color=iconservicesagent` and include `metal-color:` in `keep_words`. The
 value of `metal_color` is a comma-separated list of exact process names. The plug-in logs up to 80 distinct states from the first
 4096 matching draws and dispatches per process. Add `metal_color_match=custom_effect` to narrow it to program

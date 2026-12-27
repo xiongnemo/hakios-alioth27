@@ -3363,7 +3363,7 @@ hm_device_sample_limit(uint32_t chip)
 /* The stage timings follow the plug-in into the console even in apps whose stderr is /dev/null. */
 /* Diagnostics are opt-in by exact process name. Keep them separate: a descriptor label is supplied by the app,
  * while a colour trace needs only the shader entry point and the formats the encoder actually binds. */
-static bool hm_color_on, hm_vertex_log_on, hm_flow_on;
+static bool hm_color_on, hm_vertex_log_on, hm_flow_on, hm_aux_zero;
 static unsigned hm_flow_skip;
 static char hm_color_match[64];
 static enum hm_fb_path { HM_FB_AUTO, HM_FB_SYSMEM, HM_FB_GMEM } hm_fb_path;
@@ -3403,6 +3403,9 @@ hm_color_init(void)
 		hm_flow_on = hm_boot_arg_value("metal_flow=", list, sizeof(list)) &&
 		    strlen(list) < sizeof(list) - 1 && !strcmp(list, name);
 		if (hm_flow_on) {
+			hm_aux_zero = hm_boot_arg_value("metal_aux_zero=", list, sizeof(list)) &&
+			    strlen(list) < sizeof(list) - 1 && !strcmp(list, name);
+			if (hm_aux_zero) hm_print("metal-aux: clearing discarded RG32Float and RGBA16Float auxiliary targets\n");
 			hm_flow_skip = hm_passlog_number("metal_flow_skip=", 0, 100000);
 			hm_print("metal-flow: enabled after %u events (192 at most)\n", hm_flow_skip);
 		}
@@ -8036,6 +8039,30 @@ hm_store_of(MTLRenderPassColorAttachmentDescriptor *c, NSUInteger i, unsigned *s
 	return YES;
 }
 
+/* Diagnostic only. Limit the experiment to the pair of extra targets made
+ * by the icon renderer. Change the private pass copy before deciding which
+ * clears to issue. Leave explicit loads and the caller's descriptors alone. */
+static unsigned
+hm_zero_discarded_aux(struct arcturus_engine_render_pass *pass)
+{
+	unsigned mask = 0;
+
+	if (!pass->color0 || !pass->more[0].texture || !pass->more[1].texture ||
+	    arcturus_engine_texture_format(pass->more[0].texture) != MTLPixelFormatRG32Float ||
+	    arcturus_engine_texture_format(pass->more[1].texture) != MTLPixelFormatRGBA16Float) {
+		return 0;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		struct arcturus_engine_color_attachment *a = &pass->more[i];
+		if (a->load_action == MTLLoadActionDontCare) {
+			a->load_action = MTLLoadActionClear;
+			memset(a->clear_color, 0, sizeof(a->clear_color));
+			mask |= 1u << (i + 1);
+		}
+	}
+	return mask;
+}
+
 static BOOL
 hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pass *pass, ArcturusTexture **texture, char *why, size_t size)
 {
@@ -8202,6 +8229,15 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 	pass->clear_color[1] = clear.green;
 	pass->clear_color[2] = clear.blue;
 	pass->clear_color[3] = clear.alpha;
+	if (hm_aux_zero) {
+		static unsigned count;
+		unsigned mask = hm_zero_discarded_aux(pass);
+		if (mask) {
+			unsigned n = __atomic_add_fetch(&count, 1u, __ATOMIC_RELAXED);
+			if (n <= 4 || (n & (n - 1)) == 0)
+				hm_print("metal-aux: pass %u changed mask=%x\n", n, mask);
+		}
+	}
 	if (depth != nil) {
 		/* the depth attachment: Metal's actions passed through (Unknown, 4, is a store until -setDepthStoreAction: says
 		 * otherwise, as for colour), the clear depth read only for a Clear; arcturus-engine judges the format and size */
