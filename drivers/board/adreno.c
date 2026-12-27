@@ -2782,8 +2782,8 @@ step_core_power(void)
  * written. Like the GMU it reaches memory through the SMMU: stream 0, to which this gives
  * context 0, with tables of ours that hold the ring, the microcode and later what is drawn into.
  * What is written to the core's registers before its processor is started, and in what order,
- * is Linux's a6xx_gpu.c hw_init for this GPU, less what only matters once it draws (clock gating,
- * the protection of registers against user programs' commands, counters).
+ * is Linux's a6xx_gpu.c hw_init for this GPU, with optional K40 clock gating and differences in
+ * the protection of registers against user programs' commands and counters.
  */
 #define CORE_STREAM             0
 #define CORE_MATCH              0
@@ -3613,6 +3613,95 @@ core_protect(void)
 	put(&gpu, "cp_protect", CP_PROTECT(CP_PROTECT_SLOTS - 1), table[count - 1]);
 }
 
+/*
+ * gpu_hwcg_probe=1  alioth checks the two clock controls at startup, with no change even if gpu_hwcg is also set.
+ * gpu_hwcg=1        alioth tries automatic 3D clock gating before the SQE starts (experimental, off by default).
+ *
+ * The SM8250-AC table of the K40 port at 9bba4d7d, hakios.adreno.c,
+ * a650_hwcg (Linux 6.6 a6xx_gpu.c, register numbers from a6xx.xml).
+ * These are GX registers. Their lifetime is one core power cycle. No
+ * change to the GMU power policy, the requested OPP or its protection.
+ */
+#define GMU_GX_SPTPRAC_CLOCK_CONTROL GMU_WORD(0x0080)
+#define A650_RBBM_GATING             0x8aa8aa82u
+static const uint32_t a650_hwcg[][2] = {
+	{ 0x00b0, 0x02222222 }, { 0x00b4, 0x02222220 }, { 0x00b8, 0x00000080 }, { 0x00bc, 0x0000f3cf },  /* SP0 */
+	{ 0x00c0, 0x02222222 }, { 0x00c4, 0x22222222 }, { 0x00c8, 0x22222222 }, { 0x00cc, 0x00022222 },  /* TP0 CNTL..4 */
+	{ 0x00d0, 0x11111111 }, { 0x00d4, 0x11111111 }, { 0x00d8, 0x11111111 }, { 0x00dc, 0x00011111 },  /* TP0 DELAY..4 */
+	{ 0x00e0, 0x77777777 }, { 0x00e4, 0x77777777 }, { 0x00e8, 0x77777777 }, { 0x00ec, 0x00077777 },  /* TP0 HYST..4 */
+	{ 0x00f0, 0x22222222 }, { 0x00f4, 0x01002222 }, { 0x00f8, 0x00002220 }, { 0x0100, 0x00040f00 },  /* RB0, CCU0 */
+	{ 0x0104, 0x25222022 }, { 0x0105, 0x00005555 }, { 0x0106, 0x00000011 }, { 0x0107, 0x00445044 },  /* RAC */
+	{ 0x0108, 0x04222222 }, { 0x0111, 0x00002222 }, { 0x0114, 0x00222222 }, { 0x0117, 0x00000002 },  /* TSE_RAS_RBBM, VFD, GPC, HLSQ_2 */
+	{ 0x011b, 0x00002222 }, { 0x0109, 0x00004000 }, { 0x0112, 0x00002222 }, { 0x0115, 0x00000200 },  /* HLSQ; delays */
+	{ 0x011c, 0x00000000 }, { 0x010a, 0x00000000 }, { 0x0113, 0x00000000 }, { 0x0116, 0x04104004 },  /* delay HLSQ; hysts */
+	{ 0x011d, 0x00000000 }, { 0x0120, 0x00000222 }, { 0x0121, 0x00000111 }, { 0x0122, 0x00000777 },  /* hyst HLSQ; TEX_FCHE */
+	{ 0x010b, 0x22222222 }, { 0x0110, 0x00000004 }, { 0x010f, 0x00000002 }, { 0x0533, 0x00000182 },  /* UCHE; ISDB_CNT */
+	{ 0x0044, 0x00000000 }, { 0x0042, 0x00000000 }, { 0x0118, 0x00000222 }, { 0x0119, 0x00000111 },  /* RAC_THRESHOLD, SP_HYST; GMU_GX */
+	{ 0x011a, 0x00000555 },
+};
+_Static_assert(sizeof(a650_hwcg) / sizeof(a650_hwcg[0]) == 49, "Kona clock table");
+
+static bool
+alioth_clock_gating(void)
+{
+	uint32_t probe = 0, enable = 0;
+	const struct hakios_board *b = hakios_board();
+	if (!GPU_IS_A650 || !alioth_board(b) || !b->soc || strcmp(b->soc, "sm8250") ||
+	    b->gpu.chip_id != 0x06050002 || gpu_profile->chip_id != b->gpu.chip_id) return true;
+	PE_parse_boot_argn("gpu_hwcg_probe", &probe, sizeof(probe));
+	PE_parse_boot_argn("gpu_hwcg", &enable, sizeof(enable));
+	if (!probe && enable != 1) return true;
+
+	/* Only from step_core_start after cx_ready and the GX address-mode
+	 * writes. Never reclock an executing command processor. */
+	if (!core_is_on || !gmu_talks || core_runs || !gpu.base || !gmu.base || !gpucc.base ||
+	    gpu.phys != 0x03d00000 || gmu.phys != 0x03d6a000 ||
+	    !(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) ||
+	    (rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0u)) {
+		hakios_say("gpu-hwcg: refused state\n");
+		return true;
+	}
+	uint32_t old = get(&gpu, "rbbm_clock_cntl", RBBM_CLOCK_CNTL);
+	uint32_t sp = get(&gmu, "gx_sptprac_clock_control", GMU_GX_SPTPRAC_CLOCK_CONTROL);
+	bool ready = old == 0 && (sp & 1u) && sp != ~0u;
+	hakios_say("gpu-hwcg: %s control=%#x sp=%#x ready=%u\n", probe ? "read-only" : "prepare", old, sp, (unsigned)ready);
+	if (probe || !ready) return true;
+
+	/* No logging, waiting or scheduler calls with the shader clock
+	 * stopped. Check the transition first and restore the exact word
+	 * before enabling the global switch. A failed write stops startup. */
+	bool was = quiet;
+	quiet = true;
+	put(&gmu, "SP clock paused", GMU_GX_SPTPRAC_CLOCK_CONTROL, sp & ~1u);
+	hakios_barrier();
+	bool paused = rd(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL) == (sp & ~1u);
+	if (paused) {
+		for (unsigned i = 0; i < sizeof(a650_hwcg) / sizeof(a650_hwcg[0]); i++) {
+			put(&gpu, "A650 gating", GPU_WORD(a650_hwcg[i][0]), a650_hwcg[i][1]);
+		}
+		hakios_barrier();
+	}
+	put(&gmu, "SP clock restored", GMU_GX_SPTPRAC_CLOCK_CONTROL, sp);
+	hakios_barrier();
+	bool restored = rd(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL) == sp;
+	quiet = was;
+	if (!paused || !restored) {
+		hakios_say("gpu-hwcg: FAILED paused=%u restored=%u\n", (unsigned)paused, (unsigned)restored);
+		return false;
+	}
+	put(&gpu, "automatic gating", RBBM_CLOCK_CNTL, A650_RBBM_GATING);
+	hakios_barrier();
+	uint32_t global = rd(gpu.base + RBBM_CLOCK_CNTL), sp0 = rd(gpu.base + GPU_WORD(0x00b0));
+	if (global != A650_RBBM_GATING || sp0 != a650_hwcg[0][1]) {
+		put(&gpu, "restore gating control", RBBM_CLOCK_CNTL, old);
+		hakios_barrier();
+		hakios_say("gpu-hwcg: FAILED control=%#x sp0=%#x rollback=%#x\n", global, sp0, rd(gpu.base + RBBM_CLOCK_CNTL));
+		return false;
+	}
+	hakios_say("gpu-hwcg: applied 49 control=%#x sp0=%#x sp=%#x\n", global, sp0, sp);
+	return true;
+}
+
 static bool
 step_core_start(void)
 {
@@ -3633,6 +3722,7 @@ step_core_start(void)
 	for (unsigned i = 0; i < sizeof(address_modes) / sizeof(address_modes[0]); i++) {
 		put(&gpu, "address mode: 64 bits", GPU_WORD(address_modes[i]), 1);
 	}
+	if (!alioth_clock_gating()) return false;
 	for (unsigned i = 0; i < 4; i++) {
 		put(&gbif, "qsb_side", GBIF_QSB_SIDE0 + 4 * i, 0x00071620);
 	}

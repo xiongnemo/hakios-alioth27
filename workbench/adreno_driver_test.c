@@ -1742,6 +1742,95 @@ rest_fixture(void)
 	observe_read = rest_read;
 }
 
+/* Exercise exactly the register order at the pre-SQE boundary. The host
+ * only models register latches, not the power savings of clock gating. */
+static void
+clock_gate_setup(void)
+{
+	board = "alioth";
+	gpu_profile = adreno_profile_for_board();
+	CHECK(gpu_profile && blocks_of_board(), "K40");
+	gpu.base = gpu.phys;
+	gpucc.base = gpucc.phys;
+	gmu.base = gmu.phys;
+	core_is_on = gmu_talks = true;
+	*reg(gpucc.base + GPUCC_GX_GDSCR) = GDSC_POWER_ON;
+	*reg(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL) = 0x19;
+	boot_args = "gpu_hwcg=1";
+}
+
+static void
+clock_gate_scope(void)
+{
+	clock_gate_setup();
+	boot_args = "";
+	CHECK(alioth_clock_gating() && !write_count && !logged("gpu-hwcg:"), "inert by default");
+	boot_args = "gpu_hwcg=99";
+	CHECK(alioth_clock_gating() && !write_count && !logged("gpu-hwcg:"), "exact argument");
+	boot_args = "gpu_hwcg=1 gpu_hwcg_probe=1";
+	CHECK(alioth_clock_gating() && !write_count && logged("gpu-hwcg: read-only control=0 sp=0x19 ready=1"), "probe wins");
+	boot_args = "gpu_hwcg=1";
+	core_runs = true;
+	CHECK(alioth_clock_gating() && !write_count, "never change a live SQE");
+	core_runs = false;
+	*reg(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) = 0xc0;
+	CHECK(alioth_clock_gating() && !write_count, "no clock");
+	*reg(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) = 0;
+	*reg(gpu.base + RBBM_CLOCK_CNTL) = 12;
+	CHECK(alioth_clock_gating() && !write_count, "respect existing gating");
+	*reg(gpu.base + RBBM_CLOCK_CNTL) = 0;
+	*reg(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL) = 0;
+	CHECK(alioth_clock_gating() && !write_count, "no initial SP clock");
+	*reg(gmu.base + GMU_GX_SPTPRAC_CLOCK_CONTROL) = 0x19;
+	struct hakios_board other = *hakios_board();
+	other.name = "other";
+	found = &other;
+	CHECK(alioth_clock_gating() && !write_count, "same GPU on another board");
+	found = NULL;
+}
+
+static void
+clock_gate_order(void)
+{
+	clock_gate_setup();
+	CHECK(alioth_clock_gating() && write_count == 52 && !quiet && logged("gpu-hwcg: applied 49"), "sequence: %s", log_text);
+	CHECK(writes[0].address == GMU + 0x200 && writes[0].value == 0x18, "only bit 0 paused");
+	for (unsigned n = 0; n < 49; n++) {
+		CHECK(writes[n + 1].address == gpu.base + 4 * a650_hwcg[n][0] && writes[n + 1].value == a650_hwcg[n][1],
+		    "clock configuration %u", n);
+	}
+	CHECK(writes[50].address == GMU + 0x200 && writes[50].value == 0x19, "restored first");
+	CHECK(writes[51].address == gpu.base + 0x2b8 && writes[51].value == 0x8aa8aa82, "global control last");
+	CHECK(*reg(gpu.base + 0x2c0) == 0x02222222 && *reg(gpu.base + 0x468) == 0x555, "SP and GX");
+	CHECK(alioth_clock_gating() && write_count == 52, "no double programming");
+}
+
+static unsigned gate_bad;
+static void
+clock_gate_fault(vm_offset_t address, uint32_t value)
+{
+	if (write_count == gate_bad) *reg(address) = value ^ 1;
+}
+
+static void
+clock_gate_faults(void)
+{
+	clock_gate_setup();
+	observe_write = clock_gate_fault;
+	gate_bad = 1;
+	CHECK(!alioth_clock_gating() && write_count == 2 && !quiet && *reg(GMU + 0x200) == 0x19, "no table without pause");
+	write_count = 0;
+	gate_bad = 51;
+	CHECK(!alioth_clock_gating() && write_count == 51 && !quiet && !*reg(gpu.base + 0x2b8), "restore failed, no master");
+	write_count = 0;
+	*reg(GMU + 0x200) = 0x19;
+	gate_bad = 52;
+	CHECK(!alioth_clock_gating() && write_count == 53 && !*reg(gpu.base + 0x2b8), "master rollback");
+	write_count = 0;
+	gate_bad = 2;
+	CHECK(!alioth_clock_gating() && write_count == 53 && !*reg(gpu.base + 0x2b8), "SP0 rollback");
+}
+
 static void
 gpu_rest_snapshots(void)
 {
@@ -2934,6 +3023,7 @@ main(int argc, char **argv)
 		{ "map_table_limit", map_table_limit }, { "map_failure_reasons", map_failure_reasons },
 		{ "gpu_health", gpu_health },
 		{ "gpu_opp_replies", gpu_opp_replies }, { "gpu_opp_record", gpu_opp_record },
+		{ "clock_gate_scope", clock_gate_scope }, { "clock_gate_order", clock_gate_order }, { "clock_gate_faults", clock_gate_faults },
 		{ "gpu_rest_inert", gpu_rest_inert }, { "gpu_rest_snapshots", gpu_rest_snapshots },
 		{ "gpu_hfi_preflight", gpu_hfi_preflight }, { "gpu_hfi_watch_off", gpu_hfi_watch_off },
 		{ "hfi_repeat_ok", hfi_repeat_ok }, { "hfi_repeat_late", hfi_repeat_late },
