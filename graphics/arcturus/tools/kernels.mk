@@ -107,9 +107,8 @@ IR3_COMPILER_LINK_ARGS = $(shell grep -s -m1 -A4 '^build src/gallium/drivers/fre
 	| grep -m1 ' LINK_ARGS = ' | sed 's/^ LINK_ARGS = //')
 KERNEL_LL        = $(wildcard tools/kernels/*.ll)
 KERNEL_BC        = $(patsubst tools/kernels/%.ll,out/host/kernels/%.bc,$(KERNEL_LL))
-# These three inputs form one program. Only the linked-stage test has
-# the symbol table and constants needed to compile them together.
-LINK_SCOPE_LL    = $(addprefix tools/kernels/linked_fc_,fs.ll green.ll blue.ll)
+# Only the linked-stage tests supply the matching symbols and function constants.
+LINK_SCOPE_LL    = $(addprefix tools/kernels/linked_,fc_fs.ll fc_green.ll fc_blue.ll bridge.ll external.ll)
 # Packing runs in the driver's compiler before ir3. The standalone fixture writer has no such pass.
 # Likewise, the driver's barrier-local lowering is absent in the fixture writer.
 # LOD-only texture classes come from reflection in the driver.

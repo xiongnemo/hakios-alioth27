@@ -6778,7 +6778,7 @@ linked_prepare_all(struct air_ctx *c)
    c->linked = rzalloc_array(c->mem_ctx, struct linked_fn, n);
    for (unsigned i = 0; i < n; i++) {
       const struct air_stitch_function *src = &c->options->linked[i];
-      struct linked_fn *lf = &c->linked[c->num_linked];
+      struct linked_fn *lf = &c->linked[i];
       const char *why = NULL;
       lf->name = src->name;
       lf->m = air_module_read(c->mem_ctx, src->bitcode, src->size, &why);
@@ -6788,6 +6788,43 @@ linked_prepare_all(struct air_ctx *c)
       if (!lf->f)
          return air_error(c, "linked: %s is not an air.visible function of its module, so "
                              "nothing can call it", src->name ? src->name : "?");
+   }
+
+   /* A library may offer hundreds of visible functions. Each module's
+    * private globals belong to that module. Running all their initializers
+    * can drag a completely unrelated binding into the entry. Validate all
+    * modules above, then follow named references, including nested ones.
+    * Match the first definition just as translate_callee does. */
+   bool *needed = rzalloc_array(c->mem_ctx, bool, n);
+   unsigned *queue = ralloc_array(c->mem_ctx, unsigned, n);
+   size_t count = 0;
+   for (size_t at = 0; at <= count; at++) {
+      const struct air_module *m = at ? c->linked[queue[at - 1]].m : c->m;
+      const struct air_named_md *refs = named_md(m, "air.visible_function_references");
+      for (unsigned j = 0; refs && j < refs->num_ops; j++) {
+         const struct air_md *ref = refs->ops[j];
+         if (!ref || ref->kind != AIR_MD_NODE || ref->num_ops < 3)
+            continue;
+         const char *name = air_md_string(ref->ops[2]);
+         for (unsigned i = 0; name && i < n; i++) {
+            if (!c->linked[i].name || strcmp(name, c->linked[i].name))
+               continue;
+            if (!needed[i]) {
+               needed[i] = true;
+               queue[count++] = i;
+            }
+            break;
+         }
+      }
+   }
+
+   /* Keep the original indices for linked constant scopes and diagnostics. */
+   for (unsigned i = 0; i < n; i++) {
+      if (!needed[i]) {
+         c->num_linked++;
+         continue;
+      }
+      struct linked_fn *lf = &c->linked[i];
       const struct air_module *saved_m = c->m;
       struct air_global_plan *saved_plan = c->global_plan;
       c->m = lf->m;

@@ -2067,6 +2067,31 @@ TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
     }
 }
 
+TEST(only_referenced_visible_functions_contribute_their_initializers) {
+    if (!hasCompiler()) return;
+    const auto fs = bitcodeOf("linked_fs"), bridge = bitcodeOf("linked_bridge");
+    const auto leaf = bitcodeOf("linked_fn"), external = bitcodeOf("linked_external");
+    CHECK(!fs.empty() && !bridge.empty() && !leaf.empty() && !external.empty());
+    if (fs.empty() || bridge.empty() || leaf.empty() || external.empty()) return;
+
+    std::string why;
+    {
+        // The entry calls custom_fn, which calls nested. List the leaf first.
+        LinkedScope scope({LinkedFunction{"other", external}, LinkedFunction{"nested", leaf},
+                           LinkedFunction{"custom_fn", bridge}});
+        auto stage = compileStage(fs.data(), fs.size(), &why);
+        if (!stage) std::printf("       %s\n", why.c_str());
+        CHECK(stage != nullptr);
+    }
+    {
+        // Put the same bad binding two calls away. It must now be diagnosed.
+        LinkedScope scope({LinkedFunction{"nested", external}, LinkedFunction{"custom_fn", bridge}});
+        why.clear();
+        CHECK(compileStage(fs.data(), fs.size(), &why) == nullptr);
+        CHECK(why.find("externally initialized") != std::string::npos);
+    }
+}
+
 // The fragment entry sets red and the two linked functions set green and blue, each from its own index 0.
 // Alpha reports whether green was supplied. All four channels fold to exact binary fractions.
 TEST(linked_scope_separates_entry_and_visible_constants_in_both_stage_caches) {
