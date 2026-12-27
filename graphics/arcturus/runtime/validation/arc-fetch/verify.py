@@ -11,7 +11,11 @@ LAYERS = (("pack10", 130), ("to8", 96), ("relay8", 128), ("alpha-over", 130), ("
 SECTIONS = ("--- kept lines ", "--- end of kept lines ", "--- kernel message buffer ")
 
 
-def expected_lines(switch=False, layers=False, alpha_view=False, coverage=False, prim_order=False):
+def expected_lines(switch=False, layers=False, alpha_view=False, coverage=False, prim_order=False, winding=False):
+    if winding:
+        return ["begin winding", "PASS setup Adreno 650 Arcturus",
+                *(f"PASS case=winding-{layout}-{turn}-{front} bad=0,0,0 pixels=65426"
+                  for layout in ("rg", "mrt") for front in ("cw", "ccw") for turn in ("plain", "turned")), "PASS done cases=8/8"]
     if prim_order:
         return ["begin prim-order", "PASS setup Adreno 650 Arcturus",
                 *(f"PASS case=order-{name} inst={inst} layers=4 targets={3 if name == 'mrt' else 1} bad=0,0,0 pixels=65536"
@@ -253,11 +257,13 @@ def check_coverage(text, pid):
     return None
 
 
-def order_records():
+def order_records(winding=False):
     # Source arguments order A,C,B, so the fetch slots for outputs A,B,C are 0,2,1.
-    for i, label in enumerate(("rg", "rg", "h", "h", "mrt", "mrt"), 1):
+    labels = ("rg",)*4 + ("mrt",)*4 if winding else ("rg", "rg", "h", "h", "mrt", "mrt")
+    stem = "arc_wind" if winding else "arc_order"
+    for i, label in enumerate(labels, 1):
         mask = 7 if label == "mrt" else 1
-        message = f"metal-flow: {i} e{i} draw arc_order_v+arc_order_{label} writes={mask} reads={mask}"
+        message = f"metal-flow: {i} e{i} draw {stem}_v+{stem}_{label} writes={mask} reads={mask}"
         for slot, fetch in enumerate((1, 4, 2) if label == "mrt" else (1,)):
             rg = label == "rg" or slot == 1
             fmt = "105:RG32Float/rgb1" if rg else "115:RGBA16Float/rgba"
@@ -266,9 +272,9 @@ def order_records():
         yield message
 
 
-def check_prim_order(text, pid):
+def check_prim_order(text, pid, winding=False):
     prefix = f"ArcturusEngine[ArcFetch {pid}]: "
-    expected = list(order_records())
+    expected = list(order_records(winding))
     options, heads, seen = set(), set(), {}
     last = -1
     for line in text.splitlines():
@@ -291,7 +297,8 @@ def check_prim_order(text, pid):
         if j <= last or seen.setdefault(j, serials) != serials:
             return "duplicate, misplaced or conflicting draw"
         last = j
-    if len(seen) != 6 or any(seen[i] != seen[i+1] for i in (0, 2, 4)):
+    group = 4 if winding else 2
+    if len(seen) != len(expected) or any(seen[i] != seen[i - i % group] for i in range(len(expected))):
         return "missing primitive draw or changed attachment"
     sysmem = options == {"sysmem only"} and r"0 binning=0 min_draws=\d+"
     gmem = options == {"GMEM wherever eligible (no threshold or tuner)"} and r"1 binning=[01] min_draws=0"
@@ -300,11 +307,11 @@ def check_prim_order(text, pid):
     return None
 
 
-def check(text, route=False, switch=False, layers=False, alpha_view=False, coverage=False, prim_order=False):
+def check(text, route=False, switch=False, layers=False, alpha_view=False, coverage=False, prim_order=False, winding=False):
     # A wrapped main ring and the separately kept section can overlap.
     # Each section must be a strictly ordered subsequence from the same
     # process. An explicit failure always rejects the whole run.
-    expected = expected_lines(switch, layers, alpha_view, coverage, prim_order)
+    expected = expected_lines(switch, layers, alpha_view, coverage, prim_order, winding)
     seen, pid, boot, last = set(), None, False, -1
     for line in text.splitlines():
         if line.startswith("== XNULOADER run"):
@@ -331,8 +338,8 @@ def check(text, route=False, switch=False, layers=False, alpha_view=False, cover
         last = index
     if len(seen) != len(expected):
         return "missing ArcFetch results"
-    if prim_order:
-        return check_prim_order(text, pid) if route else None
+    if prim_order or winding:
+        return check_prim_order(text, pid, winding) if route else None
     if coverage:
         return check_coverage(text, pid) if route else None
     if alpha_view:
@@ -371,6 +378,25 @@ def self_test():
                     trace.replace(draws[0], draws[1]), trace.replace(draws[-1], ""), trace.replace("65536", "1")):
             if not check(bad, route=True, prim_order=True):
                 raise AssertionError("accepted invalid primitive order")
+
+    fan = ["ArcFetch[55] " + line for line in expected_lines(winding=True)]
+    fan += [prefix + "metal-color: this process uses GMEM wherever eligible (no threshold or tuner)",
+            prefix + "first command buffer: gmem=1 binning=1 min_draws=0"]
+    for line in order_records(winding=True):
+        for i in range(3):
+            line = line.replace("#id", f"#{i+1}", 1)
+        fan.append(prefix + line)
+    trace = "\n".join(fan)
+    for sample in (trace, trace + "\n--- kept lines (ArcFetch) ---\n" + trace):
+        problem = check(sample, route=True, winding=True)
+        if problem:
+            raise AssertionError(problem)
+    for bad in (trace.replace("65426", "65425", 1), trace.replace("bad=0,0,0", "bad=0,0,1", 1),
+                trace.replace("load=2", "load=1", 1), trace.replace(fan[-1], fan[-1].replace("#3", "#4")),
+                trace.replace("turned-cw", "plain-cw", 1), trace.replace(fan[5], ""), trace.replace(fan[-2], ""),
+                trace + "\nArcFetch[55] FAIL done cases=7/8"):
+        if not check(bad, route=True, winding=True):
+            raise AssertionError("accepted invalid winding evidence")
 
     good = ["ArcFetch[9] " + s for s in expected_lines()]
     keep = ["--- kept lines (test) ---"]
@@ -512,6 +538,7 @@ if __name__ == "__main__":
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--route", action="store_true", help="also require the recorded attachment masks and fetch slots")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--winding", action="store_true", help="check the eight indexed fan draws")
     modes.add_argument("--prim-order", action="store_true", help="check six single-draw primitive ordering trials")
     modes.add_argument("--coverage", action="store_true", help="RG32 mask, discard and colour multiplication")
     modes.add_argument("--alpha-view", action="store_true", help="R8 draw and A8 view against both direct formats")
@@ -525,7 +552,7 @@ if __name__ == "__main__":
         if args.self_test:
             raise SystemExit(0)
         parser.error("provide a loader log or --self-test")
-    problem = check(args.log.read_text(encoding="utf-8", errors="replace"), args.route, args.switch, args.layers, args.alpha_view, args.coverage, args.prim_order)
+    problem = check(args.log.read_text(encoding="utf-8", errors="replace"), args.route, args.switch, args.layers, args.alpha_view, args.coverage, args.prim_order, args.winding)
     if problem:
         raise SystemExit(problem)
     summary = "twelve cases and mask transitions" if args.switch else "eight cases"
@@ -533,6 +560,8 @@ if __name__ == "__main__":
         summary = "four alpha-view cases"
     if args.prim_order:
         summary = "six primitive-order cases"
+    if args.winding:
+        summary = "eight winding cases"
     if args.coverage:
         summary = "five coverage cases"
     if args.layers:

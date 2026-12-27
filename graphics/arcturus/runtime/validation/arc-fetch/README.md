@@ -258,3 +258,11 @@ it faces back, through programmable blending: what the fan covers outside the sh
 told its triangle's side. The draw is made as RenderBox's path fill makes it (a 16-bit vertex id over one index buffer, 21
 segments an instance). Two target layouts, both contours' directions, both `setFrontFacingWinding:` values: 8 cases, every
 pixel but those within 1/50 pixel of an edge. `test_winding.c` checks the reference itself against the even-odd rule.
+
+Run with `metal_flow=ArcFetch` and either `metal_fb=sysmem:ArcFetch` or
+`metal_fb=gmem:ArcFetch`. Keep `ArcFetch,metal-flow:,metal-color:` and use
+`python3 verify.py --winding --route RUN.log`. Each of the eight cases checks
+65,426 pixel centres per attachment. Route checking also verifies the process
+policy, the first command buffer and reuse of each set of attachments across
+all four directions. The selected policy alone cannot confirm where every
+individual pass ran.
