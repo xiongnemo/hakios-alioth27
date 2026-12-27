@@ -22,7 +22,7 @@
 	// ddr-rpmh: with cpufreq=1 the memory's vote at its most, as the 16.5 port casts it on this phone (ddr=0: not).
 	features = "buttons-pmic", "touch-ft3658u", "gpu-a660", "display-scan", "cpufreq-epss", "ddr-rpmh",
 	           "battery-fg-gen4", "slpi", "haptic-aw8697",
-	           "adsp", "speaker-cs35l41";
+	           "adsp", "speaker-cs35l41", "wifi-qca6390";
 
 	screen {
 		statusbar-leading-shift = <0>;
@@ -112,6 +112,25 @@
 		memory = <0x8bb00000>;
 		memory-size = <0x02500000>;
 		glink-queue = <0x4000>;         // (without it the DSP came up and GLINK did not: 2026-12-27)
+	};
+
+	// The Wi-Fi radio, a QCA6390 behind the first PCIe port (qcom,cnss-qca6390; soc.dtsi, pcie { }), as the 16.5 port drives it
+	// on this phone. Off unless wifi_step=N or wifi=1 asks (board/wifi_qca6390.h). Its files are the phone's own, in the small
+	// image's fw/qca6390/ (never published): README.md names them.
+	wifi {
+		radio-model = <2>;
+		enable = <20>;                  // wlan-en-gpio
+		perst = <79>;                   // the port's perst-gpio, its clock request and its wake-gpio
+		clkreq = <80>;
+		wake = <81>;
+		// vdd-wlan-io, -aon and -dig, -rfa1, -rfa2, and the port's vreg-1p8 (1.2 V, whatever its name) and vreg-0p9
+		rails = "smpa4", "smpa6", "smpa5", "smpc8", "ldoa9", "ldoa5";
+		rails-mv = <1800 950 1900 1350 1200 880>;
+		firmware = "fw/qca6390";
+		image = "amss20.bin";
+		m3 = "m3.bin";
+		board-data = "bd_k11a.elf";
+		regdb = "regdb.bin";
 	};
 
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
