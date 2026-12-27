@@ -19,7 +19,9 @@
  * screen dims and goes dark some ten seconds after the last touch. On this phone that came seconds after
  * the first frame (the user interface takes minutes to come up), and the panel cannot really dim. Every
  * timeout of -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer:
- * the screen stays lit until the side button turns it off.
+ * the screen stays lit until the side button turns it off. With the boot-arg idle_timer=1, for a phone whose panel does
+ * dim and go dark (backlight=2), they are Darwin's own, but for the two minutes after SpringBoard has started: the lock
+ * screen dims and sleeps by itself, and its moving text no longer keeps the GPU at work on a table.
  *
  * The panel follows the display mode as well, through the kernel's backlight (hw.backlight.power,
  * Documentation/backlight.md): a mode named Off makes the panel dark when its ramp is over, one with Dim in
@@ -39,6 +41,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef void (*transition_fn)(id, SEL, long long, double, id);
@@ -51,6 +54,9 @@ typedef CFStringRef (*mode_name_fn)(long long);
 static transition_fn original_transition;
 static mode_name_fn mode_name;
 static bool trace;
+static bool idle_as_darwin;             /* idle_timer=1 */
+static double loaded_at;                /* seconds, CLOCK_MONOTONIC */
+#define STARTING        120.0           /* the user interface takes this long to be usable */
 static timeout_fn original_timeout;
 static SEL complete_sel;
 
@@ -229,11 +235,27 @@ mode_name_init(void)
 }
 
 static double
+seconds(void)
+{
+	struct timespec t = { 0, 0 };
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static double
 timeout(id self, SEL selector, double base)
 {
-	double t = original_timeout(self, selector, base);
+	double t = original_timeout(self, selector, base), up;
 
-	return t > 0 ? t + 24 * 60 * 60 : t;
+	if (t <= 0) {
+		return t;
+	}
+	if (!idle_as_darwin) {
+		return t + 24 * 60 * 60;
+	}
+	up = seconds() - loaded_at;
+	return up < STARTING ? t + (STARTING - up) : t;
 }
 
 static void
@@ -241,8 +263,14 @@ idle_timer_init(void)
 {
 	Class timer = objc_getClass("SBBacklightIdleTimer");
 	Method m = timer ? class_getInstanceMethod(timer, sel_registerName("_effectiveTimeoutForBaseTimeout:")) : NULL;
-	char types[32] = "?", line[160];
+	char types[32] = "?", line[160], arguments[1024];
+	size_t size = sizeof(arguments);
 
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		arguments[sizeof(arguments) - 1] = '\0';
+		idle_as_darwin = strstr(arguments, " idle_timer=1") != NULL;
+	}
+	loaded_at = seconds();
 	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "d@:d") != 0) {
 		snprintf(line, sizeof(line), "hakios: SpringBoard: no -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (%s); idle timer left alone\n", types);
 		say(line);
@@ -250,7 +278,8 @@ idle_timer_init(void)
 	}
 	original_timeout = (timeout_fn)method_getImplementation(m);     /* (kept before ours can be called) */
 	method_setImplementation(m, (IMP)timeout);
-	say("hakios: SpringBoard: the idle timer dims and sleeps a day later\n");
+	say(idle_as_darwin ? "hakios: SpringBoard: the idle timer dims and sleeps as Darwin asks, from two minutes on (idle_timer=1)\n" :
+	    "hakios: SpringBoard: the idle timer dims and sleeps a day later\n");
 }
 
 __attribute__((constructor)) static void
