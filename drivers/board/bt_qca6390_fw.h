@@ -266,8 +266,8 @@ bt6390_firmware(uint16_t cold_subversion)
 	uint8_t e[258];
 	uint64_t plen = 0, nlen = 0;
 	int pd = -1, nd = -1;
-	unsigned baud = 115200;
-	/* Boot-arg bt_baud=921600 runs the K40 Bluetooth UART at that rate, with flow control, from the firmware download on (default 115200, 3000000 for bt_step=5 only). */
+	unsigned baud = bt6390_handoff ? 921600 : 115200;
+	/* Boot-arg bt_baud=921600 with bt_step=5 runs alioth's Bluetooth UART at that rate, with flow control, from the firmware download on (115200 by default there; 3000000 is untried). */
 	PE_parse_boot_argn("bt_baud", &baud, sizeof(baud));
 	const struct bt6390_line *line = bt6390_line_for(baud);
 	if (baud != 115200 && !line) {

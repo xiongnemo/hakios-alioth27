@@ -50,18 +50,20 @@ For the experimental handoff use the same local small image, containing both `fw
 and `fw/qca6390-bt/htnv20.bin` from the phone. Keep the system's bluetoothd and BlueTool jobs, the
 BlueTool library from `darwin/userland/root26-darwin.sh` and the default H4BC transport. Leave
 `bt_step` and `wifi_step` out. `bt=1` alone checks the loader identity without accessing the hardware.
-The full trial requires all of these arguments.
+One argument asks for it.
 
 ```
-bt=2 bt_handoff=1 bt_rx_byte=1 touchscreen=0 wifi=0
+bt=2
 ```
 
-With `bt_shared=1` as well, `touchscreen=1` and `wifi=1` may stay: these drivers change the clock controller's vote
+The touch screen and Wi-Fi may stay on (`bt_shared=0` refuses to start beside them): these drivers change the clock controller's vote
 register under one lock and count who holds its shared bits (`drivers/board/gcc_votes.h`). Seen on the phone on
 28 December 2026: registered, both H4BC lines, bluetoothd one process to the end, Settings says On, no packet
 dropped. The K40's read does not take the cancel before the hand-over and is aborted, which the log says.
 
-The physical UART stays at 115200. The driver sets tag 2 in a private RAM copy to the loader's Bluetooth
+The physical UART goes to 921600 once the ROM is identified (vendor command 0xfc48, code 10; what was sent while the
+two ends differed is dropped: 7 bytes on the phone), as the 16.5 port runs it; `bt_baud=115200` leaves it at the ROM's
+speed. The driver sets tag 2 in a private RAM copy to the loader's Bluetooth
 address and verifies the controller reports that same address. The hardware flow control, in-band wake
 acknowledgement and patched version must all work before registration. `bt_fw=0` is rejected. A successful
 registration sets `kern.hakios.bt_state` to 2 for BlueTool. Check separately for `bt: H4BC socket connected`,

@@ -60,12 +60,13 @@ bt6390_host_or_step(void (*step_init)(void), void (*host_init)(void))
 	if (mode == 1) {
 		hakios_say("bt6390: H4BC /chosen identity=%s (read only, no controller handoff)\n", bt6390_loader_identity(NULL));
 	} else if (mode == 2) {
-		int allow = 0;
-		/* Boot-arg bt_handoff=1 with bt=2 opts into the alioth firmware and H4BC trial, requiring bt_rx_byte=1 touchscreen=0 wifi=0 and no bt_step or wifi_step. */
-		if (PE_parse_boot_argn("bt_handoff", &allow, sizeof(allow)) && allow == 1) {
+		int allow = 1;
+		/* Boot-arg bt_handoff=0 with bt=2 on alioth: the controller is not started and not handed to iOS (by default it is; not with bt_step or wifi_step). */
+		PE_parse_boot_argn("bt_handoff", &allow, sizeof(allow));
+		if (allow == 1) {
 			host_init();
 		} else {
-			hakios_say("bt6390: bt=2 unavailable without bt_handoff=1, no controller handoff\n");
+			hakios_say("bt6390: bt_handoff=0, no controller handoff\n");
 		}
 	}
 }

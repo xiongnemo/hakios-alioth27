@@ -1214,7 +1214,7 @@ k40_probe(const char *scenario)
 	bool off = !strcmp(scenario, "k_off") || !strcmp(scenario, "k_invalid");
 	bool missing = !strcmp(scenario, "k_missing") || !strcmp(scenario, "k_rom_missing");
 	clocks_off_until_voted = writes || !strcmp(scenario, "k_halted");
-	boot_args = !strcmp(scenario, "k_invalid") ? "bt_step=6 touchscreen=0 wifi=0" : off ? "bt=2" : touch ? "bt_step=3 touchscreen=1 wifi=0" : wifi ? "bt_step=2 touchscreen=0 wifi=1" :
+	boot_args = !strcmp(scenario, "k_invalid") ? "bt_step=6 touchscreen=0 wifi=0" : off ? "bt=2 bt_handoff=0" : touch ? "bt_step=3 touchscreen=1 wifi=0" : wifi ? "bt_step=2 touchscreen=0 wifi=1" :
 	    pci ? "bt_step=2 touchscreen=0 wifi=0 wifi_step=2" : implicit ? "bt_step=2" :
 	    k_byte ? "bt_step=4 touchscreen=0 wifi=0 bt_rx_byte=1" : rom ? "bt_step=4 touchscreen=0 wifi=0" : loop ? "bt_step=3 touchscreen=0 wifi=0" : writes ? "bt_step=2 touchscreen=0 wifi=0" : "bt_step=1";
 	char options[112];
@@ -1225,15 +1225,18 @@ k40_probe(const char *scenario)
 		boot_args = options;
 	}
 	if (k_host) {
-		boot_args = trial_is("k_host_fast") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=0 bt_rx_byte=1 bt_baud=921600" :
-		    trial_is("k_host_shared") ? "bt=2 bt_handoff=1 bt_shared=1 touchscreen=1 wifi=1 bt_rx_byte=1" :
-		    trial_is("k_host_touch") ? "bt=2 bt_handoff=1 touchscreen=1 wifi=0 bt_rx_byte=1" :
-		    trial_is("k_host_wifi") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=1 bt_rx_byte=1" :
-		    trial_is("k_host_probe") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=0 bt_rx_byte=1 wifi_step=1" :
-		    trial_is("k_host_packed") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=0" :
-		    trial_is("k_host_nofw") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=0 bt_rx_byte=1 bt_fw=0" :
-		    trial_is("k_host_badbaud") ? "bt=2 bt_handoff=1 touchscreen=0 wifi=0 bt_rx_byte=1 bt_baud=3000000" :
-		    "bt=2 bt_handoff=1 touchscreen=0 wifi=0 bt_rx_byte=1";
+		/* (the cases of before at the ROM's speed and without the neighbours; k_host_fast is what bt=2 alone does) */
+#define OLD "bt=2 bt_shared=0 bt_baud=115200"
+		boot_args = trial_is("k_host_fast") ? "bt=2" :
+		    trial_is("k_host_shared") ? "bt=2 bt_baud=115200 touchscreen=1 wifi=1" :
+		    trial_is("k_host_touch") ? OLD " touchscreen=1 wifi=0" :
+		    trial_is("k_host_wifi") ? OLD " touchscreen=0 wifi=1" :
+		    trial_is("k_host_probe") ? OLD " touchscreen=0 wifi=0 wifi_step=1" :
+		    trial_is("k_host_packed") ? OLD " touchscreen=0 wifi=0 bt_rx_byte=0" :
+		    trial_is("k_host_nofw") ? OLD " touchscreen=0 wifi=0 bt_fw=0" :
+		    trial_is("k_host_badbaud") ? "bt=2 bt_shared=0 touchscreen=0 wifi=0 bt_baud=3000000" :
+		    OLD " touchscreen=0 wifi=0";
+#undef OLD
 	}
 	tlmm_model_at(0x0f900000);
 	model.cfg[16] = model.cfg[17] = model.cfg[19] = model.cfg[21] = 1;

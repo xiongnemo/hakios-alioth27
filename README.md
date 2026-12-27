@@ -55,7 +55,7 @@ only: nothing is written to the phone, nothing is kept over a reboot, and the re
 | Light sensor | Found, and gives iOS its reading; tried only in the dark. Off unless asked for. |
 | Vibration motor | Set up; nothing has been played on it yet. |
 | Side and volume keys | A driver is there; not tried on the phone. |
-| Wi-Fi | Joins a network and carries traffic. Its speed has not been worked on yet. Off unless asked for. |
+| Wi-Fi | Joins a network, on 5 GHz where there is one, and carries traffic. Off unless asked for. |
 | Bluetooth | iOS has the chip and Settings says it is on, beside the touch screen, Wi-Fi, sound and 120 Hz. Finding and pairing a device has not been tried. Off unless asked for. |
 | NFC | The chip answers; no card has been read yet with iOS 27. Off unless asked for. |
 | Infrared LED, flashlight | The infrared LED's engine sends a test signal, not tried on a television. The flashlight's module answers and has not been lit yet. Both off unless asked for. |

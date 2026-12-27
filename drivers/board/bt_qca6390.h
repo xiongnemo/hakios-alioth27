@@ -274,8 +274,8 @@ bt6390_rom(void)
 	wr(SE(0x4c), 0x41);
 	rsc_base = ml_io_map(b->rpmh.rsc, 0x10000);
 	hakios_say("bt6390: 115200, four RPMh votes held to reset, sideband untouched\n");
-	/* Boot-arg bt_rx_byte=1 tests one byte per receive word on the external UART during alioth probes 4 and 5 (default off). */
-	int32_t byte_rx = 0;
+	/* Boot-arg bt_rx_byte=1 takes one byte per receive word on alioth's external UART in probes 4 and 5 (default off there; the handoff of bt=2 always does). */
+	int32_t byte_rx = bt6390_handoff;
 	PE_parse_boot_argn("bt_rx_byte", &byte_rx, sizeof(byte_rx));
 	if (byte_rx == 1) {
 		/* The ROM's 7/15/21 byte replies all end in a partial packed
@@ -467,8 +467,8 @@ bt6390_start(unsigned step, bool handoff)
 		hakios_say("bt6390: unexpected wiring\n");
 		return false;
 	}
-	/* Boot-arg bt_shared=1 with bt=2 bt_handoff=1 lets the hand-over run beside the touch screen and Wi-Fi (off by default). */
-	int32_t shared = 0;
+	/* Boot-arg bt_shared=0 with bt=2 wants touchscreen=0 wifi=0 for alioth's hand-over (by default it runs beside them). */
+	int32_t shared = 1;
 	PE_parse_boot_argn("bt_shared", &shared, sizeof(shared));
 	bt6390_shared = handoff && shared == 1;
 	if (step >= 2 && !bt6390_shared) {
@@ -506,11 +506,11 @@ bt6390_init(void)
 static void
 bt6390_host_init(void)
 {
-	int idle = 0, byte = 0, baud = 115200, fw = 1, wifi_step;
+	int idle = 0, byte = 1, baud = 921600, fw = 1, wifi_step;
 	if (bt6390_step || !__atomic_compare_exchange_n(&board_bt_state, &idle, 1, false,
 	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
 	PE_parse_boot_argn("bt_rx_byte", &byte, sizeof(byte));
-	/* Boot-arg bt_baud=115200 or 921600 is the physical UART speed for this handoff. */
+	/* Boot-arg bt_baud=115200 with bt=2 leaves alioth's UART at the ROM's speed for the handoff (default 921600). */
 	PE_parse_boot_argn("bt_baud", &baud, sizeof(baud));
 	/* Boot-arg bt_fw=0 is rejected on alioth because H4BC requires the RAM patch. */
 	PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));

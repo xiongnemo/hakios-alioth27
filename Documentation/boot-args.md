@@ -443,7 +443,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `bt` | bt=1 checks only alioth's loader identity, bt=2 requires the separate experimental H4BC opt-in. |
-| `bt_handoff` | bt_handoff=1 with bt=2 opts into the alioth firmware and H4BC trial, requiring bt_rx_byte=1 touchscreen=0 wifi=0 and no bt_step or wifi_step. |
+| `bt_handoff` | bt_handoff=0 with bt=2 on alioth: the controller is not started and not handed to iOS (by default it is; not with bt_step or wifi_step). |
 | `bt_step` | bt_step=N takes precedence on alioth, including zero and unsupported steps. |
 
 ### `bsd/dev/board/bt_uart.c`
@@ -665,20 +665,20 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `bt_baud` | bt_baud=115200 or 921600 is the physical UART speed for this handoff. |
+| `bt_baud` | bt_baud=115200 with bt=2 leaves alioth's UART at the ROM's speed for the handoff (default 921600). |
 | `bt_fw` | bt_fw=0 is rejected on alioth because H4BC requires the RAM patch. |
-| `bt_rx_byte` | bt_rx_byte=1 tests one byte per receive word on the external UART during alioth probes 4 and 5 (default off). |
-| `bt_shared` | bt_shared=1 with bt=2 bt_handoff=1 lets the hand-over run beside the touch screen and Wi-Fi (off by default). |
+| `bt_rx_byte` | bt_rx_byte=1 takes one byte per receive word on alioth's external UART in probes 4 and 5 (default off there; the handoff of bt=2 always does). |
+| `bt_shared` | bt_shared=0 with bt=2 wants touchscreen=0 wifi=0 for alioth's hand-over (by default it runs beside them). |
 | `bt_step` | bt_step=1 inspects alioth's QCA6390 pins, supplies and clocks without writes, 2 temporarily votes for QUP6, 3 adds internal UART loopback, 4 checks the ROM, 5 loads the private patch and NVM in RAM and checks HCI, then powers down (votes held to reset). |
-| `touchscreen` | For 2 to 5 set touchscreen=0 and wifi=0 without wifi_step. |
-| `wifi` | For 2 to 5 set touchscreen=0 and wifi=0 without wifi_step. |
+| `touchscreen` | bt_shared=0 with bt=2 wants touchscreen=0 wifi=0 for alioth's hand-over (by default it runs beside them). |
+| `wifi` | bt_shared=0 with bt=2 wants touchscreen=0 wifi=0 for alioth's hand-over (by default it runs beside them). |
 | `wifi_step` | For 2 to 5 set touchscreen=0 and wifi=0 without wifi_step. |
 
 ### `bsd/dev/board/bt_qca6390_fw.h`
 
 | Argument | What the source says |
 | --- | --- |
-| `bt_baud` | bt_baud=921600 runs the K40 Bluetooth UART at that rate, with flow control, from the firmware download on (default 115200, 3000000 for bt_step=5 only). |
+| `bt_baud` | bt_baud=921600 with bt_step=5 runs alioth's Bluetooth UART at that rate, with flow control, from the firmware download on (115200 by default there; 3000000 is untried). |
 
 ### `bsd/dev/board/cell.c`
 
