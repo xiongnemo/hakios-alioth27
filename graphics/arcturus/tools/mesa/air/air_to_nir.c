@@ -355,6 +355,107 @@ slot_type_same(const struct air_type *a, const struct air_type *b)
    return slot_type_same_depth(a, b, 0);
 }
 
+/* The numbers of a slot are variables of the shader (AIR_VAL_VAR), its pointers
+ * what the translation has found them to be. Both were kept as values once, the
+ * last store translated being what every later load gave: a store by a function
+ * the slot's address was handed to -- how SceneKit's and VFX's shaders sum a
+ * light's contribution -- was lost to the caller, and one in a branch was taken
+ * whichever way the branch went. */
+static bool
+slot_number_type(struct air_ctx *c, const struct air_type *t, const struct glsl_type **out)
+{
+   const struct air_type *e = t && t->kind == AIR_TYPE_VECTOR ? t->elem : t;
+   if (!e || (t->kind == AIR_TYPE_VECTOR && (t->count < 1 || t->count > 4)))
+      return false;
+   unsigned bits;
+   switch (e->kind) {
+   case AIR_TYPE_INT: bits = e->bits; break;
+   case AIR_TYPE_HALF: case AIR_TYPE_BFLOAT: bits = 16; break;
+   case AIR_TYPE_FLOAT: bits = 32; break;
+   default: return false;
+   }
+   enum glsl_base_type base;
+   switch (bits) {
+   case 1: base = GLSL_TYPE_BOOL; break;
+   case 8: base = GLSL_TYPE_UINT8; break;
+   case 16: base = GLSL_TYPE_UINT16; break;
+   case 32: base = GLSL_TYPE_UINT; break;
+   case 64: base = GLSL_TYPE_UINT64; break;
+   default: return false;
+   }
+   if (out)
+      *out = glsl_vector_type(base, t->kind == AIR_TYPE_VECTOR ? (unsigned)t->count : 1);
+   return true;
+}
+
+static struct air_val *
+slot_number(struct air_ctx *c, const struct air_type *t)
+{
+   const struct glsl_type *gt;
+   if (!slot_number_type(c, t, &gt))
+      return NULL;
+   struct air_val *v = rzalloc(c->mem_ctx, struct air_val);
+   v->kind = AIR_VAL_VAR;
+   v->var = nir_variable_create(c->nir, nir_var_shader_temp, gt, "slot");
+   c->made_slot_vars = true;
+   return v;
+}
+
+/* What a load of cell V gives: the numbers read here, the pointers as they are. */
+static struct air_val *
+slot_read(struct air_ctx *c, struct air_val *v, const void *block)
+{
+   if (!v)
+      return NULL;
+   if (v->kind == AIR_VAL_VAR)
+      return air_val_ssa(c, v->def && v->block == block && block ? v->def : nir_load_var(&c->b, v->var));
+   if (v->kind != AIR_VAL_AGG)
+      return v;
+   struct air_val *n = air_val_agg(c, v->num_elems);
+   for (unsigned i = 0; i < v->num_elems; i++)
+      n->elems[i] = slot_read(c, v->elems[i], block);
+   return n;
+}
+
+/* (the type a store of a pointer has here, whatever it was written as) */
+static const struct air_type any_pointer = { .kind = AIR_TYPE_POINTER };
+
+/* A store of V, a value of type T, into CELL. */
+static bool
+slot_write(struct air_ctx *c, struct air_val **cell, const struct air_type *t, struct air_val *v, const void *block)
+{
+   if (!v || v->kind == AIR_VAL_NONE)
+      return true;      /* undef: what was there may stay */
+   if (t->kind == AIR_TYPE_STRUCT || t->kind == AIR_TYPE_ARRAY) {
+      if (v->kind != AIR_VAL_AGG)
+         return air_error(c, "instruction: a store of an aggregate that was never built into a local that holds a pointer");
+      if (!*cell || (*cell)->kind != AIR_VAL_AGG || (*cell)->num_elems != v->num_elems)
+         *cell = air_val_agg(c, v->num_elems);
+      for (unsigned i = 0; i < v->num_elems; i++) {
+         const struct air_type *mt = t->kind == AIR_TYPE_ARRAY ? t->elem : i < t->num_members ? t->members[i] : NULL;
+         if (mt && !slot_write(c, &(*cell)->elems[i], mt, v->elems[i], block))
+            return false;
+      }
+      return true;
+   }
+   if (v->kind != AIR_VAL_SSA || !slot_number_type(c, t, NULL)) {
+      *cell = v;
+      return true;
+   }
+   if (v->def->parent_instr->type == nir_instr_type_undef)
+      return true;
+   if (!*cell || (*cell)->kind != AIR_VAL_VAR)
+      *cell = slot_number(c, t);
+   struct air_val *n = *cell;
+   if (glsl_get_vector_elements(n->var->type) != v->def->num_components || glsl_get_bit_size(n->var->type) != v->def->bit_size)
+      return air_error(c, "instruction: a store of %u x %u bits into a member of another shape of a local that holds a pointer",
+                       v->def->num_components, v->def->bit_size);
+   nir_store_var(&c->b, n->var, v->def, nir_component_mask(v->def->num_components));
+   n->def = v->def;
+   n->block = block;
+   return true;
+}
+
 static struct air_val **
 slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *want)
 {
@@ -365,8 +466,11 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
     * is here so that a cyclic or malformed type cannot spin.
     */
    for (unsigned depth = 0; depth < 32; depth++) {
-      if (t && off == 0 && (want ? slot_type_same(t, want) : t->kind == AIR_TYPE_POINTER))
+      if (t && off == 0 && (want ? slot_type_same(t, want) : t->kind == AIR_TYPE_POINTER)) {
+         if (!*cell && !c->slots[s].init)
+            *cell = slot_number(c, t);      /* (NULL for a pointer or an aggregate) */
          return cell;      /* (want NULL: whatever pointer is there) */
+      }
       if (!t)
          return NULL;
 
@@ -421,7 +525,7 @@ slot_cell(struct air_ctx *c, unsigned s, uint64_t off, const struct air_type *wa
  */
 static bool
 slot_range(struct air_ctx *c, unsigned s, const struct air_type *t, uint64_t base,
-           uint64_t lo, uint64_t hi, const struct air_val *other, bool into)
+           uint64_t lo, uint64_t hi, const struct air_val *other, bool into, const void *block)
 {
    uint64_t size = t ? air_type_alloc_size(c->m, t) : 0;
    if (!size)
@@ -431,7 +535,7 @@ slot_range(struct air_ctx *c, unsigned s, const struct air_type *t, uint64_t bas
    if (t->kind == AIR_TYPE_STRUCT) {
       for (unsigned i = 0; i < t->num_members; i++)
          if (!slot_range(c, s, t->members[i], base + air_struct_member_offset(c->m, t, i),
-                         lo, hi, other, into))
+                         lo, hi, other, into, block))
             return false;
       return true;
    }
@@ -441,7 +545,7 @@ slot_range(struct air_ctx *c, unsigned s, const struct air_type *t, uint64_t bas
          return air_error(c, "instruction: a copy of an array of nothing");
       uint64_t i = base < lo ? (lo - base) / es : 0;
       for (; i < t->count && base + i * es < hi; i++)
-         if (!slot_range(c, s, t->elem, base + i * es, lo, hi, other, into))
+         if (!slot_range(c, s, t->elem, base + i * es, lo, hi, other, into, block))
             return false;
       return true;
    }
@@ -454,20 +558,17 @@ slot_range(struct air_ctx *c, unsigned s, const struct air_type *t, uint64_t bas
    if (!cell)
       return air_error(c, "instruction: a copy of a member no cell stands for");
 
-   if (!other) {
-      *cell = t->kind == AIR_TYPE_POINTER ?
-              air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_NONE }) :
-              air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t), air_nir_bit_size(c, t)));
-      return true;
-   }
+   if (!other)
+      return slot_write(c, cell, t, t->kind == AIR_TYPE_POINTER ?
+                        air_val_ptr(c, (struct air_ptr) { .class = AIR_PTR_NONE }) :
+                        air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t), air_nir_bit_size(c, t))), block);
    unsigned os;
    uint64_t ooff;
    if (slot_at_const(c, other, &os, &ooff)) {
       struct air_val **far = slot_cell(c, os, ooff + base - lo, t);
       if (!far)
          return air_error(c, "instruction: a copy between two locals whose members do not agree");
-      *(into ? cell : far) = *(into ? far : cell);
-      return true;
+      return slot_write(c, into ? cell : far, t, slot_read(c, *(into ? far : cell), block), block);
    }
    if (t->kind == AIR_TYPE_POINTER)
       return air_error(c, "instruction: a copy of a pointer between a local and memory");
@@ -475,17 +576,15 @@ slot_range(struct air_ctx *c, unsigned s, const struct air_type *t, uint64_t bas
    unsigned align = MAX2(air_nir_bit_size(c, t), 8) / 8;
    if (into) {
       nir_def *v = air_load_ptr(c, p, t, align);
-      if (!v)
-         return false;
-      *cell = air_val_ssa(c, v);
-      return true;
+      return v && slot_write(c, cell, t, air_val_ssa(c, v), block);
    }
    /* (a member nothing has written is undef, and so are its bytes) */
-   if (!*cell || (*cell)->kind == AIR_VAL_NONE)
+   struct air_val *v = slot_read(c, *cell, block);
+   if (!v || v->kind == AIR_VAL_NONE)
       return true;
-   if ((*cell)->kind != AIR_VAL_SSA)
+   if (v->kind != AIR_VAL_SSA)
       return air_error(c, "instruction: a copy out of a member that is not a number");
-   return air_store_ptr(c, p, (*cell)->def, align);
+   return air_store_ptr(c, p, v->def, align);
 }
 
 bool
@@ -496,7 +595,7 @@ air_is_slot(const struct air_val *v)
 
 /* llvm.memcpy with a slot at either end, and with src NULL llvm.memset to zero. */
 bool
-air_slot_copy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes)
+air_slot_copy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes, const void *block)
 {
    bool into = air_is_slot(dst);
    unsigned s;
@@ -505,7 +604,7 @@ air_slot_copy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint6
       return air_error(c, "instruction: a copy at an offset computed at run time in a local that holds a pointer");
    if (into && c->slots[s].init)
       return air_error(c, "instruction: a copy into a read-only global");
-   return slot_range(c, s, c->slots[s].type, 0, off, off + bytes, into ? src : dst, into);
+   return slot_range(c, s, c->slots[s].type, 0, off, off + bytes, into ? src : dst, into, block);
 }
 
 /* -- values ------------------------------------------------------------- */
@@ -5612,10 +5711,14 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       unsigned slot;
       if (slot_base(c, p, &slot)) {
          struct air_val *v = slot_at_zero(c->slots[slot].val, in->base.type);
+         if (!v) {
+            struct air_val **cell = slot_cell(c, slot, 0, in->base.type);
+            v = cell ? *cell : NULL;
+         }
          if (!v)
             return air_error(c, "instruction: a load from a local that holds a "
                                 "pointer and has not been written");
-         air_set(c, &in->base, v);
+         air_set(c, &in->base, slot_read(c, v, in->parent));
          return true;
       }
       /* Not the slot's base: a member of it, if the offset and the loaded type
@@ -5630,7 +5733,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          if (!cell && in->base.type->kind == AIR_TYPE_INT && in->base.type->bits == 64)
             cell = slot_cell(c, slot, soff, NULL);
          if (cell && *cell) {
-            air_set(c, &in->base, *cell);
+            air_set(c, &in->base, slot_read(c, *cell, in->parent));
             return true;
          }
          if (cell)
@@ -5728,8 +5831,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          if (c->slots[sslot].init)
             return air_error(c, "instruction: a store into a read-only global, which is "
                                 "where its own initialiser lives");
-         c->slots[sslot].val = sv;
-         return true;
+         return slot_write(c, &c->slots[sslot].val, c->slots[sslot].type, sv, in->parent);
       }
       /* A store into one MEMBER of a slot. The type stored and the byte offset
        * name the member between them, and neither does on its own
@@ -5744,10 +5846,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          struct air_val **cell = slot_cell(c, sslot, soff,
                                            val_is_pointerish(sv) && in->operands[0]->type->kind == AIR_TYPE_INT ?
                                            NULL : in->operands[0]->type);
-         if (cell) {
-            *cell = sv;
-            return true;
-         }
+         if (cell)
+            return slot_write(c, cell, val_is_pointerish(sv) ? &any_pointer : in->operands[0]->type, sv, in->parent);
          return air_error(c, "instruction: a store into a local that holds a pointer at "
                              "byte %u, which names no member of it: a tree of values has "
                              "no bytes for an offset that straddles two of them",
@@ -6237,7 +6337,7 @@ ptr_offset_to_pass(struct air_val *v)
 static bool
 slot_leaves(struct air_ctx *c, struct air_val *v, nir_def **out, unsigned *n)
 {
-   if (!v)
+   if (!v || v->kind == AIR_VAL_VAR)     /* (a variable is the shader's: the callee reads and writes the same) */
       return true;
    switch (v->kind) {
    case AIR_VAL_AGG:
@@ -6274,7 +6374,7 @@ static struct air_val *
 rebind_slot_contents(struct air_ctx *c, struct air_val *v, nir_def **got,
                      unsigned ngot, unsigned *k)
 {
-   if (!v)
+   if (!v || v->kind == AIR_VAL_VAR)
       return v;
    switch (v->kind) {
    case AIR_VAL_AGG: {
@@ -9622,6 +9722,14 @@ interface_read:
       NIR_PASS(_, c.nir, nir_lower_var_copies);
       NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, c.nir, nir_opt_dce);
+   }
+
+   /* the numbers of slots, now that every function that used them is in the one */
+   if (c.made_slot_vars) {
+      NIR_PASS(_, c.nir, nir_lower_global_vars_to_local);
+      NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, c.nir, nir_opt_dce);
+      NIR_PASS(_, c.nir, nir_remove_dead_variables, nir_var_shader_temp | nir_var_function_temp, NULL);
    }
 
    if (c.made_local_arrays) {

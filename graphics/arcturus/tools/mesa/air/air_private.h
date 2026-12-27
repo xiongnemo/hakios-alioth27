@@ -88,11 +88,21 @@ enum air_val_kind {
     * values, which is the only form NIR has; that is why it leaves a note.
     */
    AIR_VAL_PTR_SELECT,
+
+   /* A NUMBER in a local that also holds a pointer (AIR_PTR_SLOT): .var, a
+    * variable of the shader's, so that a store in a branch, in a loop, or in a
+    * function the local's address was handed to is seen by whoever loads it
+    * after. .def is what the store in .block gave it, for a load in that same
+    * block. Only inside a slot: a load of it is an AIR_VAL_SSA (slot_read).
+    */
+   AIR_VAL_VAR,
 };
 
 struct air_val {
    enum air_val_kind kind;
    nir_def *def;
+   nir_variable *var;
+   const void *block;
    struct air_ptr ptr;
    unsigned num_elems;
    struct air_val **elems;
@@ -282,6 +292,7 @@ struct air_ctx {
     * (fixed_frag_lph_cph) wants one zero texture and not fifteen.
     */
    int null_texture_index;
+   bool made_slot_vars;          /* a slot has numbers in it: AIR_VAL_VAR */
 
    /* The program-scope resources of the entry point's module, `constant
     * texture2d<half> lut [[texture(9)]];` outside any function (named by
@@ -401,7 +412,7 @@ int air_null_texture_slot(struct air_ctx *c);
 /* A local that holds a pointer (AIR_PTR_SLOT): is this one, and a memcpy with
  * one at either end, member by member (src NULL: cleared). */
 bool air_is_slot(const struct air_val *v);
-bool air_slot_copy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes);
+bool air_slot_copy(struct air_ctx *c, struct air_val *dst, struct air_val *src, uint64_t bytes, const void *block);
 
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);

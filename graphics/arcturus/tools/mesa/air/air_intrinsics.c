@@ -711,7 +711,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       if (result_bits != 32)
          r = nir_u2uN(&c->b, r, result_bits);
    } else if (!strcmp(op, "reverse_bits")) {
-      r = nir_bitfield_reverse(&c->b, a[0]);
+      /* (NIR's is of 32 bits: of a narrower number, the high end of it) */
+      r = nir_bitfield_reverse(&c->b, nir_u2u32(&c->b, a[0]));
+      if (a[0]->bit_size < 32)
+         r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, r, 32 - a[0]->bit_size), a[0]->bit_size);
    } else if (!strcmp(op, "rotate")) {
       r = nir_urol(&c->b, a[0], nir_u2u32(&c->b, a[1]));
    } else if (!strcmp(op, "extract_bits")) {
@@ -1803,7 +1806,7 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       if (!air_const_uint(in->operands[3], &bytes))
          return air_error(c, "intrinsic: memcpy of a run-time length");
       if (air_is_slot(dst) || air_is_slot(src))
-         return air_slot_copy(c, dst, src, bytes);
+         return air_slot_copy(c, dst, src, bytes, in->parent);
       /* in 4-byte pieces, which is what every memcpy in the corpus is a
        * multiple of (they copy float vectors out of constant buffers)
        */
@@ -1836,7 +1839,7 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
          return air_error(c, "intrinsic: memset of a run-time byte");
       uint32_t b = nir_src_as_uint(nir_src_for_ssa(byte)) & 0xff;
       if (b == 0 && air_is_slot(dst))
-         return air_slot_copy(c, dst, NULL, bytes);
+         return air_slot_copy(c, dst, NULL, bytes, in->parent);
       uint32_t word = b | b << 8 | b << 16 | b << 24;
       /* WHOLE WORDS, THEN WHATEVER IS LEFT. The length used to have to be a
        * multiple of four, and the one llvm.memset in all 852 modules of the
