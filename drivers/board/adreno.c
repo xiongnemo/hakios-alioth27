@@ -69,6 +69,9 @@
  *   adreno_keep=1      with adreno=21: the GPU is not stopped again but kept for the system to draw
  *                      with, through the service HakiosGPU (see "the GPU kept on" below); it is
  *                      given back when the run ends (adreno_dirty=1: left as a panic leaves it)
+ *   adreno_gov=N       K40 only, 1 for a fixed runtime target or 2 for load control, off by default.
+ *                      Requires alioth_gpu_guard=1 plus adreno_max, and starts at 305 MHz
+ *   adreno_max=1..5    limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth
  *   adreno_speed=N     step 17 asks the GMU for entry N in the board's speeds-khz list (counting from 1),
  *                      using default-speed for an absent or invalid index (on alioth
  *                      305, 400, 490, 587 and 670 MHz, default 1 measured at 305 MHz)
@@ -2523,6 +2526,7 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
 static uint32_t boot_ack_level, boot_core_hz;    /* startup evidence only; never a live frequency */
+static bool dvfs_quiesced;
 static bool alioth_guard_enabled;                /* panic quiesce cannot wait for the GPU lock */
 
 /* kern.hakios.gpu_opp_v1, native uint32_t words. The five active entries come from
@@ -2654,7 +2658,10 @@ step_core_power(void)
 		return false;
 	}
 
-	if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
+	uint32_t runtime = 0;
+	if (capture && PE_parse_boot_argn("adreno_gov", &runtime, sizeof(runtime)) && runtime) {
+		vote[2] = 1;    /* validate the floor before any runtime vote */
+	} else if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
 		vote[2] = speed;
 	}
 	core_khz = speeds[vote[2]].khz;
@@ -3725,6 +3732,7 @@ gpu_block_stop(void)
 void
 hakios_adreno_quiesce(void)
 {
+	__atomic_store_n(&dvfs_quiesced, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&alioth_guard_enabled, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&gpu_opp_state, OPP_CLOSED, __ATOMIC_RELEASE);
 	if (cx_off) {
@@ -3817,6 +3825,11 @@ hakios_adreno_quiesce(void)
 static bool gpu_kept;
 static uint32_t gpu_fence;              /* the number of the last submission */
 static uint32_t gpu_timed;              /* ... of the last whose times have been added up */
+static uint64_t dvfs_ticks;             /* command processor ticks, never reset by a statistics reader */
+static uint32_t dvfs_last_hz;
+static bool dvfs_armed, dvfs_blocked;
+static void alioth_runtime_fault(void);
+static bool alioth_runtime_ring_ok(void);
 static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
@@ -3960,7 +3973,8 @@ hakios_gpu_ready(void)
 /*
  * The 3D core's clock now, as the SoC's frequency counter measures it, in MHz (28 ms, asleep); 0 when the GPU is
  * not up or its core has no power. For board/thermal.c's lines: the core's speed is the GMU's to set, and a GPU
- * slowed by heat is told apart from a slow frame only so.
+ * slowed by heat is told apart from a slow frame only so. In the runtime trial this is the most recent
+ * verified transition, which can precede a later autonomous change.
  */
 uint32_t
 hakios_adreno_core_mhz(void)
@@ -3969,6 +3983,11 @@ hakios_adreno_core_mhz(void)
 
 	if (!gpu_kept || !core_is_on) {
 		return 0;
+	}
+	/* During a trial the service owns the mux and measures every
+	 * transition. Never stall its timer on a 28 ms thermal sample. */
+	if (__atomic_load_n(&dvfs_armed, __ATOMIC_ACQUIRE)) {
+		return (__atomic_load_n(&dvfs_last_hz, __ATOMIC_ACQUIRE) + 500000) / 1000000;
 	}
 	hz = measure(GPUCC_DEBUG_GX_GFX3D);
 	return hz == MEASURE_FAILED ? 0 : (hz + 500000) / 1000000;
@@ -4370,6 +4389,7 @@ gpu_times(void)
 			}
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
+			dvfs_ticks += ticks;
 			gpu_timed_count++;
 		}
 	}
@@ -4456,11 +4476,14 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	 * caller holds the lock hakios_gpu_stop() is called under, so what it sees here stays so until it lets go; a
 	 * submission that looked before taking the lock -- BoardGPU.cpp's externalMethod -- is turned away here.)
 	 */
-	if (!gpu_kept || !gx_on("a submission")) {
+	if (!gpu_kept || dvfs_blocked || !gx_on("a submission")) {
 		return 0;
 	}
 
 	for (int i = 0; i < 20000; i++) {
+		/* This wait holds the guard lock. A stalled ring must not
+		 * pin a high clock for the full submission timeout. */
+		if ((i & 15) == 0 && !alioth_runtime_ring_ok()) return 0;
 		room = (rd(gpu.base + CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
 		if (room >= wanted) {
 			break;
@@ -4519,6 +4542,10 @@ hakios_gpu_report(const char *why)
 
 	if (!gpu_kept) {
 		printf("adreno: gpu: %s: the GPU has been given back: nothing of it is read\n", why);
+		return;
+	}
+	if (dvfs_blocked) {
+		printf("alioth-dvfs: GPU unavailable after unverified floor, stop this run\n");
 		return;
 	}
 	gpu_count_event(&gpu_hangs);
@@ -4598,7 +4625,8 @@ hakios_gpu_recover(void)
 {
 	uint32_t fence_status;
 
-	if (!gpu_kept || !gpu_recover || gpu_gx_lost) {
+	alioth_runtime_fault();
+	if (!gpu_kept || !gpu_recover || gpu_gx_lost || dvfs_blocked) {
 		return false;
 	}
 	if (gpu_recoveries >= GPU_RECOVERIES) {
@@ -4765,9 +4793,9 @@ hakios_alioth_gpu_tenths(int32_t tenths[2])
 }
 
 /*
- * Boot-arg alioth_gpu_guard=1 observes both K40 GPU sensors every 250 ms, reporting
+ * Boot-arg alioth_gpu_guard=1 observes both K40 GPU sensors every 250 ms (50 ms during an armed trial), reporting
  * the startup vote and clock measurement, then 10 s summaries (default off,
- * no runtime votes, clock measurements or throttling).
+ * no runtime votes unless adreno_gov and adreno_max separately request them).
  */
 bool
 hakios_alioth_gpu_guard_requested(void)
@@ -4882,8 +4910,20 @@ alioth_hfi_sample(uint64_t now_ms, bool fresh_pair, bool report)
 	}
 }
 
-/* Called with gGPULock held. Only the always-on sensor words and, optionally,
- * retained RAM are read. The initial synchronous callback precedes OPP_READY. */
+static bool
+alioth_runtime_args(uint32_t *mode, uint32_t *cap)
+{
+	uint32_t old = 0;
+	if (!PE_parse_boot_argn("adreno_gov", mode, sizeof(*mode)) || !*mode) return false;
+	if (!PE_parse_boot_argn("adreno_max", cap, sizeof(*cap)) ||
+	    (PE_parse_boot_argn("adreno_speed", &old, sizeof(old)) && old > 1)) *cap = 0;
+	return true;
+}
+
+#include "alioth_gpu_runtime.h"
+
+/* Called with gGPULock held. Observation stays read-only unless a separate
+ * runtime policy was armed. The synchronous callback precedes OPP_READY. */
 static unsigned
 alioth_guard_tick(uint64_t now_ms)
 {
@@ -4905,14 +4945,15 @@ alioth_guard_tick(uint64_t now_ms)
 		bool floor = boot_ack_level == 1 && core_khz == ALIOTH_GPU_FLOOR_KHZ &&
 		    ((uint64_t)hz + 500000) / 1000000 == ALIOTH_GPU_FLOOR_KHZ / 1000;
 
-		printf("adreno: alioth_gpu_guard=1: observe only, startup ack_level=%u requested_khz=%u "
-		    "measured_hz=%u match_305=%u\n", boot_ack_level, core_khz, hz, (unsigned)floor);
+		printf("adreno: alioth_gpu_guard=1: %s, startup ack_level=%u requested_khz=%u "
+		    "measured_hz=%u match_305=%u\n", dvfs.policy.mode ? "guarded" : "observe only",
+		    boot_ack_level, core_khz, hz, (unsigned)floor);
 	} else {
 		uint64_t gap = now_ms - last;
 		if (alioth_hfi_watch) {
 			alioth_hfi_sample(now_ms, valid == 3 && gap && gap <= ALIOTH_GPU_MAX_AGE_MS, now_ms - report >= 10000);
 		}
-		late += gap > ALIOTH_GPU_MAX_AGE_MS;
+		late += gap > (dvfs.policy.mode ? ALIOTH_GPU_TIMEOUT_MS : ALIOTH_GPU_MAX_AGE_MS);
 		if (gap > longest) {
 			longest = gap;
 		}
@@ -4940,6 +4981,11 @@ alioth_guard_tick(uint64_t now_ms)
 		report = now_ms;
 		longest = samples = incomplete = late = 0;
 		peak = TH_NONE;
+	}
+	if (dvfs.policy.mode) {
+		dvfs_tick(now_ms, valid, pair);
+		return dvfs_live() || __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) == OPP_STAGED ?
+		    ALIOTH_GPU_PERIOD_MS : 0;
 	}
 	return 250;
 }
@@ -5761,6 +5807,7 @@ hakios_adreno_init(void)
 			if (alioth_minute_enabled) {
 				alioth_gpu_temp_report();
 			}
+			alioth_runtime_start(hakios_board());
 			gpu_opp_service(HakiosGPUStart());
 			return;
 		}

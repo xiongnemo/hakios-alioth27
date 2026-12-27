@@ -1534,6 +1534,227 @@ static void hfi_repeat_unread(void) { repeat_replay(REPEAT_UNREAD); }
 static void hfi_repeat_drained(void) { repeat_replay(REPEAT_DRAINED); }
 static void hfi_repeat_panic(void) { repeat_replay(REPEAT_PANIC); }
 
+/*
+ * Drive the runtime timer and driver with the same simulated GMU as step 17.
+ * Check the packet on each doorbell and supply clock counts independently of
+ * the driver's selected rate. Each scenario starts a fresh process.
+ */
+enum clock_case {
+	CLOCK_FIXED, CLOCK_FLOOR, CLOCK_LOAD, CLOCK_BUSY, CLOCK_BAD_BIN,
+	CLOCK_SENSOR0, CLOCK_SENSOR1, CLOCK_REJECT, CLOCK_SILENT, CLOCK_ECHO,
+	CLOCK_MISMATCH, CLOCK_STUCK, CLOCK_NO_FLOOR, CLOCK_PANIC, CLOCK_RESET_MUX, CLOCK_RESET_COUNT, CLOCK_STALE, CLOCK_LATE, CLOCK_PREFILLED, CLOCK_RING, CLOCK_UNREAD
+};
+static struct {
+	enum clock_case scenario;
+	unsigned bells, counts[2], after_reset;
+	bool reset;
+} clock_test;
+
+static void
+runtime_clock_read(vm_offset_t address)
+{
+	if (clock_test.scenario == CLOCK_LATE && address == GMU + GMU_CM3_FW_INIT_RESULT) cmd_us += 51000;
+	if (clock_test.reset) {
+		clock_test.after_reset++;
+	} else if ((clock_test.scenario == CLOCK_RESET_MUX && address == GPUCC + GPUCC_DEBUG_MUX) ||
+	    (clock_test.scenario == CLOCK_RESET_COUNT && address == GCC + GCC_MEASURE_STATUS)) {
+		clock_test.scenario = CLOCK_PANIC;
+		hakios_adreno_quiesce();
+		clock_test.reset = true;
+	}
+}
+
+static void
+runtime_clock_write(vm_offset_t address, uint32_t value)
+{
+	enum clock_case which = clock_test.scenario;
+
+	if (clock_test.reset) {
+		clock_test.after_reset++;
+		return;
+	}
+	if (address == GCC + GCC_MEASURE_CTL && (value & MEASURE_RUN)) {
+		/* With the two dividers and a 4.8 MHz reference these counts
+		 * at 512 and 4096 ticks give 305.001 and 400.001 MHz. */
+		static const uint32_t counts[2][2] = { { 8187, 65121 }, { 10738, 85405 } };
+		unsigned n = clock_test.bells;
+		CHECK(n && n <= 2, "no counter until a speed request");
+		if (!n || n > 2) return;
+		unsigned i = clock_test.counts[n - 1]++;
+		CHECK(i < 2 && (value & 0xfffff) == (i ? 4096u : 512u), "brief then full runtime count");
+		CHECK((*reg(GPUCC + GPUCC_DEBUG_MUX) & 0xff) == GPUCC_DEBUG_GX_GFX3D &&
+		    (*reg(GCC + GCC_DEBUG_MUX) & 0x3ff) == GCC_DEBUG_MUX_GPUCC, "measure the 3D core");
+		bool fast = n == 1 && which != CLOCK_FLOOR && which != CLOCK_MISMATCH;
+		uint32_t count = counts[fast][i != 0];
+		if (n == 1 && which == CLOCK_STALE && !i) count = counts[0][0];
+		if (n == 1 && which == CLOCK_STUCK) count = counts[1][0];
+		*reg(GCC + GCC_MEASURE_STATUS) = MEASURE_DONE | count;
+		return;
+	}
+	if (address != GMU + GMU_HOST2GMU_INTR_SET || value != 1) {
+		boot_hfi_write(address, value);
+		return;
+	}
+	volatile struct hfi_queue *q = &hfi->queue[0];
+	const volatile uint32_t *ring = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	uint32_t at = q->read;
+	unsigned n = ++clock_test.bells;
+	if (which == CLOCK_UNREAD && n == 2) {
+		CHECK(ring[at] == 0x60041e && hfi_ring_used(boot_cursor(0)) == 8, "valid unread first command");
+		at = (at + 4) % HFI_RING_WORDS;
+	}
+	CHECK(n <= 2 && at <= HFI_RING_WORDS - 4 && q->write == (at + 4) % HFI_RING_WORDS,
+	    "one four-word request per bell, at most one return to the floor");
+	if (at > HFI_RING_WORDS - 4 || n > 2) return;
+	unsigned level = n == 1 && which != CLOCK_FLOOR ? 2 : 1;
+	CHECK(ring[at] == (n == 1 ? 0x60041eu : 0x70041eu) && ring[at + 1] == 1 &&
+	    ring[at + 2] == level && ring[at + 3] == 255, "runtime request %u for level %u", n, level);
+	if (which == CLOCK_PANIC) {
+		hakios_adreno_quiesce();
+		clock_test.reset = true;
+		return;
+	}
+	if (which == CLOCK_UNREAD && n == 1) return;
+	q->read = q->write;
+	if (which == CLOCK_UNREAD) {
+		uint32_t delayed[] = { 0x31031e, 0x60041e, 0 };
+		answer(delayed, 3);
+	}
+	if (which == CLOCK_SILENT && n == 1) return;  /* consumed but never answered */
+	uint32_t reply[] = { 0x31031e, ring[at], 0 };
+	if (which == CLOCK_ECHO && n == 1) reply[1] ^= 1;  /* right sequence, wrong command */
+	if ((which == CLOCK_REJECT && n == 1) || which == CLOCK_NO_FLOOR) reply[2] = 1;
+	answer(reply, 3);
+	*reg(GMU + GMU_GMU2HOST_INTR_INFO) |= 1;
+}
+
+static unsigned
+runtime_clock_tick(unsigned ms)
+{
+	cmd_us = (uint64_t)ms * 1000;
+	return alioth_guard_tick(ms);
+}
+
+static void
+runtime_clock(enum clock_case which)
+{
+	uint32_t *scratch = gpu_hfi_start();
+	if (failures) return;
+	uint32_t *done = &scratch[GPU_FENCE_AT / 4];
+	struct gpu_opp_v1 boot = gpu_opp;
+	speed_bin = which == CLOCK_BAD_BIN ? 255 : 2;
+	alioth_hfi_watch = false;
+	boot_args = which == CLOCK_LOAD ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=2" :
+	    which == CLOCK_FLOOR ? "alioth_gpu_guard=1 adreno_gov=1 adreno_max=1" :
+	    "alioth_gpu_guard=1 adreno_gov=1 adreno_max=2";
+	cmd_model = true;
+	cmd_us = 0;
+	clock_test.scenario = which;
+	observe_write = runtime_clock_write;
+	observe_read = runtime_clock_read;
+	alioth_runtime_start(hakios_board());
+	runtime_clock_tick(0);
+	CHECK(!clock_test.bells && hfi_number == 5 && boot_ack_level == 1, "no vote before service readiness");
+	gpu_opp_service(true);
+	gpu_fence = 1;
+	*done = which == CLOCK_BUSY ? 0 : 1;
+	if (which == CLOCK_PREFILLED) {
+		uint32_t future[] = { 0x31031e, 0x70041e, 0 };
+		answer(future, 3);
+	}
+	unsigned period = runtime_clock_tick(250);
+	if (which == CLOCK_LATE || which == CLOCK_PREFILLED) {
+		CHECK(!clock_test.bells && hfi_number == 5 && dvfs.policy.locked && !dvfs_blocked && dvfs.confirmed == 1,
+		    "stale sensor or pre-filled answer cannot publish any command");
+		return;
+	}
+	if (which == CLOCK_RING) {
+		cmd_us = 349000;
+		CHECK(alioth_runtime_ring_ok() && clock_test.bells == 1, "ring is still allowed");
+		cmd_us = 350000;
+		CHECK(alioth_runtime_ring_ok() && dvfs.policy.locked && dvfs.confirmed == 1 && clock_test.bells == 2,
+		    "long ring wait releases the boost");
+		return;
+	}
+	if (which == CLOCK_BAD_BIN) {
+		runtime_clock_tick(300);
+		CHECK(!clock_test.bells && hfi_number == 5, "unsupported fuse bin cannot vote");
+		return;
+	}
+	if (which == CLOCK_PANIC || which == CLOCK_RESET_MUX || which == CLOCK_RESET_COUNT) {
+		CHECK(clock_test.reset && !gmu_runs && *reg(GMU + GMU_CM3_SYSRESET) == 1, "quiesced at the bell");
+		CHECK(!runtime_clock_tick(300) && clock_test.bells == 1 && !clock_test.after_reset,
+		    "no polling, measurement or fallback after reset");
+		return;
+	}
+	if (which == CLOCK_BUSY || which == CLOCK_LOAD) {
+		CHECK(period == 50 && !clock_test.bells, "no raise on a pending fence or first load sample");
+		if (which == CLOCK_LOAD) {
+			dvfs_ticks += 900000;  /* 93.75% of 50 ms at 19.2 MHz */
+			gpu_fence++;
+		}
+		*done = gpu_fence;
+		period = runtime_clock_tick(300);
+	}
+	bool fault = which == CLOCK_UNREAD || which == CLOCK_REJECT || which == CLOCK_SILENT || which == CLOCK_ECHO ||
+	    which == CLOCK_MISMATCH || which == CLOCK_STUCK || which == CLOCK_NO_FLOOR || which == CLOCK_STALE;
+	if (fault) {
+		CHECK(clock_test.bells == 2 && logged("alioth-dvfs: locked"), "one floor attempt and lock on failure");
+		unsigned first = which == CLOCK_MISMATCH || which == CLOCK_STUCK || which == CLOCK_STALE ? 2 : 0;
+		CHECK(clock_test.counts[0] == first, "only an acknowledged vote may start measurement");
+	} else {
+		CHECK(period == 50 && clock_test.bells == 1 && clock_test.counts[0] == 2, "one confirmed vote");
+		CHECK(which == CLOCK_FLOOR || logged("alioth-dvfs: vote level=2"), "confirmed second level");
+	}
+	bool sensor = which == CLOCK_SENSOR0 || which == CLOCK_SENSOR1;
+	if (sensor) {
+		*reg(which == CLOCK_SENSOR0 ? 0x0c2630dc : 0x0c2650c0) = 0;
+		runtime_clock_tick(300);
+		CHECK(clock_test.bells == 2, "loss of either sensor requests the floor");
+		*reg(0x0c2630dc) = TSENS_VALID | 420;
+		*reg(0x0c2650c0) = TSENS_VALID | 430;
+	}
+	runtime_clock_tick(350);
+	runtime_clock_tick(400);
+	unsigned expected = fault || sensor || which == CLOCK_LOAD ? 2 : 1;
+	CHECK(clock_test.bells == expected && hfi_number == 5 + expected, "exact sequence, no retries");
+	if (expected == 2) {
+		CHECK(clock_test.counts[1] == (which == CLOCK_NO_FLOOR ? 0u : 2u),
+		    "only measure the floor after an affirmative reply");
+	}
+	if (which == CLOCK_NO_FLOOR) {
+		CHECK(dvfs_blocked && !dvfs.confirmed && !dvfs.measured && !hakios_adreno_core_mhz(),
+		    "no claimed floor following a second refusal");
+		CHECK(!hakios_gpu_submit(NULL, NULL, 0) && !hakios_gpu_recover(), "no further submissions or recovery");
+	} else if (fault || sensor) {
+		CHECK(!dvfs_blocked && dvfs.policy.locked && dvfs.confirmed == 1 && hakios_adreno_core_mhz() == 305,
+		    "positive fallback requires the measured floor and locks it");
+	}
+	CHECK(!memcmp(&gpu_opp, &boot, sizeof(boot)) && canary_whole(), "startup evidence and HFI bounds intact");
+}
+
+static void dvfs_stale(void) { runtime_clock(CLOCK_STALE); }
+static void dvfs_reset_mux(void) { runtime_clock(CLOCK_RESET_MUX); }
+static void dvfs_reset_count(void) { runtime_clock(CLOCK_RESET_COUNT); }
+static void dvfs_unread(void) { runtime_clock(CLOCK_UNREAD); }
+static void dvfs_late(void) { runtime_clock(CLOCK_LATE); }
+static void dvfs_prefilled(void) { runtime_clock(CLOCK_PREFILLED); }
+static void dvfs_ring(void) { runtime_clock(CLOCK_RING); }
+static void dvfs_fixed(void) { runtime_clock(CLOCK_FIXED); }
+static void dvfs_floor(void) { runtime_clock(CLOCK_FLOOR); }
+static void dvfs_load(void) { runtime_clock(CLOCK_LOAD); }
+static void dvfs_busy(void) { runtime_clock(CLOCK_BUSY); }
+static void dvfs_bad_bin(void) { runtime_clock(CLOCK_BAD_BIN); }
+static void dvfs_sensor0(void) { runtime_clock(CLOCK_SENSOR0); }
+static void dvfs_sensor1(void) { runtime_clock(CLOCK_SENSOR1); }
+static void dvfs_reject(void) { runtime_clock(CLOCK_REJECT); }
+static void dvfs_silent(void) { runtime_clock(CLOCK_SILENT); }
+static void dvfs_echo(void) { runtime_clock(CLOCK_ECHO); }
+static void dvfs_mismatch(void) { runtime_clock(CLOCK_MISMATCH); }
+static void dvfs_stuck(void) { runtime_clock(CLOCK_STUCK); }
+static void dvfs_no_floor(void) { runtime_clock(CLOCK_NO_FLOOR); }
+static void dvfs_panic(void) { runtime_clock(CLOCK_PANIC); }
+
 /* an answer of two words has no verdict: it is not a yes; one of three with a 0 in its third is */
 static void
 short_answer(void)
@@ -1748,6 +1969,19 @@ main(int argc, char **argv)
 		{ "hfi_repeat_ok", hfi_repeat_ok }, { "hfi_repeat_late", hfi_repeat_late },
 		{ "hfi_repeat_unread", hfi_repeat_unread }, { "hfi_repeat_drained", hfi_repeat_drained },
 		{ "hfi_repeat_panic", hfi_repeat_panic },
+		{ "dvfs_fixed", dvfs_fixed }, { "dvfs_floor", dvfs_floor },
+		{ "dvfs_load", dvfs_load }, { "dvfs_busy", dvfs_busy },
+		{ "dvfs_bad_bin", dvfs_bad_bin }, { "dvfs_sensor0", dvfs_sensor0 },
+		{ "dvfs_sensor1", dvfs_sensor1 }, { "dvfs_reject", dvfs_reject },
+		{ "dvfs_silent", dvfs_silent }, { "dvfs_echo", dvfs_echo },
+		{ "dvfs_stale", dvfs_stale }, { "dvfs_reset_mux", dvfs_reset_mux },
+		{ "dvfs_reset_count", dvfs_reset_count },
+		{ "dvfs_unread", dvfs_unread },
+		{ "dvfs_late", dvfs_late },
+		{ "dvfs_prefilled", dvfs_prefilled },
+		{ "dvfs_ring", dvfs_ring },
+		{ "dvfs_mismatch", dvfs_mismatch }, { "dvfs_stuck", dvfs_stuck },
+		{ "dvfs_no_floor", dvfs_no_floor }, { "dvfs_panic", dvfs_panic },
 		{ "hfi_ack_trace", hfi_ack_trace }, { "gpu_opp_race", gpu_opp_race },
 		{ "gpu_opp_reject", gpu_opp_reject }, { "gpu_opp_stop", gpu_opp_stop },
 		{ "map_alioth_defaults", map_alioth_defaults },

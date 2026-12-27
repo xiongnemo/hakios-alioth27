@@ -436,9 +436,12 @@ D:	Documentation/writing-a-driver.md
 THERMAL
 F:	drivers/board/thermal.c
 F:	drivers/board/thermal_core.h
+F:	drivers/board/alioth_gpu_policy.h
+F:	drivers/board/alioth_gpu_runtime.h
 F:	drivers/board/alioth_gpu_guard.h
 T:	workbench/thermal_driver_test.c
 T:	workbench/thermal_test.c
+T:	workbench/alioth_gpu_policy_test.c
 T:	workbench/alioth_gpu_guard_test.c
 D:	Documentation/thermal.md
 K:	thermal { }; thermal=

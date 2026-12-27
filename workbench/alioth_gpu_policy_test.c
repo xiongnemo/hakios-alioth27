@@ -1,0 +1,251 @@
+/* The alioth GPU policy with the generated board table, no GMU or device. */
+#include <stdio.h>
+#include <string.h>
+#include "board/alioth_gpu_policy.h"
+#include "board_table.h"
+
+static unsigned checks, failures;
+#define CHECK(expr) do { checks++; if (!(expr)) { failures++; fprintf(stderr, "FAIL %d: %s\n", __LINE__, #expr); } } while (0)
+
+static const struct alioth_gpu_load busy = { 80, true, false, false };
+static const struct alioth_gpu_load idle = { 0, false, false, false };
+
+static struct alioth_gpu_policy
+start(const struct hakios_board *b, unsigned mode, unsigned limit)
+{
+	struct alioth_gpu_policy p = { 0 };
+	CHECK(alioth_gpu_policy_init(&p, b, mode, limit));
+	CHECK(p.mode == mode && p.target == 1 && p.max_level == limit && !p.locked);
+	return p;
+}
+
+/* A successful synchronous vote is confirmed by the next tick. */
+static unsigned
+tick(struct alioth_gpu_policy *p, int32_t temperature, const struct alioth_gpu_load *load)
+{
+	uint64_t ms = p->last_ms + ALIOTH_GPU_PERIOD_MS;
+	struct alioth_gpu_sample s = { ms, { 390, temperature }, 3 };
+	return alioth_gpu_policy_step(p, p->target, ms, &s, load);
+}
+
+static void
+selection(const struct hakios_board *b)
+{
+	struct alioth_gpu_policy p = { 0 };
+	CHECK(alioth_gpu_policy_step(&p, 1, 0, NULL, NULL) == 0);
+	CHECK(!alioth_gpu_policy_fail(&p) && !p.locked);
+	CHECK(!alioth_gpu_policy_init(&p, b, ALIOTH_GPU_OFF, 1));
+	CHECK(!alioth_gpu_policy_init(&p, b, 3, 1));
+	CHECK(!alioth_gpu_policy_init(&p, b, ALIOTH_GPU_FIXED, 0));
+	CHECK(!alioth_gpu_policy_init(&p, b, ALIOTH_GPU_FIXED, 6));
+	CHECK(!alioth_gpu_policy_init(&p, b, ALIOTH_GPU_LOAD, ~0u));
+	CHECK(!alioth_gpu_policy_init(&p, NULL, ALIOTH_GPU_FIXED, 1));
+	struct hakios_board bad;
+#define REFUSE(field, value) do { bad = *b; bad.field = (value); \
+	CHECK(!alioth_gpu_policy_init(&p, &bad, ALIOTH_GPU_LOAD, 5)); } while (0)
+	REFUSE(name, NULL);
+	REFUSE(name, "other");
+	REFUSE(soc, NULL);
+	REFUSE(soc, "other");
+	REFUSE(features, 0);
+	REFUSE(gpu.chip_id, 0x06030500);
+	REFUSE(gpu.default_speed, 2);
+	REFUSE(gpu.speed_count, 4);
+	REFUSE(gpu.speed_count, 255);
+	REFUSE(gpu.speeds_khz[0], 370000);
+	REFUSE(gpu.speeds_khz[4], 671000);
+	REFUSE(gpu.speed_levels[3], 255);
+#undef REFUSE
+	CHECK(p.mode == ALIOTH_GPU_OFF);
+	for (unsigned cap = 1; cap <= 5; cap++) {
+		p = start(b, ALIOTH_GPU_FIXED, cap);
+		CHECK(tick(&p, 420, NULL) == cap);
+		CHECK(tick(&p, 420, &idle) == cap && !p.locked);
+		CHECK(!alioth_gpu_policy_init(&p, b, ALIOTH_GPU_LOAD, 1));
+		p = start(b, ALIOTH_GPU_LOAD, cap);
+		for (unsigned i = 1; i <= 8; i++) {
+			CHECK(tick(&p, 420, &busy) == (i < cap ? i : cap));
+		}
+		CHECK(!p.locked);
+	}
+}
+
+static void
+load_steps(const struct hakios_board *b)
+{
+	struct alioth_gpu_policy p = start(b, ALIOTH_GPU_LOAD, 5);
+	const struct alioth_gpu_load waiting = { 0, false, true, false };
+	const struct alioth_gpu_load pending = { 0, false, true, true };
+	struct alioth_gpu_load low = { 29, true, false, false };
+
+	CHECK(tick(&p, 399, &busy) == 1);  /* one full interval before promoting */
+	CHECK(tick(&p, 399, &busy) == 2);
+	for (unsigned i = 0; i < 10; i++) {
+		CHECK(tick(&p, 399, &waiting) == 2);
+	}
+	CHECK(tick(&p, 399, &pending) == 3);
+	CHECK(tick(&p, 399, &pending) == 4);
+	for (unsigned i = 0; i < 2; i++) {
+		CHECK(tick(&p, 399, &low) == 4);
+	}
+	low.busy_pct = 30;
+	CHECK(tick(&p, 399, &low) == 4);
+	low.busy_pct = 29;
+	CHECK(tick(&p, 399, &low) == 4);
+	CHECK(tick(&p, 399, &low) == 4);
+	CHECK(tick(&p, 399, &low) == 3);
+	low.busy_pct = 79;
+	CHECK(tick(&p, 399, &low) == 3);
+	CHECK(tick(&p, 399, &idle) == 3);
+	CHECK(tick(&p, 399, &waiting) == 3);
+	CHECK(tick(&p, 399, &idle) == 3);
+	CHECK(tick(&p, 399, &idle) == 1);
+	for (unsigned i = 0; i < 1000; i++) {
+		CHECK(tick(&p, 399, &idle) == 1 && !p.locked);
+	}
+	low.busy_pct = 1;
+	for (unsigned i = 0; i < 100; i++) {
+		CHECK(tick(&p, 399, i & 1 ? &idle : &low) == 1 && !p.locked);
+	}
+	CHECK(tick(&p, 399, &busy) == 2);
+}
+
+static void
+heat(const struct hakios_board *b)
+{
+	struct alioth_gpu_policy p = start(b, ALIOTH_GPU_FIXED, 5);
+	CHECK(tick(&p, 430, NULL) == 5);
+	CHECK(tick(&p, 599, NULL) == 5);
+	CHECK(tick(&p, 600, NULL) == 4);
+	for (unsigned i = 0; i < 9; i++) {
+		CHECK(tick(&p, 550, NULL) == 4);
+	}
+	CHECK(tick(&p, 551, NULL) == 4); /* reset the cool window */
+	for (unsigned i = 0; i < 9; i++) {
+		CHECK(tick(&p, 550, NULL) == 4);
+	}
+	CHECK(tick(&p, 550, NULL) == 5);
+	for (unsigned i = 4; i > 0; i--) {
+		CHECK(tick(&p, 699, NULL) == i && !p.locked);
+	}
+	CHECK(tick(&p, 600, NULL) == 1 && !p.locked);
+	for (unsigned i = 0; i < 10; i++) {
+		CHECK(tick(&p, 549, NULL) == (i == 9 ? 2u : 1u));
+	}
+	CHECK(tick(&p, 700, NULL) == 1 && p.locked);
+	CHECK(tick(&p, 400, NULL) == 1);
+	p = start(b, ALIOTH_GPU_FIXED, 4);
+	CHECK(tick(&p, 551, NULL) == 1 && !p.locked);
+
+	for (unsigned side = 0; side < 2; side++) {
+		for (int t = 550; t <= 701; t++) {
+			p = start(b, ALIOTH_GPU_LOAD, 3);
+			CHECK(tick(&p, 420, &busy) == 1);
+			CHECK(tick(&p, 420, &busy) == 2);
+			struct alioth_gpu_sample s = { 150, { 350, 350 }, 3 };
+			s.tenths[side] = t;
+			CHECK(alioth_gpu_policy_step(&p, 2, 150, &s, &busy) == (t >= 600 ? 1u : t > 550 ? 2u : 3u));
+			CHECK(p.locked == (t >= 700));
+		}
+	}
+}
+
+static void
+blind(const struct hakios_board *b)
+{
+	const struct alioth_gpu_sample bad[] = {
+		{ 50, { 320, 320 }, 0 }, { 50, { 320, 320 }, 1 }, { 50, { 320, 320 }, 2 }, { 50, { 320, 320 }, 7 },
+		{ 50, { TH_NONE, 320 }, 3 }, { 50, { 320, TH_PLAUSIBLE_HIGH + 1 }, 3 },
+		{ 49, { 320, 320 }, 3 }, { 101, { 320, 320 }, 3 }
+	};
+	struct alioth_gpu_policy p;
+	for (unsigned mode = ALIOTH_GPU_FIXED; mode <= ALIOTH_GPU_LOAD; mode++) {
+		for (unsigned i = 0; i <= sizeof(bad) / sizeof(bad[0]); i++) {
+			p = start(b, mode, 5);
+			const struct alioth_gpu_sample *s = i < sizeof(bad) / sizeof(bad[0]) ? &bad[i] : NULL;
+			CHECK(alioth_gpu_policy_step(&p, 1, 100, s, &busy) == 1 && p.locked);
+			CHECK(!alioth_gpu_policy_init(&p, b, mode, 5));
+			CHECK(tick(&p, 360, &busy) == 1 && p.locked);
+		}
+	}
+	struct alioth_gpu_sample s = { 100, { 350, 360 }, 3 };
+	struct alioth_gpu_load corrupt = { 101, true, false, false };
+	p = start(b, ALIOTH_GPU_LOAD, 5);
+	CHECK(alioth_gpu_policy_step(&p, 1, 100, &s, &corrupt) == 1 && p.locked);
+	corrupt = (struct alioth_gpu_load){ 0, false, false, true };
+	p = start(b, ALIOTH_GPU_LOAD, 5);
+	CHECK(alioth_gpu_policy_step(&p, 1, 100, &s, &corrupt) == 1 && p.locked);
+	p = start(b, ALIOTH_GPU_LOAD, 5);
+	CHECK(alioth_gpu_policy_step(&p, 1, 100, &s, NULL) == 1 && p.locked);
+	p = start(b, ALIOTH_GPU_FIXED, 5);
+	CHECK(alioth_gpu_policy_step(&p, 2, 100, &s, NULL) == 1 && p.locked); /* unverified start */
+	p = start(b, ALIOTH_GPU_LOAD, 5);
+	CHECK(tick(&p, 400, &busy) == 1 && tick(&p, 400, &busy) == 2);
+	s.time_ms = 150;
+	CHECK(alioth_gpu_policy_step(&p, 1, 150, &s, &busy) == 1 && p.locked); /* no ACK */
+	p = start(b, ALIOTH_GPU_LOAD, 5);
+	CHECK(tick(&p, 400, &busy) == 1 && tick(&p, 400, &busy) == 2);
+	s.valid = 1;
+	CHECK(alioth_gpu_policy_step(&p, 2, 150, &s, &busy) == 1 && p.locked); /* lost one channel */
+	p = start(b, ALIOTH_GPU_FIXED, 5);
+	CHECK(tick(&p, 400, NULL) == 5);
+	CHECK(alioth_gpu_policy_fail(&p) == 1 && p.locked); /* timeout or measurement error */
+	CHECK(alioth_gpu_policy_fail(&p) == 1 && tick(&p, 400, NULL) == 1);
+}
+
+static void
+timing(const struct hakios_board *b)
+{
+	struct alioth_gpu_policy p = start(b, ALIOTH_GPU_LOAD, 5);
+	struct alioth_gpu_sample s = { 100, { 400, 400 }, 3 };
+	CHECK(alioth_gpu_policy_step(&p, 1, 100, &s, &busy) == 1);
+	CHECK(alioth_gpu_policy_step(&p, 1, 149, &s, &busy) == 1 && !p.locked);
+	s.time_ms = 150;
+	CHECK(alioth_gpu_policy_step(&p, 1, 150, &s, &busy) == 2);
+	s.time_ms = 350;
+	CHECK(alioth_gpu_policy_step(&p, 2, 350, &s, &busy) == 3);
+	s.time_ms += 201;
+	CHECK(alioth_gpu_policy_step(&p, 3, 551, &s, &busy) == 1 && p.locked);
+	p = start(b, ALIOTH_GPU_FIXED, 4);
+	CHECK(alioth_gpu_policy_step(&p, 1, 601, &s, NULL) == 4);
+	s.time_ms = 752;
+	CHECK(alioth_gpu_policy_step(&p, 4, 752, &s, NULL) == 1 && p.locked); /* sensor gap */
+	p = start(b, ALIOTH_GPU_FIXED, 4);
+	CHECK(alioth_gpu_policy_step(&p, 1, 752, &s, NULL) == 4);
+	CHECK(alioth_gpu_policy_step(&p, 4, 802, &s, NULL) == 1 && p.locked); /* duplicate */
+	p = start(b, ALIOTH_GPU_FIXED, 4);
+	CHECK(alioth_gpu_policy_step(&p, 1, 752, &s, NULL) == 4);
+	s.time_ms--;
+	CHECK(alioth_gpu_policy_step(&p, 4, 751, &s, NULL) == 1 && p.locked);
+	p = start(b, ALIOTH_GPU_FIXED, 4);
+	s.time_ms = UINT64_MAX - 10;
+	CHECK(alioth_gpu_policy_step(&p, 1, s.time_ms, &s, NULL) == 4);
+	s.time_ms = 3;
+	CHECK(alioth_gpu_policy_step(&p, 4, 3, &s, NULL) == 1 && p.locked);
+	p = start(b, ALIOTH_GPU_FIXED, 4);
+	CHECK(tick(&p, 380, NULL) == 4);
+	s = (struct alioth_gpu_sample){ 51, { 700, 355 }, 3 };
+	CHECK(alioth_gpu_policy_step(&p, 4, 51, &s, NULL) == 1 && p.locked); /* immediate stop */
+}
+
+int
+main(void)
+{
+	const struct hakios_board *b = NULL;
+	for (unsigned i = 0; i < hakios_board_count; i++) {
+		if (strcmp(hakios_boards[i].name, "alioth") == 0) {
+			b = &hakios_boards[i];
+			break;
+		}
+	}
+	if (!b) {
+		return 1;
+	}
+	selection(b);
+	load_steps(b);
+	heat(b);
+	blind(b);
+	timing(b);
+	printf("alioth_gpu_policy_test: %u checks, %u failed\n", checks, failures);
+	return failures != 0;
+}

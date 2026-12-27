@@ -1,0 +1,182 @@
+/*
+ * A pure, per-boot GMU level policy. The caller serialises it with GPU
+ * startup, voting, recovery and stop. No register, timer or HFI access.
+ * Use one zero-initialised state, including across a failed recovery.
+ */
+#ifndef HAKIOS_ALIOTH_GPU_POLICY_H
+#define HAKIOS_ALIOTH_GPU_POLICY_H
+
+#include "alioth_gpu_guard.h"
+#ifdef KERNEL
+#include <libkern/libkern.h>
+#else
+#include <string.h>
+#endif
+
+enum {
+	ALIOTH_GPU_OFF = 0,
+	ALIOTH_GPU_FIXED = 1,
+	ALIOTH_GPU_LOAD = 2,
+	ALIOTH_GPU_PERIOD_MS = 50,
+	ALIOTH_GPU_TIMEOUT_MS = 4 * ALIOTH_GPU_PERIOD_MS,
+	ALIOTH_GPU_IDLE_MS = 100,
+	ALIOTH_GPU_LOW_MS = 150,
+	ALIOTH_GPU_COOL_MS = 500,
+	ALIOTH_GPU_POLICY_CLEAR = 550,
+	ALIOTH_GPU_POLICY_TRIP = 600,
+	ALIOTH_GPU_POLICY_STOP = 700
+};
+
+struct alioth_gpu_load {
+	unsigned busy_pct;      /* 0..100 over the last interval */
+	bool submitted;         /* submission fence advanced */
+	bool pending;           /* some work remains outstanding */
+	bool pending_full;      /* work outstanding since before this interval */
+};
+
+struct alioth_gpu_policy {
+	unsigned mode, max_level, ceiling, target;
+	bool sampled, locked;
+	uint64_t last_ms, sample_ms;
+	unsigned idle_ms, low_ms, cool_ms;
+};
+
+/* The exact speed bin and ordered voltage levels used by this board. A
+ * missing switch, incompatible table or invalid cap never starts voting. */
+static inline bool
+alioth_gpu_policy_init(struct alioth_gpu_policy *p, const struct hakios_board *b, unsigned mode, unsigned max_level)
+{
+	static const uint32_t khz[] = { ALIOTH_GPU_FLOOR_KHZ, 400000, 490000, 587000, 670000 };
+	const unsigned count = sizeof(khz) / sizeof(khz[0]);
+
+	if (!p || p->locked || p->mode != ALIOTH_GPU_OFF ||
+	    (mode != ALIOTH_GPU_FIXED && mode != ALIOTH_GPU_LOAD) || !max_level || max_level > count ||
+	    !b || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250") ||
+	    !(b->features & HAKIOS_HAS_GPU_A660) || b->gpu.chip_id != 0x06050002 ||
+	    b->gpu.speed_count != count || b->gpu.default_speed != 1) {
+		return false;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		if (b->gpu.speeds_khz[i] != khz[i] || b->gpu.speed_levels[i] != 64u * (i + 1)) {
+			return false;
+		}
+	}
+	p->mode = mode;
+	p->max_level = p->ceiling = max_level;
+	p->target = 1;
+	return true;
+}
+
+/* Report any monitor, transport, ACK, timeout or clock verification failure
+ * immediately. Returning the floor is a request, never evidence it was
+ * reached. A transport with an outstanding or ambiguous vote must be made
+ * safe by the caller before it attempts a fallback. No automatic re-arm. */
+static inline unsigned
+alioth_gpu_policy_fail(struct alioth_gpu_policy *p)
+{
+	if (!p || p->mode == ALIOTH_GPU_OFF) {
+		return 0;
+	}
+	p->locked = true;
+	p->ceiling = p->target = 1;
+	return 1;
+}
+
+/*
+ * Return 0 if disabled, otherwise the target GMU level (1..max_level).
+ * Start only at the verified 305 MHz row. Subsequent calls supply the
+ * previous synchronous vote's ACKed and measured row. A fresh pair is
+ * required even for fixed mode. LOAD starts with a baseline tick.
+ */
+static inline unsigned
+alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t now_ms,
+    const struct alioth_gpu_sample *s, const struct alioth_gpu_load *load)
+{
+	if (!p || p->mode == ALIOTH_GPU_OFF) {
+		return 0;
+	}
+	if (p->locked) {
+		return 1;
+	}
+	/* At most one poll old, no missed monitoring for more than four
+	 * periods. Check both clocks so a fresh sample after a stall fails. */
+	if (confirmed != p->target || !s || s->valid != 3 || s->time_ms > now_ms ||
+	    now_ms - s->time_ms > ALIOTH_GPU_PERIOD_MS ||
+	    (p->sampled && (now_ms < p->last_ms || now_ms - p->last_ms > ALIOTH_GPU_TIMEOUT_MS ||
+	    s->time_ms < p->sample_ms || s->time_ms - p->sample_ms > ALIOTH_GPU_TIMEOUT_MS)) ||
+	    s->tenths[0] < TH_PLAUSIBLE_LOW || s->tenths[0] > TH_PLAUSIBLE_HIGH ||
+	    s->tenths[1] < TH_PLAUSIBLE_LOW || s->tenths[1] > TH_PLAUSIBLE_HIGH ||
+	    (p->mode == ALIOTH_GPU_LOAD && (!load || load->busy_pct > 100 || (load->pending_full && !load->pending)))) {
+		return alioth_gpu_policy_fail(p);
+	}
+
+	/* At the floor both GPU channels read about 35..44 C. The CPU can
+	 * already be much hotter under load. Give the GPU its own conservative
+	 * 60 C trip, 5 C of hysteresis and a hard 70 C stop independent of
+	 * CPU throttling. These are trial limits, not silicon ratings. */
+	const int32_t hot = th_hottest(s->tenths, 2);
+	if (hot >= ALIOTH_GPU_POLICY_STOP) {
+		return alioth_gpu_policy_fail(p);
+	}
+	const unsigned elapsed = p->sampled ? (unsigned)(now_ms - p->last_ms) : 0;
+	if (p->sampled && elapsed < ALIOTH_GPU_PERIOD_MS) {
+		return confirmed;
+	}
+	if (p->sampled && p->sample_ms == s->time_ms) {
+		return alioth_gpu_policy_fail(p);
+	}
+	p->sampled = true;
+	p->last_ms = now_ms;
+	p->sample_ms = s->time_ms;
+
+	if (hot >= ALIOTH_GPU_POLICY_TRIP) {
+		p->ceiling = confirmed > 1 ? confirmed - 1 : 1;
+		p->cool_ms = 0;
+	} else if (hot > ALIOTH_GPU_POLICY_CLEAR) {
+		/* Never promote into a warm band, including on the first tick. */
+		p->ceiling = confirmed;
+		p->cool_ms = 0;
+	} else if (p->ceiling < p->max_level) {
+		p->cool_ms += elapsed;
+		if (p->cool_ms >= ALIOTH_GPU_COOL_MS) {
+			p->ceiling++;
+			p->cool_ms = 0;
+		}
+	}
+
+	unsigned want = p->max_level;
+	if (p->mode == ALIOTH_GPU_LOAD) {
+		/* The earlier K40 governor's 80/30% band. Missing completion
+		 * timestamps cannot make a whole interval of pending work idle.
+		 * Sustained light work drops one row, 100 ms idle goes to 1. */
+		want = confirmed;
+		if (elapsed && (load->pending_full || load->busy_pct >= 80)) {
+			p->low_ms = p->idle_ms = 0;
+			if (want < p->max_level) {
+				want++;
+			}
+		} else if (load->busy_pct < 30 && !load->pending) {
+			if (load->submitted || load->busy_pct) {
+				p->idle_ms = 0;
+			} else if (p->idle_ms < ALIOTH_GPU_IDLE_MS) {
+				p->idle_ms += elapsed;
+			}
+			p->low_ms += elapsed;
+			if (p->idle_ms >= ALIOTH_GPU_IDLE_MS) {
+				want = 1;
+				p->low_ms = 0;
+			} else if (p->low_ms >= ALIOTH_GPU_LOW_MS) {
+				if (want > 1) {
+					want--;
+				}
+				p->low_ms = 0;
+			}
+		} else {
+			p->idle_ms = p->low_ms = 0;
+		}
+	}
+	p->target = want < p->ceiling ? want : p->ceiling;
+	return p->target;
+}
+
+#endif /* HAKIOS_ALIOTH_GPU_POLICY_H */

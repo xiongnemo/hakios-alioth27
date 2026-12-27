@@ -36,6 +36,44 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
 
+## Experimental GPU clocks
+
+The K40 boots at 305 MHz by default. Runtime changes are off. The five local
+rows are 305, 400, 490, 587 and 670 MHz. Use the row number in **this** table.
+The older seven-row table also contains 441.6 and 525 MHz. The GMU receives
+the existing rail votes and an unchanged bandwidth selector of 0xff. The
+board's DDR vote remains independent.
+
+For a RAM trial, keep the loader watchdog and the 60 Hz display. Start with
+`alioth_gpu_guard=1 alioth_hfi_trace=1 adreno_gov=1 adreno_max=1` and omit
+`adreno_speed` and `alioth_hfi_watch`. Check that the boot clock matches 305,
+then look for a separate `alioth-dvfs: vote level=1` with `state=2 echo_ok=1`,
+`match=1 fallback=0`. This exercises a second request at the same rate.
+Compare fixed rows 2 through 5 only in separate, successful trials in ascending
+order. Use the same workload and inspect the 10 s temperature windows and
+the final slumber reply. A missing change or a truncated log is inconclusive.
+
+* Mode 1 asks for the selected row after the first completed submission.
+  Mode 2 uses that row as a ceiling. It samples about every 50 ms and steps
+  up at 80% busy or sustained pending work, waiting for an idle boundary.
+  It drops a row after 150 ms under 30% and releases to 305 after 100 ms idle.
+  Check both rising and falling votes under load before increasing the ceiling.
+* The hotter of the two GPU sensors sets the cap. At 60 °C the cap falls
+  one row per sample. A ceiling can rise one row after 500 ms at or below
+  55 °C. At 70 °C, invalid sensors or a gap over 200 ms the trial locks to
+  row 1. These are conservative test limits above the observed 35–44 °C
+  at 305 MHz. The software guard needs the kernel to keep scheduling work.
+* Each transition needs one matching GMU reply and two consistent counts
+  of the live GX clock. The longer count must be within 1% of the target.
+  The thermal log during a trial reports the last verified transition.
+  The startup OPP record always describes boot. The sequence budget reserves
+  the last two IDs for fallback and shutdown.
+* End the trial on refusal, a locked policy, an invalid reading, a hang
+  or a dropped submission. Uncertain votes get at most one fresh floor
+  request. A failed floor check blocks new submissions and reports the clock
+  as unknown. Earlier work can still be outstanding. Return to the loader.
+  No further promotion is allowed during that boot.
+
 ## Checking the microphone wiring
 
 The first check uses the same ADSP image as the speakers. Leave playback off. After both LPASS votes and

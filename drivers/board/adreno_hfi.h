@@ -1,7 +1,7 @@
 /*
  * Pure admission and reply checks for the A6xx GMU queues. The driver can
- * preview a header in a private copy. Only workbench polls the transaction
- * model. No hardware access, clock, retry, vote or lock lives here.
+ * preview a header in a private copy. The optional alioth governor polls
+ * a snapshot using the same transaction checks as the workbench. No hardware access, clock, retry, vote or lock lives here.
  * A caller must hold the service lock across admission and publication, supply
  * a stable receive snapshot and stop this session before teardown. A reply
  * confirms a message only. It does not measure a clock.
