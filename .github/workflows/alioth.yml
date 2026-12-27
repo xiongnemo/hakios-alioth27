@@ -182,10 +182,12 @@ jobs:
         # still checks the second processor. Every other FAIL, a panic or a test left out fails the step.)
         timeout-minutes: 20
         run: |
-          workbench/qemu_boot_test.sh "$XNU_SRC/BUILD/obj/mach.development.bcm2837" | tee "$RUNNER_TEMP/qemu_boot_test.log" || true
+          QEMU_BOOT_LOGS=$XNUDEPS workbench/qemu_boot_test.sh "$XNU_SRC/BUILD/obj/mach.development.bcm2837" | tee "$RUNNER_TEMP/qemu_boot_test.log" || true
           grep -q '^ok   no panic$' "$RUNNER_TEMP/qemu_boot_test.log"
           ! grep '^FAIL' "$RUNNER_TEMP/qemu_boot_test.log" | grep -v '^FAIL its second processor joins it$'
+      # (a kernel that failed a test in QEMU is kept as well, to look into it: the run is a failure all the same)
       - name: The artifact
+        if: success() || failure()
         run: |
           cp "$XNU_SRC/BUILD/obj/mach.development.bcm2837" arch/arm64/boot/loader.efi "$OUT/"
           mkdir -p "$OUT/boards"
@@ -194,6 +196,7 @@ jobs:
           ls -lR "$OUT"
           df -h / | tail -1
       - uses: actions/upload-artifact@v6
+        if: success() || failure()
         with:
           name: alioth-dev
           path: ${{ env.OUT }}
