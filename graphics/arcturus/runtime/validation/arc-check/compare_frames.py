@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Check a single 60 Hz ArcCheck comparison and recover raw microsecond ticks."""
+"""Check one ArcCheck 60 Hz capture or compare two complete loader logs."""
 import argparse
 import base64
 from collections import namedtuple
@@ -16,7 +16,7 @@ COUNTS = ('target-count', 'callbacks', 'busy', 'nil-drawable', 'failed', 'submit
           'submit-in-window', 'complete-in-window')
 SECTIONS = ('--- kept lines ', '--- end of kept lines ', '--- kernel message buffer ', '== END OF LOG ==')
 APP = re.compile(r'ArcCheck\[([1-9]\d*)\] ((?:BEGIN|END|PASS|FAIL|SKIP|FPS|CMP) .*)')
-DRIVER = re.compile(r'ArcturusEngine\[ArcCheck ([1-9]\d*)\]: queue: (caller.*)')
+DRIVER = re.compile(r'ArcturusEngine\[ArcCheck ([1-9]\d*)\]: queue: (caller.*|direct=\d+ caller=\d+\b)')
 BLOCK = re.compile(r'CMP ([ABC]) block=(\d+) ([A-Za-z0-9+/=]{1,240})')
 HEADER = re.compile(r'CMP ([ABC]) start=(\d+) rows=(\d+) blocks=(\d+)' +
                     ''.join(' ' + key + r'=(\d+)' for key in COUNTS))
@@ -26,7 +26,7 @@ def location(msg):
     # Chronological keys. Only a loader replay can move backwards.
     if msg == 'BEGIN compare warm=1 seconds=6':
         return (0,)
-    if msg.startswith('PASS device name=Adreno 650 (Arcturus'):
+    if msg.startswith('PASS device name=Adreno 650 (Arcturus') and msg.endswith(')'):
         return (1,)
     if re.fullmatch(r'FPS screen maximumFramesPerSecond=\d+ drawable=\d+x\d+ low-power=[01] min-disabled=1 policy=-?\d+', msg):
         return (2,)
@@ -47,35 +47,61 @@ def location(msg):
     raise ValueError('unexpected marker ' + msg)
 
 
-def capture(lines, caller):
+def capture(lines, caller, full=False):
     records, pid, last = {}, None, ()
-    boot = mode = hit = False
+    edges, markers = set(), set()
+    boot = end = mode = hit = in_b = False
     for line in lines:
         if line.startswith('== XNULOADER run'):
-            if boot or pid:
+            if boot or end or pid:
                 raise ValueError('multiple boots')
             boot = True
         if line.startswith(SECTIONS):
+            if line.startswith('== END OF LOG =='):
+                if end:
+                    raise ValueError('multiple log endings')
+                end = True
             last = ()
+            in_b = False
+            markers.clear()
         driver = DRIVER.search(line)
         m = driver or APP.search(line)
         if not m:
             continue
+        if end:
+            raise ValueError('ArcCheck record after end of log')
         if pid and pid != m[1]:
             raise ValueError('mixed ArcCheck processes')
         pid, msg = m[1], m[2].strip()
         if driver:
+            if msg.startswith('direct='):
+                if not caller and int(msg.split('caller=')[1]):
+                    raise ValueError('caller traffic in baseline ' + msg)
+                continue
+            if msg in markers:
+                raise ValueError('duplicate driver record ' + msg)
+            markers.add(msg)
             if msg == f'caller={int(caller)} qos=0':
                 mode = True
             elif caller and re.fullmatch('caller submit [1-4]', msg):
-                hit |= last == (3, 'B', 1)
+                in_b |= last == (3, 'B', 1)
             else:
                 raise ValueError('unexpected driver record ' + msg)
             continue
         key = location(msg)
         if key <= last or records.setdefault(key, msg) != msg:
             raise ValueError('conflicting, repeated or out-of-order ' + msg)
+        edges.add((last, key))
+        if key == (3, 'B', 2):
+            hit |= in_b
         last = key
+    if full and not (boot and end):
+        raise ValueError('paired comparison requires complete loader logs')
+    # Accept a kept prefix overlapping a ring suffix. Disconnected fragments
+    # cannot establish that all three phases belong to the same measurement.
+    keys = sorted(records)
+    if any(edge not in edges for edge in zip(keys, keys[1:])):
+        raise ValueError('disjoint replay sections')
     for key in [(0,), (1,), (2,), (5,)] + [(3, p, i) for p in 'ABC' for i in range(4)]:
         if key not in records:
             raise ValueError(f'missing log record {key}')
@@ -87,9 +113,10 @@ def capture(lines, caller):
 def decode(records, phase):
     header = HEADER.fullmatch(records[3, phase, 2])
     start, size, blocks, *counts = map(int, header.groups()[1:])
-    parts = [BLOCK.fullmatch(msg)[3] for key, msg in sorted(records.items()) if key[:2] == (4, phase)]
+    keys = sorted(key for key in records if key[:2] == (4, phase))
+    parts = [BLOCK.fullmatch(records[key])[3] for key in keys]
     if (not 1 <= size <= 2048 or not blocks or len(parts) != blocks or
-            (4, phase, blocks - 1) not in records or any(len(p) != 240 for p in parts[:-1])):
+            any(key[2] != i for i, key in enumerate(keys)) or any(len(p) != 240 for p in parts[:-1])):
         raise ValueError(f'bad or missing raw blocks in {phase}')
     compressed = base64.b64decode(''.join(parts), validate=True)
     expected = len(Tick._fields) * size * 8
@@ -103,11 +130,20 @@ def decode(records, phase):
 
 def measure(phase, start, ticks, counts):
     end = start + 6_000_000
-    previous = start - 1_000_000
+    previous = None
+    worker_free = 0
     for t in ticks:
-        if not previous <= t.arrival < end:
-            raise ValueError(f'callback outside window or out of order in {phase}')
-        previous = t.arrival
+        if not start - 1_000_000 <= t.arrival < end:
+            raise ValueError(f'callback outside window in {phase}')
+        if previous and ((t.arrival, t.stamp) <= (previous.arrival, previous.stamp) or t.stamp < previous.stamp):
+            raise ValueError(f'repeated or out-of-order callback in {phase}')
+        previous = t
+        # Acquisition runs on one serial worker. A completion callback can
+        # precede commit's return or overlap the next acquisition.
+        if t.result in (NIL, DONE):
+            if t.acquire < worker_free:
+                raise ValueError(f'overlapping serial worker timestamps in {phase}')
+            worker_free = t.returned or t.acquired
         if t.result == DONE:
             valid = (t.arrival <= t.acquire <= t.acquired <= t.submit <= t.returned and t.complete >= t.submit
                      and (t.acquired <= t.enqueue <= t.submit if phase == 'B' else not t.enqueue))
@@ -139,8 +175,11 @@ def measure(phase, start, ticks, counts):
     }
 
 
-def check(lines, caller):
-    pid, records = capture(lines, caller)
+def drained_at(start, ticks):
+    return max(start + 6_000_000, max(max(t.acquired, t.returned, t.complete) for t in ticks))
+
+
+def measurements(records):
     results = {}
     drained = 0
     for phase in 'ABC':
@@ -148,9 +187,26 @@ def check(lines, caller):
         if start - 1_000_000 < drained:
             raise ValueError(f'overlapping windows in {phase}')
         stats = measure(phase, start, ticks, counts)
-        drained = max(start + 6_000_000, max(max(t.returned, t.complete) for t in ticks))
+        drained = drained_at(start, ticks)
         results[phase] = (start, ticks, counts, stats)
-    return pid, records[2,], results
+    return results
+
+
+def check(lines, caller):
+    pid, records = capture(lines, caller)
+    return pid, records[2,], measurements(records)
+
+
+def pair(baseline, enabled):
+    pid, first = capture(baseline, False, full=True)
+    other, second = capture(enabled, True, full=True)
+    if first[1,] != second[1,] or first[2,] != second[2,]:
+        raise ValueError('different devices or screen configurations')
+    a, b = measurements(first), measurements(second)
+    for phase in 'ABC':
+        if a[phase][1] == b[phase][1]:
+            raise ValueError(f'identical raw ticks in both logs for {phase}')
+    return pid, other, first[2,], a, b
 
 
 def summary(values):
@@ -167,14 +223,50 @@ def save_csv(path, results):
                 out.writerow([phase, start, int(t.arrival >= start), *t])
 
 
+def metrics(result):
+    start, ticks, counts, stats = result
+    row = dict(zip(COUNTS, counts))
+    row['drain-us'] = drained_at(start, ticks) - (start + 6_000_000)
+    for name, values in stats.items():
+        if values:
+            p50, p95, _, _ = summary(values)
+            row[name + '-us-p50'] = p50
+            row[name + '-us-p95'] = p95
+    return row
+
+
+def report_pair(pid, other, screen, baseline, enabled):
+    print(f'F2[{pid}] F3[{other}] {screen}')
+    print('Counts and timings only. Check backboardd and other boot settings separately.')
+    labels = ('A commit', 'B enqueue+commit', 'C commit')
+    rows = [(metrics(baseline[p]), metrics(enabled[p])) for p in 'ABC']
+    print(' ' * 28 + ''.join(f'{label:^30}' for label in labels))
+    print(' ' * 28 + f'{"F2":>10}{"F3":>10}{"F3-F2":>10}' * 3)
+    for key in rows[1][0]:
+        cells = []
+        for before, after in rows:
+            if key in before:
+                cells.append(f'{before[key]:10}{after[key]:10}{after[key] - before[key]:+10}')
+            else:  # Only B called enqueue.
+                cells.append(f'{"-":>10}' * 3)
+        print(f'{key:28}' + ''.join(cells))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=Path)
     parser.add_argument('--caller', action='store_true', help='require app caller mode and a phase B driver hit')
     parser.add_argument('--csv', type=Path, help='new output file, including warm-up')
+    parser.add_argument('--pair', type=Path, metavar='F3', help='compare complete F2 and caller-enabled F3 logs')
     args = parser.parse_args()
+    if args.pair and (args.caller or args.csv):
+        parser.error('--pair takes the baseline first and cannot be combined with --caller or --csv')
     try:
         with args.log.open(encoding='utf8', errors='replace') as lines:
+            if args.pair:
+                with args.pair.open(encoding='utf8', errors='replace') as second:
+                    report_pair(*pair(lines, second))
+                return
             pid, screen, results = check(lines, args.caller)
         if args.csv:
             save_csv(args.csv, results)

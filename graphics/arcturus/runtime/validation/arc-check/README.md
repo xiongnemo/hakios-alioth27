@@ -307,6 +307,7 @@ log as soon as the job finishes. For each boot use a new CSV path.
 ```sh
 python3 -I -B "$check/compare_frames.py" "$baseline" --csv baseline.csv
 python3 -I -B "$check/compare_frames.py" "$enabled" --caller --csv enabled.csv
+python3 -I -B "$check/compare_frames.py" "$baseline" --pair "$enabled"
 python3 -I -B "$check/test_compare_frames.py"
 ```
 
@@ -335,3 +336,15 @@ is the handler entry, which can precede `returned`. Zero means the call did
 not occur. Result codes 1, 2 and 4 mean busy, nil drawable and completed.
 The host recomputes counts from the raw records and reports nearest-rank
 P50/P95/P99/max for measured ticks, including any completion tail.
+
+`--pair` validates both complete loader logs before printing any results.
+F2 is the baseline, F3 the caller-enabled run. It checks the reported device
+and display settings match and rejects identical raw samples across boots.
+A kept prefix and ring suffix need at least one record in common. A log
+that contains only phase totals lacks the timestamps needed to verify them.
+For each phase the table shows both values and F3 minus F2. `drain-us`
+measures the positive overrun of the last recorded acquisition, commit
+return or handler past the deadline, or zero if all three stayed inside.
+A warm-up callback remains outside the counts even if its command finishes
+in the window. Verify the backboardd and other boot settings independently
+before interpreting any difference.
