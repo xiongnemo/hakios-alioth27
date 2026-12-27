@@ -37,7 +37,7 @@ struct Resource {
     uint8_t textureDim;     // KernelTextureDim
     uint8_t textureArray;   // 1 for the array forms
     uint8_t element;        // KernelElement
-    bool nullTexture;       // the front end's reserved slot for air.get_null_texture_*: not served by the dispatch yet
+    bool nullTexture;       // the front end's reserved slot for air.get_null_texture_*: the draw or the dispatch binds the queue's
     bool inlineSampler;     // a constexpr sampler (air_resource.inline_sampler): its state below, bound by the runtime at INDEX
     std::string typeName;   // air.arg_type_name as declared
     // a member of an argument buffer (air_resource.argbuf_*): the set's own Metal [[buffer(n)]] and the member's byte

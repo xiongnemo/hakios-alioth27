@@ -787,9 +787,14 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         CHECK(cb->dispatch(k, groups, local, bind({}, {writeOnly.get()})));
         if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
     }
-    // a sampled texture with nothing at its index, or the wrong class or usage; the image at 0 is fine
-    CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get()})), "tex_copy: no texture bound at index 1"));
-    CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), nullptr})), "tex_copy: no texture bound at index 1"));
+    // a sampled texture of the wrong class; the image at 0 is fine. With nothing at its index the queue's null texture is
+    // read (Metal reads nought there), and a sampler nobody bound is the all-zero one: the dispatch goes out
+    for (const Bindings& given : {bind({}, {u32.get()}), bind({}, {u32.get(), nullptr})}) {
+        const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(texCopyLike(), groups, local, given));
+        if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
+    }
     CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), f32.get()})), "texture 1 is R32Float (float); tex_copy reads it as texture2d<uint>"));
     {
         // (a read of a texture made without shader-read usage: served, as above)
@@ -798,10 +803,14 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         CHECK(cb->dispatch(texCopyLike(), groups, local, bind({}, {u32.get(), writeOnly.get()})));
         if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
     }
-    // a sampler the kernel names with nothing at its index
-    CHECK(has(refused(r, texSampleLike(), bind({Binding{out.get(), 0}}, {rgba.get()})), "tex_sample_gid: no sampler bound at index 0"));
-    CHECK(has(refused(r, texSampleLike(), bind({Binding{out.get(), 0}}, {rgba.get()}, {nullptr})), "tex_sample_gid: no sampler bound at index 0"));
-    // ... and its buffer, as before
+    for (const Bindings& given : {bind({Binding{out.get(), 0}}, {rgba.get()}), bind({Binding{out.get(), 0}}, {rgba.get()}, {nullptr}),
+                                  bind({Binding{out.get(), 0}}, {})}) {
+        const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(texSampleLike(), groups, local, given));
+        if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
+    }
+    // its buffer it has to have, as before
     CHECK(has(refused(r, texSampleLike(), bind({}, {rgba.get()}, {&s})), "tex_sample_gid: no buffer bound at index 0"));
     // the kernel's own counts: NSAMP's 5 bits, UBO descriptors nobody binds, indices past the tables
     {
@@ -1254,9 +1263,16 @@ TEST(the_three_texture_kernels_compiled_in_process_dispatch_on_the_fake) {
     CHECK_EQ(s.lastDispatch.samplerCount, 1u);
     if (!s.lastDispatch.samp.empty()) CHECK_EQ(s.lastDispatch.samp[0].dword[0], 0x920u);
     CHECK_EQ(s.dispatches, 3u);
+    // nothing bound to be sampled: a 1x1 texture of the queue's in its slot, and the all-zero sampler
+    s = dispatched(r, copy->kernel, bind({}, {out.get()}));
+    CHECK_EQ(s.lastDispatch.textureCount, 2u);
+    if (s.lastDispatch.tex.size() == 2) {
+        const auto null = r.queue->nullTexture(nullptr)->sampledDescriptor();
+        CHECK(std::memcmp(s.lastDispatch.tex[1].dword, null.dword, sizeof null.dword) == 0);
+    }
+    s = dispatched(r, sample->kernel, bind({Binding{result.get(), 0}}, {rgba.get()}));
+    if (!s.lastDispatch.samp.empty()) CHECK_EQ(s.lastDispatch.samp[0].dword[0], 0u);
     // the refusals hold for the real kernels too
-    CHECK(has(refused(r, copy->kernel, bind({}, {out.get()})), "tex_copy: no texture bound at index 1"));
-    CHECK(has(refused(r, sample->kernel, bind({Binding{result.get(), 0}}, {rgba.get()})), "tex_sample_gid: no sampler bound at index 0"));
     CHECK(has(refused(r, fill->kernel, bind({Binding{c.get(), 0}}, {in.get()})), "texture 0 was made without shader-write usage; tex_fill writes it"));
 }
 #endif

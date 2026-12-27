@@ -365,6 +365,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         for (uint32_t t = 0; t < numTex; t++) {
             if (k.textures[t].kind != kTexSampled) continue;
             const Texture* tex = nullptr;
+            if (t < bindings.textures.size() && bindings.textures[t] != nullptr && (k.textures[t].isNull || (bindings.nullMask >> t & 1))) {
+                // the null texture, put there by the dispatch: its 1x1 descriptor whatever the kernel samples it as (render.cpp)
+                TexConst d = bindings.textures[t]->sampledDescriptor();
+                memcpy(tableCpu + kTableTexConstAt + 64 * t, d.dword, sizeof d.dword);
+                continue;
+            }
             if (!boundTexture(t, &tex)) {
                 return false;
             }
@@ -379,9 +385,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         }
         for (uint32_t m = 0; m < numSampDesc; m++) {
             if (((k.samplerMask >> m) & 1) == 0) continue;
-            if (m >= bindings.samplers.size() || bindings.samplers[m] == nullptr) {
-                return refuse(why, std::string(k.name) + ": no sampler bound at index " + n(m));
-            }
+            // (nothing bound: the all-zero sampler, as in a draw)
+            if (m >= bindings.samplers.size() || bindings.samplers[m] == nullptr) continue;
             memcpy(tableCpu + kTableTexSampAt + 16 * m, bindings.samplers[m]->words, 16);
         }
     }
@@ -764,9 +769,27 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     // private memory is the queue's, as for a draw: the kernel spills into it, so the submission names it for writing
     Bindings withScratch;
     const Bindings* b = &bindings;
+    // a sampled slot nothing is bound at, and the front end's own null slot, get the queue's null texture, as in a draw
+    // (Metal reads nought there; refused, the whole dispatch was dropped). An image has to be bound: there is nowhere to
+    // store to
+    for (uint32_t i = 0; i < kMaxTextureSlots && i < k.numTextureSlots; i++) {
+        if (k.textures[i].kind != kTexSampled) continue;
+        const bool unbound = i >= bindings.textures.size() || bindings.textures[i] == nullptr;
+        if (!k.textures[i].isNull && !unbound) continue;
+        if (nullTex_ == nullptr && (nullTex_ = queue_.nullTexture(&why)) == nullptr) {
+            return fail(std::string("no null texture: ") + why);
+        }
+        if (b == &bindings) {
+            withScratch = bindings;
+            b = &withScratch;
+        }
+        if (withScratch.textures.size() <= i) withScratch.textures.resize(i + 1, nullptr);
+        withScratch.textures[i] = nullTex_.get();
+        withScratch.nullMask |= 1u << i;
+    }
     std::shared_ptr<Buffer> scratch;
     if (k.pvtmemSize != 0) {
-        withScratch = bindings;
+        if (b == &bindings) withScratch = bindings;
         scratch = queue_.privateMemory(k.pvtmemSize, k.pvtmemPerWave, &withScratch.privateMemory, &why);
         if (scratch == nullptr) {
             return fail(std::string("no private memory: ") + why);
@@ -807,8 +830,8 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
     if (args != nullptr) use(*args, false);   // the CP reads the counts from it as it runs
     // every texture bound, the kernel's or not (an extra one is harmless to name): its memory is used for the flight and
     // kept alive until completion, written when the kernel stores through it
-    for (size_t i = 0; i < bindings.textures.size(); i++) {
-        const Texture* t = bindings.textures[i];
+    for (size_t i = 0; i < b->textures.size(); i++) {
+        const Texture* t = b->textures[i];
         if (t == nullptr) continue;
         bool writes = i < kMaxTextureSlots && k.textures[i].kind == kTexImage && k.textures[i].write;
         // (or a mip level of it the kernel stores into through a level slot)

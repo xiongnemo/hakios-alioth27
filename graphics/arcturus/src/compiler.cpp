@@ -907,19 +907,15 @@ bool inlineSamplersOf(const Translation& t, std::vector<std::pair<uint32_t, Samp
 }
 
 // The slot the front end reserves for air.get_null_texture_*, which the runtime owes a 1x1 texture of its own
-// (nir_air.h). A draw binds one (CommandQueue::nullTexture); a dispatch does not yet, so a kernel asking for it is
-// refused here rather than at every dispatch. A stage's slot is marked in the kernel's table for the draw to find.
-bool nullTextures(const Translation& t, Kernel& k, bool served, std::string* why) {
+// (nir_air.h). A draw and a dispatch bind one (CommandQueue::nullTexture): the slot is marked in the kernel's table for
+// them to find.
+void nullTextures(const Translation& t, Kernel& k) {
     for (unsigned i = 0; i < t.info.num_resources; i++) {
         const air_resource& r = t.info.resources[i];
         if (r.kind != AIR_RESOURCE_TEXTURE || !r.null_texture) continue;
-        if (!served) {
-            return refuse(why, std::string(t.name()) + " asks for Metal's null texture at index " + std::to_string(r.index) + ": not served in a dispatch yet");
-        }
         // (a slot no instruction samples stays kTexNone: nothing is bound there, as for any declared and unread texture)
         if (r.index < kMaxTextureSlots && k.textures[r.index].kind == kTexSampled) k.textures[r.index].isNull = 1;
     }
-    return true;
 }
 
 // Which order the lowering runs in, because the two consumers Mesa has for this NIR disagree and the fixtures follow
@@ -1695,7 +1691,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
     auto out = std::make_unique<CompiledKernel>();
     uint32_t highestSampler = 0;
     if (!walkTextures(t.nir, out->kernel, &highestSampler, why, &t.info)) return nullptr;
-    if (!nullTextures(t, out->kernel, false, why)) return nullptr;
+    nullTextures(t, out->kernel);
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
@@ -2598,7 +2594,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     OutputClasses classes;
     if (!walkOutputClasses(t.nir, classes, why)) return nullptr;
     out->writesMemory = writesMemoryOf(t.nir);
-    if (!nullTextures(t, out->stage.k, true, why)) return nullptr;
+    nullTextures(t, out->stage.k);
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     // a fragment stage's device buffers past the vertex stage's in the one IBO table: every SSBO index the front end
     // emitted plus IBO_BASE, and ir3's count of them (num_ssbos, the table's extent) as far again
