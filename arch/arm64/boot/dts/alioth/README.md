@@ -258,8 +258,9 @@ after each thing they announce (`wifi_pause=0`: not). The other PCIe port in use
 ## The modem's files and steps
 
 The modem has no storage of its own that is used here: every program it runs is given to it at each start. The files are the phone's and
-hold its identity and calibration, so they are never published. They take about 150 MB, more than the loader has room for beside the
-kernel (64 MB for both), so they belong into the system image's `/fw/`; the kernel looks there after the small image's.
+hold its identity and calibration, so they are never published. They take 150 MB, 63 compressed, more than the loader has room for beside
+the small image and the kernel (64 MB for all), so they belong into the system image's `/fw/` (`MODEM_FW=DIR` of `darwin/tools/mkimage26.py`, with `sdx55m/` and
+`mdm/` in DIR); the kernel looks there after the small image's.
 
 | File | From the phone's | What it is |
 | --- | --- | --- |

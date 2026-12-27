@@ -537,13 +537,23 @@ def modem_firmware():
     /vendor/firmware's yupik_ipa_fws.* put in it), served to the modem over TFTP as /fw/image, and the modem's own
     image, modem.mdt and its segments, is /fw/modem.* as well (85 MB: too much for the small image). The phone's
     own files (firmware/BOARD/, never published).
+
+    An SDX55's (mdm=N, drivers/board/sdx55.c) are DIR/sdx55m, its programs with sahara.txt, and DIR/mdm, the files it
+    reads: 150 MB as they are, 63 in the image. The kernel keeps a copy of each it has read (64 at most:
+    drivers/board/image.c); the modem reads its programs and a few of the others.
     """
     src = os.environ.get('MODEM_FW')
     if not src:
         return
+    if os.path.isfile(os.path.join(src, 'sdx55m', 'sahara.txt')):
+        names = [name for name in ('sdx55m', 'mdm') if os.path.isdir(os.path.join(src, name))]
+        for name in names:
+            shutil.copytree(os.path.join(src, name), os.path.join(WORK, 'fw', name))
+        print(f'mkimage26: the SDX55\'s files as /fw/{{{",".join(names)}}}')
+        return
     image = os.path.join(src, 'image')
     if not os.path.isfile(os.path.join(image, 'modem.mdt')):
-        raise SystemExit(f'mkimage26: MODEM_FW={src} has no image/modem.mdt (the phone\'s /vendor/firmware_mnt/image)')
+        raise SystemExit(f'mkimage26: MODEM_FW={src} has no image/modem.mdt (the phone\'s /vendor/firmware_mnt/image) and no sdx55m/sahara.txt')
     dst = os.path.join(WORK, 'fw')
     shutil.copytree(image, os.path.join(dst, 'image'))
     for name in sorted(os.listdir(image)):
