@@ -1459,8 +1459,13 @@ static bool xrStore(nir_builder* b, nir_intrinsic_instr* in, void* data) {
         }
         pixel[c] = c == 3 && !alpha ? nir_imm_float(b, 1) : xrCode(b, x, c != 3 && (writes.gamma & bit), c == 3);
     }
-    nir_def* encoded = nir_vec(b, pixel, 4);
-    nir_src_rewrite(value, v->bit_size == 16 ? nir_f2f16(b, encoded) : encoded);
+    // The XR plane is RGBA16F. The CPU decoder and clears use nearest
+    // even. A float output left to the A650 colour path instead lost one
+    // binary16 step at sRGB code 921 (1.1240234375 instead of 1.125). Round
+    // only after blending, quantising the code and decoding back to linear.
+    // Preserve the store type, with no rounding left to do at export.
+    nir_def* half = nir_f2f16_rtne(b, nir_vec(b, pixel, 4));
+    nir_src_rewrite(value, v->bit_size == 16 ? half : nir_f2f32(b, half));
     lower.changed |= bit;
     return true;
 }
