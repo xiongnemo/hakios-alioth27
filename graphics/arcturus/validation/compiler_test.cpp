@@ -3038,3 +3038,26 @@ TEST(compiler_links_wide_varyings_by_name_and_component) {
     fs->varyingSpans[0] = fs->varyingSpans[32];
     CHECK(!linkProgram(vs, fs, PixelFormat::kRGBA32Float, &why));
 }
+
+TEST(apple3_a_post_tessellation_vertex_exports_position_and_not_fragment_depth) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("apple3_patch");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const bool saved = compilerSetApple3(true);
+    std::string why;
+    auto patch = compileStage(bc.data(), bc.size(), &why);
+    CHECK(patch);
+    if (!patch) std::printf("       patch: %s\n", why.c_str());
+    if (patch) {
+        const auto& s = patch->stage;
+        CHECK_EQ(unsigned(s.kind), unsigned(kStageTessEval));
+        CHECK(s.positionRegid != a6xx::kRegidNone);
+        CHECK_EQ(s.depthRegid, a6xx::kRegidNone);
+        CHECK_EQ(s.numColorOutputs, 0u);
+        CHECK_EQ(s.numAttributes, 0u);
+        CHECK_EQ(patch->varyingNames.size(), 1u);
+        if (!patch->varyingNames.empty()) CHECK(patch->varyingNames[0] == "generated(5colorDv4_f)");
+    }
+    compilerSetApple3(saved);
+}

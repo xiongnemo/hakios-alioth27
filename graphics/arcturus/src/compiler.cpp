@@ -1644,10 +1644,16 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
     s.positionRegid = a6xx::kRegidNone;
     s.pointSizeRegid = a6xx::kRegidNone;
     s.writesLayer = s.writesViewport = 0;
+    // A domain shader consumes control-point inputs, not VFD attributes.
+    // Its position and user outputs use the vertex namespace. Slot zero
+    // would otherwise alias FRAG_RESULT_DEPTH.
+    const bool geometryOutput = vs || (s.kind == kStageTessEval && apple3());
     if (vs) {
         for (unsigned i = 0; i < v->inputs_count; i++) {
             if (!v->inputs[i].sysval && v->inputs[i].regid != a6xx::kRegidNone) s.numAttributes++;
         }
+    }
+    if (geometryOutput) {
         s.positionRegid = writtenOutputRegid(v, VARYING_SLOT_POS);
         s.pointSizeRegid = writtenOutputRegid(v, VARYING_SLOT_PSIZ);
         s.writesLayer = writtenOutput(v, VARYING_SLOT_LAYER) >= 0;
@@ -1669,7 +1675,7 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         s.colorRegid[i] = a6xx::kRegidNone;
         s.colorHalf[i] = 0;
-        if (!vs) {
+        if (!geometryOutput) {
             int k = writtenOutput(v, gl_varying_slot(FRAG_RESULT_DATA0 + i));
             if (k >= 0) {
                 // ir3_get_output_regid's HALF_REG_ID, split into the two fields
@@ -1680,7 +1686,7 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
         }
     }
     s.depthRegid = s.sampleMaskRegid = s.stencilRefRegid = a6xx::kRegidNone;
-    if (!vs) {
+    if (!geometryOutput) {
         s.depthRegid = writtenOutputRegid(v, FRAG_RESULT_DEPTH);
         s.sampleMaskRegid = writtenOutputRegid(v, FRAG_RESULT_SAMPLE_MASK);
         s.stencilRefRegid = writtenOutputRegid(v, FRAG_RESULT_STENCIL);
@@ -1993,7 +1999,9 @@ bool stageWithinLimits(const CompiledStage& c) {
     const Stage& s = c.stage;
     const Kernel& k = s.k;
     const uint64_t bytes = 4ull * c.words.size();
-    return s.kind <= kStageFragment && s.numInputs <= kMaxStageInputs && s.numOutputs <= kMaxStageOutputs &&
+    const bool domain = apple3() && s.kind == kStageTessEval && s.positionRegid != a6xx::kRegidNone &&
+                        s.depthRegid == a6xx::kRegidNone && !s.numColorOutputs && !s.numAttributes;
+    return (s.kind <= kStageFragment || domain) && s.numInputs <= kMaxStageInputs && s.numOutputs <= kMaxStageOutputs &&
            s.numColorOutputs <= kMaxColorOutputs && s.numSamplerPrefetch <= kMaxSamplerPrefetch && k.numUboRanges <= kMaxUboRanges &&
            k.numTextureSlots <= kMaxTextureSlots && k.numBufs <= kMaxBufs && 128ull * k.instrlen <= bytes &&
            k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
@@ -2803,7 +2811,8 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     }
     // Keep the complete AIR linkage spelling (including generated/user)
     // for each stage's own slots. The two local argument names may differ.
-    if (out->varyingSpans.empty() && (out->stage.kind == kStageVertex || out->stage.kind == kStageFragment)) {
+    if (out->varyingSpans.empty() && (out->stage.kind == kStageVertex || out->stage.kind == kStageFragment ||
+                                     (out->stage.kind == kStageTessEval && apple3()))) {
         for (unsigned i = 0; i < t.info.num_varyings; i++) {
             const air_varying& var = t.info.varyings[i];
             if (var.slot < VARYING_SLOT_VAR0 || var.slot >= VARYING_SLOT_VAR0 + 32) continue;

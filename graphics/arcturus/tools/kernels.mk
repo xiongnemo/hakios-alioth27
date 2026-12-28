@@ -119,6 +119,7 @@ DRIVER_LL        = $(addprefix tools/kernels/,apple3_int64.ll vary_many_vs.ll va
 # The direct texture and sampler array ABI needs the driver's opt-in compiler option.
 DRIVER_LL       += tools/kernels/apple3_arrays.ll
 DRIVER_LL       += tools/kernels/tri_cshadow_fs.ll
+DRIVER_LL       += tools/kernels/apple3_patch.ll
 KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL) $(DRIVER_LL),$(KERNEL_LL)))
 
 out/host/ir3-dump/ir3_cmdline.c: tools/mesa/ir3-dump.patch $(IR3_CMDLINE_C)
