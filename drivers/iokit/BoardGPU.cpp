@@ -301,6 +301,11 @@ static struct {
 	uint32_t fence;
 	int32_t pid;
 } gGPUOwners[GPU_OWNERS];
+/* Same lifetime as gGPUOwners. The caller of submit and the swapper may
+ * differ. Record the former, not the process that opened the user client. */
+bool gMiniTraceSubmits;
+static struct mini_submit_stamp gStamps[GPU_OWNERS];
+
 static int32_t gGPUGuiltyPid = -1;
 static uint64_t gGPUGuiltyAt;
 extern "C" void loader_log_line(const char *line);
@@ -454,13 +459,21 @@ gpuWaitList(const uint32_t * fences, unsigned count, uint64_t milliseconds)
 }
 
 bool
-MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, struct mini_submit_stamp * stamp)
 {
-	uint32_t fence = surface->drawn;
+	uint32_t fence = __atomic_load_n(&surface->drawn, __ATOMIC_ACQUIRE);
 	bool done = true;
 
 	if (fence != 0 && gGPULock != NULL) {
 		IOLockLock(gGPULock);
+		if (stamp != NULL) {
+			*stamp = gStamps[fence % GPU_OWNERS];
+			if (stamp->fence != fence) {
+				stamp->at = stamp->held = 0;   /* slot reused: never attribute to a different job */
+				stamp->pid = 0;
+			}
+			stamp->fence = fence;
+		}
 		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
 		IOLockUnlock(gGPULock);
 	}
@@ -2149,7 +2162,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	struct msm_gem_submit_cmd * cmds = NULL;
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
-	uint64_t began, nanos, again;
+	uint64_t began, nanos, again, held = 0;
+	const bool traceSwap = MiniIOSurfaceTracing();
+	uint32_t heldSid = 0;
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
@@ -2184,10 +2199,12 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
 			    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0);
+			if (traceSwap && reading && !heldSid) heldSid = b->surface->sid;
 		}
 		if (!reading) {
 			break;
 		}
+		if (traceSwap && waited == 0) held = mach_absolute_time();
 		if (waited == 1) {
 			gGPUStat.shownWaits++;
 		}
@@ -2198,6 +2215,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		hakios_display_poll_settle();
 		IOLockLock(gGPULock);
 	}
+	if (held) held = mach_absolute_time() - held;
 	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
 		uint64_t waited = mach_absolute_time();
 
@@ -2324,6 +2342,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (request->fence == 0) {
 		hakios_gpu_submission_dropped();
 	}
+	if (traceSwap && request->fence != 0) {
+		struct mini_submit_stamp * stamp = &gStamps[request->fence % GPU_OWNERS];
+		stamp->at = mach_absolute_time();
+		stamp->held = held;
+		stamp->pid = proc_selfpid();
+		stamp->fence = request->fence;
+	}
 	gpuOwnerNote(request->fence, fPid);
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
 	fLastFence = request->fence != 0 ? request->fence : fLastFence;
@@ -2372,7 +2397,21 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			b->fence = request->fence;
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
-				b->surface->drawn = request->fence;
+				MiniIOSurface * s = b->surface;
+				__atomic_store_n(&s->drawn, request->fence, __ATOMIC_RELEASE);
+				if (traceSwap && __atomic_load_n(&s->fbProbeAt, __ATOMIC_ACQUIRE)) {
+					const uint64_t at = __atomic_exchange_n(&s->fbProbeAt, 0, __ATOMIC_ACQ_REL);
+					const struct mini_submit_stamp &stamp = gStamps[request->fence % GPU_OWNERS];
+					if (at && stamp.at >= at) {
+						/* Next write to this object, possibly a later frame. */
+						uint64_t start, ns, hold;
+						absolutetime_to_nanoseconds(at, &start);
+						absolutetime_to_nanoseconds(stamp.at - at, &ns);
+						absolutetime_to_nanoseconds(held, &hold);
+						hakios_tl("fb-stale: next sid=%u start_us=%llu fence=%u pid=%d dt_us=%llu wait_sid=%u hold_us=%llu reading=%u flags=%#x\n",
+						    s->sid, start / 1000, request->fence, stamp.pid, ns / 1000, heldSid, hold / 1000, s->shownReading, flags);
+					}
+				}
 			}
 		}
 	}

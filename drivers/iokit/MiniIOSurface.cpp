@@ -3069,6 +3069,7 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 				}
 			}
 			sh->seed++;
+			if (!locking && MiniIOSurfaceTracing()) __atomic_add_fetch(&s->fbUnlocked, 1, __ATOMIC_RELEASE);
 			if (s->snapshotLock != NULL) {
 				IOLockUnlock(s->snapshotLock);
 			}
