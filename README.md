@@ -30,18 +30,18 @@ screenshots of the phone below.
 
 ## Screenshots
 
-iOS 27.2 on a Redmi K40, 27 and 28 December 2026, drawn by the phone's GPU.
+iOS 27.2 on a Redmi K40, 27 to 29 December 2026, drawn by the phone's GPU.
 
 <table>
   <tr>
     <td align="center"><img src="Documentation/assets/alioth/ios27-lock-screen-2026-12-27.jpg" width="195" alt="iOS 27.2 lock screen on the Redmi K40"></td>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-home-screen-2026-12-27.jpg" width="195" alt="iOS 27.2 home screen on the Redmi K40"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-home-screen-2026-12-29.jpg" width="195" alt="iOS 27.2 home screen on the Redmi K40"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-calculator-2026-12-27.jpg" width="195" alt="Calculator on iOS 27.2 on the Redmi K40"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-about-2026-12-28.jpg" width="195" alt="Settings, General, About on iOS 27.2 on the Redmi K40"></td>
   </tr>
   <tr>
     <td width="25%">The lock screen.</td>
-    <td width="25%">The home screen. The two white squares are the Notes and Calendar widgets, which stay empty: not solved yet.</td>
+    <td width="25%">The home screen at the panel's own 1080 x 2400, with the Notes and Calendar widgets.</td>
     <td width="25%">Calculator.</td>
     <td width="25%">Settings > General > About. The system takes the phone for an iPhone 11. It runs from RAM, so there is no storage to show; the serial number is covered.</td>
   </tr>
@@ -49,17 +49,19 @@ iOS 27.2 on a Redmi K40, 27 and 28 December 2026, drawn by the phone's GPU.
     <td align="center"><img src="Documentation/assets/alioth/ios27-bluetooth-2026-12-28.jpg" width="195" alt="Bluetooth settings on iOS 27.2 on the Redmi K40, another phone connected"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-safari-2026-12-28.jpg" width="195" alt="Google in Safari on iOS 27.2 on the Redmi K40"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-notes-2026-12-28.jpg" width="195" alt="Notes with the keyboard on iOS 27.2 on the Redmi K40"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-wallpapers-2026-12-29.jpg" width="195" alt="The lock screen's wallpapers on iOS 27.2 on the Redmi K40"></td>
   </tr>
   <tr>
     <td width="25%">Settings > Bluetooth, another phone just paired and connected.</td>
     <td width="25%">Google in Safari over Wi-Fi, at the panel's own 1080 x 2400. The list of trending searches is blurred.</td>
     <td width="25%">Notes with the keyboard, 1080 x 2400 too.</td>
+    <td width="25%">The lock screen held: its wallpapers, with Customize.</td>
   </tr>
 </table>
 
 ## Status
 
-As of 28 December 2026. **iOS 27.2 boots to the home screen and its apps open, all drawn by the GPU.** It runs from RAM
+As of 29 December 2026. **iOS 27.2 boots to the home screen and its apps open, all drawn by the GPU.** It runs from RAM
 only: nothing is written to the phone, nothing is kept over a reboot, and the reboot brings Android back.
 
 | What | State |
@@ -83,7 +85,8 @@ only: nothing is written to the phone, nothing is kept over a reboot, and the re
 | Infrared LED, flashlight | The infrared LED's engine sends a test signal, not tried on a television. The flashlight's module answers and has not been lit yet. Both off unless asked for. |
 | GPS | The receiver in the modem works: indoors, without any help data, the first position came after four minutes. iOS's own location service has not been tried with it yet. Off unless asked for. |
 | Microphones, cameras, telephony | Not working. |
-| Notes and Calendar widgets | Empty. |
+| Notes and Calendar widgets | Have their content since 29 December (two starts). |
+| The lock screen's Customize | Opens since 29 December (two starts); nothing has been changed and kept with it yet. |
 
 "Seen on the phone", "runs in QEMU" and "passes the host tests" are three different things here, as upstream says. The
 table above is what was seen on the phone, unless it says otherwise. Details, boot arguments and the files each part needs:

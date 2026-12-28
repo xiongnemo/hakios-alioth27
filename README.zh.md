@@ -25,18 +25,18 @@ QEMU 上启动。这个仓库是 HakiOS 的副本，带完整历史：
 
 ## 截图
 
-Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日和 28 日，画面由手机的 GPU 绘制。
+Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日到 29 日，画面由手机的 GPU 绘制。
 
 <table>
   <tr>
     <td align="center"><img src="Documentation/assets/alioth/ios27-lock-screen-2026-12-27.jpg" width="195" alt="Redmi K40 上的 iOS 27.2 锁屏"></td>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-home-screen-2026-12-27.jpg" width="195" alt="Redmi K40 上的 iOS 27.2 主屏幕"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-home-screen-2026-12-29.jpg" width="195" alt="Redmi K40 上的 iOS 27.2 主屏幕"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-calculator-2026-12-27.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的计算器"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-about-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的「关于本机」"></td>
   </tr>
   <tr>
     <td width="25%">锁屏。</td>
-    <td width="25%">主屏幕。两个白色方块是「备忘录」和「日历」小组件，一直是空白的，还没解决。</td>
+    <td width="25%">主屏幕，屏幕原生的 1080 x 2400，带「备忘录」和「日历」小组件。</td>
     <td width="25%">计算器。</td>
     <td width="25%">设置 > 通用 > 关于本机。系统把这台手机当成 iPhone 11。目前在内存里运行，所以没有容量可显示；序列号已遮住。</td>
   </tr>
@@ -44,17 +44,19 @@ Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日和 28 日，画面由手机�
     <td align="center"><img src="Documentation/assets/alioth/ios27-bluetooth-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的蓝牙设置，已连接另一台手机"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-safari-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的 Safari，打开谷歌"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-notes-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的备忘录和键盘"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-wallpapers-2026-12-29.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的锁屏壁纸"></td>
   </tr>
   <tr>
     <td width="25%">设置 > 蓝牙，刚和另一台手机配对并连接上。</td>
     <td width="25%">Safari 通过 Wi-Fi 打开谷歌，画面是屏幕自己的 1080 x 2400。热搜列表已模糊处理。</td>
     <td width="25%">备忘录和键盘，同样是 1080 x 2400。</td>
+    <td width="25%">长按锁屏：选择壁纸，下面是「自定」。</td>
   </tr>
 </table>
 
 ## 状态
 
-截至 2026 年 12 月 28 日。**iOS 27.2 可以启动到主屏幕，App 能打开，画面全部由 GPU 绘制。** 只在内存里运行：不往手机里写任何
+截至 2026 年 12 月 29 日。**iOS 27.2 可以启动到主屏幕，App 能打开，画面全部由 GPU 绘制。** 只在内存里运行：不往手机里写任何
 东西，重启后什么都不保留，手机回到 Android。
 
 | 项目 | 状态 |
@@ -78,7 +80,8 @@ Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日和 28 日，画面由手机�
 | 红外发射、手电筒 | 红外发射电路能发出测试信号，还没对着电视试过；手电筒模块有应答，还没点亮过。两个都默认关闭。 |
 | GPS | 基带里的接收机能用：在室内、没有任何辅助数据时，四分钟得到第一个位置。iOS 自己的定位服务还没试过。默认关闭。 |
 | 麦克风、相机、电话 | 不能用。 |
-| 「备忘录」和「日历」小组件 | 空白。 |
+| 「备忘录」和「日历」小组件 | 12 月 29 日起能显示内容（两次开机都正常）。 |
+| 锁屏的「自定」 | 12 月 29 日起能打开（两次开机都正常）；还没用它改过并保存壁纸。 |
 
 和上游一样，「在手机上看到」「在 QEMU 里能跑」「电脑上的测试通过」是三回事。上表除非另外注明，写的都是在手机上看到的。细节、
 启动参数和每个部分需要的文件，见[板级 README](arch/arm64/boot/dts/alioth/README.md)（英文）。
