@@ -1,0 +1,32 @@
+# What the K40 leaves out of a system image that runs from RAM, besides mkimage26.py's own --prune, so that iOS 27.2 with
+# its shader libraries (METAL=1) stays under the 4 GiB - 1 of one download with room to spare:
+#
+#   METAL=1 darwin/tools/mkimage26.py --prune --leave-out arch/arm64/boot/dts/alioth/ram-image.txt OUT.apfs
+#
+# The rules: darwin/tools/leave_out.py. Frameworks and services stay (MapKit does; only Maps goes).
+
+# applications that only take room
+Podcasts
+Maps
+Freeform
+Music
+Books
+Journal
+Fitness
+Games
+AppleTV
+News
+Stocks
+Weather
+Tips
+# ... with nothing here to work with: no headset, no HomeKit, no health sensors
+AppleVisionProApp
+Home
+Health
+
+# what only those applications show
+path:System/Library/Health/FeedItemPlugins
+path:System/Library/PrivateFrameworks/WeatherUI.framework/VFX
+
+# programs for the iPhone's Neural Engine, which this phone has not: the networks for the CPU lie beside them
+ext:.hwx
