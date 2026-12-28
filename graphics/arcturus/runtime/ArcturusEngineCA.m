@@ -4289,6 +4289,7 @@ hm_install_patch_setters(void)
 
 static bool hm_apple3;
 static bool hm_nocopy;     /* metal_nocopy */
+static bool hm_ms_stencil; /* metal_ms_stencil */
 static bool hm_nocopy_tex; /* metal_nocopy_tex */
 
 static bool
@@ -4320,6 +4321,8 @@ hm_device_policy(uint32_t chip)
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
 			hm_nocopy = hm_metal_opt_in(chip, name, args, "metal_nocopy");
+			hm_ms_stencil = hm_metal_opt_in(chip, name, args, "metal_ms_stencil");
+			if (hm_ms_stencil) hm_print("metal-ms-stencil: short tile fill enabled for %s\n", name);
 			hm_nocopy_tex = hm_metal_opt_in(chip, name, args, "metal_nocopy_tex");
 			if (hm_nocopy_tex) hm_print("metal-nocopy-tex: enabled for %s\n", name);
 			if (hm_nocopy) hm_print("metal-nocopy: enabled for %s\n", name);
@@ -4459,6 +4462,7 @@ hm_device_policy(uint32_t chip)
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
 	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
 	hm_device_policy(chip);
+	arcturus_engine_device_set_ms_stencil(_gpu, hm_ms_stencil);
 	arcturus_engine_device_set_apple3(_gpu, hm_apple3_enabled());
 	if (hm_trim_enabled) _trim = [[ArcturusTrim alloc] initWithGPU:_gpu];
 	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
@@ -6575,6 +6579,11 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 		texture = arcturus_engine_texture_new_multisample(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 							       (unsigned)[descriptor height], samples,
 							       (unsigned)(usage & ~(MTLTextureUsage)MTLTextureUsageShaderWrite));
+		if (hm_ms_stencil && texture && [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8 &&
+		    (([descriptor height] + 15) & 16)) {
+			HM_ONCE("metal-ms-stencil: short D32S8 plane %lux%lu samples=%u\n",
+			    (unsigned long)[descriptor width], (unsigned long)[descriptor height], samples);
+		}
 		if (texture != NULL && [descriptor sampleCount] == 4 && hm_fps_on()) {
 			static dispatch_once_t firstFour;
 			dispatch_once(&firstFour, ^{

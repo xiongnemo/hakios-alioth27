@@ -243,6 +243,7 @@ struct TextureDesc {
     bool compressed = false;
     bool allowBlock3D = false;           // device opt-in for sampled 3D ASTC LDR, ETC2 and EAC, independent of UBWC
     bool msDepthPitch = false;           // opt in to the sampled D32 plane's MSAA alignment (4 bytes x samples)
+    bool msStencilLinear = false;        // fill a short final MSAA stencil tile by linear words
 };
 
 class Texture {

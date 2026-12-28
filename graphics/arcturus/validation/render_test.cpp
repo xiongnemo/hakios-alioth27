@@ -8672,3 +8672,55 @@ TEST(apple3_buffer_barrier_occurs_only_between_requested_stages) {
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
+
+// The large case is the layout in metal.mem.room. Exercise the very same
+// 16-row remainder with small allocations, including nonzero poison and clear.
+TEST(ms_stencil_whole_clear_respects_the_last_half_tile) {
+    TextureDesc d;
+    d.format = PixelFormat::kDepth32FloatStencil8;
+    d.type = TextureType::k2DMultisample;
+    d.samples = 4;
+    d.width = 1125;
+    d.height = 2436;
+    d.usage = kTextureUsageRenderTarget;
+    d.msStencilLinear = true;
+    std::string why;
+    const FormatInfo* info = nullptr;
+    uint64_t pitch = 0, bytes = 0;
+    CHECK(Texture::plan(d, &info, &pitch, &bytes, &why));
+    CHECK_EQ(pitch, 18432u);
+    CHECK_EQ(bytes, 2448ull * (18432 + 4608));
+    CHECK(2464ull * 4608 > bytes - 2448ull * pitch);
+    for (unsigned samples : {2u, 4u}) for (unsigned height : {33u, 64u}) {
+        Rig r;
+        d.samples = samples;
+        d.width = 1024 / samples - 5;
+        d.height = height;
+        auto t = Texture::make(*r.gpu, d, &why);
+        CHECK(t != nullptr);
+        if (!t) continue;
+        CHECK_EQ(t->stencilPitch(), 1024u);
+        CHECK_EQ(t->stencilPlaneBytes(), height == 33 ? 49152u : 65536u);
+        auto* data = static_cast<uint8_t*>(t->buffer()->contents());
+        auto* plane = data + t->stencilOffset();
+        std::memset(data, 0xcc, t->buffer()->length());
+        RenderPass p;
+        p.depth = p.stencil = t.get();
+        p.depthLoad = samples == 4 ? LoadAction::kClear : LoadAction::kLoad;
+        p.clearDepth = 0.5;
+        p.depthStore = StoreAction::kDontCare;
+        p.stencilLoad = LoadAction::kClear;
+        p.stencilStore = samples == 4 ? StoreAction::kDontCare : StoreAction::kStore;
+        p.clearStencil = samples == 2 ? 0 : 0x5a;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->clear(p));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().tiledFills, unsigned(height == 64) + unsigned(samples == 4));
+        CHECK(std::all_of(data, plane, [](uint8_t v) { return v == 0xcc; }));
+        if (height == 33) CHECK(std::all_of(plane, plane + t->stencilPlaneBytes(),
+            [&](uint8_t v) { return v == (p.clearStencil & 255); }));
+    }
+}
