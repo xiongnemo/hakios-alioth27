@@ -3040,6 +3040,10 @@ watch_setup(void)
 	}
 	CHECK(!gpu_smmu_watching && !watch_reads, "off unless explicitly enabled");
 	boot_args = "gpu_smmu_watch=1";
+	gpu_recover = 1;
+	cb_watch_start();
+	CHECK(!gpu_smmu_watching && !watch_reads, "client recovery can clear the fault");
+	gpu_recover = 0;
 	*reg(SMMU + smmu_context(&core_space) + SMMU_CB_FSR) = 0x400;
 	cb_watch_start();
 	CHECK(gpu_smmu_watching && cbw.have_clean && cbw.clean == 41 && watch_reads == 1 &&
@@ -3076,6 +3080,9 @@ gpu_smmu_first(void)
 	hakios_gpu_smmu_idle();
 	CHECK(watch_reads == 2 && cbw.last == 42 && cbw.fsr == 0x80000402, "sticky sample not reattributed");
 	CHECK(space_faulted(&core_space) && watch_syn == 2 && !logged("THE SMMU REFUSED"), "existing logger omits FAR too");
+	hakios_gpu_report("watch test");
+	CHECK(logged("gpu-smmu: hang") && !logged("in the first command buffer at") &&
+	    watch_syn == 2 && watch_reads == 3, "a hang cannot turn the probe into a fault acknowledgement");
 	CHECK(write_count == before && *reg(cb + SMMU_CB_FSR) == 0x80000402, "never acknowledge or write");
 }
 

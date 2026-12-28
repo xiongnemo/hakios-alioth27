@@ -5459,6 +5459,10 @@ cb_watch_start(void)
 {
 	unsigned enabled = 0;
 	if (PE_parse_boot_argn("gpu_smmu_watch", &enabled, sizeof(enabled)) && enabled == 1 && kll_cx_layout()) {
+		if (gpu_recover) {
+			hakios_say("gpu-smmu: refused with gpu_recover\n");
+			return;
+		}
 		gpu_smmu_watching = true;
 		cb_watch_idle("start", gpu_completed_fence(), true);
 		if (!cbw.samples) hakios_say("gpu-smmu: start skipped, no baseline\n");
@@ -5686,6 +5690,13 @@ hakios_gpu_report(const char *why)
 	    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), rd(gpu.base + CP_RB_RPTR), ring_at,
 	    rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS), rd(gpu.base + CP_HW_FAULT),
 	    rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS));
+	/* A hung ring is not a safe sampling boundary. Preserve any CB0
+	 * evidence for the next idle check and omit both command addresses. */
+	if (gpu_smmu_watching) {
+		step = 0;
+		hakios_say("gpu-smmu: hang sent=%u no idle sample\n", gpu_fence);
+		return;
+	}
 	printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
 	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
 	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
