@@ -56,6 +56,8 @@
 #include <dev/board/board.h>
 #include <dev/board/log.h>          /* hakios_say: the loader's log too */
 
+#include "ramfs_ledger.h"
+
 #define RAMFS_MAX_NAME          255
 #define RAMFS_MAX_XATTR         (16u * 1024 * 1024)  /* of a node's extended attributes together, names and values */
 #define RAMFS_ROOT_INO          2
@@ -127,6 +129,7 @@ struct ramfs_node {
 	void              **rn_pages;           /* rn_nslots slots; NULL is a hole that reads as zeros */
 	uint64_t            rn_nslots;
 	uint64_t            rn_nalloc;          /* pages actually allocated */
+	uint8_t             rn_class;           /* stable creation class, even after unlink */
 	bool                rn_mapped_write;    /* has been mapped writable: the page cache may be ahead of us */
 
 	/* symlink */
@@ -161,6 +164,36 @@ struct ramfs_mount {
 
 /* file pages in use on all the mounts together (each mount has its own lock): for the kernel's memory report */
 _Atomic uint64_t ramfs_pages_in_use;
+/* Boot-arg ramfs_usage=1 counts file pages by creation class and direct allocations by PID every minute. Off by default. */
+static TUNABLE(uint32_t, ramfs_usage, "ramfs_usage", 0);
+static struct rf_ledger ledger;
+
+static void
+ramfs_usage_minute(void)
+{
+	unsigned pid[3] = {0};
+	uint64_t top[3] = {0};
+	for (unsigned i = 0; i < RF_CLASSES; i++) {
+		struct rf_bucket *b = &ledger.classes[i];
+		if (!os_atomic_load(&b->peak, relaxed)) continue;
+		hakios_say("ramfs-use: %s pages=%llu peak=%llu write=%llu pageout=%llu clone=%llu freed=%llu\n",
+		    ramfs_labels[i], os_atomic_load(&b->live, relaxed), os_atomic_load(&b->peak, relaxed),
+		    os_atomic_load(&b->events[RF_DIRECT], relaxed), os_atomic_load(&b->events[RF_MAPPED], relaxed),
+		    os_atomic_load(&b->events[RF_CLONED], relaxed), os_atomic_load(&b->events[RF_RELEASED], relaxed));
+	}
+	for (unsigned i = 0; i < RF_PID_LIMIT; i++) {
+		uint64_t n = os_atomic_load(&ledger.writes[i], relaxed);
+		for (unsigned j = 0; j < 3; j++) {
+			if (n <= top[j]) continue;
+			for (unsigned k = 2; k > j; k--) { top[k] = top[k - 1]; pid[k] = pid[k - 1]; }
+			top[j] = n;
+			pid[j] = i;
+			break;
+		}
+	}
+	hakios_say("ramfs-use: page_size=%u direct_alloc_pid_pages=%u/%llu,%u/%llu,%u/%llu other_pid=%llu\n",
+	    (unsigned)PAGE_SIZE, pid[0], top[0], pid[1], top[1], pid[2], top[2], os_atomic_load(&ledger.overflow, relaxed));
+}
 extern unsigned int vm_page_free_count;      /* osfmk/vm/vm_resident.c, for a refusal's line */
 
 #define RAMFS_MP(mp)    ((struct ramfs_mount *)vfs_fsprivate(mp))
@@ -369,6 +402,7 @@ void ramfs_slabs_minute(void);
 void
 ramfs_slabs_minute(void)
 {
+	if (ramfs_usage == 1) ramfs_usage_minute();
 	const uint64_t failures = os_atomic_load(&ramfs_slab_failures, relaxed);
 	const unsigned long long shared = (unsigned long long)(kmem_range_id_size(KMEM_RANGE_ID_DATA_SHARED) >> 20);
 
@@ -695,6 +729,7 @@ ramfs_free_pages(struct ramfs_node *node, uint64_t from)
 			node->rn_nalloc--;
 			node->rn_mount->rm_pages--;
 			os_atomic_dec(&ramfs_pages_in_use, relaxed);
+			if (ramfs_usage == 1) rf_charge(&ledger, node->rn_class, RF_RELEASED, -1);
 		}
 	}
 }
@@ -1094,6 +1129,7 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 				node->rn_nalloc--;
 				rm->rm_pages--;
 				os_atomic_dec(&ramfs_pages_in_use, relaxed);
+				if (ramfs_usage == 1) rf_charge(&ledger, node->rn_class, RF_RELEASED, -1);
 			}
 		}
 		if (off + len > node->rn_size) {
@@ -1117,6 +1153,8 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 		node->rn_nalloc++;
 		rm->rm_pages++;
 		os_atomic_inc(&ramfs_pages_in_use, relaxed);
+		if (ramfs_usage == 1)
+			rf_charge(&ledger, node->rn_class, can_wait ? RF_DIRECT : RF_MAPPED, can_wait ? proc_selfpid() : -1);
 	}
 	memcpy((char *)node->rn_pages[index] + (off & PAGE_MASK), src, len);
 	if (off + len > node->rn_size) {
@@ -1278,6 +1316,8 @@ ramfs_make(vnode_t dvp, vnode_t *vpp, struct componentname *cnp, struct vnode_at
 		return ENAMETOOLONG;
 	}
 	node = ramfs_node_alloc(rm, type, vap);
+	if (ramfs_usage == 1)
+		node->rn_class = rf_class(dir->rn_class, cnp->cn_nameptr, cnp->cn_namelen, type == VDIR);
 	/* (a class not asked for: the directory's, as APFS has it inherited) */
 	if (vap == NULL || !VATTR_IS_ACTIVE(vap, va_dataprotect_class) || vap->va_dataprotect_class == 0) {
 		node->rn_dpclass = dir->rn_dpclass != 0 ? dir->rn_dpclass : PROTECTION_CLASS_C;
@@ -1732,6 +1772,7 @@ ramfs_copy_pages(struct ramfs_node *src, struct ramfs_node *dst)
 		dst->rn_nalloc++;
 		rm->rm_pages++;
 		os_atomic_inc(&ramfs_pages_in_use, relaxed);
+		if (ramfs_usage == 1) rf_charge(&ledger, dst->rn_class, RF_CLONED, -1);
 	}
 	if (error == 0) {
 		dst->rn_size = size;
@@ -1854,6 +1895,8 @@ ramfs_clone_node(vnode_t svp, vnode_t dvp, struct componentname *cnp, struct vno
 		ramfs_sync_mapping(svp, src);
 	}
 	node = ramfs_node_alloc(rm, src->rn_type, vap);
+	if (ramfs_usage == 1)
+		node->rn_class = rf_class(RAMFS_NODE(dvp)->rn_class, cnp->cn_nameptr, cnp->cn_namelen, src->rn_type == VDIR);
 	if (src->rn_type == VLNK) {
 		/* a symlink's target never changes, and the vnode keeps the node */
 		node->rn_size = src->rn_size;
