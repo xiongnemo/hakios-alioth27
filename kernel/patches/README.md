@@ -82,6 +82,6 @@ a comment beside it in the code. This page is the map.
 - `ATTR_CMN_FULLPATH` listed as valid on every volume: without it Darwin 27 registers no application.
 - Process 1 may bind-mount without an entitlement.
 - The type name statfs, getfsstat and getattrlist report asked of ramfs first (`vfs_subr.c`): `/private/var` is
-  "apfs" to fileproviderd, for "On My iPhone" (`var_apfs=`, fs/ramfs/ramfs.c).
+  "apfs" to fileproviderd, for "On My iPhone" (`var_apfs=`, fs/ramfs/ramfs.c). The separate `ramfs_install=1` trial adds only the three 24B119 installation clients for an explicit RAM install test.
 - Diagnostics: `trace_open=NAME,...` and `trace_attr=NAME` log the paths and attributes a process asks
   for.
