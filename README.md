@@ -67,14 +67,15 @@ only: nothing is written to the phone, nothing is kept over a reboot, and the re
 | Boot | To the lock screen in about a minute after the kernel starts, from RAM. |
 | Touch | Works. |
 | GPU (Adreno 650), Metal | Works, through the Arcturus Engine, HakiOS's own Metal driver. The Metal tests of our app [System Check](https://github.com/xiongnemo/ios-system-check): 155 passed, 0 failed, 6 skipped (28 December, 161 tests; the twelve newest with `metal_apple3=SystemCheck`, which is off otherwise). Its speed follows the load, 305 to 670 MHz, and is held back when it gets warm. |
-| Smoothness | The screen runs at 60 Hz. Unlocking and scrolling run at 59 to 60 frames a second once the shaders are there; an app's first opening is slower while they are compiled, and they are compiled again after every boot. 120 Hz (`alioth_panel=120`, off unless asked for): 12 runs on 28 December of about five minutes each, some with Wi-Fi, Bluetooth, sound, sensors and brightness on; every one went back to 60 Hz by itself; what moved ran at 115 to 120 frames a second, opening the calculator and going back home at 91 to 96. Nobody has looked at the panel at 120 Hz yet. |
-| Brightness | Works, from Control Center and by itself; off unless asked for. |
+| Smoothness | The screen runs at 60 Hz. Unlocking and scrolling run at 59 to 60 frames a second once the shaders are there; an app's first opening is slower while they are compiled, and they are compiled again after every boot. 120 Hz (`alioth_panel=120`, off unless asked for): 12 runs on 28 December of about five minutes each, some with Wi-Fi, Bluetooth, sound, sensors and brightness on; every one went back to 60 Hz by itself; what moved ran at 115 to 120 frames a second, opening the calculator and going back home at 91 to 96. Looked at on the panel that evening: no jitter. |
+| Picture size | iOS draws 828 x 1792 and the phone enlarges it. The panel's own 1080 x 2400 (`fb_alioth_native=1 fbwidth=720 fbheight=1600 fbscale=3`, off unless asked for) is sharp and goes to the panel without a copy, at 117 to 120 frames a second (28 December). At that size the status bar shows no clock yet, and the picture was seen to tear for a moment when Settings opened. |
+| Brightness | Works, from Control Center and by itself, without visible steps with `bl_tick=16`; off unless asked for. |
 | CPU speeds and heat | Work: up to 2419 and 2841 MHz, by load, held back when the phone gets warm. |
 | Battery | The real charge, from the phone's fuel gauge. |
-| Speakers | iOS's own sounds come out of both, only at a very low level so far. Off unless asked for. |
+| Speakers | iOS's own sounds come out of both, only at a low level so far. Off unless asked for. |
 | Accelerometer, gyroscope | Work, off unless asked for. |
 | Light sensor | Found, and gives iOS its reading; tried only in the dark. Off unless asked for. |
-| Vibration motor | Set up; nothing has been played on it yet. |
+| Vibration motor | Felt in the hand (28 December), though not in the first minutes of a run: not understood yet. Off unless asked for. |
 | Side and volume keys | Work: the side button turns the screen off and on, the volume keys are taken. |
 | Wi-Fi | Joins a network, on 5 GHz where there is one, and carries traffic. Off unless asked for. |
 | Bluetooth | iOS has the chip and Settings says it is on, beside the touch screen, Wi-Fi, sound and 120 Hz. Another phone was found, paired with the code on both screens, and connected (28 December). No headphones, keyboard or other accessory tried yet. Off unless asked for. |
