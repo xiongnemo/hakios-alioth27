@@ -258,6 +258,9 @@ static TUNABLE(uint32_t, gAliothFlip, "fb_alioth_flip", 0);
 /* Boot-arg fb_alioth_pool=1 permits the tail of alioth's loader reservation for display after
  * the measured scan, loader handoff and physical range checks, including with audio, sensors and QCA6390. */
 static TUNABLE(uint32_t, gAliothPool, "fb_alioth_pool", 0);
+/* fb_alioth_native=1 enables 1080x2400 or 1125x2436 direct scanout with the loader pool on alioth.
+ * It also centres the scaler at 828x1792. Select the geometry with the usual display arguments. */
+static TUNABLE(uint32_t, gAliothNative, "fb_alioth_native", 0);
 #define FLIP_BUFFERS            3
 #define FLIP_NONE               (~0u)
 #define SSPP_SRC0_ADDR          0x14
@@ -642,7 +645,7 @@ public:
 	MiniIOSurface * fFrontSurface;
 	MiniIOSurface * fPendingSurface;
 	uint32_t        fPipeSaved[13];
-	bool            fPipeScaled, fScanoutOK;
+	bool            fPipeScaled, fStrideOnly, fScanoutOK;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
@@ -1114,7 +1117,7 @@ extern boolean_t pmap_valid_page(ppnum_t pn);
  * Reserve only the exact range in use. The WCOMB pmap patch selects Normal NC
  * for this interval so ordinary pixel stores and zero-fill are valid here. */
 static uint8_t *
-aliothPool(const struct hakios_board *board, size_t length, bool direct)
+aliothPool(const struct hakios_board *board, size_t length, uint32_t slot)
 {
 	/* Match zap_region() in adreno.c for firmware with a different layout.
 	 *   soc_pil_gpu=ADDRESS       exclude the overridden zap shader region from scanout
@@ -1124,30 +1127,30 @@ aliothPool(const struct hakios_board *board, size_t length, bool direct)
 	uint32_t zapSize = board->gpu.zap_memory_size;
 	PE_parse_boot_argn("soc_pil_gpu", &zap, sizeof(zap));
 	PE_parse_boot_argn("soc_pil_gpu_size", &zapSize, sizeof(zapSize));
-	if (!fb_alioth_pool_ok(board, PE_boot_args(), gPhysBase, length, direct, zap, zapSize) ||
+	if (!fb_alioth_pool_ok(board, PE_boot_args(), gPhysBase, length, slot, zap, zapSize) ||
 	    hakios_normal_nc_lo || hakios_normal_nc_hi) {
 		IOLog("MiniIOMobileFramebuffer: alioth: no exclusive low DMA pool, XNU at %#lx\n", gPhysBase);
 		return NULL;
 	}
-	const uint64_t end = fb_alioth_pool_limit(direct, length);
+	const uint64_t first = fb_alioth_pool_base(slot), end = fb_alioth_pool_limit(slot, length);
 	if (!end) {
 		return NULL;
 	}
-	for (uint64_t pa = FB_ALIOTH_POOL_BASE; pa < end; pa += PAGE_SIZE) {
+	for (uint64_t pa = first; pa < end; pa += PAGE_SIZE) {
 		if (pmap_valid_page((ppnum_t)(pa >> PAGE_SHIFT))) {
 			IOLog("MiniIOMobileFramebuffer: alioth: pool overlaps managed RAM\n");
 			return NULL;
 		}
 	}
-	hakios_normal_nc_lo = FB_ALIOTH_POOL_BASE;
+	hakios_normal_nc_lo = first;
 	hakios_normal_nc_hi = end;
-	uint8_t *base = (uint8_t *)mapPhysical(FB_ALIOTH_POOL_BASE, end - FB_ALIOTH_POOL_BASE, kIOMapWriteCombineCache);
+	uint8_t *base = (uint8_t *)mapPhysical(first, end - first, kIOMapWriteCombineCache);
 	if (base == NULL) {
 		hakios_normal_nc_lo = hakios_normal_nc_hi = 0;
 		return NULL;
 	}
 	IOLog("MiniIOMobileFramebuffer: alioth: loader pool %#llx to %#llx for the display\n",
-	    FB_ALIOTH_POOL_BASE, (unsigned long long)end);
+	    (unsigned long long)first, (unsigned long long)end);
 	return base;
 }
 
@@ -1233,8 +1236,9 @@ IOMobileFramebuffer::flipStart(void)
 	 * behind the panel's readout, as before flipping.
 	 */
 	unsigned scanSlots = gScanout && !fFlush.alioth ? MiniIOSurfaceSetScanout(fWidth, fHeight) : 0;
-	const bool direct = fFlush.alioth && gAliothFlip == 2 && gScanout && !gRecSeconds && !gDiff &&
-	    fWidth == 828 && fHeight == 1792;
+	/* Never try to allocate a large direct surface from ordinary kernel RAM. */
+	const uint32_t slot = fFlush.alioth && gAliothFlip == 2 && gScanout && !gRecSeconds && !gDiff ?
+	    fb_alioth_slot(gAliothPool == 1 ? gAliothNative : 0, fWidth, fHeight, 0) : 0;
 	if (fFlush.alioth) {
 		count = 2;      /* first prove one alternate. No write past the boot framebuffer */
 	}
@@ -1246,8 +1250,8 @@ IOMobileFramebuffer::flipStart(void)
 	 */
 	for (unsigned i = 1; i < count; i++) {
 		if (fFlush.alioth && gAliothPool == 1 && i == 1) {
-			fFlipVirt[i] = aliothPool(board, frame, direct);
-			fFlipPhys[i] = fFlipVirt[i] ? FB_ALIOTH_POOL_BASE : 0;
+			fFlipVirt[i] = aliothPool(board, frame, slot);
+			fFlipPhys[i] = fFlipVirt[i] ? fb_alioth_pool_base(slot) : 0;
 		} else {
 			fFlipMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 			    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, 0x00000000fffff000ULL);
@@ -1280,10 +1284,10 @@ IOMobileFramebuffer::flipStart(void)
 		}
 	}
 	fFlipBytes = frame;
-	if (direct) {
+	if (slot) {
 		if (gAliothPool == 1) {
 			const minisurf_pool pool = { fFlipPhys[1] + frame, FB_ALIOTH_POOL_END - fFlipPhys[1] - frame,
-				FB_ALIOTH_SLOT_SIZE, fFlipVirt[1] + frame };
+				slot, fFlipVirt[1] + frame };
 			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight, &pool);
 		} else {
 			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight);
@@ -1331,7 +1335,7 @@ IOMobileFramebuffer::pipeWrite(uint32_t offset, uint32_t value, const char * nam
 
 /*
  * The pipe set to fetch S, the window server's surface (its own size and stride), and to stretch it to the panel with its
- * scaler: what Linux's dpu_plane writes for an RGB plane scaled up (_dpu_plane_setup_scaler3, dpu_hw_setup_scaler3) --
+ * scaler: what Linux's dpu_plane writes for a scaled RGB plane (_dpu_plane_setup_scaler3, dpu_hw_setup_scaler3) --
  * bilinear, the phase steps the source's size over the panel's in 21 fractional bits, the default preload, the pixel
  * extension asking for the whole source -- the scaler's switch last, as there. The registers are double-buffered: they
  * take with the address at the flush's refresh.
@@ -1340,23 +1344,42 @@ void
 IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 {
 	const uint32_t w = s->info.width, h = s->info.height, stride = s->info.bytesPerRow;
-	const uint32_t stepX = (uint32_t) (((uint64_t) 1 << 21) * w / fPanelWidth), stepY = (uint32_t) (((uint64_t) 1 << 21) * h / fPanelHeight);
+	const uint32_t stepX = fb_phase_step(w, fPanelWidth), stepY = fb_phase_step(h, fPanelHeight);
 	/* enable, Y/RGB filter bilinear (3 << 16), blend (bit 31), not a DX format (bit 14), alpha on (bit 10) filtered bilinear (1 << 29) */
 	const uint32_t op = 1u | 3u << 16 | 1u << 31 | 1u << 14 | (fFlush.alioth ? 0 : (1u << 10 | 1u << 29));
-	/* K11A uses the RGB-only setup with two vertical preload lines, as on the 16.5 port. */
-	const uint32_t vertical = fFlush.alioth ? 2 : 3;
+	/* SM8250 VIG0 QSEED3 v0x3000: H4/V2 for both scale directions. */
+	const uint32_t preload = fFlush.alioth ? FB_ALIOTH_PRELOAD : 0x03040304u;
 
+	/* Firmware geometry is already 1080x2400. For that layout the only
+	 * difference is the pitch. No access to the disabled scaler's state. */
+	if (fFlush.alioth && fb_alioth_unscaled(w, h)) {
+		if (!fStrideOnly) {
+			pipeUnscaled();
+			fStrideOnly = true;
+			pipeWrite(SSPP_SRC_YSTRIDE0, (fPipeSaved[2] & 0xffff0000u) | stride, "native stride");
+			if (!fStatScanned) {
+				IOLog("fb-native: %ux%u stride=%u unscaled, QSEED off\n", w, h, stride);
+			}
+		}
+		return;
+	}
+	if (fStrideOnly) {
+		pipeUnscaled();
+	}
 	if (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride) {
 		return;
 	}
+	const bool centre = fFlush.alioth && gAliothNative == 1;
+	const uint32_t initX = centre ? fb_alioth_initial(stepX) : 0;
+	const uint32_t initY = centre ? fb_alioth_initial(stepY) : 0;
 	for (uint32_t i = 0; i < 4; i++) {
-		pipeWrite(QSEED_PHASE_INIT_Y_H + 4 * i, 0, "qseed phase init");
+		pipeWrite(QSEED_PHASE_INIT_Y_H + 4 * i, (i & 1) ? initY : initX, "qseed phase init");
 	}
 	pipeWrite(QSEED_PHASE_STEP_Y_H, stepX, "qseed phase step y h");
 	pipeWrite(QSEED_PHASE_STEP_Y_V, stepY, "qseed phase step y v");
 	pipeWrite(QSEED_PHASE_STEP_UV_H, stepX, "qseed phase step uv h");
 	pipeWrite(QSEED_PHASE_STEP_UV_V, stepY, "qseed phase step uv v");
-	pipeWrite(QSEED_PRELOAD, 4u | vertical << 8 | 4u << 16 | vertical << 24, "qseed preload");
+	pipeWrite(QSEED_PRELOAD, preload, "qseed preload");
 	pipeWrite(QSEED_SRC_SIZE_Y_RGB_A, w | h << 16, "qseed source size");
 	pipeWrite(QSEED_SRC_SIZE_UV, w | h << 16, "qseed source size uv");
 	pipeWrite(QSEED_DST_SIZE, fPanelWidth | fPanelHeight << 16, "qseed destination size");
@@ -1374,6 +1397,10 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 	fScaledH = h;
 	fScaledStride = stride;
 	if (fStatScanned == 0) {
+		if (centre) {
+			IOLog("fb-native: %ux%u stride=%u step=%#x/%#x init=%#x/%#x preload=%#x\n",
+			    w, h, stride, stepX, stepY, initX, initY, preload);
+		}
 		IOLog("MiniIOMobileFramebuffer: scanout: the window server's %ux%u surfaces (stride %u) stretched to the panel by the pipe's "
 		    "scaler, phase steps %#x %#x\n", w, h, stride, stepX, stepY);
 	}
@@ -1383,6 +1410,11 @@ IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 void
 IOMobileFramebuffer::pipeUnscaled(void)
 {
+	if (fStrideOnly) {
+		pipeWrite(SSPP_SRC_YSTRIDE0, fPipeSaved[2], "firmware stride");
+		fStrideOnly = false;
+		return;
+	}
 	if (!fPipeScaled) {
 		return;
 	}
@@ -1437,6 +1469,17 @@ IOMobileFramebuffer::aliothLatch(uint64_t address)
 			return false;
 		}
 		if (frame != first && flipTaken()) {
+			/* A matching address alone cannot prove that the firmware will
+			 * see its own pitch after the last direct frame. */
+			if (gAliothNative == 1 && address == fFlipPhys[0]) {
+				const uint32_t src = fPipeRegs[SSPP_SRC_SIZE / 4];
+				const uint32_t stride = fPipeRegs[SSPP_SRC_YSTRIDE0 / 4];
+				const uint32_t op = fPipeRegs[QSEED_OP_MODE / 4];
+				const bool ok = src == fPipeSaved[0] && stride == fPipeSaved[2] && op == fPipeSaved[12];
+				IOLog("fb-native: firmware source=%#x stride=%u scaler=%#x restored=%u exit=%u\n",
+				    src, stride & 0xffff, op, ok, fFlipQuiescing);
+				return ok;
+			}
 			return true;
 		}
 		IODelay(100);
@@ -1646,7 +1689,13 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 		IOLockUnlock(fFlipLock);
 	}
 	fStatFlips++;
-	loader_screen_shown(fFlipPhys[buffer]);
+	/* Without geometry the loader accepts only addresses near the firmware
+	 * framebuffer. A copy at the far end of low DMA is not in that range. */
+	if (fFlush.alioth && gAliothNative == 1 && buffer != 0) {
+		loader_screen_shown_frame(fFlipPhys[buffer], fPanelWidth, fPanelHeight, fRowBytes);
+	} else {
+		loader_screen_shown(fFlipPhys[buffer]);
+	}
 }
 
 /* the window server's surface S itself (at ADDRESS) to the panel at the next refresh, stretched by the pipe: held, and its
@@ -1710,8 +1759,9 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		return NULL;
 	}
 	*address = MiniIOSurfaceScanoutAddress(s);
-	if (fFlush.alioth && (!fAliothLatched || s->drawn == 0 || !fb_alioth_frame(*address, s->info.width,
-	    s->info.height, s->info.bytesPerRow, s->info.pixelFormat, s->info.offset, s->info.allocSize))) {
+	if (fFlush.alioth && (!fAliothLatched || s->drawn == 0 || s->info.width != fWidth || s->info.height != fHeight ||
+	    !fb_alioth_frame(gAliothNative, *address, s->info.width, s->info.height, s->info.bytesPerRow, s->info.pixelFormat,
+	    s->info.offset, s->info.allocSize) || (fWidth != 828 && !fb_alioth_big_frame(*address, s->info.allocSize, PAGE_SIZE)))) {
 		/* (why, once the display has been shown a frame of its own: HZ3 of 2026-12-28 copied every third) */
 		static uint32_t told, last;
 
@@ -1763,7 +1813,10 @@ IOMobileFramebuffer::flipQuiesce(void)
 		}
 	}
 	if (fFlush.alioth) {
-		(void)aliothLatch(fFlipPhys[0]);
+		const bool returned = aliothLatch(fFlipPhys[0]);
+		if (!returned && gAliothNative == 1) {
+			IOLog("fb-native: firmware latch unconfirmed restored=0 exit=1\n");
+		}
 	} else {
 		flipShow(0);
 	}
@@ -2418,6 +2471,11 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		return;
 	}
 	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
+	/* The boot CPU may be alone with preemption disabled at hand-back. The
+	 * first direct frame can be wider than every layer copied so far. */
+	if (fFlipQuiescing && fFlush.alioth && gAliothNative == 1 && fBlendRowSize < (uint32_t) sw) {
+		filter = false;
+	}
 	if (filter && fBlendRowSize < (uint32_t) sw) {
 		if (fBlendRow != NULL) {
 			IODelete(fBlendRow, uint32_t, fBlendRowSize);

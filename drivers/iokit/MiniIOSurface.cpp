@@ -33,6 +33,7 @@
 #include <sys/sysctl.h>
 
 #include "MiniIOSurface.h"
+#include "MiniIOScanout.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -268,7 +269,7 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
  * makes its surfaces, there was no such piece any more (213452-run.log, 214528-run.log) -- the kernel's memory below 4 GB is
  * a window of some 190 MB, taken in pages by then.
  */
-#define SCANOUT_SLOTS   4
+#define SCANOUT_SLOTS   FB_ALIOTH_SLOTS
 static uint32_t gScanoutWidth, gScanoutHeight;
 static IOLock * gScanoutLock;
 static struct {
@@ -447,10 +448,8 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_p
 	if (gScanoutLock != NULL || width == 0 || height == 0) {
 		return 0;
 	}
-	if (pool != NULL && (!pool->base || width != 828 || height != 1792 || !pool->phys ||
-	    pool->phys >= 0x100000000ULL || pool->length > 0x100000000ULL - pool->phys ||
-	    ((pool->phys | pool->stride) & PAGE_MASK) || bytes > pool->stride ||
-	    pool->stride > pool->length / SCANOUT_SLOTS)) {
+	if (pool != NULL && (!pool->base || !fb_alioth_pieces(width, height, pool->phys, pool->length,
+	    pool->stride, bytes, PAGE_SIZE))) {
 		return 0;
 	}
 	gScanoutLock = IOLockAlloc();
@@ -486,6 +485,15 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_p
 		gScanoutSlot[i].base = base;
 		gScanoutSlot[i].loader = pool != NULL;
 		made++;
+	}
+	/* Never start alternating scanout and CPU scaling with a partial large pool. */
+	if (pool && pool->stride == FB_ALIOTH_BIG_SLOT && made != SCANOUT_SLOTS) {
+		while (made) {
+			--made;
+			OSSafeReleaseNULL(gScanoutSlot[made].memory);
+			gScanoutSlot[made] = {};
+		}
+		IOLog("MiniIOSurface: scanout: incomplete large pool, copy only\n");
 	}
 	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below 4 GB put aside for the window server's %ux%u frames, the first at %#llx\n",
 	    made, (unsigned long) (bytes >> 10), width, height, (unsigned long long) gScanoutSlot[0].phys);

@@ -1,0 +1,69 @@
+/*
+ * Layout shared by the K40 framebuffer and IOSurface. The loader claims 128 MiB
+ * at 0xe8000000. Only its tail belongs to the display. The alternate firmware
+ * frame is always 10 MiB. Four equal scanout slots follow, each with its own
+ * IOSurface header page. Never take a second frame from the firmware's RAM.
+ */
+#ifndef HAKIOS_MINI_IO_SCANOUT_H
+#define HAKIOS_MINI_IO_SCANOUT_H
+
+#define FB_ALIOTH_POOL_END       0xf0000000ULL
+#define FB_ALIOTH_XNU_BASE       (FB_ALIOTH_POOL_END + 0x04000000ULL)
+#define FB_ALIOTH_COPY_SIZE      (10u << 20)
+#define FB_ALIOTH_SLOT_SIZE      (6u << 20)
+#define FB_ALIOTH_BIG_SLOT       (11u << 20)
+#define FB_ALIOTH_SLOTS          4u
+#define FB_ALIOTH_POOL_BASE      (FB_ALIOTH_POOL_END - FB_ALIOTH_COPY_SIZE - FB_ALIOTH_SLOTS * FB_ALIOTH_SLOT_SIZE)
+#define FB_ALIOTH_BIG_BASE       (FB_ALIOTH_POOL_END - FB_ALIOTH_COPY_SIZE - FB_ALIOTH_SLOTS * FB_ALIOTH_BIG_SLOT)
+
+/* A zero stride asks only which slot fits the geometry. Frame validation must
+ * require an actual row. Both 64- and 256-byte alignment occur on this port. */
+static inline uint32_t
+fb_alioth_slot(uint32_t enabled, uint32_t width, uint32_t height, uint32_t stride)
+{
+	if (width == 828 && height == 1792 && (!stride || stride == 3328)) {
+		return FB_ALIOTH_SLOT_SIZE;
+	}
+	if (enabled == 1 && ((width == 1080 && height == 2400 && (!stride || stride == 4352)) ||
+	    (width == 1125 && height == 2436 && (!stride || stride == 4544 || stride == 4608)))) {
+		return FB_ALIOTH_BIG_SLOT;
+	}
+	return 0;
+}
+
+/* Zero slots means copying only, at the old address. Reject arbitrary sizes. */
+static inline uint64_t
+fb_alioth_pool_base(uint32_t slot)
+{
+	return slot == 0 || slot == FB_ALIOTH_SLOT_SIZE ? FB_ALIOTH_POOL_BASE :
+	    slot == FB_ALIOTH_BIG_SLOT ? FB_ALIOTH_BIG_BASE : 0;
+}
+
+static inline uint64_t
+fb_alioth_pool_limit(uint32_t slot, uint64_t copy)
+{
+	const uint64_t first = fb_alioth_pool_base(slot);
+	if (!first || copy != FB_ALIOTH_COPY_SIZE) {
+		return 0;
+	}
+	const uint64_t tail = first + copy;
+	if (!slot) {
+		return tail;
+	}
+	return FB_ALIOTH_POOL_END - tail == FB_ALIOTH_SLOTS * slot ? FB_ALIOTH_POOL_END : 0;
+}
+
+/* Same 256-byte pitch bound, header and 64 KiB spare as the system allocator.
+ * Limit the arithmetic to a listed size before doing any multiplications. */
+static inline bool
+fb_alioth_pieces(uint32_t width, uint32_t height, uint64_t phys, uint64_t length, uint64_t spacing,
+    uint64_t bytes, uint32_t page)
+{
+	const uint32_t slot = fb_alioth_slot(1, width, height, 0);
+	return slot && (page == 16384 || page == 4096) && spacing == slot &&
+	    phys == fb_alioth_pool_base(slot) + FB_ALIOTH_COPY_SIZE && length == FB_ALIOTH_SLOTS * spacing &&
+	    phys + length == FB_ALIOTH_POOL_END && !(phys % page) && !(spacing % page) &&
+	    bytes >= page + ((width * 4 + 255u) & ~255u) * height + 65536u && !(bytes % page) && bytes <= spacing;
+}
+
+#endif

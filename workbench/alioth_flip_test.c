@@ -98,14 +98,14 @@ test_dma(void)
 	assert(!fb_alioth_dma(0xc0000000, 0));
 	assert(!fb_alioth_dma(0xc0000000, ~0ULL));
 	assert(!fb_alioth_dma(0xc0000001, bytes));
-	assert(fb_alioth_frame(last, 828, 1792, 3328, bgra, 0, bytes));
-	assert(!fb_alioth_frame(last + 64, 828, 1792, 3328, bgra, 0, bytes));
-	assert(!fb_alioth_frame(last, 828, 1792, 3328, bgra, 0, bytes - 1));
-	assert(!fb_alioth_frame(last, 828, 1792, 3328, bgra, 64, bytes + 64));
-	assert(!fb_alioth_frame(last, 828, 1792, 3328, 0, 0, bytes));
-	assert(!fb_alioth_frame(last, 828, 1792, 3312, bgra, 0, bytes));
-	assert(!fb_alioth_frame(last, 829, 1792, 3328, bgra, 0, bytes));
-	assert(!fb_alioth_frame(last, 828, 1791, 3328, bgra, 0, bytes));
+	assert(fb_alioth_frame(0, last, 828, 1792, 3328, bgra, 0, bytes));
+	assert(!fb_alioth_frame(0, last + 64, 828, 1792, 3328, bgra, 0, bytes));
+	assert(!fb_alioth_frame(0, last, 828, 1792, 3328, bgra, 0, bytes - 1));
+	assert(!fb_alioth_frame(0, last, 828, 1792, 3328, bgra, 64, bytes + 64));
+	assert(!fb_alioth_frame(0, last, 828, 1792, 3328, 0, 0, bytes));
+	assert(!fb_alioth_frame(0, last, 828, 1792, 3312, bgra, 0, bytes));
+	assert(!fb_alioth_frame(0, last, 829, 1792, 3328, bgra, 0, bytes));
+	assert(!fb_alioth_frame(0, last, 828, 1791, 3328, bgra, 0, bytes));
 }
 
 static void
@@ -114,7 +114,7 @@ test_loader_pool(void)
 #define PREFIX "debug=0x8 lowdma=0xe8000000 lowdma_mb=128 "
 #define CLIENTS "wifi=0 sound=0 adsp=0"
 #define ALL_ON "wifi=1 adsp=1 sound=4 slpi=1 slpi_step=8 sensors=1"
-#define CHECK_POOL(b, s, base, length, direct) fb_alioth_pool_ok(&(b), s, base, length, direct, (b).gpu.zap_memory, (b).gpu.zap_memory_size)
+#define CHECK_POOL(b, s, base, length, direct) fb_alioth_pool_ok(&(b), s, base, length, (direct) ? FB_ALIOTH_SLOT_SIZE : 0, (b).gpu.zap_memory, (b).gpu.zap_memory_size)
 #define ALLOWED(s) CHECK_POOL(k40, s, 0xf4000000, 10u << 20, true)
 	assert(ALLOWED(PREFIX CLIENTS));
 	assert(ALLOWED(PREFIX "abc=1 sound=0  adsp=0\twifi=0 wifi_verbose=1"));
@@ -157,20 +157,41 @@ test_loader_pool(void)
 	b.slpi.memory = FB_ALIOTH_POOL_BASE + FB_ALIOTH_COPY_SIZE;
 	assert(CHECK_POOL(b, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, false));
 	assert(!CHECK_POOL(b, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, true));
-	assert(fb_alioth_separate(FB_ALIOTH_POOL_END, FB_ALIOTH_POOL_END, 0x1000));
-	assert(!fb_alioth_separate(FB_ALIOTH_POOL_END, ~0ULL - 3, 8));
-	assert(!fb_alioth_separate(FB_ALIOTH_POOL_END, 1, ~0ULL));
-	assert(!fb_alioth_pool_ok(&k40, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, true, 0xee800000, 0x2000));
+	assert(fb_alioth_separate(FB_ALIOTH_POOL_BASE, FB_ALIOTH_POOL_END, FB_ALIOTH_POOL_END, 0x1000));
+	assert(!fb_alioth_separate(FB_ALIOTH_POOL_BASE, FB_ALIOTH_POOL_END, ~0ULL - 3, 8));
+	assert(!fb_alioth_separate(FB_ALIOTH_POOL_BASE, FB_ALIOTH_POOL_END, 1, ~0ULL));
+	assert(!fb_alioth_pool_ok(&k40, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, FB_ALIOTH_SLOT_SIZE, 0xee800000, 0x2000));
 	assert(FB_ALIOTH_POOL_BASE + FB_ALIOTH_COPY_SIZE + 4 * FB_ALIOTH_SLOT_SIZE == FB_ALIOTH_POOL_END);
-	assert(!fb_alioth_pool_limit(true, 0) && !fb_alioth_pool_limit(false, ~0ULL));
-	assert(fb_alioth_pool_limit(false, 10u << 20) == 0xee800000);
-	assert(fb_alioth_pool_limit(true, 10u << 20) == 0xf0000000);
+	assert(!fb_alioth_pool_limit(FB_ALIOTH_SLOT_SIZE, 0) && !fb_alioth_pool_limit(0, ~0ULL));
+	assert(fb_alioth_pool_limit(0, 10u << 20) == 0xee800000);
+	assert(fb_alioth_pool_limit(FB_ALIOTH_SLOT_SIZE, 10u << 20) == 0xf0000000);
 	for (unsigned slot = 0; slot < 4; slot++) {
 		uint64_t at = 0xee800000ULL + slot * FB_ALIOTH_SLOT_SIZE;
 		assert(at >= FB_ALIOTH_POOL_BASE + FB_ALIOTH_COPY_SIZE && (at & 16383) == 0);
-		assert(at + FB_ALIOTH_SLOT_SIZE <= fb_alioth_pool_limit(true, FB_ALIOTH_COPY_SIZE));
-		assert(fb_alioth_frame(at + 16384, 828, 1792, 3328, 0x42475241, 0, FB_ALIOTH_SLOT_SIZE - 16384));
+		assert(at + FB_ALIOTH_SLOT_SIZE <= fb_alioth_pool_limit(FB_ALIOTH_SLOT_SIZE, FB_ALIOTH_COPY_SIZE));
+		assert(fb_alioth_frame(0, at + 16384, 828, 1792, 3328, 0x42475241, 0, FB_ALIOTH_SLOT_SIZE - 16384));
 	}
+	/* Only a larger direct scanout may touch the 20 MiB before the old pool. */
+#define LARGE(board, args) fb_alioth_pool_ok(&(board), args, 0xf4000000, FB_ALIOTH_COPY_SIZE, FB_ALIOTH_BIG_SLOT, \
+	(board).gpu.zap_memory, (board).gpu.zap_memory_size)
+	assert(LARGE(k40, PREFIX ALL_ON));
+	assert(!LARGE(k40, PREFIX ALL_ON " lowdma_mb=128"));
+	assert(!LARGE(k40, "debug=0x8 lowdma=0xe9000000 lowdma_mb=128 " ALL_ON));
+	assert(!fb_alioth_pool_ok(&k40, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, 1, k40.gpu.zap_memory, 8192));
+	b = k40;
+	b.adsp.memory = FB_ALIOTH_BIG_BASE - b.adsp.memory_size;
+	assert(LARGE(b, PREFIX ALL_ON));
+	b.adsp.memory++;
+	assert(!LARGE(b, PREFIX ALL_ON));
+	assert(CHECK_POOL(b, PREFIX ALL_ON, 0xf4000000, FB_ALIOTH_COPY_SIZE, true));
+	b = k40;
+	b.gpu.zap_memory = FB_ALIOTH_BIG_BASE;
+	assert(!LARGE(b, PREFIX ALL_ON));
+	b = k40;
+	b.wifi.dsp_memory = FB_ALIOTH_BIG_BASE + 0x100000;
+	b.wifi.dsp_memory_size = 0x1000;
+	assert(!LARGE(b, PREFIX CLIENTS));
+#undef LARGE
 #undef CHECK_POOL
 #undef ALL_ON
 #undef ALLOWED
@@ -178,10 +199,70 @@ test_loader_pool(void)
 #undef PREFIX
 }
 
+static void
+test_native(void)
+{
+	static const struct {
+		uint32_t w, h, row, slot, x, y, x0, y0;
+	} cases[] = {
+		{ 828, 1792, 3328, 6, 0x188888, 0x17e4b1, 0x1c4444, 0x1bf259 },
+		{ 1080, 2400, 4352, 11, 0x200000, 0x200000, 0, 0 },
+		{ 1125, 2436, 4544, 11, 0x215555, 0x207ae1, 0xaaaa, 0x3d70 },
+		{ 1125, 2436, 4608, 11, 0x215555, 0x207ae1, 0xaaaa, 0x3d70 },
+	};
+	assert(FB_ALIOTH_POOL_BASE == 0xede00000 && FB_ALIOTH_BIG_BASE == 0xeca00000);
+	assert(FB_ALIOTH_BIG_BASE - 0xe8000000 == (74u << 20));
+	assert(fb_alioth_pool_base(0) == 0xede00000 && !fb_alioth_pool_base(12u << 20));
+	assert(!fb_alioth_pool_limit(~0u, FB_ALIOTH_COPY_SIZE));
+	assert(FB_ALIOTH_PRELOAD == 0x02040204);
+	assert(!fb_alioth_slot(1, 1125, 2400, 4544) && !fb_alioth_slot(1, 1080, 2400, 4320));
+	assert(!fb_alioth_slot(1, 1080, 2400, 4608) && !fb_alioth_slot(1, 1125, 2436, 4500));
+	for (unsigned k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+		const uint32_t w = cases[k].w, h = cases[k].h, row = cases[k].row;
+		const uint32_t slot = cases[k].slot << 20, pixels = row * h;
+		uint64_t base = fb_alioth_pool_base(slot) + FB_ALIOTH_COPY_SIZE, length = 4ULL * slot;
+		assert(fb_alioth_slot(1, w, h, 0) == slot && fb_alioth_slot(1, w, h, row) == slot);
+		assert(fb_alioth_slot(0, w, h, row) == (k ? 0u : FB_ALIOTH_SLOT_SIZE));
+		assert(fb_alioth_slot(2, w, h, row) == (k ? 0u : FB_ALIOTH_SLOT_SIZE));
+		assert(fb_alioth_pool_limit(slot, FB_ALIOTH_COPY_SIZE) == base + length);
+		assert(base == (k ? 0xed400000 : 0xee800000));
+		assert(fb_alioth_unscaled(w, h) == (k == 1));
+		assert(fb_phase_step(w, 1080) == cases[k].x && fb_phase_step(h, 2400) == cases[k].y);
+		assert(fb_alioth_initial(cases[k].x) == cases[k].x0 && fb_alioth_initial(cases[k].y) == cases[k].y0);
+		for (unsigned page = 4096; page <= 16384; page *= 4) {
+			uint32_t bytes = page + (((w * 4 + 255) / 256 * 256 * h + 65536 + page - 1) / page) * page;
+			assert(fb_alioth_pieces(w, h, base, length, slot, bytes, page));
+			assert(!fb_alioth_pieces(w, h, base, length - 1, slot, bytes, page));
+			assert(!fb_alioth_pieces(w, h, base, length, slot, bytes - page, page));
+			assert(!fb_alioth_pieces(w, h, base, length, slot, slot + page, page));
+			assert(!fb_alioth_pieces(w, h, base, length, slot - page, bytes, page));
+			assert(!fb_alioth_pieces(w, h, base + 64, length, slot, bytes, page));
+			assert(!fb_alioth_pieces(w, h, base, length, slot, bytes, 0));
+			for (unsigned i = 0; i < 4; ++i) {
+				uint64_t pa = base + i * slot + page;
+				assert(pa + pixels <= base + (i + 1) * slot);
+				assert(fb_alioth_frame(1, pa, w, h, row, 0x42475241, 0, pixels));
+				assert(!fb_alioth_frame(1, pa, w, h, row, 0x42475241, 0, pixels - 1));
+				assert(!fb_alioth_frame(1, pa, w, h, 0, 0x42475241, 0, pixels));
+				assert(!fb_alioth_frame(1, pa, w, h, row, 0x42475241, 4, pixels + 4));
+				if (k) {
+					assert(!fb_alioth_frame(0, pa, w, h, row, 0x42475241, 0, pixels));
+					assert(fb_alioth_big_frame(pa, pixels, page));
+					assert(!fb_alioth_big_frame(pa - page, pixels, page));
+					assert(!fb_alioth_big_frame(pa + 64, pixels, page));
+					assert(!fb_alioth_big_frame(pa, slot - page + 1, page));
+					assert(!fb_alioth_big_frame(pa + length, pixels, page));
+				}
+			}
+		}
+	}
+}
+
 int
 main(void)
 {
 	test_loader_pool();
+	test_native();
 	test_route();
 	test_boot();
 	test_dma();
