@@ -45,7 +45,7 @@ only: nothing is written to the phone, nothing is kept over a reboot, and the re
 | --- | --- |
 | Boot | To the lock screen in about a minute after the kernel starts, from RAM. |
 | Touch | Works. |
-| GPU (Adreno 650), Metal | Works, through the Arcturus Engine, HakiOS's own Metal driver. The Metal tests of our app [System Check](https://github.com/xiongnemo/ios-system-check): 140 passed, 0 failed, 5 skipped. Its speed follows the load, 305 to 670 MHz, and is held back when it gets warm. |
+| GPU (Adreno 650), Metal | Works, through the Arcturus Engine, HakiOS's own Metal driver. The Metal tests of our app [System Check](https://github.com/xiongnemo/ios-system-check): 155 passed, 0 failed, 6 skipped (28 December, 161 tests; the twelve newest with `metal_apple3=SystemCheck`, which is off otherwise). Its speed follows the load, 305 to 670 MHz, and is held back when it gets warm. |
 | Smoothness | The screen runs at 60 Hz. Unlocking and scrolling run at 59 to 60 frames a second once the shaders are there; an app's first opening is slower while they are compiled, and they are compiled again after every boot. 120 Hz (`alioth_panel=120`, off unless asked for): 12 runs on 28 December of about five minutes each, some with Wi-Fi, Bluetooth, sound, sensors and brightness on; every one went back to 60 Hz by itself; what moved ran at 115 to 120 frames a second, opening the calculator and going back home at 91 to 96. Nobody has looked at the panel at 120 Hz yet. |
 | Brightness | Works, from Control Center and by itself; off unless asked for. |
 | CPU speeds and heat | Work: up to 2419 and 2841 MHz, by load, held back when the phone gets warm. |
