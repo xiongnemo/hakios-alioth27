@@ -257,6 +257,9 @@ public:
             uint64_t sampled = 0;
             uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
             uint32_t largestFS = 0, load = 0, store = 0;
+            uint32_t format = 0, samples = 0, tileLoad = 0, tileStore = 0, region = 0;
+            uint32_t input = 0, inputW = 0, inputH = 0;
+            bool conditional = false, changed = false;
         } passes[kMaxProfiled];
         bool overflow = false;
         uint32_t producer(size_t before, uint32_t handle) const {
@@ -278,6 +281,7 @@ public:
     void logSubmitCost(void (*emit)(const char*)) const;
     // Log one sample via the completion thread, if all passes fit.
     bool logSubmitPasses(void (*emit)(const char*)) const;
+    bool logFrameMap(void (*emit)(const char*), std::atomic<unsigned>& seen) const;
     const SubmitCost* submitCost() const { return cost_.get(); }
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which

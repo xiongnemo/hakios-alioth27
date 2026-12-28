@@ -473,6 +473,7 @@ hm_now_us(void)
  * once. Keep storage for this opt-in process's lifetime: a callback that
  * outlives the dump may still return into its slot. */
 static uint64_t hm_cost_epoch;
+static bool hm_frame_map;
 
 struct hm_sg_cb {
 	uint64_t caller;
@@ -4550,6 +4551,8 @@ hm_device_policy(uint32_t chip)
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		hm_sg_arm(hm_sg_epoch(chip, name, args));
 		hm_cost_epoch = hm_trace_epoch(chip, name, args, "gpu_cost_at");
+		hm_frame_map = hm_cost_epoch && hm_metal_opt_in(chip, name, args, "metal_frame_map");
+		if (hm_frame_map) hm_print("frP: armed native screen, up to four commands, enable metal_fps for pass timing\n");
 		if (hm_cost_epoch) hm_print("edU: armed start_us=%llu duration=4\n", (unsigned long long)hm_cost_epoch);
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
@@ -11022,7 +11025,8 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
 			[self hakiosCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
 	}
-	if (hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);
+	if (hm_frame_map) arcturus_engine_cb_log_frame_map(cb, hm_cost_emit);
+	else if (hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);
 	if (hm_gmem_heavy || hm_gmem_native) arcturus_engine_cb_log_gmem_heavy(cb, hm_gmem_heavy_completed);
 	if (hm_passlog_active()) {
 		arcturus_engine_cb_log_passes(cb, hm_passlog.minUs, hm_passlog.draws, hm_passlog_emit, NULL);

@@ -1456,6 +1456,12 @@ void arcturus_engine_cb_log_submit_cost(arcturus_engine_cb* cb, void (*emit)(con
     }
 }
 
+void arcturus_engine_cb_log_frame_map(arcturus_engine_cb* cb, void (*emit)(const char*)) {
+    static std::atomic<unsigned> seen{0};
+    cb->cb->logSubmitCost(emit);
+    cb->cb->logFrameMap(emit, seen);
+}
+
 void arcturus_engine_cb_set_profile(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setProfile(on != 0); });
     cb->cb->setProfile(on != 0);

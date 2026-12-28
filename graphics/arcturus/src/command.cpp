@@ -905,6 +905,38 @@ bool CommandBuffer::logSubmitPasses(void (*emit)(const char*)) const {
     return true;
 }
 
+// Select by actual native pass and final route at completion. In particular,
+// don't let a small intervening pass or the 32-pass editor cutoff hide the
+// first compositor pass. No extra GPU packets, raw addresses or surface data.
+bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>& seen) const {
+    if (!cost_ || !emit || !fence_ || status() != kCompleted || cost_->overflow || !profileStamps_ ||
+        profiled_.empty() || profiled_.size() > kMaxProfiled) return false;
+    const auto* t = static_cast<const uint64_t*>(profileStamps_->contents());
+    unsigned mask = 0;
+    for (size_t i = 0; i < profiled_.size(); ++i) {
+        if (!t[2*i] || t[2*i+1] <= t[2*i] || (i && t[2*i] < t[2*i-1])) return false;
+        const auto& p = profiled_[i];
+        if (p.kind != kPassDraw) continue;
+        if (p.width == 1088 && p.height == 2432 && p.draws >= 10) mask |= 8;
+        if (p.width == 1080 && p.height == 2400 && p.draws >= 60)
+            mask |= cost_->passes[i].changed ? 4u : p.tiles ? 2u : 1u;
+    }
+    if (!mask || !(mask & ~seen.fetch_or(mask))) return false;
+    for (size_t i = 0; i < profiled_.size(); ++i) {
+        const auto& p = profiled_[i];
+        const auto& m = cost_->passes[i];
+        char line[384];
+        snprintf(line, sizeof(line), "frP: q=%u p=%zu/%zu k=%u %ux%u fmt=%u s=%u d=%u f=%u t=%u us=%u fs=%u prev=%u src=%llx"
+                 " in=%ux%u/%u ls=%u%u gm=%x/%x px=%u cond=%u changed=%u x=%x end=%x!",
+                 fence_, i, profiled_.size(), unsigned(p.kind), p.width, p.height, m.format, m.samples,
+                 p.draws, p.fetches, p.tiles, unsigned((t[2*i+1] - t[2*i])/19.2 + 0.5), m.largestFS, m.previous,
+                 (unsigned long long)m.sampled, m.inputW, m.inputH, m.input, m.load, m.store, m.tileLoad,
+                 m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed), m.extra, m.tail);
+        emit(line);
+    }
+    return true;
+}
+
 void CommandBuffer::logSubmitCost(void (*emit)(const char*)) const {
     if (!cost_ || !emit || !fence_ || status() != kCompleted || !cost_->valid()) return;
     using C = SubmitCost;

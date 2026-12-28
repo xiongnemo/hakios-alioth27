@@ -9183,6 +9183,8 @@ TEST(native_compositor_after_two_light_draws_preserves_every_bgra_byte) {
         cb->setGmemMinDraws(32);
         cb->setGmemTuned(true);
         cb->setGmemOff(0x04000280u);
+        cb->enableSubmitCost();
+        cb->setProfile(true);
         cb->setGmemNative(mode == 2);
         cb->setGmemHeavy(mode == 1);
         cb->setGmemBinning(true);
@@ -9213,6 +9215,19 @@ TEST(native_compositor_after_two_light_draws_preserves_every_bgra_byte) {
             CHECK_EQ(r.fake->stats().tileStores, cb->counts().tiles);
         }
         CHECK(std::memcmp(expected.data(), pixels, bytes) == 0);
+        static std::vector<std::string> trace;
+        trace.clear();
+        auto emit = [](const char* l) { trace.emplace_back(l); };
+        std::atomic<unsigned> seen{0};
+        CHECK(cb->logFrameMap(emit, seen));
+        CHECK(!cb->logFrameMap(emit, seen));
+        CHECK_EQ(seen.load(), mode == 2 ? 4u : 1u);
+        CHECK_EQ(trace.size(), 1u);
+        if (trace.size() == 1) {
+            CHECK(trace[0].find("p=0/1 k=0 1080x2400 fmt=80 s=1 d=113 f=113") != std::string::npos);
+            CHECK(trace[0].find(mode == 2 ? "gm=1/1 px=2611200" : "gm=0/0 px=0") != std::string::npos);
+            CHECK(trace[0].find(mode == 2 ? "changed=1" : "changed=0") != std::string::npos);
+        }
         if (!mode) reference.assign(pixels, pixels + bytes);
         else CHECK(std::memcmp(reference.data(), pixels, bytes) == 0);
     }
