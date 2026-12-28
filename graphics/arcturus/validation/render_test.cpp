@@ -9145,13 +9145,21 @@ TEST(fetch_blend_counts_only_the_draws_using_a_companion) {
     }
 }
 
+TEST(frame_map_keeps_a_slow_swipe_even_without_a_large_draw_count) {
+    using Cost = CommandBuffer::SubmitCost;
+    CHECK_EQ(Cost::frameGroup(0, 160000), 0u);
+    CHECK_EQ(Cost::frameGroup(0, 160001), 16u);
+    CHECK_EQ(Cost::frameGroup(8 | 2, 160001), 10u);
+    CHECK_EQ(Cost::frameGroup(4, 1), 4u);
+}
+
 // Mirror probe 9u's full-screen tri_fb_fs (g,b,r,1) in the host command model.
 // This checks the submitted scissors, bin pitches, loads and stores, including
 // row padding. It does not execute an A650 shader or infer a real scene's alpha.
 TEST(native_compositor_after_two_light_draws_preserves_every_bgra_byte) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
     constexpr uint32_t W = 1080, H = 2400;
-    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "test_downsample_blur"};
     std::vector<uint8_t> reference;
     for (unsigned mode : {0u, 1u, 2u}) {
         Rig r;
@@ -9226,6 +9234,7 @@ TEST(native_compositor_after_two_light_draws_preserves_every_bgra_byte) {
         if (trace.size() == 1) {
             CHECK(trace[0].find("p=0/1 k=0 1080x2400 fmt=80 s=1 d=113 f=113") != std::string::npos);
             CHECK(trace[0].find(mode == 2 ? "gm=1/1 px=2611200" : "gm=0/0 px=0") != std::string::npos);
+            CHECK(trace[0].find("fx=113/113/0") != std::string::npos);
             CHECK(trace[0].find(mode == 2 ? "changed=1" : "changed=0") != std::string::npos);
         }
         if (!mode) reference.assign(pixels, pixels + bytes);

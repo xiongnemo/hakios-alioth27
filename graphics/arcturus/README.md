@@ -454,10 +454,15 @@ Capture `frP:` in addition to `edU:` and `edK:`. This replaces the editor-only `
 selection for that run. The probe changes no GPU commands and does not force profiling,
 synchronous recording, or a tile layout. Only completed, fully timestamped command buffers
 of at most 64 passes qualify. The first command for each of the following cases is listed
-once per process, at most four commands in total.
+once per process, at most five commands in total.
 
 * 1080×2400, at least 60 draws, separately for sysmem, normal tiles and a changed decision.
 * 1088×2432, at least 10 draws, for the padded pass at application launch.
+* The first remaining command spanning over 1/120 second between pass stamps.
+
+The three fx counts are draws whose program names contain blur, downsample and glass.
+A draw can count towards more than one. Follow src and the target sizes to trace candidate
+levels. Neither a number in a name nor the draw count determines the number of levels.
 
 Join q to the kernel fence. p is zero-based. fmt and s are the primary colour's pixel format
 and sample count. in is the largest bound texture, including vertex bindings. src is a bit

@@ -921,17 +921,19 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         if (p.width == 1080 && p.height == 2400 && p.draws >= 60)
             mask |= cost_->passes[i].changed ? 4u : p.tiles ? 2u : 1u;
     }
+    mask = SubmitCost::frameGroup(mask, t[2 * profiled_.size() - 1] - t[0]);
     if (!mask || !(mask & ~seen.fetch_or(mask))) return false;
     for (size_t i = 0; i < profiled_.size(); ++i) {
         const auto& p = profiled_[i];
         const auto& m = cost_->passes[i];
         char line[384];
         snprintf(line, sizeof(line), "frP: q=%u p=%zu/%zu k=%u %ux%u fmt=%u s=%u d=%u f=%u t=%u us=%u fs=%u prev=%u src=%llx"
-                 " in=%ux%u/%u ls=%u%u gm=%x/%x px=%u cond=%u changed=%u x=%x end=%x!",
+                 " in=%ux%u/%u ls=%u%u gm=%x/%x px=%u cond=%u changed=%u fx=%u/%u/%u x=%x end=%x!",
                  fence_, i, profiled_.size(), unsigned(p.kind), p.width, p.height, m.format, m.samples,
                  p.draws, p.fetches, p.tiles, unsigned((t[2*i+1] - t[2*i])/19.2 + 0.5), m.largestFS, m.previous,
                  (unsigned long long)m.sampled, m.inputW, m.inputH, m.input, m.load, m.store, m.tileLoad,
-                 m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed), m.extra, m.tail);
+                 m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
+                 m.blur, m.downsample, m.glass, m.extra, m.tail);
         emit(line);
     }
     return true;

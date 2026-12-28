@@ -251,12 +251,18 @@ public:
     struct SubmitCost {
         enum Point { Start, Prepare, EndPass, SplitIB, GetBo, Copy, QueueLock, Faults, Pack, Call, Publish, Count };
         int64_t at[Count] = {};
+        // Also cover slow swipes with fewer than sixty draws or a different
+        // surface. Keep this separate from the four route-specific slots.
+        static unsigned frameGroup(unsigned routes, uint64_t elapsedTicks) {
+            return routes ? routes : elapsedTicks > 19200000u / 120u ? 16u : 0u;
+        }
         // A diagnostic of texture flow, not a liveness proof. Preserve no
         // texture pointers. Only pass indices and bitsets leave this buffer.
         struct Pass {
             uint64_t sampled = 0;
             uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
             uint32_t largestFS = 0, load = 0, store = 0;
+            uint32_t blur = 0, downsample = 0, glass = 0;
             uint32_t format = 0, samples = 0, tileLoad = 0, tileStore = 0, region = 0;
             uint32_t input = 0, inputW = 0, inputH = 0;
             bool conditional = false, changed = false;

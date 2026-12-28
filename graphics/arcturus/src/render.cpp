@@ -4785,6 +4785,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         auto& m = cost_->passes[open_->tuneIdx];
         if (d.visibilityMode) m.extra |= 4;
         m.largestFS = std::max(m.largestFS, uint32_t(program.fs.k.numWords));
+        // Labels only. These counters overlap and cannot prove a mip chain.
+        if (program.name) {
+            m.blur += std::strstr(program.name, "blur") != nullptr;
+            m.downsample += std::strstr(program.name, "downsample") != nullptr;
+            m.glass += std::strstr(program.name, "glass") != nullptr;
+        }
         for (const Bindings* stage : {vsb, fsb}) {
             for (const Texture* input : stage->textures) if (input) {
                 // Largest bound image, not proof of a shader access.

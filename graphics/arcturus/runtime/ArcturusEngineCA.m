@@ -4552,7 +4552,7 @@ hm_device_policy(uint32_t chip)
 		hm_sg_arm(hm_sg_epoch(chip, name, args));
 		hm_cost_epoch = hm_trace_epoch(chip, name, args, "gpu_cost_at");
 		hm_frame_map = hm_cost_epoch && hm_metal_opt_in(chip, name, args, "metal_frame_map");
-		if (hm_frame_map) hm_print("frP: armed native screen, up to four commands, enable metal_fps for pass timing\n");
+		if (hm_frame_map) hm_print("frP: armed native screen, up to five commands, enable metal_fps for pass timing\n");
 		if (hm_cost_epoch) hm_print("edU: armed start_us=%llu duration=4\n", (unsigned long long)hm_cost_epoch);
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
