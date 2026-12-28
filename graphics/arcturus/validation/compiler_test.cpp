@@ -3137,3 +3137,36 @@ TEST(apple3_hull_reads_gpu_factors_and_uses_separate_patch_indices) {
     }
     compilerSetApple3(saved);
 }
+
+TEST(apple3_patch_vertices_link_to_hull_with_and_without_control_indices) {
+    const bool saved = compilerSetApple3(false);
+    std::string why;
+    CHECK(!compilePatchVertex(false, false, 0, 3, 1, &why));
+    compilerSetApple3(true);
+    if (hasCompiler() && a6xx::kChipId == 0x06050002u) {
+        CHECK(!compilePatchVertex(false, true, 1, 3, 1, &why));
+        CHECK(!compilePatchVertex(true, true, 4, 4, 32, &why));
+        for (bool quad : {false, true}) for (bool remap : {false, true}) for (unsigned index : {0u, 2u, 4u}) {
+            const unsigned points = quad ? 4 : 3, attrs = index ? 2 : (remap ? 1 : 0);
+            auto vs = compilePatchVertex(quad, remap, index, points, attrs, &why);
+            CHECK(vs);
+            if (!vs) { std::printf("patch VS: %s\n", why.c_str()); continue; }
+            CHECK(!vs->words.empty());
+            CHECK_EQ(vs->kernel.numSsbos, 2u + remap + (attrs != 0) + (index != 0));
+            CHECK_EQ(vs->kernel.ssboUndeclared, 0u);
+            CHECK(vs->vertexRegid < a6xx::kRegidNone);
+            CHECK(vs->primitiveRegid < a6xx::kRegidNone);
+            CHECK(vs->paramsVec4 < vs->kernel.constlen);
+            auto hs = compilePatchHull(quad, remap, false, points, std::max(attrs, 1u), &why);
+            CHECK(hs);
+            if (!hs) continue;
+            CHECK_EQ(vs->outputWords * points, hs->outputWords);
+            CHECK(vs->outputMap.size() >= hs->inputMapWords);
+            if (vs->outputMap.size() >= hs->inputMapWords) for (unsigned i = 13; i < hs->inputMapWords; ++i) {
+                CHECK_EQ(vs->outputMap[i], (i - 13) * 16); // bytes in local memory
+                CHECK_EQ(hs->outputMap[i], (i - 13) * 4 * points); // dwords per patch
+            }
+        }
+    }
+    compilerSetApple3(saved);
+}

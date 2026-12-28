@@ -92,6 +92,17 @@ struct CompiledKernel {
     std::vector<uint32_t> runtimeAddressBindings;
 };
 
+struct CompiledPatchVertex {
+    uint32_t outputWords = 0, paramsVec4 = 0, vertexRegid = 0, primitiveRegid = 0;
+    std::vector<uint32_t> outputMap;
+    Kernel kernel{};
+    std::vector<uint32_t> words, immediates;
+    std::vector<Resource> resources;
+    std::string name, listing;
+};
+std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, unsigned indexBytes, unsigned points,
+                                                        unsigned attributes, std::string* why);
+
 // The driver's per-patch factor reader. Its parameter block is two vec4s
 // including the two scratch addresses. It is never a cached vertex or FS.
 struct CompiledHull {

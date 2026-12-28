@@ -82,6 +82,11 @@ StageInScope::~StageInScope() { tStageIn = saved_; }
 
 #ifndef ARCTURUS_ENGINE_MESA
 
+std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool, bool, unsigned, unsigned, unsigned, std::string* why) {
+    if (why) *why = "no patch vertex compiler in this build";
+    return nullptr;
+}
+
 std::unique_ptr<CompiledHull> compilePatchHull(bool, bool, bool, unsigned, unsigned, std::string* why) {
     if (why) *why = "no tessellation compiler in this build";
     return nullptr;
@@ -989,7 +994,7 @@ void nullTextures(const Translation& t, Kernel& k) {
 //              copy and leaves orphan `out@position-temp` temporaries whose undef stores only nir_opt_undef removes
 //              later (air-vs-fs.md, the logged tri_vary_vs NIR) -- the right output by luck, and a second store_output
 //              to one slot would win in ir3's setup_output (ir3_compiler_nir.c:5239-5242).
-enum class PassOrder { kCompute, kGraphics };
+enum class PassOrder { kCompute, kGraphics, kPatchTriangles, kPatchQuads };
 
 // NIR to an assembled ir3 variant: the lowering the consumer owes, the hand-built shader and variant as Mesa's own
 // command-line compiler builds them (ir3_cmdline.c:491-507) with what alloc_variant would have set (ir3_shader.c:
@@ -1351,7 +1356,9 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     t.v = v;
     v->type = t.shader->type;   // the key stays zero: no ucp, msaa, sample shading or rasterflat (ir3_cmdline.c:336, 504)
     // ... but a post-tessellation stage's: the patch's kind, which ir3_nir_lower_tess_eval reads its inputs by
-    if (v->type == MESA_SHADER_TESS_EVAL || v->type == MESA_SHADER_TESS_CTRL) {
+    if (order == PassOrder::kPatchTriangles || order == PassOrder::kPatchQuads) {
+        v->key.tessellation = order == PassOrder::kPatchQuads ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
+    } else if (v->type == MESA_SHADER_TESS_EVAL || v->type == MESA_SHADER_TESS_CTRL) {
         v->key.tessellation = nir->info.tess._primitive_mode == TESS_PRIMITIVE_QUADS ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
     }
     v->compiler = compiler;
@@ -1734,6 +1741,97 @@ const char* className(uint8_t element) { return element == kElemFloat ? "floats"
 }  // namespace
 
 bool hasCompiler() { return theCompiler() != nullptr; }
+
+// The vertex stage of a patch draw is driver-generated. VS and HS see the
+// same IBO table. Slot 0 is the factors, 1 two vec4s of draw parameters,
+// 2 the optional patch index buffer, followed by an interleaved control
+// point stream and optionally its indices. No readback of either index list.
+// The first interface supports dense float4 attributes, or a procedural
+// domain shader which needs no attributes but still requires a VS->HS link.
+std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, unsigned indexBytes, unsigned points,
+                                                        unsigned attributes, std::string* why) {
+    if (!apple3() || a6xx::kChipId != 0x06050002u || !hasCompiler() || !points || points > 32 ||
+        attributes > kMaxVertexAttributes || (indexBytes && indexBytes != 2 && indexBytes != 4)) {
+        refuse(why, "unsupported patch control-point stream");
+        return nullptr;
+    }
+    Translation t;
+    t.mem = ralloc_context(nullptr);
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, ir3_get_compiler_options(theCompiler()),
+                                                  "patch vertices %u x %u", points, attributes);
+    t.nir = b.shader;
+    ralloc_steal(t.mem, t.nir);
+    auto& info = t.nir->info;
+    const unsigned stream = remap ? 3 : 2;
+    info.num_ssbos = stream + (attributes ? 1 + (indexBytes != 0) : 0);
+    air_resource slots[5]{};
+    t.info.resources = slots;
+    t.info.num_resources = info.num_ssbos;
+    for (unsigned i = 0; i < info.num_ssbos; ++i) {
+        slots[i].kind = AIR_RESOURCE_DEVICE_BUFFER;
+        slots[i].index = i;
+        slots[i].read = true;
+        slots[i].argbuf_set = ~0u;
+    }
+    auto load = [&](unsigned slot, nir_def* offset, unsigned n, unsigned bits = 32) {
+        _nir_load_ssbo_indices fields{};
+        fields.align_mul = bits / 8;
+        return _nir_build_load_ssbo(&b, n, bits, nir_imm_int(&b, slot), offset, fields);
+    };
+    // A non-indexed hardware draw emits P consecutive vertices per patch.
+    // For a reordered patch, follow the 32-bit patch index before applying
+    // any per-control-point index. The HS indexes its factors independently.
+    auto* vertex = nir_load_vertex_id(&b);
+    nir_def* at = nullptr;
+    if (attributes) {
+        auto* local = nir_udiv(&b, vertex, nir_imm_int(&b, points));
+        auto* lane = nir_isub(&b, vertex, nir_imul_imm(&b, local, points));
+        auto* patch = remap ? load(2, nir_imul_imm(&b, local, 4), 1)
+                            : nir_iadd(&b, local, load(1, nir_imm_int(&b, 0), 1));
+        // lanes = {complete source patches, readable point count, stride}.
+        // Restrict before multiplying, even for an untrusted index supplied
+        // by a preceding dispatch. Each stream has at least one full record.
+        auto* limits = load(1, nir_imm_int(&b, 16), 3);
+        auto* zero = nir_imm_int(&b, 0);
+        patch = nir_bcsel(&b, nir_ult(&b, patch, nir_channel(&b, limits, 0)), patch, zero);
+        auto* point = nir_iadd(&b, nir_imul_imm(&b, patch, points), lane);
+        if (indexBytes) {
+            auto* idx = load(stream + 1, nir_imul_imm(&b, point, indexBytes), 1, indexBytes * 8);
+            point = indexBytes == 2 ? nir_u2u32(&b, idx) : idx;
+        }
+        point = nir_bcsel(&b, nir_ult(&b, point, nir_channel(&b, limits, 1)), point, zero);
+        at = nir_imul(&b, point, nir_channel(&b, limits, 2));
+    }
+    for (unsigned i = 0; i < (attributes ? attributes : 1); ++i) {
+        _nir_store_output_indices fields{};
+        fields.base = i;
+        fields.src_type = nir_type_float32;
+        fields.write_mask = 15;
+        fields.io_semantics.location = VARYING_SLOT_VAR0 + i;
+        fields.io_semantics.num_slots = 1;
+        auto* data = attributes ? load(stream, nir_iadd_imm(&b, at, i * 16), 4)
+                                : nir_vec4(&b, vertex, vertex, vertex, vertex);
+        _nir_build_store_output(&b, data, nir_imm_int(&b, 0), fields);
+    }
+    info.io_lowered = true;
+    nir_shader_gather_info(t.nir, nir_shader_get_entrypoint(t.nir));
+    if (!compileVariant(t, quad ? PassOrder::kPatchQuads : PassOrder::kPatchTriangles, why)) return nullptr;
+    auto out = std::make_unique<CompiledPatchVertex>();
+    KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
+    if (!fillKernel(t, home, 0, why)) return nullptr;
+    const auto& p = ir3_const_state(t.v)->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_PARAM];
+    out->vertexRegid = ir3_find_sysval_regid(t.v, SYSTEM_VALUE_VERTEX_ID);
+    out->primitiveRegid = ir3_find_sysval_regid(t.v, SYSTEM_VALUE_PRIMITIVE_ID);
+    out->outputWords = t.v->output_size;
+    out->paramsVec4 = p.offset_vec4;
+    if (!p.size_vec4 || p.offset_vec4 >= t.v->constlen || out->vertexRegid >= a6xx::kRegidNone ||
+        out->primitiveRegid >= a6xx::kRegidNone || out->outputWords != (attributes ? attributes : 1) * 4) {
+        refuse(why, "incomplete VS to HS patch interface");
+        return nullptr;
+    }
+    out->outputMap.assign(t.v->output_loc, t.v->output_loc + ARRAY_SIZE(t.v->output_loc));
+    return out;
+}
 
 // An Apple factor stream is dense even when patch IDs come from an index buffer.
 // Issue one instance at a time. A draw's constant packet is a storage slot, so
