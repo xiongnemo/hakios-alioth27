@@ -160,6 +160,10 @@ int arcturus_engine_function_reflection(const void *bitcode, size_t size, char *
 /* the bytes of GPU memory DEVICE has allocated and not given back: buffers, textures and the driver's own (command
  * streams, tables); not an IOSurface's, which is its owner's. MTLDevice's currentAllocatedSize. */
 uint64_t arcturus_engine_device_allocated_bytes(arcturus_engine_device *device);
+/* Nonzero pauses pooling, detaches idle BOs and drops the process's compiled cache entries.
+ * Zero only resumes pooling. The caller keeps the device alive throughout. */
+struct arcturus_engine_trim { uint64_t pool_bytes; unsigned stages, kernels; };
+struct arcturus_engine_trim arcturus_engine_device_trim(arcturus_engine_device *device, int pause);
 unsigned arcturus_engine_kernel_resource_count(arcturus_engine_kernel *kernel);
 /* resource I: its kind, Metal index and declared size in bytes (0 when the metadata gives none); -1 past the count */
 int arcturus_engine_kernel_resource(arcturus_engine_kernel *kernel, unsigned i, unsigned *kind, unsigned *index, unsigned *size_bytes);

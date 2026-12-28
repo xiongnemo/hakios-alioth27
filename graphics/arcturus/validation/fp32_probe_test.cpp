@@ -187,3 +187,27 @@ TEST(dynamic_stride_gate_and_ns_width_values_are_independent_of_signed_base) {
     CHECK(hm_binding_range(30, 1, 31) && hm_binding_range(31, 0, 31));
     CHECK(!hm_binding_range(31, 1, 31) && !hm_binding_range(2, UINT64_MAX, 31) && !hm_binding_range(UINT64_MAX, 2, 31));
 }
+
+TEST(trim_needs_a_single_opted_in_process_and_chip) {
+    constexpr uint32_t chip = 0x06050002u;
+    CHECK(hm_trim_requested(chip, "backboardd", "metal=1 metal_trim=backboardd gpu=1"));
+    for (const char* value : {"", "metal_trim", "metal_trim=", "metal_trim=0", "metal_trim=1", "metal_trim=backboardd,ArcCheck",
+                              "xmetal_trim=backboardd", "metal_trim=backboardd metal_trim=backboardd", "metal_trim=backboardd2"})
+        CHECK(!hm_trim_requested(chip, "backboardd", value));
+    CHECK(!hm_trim_requested(0x06030500u, "backboardd", "metal_trim=backboardd"));
+    CHECK(!hm_trim_requested(chip, "ArcCheck", "metal_trim=backboardd"));
+}
+
+TEST(trim_waits_for_normal_pressure_and_foreground_before_reuse) {
+    hm_trim_state state{};
+    CHECK(!hm_trim_pause(&state, HM_TRIM_WARNING));
+    CHECK(hm_trim_pause(&state, HM_TRIM_BACKGROUND));
+    CHECK(hm_trim_pause(&state, HM_TRIM_PRESSURE));
+    CHECK(hm_trim_pause(&state, HM_TRIM_NORMAL));
+    CHECK(!hm_trim_pause(&state, HM_TRIM_FOREGROUND));
+    CHECK(hm_trim_pause(&state, HM_TRIM_PRESSURE));
+    CHECK(hm_trim_pause(&state, HM_TRIM_BACKGROUND));
+    CHECK(hm_trim_pause(&state, HM_TRIM_FOREGROUND));
+    CHECK(hm_trim_pause(&state, HM_TRIM_WARNING));
+    CHECK(!hm_trim_pause(&state, HM_TRIM_NORMAL));
+}

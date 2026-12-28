@@ -121,6 +121,7 @@ bool knownBufferControlBytes(const void*, size_t, const FunctionConstants&, uint
 
 std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t) { return {}; }
 
+void trimCompilerCaches(unsigned& stages, unsigned& kernels) { stages = kernels = 0; }
 unsigned stageCachePrune() { return 0; }   // (no compiler, no stages of its own: nothing to take away)
 
 #else
@@ -2598,6 +2599,25 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name, bool
     return nullptr;
 }
 }  // namespace
+
+void trimCompilerCaches(unsigned& stages, unsigned& kernels) {
+    // Free the detached tables after releasing the locks. A worker can still publish
+    // the result it is compiling. Its key remains in inFlight until that worker leaves.
+    auto& s = stageMemCache();
+    auto& k = kernelMemCache();
+    decltype(s.mem) oldStages;
+    decltype(k.mem) oldKernels;
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        oldStages.swap(s.mem);
+    }
+    {
+        std::lock_guard<std::mutex> lock(k.mu);
+        oldKernels.swap(k.mem);
+    }
+    stages = unsigned(oldStages.size());
+    kernels = unsigned(oldKernels.size());
+}
 
 std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid) {
     if (theCompiler() == nullptr) {

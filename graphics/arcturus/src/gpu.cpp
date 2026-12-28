@@ -165,7 +165,7 @@ void Gpu::release(Bo& bo) {
         std::vector<PooledBo> evict;
         {
             std::lock_guard<std::mutex> g(poolLock_);
-            if (!closing_) {
+            if (!closing_ && !paused_) {
                 pool_.push_back(PooledBo{bo.handle_, bo.flags_, bo.size_, bo.iova_, bo.cpu_});
                 poolBytes_ += bo.size_;
                 bo.owned_ = false;
@@ -188,6 +188,28 @@ void Gpu::release(Bo& bo) {
     }
     DrmGemClose c{bo.handle_, 0};
     t_->call(kGemClose, &c, sizeof(c));
+}
+
+uint64_t Gpu::pausePool(bool paused) {
+    std::vector<PooledBo> drain;
+    uint64_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> g(poolLock_);
+        paused_ = paused;
+        if (paused) {
+            drain.swap(pool_);
+            bytes = poolBytes_;
+            poolBytes_ = 0;
+        }
+    }
+    // Never enter the kernel under poolLock_. A racer either took its buffer before
+    // the swap or finds an empty pool, and any further releases bypass the pool.
+    for (const auto& e : drain) {
+        if (e.cpu != nullptr) t_->unmap(e.handle, e.cpu);
+        DrmGemClose c{e.handle, 0};
+        t_->call(kGemClose, &c, sizeof(c));
+    }
+    return bytes;
 }
 
 Gpu::~Gpu() {

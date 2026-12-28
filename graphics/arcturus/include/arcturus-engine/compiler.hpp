@@ -172,6 +172,8 @@ const char* compilerBuild();
 uint32_t stageCacheGen();
 // the stages of the writable cache (ARCTURUS_ENGINE_CACHE) of other builds taken away; how many (stageCacheGeneration)
 unsigned stageCachePrune();
+// Drop only memory-cache references. Keep compilation ownership, waiters and files intact.
+void trimCompilerCaches(unsigned& stages, unsigned& kernels);
 // Called once for every stage compileStage() is asked for, as it returns (from a cache or compiled): the boot screen's
 // bar under the logo moves with them (c_api.cpp, the window server only). nullptr: nobody listens.
 extern void (*stageLookedUp)();

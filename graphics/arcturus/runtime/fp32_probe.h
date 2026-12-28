@@ -36,6 +36,31 @@ hm_device_process(const char *name)
 	return name && *name && !strpbrk(name, ",= \t\r\n") && strcmp(name, "1") && strcmp(name, "0");
 }
 
+/* A warning from UIKit is a pulse. VM pressure and background state are independent
+ * levels. Resume pooling only when both clear. */
+enum hm_trim_event { HM_TRIM_WARNING, HM_TRIM_PRESSURE, HM_TRIM_NORMAL, HM_TRIM_BACKGROUND, HM_TRIM_FOREGROUND };
+struct hm_trim_state { bool pressure, background; };
+
+static inline bool
+hm_trim_pause(struct hm_trim_state *state, enum hm_trim_event event)
+{
+	if (event == HM_TRIM_BACKGROUND) state->background = true;
+	if (event == HM_TRIM_FOREGROUND) state->background = false;
+	if (event == HM_TRIM_PRESSURE) state->pressure = true;
+	if (event == HM_TRIM_NORMAL) state->pressure = false;
+	return state->pressure || state->background;
+}
+
+static inline bool
+hm_trim_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *value;
+	size_t length;
+	return chip == 0x06050002u && hm_device_process(name) &&
+	       hm_device_option(args, "metal_trim", &value, &length) &&
+	       value && strlen(name) == length && !memcmp(value, name, length);
+}
+
 /* Opt in one process for independent Apple3 tests. No family claim, no wildcards. */
 static inline bool
 hm_apple3_requested(uint32_t chip, const char *name, const char *args)

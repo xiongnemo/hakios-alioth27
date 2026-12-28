@@ -581,6 +581,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)error;
 @end
 
+@class ArcturusTrim;
+
 @interface ArcturusDevice : _MTLDevice {
 	io_service_t _acceleratorService;        /* the IOAcceleratorES service Metal handed us */
 	arcturus_engine_device *_gpu;               /* arcturus-engine's device: the kernel's HakiosGPU client */
@@ -589,6 +591,8 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	char _targetName[96];                    /* the bytes _target.name points at, inside the object */
 	id _architecture;                        /* iOS 26 and later: -targetDeviceArchitecture's object, made once */
 	NSString *_name;
+@package
+	ArcturusTrim *_trim;  /* nil unless metal_trim selected this process */
 }
 - (arcturus_engine_device *)hakiosDevice;
 @end
@@ -2858,6 +2862,117 @@ hm_dump_refused(const char *label, id function)
 
 #include "indirect_commands.h"
 
+/* The callbacks retain the observer, never the Metal device. Teardown synchronises
+ * with a callback before closing the GPU. Already queued callbacks then see NULL. */
+@interface ArcturusTrim : NSObject {
+@public
+	bool pauseTextures;                        /* only under hm_memoryless_lock */
+@private
+	arcturus_engine_device *_device;
+	dispatch_source_t _pressure;
+	id _tokens[3];
+	struct hm_trim_state _state;
+}
+- (instancetype)initWithGPU:(arcturus_engine_device *)device;
+- (void)invalidate;
+@end
+
+static uint64_t hm_memoryless_pause(ArcturusTrim *owner, bool pause);
+static bool hm_trim_enabled;
+
+static long long
+hm_trim_footprint(void)
+{
+	task_vm_info_data_t info;
+	mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) != KERN_SUCCESS ||
+	    n < TASK_VM_INFO_REV1_COUNT) return -1;
+	return (long long)(info.phys_footprint >> 10);
+}
+
+@implementation ArcturusTrim
+- (void)event:(enum hm_trim_event)event
+{
+	@synchronized (self) {
+		if (!_device) return;
+		if (event == HM_TRIM_PRESSURE) {
+			const unsigned long data = dispatch_source_get_data(_pressure);
+			if (!(data & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL))) {
+				if (!(data & DISPATCH_MEMORYPRESSURE_NORMAL)) return;
+				event = HM_TRIM_NORMAL;
+			}
+		}
+		static const char *names[] = { "warning", "pressure", "normal", "background", "foreground" };
+		const bool paused = hm_trim_pause(&_state, event);
+		const bool reclaim = event != HM_TRIM_NORMAL && event != HM_TRIM_FOREGROUND;
+		struct arcturus_engine_trim dropped = { 0 };
+		uint64_t textures = 0;
+		const long long before = hm_trim_footprint();
+		if (reclaim) {
+			/* Keep the texture releases from just moving their buffers to the BO pool. */
+			dropped = arcturus_engine_device_trim(_device, 1);
+			textures = hm_memoryless_pause(self, true);
+		}
+		if (!paused) {
+			hm_memoryless_pause(self, false);
+			arcturus_engine_device_trim(_device, 0);
+		}
+		hm_print("metal-trim: reason=%s paused=%d bo_KiB=%llu texture_est_KiB=%llu stages=%u kernels=%u "
+		    "footprint_KiB=%lld->%lld\n", names[event], paused, (unsigned long long)(dropped.pool_bytes >> 10),
+		    (unsigned long long)(textures >> 10), dropped.stages, dropped.kernels, before, hm_trim_footprint());
+	}
+}
+
+- (instancetype)initWithGPU:(arcturus_engine_device *)device
+{
+	self = [super init];
+	if (!self) return nil;
+	_device = device;
+	ArcturusTrim *target = self;
+	_pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+	    DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL | DISPATCH_MEMORYPRESSURE_NORMAL,
+	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+	if (_pressure) {
+		dispatch_source_set_event_handler(_pressure, ^{ [target event:HM_TRIM_PRESSURE]; });
+		dispatch_resume(_pressure);
+	}
+	/* No UIKit dependency in backboardd or other services. In apps observe the
+	 * process-wide notifications, not the state of just one scene. */
+	static const char *symbols[] = { "UIApplicationDidEnterBackgroundNotification",
+	    "UIApplicationWillEnterForegroundNotification", "UIApplicationDidReceiveMemoryWarningNotification" };
+	static const enum hm_trim_event events[] = { HM_TRIM_BACKGROUND, HM_TRIM_FOREGROUND, HM_TRIM_WARNING };
+	unsigned installed = 0;
+	for (unsigned i = 0; i < 3; i++) {
+		NSString **name = dlsym(RTLD_DEFAULT, symbols[i]);
+		if (!name || !*name) continue;
+		const enum hm_trim_event event = events[i];
+		_tokens[i] = [[[NSNotificationCenter defaultCenter] addObserverForName:*name object:nil queue:nil
+		    usingBlock:^(__unused NSNotification *note) { [target event:event]; }] retain];
+		if (_tokens[i]) installed++;
+	}
+	hm_print("metal-trim: armed pressure=%d app_observers=%u\n", _pressure != NULL, installed);
+	return self;
+}
+
+- (void)invalidate
+{
+	@synchronized (self) {
+		_device = NULL;
+		hm_memoryless_pause(self, true);
+	}
+	if (_pressure) {
+		dispatch_source_cancel(_pressure);
+		dispatch_release(_pressure);
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		if (_tokens[i]) {
+			[[NSNotificationCenter defaultCenter] removeObserver:_tokens[i]];
+			[_tokens[i] release];
+		}
+	}
+}
+@end
+
 @implementation ArcturusDevice
 
 /* Declared at +load because Metal loads this bundle and is therefore already in the process; -initWithAcceleratorPort:
@@ -3994,6 +4109,7 @@ hm_device_policy(uint32_t chip)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		if (chip == 0x06050002u) {
+			hm_trim_enabled = hm_trim_requested(chip, name, args);
 			hm_apple3 = hm_apple3_requested(chip, name, args);
 			arcturus_engine_compiler_apple3(hm_apple3);
 			if (hm_apple3) hm_print("metal-apple3: enabled for %s (family unchanged)\n", name);
@@ -4135,6 +4251,7 @@ hm_device_policy(uint32_t chip)
 	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
 	hm_device_policy(chip);
 	arcturus_engine_device_set_apple3(_gpu, hm_apple3_enabled());
+	if (hm_trim_enabled) _trim = [[ArcturusTrim alloc] initWithGPU:_gpu];
 	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
 	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
 	if (strcmp(getprogname(), "backboardd") == 0) {
@@ -4174,6 +4291,10 @@ hm_device_policy(uint32_t chip)
 
 - (void)dealloc
 {
+	if (_trim) {
+		[_trim invalidate];
+		[_trim release];
+	}
 	if (_gpu != NULL) {
 		arcturus_engine_close(_gpu);
 	}
@@ -5855,6 +5976,7 @@ struct hm_memoryless {
 	unsigned type, format, width, height, levels;
 	MTLTextureUsage usage;
 	uint64_t bytes, given;          /* its size, and when it was given up (a count): the oldest makes way */
+	ArcturusTrim *owner;            /* nil on the ordinary path. Drained before owner goes away. */
 };
 static uint64_t hm_memoryless_gives;
 static struct hm_memoryless hm_memoryless_kept[HM_MEMORYLESS_SLOTS];
@@ -5864,6 +5986,32 @@ static struct {
 	unsigned made, again;           /* for metal_fps: memoryless textures given new memory, and given kept memory */
 	unsigned kept, freed;           /* ... and of those given up, the memory kept and the memory freed for want of room */
 } hm_memoryless_stat;
+
+/* Take only this device's idle references. A command buffer using a texture
+ * still holds its own reference. Do not close anything under the texture lock. */
+static uint64_t
+hm_memoryless_pause(ArcturusTrim *owner, bool pause)
+{
+	arcturus_engine_texture *out[HM_MEMORYLESS_SLOTS];
+	unsigned n = 0;
+	uint64_t bytes = 0;
+	pthread_mutex_lock(&hm_memoryless_lock);
+	owner->pauseTextures = pause;
+	if (pause) {
+		for (unsigned i = 0; i < HM_MEMORYLESS_SLOTS; i++) {
+			struct hm_memoryless *k = &hm_memoryless_kept[i];
+			if (k->texture && k->owner == owner) {
+				out[n++] = k->texture;
+				bytes += k->bytes;
+				*k = (struct hm_memoryless){ 0 };
+			}
+		}
+		hm_memoryless_bytes -= bytes;
+	}
+	pthread_mutex_unlock(&hm_memoryless_lock);
+	for (unsigned i = 0; i < n; i++) arcturus_engine_texture_free(out[i]);
+	return bytes;
+}
 
 static uint64_t
 hm_memoryless_size(unsigned format, unsigned width, unsigned height, unsigned levels)
@@ -5881,14 +6029,14 @@ hm_memoryless_size(unsigned format, unsigned width, unsigned height, unsigned le
 
 /* a kept texture of this shape, the caller's now; NULL when there is none */
 static arcturus_engine_texture *
-hm_memoryless_take(unsigned type, unsigned format, unsigned width, unsigned height, unsigned levels, MTLTextureUsage usage)
+hm_memoryless_take(ArcturusTrim *owner, unsigned type, unsigned format, unsigned width, unsigned height, unsigned levels, MTLTextureUsage usage)
 {
 	arcturus_engine_texture *t = NULL;
 
 	pthread_mutex_lock(&hm_memoryless_lock);
 	for (unsigned i = 0; i < HM_MEMORYLESS_SLOTS; i++) {
 		struct hm_memoryless *k = &hm_memoryless_kept[i];
-		if (k->texture != NULL && k->type == type && k->format == format && k->width == width && k->height == height &&
+		if (k->texture != NULL && k->owner == owner && k->type == type && k->format == format && k->width == width && k->height == height &&
 		    k->levels == levels && k->usage == usage) {
 			t = k->texture;
 			hm_memoryless_bytes -= k->bytes;
@@ -5905,7 +6053,7 @@ hm_memoryless_take(unsigned type, unsigned format, unsigned width, unsigned heig
 /* T, of that shape, kept for the next memoryless texture like it, the ones kept longest freed to make room (the lock
  * screen's shapes are not asked for again on the home screen, and kept they took the room of the home screen's) */
 static void
-hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, unsigned width, unsigned height, unsigned levels,
+hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned type, unsigned format, unsigned width, unsigned height, unsigned levels,
 		   MTLTextureUsage usage)
 {
 	const uint64_t bytes = hm_memoryless_size(format, width, height, levels);
@@ -5913,18 +6061,18 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	unsigned outs = 0;
 
 	pthread_mutex_lock(&hm_memoryless_lock);
-	while (bytes != 0 && bytes <= HM_MEMORYLESS_KEEP) {
+	while ((!owner || !owner->pauseTextures) && bytes != 0 && bytes <= HM_MEMORYLESS_KEEP) {
 		struct hm_memoryless *free_slot = NULL, *oldest = NULL;
 		for (unsigned i = 0; i < HM_MEMORYLESS_SLOTS; i++) {
 			struct hm_memoryless *k = &hm_memoryless_kept[i];
 			if (k->texture == NULL) {
 				if (free_slot == NULL) free_slot = k;
-			} else if (oldest == NULL || k->given < oldest->given) {
+			} else if (k->owner == owner && (oldest == NULL || k->given < oldest->given)) {
 				oldest = k;
 			}
 		}
 		if (free_slot != NULL && hm_memoryless_bytes + bytes <= HM_MEMORYLESS_KEEP) {
-			*free_slot = (struct hm_memoryless){ t, type, format, width, height, levels, usage, bytes, ++hm_memoryless_gives };
+			*free_slot = (struct hm_memoryless){ t, type, format, width, height, levels, usage, bytes, ++hm_memoryless_gives, owner };
 			hm_memoryless_bytes += bytes;
 			t = NULL;
 			break;
@@ -6146,7 +6294,7 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 	} else {
 		texture = NULL;
 		if (memoryless) {
-			texture = hm_memoryless_take(shape[0], shape[1], shape[2], shape[3], shape[4], usage);
+			texture = hm_memoryless_take(_trim, shape[0], shape[1], shape[2], shape[3], shape[4], usage);
 		}
 		if (texture == NULL) {
 			texture = arcturus_engine_texture_new_levels(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
@@ -6845,7 +6993,7 @@ HM_REFUSES_OUT_LOUD
 - (void)dealloc
 {
 	if (_texture != NULL && _parent == nil && _poolable && _iosurface == NULL) {
-		hm_memoryless_give(_texture, _shape[0], _shape[1], _shape[2], _shape[3], _shape[4], _usage);
+		hm_memoryless_give(_device->_trim, _texture, _shape[0], _shape[1], _shape[2], _shape[3], _shape[4], _usage);
 	} else if (_texture != NULL && (_parent == nil || _ownsView)) {
 		arcturus_engine_texture_free(_texture);   /* a command buffer still using it keeps its memory */
 	}

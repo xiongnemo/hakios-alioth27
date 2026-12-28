@@ -103,6 +103,23 @@ and compile options before submission. A completed request delivers its state or
 Use `metal_fps` for slow main-thread calls and `metal_phases=1` for compiler timings. Moving a callback
 off the calling thread can shorten that thread's stall even when compiling the source takes just as long.
 
+### Memory pressure on alioth
+
+Use `metal_trim=ArcCheck` to trim a single process on the A650. The experiment defaults to off.
+A bare option, a list, a duplicate, 0, 1 or a different process name leaves it off.
+For a service such as `backboardd`, the enabled plug-in listens for VM pressure through libdispatch.
+If UIKit is present it also observes the application's memory warning and background/foreground notifications.
+
+A warning drops idle GPU buffers, memoryless textures and the in-memory copies of compiled stages and kernels.
+The active pipelines, commands and cache files survive. A background app or a process under sustained VM pressure
+also stops pooling released buffers and textures until both conditions have cleared.
+
+Check `metal-trim: armed pressure=1` and `app_observers=3` in a UIKit app. A service can have zero UIKit observers.
+Look for `reason=background paused=1` and then `reason=foreground paused=0` when pressure is normal.
+The line reports idle BO bytes and estimated texture storage in KiB, cache entry counts and process footprint
+in KiB before and after the event. A footprint of -1 means the kernel did not provide that field.
+References held by pending commands can delay an actual reduction in footprint.
+
 ### Apple3 validation on alioth
 
 Use `metal_apple3=SystemCheck` to opt a single executable into the Apple3

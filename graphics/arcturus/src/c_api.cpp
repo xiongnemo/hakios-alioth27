@@ -470,6 +470,15 @@ unsigned arcturus_engine_kernel_resource_count(arcturus_engine_kernel* k) { retu
 
 uint64_t arcturus_engine_device_allocated_bytes(arcturus_engine_device* d) { return d != nullptr && d->gpu ? d->gpu->allocatedBytes() : 0; }
 
+struct arcturus_engine_trim arcturus_engine_device_trim(arcturus_engine_device* d, int pause) {
+    arcturus_engine_trim report{};
+    if (d && d->gpu) {
+        report.pool_bytes = d->gpu->pausePool(pause != 0);
+        if (pause) trimCompilerCaches(report.stages, report.kernels);
+    }
+    return report;
+}
+
 int arcturus_engine_argument_buffer_layout(const void* bitcode, size_t size, unsigned set, unsigned* ids, unsigned* offsets, unsigned max) {
     std::vector<std::pair<uint32_t, uint32_t>> members;
     std::string why;

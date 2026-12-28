@@ -578,3 +578,41 @@ TEST(big_copies_are_cut_into_packets_the_gpu_takes) {
     CHECK_EQ(static_cast<uint8_t*>(a->contents())[(16 << 20) - 1], 0x77);
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
+
+TEST(trim_drains_idle_buffers_and_does_not_refill_them_while_paused) {
+    Rig r;
+    r.gpu->setPoolEnabled(true);
+    const unsigned base = r.fake->liveBuffers();
+    auto held = buffer(r, 4096);
+    buffer(r, 32768).reset();
+    CHECK_EQ(r.fake->liveBuffers(), base + 2);
+    const auto live = r.gpu->allocatedBytes();
+    CHECK_EQ(r.gpu->pausePool(true), 32768ull);
+    CHECK_EQ(r.gpu->allocatedBytes(), live);
+    CHECK_EQ(r.fake->liveBuffers(), base + 1);
+    held.reset();
+    CHECK_EQ(r.fake->liveBuffers(), base);
+    CHECK_EQ(r.gpu->pausePool(true), 0ull);
+    CHECK_EQ(r.gpu->pausePool(false), 0ull);
+    buffer(r, 4096).reset();
+    CHECK_EQ(r.fake->liveBuffers(), base + 1);
+    CHECK_EQ(r.gpu->pausePool(true), 16384ull);
+    CHECK_EQ(r.fake->liveBuffers(), base);
+}
+
+TEST(trim_during_submission_preserves_the_inflight_buffer_and_its_fence) {
+    Rig r(true, 5000);
+    r.gpu->setPoolEnabled(true);
+    auto b = buffer(r, 4096);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->fill(*b, 0, 4096, 0xa7));
+    cb->commit();
+    buffer(r, 32768).reset();
+    CHECK(r.gpu->pausePool(true) >= 32768ull);
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto* p = static_cast<const uint8_t*>(b->contents());
+    CHECK_EQ(p[0], 0xa7);
+    CHECK_EQ(p[4095], 0xa7);
+    CHECK_EQ(r.gpu->faults(), 0ull);
+}

@@ -2619,9 +2619,20 @@ TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
     setenv("ARCTURUS_ENGINE_CACHE", base, 1);
     unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
     std::string why;
-    CHECK(compileStage(vertex.data(), vertex.size(), &why) != nullptr);
-    // Use a fresh variant. Earlier tests can already have tex_fill in the process-wide compute cache.
-    CHECK(compileAir(compute.data(), compute.size(), &why, {{7, 0x12345678u}}) != nullptr);
+    unsigned render = 0, kernel = 0;
+    trimCompilerCaches(render, kernel);
+    auto vs = compileStage(vertex.data(), vertex.size(), &why);
+    auto cs = compileAir(compute.data(), compute.size(), &why, {{7, 0x12345678u}});
+    CHECK(vs && cs);
+    trimCompilerCaches(render, kernel);
+    CHECK_EQ(render, 1u);
+    CHECK_EQ(kernel, 1u);
+    trimCompilerCaches(render, kernel);
+    CHECK_EQ(render, 0u);
+    CHECK_EQ(kernel, 0u);
+    auto reload = compileStageCached(vertex.data(), vertex.size());
+    CHECK(reload && vs && reload->words == vs->words);
+    CHECK(cs && !cs->words.empty() && cs->kernel.words == cs->words.data());
     char prefix[16];
     snprintf(prefix, sizeof(prefix), "%08x-", stageCacheGen());
     const uint32_t chip = ARCTURUS_ENGINE_CHIP == 635 ? 0x06030500u : 0x06050002u;

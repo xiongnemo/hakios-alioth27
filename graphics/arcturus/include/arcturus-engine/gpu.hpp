@@ -189,6 +189,8 @@ public:
 
     void setPoolEnabled(bool on) { poolEnabled_ = on; }
     bool poolEnabled() const { return poolEnabled_; }
+    // Suspend reuse and detach idle buffers. Buffers held by commands and queues stay live.
+    uint64_t pausePool(bool paused);
 
     // a buffer of SIZE bytes (rounded up to a page), its GPU address and its mapping; nullptr with *error set
     std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error, bool zero = true, bool* reused = nullptr);
@@ -248,6 +250,7 @@ private:
     std::vector<PooledBo> pool_;
     uint64_t poolBytes_ = 0;
     bool poolEnabled_ = false;
+    bool paused_ = false;  // under poolLock_, independent of closing_
     bool closing_ = false;
     void release(Bo& bo);
     std::unique_ptr<Transport> t_;
