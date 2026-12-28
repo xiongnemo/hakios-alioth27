@@ -422,6 +422,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `sound_levels` | sound_levels=1: report the guard's paired input/output peaks including the window before amplifier start, and Darwin's requested attenuation in eighths of a dB. |
 | `sound_pause` | sound_pause=MS: the pause after each step is said, for the loader to note it (default 1000; 0: none) |
 | `sound_secs` | Held for sound_secs (default 3), then everything stopped and put back |
+| `sound_trial` | sound_trial=1: with sound=4 on CS35L41, omit pre-gain and fall back to -30 dB if sound_below is missing or asks for more than -24 dB. |
 
 ### `bsd/dev/board/speaker.c`
 

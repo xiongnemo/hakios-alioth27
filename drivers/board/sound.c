@@ -1606,6 +1606,17 @@ take_down(void)
 	lck_mtx_unlock(&sound_lock);
 }
 
+/* Boot-arg sound_trial=1: with sound=4 on CS35L41, omit pre-gain and fall back to -30 dB
+ * if sound_below is missing or asks for more than -24 dB. Preserve quieter requests
+ * and the lower ceiling when calibration is missing. Off by default. */
+static bool
+volume_trial(void)
+{
+	uint32_t trial = 0;
+
+	return PE_parse_boot_argn("sound_trial", &trial, sizeof(trial)) && trial == 1;
+}
+
 /*
  * How loud sound=4 may be on two CS35L41, once they are set up: with both speakers' calibration in their protection 12 dB
  * under full scale, or what sound_below asks; without it (the phone's persist lost its factory files, or they are not in
@@ -1615,9 +1626,17 @@ static void
 loudest(void)
 {
 	uint32_t asked;
+	const bool trial = volume_trial();
+	const bool supplied = PE_parse_boot_argn("sound_below", &asked, sizeof(asked));
 
+	if (trial && (!supplied || below < 24 * 8)) {
+		below = BRING_UP_BELOW;
+	}
+	if (trial) {
+		say("sound: trial cap=192 fallback=240 before_cal=%u gain=%u\n", below, gain);
+	}
 	if (hakios_speaker_calibrated()) {
-		if (!PE_parse_boot_argn("sound_below", &asked, sizeof(asked))) {
+		if (!supplied && !trial) {
 			below = 12 * 8;
 		}
 		say("sound: both speakers' calibration is in the amplifiers' protection: the loudest is %u.%03u dB under full scale\n",
@@ -1813,6 +1832,9 @@ hakios_sound_dsp_up(void)
 	PE_parse_boot_argn("sound_gain", &gain, sizeof(gain));
 	if (gain > HAKIOS_GUARD_MAX_GAIN) {
 		gain = HAKIOS_GUARD_MAX_GAIN;
+	}
+	if (cirrus && level == 4 && volume_trial()) {
+		gain = 0;
 	}
 	hakios_guard_configure(true, gain);
 	if (level >= 2 && level <= 3 && seconds > 3) {
