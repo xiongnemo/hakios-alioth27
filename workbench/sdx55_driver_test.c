@@ -65,7 +65,8 @@ static struct {
 	bool window_gone;                       /* the modem's registers read all ones: it has restarted */
 	bool sahara_silent, sahara_past_end, sahara_unknown, sahara_wraps, sahara_crash, sahara_junk;
 	bool takes_nothing;                     /* the loader's channel takes no element any more, in the middle of a program */
-	bool low_power_refused;
+	bool low_power_refused, mode_unchanged, revision_error, revision_silent, uim_lost;
+	uint8_t card_state;
 } wrong;
 
 /* what the model counts */
@@ -610,7 +611,7 @@ static struct {
 	struct frame last;
 	/* the management service, and the location service's requests in their order */
 	uint32_t mode;
-	unsigned mode_sets;
+	unsigned mode_sets, revisions, cards;
 	uint16_t asked[32];
 	unsigned asked_count;
 	uint32_t location_port;                 /* of ours, that the location service speaks to */
@@ -703,6 +704,7 @@ router_hears(const uint8_t *bytes, uint32_t length)
 		hears.hellos++;
 		router_says_hello();
 		router_says_service(2, 1, NODE_B, 0x20, 4);
+		if (strstr(boot_args, "mdm_probe=")) router_says_service(11, 1, NODE_B, 0x23, 4);
 		router_says_service(0x10, 2 | 1 << 8, NODE_B, 0x21, 4);
 		router_says_service(0, 0, 0, 0, 4);     /* (the list's end) */
 	} else if (f.type == 4) {
@@ -714,7 +716,12 @@ router_hears(const uint8_t *bytes, uint32_t length)
 	} else if (f.type == 7) {
 		hears.resumes += word_of(f.data) == 7 && word_of(f.data + 4) == 1 && word_of(f.data + 8) == f.from_port;
 	} else if (f.type == 1 && f.to_node == NODE_B && f.to_port == 0x20) {
-		if (word_of(f.data) >> 24 == 0x2d) {
+		if (f.data[3] == 0x23) {
+			uint8_t reply[] = { 2, 4, 0, wrong.revision_error, 0, 0, 0, 1, 11, 0, 'n','o','t','-','f','o','r','-','l','o','g' };
+			hears.revisions++;
+			if (f.size != 7 || hears.mode != 1) scribbled++;
+			if (!wrong.revision_silent) service_answers(&f, reply, sizeof(reply));
+		} else if (word_of(f.data) >> 24 == 0x2d) {
 			const uint8_t mode[11] = { 2, 4, 0, 0, 0, 0, 0, 1, 1, 0, (uint8_t)hears.mode };
 
 			service_answers(&f, mode, 11);
@@ -726,9 +733,15 @@ router_hears(const uint8_t *bytes, uint32_t length)
 				fprintf(stderr, "MODEL: THE MODEM IS ASKED INTO MODE %u\n", f.data[10]);
 				scribbled++;
 			}
-			hears.mode = wrong.low_power_refused ? hears.mode : f.data[10];
+			hears.mode = wrong.low_power_refused || wrong.mode_unchanged ? hears.mode : f.data[10];
 			service_answers(&f, said, 7);
 		}
+	} else if (f.type == 1 && f.to_node == NODE_B && f.to_port == 0x23) {
+		uint8_t reply[31] = { 2, 4, 0, 0, 0, 0, 0, 0x10, 21, 0, [18] = 2, [19] = wrong.card_state };
+		if (hears.mode != 1 || !hears.revisions || f.size != 7 || f.data[3] != 0x2f) scribbled++;
+		hears.cards++;
+		if (wrong.uim_lost) router_says_service(11, 1, NODE_B, 0x23, 5);
+		else service_answers(&f, reply, sizeof(reply));
 	} else if (f.type == 1 && f.to_node == NODE_B && f.to_port == 0x21) {
 		static const uint8_t good[7] = { 2, 4, 0, 0, 0, 0, 0 };
 		uint16_t message = (uint16_t)(f.data[3] | f.data[4] << 8);
@@ -1663,6 +1676,74 @@ receiver(void)
 	quieted("a receiver");
 }
 
+/* One independent inventory trip. In particular, a SET response is not the
+ * readback: on a lying modem neither a revision nor a card is asked for. */
+static void
+probe_trial(const char *args, unsigned revision, unsigned cards, const char *line)
+{
+	phone(args);
+	hakios_sdx55_init();
+	WAIT_FOR(hears.asked_count >= 7 && (!line || SAID(line)), 5000);
+	CHECK(hears.asked_count >= 7, "GNSS still available");
+	CHECK(line ? SAID(line) : !SAID("mdm-probe:"), "expected inventory result");
+	CHECK(hears.revisions == revision && hears.cards == cards && hears.mode_sets == 1, "read only, once");
+	CHECK(!SAID("not-for-log") && !SAID("mdm-probe: slots=0"), "no dump or false empty");
+	if (line && strstr(line, "stopped")) {
+		CHECK(!SAID("mdm-probe: slots="), "never mistake an error for an absent SIM");
+	}
+	hakios_sdx55_stop();
+	quieted("inventory");
+}
+
+#define PROBE_ARGS "mdm=7 mdm_probe=1"
+static void probe_default(void) { probe_trial("mdm=7", 0, 0, NULL); }
+static void probe_bad_switch(void) { probe_trial("mdm=7 mdm_probe=2", 0, 0, NULL); }
+static void probe_absent(void) { probe_trial(PROBE_ARGS, 1, 1, "slots=2 present=0 low_power=1 done"); }
+static void probe_one(void) { wrong.card_state = 1; probe_trial(PROBE_ARGS, 1, 1, "slots=2 present=1 low_power=1 done"); }
+static void probe_wrong_mode(void) { wrong.mode_unchanged = true; probe_trial(PROBE_ARGS, 0, 0, "stopped (low power not confirmed)"); }
+static void probe_error(void) { wrong.card_state = 2; probe_trial(PROBE_ARGS, 1, 1, "stopped (invalid card status)"); }
+static void probe_bad_result(void) { wrong.revision_error = true; probe_trial(PROBE_ARGS, 1, 0, "stopped (management reply)"); }
+static void probe_silent(void) { wrong.revision_silent = true; probe_trial(PROBE_ARGS, 1, 0, "stopped (response timeout)"); }
+static void probe_lost(void) { wrong.uim_lost = true; probe_trial(PROBE_ARGS, 1, 1, "stopped (UIM withdrawn)"); }
+
+static void
+probe_wire(void)
+{
+	uint8_t reply[] = { 2, 4, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 1, 0, 2 };
+	size_t size;
+	unsigned present = 9;
+	uint8_t slot[30] = { [8] = 1, [9] = 1, [14] = 1, [21] = 1 };
+
+	for (unsigned n = 0; n < 11; n++) {
+		CHECK(!inventory_field(reply, n, 1, &size), "short TLV at %u", n);
+	}
+	CHECK(inventory_field(reply, 11, 1, &size) == reply + 10 && size == 1, "one successful result and field");
+	CHECK(!inventory_field(reply, sizeof(reply), 1, &size), "duplicate field");
+	CHECK(!inventory_field(reply + 7, 4, 1, &size), "missing result");
+	CHECK(inventory_cards(slot, sizeof(slot), &present) && present == 1, "one application");
+	for (unsigned n = 0; n < sizeof(slot); n++) {
+		CHECK(!inventory_cards(slot, n, &present), "short slot at %u", n);
+	}
+	slot[8] = 0;
+	CHECK(!inventory_cards(slot, 9, &present), "zero slots unknown");
+	slot[8] = 1;
+	slot[9] = 0;
+	CHECK(!inventory_cards(slot, sizeof(slot), &present), "absent with applications");
+	inventory.request = PROBE_CARD_STATUS;
+	inventory.node = 4;
+	inventory.number = 30;
+	inventory.sequence = 3;
+	uint8_t msg[] = { 2, 3, 0, 0x2f, 0, 0, 0 };
+	inventory_receive(NULL, 4, 31, msg, sizeof(msg));
+	inventory_receive(NULL, 5, 30, msg, sizeof(msg));
+	msg[1] = 2;
+	inventory_receive(NULL, 4, 30, msg, sizeof(msg));
+	CHECK(!inventory.done, "foreign port, node or old transaction ignored");
+	msg[1] = 3;
+	inventory_receive(NULL, 4, 30, msg, sizeof(msg));
+	CHECK(inventory.done && SAID("stopped (card reply)"), "matching but malformed response stops");
+}
+
 /* Low power refused, as a modem without its configurations does: asked again, and the receiver tried meanwhile. */
 static void
 low_power_refused(void)
@@ -1958,6 +2039,16 @@ static const struct {
 	{ "loader_unknown", loader_unknown }, { "loader_crashed", loader_crashed }, { "loader_junk", loader_junk },
 	{ "files_missing", files_missing }, { "first_program_no_program", first_program_no_program },
 	{ "files_read", files_read }, { "files_written", files_written }, { "malformed", malformed }, { "file_system", file_system },
+	{ "probe_default", probe_default },
+	{ "probe_bad_switch", probe_bad_switch },
+	{ "probe_absent", probe_absent },
+	{ "probe_one", probe_one },
+	{ "probe_wrong_mode", probe_wrong_mode },
+	{ "probe_error", probe_error },
+	{ "probe_bad_result", probe_bad_result },
+	{ "probe_silent", probe_silent },
+	{ "probe_lost", probe_lost },
+	{ "probe_wire", probe_wire },
 	{ "receiver", receiver }, { "low_power_refused", low_power_refused }, { "modem_restarts", modem_restarts },
 	{ "place_outside_a_ring", place_outside_a_ring }, { "transfer_never_given", transfer_never_given },
 	{ "length_past_a_buffer", length_past_a_buffer }, { "rings_go_round", rings_go_round },

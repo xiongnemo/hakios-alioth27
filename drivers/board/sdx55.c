@@ -1,7 +1,7 @@
 /*
  * The Redmi K40's modem, an SDX55 outside the SoC, behind a PCIe port of its own: started, given its programs and served,
  * for the GNSS receiver in it. No telephony: the modem is held in its low power mode (Android's airplane mode), its radio
- * for the cellular network off, no SIM is asked for, nothing of that comes from here.
+ * for the cellular network off, only the separate mdm_probe trial asks whether cards are present.
  *
  *   mdm=0     (the default) nothing: nothing mapped, read or written
  *   mdm=N     steps 1 to N, on a thread beside the system's start; every step stops at the first thing that is not as it
@@ -1852,6 +1852,200 @@ dms_receive(__unused void *context, uint32_t node, uint32_t from, const void *da
 	dms.settled = true;
 }
 
+/* A bounded inventory on its own QRTR port. Do not turn a successful SET, a
+ * missing UIM service, or a card error into a statement about a SIM slot.
+ * Only the modem thread touches this port, including on service withdrawal.
+ * Wire layout: QMI DMS Get Revision and UIM Get Card Status, like the K40
+ * 16.5 port's hakios.uim_status.h. No request for identity or card files. */
+#define PROBE_UIM               11u
+#define PROBE_CARD_STATUS       0x002fu
+#define PROBE_REVISION          0x0023u
+
+static struct {
+	struct hakios_qrtr_port *port;
+	uint32_t node, number;
+	uint64_t began, sent;
+	uint16_t request, sequence;
+	unsigned revision;
+	bool enabled, done;
+} inventory;
+
+static void
+inventory_fail(const char *why)
+{
+	inventory.done = true;
+	say("mdm-probe: stopped (%s), card state unknown\n", why);
+}
+
+static void
+inventory_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, uint32_t instance,
+    uint32_t node, uint32_t number)
+{
+	if (inventory.done || service != PROBE_UIM || instance != 0 || !number) {
+		return;
+	}
+	if (arrived && !inventory.number) {
+		inventory.node = node;
+		inventory.number = number;
+	} else if (!arrived && node == inventory.node && number == inventory.number) {
+		inventory_fail("UIM withdrawn");
+	}
+}
+
+/* A result TLV and one requested field, each exactly once, with no short
+ * tail. Ignore unrelated TLVs, including any bytes after a version. */
+static const uint8_t *
+inventory_field(const uint8_t *p, size_t n, uint8_t tag, size_t *length)
+{
+	const uint8_t *found = NULL;
+	bool ok = false;
+
+	while (n) {
+		if (n < 3) {
+			return NULL;
+		}
+		size_t size = p[1] | (size_t)p[2] << 8;
+		if (size > n - 3) {
+			return NULL;
+		}
+		if (*p == 2) {
+			if (ok || size != 4 || p[3] || p[4] || p[5] || p[6]) {
+				return NULL;
+			}
+			ok = true;
+		} else if (*p == tag) {
+			if (found || !size) {
+				return NULL;
+			}
+			found = p + 3;
+			*length = size;
+		}
+		p += 3 + size;
+		n -= 3 + size;
+	}
+	return ok ? found : NULL;
+}
+
+static bool
+inventory_cards(const uint8_t *field, size_t n, unsigned *present)
+{
+	size_t at = 9;
+
+	if (n < at || !field[8] || field[8] > 2) {
+		return false;
+	}
+	unsigned count = 0;
+	for (unsigned i = 0; i < field[8]; i++) {
+		if (n - at < 6 || field[at] > 1) {
+			return false;
+		}
+		unsigned apps = field[at + 5];
+		if (!field[at] && apps) {
+			return false;
+		}
+		count += field[at];
+		at += 6;
+		for (unsigned j = 0; j < apps; j++) {
+			if (n - at < 14 || field[at + 6] > n - at - 14) {
+				return false;
+			}
+			at += 14 + field[at + 6];
+		}
+	}
+	*present = count;
+	return at == n;
+}
+
+static void
+inventory_receive(__unused void *context, uint32_t node, uint32_t from, const void *data, size_t length)
+{
+	const uint8_t *p = data;
+	bool card = inventory.request == PROBE_CARD_STATUS;
+	size_t size = 0;
+
+	if (inventory.done || !inventory.request || length < 7 || *p != 2 ||
+	    node != (card ? inventory.node : dms.node) || from != (card ? inventory.number : dms.number) ||
+	    (p[1] | p[2] << 8) != inventory.sequence || (p[3] | p[4] << 8) != inventory.request) {
+		return;
+	}
+	const uint8_t *field = NULL;
+	if (length - 7 == (size_t)(p[5] | p[6] << 8)) {
+		field = inventory_field(p + 7, length - 7, card ? 0x10 : 1, &size);
+	}
+	if (!field) {
+		inventory_fail(card ? "card reply" : "management reply");
+		return;
+	}
+	if (inventory.request == DMS_GET_OPERATING_MODE) {
+		if (size != 1 || *field != DMS_LOW_POWER) {
+			inventory_fail("low power not confirmed");
+			return;
+		}
+		say("mdm-probe: low power read back (1)\n");
+	} else if (inventory.request == PROBE_REVISION) {
+		if (size > 255) {
+			inventory_fail("revision size");
+			return;
+		}
+		for (size_t i = 0; i < size; i++) {
+			if (field[i] < 0x20 || field[i] > 0x7e) {
+				inventory_fail("revision encoding");
+				return;
+			}
+		}
+		inventory.revision = (unsigned)size;
+		say("mdm-probe: revision present (%u bytes)\n", inventory.revision);
+	} else {
+		unsigned present;
+		if (!inventory_cards(field, size, &present)) {
+			inventory_fail("invalid card status");
+			return;
+		}
+		inventory.done = true;
+		say("mdm-probe: slots=%u present=%u low_power=1 done\n", field[8], present);
+	}
+	inventory.request = 0;
+}
+
+static void
+inventory_tick(uint64_t now)
+{
+	if (inventory.done) {
+		if (inventory.port) {
+			qrtr_close(inventory.port);
+			inventory.port = NULL;
+		}
+		return;
+	}
+	if (now - inventory.began >= DMS_AGAIN_MS) {
+		inventory_fail("service or low power timeout");
+		return;
+	}
+	if (!dms.there || !dms.settled || dms.mode != DMS_LOW_POWER || dms.waiting) {
+		if (inventory.sequence) {
+			inventory_fail("management service changed");
+		}
+		return;
+	}
+	if (inventory.request) {
+		if (now - inventory.sent >= DMS_ANSWER_MS) {
+			inventory_fail("response timeout");
+		}
+		return;
+	}
+	bool card = inventory.sequence == 2;
+	if (card && !inventory.number) {
+		return;
+	}
+	inventory.request = card ? PROBE_CARD_STATUS : inventory.sequence == 1 ? PROBE_REVISION : DMS_GET_OPERATING_MODE;
+	inventory.sequence++;
+	inventory.sent = now;
+	const uint8_t q[7] = { 0, (uint8_t)inventory.sequence, 0, (uint8_t)inventory.request, 0, 0, 0 };
+	if (qrtr_send(inventory.port, card ? inventory.node : dms.node, card ? inventory.number : dms.number, q, sizeof(q))) {
+		inventory_fail("send failed");
+	}
+}
+
 static void
 dms_server(__unused void *context, bool arrived, __unused uint32_t service, __unused uint32_t version, __unused uint32_t instance, uint32_t node,
     uint32_t number)
@@ -1861,6 +2055,9 @@ dms_server(__unused void *context, bool arrived, __unused uint32_t service, __un
 		dms.number = number;
 		dms.there = true;
 	} else if (!arrived && dms.there && node == dms.node && number == dms.number) {
+		if (inventory.enabled && !inventory.done) {
+			inventory_fail("management service withdrawn");
+		}
 		dms.there = false;
 		dms.waiting = 0;
 	}
@@ -1903,6 +2100,15 @@ receiver_begin(void)
 	if (dms.port == NULL || qrtr_lookup(dms.port, DMS_SERVICE, 0, 0) != 0) {
 		say("mdm: 7: no port for the modem's management service\n");
 		return;
+	}
+	if (inventory.enabled) {
+		inventory.began = since_reset_ms();
+		inventory.port = qrtr_open(inventory_receive, inventory_server, NULL);
+		if (!inventory.port || qrtr_lookup(inventory.port, PROBE_UIM, 0, 0)) {
+			inventory_fail("no inventory port");
+		} else {
+			say("mdm-probe: waiting for low power, read only\n");
+		}
 	}
 	error = hakios_gnss_open(&qrtr_ops, gnss_line, true);
 	gnss_open = error == 0;
@@ -2003,6 +2209,9 @@ serve(void)
 		router_fresh();
 		if (last_step >= 7) {
 			receiver_tick(now);
+			if (inventory.enabled) {
+				inventory_tick(now);
+			}
 		}
 		lck_mtx_unlock(&router_calling);
 		if (now >= hello_at) {
@@ -2032,6 +2241,10 @@ serve_end(int error)
 	if (gnss_open) {
 		hakios_gnss_close();
 		gnss_open = false;
+	}
+	if (inventory.port) {
+		qrtr_close(inventory.port);
+		inventory.port = NULL;
 	}
 	if (dms.port != NULL) {
 		qrtr_close(dms.port);
@@ -2150,6 +2363,9 @@ hakios_sdx55_init(void)
 		say("mdm: mdm=N is for a phone whose board.dts lists \"modem-sdx55\", and this is not one\n");
 		return;
 	}
+	/* mdm_probe=1 with mdm=7: confirm low power, ask only for revision length and SIM slot counts, once. */
+	uint32_t probe = 0;
+	inventory.enabled = last_step == 7 && PE_parse_boot_argn("mdm_probe", &probe, sizeof(probe)) && probe == 1;
 	last_step = last_step > STEPS ? STEPS : last_step;
 	tlmm = ml_io_map(b->pins.tlmm, TLMM_SIZE);
 	if (tlmm == 0 || !port_map()) {
