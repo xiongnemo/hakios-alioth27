@@ -93,6 +93,7 @@ extern lck_mtx_t hakios_smmu_lock;      /* (board/soc.c: the SMMU's match regist
 const struct hakios_qrtr_ops *hakios_sdx55_qrtr(void);
 void hakios_sdx55_init(void);
 extern int board_baseband_probe(void);
+extern int board_baseband_snapshot(unsigned mode, unsigned revision_bytes, unsigned slots, unsigned present);
 void hakios_sdx55_stop(void);
 void hakios_sdx55_quiesce(void);
 
@@ -2240,7 +2241,9 @@ serve(void)
 		 * inventory may publish the diagnostic once, even if publication fails. */
 		if (inventory.publish && !ending) {
 			inventory.publish = false;
-			int n = board_baseband_probe();
+			int n = inventory.qmux ?
+			    board_baseband_snapshot(qm_trial.mode, qm_trial.revision_bytes, qm_trial.slots, qm_trial.present) :
+			    board_baseband_probe();
 			say("mdm-match: %s nodes=%d transport=off\n", n ? "published" : "failed", n);
 		}
 		if (now >= hello_at) {

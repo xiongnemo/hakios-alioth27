@@ -300,7 +300,7 @@ qm_read(unsigned chan, uint8_t *out, size_t room)
  * No open by a program and no public ABI required for this trial. */
 static struct {
 	bool running;
-	unsigned next;
+	unsigned next, mode, revision_bytes, slots, present;
 	uint8_t cid[QM_CHANS][QM_SERVICES];
 } qm_trial;
 
@@ -412,6 +412,19 @@ qm_tick(uint64_t now)
 			bad = "framing";
 			goto fail;
 		}
+		/* Numeric, immutable observations only. Neither revision text nor
+		 * card records become IORegistry properties. */
+		if (id == DMS_GET_OPERATING_MODE) {
+			qm_trial.mode = r[23];
+		} else if (id == PROBE_REVISION) {
+			qm_trial.revision_bytes = (unsigned)size;
+		} else {
+			if (!inventory_cards(r + 23, size, &qm_trial.present) || qm_trial.present) {
+				bad = "card";
+				goto fail;
+			}
+			qm_trial.slots = r[31];
+		}
 		qm_trial.next++;
 	}
 	for (unsigned i = 0; i < QM_CHANS; i++) {
@@ -422,7 +435,8 @@ qm_tick(uint64_t now)
 	}
 	qm_end();
 	inventory.publish = true;
-	say("mdm-qmux: 6 replies mode=1 revision_present=1 slots=%u present=0 local_clients=0 done\n", inventory.slots);
+	say("mdm-qmux: 6 replies mode=%u revision_present=%u slots=%u present=%u local_clients=0 done\n",
+	    qm_trial.mode, (unsigned)(qm_trial.revision_bytes > 0), qm_trial.slots, qm_trial.present);
 	return;
 fail:
 	qm_end();

@@ -1690,6 +1690,15 @@ int board_baseband_probe(void)
 	return match_fail ? 0 : 22;
 }
 
+static unsigned snapshot_calls;
+int board_baseband_snapshot(unsigned mode, unsigned revision_bytes, unsigned slots, unsigned present)
+{
+	snapshot_calls++;
+	CHECK(mode == 1 && revision_bytes == 11 && slots == 2 && !present, "only the real observations");
+	CHECK(qm_trial.next == 6 && !qm_trial.running && !qm.failed, "complete before publication");
+	return board_baseband_probe();
+}
+
 /* One independent inventory trip. In particular, a SET response is not the
  * readback: on a lying modem neither a revision nor a card is asked for. */
 static void
@@ -1707,6 +1716,7 @@ probe_trial(const char *args, unsigned revision, unsigned cards, const char *lin
 	}
 	hakios_sdx55_stop();
 	quieted("inventory");
+	CHECK(!snapshot_calls, "no QMUX snapshot on a passive trial");
 	CHECK(match_calls == (line && strstr(line, "mdm-match:") ? 1 : 0), "exactly one publication only when allowed");
 }
 
@@ -1755,6 +1765,7 @@ qm_run(const char *result)
 	CHECK(!SAID("not-for-log"), "no revision text");
 	hakios_sdx55_stop();
 	quieted("qmux");
+	CHECK(snapshot_calls == !wrong.qm_fault, "snapshot once or not at all");
 	CHECK(match_calls == !wrong.qm_fault, "publish only after all six answers, calls=%d", match_calls);
 	CHECK(!qm_trial.running && qm.failed == !!wrong.qm_fault, "trial retired");
 	qm_check_closed();

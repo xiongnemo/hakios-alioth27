@@ -18,6 +18,7 @@
 #include <libkern/c++/OSString.h>
 
 extern "C" int board_baseband_probe(void);
+extern "C" int board_baseband_snapshot(unsigned mode, unsigned revision_bytes, unsigned slots, unsigned present);
 
 static const char *const protocols[] = {
 	"pbl", "sahara", "diag", "refs", "qmux1", "qmux2", "rom", "boot", "ari",
@@ -132,8 +133,8 @@ compatible()
 	return ok;
 }
 
-int
-board_baseband_probe(void)
+static int
+publish_probe(unsigned mode, unsigned revision_bytes, unsigned slots, unsigned present)
 {
 	IOService *parent = IOService::getResourceService();
 	if (!parent || !compatible()) {
@@ -160,6 +161,15 @@ board_baseband_probe(void)
 		s->label = made < 4 ? names[made] : protocols[made - 4];
 		if (!made) {
 			s->setName("baseband");
+			/* Names are intentionally local. These are boot observations, not a
+			 * live SIM notification, bootstage, or Apple firmware state. */
+			if (slots && (!s->setProperty("x55-probe-mode", mode, 32) ||
+			    !s->setProperty("x55-probe-revision-present", revision_bytes != 0, 32) ||
+			    !s->setProperty("x55-probe-slot-count", slots, 32) ||
+			    !s->setProperty("x55-probe-present-count", present, 32))) {
+				s->release();
+				break;
+			}
 		}
 		if (!s->setProperty(kIOUserClientClassKey, "X55MatchClient") ||
 		    (made >= 4 && !s->setProperty(key, s->label)) || !s->attach(parent)) {
@@ -187,4 +197,19 @@ board_baseband_probe(void)
 		s->release(); /* the registry owns the attachment */
 	}
 	return count;
+}
+
+int
+board_baseband_probe(void)
+{
+	return publish_probe(0, 0, 0, 0);
+}
+
+int
+board_baseband_snapshot(unsigned mode, unsigned revision_bytes, unsigned slots, unsigned present)
+{
+	if (mode != 1 || !revision_bytes || revision_bytes > 255 || !slots || slots > 2 || present) {
+		return 0;
+	}
+	return publish_probe(mode, revision_bytes, slots, present);
 }
