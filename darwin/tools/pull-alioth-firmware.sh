@@ -136,7 +136,7 @@ wifi=$(run 'cat /sys/class/net/wlan0/address 2>/dev/null' | head -n 1)
 mkdir -p "$OUT"
 for part in fw slpi; do
 	[ -d "$NEW/$part" ] || continue
-	rm -rf "$OUT/$part"
+	rm -rf "${OUT:?}/$part"
 	cp -r "$NEW/$part" "$OUT/$part"
 done
 if [[ "$wifi" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; then

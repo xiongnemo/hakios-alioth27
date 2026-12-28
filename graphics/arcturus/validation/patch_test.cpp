@@ -116,3 +116,41 @@ TEST(patch_geometry_counts_input_vertices_and_keeps_both_address_words) {
         CHECK(!patchGeometry(b, 0, 0, f, 8, address, 139264, g));
     }
 }
+
+TEST(patch_records_limit_before_remap_and_control_indices) {
+    PatchBatch b{};
+    b.quad = true;
+    b.count = b.instances = 1;
+    b.points = 32;
+    b.attributes = 3;
+    b.maximum = 16;
+    b.factors = {0, 12};
+    b.vertices = {0, 64 * 12};
+    b.vertexSpan = b.vertexStride = 12;
+    b.patchLimit = 1;
+    PatchStreams streams{};
+    CHECK(patchStreams(b, 0, 16, streams));
+    CHECK_EQ(streams.config[4], 1u);
+    CHECK_EQ(streams.config[5], 64u);
+    b.count = 2;
+    CHECK(!patchStreams(b, 0, 16, streams));
+    b.indexBytes = 2;
+    b.controlIndices = {0, 128};
+    CHECK(!patchStreams(b, 0, 16, streams));
+    b.remap = true;
+    b.patchIndices = {0, 8};
+    CHECK(patchStreams(b, 0, 16, streams));
+    CHECK_EQ(streams.config[4], 1u);
+    b.patchLimit = 7;
+    CHECK(patchStreams(b, 0, 16, streams));
+    CHECK_EQ(streams.config[4], 2u);
+    b.patchOnly = true;
+    CHECK(!patchStreams(b, 0, 16, streams));
+    b.indexBytes = 0;
+    b.controlIndices = {};
+    b.vertices = {};
+    CHECK(patchStreams(b, 0, 16, streams));
+    CHECK_EQ(streams.config[4], 7u);
+    CHECK_EQ(streams.config[5], 0u);
+    CHECK_EQ(streams.config[3], 0x41800000u);
+}

@@ -74,7 +74,7 @@ T:	workbench/plug_watch_test.c
 K:	battery-uefi, battery-fg-gen4; battery=
 
 BLUETOOTH
-F:	drivers/board/bt_qca6390_fw.h
+F:	drivers/board/bt_qca6390_load.h
 F:	drivers/board/bt_qca6390_host.h
 F:	drivers/board/bt_qca6390.h
 F:	drivers/board/bt_uart.c
@@ -211,19 +211,26 @@ T:	graphics/arcturus/validation/fp32_probe_test.cpp (run by the Arcturus Makefil
 T:	graphics/arcturus/validation/fetch_nir_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/fetch_policy_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/icb_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/tools/kernels/apple3_int64.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/validation/compiler_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/tools/kernels/apple3_array_direct.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/tools/kernels/apple3_array_set.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/validation/fp32_probe_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/tools/kernels/apple3_patch_layout.ll (input to patch_resources_test.cpp)
 T:	graphics/arcturus/validation/patch_resources_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/patch_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/msaa_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/render_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/compute_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/link_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/texture_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/ubwc_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/tools/kernels/gpu_icb_draw.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/tools/kernels/gpu_icb_groups.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/tools/kernels/gpu_icb_index16.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/tools/kernels/gpu_icb_index32.ll (input to compiler_test.cpp)
+T:	graphics/arcturus/tools/kernels/gpu_icb_slots.ll (input to compiler_test.cpp)
+T:	graphics/arcturus/tools/kernels/gpu_icb_stride.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/tools/kernels/tri_over83_fs.ll (input to compiler_test.cpp)
 T:	workbench/adreno_hfi_test.c
 T:	workbench/adreno_driver_test.c

@@ -139,6 +139,15 @@ hm_skip_import_992(size_t row, size_t planes, size_t plane, size_t width, size_t
 	       !(usage & ~(size_t)(1 | 2 | 4 | 16)); /* read, write, render target or pixel format view */
 }
 
+/* Zero means do not install the selector, even if the inherited device
+ * has no implementation. This is the total per group, including static
+ * arrays and all encoder-sized arguments, not a limit on each binding. */
+static inline uint32_t
+hm_apple3_shared_bytes(bool enabled)
+{
+	return enabled ? 16u * 1024u : 0u;
+}
+
 /* Additions to what an Apple2 device promises, checked on the A650 by System Check: on for every client. KEY=0 turns
  * one off, KEY=NAME leaves it to that client alone. A bare, empty or repeated key is a mistake and turns it off. */
 static inline bool

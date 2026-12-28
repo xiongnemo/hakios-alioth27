@@ -3667,7 +3667,7 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 // The process must be named explicitly. Reserve a bounded number of
 // single-line writes across its command queues, without a GPU round trip.
 static struct {
-	unsigned width, height, draws, minUs, limit, spec, summary, cost;
+	unsigned width, height, draws, minUs, limit, spec, summary, cost, colour;
 	double after;
 } hm_passlog;
 static unsigned hm_passlog_written;
@@ -3699,6 +3699,8 @@ hm_passlog_active(void)
 		hm_passlog.summary = hm_passlog_number("metal_passlog_summary=", 0, 1);
 		hm_passlog.cost = hm_passlog_number("metal_passlog_cost=", 0, 1);
 		hm_passlog.spec = hm_passlog_number("metal_passlog_spec=", 0, 1);
+		hm_passlog.colour = hm_passlog_number("metal_passlog_colour=", 0, 1);
+		if (hm_passlog.colour && (hm_passlog.summary || hm_passlog.cost)) return;
 		if (hm_passlog.summary && (hm_passlog.width || hm_passlog.draws || hm_passlog.spec || hm_passlog.cost)) {
 			hm_print("joblog: incompatible size, draw count, spec filter or cost ranking\n");
 			return;
@@ -4513,6 +4515,16 @@ hm_apple3_enabled(void)
 	return hm_apple3;
 }
 
+/* No selector on ArcturusDevice unless explicitly selected. With a plain
+ * boot even respondsToSelector: must continue to consult the base class. */
+static NSUInteger
+hm_threadgroup_capacity(id device, SEL cmd)
+{
+	(void)device;
+	(void)cmd;
+	return hm_apple3_shared_bytes(hm_apple3_enabled());
+}
+
 static bool hm_fetch_blend;
 
 static void
@@ -4542,6 +4554,10 @@ hm_device_policy(uint32_t chip)
 			hm_apple3 = hm_apple3_requested(chip, name, args);
 			arcturus_engine_compiler_apple3(hm_apple3);
 			if (hm_apple3) hm_patch_setters = hm_install_patch_setters();
+			if (hm_apple3_shared_bytes(hm_apple3) &&
+			    !class_addMethod([ArcturusDevice class], @selector(maxThreadgroupMemoryLength),
+			                     (IMP)hm_threadgroup_capacity, "Q@:"))
+				hm_print("metal-apple3: threadgroup capacity selector already present, left unchanged\n");
 			if (hm_apple3) hm_print("metal-apple3: enabled for %s (family unchanged)\n", name);
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
@@ -5758,8 +5774,12 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 }
 
 /* Metal calls the domain function its vertex function. The generated VS
- * reads control points from one buffer, and the HS reads half factors.
- * Never hand a per-control-point descriptor to the ordinary vertex fetch. */
+ * reads the control point and per-patch streams, and the HS reads half factors.
+ * Never hand a patch descriptor to the ordinary vertex fetch. */
+_Static_assert(MTLVertexFormatFloat == 28 && MTLVertexFormatFloat2 == 29 &&
+               MTLVertexFormatFloat3 == 30 && MTLVertexFormatFloat4 == 31 &&
+               MTLVertexStepFunctionPerPatch == 3 && MTLVertexStepFunctionPerPatchControlPoint == 4,
+               "the AIR patch input table uses Metal format and step numbers");
 _Static_assert(MTLPatchTypeTriangle == 1 && MTLPatchTypeQuad == 2 &&
                MTLWindingClockwise == 0 && MTLWindingCounterClockwise == 1, "patch type and output winding ABI");
 _Static_assert(MTLTessellationPartitionModePow2 == 0 && MTLTessellationPartitionModeInteger == 1 &&
@@ -5807,15 +5827,17 @@ hm_patch_descriptor(MTLRenderPipelineDescriptor *d, struct arcturus_engine_patch
 	for (unsigned i = 0; i < HM_MAX_VERTEX_ATTRIBUTES; ++i) {
 		MTLVertexAttributeDescriptor *a = [[vd attributes] objectAtIndexedSubscript:i];
 		if ([a format] == MTLVertexFormatInvalid) continue;
-		if (i != p->attributes || [a format] != MTLVertexFormatFloat4 || [a bufferIndex] >= HM_MAX_BUFFERS)
-			return @"patch attributes must be consecutive float4s starting at location zero";
+		if ([a format] < MTLVertexFormatFloat || [a format] > MTLVertexFormatFloat4 || [a bufferIndex] >= HM_MAX_BUFFERS)
+			return @"patch attributes must use float, float2, float3 or float4";
+		const unsigned bytes = 4 * ((unsigned)[a format] - MTLVertexFormatFloat + 1);
 		MTLVertexBufferLayoutDescriptor *layout = [[vd layouts] objectAtIndexedSubscript:[a bufferIndex]];
-		if ([layout stepFunction] != MTLVertexStepFunctionPerPatchControlPoint || [layout stepRate] != 1 ||
-		    [layout stride] < 16 || [layout stride] > UINT32_MAX || [a offset] > [layout stride] - 16 ||
+		const BOOL perPatch = [layout stepFunction] == MTLVertexStepFunctionPerPatch;
+		if ((!perPatch && [layout stepFunction] != MTLVertexStepFunctionPerPatchControlPoint) || [layout stepRate] != 1 ||
+		    [layout stride] < bytes || [layout stride] > UINT32_MAX || [a offset] > [layout stride] - bytes ||
 		    (([a offset] | [layout stride]) & 3))
-			return @"patch input needs word-aligned float4s inside a fixed stride per control point";
-		p->inputs[i] = (struct arcturus_engine_patch_attribute){(unsigned)[a bufferIndex], (unsigned)[layout stride], (unsigned)[a offset]};
-		p->attributes++;
+			return @"patch input needs aligned floats inside a fixed stride per patch or control point";
+		p->inputs[p->attributes++] = (struct arcturus_engine_patch_attribute){
+		    (unsigned)[a bufferIndex], (unsigned)[layout stride], (unsigned)[a offset], i, (unsigned)[a format], perPatch ? 1u : 0u};
 	}
 	if (!p->attributes && p->index_bytes) {
 		return @"indexed control points require a vertex stream";
@@ -7249,6 +7271,30 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 				texture = opaque;
 			}
 		}
+	}
+	/* Read only whitelisted strings, never dump arbitrary attachment data. */
+	static BOOL colourImport;
+	static dispatch_once_t colourOnce;
+	dispatch_once(&colourOnce, ^{
+		char list[256];
+		colourImport = getprogname() && hm_boot_arg_value("metal_passlog=", list, sizeof(list)) &&
+		    strlen(list) < sizeof(list) - 1 && hm_listed(list, getprogname()) &&
+		    hm_passlog_number("metal_passlog_colour=", 0, 1) == 1;
+	});
+	if (colourImport && surface && texture) {
+		CFTypeRef v = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceColorSpace"));
+		unsigned tag = 1;  /* queried, no value */
+		if (v) {
+			tag = 2;  /* unknown or not a string */
+			if (CFGetTypeID(v) == CFStringGetTypeID()) {
+				if (CFEqual(v, CFSTR("kCGColorSpaceSRGB"))) tag = 3;
+				else if (CFEqual(v, CFSTR("kCGColorSpaceDisplayP3"))) tag = 4;
+				else if (CFEqual(v, CFSTR("kCGColorSpaceExtendedLinearSRGB"))) tag = 5;
+				else if (CFEqual(v, CFSTR("kCGColorSpaceExtendedLinearDisplayP3"))) tag = 6;
+			}
+			CFRelease(v);
+		}
+		arcturus_engine_texture_colour_tag(texture, tag);
 	}
 	t = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
 	[t hakiosSetIOSurface:surface plane:plane];
@@ -9121,6 +9167,7 @@ hm_touch_lat_on(void)
 		if (hm_passlog_active()) {
 			if (hm_passlog.summary) arcturus_engine_cb_enable_job_log(_cb);
 			else if (hm_passlog.cost) arcturus_engine_cb_enable_pass_cost_log(_cb, hm_passlog.width, hm_passlog.height);
+			else if (hm_passlog.colour) arcturus_engine_cb_enable_colour_log(_cb, hm_passlog.width, hm_passlog.height);
 			else arcturus_engine_cb_enable_pass_log(_cb, hm_passlog.width, hm_passlog.height);
 		}
 		/* The draw threshold selects passes only after GMEM has been enabled. */
@@ -9356,17 +9403,18 @@ hm_check_depth_resolve(MTLRenderPassDescriptor *d, id device, char *why, size_t 
 		return NO;
 	}
 	if (![from isKindOfClass:[ArcturusTexture class]] || ![to isKindOfClass:[ArcturusTexture class]] ||
-	    [from device] != device || [to device] != device || [(ArcturusTexture *)from hakiosMemoryless] || [(ArcturusTexture *)to hakiosMemoryless] ||
+	    [from device] != device || [to device] != device || [(ArcturusTexture *)to hakiosMemoryless] ||
 	    ([from pixelFormat] != MTLPixelFormatDepth32Float && [from pixelFormat] != MTLPixelFormatDepth32Float_Stencil8) ||
 	    [to pixelFormat] != [from pixelFormat] || hm_resolves_depth([[d stencilAttachment] storeAction]) ||
 	    [from textureType] != MTLTextureType2DMultisample || [to textureType] != MTLTextureType2D ||
-	    ([from sampleCount] != 2 && [from sampleCount] != 4) || [to sampleCount] != 1 || [from mipmapLevelCount] != 1 || [to mipmapLevelCount] != 1 ||
+	    ([from sampleCount] != 2 && [from sampleCount] != 4) || [to sampleCount] != 1 || [from mipmapLevelCount] != 1 ||
+	    !hm_depth_transient_action([(ArcturusTexture *)from hakiosMemoryless], [a loadAction], [a storeAction]) ||
 	    !([from usage] & MTLTextureUsageRenderTarget) || !([to usage] & MTLTextureUsageRenderTarget) ||
-	    [from width] != [to width] || [from height] != [to height] ||
+	    !hm_depth_target_level([from width], [from height], [to width], [to height], [to mipmapLevelCount], [a resolveLevel]) ||
 	    ([d renderTargetWidth] && [d renderTargetWidth] != [from width]) || ([d renderTargetHeight] && [d renderTargetHeight] != [from height]) ||
-	    [a level] || [a slice] || [a depthPlane] || [a resolveLevel] || [a resolveSlice] || [a resolveDepthPlane] ||
+	    [a level] || [a slice] || [a depthPlane] || [a resolveSlice] || [a resolveDepthPlane] ||
 	    !hm_depth_resolve_filter([from pixelFormat], [a depthResolveFilter]) || [a storeActionOptions] || [d getSamplePositions:NULL count:0]) {
-		snprintf(why, size, "depth resolve needs whole matching backed D32F or D32F_S8 render targets, 2x or 4x to 1x, standard positions, Sample0 or D32F Min/Max");
+		snprintf(why, size, "depth resolve needs a matching backed D32F or D32F_S8 destination level, 2x or 4x to 1x, standard positions, Sample0 or D32F Min/Max");
 		return NO;
 	}
 	return YES;
@@ -9378,7 +9426,8 @@ static BOOL
 hm_set_depth_resolve(arcturus_engine_cb *cb, MTLRenderPassDepthAttachmentDescriptor *a, MTLStoreAction action)
 {
 	if (!a && !hm_resolves_depth(action)) return NO;
-	if (!a || !(hm_resolves_depth(action) || action == MTLStoreActionDontCare || action == MTLStoreActionStore))
+	if (!a || !hm_depth_transient_action([(ArcturusTexture *)[a texture] hakiosMemoryless], [a loadAction], action) ||
+	    !(hm_resolves_depth(action) || action == MTLStoreActionDontCare || action == MTLStoreActionStore))
 		arcturus_engine_cb_fail(cb, "invalid depth resolve action or no validated resolve target");
 	else
 		[a setStoreAction:action];
@@ -9402,9 +9451,7 @@ hm_end_depth_resolve(arcturus_engine_cb *cb, MTLRenderPassDepthAttachmentDescrip
 		arcturus_engine_cb_fail(cb, "invalid depth resolve filter");
 		return;
 	}
-	int result = filter == MTLMultisampleDepthResolveFilterSample0
-	    ? arcturus_engine_cb_resolve_depth_sample0(cb, from, to)
-	    : arcturus_engine_cb_resolve_depth_extrema(cb, from, to, (unsigned)filter);
+	int result = arcturus_engine_cb_resolve_depth_level(cb, from, to, (unsigned)filter, (unsigned)[a resolveLevel]);
 	if (result != 0) {
 		arcturus_engine_cb_fail(cb, arcturus_engine_error());
 		return;
@@ -9663,8 +9710,8 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, id device, struct arcturus_engin
 		pass->depth_slice = (unsigned)[da slice];   /* a depth 2D array's layer (a shadow cascade); the core refuses one past them */
 		pass->depth_load_action = (unsigned)[da loadAction];
 		pass->depth_store_action = [da storeAction] == MTLStoreActionUnknown || hm_resolves_depth([da storeAction]) ? (unsigned)MTLStoreActionStore : (unsigned)[da storeAction];
-		/* (a memoryless depth is not kept past its pass, whatever its store action: in tiles it lives in its bin alone) */
-		if ([(ArcturusTexture *)depth hakiosMemoryless] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
+		/* Resolve is part of this pass. Keep scratch samples until the separate reduction can read them. */
+		if (!pass->depth_resolve && [(ArcturusTexture *)depth hakiosMemoryless] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
 		pass->clear_depth = [da clearDepth];
 	}
 	if (stencil != nil) {
@@ -11956,8 +12003,19 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
  * would change the contents before the corresponding GPU operation runs. */
 - (void)hm_resetCommandsInBuffer:(id)buffer withRange:(NSRange)range
 {
-	(void)buffer; (void)range;
-	arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer], "blit reset of an indirect command buffer");
+	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
+	ArcturusIndirectBuffer *icb = buffer;
+	uint64_t start, length;
+	if (!hm_icb_gpu || ![buffer isKindOfClass:[ArcturusIndirectBuffer class]] ||
+	    icb->_owner != [self device] || !hm_icb_reset_span(icb->_layout.count, range.location,
+	        range.length, &start, &length) || !hm_icb_storage(icb,[self device])) {
+		arcturus_engine_cb_fail(cb, "blit reset needs GPU ICB storage and a valid range");
+		return;
+	}
+	/* Retain the resource plan. A previously recorded dispatch may still
+	 * refer to it. Only the GPU clears the selected records in this CB. */
+	if (length && arcturus_engine_cb_fill(cb,[(ArcturusBuffer *)icb->_encoded hakiosBuffer], start,length,0))
+		arcturus_engine_cb_fail(cb, "could not encode the ICB slot reset");
 }
 - (void)hm_copyIndirectCommandBuffer:(id)src sourceRange:(NSRange)range destination:(id)dst destinationIndex:(NSUInteger)i
 {
@@ -12346,9 +12404,10 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 		range = NSMakeRange(0,[(ArcturusIndirectBuffer *)buffer size]);
 		slots = __builtin_alloca(sizeof(*slots)*HM_ICB_SLOTS);
 	}
+	struct hm_icb_rebind rebound = {0};
 	if (hm_icb_replay_encoded(buffer, (id)_commandBuffer, self, _pipeline, YES, range,
-	                          gpuRange, at, NO, _refused, cb)) return;
-	NSArray *commands = hm_icb_commands(buffer, range, [self device], YES, _pipeline, cb, slots);
+	                          gpuRange, at, &rebound, _refused, cb)) return;
+	NSArray *commands = rebound.commands ?: hm_icb_commands(buffer, range, [self device], YES, _pipeline, cb, slots);
 	if (![commands count]) return;
 	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&
 	    (!hm_icb_inherited(_buffers, _offsets, _highest, [self device], YES))) {
@@ -12375,7 +12434,7 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	memcpy(buffers, _buffers, sizeof(buffers));
 	memcpy(offsets, _offsets, sizeof(offsets));
 	memcpy(lengths, _threadgroupLengths, sizeof(lengths));
-	id args = gpuRange ? hm_icb_arguments(buffer, commands, slots, YES, (id)_commandBuffer, gpuRange, at, cb) : nil;
+	id args = rebound.args ?: (gpuRange ? hm_icb_arguments(buffer, commands, slots, YES, (id)_commandBuffer, gpuRange, at, cb) : nil);
 	if (gpuRange && !args) return;
 	NSUInteger record = 0;
 	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
@@ -12389,7 +12448,7 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 			}
 			memcpy(_threadgroupLengths, cmd->_lengths, sizeof(_threadgroupLengths));
 			_threadgroupLength = _threadgroupLengths[0];
-			if (args) [self dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:32*record++ threadsPerThreadgroup:cmd->_group];
+			if (args) [self dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:(rebound.args ? cmd->_gpuAt : 32*record++) threadsPerThreadgroup:cmd->_group];
 			else [self hakiosDispatch:cmd->_grid indirect:nil offset:0 threads:cmd->_group gridInThreads:cmd->_threads];
 		} @finally {
 			_pipeline = pipeline;
@@ -14859,9 +14918,22 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		range = NSMakeRange(0,[(ArcturusIndirectBuffer *)buffer size]);
 		slots = __builtin_alloca(sizeof(*slots)*HM_ICB_SLOTS);
 	}
+	if (gpuRange && _shotDrawn) {
+		BOOL complex = !_pass.color0 || _pass.depth || _pass.stencil || _pass.visibility ||
+		    _pass.resolve[0] || _resolving[0];
+		for (unsigned i = 0; i < 7; ++i) complex |= _pass.more[i].texture != NULL;
+		id<MTLTexture> color = (id)_colorTexture;
+		if (!hm_icb_can_split(_sub != NULL,complex,(unsigned)color.sampleCount,
+		    color.storageMode == MTLStorageModeMemoryless,_pass.load_action,_pass.store_action)) {
+			arcturus_engine_cb_fail(cb,"GPU selection after a draw needs one reloadable stored colour");
+			return;
+		}
+		HM_ONCE("metal-icb-gpu: resume stored colour after range filter\n");
+	}
+	struct hm_icb_rebind rebound = {0};
 	if (hm_icb_replay_encoded(buffer, (id)_commandBuffer, self, _pipeline, NO, range,
-	                          gpuRange, at, _shotDrawn != 0, _refused, cb)) return;
-	NSArray *commands = hm_icb_commands(buffer, range, [self device], NO, _pipeline, cb, slots);
+	                          gpuRange, at, &rebound, _refused, cb)) return;
+	NSArray *commands = rebound.commands ?: hm_icb_commands(buffer, range, [self device], NO, _pipeline, cb, slots);
 	if (![commands count]) return;
 	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&
 	    (!hm_icb_inherited(_vsBuffers, _vsOffsets, _vsHighest, [self device], NO) ||
@@ -14897,11 +14969,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	memcpy(vo, _vsOffsets, sizeof(vo));
 	memcpy(fo, _fsOffsets, sizeof(fo));
 	memcpy(strides, _pass.vertex.strides, sizeof(strides));
-	if (gpuRange && _shotDrawn) {
-		arcturus_engine_cb_fail(cb,"a GPU ICB range must precede other draws in its render encoder");
-		return;
-	}
-	id args = gpuRange ? hm_icb_arguments(buffer, commands, slots, NO, (id)_commandBuffer, gpuRange, at, cb) : nil;
+	id args = rebound.args ?: (gpuRange ? hm_icb_arguments(buffer, commands, slots, NO, (id)_commandBuffer, gpuRange, at, cb) : nil);
 	if (gpuRange && !args) return;
 	NSUInteger record = 0;
 	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
@@ -14927,9 +14995,9 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 			if (inherit) memcpy(_pass.vertex.strides, strides, sizeof(strides));
 			if (args && cmd->_indexBuffer) {
 				[self drawIndexedPrimitives:cmd->_primitive indexType:cmd->_indexType indexBuffer:cmd->_indexBuffer
-				     indexBufferOffset:cmd->_indexOffset indirectBuffer:args indirectBufferOffset:32*record++];
+				     indexBufferOffset:cmd->_indexOffset indirectBuffer:args indirectBufferOffset:(rebound.args ? cmd->_gpuAt : 32*record++)];
 			} else if (args) {
-				[self drawPrimitives:cmd->_primitive indirectBuffer:args indirectBufferOffset:32*record++];
+				[self drawPrimitives:cmd->_primitive indirectBuffer:args indirectBufferOffset:(rebound.args ? cmd->_gpuAt : 32*record++)];
 			} else if (cmd->_indexBuffer) {
 				[self drawIndexedPrimitives:cmd->_primitive indexCount:cmd->_count indexType:cmd->_indexType
 				    indexBuffer:cmd->_indexBuffer indexBufferOffset:cmd->_indexOffset instanceCount:cmd->_instances

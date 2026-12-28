@@ -2780,6 +2780,39 @@ static void checkDepthSampleZero(unsigned samples, bool stencil = false) {
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_INFO), rb2dDstInfo(FMT6_32_FLOAT, TILE6_3, WZYX, false));
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_PITCH), sp2dSrcPitch(512 * samples));
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_PITCH), A6XX_RB_2D_DST_PITCH(512));
+    TextureDesc chain = desc;
+    chain.width = 147;
+    chain.height = 75;
+    chain.type = TextureType::k2D;
+    chain.samples = 1;
+    chain.mipLevels = 3;
+    auto mip = Texture::make(*r.gpu, chain, &why);
+    CHECK(mip);
+    if (!mip) return;
+    pm4::Stream sub;
+    auto resolve = [&](unsigned level) {
+        return render::encodeBlit(sub, *src, 0, all, *mip, level, all, false, table->gpuAddress(),
+                                  static_cast<uint8_t*>(table->contents()), &why, {}, sample0);
+    };
+    CHECK(!resolve(0));
+    CHECK(!resolve(2));
+    CHECK(!resolve(3));
+    CHECK(!resolve(~0u));
+    CHECK(sub.words().empty());
+    CHECK(resolve(1));
+    CHECK_EQ(lastBlitReg(sub, REG_A6XX_RB_2D_DST_INFO + 1), uint32_t(mip->levelAddress(1)));
+    CHECK_EQ(lastBlitReg(sub, REG_A6XX_RB_2D_DST_INFO + 2), uint32_t(mip->levelAddress(1) >> 32));
+    CHECK_EQ(lastBlitReg(sub, REG_A6XX_RB_2D_DST_PITCH), A6XX_RB_2D_DST_PITCH(512));
+    auto levelCb = r.queue->commandBuffer();
+    auto* ptr = static_cast<uint8_t*>(mip->buffer()->contents());
+    std::memset(ptr, 0x5a, mip->buffer()->length());
+    CHECK(levelCb->resolveDepthSample0(*src, *mip, 1));
+    levelCb->commit();
+    levelCb->waitUntilCompleted();
+    CHECK(levelCb->status() == CommandBuffer::kCompleted);
+    const auto intact = [](uint8_t b) { return b == 0x5a; };
+    CHECK(std::all_of(ptr, ptr + mip->level(1).offset, intact));
+    CHECK(std::all_of(ptr + mip->level(2).offset, ptr + mip->buffer()->length(), intact));
     unsigned copies = 0;
     for (size_t i = 0; i < stream.words().size();) {
         const auto h = pm4::decode(stream.words()[i]);
@@ -3594,6 +3627,43 @@ Sampler nearestClamp() {
     return s;
 }
 }  // namespace
+
+TEST(colour_trace_pairs_two_passes_without_logging_addresses_or_changing_commands) {
+    Rig r;
+    auto t = target(r), u = target(r), s = target(r, 8, 8, kTextureUsageRead);
+    Sampler sampler = nearestClamp();
+    Bindings fs;
+    fs.textures = {s.get()};
+    fs.samplers = {&sampler};
+    s->logColourTag(4);
+    size_t words = 0;
+    for (int run = 0; run < 2; ++run) {
+        auto cb = r.queue->commandBuffer();
+        if (run) cb->enableColourLog(64, 64);
+        else cb->enablePassLog(64, 64);
+        for (auto target : {t.get(), u.get()}) {
+            RenderPass p;
+            p.color0 = target;
+            CHECK(cb->draw(texProgram(), p, wholeDraw(6), Bindings{}, fs));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        if (!run) words = cb->streamWords();
+        CHECK_EQ(words, cb->streamWords());
+        std::vector<std::string> lines;
+        cb->logPasses(0, 0, [](const char* text, void* out) {
+            static_cast<std::vector<std::string>*>(out)->emplace_back(text);
+            return 1;
+        }, &lines);
+        CHECK_EQ(lines.size(), size_t(2));
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string tag = " n1 t0=#" + std::to_string(s->resourceId()) + "B2:" +
+                                    std::to_string(uint32_t(s->format())) + ":4:8x8]";
+            CHECK_EQ(lines[i].find(tag) != std::string::npos, run != 0);
+            if (run) CHECK(lines[i].find(i == 0 ? "B1:" : "B3:") != std::string::npos);
+        }
+    }
+}
 
 // The cost trace counts even draws beyond the ordinary log's 16/128 limits.
 // Only the three heaviest rectangles are listed. Ties stay in submission order.

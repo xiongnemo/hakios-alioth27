@@ -314,3 +314,33 @@ TEST(link_refuses_varyings_that_leave_no_location_for_the_position) {
     CHECK(!render::link(vs, fs, &l, &why));
     expectRefusal(why, "the fragment stage reads varying slot 61 (VAR29) at location 126, past the VPC's 128");
 }
+
+TEST(apple3_limit_60_fragment_components_and_eight_colour_outputs) {
+    Stage vs = kernels::tri_color_vs_air;
+    Stage fs = kernels::tri_color_fs_air;
+    vs.numOutputs = 16;
+    vs.outputs[0] = StageOutput{kSlotPos, 0, 0, 0};
+    vs.positionRegid = 0;
+    fs.numInputs = 15;
+    fs.totalIn = 60;
+    for (unsigned i = 0; i < 15; ++i) {
+        vs.outputs[i+1] = StageOutput{uint8_t(kSlotVar0+i), uint8_t(4*i+4), 0, 0};
+        fs.inputs[i] = StageInput{uint8_t(kSlotVar0+i), a6xx::kRegidNone, 0xf, uint8_t(4*i), 0, 1, 0, 0};
+    }
+    fs.numColorOutputs = 8;
+    for (unsigned i = 0; i < 8; ++i) fs.colorRegid[i] = i*4;
+    Linkage l{};
+    std::string why;
+    CHECK(render::link(vs, fs, &l, &why));
+    CHECK_EQ(l.positionLoc, 60u);
+    CHECK_EQ(l.maxLoc, 64u);
+    CHECK_EQ(l.varmask[0], 0xffffffffu);
+    CHECK_EQ(l.varmask[1], 0x0fffffffu);
+    CHECK_EQ(l.varmask[2], 0u);
+    CHECK_EQ(l.mrtComponents, 0xffffffffu);
+    fs.colorRegid[7] = a6xx::kRegidNone;
+    CHECK(render::link(vs, fs, &l, &why));
+    CHECK_EQ(l.mrtComponents, 0x0fffffffu);
+    vs.outputs[15].slot = kSlotVar0+15;
+    CHECK(!render::link(vs, fs, &l, &why));
+}

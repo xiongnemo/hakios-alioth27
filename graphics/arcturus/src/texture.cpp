@@ -505,8 +505,11 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     const FormatInfo* info = formatInfo(desc.format);
     if (desc.xrConvert) {
         info = xrInfo(desc.format);
-        if (!info || desc.type != TextureType::k2D || desc.samples != 1 || desc.mipLevels != 1 || desc.compressed)
-            return refuse(why, "XR conversion needs an ordinary single-level 2D allocation");
+        const bool single = desc.type == TextureType::k2D && desc.samples == 1;
+        const bool ms = desc.xrRound && desc.type == TextureType::k2DMultisample &&
+                        (desc.samples == 2 || desc.samples == 4);
+        if (!info || !(single || ms) || desc.mipLevels != 1 || desc.compressed)
+            return refuse(why, "XR conversion needs a single-level 2D allocation and per-write rounding for multisampling");
     }
     const bool block3D = desc.allowBlock3D && desc.type == TextureType::k3D && info != nullptr && info->blockW > 1 &&
                          desc.format < PixelFormat::kASTC_4x4_HDR;
@@ -1501,7 +1504,7 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         std::lock_guard<std::mutex> lock(p.xr_->lock);
         auto& buf = p.xr_->plane[index];
         if (!buf) {
-            if (p.usage() != kTextureUsageRead || p.xr_->blitDestination) {
+            if (p.samples() != 1 || p.usage() != kTextureUsageRead || p.xr_->blitDestination) {
                 refuse(why, "a writable XR texture cannot share a second transfer function");
                 return nullptr;
             }

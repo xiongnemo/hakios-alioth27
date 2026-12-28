@@ -190,11 +190,15 @@ struct XrVariant {
     XrVariant(const void* src, size_t size, FunctionConstants fc)
         : bytes(static_cast<const uint8_t*>(src), static_cast<const uint8_t*>(src) + size), constants(std::move(fc)) {}
     bool matches(const XrWrites& x) const {
-        const ColorBlend& a = key.blend;
-        const ColorBlend& b = x.blend;
-        return target && key.mask == x.mask && key.gamma == x.gamma && key.alpha == x.alpha &&
-               a.enabled == b.enabled && a.writeMask == b.writeMask && a.rgbOp == b.rgbOp && a.alphaOp == b.alphaOp &&
-               a.srcRgb == b.srcRgb && a.dstRgb == b.dstRgb && a.srcAlpha == b.srcAlpha && a.dstAlpha == b.dstAlpha;
+        if (!target || key.mask != x.mask || key.gamma != x.gamma || key.alpha != x.alpha || key.samples != x.samples ||
+            std::memcmp(key.constant, x.constant, sizeof(x.constant))) return false;
+        for (unsigned slot = 0; slot < kMaxColorOutputs; ++slot) {
+            const ColorBlend& a = key.at(slot);
+            const ColorBlend& b = x.at(slot);
+            if (a.enabled != b.enabled || a.writeMask != b.writeMask || a.rgbOp != b.rgbOp || a.alphaOp != b.alphaOp ||
+                a.srcRgb != b.srcRgb || a.dstRgb != b.dstRgb || a.srcAlpha != b.srcAlpha || a.dstAlpha != b.dstAlpha) return false;
+        }
+        return true;
     }
 };
 
@@ -708,6 +712,21 @@ arcturus_engine_buffer* arcturus_engine_buffer_new_host(arcturus_engine_device* 
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }
+int arcturus_engine_buffer_prepare_icb_slots(arcturus_engine_buffer* b, unsigned primary, unsigned fragment) {
+    return b && b->buffer && compilerGpuIcbEnabled() && b->buffer->prepareSlotCommands(primary, fragment);
+}
+int arcturus_engine_buffer_icb_slot(arcturus_engine_buffer* b, unsigned slot, arcturus_engine_icb_source* out,
+                                  unsigned capacity) {
+    std::vector<IcbSlotSource> sources;
+    if (!b || !b->buffer || !out || !b->buffer->slotBindings(slot,sources) || sources.size() > capacity) return -1;
+    unsigned n = 0;
+    for (auto& src : sources)
+        out[n++] = {new arcturus_engine_buffer{std::move(src.buffer)},src.offset,src.index,src.fragment};
+    return int(n);
+}
+void arcturus_engine_buffer_reset_icb_slots(arcturus_engine_buffer* b, unsigned first, unsigned count) {
+    if (b && b->buffer) b->buffer->resetSlots(first,count);
+}
 int arcturus_engine_buffer_prepare_indexed_icb(arcturus_engine_buffer* b) {
     return b && b->buffer && compilerGpuIcbEnabled() && b->buffer->prepareIndexedCommands();
 }
@@ -841,6 +860,9 @@ arcturus_engine_texture* arcturus_engine_texture_new_multisample(arcturus_engine
     desc.samples = samples;
     desc.usage = usage;
     desc.msStencilLinear = d && d->msStencilLinear;
+#ifdef ARCTURUS_ENGINE_MESA
+    desc.xrConvert = desc.xrRound = d && d->xrConvert && xrPerWrite.load() && pixelFormat >= 552 && pixelFormat <= 555;
+#endif
     if (pixelFormat == kMetalStencil8) return newStencil8(d, desc);
     desc.msDepthPitch = arcturus_engine_device_apple3(d);
     std::string why;
@@ -1083,6 +1105,10 @@ int arcturus_engine_device_texture_plan_bytes(const arcturus_engine_device* devi
     d.allowBlock3D = arcturus_engine_device_apple3(device);
     d.xrConvert = device && device->xrConvert && type == unsigned(TextureType::k2D) && levels == 1 &&
                   samples == 1 && pixelFormat >= 552 && pixelFormat <= 555;
+#ifdef ARCTURUS_ENGINE_MESA
+    if (device && device->xrConvert && xrPerWrite.load() && pixelFormat >= 552 && pixelFormat <= 555 &&
+        type == unsigned(TextureType::k2DMultisample)) d.xrConvert = d.xrRound = true;
+#endif
     d.mipLevels = levels;
     d.samples = samples;
     d.usage = usage;
@@ -1100,6 +1126,15 @@ int arcturus_engine_device_texture_plan_bytes(const arcturus_engine_device* devi
 uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture* t) { return t->texture->buffer()->length(); }
 
 unsigned arcturus_engine_texture_iosurface(arcturus_engine_texture* t) { return t->texture->surface(); }
+void arcturus_engine_texture_colour_tag(arcturus_engine_texture* t, unsigned tag) {
+    if (t && t->texture) t->texture->logColourTag(uint8_t(tag));
+}
+
+void arcturus_engine_cb_enable_colour_log(arcturus_engine_cb* cb, unsigned width, unsigned height) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, width, height] { cb->cb->enableColourLog(width, height); });
+    cb->cb->enableColourLog(width, height);
+}
+
 uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture* t) { return t->texture->resourceId(); }
 uint64_t arcturus_engine_sampler_resource_id(arcturus_engine_sampler* s) { return s->sampler.id; }
 
@@ -1326,9 +1361,16 @@ int arcturus_engine_cb_blit(arcturus_engine_cb* cb, arcturus_engine_texture* fro
     return 0;
 }
 
-int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb* cb, arcturus_engine_texture* from, arcturus_engine_texture* to) {
+int arcturus_engine_cb_resolve_depth_level(arcturus_engine_cb* cb, arcturus_engine_texture* from,
+                                           arcturus_engine_texture* to, unsigned filter, unsigned level) {
     syncAll(cb);
-    if (!cb->cb->resolveDepthSample0(*from->texture, *to->texture)) {
+    if (!from || !to || filter > 2 || ((filter || level || to->texture->levels() > 1) && !cb->depthExtrema)) {
+        cb->cb->refuse("depth resolve disabled or invalid");
+        failed(cb->cb->error());
+        return -1;
+    }
+    if (!(filter ? cb->cb->resolveDepthExtrema(*from->texture, *to->texture, filter == 2, level)
+                 : cb->cb->resolveDepthSample0(*from->texture, *to->texture, level))) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }
@@ -1337,21 +1379,13 @@ int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb* cb, arcturus_en
     return 0;
 }
 
+int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb* cb, arcturus_engine_texture* from, arcturus_engine_texture* to) {
+    return arcturus_engine_cb_resolve_depth_level(cb, from, to, 0, 0);
+}
+
 int arcturus_engine_cb_resolve_depth_extrema(arcturus_engine_cb* cb, arcturus_engine_texture* from,
                                              arcturus_engine_texture* to, unsigned filter) {
-    syncAll(cb);
-    if (!cb->depthExtrema || (filter != 1 && filter != 2) || !from || !to) {
-        cb->cb->refuse("Min/Max depth resolve disabled or invalid");
-        failed(cb->cb->error());
-        return -1;
-    }
-    if (!cb->cb->resolveDepthExtrema(*from->texture, *to->texture, filter == 2)) {
-        failed(cb->cb->error());
-        return -1;
-    }
-    cb->cb->keepAlive(from->texture);
-    cb->cb->keepAlive(to->texture);
-    return 0;
+    return arcturus_engine_cb_resolve_depth_level(cb, from, to, filter ? filter : 3, 0);
 }
 
 int arcturus_engine_cb_copy_plane(arcturus_engine_cb* cb, arcturus_engine_texture* texture, unsigned x, unsigned y,
@@ -1922,7 +1956,10 @@ static arcturus_engine_program* compileProgram(const void* vsBitcode, size_t vsS
         return nullptr;
     }
     auto* p = programOf(std::move(vs), std::move(fs), colorPixelFormat);
-    if (p && plainFragment && xrPerWrite.load() && colorPixelFormat >= 552 && colorPixelFormat <= 555)
+    // Only slot zero's format is known here. A fragment with other
+    // outputs may later be bound to an XR target at any of those slots.
+    if (p && plainFragment && xrPerWrite.load() &&
+        ((colorPixelFormat >= 552 && colorPixelFormat <= 555) || p->program->program.fs.numColorOutputs > 1))
         p->xr = std::make_shared<XrVariant<CompiledProgram>>(fsBitcode, fsSize, constantsOf(fsConstants, fsCount));
     return p;
 }
@@ -2021,24 +2058,43 @@ arcturus_engine_program* arcturus_engine_program_new_patches(const void* vsBitco
     result->patches = std::make_shared<arcturus_engine_program::Patches>();
     result->patches->layout = l;
     auto& inputs = result->patches->inputs;
+    KernelStageInput domainInputs;
+    uint32_t locations = 0;
+    bool control = false;
     for (unsigned i = 0; i < l.attributes; ++i) {
-        const auto a = l.vertex_stride ? arcturus_engine_patch_attribute{l.vertex_buffer, l.vertex_stride, 16 * i} : l.inputs[i];
-        if (a.buffer >= kMaxVertexBuffers || a.stride < 16 || a.offset > a.stride - 16 || ((a.offset | a.stride) & 3)) {
-            failed("a patch attribute needs a word-aligned float4 inside its control point stride");
+        const auto a = l.vertex_stride ? arcturus_engine_patch_attribute{l.vertex_buffer, l.vertex_stride, 16 * i, i, 31, 0} : l.inputs[i];
+        const unsigned loc = a.format ? a.location : i;
+        const unsigned fmt = a.format ? a.format : 31;
+        if (loc >= kMaxVertexAttributes || (locations & (1u << loc)) || fmt < 28 || fmt > 31 || a.per_patch > 1) {
+            failed("missing or duplicate patch attribute location, invalid format or step");
+            return nullptr;
+        }
+        locations |= 1u << loc;
+        const unsigned components = fmt - 27;
+        const unsigned bytes = components * 4;
+        if (a.buffer >= kMaxVertexBuffers || a.stride < bytes || a.offset > a.stride - bytes || ((a.offset | a.stride) & 3)) {
+            failed("a patch attribute needs aligned floats inside its record");
             return nullptr;
         }
         unsigned slot = 0;
         while (slot < inputs.count && inputs.streams[slot].buffer != a.buffer) ++slot;
         auto& stream = inputs.streams[slot];
         if (slot == inputs.count) {
-            stream = {a.buffer, a.stride, 0};
+            stream = {a.buffer, a.stride, 0, bool(a.per_patch)};
             ++inputs.count;
-        } else if (stream.stride != a.stride) {
-            failed("patch attributes in the same buffer need the same stride");
+            domainInputs.layouts.push_back({a.buffer, a.stride, a.per_patch ? 3u : 4u, 1});
+        } else if (stream.stride != a.stride || stream.perPatch != bool(a.per_patch)) {
+            failed("patch attributes in the same buffer need the same stride and step");
             return nullptr;
         }
-        stream.bytes = std::max(stream.bytes, a.offset + 16);
-        inputs.attributes[i] = {slot, a.offset};
+        control |= !stream.perPatch;
+        stream.bytes = std::max(stream.bytes, a.offset + bytes);
+        inputs.attributes[i] = {slot, a.offset, components};
+        domainInputs.attributes.push_back({loc, fmt, a.offset, a.buffer});
+    }
+    if (!control && l.index_bytes) {
+        failed("control point indices without a control point stream");
+        return nullptr;
     }
     std::string why;
     for (bool remap : {false, true}) {
@@ -2053,7 +2109,12 @@ arcturus_engine_program* arcturus_engine_program_new_patches(const void* vsBitco
         stages->hull = compilePatchHull(stages->quad, remap, l.partition == 0, l.points, std::max(1u, l.attributes), &why);
         if (!stages->hull) { failed(why); return nullptr; }
         const unsigned prefix = 2 + remap + inputs.count + (l.index_bytes != 0);
-        stages->domain = compilePatchDomain(vsBitcode, vsSize, *stages->hull, &why, constantsOf(vsConstants, vsCount), prefix);
+        {
+            // Only the uncached domain stage needs the descriptor to map
+            // Metal locations to the generated VS and HS's dense slots.
+            StageInScope scope(&domainInputs);
+            stages->domain = compilePatchDomain(vsBitcode, vsSize, *stages->hull, &why, constantsOf(vsConstants, vsCount), prefix);
+        }
         if (!stages->domain) { failed(why); return nullptr; }
         const CompiledStage& domain = *stages->domain->stage;
         const Kernel& dk = domain.stage.k;
@@ -2656,23 +2717,40 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         };
         if (writesImage(vsb, selected->vs.k) || writesImage(fsb, selected->fs.k))
             return refuseXr(cb, "XR image stores in a render stage");
-        for (const auto& a : rp.more) if (a.texture && a.texture->xrRounded()) return refuseXr(cb, "XR at color index above zero");
-        if (rp.color0 && rp.color0->xrRounded()) {
-            if (!p->xr || p->color != unsigned(rp.color0->format()) || selected->samples != 1 || selected->fs.dualSrcBlend)
-                return refuseXr(cb, "XR writes require a matching single-sample AIR render pipeline");
-            for (const auto& a : rp.more) if (a.texture) return refuseXr(cb, "XR with multiple render targets");
-            XrWrites writes;
-            noteXr(writes, 0, rp.color0);
+        XrWrites writes;
+        const unsigned outputs = arcturus_engine_program_color_writes(p);
+        for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
+            if ((outputs >> i) & 1u) noteXr(writes, i, i ? rp.more[i-1].texture : rp.color0);
+        }
+        if (writes.mask) {
+            if (!p->xr || (rp.color0 && p->color != unsigned(rp.color0->format())) || selected->fs.dualSrcBlend || selected->patch)
+                return refuseXr(cb, "XR writes require a matching single-source AIR render pipeline");
+            writes.samples = selected->samples;
             writes.blend = selected->blend;
+            for (uint32_t i = 1; i < kMaxColorOutputs; ++i) writes.more[i-1] = selected->moreBlend[i-1];
+            for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
+                const auto& m = writes.at(i);
+                if (((writes.mask >> i) & 1u) && m.enabled &&
+                    (m.srcRgb >= 11 || m.dstRgb >= 11 || m.srcAlpha >= 11 || m.dstAlpha >= 11)) {
+                    for (unsigned c = 0; c < 4; ++c) writes.constant[c] = d.blendColor[c];
+                }
+            }
             auto& v = *p->xr;
             std::lock_guard<std::mutex> guard(v.mu);
             if (!v.matches(writes)) {
                 std::string why;
                 auto fs = compileXrFragment(v.bytes.data(), v.bytes.size(), v.constants, selected->fsIboBase, writes, &why);
                 if (!fs) return refuseXr(cb, why);
-                auto next = linkProgram(p->program->vs, std::move(fs), rp.color0->format(), &why);
+                auto next = linkProgram(p->program->vs, std::move(fs), PixelFormat(p->color), &why);
                 if (!next) return refuseXr(cb, why);
-                next->program.blend.writeMask = selected->blend.writeMask;
+                next->program.samples = selected->samples;
+                // Only the XR attachments blend in the shader. Keep the
+                // other RB state, and every attachment's write mask.
+                for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
+                    ColorBlend& out = i ? next->program.moreBlend[i-1] : next->program.blend;
+                    out = writes.at(i);
+                    if ((writes.mask >> i) & 1u) out.enabled = false;
+                }
                 next->program.vertexDescriptor = selected->vertexDescriptor;
                 v.target = std::move(next);
                 v.key = writes;
@@ -2852,13 +2930,16 @@ int arcturus_engine_cb_draw_patches(arcturus_engine_cb* cb, arcturus_engine_prog
             return -1;
         }
         const uint64_t points = 1 + (r.length - r.offset - input.bytes) / input.stride;
-        if (points < limit) {
+        if (input.perPatch) {
+            if (!batch.patchLimit || points < batch.patchLimit) batch.patchLimit = uint32_t(points);
+        } else if (points < limit) {
             limit = points;
             batch.vertices = r;
             batch.vertexStride = input.stride;
             batch.vertexSpan = input.bytes;
         }
     }
+    batch.patchOnly = batch.patchLimit && limit == UINT64_MAX;
     PatchStreams streams{};
     if (!patchStreams(batch, 0, 16, streams)) {
         failed("invalid tessellation scale, factors, indices or control point range");

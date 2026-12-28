@@ -18,6 +18,7 @@ static bool hm_signed_base;
 	ArcturusBuffer *_buffers[HM_MAX_BUFFERS], *_fragment[HM_MAX_BUFFERS];
 	uint64_t _offsets[HM_MAX_BUFFERS], _fragOffsets[HM_MAX_BUFFERS];
 	unsigned _highest, _fragHighest;
+	NSUInteger _gpuAt;   /* index into filtered or in-place GPU arguments */
 	NSUInteger _lengths[8];
 	MTLSize _grid, _group;
 	BOOL _threads;
@@ -277,8 +278,14 @@ HM_REFUSES_OUT_LOUD
 			return;
 		}
 		if (_encoded) {
-			memset((uint8_t *)_encoded.contents + HM_ICB_HEADER_BYTES + range.location*HM_ICB_RECORD_BYTES,
-			       0,range.length*HM_ICB_RECORD_BYTES);
+			uint64_t offset, length;
+			if (!hm_icb_reset_span(_layout.count,range.location,range.length,&offset,&length)) {
+				_invalid = YES;
+				return;
+			}
+			memset((uint8_t *)_encoded.contents + offset, 0, length);
+			arcturus_engine_buffer_reset_icb_slots([(ArcturusBuffer *)_encoded hakiosBuffer],
+			    (unsigned)range.location, (unsigned)range.length);
 			return;
 		}
 		if (range.length > 1) {
@@ -344,8 +351,10 @@ hm_icb_storage(id object, id device)
 		memset(words,0,bytes);
 		words[0] = (uint32_t)icb->_layout.count;
 		words[1] = (uint32_t)icb->_layout.types;
-		if (icb->_layout.types == HM_ICB_INDEXED &&
-		    !arcturus_engine_buffer_prepare_indexed_icb([(ArcturusBuffer *)store hakiosBuffer])) {
+		arcturus_engine_buffer *raw = [(ArcturusBuffer *)store hakiosBuffer];
+		if ((icb->_layout.types == HM_ICB_INDEXED && !arcturus_engine_buffer_prepare_indexed_icb(raw)) ||
+		    (!icb->_layout.inherit_buffers && !arcturus_engine_buffer_prepare_icb_slots(raw,
+		        (unsigned)icb->_layout.primary,(unsigned)icb->_layout.fragment))) {
 			[store release];
 			icb->_invalid = YES;
 			return nil;
@@ -532,13 +541,61 @@ hm_icb_arguments(ArcturusIndirectBuffer *icb, NSArray *commands, const uint16_t 
 	return hm_icb_run_filter(icb,owner,range,offset,in,n,NO,cb);
 }
 
+// Reuse the encoder's save/restore logic for per-slot bindings. Only
+// GPU argument offsets are provided by this path, never CPU counts.
+struct hm_icb_rebind { NSArray *commands; id args; };
+
+static NSArray *
+hm_icb_slot_commands(ArcturusIndirectBuffer *icb, NSRange range, ArcturusBuffer *indices,
+                     NSUInteger base, unsigned width, NSUInteger stride, NSUInteger prefix)
+{
+	NSMutableArray *commands = [NSMutableArray arrayWithCapacity:range.length];
+	arcturus_engine_buffer *store = [(ArcturusBuffer *)icb->_encoded hakiosBuffer];
+	for (NSUInteger i = range.location; i < NSMaxRange(range); ++i) {
+		struct arcturus_engine_icb_source src[2*HM_MAX_BUFFERS];
+		int count = arcturus_engine_buffer_icb_slot(store,(unsigned)i,src,2*HM_MAX_BUFFERS);
+		if (count < 0) return nil;
+		if (count == 0) continue;  /* hole with no producer */
+		ArcturusIndirectCommand *cmd = [[ArcturusIndirectCommand new] autorelease];
+		BOOL valid = cmd != nil;
+		for (int j = 0; j < count; ++j) {
+			const unsigned index = src[j].index;
+			const BOOL fragment = src[j].fragment;
+			if (!valid || index >= (fragment ? icb->_layout.fragment : icb->_layout.primary)) {
+				arcturus_engine_buffer_free(src[j].buffer);
+				valid = NO;
+				continue;
+			}
+			ArcturusBuffer *b = [ArcturusBuffer alloc];
+			if (!b) arcturus_engine_buffer_free(src[j].buffer);
+			if (!b || !(b = [b initWithHakiosDevice:icb->_owner indices:src[j].buffer])) {
+				valid = NO;
+				continue;
+			}
+			(fragment ? cmd->_fragment : cmd->_buffers)[index] = b;
+			(fragment ? cmd->_fragOffsets : cmd->_offsets)[index] = src[j].offset;
+			unsigned *highest = fragment ? &cmd->_fragHighest : &cmd->_highest;
+			if (*highest <= index) *highest = index + 1;
+		}
+		if (!valid) return nil;
+		cmd->_gpuAt = prefix + i*stride;
+		cmd->_group = MTLSizeMake(1,1,1);
+		cmd->_primitive = MTLPrimitiveTypeTriangle;
+		cmd->_indexBuffer = [indices retain];
+		cmd->_indexType = width == 4 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+		cmd->_indexOffset = base;
+		[commands addObject:cmd];
+	}
+	return commands;
+}
+
 // A GPU-authored ICB has a fixed class of operation and inherits the
-// encoder's state. Commands cannot supply addresses, register numbers,
+// encoder's pipeline. Commands cannot supply addresses, register numbers,
 // pipeline objects or unchecked packet sizes. Direct ranges can consume
 // the standard argument prefix in place, with no intervening copy.
 static BOOL
 hm_icb_replay_encoded(id object, id<MTLCommandBuffer> owner, id encoder, id pipeline, BOOL compute,
-                      NSRange range, id<MTLBuffer> gpuRange, NSUInteger offset, BOOL alreadyDrew,
+                      NSRange range, id<MTLBuffer> gpuRange, NSUInteger offset, struct hm_icb_rebind *rebind,
                       const char *refused, arcturus_engine_cb *cb)
 {
 	if (!hm_icb_gpu || ![object isKindOfClass:[ArcturusIndirectBuffer class]]) return NO;
@@ -575,14 +632,20 @@ hm_icb_replay_encoded(id object, id<MTLCommandBuffer> owner, id encoder, id pipe
 	}
 	NSUInteger stride = HM_ICB_RECORD_BYTES, prefix = HM_ICB_HEADER_BYTES + 8;
 	if (gpuRange) {
-		if (alreadyDrew) {
-			arcturus_engine_cb_fail(cb,"GPU-selected commands must precede other draws");
-			return YES;
-		}
 		args = hm_icb_run_filter(icb, owner, gpuRange, offset, args, range.length, YES, cb);
 		if (!args) return YES;
 		stride = 32;
 		prefix = 0;
+	}
+	if (!icb->_layout.inherit_buffers) {
+		rebind->commands = hm_icb_slot_commands(icb,range,indices,base,width,stride,prefix);
+		if (!rebind->commands) {
+			arcturus_engine_cb_fail(cb,"cannot snapshot GPU ICB slot bindings");
+			return YES;
+		}
+		rebind->args = args;
+		HM_ONCE("metal-icb-gpu: slot resources, CPU-validated streams\n");
+		return NO;
 	}
 	const unsigned skipped = arcturus_engine_cb_skipped(cb,NULL);
 	for (NSUInteger i=range.location; i<NSMaxRange(range); ++i) {

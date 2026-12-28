@@ -295,6 +295,9 @@ public:
     uint32_t surface() const { return surface_; }   // the IOSurface's ID, 0 for a texture of its own memory
     // what an argument buffer encodes for this texture (gpuResourceID), never 0, and the texture back from it while it
     // lives (nullptr after, or for an id no texture had)
+    // Optional, bounded IOSurface tag at import. No profile or image data retained.
+    void logColourTag(uint8_t tag) { colourTag_ = tag; }
+    uint8_t logColourTag() const { return colourTag_; }
     uint64_t resourceId() const { return id_; }
     static std::shared_ptr<Texture> byResourceId(uint64_t id);
     // -newTextureViewWithPixelFormat:...swizzle:: TEXTURE read through SWIZZLE (Metal's MTLTextureSwizzle numbers, red
@@ -402,6 +405,7 @@ private:
     uint64_t layerPitch_ = 0;   // a view's: its parent's sliceBytes, which a level or a run of levels does not recompute
     uint8_t swizzle_[4] = {2, 3, 4, 5};   // Metal's numbers (swizzled): the identity unless a swizzled view
     uint32_t swizzleWord(uint32_t dword0) const;   // TEX_CONST_0 with this texture's swizzle over the format's
+    uint8_t colourTag_ = 0;
     uint64_t id_ = 0;
     static std::shared_ptr<Texture> adopt(Texture* t);   // every Texture is made through this: its id, and the registry
     SurfacePlane chroma_{0, 0};   // a two-plane format's second plane, in the buffer

@@ -4,6 +4,8 @@ source_filename = "apple3_int64"
 target triple = "air64-apple-ios16.5.0"
 
 declare i64 @air.reverse_bits.i64(i64)
+declare i64 @air.mul_hi.s.i64(i64, i64)
+declare i64 @air.mul_hi.u.i64(i64, i64)
 declare i64 @air.clz.i64(i64)
 declare i64 @air.rotate.i64(i64, i64)
 declare i64 @air.extract_bits.u.i64(i64, i32, i32)
@@ -68,6 +70,32 @@ define void @apple3_int64(ptr addrspace(1) %buf) {
   %clz = call i64 @air.clz.i64(i64 %y)
   %p18 = getelementptr i64, ptr addrspace(1) %buf, i32 18
   store i64 %clz, ptr addrspace(1) %p18, align 8
+  %yzero = icmp eq i64 %y, 0
+  %den = select i1 %yzero, i64 1, i64 %y
+  %int19 = add i64 %x, %y
+  %p19 = getelementptr i64, ptr addrspace(1) %buf, i32 19
+  store i64 %int19, ptr addrspace(1) %p19, align 8
+  %int20 = sub i64 %x, %y
+  %p20 = getelementptr i64, ptr addrspace(1) %buf, i32 20
+  store i64 %int20, ptr addrspace(1) %p20, align 8
+  %int21 = call i64 @air.mul_hi.s.i64(i64 %x, i64 %y)
+  %p21 = getelementptr i64, ptr addrspace(1) %buf, i32 21
+  store i64 %int21, ptr addrspace(1) %p21, align 8
+  %int22 = call i64 @air.mul_hi.u.i64(i64 %x, i64 %y)
+  %p22 = getelementptr i64, ptr addrspace(1) %buf, i32 22
+  store i64 %int22, ptr addrspace(1) %p22, align 8
+  %int23 = sdiv i64 %x, %den
+  %p23 = getelementptr i64, ptr addrspace(1) %buf, i32 23
+  store i64 %int23, ptr addrspace(1) %p23, align 8
+  %int24 = srem i64 %x, %den
+  %p24 = getelementptr i64, ptr addrspace(1) %buf, i32 24
+  store i64 %int24, ptr addrspace(1) %p24, align 8
+  %int25 = udiv i64 %x, %den
+  %p25 = getelementptr i64, ptr addrspace(1) %buf, i32 25
+  store i64 %int25, ptr addrspace(1) %p25, align 8
+  %int26 = urem i64 %x, %den
+  %p26 = getelementptr i64, ptr addrspace(1) %buf, i32 26
+  store i64 %int26, ptr addrspace(1) %p26, align 8
   ret void
 }
 

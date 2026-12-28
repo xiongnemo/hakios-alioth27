@@ -332,7 +332,7 @@ step_look(void)
 	hakios_spmi_lock();
 	problem = hakios_spmi_read(hakios_spmi_observer(&arbiter, (uint32_t)pon_channel), PON_TYPE, kind, 2);
 	hakios_spmi_unlock();
-	say("mdm: 1: the power-on block of the modem's PMIC (%#x) is the arbiter's channel %d, %s to write; type %#04x subtype %#04x: %s\n", WIRED.pon,
+	say("mdm: 1: the power-on block of the modem's PMIC (%#x) is the arbiter's channel %d, %s to write; type 0x%02x subtype 0x%02x: %s\n", WIRED.pon,
 	    pon_channel, pon_ours ? "ours" : "NOT OURS", kind[0], kind[1], problem != NULL ? problem : kind[0] == 0x01 ? "a power-on block" :
 	    "NOT A POWER-ON BLOCK");
 	if (problem != NULL || kind[0] != 0x01 || !pon_ours) {
@@ -365,7 +365,7 @@ pon_write(vm_offset_t channel, uint8_t reg, uint8_t value)
 	problem = hakios_spmi_write(channel, reg, value);
 	hakios_spmi_unlock();
 	if (problem != NULL) {
-		say("mdm: 2: the modem's PMIC, register %#04x <- %#04x: %s\n", reg, value, problem);
+		say("mdm: 2: the modem's PMIC, register 0x%02x <- 0x%02x: %s\n", reg, value, problem);
 	}
 	return problem == NULL;
 }

@@ -119,6 +119,16 @@ void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_gpu_address(arcturus_engine_buffer *buffer);
 int arcturus_engine_buffer_prepare_indexed_icb(arcturus_engine_buffer *buffer);
+/* Each returned binding holds a reference transferred to the caller. */
+struct arcturus_engine_icb_source {
+    arcturus_engine_buffer *buffer;
+    uint64_t offset;
+    unsigned index, fragment;
+};
+int arcturus_engine_buffer_prepare_icb_slots(arcturus_engine_buffer *buffer, unsigned primary, unsigned fragment);
+int arcturus_engine_buffer_icb_slot(arcturus_engine_buffer *buffer, unsigned slot,
+                                   struct arcturus_engine_icb_source *out, unsigned capacity);
+void arcturus_engine_buffer_reset_icb_slots(arcturus_engine_buffer *buffer, unsigned first, unsigned count);
 // New reference to the actual index buffer recorded at dispatch, or NULL.
 arcturus_engine_buffer *arcturus_engine_buffer_icb_indices(arcturus_engine_buffer *buffer,
                                                             uint64_t *offset, unsigned *width);
@@ -260,6 +270,8 @@ uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture *textur
 unsigned arcturus_engine_texture_iosurface(arcturus_engine_texture *texture);   /* its IOSurface's ID, 0 for a texture of its own */
 /* what an argument buffer holds for TEXTURE or SAMPLER (MTLTexture/MTLSamplerState.gpuResourceID): never 0, and found
  * again by a draw or dispatch reading the argument buffer while the object lives. A buffer's is its GPU address. */
+void arcturus_engine_texture_colour_tag(arcturus_engine_texture *texture, unsigned tag);
+void arcturus_engine_cb_enable_colour_log(arcturus_engine_cb *cb, unsigned width, unsigned height);
 uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture *texture);
 uint64_t arcturus_engine_sampler_resource_id(arcturus_engine_sampler *sampler);
 void arcturus_engine_texture_free(arcturus_engine_texture *texture);
@@ -394,11 +406,13 @@ arcturus_engine_program *arcturus_engine_program_new_bitcode_samples(const void 
     const arcturus_engine_constant *fs_constants, unsigned fs_count, const arcturus_engine_linked *linked, unsigned count,
     unsigned color_pixel_format, unsigned samples);
 
-/* A650 Apple3 trial. Consecutive float4 locations, each with an offset
- * and a fixed per-control-point stride. A nonzero vertex_stride names
- * the original interleaved layout instead of the attribute array. */
+/* A650 Apple3 trial. List the active descriptor entries in dense order.
+ * location is the Metal attribute number. format is MTLVertexFormatFloat
+ * through Float4. A zero format keeps the original dense float4 convention.
+ * A nonzero vertex_stride selects the original interleaved layout instead. */
 struct arcturus_engine_patch_attribute {
 	unsigned buffer, stride, offset;
+	unsigned location, format, per_patch;
 };
 struct arcturus_engine_patch_pipeline {
 	unsigned patch_type, points, attributes, vertex_buffer, vertex_stride, index_bytes;
@@ -679,6 +693,8 @@ int arcturus_engine_cb_blit(arcturus_engine_cb *cb, arcturus_engine_texture *fro
     unsigned sw, unsigned sh, arcturus_engine_texture *to, unsigned to_level, unsigned dx, unsigned dy, unsigned dw,
     unsigned dh, int linear);
 /* Resolve only the depth plane of equal-format D32F or D32F_S8 attachments. This is not a stencil resolve. */
+int arcturus_engine_cb_resolve_depth_level(arcturus_engine_cb *cb, arcturus_engine_texture *from,
+    arcturus_engine_texture *to, unsigned filter, unsigned level);
 int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb *cb, arcturus_engine_texture *from, arcturus_engine_texture *to);
 /* Apple3 trial only. A GPU reduction for whole, backed D32F. FILTER is Min (1) or Max (2). */
 int arcturus_engine_cb_resolve_depth_extrema(arcturus_engine_cb *cb, arcturus_engine_texture *from, arcturus_engine_texture *to, unsigned filter);

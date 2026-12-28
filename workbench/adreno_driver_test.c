@@ -2518,7 +2518,7 @@ runtime_clock(enum clock_case which)
 		gpu_times();
 		CHECK(frame_peak_us == ticks * 10 / 192 && !clock_test.bells, "statistics alone never issue a vote");
 		if (which == CLOCK_FRAME_HOT) {
-			*reg(0x0c2630dc) = TSENS_VALID | 700;
+			*reg(0x0c2630dc) = TSENS_VALID | (10 * ALIOTH_GPU_HOT + 100);
 			CHECK(alioth_frame_submit() && dvfs.policy.locked && !clock_test.bells, "fresh heat check overrides submission");
 			return;
 		}
@@ -2552,8 +2552,8 @@ runtime_clock(enum clock_case which)
 	if (which == CLOCK_SWEEP) {
 		CHECK(!clock_test.bells && period == 50, "baseline only");
 		for (unsigned i = 0; i < sizeof(sweep) / sizeof(*sweep); i++) {
-			if (i == 4) *reg(0x0c2630dc) = TSENS_VALID | 600;
-			if (i == 6) *reg(0x0c2650c0) = TSENS_VALID | 700;
+			if (i == 4) *reg(0x0c2630dc) = TSENS_VALID | (10 * ALIOTH_GPU_HOT);
+			if (i == 6) *reg(0x0c2650c0) = TSENS_VALID | (10 * ALIOTH_GPU_HOT + 100);
 			dvfs_ticks += 900000;
 			*done = ++gpu_fence;
 			runtime_clock_tick(300 + i * 50);

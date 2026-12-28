@@ -123,6 +123,11 @@ run var_store_test -I"$HERE/../lib/libmini" "$HERE/var_store_test.c"
 run to_bench_test -I"$HERE/../lib/libmini" "$HERE/to_bench_test.c"
 # process 1 (init/init.c), the same way, its files under a directory of the test's and its children only noted
 run alioth_flip_test "$HERE/alioth_flip_test.c"
+# parts of the user space that are plain C: the look at the application registry, the widget service's answer, the installer
+run appcheck_test "$HERE/appcheck_test.c"
+run chrono_reply_test "$HERE/chrono_reply_test.c"
+run install27_test "$HERE/install27_test.c"
+python3 "$HERE/install27_test.py" 2>&1 | tail -3 || failed=1
 run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
 
 # the loader's parts that are plain C, and the drivers themselves against models of the hardware, one scenario a process; on the host, then built for

@@ -710,7 +710,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `wifi` | bt_shared=0 with bt=2 wants touchscreen=0 wifi=0 for alioth's hand-over (by default it runs beside them). |
 | `wifi_step` | For 2 to 5 set touchscreen=0 and wifi=0 without wifi_step. |
 
-### `bsd/dev/board/bt_qca6390_fw.h`
+### `bsd/dev/board/bt_qca6390_load.h`
 
 | Argument | What the source says |
 | --- | --- |

@@ -20,6 +20,10 @@ struct PatchBatch {
     bool quad = false, remap = false, scaleEnabled = false;
     uint32_t points = 0, attributes = 0, indexBytes = 0, vertexStride = 0;
     uint32_t vertexSpan = 0; // last attribute end in the shortest stream, 0 for dense float4s
+    // Limit independently by the shortest per-patch stream. Its records
+    // are addressed before following any control-point index.
+    uint32_t patchLimit = 0;
+    bool patchOnly = false;
     uint32_t factorStep = 0;  // Metal: bit 0 per patch, bit 1 per instance
     uint32_t maximum = 0;
     float scale = 1;
@@ -78,7 +82,8 @@ inline bool patchStreams(const PatchBatch& b, uint64_t instance, uint32_t family
         out.config[4] = out.controlBytes / b.indexBytes / b.points;
     } else if (b.controlIndices.length || b.controlIndices.offset) return false;
 
-    if (b.attributes) {
+    if (b.patchOnly && (!b.attributes || !b.patchLimit || b.indexBytes)) return false;
+    if (b.attributes && !b.patchOnly) {
         const unsigned bytes = b.vertexSpan ? b.vertexSpan : b.attributes * 16;
         if (b.vertexStride < bytes || (b.vertexStride & 3) || (b.vertices.offset & 3) ||
             b.vertices.offset >= b.vertices.length || b.vertices.length - b.vertices.offset > UINT32_MAX)
@@ -89,6 +94,8 @@ inline bool patchStreams(const PatchBatch& b, uint64_t instance, uint32_t family
         out.config[6] = b.vertexStride;
         if (!b.indexBytes) out.config[4] = out.config[5] / b.points;
     }
+    if (b.patchLimit)
+        out.config[4] = b.patchOnly ? b.patchLimit : std::min(out.config[4], b.patchLimit);
     if ((b.attributes || b.indexBytes) && (!out.config[4] || (!b.remap && b.first + b.count > out.config[4])))
         return false;
     streams = out;

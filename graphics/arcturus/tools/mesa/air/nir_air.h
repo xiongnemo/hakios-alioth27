@@ -126,6 +126,10 @@ struct air_sampler_state {
  */
 #define AIR_MAX_TEXTURES 32   /* a kernel's (arcturus-engine kMaxTextureSlots); a draw stage's are 16, refused there */
 
+struct air_icb_binding {
+   uint32_t stage, src, dst, slot, base, stride;
+};
+
 struct air_resource {
    enum air_resource_kind kind;
    unsigned index;   /* Metal's [[buffer(n)]], [[texture(n)]], [[sampler(n)]] --
@@ -217,6 +221,8 @@ struct air_resource {
    /* A GPU-indexed ICB consumes only one direct index stream. The CPU
     * binds the stream itself, the shader writes an element offset only. */
    uint8_t icb_index_width, icb_index_binding;
+   unsigned icb_count;
+   struct air_icb_binding *icb_uses;
    uint64_t sampler_state;         /* the word itself, for a runtime that wants it raw */
    struct air_sampler_state sampler;  /* ... and decoded */
 

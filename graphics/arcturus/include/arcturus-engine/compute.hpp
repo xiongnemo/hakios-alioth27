@@ -36,6 +36,12 @@ class Texture;
 struct Sampler;
 
 // a buffer bound at an index: Metal's [[buffer(i)]], a text kernel's @buf i
+struct IcbBindingSpec {
+    // Vertex, fragment and kernel have distinct namespaces (1, 2, 3).
+    // slot == ~0u addresses every slot with its own affine byte offset.
+    uint32_t stage, src, dst, slot, base, stride;
+};
+
 struct Binding {
     const Buffer* buffer = nullptr;
     uint64_t offset = 0;      // bytes into it; a multiple of 4 (the descriptors address elements)
