@@ -662,3 +662,52 @@ TEST(trim_during_submission_preserves_the_inflight_buffer_and_its_fence) {
     CHECK_EQ(p[4095], 0xa7);
     CHECK_EQ(r.gpu->faults(), 0ull);
 }
+
+TEST(submit_cost_keeps_submission_phases_distinct_and_opt_in) {
+    using C = CommandBuffer::SubmitCost;
+    C artificial{};
+    CHECK(!artificial.valid());
+    artificial.at[0] = 1234567;
+    for (unsigned i = 1; i < C::Count; ++i) {
+        artificial.at[i] = artificial.at[i - 1] + 1000 * i;
+        CHECK_EQ(artificial.us(i), i);
+    }
+    CHECK(artificial.valid());
+    artificial.at[C::GetBo] = 0;
+    CHECK(!artificial.valid());
+
+    Rig r;
+    auto src = buffer(r, 4096), dst = buffer(r, 4096);
+    static std::string line;
+    auto emit = [](const char* chars) { line = chars; };
+    for (bool on : {false, true}) {
+        line.clear();
+        auto cb = r.queue->commandBuffer();
+        if (on) cb->enableSubmitCost();
+        CHECK(cb->copy(*src, 0, *dst, 0, 4096));
+        cb->beginSubmitCost();
+        cb->logSubmitCost(emit);
+        CHECK(line.empty());
+        cb->commit();
+        cb->waitUntilCompleted();
+        cb->logSubmitCost(emit);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (!on) {
+            CHECK(!cb->submitCost() && line.empty());
+            continue;
+        }
+        const auto* s = cb->submitCost();
+        CHECK(s && s->valid());
+        if (!s || !s->valid()) continue;
+        unsigned fence = 0, total = 0, v[C::Count] = {};
+        CHECK_EQ(sscanf(line.c_str(), "edU: q=%u total=%u prep=%u end=%u ib=%u bo=%u copy=%u lock=%u sync=%u pack=%u call=%u tail=%u!",
+            &fence, &total, v+1, v+2, v+3, v+4, v+5, v+6, v+7, v+8, v+9, v+10), 12);
+        CHECK_EQ(fence, cb->fenceNumber());
+        unsigned sum = 0;
+        for (unsigned i = 1; i < C::Count; ++i) {
+            CHECK_EQ(v[i], s->us(i));
+            sum += v[i];
+        }
+        CHECK_EQ(sum, total);
+    }
+}

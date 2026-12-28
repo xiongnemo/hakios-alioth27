@@ -290,7 +290,7 @@ int Gpu::submit(uint32_t queue, const Bo& commands, uint32_t offsetBytes, uint32
 }
 
 int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<uint32_t, uint32_t>>& runs, const std::vector<BoUse>& uses,
-                uint32_t* fence) {
+                uint32_t* fence, int64_t* callAt) {
     // (each run is a CP_INDIRECT_BUFFER of its own in the kernel's ring, whose IB_SIZE holds 20 bits: a longer one would
     // run cut short, so it is refused here, as is a count the kernel would refuse)
     if (runs.empty() || runs.size() > kMaxSubmitCmds) {
@@ -336,6 +336,7 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     s.cmds = uint64_t(uintptr_t(cmds.data()));
     s.fence_fd = -1;
     s.queueid = queue;
+    if (callAt) *callAt = t_->nowNs();
     int e = t_->call(kGemSubmit, &s, sizeof(s));
     if (e == 0) {
         *fence = s.fence;

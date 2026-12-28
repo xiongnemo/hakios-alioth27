@@ -47,6 +47,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include <sys/signal.h>
 
 #include "MiniIOSurface.h"
+#include "GPUCost.h"
 #include <vm/vm_kern_xnu.h>             /* kmem_alloc for the allocation diagnostic (gemNew) */
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
 
@@ -268,6 +269,7 @@ gpuRefusalSaid(void)
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
+static uint32_t gGPUCostAt;                    /* gpu_cost_at=S times backboardd submissions for four seconds at uptime S (gpu_log=1). */
 static bool gGPUTraceOwner;                     /* gpu_log_owner=1 adds client name, pid and guard timing in us to gpu_log=1. */
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 /*
@@ -639,6 +641,7 @@ HakiosGPUStart(void)
 	HakiosGPU * gpu;
 	uint32_t cached = 0, owner = 0;
 
+	(void)PE_parse_boot_argn("gpu_cost_at", &gGPUCostAt, sizeof(gGPUCostAt));
 	gGPUTraceOwner = PE_parse_boot_argn("gpu_log_owner", &owner, sizeof(owner)) && owner == 1;
 	gGPUCached = PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0;
 	(void)PE_parse_boot_argn("gpu_fair_ms", &gGPUFairMs, sizeof(gGPUFairMs));
@@ -2159,6 +2162,14 @@ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
 	return ret;
 }
 
+static uint64_t
+gpuCostUs(void)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_USEC;
+}
+
 IOReturn
 HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 {
@@ -2167,6 +2178,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
 	uint64_t began, nanos, again, held = 0;
+	struct gpu_cost cost;
+	const bool sample = gGPUCostAt && gpu_log && !fYields && proc_selfpid() == fPid &&
+	    gpu_cost_begin(&cost, gGPUCostAt, gpuCostUs());
+	uint64_t flushed = 0;
 	const bool traceSwap = MiniIOSurfaceTracing();
 	uint64_t watchMax = 0;
 	bool watchSurface = false;
@@ -2190,7 +2205,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		ret = kIOReturnVMError;
 		goto out;
 	}
+	if (sample) gpu_cost_mark(&cost, GPU_COST_COPY, gpuCostUs());
 	IOLockLock(gGPULock);
+	if (sample) gpu_cost_mark(&cost, GPU_COST_LOCK, gpuCostUs());
 	/*
 	 * A surface this submission draws into that the display's driver is copying to the panel right now: waited for, the
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
@@ -2210,7 +2227,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (!reading) {
 			break;
 		}
-		if (traceSwap && waited == 0) held = mach_absolute_time();
+		if ((traceSwap || sample) && waited == 0) held = mach_absolute_time();
 		if (waited == 1) {
 			gGPUStat.shownWaits++;
 		}
@@ -2222,12 +2239,17 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		IOLockLock(gGPULock);
 	}
 	if (held) held = mach_absolute_time() - held;
+	if (sample) gpu_cost_mark(&cost, GPU_COST_SCAN, gpuCostUs());
 	if (gGPUFairMs != 0 && fYields && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
 		uint64_t waited = mach_absolute_time();
 
 		(void)gpuWait(fLastFence, gGPUFairMs);
 		gGPUFairWaits++;
 		gGPUFairWaited += mach_absolute_time() - waited;
+	}
+	if (sample) {
+		gpu_cost_mark(&cost, GPU_COST_FAIR, gpuCostUs());
+		flushed = gGPUStat.flushed;
 	}
 	/*
 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
@@ -2301,6 +2323,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	hakios_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
 	gGPUStat.flushing += mach_absolute_time() - began;
+	if (sample) {
+		gpu_cost_mark(&cost, GPU_COST_FLUSH, gpuCostUs());
+		flushed = gGPUStat.flushed - flushed;
+	}
 	gGPUStat.buffers += request->nr_bos;
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
 		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
@@ -2332,6 +2358,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		IOLockUnlock(gGPULock);
 		goto out;
 	}
+	if (sample) gpu_cost_mark(&cost, GPU_COST_CHECK, gpuCostUs());
 	request->fence = hakios_gpu_submit(addresses, words, count, !fYields && proc_selfpid() == fPid);
 	/*
 	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
@@ -2348,6 +2375,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (request->fence == 0) {
 		hakios_gpu_submission_dropped();
 	}
+	if (sample) gpu_cost_mark(&cost, GPU_COST_RING, gpuCostUs());
 	if (traceSwap && request->fence != 0) {
 		struct mini_submit_stamp * stamp = &gStamps[request->fence % GPU_OWNERS];
 		stamp->at = mach_absolute_time();
@@ -2501,6 +2529,17 @@ out:
 	}
 	if (cmds != NULL) {
 		IODelete(cmds, struct msm_gem_submit_cmd, request->nr_cmds);
+	}
+	/* Emit outside gGPULock. The user client's measured round trip includes
+	 * the cost of emitting this one line; the eight intervals do not. */
+	if (sample && ret == kIOReturnSuccess) {
+		gpu_cost_mark(&cost, GPU_COST_TAIL, gpuCostUs());
+		absolutetime_to_nanoseconds(held, &nanos);
+		if (cost.next == GPU_COST_COUNT)
+			hakios_tl("edK: q=%u in=%u lock=%u scan=%u held=%u fair=%u flush=%u check=%u ring=%u tail=%u kb=%u!\n",
+			    request->fence, cost.us[GPU_COST_COPY], cost.us[GPU_COST_LOCK], cost.us[GPU_COST_SCAN],
+			    (unsigned)(nanos / NSEC_PER_USEC), cost.us[GPU_COST_FAIR], cost.us[GPU_COST_FLUSH],
+			    cost.us[GPU_COST_CHECK], cost.us[GPU_COST_RING], cost.us[GPU_COST_TAIL], (unsigned)(flushed >> 10));
 	}
 	return ret;
 }

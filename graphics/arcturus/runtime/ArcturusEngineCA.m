@@ -472,6 +472,8 @@ hm_now_us(void)
  * A slot belongs to one buffer or callback, never wraps, and is published
  * once. Keep storage for this opt-in process's lifetime: a callback that
  * outlives the dump may still return into its slot. */
+static uint64_t hm_cost_epoch;
+
 struct hm_sg_cb {
 	uint64_t caller;
 	uint32_t born, commit, issue, submit, accepted, fence, done;
@@ -4526,6 +4528,8 @@ hm_device_policy(uint32_t chip)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		hm_sg_arm(hm_sg_epoch(chip, name, args));
+		hm_cost_epoch = hm_trace_epoch(chip, name, args, "gpu_cost_at");
+		if (hm_cost_epoch) hm_print("edU: armed start_us=%llu duration=4\n", (unsigned long long)hm_cost_epoch);
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
@@ -9112,6 +9116,8 @@ hm_touch_lat_on(void)
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
+		if (hm_cost_epoch && hm_sg_inside(hm_cost_epoch, hm_now_us()))
+			arcturus_engine_cb_enable_submit_cost(_cb);
 		if (hm_passlog_active()) {
 			if (hm_passlog.summary) arcturus_engine_cb_enable_job_log(_cb);
 			else if (hm_passlog.cost) arcturus_engine_cb_enable_pass_cost_log(_cb, hm_passlog.width, hm_passlog.height);
@@ -10875,6 +10881,12 @@ hm_timeline(double created, double committed, double completed, double gpu)
 }
 
 static void
+hm_cost_emit(const char *line)
+{
+	hm_print("%s\n", line);
+}
+
+static void
 hm_completed(arcturus_engine_cb *cb, void *context)
 {
 	ArcturusCommandBuffer *self = (ArcturusCommandBuffer *)context;
@@ -10890,6 +10902,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
 			[self hakiosCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
 	}
+	if (hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);
 	if (hm_gmem_heavy) arcturus_engine_cb_log_gmem_heavy(cb, hm_gmem_heavy_completed);
 	if (hm_passlog_active()) {
 		arcturus_engine_cb_log_passes(cb, hm_passlog.minUs, hm_passlog.draws, hm_passlog_emit, NULL);

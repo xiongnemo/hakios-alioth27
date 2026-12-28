@@ -1385,6 +1385,22 @@ void arcturus_engine_cb_skip_refused(arcturus_engine_cb* cb, int on) {
     cb->cb->setSkipRefused(on != 0);
 }
 
+void arcturus_engine_cb_enable_submit_cost(arcturus_engine_cb* cb) {
+    // Called before recording. The deferred recorder's execution time is
+    // not the caller's wall time. Never turn on synchronous encoding to sample it.
+    if (!cb->deferrer) cb->cb->enableSubmitCost();
+}
+
+void arcturus_engine_cb_log_submit_cost(arcturus_engine_cb* cb, void (*emit)(const char*)) {
+    cb->cb->logSubmitCost(emit);
+    // Bound the pass listing to one multi-pass frame per process. A
+    // shorter or overflowing frame does not spend this allowance.
+    static std::atomic<bool> taken{false};
+    if (cb->cb->submitCost() && cb->cb->counts().passes >= 32 && !taken.exchange(true)) {
+        if (!cb->cb->logSubmitPasses(emit)) taken.store(false);
+    }
+}
+
 void arcturus_engine_cb_set_profile(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setProfile(on != 0); });
     cb->cb->setProfile(on != 0);
@@ -3042,6 +3058,7 @@ void arcturus_engine_cb_fail(arcturus_engine_cb* cb, const char* why) {
 
 void arcturus_engine_cb_commit(arcturus_engine_cb* cb, void (*callback)(arcturus_engine_cb*, void*), void* context) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { arcturus_engine_cb_commit(cb, callback, context); });
+    cb->cb->beginSubmitCost();
     // The encoded work retains all tessellation allocations through completion.
     cb->patchMemory.reset();
     if (callback != nullptr) {

@@ -221,6 +221,39 @@ public:
     struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; uint32_t converted = 0, over = 0; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
     static constexpr uint32_t kMaxProfiled = 64;
     void setProfile(bool on);
+    // gpu_cost_at. Keep the synchronous submit path free of logging and new
+    // synchronization. Fence publication transfers these samples to completion.
+    struct SubmitCost {
+        enum Point { Start, Prepare, EndPass, SplitIB, GetBo, Copy, QueueLock, Faults, Pack, Call, Publish, Count };
+        int64_t at[Count] = {};
+        // A diagnostic of texture flow, not a liveness proof. Preserve no
+        // texture pointers. Only pass indices and bitsets leave this buffer.
+        struct Pass {
+            uint64_t sampled = 0;
+            uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
+            uint32_t largestFS = 0, load = 0, store = 0;
+        } passes[kMaxProfiled];
+        bool overflow = false;
+        uint32_t producer(size_t before, uint32_t handle) const {
+            for (size_t i = before; i; --i)
+                if (passes[i - 1].handle == handle) return uint32_t(i);
+            return 0;
+        }
+        bool valid() const {
+            if (!at[Start]) return false;
+            for (unsigned i = 1; i < Count; ++i) if (at[i] < at[i - 1]) return false;
+            return true;
+        }
+        unsigned us(unsigned i) const {
+            return unsigned((at[i] - at[Start]) / 1000 - (at[i-1] - at[Start]) / 1000);
+        }
+    };
+    void enableSubmitCost();
+    void beginSubmitCost();
+    void logSubmitCost(void (*emit)(const char*)) const;
+    // Log one sample via the completion thread, if all passes fit.
+    bool logSubmitPasses(void (*emit)(const char*)) const;
+    const SubmitCost* submitCost() const { return cost_.get(); }
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which
     // draws of a heavy frame are heavy is read off these (metal_fps=draws).
@@ -341,6 +374,7 @@ private:
     bool skipRefused_ = false;
     Counts counts_;
     bool profile_ = false;
+    std::unique_ptr<SubmitCost> cost_;
     bool counterPair_ = false;   // two additional slots bracket the entire stream, including unprofiled work
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
     struct PassDraw {

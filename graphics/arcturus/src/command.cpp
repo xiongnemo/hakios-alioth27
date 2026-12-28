@@ -555,6 +555,7 @@ void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
     // Past the stamp limit later tails can reuse the last pair. Never
     // attribute that slot to a particular pass in the interval log.
     if (passLog_ && profiled_.size() == kMaxProfiled) passLogOverflow_ = true;
+    if (cost_ && profiled_.size() == kMaxProfiled) cost_->overflow = true;
     if (!(profile_ || tuning_) || profiled_.size() >= kMaxProfiled) return;
     { PassTime t{}; t.kind = kind, t.width = width, t.height = height; profiled_.push_back(std::move(t)); }
     stamp(uint32_t(2 * (profiled_.size() - 1)));
@@ -769,6 +770,45 @@ void CommandBuffer::addCompletedHandler(std::function<void(CommandBuffer&)> hand
 void CommandBuffer::enqueue() {
     Status expected = kNotEnqueued;
     status_.compare_exchange_strong(expected, kEnqueued);
+}
+
+void CommandBuffer::enableSubmitCost() {
+    cost_ = std::make_unique<SubmitCost>();
+}
+
+void CommandBuffer::beginSubmitCost() {
+    if (cost_) cost_->at[SubmitCost::Start] = queue_.gpu().transport().nowNs();
+}
+
+bool CommandBuffer::logSubmitPasses(void (*emit)(const char*)) const {
+    if (!cost_ || !emit || !fence_ || status() != kCompleted || cost_->overflow || !profileStamps_ || profiled_.empty())
+        return false;
+    const auto* t = static_cast<const uint64_t*>(profileStamps_->contents());
+    for (size_t i = 0; i < profiled_.size(); ++i) {
+        const auto& p = profiled_[i];
+        const auto& m = cost_->passes[i];
+        // Read only stamps already emitted by the profiler. Index i is
+        // zero-based. In src the bit i names the writer of a bound input.
+        const uint64_t a = t[2*i], b = t[2*i+1];
+        char line[192];
+        snprintf(line, sizeof(line), "edP: q=%u p=%zu/%zu k=%u %ux%u d=%u f=%u t=%u us=%u fs=%u prev=%u src=%llx ls=%u%u x=%x end=%x!",
+                 fence_, i, profiled_.size(), unsigned(p.kind), p.width, p.height, p.draws, p.fetches, p.tiles,
+                 a && b > a ? unsigned((b-a) / 19.2 + 0.5) : 0, m.largestFS, m.previous,
+                 (unsigned long long)m.sampled, m.load, m.store, m.extra, m.tail);
+        emit(line);
+    }
+    return true;
+}
+
+void CommandBuffer::logSubmitCost(void (*emit)(const char*)) const {
+    if (!cost_ || !emit || !fence_ || status() != kCompleted || !cost_->valid()) return;
+    using C = SubmitCost;
+    char line[192];
+    const auto& s = *cost_;
+    snprintf(line, sizeof(line), "edU: q=%u total=%u prep=%u end=%u ib=%u bo=%u copy=%u lock=%u sync=%u pack=%u call=%u tail=%u!",
+        fence_, unsigned((s.at[C::Publish] - s.at[C::Start]) / 1000), s.us(C::Prepare), s.us(C::EndPass), s.us(C::SplitIB),
+        s.us(C::GetBo), s.us(C::Copy), s.us(C::QueueLock), s.us(C::Faults), s.us(C::Pack), s.us(C::Call), s.us(C::Publish));
+    emit(line);
 }
 
 void CommandBuffer::commit() {
@@ -1102,6 +1142,9 @@ CommandBuffer::DeviceTimes QueueClock::observe(CommandBuffer::HostTimes host, ui
 
 void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     cb->committedAt_ = gpu_.transport().nowNs();
+    using C = CommandBuffer::SubmitCost;
+    C* const cost = cb->cost_.get();
+    if (cost) cost->at[C::Prepare] = cb->committedAt_;
     if (!cb->error_.empty()) {
         cb->finish(CommandBuffer::kError);   // a blit that was refused: nothing of it reaches the GPU
         return;
@@ -1114,6 +1157,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         cb->stamp(2 * CommandBuffer::kMaxProfiled + 1);
         cb->stream_.waitMemWrites();
     }
+    if (cost) cost->at[C::EndPass] = gpu_.transport().nowNs();
     const std::vector<uint32_t>& w = cb->stream_.words();
     // the stream as runs the GPU's IB_SIZE can count, cut between packets: one IB1 a run, run in order (a stream of
     // more than 2^20 words -- some thousands of draws in one command buffer -- was handed over as one, and the command
@@ -1127,6 +1171,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     for (auto& r : runs) r.first *= 4;   // (in bytes into the command buffer's memory)
     int error = 0;
+    if (cost) cost->at[C::SplitIB] = gpu_.transport().nowNs();
     cb->commands_ = takeCommandBo(4 * w.size(), &error);
     if (cb->commands_ == nullptr) {
         cb->error_ = std::string("no memory for the command stream: ") + strerror(error);
@@ -1134,14 +1179,19 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         return;
     }
     // the stream is written in order, as write-combined memory wants it, and read back by nobody
+    if (cost) cost->at[C::GetBo] = gpu_.transport().nowNs();
     memcpy(cb->commands_->cpu(), w.data(), 4 * w.size());
+    if (cost) cost->at[C::Copy] = gpu_.transport().nowNs();
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
+    if (cost) cost->at[C::QueueLock] = gpu_.transport().nowNs();
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;
     cb->faultsAtCommit_ = gpu_.faults();
     cb->hostTimes_.submit = hostUptimeNs(gpu_);
-    int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
+    if (cost) cost->at[C::Faults] = gpu_.transport().nowNs();
+    int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_, cost ? &cost->at[C::Pack] : nullptr);
+    if (cost) cost->at[C::Call] = gpu_.transport().nowNs();
     cb->hostTimes_.accepted = hostUptimeNs(gpu_);
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
@@ -1152,6 +1202,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     cb->status_ = CommandBuffer::kScheduled;
     inFlight_.push_back(std::move(cb));
+    if (cost) cost->at[C::Publish] = gpu_.transport().nowNs();
     changed_.notify_all();
 }
 
