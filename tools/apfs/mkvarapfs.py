@@ -11,6 +11,7 @@ are, made by apfsprogs' mkapfs in a sparse file; what mkapfs wrote of it (the fi
 
 init/init.c (var_apfs=1) writes them into /dev/rufs_darwin_var when its block 0 is no container yet.
 """
+import errno
 import os
 import struct
 import subprocess
@@ -40,7 +41,10 @@ def main():
         while at < size:
             try:
                 d = os.lseek(fd, at, os.SEEK_DATA)
-            except OSError:
+            except OSError as e:
+                if e.errno == errno.EINVAL:         # (WSL 1. The blocks that are not zero are not the answer: mkapfs also
+                    print('mkvarapfs: this file system does not say where a file has data (WSL 1): no template', file=sys.stderr)
+                    sys.exit(3)                     # writes zeroed ones, which a volume made over old data needs)
                 break
             h = os.lseek(fd, d, os.SEEK_HOLE)
             d0, h0 = d // BS * BS, (h + BS - 1) // BS * BS

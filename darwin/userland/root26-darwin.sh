@@ -202,7 +202,14 @@ if [ -z "${VAR_BLOCKS:-}" ] && [ -f "$board_dts" ]; then
 fi
 VAR_BLOCKS=${VAR_BLOCKS:-2097147}
 if [ -x "$MKAPFS" ]; then
-	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" "$VAR_BLOCKS" "$MKAPFS"
+	rc=0
+	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" "$VAR_BLOCKS" "$MKAPFS" || rc=$?
+	# (3: a file system that cannot say where a file has data, as WSL 1's: the image goes without, as without mkapfs)
+	if [ "$rc" = 3 ]; then
+		echo "root26-darwin.sh: no empty data volume in the image (var_apfs=1 keeps the memory filesystem)" >&2
+	elif [ "$rc" != 0 ]; then
+		exit "$rc"
+	fi
 else
 	echo "root26-darwin.sh: no mkapfs ($MKAPFS): no empty data volume in the image (var_apfs=1 keeps the memory filesystem)" >&2
 fi
