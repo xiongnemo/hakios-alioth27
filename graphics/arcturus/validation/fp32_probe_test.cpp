@@ -286,3 +286,17 @@ TEST(gmem_heavy_distinguishes_the_compositors_normal_bits_from_an_override) {
     CHECK(!hm_gmem_heavy_armed("backboardd", true, true, 0x0c000280u));  // canary
     CHECK(!hm_gmem_heavy_armed("Window", true, true, 640u));
 }
+
+TEST(camera_visibility_is_an_exact_opt_in_at_enumeration) {
+    const char* who = "cameracaptured";
+    const char* on = "metal_procs=SystemCheck\tmetal_camera=1 gpu=1";
+    CHECK(hm_camera_requested(true, who, on));
+    CHECK(!hm_camera_requested(false, who, on));
+    CHECK(!hm_camera_requested(true, nullptr, on));
+    CHECK(!hm_camera_requested(true, who, nullptr));
+    for (const char* other : {"", "Camera", "cameracaptured2", "cameracapture", "mediaserverd", "backboardd"})
+        CHECK(!hm_camera_requested(true, other, on));
+    for (const char* bad : {"", "metal_camera", "metal_camera=", "metal_camera=0", "metal_camera=10", "metal_camera=1x",
+                            "xmetal_camera=1", "key=metal_camera=1", "metal_camera=1 metal_camera=1", "metal_camera=1 metal_camera=0"})
+        CHECK(!hm_camera_requested(true, who, bad));
+}

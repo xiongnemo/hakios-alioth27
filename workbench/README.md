@@ -267,3 +267,7 @@ the sysmem fallback. The case is a packet/model check and does not claim that a 
 pixels. The System Check source cases for build 80 live in the separate System Check checkout.
 `metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the
 `metal_nocopy_tex=SystemCheck` option.
+
+The process selection tests in `graphics/arcturus/validation/fp32_probe_test.cpp` run with the
+same target. They check that `metal_camera=1` admits only cameracaptured on the A650, and
+refuse missing, malformed or repeated keys.

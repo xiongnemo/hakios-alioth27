@@ -92,6 +92,17 @@ hm_readonly_requested(const char *name, const char *args)
 	       value && strlen(name) == length && !memcmp(value, name, length);
 }
 
+/* Shown at device enumeration, before a kernel GPU client exists. The
+ * general exclusion lists in hm_shown still take precedence. */
+static inline bool
+hm_camera_requested(bool a650, const char *name, const char *args)
+{
+	const char *value;
+	size_t length;
+	return a650 && name && !strcmp(name, "cameracaptured") &&
+	       hm_device_option(args, "metal_camera", &value, &length) && length == 1 && value[0] == '1';
+}
+
 /* Opt in one process for independent Apple3 tests. No family claim, no wildcards. */
 static inline bool
 hm_apple3_requested(uint32_t chip, const char *name, const char *args)

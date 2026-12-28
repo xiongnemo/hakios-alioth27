@@ -3422,6 +3422,10 @@ hm_shown(const char *name)
 	if ((at = strstr(args, "arcturus_not=")) != NULL && hm_listed(at + 13, name)) {
 		return false;
 	}
+	if (hm_camera_requested(arcturus_engine_chip_known(0x06050002u), name, args)) {
+		HM_ONCE("metal-camera: cameracaptured admitted by metal_camera=1\n");
+		return true;
+	}
 	if (strstr(args, "metal_all=1") != NULL || strstr(args, "arcturus_all=1") != NULL || hm_listed(HM_SHOWN, name)) {
 		return true;
 	}

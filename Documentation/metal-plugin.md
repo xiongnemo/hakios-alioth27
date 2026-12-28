@@ -382,6 +382,11 @@ path at slope 0.625. Host tests cover the policy and backing allocation. Pixel c
 - **Compiled stages across boots.** `/private/var` starts empty at every boot of iOS 27 here. The stages a run
   compiled are taken off the phone over SSH (`darwin/tools/metal-cache-pull.sh`) into the next small image, where
   the plug-in reads them after its own cache (`/hakios/share/hakios-metal-cache`).
+- **Camera service on the A650.** The opt-in `metal_camera=1` shows cameracaptured the device
+  without changing `metal_procs`. A matching `metal_not` or `arcturus_not` still excludes it.
+  A missing or repeated option leaves the existing visibility rules in effect. The
+  `metal-camera:` line confirms admission. Device creation still needs a working GPU.
+  This switch does not start a camera or enable capture.
 - **Other processes.** The window server, iconservicesagent, Weather and Maps are shown the device (`metal_procs=NAME,NAME`
   shows it to others). Weather draws its skies with VFX on Metal and, without a device, ends at launch.
   iconservicesagent draws iOS 26's icons with RenderBox, SwiftUI's renderer, and downsamples them with CoreImage.
