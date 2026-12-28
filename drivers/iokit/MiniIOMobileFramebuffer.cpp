@@ -313,6 +313,13 @@ static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", 0);
  * presenting a different stale full-screen page after 33 ms. Multi-layer swaps keep their old policy.
  * Off by default. Independently of fb_swap_wait, never signal a latch on a drop. */
 static TUNABLE(uint32_t, gSwapGuard, "fb_swap_guard", 0);
+/* Boot-arg fb_swap_repeat=1: with fb_swap_guard=2 on alioth, skip the wait for a new
+ * submission on an unchanged direct repeat of the front or pending page. Still wait
+ * for GPU completion and a real display latch. Off by default. */
+static TUNABLE(uint32_t, gSwapRepeat, "fb_swap_repeat", 0);
+/* Boot-arg fb_swap_pairs=1: with fb_swap_guard, relate an old or late
+ * layer-zero fence to the preceding swap that consumed it. Off by default. */
+static TUNABLE(uint32_t, gSwapPairs, "fb_swap_pairs", 0);
 #define SWAP_WAIT_GONE_MS       50                      /* one that asks to be held: no longer than this */
 #define SWAP_WAIT_OLD_MS        100                     /* after the last swap by this, whatever was handed over is on the panel or never will be */
 #define INTF_INTR_CLEAR         0x1c8
@@ -581,8 +588,13 @@ public:
 	struct mini_event_sample fSwapEvent[SWAP_QUEUE], fShowEvent;
 	uint32_t        fGuard;
 	struct {
+		uint64_t tid, queued;
+		uint32_t waiting, fence;
+	} fPairIn[SWAP_QUEUE], fPairOut;
+	struct fb_pairs fPairs;
+	struct {
 		uint32_t seen[FB_ROLES], timeout[FB_ROLES], late[6];
-		uint32_t drops, cpu, held, beforeShow, unknown, probes;
+		uint32_t drops, cpu, held, beforeShow, unknown, probes, sameRepeat, nextRepeat, pairs;
 		uint64_t maxUs, holdUs;
 		int32_t swapPid, writePid, signaller;
 		uint32_t events[ME_STATES], unchanged[ME_STATES];
@@ -689,6 +701,7 @@ public:
 	bool wholePage(const uint8_t * swap, MiniIOSurface * s);
 	enum fb_scan_role scanRole(MiniIOSurface * s);
 	void swapReport(void);
+	void swapPair(MiniIOSurface *s, uint64_t began, uint32_t first, const struct mini_submit_stamp *stamp);
 	void discardSwap(uint64_t began);
 	IOReturn swapWait(uint32_t swap, uint32_t options);
 	void presenter(void);
@@ -2628,6 +2641,7 @@ IOMobileFramebuffer::present(const uint8_t * swap, struct mini_event_sample samp
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fReportLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fSwapTime = now;
+	const unsigned waiting = fSwapsWaiting;
 	fStatHeld += fSwapsWaiting >= swapQueue();
 	while (fSwapsWaiting >= swapQueue()) {
 		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
@@ -2680,6 +2694,15 @@ IOMobileFramebuffer::present(const uint8_t * swap, struct mini_event_sample samp
 		uint32_t sid = swapWord(fSwap[slot], SWAP_SURFACE(layer));
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+	}
+	if (fGuard && gSwapPairs == 1) {
+		/* Sample after lookup under the existing reference, before waking
+		 * the presenter. The door time above includes queue backpressure. */
+		MiniIOSurface *s = fSwapSurfaces[slot][0];
+		fPairIn[slot].waiting = waiting;
+		fPairIn[slot].tid = thread_tid(current_thread());
+		fPairIn[slot].fence = s ? __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) : 0;
+		fPairIn[slot].queued = mach_absolute_time();
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
@@ -2751,6 +2774,7 @@ IOMobileFramebuffer::presenter(void)
 		fShowFresh = fSwapFresh[fSwapFirst];
 		if (fGuard) {
 			fShowAt = fSwapAt[fSwapFirst];
+			if (gSwapPairs == 1) fPairOut = fPairIn[fSwapFirst];
 			fShowPid = fSwapPid[fSwapFirst];
 			fShowEvent = fSwapEvent[fSwapFirst];
 			if (!fGuardSince) fGuardSince = fShowAt;
@@ -2809,6 +2833,31 @@ swapPid(int32_t *slot, int32_t pid)
 	if (pid > 0) *slot = *slot && *slot != pid ? -1 : pid;
 }
 
+/* This is fence consumption, before the flip. It does not certify a latch.
+ * A guard rejection has no stamp and must not advance the history. */
+void
+IOMobileFramebuffer::swapPair(MiniIOSurface *s, uint64_t began, uint32_t first, const struct mini_submit_stamp *stamp)
+{
+	const uint64_t now = mach_absolute_time();
+	const uint32_t prior = s->fbPresented;
+	const struct fb_pair *p = fb_pair_prior(&fPairs, s->sid, prior);
+	const bool old = prior && (fPairOut.fence == prior || first == prior);
+	const bool late = stamp && stamp->at > fShowAt && stamp->fence != prior;
+	if ((!stamp || old || late) && fStale.pairs < 8) {
+		fStale.pairs++;
+		IOLog("fb-pair: swap=%u sid=%u tid=%llu depth=%u in=%llu queued=%llu show=%llu end=%llu "
+		    "queue_q=%u show_q=%u used=%u write=%llu prev=%u by=%u pin=%llu pend=%llu pwrite=%llu held=%u\n",
+		    fShowingSwap, s->sid, fPairOut.tid, fPairOut.waiting, micros(fShowAt), micros(fPairOut.queued),
+		    micros(began), micros(now), fPairOut.fence, first, stamp ? stamp->fence : 0, stamp ? micros(stamp->at) : 0,
+		    prior, p ? p->swap : 0, p ? micros(p->entered) : 0, p ? micros(p->used) : 0,
+		    p ? micros(p->written) : 0, (unsigned)(stamp == NULL));
+	}
+	if (stamp) {
+		struct fb_pair used = { fShowAt, now, stamp->at, s->sid, stamp->fence, fShowingSwap };
+		fb_pair_accept(&fPairs, used);
+	}
+}
+
 void
 IOMobileFramebuffer::swapReport(void)
 {
@@ -2828,6 +2877,9 @@ IOMobileFramebuffer::swapReport(void)
 	    g.events[ME_NONE], g.unchanged[ME_NONE], g.events[ME_PENDING], g.unchanged[ME_PENDING],
 	    g.events[ME_READY], g.unchanged[ME_READY], g.events[ME_BAD], g.unchanged[ME_BAD],
 	    g.events[ME_FORMAT], g.unchanged[ME_FORMAT], signal, g.signaller);
+	if (fGuard == 2 && gSwapRepeat == 1) {
+		IOLog("fb-stale: repeat front=%u pending=%u\n", g.sameRepeat, g.nextRepeat);
+	}
 	bzero(&fStale, sizeof(fStale));
 	fGuardSince = mach_absolute_time();
 }
@@ -2869,6 +2921,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * the last accepted frame counts. A page swap changes no layer geometry. */
 	bool blocked = false;
 	struct mini_submit_stamp stamps[SWAP_LAYERS] = {};
+	const bool trace = fGuard && gSwapPairs == 1 && (fShowFresh & 1) && surfaces[0];
+	const uint32_t firstFence = trace ? __atomic_load_n(&surfaces[0]->drawn, __ATOMIC_ACQUIRE) : 0;
 	uint32_t seeds[SWAP_LAYERS] = {};
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface * s = surfaces[layer];
@@ -2886,11 +2940,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    (slot < SHOWN_SLOTS ? fShown[slot].drawn : 0);
 		if (prior && prior == __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE)) {
 			uint64_t waitedUs = 0;
-			enum fb_scan_role role = fGuard ? scanRole(s) : FB_ELSE;
 			const bool page = fGuard == 2 && layer == 0 && fGraphics && !fFlipQuiescing && fLayersShown == 1 &&
 			    s->info.width == fWidth && s->info.height == fHeight && wholePage(swap, s);
+			const bool candidate = page && gSwapRepeat == 1 && fShowEvent.state == ME_NONE && fFlipCount != 0;
+			if (candidate) pollFlipSettle();
+			const enum fb_scan_role role = fGuard ? scanRole(s) : FB_ELSE;
+			uint64_t address;
+			const bool repeat = candidate && role != FB_ELSE &&
+			    fb_repeat_direct(gSwapRepeat, fGuard, role, page, scanoutOf(swap, surfaces, &address) == s,
+			        fShowEvent.state == ME_NONE, prior, __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE),
+			        s->fbSeed, __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE));
 			const uint64_t limit = page ? began + usToAbs(SWAP_NEW_MS * 1000) : 0;
-			while (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior && waitedUs < SWAP_NEW_MS * 1000) {
+			while (!repeat && __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior && waitedUs < SWAP_NEW_MS * 1000) {
 				if (page && role == FB_ELSE && mach_absolute_time() >= limit) break;
 				delay_for_interval(200, NSEC_PER_USEC);
 				waitedUs += 200;
@@ -2900,7 +2961,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				fStale.seen[role]++;
 				swapPid(&fStale.swapPid, fShowPid);
 			}
-			if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior) {
+			if (repeat) {
+				if (role == FB_NEXT) fStale.nextRepeat++;
+				else fStale.sameRepeat++;
+				/* Fall through to MiniIOSurfaceDrawn and the normal flip. */
+			} else if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior) {
 				/* A completed CPU write also supplies new pixels. A shared
 				 * page's seed by itself changes at lock as well as unlock. */
 				const bool cpu = fGuard && s->fbSeed != __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE);
@@ -2939,6 +3004,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fShown[slot].drawn = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
 	}
 	if (blocked) {
+		if (trace) swapPair(surfaces[0], began, firstFence, NULL);
 		/* A real panel ID must not advance for a discarded swap. Keep the
 		 * previous frame even if nothing newer is ever submitted. */
 		if (++fStale.drops <= 3) {
@@ -2973,6 +3039,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			MiniIOSurface * s = surfaces[layer];
 			if (!s || !(fShowFresh & (1u << layer))) continue;
 			const struct mini_submit_stamp &stamp = stamps[layer];
+			if (!layer && trace) swapPair(s, began, firstFence, &stamp);
 			if (stamp.fence && stamp.fence != s->fbPresented) {
 				if (!stamp.at) {
 					fStale.unknown++;

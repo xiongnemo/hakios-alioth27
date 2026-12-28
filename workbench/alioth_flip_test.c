@@ -296,6 +296,41 @@ test_swap_guard(void)
 	assert(fb_swap_reject(2, FB_ELSE, true, 7, 7, 2, 2)); /* used to show this */
 	assert(!fb_swap_reject(2, FB_ELSE, true, 7, 8, 2, 2)); /* final check sees a late submission */
 	assert(!fb_swap_reject(2, FB_ELSE, true, 0xffffffff, 1, 2, 2));
+	/* Only the last consumption of this surface and fence can be paired. */
+	struct fb_pairs pairs = {0};
+	struct fb_pair accepted = { 100, 190, 150, 22, 9059, 7624 };
+	assert(!fb_pair_prior(&pairs, 22, 9059));
+	fb_pair_accept(&pairs, accepted);
+	assert(fb_pair_prior(&pairs, 22, 9059)->swap == 7624);
+	assert(!fb_pair_prior(&pairs, 23, 9059) && !fb_pair_prior(&pairs, 22, 0));
+	accepted.swap = 7628;
+	fb_pair_accept(&pairs, accepted);
+	assert(fb_pair_prior(&pairs, 22, 9059)->swap == 7628);
+	accepted.fence++;
+	fb_pair_accept(&pairs, accepted);
+	assert(!fb_pair_prior(&pairs, 22, 9059));
+	for (unsigned i = 0; i < 8; i++) {
+		accepted.sid++;
+		fb_pair_accept(&pairs, accepted);
+	}
+	assert(!fb_pair_prior(&pairs, 22, 9060));
+	assert(fb_pair_prior(&pairs, 30, 9060)->written == 150);
+
+	/* SG2, A retires after B, then another B and a new C. Only B may
+	 * skip the wait. Neither kind of repeat is a timeout or a drop. */
+	assert(fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 7, 7, 5, 5));
+	assert(fb_repeat_direct(1, 2, FB_SAME, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, fb_scan_role_of(true, false, true), true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_ELSE, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(0, 2, FB_NEXT, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(2, 2, FB_NEXT, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 1, FB_NEXT, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, false, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, false, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, false, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 0, 0, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 7, 8, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 7, 7, 5, 6));
 	const unsigned lim[] = { 1000, 4000, 8000, 16000, 33000 };
 	for (unsigned i = 0; i < 5; i++) {
 		assert(fb_submit_bucket(lim[i] - 1) == i);

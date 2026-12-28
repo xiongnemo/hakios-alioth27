@@ -202,6 +202,52 @@ fb_swap_reject(unsigned mode, enum fb_scan_role role, bool page, uint32_t previo
 	return mode == 2 && role == FB_ELSE && page && previous && current == previous && unlock == last_unlock;
 }
 
+/* A second swap of the very same direct page cannot release its
+ * reader. Waiting here for the next GPU write also holds up the swap
+ * that could actually release it. Skip only the speculative wait. */
+static inline bool
+fb_repeat_direct(unsigned enabled, unsigned guard, enum fb_scan_role role, bool page,
+    bool direct, bool no_event, uint32_t previous, uint32_t current, uint32_t seed, uint32_t unlock)
+{
+	return enabled == 1 && guard == 2 && (role == FB_SAME || role == FB_NEXT) &&
+	       page && direct && no_event && previous && previous == current && seed == unlock;
+}
+
+/* Presenter-only trace. A recycled surface ID must also match the accepted
+ * fence on the current object. No pointers or references survive show(). */
+struct fb_pair {
+	uint64_t entered, used, written;
+	uint32_t sid, fence, swap;
+};
+struct fb_pairs {
+	struct fb_pair entries[8];
+	unsigned next;
+};
+
+static inline struct fb_pair *
+fb_pair_prior(struct fb_pairs *p, uint32_t sid, uint32_t fence)
+{
+	if (sid && fence) {
+		for (unsigned i = 0; i < 8; ++i) {
+			if (p->entries[i].sid == sid && p->entries[i].fence == fence) return &p->entries[i];
+		}
+	}
+	return NULL;
+}
+
+static inline void
+fb_pair_accept(struct fb_pairs *p, struct fb_pair current)
+{
+	if (!current.sid) return;
+	for (unsigned i = 0; i < 8; ++i) {
+		if (p->entries[i].sid == current.sid) {
+			p->entries[i] = current;
+			return;
+		}
+	}
+	p->entries[p->next++ % 8] = current;
+}
+
 static inline unsigned
 fb_submit_bucket(uint64_t us)
 {
