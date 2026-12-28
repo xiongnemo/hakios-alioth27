@@ -221,6 +221,8 @@ T:	graphics/arcturus/validation/patch_resources_test.cpp (run by the Arcturus Ma
 T:	graphics/arcturus/validation/patch_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/msaa_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/render_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/compute_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/link_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/texture_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/ubwc_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/tools/kernels/gpu_icb_draw.ll (input to compiler_test.cpp)

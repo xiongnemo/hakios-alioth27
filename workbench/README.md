@@ -377,6 +377,13 @@ kernel uptime in whole seconds, for example `metal_sg_at=315` to sample command
 buffers created from second 315 through 319 (exclusive). The engine buffers
 the observations in RAM and logs them with `sgE:` after a two-second grace period.
 
+The `apple3_limit_` tests under `graphics/arcturus/validation/` check both
+16,384-texel axes in `texture_test.cpp`, the packet fields for 512 threads
+and 16 KiB of shared memory in `compute_test.cpp`, and the linkage of 60
+fragment inputs and eight RGBA outputs in `link_test.cpp`. These inspect
+descriptors, command words and masks. System Check exercises the shader
+reads and the 32 bytes per sample on the device.
+
 The same target also runs `graphics/arcturus/validation/texture_test.cpp`.
 `xr_packed_rows_gpu_values_and_views` sweeps all 1,024 component codes in
 each public XR format, checks linear and extended sRGB views, row padding,
