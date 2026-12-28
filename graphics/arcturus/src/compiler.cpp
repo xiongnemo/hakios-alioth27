@@ -85,7 +85,7 @@ StageInScope::~StageInScope() { tStageIn = saved_; }
 
 #ifndef ARCTURUS_ENGINE_MESA
 
-std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool, bool, unsigned, unsigned, unsigned, std::string* why) {
+std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool, bool, unsigned, unsigned, unsigned, std::string* why, const PatchInputs*) {
     if (why) *why = "no patch vertex compiler in this build";
     return nullptr;
 }
@@ -95,7 +95,7 @@ std::unique_ptr<CompiledHull> compilePatchHull(bool, bool, bool, unsigned, unsig
     return nullptr;
 }
 
-std::unique_ptr<CompiledDomain> compilePatchDomain(const void*, size_t, const CompiledHull&, std::string* why, const FunctionConstants&) {
+std::unique_ptr<CompiledDomain> compilePatchDomain(const void*, size_t, const CompiledHull&, std::string* why, const FunctionConstants&, uint32_t) {
     if (why) *why = "no patch domain compiler in this build";
     return nullptr;
 }
@@ -1765,12 +1765,12 @@ bool hasCompiler() { return theCompiler() != nullptr; }
 
 // The vertex stage of a patch draw is driver-generated. VS and HS see the
 // same IBO table. Slot 0 is the factors, 1 two vec4s of draw parameters,
-// 2 the optional patch index buffer, followed by an interleaved control
-// point stream and optionally its indices. No readback of either index list.
+// 2 the optional patch index buffer, followed by control point streams
+// and optionally their common indices. No readback of either index list.
 // The first interface supports dense float4 attributes, or a procedural
 // domain shader which needs no attributes but still requires a VS->HS link.
 std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, unsigned indexBytes, unsigned points,
-                                                        unsigned attributes, std::string* why) {
+                                                        unsigned attributes, std::string* why, const PatchInputs* inputs) {
     if (!apple3() || a6xx::kChipId != 0x06050002u || !hasCompiler() || !points || points > 32 ||
         attributes > kMaxVertexAttributes || (indexBytes && indexBytes != 2 && indexBytes != 4)) {
         refuse(why, "unsupported patch control-point stream");
@@ -1784,8 +1784,13 @@ std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, u
     ralloc_steal(t.mem, t.nir);
     auto& info = t.nir->info;
     const unsigned stream = remap ? 3 : 2;
-    info.num_ssbos = stream + (attributes ? 1 + (indexBytes != 0) : 0);
-    air_resource slots[5]{};
+    const unsigned streams = inputs ? inputs->count : unsigned(attributes != 0);
+    if (streams > attributes || (attributes && !streams) || stream + streams + bool(indexBytes) > kMaxVertexBuffers) {
+        refuse(why, "too many patch input streams");
+        return nullptr;
+    }
+    info.num_ssbos = stream + streams + bool(indexBytes);
+    air_resource slots[kMaxVertexBuffers]{};
     t.info.resources = slots;
     t.info.num_resources = info.num_ssbos;
     for (unsigned i = 0; i < info.num_ssbos; ++i) {
@@ -1819,11 +1824,11 @@ std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, u
         if (indexBytes) {
             auto* offset = nir_imul_imm(&b, point, indexBytes);
             if (indexBytes == 2) offset = nir_iadd(&b, offset, nir_channel(&b, limits, 3));
-            auto* idx = load(stream + 1, offset, 1, indexBytes * 8);
+            auto* idx = load(stream + streams, offset, 1, indexBytes * 8);
             point = indexBytes == 2 ? nir_u2u32(&b, idx) : idx;
         }
         point = nir_bcsel(&b, nir_ult(&b, point, nir_channel(&b, limits, 1)), point, zero);
-        at = nir_imul(&b, point, nir_channel(&b, limits, 2));
+        at = inputs ? point : nir_imul(&b, point, nir_channel(&b, limits, 2));
     }
     for (unsigned i = 0; i < (attributes ? attributes : 1); ++i) {
         _nir_store_output_indices fields{};
@@ -1832,8 +1837,20 @@ std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, u
         fields.write_mask = 15;
         fields.io_semantics.location = VARYING_SLOT_VAR0 + i;
         fields.io_semantics.num_slots = 1;
-        auto* data = attributes ? load(stream, nir_iadd_imm(&b, at, i * 16), 4)
-                                : nir_vec4(&b, vertex, vertex, vertex, vertex);
+        nir_def* data;
+        if (!attributes) {
+            data = nir_vec4(&b, vertex, vertex, vertex, vertex);
+        } else if (inputs) {
+            const auto& a = inputs->attributes[i];
+            if (a.stream >= streams) {
+                refuse(why, "missing patch input stream");
+                return nullptr;
+            }
+            auto* base = nir_imul_imm(&b, at, inputs->streams[a.stream].stride);
+            data = load(stream + a.stream, nir_iadd_imm(&b, base, a.offset), 4);
+        } else {
+            data = load(stream, nir_iadd_imm(&b, at, i * 16), 4);
+        }
         _nir_build_store_output(&b, data, nir_imm_int(&b, 0), fields);
     }
     info.io_lowered = true;
@@ -2601,7 +2618,7 @@ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t si
 }
 
 std::unique_ptr<CompiledDomain> compilePatchDomain(const void* bitcode, size_t size, const CompiledHull& hull,
-                                                   std::string* why, const FunctionConstants& constants) {
+                                                   std::string* why, const FunctionConstants& constants, uint32_t iboBase) {
     if (!apple3() || a6xx::kChipId != 0x06050002u || !hasCompiler() || !bitcode || !size) {
         refuse(why, "a patch domain requires AIR and the A650 Apple3 trial");
         return nullptr;
@@ -2610,7 +2627,7 @@ std::unique_ptr<CompiledDomain> compilePatchDomain(const void* bitcode, size_t s
     // enough information to bind the HS to DS interface.
     Phases timer;
     auto d = std::make_unique<CompiledDomain>();
-    d->stage = compileStageOnce(timer, bitcode, size, why, constants, 0, nullptr, 1, d.get());
+    d->stage = compileStageOnce(timer, bitcode, size, why, constants, iboBase, nullptr, 1, d.get());
     if (!d->stage) return nullptr;
     if (d->controlPoints != hull.controlPoints || d->factorWords != hull.factorWords ||
         d->stage->stage.positionRegid == a6xx::kRegidNone || d->inputMapWords > hull.outputMap.size()) {
@@ -3094,7 +3111,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     switch (t.nir->info.stage) {
     case MESA_SHADER_VERTEX:
     case MESA_SHADER_FRAGMENT:
-    case MESA_SHADER_TESS_EVAL:   // a post-tessellation vertex function: compiled; no draw takes it (render.hpp: kStageTessEval)
+    case MESA_SHADER_TESS_EVAL:   // a post-tessellation vertex function (render.hpp: kStageTessEval)
         break;
     case MESA_SHADER_COMPUTE:
     case MESA_SHADER_KERNEL:
@@ -3123,7 +3140,13 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     // a fragment stage's device buffers past the vertex stage's in the one IBO table: every SSBO index the front end
     // emitted plus IBO_BASE, and ir3's count of them (num_ssbos, the table's extent) as far again
-    if (iboBase != 0 && t.nir->info.stage == MESA_SHADER_FRAGMENT && t.nir->info.num_ssbos != 0) {
+    if (iboBase != 0 && (domain || t.nir->info.stage == MESA_SHADER_FRAGMENT) && t.nir->info.num_ssbos != 0) {
+        // A patch puts the generated VS and HS first, then the domain,
+        // then the FS. Retain the original Metal indices in reflection.
+        if (domain && (iboBase > kMaxVertexBuffers || t.nir->info.num_ssbos > kMaxVertexBuffers - iboBase)) {
+            refuse(why, "the shared graphics device buffer table exceeds 31 descriptors");
+            return nullptr;
+        }
         nir_shader_intrinsics_pass(t.nir, shiftSsbo, nir_metadata_control_flow, &iboBase);
         t.nir->info.num_ssbos += iboBase;
         out->iboBase = iboBase;

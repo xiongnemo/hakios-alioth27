@@ -379,6 +379,7 @@ bool FakeGpu::loadState(uint32_t opcode, const uint32_t* p, uint32_t count) {
         break;
     case SB6_HS_SHADER:
     case SB6_DS_SHADER:
+    case SB6_DS_TEX:
         if (opcode != CP_LOAD_STATE6_GEOM) {
             fault(std::string(op) + text(" for state block %llu: hull and domain programs require a geometry load", block));
             return false;
@@ -434,9 +435,9 @@ bool FakeGpu::loadState(uint32_t opcode, const uint32_t* p, uint32_t count) {
     // bytes), ST6_CONSTANTS a vec4, ST6_IBO a 64-byte descriptor; in a texture block ST6_SHADER is a 16-byte sampler
     // descriptor and ST6_CONSTANTS a 64-byte texture descriptor (Gallium's fd6_texture.cc:593-687 is the only reading of
     // the block's two types, and nothing else may be loaded into it)
-    bool texBlock = block == SB6_CS_TEX || block == SB6_VS_TEX || block == SB6_FS_TEX;
+    bool texBlock = block == SB6_CS_TEX || block == SB6_VS_TEX || block == SB6_DS_TEX || block == SB6_FS_TEX;
     if (texBlock && type != ST6_SHADER && type != ST6_CONSTANTS) {
-        fault(text("a load of type %llu into the ", type) + stage + " texture block (SB6_" + (xs == nullptr ? "CS" : xs == &vs_ ? "VS" : "FS") +
+        fault(text("a load of type %llu into the ", type) + stage + " texture block (SB6_" + (xs == nullptr ? "CS" : xs == &vs_ ? "VS" : xs == &ds_ ? "DS" : "FS") +
               "_TEX): not samplers (ST6_SHADER) or textures (ST6_CONSTANTS)");
         return false;
     }
@@ -527,7 +528,7 @@ bool FakeGpu::loadState(uint32_t opcode, const uint32_t* p, uint32_t count) {
 
 // The IBO descriptors at TABLE, NIBO of them, as a dispatch's and a draw's are judged: each a buffer view whose
 // elements lie inside a buffer or a 2D image check2d takes, never all zeros.
-bool FakeGpu::checkIboDescriptors(uint64_t table, uint32_t nibo) {
+bool FakeGpu::checkIboDescriptors(uint64_t table, uint32_t nibo, std::vector<uint64_t>* bases) {
     using namespace a6xx;
     const uint8_t* bytes = at(table, uint64_t(nibo) * 64);
     if (table % kSpCsTexConstAlign != 0 || bytes == nullptr) {
@@ -559,6 +560,7 @@ bool FakeGpu::checkIboDescriptors(uint64_t table, uint32_t nibo) {
         uint64_t base = (d[4] & A6XX_TEX_CONST_4_BASE_LO__MASK) |
                         uint64_t(fieldOf(d[5], A6XX_TEX_CONST_5_BASE_HI__MASK, A6XX_TEX_CONST_5_BASE_HI__SHIFT)) << 32;
         uint64_t start = 4ull * fieldOf(d[2], A6XX_TEX_CONST_2_STARTOFFSETTEXELS__MASK, A6XX_TEX_CONST_2_STARTOFFSETTEXELS__SHIFT);
+        if (bases) bases->push_back(base + start);
         if (elements == 0 || at(base + start, 4 * elements) == nullptr) {
             fault(text("IBO %llu: %llu elements at %#llx: outside every buffer", i, elements, base + start));
             return false;
@@ -1825,7 +1827,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     // The VS's the same (fd6_texture.cc's VS_TEX: SB6_VS_TEX, SP_VS_TEX_*, SP_VS_CONFIG), judged by the one rule.
     auto stageTextures = [&](const char* label, const StageLoads& xs, uint32_t countReg, uint32_t constReg, uint32_t sampReg, uint32_t configReg,
                              uint32_t* count, uint32_t* sampCount, uint64_t* constAt) {
-        const std::string L = label, U = L == "FS" ? "FS" : "VS";
+        const std::string L = label, U = label;
         if (written_.count(countReg) == 0) {
             fault("SP_" + U + "_TEX_COUNT not written in this submission: the draw would sample the last owner's texture table");
             return false;
@@ -1887,7 +1889,9 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     if (!stageTextures("FS", fs_, REG_A6XX_SP_FS_TEX_COUNT, REG_A6XX_SP_FS_TEX_CONST, REG_A6XX_SP_FS_TEX_SAMP, REG_A6XX_SP_FS_CONFIG, &d.fsTextureCount,
                        &d.fsSamplerCount, &d.fsTexConst) ||
         !stageTextures("VS", vs_, REG_A6XX_SP_VS_TEX_COUNT, REG_A6XX_SP_VS_TEX_CONST, REG_A6XX_SP_VS_TEX_SAMP, REG_A6XX_SP_VS_CONFIG, &d.vsTextureCount,
-                       &d.vsSamplerCount, &d.vsTexConst)) {
+                       &d.vsSamplerCount, &d.vsTexConst) ||
+        (patch && !stageTextures("DS", ds_, REG_A6XX_SP_DS_TEX_COUNT, REG_A6XX_SP_DS_TEX_CONST, REG_A6XX_SP_DS_TEX_SAMP, REG_A6XX_SP_DS_CONFIG,
+                                 &d.dsTextureCount, &d.dsSamplerCount, &d.dsTexConst))) {
         return false;
     }
     // in a tile, no texture over a target's memory: what the draws before it wrote is in GMEM, and memory holds the
@@ -1945,12 +1949,13 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     }
     // the UBO descriptors each stage loaded: every one names memory inside a buffer for the size it says (an ldc past
     // a descriptor's size reads zeros; past the memory it would read whatever is there)
-    for (const StageLoads* xs : {&vs_, &fs_}) {
+    for (const StageLoads* xs : {&vs_, &fs_, &ds_}) {
+        if (xs == &ds_ && !patch) continue;
         for (size_t u = 0; u < xs->ubos.size(); u++) {
             const UboDescriptor& ub = xs->ubos[u];
             if (ub.base == 0 && ub.vec4s == 0) continue;
             if (ub.vec4s == 0 || at(ub.base, uint64_t(ub.vec4s) * 16) == nullptr || ub.base % 4 != 0) {
-                fault(text("UBO descriptor %llu of the ", u) + (xs == &vs_ ? "vertex" : "fragment") +
+                fault(text("UBO descriptor %llu of the ", u) + (xs == &vs_ ? "vertex" : xs == &ds_ ? "domain" : "fragment") +
                       text(" stage: %llu vec4 at %#llx, empty, misaligned or outside every buffer", ub.vec4s, ub.base));
                 return false;
             }
@@ -1959,9 +1964,11 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     // the 3D IBO table: SP_IBO_COUNT descriptors loaded from where SP_IBO points, each judged as a dispatch's are; neither
     // stage naming more IBOs in SP_xS_CONFIG.NIBO than the table holds
     d.gfxIbos = reg(REG_A6XX_SP_IBO_COUNT);
-    for (uint32_t r : {REG_A6XX_SP_VS_CONFIG, REG_A6XX_SP_FS_CONFIG}) {
+    for (uint32_t r : {REG_A6XX_SP_VS_CONFIG, REG_A6XX_SP_FS_CONFIG, REG_A6XX_SP_HS_CONFIG, REG_A6XX_SP_DS_CONFIG}) {
+        if (!patch && (r == REG_A6XX_SP_HS_CONFIG || r == REG_A6XX_SP_DS_CONFIG)) continue;
         if (fieldOf(reg(r), A6XX_SP_CS_CONFIG_NIBO__MASK, A6XX_SP_CS_CONFIG_NIBO__SHIFT) > d.gfxIbos) {
-            fault(std::string(r == REG_A6XX_SP_VS_CONFIG ? "SP_VS_CONFIG" : "SP_FS_CONFIG") + text(" names more IBOs than SP_IBO_COUNT's %llu", d.gfxIbos));
+            fault(std::string(r == REG_A6XX_SP_VS_CONFIG ? "SP_VS_CONFIG" : r == REG_A6XX_SP_DS_CONFIG ? "SP_DS_CONFIG" :
+                              r == REG_A6XX_SP_HS_CONFIG ? "SP_HS_CONFIG" : "SP_FS_CONFIG") + text(" names more IBOs than SP_IBO_COUNT's %llu", d.gfxIbos));
             return false;
         }
     }
@@ -1971,11 +1978,12 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             fault("the 3D IBO descriptors were not loaded into SB6_IBO from where SP_IBO points, or not as many as SP_IBO_COUNT says");
             return false;
         }
-        if (!checkIboDescriptors(table, d.gfxIbos)) {
+        if (!checkIboDescriptors(table, d.gfxIbos, patch ? &d.patchIboBases : nullptr)) {
             return false;
         }
     }
     d.vsUbos = uint32_t(vs_.ubos.size());
+    if (patch) for (const auto& u : ds_.ubos) d.dsUboBases.push_back(u.base);
     d.fsUbos = uint32_t(fs_.ubos.size());
     // the depth: none, or a DEPTH6_32 buffer laid out as texture.cpp lays a Depth32Float texture (TILE6_3: 4096-aligned,
     // the pitch a multiple of 256 bytes holding the window's width, the window's rows counted to 16 inside a buffer),
@@ -2254,6 +2262,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     drawsWithoutCacheFlush_++;
     samples_ += uint64_t(d.numIndices) * d.numInstances;
     d.vsConsts = vs_.consts;
+    if (patch) d.dsConsts = ds_.consts;
     d.fsConsts = fs_.consts;
     stats_.lastDraw = d;
     // (each draw loads its stages' constants itself -- CP_LOAD_STATE6 is a command, never left out as a register write

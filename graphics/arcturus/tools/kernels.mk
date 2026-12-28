@@ -121,6 +121,7 @@ DRIVER_LL       += tools/kernels/apple3_arrays.ll
 DRIVER_LL       += tools/kernels/apple3_array_direct.ll tools/kernels/apple3_array_set.ll
 DRIVER_LL       += tools/kernels/tri_cshadow_fs.ll
 DRIVER_LL       += tools/kernels/apple3_patch.ll tools/kernels/apple3_patch_quad.ll
+DRIVER_LL       += tools/kernels/apple3_patch_resources.ll tools/kernels/apple3_patch_fs.ll
 DRIVER_LL       += tools/kernels/tri_gather_shadow_fs.ll
 KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL) $(DRIVER_LL),$(KERNEL_LL)))
 

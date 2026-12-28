@@ -282,6 +282,7 @@ enum a6xx_reduction_mode : uint32_t {
 // CP_LOAD_STATE6: what is loaded, from where, and for which stage
 enum a6xx_state_block : uint32_t {
     SB6_VS_TEX = 0,                // adreno_pm4.xml.h:405
+    SB6_DS_TEX = 2,                // adreno_pm4.xml.h:407
     SB6_FS_TEX = 4,                // adreno_pm4.xml.h:409
     SB6_CS_TEX = 5,                // adreno_pm4.xml.h:410  compute textures and samplers
     SB6_HS_SHADER = 9,             // adreno_pm4.xml.h:412
@@ -3452,6 +3453,9 @@ constexpr uint32_t A6XX_SP_GS_CONFIG_NIBO(uint32_t v) {
 }
 
 // the VS's texture and sampler tables (64-bit each): step two
+inline constexpr uint32_t REG_A6XX_SP_DS_TEX_COUNT = 0xa862;                                // a6xx.xml.h:8491
+inline constexpr uint32_t REG_A6XX_SP_DS_TEX_SAMP = 0xa8a4;                                 // a6xx.xml.h:8731
+inline constexpr uint32_t REG_A6XX_SP_DS_TEX_CONST = 0xa8ac;                                // a6xx.xml.h:8743
 inline constexpr uint32_t REG_A6XX_SP_VS_TEX_SAMP = 0xa8a0;                                 // a6xx.xml.h:8725
 inline constexpr uint32_t REG_A6XX_SP_VS_TEX_CONST = 0xa8a8;                                // a6xx.xml.h:8737
 

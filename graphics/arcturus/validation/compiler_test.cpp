@@ -3487,7 +3487,7 @@ TEST(apple3_draw_patches_reaches_the_packet_decoder_with_and_without_binning) {
         const auto bc = bitcodeOf(quad ? "apple3_patch_quad" : "apple3_patch");
         const unsigned points = quad ? 4 : 3;
         arcturus_engine_patch_pipeline layout{quad ? 2u : 1u, points, quad ? 2u : 0u, 0, quad ? 32u : 0u,
-                                              quad ? 2u : 0u, 3, 16, 1, quad ? 3u : 1u, 1};
+                                              quad ? 2u : 0u, 3, 16, 1, quad ? 3u : 1u, 1, {}};
         auto make = [&] { return arcturus_engine_program_new_patches(bc.data(), bc.size(), nullptr, 0, fs.data(),
                                                                     fs.size(), nullptr, 0, &layout, 70, 1); };
         compilerSetApple3(false);
@@ -3544,6 +3544,9 @@ TEST(apple3_draw_patches_reaches_the_packet_decoder_with_and_without_binning) {
             arcturus_engine_cb_wait(cb);
             CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
             if (*arcturus_engine_cb_error(cb)) std::printf("patch packet: %s\n", arcturus_engine_cb_error(cb));
+            unsigned tiled = 0;
+            arcturus_engine_cb_gmem_counts(cb, &tiled, nullptr);
+            CHECK_EQ(tiled, tiles ? 1u : 0u);  // the preceding ordinary draw can still use GMEM
             arcturus_engine_cb_free(cb);
         }
         arcturus_engine_queue_set_deferred(q, 0);

@@ -5657,7 +5657,6 @@ hm_patch_descriptor(MTLRenderPipelineDescriptor *d, struct arcturus_engine_patch
 	    [domain patchControlPointCount] < 1 || [domain patchControlPointCount] > 32)
 		return @"a patch function must declare 1 to 32 control points";
 	if ([d supportIndirectCommandBuffers]) return @"indirect command buffers cannot encode patches";
-	if ([d rasterSampleCount] != 1) return @"multisampled patch draws are not served";
 	if ([d tessellationFactorFormat] != MTLTessellationFactorFormatHalf ||
 	    [d tessellationFactorStepFunction] > MTLTessellationFactorStepFunctionPerPatchAndPerInstance ||
 	    [d tessellationPartitionMode] > MTLTessellationPartitionModeFractionalEven ||
@@ -5683,19 +5682,17 @@ hm_patch_descriptor(MTLRenderPipelineDescriptor *d, struct arcturus_engine_patch
 	for (unsigned i = 0; i < HM_MAX_VERTEX_ATTRIBUTES; ++i) {
 		MTLVertexAttributeDescriptor *a = [[vd attributes] objectAtIndexedSubscript:i];
 		if ([a format] == MTLVertexFormatInvalid) continue;
-		if (i != p->attributes || [a format] != MTLVertexFormatFloat4 || [a offset] != i * 16 ||
-		    [a bufferIndex] >= HM_MAX_BUFFERS || (i && [a bufferIndex] != p->vertex_buffer))
-			return @"patch attributes must be consecutive float4s from attribute and offset zero in one buffer";
-		p->vertex_buffer = (unsigned)[a bufferIndex];
+		if (i != p->attributes || [a format] != MTLVertexFormatFloat4 || [a bufferIndex] >= HM_MAX_BUFFERS)
+			return @"patch attributes must be consecutive float4s starting at location zero";
+		MTLVertexBufferLayoutDescriptor *layout = [[vd layouts] objectAtIndexedSubscript:[a bufferIndex]];
+		if ([layout stepFunction] != MTLVertexStepFunctionPerPatchControlPoint || [layout stepRate] != 1 ||
+		    [layout stride] < 16 || [layout stride] > UINT32_MAX || [a offset] > [layout stride] - 16 ||
+		    (([a offset] | [layout stride]) & 3))
+			return @"patch input needs word-aligned float4s inside a fixed stride per control point";
+		p->inputs[i] = (struct arcturus_engine_patch_attribute){(unsigned)[a bufferIndex], (unsigned)[layout stride], (unsigned)[a offset]};
 		p->attributes++;
 	}
-	if (p->attributes) {
-		MTLVertexBufferLayoutDescriptor *layout = [[vd layouts] objectAtIndexedSubscript:p->vertex_buffer];
-		if ([layout stepFunction] != MTLVertexStepFunctionPerPatchControlPoint || [layout stepRate] != 1 ||
-		    [layout stride] < p->attributes * 16 || [layout stride] > UINT32_MAX || ([layout stride] & 3))
-			return @"patch input needs a fixed, word-aligned stride and one record per control point";
-		p->vertex_stride = (unsigned)[layout stride];
-	} else if (p->index_bytes) {
+	if (!p->attributes && p->index_bytes) {
 		return @"indexed control points require a vertex stream";
 	}
 	return nil;
@@ -5924,6 +5921,8 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	NSString *why = [self hakiosRenderPipelineWhy:descriptor];
 	struct arcturus_engine_patch_pipeline patch = {0};
 	if (!why && hm_apple3_enabled()) why = hm_patch_descriptor(descriptor, &patch);
+	if (!why && patch.patch_type && !hm_supports_samples(_hmMaxSamples, [descriptor rasterSampleCount]))
+		why = @"the requested patch sample count exceeds this device's configured limit";
 	id vs, fs;
 	NSData *vsAir, *fsAir;
 	arcturus_engine_program *program;
@@ -14254,7 +14253,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	}
 	/* Validate before a deferred recorder can consume the load action. A rejected first draw still
 	 * owes the clear at -endEncoding, and a later valid draw can spend it as usual. */
-	if ((!patch && arcturus_engine_program_check_offsets(program, 0, _vsBufPtr, _vsOffsets, _vsHighest) != 0) ||
+	if (arcturus_engine_program_check_offsets(program, 0, _vsBufPtr, _vsOffsets, _vsHighest) != 0 ||
 	    arcturus_engine_program_check_offsets(program, 1, _fsBufPtr, _fsOffsets, _fsHighest) != 0) {
 		hm_print("refused: a draw of %s: %s\n", arcturus_engine_program_name(program), arcturus_engine_error());
 		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
@@ -14497,10 +14496,13 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_fail(cb, "missing tessellation factors, foreign indices or mismatched control point indexing");
 		return;
 	}
-	if (p->attributes && (p->vertex_buffer >= _vsHighest || !_vsBufPtr[p->vertex_buffer] ||
-	    [(id<MTLBuffer>)_vsBuffers[p->vertex_buffer] device] != [self device] || _pass.vertex.strides[p->vertex_buffer])) {
-		arcturus_engine_cb_fail(cb, "patch input needs a bound control point buffer of this device and a fixed stride");
-		return;
+	for (unsigned i = 0; i < p->attributes; ++i) {
+		const unsigned slot = p->inputs[i].buffer;
+		if (slot >= _vsHighest || !_vsBufPtr[slot] || [(id<MTLBuffer>)_vsBuffers[slot] device] != [self device] ||
+		    _pass.vertex.strides[slot]) {
+			arcturus_engine_cb_fail(cb, "patch input needs bound control point buffers of this device and fixed strides");
+			return;
+		}
 	}
 	struct arcturus_engine_patch_draw patch = {
 		.factors = [_patchFactors hakiosBuffer], .factor_offset = _patchOffset, .instance_stride = _patchStride,

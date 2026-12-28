@@ -216,6 +216,7 @@ struct arcturus_engine_sampler {
 struct arcturus_engine_program {
     struct Patches {
         arcturus_engine_patch_pipeline layout{};
+        PatchInputs inputs{};
         std::shared_ptr<CompiledProgram> remapped;   // the same descriptor with a patch index stream
     };
     std::shared_ptr<Patches> patches;
@@ -411,7 +412,10 @@ arcturus_engine_device* arcturus_engine_open(void) {
     return nullptr;
 }
 
-arcturus_engine_device* arcturus_engine_open_fake(void) { return deviceOn(std::make_unique<FakeGpu>(true)); }
+arcturus_engine_device* arcturus_engine_open_fake(void) {
+    FakeGpu* inspector;
+    return openFakeDevice(inspector);
+}
 
 void arcturus_engine_close(arcturus_engine_device* d) { delete d; }
 
@@ -1781,9 +1785,9 @@ arcturus_engine_program* arcturus_engine_program_new_patches(const void* vsBitco
         return nullptr;
     }
     const auto& l = *layout;
-    if (samples != 1 || (l.patch_type != 1 && l.patch_type != 2) || !l.points || l.points > 32 ||
+    if ((samples != 1 && samples != 2 && samples != 4) || (l.patch_type != 1 && l.patch_type != 2) || !l.points || l.points > 32 ||
         l.attributes > kMaxVertexAttributes || l.vertex_buffer >= kMaxVertexBuffers ||
-        l.vertex_stride < 16 * l.attributes || (l.vertex_stride & 3) || (!l.attributes && (l.vertex_stride || l.index_bytes)) ||
+        (!l.attributes && (l.vertex_stride || l.index_bytes)) ||
         (l.index_bytes && l.index_bytes != 2 && l.index_bytes != 4) || l.factor_step > 3 || l.scale_enabled > 1 ||
         !l.maximum || l.maximum > 16 || l.partition > 3 || l.winding > 1) {
         failed("unsupported Apple3 patch layout, tessellation factors or sample count");
@@ -1797,6 +1801,26 @@ arcturus_engine_program* arcturus_engine_program_new_patches(const void* vsBitco
     result->color = colorPixelFormat;
     result->patches = std::make_shared<arcturus_engine_program::Patches>();
     result->patches->layout = l;
+    auto& inputs = result->patches->inputs;
+    for (unsigned i = 0; i < l.attributes; ++i) {
+        const auto a = l.vertex_stride ? arcturus_engine_patch_attribute{l.vertex_buffer, l.vertex_stride, 16 * i} : l.inputs[i];
+        if (a.buffer >= kMaxVertexBuffers || a.stride < 16 || a.offset > a.stride - 16 || ((a.offset | a.stride) & 3)) {
+            failed("a patch attribute needs a word-aligned float4 inside its control point stride");
+            return nullptr;
+        }
+        unsigned slot = 0;
+        while (slot < inputs.count && inputs.streams[slot].buffer != a.buffer) ++slot;
+        auto& stream = inputs.streams[slot];
+        if (slot == inputs.count) {
+            stream = {a.buffer, a.stride, 0};
+            ++inputs.count;
+        } else if (stream.stride != a.stride) {
+            failed("patch attributes in the same buffer need the same stride");
+            return nullptr;
+        }
+        stream.bytes = std::max(stream.bytes, a.offset + 16);
+        inputs.attributes[i] = {slot, a.offset};
+    }
     std::string why;
     for (bool remap : {false, true}) {
         auto stages = std::make_shared<PatchProgram>();
@@ -1805,24 +1829,33 @@ arcturus_engine_program* arcturus_engine_program_new_patches(const void* vsBitco
         stages->attributes = l.attributes;
         stages->partition = l.partition;
         stages->winding = l.winding;
-        stages->vertex = compilePatchVertex(stages->quad, remap, l.index_bytes, l.points, l.attributes, &why);
+        stages->vertex = compilePatchVertex(stages->quad, remap, l.index_bytes, l.points, l.attributes, &why, &inputs);
         if (!stages->vertex) { failed(why); return nullptr; }
         stages->hull = compilePatchHull(stages->quad, remap, l.partition == 0, l.points, std::max(1u, l.attributes), &why);
         if (!stages->hull) { failed(why); return nullptr; }
-        stages->domain = compilePatchDomain(vsBitcode, vsSize, *stages->hull, &why, constantsOf(vsConstants, vsCount));
+        const unsigned prefix = 2 + remap + inputs.count + (l.index_bytes != 0);
+        stages->domain = compilePatchDomain(vsBitcode, vsSize, *stages->hull, &why, constantsOf(vsConstants, vsCount), prefix);
         if (!stages->domain) { failed(why); return nullptr; }
         const CompiledStage& domain = *stages->domain->stage;
         const Kernel& dk = domain.stage.k;
-        if ((!l.attributes && stages->domain->inputMapWords) || !domain.resources.empty() || dk.numTextureSlots ||
-            dk.numIbos || dk.numSsbos || dk.numUbos || dk.numUboRanges || dk.numSamp || dk.pvtmemSize) {
-            failed("the patch domain needs control point data or resources outside its layout");
+        if ((!l.attributes && stages->domain->inputMapWords) || dk.numIbos > dk.numSsbos || dk.numSsbos > kMaxVertexBuffers ||
+            dk.pvtmemSize || dk.driverParamsOffsetVec4 >= 0 || domain.writesMemory) {
+            failed("unsupported patch control inputs, domain storage, driver parameters or writes");
             return nullptr;
+        }
+        for (const auto& r : domain.resources) {
+            if (r.argbufSet != ~0u || r.kind == Resource::kImage || r.kind == Resource::kThreadgroupBuffer) {
+                failed("a patch domain accepts direct read-only resources");
+                return nullptr;
+            }
         }
 
         // The primitive assembly sees the generated VS, but the linker
         // must match the domain's outputs to the FS by their Metal names.
         auto vs = std::make_shared<CompiledStage>();
         vs->name = domain.name;
+        vs->resources = domain.resources;
+        vs->inlineSamplers = domain.inlineSamplers;
         vs->varyingNames = domain.varyingNames;
         vs->varyingSpans = domain.varyingSpans;
         vs->stage = domain.stage;
@@ -1831,12 +1864,13 @@ arcturus_engine_program* arcturus_engine_program_new_patches(const void* vsBitco
         // The HS reads the leading descriptors even for a procedural
         // patch whose VS uses no buffers. Reserve them before relocating
         // the FS and expose them to the draw's common IBO table.
-        vs->stage.k.numSsbos = std::max(vs->stage.k.numSsbos, stages->hull->kernel.numSsbos);
+        vs->stage.k.numSsbos = prefix;
         vs->stage.numInputs = vs->stage.numAttributes = 0;
         vs->stage.vertexIdRegid = stages->vertex->vertexRegid;
         vs->stage.instanceIdRegid = a6xx::kRegidNone;
         vs->writesMemory = false;
-        auto fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), vs->stage.k.numSsbos, nullptr, 1);
+        auto fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount),
+                               std::max(prefix, dk.numSsbos), nullptr, samples);
         if (!fs) { failed(why); return nullptr; }
         if (vs->stage.k.constlen + stages->hull->kernel.constlen + dk.constlen + fs->stage.k.constlen > 512 ||
             fs->stage.k.numSsbos > kMaxVertexBuffers) {
@@ -1847,6 +1881,7 @@ arcturus_engine_program* arcturus_engine_program_new_patches(const void* vsBitco
         if (!linked) { failed(why); return nullptr; }
         linked->patch = std::move(stages);
         linked->program.patch = linked->patch.get();
+        linked->program.samples = samples;
         (remap ? result->patches->remapped : result->program) = std::move(linked);
     }
     return result.release();
@@ -2057,8 +2092,8 @@ void arcturus_engine_program_set_blend(arcturus_engine_program* p, int enabled, 
 }
 
 int arcturus_engine_program_set_samples(arcturus_engine_program* p, unsigned samples) {
-    if (p->patches && samples != 1) {
-        failed("only single-sample tessellation is served");
+    if (p->patches && samples != p->program->program.samples) {
+        failed("a patch pipeline must keep the sample count both fragment variants were compiled for");
         return -1;
     }
     if (samples != 1 && samples != 2 && samples != 4) {
@@ -2214,7 +2249,8 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
                arcturus_engine_buffer* indexBuffer, unsigned indexType, uint64_t indexOffset, int baseVertex, unsigned baseInstance,
                arcturus_engine_buffer* const* vsBuffers, const uint64_t* vsOffsets, unsigned vsCount, arcturus_engine_buffer* const* fsBuffers,
                const uint64_t* fsOffsets, unsigned fsCount, arcturus_engine_texture* const* fsTextures, unsigned fsTextureCount,
-               arcturus_engine_sampler* const* fsSamplers, unsigned fsSamplerCount, Buffer* patchScratch = nullptr) {
+               arcturus_engine_sampler* const* fsSamplers, unsigned fsSamplerCount, Buffer* patchScratch = nullptr,
+               const Bindings* patchInputs = nullptr) {
     // an indirect draw's words in place of the counts (arcturus_engine_cb_set_indirect): taken first, so that this draw
     // alone has them whether it is drawn or refused
     const uint64_t selection = cb->nextSelection;
@@ -2293,6 +2329,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
     }
     Draw d;
     d.patchScratch = patchScratch;
+    d.patchInputs = patchInputs;
     d.passSelection = selection;
     d.primitive = Primitive(primitive);
     d.vertexStart = vertexStart;
@@ -2436,6 +2473,17 @@ int arcturus_engine_cb_draw_patches(arcturus_engine_cb* cb, arcturus_engine_prog
         return -1;
     }
     if (!draw->count || !draw->instances) return 0;
+    if (arcturus_engine_program_check_offsets(p, 0, vsBuffers, vsOffsets, vsCount) ||
+        arcturus_engine_program_check_offsets(p, 1, fsBuffers, fsOffsets, fsCount)) return -1;
+    for (const auto& r : p->program->vs->resources) {
+        if (r.kind != Resource::kDeviceBuffer && r.kind != Resource::kConstantBuffer) continue;
+        auto* b = vsBuffers && r.index < vsCount ? vsBuffers[r.index] : nullptr;
+        const uint64_t offset = vsOffsets && b ? vsOffsets[r.index] : 0;
+        if (!b || !b->buffer || (offset & 3) || offset >= b->buffer->length() || r.sizeBytes > b->buffer->length() - offset) {
+            failed("missing, misaligned or short patch domain buffer " + std::to_string(r.index));
+            return -1;
+        }
+    }
     if (deferring(cb)) {
         // The caller's draw and all three handles may be gone before
         // recording. Retain their buffers, never copy the streams.
@@ -2476,7 +2524,6 @@ int arcturus_engine_cb_draw_patches(arcturus_engine_cb* cb, arcturus_engine_prog
     batch.points = l.points;
     batch.attributes = l.attributes;
     batch.indexBytes = l.index_bytes;
-    batch.vertexStride = l.vertex_stride;
     batch.factorStep = l.factor_step;
     batch.maximum = l.maximum;
     batch.scale = draw->scale;
@@ -2488,8 +2535,27 @@ int arcturus_engine_cb_draw_patches(arcturus_engine_cb* cb, arcturus_engine_prog
     batch.factors = range(draw->factors, draw->factor_offset);
     batch.patchIndices = range(draw->patch_indices, draw->patch_offset);
     batch.controlIndices = range(draw->control_indices, draw->control_offset);
-    if (l.attributes && l.vertex_buffer < vsCount && vsBuffers)
-        batch.vertices = range(vsBuffers[l.vertex_buffer], vsOffsets ? vsOffsets[l.vertex_buffer] : 0);
+    // One control point index selects all attributes. Bound it in the
+    // shader by the shortest stream, including the last attribute's end.
+    const auto& inputs = p->patches->inputs;
+    uint64_t limit = UINT64_MAX;
+    for (unsigned i = 0; i < inputs.count; ++i) {
+        const auto& input = inputs.streams[i];
+        const unsigned slot = input.buffer;
+        const auto r = vsBuffers && slot < vsCount ? range(vsBuffers[slot], vsOffsets ? vsOffsets[slot] : 0) : PatchRange{};
+        if (pass->vertex.strides[slot] || (r.offset & 3) || r.offset > r.length || r.length - r.offset < input.bytes ||
+            r.length - r.offset > UINT32_MAX) {
+            failed("short, misaligned or variable-stride control point buffer " + std::to_string(slot));
+            return -1;
+        }
+        const uint64_t points = 1 + (r.length - r.offset - input.bytes) / input.stride;
+        if (points < limit) {
+            limit = points;
+            batch.vertices = r;
+            batch.vertexStride = input.stride;
+            batch.vertexSpan = input.bytes;
+        }
+    }
     PatchStreams streams{};
     if (!patchStreams(batch, 0, 16, streams)) {
         failed("invalid tessellation scale, factors, indices or control point range");
@@ -2536,15 +2602,18 @@ int arcturus_engine_cb_draw_patches(arcturus_engine_cb* cb, arcturus_engine_prog
     // slot 2 and shifts both the control data and the FS table by one.
     arcturus_engine_program variant = *p;
     if (batch.remap) variant.program = p->patches->remapped;
-    arcturus_engine_buffer* buffers[5] = {draw->factors, &memory.parameters};
-    uint64_t offsets[5] = {streams.factors, parameters};
-    unsigned n = 2;
+    Bindings generated;
     auto bind = [&](arcturus_engine_buffer* buffer, uint64_t offset) {
-        buffers[n] = buffer;
-        offsets[n++] = offset;
+        generated.buffers.push_back({buffer->buffer.get(), offset});
+        cb->cb->keep(buffer->buffer);
     };
+    bind(draw->factors, streams.factors);
+    bind(&memory.parameters, parameters);
     if (batch.remap) bind(draw->patch_indices, streams.patchIndices);
-    if (l.attributes) bind(vsBuffers[l.vertex_buffer], batch.vertices.offset);
+    for (unsigned i = 0; i < inputs.count; ++i) {
+        const unsigned slot = inputs.streams[i].buffer;
+        bind(vsBuffers[slot], vsOffsets ? vsOffsets[slot] : 0);
+    }
     if (l.index_bytes) bind(draw->control_indices, control);
 
     // The factor descriptor is rebased per instance, all other bindings
@@ -2557,14 +2626,14 @@ int arcturus_engine_cb_draw_patches(arcturus_engine_cb* cb, arcturus_engine_prog
                 failed("invalid tessellation instance range");
                 return -1;
             }
-            offsets[0] = streams.factors;
+            generated.buffers[0].offset = streams.factors;
             rp.load_action = rp.depth_load_action = rp.stencil_load_action = 1;
             for (auto& target : rp.more) target.load_action = 1;
             rp.visibility_reset = 0;
         }
         if (drawCommon(cb, &variant, &rp, viewport, scissor, unsigned(Primitive::kTriangle), 0, streams.vertexCount, 1,
-                       nullptr, 0, 0, 0, streams.instance, buffers, offsets, n, fsBuffers, fsOffsets, fsCount,
-                       fsTextures, fsTextureCount, fsSamplers, fsSamplerCount, memory.scratch.get()) != 0) return -1;
+                       nullptr, 0, 0, 0, streams.instance, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount,
+                       fsTextures, fsTextureCount, fsSamplers, fsSamplerCount, memory.scratch.get(), &generated) != 0) return -1;
     }
     return 0;
 }
@@ -2745,6 +2814,12 @@ int64_t arcturus_engine_cb_gpu_nanoseconds(arcturus_engine_cb* cb) {
 }
 
 }  // extern "C"
+
+arcturus_engine_device* arcturus::engine::openFakeDevice(FakeGpu*& inspector) {
+    auto gpu = std::make_unique<FakeGpu>(true);
+    inspector = gpu.get();
+    return deviceOn(std::move(gpu));
+}
 
 int arcturus_engine_draw_changed(uint32_t* regs, uint32_t* counts, int n) {
     namespace d = arcturus::engine::drawstats;

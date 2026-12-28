@@ -389,6 +389,7 @@ struct Draw {
     bool visibilityReset = false;
     uint64_t passSelection = 0;                   // optional pass log only, never used for encoding
     uint16_t vertexStrides[kMaxVertexBuffers] = {};  // snapshot by buffer index. Zero means no stride was supplied.
+    const Bindings* patchInputs = nullptr;    // generated VS/HS buffers, borrowed during draw()
     Buffer* patchScratch = nullptr;            // factor + parameter rings, private to the command buffer
     uint64_t patchHull = 0, patchDomain = 0;    // GPU addresses for the two additional stages
     bool allowSignedBase = false;               // direct indexed draws may use the signed VFD base, including INT32_MIN

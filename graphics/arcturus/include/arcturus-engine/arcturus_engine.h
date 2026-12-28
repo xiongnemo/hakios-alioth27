@@ -389,10 +389,16 @@ arcturus_engine_program *arcturus_engine_program_new_bitcode_samples(const void 
     const arcturus_engine_constant *fs_constants, unsigned fs_count, const arcturus_engine_linked *linked, unsigned count,
     unsigned color_pixel_format, unsigned samples);
 
-/* A650 Apple3 trial. Dense float4 control point attributes from one vertex buffer. */
+/* A650 Apple3 trial. Consecutive float4 locations, each with an offset
+ * and a fixed per-control-point stride. A nonzero vertex_stride names
+ * the original interleaved layout instead of the attribute array. */
+struct arcturus_engine_patch_attribute {
+	unsigned buffer, stride, offset;
+};
 struct arcturus_engine_patch_pipeline {
 	unsigned patch_type, points, attributes, vertex_buffer, vertex_stride, index_bytes;
 	unsigned factor_step, maximum, scale_enabled, partition, winding;
+	struct arcturus_engine_patch_attribute inputs[31];
 };
 struct arcturus_engine_patch_draw {
 	arcturus_engine_buffer *factors, *patch_indices, *control_indices;

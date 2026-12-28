@@ -92,6 +92,14 @@ struct CompiledKernel {
     std::vector<uint32_t> runtimeAddressBindings;
 };
 
+// Metal locations map to dense, private VS descriptors, one per distinct
+// buffer. The DS still sees application resources at their Metal indices.
+struct PatchInputs {
+    struct Stream { uint32_t buffer, stride, bytes; } streams[kMaxVertexBuffers]{};
+    struct Attribute { uint32_t stream, offset; } attributes[kMaxVertexAttributes]{};
+    uint32_t count = 0;
+};
+
 struct CompiledPatchVertex {
     uint32_t indexBytes = 0;
     uint32_t outputWords = 0, paramsVec4 = 0, vertexRegid = 0, primitiveRegid = 0;
@@ -102,7 +110,7 @@ struct CompiledPatchVertex {
     std::string name, listing;
 };
 std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, unsigned indexBytes, unsigned points,
-                                                        unsigned attributes, std::string* why);
+                                                        unsigned attributes, std::string* why, const PatchInputs* inputs = nullptr);
 
 // The driver's per-patch factor reader. Its parameter block is two vec4s
 // including the two scratch addresses. It is never a cached vertex or FS.
@@ -189,7 +197,7 @@ struct PatchProgram {
 };
 
 std::unique_ptr<CompiledDomain> compilePatchDomain(const void* bitcode, size_t size, const CompiledHull& hull,
-                                                   std::string* why, const FunctionConstants& constants = {});
+                                                   std::string* why, const FunctionConstants& constants = {}, uint32_t iboBase = 0);
 
 
 // One AIR module holding a vertex or a fragment function, compiled for this chip: the lowering turnip runs

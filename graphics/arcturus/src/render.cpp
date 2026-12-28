@@ -629,11 +629,11 @@ struct DrawTable {
     uint32_t fsTex, fsSamp, vsTex, vsSamp, copies;
 };
 
-DrawTable drawTable(const Kernel& vs, const Kernel& fs) {
+DrawTable drawTable(const Kernel& vs, const Kernel& fs, uint32_t generatedIbos) {
     const uint32_t f = std::max<uint32_t>(fs.numTextureSlots, kCompactDrawTextureSlots) * 64;
     const uint32_t v = std::max<uint32_t>(vs.numTextureSlots, kCompactDrawTextureSlots) * 64;
     const uint32_t s = kMaxDrawSamplerSlots * 16;
-    const uint32_t afterIbos = kTableVsAt + 64u * std::max(vs.numSsbos, fs.numSsbos);
+    const uint32_t afterIbos = kTableVsAt + 64u * std::max(generatedIbos, std::max(vs.numSsbos, fs.numSsbos));
     const uint32_t start = std::max(afterIbos, kCompactCopies - f - v - s * 2);
     return {start, start + f, start + f + s, start + f + s + v, start + f + v + s * 2};
 }
@@ -905,16 +905,23 @@ struct GfxIbos {
     uint32_t words[kMaxVertexBuffers][16] = {};
 };
 
-bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindings& fsb, uint32_t fsBase, bool halfIndex, GfxIbos* out, std::string* why) {
+bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindings& fsb, uint32_t fsBase,
+             const PatchProgram* patch, const Bindings* generated, uint64_t table, GfxIbos* out, std::string* why) {
     out->count = 0;
     const Binding* chosen[kMaxVertexBuffers] = {};
-    for (const auto& [s, b] : {std::pair<const Stage*, const Bindings*>{&vs, &vsb}, {&fs, &fsb}}) {
-        // the FS was compiled with its [[buffer(n)]] at slot FS_BASE + n (Program::fsIboBase): the slots under it are
-        // the VS's, and its own index is the slot less the base
-        const uint32_t base = s == &fs ? fsBase : 0;
+    auto bind = [&](const Stage* s, const Bindings* b, uint32_t base, bool halfIndex) {
         for (uint32_t tableSlot = base; tableSlot < s->k.numSsbos; tableSlot++) {
             const uint32_t slot = tableSlot - base;
+            // Sparse DS/FS bindings may have constants or control streams
+            // in the holes. They are never device buffer descriptors.
+            if (patch && s != &vs && (s->k.ssboUndeclared & (1u << slot))) {
+                auto hole = bufferIbo(table + kTableHoleAt, 1);
+                std::memcpy(out->words[tableSlot], hole.dword, sizeof hole.dword);
+                out->count = std::max(out->count, tableSlot + 1);
+                continue;
+            }
             if (slot >= b->buffers.size() || b->buffers[slot].buffer == nullptr) {
+                if (patch) return refuse(why, std::string(stageName(*s)) + ": no device buffer at index " + n(slot));
                 if (chosen[tableSlot] == nullptr) std::memset(out->words[tableSlot], 0, sizeof(out->words[tableSlot]));
                 out->count = std::max(out->count, tableSlot + 1);
                 continue;
@@ -933,7 +940,7 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
                 uint64_t elements = bytes / 4;
                 // An indexed patch can end at the low half of a word. The VS bounds
                 // its loads to complete control points, never to this padding.
-                if (halfIndex && s == &vs && tableSlot + 1 == s->k.numSsbos && (bytes & 2)) {
+                if (halfIndex && tableSlot + 1 == s->k.numSsbos && (bytes & 2)) {
                     if (x.buffer->bo().size() < x.offset || (x.buffer->bo().size() - x.offset) / 4 <= elements)
                         return refuse(why, "short final patch index word");
                     ++elements;
@@ -946,8 +953,15 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
             }
             out->count = std::max(out->count, tableSlot + 1);
         }
-    }
-    return true;
+        return true;
+    };
+    // SSBO indices are relocated at compile time. The three binding
+    // arrays keep their own zero-based indices, including gaps.
+    if (patch) {
+        if (!bind(&vs, generated, 0, patch->vertex->indexBytes == 2) ||
+            !bind(&patch->domain->stage->stage, &vsb, vs.k.numSsbos, false)) return false;
+    } else if (!bind(&vs, &vsb, 0, false)) return false;
+    return bind(&fs, &fsb, fsBase, false);
 }
 
 // Colour attachment 0's blend as RB_MRT_CONTROL[0] and RB_MRT_BLEND_CONTROL[0] hold it (tu6_emit_blend,
@@ -1454,9 +1468,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     PatchGeometry geo;
     if (patch) {
         if (kChipId != 0x06050002u || !patch->vertex || !patch->hull || !patch->domain || !patch->domain->stage ||
-            !draw.patchScratch || !draw.patchHull || !draw.patchDomain || ((draw.patchHull | draw.patchDomain) & 127u) ||
+            !draw.patchInputs || !draw.patchScratch || !draw.patchHull || !draw.patchDomain || ((draw.patchHull | draw.patchDomain) & 127u) ||
             gmem || statics || staticsCached || o.visCullUse || draw.indirect || draw.indexBuffer ||
-            draw.instanceCount != 1 || draw.vertexStart || program.samples != 1 || patch->partition > 3 || patch->winding > 1)
+            draw.instanceCount != 1 || draw.vertexStart || patch->partition > 3 || patch->winding > 1)
             return refuse(why, "invalid tessellation stage, attachment, or draw state");
         const auto& v = *patch->vertex;
         const auto& h = *patch->hull;
@@ -1471,7 +1485,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             h.factorWords != d.factorWords || h.inputMapWords > v.outputMap.size() ||
             d.inputMap.size() != ((d.inputMapWords + 3u) & ~3u) || d.paramsCount > 2 ||
             h.kernel.pvtmemSize || d.stage->stage.k.pvtmemSize || d.stage->stage.kind != kStageTessEval ||
-            h.kernel.numSsbos > vs.k.numSsbos || vsBindings.buffers.size() < vs.k.numSsbos)
+            h.kernel.numSsbos > vs.k.numSsbos || draw.patchInputs->buffers.size() != vs.k.numSsbos ||
+            (d.stage->stage.k.numSsbos && d.stage->iboBase != vs.k.numSsbos) ||
+            (fs.k.numSsbos && program.fsIboBase != std::max(vs.k.numSsbos, d.stage->stage.k.numSsbos)))
             return refuse(why, "mismatched A650 tessellation rings or stage interface");
     }
     // A [[color(n)]] the pass has no attachment n for is written nowhere: Metal leaves that pipeline slot's format Invalid
@@ -1491,13 +1507,17 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (fs.kind != kStageFragment) {
         return refuse(why, std::string(stageName(fs)) + " is not a fragment stage");
     }
+    // In a patch the DS owns the Metal vertex stage's resources.
+    // VS and HS use only the generated prefix of the shared IBO table.
+    const Stage& vertexResources = patch ? patch->domain->stage->stage : vs;
+    if (patch && !checkStage(vertexResources, why)) return false;
     // Validate even on static-group reuse. No descriptor may exceed
     // StageTextures or spill into another table. The high slots are
     // permitted on the same process-wide gate as the AIR front end.
-    if (vs.k.numTextureSlots > kCompactDrawTextureSlots || fs.k.numTextureSlots > kCompactDrawTextureSlots ||
-        (vs.k.samplerMask | fs.k.samplerMask) >> kMaxDrawSamplerSlots) {
+    if (vertexResources.k.numTextureSlots > kCompactDrawTextureSlots || fs.k.numTextureSlots > kCompactDrawTextureSlots ||
+        (vertexResources.k.samplerMask | fs.k.samplerMask) >> kMaxDrawSamplerSlots) {
         const bool wide = kChipId == 0x06050002u && compilerApple3Enabled();
-        for (const Stage* s : {&vs, &fs}) {
+        for (const Stage* s : {&vertexResources, &fs}) {
             if (!wide && (s->k.numTextureSlots > kCompactDrawTextureSlots || s->k.samplerMask >> kMaxDrawSamplerSlots))
                 return refuse(why, std::string(stageName(*s)) + " names texture or sampler indices past 15: the tables hold 16");
             if (s->k.numTextureSlots > kMaxDrawTextureSlots || s->k.samplerMask >> kMaxDrawSamplerSlots)
@@ -1509,15 +1529,15 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!staticsCached && (!checkStage(vs, why) || !checkStage(fs, why))) {
         return false;
     }
-    const DrawTable layout = drawTable(vs.k, fs.k);
+    const DrawTable layout = drawTable(vertexResources.k, fs.k, vs.k.numSsbos);
     // each stage's pushed constant ranges out of its own [[buffer(n)]] table (Metal's setVertexBuffer / setFragmentBuffer)
     static thread_local std::vector<PushedRange> vsRanges, fsRanges;
-    if (!pushedRanges(vs, vsBindings, &vsRanges, why) || !pushedRanges(fs, fsBindings, &fsRanges, why)) {
+    if (!pushedRanges(vertexResources, vsBindings, &vsRanges, why) || !pushedRanges(fs, fsBindings, &fsRanges, why)) {
         return false;
     }
     {
         uint32_t copyAt = layout.copies;
-        if (!placeCopies(&vsRanges, &copyAt, vs, why) || !placeCopies(&fsRanges, &copyAt, fs, why)) return false;
+        if (!placeCopies(&vsRanges, &copyAt, vertexResources, why) || !placeCopies(&fsRanges, &copyAt, fs, why)) return false;
     }
     if (vs.k.constlen + fs.k.constlen > kMaxConstPipeline) {
         // ir3_compiler.c:185-188 max_const_pipeline = 512 vec4 for gen 6; ir3_trim_constlen (tu_pipeline.cc:2207) trims
@@ -1591,6 +1611,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // builds its orb's pipelines at 1 sample and draws them into a 4-sample target. Nothing a stage was compiled into
     // depends on the count (the MSAA state is the attachments', below), so the attachments' is the one taken.
     const uint32_t samples = firstAttachment(pass)->samples();
+    if (patch && program.samples != samples)
+        return refuse(why, "tessellation pipeline and target disagree on the sample count");
     // A single covered sample is its own centroid. The normal FS input
     // emission already programs both centroid IJ registers and enables.
     if (samples > 1 && (validReg(fs.ijRegid[IJ_PERSP_CENTROID]) || validReg(fs.ijRegid[IJ_LINEAR_CENTROID]))) {
@@ -1647,7 +1669,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (blends[i].enabled) blendMask |= 1u << i;
     }
     static thread_local StageTextures vsTex, fsTex;
-    if (!stageTextures(vs, vsBindings, pass, &vsTex, why, gmem) || !stageTextures(fs, fsBindings, pass, &fsTex, why, gmem)) {
+    if (!stageTextures(vertexResources, vsBindings, pass, &vsTex, why, gmem) || !stageTextures(fs, fsBindings, pass, &fsTex, why, gmem)) {
         return false;
     }
     // Min and Max resolve the attachment's physical depth, like Sample0. Only the
@@ -1657,11 +1679,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         word = (word & ~A6XX_TEX_CONST_0_SWIZ_X__MASK) | A6XX_TEX_CONST_0_SWIZ_X(A6XX_TEX_X);
     }
     static thread_local std::vector<uint32_t> vsUbos, fsUbos;
-    if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
+    if (!uboDescriptors(vertexResources, vsBindings, patch ? draw.patchDomain : vsProgram, &vsUbos, why) ||
+        !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
         return false;
     }
     static thread_local GfxIbos ibos;
-    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, patch && patch->vertex->indexBytes == 2, &ibos, why)) {
+    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, patch, draw.patchInputs, table, &ibos, why)) {
         return false;
     }
     for (int i = 0; i < 4; i++) {
@@ -1991,8 +2014,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(sProgramConfig, REG_A6XX_HLSQ_VS_CNTL, hlsqVsCntl(vs.k.constlen));
         reg(sProgramConfig, REG_A6XX_SP_HS_CONFIG, patch ? spXsConfig(0, 0, patch->hull->kernel.numSsbos) : 0);
         reg(sProgramConfig, REG_A6XX_HLSQ_HS_CNTL, patch ? hlsqVsCntl(patch->hull->kernel.constlen) : 0);
-        reg(sProgramConfig, REG_A6XX_SP_DS_CONFIG, patch ? spXsConfig(0, 0, 0) : 0);
-        reg(sProgramConfig, REG_A6XX_HLSQ_DS_CNTL, patch ? hlsqVsCntl(patch->domain->stage->stage.k.constlen) : 0);
+        reg(sProgramConfig, REG_A6XX_SP_DS_CONFIG,
+            patch ? spXsConfig(vertexResources.k.numSamp, vertexResources.k.numSamp, vertexResources.k.numSsbos) : 0);
+        reg(sProgramConfig, REG_A6XX_HLSQ_DS_CNTL, patch ? hlsqVsCntl(vertexResources.k.constlen) : 0);
         reg(sProgramConfig, REG_A6XX_SP_GS_CONFIG, 0);
         reg(sProgramConfig, REG_A6XX_HLSQ_GS_CNTL, 0);
         reg(sProgramConfig, REG_A6XX_SP_FS_CONFIG, spXsConfig(fs.k.numSamp, fs.k.numSamp, fs.k.numSsbos));
@@ -2058,7 +2082,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
     };
     if (o.programVs) {
-        programOf(vs, vsBindings, vsRanges, vsUbos, vsProgram, spVsCtrlReg0(uint32_t(vs.k.maxReg + 1), uint32_t(vs.k.maxHalfReg + 1), vs.k.branchstackHw, vs.k.mergedRegs, vs.k.earlyPreamble),
+        static const std::vector<PushedRange> noRanges;
+        static const std::vector<uint32_t> noUbos;
+        programOf(vs, vsBindings, patch ? noRanges : vsRanges, patch ? noUbos : vsUbos, vsProgram,
+                  spVsCtrlReg0(uint32_t(vs.k.maxReg + 1), uint32_t(vs.k.maxHalfReg + 1), vs.k.branchstackHw, vs.k.mergedRegs, vs.k.earlyPreamble),
                   REG_A6XX_SP_VS_CTRL_REG0, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_VS_PVT_MEM_HW_STACK_OFFSET);
     }
     if (patch) {
@@ -2076,7 +2103,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         };
         programOf(hs, vsBindings, {}, {}, draw.patchHull, ctrl(hs.k), REG_A6XX_SP_HS_CTRL_REG0,
                   REG_A6XX_SP_HS_INSTRLEN, REG_A6XX_SP_HS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_HS_PVT_MEM_HW_STACK_OFFSET);
-        programOf(ds, vsBindings, {}, {}, draw.patchDomain, ctrl(ds.k), REG_A6XX_SP_DS_CTRL_REG0,
+        programOf(ds, vsBindings, vsRanges, vsUbos, draw.patchDomain, ctrl(ds.k), REG_A6XX_SP_DS_CTRL_REG0,
                   REG_A6XX_SP_DS_INSTRLEN, REG_A6XX_SP_DS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_DS_PVT_MEM_HW_STACK_OFFSET);
         loadDirect(stream, vs, ST6_CONSTANTS, v.paramsVec4, 1, geo.vs, 4);
         loadDirect(stream, hs, ST6_CONSTANTS, h.paramsVec4, 2, geo.hs, 8);
@@ -2126,20 +2153,22 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
         reg(stream, REG_A6XX_SP_FS_TEX_COUNT, fsTex.numTex);
     }
-    // 10c. the VS's, the same group by CP_LOAD_STATE6_GEOM into SB6_VS_TEX (fd6_texture.cc's VS_TEX); its count as well
-    // written 0 without textures, so that no earlier owner's stays
+    // The vertex function runs in the DS for patches. Its tables use
+    // CP_LOAD_STATE6_GEOM in either case, with the matching stage block.
     if (o.vsTextures) {
+        const auto block = patch ? SB6_DS_TEX : SB6_VS_TEX;
         if (vsTex.numTex != 0) {
-            uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_VS_TEX, vsTex.numSamp), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + layout.vsSamp)),
+            uint32_t w[3] = {loadState6_0(0, ST6_SHADER, SS6_INDIRECT, block, vsTex.numSamp), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + layout.vsSamp)),
                              CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + layout.vsSamp) >> 32))};
             stream.packet(CP_LOAD_STATE6_GEOM, w, 3);
-            reg64(stream, REG_A6XX_SP_VS_TEX_SAMP, table + layout.vsSamp);
-            uint32_t t[3] = {loadState6_0(0, ST6_CONSTANTS, SS6_INDIRECT, SB6_VS_TEX, vsTex.numTex), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + layout.vsTex)),
+            reg64(stream, patch ? REG_A6XX_SP_DS_TEX_SAMP : REG_A6XX_SP_VS_TEX_SAMP, table + layout.vsSamp);
+            uint32_t t[3] = {loadState6_0(0, ST6_CONSTANTS, SS6_INDIRECT, block, vsTex.numTex), CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(table + layout.vsTex)),
                              CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t((table + layout.vsTex) >> 32))};
             stream.packet(CP_LOAD_STATE6_GEOM, t, 3);
-            reg64(stream, REG_A6XX_SP_VS_TEX_CONST, table + layout.vsTex);
+            reg64(stream, patch ? REG_A6XX_SP_DS_TEX_CONST : REG_A6XX_SP_VS_TEX_CONST, table + layout.vsTex);
         }
-        reg(stream, REG_A6XX_SP_VS_TEX_COUNT, vsTex.numTex);
+        reg(stream, REG_A6XX_SP_VS_TEX_COUNT, patch ? 0 : vsTex.numTex);
+        if (patch) reg(stream, REG_A6XX_SP_DS_TEX_COUNT, vsTex.numTex);
     }
     // 11. the vertex fetch with no attributes (tu6_emit_vs, tu_shader.cc:1902-1967; fd6 emit_vs_system_values,
     // fd6_program.cc:510-556): PC/VFD_MULTIVIEW_CNTL 0, VFD_CONTROL_0 0 (no fetches, no decodes), VFD_CONTROL_1 with the
@@ -4024,6 +4053,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if (!patched->patchHull || !patched->patchDomain) return fail("no memory for tessellation programs: " + why);
     }
     const Draw& d = patched ? *patched : input;
+    const Kernel& vertexTextures = program.patch ? program.patch->domain->stage->stage.k : program.vs.k;
     // the null texture's slot is the front end's, not the application's: the queue's texture goes there, over anything
     // bound at that index (an application cannot know the index, so whatever it bound there was not meant for it)
     static thread_local Bindings vsWithNull, fsWithNull;
@@ -4036,7 +4066,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         dst->privateMemory = src.privateMemory;
         dst->nullMask = src.nullMask;
     };
-    for (const auto& [k, given, with, at] : {std::tuple<const Kernel*, const Bindings*, Bindings*, const Bindings**>{&program.vs.k, &vsBindings, &vsWithNull, &vsb},
+    for (const auto& [k, given, with, at] : {std::tuple<const Kernel*, const Bindings*, Bindings*, const Bindings**>{&vertexTextures, &vsBindings, &vsWithNull, &vsb},
                                              {&program.fs.k, &fsBindings, &fsWithNull, &fsb}}) {
         for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < k->numTextureSlots; i++) {
             const KernelTexture& kt = k->textures[i];
@@ -4608,6 +4638,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         render::reg64(into, a6xx::REG_A6XX_PC_TESSFACTOR_ADDR, d.patchScratch->gpuAddress());
         into.waitForIdle();
         use(*d.patchScratch, true);
+        for (const Binding& x : d.patchInputs->buffers) use(*x.buffer, false);
     }
     if (passLog_) recordPassDraw(program, pass, d);
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)

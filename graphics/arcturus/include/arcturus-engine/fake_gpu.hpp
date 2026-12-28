@@ -83,7 +83,13 @@
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/gpu.hpp"
 
+struct arcturus_engine_device;
+
 namespace arcturus::engine {
+
+class FakeGpu;
+// The returned device owns the packet inspector until arcturus_engine_close.
+arcturus_engine_device* openFakeDevice(FakeGpu*& inspector);
 
 class FakeGpu : public Transport {
 public:
@@ -133,6 +139,10 @@ public:
         uint32_t fsTextureCount = 0, fsSamplerCount = 0;   // SP_FS_TEX_COUNT, the SB6_FS_TEX sampler load's NUM_UNIT
         uint64_t fsTexConst = 0;                          // SP_FS_TEX_CONST: where the texture descriptors were loaded from
         uint32_t vsTextureCount = 0, vsSamplerCount = 0;   // SP_VS_TEX_COUNT, the SB6_VS_TEX sampler load's NUM_UNIT
+        uint32_t dsTextureCount = 0, dsSamplerCount = 0;
+        std::vector<uint64_t> dsUboBases, patchIboBases;
+        std::vector<ConstLoad> dsConsts;
+        uint64_t dsTexConst = 0;
         uint64_t vsTexConst = 0;                          // SP_VS_TEX_CONST
         uint32_t prefetchCount = 0, prefetchCmd[4] = {};  // SP_FS_PREFETCH_CNTL.COUNT, SP_FS_PREFETCH_CMD[i]
         uint32_t depthCntl = 0;                           // RB_DEPTH_CNTL
@@ -291,7 +301,7 @@ private:
                            uint32_t* instrlen, uint64_t* program, uint32_t* constlen);
     // a 2D descriptor's rule (a texture of the texture table when SAMPLED, an image at an IBO slot otherwise)
     bool check2d(const uint32_t* d, const char* what, uint32_t i, bool sampled);
-    bool checkIboDescriptors(uint64_t table, uint32_t nibo);
+    bool checkIboDescriptors(uint64_t table, uint32_t nibo, std::vector<uint64_t>* bases = nullptr);
     bool checkSampler(const uint32_t* d, uint32_t i);
     uint32_t reg(uint32_t r) const;
     uint64_t reg64(uint32_t r) const;
