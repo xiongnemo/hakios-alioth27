@@ -1980,7 +1980,7 @@ step_gmu_space(void)
 #define GMU_ITCM                GMU_WORD(0x0c00)
 
 static bool
-step_gmu_firmware(void)
+gmu_load_firmware(bool waking)
 {
 	uint32_t wrong = 0;
 
@@ -1990,6 +1990,7 @@ step_gmu_firmware(void)
 	announce("load the GMU's firmware: its first 16K of code and of data through the GMU's registers (its block "
 	    "+ 0x3000 and + 0x7000), the rest into the memory just made");
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+	if (waking && rd(gmu.base + GMU_CM3_SYSRESET) != 1) return false;
 	for (int pass = 0; pass < 2; pass++) {
 		for (uint64_t at = 0; at + sizeof(struct gmu_firmware_block) <= gmu_firmware_size;) {
 			struct gmu_firmware_block block;
@@ -1997,6 +1998,7 @@ step_gmu_firmware(void)
 
 			memcpy(&block, gmu_firmware + at, sizeof(block));
 			at += sizeof(block) + block.size;
+			if (waking && at > gmu_firmware_size) return false;
 			if (block.size == 0) {
 				continue;
 			}
@@ -2049,6 +2051,12 @@ step_gmu_firmware(void)
 	return true;
 }
 
+static bool
+step_gmu_firmware(void)
+{
+	return gmu_load_firmware(false);
+}
+
 /* ---- step 15: start the GMU ---------------------------------------------------------------------------- */
 
 #define GMU_ICACHE_CONFIG       GMU_WORD(0x4c00)
@@ -2090,13 +2098,16 @@ struct hfi_table {
 #define HFI_QUEUE_AT(n)         (((uint32_t)sizeof(struct hfi_table) + 15) / 16 * 16 + 4096 * (n))
 
 static volatile struct hfi_table *hfi;  /* the uncached view */
+static uint32_t hfi_number;
+static uint32_t rest_gmu_hz;
+static uint32_t rest_wake_clock(void);  /* the two short GX counter windows in alioth_gpu_runtime.h */
 
 /*
  * Everything the vendor's driver writes before it lets the processor go (a6xx_gmu_register_config,
  * a6xx_gmu_power_config), in its order; then out of reset (a6xx_gmu_device_start).
  */
 static bool
-step_gmu_start(void)
+gmu_start(bool waking)
 {
 	static const uint8_t priority[HFI_QUEUES] = { 10, 10, 40 };
 	uint32_t result = 0;
@@ -2104,7 +2115,17 @@ step_gmu_start(void)
 	if (!cx_ready() || !gmu_space_is_on) {
 		return false;
 	}
-	hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi);
+	if (waking) {
+		/* CM3 must no longer own either end of any queue. Reuse the same
+		 * uncached alias and discard the old epoch including debug traffic,
+		 * padding and the firmware's interrupt/request flags. */
+		if (!hfi || rd(gmu.base + GMU_CM3_SYSRESET) != 1) return false;
+		volatile uint32_t *page = (volatile uint32_t *)hfi;
+		for (unsigned i = 0; i < HFI_QUEUE_AT(HFI_QUEUES) / 4; ++i) page[i] = 0;
+		hfi_number = 0;
+	} else {
+		hfi = (volatile struct hfi_table *)block_uncached(&gmu_hfi);
+	}
 	if (hfi == NULL) {
 		printf("adreno: %u: the page for the messages is not in one piece\n", step);
 		return false;
@@ -2131,16 +2152,28 @@ step_gmu_start(void)
 	 * until it is taken back nothing the GMU asks of RPMh gets there: the vendor's
 	 * a6xx_rscc_wakeup_sequence, before the firmware starts.
 	 */
-	rscc_show();
+	if (waking) {
+		hakios_barrier();
+		if ((rd(gmu.base + GMU_RSCC_CONTROL_ACK) & 2) || rd(rscc.base + RSCC_SEQ_BUSY_DRV0)) return false;
+	} else {
+		rscc_show();
+	}
 	if (rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP) {
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 2);
-		if (!wait_for(&gmu, GMU_RSCC_CONTROL_ACK, 2, 2, 100) || !wait_for(&rscc, RSCC_SEQ_BUSY_DRV0, ~0u, 0, 100)) {
+		bool awake = wait_for(&gmu, GMU_RSCC_CONTROL_ACK, 2, 2, 100) &&
+		    wait_for(&rscc, RSCC_SEQ_BUSY_DRV0, ~0u, 0, 100);
+		if (!awake) {
 			printf("adreno: %u: the GMU's RPMh channel does not wake\n", step);
 		}
 		get(&gmu, "rscc_control_ack", GMU_RSCC_CONTROL_ACK);
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
 		get(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0);
 		get(&rscc, "seq_busy_drv0", RSCC_SEQ_BUSY_DRV0);
+		if (waking && (!awake || !wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, 0, 100))) {
+			return false;
+		}
+	} else if (waking) {
+		return false;
 	}
 	rsc_awake = true;
 	put(&gmu, "cx_falnext_intf", GMU_CX_FALNEXT_INTF, 1);
@@ -2173,13 +2206,19 @@ step_gmu_start(void)
 	get(&gmu, "gmu2host_intr_info", GMU_GMU2HOST_INTR_INFO);
 	get(&gmu, "ao_host_interrupt_status", GMU_AO_HOST_INTERRUPT_STATUS);
 	get(&gmu, "hfi_ctrl_status", GMU_HFI_CTRL_STATUS);
-	if (space_faulted(&gmu_space) || (result & GMU_STARTED_MASK) != GMU_STARTED) {
+	if (space_faulted(&gmu_space) || (result & GMU_STARTED_MASK) != GMU_STARTED || (waking && (result & GMU_FAILED))) {
 		printf("adreno: %u: the GMU's firmware does not come up\n", step);
-		gmu_post_mortem();
+		if (!waking) gmu_post_mortem();
 		return false;
 	}
 	printf("adreno: %u: THE GMU'S FIRMWARE RUNS\n", step);
 	return true;
+}
+
+static bool
+step_gmu_start(void)
+{
+	return gmu_start(false);
 }
 
 /* ---- step 16: the GMU's way to RPMh, and its message queues ------------------------------------------------ */
@@ -2202,7 +2241,7 @@ static struct block pdc = { "pdc", 0, 0x10000 };        /* soc: adreno { } pdc (
 #define RSCC_OVERRIDE_START_ADDR (4 * 0x100)
 
 static bool
-step_gmu_queues(void)
+gmu_queues(bool waking)
 {
 	static const uint32_t program[5] = { 0xeaaae5a0, 0xe1a1ebab, 0xa2e0a581, 0xecac82e2, 0x0020edad };
 
@@ -2222,6 +2261,7 @@ step_gmu_queues(void)
 	    get(&rscc, "hidden_tcs_cmd2_data", RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4) == 0x80000021) {
 		goto programmed;
 	}
+	if (waking) return false;      /* this cycle never rebuilds the retained RSC program */
 	put(&rscc, "rsc_status0_drv0", RSCC_RSC_STATUS0_DRV0, 1u << 24);
 	put(&rscc, "pdc_slave_id_drv0", RSCC_PDC_SLAVE_ID_DRV0, 1);
 	put(&rscc, "hidden_tcs_cmd0_data", RSCC_HIDDEN_TCS_CMD0_DATA, 0);
@@ -2256,6 +2296,12 @@ programmed:
 	return !space_faulted(&gmu_space);
 }
 
+static bool
+step_gmu_queues(void)
+{
+	return gmu_queues(false);
+}
+
 /* ---- step 17: talk to the GMU; the 3D core powered ---------------------------------------------------------- */
 
 /*
@@ -2287,7 +2333,6 @@ struct hfi_bw_table {
 	uint32_t cnoc_address[6], cnoc_data[2][6], ddr_address[8], ddr_data[16][8];
 };
 
-static uint32_t hfi_number;
 static bool post_mortem_done;
 
 static bool
@@ -2578,6 +2623,19 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
 static uint32_t boot_ack_level, boot_core_hz;    /* startup evidence only; never a live frequency */
 static bool dvfs_quiesced;
+
+/* Before publication, then under BoardGPU's submission lock. CX, both
+ * address spaces, the zap image, ring backing and all fences survive GX.
+ * Publish the unsafe interval before giving up the keep-on request. */
+enum gx_phase { GX_UP, GX_DRAIN, GX_DOWN, GX_SLEEP, GX_WAKING, GX_FAILED };
+static struct {
+	enum gx_phase phase;
+	unsigned mode, seconds, sleeps, wakes;
+	uint64_t idle, since, asleep, longest, report;
+} gx_rest;
+static bool gx_rest_no_measure;    /* protected by measure_lock */
+static bool gx_before_submit(void);
+static void gx_rest_report(uint64_t, const char *);
 static bool alioth_guard_enabled;                /* panic quiesce cannot wait for the GPU lock */
 
 /* kern.hakios.gpu_opp_v1, native uint32_t words. The five active entries come from
@@ -2637,6 +2695,82 @@ gpu_opp_service(bool started)
 	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
+/* Before the service starts or under its submission lock. Unlike the
+ * bring-up and shutdown traces, a rest cycle may not drain a bad reply
+ * and continue. Any uncertainty ends the cycle before another command. */
+static bool hfi_watch_heads(struct hfi_cursor head[HFI_QUEUES]);
+
+static bool
+rest_hfi_idle(struct hfi_cursor head[HFI_QUEUES])
+{
+	struct hfi_cursor check[HFI_QUEUES];
+	if (!hfi_watch_heads(head)) return false;
+	hakios_barrier();
+	if (!hfi_watch_heads(check)) return false;
+	for (unsigned i = 0; i < HFI_QUEUES; ++i) {
+		if (hfi_ring_used(head[i]) || hfi_ring_used(check[i]) || head[i].read != check[i].read) return false;
+	}
+	return true;
+}
+
+static bool
+rest_send(const char *what, uint32_t id, uint32_t *message, uint32_t words, bool *echoed)
+{
+	static uint32_t copy[HFI_RING_WORDS]; /* no 4 KiB object on the kernel stack */
+	struct hfi_transaction tx = { .issued = hfi_number };
+	struct hfi_cursor a[HFI_QUEUES], b[HFI_QUEUES];
+	volatile uint32_t *out = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	const volatile uint32_t *in = (const volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(1));
+
+	if (echoed) *echoed = false;
+	if (__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE) || !gmu_runs || !gmu_talks || !rest_hfi_idle(a) ||
+	    (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & (GMU_STARTED_MASK | GMU_FAILED)) != GMU_STARTED ||
+	    (rd(gmu.base + GMU_GMU2HOST_INTR_INFO) & 1) ||
+	    !hfi_tx_begin(&tx, true, a[0], id, words, now_us(), 100000)) goto fail;
+
+	message[0] = tx.request;
+	for (unsigned i = 0; i < ((words + 3) & ~3u); ++i) {
+		out[(a[0].write + i) % HFI_RING_WORDS] = i < words ? message[i] : 0xfafafafa;
+	}
+	hakios_barrier();
+	if (__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE) || now_us() >= tx.deadline_us) goto fail;
+	hfi_number = tx.issued;
+	hfi->queue[0].write = tx.next_write;
+	hakios_barrier();
+	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1);
+	for (unsigned poll = 0; poll < 1000; ++poll) {
+		sleep_us(100);
+		if (__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE) || now_us() >= tx.deadline_us ||
+		    (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & (GMU_STARTED_MASK | GMU_FAILED)) != GMU_STARTED) break;
+		if (!(rd(gmu.base + GMU_GMU2HOST_INTR_INFO) & 1)) continue;
+		wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
+		hakios_barrier();
+		if (!hfi_watch_heads(b) || hfi_ring_used(b[0]) || b[0].read != tx.next_write ||
+		    b[1].read != a[1].read || hfi_ring_used(b[2]) || b[2].read != a[2].read) break;
+		uint32_t used = hfi_ring_used(b[1]);
+		if (!used || used == HFI_RING_WORDS) break;
+		hakios_barrier();
+		for (unsigned i = 0; i < used; ++i) {
+			uint32_t pos = (b[1].read + i) % HFI_RING_WORDS;
+			copy[pos] = in[pos];
+		}
+		hakios_barrier();
+		if (hfi_tx_poll(&tx, true, now_us(), b[1], copy, HFI_RING_WORDS) != HFI_TX_ACK || tx.unrelated ||
+		    !hfi_watch_heads(a) || a[1].write != tx.answer_end || a[1].read != tx.answer_start ||
+		    a[1].words != HFI_RING_WORDS) break;
+		hfi->queue[1].read = tx.answer_end;
+		hakios_barrier();
+		if (!rest_hfi_idle(a) || a[0].read != tx.next_write || a[1].read != tx.answer_end ||
+		    a[2].read != b[2].read || space_faulted(&gmu_space)) break;
+		if (echoed) *echoed = true;
+		if (gx_rest.mode == 1) hakios_say("gpu-rest: HFI ACK %s id=%u seq=%u\n", what, id, tx.issued);
+		return true;
+	}
+fail:
+	hakios_say("gpu-rest: HFI failed at %s (id %u sequence %u)\n", what, id, tx.issued);
+	return false;
+}
+
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
  * levels): the board's selected speeds of the 3D core and the supply level each needs
@@ -2646,7 +2780,7 @@ gpu_opp_service(bool started)
  * to keep the 3D core powered while we use it (a6xx_gmu_oob_set), and its registers can be read.
  */
 static bool
-step_core_power(void)
+gmu_core_power(bool waking)
 {
 	const struct adreno_speed *speeds;
 	static struct hfi_perf_table perf;
@@ -2658,7 +2792,7 @@ step_core_power(void)
 	bool table_echo = false, vote_echo = false;
 	bool capture = alioth_board(hakios_board());
 
-	boot_ack_level = boot_core_hz = 0;
+	if (!waking) boot_ack_level = boot_core_hz = 0;
 	if (gpu_profile == NULL) {
 		return false;           /* (the driver does not start without one: hakios_adreno_init) */
 	}
@@ -2710,22 +2844,33 @@ step_core_power(void)
 	}
 
 	uint32_t runtime = 0;
-	if (capture && PE_parse_boot_argn("adreno_gov", &runtime, sizeof(runtime)) && runtime) {
+	if (waking) {
+		if (!capture || perf.gpu_levels != 6 || perf.gpu[0].khz) return false;
+		for (unsigned i = 1; i < perf.gpu_levels; ++i) {
+			if (perf.gpu[i].khz != gpu_opp.levels[i - 1].khz ||
+			    perf.gpu[i].vote >> 16 != gpu_opp.levels[i - 1].rail_level) return false;
+		}
+		vote[2] = 1;
+	} else if (capture && PE_parse_boot_argn("adreno_gov", &runtime, sizeof(runtime)) && runtime) {
 		vote[2] = 1;    /* validate the floor before any runtime vote */
 	} else if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
 		vote[2] = speed;
 	}
-	core_khz = speeds[vote[2]].khz;
-	printf("adreno: %u: the speed wanted: %u MHz\n", step, core_khz / 1000);
+	if (!waking) core_khz = speeds[vote[2]].khz;
+	printf("adreno: %u: the speed wanted: %u MHz\n", step, speeds[vote[2]].khz / 1000);
+	bool (*send_command)(const char *, uint32_t, uint32_t *, uint32_t, bool *) = waking ? rest_send : hfi_send;
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
 	    "from here on it casts votes in RPMh by itself");
-	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4, capture ? &table_echo : NULL) ||
-	    !hfi_send("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4, NULL) ||
-	    !hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2, NULL) ||
-	    !hfi_send("the speed wanted", HFI_GX_BW_PERF_VOTE, vote, 4, capture ? &vote_echo : NULL)) {
+	if (!send_command("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4, capture ? &table_echo : NULL) ||
+	    !send_command("the table of bus votes", HFI_BW_TABLE, &bw.header, sizeof(bw) / 4, NULL) ||
+	    !send_command("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2, NULL) ||
+	    !send_command("the speed wanted", HFI_GX_BW_PERF_VOTE, vote, 4, capture ? &vote_echo : NULL)) {
 		return false;
 	}
 
+	if (waking && (!table_echo || !vote_echo || (rd(gmu.base + GMU_GMU2HOST_INTR_INFO) & GMU_CORE_GRANTED))) {
+		return false;
+	}
 	announce("ask the GMU to power the 3D core and keep it powered");
 	get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
 	get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
@@ -2745,11 +2890,23 @@ step_core_power(void)
 		space_faulted(&gmu_space);
 		return false;
 	}
-	if (!hfi_send("\"start\"", HFI_START, start, 1, NULL)) {
+	if (waking && !(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) return false;
+	if (!send_command("\"start\"", HFI_START, start, 1, NULL)) {
 		return false;
 	}
 	/* Only after the vote ACK, GX grant, power check and HFI_START ACK. Keep the
 	 * measurement already made here. Sampling TSENS must never touch the debug mux. */
+	if (waking) {
+		uint32_t hz = rest_wake_clock();
+		struct hfi_cursor heads[HFI_QUEUES];
+		if (hz < 304500000 || hz >= 305500000 || hfi_number != HFI_VOTE_SEED ||
+		    !rest_hfi_idle(heads) || space_faulted(&gmu_space)) {
+			hakios_say("gpu-rest: GX verification failed (Hz %u sequence %u)\n", hz, hfi_number);
+			return false;
+		}
+		rest_gmu_hz = hz;
+		return true;
+	}
 	boot_ack_level = vote[2];
 	boot_core_hz = measure_quietly(GPUCC_DEBUG_GX_GFX3D);
 	printf("adreno: %u: measured: the 3D core's clock runs at %u Hz (%u MHz was asked for), the GMU's in it at %u Hz\n", step,
@@ -2772,6 +2929,81 @@ step_core_power(void)
 		}
 	}
 	return true;
+}
+
+static bool
+step_core_power(void)
+{
+	return gmu_core_power(false);
+}
+
+/* CX, the address spaces and every mapping from boot must still be live.
+ * Never remap a register or allocate backing during a GX-only transition. */
+static bool
+rest_gmu_ready(void)
+{
+	enum opp_status state = __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE);
+	return (state == OPP_STAGED || state == OPP_READY) && !__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE) &&
+	    alioth_board(hakios_board()) && gpu_profile && GPU_IS_A650 && gpu_profile->speed_count == 6 &&
+	    gpu_opp.chip_id == 0x06050002 && gpu_opp.level_count == 5 && gpu_opp.boot_index == 1 &&
+	    gpu_opp.requested_khz == 305000 && gpu_opp.levels[0].khz == 305000 &&
+	    gpu_opp.measured_hz >= 304500000 && gpu_opp.measured_hz < 305500000 &&
+	    !cx_off && gmu_space_is_on && smmu.base && smmu_page && smmu_pages &&
+	    gcc.base && gpucc.base && gmu.base && gpu.base && gbif.base && rscc.base && pdc.base &&
+	    gmu_firmware && gmu_firmware_size >= sizeof(struct gmu_firmware_block) && cmd_db &&
+	    hfi && gmu_hfi.memory && gmu_hfi.address == GMU_HFI_ADDRESS && gmu_hfi.size >= HFI_QUEUE_AT(HFI_QUEUES) &&
+	    gpucc_answers() && cx_is_on() && ahb_by_register() &&
+	    (rd(gpucc.base + GPUCC_CX_GMU_CBCR) & (CBCR_ENABLE | CBCR_OFF)) == CBCR_ENABLE &&
+	    !space_faulted(&gmu_space) && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == 0xeaaae5a0 &&
+	    rd(rscc.base + RSCC_HIDDEN_TCS_CMD0_DATA + 4 * 4) == 0x80000021;
+}
+
+/* Called after releasing the GX keep-on request. An ACK alone does not
+ * prove power collapse: the caller checks GX, stops CM3 and sleeps RSC. */
+static bool
+rest_prepare_slumber(void)
+{
+	uint32_t request[3] = { 0, 0, 0 };
+	if (!gmu_runs || !gmu_talks || core_is_on || !rsc_awake || hfi_number < HFI_VOTE_SEED ||
+	    !rest_gmu_ready()) return false;
+	return rest_send("prepare slumber", HFI_PREPARE_SLUMBER, request, 3, NULL);
+}
+
+/* Rebuild only steps 14..17. Keep boot evidence immutable. Ownership
+ * flags describe the last action attempted, for teardown on failure. */
+static bool
+rest_gmu_restart(void)
+{
+	uint32_t saved_step = step, saved_newest = newest_step;
+	bool saved_quiet = quiet, ok = false;
+
+	rest_gmu_hz = 0;
+	if (gmu_runs || gmu_talks || core_is_on || rsc_awake || !rest_gmu_ready() ||
+	    rd(gmu.base + GMU_CM3_SYSRESET) != 1 || (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) ||
+	    !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP) || rd(rscc.base + RSCC_SEQ_BUSY_DRV0) ||
+	    (rd(gmu.base + GMU_RSCC_CONTROL_ACK) & 2)) {
+		hakios_say("gpu-rest: GMU restart refused before step 14\n");
+		return false;
+	}
+	quiet = true;
+	newest_step = 0;
+	step = 14;
+	if (!gmu_load_firmware(true)) goto out;
+	if (gx_rest.mode == 1) hakios_say("gpu-rest: step 14 firmware restored\n");
+	step = 15;
+	if (!gmu_start(true)) goto out;
+	if (gx_rest.mode == 1) hakios_say("gpu-rest: step 15 RSCC and GMU awake\n");
+	step = 16;
+	if (!gmu_queues(true)) goto out;
+	if (gx_rest.mode == 1) hakios_say("gpu-rest: step 16 queues initialized\n");
+	step = 17;
+	ok = gmu_core_power(true);
+out:
+	if (!ok) hakios_say("gpu-rest: GMU restart failed at step %u\n", step);
+	step = saved_step;
+	newest_step = saved_newest;
+	quiet = saved_quiet;
+	return ok;
 }
 
 /* ---- step 18: the 3D core's memory and its microcode -------------------------------------------------------- */
@@ -3030,13 +3262,19 @@ kll_read(vm_offset_t base, struct kll_snapshot *s)
 }
 
 static bool
-kll_layout(void)
+kll_cx_layout(void)
 {
 	const struct hakios_board *b = hakios_board();
 	return alioth_board(b) && b->soc && !strcmp(b->soc, "sm8250") && b->gpu.chip_id == 0x06050002 &&
 	    gpu_profile && gpu_profile->chip_id == b->gpu.chip_id && gbif.phys == 0x03d0f000 && gbif.base &&
 	    smmu.phys == 0x03da0000 && smmu.base && smmu.size == 0x10000 && smmu_page == 4096 && smmu_pages == 8 &&
-	    core_is_on && core_space_is_on && core_takes_stream1;
+	    core_space_is_on && core_takes_stream1;
+}
+
+static bool
+kll_layout(void)
+{
+	return core_is_on && kll_cx_layout();
 }
 
 static bool
@@ -3095,7 +3333,7 @@ kll_probe(void)
  * io-pgtable-arm.c's LLC_NWA (outer cacheable, inner non-cacheable).
  */
 static struct {
-	struct kll_snapshot saved;
+	struct kll_snapshot saved, active;
 	uint32_t route, started;
 	bool changed, routed, online, poisoned, dis_attempted;
 	uint64_t pages;
@@ -3311,6 +3549,7 @@ kll_start(void)
 	kll.routed = true;
 	wr(gbif.base + GBIF_SCACHE_CNTL1, kll.route | KLL_IDS);
 	if (rd(gbif.base + GBIF_SCACHE_CNTL1) != (kll.route | KLL_IDS)) goto undo;
+	kll.active = next;
 	kll.online = kll_mapping = true;
 	hakios_say("gpu-llc: active=1 banks=4 slices=11/12 route=%#x cb0 mair1=%#x private only\n", kll.route | KLL_IDS, KLL_NWA);
 	return true;
@@ -3318,6 +3557,122 @@ undo:
 	/* The CP has not started and no buffer has used the new index. */
 	kll_stop(true);
 	return false;
+}
+
+/*
+ * The GPU lock and exclusive ownership of the power transition are the
+ * caller's. Never map, vote, invalidate or reconfigure a live slice here.
+ * GBIF belongs to CX (step 6), not to the RBBM in GX. No register in
+ * the 3D core is needed even when exiting directly from slumber.
+ */
+static bool
+rest_cx_live(void)
+{
+	const uint32_t mask = CBCR_ENABLE | CBCR_OFF;
+
+	return !cx_off && kll_cx_layout() &&
+	    gcc.base && gpucc.base && gmu.base && gcc.phys == 0x00100000 &&
+	    gpucc.phys == 0x03d90000 && gmu.phys == 0x03d6a000 &&
+	    (rd(gcc.base + GCC_GPU_CFG_AHB_CBCR) & mask) == CBCR_ENABLE && cx_is_on() &&
+	    (rd(gpucc.base + GPUCC_AHB_CBCR) & mask) == CBCR_ENABLE &&
+	    (rd(gpucc.base + GPUCC_CX_GMU_CBCR) & mask) == CBCR_ENABLE &&
+	    (rd(gpucc.base + GPUCC_SMMU_VOTE_CBCR) & mask) == CBCR_ENABLE;
+}
+
+static bool
+rest_llc_clocks(void)
+{
+	return !kll.poisoned && !kll_tlb_failed && rest_cx_live();
+}
+
+/* space_on() installed both streams in CB0. Confirm the same root
+ * and attributes. The K40 reads SCTLR bit 12 clear, TCR2[6:5] set
+ * and FSR format bits non-zero even on a fault-free context. */
+static bool
+rest_llc_context(void)
+{
+	if (core_space.context || !core_space.root || !core_space.tables || !core_space.table_count ||
+	    core_space.tables[0].table != core_space.root || second_space_is_on || second_stream_is_on) return false;
+	const vm_offset_t cb = smmu.base + smmu_context(&core_space);
+	const uint64_t root = core_space.tables[0].phys;
+	const uint32_t control = SMMU_SCTLR_ON | core_space.control;
+
+	return rd(smmu.base + SMMU_SMR(CORE_MATCH)) == (SMMU_SMR_VALID | (SMMU_STREAM_MASK | 1u) << 16) &&
+	    !(rd(smmu.base + SMMU_S2CR(CORE_MATCH)) & 0x300ffu) &&
+	    (rd(smmu.base + smmu_page + SMMU_CBAR(0)) & 0x30000u) == (SMMU_CBAR_STAGE_1 & 0x30000u) &&
+	    rd(smmu.base + smmu_page + SMMU_CBA2R(0)) == SMMU_CBA2R_64_BIT &&
+	    !((rd(cb + SMMU_CB_SCTLR) ^ control) & ~(1u << 12)) &&
+	    rd(cb + SMMU_CB_TTBR0) == (uint32_t)root && rd(cb + SMMU_CB_TTBR0 + 4) == (uint32_t)(root >> 32) &&
+	    rd(cb + SMMU_CB_TCR) == SMMU_TCR_39_BITS && (rd(cb + SMMU_CB_TCR2) & ~0x60u) == SMMU_TCR2 &&
+	    rd(cb + SMMU_CB_MAIR0) == SMMU_MAIR0 && rd(cb + SMMU_CB_MAIR1) == (kll_mair ? KLL_NWA : 0) &&
+	    !(rd(cb + SMMU_CB_TLBSTATUS) & 1u) && !(rd(cb + SMMU_CB_FSR) & SMMU_FSR_ALL);
+}
+
+/* Require the complete post-activation image on every bank. A lost
+ * slice may contain private data. Re-activating it cannot recover it. */
+static bool
+rest_llc_slices(void)
+{
+	if (!kll.changed || !kll.online || !kll.routed || !kll_mapping || !kll_mair ||
+	    kll.started != 2 || !kll_bc || (kll.route & KLL_ID_MASK) ||
+	    (rd(kll_bc + KLL_VERSION) >> 16) != 0x0200) return false;
+	for (unsigned i = 0; i < KLL_BANKS; i++) {
+		if (!kll_bank[i] || rd(kll_bank[i] + KLL_STATUS) >> 28 != KLL_BANKS) return false;
+	}
+	return kll_uniform(&kll.active);
+}
+
+static bool
+rest_llc_awake(void)
+{
+	return core_is_on && gmu_runs && gmu_talks && rsc_awake && rest_llc_clocks() &&
+	    (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) &&
+	    !(rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0u);
+}
+
+static bool
+rest_llc_check(bool resume)
+{
+	if (core_runs == resume || !rest_llc_awake() || !rest_llc_context()) return false;
+	/* Without the lease there must be no index-4 pages or partial setup. */
+	if (!kll.changed) {
+		return !kll_mair && !kll_mapping && !kll.online && !kll.routed && !kll.dis_attempted &&
+		    !kll.started && !kll.pages && !(rd(gbif.base + GBIF_SCACHE_CNTL1) & KLL_ID_MASK);
+	}
+	if (!rest_llc_slices() || rd(gbif.base + GBIF_SCACHE_CNTL0) != 0) return false;
+	const vm_offset_t regno = gbif.base + GBIF_SCACHE_CNTL1;
+	uint32_t route = rd(regno);
+	if (route == (kll.route | KLL_IDS)) return true;
+	/* Only before restarting the CP, and only a complete return to
+	 * our original register. A partial or foreign route is not ours. */
+	if (!resume || route != kll.route || !rest_llc_awake() || rd(regno) != route) return false;
+	wr(regno, kll.route | KLL_IDS);
+	return rd(regno) == (kll.route | KLL_IDS);
+}
+
+static bool
+rest_llc_ready(void)
+{
+	return rest_llc_check(false);
+}
+
+static bool
+rest_llc_resume(void)
+{
+	return rest_llc_check(true);
+}
+
+/* Final exit with GX off and the GMU in reset. This only establishes
+ * ownership and accessibility. core_bus_halt(false) must still drain
+ * both stages and release the lease before tearing down CB0 or CX. */
+static bool
+rest_llc_can_release(void)
+{
+	if (core_runs || core_is_on || gmu_runs || gmu_talks || !kll.changed || !rest_llc_clocks() ||
+	    (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) || rd(gmu.base + GMU_CM3_SYSRESET) != 1 ||
+	    !rest_llc_context() || !rest_llc_slices() || rd(gbif.base + GBIF_SCACHE_CNTL0) != 0) return false;
+	uint32_t route = rd(gbif.base + GBIF_SCACHE_CNTL1);
+	return route == kll.route || route == (kll.route | KLL_IDS);
 }
 
 static bool
@@ -3788,6 +4143,15 @@ step_core_start(void)
 	get(&gpu, "cp_apriv_cntl", CP_APRIV_CNTL);
 	get(&gpu, "rbbm_status", RBBM_STATUS);
 
+	/* GX lost these on power collapse. Do not let SQE execute or
+	 * fetch commands until both 64-bit addresses and the ring geometry
+	 * read back correctly on this power cycle. */
+	if (gx_rest.phase == GX_WAKING &&
+	    (rd(gpu.base + CP_SQE_INSTR_BASE) != CORE_SQE_ADDRESS || rd(gpu.base + CP_SQE_INSTR_BASE + 4) ||
+	    rd(gpu.base + CP_RB_BASE) != CORE_RING_ADDRESS || rd(gpu.base + CP_RB_BASE + 4) ||
+	    rd(gpu.base + CP_RB_CNTL) != CP_RB_CNTL_VALUE || rd(gpu.base + CP_APRIV_CNTL) != 0x6e ||
+	    rd(gpu.base + CP_RB_RPTR))) return false;
+
 	announce(blind ? "start the 3D core's command processor with its microcode nowhere" :
 	    "start the 3D core's command processor");
 	core_runs = true;
@@ -4110,6 +4474,31 @@ core_bus_halt(bool for_good)
 static bool core_stuck;                 /* the 3D core has not finished what it was given, and is not waited for */
 static bool gpu_gx_lost;                /* the 3D core's half found without power or clock: gx_on() */
 
+/* A sleeping core has already drained. Release its lease through
+ * CX's GBIF only. RBBM_GBIF is inaccessible with GX collapsed. In a
+ * panic all other CPUs are stopped, so this must not take any lock. */
+static void
+gx_sleep_release(void)
+{
+	if (!kll.changed || kll.poisoned) return;
+	if (!rest_llc_can_release()) {
+		(void)kll_stop(false);
+	} else if (!core_bus_halt(false)) {
+		hakios_say("gpu-rest: exit halt unconfirmed\n");
+	}
+}
+
+/* A missing CX vote means even reading a SMMU fault register may
+ * hang. Never release the backing of an unconfirmed translation. */
+static bool
+gx_exit_accessible(void)
+{
+	if (gx_rest.phase == GX_UP || rest_cx_live()) return true;
+	kll_tlb_failed = true;
+	hakios_say("gpu-rest: exit CX unreachable, quarantine=1\n");
+	return false;
+}
+
 static void
 gpu_block_stop(void)
 {
@@ -4118,7 +4507,11 @@ gpu_block_stop(void)
 
 	step = 0;
 	newest_step = ~0u;
-	if (core_runs && core_is_on && !gpu_gx_lost) {
+	if (!gx_exit_accessible()) return;
+	if (gx_rest.phase == GX_SLEEP) gx_sleep_release();
+	if (core_runs && core_is_on && !gpu_gx_lost && (gx_rest.phase == GX_UP ||
+	    ((rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) &&
+	    !(rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0)))) {
 		/* (what the core looks like when it is given back: a GMU that then does not answer may have its reasons here) */
 		printf("adreno: %u: the 3D core before it is stopped: status %#x, interrupts %#x, ring read up to %u of %u; the GMU "
 		    "sees it busy: %#x\n", step, rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS),
@@ -4128,12 +4521,12 @@ gpu_block_stop(void)
 		    core_stuck ? ", the 3D core's side too, and stays so" : " and let go again", rd(gpu.base + RBBM_GBIF_HALT_ACK),
 		    rd(gbif.base + GBIF_HALT_ACK));
 	}
-	if (kll.changed && !kll.poisoned) kll_stop(!core_runs && core_is_on && !gpu_gx_lost);
+	if (kll.changed && !kll.poisoned && gx_rest.phase == GX_UP) kll_stop(!core_runs && core_is_on && !gpu_gx_lost);
 	if (core_is_on) {
 		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << 31);
 		core_is_on = false;
 	}
-	if (gmu_talks) {
+	if (gmu_talks && gx_rest.phase != GX_FAILED) {
 		hfi_send("\"slumber\"", HFI_PREPARE_SLUMBER, slumber, 3, NULL);
 		if (!wait_for(&gmu, GMU_AO_GPU_CX_BUSY_STATUS, 1u << 23, 0, 100)) {
 			get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
@@ -4148,6 +4541,9 @@ gpu_block_stop(void)
 		gx_off();                               /* (a GMU that has slumbered has done it itself) */
 		core_runs = false;                      /* (no register of the 3D core is to be reached from here on) */
 	}
+	/* A request for GX can fail before its grant. Never treat that
+	 * request flag as a bus drain. Recheck from CX after reset. */
+	if (gx_rest.phase == GX_FAILED && kll.changed && !kll.poisoned) gx_sleep_release();
 	if (zap_is_loaded) {
 		/* the next kernel loads its own: see step_zap_load() */
 		printf("adreno: %u: the zap shader: %s\n", step, zap_unload() ? "TrustZone has given it up" :
@@ -4235,20 +4631,22 @@ hakios_adreno_quiesce(void)
 	__atomic_store_n(&dvfs_quiesced, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&alioth_guard_enabled, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&gpu_opp_state, OPP_CLOSED, __ATOMIC_RELEASE);
-	if (cx_off) {
+	if (cx_off || !gx_exit_accessible()) {
 		return;
 	}
 	if (gmu_runs) {
 		wr(gmu.base + GMU_CM3_SYSRESET, 1);
 		gmu_runs = false;
 	}
-	if (kll.changed && !kll.poisoned && !core_runs && core_is_on && !gpu_gx_lost) kll_stop(true);
+	if (gx_rest.phase == GX_SLEEP) gx_sleep_release();
+	if (gx_rest.phase == GX_UP && kll.changed && !kll.poisoned && !core_runs && core_is_on && !gpu_gx_lost) kll_stop(true);
 	if (core_runs) {
 		/*
 		 * (only while the 3D core has its power: a stop that a panic cut short after gx_off() leaves core_runs set, and a
 		 * register of a block whose power is off hangs the bus)
 		 */
-		if (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) {
+		if ((rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) &&
+		    (gx_rest.phase == GX_UP || !(rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0))) {
 			core_bus_halt(true);
 		}
 		core_runs = false;
@@ -4458,9 +4856,12 @@ hakios_gpu_stop(void)
 			sleep_us(100);
 			waited++;
 		}
-		core_stuck = !hakios_gpu_done(gpu_fence);
+		/* The self-test is not a client submission. Its failure cannot
+		 * be cleared by an older client fence. */
+		core_stuck = (gx_rest.phase == GX_FAILED && core_runs) || !hakios_gpu_done(gpu_fence);
 		printf("adreno: the run is about to end: the GPU is given back (%s after %u us)\n",
 		    core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited);
+		if (gx_rest.mode == 2) gx_rest_report(now_us(), "exit");
 		gpu_rest_probe("stop");
 		gpu_block_stop();
 	}
@@ -4475,6 +4876,9 @@ hakios_adreno_stop(void)
 	__atomic_store_n(&gpu_opp_state, OPP_CLOSED, __ATOMIC_RELEASE);
 	if (gpu_kept && !(PE_parse_boot_argn("adreno_dirty", &dirty, sizeof(dirty)) && dirty)) {
 		HakiosGPUStop();
+	} else if (!gpu_kept && gx_rest.phase == GX_FAILED && !cx_off) {
+		/* Startup failed before a lock or any clients existed. */
+		gpu_block_stop();
 	}
 }
 
@@ -4503,7 +4907,11 @@ hakios_adreno_core_mhz(void)
 	if (__atomic_load_n(&dvfs_armed, __ATOMIC_ACQUIRE)) {
 		return (__atomic_load_n(&dvfs_last_hz, __ATOMIC_ACQUIRE) + 500000) / 1000000;
 	}
-	hz = measure(GPUCC_DEBUG_GX_GFX3D);
+	/* Close the race with an ungoverned thermal reader queued at
+	 * the debug mux when runtime rest starts. */
+	lck_mtx_lock(&measure_lock);
+	hz = gx_rest_no_measure || !gpu_kept || !core_is_on ? 0 : measure_locked(GPUCC_DEBUG_GX_GFX3D);
+	lck_mtx_unlock(&measure_lock);
 	return hz == MEASURE_FAILED ? 0 : (hz + 500000) / 1000000;
 }
 
@@ -4726,6 +5134,12 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
 	uint32_t context = smmu_context(&core_space);
 
+	if (gpu_kept && gx_rest.phase != GX_UP &&
+	    (gx_rest.phase != GX_SLEEP || !rest_llc_clocks() || !rest_llc_context())) {
+		if (!kll_tlb_failed) hakios_say("gpu-rest: unmap refused, quarantine=1\n");
+		kll_tlb_failed = true;
+		return false;
+	}
 	for (uint64_t offset = 0; offset < size; offset += 4096) {
 		if (!space_map(&core_space, address + offset, 0, 0) && kll_mapping) return false;
 	}
@@ -4740,7 +5154,7 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 		spin_us(10);
 	}
 	if (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1) {
-		if (kll_mapping && !kll_tlb_failed) {
+		if ((kll_mapping || gx_rest.phase != GX_UP) && !kll_tlb_failed) {
 			kll_tlb_failed = true;
 			hakios_say("gpu-llc: TLB sync failed, quarantine=1\n");
 		}
@@ -4973,7 +5387,7 @@ gx_on(const char *when)
 {
 	uint32_t status;
 
-	if (gpu_gx_lost) {
+	if (gx_rest.phase != GX_UP || gpu_gx_lost) {
 		return false;
 	}
 	status = rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS);
@@ -5023,7 +5437,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	 * caller holds the lock hakios_gpu_stop() is called under, so what it sees here stays so until it lets go; a
 	 * submission that looked before taking the lock -- BoardGPU.cpp's externalMethod -- is turned away here.)
 	 */
-	if (!gpu_kept || dvfs_blocked || !gx_on("a submission")) {
+	if (!gpu_kept || dvfs_blocked || !gx_before_submit() || !gx_on("a submission")) {
 		return 0;
 	}
 
@@ -5175,7 +5589,7 @@ hakios_gpu_recover(void)
 	uint32_t fence_status;
 
 	alioth_runtime_fault();
-	if (!gpu_kept || !gpu_recover || gpu_gx_lost || dvfs_blocked || kll.changed || kll.poisoned) {
+	if (!gpu_kept || gx_rest.phase != GX_UP || !gpu_recover || gpu_gx_lost || dvfs_blocked || kll.changed || kll.poisoned) {
 		return false;
 	}
 	if (gpu_recoveries >= GPU_RECOVERIES) {
@@ -5596,6 +6010,14 @@ alioth_guard_report(uint64_t now_ms, unsigned valid, int32_t pair[2])
 	static int32_t peak = TH_NONE;
 	static bool started;
 
+	if (rest_guard_restart) {
+		/* Start a new reporting window without recording intentional
+		 * sleep as a missed poll or replaying the cold boot report. */
+		rest_guard_restart = false;
+		last = report = now_ms;
+		longest = samples = incomplete = late = 0;
+		peak = TH_NONE;
+	}
 	if (!started) {
 		/* The existing counter rounds to MHz. A vote alone does not prove a clock. */
 		uint32_t hz = boot_core_hz == MEASURE_FAILED ? 0 : boot_core_hz;
@@ -5663,10 +6085,67 @@ alioth_guard_tick(uint64_t now_ms)
 	return 250;
 }
 
+#include "alioth_gpu_rest.h"
+
+/*
+ * Boot-arg gpu_rest=1 tests one GX cycle before publication on alioth, 2 sleeps when idle (lit or dark) and wakes at submission, default 0.
+ * Boot-arg gpu_rest_s=N sets the idle interval in mode 2 on alioth (1..3600 seconds, default 2).
+ */
+static bool
+gx_rest_start(void)
+{
+	uint32_t mode = 0, seconds = 2, v;
+	const struct hakios_board *b = hakios_board();
+	if (!PE_parse_boot_argn("gpu_rest", &mode, sizeof(mode)) || !mode || !alioth_board(b)) return true;
+	(void)PE_parse_boot_argn("gpu_rest_s", &seconds, sizeof(seconds));
+	if (mode > 2 || !seconds || seconds > 3600 || !b->soc || strcmp(b->soc, "sm8250") ||
+	    b->gpu.chip_id != 0x06050002 || !gpu_profile || gpu_profile->chip_id != b->gpu.chip_id ||
+	    !rscc.base || !gpu.base || !gbif.base || !gmu.base || !smmu.base || !gpucc.base ||
+	    !gmu_firmware || !gmu_firmware_size || gpu_recover || gpu_recoveries ||
+	    __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) != OPP_STAGED || gpu_opp.boot_index != 1 ||
+	    gpu_opp.measured_hz < 304500000 || gpu_opp.measured_hz >= 305500000 ||
+	    (PE_parse_boot_argn("adreno_dirty", &v, sizeof(v)) && v) ||
+	    (PE_parse_boot_argn("gpu_hwcg", &v, sizeof(v)) && v) ||
+	    (PE_parse_boot_argn("alioth_hfi_watch", &v, sizeof(v)) && v)) {
+		hakios_say("gpu-rest: refused configuration, left on\n");
+		return true;
+	}
+	gx_rest.mode = mode;
+	gx_rest.seconds = seconds;
+	gx_rest.report = now_us();
+	hakios_say("gpu-rest: armed mode=%u idle_s=%u llc=%u\n", mode, seconds, (unsigned)kll.online);
+	if (mode == 2) return true;
+	uint32_t saved = newest_step;
+	newest_step = 0;
+	bool ok = gx_sleep() && gx_wake();
+	newest_step = saved;
+	gx_rest.mode = 0;
+	if (ok) hakios_say("gpu-rest: cycle PASS before service\n");
+	/* Refusal before OOB release leaves the old CP usable. In all other
+	 * failures never publish a client service for an unverified engine. */
+	return ok || gx_rest.phase == GX_UP;
+}
+
+/* Share the existing serialized timer, including fixed 305 MHz boots
+ * with the governor and its sensor reporting both off. */
+bool
+hakios_gpu_timer_requested(void)
+{
+	return hakios_alioth_gpu_guard_requested() || gx_rest.mode == 2;
+}
+
 unsigned
 hakios_alioth_gpu_guard_tick(void)
 {
-	return alioth_guard_tick(now_us() / 1000);
+	uint64_t now = now_us();
+	if (gx_rest.mode != 2) return alioth_guard_tick(now / 1000);
+	if (!gpu_kept || __atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE)) return 0;
+	if (now - gx_rest.report >= 30000000) gx_rest_report(now, "window");
+	if (gx_rest.phase == GX_SLEEP) return ALIOTH_GPU_PERIOD_MS;
+	if (gx_rest.phase != GX_UP) return 0;
+	unsigned ms = alioth_guard_tick(now / 1000);
+	if (!dvfs_blocked && __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) == OPP_READY) gx_idle_tick(now);
+	return gx_rest.mode == 2 && !ms ? ALIOTH_GPU_PERIOD_MS : ms;
 }
 
 static void
@@ -6504,6 +6983,12 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
 			/* before any client exists: gpu_address_span() must not change under a live buffer */
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
+			if (!gx_rest_start()) {
+				/* A late slumber reply is possible. Publish nothing and
+				 * leave power alone until the normal return or panic. */
+				hakios_say("gpu-rest: no GPU service, teardown deferred to exit\n");
+				return;
+			}
 			alioth_default_cap = alioth_service_cap(hakios_board(), by_itself);
 			alioth_gpu_temp_start(hakios_board());
 			gpu_kept = true;

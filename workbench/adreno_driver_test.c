@@ -3012,10 +3012,24 @@ alioth_probe(void)
 	found = NULL;
 }
 
+#include "gpu_rest_hfi.inc"
+#include "gpu_rest_llc.inc"
+#include "gpu_rest_policy.inc"
+#include "gpu_rest_cycle.inc"
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		GPU_REST_POLICY_SCENARIOS
+		GPU_REST_CYCLE_SCENARIOS
+		{ "gpu_rest_hfi_ok", gpu_rest_hfi_ok },
+		{ "gpu_rest_hfi_state", gpu_rest_hfi_state },
+		{ "gpu_rest_hfi_rsc", gpu_rest_hfi_rsc },
+		{ "gpu_rest_hfi_echo", gpu_rest_hfi_echo },
+		{ "gpu_rest_hfi_power", gpu_rest_hfi_power },
+		{ "gpu_rest_llc_cycle", gpu_rest_llc_cycle }, { "gpu_rest_llc_off", gpu_rest_llc_off },
+		{ "gpu_rest_llc_bad", gpu_rest_llc_bad }, { "gpu_rest_llc_release", gpu_rest_llc_release },
 		{ "alioth_guard_off", alioth_guard_off }, { "alioth_guard_window", alioth_guard_window },
 		{ "alioth_guard_unmeasured", alioth_guard_unmeasured },
 		{ "quiesce_second_stream", quiesce_second_stream }, { "map_fails_between_levels", map_fails_between_levels },

@@ -55,7 +55,7 @@ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" {
 /* bsd/dev/board/adreno.c ("the GPU kept on"; declared in bsd/sys/board/input.h, which is not seen from here) */
 bool hakios_gpu_ready(void);
-bool hakios_alioth_gpu_guard_requested(void);
+bool hakios_gpu_timer_requested(void);
 unsigned hakios_alioth_gpu_guard_tick(void);
 bool hakios_gpu_parameter(uint32_t which, uint64_t * value);
 uint64_t hakios_gpu_address(uint64_t size);
@@ -639,12 +639,12 @@ HakiosGPUStart(void)
 	if (!started) {
 		gpu->detach(provider);
 		IOLog("HakiosGPU: the service did not start\n");
-	} else if (gGPULock && hakios_alioth_gpu_guard_requested() && !gGPUGuardCall) {
+	} else if (gGPULock && hakios_gpu_timer_requested() && !gGPUGuardCall) {
 		gGPUGuardCall = thread_call_allocate_with_options(gpuGuardTick, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
 		if (gGPUGuardCall) {
 			gpuGuardTick(NULL, NULL);
 		} else {
-			IOLog("HakiosGPU: alioth_gpu_guard=1: no timer, not sampling\n");
+			IOLog("HakiosGPU: no GPU timer, guard and runtime rest unavailable\n");
 		}
 	}
 	gpu->release();

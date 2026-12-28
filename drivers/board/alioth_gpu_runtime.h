@@ -12,9 +12,15 @@ static struct {
 	unsigned confirmed, transitions;
 	uint32_t fence, pending, completed, measured, last_request, last_level;
 	uint64_t ticks, at, report;
-	uint64_t touch_at;
-	bool sampled, tested, published, touch_enabled, frame_top;
+	uint64_t touch_at, touch_cutoff;
+	bool sampled, tested, published, touch_enabled, frame_top, resumed;
 } dvfs;
+
+/* gGPULock serialises all calls, including the guard timer. The only
+ * permitted unguarded operation is a readback on a board running solely
+ * at its boot frequency. It never permits a vote. */
+static bool rest_policy_prepared, rest_policy_disabled, rest_guard_restart;
+static uint32_t rest_policy_fence;
 
 /* The timing ring is shared by all clients. A tag is only valid for
  * one complete fence at one confirmed rate. Reusing a slot, changing
@@ -114,34 +120,50 @@ alioth_runtime_start(const struct hakios_board *b)
 }
 
 static bool
-dvfs_live(void)
+dvfs_running(void)
 {
-	return !__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE) && hakios_alioth_gpu_guard_requested() &&
+	return !__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE) &&
 	    __atomic_load_n(&gpu_opp_state, __ATOMIC_ACQUIRE) == OPP_READY &&
 	    gpu_kept && gmu_talks && gmu_runs && core_is_on && core_runs && !gpu_gx_lost && hfi && gmu.base;
+}
+
+static bool
+dvfs_live(void)
+{
+	return hakios_alioth_gpu_guard_requested() && dvfs_running();
+}
+
+static bool
+dvfs_counter_live(bool restarting)
+{
+	if (!restarting) return dvfs_live();
+	/* The command processor and IOKit service need not be running
+	 * during the pre-SQE restart test. Never apply this to a vote. */
+	return !__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE) &&
+	    gmu_runs && gmu_talks && core_is_on && !gpu_gx_lost && gmu.base;
 }
 
 /* The two windows take about 0.11 and 0.85 ms. Keep a time bound and a
  * poll bound even on a broken counter. Unlike a bring-up measurement,
  * no sleeps, logging, changes to quiet, or waiting on the thermal task. */
 static uint32_t
-dvfs_count(uint32_t control, uint32_t ticks, uint64_t began)
+dvfs_count(uint32_t control, uint32_t ticks, uint64_t began, bool restarting)
 {
 	const vm_offset_t ctl = gcc.base + GCC_MEASURE_CTL;
 	control &= ~(MEASURE_RUN | MEASURE_CLEAR | 0xfffffu);
 	wr(ctl, control | MEASURE_CLEAR);
 	spin_us(10);
-	if (!dvfs_live()) return MEASURE_FAILED;
+	if (!dvfs_counter_live(restarting)) return MEASURE_FAILED;
 	wr(ctl, control | ticks);
-	if (!dvfs_live()) return MEASURE_FAILED;
+	if (!dvfs_counter_live(restarting)) return MEASURE_FAILED;
 	wr(ctl, control | ticks | MEASURE_RUN);
 	uint64_t start = now_us();
-	for (unsigned i = 0; i < 500 && dvfs_live(); i++) {
+	for (unsigned i = 0; i < 500 && dvfs_counter_live(restarting); i++) {
 		spin_us(5);
 		uint64_t now = now_us();
-		if (!dvfs_live() || now - start > 2500 || now - began > 5000) break;
+		if (!dvfs_counter_live(restarting) || now - start > 2500 || now - began > 5000) break;
 		uint32_t status = rd(gcc.base + GCC_MEASURE_STATUS);
-		if (!dvfs_live()) break;
+		if (!dvfs_counter_live(restarting)) break;
 		if (status & MEASURE_DONE) {
 			wr(ctl, control | ticks);
 			return status & 0x1ffffff;
@@ -159,16 +181,16 @@ struct dvfs_reading {
 /* Same selects, dividers and arithmetic as measure_locked(). Caller owns
  * measure_lock. This counter measures GX, independently of the HFI reply. */
 static uint32_t
-dvfs_clock(struct dvfs_reading *r, uint64_t began)
+dvfs_clock(struct dvfs_reading *r, uint64_t began, bool restarting)
 {
 	*r = (struct dvfs_reading){ .reason = "inactive" };
 	const vm_offset_t regs[] = { gpucc.base + GPUCC_DEBUG_MUX, gpucc.base + GPUCC_DEBUG_DIV,
 	    gpucc.base + GPUCC_DEBUG_CBCR, gcc.base + GCC_DEBUG_MUX, gcc.base + GCC_DEBUG_DIV,
 	    gcc.base + GCC_DEBUG_CBCR, gcc.base + GCC_XO_DIV4_CBCR, gcc.base + GCC_MEASURE_CTL };
 	uint32_t old[8];
-	if (!dvfs_live() || !gcc.base || !gpucc.base) return 0;
+	if (!dvfs_counter_live(restarting) || !gcc.base || !gpucc.base) return 0;
 	for (unsigned i = 0; i < 8; i++) {
-		if (!dvfs_live()) return 0;
+		if (!dvfs_counter_live(restarting)) return 0;
 		old[i] = rd(regs[i]);
 	}
 	if (old[7] & MEASURE_RUN) {
@@ -178,16 +200,16 @@ dvfs_clock(struct dvfs_reading *r, uint64_t began)
 	uint32_t mux[] = { (old[0] & ~0xffu) | GPUCC_DEBUG_GX_GFX3D, (old[1] & ~0xfu) | 1,
 	    old[2] | CBCR_ENABLE, (old[3] & ~0x3ffu) | GCC_DEBUG_MUX_GPUCC, (old[4] & ~0xfu) | 1,
 	    old[5] | CBCR_ENABLE, old[6] | CBCR_ENABLE };
-	for (unsigned i = 0; i < 7 && dvfs_live(); i++) wr(regs[i], mux[i]);
-	uint32_t brief = dvfs_live() ? dvfs_count(old[7], 512, began) : MEASURE_FAILED;
-	uint32_t full = brief != MEASURE_FAILED && dvfs_live() ? dvfs_count(old[7], 4096, began) : MEASURE_FAILED;
+	for (unsigned i = 0; i < 7 && dvfs_counter_live(restarting); i++) wr(regs[i], mux[i]);
+	uint32_t brief = dvfs_counter_live(restarting) ? dvfs_count(old[7], 512, began, restarting) : MEASURE_FAILED;
+	uint32_t full = brief != MEASURE_FAILED && dvfs_counter_live(restarting) ? dvfs_count(old[7], 4096, began, restarting) : MEASURE_FAILED;
 	/* A panic resets the GMU and cannot wait for this lock. No device
 	 * access after reset. Ordinary teardown waits for the service lock. */
 	for (int i = 7; i >= 0 && gmu_runs && core_is_on && !gpu_gx_lost; --i) {
 		if (__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE)) return 0;
 		wr(regs[i], old[i]);
 	}
-	if (!dvfs_live()) return 0;
+	if (!dvfs_counter_live(restarting)) return 0;
 	r->brief = brief;
 	r->full = full;
 	r->repeatable = true;
@@ -214,6 +236,39 @@ dvfs_clock(struct dvfs_reading *r, uint64_t began)
 	r->repeatable = false;
 	r->reason = "ok";
 	return (uint32_t)hz;
+}
+
+/* The firmware has accepted the startup request, but the service may
+ * still be unpublished. This is a readback only; never arm a policy. */
+static bool
+rest_clock_powered(void)
+{
+	return dvfs_counter_live(true) &&
+	    (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & (GMU_STARTED_MASK | GMU_FAILED)) == GMU_STARTED &&
+	    dvfs_counter_live(true) && !(rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0);
+}
+
+static uint32_t
+rest_wake_clock(void)
+{
+	struct dvfs_reading count = { .reason = "inactive" };
+	if (!lck_mtx_try_lock(&measure_lock)) return 0;
+	uint64_t began = now_us();
+	uint32_t hz = rest_clock_powered() ? dvfs_clock(&count, began, true) : 0;
+	/* A GX grant can lead the settled clock. Repeat only a disagreeing
+	 * pair of completed windows, never a missing ACK, a missing DONE,
+	 * a coherent wrong clock or a vote. Keep the original deadline. */
+	bool again = !hz && !strcmp(count.reason, "windows-apart") &&
+	    now_us() - began < 3500 && rest_clock_powered();
+	if (again) {
+		spin_us(50);
+		if (rest_clock_powered()) hz = dvfs_clock(&count, began, true);
+	}
+	if (hz && !rest_clock_powered()) hz = 0;
+	lck_mtx_unlock(&measure_lock);
+	if (again || hz < 304500000 || hz >= 305500000)
+		hakios_say("gpu-rest: restart count=%s second_pair=%u hz=%u\n", count.reason, (unsigned)again, hz);
+	return hz;
 }
 
 static bool
@@ -321,14 +376,14 @@ dvfs_vote(unsigned level, bool fallback)
 	bool ack = dvfs_exchange(level, fallback, &tx);
 	uint64_t reply = now_us() - start;
 	struct dvfs_reading first = { .reason = "no-ack" }, next = { .reason = "none" };
-	uint32_t hz = ack && dvfs_live() ? dvfs_clock(&first, start + reply) : 0;
+	uint32_t hz = ack && dvfs_live() ? dvfs_clock(&first, start + reply, false) : 0;
 	/* The reply can precede a settled GX clock. Only reacquire a failed
 	 * count, never the vote. Each attempt saves and restores the whole
 	 * mux. No retry for a busy counter, a coherent wrong row or a stop. */
 	if (ack && !hz && first.repeatable && !fallback && level > dvfs.confirmed &&
 	    dvfs_live() && now_us() - start - reply < 3500) {
 		spin_us(50);
-		if (dvfs_live()) hz = dvfs_clock(&next, start + reply);
+		if (dvfs_live()) hz = dvfs_clock(&next, start + reply, false);
 	}
 	bool ok = ack && dvfs_live() && dvfs_good_rate(level, hz);
 	if (!fallback) ok = hfi_vote_record(&dvfs.epoch, &tx, ok);
@@ -386,6 +441,150 @@ dvfs_lock_floor(const char *why, bool uncertain, bool own_mux)
 	}
 }
 
+/* Called only for runtime rest, after draining, never for the startup
+ * self-test. The service, health counters and immutable OPP record must
+ * survive the cycle. A system without a governor can only stay at 305. */
+static bool
+rest_policy_ready(bool restarted)
+{
+	const struct hfi_vote_epoch *e = &dvfs.epoch;
+	struct hfi_cursor a[HFI_QUEUES], b[HFI_QUEUES];
+	bool armed = __atomic_load_n(&dvfs_armed, __ATOMIC_ACQUIRE);
+	if (rest_policy_disabled || dvfs_blocked || dvfs.policy.locked || e->failed || alioth_hfi_watch ||
+	    !dvfs_running() || !core_scratch.memory || gpu_recoveries ||
+	    !__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gpu_hangs, __ATOMIC_RELAXED) || __atomic_load_n(&gpu_dropped, __ATOMIC_RELAXED) ||
+	    gpu_opp.boot_index != 1 || gpu_opp.requested_khz != ALIOTH_GPU_FLOOR_KHZ ||
+	    gpu_opp.measured_hz < 304500000 || gpu_opp.measured_hz >= 305500000 ||
+	    armed != (dvfs.policy.mode != ALIOTH_GPU_OFF) || (armed && !dvfs_live()) ||
+	    gpu_completed_fence() != gpu_fence || !hfi_watch_heads(a)) return false;
+	hakios_barrier();
+	if (!hfi_watch_heads(b) || hfi_watch_compare(a, b) != HFI_WATCH_READY || !rest_clock_powered() ||
+	    (rest_policy_prepared && (gpu_fence != rest_policy_fence || gpu_timed != rest_policy_fence))) return false;
+	if (restarted || !e->acknowledged) return hfi_number == HFI_VOTE_SEED;
+	return armed && hfi_number == e->acknowledged && hfi_number <= HFI_VOTE_LAST &&
+	    a[0].write == e->command_end && a[1].read == e->answer_end;
+}
+
+/* Read both sensors when monitoring is configured. Never count the
+ * sleeping interval towards the 500 ms cool-down or relax a previous cap. */
+static bool
+rest_policy_temperature(void)
+{
+	if (!dvfs.policy.mode && !hakios_alioth_gpu_guard_requested() && !alioth_gpu_status[0] &&
+	    !alioth_gpu_status[1]) return true;
+	int32_t pair[2];
+	if (hakios_alioth_gpu_tenths(pair) != 3) return false;
+	int32_t hot = th_hottest(pair, 2);
+	if (hot > ALIOTH_GPU_POLICY_CLEAR && dvfs.policy.mode) dvfs.policy.ceiling = 1;
+	return hot < ALIOTH_GPU_POLICY_STOP;
+}
+
+/* A failed readback, unknown queue or unsuccessful wake cannot be
+ * repaired by issuing another command on this transport. */
+static bool
+rest_policy_failed(void)
+{
+	(void)alioth_gpu_policy_fail(&dvfs.policy);
+	rest_policy_disabled = dvfs_blocked = true;
+	dvfs.confirmed = dvfs.measured = 0;
+	__atomic_store_n(&dvfs_last_hz, 0, __ATOMIC_RELEASE);
+	if (rest_enabled()) rest_change_at(0, mach_absolute_time());
+	return false;
+}
+
+static bool
+rest_policy_prepare(void)
+{
+	if (rest_policy_prepared || !rest_policy_ready(false)) return false;
+	bool armed = dvfs.policy.mode != ALIOTH_GPU_OFF;
+	if (armed && (!dvfs.confirmed || dvfs.confirmed > dvfs.policy.max_level ||
+	    dvfs.confirmed != dvfs.policy.target || !dvfs_good_rate(dvfs.confirmed, dvfs.measured))) {
+		return rest_policy_failed();
+	}
+	/* A stale pre-sleep guard is a real stall. Do not forgive it on wake. */
+	if ((armed && (!dvfs.policy.sampled || now_us() / 1000 - dvfs.policy.last_ms > ALIOTH_GPU_TIMEOUT_MS)) ||
+	    !rest_policy_temperature()) {
+		if (armed) dvfs_lock_floor("rest guard", false, false);
+		rest_policy_disabled = true;
+		return false;
+	}
+	gpu_times();
+	if (!lck_mtx_try_lock(&measure_lock)) {
+		if (armed && dvfs.confirmed > dvfs.policy.ceiling) dvfs_lock_floor("rest counter busy", false, false);
+		return false;
+	}
+	uint32_t hz;
+	if (armed && dvfs.confirmed != 1) {
+		hz = dvfs_vote(1, false) ? dvfs.measured : 0;
+	} else {
+		struct dvfs_reading count;
+		hz = dvfs_clock(&count, now_us(), !armed);
+	}
+	lck_mtx_unlock(&measure_lock);
+	if (hz < 304500000 || hz >= 305500000 || !rest_policy_ready(false)) return rest_policy_failed();
+	if (armed) {
+		dvfs.policy.target = dvfs.confirmed = 1;
+		dvfs.measured = hz;
+	}
+	rest_gmu_hz = 0;   /* require a new, independently measured restart */
+	rest_policy_fence = gpu_fence;
+	rest_policy_prepared = true;
+	__atomic_store_n(&dvfs_last_hz, 0, __ATOMIC_RELEASE);
+	return true;
+}
+
+/* Only before issuing slumber, if the caller can still guarantee the
+ * same live GX, queues and measured floor. No more votes or rest cycles. */
+static void
+rest_policy_cancel(void)
+{
+	if (!rest_policy_prepared || !rest_policy_ready(false)) {
+		(void)rest_policy_failed();
+		return;
+	}
+	(void)alioth_gpu_policy_fail(&dvfs.policy);
+	rest_policy_disabled = true;
+	rest_policy_prepared = false;
+	__atomic_store_n(&dvfs_last_hz, dvfs.measured, __ATOMIC_RELEASE);
+}
+
+static bool
+rest_policy_resume(void)
+{
+	if (!rest_policy_prepared || !rest_policy_ready(true) || rest_gmu_hz < 304500000 ||
+	    rest_gmu_hz >= 305500000 || !rest_policy_temperature() || !dvfs_running()) {
+		return rest_policy_failed();
+	}
+	/* rest_gmu_restart has reset the firmware and all three queues and
+	 * consumed exactly five startup answers. Do not reset the event
+	 * generation, health counts, user statistics or the guard's ceiling. */
+	dvfs.epoch = (struct hfi_vote_epoch){ 0 };
+	dvfs.last_request = dvfs.last_level = dvfs.pending = 0;
+	dvfs.published = false;
+	dvfs.fence = dvfs.completed = gpu_fence;
+	dvfs.ticks = dvfs_ticks;
+	dvfs.report = dvfs.touch_at = 0;
+	dvfs.touch_cutoff = mach_absolute_time();
+	bzero(frame_jobs, sizeof(frame_jobs));
+	frame_peak_us = frame_latest_slow_us = 0;
+	frame_seen_ms = frame_latest_slow_ms = 0;
+	if (dvfs.policy.mode) {
+		struct alioth_gpu_policy *p = &dvfs.policy;
+		dvfs.measured = rest_gmu_hz;
+		dvfs.confirmed = p->target = 1;
+		p->idle_ms = p->low_ms = p->cool_ms = 0;
+		p->frame_ms = 0;
+		p->sampled = dvfs.sampled = dvfs.resumed = true;
+		p->last_ms = p->sample_ms = dvfs.at = now_us() / 1000;
+		__atomic_store_n(&dvfs_last_hz, dvfs.measured, __ATOMIC_RELEASE);
+	}
+	rest_guard_restart = true;
+	rest_policy_prepared = false;
+	if (rest_enabled()) rest_change_at(1, mach_absolute_time());
+	return true;
+}
+
 /* Called before a recovery attempt, with the same IOKit lock. Even if
  * recovery succeeds, never re-enable dynamic votes until the next boot. */
 static void
@@ -424,7 +623,7 @@ static void
 dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 {
 	struct alioth_gpu_policy *policy = &dvfs.policy;
-	if (!dvfs_live() || policy->locked) return;
+	if (rest_policy_prepared || !dvfs_live() || policy->locked) return;
 	if (!core_scratch.memory || gpu_recoveries || !__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&gpu_hangs, __ATOMIC_RELAXED) || __atomic_load_n(&gpu_dropped, __ATOMIC_RELAXED)) {
 		dvfs_lock_floor("health", false, false);
@@ -436,11 +635,24 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 		dvfs_lock_floor("fence", false, false);
 		return;
 	}
+	/* Resume can be followed immediately by the deferred guard at
+	 * the same millisecond. Keep that single floor baseline. A lost
+	 * sensor or hard trip must still reach the normal fault path. */
+	if (dvfs.resumed && ms == policy->sample_ms && valid == 3 &&
+	    dvfs.confirmed == 1 && policy->target == 1) {
+		int32_t hot = th_hottest(pair, 2);
+		if (hot < ALIOTH_GPU_POLICY_STOP) {
+			if (hot > ALIOTH_GPU_POLICY_CLEAR) policy->ceiling = 1;
+			return;
+		}
+	}
+	dvfs.resumed = false;
 	gpu_times();    /* preserve the interval counters consumed by hakios_gpu_worked */
 	uint64_t elapsed = ms - dvfs.at, ticks = dvfs_ticks - dvfs.ticks;
 	bool progress = dvfs.sampled && (int32_t)(done - dvfs.completed) > 0;
 	if (!touched && dvfs.touch_enabled) {
 		dvfs.touch_at = hakios_alioth_touch_at();
+		if (dvfs.touch_at <= dvfs.touch_cutoff) dvfs.touch_at = 0;
 		touched = dvfs_recent(dvfs.touch_at, mach_absolute_time());
 	}
 	unsigned peak = 0, hz = alioth_frame_hz();
@@ -543,7 +755,7 @@ alioth_runtime_new_touch(void)
 	if (!dvfs.touch_enabled || dvfs.policy.locked || !dvfs.sampled || !gpu_fence ||
 	    dvfs.confirmed == dvfs.policy.ceiling || !dvfs_live()) return !dvfs_blocked;
 	uint64_t at = hakios_alioth_touch_at();
-	if (!at || at == dvfs.touch_at) return true;
+	if (at <= dvfs.touch_cutoff || at == dvfs.touch_at) return true;
 	uint64_t now = mach_absolute_time();
 	if (!dvfs_recent(at, now) || dvfs_recent(dvfs.touch_at, now)) return true;
 	int32_t pair[2];

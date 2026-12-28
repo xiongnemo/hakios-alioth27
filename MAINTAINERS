@@ -466,6 +466,8 @@ F:	drivers/board/thermal.c
 F:	drivers/board/thermal_core.h
 F:	drivers/board/alioth_gpu_policy.h
 F:	drivers/board/alioth_gpu_runtime.h
+F:	drivers/board/alioth_gpu_rest.h
+F:	workbench/gpu_rest_*.inc
 F:	drivers/board/alioth_gpu_guard.h
 T:	workbench/thermal_driver_test.c
 T:	workbench/thermal_test.c
