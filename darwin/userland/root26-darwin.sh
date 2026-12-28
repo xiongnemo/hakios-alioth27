@@ -10,6 +10,7 @@
 # Writes $IOS/root26-darwin.apfs, $IOS/jobs26, $OBJ/stage0 (the system image's /sbin/launchd) and $IOS/flashboot.apfs
 # (the RAM part of a boot whose system image is on the flash).
 # JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
+# APPCHECK=1 includes a read-only registry metadata probe. It is never run automatically.
 # SLPI_FW_DIR points at a private alioth split image. SLPI_REGISTRY=1 includes its sensor tree.
 # SHARE=1: an image that is going to somebody else, without the Wi-Fi network and this machine's ssh keys.
 # (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
@@ -113,6 +114,11 @@ for f in ${EXTRA_BIN:-}; do
 	chmod 755 "$T/bin/$(basename "$f")"
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
+if [ "${APPCHECK:-0}" = 1 ]; then
+	$DYN -o "$OBJ/appcheck" "$US/src/appcheck.c" -lobjc
+	pac_strip "$OBJ/appcheck"
+	cp "$OBJ/appcheck" "$T/bin/appcheck"
+fi
 cp "$OBJ/cpu_test" "$T/bin/cpu_test"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
