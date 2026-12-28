@@ -1663,8 +1663,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         if (!indirect && draw.vertexCount > maxIndices) {
             return refuse(why, "a draw of " + n(draw.vertexCount) + " indices from an index buffer holding " + n(maxIndices) + " past its offset");
         }
-        if (draw.baseVertex < 0) {
-            return refuse(why, "a base vertex of " + std::to_string(draw.baseVertex) + ": a negative one is not served (VFD_INDEX_OFFSET is added unsigned)");
+        if (draw.baseVertex < 0 && (indirect || !draw.allowSignedBase)) {
+            return refuse(why, "a base vertex of " + std::to_string(draw.baseVertex) + ": a negative one is not served by this draw");
         }
         if (maxIndices > 0xffffffffull) maxIndices = 0xffffffffull;
     }

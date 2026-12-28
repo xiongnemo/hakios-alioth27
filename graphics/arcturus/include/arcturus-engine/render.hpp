@@ -357,7 +357,7 @@ struct Draw {
     uint32_t vertexCount = 0;                    // CP_DRAW_INDX_OFFSET's NUM_INDICES (the index count of an indexed draw); 0 refused
     uint32_t instanceCount = 1;                  // NUM_INSTANCES, 1 or more
     // an indexed draw (-drawIndexedPrimitives:...): INDEX_BUFFER's indices from INDEX_OFFSET, INDEX_TYPE an MTLIndexType
-    // (UInt16 0, UInt32 1), BASE_VERTEX added to each (VFD_INDEX_OFFSET; a negative one is refused). Primitive restart is
+    // (UInt16 0, UInt32 1), BASE_VERTEX added to each (VFD_INDEX_OFFSET; negative only with allowSignedBase). Primitive restart is
     // on, as Metal has it, at the type's all-ones index. VERTEX_START is not read then.
     const Buffer* indexBuffer = nullptr;
     uint64_t indexOffset = 0;
@@ -384,6 +384,7 @@ struct Draw {
     uint64_t visibilityOffset = 0;
     bool visibilityReset = false;
     uint64_t passSelection = 0;                   // optional pass log only, never used for encoding
+    bool allowSignedBase = false;               // direct indexed draws may use the signed VFD base, including INT32_MIN
 };
 
 namespace render {

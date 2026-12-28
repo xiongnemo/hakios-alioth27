@@ -136,3 +136,17 @@ TEST(compat_is_a_single_exact_icon_process_and_one_hex_byte) {
                      "metal_compat=iconservicesagent,SpringBoard:0xf", "nometal_compat=iconservicesagent:0xff"})
         CHECK(hm_compat_mask(id, name, bad) == -1);
 }
+
+TEST(signed_base_has_a_per_client_gate_and_never_truncates_ns_integer) {
+    const auto on = [](const char* args) {
+        return hm_vertex_trial(0x06050002u, "SystemCheck", args, "metal_signed_base");
+    };
+    CHECK(on("a=1 metal_signed_base=SystemCheck b=2"));
+    CHECK(!hm_vertex_trial(0x06030500u, "SystemCheck", "metal_signed_base=SystemCheck", "metal_signed_base"));
+    for (auto args : {"", "metal_signed_base=1", "metal_signed_base=SystemCheck,Test", "metal_signed_base=System",
+                      "metal_signed_base=SystemCheck metal_signed_base=SystemCheck", "metal_signed_base=SystemCheck2",
+                      "other_metal_signed_base=SystemCheck", "metal_signed_base= metal_signed_base=SystemCheck"})
+        CHECK(!on(args));
+    CHECK(hm_base_fits(INT32_MIN) && hm_base_fits(-1) && hm_base_fits(INT32_MAX));
+    CHECK(!hm_base_fits(int64_t(INT32_MIN) - 1) && !hm_base_fits(int64_t(INT32_MAX) + 1));
+}

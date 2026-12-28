@@ -36,6 +36,23 @@ hm_device_process(const char *name)
 	return name && *name && !strpbrk(name, ",= \t\r\n") && strcmp(name, "1") && strcmp(name, "0");
 }
 
+/* Vertex input trials are independent, limited to one named A650 client. */
+static inline bool
+hm_vertex_trial(uint32_t chip, const char *name, const char *args, const char *key)
+{
+	const char *value;
+	size_t length;
+	return chip == 0x06050002u && hm_device_process(name) &&
+	       hm_device_option(args, key, &value, &length) && value &&
+	       length == strlen(name) && !memcmp(value, name, length);
+}
+
+static inline bool
+hm_base_fits(int64_t base)
+{
+	return base >= INT32_MIN && base <= INT32_MAX;
+}
+
 /* The older public-only experiment remains confined to its own client.
  * Its presence suppresses the default pair throughout that comparison. */
 static inline bool

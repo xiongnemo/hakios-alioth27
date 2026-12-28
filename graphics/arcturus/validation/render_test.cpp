@@ -4628,6 +4628,76 @@ TEST(an_indexed_draw_is_the_seven_word_form_with_primitive_restart) {
     CHECK_EQ(plain.reg(REG_A6XX_PC_PRIMITIVE_CNTL_0), 0u);
 }
 
+TEST(signed_base_keeps_the_native_index_buffer_and_checks_non_restart_extrema) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    uint8_t verts[3 * 12] = {};
+    auto vb = bufferWith(r, verts, sizeof verts);
+    Bindings vsb;
+    vsb.buffers = {Binding{vb.get(), 0}};
+    // Ignore the prefix, then subtract four from both triangles. A restart marker is never an index.
+    const uint16_t idx[] = {0, 4, 6, 5, 0xffff, 5, 4, 6};
+    auto ib = bufferWith(r, idx, sizeof idx);
+    Draw d = wholeDraw(7);
+    d.indexBuffer = ib.get();
+    d.indexOffset = 2;
+    d.baseVertex = -4;
+    d.allowSignedBase = true;
+    Encoded e(r, attrProgram(), pass, d, render::Options{}, vsb);
+    CHECK(e.ok);
+    CHECK_EQ(e.reg(REG_A6XX_VFD_INDEX_OFFSET), 0xfffffffcu);
+    size_t at = e.find(CP_DRAW_INDX_OFFSET);
+    CHECK(at != size_t(-1));
+    if (at != size_t(-1)) {
+        const auto& w = e.stream.words();
+        CHECK_EQ(uint64_t(w[at + 5]) | uint64_t(w[at + 6]) << 32, ib->gpuAddress() + 2);
+        CHECK_EQ(w[at + 4], 0u);
+        CHECK_EQ(w[at + 7], uint32_t((ib->length() - 2) / 2));
+    }
+    CHECK(drawOnce(r, attrProgram(), pass, d, render::Options{}, vsb)->status() == CommandBuffer::kCompleted);
+    CHECK(!memcmp(idx, ib->contents(), sizeof idx));
+    // A base one higher would fetch vertex 3. A base one lower would wrap vertex 0.
+    d.baseVertex = -3;
+    CHECK(drawOnce(r, attrProgram(), pass, d, render::Options{}, vsb)->status() == CommandBuffer::kError);
+    CHECK(has(r.fake->stats().lastFault, "vertex attribute 0: vertex 3's element ends at byte"));
+    d.baseVertex = -5;
+    CHECK(drawOnce(r, attrProgram(), pass, d, render::Options{}, vsb)->status() == CommandBuffer::kError);
+    CHECK(has(r.fake->stats().lastFault, "vertex index 4 underflows with base vertex -5"));
+}
+
+TEST(signed_base_handles_int32_min_and_an_all_restart_draw) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    const uint32_t idx[] = {0x80000002u, 0x80000000u, 0x80000001u, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0x7fffffffu};
+    auto ib = bufferWith(r, idx, sizeof idx);
+    Draw d = wholeDraw(3);
+    d.indexBuffer = ib.get();
+    d.indexType = 1;
+    d.baseVertex = INT32_MIN;
+    d.allowSignedBase = true;
+    Program p = handProgram();
+    p.vs.k.driverParamsOffsetVec4 = 5;
+    Encoded e(r, p, pass, d);
+    CHECK(e.ok);
+    CHECK_EQ(e.reg(REG_A6XX_VFD_INDEX_OFFSET), 0x80000000u);
+    size_t at = e.findLoad(CP_LOAD_STATE6_GEOM, ST6_CONSTANTS, SB6_VS_SHADER);
+    CHECK(at != size_t(-1));
+    if (at != size_t(-1)) CHECK_EQ(e.stream.words()[at + 5], 0x80000000u);
+    CHECK(drawOnce(r, p, pass, d)->status() == CommandBuffer::kCompleted);
+    d.indexOffset = 12;
+    CHECK(drawOnce(r, p, pass, d)->status() == CommandBuffer::kCompleted);
+    d.indexOffset = 16;
+    CHECK(drawOnce(r, p, pass, d)->status() == CommandBuffer::kError);
+    CHECK(has(r.fake->stats().lastFault, "vertex index 2147483647 underflows with base vertex -2147483648"));
+    CHECK(!memcmp(idx, ib->contents(), sizeof idx));
+}
+
 TEST(an_indexed_or_instanced_draw_refuses_what_it_cannot_serve) {
     Rig r;
     auto t = target(r);
@@ -4658,7 +4728,7 @@ TEST(an_indexed_or_instanced_draw_refuses_what_it_cannot_serve) {
                                    " past its offset").c_str());
     x = d;
     x.baseVertex = -1;
-    refusedWith(attrProgram(), x, "a base vertex of -1: a negative one is not served (VFD_INDEX_OFFSET is added unsigned)");
+    refusedWith(attrProgram(), x, "a base vertex of -1: a negative one is not served by this draw");
     // per instance: the last instance step past the buffer
     Program inst = attrProgram();
     inst.vertexDescriptor.layouts[0] = VertexLayout{12, VertexStep::kPerInstance, 1};

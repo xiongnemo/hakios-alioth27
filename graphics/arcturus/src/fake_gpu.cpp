@@ -1435,11 +1435,12 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         return false;
     }
     // the indices of a DMA draw: 16 or 32 bits, MAX_INDICES of them from INDX_BASE inside a buffer, the count within it;
-    // read here (the model has the memory) for the highest index the fetch below must hold, the restart index skipped
-    // when PC_PRIMITIVE_CNTL_0 restarts, and then the restart index the type's all-ones
+    // only the model sees the live index contents. Discard restart markers before applying the base vertex.
     d.indexed = count == 7;
-    uint64_t highestIndex = 0;
+    bool hasVertex = !d.indexed;
+    uint64_t lastVertex = 0;
     if (d.indexed) {
+        uint32_t lowestIndex = 0xffffffffu, highestIndex = 0;
         d.indexSize = fieldOf(p[0], CP_DRAW_INDX_OFFSET_0_INDEX_SIZE__MASK, CP_DRAW_INDX_OFFSET_0_INDEX_SIZE__SHIFT);
         d.indexBase = p[4] | uint64_t(p[5]) << 32;
         d.maxIndices = p[6];
@@ -1464,8 +1465,27 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             uint32_t v = 0;
             memcpy(&v, idx + uint64_t(i) * bytes, bytes);
             if (restart && v == restartIndex) continue;
-            highestIndex = std::max<uint64_t>(highestIndex, v);
+            hasVertex = true;
+            lowestIndex = std::min(lowestIndex, v);
+            highestIndex = std::max(highestIndex, v);
         }
+        if (hasVertex) {
+            // The indexed draw's VFD_INDEX_OFFSET is a signed 32-bit displacement (tu_CmdDrawIndexed).
+            // Widen both operands before addition, including the most negative base and UInt32 indices.
+            const uint32_t raw = reg(REG_A6XX_VFD_INDEX_OFFSET);
+            const int64_t base = int64_t(raw) - (int64_t(raw >> 31) << 32);
+            if (int64_t(lowestIndex) + base < 0) {
+                fault(text("vertex index %llu underflows with base vertex -%llu", lowestIndex, uint64_t(-base)));
+                return false;
+            }
+            lastVertex = uint64_t(int64_t(highestIndex) + base);
+            if (lastVertex > 0xffffffffu) {
+                fault(text("vertex index %llu overflows with base vertex %llu", highestIndex, raw));
+                return false;
+            }
+        }
+    } else {
+        lastVertex = uint64_t(reg(REG_A6XX_VFD_INDEX_OFFSET)) + d.numIndices - 1;
     }
     // the pass: begun by the marker, in sysmem with no bins (GRAS_BIN_CONTROL and RB_BIN_CONTROL alike), or in a GMEM
     // tile whose bin, window and CCU hold together (tileState)
@@ -2035,8 +2055,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             fault(text("vertex attribute %llu is fetched per instance with a step rate of 0", i));
             return false;
         }
-        uint64_t last = instanced ? uint64_t(d.numInstances - 1) / stepRate
-                                  : uint64_t(reg(REG_A6XX_VFD_INDEX_OFFSET)) + (d.indexed ? highestIndex : uint64_t(d.numIndices - 1));
+        const uint64_t last = instanced ? uint64_t(d.numInstances - 1) / stepRate : lastVertex;
         if (elem == 0) {
             fault(text("vertex attribute %llu: VFD_DECODE_INSTR.FORMAT is not a vertex format this model knows", i));
             return false;
@@ -2045,7 +2064,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             fault(text("vertex attribute %llu: fetch %llu is %llu bytes", i, b, size) + text(" at %#llx, outside every buffer", base, 0, 0));
             return false;
         }
-        if (last * stride + offset + elem > size) {
+        if (hasVertex && last * stride + offset + elem > size) {
             fault(text("vertex attribute %llu: vertex %llu's element ends at byte %llu", i, last, last * stride + offset + elem) +
                   text(" of fetch %llu, whose size is %llu", b, size, 0));
             return false;

@@ -3936,6 +3936,7 @@ hm_fp32_pair(id device, SEL query)
 static bool hm_fp32_probe, hm_linkfc_on, hm_linkscope_on;
 
 static bool hm_inline, hm_queue_qos, hm_compat_stats;
+static bool hm_signed_base;
 
 static void
 hm_device_policy(uint32_t chip)
@@ -3950,6 +3951,8 @@ hm_device_policy(uint32_t chip)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		if (chip == 0x06050002u) {
+			hm_signed_base = hm_vertex_trial(chip, name, args, "metal_signed_base");
+			if (hm_signed_base) hm_print("metal-family: signed base enabled for %s\n", name);
 			hm_inline = hm_queue_option(chip, name, args, false);
 			hm_queue_qos = hm_queue_option(chip, name, args, true);
 			if (hm_inline || hm_queue_qos) hm_print("queue: caller=%d qos=%d\n", hm_inline, hm_queue_qos);
@@ -12118,6 +12121,7 @@ hm_prewarm_start(void)
 	_sub = sub;
 	_colorTexture = [texture retain];
 	_pass = *pass;
+	_pass.vertex.allow_signed_base = hm_signed_base;
 	_frontFacingWinding = MTLWindingClockwise;   /* Metal's default */
 	_vsTexDirty = YES;
 	hm_mask_begin(&_pass, &_mask);
@@ -13306,6 +13310,10 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		  indexBuffer:(id)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instances
 		   baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
 {
+	if (!hm_base_fits(baseVertex)) {
+		arcturus_engine_cb_refuse([self hakiosCb], "indexed base vertex does not fit in 32 signed bits");
+		return;
+	}
 	if (indexBuffer == nil) {
 		hm_print("refused: an indexed draw with no index buffer; the command buffer is failed\n");
 		arcturus_engine_cb_refuse([self hakiosCb], "an indexed draw with no index buffer");

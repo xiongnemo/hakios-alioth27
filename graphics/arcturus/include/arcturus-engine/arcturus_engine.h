@@ -522,6 +522,9 @@ struct arcturus_engine_render_pass {
 	arcturus_engine_texture *resolve[8];
 	unsigned resolve_level[8];
 	unsigned depth_clip_mode;                 /* per draw: MTLDepthClipModeClip 0 (default), Clamp 1 */
+	struct {
+		uint16_t allow_signed_base;          /* opt in to signed direct indexed draws */
+	} vertex;
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,
