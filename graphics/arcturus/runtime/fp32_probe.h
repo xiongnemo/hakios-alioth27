@@ -36,15 +36,17 @@ hm_device_process(const char *name)
 	return name && *name && !strpbrk(name, ",= \t\r\n") && strcmp(name, "1") && strcmp(name, "0");
 }
 
-/* Vertex input trials are independent, limited to one named A650 client. */
+/* Additions to what an Apple2 device promises, checked on the A650 by System Check: on for every client. KEY=0 turns
+ * one off, KEY=NAME leaves it to that client alone. A bare, empty or repeated key is a mistake and turns it off. */
 static inline bool
-hm_vertex_trial(uint32_t chip, const char *name, const char *args, const char *key)
+hm_metal_option(uint32_t chip, const char *name, const char *args, const char *key)
 {
 	const char *value;
 	size_t length;
-	return chip == 0x06050002u && hm_device_process(name) &&
-	       hm_device_option(args, key, &value, &length) && value &&
-	       length == strlen(name) && !memcmp(value, name, length);
+	if (chip != 0x06050002u || !hm_device_process(name) || !hm_device_option(args, key, &value, &length)) return false;
+	if (!value) return true;
+	if (length == 1 && (*value == '0' || *value == '1')) return *value == '1';
+	return length == strlen(name) && !memcmp(value, name, length);
 }
 
 static inline bool

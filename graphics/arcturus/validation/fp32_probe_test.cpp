@@ -139,13 +139,16 @@ TEST(compat_is_a_single_exact_icon_process_and_one_hex_byte) {
 
 TEST(signed_base_has_a_per_client_gate_and_never_truncates_ns_integer) {
     const auto on = [](const char* args) {
-        return hm_vertex_trial(0x06050002u, "SystemCheck", args, "metal_signed_base");
+        return hm_metal_option(0x06050002u, "SystemCheck", args, "metal_signed_base");
     };
     CHECK(on("a=1 metal_signed_base=SystemCheck b=2"));
-    CHECK(!hm_vertex_trial(0x06030500u, "SystemCheck", "metal_signed_base=SystemCheck", "metal_signed_base"));
-    for (auto args : {"", "metal_signed_base=1", "metal_signed_base=SystemCheck,Test", "metal_signed_base=System",
+    CHECK(!hm_metal_option(0x06030500u, "SystemCheck", "metal_signed_base=SystemCheck", "metal_signed_base"));
+    CHECK(on("") && on("metal_signed_base=1") && on("metal_vertex_stride=0"));
+    CHECK(!on(nullptr) && !on("metal_signed_base=0") && !on("metal_signed_base=01"));
+    CHECK(on("other_metal_signed_base=SystemCheck") && on("metal_signed_base2=0"));
+    for (auto args : {"metal_signed_base", "metal_signed_base=SystemCheck,Test", "metal_signed_base=System",
                       "metal_signed_base=SystemCheck metal_signed_base=SystemCheck", "metal_signed_base=SystemCheck2",
-                      "other_metal_signed_base=SystemCheck", "metal_signed_base= metal_signed_base=SystemCheck"})
+                      "metal_signed_base= metal_signed_base=SystemCheck", "metal_signed_base=0 metal_signed_base=1"})
         CHECK(!on(args));
     CHECK(hm_base_fits(INT32_MIN) && hm_base_fits(-1) && hm_base_fits(INT32_MAX));
     CHECK(!hm_base_fits(int64_t(INT32_MIN) - 1) && !hm_base_fits(int64_t(INT32_MAX) + 1));
@@ -153,9 +156,9 @@ TEST(signed_base_has_a_per_client_gate_and_never_truncates_ns_integer) {
 
 TEST(dynamic_stride_gate_and_ns_width_values_are_independent_of_signed_base) {
     auto on = [](const char* args) {
-        return hm_vertex_trial(0x06050002u, "SystemCheck", args, "metal_vertex_stride");
+        return hm_metal_option(0x06050002u, "SystemCheck", args, "metal_vertex_stride");
     };
-    CHECK(!on("metal_signed_base=SystemCheck"));
+    CHECK(on("metal_signed_base=0") && !on("metal_vertex_stride=0") && !on("metal_vertex_stride=App"));
     CHECK(!on("metal_vertex_stride=SystemCheck metal_vertex_stride=0"));
     CHECK(on("metal_vertex_stride=SystemCheck metal_signed_base=0"));
     CHECK_EQ(hm_layout_stride(UINT64_MAX, UINT64_MAX), UINT32_MAX);

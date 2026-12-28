@@ -23,7 +23,7 @@ struct hm_icb_slot {
 static inline bool
 hm_icb_enabled(uint32_t chip, const char *name, const char *args, bool compute)
 {
-	return hm_vertex_trial(chip, name, args, compute ? "metal_icb_compute" : "metal_icb_render");
+	return hm_metal_option(chip, name, args, compute ? "metal_icb_compute" : "metal_icb_render");
 }
 
 static inline bool

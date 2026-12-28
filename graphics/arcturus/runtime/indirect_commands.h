@@ -398,7 +398,7 @@ hm_icb_commands(id buffer, NSRange range, id device, BOOL compute, id parent, ar
 	}
 }
 
-/* Keep the compute and blit selectors absent outside the trial. Render
+/* Keep the compute and blit selectors absent where they are turned off. Render
  * already has two selectors, which reject the request when disabled. */
 static BOOL
 hm_icb_method(Class cls, SEL publicSelector, const char *privateSelector)
@@ -428,5 +428,4 @@ hm_icb_install(uint32_t chip, const char *name, const char *args)
 		hm_print("metal-icb: creation method unavailable\n");
 		return;
 	}
-	hm_print("metal-icb: CPU fixed ranges compute=%d render=%d for %s\n", hm_icb_compute, hm_icb_render, name);
 }

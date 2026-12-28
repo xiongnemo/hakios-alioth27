@@ -3985,11 +3985,10 @@ hm_device_policy(uint32_t chip)
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		if (chip == 0x06050002u) {
 			hm_icb_install(chip, name, args);
-			hm_signed_base = hm_vertex_trial(chip, name, args, "metal_signed_base");
-			if (hm_signed_base) hm_print("metal-family: signed base enabled for %s\n", name);
-			if (hm_vertex_trial(chip, name, args, "metal_vertex_stride")) {
+			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
+			if (hm_metal_option(chip, name, args, "metal_vertex_stride")) {
 				hm_dynamic_stride = hm_install_dynamic_stride();
-				hm_print("metal-family: dynamic stride %s for %s\n", hm_dynamic_stride ? "enabled" : "unavailable", name);
+				if (!hm_dynamic_stride) hm_print("metal-family: dynamic stride unavailable for %s\n", name);
 			}
 			hm_inline = hm_queue_option(chip, name, args, false);
 			hm_queue_qos = hm_queue_option(chip, name, args, true);

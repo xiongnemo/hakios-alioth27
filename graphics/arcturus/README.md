@@ -103,13 +103,20 @@ and compile options before submission. A completed request delivers its state or
 Use `metal_fps` for slow main-thread calls and `metal_phases=1` for compiler timings. Moving a callback
 off the calling thread can shorten that thread's stall even when compiling the source takes just as long.
 
+### Negative base vertices and dynamic vertex strides on alioth
+
+An indexed draw takes a negative `baseVertex` (Apple3), and a vertex buffer layout whose stride is
+`MTLBufferLayoutStrideDynamic` gets it from the encoder's `attributeStride:` calls (Apple4, iOS 17). Both are on for
+every process of the A650. `metal_signed_base=0` and `metal_vertex_stride=0` turn them off, `=NAME` leaves one to that
+process alone.
+
 ### CPU-encoded indirect command buffers on alioth
 
-`metal_icb_compute=SystemCheck` and `metal_icb_render=SystemCheck` independently
-enable fixed-range execution for one named A650 process. Both default off.
+Fixed-range execution is on for every process of the A650. `metal_icb_compute=0` and `metal_icb_render=0` turn
+dispatches and draws off separately, `=NAME` leaves one to that process alone.
 The device continues to report the same GPU families. Request shared storage
 with options zero and create the pipeline with `supportIndirectCommandBuffers`.
-The trial accepts up to 4096 slots. It supports dispatch by threadgroups or
+A buffer holds up to 4096 slots. It supports dispatch by threadgroups or
 threads, ordinary and indexed draws, and separate inheritance of the pipeline
 and buffer bindings. A CPU reset releases only the selected slots.
 
@@ -119,8 +126,8 @@ dispatch and draw paths. Recording checks run after each command. Measure the
 resulting pixels and words before drawing conclusions about performance.
 
 The buffer has no GPU address. GPU-authored commands, GPU-selected ranges, blit
-copy or reset, patches, ray tracing and dynamic strides in the ICB are outside
-this trial. Negative indexed bases still need the separate signed-base trial.
+copy or reset, patches, ray tracing and dynamic strides in the ICB are not served: the buffer is refused at its
+creation, or the command buffer fails and names the reason.
 A command with no vertices, instances or threads is skipped, the rest of its range is replayed.
 
 ### Compile timings

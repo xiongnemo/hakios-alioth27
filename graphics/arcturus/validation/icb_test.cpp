@@ -13,12 +13,14 @@ TEST(icb_selection_requires_one_exact_process_on_the_matching_chip_per_encoder) 
         CHECK(!hm_icb_enabled(chip, "System", both, compute));
         CHECK(!hm_icb_enabled(chip, nullptr, both, compute));
         CHECK(!hm_icb_enabled(chip, "SystemCheck", nullptr, compute));
-        CHECK(!hm_icb_enabled(chip, "SystemCheck", "", compute));
+        CHECK(hm_icb_enabled(chip, "SystemCheck", "", compute));
         const std::string key = compute ? "metal_icb_compute" : "metal_icb_render";
         const std::string on = key + "=SystemCheck";
         CHECK(hm_icb_enabled(chip, "SystemCheck", on.c_str(), compute));
-        CHECK(!hm_icb_enabled(chip, "SystemCheck", on.c_str(), !compute));
-        for (const auto& bad : {key, key + "=", key + "=1", key + "=0", "x" + on, on + "2",
+        CHECK(!hm_icb_enabled(chip, "App", on.c_str(), compute));
+        CHECK(hm_icb_enabled(chip, "App", on.c_str(), !compute));
+        CHECK(hm_icb_enabled(chip, "App", (key + "=1").c_str(), compute));
+        for (const auto& bad : {key, key + "=", key + "=0", on + "2",
                                 on + ",App", on + " " + on, on + " " + key + "=App"})
             CHECK(!hm_icb_enabled(chip, "SystemCheck", bad.c_str(), compute));
     }
