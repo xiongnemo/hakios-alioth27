@@ -399,6 +399,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			ba->commandLine[n++] = *c;
 		}
 	}
+	/*
+	 * Past 8 GB the kernel's address space (48 GB) no longer holds the window, a compressor pool as large as the memory
+	 * and the zones: Darwin 22 stopped there on a K40 with 11 GB. A pool of 4 GB (in 16 KB pages) leaves the rest more
+	 * room than 8 GB did, unless the payload names one.
+	 */
+	int own_compression = 0;
+	for (const char *c = pi.cmdline; *c; c++) {
+		own_compression |= starts_with(c, "vm_compression_limit=") && (c == pi.cmdline || c[-1] == ' ');
+	}
+	if (win_size > 0x200000000ULL && !own_compression) {
+		for (const char *c = "vm_compression_limit=262144 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+	}
 	if (block_enabled) {
 		static const char prefix[] = "ufs_shared_pa=0x";
 		static const char hex[] = "0123456789abcdef";
