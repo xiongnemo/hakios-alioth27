@@ -269,6 +269,16 @@ pixels. The System Check source cases for build 80 live in the separate System C
 `metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the
 `metal_nocopy_tex=SystemCheck` option.
 
+The same Mesa target runs the three `compiler_apple3_texture_arrays_` cases in
+`validation/compiler_test.cpp`. Assemble `tools/kernels/apple3_array_direct.ll` and
+`tools/kernels/apple3_array_set.ll` with the other test inputs. The host AIR archive must be
+built with this checkout's `tools/mesa/air/` sources. The tests check the disabled option,
+ir3 compilation, cube samples and face reads, 3D and depth sampling, sparse argument ids
+and rebinding from a nonzero buffer offset. Distinct values substituted for NIR texture
+operations check the per-lane selection independently of sampling hardware. Malformed
+lengths and unknown texture dimensions must fail. Run System Check with
+`metal_apple3=SystemCheck` for the separate GPU readback checks.
+
 The same render suite includes `ms_stencil_whole_clear_respects_the_last_half_tile`.
 It checks the 1125 by 2436 allocation without allocating it, then tests 2x and 4x
 clears in small planes with and without a short last tile. On A650 the plane is filled by

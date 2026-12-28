@@ -1587,6 +1587,172 @@ TEST(compiler_apple3_integer_fields_cross_dwords_and_return_both_words) {
     glsl_type_singleton_decref();
 }
 
+// Run the same accesses through direct arguments and through a set with
+// sparse Metal ids. Distinguish the selected descriptor from the face,
+// direction, volume coordinate and depth aspect passed to that descriptor.
+static void checkApple3TextureArrays(bool indirect) {
+    const char* name = indirect ? "apple3_array_set" : "apple3_array_direct";
+    auto bc = bitcodeOf(name);
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const bool saved = compilerSetApple3(false);
+    std::string why;
+    CHECK(!compileAir(bc.data(), bc.size(), &why));
+    compilerSetApple3(true);
+    if (indirect) {
+        std::vector<std::pair<uint32_t, uint32_t>> layout;
+        const std::vector<std::pair<uint32_t, uint32_t>> expected = {
+            {2,0}, {3,8}, {6,16}, {7,24}, {10,32}, {11,40}, {15,48}, {16,56}, {20,64}, {21,72}, {25,80}, {26,88}};
+        CHECK(argumentBufferLayout(bc.data(), bc.size(), 4, &layout, &why));
+        CHECK(layout == expected);
+    }
+    auto k = checkAirKernel(name);
+    compilerSetApple3(saved);
+    if (!k) return;
+    CHECK_EQ(k->kernel.samplerMask, 3u);
+    CHECK_EQ(k->kernel.numTextureSlots, 8u);
+    constexpr uint8_t dims[] = {kTexDimCube, kTexDim3D, kTexDim2D, kTexDimCube, kTexDimCube};
+    for (unsigned i = 0; i < 10; i++) {
+        const auto& tx = k->kernel.textures[i];
+        CHECK_EQ(tx.dim, dims[i / 2]);
+        CHECK_EQ(tx.kind, i < 8 ? kTexSampled : kTexImage);
+        CHECK(tx.read && !tx.write && !tx.isArray);
+    }
+    unsigned seen = 0;
+    for (const auto& r : k->resources) {
+        if (r.kind != Resource::kSampler && r.kind != Resource::kTexture && r.kind != Resource::kImage) continue;
+        const unsigned pos = r.kind == Resource::kSampler ? r.index : 2 + r.index;
+        CHECK(pos < 12);
+        if (pos >= 12) continue;
+        seen |= 1u << pos;
+        CHECK_EQ(r.argbufSet, indirect ? 4u : ~0u);
+        if (indirect) CHECK_EQ(r.argbufOffset, 8u * pos);
+        CHECK(r.typeName.find("array<") == std::string::npos);
+    }
+    CHECK_EQ(seen, 4095u);
+
+    if (indirect) {
+        // Bind a nonzero offset into a set using real resource ids. The
+        // image at the end must use its own word even after the samplers.
+        Gpu gpu(std::make_unique<FakeGpu>());
+        auto set = newBuffer(gpu, 112, &why);
+        CHECK(set && set->contents());
+        if (!set || !set->contents()) return;
+        auto* words = static_cast<uint64_t*>(set->contents()) + 2;
+        Sampler sm[2];
+        SamplerDesc desc;
+        for (unsigned i = 0; i < 2; ++i) {
+            desc.sAddress = 2 * i;
+            CHECK(makeSampler(desc, &sm[i], &why));
+            words[i] = sm[i].id;
+        }
+        std::shared_ptr<Texture> textures[10];
+        for (unsigned i = 0; i < 10; ++i) {
+            TextureDesc td;
+            td.type = dims[i / 2] == kTexDimCube ? TextureType::kCube :
+                      dims[i / 2] == kTexDim3D ? TextureType::k3D : TextureType::k2D;
+            td.depth = td.type == TextureType::kCube ? 6 : td.type == TextureType::k3D ? 2 : 1;
+            textures[i] = Texture::make(gpu, td, &why);
+            CHECK(textures[i]);
+            if (!textures[i]) return;
+            words[2 + i] = textures[i]->resourceId();
+        }
+        Bindings b;
+        b.buffers.resize(5);
+        b.buffers[4] = Binding{set.get(), 16};
+        std::vector<std::shared_ptr<const void>> kept;
+        CHECK(bindArgumentBuffers(k->resources, &b, &kept, &why));
+        for (unsigned i = 0; i < 2; ++i)
+            CHECK(b.samplers.size() > i && b.samplers[i] && b.samplers[i]->id == sm[i].id);
+        for (unsigned i = 0; i < 10; ++i)
+            CHECK(b.textures.size() > i && b.textures[i] == textures[i].get());
+        b.buffers[4].offset += 8;
+        CHECK(!bindArgumentBuffers(k->resources, &b, &kept, &why));
+        CHECK(why.find("member at byte 88") != std::string::npos);
+    }
+
+    // Give each NIR instruction a distinct result and fold all the selects
+    // for the four independent (texture, sampler) combinations.
+    glsl_type_singleton_init_or_ref();
+    for (int lane = 0; lane < 4; ++lane) {
+        void* mem = ralloc_context(nullptr);
+        nir_shader_compiler_options compiler{};
+        air_to_nir_options options{};
+        options.apple3 = true;
+        air_shader_info info{};
+        const char* error = nullptr;
+        auto* shader = air_to_nir(mem, bc.data(), bc.size(), nullptr, &options, &compiler, &info, &error);
+        CHECK(shader);
+        if (shader) {
+            nir_lower_reg_intrinsics_to_ssa(shader);
+            unsigned samples = 0, reads = 0;
+            std::vector<nir_intrinsic_instr*> stores;
+            nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+                nir_foreach_instr_safe(instr, block) {
+                    nir_builder b = nir_builder_at(nir_before_instr(instr));
+                    if (instr->type == nir_instr_type_tex) {
+                        auto* tx = nir_instr_as_tex(instr);
+                        CHECK(!tx->is_array && nir_tex_instr_need_sampler(tx));
+                        const float code = tx->texture_index + 16 * tx->sampler_index;
+                        nir_def_rewrite_uses(&tx->def, nir_imm_vec4(&b, code, 0, 0, 0));
+                        ++samples;
+                    } else if (instr->type == nir_instr_type_intrinsic) {
+                        auto* in = nir_instr_as_intrinsic(instr);
+                        if (in->intrinsic == nir_intrinsic_load_global_invocation_id)
+                            nir_def_rewrite_uses(&in->def, nir_imm_ivec3(&b, lane, 0, 0));
+                        if (in->intrinsic == nir_intrinsic_store_ssbo) stores.push_back(in);
+                        if (in->intrinsic == nir_intrinsic_image_load) {
+                            CHECK(nir_src_is_const(in->src[0]));
+                            if (!nir_src_is_const(in->src[0])) continue;
+                            nir_def_rewrite_uses(&in->def, nir_imm_vec4(&b, nir_src_as_uint(in->src[0]), 0, 0, 0));
+                            ++reads;
+                        }
+                    }
+                }
+            }
+            CHECK_EQ(samples, 16u);
+            CHECK_EQ(reads, 2u);
+            while (nir_opt_constant_folding(shader)) {}
+            const int i = lane & 1, j = 1 - i, s = (lane >> 1) * 16;
+            const float want[] = {float(i+s), float(2+j+s), float(4+j+s), float(6+i+s), float(8+j)};
+            CHECK_EQ(stores.size(), 5u);
+            for (unsigned n = 0; n < stores.size() && n < 5; ++n) {
+                CHECK(nir_src_is_const(stores[n]->src[0]));
+                if (nir_src_is_const(stores[n]->src[0])) CHECK_EQ(nir_src_as_float(stores[n]->src[0]), want[n]);
+            }
+        }
+        ralloc_free(mem);
+    }
+    glsl_type_singleton_decref();
+}
+
+TEST(compiler_apple3_texture_arrays_direct) { checkApple3TextureArrays(false); }
+TEST(compiler_apple3_texture_arrays_in_argument_buffer) { checkApple3TextureArrays(true); }
+
+// Corrupt only a metadata string. The LLVM type, its size and the
+// location span remain those of a pair and must not admit three handles.
+TEST(compiler_apple3_texture_arrays_refuse_malformed_descriptors) {
+    const bool saved = compilerSetApple3(true);
+    for (const char* name : {"apple3_array_direct", "apple3_array_set"}) {
+        auto reject = [&](const std::string& from, const std::string& to, const char* reason) {
+            auto bc = bitcodeOf(name);
+            auto it = std::search(bc.begin(), bc.end(), from.begin(), from.end());
+            CHECK(it != bc.end() && from.size() == to.size());
+            if (it == bc.end() || from.size() != to.size()) return;
+            std::copy(to.begin(), to.end(), it);
+            std::string why;
+            CHECK(!compileAir(bc.data(), bc.size(), &why));
+            CHECK(why.find(reason) != std::string::npos);
+        };
+        const bool set = !strcmp(name, "apple3_array_set");
+        reject("array<depthcube<float, sample>, 2>", "array<depthcube<float, sample>, 3>",
+               set ? "invalid wrapped descriptor array" : "invalid type or binding count");
+        reject("texture3d<float, sample>", "texture9d<float, sample>",
+               set ? "descriptor chosen at run time" : "invalid type or binding count");
+    }
+    compilerSetApple3(saved);
+}
+
 // Evaluate the actual AIR lowering for all four pairs, not just its masks.
 // Substitute a distinct constant for each (texture, sampler) instruction and
 // lane id, then fold through the shader's selects to the stored float.

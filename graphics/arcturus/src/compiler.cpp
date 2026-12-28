@@ -749,7 +749,7 @@ static void lowerBarrierArrays(nir_shader* nir, const ir3_compiler* compiler) {
 // Keep this opt-in per process. The ordinary variant keeps its existing
 // keys, including seeds prepared for the system compositor.
 constexpr uint32_t kSplitLocalsTag = 0x53504c36u;
-constexpr uint32_t kApple3Tag = 0x41503336u;
+constexpr uint32_t kApple3Tag = 0x41503430u;
 bool apple3() { return apple3Trial.load(); }
 
 bool splitLocals() {
@@ -3598,6 +3598,7 @@ bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::v
     t.mem = ralloc_context(nullptr);
     air_to_nir_options options{};
     options.interface_only = true;
+    options.apple3 = apple3();
     const char* error = nullptr;
     t.nir = air_to_nir(t.mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
     if (t.nir == nullptr) return refuse(why, std::string("the front end refused its interface: ") + (error ? error : "no reason given"));

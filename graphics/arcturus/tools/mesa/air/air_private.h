@@ -127,6 +127,7 @@ struct air_val {
 struct air_argbuf_member {
    uint64_t offset;        /* bytes from the start of the set: the KEY */
    enum air_resource_kind kind;
+   unsigned array_count;    /* first member of an expanded descriptor array only */
    unsigned metal_id;      /* the member's own air.location_index: Metal's [[id(n)]] */
    unsigned index;         /* the flat per-kind index this frontend allocated */
 

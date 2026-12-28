@@ -2772,6 +2772,45 @@ argbuf_struct_covered(struct air_ctx *c, const struct air_type *st, const struct
    return true;
 }
 
+/* Resource arrays hold separate handles. A layered texture such as
+ * texture2d_array still has one handle and a layer coordinate. */
+static bool
+texture_array_element(const char *name)
+{
+   return name && (!strncmp(name, "texture2d<", 10) || !strncmp(name, "texture3d<", 10) ||
+                   !strncmp(name, "texturecube<", 12) || !strncmp(name, "depth2d<", 8) ||
+                   !strncmp(name, "depthcube<", 10));
+}
+
+/* Both a direct argument and an array<T,N> member of a set describe
+ * N independently of the run of slots. Check the two counts agree. */
+static const char *
+resource_array_element(struct air_ctx *c, const char *name, bool sampler, uint64_t count)
+{
+   const char *element = name + strlen("array<");
+   const char *comma = strrchr(element, ',');
+   if (!comma || !count || count > (sampler ? 16 : AIR_MAX_TEXTURES) ||
+       (sampler ? comma - element != 7 || strncmp(element, "sampler", 7)
+                : !texture_array_element(element) || comma[-1] != '>'))
+      return NULL;
+   const char *p = comma + 1;
+   while (*p == ' ') ++p;
+   unsigned n = 0;
+   while (*p >= '0' && *p <= '9' && n <= count) n = 10 * n + (*p++ - '0');
+   if (n != count || strcmp(p, ">"))
+      return NULL;
+   return ralloc_strndup(c->mem_ctx, element, comma - element);
+}
+
+/* An integer (x, y, face) read uses an image. A sample instead uses a
+ * direction vector with the cube sampler. */
+static bool
+cube_image_read(struct air_ctx *c, const struct air_md *node, const char *type)
+{
+   return c->nir->info.stage == MESA_SHADER_COMPUTE && type && !strncmp(type, "texturecube<", 12) &&
+          md_key(node, "air.read") >= 0 && md_key(node, "air.sample") < 0;
+}
+
 static bool
 argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_type *st,
                struct air_argbuf *ab, unsigned depth)
@@ -2937,16 +2976,31 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
          return air_error(c, "interface: member %s of the argument buffer %s has no "
                              "air.location_index", mname,
                           ab->name ? ab->name : "unnamed");
-      /* The descriptor describes one element. A C array gives its
-       * length in the third field of the member table instead. */
-      if (md_int(desc, mli + 2, &mspan) && mspan != 1)
+      /* C arrays give one descriptor, its size and an element count.
+       * For array<T,N> the span and size can instead cover the full
+       * member. Check the wrapper against both before expanding it. */
+      md_int(desc, mli + 2, &mspan);
+      const struct air_type *mt = st ? argbuf_struct_member(c, st, off) : NULL;
+      const char *tn = md_key_str(desc, "air.arg_type_name");
+      const bool trial = c->options && c->options->apple3 && !is_buffer;
+      if (trial && tn && !strncmp(tn, "array<", 6)) {
+         uint64_t count = array_len ? array_len : msize / 8;
+         tn = resource_array_element(c, tn, is_sampler, count);
+         if (!tn || (mspan != 1 && mspan != count) || msize != (array_len ? 8 : count * 8) ||
+             md_key(desc, "air.write") >= 0 || md_key(desc, "air.read_write") >= 0)
+            return air_error(c, "interface: invalid wrapped descriptor array %s", mname);
+         if (mt && mt->kind == AIR_TYPE_STRUCT && mt->name &&
+             !strncmp(mt->name, "struct.metal::array", 19) && mt->num_members == 1 &&
+             air_type_alloc_size(c->m, mt) == count * 8)
+            mt = mt->members[0];
+         array_len = count;
+         msize = 8;
+      } else if (mspan != 1) {
          return air_error(c, "interface: member %s of the argument buffer %s spans %u "
                              "descriptor indices", mname,
                           ab->name ? ab->name : "unnamed", (unsigned)mspan);
+      }
 
-      /* against the module's own struct type: the member that starts where the
-       * metadata says, of the size it says */
-      const struct air_type *mt = st ? argbuf_struct_member(c, st, off) : NULL;
       unsigned count = 1;
       if (array_len) {
          /* Bound expansion even for a module with no declared set size. */
@@ -3024,9 +3078,16 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
                          : write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE;
       }
 
+      if (trial && array_len && tn) {
+         mtype = tn;
+         if (is_texture && !write && cube_image_read(c, desc, tn))
+            rk = AIR_RESOURCE_IMAGE;
+      }
+
       ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + count);
       for (unsigned j = 0; j < count; j++) {
          ab->members[ab->num_members++] = (struct air_argbuf_member) {
+            .array_count = j == 0 ? array_len : 0,
             .offset = off + j * msize, .kind = rk, .metal_id = (unsigned)mid + j, .index = ~0u,
             .addrspace = addrspace, .read = read, .write = write,
             .name = mname, .type_name = mtype, .node = desc,
@@ -3251,6 +3312,9 @@ argbuf_bind_member(struct air_ctx *c, struct air_argbuf *ab, struct air_argbuf_m
    if (!r)
       return false;   /* add_resource has said why */
    r->argbuf_set = ab->metal_index;
+   if (c->options && c->options->apple3 && r->type_name && !strncmp(r->type_name, "array<", 6) &&
+       (m->kind == AIR_RESOURCE_TEXTURE || m->kind == AIR_RESOURCE_IMAGE || m->kind == AIR_RESOURCE_SAMPLER))
+      r->type_name = m->type_name;  /* declaredElement needs the inner scalar */
    r->argbuf_id = m->metal_id;
    r->argbuf_offset = (unsigned)m->offset;
    return true;
@@ -3296,6 +3360,72 @@ allocate_argbuf_indices(struct air_ctx *c)
    }
 }
 
+/* A typed GEP contributes 8 * index. A byte GEP may scale the
+ * index in 64 bits before gep_into takes the low word. */
+static bool
+descriptor_stride(struct air_ctx *c, nir_def *bytes)
+{
+   if (bytes->parent_instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(bytes->parent_instr);
+   if (alu->op == nir_op_u2u32 || alu->op == nir_op_i2i32) {
+      nir_def *scaled = alu->src[0].src.ssa;
+      if (scaled->parent_instr->type != nir_instr_type_alu || scaled->num_components != 1)
+         return false;
+      alu = nir_instr_as_alu(scaled->parent_instr);
+   }
+   uint64_t n;
+   if (alu->op == nir_op_ishl)
+      return uint_const(c, alu->src[1].src.ssa, &n) && n == 3;
+   return alu->op == nir_op_imul &&
+          ((uint_const(c, alu->src[0].src.ssa, &n) && n == 8) ||
+           (uint_const(c, alu->src[1].src.ssa, &n) && n == 8));
+}
+
+/* A dynamic subscript must name one declared array and use its stride.
+ * A constant read may already have allocated a slot for any element,
+ * so resolve each independently without assuming consecutive slots. */
+static struct air_val *
+argbuf_array_load(struct air_ctx *c, struct air_argbuf *ab, nir_def *offset, const struct air_type *type)
+{
+   uint32_t base = 0;
+   nir_def *rel = NULL;
+   if (!split_offset(offset, &base, &rel, 0) || !rel || !descriptor_stride(c, rel))
+      return NULL;
+   for (unsigned k = 0; k < ab->num_members; ++k) {
+      struct air_argbuf_member *m = &ab->members[k];
+      if (m->offset != base || !m->array_count)
+         continue;
+      const bool sampler = m->kind == AIR_RESOURCE_SAMPLER;
+      const unsigned limit = sampler ? 16 : AIR_MAX_TEXTURES;
+      const bool texture = m->kind == AIR_RESOURCE_TEXTURE || m->kind == AIR_RESOURCE_IMAGE;
+      if (m->array_count > limit || m->write ||
+          !(sampler || (texture && m->read && texture_array_element(m->type_name))))
+         return NULL;
+      const unsigned as = sampler ? 2 : 1;
+      if ((m->addrspace && m->addrspace != as) ||
+          !((type->kind == AIR_TYPE_POINTER && type->addrspace == as) ||
+            (type->kind == AIR_TYPE_INT && type->bits == 64)))
+         return NULL;
+      struct air_val *value = NULL;
+      for (unsigned j = 0; j < m->array_count; ++j) {
+         if (!argbuf_bind_member(c, ab, &m[j]))
+            return NULL;
+         if (m[j].index >= limit) {
+            air_error(c, "instruction: argument buffer array %s exceeds %u slots", m->name, limit);
+            return NULL;
+         }
+         struct air_val *item = air_val_ptr(c, (struct air_ptr) {
+            .class = sampler ? AIR_PTR_SAMPLER : AIR_PTR_TEXTURE, .binding = m[j].index,
+            .is_image = m->kind == AIR_RESOURCE_IMAGE,
+         });
+         value = j ? air_val_ptr_select(c, nir_ieq_imm(&c->b, rel, j * 8), item, value) : item;
+      }
+      return value;
+   }
+   return NULL;
+}
+
 /* A load through an argument-buffer pointer RESOLVES instead of loading: the
  * byte offset names a member, and the member's descriptor names a binding.
  *
@@ -3313,9 +3443,14 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    const char *abname = ab->name ? ab->name : "unnamed";
 
    uint64_t off = 0;
-   /* The index may be computed from a function constant. Resolve only
-    * when its entire offset folds, with the same rules as a switch. */
+   /* Fold a function-constant index first. Only the trial can resolve
+    * a remaining dynamic offset into a declared descriptor array. */
    if (ptr.offset && !uint_const(c, ptr.offset, &off)) {
+      if (c->options && c->options->apple3) {
+         struct air_val *value = argbuf_array_load(c, ab, ptr.offset, type);
+         if (value)
+            return value;
+      }
       air_error(c, "instruction: a load through the argument buffer %s at an offset "
                    "that is not constant, which is a descriptor chosen at run time",
                 abname);
@@ -3708,7 +3843,7 @@ fetch_target(struct air_ctx *c, const struct air_md *node, const struct air_type
    return air_val_ssa(c, fetched);
 }
 
-/* array<texture2d<...>, N> and array<sampler, N> are a run of N direct
+/* Arrays of textures and samplers are a run of N direct
  * bindings. In AIR the entry point takes a pointer to the wrapper array;
  * a GEP and a handle load select its element. A texture2d_array has one
  * binding and a coordinate per layer, an unrelated resource. */
@@ -3719,32 +3854,26 @@ translate_direct_array(struct air_ctx *c, const struct air_md *node, unsigned pa
    uint64_t base, length;
    int loc = md_key(node, "air.location_index");
    unsigned limit = sampler ? 16 : AIR_MAX_TEXTURES;
-   const char *element = name + strlen("array<");
-   const char *comma = strrchr(element, ',');
-   if (!comma || (sampler ? strncmp(element, "sampler,", 8) : strncmp(element, "texture2d<", 10)) ||
-       loc < 0 || !md_int(node, loc + 1, &base) || !md_int(node, loc + 2, &length) ||
+   if (loc < 0 || !md_int(node, loc + 1, &base) || !md_int(node, loc + 2, &length) ||
        !length || base >= limit || length > limit - base ||
        md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0)
       return air_error(c, "interface: invalid or unsupported direct resource array %s", name);
 
-   const char *p = comma + 1;
-   while (*p == ' ') ++p;
-   unsigned n = 0;
-   while (*p >= '0' && *p <= '9' && n <= limit) n = 10 * n + (*p++ - '0');
-   if (n != length || strcmp(p, ">"))
-      return air_error(c, "interface: direct array %s disagrees with its binding count", name);
-
-   const char *tn = ralloc_strndup(c->mem_ctx, element, comma - element);
+   const char *tn = resource_array_element(c, name, sampler, length);
+   if (!tn)
+      return air_error(c, "interface: invalid type or binding count for direct array %s", name);
+   const bool image = !sampler && cube_image_read(c, node, tn);
+   enum air_resource_kind kind = sampler ? AIR_RESOURCE_SAMPLER :
+                                 image ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE;
    for (unsigned i = 0; i < length; i++) {
-      struct air_resource *r = add_resource(c, sampler ? AIR_RESOURCE_SAMPLER : AIR_RESOURCE_TEXTURE,
-                                            base + i, 0, true, false, param, node);
+      struct air_resource *r = add_resource(c, kind, base + i, 0, true, false, param, node);
       if (!r)
          return false;
       r->type_name = tn;
    }
    c->params[param] = air_val_ptr(c, (struct air_ptr) {
       .class = sampler ? AIR_PTR_SAMPLER_ARRAY : AIR_PTR_TEXTURE_ARRAY,
-      .binding = (unsigned)base, .array_length = length,
+      .binding = (unsigned)base, .array_length = length, .is_image = image,
    });
    return true;
 }
@@ -3886,13 +4015,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
-      /* A compute read of a cube by integer (x, y, face) needs an image load.
-       * A direction sample still uses the cube sampler. Restrict this rule to
-       * direct cube arguments: cube arrays have a different layer contract. */
       const char *tn = md_key_str(node, "air.arg_type_name");
-      bool cube_read = c->nir->info.stage == MESA_SHADER_COMPUTE &&
-                       read && !sample && !write && tn && !strncmp(tn, "texturecube<", 12);
-      bool image = write || cube_read;
+      bool image = write || cube_image_read(c, node, tn);
       struct air_ptr p = {
          .class = AIR_PTR_TEXTURE,
          .binding = index,
@@ -4408,7 +4532,7 @@ direct_array_load(struct air_ctx *c, struct air_ptr p, const struct air_type *t)
       return NULL;
    }
    struct air_ptr handle = {
-      .class = sampler ? AIR_PTR_SAMPLER : AIR_PTR_TEXTURE, .binding = p.binding,
+      .class = sampler ? AIR_PTR_SAMPLER : AIR_PTR_TEXTURE, .binding = p.binding, .is_image = p.is_image,
    };
    uint64_t off = 0;
    if (!p.offset || uint_const(c, p.offset, &off)) {
