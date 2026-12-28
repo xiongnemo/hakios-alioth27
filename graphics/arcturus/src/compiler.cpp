@@ -41,6 +41,7 @@ static std::atomic<bool> cacheReadOnly{false};
 void compilerCacheReadOnly(bool enabled) { cacheReadOnly.store(enabled); }
 static std::atomic<bool> apple3Trial{false};
 bool compilerSetApple3(bool enabled) { return apple3Trial.exchange(enabled); }
+bool compilerApple3Enabled() { return apple3Trial.load(); }
 
 static std::atomic<PhaseLog> phaseLog{nullptr};
 void setPhaseLog(PhaseLog sink) { phaseLog.store(sink); }
@@ -1268,7 +1269,7 @@ bool lowerFbRead(nir_shader* nir, uint8_t fbTargets[kMaxTextureSlots], uint32_t 
     }
     if (!ok) {
         return refuse(why, std::string(nir->info.name ? nir->info.name : "the function") +
-                               " reads its render targets through slots past the 16 the table holds, or with no sample to read");
+                               " reads its render targets without a free texture slot or a sample to read");
     }
     // (once a sample: ir3 reads it as per_samp, which compileStage gives the draw as Stage::perSamp)
     if (multisample) nir->info.fs.uses_sample_shading = true;

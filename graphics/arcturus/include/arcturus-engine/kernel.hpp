@@ -50,17 +50,17 @@ constexpr uint32_t kNoRegid = 0xfc;
 constexpr uint32_t kNoConstRegid = 0xff;
 // Sizes of the fixed arrays below. kMaxBufs is the assembler's MAX_BUFS. kMaxTextureSlots is the front end's
 // AIR_MAX_TEXTURES, and 16 is also where ir3 stops folding t#/s# into the instruction (ir3_cp.c: the fold is < 16);
-// a kernel declaring a texture or sampler index at or above it is refused by name when compiled. kMaxUboRanges is ir3's
+// above 15 the instruction uses a register. kMaxUboRanges is ir3's
 // own IR3_MAX_UBO_PUSH_RANGES: ir3 decides how many ranges to push within the constant budget, and a Kernel holding
 // fewer refused what ir3 had compiled (Resident Evil 4's tonemap and deferred lighting push 9 and 11).
 constexpr uint32_t kMaxUboRanges = 32;
 constexpr uint32_t kMaxBufs = 4;
 constexpr uint32_t kMaxTextureSlots = 32;
-// a draw's stages keep 16 (render.cpp lays both stages' texture and sampler tables into 4 KiB of the pass's table); a
-// kernel has 32: SP_CS_TEX_COUNT is 8 bits and 16 is Gallium's own choice for GL, not the GPU's, and ir3 reaches an
-// index past 15 through a register instead of folding it (ir3_cp.c). VFX's vfx_hybrid_composite reads 18 textures
-// at indices to 19 and stores two images at 17 and 18.
-constexpr uint32_t kMaxDrawTextureSlots = 16;
+// The compact draw layout keeps 16 textures per stage. The A650 Apple3
+// trial can use 31 (the five-bit NSAMP mirrors NTEX). Both keep 16 samplers.
+constexpr uint32_t kCompactDrawTextureSlots = 16;
+constexpr uint32_t kMaxDrawTextureSlots = 31;
+constexpr uint32_t kMaxDrawSamplerSlots = 16;
 
 // What one Metal texture index is to a kernel, as its instructions use it (see Kernel::textures).
 enum KernelTextureKind : uint8_t {
