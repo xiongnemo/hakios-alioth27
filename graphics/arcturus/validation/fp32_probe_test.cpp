@@ -2,6 +2,7 @@
 #include "../runtime/swap_engine.h"
 #include <cstdio>
 #include "../runtime/fp32_probe.h"
+#include "../runtime/icb.h"
 #include "../runtime/gmem_heavy.h"
 #include "test.hpp"
 #include <cstdlib>
@@ -141,7 +142,7 @@ TEST(compat_is_a_single_exact_icon_process_and_one_hex_byte) {
         CHECK(hm_compat_mask(id, name, bad) == -1);
 }
 
-TEST(apple3_experiments_select_one_process_or_all_on_alioth) {
+TEST(apple3_options_default_to_every_valid_client_on_alioth) {
     auto on = [](const char *args) {
         return hm_apple3_requested(0x06050002u, "SystemCheck", args);
     };
@@ -151,21 +152,23 @@ TEST(apple3_experiments_select_one_process_or_all_on_alioth) {
     CHECK(!hm_apple3_requested(0x06050002u, nullptr, "metal_apple3=SystemCheck"));
     CHECK(!hm_apple3_requested(0x06050002u, "1", "metal_apple3=1"));
     CHECK(!on(nullptr));
-    for (auto args : {"", "metal_apple3=0", "metal_apple3", "metal_apple3=",
+    CHECK(on(""));
+    CHECK(on("other_metal_apple3=SystemCheck"));
+    for (auto args : {"metal_apple3=0", "metal_apple3", "metal_apple3=",
                       "metal_apple3=System", "metal_apple3=SystemCheck2", "metal_apple3=systemcheck",
-                      "metal_apple3=SystemCheck,SpringBoard", "other_metal_apple3=SystemCheck",
+                      "metal_apple3=SystemCheck,SpringBoard",
                       "metal_apple3=SystemCheck metal_apple3=0", "metal_apple3=SystemCheck metal_apple3=SystemCheck"})
         CHECK(!on(args));
 }
 
-TEST(apple3_limit_shared_memory_is_published_only_where_it_is_asked_for) {
+TEST(apple3_limit_shared_memory_follows_the_client_selection) {
     auto bytes = [](uint32_t chip, const char* name, const char* args) {
         return hm_apple3_shared_bytes(hm_apple3_requested(chip, name, args));
     };
     constexpr uint32_t chip = 0x06050002u;
     const char* args = "metal_apple3=SystemCheck";
     CHECK_EQ(bytes(chip, "SystemCheck", args), 16384u);
-    CHECK_EQ(bytes(chip, "SystemCheck", ""), 0u);   // keep the base class, even an absent selector
+    CHECK_EQ(bytes(chip, "SystemCheck", ""), 16384u);
     CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=1"), 16384u);  // every program
     CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=SystemCheck metal_apple3=0"), 0u);
     CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=0"), 0u);
@@ -173,17 +176,45 @@ TEST(apple3_limit_shared_memory_is_published_only_where_it_is_asked_for) {
     CHECK_EQ(bytes(0x06030500u, "SystemCheck", args), 0u);
 }
 
+TEST(a650_six_defaults_match_the_all_client_run_and_can_be_overridden_independently) {
+    constexpr uint32_t chip = 0x06050002u;
+    const struct {
+        const char* key;
+        bool (*on)(uint32_t, const char*, const char*);
+    } policy[] = {
+        {"metal_apple3", hm_apple3_requested}, {"metal_archive", hm_archive_requested},
+        {"metal_icb_gpu", hm_icb_gpu_on}, {"metal_xr_round", hm_xr_round_requested},
+        {"metal_nocopy", hm_nocopy_requested}, {"metal_nocopy_tex", hm_nocopy_tex_requested},
+    };
+    std::string all;
+    for (auto& p : policy) all += std::string(" ") + p.key + "=1";
+    for (auto& p : policy) {
+        const std::string key(p.key);
+        for (auto name : {"SystemCheck", "backboardd"}) {
+            CHECK(p.on(chip, name, ""));
+            CHECK(p.on(chip, name, all.c_str()));
+            CHECK(!p.on(chip, name, (key + "=").c_str()));
+            CHECK(!p.on(chip, name, (all + " " + key + "=1").c_str()));
+            CHECK(!p.on(0x06030500u, name, ""));
+            for (auto& q : policy)
+                CHECK(q.on(chip, name, (key + "=0").c_str()) == (&p != &q));
+        }
+        CHECK(p.on(chip, "SystemCheck", (key + "=SystemCheck").c_str()));
+        CHECK(!p.on(chip, "backboardd", (key + "=SystemCheck").c_str()));
+    }
+}
+
 TEST(an_unproven_metal_option_is_off_unless_asked_for) {
-    auto on = [](const char* args) { return hm_metal_opt_in(0x06050002u, "SystemCheck", args, "metal_nocopy"); };
+    auto on = [](const char* args) { return hm_metal_opt_in(0x06050002u, "SystemCheck", args, "metal_recipe"); };
     CHECK(!on(""));
     CHECK(!on("gpu=1 metal=1"));
-    CHECK(!on("metal_nocopy"));                       // bare
-    CHECK(!on("metal_nocopy=0"));
-    CHECK(!on("metal_nocopy=Safari"));
-    CHECK(!on("xmetal_nocopy=1"));
-    CHECK(on("gpu=1 metal_nocopy=1 metal=1"));
-    CHECK(on("metal_nocopy=SystemCheck"));
-    CHECK(!hm_metal_opt_in(0x06030500u, "SystemCheck", "metal_nocopy=1", "metal_nocopy"));   // the A650 alone, so far
+    CHECK(!on("metal_recipe"));                       // bare
+    CHECK(!on("metal_recipe=0"));
+    CHECK(!on("metal_recipe=Safari"));
+    CHECK(!on("xmetal_recipe=1"));
+    CHECK(on("gpu=1 metal_recipe=1 metal=1"));
+    CHECK(on("metal_recipe=SystemCheck"));
+    CHECK(!hm_metal_opt_in(0x06030500u, "SystemCheck", "metal_recipe=1", "metal_recipe"));   // the A650 alone, so far
 }
 
 TEST(signed_base_has_a_per_client_gate_and_never_truncates_ns_integer) {

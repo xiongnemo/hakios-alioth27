@@ -121,7 +121,7 @@ hm_icb_grid_ok(const uint64_t grid[3], const uint64_t group[3], bool threads, ui
 static inline bool
 hm_icb_gpu_on(uint32_t chip, const char *name, const char *args)
 {
-	return hm_metal_opt_in(chip, name, args, "metal_icb_gpu");
+	return hm_metal_option(chip, name, args, "metal_icb_gpu");
 }
 
 static inline bool

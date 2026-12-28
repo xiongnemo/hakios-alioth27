@@ -251,7 +251,8 @@ TEST(icb_thread_grids_and_group_grids_have_different_products) {
 
 TEST(icb_gpu_ranges_read_at_execution_and_leave_holes_off) {
     CHECK(hm_icb_gpu_on(0x06050002, "SystemCheck", "metal_icb_gpu=SystemCheck"));
-    CHECK(!hm_icb_gpu_on(0x06050002, "SystemCheck", ""));
+    CHECK(hm_icb_gpu_on(0x06050002, "SystemCheck", ""));
+    CHECK(!hm_icb_gpu_on(0x06050002, "SystemCheck", "metal_icb_gpu=0"));
     CHECK(!hm_icb_gpu_on(0x06050002, "SystemCheck", "metal_icb_gpu=System"));
     CHECK(!hm_icb_gpu_on(0x06050001, "SystemCheck", "metal_icb_gpu=1"));
     CHECK(hm_icb_range_buffer(24,16));
