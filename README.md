@@ -49,13 +49,13 @@ iOS 27.2 on a Redmi K40, 27 to 29 December 2026, drawn by the phone's GPU.
     <td align="center"><img src="Documentation/assets/alioth/ios27-bluetooth-2026-12-28.jpg" width="195" alt="Bluetooth settings on iOS 27.2 on the Redmi K40, another phone connected"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-safari-2026-12-28.jpg" width="195" alt="Google in Safari on iOS 27.2 on the Redmi K40"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-notes-2026-12-28.jpg" width="195" alt="Notes with the keyboard on iOS 27.2 on the Redmi K40"></td>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-wallpapers-2026-12-29.jpg" width="195" alt="The lock screen's wallpapers on iOS 27.2 on the Redmi K40"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-customize-2026-12-29.jpg" width="195" alt="The lock screen's editor on iOS 27.2 on the Redmi K40"></td>
   </tr>
   <tr>
     <td width="25%">Settings > Bluetooth, another phone just paired and connected.</td>
     <td width="25%">Google in Safari over Wi-Fi, at the panel's own 1080 x 2400. The list of trending searches is blurred.</td>
     <td width="25%">Notes with the keyboard, 1080 x 2400 too.</td>
-    <td width="25%">The lock screen held: its wallpapers, with Customize.</td>
+    <td width="25%">The lock screen's editor (hold the lock screen, then Customize).</td>
   </tr>
 </table>
 
@@ -85,8 +85,8 @@ only: nothing is written to the phone, nothing is kept over a reboot, and the re
 | Infrared LED, flashlight | The infrared LED's engine sends a test signal, not tried on a television. The flashlight's module answers and has not been lit yet. Both off unless asked for. |
 | GPS | The receiver in the modem works: indoors, without any help data, the first position came after four minutes. iOS's own location service has not been tried with it yet. Off unless asked for. |
 | Microphones, cameras, telephony | Not working. |
-| Notes and Calendar widgets | Have their content since 29 December (two starts). |
-| The lock screen's Customize | Opens since 29 December (two starts); nothing has been changed and kept with it yet. |
+| Notes and Calendar widgets | Have their content since 29 December. |
+| The lock screen's Customize | Opens since 29 December; nothing has been changed and kept with it yet. |
 
 "Seen on the phone", "runs in QEMU" and "passes the host tests" are three different things here, as upstream says. The
 table above is what was seen on the phone, unless it says otherwise. Details, boot arguments and the files each part needs:

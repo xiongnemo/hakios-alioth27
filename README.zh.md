@@ -44,13 +44,13 @@ Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日到 29 日，画面由手机�
     <td align="center"><img src="Documentation/assets/alioth/ios27-bluetooth-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的蓝牙设置，已连接另一台手机"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-safari-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的 Safari，打开谷歌"></td>
     <td align="center"><img src="Documentation/assets/alioth/ios27-notes-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的备忘录和键盘"></td>
-    <td align="center"><img src="Documentation/assets/alioth/ios27-wallpapers-2026-12-29.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的锁屏壁纸"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-customize-2026-12-29.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的锁屏编辑"></td>
   </tr>
   <tr>
     <td width="25%">设置 > 蓝牙，刚和另一台手机配对并连接上。</td>
     <td width="25%">Safari 通过 Wi-Fi 打开谷歌，画面是屏幕自己的 1080 x 2400。热搜列表已模糊处理。</td>
     <td width="25%">备忘录和键盘，同样是 1080 x 2400。</td>
-    <td width="25%">长按锁屏：选择壁纸，下面是「自定」。</td>
+    <td width="25%">锁屏编辑页（长按锁屏，再点「自定」）。</td>
   </tr>
 </table>
 
@@ -80,8 +80,8 @@ Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日到 29 日，画面由手机�
 | 红外发射、手电筒 | 红外发射电路能发出测试信号，还没对着电视试过；手电筒模块有应答，还没点亮过。两个都默认关闭。 |
 | GPS | 基带里的接收机能用：在室内、没有任何辅助数据时，四分钟得到第一个位置。iOS 自己的定位服务还没试过。默认关闭。 |
 | 麦克风、相机、电话 | 不能用。 |
-| 「备忘录」和「日历」小组件 | 12 月 29 日起能显示内容（两次开机都正常）。 |
-| 锁屏的「自定」 | 12 月 29 日起能打开（两次开机都正常）；还没用它改过并保存壁纸。 |
+| 「备忘录」和「日历」小组件 | 12 月 29 日起能显示内容。 |
+| 锁屏的「自定」 | 12 月 29 日起能打开；还没用它改过并保存壁纸。 |
 
 和上游一样，「在手机上看到」「在 QEMU 里能跑」「电脑上的测试通过」是三回事。上表除非另外注明，写的都是在手机上看到的。细节、
 启动参数和每个部分需要的文件，见[板级 README](arch/arm64/boot/dts/alioth/README.md)（英文）。
