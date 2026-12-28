@@ -92,6 +92,60 @@ gx_note(const char *s)
 	if (gx_rest.mode == 1 || gx_rest.wakes == 0) hakios_say("gpu-rest: %s\n", s);
 }
 
+/* Same 100 ms bound and last sample as wait_for(). Preserve that exact
+ * sample for diagnostics, including on the timeout path. */
+static uint32_t
+gx_rscc_wait(uint32_t regno, uint32_t mask, uint32_t expected)
+{
+	for (unsigned i = 0;; i++) {
+		uint32_t v = rd(rscc.base + regno);
+		if ((v & mask) == expected || i == 1000) return v;
+		sleep_us(100);
+	}
+}
+
+/* Neither the CX gates nor CB0 are optional when no LLC slices are
+ * leased: the plain translation must survive with MAIR1 still zero. */
+static bool
+gx_retained(void)
+{
+	if (kll.poisoned || kll_tlb_failed || !rest_cx_check(true)) {
+		hakios_say("gpu-rest: CX poisoned=%u tlb_failed=%u\n", (unsigned)kll.poisoned, (unsigned)kll_tlb_failed);
+		return gx_rest_fail("CX clocks");
+	}
+	uint32_t gx = rd(gpucc.base + GPUCC_GX_GDSCR);
+	if ((gx & GDSC_POWER_ON) || gx_rest.mode == 1 || !gx_rest.wakes)
+		hakios_say("gpu-rest: CX clocks ok gx_gdscr=%#x\n", gx);
+	if (gx & GDSC_POWER_ON) return gx_rest_fail("GX power");
+	if (!rest_context_check(true)) return gx_rest_fail("CB0");
+	if (gx_rest.mode == 1 || !gx_rest.wakes)
+		hakios_say("gpu-rest: CB0 ok llc=%u mair1=%#x\n", (unsigned)kll.online, kll_mair ? KLL_NWA : 0u);
+	return true;
+}
+
+static bool
+gx_rscc_sleep(void)
+{
+	/* alioth 16.5 releases REQ as soon as STATUS0[16] is seen, also
+	 * on timeout. Check that the sequencer drains AFTER that edge and
+	 * sleep remains asserted. Never log while holding the request up. */
+	uint64_t begin = now_us();
+	wr(gmu.base + GMU_RSCC_CONTROL_REQ, 1);
+	uint32_t status = gx_rscc_wait(RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP);
+	uint32_t seq = rd(rscc.base + RSCC_SEQ_BUSY_DRV0);
+	wr(gmu.base + GMU_RSCC_CONTROL_REQ, 0);
+	rsc_awake = false;
+	uint64_t release = now_us();
+	uint32_t end = gx_rscc_wait(RSCC_SEQ_BUSY_DRV0, ~0u, 0);
+	uint32_t held = rd(rscc.base + RSCC_RSC_STATUS0_DRV0);
+	const char *reason = !(status & RSCC_ASLEEP) ? "RSCC asleep" : end ? "RSCC sequencer" :
+	    !(held & RSCC_ASLEEP) ? "RSCC lost sleep" : NULL;
+	if (reason || gx_rest.mode == 1 || !gx_rest.wakes)
+		hakios_say("gpu-rest: RSCC status_req=%#x seq_req=%#x seq_end=%#x status_end=%#x req_us=%llu drain_us=%llu\n",
+		    status, seq, end, held, (unsigned long long)(release - begin), (unsigned long long)(now_us() - release));
+	return reason ? gx_rest_fail(reason) : gx_retained();
+}
+
 static bool
 gx_sleep(void)
 {
@@ -135,13 +189,7 @@ gx_sleep(void)
 	wr(gmu.base + GMU_CM3_SYSRESET, 1);
 	if (rd(gmu.base + GMU_CM3_SYSRESET) != 1) return gx_rest_fail("CM3 reset");
 	gmu_runs = false;
-	wr(gmu.base + GMU_RSCC_CONTROL_REQ, 1);
-	ok = wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100) &&
-	    wait_for(&rscc, RSCC_SEQ_BUSY_DRV0, ~0u, 0, 100);
-	wr(gmu.base + GMU_RSCC_CONTROL_REQ, 0);
-	rsc_awake = false;
-	if (!ok || !rest_llc_clocks() || !rest_llc_context() ||
-	    (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) return gx_rest_fail("RSCC or CX");
+	if (!gx_rscc_sleep()) return false;
 	gx_rest.since = now_us();
 	gx_rest.phase = GX_SLEEP;
 	gx_rest.sleeps++;
@@ -160,7 +208,8 @@ gx_wake(void)
 	if (gx_rest.mode == 2 && rest_enabled()) rest_state_at(REST_GX_SWITCH, mach_absolute_time());
 	gx_rest.asleep += began - gx_rest.since;
 	gx_note("waking GMU and restoring HFI queues");
-	if (!rest_llc_clocks() || !rest_llc_context() || !rest_gmu_restart()) return gx_rest_fail("GMU restart");
+	if (!gx_retained()) return false;
+	if (!rest_gmu_restart()) return gx_rest_fail("GMU restart");
 	if (!rest_llc_resume()) return gx_rest_fail("LLC route or CB0");
 	gx_note("GMU restarted at 305 MHz, LLC checked, starting SQE");
 	/* The old sentinel must not pass a second self-test. The first

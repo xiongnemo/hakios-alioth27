@@ -4,6 +4,12 @@
 static uint32_t gx_model_ring[RING_WORDS];
 static unsigned gx_model_commands;
 static bool gx_omit_write, gx_no_halt, gx_inject, gx_drop_req;
+enum gx_after_req {
+	GX_OK, GX_HANDSHAKE, GX_SEQ_STUCK, GX_NOT_HELD, GX_NO_CLOCK, GX_NO_CONTEXT,
+	GX_PLAIN_MAIR, GX_DOMAIN_ON, GX_LOST_TLB
+};
+static enum gx_after_req gx_fault;
+static bool gx_req, gx_wrong_read;
 static vm_offset_t gx_lose;
 static uint32_t *gx_done;
 
@@ -16,6 +22,7 @@ gx_reg(vm_offset_t addr)
 static void
 gx_model_read(vm_offset_t addr)
 {
+	if (gx_fault == GX_NO_CLOCK && gx_req && addr >= SMMU && addr < SMMU + 0x10000) gx_wrong_read = true;
 	if (gx_reg(addr)) CHECK(*reg(GPUCC + GPUCC_GX_GDSCR) & GDSC_POWER_ON, "GX read while asleep %#lx", (unsigned long)addr);
 }
 
@@ -43,6 +50,23 @@ gx_model_write(vm_offset_t addr, uint32_t value)
 	}
 	if (gx_drop_req && addr == GMU + GMU_RSCC_CONTROL_REQ && value == 1)
 		*reg(rscc.base + RSCC_RSC_STATUS0_DRV0) &= ~RSCC_ASLEEP;
+	if (addr == GMU + GMU_RSCC_CONTROL_REQ && value == 1) {
+		gx_req = true;
+		if (gx_fault == GX_HANDSHAKE || gx_fault == GX_SEQ_STUCK) *reg(rscc.base + RSCC_SEQ_BUSY_DRV0) = 0x11;
+	}
+	if (addr == GMU + GMU_RSCC_CONTROL_REQ && !value && gx_req) {
+		vm_offset_t cb = SMMU + smmu_context(&core_space);
+		switch (gx_fault) {
+		case GX_HANDSHAKE: *reg(rscc.base + RSCC_SEQ_BUSY_DRV0) = 0; break;
+		case GX_NOT_HELD: *reg(rscc.base + RSCC_RSC_STATUS0_DRV0) = 0x1000000; break;
+		case GX_NO_CLOCK: *reg(GPUCC + GPUCC_SMMU_VOTE_CBCR) = CBCR_OFF; break;
+		case GX_NO_CONTEXT: *reg(cb + SMMU_CB_TCR) = 0x4; break;
+		case GX_PLAIN_MAIR: *reg(cb + SMMU_CB_MAIR1) = 0x55; break;
+		case GX_DOMAIN_ON: *reg(GPUCC + GPUCC_GX_GDSCR) = GDSC_POWER_ON; break;
+		case GX_LOST_TLB: kll_tlb_failed = true; break;
+		default: break;
+		}
+	}
 	if (addr == gx_lose) *reg(addr) ^= 1;
 	if (addr == gpu.base + CP_RB_WPTR) {
 		CHECK(*reg(gpu.base + CP_SQE_CNTL) == 1 && rest_llc_ready(), "route and SQE before commands");
@@ -201,7 +225,43 @@ gx_stop_failed(enum rest_hfi_failure fault, bool rsc)
 }
 static void gx_no_reply(void) { gx_stop_failed(REST_HFI_NO_REPLY, false); }
 static void gx_rejected(void) { gx_stop_failed(REST_HFI_REFUSE, false); }
-static void gx_no_rscc(void) { gx_stop_failed(REST_HFI_GOOD, true); }
+static void gx_no_rscc(void) {
+	gx_stop_failed(REST_HFI_GOOD, true);
+	CHECK(logged("FAILED RSCC asleep") && logged("status_req=0 ") && !*reg(GMU + GMU_RSCC_CONTROL_REQ),
+	    "report the missing sleep bit, release the request");
+}
+
+/* A sequencer which waits for the request to drop must still be idle
+ * and the sleep bit must still hold before this can count as a sleep. */
+static void
+gx_release_first(void)
+{
+	gx_setup(false, false);
+	gx_fault = GX_HANDSHAKE;
+	CHECK(gx_rest_start() && logged("cycle PASS") && logged("seq_req=0x11") &&
+	    logged("seq_end=0 ") && logged("CB0 ok llc=0 mair1=0") &&
+	    gx_rest.wakes == 1 && !kll.changed && !kll.online && !kll_mapping,
+	    "no LLC, sequencer idle on release: %s", log_text);
+}
+static void
+gx_after_drop(enum gx_after_req fault, bool lease, const char *cause, const char *value)
+{
+	gx_setup(true, lease);
+	gx_fault = fault;
+	unsigned before = write_count;
+	CHECK(!gx_sleep() && !gx_wrong_read && gx_rest.phase == GX_FAILED && dvfs_blocked &&
+	    !gx_rest.sleeps && !gx_rest.wakes && !core_runs && !gmu_runs && !*reg(GMU + GMU_RSCC_CONTROL_REQ) &&
+	    written(GMU + GMU_RSCC_CONTROL_REQ, 2, before) < 0 &&
+	    !hakios_gpu_submit(NULL, NULL, 0, false) && logged(cause) && logged(value),
+	    "named failure on drop: %s", log_text);
+}
+static void gx_seq_stuck(void) { gx_after_drop(GX_SEQ_STUCK, false, "FAILED RSCC sequencer", "seq_end=0x11"); }
+static void gx_not_held(void) { gx_after_drop(GX_NOT_HELD, true, "FAILED RSCC lost sleep", "status_end=0x1000000"); }
+static void gx_cx_gate(void) { gx_after_drop(GX_NO_CLOCK, false, "FAILED CX clocks", "SMMU_VOTE_CBCR=0x80000000"); }
+static void gx_cb_tcr(void) { gx_after_drop(GX_NO_CONTEXT, true, "FAILED CB0", "TCR=0x4 "); }
+static void gx_cb_plain(void) { gx_after_drop(GX_PLAIN_MAIR, false, "FAILED CB0", "MAIR1=0x55 "); }
+static void gx_did_not_stay_off(void) { gx_after_drop(GX_DOMAIN_ON, true, "FAILED GX power", "gx_gdscr=0x80000000"); }
+static void gx_tlb_lost(void) { gx_after_drop(GX_LOST_TLB, true, "FAILED CX clocks", "tlb_failed=1"); }
 
 static void
 gx_lost(uint32_t offset)
@@ -351,6 +411,9 @@ gx_unmap_timeout(void)
 }
 
 #define GPU_REST_CYCLE_SCENARIOS \
+	{ "gx_release_first", gx_release_first }, { "gx_seq_stuck", gx_seq_stuck }, { "gx_not_held", gx_not_held }, \
+	{ "gx_cx_gate", gx_cx_gate }, { "gx_cb_tcr", gx_cb_tcr }, { "gx_cb_plain", gx_cb_plain }, \
+	{ "gx_did_not_stay_off", gx_did_not_stay_off }, { "gx_tlb_lost", gx_tlb_lost }, \
 	{ "gx_unmap_timeout", gx_unmap_timeout }, \
 	{ "gx_governor", gx_governor }, { "gx_exit_llc", gx_exit_llc }, { "gx_exit_plain", gx_exit_plain }, \
 	{ "gx_bad_wake", gx_bad_wake }, { "gx_lost_cx", gx_lost_cx }, \

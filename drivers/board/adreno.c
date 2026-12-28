@@ -3565,18 +3565,40 @@ undo:
  * GBIF belongs to CX (step 6), not to the RBBM in GX. No register in
  * the 3D core is needed even when exiting directly from slumber.
  */
+/* Keep the value of the actual failed read. A second dump could hide
+ * a transient, and after losing an upstream clock the next MMIO is unsafe. */
+static bool
+rest_check(bool report, const char *name, uint32_t value, uint32_t mask, uint32_t expected)
+{
+	if ((value & mask) == (expected & mask)) return true;
+	if (report) hakios_say("gpu-rest: %s=%#x mask=%#x want=%#x\n", name, value, mask, expected & mask);
+	return false;
+}
+
+static bool
+rest_cx_check(bool report)
+{
+	const uint32_t mask = CBCR_ENABLE | CBCR_OFF;
+	if (cx_off || !kll_cx_layout() || !gcc.base || !gpucc.base || !gmu.base ||
+	    gcc.phys != 0x00100000 || gpucc.phys != 0x03d90000 || gmu.phys != 0x03d6a000) {
+		if (report) hakios_say("gpu-rest: CX mapping unavailable cx_off=%u\n", (unsigned)cx_off);
+		return false;
+	}
+	if (!rest_check(report, "GCC_GPU_CFG_AHB_CBCR", rd(gcc.base + GCC_GPU_CFG_AHB_CBCR), mask, CBCR_ENABLE)) return false;
+	const uint32_t gdsc = rd(gpucc.base + GPUCC_CX_GDSCR), hw = rd(gpucc.base + GPUCC_CX_HW_CTRL);
+	if (!((gdsc | hw) & GDSC_POWER_ON)) {
+		if (report) hakios_say("gpu-rest: CX_GDSCR=%#x CX_HW_CTRL=%#x\n", gdsc, hw);
+		return false;
+	}
+	return rest_check(report, "AHB_CBCR", rd(gpucc.base + GPUCC_AHB_CBCR), mask, CBCR_ENABLE) &&
+	    rest_check(report, "CX_GMU_CBCR", rd(gpucc.base + GPUCC_CX_GMU_CBCR), mask, CBCR_ENABLE) &&
+	    rest_check(report, "SMMU_VOTE_CBCR", rd(gpucc.base + GPUCC_SMMU_VOTE_CBCR), mask, CBCR_ENABLE);
+}
+
 static bool
 rest_cx_live(void)
 {
-	const uint32_t mask = CBCR_ENABLE | CBCR_OFF;
-
-	return !cx_off && kll_cx_layout() &&
-	    gcc.base && gpucc.base && gmu.base && gcc.phys == 0x00100000 &&
-	    gpucc.phys == 0x03d90000 && gmu.phys == 0x03d6a000 &&
-	    (rd(gcc.base + GCC_GPU_CFG_AHB_CBCR) & mask) == CBCR_ENABLE && cx_is_on() &&
-	    (rd(gpucc.base + GPUCC_AHB_CBCR) & mask) == CBCR_ENABLE &&
-	    (rd(gpucc.base + GPUCC_CX_GMU_CBCR) & mask) == CBCR_ENABLE &&
-	    (rd(gpucc.base + GPUCC_SMMU_VOTE_CBCR) & mask) == CBCR_ENABLE;
+	return rest_cx_check(false);
 }
 
 static bool
@@ -3589,23 +3611,38 @@ rest_llc_clocks(void)
  * and attributes. The K40 reads SCTLR bit 12 clear, TCR2[6:5] set
  * and FSR format bits non-zero even on a fault-free context. */
 static bool
-rest_llc_context(void)
+rest_context_check(bool report)
 {
 	if (core_space.context || !core_space.root || !core_space.tables || !core_space.table_count ||
-	    core_space.tables[0].table != core_space.root || second_space_is_on || second_stream_is_on) return false;
+	    core_space.tables[0].table != core_space.root || second_space_is_on || second_stream_is_on) {
+		if (report) hakios_say("gpu-rest: CB0 mapping changed context=%u second=%u/%u\n",
+		    (unsigned)core_space.context, (unsigned)second_space_is_on, (unsigned)second_stream_is_on);
+		return false;
+	}
 	const vm_offset_t cb = smmu.base + smmu_context(&core_space);
 	const uint64_t root = core_space.tables[0].phys;
 	const uint32_t control = SMMU_SCTLR_ON | core_space.control;
 
-	return rd(smmu.base + SMMU_SMR(CORE_MATCH)) == (SMMU_SMR_VALID | (SMMU_STREAM_MASK | 1u) << 16) &&
-	    !(rd(smmu.base + SMMU_S2CR(CORE_MATCH)) & 0x300ffu) &&
-	    (rd(smmu.base + smmu_page + SMMU_CBAR(0)) & 0x30000u) == (SMMU_CBAR_STAGE_1 & 0x30000u) &&
-	    rd(smmu.base + smmu_page + SMMU_CBA2R(0)) == SMMU_CBA2R_64_BIT &&
-	    !((rd(cb + SMMU_CB_SCTLR) ^ control) & ~(1u << 12)) &&
-	    rd(cb + SMMU_CB_TTBR0) == (uint32_t)root && rd(cb + SMMU_CB_TTBR0 + 4) == (uint32_t)(root >> 32) &&
-	    rd(cb + SMMU_CB_TCR) == SMMU_TCR_39_BITS && (rd(cb + SMMU_CB_TCR2) & ~0x60u) == SMMU_TCR2 &&
-	    rd(cb + SMMU_CB_MAIR0) == SMMU_MAIR0 && rd(cb + SMMU_CB_MAIR1) == (kll_mair ? KLL_NWA : 0) &&
-	    !(rd(cb + SMMU_CB_TLBSTATUS) & 1u) && !(rd(cb + SMMU_CB_FSR) & SMMU_FSR_ALL);
+	return rest_check(report, "SMR", rd(smmu.base + SMMU_SMR(CORE_MATCH)), ~0u,
+	    SMMU_SMR_VALID | (SMMU_STREAM_MASK | 1u) << 16) &&
+	    rest_check(report, "S2CR", rd(smmu.base + SMMU_S2CR(CORE_MATCH)), 0x300ffu, 0) &&
+	    rest_check(report, "CBAR", rd(smmu.base + smmu_page + SMMU_CBAR(0)), 0x30000u, SMMU_CBAR_STAGE_1) &&
+	    rest_check(report, "CBA2R", rd(smmu.base + smmu_page + SMMU_CBA2R(0)), ~0u, SMMU_CBA2R_64_BIT) &&
+	    rest_check(report, "SCTLR", rd(cb + SMMU_CB_SCTLR), ~(1u << 12), control) &&
+	    rest_check(report, "TTBR0_LO", rd(cb + SMMU_CB_TTBR0), ~0u, (uint32_t)root) &&
+	    rest_check(report, "TTBR0_HI", rd(cb + SMMU_CB_TTBR0 + 4), ~0u, (uint32_t)(root >> 32)) &&
+	    rest_check(report, "TCR", rd(cb + SMMU_CB_TCR), ~0u, SMMU_TCR_39_BITS) &&
+	    rest_check(report, "TCR2", rd(cb + SMMU_CB_TCR2), ~0x60u, SMMU_TCR2) &&
+	    rest_check(report, "MAIR0", rd(cb + SMMU_CB_MAIR0), ~0u, SMMU_MAIR0) &&
+	    rest_check(report, "MAIR1", rd(cb + SMMU_CB_MAIR1), ~0u, kll_mair ? KLL_NWA : 0) &&
+	    rest_check(report, "TLBSTATUS", rd(cb + SMMU_CB_TLBSTATUS), 1u, 0) &&
+	    rest_check(report, "FSR", rd(cb + SMMU_CB_FSR), SMMU_FSR_ALL, 0);
+}
+
+static bool
+rest_llc_context(void)
+{
+	return rest_context_check(false);
 }
 
 /* Require the complete post-activation image on every bank. A lost
