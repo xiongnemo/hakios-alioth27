@@ -39,7 +39,12 @@ typedef struct fake_task *task_t;
 struct fake_thread {
 	queue_chain_t task_threads;
 	int state;
+	unsigned options;
+	uint64_t ticks;
 };
+#define TH_OPT_IDLE_THREAD 1
+static int kernel_locked;
+static uint64_t recount_thread_time_mach(thread_t th) { return th->ticks; }
 #define TH_RUN                  0x04
 static struct fake_task the_task, kernel_task_itself;
 static struct fake_thread the_thread;
@@ -57,8 +62,8 @@ static struct proc *get_bsdtask_info(task_t task) { return task == &the_task ? (
     task == &peer ? (struct proc *)(void *)&peer_proc : NULL; }
 char *proc_name_address(struct proc *p) { return (char *)((void *)p == &peer_proc ? "chronod" : short_name); }
 char *proc_longname_address(void *p) { return (char *)(p == &peer_proc ? "chronod" : long_name); }
-static void task_lock(task_t task) { (void)task; }
-static void task_unlock(task_t task) { (void)task; }
+static void task_lock(task_t task) { kernel_locked += task == kernel_task; }
+static void task_unlock(task_t task) { kernel_locked -= task == kernel_task; }
 static void task_reference(task_t task) { (void)task; references++; }
 static void task_deallocate(task_t task) { (void)task; releases++; }
 static uint64_t thread_tid(thread_t thread) { (void)thread; return 1; }
@@ -392,10 +397,86 @@ stack_exact(void)
 	CHECK(strstr(console, "user_stops") == NULL, "legacy header changed");
 }
 
+#include "../drivers/board/cputop_threads.h"
+
+static void
+kcpu_test_visit(void *arg, uint64_t tid, uint64_t ticks, const char *name)
+{
+	CHECK(kernel_locked && !name[0], "not locked or a stale name");
+	CHECK(kcpu_add(arg, tid, ticks), "short snapshot");
+}
+
+static void
+kernel_idle(void)
+{
+	static struct fake_thread idle = { .options = TH_OPT_IDLE_THREAD, .ticks = 700 };
+	static struct fake_thread real = { .ticks = 17 };
+	static struct kcpu_sample s;
+
+	kernel_task->threads.next = &idle.task_threads;
+	idle.task_threads.next = &real.task_threads;
+	real.task_threads.next = &kernel_task->threads;
+	hakios_visit_kernel_threads(kcpu_test_visit, &s);
+	CHECK(!kernel_locked && s.count == 1, "idle thread counted or task left locked");
+	CHECK(s.thread[0].tid == 1 && s.thread[0].time == 17, "wrong thread counters");
+}
+
+static void
+kernel_delta(void)
+{
+	static struct kcpu_sample a, b;
+	struct kcpu_top top;
+
+	kcpu_start(&a, 205);
+	kcpu_add(&a, 1, 100);
+	kcpu_add(&a, 2, 50);
+	kcpu_add(&a, 3, 55);
+	kcpu_diff(&a, NULL, &top);
+	CHECK(top.task == 205 && top.live == 205 && top.shown == 3 && !top.added, "boot totals");
+	kcpu_start(&b, 230);
+	kcpu_add(&b, 3, 67);
+	kcpu_add(&b, 1, 106);
+	kcpu_add(&b, 4, 3);
+	kcpu_diff(&b, &a, &top);
+	CHECK(top.task == 25 && top.live == 21 && top.added == 1 && top.gone == 1, "exit, new or residual");
+	CHECK(top.best[0].tid == 3 && top.best[0].time == 12 && top.best[1].time == 6 &&
+	    top.best[2].time == 3 && top.shown == 3, "order after reshuffle");
+	kcpu_start(&a, 240);
+	kcpu_add(&a, 1, 0);
+	kcpu_add(&a, 3, 67);
+	kcpu_add(&a, 4, 18);
+	kcpu_diff(&a, &b, &top);
+	CHECK(top.unknown == 1 && top.live == 15 && top.task == 10 && top.shown == 1,
+	    "counter went back, unchanged counter, or thread sum greater than task total");
+}
+
+static void
+kernel_limit(void)
+{
+	static struct kcpu_sample a, b;
+	struct kcpu_top top;
+
+	kcpu_start(&a, 1);
+	for (unsigned i = 1; i <= KCPU_LIMIT; i++) {
+		CHECK(kcpu_add(&a, i, i), "short");
+	}
+	CHECK(!kcpu_add(&a, 700, 777) && a.omitted == 1 && a.count == KCPU_LIMIT, "no warning on overflow");
+	kcpu_diff(&a, NULL, &top);
+	CHECK(top.shown == 8 && top.best[7].tid == KCPU_LIMIT - 7 && top.best[0].tid == KCPU_LIMIT, "top eight");
+	kcpu_start(&b, 12);
+	kcpu_add(&b, 700, 779);
+	kcpu_add(&b, 1, 3);
+	kcpu_diff(&b, &a, &top);
+	CHECK(top.unknown == 1 && !top.added && top.live == 2 && top.shown == 1, "charged unobserved lifetime");
+	kcpu_diff(&a, &b, &top);
+	CHECK(!top.gone && !top.task && top.unknown == 2, "counter regression or false exit");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "kernel_idle", kernel_idle }, { "kernel_delta", kernel_delta }, { "kernel_limit", kernel_limit },
 		{ "stack_limits", stack_limits }, { "stack_pair", stack_pair }, { "stack_exact", stack_exact },
 		{ "described", described }, { "text_cut_at_control", text_cut_at_control },
 		{ "exceptions_limited", exceptions_limited }, { "aborts_limited", aborts_limited },

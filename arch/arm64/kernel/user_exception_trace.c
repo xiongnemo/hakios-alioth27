@@ -221,6 +221,35 @@ user_abort_trace(void)
 
 extern queue_head_t tasks;
 extern lck_mtx_t tasks_threads_lock;
+extern void bsd_getthreadname(void *uth, char *buffer);
+
+/* The BSD cputop worker cannot see Mach's task or thread fields. Visit
+ * kernel_task only. The callback must only copy into preallocated memory:
+ * no allocations, locks or log traffic under task_lock. */
+typedef void (*kcpu_visitor)(void *, uint64_t, uint64_t, const char *);
+void hakios_visit_kernel_threads(kcpu_visitor, void *);
+
+void
+hakios_visit_kernel_threads(kcpu_visitor visit, void *context)
+{
+	thread_t th;
+
+	task_lock(kernel_task);
+	queue_iterate(&kernel_task->threads, th, thread_t, task_threads) {
+		char name[64];
+
+		if (th->options & TH_OPT_IDLE_THREAD) {
+			continue;
+		}
+		name[0] = 0;
+		if (get_bsdthread_info(th) != NULL) {
+			bsd_getthreadname(get_bsdthread_info(th), name);
+			name[sizeof(name) - 1] = 0;
+		}
+		visit(context, thread_tid(th), recount_thread_time_mach(th), name);
+	}
+	task_unlock(kernel_task);
+}
 
 #define USTACKS_MAX_THREADS 96
 #define USTACKS_MAX_FRAMES  14
@@ -243,7 +272,6 @@ static char ustacks_tname[32];
 static uint32_t ustacks_count;          /* boot-arg ustacks_count=N: so many times, then no more (0: for ever) */
 static thread_call_t ustacks_call;
 
-extern void bsd_getthreadname(void *uth, char *buffer);
 extern void loader_log_line(const char *line);
 
 static void
