@@ -4475,8 +4475,8 @@ hm_device_policy(uint32_t chip)
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
 			hm_nocopy = hm_metal_opt_in(chip, name, args, "metal_nocopy");
-			hm_ms_stencil = hm_metal_opt_in(chip, name, args, "metal_ms_stencil");
-			if (hm_ms_stencil) hm_print("metal-ms-stencil: short tile fill enabled for %s\n", name);
+			hm_ms_stencil = hm_metal_option(chip, name, args, "metal_ms_stencil");
+			if (chip == 0x06050002u && !hm_ms_stencil) hm_print("metal-ms-stencil: off for %s\n", name);
 			hm_nocopy_tex = hm_metal_opt_in(chip, name, args, "metal_nocopy_tex");
 			if (hm_nocopy_tex) hm_print("metal-nocopy-tex: enabled for %s\n", name);
 			if (hm_nocopy) hm_print("metal-nocopy: enabled for %s\n", name);

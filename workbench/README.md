@@ -271,8 +271,8 @@ pixels. The System Check source cases for build 80 live in the separate System C
 
 The same render suite includes `ms_stencil_whole_clear_respects_the_last_half_tile`.
 It checks the 1125 by 2436 allocation without allocating it, then tests 2x and 4x
-clears in small planes with and without a short last tile. On A650 the trial
-`metal_ms_stencil=SystemCheck` selects the full-plane linear word fill for that tail case.
+clears in small planes with and without a short last tile. On A650 the plane is filled by
+linear words in that tail case; `metal_ms_stencil=0` brings the tiled clear back.
 The same render suite runs `apple3_high_texture_slots_keep_samplers_and_buffers_separate`,
 checking slots 16 and 30 in both stages against sampler 15 and 31 buffer descriptors, the compact
 layout's refusal, and the high-slot bounds with the A650 Apple3 trial enabled.
