@@ -45,8 +45,8 @@ only: nothing is written to the phone, nothing is kept over a reboot, and the re
 | --- | --- |
 | Boot | To the lock screen in about a minute after the kernel starts, from RAM. |
 | Touch | Works. |
-| GPU (Adreno 650), Metal | Works, through the Arcturus Engine, HakiOS's own Metal driver. The Metal tests of our app [System Check](https://github.com/xiongnemo/ios-system-check): 133 passed, 0 failed, 5 skipped. Its speed follows the load, 305 to 670 MHz, and is held back when it gets warm. |
-| Smoothness | The screen runs at 60 Hz. Unlocking and scrolling run at 59 to 60 frames a second once the shaders are there; an app's first opening is slower while they are compiled, and they are compiled again after every boot. 120 Hz (`alioth_panel=120`, off unless asked for): two runs so far, on 28 December, of five minutes each, the second with Wi-Fi, sound, sensors and brightness on; both went back to 60 Hz by themselves; what moved ran at 115 to 120 frames a second, opening the calculator and going back home at 91 to 96. Nobody has looked at the panel at 120 Hz yet. |
+| GPU (Adreno 650), Metal | Works, through the Arcturus Engine, HakiOS's own Metal driver. The Metal tests of our app [System Check](https://github.com/xiongnemo/ios-system-check): 140 passed, 0 failed, 5 skipped. Its speed follows the load, 305 to 670 MHz, and is held back when it gets warm. |
+| Smoothness | The screen runs at 60 Hz. Unlocking and scrolling run at 59 to 60 frames a second once the shaders are there; an app's first opening is slower while they are compiled, and they are compiled again after every boot. 120 Hz (`alioth_panel=120`, off unless asked for): 12 runs on 28 December of about five minutes each, some with Wi-Fi, Bluetooth, sound, sensors and brightness on; every one went back to 60 Hz by itself; what moved ran at 115 to 120 frames a second, opening the calculator and going back home at 91 to 96. Nobody has looked at the panel at 120 Hz yet. |
 | Brightness | Works, from Control Center and by itself; off unless asked for. |
 | CPU speeds and heat | Work: up to 2419 and 2841 MHz, by load, held back when the phone gets warm. |
 | Battery | The real charge, from the phone's fuel gauge. |
@@ -59,7 +59,8 @@ only: nothing is written to the phone, nothing is kept over a reboot, and the re
 | Bluetooth | iOS has the chip and Settings says it is on, beside the touch screen, Wi-Fi, sound and 120 Hz. Finding and pairing a device has not been tried. Off unless asked for. |
 | NFC | The chip answers; no card has been read yet with iOS 27. Off unless asked for. |
 | Infrared LED, flashlight | The infrared LED's engine sends a test signal, not tried on a television. The flashlight's module answers and has not been lit yet. Both off unless asked for. |
-| Microphones, cameras, modem | Not working. |
+| GPS | The receiver in the modem works: indoors, without any help data, the first position came after four minutes. iOS's own location service has not been tried with it yet. Off unless asked for. |
+| Microphones, cameras, telephony | Not working. |
 | Notes and Calendar widgets | Empty. |
 
 "Seen on the phone", "runs in QEMU" and "passes the host tests" are three different things here, as upstream says. The
