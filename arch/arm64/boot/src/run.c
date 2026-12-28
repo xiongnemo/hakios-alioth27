@@ -780,6 +780,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* Only the USB bench with the loader still on its own core. */
 	int observe_tcs = checkpoint != CHECKPOINT_SELFTEST && kernel_mpidr != this_mpidr &&
 	    alioth_tcs_wanted(ba->commandLine) && alioth_tcs_log("before");
+	if (wall_request(ba->commandLine, kernel_budget, !LOG_PARTITION_WRITE && kernel_live &&
+	    rd_size && !charger_enabled && !block_enabled && checkpoint != CHECKPOINT_SELFTEST &&
+	    kernel_mpidr != this_mpidr) < 0) {
+		print("alioth-wall: refused, need timed RAM run, gauge and armed SoC watchdog\n");
+		return 0;
+	}
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */

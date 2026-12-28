@@ -404,7 +404,7 @@ charger_sample(void)
 	charger_phone();
 	CHECK(fg_find(), "gauge");
 	charger_look_start();
-	CHECK(look.enabled && fg_poll(false), "first sample");
+	CHECK(look.enabled && fg_poll(false) && !wall_history.enabled && !wall_history.count, "first sample");
 	CHECK(logged("charger-look: poll=1 event=first usb=1 report=sent status=1 apsd=HVDCP3 raw=3/200"), "%s", log_text);
 	CHECK(logged("icl_cfg_ma=3000 icl_max_ma=2500 aicl_done=1 aicl_ma=1850 fcc_ma=6000 ibat_ua=-249999 vbat_uv=4003896 fv_mv=4460"),
 	    "set limits differ from net current: %s", log_text);
@@ -463,6 +463,28 @@ charger_missing(void)
 }
 
 static void
+charger_history(void)
+{
+	charger_phone();
+	boot_args = "battery=1 charger_look=1 alioth_wall=1";
+	CHECK(fg_find(), "gauge");
+	charger_look_start();
+	CHECK(fg_poll(false) && wall_history.count == 1 && !logged("charger-prev:"), "no early replay");
+	unsigned n = spmi.transfers;
+	for (unsigned i=0; i<11; i++) CHECK(fg_poll(false), "poll");
+	CHECK(spmi.transfers == n + 66 && wall_history.count == 1, "no extra reads");
+	usb_model.reg[0x10] = 0;
+	CHECK(fg_poll(false) && wall_history.count == 2 && !logged("charger-prev:"), "unplug");
+	usb_model.reg[0x10] = 0x10;
+	CHECK(fg_poll(false) && logged("charger-prev: poll=1 usb=1 pct=50 status=1 apsd=HVDCP3 cfg/max/done/ma=3000/2500/1/1850") &&
+	    logged("charger-prev: poll=13 usb=0 pct=50 status=2 apsd=none"), "plug replays original numbers: %s", log_text);
+	for (unsigned i=0; i<288; i++) CHECK(fg_poll(false), "wrap");
+	CHECK(wall_history.count == 24 && wall_history.next == 3, "24 entries only");
+	CHECK(!strncmp(wall_history.lines[3],"poll=25 ",8), "oldest after wrap");
+	no_write();
+}
+
+static void
 charger_apsd(void)
 {
 	static const struct { int status, result; const char *name; } table[] = {
@@ -480,7 +502,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "charger_off", charger_off }, { "charger_foreign", charger_foreign }, { "charger_sample", charger_sample },
+		{ "charger_history", charger_history }, { "charger_off", charger_off }, { "charger_foreign", charger_foreign }, { "charger_sample", charger_sample },
 		{ "charger_edges", charger_edges }, { "charger_missing", charger_missing }, { "charger_apsd", charger_apsd },
 		{ "rest_sleep_windows", rest_sleep_windows }, { "rest_off", rest_off }, { "rest_foreign", rest_foreign }, { "rest_window", rest_window }, { "rest_polls", rest_polls },
 		{ "reads_the_battery", reads_the_battery }, { "the_scale", the_scale }, { "charging", charging },

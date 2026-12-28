@@ -6,6 +6,7 @@
  *
  *   battery=1  starts it, on a board that lists the feature and has a fuel-gauge { }
  *   charger_look=1   on alioth with the fuel gauge, read SMB5 at the first poll, once a minute and on USB changes.
+ *   alioth_wall=1   with charger observation enabled, replay up to 24 observations on plug and use the timed RAM return in the matching loader.
  *   power_rest=1   alioth reports existing gauge samples, CPU idle and GPU work and OPP time every 30 s.
  *
  * THIS DRIVER ONLY READS. The gauge, the charger and their limits stay the firmware's: the one thing written is the
@@ -227,6 +228,15 @@ static struct {
 	int dcdc, misc, usb;
 } look;
 
+/* Keep only the observation fields while unplugged from the host. The live
+ * console can wrap many times before the USB cable is back. A new plug
+ * replays the last 24 readings, using the original poll as their key. */
+static struct {
+	bool enabled;
+	unsigned next, count;
+	char lines[24][256];
+} wall_history;
+
 static void
 charger_look_start(void)
 {
@@ -242,6 +252,8 @@ charger_look_start(void)
 	look.misc = hakios_spmi_find(&arb, 0x216, NULL);
 	look.usb = -1;
 	look.enabled = true;
+	uint32_t wall = 0;
+	wall_history.enabled = PE_parse_boot_argn("alioth_wall", &wall, sizeof(wall)) && wall == 1;
 }
 
 static int
@@ -289,6 +301,10 @@ charger_observe(int usb, const struct hakios_battery_state *sample, bool current
 	else if (usb >= 0 && usb != look.usb)
 		event = look.usb < 0 ? "known" : usb ? "plug" : "unplug";
 	else if ((reads - 1) % FG_LINE_EVERY == 0) event = "minute";
+	if (wall_history.enabled && usb == 1 && look.usb == 0) {
+		for (unsigned n = wall_history.count; n; n--)
+			say("charger-prev: %s\n", wall_history.lines[(wall_history.next + 24 - n) % 24]);
+	}
 	if (usb >= 0) look.usb = usb;
 	if (!event) return;
 
@@ -316,6 +332,20 @@ charger_observe(int usb, const struct hakios_battery_state *sample, bool current
 	bool thermal = !fg_read(look.misc, 0x07, temp, sizeof(temp));
 	char ua[16] = "na";
 	if (sample && current_valid) snprintf(ua, sizeof(ua), "%d", sample->current_ua);
+
+	if (wall_history.enabled) {
+		char *slot = wall_history.lines[wall_history.next];
+		int n = snprintf(slot, sizeof(wall_history.lines[0]),
+		    "poll=%u usb=%d pct=%d status=%d apsd=%s cfg/max/done/ma=%d/%d/%d/%d fcc=%d ua=%s mv=%d "
+		    "temp_bits=%d/%d/%d/%d/%d end", reads, usb, sample ? sample->percent_hundredths / 100 : -1,
+		    sample ? sample->status : -1, charger_source(usb, apsd, result), icl, ceiling, done, settled, fcc, ua,
+		    sample && sample->voltage_uv > 0 ? sample->voltage_uv / 1000 : -1,
+		    batt < 0 ? -1 : batt & 63, thermal ? temp[0] & 15 : -1, thermal ? temp[1] & 15 : -1,
+		    thermal ? temp[2] & 15 : -1, thermal ? temp[3] & 15 : -1);
+		if (n < 0 || n >= (int)sizeof(wall_history.lines[0])) slot[0] = 0;
+		wall_history.next = (wall_history.next + 1) % 24;
+		if (wall_history.count < 24) wall_history.count++;
+	}
 
 	/* Temperature comparators, not degrees. BQ25970 is on a separate
 	 * I2C bus at 0x66. No pin or supply is changed to reach it. */

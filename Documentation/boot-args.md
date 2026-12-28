@@ -732,6 +732,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
+| `alioth_wall` | alioth_wall=1 with charger observation enabled, replay up to 24 observations on plug and use the timed RAM return in the matching loader. |
 | `battery` | battery=1 starts it, on a board that lists the feature and has a fuel-gauge { } |
 | `charger_look` | charger_look=1 on alioth with the fuel gauge, read SMB5 at the first poll, once a minute and on USB changes. |
 | `power_rest` | power_rest=1 alioth reports existing gauge samples, CPU idle and GPU work and OPP time every 30 s. |

@@ -42,6 +42,20 @@ download: 3993 MB in 159.7 s, 25 MB/s
 The same lines are in the log (`fastboot oem log`, then `get_staged`): 17 for 4 GB. A download that stops short says
 where, whatever its size.
 
+## Timed wall-charger observation on alioth
+
+Only for a supervised RAM test, with a matching loader and kernel. The host first enables
+the SoC watchdog. Use `alioth_wall=1 battery=1 charger_look=1 bootcpu=7`, `rd=md0`
+and one `loader_return_after=N` (60 to 1200 seconds). A missing, duplicate or incompatible
+required setting refuses the run. The storage service and log partition writes must be off.
+
+Normally the watchdog stops being fed after 180 seconds of USB silence. During this
+test the loader can keep feeding it until N + 60 seconds after arming, even with no cable.
+The hardware still has a 30 second bite. No USB message renews this trial deadline.
+On kernel return the loader asks EFI for a cold reset without waiting for USB.
+The RAM log is lost on reset. Reconnect before the deadline to fetch the live log if wanted.
+Do not use a host loop that resets the phone when USB goes quiet.
+
 ## The parts
 
 `loader.c` includes them in this order; a part may use what the parts before it define. They are not

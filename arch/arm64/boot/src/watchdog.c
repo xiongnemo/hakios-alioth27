@@ -110,12 +110,90 @@ soc_wdt_on(void)
 	return NULL;
 }
 
+/* A timed, RAM-only observation on alioth. The usual 180 s silent-host
+ * cutoff is shorter than the measurement. Replace only that cutoff and
+ * only for this run, never the 30 s stall watchdog. Even repeated USB
+ * commands cannot renew the deadline. */
+static uint64_t wall_start, wall_seconds;
+
+static int
+wall_request(const char *args, uint64_t budget, int ready)
+{
+	unsigned seen = 0;
+	int invalid = 0;
+	for (const char *p = args; *p;) {
+		if (*p == ' ') { p++; continue; }
+		const char *s = p;
+		while (*p && *p != ' ') p++;
+		size_t len = (size_t)(p - s);
+#define WALL_PREFIX(k) (len >= sizeof(k) - 1 && !memcmp(s, k, sizeof(k) - 1))
+#define WALL_WORD(k) (len == sizeof(k) - 1 && WALL_PREFIX(k))
+#define WALL_KEY(k) (WALL_WORD(k) || WALL_PREFIX(k "="))
+		unsigned bit = 0;
+		if (WALL_KEY("alioth_wall")) {
+			if (WALL_WORD("alioth_wall=0")) bit = 64;
+			else { bit = 1; invalid |= !WALL_WORD("alioth_wall=1"); }
+		} else if (WALL_KEY("rd")) {
+			bit = 2;
+			invalid |= !WALL_WORD("rd=md0");
+		} else if (WALL_KEY("battery")) {
+			bit = 4;
+			invalid |= !WALL_WORD("battery=1");
+		} else if (WALL_KEY("charger_look")) {
+			bit = 8;
+			invalid |= !WALL_WORD("charger_look=1");
+		} else if (WALL_KEY("bootcpu")) {
+			bit = 16;
+			invalid |= !WALL_WORD("bootcpu=7");
+		} else if (WALL_KEY("loader_return_after")) {
+			bit = 32;
+			unsigned value = 0;
+			const char *digits = s + sizeof("loader_return_after") - 1;
+			if (digits == p || *digits++ != '=' || digits == p || *digits == '0') invalid = 1;
+			for (; digits < p; digits++) {
+				if (*digits < '0' || *digits > '9' || value > 120) { invalid = 1; break; }
+				value = value * 10 + *digits - '0';
+			}
+			invalid |= value != budget;
+		} else if (WALL_KEY("ufs") || WALL_PREFIX("ufs_") || WALL_KEY("root_apfs") ||
+		    WALL_KEY("var_apfs") || WALL_KEY("var_store") || WALL_KEY("return_panic") ||
+		    WALL_KEY("return_cpu") || WALL_PREFIX("dsu_")) {
+			invalid = 1;
+		}
+		invalid |= (seen & bit) != 0;
+		seen |= bit;
+#undef WALL_KEY
+#undef WALL_WORD
+#undef WALL_PREFIX
+	}
+	if (!(seen & 1)) return 0;
+	if (invalid || seen != 63 || !ready || !PLAT || !PLAT->name ||
+	    !str_eq(PLAT->name, "alioth") || PLAT->watchdog != 0x17c10000 ||
+	    wdt_armed != WDT_SOC || budget < 60 || budget > 1200) return -1;
+	wall_start = READ_SYSREG(CNTVCT_EL0);
+	wall_seconds = budget + 60;  /* same exit allowance as run_on_other_cpu */
+	print("alioth-wall: armed return=%d s feed-limit=%d s bite=30 s cold reset on return\n",
+	    budget, wall_seconds);
+	return 1;
+}
+
+static int
+wall_reset_needed(void)
+{
+	if (!wall_seconds) return 0;
+	/* A returning EFI reset must not leave the watchdog being fed. */
+	wall_seconds = 0;
+	return 1;
+}
+
 static void
 wdt_pet(void)
 {
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
 
-	if (wdt_armed && READ_SYSREG(CNTVCT_EL0) - host_last_cmd < HOST_SILENCE_SECONDS * freq) {
+	if (wdt_armed && (wall_seconds ?
+	    READ_SYSREG(CNTVCT_EL0) - wall_start < wall_seconds * freq :
+	    READ_SYSREG(CNTVCT_EL0) - host_last_cmd < HOST_SILENCE_SECONDS * freq)) {
 		if (wdt_armed == WDT_SOC) {
 			WDT_REG(SOC_WDT_RST) = 1;
 		} else {
