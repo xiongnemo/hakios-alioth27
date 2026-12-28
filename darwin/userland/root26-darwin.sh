@@ -468,6 +468,8 @@ echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.
 # pictures with transparency, and CollectionsPoster got them empty. Not PosterBoard: with it the gallery stayed empty for
 # good (2026-12-28, not one pipeline made by it), and it decodes what it shows by itself.
 echo "/hakios/lib/libhakios-heic.dylib CollectionsPoster" >> $T/etc/inject.conf
+# No service changes without the chrono_repl=1 boot argument.
+echo "/hakios/lib/libhakios-chrono.dylib chronod" >> "$T/etc/inject.conf"
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
 # answered by the kernel's kern.hakios.bt_state (src: darwin/userland/inject_bluetool.c)
 echo "/hakios/lib/libhakios-bluetool.dylib BlueTool" >> $T/etc/inject.conf
