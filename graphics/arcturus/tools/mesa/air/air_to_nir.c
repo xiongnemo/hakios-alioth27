@@ -664,7 +664,8 @@ val_is_pointerish(const struct air_val *v)
 static bool
 same_ptr(const struct air_ptr *a, const struct air_ptr *b)
 {
-   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image || a->local != b->local)
+   if (a->class != b->class || a->binding != b->binding || a->is_image != b->is_image ||
+       a->array_length != b->array_length || a->local != b->local)
       return false;
    if (a->offset == b->offset)
       return true;
@@ -3707,6 +3708,47 @@ fetch_target(struct air_ctx *c, const struct air_md *node, const struct air_type
    return air_val_ssa(c, fetched);
 }
 
+/* array<texture2d<...>, N> and array<sampler, N> are a run of N direct
+ * bindings. In AIR the entry point takes a pointer to the wrapper array;
+ * a GEP and a handle load select its element. A texture2d_array has one
+ * binding and a coordinate per layer, an unrelated resource. */
+static bool
+translate_direct_array(struct air_ctx *c, const struct air_md *node, unsigned param,
+                       const char *name, bool sampler)
+{
+   uint64_t base, length;
+   int loc = md_key(node, "air.location_index");
+   unsigned limit = sampler ? 16 : AIR_MAX_TEXTURES;
+   const char *element = name + strlen("array<");
+   const char *comma = strrchr(element, ',');
+   if (!comma || (sampler ? strncmp(element, "sampler,", 8) : strncmp(element, "texture2d<", 10)) ||
+       loc < 0 || !md_int(node, loc + 1, &base) || !md_int(node, loc + 2, &length) ||
+       !length || base >= limit || length > limit - base ||
+       md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0)
+      return air_error(c, "interface: invalid or unsupported direct resource array %s", name);
+
+   const char *p = comma + 1;
+   while (*p == ' ') ++p;
+   unsigned n = 0;
+   while (*p >= '0' && *p <= '9' && n <= limit) n = 10 * n + (*p++ - '0');
+   if (n != length || strcmp(p, ">"))
+      return air_error(c, "interface: direct array %s disagrees with its binding count", name);
+
+   const char *tn = ralloc_strndup(c->mem_ctx, element, comma - element);
+   for (unsigned i = 0; i < length; i++) {
+      struct air_resource *r = add_resource(c, sampler ? AIR_RESOURCE_SAMPLER : AIR_RESOURCE_TEXTURE,
+                                            base + i, 0, true, false, param, node);
+      if (!r)
+         return false;
+      r->type_name = tn;
+   }
+   c->params[param] = air_val_ptr(c, (struct air_ptr) {
+      .class = sampler ? AIR_PTR_SAMPLER_ARRAY : AIR_PTR_TEXTURE_ARRAY,
+      .binding = (unsigned)base, .array_length = length,
+   });
+   return true;
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -3830,6 +3872,13 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
 
    if (md_key(node, "air.indirect_buffer") >= 0)
       return translate_argument_buffer(c, node, param);
+
+   if (c->options && c->options->apple3 && t->kind == AIR_TYPE_POINTER &&
+       (md_key(node, "air.texture") >= 0 || md_key(node, "air.sampler") >= 0)) {
+      const char *name = md_key_str(node, "air.arg_type_name");
+      if (name && !strncmp(name, "array<", 6))
+         return translate_direct_array(c, node, param, name, md_key(node, "air.sampler") >= 0);
+   }
 
    if (md_key(node, "air.texture") >= 0) {
       uint64_t index = 0;
@@ -4345,14 +4394,54 @@ air_zero_val(struct air_ctx *c, const struct air_type *t)
    return air_val_ssa(c, nir_imm_zero(&c->b, air_nir_components(t), bits));
 }
 
-/* Does a chosen pointer have a place in an argument buffer on either side? */
+/* Keep a choice between fixed bindings up to texture_op. It samples each
+ * candidate with the same derivatives and selects the result in each lane.
+ * This is deliberately bounded by the direct binding tables. A constant
+ * subscript takes one handle, with no other reads. */
+static struct air_val *
+direct_array_load(struct air_ctx *c, struct air_ptr p, const struct air_type *t)
+{
+   bool sampler = p.class == AIR_PTR_SAMPLER_ARRAY;
+   if (!((t->kind == AIR_TYPE_POINTER && t->addrspace == (sampler ? 2 : 1)) ||
+         (t->kind == AIR_TYPE_INT && t->bits == 64))) {
+      air_error(c, "instruction: direct array element loaded as the wrong kind of handle");
+      return NULL;
+   }
+   struct air_ptr handle = {
+      .class = sampler ? AIR_PTR_SAMPLER : AIR_PTR_TEXTURE, .binding = p.binding,
+   };
+   uint64_t off = 0;
+   if (!p.offset || uint_const(c, p.offset, &off)) {
+      if ((off & 7) || off / 8 >= p.array_length) {
+         air_error(c, "instruction: direct array handle at invalid byte offset %llu",
+                   (unsigned long long)off);
+         return NULL;
+      }
+      handle.binding += off / 8;
+      return air_val_ptr(c, handle);
+   }
+   struct air_val *value = air_val_ptr(c, handle);
+   for (unsigned i = 1; i < p.array_length; ++i) {
+      handle.binding = p.binding + i;
+      nir_def *take = nir_ieq_imm(&c->b, p.offset, i * 8);
+      value = air_val_ptr_select(c, take, air_val_ptr(c, handle), value);
+   }
+   return value;
+}
+
 static bool
-choice_has_argbuf(const struct air_val *v)
+direct_array(struct air_ptr p)
+{
+   return p.class == AIR_PTR_TEXTURE_ARRAY || p.class == AIR_PTR_SAMPLER_ARRAY;
+}
+
+static bool
+choice_has_descriptors(const struct air_val *v)
 {
    if (v->kind == AIR_VAL_PTR)
-      return v->ptr.class == AIR_PTR_ARGBUF;
+      return v->ptr.class == AIR_PTR_ARGBUF || direct_array(v->ptr);
    if (v->kind == AIR_VAL_PTR_SELECT)
-      return choice_has_argbuf(v->elems[0]) || choice_has_argbuf(v->elems[1]);
+      return choice_has_descriptors(v->elems[0]) || choice_has_descriptors(v->elems[1]);
    return false;
 }
 
@@ -4396,6 +4485,8 @@ static struct air_val *
 load_choosing(struct air_ctx *c, struct air_val *v, const struct air_type *t, unsigned align)
 {
    if (v->kind == AIR_VAL_PTR) {
+      if (direct_array(v->ptr))
+         return direct_array_load(c, v->ptr, t);
       if (v->ptr.class == AIR_PTR_ARGBUF)
          return argbuf_load(c, v->ptr, t);
       nir_def *d = air_load_ptr(c, v->ptr, t, align);
@@ -6047,7 +6138,8 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return air_error(c, "instruction: a load at an offset into a local that holds "
                              "a pointer which does not name one of its members, so "
                              "there is no value there to give");
-      if (p->kind == AIR_VAL_PTR_SELECT && choice_has_argbuf(p)) {
+      if ((p->kind == AIR_VAL_PTR && direct_array(p->ptr)) ||
+          (p->kind == AIR_VAL_PTR_SELECT && choice_has_descriptors(p))) {
          struct air_val *res = load_choosing(c, p, in->base.type, in->align);
          if (!res)
             return false;

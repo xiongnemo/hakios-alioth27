@@ -55,12 +55,18 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   /* Direct array<T,N> arguments. Each eight-byte handle in the wrapper
+    * array names one slot, starting at .binding. */
+   AIR_PTR_TEXTURE_ARRAY,
+   AIR_PTR_SAMPLER_ARRAY,
 };
 
 struct air_ptr {
    enum air_ptr_class class;
    unsigned binding;
    bool is_image;                    /* a texture the shader writes: an image, not a view */
+   uint8_t array_length;             /* direct texture or sampler arrays only */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
    nir_variable *local;             /* non-escaping numeric alloca, offset relative to this array */

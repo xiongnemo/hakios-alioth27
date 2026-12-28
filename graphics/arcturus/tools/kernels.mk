@@ -116,6 +116,8 @@ LINK_SCOPE_LL    = $(addprefix tools/kernels/linked_,fc_fs.ll fc_green.ll fc_blu
 # tri_gated_fs and tri_ctarget_fs are about the function constants, which the driver supplies.
 # apple3_int64 needs the driver's wide integer translation option.
 DRIVER_LL        = $(addprefix tools/kernels/,apple3_int64.ll vary_many_vs.ll vary_many_fs.ll barrier_array.ll uint_lod_fs.ll grid_calls.ll tri_gated_fs.ll tri_ctarget_fs.ll)
+# The direct texture and sampler array ABI needs the driver's opt-in compiler option.
+DRIVER_LL       += tools/kernels/apple3_arrays.ll
 KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL) $(DRIVER_LL),$(KERNEL_LL)))
 
 out/host/ir3-dump/ir3_cmdline.c: tools/mesa/ir3-dump.patch $(IR3_CMDLINE_C)

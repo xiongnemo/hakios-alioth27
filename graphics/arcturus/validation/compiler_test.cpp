@@ -1509,6 +1509,77 @@ TEST(compiler_apple3_integer_fields_cross_dwords_and_return_both_words) {
     }
     glsl_type_singleton_decref();
 }
+
+// Evaluate the actual AIR lowering for all four pairs, not just its masks.
+// Substitute a distinct constant for each (texture, sampler) instruction and
+// lane id, then fold through the shader's selects to the stored float.
+TEST(compiler_apple3_direct_arrays_choose_the_texel_and_sampler_independently) {
+    auto bc = bitcodeOf("apple3_arrays");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const bool saved = compilerSetApple3(true);
+    auto k = checkAirKernel("apple3_arrays");
+    compilerSetApple3(saved);
+    if (k) {
+        CHECK_EQ(k->kernel.samplerMask, (1u << 5) | (1u << 6));
+        CHECK_EQ(k->kernel.numTextureSlots, 5u);
+        for (unsigned t : {3u, 4u}) {
+            CHECK_EQ(k->kernel.textures[t].kind, kTexSampled);
+            CHECK_EQ(k->kernel.textures[t].isArray, 0u);
+        }
+    }
+
+    glsl_type_singleton_init_or_ref();
+    void* mem = ralloc_context(nullptr);
+    for (int lane = -1; lane < 4; lane++) {
+        nir_shader_compiler_options compiler{};
+        air_to_nir_options options{};
+        options.apple3 = lane >= 0;
+        air_shader_info info{};
+        const char* error = nullptr;
+        nir_shader* shader = air_to_nir(mem, bc.data(), bc.size(), nullptr, &options, &compiler, &info, &error);
+        if (lane < 0) {
+            CHECK(!shader);
+            continue;
+        }
+        CHECK(shader != nullptr);
+        if (!shader) {
+            std::printf("       arrays: %s\\n", error ? error : "no shader");
+            continue;
+        }
+        nir_lower_reg_intrinsics_to_ssa(shader);
+        unsigned samples = 0, reads = 0;
+        nir_intrinsic_instr* store = nullptr;
+        nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+            nir_foreach_instr_safe(instr, block) {
+                nir_builder b = nir_builder_at(nir_before_instr(instr));
+                if (instr->type == nir_instr_type_intrinsic) {
+                    auto* in = nir_instr_as_intrinsic(instr);
+                    if (in->intrinsic == nir_intrinsic_load_global_invocation_id)
+                        nir_def_rewrite_uses(&in->def, nir_imm_ivec3(&b, lane, 0, 0));
+                    if (in->intrinsic == nir_intrinsic_store_ssbo) store = in;
+                } else if (instr->type == nir_instr_type_tex) {
+                    auto* tx = nir_instr_as_tex(instr);
+                    const bool sample = nir_tex_instr_need_sampler(tx);
+                    if (sample) ++samples;
+                    else ++reads;
+                    const float code = tx->texture_index + (sample ? 8 * tx->sampler_index : 0);
+                    nir_def_rewrite_uses(&tx->def, nir_imm_vec4(&b, code, 0, 0, 0));
+                }
+            }
+        }
+        CHECK_EQ(samples, 4u);
+        CHECK_EQ(reads, 2u);
+        while (nir_opt_constant_folding(shader)) {}
+        CHECK(store && nir_src_is_const(store->src[0]));
+        if (store && nir_src_is_const(store->src[0])) {
+            const int want = (3 + (lane & 1) + 8 * (5 + (lane >> 1))) * 64 + 4 - (lane & 1);
+            CHECK_EQ(nir_src_as_float(store->src[0]), float(want));
+        }
+    }
+    ralloc_free(mem);
+    glsl_type_singleton_decref();
+}
 #endif
 
 TEST(compiler_narrow_count_id) {
