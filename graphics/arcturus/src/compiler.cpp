@@ -1808,15 +1808,17 @@ std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, u
         auto* lane = nir_isub(&b, vertex, nir_imul_imm(&b, local, points));
         auto* patch = remap ? load(2, nir_imul_imm(&b, local, 4), 1)
                             : nir_iadd(&b, local, load(1, nir_imm_int(&b, 0), 1));
-        // lanes = {complete source patches, readable point count, stride}.
+        // lanes = {complete source patches, readable point count, stride, byte bias}.
         // Restrict before multiplying, even for an untrusted index supplied
         // by a preceding dispatch. Each stream has at least one full record.
-        auto* limits = load(1, nir_imm_int(&b, 16), 3);
+        auto* limits = load(1, nir_imm_int(&b, 16), indexBytes == 2 ? 4 : 3);
         auto* zero = nir_imm_int(&b, 0);
         patch = nir_bcsel(&b, nir_ult(&b, patch, nir_channel(&b, limits, 0)), patch, zero);
         auto* point = nir_iadd(&b, nir_imul_imm(&b, patch, points), lane);
         if (indexBytes) {
-            auto* idx = load(stream + 1, nir_imul_imm(&b, point, indexBytes), 1, indexBytes * 8);
+            auto* offset = nir_imul_imm(&b, point, indexBytes);
+            if (indexBytes == 2) offset = nir_iadd(&b, offset, nir_channel(&b, limits, 3));
+            auto* idx = load(stream + 1, offset, 1, indexBytes * 8);
             point = indexBytes == 2 ? nir_u2u32(&b, idx) : idx;
         }
         point = nir_bcsel(&b, nir_ult(&b, point, nir_channel(&b, limits, 1)), point, zero);
@@ -1837,6 +1839,7 @@ std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, u
     nir_shader_gather_info(t.nir, nir_shader_get_entrypoint(t.nir));
     if (!compileVariant(t, quad ? PassOrder::kPatchQuads : PassOrder::kPatchTriangles, why)) return nullptr;
     auto out = std::make_unique<CompiledPatchVertex>();
+    out->indexBytes = indexBytes;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, 0, why)) return nullptr;
     const auto& p = ir3_const_state(t.v)->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_PARAM];

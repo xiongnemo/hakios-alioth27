@@ -284,6 +284,8 @@ enum a6xx_state_block : uint32_t {
     SB6_VS_TEX = 0,                // adreno_pm4.xml.h:405
     SB6_FS_TEX = 4,                // adreno_pm4.xml.h:409
     SB6_CS_TEX = 5,                // adreno_pm4.xml.h:410  compute textures and samplers
+    SB6_HS_SHADER = 9,             // adreno_pm4.xml.h:412
+    SB6_DS_SHADER = 10,            // adreno_pm4.xml.h:413
     SB6_VS_SHADER = 8,             // adreno_pm4.xml.h:411
     SB6_FS_SHADER = 12,            // adreno_pm4.xml.h:415
     SB6_CS_SHADER = 13,            // adreno_pm4.xml.h:416  the compute program, its constants, and (with ST6_IBO) its IBOs
@@ -377,6 +379,7 @@ enum Opcode : uint32_t {
     CP_EXEC_CS = 0x33,             // adreno_pm4.xml.h:287
     CP_LOAD_STATE6_FRAG = 0x34,    // adreno_pm4.xml.h:309  what compute uses, for its shader, constants, IBOs and textures
     CP_LOAD_STATE6 = 0x36,         // adreno_pm4.xml.h:310
+    CP_SET_SUBDRAW_SIZE = 0x35,    // adreno_pm4.xml.h:296
     CP_DRAW_INDX_OFFSET = 0x38,    // adreno_pm4.xml.h:272  the draw: 3 words without an index buffer (adreno_pm4.xml:906-916)
     CP_DRAW_INDIRECT_MULTI = 0x2a, // adreno_pm4.xml.h:275  an indirect draw, its words read from memory as it runs
     CP_WAIT_REG_MEM = 0x3c,        // adreno_pm4.xml.h:220
@@ -3901,6 +3904,36 @@ constexpr uint32_t A6XX_HLSQ_FS_CNTL_CONSTLEN(uint32_t v) {
 // word 2 NUM_INDICES. turnip's and fd6's pipelines write USE_VISIBILITY even in sysmem under
 // CP_SET_VISIBILITY_OVERRIDE 1 (tu_cmd_buffer.cc:6061-6096; fd6_draw.cc:357-360); r3d writes IGNORE_VISIBILITY
 // (tu_clear_blit.cc:1661-1670). The XML documents neither packet.
+// A6xx hardware tessellation. The DS supplies the VPC in a patch draw.
+inline constexpr uint32_t REG_A6XX_PC_TESSFACTOR_ADDR = 0x00009e08;                         // a6xx.xml.h:7740
+inline constexpr uint32_t REG_A6XX_PC_TESS_NUM_VERTEX = 0x00009800;                         // a6xx.xml.h:7433
+inline constexpr uint32_t REG_A6XX_PC_HS_INPUT_SIZE = 0x00009801;                           // a6xx.xml.h:7436
+inline constexpr uint32_t REG_A6XX_PC_TESS_CNTL = 0x00009802;                               // a6xx.xml.h:7446
+inline constexpr uint32_t REG_A6XX_SP_HS_WAVE_INPUT_SIZE = 0x0000a831;                      // a6xx.xml.h:8263
+inline constexpr uint32_t REG_A6XX_PC_HS_OUT_CNTL = 0x00009b03;                             // a6xx.xml.h:7624
+inline constexpr uint32_t REG_A6XX_PC_DS_OUT_CNTL = 0x00009b04;                             // a6xx.xml.h:7644
+inline constexpr uint32_t REG_A6XX_VPC_DS_PACK = 0x00009303;                                // a6xx.xml.h:7295
+inline constexpr uint32_t REG_A6XX_VPC_DS_CLIP_CNTL = 0x00009103;                           // a6xx.xml.h:6884
+inline constexpr uint32_t REG_A6XX_VPC_DS_CLIP_CNTL_V2 = 0x00009313;                        // a6xx.xml.h:6947
+inline constexpr uint32_t REG_A6XX_VPC_DS_LAYER_CNTL = 0x00009106;                          // a6xx.xml.h:7010
+inline constexpr uint32_t REG_A6XX_VPC_DS_LAYER_CNTL_V2 = 0x00009316;                       // a6xx.xml.h:7073
+inline constexpr uint32_t REG_A6XX_GRAS_DS_CL_CNTL = 0x00008002;                            // a6xx.xml.h:4282
+inline constexpr uint32_t REG_A6XX_GRAS_DS_LAYER_CNTL = 0x0000809d;                         // a6xx.xml.h:4578
+inline constexpr uint32_t REG_A6XX_SP_DS_PRIMITIVE_CNTL = 0x0000a842;                       // a6xx.xml.h:8382
+inline constexpr uint32_t REG_A6XX_SP_HS_CTRL_REG0 = 0x0000a830;                            // a6xx.xml.h:8234
+inline constexpr uint32_t REG_A6XX_SP_HS_OBJ_FIRST_EXEC_OFFSET = 0x0000a833;                // a6xx.xml.h:8269
+inline constexpr uint32_t REG_A6XX_SP_HS_OBJ_START = 0x0000a834;                            // a6xx.xml.h:8272
+inline constexpr uint32_t REG_A6XX_SP_HS_INSTRLEN = 0x0000a83c;                             // a6xx.xml.h:8334
+inline constexpr uint32_t REG_A6XX_SP_HS_PVT_MEM_HW_STACK_OFFSET = 0x0000a83d;              // a6xx.xml.h:8337
+inline constexpr uint32_t REG_A6XX_SP_DS_CTRL_REG0 = 0x0000a840;                            // a6xx.xml.h:8350
+inline constexpr uint32_t REG_A6XX_SP_DS_OBJ_FIRST_EXEC_OFFSET = 0x0000a85b;                // a6xx.xml.h:8455
+inline constexpr uint32_t REG_A6XX_SP_DS_OBJ_START = 0x0000a85c;                            // a6xx.xml.h:8458
+inline constexpr uint32_t REG_A6XX_SP_DS_INSTRLEN = 0x0000a864;                             // a6xx.xml.h:8520
+inline constexpr uint32_t REG_A6XX_SP_DS_PVT_MEM_HW_STACK_OFFSET = 0x0000a865;              // a6xx.xml.h:8523
+inline constexpr uint32_t A6XX_SP_HS_CTRL_REG0_EARLYPREAMBLE = 0x00100000;                  // a6xx.xml.h:8260
+constexpr uint32_t regSpDsOutReg(uint32_t i) { return 0xa843 + i; }     // a6xx.xml.h:8399
+constexpr uint32_t regSpDsVpcDstReg(uint32_t i) { return 0xa853 + i; }  // a6xx.xml.h:8428
+
 inline constexpr uint32_t CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__MASK = 0x0000003f;               // adreno_pm4.xml.h:886
 inline constexpr uint32_t CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__SHIFT = 0;                       // adreno_pm4.xml.h:887
 inline constexpr uint32_t CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT__MASK = 0x000000c0;           // adreno_pm4.xml.h:892

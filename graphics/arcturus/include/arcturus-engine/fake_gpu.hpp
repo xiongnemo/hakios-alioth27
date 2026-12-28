@@ -319,7 +319,9 @@ private:
     std::map<uint32_t, uint32_t> regs_;         // every register written, as written (type-4 packets)
     std::set<uint32_t> written_;                // ...of which those written in the submission running now
     CsState cs_;
-    StageLoads vs_, fs_;
+    StageLoads vs_, hs_, ds_, fs_;
+    uint32_t subdraw_ = 0;
+    bool tessAddressReady_ = false, tessNeedsWait_ = false;
     bool gfxIbosLoaded_ = false;   // the 3D IBO table's load into SB6_IBO in this submission
     uint64_t gfxIbosFrom_ = 0;
     uint32_t gfxIboUnits_ = 0;

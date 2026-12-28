@@ -377,6 +377,19 @@ bool FakeGpu::loadState(uint32_t opcode, const uint32_t* p, uint32_t count) {
             return false;
         }
         break;
+    case SB6_HS_SHADER:
+    case SB6_DS_SHADER:
+        if (opcode != CP_LOAD_STATE6_GEOM) {
+            fault(std::string(op) + text(" for state block %llu: hull and domain programs require a geometry load", block));
+            return false;
+        }
+        if (!tessAddressReady_) {
+            fault("tessellation program loaded before the rings were ready");
+            return false;
+        }
+        xs = block == SB6_HS_SHADER ? &hs_ : &ds_;
+        stage = block == SB6_HS_SHADER ? "hull" : "domain";
+        break;
     case SB6_VS_SHADER:
     case SB6_VS_TEX:
         if (opcode != CP_LOAD_STATE6_GEOM) {
@@ -1424,7 +1437,52 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.visCull = fieldOf(p[0], CP_DRAW_INDX_OFFSET_0_VIS_CULL__MASK, CP_DRAW_INDX_OFFSET_0_VIS_CULL__SHIFT);
     d.numInstances = p[1];
     d.numIndices = p[2];
-    if (d.primType != DI_PT_TRILIST && d.primType != DI_PT_TRISTRIP && d.primType != DI_PT_LINELIST && d.primType != DI_PT_LINESTRIP) {
+    const bool patch = p[0] & CP_DRAW_INDX_OFFSET_0_TESS_ENABLE;
+    if (patch) {
+        const uint32_t points = reg(REG_A6XX_PC_TESS_NUM_VERTEX);
+        const uint32_t domain = fieldOf(p[0], CP_DRAW_INDX_OFFSET_0_PATCH_TYPE__MASK, CP_DRAW_INDX_OFFSET_0_PATCH_TYPE__SHIFT);
+        const uint64_t base = reg64(REG_A6XX_PC_TESSFACTOR_ADDR);
+        const uint32_t input = reg(REG_A6XX_PC_HS_INPUT_SIZE);
+        const uint32_t tess = reg(REG_A6XX_PC_TESS_CNTL);
+        if (!points || points > 32 || count != 3 || d.primType != 31 + points || d.numIndices % points ||
+            domain > 1 || inTile_ || binning_ || d.visCull != IGNORE_VISIBILITY || (tess & 3) == 1 ||
+            (tess >> 2) < 2 || (tess >> 2) > 3 || !input || input > 1024 || input % points) {
+            fault("invalid tessellated primitive, partition or replay in tiles");
+            return false;
+        }
+        const uint32_t patches = std::min(1024 / input, 64 / points);
+        const uint32_t chunk = std::min(8192u / (domain ? 20 : 28), 131072u / (16 * input));
+        if (subdraw_ != chunk * points || !tessAddressReady_ || (base & 4095) || !at(base, 8192 + 131072) ||
+            reg(REG_A6XX_SP_HS_WAVE_INPUT_SIZE) != (patches * input + 15) / 16) {
+            fault("invalid factor or parameter buffer, wave size or subdraw size");
+            return false;
+        }
+        uint32_t len, constants;
+        uint64_t address;
+        if (!checkStageProgram("hull", hs_, REG_A6XX_SP_HS_INSTRLEN, REG_A6XX_SP_HS_OBJ_START, REG_A6XX_HLSQ_HS_CNTL,
+                              REG_A6XX_SP_HS_CONFIG, &len, &address, &constants) ||
+            !checkStageProgram("domain", ds_, REG_A6XX_SP_DS_INSTRLEN, REG_A6XX_SP_DS_OBJ_START, REG_A6XX_HLSQ_DS_CNTL,
+                              REG_A6XX_SP_DS_CONFIG, &len, &address, &constants)) return false;
+        const uint32_t vfd = reg(REG_A6XX_VFD_CONTROL_3);
+        const uint32_t x = (vfd >> 16) & 255;
+        if (x >= kRegidNone || x + 1 != vfd >> 24 || reg(REG_A6XX_VFD_CONTROL_2) == vfdControl2None() ||
+            reg(REG_A6XX_PC_VS_OUT_CNTL) != 0 || !(reg(REG_A6XX_PC_HS_OUT_CNTL) & A6XX_PC_VS_OUT_CNTL_PRIMITIVE_ID)) {
+            fault("missing tessellation system input or primitive ID");
+            return false;
+        }
+        bool found = false;
+        for (const auto& c : hs_.consts) {
+            const auto& w = c.words;
+            if (w.size() == 8 && w[0] == 16 * input && w[1] * points == w[0] &&
+                w[2] == input * 4 && w[3] == points &&
+                (uint64_t(w[5]) << 32 | w[4]) == base + 8192 && (uint64_t(w[7]) << 32 | w[6]) == base)
+                found = true;
+        }
+        if (!found) {
+            fault("hull parameter addresses or strides disagree with patch assembly");
+            return false;
+        }
+    } else if (d.primType != DI_PT_TRILIST && d.primType != DI_PT_TRISTRIP && d.primType != DI_PT_LINELIST && d.primType != DI_PT_LINESTRIP) {
         fault(text("a draw of primitive type %llu: triangle lists (4) and strips (6) and line lists (2) and strips (3) are what this GPU model runs", d.primType));
         return false;
     }
@@ -1536,8 +1594,9 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             return false;
         }
     }
-    // the stages: VS and FS on, HS/DS/GS off; each program preloaded from where its OBJ_START points, its constants within its constlen
+    // the stages: VS and FS on, HS/DS in patch draws only, GS off; each program preloaded from where its OBJ_START points, its constants within its constlen
     for (uint32_t r : {REG_A6XX_HLSQ_HS_CNTL, REG_A6XX_HLSQ_DS_CNTL, REG_A6XX_HLSQ_GS_CNTL, REG_A6XX_SP_HS_CONFIG, REG_A6XX_SP_DS_CONFIG, REG_A6XX_SP_GS_CONFIG}) {
+        if (patch && r != REG_A6XX_HLSQ_GS_CNTL && r != REG_A6XX_SP_GS_CONFIG) continue;
         if (reg(r) != 0) {
             fault("a geometry or tessellation stage enabled (HLSQ_HS/DS/GS_CNTL or SP_HS/DS/GS_CONFIG not 0): not served");
             return false;
@@ -2079,22 +2138,22 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.vertexIdRegid = fieldOf(reg(REG_A6XX_VFD_CONTROL_1), A6XX_VFD_CONTROL_1_REGID4VTX__MASK, A6XX_VFD_CONTROL_1_REGID4VTX__SHIFT);
     d.vertexIndexOffset = reg(REG_A6XX_VFD_INDEX_OFFSET);
     // the link: a position location, the stride agreed, the output count the registers name
-    uint32_t pack = reg(REG_A6XX_VPC_VS_PACK);
+    uint32_t pack = reg(patch ? REG_A6XX_VPC_DS_PACK : REG_A6XX_VPC_VS_PACK);
     d.positionLoc = fieldOf(pack, A6XX_VPC_VS_PACK_POSITIONLOC__MASK, A6XX_VPC_VS_PACK_POSITIONLOC__SHIFT);
     d.strideInVpc = fieldOf(pack, A6XX_VPC_VS_PACK_STRIDE_IN_VPC__MASK, A6XX_VPC_VS_PACK_STRIDE_IN_VPC__SHIFT);
     if (d.positionLoc == kLocNone) {
         fault("VPC_VS_PACK names no position location");
         return false;
     }
-    if (d.strideInVpc != fieldOf(reg(REG_A6XX_PC_VS_OUT_CNTL), A6XX_PC_VS_OUT_CNTL_STRIDE_IN_VPC__MASK, A6XX_PC_VS_OUT_CNTL_STRIDE_IN_VPC__SHIFT)) {
+    if (d.strideInVpc != fieldOf(reg(patch ? REG_A6XX_PC_DS_OUT_CNTL : REG_A6XX_PC_VS_OUT_CNTL), A6XX_PC_VS_OUT_CNTL_STRIDE_IN_VPC__MASK, A6XX_PC_VS_OUT_CNTL_STRIDE_IN_VPC__SHIFT)) {
         fault("VPC_VS_PACK and PC_VS_OUT_CNTL disagree about the VPC stride");
         return false;
     }
-    d.vsOutCount = fieldOf(reg(REG_A6XX_SP_VS_PRIMITIVE_CNTL), A6XX_SP_VS_PRIMITIVE_CNTL_OUT__MASK, A6XX_SP_VS_PRIMITIVE_CNTL_OUT__SHIFT);
+    d.vsOutCount = fieldOf(reg(patch ? REG_A6XX_SP_DS_PRIMITIVE_CNTL : REG_A6XX_SP_VS_PRIMITIVE_CNTL), A6XX_SP_VS_PRIMITIVE_CNTL_OUT__MASK, A6XX_SP_VS_PRIMITIVE_CNTL_OUT__SHIFT);
     {
         uint32_t named = 0;
         for (uint32_t i = 0; i < (d.vsOutCount + 1) / 2 && i < 16; i++) {
-            uint32_t v = reg(regSpVsOutReg(i));
+            uint32_t v = reg(patch ? regSpDsOutReg(i) : regSpVsOutReg(i));
             named += fieldOf(v, A6XX_SP_VS_OUT_REG_A_COMPMASK__MASK, A6XX_SP_VS_OUT_REG_A_COMPMASK__SHIFT) != 0;
             named += fieldOf(v, A6XX_SP_VS_OUT_REG_B_COMPMASK__MASK, A6XX_SP_VS_OUT_REG_B_COMPMASK__SHIFT) != 0;
         }
@@ -2200,6 +2259,8 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     // (each draw loads its stages' constants itself -- CP_LOAD_STATE6 is a command, never left out as a register write
     // the register already holds may be: what one draw loaded is not the next one's, and a tile's replay of a draw
     // without constants after one with them is not a load past its constlen)
+    hs_.consts.clear();
+    ds_.consts.clear();
     vs_.consts.clear();
     fs_.consts.clear();
     return true;
@@ -2302,13 +2363,31 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
         }
         const uint32_t* p = w + i + 1;
         stats_.packets++;
+        if (tessNeedsWait_) {
+            if (h.kind != pm4::Header::kCommand || h.opcode != pm4::kWaitForIdle) {
+                fault("PC_TESSFACTOR_ADDR not followed by a wait for idle");
+                return false;
+            }
+            tessNeedsWait_ = false;
+            tessAddressReady_ = true;
+        }
         if (h.kind == pm4::Header::kRegisters) {
+            if (h.reg == REG_A6XX_PC_TESSFACTOR_ADDR) {
+                if (!lastWasWfi_ || depth || h.count != 2) {
+                    fault("tessellation ring change requires a top-level idle wait and a full address");
+                    return false;
+                }
+                tessAddressReady_ = false;
+                tessNeedsWait_ = true;
+            }
             for (uint32_t j = 0; j < h.count; j++) {
                 regs_[h.reg + j] = p[j];   // kept as written; a dispatch or a draw is checked against them
                 written_.insert(h.reg + j);
                 if (h.reg + j == REG_A6XX_HLSQ_INVALIDATE_CMD) {
                     // a command: what was loaded into the stages it names is gone (a draw after it has only what it loads)
                     if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_VS_STATE) vs_ = StageLoads{};
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_HS_STATE) hs_ = StageLoads{};
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_DS_STATE) ds_ = StageLoads{};
                     if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_FS_STATE) fs_ = StageLoads{};
                     if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO) gfxIbosLoaded_ = false;
                 }
@@ -2602,6 +2681,13 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 }
                 break;
             }
+            case CP_SET_SUBDRAW_SIZE:
+                if (h.count != 1 || !p[0]) {
+                    fault("bad subdraw size");
+                    return false;
+                }
+                subdraw_ = p[0];
+                break;
             case CP_DRAW_INDX_OFFSET:
                 if (!tileDraw(depth)) break;
                 if (!runGroups(depth) || !execDraw(p, h.count)) {
@@ -2843,8 +2929,10 @@ void FakeGpu::run(const Job& job) {
     // a submission starts with nothing loaded and no pass begun: the hardware keeps no state across them that this models
     // (the registers it does keep, regs_, stay)
     cs_ = CsState{};
-    vs_ = StageLoads{};
+    vs_ = hs_ = ds_ = StageLoads{};
     fs_ = StageLoads{};
+    subdraw_ = 0;
+    tessAddressReady_ = tessNeedsWait_ = false;
     gfxIbosLoaded_ = false;
     gfxIbosFrom_ = 0;
     gfxIboUnits_ = 0;

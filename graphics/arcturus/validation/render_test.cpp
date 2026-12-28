@@ -2038,8 +2038,8 @@ TEST(the_fake_refuses_the_packets_a_draw_stream_may_not_carry) {
     {
         Twin w;
         size_t load = w.e.findLoad(CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER);
-        w.words[load + 1] = loadState6_0(0, ST6_SHADER, SS6_INDIRECT, a6xx_state_block(9), 1);   // SB6_HS_SHADER
-        CHECK(has(w.fault(), "CP_LOAD_STATE6_FRAG for state block 9: not one this GPU model runs"));
+        w.words[load + 1] = loadState6_0(0, ST6_SHADER, SS6_INDIRECT, SB6_HS_SHADER, 1);
+        CHECK(has(w.fault(), "CP_LOAD_STATE6_FRAG for state block 9: hull and domain programs require a geometry load"));
     }
     {
         Twin w;

@@ -2252,6 +2252,7 @@ struct hm_spec_note {
  * attachment (arcturus_engine_program), under Metal's own base class. The ivar names are prefixed so that none shadows the
  * base's _device and _label, which its designated initialiser fills from the descriptor. */
 @interface ArcturusRenderPipelineState : _MTLRenderPipelineState {
+	struct arcturus_engine_patch_pipeline _patch;
 	ArcturusDevice *_hakiosDevice;
 	arcturus_engine_program *_program;
 	uint64_t _hakiosUniqueIdentifier;   /* the base's uniqueIdentifier is a nil-stub; see the sampler */
@@ -2298,6 +2299,8 @@ struct hm_spec_note {
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device program:(arcturus_engine_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
 - (arcturus_engine_program *)hakiosProgram;
+- (void)hakiosSetPatch:(const struct arcturus_engine_patch_pipeline *)patch;
+- (const struct arcturus_engine_patch_pipeline *)hakiosPatch;
 - (unsigned)hakiosPathRole;
 - (unsigned)hakiosPathShift;
 - (BOOL)hakiosPathKeepsOnZero;
@@ -2414,6 +2417,9 @@ struct hm_spec_note {
  * No _MTLRenderCommandEncoder exists to inherit from; the base is _MTLCommandEncoder, as for the compute encoder.
  */
 @interface ArcturusRenderCommandEncoder : _MTLCommandEncoder {
+	ArcturusBuffer *_patchFactors;
+	NSUInteger _patchOffset, _patchStride;
+	float _patchScale;
 	unsigned _flowEncoder;
 	unsigned _shotEncoder, _shotDrawn;         /* (metal_shots) its number in the command buffer from 1, and its draws */
 	ArcturusCommandBuffer *_commandBuffer;   /* not retained: the base class retains it until -endEncoding */
@@ -2460,6 +2466,9 @@ struct hm_spec_note {
 - (instancetype)initWithHakiosCommandBuffer:(ArcturusCommandBuffer *)commandBuffer pass:(const struct arcturus_engine_render_pass *)pass
 			       colorTexture:(ArcturusTexture *)texture sub:(arcturus_engine_cb *)sub;
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor;
+- (void)hakiosDrawOnce:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
+	   indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
+	  baseInstance:(NSUInteger)baseInstance patch:(const struct arcturus_engine_patch_draw *)patch;
 @end
 
 /* ============================================================================================================
@@ -4262,6 +4271,22 @@ hm_install_dynamic_stride(void)
 	return dynamic;
 }
 
+/* Leave both selectors to the existing refusal path outside the Apple3 trial. */
+static bool hm_patch_setters;
+
+static bool
+hm_install_patch_setters(void)
+{
+	Class cls = [ArcturusRenderCommandEncoder class];
+	Method factors = class_getInstanceMethod(cls, sel_registerName("hm_factors:offset:instanceStride:"));
+	Method scale = class_getInstanceMethod(cls, sel_registerName("hm_factorScale:"));
+	return factors && scale &&
+	    class_addMethod(cls, sel_registerName("setTessellationFactorBuffer:offset:instanceStride:"),
+			    method_getImplementation(factors), method_getTypeEncoding(factors)) &&
+	    class_addMethod(cls, sel_registerName("setTessellationFactorScale:"),
+			    method_getImplementation(scale), method_getTypeEncoding(scale));
+}
+
 static bool hm_apple3;
 static bool hm_nocopy;     /* metal_nocopy */
 static bool hm_nocopy_tex; /* metal_nocopy_tex */
@@ -4290,6 +4315,7 @@ hm_device_policy(uint32_t chip)
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
 			hm_apple3 = hm_apple3_requested(chip, name, args);
 			arcturus_engine_compiler_apple3(hm_apple3);
+			if (hm_apple3) hm_patch_setters = hm_install_patch_setters();
 			if (hm_apple3) hm_print("metal-apple3: enabled for %s (family unchanged)\n", name);
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
@@ -5444,6 +5470,75 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 	return YES;
 }
 
+/* Metal calls the domain function its vertex function. The generated VS
+ * reads control points from one buffer, and the HS reads half factors.
+ * Never hand a per-control-point descriptor to the ordinary vertex fetch. */
+_Static_assert(MTLPatchTypeTriangle == 1 && MTLPatchTypeQuad == 2 &&
+               MTLWindingClockwise == 0 && MTLWindingCounterClockwise == 1, "patch type and output winding ABI");
+_Static_assert(MTLTessellationPartitionModePow2 == 0 && MTLTessellationPartitionModeInteger == 1 &&
+               MTLTessellationPartitionModeFractionalOdd == 2 && MTLTessellationPartitionModeFractionalEven == 3,
+               "the hull rounds Pow2, the tessellator chooses spacing by partition mode");
+_Static_assert(MTLTessellationFactorStepFunctionConstant == 0 && MTLTessellationFactorStepFunctionPerPatch == 1 &&
+               MTLTessellationFactorStepFunctionPerInstance == 2 && MTLTessellationFactorStepFunctionPerPatchAndPerInstance == 3,
+               "the patch planner uses one stepping bit per dimension");
+
+static NSString *
+hm_patch_descriptor(MTLRenderPipelineDescriptor *d, struct arcturus_engine_patch_pipeline *p)
+{
+	id<MTLFunction> domain = [d vertexFunction];
+	if (![domain respondsToSelector:@selector(patchType)]) return nil;
+	const MTLPatchType type = [domain patchType];
+	if (type == MTLPatchTypeNone) return nil;
+	if (!hm_patch_setters) return @"tessellation factor setters are unavailable";
+	if (type != MTLPatchTypeTriangle && type != MTLPatchTypeQuad) return @"unknown patch type";
+	if (![domain respondsToSelector:@selector(patchControlPointCount)] ||
+	    [domain patchControlPointCount] < 1 || [domain patchControlPointCount] > 32)
+		return @"a patch function must declare 1 to 32 control points";
+	if ([d supportIndirectCommandBuffers]) return @"indirect command buffers cannot encode patches";
+	if ([d rasterSampleCount] != 1) return @"multisampled patch draws are not served";
+	if ([d tessellationFactorFormat] != MTLTessellationFactorFormatHalf ||
+	    [d tessellationFactorStepFunction] > MTLTessellationFactorStepFunctionPerPatchAndPerInstance ||
+	    [d tessellationPartitionMode] > MTLTessellationPartitionModeFractionalEven ||
+	    [d tessellationOutputWindingOrder] > MTLWindingCounterClockwise)
+		return @"unknown tessellation factor format, step, partition or winding";
+	if (![d maxTessellationFactor] || [d maxTessellationFactor] > 16)
+		return @"the Apple3 trial serves a maximum tessellation factor from 1 to 16";
+
+	p->patch_type = (unsigned)type;
+	p->points = (unsigned)[domain patchControlPointCount];
+	p->maximum = (unsigned)[d maxTessellationFactor];
+	p->factor_step = (unsigned)[d tessellationFactorStepFunction];
+	p->partition = (unsigned)[d tessellationPartitionMode];
+	p->winding = (unsigned)[d tessellationOutputWindingOrder];
+	p->scale_enabled = [d isTessellationFactorScaleEnabled] ? 1 : 0;
+	switch ([d tessellationControlPointIndexType]) {
+	case MTLTessellationControlPointIndexTypeNone: break;
+	case MTLTessellationControlPointIndexTypeUInt16: p->index_bytes = 2; break;
+	case MTLTessellationControlPointIndexTypeUInt32: p->index_bytes = 4; break;
+	default: return @"unknown tessellation control point index type";
+	}
+	MTLVertexDescriptor *vd = [d vertexDescriptor];
+	for (unsigned i = 0; i < HM_MAX_VERTEX_ATTRIBUTES; ++i) {
+		MTLVertexAttributeDescriptor *a = [[vd attributes] objectAtIndexedSubscript:i];
+		if ([a format] == MTLVertexFormatInvalid) continue;
+		if (i != p->attributes || [a format] != MTLVertexFormatFloat4 || [a offset] != i * 16 ||
+		    [a bufferIndex] >= HM_MAX_BUFFERS || (i && [a bufferIndex] != p->vertex_buffer))
+			return @"patch attributes must be consecutive float4s from attribute and offset zero in one buffer";
+		p->vertex_buffer = (unsigned)[a bufferIndex];
+		p->attributes++;
+	}
+	if (p->attributes) {
+		MTLVertexBufferLayoutDescriptor *layout = [[vd layouts] objectAtIndexedSubscript:p->vertex_buffer];
+		if ([layout stepFunction] != MTLVertexStepFunctionPerPatchControlPoint || [layout stepRate] != 1 ||
+		    [layout stride] < p->attributes * 16 || [layout stride] > UINT32_MAX || ([layout stride] & 3))
+			return @"patch input needs a fixed, word-aligned stride and one record per control point";
+		p->vertex_stride = (unsigned)[layout stride];
+	} else if (p->index_bytes) {
+		return @"indexed control points require a vertex stream";
+	}
+	return nil;
+}
+
 /*
  * Why a render pipeline descriptor cannot be served, or nil. Everything the base initialiser does not read is read here,
  * by name, BEFORE any compilation and before super is given the descriptor: the step-one contract (arcturus_engine.h) is one
@@ -5665,6 +5760,8 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	const double linkBegan = hm_now();   /* (the "linked" line says how long making the pipeline took: a frame waits for it) */
 	SEL bitcode = sel_getUid("bitcodeData");
 	NSString *why = [self hakiosRenderPipelineWhy:descriptor];
+	struct arcturus_engine_patch_pipeline patch = {0};
+	if (!why && hm_apple3_enabled()) why = hm_patch_descriptor(descriptor, &patch);
 	id vs, fs;
 	NSData *vsAir, *fsAir;
 	arcturus_engine_program *program;
@@ -5725,7 +5822,12 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		}
 		/* for the pipeline's sample count: a fragment function that reads a multisample target (VectorKit's roads,
 		 * shores and hillshade blend with what is under them by fetching it) reads its own sample of it */
-		if (hm_linkscope_on && linkedCount) {
+		if (patch.patch_type) {
+			if (linkedCount)
+				return [self hakiosRefuse:error what:"a render pipeline" why:@"linked functions on a tessellation pipeline are not served"];
+			program = arcturus_engine_program_new_patches([vsAir bytes], [vsAir length], vsConstants, vsCount,
+			    [fsAir bytes], [fsAir length], fsConstants, fsCount, &patch, format, samples);
+		} else if (hm_linkscope_on && linkedCount) {
 			unsigned fragment = linkedCount - scoped.vertex;
 			linkedFragment = fragment != 0;
 			program = arcturus_engine_program_new_bitcode_scoped([vsAir bytes], [vsAir length], vsConstants, vsCount,
@@ -5777,7 +5879,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		}
 	}
 	arcturus_engine_program_set_samples(program, samples);   /* 1, 2 or 4: judged above */
-	if (!hm_set_vertex_descriptor(program, [descriptor vertexDescriptor])) {
+	if (!patch.patch_type && !hm_set_vertex_descriptor(program, [descriptor vertexDescriptor])) {
 		NSString *why2 = [NSString stringWithFormat:@"the vertex descriptor: %s", arcturus_engine_error()];
 		arcturus_engine_program_free(program);
 		return [self hakiosRefuse:error what:"a render pipeline" why:why2];
@@ -5861,7 +5963,8 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 
 		/* The buffer specialiser recompiles the entry alone after the link
 		 * scope ends. A linked fragment must keep its original program. */
-		if (state != nil && fsAir != nil && !linkedFragment) [state hakiosKeepFragment:fsAir constants:fc count:count];
+		if (patch.patch_type) [state hakiosSetPatch:&patch];
+		else if (state != nil && fsAir != nil && !linkedFragment) [state hakiosKeepFragment:fsAir constants:fc count:count];
 		return state;
 	}
 }
@@ -12038,6 +12141,8 @@ HM_REFUSES_OUT_LOUD
 	return self;
 }
 
+- (void)hakiosSetPatch:(const struct arcturus_engine_patch_pipeline *)patch { _patch = *patch; }
+- (const struct arcturus_engine_patch_pipeline *)hakiosPatch { return _patch.patch_type ? &_patch : NULL; }
 - (unsigned)hakiosPathRole { return _pathRole; }
 - (unsigned)hakiosPathShift { return _pathShift; }
 - (BOOL)hakiosPathKeepsOnZero { return _pathKeepsOnZero; }
@@ -12808,6 +12913,7 @@ hm_prewarm_start(void)
 	_colorTexture = [texture retain];
 	_pass = *pass;
 	_pass.vertex.allow_signed_base = hm_signed_base;
+	_patchScale = 1.0f;
 	_frontFacingWinding = MTLWindingClockwise;   /* Metal's default */
 	_vsTexDirty = YES;
 	hm_mask_begin(&_pass, &_mask);
@@ -12842,6 +12948,7 @@ hm_prewarm_start(void)
 		[_resolveFrom[i] release];
 		[_resolveTo[i] release];
 	}
+	[_patchFactors release];
 	[_depthResolve release];
 	[_colorTexture release];
 	[_pipeline release];
@@ -13706,7 +13813,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	mach_msg_type_number_t evn = TASK_EVENTS_INFO_COUNT;
 	if (began != 0 && hm_sampling()) task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&ev0, &evn);
 	[self hakiosDrawOnce:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer indexType:indexType
-		 indexOffset:indexOffset baseVertex:baseVertex baseInstance:baseInstance];
+		 indexOffset:indexOffset baseVertex:baseVertex baseInstance:baseInstance patch:NULL];
 	if (began != 0 && hm_sampling()) {
 		evn = TASK_EVENTS_INFO_COUNT;
 		if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&ev1, &evn) == KERN_SUCCESS) {
@@ -13776,12 +13883,12 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 
 		[self setVertexBytes:cut length:(NSUInteger)n * 24 atIndex:1];
 		[self hakiosDrawOnce:primitive vertexStart:start vertexCount:count instanceCount:(NSUInteger)n indexBuffer:nil indexType:MTLIndexTypeUInt16
-			 indexOffset:0 baseVertex:0 baseInstance:0];
+			 indexOffset:0 baseVertex:0 baseInstance:0 patch:NULL];
 		[self setVertexBuffer:old offset:oldOffset atIndex:1];
 		[old release];
 	} else if (n < 0) {
 		[self hakiosDrawOnce:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:nil indexType:MTLIndexTypeUInt16
-			 indexOffset:0 baseVertex:0 baseInstance:baseInstance];
+			 indexOffset:0 baseVertex:0 baseInstance:baseInstance patch:NULL];
 	}
 	/* (n 0: the mask is 0 under every rectangle, so the draw would change nothing) */
 	_inPathDraw = NO;
@@ -13815,9 +13922,14 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 
 - (void)hakiosDrawOnce:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
 	   indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
-	  baseInstance:(NSUInteger)baseInstance
+	  baseInstance:(NSUInteger)baseInstance patch:(const struct arcturus_engine_patch_draw *)patch
 {
-	if (_mask.bands != 0 && !_inPathDraw && _pipeline != nil && indexBuffer == nil && _indirectArgs == nil && _refused[0] == '\0' &&
+	if (!patch && hm_apple3_enabled() && [_pipeline hakiosPatch]) {
+		_indirectArgs = nil;
+		arcturus_engine_cb_fail([self hakiosCb], "a post-tessellation vertex function requires a patch draw");
+		return;
+	}
+	if (!patch && _mask.bands != 0 && !_inPathDraw && _pipeline != nil && indexBuffer == nil && _indirectArgs == nil && _refused[0] == '\0' &&
 	    [self hakiosPathDraw:primitive vertexStart:start vertexCount:count instanceCount:instances baseInstance:baseInstance]) {
 		return;
 	}
@@ -13878,7 +13990,8 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	/* Start assigning ordinals before the capture window so a warm hit
 	 * can be matched to its earlier compile. No extra GPU work or waits. */
 	const BOOL trace = hm_passlog.spec && __atomic_load_n(&hm_passlog_written, __ATOMIC_RELAXED) < hm_passlog.limit;
-	arcturus_engine_program *program = [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest trace:trace ? &note : NULL];
+	arcturus_engine_program *program = patch ? [_pipeline hakiosProgram]
+	    : [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest trace:trace ? &note : NULL];
 
 	if (hm_compat_stats && strstr(arcturus_engine_program_name(program), "fa16dhipa4")) {
 		static dispatch_once_t first;
@@ -13907,7 +14020,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	}
 	/* Validate before a deferred recorder can consume the load action. A rejected first draw still
 	 * owes the clear at -endEncoding, and a later valid draw can spend it as usual. */
-	if (arcturus_engine_program_check_offsets(program, 0, _vsBufPtr, _vsOffsets, _vsHighest) != 0 ||
+	if ((!patch && arcturus_engine_program_check_offsets(program, 0, _vsBufPtr, _vsOffsets, _vsHighest) != 0) ||
 	    arcturus_engine_program_check_offsets(program, 1, _fsBufPtr, _fsOffsets, _fsHighest) != 0) {
 		hm_print("refused: a draw of %s: %s\n", arcturus_engine_program_name(program), arcturus_engine_error());
 		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
@@ -13963,7 +14076,11 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		}
 	}
 	const double coreBegan = hm_fps_on() ? hm_now() : 0;
-	if (indexBuffer != nil) {
+	if (patch) {
+		drawn = arcturus_engine_cb_draw_patches(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
+		    patch, _vsBufPtr, _vsOffsets, _vsHighest, _fsBufPtr, _fsOffsets, _fsHighest, _fsTexPtr, _fsHighestTexture,
+		    _fsSampPtr, _fsHighestSampler);
+	} else if (indexBuffer != nil) {
 		drawn = arcturus_engine_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
 						     (unsigned)primitive, (unsigned)count, (unsigned)indexType, [(ArcturusBuffer *)indexBuffer hakiosBuffer],
 						     (uint64_t)indexOffset, (unsigned)instances, (int)baseVertex, (unsigned)baseInstance, _vsBufPtr, _vsOffsets, _vsHighest, _fsBufPtr,
@@ -13978,6 +14095,11 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		[_visibilityCounted addIndex:(NSUInteger)(_pass.visibility_offset / 8)];
 	}
 	if (drawn != 0) {
+		if (patch) {
+			hm_print("refused: a patch draw of %s: %s\n", arcturus_engine_program_name(program), arcturus_engine_error());
+			arcturus_engine_cb_fail(cb, arcturus_engine_error());
+			return;
+		}
 		hm_print("refused: a draw of %s, primitive %lu, %lu vertices from %lu, %lu instance(s), load %u store %u, %u vertex and %u fragment "
 			 "buffer slots: %s\n", arcturus_engine_program_name([_pipeline hakiosProgram]), (unsigned long)primitive, (unsigned long)count,
 			 (unsigned long)start, (unsigned long)instances, _pass.load_action, _pass.store_action, _vsHighest, _fsHighest, arcturus_engine_error());
@@ -14019,9 +14141,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	     indexOffset:0 baseVertex:0 baseInstance:baseInstance];
 }
 
-/* Indirect, patch and mesh draws: each is refused by name AND fails the command buffer at once, because a draw that
- * vanishes without a word is the worst outcome available (the compute encoder's indirect dispatch rule). Indirect ones
- * need a grid read by the GPU, patches the tessellation stages (HS/DS off here), mesh draws the object/mesh stages. */
+/* The draws still outside the selected profile are refused by name. */
 - (void)hakiosRefuseDraw:(SEL)sel what:(const char *)what
 {
 	hm_refusal(self, sel, what);
@@ -14100,27 +14220,95 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	     indexOffset:0 baseVertex:0 baseInstance:0];
 }
 
+/* Installed for metal_apple3 only. A binding is owned by its encoder until
+ * replaced. The C draw takes its own references before returning, as for
+ * ordinary indexed draws. No factor or index bytes are read by the CPU. */
+- (void)hm_factors:(id)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)stride
+{
+	if (buffer && (![buffer isKindOfClass:[ArcturusBuffer class]] || [buffer device] != [self device])) {
+		arcturus_engine_cb_fail([self hakiosCb], "the tessellation factors must be a buffer of this device");
+		buffer = nil;
+	}
+	[buffer retain];
+	[_patchFactors release];
+	_patchFactors = buffer;
+	_patchOffset = offset;
+	_patchStride = stride;
+}
+
+- (void)hm_factorScale:(float)scale
+{
+	_patchScale = scale;
+}
+
+- (void)hakiosPatches:(NSUInteger)points start:(NSUInteger)first count:(NSUInteger)count indices:(id)indices offset:(NSUInteger)offset
+		indexed:(BOOL)indexed control:(id)control controlOffset:(NSUInteger)controlOffset
+	      instances:(NSUInteger)instances base:(NSUInteger)base
+{
+	if (!count || !instances) return;
+	arcturus_engine_cb *cb = [self hakiosCb];
+	const struct arcturus_engine_patch_pipeline *p = [_pipeline hakiosPatch];
+	if (!p || [(id<MTLRenderPipelineState>)_pipeline device] != [self device] || points != p->points) {
+		arcturus_engine_cb_fail(cb, "patch draw needs a tessellation pipeline of this device with the same control point count");
+		return;
+	}
+	if (_refused[0]) {
+		arcturus_engine_cb_fail(cb, _refused);
+		return;
+	}
+	if (!_patchFactors || (indexed != (p->index_bytes != 0)) || (indexed && !control) ||
+	    (control && (![control isKindOfClass:[ArcturusBuffer class]] || [control device] != [self device])) ||
+	    (indices && (![indices isKindOfClass:[ArcturusBuffer class]] || [indices device] != [self device])) || (!indices && offset)) {
+		arcturus_engine_cb_fail(cb, "missing tessellation factors, foreign indices or mismatched control point indexing");
+		return;
+	}
+	if (p->attributes && (p->vertex_buffer >= _vsHighest || !_vsBufPtr[p->vertex_buffer] ||
+	    [(id<MTLBuffer>)_vsBuffers[p->vertex_buffer] device] != [self device] || _pass.vertex.strides[p->vertex_buffer])) {
+		arcturus_engine_cb_fail(cb, "patch input needs a bound control point buffer of this device and a fixed stride");
+		return;
+	}
+	struct arcturus_engine_patch_draw patch = {
+		.factors = [_patchFactors hakiosBuffer], .factor_offset = _patchOffset, .instance_stride = _patchStride,
+		.patch_indices = [(ArcturusBuffer *)indices hakiosBuffer], .patch_offset = offset,
+		.control_indices = [(ArcturusBuffer *)control hakiosBuffer], .control_offset = controlOffset,
+		.first = first, .count = count, .instances = instances, .base_instance = base, .points = (unsigned)points, .scale = _patchScale
+	};
+	/* Carry the complete render state through the same recording path, including
+	 * a parallel encoder's own command buffer, visibility and outstanding Clears.
+	 * Only the diagnostic counters use the primitive and vertex counts below. */
+	[self hakiosDrawOnce:MTLPrimitiveTypeTriangle vertexStart:first vertexCount:count instanceCount:instances
+	    indexBuffer:nil indexType:MTLIndexTypeUInt16 indexOffset:0 baseVertex:0 baseInstance:base patch:&patch];
+}
+
 - (void)drawPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id)patchIndexBuffer
      patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
-	(void)patches; (void)patchStart; (void)patchCount; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)instances; (void)baseInstance;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	if (!hm_apple3_enabled()) {
+		[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+		return;
+	}
+	[self hakiosPatches:patches start:patchStart count:patchCount indices:patchIndexBuffer offset:patchIndexBufferOffset
+	    indexed:NO control:nil controlOffset:0 instances:instances base:baseInstance];
 }
 
 - (void)drawPatches:(NSUInteger)patches patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
      indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
 {
 	(void)patches; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)indirectBuffer; (void)indirectBufferOffset;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	if (hm_apple3_enabled()) arcturus_engine_cb_fail([self hakiosCb], "indirect patch draws are not served");
+	else [self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)patches patchStart:(NSUInteger)patchStart patchCount:(NSUInteger)patchCount patchIndexBuffer:(id)patchIndexBuffer
     patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset controlPointIndexBuffer:(id)controlPointIndexBuffer
  controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
 {
-	(void)patches; (void)patchStart; (void)patchCount; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)controlPointIndexBuffer;
-	(void)controlPointIndexBufferOffset; (void)instances; (void)baseInstance;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	if (!hm_apple3_enabled()) {
+		[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+		return;
+	}
+	[self hakiosPatches:patches start:patchStart count:patchCount indices:patchIndexBuffer offset:patchIndexBufferOffset
+	    indexed:YES control:controlPointIndexBuffer controlOffset:controlPointIndexBufferOffset instances:instances base:baseInstance];
 }
 
 - (void)drawIndexedPatches:(NSUInteger)patches patchIndexBuffer:(id)patchIndexBuffer patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
@@ -14129,7 +14317,8 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 {
 	(void)patches; (void)patchIndexBuffer; (void)patchIndexBufferOffset; (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset;
 	(void)indirectBuffer; (void)indirectBufferOffset;
-	[self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
+	if (hm_apple3_enabled()) arcturus_engine_cb_fail([self hakiosCb], "indirect patch draws are not served");
+	else [self hakiosRefuseDraw:_cmd what:"has no tessellation stages (HS and DS are off); the command buffer is failed"];
 }
 
 /* the mesh draws are REAL in _MTLCommandEncoder (they re-send themselves), so they are overridden rather than left to
@@ -14319,7 +14508,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 }
 
 /* tile shading (setTileBytes:, dispatchThreadsPerTile:, setThreadgroupMemoryLength:offset:atIndex:), function tables,
- * tessellation factor buffers, counter sampling and the object/mesh setters are declared by <MTLRenderCommandEncoder>
+ * counter sampling and the object/mesh setters are declared by <MTLRenderCommandEncoder>
  * and refused through -forwardInvocation: (or Metal's own abstract bodies) above, by name */
 
 - (void)endEncoding

@@ -52,8 +52,7 @@ struct FormatInfo;
 // footprints, branchstack, immediates, uboRanges, numUbos/numSsbos/numIbos/numSamp, textures[]...). A Stage is a Kernel
 // plus what the 3D registers read of a vertex or fragment variant; the compute-only fields of its Kernel (localSize,
 // localIdRegid, workGroupIdRegid, numBufs, bufs, numwgConstRegid) stay at their zeros / kNoRegid / kNoConstRegid.
-// (kStageTessEval: a post-tessellation vertex function, compiled and not drawn: no pipeline here has a tessellator)
-enum StageKind : uint8_t { kStageVertex = 0, kStageFragment = 1, kStageTessEval = 2 };
+enum StageKind : uint8_t { kStageVertex = 0, kStageFragment = 1, kStageTessEval = 2, kStageTessCtrl = 3 };
 
 constexpr uint32_t kMaxStageInputs = 34;      // ir3_shader_variant::inputs[32 + 2]
 constexpr uint32_t kMaxStageOutputs = 32;     // ir3's outputs[], and the linkage's var[]
@@ -243,6 +242,7 @@ struct ColorBlend {
     uint32_t writeMask = 0xf;
 };
 
+struct PatchProgram;
 struct Program {
     Stage vs;
     Stage fs;
@@ -260,6 +260,7 @@ struct Program {
     // found in the NIR: a stage that only reads them may be replayed tile by tile (gmemDrawOk). A program not made by
     // linkProgram says all: unknown is taken as writing.
     uint8_t ssboWrites = 3;
+    const PatchProgram* patch = nullptr;   // owner is the linked CompiledProgram
     bool reducePhysicalDepth = false;   // Private depth Min/Max reads the stored depth in slot 0.
 };
 
@@ -388,6 +389,8 @@ struct Draw {
     bool visibilityReset = false;
     uint64_t passSelection = 0;                   // optional pass log only, never used for encoding
     uint16_t vertexStrides[kMaxVertexBuffers] = {};  // snapshot by buffer index. Zero means no stride was supplied.
+    Buffer* patchScratch = nullptr;            // factor + parameter rings, private to the command buffer
+    uint64_t patchHull = 0, patchDomain = 0;    // GPU addresses for the two additional stages
     bool allowSignedBase = false;               // direct indexed draws may use the signed VFD base, including INT32_MIN
 };
 

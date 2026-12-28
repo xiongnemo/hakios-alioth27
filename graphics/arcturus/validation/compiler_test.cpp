@@ -3302,3 +3302,94 @@ TEST(apple3_domain_carries_real_coordinates_and_the_hull_dword_map) {
     }
     compilerSetApple3(saved);
 }
+
+TEST(apple3_draw_patches_reaches_the_packet_decoder_with_and_without_binning) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002u) return;
+    const bool saved = compilerSetApple3(false);
+    const auto fs = bitcodeOf("tri_color_fs");
+    auto* device = arcturus_engine_open_fake();
+    arcturus_engine_device_set_apple3(device, 1);
+    auto* q = arcturus_engine_queue_new(device);
+    const auto plain = bitcodeOf("tri_color_vs");
+    auto* ordinary = arcturus_engine_program_new_bitcode(plain.data(), plain.size(), fs.data(), fs.size(), 70);
+    CHECK(ordinary);
+    arcturus_engine_render_pass pass{};
+    pass.color0 = arcturus_engine_texture_new(device, 2, 70, 512, 512, 5);
+    pass.store_action = 1;
+    pass.load_action = 2;
+    for (bool quad : {false, true}) {
+        const auto bc = bitcodeOf(quad ? "apple3_patch_quad" : "apple3_patch");
+        const unsigned points = quad ? 4 : 3;
+        arcturus_engine_patch_pipeline layout{quad ? 2u : 1u, points, quad ? 2u : 0u, 0, quad ? 32u : 0u,
+                                              quad ? 2u : 0u, 3, 16, 1, quad ? 3u : 1u, 1};
+        auto make = [&] { return arcturus_engine_program_new_patches(bc.data(), bc.size(), nullptr, 0, fs.data(),
+                                                                    fs.size(), nullptr, 0, &layout, 70, 1); };
+        compilerSetApple3(false);
+        CHECK(!make());
+        compilerSetApple3(true);
+        auto* p = make();
+        CHECK(p);
+        if (!p) { std::printf("patch pipeline: %s\n", arcturus_engine_error()); continue; }
+        auto* vertices = arcturus_engine_buffer_new(device, 256);
+        arcturus_engine_patch_draw batch{};
+        batch.points = points;
+        batch.count = 2;
+        batch.instances = 2;
+        batch.scale = 0.5f;
+        batch.instance_stride = 24;
+        batch.factors = arcturus_engine_buffer_new(device, 48);
+        if (quad) {
+            batch.control_indices = arcturus_engine_buffer_new(device, 18);
+            batch.control_offset = 2;
+            batch.patch_indices = arcturus_engine_buffer_new(device, 8);
+        }
+        // Reject a short last instance before recording even the first one.
+        auto* bad = arcturus_engine_cb_new(q);
+        auto shortLast = batch;
+        shortLast.instance_stride = 48;
+        CHECK_EQ(arcturus_engine_cb_draw_patches(bad, p, &pass, nullptr, nullptr, &shortLast, &vertices, nullptr,
+                                                quad ? 1 : 0, nullptr, nullptr, 0, nullptr, 0, nullptr, 0), -1);
+        unsigned recorded = 0;
+        arcturus_engine_cb_counts(bad, nullptr, &recorded, nullptr, nullptr, nullptr);
+        CHECK_EQ(recorded, 0u);
+        arcturus_engine_cb_free(bad);
+        for (bool tiles : {false, true}) {
+            arcturus_engine_queue_set_deferred(q, tiles);
+            auto* cb = arcturus_engine_cb_new(q);
+            arcturus_engine_cb_set_gmem(cb, tiles);
+            arcturus_engine_cb_set_gmem_binning(cb, tiles);
+            arcturus_engine_cb_set_gmem_min_draws(cb, 0);
+            auto rp = pass;
+            auto triangle = [&] {
+                return arcturus_engine_cb_draw(cb, ordinary, &rp, nullptr, nullptr, 3, 0, 3, 1,
+                                               nullptr, nullptr, 0, nullptr, nullptr, 0);
+            };
+            CHECK_EQ(triangle(), 0);
+            rp.load_action = 1;
+            int rc = arcturus_engine_cb_draw_patches(cb, p, &rp, nullptr, nullptr, &batch, &vertices, nullptr,
+                                                     quad ? 1 : 0, nullptr, nullptr, 0, nullptr, 0, nullptr, 0);
+            CHECK_EQ(rc, 0);
+            if (rc) std::printf("patch draw: %s\n", arcturus_engine_error());
+            if (tiles) CHECK(std::strstr(arcturus_engine_cb_gmem_refusal(cb), "tessellation") != nullptr);
+            CHECK_EQ(triangle(), 0);
+            arcturus_engine_cb_counts(cb, nullptr, &recorded, nullptr, nullptr, nullptr);
+            CHECK_EQ(recorded, 4u);
+            arcturus_engine_cb_commit(cb, nullptr, nullptr);
+            arcturus_engine_cb_wait(cb);
+            CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
+            if (*arcturus_engine_cb_error(cb)) std::printf("patch packet: %s\n", arcturus_engine_cb_error(cb));
+            arcturus_engine_cb_free(cb);
+        }
+        arcturus_engine_queue_set_deferred(q, 0);
+        arcturus_engine_buffer_free(vertices);
+        arcturus_engine_buffer_free(batch.factors);
+        arcturus_engine_buffer_free(batch.control_indices);
+        arcturus_engine_buffer_free(batch.patch_indices);
+        arcturus_engine_program_free(p);
+    }
+    arcturus_engine_program_free(ordinary);
+    arcturus_engine_texture_free(pass.color0);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(device);
+    compilerSetApple3(saved);
+}
