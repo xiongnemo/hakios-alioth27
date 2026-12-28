@@ -1512,7 +1512,7 @@ zero_reply(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, cons
 		return false;
 	}
 	zero_ops[dsp_asked - 1] = opcode;
-	if (!answer && k40_live_model) return live_reply(service, port, token, opcode, w, length);
+	if (!answer && (k40_live_model || test_handler == live_events)) return live_reply(service, port, token, opcode, w, length);
 	bool owned = k40_live_model ? memory_got == memory_put + 1 : !memory_put;
 	if (k40_live_model && opcode == AFE_SVC_CMD_SET_PARAM)
 		CHECK(service == APR_SVC_AFE && w[4] == AFE_MODULE_CLOCK_SET && w[5] == AFE_PARAM_ID_CLOCK_SET &&
@@ -1579,6 +1579,10 @@ zero_reply(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, cons
 		CHECK(service == APR_SVC_ASM && port == MIC_STREAM_PORT && test_handler && (k40_live_model || zero_ready()),
 		    "muted, isolated and listening before RUN");
 		if (k40_live_model) live_ready();
+		else if (test_handler == live_events) {
+			model_next = live_first = (model_next + 7) & ~7u;
+			live_run_ns = mach_absolute_time();
+		}
 		answer->words[1] = fault == Z_RUN;
 		break;
 	case ASM_STREAM_CMD_CLOSE:
@@ -1710,10 +1714,45 @@ test_live_service(void)
 }
 
 static void
+test_muted_service(void)
+{
+	setup_probe();
+	boot_args = LIVE_BASE "mic=4";
+	synthetic_probe = dsp_memory_there = true;
+	audio_identity();
+	hakios_mic_dsp_up();
+	EVENTUALLY(logged("ready for audio service"), 1500, "node");
+	CHECK(ring && !darwin_wants && !maps && !memory_got && !dsp_asked, "idle until opened");
+	if (!ring) return;
+	fake_parent++;
+	CHECK(mic_dev_open(0, 0, 0, current_proc()) == EPERM, "wrong client");
+	audio_identity();
+	CHECK(!mic_dev_open(0, 0, 0, current_proc()), "open muted service");
+	EVENTUALLY(__atomic_load_n(&ring_written, __ATOMIC_ACQUIRE) > 8 * MIC_PERIOD_FRAMES, 3000, "continuous input");
+	/* The model poisons every DMA page with nonzero data. */
+	memset(got, 0xa5, 960);
+	struct uio uio = { .base = (char *)got, .resid = 960, .to_kernel = false };
+	CHECK(!mic_dev_read(0, &uio, 0) && !uio.resid && reads_sent > 8, "service input");
+	static const int16_t silence[480];
+	CHECK(!memcmp(got, silence, sizeof(silence)), "no DMA samples escaped");
+	mic_dev_close(0, 0, 0, current_proc());
+	EVENTUALLY(logged("input source=zero"), 2000, "unwind");
+	hakios_mic_dsp_down();
+	EVENTUALLY(logged("mic: done"), 1500, "stop");
+	CHECK(logged("muted OK") && logged("reads=1 frames=480") && !logged("live OK") &&
+	    !logged("peak=") && !fed_calls && !unsafe_dec && !written(K40_SWR + 0x300),
+	    "only silence, no ADC, exported, logged or measured samples: %s", log_text);
+	CHECK(!test_handler && !ring_written && memory_got == 1 && memory_put == 1 && alioth_idle(),
+	    "restored and erased");
+}
+
+static void
 test_live_disabled(void)
 {
 	static const char *args[] = {
-		LIVE_BASE "mic=3", LIVE_BASE "mic=4", LIVE_BASE "mic=3 mic_alioth=4", LIVE_BASE "mic=4 mic_alioth=3",
+		LIVE_BASE "mic=3", LIVE_BASE "mic=4 mic_alioth=0", LIVE_BASE "mic=3 mic_alioth=4",
+		LIVE_BASE "mic=4 mic=4", LIVE_BASE "mic=04", LIVE_BASE "mic=4 rec_sound=1",
+		LIVE_BASE "mic=4 mic_adc=0", LIVE_BASE "mic=4 mic_zero=1", LIVE_BASE "mic=4 mic_alioth=4 mic_alioth=4", LIVE_BASE "mic=4 mic_alioth=3",
 		LIVE_BASE "mic=5 mic_alioth=5", LIVE_BASE "mic=2 mic_alioth=2", LIVE_BASE "mic_alioth=3",
 		"adsp=1 sound=0 mic=3 mic_alioth=3", "adsp=1 battmgr=0 mic=3 mic_alioth=3",
 		"battmgr=0 sound=0 mic=4 mic_alioth=4", "adsp=0 battmgr=0 sound=0 mic=3 mic_alioth=3",
@@ -2102,6 +2141,7 @@ main(int argc, char **argv)
 		{ "alioth_route", alioth_route_test },
 		{ "live_owner", test_live_owner },
 		{ "live_service", test_live_service },
+		{ "muted_service", test_muted_service },
 		{ "live_disabled", test_live_disabled },
 		{ "live_bank", test_live_bank },
 		{ "live_dp", test_live_dp },

@@ -3,10 +3,10 @@
  * mic { }, the LPASS blocks the SoC file's lpass { }. The numbers below were found on the first phone,
  * from Android's own live device tree, its mixer paths (fw-audio/android/) and the vendor's open kernel (techpack/audio: asoc/codecs/bolero/, asoc/codecs/wcd938x/,
  * soc/swr-mstr-ctrl.c, soc/pinctrl-lpi.c, dsp/q6afe.c, asoc/codecs/audio-ext-clk-up.c).
- * Boot-arg mic=N is off by default and requires adsp=1, with alioth requiring a second opt-in beyond observation (1).
+ * Boot-arg mic=N is off by default. On alioth, mic=4 with adsp=1 battmgr=0 sound=0 gives the audio service digital silence only.
  * Boot-arg mic_alioth_probe=1 with mic=2 adsp=1 sound=0 on alioth enables one temporary SoundWire link and codec reads without capture.
  * Boot-arg mic_zero=1 adds a muted DEC0 digital zero test only to the alioth link probe with battmgr=0. No microphone input.
- * Boot-arg mic_alioth=N on alioth must match mic=N. 3 reports one peak at boot, 4 allows on-demand audio service input.
+ * Boot-arg mic_alioth=N on alioth must match mic=N. 3 reports one peak at boot, 4 selects real input for the audio service.
  * Both use the main microphone and require adsp=1 battmgr=0 sound=0.
  * board/adsp.c calls hakios_mic_dsp_up() once the DSP's audio services are up.
  *
@@ -92,7 +92,7 @@ static bool running;
 static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_down()) */
 /* alioth_probe also selects the v1.5.1 master (no HCTL) and strict
  * DSP teardown for both forms of DEC0 DMA. Only live may turn on ADC1. */
-static bool alioth_probe, alioth_zero, alioth_live, restoring, restore_failed;
+static bool alioth_probe, alioth_zero, alioth_live, alioth_muted, restoring, restore_failed;
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -1768,6 +1768,7 @@ ring_take(struct uio *uio)
 static LCK_MTX_DECLARE(live_lock, &mic_lock_group);
 static uint64_t live_client;
 static int live_version;
+static uint64_t app_reads, app_frames;
 static bool mic_live_busy, mic_live_disabled;
 
 static bool
@@ -1808,13 +1809,18 @@ live_ring_put(const int16_t *samples)
 static int
 mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	if (!alioth_live) return ring_take(uio);
+	if (!alioth_live && !alioth_muted) return ring_take(uio);
 	proc_t p = current_proc();
 	int error = EPERM;
 
 	lck_mtx_lock(&live_lock);
 	if (!stopping && darwin_wants && !mic_live_disabled && p && kauth_getuid() == AUDIO_UID &&
-	    proc_uniqueid(p) == live_client && proc_pidversion(p) == live_version) error = ring_take(uio);
+	    proc_uniqueid(p) == live_client && proc_pidversion(p) == live_version) {
+		uint64_t before = ring_read, skipped = ring_skipped;
+		error = ring_take(uio);
+		app_reads++;
+		if (!error) app_frames += (ring_read - before) - (ring_skipped - skipped);
+	}
 	lck_mtx_unlock(&live_lock);
 	return error;
 }
@@ -1822,12 +1828,13 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static int
 mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	if (alioth_live) {
+	if (alioth_live || alioth_muted) {
 		if (!audio_service(p)) return EPERM;
 		lck_mtx_lock(&live_lock);
 		int error = (mic_live_disabled || stopping || !ring) ? ENXIO : (darwin_wants || mic_live_busy) ? EBUSY : 0;
 		if (!error) {
 			live_clear();
+			app_reads = app_frames = 0;
 			live_client = proc_uniqueid(p);
 			live_version = proc_pidversion(p);
 			__atomic_store_n(&darwin_wants, 1, __ATOMIC_RELEASE);
@@ -1843,7 +1850,7 @@ mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused
 static int
 mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
-	if (alioth_live) {
+	if (alioth_live || alioth_muted) {
 		lck_mtx_lock(&live_lock);
 		__atomic_store_n(&darwin_wants, 0, __ATOMIC_RELEASE);
 		live_client = live_version = 0;
@@ -2191,6 +2198,8 @@ zero_run(void)
 	return false;
 }
 
+static bool muted_input_run(void);
+
 static const char *
 alioth_zero_once(void)
 {
@@ -2211,13 +2220,15 @@ alioth_zero_once(void)
 	if (stopping || !dsp_port_on()) goto out;
 	failure = "zero DEC0";
 	if (!put_bits(&tx_macro, "muted DEC0 on", 0x400, 0x20, 0x20)) goto out;
-	failure = zero_run() ? NULL : "zero stream";
+	failure = (alioth_muted ? muted_input_run() : zero_run()) ? NULL : "zero stream";
 out:
 	restoring = true;
 	dec0_release();
-	if (__atomic_load_n(&zero_errors, __ATOMIC_ACQUIRE)) failure = "zero event";
-	unsigned periods = __atomic_load_n(&zero_done, __ATOMIC_ACQUIRE);
-	say("mic: alioth: zero DMA frames=%u periods=%u\n", periods * MIC_PERIOD_FRAMES, periods);
+	if (!alioth_muted) {
+		if (__atomic_load_n(&zero_errors, __ATOMIC_ACQUIRE)) failure = "zero event";
+		unsigned periods = __atomic_load_n(&zero_done, __ATOMIC_ACQUIRE);
+		say("mic: alioth: zero DMA frames=%u periods=%u\n", periods * MIC_PERIOD_FRAMES, periods);
+	}
 	/* Disable before restoring either mux. On failure leave the input isolated. */
 	if (!put_bits(&tx_macro, "muted DEC0 off", 0x400, 0x30, 0x10)) return "zero disable";
 	while (changed) {
@@ -2290,7 +2301,7 @@ live_active(void)
 static bool
 live_queue(void)
 {
-	if (!live_active() || live_next >= READ_TOKEN || __atomic_load_n(&live_bad, __ATOMIC_ACQUIRE)) return false;
+	if ((alioth_muted && !zero_isolated()) || !live_active() || live_next >= READ_TOKEN || __atomic_load_n(&live_bad, __ATOMIC_ACQUIRE)) return false;
 	uint32_t token = READ_TOKEN | live_next++;
 	unsigned p = token % MIC_PERIODS;
 	__atomic_store_n(&live_slot[p], token, __ATOMIC_RELEASE);
@@ -2362,6 +2373,7 @@ live_run(const struct live_dec *dec, bool darwin)
 	uint64_t periods = 0;
 	bool muted = true, held_input = true;
 
+	if (alioth_muted && (!darwin || !zero_isolated() || !live_active())) return false;
 	live_next = (live_next + MIC_PERIODS - 1) & ~(MIC_PERIODS - 1);
 	__atomic_store_n(&mic_live_address, mic_address, __ATOMIC_RELEASE);
 	__atomic_store_n(&mic_live_handle, mic_map_handle, __ATOMIC_RELEASE);
@@ -2379,11 +2391,12 @@ live_run(const struct live_dec *dec, bool darwin)
 		/* Bound the meter even if replies are slow or never arrive. */
 		if (now - last > 1500000 || (!darwin && now - start > 3000000) ||
 		    __atomic_load_n(&live_bad, __ATOMIC_ACQUIRE)) return false;
-		if (muted && now - start >= 200000) {
+		if (alioth_muted && !zero_isolated()) return false;
+		if (!alioth_muted && muted && now - start >= 200000) {
 			if (!put_bits(&tx_macro, "DEC0 unmute", 0x400, 0x10, 0)) return false;
 			muted = false;
 		}
-		if (held_input && now - start >= 300000) {
+		if (!alioth_muted && held_input && now - start >= 300000) {
 			if (!live_settle(dec)) return false;
 			held_input = false;
 		}
@@ -2398,7 +2411,12 @@ live_run(const struct live_dec *dec, bool darwin)
 		/* Discard the initial half second including the filter transient.
 		 * Only the audio service gets PCM, never the loader's recorder. */
 		hakios_cache_invalidate(page, page + 4096);
-		if (periods >= 25) {
+		if (alioth_muted) {
+			/* DMA provides the cadence only. Never copy a DSP byte into
+			 * the silent input, even if the source were misconfigured. */
+			static const int16_t silence[MIC_PERIOD_FRAMES];
+			live_ring_put(silence);
+		} else if (periods >= 25) {
 			if (held_input || muted || !live_active()) return false;
 			if (darwin) {
 				live_ring_put(samples);
@@ -2419,6 +2437,12 @@ live_run(const struct live_dec *dec, bool darwin)
 		if (!live_queue()) return false;
 	}
 	return darwin && !broken;
+}
+
+static bool
+muted_input_run(void)
+{
+	return alioth_muted && live_run(NULL, true);
 }
 
 /* This route has no shared output, logging tap or record-to-loader path.
@@ -2514,12 +2538,29 @@ live_darwin(void)
 		mic_live_busy = !stopping && darwin_wants;
 		lck_mtx_unlock(&live_lock);
 		if (mic_live_busy) {
-			bool ok = alioth_input(true);
+			bool ok;
+			if (alioth_muted) {
+				const char *failure = alioth_enumerate();
+				bool changed = reset_taken;
+				if (!failure && live_active()) failure = alioth_zero_once();
+				alioth_release_link(changed);
+				ok = !restore_failed && !dsp_held && !broken &&
+				    !__atomic_load_n(&live_bad, __ATOMIC_ACQUIRE) &&
+				    (!failure || stopping || !__atomic_load_n(&darwin_wants, __ATOMIC_ACQUIRE));
+				say("mic: alioth: muted %s stage=%s release=%s no capture\n",
+				    ok ? "OK" : "FAILED", failure ? failure : "complete",
+				    restore_failed || dsp_held ? "unconfirmed" : "acknowledged");
+			} else {
+				ok = alioth_input(true);
+			}
 			lck_mtx_lock(&live_lock);
+			uint64_t reads = app_reads, frames = app_frames;
 			live_clear();
 			mic_live_busy = false;
 			if (!ok || darwin_wants) mic_live_disabled = true;
 			lck_mtx_unlock(&live_lock);
+			say("mic: alioth: input source=%s reads=%llu frames=%llu\n",
+			    alioth_muted ? "zero" : "adc", reads, frames);
 		}
 		lck_mtx_unlock(&mic_lock);
 		if (mic_live_disabled) break;
@@ -2546,12 +2587,12 @@ for_darwin(void)
 
 	ring = kalloc_data(RING_FRAMES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
 	if (ring == NULL || major < 0 ||
-	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, alioth_live ? AUDIO_UID : UID_ROOT, GID_WHEEL,
-	        alioth_live ? 0400 : 0666, "hakios-mic") == NULL) {
+	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, (alioth_live || alioth_muted) ? AUDIO_UID : UID_ROOT, GID_WHEEL,
+	        (alioth_live || alioth_muted) ? 0400 : 0666, "hakios-mic") == NULL) {
 		say("mic: /dev/hakios-mic cannot be made\n");
 		return;
 	}
-	if (alioth_live) {
+	if (alioth_live || alioth_muted) {
 		say("mic: alioth: /dev/hakios-mic ready for audio service, idle\n");
 		live_darwin();
 		return;
@@ -2609,7 +2650,7 @@ mic_thread(__unused void *parameter, __unused wait_result_t result)
 	say("mic: level %u: %s\n", level, level == 1 ? "a look, after the LPASS's votes and clocks; nothing written to the codec" :
 	    level == 2 ? "the codec brought up to answer on SoundWire, nothing of it set; then all undone" :
 	    level == 3 ? "the main microphone, as Android records from it, listened to; then all undone" :
-	    "the main microphone for Darwin (/dev/hakios-mic), up while Darwin records");
+	    alioth_muted ? "digital zero for Darwin, ADC disabled" : "the main microphone for Darwin (/dev/hakios-mic), up while Darwin records");
 	if (level == 4) {
 		for_darwin();
 	} else {
@@ -2665,7 +2706,8 @@ alioth_live_args(const char *args, unsigned mode)
 			seen |= 1u << i;
 		}
 	}
-	return seen == (1u << (sizeof(names) / sizeof(names[0]))) - 1;
+	/* Muted service requires the first four keys, with mic_alioth absent. */
+	return seen == (1u << (sizeof(names) / sizeof(names[0]) - (alioth_muted ? 1 : 0))) - 1;
 }
 
 void
@@ -2702,9 +2744,10 @@ hakios_mic_dsp_up(void)
 	bool has_zero = PE_parse_boot_argn("mic_zero", &zero, sizeof(zero));
 	alioth_zero = alioth_live = false;
 	PE_parse_boot_argn("mic_alioth", &live, sizeof(live));
-	if (live) {
-		if (live != level || (level != 3 && level != 4) || has_probe || has_zero || !alioth_mic_layout() ||
-		    !alioth_route(b) || !alioth_live_args(PE_boot_args(), live) ||
+	alioth_muted = !live && level == 4 && alioth_mic_layout();
+	if (live || alioth_muted) {
+		if ((!alioth_muted && live != level) || (level != 3 && level != 4) || has_probe || has_zero || !alioth_mic_layout() ||
+		    !alioth_route(b) || !alioth_live_args(PE_boot_args(), level) ||
 		    PE_parse_boot_argn("mic_secs", &other, sizeof(other)) ||
 		    PE_parse_boot_argn("rec_sound_mic", &other, sizeof(other))) {
 			say("mic: alioth: incompatible live input request\n");
@@ -2712,8 +2755,8 @@ hakios_mic_dsp_up(void)
 			return;
 		}
 	}
-	if (zero || live) {
-		if ((!live && (zero != 1 || probe != 1)) || !PE_parse_boot_argn("battmgr", &battmgr, sizeof(battmgr)) || battmgr ||
+	if (zero || live || alioth_muted) {
+		if ((zero && (zero != 1 || probe != 1)) || !PE_parse_boot_argn("battmgr", &battmgr, sizeof(battmgr)) || battmgr ||
 		    PE_parse_boot_argn("mic_input", &other, sizeof(other)) || PE_parse_boot_argn("mic_adc", &other, sizeof(other)) ||
 		    PE_parse_boot_argn("mic_test", &other, sizeof(other)) || PE_parse_boot_argn("mic_main", &other, sizeof(other)) ||
 		    PE_parse_boot_argn("mic_tap", &other, sizeof(other)) || PE_parse_boot_argn("rec_sound", &other, sizeof(other))) {
@@ -2739,7 +2782,7 @@ hakios_mic_dsp_up(void)
 		/* The first input path still requires exclusive access to LPASS. */
 		uint32_t adsp = 0;
 		bool sound_given = PE_parse_boot_argn("sound", &sound, sizeof(sound));
-		alioth_probe = (probe == 1 || live) && sound_given && !sound &&
+		alioth_probe = (probe == 1 || live || alioth_muted) && sound_given && !sound &&
 		    PE_parse_boot_argn("adsp", &adsp, sizeof(adsp)) && adsp == 1;
 		alioth_live = alioth_probe && live;
 		if (!alioth_probe && (level != 1 || sound != 0)) {

@@ -377,11 +377,11 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `adsp` | mic=N is off by default and requires adsp=1, with alioth requiring a second opt-in beyond observation (1). |
-| `battmgr` | mic_zero=1 adds a muted DEC0 digital zero test only to the alioth link probe with battmgr=0. |
-| `mic` | mic=N is off by default and requires adsp=1, with alioth requiring a second opt-in beyond observation (1). |
+| `adsp` | On alioth, mic=4 with adsp=1 battmgr=0 sound=0 gives the audio service digital silence only. |
+| `battmgr` | On alioth, mic=4 with adsp=1 battmgr=0 sound=0 gives the audio service digital silence only. |
+| `mic` | mic=N is off by default. |
 | `mic_adc` | mic_adc=0 (ADC1 left off), mic_test=1 (no mic bias), mic_test=2 (ADC1's input held), |
-| `mic_alioth` | mic_alioth=N on alioth must match mic=N. 3 reports one peak at boot, 4 allows on-demand audio service input. |
+| `mic_alioth` | mic_alioth=N on alioth must match mic=N. 3 reports one peak at boot, 4 selects real input for the audio service. |
 | `mic_alioth_probe` | mic_alioth_probe=1 with mic=2 adsp=1 sound=0 on alioth enables one temporary SoundWire link and codec reads without capture. |
 | `mic_input` | mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) |
 | `mic_main` | clipped tone at about the bus clock / 560, whatever the microphone hears (mic_main=1 shows it). |
@@ -391,7 +391,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `mic_zero` | mic_zero=1 adds a muted DEC0 digital zero test only to the alioth link probe with battmgr=0. |
 | `rec_sound` | to the log; with rec_sound=N rec_sound_mic=1 the samples go into the recording that ./bench sound fetches. |
 | `rec_sound_mic` | second (for Darwin: the first three, then every 30th); into the recording with rec_sound_mic=1; for Darwin into the ring. |
-| `sound` | mic_alioth_probe=1 with mic=2 adsp=1 sound=0 on alioth enables one temporary SoundWire link and codec reads without capture. |
+| `sound` | On alioth, mic=4 with adsp=1 battmgr=0 sound=0 gives the audio service digital silence only. |
 
 ### `bsd/dev/board/sound.c`
 
