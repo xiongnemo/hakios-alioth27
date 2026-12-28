@@ -509,7 +509,9 @@ public:
         bool hold(uint32_t reg, uint32_t value) {
             if (table_.empty() || 2 * (used_ + 1) > table_.size()) grow();
             const size_t mask = table_.size() - 1;
-            for (size_t i = (reg * 2654435761u) & mask;; i = (i + 1) & mask) {
+            // Include the bank in the index even with 1024 buckets. With only
+            // the low bits, xx00 in every fourth bank starts at the same slot.
+            for (size_t i = ((reg ^ (reg >> 7)) * 2654435761u) & mask;; i = (i + 1) & mask) {
                 Entry& e = table_[i];
                 if (e.key == reg) {
                     const bool same = e.value == value;
@@ -525,7 +527,8 @@ public:
             }
         }
         void clear() {
-            for (Entry& e : table_) e.key = kEmpty;
+            // A vacant entry's value is never consulted. Clear in one contiguous fill.
+            if (used_) std::fill(table_.begin(), table_.end(), Entry{kEmpty, kEmpty});
             used_ = 0;
             program.clear();
         }

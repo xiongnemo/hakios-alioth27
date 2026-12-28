@@ -158,3 +158,48 @@ TEST(draw_cost_two_compositor_shapes_with_and_without_binning) {
     }
     if (file) CHECK_EQ(std::fclose(file), 0);
 }
+
+namespace arcturus::engine {
+bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegShadow& regs);
+}
+
+// Every pattern of kept and omitted words within a packet, with kept commands on both sides,
+// back-to-back omissions, a reset of the register shadow and a packet that grows the vector.
+TEST(draw_cost_packet_spans_are_byte_exact) {
+    pm4::Stream a, b;
+    for (uint32_t r = 0; r < 1025; r++) {
+        uint32_t value = r * 7;
+        a.singleRegister(0x9000 + r, value);
+        b.registers(0x9000 + r, &value, 1);
+    }
+    CHECK(a.words() == b.words());
+    CommandBuffer::RegShadow regs;
+    constexpr uint32_t base = 0x9000;
+    for (uint32_t mask = 0; mask < 256; ++mask) {
+        regs.clear();
+        uint32_t values[8];
+        for (unsigned i = 0; i < 8; ++i) {
+            values[i] = i + 1;
+            CHECK(!regs.hold(base + i, values[i] + ((mask >> i) & 1)));
+        }
+        pm4::Stream from, out, expected;
+        from.waitForIdle();
+        from.registers(base, values, 8);
+        from.registers(base, values, 8);
+        from.waitForMe();
+        expected.nop();
+        expected.waitForIdle();
+        for (unsigned i = 0; i < 8;) {
+            if (!(mask & (1u << i))) {
+                ++i;
+                continue;
+            }
+            const unsigned first = i;
+            while (mask & (1u << i)) ++i;
+            expected.registers(base + first, values + first, i - first);
+        }
+        expected.waitForMe();
+        CHECK(!appendDeduped(out, from, regs));
+        CHECK(out.words() == expected.words());
+    }
+}
