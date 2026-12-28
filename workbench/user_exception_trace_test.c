@@ -30,8 +30,9 @@ typedef struct fake_map *vm_map_t;
 #define VM_MAP_NULL             ((vm_map_t)NULL)
 typedef void *vm_map_switch_context_t;
 struct fake_task {
-	queue_head_t threads;
 	queue_chain_t tasks;
+	queue_head_t threads;
+	int suspend_count, user_stop_count;
 	vm_map_t map;
 };
 typedef struct fake_task *task_t;
@@ -44,16 +45,22 @@ static struct fake_task the_task, kernel_task_itself;
 static struct fake_thread the_thread;
 static arm_saved_state_t the_state;
 static char the_proc;
+static const char *short_name = "crashy", *long_name = "crashy";
+static unsigned references, releases;
+static struct fake_task peer;
+static char peer_proc;
 static task_t kernel_task = &kernel_task_itself;
 #define current_thread()        (&the_thread)
 static task_t get_threadtask(thread_t thread) { return thread == &the_thread ? &the_task : NULL; }
 static const arm_saved_state_t *get_user_regs(thread_t thread) { return thread == &the_thread ? &the_state : NULL; }
-static struct proc *get_bsdtask_info(task_t task) { return task == &the_task ? (struct proc *)(void *)&the_proc : NULL; }
-char *proc_name_address(struct proc *p) { (void)p; return "crashy"; }
+static struct proc *get_bsdtask_info(task_t task) { return task == &the_task ? (struct proc *)(void *)&the_proc :
+    task == &peer ? (struct proc *)(void *)&peer_proc : NULL; }
+char *proc_name_address(struct proc *p) { return (char *)((void *)p == &peer_proc ? "chronod" : short_name); }
+char *proc_longname_address(void *p) { return (char *)(p == &peer_proc ? "chronod" : long_name); }
 static void task_lock(task_t task) { (void)task; }
 static void task_unlock(task_t task) { (void)task; }
-static void task_reference(task_t task) { (void)task; }
-static void task_deallocate(task_t task) { (void)task; }
+static void task_reference(task_t task) { (void)task; references++; }
+static void task_deallocate(task_t task) { (void)task; releases++; }
 static uint64_t thread_tid(thread_t thread) { (void)thread; return 1; }
 static void *get_bsdthread_info(thread_t thread) { (void)thread; return NULL; }
 void bsd_getthreadname(void *uth, char *buffer) { (void)uth; buffer[0] = 0; }
@@ -308,10 +315,87 @@ aborts_limited(void)
 	CHECK(strstr(console, "usertrap: 4991 more exceptions and aborts were not described") != NULL, "%s", console);
 }
 
+/* The queue model puts the link at offset zero, as queue_iterate above expects. */
+static void
+stack_pair(void)
+{
+	thread_with(NULL);
+	tasks.next = &the_task.tasks;
+	the_task.tasks.next = &peer.tasks;
+	peer.tasks.next = &tasks;
+	peer.threads.next = &peer.threads;
+	peer.map = the_task.map = (vm_map_t)(void *)&the_task;
+	the_task.threads.next = &the_thread.task_threads;
+	the_thread.task_threads.next = &the_task.threads;
+	the_task.suspend_count = 2;
+	the_task.user_stop_count = 1;
+	short_name = "ShortcutsWidgetE";
+	long_name = "ShortcutsWidgetExtension";
+	boot_args = "ustacks=chronod,ShortcutsWidgetExtension,missing ustacks_at=5 ustacks_tname=* ustacks_count=1";
+	ustacks_init();
+	ustacks_fire(NULL, NULL);
+	CHECK(strstr(console, "ustacks: chronod[321] 0 threads") != NULL, "%s", console);
+	CHECK(strstr(console, "ustacks: ShortcutsWidgetExtension[321] 1 threads") != NULL, "%s", console);
+	CHECK(strstr(console, "holds=2 user_stops=1") != NULL, "%s", console);
+	CHECK(strstr(console, "holds=0 user_stops=0") != NULL, "%s", console);
+	CHECK(strstr(console, "ustacks: absent missing") != NULL, "%s", console);
+	CHECK(strstr(console, "0x100004000 0x100004100") != NULL, "%s", console);
+	CHECK(references == 2 && releases == 2 && !ustacks_count, "refs %u %u", references, releases);
+}
+
+static void
+stack_limits(void)
+{
+	char list[sizeof(ustacks_name)];
+	const char *names[USTACKS_MAX_TASKS];
+	const char *bad[] = { "", ",a", "a,", "a,b,a", "a,b,c,d,e,f,g,h,i", "012345678901234567890123456789012" };
+
+	strlcpy(ustacks_name, "chronod,ShortcutsWidgetExtension,PassbookWidgetsExtension-iPhone,com.apple.mobilenotes.IntentsExt",
+	    sizeof(ustacks_name));
+	CHECK(ustacks_split(list, names) == 4, "the extension list fits");
+	CHECK(!strcmp(names[3], "com.apple.mobilenotes.IntentsExt"), "the 32-byte p_name was truncated");
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+		strlcpy(ustacks_name, bad[i], sizeof(ustacks_name));
+		CHECK(ustacks_split(list, names) == 0, "accepted %s", bad[i]);
+	}
+	memset(ustacks_name, 'a', sizeof(ustacks_name));
+	ustacks_name[32] = ustacks_name[64] = ustacks_name[95] = ustacks_name[125] = ',';
+	ustacks_name[128] = 0;
+	CHECK(ustacks_split(list, names) == 0, "accepted a possibly truncated list");
+	ustacks_name[127] = 0;
+	CHECK(ustacks_split(list, names) == 5, "refused a complete list");
+}
+
+static void
+stack_exact(void)
+{
+	thread_with(NULL);
+	tasks.next = &the_task.tasks;
+	the_task.tasks.next = &tasks;
+	the_task.threads.next = &the_task.threads;
+	the_task.map = (vm_map_t)(void *)&the_task;
+	short_name = "ShortcutsWidgetE";
+	long_name = "ShortcutsWidgetElsewhere";
+	strlcpy(ustacks_name, "ShortcutsWidgetExtension,chronod", sizeof(ustacks_name));
+	ustacks_fire(NULL, NULL);
+	CHECK(references == 0 && releases == 0, "a common prefix matched");
+	CHECK(strstr(console, "ustacks: absent ShortcutsWidgetExtension") != NULL, "%s", console);
+	strlcpy(ustacks_name, "chronod,,ShortcutsWidgetElsewhere", sizeof(ustacks_name));
+	ustacks_fire(NULL, NULL);
+	CHECK(strstr(console, "invalid process list") != NULL && references == 0, "%s", console);
+	/* A single short name used by an existing caller still samples p_comm. */
+	strlcpy(ustacks_name, short_name, sizeof(ustacks_name));
+	ustacks_fire(NULL, NULL);
+	CHECK(references == 1 && releases == 1, "%s", console);
+	CHECK(strstr(console, "ustacks: ShortcutsWidgetE[321] 0 threads") != NULL, "%s", console);
+	CHECK(strstr(console, "user_stops") == NULL, "legacy header changed");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "stack_limits", stack_limits }, { "stack_pair", stack_pair }, { "stack_exact", stack_exact },
 		{ "described", described }, { "text_cut_at_control", text_cut_at_control },
 		{ "exceptions_limited", exceptions_limited }, { "aborts_limited", aborts_limited },
 	};

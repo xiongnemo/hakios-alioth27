@@ -27,6 +27,7 @@
 #include <vm/vm_shared_region_xnu.h>
 
 extern char *proc_name_address(struct proc *p);
+extern char *proc_longname_address(void *p);
 extern int proc_pid(struct proc *p);    /* (bsd/sys/proc.h; osfmk sees it only through headers a DEVELOPMENT kernel includes) */
 
 void user_exception_trace(exception_type_t exception, mach_exception_data_t code, mach_msg_type_number_t count, thread_t thread);
@@ -202,9 +203,12 @@ user_abort_trace(void)
 }
 
 /*
- * Boot-args ustacks=NAME ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot
+ * Boot-args ustacks=NAME[,NAME...] ustacks_at=SECONDS [ustacks_ms=MILLISECONDS]: that long after boot
  * (and then periodically) print where every thread of every process called NAME is -- pc, lr
- * and the return addresses up the stack. Shows what a daemon that "does nothing" waits for.
+ * and the return addresses up the stack (up to 8 names, 32 bytes each, 127 bytes total).
+ * A list uses exact p_name values. All tasks
+ * are selected at once, then sampled in succession. Lists include absent names and the task's
+ * internal holds and outstanding user stops. One short name still matches p_comm.
  * ustacks_now(NAME) does it at once: under QEMU, "qemu/touch.py stacks NAME" on the host.
  * The addresses are symbolized on the host (qemu/symstack.py).
  * The name "top" asks for something else: who has had the processor (see ustacks_top()).
@@ -221,7 +225,11 @@ extern lck_mtx_t tasks_threads_lock;
 #define USTACKS_MAX_THREADS 96
 #define USTACKS_MAX_FRAMES  14
 
-static char ustacks_name[32];
+#define USTACKS_MAX_TASKS 8
+#define USTACKS_NAME_MAX 32    /* proc_name_t holds 2 * MAXCOMLEN plus NUL */
+static char ustacks_name[129]; /* last byte detects truncation of a list longer than 127 */
+static uint32_t ustacks_round;
+static uint64_t ustacks_epoch;
 static uint32_t ustacks_every;
 static uint32_t ustacks_threads = USTACKS_MAX_THREADS;  /* boot-arg ustacks_threads=N: only the first N (1: the main thread) */
 /*
@@ -248,7 +256,7 @@ ustacks_say(const char *line)
 }
 
 static void
-ustacks_task(task_t task, struct proc *proc)
+ustacks_task(task_t task, struct proc *proc, const char *label, bool many)
 {
 	static struct {
 		uint64_t tid, pc, lr, fp;
@@ -256,7 +264,7 @@ ustacks_task(task_t task, struct proc *proc)
 		char name[64];          /* (bsd_getthreadname() copies MAXTHREADNAMESIZE, 64) */
 	} snap[USTACKS_MAX_THREADS];
 	char line[512];
-	int at;
+	int at, holds, user_stops;
 	vm_shared_region_t region;
 	vm_map_t map;
 	vm_map_switch_context_t old_map;  /* xnu-12377: switch returns an opaque context */
@@ -265,6 +273,8 @@ ustacks_task(task_t task, struct proc *proc)
 	unsigned count = 0;
 
 	task_lock(task);
+	holds = task->suspend_count;
+	user_stops = task->user_stop_count;
 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
 		const arm_saved_state_t *state = get_user_regs(thread);
 
@@ -293,6 +303,10 @@ ustacks_task(task_t task, struct proc *proc)
 	}
 	task_unlock(task);
 	if (map == VM_MAP_NULL) {
+		if (many) {
+			snprintf(line, sizeof(line), "ustacks: no map %s[%d] round=%u\n", label, proc_pid(proc), ustacks_round);
+			ustacks_say(line);
+		}
 		return;
 	}
 	region = vm_shared_region_get(task);
@@ -307,8 +321,13 @@ ustacks_task(task_t task, struct proc *proc)
 
 	clock_get_system_microtime(&secs, &usecs);
 	absolutetime_to_nanoseconds(mach_absolute_time(), &nanos);
-	snprintf(line, sizeof(line), "ustacks: %s[%d] %u threads, shared cache slide 0x%x, uptime %lu.%03u, at %llu\n",
-	    proc_name_address(proc), proc_pid(proc), count, slide, (unsigned long)secs, (unsigned)usecs / 1000, nanos / 1000);
+	char extra[96] = "";
+
+	if (many) {
+		snprintf(extra, sizeof(extra), " round=%u holds=%d user_stops=%d", ustacks_round, holds, user_stops);
+	}
+	snprintf(line, sizeof(line), "ustacks: %s[%d] %u threads, shared cache slide 0x%x, uptime %lu.%03u, at %llu%s\n",
+	    label, proc_pid(proc), count, slide, (unsigned long)secs, (unsigned)usecs / 1000, nanos / 1000, extra);
 	ustacks_say(line);
 
 	old_map = vm_map_switch_to(map);
@@ -330,6 +349,9 @@ ustacks_task(task_t task, struct proc *proc)
 				break;
 			}
 			fp = frame[0];
+		}
+		if (many && at < (int)sizeof(line) - 24) {
+			at += snprintf(line + at, sizeof(line) - at, " state=%x", (unsigned)snap[i].state);
 		}
 		snprintf(line + at, sizeof(line) - at, "\n");
 		ustacks_say(line);
@@ -420,35 +442,112 @@ ustacks_top(void)
 	}
 }
 
+/* Reject the entire list on an empty, duplicate or truncated member.
+ * Do not let a 16-byte p_comm collision pick a different extension. */
+static unsigned
+ustacks_split(char list[sizeof(ustacks_name)], const char *names[USTACKS_MAX_TASKS])
+{
+	unsigned n = 0;
+	char *word = list;
+
+	if (strlcpy(list, ustacks_name, sizeof(ustacks_name)) >= sizeof(ustacks_name) - 1) {
+		return 0;
+	}
+	for (;;) {
+		char *comma = strchr(word, ',');
+
+		if (comma != NULL) {
+			*comma = 0;
+		}
+		if (n >= USTACKS_MAX_TASKS || !*word || strlen(word) > USTACKS_NAME_MAX) {
+			return 0;
+		}
+		for (unsigned i = 0; i < n; i++) {
+			if (strcmp(names[i], word) == 0) {
+				return 0;
+			}
+		}
+		names[n++] = word;
+		if (comma == NULL) {
+			return n;
+		}
+		word = comma + 1;
+	}
+}
+
 static void
 ustacks_fire(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
-	static task_t found[8];
-	unsigned count = 0;
+	task_t found[USTACKS_MAX_TASKS];
+	const char *names[USTACKS_MAX_TASKS], *labels[USTACKS_MAX_TASKS];
+	char list[sizeof(ustacks_name)], line[128];
+	unsigned count = 0, hits = 0;
 	task_t task;
 
 	if (strcmp(ustacks_name, "top") == 0) {
 		ustacks_top();
 		goto again;
 	}
+	unsigned n = ustacks_split(list, names);
+	if (!n) {
+		printf("ustacks: invalid process list\n");
+		return;
+	}
+	bool many = n > 1;
+	bool use_long = many || strlen(names[0]) > 16;
+	bool limited = false;
+	uint64_t nanos;
+	uint64_t elapsed, now = mach_absolute_time();
+	absolutetime_to_nanoseconds(now, &nanos);
+	absolutetime_to_nanoseconds(now - ustacks_epoch, &elapsed);
+	ustacks_round++;
 	lck_mtx_lock(&tasks_threads_lock);
 	queue_iterate(&tasks, task, task_t, tasks) {
 		struct proc *proc = get_bsdtask_info(task);
-
-		if (count < 8 && proc != NULL && strncmp(proc_name_address(proc), ustacks_name, sizeof(ustacks_name)) == 0) {
+		if (proc == NULL) {
+			continue;
+		}
+		const char *name = use_long ? proc_longname_address(proc) : proc_name_address(proc);
+		if (!*name && use_long) {
+			name = proc_name_address(proc);
+		}
+		for (unsigned j = 0; j < n; j++) {
+			if (strcmp(name, names[j]) != 0) {
+				continue;
+			}
+			hits |= 1u << j;
+			if (count == USTACKS_MAX_TASKS) {
+				limited = true;
+				break;
+			}
 			task_reference(task);
+			labels[count] = names[j];
 			found[count++] = task;
+			break;
 		}
 	}
 	lck_mtx_unlock(&tasks_threads_lock);
-	if (count == 0) {
-		printf("ustacks: no process called %s\n", ustacks_name);
+	if (many) {
+		snprintf(line, sizeof(line), "ustacks: round=%u at %llu elapsed_ms=%llu tasks=%u limited=%u\n",
+		    ustacks_round, nanos / 1000, elapsed / 1000000, count, (unsigned)limited);
+		ustacks_say(line);
+		for (unsigned j = 0; j < n; j++) {
+			if (!(hits & (1u << j))) {
+				snprintf(line, sizeof(line), "ustacks: absent %s round=%u\n", names[j], ustacks_round);
+				ustacks_say(line);
+			}
+		}
+	} else if (count == 0) {
+		printf("ustacks: no process called %s\n", names[0]);
 	}
 	for (unsigned i = 0; i < count; i++) {
 		struct proc *proc = get_bsdtask_info(found[i]);
 
 		if (proc != NULL) {
-			ustacks_task(found[i], proc);
+			ustacks_task(found[i], proc, labels[i], many);
+		} else if (many) {
+			snprintf(line, sizeof(line), "ustacks: exited %s round=%u\n", labels[i], ustacks_round);
+			ustacks_say(line);
 		}
 		task_deallocate(found[i]);
 	}
@@ -492,6 +591,7 @@ ustacks_init(void)
 	PE_parse_boot_argn("ustacks_tname", ustacks_tname, sizeof(ustacks_tname));
 	PE_parse_boot_argn("ustacks_count", &ustacks_count, sizeof(ustacks_count));
 	ustacks_call = thread_call_allocate(ustacks_fire, NULL);
+	ustacks_epoch = mach_absolute_time();
 	clock_interval_to_deadline(at, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(ustacks_call, deadline);
 }
