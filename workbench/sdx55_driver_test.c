@@ -1791,6 +1791,23 @@ static void qm_disabled(void) { probe_trial(MATCH_ARGS " mdm_qmux=0", 1, 1, "mdm
 static void qm_not_requested(void) { probe_trial(PROBE_ARGS " mdm_qmux=1", 1, 1, "present=0 low_power=1 done"); CHECK(!qm.issued, "alone"); }
 static void qm_initial_card(void) { wrong.card_state = 1; probe_trial(QM_ARGS, 1, 1, "present=1 low_power=1 done"); CHECK(!qm.issued, "card"); }
 
+/* A GET reply starts the SET inside router_input, after the poll timestamp.
+ * Crossing the next millisecond must not instantly time out the SET. */
+static void
+dms_same_poll(void)
+{
+	dms.there = true;
+	dms.waiting = DMS_SET_OPERATING_MODE;
+	dms.sent_at = 373;
+	dms.again_at = 20000;
+	receiver_tick(372);
+	CHECK(dms.waiting && !dms.settled, "reply sent in the same poll is not late");
+	receiver_tick(373 + DMS_ANSWER_MS - 1);
+	CHECK(dms.waiting && !dms.settled, "reply still has one millisecond");
+	receiver_tick(373 + DMS_ANSWER_MS);
+	CHECK(!dms.waiting && dms.settled, "real timeout still at its deadline");
+}
+
 static void
 qm_isolation(void)
 {
@@ -2203,6 +2220,7 @@ static const struct {
 	{ "files_read", files_read }, { "files_written", files_written }, { "malformed", malformed }, { "file_system", file_system },
 	{ "probe_default", probe_default },
 	{ "probe_bad_switch", probe_bad_switch },
+	{ "dms_same_poll", dms_same_poll },
 	{ "qm_both", qm_both },
 	{ "qm_bad_mode", qm_bad_mode },
 	{ "qm_bad_revision", qm_bad_revision },

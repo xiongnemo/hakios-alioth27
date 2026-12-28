@@ -2089,7 +2089,9 @@ receiver_tick(uint64_t now)
 {
 	static uint64_t gnss_at;
 
-	if (dms.there && dms.waiting != 0 && now - dms.sent_at >= DMS_ANSWER_MS) {
+	/* A GET reply can start the SET in this poll's receive callback.
+	 * Its timestamp can therefore be newer than this poll's "now". */
+	if (dms.there && dms.waiting != 0 && now >= dms.sent_at && now - dms.sent_at >= DMS_ANSWER_MS) {
 		say("mdm: 7: the modem's management service does not answer %#x\n", dms.waiting);
 		dms.waiting = 0;
 		dms.settled = true;
