@@ -1,6 +1,13 @@
 #include "arcturus-engine/compiler.hpp"
 #include "arcturus-engine/archive.hpp"
 #include <fcntl.h>
+#include <cerrno>
+#if defined(ARCTURUS_ENGINE_MESA) && defined(__APPLE__)
+#include <CommonCrypto/CommonHMAC.h>
+#elif defined(ARCTURUS_ENGINE_MESA) && defined(ARCTURUS_ARCHIVE_OPENSSL)
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -2174,15 +2181,15 @@ static uint32_t stageCacheGeneration() {
            (apple3() ? kApple3Tag : 0u) ^ (probe().mask << 1);
 }
 
-// The file name of a stage in the cache (no directory), "" when no cache is configured. Read-only clients
-// always use the key to remember their own compiles. The disk search order is the user directory
+// The file name of a stage in the cache (no directory), "" when no cache is configured. Archives and read-only
+// clients always use the key to remember their own compiles. The disk search order is the user directory
 // ARCTURUS_ENGINE_CACHE, and the read-only ones ARCTURUS_ENGINE_CACHE_SEED (':' between them) -- stages compiled on an
 // earlier boot and put into the system image, looked in after the writable one and never written.
 std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
-                           uint32_t fbSamples) {
+                           uint32_t fbSamples, bool archive = false) {
     const char* dir = getenv("ARCTURUS_ENGINE_CACHE");
     const char* seed = getenv("ARCTURUS_ENGINE_CACHE_SEED");
-    if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0) && !cacheReadOnly.load()) return {};
+    if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0) && !cacheReadOnly.load() && !archive) return {};
     uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
     auto mix = [&](const void* p, size_t n) {
         for (size_t i = 0; i < n; i++) {
@@ -2250,8 +2257,7 @@ void clearCachePointers(Kernel& k) {
     k.words = k.immediates = nullptr;
 }
 
-void stageCacheSave(const std::string& path, const CompiledStage& s) {
-    CacheWriter w;
+void stageCacheEncode(CacheWriter& w, const CompiledStage& s) {
     w.u32(kCacheMagic);
     w.u32(a6xx::kChipId);
     Stage disk = s.stage;
@@ -2286,6 +2292,11 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     w.str(s.name);
     w.str(s.listing);
     if (s.stage.kind == kStageVertex && s.stage.numAttributes) w.u32(kVertexInputTypes | s.floatVertexAttributes);
+}
+
+void stageCacheSave(const std::string& path, const CompiledStage& s) {
+    CacheWriter w;
+    stageCacheEncode(w, s);
     // (a name of this thread's own: two threads may compile the same stage at once, and each renames whole files)
     const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
@@ -2309,6 +2320,8 @@ bool stageWithinLimits(const CompiledStage& c) {
            k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 
+std::unique_ptr<CompiledStage> stageCacheDecode(CacheReader r);
+
 // TRUSTED: a read-only seed of the system image's. A file of the writable cache is taken only when it is this user's or
 // root's and no one else may write it: the directory is the process's own, but one made by an older build was open to all.
 std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trusted) {
@@ -2324,7 +2337,11 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     char chunk[65536];
     for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) data.append(chunk, n);
     fclose(f);
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+    const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+    return stageCacheDecode({bytes, bytes + data.size()});
+}
+
+std::unique_ptr<CompiledStage> stageCacheDecode(CacheReader r) {
     auto s = std::make_unique<CompiledStage>();
     if (r.u32() != kCacheMagic || r.u32() != a6xx::kChipId || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
     s->words.resize(r.count(4));
@@ -2795,10 +2812,8 @@ bool kernelWithinLimits(const CompiledKernel& c) {
            128ull * k.instrlen <= bytes && k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 
-// Atomically serialize a compiled compute kernel to disk for cross-boot reuse.
-void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool splitGrid) {
-    if (path.empty()) return;
-    CacheWriter w;
+// The kernel record is shared by the standalone file cache and binary archives.
+void kernelCacheEncode(CacheWriter& w, const CompiledKernel& k, bool splitGrid) {
     w.u32(kKernelCacheMagic);
     w.u32(a6xx::kChipId);
     Kernel disk = k.kernel;
@@ -2835,6 +2850,12 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool spli
     w.str(k.name);
     w.str(k.listing);
     w.u32(k.matrix32 ? 32u : 0u);
+}
+
+void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool splitGrid) {
+    if (path.empty()) return;
+    CacheWriter w;
+    kernelCacheEncode(w, k, splitGrid);
     const std::string tmp = path + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (f == nullptr) return;
@@ -2844,6 +2865,7 @@ void kernelCacheSave(const std::string& path, const CompiledKernel& k, bool spli
 }
 
 // Deserialize and bounds-check a cached compute kernel from writable cache or read-only seed.
+std::unique_ptr<CompiledKernel> kernelCacheDecode(CacheReader r, bool splitGrid);
 std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool trusted, bool splitGrid) {
     FILE* f = fopen(path.c_str(), "rb");
     if (f == nullptr) return nullptr;
@@ -2857,7 +2879,11 @@ std::unique_ptr<CompiledKernel> kernelCacheLoad(const std::string& path, bool tr
     char chunk[65536];
     for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) data.append(chunk, n);
     fclose(f);
-    CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
+    const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+    return kernelCacheDecode({bytes, bytes + data.size()}, splitGrid);
+}
+
+std::unique_ptr<CompiledKernel> kernelCacheDecode(CacheReader r, bool splitGrid) {
     auto k = std::make_unique<CompiledKernel>();
     if (r.u32() != kKernelCacheMagic || r.u32() != a6xx::kChipId || !r.raw(&k->kernel, sizeof(k->kernel))) return nullptr;
     k->words.resize(r.count(4));
@@ -2957,100 +2983,14 @@ std::string BinaryArchive::kernelKey(const void* bytes, size_t size, const Funct
     return kernelCacheName(bytes, size, constants, tStageIn, true);
 }
 
-std::unique_ptr<CompiledKernel> BinaryArchive::cachedKernel(const std::string& computedKey) {
-    return lookupKernelCached(computedKey, true);
+std::string BinaryArchive::renderKey(const void* v, size_t vn, const FunctionConstants& vc, const void* f, size_t fn,
+                                     const FunctionConstants& fc, unsigned format, unsigned samples) {
+    // The VS determines the FS buffer base, so a single pair key suffices.
+    return stageCacheName(v, vn, vc, 0, nullptr, 1, true) + stageCacheName(f, fn, fc, 0, nullptr, samples, true) +
+           "/" + std::to_string(format) + "/" + std::to_string(samples);
 }
 
-namespace {
-constexpr uint32_t kArchiveMagic = 0x41425241;  // ARBA
-constexpr uint32_t kArchiveVersion = 1;
-constexpr size_t kArchiveLimit = 1u << 20;
-constexpr size_t kArchiveEntries = 4096;
-
-// Detect accidental damage. Never interpret the file's strings as paths
-// or executable code, even after verifying the checksum.
-uint32_t archiveChecksum(const std::string& bytes) {
-    uint32_t sum = 2166136261u;
-    for (unsigned char ch : bytes) sum = (sum ^ ch) * 16777619u;
-    return sum;
-}
-}  // namespace
-
-bool BinaryArchive::add(const std::string& key) {
-    if (key.empty() || key.size() > 128 || generation_ != stageCacheGen()) return false;
-    std::lock_guard<std::mutex> guard(lock_);
-    if (keys_.size() >= kArchiveEntries) return keys_.count(key);
-    keys_.insert(key);
-    return true;
-}
-
-bool BinaryArchive::contains(const std::string& key) {
-    std::lock_guard<std::mutex> guard(lock_);
-    return generation_ == stageCacheGen() && keys_.count(key);
-}
-
-bool BinaryArchive::write(const char* path) {
-    if (!path || !*path || generation_ != stageCacheGen()) return false;
-    CacheWriter w;
-    {
-        std::lock_guard<std::mutex> guard(lock_);
-        w.u32(kArchiveMagic);
-        w.u32(kArchiveVersion);
-        w.u32(a6xx::kChipId);
-        w.u32(generation_);
-        w.u32(uint32_t(keys_.size()));
-        for (const auto& key : keys_) w.str(key);
-    }
-    w.u32(archiveChecksum(w.out));
-    std::string tmp = std::string(path) + ".XXXXXX";
-    int fd = mkstemp(tmp.data());
-    if (fd < 0) return false;
-    size_t done = 0;
-    while (done < w.out.size()) {
-        ssize_t n = ::write(fd, w.out.data() + done, w.out.size() - done);
-        if (n <= 0) break;
-        done += size_t(n);
-    }
-    if (close(fd) == 0 && done == w.out.size() && rename(tmp.c_str(), path) == 0) return true;
-    unlink(tmp.c_str());
-    return false;
-}
-
-// Called once, before publication. Reject the entire file on a bad record.
-// A truncated, duplicate or older generation never becomes an empty archive.
-bool BinaryArchive::read(const char* path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        (st.st_mode & (S_IWGRP | S_IWOTH)) || st.st_size < 24 || uint64_t(st.st_size) > kArchiveLimit) {
-        close(fd);
-        return false;
-    }
-    std::string data(size_t(st.st_size), '\0');
-    size_t done = 0;
-    while (done < data.size()) {
-        ssize_t n = ::read(fd, data.data() + done, data.size() - done);
-        if (n <= 0) break;
-        done += size_t(n);
-    }
-    close(fd);
-    if (done != data.size()) return false;
-    uint32_t sum;
-    memcpy(&sum, data.data() + data.size() - 4, 4);
-    data.resize(data.size() - 4);
-    const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
-    CacheReader r{bytes, bytes + data.size()};
-    if (r.u32() != kArchiveMagic || r.u32() != kArchiveVersion || r.u32() != a6xx::kChipId ||
-        r.u32() != generation_ || archiveChecksum(data) != sum) return false;
-    const uint32_t count = r.count(5);
-    if (!r.ok || count > kArchiveEntries) return false;
-    for (unsigned i = 0; i < count; ++i) {
-        auto key = r.str();
-        if (!r.ok || key.empty() || key.size() > 128 || !keys_.insert(std::move(key)).second) return false;
-    }
-    return r.p == r.end;
-}
+#include "archive.inc"
 
 void trimCompilerCaches(unsigned& stages, unsigned& kernels) {
     // Free the detached tables after releasing the locks. A worker can still publish

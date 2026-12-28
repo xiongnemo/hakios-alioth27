@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  * Arcturus binary archives. A null path creates a new archive. Only an explicit
- * ADD compiles. LOOKUP requires membership and a matching engine cache record. */
+ * ADD compiles. LOOKUP requires matching compiled records inside the archive. */
 #pragma once
 
 #include "arcturus_engine.h"

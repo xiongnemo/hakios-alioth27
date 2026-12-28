@@ -537,12 +537,10 @@ arcturus_engine_kernel* arcturus_engine_archive_kernel(arcturus_engine_archive* 
     KernelStageInput input = stageInputOf(stageIn);
     StageInScope scope(stageIn ? &input : nullptr);
     auto key = BinaryArchive::kernelKey(f.bytes, f.size, constantsOf(f.constants, f.count));
-    if (a->contains(key)) {
-        if (auto k = BinaryArchive::cachedKernel(key)) return new arcturus_engine_kernel{std::move(k)};
-    }
+    if (auto k = a->kernel(key)) return new arcturus_engine_kernel{std::move(k)};
     if (mode == ARCTURUS_ARCHIVE_ADD) {
         auto* k = arcturus_engine_kernel_compile_bitcode_constants(f.bytes, f.size, f.constants, f.count);
-        if (!k || a->add(key)) return k;
+        if (!k || a->add(key, k->kernel.get(), nullptr)) return k;
         arcturus_engine_kernel_free(k);
         failed("could not add compute function to archive");
         return nullptr;
@@ -1695,36 +1693,22 @@ arcturus_engine_program* arcturus_engine_archive_program(arcturus_engine_archive
         failed("invalid archived render descriptor");
         return nullptr;
     }
-    // The VS identity determines the FS buffer base. Obtain both actual
-    // stages from the engine and never compile on a lookup, even if the
-    // index survived eviction of one of its two backing records.
     if (!f.size) f = {kernels::null_fs_bc, sizeof kernels::null_fs_bc, nullptr, 0};
-    auto vc = constantsOf(v.constants, v.count), fc = constantsOf(f.constants, f.count);
-    const auto vk = stageCacheFileName(v.bytes, v.size, vc, 0, nullptr, 1);
-    const auto fk = stageCacheFileName(f.bytes, f.size, fc, 0, nullptr, samples);
-    if (vk.empty() || fk.empty()) {
-        failed("render binary archive requires the engine stage cache");
-        return nullptr;
+    const auto key = BinaryArchive::renderKey(v.bytes, v.size, constantsOf(v.constants, v.count),
+                                              f.bytes, f.size, constantsOf(f.constants, f.count), format, samples);
+    std::unique_ptr<CompiledStage> vs, fs;
+    if (a->stages(key, vs, fs)) {
+        auto* p = programOf(std::move(vs), std::move(fs), format);
+        if (p) p->program->program.samples = samples;
+        return p;
     }
-    const auto key = vk + fk + "/" + std::to_string(format) + "/" + std::to_string(samples);
     if (mode == ARCTURUS_ARCHIVE_ADD) {
         auto* p = arcturus_engine_program_new_bitcode_samples(v.bytes, v.size, v.constants, v.count,
             f.bytes, f.size, f.constants, f.count, nullptr, 0, format, samples);
-        if (!p) return nullptr;
-        if (compileStageCached(v.bytes, v.size, vc) &&
-            compileStageCached(f.bytes, f.size, fc, p->program->vs->stage.k.numSsbos, nullptr, samples) && a->add(key)) return p;
+        if (!p || a->add(key, nullptr, p->program.get())) return p;
         arcturus_engine_program_free(p);
-        failed("could not cache both render functions for archive");
+        failed("could not add both render stages to archive");
         return nullptr;
-    }
-    if (a->contains(key)) {
-        auto vs = compileStageCached(v.bytes, v.size, vc);
-        auto fs = vs ? compileStageCached(f.bytes, f.size, fc, vs->stage.k.numSsbos, nullptr, samples) : nullptr;
-        if (vs && fs) {
-            auto* p = programOf(std::move(vs), std::move(fs), format);
-            if (p) p->program->program.samples = samples;
-            return p;
-        }
     }
 #else
     (void)a; (void)mode; (void)v; (void)f; (void)format; (void)samples;

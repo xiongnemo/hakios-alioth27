@@ -336,17 +336,23 @@ to try the one-level 2D storage path. No IOSurface or display format changes.
 
 Run `graphics/arcturus/validation/archive_test.cpp` through
 `make -C graphics/arcturus -j1 ARCTURUS_CHIP=650 MESA=1 test` with the Mesa host
-compiler and the engine's kernel fixtures. The test adds render and compute
-functions, closes the archive and clears the process caches. Reopened entries
-must link without a compiler request. An empty archive must miss even with warm
-process caches. The app file contains an index. A hit requires both membership
-and real binaries in the engine cache or seed. Eviction makes lookup miss again.
-The suite also checks version, compiler generation, chip, file bounds,
-corruption and the process gate.
+compiler and the engine's kernel fixtures. On Linux, install the development
+files for libcrypto and pkg-config for the file tests. Without libcrypto the
+host checks that saving unsigned files fails. The phone uses CommonCrypto.
+
+The test adds render and compute functions and evicts both disk and memory
+caches. Reopening must link without a seed or a compiler request. An empty
+archive must miss even with warm caches. It checks the signed header, key
+permissions, duplicate entries, bounds, tampering and compiler generation.
+Version 2 carries a kernel or both stages for each entry, up to 4096 entries
+and 16 MiB including the HMAC. On first save the client needs its own writable
+Library directory in HOME to keep a 0600 key outside the shader cache. Losing
+that key invalidates the files. Never package or export the key.
 
 Only `metal_archive=NAME` selects one process. Run the separate System Check
-case `metal.binary.archive` with `metal_archive=SystemCheck` to check strict
-misses, ordinary fallback, a hit in the second archive, GPU readback and stale
-file refusal. These are Arcturus files for the same compiler generation and
+cases `metal.binary.archive` and `metal.binary.archive.payload` with
+`metal_archive=SystemCheck` to check strict misses, ordinary fallback, a hit
+in the second archive, GPU readback and file refusal. These are Arcturus
+files for the same private user directory, compiler generation and
 device. Linked functions, patch pipelines, standalone functions and tile
 pipelines are outside the trial. No GPU family selector changes.
