@@ -292,37 +292,7 @@ fb_command(char *cmd)
 				fb_reply("FAIL", "no display");
 				return;
 			}
-			/* (a kernel that shows frames by address says which: a buffer past the firmware's, in its reservation; or, a
-			 * newer one, any frame with its own geometry -- the window server's surface the pipe scans out and stretches) */
-			uint64_t shown = SCREEN.base, width = SCREEN.width, height = SCREEN.height, stride = SCREEN.stride;
-			if (running_live != NULL && running_live->magic2 == KERNEL_LIVE_MAGIC2 && running_live->magic3 == KERNEL_LIVE_MAGIC3) {
-				const volatile struct kernel_live *live = running_live;
-				uint64_t at = 0, geometry = 0;
-				int steady = 0;
-				for (int tries = 0; tries < 1000 && !steady; tries++) {
-					uint64_t seq = live->magic4 == KERNEL_LIVE_MAGIC4 ? live->screen_seq : 0;
-					__asm__ volatile ("dmb ish" : : : "memory");
-					at = live->screen;
-					geometry = live->magic4 == KERNEL_LIVE_MAGIC4 ? live->screen_geometry : 0;
-					__asm__ volatile ("dmb ish" : : : "memory");
-					steady = (seq & 1) == 0 && (live->magic4 != KERNEL_LIVE_MAGIC4 || live->screen_seq == seq);
-				}
-				uint64_t gw = geometry & 0xffff, gh = (geometry >> 16) & 0xffff, gs = geometry >> 32;
-				if (steady && geometry != 0 && at >= 0x80000000ULL && gw != 0 && gh != 0 && gw <= 8192 && gh <= 8192 && gs >= 4 * gw &&
-				    gs <= 65536) {
-					shown = at, width = gw, height = gh, stride = gs;
-				} else if (steady && at > SCREEN.base && at < SCREEN.base + 0x4000000ULL) {
-					shown = at;
-				}
-			}
-			shot_width = width, shot_height = height, shot_stride = stride;
-			staged_data = (const char *)(uintptr_t)shown;
-			staged_len = stride * height;
-			/* what the kernel drew went to memory, past our cache: drop the lines we still hold of it */
-			for (uint64_t at = shown & ~63ULL; at < shown + staged_len; at += 64) {
-				__asm__ volatile ("dc civac, %0" : : "r" (at) : "memory");
-			}
-			__asm__ volatile ("dsb sy" : : : "memory");
+			take_screenshot();
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem recording")) {
 			/* stage what the kernel's display driver recorded (boot-arg rec_secs) */

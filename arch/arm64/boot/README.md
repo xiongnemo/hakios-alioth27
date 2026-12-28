@@ -84,6 +84,7 @@ as when it was one file.
 | `src/dsu_write.c` | The system image written through its extents, and nowhere else. |
 | `src/dsu.c` | The Darwin system image as an Android DSU image ("oem dsu"). |
 | `src/download.c` | Where a download over USB goes, and how much of it fits. |
+| `src/screenshot.c` | The frame on the panel, copied right after a page change and staged for the host (`oem screenshot`). |
 | `src/commands.c` | The commands taken over USB. |
 | `src/ramfb.c` | QEMU's display in the shape of the phone's screen. |
 
