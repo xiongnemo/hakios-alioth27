@@ -930,21 +930,29 @@ start_cut_short(void)
 
 /*
  * A QCA6390's firmware started again, its memory kept: once its calibration is over, and where it does not get ready
- * after that. Three tries, each one's outcome said. By the 16.5 port's count about one cold start in twenty left the radio down;
+ * after that. Five tries, each one's outcome said. The radio's enable is low between the two, for wifi_off_ms the first time
+ * and that much longer at each try after it: on a Redmi K40 the enable raised again within a few milliseconds left the link
+ * down in 7 of 13 first tries (2026-12-27, 28), always when the radio had just been running, never right after a try that
+ * had failed; the vendor's driver waits half a second there (cnss2, POWER_ON_RETRY_DELAY_MS). By the 16.5 port's count about one cold start in twenty left the radio down;
  * in the six logs of it looked at the calibration is done, the firmware is started again, and says nothing for a minute. What
  * that start came back with is not looked at by the driver (qmi.c: ath11k_qmi_fwreset_from_cold_boot()), and is here.
  */
 static bool
 qca_again(struct ath11k_base *ab, const char *why)
 {
+	const unsigned off = lx_os_option("wifi_off_ms"), tries = off != 0 ? 5 : 3;
+
 	lx_tell("lx: %s: the firmware is started again\n", why);
-	for (unsigned attempt = 1; attempt <= 3 && !start_cut_short(); attempt++) {
+	for (unsigned attempt = 1; attempt <= tries && !start_cut_short(); attempt++) {
 		ath11k_hif_power_down(ab, false);
 		clear_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+		if (off != 0) {
+			lx_pause_ms(attempt * (off < 1000 ? off : 1000));
+		}
 		if (ath11k_hif_power_up(ab) == 0) {
 			return (true);
 		}
-		lx_tell("lx: the firmware does not start, try %u of 3\n", attempt);
+		lx_tell("lx: the firmware does not start, try %u of %u\n", attempt, tries);
 	}
 	return (false);
 }

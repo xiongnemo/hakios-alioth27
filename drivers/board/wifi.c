@@ -145,6 +145,9 @@
  *   wifi_m4_ack=1      the keys go to the radio once the access point has acknowledged the handshake's last message
  *                      (default on alioth, 0: after a fixed 30 ms; a message still queued then leaves ciphered, and the
  *                      network drops the phone after 3 s).
+ *   wifi_off_ms=N      how long the radio's enable is low before its firmware is started again after the calibration
+ *                      (default 100 on alioth, longer at each further try; 0: not at all, as before: the link then often
+ *                      does not come up at the first try).
  *   wifi_mimo=1        alioth with wifi=1, opt in to two RX streams if supported (default off).
  *   wifi_ht_ampdu=N    alioth with wifi=1, 1/2/3 select 16/32/64 KiB HT aggregates. Default 0 keeps the driver value.
  *   wifi_ba=1          block ack: the access point's requests to send aggregates are answered
@@ -387,6 +390,9 @@ alioth_station_option(const struct hakios_board *b, const char *name)
 	if (!strcmp(name, "wifi_m4_ack")) {
 		return 1;
 	}
+	if (!strcmp(name, "wifi_off_ms")) {
+		return 100;
+	}
 	if (!strcmp(name, "wifi_mimo")) {
 		return PE_parse_boot_argn("wifi_mimo", &v, sizeof(v)) && v == 1;
 	}
@@ -420,9 +426,12 @@ hakios_wifi_option(const char *name)
 	if (!strcmp(name, "wifi_m4_ack") && PE_parse_boot_argn("wifi_m4_ack", &value, sizeof(value))) {
 		return value == 1;
 	}
+	if (!strcmp(name, "wifi_off_ms") && PE_parse_boot_argn("wifi_off_ms", &value, sizeof(value))) {
+		return value;
+	}
 	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu") || !strcmp(name, "wifi_prefer5") ||
 	    !strcmp(name, "wifi_m4_ack") || !strcmp(name, "wifi_irq_stats") || !strcmp(name, "wifi_wq_idle") ||
-	    !strcmp(name, "wifi_timer_idle") || !strcmp(name, "wifi_ps_dark")) {
+	    !strcmp(name, "wifi_timer_idle") || !strcmp(name, "wifi_ps_dark") || !strcmp(name, "wifi_off_ms")) {
 		return alioth_station_option(hakios_board(), name);
 	}
 	if (on_pcie() && qca_option(name, &value)) {

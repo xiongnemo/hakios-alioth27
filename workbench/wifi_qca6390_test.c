@@ -1564,6 +1564,28 @@ alioth_station(void)
 	CHECK(hakios_wifi_option("wifi_m4_ack") == 1, "another board asked to wait");
 	boot_args = "wifi_m4_ack=0";
 	CHECK(!hakios_wifi_option("wifi_m4_ack"), "nought keeps the fixed pause");
+	boot_args = "";
+	CHECK(alioth_station_option(&b, "wifi_off_ms") == 100 && !hakios_wifi_option("wifi_off_ms"),
+	    "the radio is off for 100 ms before its firmware is started again on this board");
+	boot_args = "wifi_off_ms=250";
+	CHECK(hakios_wifi_option("wifi_off_ms") == 250, "or for what a boot argument says, on any");
+	boot_args = "wifi_off_ms=0";
+	CHECK(!hakios_wifi_option("wifi_off_ms"), "nought: at once");
+}
+
+/* What the driver itself is told on this board, by the way it asks (the board is looked up once a process: a scenario alone). */
+static void
+alioth_defaults(void)
+{
+	board = "alioth";
+	boot_args = "";
+	whole = true;
+	CHECK(hakios_wifi_option("wifi_off_ms") == 100, "off for 100 ms before the firmware is started again");
+	CHECK(hakios_wifi_option("wifi_m4_ack") == 1, "the keys wait for message 4's acknowledgement");
+	CHECK(hakios_wifi_option("wifi_prefer5") == 1, "5 GHz is favoured");
+	boot_args = "wifi_off_ms=0 wifi_m4_ack=0 wifi_prefer5=0";
+	CHECK(!hakios_wifi_option("wifi_off_ms") && !hakios_wifi_option("wifi_m4_ack") && !hakios_wifi_option("wifi_prefer5"),
+	    "and each can be left out");
 }
 
 /* A board without the radio: the arguments do nothing to a port it does not have. */
@@ -1876,6 +1898,7 @@ static const struct {
 	{ "the_run_ends_meanwhile", the_run_ends_meanwhile },
 	{ "a_panic_anywhere", a_panic_anywhere },
 	{ "alioth_station", alioth_station },
+		{ "alioth_defaults", alioth_defaults },
 	{ "another_board", another_board },
 	{ "the_drivers_files", the_drivers_files },
 	{ "mhi_irq_silent", mhi_irq_silent },
