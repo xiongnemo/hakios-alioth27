@@ -2,6 +2,13 @@
 
 [English](README.md) · 中文
 
+> **欢迎提 issue，也欢迎贡献修复。** 发现问题、有疑问，或者知道某处该怎么改，欢迎开
+> [issue](https://github.com/xiongnemo/hakios-alioth27/issues)。修复也可以直接放在 issue 里：文字描述、diff 或附上补丁文件都行。
+> 我们会手动合入（改变手机行为的放在开机参数后面），并在提交说明、下面的[致谢](#致谢)和它所加开关的文档里写上你的名字。
+> 本仓库关闭了 PR 功能，只是因为这个移植的开发方式，并不是不欢迎贡献：放在 issue 里的补丁会得到同样认真的对待。
+> 和原装 K40 不一样的手机（换过的屏幕、其他非原装配件）只能尽力支持：我们这边没法测试，这类修复要靠你的日志和测试。
+> 仓库作者现实生活十分忙碌，大概两天左右看一次 issue，回复周期约 48 小时。
+
 把 iOS 27 移植到 Redmi K40 / POCO F3 / 小米 Mi 11X（骁龙 870，代号 `alioth`），基于
 [HakiOS kernel](https://github.com/oosexgang/hakios-xnu-kernel)：让 Apple 的 XNU（`xnu-12377.121.6`，Darwin 26 和 27）在高通手机和
 QEMU 上启动。这个仓库是 HakiOS 的副本，带完整历史：

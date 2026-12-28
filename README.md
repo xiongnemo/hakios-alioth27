@@ -2,6 +2,17 @@
 
 English · [中文](README.zh.md)
 
+> **Issues and fixes are welcome.** Found a bug, have a question, or know how something should be fixed? Please
+> open an [issue](https://github.com/xiongnemo/hakios-alioth27/issues). A fix is welcome right there too: a
+> description, a diff or an attached patch. We apply it by hand (behind a boot-arg if it changes how the phone
+> behaves) and credit you by name: in the commit, in the [Credits](#credits) below and in the documentation of the
+> switch it adds. Pull requests are turned off for this repository only because of how this port is developed, not
+> because contributions are unwelcome: a patch in an issue gets the same care.
+> Phones that differ from a stock K40 (a replacement screen, other non-original parts) are supported on a
+> best-effort basis: we cannot test them here, so those fixes depend on your logs and tests.
+> The repository's owner is very busy in real life, so issues are read about once every two days: expect a
+> turnaround of roughly 48 hours.
+
 An iOS 27 port to the Redmi K40 / POCO F3 / Mi 11X (Snapdragon 870, codename `alioth`), on
 [HakiOS kernel](https://github.com/oosexgang/hakios-xnu-kernel): Apple's XNU (`xnu-12377.121.6`, Darwin 26 and 27)
 made to boot on Qualcomm phones and in QEMU. This repository is a copy of HakiOS with its full history:
