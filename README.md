@@ -45,6 +45,12 @@ iOS 27.2 on a Redmi K40, 27 and 28 December 2026, drawn by the phone's GPU.
     <td width="25%">Calculator.</td>
     <td width="25%">Settings > General > About. The system takes the phone for an iPhone 11. It runs from RAM, so there is no storage to show; the serial number is covered.</td>
   </tr>
+  <tr>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-bluetooth-2026-12-28.jpg" width="195" alt="Bluetooth settings on iOS 27.2 on the Redmi K40, another phone connected"></td>
+  </tr>
+  <tr>
+    <td width="25%">Settings > Bluetooth, another phone just paired and connected.</td>
+  </tr>
 </table>
 
 ## Status
@@ -65,9 +71,9 @@ only: nothing is written to the phone, nothing is kept over a reboot, and the re
 | Accelerometer, gyroscope | Work, off unless asked for. |
 | Light sensor | Found, and gives iOS its reading; tried only in the dark. Off unless asked for. |
 | Vibration motor | Set up; nothing has been played on it yet. |
-| Side and volume keys | A driver is there; not tried on the phone. |
+| Side and volume keys | Work: the side button turns the screen off and on, the volume keys are taken. |
 | Wi-Fi | Joins a network, on 5 GHz where there is one, and carries traffic. Off unless asked for. |
-| Bluetooth | iOS has the chip and Settings says it is on, beside the touch screen, Wi-Fi, sound and 120 Hz. Finding and pairing a device has not been tried. Off unless asked for. |
+| Bluetooth | iOS has the chip and Settings says it is on, beside the touch screen, Wi-Fi, sound and 120 Hz. Another phone was found, paired with the code on both screens, and connected (28 December). No headphones, keyboard or other accessory tried yet. Off unless asked for. |
 | NFC | The chip answers; no card has been read yet with iOS 27. Off unless asked for. |
 | Infrared LED, flashlight | The infrared LED's engine sends a test signal, not tried on a television. The flashlight's module answers and has not been lit yet. Both off unless asked for. |
 | GPS | The receiver in the modem works: indoors, without any help data, the first position came after four minutes. iOS's own location service has not been tried with it yet. Off unless asked for. |
