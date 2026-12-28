@@ -2082,6 +2082,8 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         d.winding = pass->winding;
         d.depthClipMode = pass->depth_clip_mode;
         d.allowSignedBase = pass->vertex.allow_signed_base != 0;
+        static_assert(sizeof d.vertexStrides == sizeof pass->vertex.strides);
+        std::memcpy(d.vertexStrides, pass->vertex.strides, sizeof d.vertexStrides);
         if (pass->stencil_state_set) {
             auto face = [](const arcturus_engine_render_pass::arcturus_engine_stencil_face& f) {
                 return StencilFace{f.compare, f.stencil_fail, f.depth_fail, f.pass, f.read_mask, f.write_mask};

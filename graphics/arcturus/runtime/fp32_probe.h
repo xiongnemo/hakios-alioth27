@@ -53,6 +53,27 @@ hm_base_fits(int64_t base)
 	return base >= INT32_MIN && base <= INT32_MAX;
 }
 
+/* Keep the Metal constant at native width. Only an enabled layout can
+ * produce the marker. Invalid large fixed strides must not wrap to a valid one. */
+static inline uint32_t
+hm_layout_stride(uint64_t stride, uint64_t dynamic)
+{
+	if (dynamic && stride == dynamic) return UINT32_MAX;
+	return stride > 0xfff ? 0x1000 : (uint32_t)stride;
+}
+
+static inline bool
+hm_binding_range(uint64_t start, uint64_t count, uint64_t limit)
+{
+	return start <= limit && count <= limit - start;
+}
+
+static inline bool
+hm_binding_stride(uint64_t stride)
+{
+	return stride && stride <= 0xfff;
+}
+
 /* The older public-only experiment remains confined to its own client.
  * Its presence suppresses the default pair throughout that comparison. */
 static inline bool

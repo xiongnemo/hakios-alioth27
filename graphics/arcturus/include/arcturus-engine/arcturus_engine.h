@@ -524,6 +524,7 @@ struct arcturus_engine_render_pass {
 	unsigned depth_clip_mode;                 /* per draw: MTLDepthClipModeClip 0 (default), Clamp 1 */
 	struct {
 		uint16_t allow_signed_base;          /* opt in to signed direct indexed draws */
+		uint16_t strides[31];                 /* by buffer, zero if unspecified. A UINT32_MAX layout consumes one. */
 	} vertex;
 };
 

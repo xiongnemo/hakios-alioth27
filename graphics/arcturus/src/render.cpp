@@ -430,7 +430,13 @@ bool vertexFetch(const Stage& vs, const VertexDescriptor& vd, const Draw& draw, 
         if (a.offset > 0xfff) {
             return refuse(why, name + ": [[attribute(" + n(loc) + ")]] at offset " + n(a.offset) + ": VFD_DECODE_INSTR.OFFSET holds 12 bits");
         }
-        const VertexLayout& l = vd.layouts[a.bufferIndex];
+        // Different draws (and parallel encoders) may share a pipeline but not a stride.
+        // Resolve before both the last-element check and the fetch register write.
+        VertexLayout l = vd.layouts[a.bufferIndex];
+        if (l.stride == kDynamicVertexStride) {
+            l.stride = draw.vertexStrides[a.bufferIndex];
+            if (!l.stride) return refuse(why, name + ": missing dynamic stride at vertex buffer " + n(a.bufferIndex));
+        }
         const bool perInstance = l.step == VertexStep::kPerInstance;
         if (l.step != VertexStep::kPerVertex && !perInstance) {
             return refuse(why, name + ": buffer " + n(a.bufferIndex) + " steps " + (l.step == VertexStep::kConstant ? "constantly" : "in an unknown way") +

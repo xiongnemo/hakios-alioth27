@@ -3937,6 +3937,33 @@ static bool hm_fp32_probe, hm_linkfc_on, hm_linkscope_on;
 
 static bool hm_inline, hm_queue_qos, hm_compat_stats;
 static bool hm_signed_base;
+static NSUInteger hm_dynamic_stride;
+
+/* The build SDK predates these selectors. Install the four public entry points
+ * together, before handing out a device, only for the requested client. */
+static NSUInteger
+hm_install_dynamic_stride(void)
+{
+	const NSUInteger *dynamic = dlsym(RTLD_DEFAULT, "MTLBufferLayoutStrideDynamic");
+	if (!dynamic || !*dynamic) return 0;
+	Class encoder = [ArcturusRenderCommandEncoder class];
+	static const struct { const char *api, *impl; } names[] = {
+		{"setVertexBuffer:offset:attributeStride:atIndex:", "hm_buffer:offset:attributeStride:atIndex:"},
+		{"setVertexBufferOffset:attributeStride:atIndex:", "hm_offset:attributeStride:atIndex:"},
+		{"setVertexBuffers:offsets:attributeStrides:withRange:", "hm_buffers:offsets:attributeStrides:withRange:"},
+		{"setVertexBytes:length:attributeStride:atIndex:", "hm_bytes:length:attributeStride:atIndex:"},
+	};
+	Method methods[sizeof names / sizeof names[0]];
+	for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+		methods[i] = class_getInstanceMethod(encoder, sel_registerName(names[i].impl));
+		if (!methods[i]) return 0;
+	}
+	for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+		if (!class_addMethod(encoder, sel_registerName(names[i].api), method_getImplementation(methods[i]),
+				     method_getTypeEncoding(methods[i]))) return 0;
+	}
+	return *dynamic;
+}
 
 static void
 hm_device_policy(uint32_t chip)
@@ -3953,6 +3980,10 @@ hm_device_policy(uint32_t chip)
 		if (chip == 0x06050002u) {
 			hm_signed_base = hm_vertex_trial(chip, name, args, "metal_signed_base");
 			if (hm_signed_base) hm_print("metal-family: signed base enabled for %s\n", name);
+			if (hm_vertex_trial(chip, name, args, "metal_vertex_stride")) {
+				hm_dynamic_stride = hm_install_dynamic_stride();
+				hm_print("metal-family: dynamic stride %s for %s\n", hm_dynamic_stride ? "enabled" : "unavailable", name);
+			}
 			hm_inline = hm_queue_option(chip, name, args, false);
 			hm_queue_qos = hm_queue_option(chip, name, args, true);
 			if (hm_inline || hm_queue_qos) hm_print("queue: caller=%d qos=%d\n", hm_inline, hm_queue_qos);
@@ -5057,7 +5088,7 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 
 		if (arcturus_engine_program_set_vertex_attribute(program, i, a != nil ? (unsigned)[a format] : 0, a != nil ? (unsigned)[a offset] : 0,
 							      a != nil ? (unsigned)[a bufferIndex] : 0) != 0 ||
-		    arcturus_engine_program_set_vertex_layout(program, i, l != nil ? (unsigned)[l stride] : 0,
+		    arcturus_engine_program_set_vertex_layout(program, i, hm_layout_stride([l stride], hm_dynamic_stride),
 							   l != nil ? (unsigned)[l stepFunction] : 1, l != nil ? (unsigned)[l stepRate] : 1) != 0) {
 			return NO;
 		}
@@ -12267,6 +12298,9 @@ hm_prewarm_start(void)
 
 - (void)setVertexBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
+	/* A new ordinary binding (including nil or bytes) cannot inherit an old dynamic stride.
+	 * Moving the offset of the same binding leaves its stride in place. */
+	if (index < HM_MAX_BUFFERS) _pass.vertex.strides[index] = 0;
 	[self hakiosBind:buffer offset:offset atIndex:index stage:"vertex" table:_vsBuffers ptrs:_vsBufPtr offsets:_vsOffsets highest:&_vsHighest];
 }
 
@@ -12338,6 +12372,54 @@ hm_prewarm_start(void)
 	if (buffer != nil) {
 		[self setVertexBuffer:buffer offset:offset atIndex:index];
 	}
+}
+
+- (BOOL)hm_strideOK:(NSUInteger)stride index:(NSUInteger)index bound:(BOOL)bound
+{
+	if (!hm_dynamic_stride || index >= HM_MAX_BUFFERS || (bound && !hm_binding_stride(stride))) {
+		snprintf(_refused, sizeof(_refused), "invalid attribute stride %lu at vertex buffer %lu", (unsigned long)stride, (unsigned long)index);
+		return NO;
+	}
+	return YES;
+}
+
+- (void)hm_buffer:(id)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	if (![self hm_strideOK:stride index:index bound:buffer != nil]) return;
+	[self setVertexBuffer:buffer offset:offset atIndex:index];
+	if (buffer) _pass.vertex.strides[index] = (uint16_t)stride;
+}
+
+- (void)hm_offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	if (![self hm_strideOK:stride index:index bound:YES] || !_vsBuffers[index]) return;
+	[self setVertexBufferOffset:offset atIndex:index];
+	_pass.vertex.strides[index] = (uint16_t)stride;
+}
+
+- (void)hm_buffers:(const id *)buffers offsets:(const NSUInteger *)offsets attributeStrides:(const NSUInteger *)strides withRange:(NSRange)range
+{
+	if (!hm_binding_range(range.location, range.length, HM_MAX_BUFFERS) ||
+	    (range.length && (!buffers || !offsets || !strides))) {
+		snprintf(_refused, sizeof(_refused), "invalid vertex binding range or missing offset/stride array");
+		return;
+	}
+	for (NSUInteger i = 0; i < range.length; i++) {
+		if (![self hm_strideOK:strides[i] index:range.location + i bound:buffers[i] != nil]) return;
+	}
+	for (NSUInteger i = 0; i < range.length; i++)
+		[self hm_buffer:buffers[i] offset:offsets[i] attributeStride:strides[i] atIndex:range.location + i];
+}
+
+- (void)hm_bytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+	if (![self hm_strideOK:stride index:index bound:YES]) return;
+	if (!bytes || !length) {
+		snprintf(_refused, sizeof(_refused), "missing vertex bytes for a dynamic stride");
+		return;
+	}
+	[self setVertexBytes:bytes length:length atIndex:index];
+	_pass.vertex.strides[index] = (uint16_t)stride;
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index

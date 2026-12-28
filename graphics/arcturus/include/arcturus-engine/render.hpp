@@ -211,6 +211,8 @@ struct VertexAttribute {
     uint32_t offset = 0;                            // bytes into each vertex of the buffer: VFD_DECODE_INSTR.OFFSET (12 bits)
     uint32_t bufferIndex = 0;                       // the [[buffer(n)]] it is fetched from: VFD_DECODE_INSTR.IDX
 };
+// Internal sentinel for a stride supplied at bind time. It cannot fit VFD_FETCH_STRIDE.
+constexpr uint32_t kDynamicVertexStride = UINT32_MAX;
 struct VertexLayout {
     uint32_t stride = 0;                            // VFD_FETCH_STRIDE (12 bits); 0 refused (Metal's constant step only)
     VertexStep step = VertexStep::kPerVertex;
@@ -384,6 +386,7 @@ struct Draw {
     uint64_t visibilityOffset = 0;
     bool visibilityReset = false;
     uint64_t passSelection = 0;                   // optional pass log only, never used for encoding
+    uint16_t vertexStrides[kMaxVertexBuffers] = {};  // snapshot by buffer index. Zero means no stride was supplied.
     bool allowSignedBase = false;               // direct indexed draws may use the signed VFD base, including INT32_MIN
 };
 

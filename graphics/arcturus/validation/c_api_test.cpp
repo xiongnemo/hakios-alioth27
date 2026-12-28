@@ -1082,6 +1082,12 @@ TEST(c_api_program_and_draw) {
         CHECK_EQ(arcturus_engine_program_set_vertex_layout(ap, 0, 12, 1, 1), 0);       // stride 12, per vertex
         cb = arcturus_engine_cb_new(q);
         CHECK_EQ(arcturus_engine_cb_draw(cb, ap, &pass, nullptr, nullptr, 3, 0, 6, 1, vsTable, nullptr, 1, nullptr, nullptr, 0), 0);
+        CHECK_EQ(arcturus_engine_program_set_vertex_layout(ap, 0, UINT32_MAX, 1, 1), 0);
+        pass.vertex.strides[0] = 12;
+        CHECK_EQ(arcturus_engine_cb_draw(cb, ap, &pass, nullptr, nullptr, 3, 0, 6, 1, vsTable, nullptr, 1, nullptr, nullptr, 0), 0);
+        pass.vertex.strides[0] = 16;
+        CHECK_EQ(arcturus_engine_cb_draw(cb, ap, &pass, nullptr, nullptr, 3, 0, 4, 1, vsTable, nullptr, 1, nullptr, nullptr, 0), 0);
+        pass.vertex.strides[0] = 0;
         arcturus_engine_buffer_free(vb);   // kept by the command buffer
         arcturus_engine_cb_commit(cb, nullptr, nullptr);
         arcturus_engine_cb_wait(cb);

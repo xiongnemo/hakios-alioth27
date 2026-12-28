@@ -2333,6 +2333,74 @@ TEST(a_vertex_stage_gets_its_driver_params_every_draw) {
     CHECK_EQ(f.findLoad(CP_LOAD_STATE6_GEOM, ST6_CONSTANTS, SB6_VS_SHADER), size_t(-1));
 }
 
+TEST(dynamic_stride_uses_the_binding_snapshot_for_bounds_and_vfd) {
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = attrProgram();
+    p.vertexDescriptor.layouts[0].stride = kDynamicVertexStride;
+    std::string why;
+    auto vb = newBuffer(*r.gpu, 96, &why);
+    CHECK(vb != nullptr);
+    Bindings vsb;
+    vsb.buffers = {Binding{vb.get(), 0}};
+    Draw d = wholeDraw(6);
+    auto refused = [&](const char* reason) {
+        Encoded e(r, p, pass, d, render::Options{}, vsb);
+        CHECK(!e.ok);
+        CHECK(has(e.error, reason));
+    };
+    refused("missing dynamic stride at vertex buffer 0");
+    d.vertexStrides[0] = 4096;
+    refused("stride of 4096");
+    d.vertexStrides[0] = 20;
+    refused("vertex 5 ends at byte 108");
+    d.vertexStrides[0] = 12;
+    const Draw first = d;
+    d.vertexStrides[0] = 16;
+    for (const Draw& snapshot : {first, d, first}) {
+        Encoded e(r, p, pass, snapshot, render::Options{}, vsb);
+        CHECK(e.ok);
+        if (e.ok) CHECK_EQ(e.reg(a6xx::regVfdFetchStride(0)), snapshot.vertexStrides[0]);
+        CHECK(drawOnce(r, p, pass, snapshot, render::Options{}, vsb)->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(p.vertexDescriptor.layouts[0].stride, kDynamicVertexStride);
+    }
+    Encoded fixed(r, attrProgram(), pass, d, render::Options{}, vsb);
+    CHECK(fixed.ok);
+    if (fixed.ok) CHECK_EQ(fixed.reg(a6xx::regVfdFetchStride(0)), 12u);
+}
+
+TEST(dynamic_stride_at_the_last_binding_respects_instance_divisors) {
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = attrProgram();
+    const unsigned slot = kMaxVertexBuffers - 1;
+    p.vertexDescriptor.layouts[slot] = VertexLayout{kDynamicVertexStride, VertexStep::kPerInstance, 2};
+    p.vertexDescriptor.attributes[1].bufferIndex = slot;
+    std::string why;
+    auto vb = newBuffer(*r.gpu, 36, &why);
+    auto inst = newBuffer(*r.gpu, 48, &why);
+    CHECK(vb && inst);
+    Bindings vsb;
+    vsb.buffers.resize(kMaxVertexBuffers);
+    vsb.buffers[0] = Binding{vb.get(), 0};
+    vsb.buffers[slot] = Binding{inst.get(), 4};
+    Draw d = wholeDraw(3);
+    d.instanceCount = 4;
+    d.baseInstance = 1;
+    d.vertexStrides[slot] = 16;
+    Encoded ok(r, p, pass, d, render::Options{}, vsb);
+    CHECK(ok.ok);
+    if (ok.ok) CHECK_EQ(ok.reg(a6xx::regVfdFetchStride(slot)), 16u);
+    d.instanceCount++;
+    Encoded bad(r, p, pass, d, render::Options{}, vsb);
+    CHECK(!bad.ok);
+    CHECK(has(bad.error, "instance step 3 ends at byte 60 of buffer 30"));
+}
+
 TEST(a_draw_fetches_two_attributes_through_the_vertex_descriptor) {
     Rig r;
     auto t = target(r);

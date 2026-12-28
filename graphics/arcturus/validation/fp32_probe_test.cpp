@@ -150,3 +150,21 @@ TEST(signed_base_has_a_per_client_gate_and_never_truncates_ns_integer) {
     CHECK(hm_base_fits(INT32_MIN) && hm_base_fits(-1) && hm_base_fits(INT32_MAX));
     CHECK(!hm_base_fits(int64_t(INT32_MIN) - 1) && !hm_base_fits(int64_t(INT32_MAX) + 1));
 }
+
+TEST(dynamic_stride_gate_and_ns_width_values_are_independent_of_signed_base) {
+    auto on = [](const char* args) {
+        return hm_vertex_trial(0x06050002u, "SystemCheck", args, "metal_vertex_stride");
+    };
+    CHECK(!on("metal_signed_base=SystemCheck"));
+    CHECK(!on("metal_vertex_stride=SystemCheck metal_vertex_stride=0"));
+    CHECK(on("metal_vertex_stride=SystemCheck metal_signed_base=0"));
+    CHECK_EQ(hm_layout_stride(UINT64_MAX, UINT64_MAX), UINT32_MAX);
+    CHECK_EQ(hm_layout_stride(UINT32_MAX, 0), 4096u);
+    CHECK_EQ(hm_layout_stride((uint64_t(1) << 32) + 12, UINT64_MAX), 4096u);
+    CHECK_EQ(hm_layout_stride(12, UINT64_MAX), 12u);
+    CHECK_EQ(hm_layout_stride(0, 0), 0u);
+    CHECK(hm_binding_stride(12) && hm_binding_stride(4095));
+    CHECK(!hm_binding_stride(0) && !hm_binding_stride(4096) && !hm_binding_stride(65536 + 12));
+    CHECK(hm_binding_range(30, 1, 31) && hm_binding_range(31, 0, 31));
+    CHECK(!hm_binding_range(31, 1, 31) && !hm_binding_range(2, UINT64_MAX, 31) && !hm_binding_range(UINT64_MAX, 2, 31));
+}
