@@ -70,38 +70,37 @@ fb_alioth_dma(uint64_t phys, uint64_t bytes)
 	    bytes != 0 && bytes <= 0x100000000ULL - phys;
 }
 
-/* The alioth test loader claims 128 MiB from EFI below the payload. The XNU
- * window follows the 64 MiB payload (boot/src/conventions.h). Accept only the loader prefix,
- * never a physical address supplied by the payload. Retain the first 94 MiB.
- * The last 34 MiB can hold a 10 MiB copy and four 6 MiB compositor buffers. */
-#define FB_ALIOTH_POOL_BASE    0xede00000ULL
-#define FB_ALIOTH_POOL_END     0xf0000000ULL
-#define FB_ALIOTH_XNU_BASE     (FB_ALIOTH_POOL_END + 0x04000000ULL)
-#define FB_ALIOTH_COPY_SIZE    (10u << 20)
-#define FB_ALIOTH_SLOT_SIZE    (6u << 20)
+#include "MiniIOScanout.h"
 
-/* Only expose the tail to the compositor in a direct scanout run. The first
- * copy uses the same bytes in both modes. Nothing overlaps the XNU window. */
-static inline uint64_t
-fb_alioth_pool_limit(bool direct, uint64_t copy)
+#define FB_ALIOTH_PRELOAD 0x02040204u
+
+static inline bool
+fb_alioth_unscaled(uint32_t width, uint32_t height)
 {
-	if (copy != FB_ALIOTH_COPY_SIZE) {
-		return 0;
-	}
-	const uint64_t tail = FB_ALIOTH_POOL_BASE + copy;
-	if (!direct) {
-		return tail;
-	}
-	return FB_ALIOTH_POOL_END - tail == 4 * FB_ALIOTH_SLOT_SIZE ? FB_ALIOTH_POOL_END : 0;
+	return width == 1080 && height == 2400;
+}
+
+static inline uint32_t
+fb_phase_step(uint32_t src, uint32_t dst)
+{
+	return (uint32_t)(((uint64_t)src << 21) / dst);
+}
+
+/* Source centre at (x + 1/2) * step - 1/2. QSEED has 24-bit steps
+ * but takes just the low 21 bits of the signed initial phase. */
+static inline uint32_t
+fb_alioth_initial(uint32_t step)
+{
+	return (uint32_t)(((int32_t)step - (1 << 21)) / 2) & 0x1fffffu;
 }
 
 /* Disjoint half-open physical ranges in the 32-bit part of RAM. Do not
  * mistake the radio's or the audio DSP's device addresses for physical RAM. */
 static inline bool
-fb_alioth_separate(uint64_t end, uint64_t start, uint64_t size)
+fb_alioth_separate(uint64_t first, uint64_t end, uint64_t start, uint64_t size)
 {
 	return start && start < 0x100000000ULL && size && size <= 0x100000000ULL - start &&
-	    (start >= end || start + size <= FB_ALIOTH_POOL_BASE);
+	    (start >= end || start + size <= first);
 }
 
 /* The parts that can use fixed physical memory are checked even if their
@@ -110,10 +109,10 @@ fb_alioth_separate(uint64_t end, uint64_t start, uint64_t size)
  * in aliothPool excludes those allocations, including future ones. */
 static inline bool
 fb_alioth_pool_ok(const struct hakios_board *b, const char *args, uint64_t base, uint64_t length,
-    bool direct, uint64_t zap, uint32_t zap_size)
+    uint32_t slot, uint64_t zap, uint32_t zap_size)
 {
 	static const char prefix[] = "debug=0x8 lowdma=0xe8000000 lowdma_mb=128 ";
-	const uint64_t end = fb_alioth_pool_limit(direct, length);
+	const uint64_t first = fb_alioth_pool_base(slot), end = fb_alioth_pool_limit(slot, length);
 	if (base != FB_ALIOTH_XNU_BASE || !end || !args || strncmp(args, prefix, sizeof(prefix) - 1) != 0 ||
 	    !b || !b->name || strcmp(b->name, "alioth") || !b->soc || strcmp(b->soc, "sm8250")) {
 		return false;
@@ -135,24 +134,34 @@ fb_alioth_pool_ok(const struct hakios_board *b, const char *args, uint64_t base,
 	    ((b->features & HAKIOS_HAS_WIFI_QCA6390) && b->wifi.radio_model != 2)) {
 		return false;
 	}
-	return fb_alioth_dma(FB_ALIOTH_POOL_BASE, end - FB_ALIOTH_POOL_BASE) &&
-	    fb_alioth_separate(end, b->ipc.smem, b->ipc.smem_size) &&
-	    fb_alioth_separate(end, b->rpmh.cmd_db, b->rpmh.cmd_db_size) &&
-	    fb_alioth_separate(end, zap, zap_size) &&
-	    (!(b->features & HAKIOS_HAS_ADSP) || fb_alioth_separate(end, b->adsp.memory, b->adsp.memory_size)) &&
-	    (!(b->features & HAKIOS_HAS_SLPI) || fb_alioth_separate(end, b->slpi.memory, b->slpi.memory_size)) &&
+	return fb_alioth_dma(first, end - first) &&
+	    fb_alioth_separate(first, end, b->ipc.smem, b->ipc.smem_size) &&
+	    fb_alioth_separate(first, end, b->rpmh.cmd_db, b->rpmh.cmd_db_size) &&
+	    fb_alioth_separate(first, end, zap, zap_size) &&
+	    (!(b->features & HAKIOS_HAS_ADSP) || fb_alioth_separate(first, end, b->adsp.memory, b->adsp.memory_size)) &&
+	    (!(b->features & HAKIOS_HAS_SLPI) || fb_alioth_separate(first, end, b->slpi.memory, b->slpi.memory_size)) &&
 	    ((!b->wifi.dsp_memory && !b->wifi.dsp_memory_size) ||
-	    fb_alioth_separate(end, b->wifi.dsp_memory, b->wifi.dsp_memory_size));
+	    fb_alioth_separate(first, end, b->wifi.dsp_memory, b->wifi.dsp_memory_size));
 }
 
-/* The compositor's single layer observed on this port. Other sizes, formats and layouts use the copy. */
+/* Geometry as negotiated at flipStart, not just a plausible address. */
 static inline bool
-fb_alioth_frame(uint64_t address, uint32_t width, uint32_t height, uint32_t stride, uint32_t format,
+fb_alioth_frame(uint32_t enabled, uint64_t address, uint32_t width, uint32_t height, uint32_t stride, uint32_t format,
     uint32_t offset, uint32_t allocation)
 {
 	const uint64_t bytes = (uint64_t) height * stride;
-	return width == 828 && height == 1792 && stride == 3328 && format == 0x42475241u /* BGRA */ &&
+	return stride && fb_alioth_slot(enabled, width, height, stride) && format == 0x42475241u /* BGRA */ &&
 	    offset == 0 && bytes <= allocation && fb_alioth_dma(address, bytes);
+}
+
+/* A large frame always comes from a whole loader slot. In particular, no
+ * address inside the copy buffer or its neighbour can qualify by alignment. */
+static inline bool
+fb_alioth_big_frame(uint64_t address, uint32_t allocation, uint32_t page)
+{
+	const uint64_t first = FB_ALIOTH_BIG_BASE + FB_ALIOTH_COPY_SIZE + page;
+	return (page == 16384 || page == 4096) && address >= first && address < FB_ALIOTH_POOL_END &&
+	    (address - first) % FB_ALIOTH_BIG_SLOT == 0 && allocation <= FB_ALIOTH_BIG_SLOT - page;
 }
 
 #endif
