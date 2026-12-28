@@ -212,7 +212,7 @@ public:
     void setProfileDraws(bool on) { profileDraws_ = on; }
     // The pass log lists programs without adding per-draw idle waits.
     // Start before recording, read after successful completion.
-    void enablePassLog(uint32_t width, uint32_t height);
+    void enablePassLog(uint32_t width, uint32_t height, bool summary = false);
     void logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const char*, void*), void* context) const;
     std::vector<DrawTime> drawTimes() const;
     // render::Options::gmem for this buffer's draws besides each draw's own (both must allow it): the C API's switch
@@ -323,7 +323,8 @@ private:
         uint64_t selection;
         char name[49];
     };
-    bool passLog_ = false, passLogOverflow_ = false;
+    bool passLog_ = false, passLogOverflow_ = false, jobSummary_ = false;
+    void logJob(uint32_t minUs, int (*emit)(const char*, void*), void* context) const;
     uint32_t logWidth_ = 0, logHeight_ = 0;
     std::vector<PassDraw> logDraws_;
     void recordPassDraw(const Program&, const RenderPass&, const Draw&);

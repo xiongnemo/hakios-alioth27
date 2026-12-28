@@ -531,15 +531,79 @@ void CommandBuffer::stampEnd() {
     stamp(uint32_t(2 * (profiled_.size() - 1) + 1));
 }
 
-void CommandBuffer::enablePassLog(uint32_t width, uint32_t height) {
+void CommandBuffer::enablePassLog(uint32_t width, uint32_t height, bool summary) {
+    jobSummary_ = summary;
     if (!counterPair_) setProfile(true);
     passLog_ = counterPair_;
     logWidth_ = width;
     logHeight_ = height;
 }
 
+// One line per completed command buffer. Keep the counter arithmetic in ticks.
+// Pass timings can leave gaps at either end and between passes. A truncated
+// or overlapping profile has no valid decomposition and must say so.
+void CommandBuffer::logJob(uint32_t minUs, int (*emit)(const char*, void*), void* context) const {
+    const auto* ticks = static_cast<const uint64_t*>(profileStamps_->contents());
+    const uint64_t start = ticks[2 * kMaxProfiled], end = ticks[2 * kMaxProfiled + 1];
+    if (!start || end <= start || end - start < (uint64_t(minUs) * 96 + 4) / 5) return;
+    const size_t n = profiled_.size();
+    size_t top[3] = {n, n, n};
+    uint64_t sum = 0, prev = start;
+    const char* bad = passLogOverflow_ ? "overflow" : n == 0 ? "empty" : nullptr;
+    auto duration = [&](size_t i) { return ticks[2*i + 1] - ticks[2*i]; };
+    for (size_t i = 0; !bad && i < n; ++i) {
+        const uint64_t a = ticks[2*i], b = ticks[2*i+1];
+        if (a < prev || b <= a || b > end) {
+            bad = "timestamps";
+            break;
+        }
+        sum += b - a;
+        prev = b;
+        // Keep earlier passes first for equal durations.
+        for (size_t j = 0; j < 3; ++j) {
+            if (top[j] != n && duration(top[j]) >= b - a) continue;
+            for (size_t k = 2; k > j; --k) top[k] = top[k-1];
+            top[j] = i;
+            break;
+        }
+    }
+    char line[456];
+    int used = snprintf(line, sizeof(line), "joblog: f=%u cb=%llu-%llu n=%zu",
+                        fence_, (unsigned long long)start, (unsigned long long)end, n);
+    if (used < 0 || size_t(used) >= sizeof(line)) return;
+    if (bad) {
+        snprintf(line + used, sizeof(line) - used, " incomplete=%s", bad);
+        emit(line, context);
+        return;
+    }
+    int len = snprintf(line + used, sizeof(line) - used, " sum=%llu gaps=%llu",
+                       (unsigned long long)sum, (unsigned long long)(end - start - sum));
+    if (len < 0 || size_t(len) >= sizeof(line) - used) return;
+    used += len;
+    for (size_t i : top) {
+        if (i == n) break;
+        const PassTime& p = profiled_[i];
+        const char route = p.kind == kPassClear ? 'C' : p.kind == kPassCopy ? 'B' : p.kind == kPassDispatch ? 'K' :
+                           p.tiles ? 'G' : p.sysmemWhy.find("its like weighed ") == 0 ? 'H' : 'S';
+        len = snprintf(line + used, sizeof(line) - used, " p=%zu@%llu+%llu/%c/%ux%u/%u/%u/%u",
+                       i, (unsigned long long)(ticks[2*i] - start), (unsigned long long)duration(i),
+                       route, p.width, p.height, p.draws, p.fetches, p.tiles);
+        if (len < 0 || size_t(len) >= sizeof(line) - used) return;
+        used += len;
+    }
+    for (const auto& d : logDraws_) {
+        if (d.pass == top[0] && d.index == 0) {
+            len = snprintf(line + used, sizeof(line) - used, " first=%s/%uw", d.name, d.fsWords);
+            if (len < 0 || size_t(len) >= sizeof(line) - used) line[used] = 0;
+            break;
+        }
+    }
+    emit(line, context);
+}
+
 void CommandBuffer::logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const char*, void*), void* context) const {
     if (status() != kCompleted || !passLog_ || !emit || !profileStamps_ || !fence_) return;
+    if (jobSummary_) return logJob(minUs, emit, context);
     const auto* ticks = static_cast<const uint64_t*>(profileStamps_->contents());
     const uint64_t start = ticks[2 * kMaxProfiled], end = ticks[2 * kMaxProfiled + 1];
     if (!start || end <= start) return;

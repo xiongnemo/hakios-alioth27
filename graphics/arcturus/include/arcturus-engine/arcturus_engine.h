@@ -677,6 +677,8 @@ void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb *cb, int on);
  * or draw count mean no filter on that field. At successful completion,
  * emit one bounded line per match until emit returns zero. No draw waits. */
 void arcturus_engine_cb_enable_pass_log(arcturus_engine_cb *cb, unsigned width, unsigned height);
+/* One compact line per GPU job. min_us filters the whole job. */
+void arcturus_engine_cb_enable_job_log(arcturus_engine_cb *cb);
 /* Diagnostic selection for the next draw alone. Pipeline and variant
  * are process-local ordinal numbers. No key or shader data is logged. */
 void arcturus_engine_cb_note_selection(arcturus_engine_cb *cb, unsigned pipeline, unsigned variant, char decision);

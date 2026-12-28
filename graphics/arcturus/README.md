@@ -298,6 +298,21 @@ pass types. The minimum duration is 15 ms by default and 0 includes every valid 
 Each process writes at most `metal_passlog_n` matching passes (default 16, range 0–32). Use `metal_fps`
 for additional summaries if needed. Leave `metal_fps=draws` off to avoid its per-draw waits.
 
+Use one line per heavy command buffer to see how much work falls outside its longest pass.
+
+```text
+metal_passlog=backboardd metal_passlog_summary=1 metal_passlog_after=150 metal_passlog_ms=6 metal_passlog_n=160
+```
+
+Summary mode takes no size, draw-count or specialization filter. Its duration threshold applies to the
+whole stream. The line limit is 384. Each `joblog:` line carries `f`, `cb`, the recorded pass count `n`,
+the `sum` of the pass durations and the remaining `gaps` in 19.2 MHz ticks. The three longest passes
+appear in descending order as `p=index@offset+duration/route/WxH/draws/fetches/tiles`. Offsets are
+relative to `cb` start. Routes are G (GMEM), H (sysmem by low draw history), S (other sysmem), B (copy),
+C (clear), K (dispatch). `first` identifies the first draw of the longest pass when recorded. Its
+name alone cannot identify the most expensive draw. Exclude `incomplete` lines from comparisons.
+`gpu_log=1 gpu_log_owner=1 gpu_log_hz=1` add the per-fence kernel evidence.
+
 Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
 `cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
 Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.

@@ -4746,7 +4746,7 @@ void CommandBuffer::useAttachments(const RenderPass& pass) {
 void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pass, const Draw& d) {
     if (profiled_.empty() || passLogOverflow_ || logDraws_.size() >= 128) return;
     const auto& p = profiled_.back();
-    if (p.draws >= 16 || (logWidth_ && p.width != logWidth_) || (logHeight_ && p.height != logHeight_)) return;
+    if (p.draws >= (jobSummary_ ? 1u : 16u) || (logWidth_ && p.width != logWidth_) || (logHeight_ && p.height != logHeight_)) return;
     uint32_t area[4];
     PassDraw entry{};
     entry.pass = uint32_t(profiled_.size() - 1);

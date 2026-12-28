@@ -3258,6 +3258,62 @@ TEST(a_command_buffer_counts_its_passes_and_draws) {
     CHECK_EQ(c.dispatches, 0u);
 }
 
+// The fake increments CP_ALWAYS_ON_COUNTER once per stamp. Equal times
+// exercise stable ranking. Overflow reuses a pair and cannot be attributed.
+TEST(job_log_counts_all_passes_and_separates_the_unstamped_ticks) {
+    Rig r;
+    auto t = target(r), u = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    auto collect = [](const char* line, void* ptr) {
+        static_cast<std::vector<std::string>*>(ptr)->emplace_back(line);
+        return 1;
+    };
+    size_t baseline = 0;
+    for (unsigned mode : {0u, 1u, 2u}) {
+        auto cb = r.queue->commandBuffer();
+        cb->setProfile(true);
+        cb->setGmem(false);
+        if (mode) cb->enablePassLog(0, 0, true);
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}));
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
+        unsigned copies = mode == 2 ? CommandBuffer::kMaxProfiled : 3;
+        for (unsigned i = 0; i < copies; ++i)
+            CHECK(cb->blit(*t, 0, render::BlitRect{0, 0, 16, 16}, *u, 0, render::BlitRect{0, 0, 16, 16}, false));
+        std::vector<std::string> lines;
+        cb->logPasses(0, 0, collect, &lines);
+        CHECK(lines.empty());
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (!mode) baseline = cb->streamWords();
+        if (mode == 1) CHECK_EQ(cb->streamWords(), baseline);
+        cb->logPasses(10, 0, collect, &lines);
+        CHECK(lines.empty());
+        cb->logPasses(0, 0, collect, &lines);
+        CHECK_EQ(lines.size(), mode ? size_t(1) : size_t(0));
+        if (lines.empty()) continue;
+        const auto& line = lines.front();
+        CHECK(line.size() < 456 && line.find('\n') == std::string::npos);
+        if (mode == 2) {
+            CHECK(line.find("incomplete=overflow") != std::string::npos);
+            CHECK(line.find(" sum=") == std::string::npos);
+            continue;
+        }
+        unsigned f = 0;
+        unsigned long long s = 0, e = 0;
+        CHECK_EQ(sscanf(line.c_str(), "joblog: f=%u cb=%llu-%llu", &f, &s, &e), 3);
+        CHECK_EQ(f, cb->fenceNumber());
+        CHECK(s && e == s + 9);
+        CHECK(line.find(" n=4 sum=4 gaps=5 p=0@1+1/S/64x64/2/0/0") != std::string::npos);
+        CHECK(line.find(" p=1@3+1/B/16x16/0/0/0 p=2@5+1/B/16x16/0/0/0") != std::string::npos);
+        CHECK(line.find(" p=3@") == std::string::npos);
+        CHECK(line.find(" first=tri_flat/") != std::string::npos);
+        CHECK(cb->drawTimes().empty());
+    }
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 // Logging a sysmem or tiled draw must leave a normally profiled stream
 // unchanged. A fake CP advances one tick per counter store.
 TEST(pass_log_reports_a_fence_and_complete_intervals_without_draw_waits) {
