@@ -555,6 +555,7 @@ void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
     // Past the stamp limit later tails can reuse the last pair. Never
     // attribute that slot to a particular pass in the interval log.
     if (passLog_ && profiled_.size() == kMaxProfiled) passLogOverflow_ = true;
+    if (cost_ && profiled_.size() == kMaxProfiled) cost_->overflow = true;
     if (!(profile_ || tuning_) || profiled_.size() >= kMaxProfiled) return;
     { PassTime t{}; t.kind = kind, t.width = width, t.height = height; profiled_.push_back(std::move(t)); }
     stamp(uint32_t(2 * (profiled_.size() - 1)));
@@ -772,6 +773,26 @@ void CommandBuffer::enableSubmitCost() {
 
 void CommandBuffer::beginSubmitCost() {
     if (cost_) cost_->at[SubmitCost::Start] = queue_.gpu().transport().nowNs();
+}
+
+bool CommandBuffer::logSubmitPasses(void (*emit)(const char*)) const {
+    if (!cost_ || !emit || !fence_ || status() != kCompleted || cost_->overflow || !profileStamps_ || profiled_.empty())
+        return false;
+    const auto* t = static_cast<const uint64_t*>(profileStamps_->contents());
+    for (size_t i = 0; i < profiled_.size(); ++i) {
+        const auto& p = profiled_[i];
+        const auto& m = cost_->passes[i];
+        // Read only stamps already emitted by the profiler. Index i is
+        // zero-based. In src the bit i names the writer of a bound input.
+        const uint64_t a = t[2*i], b = t[2*i+1];
+        char line[192];
+        snprintf(line, sizeof(line), "edP: q=%u p=%zu/%zu k=%u %ux%u d=%u f=%u t=%u us=%u fs=%u prev=%u src=%llx ls=%u%u x=%x end=%x!",
+                 fence_, i, profiled_.size(), unsigned(p.kind), p.width, p.height, p.draws, p.fetches, p.tiles,
+                 a && b > a ? unsigned((b-a) / 19.2 + 0.5) : 0, m.largestFS, m.previous,
+                 (unsigned long long)m.sampled, m.load, m.store, m.extra, m.tail);
+        emit(line);
+    }
+    return true;
 }
 
 void CommandBuffer::logSubmitCost(void (*emit)(const char*)) const {

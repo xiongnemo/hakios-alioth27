@@ -3658,6 +3658,57 @@ TEST(pass_cost_ranks_late_draws_without_changing_streams_or_waits) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+TEST(submit_trace_tags_colour_reuse_sampler_dependencies_and_real_tails_without_extra_gpu_work) {
+    Rig r;
+    auto a = target(r), b = target(r);
+    Sampler sampler = nearestClamp();
+    Bindings fs;
+    fs.textures = {a.get()};
+    fs.samplers = {&sampler};
+    static std::vector<std::string> lines;
+    auto emit = [](const char* text) { lines.emplace_back(text); };
+    size_t baseline = 0;
+    for (unsigned mode : {0u, 1u, 2u}) {
+        lines.clear();
+        auto cb = r.queue->commandBuffer();
+        cb->setProfile(true);
+        cb->setGmem(false);
+        if (mode) cb->enableSubmitCost();
+        RenderPass pass;
+        pass.color0 = a.get();
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), {}, {}));
+        pass.color0 = b.get();
+        CHECK(cb->draw(texProgram(), pass, wholeDraw(6), {}, fs));
+        pass.color0 = a.get();
+        pass.load = LoadAction::kClear;
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), {}, {}));
+        if (mode == 2) {
+            for (unsigned i = 0; i < CommandBuffer::kMaxProfiled; ++i)
+                CHECK(cb->blit(*a, 0, render::BlitRect{0,0,16,16}, *b, 0, render::BlitRect{0,0,16,16}, false));
+        }
+        CHECK(!cb->logSubmitPasses(emit));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (mode == 0) baseline = cb->streamWords();
+        if (mode != 1) {
+            CHECK(!cb->logSubmitPasses(emit));
+            CHECK(lines.empty());
+            continue;
+        }
+        CHECK_EQ(cb->streamWords(), baseline);
+        CHECK(cb->logSubmitPasses(emit));
+        CHECK_EQ(lines.size(), 3u);
+        if (lines.size() != 3) continue;
+        CHECK(lines[0].find(" p=0/3 k=0 64x64 d=1") != std::string::npos);
+        CHECK(lines[0].find(" prev=0 src=0 ls=11 x=0 end=3!") != std::string::npos);
+        CHECK(lines[1].find(" prev=0 src=1 ls=11 x=0 end=3!") != std::string::npos);
+        CHECK(lines[2].find(" prev=1 src=0 ls=21 x=0 end=7!") != std::string::npos);
+        CHECK(cb->drawTimes().empty());
+    }
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 TEST(pass_cost_counts_sampled_slots_and_only_final_tile_operations) {
     Rig r;
     r.fake->addSurface(7, 64, 64, 256, 0x42475241u);

@@ -4595,6 +4595,20 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->kind = kind;
         open_->ordinal = ordinal;
         open_->tuneIdx = tuneIdx;
+        if (cost_ && tuneIdx < kMaxProfiled) {
+            auto& m = cost_->passes[tuneIdx];
+            if (pass.color0) {
+                m.handle = pass.color0->buffer()->bo().handle();
+                m.previous = cost_->producer(tuneIdx, m.handle);
+            }
+            m.load = unsigned(pass.load);
+            m.store = unsigned(pass.store);
+            // x: 1 more resources than one simple colour target, 2 buffer writes,
+            // 4 visibility, 8 input without a local colour producer, 16 self-alias.
+            if (!pass.color0 || pass.color0->samples() > 1 || pass.depth || pass.stencil || pass.resolve ||
+                pass.slice || pass.level) m.extra |= 1;
+            for (const auto& color : pass.more) if (color.texture || color.resolve) m.extra |= 1;
+        }
         open_->promoted = promoted;
         // (draw-state groups for a pass of several tiles: a tile or two reads every draw anyway, and the groups cost the
         // processor here what the deduplication does. Not a multisample one: Maps' 4x pass draws layers that reach
@@ -4721,6 +4735,20 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     }
     if (d.visibilityMode != 0 && d.visibility != nullptr) {
         use(*d.visibility, true);   // the result word is written; the command buffer keeps the buffer until it is
+    }
+    if (cost_ && open_->tuneIdx < kMaxProfiled) {
+        auto& m = cost_->passes[open_->tuneIdx];
+        if (d.visibilityMode) m.extra |= 4;
+        m.largestFS = std::max(m.largestFS, uint32_t(program.fs.k.numWords));
+        for (const Bindings* stage : {vsb, fsb}) {
+            for (const Texture* input : stage->textures) if (input) {
+                const uint32_t h = input->buffer()->bo().handle();
+                if (h == m.handle) m.extra |= 16;
+                const uint32_t prior = cost_->producer(open_->tuneIdx, h);
+                if (prior) m.sampled |= uint64_t(1) << (prior - 1);
+                else m.extra |= 8;
+            }
+        }
     }
     // both stages' sampled textures: read, and alive until the GPU is done (the descriptors in the table point at them)
     for (const Bindings* b : {vsb, fsb}) {
@@ -5239,6 +5267,13 @@ void CommandBuffer::closePass(bool flushCache) {
     }
     const bool deferEnd = !flushCache && !open_->wroteSsbo && open_->pass.depth == nullptr && open_->pass.stencil == nullptr &&
                           open_->options.tailCcuFlush && !open_->options.tailRbDone && !open_->options.tailDepthFlush;
+    if (cost_ && open_->tuneIdx < kMaxProfiled) {
+        auto& m = cost_->passes[open_->tuneIdx];
+        if (open_->wroteSsbo || open_->bufferStores) m.extra |= 2;
+        // Outer pass tail only. GMEM also has its tile loads, stores and waits.
+        m.tail = deferEnd ? 8u : 1u | (open_->options.tailCcuFlush ? 2u : 0u) |
+                                 (open_->options.tailCacheFlush && (flushCache || open_->wroteSsbo) ? 4u : 0u);
+    }
     if (deferEnd) {
         if (!open_->gmem) {
             if (open_->pass.color0 != nullptr) dirtyCcu_.push_back(open_->pass.color0->buffer().get());

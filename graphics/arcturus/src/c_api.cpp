@@ -1389,6 +1389,12 @@ void arcturus_engine_cb_enable_submit_cost(arcturus_engine_cb* cb) {
 
 void arcturus_engine_cb_log_submit_cost(arcturus_engine_cb* cb, void (*emit)(const char*)) {
     cb->cb->logSubmitCost(emit);
+    // Bound the pass listing to one multi-pass frame per process. A
+    // shorter or overflowing frame does not spend this allowance.
+    static std::atomic<bool> taken{false};
+    if (cb->cb->submitCost() && cb->cb->counts().passes >= 32 && !taken.exchange(true)) {
+        if (!cb->cb->logSubmitPasses(emit)) taken.store(false);
+    }
 }
 
 void arcturus_engine_cb_set_profile(arcturus_engine_cb* cb, int on) {

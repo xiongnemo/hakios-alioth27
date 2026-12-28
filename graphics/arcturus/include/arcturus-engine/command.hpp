@@ -226,6 +226,19 @@ public:
     struct SubmitCost {
         enum Point { Start, Prepare, EndPass, SplitIB, GetBo, Copy, QueueLock, Faults, Pack, Call, Publish, Count };
         int64_t at[Count] = {};
+        // A diagnostic of texture flow, not a liveness proof. Preserve no
+        // texture pointers. Only pass indices and bitsets leave this buffer.
+        struct Pass {
+            uint64_t sampled = 0;
+            uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
+            uint32_t largestFS = 0, load = 0, store = 0;
+        } passes[kMaxProfiled];
+        bool overflow = false;
+        uint32_t producer(size_t before, uint32_t handle) const {
+            for (size_t i = before; i; --i)
+                if (passes[i - 1].handle == handle) return uint32_t(i);
+            return 0;
+        }
         bool valid() const {
             if (!at[Start]) return false;
             for (unsigned i = 1; i < Count; ++i) if (at[i] < at[i - 1]) return false;
@@ -238,6 +251,8 @@ public:
     void enableSubmitCost();
     void beginSubmitCost();
     void logSubmitCost(void (*emit)(const char*)) const;
+    // Log one sample via the completion thread, if all passes fit.
+    bool logSubmitPasses(void (*emit)(const char*)) const;
     const SubmitCost* submitCost() const { return cost_.get(); }
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which
