@@ -356,6 +356,9 @@ export BENCH_BOARD=alioth BENCH_DEFCONFIG=alioth
 BENCH_SECS=0 ./bench run                        # iOS; hold the power key for ten seconds to go back to Android
 ```
 
+From Windows, `./bench` being for Linux and macOS: `scripts/ram-package.py OUT --board alioth --defconfig alioth --kernel FILE`
+makes a folder with `start.bat`, which does the same with Google's adb and fastboot (rehearsed, not tried with a phone yet).
+
 [`alioth_defconfig`](../../../configs/alioth_defconfig) has what is on from day to day, each argument with its reason. For
 one run something else is asked for with `BENCH_CMDLINE`, e.g. `BENCH_CMDLINE="alioth_panel=0"` for 60 Hz. Everything is in
 RAM: settings, notes and applications are gone after a restart. The runs this page speaks of were started by a script of ours

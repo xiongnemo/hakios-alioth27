@@ -241,6 +241,7 @@ F:	arch/arm64/boot/mkpayload.py
 F:	arch/arm64/boot/mkidentity.py
 F:	tools/identity.py
 T:	workbench/image_test.py
+T:	workbench/ram_package_test.py
 T:	workbench/mkboot_test.py
 T:	workbench/identity_test.py
 T:	workbench/loader_test.c

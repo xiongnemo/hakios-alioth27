@@ -6,6 +6,7 @@ starting something new, making a release. The tools the builds and the checks ru
 | Script | What it does |
 | --- | --- |
 | `package.sh` | Builds the selected components and runs the packaging tool for the requested device. |
+| `ram-package.py OUT --board NAME --defconfig NAME` | A folder that starts iOS on the phone from Windows, all in its RAM: the images and `start.bat` (`ram-start.ps1`), which does what `./bench` does. For its maker's own phone: Apple's files and the phone's firmware are in it. |
 | `setup-ubuntu.sh [--check] [WHAT...]` | Installs, or only looks for, what the repository needs of an Ubuntu machine, by what it is for: `check`, `kernel`, `loader`, `qemu`, `phone`. |
 | `setup-macos.sh [--check|--install]` | Checks the Xcode SDK and Homebrew tools for a native macOS kernel build; `--install` adds missing Homebrew packages. |
 | `tests-for.py FILE...`, `tests-for.py --changed [REF]` | What to run after changing a file: its parts of `MAINTAINERS`, their tests (each with the command that runs it alone) and documents; `--run` runs them and says which passed. |
