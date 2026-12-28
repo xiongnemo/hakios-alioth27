@@ -692,7 +692,7 @@ struct BlitRect {
 
 // Buffer transfers select exactly one plane of a combined depth/stencil texture.
 // Ordinary texture copies select both planes and use neither plane as a colour format.
-enum class BlitPlane : uint8_t { kAll, kDepth, kStencil };
+enum class BlitPlane : uint8_t { kAll, kDepth, kStencil, kDepthSample0 };
 
 // The 2D engine's copy, a pass of its own: rectangle S of SRC's mip level SL into rectangle D of DST's level DL, the two
 // of one pixel format (the sRGB pair counts as one), through turnip's r2d path (r2d_setup_common, r2d_src, r2d_dst,

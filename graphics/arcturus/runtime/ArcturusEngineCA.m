@@ -2339,6 +2339,7 @@ struct hm_spec_note {
 	struct arcturus_engine_render_pass _pass;
 	ArcturusTexture *_colorTexture;
 	MTLRenderPassDescriptor *_descriptor;       /* copied: its resolves are read at -endEncoding */
+	MTLRenderPassDepthAttachmentDescriptor *_depthResolve;   /* borrowed from _descriptor */
 	NSMutableArray *_subs;                      /* NSValue (pointer) of each sub-encoder's arcturus_engine_cb, in creation order */
 	NSLock *_lock;
 }
@@ -2386,6 +2387,7 @@ struct hm_spec_note {
 	ArcturusTexture *_colorTexture;          /* colour attachment 0, retained until the encoder goes */
 	ArcturusTexture *_resolveFrom[8], *_resolveTo[8];   /* each colour attachment's samples and its resolveTexture, retained */
 	unsigned _resolveLevel[8];
+	MTLRenderPassDepthAttachmentDescriptor *_depthResolve;   /* serial pass snapshot, nil on a parallel child */
 	BOOL _resolving[8];                         /* the store action resolves (2, 3, or Unknown with a resolveTexture): at -endEncoding */
 	struct arcturus_engine_render_pass _pass;      /* its hakios texture, load and store actions, clear colour */
 	ArcturusRenderPipelineState *_pipeline;
@@ -3973,7 +3975,7 @@ hm_install_dynamic_stride(void)
 
 static bool hm_apple3;
 
-bool
+static bool
 hm_apple3_enabled(void)
 {
 	return hm_apple3;
@@ -8363,6 +8365,78 @@ hm_touch_lat_on(void)
  * MTLTextureImplementation -- declared by ArcturusTexture at +load for exactly this. NO: *why says what, and the pass
  * is not begun.
  */
+
+static BOOL
+hm_resolves_depth(MTLStoreAction a)
+{
+	return a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve;
+}
+
+static BOOL
+hm_needs_depth_resolve(MTLRenderPassDepthAttachmentDescriptor *a)
+{
+	return hm_resolves_depth([a storeAction]) || ([a storeAction] == MTLStoreActionUnknown && [a resolveTexture] != nil);
+}
+
+/* Keep a backed depth image through the last draw. Its Store also rules out a
+ * GMEM pass that can discard the samples before the separate R2D resolve. */
+static BOOL
+hm_check_depth_resolve(MTLRenderPassDescriptor *d, id device, char *why, size_t size)
+{
+	MTLRenderPassDepthAttachmentDescriptor *a = [d depthAttachment];
+	id<MTLTexture> from = [a texture], to = [a resolveTexture];
+
+	if (!hm_apple3_enabled()) {
+		snprintf(why, size, "depth resolve is disabled");
+		return NO;
+	}
+	if (![from isKindOfClass:[ArcturusTexture class]] || ![to isKindOfClass:[ArcturusTexture class]] ||
+	    [from device] != device || [to device] != device || [(ArcturusTexture *)from hakiosMemoryless] || [(ArcturusTexture *)to hakiosMemoryless] ||
+	    [from pixelFormat] != MTLPixelFormatDepth32Float || [to pixelFormat] != MTLPixelFormatDepth32Float ||
+	    [from textureType] != MTLTextureType2DMultisample || [to textureType] != MTLTextureType2D ||
+	    [from sampleCount] != 4 || [to sampleCount] != 1 || [from mipmapLevelCount] != 1 || [to mipmapLevelCount] != 1 ||
+	    !([from usage] & MTLTextureUsageRenderTarget) || !([to usage] & MTLTextureUsageRenderTarget) ||
+	    [from width] != [to width] || [from height] != [to height] ||
+	    ([d renderTargetWidth] && [d renderTargetWidth] != [from width]) || ([d renderTargetHeight] && [d renderTargetHeight] != [from height]) ||
+	    [a level] || [a slice] || [a depthPlane] || [a resolveLevel] || [a resolveSlice] || [a resolveDepthPlane] ||
+	    [a depthResolveFilter] != MTLMultisampleDepthResolveFilterSample0 || [a storeActionOptions] || [d getSamplePositions:NULL count:0]) {
+		snprintf(why, size, "depth resolve needs whole equal backed D32F render targets, 4x to 1x, standard positions and Sample0");
+		return NO;
+	}
+	return YES;
+}
+
+/* An Unknown store can be cancelled by Store or DontCare. Keep the pass in
+ * sysmem in all cases because a late change can follow any number of draws. */
+static BOOL
+hm_set_depth_resolve(arcturus_engine_cb *cb, MTLRenderPassDepthAttachmentDescriptor *a, MTLStoreAction action)
+{
+	if (!a && !hm_resolves_depth(action)) return NO;
+	if (!a || !(hm_resolves_depth(action) || action == MTLStoreActionDontCare || action == MTLStoreActionStore))
+		arcturus_engine_cb_fail(cb, "invalid depth resolve action or no validated resolve target");
+	else
+		[a setStoreAction:action];
+	return YES;
+}
+
+static void
+hm_end_depth_resolve(arcturus_engine_cb *cb, MTLRenderPassDepthAttachmentDescriptor *a)
+{
+	if (!a || arcturus_engine_cb_error(cb)[0]) return;
+	if ([a storeAction] == MTLStoreActionUnknown) {
+		arcturus_engine_cb_fail(cb, "depth resolve store action left undecided");
+		return;
+	}
+	if (!hm_resolves_depth([a storeAction])) return;
+	if (arcturus_engine_cb_resolve_depth_sample0(cb, [(ArcturusTexture *)[a texture] hakiosTexture],
+	                                           [(ArcturusTexture *)[a resolveTexture] hakiosTexture]) != 0) {
+		arcturus_engine_cb_fail(cb, arcturus_engine_error());
+		return;
+	}
+	static dispatch_once_t first;
+	dispatch_once(&first, ^{ hm_print("encoded depth resolve D32F 4x to 1x Sample0\n"); });
+}
+
 /* A colour attachment's store action as the core takes it, and its resolve: a texture of one sample, the attachment's
  * size. MultisampleResolve (2) and StoreAndMultisampleResolve (3) are the core's (the pass's RESOLVE[i]): in tiles the
  * store averages the bin's samples into the resolveTexture and keeps the samples only for 3 -- Maps' 4x pass never
@@ -8420,7 +8494,7 @@ hm_zero_discarded_aux(struct arcturus_engine_render_pass *pass)
 }
 
 static BOOL
-hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pass *pass, ArcturusTexture **texture, char *why, size_t size)
+hm_read_render_pass(MTLRenderPassDescriptor *d, id device, struct arcturus_engine_render_pass *pass, ArcturusTexture **texture, char *why, size_t size)
 {
 	MTLRenderPassColorAttachmentDescriptor *c0;
 	id t0, depth, stencil;
@@ -8432,6 +8506,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 		snprintf(why, size, "the pass descriptor is %s, not an MTLRenderPassDescriptor", d != nil ? class_getName(object_getClass(d)) : "nil");
 		return NO;
 	}
+	if (hm_needs_depth_resolve([d depthAttachment]) && !hm_check_depth_resolve(d, device, why, size)) return NO;
 	c0 = [[d colorAttachments] objectAtIndexedSubscript:0];
 	t0 = c0 != nil ? [c0 texture] : nil;   /* nil: a pass of depth alone, or one whose first target is a later index */
 	/* the targets past 0, read as attachment 0 is (arcturus-engine draws into the ones the function writes and clears the
@@ -8603,7 +8678,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct arcturus_engine_render_pa
 		pass->depth_level = (unsigned)[da level];   /* the core refuses one past the texture's */
 		pass->depth_slice = (unsigned)[da slice];   /* a depth 2D array's layer (a shadow cascade); the core refuses one past them */
 		pass->depth_load_action = (unsigned)[da loadAction];
-		pass->depth_store_action = [da storeAction] == MTLStoreActionUnknown ? (unsigned)MTLStoreActionStore : (unsigned)[da storeAction];
+		pass->depth_store_action = [da storeAction] == MTLStoreActionUnknown || hm_resolves_depth([da storeAction]) ? (unsigned)MTLStoreActionStore : (unsigned)[da storeAction];
 		/* (a memoryless depth is not kept past its pass, whatever its store action: in tiles it lives in its bin alone) */
 		if ([(ArcturusTexture *)depth hakiosMemoryless] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
 		pass->clear_depth = [da clearDepth];
@@ -8757,9 +8832,12 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 	ArcturusTexture *texture = nil;
 	char why[256];
 
-	if (!hm_read_render_pass(descriptor, &pass, &texture, why, sizeof(why))) {
+	if (!hm_read_render_pass(descriptor, [self device], &pass, &texture, why, sizeof(why))) {
 		hm_print("refused: a render pass: %s; the command buffer is failed and no encoder is returned\n", why);
-		arcturus_engine_cb_refuse(_cb, why);
+		if ([descriptor isKindOfClass:[MTLRenderPassDescriptor class]] && hm_needs_depth_resolve([descriptor depthAttachment]))
+			arcturus_engine_cb_fail(_cb, why);
+		else
+			arcturus_engine_cb_refuse(_cb, why);
 		return nil;
 	}
 	{
@@ -8780,9 +8858,12 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 	ArcturusTexture *texture = nil;
 	char why[256];
 
-	if (!hm_read_render_pass(descriptor, &pass, &texture, why, sizeof(why))) {
+	if (!hm_read_render_pass(descriptor, [self device], &pass, &texture, why, sizeof(why))) {
 		hm_print("refused: a parallel render pass: %s; the command buffer is failed and no encoder is returned\n", why);
-		arcturus_engine_cb_refuse(_cb, why);
+		if ([descriptor isKindOfClass:[MTLRenderPassDescriptor class]] && hm_needs_depth_resolve([descriptor depthAttachment]))
+			arcturus_engine_cb_fail(_cb, why);
+		else
+			arcturus_engine_cb_refuse(_cb, why);
 		return nil;
 	}
 	hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
@@ -12262,6 +12343,10 @@ hm_prewarm_start(void)
 
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor
 {
+	if (hm_needs_depth_resolve([descriptor depthAttachment])) {
+		_depthResolve = [[descriptor depthAttachment] copy];
+		if (!_depthResolve) arcturus_engine_cb_fail([self hakiosCb], "could not snapshot depth resolve");
+	}
 	for (NSUInteger i = 0; i < 8; i++) {
 		MTLRenderPassColorAttachmentDescriptor *c = [[descriptor colorAttachments] objectAtIndexedSubscript:i];
 		MTLStoreAction a = [c storeAction];
@@ -12284,6 +12369,7 @@ hm_prewarm_start(void)
 		[_resolveFrom[i] release];
 		[_resolveTo[i] release];
 	}
+	[_depthResolve release];
 	[_colorTexture release];
 	[_pipeline release];
 	for (unsigned i = 0; i < HM_MAX_BUFFERS; i++) {
@@ -12821,6 +12907,7 @@ hm_prewarm_start(void)
 		static unsigned told;
 		if (told++ < 3) hm_print("fps: ... -setDepthStoreAction:%lu\n", (unsigned long)action);
 	}
+	if (hm_set_depth_resolve([self hakiosCb], _depthResolve, action)) return;
 	if (_pass.depth == NULL) {
 		HM_ONCE("a depth store action (%lu) was set on a pass with no depth attachment; nothing to store\n", (unsigned long)action);
 		return;
@@ -12848,6 +12935,10 @@ hm_prewarm_start(void)
 
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options
 {
+	if (_depthResolve) {
+		if (options) arcturus_engine_cb_fail([self hakiosCb], "unsupported depth resolve options");
+		return;
+	}
 	HM_ONCE("depth store action options %#lx on a pass with no depth attachment\n", (unsigned long)options);
 }
 
@@ -13768,6 +13859,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 			arcturus_engine_cb_refuse([self hakiosCb], arcturus_engine_error());
 		}
 	}
+	if (_depthResolve) hm_end_depth_resolve([self hakiosCb], _depthResolve);
 	if (hm_shots != 0 && ![_commandBuffer hakiosShotDraws] && arcturus_engine_cb_error([self hakiosCb])[0] == '\0') {
 		struct hm_shot *shot = [_commandBuffer hakiosShot:&_shotEncoder];
 
@@ -13804,6 +13896,10 @@ HM_REFUSES_OUT_LOUD
 	_pass = *pass;
 	_colorTexture = [texture retain];
 	_descriptor = [descriptor copy];
+	if (hm_needs_depth_resolve([descriptor depthAttachment])) {
+		_depthResolve = [_descriptor depthAttachment];
+		if (!_depthResolve) arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer], "could not snapshot parallel depth resolve");
+	}
 	_subs = [[NSMutableArray alloc] init];
 	_lock = [[NSLock alloc] init];
 	return self;
@@ -13855,8 +13951,14 @@ HM_REFUSES_OUT_LOUD
 	if (index < 8) [[[_descriptor colorAttachments] objectAtIndexedSubscript:index] setStoreAction:action];
 }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)options atIndex:(NSUInteger)index { (void)options; (void)index; }
-- (void)setDepthStoreAction:(MTLStoreAction)action { (void)action; }
-- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
+- (void)setDepthStoreAction:(MTLStoreAction)action
+{
+	hm_set_depth_resolve([_commandBuffer hakiosCommandBuffer], _depthResolve, action);
+}
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options
+{
+	if (_depthResolve && options) arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer], "unsupported parallel depth resolve options");
+}
 - (void)setStencilStoreAction:(MTLStoreAction)action { (void)action; }
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options { (void)options; }
 
@@ -13897,6 +13999,7 @@ HM_REFUSES_OUT_LOUD
 			arcturus_engine_cb_refuse(cb, arcturus_engine_error());
 		}
 	}
+	hm_end_depth_resolve(cb, _depthResolve);
 	[super endEncoding];   /* MUST: the base class retains the command buffer and this is what releases it */
 }
 

@@ -2740,6 +2740,72 @@ TEST(only_a_stencil_plane_to_uint_buffer_rows_uses_the_tiled_2d_readback) {
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_INFO), sp2dSrcInfo(FMT6_8_UNORM, WZYX, false, false));
 }
 
+// FakeGpu models logical texels in rows. Check both the physical R2D state and
+// the selected values, including odd dimensions and padding on both planes.
+TEST(depth_sample_zero_uses_one_tiled_four_to_one_blit_without_averaging) {
+    using namespace a6xx;
+    Rig r;
+    TextureDesc desc;
+    desc.width = 73;
+    desc.height = 37;
+    desc.format = PixelFormat::kDepth32Float;
+    desc.type = TextureType::k2DMultisample;
+    desc.samples = 4;
+    desc.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto src = Texture::make(*r.gpu, desc, &why);
+    auto dst = target(r, 73, 37, 5, desc.format);
+    auto table = newBuffer(*r.gpu, render::kTableBytes, &why);
+    CHECK(src && dst && table);
+    if (!src || !dst || !table) return;
+    pm4::Stream stream;
+    const render::BlitRect all{0, 0, 73, 37};
+    auto encode = [&](render::BlitPlane plane, bool linear, render::BlitRect d) {
+        return render::encodeBlit(stream, *src, 0, all, *dst, 0, d, linear, table->gpuAddress(),
+                                  static_cast<uint8_t*>(table->contents()), &why, {}, plane);
+    };
+    const auto sample0 = render::BlitPlane::kDepthSample0;
+    CHECK(!encode(render::BlitPlane::kAll, false, all));
+    CHECK(!encode(sample0, true, all));
+    CHECK(!encode(sample0, false, {0, 0, 72, 37}));
+    CHECK(stream.words().empty());
+    CHECK(encode(sample0, false, all));
+    const auto info = lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_INFO);
+    CHECK_EQ((info & A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) >> A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, TILE6_3);
+    CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK, FMT6_32_FLOAT);
+    CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_SAMPLES__MASK, A6XX_SP_PS_2D_SRC_INFO_SAMPLES(MSAA_FOUR));
+    CHECK_EQ(info & (A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE | A6XX_SP_PS_2D_SRC_INFO_FILTER | A6XX_SP_PS_2D_SRC_INFO_FLAGS), 0u);
+    CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_INFO), rb2dDstInfo(FMT6_32_FLOAT, TILE6_3, WZYX, false));
+    CHECK_EQ(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_PITCH), sp2dSrcPitch(2048));
+    CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_PITCH), A6XX_RB_2D_DST_PITCH(512));
+    unsigned copies = 0;
+    for (size_t i = 0; i < stream.words().size();) {
+        const auto h = pm4::decode(stream.words()[i]);
+        copies += h.kind == pm4::Header::kCommand && h.opcode == CP_BLIT;
+        i += 1 + h.count;
+    }
+    CHECK_EQ(copies, 1u);
+    auto pixel = [](const Texture& t, unsigned x, unsigned y) {
+        return reinterpret_cast<float*>(static_cast<uint8_t*>(t.buffer()->contents()) + y * t.bytesPerRow()) + x * t.samples();
+    };
+    for (unsigned y = 0; y < 37; ++y) for (unsigned x = 0; x < 73; ++x) {
+        float* f = pixel(*src, x, y);
+        f[0] = 0.25f + float(y * 73 + x) / 8192.0f;
+        f[1] = 1;
+        f[2] = 0;
+        f[3] = 0.875f;
+    }
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->resolveDepthSample0(*src, *dst));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    unsigned bad = 0;
+    for (unsigned y = 0; y < 37; ++y) for (unsigned x = 0; x < 73; ++x)
+        bad += *pixel(*dst, x, y) != 0.25f + float(y * 73 + x) / 8192.0f;
+    CHECK_EQ(bad, 0u);
+}
+
 // A logical round trip cannot detect a pair of wrong but matching tilings. Inspect both R2D
 // commands independently, with dimensions chosen to give the two textures different pitches.
 TEST(d32s8_region_copy_uses_both_tiled_addresses_and_pitches) {

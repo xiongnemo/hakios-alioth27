@@ -121,3 +121,52 @@ TEST(stencil8_readback_rejects_short_rows_before_alignment) {
     CHECK(!hm_stencil_rows_fit(32, 32, 64, UINT64_MAX - 1, UINT64_MAX));
     CHECK(!hm_stencil_rows_fit(32, UINT64_MAX, 64, 0, UINT64_MAX));
 }
+
+TEST(depth_sample_zero_clear_lifetime_and_rejections) {
+    auto* gpu = arcturus_engine_open_fake();
+    auto* queue = arcturus_engine_queue_new(gpu);
+    auto* src = arcturus_engine_texture_new_multisample(gpu, 252, 73, 37, 4, 4);
+    auto* dst = arcturus_engine_texture_new(gpu, 2, 252, 73, 37, 5);
+    CHECK(src && dst);
+    if (src && dst) {
+        auto reject = [&](arcturus_engine_texture* from, arcturus_engine_texture* to) {
+            CHECK(from && to);
+            if (!from || !to) return;
+            auto* bad = arcturus_engine_cb_new(queue);
+            arcturus_engine_cb_skip_refused(bad, 1);
+            CHECK_EQ(arcturus_engine_cb_resolve_depth_sample0(bad, from, to), -1);
+            CHECK_EQ(arcturus_engine_cb_skipped(bad, nullptr), 0u);
+            CHECK(arcturus_engine_cb_error(bad)[0]);
+            arcturus_engine_cb_free(bad);
+        };
+        reject(src, src);
+        reject(dst, src);
+        auto* small = arcturus_engine_texture_new(gpu, 2, 252, 72, 37, 5);
+        reject(src, small);
+        arcturus_engine_texture_free(small);
+        for (unsigned format : {252u, 260u, 80u}) {
+            auto* in = arcturus_engine_texture_new_multisample(gpu, format, 73, 37, format == 252 ? 2 : 4, 4);
+            reject(in, dst);
+            arcturus_engine_texture_free(in);
+        }
+        auto* cb = arcturus_engine_cb_new(queue);
+        arcturus_engine_render_pass pass{};
+        pass.depth = src;
+        pass.depth_load_action = 2;
+        pass.depth_store_action = 1;
+        pass.clear_depth = 0.375;
+        CHECK_EQ(arcturus_engine_cb_clear(cb, &pass), 0);
+        CHECK_EQ(arcturus_engine_cb_resolve_depth_sample0(cb, src, dst), 0);
+        arcturus_engine_texture_free(src);
+        arcturus_engine_texture_free(dst);
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+        arcturus_engine_cb_free(cb);
+    } else {
+        arcturus_engine_texture_free(src);
+        arcturus_engine_texture_free(dst);
+    }
+    arcturus_engine_queue_free(queue);
+    arcturus_engine_close(gpu);
+}

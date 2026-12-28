@@ -3077,13 +3077,26 @@ static bool dsRect(const Texture& t, BlitRect r) {
 // TILE6_3 image at each end that is D32S8 and linear rows only at a buffer end. No UBWC flags.
 static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, const Texture& dst, BlitRect d,
                          uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane) {
-    const bool fromDs = dsAllocation(src), toDs = dsAllocation(dst);
+    const bool resolve = plane == BlitPlane::kDepthSample0;
+    if (resolve) {
+        auto wholeDepth = [](const Texture& t, BlitRect region) {
+            return t.format() == PixelFormat::kDepth32Float && (t.usage() & kTextureUsageRenderTarget) &&
+                   t.levels() == 1 && !t.overBufferRows() && !t.compressed() &&
+                   t.gpuAddress() == t.buffer()->gpuAddress() && t.gpuAddress() % 4096 == 0 &&
+                   !region.x && !region.y && region.w == t.width() && region.h == t.height() && dsRect(t, region);
+        };
+        if (!wholeDepth(src, s) || !wholeDepth(dst, d) || src.type() != TextureType::k2DMultisample || src.samples() != 4 ||
+            dst.type() != TextureType::k2D || dst.samples() != 1 || s.w != d.w || s.h != d.h || src.buffer() == dst.buffer()) {
+            return refuse(why, "sample-zero depth resolve needs two distinct whole, equally sized D32F render targets (4x to 1x)");
+        }
+    }
+    const bool fromDs = resolve || dsAllocation(src), toDs = resolve || dsAllocation(dst);
     auto rows = [&](const Texture& t) {
         return t.type() == TextureType::k2D && t.overBufferRows() &&
                ((plane == BlitPlane::kDepth && t.format() == PixelFormat::kR32Float) ||
                 (plane == BlitPlane::kStencil && t.format() == PixelFormat::kR8Uint));
     };
-    const bool pair = fromDs && toDs && plane == BlitPlane::kAll;
+    const bool pair = fromDs && toDs && (resolve || plane == BlitPlane::kAll);
     if ((!pair && !(fromDs && rows(dst)) && !(toDs && rows(src))) || src.buffer() == dst.buffer() ||
         !dsRect(src, s) || !dsRect(dst, d) || s.w != d.w || s.h != d.h) {
         return refuse(why, "a D32S8 copy needs distinct 2D single-sample, single-level images of the same region size "
@@ -3099,6 +3112,9 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
         const uint32_t sp = uint32_t(stencil && fromDs ? src.stencilPitch() : src.bytesPerRow());
         const uint32_t dp = uint32_t(stencil && toDs ? dst.stencilPitch() : dst.bytesPerRow());
         uint32_t srcInfo = sp2dSrcInfo(fmt, WZYX, false, false);
+        // Mesa 25.0.7 resolve_sysmem (tu_clear_blit.cc:3457-3505) uses R2D. The depth
+        // view sets SAMPLES but never SAMPLES_AVERAGE (fd6_view.c:313-328), selecting sample 0.
+        if (resolve) srcInfo |= A6XX_SP_PS_2D_SRC_INFO_SAMPLES(MSAA_FOUR);
         if (fromDs) {
             srcInfo = (srcInfo & ~A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
                       field(TILE6_3, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK);
@@ -3117,7 +3133,7 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
         command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
     };
     if (plane != BlitPlane::kStencil) emit(false);
-    if (plane != BlitPlane::kDepth) emit(true);
+    if (plane == BlitPlane::kAll || plane == BlitPlane::kStencil) emit(true);
     // R2D writes through the colour CCU. Depth tests access the same memory through the depth CCU,
     // so hand it back with the same clean and invalidate sequence as depthClearStream.
     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
@@ -4527,6 +4543,12 @@ bool CommandBuffer::freshen(const Bindings& b, const render::Options& options) {
     return true;
 }
 
+bool CommandBuffer::resolveDepthSample0(const Texture& src, const Texture& dst) {
+    if (src.buffer() == dst.buffer()) return fail("a depth resolve cannot overwrite its source");
+    const render::BlitRect all{0, 0, src.width(), src.height()};
+    return blitInto(src, 0, all, dst, 0, all, false, {}, render::BlitPlane::kDepthSample0);
+}
+
 bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
                              const render::Options& options, render::BlitPlane plane) {
     if (status_ > kEnqueued) {
@@ -4564,7 +4586,9 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     static thread_local pm4::Stream added;
     added.clear();
     if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, options, plane)) {
-        return refuseWork(why);
+        // A requested depth resolve is part of the pass contract. A skipped
+        // copy would leave its target stale while reporting a successful pass.
+        return plane == render::BlitPlane::kDepthSample0 ? fail(why) : refuseWork(why);
     }
     counts_.copies++;
     stampStart(kPassCopy, d.w, d.h);

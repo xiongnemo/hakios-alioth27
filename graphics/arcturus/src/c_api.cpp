@@ -1108,6 +1108,17 @@ int arcturus_engine_cb_blit(arcturus_engine_cb* cb, arcturus_engine_texture* fro
     return 0;
 }
 
+int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb* cb, arcturus_engine_texture* from, arcturus_engine_texture* to) {
+    syncAll(cb);
+    if (!cb->cb->resolveDepthSample0(*from->texture, *to->texture)) {
+        failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+        return -1;
+    }
+    cb->cb->keepAlive(from->texture);
+    cb->cb->keepAlive(to->texture);
+    return 0;
+}
+
 int arcturus_engine_cb_copy_plane(arcturus_engine_cb* cb, arcturus_engine_texture* texture, unsigned x, unsigned y,
                                   unsigned width, unsigned height, arcturus_engine_buffer* buffer, uint64_t offset,
                                   uint64_t stride, unsigned aspect, int upload) {

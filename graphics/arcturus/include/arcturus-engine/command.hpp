@@ -124,6 +124,8 @@ public:
     // of DST's level DL by the 2D engine, a pass of its own (render::encodeBlit says what it takes)
     bool blit(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
               const render::Options& options = render::Options{});
+    // End a render pass with a whole-image 4x D32F -> 1x D32F sample-zero resolve.
+    bool resolveDepthSample0(const Texture& src, const Texture& dst);
     // A buffer holds only one D32S8 plane, in caller-strided rows. A short or unaligned pitch may require staging.
     bool copyPlane(const Texture& texture, render::BlitRect region, const std::shared_ptr<Buffer>& rows,
                    uint64_t offset, uint64_t stride, render::BlitPlane plane, bool upload);
