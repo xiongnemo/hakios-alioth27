@@ -345,6 +345,21 @@ itself goes into `firmware/alioth/fw/network`: a line with its name, a line with
 
 **Keep the images to yourself.** They hold Apple's files, the vendor's firmware, this phone's calibration and Bluetooth
 address, and the passphrase of your Wi-Fi when you gave one.
+## Starting it
+
+With the phone's UEFI in `firmware/alioth/uefi/`, and the phone in Android with USB debugging on or in its own fastboot:
+
+```sh
+export BENCH_BOARD=alioth BENCH_DEFCONFIG=alioth
+./bench enter                                   # the loader, by `fastboot boot`: nothing is written to the phone
+./bench ramdisk "$IOS/system27.apfs"            # the system image into its RAM, two to three minutes
+BENCH_SECS=0 ./bench run                        # iOS; hold the power key for ten seconds to go back to Android
+```
+
+[`alioth_defconfig`](../../../configs/alioth_defconfig) has what is on from day to day, each argument with its reason. For
+one run something else is asked for with `BENCH_CMDLINE`, e.g. `BENCH_CMDLINE="alioth_panel=0"` for 60 Hz. Everything is in
+RAM: settings, notes and applications are gone after a restart. The runs this page speaks of were started by a script of ours
+that sends the same commands; `./bench` itself has not been tried with a K40 yet.
 ## Notes
 
 - `loader { fb-base }` is the POCO F4's as well. The loader tells boards apart by that address alone, so a build must

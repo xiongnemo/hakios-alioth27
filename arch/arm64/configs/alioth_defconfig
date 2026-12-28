@@ -1,0 +1,64 @@
+# iOS 27 on the Redmi K40 / POCO F3 / Mi 11X (alioth) as it is used from day to day: the interface drawn by the GPU at the
+# panel's own 1080 x 2400 and 120 Hz, touch, keys, brightness, Wi-Fi, Bluetooth, the speakers, the sensors. After the
+# board's own arguments (its boot { } node):
+#
+#   BENCH_BOARD=alioth BENCH_DEFCONFIG=alioth BENCH_SECS=0 ./bench run
+#
+# What each does and what is off by default: Documentation/boot-args.md, arch/arm64/boot/dts/alioth/README.md.
+
+# the system: Apple's launchd with the job list of our own image, on seven cores, the eighth left to the loader
+-v
+launchd_unsecure_cache=1
+cpus=7
+bootcpu=7
+
+# the GPU, and Metal for the window server and the applications
+gpu=1
+metal=1
+adreno_skip=0           # every step of the GPU's start, the ones that only look as well: a cold start wants them
+arcturus_hud=0          # no list of compiled shaders over the interface
+
+# the panel: its own size and 120 Hz, the finished frame shown where the GPU drew it
+fb_hz=60                # what is counted from; the panel's 120 comes with the next line
+alioth_panel=120
+fbwidth=720
+fbheight=1600
+fbscale=3               # 720 x 1600 as a design, 360 x 800 points of three pixels: 1080 x 2400
+fb_scan=1
+fb_alioth_pool=1
+fb_alioth_flip=2
+fb_alioth_native=1
+fb_swap_guard=2         # a page whose drawing is not done yet waits for the next refresh
+fb_swap_repeat=1
+statusbar_native=1      # the lock screen's clock for this size, which no iPhone has
+backlight=2
+bl_level=300
+bl_tick=16              # the brightness moves in steps too small to see
+
+# touch and keys; the side button held does not call Siri
+touchscreen=1
+buttons=1
+side_siri=0
+
+# the radios
+wifi=1
+bt=2
+
+# the audio DSP and the speakers, no louder than -30 dB so far; the microphones and the motor off
+adsp=1
+battmgr=0
+sound=4
+sound_below=240
+mic=0
+haptic=0
+cam=0
+
+# accelerometer, gyroscope and light, through the sensor DSP
+sensors=1
+slpi=1
+slpi_step=8
+
+ddr=2                   # the memory's bus as fast as the panel and the GPU want it
+
+# Indexing for a search nobody has asked for yet: minutes of the processor after every start from RAM
+exec_deny=PerfPowerServices,spotlightknowledged.updater,hybridsearchd,knowledgeconstructiond

@@ -5,6 +5,7 @@
 #   darwin/tools/pull-alioth-firmware.sh [DIRECTORY]      (default firmware/alioth; ADB=FILE, SERIAL=... for one phone of several)
 #
 #   DIRECTORY/fw/       what goes into the small image as /hakios/fw
+#   DIRECTORY/wifi-mac  the Wi-Fi radio's address, one line
 #   DIRECTORY/slpi/     the sensor DSP's image and what its sensors are set up with: SLPI_FW_DIR=DIRECTORY/slpi SLPI_REGISTRY=1
 #
 # Nothing on the phone is written. It must be in Android with USB debugging on and give root to the shell (Magisk or the
@@ -128,6 +129,8 @@ else
 	echo "  no slpi.*: no accelerometer, gyroscope or light sensor" >&2
 fi
 
+# the radio's own address, which ./bench gives to a run with wifi=1: Android's, which the router may know already
+wifi=$(run 'cat /sys/class/net/wlan0/address 2>/dev/null' | head -n 1)
 # the network iOS joins by itself is no file of the phone's: kept from the last time
 [ ! -f "$OUT/fw/network" ] || cp -p "$OUT/fw/network" "$FW/network"
 mkdir -p "$OUT"
@@ -136,4 +139,9 @@ for part in fw slpi; do
 	rm -rf "$OUT/$part"
 	cp -r "$NEW/$part" "$OUT/$part"
 done
+if [[ "$wifi" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; then
+	printf '%s\n' "$wifi" > "$OUT/wifi-mac"
+elif [ ! -s "$OUT/wifi-mac" ]; then
+	echo "  no Wi-Fi address (Wi-Fi off in Android?): turn it on and run this again, or write it into $OUT/wifi-mac" >&2
+fi
 echo "$OUT: $(find "$OUT/fw" "$OUT/slpi" -type f 2> /dev/null | wc -l) files. They are this phone's: do not pass them on."
