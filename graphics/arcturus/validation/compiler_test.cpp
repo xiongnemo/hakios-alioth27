@@ -1627,7 +1627,18 @@ TEST(compiler_gpu_icb_index_stream_survives_kernel_cache_roundtrip) {
         trimCompilerCaches(stages,kernels);
         CHECK(compileAir(bc.data(),bc.size(),&why,{},true));
         trimCompilerCaches(stages,kernels);
-        auto hit = BinaryArchive::cachedKernel(key);
+        // This has to be a disk hit even after BinaryArchive stopped consulting
+        // the shared cache. Also round-trip the same resource through its own payload.
+        static unsigned hits;
+        hits = 0;
+        setPhaseLog([](const char* s) { if (strstr(s, "status=hit")) ++hits; });
+        auto disk = compileAir(bc.data(),bc.size(),&why,{},true);
+        setPhaseLog(nullptr);
+        CHECK_EQ(hits,1u);
+        BinaryArchive archive;
+        CHECK(disk && archive.add(key,disk.get(),nullptr));
+        disk.reset();
+        auto hit = archive.kernel(key);
         CHECK(hit);
         if (hit) {
             unsigned linked = 0;
