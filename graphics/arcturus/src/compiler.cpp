@@ -940,6 +940,9 @@ bool inlineSamplersOf(const Translation& t, std::vector<std::pair<uint32_t, Samp
         if (!makeSampler(d, &s, &swhy)) {
             return refuse(why, what + ": " + swhy);
         }
+        // Bound by the index alone. The number makeSampler gave it is this process's own, and in a cache file it made
+        // two processes' copies of one stage differ.
+        s.id = 0;
         out->push_back({r.index, s});
     }
     return true;

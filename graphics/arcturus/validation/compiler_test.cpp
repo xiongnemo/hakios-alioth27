@@ -2374,6 +2374,48 @@ TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
     rmdir(base);
 }
 
+// Two processes must write one stage as the same bytes. The number makeSampler gives a sampler is the process's own,
+// and nobody reads it from a constexpr sampler. Each compile here takes new numbers, as another process would.
+TEST(compiler_cache_file_has_no_process_numbers) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("tri_ctex_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::vector<uint8_t> files[2];
+    std::string names[2];
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    for (int run = 0; run < 2; run++) {
+        char base[] = "/tmp/arcturus-same-bytes-XXXXXX";
+        if (mkdtemp(base) == nullptr) { CHECK(false); return; }
+        setenv("ARCTURUS_ENGINE_CACHE", base, 1);
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why);
+        CHECK(s != nullptr);
+        if (s != nullptr) {
+            CHECK_EQ(s->inlineSamplers.size(), size_t(1));
+            for (const auto& is : s->inlineSamplers) CHECK_EQ(is.second.id, uint64_t(0));
+        }
+        if (DIR* dir = opendir(base)) {
+            while (dirent* e = readdir(dir)) {
+                if (e->d_name[0] == '.') continue;
+                const std::string path = std::string(base) + "/" + e->d_name;
+                names[run] = e->d_name;
+                if (FILE* f = fopen(path.c_str(), "rb")) {
+                    for (int c; (c = fgetc(f)) != EOF;) files[run].push_back(uint8_t(c));
+                    fclose(f);
+                }
+                remove(path.c_str());
+            }
+            closedir(dir);
+        }
+        rmdir(base);
+    }
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    CHECK(!files[0].empty());
+    CHECK(names[0] == names[1]);
+    CHECK(files[0] == files[1]);
+}
+
 TEST(compiler_phase_log_distinguishes_work_hits_and_refusals) {
     if (!hasCompiler()) return;
     const auto vs = bitcodeOf("tri_flat_vs"), cs = bitcodeOf("fill_id");
