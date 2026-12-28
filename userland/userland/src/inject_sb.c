@@ -545,11 +545,16 @@ plain_vibrancy(void)
  * inject.c) ended with Siri's sheet over the lock screen, however short the press had been.
  * Where the button's events come from -- inject.c, in backboardd -- it is known whether the button
  * is still held; a long press of a button that is not is dropped here.
+ *
+ * With side_siri=0 among the boot-args every long press is dropped: the button locks, wakes and, with a volume button,
+ * opens the power-off slider, and never Siri, which nobody can turn on here (no account, none of its assets).
  */
 #define GESTURE_BEGAN                   1       /* UIGestureRecognizerState */
 #define GESTURE_ENDED                   3       /* and cancelled, failed after it */
 
 static void (*original_lock_long_press)(id self, SEL selector, id recognizer);
+static bool boot_arg_is_set(const char *word);
+static bool no_side_siri;               /* boot-arg side_siri=0 */
 
 static bool
 lock_button_held(void)
@@ -574,9 +579,10 @@ lock_long_press(id self, SEL selector, id recognizer)
 	    ((long (*)(id, SEL))objc_msgSend)(recognizer, state_selector) : 0;
 
 	if (state == GESTURE_BEGAN) {
-		dropping = !lock_button_held();
+		dropping = no_side_siri || !lock_button_held();
 		if (dropping) {
-			say("hakios: SpringBoard: a long press of the side button, which was released long ago: dropped\n");
+			say(no_side_siri ? "hakios: SpringBoard: a long press of the side button: no Siri here (side_siri=0)\n" :
+			    "hakios: SpringBoard: a long press of the side button, which was released long ago: dropped\n");
 		}
 	}
 	if (dropping) {
@@ -1971,6 +1977,7 @@ hakios_springboard_init(void)
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
 	    0x1f1c91480UL, (IMP)snapshot_output_format, NULL);
 	plain_vibrancy();
+	no_side_siri = boot_arg_is_set("side_siri=0");
 	replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL, (IMP)lock_long_press,
 	    (IMP *)&original_lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",

@@ -105,6 +105,11 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
          'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
+# Of the 44 MB of ringtones a few small ones, the system's defaults among them: without any, the slider of
+# Settings > Sounds & Haptics plays nothing and an alarm is silent.
+RINGTONES = tuple(f'Library/Ringtones/{name}.m4r' for name in (
+    'Reflection', 'Reflection-EncoreInfinitum', 'Opening', 'Radar', 'Radial-EncoreInfinitum', 'Marimba', 'Beacon',
+    'Ripples', 'Old Phone', 'Xylophone'))
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
 
 
@@ -150,6 +155,8 @@ def wanted_file(path, size):
         return False
     if path.startswith(AUDIO):
         return not path.startswith(SKIP_AUDIO) and '.espresso.' not in path
+    if path in RINGTONES:
+        return True
     if path.startswith(SKIP_PREFIX):
         return False
     if path.startswith('System/Library/Fonts/'):
