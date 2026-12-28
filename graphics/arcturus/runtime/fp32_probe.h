@@ -139,6 +139,17 @@ hm_skip_import_992(size_t row, size_t planes, size_t plane, size_t width, size_t
 	       !(usage & ~(size_t)(1 | 2 | 4 | 16)); /* read, write, render target or pixel format view */
 }
 
+/* metal_archive=NAME enables the Arcturus binary archive for one A650 process. */
+static inline bool
+hm_archive_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *value;
+	size_t length;
+	return chip == 0x06050002u && hm_device_process(name) &&
+	       hm_device_option(args, "metal_archive", &value, &length) &&
+	       value && strlen(name) == length && !memcmp(value, name, length);
+}
+
 /* Opt in one process for independent Apple3 tests. No family claim, no wildcards. */
 static inline bool
 hm_apple3_requested(uint32_t chip, const char *name, const char *args)

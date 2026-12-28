@@ -313,3 +313,22 @@ each public XR format, checks linear and extended sRGB views, row padding,
 regions and overflow. The render test `xr_2d_clear_preserves_extended_components_in_public_byte_order`
 uses the packet decoder for the four clears. On A650 use `metal_xr=SystemCheck`
 to try the one-level 2D storage path. No IOSurface or display format changes.
+
+### A650 binary archives
+
+Run `graphics/arcturus/validation/archive_test.cpp` through
+`make -C graphics/arcturus -j1 ARCTURUS_CHIP=650 MESA=1 test` with the Mesa host
+compiler and the engine's kernel fixtures. The test adds render and compute
+functions, closes the archive and clears the process caches. Reopened entries
+must link without a compiler request. An empty archive must miss even with warm
+process caches. The app file contains an index. A hit requires both membership
+and real binaries in the engine cache or seed. Eviction makes lookup miss again.
+The suite also checks version, compiler generation, chip, file bounds,
+corruption and the process gate.
+
+Only `metal_archive=NAME` selects one process. Run the separate System Check
+case `metal.binary.archive` with `metal_archive=SystemCheck` to check strict
+misses, ordinary fallback, a hit in the second archive, GPU readback and stale
+file refusal. These are Arcturus files for the same compiler generation and
+device. Linked functions, patch pipelines, standalone functions and tile
+pipelines are outside the trial. No GPU family selector changes.

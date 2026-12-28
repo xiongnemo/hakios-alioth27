@@ -1,4 +1,6 @@
 #include "arcturus-engine/compiler.hpp"
+#include "arcturus-engine/archive.hpp"
+#include <fcntl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -2940,6 +2942,105 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name, bool
     return nullptr;
 }
 }  // namespace
+
+std::string BinaryArchive::kernelKey(const void* bytes, size_t size, const FunctionConstants& constants) {
+    return kernelCacheName(bytes, size, constants, tStageIn, true);
+}
+
+std::unique_ptr<CompiledKernel> BinaryArchive::cachedKernel(const std::string& computedKey) {
+    return lookupKernelCached(computedKey, true);
+}
+
+namespace {
+constexpr uint32_t kArchiveMagic = 0x41425241;  // ARBA
+constexpr uint32_t kArchiveVersion = 1;
+constexpr size_t kArchiveLimit = 1u << 20;
+constexpr size_t kArchiveEntries = 4096;
+
+// Detect accidental damage. Never interpret the file's strings as paths
+// or executable code, even after verifying the checksum.
+uint32_t archiveChecksum(const std::string& bytes) {
+    uint32_t sum = 2166136261u;
+    for (unsigned char ch : bytes) sum = (sum ^ ch) * 16777619u;
+    return sum;
+}
+}  // namespace
+
+bool BinaryArchive::add(const std::string& key) {
+    if (key.empty() || key.size() > 128 || generation_ != stageCacheGen()) return false;
+    std::lock_guard<std::mutex> guard(lock_);
+    if (keys_.size() >= kArchiveEntries) return keys_.count(key);
+    keys_.insert(key);
+    return true;
+}
+
+bool BinaryArchive::contains(const std::string& key) {
+    std::lock_guard<std::mutex> guard(lock_);
+    return generation_ == stageCacheGen() && keys_.count(key);
+}
+
+bool BinaryArchive::write(const char* path) {
+    if (!path || !*path || generation_ != stageCacheGen()) return false;
+    CacheWriter w;
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        w.u32(kArchiveMagic);
+        w.u32(kArchiveVersion);
+        w.u32(a6xx::kChipId);
+        w.u32(generation_);
+        w.u32(uint32_t(keys_.size()));
+        for (const auto& key : keys_) w.str(key);
+    }
+    w.u32(archiveChecksum(w.out));
+    std::string tmp = std::string(path) + ".XXXXXX";
+    int fd = mkstemp(tmp.data());
+    if (fd < 0) return false;
+    size_t done = 0;
+    while (done < w.out.size()) {
+        ssize_t n = ::write(fd, w.out.data() + done, w.out.size() - done);
+        if (n <= 0) break;
+        done += size_t(n);
+    }
+    if (close(fd) == 0 && done == w.out.size() && rename(tmp.c_str(), path) == 0) return true;
+    unlink(tmp.c_str());
+    return false;
+}
+
+// Called once, before publication. Reject the entire file on a bad record.
+// A truncated, duplicate or older generation never becomes an empty archive.
+bool BinaryArchive::read(const char* path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) || st.st_size < 24 || uint64_t(st.st_size) > kArchiveLimit) {
+        close(fd);
+        return false;
+    }
+    std::string data(size_t(st.st_size), '\0');
+    size_t done = 0;
+    while (done < data.size()) {
+        ssize_t n = ::read(fd, data.data() + done, data.size() - done);
+        if (n <= 0) break;
+        done += size_t(n);
+    }
+    close(fd);
+    if (done != data.size()) return false;
+    uint32_t sum;
+    memcpy(&sum, data.data() + data.size() - 4, 4);
+    data.resize(data.size() - 4);
+    const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+    CacheReader r{bytes, bytes + data.size()};
+    if (r.u32() != kArchiveMagic || r.u32() != kArchiveVersion || r.u32() != a6xx::kChipId ||
+        r.u32() != generation_ || archiveChecksum(data) != sum) return false;
+    const uint32_t count = r.count(5);
+    if (!r.ok || count > kArchiveEntries) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        auto key = r.str();
+        if (!r.ok || key.empty() || key.size() > 128 || !keys_.insert(std::move(key)).second) return false;
+    }
+    return r.p == r.end;
+}
 
 void trimCompilerCaches(unsigned& stages, unsigned& kernels) {
     // Free the detached tables after releasing the locks. A worker can still publish

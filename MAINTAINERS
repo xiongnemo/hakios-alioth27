@@ -201,6 +201,7 @@ F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
 F:	drivers/iokit/MiniIOMobileFramebuffer.h
 F:	drivers/iokit/MiniIOScanout.h
 F:	graphics/arcturus/
+T:	graphics/arcturus/validation/archive_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/c_api_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/fp32_probe_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/compiler_test.cpp (run by the Arcturus Makefile below)

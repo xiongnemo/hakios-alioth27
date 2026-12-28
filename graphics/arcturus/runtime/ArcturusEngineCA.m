@@ -111,6 +111,7 @@
 #include <unistd.h>
 
 #include "arcturus-engine/arcturus_engine.h"
+#include "arcturus-engine/archive.h"
 #include "arcturus-engine/msaa_policy.h"
 #include "arcturus-engine/commit_order.h"
 #include "arcturus-engine/stencil_copy.h"
@@ -3145,6 +3146,44 @@ hm_trim_footprint(void)
 }
 @end
 
+@interface ArcturusBinaryArchive : NSObject <MTLBinaryArchive> {
+@package
+	ArcturusDevice *_device;
+	arcturus_engine_archive *_records;
+}
+@end
+
+static BOOL
+hm_archive_error(NSError **error, MTLBinaryArchiveError code, NSString *why)
+{
+	if (error) *error = [NSError errorWithDomain:MTLBinaryArchiveDomain code:code
+	                                    userInfo:@{NSLocalizedDescriptionKey: why}];
+	return NO;
+}
+
+static const char *
+hm_archive_path(NSURL *url)
+{
+	return [url isFileURL] && ![url hasDirectoryPath] ? [url fileSystemRepresentation] : NULL;
+}
+
+/* Only a descriptor's archives participate. In particular, a hot entry in
+ * the process cache cannot satisfy FailOnBinaryArchiveMiss. */
+static arcturus_engine_archive *
+hm_archive_records(id archive, ArcturusDevice *device)
+{
+	if (![archive isKindOfClass:[ArcturusBinaryArchive class]]) return NULL;
+	ArcturusBinaryArchive *a = archive;
+	return a->_device == device ? a->_records : NULL;
+}
+
+static bool
+hm_archive_links(MTLLinkedFunctions *links)
+{
+	return [[links functions] count] || [[links binaryFunctions] count] || [[links groups] count] ||
+	       ([links respondsToSelector:@selector(privateFunctions)] && [[links privateFunctions] count]);
+}
+
 @implementation ArcturusDevice
 
 /* Declared at +load because Metal loads this bundle and is therefore already in the process; -initWithAcceleratorPort:
@@ -4437,6 +4476,7 @@ hm_trace_surface_use(ArcturusTexture *texture, const char *where)
 		hm_print("surf-row: use sid=%u as=%s row=%u\n", IOSurfaceGetID(surface), where, hm_trace_row);
 }
 
+static bool hm_archive;
 static bool hm_apple3;
 static bool hm_nocopy;     /* metal_nocopy */
 static bool hm_xr; /* metal_xr */
@@ -4469,6 +4509,8 @@ hm_device_policy(uint32_t chip)
 			hm_trace_row = hm_surface_row(args);
 			hm_skip_import = hm_skip_import_requested(chip, name, args);
 			if (hm_skip_import) hm_print("surf-row: skip failed 992 imports enabled for %s\n", name);
+			hm_archive = hm_archive_requested(chip, name, args);
+			if (hm_archive) hm_print("metal-archive: enabled for %s\n", name);
 			hm_apple3 = hm_apple3_requested(chip, name, args);
 			arcturus_engine_compiler_apple3(hm_apple3);
 			if (hm_apple3) hm_patch_setters = hm_install_patch_setters();
@@ -5355,6 +5397,25 @@ hm_linkfc_trace(const char *stage, id entry, const arcturus_engine_constant *val
 	}
 }
 
+- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error
+{
+	if (!hm_archive) {
+		hm_archive_error(error, MTLBinaryArchiveErrorUnexpectedElement, @"Arcturus binary archives are disabled");
+		return nil;
+	}
+	NSURL *url = [descriptor url];
+	const char *path = hm_archive_path(url);
+	arcturus_engine_archive *records = descriptor && (!url || path) ? arcturus_engine_archive_open(path) : NULL;
+	if (!records) {
+		hm_archive_error(error, MTLBinaryArchiveErrorInvalidFile, @"Invalid or incompatible Arcturus binary archive");
+		return nil;
+	}
+	ArcturusBinaryArchive *a = [[ArcturusBinaryArchive alloc] init];
+	a->_device = [self retain];
+	a->_records = records;
+	return a;
+}
+
 - (id)hakiosRefuse:(NSError **)error what:(const char *)what why:(NSString *)why
 {
 	hm_print("refused: %s: %s\n", what, [why UTF8String]);
@@ -5364,7 +5425,8 @@ hm_linkfc_trace(const char *stage, id entry, const arcturus_engine_constant *val
 	return nil;
 }
 
-- (id)hakiosPipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
+- (id)hakiosPipelineForFunction:(id)function descriptor:(id)descriptor options:(MTLPipelineOption)options
+                       record:(ArcturusBinaryArchive *)record error:(NSError **)error
 {
 	HM_MAIN_TIMED("newComputePipelineState");
 	const double compileBegan = hm_phases_on() ? hm_now() : 0.0;
@@ -5388,8 +5450,9 @@ hm_linkfc_trace(const char *stage, id entry, const arcturus_engine_constant *val
 		return [self hakiosRefuse:error what:"a compute pipeline" why:@"the function has no bitcode"];
 	}
 	{
-		arcturus_engine_constant constants[64];
-		unsigned count = hm_function_constants(function, constants, 64);
+		arcturus_engine_constant constants[65];
+		unsigned count = hm_function_constants(function, constants, hm_archive ? 65 : 64);
+		if (count > 64) return [self hakiosRefuse:error what:"a compute pipeline" why:@"too many function constants"];
 		if (hm_linkfc_on && [descriptor respondsToSelector:@selector(linkedFunctions)])
 			hm_linkfc_trace("cs", function, constants, count, [(MTLComputePipelineDescriptor *)descriptor linkedFunctions]);
 		/* the descriptor's stageInputDescriptor, for a kernel with [[stage_in]] (its attributes are fetched from the
@@ -5426,8 +5489,30 @@ hm_linkfc_trace(const char *stage, id entry, const arcturus_engine_constant *val
 				haveStageIn = stageIn.num_attributes != 0;
 			}
 		}
-		kernel = arcturus_engine_kernel_compile_bitcode_stage_in([air bytes], [air length], constants, count,
-								      haveStageIn ? &stageIn : NULL);
+		const BOOL strict = hm_archive && (options & MTLPipelineOptionFailOnBinaryArchiveMiss);
+		MTLComputePipelineDescriptor *d = descriptor;
+		NSArray *archives = hm_archive && !record ? [d binaryArchives] : nil;
+		kernel = NULL;
+		if (record || strict || [archives count]) {
+			const bool supported = !hm_archive_links([d linkedFunctions]) && ![[d preloadedLibraries] count];
+			arcturus_engine_binary_function f = { [air bytes], [air length], constants, count };
+			if (record) {
+				if (!supported) return [self hakiosRefuse:error what:"a binary archive"
+				    why:@"archives do not serve linked compute functions"];
+				kernel = arcturus_engine_archive_kernel(record->_records, ARCTURUS_ARCHIVE_ADD, f, haveStageIn ? &stageIn : NULL);
+				if (!kernel) return [self hakiosRefuse:error what:"a binary archive" why:@(arcturus_engine_error())];
+			} else if (supported) {
+				for (id archive in archives) {
+					arcturus_engine_archive *a = hm_archive_records(archive, self);
+					if (a && (kernel = arcturus_engine_archive_kernel(a, ARCTURUS_ARCHIVE_LOOKUP, f, haveStageIn ? &stageIn : NULL))) break;
+				}
+			}
+			if (!kernel && strict) return [self hakiosRefuse:error what:"a compute pipeline" why:@"compute binary archive miss"];
+		}
+		if (!kernel) {
+			kernel = arcturus_engine_kernel_compile_bitcode_stage_in([air bytes], [air length], constants, count,
+			    haveStageIn ? &stageIn : NULL);
+		} else if (!record && hm_tracing()) hm_print("metal-archive: compute hit\n");
 		if (hm_phases_on()) {
 			hm_print("pipeline: compute name=%.96s total_ms=%.3f\n",
 				 kernel != NULL ? arcturus_engine_kernel_name(kernel) : "refused", (hm_now() - compileBegan) * 1e3);
@@ -5462,7 +5547,7 @@ hm_linkfc_trace(const char *stage, id entry, const arcturus_engine_constant *val
 		return [self hakiosRefuse:error what:"a compute pipeline" why:@"no pipeline descriptor class to build one from"];
 	}
 	[descriptor setComputeFunction:function];
-	state = [self hakiosPipelineForFunction:function descriptor:descriptor error:error];
+	state = [self hakiosPipelineForFunction:function descriptor:descriptor options:0 record:nil error:error];
 	[descriptor release];
 	return state;
 }
@@ -5470,6 +5555,10 @@ hm_linkfc_trace(const char *stage, id entry, const arcturus_engine_constant *val
 - (id)newComputePipelineStateWithFunction:(id)function options:(MTLPipelineOption)options
 			       reflection:(MTLComputePipelineReflection **)reflection error:(NSError **)error
 {
+	if (hm_archive && (options & MTLPipelineOptionFailOnBinaryArchiveMiss)) {
+		if (reflection) *reflection = nil;
+		return [self hakiosRefuse:error what:"a compute pipeline" why:@"compute binary archive miss"];
+	}
 	id state = [self newComputePipelineStateWithFunction:function error:error];
 
 	if (reflection != NULL) {
@@ -5548,7 +5637,7 @@ hm_compile_request(bool async, dispatch_block_t request)
 - (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 				 reflection:(MTLComputePipelineReflection **)reflection error:(NSError **)error
 {
-	id state = [self hakiosPipelineForFunction:[descriptor computeFunction] descriptor:descriptor error:error];
+	id state = [self hakiosPipelineForFunction:[descriptor computeFunction] descriptor:descriptor options:options record:nil error:error];
 
 	if (reflection != NULL) {
 		*reflection = state != nil ? hm_refl_compute([descriptor computeFunction], options) : nil;
@@ -5558,7 +5647,7 @@ hm_compile_request(bool async, dispatch_block_t request)
 
 - (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error
 {
-	return [self hakiosPipelineForFunction:[descriptor computeFunction] descriptor:descriptor error:error];
+	return [self hakiosPipelineForFunction:[descriptor computeFunction] descriptor:descriptor options:0 record:nil error:error];
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
@@ -5787,7 +5876,7 @@ hm_patch_descriptor(MTLRenderPipelineDescriptor *d, struct arcturus_engine_patch
 		HM_ONCE("a render pipeline was asked to support indirect command buffers; the flag is kept by the base class, and the "
 			"encoder refuses -executeCommandsInBuffer: by name\n");
 	}
-	if ([[d binaryArchives] count] != 0) {
+	if (!hm_archive && [[d binaryArchives] count] != 0) {
 		HM_ONCE("a render pipeline descriptor carries %lu binary archives; none is consulted, the AIR is compiled here\n",
 			(unsigned long)[[d binaryArchives] count]);
 	}
@@ -5913,7 +6002,8 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	return n;
 }
 
-- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
+- (id)hakiosRenderPipeline:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
+                    record:(ArcturusBinaryArchive *)record error:(NSError **)error
 {
 	HM_MAIN_TIMED("newRenderPipelineState");
 	const double linkBegan = hm_now();   /* (the "linked" line says how long making the pipeline took: a frame waits for it) */
@@ -5952,7 +6042,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 	format = (unsigned)[[[descriptor colorAttachments] objectAtIndexedSubscript:0] pixelFormat];
 	{
 		arcturus_engine_constant vsConstants[HM_LINKFC_CONSTANTS + 1], fsConstants[HM_LINKFC_CONSTANTS + 1];
-		const unsigned cap = hm_linkscope_on ? HM_LINKFC_CONSTANTS + 1 : HM_LINKFC_CONSTANTS;
+		const unsigned cap = (hm_linkscope_on || hm_archive) ? HM_LINKFC_CONSTANTS + 1 : HM_LINKFC_CONSTANTS;
 		unsigned vsCount = hm_function_constants(vs, vsConstants, cap), fsCount = hm_function_constants(fs, fsConstants, cap);
 		if (vsCount > HM_LINKFC_CONSTANTS || fsCount > HM_LINKFC_CONSTANTS)
 			return [self hakiosRefuse:error what:"a render pipeline" why:@"too many entry function constants"];
@@ -5983,7 +6073,30 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		}
 		/* for the pipeline's sample count: a fragment function that reads a multisample target (VectorKit's roads,
 		 * shores and hillshade blend with what is under them by fetching it) reads its own sample of it */
-		if (patch.patch_type) {
+		const BOOL strict = hm_archive && (options & MTLPipelineOptionFailOnBinaryArchiveMiss);
+		NSArray *archives = hm_archive && !record ? [descriptor binaryArchives] : nil;
+		program = NULL;
+		if (record || strict || [archives count]) {
+			const bool supported = !patch.patch_type && !linkedCount &&
+			    !hm_archive_links([descriptor vertexLinkedFunctions]) && !hm_archive_links([descriptor fragmentLinkedFunctions]);
+			arcturus_engine_binary_function v = { [vsAir bytes], [vsAir length], vsConstants, vsCount };
+			arcturus_engine_binary_function f = { [fsAir bytes], [fsAir length], fsConstants, fsCount };
+			if (record) {
+				if (!supported) return [self hakiosRefuse:error what:"a binary archive"
+				    why:@"archives do not serve patches or linked functions"];
+				program = arcturus_engine_archive_program(record->_records, ARCTURUS_ARCHIVE_ADD, v, f, format, samples);
+				if (!program) return [self hakiosRefuse:error what:"a binary archive" why:@(arcturus_engine_error())];
+			} else if (supported) {
+				for (id archive in archives) {
+					arcturus_engine_archive *a = hm_archive_records(archive, self);
+					if (a && (program = arcturus_engine_archive_program(a, ARCTURUS_ARCHIVE_LOOKUP, v, f, format, samples))) break;
+				}
+			}
+			if (!program && strict) return [self hakiosRefuse:error what:"a render pipeline" why:@"render binary archive miss"];
+		}
+		if (program) {
+			if (!record && hm_tracing()) hm_print("metal-archive: render hit\n");
+		} else if (patch.patch_type) {
 			if (linkedCount)
 				return [self hakiosRefuse:error what:"a render pipeline" why:@"linked functions on a tessellation pipeline are not served"];
 			program = arcturus_engine_program_new_patches([vsAir bytes], [vsAir length], vsConstants, vsCount,
@@ -6125,16 +6238,23 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		/* The buffer specialiser recompiles the entry alone after the link
 		 * scope ends. A linked fragment must keep its original program. */
 		if (patch.patch_type) [state hakiosSetPatch:&patch];
-		else if (state != nil && fsAir != nil && !linkedFragment) [state hakiosKeepFragment:fsAir constants:fc count:count];
+		else if (state != nil && fsAir != nil && !linkedFragment &&
+		         !(hm_archive && (options & MTLPipelineOptionFailOnBinaryArchiveMiss)))
+			[state hakiosKeepFragment:fsAir constants:fc count:count];
 		return state;
 	}
+}
+
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
+{
+	return [self hakiosRenderPipeline:descriptor options:0 record:nil error:error];
 }
 
 /* reflection read off the functions' own metadata (hm_refl_render): VFX skips every draw of a pipeline without it */
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 				reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error
 {
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+	id state = [self hakiosRenderPipeline:descriptor options:options record:nil error:error];
 
 	if (reflection != NULL) {
 		*reflection = state != nil ? hm_refl_render(descriptor, options) : nil;
@@ -7297,6 +7417,61 @@ hm_refuse_sampler(NSString *why)
 	return [[ArcturusEvent alloc] initWithDevice:(id<MTLDevice>)self];
 }
 
+@end
+
+@implementation ArcturusBinaryArchive
+
+@synthesize label = _label;
+
+- (id<MTLDevice>)device { return (id<MTLDevice>)_device; }
+
+- (void)dealloc
+{
+	arcturus_engine_archive_free(_records);
+	[_device release];
+	[_label release];
+	[super dealloc];
+}
+
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error
+{
+	const char *path = hm_archive_path(url);
+	if (!path || !arcturus_engine_archive_save(_records, path))
+		return hm_archive_error(error, MTLBinaryArchiveErrorInvalidFile, @"Could not write Arcturus binary archive");
+	return YES;
+}
+
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error
+{
+	NSError *reason = nil;
+	id state = [_device hakiosRenderPipeline:d options:0 record:self error:&reason];
+	if (!state) return hm_archive_error(error, MTLBinaryArchiveErrorCompilationFailure,
+	    [reason localizedDescription] ?: @"Could not archive render functions");
+	[state release];
+	return YES;
+}
+
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error
+{
+	NSError *reason = nil;
+	id state = [_device hakiosPipelineForFunction:[d computeFunction] descriptor:d options:0 record:self error:&reason];
+	if (!state) return hm_archive_error(error, MTLBinaryArchiveErrorCompilationFailure,
+	    [reason localizedDescription] ?: @"Could not archive compute function");
+	[state release];
+	return YES;
+}
+
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)d error:(NSError **)error
+{
+	(void)d;
+	return hm_archive_error(error, MTLBinaryArchiveErrorUnexpectedElement, @"Tile pipelines are not served");
+}
+
+- (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)d library:(id<MTLLibrary>)library error:(NSError **)error
+{
+	(void)d; (void)library;
+	return hm_archive_error(error, MTLBinaryArchiveErrorUnexpectedElement, @"Archive a complete compute or render pipeline");
+}
 @end
 
 /* ============================================================================================================
