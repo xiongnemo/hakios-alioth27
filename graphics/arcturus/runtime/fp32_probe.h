@@ -175,14 +175,14 @@ hm_metal_opt_in(uint32_t chip, const char *name, const char *args, const char *k
 static inline bool
 hm_archive_requested(uint32_t chip, const char *name, const char *args)
 {
-	return hm_metal_opt_in(chip, name, args, "metal_archive");
+	return hm_metal_option(chip, name, args, "metal_archive");
 }
 
 /* metal_apple3: what an Apple3 device can do beyond Apple2, without the claim to be one. */
 static inline bool
 hm_apple3_requested(uint32_t chip, const char *name, const char *args)
 {
-	return hm_metal_opt_in(chip, name, args, "metal_apple3");
+	return hm_metal_option(chip, name, args, "metal_apple3");
 }
 
 static inline bool
