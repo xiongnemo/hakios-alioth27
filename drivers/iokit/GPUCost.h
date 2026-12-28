@@ -36,3 +36,35 @@ gpu_cost_mark(struct gpu_cost *sample, enum gpu_cost_phase phase, uint64_t now_u
 	sample->at = now_us;
 	sample->next++;
 }
+
+/* Byte ranges counted by the driver. scan/seen/expired are subsets, not
+ * extra ranges. They do not prove that all aliases are uncached. */
+struct gpu_cost_ranges {
+	uint64_t surface, scan, seen, expired, snapshot, client, other;
+	unsigned firstRead, firstWrite;
+};
+
+static inline void
+gpu_cost_page(struct gpu_cost_ranges *r, unsigned sid, bool writes)
+{
+	unsigned *first = writes ? &r->firstWrite : &r->firstRead;
+	if (!*first) *first = sid;
+}
+
+static inline void
+gpu_cost_surface(struct gpu_cost_ranges *r, uint64_t bytes, bool scan, bool snapshot, bool seen, bool unchanged)
+{
+	if (snapshot) {
+		r->snapshot += bytes;
+		return;
+	}
+	r->surface += bytes;
+	if (unchanged) {
+		if (seen) r->seen += bytes;
+		else r->expired += bytes;
+	}
+	if (scan) r->scan += bytes;
+}
+
+/* KiB, rounded down individually. Keep the whole line in hakios_tl's 192 bytes. */
+#define GPU_COST_RANGES_LINE "edR: q=%u hold=%u r=%u w=%u surf=%u scan=%u seen=%u age=%u snap=%u cli=%u bo=%u!\n"

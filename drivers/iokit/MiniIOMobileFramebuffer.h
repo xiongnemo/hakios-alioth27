@@ -5,6 +5,32 @@
 #ifndef HAKIOS_MINI_IO_MOBILE_FRAMEBUFFER_H
 #define HAKIOS_MINI_IO_MOBILE_FRAMEBUFFER_H
 
+/* Count actual direct issues, never assume that an allocated slot is in use.
+ * Each report starts a new sample. A copied frame breaks the sequence.
+ * overflow counts issues with an unlisted ID, not unique IDs. */
+struct fb_rotation {
+	unsigned id[8], recent[4], distance[5], count, overflow;
+};
+
+static inline void
+fb_rotation_issue(struct fb_rotation *r, unsigned sid)
+{
+	unsigned i;
+	if (!sid) {
+		for (i = 0; i < 4; i++) r->recent[i] = 0;
+		return;
+	}
+	for (i = 0; i < r->count && r->id[i] != sid; i++) {}
+	if (i == r->count) {
+		if (i < 8) r->id[r->count++] = sid;
+		else r->overflow++;
+	}
+	for (i = 0; i < 4 && r->recent[i] != sid; i++) {}
+	r->distance[i < 4 ? i + 1 : 0]++;
+	for (i = 3; i; i--) r->recent[i] = r->recent[i - 1];
+	r->recent[0] = sid;
+}
+
 struct fb_flush {
 	uint32_t pipe;          /* the bit to wait for in CTL_FLUSH */
 	uint32_t intf;          /* CTL_INTF_FLUSH, zero when this register must not be touched */

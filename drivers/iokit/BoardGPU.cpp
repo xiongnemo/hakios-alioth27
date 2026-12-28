@@ -269,6 +269,7 @@ gpuRefusalSaid(void)
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
+static uint32_t gGPURotation;                  /* fb_rotation=1 adds a breakdown within gpu_cost_at only. */
 static uint32_t gGPUCostAt;                    /* gpu_cost_at=S times backboardd submissions for four seconds at uptime S (gpu_log=1). */
 static bool gGPUTraceOwner;                     /* gpu_log_owner=1 adds client name, pid and guard timing in us to gpu_log=1. */
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
@@ -641,6 +642,7 @@ HakiosGPUStart(void)
 	HakiosGPU * gpu;
 	uint32_t cached = 0, owner = 0;
 
+	(void)PE_parse_boot_argn("fb_rotation", &gGPURotation, sizeof(gGPURotation));
 	(void)PE_parse_boot_argn("gpu_cost_at", &gGPUCostAt, sizeof(gGPUCostAt));
 	gGPUTraceOwner = PE_parse_boot_argn("gpu_log_owner", &owner, sizeof(owner)) && owner == 1;
 	gGPUCached = PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0;
@@ -2181,6 +2183,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	struct gpu_cost cost;
 	const bool sample = gGPUCostAt && gpu_log && !fYields && proc_selfpid() == fPid &&
 	    gpu_cost_begin(&cost, gGPUCostAt, gpuCostUs());
+	const bool ranges = sample && gGPURotation == 1;
+	struct gpu_cost_ranges pushed;
+	if (ranges) bzero(&pushed, sizeof(pushed));
 	uint64_t flushed = 0;
 	const bool traceSwap = MiniIOSurfaceTracing();
 	uint64_t watchMax = 0;
@@ -2222,7 +2227,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
 			    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0);
-			if (traceSwap && reading && !heldSid) heldSid = b->surface->sid;
+			if ((traceSwap || ranges) && reading && !heldSid) heldSid = b->surface->sid;
 		}
 		if (!reading) {
 			break;
@@ -2278,9 +2283,16 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			continue;
 		}
 		b->flushed = fFlushes;
+		/* Observe the first scanout read/write even if the push is elided. */
+		if (ranges && b->surface && b->surface->scanoutPhys) {
+			const uint32_t access = bos[i].flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE);
+			gpu_cost_page(&pushed, b->surface->sid, access != MSM_SUBMIT_BO_READ);
+		}
+		bool unchanged = false;
 		if (b->surface != NULL) {
 			MiniIOSurface * s = b->surface;
 			uint32_t seed = s->shared()->seed;
+			unchanged = seed == b->seed;
 
 			/* a snapshot of its maker's memory (MiniIOSurface.h): taken again only when the maker has written the
 			 * surface under a lock since, and then out of the cache; never merely because time has passed, which
@@ -2291,7 +2303,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				}
 				b->seed = s->snapshotSeed;
 				b->pushed = began;
-			} else if (seed == b->seed && !b->seen && began - b->pushed < again) {
+			} else if (unchanged && !b->seen && began - b->pushed < again) {
 				continue;
 			} else {
 				b->seed = seed;
@@ -2311,6 +2323,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				offset += length;
 			}
 			gGPUStat.flushed += b->size;
+			if (ranges) pushed.client += b->size;
 			continue;
 		} else if (!(b->flags & GPU_BUFFER_HOST) && (!b->seen || !gGPUCached)) {
 			continue;               /* (a kHakiosHost buffer is the program's cached memory: pushed out every time) */
@@ -2318,8 +2331,18 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (b->kernel == NULL) {
 			continue;               /* (a buffer of no kernel mapping: write-combined for the program, nothing cached) */
 		}
-		hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
-		gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
+		const uint64_t bytes = b->flushSize ? b->flushSize : b->size;
+		hakios_gpu_to_memory(b->kernel, bytes);
+		gGPUStat.flushed += bytes;
+		if (ranges) {
+			MiniIOSurface *s = b->surface;
+			if (s) {
+				gpu_cost_surface(&pushed, bytes, s->scanoutWComb,
+				    s->snapshot != NULL && b->memory == s->snapshot, b->seen, unchanged);
+			} else {
+				pushed.other += bytes;
+			}
+		}
 	}
 	hakios_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
 	gGPUStat.flushing += mach_absolute_time() - began;
@@ -2531,7 +2554,7 @@ out:
 		IODelete(cmds, struct msm_gem_submit_cmd, request->nr_cmds);
 	}
 	/* Emit outside gGPULock. The user client's measured round trip includes
-	 * the cost of emitting this one line; the eight intervals do not. */
+	 * the cost of emitting these lines. The eight intervals do not. */
 	if (sample && ret == kIOReturnSuccess) {
 		gpu_cost_mark(&cost, GPU_COST_TAIL, gpuCostUs());
 		absolutetime_to_nanoseconds(held, &nanos);
@@ -2540,6 +2563,11 @@ out:
 			    request->fence, cost.us[GPU_COST_COPY], cost.us[GPU_COST_LOCK], cost.us[GPU_COST_SCAN],
 			    (unsigned)(nanos / NSEC_PER_USEC), cost.us[GPU_COST_FAIR], cost.us[GPU_COST_FLUSH],
 			    cost.us[GPU_COST_CHECK], cost.us[GPU_COST_RING], cost.us[GPU_COST_TAIL], (unsigned)(flushed >> 10));
+		if (ranges && cost.next == GPU_COST_COUNT)
+			hakios_tl(GPU_COST_RANGES_LINE, request->fence, heldSid, pushed.firstRead, pushed.firstWrite,
+			    (unsigned)(pushed.surface >> 10), (unsigned)(pushed.scan >> 10), (unsigned)(pushed.seen >> 10),
+			    (unsigned)(pushed.expired >> 10), (unsigned)(pushed.snapshot >> 10), (unsigned)(pushed.client >> 10),
+			    (unsigned)(pushed.other >> 10));
 	}
 	return ret;
 }

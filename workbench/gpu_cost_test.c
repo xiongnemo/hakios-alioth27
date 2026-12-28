@@ -8,6 +8,26 @@
 int
 main(void)
 {
+	struct gpu_cost_ranges r = {0};
+	gpu_cost_page(&r, 8, true);
+	gpu_cost_page(&r, 9, false);
+	gpu_cost_page(&r, 12, true);
+	gpu_cost_page(&r, 13, false);
+	assert(r.firstRead == 9 && r.firstWrite == 8 && r.scan == 0);
+	gpu_cost_surface(&r, 10444800, true, false, true, true);
+	assert(r.seen == 10444800 && r.expired == 0);
+	gpu_cost_surface(&r, 10444800, true, false, false, true);
+	gpu_cost_surface(&r, 4096, true, true, true, true);
+	assert((r.surface >> 10) == 20400 && r.scan == r.surface);
+	assert(r.seen == 10444800 && r.expired == 10444800 && r.snapshot == 4096);
+	gpu_cost_surface(&r, 1024, false, false, true, false);
+	gpu_cost_surface(&r, 1024, true, false, false, false);
+	assert(r.firstRead == 9 && r.firstWrite == 8 && (r.scan >> 10) == 20401);
+	assert(r.surface == r.scan + 1024 && r.expired + r.seen == r.surface - 2048);
+	char line[192];
+	const unsigned u = ~0u;
+	int n = snprintf(line, sizeof(line), GPU_COST_RANGES_LINE, u,u,u,u,u,u,u,u,u,u,u);
+	assert(n > 0 && n < (int)sizeof(line) && line[n-2] == '!');
 	struct gpu_cost record;
 	const uint64_t start = 608000000;
 	assert(!gpu_cost_begin(&record, 0, 0));
