@@ -13814,10 +13814,9 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 }
 
 /*
- * Served by construction, as in the compute encoder: each draw here is a whole pass whose tail flushes the CCU and the
- * caches (PC_CCU_FLUSH_COLOR_TS, CACHE_FLUSH_TS) and whose head invalidates them, one queue runs its command buffers
- * in enqueue order, and every allocation is resident for its whole life. A barrier, a fence or a residency request asks
- * for an ordering that is already the only one there is.
+ * A pass flushes at its end. Within a pass the Apple3 trial orders all VS/FS device buffer
+ * writers in encodeDraw, covering these buffer barrier requests even for an indirect draw.
+ * Allocations stay resident for their whole life. No cross-queue fence is implemented here.
  */
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages  { (void)fence; (void)stages; }
 - (void)waitForFence:(id)fence beforeStages:(MTLRenderStages)stages { (void)fence; (void)stages; }

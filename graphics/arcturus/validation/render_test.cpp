@@ -8223,6 +8223,94 @@ TEST(msaa_stencil_survives_a_nonreplayable_draw_in_the_middle) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// Decode the draw body, excluding the pass tail. A tail alone is too late if another draw in
+// this pass reads a VS/FS store. A read-only stage with an IBO should not pay for the flush.
+TEST(joined_device_buffer_writers_wait_on_their_own_flush_under_apple3) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    auto buf = bufferWith(r, "abcd", 4);
+    Bindings b;
+    b.buffers = {Binding{buf.get(), 0}};
+    RenderPass pass;
+    pass.color0 = t.get();
+    for (bool vertex : {true, false}) for (bool writer : {true, false}) for (bool trial : {false, true}) {
+        auto p = flatProgram();
+        auto& stage = vertex ? p.vs : p.fs;
+        stage.k.numSsbos = stage.k.numIbos = 1;
+        p.ssboWrites = !writer ? 0 : vertex ? 1 : 2;
+        render::Options o;
+        o.orderBufferWrites = trial;
+        Encoded e(r, p, pass, wholeDraw(3), o, b, b);
+        CHECK(e.ok);
+        e.stream.clear();
+        std::memset(e.table->contents(), 0xee, render::kTableBytes);
+        CHECK(render::encodeInPass(e.stream, p, pass, wholeDraw(3), b, b, e.vsProgram->gpuAddress(), e.fsProgram->gpuAddress(),
+                                   e.table->gpuAddress(), static_cast<uint8_t*>(e.table->contents()), &e.error, o, nullptr, false));
+        const size_t draw = e.find(CP_DRAW_INDX_OFFSET), flush = e.findEvent(CACHE_FLUSH_TS);
+        CHECK(draw != size_t(-1));
+        CHECK_EQ(render::gmemDrawOk(p, pass, wholeDraw(3), b, b, nullptr), !writer);
+        if (!trial || !writer) {
+            CHECK_EQ(flush, size_t(-1));
+            continue;
+        }
+        const auto& w = e.stream.words();
+        CHECK_EQ(e.find(pm4::kWaitForIdle), 0u);
+        CHECK_EQ(flush, draw + 5);
+        CHECK(flush < w.size() && w.size() - flush >= 13);
+        if (flush >= w.size() || w.size() - flush < 13 || draw >= flush) continue;
+        CHECK_EQ(pm4::decode(w[flush - 1]).opcode, pm4::kWaitForIdle);
+        CHECK_EQ(w[flush + 1], uint32_t(CACHE_FLUSH_TS));
+        const uint64_t ts = e.table->gpuAddress() + render::kTableBufferFlushAt;
+        CHECK_EQ(static_cast<uint32_t*>(e.table->contents())[render::kTableBufferFlushAt / 4], 0u);
+        CHECK_EQ(e.find(CP_WAIT_MEM_GTE), flush + 5);
+        for (size_t cmd : {flush, flush + 5}) {
+            CHECK_EQ(w[cmd + 2] | uint64_t(w[cmd + 3]) << 32, ts);
+            CHECK_EQ(w[cmd + 4], render::kBufferFlushValue);
+        }
+        CHECK_EQ(e.findEvent(CACHE_INVALIDATE), flush + 10);
+        CHECK_EQ(pm4::decode(w[flush + 12]).opcode, pm4::kWaitForIdle);
+    }
+}
+
+// Depth-only MSAA can start tiled, then meet a draw with side effects. Spilling colour or
+// resolving early would drop the prepass depth. Issue all three once in the sysmem recording.
+TEST(apple3_depth_prepass_survives_a_buffer_writer_without_replay) {
+    for (bool vertex : {true, false}) {
+        Rig r;
+        auto ms = msTarget(r), depth = msDepth(r, 4, PixelFormat::kDepth32Float), out = target(r);
+        RenderPass pass = msPass(*ms, *depth, *out);
+        pass.stencil = nullptr;
+        auto p = flatProgram();
+        p.samples = 4;
+        auto writer = p;
+        auto& stage = vertex ? writer.vs : writer.fs;
+        stage.k.numSsbos = stage.k.numIbos = 1;
+        writer.ssboWrites = vertex ? 1 : 2;
+        auto buf = bufferWith(r, "abcd", 4);
+        Bindings b;
+        b.buffers = {Binding{buf.get(), 0}};
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemBinning(true);
+        cb->setGmemMinDraws(0);
+        render::Options o;
+        o.orderBufferWrites = true;
+        CHECK(cb->draw(p, pass, wholeDraw(3), {}, {}, o));
+        pass.load = pass.depthLoad = LoadAction::kLoad;
+        CHECK(cb->draw(writer, pass, wholeDraw(3), b, b, o));
+        CHECK(cb->draw(p, pass, wholeDraw(3), {}, {}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().passes, 1u);
+        CHECK_EQ(cb->counts().gmemPasses, 0u);
+        CHECK_EQ(r.fake->stats().binnedDraws, 0u);
+        CHECK_EQ(r.fake->stats().draws, 3u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().copies, 1u);
+    }
+}
+
 // The same pass keeping its depth (Store) cannot be tiled: in sysmem, the samples written as it draws, and its resolve the
 // 2D engine's after it -- the same picture
 TEST(a_multisample_pass_in_sysmem_is_resolved_after_it) {

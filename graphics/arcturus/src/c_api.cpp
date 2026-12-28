@@ -160,11 +160,13 @@ struct arcturus_engine_kernel {
     std::shared_ptr<CompiledKernel> kernel;   // shared with every command buffer that dispatched it and has not completed
 };
 struct arcturus_engine_queue {
+    bool orderBufferWrites = false;
     std::shared_ptr<CommandQueue> queue;   // (its command buffers hold it too: freed with the last of them)
     std::shared_ptr<Deferrer> deferrer;   // arcturus_engine_queue_set_deferred's; destroyed first (its thread drains)
     ~arcturus_engine_queue() { deferrer.reset(); }
 };
 struct arcturus_engine_cb {
+    render::Options drawOptions;
     std::shared_ptr<CommandBuffer> cb;
     // arcturus_engine_cb_set_vertex_textures's tables, sticky as an encoder's state is: the texture objects held so that
     // what a later draw names is alive, the samplers copied (their four words are all a draw takes)
@@ -1020,6 +1022,7 @@ arcturus_engine_queue* arcturus_engine_queue_new(arcturus_engine_device* d) {
     }
     auto* r = new arcturus_engine_queue;
     r->queue = std::move(q);
+    r->orderBufferWrites = arcturus_engine_device_apple3(d);
     return r;
 }
 
@@ -1038,6 +1041,7 @@ void arcturus_engine_queue_set_deferred(arcturus_engine_queue* q, int on) {
 arcturus_engine_cb* arcturus_engine_cb_new(arcturus_engine_queue* q) {
     auto* r = new arcturus_engine_cb;
     r->cb = q->queue->commandBuffer();
+    r->drawOptions.orderBufferWrites = q->orderBufferWrites;
     r->deferrer = q->deferrer;
     return r;
 }
@@ -2099,7 +2103,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
             d.visibilityReset = pass->visibility_reset != 0;
         }
     }
-    if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb)) {
+    if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb, cb->drawOptions)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }

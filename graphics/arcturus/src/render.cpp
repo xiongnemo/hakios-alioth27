@@ -1379,6 +1379,10 @@ void passTail(pm4::Stream& stream, uint64_t table, const Options& o, bool depth 
 }  // namespace
 
 namespace {
+bool writesDeviceBuffers(const Program& program) {
+    return (program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) || (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2));
+}
+
 // A draw, either WHOLE (its own pass: the batch start, the pass begin, the clears, the draw, the tail) or inside a pass
 // encodeBegin opened (the draw's state and the draw alone: TABLE is then the draw's own, holding only its descriptors;
 // the pass's table, which the batch start pointed the border colours at and the tail writes, is the pass's)
@@ -1716,9 +1720,17 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
     }
 
+    const bool orderWrites = !whole && o.orderBufferWrites && writesDeviceBuffers(program);
+    if (orderWrites && gmem != nullptr) return refuse(why, "cannot replay a device buffer write in GMEM");
+
     // --- nothing is refused from here on: the table, then the stream ---
     if (whole) {
         tableStart(tableCpu);
+    }
+    if (orderWrites) {
+        // Earlier draws may still be reading the buffer. Drain them before this draw can start.
+        stream.waitForIdle();
+        memset(tableCpu + kTableBufferFlushAt, 0, 4);
     }
     memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
     memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
@@ -2349,6 +2361,16 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         stream.packet(CP_MEM_TO_MEM, w, 9);
         stream.packet(pm4::kWaitMemWrites, nullptr, 0);
     }
+    if (orderWrites) {
+        // Draws in one encoder can share a pass. Its tail would come too late for a following draw's
+        // vertex, fragment or indirect reads. Use the compute dispatch's cache flush and wait here,
+        // then invalidate for the consumer. No CCU flush or break of the attachment's lifetime.
+        stream.waitForIdle();
+        eventTimestamp(stream, CACHE_FLUSH_TS, table + kTableBufferFlushAt, kBufferFlushValue, false);
+        waitForWordAtLeast(stream, table + kTableBufferFlushAt, kBufferFlushValue);
+        event(stream, CACHE_INVALIDATE);
+        stream.waitForIdle();
+    }
     if (whole) {
         passTail(stream, table, o, pass.depth != nullptr);
     }
@@ -2683,7 +2705,7 @@ uint32_t drawnAttachments(const Program& program, const RenderPass& pass) {
 }
 
 bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings, const Bindings& fsBindings, std::string* why) {
-    if ((program.vs.k.numSsbos != 0 && (program.ssboWrites & 1)) || (program.fs.k.numSsbos != 0 && (program.ssboWrites & 2))) {
+    if (writesDeviceBuffers(program)) {
         return refuse(why, "a stage that writes its device buffers: replayed per tile it would write them per tile");
     }
     for (const Stage* s : {&program.vs, &program.fs}) {
@@ -4073,7 +4095,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // draw would spill the colours but lose the stencil and depth, which live only
         // in their bins. Keep a sysmem recording until the entire pass is known. The
         // dual path executes just one recording, still using tiles for replayable MSAA.
-        if (gmem && pass.stencil != nullptr) dual = true;
+        if (gmem && (pass.stencil != nullptr || (options.orderBufferWrites && pass.depth != nullptr))) dual = true;
         // GMEM shared among the attachments the pass's like has touched lately, and those this draw needs and the pass
         // clears, rather than among all it has (gmemPlan's LIKELY): CoreAnimation's main pass in 38 bins, not 56.
         // Not a pass with a depth or stencil: those live in the bins alone (gmemPlan), and a draw into an attachment its

@@ -429,7 +429,11 @@ constexpr uint32_t kBlitFlushValue = 11;
 // the binning pass's cache flush, before the tiles read the visibility streams (fd6's FD6_FLUSH_CACHE after it)
 constexpr uint32_t kTableBinFlushAt = 76;
 constexpr uint32_t kBinFlushValue = 12;
+// A draw writing a device buffer waits on its own table (not the pass's tail or a framebuffer fetch).
+constexpr uint32_t kTableBufferFlushAt = 80;
+constexpr uint32_t kBufferFlushValue = 13;
 constexpr uint32_t kTableZeroedBytes = 96;        // what tableStart zeroes from kTableTimestampsAt: every word above
+static_assert(kTableBufferFlushAt + 4 <= kTableZeroedBytes, "the draw's buffer flush word fits");
 static_assert(kTableMoreClearFlushAt + 4 * (kMaxColorOutputs - 1) <= kTableZeroedBytes, "the Clears' words are zeroed");
 // an occlusion query's two snapshots of the running sample count (RB_SAMPLE_COUNT_ADDR), begin and end, 64 bits each
 // and 16 bytes apart as turnip's occlusion_query_slot has them (a padding word after each)
@@ -498,6 +502,7 @@ struct Options {
     bool tailCacheFlush = true;  // CACHE_FLUSH_TS + CP_WAIT_MEM_GTE, as compute's tail
     bool tailRbDone = false;     // RB_DONE_TS + wait: in neither witness's render end; here for the bisect
     bool tailTimestampBit = false;   // must stay clear (28 October); here for the fake's test only
+    bool orderBufferWrites = false;   // Apple3 trial: serialize VS/FS device writes even between draws of one pass
     bool dedupRegs = true;       // in an open pass, a register write that would put the value the register already holds is
                                  // left out (CommandBuffer::draw); off: every draw writes all of its state, as before
     bool gmem = true;            // a pass that qualifies (gmemPlan) is drawn tile by tile in GMEM: each tile loaded, every draw of the
