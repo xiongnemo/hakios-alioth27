@@ -810,5 +810,41 @@ class SlpiImage(unittest.TestCase):
         build('invalid', False, SLPI_REGISTRY='2', SLPI_FW_DIR=str(self.src))
 
 
+
+class LinksOfTheImage(unittest.TestCase):
+    """The IPSW's absolute links, which the extraction writes with this machine's path in front, as the phone has to read them."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.rootfs = self.dir / 'unpacked/rootfs'
+        bundles = self.rootfs / 'System/Library/LocationBundles'
+        bundles.mkdir(parents=True)
+        (self.rootfs / 'System/Library/Weather.framework').mkdir()
+        os.symlink(f'{self.rootfs}/System/Library/Weather.framework', bundles / 'Weather.framework')
+        os.symlink('../Weather.framework', bundles / 'Beside.framework')
+        os.symlink('/System/Library/Weather.framework', bundles / 'Plain.framework')
+
+    def links(self, root):
+        with mock.patch.object(mkimage26, 'ROOT', str(root)):
+            return dict((rel.split('/')[-1], target) for rel, target in mkimage26.links(False))
+
+    def test_a_link_is_the_phones_also_through_a_second_name_of_the_rootfs(self):
+        wanted = {'Weather.framework': '/System/Library/Weather.framework', 'Beside.framework': '../Weather.framework',
+                  'Plain.framework': '/System/Library/Weather.framework'}
+        self.assertEqual(self.links(self.rootfs), wanted)
+        # another directory for what is built, its rootfs only a link to the one that was unpacked
+        (self.dir / 'fresh').mkdir()
+        os.symlink(self.rootfs, self.dir / 'fresh/rootfs')
+        self.assertEqual(self.links(self.dir / 'fresh/rootfs/.'), wanted)
+        self.assertEqual(self.links(self.dir / 'fresh/rootfs'), wanted)
+
+    def test_a_link_to_this_machine_stops_the_image(self):
+        os.symlink('/home/somebody/elsewhere/rootfs/sbin/fsck_hfs', self.rootfs / 'System/fsck_hfs')
+        with self.assertRaises(SystemExit) as stopped:
+            self.links(self.rootfs)
+        self.assertIn('System/fsck_hfs is a link to /home/somebody', str(stopped.exception))
+
+
 if __name__ == '__main__':
     unittest.main()

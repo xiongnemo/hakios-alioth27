@@ -370,10 +370,19 @@ def device_target(target):
     """a link's target as the phone resolves it: the extraction wrote 190 of the IPSW's absolute links with this
     machine's path to the rootfs in front (/home/.../ios27/rootfs/System/...), which on the phone is nothing --
     /System/Library/LocationBundles/MercuryPosterExtension.appex among them, and locationd, asked for authorization in
-    that bundle's name, failed CLAppMonitor's assert `bundle != nullptr` and died (the wallpaper gallery's crashes)"""
-    if target == ROOT or target.startswith(ROOT + '/'):
-        return target[len(ROOT):] or '/'
+    that bundle's name, failed CLAppMonitor's assert `bundle != nullptr` and died (the wallpaper gallery's crashes).
+    IOS may be another directory whose rootfs is a link to the extracted one: the links say where that one is"""
+    for root in (ROOT, os.path.realpath(ROOT)):
+        if target == root or target.startswith(root + '/'):
+            return target[len(root):] or '/'
     return target
+
+
+def foreign_target(target):
+    """whether a link leads to a place of this machine and not of the phone: absolute, and its first directory is none of the root
+    filesystem's (a tree that was moved after its extraction)"""
+    top = target.split('/')[1] if target.startswith('/') else ''
+    return top in ('home', 'Users', 'root', 'mnt', 'tmp') and not os.path.lexists(os.path.join(ROOT, top))
 
 
 def links(minimal):
@@ -386,7 +395,11 @@ def links(minimal):
                 rel = full[len(ROOT) + 1:]
                 if minimal and '/' in rel and not rel.startswith(('usr/lib/', 'System/Library/Frameworks/')):
                     continue
-                out.append((rel, device_target(os.readlink(full))))
+                target = device_target(os.readlink(full))
+                if foreign_target(target):
+                    sys.exit(f'mkimage26: {rel} is a link to {target}, a place of this machine: was the IPSW unpacked elsewhere? '
+                             f'({ROOT} is {os.path.realpath(ROOT)})')
+                out.append((rel, target))
     return out
 
 
