@@ -847,6 +847,46 @@ arcturus_engine_texture* arcturus_engine_texture_new_buffer(arcturus_engine_buff
     return r;
 }
 
+// This SPI has no row pitch. Only import unambiguous layouts. In particular
+// do not infer a longer pitch from page padding or a decoded PVRTC/XR format.
+arcturus_engine_texture* arcturus_engine_texture_new_host(arcturus_engine_device* d, void* memory, uint64_t length,
+        unsigned pixelFormat, unsigned width, unsigned height, unsigned usage, void (*released)(void*), void* context) {
+    const auto format = PixelFormat(pixelFormat);
+    switch (format) {
+    case PixelFormat::kR8Unorm:
+    case PixelFormat::kRG8Unorm:
+    case PixelFormat::kRGBA8Unorm:
+    case PixelFormat::kRGBA8UnormSrgb:
+    case PixelFormat::kBGRA8Unorm:
+    case PixelFormat::kBGRA8UnormSrgb:
+    case PixelFormat::kR16Float:
+    case PixelFormat::kRG16Float:
+    case PixelFormat::kRGBA16Float:
+        break;
+    default:
+        failed("host texture: expected a linear colour format with native storage");
+        return nullptr;
+    }
+    const uint64_t row = uint64_t(width) * formatInfo(format)->bytesPerPixel;
+    if (!memory || width == 0 || height == 0 || width > 32767 || height > 32767 || (row & 63) ||
+        row * height != length || uintptr_t(memory) > UINTPTR_MAX - length || !usage ||
+        (usage & ~(kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget))) {
+        failed("host texture: expected exactly one plane of tight 64-byte-aligned rows");
+        return nullptr;
+    }
+    // A failed view must leave memory with its caller for the copy path.
+    auto* b = arcturus_engine_buffer_new_host(d, memory, length, nullptr, nullptr);
+    if (!b) return nullptr;
+    auto* t = arcturus_engine_texture_new_buffer(b, unsigned(TextureType::k2D), pixelFormat, width, height, usage, 0, row);
+    if (t && released) b->buffer->setReleased([released, context] { released(context); });
+    arcturus_engine_buffer_free(b);
+    return t;
+}
+
+int arcturus_engine_texture_is_host(arcturus_engine_texture* t) {
+    return t && t->texture->buffer()->bo().host();
+}
+
 arcturus_engine_texture* arcturus_engine_texture_new_view(arcturus_engine_texture* t, unsigned pixelFormat, unsigned type, unsigned baseLevel, unsigned levels,
                                                     unsigned baseSlice, unsigned slices) {
     std::string why;

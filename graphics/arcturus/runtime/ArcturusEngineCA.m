@@ -585,6 +585,31 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 
 @class ArcturusTrim;
 
+/* what a no-copy resource owes its caller, told by the engine once neither the GPU nor the kernel has the pages */
+struct hm_host_caller {
+	void (^deallocator)(void *, NSUInteger);
+	void *bytes;
+	NSUInteger length;
+};
+
+static void
+hm_host_released(void *context)
+{
+	struct hm_host_caller *c = context;
+
+	if (c->deallocator != nil) {
+		c->deallocator(c->bytes, c->length);
+		[c->deallocator release];
+	}
+	free(c);
+}
+
+struct hm_host_texture {
+	void *bytes;
+	NSUInteger length;
+	void (^deallocator)(void *, NSUInteger);
+};
+
 @interface ArcturusDevice : _MTLDevice {
 	io_service_t _acceleratorService;        /* the IOAcceleratorES service Metal handed us */
 	arcturus_engine_device *_gpu;               /* arcturus-engine's device: the kernel's HakiosGPU client */
@@ -597,6 +622,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	ArcturusTrim *_trim;  /* nil unless metal_trim selected this process */
 }
 - (arcturus_engine_device *)hakiosDevice;
+- (id)hakiosNewTextureWithDescriptor:(MTLTextureDescriptor *)descriptor host:(const struct hm_host_texture *)host;
 @end
 
 @interface ArcturusBuffer : _MTLResource {
@@ -4198,6 +4224,7 @@ hm_install_dynamic_stride(void)
 
 static bool hm_apple3;
 static bool hm_nocopy;     /* metal_nocopy */
+static bool hm_nocopy_tex; /* metal_nocopy_tex */
 
 static bool
 hm_apple3_enabled(void)
@@ -4227,6 +4254,8 @@ hm_device_policy(uint32_t chip)
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
 			hm_nocopy = hm_metal_opt_in(chip, name, args, "metal_nocopy");
+			hm_nocopy_tex = hm_metal_opt_in(chip, name, args, "metal_nocopy_tex");
+			if (hm_nocopy_tex) hm_print("metal-nocopy-tex: enabled for %s\n", name);
 			if (hm_nocopy) hm_print("metal-nocopy: enabled for %s\n", name);
 			if (hm_metal_option(chip, name, args, "metal_vertex_stride")) {
 				hm_dynamic_stride = hm_install_dynamic_stride();
@@ -4823,19 +4852,28 @@ hm_print_callers(const char *what)
 	return [[ArcturusTextureLayout alloc] initWithDescriptor:descriptor blockW:bw blockH:bh bytes:bytes];
 }
 
-/* A texture over the caller's bytes (QuartzCore's, for an image it already holds in memory): copied into a texture of
- * the GPU's own, as a no-copy buffer is, with the rows LENGTH / height bytes apart -- the one layout the call can mean
- * without a bytesPerRow of its own. The caller's bytes are handed back to its deallocator when the texture goes. */
+/* metal_nocopy_tex=NAME opts into direct use of the caller's tight 2D rows.
+ * A failed import leaves ownership here. Keep the previous length/height
+ * convention for copied rows and the packed block layout for levels. */
 - (id)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)descriptor
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	ArcturusTexture *texture = [self newTextureWithDescriptor:descriptor];
+	const struct hm_host_texture host = { bytes, length, deallocator };
+	ArcturusTexture *texture = hm_nocopy_tex ? [self hakiosNewTextureWithDescriptor:descriptor host:&host] :
+						 [self newTextureWithDescriptor:descriptor];
 	NSUInteger height = [descriptor height], width = [descriptor width];
 	NSUInteger pitch = height != 0 ? length / height : 0;
 	unsigned bw = 1, bh = 1, bytesPer = 0;
 
 	if (texture == nil) {
 		return nil;   /* refused by name in -newTextureWithDescriptor: */
+	}
+	if (hm_nocopy_tex) {
+		if (arcturus_engine_texture_is_host([texture hakiosTexture])) {
+			HM_ONCE("metal-nocopy-tex: mapped %lux%lu, %lu bytes\n", (unsigned long)width, (unsigned long)height, (unsigned long)length);
+			return texture;
+		}
+		HM_ONCE("metal-nocopy-tex: copy fallback %lux%lu, %lu bytes\n", (unsigned long)width, (unsigned long)height, (unsigned long)length);
 	}
 	/* a compressed format, or levels: the bytes are in the layout -newTextureLayoutWithDescriptor: described (each level
 	 * in turn, rows of blocks packed tight), as ImageIO staged them through it */
@@ -6223,6 +6261,11 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
  */
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
+	return [self hakiosNewTextureWithDescriptor:descriptor host:NULL];
+}
+
+- (id)hakiosNewTextureWithDescriptor:(MTLTextureDescriptor *)descriptor host:(const struct hm_host_texture *)host
+{
 	HM_MAIN_TIMED("newTextureWithDescriptor");
 	arcturus_engine_texture *texture;
 	MTLTextureUsage usage;
@@ -6342,6 +6385,30 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 	swizzle = [descriptor swizzle];
 	const BOOL remap = swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen ||
 	    swizzle.blue != MTLTextureSwizzleBlue || swizzle.alpha != MTLTextureSwizzleAlpha;
+	/* Validate against the same descriptor rules as a regular texture, then
+	 * try the caller's pages before allocating any backing or choosing UBWC.
+	 * Leave the callback disarmed until both wrappers have succeeded. */
+	if (host && host->bytes && host->length && !remap && [descriptor textureType] == MTLTextureType2D &&
+	    [descriptor storageMode] == MTLStorageModeShared && [descriptor mipmapLevelCount] == 1 &&
+	    [descriptor pixelFormat] <= UINT32_MAX && [descriptor sampleCount] == 1) {
+		struct hm_host_caller *c = host->deallocator ? calloc(1, sizeof(*c)) : NULL;
+		if (!host->deallocator || c) {
+			texture = arcturus_engine_texture_new_host(_gpu, host->bytes, host->length, (unsigned)[descriptor pixelFormat],
+								   (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage,
+								   c ? hm_host_released : NULL, c);
+			if (texture) {
+				ArcturusTexture *made = [ArcturusTexture alloc];
+				if (!made) {
+					arcturus_engine_texture_free(texture);
+					return nil;
+				}
+				made = [made initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
+				if (made && c) *c = (struct hm_host_caller){ [host->deallocator copy], host->bytes, host->length };
+				return made;
+			}
+			free(c);
+		}
+	}
 	/* (a memoryless texture of one 1D or 2D slice: its memory from hm_memoryless_take, and back there at its dealloc) */
 	const BOOL memoryless = [descriptor storageMode] == MTLStorageModeMemoryless && !hm_compress(descriptor, usage) &&
 				([descriptor textureType] == MTLTextureType2D || [descriptor textureType] == MTLTextureType1D);
@@ -6965,23 +7032,6 @@ HM_REFUSES_OUT_LOUD
 	_callerLength = length;
 }
 
-/* what a no-copy buffer owes its caller, told by the engine once neither the GPU nor the kernel has the pages */
-struct hm_host_caller {
-	void (^deallocator)(void *, NSUInteger);
-	void *bytes;
-	NSUInteger length;
-};
-
-static void
-hm_host_released(void *context)
-{
-	struct hm_host_caller *c = context;
-
-	c->deallocator(c->bytes, c->length);
-	[c->deallocator release];
-	free(c);
-}
-
 /* nil when the kernel does not take the pages (not the start of a page, not wirable): the caller copies then */
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device host:(void *)bytes length:(NSUInteger)length
 			 deallocator:(void (^)(void *, NSUInteger))deallocator
@@ -7199,8 +7249,8 @@ HM_REFUSES_OUT_LOUD
 
 - (id)device                                { return _device; }
 - (MTLStorageMode)storageMode               { return MTLStorageModeShared; }
-- (MTLCPUCacheMode)cpuCacheMode             { return MTLCPUCacheModeWriteCombined; }
-- (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
+- (MTLCPUCacheMode)cpuCacheMode             { return arcturus_engine_texture_is_host(_texture) ? MTLCPUCacheModeDefaultCache : MTLCPUCacheModeWriteCombined; }
+- (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | ((MTLResourceOptions)[self cpuCacheMode] << MTLResourceCPUCacheModeShift); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return nil; }
 - (NSUInteger)heapOffset                    { return 0; }

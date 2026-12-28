@@ -28,6 +28,78 @@ TEST(chip_names_do_not_select_or_enable_a_driver) {
     CHECK(!arcturus_engine_chip_known(ARCTURUS_ENGINE_CHIP == 635 ? 0x06050002 : 0x06030500));
 }
 
+TEST(host_texture_shares_tight_rows_until_the_last_view_and_blit_are_done) {
+    auto* d = arcturus_engine_open_fake();
+    auto* q = arcturus_engine_queue_new(d);
+    alignas(16384) uint8_t memory[16384]{};
+    std::atomic<int> freed{0};
+    const auto release = [](void* p) { static_cast<std::atomic<int>*>(p)->fetch_add(1); };
+    auto* t = arcturus_engine_texture_new_host(d, memory, sizeof(memory), 80, 64, 64, 7, release, &freed);
+    CHECK(t && arcturus_engine_texture_is_host(t));
+    CHECK(arcturus_engine_texture_contents(t) == memory);
+    CHECK_EQ(arcturus_engine_texture_bytes_per_row(t), 256u);
+    auto* view = arcturus_engine_texture_new_view(t, 80, 2, 0, 1, 0, 1);
+    CHECK(view && arcturus_engine_texture_is_host(view));
+    arcturus_engine_texture_free(t);
+    CHECK_EQ(freed.load(), 0);
+    auto* other = arcturus_engine_texture_new(d, 2, 80, 64, 64, 7);
+    CHECK(other && !arcturus_engine_texture_is_host(other));
+    // CPU edits after import must be seen by a GPU read.
+    for (size_t i = 0; i < sizeof(memory); i++) memory[i] = uint8_t(i + i / 256);
+    auto* cb = arcturus_engine_cb_new(q);
+    CHECK_EQ(arcturus_engine_cb_blit(cb, view, 0, 0, 0, 64, 64, other, 0, 0, 0, 64, 64, 0), 0);
+    arcturus_engine_cb_commit(cb, nullptr, nullptr);
+    arcturus_engine_cb_wait(cb);
+    CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+    uint8_t image[sizeof(memory)]{};
+    CHECK_EQ(arcturus_engine_texture_read(other, 0, 0, 64, 64, image, 256), 0);
+    CHECK(!memcmp(memory, image, sizeof(memory)));
+    arcturus_engine_cb_free(cb);
+    memset(memory, 0x55, sizeof(memory));
+    cb = arcturus_engine_cb_new(q);
+    CHECK_EQ(arcturus_engine_cb_blit(cb, other, 0, 0, 0, 64, 64, view, 0, 0, 0, 64, 64, 0), 0);
+    arcturus_engine_texture_free(other);
+    arcturus_engine_texture_free(view);
+    CHECK_EQ(freed.load(), 0);
+    arcturus_engine_cb_commit(cb, nullptr, nullptr);
+    arcturus_engine_cb_wait(cb);
+    CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+    CHECK(!memcmp(memory, image, sizeof(memory)));
+    arcturus_engine_cb_free(cb);
+    arcturus_engine_queue_free(q);
+    CHECK_EQ(freed.load(), 1);
+    arcturus_engine_close(d);
+}
+
+TEST(host_texture_rejects_layouts_without_taking_the_callers_bytes) {
+    auto* d = arcturus_engine_open_fake();
+    alignas(16384) uint8_t memory[32768]{};
+    int freed = 0;
+    auto go = [&](void* bytes, uint64_t n, unsigned fmt, unsigned w, unsigned h, unsigned usage = 1) {
+        return arcturus_engine_texture_new_host(d, bytes, n, fmt, w, h, usage, [](void* p) { ++*static_cast<int*>(p); }, &freed);
+    };
+    for (unsigned fmt : {160, 166, 186, 253, 260, 550, 555, 0, 9999})
+        CHECK(!go(memory, 16384, fmt, 64, 64));
+    CHECK(!go(memory + 4096, 16384, 80, 64, 64));
+    CHECK(!go(nullptr, 16384, 80, 64, 64));
+    CHECK(!go(memory, 16383, 80, 64, 64));
+    CHECK(!go(memory, 32768, 80, 64, 64));
+    CHECK(!go(memory, 63 * 64 * 4, 80, 63, 64));
+    CHECK(!go(memory, 16384, 80, 64, 64, 8));
+    CHECK(!go(memory, 0, 80, 0, 64));
+    CHECK(!go(memory, UINT64_MAX, 80, UINT32_MAX, UINT32_MAX));
+    CHECK_EQ(freed, 0);
+    for (unsigned fmt : {10, 30, 70, 71, 80, 81, 25, 65, 115}) {
+        unsigned bw, bh, cpp;
+        CHECK(arcturus_engine_format_block(fmt, &bw, &bh, &cpp));
+        auto* t = go(memory, 64 * 64 * cpp, fmt, 64, 64);
+        CHECK(t && arcturus_engine_texture_contents(t) == memory);
+        arcturus_engine_texture_free(t);
+    }
+    CHECK_EQ(freed, 9);
+    arcturus_engine_close(d);
+}
+
 TEST(c_api_copy_and_callbacks) {
     arcturus_engine_device* d = arcturus_engine_open_fake();
     CHECK(d != nullptr);
