@@ -242,6 +242,7 @@ struct TextureDesc {
     // through its flag buffer -- and has no rows at all (replace and read refuse it)
     bool compressed = false;
     bool allowBlock3D = false;           // device opt-in for sampled 3D ASTC LDR, ETC2 and EAC, independent of UBWC
+    bool msDepthPitch = false;           // opt in to the sampled D32 plane's MSAA alignment (4 bytes x samples)
 };
 
 class Texture {

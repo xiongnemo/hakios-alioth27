@@ -661,6 +661,7 @@ arcturus_engine_texture* arcturus_engine_texture_new_multisample(arcturus_engine
     desc.samples = samples;
     desc.usage = usage;
     if (pixelFormat == kMetalStencil8) return newStencil8(d, desc);
+    desc.msDepthPitch = arcturus_engine_device_apple3(d);
     std::string why;
     std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
     if (t == nullptr) {

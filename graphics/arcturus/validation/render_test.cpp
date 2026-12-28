@@ -6166,6 +6166,63 @@ TEST(a_multisample_texture_is_cleared_whole_and_resolved_to_the_mean) {
     expectRefusal(cb->error(), "a resolve that scales or filters: a multisample source is resolved pixel for pixel");
 }
 
+// Exercise the real descriptor path with an MS texture slot in the fixture
+// metadata. FakeGpu validates the binding and words, not fragment arithmetic.
+TEST(a_tiled_depth_read_names_the_opted_in_samples_pitch) {
+    using namespace a6xx;
+    Rig r;
+    auto color = target(r);
+    RenderPass pass;
+    pass.color0 = color.get();
+    auto p = texProgram();
+    p.fs.k.textures[0].dim = kTexDimMS;
+    Sampler s = nearestClamp();
+    for (const auto format : {PixelFormat::kDepth32Float, PixelFormat::kDepth32FloatStencil8, PixelFormat::kRGBA8Unorm}) {
+        for (unsigned count : {1u, 2u, 4u}) {
+            TextureDesc d;
+            d.type = count == 1 ? TextureType::k2D : TextureType::k2DMultisample;
+            d.width = 73;
+            d.height = 37;
+            d.format = format;
+            d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+            d.samples = count;
+            std::string why;
+            auto legacy = Texture::make(*r.gpu, d, &why);
+            d.msDepthPitch = true;
+            auto actual = Texture::make(*r.gpu, d, &why);
+            CHECK(legacy && actual);
+            if (!legacy || !actual) return;
+            const auto old = legacy->sampledDescriptor();
+            const auto now = actual->sampledDescriptor();
+            CHECK_EQ(old.dword[2] & A6XX_TEX_CONST_2_PITCHALIGN__MASK, A6XX_TEX_CONST_2_PITCHALIGN(2));
+            CHECK_EQ(legacy->bytesPerRow(), actual->bytesPerRow());
+            CHECK_EQ(legacy->buffer()->length(), actual->buffer()->length());
+            if (count == 1 || format == PixelFormat::kRGBA8Unorm) {
+                CHECK_EQ(old.dword[2], now.dword[2]);
+                continue;
+            }
+            CHECK_EQ(now.dword[2], (old.dword[2] & ~A6XX_TEX_CONST_2_PITCHALIGN__MASK) |
+                                    A6XX_TEX_CONST_2_PITCHALIGN(count == 2 ? 3 : 4));
+            CHECK_EQ(now.dword[0] & A6XX_TEX_CONST_0_SAMPLES__MASK, A6XX_TEX_CONST_0_SAMPLES(count == 2 ? MSAA_TWO : MSAA_FOUR));
+            CHECK_EQ(now.dword[0] & A6XX_TEX_CONST_0_TILE_MODE__MASK, A6XX_TEX_CONST_0_TILE_MODE(TILE6_3));
+            CHECK(now.dword[3] & A6XX_TEX_CONST_3_TILE_ALL);
+            Bindings fs;
+            fs.textures = {actual.get()};
+            fs.samplers = {&s};
+            Encoded e(r, p, pass, wholeDraw(6), {}, {}, fs);
+            CHECK(e.ok);
+            if (!e.ok) return;
+            uint32_t* words = e.tableWords() + render::kTableFsAt / 4;
+            CHECK(memcmp(words, now.dword, sizeof now.dword) == 0);
+            Raw raw(r);
+            CHECK_EQ(raw.submit(e.stream.words()), 0);
+            words[2] = (words[2] & ~A6XX_TEX_CONST_2_PITCHALIGN__MASK) | A6XX_TEX_CONST_2_PITCHALIGN(1);
+            CHECK_EQ(raw.submit(e.stream.words()), ETIMEDOUT);
+            CHECK(has(r.fake->stats().lastFault, "a sampled 32-bit depth layout"));
+        }
+    }
+}
+
 // A depth texture sampled (a shadow map's lookup): tri_shadow_fs compares each pixel's texel of a Depth32Float texture
 // with REF through a Less sampler. The FS's table holds the tiled view (TILE6_3, TILE_ALL), which the fake reads as the
 // depth layout; the same draw with TILE_ALL taken off that descriptor is refused by the fake (the twin: its rule bites).

@@ -621,7 +621,14 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
     if (buffer == nullptr) {
         return nullptr;
     }
-    return adopt(new Texture(std::move(buffer), desc, info, pitch));
+    // This D32 plane already has a 64 * (4 * samples) byte pitch alignment.
+    // Match its sampled descriptor to fdl6_layout (fd6_layout.c:88,134,179,201)
+    // and fdl6_view_init (fd6_view.c:244). A TILE_ALL image has no linear
+    // mips, so a smaller hint need not have changed any measured address.
+    const bool msDepth = desc.msDepthPitch && desc.samples > 1 &&
+                         (desc.format == PixelFormat::kDepth32Float || desc.format == PixelFormat::kDepth32FloatStencil8);
+    const uint32_t align = msDepth ? log2u(info->bytesPerPixel * desc.samples) : ~0u;
+    return adopt(new Texture(std::move(buffer), desc, info, pitch, 0, align));
 }
 
 namespace {

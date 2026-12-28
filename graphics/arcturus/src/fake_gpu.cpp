@@ -639,7 +639,11 @@ bool FakeGpu::check2d(const uint32_t* d, const char* what, uint32_t i, bool samp
         return true;
     }
     if (tile == TILE6_LINEAR && linearOverUbwc(base, who)) return false;
-    if (tile != TILE6_LINEAR && (tile != TILE6_3 || !sampled || bpp != 4 || (d[3] & A6XX_TEX_CONST_3_TILE_ALL) == 0)) {
+    // bpp already includes the sample count. Check the specific D32 plane
+    // layout rather than accepting arbitrary multisampled tiled formats.
+    const bool tiledDepth = tile == TILE6_3 && fmt == FMT6_32_FLOAT && (ns == 2 || ns == 4) && bpp == 4 * ns &&
+                            unit == 64 * bpp && base % 4096 == 0 && at(base, ((uint64_t(height) + 15) & ~uint64_t(15)) * pitch);
+    if (tile != TILE6_LINEAR && (tile != TILE6_3 || !sampled || (bpp != 4 && !tiledDepth) || (d[3] & A6XX_TEX_CONST_3_TILE_ALL) == 0)) {
         fault(who + text(": tile mode %llu", tile) + ((d[3] & A6XX_TEX_CONST_3_TILE_ALL) ? " with TILE_ALL" : " without TILE_ALL") +
               ": linear, or a sampled 32-bit depth layout (TILE6_3, TILE_ALL), is what this GPU model reads");
         return false;
