@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "arcturus-engine/compiler.hpp"
+#include "arcturus-engine/patch.hpp"
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/fake_gpu.hpp"
 #include "arcturus-engine/gpu.hpp"
@@ -3161,6 +3162,17 @@ TEST(apple3_patch_vertices_link_to_hull_with_and_without_control_indices) {
             CHECK(hs);
             if (!hs) continue;
             CHECK_EQ(vs->outputWords * points, hs->outputWords);
+            PatchBatch layout{};
+            layout.points = points;
+            layout.attributes = attrs;
+            layout.quad = quad;
+            PatchGeometry geom{};
+            CHECK(patchGeometry(layout, vs->outputWords, hs->outputWords, hs->factorWords, 0,
+                                0x100000000ull, PatchGeometry::bytes, geom));
+            CHECK_EQ(geom.hs[0], hs->outputWords * 4);
+            CHECK_EQ(geom.ds[2], hs->outputWords);
+            CHECK_EQ(geom.subdraw % points, 0u);
+            CHECK(geom.subdraw >= points);
             CHECK(vs->outputMap.size() >= hs->inputMapWords);
             if (vs->outputMap.size() >= hs->inputMapWords) for (unsigned i = 13; i < hs->inputMapWords; ++i) {
                 CHECK_EQ(vs->outputMap[i], (i - 13) * 16); // bytes in local memory
