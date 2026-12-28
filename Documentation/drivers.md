@@ -91,6 +91,38 @@ whose cores each vote, where only the first is written here). `cpufreq=1` raises
 leaves it there for the loader; `scmi_perf=2` asks its domains back to the levels they were found at, and `ddr=` gives
 its vote back, at the run's end.
 
+**Charger observation on alioth.** Add `charger_look=1` to `battery=1` to log
+`charger-look:` on the first fuel-gauge poll, every 12 polls (about one minute), and on each
+observed USB insertion or removal. An initial unknown USB value followed by a valid one gives
+`event=known`. An edge at the minute boundary gives one line. The option is off by default.
+It adds no thread, writes no peripheral and does not change what is handed to Darwin.
+
+* `apsd` is the PM8150B source classification. `raw` gives decimal status/result. This does
+  not verify PD, the power delivered or any negotiated rate. `icl_cfg_ma` and `fcc_ma` are
+  configured ceilings. `icl_max_ma` is the DC-DC maximum and `aicl_ma` its result only with
+  USB present and AICL done. `fv_mv` is the programmed float voltage. `vbat_uv` and
+  `ibat_ua` come from the gauge. Positive current enters the pack. Its net current can be
+  negative even in a charging phase. Missing values use `-1`, or `na` for signed current.
+* `temp_bits` gives the battery, die, skin, connector and SMB temperature status in that
+  order. The battery bits 5 through 0 mean warm/cool/hot/cold/hot-AFP/cold-AFP.
+  The others are the four shutdown/reset/upper/lower comparator bits. No conversion to
+  degrees is performed. The BQ25970 at `i2c@884000`, address `0x66`, remains unknown.
+  Neither the gauge memory window nor this separate bus is started for the observation.
+* `report=sent` marks a call to `hakios_battery_report`. `held` means that call reused
+  the previous USB value after a read failure. `none` means the gauge sample failed and
+  only the observer looked at USB. `status` is the reported battery status (1 charging,
+  2 discharging, 3 not charging, 4 full). `BoardBattery.cpp` sets `ExternalConnected`
+  and `IsCharging` and calls `updateStatus()`. The port is polled every five seconds.
+  A short pulse can be missed, and a bad reading can delay a change. The faster ADSP
+  plug watch belongs to another reporting path. Use `battmgr=0` with the audio DSP
+  to isolate the gauge, and `battery_test 90 1` to compare the kernel with powerd.
+  Only an observed device can confirm SpringBoard's indicator and sound.
+
+Register sources are the board's PM8150B SID 2 SMB5 and FG Gen4 nodes, the K40 16.5
+`hakios.battery.c` gauge conversions, and the SM8250 Linux `drivers/power/supply/qcom`
+definitions in `smb5-reg.h`, `qpnp-smb5.c` (`smb5_pm8150b_params`) and
+`smb5-lib.c` (`smblib_get_apsd_result`, `smblib_get_prop_input_current_settled`).
+
 **How long the charge lasts.** Darwin's power source says it in minutes, as a fuel gauge of Apple's does:
 `TimeRemaining` (-1 while not known), `AvgTimeToEmpty` and `AvgTimeToFull` (65535 for the one that is not happening
 or not known). `board/battery.c` works the minutes out of every reading it hands on (`board/battery_core.h`):

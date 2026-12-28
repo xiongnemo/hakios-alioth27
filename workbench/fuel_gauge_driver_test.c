@@ -347,10 +347,141 @@ rest_polls(void)
 	no_write();
 }
 
+/* K40's SMB5 blocks. Extra channels belong to a different EE and
+ * may be observed. They must never receive writes. */
+static struct spmi_peripheral dcdc_model = { .id = 0x211 }, misc_model = { .id = 0x216 };
+
+static void
+charger_phone(void)
+{
+	phone("alioth");
+	boot_args = "battery=1 charger_look=1";
+	spmi_channel(14, &dcdc_model, 4);
+	spmi_channel(15, &misc_model, 5);
+	usb_model.reg[0x10] = 0x10;
+	bytes(&usb_model, 0x07, 3, 0xc8);  /* done, QC, DCP + QC3, reserved bit */
+	usb_model.reg[0x70] = 60;
+	dcdc_model.reg[0x06] = 50;
+	dcdc_model.reg[0x07] = 42;       /* a different part's ICL result */
+	dcdc_model.reg[0x08] = 37;
+	dcdc_model.reg[0x0a] = 1;
+	charger_model.reg[0x06] = 3;
+	charger_model.reg[0x0d] = 0xe0;
+	charger_model.reg[0x61] = 120;
+	charger_model.reg[0x70] = 86;
+	bytes(&misc_model, 0x07, 0xf1, 2);
+	bytes(&misc_model, 0x09, 4, 8);
+}
+
+static void
+charger_off(void)
+{
+	charger_phone();
+	boot_args = "battery=1";
+	CHECK(fg_find(), "gauge");
+	charger_look_start();
+	CHECK(!look.enabled && fg_poll(false) && spmi.transfers == 6, "only normal reads");
+	boot_args = "battery=1 charger_look=2";
+	charger_look_start();
+	CHECK(!look.enabled && fg_poll(false) && spmi.transfers == 12 && !logged("charger-look:"), "no other mode");
+	no_write();
+}
+
+static void
+charger_foreign(void)
+{
+	phone("phone-keys");
+	boot_args = "battery=1 charger_look=1";
+	CHECK(fg_find(), "gauge");
+	charger_look_start();
+	CHECK(!look.enabled && fg_poll(false) && spmi.transfers == 5 && !logged("charger-look:"), "alioth only");
+	no_write();
+}
+
+static void
+charger_sample(void)
+{
+	charger_phone();
+	CHECK(fg_find(), "gauge");
+	charger_look_start();
+	CHECK(look.enabled && fg_poll(false), "first sample");
+	CHECK(logged("charger-look: poll=1 event=first usb=1 report=sent status=1 apsd=HVDCP3 raw=3/200"), "%s", log_text);
+	CHECK(logged("icl_cfg_ma=3000 icl_max_ma=2500 aicl_done=1 aicl_ma=1850 fcc_ma=6000 ibat_ua=-249999 vbat_uv=4003896 fv_mv=4460"),
+	    "set limits differ from net current: %s", log_text);
+	CHECK(logged("temp_c=unknown temp_bits=32/1/2/4/8 bq25970=unknown end\n"), "no invented measurements");
+	unsigned n = spmi.transfers;
+	for (unsigned i = 0; i < 11; i++) CHECK(fg_poll(false), "poll %u", i);
+	CHECK(spmi.transfers == n + 6*11 && !logged("event=minute"), "no extra reads before minute");
+	bytes(&info_model, 0xa2, 0xe8, 0xff);
+	dcdc_model.reg[0x0a] = 0x40;
+	bytes(&usb_model, 0x07, 0, 8);
+	CHECK(fg_poll(false) && logged("poll=13 event=minute usb=1 report=sent status=1 apsd=pending") &&
+	    logged("aicl_done=0 aicl_ma=-1 fcc_ma=6000 ibat_ua=11718"), "reject stale result");
+	CHECK(times_told == 13 && told.current_ua == 11718 && told.usb_type == 0 && told.temperature_hundredths == -27300,
+	    "unchanged Darwin readings");
+	no_write();
+}
+
+static void
+charger_edges(void)
+{
+	charger_phone();
+	CHECK(fg_find(), "gauge");
+	charger_look_start();
+	CHECK(fg_poll(false) && look.usb == 1 && told.external, "first");
+	usb_model.silent = true;
+	CHECK(fg_poll(false) && look.usb == 1 && told.external && !logged("event=unplug"), "a lost read is not a removal");
+	usb_model.silent = false;
+	usb_model.reg[0x10] = 0;
+	CHECK(fg_poll(false) && !told.external && logged("poll=3 event=unplug usb=0 report=sent status=2 apsd=none") &&
+	    logged("icl_max_ma=-1 aicl_done=-1 aicl_ma=-1"), "ignore old APSD and DCDC status");
+	usb_model.reg[0x10] = 0x10;
+	bytes(&usb_model, 0x07, 1, 4);
+	bytes(&charge_model, 0x09, 128, 127);
+	CHECK(!fg_poll(false) && times_told == 3 && !plugged && logged("poll=4 event=plug usb=1 report=none status=-1 apsd=CDP") &&
+	    logged("ibat_ua=na vbat_uv=-1"), "a lost gauge round does not fabricate a report");
+	bytes(&charge_model, 0x09, 128, 128);
+	CHECK(fg_poll(false) && told.external && times_told == 4 && !logged("poll=5 event="), "only one line per change");
+	no_write();
+}
+
+static void
+charger_missing(void)
+{
+	charger_phone();
+	spmi.map[14] = 0;
+	misc_model.silent = true;
+	usb_model.reg[0x70] = 101;
+	charger_model.reg[0x61] = 161;
+	charger_model.reg[0x70] = 120;
+	bytes(&info_model, FG_INFO_STATUS, FG_INFO_MISSING, 0);
+	CHECK(fg_find(), "gauge");
+	charger_look_start();
+	CHECK(fg_poll(false) && logged("icl_cfg_ma=-1 icl_max_ma=-1 aicl_done=-1 aicl_ma=-1 fcc_ma=-1 ibat_ua=na vbat_uv=-1 fv_mv=-1") &&
+	    logged("temp_bits=32/-1/-1/-1/-1"), "absent channels and out of range values: %s", log_text);
+	no_write();
+}
+
+static void
+charger_apsd(void)
+{
+	static const struct { int status, result; const char *name; } table[] = {
+		{1,1,"SDP"}, {1,2,"OCP"}, {1,4,"CDP"}, {1,8,"DCP"}, {1,16,"FLOAT"},
+		{1,40,"HVDCP2"}, {3,8,"HVDCP2"}, {1,72,"HVDCP3"}, {0,8,"pending"},
+		{1,9,"unknown"}, {-1,8,"unknown"}, {3,-1,"unknown"}
+	};
+	for (unsigned i = 0; i < sizeof(table)/sizeof(*table); ++i)
+		CHECK(!strcmp(charger_source(1, table[i].status, table[i].result), table[i].name), "APSD %u", i);
+	CHECK(!strcmp(charger_source(-1, 1, 8), "unknown") && !strcmp(charger_source(0, 1, 8), "none"), "port validity");
+	CHECK(charger_ma(0, 5000) == 0 && charger_ma(100, 5000) == 5000 && charger_ma(-1, 5000) == -1, "ICL endpoints");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "charger_off", charger_off }, { "charger_foreign", charger_foreign }, { "charger_sample", charger_sample },
+		{ "charger_edges", charger_edges }, { "charger_missing", charger_missing }, { "charger_apsd", charger_apsd },
 		{ "rest_sleep_windows", rest_sleep_windows }, { "rest_off", rest_off }, { "rest_foreign", rest_foreign }, { "rest_window", rest_window }, { "rest_polls", rest_polls },
 		{ "reads_the_battery", reads_the_battery }, { "the_scale", the_scale }, { "charging", charging },
 		{ "copies_differ", copies_differ }, { "dropped", dropped }, { "silent_charger", silent_charger },

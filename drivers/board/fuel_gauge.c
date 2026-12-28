@@ -5,6 +5,7 @@
  * on are read and handed to board/battery.c (hakios_battery_report()), which passes them on to Darwin's power source.
  *
  *   battery=1  starts it, on a board that lists the feature and has a fuel-gauge { }
+ *   charger_look=1   on alioth with the fuel gauge, read SMB5 at the first poll, once a minute and on USB changes.
  *   power_rest=1   alioth reports existing gauge samples, CPU idle and GPU work and OPP time every 30 s.
  *
  * THIS DRIVER ONLY READS. The gauge, the charger and their limits stay the firmware's: the one thing written is the
@@ -214,6 +215,120 @@ rest_start(void)
 	}
 }
 
+/*
+ * A passive look at alioth's PM8150B. The phone's qcom,pm8150b@2,
+ * qcom,qpnp-smb5 children chgr@1000, dcdc@1100, usb@1300 and misc@1600
+ * are four different observer channels. No access to a write channel, ADC
+ * request, gauge memory window, interrupt latch or external I2C device.
+ * Keep the five-second sample rate and the states passed to Darwin intact.
+ */
+static struct {
+	bool enabled;
+	int dcdc, misc, usb;
+} look;
+
+static void
+charger_look_start(void)
+{
+	const struct hakios_board *b = hakios_board();
+	uint32_t enabled = 0;
+
+	if (!b || strcmp(b->name, "alioth") || strcmp(b->soc, "sm8250") ||
+	    b->fuel_gauge.charge != 0x240 || b->fuel_gauge.info != 0x241 ||
+	    b->fuel_gauge.charger != 0x210 || b->fuel_gauge.usb != 0x213 ||
+	    !PE_parse_boot_argn("charger_look", &enabled, sizeof(enabled)) || enabled != 1)
+		return;
+	look.dcdc = hakios_spmi_find(&arb, 0x211, NULL);
+	look.misc = hakios_spmi_find(&arb, 0x216, NULL);
+	look.usb = -1;
+	look.enabled = true;
+}
+
+static int
+charger_byte(int channel, uint8_t reg)
+{
+	uint8_t value;
+	return fg_read(channel, reg, &value, 1) == NULL ? value : -1;
+}
+
+/* SMB5 APSD_RESULT_STATUS and APSD_STATUS, as in the sm8250 Linux
+ * drivers/power/supply/qcom/smb5-reg.h and smb5-lib.c. The APSD result
+ * alone does not establish PD, a QC3.5 authentication or a negotiated rate. */
+static const char *
+charger_source(int usb, int status, int result)
+{
+	if (usb == 0) return "none";
+	if (usb < 0 || status < 0 || result < 0) return "unknown";
+	if (!(status & 1)) return "pending";
+	result &= 0x7f;
+	if (result == 0x48) return "HVDCP3";
+	if ((status & 2) || result == 0x28) return "HVDCP2";
+	switch (result) {
+	case 1: return "SDP";
+	case 2: return "OCP";
+	case 4: return "CDP";
+	case 8: return "DCP";
+	case 16: return "FLOAT";
+	default: return "unknown";
+	}
+}
+
+/* qpnp-smb5.c, smb5_pm8150b_params. A code outside the parameter's
+ * range is unknown. Do not clamp a broken read to a plausible maximum. */
+static int
+charger_ma(int reg, int limit)
+{
+	return reg >= 0 && reg <= limit / 50 ? reg * 50 : -1;
+}
+
+static void
+charger_observe(int usb, const struct hakios_battery_state *sample, bool current_valid)
+{
+	const char *event = NULL;
+	if (reads == 1) event = "first";
+	else if (usb >= 0 && usb != look.usb)
+		event = look.usb < 0 ? "known" : usb ? "plug" : "unplug";
+	else if ((reads - 1) % FG_LINE_EVERY == 0) event = "minute";
+	if (usb >= 0) look.usb = usb;
+	if (!event) return;
+
+	/* A disconnect can leave the old results latched. Keep configuration
+	 * separate from the AICL result and label the measured battery current
+	 * with its own sign convention (positive into the cell). */
+	uint8_t pair[2];
+	int apsd = -1, result = -1, done = -1, settled = -1, ceiling = -1;
+	if (usb == 1) {
+		if (!fg_read(usb_channel, 0x07, pair, 2)) {
+			apsd = pair[0];
+			result = pair[1];
+		}
+		int stat = charger_byte(look.dcdc, 0x0a);
+		if (stat >= 0) done = stat & 1;
+		if (done == 1) settled = charger_ma(charger_byte(look.dcdc, 0x08), 5000);
+		ceiling = charger_ma(charger_byte(look.dcdc, 0x06), 5000);
+	}
+	int icl = charger_ma(charger_byte(usb_channel, 0x70), 5000);
+	int fcc = charger_ma(charger_byte(charger_channel, 0x61), 8000);
+	int fv = charger_byte(charger_channel, 0x70);
+	int float_mv = fv < 0 || fv > 119 ? -1 : 3600 + 10 * fv;
+	int batt = charger_byte(charger_channel, 0x0d);
+	uint8_t temp[4];
+	bool thermal = !fg_read(look.misc, 0x07, temp, sizeof(temp));
+	char ua[16] = "na";
+	if (sample && current_valid) snprintf(ua, sizeof(ua), "%d", sample->current_ua);
+
+	/* Temperature comparators, not degrees. BQ25970 is on a separate
+	 * I2C bus at 0x66. No pin or supply is changed to reach it. */
+	say("charger-look: poll=%u event=%s usb=%d report=%s status=%d apsd=%s raw=%d/%d "
+	    "icl_cfg_ma=%d icl_max_ma=%d aicl_done=%d aicl_ma=%d fcc_ma=%d ibat_ua=%s vbat_uv=%d fv_mv=%d "
+	    "temp_c=unknown temp_bits=%d/%d/%d/%d/%d bq25970=unknown end\n",
+	    reads, event, usb, !sample ? "none" : usb < 0 ? "held" : "sent", sample ? sample->status : -1,
+	    charger_source(usb, apsd, result), apsd, result, icl, ceiling, done, settled, fcc, ua,
+	    sample && sample->voltage_uv > 0 ? sample->voltage_uv : -1, float_mv,
+	    batt < 0 ? -1 : batt & 63, thermal ? temp[0] & 15 : -1, thermal ? temp[1] & 15 : -1,
+	    thermal ? temp[2] & 15 : -1, thermal ? temp[3] & 15 : -1);
+}
+
 static bool
 fg_poll(bool say_it)
 {
@@ -229,6 +344,12 @@ fg_poll(bool say_it)
 			    problem != NULL ? problem : "its two copies differ", failures, reads);
 		}
 		if (rest_enabled()) rest_sample(mach_absolute_time(), false, 0, -1, -1);
+		/* Preserve a USB observation on a missed gauge sample, without
+		 * passing a partial report on or changing the driver's plugged. */
+		if (look.enabled) {
+			int usb = charger_byte(usb_channel, USB_STATE);
+			charger_observe(usb < 0 ? -1 : !!(usb & USB_PLUGGED), NULL, false);
+		}
 		(void)hakios_battery_temperature();     /* (looks whether it has been so for long, and says so) */
 		return false;
 	}
@@ -264,6 +385,7 @@ fg_poll(bool say_it)
 	if (rest_enabled()) rest_sample(mach_absolute_time(), status_ok && current_ok, -state.current_ua,
 	    usb_ok ? plugged : -1, charging);
 	hakios_battery_report(&state);
+	if (look.enabled) charger_observe(usb_ok ? plugged : -1, &state, status_ok && current_ok);
 	if (say_it) {
 		say("battery: %d%% (raw %#x), %d mV, %d mA, battery %d, charger %d, status %d (%u reads, %u failed)\n",
 		    state.percent_hundredths / 100, charge[0], state.voltage_uv / 1000, state.current_ua / 1000, state.present,
@@ -317,6 +439,7 @@ hakios_fuel_gauge_init(void)
 		return;
 	}
 	rest_start();
+	charger_look_start();
 	if (kernel_thread_start(fg_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "fuel gauge");
 		thread_deallocate(thread);
