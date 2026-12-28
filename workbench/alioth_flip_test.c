@@ -338,10 +338,32 @@ test_swap_guard(void)
 	}
 }
 
+static void
+test_swap_pair_lines(void)
+{
+	/* Same 192-byte envelope that clipped SG3 in the middle of pend.
+	 * Check both the final field and the newline at maximum widths. */
+	char line[192];
+	const unsigned u = 0xffffffffu;
+	const unsigned long long t = 0xffffffffffffffffULL;
+	int n = snprintf(line, sizeof(line), FB_PAIR_LINE_A, u, u, t, t, u, t, t, t, u, u);
+	assert(n > 2 && n < (int)sizeof(line) && !strcmp(line + n - 2, "!\n"));
+	n = snprintf(line, sizeof(line), FB_PAIR_LINE_B, u, u, t, u, t, u, u, t, t, t, 1u);
+	assert(n > 2 && n < (int)sizeof(line) && !strcmp(line + n - 2, "!\n"));
+	/* Values used by the reader's interleaving test. */
+	snprintf(line, sizeof(line), FB_PAIR_LINE_A, 40u, 6u, 10000ULL, 900ULL, 1u,
+	    10200ULL, 10300ULL, 43500ULL, 23u, 23u);
+	assert(!strcmp(line, "fb-pair: 2a 40 6 10000 900 1 10200 10300 43500 23 23!\n"));
+	snprintf(line, sizeof(line), FB_PAIR_LINE_B, 40u, 6u, 10000ULL, 23u, 9890ULL,
+	    23u, 39u, 9300ULL, 10100ULL, 9890ULL, 0u);
+	assert(!strcmp(line, "fb-pair: 2b 40 6 10000 23 9890 23 39 9300 10100 9890 0!\n"));
+}
+
 int
 main(void)
 {
 	test_swap_guard();
+	test_swap_pair_lines();
 	test_loader_pool();
 	test_native();
 	test_route();

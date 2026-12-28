@@ -213,6 +213,14 @@ fb_repeat_direct(unsigned enabled, unsigned guard, enum fb_scan_role role, bool 
 	       page && direct && no_event && previous && previous == current && seed == unlock;
 }
 
+/* An IOLog on this path can lose everything past byte 191. Repeat
+ * (swap, sid, entered_us) so reader and console replay may interleave,
+ * and mark both ends explicitly to catch a clipped last number.
+ * 2a then has tid, depth, queued_us, show_us, end_us, queue_q, show_q.
+ * 2b has used, write_us, prev, by, pin_us, pend_us, pwrite_us, held. */
+#define FB_PAIR_LINE_A "fb-pair: 2a %u %u %llu %llu %u %llu %llu %llu %u %u!\n"
+#define FB_PAIR_LINE_B "fb-pair: 2b %u %u %llu %u %llu %u %u %llu %llu %llu %u!\n"
+
 /* Presenter-only trace. A recycled surface ID must also match the accepted
  * fence on the current object. No pointers or references survive show(). */
 struct fb_pair {
