@@ -106,6 +106,78 @@ bind_dir(const char *from, const char *to)
 	return ok;
 }
 
+/* cc_probe=1: a one-launch diagnostic on the 24B119 RAM image only. An
+ * experiment image supplies three complete subtrees, including the *same*
+ * pre-existing jobs and support programs. The cache is the commit point:
+ * launchd cannot import the additional job until its executable is in place.
+ * The stock device-tree condition selects whether that variant may run. */
+#define CC_SRC "/hakios/share/cc27"
+#define CC_SUPPORT "/System/Library/Frameworks/CoreTelephony.framework/Support"
+#define CC_DAEMONS "/System/Library/LaunchDaemons"
+#define CC_XPC "/System/Library/xpc"
+
+static int
+cc_regular(const char *path, int executable, off_t bytes)
+{
+	struct stat st;
+
+	return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0 &&
+	    (!bytes || st.st_size == bytes) && (!executable || (st.st_mode & 0111) != 0);
+}
+
+static void
+cc_probe(void)
+{
+	static const char *const src[] = { CC_SRC "/Support", CC_SRC "/LaunchDaemons", CC_SRC "/xpc" };
+	static const char *const dst[] = { CC_SUPPORT, CC_DAEMONS, CC_XPC };
+	const char *arg = boot_arg("cc_probe");
+	struct stat st;
+
+	if (!arg || strcmp(arg, "1")) {
+		return;
+	}
+	arg = boot_arg("rd");
+	if (!arg || strcmp(arg, "md0") || flash_root_mode || strcmp(base, "/hakios") || boot_arg("root_apfs") ||
+	    boot_arg("var_apfs") || boot_arg("var_store")) {
+		printf("cc-probe: RAM system and temporary data required\n");
+		return;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (lstat(src[i], &st) || (st.st_mode & S_IFMT) != S_IFDIR ||
+		    lstat(dst[i], &st) || (st.st_mode & S_IFMT) != S_IFDIR) {
+			printf("cc-probe: missing directory %d, unchanged\n", i);
+			return;
+		}
+	}
+	int cellular = cc_regular(CC_SRC "/LaunchDaemons/com.apple.CommCenter.plist", 0, 0);
+	int other = cc_regular(CC_SRC "/LaunchDaemons/com.apple.CommCenter-noncellular.plist", 0, 0);
+	if (cellular == other || lstat(CC_SUPPORT "/CommCenter", &st) == 0 || errno != 2 /* ENOENT */ ||
+	    !cc_regular(CC_XPC "/launchd.plist", 0, 1121316) ||
+	    !cc_regular(CC_SRC "/Support/CommCenter", 1, 40386384) ||
+	    !cc_regular(CC_SRC "/Support/CommCenterRootHelper", 1, 0) ||
+	    !cc_regular(CC_SRC "/Support/CommCenterMobileHelper", 1, 0) ||
+	    !cc_regular(CC_SRC "/Support/CTParser.framework/XPCServices/CTParserService.xpc/CTParserService", 1, 0) ||
+	    !cc_regular(CC_SRC "/xpc/launchd.plist", 0, 0)) {
+		printf("cc-probe: incompatible or incomplete image, unchanged\n");
+		return;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (!bind_dir(src[i], dst[i])) {
+			int rolled = 1;
+			printf("cc-probe: bind %d failed, original cache kept\n", i);
+			while (i > 0) {
+				i--;
+				if (mini_syscall(159 /* SYS_unmount */, (long)dst[i], 0, 0, 0, 0, 0)) {
+					rolled = 0;
+				}
+			}
+			printf("cc-probe: rollback=%d\n", rolled);
+			return;
+		}
+	}
+	printf("cc-probe: overlay ready variant=%s, launch not yet verified\n", cellular ? "cellular" : "noncellular");
+}
+
 /* An empty directory that is not on the volume, for a mount point (sysctl kern.apfs_synthetic). */
 static int
 synthetic_dir(const char *path)
@@ -2469,6 +2541,7 @@ main(int argc, char **argv, char **envp)
 		}
 	}
 
+	cc_probe();
 	show_system();
 	mount_writable();
 	restore_var();

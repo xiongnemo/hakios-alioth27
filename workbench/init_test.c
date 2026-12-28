@@ -239,9 +239,40 @@ t_stat(const char *path, struct stat *st)
 	return 0;
 }
 
+static int cc_model, cc_binds, cc_refuse, cc_undos, cc_bad, cc_mode;
+static const char *const cc_targets[] = { CC_SUPPORT, CC_DAEMONS, CC_XPC };
+static const char *const cc_sources[] = { CC_SRC "/Support", CC_SRC "/LaunchDaemons", CC_SRC "/xpc" };
+
+static int
+cc_stat(const char *path, struct stat *st)
+{
+	memset(st, 0, sizeof(*st));
+	for (int i = 0; i < 3; i++) {
+		if (!strcmp(path, cc_sources[i]) || !strcmp(path, cc_targets[i])) {
+			st->st_mode = S_IFDIR;
+			return 0;
+		}
+	}
+	if ((!strcmp(path, CC_SUPPORT "/CommCenter") && cc_mode != 3) ||
+	    (!strcmp(path, CC_SRC "/LaunchDaemons/com.apple.CommCenter.plist") && cc_mode != 1 && cc_mode != 2) ||
+	    (!strcmp(path, CC_SRC "/LaunchDaemons/com.apple.CommCenter-noncellular.plist") && cc_mode == 1)) {
+		init_errno = 2 /* ENOENT */;
+		return -1;
+	}
+	st->st_mode = S_IFREG | 0755;
+	st->st_size = 1024;
+	if (!strcmp(path, CC_XPC "/launchd.plist") && cc_mode != 4) st->st_size = 1121316;
+	if (!strcmp(path, CC_SRC "/Support/CommCenter")) {
+		if (cc_mode != 5) st->st_size = 40386384;
+		if (cc_mode == 6) st->st_mode = S_IFLNK;
+	}
+	return 0;
+}
+
 int
 t_lstat(const char *path, struct stat *st)
 {
+	if (cc_model) return cc_stat(path, st);
 	struct host_statx x;
 
 	if (answer(host_statx(host_path(path), 0, &x)) != 0) {
@@ -269,6 +300,11 @@ t_fchown(int fd, int uid, int gid)
 long
 mini_syscall(long number, long a, long b, long c, long d, long e, long f)
 {
+	if (cc_model && number == 159) {
+		int i = cc_refuse - 1 - cc_undos++;
+		if (i < 0 || i > 1 || strcmp((const char *)a, cc_targets[i]) || b) cc_bad++;
+		return 0;
+	}
 	(void)number; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
 	return -1;
 }
@@ -425,6 +461,12 @@ t_gettimeofday(struct timeval *tv, void *tz)
 int
 t_mount(const char *type, const char *dir, int flags, void *data)
 {
+	if (cc_model) {
+		int i = cc_binds++;
+		if (i >= 3 || strcmp(type, "bindfs") || flags != MNT_RDONLY || strcmp(dir, cc_targets[i]) ||
+		    strcmp((const char *)data, cc_sources[i])) cc_bad++;
+		return i == cc_refuse ? -1 : 0;
+	}
 	(void)type;
 	(void)dir;
 	(void)flags;
@@ -1113,6 +1155,44 @@ scenario_exec(void)
 	unlink(in_root("/image/etc/quiet"));
 }
 
+static void
+scenario_cc_probe(void)
+{
+	const char *save = base;
+	const char *const off[] = { "rd=md0", "rd=md0 cc_probe=0", "rd=md0 cc_probe=11", "cc_probe=1",
+		"rd=md0 cc_probe=1 root_apfs=flash", "rd=md0 var_store=1 cc_probe=1", "rd=md0 cc_probe=1 var_apfs=data" };
+
+	base = "/hakios";
+	cc_model = 1;
+	cc_refuse = -1;
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+		boot_line = off[i];
+		cc_probe();
+		CHECK(cc_binds == 0, "no trial with %s", boot_line);
+	}
+	boot_line = "rd=md0 cc_probe=1";
+	for (cc_mode = 2; cc_mode <= 6; cc_mode++) {
+		cc_probe();
+		CHECK(!cc_binds, "preflight %d", cc_mode);
+	}
+	for (cc_mode = 0; cc_mode <= 1; cc_mode++) {
+		for (cc_refuse = -1; cc_refuse < 3; cc_refuse++) {
+			cc_binds = cc_undos = cc_bad = 0;
+			forget_said();
+			cc_probe();
+			CHECK(!cc_bad, "only expected read-only mounts, cache last");
+			if (cc_refuse < 0) {
+				CHECK(cc_binds == 3 && !cc_undos && init_said(cc_mode ? "variant=cellular" : "variant=noncellular"), "single variant");
+			} else {
+				CHECK(cc_binds == cc_refuse + 1 && cc_undos == cc_refuse && init_said("rollback=1"), "failed bind %d undone", cc_refuse);
+			}
+		}
+	}
+	cc_model = 0;
+	boot_line = "";
+	base = save;
+}
+
 int
 main(void)
 {
@@ -1141,6 +1221,7 @@ main(void)
 	scenario_rtc_applied();
 	scenario_exec();
 	scenario_zero_record();
+	scenario_cc_probe();
 
 	{
 		char command[700];
