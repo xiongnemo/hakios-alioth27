@@ -3237,25 +3237,30 @@ static bool dsRect(const Texture& t, BlitRect r) {
            uint64_t(r.x) + r.w <= t.width() && uint64_t(r.y) + r.h <= t.height();
 }
 
-static bool wholeDepth(const Texture& t, BlitRect region) {
-    // D32F_S8 has a separate S8 plane after the aligned D32F image.
-    // Never treat a partial view or a packed format as that layout.
+static bool wholeDepth(const Texture& t, BlitRect region, uint32_t level = 0) {
+    // Only whole tiled depth levels. In D32F_S8 all depth levels precede
+    // the one stencil plane. Never let R2D touch that plane or the next mip.
+    if (level >= t.levels() || (t.samples() != 1 && t.levels() != 1)) return false;
     const bool ds = t.format() == PixelFormat::kDepth32FloatStencil8 &&
-                    t.stencilOffset() == t.depthPlaneBytes() &&
                     t.stencilOffset() + t.stencilPlaneBytes() == t.buffer()->length();
-    return (t.format() == PixelFormat::kDepth32Float || ds) && (t.usage() & kTextureUsageRenderTarget) &&
-           t.levels() == 1 && !t.overBufferRows() && !t.compressed() &&
-           t.gpuAddress() == t.buffer()->gpuAddress() && t.gpuAddress() % 4096 == 0 &&
-           !region.x && !region.y && region.w == t.width() && region.h == t.height() && dsRect(t, region);
+    if (!ds && t.format() != PixelFormat::kDepth32Float) return false;
+    const auto l = t.level(level);
+    const uint64_t limit = level + 1 < t.levels() ? t.level(level + 1).offset :
+                           ds ? t.stencilOffset() : t.buffer()->length();
+    const uint64_t bytes = t.samples() > 1 ? t.depthPlaneBytes() : uint64_t(l.pitch) * ((l.height + 15u) & ~15u);
+    return (t.usage() & kTextureUsageRenderTarget) && !t.overBufferRows() && !t.compressed() &&
+           t.gpuAddress() == t.buffer()->gpuAddress() && t.levelAddress(level) % 4096 == 0 &&
+           limit <= t.buffer()->length() && l.offset <= limit && bytes <= limit - l.offset &&
+           !region.x && !region.y && region.w == l.width && region.h == l.height && dsRect(t, region);
 }
 
 // Mesa's copy_format and tu6_plane_format select Z32_FLOAT and S8_UINT. The 2D engine sees a
 // TILE6_3 image at each end that is D32S8 and linear rows only at a buffer end. No UBWC flags.
-static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, const Texture& dst, BlitRect d,
+static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d,
                          uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane) {
     const bool resolve = plane == BlitPlane::kDepthSample0;
     if (resolve) {
-        if (src.format() != dst.format() || !wholeDepth(src, s) || !wholeDepth(dst, d) ||
+        if (src.format() != dst.format() || !wholeDepth(src, s) || !wholeDepth(dst, d, dstLevel) ||
             src.type() != TextureType::k2DMultisample ||
             (src.samples() != 2 && src.samples() != 4) ||
             dst.type() != TextureType::k2D || dst.samples() != 1 || s.w != d.w || s.h != d.h || src.buffer() == dst.buffer()) {
@@ -3275,14 +3280,15 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
                            "or matching buffer rows for exactly one selected plane");
     }
     tableStart(tableCpu);
-    passStart(stream, dst.width(), dst.height(), table, o);
+    const auto dl = dst.level(dstLevel);
+    passStart(stream, dl.width, dl.height, table, o);
     auto emit = [&](bool stencil) {
         const a6xx_format fmt = stencil ? FMT6_8_UINT : FMT6_32_FLOAT;
         const uint32_t ctl = rb2dBlitCntlCopy(fmt, stencil ? R2D_INT8 : R2D_FLOAT32);
         const uint64_t from = src.gpuAddress() + (stencil && fromDs ? src.stencilOffset() : 0);
-        const uint64_t to = dst.gpuAddress() + (stencil && toDs ? dst.stencilOffset() : 0);
+        const uint64_t to = dst.gpuAddress() + (stencil && toDs ? dst.stencilOffset() : dl.offset);
         const uint32_t sp = uint32_t(stencil && fromDs ? src.stencilPitch() : src.bytesPerRow());
-        const uint32_t dp = uint32_t(stencil && toDs ? dst.stencilPitch() : dst.bytesPerRow());
+        const uint32_t dp = uint32_t(stencil && toDs ? dst.stencilPitch() : dl.pitch);
         uint32_t srcInfo = sp2dSrcInfo(fmt, WZYX, false, false);
         // Mesa 25.0.7 resolve_sysmem (tu_clear_blit.cc:3457-3505) uses R2D. The depth
         // view sets SAMPLES but never SAMPLES_AVERAGE (fd6_view.c:313-328), selecting sample 0.
@@ -3331,8 +3337,9 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
         (!src.xrConverted() || !dst.xrConverted() || src.format() != dst.format() || !dst.xrCanReceiveBlit()))
         return refuse(why, "XR blit needs matching converted formats and a single destination representation");
     if (plane != BlitPlane::kAll || (src.format() == PixelFormat::kDepth32FloatStencil8 && dst.format() == src.format())) {
-        if (srcLevel || dstLevel || linear || o.rotate2d) return refuse(why, "a D32S8 copy needs unfiltered, unrotated level zero");
-        return encodeDsBlit(stream, src, s, dst, d, table, tableCpu, why, o, plane);
+        if (srcLevel || (dstLevel && plane != BlitPlane::kDepthSample0) || linear || o.rotate2d)
+            return refuse(why, "a D32S8 copy needs unfiltered, unrotated level zero");
+        return encodeDsBlit(stream, src, s, dst, dstLevel, d, table, tableCpu, why, o, plane);
     }
     const FormatInfo &sf = src.info(), &df = dst.info();
     // The S8 plane of a D32S8 allocation, tiled like stencilClearStream's destination.
@@ -4831,21 +4838,21 @@ bool CommandBuffer::freshen(const Bindings& b, const render::Options& options) {
     return true;
 }
 
-bool CommandBuffer::resolveDepthSample0(const Texture& src, const Texture& dst) {
+bool CommandBuffer::resolveDepthSample0(const Texture& src, const Texture& dst, uint32_t level) {
     if (!error_.empty()) return false;
     if (src.buffer() == dst.buffer()) return fail("a depth resolve cannot overwrite its source");
     const render::BlitRect all{0, 0, src.width(), src.height()};
-    return blitInto(src, 0, all, dst, 0, all, false, {}, render::BlitPlane::kDepthSample0);
+    return blitInto(src, 0, all, dst, level, all, false, {}, render::BlitPlane::kDepthSample0);
 }
 
-bool CommandBuffer::resolveDepthExtrema(const Texture& src, const Texture& dst, bool maximum) {
+bool CommandBuffer::resolveDepthExtrema(const Texture& src, const Texture& dst, bool maximum, uint32_t level) {
     if (status_ > kEnqueued) return fail("depth resolve after commit");
     if (!error_.empty()) return false;
     const render::BlitRect all{0, 0, src.width(), src.height()};
     if (src.format() != PixelFormat::kDepth32Float || dst.format() != src.format() || src.buffer() == dst.buffer() ||
         src.type() != TextureType::k2DMultisample || (src.samples() != 2 && src.samples() != 4) ||
         dst.type() != TextureType::k2D || dst.samples() != 1 ||
-        !render::wholeDepth(src, all) || !render::wholeDepth(dst, all))
+        !render::wholeDepth(src, all) || !render::wholeDepth(dst, all, level))
         return fail("Min/Max depth resolve needs distinct matching whole D32F targets (2x or 4x to 1x)");
 
     std::string why;
@@ -4857,10 +4864,11 @@ bool CommandBuffer::resolveDepthExtrema(const Texture& src, const Texture& dst, 
     if (!error_.empty()) return false;
     RenderPass pass;
     pass.depth = &dst;
+    pass.depthLevel = level;
     pass.depthStore = StoreAction::kStore;
     Draw triangle;
     triangle.vertexCount = 3;
-    triangle.viewport = {0, 0, double(dst.width()), double(dst.height()), 0, 1};
+    triangle.viewport = {0, 0, double(all.w), double(all.h), 0, 1};
     triangle.depth.write = true;
     Bindings fragment;
     fragment.textures = {&src};

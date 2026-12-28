@@ -1326,9 +1326,16 @@ int arcturus_engine_cb_blit(arcturus_engine_cb* cb, arcturus_engine_texture* fro
     return 0;
 }
 
-int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb* cb, arcturus_engine_texture* from, arcturus_engine_texture* to) {
+int arcturus_engine_cb_resolve_depth_level(arcturus_engine_cb* cb, arcturus_engine_texture* from,
+                                           arcturus_engine_texture* to, unsigned filter, unsigned level) {
     syncAll(cb);
-    if (!cb->cb->resolveDepthSample0(*from->texture, *to->texture)) {
+    if (!from || !to || filter > 2 || ((filter || level || to->texture->levels() > 1) && !cb->depthExtrema)) {
+        cb->cb->refuse("depth resolve disabled or invalid");
+        failed(cb->cb->error());
+        return -1;
+    }
+    if (!(filter ? cb->cb->resolveDepthExtrema(*from->texture, *to->texture, filter == 2, level)
+                 : cb->cb->resolveDepthSample0(*from->texture, *to->texture, level))) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }
@@ -1337,21 +1344,13 @@ int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb* cb, arcturus_en
     return 0;
 }
 
+int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb* cb, arcturus_engine_texture* from, arcturus_engine_texture* to) {
+    return arcturus_engine_cb_resolve_depth_level(cb, from, to, 0, 0);
+}
+
 int arcturus_engine_cb_resolve_depth_extrema(arcturus_engine_cb* cb, arcturus_engine_texture* from,
                                              arcturus_engine_texture* to, unsigned filter) {
-    syncAll(cb);
-    if (!cb->depthExtrema || (filter != 1 && filter != 2) || !from || !to) {
-        cb->cb->refuse("Min/Max depth resolve disabled or invalid");
-        failed(cb->cb->error());
-        return -1;
-    }
-    if (!cb->cb->resolveDepthExtrema(*from->texture, *to->texture, filter == 2)) {
-        failed(cb->cb->error());
-        return -1;
-    }
-    cb->cb->keepAlive(from->texture);
-    cb->cb->keepAlive(to->texture);
-    return 0;
+    return arcturus_engine_cb_resolve_depth_level(cb, from, to, filter ? filter : 3, 0);
 }
 
 int arcturus_engine_cb_copy_plane(arcturus_engine_cb* cb, arcturus_engine_texture* texture, unsigned x, unsigned y,

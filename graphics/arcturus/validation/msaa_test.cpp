@@ -315,3 +315,42 @@ TEST(depth_reduction_never_reads_a_skipped_clear_even_in_a_parallel_child) {
     arcturus_engine_texture_free(dst);
     arcturus_engine_close(device);
 }
+
+TEST(depth_resolve_only_retains_transient_samples_inside_the_pass) {
+    for (unsigned load = 0; load < 4; ++load) for (unsigned store = 0; store < 6; ++store)
+        CHECK_EQ(hm_depth_transient_action(true, load, store),
+                 (load == 0 || load == 2) && (store == 0 || store == 2 || store == 4));
+    CHECK(hm_depth_transient_action(false, 1, 3));
+    CHECK(hm_depth_target_level(73, 37, 147, 75, 2, 1));
+    CHECK(hm_depth_target_level(1, 1, 1, 16, 5, 4));
+    CHECK(!hm_depth_target_level(73, 37, 147, 75, 1, 1));
+    CHECK(!hm_depth_target_level(73, 37, 147, 75, 2, UINT64_C(0x100000001)));
+    CHECK(!hm_depth_target_level(73, 37, 147, 76, 2, 1));
+}
+
+TEST(depth_resolve_mips_respect_switch_shape_and_lifetime) {
+    for (int on : {0, 1}) {
+        auto* device = arcturus_engine_open_fake();
+        arcturus_engine_device_set_apple3(device, on);
+        auto* queue = arcturus_engine_queue_new(device);
+        for (unsigned n : {2u, 4u}) for (unsigned f : {0u,1u,2u}) for (unsigned level : {0u,1u,2u,~0u}) {
+            if (f && !arcturus::engine::hasCompiler()) continue;
+            auto* from = arcturus_engine_texture_new_multisample(device, 252, 73, 37, n, 4);
+            auto* to = arcturus_engine_texture_new_levels(device, 2, 252, 147, 75, 2, 4);
+            auto* cb = arcturus_engine_cb_new(queue);
+            CHECK(from && to);
+            const bool valid = on && level == 1;
+            CHECK_EQ(arcturus_engine_cb_resolve_depth_level(cb, from, to, f, level), valid ? 0 : -1);
+            arcturus_engine_texture_free(from);
+            arcturus_engine_texture_free(to);
+            if (valid) {
+                arcturus_engine_cb_commit(cb, nullptr, nullptr);
+                arcturus_engine_cb_wait(cb);
+                CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+            } else CHECK(arcturus_engine_cb_error(cb)[0]);
+            arcturus_engine_cb_free(cb);
+        }
+        arcturus_engine_queue_free(queue);
+        arcturus_engine_close(device);
+    }
+}

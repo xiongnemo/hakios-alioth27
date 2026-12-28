@@ -679,6 +679,8 @@ int arcturus_engine_cb_blit(arcturus_engine_cb *cb, arcturus_engine_texture *fro
     unsigned sw, unsigned sh, arcturus_engine_texture *to, unsigned to_level, unsigned dx, unsigned dy, unsigned dw,
     unsigned dh, int linear);
 /* Resolve only the depth plane of equal-format D32F or D32F_S8 attachments. This is not a stencil resolve. */
+int arcturus_engine_cb_resolve_depth_level(arcturus_engine_cb *cb, arcturus_engine_texture *from,
+    arcturus_engine_texture *to, unsigned filter, unsigned level);
 int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb *cb, arcturus_engine_texture *from, arcturus_engine_texture *to);
 /* Apple3 trial only. A GPU reduction for whole, backed D32F. FILTER is Min (1) or Max (2). */
 int arcturus_engine_cb_resolve_depth_extrema(arcturus_engine_cb *cb, arcturus_engine_texture *from, arcturus_engine_texture *to, unsigned filter);

@@ -452,3 +452,9 @@ BGRA8, XR and RGBA8 in one queue, in sysmem and in GMEM. Check the recorded
 pass after releasing the pipeline. Only the ordinary target can select the
 fixed-blend companion. The XR blend must still read its destination. The
 packet test checks selection and lifetime, not hardware rounding accuracy.
+
+The A650 msaa_test.cpp and render_test.cpp depth cases cover memoryless
+source actions, late resolves, odd-sized destination levels and rejection
+before narrowing. They check the R2D base and pitch for both D32 formats,
+the bytes on either side and D32 Min and Max encoding under metal_apple3.
+The host does not execute the reduction shader.

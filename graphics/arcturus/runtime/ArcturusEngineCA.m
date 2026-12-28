@@ -9356,17 +9356,18 @@ hm_check_depth_resolve(MTLRenderPassDescriptor *d, id device, char *why, size_t 
 		return NO;
 	}
 	if (![from isKindOfClass:[ArcturusTexture class]] || ![to isKindOfClass:[ArcturusTexture class]] ||
-	    [from device] != device || [to device] != device || [(ArcturusTexture *)from hakiosMemoryless] || [(ArcturusTexture *)to hakiosMemoryless] ||
+	    [from device] != device || [to device] != device || [(ArcturusTexture *)to hakiosMemoryless] ||
 	    ([from pixelFormat] != MTLPixelFormatDepth32Float && [from pixelFormat] != MTLPixelFormatDepth32Float_Stencil8) ||
 	    [to pixelFormat] != [from pixelFormat] || hm_resolves_depth([[d stencilAttachment] storeAction]) ||
 	    [from textureType] != MTLTextureType2DMultisample || [to textureType] != MTLTextureType2D ||
-	    ([from sampleCount] != 2 && [from sampleCount] != 4) || [to sampleCount] != 1 || [from mipmapLevelCount] != 1 || [to mipmapLevelCount] != 1 ||
+	    ([from sampleCount] != 2 && [from sampleCount] != 4) || [to sampleCount] != 1 || [from mipmapLevelCount] != 1 ||
+	    !hm_depth_transient_action([(ArcturusTexture *)from hakiosMemoryless], [a loadAction], [a storeAction]) ||
 	    !([from usage] & MTLTextureUsageRenderTarget) || !([to usage] & MTLTextureUsageRenderTarget) ||
-	    [from width] != [to width] || [from height] != [to height] ||
+	    !hm_depth_target_level([from width], [from height], [to width], [to height], [to mipmapLevelCount], [a resolveLevel]) ||
 	    ([d renderTargetWidth] && [d renderTargetWidth] != [from width]) || ([d renderTargetHeight] && [d renderTargetHeight] != [from height]) ||
-	    [a level] || [a slice] || [a depthPlane] || [a resolveLevel] || [a resolveSlice] || [a resolveDepthPlane] ||
+	    [a level] || [a slice] || [a depthPlane] || [a resolveSlice] || [a resolveDepthPlane] ||
 	    !hm_depth_resolve_filter([from pixelFormat], [a depthResolveFilter]) || [a storeActionOptions] || [d getSamplePositions:NULL count:0]) {
-		snprintf(why, size, "depth resolve needs whole matching backed D32F or D32F_S8 render targets, 2x or 4x to 1x, standard positions, Sample0 or D32F Min/Max");
+		snprintf(why, size, "depth resolve needs a matching backed D32F or D32F_S8 destination level, 2x or 4x to 1x, standard positions, Sample0 or D32F Min/Max");
 		return NO;
 	}
 	return YES;
@@ -9378,7 +9379,8 @@ static BOOL
 hm_set_depth_resolve(arcturus_engine_cb *cb, MTLRenderPassDepthAttachmentDescriptor *a, MTLStoreAction action)
 {
 	if (!a && !hm_resolves_depth(action)) return NO;
-	if (!a || !(hm_resolves_depth(action) || action == MTLStoreActionDontCare || action == MTLStoreActionStore))
+	if (!a || !hm_depth_transient_action([(ArcturusTexture *)[a texture] hakiosMemoryless], [a loadAction], action) ||
+	    !(hm_resolves_depth(action) || action == MTLStoreActionDontCare || action == MTLStoreActionStore))
 		arcturus_engine_cb_fail(cb, "invalid depth resolve action or no validated resolve target");
 	else
 		[a setStoreAction:action];
@@ -9402,9 +9404,7 @@ hm_end_depth_resolve(arcturus_engine_cb *cb, MTLRenderPassDepthAttachmentDescrip
 		arcturus_engine_cb_fail(cb, "invalid depth resolve filter");
 		return;
 	}
-	int result = filter == MTLMultisampleDepthResolveFilterSample0
-	    ? arcturus_engine_cb_resolve_depth_sample0(cb, from, to)
-	    : arcturus_engine_cb_resolve_depth_extrema(cb, from, to, (unsigned)filter);
+	int result = arcturus_engine_cb_resolve_depth_level(cb, from, to, (unsigned)filter, (unsigned)[a resolveLevel]);
 	if (result != 0) {
 		arcturus_engine_cb_fail(cb, arcturus_engine_error());
 		return;
@@ -9663,8 +9663,8 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, id device, struct arcturus_engin
 		pass->depth_slice = (unsigned)[da slice];   /* a depth 2D array's layer (a shadow cascade); the core refuses one past them */
 		pass->depth_load_action = (unsigned)[da loadAction];
 		pass->depth_store_action = [da storeAction] == MTLStoreActionUnknown || hm_resolves_depth([da storeAction]) ? (unsigned)MTLStoreActionStore : (unsigned)[da storeAction];
-		/* (a memoryless depth is not kept past its pass, whatever its store action: in tiles it lives in its bin alone) */
-		if ([(ArcturusTexture *)depth hakiosMemoryless] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
+		/* Resolve is part of this pass. Keep scratch samples until the separate reduction can read them. */
+		if (!pass->depth_resolve && [(ArcturusTexture *)depth hakiosMemoryless] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
 		pass->clear_depth = [da clearDepth];
 	}
 	if (stencil != nil) {

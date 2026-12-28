@@ -2780,6 +2780,39 @@ static void checkDepthSampleZero(unsigned samples, bool stencil = false) {
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_INFO), rb2dDstInfo(FMT6_32_FLOAT, TILE6_3, WZYX, false));
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_PITCH), sp2dSrcPitch(512 * samples));
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_PITCH), A6XX_RB_2D_DST_PITCH(512));
+    TextureDesc chain = desc;
+    chain.width = 147;
+    chain.height = 75;
+    chain.type = TextureType::k2D;
+    chain.samples = 1;
+    chain.mipLevels = 3;
+    auto mip = Texture::make(*r.gpu, chain, &why);
+    CHECK(mip);
+    if (!mip) return;
+    pm4::Stream sub;
+    auto resolve = [&](unsigned level) {
+        return render::encodeBlit(sub, *src, 0, all, *mip, level, all, false, table->gpuAddress(),
+                                  static_cast<uint8_t*>(table->contents()), &why, {}, sample0);
+    };
+    CHECK(!resolve(0));
+    CHECK(!resolve(2));
+    CHECK(!resolve(3));
+    CHECK(!resolve(~0u));
+    CHECK(sub.words().empty());
+    CHECK(resolve(1));
+    CHECK_EQ(lastBlitReg(sub, REG_A6XX_RB_2D_DST_INFO + 1), uint32_t(mip->levelAddress(1)));
+    CHECK_EQ(lastBlitReg(sub, REG_A6XX_RB_2D_DST_INFO + 2), uint32_t(mip->levelAddress(1) >> 32));
+    CHECK_EQ(lastBlitReg(sub, REG_A6XX_RB_2D_DST_PITCH), A6XX_RB_2D_DST_PITCH(512));
+    auto levelCb = r.queue->commandBuffer();
+    auto* ptr = static_cast<uint8_t*>(mip->buffer()->contents());
+    std::memset(ptr, 0x5a, mip->buffer()->length());
+    CHECK(levelCb->resolveDepthSample0(*src, *mip, 1));
+    levelCb->commit();
+    levelCb->waitUntilCompleted();
+    CHECK(levelCb->status() == CommandBuffer::kCompleted);
+    const auto intact = [](uint8_t b) { return b == 0x5a; };
+    CHECK(std::all_of(ptr, ptr + mip->level(1).offset, intact));
+    CHECK(std::all_of(ptr + mip->level(2).offset, ptr + mip->buffer()->length(), intact));
     unsigned copies = 0;
     for (size_t i = 0; i < stream.words().size();) {
         const auto h = pm4::decode(stream.words()[i]);

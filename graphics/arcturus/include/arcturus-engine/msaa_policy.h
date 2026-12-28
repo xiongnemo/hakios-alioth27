@@ -42,3 +42,18 @@ static inline bool hm_depth_resolve_filter(uint64_t format, uint64_t filter)
 {
 	return (format == 252 && filter <= 2) || (format == 260 && filter == 0);
 }
+
+/* The source has a private scratch allocation until the resolve is
+ * encoded. It cannot be loaded from, or stored for a later pass. */
+static inline bool hm_depth_transient_action(bool transient, uint64_t load, uint64_t store)
+{
+	return !transient || ((load == 0 || load == 2) && (store == 0 || store == 2 || store == 4));
+}
+
+static inline bool hm_depth_target_level(uint64_t width, uint64_t height, uint64_t targetWidth,
+                                         uint64_t targetHeight, uint64_t levels, uint64_t level)
+{
+	if (!width || !height || !targetWidth || !targetHeight || level >= levels || level >= 32) return false;
+	const uint64_t w = targetWidth >> level, h = targetHeight >> level;
+	return width == (w ? w : 1) && height == (h ? h : 1);
+}
