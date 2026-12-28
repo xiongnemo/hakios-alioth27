@@ -21,6 +21,7 @@
 | [features.md](features.md) | Every feature a board can list: the sections and keys it needs first, and what starts it. |
 | [writing-a-driver.md](writing-a-driver.md) | How a driver is written here: the rules and why, what a driver has at hand, the steps, with an example driver and its test that `make check` builds and runs. |
 | [boot-args.md](boot-args.md) | Every boot argument the kernel reads. Generated from the sources. |
+| [did-you-know.md](did-you-know.md) | Small things found out while porting: why Notes on its side looks like an iPad's at one screen size and like an iPhone's at another. |
 | [backlight.md](backlight.md) | Brightness and Auto-Brightness: design, boot arguments, sysctls, testing. |
 | [bluetooth.md](bluetooth.md) | Bluetooth for Darwin: how the controller reaches bluetoothd, the levels, the board's keys, the firmware, what is answered in the kernel, what the log says. |
 | [thermal.md](thermal.md) | The thermal limiter: what it does at which temperature, tuning, testing. |
@@ -59,6 +60,7 @@ Next to the code:
 | [chipsets.zh.md](chipsets.zh.md) | 所有骁龙通用的驱动：各自需要芯片的什么，认识每个模块的哪些代际，如何点亮一颗芯片（[chipsets.md](chipsets.md)）。 |
 | [troubleshooting.zh.md](troubleshooting.zh.md) | 某条消息或某个现象是什么意思、该怎么办：工具、构建、启动时的内核日志、每个驱动、各项检查（[troubleshooting.md](troubleshooting.md)）。 |
 | [boot-args.zh.md](boot-args.zh.md) | 启动参数：说明部分和移植时最先用到的参数；完整的参数表由源码注释生成，保持英文（[boot-args.md](boot-args.md)）。 |
+| [did-you-know.md](did-you-know.md#你知道吗) | 移植时碰到的小知识：为什么备忘录横过来有时像 iPad，有时像 iPhone（中文在后半篇）。 |
 | [kconfig.zh.md](kconfig.zh.md) | 内核配置：哪些驱动会被启动，配置片段，添加驱动时的 Kconfig 条目（[kconfig.md](kconfig.md)）。 |
 | [glossary.zh.md](glossary.zh.md) | 术语表：本项目、Qualcomm 平台和 Apple 的词，以及本译文所用的中文说法（[glossary.md](glossary.md)）。 |
 | [qemu.zh.md](qemu.zh.md) | 在 QEMU 中运行内核：没有手机时启动、试用和测量内核（qemu-kernel.sh、qemu-bench.sh、make qemu）（[qemu.md](qemu.md)）。 |

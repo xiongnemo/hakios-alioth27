@@ -91,6 +91,8 @@ Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日和 28 日，画面由手机�
   iOS 27 还没试过这条路：到目前为止都是把镜像装进内存启动，所以镜像必须小于 4 GiB。
 - **手机的 UEFI**（Mu-Silicium 构建）里带有厂商的驱动，所以不公开。
 
+你知道吗？[为什么备忘录横过来有时像 iPad，有时像 iPhone](Documentation/did-you-know.md#你知道吗)。
+
 ## 本分支的内容
 
 在 `common` 之上：

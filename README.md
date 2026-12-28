@@ -100,6 +100,8 @@ It sends no panel commands and makes no voltage request. The check is off by def
   it has to stay under 4 GiB.
 - **The phone's UEFI** (a Mu-Silicium build) carries its vendor's drivers, so it is not published.
 
+Did you know? [Why Notes on its side looks like an iPad's, or like an iPhone's](Documentation/did-you-know.md).
+
 ## What is on this branch
 
 Over `common`:
