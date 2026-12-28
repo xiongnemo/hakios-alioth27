@@ -92,6 +92,23 @@ struct CompiledKernel {
     std::vector<uint32_t> runtimeAddressBindings;
 };
 
+// The driver's per-patch factor reader. Its parameter block is two vec4s
+// including the two scratch addresses. It is never a cached vertex or FS.
+struct CompiledHull {
+    // Input attributes are dense vec4s on this interface. ir3 supplies
+    // the actual locations for the following stage's primitive map.
+    uint32_t outputWords = 0, controlPoints = 0, inputMapVec4 = 0;
+    std::vector<uint32_t> outputMap;
+    Kernel kernel{};
+    std::vector<uint32_t> words, immediates;
+    std::vector<Resource> resources;
+    std::string name, listing;
+    uint32_t paramsVec4 = 0, primitiveRegid = 0, factorWords = 0;
+    uint32_t relativePatchRegid = 0, headerRegid = 0, inputMapWords = 0;
+};
+std::unique_ptr<CompiledHull> compilePatchHull(bool quad, bool remap, bool pow2, unsigned points, unsigned attributes,
+                                                std::string* why);
+
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into
 struct CompiledStage {
     Stage stage{};

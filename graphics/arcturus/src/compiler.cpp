@@ -82,6 +82,11 @@ StageInScope::~StageInScope() { tStageIn = saved_; }
 
 #ifndef ARCTURUS_ENGINE_MESA
 
+std::unique_ptr<CompiledHull> compilePatchHull(bool, bool, bool, unsigned, unsigned, std::string* why) {
+    if (why) *why = "no tessellation compiler in this build";
+    return nullptr;
+}
+
 bool hasCompiler() { return false; }
 const Program* depthReductionProgram(uint32_t, bool, std::string* why) {
     *why = "a Min/Max depth resolve needs the Mesa compiler";
@@ -1346,7 +1351,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     t.v = v;
     v->type = t.shader->type;   // the key stays zero: no ucp, msaa, sample shading or rasterflat (ir3_cmdline.c:336, 504)
     // ... but a post-tessellation stage's: the patch's kind, which ir3_nir_lower_tess_eval reads its inputs by
-    if (v->type == MESA_SHADER_TESS_EVAL) {
+    if (v->type == MESA_SHADER_TESS_EVAL || v->type == MESA_SHADER_TESS_CTRL) {
         v->key.tessellation = nir->info.tess._primitive_mode == TESS_PRIMITIVE_QUADS ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
     }
     v->compiler = compiler;
@@ -1729,6 +1734,147 @@ const char* className(uint8_t element) { return element == kElemFloat ? "floats"
 }  // namespace
 
 bool hasCompiler() { return theCompiler() != nullptr; }
+
+// An Apple factor stream is dense even when patch IDs come from an index buffer.
+// Issue one instance at a time. A draw's constant packet is a storage slot, so
+// no CPU read of GPU-produced factors or indices is needed. The A6xx layout
+// (relative patch ID, outer, inner) is placed by ir3_nir_lower_tess_ctrl.
+std::unique_ptr<CompiledHull> compilePatchHull(bool quad, bool remap, bool pow2, unsigned points, unsigned attributes,
+                                                std::string* why) {
+    if (!apple3() || a6xx::kChipId != 0x06050002u || !hasCompiler()) {
+        refuse(why, "post-tessellation hull stage requires the A650 Apple3 trial");
+        return nullptr;
+    }
+    if (!points || points > 32 || !attributes || attributes > 31) {
+        refuse(why, "invalid control-point interface");
+        return nullptr;
+    }
+    Translation t;
+    t.mem = ralloc_context(nullptr);
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TESS_CTRL,
+        ir3_get_compiler_options(theCompiler()), "patch factors %s", quad ? "quad" : "triangle");
+    t.nir = b.shader;
+    ralloc_steal(t.mem, t.nir);
+    auto& info = t.nir->info;
+    info.tess._primitive_mode = quad ? TESS_PRIMITIVE_QUADS : TESS_PRIMITIVE_TRIANGLES;
+    info.tess.tcs_vertices_out = points;
+    info.num_ssbos = remap ? 3 : 2;
+    air_resource slots[3]{};
+    t.info.resources = slots;
+    t.info.num_resources = info.num_ssbos;
+    for (unsigned i = 0; i < info.num_ssbos; ++i) {
+        slots[i].kind = AIR_RESOURCE_DEVICE_BUFFER;
+        slots[i].index = i;
+        slots[i].read = true;
+        slots[i].argbuf_set = ~0u;
+    }
+    auto load = [&](unsigned slot, nir_def* at, unsigned n) {
+        _nir_load_ssbo_indices fields{};
+        fields.align_mul = 4;
+        return _nir_build_load_ssbo(&b, n, 32, nir_imm_int(&b, slot), at, fields);
+    };
+    auto store = [&](gl_varying_slot loc, unsigned lane, nir_def* x) {
+        _nir_store_output_indices fields{};
+        fields.component = lane;
+        fields.write_mask = 1;
+        fields.src_type = loc == VARYING_SLOT_PRIMITIVE_ID ? nir_type_uint32 : nir_type_float32;
+        fields.io_semantics.location = loc;
+        fields.io_semantics.num_slots = 1;
+        _nir_build_store_output(&b, x, nir_imm_int(&b, 0), fields);
+    };
+    // Every invocation passes its own control point through without
+    // conversion. The VS has already fetched it according to the descriptor.
+    nir_def* invocation = nir_load_invocation_id(&b);
+    for (unsigned i = 0; i < attributes; ++i) {
+        _nir_load_per_vertex_input_indices input{};
+        input.base = i;
+        input.dest_type = nir_type_float32;
+        input.io_semantics.location = VARYING_SLOT_VAR0 + i;
+        input.io_semantics.num_slots = 1;
+        nir_def* point = _nir_build_load_per_vertex_input(&b, 4, 32, invocation, nir_imm_int(&b, 0), input);
+        _nir_store_per_vertex_output_indices output{};
+        output.base = i;
+        output.src_type = nir_type_float32;
+        output.write_mask = 15;
+        output.io_semantics = input.io_semantics;
+        _nir_build_store_per_vertex_output(&b, point, invocation, nir_imm_int(&b, 0), output);
+    }
+    nir_if* leader = nir_push_if(&b, nir_ieq_imm(&b, invocation, 0));
+    nir_def* cfg = load(1, nir_imm_int(&b, 0), 4);
+    nir_def* logical = nir_load_primitive_id(&b);
+    // The factor buffer descriptor begins at the first factor for this
+    // instance. The patch index descriptor begins at patchStart * 4.
+    nir_def* id = remap ? load(2, nir_imul_imm(&b, logical, 4), 1)
+                        : nir_iadd(&b, logical, nir_channel(&b, cfg, 0));
+    nir_def* at = nir_imul(&b, logical, nir_channel(&b, cfg, 1));
+    nir_def* scale = nir_channel(&b, cfg, 2);
+    nir_def* maximum = nir_channel(&b, cfg, 3);
+    nir_def* packed = load(0, at, quad ? 3 : 2);
+    nir_def* zero = nir_imm_float(&b, 0);
+    nir_def* one = nir_imm_float(&b, 1);
+    store(VARYING_SLOT_PRIMITIVE_ID, 0, id);
+    const unsigned outer = quad ? 4 : 3;
+    for (unsigned i = 0; i < (quad ? 6u : 4u); ++i) {
+        nir_def* word = nir_channel(&b, packed, i / 2);
+        nir_def* raw = (i & 1) ? nir_unpack_half_2x16_split_y(&b, word) : nir_unpack_half_2x16_split_x(&b, word);
+        nir_def* value = nir_fmul(&b, raw, scale);
+        // Nonpositive or NaN outer edges discard the patch. An inner zero
+        // only asks for the smallest interior. Preserve fractional spacing.
+        nir_def* levels = nir_fmin(&b, maximum, nir_fmax(&b, one, value));
+        if (pow2) {
+            // For positive normal floats, rounding the mantissa up without
+            // log2 preserves exact powers, even next to a power of two.
+            levels = nir_iand_imm(&b, nir_iadd_imm(&b, levels, 0x7fffff), 0x7f800000);
+            levels = nir_fmin(&b, maximum, levels);
+        }
+        if (i < outer) {
+            store(VARYING_SLOT_TESS_LEVEL_OUTER, i, nir_bcsel(&b, nir_flt(&b, zero, raw), levels, zero));
+        } else {
+            store(VARYING_SLOT_TESS_LEVEL_INNER, i - outer, levels);
+        }
+    }
+    nir_pop_if(&b, leader);
+    info.io_lowered = true;
+    nir_shader_gather_info(t.nir, nir_shader_get_entrypoint(t.nir));
+    // Generic NIR counts the explicit PrimitiveID store as patch varying
+    // 21. ir3 writes it in the factor record instead (is_tess_levels).
+    // There are no user per-patch outputs here. Do not reserve 22 empty
+    // vec4s at the start of every patch's control-point record.
+    info.patch_outputs_written = 0;
+    if (!compileVariant(t, PassOrder::kGraphics, why)) return nullptr;
+    auto out = std::make_unique<CompiledHull>();
+    KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
+    if (!fillKernel(t, home, 0, why)) return nullptr;
+    auto* cs = ir3_const_state(t.v);
+    auto& params = cs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_PARAM];
+    if (params.size_vec4 < 2 || params.offset_vec4 + 2 > t.v->constlen) {
+        refuse(why, "the patch factor addresses would not fit the HS constants");
+        return nullptr;
+    }
+    out->paramsVec4 = params.offset_vec4;
+    out->primitiveRegid = ir3_find_sysval_regid(t.v, SYSTEM_VALUE_PRIMITIVE_ID);
+    out->relativePatchRegid = ir3_find_sysval_regid(t.v, SYSTEM_VALUE_REL_PATCH_ID_IR3);
+    out->headerRegid = ir3_find_sysval_regid(t.v, SYSTEM_VALUE_TCS_HEADER_IR3);
+    out->inputMapWords = t.v->input_size;
+    if (out->primitiveRegid >= a6xx::kRegidNone || out->relativePatchRegid >= a6xx::kRegidNone ||
+        out->headerRegid >= a6xx::kRegidNone) {
+        refuse(why, "a hull system value has no register");
+        return nullptr;
+    }
+    out->factorWords = ir3_tess_factor_stride(t.v->key.tessellation) / 4;
+    out->controlPoints = points;
+    out->outputWords = t.v->output_size;
+    auto& map = cs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_MAP];
+    if (out->outputWords != 4 * points * attributes || !map.size_vec4 ||
+        map.size_vec4 < (t.v->input_size + 3) / 4 ||
+        map.offset_vec4 + (t.v->input_size + 3) / 4 > t.v->constlen) {
+        refuse(why, "patch control-point map truncated");
+        return nullptr;
+    }
+    out->inputMapVec4 = map.offset_vec4;
+    out->outputMap.assign(t.v->output_loc, t.v->output_loc + ARRAY_SIZE(t.v->output_loc));
+    return out;
+}
 
 bool compilerProbe(unsigned mask, unsigned* ir3Flags) {
     if (!ir3Flags || mask > 255 || a6xx::kChipId != 0x06050002u) return false;

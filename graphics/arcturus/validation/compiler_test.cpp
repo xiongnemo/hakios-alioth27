@@ -3102,3 +3102,38 @@ TEST(apple3_a_post_tessellation_vertex_exports_position_and_not_fragment_depth) 
     }
     compilerSetApple3(saved);
 }
+
+TEST(apple3_hull_reads_gpu_factors_and_uses_separate_patch_indices) {
+    const bool saved = compilerSetApple3(false);
+    std::string why;
+    CHECK(!compilePatchHull(false, false, false, 3, 1, &why));
+    compilerSetApple3(true);
+    if (hasCompiler() && a6xx::kChipId == 0x06050002u) {
+        CHECK(!compilePatchHull(false, false, false, 0, 1, &why));
+        CHECK(!compilePatchHull(true, false, true, 33, 1, &why));
+        CHECK(!compilePatchHull(true, false, false, 4, 0, &why));
+        for (bool quad : {false, true}) for (bool remap : {false, true}) for (bool pow2 : {false, true}) {
+            const unsigned points = quad ? 4 : 3, slots = remap ? 2 : 1;
+            auto hs = compilePatchHull(quad, remap, pow2, points, slots, &why);
+            CHECK(hs);
+            if (!hs) { std::printf("HS: %s\n", why.c_str()); continue; }
+            CHECK(!hs->words.empty());
+            CHECK_EQ(hs->kernel.numSsbos, remap ? 3u : 2u);
+            CHECK_EQ(hs->kernel.ssboUndeclared, 0u);
+            CHECK_EQ(hs->factorWords, quad ? 7u : 5u);
+            CHECK(hs->paramsVec4 + 2 <= hs->kernel.constlen);
+            CHECK(hs->primitiveRegid != a6xx::kRegidNone);
+            CHECK(hs->relativePatchRegid < a6xx::kRegidNone);
+            CHECK(hs->headerRegid < a6xx::kRegidNone);
+            CHECK_EQ(hs->inputMapWords, 13 + slots);
+            CHECK_EQ(hs->outputWords, 4 * points * slots);
+            CHECK_EQ(hs->controlPoints, points);
+            CHECK(hs->inputMapVec4 < hs->kernel.constlen);
+            // ir3 reserves 13 entries before the first generic varying.
+            CHECK(hs->outputMap.size() >= 13 + slots);
+            if (hs->outputMap.size() >= 13 + slots) for (unsigned i = 0; i < slots; ++i)
+                CHECK_EQ(hs->outputMap[13 + i], i * 4 * points);
+        }
+    }
+    compilerSetApple3(saved);
+}
