@@ -382,7 +382,10 @@ The `apple3_limit_` tests under `graphics/arcturus/validation/` check both
 and 16 KiB of shared memory in `compute_test.cpp`, and the linkage of 60
 fragment inputs and eight RGBA outputs in `link_test.cpp`. These inspect
 descriptors, command words and masks. System Check exercises the shader
-reads and the 32 bytes per sample on the device.
+reads and the 32 bytes per sample on the device. The same suite checks the
+per-process threadgroup memory query in `fp32_probe_test.cpp`. With the
+compiler present, `c_api_test.cpp` adds the static 256 bytes of `tg_arg` to
+the encoder allocation and checks totals of 16 KiB, 32 KiB and 32 KiB + 16.
 
 The same target also runs `graphics/arcturus/validation/texture_test.cpp`.
 `xr_packed_rows_gpu_values_and_views` sweeps all 1,024 component codes in

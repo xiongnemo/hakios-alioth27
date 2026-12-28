@@ -4513,6 +4513,16 @@ hm_apple3_enabled(void)
 	return hm_apple3;
 }
 
+/* No selector on ArcturusDevice unless explicitly selected. With a plain
+ * boot even respondsToSelector: must continue to consult the base class. */
+static NSUInteger
+hm_threadgroup_capacity(id device, SEL cmd)
+{
+	(void)device;
+	(void)cmd;
+	return hm_apple3_shared_bytes(hm_apple3_enabled());
+}
+
 static bool hm_fetch_blend;
 
 static void
@@ -4542,6 +4552,10 @@ hm_device_policy(uint32_t chip)
 			hm_apple3 = hm_apple3_requested(chip, name, args);
 			arcturus_engine_compiler_apple3(hm_apple3);
 			if (hm_apple3) hm_patch_setters = hm_install_patch_setters();
+			if (hm_apple3_shared_bytes(hm_apple3) &&
+			    !class_addMethod([ArcturusDevice class], @selector(maxThreadgroupMemoryLength),
+			                     (IMP)hm_threadgroup_capacity, "Q@:"))
+				hm_print("metal-apple3: threadgroup capacity selector already present, left unchanged\n");
 			if (hm_apple3) hm_print("metal-apple3: enabled for %s (family unchanged)\n", name);
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");

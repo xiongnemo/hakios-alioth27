@@ -542,6 +542,41 @@ TEST(reflection_separates_device_and_threadgroup_slot_zero) {
     CHECK(std::memcmp(text, expected, sizeof text) == 0);
 }
 
+TEST(apple3_limit_threadgroup_totals_include_static_and_dynamic_bytes) {
+    if (!arcturus_engine_has_compiler()) return;
+    auto bc = readFile("out/host/kernels/tg_arg.bc");
+    CHECK(!bc.empty());
+    auto* k = arcturus_engine_kernel_compile_bitcode(bc.data(), bc.size());
+    CHECK(k != nullptr);
+    if (!k) return;
+    CHECK_EQ(arcturus_engine_kernel_threadgroup_memory(k), 256u);
+    auto* d = arcturus_engine_open_fake();
+    auto* q = arcturus_engine_queue_new(d);
+    arcturus_engine_buffer* out[] = {arcturus_engine_buffer_new(d, 4096)};
+    const unsigned groups[] = {1, 1, 1}, threads[] = {64, 1, 1};
+    // The trial promises 16 KiB. The dispatch engine can encode 32 KiB.
+    // A further 16 bytes fit in neither the latter budget nor its packets.
+    for (unsigned extra : {16128u, 32512u, 32528u}) {
+        auto* cb = arcturus_engine_cb_new(q);
+        arcturus_engine_cb_set_threadgroup_length(cb, extra);
+        const int result = arcturus_engine_cb_dispatch(cb, k, groups, threads, out, nullptr, 1);
+        if (extra == 32528u) {
+            CHECK_EQ(result, -1);
+            CHECK(std::strstr(arcturus_engine_error(), "32784 bytes of threadgroup memory") != nullptr);
+        } else {
+            CHECK_EQ(result, 0);
+            arcturus_engine_cb_commit(cb, nullptr, nullptr);
+            arcturus_engine_cb_wait(cb);
+            CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+        }
+        arcturus_engine_cb_free(cb);
+    }
+    arcturus_engine_buffer_free(out[0]);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(d);
+    arcturus_engine_kernel_free(k);
+}
+
 TEST(c_api_library_and_kernel) {
     // a library that does not hold together is refused with the reason
     uint8_t garbage[64] = {'M', 'T', 'L', 'B', 1, 0, 2, 0};

@@ -157,6 +157,21 @@ TEST(apple3_experiments_select_exactly_one_process_on_alioth) {
         CHECK(!on(args));
 }
 
+TEST(apple3_limit_shared_memory_is_published_only_in_the_selected_process) {
+    auto bytes = [](uint32_t chip, const char* name, const char* args) {
+        return hm_apple3_shared_bytes(hm_apple3_requested(chip, name, args));
+    };
+    constexpr uint32_t chip = 0x06050002u;
+    const char* args = "metal_apple3=SystemCheck";
+    CHECK_EQ(bytes(chip, "SystemCheck", args), 16384u);
+    CHECK_EQ(bytes(chip, "SystemCheck", ""), 0u);   // keep the base class, even an absent selector
+    CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=1"), 0u);
+    CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=SystemCheck metal_apple3=0"), 0u);
+    CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=0"), 0u);
+    CHECK_EQ(bytes(chip, "SpringBoard", args), 0u);
+    CHECK_EQ(bytes(0x06030500u, "SystemCheck", args), 0u);
+}
+
 TEST(an_unproven_metal_option_is_off_unless_asked_for) {
     auto on = [](const char* args) { return hm_metal_opt_in(0x06050002u, "SystemCheck", args, "metal_nocopy"); };
     CHECK(!on(""));
