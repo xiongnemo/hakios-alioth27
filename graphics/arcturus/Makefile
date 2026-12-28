@@ -74,7 +74,7 @@ TESTS     = $(wildcard validation/*_test.cpp) validation/main.cpp
 .PHONY: test tsan asan check ios darwin clean sweep helper helper-test
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
-$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp include/arcturus-engine/*.h) $(wildcard validation/fixtures/*.hpp) validation/test.hpp runtime/ca_paths.c runtime/ca_paths.h runtime/icb.h runtime/fp32_probe.h runtime/gmem_heavy.h \
+$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp include/arcturus-engine/*.h) $(wildcard validation/fixtures/*.hpp) validation/test.hpp runtime/ca_paths.c runtime/ca_paths.h runtime/icb.h runtime/fp32_probe.h runtime/gmem_heavy.h runtime/poster_idle.h \
 		$(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -pthread -o $@ $(HOST) $(TESTS) $(HOSTLIBS)

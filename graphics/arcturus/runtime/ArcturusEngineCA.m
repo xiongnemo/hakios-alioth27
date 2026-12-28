@@ -119,6 +119,7 @@
 #include "fp32_probe.h"
 #include "linked_fc.h"
 #include "flow_history.h"
+#include "poster_idle.h"
 
 static void hm_prewarm_start(void);
 
@@ -4000,6 +4001,95 @@ hmd_install(void)
 	}
 }
 
+/* metal_poster_trace=1: correlate renders from Mercury with texture bindings
+ * in backboardd. A binding is not evidence that any fragment sampled it.
+ * No extra wakeups, texture retains, pixel reads or changes to the display link. */
+static enum hm_poster_role hm_poster;
+static struct hm_poster_bins hm_poster_ids;
+static uint64_t hm_poster_last_ms;
+static _Atomic unsigned hm_poster_draws, hm_poster_done, hm_poster_errors, hm_poster_queries;
+
+static void
+hm_poster_start(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		unsigned mask = 0;
+		hm_poster_last_ms = (uint64_t)(hm_now() * 1000);
+		if (hm_poster == HM_POSTER_PRODUCER) {
+			/* The extension need not have UIApplication. Observe only names
+			 * UIKit actually exports, never ask for a shared application. */
+			static const char *symbols[] = {
+				"UIApplicationDidBecomeActiveNotification", "UIApplicationWillResignActiveNotification",
+				"UIApplicationWillEnterForegroundNotification", "UIApplicationDidEnterBackgroundNotification",
+				"UISceneDidActivateNotification", "UISceneWillDeactivateNotification",
+				"UISceneWillEnterForegroundNotification", "UISceneDidEnterBackgroundNotification",
+				"UISceneDidDisconnectNotification"
+			};
+			for (unsigned i = 0; i < sizeof(symbols)/sizeof(*symbols); ++i) {
+				NSString **key = dlsym(RTLD_DEFAULT, symbols[i]);
+				if (!key || !*key) continue;
+				const char *event = symbols[i];
+				/* One process-lifetime observer per name. The block retains
+				 * neither the device nor any notification object. */
+				id token = [[NSNotificationCenter defaultCenter] addObserverForName:*key object:nil queue:nil
+				    usingBlock:^(__unused NSNotification *note) {
+					hm_print("poster-idle: at_ms=%.0f event=%s\n", hm_now() * 1000, event);
+				}];
+				if (token) mask |= 1u << i;
+			}
+		}
+		hm_print("poster-idle: armed at_ms=%llu observers=%#x next_hook=%u present_hook=%u\n",
+		    (unsigned long long)hm_poster_last_ms, mask, hmd_orig_next != NULL, hmd_orig_present != NULL);
+	});
+}
+
+static void
+hm_poster_draw(arcturus_engine_texture *out, arcturus_engine_texture *const *inputs, unsigned count)
+{
+	atomic_fetch_add_explicit(&hm_poster_draws, 1, memory_order_relaxed);
+	if (hm_poster == HM_POSTER_PRODUCER) {
+		if (out) hm_poster_note(&hm_poster_ids, arcturus_engine_texture_iosurface(out));
+	} else {
+		for (unsigned i = 0; i < count; ++i) {
+			if (inputs[i]) hm_poster_note(&hm_poster_ids, arcturus_engine_texture_iosurface(inputs[i]));
+		}
+	}
+}
+
+/* These are concurrent approximate windows, not frame IDs. The two processes
+ * count draws as encoded and command buffers separately as they finish. */
+static void
+hm_poster_completed(arcturus_engine_cb *cb)
+{
+	const uint64_t now = (uint64_t)(hm_now() * 1000);
+	atomic_fetch_add_explicit(&hm_poster_done, 1, memory_order_relaxed);
+	if (arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_ERROR)
+		atomic_fetch_add_explicit(&hm_poster_errors, 1, memory_order_relaxed);
+	const uint64_t elapsed = hm_poster_window(&hm_poster_last_ms, now);
+	if (!elapsed) return;
+
+	char ids[480] = "";
+	size_t at = 0;
+	unsigned missed = __atomic_exchange_n(&hm_poster_ids.missed, 0, __ATOMIC_RELAXED);
+	for (unsigned i = 0; i < HM_POSTER_BINS; ++i) {
+		uint64_t pair = __atomic_exchange_n(&hm_poster_ids.slot[i], 0, __ATOMIC_RELAXED);
+		if (!pair) continue;
+		if (sizeof(ids) - at < 24) {
+			missed += (uint32_t)pair;
+			continue;
+		}
+		at += (size_t)snprintf(ids + at, sizeof(ids) - at, "%s%u:%u", at ? "," : "", (unsigned)(pair >> 32), (unsigned)pair);
+	}
+	hm_print("poster-idle: at_ms=%llu dt_ms=%llu done=%u err=%u draws=%u next_total=%llu nil_total=%llu presented_total=%llu isDrawable=%u missed=%u %s=%s\n",
+	    (unsigned long long)now, (unsigned long long)elapsed, atomic_exchange(&hm_poster_done, 0),
+	    atomic_exchange(&hm_poster_errors, 0), atomic_exchange(&hm_poster_draws, 0),
+	    (unsigned long long)atomic_load(&hmd_calls), (unsigned long long)atomic_load(&hmd_nil),
+	    (unsigned long long)atomic_load(&hmd_presented),
+	    atomic_exchange(&hm_poster_queries, 0), missed, hm_poster == HM_POSTER_PRODUCER ? "out0" : "fs",
+	    at ? ids : "-");
+}
+
 static bool hm_cache_readonly;
 
 static void
@@ -4128,6 +4218,7 @@ hm_device_policy(uint32_t chip)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
+		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
 			hm_apple3 = hm_apple3_requested(chip, name, args);
@@ -4309,6 +4400,7 @@ hm_device_policy(uint32_t chip)
 	hm_print("cache: chip=0x%08x generation=%08x\n", chip, arcturus_engine_cache_generation());
 	if (hm_fps_on()) hm_print("msaa: maximum %u samples per pixel\n", _hmMaxSamples);
 	hmd_install();
+	if (hm_poster) hm_poster_start();
 	return self;
 }
 
@@ -7612,7 +7704,11 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 
 - (BOOL)isCompressed                      { return NO; }   /* linear rows; no lossless compression on this GPU's path */
 - (NSInteger)compressionFeedback          { return 0; }
-- (BOOL)isDrawable                        { return NO; }   /* no CAMetalLayer hands these out */
+- (BOOL)isDrawable
+{
+	if (hm_poster == HM_POSTER_PRODUCER) atomic_fetch_add_explicit(&hm_poster_queries, 1, memory_order_relaxed);
+	return NO;     /* no CAMetalLayer hands these out */
+}
 - (unsigned)swizzleKey                    { return 0; }    /* the identity swizzle's key */
 - (NSUInteger)numFaces                    { return 1; }    /* a cube has six; this is not one */
 - (NSUInteger)rotation                    { return 0; }
@@ -10164,6 +10260,7 @@ static void
 hm_completed(arcturus_engine_cb *cb, void *context)
 {
 	ArcturusCommandBuffer *self = (ArcturusCommandBuffer *)context;
+	if (hm_poster) hm_poster_completed(cb);
 	const BOOL needTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on();
 	const double now = needTime ? hm_now() : 0.0;
 
@@ -13797,6 +13894,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
 		return;
 	}
+	if (hm_poster) hm_poster_draw(_pass.color0, _fsTexPtr, _fsHighestTexture);
 	hm_spend_clears(&_pass);   /* the fills are recorded: the pass's later draws load what they left */
 	_shotDrawn++;
 	if (shot != NULL) [self hakiosShotTargets:shot count:8];
