@@ -262,6 +262,7 @@ struct Program {
     uint8_t ssboWrites = 3;
     const PatchProgram* patch = nullptr;   // owner is the linked CompiledProgram
     bool reducePhysicalDepth = false;   // Private depth Min/Max reads the stored depth in slot 0.
+    uint8_t fetchRewrite = 0;  // pass diagnostics: 1 dead read, 2 source-over
 };
 
 namespace render {

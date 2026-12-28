@@ -24,6 +24,7 @@
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/compiler.hpp"
 #include "arcturus-engine/patch.hpp"
+#include "arcturus-engine/fetch_policy.hpp"
 #include "arcturus-engine/fake_gpu.hpp"
 #include "arcturus-engine/arcturus_engine.h"
 #include "arcturus-engine/archive.h"
@@ -252,6 +253,9 @@ struct arcturus_engine_program {
         std::shared_ptr<CompiledProgram> remapped;   // the same descriptor with a patch index stream
     };
     std::shared_ptr<Patches> patches;
+    std::shared_ptr<CompiledProgram> fetchAlt{};
+    bool fetchPolicy = false;
+    void invalidateTrial() { fetchPolicy = false; fetchAlt.reset(); }
     std::shared_ptr<CompiledProgram> program;   // shared with every command buffer that drew with it and has not completed
     unsigned color = 0;                         // the colour format it was linked for (arcturus_engine_program_specialize links again)
 };
@@ -1427,6 +1431,11 @@ void arcturus_engine_cb_set_gmem_tuned(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmemTuned(on != 0);
 }
 
+void arcturus_engine_cb_set_fetch_log(arcturus_engine_cb* cb) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb] { cb->cb->setFetchLog(true); });
+    cb->cb->setFetchLog(true);
+}
+
 void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb* cb, unsigned draws) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, draws] { cb->cb->setGmemMinDraws(draws); });
     cb->cb->setGmemMinDraws(draws);
@@ -2103,6 +2112,33 @@ int arcturus_engine_function_control_bytes(const void* fsBitcode, size_t fsSize,
 }
 
 namespace {
+// Keep the original pipeline for reflection and any incompatible pass.
+// A cache-only request may defer the pair to the normal background compiler.
+bool prepareFetch(arcturus_engine_program* p, const void* bits, size_t size, const arcturus_engine_constant* fc,
+                  unsigned count, const KnownBuffer* known, bool cachedOnly) {
+    const auto& was = p->program->program;
+    if (!fetch_policy::eligible(was, PixelFormat(p->color), arcturus_engine_program_color_reads(p))) return true;
+    std::string why;
+    auto constants = constantsOf(fc, count);
+    auto fs = cachedOnly ? compileStageCached(bits, size, constants, was.fsIboBase, known, 1, p->color)
+                         : compileStage(bits, size, &why, constants, was.fsIboBase, known, 1, p->color);
+    if (!fs) return !cachedOnly;
+    const unsigned kind = fs->fetchRewrite;
+    if ((kind != 1 && kind != 2) || fs->fetchFormat != p->color || fs->stage.fbRead || fs->writesMemory ||
+        fs->stage.numColorOutputs != 1) return true;
+    for (unsigned j = 0; j < fs->stage.k.numTextureSlots; j++)
+        if (fs->stage.k.textures[j].fbTarget) return true;
+    auto alt = linkProgram(p->program->vs, std::move(fs), PixelFormat(p->color), &why);
+    if (alt) {
+        alt->program.vertexDescriptor = was.vertexDescriptor;
+        alt->program.samples = 1;
+        alt->program.blend = fetch_policy::blend(kind);
+        alt->program.fetchRewrite = kind;
+        p->fetchAlt = std::move(alt);
+    }
+    return true;
+}
+
 arcturus_engine_program* specializeOf(arcturus_engine_program* base, const void* fsBitcode, size_t fsSize, const arcturus_engine_constant* fsConstants,
                                    unsigned fsCount, unsigned binding, const void* bytes, const uint8_t* fold, size_t length, bool cachedOnly) {
     if (base && base->patches) {
@@ -2139,9 +2175,22 @@ arcturus_engine_program* specializeOf(arcturus_engine_program* base, const void*
     auto* r = new arcturus_engine_program;
     r->program = std::move(p);
     r->color = base->color;
+    r->fetchPolicy = base->fetchPolicy;
+    if (r->fetchPolicy && !prepareFetch(r, fsBitcode, fsSize, fsConstants, fsCount, &known, cachedOnly)) {
+        delete r;
+        return nullptr;
+    }
     return r;
 }
 }  // namespace
+
+void arcturus_engine_program_trial_fetch(arcturus_engine_program* p, const void* bits, size_t size,
+                                          const arcturus_engine_constant* fc, unsigned count) {
+    if (!p || !bits || !size || (count && !fc) || a6xx::kChipId != 0x06050002u) return;
+    p->invalidateTrial();
+    p->fetchPolicy = true;
+    prepareFetch(p, bits, size, fc, count, nullptr, false);
+}
 
 arcturus_engine_program* arcturus_engine_program_specialize_part(arcturus_engine_program* base, const void* fsBitcode, size_t fsSize,
                                                           const arcturus_engine_constant* fsConstants, unsigned fsCount, unsigned binding,
@@ -2268,6 +2317,7 @@ int arcturus_engine_program_set_vertex_attribute(arcturus_engine_program* p, uns
         failed("vertex attribute " + std::to_string(index) + ": a 32-bit integer format cannot feed a floating-point input");
         return -1;
     }
+    p->invalidateTrial();
     vd.attributes[index] = VertexAttribute{VertexFormat(format), offset, bufferIndex};
     return 0;
 }
@@ -2277,6 +2327,7 @@ int arcturus_engine_program_set_vertex_layout(arcturus_engine_program* p, unsign
         failed("vertex layout " + std::to_string(bufferIndex) + ": MTLVertexDescriptor's layouts are 0 to 30");
         return -1;
     }
+    p->invalidateTrial();
     p->program->program.vertexDescriptor.layouts[bufferIndex] = VertexLayout{stride, VertexStep(stepFunction), stepRate};
     return 0;
 }
@@ -2295,6 +2346,7 @@ int arcturus_engine_program_set_samples(arcturus_engine_program* p, unsigned sam
         failed("rasterSampleCount " + std::to_string(samples) + ": 1, 2 or 4 are served");
         return -1;
     }
+    p->invalidateTrial();
     p->program->program.samples = samples;
     return 0;
 }
@@ -2306,6 +2358,7 @@ int arcturus_engine_program_set_blend_at(arcturus_engine_program* p, unsigned in
         return -1;
     }
     const ColorBlend b{enabled != 0, rgbOp, alphaOp, srcRgb, dstRgb, srcAlpha, dstAlpha, writeMask};
+    p->invalidateTrial();
     (index == 0 ? p->program->program.blend : p->program->program.moreBlend[index - 1]) = b;
     if (p->patches) {
         Program& other = p->patches->remapped->program;
@@ -2446,6 +2499,8 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
                const uint64_t* fsOffsets, unsigned fsCount, arcturus_engine_texture* const* fsTextures, unsigned fsTextureCount,
                arcturus_engine_sampler* const* fsSamplers, unsigned fsSamplerCount, Buffer* patchScratch = nullptr,
                const Bindings* patchInputs = nullptr) {
+    const RenderPass rp = passOf(pass);
+    const auto& effective = p->fetchAlt && fetch_policy::matches(rp, PixelFormat(p->color)) ? p->fetchAlt : p->program;
     // an indirect draw's words in place of the counts (arcturus_engine_cb_set_indirect): taken first, so that this draw
     // alone has them whether it is drawn or refused
     const uint64_t selection = cb->nextSelection;
@@ -2480,7 +2535,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
     // samplers past them, as the fragment stage's below
     for (const auto& t : cb->vsTextures) vsb.textures.push_back(t.get());
     for (const auto& m : cb->vsSamplers) vsb.samplers.push_back(m ? &*m : nullptr);
-    for (const auto& [index, sampler] : p->program->vs->inlineSamplers) {
+    for (const auto& [index, sampler] : effective->vs->inlineSamplers) {
         if (vsb.samplers.size() <= index) vsb.samplers.resize(index + 1, nullptr);
         vsb.samplers[index] = &sampler;
     }
@@ -2495,21 +2550,20 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         if (fsSamplers != nullptr && fsSamplers[i] != nullptr) fsb.samplers[i] = &fsSamplers[i]->sampler;
     }
     // the fragment function's own constexpr samplers at the indices the front end gave them (past the API's)
-    for (const auto& [index, sampler] : p->program->fs->inlineSamplers) {
+    for (const auto& [index, sampler] : effective->fs->inlineSamplers) {
         if (fsb.samplers.size() <= index) fsb.samplers.resize(index + 1, nullptr);
         fsb.samplers[index] = &sampler;
     }
     // both stages' argument-buffer members, from what the sets hold, at the indices the front end gave them
     members.clear();
     whyMembers.clear();
-    if (!bindArgumentBuffers(p->program->vs->resources, &vsb, &members, &whyMembers) ||
-        !bindArgumentBuffers(p->program->fs->resources, &fsb, &members, &whyMembers)) {
+    if (!bindArgumentBuffers(effective->vs->resources, &vsb, &members, &whyMembers) ||
+        !bindArgumentBuffers(effective->fs->resources, &fsb, &members, &whyMembers)) {
         failed(whyMembers);
         cb->cb->refuse(whyMembers);
         return -1;
     }
     for (auto& m : members) cb->cb->keepAlive(std::move(m));
-    const RenderPass rp = passOf(pass);
     // what MTLRenderCommandEncoder's default viewport covers: the first attachment the pass has, colour before depth
     // (a depth-only pass's is the depth texture)
     const Texture* target = rp.color0;
@@ -2574,7 +2628,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
             d.visibilityReset = pass->visibility_reset != 0;
         }
     }
-    const Program* selected = &p->program->program;
+    const Program* selected = &effective->program;
 #ifdef ARCTURUS_ENGINE_MESA
     if (xrPerWrite.load()) {
         // Render stages writing image bindings need a separate lowering.
@@ -2622,7 +2676,7 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
     // the target's memory and object, and the program's words, live until the GPU is done, whatever the caller frees meanwhile
     if (target != nullptr) cb->cb->keep(target->buffer());
     keepPassAlive(cb, pass);
-    cb->cb->keepAlive(p->program);
+    cb->cb->keepAlive(effective);
     for (unsigned i = 0; i < fsTextureCount; i++) {
         if (fsTextures != nullptr && fsTextures[i] != nullptr) cb->cb->keepAlive(fsTextures[i]->texture);   // the draw keeps the memory already
     }

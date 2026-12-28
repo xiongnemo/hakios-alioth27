@@ -218,7 +218,7 @@ public:
     // what each costs, beside what it was (a draw pass with its target's size and its draws, a copy, a clear, a
     // dispatch). Read once the buffer has completed. metal_fps names a frame's slowest passes with it.
     enum PassKind : uint32_t { kPassDraw = 0, kPassCopy = 1, kPassClear = 2, kPassDispatch = 3 };
-    struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
+    struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; uint32_t converted = 0, over = 0; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
     static constexpr uint32_t kMaxProfiled = 64;
     void setProfile(bool on);
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
@@ -286,6 +286,7 @@ public:
     // they come, so the pass is recorded both ways until it closes. SpringBoard's passes of 63 to 161 draws took 13 to
     // 22 ms in GMEM against 17 to 31 in sysmem, its passes of 45 to 49 draws 8 to 10 against 6 to 8, its light ones 5
     // against 0.13.
+    void setFetchLog(bool on) { fetchLog_ = on; }
     void setGmemMinDraws(uint32_t draws) { gmemMinDraws_ = draws; }
     // Opt in to deciding the first heavy, fetching screen pass after light frames at close.
     void setGmemHeavy(bool on) { gmemHeavy_ = on; }
@@ -349,6 +350,7 @@ private:
     };
     bool passLog_ = false, passLogOverflow_ = false, jobSummary_ = false;
     void logJob(uint32_t minUs, int (*emit)(const char*, void*), void* context) const;
+    bool fetchLog_ = false;
     uint32_t logWidth_ = 0, logHeight_ = 0;
     std::vector<PassDraw> logDraws_;
     // Only the explicit cost trace allocates these. No retained texture or program pointers.

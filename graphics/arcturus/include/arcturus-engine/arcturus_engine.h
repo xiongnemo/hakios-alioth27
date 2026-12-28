@@ -506,6 +506,10 @@ int arcturus_engine_program_set_blend_at(arcturus_engine_program *program, unsig
  * write mask that lets something through (as arcturus_engine_program_set_blend_at left it) */
 unsigned arcturus_engine_program_color_writes(arcturus_engine_program *program);
 
+/* Optional companion. Set only after all descriptor state, before sharing the pipeline. */
+void arcturus_engine_program_trial_fetch(arcturus_engine_program *program, const void *bitcode, size_t size,
+                                          const arcturus_engine_constant *constants, unsigned count);
+
 /* Bounded, single-line diagnostics, for metal_color=NAME. No addresses or resource contents. The texture describes
  * its sampling view, including any swizzle; the pipeline describes OUTPUT after specialization, in Metal's enums. */
 unsigned arcturus_engine_program_color_reads(arcturus_engine_program *program);  /* framebuffer fetch targets only */
@@ -707,6 +711,8 @@ void arcturus_engine_cb_set_gmem(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb *cb, unsigned bits);
 /* GMEM or sysmem for each of CB's passes by what such passes cost the queue before (CommandBuffer::setGmemTuned) */
 void arcturus_engine_cb_set_gmem_tuned(arcturus_engine_cb *cb, int on);
+void arcturus_engine_cb_set_fetch_log(arcturus_engine_cb *cb);
+
 /* GMEM only for a pass whose like had at least DRAWS draws the last time (CommandBuffer::setGmemMinDraws); 0: off */
 void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb *cb, unsigned draws);
 /* Reconsider a low-history A650 screen pass at close for 60+ draws with at least half fetching. */

@@ -3936,3 +3936,94 @@ TEST(xr_round_draw_and_dispatch_share_a_cb_in_tiles_and_sysmem) {
     arcturus_engine_enable_xr_round(0);
     arcturus_engine_close(device);
 }
+
+TEST(fetch_blend_cache_is_separate_even_for_unchanged_programs) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002) return;
+    auto bc = bitcodeOf("tri_fb_fs");   // swizzles the target, no legal rewrite
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char tmp[] = "/tmp/arcturus-fetch-XXXXXX";
+    if (!mkdtemp(tmp)) { CHECK(false); return; }
+    setenv("ARCTURUS_ENGINE_CACHE", tmp, 1);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    auto key = [&](unsigned fmt) {
+        return std::string(tmp) + stageCacheFileName(bc.data(), bc.size(), {}, 0, nullptr, 1, fmt);
+    };
+    auto cached = [&](unsigned fmt) {
+        return compileStageCached(bc.data(), bc.size(), {}, 0, nullptr, 1, fmt);
+    };
+    std::string why;
+    CHECK(key(0) != key(70) && key(70) != key(80) && key(80) != key(0));
+    auto normal = compileStage(bc.data(), bc.size(), &why);
+    CHECK(normal && normal->stage.fbRead && !normal->fetchFormat && !normal->fetchRewrite);
+    CHECK(!cached(70) && !cached(80));
+    auto alt = compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, 1, 80);
+    CHECK(alt && alt->stage.fbRead && alt->fetchFormat == 80 && !alt->fetchRewrite);
+    CHECK(alt && normal && alt->words == normal->words);
+    struct utimbuf old = {1000000000, 1000000000};
+    CHECK(utime(key(80).c_str(), &old) == 0);
+    auto disk = cached(80);
+    CHECK(disk && disk->stage.fbRead && disk->fetchFormat == 80 && !disk->fetchRewrite);
+    CHECK(rename(key(80).c_str(), key(70).c_str()) == 0);
+    CHECK(!cached(70));
+    CHECK(rename(key(70).c_str(), key(0).c_str()) == 0);
+    CHECK(!cached(0));
+    for (unsigned fmt : {0u, 70u, 80u}) unlink(key(fmt).c_str());
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    CHECK(rmdir(tmp) == 0);
+}
+
+TEST(fetch_blend_and_xr_choose_the_right_fragment_in_one_queue) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002u) return;
+    auto* device = arcturus_engine_open_fake();
+    arcturus_engine_enable_xr_round(1);
+    arcturus_engine_device_set_xr(device, 1);
+    auto* queue = arcturus_engine_queue_new(device);
+    const auto vs = bitcodeOf("tri_color_vs"), over = bitcodeOf("tri_over83_fs"), flat = bitcodeOf("tri_color_fs");
+    CHECK(!over.empty());
+    for (bool tiled : {false, true}) {
+        // Alternate ordinary, extended-range and ordinary writes with both trials
+        // armed. The XR blend has to read the target before per-write rounding.
+        for (unsigned format : {80u, 552u, 70u}) {
+            bool extended = format == 552;
+            const auto& fs = extended ? flat : over;
+            auto* p = arcturus_engine_program_new_bitcode(vs.data(),vs.size(),fs.data(),fs.size(),format);
+            auto* t = arcturus_engine_texture_new(device,2,format,512,512,7);
+            CHECK(p && t);
+            if (p && t) {
+                if (extended) arcturus_engine_program_set_blend(p,1,0,0,1,5,1,5,15);
+                arcturus_engine_program_trial_fetch(p,fs.data(),fs.size(),nullptr,0);
+                auto* cb = arcturus_engine_cb_new(queue);
+                arcturus_engine_cb_enable_pass_log(cb,0,0);
+                arcturus_engine_cb_set_fetch_log(cb);
+                arcturus_engine_cb_set_gmem(cb,tiled);
+                arcturus_engine_cb_set_gmem_min_draws(cb,0);
+                arcturus_engine_render_pass pass{};
+                pass.color0 = t;
+                pass.load_action = 2;
+                pass.store_action = 1;
+                CHECK_EQ(arcturus_engine_cb_draw(cb,p,&pass,nullptr,nullptr,3,0,3,1,nullptr,nullptr,0,nullptr,nullptr,0),0);
+                arcturus_engine_program_free(p);
+                p = nullptr;
+                arcturus_engine_cb_commit(cb,nullptr,nullptr);
+                arcturus_engine_cb_wait(cb);
+                CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+                std::string log;
+                arcturus_engine_cb_log_passes(cb,0,0,[](const char* s,void* ctx) {
+                    *static_cast<std::string*>(ctx) += s;
+                    return 1;
+                },&log);
+                CHECK(log.find(extended ? "fetch=1 converted=0 over=0" : "fetch=0 converted=1 over=1") != std::string::npos);
+                unsigned passes = 0;
+                arcturus_engine_cb_gmem_counts(cb,&passes,nullptr);
+                CHECK_EQ(passes, tiled ? 1u : 0u);
+                arcturus_engine_cb_free(cb);
+            }
+            if (p) arcturus_engine_program_free(p);
+            if (t) arcturus_engine_texture_free(t);
+        }
+    }
+    arcturus_engine_queue_free(queue);
+    arcturus_engine_enable_xr_round(0);
+    arcturus_engine_close(device);
+}
