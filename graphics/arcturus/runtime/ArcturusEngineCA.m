@@ -4035,6 +4035,39 @@ static struct hm_poster_bins hm_poster_ids;
 static uint64_t hm_poster_last_ms;
 static _Atomic unsigned hm_poster_draws, hm_poster_done, hm_poster_errors, hm_poster_queries;
 
+static _Atomic unsigned hm_poster_ticks[HM_TICKS];
+
+/* In Mercury (24B119) this callback requests a display on every tick.
+ * Count the producer's requests independently of GPU work and the layer.
+ * No replacement of CADisplayLink, no object retained and no timer. */
+static bool
+hm_poster_watch_ticks(void)
+{
+	Class view = objc_lookUpClass("_TtC22MercuryPosterExtension18WallpaperMetalView");
+	if (!view) return false;
+	SEL fired = sel_registerName("displayLinkFired");
+	Method m = class_getInstanceMethod(view, fired);
+	Class parent = class_getSuperclass(view);
+	if (!parent || !m || class_getInstanceMethod(parent, fired) == m) return false;
+	const char *abi = method_getTypeEncoding(m);
+	if (!abi || strcmp(abi, "v16@0:8")) return false;
+	Ivar want = class_getInstanceVariable(view, "wantsIndefiniteContinuousRendering");
+	Ivar live = class_getInstanceVariable(view, "linkActive");
+	if (!want || !live) return false;
+	size_t w = ivar_getOffset(want), l = ivar_getOffset(live);
+	if (!hm_poster_offsets(class_getInstanceSize(parent), class_getInstanceSize(view), w, l)) return false;
+	void (*original)(id, SEL) = (void (*)(id, SEL))method_getImplementation(m);
+	IMP observed = imp_implementationWithBlock(^(id obj) {
+		const unsigned char *base = (const unsigned char *)obj;
+		enum hm_poster_tick kind = hm_poster_tick_kind(base[w], base[l]);
+		atomic_fetch_add_explicit(&hm_poster_ticks[kind], 1, memory_order_relaxed);
+		original(obj, fired);
+	});
+	if (!observed) return false;
+	method_setImplementation(m, observed);
+	return true;
+}
+
 static void
 hm_poster_start(void)
 {
@@ -4043,6 +4076,7 @@ hm_poster_start(void)
 		unsigned mask = 0;
 		hm_poster_last_ms = (uint64_t)(hm_now() * 1000);
 		if (hm_poster == HM_POSTER_PRODUCER) {
+			hm_print("poster-idle: view_hook=%u\n", (unsigned)hm_poster_watch_ticks());
 			/* The extension need not have UIApplication. Observe only names
 			 * UIKit actually exports, never ask for a shared application. */
 			static const char *symbols[] = {
@@ -4095,6 +4129,12 @@ hm_poster_completed(arcturus_engine_cb *cb)
 	const uint64_t elapsed = hm_poster_window(&hm_poster_last_ms, now);
 	if (!elapsed) return;
 
+	if (hm_poster == HM_POSTER_PRODUCER) {
+		hm_print("poster-idle: at_ms=%llu link indefinite=%u other=%u inactive=%u unknown=%u\n",
+		    (unsigned long long)now, atomic_exchange(&hm_poster_ticks[HM_INDEFINITE], 0),
+		    atomic_exchange(&hm_poster_ticks[HM_NO_TOKEN], 0), atomic_exchange(&hm_poster_ticks[HM_LINK_IDLE], 0),
+		    atomic_exchange(&hm_poster_ticks[HM_UNKNOWN], 0));
+	}
 	char ids[480] = "";
 	size_t at = 0;
 	unsigned missed = __atomic_exchange_n(&hm_poster_ids.missed, 0, __ATOMIC_RELAXED);
