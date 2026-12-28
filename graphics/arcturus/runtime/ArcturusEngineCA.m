@@ -770,6 +770,7 @@ struct hm_host_texture {
 			 deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length zero:(BOOL)zero;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device indices:(arcturus_engine_buffer *)indices;
 - (arcturus_engine_buffer *)hakiosBuffer;
 - (void *)contents;
 @end
@@ -7524,6 +7525,18 @@ HM_REFUSES_OUT_LOUD
 		[self release];
 		return nil;
 	}
+	_device = [device retain];
+	return self;
+}
+
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device indices:(arcturus_engine_buffer *)indices
+{
+	self = [super init];
+	if (self == nil) {
+		arcturus_engine_buffer_free(indices);
+		return nil;
+	}
+	_buffer = indices;
 	_device = [device retain];
 	return self;
 }

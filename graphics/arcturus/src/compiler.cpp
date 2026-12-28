@@ -762,7 +762,7 @@ static void lowerBarrierArrays(nir_shader* nir, const ir3_compiler* compiler) {
 // keys, including seeds prepared for the system compositor.
 constexpr uint32_t kSplitLocalsTag = 0x53504c36u;
 constexpr uint32_t kApple3Tag = 0x41503430u;
-constexpr uint32_t kGpuIcbTag = 0x49434232u;
+constexpr uint32_t kGpuIcbTag = 0x49434234u;
 bool apple3() { return apple3Trial.load(); }
 
 bool splitLocals() {
@@ -1491,6 +1491,8 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
         res.typeName = r.type_name ? r.type_name : "";
         res.nullTexture = r.null_texture;
         res.inlineSampler = r.inline_sampler;
+        res.icbIndexWidth = r.icb_index_width;
+        res.icbIndexBinding = r.icb_index_binding;
         if (r.argbuf_set != ~0u) {
             res.argbufSet = r.argbuf_set;
             res.argbufOffset = r.argbuf_whole ? kArgbufWhole : r.argbuf_offset;
@@ -2828,7 +2830,13 @@ void kernelCacheEncode(CacheWriter& w, const CompiledKernel& k, bool splitGrid) 
         w.u32(uint32_t(r.kind));
         w.u32(r.index);
         w.u32(r.sizeBytes);
-        const uint8_t flags[8] = {r.read, r.write, r.irWrite, r.textureDim, r.textureArray, r.element, r.nullTexture, r.inlineSampler};
+        uint8_t flags[8] = {r.read, r.write, r.irWrite, r.textureDim, r.textureArray, r.element, r.nullTexture, r.inlineSampler};
+        // These two bytes on disk are used only by textures. An
+        // indexed command handle is always a device-buffer member.
+        if (r.icbIndexWidth) {
+            flags[3] = r.icbIndexWidth;
+            flags[4] = r.icbIndexBinding;
+        }
         w.raw(flags, sizeof(flags));
         w.str(r.typeName);
         w.u32(r.argbufSet);
@@ -2902,6 +2910,13 @@ std::unique_ptr<CompiledKernel> kernelCacheDecode(CacheReader r, bool splitGrid)
         res.typeName = r.str();
         res.argbufSet = r.u32();
         res.argbufOffset = r.u32();
+        if (res.kind == Resource::kDeviceBuffer && res.argbufSet != ~0u && res.typeName == "command_buffer") {
+            if (flags[3] && (flags[3] != 2 && flags[3] != 4)) return nullptr;
+            if (flags[4] >= 31 || (!flags[3] && flags[4])) return nullptr;
+            res.icbIndexWidth = flags[3];
+            res.icbIndexBinding = flags[4];
+            res.textureDim = res.textureArray = 0;
+        }
     }
     k->inlineSamplers.resize(r.count(4 + sizeof(Sampler)));
     for (auto& is : k->inlineSamplers) {
@@ -3765,9 +3780,14 @@ bool bindArgumentBuffers(const std::vector<Resource>& resources, Bindings* b, st
                 }
                 uint32_t header[2];
                 memcpy(header, static_cast<const uint8_t*>(buffer->contents()) + offset, sizeof(header));
-                if (!header[0] || header[0] > 4096 || (header[1] != 1 && header[1] != 32) ||
+                if (!header[0] || header[0] > 4096 || (header[1] != 1 && header[1] != 2 && header[1] != 32) ||
                     64u * header[0] > buffer->length() - offset - 16) {
                     *why = "invalid indirect command capacity or type";
+                    return false;
+                }
+                if (r.icbIndexWidth && (header[1] != 2 || offset || r.icbIndexBinding >= sets.size() ||
+                    !buffer->bindIndexStream(sets[r.icbIndexBinding], r.icbIndexWidth))) {
+                    *why = "indexed ICB needs one direct, aligned and persistent index stream";
                     return false;
                 }
             }

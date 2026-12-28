@@ -666,6 +666,17 @@ arcturus_engine_buffer* arcturus_engine_buffer_new_host(arcturus_engine_device* 
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }
+int arcturus_engine_buffer_prepare_indexed_icb(arcturus_engine_buffer* b) {
+    return b && b->buffer && compilerGpuIcbEnabled() && b->buffer->prepareIndexedCommands();
+}
+arcturus_engine_buffer* arcturus_engine_buffer_icb_indices(arcturus_engine_buffer* b, uint64_t* offset, unsigned* width) {
+    if (!b || !b->buffer || !offset || !width) return nullptr;
+    auto src = b->buffer->indexStream();
+    if (!src.buffer) return nullptr;
+    *offset = src.offset;
+    *width = src.width;
+    return new arcturus_engine_buffer{std::move(src.buffer)};
+}
 uint64_t arcturus_engine_buffer_gpu_address(arcturus_engine_buffer* b) { return b->buffer->gpuAddress(); }
 
 // --- textures and samplers ---------------------------------------------------------------------------------------------

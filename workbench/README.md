@@ -293,6 +293,13 @@ linear words in that tail case; `metal_ms_stencil=0` brings the tiled clear back
 The same render suite runs `apple3_high_texture_slots_keep_samplers_and_buffers_separate`,
 checking slots 16 and 30 in both stages against sampler 15 and 31 buffer descriptors, the compact
 layout's refusal, and the high-slot bounds with the A650 Apple3 trial enabled.
+
+The Mesa host case `compiler_gpu_icb_indexed_commands` checks indexed indirect draws with
+the gpu_icb_index16.ll and gpu_icb_index32.ll fixtures, including offset and
+range validation, a signed base vertex and lifetime of the bound index buffer.
+The companion compiler_gpu_icb_index_stream_survives_kernel_cache_roundtrip
+evicts the in-process copy and checks the binding and width from disk.
+
 The Mesa host suite also runs `compiler_gpu_icb_inherited_commands`. Rebuild the
 AIR front end and its consumers with the same `nir_air.h`. The test compiles
 `tools/kernels/gpu_icb_draw.ll` and `tools/kernels/gpu_icb_groups.ll` to ir3,

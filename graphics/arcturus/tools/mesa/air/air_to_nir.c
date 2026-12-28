@@ -5920,13 +5920,15 @@ static bool
 encode_icb(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
    const bool draw = !strcmp(name, "air.draw_primitives_render_command");
+   const unsigned width = !strcmp(name, "air.draw_indexed_primitives_render_command.p1i16") ? 2 :
+                          !strcmp(name, "air.draw_indexed_primitives_render_command.p1i32") ? 4 : 0;
    const bool groups = !strcmp(name, "air.concurrent_dispatch_threadgroups_compute_command");
    const bool reset_draw = !strcmp(name, "air.reset_render_command");
    const bool reset_groups = !strcmp(name, "air.reset_compute_command");
-   if (!draw && !groups && !reset_draw && !reset_groups)
+   if (!draw && !width && !groups && !reset_draw && !reset_groups)
       return air_error(c, "intrinsic: unsupported indirect command %s", name);
    if (c->nir->info.stage != MESA_SHADER_COMPUTE || in->base.type->kind != AIR_TYPE_VOID ||
-       in->num_operands != (draw ? 8u : groups ? 5u : 3u) ||
+       in->num_operands != (width ? 9u : draw ? 8u : groups ? 5u : 3u) ||
        in->operands[1]->type->kind != AIR_TYPE_POINTER || in->operands[1]->type->addrspace != 1)
       return air_error(c, "intrinsic: invalid signature for %s", name);
 
@@ -5935,9 +5937,34 @@ encode_icb(struct air_ctx *c, const struct air_inst *in, const char *name)
        handle->ptr.offset || handle->ptr.is_null)
       return air_error(c, "intrinsic: %s requires an argument buffer command handle", name);
 
-   nir_def *arg[8] = {0};
+   nir_def *arg[9] = {0};
    for (unsigned i = 2; i < in->num_operands; ++i) {
       const struct air_type *t = in->operands[i]->type;
+      if (width && i == 5) {
+         struct air_val *indices = air_get(c, in->operands[i]);
+         if (!indices || t->kind != AIR_TYPE_POINTER || t->addrspace != 1 ||
+             indices->kind != AIR_VAL_PTR || indices->ptr.class != AIR_PTR_SSBO ||
+             indices->ptr.is_null || indices->ptr.binding >= 31 ||
+             (indices->ptr.offset && (indices->ptr.offset->num_components != 1 || indices->ptr.offset->bit_size != 32)))
+            return air_error(c, "intrinsic: indexed draw needs a direct device index buffer");
+         struct air_resource *command = NULL, *source = NULL;
+         for (unsigned j = 0; j < c->info->num_resources; ++j) {
+            struct air_resource *r = &c->info->resources[j];
+            if (r->kind != AIR_RESOURCE_DEVICE_BUFFER)
+               continue;
+            if (r->index == indices->ptr.binding && r->argbuf_set == ~0u && r->read)
+               source = r;
+            if (r->index == handle->ptr.binding && r->argbuf_set != ~0u)
+               command = r;
+         }
+         if (!command || !source || (command->icb_index_width &&
+             (command->icb_index_width != width || command->icb_index_binding != source->index)))
+            return air_error(c, "intrinsic: one width and one direct index stream per indirect buffer");
+         command->icb_index_binding = source->index;
+         command->icb_index_width = width;
+         arg[i] = indices->ptr.offset;
+         continue;
+      }
       if (groups && i >= 3) {
          if (t->kind != AIR_TYPE_VECTOR || t->count != 3)
             return air_error(c, "intrinsic: %s needs two uint3 sizes", name);
@@ -5953,11 +5980,15 @@ encode_icb(struct air_ctx *c, const struct air_inst *in, const char *name)
    nir_builder *b = &c->b;
    nir_def *binding = nir_imm_int(b, handle->ptr.binding);
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *header = nir_load_ssbo(b, 2, 32, binding, zero, .align_mul = 4);
+   nir_def *header = nir_load_ssbo(b, width ? 4 : 2, 32, binding, zero, .align_mul = 4);
    nir_def *capacity = nir_channel(b, header, 0);
-   unsigned opcode = draw || reset_draw ? 1 : 32;
+   unsigned opcode = width ? 2 : draw || reset_draw ? 1 : 32;
    nir_def *valid = nir_iand(b, nir_ult(b, arg[2], capacity), nir_ult_imm(b, capacity, 4097));
-   valid = nir_iand(b, valid, nir_ieq_imm(b, nir_channel(b, header, 1), opcode));
+   nir_def *kind = nir_channel(b, header, 1);
+   nir_def *match = nir_ieq_imm(b, kind, opcode);
+   if (reset_draw)
+      match = nir_ior(b, match, nir_ieq_imm(b, kind, 2));
+   valid = nir_iand(b, valid, match);
 
    /* AIR has not been structured yet. A branch skips every store when
     * out of range, including resets. A valid slot with an unsupported
@@ -5970,7 +6001,30 @@ encode_icb(struct air_ctx *c, const struct air_inst *in, const char *name)
    for (unsigned i = 0; i < ARRAY_SIZE(word); ++i)
       word[i] = zero;
    nir_def *supported = NULL;
-   if (draw) {
+   if (width) {
+      /* DrawIndexedIndirect argument words start at record[2]. The pointer
+       * is relative to one CPU-retained binding. Validate its alignment
+       * and the complete span without ever adding untrusted counts. */
+      nir_def *bytes = arg[5] ? arg[5] : zero;
+      nir_def *first = nir_ushr_imm(b, bytes, width == 2 ? 1 : 2);
+      nir_def *available = nir_channel(b, header, 2);
+      supported = nir_ieq_imm(b, arg[3], 3);
+      supported = nir_iand(b, supported, nir_ieq_imm(b, nir_channel(b, header, 3), width));
+      supported = nir_iand(b, supported, nir_ieq_imm(b, nir_iand_imm(b, bytes, width - 1), 0));
+      supported = nir_iand(b, supported, nir_ult(b, first, available));
+      supported = nir_iand(b, supported, nir_ine_imm(b, arg[4], 0));
+      supported = nir_iand(b, supported, nir_uge(b, nir_isub(b, available, first), arg[4]));
+      supported = nir_iand(b, supported, nir_ine_imm(b, arg[6], 0));
+      nir_def *last = nir_iadd(b, arg[8], nir_iadd_imm(b, arg[6], -1));
+      supported = nir_iand(b, supported, nir_uge(b, last, arg[8]));
+      word[0] = nir_imm_int(b, opcode);
+      word[1] = arg[3];
+      word[2] = arg[4]; /* index count */
+      word[3] = arg[6]; /* instance count */
+      word[4] = first;  /* first index, in elements */
+      word[5] = arg[7]; /* signed base vertex */
+      word[6] = arg[8]; /* base instance */
+   } else if (draw) {
       supported = nir_ieq_imm(b, arg[3], 3); /* MTLPrimitiveTypeTriangle */
       word[0] = nir_imm_int(b, opcode);
       word[1] = arg[3];

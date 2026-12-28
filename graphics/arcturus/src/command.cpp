@@ -60,6 +60,40 @@ std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset) {
     return b;
 }
 
+bool Buffer::prepareIndexedCommands() {
+    if (indices_ || !contents() || length() < 80) return false;
+    uint32_t header[2];
+    memcpy(header, contents(), sizeof(header));
+    if (header[1] != 2 || !header[0] || header[0] > 4096 || 16u + 64u*header[0] != length()) return false;
+    indices_ = std::make_unique<IndexLock>();
+    return true;
+}
+
+bool Buffer::bindIndexStream(const Binding& binding, unsigned width) {
+    if (!indices_ || !binding.buffer || binding.buffer->indices_ || (width != 2 && width != 4) ||
+        !bo().sameDevice(binding.buffer->bo()) || binding.offset % 4 || binding.offset >= binding.buffer->length()) return false;
+    const uint64_t available = binding.buffer->length() - binding.offset;
+    if (available < width || available > UINT32_MAX) return false;
+    uint64_t offset = 0;
+    auto source = bufferAt(binding.buffer->gpuAddress(), &offset);
+    if (source.get() != binding.buffer || offset) return false;
+
+    std::lock_guard<std::mutex> g(indices_->lock);
+    auto& previous = indices_->stream;
+    if (previous.buffer)
+        return previous.buffer == source && previous.offset == binding.offset && previous.width == width;
+    previous = {std::move(source), binding.offset, width};
+    const uint32_t extent[] = {uint32_t(available / width), width};
+    memcpy(static_cast<uint8_t*>(contents()) + 8, extent, sizeof(extent));
+    return true;
+}
+
+IcbIndexSource Buffer::indexStream() const {
+    if (!indices_) return {};
+    std::lock_guard<std::mutex> g(indices_->lock);
+    return indices_->stream;
+}
+
 std::atomic<uint32_t> gBuffersMade{0}, gBuffersReused{0};
 std::atomic<uint64_t> gBytesMade{0};
 

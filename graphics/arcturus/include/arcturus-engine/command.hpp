@@ -35,6 +35,14 @@ namespace arcturus::engine {
 class CommandQueue;
 class Texture;
 
+// GPU-written ICBs retain one real index stream for their lifetime.
+// Only CPU state can name or replace an allocation used by CP_DRAW.
+struct IcbIndexSource {
+    std::shared_ptr<Buffer> buffer;
+    uint64_t offset = 0;
+    unsigned width = 0;
+};
+
 // a buffer a program sees: a GEM object with its length (MTLBuffer's -length may be less than the object's size)
 class Buffer {
 public:
@@ -45,6 +53,11 @@ public:
         bo_.reset();
         if (released_) released_();
     }
+    // Set before the argument encoder exposes the ICB. Rebinding a
+    // different stream requires another ICB, even after a slot reset.
+    bool prepareIndexedCommands();
+    bool bindIndexStream(const Binding& binding, unsigned width);
+    IcbIndexSource indexStream() const;
     void setReleased(std::function<void()> released) { released_ = std::move(released); }
     uint64_t length() const { return length_; }
     void* contents() const { return bo_->cpu(); }
@@ -62,6 +75,11 @@ public:
     bool discarded() const { return discarded_.load(std::memory_order_relaxed); }
 
 private:
+    struct IndexLock {
+        std::mutex lock;
+        IcbIndexSource stream;
+    };
+    std::unique_ptr<IndexLock> indices_;
     std::unique_ptr<Bo> bo_;
     uint64_t length_;
     std::function<void()> released_;

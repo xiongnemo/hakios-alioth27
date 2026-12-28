@@ -42,6 +42,7 @@ struct Resource {
     std::string typeName;   // air.arg_type_name as declared
     // a member of an argument buffer (air_resource.argbuf_*): the set's own Metal [[buffer(n)]] and the member's byte
     // offset in it; INDEX is then the binding the front end allocated it, not a Metal index. ~0u: not a member
+    uint8_t icbIndexWidth = 0, icbIndexBinding = 0; // command_buffer member with a direct device stream
     uint32_t argbufSet = ~0u;
     uint32_t argbufOffset = 0;   // kArgbufWhole: the set ITSELF, bound from its first byte (air_resource.argbuf_whole)
 };

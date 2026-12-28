@@ -143,6 +143,7 @@ public:
     uint64_t size() const { return size_; }
     uint64_t gpuAddress() const { return iova_; }
     void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
+    bool sameDevice(const Bo& other) const { return &gpu_ == &other.gpu_; }
     bool host() const { return host_; }     // the caller's own, ordinary memory (Gpu::hostBo)
 
 private:
