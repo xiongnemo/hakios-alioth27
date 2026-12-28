@@ -53,7 +53,7 @@ struct StageNameOf {
 std::string operator+(StageNameOf a, const char* b) { return std::string(stageName(a.s)) + b; }
 std::string operator+(const std::string& a, StageNameOf b) { return a + stageName(b.s); }
 
-void reg(pm4::Stream& st, uint32_t r, uint32_t v) { st.registers(r, &v, 1); }
+void reg(pm4::Stream& st, uint32_t r, uint32_t v) { st.singleRegister(r, v); }
 
 void reg64(pm4::Stream& st, uint32_t r, uint64_t a) {
     uint32_t v[2] = {uint32_t(a), uint32_t(a >> 32)};
@@ -62,10 +62,7 @@ void reg64(pm4::Stream& st, uint32_t r, uint64_t a) {
 
 // consecutive registers from R on, one type-4 (turnip's pkt4 of several)
 void regs(pm4::Stream& st, uint32_t r, std::initializer_list<uint32_t> values) {
-    uint32_t v[16];
-    uint32_t count = 0;
-    for (uint32_t x : values) v[count++] = x;
-    st.registers(r, v, count);
+    st.registers(r, values.begin(), uint32_t(values.size()));
 }
 
 // a type-7 packet of one word
@@ -2900,15 +2897,7 @@ static void condExec(pm4::Stream& stream, const pm4::Stream& body) {
     if (w.empty()) return;
     const uint32_t c[2] = {kCondRegExecPredTest, uint32_t(w.size())};
     stream.packet(CP_COND_REG_EXEC, c, 2);
-    for (size_t i = 0; i < w.size();) {
-        const pm4::Header h = ownHeader(w[i]);
-        if (h.kind == pm4::Header::kRegisters) {
-            stream.registers(h.reg, &w[i + 1], h.count);
-        } else {
-            stream.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
-        }
-        i += 1 + h.count;
-    }
+    stream.appendWords(w);
 }
 
 // a register written through the command processor's tracker (CP_REG_WRITE: the chips with kHasCpRegWrite alone) --
@@ -3573,7 +3562,7 @@ namespace {
 // Both witnesses invalidate and preload only when the program changes, and load the constants, textures and samplers of
 // every draw without an invalidate; this driver did both for every draw -- in a pass in tiles, in every tile again:
 // Maps' 106 draws in 112 tiles preloaded their code some 12 000 times a frame.
-bool programRegister(uint32_t reg) {
+constexpr bool belongsToProgram(uint32_t reg) {
     using namespace a6xx;
     switch (reg) {
     case REG_A6XX_HLSQ_INVALIDATE_CMD:
@@ -3587,6 +3576,23 @@ bool programRegister(uint32_t reg) {
         return (reg >= REG_A6XX_SP_VS_OBJ_FIRST_EXEC_OFFSET && reg < REG_A6XX_SP_VS_OBJ_FIRST_EXEC_OFFSET + 7) ||
                (reg >= REG_A6XX_SP_FS_OBJ_FIRST_EXEC_OFFSET && reg < REG_A6XX_SP_FS_OBJ_FIRST_EXEC_OFFSET + 7);
     }
+}
+// Both paths ask for this per register. Index the two shader banks by bit once at compile
+// time. The register list stays in belongsToProgram, including tessellation and the stack offsets.
+struct ProgramRegisters {
+    static constexpr uint32_t first = a6xx::REG_A6XX_SP_VS_CTRL_REG0;
+    static constexpr uint32_t count = a6xx::REG_A6XX_HLSQ_FS_CNTL - first + 1;
+    uint32_t bits[(count + 31) / 32]{};
+    constexpr ProgramRegisters() {
+        for (uint32_t i = 0; i < count; i++) {
+            if (belongsToProgram(first + i)) bits[i / 32] |= 1u << (i % 32);
+        }
+    }
+};
+constexpr ProgramRegisters kProgramRegs;
+bool programRegister(uint32_t reg) {
+    const uint32_t i = reg - ProgramRegisters::first;
+    return i < ProgramRegisters::count && ((kProgramRegs.bits[i / 32] >> (i % 32)) & 1u);
 }
 // ...and a load of a stage's code (W: the packet's first word)
 bool programLoad(uint32_t opcode, uint32_t w) {
@@ -3602,6 +3608,10 @@ void programPart(const std::vector<uint32_t>& w, std::vector<uint32_t>* out) {
     for (size_t i = 0; i < w.size();) {
         const pm4::Header h = render::ownHeader(w[i]);
         if (h.kind == pm4::Header::kRegisters) {
+            if (h.reg + h.count <= ProgramRegisters::first || h.reg >= ProgramRegisters::first + ProgramRegisters::count) {
+                i += 1 + h.count;
+                continue;
+            }
             for (uint32_t k = 0; k < h.count; k++) {
                 if (programRegister(h.reg + k)) out->push_back(h.reg + k), out->push_back(w[i + 1 + k]);
             }
@@ -3618,15 +3628,7 @@ void programPart(const std::vector<uint32_t>& w, std::vector<uint32_t>* out) {
 void appendStream(pm4::Stream& to, const pm4::Stream& from) {
     const std::vector<uint32_t>& w = from.words();
     to.packet(pm4::kNop, nullptr, 0);
-    for (size_t i = 0; i < w.size();) {
-        pm4::Header h = render::ownHeader(w[i]);
-        if (h.kind == pm4::Header::kRegisters) {
-            to.registers(h.reg, &w[i + 1], h.count);
-        } else {
-            to.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
-        }
-        i += 1 + h.count;
-    }
+    to.appendWords(w);
 }
 
 // appendStream for the draws of one pass, leaving out every register write that puts the value the register already
@@ -3644,6 +3646,13 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
     programPart(w, &program);
     const bool sameProgram = !program.empty() && program == regs.program;
     to.packet(pm4::kNop, nullptr, 0);
+    // Keep complete packets in runs, with their original header and parity. Only a
+    // register packet from which we remove some values needs new headers.
+    size_t kept = 0;
+    auto omit = [&](size_t at, uint32_t count) {
+        if (kept < at) to.appendWords(w.data() + kept, at - kept);
+        kept = at + 1 + count;
+    };
     for (size_t i = 0; i < w.size();) {
         pm4::Header h = render::ownHeader(w[i]);
         if (h.kind == pm4::Header::kRegisters) {
@@ -3654,12 +3663,15 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
                 if (!same) {
                     if (runLen == 0) runStart = k;
                     runLen++;
-                } else if (runLen != 0) {
-                    to.registers(h.reg + runStart, &w[i + 1 + runStart], runLen);
-                    runLen = 0;
+                } else {
+                    if (runLen == k) omit(i, h.count);  // first omitted word
+                    if (runLen != 0) {
+                        to.registers(h.reg + runStart, &w[i + 1 + runStart], runLen);
+                        runLen = 0;
+                    }
                 }
             }
-            if (runLen != 0) to.registers(h.reg + runStart, &w[i + 1 + runStart], runLen);
+            if (runLen && runLen != h.count) to.registers(h.reg + runStart, &w[i + 1 + runStart], runLen);
         } else {
             switch (h.opcode) {
             case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:
@@ -3672,10 +3684,11 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
                 forgot = true;
                 break;
             }
-            if (!(sameProgram && h.count != 0 && programLoad(h.opcode, w[i + 1]))) to.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
+            if (sameProgram && h.count != 0 && programLoad(h.opcode, w[i + 1])) omit(i, h.count);
         }
         i += 1 + h.count;
     }
+    if (kept < w.size()) to.appendWords(w.data() + kept, w.size() - kept);
     if (!forgot) regs.program = program;
     return forgot;
 }

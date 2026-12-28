@@ -71,6 +71,16 @@ Header decode(uint32_t word);
 // A stream of packets being written. Addresses are the GPU's (the IOVA of a buffer plus an offset).
 class Stream {
 public:
+    // Keep the common two-word packet inline: its register is usually a constant and so
+    // is the entire header, including both parity bits. Let registers() handle growth.
+    void singleRegister(uint32_t reg, uint32_t value) {
+        if (__builtin_expect(words_.capacity() - words_.size() < 2, 0)) {
+            registers(reg, &value, 1);
+            return;
+        }
+        words_.push_back(type4(reg, 1));
+        words_.push_back(value);
+    }
     void registers(uint32_t reg, const uint32_t* values, uint32_t count);
     void nop(uint32_t words = 0);
     void waitForIdle();
@@ -87,11 +97,13 @@ public:
     size_t capacity() const { return words_.capacity(); }
     void clear() { words_.clear(); }   // (the memory stays: a stream used again grows no more)
     void reserve(size_t words) { words_.reserve(words); }
-    void appendWords(const std::vector<uint32_t>& src) {
-        if (src.empty()) return;
-        const size_t at = words_.size();
-        if (at + src.size() > words_.capacity()) words_.reserve(std::max<size_t>(512, std::max(2 * words_.capacity(), at + src.size())));
-        words_.insert(words_.end(), src.begin(), src.end());
+    void appendWords(const std::vector<uint32_t>& src) { appendWords(src.data(), src.size()); }
+    // Complete packets already encoded on a different stream, including their headers.
+    void appendWords(const uint32_t* src, size_t count) {
+        if (!count) return;
+        const size_t need = words_.size() + count;
+        if (need > words_.capacity()) words_.reserve(std::max<size_t>(512, std::max(2 * words_.capacity(), need)));
+        words_.insert(words_.end(), src, src + count);
     }
     // the words' memory handed on, the stream left empty; and memory taken over, emptied: a command buffer's stream goes
     // back to its queue once its words are in the GPU's buffer, so that the next command buffer does not grow its own
