@@ -464,7 +464,8 @@ The three fx counts are draws whose program names contain blur, downsample and g
 A draw can count towards more than one. Follow src and the target sizes to trace candidate
 levels. Neither a number in a name nor the draw count determines the number of levels.
 
-Join q to the kernel fence. p is zero-based. fmt and s are the primary colour's pixel format
+Join q to the kernel fence. p is zero-based. Route uses the joblog codes above, so H
+distinguishes a light prediction from other sysmem draws even without joblog. fmt and s are the primary colour's pixel format
 and sample count. in is the largest bound texture, including vertex bindings. src is a bit
 mask of earlier colour producers in this command, prev the last writer index plus one (0 if
 unknown). Bindings do not prove sampling, full coverage or identical contents. gm contains

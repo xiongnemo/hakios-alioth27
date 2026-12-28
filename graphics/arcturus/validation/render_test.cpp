@@ -9234,6 +9234,7 @@ TEST(native_compositor_after_two_light_draws_preserves_every_bgra_byte) {
         if (trace.size() == 1) {
             CHECK(trace[0].find("p=0/1 k=0 1080x2400 fmt=80 s=1 d=113 f=113") != std::string::npos);
             CHECK(trace[0].find(mode == 2 ? "gm=1/1 px=2611200" : "gm=0/0 px=0") != std::string::npos);
+            CHECK(trace[0].find(mode == 2 ? "route=G" : "route=H") != std::string::npos);
             CHECK(trace[0].find("fx=113/113/0") != std::string::npos);
             CHECK(trace[0].find(mode == 2 ? "changed=1" : "changed=0") != std::string::npos);
         }

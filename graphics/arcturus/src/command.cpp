@@ -669,6 +669,14 @@ void CommandBuffer::enablePassLog(uint32_t width, uint32_t height, bool summary,
 }
 
 // One line per completed command buffer. Keep the counter arithmetic in ticks.
+static char passRoute(const CommandBuffer::PassTime& p) {
+    if (p.kind == CommandBuffer::kPassClear) return 'C';
+    if (p.kind == CommandBuffer::kPassCopy) return 'B';
+    if (p.kind == CommandBuffer::kPassDispatch) return 'K';
+    if (p.tiles) return 'G';
+    return p.sysmemWhy.find("its like weighed ") == 0 ? 'H' : 'S';
+}
+
 // Pass timings can leave gaps at either end and between passes. A truncated
 // or overlapping profile has no valid decomposition and must say so.
 void CommandBuffer::logJob(uint32_t minUs, int (*emit)(const char*, void*), void* context) const {
@@ -712,11 +720,9 @@ void CommandBuffer::logJob(uint32_t minUs, int (*emit)(const char*, void*), void
     for (size_t i : top) {
         if (i == n) break;
         const PassTime& p = profiled_[i];
-        const char route = p.kind == kPassClear ? 'C' : p.kind == kPassCopy ? 'B' : p.kind == kPassDispatch ? 'K' :
-                           p.tiles ? 'G' : p.sysmemWhy.find("its like weighed ") == 0 ? 'H' : 'S';
         len = snprintf(line + used, sizeof(line) - used, " p=%zu@%llu+%llu/%c/%ux%u/%u/%u/%u",
                        i, (unsigned long long)(ticks[2*i] - start), (unsigned long long)duration(i),
-                       route, p.width, p.height, p.draws, p.fetches, p.tiles);
+                       passRoute(p), p.width, p.height, p.draws, p.fetches, p.tiles);
         if (len < 0 || size_t(len) >= sizeof(line) - used) return;
         used += len;
     }
@@ -928,12 +934,12 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         const auto& m = cost_->passes[i];
         char line[384];
         snprintf(line, sizeof(line), "frP: q=%u p=%zu/%zu k=%u %ux%u fmt=%u s=%u d=%u f=%u t=%u us=%u fs=%u prev=%u src=%llx"
-                 " in=%ux%u/%u ls=%u%u gm=%x/%x px=%u cond=%u changed=%u fx=%u/%u/%u x=%x end=%x!",
+                 " in=%ux%u/%u ls=%u%u gm=%x/%x px=%u cond=%u changed=%u fx=%u/%u/%u route=%c x=%x end=%x!",
                  fence_, i, profiled_.size(), unsigned(p.kind), p.width, p.height, m.format, m.samples,
                  p.draws, p.fetches, p.tiles, unsigned((t[2*i+1] - t[2*i])/19.2 + 0.5), m.largestFS, m.previous,
                  (unsigned long long)m.sampled, m.inputW, m.inputH, m.input, m.load, m.store, m.tileLoad,
                  m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
-                 m.blur, m.downsample, m.glass, m.extra, m.tail);
+                 m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail);
         emit(line);
     }
     return true;
