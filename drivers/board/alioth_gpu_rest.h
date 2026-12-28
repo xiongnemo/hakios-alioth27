@@ -150,6 +150,7 @@ static bool
 gx_sleep(void)
 {
 	if (gx_rest.phase != GX_UP || !gx_rest.mode) return false;
+	if (gpu_smmu_watching) cb_watch_idle("gx-rest", gpu_completed_fence(), true);
 	if (!rest_cx_live() || !rest_llc_awake() || !rest_llc_context()) return gx_rest_fail("CX or GX lost");
 	if (!gx_quiet() || !rest_gmu_ready()) return gx_rest_cancel("preflight");
 	if (gx_rest.mode == 2 && !rest_policy_prepare()) return gx_rest_cancel("floor");
