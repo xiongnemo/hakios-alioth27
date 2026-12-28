@@ -244,20 +244,23 @@ printf 'd\t1777\t0\t0\t/private/var/db/arcturus-engine-cache\n' >> "$T/etc/var.s
 printf 'd\t1777\t0\t0\t/private/var/db/hakios-metal-cache\n' >> "$T/etc/var.skel"
 # the libraries the kernel inserts (kern.exec_inject, set by init): LIBRARY NAME..., one line each; @apps is
 # every application (below)
-# (libhakios-mad: mobileactivationd answers "Activated" (components/apple-id/src/inject_mad.c), so neither SpringBoard
-# nor Setup asks for Apple's activation server, which this phone cannot pass; libhakios-setup: Setup without its Wi-Fi
-# pane while the phone has no Wi-Fi, darwin/userland/inject_setup.c)
+# (libhakios-setup: Setup without its Wi-Fi pane while the phone has no Wi-Fi, darwin/userland/inject_setup.c)
 cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo
-/hakios/lib/libhakios-mad.dylib mobileactivationd
 /hakios/lib/libhakios-setup.dylib Setup
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
+# MAD=1: libhakios-mad in mobileactivationd, as it was until 2026-12-29. On 27.2 (24B119) it reads a dictionary as a string,
+# and the service ends some fourteen times a boot. identityservicesd's main thread waits for that service, replicatord and
+# rapportd wait for identityservicesd, chronod for replicatord, the lock screen's editor and the
+# home screen's widgets for chronod: the editor never opened (Redmi K40, three boots followed thread by thread). Without it
+# the service answers for itself, and the editor opens. SpringBoard's own question is answered in SpringBoard (libhakios-sb).
+[ "${MAD:-0}" != 1 ] || echo "/hakios/lib/libhakios-mad.dylib mobileactivationd" >> $T/etc/inject.conf
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)
 [ -z "${INJECT_MORE:-}" ] || echo "$INJECT_MORE" >> $T/etc/inject.conf
 # LAYERS="NAME ...": these applications write down their layer tree on the notification com.hakios.layers
