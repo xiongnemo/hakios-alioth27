@@ -706,7 +706,7 @@ void CommandBuffer::finish(Status s, bool recycle) {
     const std::shared_ptr<CommandQueue> queue = owner_;
     // (before anybody is told it is done: whoever waits reads the memory next)
     for (const BoUse& u : uses_) {
-        if (u.write && u.bo->host()) gpu_.written(*u.bo);
+        if (u.write && u.bo->host()) queue_.gpu().written(*u.bo);
     }
     status_ = s;
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
