@@ -1214,6 +1214,8 @@ hm_layout_rows(ArcturusTextureLayout *l, unsigned bw, unsigned bh, unsigned byte
 		      alignment:(NSUInteger)alignment;
 @end
 
+static id<MTLBuffer> hm_icb_storage(id object, id device);
+
 @implementation ArcturusArgumentEncoder
 HM_REFUSES_OUT_LOUD
 
@@ -1421,6 +1423,22 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 			 (unsigned long)index, ids, _source[0] ? _source : "a descriptor array");
 	}
 	return NULL;
+}
+
+- (void)hm_setIndirectCommandBuffer:(id)icb atIndex:(NSUInteger)index
+{
+	for (NSUInteger i=0; i<_count; ++i) {
+		if (index < _ids[i] || index - _ids[i] >= _lengths[i]) continue;
+		if (_data[i] || _strides[i]!=8 || !_buffer || [(id<MTLBuffer>)_buffer device] != _device ||
+		    _base > [(id<MTLBuffer>)_buffer length] || _length > [(id<MTLBuffer>)_buffer length]-_base) break;
+		uint64_t *word = [self hakiosSlot:index element:0];
+		if (!word) break;
+		const uint64_t address = icb ? hm_icb_storage(icb,_device).gpuAddress : 0;
+		memcpy(word,&address,sizeof(address));
+		if (icb && !address) hm_print("metal-icb-gpu: refused incompatible command storage\n");
+		return;
+	}
+	hm_print("metal-icb-gpu: invalid argument slot\n");
 }
 
 - (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -12281,6 +12299,8 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 		range = NSMakeRange(0,[(ArcturusIndirectBuffer *)buffer size]);
 		slots = __builtin_alloca(sizeof(*slots)*HM_ICB_SLOTS);
 	}
+	if (hm_icb_replay_encoded(buffer, (id)_commandBuffer, self, _pipeline, YES, range,
+	                          gpuRange, at, NO, _refused, cb)) return;
 	NSArray *commands = hm_icb_commands(buffer, range, [self device], YES, _pipeline, cb, slots);
 	if (![commands count]) return;
 	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&
@@ -14792,6 +14812,8 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		range = NSMakeRange(0,[(ArcturusIndirectBuffer *)buffer size]);
 		slots = __builtin_alloca(sizeof(*slots)*HM_ICB_SLOTS);
 	}
+	if (hm_icb_replay_encoded(buffer, (id)_commandBuffer, self, _pipeline, NO, range,
+	                          gpuRange, at, _shotDrawn != 0, _refused, cb)) return;
 	NSArray *commands = hm_icb_commands(buffer, range, [self device], NO, _pipeline, cb, slots);
 	if (![commands count]) return;
 	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&

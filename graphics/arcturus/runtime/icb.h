@@ -144,3 +144,26 @@ hm_icb_range_buffer(uint64_t bytes, uint64_t offset)
 	" uint i [[thread_position_in_grid]]) {" \
 	" uint first=range[0],count=range[1]; device const uint *cmd=commands+i*8u;" \
 	" device uint *dst=args+i*8u;" HM_ICB_TEXT(HM_ICB_GATE) "}"
+
+// Encoder ABI: header uint4 = {capacity, opcode, 0, 0}. Every slot
+// occupies 16 words. The device never receives addresses of PM4 packets.
+enum { HM_ICB_HEADER_BYTES = 16, HM_ICB_RECORD_BYTES = 64 };
+static inline bool
+hm_icb_gpu_layout(const struct hm_icb_layout *d)
+{
+	return hm_icb_layout_ok(d, true, true) && d->inherit_buffers && d->inherit_pipeline &&
+	       d->types == (d->compute ? HM_ICB_GROUPS : HM_ICB_DRAW);
+}
+
+#define HM_ICB_READ_SLOT \
+	unsigned slot = i, cap = commands[0], op = commands[1]; \
+	unsigned at = 4 + 16*i; \
+	bool ok = commands[at]==op && ((op==1 && commands[at+1]==3) || \
+	    (op==32 && commands[at+7]==1 && commands[at+8]==1 && commands[at+9]==1)); \
+	bool take = ok && first <= cap && count <= cap-first && slot >= first && slot-first < count; \
+	for (unsigned j=0; j<5; ++j) dst[j] = take ? commands[at+2+j] : 0u;
+#define HM_ICB_ENCODE_MSL "#include <metal_stdlib>\nusing namespace metal;\n" \
+	"kernel void hm_filter_icb(device const uint *range [[buffer(0)]]," \
+	" device const uint *commands [[buffer(1)]], device uint *args [[buffer(2)]]," \
+	" uint i [[thread_position_in_grid]]) {" \
+	" uint first=range[0],count=range[1]; device uint *dst=args+i*8u;" HM_ICB_TEXT(HM_ICB_READ_SLOT) "}"

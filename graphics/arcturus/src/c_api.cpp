@@ -2079,6 +2079,7 @@ unsigned arcturus_engine_cache_prune(void) { return stageCachePrune(); }
 void arcturus_engine_cache_readonly(int enabled) { compilerCacheReadOnly(enabled != 0); }
 unsigned arcturus_engine_cache_generation(void) { return stageCacheGen(); }
 
+void arcturus_engine_compiler_gpu_icb(int enabled) { compilerSetGpuIcb(enabled != 0); }
 void arcturus_engine_compiler_apple3(int enabled) { compilerSetApple3(enabled != 0); }
 int arcturus_engine_compiler_probe(unsigned mask, unsigned* ir3Flags) { return compilerProbe(mask, ir3Flags); }
 

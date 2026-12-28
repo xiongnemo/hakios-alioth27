@@ -47,7 +47,9 @@ static bool hm_signed_base;
 	struct hm_icb_slot *_slots;
 	ArcturusIndirectCommand **_records;
 	BOOL _invalid;
-	id<MTLComputePipelineState> _filter;
+	id<MTLComputePipelineState> _filter[2];
+	id<MTLBuffer> _encoded;
+	BOOL _cpuProxy;
 }
 - (void)resetWithRange:(NSRange)range;
 @end
@@ -248,12 +250,14 @@ HM_REFUSES_OUT_LOUD
 	if (_records) for (NSUInteger i = 0; i < _layout.count; ++i) [_records[i] release];
 	free(_records);
 	free(_slots);
-	[_filter release];
+	[_filter[0] release];
+	[_filter[1] release];
+	[_encoded release];
 	[_owner release];
 	[super dealloc];
 }
 - (NSUInteger)size { return _layout.count; }
-- (NSUInteger)allocatedSize { return _layout.count * (sizeof(*_slots) + sizeof(*_records)); }
+- (NSUInteger)allocatedSize { return _layout.count * (sizeof(*_slots) + sizeof(*_records)) + _encoded.length; }
 - (id)device { return _owner; }
 - (id)heap { return nil; }
 - (NSUInteger)heapOffset { return 0; }
@@ -270,6 +274,11 @@ HM_REFUSES_OUT_LOUD
 	@synchronized (self) {
 		if (!hm_binding_range(range.location, range.length, _layout.count)) {
 			_invalid = YES;
+			return;
+		}
+		if (_encoded) {
+			memset((uint8_t *)_encoded.contents + HM_ICB_HEADER_BYTES + range.location*HM_ICB_RECORD_BYTES,
+			       0,range.length*HM_ICB_RECORD_BYTES);
 			return;
 		}
 		if (range.length > 1) {
@@ -291,7 +300,7 @@ HM_REFUSES_OUT_LOUD
 - (id)proxyAtIndex:(NSUInteger)i compute:(BOOL)compute
 {
 	@synchronized (self) {
-		if (i >= _layout.count || compute != _layout.compute) {
+		if (_encoded || i >= _layout.count || compute != _layout.compute) {
 			_invalid = YES;
 			return nil;
 		}
@@ -300,6 +309,7 @@ HM_REFUSES_OUT_LOUD
 			_invalid = YES;
 			return nil;
 		}
+		_cpuProxy = YES;
 		slot->_icb = [self retain];
 		slot->_slot = i;
 		return [slot autorelease];
@@ -308,6 +318,36 @@ HM_REFUSES_OUT_LOUD
 - (id)indirectComputeCommandAtIndex:(NSUInteger)i { return [self proxyAtIndex:i compute:YES]; }
 - (id)indirectRenderCommandAtIndex:(NSUInteger)i { return [self proxyAtIndex:i compute:NO]; }
 @end
+
+// One allocation per ICB. The argument encoder publishes only its GPU
+// address. The translator bounds the slot index and the host binding
+// validates the full allocation before it can be used as a device buffer.
+static id<MTLBuffer>
+hm_icb_storage(id object, id device)
+{
+	ArcturusIndirectBuffer *icb = object;
+	if (!hm_icb_gpu || ![object isKindOfClass:[ArcturusIndirectBuffer class]] || icb->_owner != device) return nil;
+	@synchronized (icb) {
+		if (!hm_icb_gpu_layout(&icb->_layout) || icb->_invalid || icb->_cpuProxy) {
+			icb->_invalid = YES;
+			return nil;
+		}
+		if (icb->_encoded) return icb->_encoded;
+		const NSUInteger bytes = HM_ICB_HEADER_BYTES + HM_ICB_RECORD_BYTES*icb->_layout.count;
+		id<MTLBuffer> store = [(id<MTLDevice>)device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+		if (!store.contents || !store.gpuAddress) {
+			[store release];
+			icb->_invalid = YES;
+			return nil;
+		}
+		uint32_t *words = store.contents;
+		memset(words,0,bytes);
+		words[0] = (uint32_t)icb->_layout.count;
+		words[1] = (uint32_t)icb->_layout.types;
+		icb->_encoded = store;
+		return store;
+	}
+}
 
 static id
 hm_icb_new(id device, SEL sel, MTLIndirectCommandBufferDescriptor *d, NSUInteger count, MTLResourceOptions options)
@@ -402,19 +442,46 @@ hm_icb_commands(id buffer, NSRange range, id device, BOOL compute, id parent, ar
 // in this very CB. Its output is only data for CP_{DRAW,EXEC_CS}_INDIRECT,
 // never a command stream. Retain the compiler result per ICB, not per process.
 static id<MTLComputePipelineState>
-hm_icb_filter(ArcturusIndirectBuffer *icb)
+hm_icb_filter(ArcturusIndirectBuffer *icb, BOOL encoded)
 {
 	@synchronized (icb) {
-		if (icb->_filter) return icb->_filter;
+		if (icb->_filter[encoded ? 1 : 0]) return icb->_filter[encoded ? 1 : 0];
 		id<MTLDevice> dev = (id)icb->_owner;
 		NSError *error = nil;
-		id<MTLLibrary> lib = [dev newLibraryWithSource:@HM_ICB_MSL options:nil error:&error];
+		id<MTLLibrary> lib = [dev newLibraryWithSource:(encoded ? @HM_ICB_ENCODE_MSL : @HM_ICB_MSL) options:nil error:&error];
 		id<MTLFunction> fn = [lib newFunctionWithName:@"hm_filter_icb"];
-		if (fn) icb->_filter = [dev newComputePipelineStateWithFunction:fn error:&error];
+		if (fn) icb->_filter[encoded ? 1 : 0] = [dev newComputePipelineStateWithFunction:fn error:&error];
 		[fn release];
 		[lib release];
-		return icb->_filter;
+		return icb->_filter[encoded ? 1 : 0];
 	}
+}
+
+static id
+hm_icb_run_filter(ArcturusIndirectBuffer *icb, id<MTLCommandBuffer> owner, id<MTLBuffer> range,
+                  NSUInteger offset, id<MTLBuffer> in, NSUInteger n, BOOL encoded, arcturus_engine_cb *cb)
+{
+	id<MTLDevice> dev = owner.device;
+	id<MTLComputePipelineState> filter = hm_icb_filter(icb, encoded);
+	id<MTLBuffer> out = [[dev newBufferWithLength:32*n options:MTLResourceStorageModeShared] autorelease];
+	if (!filter || !out) {
+		arcturus_engine_cb_fail(cb,"could not create GPU ICB argument filter or data buffer");
+		return nil;
+	}
+	const unsigned skipped = arcturus_engine_cb_skipped(cb,NULL);
+	id<MTLComputeCommandEncoder> enc = [owner computeCommandEncoder];
+	[enc setComputePipelineState:filter];
+	[enc setBuffer:range offset:offset atIndex:0];
+	[enc setBuffer:in offset:0 atIndex:1];
+	[enc setBuffer:out offset:0 atIndex:2];
+	[enc dispatchThreadgroups:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+	[enc endEncoding];
+	if (!enc || arcturus_engine_cb_error(cb)[0] || skipped != arcturus_engine_cb_skipped(cb,NULL)) {
+		arcturus_engine_cb_fail(cb,"could not encode GPU ICB range filter");
+		return nil;
+	}
+	HM_ONCE("metal-icb-gpu: range filter, %lu active slots\n",(unsigned long)n);
+	return out;
 }
 
 static id
@@ -427,11 +494,9 @@ hm_icb_arguments(ArcturusIndirectBuffer *icb, NSArray *commands, const uint16_t 
 		arcturus_engine_cb_fail(cb,"invalid GPU ICB range buffer, alignment or extent");
 		return nil;
 	}
-	id<MTLComputePipelineState> filter = hm_icb_filter(icb);
 	id<MTLBuffer> in = [[dev newBufferWithLength:32*n options:MTLResourceStorageModeShared] autorelease];
-	id<MTLBuffer> out = [[dev newBufferWithLength:32*n options:MTLResourceStorageModeShared] autorelease];
-	if (!filter || !in.contents || !out) {
-		arcturus_engine_cb_fail(cb,"could not create GPU ICB argument filter or data buffers");
+	if (!in.contents) {
+		arcturus_engine_cb_fail(cb,"could not allocate GPU ICB command data");
 		return nil;
 	}
 	uint32_t *p = in.contents;
@@ -458,20 +523,57 @@ hm_icb_arguments(ArcturusIndirectBuffer *icb, NSArray *commands, const uint16_t 
 		}
 		p[7] = 0;
 	}
-	const unsigned skipped = arcturus_engine_cb_skipped(cb,NULL);
-	id<MTLComputeCommandEncoder> enc = [owner computeCommandEncoder];
-	[enc setComputePipelineState:filter];
-	[enc setBuffer:range offset:offset atIndex:0];
-	[enc setBuffer:in offset:0 atIndex:1];
-	[enc setBuffer:out offset:0 atIndex:2];
-	[enc dispatchThreadgroups:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
-	[enc endEncoding];
-	if (!enc || arcturus_engine_cb_error(cb)[0] || skipped != arcturus_engine_cb_skipped(cb,NULL)) {
-		arcturus_engine_cb_fail(cb,"could not encode GPU ICB range filter");
-		return nil;
+	return hm_icb_run_filter(icb,owner,range,offset,in,n,NO,cb);
+}
+
+// A GPU-authored ICB has a fixed class of operation and inherits the
+// encoder's state. Commands cannot supply addresses, register numbers,
+// pipeline objects or unchecked packet sizes. Direct ranges can consume
+// the standard argument prefix in place, with no intervening copy.
+static BOOL
+hm_icb_replay_encoded(id object, id<MTLCommandBuffer> owner, id encoder, id pipeline, BOOL compute,
+                      NSRange range, id<MTLBuffer> gpuRange, NSUInteger offset, BOOL alreadyDrew,
+                      const char *refused, arcturus_engine_cb *cb)
+{
+	if (!hm_icb_gpu || ![object isKindOfClass:[ArcturusIndirectBuffer class]]) return NO;
+	ArcturusIndirectBuffer *icb = object;
+	id<MTLBuffer> args;
+	@synchronized (icb) {
+		if (!icb->_encoded) return NO;
+		args = icb->_encoded;
+		if (icb->_invalid || icb->_owner != owner.device || icb->_layout.compute != compute ||
+		    !hm_icb_pipeline(pipeline, owner.device, compute) || !hm_icb_gpu_layout(&icb->_layout) ||
+		    !hm_binding_range(range.location,range.length,icb->_layout.count) || refused[0]) {
+			arcturus_engine_cb_fail(cb,"invalid GPU-encoded ICB, range or inherited state");
+			return YES;
+		}
 	}
-	HM_ONCE("metal-icb-gpu: range filter, %lu active slots\n",(unsigned long)n);
-	return out;
+	if (!range.length) return YES;
+	NSUInteger stride = HM_ICB_RECORD_BYTES, prefix = HM_ICB_HEADER_BYTES + 8;
+	if (gpuRange) {
+		if (alreadyDrew) {
+			arcturus_engine_cb_fail(cb,"GPU-selected commands must precede other draws");
+			return YES;
+		}
+		args = hm_icb_run_filter(icb, owner, gpuRange, offset, args, range.length, YES, cb);
+		if (!args) return YES;
+		stride = 32;
+		prefix = 0;
+	}
+	const unsigned skipped = arcturus_engine_cb_skipped(cb,NULL);
+	for (NSUInteger i=range.location; i<NSMaxRange(range); ++i) {
+		const NSUInteger at = prefix + i*stride;
+		if (compute) [(id<MTLComputeCommandEncoder>)encoder dispatchThreadgroupsWithIndirectBuffer:args
+		    indirectBufferOffset:at threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+		else [(id<MTLRenderCommandEncoder>)encoder drawPrimitives:MTLPrimitiveTypeTriangle
+		    indirectBuffer:args indirectBufferOffset:at];
+		if (arcturus_engine_cb_error(cb)[0] || arcturus_engine_cb_skipped(cb,NULL)!=skipped) {
+			arcturus_engine_cb_fail(cb,"GPU-authored ICB replay refused");
+			return YES;
+		}
+	}
+	HM_ONCE("metal-icb-gpu: encoded replay %s\n",compute?"compute":"render");
+	return YES;
 }
 
 /* Keep the compute and blit selectors absent where they are turned off. Render
@@ -490,7 +592,7 @@ hm_icb_install(uint32_t chip, const char *name, const char *args)
 	hm_icb_render = hm_icb_enabled(chip, name, args, false);
 	if (!hm_icb_compute && !hm_icb_render) return;
 	hm_icb_gpu = hm_icb_gpu_on(chip, name, args);
-	if (hm_icb_gpu) hm_print("metal-icb-gpu: enabled for %s\n", name);
+
 	SEL create = @selector(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:);
 	Class blit = [ArcturusBlitCommandEncoder class], compute = [ArcturusComputeCommandEncoder class];
 	if ((hm_icb_compute && (!hm_icb_method(compute, @selector(executeCommandsInBuffer:withRange:),
@@ -503,7 +605,15 @@ hm_icb_install(uint32_t chip, const char *name, const char *args)
 	    !hm_icb_method(blit, @selector(optimizeIndirectCommandBuffer:withRange:), "hm_optimizeIndirectCommandBuffer:withRange:") ||
 	    !class_addMethod([ArcturusDevice class], create, (IMP)hm_icb_new, "@@:@QQ")) {
 		hm_icb_compute = hm_icb_render = false;
+		hm_icb_gpu = false;
 		hm_print("metal-icb: creation method unavailable\n");
 		return;
 	}
+	if (hm_icb_gpu && !hm_icb_method([ArcturusArgumentEncoder class], @selector(setIndirectCommandBuffer:atIndex:),
+	                                "hm_setIndirectCommandBuffer:atIndex:")) {
+		hm_print("metal-icb-gpu: no argument encoder method\n");
+		hm_icb_gpu = false;
+	}
+	arcturus_engine_compiler_gpu_icb(hm_icb_gpu);
+	if (hm_icb_gpu) hm_print("metal-icb-gpu: enabled for %s\n", name);
 }
