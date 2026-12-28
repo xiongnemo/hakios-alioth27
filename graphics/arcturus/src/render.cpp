@@ -4304,9 +4304,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             // The plug-in checks the process defaults before opting in. Preserve its actual
             // weighting and ordering bits on both paths. Never relax a hardware or debug veto.
             const uint32_t policy = gmemOff_ & ~kGmemNoStatics;
-            if (!gmem && gmemHeavy_ && a6xx::kChipId == 0x06050002u &&
+            if (!gmem && gmemHeavy_ != gmemNative_ && a6xx::kChipId == 0x06050002u &&
                 policy == (kGmemFetchWeight | kGmemOrderAll) && gmemMinDraws_ == 32 && pass.color0 &&
-                plan.samples == 1 && pass.level == 0 && pass.color0->width() == 828 && pass.color0->height() == 1792) {
+                plan.samples == 1 && pass.level == 0 &&
+                (gmemNative_ ? (pass.color0->width() == 1080 && pass.color0->height() == 2400 && !pass.slice &&
+                                !pass.depth && !pass.stencil && !pass.resolve && pass.color0->format() == PixelFormat::kBGRA8Unorm)
+                             : (pass.color0->width() == 828 && pass.color0->height() == 1792))) {
                 heavyPeak = peak;
                 dual = gmem = true;
                 gmemWhy_.clear();

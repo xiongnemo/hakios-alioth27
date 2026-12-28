@@ -1517,6 +1517,11 @@ void arcturus_engine_cb_set_gmem_heavy(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmemHeavy(on != 0);
 }
 
+void arcturus_engine_cb_set_gmem_native(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemNative(on != 0); });
+    cb->cb->setGmemNative(on != 0);
+}
+
 void arcturus_engine_cb_log_gmem_heavy(arcturus_engine_cb* cb, void (*emit)(unsigned, unsigned, unsigned, unsigned)) {
     // The completion handler must not wait on the deferrer or a fence.
     cb->cb->logGmemHeavy(emit);

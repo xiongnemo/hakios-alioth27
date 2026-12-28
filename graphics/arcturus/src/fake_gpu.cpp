@@ -2266,6 +2266,27 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.vsConsts = vs_.consts;
     if (patch) d.dsConsts = ds_.consts;
     d.fsConsts = fs_.consts;
+    if (shadeRow_) {
+        if (d.mrtCount != 1 || d.samples != 1 || d.mrtTileMode != TILE6_LINEAR ||
+            d.mrtFormat != FMT6_8_8_8_8_UNORM || (d.mrtSwap != WXYZ && d.mrtSwap != WZYX) ||
+            d.numIndices != 6 || d.numInstances != 1 || !d.fsTextureCount) {
+            fault("test row shader outside the linear framebuffer-fetch fixture");
+            return false;
+        }
+        const uint32_t* w = d.windowScissor;
+        const uint32_t* s = d.screenScissor;
+        const uint32_t* v = d.viewportScissor;
+        const uint32_t left = std::max({w[0], s[0], v[0]}), right = std::min({w[2], s[2], v[2]});
+        const uint32_t top = std::max({w[1], s[1], v[1]}), bottom = std::min({w[3], s[3], v[3]});
+        for (uint32_t y = top; left <= right && y <= bottom; ++y) {
+            const uint32_t pixels = right - left + 1;
+            // tileState and gmemSpans checked the bin and its extent above.
+            uint8_t* row = inTile_ ? gmem_.data() + gmemSpans[0][0] + 4ull * ((y - w[1]) * binW + left - w[0])
+                                   : at(d.mrtBase + uint64_t(y) * d.mrtPitch + 4ull * left, pixels * 4);
+            if (!row) { fault("test row shader outside the target"); return false; }
+            shadeRow_(row, pixels, !inTile_ && d.mrtSwap == WXYZ);
+        }
+    }
     stats_.lastDraw = d;
     // (each draw loads its stages' constants itself -- CP_LOAD_STATE6 is a command, never left out as a register write
     // the register already holds may be: what one draw loaded is not the next one's, and a tile's replay of a draw

@@ -349,6 +349,7 @@ public:
     void setGmemMinDraws(uint32_t draws) { gmemMinDraws_ = draws; }
     // Opt in to deciding the first heavy, fetching screen pass after light frames at close.
     void setGmemHeavy(bool on) { gmemHeavy_ = on; }
+    void setGmemNative(bool on) { gmemNative_ = on; }
     void logGmemHeavy(void (*emit)(unsigned, unsigned, unsigned, unsigned)) const {
         if (!emit || status() != kCompleted) return;
         for (const auto& p : heavyChanges_) emit(p.peak, p.draws, p.fetches, p.tiles);
@@ -449,7 +450,7 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
-    bool gmemHeavy_ = false;
+    bool gmemHeavy_ = false, gmemNative_ = false;
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
     bool gmemBinning_ = false;

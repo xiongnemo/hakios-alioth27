@@ -365,6 +365,14 @@ that turns out to be right, so compare both submission gaps and GPU time with th
 Look for `gmem-heavy: startup active=1` and one `gmem-heavy: completed` per changed pass. A
 startup message alone gives no evidence of a route change.
 
+For the native screen use `metal_gmem_native=backboardd` **instead** of the above switch.
+This A650 experiment is also off by default. Specifying both disables both. The native trial
+requires a 1080×2400 BGRA8Unorm colour target at level and slice zero, one sample, no depth,
+stencil or primary resolve. The same safety checks and 60-draw and fetch thresholds apply.
+Expect `gmem-heavy: startup active=1` with `native=1`. Only `completed` with `1080x2400`
+identifies an actual change. Timed passes already using GMEM, small passes, and ineligible
+passes cannot establish a gain. Compare at the same clock with the same gesture and seed.
+
 Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
 `cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
 Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.

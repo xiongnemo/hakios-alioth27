@@ -9144,3 +9144,76 @@ TEST(fetch_blend_counts_only_the_draws_using_a_companion) {
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
+
+// Mirror probe 9u's full-screen tri_fb_fs (g,b,r,1) in the host command model.
+// This checks the submitted scissors, bin pitches, loads and stores, including
+// row padding. It does not execute an A650 shader or infer a real scene's alpha.
+TEST(native_compositor_after_two_light_draws_preserves_every_bgra_byte) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr uint32_t W = 1080, H = 2400;
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    std::vector<uint8_t> reference;
+    for (unsigned mode : {0u, 1u, 2u}) {
+        Rig r;
+        auto t = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass pass;
+        pass.color0 = t.get();
+        pass.load = LoadAction::kLoad;
+        pass.store = StoreAction::kStore;
+        const auto bytes = H * t->bytesPerRow();
+        auto* pixels = static_cast<uint8_t*>(t->contents());
+        CHECK(pixels && bytes <= t->buffer()->length());
+        if (!pixels || bytes > t->buffer()->length()) return;
+        auto prev = r.queue->commandBuffer();
+        prev->setGmemMinDraws(32);
+        for (unsigned i=0; i<2; ++i) CHECK(prev->draw(flatProgram(), pass, wholeDraw(6, W, H), {}, {}));
+        prev->commit();
+        prev->waitUntilCompleted();
+        CHECK(prev->status() == CommandBuffer::kCompleted);
+        for (size_t i=0; i<bytes; ++i) pixels[i] = uint8_t(i * 37 + i / 953);
+        std::vector<uint8_t> expected(pixels, pixels + bytes);
+        r.fake->setTestShadeRow([](uint8_t* row, uint32_t count, bool bgra) {
+            for (; count; --count, row += 4) {
+                const unsigned r = bgra ? 2 : 0, b = 2 - r;
+                const uint8_t red = row[r];
+                row[r] = row[1]; row[1] = row[b]; row[b] = red; row[3] = 255;
+            }
+        });
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        cb->setGmemTuned(true);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemNative(mode == 2);
+        cb->setGmemHeavy(mode == 1);
+        cb->setGmemBinning(true);
+        for (unsigned i = 0; i < 113; ++i) {
+            Draw d = wholeDraw(6, W, H);
+            // One full layer, overlapping icon-sized rectangles and the bottom right pixel.
+            auto s = i ? Scissor{(i * 67) % 913, (i * 43) % 2221, 167, 179} : Scissor{0, 0, W, H};
+            if (i == 112) s = {W - 1, H - 1, 1, 1};
+            d.scissor = s;
+            CHECK(cb->draw(fb, pass, d, {}, {}));
+            for (unsigned y=s.y; y<s.y+s.height; ++y)
+                for (unsigned x=s.x; x<s.x+s.width; ++x) {
+                    auto* p = &expected[y * t->bytesPerRow() + x * 4];
+                    std::swap(p[0], p[2]); std::swap(p[1], p[2]);
+                    p[3] = 255;
+                }
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().gmemPasses, mode == 2 ? 1u : 0u);
+        CHECK_EQ(cb->counts().binnedPasses, mode == 2 ? 1u : 0u);
+        CHECK_EQ(cb->counts().draws, 113u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        if (mode == 2) {
+            CHECK(cb->counts().tiles > 1);
+            CHECK_EQ(r.fake->stats().tileLoads, cb->counts().tiles);
+            CHECK_EQ(r.fake->stats().tileStores, cb->counts().tiles);
+        }
+        CHECK(std::memcmp(expected.data(), pixels, bytes) == 0);
+        if (!mode) reference.assign(pixels, pixels + bytes);
+        else CHECK(std::memcmp(reference.data(), pixels, bytes) == 0);
+    }
+}

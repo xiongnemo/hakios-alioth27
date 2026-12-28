@@ -447,3 +447,17 @@ TEST(cost_trace_uses_its_own_bounded_window_on_alioth_only) {
     CHECK(hm_sg_inside(epoch("gpu_cost_at=608"), 608000000));
     CHECK(!hm_sg_inside(epoch("gpu_cost_at=608"), 612000000));
 }
+
+TEST(gmem_native_is_separate_and_requires_automatic_a650_compositor_policy) {
+    auto native = [](const char* args) { return hm_gmem_screen_requested(0x06050002, "backboardd", args, true); };
+    const char* yes = "metal_gmem_native=backboardd";
+    CHECK(native(yes));
+    CHECK(!hm_gmem_heavy_requested(0x06050002, "backboardd", yes));
+    CHECK(!hm_gmem_screen_requested(0x06030500, "backboardd", yes, true));
+    CHECK(!hm_gmem_screen_requested(0x06050002, "Other", yes, true));
+    for (auto s : {"", "metal_gmem_native=1", "metal_gmem_native=0", "metal_gmem_native=backboardd,Other",
+                   "metal_gmem_native=backboardd metal_gmem_native=backboardd",
+                   "metal_gmem_native=backboardd metal_gmem_draws=32", "metal_gmem_native=backboardd metal_gmem_off=0",
+                   "metal_gmem_native=backboardd metal_gmem_heavy=backboardd"}) CHECK(!native(s));
+    CHECK(!hm_gmem_heavy_requested(0x06050002, "backboardd", "metal_gmem_native=backboardd metal_gmem_heavy=backboardd"));
+}
