@@ -186,6 +186,12 @@ hm_apple3_requested(uint32_t chip, const char *name, const char *args)
 }
 
 static inline bool
+hm_xr_round_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_metal_option(chip, name, args, "metal_xr_round");
+}
+
+static inline bool
 hm_base_fits(int64_t base)
 {
 	return base >= INT32_MIN && base <= INT32_MAX;

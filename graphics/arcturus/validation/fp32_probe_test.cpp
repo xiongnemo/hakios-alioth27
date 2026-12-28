@@ -175,6 +175,21 @@ TEST(apple3_limit_shared_memory_follows_the_client_selection) {
     CHECK_EQ(bytes(0x06030500u, "SystemCheck", args), 0u);
 }
 
+TEST(a650_xr_round_accepts_a_local_override) {
+    constexpr auto on = hm_xr_round_requested;
+    constexpr uint32_t chip = 0x06050002u;
+    for (auto name : {"SystemCheck", "backboardd"}) {
+        CHECK(on(chip, name, ""));
+        CHECK(on(chip, name, "metal_xr_round=1"));
+        CHECK(!on(chip, name, "metal_xr_round=0"));
+        CHECK(!on(chip, name, "metal_xr_round="));
+        CHECK(!on(chip, name, "metal_xr_round=1 metal_xr_round=1"));
+        CHECK(!on(0x06030500u, name, ""));
+    }
+    CHECK(on(chip, "SystemCheck", "metal_xr_round=SystemCheck"));
+    CHECK(!on(chip, "backboardd", "metal_xr_round=SystemCheck"));
+}
+
 TEST(an_unproven_metal_option_is_off_unless_asked_for) {
     auto on = [](const char* args) { return hm_metal_opt_in(0x06050002u, "SystemCheck", args, "metal_recipe"); };
     CHECK(!on(""));
