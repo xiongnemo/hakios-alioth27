@@ -128,6 +128,8 @@ if [ -n "${INSTALL27_SOURCE:-}" ]; then
 		chmod 644 "$T/share/install27.ipa"
 		$DYN -fobjc-arc -I"$plan" -o "$T/bin/ipainstall" "$RN/userland/ipainstall.m" -framework Foundation -lobjc
 		pac_strip "$T/bin/ipainstall"
+		# (installcoordinationd takes no request from a client without it)
+		"$LDID" -S"$RN/userland/ipainstall.entitlements" "$T/bin/ipainstall"
 	)
 fi
 if [ "${APPCHECK:-0}" = 1 ]; then
