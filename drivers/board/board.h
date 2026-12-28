@@ -506,6 +506,16 @@ struct hakios_board {
 		} sensors[4];
 	} cameras;
 
+	/* Passive SM8250 inventory, never the active SM7325 driver table. */
+	struct {
+		uint8_t pmic_sda, pmic_scl, pmic_reset;
+		struct alioth_cam_cell {
+			const char *chip;
+			uint8_t cci, master, sda, scl, reset, mclk, pin, phy, lanes, address;
+			uint16_t reg, id;
+		} cell[4];
+	} alioth_camera;
+
 	/* CPU frequency (soc: cpufreq { }) */
 	struct {
 		uint32_t epss, epss_domain_size;        /* the first group's block of registers, and its size: the step to the

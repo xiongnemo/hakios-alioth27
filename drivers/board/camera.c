@@ -4352,13 +4352,14 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 }
 
 /*
+ * Boot-arg alioth_cam_plan=1 with cam=0 checks the four expected board identities in memory only.
  * Boot-arg alioth_cam_gcc=1 reads the two GCC camera gates on alioth with cam absent or zero.
  * Boot-arg alioth_cam_bus=1 with cam=0 tests and restores the two idle alioth GCC camera gates.
  * CAMCC stays unmapped even with both gates on. Behind a closed gate even a read can abort.
  * Require a single, literal opt-in. Do not accept numbers truncated to 1 by the boot parser.
  */
 static bool
-alioth_cam_args(const char *args, bool cycle)
+alioth_cam_args(const char *args, bool cycle, bool plan)
 {
 	bool requested = false, cam_off = false, fake_off = false;
 
@@ -4378,21 +4379,26 @@ alioth_cam_args(const char *args, bool cycle)
 		while (*args && *args != ' ' && *args != '\t') {
 			args++;
 		}
+		if (n == sizeof("alioth_cam_plan") - 1 && !memcmp(key, "alioth_cam_plan", n)) {
+			if (!plan || requested || args - value != 2 || memcmp(value, "=1", 2)) return false;
+			requested = true;
+			continue;
+		}
 		bool bus = n == sizeof("alioth_cam_bus") - 1 && !memcmp(key, "alioth_cam_bus", n);
 		if (bus || (n == sizeof("alioth_cam_gcc") - 1 && !memcmp(key, "alioth_cam_gcc", n))) {
-			if (bus != cycle || requested || args - value != 2 || memcmp(value, "=1", 2)) {
+			if (plan || bus != cycle || requested || args - value != 2 || memcmp(value, "=1", 2)) {
 				return false;
 			}
 			requested = true;
 		} else if ((n == 3 && !memcmp(key, "cam", n)) || (n == 8 && !memcmp(key, "cam_fake", n))) {
 			bool *seen = n == 3 ? &cam_off : &fake_off;
-			if ((cycle && *seen) || args - value != 2 || memcmp(value, "=0", 2)) {
+			if (((cycle || plan) && *seen) || args - value != 2 || memcmp(value, "=0", 2)) {
 				return false;
 			}
 			*seen = true;
 		}
 	}
-	return requested && (!cycle || cam_off);
+	return requested && ((!cycle && !plan) || cam_off);
 }
 
 /*
@@ -4443,12 +4449,46 @@ alioth_cam_cycle(vm_offset_t ahb, vm_offset_t xo)
 /* The ARM primitive behind ml_io_map_unmappable. */
 extern vm_offset_t io_map(vm_map_offset_t, vm_size_t, unsigned int, vm_prot_t, bool);
 
+/* Validate the fitted module contract before any future bus ownership.
+ * Slot 0 and slot 1 share address 0x10 on distinct masters. These are
+ * expectations, never an assertion that an ID was read from hardware. */
+static bool
+alioth_cam_plan(const struct hakios_board *b)
+{
+	static const struct alioth_cam_cell fitted[] = {
+		{ "IMX582", 0, 0, 101, 102, 93, 0, 94, 1, 4, 0x10, 0x16, 0x0582 },
+		{ "S5K3T2", 1, 1, 107, 108, 109, 3, 97, 4, 4, 0x10, 0, 0x3142 },
+		{ "IMX355", 1, 0, 105, 106, 78, 2, 96, 2, 4, 0x1a, 0x16, 0x0355 },
+		{ "S5K5E9", 0, 1, 103, 104, 92, 1, 95, 0, 2, 0x2d, 0, 0x559b },
+	};
+	if (!b->soc || strcmp(b->soc, "sm8250") || b->cameras.sensor_count || b->camera.camcc ||
+	    (b->features & HAKIOS_HAS_CAMERA_SM7325) || b->alioth_camera.pmic_sda != 48 ||
+	    b->alioth_camera.pmic_scl != 49 || b->alioth_camera.pmic_reset != 77) return false;
+	for (unsigned i = 0; i < sizeof(fitted) / sizeof(fitted[0]); i++) {
+		const struct alioth_cam_cell *a = &b->alioth_camera.cell[i], *e = &fitted[i];
+		if (!a->chip || strcmp(a->chip, e->chip) || a->cci != e->cci || a->master != e->master ||
+		    a->sda != e->sda || a->scl != e->scl || a->reset != e->reset ||
+		    a->mclk != e->mclk || a->pin != e->pin || a->phy != e->phy || a->lanes != e->lanes ||
+		    a->address != e->address || a->reg != e->reg || a->id != e->id) return false;
+	}
+	return true;
+}
+
 static void
 alioth_cam_gcc(const struct hakios_board *b)
 {
 	uint32_t ask = 0, mode = 0, bus = 0;
 
 	(void)PE_parse_boot_argn("cam", &mode, sizeof(mode));
+	uint32_t plan = 0;
+	if (PE_parse_boot_argn("alioth_cam_plan", &plan, sizeof(plan))) {
+		if (plan == 1 && !mode && alioth_cam_args(PE_boot_args(), false, true) && alioth_cam_plan(b)) {
+			say("camera: alioth plan matched 4 board entries, no hardware access, IDs unverified\n");
+		} else {
+			say("camera: alioth plan refused, no hardware access\n");
+		}
+		return;
+	}
 	(void)PE_parse_boot_argn("alioth_cam_gcc", &ask, sizeof(ask));
 	(void)PE_parse_boot_argn("alioth_cam_bus", &bus, sizeof(bus));
 	if (!ask && !bus) {
@@ -4458,7 +4498,7 @@ alioth_cam_gcc(const struct hakios_board *b)
 		return;
 	}
 	bool cycle = bus == 1;
-	if ((cycle ? ask != 0 : ask != 1 || bus != 0) || mode != 0 || !alioth_cam_args(PE_boot_args(), cycle) ||
+	if ((cycle ? ask != 0 : ask != 1 || bus != 0) || mode != 0 || !alioth_cam_args(PE_boot_args(), cycle, false) ||
 	    (cycle && (b->camera.camcc || b->cameras.sensor_count || b->camera.gcc_ahb_branch || b->camera.gcc_xo_branch)) ||
 	    !b->soc || strcmp(b->soc, "sm8250") || b->clocks.gcc != 0x00100000 ||
 	    (b->features & HAKIOS_HAS_CAMERA_SM7325)) {

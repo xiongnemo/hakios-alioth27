@@ -291,6 +291,48 @@ board_to_change(void)
 /* ---- scenarios ---------------------------------------------------------------------------------------- */
 
 static void
+alioth_plan(void)
+{
+	board = "alioth";
+	struct hakios_board *b = board_to_change();
+	gates.watching = true;
+	const char *reject[] = {
+		"", "cam=0", "alioth_cam_plan=1", "cam=1 alioth_cam_plan=1",
+		"cam=0 alioth_cam_plan=1 cam=0", "cam=0 alioth_cam_plan=1 cam_fake=1",
+		"cam=0 alioth_cam_plan=1 alioth_cam_bus=1", "cam=0 alioth_cam_bus=1 alioth_cam_plan",
+		"cam=0 alioth_cam_plan=1 alioth_cam_gcc=1", "cam=0 alioth_cam_plan=1 alioth_cam_plan=1",
+		"cam=0 alioth_cam_plan=4294967297", "cam=0 alioth_cam_plan=01", "cam=0 alioth_cam_plan=1junk",
+	};
+	for (unsigned i = 0; i < sizeof(reject) / sizeof(reject[0]); i++) {
+		boot_args = reject[i];
+		hakios_camera_init();
+	}
+	CHECK(!strstr(log_text, "plan matched"), "malformed plan accepted");
+	CHECK(alioth_cam_plan(b), "missing fitted board profile");
+	boot_args = "cam=0 alioth_cam_plan=1";
+	for (unsigned i = 0; i < 4; i++) {
+		struct alioth_cam_cell *a = &b->alioth_camera.cell[i];
+		struct alioth_cam_cell saved = *a;
+#define REJECT(k) do { a->k ^= 1; CHECK(!alioth_cam_plan(b), "cell %u accepted " #k, i); *a = saved; } while (0)
+		REJECT(cci); REJECT(master); REJECT(sda); REJECT(scl); REJECT(reset); REJECT(mclk);
+		REJECT(pin); REJECT(phy); REJECT(lanes); REJECT(address); REJECT(reg); REJECT(id);
+#undef REJECT
+		a->chip = NULL;
+		hakios_camera_init();
+		CHECK(!strstr(log_text, "plan matched"), "missing chip accepted");
+		*a = saved;
+	}
+	b->alioth_camera.pmic_reset++;
+	CHECK(!alioth_cam_plan(b), "other PMIC");
+	b->alioth_camera.pmic_reset--;
+	hakios_camera_init();
+	hakios_camera_quiesce();
+	CHECK(strstr(log_text, "plan matched 4 board entries, no hardware access, IDs unverified"), "no report");
+	CHECK(!gates.maps && !gates.reads && !gates.writes && !accesses && !gates.unexpected && !level,
+	    "inventory touched hardware");
+}
+
+static void
 alioth_gates(void)
 {
 	struct hakios_board *b = board_to_change();
@@ -1095,7 +1137,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "alioth_gates", alioth_gates }, { "alioth_bus", alioth_bus },
+		{ "alioth_plan", alioth_plan }, { "alioth_gates", alioth_gates }, { "alioth_bus", alioth_bus },
 		{ "as_before", as_before }, { "pgpio_through_our_channel", pgpio_through_our_channel },
 		{ "pgpio_only_anothers_channel", pgpio_only_anothers_channel }, { "pgpio_five_registers", pgpio_five_registers },
 		{ "pgpio_dropped", pgpio_dropped }, { "pgpio_given_up", pgpio_given_up }, { "unknown_chip", unknown_chip }, { "no_such_clock", no_such_clock }, { "no_sensor", no_sensor },

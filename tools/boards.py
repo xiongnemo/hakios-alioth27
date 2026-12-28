@@ -192,6 +192,7 @@ BOARD_SCHEMA = {
             'zap_memory': (int, False), 'zap_memory_size': (int, False),
             'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
             'governor_max': (int, False), 'alt_model': (str, False), 'alt_bins': ([int], False)},
+    'alioth_camera': {k: ([int], True) for k in ('pmic_pins', 'imx582', 's5k3t2', 'imx355', 's5k5e9')},
     'mic': {'codec_reset': (int, True), 'tx_port': ([int], False), 'tx_path': ([int], False)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
@@ -1046,6 +1047,16 @@ def load(problems=None):
                 problems.add(f'{rel} [gpu]', 'zap_memory_size: whole pages, 0x1000 to 0x100000')
         if 'mic' in data and not 0 <= data['mic']['codec_reset'] <= 255:
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
+        if 'alioth_camera' in data:
+            plan = data['alioth_camera']
+            if name != 'alioth' or data.get('soc') != 'sm8250' or 'camera' in data or \
+                    plan.get('pmic_pins') != [48, 49, 77]:
+                problems.add(rel, 'alioth-camera needs the passive SM8250 board and TLMM PM8008 reset')
+            for chip in ('imx582', 's5k3t2', 'imx355', 's5k5e9'):
+                row = plan.get(chip, [])
+                if len(row) != 12 or any(not 0 <= v <= 255 for v in row[:10]) or \
+                        any(not 0 <= v <= 65535 for v in row[10:]):
+                    problems.add(rel, f'alioth-camera {chip} needs ten byte fields and two 16-bit fields')
         mic = data.get('mic', {})
         if 'tx_port' in mic or 'tx_path' in mic:
             if name != 'alioth' or data.get('soc') != 'sm8250' or mic.get('codec_reset') != 32 or \
@@ -1399,6 +1410,14 @@ def table_text(socs, boards):
             out.append(f'\t\t.imu = {{ .sda = {imu["sda"]}, .scl = {imu["scl"]}, .interrupt = {imu["interrupt"]}, '
                        f'.address = {imu["address"]:#04x}, .full_scale = {imu["full_scale"]}, '
                        f'.axis = {{ {", ".join(map(str, axis))} }}, .sign = {{ {", ".join(map(str, sign))} }} }},')
+        if board.get('alioth_camera'):
+            plan = board['alioth_camera']
+            pins = plan['pmic_pins']
+            out.append(f'\t\t.alioth_camera = {{ .pmic_sda = {pins[0]}, .pmic_scl = {pins[1]}, .pmic_reset = {pins[2]}, .cell = {{')
+            for chip in ('imx582', 's5k3t2', 'imx355', 's5k5e9'):
+                fields = ', '.join(map(str, plan[chip]))
+                out.append(f'\t\t\t{{ "{chip.upper()}", {fields} }},')
+            out.append('\t\t} },')
         if board.get('mic'):
             mic = board["mic"]
             route = ''

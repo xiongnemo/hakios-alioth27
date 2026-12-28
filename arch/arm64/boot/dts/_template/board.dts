@@ -191,6 +191,16 @@
 		// mi2s-line = <1>;             // which of its data lines, 0 to 3 (dai_mi2s2's qcom,msm-mi2s-rx-lines: 2 is SD1)
 	// };
 
+	// Passive alioth inventory only. Never enables a sensor. The PMIC reset is a TLMM pin.
+	// alioth-camera {
+		// pmic-pins = <48 49 77>;
+		// CCI, master, SDA, SCL, reset, MCLK, MCLK GPIO, PHY, lanes, 7-bit address, register, ID.
+		// imx582 = <0 0 101 102 93 0 94 1 4 0x10 0x16 0x0582>;
+		// s5k3t2 = <1 1 107 108 109 3 97 4 4 0x10 0 0x3142>;
+		// imx355 = <1 0 105 106 78 2 96 2 4 0x1a 0x16 0x0355>;
+		// s5k5e9 = <0 1 103 104 92 1 95 0 2 0x2d 0 0x559b>;
+	// };
+
 	// The cameras, for the feature "camera-sm7325": the sensors on an SM7325's camera blocks, their
 	// supplies from a PM8008's regulators. Each sensor is one sensor@N { } table, in the order Darwin's
 	// side numbers them; Android's device tree has each as a qcom,cam-sensor node (cam-sensorN).

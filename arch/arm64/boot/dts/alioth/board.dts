@@ -210,6 +210,17 @@
 		files = "fw/mdm";
 	};
 
+	// Passive inventory only. Cell order from the fitted Android tree, IDs from
+	// the 16.5 K40 sensor files. PM8008 SDA, SCL, reset (TLMM, not SPMI).
+	alioth-camera {
+		pmic-pins = <48 49 77>;
+		// CCI, master, SDA, SCL, reset, MCLK, MCLK GPIO, PHY, lanes, 7-bit address, register, ID.
+		imx582 = <0 0 101 102 93 0 94 1 4 0x10 0x16 0x0582>;
+		s5k3t2 = <1 1 107 108 109 3 97 4 4 0x10 0 0x3142>;
+		imx355 = <1 0 105 106 78 2 96 2 4 0x1a 0x16 0x0355>;
+		s5k5e9 = <0 1 103 104 92 1 95 0 2 0x2d 0 0x559b>;
+	};
+
 	// WCD938x main microphone. GPIO32 is on the south tile. The port and path are the
 	// 16.5 K40 settings (hakios.mic.c). Only explicit live input applies the ADC path.
 	mic {

@@ -350,6 +350,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `alioth_cam_bus` | alioth_cam_bus=1 with cam=0 tests and restores the two idle alioth GCC camera gates. |
 | `alioth_cam_gcc` | alioth_cam_gcc=1 reads the two GCC camera gates on alioth with cam absent or zero. |
+| `alioth_cam_plan` | alioth_cam_plan=1 with cam=0 checks the four expected board identities in memory only. |
 | `cam` | sensors, modes and frame headers are cam=5's, from the same tables in fw/, but nothing of the phone is touched: the frames are a colour chart made here -- eight bars (white, beige, red, yellow, green, cyan, blue, 18 % grey) over a grey ramp -- in RAW10 in the sensor's own Bayer order, as bright as t… |
 | `cam_after` | cam_after=N: how many seconds after the start the camera is looked at (default 20: the system up first) |
 | `cam_fake` | cam_fake=1 (with cam=5; for QEMU): /dev/hakios-camera without the phone's camera. |
