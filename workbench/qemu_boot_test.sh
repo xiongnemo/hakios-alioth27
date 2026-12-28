@@ -32,6 +32,7 @@ if [ -z "$KERNEL" ] || [ ! -f "$KERNEL" ] || ! command -v qemu-system-aarch64 > 
 fi
 W=$(mktemp -d)
 # QEMU_BOOT_LOGS=DIR keeps the serial log and the shell's answers there (qemu_boot_*.log)
+# shellcheck disable=SC2154  # (l is the trap's own)
 trap '[ -z "${QEMU_BOOT_LOGS:-}" ] || for l in serial shell; do cp "$W/$l.log" "$QEMU_BOOT_LOGS/qemu_boot_$l.log"; done 2> /dev/null; rm -rf "$W"' EXIT
 failed=0
 check() {

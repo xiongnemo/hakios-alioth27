@@ -1,6 +1,9 @@
-/* Optional alioth diagnostics at the loader's two handoffs. The K40's
+/* Part of the loader (included by loader.c, not compiled alone): the K40's power votes looked at (alioth_tcs=1).
+ * Optional diagnostics at the loader's two handoffs. The K40's
  * apps_rsc DRV2 page contains both ACTIVE banks' control registers.
  * Do not follow command addresses or access any of the other banks. */
+static int starts_with(const char *s, const char *prefix);
+
 #define ALIOTH_DRV2 0x18220000ull
 #ifndef ALIOTH_TCS_READ
 #define ALIOTH_TCS_READ(off) (*(const volatile uint32_t *)(uintptr_t)(ALIOTH_DRV2 + (off)))
