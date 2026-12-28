@@ -1472,6 +1472,11 @@ void arcturus_engine_cb_enable_job_log(arcturus_engine_cb* cb) {
     cb->cb->enablePassLog(0, 0, true);
 }
 
+void arcturus_engine_cb_enable_pass_cost_log(arcturus_engine_cb* cb, unsigned width, unsigned height) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, width, height] { cb->cb->enablePassLog(width, height, false, true); });
+    cb->cb->enablePassLog(width, height, false, true);
+}
+
 void arcturus_engine_cb_note_selection(arcturus_engine_cb* cb, unsigned pipeline, unsigned variant, char decision) {
     if (!pipeline || variant > UINT16_MAX || decision < 'A' || decision > 'Z') return;
     uint64_t tag = (uint64_t(pipeline) << 24) | (uint64_t(variant) << 8) | uint8_t(decision);

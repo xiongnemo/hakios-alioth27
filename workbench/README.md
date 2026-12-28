@@ -258,6 +258,18 @@ tests are built with from these and the repository's own boards.
   driver whose scenarios wait take minutes and not hours.
 - Add it to `workbench/run.sh` (`make lint` says so of a test that no script of `workbench/` runs).
 
+### A650 optional pass diagnostics
+
+The Mesa target below runs the three `pass_cost_` cases in
+`graphics/arcturus/validation/render_test.cpp` and
+`graphics/arcturus/validation/ubwc_test.cpp`. They check the three
+highest estimates across the whole draw list, ties, the masks of
+the final tile plan, and unchanged command streams and waits. For
+example, `metal_passlog=backboardd metal_passlog_cost=1 metal_passlog_ms=6`
+estimates work from clip area and fragment words. It excludes the
+job summary mode. It cannot measure fragment coverage or elapsed time
+of individual draws.
+
 ### A650 Apple3 graphics validation
 
 The Arcturus Engine host tests in `graphics/arcturus/validation/compiler_test.cpp` and

@@ -565,8 +565,9 @@ void CommandBuffer::stampEnd() {
     stamp(uint32_t(2 * (profiled_.size() - 1) + 1));
 }
 
-void CommandBuffer::enablePassLog(uint32_t width, uint32_t height, bool summary) {
+void CommandBuffer::enablePassLog(uint32_t width, uint32_t height, bool summary, bool cost) {
     jobSummary_ = summary;
+    logCost_ = cost && !summary;
     if (!counterPair_) setProfile(true);
     passLog_ = counterPair_;
     logWidth_ = width;
@@ -661,15 +662,39 @@ void CommandBuffer::logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const 
         if (n < 0 || size_t(n) >= sizeof(line)) continue;
         size_t used = size_t(n);
         uint32_t listed = 0;
-        for (const auto& d : logDraws_) {
+        const PassCost* cost = logCost_ && p.kind == kPassDraw && i < logCosts_.size() ? &logCosts_[i] : nullptr;
+        if (cost) {
+            const int summary = snprintf(line + used, sizeof(line) - used,
+                " clip_px=%llu est_wp=%llu in=%llu/%llu/%llu out=%x/%x/%x",
+                (unsigned long long)cost->pixels, (unsigned long long)cost->estimate, (unsigned long long)cost->inputs,
+                (unsigned long long)cost->ubwc, (unsigned long long)cost->surfaces, cost->attached, cost->compressed, cost->external);
+            if (summary < 0 || size_t(summary) >= sizeof(line) - used) continue;
+            used += size_t(summary);
+            if (p.tiles) {
+                const int masks = snprintf(line + used, sizeof(line) - used, " lscr=%x/%x/%x/%x bin=%u cond=%u cont=%u",
+                    cost->load, cost->store, cost->clear, cost->resolve, unsigned(cost->binned), unsigned(cost->conditional),
+                    unsigned(cost->continued));
+                if (masks < 0 || size_t(masks) >= sizeof(line) - used) continue;
+                used += size_t(masks);
+            }
+        }
+        for (size_t j = 0; j < (cost ? cost->kept : logDraws_.size()); ++j) {
+            const PassDraw& d = cost ? cost->top[j].draw : logDraws_[j];
             if (d.pass != i) continue;
-            char label[128];
+            char label[192];
             int len = snprintf(label, sizeof(label), " %u:%s/%uw/%uv/%ux%u", d.index, d.name, d.fsWords, d.vertices, d.width, d.height);
             if (d.selection && len >= 0 && size_t(len) < sizeof(label)) {
                 const int nTag = snprintf(label + len, sizeof(label) - size_t(len), "@%u.%u%c",
                                           uint32_t(d.selection >> 24), unsigned((d.selection >> 8) & 0xffff), int(d.selection & 0xff));
                 if (nTag < 0) break;
                 len += nTag;
+            }
+            if (cost && len >= 0 && size_t(len) < sizeof(label)) {
+                const auto& rank = cost->top[j];
+                const int tag = snprintf(label + len, sizeof(label) - size_t(len), ":wp=%llu,in=%u/%u/%u",
+                                         (unsigned long long)rank.estimate, rank.inputs, rank.ubwc, rank.surfaces);
+                if (tag < 0) break;
+                len += tag;
             }
             if (len < 0 || size_t(len) >= sizeof(label) || used + size_t(len) + 24 > sizeof(line)) break;
             memcpy(line + used, label, size_t(len) + 1);

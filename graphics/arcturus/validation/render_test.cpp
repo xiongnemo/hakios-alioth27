@@ -3594,6 +3594,113 @@ Sampler nearestClamp() {
 }
 }  // namespace
 
+// The cost trace counts even draws beyond the ordinary log's 16/128 limits.
+// Only the three heaviest rectangles are listed. Ties stay in submission order.
+TEST(pass_cost_ranks_late_draws_without_changing_streams_or_waits) {
+    Rig r;
+    auto t = target(r), u = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Program p = flatProgram();
+    const uint64_t words = p.fs.k.numWords;
+    for (bool gmem : {false, true}) {
+        size_t recorded = 0;
+        for (unsigned mode : {0u, 1u, 2u}) {
+            auto cb = r.queue->commandBuffer();
+            cb->setGmem(gmem);
+            cb->enablePassLog(0, 0, false, mode != 0);
+            for (unsigned i = 0; i < 134; ++i) {
+                Draw d = wholeDraw();
+                if (i < 130) d.scissor = Scissor{8, 4, 2, 2};
+                if (i == 130) d.scissor = Scissor{0, 0, 32, 32};
+                if (i == 131) d.scissor = Scissor{0, 0, 16, 32};
+                if (i == 132) d.passSelection = (uint64_t(137) << 24) | (4u << 8) | 'Q';
+                CHECK(cb->draw(p, pass, d, Bindings{}, Bindings{}));
+            }
+            RenderPass other;
+            other.color0 = u.get();
+            other.load = LoadAction::kClear;
+            other.store = StoreAction::kDontCare;
+            CHECK(cb->draw(p, other, wholeDraw(), Bindings{}, Bindings{}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            if (!mode) recorded = cb->streamWords();
+            CHECK_EQ(cb->streamWords(), recorded);
+            CHECK(cb->drawTimes().empty());
+            std::vector<std::string> lines;
+            cb->logPasses(0, mode == 2 ? 134 : 0, [](const char* s, void* ctx) {
+                static_cast<std::vector<std::string>*>(ctx)->emplace_back(s);
+                return 1;
+            }, &lines);
+            CHECK_EQ(lines.size(), mode == 2 ? 1u : 2u);
+            if (lines.empty()) continue;
+            const std::string& line = lines[0];
+            CHECK(line.size() < 880 && has(line, "draws=134"));
+            if (!mode) {
+                CHECK(!has(line, "est_wp=") && has(line, " 0:tri_flat/") && !has(line, " 132:tri_flat/"));
+                continue;
+            }
+            const unsigned pixels = 130 * 4 + 1024 + 512 + 2 * 4096;
+            CHECK(line.find("clip_px=" + std::to_string(pixels) + " est_wp=" + std::to_string(words * pixels) +
+                            " in=0/0/0 out=1/0/0") != std::string::npos);
+            CHECK(line.find(" 132:tri_flat/") < line.find(" 133:tri_flat/"));
+            CHECK(line.find(" 133:tri_flat/") < line.find(" 130:tri_flat/"));
+            CHECK(has(line, " 130:tri_flat/") && has(line, " omitted=131"));
+            CHECK(line.find("64x64@137.4Q:wp=" + std::to_string(words * 4096) + ",in=0/0/0") != std::string::npos);
+            CHECK(gmem ? has(line, " lscr=1/1/0/0") : !has(line, " lscr="));
+            if (lines.size() == 2) {
+                CHECK(has(lines[1], "draws=1 ") && has(lines[1], " clip_px=4096 "));
+                CHECK(gmem ? has(lines[1], " lscr=0/0/1/0") : !has(lines[1], " lscr="));
+            }
+        }
+    }
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
+TEST(pass_cost_counts_sampled_slots_and_only_final_tile_operations) {
+    Rig r;
+    r.fake->addSurface(7, 64, 64, 256, 0x42475241u);
+    TextureDesc d;
+    d.format = PixelFormat::kBGRA8Unorm;
+    d.width = d.height = 64;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    std::string why;
+    auto surface = Texture::wrapSurface(*r.gpu, 7, d, &why);
+    CHECK(surface);
+    if (!surface) return;
+    auto t = target(r);
+    Sampler sampler = nearestClamp();
+    Bindings fs;
+    fs.textures = {surface.get(), surface.get()}; // only slot zero is sampled
+    fs.samplers = {&sampler};
+    // Ask for dual recording. The single draw chooses sysmem despite a GMEM plan.
+    for (unsigned minDraws : {32u, 0u}) {
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(minDraws);
+        cb->enablePassLog(64, 64, false, true);
+        RenderPass pass;
+        pass.color0 = t.get();
+        CHECK(cb->draw(texProgram(), pass, wholeDraw(6), {}, fs));
+        pass.color0 = surface.get();
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), {}, {}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        std::vector<std::string> lines;
+        cb->logPasses(0, 0, [](const char* s, void* ctx) {
+            static_cast<std::vector<std::string>*>(ctx)->emplace_back(s);
+            return 1;
+        }, &lines);
+        CHECK_EQ(lines.size(), 2u);
+        if (lines.size() != 2) continue;
+        CHECK(has(lines[0], " in=1/0/1 out=1/0/0") && has(lines[0], ",in=1/0/1"));
+        CHECK(has(lines[1], " in=0/0/0 out=1/0/1") && !has(lines[1], "omitted="));
+        CHECK(minDraws ? has(lines[0], "sysmem") && !has(lines[0], " lscr=") : has(lines[0], " lscr=1/1/0/0"));
+    }
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 // (a measurement, not a rule: what a draw costs this machine's processor, the encoding the window server pays for every
 // draw on the phone -- some 30 us there on a big core (metal_fps=1's "draw calls by processor"); ARCTURUS_ENGINE_BENCH=N
 // runs N rounds. Three shapes: one program over and over; a textured one; and two programs taking turns, so that every

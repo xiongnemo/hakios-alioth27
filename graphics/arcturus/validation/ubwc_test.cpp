@@ -111,6 +111,46 @@ void lastFault(Rig& r) {
 }
 }  // namespace
 
+TEST(pass_cost_distinguishes_a_compressed_sample_from_a_framebuffer_fetch) {
+    Rig r;
+    std::string why;
+    auto c = compressed(r, 128, 96, PixelFormat::kRGBA8Unorm, &why);
+    if (!c && noMesa(why)) {
+        std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+        return;
+    }
+    CHECK(c);
+    if (!c) return;
+    auto t = linear(r, 128, 96, PixelFormat::kRGBA8Unorm);
+    RenderPass a, b;
+    a.color0 = c.get();
+    a.load = LoadAction::kClear;
+    b.color0 = t.get();
+    Sampler smp;
+    CHECK(makeSampler(SamplerDesc{}, &smp, &why));
+    Bindings fs;
+    fs.textures = {c.get()};
+    fs.samplers = {&smp};
+    auto cb = r.queue->commandBuffer();
+    cb->enablePassLog(0, 0, false, true);
+    CHECK(cb->draw(flatProgram(), a, wholeDraw(3, 128, 96), {}, {}));
+    a.load = LoadAction::kLoad;
+    CHECK(cb->draw(fbProgram(), a, wholeDraw(6, 128, 96), {}, {}));
+    CHECK(cb->draw(texProgram(), b, wholeDraw(6, 128, 96), {}, fs));
+    CHECK(run(*cb));
+    std::vector<std::string> lines;
+    cb->logPasses(0, 0, [](const char* s, void* ctx) {
+        static_cast<std::vector<std::string>*>(ctx)->emplace_back(s);
+        return 1;
+    }, &lines);
+    CHECK_EQ(lines.size(), 2u);
+    if (lines.size() != 2) return;
+    CHECK(lines[0].find("draws=2 fetch=1 ") != std::string::npos);
+    CHECK(lines[0].find(" in=0/0/0 out=1/1/0 lscr=0/1/1/0") != std::string::npos);
+    CHECK(lines[1].find(" in=1/1/0 out=1/0/0") != std::string::npos);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 // The 2D engine's copy into a compressed target and back out of it gives the rows back, RGBA8 and BGRA8 (whose linear
 // rows are WXYZ and whose tiles are WZYX: the engine reorders both ways), at sizes that are and are not whole UBWC
 // blocks; and what the compressed texture's memory holds is not those rows (the model masks it, as compression would

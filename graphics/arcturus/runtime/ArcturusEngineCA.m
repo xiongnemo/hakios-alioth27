@@ -3664,7 +3664,7 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 // The process must be named explicitly. Reserve a bounded number of
 // single-line writes across its command queues, without a GPU round trip.
 static struct {
-	unsigned width, height, draws, minUs, limit, spec, summary;
+	unsigned width, height, draws, minUs, limit, spec, summary, cost;
 	double after;
 } hm_passlog;
 static unsigned hm_passlog_written;
@@ -3694,12 +3694,14 @@ hm_passlog_active(void)
 		hm_passlog.draws = hm_passlog_number("metal_passlog_draws=", 0, 65535);
 		hm_passlog.minUs = hm_passlog_number("metal_passlog_ms=", 15, 5000) * 1000;
 		hm_passlog.summary = hm_passlog_number("metal_passlog_summary=", 0, 1);
+		hm_passlog.cost = hm_passlog_number("metal_passlog_cost=", 0, 1);
 		hm_passlog.spec = hm_passlog_number("metal_passlog_spec=", 0, 1);
-		if (hm_passlog.summary && (hm_passlog.width || hm_passlog.draws || hm_passlog.spec)) {
-			hm_print("joblog: incompatible size, draw count or spec filter\n");
+		if (hm_passlog.summary && (hm_passlog.width || hm_passlog.draws || hm_passlog.spec || hm_passlog.cost)) {
+			hm_print("joblog: incompatible size, draw count, spec filter or cost ranking\n");
 			return;
 		}
 		hm_passlog.limit = hm_passlog_number("metal_passlog_n=", 16, hm_passlog.summary ? 384 : 32);
+		if (hm_passlog.cost) hm_print("passlog: cost ranking enabled n=%u\n", hm_passlog.limit);
 		if (hm_passlog.summary) hm_print("joblog: enabled min_us=%u n=%u\n", hm_passlog.minUs, hm_passlog.limit);
 		hm_passlog.after = hm_now() + hm_passlog_number("metal_passlog_after=", 0, 86400);
 	});
@@ -9101,6 +9103,7 @@ hm_touch_lat_on(void)
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
 		if (hm_passlog_active()) {
 			if (hm_passlog.summary) arcturus_engine_cb_enable_job_log(_cb);
+			else if (hm_passlog.cost) arcturus_engine_cb_enable_pass_cost_log(_cb, hm_passlog.width, hm_passlog.height);
 			else arcturus_engine_cb_enable_pass_log(_cb, hm_passlog.width, hm_passlog.height);
 		}
 		/* The draw threshold selects passes only after GMEM has been enabled. */

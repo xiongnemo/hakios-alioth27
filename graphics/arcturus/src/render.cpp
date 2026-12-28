@@ -4647,7 +4647,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         use(*d.patchScratch, true);
         for (const Binding& x : d.patchInputs->buffers) use(*x.buffer, false);
     }
-    if (passLog_) recordPassDraw(program, pass, d);
+    if (passLog_) recordPassDraw(program, pass, d, *vsb, *fsb);
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
     const bool listed = profileDraws_ && drawsProfiled_.size() < kMaxProfiledDraws;
     const bool timed = listed && !open_->gmem;
@@ -4938,10 +4938,10 @@ void CommandBuffer::useAttachments(const RenderPass& pass) {
 
 // Copy bounded metadata only. Reading a live program after completion is
 // unsafe, and stamping each draw would serialize sysmem and replay per tile.
-void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pass, const Draw& d) {
-    if (profiled_.empty() || passLogOverflow_ || logDraws_.size() >= 128) return;
+void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vs, const Bindings& fs) {
+    if (profiled_.empty() || passLogOverflow_) return;
     const auto& p = profiled_.back();
-    if (p.draws >= (jobSummary_ ? 1u : 16u) || (logWidth_ && p.width != logWidth_) || (logHeight_ && p.height != logHeight_)) return;
+    if ((!logCost_ && p.draws >= (jobSummary_ ? 1u : 16u)) || (logWidth_ && p.width != logWidth_) || (logHeight_ && p.height != logHeight_)) return;
     uint32_t area[4];
     PassDraw entry{};
     entry.pass = uint32_t(profiled_.size() - 1);
@@ -4953,6 +4953,51 @@ void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pas
         entry.width = area[2] - area[0] + 1;
         entry.height = area[3] - area[1] + 1;
     }
+    PassCost::Ranked* ranked = nullptr;
+    if (logCost_) {
+        if (logCosts_.size() < profiled_.size()) logCosts_.resize(profiled_.size());
+        auto& cost = logCosts_.back();
+        if (p.draws == 0) {
+            for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
+                const Texture* t = i ? pass.more[i - 1].texture : pass.color0;
+                if (!t) continue;
+                cost.attached |= 1u << i;
+                if (t->compressed()) cost.compressed |= 1u << i;
+                if (t->surface()) cost.external |= 1u << i;
+            }
+        }
+        // Count sampled slots the encoder actually bound. Never inspect image
+        // data or count unused API bindings, null descriptors or framebuffer fetches.
+        unsigned inputs = 0, ubwc = 0, surfaces = 0;
+        auto count = [&](const Kernel& k, const Bindings& b) {
+            for (uint32_t i = 0; i < k.numTextureSlots && i < kMaxDrawTextureSlots && i < b.textures.size(); ++i) {
+                const auto& kt = k.textures[i];
+                const Texture* t = b.textures[i];
+                if (kt.kind != kTexSampled || kt.fbTarget || kt.isNull || !t || ((b.nullMask >> i) & 1)) continue;
+                ++inputs;
+                ubwc += t->compressed();
+                surfaces += t->surface() != 0;
+            }
+        };
+        count(program.vs.k, vs);
+        count(program.fs.k, fs);
+        cost.inputs += inputs;
+        cost.ubwc += ubwc;
+        cost.surfaces += surfaces;
+        // Sum per-draw rectangles, including overlap. No claim about coverage
+        // inside them. Equal scores retain submission order, including zeroes.
+        const uint64_t pixels = uint64_t(entry.width) * entry.height;
+        const uint64_t score = pixels * entry.fsWords;
+        cost.pixels += pixels;
+        cost.estimate += std::min(score, UINT64_MAX - cost.estimate);
+        unsigned at = 0;
+        while (at < cost.kept && cost.top[at].estimate >= score) ++at;
+        if (at == PassCost::kTop) return;
+        if (cost.kept < PassCost::kTop) ++cost.kept;
+        for (unsigned j = cost.kept - 1; j > at; --j) cost.top[j] = cost.top[j - 1];
+        ranked = &cost.top[at];
+        *ranked = {{}, score, inputs, ubwc, surfaces};
+    }
     const char* name = program.name ? program.name : "?";
     size_t i = 0;
     for (; i < sizeof(entry.name) - 1 && name[i]; i++) {
@@ -4960,7 +5005,8 @@ void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pas
         entry.name[i] = ch > 32 && ch < 127 && ch != '/' ? char(ch) : '_';
     }
     if (name[i]) entry.name[i - 1] = '~';
-    logDraws_.push_back(entry);
+    if (ranked) ranked->draw = entry;
+    else logDraws_.push_back(entry);
 }
 
 // the open pass's tail: what puts its colour and depth in memory, before anything else is recorded or the buffer runs
@@ -5152,6 +5198,18 @@ void CommandBuffer::closePass(bool flushCache) {
         // than 2^20 words, which one IB2 ran modulo 2^20)
         std::vector<std::pair<uint64_t, uint32_t>> bodies;
         for (const auto& [first, words] : pm4::ibRuns(w)) bodies.emplace_back(ib.gpuAddress() + 4ull * first, words);
+        // The final encoding decisions, after dual recording, spills and
+        // load elimination. A conditional transfer can still skip empty tiles.
+        if (logCost_ && open_->tuneIdx < logCosts_.size()) {
+            auto& cost = logCosts_[open_->tuneIdx];
+            cost.load = load;
+            cost.store = store;
+            cost.clear = open_->clears;
+            cost.resolve = resolving;
+            cost.binned = vsc != 0;
+            cost.conditional = vsc != 0 && tileOptions.gmemBinningStage == 0 && tileOptions.gmemCondLoadStore;
+            cost.continued = open_->goesOn;
+        }
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
                            open_->clears, open_->clearWords, vsc, resolving);
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {

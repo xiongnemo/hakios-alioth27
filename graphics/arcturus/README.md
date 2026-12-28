@@ -337,6 +337,27 @@ counts entries left out by the 880-byte line budget or the recording limits of 1
 per buffer. Only the first 64 passes have slots. If more are recorded, the shared last slot is discarded.
 Failed buffers and invalid counter intervals are skipped.
 
+### Draw cost estimates
+
+Add `metal_passlog_cost=1` to an active pass log to replace the draw list with the three largest
+estimates in descending order. Equal scores retain submission order. Every encoded draw in the
+recorded pass contributes to the totals, including those beyond the ordinary draw-list limits.
+Pass filters, the line budget, selection labels and the GPU timestamps remain the same.
+
+| Field | Meaning |
+| --- | --- |
+| `clip_px` | Sum of pixel counts in the intersections of the viewport, scissor and render window, including overlaps |
+| `est_wp` | Sum of each draw’s clipped pixel count multiplied by its fragment program length in words, saturating at UINT64_MAX |
+| `in` | Sampled slots bound across vertex and fragment stages, as total / UBWC / IOSurface counts. Repeated bindings count each time. Excludes null slots, unused bindings and framebuffer fetches |
+| `out` | Hex masks of bound colour attachments, UBWC attachments and IOSurface attachments, in that order |
+| `lscr` | GMEM only. Final encoded load / store / clear / resolve masks in hex. Colour slots occupy bits 0–7. Clear also uses bits 8 and 9 for depth and stencil |
+| `bin`, `cond`, `cont` | GMEM only. Hardware binning, conditional transfer policy for empty bins, and a pass continuing after this segment |
+| `:wp=…,in=…` | Individual estimate and sampled-slot counts for the named draw. The index is its original ordinal |
+
+The rectangles give a rough ranking. Geometry, overdraw, sample count, branches and cache behaviour
+all affect actual cost. Conditional transfers may skip empty tiles. Only `us` measures elapsed GPU
+time for the whole pass. No extra waits or timestamps separate binning, loading, shading and resolve.
+
 ### Fragment specialisation decisions
 
 For a local diagnostic run, add `metal_passlog_spec=1` to an active `metal_passlog` process list.

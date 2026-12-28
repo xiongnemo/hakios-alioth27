@@ -230,7 +230,7 @@ public:
     void setProfileDraws(bool on) { profileDraws_ = on; }
     // The pass log lists programs without adding per-draw idle waits.
     // Start before recording, read after successful completion.
-    void enablePassLog(uint32_t width, uint32_t height, bool summary = false);
+    void enablePassLog(uint32_t width, uint32_t height, bool summary = false, bool cost = false);
     void logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const char*, void*), void* context) const;
     std::vector<DrawTime> drawTimes() const;
     // render::Options::gmem for this buffer's draws besides each draw's own (both must allow it): the C API's switch
@@ -351,7 +351,22 @@ private:
     void logJob(uint32_t minUs, int (*emit)(const char*, void*), void* context) const;
     uint32_t logWidth_ = 0, logHeight_ = 0;
     std::vector<PassDraw> logDraws_;
-    void recordPassDraw(const Program&, const RenderPass&, const Draw&);
+    // Only the explicit cost trace allocates these. No retained texture or program pointers.
+    struct PassCost {
+        static constexpr unsigned kTop = 3;
+        struct Ranked {
+            PassDraw draw;
+            uint64_t estimate;
+            unsigned inputs, ubwc, surfaces;
+        } top[kTop]{};
+        uint64_t pixels = 0, estimate = 0, inputs = 0, ubwc = 0, surfaces = 0;
+        unsigned kept = 0, attached = 0, compressed = 0, external = 0;
+        unsigned load = 0, store = 0, clear = 0, resolve = 0;
+        bool binned = false, conditional = false, continued = false;
+    };
+    bool logCost_ = false;
+    std::vector<PassCost> logCosts_;
+    void recordPassDraw(const Program&, const RenderPass&, const Draw&, const Bindings&, const Bindings&);
     bool profileDraws_ = false;
     std::vector<DrawTime> drawsProfiled_;
     uint32_t timedDraws_ = 0;   // (drawsProfiled_ with stamps: the next one's slot)
