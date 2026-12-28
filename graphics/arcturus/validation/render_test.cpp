@@ -5838,6 +5838,57 @@ TEST(an_occlusion_query_adds_the_draws_samples_to_its_word) {
     refusedWith(d, "a visibility result at offset 18446744073709551608: a multiple of 8 with its 8 bytes inside the 64-byte buffer");
 }
 
+// Apple3 counting queries. An encoder can set an offset once and draw several times into it. A blit between
+// encoders must see all the first encoder's writes before the second starts counting at the same offsets.
+// Exercise both pass policies: a query cannot be replayed once per tile, even if the pass began with queries off.
+TEST(counting_queries_in_two_encoders_share_the_buffer_but_not_the_totals) {
+    for (bool gmem : {false, true}) {
+        Rig r;
+        auto t = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        constexpr uint64_t size = 65536, last = size / 8 - 1;
+        constexpr uint64_t guard = 0xdeadbeefcafef00dull;
+        std::string why;
+        auto results = newBuffer(*r.gpu, size, &why);
+        auto snapshot = newBuffer(*r.gpu, size, &why);
+        CHECK(results && snapshot);
+        if (!results || !snapshot) return;
+        auto* after = static_cast<uint64_t*>(results->contents());
+        auto* before = static_cast<uint64_t*>(snapshot->contents());
+        for (uint64_t i = 0; i <= last; ++i) after[i] = guard;
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(gmem);
+        auto query = [&](uint64_t slot, uint32_t instances, bool reset) {
+            Draw d = wholeDraw(3);
+            d.instanceCount = instances;
+            d.visibility = results.get();
+            d.visibilityMode = 2;
+            d.visibilityOffset = slot * 8;
+            d.visibilityReset = reset;
+            CHECK(cb->draw(flatProgram(), pass, d, Bindings{}, Bindings{}));
+        };
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));  // disabled
+        query(0, 2, true);
+        query(0, 1, false);
+        query(last, 4, true);
+        CHECK(cb->copy(*results, 0, *snapshot, 0, size));
+        query(0, 1, true);
+        query(last, 5, true);
+        query(last, 2, false);
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));  // disabled
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(before[0], 9ull);   // the fake counts one sample per index and instance
+        CHECK_EQ(before[last], 12ull);
+        CHECK_EQ(after[0], 3ull);
+        CHECK_EQ(after[last], 21ull);
+        CHECK_EQ(before[1], guard);
+        CHECK_EQ(after[last - 1], guard);
+    }
+}
+
 // --- multisampling: a 4x target drawn into under the pass's count, cleared as its memory, resolved by the 2D engine -------
 
 namespace {
