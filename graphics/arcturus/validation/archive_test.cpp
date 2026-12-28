@@ -110,10 +110,11 @@ bool fileArchivesSupported() {
 unsigned requests;
 }  // namespace
 
-TEST(binary_archive_requires_one_named_A650_client) {
+TEST(binary_archive_requires_a_word_for_it_on_the_A650) {
     auto on = [](const char* args) { return hm_archive_requested(0x06050002u, "SystemCheck", args); };
     CHECK(on("a=1 metal_archive=SystemCheck b=2"));
-    for (const char* s : {"", "metal_archive", "metal_archive=", "metal_archive=1", "metal_archive=System",
+    CHECK(on("metal_archive=1"));    // every client
+    for (const char* s : {"", "metal_archive", "metal_archive=", "metal_archive=0", "metal_archive=System",
                           "metal_archive=Other", "metal_archive=SystemCheck metal_archive=SystemCheck"})
         CHECK(!on(s));
     CHECK(!hm_archive_requested(0x06030500u, "SystemCheck", "metal_archive=SystemCheck"));

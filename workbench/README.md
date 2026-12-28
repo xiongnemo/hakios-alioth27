@@ -389,7 +389,7 @@ and 16 MiB including the HMAC. On first save the client needs its own writable
 Library directory in HOME to keep a 0600 key outside the shader cache. Losing
 that key invalidates the files. Never package or export the key.
 
-Only `metal_archive=NAME` selects one process. Run the separate System Check
+`metal_archive=NAME` selects one process, `metal_archive=1` every one. Run the separate System Check
 cases `metal.binary.archive` and `metal.binary.archive.payload` with
 `metal_archive=SystemCheck` to check strict misses, ordinary fallback, a hit
 in the second archive, GPU readback and file refusal. These are Arcturus

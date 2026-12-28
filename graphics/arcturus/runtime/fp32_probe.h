@@ -139,28 +139,6 @@ hm_skip_import_992(size_t row, size_t planes, size_t plane, size_t width, size_t
 	       !(usage & ~(size_t)(1 | 2 | 4 | 16)); /* read, write, render target or pixel format view */
 }
 
-/* metal_archive=NAME enables the Arcturus binary archive for one A650 process. */
-static inline bool
-hm_archive_requested(uint32_t chip, const char *name, const char *args)
-{
-	const char *value;
-	size_t length;
-	return chip == 0x06050002u && hm_device_process(name) &&
-	       hm_device_option(args, "metal_archive", &value, &length) &&
-	       value && strlen(name) == length && !memcmp(value, name, length);
-}
-
-/* Opt in one process for independent Apple3 tests. No family claim, no wildcards. */
-static inline bool
-hm_apple3_requested(uint32_t chip, const char *name, const char *args)
-{
-	const char *value;
-	size_t length;
-	return chip == 0x06050002u && hm_device_process(name) &&
-	       hm_device_option(args, "metal_apple3", &value, &length) &&
-	       value && strlen(name) == length && !memcmp(value, name, length);
-}
-
 /* Additions to what an Apple2 device promises, checked on the A650 by System Check: on for every client. KEY=0 turns
  * one off, KEY=NAME leaves it to that client alone. A bare, empty or repeated key is a mistake and turns it off. */
 static inline bool
@@ -182,6 +160,20 @@ hm_metal_opt_in(uint32_t chip, const char *name, const char *args, const char *k
 	size_t length;
 	if (chip != 0x06050002u || !hm_device_process(name) || !hm_device_option(args, key, &value, &length) || !value) return false;
 	return (length == 1 && *value == '1') || (length == strlen(name) && !memcmp(value, name, length));
+}
+
+/* metal_archive: the Arcturus binary archive. */
+static inline bool
+hm_archive_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_metal_opt_in(chip, name, args, "metal_archive");
+}
+
+/* metal_apple3: what an Apple3 device can do beyond Apple2, without the claim to be one. */
+static inline bool
+hm_apple3_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_metal_opt_in(chip, name, args, "metal_apple3");
 }
 
 static inline bool

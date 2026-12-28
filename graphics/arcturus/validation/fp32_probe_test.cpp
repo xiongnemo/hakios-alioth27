@@ -141,16 +141,17 @@ TEST(compat_is_a_single_exact_icon_process_and_one_hex_byte) {
         CHECK(hm_compat_mask(id, name, bad) == -1);
 }
 
-TEST(apple3_experiments_select_exactly_one_process_on_alioth) {
+TEST(apple3_experiments_select_one_process_or_all_on_alioth) {
     auto on = [](const char *args) {
         return hm_apple3_requested(0x06050002u, "SystemCheck", args);
     };
     CHECK(on("a=0\tmetal_apple3=SystemCheck b=1"));
+    CHECK(on("metal_apple3=1"));     // every client
     CHECK(!hm_apple3_requested(0x06030500u, "SystemCheck", "metal_apple3=SystemCheck"));
     CHECK(!hm_apple3_requested(0x06050002u, nullptr, "metal_apple3=SystemCheck"));
     CHECK(!hm_apple3_requested(0x06050002u, "1", "metal_apple3=1"));
     CHECK(!on(nullptr));
-    for (auto args : {"", "metal_apple3=1", "metal_apple3=0", "metal_apple3", "metal_apple3=",
+    for (auto args : {"", "metal_apple3=0", "metal_apple3", "metal_apple3=",
                       "metal_apple3=System", "metal_apple3=SystemCheck2", "metal_apple3=systemcheck",
                       "metal_apple3=SystemCheck,SpringBoard", "other_metal_apple3=SystemCheck",
                       "metal_apple3=SystemCheck metal_apple3=0", "metal_apple3=SystemCheck metal_apple3=SystemCheck"})
