@@ -3210,6 +3210,15 @@ hakios_init(void)
 		 */
 		setenv("CA_DISABLE_DETACHED", "1", 0);
 		/*
+		 * No compressed framebuffers: the window server asks for one in the GPU's compressed form ('&BGA'), and what
+		 * MiniIOSurface makes is plain 'BGRA'. IOMFBDisplay::current_page_surface keeps a surface only when its format is
+		 * the one asked for, so every frame took a "new" one whose old content does not count, and the whole screen was
+		 * drawn for the smallest change. With the plain format asked for, only what changed is drawn: at rest, the Clock
+		 * icon's second hand on the home screen, 86 draws and 10 ms of the GPU a frame became 14 and 1 ms (12-28, A650).
+		 * caenv=CA_DISABLE_FRAMEBUFFER_COMPRESSION=0 asks for the compressed form again.
+		 */
+		setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 0);
+		/*
 		 * Boot-arg caenv=NAME=VALUE (as many as wanted): into the window server's environment, for
 		 * CoreAnimation's own switches (CA_LOG_TRIPLE_BUFFERING=1, CA_FORCE_DOUBLE_BUFFERING=1 ...).
 		 */
