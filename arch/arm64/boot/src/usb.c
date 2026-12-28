@@ -19,6 +19,7 @@ static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download
 static int download_ramdisk_append; /* ... "oem ramdisk append": after what is there (an image over 4 GB, in pieces) */
 static uint8_t *usb_rx_buf, *usb_tx_buf;
 static int usb_connected;
+static usb_device_descriptor_set usb_set;       /* (kept: usb_again() gives it to the firmware once more) */
 
 static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
 static const uint8_t usb_ss_dev_desc[18] = { 18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
@@ -60,7 +61,6 @@ usb_start(void)
 	static const efi_guid init_guid = QCOM_USB_INIT_EVENT_GUID;
 	static const void *cfg = usb_cfg_desc, *ss_cfg = usb_ss_cfg_desc;
 	static const void *strings[5] = { usb_str0, usb_str_mfr, usb_str_prod, usb_str_serial, usb_str_iface };
-	static usb_device_descriptor_set set;
 	void *event;
 
 	if (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, (void **)&USB))) {
@@ -75,15 +75,15 @@ usb_start(void)
 			return 0;
 		}
 	}
-	set.device_descriptor = usb_dev_desc;
-	set.descriptors = &cfg;
-	set.ss_device_descriptor = usb_ss_dev_desc;
-	set.ss_descriptors = &ss_cfg;
-	set.device_qualifier = usb_qualifier;
-	set.bos = usb_bos;
-	set.string_count = 5;
-	set.strings = strings;
-	efi_status s = USB->start_ex(&set);
+	usb_set.device_descriptor = usb_dev_desc;
+	usb_set.descriptors = &cfg;
+	usb_set.ss_device_descriptor = usb_ss_dev_desc;
+	usb_set.ss_descriptors = &ss_cfg;
+	usb_set.device_qualifier = usb_qualifier;
+	usb_set.bos = usb_bos;
+	usb_set.string_count = 5;
+	usb_set.strings = strings;
+	efi_status s = USB->start_ex(&usb_set);
 	if (EFI_ERROR(s)) {
 		print("usb: start failed %x\n", s);
 		return 0;
@@ -232,16 +232,42 @@ starts_with(const char *s, const char *prefix)
 static void fb_command(char *cmd);              /* (commands.c) */
 
 #define USB_RX_STALE    30      /* seconds a receive may wait with nothing from the host before it is given again */
+#define USB_AGAIN_MOST  5       /* the firmware's USB started again so many times in a run, 2, 4, 8 ... minutes apart */
+
+/*
+ * The firmware's USB device stopped and started: the host sees the phone go and come back. For a link nothing else has woken:
+ * with a kernel running, the host is what ends a run, and a phone nobody can talk to has to be switched off by hand.
+ */
+static void
+usb_again(void)
+{
+	efi_status s;
+
+	watch_stage(WATCH_USB_RX, 2);
+	USB->stop();
+	s = USB->start_ex(&usb_set);
+	usb_connected = 0;
+	print("usb: nothing from the host: started again (%x)\n", s);
+}
 
 /*
  * A kernel is running on another core and this one watches it: see whether the host has said
  * something meanwhile, without waiting for it to. This is how a run can be asked to end, and
  * the screen and the log be had while it lasts.
+ *
+ * A cable that moved (12-28, three times with the phone in the hand, never on the table): the interface was there, the host's
+ * writes were refused for ever, and the run could not be ended. The firmware may hold what it had before as still under way
+ * and refuse every receive after it, or have said "disconnected" and nothing since. So its word is not believed for ever:
+ * while no receive is with the controller one is tried once a second, after three refusals what is left on both endpoints is
+ * taken back, and one that has waited half a minute with nothing at all from the host is taken back and given again. Two
+ * minutes with none of it any use: the firmware's USB is started again.
  */
 static void
 usb_poll_command(void)
 {
 	static uint64_t usb_rx_since;   /* the receive for the next command was given to the controller, or tried */
+	static uint64_t heard;          /* the last command (or the first look) */
+	static uint32_t refused, again;
 	uint32_t msg = UsbDeviceEventNoEvent;
 	uint64_t size = 0, n, now, freq;
 	usb_device_event_data data;
@@ -250,30 +276,39 @@ usb_poll_command(void)
 	if (USB == NULL) {
 		return;         /* this run was not started over USB */
 	}
-	/*
-	 * A cable that moved: the firmware said "disconnected", the host has set the device up again since, and
-	 * nothing told this side (12-28, twice with the phone in the hand: the interface was there, no command was
-	 * ever taken again, and the run could not be ended from the host). So what the firmware last said is not
-	 * believed for ever: once a second the receive is tried all the same, and one that has waited half a minute
-	 * with nothing at all from the host is taken back and given again.
-	 */
 	now = READ_SYSREG(CNTVCT_EL0);
 	freq = READ_SYSREG(CNTFRQ_EL0);
+	if (heard == 0) {
+		heard = now;
+	}
+	if (again < USB_AGAIN_MOST && now - heard > (120ull << again) * freq) {
+		again++;
+		heard = now;
+		usb_rx_queued = 0;
+		refused = 0;
+		usb_again();
+	}
 	if (usb_rx_queued && now - usb_rx_since > USB_RX_STALE * freq) {
 		watch_stage(WATCH_USB_RX, 1);
 		usb_take_back(USB_EP_OUT);
 		usb_rx_queued = 0;
 	}
 	watch_stage(WATCH_USB_RX, 0);
-	if (!usb_rx_queued && (usb_connected || now - usb_rx_since > freq)) {
+	if (!usb_rx_queued && ((usb_connected && refused == 0) || now - usb_rx_since > freq)) {
 		usb_rx_since = now;
 		usb_rx_queued = !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf));
+		refused = usb_rx_queued ? 0 : refused + 1;
+		if (refused != 0 && refused % 3 == 0) {
+			usb_take_back(USB_EP_OUT);
+			usb_take_back(USB_EP_IN);
+		}
 	}
 	watch_stage(WATCH_USB_EVENT, 0);
 	USB->handle_event(&msg, &size, &data);
 	if (msg == UsbDeviceEventDeviceStateChange) {
 		usb_connected = (data.device_state == UsbDeviceStateConnected);
 		usb_rx_queued = 0;
+		refused = 0;            /* (whatever was refused before says nothing of the link there is now) */
 		return;
 	}
 	if (msg != UsbDeviceEventTransferNotification || data.transfer.endpoint_index != USB_EP_OUT) {
@@ -283,6 +318,8 @@ usb_poll_command(void)
 	if (data.transfer.status != UsbDeviceTransferStatusCompleteOK || data.transfer.bytes_completed == 0) {
 		return;
 	}
+	heard = now;
+	again = 0;
 	n = data.transfer.bytes_completed < sizeof(cmd) - 1 ? data.transfer.bytes_completed : sizeof(cmd) - 1;
 	memcpy(cmd, usb_rx_buf, (size_t)n);
 	cmd[n] = 0;

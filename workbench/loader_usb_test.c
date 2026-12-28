@@ -43,7 +43,9 @@ static struct { efi_status (*locate_protocol)(const void *, void *, void **); ef
 
 /* the controller: one transfer an endpoint, a list of what it has to say */
 static bool out_queued, in_queued, link_up = true, host_takes = true;
-static unsigned sends, aborts, answers;
+static bool holds_old;                  /* the controller holds a transfer of before for under way: no new one until it is taken back */
+static bool dead;                       /* ... or takes nothing at all until it is started again */
+static unsigned sends, aborts, answers, starts;
 static uint8_t *out_buffer;
 static struct { uint32_t event; usb_device_event_data data; } said[8];
 static unsigned said_n;
@@ -72,7 +74,7 @@ fake_send(uint8_t endpoint, uint64_t size, void *buffer)
 
 	now_us += 5;
 	sends++;
-	if (!link_up || *queued) {
+	if (!link_up || *queued || holds_old || dead) {
 		return EFI_ERROR_BIT | 6;       /* not ready */
 	}
 	*queued = true;
@@ -105,6 +107,9 @@ fake_abort(uint8_t endpoint)
 	bool *queued = endpoint == USB_EP_OUT ? &out_queued : &in_queued;
 
 	aborts++;
+	if (endpoint == USB_EP_OUT) {
+		holds_old = false;
+	}
 	if (*queued) {
 		*queued = false;
 		tell(UsbDeviceEventTransferNotification, 0, UsbDeviceTransferStatusCompleteOK + 1, endpoint, 0);
@@ -112,7 +117,21 @@ fake_abort(uint8_t endpoint)
 	return 0;
 }
 
-static usb_device_protocol controller = { .send = fake_send, .handle_event = fake_event, .abort_xfer = fake_abort };
+static efi_status fake_stop(void) { out_queued = in_queued = false; said_n = 0; return 0; }
+static efi_status
+fake_start(usb_device_descriptor_set *set)
+{
+	CHECK(set == &usb_set);
+	starts++;
+	dead = holds_old = false;
+	if (link_up) {
+		tell(UsbDeviceEventDeviceStateChange, UsbDeviceStateConnected, 0, 0, 0);
+	}
+	return 0;
+}
+
+static usb_device_protocol controller = { .send = fake_send, .handle_event = fake_event, .abort_xfer = fake_abort,
+	.stop = fake_stop, .start_ex = fake_start };
 
 static unsigned commands;
 static char last[128];
@@ -209,7 +228,8 @@ away(void)
 	unsigned before = sends;
 
 	watch(120000000);
-	CHECK(sends - before >= 100 && sends - before <= 125);
+	CHECK(sends - before >= 80 && sends - before <= 125);
+	CHECK(starts <= 1);
 	link_up = true;
 	tell(UsbDeviceEventDeviceStateChange, UsbDeviceStateConnected, 0, 0, 0);
 	watch(1000);
@@ -248,12 +268,71 @@ answer_not_taken(void)
 	CHECK(commands == 3 && answers == 2);
 }
 
+/* the cable moved so shortly that nothing was said, and the controller holds the old receive for under way */
+static void
+old_receive_held(void)
+{
+	start();
+	watch(1000);
+	out_queued = false;
+	holds_old = true;
+	watch(36000000);                        /* (half a minute until it is given again, then three refusals) */
+	CHECK(host("getvar:product"));
+	watch(10000);
+	CHECK(commands == 2 && answers == 2 && starts == 0);
+}
+
+/* ... and the same after a "disconnected": some seconds */
+static void
+old_receive_held_told(void)
+{
+	start();
+	watch(1000);
+	out_queued = false;
+	holds_old = true;
+	tell(UsbDeviceEventDeviceStateChange, UsbDeviceStateDisconnected, 0, 0, 0);
+	watch(5000000);
+	CHECK(host("getvar:product"));
+	CHECK(starts == 0);
+}
+
+/* nothing helps but a new start: within two minutes and a little */
+static void
+only_a_new_start(void)
+{
+	start();
+	watch(1000);
+	out_queued = false;
+	dead = true;
+	watch(125000000);
+	CHECK(starts == 1 && host("getvar:product"));
+	watch(10000);
+	CHECK(commands == 2 && answers == 2);
+}
+
+/* no cable for hours: started again a few times, further and further apart, then left alone */
+static void
+no_host_for_hours(void)
+{
+	start();
+	watch(1000);
+	link_up = out_queued = false;
+	tell(UsbDeviceEventDeviceStateChange, UsbDeviceStateDisconnected, 0, 0, 0);
+	for (unsigned i = 0; i < 180; i++) {
+		watch(1000000);
+		now_us += 59000000;
+	}
+	CHECK(starts == USB_AGAIN_MOST);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "plain", plain }, { "cable_moved", cable_moved }, { "away", away }, { "receive_forgotten", receive_forgotten },
-		{ "answer_not_taken", answer_not_taken },
+		{ "answer_not_taken", answer_not_taken }, { "old_receive_held", old_receive_held },
+		{ "old_receive_held_told", old_receive_held_told }, { "only_a_new_start", only_a_new_start },
+		{ "no_host_for_hours", no_host_for_hours },
 	};
 
 	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
