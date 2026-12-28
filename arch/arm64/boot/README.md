@@ -52,7 +52,6 @@ as when it was one file.
 | --- | --- |
 | `src/conventions.h` | What the boot shim, the packer and the kernel agree on with the loader. |
 | `src/xnu.h` | The kernel's own structures the loader fills in or reads. |
-| `src/alioth_tcs.c` | The K40's power-vote registers looked at, at the loader's two handoffs (`alioth_tcs=1`); reads only. |
 | `src/base.c` | The loader's globals, memory and strings. |
 | `src/console.c` | What the loader says, on the screen and into its log; the caches. |
 | `src/logstore.c` | The log kept across runs: a raw write to a partition (phone only). |
