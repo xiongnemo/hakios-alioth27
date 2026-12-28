@@ -72,6 +72,9 @@ bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count, bool compositor);
 extern uint32_t gpu_log;
+extern bool gpu_smmu_watching;
+void hakios_gpu_smmu_idle(void);
+void hakios_gpu_smmu_submit(uint32_t fence, int pid, const char *name, uint32_t peak_kb, bool surface);
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
@@ -408,6 +411,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
 	for (uint32_t iter = 0;; iter++) {
 		if (hakios_gpu_done(fence)) {
+			if (gpu_smmu_watching) hakios_gpu_smmu_idle();
 			if (iter != 0) {
 				gGPUStat.waits++;
 				gGPUStat.waiting += mach_absolute_time() - began;
@@ -2164,6 +2168,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
 	uint64_t began, nanos, again, held = 0;
 	const bool traceSwap = MiniIOSurfaceTracing();
+	uint64_t watchMax = 0;
+	bool watchSurface = false;
 	uint32_t heldSid = 0;
 	IOReturn ret = kIOReturnBadArgument;
 
@@ -2394,6 +2400,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		uint32_t flags = bos[i].flags;
 
 		if (b != NULL) {
+			if (gpu_smmu_watching) {
+				if (b->size > watchMax) watchMax = b->size;
+				watchSurface |= b->surface != NULL;
+			}
 			b->fence = request->fence;
 			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
 			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
@@ -2415,8 +2425,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			}
 		}
 	}
+	if (gpu_smmu_watching && request->fence) {
+		int caller = proc_selfpid();
+		hakios_gpu_smmu_submit(request->fence, caller, caller == fPid ? fName : "transferred",
+		    (uint32_t)(watchMax >> 10), watchSurface);
+	}
 	reap();
-	if (fSubmits++ < 4) {
+	if (fSubmits++ < 4 && !gpu_smmu_watching) {
 		/* (addresses and words are only set up to `count`: with no command buffer among the commands, the first would be stack garbage) */
 		IOLog("HakiosGPU: submission %u: %u command buffers, the first at %#llx, %u words\n", request->fence, count,
 		    count != 0 ? addresses[0] : 0ull, count != 0 ? words[0] : 0u);

@@ -1593,6 +1593,9 @@ smmu_context(const struct gpu_space *space)
 	return (smmu_pages + space->context) * smmu_page;
 }
 
+bool gpu_smmu_watching;
+static void cb_watch_exit(const char *phase);
+
 /* What a context has recorded of a request it could not serve. */
 static bool
 space_faulted(const struct gpu_space *space)
@@ -1601,6 +1604,11 @@ space_faulted(const struct gpu_space *space)
 
 	if ((status & SMMU_FSR_ALL) == 0) {             /* bits 10:9 only tell the format of the syndrome */
 		return false;
+	}
+	if (gpu_smmu_watching) {
+		hakios_say("gpu-smmu: status context=%u fsr=%#x syn=%#x\n",
+		    space->context, status, rd(smmu.base + context + SMMU_CB_FSYNR0));
+		return true;
 	}
 	printf("adreno: %u: THE SMMU REFUSED %s: status %#x, address %#llx, syndrome %#x\n", step, space->name, status,
 	    (uint64_t)rd(smmu.base + context + SMMU_CB_FAR + 4) << 32 | rd(smmu.base + context + SMMU_CB_FAR),
@@ -4545,6 +4553,7 @@ gpu_block_stop(void)
 	step = 0;
 	newest_step = ~0u;
 	if (!gx_exit_accessible()) return;
+	cb_watch_exit("stop");
 	if (gx_rest.phase == GX_SLEEP) gx_sleep_release();
 	if (core_runs && core_is_on && !gpu_gx_lost && (gx_rest.phase == GX_UP ||
 	    ((rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) &&
@@ -4563,6 +4572,7 @@ gpu_block_stop(void)
 		put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << 31);
 		core_is_on = false;
 	}
+	cb_watch_exit("pre-slumber");
 	if (gmu_talks && gx_rest.phase != GX_FAILED) {
 		hfi_send("\"slumber\"", HFI_PREPARE_SLUMBER, slumber, 3, NULL);
 		if (!wait_for(&gmu, GMU_AO_GPU_CX_BUSY_STATUS, 1u << 23, 0, 100)) {
@@ -4597,6 +4607,7 @@ gpu_block_stop(void)
 		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
 	}
 	rsc_awake = false;
+	cb_watch_exit("pre-context");
 	if (gmu_space_is_on) {
 		space_faulted(&gmu_space);
 		space_off(&gmu_space, GMU_MATCH);
@@ -4614,7 +4625,8 @@ gpu_block_stop(void)
 		second_stream_is_on = false;
 	}
 	if (core_space_is_on) {
-		space_faulted(&core_space);
+		if (gpu_smmu_watching) cb_watch_exit("pre-cb0");
+		else space_faulted(&core_space);
 		space_off(&core_space, CORE_MATCH);
 		if (kll_mair) {
 			vm_offset_t regno = smmu.base + smmu_context(&core_space) + SMMU_CB_MAIR1;
@@ -5338,6 +5350,121 @@ hakios_gpu_last(void)
 	return gpu_fence;
 }
 
+/*
+ * Boot-arg gpu_smmu_watch=1: alioth only, sample CB0 at quiet fence boundaries and normal shutdown.
+ * Never read FAR, never acknowledge a fault. All paths run under gGPULock or before
+ * publication. No extra wait, poll, callout or context switch. A sticky FSR brackets
+ * the first observation between clean samples, not a specific faulting instruction.
+ */
+static struct {
+	uint32_t clean, first, last, samples, fsr, peak_kb;
+	int first_pid, last_pid;
+	char first_name[32], last_name[32];
+	bool mixed, surface, have_clean, seen;
+} cbw;
+
+static void
+cb_watch_name(char *dst, const char *name)
+{
+	unsigned n = 0;
+	for (; name && n < sizeof(cbw.first_name) - 1 && name[n]; ++n) {
+		char c = name[n];
+		dst[n] = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+		    c == '.' || c == '-' ? c : '_';
+	}
+	if (!n) dst[n++] = '_';
+	dst[n] = 0;
+}
+
+/* Called once per accepted submission with the actual caller. A transferred
+ * connection still has its original owner's name, so report only the caller pid then. */
+void
+hakios_gpu_smmu_submit(uint32_t fence, int pid, const char *name, uint32_t peak_kb, bool surface)
+{
+	if (!gpu_smmu_watching || !fence || cbw.seen) return;
+	if (!cbw.first) {
+		cbw.first = fence;
+		cbw.first_pid = pid;
+		cb_watch_name(cbw.first_name, name);
+	}
+	cbw.last = fence;
+	cbw.last_pid = pid;
+	cb_watch_name(cbw.last_name, name);
+	cbw.mixed |= pid != cbw.first_pid || strcmp(cbw.first_name, cbw.last_name) != 0;
+	if (peak_kb > cbw.peak_kb) cbw.peak_kb = peak_kb;
+	cbw.surface |= surface;
+}
+
+static void
+cb_watch_read(const char *phase, bool report)
+{
+	const vm_offset_t cb = smmu.base + smmu_context(&core_space);
+	uint32_t status = rd(cb + SMMU_CB_FSR);
+	++cbw.samples;
+	if ((status & SMMU_FSR_ALL) && !cbw.seen) {
+		cbw.seen = true;
+		cbw.fsr = status;
+		hakios_say("gpu-smmu: first phase=%s fsr=%#x syn=%#x baseline=%u clean=%u sent=%u sample=%u\n",
+		    phase, status, rd(cb + SMMU_CB_FSYNR0), (unsigned)cbw.have_clean, cbw.clean, gpu_fence, cbw.samples);
+		hakios_say("gpu-smmu: from=%u %s[%d] to=%u %s[%d] mixed=%u peakKB=%u surface=%u\n",
+		    cbw.first, cbw.first ? cbw.first_name : "-", cbw.first_pid, cbw.last,
+		    cbw.last ? cbw.last_name : "-", cbw.last_pid, (unsigned)cbw.mixed, cbw.peak_kb, (unsigned)cbw.surface);
+	}
+	if (!(status & SMMU_FSR_ALL) && !cbw.seen) {
+		cbw.have_clean = true;
+		cbw.clean = gpu_fence;
+		cbw.first = cbw.last = cbw.peak_kb = 0;
+		cbw.first_pid = cbw.last_pid = 0;
+		cbw.mixed = cbw.surface = false;
+	}
+	if (report) hakios_say("gpu-smmu: %s sent=%u samples=%u fsr=%#x first_fsr=%#x\n",
+	    phase, gpu_fence, cbw.samples, status, cbw.fsr);
+}
+
+/* CX and its clocks remain reachable until space_off(CORE_MATCH).
+ * Later exit probes must never read GX or the vanished page tables. */
+static void
+cb_watch_exit(const char *phase)
+{
+	if (!gpu_smmu_watching) return;
+	if (core_stuck || gpu_gx_lost || !rest_cx_live()) {
+		hakios_say("gpu-smmu: %s skipped CX or stuck\n", phase);
+		return;
+	}
+	cb_watch_read(phase, true);
+}
+
+static void
+cb_watch_idle(const char *phase, uint32_t done, bool report)
+{
+	if (!gpu_smmu_watching || (!report && (cbw.seen || !cbw.first)) ||
+	    done != gpu_fence || ring_at != ring_sent || core_stuck || gpu_gx_lost ||
+	    gx_rest.phase != GX_UP || !core_is_on || !core_runs || !gpu.base || !rest_cx_live() ||
+	    !(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) ||
+	    (rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0) ||
+	    rd(gpu.base + CP_RB_RPTR) != ring_at || (rd(gpu.base + RBBM_STATUS) & ~1u) ||
+	    rd(gpu.base + CP_HW_FAULT)) return;
+	cb_watch_read(phase, report);
+}
+
+void
+hakios_gpu_smmu_idle(void)
+{
+	if (gpu_smmu_watching && !cbw.seen && cbw.first && gpu_kept && gx_rest.phase == GX_UP)
+		cb_watch_idle("wait", gpu_completed_fence(), false);
+}
+
+static void
+cb_watch_start(void)
+{
+	unsigned enabled = 0;
+	if (PE_parse_boot_argn("gpu_smmu_watch", &enabled, sizeof(enabled)) && enabled == 1 && kll_cx_layout()) {
+		gpu_smmu_watching = true;
+		cb_watch_idle("start", gpu_completed_fence(), true);
+		if (!cbw.samples) hakios_say("gpu-smmu: start skipped, no baseline\n");
+	}
+}
+
 /* The core is to write down what time it is: at one end of submission `fence`. */
 static void
 ring_time(uint32_t fence, uint32_t end)
@@ -5357,6 +5484,7 @@ gpu_times(void)
 
 	to_memory(core_scratch.memory, 4096);
 	done = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	if (gpu_smmu_watching) cb_watch_idle("idle", done, false);
 	if (done - gpu_timed > GPU_TIMES) {
 		rest_job(0, done - gpu_timed - GPU_TIMES);
 		gpu_timed = done - GPU_TIMES;           /* (the older ones have been written over) */
@@ -7020,6 +7148,7 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
 			/* before any client exists: gpu_address_span() must not change under a live buffer */
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
+			cb_watch_start();
 			if (!gx_rest_start()) {
 				/* A late slumber reply is possible. Publish nothing and
 				 * leave power alone until the normal return or panic. */

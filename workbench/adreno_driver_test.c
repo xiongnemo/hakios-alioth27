@@ -3017,12 +3017,107 @@ alioth_probe(void)
 #include "gpu_rest_policy.inc"
 #include "gpu_rest_cycle.inc"
 
+static unsigned watch_reads, watch_syn;
+static void
+watch_read(vm_offset_t addr)
+{
+	const vm_offset_t cb = SMMU + smmu_context(&core_space);
+	gx_model_read(addr);
+	if (addr == cb + SMMU_CB_FSR) watch_reads++;
+	if (addr == cb + SMMU_CB_FSYNR0) watch_syn++;
+	CHECK(addr != cb + SMMU_CB_FAR && addr != cb + SMMU_CB_FAR + 4, "never read the fault address");
+}
+static void
+watch_setup(void)
+{
+	gx_setup(true, false);
+	observe_read = watch_read;
+	const char *off[] = {"", "gpu_smmu_watch=0", "gpu_smmu_watch=2"};
+	for (unsigned i = 0; i < sizeof(off)/sizeof(*off); i++) {
+		boot_args = off[i];
+		cb_watch_start();
+		hakios_gpu_smmu_idle();
+	}
+	CHECK(!gpu_smmu_watching && !watch_reads, "off unless explicitly enabled");
+	boot_args = "gpu_smmu_watch=1";
+	*reg(SMMU + smmu_context(&core_space) + SMMU_CB_FSR) = 0x400;
+	cb_watch_start();
+	CHECK(gpu_smmu_watching && cbw.have_clean && cbw.clean == 41 && watch_reads == 1 &&
+	    !watch_syn && !cbw.seen, "format bits do not make a fault");
+}
+
+static void
+gpu_smmu_first(void)
+{
+	watch_setup();
+	const unsigned before = write_count;
+	const vm_offset_t cb = SMMU + smmu_context(&core_space);
+	*reg(cb + SMMU_CB_FSR) = 0x80000402;
+	*reg(cb + SMMU_CB_FSYNR0) = 0x13;
+	hakios_gpu_smmu_submit(++gpu_fence, 23, "SystemCheck", 55088, false);
+	hakios_gpu_smmu_idle();
+	*gx_done = gpu_fence;
+	*reg(GPUCC + GPUCC_SMMU_VOTE_CBCR) = CBCR_OFF;
+	hakios_gpu_smmu_idle();
+	*reg(GPUCC + GPUCC_SMMU_VOTE_CBCR) = CBCR_ENABLE;
+	*reg(gpu.base + CP_RB_RPTR) = 0;
+	hakios_gpu_smmu_idle();
+	*reg(gpu.base + CP_RB_RPTR) = ring_at;
+	*reg(gpu.base + RBBM_STATUS) = 2;
+	hakios_gpu_smmu_idle();
+	*reg(gpu.base + RBBM_STATUS) = 1;
+	CHECK(watch_reads == 1, "no speculative read without completion, clocks, ring or idle");
+	gpu_times();
+	CHECK(watch_reads == 2 && watch_syn == 1 && cbw.seen && logged("first phase=idle fsr=0x80000402 syn=0x13") &&
+	    logged("clean=41 sent=42") && logged("from=42 SystemCheck[23] to=42 SystemCheck[23] mixed=0 peakKB=55088 surface=0"),
+	    "a single candidate and its window");
+	hakios_gpu_smmu_submit(++gpu_fence, 24, "other", 3, true);
+	*gx_done = gpu_fence;
+	hakios_gpu_smmu_idle();
+	CHECK(watch_reads == 2 && cbw.last == 42 && cbw.fsr == 0x80000402, "sticky sample not reattributed");
+	CHECK(space_faulted(&core_space) && watch_syn == 2 && !logged("THE SMMU REFUSED"), "existing logger omits FAR too");
+	CHECK(write_count == before && *reg(cb + SMMU_CB_FSR) == 0x80000402, "never acknowledge or write");
+}
+
+static void
+gpu_smmu_mixed(void)
+{
+	watch_setup();
+	hakios_gpu_smmu_submit(++gpu_fence, 32, "render", 1024, true);
+	*gx_done = gpu_fence;
+	hakios_gpu_smmu_idle();
+	CHECK(cbw.clean == 42 && watch_reads == 2 && !cbw.first, "clean interval advances");
+	hakios_gpu_smmu_submit(++gpu_fence, 32, "render\n!", 64, false);
+	hakios_gpu_smmu_submit(++gpu_fence, 33, "transferred", 16, true);
+	*gx_done = gpu_fence;
+	*reg(SMMU + smmu_context(&core_space) + SMMU_CB_FSR) = 2;
+	hakios_gpu_smmu_idle();
+	CHECK(logged("from=43 render__[32] to=44 transferred[33] mixed=1 peakKB=64 surface=1"),
+	    "multiple candidates are not assigned to a single client");
+}
+
+static void
+gpu_smmu_exit(void)
+{
+	watch_setup();
+	hakios_gpu_stop();
+	CHECK(logged("gpu-smmu: stop sent=41") && logged("gpu-smmu: pre-slumber sent=41") &&
+	    logged("gpu-smmu: pre-context sent=41") && logged("gpu-smmu: pre-cb0 sent=41") &&
+	    !cbw.seen && !core_space_is_on, "sample before shutdown transitions and both contexts");
+	unsigned n = watch_reads;
+	hakios_gpu_smmu_idle();
+	cb_watch_exit("off");
+	CHECK(n == watch_reads && !watch_syn, "no register reads of a dead bank");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		GPU_REST_POLICY_SCENARIOS
 		GPU_REST_CYCLE_SCENARIOS
+		{ "gpu_smmu_first", gpu_smmu_first }, { "gpu_smmu_mixed", gpu_smmu_mixed },
+		{ "gpu_smmu_exit", gpu_smmu_exit },
 		{ "gpu_rest_hfi_ok", gpu_rest_hfi_ok },
 		{ "gpu_rest_hfi_state", gpu_rest_hfi_state },
 		{ "gpu_rest_hfi_rsc", gpu_rest_hfi_rsc },
