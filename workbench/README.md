@@ -267,3 +267,6 @@ the sysmem fallback. The case is a packet/model check and does not claim that a 
 pixels. The System Check source cases for build 80 live in the separate System Check checkout.
 `metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the
 `metal_nocopy_tex=SystemCheck` option.
+The same render suite runs `apple3_high_texture_slots_keep_samplers_and_buffers_separate`,
+checking slots 16 and 30 in both stages against sampler 15 and 31 buffer descriptors, the compact
+layout's refusal, and the high-slot bounds with the A650 Apple3 trial enabled.

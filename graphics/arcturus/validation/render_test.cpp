@@ -3985,6 +3985,84 @@ TEST(a_compressed_texture_is_copied_in_before_a_draw_samples_it_after_its_rows_c
     if (r.fake->stats().faults) std::printf("       %s\n", r.fake->stats().lastFault.c_str());
 }
 
+TEST(apple3_high_texture_slots_keep_samplers_and_buffers_separate) {
+    using namespace a6xx;
+    if (kChipId != 0x06050002u) return;
+    Rig r;
+    auto t = target(r), a = target(r, 4, 4, kTextureUsageRead), b = target(r, 8, 8, kTextureUsageRead);
+    Sampler smp = nearestClamp();
+    RenderPass pass;
+    pass.color0 = t.get();
+    const Draw d = wholeDraw(6);
+    const bool saved = compilerSetApple3(false);
+    for (const auto& [v, f] : {std::pair{16u, 0u}, {0u, 30u}, {30u, 30u}}) {
+        Program p = texProgram();
+        p.vs = kernels::tri_vtex_vs_air;
+        // This test checks the packet's descriptor ranges, not shader execution.
+        p.vs.k.numIbos = p.vs.k.numSsbos = 31;
+        auto bind = [&](Stage& s, const Texture* tex, unsigned slot, Bindings& bound) {
+            if (slot) {
+                s.k.textures[slot] = s.k.textures[0];
+                s.k.textures[0] = {};
+            }
+            s.k.numTextureSlots = slot + 1;
+            s.k.numSamp = std::max(slot + 1, 16u);
+            s.k.samplerMask = 1u << 15;
+            bound.textures.resize(slot + 1);
+            bound.textures[slot] = tex;
+            bound.samplers.resize(16);
+            bound.samplers[15] = &smp;
+        };
+        Bindings vb, fb;
+        std::string why;
+        const auto scratch = newBuffer(*r.gpu, 256, &why);
+        CHECK(scratch);
+        if (!scratch) continue;
+        vb.buffers.assign(31, Binding{scratch.get(), 0});
+        bind(p.vs, a.get(), v, vb);
+        bind(p.fs, b.get(), f, fb);
+        p.fs.prefetch[0].texId = f;
+        p.fs.prefetch[0].sampId = 15;
+        compilerSetApple3(false);
+        CHECK(!Encoded(r, p, pass, d, {}, vb, fb).ok);
+        compilerSetApple3(true);
+        Encoded e(r, p, pass, d, {}, vb, fb);
+        if (!e.ok) std::printf("wide: %s\n", e.error.c_str());
+        CHECK(e.ok);
+        if (!e.ok) continue;
+        auto baseOf = [&](uint32_t reg) {
+            return (uint64_t(e.reg(reg)) | (uint64_t(e.reg(reg + 1)) << 32)) - e.table->gpuAddress();
+        };
+        const uint64_t ft = baseOf(REG_A6XX_SP_FS_TEX_CONST), fs = baseOf(REG_A6XX_SP_FS_TEX_SAMP);
+        const uint64_t vt = baseOf(REG_A6XX_SP_VS_TEX_CONST), vs = baseOf(REG_A6XX_SP_VS_TEX_SAMP);
+        CHECK(ft >= render::kTableVsAt + 31*64 && ft + (f+1)*64 <= fs && fs+16*16 <= vt);
+        CHECK(vt + (v+1)*64 <= vs && vs+16*16 <= render::kTableBytes);
+        CHECK_EQ(e.reg(REG_A6XX_SP_FS_TEX_COUNT), f+1);
+        CHECK_EQ(e.reg(REG_A6XX_SP_VS_TEX_COUNT), v+1);
+        if (ft > render::kTableBytes - (f+1)*64 || vt > render::kTableBytes - (v+1)*64 ||
+            vs > render::kTableBytes-16*16 || fs > render::kTableBytes-16*16) continue;
+        CHECK(memcmp(e.tableWords() + ft/4 + 16*f, b->sampledDescriptor().dword, 64) == 0);
+        CHECK(memcmp(e.tableWords() + vt/4 + 16*v, a->sampledDescriptor().dword, 64) == 0);
+        CHECK(memcmp(e.tableWords() + fs/4 + 4*15, smp.words, 16) == 0);
+        CHECK(memcmp(e.tableWords() + vs/4 + 4*15, smp.words, 16) == 0);
+        const uint32_t zero[16] = {};
+        if (f) CHECK(memcmp(e.tableWords() + ft/4, zero, 64) == 0);
+        if (v) CHECK(memcmp(e.tableWords() + vt/4, zero, 64) == 0);
+        const TexConst last = bufferIbo(scratch->gpuAddress(), uint32_t(scratch->length()/4));
+        CHECK(memcmp(e.tableWords() + render::kTableVsAt/4 + 30*16, last.dword, 64) == 0);
+        CHECK_EQ(Raw(r).submit(e.stream.words()), 0);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        if (r.fake->stats().faults) std::printf("wide: %s\n", r.fake->stats().lastFault.c_str());
+        auto invalid = p;
+        invalid.fs.k.numTextureSlots = 32;
+        CHECK(!Encoded(r, invalid, pass, d, {}, vb, fb).ok);
+        invalid = p;
+        invalid.vs.k.samplerMask = 1u << 16;
+        CHECK(!Encoded(r, invalid, pass, d, {}, vb, fb).ok);
+    }
+    compilerSetApple3(saved);
+}
+
 TEST(a_draw_samples_a_texture_through_the_fs_prefetch) {
     using namespace a6xx;
     Rig r;
