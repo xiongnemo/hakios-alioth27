@@ -4602,6 +4602,7 @@ bool CommandBuffer::freshen(const Bindings& b, const render::Options& options) {
 }
 
 bool CommandBuffer::resolveDepthSample0(const Texture& src, const Texture& dst) {
+    if (!error_.empty()) return false;
     if (src.buffer() == dst.buffer()) return fail("a depth resolve cannot overwrite its source");
     const render::BlitRect all{0, 0, src.width(), src.height()};
     return blitInto(src, 0, all, dst, 0, all, false, {}, render::BlitPlane::kDepthSample0);

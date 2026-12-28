@@ -274,3 +274,44 @@ TEST(depth_extrema_draw_on_the_parent_after_clear_and_keep_both_targets) {
     arcturus_engine_queue_free(queue);
     arcturus_engine_close(device);
 }
+
+TEST(depth_reduction_never_reads_a_skipped_clear_even_in_a_parallel_child) {
+    auto* device = arcturus_engine_open_fake();
+    arcturus_engine_device_set_apple3(device, 1);
+    auto* src = arcturus_engine_texture_new_multisample(device, 252, 64, 64, 2, 4);
+    auto* dst = arcturus_engine_texture_new(device, 2, 252, 64, 64, 4);
+    CHECK(src && dst);
+    for (int deferred : {0, 1}) {
+        auto* queue = arcturus_engine_queue_new(device);
+        arcturus_engine_queue_set_deferred(queue, deferred);
+        for (int parallel : {0, 1}) for (int resolve : {0, 1}) {
+            auto* cb = arcturus_engine_cb_new(queue);
+            auto* first = parallel ? arcturus_engine_cb_new(queue) : cb;
+            arcturus_engine_cb_skip_refused(cb, 1);
+            arcturus_engine_cb_skip_refused(first, 1);
+            arcturus_engine_render_pass pass{};
+            pass.depth = src;
+            pass.depth_load_action = 2;
+            pass.depth_store_action = 1;
+            pass.depth_resolve = resolve;
+            pass.clear_depth = 2.0;
+            arcturus_engine_cb_clear(first, &pass);
+            if (parallel) {
+                CHECK_EQ(arcturus_engine_cb_append(cb, first), resolve ? -1 : 0);
+                arcturus_engine_cb_free(first);
+            }
+            CHECK_EQ(arcturus_engine_cb_error(cb)[0] != 0, resolve != 0);
+            if (resolve) {
+                CHECK_EQ(arcturus_engine_cb_resolve_depth_sample0(cb, src, dst), -1);
+                unsigned copies = 0;
+                arcturus_engine_cb_counts(cb, nullptr, nullptr, nullptr, &copies, nullptr);
+                CHECK_EQ(copies, 0u);
+            }
+            arcturus_engine_cb_free(cb);
+        }
+        arcturus_engine_queue_free(queue);
+    }
+    arcturus_engine_texture_free(src);
+    arcturus_engine_texture_free(dst);
+    arcturus_engine_close(device);
+}

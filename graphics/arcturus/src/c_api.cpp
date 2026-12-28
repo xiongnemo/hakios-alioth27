@@ -249,10 +249,16 @@ struct PassCopy {
     const arcturus_engine_render_pass* get() const { return given ? &pass : nullptr; }
 };
 // a draw done on the queue's thread is refused there: what the caller would have done with a refusal, done there
-void refusedThere(arcturus_engine_cb* cb, int r) {
+// Deferred recording has already consumed the load action on the caller's
+// thread. A skipped first draw cannot leave an old depth image for a resolve.
+static bool requiredDepthClear(const arcturus_engine_render_pass* pass) {
+    return pass && pass->depth_resolve && pass->depth_load_action == 2;
+}
+void refusedThere(arcturus_engine_cb* cb, const arcturus_engine_render_pass* pass, int r) {
     if (r == 0) return;
     std::fprintf(stderr, "ArcturusEngine: refused (deferred): %s\n", lastError.c_str());
-    cb->cb->refuseWork(lastError);
+    if (requiredDepthClear(pass)) cb->cb->refuse(lastError);
+    else cb->cb->refuseWork(lastError);
 }
 }  // namespace
 
@@ -2226,7 +2232,7 @@ int arcturus_engine_cb_draw2(arcturus_engine_cb* cb, arcturus_engine_program* p,
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         cb->deferrer->post(cb->pending, [=] {
-            refusedThere(cb, arcturus_engine_cb_draw2(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
+            refusedThere(cb, c->pass.get(), arcturus_engine_cb_draw2(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
                                                    c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(), fsTextureCount,
                                                    c->fsSamplers.get(), fsSamplerCount));
         });
@@ -2246,7 +2252,7 @@ int arcturus_engine_cb_draw3(arcturus_engine_cb* cb, arcturus_engine_program* p,
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         cb->deferrer->post(cb->pending, [=] {
-            refusedThere(cb, arcturus_engine_cb_draw3(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
+            refusedThere(cb, c->pass.get(), arcturus_engine_cb_draw3(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
                                                    baseInstance, c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(),
                                                    fsTextureCount, c->fsSamplers.get(), fsSamplerCount));
         });
@@ -2274,7 +2280,7 @@ int arcturus_engine_cb_draw_indexed(arcturus_engine_cb* cb, arcturus_engine_prog
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         c->index = *indexBuffer;
         cb->deferrer->post(cb->pending, [=] {
-            refusedThere(cb, arcturus_engine_cb_draw_indexed(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, indexCount, indexType, &c->index,
+            refusedThere(cb, c->pass.get(), arcturus_engine_cb_draw_indexed(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, indexCount, indexType, &c->index,
                                                           indexOffset, instanceCount, baseVertex, baseInstance, c->vs.get(), c->vso(), vsCount,
                                                           c->fs.get(), c->fso(), fsCount, c->fsTextures.get(), fsTextureCount, c->fsSamplers.get(),
                                                           fsSamplerCount));
@@ -2311,10 +2317,11 @@ int arcturus_engine_cb_clear(arcturus_engine_cb* cb, const struct arcturus_engin
     if (deferring(cb)) {
         auto c = std::make_shared<PassCopy>();
         c->take(pass);
-        cb->deferrer->post(cb->pending, [cb, c] { refusedThere(cb, arcturus_engine_cb_clear(cb, c->get())); });
+        cb->deferrer->post(cb->pending, [cb, c] { refusedThere(cb, c->get(), arcturus_engine_cb_clear(cb, c->get())); });
         return 0;
     }
     if (!cb->cb->clear(passOf(pass))) {
+        if (requiredDepthClear(pass) && cb->cb->error().empty()) cb->cb->refuse(cb->cb->lastSkipped());
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }

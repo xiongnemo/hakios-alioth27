@@ -537,6 +537,7 @@ struct arcturus_engine_render_pass {
 		uint16_t allow_signed_base;          /* opt in to signed direct indexed draws */
 		uint16_t strides[31];                 /* by buffer, zero if unspecified. A UINT32_MAX layout consumes one. */
 	} vertex;
+	unsigned depth_resolve;   /* the parent will read the stored samples, including a parallel child's Clear */
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,

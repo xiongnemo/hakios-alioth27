@@ -8689,7 +8689,10 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, id device, struct arcturus_engin
 		snprintf(why, size, "the pass descriptor is %s, not an MTLRenderPassDescriptor", d != nil ? class_getName(object_getClass(d)) : "nil");
 		return NO;
 	}
-	if (hm_needs_depth_resolve([d depthAttachment]) && !hm_check_depth_resolve(d, device, why, size)) return NO;
+	if (hm_needs_depth_resolve([d depthAttachment])) {
+		if (!hm_check_depth_resolve(d, device, why, size)) return NO;
+		pass->depth_resolve = 1;
+	}
 	c0 = [[d colorAttachments] objectAtIndexedSubscript:0];
 	t0 = c0 != nil ? [c0 texture] : nil;   /* nil: a pass of depth alone, or one whose first target is a later index */
 	/* the targets past 0, read as attachment 0 is (arcturus-engine draws into the ones the function writes and clears the
