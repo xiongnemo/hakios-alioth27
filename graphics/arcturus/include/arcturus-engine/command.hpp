@@ -37,6 +37,15 @@ class Texture;
 
 // GPU-written ICBs retain one real index stream for their lifetime.
 // Only CPU state can name or replace an allocation used by CP_DRAW.
+struct IcbSlotSource {
+    std::shared_ptr<Buffer> buffer;
+    uint64_t offset;
+    unsigned index;
+    bool fragment;
+    bool sameKey(const IcbSlotSource& b) const { return index == b.index && fragment == b.fragment; }
+    bool sameValue(const IcbSlotSource& b) const { return buffer == b.buffer && offset == b.offset; }
+};
+
 struct IcbIndexSource {
     std::shared_ptr<Buffer> buffer;
     uint64_t offset = 0;
@@ -55,6 +64,10 @@ public:
     }
     // Set before the argument encoder exposes the ICB. Rebinding a
     // different stream requires another ICB, even after a slot reset.
+    bool prepareSlotCommands(unsigned primary, unsigned fragment);
+    bool bindSlots(const std::vector<IcbBindingSpec>& specs, const std::vector<Binding>& sets);
+    bool slotBindings(unsigned slot, std::vector<IcbSlotSource>& out) const;
+    void resetSlots(unsigned first, unsigned count);
     bool prepareIndexedCommands();
     bool bindIndexStream(const Binding& binding, unsigned width);
     IcbIndexSource indexStream() const;
@@ -80,6 +93,13 @@ private:
         IcbIndexSource stream;
     };
     std::unique_ptr<IndexLock> indices_;
+    struct SlotTable {
+        std::mutex lock;
+        unsigned primary, fragment;
+        bool compute;
+        std::vector<std::vector<IcbSlotSource>> items;
+    };
+    std::unique_ptr<SlotTable> slots_;
     std::unique_ptr<Bo> bo_;
     uint64_t length_;
     std::function<void()> released_;

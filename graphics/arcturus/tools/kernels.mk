@@ -126,6 +126,7 @@ DRIVER_LL       += tools/kernels/apple3_patch_layout.ll
 DRIVER_LL       += tools/kernels/tri_gather_shadow_fs.ll
 DRIVER_LL       += tools/kernels/gpu_icb_draw.ll tools/kernels/gpu_icb_groups.ll
 DRIVER_LL       += tools/kernels/gpu_icb_index16.ll tools/kernels/gpu_icb_index32.ll
+DRIVER_LL       += tools/kernels/gpu_icb_slots.ll tools/kernels/gpu_icb_stride.ll
 DRIVER_LL       += tools/kernels/tri_over83_fs.ll
 KERNEL_AIR_FIXTURES = $(patsubst tools/kernels/%.ll,validation/fixtures/%_air.hpp,$(filter-out $(LINK_SCOPE_LL) $(DRIVER_LL),$(KERNEL_LL)))
 

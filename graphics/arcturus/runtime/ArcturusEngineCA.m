@@ -11962,8 +11962,19 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
  * would change the contents before the corresponding GPU operation runs. */
 - (void)hm_resetCommandsInBuffer:(id)buffer withRange:(NSRange)range
 {
-	(void)buffer; (void)range;
-	arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer], "blit reset of an indirect command buffer");
+	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
+	ArcturusIndirectBuffer *icb = buffer;
+	uint64_t start, length;
+	if (!hm_icb_gpu || ![buffer isKindOfClass:[ArcturusIndirectBuffer class]] ||
+	    icb->_owner != [self device] || !hm_icb_reset_span(icb->_layout.count, range.location,
+	        range.length, &start, &length) || !hm_icb_storage(icb,[self device])) {
+		arcturus_engine_cb_fail(cb, "blit reset needs GPU ICB storage and a valid range");
+		return;
+	}
+	/* Retain the resource plan. A previously recorded dispatch may still
+	 * refer to it. Only the GPU clears the selected records in this CB. */
+	if (length && arcturus_engine_cb_fill(cb,[(ArcturusBuffer *)icb->_encoded hakiosBuffer], start,length,0))
+		arcturus_engine_cb_fail(cb, "could not encode the ICB slot reset");
 }
 - (void)hm_copyIndirectCommandBuffer:(id)src sourceRange:(NSRange)range destination:(id)dst destinationIndex:(NSUInteger)i
 {
@@ -12352,9 +12363,10 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 		range = NSMakeRange(0,[(ArcturusIndirectBuffer *)buffer size]);
 		slots = __builtin_alloca(sizeof(*slots)*HM_ICB_SLOTS);
 	}
+	struct hm_icb_rebind rebound = {0};
 	if (hm_icb_replay_encoded(buffer, (id)_commandBuffer, self, _pipeline, YES, range,
-	                          gpuRange, at, NO, _refused, cb)) return;
-	NSArray *commands = hm_icb_commands(buffer, range, [self device], YES, _pipeline, cb, slots);
+	                          gpuRange, at, &rebound, _refused, cb)) return;
+	NSArray *commands = rebound.commands ?: hm_icb_commands(buffer, range, [self device], YES, _pipeline, cb, slots);
 	if (![commands count]) return;
 	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&
 	    (!hm_icb_inherited(_buffers, _offsets, _highest, [self device], YES))) {
@@ -12381,7 +12393,7 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	memcpy(buffers, _buffers, sizeof(buffers));
 	memcpy(offsets, _offsets, sizeof(offsets));
 	memcpy(lengths, _threadgroupLengths, sizeof(lengths));
-	id args = gpuRange ? hm_icb_arguments(buffer, commands, slots, YES, (id)_commandBuffer, gpuRange, at, cb) : nil;
+	id args = rebound.args ?: (gpuRange ? hm_icb_arguments(buffer, commands, slots, YES, (id)_commandBuffer, gpuRange, at, cb) : nil);
 	if (gpuRange && !args) return;
 	NSUInteger record = 0;
 	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
@@ -12395,7 +12407,7 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 			}
 			memcpy(_threadgroupLengths, cmd->_lengths, sizeof(_threadgroupLengths));
 			_threadgroupLength = _threadgroupLengths[0];
-			if (args) [self dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:32*record++ threadsPerThreadgroup:cmd->_group];
+			if (args) [self dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:(rebound.args ? cmd->_gpuAt : 32*record++) threadsPerThreadgroup:cmd->_group];
 			else [self hakiosDispatch:cmd->_grid indirect:nil offset:0 threads:cmd->_group gridInThreads:cmd->_threads];
 		} @finally {
 			_pipeline = pipeline;
@@ -14865,9 +14877,22 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		range = NSMakeRange(0,[(ArcturusIndirectBuffer *)buffer size]);
 		slots = __builtin_alloca(sizeof(*slots)*HM_ICB_SLOTS);
 	}
+	if (gpuRange && _shotDrawn) {
+		BOOL complex = !_pass.color0 || _pass.depth || _pass.stencil || _pass.visibility ||
+		    _pass.resolve[0] || _resolving[0];
+		for (unsigned i = 0; i < 7; ++i) complex |= _pass.more[i].texture != NULL;
+		id<MTLTexture> color = (id)_colorTexture;
+		if (!hm_icb_can_split(_sub != NULL,complex,(unsigned)color.sampleCount,
+		    color.storageMode == MTLStorageModeMemoryless,_pass.load_action,_pass.store_action)) {
+			arcturus_engine_cb_fail(cb,"GPU selection after a draw needs one reloadable stored colour");
+			return;
+		}
+		HM_ONCE("metal-icb-gpu: resume stored colour after range filter\n");
+	}
+	struct hm_icb_rebind rebound = {0};
 	if (hm_icb_replay_encoded(buffer, (id)_commandBuffer, self, _pipeline, NO, range,
-	                          gpuRange, at, _shotDrawn != 0, _refused, cb)) return;
-	NSArray *commands = hm_icb_commands(buffer, range, [self device], NO, _pipeline, cb, slots);
+	                          gpuRange, at, &rebound, _refused, cb)) return;
+	NSArray *commands = rebound.commands ?: hm_icb_commands(buffer, range, [self device], NO, _pipeline, cb, slots);
 	if (![commands count]) return;
 	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&
 	    (!hm_icb_inherited(_vsBuffers, _vsOffsets, _vsHighest, [self device], NO) ||
@@ -14903,11 +14928,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	memcpy(vo, _vsOffsets, sizeof(vo));
 	memcpy(fo, _fsOffsets, sizeof(fo));
 	memcpy(strides, _pass.vertex.strides, sizeof(strides));
-	if (gpuRange && _shotDrawn) {
-		arcturus_engine_cb_fail(cb,"a GPU ICB range must precede other draws in its render encoder");
-		return;
-	}
-	id args = gpuRange ? hm_icb_arguments(buffer, commands, slots, NO, (id)_commandBuffer, gpuRange, at, cb) : nil;
+	id args = rebound.args ?: (gpuRange ? hm_icb_arguments(buffer, commands, slots, NO, (id)_commandBuffer, gpuRange, at, cb) : nil);
 	if (gpuRange && !args) return;
 	NSUInteger record = 0;
 	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
@@ -14933,9 +14954,9 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 			if (inherit) memcpy(_pass.vertex.strides, strides, sizeof(strides));
 			if (args && cmd->_indexBuffer) {
 				[self drawIndexedPrimitives:cmd->_primitive indexType:cmd->_indexType indexBuffer:cmd->_indexBuffer
-				     indexBufferOffset:cmd->_indexOffset indirectBuffer:args indirectBufferOffset:32*record++];
+				     indexBufferOffset:cmd->_indexOffset indirectBuffer:args indirectBufferOffset:(rebound.args ? cmd->_gpuAt : 32*record++)];
 			} else if (args) {
-				[self drawPrimitives:cmd->_primitive indirectBuffer:args indirectBufferOffset:32*record++];
+				[self drawPrimitives:cmd->_primitive indirectBuffer:args indirectBufferOffset:(rebound.args ? cmd->_gpuAt : 32*record++)];
 			} else if (cmd->_indexBuffer) {
 				[self drawIndexedPrimitives:cmd->_primitive indexCount:cmd->_count indexType:cmd->_indexType
 				    indexBuffer:cmd->_indexBuffer indexBufferOffset:cmd->_indexOffset instanceCount:cmd->_instances

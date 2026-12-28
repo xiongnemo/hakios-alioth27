@@ -5974,6 +5974,104 @@ shorten_index_math(nir_builder *b, nir_alu_instr *alu, void *unused)
  * and bindings, so no application pointer enters the command stream. */
 static nir_block *target_block(struct air_ctx *c);
 
+/* Keep slot resources host-owned. The encoding shader only writes counts
+ * and offsets into the existing 64 byte record. Accept a pointer when the
+ * CPU can compute exactly the same binding from a slot number, including
+ * for records after holes. Reject data-dependent pointers and truncation. */
+static bool
+icb_affine(nir_def *v, nir_def *slot, unsigned budget, uint32_t *base, uint32_t *stride)
+{
+   if (!budget || !v || v->num_components != 1 || v->bit_size < 32)
+      return false;
+   if (nir_src_is_const(nir_src_for_ssa(v))) {
+      uint64_t n = nir_src_as_uint(nir_src_for_ssa(v));
+      if (n > UINT32_MAX)
+         return false;
+      *base = n;
+      *stride = 0;
+      return true;
+   }
+   if (v == slot) {
+      *base = 0;
+      *stride = 1;
+      return true;
+   }
+   if (v->parent_instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *a = nir_instr_as_alu(v->parent_instr);
+   if (a->src[0].swizzle[0])
+      return false;
+   if (a->op == nir_op_mov || a->op == nir_op_u2u32 || a->op == nir_op_u2u64 ||
+       a->op == nir_op_i2i32 || a->op == nir_op_i2i64)
+      return icb_affine(a->src[0].src.ssa, slot, budget-1, base, stride);
+   if ((a->op != nir_op_imul && a->op != nir_op_iadd && a->op != nir_op_ishl) ||
+       a->src[1].swizzle[0])
+      return false;
+   uint32_t x, y, dx, dy;
+   if (!icb_affine(a->src[0].src.ssa, slot, budget-1, &x, &dx) ||
+       !icb_affine(a->src[1].src.ssa, slot, budget-1, &y, &dy))
+      return false;
+   if (a->op == nir_op_ishl) {
+      if (dy || y >= 32)
+         return false;
+      y = 1u << y;
+   }
+   if (a->op != nir_op_iadd && dx && dy)
+      return false;
+   uint64_t p = a->op == nir_op_iadd ? (uint64_t)x+y : (uint64_t)x*y;
+   uint64_t q = a->op == nir_op_iadd ? (uint64_t)dx+dy : (uint64_t)x*dy+(uint64_t)y*dx;
+   if (p > UINT32_MAX || q > UINT32_MAX)
+      return false;
+   *base = p;
+   *stride = q;
+   return true;
+}
+
+static bool
+encode_icb_binding(struct air_ctx *c, const struct air_inst *in, const char *name,
+                   struct air_val *handle, unsigned stage)
+{
+   const unsigned n = in->num_operands;
+   uint64_t index, size;
+   const struct air_type *t = in->operands[3]->type;
+   const unsigned space = t->addrspace;
+   if (t->kind != AIR_TYPE_POINTER || (space != 1 && space != 2) ||
+       strcmp(strrchr(name,'.'),space == 1 ? ".p1i8" : ".p2i8") ||
+       in->operands[2]->type->kind != AIR_TYPE_INT || in->operands[2]->type->bits != 32 ||
+       !air_const_uint(in->operands[n-1], &index) || index >= 31 ||
+       (n == 6 && (!air_const_uint(in->operands[4], &size) || size != UINT64_MAX)))
+      return air_error(c, "intrinsic: %s needs a fixed buffer index and implicit extent", name);
+
+   struct air_val *arg = air_get(c, in->operands[3]);
+   nir_def *slot = air_get_ssa(c, in->operands[2]);
+   if (!slot || !arg || arg->kind != AIR_VAL_PTR || arg->ptr.is_null ||
+       arg->ptr.class != (space == 1 ? AIR_PTR_SSBO : AIR_PTR_UBO) || arg->ptr.binding >= 31)
+      return air_error(c, "intrinsic: %s needs a direct binding", name);
+   struct air_resource *command = NULL;
+   bool direct = false;
+   for (unsigned i = 0; i < c->info->num_resources; ++i) {
+      struct air_resource *r = &c->info->resources[i];
+      if (r->argbuf_set == ~0u && r->index == arg->ptr.binding &&
+          r->kind == (space == 1 ? AIR_RESOURCE_DEVICE_BUFFER : AIR_RESOURCE_CONSTANT_BUFFER))
+         direct = true;
+      if (r->argbuf_set != ~0u && r->index == handle->ptr.binding && r->kind == AIR_RESOURCE_DEVICE_BUFFER)
+         command = r;
+   }
+   if (!direct || !command || command->icb_count >= 256)
+      return air_error(c, "intrinsic: invalid or excessive ICB resource bindings");
+   struct air_icb_binding b = { .stage = stage, .src = arg->ptr.binding, .dst = index, .slot = ~0u };
+   if (nir_src_is_const(nir_src_for_ssa(slot))) {
+      b.slot = nir_src_as_uint(nir_src_for_ssa(slot));
+      if (b.slot >= 4096)
+         return air_error(c, "intrinsic: constant ICB slot outside device range");
+   }
+   if (arg->ptr.offset && !icb_affine(arg->ptr.offset, slot, 12, &b.base, &b.stride))
+      return air_error(c, "intrinsic: ICB buffer offset is not a function of the slot");
+   command->icb_uses = reralloc(c->mem_ctx, command->icb_uses, struct air_icb_binding, command->icb_count+1);
+   command->icb_uses[command->icb_count++] = b;
+   return true;
+}
+
 static bool
 encode_icb(struct air_ctx *c, const struct air_inst *in, const char *name)
 {
@@ -5983,10 +6081,17 @@ encode_icb(struct air_ctx *c, const struct air_inst *in, const char *name)
    const bool groups = !strcmp(name, "air.concurrent_dispatch_threadgroups_compute_command");
    const bool reset_draw = !strcmp(name, "air.reset_render_command");
    const bool reset_groups = !strcmp(name, "air.reset_compute_command");
-   if (!draw && !width && !groups && !reset_draw && !reset_groups)
+   unsigned setting =
+      (!strcmp(name,"air.set_vertex_buffer_render_command.p1i8") ||
+       !strcmp(name,"air.set_vertex_buffer_render_command.p2i8")) ? 1 :
+      (!strcmp(name,"air.set_fragment_buffer_render_command.p1i8") ||
+       !strcmp(name,"air.set_fragment_buffer_render_command.p2i8")) ? 2 :
+      (!strcmp(name,"air.set_kernel_buffer_compute_command.p1i8") ||
+       !strcmp(name,"air.set_kernel_buffer_compute_command.p2i8")) ? 3 : 0;
+   if (!setting && !draw && !width && !groups && !reset_draw && !reset_groups)
       return air_error(c, "intrinsic: unsupported indirect command %s", name);
    if (c->nir->info.stage != MESA_SHADER_COMPUTE || in->base.type->kind != AIR_TYPE_VOID ||
-       in->num_operands != (width ? 9u : draw ? 8u : groups ? 5u : 3u) ||
+       in->num_operands != (setting ? (setting == 2 ? 5u : 6u) : width ? 9u : draw ? 8u : groups ? 5u : 3u) ||
        in->operands[1]->type->kind != AIR_TYPE_POINTER || in->operands[1]->type->addrspace != 1)
       return air_error(c, "intrinsic: invalid signature for %s", name);
 
@@ -5994,6 +6099,9 @@ encode_icb(struct air_ctx *c, const struct air_inst *in, const char *name)
    if (!handle || handle->kind != AIR_VAL_PTR || handle->ptr.class != AIR_PTR_COMMAND_BUFFER ||
        handle->ptr.offset || handle->ptr.is_null)
       return air_error(c, "intrinsic: %s requires an argument buffer command handle", name);
+
+   if (setting)
+      return encode_icb_binding(c, in, name, handle, setting);
 
    nir_def *arg[9] = {0};
    for (unsigned i = 2; i < in->num_operands; ++i) {
@@ -10288,6 +10396,9 @@ keep_info(void *mem_ctx, struct air_shader_info *info)
                                       info->num_resources * sizeof(*info->resources));
       for (unsigned i = 0; i < info->num_resources; i++) {
          info->resources[i].name = ralloc_strdup(mem_ctx, info->resources[i].name);
+         if (info->resources[i].icb_count)
+            info->resources[i].icb_uses = ralloc_memdup(mem_ctx, info->resources[i].icb_uses,
+               info->resources[i].icb_count * sizeof(struct air_icb_binding));
          info->resources[i].type_name =
             ralloc_strdup(mem_ctx, info->resources[i].type_name);
       }

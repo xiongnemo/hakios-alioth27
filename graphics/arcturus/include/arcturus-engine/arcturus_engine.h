@@ -119,6 +119,16 @@ void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_gpu_address(arcturus_engine_buffer *buffer);
 int arcturus_engine_buffer_prepare_indexed_icb(arcturus_engine_buffer *buffer);
+/* Each returned binding holds a reference transferred to the caller. */
+struct arcturus_engine_icb_source {
+    arcturus_engine_buffer *buffer;
+    uint64_t offset;
+    unsigned index, fragment;
+};
+int arcturus_engine_buffer_prepare_icb_slots(arcturus_engine_buffer *buffer, unsigned primary, unsigned fragment);
+int arcturus_engine_buffer_icb_slot(arcturus_engine_buffer *buffer, unsigned slot,
+                                   struct arcturus_engine_icb_source *out, unsigned capacity);
+void arcturus_engine_buffer_reset_icb_slots(arcturus_engine_buffer *buffer, unsigned first, unsigned count);
 // New reference to the actual index buffer recorded at dispatch, or NULL.
 arcturus_engine_buffer *arcturus_engine_buffer_icb_indices(arcturus_engine_buffer *buffer,
                                                             uint64_t *offset, unsigned *width);

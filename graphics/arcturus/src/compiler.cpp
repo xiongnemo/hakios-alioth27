@@ -779,7 +779,7 @@ static void lowerBarrierArrays(nir_shader* nir, const ir3_compiler* compiler) {
 // keys, including seeds prepared for the system compositor.
 constexpr uint32_t kSplitLocalsTag = 0x53504c36u;
 constexpr uint32_t kApple3Tag = 0x41503430u;
-constexpr uint32_t kGpuIcbTag = 0x49434234u;
+constexpr uint32_t kGpuIcbTag = 0x49434236u;
 bool apple3() { return apple3Trial.load(); }
 
 bool splitLocals() {
@@ -1643,6 +1643,10 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
         res.inlineSampler = r.inline_sampler;
         res.icbIndexWidth = r.icb_index_width;
         res.icbIndexBinding = r.icb_index_binding;
+        for (unsigned j = 0; j < r.icb_count; ++j) {
+            auto& x = r.icb_uses[j];
+            res.icbBindings.push_back({x.stage,x.src,x.dst,x.slot,x.base,x.stride});
+        }
         if (r.argbuf_set != ~0u) {
             res.argbufSet = r.argbuf_set;
             res.argbufOffset = r.argbuf_whole ? kArgbufWhole : r.argbuf_offset;
@@ -3027,6 +3031,13 @@ void kernelCacheEncode(CacheWriter& w, const CompiledKernel& k, bool splitGrid) 
         w.str(r.typeName);
         w.u32(r.argbufSet);
         w.u32(r.argbufOffset);
+        if (r.kind == Resource::kDeviceBuffer && r.argbufSet != ~0u && r.typeName == "command_buffer") {
+            w.u32(uint32_t(r.icbBindings.size()));
+            for (auto& x : r.icbBindings) {
+                w.u32(x.stage); w.u32(x.src); w.u32(x.dst);
+                w.u32(x.slot); w.u32(x.base); w.u32(x.stride);
+            }
+        }
     }
     w.u32(uint32_t(k.inlineSamplers.size()));
     for (const auto& is : k.inlineSamplers) {
@@ -3102,6 +3113,14 @@ std::unique_ptr<CompiledKernel> kernelCacheDecode(CacheReader r, bool splitGrid)
             res.icbIndexWidth = flags[3];
             res.icbIndexBinding = flags[4];
             res.textureDim = res.textureArray = 0;
+            const auto count = r.count(24);
+            if (count > 256) return nullptr;
+            for (unsigned j = 0; j < count; ++j) {
+                IcbBindingSpec x{r.u32(),r.u32(),r.u32(),r.u32(),r.u32(),r.u32()};
+                if (x.stage < 1 || x.stage > 3 || x.src >= 31 || x.dst >= 31 ||
+                    (x.slot != ~0u && x.slot >= 4096)) return nullptr;
+                res.icbBindings.push_back(x);
+            }
         }
     }
     k->inlineSamplers.resize(r.count(4 + sizeof(Sampler)));
@@ -4036,6 +4055,10 @@ bool bindArgumentBuffers(const std::vector<Resource>& resources, Bindings* b, st
                 if (!header[0] || header[0] > 4096 || (header[1] != 1 && header[1] != 2 && header[1] != 32) ||
                     64u * header[0] > buffer->length() - offset - 16) {
                     *why = "invalid indirect command capacity or type";
+                    return false;
+                }
+                if (!r.icbBindings.empty() && (offset || !buffer->bindSlots(r.icbBindings,sets))) {
+                    *why = "GPU ICB needs stable direct per-slot buffers with valid offsets";
                     return false;
                 }
                 if (r.icbIndexWidth && (header[1] != 2 || offset || r.icbIndexBinding >= sets.size() ||

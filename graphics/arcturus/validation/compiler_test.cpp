@@ -1528,6 +1528,167 @@ static void checkIcbRecord(const std::vector<uint8_t>& bc, bool draw, uint32_t c
     ralloc_free(mem);
 }
 
+TEST(compiler_gpu_icb_saved_colour_survives_an_intervening_argument_dispatch) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002u) return;
+    auto* device = arcturus_engine_open_fake();
+    auto* q = arcturus_engine_queue_new(device);
+    const auto cs = bitcodeOf("fill_id"), vs = bitcodeOf("tri_color_vs"), fs = bitcodeOf("tri_color_fs");
+    auto* k = arcturus_engine_kernel_compile_bitcode(cs.data(), cs.size());
+    auto* program = arcturus_engine_program_new_bitcode(vs.data(),vs.size(),fs.data(),fs.size(),70);
+    auto* color = arcturus_engine_texture_new(device,2,70,512,512,7);
+    auto* args = arcturus_engine_buffer_new(device,32);
+    auto* range = arcturus_engine_buffer_new(device,16);
+    CHECK(k && program && color && args && range);
+    if (k && program && color && args && range) {
+        const uint32_t words[] = {3,1,0,0,0,0,0,0};
+        memcpy(arcturus_engine_buffer_contents(args),words,sizeof(words));
+        memcpy(arcturus_engine_buffer_contents(range),words,16);
+        for (bool tiled : {true,false}) {
+            auto* cb = arcturus_engine_cb_new(q);
+            arcturus_engine_cb_set_gmem(cb,tiled);
+            arcturus_engine_cb_set_gmem_min_draws(cb,0);
+            arcturus_engine_cb_set_profile(cb,1);
+            arcturus_engine_render_pass pass{};
+            pass.color0 = color;
+            pass.load_action = 2;
+            pass.store_action = 1;
+            auto draw = [&]() {
+                return arcturus_engine_cb_draw(cb,program,&pass,nullptr,nullptr,3,0,3,1,nullptr,nullptr,0,nullptr,nullptr,0);
+            };
+            CHECK_EQ(draw(),0);
+            // Model the range filter by a dispatch writing the count word.
+            // FakeGpu checks packet order. SC84 checks the actual pixels.
+            arcturus_engine_buffer* buffers[] = {args,range};
+            const unsigned one[] = {1,1,1};
+            CHECK_EQ(arcturus_engine_cb_dispatch2(cb,k,one,one,buffers,nullptr,2,nullptr,0,nullptr,0),0);
+            pass.load_action = 1;
+            arcturus_engine_cb_set_indirect(cb,args,0);
+            CHECK_EQ(draw(),0);
+            arcturus_engine_cb_commit(cb,nullptr,nullptr);
+            arcturus_engine_cb_wait(cb);
+            CHECK(arcturus_engine_cb_status(cb)==ARCTURUS_ENGINE_COMPLETED);
+            for (unsigned i=0; i<3; ++i) {
+                unsigned kind = 99;
+                CHECK_EQ(arcturus_engine_cb_pass_time(cb,i,&kind,nullptr,nullptr,nullptr,nullptr),3);
+                CHECK_EQ(kind,i==1 ? 3u : 0u);
+            }
+            arcturus_engine_cb_free(cb);
+        }
+    }
+    arcturus_engine_texture_free(color);
+    arcturus_engine_buffer_free(args);
+    arcturus_engine_buffer_free(range);
+    arcturus_engine_program_free(program);
+    arcturus_engine_kernel_free(k);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(device);
+}
+
+TEST(compiler_gpu_icb_slots_accept_bound_resources_only_with_the_experiment) {
+    if (!hasCompiler()) return;
+    const bool saved = compilerSetGpuIcb(false);
+    for (const char* name : {"gpu_icb_slots", "gpu_icb_stride"}) {
+        auto bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        std::string why;
+        compilerSetGpuIcb(false);
+        CHECK(!compileAir(bc.data(),bc.size(),&why));
+        compilerSetGpuIcb(true);
+        auto k = checkAirKernel(name);
+        CHECK(k);
+        if (!k) continue;
+        const bool compute = !strcmp(name, "gpu_icb_stride");
+        const unsigned n = compute ? 4 : 2;
+        const auto key = BinaryArchive::kernelKey(bc.data(),bc.size(),{});
+        BinaryArchive archive;
+        CHECK(archive.add(key,k.get(),nullptr));
+        auto hit = archive.kernel(key);
+        CHECK(hit);
+        if (!hit) continue;
+        auto it = std::find_if(hit->resources.begin(), hit->resources.end(),
+            [](const Resource& r){ return r.typeName == "command_buffer"; });
+        CHECK(it != hit->resources.end());
+        if (it == hit->resources.end()) continue;
+        const auto& plan = it->icbBindings;
+        CHECK_EQ(plan.size(), compute ? 2u : 4u);
+        if (plan.empty()) continue;
+        Gpu gpu(std::make_unique<FakeGpu>());
+        auto set = newBuffer(gpu,8,&why);
+        auto icb = newBuffer(gpu,16+64*n,&why);
+        auto left = newBuffer(gpu,64,&why);
+        auto right = newBuffer(gpu,64,&why);
+        CHECK(set && icb && left && right);
+        if (!set || !icb || !left || !right) continue;
+        auto words = static_cast<uint32_t*>(icb->contents());
+        words[0] = n;
+        words[1] = compute ? 32 : 1;
+        *static_cast<uint64_t*>(set->contents()) = icb->gpuAddress();
+        auto bind = [&](Buffer* src, uint64_t offset) {
+            Bindings b;
+            b.buffers.resize(4);
+            b.buffers[3] = Binding{set.get(),0};
+            b.buffers[1] = Binding{src,offset};
+            b.buffers[2] = Binding{right.get(),8};
+            std::vector<std::shared_ptr<const void>> kept;
+            return bindArgumentBuffers(hit->resources,&b,&kept,&why);
+        };
+        CHECK(!bind(left.get(),4));  // an unprepared ICB is not a slot table
+        CHECK(!icb->prepareSlotCommands(0,0));
+        CHECK(icb->prepareSlotCommands(2,compute ? 0 : 3));
+        CHECK(!icb->prepareSlotCommands(2,0));
+        CHECK(!bind(nullptr,4));
+        CHECK(!bind(icb.get(),4));
+        CHECK(!bind(left.get(),compute ? 60 : 64));
+        if (compute) CHECK(!bind(left.get(),2));
+        {
+            Gpu other(std::make_unique<FakeGpu>());
+            auto foreign = newBuffer(other,64,&why);
+            CHECK(foreign && !bind(foreign.get(),4));
+        }
+        std::vector<IcbSlotSource> row;
+        CHECK(icb->slotBindings(n-1,row) && row.empty());
+        CHECK(bind(left.get(),4));
+        CHECK(bind(left.get(),4));
+        CHECK(!bind(left.get(),12));
+        CHECK(!icb->slotBindings(n,row));
+        for (unsigned i = 0; i < n; ++i) {
+            CHECK(icb->slotBindings(i,row));
+            CHECK_EQ(row.size(),2u);
+            if (row.size()!=2) continue;
+            CHECK(row[0].index==(compute ? 0u : 1u) && !row[0].fragment);
+            CHECK(row[1].index==(compute ? 1u : 2u) && row[1].fragment==!compute);
+            if (compute) {
+                CHECK(row[0].buffer==left && row[0].offset==4+4*i);
+                CHECK(row[1].buffer==right && row[1].offset==8+4*i);
+            } else {
+                CHECK(row[0].buffer==(i ? right : left) && row[0].offset==(i ? 8u : 4u));
+                CHECK(row[1].buffer==(i ? left : right) && row[1].offset==(i ? 4u : 8u));
+            }
+        }
+        // A partial reset cannot replace the other slots' source. An
+        // incompatible second slot may not publish the first one either.
+        icb->resetSlots(0,1);
+        CHECK(!bind(left.get(),12));
+        CHECK(icb->slotBindings(0,row) && row.empty());
+        CHECK(icb->slotBindings(n-1,row) && row.size()==2);
+        auto old = row;
+        icb->resetSlots(0,n);
+        CHECK(bind(left.get(),12));
+        CHECK(icb->slotBindings(0,row) && row.size()==2);
+        if (!row.empty()) CHECK_EQ(row[0].offset,12u);
+        std::weak_ptr<Buffer> lifetime = left;
+        left.reset();
+        row.clear();
+        CHECK(!lifetime.expired());
+        icb->resetSlots(0,n);
+        CHECK(!lifetime.expired());
+        old.clear();
+        CHECK(lifetime.expired());
+    }
+    compilerSetGpuIcb(saved);
+}
+
 TEST(compiler_gpu_icb_indexed_commands) {
     if (!hasCompiler()) return;
     const bool saved = compilerSetGpuIcb(true);

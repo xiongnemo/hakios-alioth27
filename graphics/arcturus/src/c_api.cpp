@@ -712,6 +712,21 @@ arcturus_engine_buffer* arcturus_engine_buffer_new_host(arcturus_engine_device* 
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }
+int arcturus_engine_buffer_prepare_icb_slots(arcturus_engine_buffer* b, unsigned primary, unsigned fragment) {
+    return b && b->buffer && compilerGpuIcbEnabled() && b->buffer->prepareSlotCommands(primary, fragment);
+}
+int arcturus_engine_buffer_icb_slot(arcturus_engine_buffer* b, unsigned slot, arcturus_engine_icb_source* out,
+                                  unsigned capacity) {
+    std::vector<IcbSlotSource> sources;
+    if (!b || !b->buffer || !out || !b->buffer->slotBindings(slot,sources) || sources.size() > capacity) return -1;
+    unsigned n = 0;
+    for (auto& src : sources)
+        out[n++] = {new arcturus_engine_buffer{std::move(src.buffer)},src.offset,src.index,src.fragment};
+    return int(n);
+}
+void arcturus_engine_buffer_reset_icb_slots(arcturus_engine_buffer* b, unsigned first, unsigned count) {
+    if (b && b->buffer) b->buffer->resetSlots(first,count);
+}
 int arcturus_engine_buffer_prepare_indexed_icb(arcturus_engine_buffer* b) {
     return b && b->buffer && compilerGpuIcbEnabled() && b->buffer->prepareIndexedCommands();
 }

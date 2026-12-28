@@ -348,8 +348,19 @@ guards on both sides, sparse slots, uint wrap, empty ranges and misalignment.
 The same suite checks the 64-byte GPU-authored records, inherited state,
 unsupported topologies and the 1x1x1 workgroup limit. The A650 trial
 `metal_icb_gpu=SystemCheck` supports a single command handle in the
-argument buffer. A GPU-selected render range precedes any other draw.
-Fixed ranges consume GPU records in place. No GPU pointer becomes a packet.
+argument buffer. A GPU-selected render range can follow a draw on a stored,
+reloadable single colour target. Fixed ranges consume GPU records in place.
+No GPU pointer becomes a packet.
+
+The Mesa test compiler_gpu_icb_slots_accept_bound_resources_only_with_the_experiment
+compiles tools/kernels/gpu_icb_slots.ll and gpu_icb_stride.ll. It checks the
+restored archive, two slots swapping real vertex and fragment buffers, four
+slot-relative kernel bindings, invalid offsets, foreign resources, lifetime
+and partial and full reset. The icb_test.cpp cases check header-preserving
+reset ranges and the constraints for closing and resuming a render pass.
+Rebuild all AIR consumers with the updated nir_air.h. The device trial still
+requires metal_icb_gpu=SystemCheck. GPU reset preserves the host-owned plan.
+A CPU reset after completion releases the plan for the selected slots.
 
 The same Arcturus target runs `validation/c_api_test.cpp` to check the nonblocking
 submission observation before and after publication and on failure. The case in
