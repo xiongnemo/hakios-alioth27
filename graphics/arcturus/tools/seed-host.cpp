@@ -208,7 +208,9 @@ int command(int argc, char** argv) {
     }
     if (op=="describe" && argc==2) return describe();
     if (op=="emit" && argc==3) return replay(true,argv[2]);
-    if (op=="capture-test" && argc==3 && !strcmp(compilerBuild(), "host-tests-only")) {
+    if ((op=="capture-test" || op=="capture-air-test") && argc==3 && !strcmp(compilerBuild(), "host-tests-only")) {
+        if (op=="capture-air-test") setenv("ARCTURUS_ENGINE_RECIPE_AIR","SystemCheck",1);
+        else unsetenv("ARCTURUS_ENGINE_RECIPE_AIR");
         setenv("ARCTURUS_ENGINE_RECIPE","1",1);
         return replay(true,argv[2]);
     }
