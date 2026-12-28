@@ -321,3 +321,36 @@ TEST(icb_device_commands_reach_only_inherited_pipeline_slots_in_gpu_range) {
     s[9]=7; select(2,1,2,data,out); CHECK_EQ(out[0],0u);
     memset(s,0,64); select(2,1,2,data,out); CHECK_EQ(out[0],0u);
 }
+
+TEST(icb_device_resource_tables_and_ordered_resets_do_not_touch_the_header) {
+    hm_icb_layout layout{HM_ICB_DRAW,4,2,3,false,true,false};
+    CHECK(hm_icb_gpu_layout(&layout));
+    layout.primary=32;
+    CHECK(!hm_icb_gpu_layout(&layout));
+    layout.primary=2;
+    layout.compute=true;
+    layout.types=HM_ICB_GROUPS;
+    CHECK(!hm_icb_gpu_layout(&layout));
+    layout.fragment=0;
+    CHECK(hm_icb_gpu_layout(&layout));
+    uint64_t base=0,length=0;
+    CHECK(hm_icb_reset_span(4,1,2,&base,&length));
+    CHECK_EQ(base,80u);
+    CHECK_EQ(length,128u);
+    CHECK(!hm_icb_reset_span(4,2,3,&base,&length));
+    CHECK(!hm_icb_reset_span(4,UINT64_MAX,3,&base,&length));
+    CHECK(!hm_icb_reset_span(4097,0,1,&base,&length));
+    CHECK(hm_icb_reset_span(4,0,4,&base,&length));
+    CHECK_EQ(base,16u);
+    CHECK_EQ(length,256u);
+}
+
+TEST(icb_range_filter_can_follow_only_a_persistent_resumable_colour_pass) {
+    CHECK(hm_icb_can_split(false,false,1,false,1,1));
+    CHECK(!hm_icb_can_split(true,false,1,false,1,1));
+    CHECK(!hm_icb_can_split(false,true,1,false,1,1));
+    CHECK(!hm_icb_can_split(false,false,4,false,1,1));
+    CHECK(!hm_icb_can_split(false,false,1,true,1,1));
+    CHECK(!hm_icb_can_split(false,false,1,false,2,1));
+    CHECK(!hm_icb_can_split(false,false,1,false,1,0));
+}

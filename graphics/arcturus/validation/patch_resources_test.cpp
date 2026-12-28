@@ -33,8 +33,8 @@ TEST(apple3_patch_resources_and_msaa) {
     l.patch_type = 2;
     l.points = 4;
     l.attributes = 2;
-    l.inputs[0] = {3, 16, 0};
-    l.inputs[1] = {4, 32, 8};
+    l.inputs[0] = {3, 16, 0, 0, 0, 0};
+    l.inputs[1] = {4, 32, 8, 0, 0, 0};
     l.maximum = 4;
     l.partition = 1;
     l.index_bytes = 2;
@@ -192,5 +192,169 @@ TEST(apple3_patch_resources_and_msaa) {
     }
     arcturus_engine_queue_free(q);
     arcturus_engine_close(dev);
+    compilerSetApple3(saved);
+}
+
+TEST(apple3_patch_sparse_domain_maps_to_the_dense_hull) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002u) return;
+    const bool saved = compilerSetApple3(true);
+    const auto bc = patchBitcode("apple3_patch_layout");
+    KernelStageInput input;
+    input.attributes = {{2, 29, 0, 0}, {7, 29, 0, 3}, {29, 30, 0, 4}};
+    input.layouts = {{0, 8, 4, 1}, {3, 8, 3, 1}, {4, 12, 4, 1}};
+    StageInScope stage(&input);
+    std::string why;
+    auto h = compilePatchHull(true, true, false, 32, 3, &why);
+    CHECK(h);
+    if (h) {
+        auto compile = [&] { return compilePatchDomain(bc.data(), bc.size(), *h, &why, {}, 6); };
+        auto d = compile();
+        CHECK(d);
+        if (!d) std::printf("patch layout: %s\n", why.c_str());
+        if (d) {
+            CHECK_EQ(d->controlPoints, 32u);
+            CHECK_EQ(d->inputMapWords, 16u);
+            CHECK_EQ(d->inputMap[13], 0u);
+            CHECK_EQ(d->inputMap[14], 128u);
+            CHECK_EQ(d->inputMap[15], 256u);
+            input.attributes[2].format = 29;
+            CHECK(!compile());
+            input.attributes[2].format = 30;
+            input.layouts[1].stepFunction = 4;
+            CHECK(!compile());
+            input.layouts[1].stepFunction = 3;
+            input.attributes[2].location = 28;
+            CHECK(!compile());
+        }
+    }
+    compilerSetApple3(saved);
+}
+
+TEST(apple3_patch_mixed_record_sizes_submit_the_32_point_draw) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002u) return;
+    const bool saved = compilerSetApple3(true);
+    const auto bc = patchBitcode("apple3_patch_layout");
+    const auto fs = patchBitcode("tri_color_fs");
+    arcturus_engine_patch_pipeline l{};
+    l.patch_type = 2;
+    l.points = 32;
+    l.attributes = 3;
+    l.inputs[0] = {0, 8, 0, 2, 29, 0};
+    l.inputs[1] = {3, 8, 0, 7, 29, 1};
+    l.inputs[2] = {4, 12, 0, 29, 30, 0};
+    l.maximum = 16;
+    l.factor_step = 1;
+    l.partition = 1;
+    auto make = [&] {
+        return arcturus_engine_program_new_patches(bc.data(), bc.size(), nullptr, 0,
+                                                  fs.data(), fs.size(), nullptr, 0, &l, 70, 1);
+    };
+    l.maximum = 17;
+    CHECK(!make());
+    l.maximum = 16;
+    l.points = 33;
+    CHECK(!make());
+    l.points = 32;
+    l.inputs[2].location = 7;
+    CHECK(!make());
+    l.inputs[2].location = 29;
+    l.inputs[2].offset = 4;
+    CHECK(!make());
+    l.inputs[2].offset = 0;
+    l.inputs[1].buffer = 0;    // one buffer cannot have both step functions
+    CHECK(!make());
+    l.inputs[1].buffer = 3;
+    auto* p = make();
+    CHECK(p);
+    if (p) {
+        FakeGpu* model = nullptr;
+        auto* dev = openFakeDevice(model);
+        arcturus_engine_device_set_apple3(dev, 1);
+        auto* q = arcturus_engine_queue_new(dev);
+        auto* cb = arcturus_engine_cb_new(q);
+        arcturus_engine_render_pass pass{};
+        pass.color0 = arcturus_engine_texture_new(dev, 2, 70, 64, 32, 5);
+        pass.load_action = 2;
+        pass.store_action = 1;
+        arcturus_engine_patch_draw batch{};
+        batch.points = 32;
+        batch.count = 2;
+        batch.instances = 1;
+        batch.factors = arcturus_engine_buffer_new(dev, 24);
+        arcturus_engine_buffer* vs[5] = {};
+        vs[0] = arcturus_engine_buffer_new(dev, 64 * 8);
+        vs[3] = arcturus_engine_buffer_new(dev, 2 * 8);
+        vs[4] = arcturus_engine_buffer_new(dev, 64 * 12);
+        uint64_t offsets[5] = {};
+        auto draw = [&] {
+            return arcturus_engine_cb_draw_patches(cb, p, &pass, nullptr, nullptr, &batch, vs, offsets, 5,
+                                                    nullptr, nullptr, 0, nullptr, 0, nullptr, 0);
+        };
+        for (unsigned slot : {0, 3, 4}) {
+            offsets[slot] = 4; // one word short of either 2 patches or 64 points
+            CHECK_EQ(draw(), -1);
+            offsets[slot] = 0;
+        }
+        CHECK_EQ(draw(), 0);
+        batch.patch_indices = arcturus_engine_buffer_new(dev, 8);
+        pass.load_action = 1;
+        CHECK_EQ(draw(), 0);
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
+        if (*arcturus_engine_cb_error(cb)) std::printf("patch layout packet: %s\n", arcturus_engine_cb_error(cb));
+        const auto after = model->stats();
+        CHECK_EQ(after.draws, 2u);
+        const auto& bases = after.lastDraw.patchIboBases;
+        CHECK_EQ(bases.size(), 6u);
+        if (bases.size() == 6) {
+            CHECK_EQ(bases[3], arcturus_engine_buffer_gpu_address(vs[0]));
+            CHECK_EQ(bases[4], arcturus_engine_buffer_gpu_address(vs[3]));
+            CHECK_EQ(bases[5], arcturus_engine_buffer_gpu_address(vs[4]));
+        }
+        arcturus_engine_cb_free(cb);
+        for (auto* b : vs) if (b) arcturus_engine_buffer_free(b);
+        arcturus_engine_texture_free(pass.color0);
+        arcturus_engine_buffer_free(batch.factors);
+        arcturus_engine_buffer_free(batch.patch_indices);
+        arcturus_engine_queue_free(q);
+        arcturus_engine_close(dev);
+        arcturus_engine_program_free(p);
+    } else {
+        std::printf("layout pipeline: %s\n", arcturus_engine_error());
+    }
+    compilerSetApple3(saved);
+}
+
+TEST(apple3_patch_vertex_uses_each_attributes_own_step_and_width) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002u) return;
+    const bool saved = compilerSetApple3(true);
+    PatchInputs inputs{};
+    inputs.count = 2;
+    inputs.attributes[0] = {0, 0, 2};
+    inputs.attributes[1] = {1, 0, 3};
+    inputs.streams[0] = {0, 8, 8, false};
+    inputs.streams[1] = {1, 16, 12, true};
+    std::string why;
+    for (bool remap : {false, true}) {
+        auto compile = [&] { return compilePatchVertex(true, remap, 2, 32, 2, &why, &inputs); };
+        auto mixed = compile();
+        inputs.streams[1].perPatch = false;
+        auto allPoints = compile();
+        inputs.streams[1].perPatch = true;
+        inputs.attributes[1].components = 4;
+        inputs.streams[1].bytes = 16;
+        auto wide = compile();
+        inputs.attributes[1].components = 3;
+        inputs.streams[1].bytes = 12;
+        CHECK(mixed && allPoints && wide);
+        if (mixed && allPoints && wide) {
+            CHECK(mixed->words != allPoints->words);
+            CHECK(mixed->words != wide->words);
+        }
+        inputs.attributes[1].offset = 8;
+        CHECK(!compile());
+        inputs.attributes[1].offset = 0;
+    }
     compilerSetApple3(saved);
 }

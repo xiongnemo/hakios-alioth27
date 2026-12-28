@@ -1528,6 +1528,167 @@ static void checkIcbRecord(const std::vector<uint8_t>& bc, bool draw, uint32_t c
     ralloc_free(mem);
 }
 
+TEST(compiler_gpu_icb_saved_colour_survives_an_intervening_argument_dispatch) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002u) return;
+    auto* device = arcturus_engine_open_fake();
+    auto* q = arcturus_engine_queue_new(device);
+    const auto cs = bitcodeOf("fill_id"), vs = bitcodeOf("tri_color_vs"), fs = bitcodeOf("tri_color_fs");
+    auto* k = arcturus_engine_kernel_compile_bitcode(cs.data(), cs.size());
+    auto* program = arcturus_engine_program_new_bitcode(vs.data(),vs.size(),fs.data(),fs.size(),70);
+    auto* color = arcturus_engine_texture_new(device,2,70,512,512,7);
+    auto* args = arcturus_engine_buffer_new(device,32);
+    auto* range = arcturus_engine_buffer_new(device,16);
+    CHECK(k && program && color && args && range);
+    if (k && program && color && args && range) {
+        const uint32_t words[] = {3,1,0,0,0,0,0,0};
+        memcpy(arcturus_engine_buffer_contents(args),words,sizeof(words));
+        memcpy(arcturus_engine_buffer_contents(range),words,16);
+        for (bool tiled : {true,false}) {
+            auto* cb = arcturus_engine_cb_new(q);
+            arcturus_engine_cb_set_gmem(cb,tiled);
+            arcturus_engine_cb_set_gmem_min_draws(cb,0);
+            arcturus_engine_cb_set_profile(cb,1);
+            arcturus_engine_render_pass pass{};
+            pass.color0 = color;
+            pass.load_action = 2;
+            pass.store_action = 1;
+            auto draw = [&]() {
+                return arcturus_engine_cb_draw(cb,program,&pass,nullptr,nullptr,3,0,3,1,nullptr,nullptr,0,nullptr,nullptr,0);
+            };
+            CHECK_EQ(draw(),0);
+            // Model the range filter by a dispatch writing the count word.
+            // FakeGpu checks packet order. SC84 checks the actual pixels.
+            arcturus_engine_buffer* buffers[] = {args,range};
+            const unsigned one[] = {1,1,1};
+            CHECK_EQ(arcturus_engine_cb_dispatch2(cb,k,one,one,buffers,nullptr,2,nullptr,0,nullptr,0),0);
+            pass.load_action = 1;
+            arcturus_engine_cb_set_indirect(cb,args,0);
+            CHECK_EQ(draw(),0);
+            arcturus_engine_cb_commit(cb,nullptr,nullptr);
+            arcturus_engine_cb_wait(cb);
+            CHECK(arcturus_engine_cb_status(cb)==ARCTURUS_ENGINE_COMPLETED);
+            for (unsigned i=0; i<3; ++i) {
+                unsigned kind = 99;
+                CHECK_EQ(arcturus_engine_cb_pass_time(cb,i,&kind,nullptr,nullptr,nullptr,nullptr),3);
+                CHECK_EQ(kind,i==1 ? 3u : 0u);
+            }
+            arcturus_engine_cb_free(cb);
+        }
+    }
+    arcturus_engine_texture_free(color);
+    arcturus_engine_buffer_free(args);
+    arcturus_engine_buffer_free(range);
+    arcturus_engine_program_free(program);
+    arcturus_engine_kernel_free(k);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(device);
+}
+
+TEST(compiler_gpu_icb_slots_accept_bound_resources_only_with_the_experiment) {
+    if (!hasCompiler()) return;
+    const bool saved = compilerSetGpuIcb(false);
+    for (const char* name : {"gpu_icb_slots", "gpu_icb_stride"}) {
+        auto bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        std::string why;
+        compilerSetGpuIcb(false);
+        CHECK(!compileAir(bc.data(),bc.size(),&why));
+        compilerSetGpuIcb(true);
+        auto k = checkAirKernel(name);
+        CHECK(k);
+        if (!k) continue;
+        const bool compute = !strcmp(name, "gpu_icb_stride");
+        const unsigned n = compute ? 4 : 2;
+        const auto key = BinaryArchive::kernelKey(bc.data(),bc.size(),{});
+        BinaryArchive archive;
+        CHECK(archive.add(key,k.get(),nullptr));
+        auto hit = archive.kernel(key);
+        CHECK(hit);
+        if (!hit) continue;
+        auto it = std::find_if(hit->resources.begin(), hit->resources.end(),
+            [](const Resource& r){ return r.typeName == "command_buffer"; });
+        CHECK(it != hit->resources.end());
+        if (it == hit->resources.end()) continue;
+        const auto& plan = it->icbBindings;
+        CHECK_EQ(plan.size(), compute ? 2u : 4u);
+        if (plan.empty()) continue;
+        Gpu gpu(std::make_unique<FakeGpu>());
+        auto set = newBuffer(gpu,8,&why);
+        auto icb = newBuffer(gpu,16+64*n,&why);
+        auto left = newBuffer(gpu,64,&why);
+        auto right = newBuffer(gpu,64,&why);
+        CHECK(set && icb && left && right);
+        if (!set || !icb || !left || !right) continue;
+        auto words = static_cast<uint32_t*>(icb->contents());
+        words[0] = n;
+        words[1] = compute ? 32 : 1;
+        *static_cast<uint64_t*>(set->contents()) = icb->gpuAddress();
+        auto bind = [&](Buffer* src, uint64_t offset) {
+            Bindings b;
+            b.buffers.resize(4);
+            b.buffers[3] = Binding{set.get(),0};
+            b.buffers[1] = Binding{src,offset};
+            b.buffers[2] = Binding{right.get(),8};
+            std::vector<std::shared_ptr<const void>> kept;
+            return bindArgumentBuffers(hit->resources,&b,&kept,&why);
+        };
+        CHECK(!bind(left.get(),4));  // an unprepared ICB is not a slot table
+        CHECK(!icb->prepareSlotCommands(0,0));
+        CHECK(icb->prepareSlotCommands(2,compute ? 0 : 3));
+        CHECK(!icb->prepareSlotCommands(2,0));
+        CHECK(!bind(nullptr,4));
+        CHECK(!bind(icb.get(),4));
+        CHECK(!bind(left.get(),compute ? 60 : 64));
+        if (compute) CHECK(!bind(left.get(),2));
+        {
+            Gpu other(std::make_unique<FakeGpu>());
+            auto foreign = newBuffer(other,64,&why);
+            CHECK(foreign && !bind(foreign.get(),4));
+        }
+        std::vector<IcbSlotSource> row;
+        CHECK(icb->slotBindings(n-1,row) && row.empty());
+        CHECK(bind(left.get(),4));
+        CHECK(bind(left.get(),4));
+        CHECK(!bind(left.get(),12));
+        CHECK(!icb->slotBindings(n,row));
+        for (unsigned i = 0; i < n; ++i) {
+            CHECK(icb->slotBindings(i,row));
+            CHECK_EQ(row.size(),2u);
+            if (row.size()!=2) continue;
+            CHECK(row[0].index==(compute ? 0u : 1u) && !row[0].fragment);
+            CHECK(row[1].index==(compute ? 1u : 2u) && row[1].fragment==!compute);
+            if (compute) {
+                CHECK(row[0].buffer==left && row[0].offset==4+4*i);
+                CHECK(row[1].buffer==right && row[1].offset==8+4*i);
+            } else {
+                CHECK(row[0].buffer==(i ? right : left) && row[0].offset==(i ? 8u : 4u));
+                CHECK(row[1].buffer==(i ? left : right) && row[1].offset==(i ? 4u : 8u));
+            }
+        }
+        // A partial reset cannot replace the other slots' source. An
+        // incompatible second slot may not publish the first one either.
+        icb->resetSlots(0,1);
+        CHECK(!bind(left.get(),12));
+        CHECK(icb->slotBindings(0,row) && row.empty());
+        CHECK(icb->slotBindings(n-1,row) && row.size()==2);
+        auto old = row;
+        icb->resetSlots(0,n);
+        CHECK(bind(left.get(),12));
+        CHECK(icb->slotBindings(0,row) && row.size()==2);
+        if (!row.empty()) CHECK_EQ(row[0].offset,12u);
+        std::weak_ptr<Buffer> lifetime = left;
+        left.reset();
+        row.clear();
+        CHECK(!lifetime.expired());
+        icb->resetSlots(0,n);
+        CHECK(!lifetime.expired());
+        old.clear();
+        CHECK(lifetime.expired());
+    }
+    compilerSetGpuIcb(saved);
+}
+
 TEST(compiler_gpu_icb_indexed_commands) {
     if (!hasCompiler()) return;
     const bool saved = compilerSetGpuIcb(true);
@@ -1819,7 +1980,9 @@ TEST(compiler_apple3_integer_fields_cross_dwords_and_return_both_words) {
                    Case{0x0123456789abcdefull, 0xfedcba9876543210ull, 31, 28, 12},
                    Case{0x9800ffff80000000ull, 0x0000000100000003ull, 32, 31, 33},
                    Case{0x8181818181818181ull, 0x9999999999999999ull, 33, 32, 32},
-                   Case{top + 1, top + 3, 63, 63, 1}}) {
+                   Case{top + 1, top + 3, 63, 63, 1}, Case{0xffffffffu, 1, 48, 0, 64},
+                   Case{0x100000000ull, 1, 62, 16, 36}, Case{top + 3, 7, 51, 3, 60},
+                   Case{top - 7, uint64_t(-13), 37, 0, 0}, Case{~0ull, top + 5, 45, 5, 47}}) {
         const auto [x, y, n, off, bits] = c;
         const uint64_t inputs[] = {x, y, n, off, bits};
         uint64_t mask = bits ? ~0ull >> (64 - bits) : 0;
@@ -1828,10 +1991,16 @@ TEST(compiler_apple3_integer_fields_cross_dwords_and_return_both_words) {
         uint64_t ins = bits ? (x & ~(mask << off)) | ((y & mask) << off) : x;
         uint64_t distance = (x ^ top) < (y ^ top) ? y - x : x - y;
         uint64_t arithmetic = x & top ? ~(~x >> n) : x >> n;
+        const int64_t sx = int64_t(x), sy = int64_t(y);
+        const uint64_t den = y ? y : 1;
+        const int64_t sd = int64_t(den);
+        const uint64_t hi = uint64_t((__uint128_t(x) * y) >> 64);
+        const uint64_t shi = uint64_t(__uint128_t(__int128_t(sx) * sy) >> 64);
         const uint64_t expected[] = {reverse(x), u, s, ins, distance, x * y, x << n, x >> n, arithmetic,
                                      reverse(y), n ? (x << n) | (y >> (64 - n)) : x,
                                      n ? (x << (64 - n)) | (y >> n) : y,
-                                     n ? (x << n) | (x >> (64 - n)) : x, y ? uint64_t(__builtin_clzll(y)) : 64u};
+                                     n ? (x << n) | (x >> (64 - n)) : x, y ? uint64_t(__builtin_clzll(y)) : 64u,
+                                     x + y, x - y, shi, hi, uint64_t(sx / sd), uint64_t(sx % sd), x / den, x % den};
         void* mem = ralloc_context(nullptr);
         nir_shader_compiler_options compiler{};
         air_to_nir_options options{};
@@ -3875,7 +4044,7 @@ TEST(xr_round_lowered_before_ir3_for_render_blend_and_compute) {
     auto over = compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why);
     if (!over) printf("%s\n", why.c_str());
     CHECK(over && over->stage.fbRead && over->stage.k.textures[0].fbTarget == 1);
-    x.blend.srcRgb = 14;
+    x.blend.srcRgb = 15;
     CHECK(!compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why));
     x.blend = {};
     auto copy = compileAir(kernel.data(), kernel.size(), &why, {}, true);
@@ -4027,3 +4196,115 @@ TEST(fetch_blend_and_xr_choose_the_right_fragment_in_one_queue) {
     arcturus_engine_enable_xr_round(0);
     arcturus_engine_close(device);
 }
+
+#ifdef ARCTURUS_ENGINE_MESA
+TEST(xr_round_distinguishes_mrt_slots_and_uses_the_ms_sample_for_blending) {
+    if (a6xx::kChipId != 0x06050002) return;
+    auto bc = bitcodeOf("tri_mrt_fs");
+    CHECK(!bc.empty());
+    std::string why;
+    XrWrites x;
+    x.mask = x.gamma = x.alpha = 2;
+    x.more[0].enabled = true;
+    x.more[0].srcRgb = 11;
+    x.more[0].srcAlpha = 13;
+    x.more[0].dstRgb = x.more[0].dstAlpha = 1;
+    x.constant[0] = x.constant[3] = .25f;
+    for (unsigned n : {1u, 2u, 4u}) {
+        x.samples = n;
+        auto fs = compileXrFragment(bc.data(),bc.size(),{},0,x,&why);
+        if (!fs) std::printf("XR slots: %s\n",why.c_str());
+        CHECK(fs && fs->stage.fbRead && fs->stage.numColorOutputs == 2);
+        if (!fs) continue;
+        CHECK_EQ(fs->stage.k.textures[0].fbTarget, 2u);
+        CHECK((fs->stage.k.textures[0].dim == kTexDimMS) == (n > 1));
+        CHECK((fs->stage.sampleIdRegid != a6xx::kRegidNone) == (n > 1));
+        XrWrites both = x;
+        both.mask |= 1u;
+        both.blend.enabled = true;
+        both.blend.srcRgb = 10;
+        both.blend.dstRgb = both.blend.dstAlpha = 1;
+        auto two = compileXrFragment(bc.data(),bc.size(),{},0,both,&why);
+        CHECK(two && two->stage.fbRead && two->stage.k.textures[0].fbTarget + two->stage.k.textures[1].fbTarget == 3);
+    }
+    x.mask = 4;
+    CHECK(!compileXrFragment(bc.data(),bc.size(),{},0,x,&why));
+    x.mask = 2;
+    x.more[0].srcRgb = 15;
+    CHECK(!compileXrFragment(bc.data(),bc.size(),{},0,x,&why));
+    for (unsigned n : {2u,4u}) for (unsigned fmt = 552; fmt <= 555; ++fmt) {
+        auto* p = xrResolveProgram(n,PixelFormat(fmt),&why);
+        if (!p) std::printf("XR reduce: %s\n",why.c_str());
+        CHECK(p && p->samples==1 && !p->fs.fbRead && p->fs.numColorOutputs==1 && p->fs.k.textures[0].dim==kTexDimMS);
+        CHECK(p && p == xrResolveProgram(n,PixelFormat(fmt),&why));
+    }
+    CHECK(!xrResolveProgram(1,PixelFormat(552),&why));
+    CHECK(!xrResolveProgram(4,PixelFormat(70),&why));
+}
+
+TEST(xr_round_mrt_msaa_reduces_the_right_attachments_in_both_routes) {
+    if (a6xx::kChipId != 0x06050002) return;
+    auto* d = arcturus_engine_open_fake();
+    arcturus_engine_device_set_xr(d,1);
+    auto* q = arcturus_engine_queue_new(d);
+    const auto vs = bitcodeOf("tri_flat_vs"), fs = bitcodeOf("tri_mrt_fs");
+    CHECK(!vs.empty() && !fs.empty());
+    uint64_t oldBytes = 0, newBytes = 0;
+    arcturus_engine_enable_xr_round(0);
+    CHECK_EQ(arcturus_engine_device_texture_plan_bytes(d,4,555,256,256,1,1,4,4,&oldBytes),0);
+    arcturus_engine_enable_xr_round(1);
+    CHECK_EQ(arcturus_engine_device_texture_plan_bytes(d,4,555,256,256,1,1,4,4,&newBytes),0);
+    CHECK_EQ(newBytes, 2*oldBytes);
+    for (unsigned n : {1u,2u,4u}) for (bool tiled : {false,true}) for (unsigned fmt0 : {70u,552u}) {
+        auto* p = arcturus_engine_program_new_bitcode(vs.data(),vs.size(),fs.data(),fs.size(),fmt0);
+        CHECK(p);
+        if (!p) continue;
+        arcturus_engine_program_set_samples(p,n);
+        arcturus_engine_program_set_blend(p,1,0,0,1,1,1,1,12);
+        arcturus_engine_program_set_blend_at(p,1,1,0,0,11,1,14,1,15);
+        auto* cb = arcturus_engine_cb_new(q);
+        arcturus_engine_cb_set_gmem(cb,tiled);
+        arcturus_engine_cb_set_gmem_min_draws(cb,0);
+        arcturus_engine_render_pass pass{};
+        auto make = [&](unsigned fmt) {
+            return n == 1 ? arcturus_engine_texture_new(d,2,fmt,256,256,5) :
+                            arcturus_engine_texture_new_multisample(d,fmt,256,256,n,4);
+        };
+        pass.color0 = make(fmt0);
+        pass.more[0].texture = make(555);
+        pass.load_action = pass.more[0].load_action = 2;
+        pass.store_action = 1;
+        pass.more[0].store_action = n == 1;
+        CHECK(pass.color0 && pass.more[0].texture);
+        if (n > 1) {
+            pass.resolve[0] = arcturus_engine_texture_new(d,2,fmt0,256,256,5);
+            pass.resolve[1] = arcturus_engine_texture_new(d,2,555,256,256,5);
+            CHECK(pass.resolve[0] && pass.resolve[1]);
+        }
+        for (float factor : {.25f,.5f}) {
+            pass.blend_color[0] = pass.blend_color[3] = factor;
+            int rc = arcturus_engine_cb_draw(cb,p,&pass,nullptr,nullptr,3,0,3,1,nullptr,nullptr,0,nullptr,nullptr,0);
+            CHECK_EQ(rc,0);
+            if (rc) std::printf("XR MRT draw: %s\n",arcturus_engine_error());
+            pass.load_action = pass.more[0].load_action = 1;
+        }
+        arcturus_engine_program_free(p);
+        arcturus_engine_cb_commit(cb,nullptr,nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+        if (*arcturus_engine_cb_error(cb)) std::printf("XR MRT packet %u %s %u: %s\n",n,tiled?"gmem":"sysmem",fmt0,arcturus_engine_cb_error(cb));
+        unsigned passes=0, draws=0, dispatches=0, copies=0, clears=0, tiles=0;
+        arcturus_engine_cb_counts(cb,&passes,&draws,&dispatches,&copies,&clears);
+        CHECK_EQ(draws, 2u + (n == 1 ? 0u : fmt0 == 70 ? 1u : 2u));
+        CHECK_EQ(copies, !tiled && n>1 && fmt0 == 70 ? 1u : 0u);
+        arcturus_engine_cb_gmem_counts(cb,&tiles,nullptr);
+        CHECK_EQ(tiles, tiled ? 1u : 0u);
+        arcturus_engine_cb_free(cb);
+        for (auto* t : {pass.color0,pass.more[0].texture,pass.resolve[0],pass.resolve[1]})
+            if (t) arcturus_engine_texture_free(t);
+    }
+    arcturus_engine_queue_free(q);
+    arcturus_engine_enable_xr_round(0);
+    arcturus_engine_close(d);
+}
+#endif

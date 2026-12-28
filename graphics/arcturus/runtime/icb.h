@@ -152,8 +152,27 @@ enum { HM_ICB_HEADER_BYTES = 16, HM_ICB_RECORD_BYTES = 64 };
 static inline bool
 hm_icb_gpu_layout(const struct hm_icb_layout *d)
 {
-	return hm_icb_layout_ok(d, true, true) && d->inherit_buffers && d->inherit_pipeline &&
+	return hm_icb_layout_ok(d, true, true) && (d->inherit_buffers || d->primary || d->fragment) &&
+           d->inherit_pipeline &&
 	       (d->compute ? d->types == HM_ICB_GROUPS : (d->types == HM_ICB_DRAW || d->types == HM_ICB_INDEXED));
+}
+
+// A range compute filter closes a previous pass. Resume only a colour
+// attachment whose samples are already saved and can be loaded again.
+static inline bool
+hm_icb_can_split(bool parallel, bool complex, unsigned samples, bool memoryless,
+                 unsigned load, unsigned store)
+{
+    return !parallel && !complex && samples == 1 && !memoryless && load == 1 && store == 1;
+}
+
+static inline bool
+hm_icb_reset_span(uint64_t capacity, uint64_t first, uint64_t count, uint64_t *offset, uint64_t *length)
+{
+    if (!capacity || capacity > HM_ICB_SLOTS || !hm_binding_range(first,count,capacity)) return false;
+    *offset = HM_ICB_HEADER_BYTES + first * HM_ICB_RECORD_BYTES;
+    *length = count * HM_ICB_RECORD_BYTES;
+    return true;
 }
 
 #define HM_ICB_READ_SLOT \

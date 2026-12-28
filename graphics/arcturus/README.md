@@ -380,3 +380,18 @@ excludes that delay. A completion line can precede publication of the result. To
 a now fast draw, narrow the target size and draw count and use `metal_passlog_ms=0` for that window.
 The selection rules, frame scheduling and variant limit stay unchanged. The trace adds host bookkeeping
 and no GPU waits.
+
+### Colour pass provenance
+
+Use `metal_passlog_colour=1` with `metal_passlog=backboardd` and the ordinary pass log.
+Leave the draw count filter out to compare passes of different lengths. The cost and
+summary modes cannot be combined with this mode. It never reads pixels.
+
+Each draw shows the colour-zero level, view serial, submission-local backing ordinal
+(S for a surface, B for other storage), Metal format and colour tag. Then come the number
+of sampled fragment slots and the same fields for the first slot, with its dimensions.
+A missing input has count zero. The import-time IOSurfaceColorSpace tags are 0 unobserved,
+1 missing, 2 unrecognised, 3 sRGB, 4 Display P3, 5 extended linear sRGB and 6 extended
+linear Display P3. A view may have no tag. These tags identify explicit names only.
+Compare ordinals only inside one submission. Shared backing does not imply identical
+samples, transforms or destination contents.

@@ -294,10 +294,21 @@ pixels. The factor bounds and ring calculations are covered by
 domain and fragment bindings at the same Metal indices, sparse descriptors, deferred recording,
 and 1×, 2× and 4× targets. Its hand-written fixtures are
 `graphics/arcturus/tools/kernels/apple3_patch_resources.ll` and `apple3_patch_fs.ll`.
+The apple3_patch_layout.ll domain adds a reverse-order float3 and float2,
+sparse attribute numbers, and a per-patch stream. The tests check each
+stream's step and byte span and decode a 32-control-point draw at factor
+limit 16. System Check 84 checks the corresponding pixels with
+metal.apple3.patch.sparse32 and metal.apple3.patch.perpatch.
 System Check 82 adds `metal.apple3.patch.resources` and `metal.apple3.patch.msaa` for pixel
 checks with `metal_apple3=SystemCheck` on the A650. The System Check source cases for build 80 live in the separate System Check checkout.
 `metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the
 `metal_nocopy_tex=SystemCheck` option.
+
+The A650 compiler_test.cpp case for apple3_int64.ll checks signed and
+unsigned high products, quotient and remainder, carries, borrows and
+shifts through bit 63. Compile dynamic inputs with ir3, then replace
+loads in a separate translation and compare every folded result against
+host arithmetic. The device check also exercises generated code.
 
 The same Mesa target runs the three `compiler_apple3_texture_arrays_` cases in
 `validation/compiler_test.cpp`. Assemble `graphics/arcturus/tools/kernels/apple3_array_direct.ll` and
@@ -343,8 +354,19 @@ guards on both sides, sparse slots, uint wrap, empty ranges and misalignment.
 The same suite checks the 64-byte GPU-authored records, inherited state,
 unsupported topologies and the 1x1x1 workgroup limit. The A650 trial
 `metal_icb_gpu=SystemCheck` supports a single command handle in the
-argument buffer. A GPU-selected render range precedes any other draw.
-Fixed ranges consume GPU records in place. No GPU pointer becomes a packet.
+argument buffer. A GPU-selected render range can follow a draw on a stored,
+reloadable single colour target. Fixed ranges consume GPU records in place.
+No GPU pointer becomes a packet.
+
+The Mesa test compiler_gpu_icb_slots_accept_bound_resources_only_with_the_experiment
+compiles tools/kernels/gpu_icb_slots.ll and gpu_icb_stride.ll. It checks the
+restored archive, two slots swapping real vertex and fragment buffers, four
+slot-relative kernel bindings, invalid offsets, foreign resources, lifetime
+and partial and full reset. The icb_test.cpp cases check header-preserving
+reset ranges and the constraints for closing and resuming a render pass.
+Rebuild all AIR consumers with the updated nir_air.h. The device trial still
+requires metal_icb_gpu=SystemCheck. GPU reset preserves the host-owned plan.
+A CPU reset after completion releases the plan for the selected slots.
 
 The same Arcturus target runs `validation/c_api_test.cpp` to check the nonblocking
 submission observation before and after publication and on failure. The case in
@@ -355,6 +377,16 @@ kernel uptime in whole seconds, for example `metal_sg_at=315` to sample command
 buffers created from second 315 through 319 (exclusive). The engine buffers
 the observations in RAM and logs them with `sgE:` after a two-second grace period.
 
+The `apple3_limit_` tests under `graphics/arcturus/validation/` check both
+16,384-texel axes in `texture_test.cpp`, the packet fields for 512 threads
+and 16 KiB of shared memory in `compute_test.cpp`, and the linkage of 60
+fragment inputs and eight RGBA outputs in `link_test.cpp`. These inspect
+descriptors, command words and masks. System Check exercises the shader
+reads and the 32 bytes per sample on the device. The same suite checks the
+per-process threadgroup memory query in `fp32_probe_test.cpp`. With the
+compiler present, `c_api_test.cpp` adds the static 256 bytes of `tg_arg` to
+the encoder allocation and checks totals of 16 KiB, 32 KiB and 32 KiB + 16.
+
 The same target also runs `graphics/arcturus/validation/texture_test.cpp`.
 `xr_packed_rows_gpu_values_and_views` sweeps all 1,024 component codes in
 each public XR format, checks linear and extended sRGB views, row padding,
@@ -362,15 +394,21 @@ regions and overflow. The render test `xr_2d_clear_preserves_extended_components
 uses the packet decoder for the four clears. On A650 use `metal_xr=SystemCheck`
 to try the one-level 2D storage path. No IOSurface or display format changes.
 
-The A650 Mesa target runs the three `xr_round_` tests in
+The A650 Mesa target runs five `xr_round_` tests in
 `graphics/arcturus/validation/{compiler,render}_test.cpp`. The render test
-checks actual clear values in the GPU plane before packing. The compiler tests
-compare AIR variants, check the blend's coherent read and reject unsupported
-factors. The packet decoder covers compute and drawing in both GMEM and sysmem
-and an ordinary RGBA16F binding on the same compute pipeline.
+checks clear values in the GPU plane before packing. The compiler tests
+compare AIR variants, check coherent reads by colour slot and sample, and
+reject unsupported factors. The packet decoder covers compute and drawing
+in both GMEM and sysmem, including ordinary and XR attachments in the same
+pass. The 2x and 4x cases expect one extra draw per XR resolve and check
+that ordinary resolves still run.
+
 `metal_xr_round=SystemCheck` includes `metal_xr` and enables per-store rounding
-for that process. It defaults off. Use `metal.xr.round` on hardware to check
-the numbers after every encoder. The host decoder does not execute ir3.
+for that process. It defaults off. On hardware, use `metal.xr.round` to check
+per-encoder results and `metal.xr.mrt.resolve` to check mixed targets with
+a changing blend colour at 1x, 2x and 4x. The latter reads the result on
+the GPU before checking packed bytes. CPU packing can hide a missing round
+after averaging, and the host decoder does not execute ir3.
 
 ### A650 binary archives
 
@@ -452,3 +490,9 @@ BGRA8, XR and RGBA8 in one queue, in sysmem and in GMEM. Check the recorded
 pass after releasing the pipeline. Only the ordinary target can select the
 fixed-blend companion. The XR blend must still read its destination. The
 packet test checks selection and lifetime, not hardware rounding accuracy.
+
+The A650 msaa_test.cpp and render_test.cpp depth cases cover memoryless
+source actions, late resolves, odd-sized destination levels and rejection
+before narrowing. They check the R2D base and pitch for both D32 formats,
+the bytes on either side and D32 Min and Max encoding under metal_apple3.
+The host does not execute the reduction shader.

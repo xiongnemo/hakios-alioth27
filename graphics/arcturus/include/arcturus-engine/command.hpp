@@ -37,6 +37,15 @@ class Texture;
 
 // GPU-written ICBs retain one real index stream for their lifetime.
 // Only CPU state can name or replace an allocation used by CP_DRAW.
+struct IcbSlotSource {
+    std::shared_ptr<Buffer> buffer;
+    uint64_t offset;
+    unsigned index;
+    bool fragment;
+    bool sameKey(const IcbSlotSource& b) const { return index == b.index && fragment == b.fragment; }
+    bool sameValue(const IcbSlotSource& b) const { return buffer == b.buffer && offset == b.offset; }
+};
+
 struct IcbIndexSource {
     std::shared_ptr<Buffer> buffer;
     uint64_t offset = 0;
@@ -55,6 +64,10 @@ public:
     }
     // Set before the argument encoder exposes the ICB. Rebinding a
     // different stream requires another ICB, even after a slot reset.
+    bool prepareSlotCommands(unsigned primary, unsigned fragment);
+    bool bindSlots(const std::vector<IcbBindingSpec>& specs, const std::vector<Binding>& sets);
+    bool slotBindings(unsigned slot, std::vector<IcbSlotSource>& out) const;
+    void resetSlots(unsigned first, unsigned count);
     bool prepareIndexedCommands();
     bool bindIndexStream(const Binding& binding, unsigned width);
     IcbIndexSource indexStream() const;
@@ -80,6 +93,13 @@ private:
         IcbIndexSource stream;
     };
     std::unique_ptr<IndexLock> indices_;
+    struct SlotTable {
+        std::mutex lock;
+        unsigned primary, fragment;
+        bool compute;
+        std::vector<std::vector<IcbSlotSource>> items;
+    };
+    std::unique_ptr<SlotTable> slots_;
     std::unique_ptr<Bo> bo_;
     uint64_t length_;
     std::function<void()> released_;
@@ -156,9 +176,9 @@ public:
     bool blit(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
               const render::Options& options = render::Options{});
     // Resolve the whole 2x/4x D32F plane to sample zero in a 1x target of the same format. Leave S8 alone.
-    bool resolveDepthSample0(const Texture& src, const Texture& dst);
+    bool resolveDepthSample0(const Texture& src, const Texture& dst, uint32_t level = 0);
     // One GPU draw over a backed D32F target, taking the minimum or maximum of the samples.
-    bool resolveDepthExtrema(const Texture& src, const Texture& dst, bool maximum);
+    bool resolveDepthExtrema(const Texture& src, const Texture& dst, bool maximum, uint32_t level = 0);
     // A buffer holds only one D32S8 plane, in caller-strided rows. A short or unaligned pitch may require staging.
     bool copyPlane(const Texture& texture, render::BlitRect region, const std::shared_ptr<Buffer>& rows,
                    uint64_t offset, uint64_t stride, render::BlitPlane plane, bool upload);
@@ -263,6 +283,7 @@ public:
     void setProfileDraws(bool on) { profileDraws_ = on; }
     // The pass log lists programs without adding per-draw idle waits.
     // Start before recording, read after successful completion.
+    void enableColourLog(uint32_t width, uint32_t height) { enablePassLog(width, height); logColour_ = true; }
     void enablePassLog(uint32_t width, uint32_t height, bool summary = false, bool cost = false);
     void logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const char*, void*), void* context) const;
     std::vector<DrawTime> drawTimes() const;
@@ -400,6 +421,16 @@ private:
         unsigned load = 0, store = 0, clear = 0, resolve = 0;
         bool binned = false, conditional = false, continued = false;
     };
+    bool logColour_ = false;
+    struct ColourView {
+        uint64_t id = 0;
+        uint32_t alias = 0, format = 0, width = 0, height = 0, slot = 0;
+        uint8_t tag = 0;
+        bool surface = false;
+    };
+    struct ColourDraw { ColourView out, in; unsigned sampled = 0; };
+    std::vector<ColourDraw> colours_;    // same order as logDraws_ when enabled
+    std::vector<std::pair<bool, uint64_t>> backings_;
     bool logCost_ = false;
     std::vector<PassCost> logCosts_;
     void recordPassDraw(const Program&, const RenderPass&, const Draw&, const Bindings&, const Bindings&);

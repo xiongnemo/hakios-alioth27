@@ -1689,3 +1689,28 @@ TEST(xr_packed_rows_gpu_values_and_views) {
         CHECK(rt && !Texture::view(rt,PixelFormat(fmt^1),d.type,0,1,0,1,&why));
     }
 }
+
+TEST(apple3_limit_texture_height_and_width_keep_the_last_texel_distinct) {
+    Rig r;
+    for (unsigned width : {16384u, 1u}) {
+        const unsigned height = width == 1 ? 16384 : 1;
+        auto texture = make(r, PixelFormat::kR32Uint, width, height);
+        if (!texture) continue;
+        // The high bit of each extent must reach both sampled and storage
+        // descriptors. A 14-bit mask would instead encode a zero side.
+        const uint32_t dimensions = width | (height << 15);
+        CHECK_EQ(texture->sampledDescriptor().dword[1], dimensions);
+        CHECK_EQ(texture->storageDescriptor().dword[1], dimensions);
+        std::string why;
+        const uint32_t first = 0x84155376u, last = 0x02468aceu;
+        uint32_t read = 0;
+        CHECK(texture->replace(0, 0, 1, 1, &first, sizeof first, &why));
+        CHECK(texture->replace(width-1, height-1, 1, 1, &last, sizeof last, &why));
+        CHECK(texture->read(0, 0, 1, 1, &read, sizeof read, &why));
+        CHECK_EQ(read, first);
+        CHECK(texture->read(width-1, height-1, 1, 1, &read, sizeof read, &why));
+        CHECK_EQ(read, last);
+        CHECK(!texture->replace(width, height-1, 1, 1, &first, sizeof first, &why));
+        CHECK(!texture->read(width-1, height, 1, 1, &read, sizeof read, &why));
+    }
+}

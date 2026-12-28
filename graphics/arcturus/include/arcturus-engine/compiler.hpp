@@ -43,6 +43,7 @@ struct Resource {
     // a member of an argument buffer (air_resource.argbuf_*): the set's own Metal [[buffer(n)]] and the member's byte
     // offset in it; INDEX is then the binding the front end allocated it, not a Metal index. ~0u: not a member
     uint8_t icbIndexWidth = 0, icbIndexBinding = 0; // command_buffer member with a direct device stream
+    std::vector<IcbBindingSpec> icbBindings = {};
     uint32_t argbufSet = ~0u;
     uint32_t argbufOffset = 0;   // kArgbufWhole: the set ITSELF, bound from its first byte (air_resource.argbuf_whole)
 };
@@ -96,8 +97,8 @@ struct CompiledKernel {
 // Metal locations map to dense, private VS descriptors, one per distinct
 // buffer. The DS still sees application resources at their Metal indices.
 struct PatchInputs {
-    struct Stream { uint32_t buffer, stride, bytes; } streams[kMaxVertexBuffers]{};
-    struct Attribute { uint32_t stream, offset; } attributes[kMaxVertexAttributes]{};
+    struct Stream { uint32_t buffer, stride, bytes; bool perPatch; } streams[kMaxVertexBuffers]{};
+    struct Attribute { uint32_t stream, offset, components; } attributes[kMaxVertexAttributes]{};
     uint32_t count = 0;
 };
 
@@ -188,8 +189,14 @@ using FunctionConstants = std::vector<FunctionConstant>;
 // Never cache these variants under the AIR-only key.
 struct XrWrites {
     uint32_t mask = 0, gamma = 0, alpha = 0;
-    ColorBlend blend{};
+    ColorBlend blend{}, more[kMaxColorOutputs - 1]{};
+    uint32_t samples = 1;
+    float constant[4] = {};
+
+    const ColorBlend& at(unsigned slot) const { return slot ? more[slot - 1] : blend; }
 };
+// A private post-pass draw reads the stored samples and writes a rounded XR pixel.
+const Program* xrResolveProgram(uint32_t samples, PixelFormat, std::string* why);
 std::unique_ptr<CompiledStage> compileXrFragment(const void*, size_t, const FunctionConstants&, uint32_t iboBase, const XrWrites&, std::string*);
 std::unique_ptr<CompiledKernel> compileXrKernel(const void*, size_t, const FunctionConstants&, const XrWrites&, std::string*);
 

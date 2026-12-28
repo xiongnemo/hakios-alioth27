@@ -1632,3 +1632,33 @@ TEST(a_dispatch_samples_a_compressed_render_target_and_stores_into_none) {
     copy.textures[1].element = kElemFloat;
     CHECK(has(refused(r, copy, bind({}, {c.get(), rows.get()})), "tex_copy addresses texture 0 as an image, and it is compressed"));
 }
+
+TEST(apple3_limit_dispatch_encodes_512_threads_and_16_kib_shared_memory) {
+    using namespace a6xx;
+    Rig r;
+    auto out = buffer(r, 4096, 0);
+    auto c = buffer(r, 64, 0x5678);
+    const uint32_t local[] = {512, 1, 1}, groups[] = {1, 1, 1};
+    Bindings tg{{Binding{out.get(), 0}, Binding{c.get(), 0}}, {}, {}, {}};
+    tg.sharedBytes = 16384;
+    Encoded item(r, kernels::fill_id_air, groups, local, tg);
+    CHECK(item.ok);
+    if (!item.ok) return;
+    const auto index = item.findReg(REG_A6XX_SP_CS_CTRL_REG1);
+    CHECK(index < item.stream.words().size());
+    if (index < item.stream.words().size()) {
+        CHECK_EQ((item.stream.words()[index] & A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__MASK) >>
+                 A6XX_SP_CS_CTRL_REG1_SHARED_SIZE__SHIFT, 15u);
+    }
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->dispatch(kernels::fill_id_air, groups, local, tg));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(s.dispatches, 1u);
+    CHECK_EQ(s.lastDispatch.local[0], 512u);
+    CHECK_EQ(s.lastDispatch.local[1], 1u);
+    CHECK_EQ(s.lastDispatch.local[2], 1u);
+}

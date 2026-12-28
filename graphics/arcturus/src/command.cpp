@@ -60,6 +60,87 @@ std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset) {
     return b;
 }
 
+// Attach one strong reference per slot and destination. A GPU record
+// cannot supply a pointer. Read the plan only, never data the producer
+// will write later. Refuse a changed mapping until the CPU resets its
+// slot: another producer may have written only some of the records.
+bool Buffer::prepareSlotCommands(unsigned primary, unsigned fragment) {
+    if (slots_ || !contents() || length() < 80 || (!primary && !fragment) || primary > 31 || fragment > 31)
+        return false;
+    uint32_t h[2];
+    memcpy(h, contents(), sizeof(h));
+    if (!h[0] || h[0] > 4096 || 16u + h[0]*64u != length() ||
+        (h[1] != 1 && h[1] != 2 && h[1] != 32) || (h[1] == 32 && fragment)) return false;
+    slots_ = std::make_unique<SlotTable>();
+    slots_->items.resize(h[0]);
+    slots_->compute = h[1] == 32;
+    slots_->primary = primary;
+    slots_->fragment = fragment;
+    return true;
+}
+
+bool Buffer::bindSlots(const std::vector<IcbBindingSpec>& specs, const std::vector<Binding>& sets) {
+    if (!slots_ || specs.empty() || specs.size() > 256) return false;
+    auto& table = *slots_;
+    const unsigned n = unsigned(table.items.size());
+    // Validate a producer entirely before publishing any part of it.
+    std::vector<std::vector<IcbSlotSource>> next(n);
+    for (auto& s : specs) {
+        const bool fragment = s.stage == 2;
+        if (s.stage < 1 || s.stage > 3 || ((s.stage == 3) != table.compute) ||
+            s.dst >= (fragment ? table.fragment : table.primary) || s.src >= sets.size() ||
+            s.src >= 31 || (s.slot != ~0u && s.slot >= n)) return false;
+        auto src = sets[s.src];
+        if (!src.buffer || src.buffer->indices_ || src.buffer->slots_ ||
+            !bo().sameDevice(src.buffer->bo()) || src.offset >= src.buffer->length()) return false;
+        uint64_t alias = 0;
+        auto b = bufferAt(src.buffer->gpuAddress(), &alias);
+        if (b.get() != src.buffer || alias) return false;
+        unsigned begin = s.slot == ~0u ? 0 : s.slot, end = s.slot == ~0u ? n : s.slot+1;
+        for (unsigned i = begin; i < end; ++i) {
+            uint64_t offset = uint64_t(i)*s.stride + s.base;
+            if (offset > UINT32_MAX || offset >= b->length()-src.offset ||
+                (table.compute && ((offset+src.offset) & 3))) return false;
+            IcbSlotSource v{b, offset+src.offset, s.dst, fragment};
+            auto& row = next[i];
+            auto prev = std::find_if(row.begin(), row.end(), [&](auto& x){ return x.sameKey(v); });
+            if (prev == row.end()) row.push_back(v);
+            else if (!prev->sameValue(v)) return false;
+        }
+    }
+    std::lock_guard<std::mutex> guard(table.lock);
+    for (unsigned i = 0; i < n; ++i) {
+        if (next[i].empty() || table.items[i].empty()) continue;
+        const auto& old = table.items[i];
+        if (old.size() != next[i].size()) return false;
+        for (auto& v : next[i]) {
+            if (std::none_of(old.begin(), old.end(), [&](auto& x){ return x.sameKey(v) && x.sameValue(v); }))
+                return false;
+        }
+    }
+    for (unsigned i = 0; i < n; ++i) if (!next[i].empty()) table.items[i].swap(next[i]);
+    return true;
+}
+
+bool Buffer::slotBindings(unsigned slot, std::vector<IcbSlotSource>& out) const {
+    if (!slots_ || slot >= slots_->items.size()) return false;
+    std::vector<IcbSlotSource> copy;
+    {
+        std::lock_guard<std::mutex> guard(slots_->lock);
+        copy = slots_->items[slot];
+    }
+    out.swap(copy);
+    return true;
+}
+
+void Buffer::resetSlots(unsigned first, unsigned count) {
+    if (!slots_ || first >= slots_->items.size() || !count || count > slots_->items.size()-first) return;
+    // A no-copy resource can invoke client code on destruction.
+    std::vector<std::vector<IcbSlotSource>> retired(count);
+    std::lock_guard<std::mutex> guard(slots_->lock);
+    for (unsigned i = 0; i < count; ++i) slots_->items[i+first].swap(retired[i]);
+}
+
 bool Buffer::prepareIndexedCommands() {
     if (indices_ || !contents() || length() < 80) return false;
     uint32_t header[2];
@@ -70,7 +151,7 @@ bool Buffer::prepareIndexedCommands() {
 }
 
 bool Buffer::bindIndexStream(const Binding& binding, unsigned width) {
-    if (!indices_ || !binding.buffer || binding.buffer->indices_ || (width != 2 && width != 4) ||
+    if (!indices_ || !binding.buffer || binding.buffer->indices_ || binding.buffer->slots_ || (width != 2 && width != 4) ||
         !bo().sameDevice(binding.buffer->bo()) || binding.offset % 4 || binding.offset >= binding.buffer->length()) return false;
     const uint64_t available = binding.buffer->length() - binding.offset;
     if (available < width || available > UINT32_MAX) return false;
@@ -689,6 +770,18 @@ void CommandBuffer::logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const 
             if (d.pass != i) continue;
             char label[192];
             int len = snprintf(label, sizeof(label), " %u:%s/%uw/%uv/%ux%u", d.index, d.name, d.fsWords, d.vertices, d.width, d.height);
+            if (logColour_ && j < colours_.size() && len >= 0 && size_t(len) < sizeof(label)) {
+                const auto& cs = colours_[j];
+                const auto& o = cs.out;
+                const auto& t = cs.in;
+                const int more = snprintf(label + len, sizeof(label) - size_t(len),
+                    "[L%u=#%llu%c%u:%u:%u n%u t%u=#%llu%c%u:%u:%u:%ux%u]",
+                    o.slot, (unsigned long long)o.id, o.surface ? 'S' : 'B', o.alias, o.format, unsigned(o.tag),
+                    cs.sampled, t.slot, (unsigned long long)t.id, t.surface ? 'S' : 'B', t.alias, t.format, unsigned(t.tag),
+                    t.width, t.height);
+                if (more < 0 || size_t(more) >= sizeof(label) - size_t(len)) break;
+                len += more;
+            }
             if (d.selection && len >= 0 && size_t(len) < sizeof(label)) {
                 const int nTag = snprintf(label + len, sizeof(label) - size_t(len), "@%u.%u%c",
                                           uint32_t(d.selection >> 24), unsigned((d.selection >> 8) & 0xffff), int(d.selection & 0xff));
