@@ -1045,22 +1045,27 @@ aw8697_effect(void)
 
 /* haptic=5: a waveform nobody feels first; then taps, waveform 2 at the full gain, a soft one too */
 static void
-aw8697_taps(void)
+aw8697_taps_run(bool trace)
 {
 	make_waveforms(11, 8);
-	phone_with_aw8697("haptic=5");
+	phone_with_aw8697(trace ? "haptic=5 haptic_trace=1" : "haptic=5");
 	WAIT_FOR(logged("THE MOTOR PLAYS WHAT DARWIN PLAYS"), 20000);
 	CHECK(waveforms_started == 1 && starts[0].waveform == 11 && starts[0].loop == 0 && starts[0].gain == 0x08, "the first at 0x08: %u %u %#x",
 	    waveforms_started, starts[0].waveform, starts[0].gain);
 	darwin_plays(20000, 20);
 	WAIT_FOR(logged("haptic: tap 1:"), 2000);
 	usleep(150000);
+	CHECK(logged("hpt: tap=1 onset_us=") == trace && logged(" activate_us=") == trace &&
+	    logged(" active_us=") == trace && logged(" go_us=") == trace, "timestamps only if asked");
 	darwin_plays(1500, 20);
 	WAIT_FOR(logged("haptic: tap 2:"), 2000);
 	CHECK(waveforms_started == 3 && starts[1].waveform == 2 && starts[1].gain == 0x80 && starts[2].waveform == 2 && starts[2].gain == 0x80,
 	    "two taps, both at 0x80: %u %#x %#x", waveforms_started, starts[1].gain, starts[2].gain);
 	CHECK(started_in_standby == 0 && !logged("PUT INTO RESET"), "nothing wrong: %s", log_text);
 }
+
+static void aw8697_taps(void) { aw8697_taps_run(false); }
+static void aw8697_trace(void) { aw8697_taps_run(true); }
 
 static void
 aw8697_vibration(void)
@@ -1166,7 +1171,7 @@ main(int argc, char **argv)
 		{ "a_tap_at_a_fixed_gain", a_tap_at_a_fixed_gain }, { "a_tap_by_default_unchanged", a_tap_by_default_unchanged },
 		{ "a_tap_gain_bounded", a_tap_gain_bounded },
 		{ "aw8697_look_only", aw8697_look_only }, { "aw8697_configured", aw8697_configured }, { "aw8697_effect", aw8697_effect },
-		{ "aw8697_taps", aw8697_taps }, { "aw8697_vibration", aw8697_vibration }, { "aw8697_boost_short", aw8697_boost_short },
+		{ "aw8697_taps", aw8697_taps }, { "aw8697_trace", aw8697_trace }, { "aw8697_vibration", aw8697_vibration }, { "aw8697_boost_short", aw8697_boost_short },
 		{ "aw8697_supply_low", aw8697_supply_low }, { "aw8697_never_measured", aw8697_never_measured },
 		{ "aw8697_another_chip", aw8697_another_chip },
 	};

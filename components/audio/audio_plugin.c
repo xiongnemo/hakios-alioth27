@@ -58,6 +58,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <sys/ioctl.h>
+#include <sys/sysctl.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -378,12 +379,118 @@ release(__unused void *driver)
 	return 1;
 }
 
+/* haptic_trace=1. The actuator alone. No samples kept, no waiting and no log on the
+ * I/O path. Start/stop and the mixer may cross. Try once, count such a boundary
+ * and never assign an old callback to the next start. */
+static bool hpt;
+static unsigned hpt_run, hpt_active, hpt_outside, hpt_early, hpt_raced;
+static unsigned char hpt_busy;
+struct hpt_session {
+	UInt64 anchor, ready, first, nonzero, loud;
+	unsigned n, zero, over, nofd, short_io, errors;
+	unsigned offset;
+	bool valid;
+	double ahead;
+};
+static struct hpt_session hpt_s;
+
+static bool
+hpt_requested(void)
+{
+	char args[2048];
+	size_t length = sizeof(args);
+	unsigned count = 0;
+
+	if (sysctlbyname("kern.bootargs", args, &length, NULL, 0) || !length ||
+	    length > sizeof(args) || args[length - 1]) return false;
+	char *save = NULL;
+	for (char *s = strtok_r(args, " \t\n", &save); s; s = strtok_r(NULL, " \t\n", &save)) {
+		if (strncmp(s, "haptic_trace=", 13)) continue;
+		if (strcmp(s, "haptic_trace=1") || ++count != 1) return false;
+	}
+	return count == 1;
+}
+
+static UInt64
+hpt_us(UInt64 ticks)
+{
+	return (UInt64)(ticks / ticks_per_frame * (1000000.0 / HAKIOS_AUDIO_RATE));
+}
+
+static void
+hpt_start(UInt64 anchor)
+{
+	if (__atomic_test_and_set(&hpt_busy, __ATOMIC_ACQUIRE)) {
+		__atomic_fetch_add(&hpt_raced, 1u, __ATOMIC_RELAXED);
+		return;
+	}
+	hpt_s = (struct hpt_session){ .anchor = anchor, .ready = mach_absolute_time() };
+	__atomic_store_n(&hpt_active, ++hpt_run, __ATOMIC_RELEASE);
+	__atomic_clear(&hpt_busy, __ATOMIC_RELEASE);
+}
+
+static void
+hpt_mix(unsigned run, UInt64 now, const AudioServerPlugInIOCycleInfo *cycle, unsigned offset,
+    int peak, int fd, ssize_t taken, size_t wanted)
+{
+	if (!run) {
+		__atomic_fetch_add(&hpt_outside, 1u, __ATOMIC_RELAXED);
+		if (peak > 0) __atomic_fetch_add(&hpt_early, 1u, __ATOMIC_RELAXED);
+		return;
+	}
+	if (__atomic_test_and_set(&hpt_busy, __ATOMIC_ACQUIRE)) {
+		__atomic_fetch_add(&hpt_raced, 1u, __ATOMIC_RELAXED);
+		return;
+	}
+	if (run != __atomic_load_n(&hpt_active, __ATOMIC_ACQUIRE)) {
+		__atomic_fetch_add(&hpt_raced, 1u, __ATOMIC_RELAXED);
+	} else {
+		struct hpt_session *s = &hpt_s;
+		if (!s->n++) s->first = now;
+		if (!peak) s->zero++;
+		else if (!s->nonzero) s->nonzero = now;
+		if (peak > 256 && !s->over++) {
+			s->loud = now;
+			s->offset = offset;
+			if (cycle && (cycle->mOutputTime.mFlags & kAudioTimeStampHostTimeValid)) {
+				UInt64 due = cycle->mOutputTime.mHostTime;
+				s->valid = true;
+				s->ahead = (due >= now ? (double)(due - now) : -(double)(now - due)) /
+				    ticks_per_frame * (1000000.0 / HAKIOS_AUDIO_RATE) + offset * (1000000.0 / HAKIOS_AUDIO_RATE);
+			}
+		}
+		if (fd < 0) s->nofd++;
+		else if (taken < 0) s->errors++;
+		else if ((size_t)taken != wanted) s->short_io++;
+	}
+	__atomic_clear(&hpt_busy, __ATOMIC_RELEASE);
+}
+
+static void
+hpt_stop(void)
+{
+	unsigned run = __atomic_exchange_n(&hpt_active, 0, __ATOMIC_ACQ_REL);
+	if (!run || __atomic_test_and_set(&hpt_busy, __ATOMIC_ACQUIRE)) {
+		say("hpt: incomplete start/stop race\n");
+		return;
+	}
+	struct hpt_session s = hpt_s;
+	__atomic_clear(&hpt_busy, __ATOMIC_RELEASE);
+	say("hpt: run=%u mixes=%u zero=%u over256=%u nofd=%u short=%u err=%u outside_total=%u nonzero_outside_total=%u races_total=%u\n",
+	    run, s.n, s.zero, s.over, s.nofd, s.short_io, s.errors, __atomic_load_n(&hpt_outside, __ATOMIC_RELAXED),
+	    __atomic_load_n(&hpt_early, __ATOMIC_RELAXED), __atomic_load_n(&hpt_raced, __ATOMIC_RELAXED));
+	say("hpt: run=%u start_us=%llu ready_us=%llu mix_us=%llu nonzero_us=%llu over_us=%llu offset=%u valid=%d ahead_us=%.0f\n",
+	    run, hpt_us(s.anchor), hpt_us(s.ready - s.anchor), s.n ? hpt_us(s.first - s.anchor) : 0,
+	    s.nonzero ? hpt_us(s.nonzero - s.anchor) : 0, s.over ? hpt_us(s.loud - s.anchor) : 0, s.offset, s.valid, s.ahead);
+}
+
 static OSStatus
 initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef the_host)
 {
 	mach_timebase_info_data_t timebase;
 
 	host = the_host;
+	hpt = hpt_requested();
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
@@ -1062,6 +1169,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		}
 		if (d->object == OBJECT_ACTUATOR) {
 			haptic_open();
+			if (hpt) hpt_start(__atomic_load_n(&d->anchor, __ATOMIC_ACQUIRE));
 		}
 		if (d->object == OBJECT_CODEC) {
 			codec_open();
@@ -1089,6 +1197,7 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 			codec_close();
 		} else if (d->object == OBJECT_ACTUATOR) {
 			haptic_stopped();
+			if (hpt) hpt_stop();
 		} else if (d->output != 0) {
 			say("hakios: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / HAKIOS_AUDIO_RATE,
 			    written % HAKIOS_AUDIO_RATE * 100 / HAKIOS_AUDIO_RATE, refused, HAKIOS_AUDIO_DEVICE);
@@ -1183,9 +1292,12 @@ haptic_stopped(void)
 }
 
 static void
-actuator_write(const int16_t *samples, UInt32 frames)
+actuator_write(const int16_t *samples, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle)
 {
 	static bool said;
+	unsigned run = hpt ? __atomic_load_n(&hpt_active, __ATOMIC_ACQUIRE) : 0;
+	UInt64 now = hpt ? mach_absolute_time() : 0;
+	ssize_t taken = -1;
 	int peak = 0, fd = __atomic_load_n(&haptic, __ATOMIC_ACQUIRE);
 
 	for (UInt32 i = 0; i < frames; i++) {
@@ -1194,7 +1306,14 @@ actuator_write(const int16_t *samples, UInt32 frames)
 		peak = v > peak ? v : peak;
 	}
 	if (fd >= 0) {
-		(void)write(fd, samples, (size_t)frames * 2);
+		taken = write(fd, samples, (size_t)frames * 2);
+	}
+	if (hpt) {
+		unsigned i = 0;
+		if (peak > 256 && run) {
+			while (i < frames && samples[i] >= -256 && samples[i] <= 256) i++;
+		}
+		hpt_mix(run, now, cycle, i, peak, fd, taken, (size_t)frames * 2);
 	}
 	if (peak > 0) {
 		haptic_played++;
@@ -1226,7 +1345,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		/* the speaker's and Hawking's inputs: silence */
 		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
-		actuator_write(buffer, frames);
+		actuator_write(buffer, frames, cycle);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
 		/* the kernel takes it all or leaves it: this thread must not wait */
 		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
