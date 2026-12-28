@@ -52,3 +52,22 @@ hm_poster_window(uint64_t *last, uint64_t now)
 	if (now <= old || now - old < 5000) return 0;
 	return __atomic_compare_exchange_n(last, &old, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) ? now - old : 0;
 }
+
+/* Only the two flag bytes in the view's own instance storage are sampled.
+ * The Swift class can move them on a later build. */
+static inline bool
+hm_poster_offsets(size_t inherited, size_t size, size_t indefinite, size_t active)
+{
+	return inherited >= sizeof(void *) && indefinite >= inherited && active >= inherited &&
+	    indefinite < size && active < size && indefinite != active;
+}
+
+enum hm_poster_tick { HM_NO_TOKEN, HM_INDEFINITE, HM_LINK_IDLE, HM_UNKNOWN, HM_TICKS };
+
+static inline enum hm_poster_tick
+hm_poster_tick_kind(unsigned indefinite, unsigned active)
+{
+	if (indefinite > 1 || active > 1) return HM_UNKNOWN;
+	if (!active) return HM_LINK_IDLE;
+	return indefinite ? HM_INDEFINITE : HM_NO_TOKEN;
+}

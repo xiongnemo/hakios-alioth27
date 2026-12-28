@@ -41,3 +41,16 @@ TEST(poster_trace_windows_do_not_poll_an_idle_process) {
     CHECK_EQ(hm_poster_window(&last, 60000), 54587ull);
     CHECK_EQ(hm_poster_window(&last, 59999), 0ull);
 }
+
+TEST(poster_trace_uses_only_the_local_views_two_valid_flags) {
+    CHECK(hm_poster_offsets(32, 128, 64, 72));
+    CHECK(!hm_poster_offsets(32, 128, 64, 64));
+    CHECK(!hm_poster_offsets(32, 128, 64, 128));
+    CHECK(!hm_poster_offsets(32, 128, 31, 72));
+    CHECK(!hm_poster_offsets(32, 128, 64, (size_t)-1));
+    CHECK_EQ(hm_poster_tick_kind(1, 1), HM_INDEFINITE);
+    CHECK_EQ(hm_poster_tick_kind(0, 1), HM_NO_TOKEN);
+    CHECK_EQ(hm_poster_tick_kind(1, 0), HM_LINK_IDLE);
+    CHECK_EQ(hm_poster_tick_kind(3, 1), HM_UNKNOWN);
+    CHECK_EQ(hm_poster_tick_kind(0, 2), HM_UNKNOWN);
+}
