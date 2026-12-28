@@ -143,7 +143,12 @@ thread_local bool Deferrer::worker_ = false;
 struct arcturus_engine_device {
     std::unique_ptr<Gpu> gpu;
     bool apple3 = false;
+    bool msStencilLinear = false;
 };
+
+void arcturus_engine_device_set_ms_stencil(arcturus_engine_device* d, int enabled) {
+    if (d != nullptr) d->msStencilLinear = enabled != 0;
+}
 
 void arcturus_engine_device_set_apple3(arcturus_engine_device* d, int enabled) {
     if (d != nullptr) d->apple3 = enabled != 0;
@@ -708,6 +713,7 @@ arcturus_engine_texture* arcturus_engine_texture_new_multisample(arcturus_engine
     desc.height = height;
     desc.samples = samples;
     desc.usage = usage;
+    desc.msStencilLinear = d && d->msStencilLinear;
     if (pixelFormat == kMetalStencil8) return newStencil8(d, desc);
     desc.msDepthPitch = arcturus_engine_device_apple3(d);
     std::string why;

@@ -267,3 +267,8 @@ the sysmem fallback. The case is a packet/model check and does not claim that a 
 pixels. The System Check source cases for build 80 live in the separate System Check checkout.
 `metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the
 `metal_nocopy_tex=SystemCheck` option.
+
+The same render suite includes `ms_stencil_whole_clear_respects_the_last_half_tile`.
+It checks the 1125 by 2436 allocation without allocating it, then tests 2x and 4x
+clears in small planes with and without a short last tile. On A650 the trial
+`metal_ms_stencil=SystemCheck` selects the full-plane linear word fill for that tail case.

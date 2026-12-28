@@ -1065,16 +1065,24 @@ void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, u
     // (a multisample plane is filled whole, as fillStream fills a multisample depth: every byte of its pitch, its rows to 16
     // -- one value, so however its tiles order the samples)
     const bool whole = t.samples() > 1;
-    const uint32_t W = whole ? uint32_t(t.stencilPitch()) : t.width(), H = whole ? (t.height() + 15) / 16 * 16 : t.height();
-    const uint32_t blit = rb2dBlitCntlClear(FMT6_8_UINT, R2D_INT8);
+    const uint32_t H = whole ? (t.height() + 15) / 16 * 16 : t.height();
+    // TILE6_3 at cpp 1 expects a multiple of 32 rows. An MSAA S8 plane
+    // (cpp 2 or 4) can end 16 rows sooner. A constant fill of that entire
+    // allocation needs no swizzle: each word has four equal bytes. Only
+    // use it when the 8-bit view would extend past the plane.
+    const bool words = whole && t.desc().msStencilLinear && (H & 16) != 0;
+    const uint32_t W = whole ? uint32_t(t.stencilPitch()) / (words ? 4 : 1) : t.width();
+    const uint32_t fmt = words ? FMT6_32_UINT : FMT6_8_UINT;
+    const uint32_t solid = (value & 255u) * (words ? 0x01010101u : 1u);
+    const uint32_t blit = rb2dBlitCntlClear(fmt, words ? R2D_INT32 : R2D_INT8);
     const uint64_t at = t.gpuAddress() + t.stencilOffset();
     reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
     reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
     reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, blit);
-    reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(FMT6_8_UINT, false, true, false));
+    reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(fmt, false, true, false));
     regs(stream, REG_A6XX_GRAS_2D_DST_TL, {regXY(0, 0), regXY(W - 1, H - 1)});
-    regs(stream, REG_A6XX_RB_2D_SRC_SOLID_C0, {value & 0xffu, 0, 0, 0});
-    regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(FMT6_8_UINT, TILE6_3, WZYX, false), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(t.stencilPitch()))});
+    regs(stream, REG_A6XX_RB_2D_SRC_SOLID_C0, {solid, 0, 0, 0});
+    regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(fmt, words ? TILE6_LINEAR : TILE6_3, WZYX, false), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(t.stencilPitch()))});
     regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableStencilClearFlushAt, kStencilClearFlushValue, false);
