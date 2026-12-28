@@ -304,6 +304,47 @@ Steps 1 to 5 alone, and any that fails, end with the modem in reset and the syst
 - The firmware files taken from the same phone, for the parts that need them: never published.
 - Apple's files (IPSW): never in this repository.
 
+## Making the images
+
+The small image and the system image, from this repository, an IPSW of Apple's and the phone's own Android. Run whole on
+29 December 2026 under WSL 1 (Debian) with the kernel, theos and the IPSW's files already there; what came out has the same
+files as the images the port was developed with. Not tried on another computer yet.
+
+You need what [darwin/README.md](../../../../../darwin/README.md) lists (the kernel built once, theos with the iPhoneOS 16.5
+SDK, `ldid`, `ipsw`), Python 3, 7-Zip, about 40 GB, and the IPSW of iOS 27.2 for the iPhone 11
+(`iPhone12,1_27.2_24B119_Restore.ipsw`, from Apple's servers).
+
+```sh
+export BOARD=alioth HAKIOS_BOARD=alioth BUILD=24B119 IOS=$PWD/../ios27
+
+# once: Apple's files unpacked, and their pointer authentication taken out (this CPU has none)
+darwin/tools/unpack.sh iPhone12,1_27.2_24B119_Restore.ipsw "$IOS"
+arch/arm64/tools/pacstrip cache "$IOS/dyld-strip" "$IOS"/dyld/dyld_shared_cache_arm64e{,.[0-9]*}
+python3 darwin/tools/fips26.py "$IOS/dyld-strip" \
+    AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18 \
+    F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1
+
+# the phone's firmware, with the phone in Android and root given to the shell: nothing on it is written
+darwin/tools/pull-alioth-firmware.sh
+
+# our libraries, the Metal driver for the Adreno 650, and the small image
+bash darwin/userland/inj26.sh
+IOS_ARCH=arm64e ARCTURUS_CHIP=650 bash darwin/userland/arcturus.sh
+SETUP=0 JB=0 SLPI_FW_DIR=$PWD/firmware/alioth/slpi SLPI_REGISTRY=1 bash darwin/userland/root26-darwin.sh
+
+# the system image: 4,282,834,944 bytes, 12 MB under what one download takes
+METAL=1 JB=0 LAUNCHDAEMONS=$IOS/jobs26 WORK=$IOS/image-tree python3 darwin/tools/mkimage26.py --prune \
+    --leave-out arch/arm64/boot/dts/alioth/ram-image.txt "$IOS/system27.apfs"
+
+# the loader, told which iPhone Darwin is to run on
+arch/arm64/boot/build.sh
+```
+
+`SETUP=0` marks the setup assistant as done; `JB=0` leaves the package manager's files out. A network for iOS to join by
+itself goes into `firmware/alioth/fw/network`: a line with its name, a line with its passphrase, more of them below.
+
+**Keep the images to yourself.** They hold Apple's files, the vendor's firmware, this phone's calibration and Bluetooth
+address, and the passphrase of your Wi-Fi when you gave one.
 ## Notes
 
 - `loader { fb-base }` is the POCO F4's as well. The loader tells boards apart by that address alone, so a build must
