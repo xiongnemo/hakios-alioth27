@@ -6665,6 +6665,8 @@ alioth_sixty(uint32_t edges, uint32_t frames, uint64_t us)
 static bool
 alioth_measure(const struct hakios_board *b, struct alioth_display *d)
 {
+	/* the display processor's registers from the 32 KB its first control path is in, the pipe among them */
+	const uint32_t mdp = b->display.ctl0 & ~0x7fffu;
 	vm_offset_t g, c, mdss, i;
 	uint32_t size, addr, stride, xy, out, layer, flush, sync, automatic, video, te, frame, edges, sent;
 	uint64_t start, us;
@@ -6685,13 +6687,16 @@ alioth_measure(const struct hakios_board *b, struct alioth_display *d)
 		printf("alioth-scan: missing bus clock or power, no display registers read\n");
 		return false;
 	}
-	mdss = ml_io_map(0x0ae00000, 0x8000);
+	if ((b->display.scanout_pipe & ~0x7fffu) != mdp) {
+		return false;
+	}
+	mdss = ml_io_map(mdp, 0x8000);
 	i = ml_io_map(b->display.intf & ~0xfffu, 0x1000);
 	if (!mdss || !i || !alioth_clocked(d)) {
 		return false;
 	}
-	d->vig = mdss + (b->display.scanout_pipe - 0x0ae00000);
-	d->ctl = mdss + (b->display.ctl0 - 0x0ae00000);
+	d->vig = mdss + (b->display.scanout_pipe - mdp);
+	d->ctl = mdss + (b->display.ctl0 - mdp);
 	d->intf = i + (b->display.intf & 0xfffu);
 	size = rd(d->vig);
 	xy = rd(d->vig + 0x08);

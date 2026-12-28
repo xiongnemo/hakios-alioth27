@@ -52,6 +52,7 @@
 #include "src/unit.c"             /* this unit's identity: serial numbers, ECID, addresses, from one seed */
 #include "src/window.c"           /* the kernel's memory: the firmware's map and the block chosen from it */
 #include "src/pac.c"              /* pointer authentication of the kernel image: keys, and the image's pointers signed */
+#include "src/alioth_tcs.c"       /* the K40's power votes looked at, before and after (alioth_tcs=1) */
 #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
 #include "src/usb.c"              /* the USB command channel: a small server of the fastboot protocol */
 #include "src/dsu_write.c"        /* the system image written through its extents, and nowhere else */

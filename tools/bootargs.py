@@ -32,7 +32,7 @@ PATCHES = ROOT / 'kernel/patches'
 OUT = ROOT / 'Documentation/boot-args.md'
 
 READ = re.compile(r'(?:PE_parse_boot_argn|PE_parse_boot_arg_str|PE_parse_boot_arg)\(\s*"([A-Za-z0-9_]+)"|'
-                  r'TUNABLE(?:_WRITEABLE|_DEV_WRITEABLE|_DT)?\([^;]*?"([A-Za-z0-9_]+)"')
+                  r'TUNABLE(?:_WRITEABLE|_DEV_WRITEABLE|_DT|_STR)?\([^;]*?"([A-Za-z0-9_]+)"')
 COMMENT = re.compile(r'/\*.*?\*/', re.S)
 SOURCES = ('.c', '.cpp', '.h', '.s', '.m')
 

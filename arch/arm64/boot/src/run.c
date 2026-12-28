@@ -32,8 +32,6 @@ entropy(uint8_t *out, unsigned length)
  */
 static int starts_with(const char *s, const char *prefix);
 
-#include "alioth_tcs.c"
-
 /*
  * A core of the last kernel the firmware still says is on (the check at the end of run_kernel()): it runs that kernel's
  * code in the window the next kernel would be copied into, and would run the new one's bytes as its own. No kernel is

@@ -1,5 +1,4 @@
-/*
- * "oem screenshot": the frame on the panel, for the host.
+/* Part of the loader (included by loader.c, not compiled alone): "oem screenshot", the frame on the panel, for the host.
  *
  * A kernel that shows the window server's surfaces as they are has them drawn into again as soon as the next one is on the
  * panel, and the host takes some tenths of a second to fetch 10 MB. Sent from where it lies, a picture that moves came out
