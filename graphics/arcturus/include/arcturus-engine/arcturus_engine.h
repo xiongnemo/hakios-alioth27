@@ -793,6 +793,9 @@ void arcturus_engine_cb_wait_scheduled(arcturus_engine_cb *cb);
 uint32_t arcturus_engine_cb_fence(arcturus_engine_cb *cb);
 int arcturus_engine_queue_fence_passed(arcturus_engine_queue *queue, uint32_t fence);
 enum arcturus_engine_status arcturus_engine_cb_status(arcturus_engine_cb *cb);
+/* Nonblocking observation for callback diagnostics. Does not drain a deferred
+ * recorder or wait for a fence. Set *fence to zero unless published. */
+enum arcturus_engine_status arcturus_engine_cb_observe(arcturus_engine_cb *cb, uint32_t *fence);
 /* why it ended in ARCTURUS_ENGINE_ERROR, or "" */
 const char *arcturus_engine_cb_error(arcturus_engine_cb *cb);
 /* Host uptime in nanoseconds at submit, return from successful submit, and observation of the fence.

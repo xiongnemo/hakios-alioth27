@@ -267,3 +267,12 @@ the sysmem fallback. The case is a packet/model check and does not claim that a 
 pixels. The System Check source cases for build 80 live in the separate System Check checkout.
 `metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the
 `metal_nocopy_tex=SystemCheck` option.
+
+The same Arcturus target runs `validation/c_api_test.cpp` to check the nonblocking
+submission observation before and after publication and on failure. The case in
+`validation/fp32_probe_test.cpp` checks the `metal_sg_at` gate, time bounds,
+multiple output surfaces and console line lengths. This opt-in A650 diagnostic
+requires backboardd, `fb_swap_pairs=1` and `fb_swap_guard=1` or `2`. Use the
+kernel uptime in whole seconds, for example `metal_sg_at=315` to sample command
+buffers created from second 315 through 319 (exclusive). The engine buffers
+the observations in RAM and logs them with `sgE:` after a two-second grace period.

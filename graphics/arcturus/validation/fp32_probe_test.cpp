@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT
+#include "../runtime/swap_engine.h"
+#include <cstdio>
 #include "../runtime/fp32_probe.h"
 #include "../runtime/gmem_heavy.h"
 #include "test.hpp"
@@ -285,4 +287,40 @@ TEST(gmem_heavy_distinguishes_the_compositors_normal_bits_from_an_override) {
     CHECK(!hm_gmem_heavy_armed("backboardd", true, false, 640u));
     CHECK(!hm_gmem_heavy_armed("backboardd", true, true, 0x0c000280u));  // canary
     CHECK(!hm_gmem_heavy_armed("Window", true, true, 640u));
+}
+
+TEST(swap_engine_only_observes_window_server_callbacks_in_the_chosen_window) {
+    const uint32_t chip = 0x06050002u;
+    const char* bb = "backboardd";
+    const char* args = "fb_swap_pairs=1 fb_swap_guard=2 metal_sg_at=315";
+    const auto epoch = hm_sg_epoch(chip, bb, args);
+    CHECK_EQ(epoch, 315000000u);
+    CHECK(hm_sg_epoch(chip, bb, "fb_swap_pairs=1 fb_swap_guard=1 metal_sg_at=315") == epoch);
+    CHECK(!hm_sg_epoch(0x06030500u, bb, args));
+    CHECK(!hm_sg_epoch(chip, "SpringBoard", args));
+    CHECK(!hm_sg_epoch(chip, bb, "metal_sg_at=315"));
+    CHECK(!hm_sg_epoch(chip, bb, "fb_swap_pairs=1 fb_swap_guard=0 metal_sg_at=315"));
+    CHECK(!hm_sg_epoch(chip, bb, "fb_swap_pairs=1 fb_swap_guard=2"));
+    for (const char* bad : {"0", "01", "-1", "1a", "5 metal_sg_at=7", "320 fb_swap_pairs=1", "86401", ""}) {
+        std::string s = std::string("fb_swap_pairs=1 fb_swap_guard=2 metal_sg_at=") + bad;
+        CHECK(!hm_sg_epoch(chip, bb, s.c_str()));
+    }
+    CHECK(!hm_sg_inside(0, 1));
+    CHECK(!hm_sg_inside(epoch, epoch - 1));
+    CHECK(hm_sg_inside(epoch, epoch));
+    CHECK(hm_sg_inside(epoch, epoch + 3999999));
+    CHECK(!hm_sg_inside(epoch, epoch + 4000000));
+    CHECK_EQ(hm_sg_delta(epoch, 0), 0u);
+    CHECK_EQ(hm_sg_delta(epoch, epoch), 1u);
+    CHECK_EQ(hm_sg_target(0, 12), 12u);
+    CHECK_EQ(hm_sg_target(12, 0), 12u);
+    CHECK_EQ(hm_sg_target(12, 12), 12u);
+    CHECK_EQ(hm_sg_target(12, 13), UINT32_MAX);
+    CHECK_EQ(hm_sg_target(UINT32_MAX, 13), UINT32_MAX);
+    const unsigned m = UINT32_MAX;
+    const int prefix = sizeof("ArcturusEngine[backboardd 2147483647]: ") - 1;
+    CHECK(prefix + snprintf(nullptr, 0, HM_SG_CB, unsigned(HM_SG_CBS), m, m, ~0ull,
+        m, m, m, m, m, m, m, 'w', m, m, m, 5u) <= 191);
+    CHECK(prefix + snprintf(nullptr, 0, HM_SG_CALL, unsigned(HM_SG_CALLS), unsigned(HM_SG_CBS),
+        's', ~0ull, m, m, m, m, 5u, m) <= 191);
 }
