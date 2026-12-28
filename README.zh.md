@@ -2,6 +2,8 @@
 
 [English](README.md) · 中文
 
+> 英文原文：[README.md](README.md)，译自提交 1203cb41。
+
 > **欢迎提 issue，也欢迎贡献修复。** 发现问题、有疑问，或者知道某处该怎么改，欢迎开
 > [issue](https://github.com/xiongnemo/hakios-alioth27/issues)。修复也可以直接放在 issue 里：文字描述、diff 或附上补丁文件都行。
 > 我们会手动合入（改变手机行为的放在开机参数后面），并在提交说明、下面的[致谢](#致谢)和它所加开关的文档里写上你的名字。

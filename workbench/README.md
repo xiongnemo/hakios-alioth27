@@ -300,9 +300,9 @@ checks with `metal_apple3=SystemCheck` on the A650. The System Check source case
 `metal_nocopy_tex=SystemCheck` option.
 
 The same Mesa target runs the three `compiler_apple3_texture_arrays_` cases in
-`validation/compiler_test.cpp`. Assemble `tools/kernels/apple3_array_direct.ll` and
-`tools/kernels/apple3_array_set.ll` with the other test inputs. The host AIR archive must be
-built with this checkout's `tools/mesa/air/` sources. The tests check the disabled option,
+`validation/compiler_test.cpp`. Assemble `graphics/arcturus/tools/kernels/apple3_array_direct.ll` and
+`graphics/arcturus/tools/kernels/apple3_array_set.ll` with the other test inputs. The host AIR archive must be
+built with this checkout's `graphics/arcturus/tools/mesa/air/` sources. The tests check the disabled option,
 ir3 compilation, cube samples and face reads, 3D and depth sampling, sparse argument ids
 and rebinding from a nonzero buffer offset. Distinct values substituted for NIR texture
 operations check the per-lane selection independently of sampling hardware. Malformed
@@ -325,7 +325,7 @@ evicts the in-process copy and checks the binding and width from disk.
 
 The Mesa host suite also runs `compiler_gpu_icb_inherited_commands`. Rebuild the
 AIR front end and its consumers with the same `nir_air.h`. The test compiles
-`tools/kernels/gpu_icb_draw.ll` and `tools/kernels/gpu_icb_groups.ll` to ir3,
+`graphics/arcturus/tools/kernels/gpu_icb_draw.ll` and `graphics/arcturus/tools/kernels/gpu_icb_groups.ll` to ir3,
 checks device-buffer binding and folds NIR with known headers and lane ids.
 It checks all 16 words per record, reset, unsupported topology and local size,
 invalid capacity and type, and that writes skip the header and out-of-range slots.

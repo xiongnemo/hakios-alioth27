@@ -74,7 +74,7 @@ T:	workbench/plug_watch_test.c
 K:	battery-uefi, battery-fg-gen4; battery=
 
 BLUETOOTH
-F:	drivers/board/bt_qca6390_fw.h
+F:	drivers/board/bt_qca6390_load.h
 F:	drivers/board/bt_qca6390_host.h
 F:	drivers/board/bt_qca6390.h
 F:	drivers/board/bt_uart.c

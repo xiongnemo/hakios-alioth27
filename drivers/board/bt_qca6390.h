@@ -233,7 +233,7 @@ bt6390_command(uint16_t opcode, bool version, uint8_t event[258])
 	return size;
 }
 
-#include "bt_qca6390_fw.h"
+#include "bt_qca6390_load.h"
 
 static bool
 bt6390_rom(void)
