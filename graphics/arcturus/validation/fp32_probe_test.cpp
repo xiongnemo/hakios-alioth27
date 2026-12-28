@@ -190,6 +190,42 @@ TEST(a650_xr_round_accepts_a_local_override) {
     CHECK(!on(chip, "backboardd", "metal_xr_round=SystemCheck"));
 }
 
+TEST(a650_nocopy_accepts_a_local_override) {
+    constexpr auto on = hm_nocopy_requested;
+    constexpr uint32_t chip = 0x06050002u;
+    for (auto name : {"SystemCheck", "backboardd"}) {
+        CHECK(on(chip, name, ""));
+        CHECK(on(chip, name, "metal_nocopy=1"));
+        CHECK(!on(chip, name, "metal_nocopy=0"));
+        CHECK(!on(chip, name, "metal_nocopy="));
+        CHECK(!on(chip, name, "metal_nocopy=1 metal_nocopy=1"));
+        CHECK(!on(0x06030500u, name, ""));
+    }
+    CHECK(on(chip, "SystemCheck", "metal_nocopy=SystemCheck"));
+    CHECK(!on(chip, "backboardd", "metal_nocopy=SystemCheck"));
+}
+
+TEST(a650_nocopy_tex_accepts_a_local_override) {
+    constexpr auto on = hm_nocopy_tex_requested;
+    constexpr uint32_t chip = 0x06050002u;
+    for (auto name : {"SystemCheck", "backboardd"}) {
+        CHECK(on(chip, name, ""));
+        CHECK(on(chip, name, "metal_nocopy_tex=1"));
+        CHECK(!on(chip, name, "metal_nocopy_tex=0"));
+        CHECK(!on(chip, name, "metal_nocopy_tex="));
+        CHECK(!on(chip, name, "metal_nocopy_tex=1 metal_nocopy_tex=1"));
+        CHECK(!on(0x06030500u, name, ""));
+    }
+    CHECK(on(chip, "SystemCheck", "metal_nocopy_tex=SystemCheck"));
+    CHECK(!on(chip, "backboardd", "metal_nocopy_tex=SystemCheck"));
+}
+
+TEST(host_buffer_and_texture_overrides_do_not_select_each_other) {
+    constexpr uint32_t chip = 0x06050002u;
+    CHECK(hm_nocopy_requested(chip, "SystemCheck", "metal_nocopy_tex=0"));
+    CHECK(hm_nocopy_tex_requested(chip, "SystemCheck", "metal_nocopy=0"));
+}
+
 TEST(an_unproven_metal_option_is_off_unless_asked_for) {
     auto on = [](const char* args) { return hm_metal_opt_in(0x06050002u, "SystemCheck", args, "metal_recipe"); };
     CHECK(!on(""));

@@ -4564,7 +4564,7 @@ hm_device_policy(uint32_t chip)
 			if (hm_metal_opt_in(chip, name, args, "metal_recipe") &&
 			    setenv("ARCTURUS_ENGINE_RECIPE", "1", 1) == 0)
 				hm_print("metal-recipe: private R1 sidecars for %s (cold writes only)\n", name);
-			hm_nocopy = hm_metal_opt_in(chip, name, args, "metal_nocopy");
+			hm_nocopy = hm_nocopy_requested(chip, name, args);
 			hm_ms_stencil = hm_metal_option(chip, name, args, "metal_ms_stencil");
 			if (chip == 0x06050002u && !hm_ms_stencil) hm_print("metal-ms-stencil: off for %s\n", name);
 			bool roundXR = hm_xr_round_requested(chip, name, args);
@@ -4572,7 +4572,7 @@ hm_device_policy(uint32_t chip)
 			arcturus_engine_enable_xr_round(roundXR);
 			if (roundXR) hm_print("metal-xr: per-write rounding enabled for %s\n", name);
 			if (hm_xr) hm_print("metal-xr: standalone 2D XR for %s\n", name);
-			hm_nocopy_tex = hm_metal_opt_in(chip, name, args, "metal_nocopy_tex");
+			hm_nocopy_tex = hm_nocopy_tex_requested(chip, name, args);
 			if (hm_nocopy_tex) hm_print("metal-nocopy-tex: enabled for %s\n", name);
 			if (hm_nocopy) hm_print("metal-nocopy: enabled for %s\n", name);
 			if (hm_metal_option(chip, name, args, "metal_vertex_stride")) {
@@ -5130,7 +5130,7 @@ hm_print_callers(const char *what)
 	return buffer;
 }
 
-/* Boot-arg metal_nocopy (=1 every client, =NAME that one, off by default): the application's own pages are the buffer, as Metal
+/* Boot-arg metal_nocopy (=0 to disable, =NAME to restrict on A650): the application's own pages are the buffer, as Metal
  * promises: the kernel wires them and gives them to the GPU (kHakiosHost). Without it, or when the kernel does not take
  * them, the bytes are copied into GPU memory as the buffer is made, and the deallocator is kept and called when
  * the buffer goes, as Metal promises. What the copy loses is the sharing: a write by the GPU is not seen in the caller's
@@ -5174,7 +5174,7 @@ hm_print_callers(const char *what)
 	return [[ArcturusTextureLayout alloc] initWithDescriptor:descriptor blockW:bw blockH:bh bytes:bytes];
 }
 
-/* metal_nocopy_tex=NAME opts into direct use of the caller's tight 2D rows.
+/* metal_nocopy_tex=NAME limits direct import of tight 2D rows to one client.
  * A failed import leaves ownership here. Keep the previous length/height
  * convention for copied rows and the packed block layout for levels. */
 - (id)newTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)length descriptor:(MTLTextureDescriptor *)descriptor
