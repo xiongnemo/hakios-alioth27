@@ -248,3 +248,31 @@ TEST(icb_thread_grids_and_group_grids_have_different_products) {
     const uint64_t huge[] = {top, top, 2};
     CHECK(!hm_icb_grid_ok(grid, huge, true, UINT64_MAX));
 }
+
+TEST(icb_gpu_ranges_read_at_execution_and_leave_holes_off) {
+    CHECK(hm_icb_gpu_on(0x06050002, "SystemCheck", "metal_icb_gpu=SystemCheck"));
+    CHECK(!hm_icb_gpu_on(0x06050002, "SystemCheck", ""));
+    CHECK(!hm_icb_gpu_on(0x06050002, "SystemCheck", "metal_icb_gpu=System"));
+    CHECK(!hm_icb_gpu_on(0x06050001, "SystemCheck", "metal_icb_gpu=1"));
+    CHECK(hm_icb_range_buffer(24,16));
+    CHECK(!hm_icb_range_buffer(24,20));
+    CHECK(!hm_icb_range_buffer(24,3));
+    CHECK(!hm_icb_range_buffer(24,UINT64_MAX-3));
+    CHECK(strstr(HM_ICB_MSL, "slot-first < count") != nullptr);
+    auto encode = [](unsigned first, unsigned count, const unsigned* cmd, unsigned* dst) {
+        HM_ICB_GATE
+    };
+    unsigned input[8]={0,6,33,7,13,0xfffffffbu,21};
+    unsigned out[8]={0,0,0,0,0,101};
+    for (unsigned slot : {0u,1u,3u,4u,5u}) {
+        input[0]=slot;
+        for (unsigned first : {0u,1u,2u,5u,6u,7u,UINT32_MAX}) {
+            for (unsigned count : {0u,1u,3u,4u,6u,7u,UINT32_MAX}) {
+                encode(first,count,input,out);
+                bool take = uint64_t(first)+count<=6 && first<=slot && slot<uint64_t(first)+count;
+                for (unsigned k=0;k<5;++k) CHECK_EQ(out[k],take?input[k+2]:0u);
+                CHECK_EQ(out[5],101u);
+            }
+        }
+    }
+}

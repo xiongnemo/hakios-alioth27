@@ -12268,10 +12268,20 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size gridInThreads:NO];
 }
 
-- (void)hm_executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
+- (void)hm_executeICB:(id)buffer range:(NSRange)range gpuRange:(id)gpuRange at:(NSUInteger)at
 {
 	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
-	NSArray *commands = hm_icb_commands(buffer, range, [self device], YES, _pipeline, cb);
+	uint16_t *slots = NULL;
+	if (gpuRange) {
+		if (!hm_icb_gpu || ![buffer isKindOfClass:[ArcturusIndirectBuffer class]] ||
+		    !hm_icb_buffer(gpuRange, [self device]) || !hm_icb_range_buffer([(id<MTLBuffer>)gpuRange length],at)) {
+			arcturus_engine_cb_fail(cb,"GPU-selected ICB range disabled or invalid");
+			return;
+		}
+		range = NSMakeRange(0,[(ArcturusIndirectBuffer *)buffer size]);
+		slots = __builtin_alloca(sizeof(*slots)*HM_ICB_SLOTS);
+	}
+	NSArray *commands = hm_icb_commands(buffer, range, [self device], YES, _pipeline, cb, slots);
 	if (![commands count]) return;
 	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&
 	    (!hm_icb_inherited(_buffers, _offsets, _highest, [self device], YES))) {
@@ -12298,6 +12308,9 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	memcpy(buffers, _buffers, sizeof(buffers));
 	memcpy(offsets, _offsets, sizeof(offsets));
 	memcpy(lengths, _threadgroupLengths, sizeof(lengths));
+	id args = gpuRange ? hm_icb_arguments(buffer, commands, slots, YES, (id)_commandBuffer, gpuRange, at, cb) : nil;
+	if (gpuRange && !args) return;
+	NSUInteger record = 0;
 	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
 	for (ArcturusIndirectCommand *cmd in commands) {
 		@try {
@@ -12309,7 +12322,8 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 			}
 			memcpy(_threadgroupLengths, cmd->_lengths, sizeof(_threadgroupLengths));
 			_threadgroupLength = _threadgroupLengths[0];
-			[self hakiosDispatch:cmd->_grid indirect:nil offset:0 threads:cmd->_group gridInThreads:cmd->_threads];
+			if (args) [self dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:32*record++ threadsPerThreadgroup:cmd->_group];
+			else [self hakiosDispatch:cmd->_grid indirect:nil offset:0 threads:cmd->_group gridInThreads:cmd->_threads];
 		} @finally {
 			_pipeline = pipeline;
 			memcpy(_buffers, buffers, sizeof(buffers));
@@ -12326,11 +12340,18 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	}
 }
 
+- (void)hm_executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
+{
+	[self hm_executeICB:buffer range:range gpuRange:nil at:0];
+}
+
 - (void)hm_executeCommandsInBuffer:(id)buffer indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)offset
 {
-	(void)buffer; (void)indirectBuffer; (void)offset;
-	/* The range may be produced by earlier GPU work in this command buffer. */
-	arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer], "a GPU-selected compute ICB range is not supported");
+	if (!indirectBuffer) {
+		arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer],"missing GPU ICB range");
+		return;
+	}
+	[self hm_executeICB:buffer range:NSMakeRange(0,0) gpuRange:indirectBuffer at:offset];
 }
 
 /*
@@ -14754,14 +14775,24 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	[self hakiosRefuseDraw:_cmd what:"has no mesh or object stages; the command buffer is failed"];
 }
 
-- (void)executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
+- (void)hm_executeICB:(id)buffer range:(NSRange)range gpuRange:(id)gpuRange at:(NSUInteger)at
 {
 	if (!hm_icb_render) {
 		[self hakiosRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
 		return;
 	}
 	arcturus_engine_cb *cb = [self hakiosCb];
-	NSArray *commands = hm_icb_commands(buffer, range, [self device], NO, _pipeline, cb);
+	uint16_t *slots = NULL;
+	if (gpuRange) {
+		if (!hm_icb_gpu || ![buffer isKindOfClass:[ArcturusIndirectBuffer class]] ||
+		    !hm_icb_buffer(gpuRange, [self device]) || !hm_icb_range_buffer([(id<MTLBuffer>)gpuRange length],at)) {
+			arcturus_engine_cb_fail(cb,"GPU-selected ICB range disabled or invalid");
+			return;
+		}
+		range = NSMakeRange(0,[(ArcturusIndirectBuffer *)buffer size]);
+		slots = __builtin_alloca(sizeof(*slots)*HM_ICB_SLOTS);
+	}
+	NSArray *commands = hm_icb_commands(buffer, range, [self device], NO, _pipeline, cb, slots);
 	if (![commands count]) return;
 	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&
 	    (!hm_icb_inherited(_vsBuffers, _vsOffsets, _vsHighest, [self device], NO) ||
@@ -14797,6 +14828,13 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	memcpy(vo, _vsOffsets, sizeof(vo));
 	memcpy(fo, _fsOffsets, sizeof(fo));
 	memcpy(strides, _pass.vertex.strides, sizeof(strides));
+	if (gpuRange && _shotDrawn) {
+		arcturus_engine_cb_fail(cb,"a GPU ICB range must precede other draws in its render encoder");
+		return;
+	}
+	id args = gpuRange ? hm_icb_arguments(buffer, commands, slots, NO, (id)_commandBuffer, gpuRange, at, cb) : nil;
+	if (gpuRange && !args) return;
+	NSUInteger record = 0;
 	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
 	for (ArcturusIndirectCommand *cmd in commands) {
 		BOOL inherit = cmd->_inheritBuffers;
@@ -14818,7 +14856,12 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 			for (unsigned i = 0; i < (inherit ? nf : cmd->_fragHighest); ++i)
 				[self setFragmentBuffer:(inherit ? fs[i] : cmd->_fragment[i]) offset:(inherit ? fo[i] : cmd->_fragOffsets[i]) atIndex:i];
 			if (inherit) memcpy(_pass.vertex.strides, strides, sizeof(strides));
-			if (cmd->_indexBuffer) {
+			if (args && cmd->_indexBuffer) {
+				[self drawIndexedPrimitives:cmd->_primitive indexType:cmd->_indexType indexBuffer:cmd->_indexBuffer
+				     indexBufferOffset:cmd->_indexOffset indirectBuffer:args indirectBufferOffset:32*record++];
+			} else if (args) {
+				[self drawPrimitives:cmd->_primitive indirectBuffer:args indirectBufferOffset:32*record++];
+			} else if (cmd->_indexBuffer) {
 				[self drawIndexedPrimitives:cmd->_primitive indexCount:cmd->_count indexType:cmd->_indexType
 				    indexBuffer:cmd->_indexBuffer indexBufferOffset:cmd->_indexOffset instanceCount:cmd->_instances
 				    baseVertex:cmd->_baseVertex baseInstance:cmd->_baseInstance];
@@ -14851,14 +14894,18 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	}
 }
 
+- (void)executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
+{
+	[self hm_executeICB:buffer range:range gpuRange:nil at:0];
+}
+
 - (void)executeCommandsInBuffer:(id)buffer indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)offset
 {
-	(void)buffer; (void)indirectBuffer; (void)offset;
-	if (!hm_icb_render) {
-		[self hakiosRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+	if (!indirectBuffer) {
+		arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer],"missing GPU ICB range");
 		return;
 	}
-	arcturus_engine_cb_fail([self hakiosCb], "a GPU-selected render ICB range is not supported");
+	[self hm_executeICB:buffer range:NSMakeRange(0,0) gpuRange:indirectBuffer at:offset];
 }
 
 /*

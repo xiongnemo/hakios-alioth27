@@ -114,3 +114,33 @@ hm_icb_grid_ok(const uint64_t grid[3], const uint64_t group[3], bool threads, ui
 	}
 	return true;
 }
+
+// One thread per live CPU command. The first two input words name the
+// original slot (holes count) and the capacity. Invalid GPU ranges must
+// leave every count zero. Never use an untrusted range as an address.
+static inline bool
+hm_icb_gpu_on(uint32_t chip, const char *name, const char *args)
+{
+	return hm_metal_opt_in(chip, name, args, "metal_icb_gpu");
+}
+
+static inline bool
+hm_icb_range_buffer(uint64_t bytes, uint64_t offset)
+{
+	return !(offset & 3) && offset <= bytes && bytes - offset >= 8;
+}
+
+// Shared verbatim by the MSL kernel and the host tests. Input and output
+// are trusted, separate allocations. Only the two range words are dynamic.
+#define HM_ICB_GATE \
+	unsigned slot = cmd[0], cap = cmd[1]; \
+	bool take = first <= cap && count <= cap-first && slot >= first && slot-first < count; \
+	for (unsigned j=0; j<5; ++j) dst[j] = take ? cmd[2+j] : 0u;
+#define HM_ICB_TEXT_(...) #__VA_ARGS__
+#define HM_ICB_TEXT(...) HM_ICB_TEXT_(__VA_ARGS__)
+#define HM_ICB_MSL "#include <metal_stdlib>\nusing namespace metal;\n" \
+	"kernel void hm_filter_icb(device const uint *range [[buffer(0)]]," \
+	" device const uint *commands [[buffer(1)]], device uint *args [[buffer(2)]]," \
+	" uint i [[thread_position_in_grid]]) {" \
+	" uint first=range[0],count=range[1]; device const uint *cmd=commands+i*8u;" \
+	" device uint *dst=args+i*8u;" HM_ICB_TEXT(HM_ICB_GATE) "}"

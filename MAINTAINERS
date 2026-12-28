@@ -204,6 +204,7 @@ F:	graphics/arcturus/
 T:	graphics/arcturus/validation/archive_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/c_api_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/fp32_probe_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/icb_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/compiler_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/tools/kernels/apple3_array_direct.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/tools/kernels/apple3_array_set.ll (input to compiler_test.cpp)

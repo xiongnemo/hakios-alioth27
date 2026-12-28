@@ -298,6 +298,10 @@ same target. They check that `metal_camera=1` admits only cameracaptured on the 
 refuse missing, malformed or repeated keys.
 The same suite checks that the IOSurface trace accepts only one bounded decimal row size.
 It also checks the 992-byte import trial against aligned pitches and multi-plane surfaces.
+The Arcturus Makefile also runs `validation/icb_test.cpp` for `metal_icb_gpu`.
+It checks the on-device range kernel's predicate on the host, including live
+guards on both sides, sparse slots, uint wrap, empty ranges and misalignment.
+
 The same Arcturus target runs `validation/c_api_test.cpp` to check the nonblocking
 submission observation before and after publication and on failure. The case in
 `validation/fp32_probe_test.cpp` checks the `metal_sg_at` gate, time bounds,
