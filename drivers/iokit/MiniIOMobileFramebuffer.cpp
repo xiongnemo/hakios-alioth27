@@ -91,7 +91,7 @@ enum {
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
-#define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
+#define SWAP_GPU_MS             500                     /* drop a frame that still has not completed */
 #define SWAP_NEW_MS             33                      /* ... and one not yet given to the GPU at all is waited for this long (show()) */
 #define SHOWN_SLOTS             8                       /* the surfaces whose last shown submission is kept (fShown) */
 #define SWAP_HELD_MS            700                     /* a swap that cannot be taken by then is not shown at all */
@@ -308,6 +308,11 @@ static TUNABLE(uint32_t, gDefaultDirect, "fb_default_direct", 1);
  * 2026-12-28). Told the truth it makes itself a third. Off by default until it has been seen.
  */
 static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", 0);
+/* Boot-arg fb_swap_guard=1: on alioth distinguish repeated front/pending layers from swaps still missing
+ * a write, and time actual GPU submissions from SwapEnd. =2 also keeps the previous picture instead of
+ * presenting a different stale full-screen page after 33 ms. Multi-layer swaps keep their old policy.
+ * Off by default. Independently of fb_swap_wait, never signal a latch on a drop. */
+static TUNABLE(uint32_t, gSwapGuard, "fb_swap_guard", 0);
 #define SWAP_WAIT_GONE_MS       50                      /* one that asks to be held: no longer than this */
 #define SWAP_WAIT_OLD_MS        100                     /* after the last swap by this, whatever was handed over is on the panel or never will be */
 #define INTF_INTR_CLEAR         0x1c8
@@ -571,6 +576,17 @@ public:
 	 * queued here is made whole from this: every layer's surface and rectangles, SWAP_LAYERS_SET all of them.
 	 */
 	uint8_t         fLayers[SWAP_SIZE];
+	uint64_t        fSwapAt[SWAP_QUEUE], fShowAt, fGuardSince;
+	int32_t         fSwapPid[SWAP_QUEUE], fShowPid;
+	struct mini_event_sample fSwapEvent[SWAP_QUEUE], fShowEvent;
+	uint32_t        fGuard;
+	struct {
+		uint32_t seen[FB_ROLES], timeout[FB_ROLES], late[6];
+		uint32_t drops, cpu, held, beforeShow, unknown, probes;
+		uint64_t maxUs, holdUs;
+		int32_t swapPid, writePid, signaller;
+		uint32_t events[ME_STATES], unchanged[ME_STATES];
+	}               fStale;
 	uint32_t        fShowFresh;                     /* show(): the layers the swap being shown gave anew */
 	unsigned        fSwapFirst, fSwapsWaiting;
 	/*
@@ -668,8 +684,12 @@ public:
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
-	void present(const uint8_t * swap);
-	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	void present(const uint8_t * swap, struct mini_event_sample sample, uint64_t entered);
+	bool show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	bool wholePage(const uint8_t * swap, MiniIOSurface * s);
+	enum fb_scan_role scanRole(MiniIOSurface * s);
+	void swapReport(void);
+	void discardSwap(uint64_t began);
 	IOReturn swapWait(uint32_t swap, uint32_t options);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
@@ -1012,6 +1032,14 @@ IOMobileFramebuffer::start(IOService * provider)
 	fDiffLeft = fDiffTop = ~0u;
 	printf("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
 	    fPanelWidth, fPanelHeight, fRowBytes);
+	if (gSwapGuard == 1 || gSwapGuard == 2) {
+		const struct hakios_board *board = hakios_board();
+		if (board && board->name && !strcmp(board->name, "alioth")) {
+			fGuard = gSwapGuard;
+			__atomic_store_n(&gMiniTraceSubmits, true, __ATOMIC_RELAXED);
+			IOLog("fb-stale: armed mode=%u bound_ms=%u\n", fGuard, SWAP_NEW_MS);
+		}
+	}
 	flipStart();
 	if (fFlipCount != 0) {
 		gFlipping = this;
@@ -1735,29 +1763,25 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
  * one piece for the controller (BGRA, its whole picture over the whole display), and nothing that reads the frame as
  * drawn here (a recording, fb_diff; a video's layer of two planes is one more layer). Its address, or NULL.
  */
+bool
+IOMobileFramebuffer::wholePage(const uint8_t * swap, MiniIOSurface * s)
+{
+	int32_t src[4], dst[4];
+
+	if (!s || !swapWord(swap, SWAP_SURFACE(0)) || s->info.bytesPerElement != 4 || s->info.planeCount) return false;
+	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
+		if (swapWord(swap, SWAP_SURFACE(layer))) return false;
+	}
+	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+	return fb_full_rect(src, s->info.width, s->info.height) && fb_full_rect(dst, fWidth, fHeight);
+}
+
 MiniIOSurface *
 IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address)
 {
 	MiniIOSurface * s = surfaces[0];
-	int32_t src[4], dst[4];
-
-	if (!fScanoutOK || fRecBase != NULL || fDiff || s == NULL || swapWord(swap, SWAP_SURFACE(0)) == 0) {
-		return NULL;
-	}
-	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
-		if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
-			return NULL;
-		}
-	}
-	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
-		return NULL;
-	}
-	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
-	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
-	if (!((src[2] <= 0 || src[3] <= 0) || (src[0] == 0 && src[1] == 0 && src[2] == (int32_t) s->info.width && src[3] == (int32_t) s->info.height)) ||
-	    !((dst[2] <= 0 || dst[3] <= 0) || (dst[0] == 0 && dst[1] == 0 && dst[2] == (int32_t) fWidth && dst[3] == (int32_t) fHeight))) {
-		return NULL;
-	}
+	if (!fScanoutOK || fRecBase != NULL || fDiff || !wholePage(swap, s)) return NULL;
 	*address = MiniIOSurfaceScanoutAddress(s);
 	if (fFlush.alioth && (!fAliothLatched || s->drawn == 0 || s->info.width != fWidth || s->info.height != fHeight ||
 	    !fb_alioth_frame(gAliothNative, *address, s->info.width, s->info.height, s->info.bytesPerRow, s->info.pixelFormat,
@@ -2587,7 +2611,7 @@ IOMobileFramebuffer::reportFrameTimes(void)
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
 void
-IOMobileFramebuffer::present(const uint8_t * swap)
+IOMobileFramebuffer::present(const uint8_t * swap, struct mini_event_sample sample, uint64_t entered)
 {
 	AbsoluteTime deadline;
 
@@ -2645,6 +2669,11 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		uint32_t all = (1u << SWAP_LAYERS) - 1;
 
 		memcpy(fSwap[slot] + SWAP_LAYERS_SET, &all, 4);
+	}
+	if (fGuard) {
+		fSwapAt[slot] = entered ? entered : now;
+		fSwapEvent[slot] = sample;
+		fSwapPid[slot] = proc_selfpid();
 	}
 	fSwapFresh[slot] = set & ~cleared;
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
@@ -2720,14 +2749,20 @@ IOMobileFramebuffer::presenter(void)
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
 		fShowFresh = fSwapFresh[fSwapFirst];
+		if (fGuard) {
+			fShowAt = fSwapAt[fSwapFirst];
+			fShowPid = fSwapPid[fSwapFirst];
+			fShowEvent = fSwapEvent[fSwapFirst];
+			if (!fGuardSince) fGuardSince = fShowAt;
+		}
 		IOLockUnlock(fSwapLock);
 		if (!bound) {
 			bound = true;           /* (at the first frame: every core is up by then) */
 			bindDrawer(0, "the presenter");
 		}
 		fShowingSwap = swapWord(swap, SWAP_ID);
-		show(swap, surfaces);
-		if (fFlipCount == 0) {
+		const bool accepted = show(swap, surfaces);
+		if (fFlipCount == 0 && (accepted || fGuard != 2)) {
 			fPanelSwap = fShowingSwap;      /* (drawn into the panel's one buffer: there as soon as it is drawn) */
 		}
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
@@ -2739,8 +2774,81 @@ IOMobileFramebuffer::presenter(void)
 	}
 }
 
-/* A swap's surfaces onto the panel, once the GPU is done with them. */
+/* Only the presenter samples the route. It never sleeps with the flip lock.
+ * A pending flush can turn into the front while we sleep, never the reverse. */
+enum fb_scan_role
+IOMobileFramebuffer::scanRole(MiniIOSurface * s)
+{
+	if (!fFlipLock || fFlipQuiescing || !fFlipCount) return FB_ELSE;
+	IOLockLock(fFlipLock);
+	enum fb_scan_role role = fb_scan_role_of(fFrontSurface == s, fPendingSurface == s,
+	    fPending != FLIP_NONE || fPendingSurface != NULL);
+	IOLockUnlock(fFlipLock);
+	return role;
+}
+
+static void
+swapOwner(int pid, char *name, unsigned len)
+{
+	if (pid > 0) proc_name(pid, name, len);
+	name[len - 1] = 0;
+	if (!name[0]) {
+		strlcpy(name, pid == -1 ? "mixed" : "-", len);
+		return;
+	}
+	for (unsigned i = 0; i < len && name[i]; i++) {
+		char c = name[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') || c == '-' || c == '.')) name[i] = '_';
+	}
+}
+
+static void
+swapPid(int32_t *slot, int32_t pid)
+{
+	if (pid > 0) *slot = *slot && *slot != pid ? -1 : pid;
+}
+
 void
+IOMobileFramebuffer::swapReport(void)
+{
+	char sender[17] = {}, writer[17] = {};
+	auto &g = fStale;
+	swapOwner(g.swapPid, sender, sizeof(sender));
+	swapOwner(g.writePid, writer, sizeof(writer));
+	IOLog("fb-stale: mode=%u swap=%s[%d] gpu=%s[%d] front=%u/%u pending=%u/%u other=%u/%u cpu=%u drop=%u\n",
+	    fGuard, sender, g.swapPid, writer, g.writePid, g.seen[FB_SAME], g.timeout[FB_SAME],
+	    g.seen[FB_NEXT], g.timeout[FB_NEXT], g.seen[FB_ELSE], g.timeout[FB_ELSE], g.cpu, g.drops);
+	IOLog("fb-stale: submit_ms=<1/4/8/16/33/+ %u/%u/%u/%u/%u/%u max_us=%llu in_queue=%u reader=%u max_hold_us=%llu unknown=%u\n",
+	    g.late[0], g.late[1], g.late[2], g.late[3], g.late[4], g.late[5], g.maxUs, g.beforeShow,
+	    g.held, g.holdUs, g.unknown);
+	char signal[17] = {};
+	swapOwner(g.signaller, signal, sizeof(signal));
+	IOLog("fb-stale: wait0 all/unchanged absent=%u/%u pending=%u/%u ready=%u/%u bad=%u/%u format=%u/%u last_signal=%s[%d]\n",
+	    g.events[ME_NONE], g.unchanged[ME_NONE], g.events[ME_PENDING], g.unchanged[ME_PENDING],
+	    g.events[ME_READY], g.unchanged[ME_READY], g.events[ME_BAD], g.unchanged[ME_BAD],
+	    g.events[ME_FORMAT], g.unchanged[ME_FORMAT], signal, g.signaller);
+	bzero(&fStale, sizeof(fStale));
+	fGuardSince = mach_absolute_time();
+}
+
+/* Return the queue slot once. The presenter still owns the surface references
+ * and will drop them. Neither a flush nor a fictitious latch retires the front. */
+void
+IOMobileFramebuffer::discardSwap(uint64_t began)
+{
+	fStatWaiting += mach_absolute_time() - began;
+	IOLockLock(fSwapLock);
+	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+	fSwapsWaiting--;
+	fStatLost++;
+	fReportLost++;
+	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+	IOLockUnlock(fSwapLock);
+}
+
+/* A swap's surfaces onto the panel, once the GPU is done with them. */
+bool
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	hakios_cpufreq_hint();                  /* (a frame: the interface moves -- board/cpufreq.c GOV_HINT_MS) */
@@ -2757,39 +2865,97 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * (still frames are the same picture). A surface whose last submission has not changed since it was last shown is waited for, up
 	 * to SWAP_NEW_MS, to be named by a newer one; then for the GPU, as before.
 	 */
+	/* The legacy history is also used in observe mode. In guard mode only
+	 * the last accepted frame counts. A page swap changes no layer geometry. */
+	bool blocked = false;
+	struct mini_submit_stamp stamps[SWAP_LAYERS] = {};
+	uint32_t seeds[SWAP_LAYERS] = {};
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface * s = surfaces[layer];
 		unsigned slot;
+		bool fresh = (fShowFresh & (1u << layer)) != 0;
 
-		/* (a layer this swap did not give anew is the picture that stands: nothing newer is coming for it) */
-		if (s == NULL || !(fShowFresh & (1u << layer))) {
-			continue;
+		if (!s || !fresh) continue;
+		if (fGuard && layer == 0) {
+			fStale.events[fShowEvent.state]++;
+			swapPid(&fStale.signaller, fShowEvent.signaller);
 		}
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
-		if (slot < SHOWN_SLOTS && fShown[slot].drawn == s->drawn && s->drawn != 0) {
+		const uint32_t prior = fGuard == 2 ? s->fbPresented :
+		    (slot < SHOWN_SLOTS ? fShown[slot].drawn : 0);
+		if (prior && prior == __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE)) {
 			uint64_t waitedUs = 0;
-
-			while (s->drawn == fShown[slot].drawn && waitedUs < SWAP_NEW_MS * 1000) {
+			enum fb_scan_role role = fGuard ? scanRole(s) : FB_ELSE;
+			const bool page = fGuard == 2 && layer == 0 && fGraphics && !fFlipQuiescing && fLayersShown == 1 &&
+			    s->info.width == fWidth && s->info.height == fHeight && wholePage(swap, s);
+			const uint64_t limit = page ? began + usToAbs(SWAP_NEW_MS * 1000) : 0;
+			while (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior && waitedUs < SWAP_NEW_MS * 1000) {
+				if (page && role == FB_ELSE && mach_absolute_time() >= limit) break;
 				delay_for_interval(200, NSEC_PER_USEC);
 				waitedUs += 200;
 			}
 			fStatStale++;
-			if (s->drawn == fShown[slot].drawn) {
-				fStatStaleShown++;
+			if (fGuard) {
+				fStale.seen[role]++;
+				swapPid(&fStale.swapPid, fShowPid);
+			}
+			if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior) {
+				/* A completed CPU write also supplies new pixels. A shared
+				 * page's seed by itself changes at lock as well as unlock. */
+				const bool cpu = fGuard && s->fbSeed != __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE);
+				if (fGuard) {
+					fStale.timeout[role]++;
+					if (!layer) fStale.unchanged[fShowEvent.state]++;
+					fStale.cpu += cpu;
+					/* At most four live probes in this window. Never pin
+					 * a surface to wait for a future submission. */
+					uint64_t empty = 0;
+					if (fStale.probes < 4 && __atomic_compare_exchange_n(&s->fbProbeAt, &empty, fShowAt,
+					    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+						if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) != prior) {
+							/* The publisher may already have consumed the probe. */
+							uint64_t ours = fShowAt;
+							__atomic_compare_exchange_n(&s->fbProbeAt, &ours, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+						}
+						fStale.probes++;
+						IOLog("fb-stale: probe sid=%u start_us=%llu swap=%u pid=%d prev=%u role=%u cpu=%u reading=%u at_us=%llu\n",
+						    s->sid, micros(fShowAt), fShowingSwap, fShowPid, prior, (unsigned)role, cpu, s->shownReading,
+						    micros(mach_absolute_time()));
+					}
+				}
+				/* Recheck after tracing. A write can arrive during the log call. */
+				if (page) blocked = fb_swap_reject(fGuard, role, page, prior,
+				    __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE), s->fbSeed,
+				    __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE));
+				if (!blocked) fStatStaleShown++;
 			}
 		}
+		if (fGuard) seeds[layer] = __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE);
 		if (slot == SHOWN_SLOTS) {
 			slot = fShownNext++ % SHOWN_SLOTS;
 			fShown[slot].sid = s->sid;
 		}
-		fShown[slot].drawn = s->drawn;
+		fShown[slot].drawn = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+	}
+	if (blocked) {
+		/* A real panel ID must not advance for a discarded swap. Keep the
+		 * previous frame even if nothing newer is ever submitted. */
+		if (++fStale.drops <= 3) {
+			IOLog("fb-stale: hold swap=%u sid=%u panel=%u after_us=%llu\n",
+			    fShowingSwap, surfaces[0]->sid, fPanelSwap,
+			    micros(mach_absolute_time() - fShowAt));
+		}
+		if (micros(mach_absolute_time() - fGuardSince) >= 5000000) swapReport();
+		discardSwap(began);
+		return false;
 	}
 	if (fFlipCount != 0 && fGraphics) {
 		pollFlipSettle();
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS,
+		    fGuard ? &stamps[layer] : NULL)) {
 			static unsigned unfinishedReports;
 
 			if (unfinishedReports < 4) {
@@ -2798,16 +2964,33 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				printf("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; dropped, the "
 				    "frame on the panel stays\n", swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
 			}
-			fStatWaiting += mach_absolute_time() - began;
-			/* nothing of it is read: only its queue slot is given back (the presenter drops its surfaces) */
-			IOLockLock(fSwapLock);
-			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-			fSwapsWaiting--;
-			fStatLost++;
-			fReportLost++;
-			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-			IOLockUnlock(fSwapLock);
-			return;
+			discardSwap(began);
+			return false;
+		}
+	}
+	if (fGuard) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			MiniIOSurface * s = surfaces[layer];
+			if (!s || !(fShowFresh & (1u << layer))) continue;
+			const struct mini_submit_stamp &stamp = stamps[layer];
+			if (stamp.fence && stamp.fence != s->fbPresented) {
+				if (!stamp.at) {
+					fStale.unknown++;
+				} else if (stamp.at > fShowAt) {
+					/* Time from entry to SwapEnd, including queue backpressure.
+					 * This identifies a submission, not which frame it was for. */
+					uint64_t us = micros(stamp.at - fShowAt), hold = micros(stamp.held);
+					fStale.late[fb_submit_bucket(us)]++;
+					if (us > fStale.maxUs) fStale.maxUs = us;
+					fStale.held += stamp.held != 0;
+					if (hold > fStale.holdUs) fStale.holdUs = hold;
+					fStale.beforeShow += stamp.at <= began;
+					swapPid(&fStale.swapPid, fShowPid);
+					swapPid(&fStale.writePid, stamp.pid);
+				}
+			}
+			s->fbPresented = stamp.fence;
+			s->fbSeed = seeds[layer];
 		}
 	}
 	fStatWaiting += mach_absolute_time() - began;
@@ -3249,6 +3432,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatSince = 0;
 	}
 	IOLockUnlock(fLock);
+	if (fGuard && !fStatSince) swapReport();
+	return true;
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -3586,10 +3771,25 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			uint8_t old[SWAP_SIZE];
 
 			memcpy(old, (const uint8_t *) args->structureInput + SWAP26_SHIFT, SWAP_SIZE);
-			fOwner->present(old);
+			struct mini_event_sample sample = {};
+			uint64_t entered = 0;
+			if (fOwner->fGuard) {
+				entered = mach_absolute_time();
+				uint32_t port;
+				uint64_t target;
+				if (fb_wait_event((const uint8_t *) args->structureInput, args->structureInputSize, &port, &target)) {
+					sample.state = port ? ME_BAD : ME_NONE;
+					OSObject *obj = NULL;
+					if (port && fTask == current_task() && copyObjectForPortNameInTask(fTask, port, &obj) == kIOReturnSuccess) {
+						if (obj) MiniIOSurfaceSampleEvent(obj, target, &sample);
+						OSSafeReleaseNULL(obj);
+					}
+				}
+			}
+			fOwner->present(old, sample, entered);
 			return kIOReturnSuccess;
 		}
-		fOwner->present((const uint8_t *) args->structureInput);
+		fOwner->present((const uint8_t *) args->structureInput, {}, 0);
 		return kIOReturnSuccess;
 
 	case kFBMethodSwapWait:                         /* in: the swap, options (fb_swap_wait=0: on the screen as soon as it is made) */

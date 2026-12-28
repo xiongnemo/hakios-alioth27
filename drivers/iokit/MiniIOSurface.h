@@ -145,6 +145,12 @@ public:
 	uint32_t                        writers;
 	bool                            refreshSnapshot(void);
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
+	/* fb_swap_guard. Presenter only. Keep the accepted fence on the object,
+	 * independent of recycled IDs and the small legacy history. */
+	uint32_t                        fbPresented;
+	uint32_t                        fbSeed;
+	uint32_t                        fbUnlocked;     /* last write unlock (lockCommon) */
+	uint64_t                        fbProbeAt;      /* timed-out SwapEnd to correlate with the next write */
 	uint32_t                        cpuSynced;      /* ...the one a lock last waited for and took out of the processor's cache */
 	/*
 	 * The display's driver is copying the pixels to the panel (MiniIOMobileFramebuffer show()): a submission that has the
@@ -233,7 +239,25 @@ void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
-bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+enum mini_event_state { ME_FORMAT, ME_NONE, ME_BAD, ME_PENDING, ME_READY, ME_STATES };
+struct mini_event_sample {
+	enum mini_event_state state;
+	int32_t signaller; /* latest observed trap, not necessarily the first to cross this value */
+};
+void MiniIOSurfaceSampleEvent(OSObject *obj, uint64_t target, struct mini_event_sample *sample);
+
+struct mini_submit_stamp {
+	uint64_t at, held;       /* absolute time of successful submission, time held for a display reader */
+	int32_t pid;
+	uint32_t fence;
+};
+extern bool     gMiniTraceSubmits;
+static inline bool
+MiniIOSurfaceTracing(void)
+{
+	return __atomic_load_n(&gMiniTraceSubmits, __ATOMIC_RELAXED);
+}
+bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, struct mini_submit_stamp * stamp = NULL);
 /* display: asked for as the window server asks for a frame of its own, so in one piece for the display controller if one is free */
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat, bool display);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);

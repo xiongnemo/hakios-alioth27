@@ -164,4 +164,48 @@ fb_alioth_big_frame(uint64_t address, uint32_t allocation, uint32_t page)
 	    (address - first) % FB_ALIOTH_BIG_SLOT == 0 && allocation <= FB_ALIOTH_BIG_SLOT - page;
 }
 
+
+/* 24B119 kern_SwapEnd sends the 0x6e0 bytes at connection+0x18. Read
+ * the original packet here, before SWAP26_SHIFT. Only the bottom layer.
+ * Never guess an event from a shorter or a newer format. */
+static inline bool
+fb_wait_event(const uint8_t *packet, size_t len, uint32_t *port, uint64_t *target)
+{
+	if (!packet || len != 0x6e0) return false;
+	memcpy(port, packet + 0x2a8, sizeof(*port));
+	memcpy(target, packet + 0x50, sizeof(*target));
+	return true;
+}
+
+/* fb_swap_guard on alioth. A pending direct flip has no buffer number. A
+ * front being retired is not a repeat: by show time its successor can latch. */
+enum fb_scan_role { FB_SAME, FB_NEXT, FB_ELSE, FB_ROLES };
+
+static inline enum fb_scan_role
+fb_scan_role_of(bool front, bool next, bool pending)
+{
+	return next ? FB_NEXT : front && !pending ? FB_SAME : FB_ELSE;
+}
+
+static inline bool
+fb_full_rect(const int32_t *r, uint32_t w, uint32_t h)
+{
+	return r[2] <= 0 || r[3] <= 0 || (!r[0] && !r[1] && (uint32_t)r[2] == w && (uint32_t)r[3] == h);
+}
+
+/* A swap can move or clear layers without drawing, or retain an old layer
+ * beneath a new one. Reject only a complete replacement of the single page. */
+static inline bool
+fb_swap_reject(unsigned mode, enum fb_scan_role role, bool page, uint32_t previous,
+    uint32_t current, uint32_t last_unlock, uint32_t unlock)
+{
+	return mode == 2 && role == FB_ELSE && page && previous && current == previous && unlock == last_unlock;
+}
+
+static inline unsigned
+fb_submit_bucket(uint64_t us)
+{
+	return us < 1000 ? 0 : us < 4000 ? 1 : us < 8000 ? 2 : us < 16000 ? 3 : us < 33000 ? 4 : 5;
+}
+
 #endif

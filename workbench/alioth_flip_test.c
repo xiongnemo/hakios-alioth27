@@ -258,9 +258,55 @@ test_native(void)
 	}
 }
 
+static void
+test_swap_guard(void)
+{
+	uint8_t storage[0x6e0 + 1] = { 0 }, *raw = storage + 1;
+	uint32_t port = 0, input = 123;
+	uint64_t value = 0, goal = 0x100000007ull;
+	assert(!fb_wait_event(NULL, 0x6e0, &port, &value));
+	assert(!fb_wait_event(raw, 0x588, &port, &value));
+	assert(!fb_wait_event(raw, 0x6e1, &port, &value));
+	assert(fb_wait_event(raw, 0x6e0, &port, &value) && !port);
+	/* Kernel backend offsets, relative to its object, not to the packet.
+	 * Its signal and the next layer's wait must not leak into layer 0. */
+	memcpy(raw + 0x2c0 - 0x18, &input, sizeof(input));
+	memcpy(raw + 0x68 - 0x18, &goal, sizeof(goal));
+	raw[0x2c4 - 0x18] = raw[0x2d4 - 0x18] = raw[0x90 - 0x18] = 0xff;
+	assert(fb_wait_event(raw, 0x6e0, &port, &value) && port == input && value == goal);
+	/* A on the panel, B pending. A is retiring, B is about to become the
+	 * front, C has not been drawn again. Dropping C must not retire A. */
+	assert(fb_scan_role_of(true, false, false) == FB_SAME);
+	assert(fb_scan_role_of(false, true, true) == FB_NEXT);
+	assert(fb_scan_role_of(true, true, true) == FB_NEXT);
+	assert(fb_scan_role_of(true, false, true) == FB_ELSE);
+	assert(fb_scan_role_of(false, false, true) == FB_ELSE);
+	assert(fb_scan_role_of(false, false, false) == FB_ELSE);
+	const int32_t full[] = { 0, 0, 1080, 2400 }, half[] = { 0, 0, 540, 2400 };
+	const int32_t moved[] = { 1, 0, 1080, 2400 }, implicit[] = { 0, 0, 0, 0 };
+	assert(fb_full_rect(full, 1080, 2400) && fb_full_rect(implicit, 1080, 2400));
+	assert(!fb_full_rect(moved, 1080, 2400) && !fb_full_rect(half, 1080, 2400));
+	assert(!fb_swap_reject(0, FB_ELSE, true, 7, 7, 2, 2));
+	assert(!fb_swap_reject(1, FB_ELSE, true, 7, 7, 2, 2));
+	assert(!fb_swap_reject(2, FB_ELSE, true, 0, 0, 0, 0)); /* no GPU writer */
+	assert(!fb_swap_reject(2, FB_NEXT, true, 7, 7, 2, 2));
+	assert(!fb_swap_reject(2, FB_SAME, true, 7, 7, 2, 2));
+	assert(!fb_swap_reject(2, FB_ELSE, false, 7, 7, 2, 2)); /* static overlay or crop */
+	assert(!fb_swap_reject(2, FB_ELSE, true, 7, 7, 2, 3)); /* CPU write unlock */
+	assert(fb_swap_reject(2, FB_ELSE, true, 7, 7, 2, 2)); /* used to show this */
+	assert(!fb_swap_reject(2, FB_ELSE, true, 7, 8, 2, 2)); /* final check sees a late submission */
+	assert(!fb_swap_reject(2, FB_ELSE, true, 0xffffffff, 1, 2, 2));
+	const unsigned lim[] = { 1000, 4000, 8000, 16000, 33000 };
+	for (unsigned i = 0; i < 5; i++) {
+		assert(fb_submit_bucket(lim[i] - 1) == i);
+		assert(fb_submit_bucket(lim[i]) == i + 1);
+	}
+}
+
 int
 main(void)
 {
+	test_swap_guard();
 	test_loader_pool();
 	test_native();
 	test_route();
