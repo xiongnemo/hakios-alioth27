@@ -103,6 +103,23 @@ hm_camera_requested(bool a650, const char *name, const char *args)
 	       hm_device_option(args, "metal_camera", &value, &length) && length == 1 && value[0] == '1';
 }
 
+/* Match MiniIOSurface's row selector, in decimal bytes. A zero row
+ * would match an absent option so the caller always checks it first. */
+static inline uint32_t
+hm_surface_row(const char *args)
+{
+	const char *value;
+	size_t length;
+	uint32_t row = 0;
+	if (!hm_device_option(args, "surf_row", &value, &length) || !value || *value == '0') return 0;
+	for (size_t i = 0; i < length; i++) {
+		if (value[i] < '0' || value[i] > '9') return 0;
+		row = row * 10 + (unsigned)(value[i] - '0');
+		if (row > 16384u * 16) return 0;
+	}
+	return row;
+}
+
 /* Opt in one process for independent Apple3 tests. No family claim, no wildcards. */
 static inline bool
 hm_apple3_requested(uint32_t chip, const char *name, const char *args)

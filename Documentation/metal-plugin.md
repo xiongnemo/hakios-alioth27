@@ -382,6 +382,12 @@ path at slope 0.625. Host tests cover the policy and backing allocation. Pixel c
 - **Compiled stages across boots.** `/private/var` starts empty at every boot of iOS 27 here. The stages a run
   compiled are taken off the phone over SSH (`darwin/tools/metal-cache-pull.sh`) into the next small image, where
   the plug-in reads them after its own cache (`/hakios/share/hakios-metal-cache`).
+- **IOSurface pitch.** With `surf_row=992` the kernel prints up to 64 matching makers
+  and the A650 plug-in prints up to 64 imports and 64 direct uses per process. Join
+  `surf-row:` by sid and time, since IDs can be reused. The maker's `arg` is the
+  explicit row size. `wrap` marks existing user memory. `room64` only measures
+  capacity for an aligned packed layout. Even where it fits, the producer must
+  choose the stride before it writes. No pixel data or addresses are logged.
 - **Camera service on the A650.** The opt-in `metal_camera=1` shows cameracaptured the device
   without changing `metal_procs`. A matching `metal_not` or `arcturus_not` still excludes it.
   A missing or repeated option leaves the existing visibility rules in effect. The

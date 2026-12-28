@@ -271,3 +271,4 @@ pixels. The System Check source cases for build 80 live in the separate System C
 The process selection tests in `graphics/arcturus/validation/fp32_probe_test.cpp` run with the
 same target. They check that `metal_camera=1` admits only cameracaptured on the A650, and
 refuse missing, malformed or repeated keys.
+The same suite checks that the IOSurface trace accepts only one bounded decimal row size.

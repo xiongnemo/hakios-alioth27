@@ -132,6 +132,8 @@ static uint32_t         gSurfacesMade, gSurfacesFreed;
 static uint64_t         gSurfaceLogged[2];                      /* selectors already complained about */
 /* Boot-arg surftrace=N: log the first N surfaces created (default 24). */
 static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 24);
+/* surf_row=N: log up to 64 creators of IOSurfaces whose row is N bytes, for matching Metal imports by ID (default off). */
+static TUNABLE(uint32_t, gSurfaceRow, "surf_row", 0);
 static uint32_t         gSurfaceTraced;                         /* (a tunable is read-only after boot) */
 /*
  * Boot-arg surftrace_of=NAME: only the surfaces made by programs whose name begins with NAME count for
@@ -1077,6 +1079,25 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	sh->displayable = 1;
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
 	IOLockUnlock(gSurfaceLock);
+
+	if (gSurfaceRow && bpr == gSurfaceRow && bpr <= MINISURF_MAX_BYTES_PER_ROW) {
+		static SInt32 told;
+
+		if (OSIncrementAtomic(&told) < 64) {
+			char who[32] = "?";
+			/* A capacity check for the maker. Padding even one row changes
+			 * all following offsets, so never change a client's layout here. */
+			const uint32_t padded = alignUp(bpr, MINISURF_ROW_ALIGN);
+			const bool room = !planeCount && ew == 1 && eh == 1 && bpe && width && height &&
+			    (uint64_t)width * bpe <= bpr && offset % MINISURF_ROW_ALIGN == 0 &&
+			    (uint64_t)offset + (uint64_t)padded * height <= alloc;
+
+			proc_selfname(who, sizeof(who));
+			IOLog("surf-row: make sid=%u %s[%d] %ux%u fmt=%x bpe=%u row=%u arg=%u planes=%u wrap=%u room64=%u\n",
+			    sid, who, proc_selfpid(), width, height, asked, bpe, bpr, dictNumber(props, "IOSurfaceBytesPerRow", 0),
+			    planeCount, (unsigned)(wrapped != NULL), (unsigned)room);
+		}
+	}
 
 	*error = kIOReturnSuccess;
 	return s;

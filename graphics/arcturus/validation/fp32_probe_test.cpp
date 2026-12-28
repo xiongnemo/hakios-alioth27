@@ -300,3 +300,12 @@ TEST(camera_visibility_is_an_exact_opt_in_at_enumeration) {
                             "xmetal_camera=1", "key=metal_camera=1", "metal_camera=1 metal_camera=1", "metal_camera=1 metal_camera=0"})
         CHECK(!hm_camera_requested(true, who, bad));
 }
+
+TEST(surface_row_selector_requires_a_unique_bounded_decimal_pitch) {
+    CHECK_EQ(hm_surface_row("surf_row=992"), 992u);
+    CHECK_EQ(hm_surface_row("gpu=1 surf_row=262144\tmetal=1"), 262144u);
+    CHECK_EQ(hm_surface_row(nullptr), 0u);
+    for (const char* bad : {"", "surf_row", "surf_row=", "surf_row=0", "surf_row=0992", "surf_row=262145",
+                            "xsurf_row=992", "surf_row=992m", "surf_row=992 surf_row=992", "surf_row=4294968288"})
+        CHECK_EQ(hm_surface_row(bad), 0u);
+}
