@@ -4439,6 +4439,7 @@ hm_trace_surface_use(ArcturusTexture *texture, const char *where)
 
 static bool hm_apple3;
 static bool hm_nocopy;     /* metal_nocopy */
+static bool hm_xr; /* metal_xr */
 static bool hm_ms_stencil; /* metal_ms_stencil */
 static bool hm_nocopy_tex; /* metal_nocopy_tex */
 
@@ -4477,6 +4478,8 @@ hm_device_policy(uint32_t chip)
 			hm_nocopy = hm_metal_opt_in(chip, name, args, "metal_nocopy");
 			hm_ms_stencil = hm_metal_option(chip, name, args, "metal_ms_stencil");
 			if (chip == 0x06050002u && !hm_ms_stencil) hm_print("metal-ms-stencil: off for %s\n", name);
+			hm_xr = hm_metal_opt_in(chip, name, args, "metal_xr");
+			if (hm_xr) hm_print("metal-xr: standalone 2D XR for %s\n", name);
 			hm_nocopy_tex = hm_metal_opt_in(chip, name, args, "metal_nocopy_tex");
 			if (hm_nocopy_tex) hm_print("metal-nocopy-tex: enabled for %s\n", name);
 			if (hm_nocopy) hm_print("metal-nocopy: enabled for %s\n", name);
@@ -4616,6 +4619,7 @@ hm_device_policy(uint32_t chip)
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
 	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
 	hm_device_policy(chip);
+	arcturus_engine_device_set_xr(_gpu, hm_xr);
 	arcturus_engine_device_set_ms_stencil(_gpu, hm_ms_stencil);
 	arcturus_engine_device_set_apple3(_gpu, hm_apple3_enabled());
 	if (hm_trim_enabled) _trim = [[ArcturusTrim alloc] initWithGPU:_gpu];

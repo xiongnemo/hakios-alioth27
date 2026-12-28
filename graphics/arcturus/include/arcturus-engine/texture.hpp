@@ -95,7 +95,8 @@ enum class PixelFormat : uint32_t {
     // answers -supportsExtendedXR. There is no XR in the A6xx and nothing wide on this panel: the 32-bit ones are kept as
     // the 8-bit BGRA they come out as (the kernel makes their surfaces 'BGRA': MiniIOSurface.cpp, 'w30r' and 'b3a8'),
     // in [0, 1], the range a value is shown in here in any case; the 64-bit ones ('w40a') as half floats, the range kept.
-    // Every reader and writer of them is this port's Metal, so they agree.
+    // This is the producer ABI for surfaces. For separate, one-level 2D
+    // resources xrConvert can instead pack XR rows at CPU boundaries.
     kBGR10A8_2P_XR = 550,      // (private: XR colour and an alpha plane, 'b3a8'; one plane of BGRA here)
     kBGR10A8_2P_XR_sRGB = 551,
     kBGRA10_XR = 552,
@@ -243,6 +244,7 @@ struct TextureDesc {
     bool compressed = false;
     bool allowBlock3D = false;           // device opt-in for sampled 3D ASTC LDR, ETC2 and EAC, independent of UBWC
     bool msDepthPitch = false;           // opt in to the sampled D32 plane's MSAA alignment (4 bytes x samples)
+    bool xrConvert = false;             // standalone XR: packed CPU rows, linear RGBA16F GPU storage
     bool msStencilLinear = false;        // fill a short final MSAA stencil tile by linear words
 };
 
@@ -319,6 +321,9 @@ public:
     uint32_t depth() const { return desc_.depth; }
     uint32_t usage() const { return desc_.usage; }
     const FormatInfo& info() const { return *info_; }
+    bool xrConverted() const { return bool(xr_); }
+    unsigned callerPixelBytes() const { return xr_ && !info_->hasAlpha ? 4u : info_->bytesPerPixel; }
+    bool xrCanReceiveBlit() const;
     uint64_t bytesPerRow() const { return pitch_; }                  // the GPU's pitch
     const std::shared_ptr<Buffer>& buffer() const { return buffer_; }
     uint64_t gpuAddress() const { return buffer_->gpuAddress() + offset_; }
@@ -381,6 +386,9 @@ private:
     Texture(std::shared_ptr<Buffer> buffer, const TextureDesc& desc, const FormatInfo* info, uint64_t pitch, uint64_t offset = 0,
             uint32_t pitchAlign = ~0u, uint32_t surface = 0)
         : buffer_(std::move(buffer)), desc_(desc), info_(info), pitch_(pitch), offset_(offset), pitchAlign_(pitchAlign), surface_(surface) {}
+    struct XrStorage;
+    std::shared_ptr<XrStorage> xr_;
+    bool xrRows(bool upload, unsigned x, unsigned y, unsigned w, unsigned h, void* data, uint64_t stride, std::string* why) const;
     std::shared_ptr<Buffer> buffer_;
     TextureDesc desc_;
     const FormatInfo* info_;

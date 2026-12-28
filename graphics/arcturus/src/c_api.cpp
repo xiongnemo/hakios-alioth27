@@ -143,8 +143,13 @@ thread_local bool Deferrer::worker_ = false;
 struct arcturus_engine_device {
     std::unique_ptr<Gpu> gpu;
     bool apple3 = false;
+    bool xrConvert = false;
     bool msStencilLinear = false;
 };
+
+void arcturus_engine_device_set_xr(arcturus_engine_device* d, int enabled) {
+    if (d) d->xrConvert = enabled != 0 && d->gpu->chipId() == 0x06050002u;
+}
 
 void arcturus_engine_device_set_ms_stencil(arcturus_engine_device* d, int enabled) {
     if (d != nullptr) d->msStencilLinear = enabled != 0;
@@ -753,6 +758,7 @@ int arcturus_engine_texture_read_3d(arcturus_engine_texture* t, unsigned level, 
 arcturus_engine_texture* arcturus_engine_texture_new_levels(arcturus_engine_device* d, unsigned type, unsigned pixelFormat, unsigned width, unsigned height,
                                                       unsigned levels, unsigned usage) {
     TextureDesc desc;
+    desc.xrConvert = d && d->xrConvert && type == unsigned(TextureType::k2D) && levels == 1 && pixelFormat >= 552 && pixelFormat <= 555;
     desc.mipLevels = levels;
     desc.allowBlock3D = arcturus_engine_device_apple3(d);
     desc.type = TextureType(type);           // Metal's own numbers, as the header says: an unknown one is refused by name
@@ -950,6 +956,8 @@ int arcturus_engine_device_texture_plan_bytes(const arcturus_engine_device* devi
     d.height = height;
     d.depth = depth;
     d.allowBlock3D = arcturus_engine_device_apple3(device);
+    d.xrConvert = device && device->xrConvert && type == unsigned(TextureType::k2D) && levels == 1 &&
+                  samples == 1 && pixelFormat >= 552 && pixelFormat <= 555;
     d.mipLevels = levels;
     d.samples = samples;
     d.usage = usage;
@@ -983,7 +991,7 @@ unsigned arcturus_engine_texture_format(arcturus_engine_texture* t) {
 unsigned arcturus_engine_texture_type(arcturus_engine_texture* t) { return unsigned(t->texture->type()); }
 unsigned arcturus_engine_texture_usage(arcturus_engine_texture* t) { return t->texture->usage(); }
 unsigned arcturus_engine_texture_bytes_per_pixel(arcturus_engine_texture* t) {
-    return t->stencilBacking ? 1u : t->texture->info().bytesPerPixel;
+    return t->stencilBacking ? 1u : t->texture->callerPixelBytes();
 }
 int arcturus_engine_format_block(unsigned pixelFormat, unsigned* blockW, unsigned* blockH, unsigned* bytes) {
     const FormatInfo* f = formatInfo(PixelFormat(pixelFormat));

@@ -8802,3 +8802,43 @@ TEST(ms_stencil_whole_clear_respects_the_last_half_tile) {
             [&](uint8_t v) { return v == (p.clearStencil & 255); }));
     }
 }
+
+TEST(xr_2d_clear_preserves_extended_components_in_public_byte_order) {
+    for (unsigned fmt : {552u,553u,554u,555u}) {
+        Rig r;
+        TextureDesc d;
+        d.format = PixelFormat(fmt);
+        d.width = 3;
+        d.height = 2;
+        d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        d.xrConvert = true;
+        std::string why;
+        auto t = Texture::make(*r.gpu,d,&why);
+        CHECK(t != nullptr);
+        if (!t) continue;
+        RenderPass p;
+        p.color0 = t.get();
+        p.load = LoadAction::kClear;
+        p.store = StoreAction::kStore;
+        p.clearColor[0] = 1.125;
+        p.clearColor[1] = 0.5;
+        p.clearColor[2] = -0.25;
+        p.clearColor[3] = 1.25;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->clear(p));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        const unsigned bpp = fmt < 554 ? 8 : 4;
+        uint8_t pixels[2][32] = {};
+        CHECK(t->read(0,0,0,3,2,pixels,32,&why));
+        const uint64_t b = fmt & 1 ? 110 : 256, g = fmt & 1 ? 759 : 639, red = fmt & 1 ? 921 : 958;
+        const uint64_t want = bpp == 8 ? (b<<6 | g<<22 | red<<38 | 894ull<<54) : (b | g<<10 | red<<20);
+        for (unsigned y=0;y<2;++y) for (unsigned x=0;x<3;++x) {
+            uint64_t v=0;
+            std::memcpy(&v,pixels[y]+x*bpp,bpp);
+            CHECK_EQ(v,want);
+        }
+        CHECK_EQ(r.fake->stats().faults,0u);
+    }
+}

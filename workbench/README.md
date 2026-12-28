@@ -289,3 +289,10 @@ requires backboardd, `fb_swap_pairs=1` and `fb_swap_guard=1` or `2`. Use the
 kernel uptime in whole seconds, for example `metal_sg_at=315` to sample command
 buffers created from second 315 through 319 (exclusive). The engine buffers
 the observations in RAM and logs them with `sgE:` after a two-second grace period.
+
+The same target also runs `graphics/arcturus/validation/texture_test.cpp`.
+`xr_packed_rows_gpu_values_and_views` sweeps all 1,024 component codes in
+each public XR format, checks linear and extended sRGB views, row padding,
+regions and overflow. The render test `xr_2d_clear_preserves_extended_components_in_public_byte_order`
+uses the packet decoder for the four clears. On A650 use `metal_xr=SystemCheck`
+to try the one-level 2D storage path. No IOSurface or display format changes.

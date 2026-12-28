@@ -3293,6 +3293,9 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
 
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
                 uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane) {
+    if ((src.xrConverted() || dst.xrConverted()) &&
+        (!src.xrConverted() || !dst.xrConverted() || src.format() != dst.format() || !dst.xrCanReceiveBlit()))
+        return refuse(why, "XR blit needs matching converted formats and a single destination representation");
     if (plane != BlitPlane::kAll || (src.format() == PixelFormat::kDepth32FloatStencil8 && dst.format() == src.format())) {
         if (srcLevel || dstLevel || linear || o.rotate2d) return refuse(why, "a D32S8 copy needs unfiltered, unrotated level zero");
         return encodeDsBlit(stream, src, s, dst, d, table, tableCpu, why, o, plane);

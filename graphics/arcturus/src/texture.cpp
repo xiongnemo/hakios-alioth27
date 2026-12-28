@@ -202,6 +202,111 @@ uint32_t lodFixed(float lod) {
 
 }  // namespace
 
+// A650 has RGBA16F, but no XR bias or extended transfer function. Only
+// ordinary, single-level 2D allocations use this opt-in. IOSurface, raw
+// buffer aliases and multi-plane display formats keep their producer ABI.
+static const FormatInfo* xrInfo(PixelFormat f) {
+    static constexpr FormatInfo modes[] = {
+        {PixelFormat::kBGRA10_XR, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "BGRA10_XR"},
+        {PixelFormat::kBGRA10_XR_sRGB, FMT6_16_16_16_16_FLOAT, 8, WZYX, true, false, kElemFloat, "BGRA10_XR_sRGB"},
+        {PixelFormat::kBGR10_XR, FMT6_16_16_16_16_FLOAT, 8, WZYX, false, false, kElemFloat, "BGR10_XR"},
+        {PixelFormat::kBGR10_XR_sRGB, FMT6_16_16_16_16_FLOAT, 8, WZYX, false, false, kElemFloat, "BGR10_XR_sRGB"},
+    };
+    return unsigned(f) >= 552 && unsigned(f) <= 555 ? &modes[unsigned(f)-552] : nullptr;
+}
+
+namespace {
+using XRHalf = _Float16;
+static_assert(sizeof(XRHalf) == 2, "RGBA16F");
+struct XRCodebook {
+    XRHalf decoded[2][1024];
+    XRCodebook() {
+        for (int i = 0; i < 1024; ++i) {
+            const double x = (i - 384) / 510.;
+            const double a = std::fabs(x);
+            decoded[0][i] = XRHalf(x);
+            decoded[1][i] = XRHalf(a <= 0.04045 ? x/12.92 : std::copysign(std::pow((a + 0.055)/1.055,2.4), x));
+        }
+    }
+};
+
+static uint32_t xrEncode(float x, bool srgb, bool alpha) {
+    if (std::isnan(x)) x = 0;
+    if (alpha) x = std::clamp(x, 0.f, 1.f);
+    else if (srgb) {
+        const float a = std::fabs(x);
+        x = a <= 0.0031308f ? 12.92f*x : std::copysign(1.055f*std::pow(a, 1.f/2.4f) - 0.055f, x);
+    }
+    return uint32_t(std::nearbyint(std::clamp(384.f + 510.f*x, 0.f, 1023.f)));
+}
+
+static void xrPack(const uint8_t* from, uint8_t* packed, bool gamma, bool alpha) {
+    XRHalf rgba[4];
+    memcpy(rgba, from, 8);
+    uint64_t encoded = 0;
+    for (unsigned i=0; i < (alpha ? 4u : 3u); ++i) {
+        const uint64_t code = xrEncode(float(rgba[i == 3 ? 3 : 2-i]), gamma, i == 3);
+        encoded |= code << (alpha ? i*16 + 6 : i*10);
+    }
+    memcpy(packed, &encoded, alpha ? 8 : 4);
+}
+static void xrUnpack(const uint8_t* packed, uint8_t* to, bool gamma, bool alpha) {
+    static const XRCodebook table;
+    uint64_t encoded = 0;
+    memcpy(&encoded, packed, alpha ? 8 : 4);
+    XRHalf rgba[4] = {0,0,0,1};
+    for (unsigned i=0; i < (alpha ? 4u : 3u); ++i) {
+        const unsigned code = (encoded >> (alpha ? i*16 + 6 : i*10)) & 1023;
+        if (i == 3) rgba[3] = table.decoded[0][std::clamp(code, 384u, 894u)];
+        else rgba[2-i] = table.decoded[gamma][code];
+    }
+    memcpy(to, rgba, 8);
+}
+} // namespace
+
+// A second transfer function needs a second sampling representation. Make
+// it lazily, only for an explicitly requested read-only pair. CPU writes
+// update both representations, including when the parent has been freed.
+// Keep GPU writes exclusive with the creation of a paired representation.
+struct Texture::XrStorage {
+    explicit XrStorage(Gpu& owner) : gpu(owner) {}
+    Gpu& gpu;
+    std::mutex lock;
+    std::shared_ptr<Buffer> plane[2];
+    bool blitDestination = false;
+};
+bool Texture::xrCanReceiveBlit() const {
+    if (!xr_) return true;
+    std::lock_guard<std::mutex> lock(xr_->lock);
+    if (xr_->plane[0] && xr_->plane[1]) return false;
+    xr_->blitDestination = true;
+    return true;
+}
+
+bool Texture::xrRows(bool upload, unsigned x, unsigned y, unsigned w, unsigned h, void* data,
+                     uint64_t stride, std::string* why) const {
+    uint64_t span = 0;
+    if (!w || !h) return true;
+    if (!data || !sourceBytes(w,h,0,stride,0,&span) || span > UINTPTR_MAX-uintptr_t(data))
+        return refuse(why,"XR transfer outside caller address range");
+    const unsigned pixel = callerPixelBytes();
+    const bool gamma = unsigned(format()) & 1;
+    std::lock_guard<std::mutex> lock(xr_->lock);
+    for (unsigned row=0; row<h; ++row) {
+        const uint64_t base = uint64_t(y+row)*pitch_ + 8ull*x;
+        uint8_t* p = static_cast<uint8_t*>(data) + row*stride;
+        for (unsigned s=0; s<2; ++s) {
+            if (!xr_->plane[s] || (!upload && s != gamma)) continue;
+            uint8_t* q = static_cast<uint8_t*>(xr_->plane[s]->contents()) + base;
+            for (unsigned col=0; col<w; ++col) {
+                if (upload) xrUnpack(p+pixel*col, q+8*col, s, pixel == 8);
+                else xrPack(q+8*col, p+pixel*col, s, pixel == 8);
+            }
+        }
+    }
+    return true;
+}
+
 const FormatInfo* formatInfo(PixelFormat format) {
     for (const FormatInfo& f : kFormats) {
         if (f.format == format) return &f;
@@ -387,6 +492,11 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         return false;
     }
     const FormatInfo* info = formatInfo(desc.format);
+    if (desc.xrConvert) {
+        info = xrInfo(desc.format);
+        if (!info || desc.type != TextureType::k2D || desc.samples != 1 || desc.mipLevels != 1 || desc.compressed)
+            return refuse(why, "XR conversion needs an ordinary single-level 2D allocation");
+    }
     const bool block3D = desc.allowBlock3D && desc.type == TextureType::k3D && info != nullptr && info->blockW > 1 &&
                          desc.format < PixelFormat::kASTC_4x4_HDR;
     if (slices && (desc.depth == 0 || desc.depth > 2048 || (desc.type == TextureType::k3D && !block3D && desc.mipLevels != 1))) {
@@ -628,7 +738,12 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
     const bool msDepth = desc.msDepthPitch && desc.samples > 1 &&
                          (desc.format == PixelFormat::kDepth32Float || desc.format == PixelFormat::kDepth32FloatStencil8);
     const uint32_t align = msDepth ? log2u(info->bytesPerPixel * desc.samples) : ~0u;
-    return adopt(new Texture(std::move(buffer), desc, info, pitch, 0, align));
+    auto result = adopt(new Texture(std::move(buffer), desc, info, pitch, 0, align));
+    if (desc.xrConvert) {
+        result->xr_ = std::make_shared<XrStorage>(gpu);
+        result->xr_->plane[unsigned(desc.format)&1] = result->buffer_;
+    }
+    return result;
 }
 
 namespace {
@@ -648,7 +763,7 @@ bool regionFits(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         return refuse(why, "region " + n(w) + " x " + n(h) + " at (" + n(x) + ", " + n(y) + ") of a " + f.name + " texture: whole " + n(f.blockW) + " x " +
                                n(f.blockH) + " blocks (or up to the edge)");
     }
-    uint64_t row = uint64_t(blocksAcross(f, w)) * f.bytesPerPixel;
+    uint64_t row = uint64_t(blocksAcross(f, w)) * t.callerPixelBytes();
     if (blocksDown(f, h) > 1 && bytesPerRow < row) {
         return refuse(why, "bytesPerRow " + n(bytesPerRow) + " is shorter than a row of " + n(w) + " pixels (" + n(row) + " bytes)");
     }
@@ -830,6 +945,7 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
         return false;
     }
     const TextureLevel L = this->level(level);
+    if (xr_) return xrRows(true,x,y,w,h,const_cast<void*>(bytes),bytesPerRow,why);
     // (in blocks for a block format: a row is a row of blocks, the caller's bytesPerRow too, as Metal has it)
     uint64_t row = uint64_t(blocksAcross(*info_, w)) * info_->bytesPerPixel;
     auto* dst = static_cast<uint8_t*>(contents()) + L.offset + uint64_t(y / info_->blockH) * L.pitch + uint64_t(x / info_->blockW) * info_->bytesPerPixel;
@@ -859,6 +975,7 @@ bool Texture::read(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t 
     if (!regionFits(*this, level, x, y, w, h, bytesPerRow, why)) {
         return false;
     }
+    if (xr_) return xrRows(false,x,y,w,h,bytes,bytesPerRow,why);
     const TextureLevel L = this->level(level);
     uint64_t row = uint64_t(blocksAcross(*info_, w)) * info_->bytesPerPixel;
     auto* src = static_cast<const uint8_t*>(contents()) + L.offset + uint64_t(y / info_->blockH) * L.pitch + uint64_t(x / info_->blockW) * info_->bytesPerPixel;
@@ -951,7 +1068,7 @@ bool Texture::sourceBytes(uint32_t w, uint32_t h, uint32_t d, uint64_t bytesPerR
     }
     // A caller's image contains rows of blocks, including each depth plane.
     const uint64_t rows = blocksDown(*info_, h);
-    const uint64_t row = uint64_t(blocksAcross(*info_, w)) * info_->bytesPerPixel;
+    const uint64_t row = uint64_t(blocksAcross(*info_, w)) * callerPixelBytes();
     uint64_t images = 0, lines = 0;
     return !__builtin_mul_overflow(uint64_t(d == 0 ? 0 : d - 1), bytesPerImage, &images) && !__builtin_mul_overflow(rows - 1, bytesPerRow, &lines) &&
            !__builtin_add_overflow(images, lines, out) && !__builtin_add_overflow(*out, row, out);
@@ -1078,6 +1195,7 @@ std::shared_ptr<Texture> Texture::swizzled(const std::shared_ptr<Texture>& textu
     t->chroma_ = p.chroma_;
     t->layerPitch_ = p.layerPitch_;
     t->takeUbwc(p);
+    t->xr_ = p.xr_;
     // over the parent's: a component naming red reads what the parent's red reads
     for (int c = 0; c < 4; c++) t->swizzle_[c] = swizzle[c] < 2 ? swizzle[c] : p.swizzle_[swizzle[c] - 2];
     return t;
@@ -1362,6 +1480,39 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     if (parent->staging_ != nullptr) return view(parent->staging_, format, type, baseLevel, levels, baseSlice, slices, why);
     const Texture& p = *parent;
     if (!samplingUsage(format, p.usage(), why)) return nullptr;
+    if (p.xr_) {
+        const FormatInfo* xf = xrInfo(format);
+        if (!xf || xf->hasAlpha != p.info().hasAlpha || type != p.type() || baseLevel || levels != 1 || baseSlice || slices != 1) {
+            refuse(why, "XR views require the full texture and matching packed width");
+            return nullptr;
+        }
+        const unsigned index = unsigned(format) & 1;
+        std::lock_guard<std::mutex> lock(p.xr_->lock);
+        auto& buf = p.xr_->plane[index];
+        if (!buf) {
+            if (p.usage() != kTextureUsageRead || p.xr_->blitDestination) {
+                refuse(why, "a writable XR texture cannot share a second transfer function");
+                return nullptr;
+            }
+            auto peer = newBuffer(p.xr_->gpu,p.buffer_->length(),why);
+            if (!peer) return nullptr;
+            auto* out = static_cast<uint8_t*>(peer->contents());
+            auto* in = static_cast<const uint8_t*>(p.contents());
+            for (unsigned y=0; y<p.height(); ++y) for (unsigned x=0; x<p.width(); ++x) {
+                const uint64_t at = y*p.pitch_ + 8ull*x;
+                uint8_t packed[8];
+                xrPack(in+at,packed,!index,xf->hasAlpha);
+                xrUnpack(packed,out+at,index,xf->hasAlpha);
+            }
+            buf = std::move(peer);
+        }
+        TextureDesc d = p.desc_;
+        d.format = format;
+        auto t = adopt(new Texture(buf,d,xf,p.pitch_));
+        t->xr_ = p.xr_;
+        std::copy_n(p.swizzle_,4,t->swizzle_);
+        return t;
+    }
     // ...and of a compressed render target, which has no rows: the whole of it as it is, UBWC and all, in its own format
     // or its sRGB pair's (the same components, which Metal lets a texture without PixelFormatView usage be viewed as).
     // A view in another format of the same size would not read the bytes reinterpreted, as Metal promises: the tiled

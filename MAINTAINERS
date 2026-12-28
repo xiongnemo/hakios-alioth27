@@ -206,6 +206,7 @@ T:	graphics/arcturus/validation/fp32_probe_test.cpp (run by the Arcturus Makefil
 T:	graphics/arcturus/validation/compiler_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/fp32_probe_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/render_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/texture_test.cpp (run by the Arcturus Makefile below)
 T:	workbench/adreno_hfi_test.c
 T:	workbench/adreno_driver_test.c
 T:	workbench/alioth_flip_test.c

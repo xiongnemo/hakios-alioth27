@@ -91,6 +91,7 @@ bool arcturus_engine_chip_known(uint32_t chip);
 /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
 arcturus_engine_device *arcturus_engine_open_fake(void);
 /* Opt-in experiments on this device, set at creation. Does not advertise a GPU family. */
+void arcturus_engine_device_set_xr(arcturus_engine_device *device, int enabled);
 void arcturus_engine_device_set_ms_stencil(arcturus_engine_device *device, int enabled);
 void arcturus_engine_device_set_apple3(arcturus_engine_device *device, int enabled);
 int arcturus_engine_device_apple3(const arcturus_engine_device *device);

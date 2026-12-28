@@ -1627,3 +1627,65 @@ TEST(compressed_volume_slices_match_fdl6) {
     }
 }
 #endif
+
+// Verify all encoded RGB codes, including the negative side of extended sRGB,
+// without relying on an encode/decode round trip for the sampled values.
+TEST(xr_packed_rows_gpu_values_and_views) {
+    Rig r;
+    for (unsigned fmt = 552; fmt <= 555; ++fmt) {
+        const bool gamma = fmt & 1u, alpha = fmt < 554;
+        const unsigned bytes = alpha ? 8 : 4, stride = 1024 * bytes + 7;
+        std::vector<uint8_t> data(2 * stride, 0xaa), out(2 * stride, 0xaa);
+        for (unsigned y = 0; y < 2; ++y) for (unsigned x = 0; x < 1024; ++x) {
+            const uint64_t b = x, g = 1023-x, red = (x + 17 + y) % 1024, a = 384 + x%511;
+            uint64_t px = alpha ? ((b << 6) | (g << 22) | (red << 38) | (a << 54)) : (b | (g << 10) | (red << 20));
+            std::memcpy(data.data()+y*stride+x*bytes, &px, bytes);
+        }
+        TextureDesc d;
+        d.width = 1024; d.height = 2;
+        d.format = PixelFormat(fmt);
+        std::string why;
+        auto orig = Texture::make(r.gpu, d, &why);
+        CHECK(orig && orig->info().bytesPerPixel == bytes && !orig->xrConverted());
+        d.xrConvert = true;
+        auto t = Texture::make(r.gpu, d, &why);
+        CHECK(t && t->xrConverted());
+        if (!t || !t->xrConverted()) continue;
+        CHECK_EQ(t->info().fmt6, a6xx::FMT6_16_16_16_16_FLOAT);
+        CHECK_EQ(t->info().bytesPerPixel, 8u);
+        CHECK_EQ(t->callerPixelBytes(), bytes);
+        CHECK(!t->info().srgb && t->info().hasAlpha == alpha);
+        CHECK(!t->replace(0,0,0,1024,2,data.data(),stride-8,&why));
+        CHECK(!t->read(0,0,0,1024,2,out.data(),UINT64_MAX,&why));
+        CHECK(t->replace(0,0,0,1024,2,data.data(),stride,&why));
+        CHECK(t->read(0,0,0,1024,2,out.data(),stride,&why));
+        CHECK(out == data);
+        auto same = Texture::view(t,d.format,d.type,0,1,0,1,&why);
+        CHECK(same && same->buffer() == t->buffer());
+        CHECK(!Texture::view(t,PixelFormat::kRGBA16Float,d.type,0,1,0,1,&why));
+        auto pair = Texture::view(t,PixelFormat(fmt^1),d.type,0,1,0,1,&why);
+        CHECK(pair != nullptr);
+        if (!pair) continue;
+        auto linear = gamma ? pair : t;
+        auto srgb = gamma ? t : pair;
+        unsigned wrong = 0;
+        for (unsigned i = 0; i < 1024; ++i) {
+            const double v = (double(i)-384)/510;
+            const double s = std::fabs(v) <= 0.04045 ? v/12.92 : std::copysign(std::pow((std::fabs(v)+0.055)/1.055,2.4),v);
+            _Float16 lp[4], sp[4];
+            std::memcpy(lp,static_cast<const uint8_t*>(linear->contents())+i*8,8);
+            std::memcpy(sp,static_cast<const uint8_t*>(srgb->contents())+i*8,8);
+            if (std::fabs(double(lp[2])-v) > 0.00049 || std::fabs(double(sp[2])-s) > 0.00049 ||
+                std::fabs(double(lp[3])-(alpha ? (i%511)/510.0 : 1.0)) > 0.00025) ++wrong;
+        }
+        CHECK_EQ(wrong,0u);
+        std::fill(out.begin(),out.end(),0xaa);
+        CHECK(pair->read(0,0,0,1024,2,out.data(),stride,&why) && out == data);
+        CHECK(pair->replace(0,3,1,1,1,data.data(),bytes,&why));
+        CHECK(same->read(0,3,1,1,1,out.data(),bytes,&why) && !std::memcmp(out.data(),data.data(),bytes));
+        CHECK(!t->xrCanReceiveBlit());
+        d.usage |= kTextureUsageRenderTarget;
+        auto rt = Texture::make(r.gpu, d, &why);
+        CHECK(rt && !Texture::view(rt,PixelFormat(fmt^1),d.type,0,1,0,1,&why));
+    }
+}
