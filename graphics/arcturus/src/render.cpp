@@ -4704,7 +4704,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     }
     if (timed) drawStamp(uint32_t(2 * (timedDraws_ - 1) + 1));
     counts_.draws++;
-    if ((profile_ || tuning_) && !profiled_.empty()) profiled_.back().draws++;
+    if ((profile_ || tuning_) && !profiled_.empty()) {
+        auto& stats = profiled_.back();
+        stats.draws++;
+        if (program.fetchRewrite) {
+            stats.converted++;
+            if (program.fetchRewrite == 2) stats.over++;
+        }
+    }
     // a stage with device buffers may write them (ldib's table is stib's): its whole table is used for writing
     for (const auto& [b, writes] : {std::pair<const Bindings*, bool>{vsb, program.vs.k.numSsbos != 0}, {fsb, program.fs.k.numSsbos != 0}}) {
         for (const Binding& x : b->buffers) {

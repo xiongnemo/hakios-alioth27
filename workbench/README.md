@@ -270,6 +270,15 @@ estimates work from clip area and fragment words. It excludes the
 job summary mode. It cannot measure fragment coverage or elapsed time
 of individual draws.
 
+The experimental `metal_fetch_blend=backboardd` is disabled by default.
+It can affect rounding visibly across many layers. On A650 it tries a
+companion shader only for single-sample BGRA8/RGBA8 Unorm. A pass log
+with `converted=0 over=0` saw no rewritten draw. The same Mesa suite runs
+`graphics/arcturus/validation/fetch_nir_test.cpp` and
+`graphics/arcturus/validation/fetch_policy_test.cpp` for recognition,
+denied shapes, blend factors and option parsing. The compiler and render
+tests check cache isolation and draw counts in GMEM and sysmem.
+
 ### A650 Apple3 graphics validation
 
 The Arcturus Engine host tests in `graphics/arcturus/validation/compiler_test.cpp` and
@@ -424,3 +433,11 @@ its Mesa archives. A650 normal split-locals builds only. No probe flags.
   key. --candidates instead of --reference is an unverified experiment.
   Exit 3 means partial recovery, a difference or unverified output. A
   successful replay of a partial recipe does not imply a complete harvest.
+
+The A650 Mesa test fetch_blend_and_xr_choose_the_right_fragment_in_one_queue
+uses tools/kernels/tri_over83_fs.ll with reassociation explicitly allowed.
+With the fetch trial and per-write XR rounding active together it alternates
+BGRA8, XR and RGBA8 in one queue, in sysmem and in GMEM. Check the recorded
+pass after releasing the pipeline. Only the ordinary target can select the
+fixed-blend companion. The XR blend must still read its destination. The
+packet test checks selection and lifetime, not hardware rounding accuracy.

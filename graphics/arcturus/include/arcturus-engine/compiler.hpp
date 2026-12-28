@@ -132,6 +132,8 @@ std::unique_ptr<CompiledHull> compilePatchHull(bool quad, bool remap, bool pow2,
 
 // a vertex or fragment function compiled here (render.hpp's Stage), owning what its Stage points into
 struct CompiledStage {
+    // Companion for the optional single-target experiment. 1 = dead fetch, 2 = premultiplied over.
+    uint32_t fetchFormat = 0, fetchRewrite = 0;
     Stage stage{};
     uint32_t floatVertexAttributes = 0;        // AIR float or half inputs, by [[attribute(n)]]; absent from ir3's input table
     std::vector<uint32_t> words;
@@ -236,11 +238,11 @@ struct KnownBuffer {
 // FB_SAMPLES: the samples of the colour attachments a fragment function that reads them (framebuffer fetch) draws into,
 // the pipeline's rasterSampleCount -- above 1 it reads its own sample of each and runs once a sample (lowerFbRead)
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
-                                           uint32_t iboBase = 0, const KnownBuffer* known = nullptr, uint32_t fbSamples = 1);
+                                           uint32_t iboBase = 0, const KnownBuffer* known = nullptr, uint32_t fbSamples = 1, uint32_t fetchFormat = 0);
 // ...only as the stage cache holds it (ARCTURUS_ENGINE_CACHE, then ARCTURUS_ENGINE_CACHE_SEED): nullptr when it is not there,
 // nothing compiled -- what a draw may wait for, where a compile it may not (an uber shader's translation is 0.15-1 s)
 std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t size, const FunctionConstants& constants = {},
-                                                 uint32_t iboBase = 0, const KnownBuffer* known = nullptr, uint32_t fbSamples = 1);
+                                                 uint32_t iboBase = 0, const KnownBuffer* known = nullptr, uint32_t fbSamples = 1, uint32_t fetchFormat = 0);
 // What the compiler is (the stage cache's key holds it): for whatever else is kept of what it says across boots
 const char* compilerBuild();
 // the stage cache's generation, the 8 hex digits its files' names begin with (stageCacheGeneration): what else is kept
@@ -264,7 +266,7 @@ bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionCon
                              std::vector<uint8_t>* mask, std::string* why);
 // The name a stage compiled from these is filed under in the cache ("" with no cache configured): for the tests
 std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
-                               uint32_t fbSamples = 1);
+                               uint32_t fbSamples = 1, uint32_t fetchFormat = 0);
 // The visible functions a pipeline links (MTLLinkedFunctions), for the compiles on this thread while a LinkedScope
 // lives: a call of a function a stage only declares, named NAME by its air.visible_function_references, is a call of
 // the linked function called NAME (the front end's air_to_nir_options::linked). Part of a compiled stage's cache name:

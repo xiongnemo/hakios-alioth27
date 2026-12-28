@@ -661,6 +661,11 @@ void CommandBuffer::logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const 
             kind, p.width, p.height, p.tiles ? "gmem" : p.kind == kPassDraw ? "sysmem" : "-", p.tiles, p.draws, p.fetches);
         if (n < 0 || size_t(n) >= sizeof(line)) continue;
         size_t used = size_t(n);
+        if (fetchLog_) {
+            int extra = snprintf(line + used, sizeof(line) - used, " converted=%u over=%u", p.converted, p.over);
+            if (extra < 0 || size_t(extra) >= sizeof(line) - used) continue;
+            used += size_t(extra);
+        }
         uint32_t listed = 0;
         const PassCost* cost = logCost_ && p.kind == kPassDraw && i < logCosts_.size() ? &logCosts_[i] : nullptr;
         if (cost) {

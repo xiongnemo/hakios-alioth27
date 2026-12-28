@@ -36,6 +36,7 @@
 #include "ir3/ir3_shader.h"
 #include "common/freedreno_dev_info.h"
 #include "util/ralloc.h"
+#include "arcturus-engine/fetch_blend.hpp"
 #include "arcturus-engine/a6xx.hpp"
 #endif
 
@@ -135,12 +136,12 @@ std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why
     return nullptr;
 }
 
-std::unique_ptr<CompiledStage> compileStage(const void*, size_t, std::string* why, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t) {
+std::unique_ptr<CompiledStage> compileStage(const void*, size_t, std::string* why, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t, uint32_t) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return nullptr;
 }
 
-std::unique_ptr<CompiledStage> compileStageCached(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t) { return nullptr; }
+std::unique_ptr<CompiledStage> compileStageCached(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t, uint32_t) { return nullptr; }
 
 const char* compilerBuild() { return "none"; }
 uint32_t stageCacheGen() { return 0; }
@@ -164,7 +165,7 @@ bool knownBufferControlBytes(const void*, size_t, const FunctionConstants&, uint
     return false;
 }
 
-std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t) { return {}; }
+std::string stageCacheFileName(const void*, size_t, const FunctionConstants&, uint32_t, const KnownBuffer*, uint32_t, uint32_t) { return {}; }
 
 void trimCompilerCaches(unsigned& stages, unsigned& kernels) { stages = kernels = 0; }
 unsigned stageCachePrune() { return 0; }   // (no compiler, no stages of its own: nothing to take away)
@@ -507,6 +508,7 @@ struct Translation {
     ir3_shader_variant* v = nullptr;
     uint32_t* bin = nullptr;              // the assembled binary (ralloc'd under the variant)
     uint8_t fbTargets[kMaxTextureSlots] = {};   // lowerFbRead's slots: n + 1 where colour attachment n is read
+    uint32_t fetchFormat = 0, fetchRewrite = 0;
     uint32_t fbSamples = 1;               // the samples of the targets those slots read (compileStage's FB_SAMPLES)
     Phases* timing;
     explicit Translation(Phases* phases = nullptr) : timing(phases) {}
@@ -1491,6 +1493,9 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why, const XrW
     ir3_finalize_nir(compiler, &nirOptions, nir);
     lowerBarrierArrays(nir, compiler);
     t.begin(Phases::Post);
+    // Inspect only the final, specialised fragment. No changes to any NIR retained by translate().
+    if (t.fetchFormat && t.fbSamples == 1 && nir->info.stage == MESA_SHADER_FRAGMENT)
+        t.fetchRewrite = tryFetchBlend(nir);
     if (!lowerFbRead(nir, t.fbTargets, t.fbSamples, why)) return false;
 
     t.shader = static_cast<ir3_shader*>(rzalloc_size(nullptr, sizeof(ir3_shader)));
@@ -2201,7 +2206,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain = nullptr, const XrWrites* xr = nullptr);
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain = nullptr, uint32_t fetchFormat = 0, const XrWrites* xr = nullptr);
 }  // namespace
 
 // A stage compiled as turnip compiles it, unless that spills: ir3's preamble pass hoists what is uniform into a
@@ -2252,6 +2257,7 @@ struct CacheReader {
         return v;
     }
 };
+constexpr uint32_t kFetchMagic = 0x31424648;   // HFB1
 constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
 // Before this marker an FS always had an empty name table. The compiler
 // build hash changes the generation, and this rejects stale seed contents
@@ -2317,7 +2323,7 @@ static uint32_t stageCacheGeneration() {
 // ARCTURUS_ENGINE_CACHE, and the read-only ones ARCTURUS_ENGINE_CACHE_SEED (':' between them) -- stages compiled on an
 // earlier boot and put into the system image, looked in after the writable one and never written.
 std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
-                           uint32_t fbSamples, bool archive = false) {
+                           uint32_t fbSamples, uint32_t fetchFormat = 0, bool archive = false) {
     const char* dir = getenv("ARCTURUS_ENGINE_CACHE");
     const char* seed = getenv("ARCTURUS_ENGINE_CACHE_SEED");
     if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0) && !cacheReadOnly.load() && !archive) return {};
@@ -2334,6 +2340,11 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
     mix(layout, sizeof(layout));
     mix(bitcode, size);
     // (a multisample target's fetch is another stage; a single-sample one's name is as it always was)
+    if (fetchFormat) {
+        static const char tag[] = "rt0-premul-over-v1";
+        mix(tag, sizeof(tag));
+        mix(&fetchFormat, sizeof(fetchFormat));
+    }
     if (fbSamples > 1) {
         static const char tag[] = "fbSamples";
         mix(tag, sizeof(tag));
@@ -2389,7 +2400,10 @@ void clearCachePointers(Kernel& k) {
 }
 
 void stageCacheEncode(CacheWriter& w, const CompiledStage& s) {
-    w.u32(kCacheMagic);
+    // The standard records stay byte-compatible. An alternate carries the format and the
+    // blend action, with a distinct magic so it can never be loaded as an ordinary shader.
+    w.u32(s.fetchFormat ? kFetchMagic : kCacheMagic);
+    if (s.fetchFormat) { w.u32(s.fetchFormat); w.u32(s.fetchRewrite); }
     w.u32(a6xx::kChipId);
     Stage disk = s.stage;
     clearCachePointers(disk.k);
@@ -2451,11 +2465,11 @@ bool stageWithinLimits(const CompiledStage& c) {
            k.constantDataOffset % 4 == 0 && uint64_t(k.constantDataOffset) + k.constantDataSize <= bytes;
 }
 
-std::unique_ptr<CompiledStage> stageCacheDecode(CacheReader r);
+std::unique_ptr<CompiledStage> stageCacheDecode(CacheReader r, uint32_t fetchFormat = 0);
 
 // TRUSTED: a read-only seed of the system image's. A file of the writable cache is taken only when it is this user's or
 // root's and no one else may write it: the directory is the process's own, but one made by an older build was open to all.
-std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trusted) {
+std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trusted, uint32_t fetchFormat = 0) {
     FILE* f = fopen(path.c_str(), "rb");
     if (f == nullptr) return nullptr;
     struct stat st;
@@ -2469,12 +2483,18 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path, bool trus
     for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) data.append(chunk, n);
     fclose(f);
     const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
-    return stageCacheDecode({bytes, bytes + data.size()});
+    return stageCacheDecode({bytes, bytes + data.size()}, fetchFormat);
 }
 
-std::unique_ptr<CompiledStage> stageCacheDecode(CacheReader r) {
+std::unique_ptr<CompiledStage> stageCacheDecode(CacheReader r, uint32_t fetchFormat) {
     auto s = std::make_unique<CompiledStage>();
-    if (r.u32() != kCacheMagic || r.u32() != a6xx::kChipId || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
+    if (r.u32() != (fetchFormat ? kFetchMagic : kCacheMagic)) return nullptr;
+    if (fetchFormat) {
+        s->fetchFormat = r.u32();
+        s->fetchRewrite = r.u32();
+        if (s->fetchFormat != fetchFormat || s->fetchRewrite > 2) return nullptr;
+    }
+    if (r.u32() != a6xx::kChipId || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
     s->words.resize(r.count(4));
     r.raw(s->words.data(), s->words.size() * 4);
     s->immediates.resize(r.count(4));
@@ -2530,8 +2550,8 @@ std::unique_ptr<CompiledStage> stageCacheDecode(CacheReader r) {
 }  // namespace
 
 std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
-                               uint32_t fbSamples) {
-    return stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
+                               uint32_t fbSamples, uint32_t fetchFormat) {
+    return stageCacheName(bitcode, size, constants, iboBase, known, fbSamples, fetchFormat);
 }
 
 #include "seed_record.inc"
@@ -2732,9 +2752,9 @@ void storeStageMem(const std::string& fullPath, const std::shared_ptr<const Comp
 static std::string transientKey(const std::string& name) { return std::string(1, '\0') + name; }
 
 std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
-                                                      const KnownBuffer* known, uint32_t fbSamples, std::string* hitPath) {
+                                                      const KnownBuffer* known, uint32_t fbSamples, uint32_t fetchFormat, std::string* hitPath) {
     if (theCompiler() == nullptr) return nullptr;
-    const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
+    const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples, fetchFormat);
     if (cacheReadOnly.load() && !name.empty()) {
         StageMemCache& c = stageMemCache();
         std::lock_guard<std::mutex> lk(c.mu);
@@ -2747,7 +2767,7 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
             if (hitPath != nullptr) *hitPath = cached;
             return s;
         }
-        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached, false)) {
+        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached, false, fetchFormat)) {
             storeStageMem(cached, std::make_shared<const CompiledStage>(*cloneStage(*s)));
             if (hitPath != nullptr) *hitPath = cached;
             return s;
@@ -2765,7 +2785,7 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
                 if (hitPath != nullptr) *hitPath = full;
                 return s;
             }
-            if (std::unique_ptr<CompiledStage> s = stageCacheLoad(full, true)) {
+            if (std::unique_ptr<CompiledStage> s = stageCacheLoad(full, true, fetchFormat)) {
                 storeStageMem(full, std::make_shared<const CompiledStage>(*cloneStage(*s)));
                 if (hitPath != nullptr) *hitPath = full;
                 return s;
@@ -2776,8 +2796,8 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
 }
 
 std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
-                                                 const KnownBuffer* known, uint32_t fbSamples) {
-    return compileStageCachedInto(bitcode, size, constants, iboBase, known, fbSamples, nullptr);
+                                                 const KnownBuffer* known, uint32_t fbSamples, uint32_t fetchFormat) {
+    return compileStageCachedInto(bitcode, size, constants, iboBase, known, fbSamples, fetchFormat, nullptr);
 }
 
 std::unique_ptr<CompiledDomain> compilePatchDomain(const void* bitcode, size_t size, const CompiledHull& hull,
@@ -2814,7 +2834,7 @@ std::unique_ptr<CompiledDomain> compilePatchDomain(const void* bitcode, size_t s
 }
 
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                           const KnownBuffer* known, uint32_t fbSamples) {
+                                           const KnownBuffer* known, uint32_t fbSamples, uint32_t fetchFormat) {
     if (theCompiler() == nullptr) {
         refuse(why, kNoCompiler);
         return nullptr;
@@ -2826,8 +2846,8 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         }
     } lookedUp;
     Phases timer;
-    if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples)) return timer.result(std::move(s), true);
-    const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
+    if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples, fetchFormat)) return timer.result(std::move(s), true);
+    const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples, fetchFormat);
     const std::string cached = stageCacheLocalPath(name);
     // Deduplicate concurrent compiles of the identical specialization key across pipelines while still respecting
     // disk/seed changes cleanly via cached path validation.
@@ -2838,7 +2858,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         while (c.inFlight.count(name) != 0) {
             c.cv.wait(lk);
             lk.unlock();
-            if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples)) return timer.result(std::move(s), true);
+            if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples, fetchFormat)) return timer.result(std::move(s), true);
             lk.lock();
         }
         c.inFlight.insert(name);
@@ -2858,7 +2878,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         }
     } guard{name, enteredInFlight};
 
-    std::unique_ptr<CompiledStage> with = compileStageOnce(timer, bitcode, size, why, constants, iboBase, known, fbSamples);
+    std::unique_ptr<CompiledStage> with = compileStageOnce(timer, bitcode, size, why, constants, iboBase, known, fbSamples, nullptr, fetchFormat);
     const bool tryWithoutPreamble = with != nullptr && with->stage.k.pvtmemSize != 0 && theCompiler()->has_preamble;
     std::unique_ptr<CompiledStage> chosen;
     if (!tryWithoutPreamble) {
@@ -2866,7 +2886,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     } else {
         theCompiler()->has_preamble = false;
         std::string whyNot;
-        std::unique_ptr<CompiledStage> without = compileStageOnce(timer, bitcode, size, &whyNot, constants, iboBase, known, fbSamples);
+        std::unique_ptr<CompiledStage> without = compileStageOnce(timer, bitcode, size, &whyNot, constants, iboBase, known, fbSamples, nullptr, fetchFormat);
         theCompiler()->has_preamble = true;
         chosen = without != nullptr && preferWithoutPreamble(with->stage.k, without->stage.k) ? std::move(without) : std::move(with);
     }
@@ -2879,7 +2899,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         c.mem[key] = StageMemEntry{"", 0, 0, 0, std::move(stage)};
     } else if (chosen && !cached.empty()) {
         stageCacheSave(cached, *chosen);
-        seedRequest(cached, 'S', bitcode, size, constants, iboBase, fbSamples, known, nullptr, false);
+        if (!fetchFormat) seedRequest(cached, 'S', bitcode, size, constants, iboBase, fbSamples, known, nullptr, false);
         storeStageMem(cached, std::make_shared<const CompiledStage>(*cloneStage(*chosen)));
     }
     return timer.result(std::move(chosen), false);
@@ -3134,7 +3154,7 @@ std::string BinaryArchive::kernelKey(const void* bytes, size_t size, const Funct
 std::string BinaryArchive::renderKey(const void* v, size_t vn, const FunctionConstants& vc, const void* f, size_t fn,
                                      const FunctionConstants& fc, unsigned format, unsigned samples) {
     // The VS determines the FS buffer base, so a single pair key suffices.
-    return stageCacheName(v, vn, vc, 0, nullptr, 1, true) + stageCacheName(f, fn, fc, 0, nullptr, samples, true) +
+    return stageCacheName(v, vn, vc, 0, nullptr, 1, 0, true) + stageCacheName(f, fn, fc, 0, nullptr, samples, 0, true) +
            "/" + std::to_string(format) + "/" + std::to_string(samples);
 }
 
@@ -3304,8 +3324,14 @@ bool packVaryings(Translation& t, CompiledStage& out, std::string* why) {
 }
 
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain, const XrWrites* xr) {
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain, uint32_t fetchFormat, const XrWrites* xr) {
     Translation t(&timer);
+    if (fetchFormat && (a6xx::kChipId != 0x06050002u || fbSamples != 1 || !tLinked.empty() ||
+                        (fetchFormat != uint32_t(PixelFormat::kRGBA8Unorm) && fetchFormat != uint32_t(PixelFormat::kBGRA8Unorm)))) {
+        refuse(why, "unsupported framebuffer fetch trial");
+        return nullptr;
+    }
+    t.fetchFormat = fetchFormat;
     t.fbSamples = fbSamples;
     if (!translate(bitcode, size, t, why, constants, known)) return nullptr;
     // the stage is the module's named metadata (air.vertex / air.fragment / air.kernel: air_to_nir.c module_stage)
@@ -3354,6 +3380,8 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
         out->iboBase = iboBase;
     }
     if (!compileVariant(t, PassOrder::kGraphics, why, xr)) return nullptr;
+    out->fetchFormat = t.fetchFormat;
+    out->fetchRewrite = t.fetchRewrite;
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
@@ -3850,7 +3878,7 @@ bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::v
 std::unique_ptr<CompiledStage> compileXrFragment(const void* bc, size_t size, const FunctionConstants& constants,
                                                   uint32_t iboBase, const XrWrites& writes, std::string* why) {
     Phases timer;
-    return compileStageOnce(timer, bc, size, why, constants, iboBase, nullptr, 1, nullptr, &writes);
+    return compileStageOnce(timer, bc, size, why, constants, iboBase, nullptr, 1, nullptr, 0, &writes);
 }
 
 std::unique_ptr<CompiledKernel> compileXrKernel(const void* bc, size_t size, const FunctionConstants& constants,

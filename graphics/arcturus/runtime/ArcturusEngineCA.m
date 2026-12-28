@@ -118,6 +118,7 @@
 #include "ca_paths.h"
 #include "gmem_heavy.h"
 #include "fp32_probe.h"
+#include "fetch_option.h"
 #include "linked_fc.h"
 #include "flow_history.h"
 #include "poster_idle.h"
@@ -4510,6 +4511,8 @@ hm_apple3_enabled(void)
 	return hm_apple3;
 }
 
+static bool hm_fetch_blend;
+
 static void
 hm_device_policy(uint32_t chip)
 {
@@ -4556,6 +4559,8 @@ hm_device_policy(uint32_t chip)
 				hm_dynamic_stride = hm_install_dynamic_stride();
 				if (!hm_dynamic_stride) hm_print("metal-family: dynamic stride unavailable for %s\n", name);
 			}
+			hm_fetch_blend = hm_fetch_requested(chip, name, args);
+			if (hm_fetch_blend) hm_print("metal-fetch-blend: enabled for %s, single-sample RGBA8/BGRA8\n", name);
 			hm_inline = hm_queue_option(chip, name, args, false);
 			hm_queue_qos = hm_queue_option(chip, name, args, true);
 			if (hm_inline || hm_queue_qos) hm_print("queue: caller=%d qos=%d\n", hm_inline, hm_queue_qos);
@@ -6053,7 +6058,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		return [self hakiosRefuse:error what:"a render pipeline" why:@"libarcturus-engine was built without the compiler (make ios MESA=1)"];
 	}
 	const unsigned samples = hm_target_samples(_hmMaxSamples, [descriptor rasterSampleCount]);
-	BOOL linkedFragment = NO;
+	BOOL linkedFragment = NO, fetchTrial = NO;
 	vs = [descriptor vertexFunction];
 	fs = [descriptor fragmentFunction];
 	if (![vs respondsToSelector:bitcode] || (fs != nil && ![fs respondsToSelector:bitcode])) {
@@ -6079,6 +6084,8 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		NSMutableArray *keep = [NSMutableArray array];
 		const unsigned linkedCount = hm_linked_of(descriptor, [descriptor label], linked, HM_LINKFC_SLOTS,
 		    keep, hm_linkscope_on ? &scoped : NULL);
+		fetchTrial = hm_fetch_blend && samples == 1 && !linkedCount && fsAir != nil &&
+		    (format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatBGRA8Unorm);
 		if (linkedCount > HM_LINKFC_SLOTS)
 			return [self hakiosRefuse:error what:"a render pipeline" why:@"incomplete linked function descriptor"];
 		if (hm_linkfc_on) {
@@ -6197,6 +6204,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 			if (c == nil || [c pixelFormat] == MTLPixelFormatInvalid) {
 				continue;
 			}
+			fetchTrial = NO;
 			arcturus_engine_program_set_blend_at(program, i, [c isBlendingEnabled] ? 1 : 0, (unsigned)[c rgbBlendOperation],
 							  (unsigned)[c alphaBlendOperation], (unsigned)[c sourceRGBBlendFactor],
 							  (unsigned)[c destinationRGBBlendFactor], (unsigned)[c sourceAlphaBlendFactor],
@@ -6266,8 +6274,11 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 		 * scope ends. A linked fragment must keep its original program. */
 		if (patch.patch_type) [state hakiosSetPatch:&patch];
 		else if (state != nil && fsAir != nil && !linkedFragment &&
-		         !(hm_archive && (options & MTLPipelineOptionFailOnBinaryArchiveMiss)))
+		         !(hm_archive && (options & MTLPipelineOptionFailOnBinaryArchiveMiss))) {
+			if (fetchTrial && count <= 64)
+				arcturus_engine_program_trial_fetch(program, [fsAir bytes], [fsAir length], fc, count);
 			[state hakiosKeepFragment:fsAir constants:fc count:count];
+		}
 		return state;
 	}
 }
@@ -9112,6 +9123,7 @@ hm_touch_lat_on(void)
 		const BOOL binning = gmem && hm_binning_on();
 		arcturus_engine_cb_set_gmem(_cb, gmem);
 		arcturus_engine_cb_set_gmem_min_draws(_cb, minDraws);
+		if (hm_fetch_blend) arcturus_engine_cb_set_fetch_log(_cb);
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
 		arcturus_engine_cb_set_gmem_binning(_cb, binning);
 		if (hm_fps_on()) {

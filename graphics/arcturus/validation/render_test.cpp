@@ -22,6 +22,7 @@
 #include "arcturus-engine/fake_gpu.hpp"
 #include "arcturus-engine/render.hpp"
 #include "arcturus-engine/texture.hpp"
+#include "arcturus-engine/fetch_policy.hpp"
 #include "fixtures/end_only.hpp"
 #include "fixtures/tri_attr_vs_air.hpp"
 #include "fixtures/tri_cflat_fs_air.hpp"
@@ -8985,5 +8986,40 @@ TEST(xr_round_clear_reaches_the_gpu_plane_before_any_cpu_conversion) {
             CHECK((float(pixel[2]) > -2) == enabled);
             if (enabled) CHECK(float(pixel[3]) == 1);
         }
+    }
+}
+
+TEST(fetch_blend_counts_only_the_draws_using_a_companion) {
+    for (bool gmem : {false, true}) {
+        Rig r;
+        auto t = target(r);
+        RenderPass pass;
+        CHECK(!fetch_policy::matches(pass, PixelFormat::kRGBA8Unorm));
+        pass.color0 = t.get();
+        CHECK(fetch_policy::matches(pass, PixelFormat::kRGBA8Unorm));
+        CHECK(!fetch_policy::matches(pass, PixelFormat::kBGRA8Unorm));
+        pass.more[6].texture = t.get();
+        CHECK(!fetch_policy::matches(pass, PixelFormat::kRGBA8Unorm));
+        pass.more[6].texture = nullptr;
+        auto cb = r.queue->commandBuffer();
+        cb->enablePassLog(0, 0);
+        cb->setFetchLog(true);
+        cb->setGmem(gmem);
+        for (unsigned kind : {0u, 1u, 2u}) {
+            Program p = flatProgram();
+            p.fetchRewrite = kind;
+            p.blend = fetch_policy::blend(kind);
+            CHECK(cb->draw(p, pass, wholeDraw(), Bindings{}, Bindings{}));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        std::string log;
+        cb->logPasses(0, 0, [](const char* s, void* line) {
+            *static_cast<std::string*>(line) += s;
+            return 1;
+        }, &log);
+        CHECK(log.find("draws=3 fetch=0 converted=2 over=1") != std::string::npos);
+        CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
