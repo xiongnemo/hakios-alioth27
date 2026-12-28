@@ -47,6 +47,7 @@
 #ifdef ARCTURUS_ENGINE_MESA
 #include "air_module.h"
 #include "nir.h"
+#include "nir_builder.h"
 #include "nir_air.h"
 #include "util/ralloc.h"
 #endif
@@ -1411,6 +1412,104 @@ TEST(compiler_apple3_isolates_cache_generations_including_split_locals) {
     }
     compilerSetApple3(savedMode);
 }
+
+#ifdef ARCTURUS_ENGINE_MESA
+// Use the real AIR translation twice. ir3 must accept the dynamic kernel.
+// Then substitute the input words in NIR and check every 64-bit store
+// against host arithmetic, including operations spanning the dword seam.
+TEST(compiler_apple3_integer_fields_cross_dwords_and_return_both_words) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("apple3_int64");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const bool saved = compilerSetApple3(true);
+    auto k = checkAirKernel("apple3_int64");
+    if (k) {
+        CHECK_EQ(k->kernel.numSsbos, 1u);
+        CHECK(k->listing.find("bfrev.b") != std::string::npos);
+        CHECK(k->listing.find("stib.b.untyped") != std::string::npos);
+    }
+    compilerSetApple3(false);
+    std::string why;
+    CHECK(!compileAir(bc.data(), bc.size(), &why));
+    CHECK(why.find("air.reverse_bits on 64-bit values requires the Apple3 option") != std::string::npos);
+    compilerSetApple3(saved);
+
+    constexpr uint64_t top = 1ull << 63;
+    auto reverse = [](uint64_t x) {
+        uint64_t r = 0;
+        for (int i = 0; i < 64; ++i, x >>= 1) r = (r << 1) | (x & 1);
+        return r;
+    };
+    glsl_type_singleton_init_or_ref();
+    struct Case { uint64_t x, y; unsigned shift, off, bits; };
+    for (Case c : {Case{top, top - 1, 0, 0, 64}, Case{~0ull, 0, 1, 64, 0},
+                   Case{0x0123456789abcdefull, 0xfedcba9876543210ull, 31, 28, 12},
+                   Case{0x9800ffff80000000ull, 0x0000000100000003ull, 32, 31, 33},
+                   Case{0x8181818181818181ull, 0x9999999999999999ull, 33, 32, 32},
+                   Case{top + 1, top + 3, 63, 63, 1}}) {
+        const auto [x, y, n, off, bits] = c;
+        const uint64_t inputs[] = {x, y, n, off, bits};
+        uint64_t mask = bits ? ~0ull >> (64 - bits) : 0;
+        uint64_t u = bits ? (x >> off) & mask : 0;
+        uint64_t s = bits && (u >> (bits - 1)) ? u | ~mask : u;
+        uint64_t ins = bits ? (x & ~(mask << off)) | ((y & mask) << off) : x;
+        uint64_t distance = (x ^ top) < (y ^ top) ? y - x : x - y;
+        uint64_t arithmetic = x & top ? ~(~x >> n) : x >> n;
+        const uint64_t expected[] = {reverse(x), u, s, ins, distance, x * y, x << n, x >> n, arithmetic,
+                                     reverse(y), n ? (x << n) | (y >> (64 - n)) : x,
+                                     n ? (x << (64 - n)) | (y >> n) : y,
+                                     n ? (x << n) | (x >> (64 - n)) : x, y ? uint64_t(__builtin_clzll(y)) : 64u};
+        void* mem = ralloc_context(nullptr);
+        nir_shader_compiler_options compiler{};
+        air_to_nir_options options{};
+        options.apple3 = true;
+        air_shader_info info{};
+        const char* error = nullptr;
+        auto* shader = air_to_nir(mem, bc.data(), bc.size(), nullptr, &options, &compiler, &info, &error);
+        CHECK(shader);
+        if (shader) {
+            nir_lower_reg_intrinsics_to_ssa(shader);
+            nir_opt_constant_folding(shader);
+            nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+                nir_foreach_instr_safe(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic) continue;
+                    auto* in = nir_instr_as_intrinsic(instr);
+                    if (in->intrinsic != nir_intrinsic_load_ssbo) continue;
+                    CHECK_EQ(in->def.bit_size, 64u);
+                    CHECK(nir_src_is_const(in->src[1]));
+                    if (!nir_src_is_const(in->src[1])) continue;
+                    auto off = nir_src_as_uint(in->src[1]);
+                    CHECK(off % 8 == 0 && off < sizeof(inputs));
+                    if (off >= sizeof(inputs)) continue;
+                    auto b = nir_builder_at(nir_before_instr(instr));
+                    nir_def_replace(&in->def, nir_imm_int64(&b, inputs[off / 8]));
+                }
+            }
+            while (nir_opt_constant_folding(shader)) {}
+            unsigned writes = 0;
+            nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+                nir_foreach_instr(instr, block) {
+                    if (instr->type != nir_instr_type_intrinsic) continue;
+                    auto* in = nir_instr_as_intrinsic(instr);
+                    if (in->intrinsic != nir_intrinsic_store_ssbo) continue;
+                    CHECK_EQ(in->src[0].ssa->bit_size, 64u);
+                    CHECK(nir_src_is_const(in->src[0]) && nir_src_is_const(in->src[2]));
+                    if (!nir_src_is_const(in->src[0]) || !nir_src_is_const(in->src[2])) continue;
+                    uint64_t offset = nir_src_as_uint(in->src[2]) - sizeof(inputs);
+                    CHECK(offset % 8 == 0 && offset < sizeof(expected));
+                    if (offset >= sizeof(expected)) continue;
+                    CHECK_EQ(nir_src_as_uint(in->src[0]), expected[offset / 8]);
+                    writes |= 1u << (offset / 8);
+                }
+            }
+            CHECK_EQ(writes, (1u << (sizeof(expected) / 8)) - 1);
+        }
+        ralloc_free(mem);
+    }
+    glsl_type_singleton_decref();
+}
+#endif
 
 TEST(compiler_narrow_count_id) {
     if (hasCompiler()) checkAirKernel("narrow_count_id");

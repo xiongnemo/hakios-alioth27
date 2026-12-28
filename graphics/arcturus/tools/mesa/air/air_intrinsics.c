@@ -229,6 +229,41 @@ inverse_hyperbolic(nir_builder *b, nir_def *arg, bool acosh, bool atanh)
    return arg->bit_size == 16 ? nir_f2f16(b, r) : r;
 }
 
+/* MSL 6.4 includes long and ulong. NIR's reverse, extract and insert
+ * primitives are 32-bit only. Keep operations on vectors componentwise. */
+static bool
+wide_bits(const struct air_ctx *c)
+{
+   return c->options && c->options->apple3;
+}
+
+static nir_def *
+reverse64(nir_builder *b, nir_def *x)
+{
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, x);
+   nir_def *hi = nir_unpack_64_2x32_split_y(b, x);
+   return nir_pack_64_2x32_split(b, nir_bitfield_reverse(b, hi), nir_bitfield_reverse(b, lo));
+}
+
+static nir_def *
+field64(nir_builder *b, nir_def *x, nir_def *insert, nir_def *offset, nir_def *width,
+        bool is_signed)
+{
+   /* NIR shifts are modulo 64. Select the specified empty field separately
+    * so that 64 - width == 64 never means a full field for width zero. */
+   nir_def *skip = nir_isub(b, nir_imm_int(b, 64), width);
+   nir_def *empty = nir_ieq_imm(b, width, 0);
+   if (insert) {
+      nir_def *mask = nir_ishl(b, nir_ushr(b, nir_imm_int64(b, -1), skip), offset);
+      nir_def *keep = nir_iand(b, x, nir_inot(b, mask));
+      nir_def *put = nir_iand(b, nir_ishl(b, insert, offset), mask);
+      return nir_bcsel(b, empty, x, nir_ior(b, keep, put));
+   }
+   nir_def *top = nir_ishl(b, x, nir_isub(b, skip, offset));
+   nir_def *field = is_signed ? nir_ishr(b, top, skip) : nir_ushr(b, top, skip);
+   return nir_bcsel(b, empty, nir_imm_int64(b, 0), field);
+}
+
 static bool
 math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
 {
@@ -256,6 +291,25 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    bool is_signed = n->num >= 3 ? is_signed_part(n->part[1]) : true;
    nir_def *r = NULL;
    *handled = true;
+
+   if (a[0] && a[0]->bit_size == 64 &&
+       (!strcmp(op, "reverse_bits") || !strcmp(op, "extract_bits") || !strcmp(op, "insert_bits"))) {
+      bool reverse = !strcmp(op, "reverse_bits");
+      bool insert = !strcmp(op, "insert_bits");
+      if (!wide_bits(c))
+         return air_error(c, "intrinsic: air.%s on 64-bit values requires the Apple3 option", op);
+      unsigned components = a[0]->num_components;
+      if (argc != (reverse ? 1u : insert ? 4u : 3u) || air_nir_bit_size(c, in->base.type) != 64 ||
+          air_nir_components(in->base.type) != components ||
+          (insert && (a[1]->bit_size != 64 || a[1]->num_components != components)) ||
+          (!reverse && (a[argc - 2]->num_components != 1 || a[argc - 1]->num_components != 1)))
+         return air_error(c, "intrinsic: invalid air.%s on 64-bit values", op);
+      r = reverse ? reverse64(&c->b, a[0])
+                  : field64(&c->b, a[0], insert ? a[1] : NULL,
+                            nir_u2u32(&c->b, a[argc - 2]), nir_u2u32(&c->b, a[argc - 1]), is_signed);
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
 
    /* fast math is what every one of these means: Metal's "fast" library */
    bool was_exact = c->b.exact;
@@ -674,6 +728,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_ffma(&c->b, a[0], a[1], a[2]);
    } else if (!strcmp(op, "abs")) {
       r = is_float ? nir_fabs(&c->b, a[0]) : nir_iabs(&c->b, a[0]);
+   } else if (!strcmp(op, "abs_diff") && is_signed && a[0]->bit_size == 64 && wide_bits(c)) {
+      /* The distance between LONG_MIN and LONG_MAX fills an unsigned
+       * long. Taking abs after signed subtraction would return one. */
+      r = nir_isub(&c->b, nir_imax(&c->b, a[0], a[1]), nir_imin(&c->b, a[0], a[1]));
    } else if (!strcmp(op, "abs_diff")) {
       r = is_signed ? nir_iabs(&c->b, nir_isub(&c->b, a[0], a[1]))
                     : nir_isub(&c->b, nir_umax(&c->b, a[0], a[1]),
@@ -702,6 +760,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       } else if (!strcmp(op, "ctz")) {
          r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, x, 0),
                        nir_imm_int(&c->b, bits), nir_find_lsb(&c->b, x));
+      } else if (bits == 64 && wide_bits(c)) {
+         /* uclz expects a dword. ufind_msb accepts both widths, with
+          * -1 for zero, giving the required clz(0ul) == 64. */
+         r = nir_isub(&c->b, nir_imm_int(&c->b, 63), nir_ufind_msb(&c->b, x));
       } else {
          r = nir_uclz(&c->b, x);
          if (bits < 32)
@@ -1975,6 +2037,10 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       nir_def *a = air_get_ssa(c, in->operands[1]);
       if (!a)
          return false;
+      if (a->bit_size == 64 && wide_bits(c)) {
+         air_set(c, &in->base, air_val_ssa(c, reverse64(&c->b, a)));
+         return true;
+      }
       if (a->bit_size > 32)
          return air_error(c, "intrinsic: %s", name);
       nir_def *r = nir_bitfield_reverse(&c->b, nir_u2u32(&c->b, a));
@@ -2006,7 +2072,7 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       nir_def *s = air_get_ssa(c, in->operands[3]);
       if (!a || !b || !s)
          return false;
-      if (a->bit_size != 32 && a->bit_size != 16)
+      if (a->bit_size != 32 && a->bit_size != 16 && !(a->bit_size == 64 && wide_bits(c)))
          return air_error(c, "intrinsic: %s", name);
       bool left = name[8] == 'l';
       unsigned bits = a->bit_size;
