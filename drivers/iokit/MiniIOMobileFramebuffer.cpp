@@ -290,12 +290,13 @@ static TUNABLE(uint32_t, gAliothPool, "fb_alioth_pool", 0);
  */
 static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
 /*
- * Boot-arg fb_default_direct=1: the display's default surface is made in one piece for the display controller too, as the window
- * server's own frames are. CoreAnimation takes it as the second of its buffers once it redraws only what changed (it had refused
- * it for its pixel format before): every other frame was then copied to the panel, 1.5 ms of a processor each, and 120 Hz fell to
- * 107 to 113 frames a second (HZQ1 of 2026-12-28; 120 without the partial redraw, HZQ0). Off by default until it has been seen.
+ * Boot-arg fb_default_direct (1 by default): the display's default surface is made in one piece for the display controller too,
+ * as the window server's own frames are. CoreAnimation takes it as the second of its buffers since it redraws only what changed
+ * (it had refused it for its pixel format before): with 0 every other frame is copied to the panel, 1.5 ms of a processor each,
+ * 120 Hz falls to 107 to 113 frames a second (HZQ1 of 2026-12-28), and the two roads enlarge the picture half a pixel apart, so
+ * that the home screen's icons and names shake (seen by eye the same evening, gone with 1).
  */
-static TUNABLE(uint32_t, gDefaultDirect, "fb_default_direct", 0);
+static TUNABLE(uint32_t, gDefaultDirect, "fb_default_direct", 1);
 /*
  * Boot-arg fb_swap_wait=1: "is this swap on the screen, is it gone from it" (kFBMethodSwapWait) answered as it is, not "yes" the
  * moment it is asked. CoreAnimation gives a buffer free by that answer (QuartzCore 24B119, IOMFBDisplay::can_update_): told yes at
@@ -1871,7 +1872,7 @@ IOMobileFramebuffer::defaultSurface(void)
 {
 	IOLockLock(fLock);
 	if (fDefaultSurface == NULL) {
-		fDefaultSurface = MiniIOSurfaceCreateSimple(fWidth, fHeight, FOURCC('B', 'G', 'R', 'A'), gDefaultDirect == 1);
+		fDefaultSurface = MiniIOSurfaceCreateSimple(fWidth, fHeight, FOURCC('B', 'G', 'R', 'A'), gDefaultDirect != 0);
 	}
 	IOLockUnlock(fLock);
 	return fDefaultSurface;
