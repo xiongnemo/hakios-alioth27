@@ -296,6 +296,16 @@ static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
  * 107 to 113 frames a second (HZQ1 of 2026-12-28; 120 without the partial redraw, HZQ0). Off by default until it has been seen.
  */
 static TUNABLE(uint32_t, gDefaultDirect, "fb_default_direct", 0);
+/*
+ * Boot-arg fb_swap_wait=1: "is this swap on the screen, is it gone from it" (kFBMethodSwapWait) answered as it is, not "yes" the
+ * moment it is asked. CoreAnimation gives a buffer free by that answer (QuartzCore 24B119, IOMFBDisplay::can_update_): told yes at
+ * once it drew with two buffers in turn, the next frame's into the one still on the panel, and the GPU's work for it was held until
+ * the panel had left it -- 1.8 to 3.3 ms in every commit, the calculator's opening at 69 to 82 frames a second of 120 (HZQ1, HZQ2 of
+ * 2026-12-28). Told the truth it makes itself a third. Off by default until it has been seen.
+ */
+static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", 0);
+#define SWAP_WAIT_GONE_MS       50                      /* one that asks to be held: no longer than this */
+#define SWAP_WAIT_OLD_MS        100                     /* after the last swap by this, whatever was handed over is on the panel or never will be */
 #define INTF_INTR_CLEAR         0x1c8
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
@@ -620,6 +630,10 @@ public:
 	uint32_t        fAliothExpected, fAliothLatches, fAliothDirect;
 	uint32_t        fAliothLastFrame;
 	uint64_t        fAliothLastTime;
+	/* swap numbers (SWAP_ID): of the frame show() has in hand, of the flush not yet taken, of what is on the panel (gSwapWait) */
+	uint32_t        fShowingSwap, fPendingSwap;
+	volatile uint32_t fPanelSwap;
+	uint32_t        fSwapAsked, fSwapNotYet;        /* how often it was asked, and answered "not yet" */
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
 	 * shownReading up, so that no GPU work draws into it while the controller may fetch it); the pipe as the firmware left it,
@@ -652,6 +666,7 @@ public:
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	IOReturn swapWait(uint32_t swap, uint32_t options);
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
@@ -1479,6 +1494,7 @@ IOMobileFramebuffer::acceptFlip(void)
 	fFrontSurface = fPendingSurface;
 	fPending = FLIP_NONE;
 	fPendingSurface = NULL;
+	fPanelSwap = fPendingSwap;
 	return drop;
 }
 
@@ -1624,6 +1640,7 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 	}
 	fPending = buffer;
 	fPendingSurface = NULL;
+	fPendingSwap = fShowingSwap;
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockUnlock(fFlipLock);
 	}
@@ -1653,6 +1670,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	}
 	fPending = FLIP_NONE;
 	fPendingSurface = held;
+	fPendingSwap = fShowingSwap;
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockUnlock(fFlipLock);
 	}
@@ -2580,6 +2598,48 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	IOLockUnlock(fSwapLock);
 }
 
+/*
+ * OPTIONS bit 0: is SWAP on the panel (or one after it)? Without it: has the panel left it for a later one? Bit 31: do not wait for
+ * it. (Read off QuartzCore 24B119's callers: a page's buffer is let go once the swap after it is on the panel.) Never a reason to
+ * stand still: a swap that was dropped, or a panel that takes nothing any more, is answered by the clock.
+ */
+IOReturn
+IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t options)
+{
+	const bool shown = (options & 1) != 0, ask = (options & 0x80000000u) != 0;
+	static uint32_t told;
+
+	if (gSwapWait == 0 || swap == 0) {
+		return kIOReturnSuccess;
+	}
+	fSwapAsked++;
+	for (uint32_t waited = 0;; waited++) {
+		if (fFlipCount != 0) {
+			pollFlipSettle();
+		}
+		const int32_t past = (int32_t) (fPanelSwap - swap);
+
+		if (told < 12 && waited == 0) {
+			told++;
+			IOLog("MiniIOMobileFramebuffer: swap %u asked for, options %#x: on the panel %u\n", swap, options, fPanelSwap);
+		}
+		if (shown ? past >= 0 : past > 0) {
+			return kIOReturnSuccess;
+		}
+		if (shown && micros(mach_absolute_time() - fSwapTime) > SWAP_WAIT_OLD_MS * 1000) {
+			return kIOReturnSuccess;
+		}
+		if (ask) {
+			fSwapNotYet++;
+			return kIOReturnBusy;
+		}
+		if (waited >= SWAP_WAIT_GONE_MS * 2) {
+			return kIOReturnSuccess;
+		}
+		delay_for_interval(500, NSEC_PER_USEC);
+	}
+}
+
 void
 IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
 {
@@ -2606,7 +2666,11 @@ IOMobileFramebuffer::presenter(void)
 			bound = true;           /* (at the first frame: every core is up by then) */
 			bindDrawer(0, "the presenter");
 		}
+		fShowingSwap = swapWord(swap, SWAP_ID);
 		show(swap, surfaces);
+		if (fFlipCount == 0) {
+			fPanelSwap = fShowingSwap;      /* (drawn into the panel's one buffer: there as soon as it is drawn) */
+		}
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
 				MiniIOSurfaceDrop(surfaces[layer]);
@@ -3045,6 +3109,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				/* The DPU 7 underrun counter is unavailable here. Distinguish requests from confirmed latches. */
 				IOLog("MiniIOMobileFramebuffer: alioth: %u flips issued (%u direct), VIG0 latches since boot %u (%u direct)\n",
 				    fStatFlips, fStatScanned, fAliothLatches, fAliothDirect);
+				if (gSwapWait) {
+					IOLog("MiniIOMobileFramebuffer: alioth: asked %u times whether a swap is shown, %u of them \"not yet\"\n",
+					    fSwapAsked, fSwapNotYet);
+					fSwapAsked = fSwapNotYet = 0;
+				}
 				uint32_t count, line;
 				if (hakios_display_scan(&count, &line)) {
 					const uint64_t now = mach_absolute_time();
@@ -3464,12 +3533,12 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait:                         /* in: the swap, options (fb_swap_wait=0: on the screen as soon as it is made) */
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
-		return kIOReturnSuccess;
+		return args->scalarInputCount >= 2 ? fOwner->swapWait((uint32_t) in[0], (uint32_t) in[1]) : kIOReturnSuccess;
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
