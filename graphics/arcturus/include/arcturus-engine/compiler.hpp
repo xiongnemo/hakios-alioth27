@@ -165,6 +165,8 @@ bool compilerProbe(unsigned mask, unsigned* ir3Flags);
 // Select once, before any compile, cache warmup or prune. Return the old mode for host tests.
 bool compilerSetApple3(bool enabled);
 bool compilerApple3Enabled();
+bool compilerSetGpuIcb(bool enabled);
+bool compilerGpuIcbEnabled();
 void compilerCacheReadOnly(bool enabled);
 
 // A function constant's value as the pipeline supplies it (MTLFunctionConstantValues): INDEX is the module's

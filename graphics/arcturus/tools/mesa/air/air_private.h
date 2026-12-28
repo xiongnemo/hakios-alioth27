@@ -60,6 +60,9 @@ enum air_ptr_class {
     * array names one slot, starting at .binding. */
    AIR_PTR_TEXTURE_ARRAY,
    AIR_PTR_SAMPLER_ARRAY,
+
+   /* Only the ICB intrinsics may write through this descriptor. */
+   AIR_PTR_COMMAND_BUFFER,
 };
 
 struct air_ptr {
@@ -139,6 +142,7 @@ struct air_argbuf_member {
     */
    unsigned addrspace;
    bool read, write;
+   bool command_buffer;
    const char *name, *type_name;
    const struct air_md *node;   /* the member's own air.indirect_argument descriptor */
 

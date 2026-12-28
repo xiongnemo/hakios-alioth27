@@ -293,6 +293,15 @@ linear words in that tail case; `metal_ms_stencil=0` brings the tiled clear back
 The same render suite runs `apple3_high_texture_slots_keep_samplers_and_buffers_separate`,
 checking slots 16 and 30 in both stages against sampler 15 and 31 buffer descriptors, the compact
 layout's refusal, and the high-slot bounds with the A650 Apple3 trial enabled.
+The Mesa host suite also runs `compiler_gpu_icb_inherited_commands`. Rebuild the
+AIR front end and its consumers with the same `nir_air.h`. The test compiles
+`tools/kernels/gpu_icb_draw.ll` and `tools/kernels/gpu_icb_groups.ll` to ir3,
+checks device-buffer binding and folds NIR with known headers and lane ids.
+It checks all 16 words per record, reset, unsupported topology and local size,
+invalid capacity and type, and that writes skip the header and out-of-range slots.
+The producer emits only triangle draws and 1x1x1-thread workgroup dispatches
+with inherited pipeline and bindings. GPU consumption needs a separate device check.
+
 The process selection tests in `graphics/arcturus/validation/fp32_probe_test.cpp` run with the
 same target. They check that `metal_camera=1` admits only cameracaptured on the A650, and
 refuse missing, malformed or repeated keys.

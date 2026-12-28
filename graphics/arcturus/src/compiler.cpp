@@ -44,6 +44,9 @@ void compilerCacheReadOnly(bool enabled) { cacheReadOnly.store(enabled); }
 static std::atomic<bool> apple3Trial{false};
 bool compilerSetApple3(bool enabled) { return apple3Trial.exchange(enabled); }
 bool compilerApple3Enabled() { return apple3Trial.load(); }
+static std::atomic<bool> gpuIcbTrial{false};
+bool compilerSetGpuIcb(bool enabled) { return gpuIcbTrial.exchange(enabled); }
+bool compilerGpuIcbEnabled() { return gpuIcbTrial.load(); }
 
 static std::atomic<PhaseLog> phaseLog{nullptr};
 void setPhaseLog(PhaseLog sink) { phaseLog.store(sink); }
@@ -752,6 +755,7 @@ static void lowerBarrierArrays(nir_shader* nir, const ir3_compiler* compiler) {
 // keys, including seeds prepared for the system compositor.
 constexpr uint32_t kSplitLocalsTag = 0x53504c36u;
 constexpr uint32_t kApple3Tag = 0x41503430u;
+constexpr uint32_t kGpuIcbTag = 0x49434232u;
 bool apple3() { return apple3Trial.load(); }
 
 bool splitLocals() {
@@ -812,6 +816,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         key ^= size;
         if (splitLocals()) key ^= kSplitLocalsTag;
         if (apple3()) key ^= kApple3Tag;
+        if (compilerGpuIcbEnabled()) key ^= kGpuIcbTag;
         key ^= probe().mask << 1;
         translatedAgain(key, t);
     }
@@ -849,6 +854,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             if (!tLinked[i].scoped) scopes[i] = {constants, numConstants};
         }
         air_to_nir_options options{};
+        options.gpu_icb = compilerGpuIcbEnabled();
         options.split_grid = splitGrid;
         options.split_locals = splitLocals();
         options.apple3 = apple3();
@@ -2158,11 +2164,14 @@ static uint32_t stageCacheGeneration() {
         return h | 1u;
     }();
     // Also isolates kernel, fold and read-only seed lookups.
-    // All four normal generations are odd and distinct even with the 8 probe bits.
-    static_assert(((kSplitLocalsTag | kApple3Tag) & 1u) == 0);
+    // All eight normal generations are odd and distinct even with the 8 probe bits.
+    static_assert(((kSplitLocalsTag | kApple3Tag | kGpuIcbTag) & 1u) == 0);
     static_assert(kSplitLocalsTag > (255u << 1) && kApple3Tag > (255u << 1) &&
                   (kSplitLocalsTag ^ kApple3Tag) > (255u << 1));
-    return g ^ (splitLocals() ? kSplitLocalsTag : 0u) ^ (apple3() ? kApple3Tag : 0u) ^ (probe().mask << 1);
+    static_assert(kGpuIcbTag > (255u << 1) && (kGpuIcbTag ^ kSplitLocalsTag) > (255u << 1) &&
+                  (kGpuIcbTag ^ kApple3Tag) > (255u << 1) && (kGpuIcbTag ^ kApple3Tag ^ kSplitLocalsTag) > (255u << 1));
+    return g ^ (compilerGpuIcbEnabled() ? kGpuIcbTag : 0u) ^ (splitLocals() ? kSplitLocalsTag : 0u) ^
+           (apple3() ? kApple3Tag : 0u) ^ (probe().mask << 1);
 }
 
 // The file name of a stage in the cache (no directory), "" when no cache is configured. Read-only clients
@@ -2457,11 +2466,12 @@ unsigned stageCachePrune() {
     if (dir == nullptr || dir[0] == 0) return 0;
     DIR* d = opendir(dir);
     if (d == nullptr) return 0;
-    // Processes with independent split-locals and Apple3 selections share this directory.
-    char keep[4][10];
+    // Processes with independent split-locals, Apple3 and GPU ICB selections share this directory.
+    char keep[8][10];
     const uint32_t generation = stageCacheGeneration();
-    for (unsigned i = 0; i < 4; ++i)
-        snprintf(keep[i], sizeof(keep[i]), "%08x-", generation ^ (i & 1 ? kSplitLocalsTag : 0u) ^ (i & 2 ? kApple3Tag : 0u));
+    for (unsigned i = 0; i < 8; ++i)
+        snprintf(keep[i], sizeof(keep[i]), "%08x-", generation ^ (i & 1 ? kSplitLocalsTag : 0u) ^
+                 (i & 2 ? kApple3Tag : 0u) ^ (i & 4 ? kGpuIcbTag : 0u));
     unsigned gone = 0;
     while (struct dirent* e = readdir(d)) {
         const size_t n = strlen(e->d_name);
@@ -3721,6 +3731,7 @@ bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::v
     Translation t;
     t.mem = ralloc_context(nullptr);
     air_to_nir_options options{};
+    options.gpu_icb = compilerGpuIcbEnabled();
     options.interface_only = true;
     options.apple3 = apple3();
     const char* error = nullptr;
@@ -3800,12 +3811,26 @@ bool bindArgumentBuffers(const std::vector<Resource>& resources, Bindings* b, st
         }
         uint64_t word = 0;
         memcpy(&word, static_cast<const uint8_t*>(set.buffer->contents()) + set.offset + r.argbufOffset, 8);
-        if (word == 0) continue;
+        const bool command = compilerGpuIcbEnabled() && r.kind == Resource::kDeviceBuffer && r.typeName == "command_buffer";
+        if (word == 0 && !command) continue;
         switch (r.kind) {
         case Resource::kConstantBuffer:
         case Resource::kDeviceBuffer: {
             uint64_t offset = 0;
             std::shared_ptr<Buffer> buffer = bufferAt(word, &offset);
+            if (command) {
+                if (!buffer || !buffer->contents() || (offset & 3) || offset > buffer->length() || buffer->length() - offset < 16) {
+                    *why = "missing or unaligned indirect command header";
+                    return false;
+                }
+                uint32_t header[2];
+                memcpy(header, static_cast<const uint8_t*>(buffer->contents()) + offset, sizeof(header));
+                if (!header[0] || header[0] > 4096 || (header[1] != 1 && header[1] != 32) ||
+                    64u * header[0] > buffer->length() - offset - 16) {
+                    *why = "invalid indirect command capacity or type";
+                    return false;
+                }
+            }
             if (buffer == nullptr) continue;
             if (b->buffers.size() <= r.index) b->buffers.resize(r.index + 1);
             b->buffers[r.index] = Binding{buffer.get(), offset};

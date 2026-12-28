@@ -2960,6 +2960,28 @@ argbuf_members(struct air_ctx *c, const struct air_md *sti, const struct air_typ
       bool is_buffer = md_key(desc, "air.buffer") >= 0;
       bool is_texture = md_key(desc, "air.texture") >= 0;
       bool is_sampler = md_key(desc, "air.sampler") >= 0;
+      if (c->options && c->options->gpu_icb && md_key(desc, "air.command_buffer") >= 0) {
+         const int loc = md_key(desc, "air.location_index");
+         const struct air_type *mt = st ? argbuf_struct_member(c, st, off) : NULL;
+         const char *type = md_key_str(desc, "air.arg_type_name");
+         uint64_t id = 0, span = 0;
+         if (is_buffer || is_texture || is_sampler || array_len || depth || msize != 8 ||
+             !type || strcmp(type, "command_buffer") || loc < 0 ||
+             !md_int(desc, loc + 1, &id) || id >= UINT32_MAX || !md_int(desc, loc + 2, &span) || span != 1 ||
+             (off & 7) || off > ab->size || ab->size - off < 8 ||
+             (st && (!mt || mt->kind != AIR_TYPE_STRUCT || !mt->name ||
+                     strncmp(mt->name, "struct.metal::command_buffer", 28) || mt->num_members != 1 ||
+                     mt->members[0]->kind != AIR_TYPE_POINTER || mt->members[0]->addrspace != 1 ||
+                     air_type_alloc_size(c->m, mt) != 8)))
+            return air_error(c, "interface: invalid command buffer member %s", mname);
+         ab->members = reralloc(c->mem_ctx, ab->members, struct air_argbuf_member, ab->num_members + 1);
+         ab->members[ab->num_members++] = (struct air_argbuf_member) {
+            .offset = off, .kind = AIR_RESOURCE_DEVICE_BUFFER, .metal_id = (unsigned)id,
+            .index = ~0u, .addrspace = 1, .read = true, .write = true, .command_buffer = true,
+            .name = mname, .type_name = type, .node = desc,
+         };
+         continue;
+      }
       if (is_buffer + is_texture + is_sampler != 1) {
          const char *what = descriptor_kind_key(desc);
          return air_error(c, "interface: member %s of the argument buffer %s is %s, and "
@@ -3212,6 +3234,25 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
                              "%u, past the %u bytes the set is",
                           m->name ? m->name : "unnamed", name ? name : "unnamed",
                           (unsigned)end, (unsigned)size);
+   }
+
+   for (unsigned k = 0; c->options && c->options->gpu_icb && k < ab->num_members; ++k) {
+      const struct air_argbuf_member *cmd = &ab->members[k];
+      if (!cmd->command_buffer)
+         continue;
+      for (unsigned s = 0; s <= c->num_argbufs; ++s) {
+         const struct air_argbuf *other = &c->argbufs[s];
+         for (unsigned j = 0; j < other->num_members; ++j) {
+            const struct air_argbuf_member *m = &other->members[j];
+            if (m == cmd)
+               continue;
+            if (m->command_buffer)
+               return air_error(c, "interface: multiple command buffers");
+            if (other == ab && (m->metal_id == cmd->metal_id ||
+                (m->offset < cmd->offset + 8 && m->offset + (m->data ? m->size : 8) > cmd->offset)))
+               return air_error(c, "interface: overlapping command buffer member");
+         }
+      }
    }
 
    struct air_ptr p = { .class = AIR_PTR_ARGBUF, .binding = c->num_argbufs++ };
@@ -3526,7 +3567,9 @@ argbuf_load(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type)
    struct air_ptr p = { .binding = m->index, .pointee = as_integer ? NULL : type->elem };
    switch (m->kind) {
    case AIR_RESOURCE_CONSTANT_BUFFER: p.class = AIR_PTR_UBO; break;
-   case AIR_RESOURCE_DEVICE_BUFFER:   p.class = AIR_PTR_SSBO; break;
+   case AIR_RESOURCE_DEVICE_BUFFER:
+      p.class = m->command_buffer ? AIR_PTR_COMMAND_BUFFER : AIR_PTR_SSBO;
+      break;
    case AIR_RESOURCE_SAMPLER:         p.class = AIR_PTR_SAMPLER; break;
    case AIR_RESOURCE_IMAGE:
       p.class = AIR_PTR_TEXTURE;
@@ -5867,6 +5910,102 @@ shorten_index_math(nir_builder *b, nir_alu_instr *alu, void *unused)
    return true;
 }
 
+/* The command buffer is a private device buffer. The host checks the
+ * allocation and initialises a four-word header (capacity, opcode, 0, 0).
+ * The shader owns only its 64-byte record. The consumer inherits pipeline
+ * and bindings, so no application pointer enters the command stream. */
+static nir_block *target_block(struct air_ctx *c);
+
+static bool
+encode_icb(struct air_ctx *c, const struct air_inst *in, const char *name)
+{
+   const bool draw = !strcmp(name, "air.draw_primitives_render_command");
+   const bool groups = !strcmp(name, "air.concurrent_dispatch_threadgroups_compute_command");
+   const bool reset_draw = !strcmp(name, "air.reset_render_command");
+   const bool reset_groups = !strcmp(name, "air.reset_compute_command");
+   if (!draw && !groups && !reset_draw && !reset_groups)
+      return air_error(c, "intrinsic: unsupported indirect command %s", name);
+   if (c->nir->info.stage != MESA_SHADER_COMPUTE || in->base.type->kind != AIR_TYPE_VOID ||
+       in->num_operands != (draw ? 8u : groups ? 5u : 3u) ||
+       in->operands[1]->type->kind != AIR_TYPE_POINTER || in->operands[1]->type->addrspace != 1)
+      return air_error(c, "intrinsic: invalid signature for %s", name);
+
+   struct air_val *handle = air_get(c, in->operands[1]);
+   if (!handle || handle->kind != AIR_VAL_PTR || handle->ptr.class != AIR_PTR_COMMAND_BUFFER ||
+       handle->ptr.offset || handle->ptr.is_null)
+      return air_error(c, "intrinsic: %s requires an argument buffer command handle", name);
+
+   nir_def *arg[8] = {0};
+   for (unsigned i = 2; i < in->num_operands; ++i) {
+      const struct air_type *t = in->operands[i]->type;
+      if (groups && i >= 3) {
+         if (t->kind != AIR_TYPE_VECTOR || t->count != 3)
+            return air_error(c, "intrinsic: %s needs two uint3 sizes", name);
+         t = t->elem;
+      }
+      if (t->kind != AIR_TYPE_INT || t->bits != 32)
+         return air_error(c, "intrinsic: expected 32-bit integer in %s", name);
+      arg[i] = air_get_ssa(c, in->operands[i]);
+      if (!arg[i])
+         return false;
+   }
+
+   nir_builder *b = &c->b;
+   nir_def *binding = nir_imm_int(b, handle->ptr.binding);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *header = nir_load_ssbo(b, 2, 32, binding, zero, .align_mul = 4);
+   nir_def *capacity = nir_channel(b, header, 0);
+   unsigned opcode = draw || reset_draw ? 1 : 32;
+   nir_def *valid = nir_iand(b, nir_ult(b, arg[2], capacity), nir_ult_imm(b, capacity, 4097));
+   valid = nir_iand(b, valid, nir_ieq_imm(b, nir_channel(b, header, 1), opcode));
+
+   /* AIR has not been structured yet. A branch skips every store when
+    * out of range, including resets. A valid slot with an unsupported
+    * local size or topology becomes empty instead of replaying stale work. */
+   nir_block *record = target_block(c);
+   nir_block *done = target_block(c);
+   nir_goto_if(b, record, valid, done);
+   b->cursor = nir_after_block(record);
+   nir_def *word[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(word); ++i)
+      word[i] = zero;
+   nir_def *supported = NULL;
+   if (draw) {
+      supported = nir_ieq_imm(b, arg[3], 3); /* MTLPrimitiveTypeTriangle */
+      word[0] = nir_imm_int(b, opcode);
+      word[1] = arg[3];
+      word[2] = arg[5]; /* vertex count */
+      word[3] = arg[6]; /* instance count */
+      word[4] = arg[4]; /* first vertex */
+      word[5] = arg[7]; /* base instance */
+      /* The same inclusive endpoint checks as hm_icb_draw_ok. */
+      for (unsigned i = 2; i <= 3; ++i) {
+         nir_def *n = word[i], *first = word[i + 2];
+         nir_def *last = nir_iadd(b, first, nir_iadd_imm(b, n, -1));
+         supported = nir_iand(b, supported, nir_iand(b, nir_ine_imm(b, n, 0), nir_uge(b, last, first)));
+      }
+   } else if (groups) {
+      word[0] = nir_imm_int(b, opcode);
+      for (unsigned i = 0; i < 3; ++i) {
+         word[2 + i] = nir_channel(b, arg[3], i);
+         word[7 + i] = nir_channel(b, arg[4], i);
+         nir_def *axis = nir_iand(b, nir_ieq_imm(b, word[7 + i], 1), nir_ine_imm(b, word[2 + i], 0));
+         supported = i ? nir_iand(b, supported, axis) : axis;
+      }
+   }
+   nir_def *base = nir_iadd_imm(b, nir_imul_imm(b, arg[2], 64), 16);
+   for (unsigned i = 0; i < ARRAY_SIZE(word); i += 4) {
+      nir_def *value = nir_vec(b, word + i, 4);
+      if (supported)
+         value = nir_bcsel(b, supported, value, nir_imm_zero(b, 4, 32));
+      nir_store_ssbo(b, value, binding, nir_iadd_imm(b, base, i * 4),
+                     .write_mask = 0xf, .align_mul = 4);
+   }
+   nir_goto(b, done);
+   b->cursor = nir_after_block(done);
+   return true;
+}
+
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
@@ -6421,6 +6560,9 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          return air_error(c, "instruction: a call through a pointer");
       if (c->cp_fn && callee == &c->cp_fn->base)
          return translate_control_point_call(c, in);
+      if (c->options && c->options->gpu_icb && !strncmp(callee->name, "air.", 4) &&
+          (strstr(callee->name, "_compute_command") || strstr(callee->name, "_render_command")))
+         return encode_icb(c, in, callee->name);
       return air_translate_call(c, in, callee->name);
    }
    case AIR_OP_RET:

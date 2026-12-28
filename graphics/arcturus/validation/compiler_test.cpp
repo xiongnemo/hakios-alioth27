@@ -1438,6 +1438,154 @@ static std::unique_ptr<CompiledKernel> checkAirKernel(const char* entry) {
     return k;
 }
 
+#ifdef ARCTURUS_ENGINE_MESA
+// Fold the producer itself, including the control flow guarding its SSBO
+// stores. Every untouched word retains the poison value, including the
+// entire header, all holes and the sentinel record beyond the capacity.
+static void checkIcbRecord(const std::vector<uint8_t>& bc, bool draw, uint32_t count, uint32_t mask, uint32_t gid) {
+    void* mem = ralloc_context(nullptr);
+    nir_shader_compiler_options compiler{};
+    air_to_nir_options options{};
+    options.gpu_icb = true;
+    air_shader_info info{};
+    const char* error = nullptr;
+    auto* shader = air_to_nir(mem, bc.data(), bc.size(), nullptr, &options, &compiler, &info, &error);
+    CHECK(shader);
+    if (!shader) {
+        ralloc_free(mem);
+        return;
+    }
+    nir_lower_reg_intrinsics_to_ssa(shader);
+    auto* impl = nir_shader_get_entrypoint(shader);
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            auto* op = nir_instr_as_intrinsic(instr);
+            auto b = nir_builder_at(nir_before_instr(instr));
+            if (op->intrinsic == nir_intrinsic_load_global_invocation_id)
+                nir_def_rewrite_uses(&op->def, nir_imm_ivec3(&b, gid, 0, 0));
+            if (op->intrinsic == nir_intrinsic_load_ssbo) {
+                CHECK(nir_src_is_const(op->src[0]) && !nir_src_as_uint(op->src[0]));
+                CHECK(nir_src_is_const(op->src[1]) && !nir_src_as_uint(op->src[1]));
+                CHECK_EQ(op->def.num_components, 2u);
+                nir_def_rewrite_uses(&op->def, nir_imm_ivec2(&b, count, mask));
+            }
+        }
+    }
+    while (nir_opt_constant_folding(shader) || nir_copy_prop(shader) || nir_opt_dead_cf(shader) || nir_opt_dce(shader)) {}
+    std::vector<uint32_t> got(4 + 16*6, 0xfeedcafe), want = got;
+    nir_foreach_block(block, impl) {
+        nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            auto* op = nir_instr_as_intrinsic(instr);
+            if (op->intrinsic != nir_intrinsic_store_ssbo) continue;
+            CHECK(nir_src_is_const(op->src[1]) && !nir_src_as_uint(op->src[1]));
+            CHECK(nir_src_is_const(op->src[0]) && nir_src_is_const(op->src[2]));
+            if (!nir_src_is_const(op->src[0]) || !nir_src_is_const(op->src[2])) continue;
+            const uint32_t offset = nir_src_as_uint(op->src[2]);
+            CHECK_EQ(offset & 3, 0u);
+            for (unsigned i = 0; i < op->src[0].ssa->num_components; ++i) {
+                if (!(nir_intrinsic_write_mask(op) & (1u << i))) continue;
+                const unsigned pos = offset / 4 + i;
+                CHECK(pos < got.size());
+                if (pos < got.size()) got[pos] = nir_src_comp_as_uint(op->src[0], i);
+            }
+        }
+    }
+    if (mask == (draw ? 1u : 32u) && count && count <= 4096) {
+        std::fill_n(want.begin() + 4, 16, 0u);  // explicit reset
+        const uint32_t slot = draw ? gid : gid + 2;
+        if (slot < count && slot < 6) {
+            auto start = want.begin() + 4 + 16 * slot;
+            std::fill_n(start, 16, 0u);
+            if (draw && gid == 3) {
+                const unsigned triangle[] = {1, 3, 5, 6, 4, 7};
+                std::copy_n(triangle, 6, start);
+            } else if (!draw && gid == 1) {
+                const unsigned groups[] = {32, 0, 9, 5, 2, 0, 0, 1, 1, 1};
+                std::copy_n(groups, 10, start);
+            }
+        }
+    }
+    CHECK(got == want);
+    if (got != want) std::printf("       ICB %s capacity=%u mask=%u lane=%u\n", draw ? "draw" : "groups", count, mask, gid);
+    ralloc_free(mem);
+}
+
+TEST(compiler_gpu_icb_inherited_commands) {
+    const bool saved = compilerSetGpuIcb(false);
+    glsl_type_singleton_init_or_ref();
+    for (bool draw : {true, false}) {
+        const char* name = draw ? "gpu_icb_draw" : "gpu_icb_groups";
+        auto bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        std::string why;
+        std::vector<std::pair<uint32_t, uint32_t>> layout;
+        compilerSetGpuIcb(false);
+        CHECK(!argumentBufferLayout(bc.data(), bc.size(), 3, &layout, &why));
+        CHECK(!compileAir(bc.data(), bc.size(), &why));
+        CHECK(why.find("air.command_buffer") != std::string::npos);
+        compilerSetGpuIcb(true);
+        CHECK(argumentBufferLayout(bc.data(), bc.size(), 3, &layout, &why));
+        CHECK(layout.size() == 1 && layout[0].first == 7 && layout[0].second == 0);
+        auto k = checkAirKernel(name);
+        if (!k) continue;
+        CHECK_EQ(k->kernel.numSsbos, 1u);
+        CHECK_EQ(k->resources.size(), 1u);
+        if (k->resources.empty()) continue;
+        const Resource& res = k->resources.front();
+        CHECK(res.kind == Resource::kDeviceBuffer && res.read && res.write && res.irWrite);
+        CHECK(res.typeName == "command_buffer" && res.argbufSet == 3 && res.argbufOffset == 0);
+        unsigned mask = draw ? 1 : 32, lane = draw ? 3 : 1;
+        checkIcbRecord(bc, draw, 4, mask, lane);
+        checkIcbRecord(bc, draw, 3, mask, lane);     // exactly one past
+        checkIcbRecord(bc, draw, 5, mask, 2);        // wrong topology or local width
+        checkIcbRecord(bc, draw, 4, mask, 0x80000003u);
+        checkIcbRecord(bc, draw, 4, mask ^ 33, lane);
+        checkIcbRecord(bc, draw, 4, 33, lane);
+        checkIcbRecord(bc, draw, 0, mask, lane);
+        checkIcbRecord(bc, draw, 4097, mask, lane);
+
+        Gpu gpu(std::make_unique<FakeGpu>());
+        auto set = newBuffer(gpu, 8, &why);
+        auto dst = newBuffer(gpu, 16 + 64 * 4, &why);
+        CHECK(set && dst);
+        if (!set || !dst) continue;
+        auto header = static_cast<uint32_t*>(dst->contents());
+        auto bind = [&](uint64_t address, unsigned count, unsigned opcode) {
+            *static_cast<uint64_t*>(set->contents()) = address;
+            header[0] = count;
+            header[1] = opcode;
+            Bindings b;
+            b.buffers.resize(4);
+            b.buffers[3] = Binding{set.get(), 0};
+            std::vector<std::shared_ptr<const void>> kept;
+            if (!bindArgumentBuffers(k->resources, &b, &kept, &why)) return false;
+            CHECK(b.buffers[0].buffer == dst.get() && b.buffers[0].offset == 0);
+            return true;
+        };
+        CHECK(bind(dst->gpuAddress(), 4, mask));
+        CHECK(!bind(dst->gpuAddress(), 5, mask));
+        CHECK(!bind(dst->gpuAddress(), 0, mask));
+        CHECK(!bind(dst->gpuAddress(), 4, 33));
+        CHECK(!bind(dst->gpuAddress() + 1, 4, mask));
+        CHECK(!bind(0, 4, mask));
+
+        const std::string cmd = draw ? "reset_render_command" : "reset_compute_command";
+        auto it = std::search(bc.begin(), bc.end(), cmd.begin(), cmd.end());
+        CHECK(it != bc.end());
+        if (it != bc.end()) {
+            *it = 'X';
+            CHECK(!compileAir(bc.data(), bc.size(), &why));
+            CHECK(why.find("unsupported indirect command") != std::string::npos);
+        }
+    }
+    glsl_type_singleton_decref();
+    compilerSetGpuIcb(saved);
+}
+#endif
+
 TEST(compiler_workgroup_barrier_keeps_room_for_an_indexed_local) {
     if (!hasCompiler()) return;
     auto k = checkAirKernel("barrier_array");
@@ -1446,7 +1594,7 @@ TEST(compiler_workgroup_barrier_keeps_room_for_an_indexed_local) {
     if (ARCTURUS_ENGINE_CHIP == 650) CHECK(k->kernel.pvtmemSize >= 32 * 4);
 }
 
-// The four per-process combinations share the cache directory. A process
+// The eight per-process combinations share the cache directory. A process
 // must neither use a peer's kernel nor unlink it at its next prune.
 TEST(compiler_apple3_isolates_cache_generations_including_split_locals) {
     if (!hasCompiler()) return;
@@ -1465,10 +1613,12 @@ TEST(compiler_apple3_isolates_cache_generations_including_split_locals) {
         }
     }
     const bool savedMode = compilerSetApple3(false);
+    const bool savedIcb = compilerSetGpuIcb(false);
     setenv(keys[1], dir, 1);
-    std::string names[4];
-    uint32_t generations[4] = {};
-    for (unsigned i = 0; i < 4; ++i) {
+    std::string names[8];
+    uint32_t generations[8] = {};
+    for (unsigned i = 0; i < 8; ++i) {
+        compilerSetGpuIcb(i & 4);
         compilerSetApple3(i & 1);
         setenv(keys[0], i & 2 ? "1" : "0", 1);
         generations[i] = stageCacheGen();
@@ -1488,6 +1638,7 @@ TEST(compiler_apple3_isolates_cache_generations_including_split_locals) {
         else unsetenv(keys[i]);
     }
     compilerSetApple3(savedMode);
+    compilerSetGpuIcb(savedIcb);
 }
 
 #ifdef ARCTURUS_ENGINE_MESA

@@ -605,6 +605,9 @@ struct air_to_nir_options {
     */
    bool library_wrapper;
 
+   /* A650 process trial for GPU-written inherited indirect commands. */
+   bool gpu_icb;
+
    /* Stitch a graph of air.visible functions into one entry point, instead of
     * translating the module handed to air_to_nir as a shader of its own. The
     * graph's nodes name functions of `stitch_functions`; the module passed to
