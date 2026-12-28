@@ -389,6 +389,31 @@ class Pruned(unittest.TestCase):
             self.assertFalse(mkimage26.pruned(rel), rel)
 
 
+class Kept(unittest.TestCase):
+    """What a program ends without stays, whatever its size and suffix."""
+
+    def test_the_selection_has_it(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        frameworks = 'System/Library/PrivateFrameworks/'
+        kept = (frameworks + 'ChatKit.framework/Assets.car',
+                frameworks + 'MCCKitCategorization.framework/BlackPearlAssets/a/NER_bloom_V1.bin',
+                frameworks + 'FinHealthCore.framework/ModelResources/a/b.mlmodelc/coremldata.bin')
+        left = (frameworks + 'Other.framework/Assets.car', frameworks + 'MCCKitCategorization.framework/other.bin',
+                frameworks + 'Other.framework/b.mlmodelc/coremldata.bin')
+        for rel in kept + left:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            with open(root / rel, 'wb') as f:
+                f.truncate(5 << 20)
+        with mock.patch.object(mkimage26, 'ROOT', str(root)), mock.patch.dict(os.environ):
+            os.environ.pop('LAUNCHDAEMONS', None)
+            names = [rel for rel, _ in mkimage26.selection(False)]
+        for rel in kept:
+            self.assertIn(rel, names)
+        for rel in left:
+            self.assertNotIn(rel, names)
+
+
 class Loctable(unittest.TestCase):
     def test_only_english_base_and_the_loc_keys_stay(self):
         d = Path(tempfile.mkdtemp())
