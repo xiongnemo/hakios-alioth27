@@ -17,7 +17,7 @@ struct hm_icb_layout {
 
 struct hm_icb_slot {
 	unsigned op;
-	bool invalid, pipeline;
+	bool invalid, pipeline, empty;
 };
 
 static inline bool
@@ -57,7 +57,17 @@ static inline void
 hm_icb_reset(struct hm_icb_slot *s)
 {
 	s->op = 0;
-	s->invalid = s->pipeline = false;
+	s->invalid = s->pipeline = s->empty = false;
+}
+
+/* A command that draws or dispatches nothing is legal Metal, and an application turns one off that way
+ * (instanceCount 0). It is recorded and then passed over like a hole. */
+static inline bool
+hm_icb_record_empty(const struct hm_icb_layout *d, struct hm_icb_slot *s, unsigned op)
+{
+	if (!hm_icb_record(d, s, op)) return false;
+	s->empty = true;
+	return true;
 }
 
 /* Build the entire index list before emitting anything. An empty slot is a
@@ -71,7 +81,7 @@ hm_icb_plan(const struct hm_icb_layout *d, const struct hm_icb_slot *slots, bool
 	for (uint64_t i = start; i < start + count; ++i) {
 		const struct hm_icb_slot *s = slots + i;
 		if (s->invalid) return -1;
-		if (!s->op) continue;
+		if (!s->op || s->empty) continue;
 		if (!(s->op & d->types) || (s->op & (s->op - 1)) ||
 		    (d->inherit_pipeline ? (!parent_pipeline || s->pipeline) : !s->pipeline)) return -1;
 		indices[n++] = (uint16_t)i;

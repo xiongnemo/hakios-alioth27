@@ -121,6 +121,7 @@ resulting pixels and words before drawing conclusions about performance.
 The buffer has no GPU address. GPU-authored commands, GPU-selected ranges, blit
 copy or reset, patches, ray tracing and dynamic strides in the ICB are outside
 this trial. Negative indexed bases still need the separate signed-base trial.
+A command with no vertices, instances or threads is skipped, the rest of its range is replayed.
 
 ### Compile timings
 

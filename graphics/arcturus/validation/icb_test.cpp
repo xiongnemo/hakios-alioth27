@@ -101,7 +101,7 @@ TEST(icb_pipeline_and_buffer_inheritance_are_independent) {
         CHECK_EQ(hm_icb_binding(&d, false, 1, 60, 64), !buffers);
         CHECK_EQ(hm_icb_binding(&d, false, 1, 63, 64), !compute && !buffers);
         CHECK_EQ(hm_icb_binding(&d, true, 0, 0, 64), !compute && !buffers);
-        hm_icb_slot s{0, false, !pipeline};
+        hm_icb_slot s{0, false, !pipeline, false};
         uint16_t list[1]{};
         CHECK(hm_icb_record(&d, &s, op));
         CHECK_EQ(hm_icb_plan(&d, &s, compute, true, 0, 1, list), 1);
@@ -118,7 +118,7 @@ TEST(icb_pipeline_and_buffer_inheritance_are_independent) {
 
 TEST(icb_an_invalid_slot_rejects_the_range_until_reset_even_after_valid_commands) {
     const hm_icb_layout d{HM_ICB_RENDER, 3, 31, 1, false, false, false};
-    hm_icb_slot slots[] = {{HM_ICB_DRAW, false, true}, {}, {HM_ICB_INDEXED, false, true}};
+    hm_icb_slot slots[] = {{HM_ICB_DRAW, false, true, false}, {}, {HM_ICB_INDEXED, false, true, false}};
     uint16_t list[3]{};
     for (unsigned bad : {0u, unsigned(HM_ICB_GROUPS), unsigned(HM_ICB_RENDER), 0x80000000u}) {
         slots[1].pipeline = true;
@@ -136,7 +136,7 @@ TEST(icb_an_invalid_slot_rejects_the_range_until_reset_even_after_valid_commands
     CHECK(!hm_icb_record(&d, &slots[1], HM_ICB_DRAW));
     CHECK(hm_icb_plan(&d, slots, false, true, 0, 3, list) < 0);
     for (unsigned bad : {unsigned(HM_ICB_THREADS), unsigned(HM_ICB_RENDER)}) {
-        slots[1] = {bad, false, true};
+        slots[1] = {bad, false, true, false};
         CHECK(hm_icb_plan(&d, slots, false, true, 0, 3, list) < 0);
     }
 }
@@ -162,6 +162,30 @@ TEST(icb_bindings_and_ranges_keep_native_width_and_accept_the_last_legal_entry) 
     CHECK(hm_icb_plan(&d, slots, false, true, 2, UINT64_MAX, list) < 0);
     ++d.count;
     CHECK(hm_icb_plan(&d, slots, false, true, 0, 1, list) < 0);
+}
+
+TEST(icb_a_command_that_draws_nothing_is_passed_over_and_does_not_reject_the_range) {
+    for (bool compute : {false, true}) {
+        const uint64_t types = compute ? HM_ICB_COMPUTE : HM_ICB_RENDER;
+        const unsigned op = compute ? HM_ICB_GROUPS : HM_ICB_DRAW;
+        hm_icb_layout d{types, 3, 0, 0, compute, true, true};
+        hm_icb_slot slots[3] = {};
+        uint16_t list[3] = {};
+        CHECK(hm_icb_record(&d, &slots[0], op));
+        CHECK(hm_icb_record_empty(&d, &slots[1], op));
+        CHECK(hm_icb_record(&d, &slots[2], op));
+        CHECK_EQ(hm_icb_plan(&d, slots, compute, true, 0, 3, list), 2);
+        CHECK(list[0] == 0 && list[1] == 2);
+        // It is a command all the same: a second one in its slot is an error, and a reset clears both.
+        CHECK(!hm_icb_record(&d, &slots[1], op));
+        CHECK(hm_icb_plan(&d, slots, compute, true, 0, 3, list) < 0);
+        hm_icb_reset(&slots[1]);
+        CHECK(hm_icb_record(&d, &slots[1], op));
+        CHECK_EQ(hm_icb_plan(&d, slots, compute, true, 0, 3, list), 3);
+        hm_icb_slot wrong = {};
+        CHECK(!hm_icb_record_empty(&d, &wrong, compute ? HM_ICB_DRAW : HM_ICB_GROUPS));
+        CHECK(wrong.invalid);
+    }
 }
 
 TEST(icb_draws_require_representable_last_vertex_and_instance) {

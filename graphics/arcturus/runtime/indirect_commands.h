@@ -170,7 +170,12 @@ hm_icb_buffer(ArcturusBuffer *buffer, id device)
 {
 	@synchronized (_icb) {
 		ArcturusIndirectCommand *c = [self edit];
-		if (!c || !hm_icb_record(&_icb->_layout, &_icb->_slots[_slot], threads ? HM_ICB_THREADS : HM_ICB_GROUPS)) return;
+		const unsigned op = threads ? HM_ICB_THREADS : HM_ICB_GROUPS;
+		if (c && (!grid.width || !grid.height || !grid.depth)) {
+			hm_icb_record_empty(&_icb->_layout, &_icb->_slots[_slot], op);
+			return;
+		}
+		if (!c || !hm_icb_record(&_icb->_layout, &_icb->_slots[_slot], op)) return;
 		c->_grid = grid;
 		c->_group = group;
 		c->_threads = threads;
@@ -192,6 +197,10 @@ hm_icb_buffer(ArcturusBuffer *buffer, id device)
 {
 	@synchronized (_icb) {
 		ArcturusIndirectCommand *c = [self edit];
+		if (c && p <= 4 && (!count || !n)) {
+			hm_icb_record_empty(&_icb->_layout, &_icb->_slots[_slot], HM_ICB_DRAW);
+			return;
+		}
 		if (!c || !hm_icb_draw_ok(p, start, count, n, base) ||
 		    !hm_icb_record(&_icb->_layout, &_icb->_slots[_slot], HM_ICB_DRAW)) {
 			_icb->_slots[_slot].invalid = true;
@@ -210,6 +219,10 @@ hm_icb_buffer(ArcturusBuffer *buffer, id device)
 {
 	@synchronized (_icb) {
 		ArcturusIndirectCommand *c = [self edit];
+		if (c && p <= 4 && (!count || !n)) {
+			hm_icb_record_empty(&_icb->_layout, &_icb->_slots[_slot], HM_ICB_INDEXED);
+			return;
+		}
 		if (!c || !hm_icb_draw_ok(p, 0, count, n, base) || !hm_icb_buffer(buffer, _icb->_owner) ||
 		    !hm_icb_indices_ok(type, offset, count, [(id<MTLBuffer>)buffer length], vertex, hm_signed_base) ||
 		    !hm_icb_record(&_icb->_layout, &_icb->_slots[_slot], HM_ICB_INDEXED)) {
