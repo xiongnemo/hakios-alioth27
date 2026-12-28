@@ -386,6 +386,23 @@ arcturus_engine_program *arcturus_engine_program_new_bitcode_samples(const void 
     const arcturus_engine_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const arcturus_engine_constant *fs_constants, unsigned fs_count, const arcturus_engine_linked *linked, unsigned count,
     unsigned color_pixel_format, unsigned samples);
+
+/* A650 Apple3 trial. Dense float4 control point attributes from one vertex buffer. */
+struct arcturus_engine_patch_pipeline {
+	unsigned patch_type, points, attributes, vertex_buffer, vertex_stride, index_bytes;
+	unsigned factor_step, maximum, scale_enabled, partition, winding;
+};
+struct arcturus_engine_patch_draw {
+	arcturus_engine_buffer *factors, *patch_indices, *control_indices;
+	uint64_t factor_offset, instance_stride, patch_offset, control_offset, first, count, instances, base_instance;
+	unsigned points;
+	float scale;
+};
+arcturus_engine_program *arcturus_engine_program_new_patches(const void *vs_bitcode, size_t vs_size,
+    const arcturus_engine_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const arcturus_engine_constant *fs_constants, unsigned fs_count, const struct arcturus_engine_patch_pipeline *patch,
+    unsigned color_pixel_format, unsigned samples);
+
 /* A visible function's own constants. An empty set stays empty even if its
  * caller supplies constants at the same indices. */
 typedef struct arcturus_engine_linked_scoped {
@@ -583,6 +600,13 @@ int arcturus_engine_cb_draw3(arcturus_engine_cb *cb, arcturus_engine_program *pr
     const struct arcturus_engine_render_pass *pass, const struct arcturus_engine_viewport *viewport,
     const struct arcturus_engine_scissor *scissor, unsigned primitive, unsigned vertex_start, unsigned vertex_count,
     unsigned instance_count, unsigned base_instance,
+    arcturus_engine_buffer *const *vs_buffers, const uint64_t *vs_offsets, unsigned vs_count,
+    arcturus_engine_buffer *const *fs_buffers, const uint64_t *fs_offsets, unsigned fs_count,
+    arcturus_engine_texture *const *fs_textures, unsigned fs_texture_count,
+    arcturus_engine_sampler *const *fs_samplers, unsigned fs_sampler_count);
+int arcturus_engine_cb_draw_patches(arcturus_engine_cb *cb, arcturus_engine_program *program,
+    const struct arcturus_engine_render_pass *pass, const struct arcturus_engine_viewport *viewport,
+    const struct arcturus_engine_scissor *scissor, const struct arcturus_engine_patch_draw *draw,
     arcturus_engine_buffer *const *vs_buffers, const uint64_t *vs_offsets, unsigned vs_count,
     arcturus_engine_buffer *const *fs_buffers, const uint64_t *fs_offsets, unsigned fs_count,
     arcturus_engine_texture *const *fs_textures, unsigned fs_texture_count,

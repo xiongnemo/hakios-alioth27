@@ -200,13 +200,15 @@ F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
 F:	drivers/iokit/MiniIOMobileFramebuffer.h
 F:	drivers/iokit/MiniIOScanout.h
-F:	components/metal/
+F:	graphics/arcturus/
+T:	graphics/arcturus/validation/compiler_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/render_test.cpp (run by the Arcturus Makefile below)
 T:	workbench/adreno_hfi_test.c
 T:	workbench/adreno_driver_test.c
 T:	workbench/alioth_flip_test.c
 T:	workbench/alioth_panel_test.c
 T:	workbench/board_test.c
-T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
+T:	graphics/arcturus/Makefile (make -C graphics/arcturus -j1 ARCTURUS_CHIP=650 MESA=1 test)
 D:	Documentation/metal-glass.md
 D:	Documentation/metal-plugin.md
 K:	gpu-a660; gpu=, metal=
@@ -220,6 +222,8 @@ K:	haptic-aw86927, haptic-aw8697; haptic=
 
 IMAGES
 F:	tools/image.py
+F:	tools/opencore.sh
+F:	tools/package.py
 F:	arch/arm64/boot/mkboot.py
 F:	arch/arm64/boot/mkpayload.py
 F:	arch/arm64/boot/mkidentity.py

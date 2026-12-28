@@ -255,3 +255,15 @@ tests are built with from these and the repository's own boards.
   its time runs out, two minutes by default: `MUTATE_SECONDS=20 workbench/mutants.py ...` makes a run over a
   driver whose scenarios wait take minutes and not hours.
 - Add it to `workbench/run.sh` (`make lint` says so of a test that no script of `workbench/` runs).
+
+### A650 Apple3 graphics validation
+
+The Arcturus Engine host tests in `graphics/arcturus/validation/compiler_test.cpp` and
+`graphics/arcturus/validation/render_test.cpp` run with
+`make -C graphics/arcturus -j1 ARCTURUS_CHIP=650 MESA=1 test` when the Mesa host compiler
+archive is available. The `apple3_draw_patches_reaches_the_packet_decoder_with_and_without_binning`
+case checks triangle and quad patch command streams, tessellation ring addresses, HS/DS state, and
+the sysmem fallback. The case is a packet/model check and does not claim that a phone produced
+pixels. The System Check source cases for build 80 live in the separate System Check checkout.
+`metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the
+`metal_nocopy_tex=SystemCheck` option.

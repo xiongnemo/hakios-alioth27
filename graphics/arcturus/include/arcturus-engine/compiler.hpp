@@ -93,6 +93,7 @@ struct CompiledKernel {
 };
 
 struct CompiledPatchVertex {
+    uint32_t indexBytes = 0;
     uint32_t outputWords = 0, paramsVec4 = 0, vertexRegid = 0, primitiveRegid = 0;
     std::vector<uint32_t> outputMap;
     Kernel kernel{};
@@ -139,6 +140,7 @@ struct CompiledStage {
 
 // a VS and an FS linked for one colour format (render.hpp's Program), owning both stages
 struct CompiledProgram {
+    std::shared_ptr<PatchProgram> patch{};
     Program program{};
     std::shared_ptr<CompiledStage> vs, fs;
     std::string name;   // "vs+fs"
@@ -177,6 +179,14 @@ struct CompiledDomain {
     uint32_t paramsVec4 = 0, paramsCount = 0, inputMapVec4 = 0, inputMapWords = 0;
     std::vector<uint32_t> inputMap; // HS offsets in dwords, padded to vec4
 };
+struct PatchProgram {
+    std::unique_ptr<CompiledPatchVertex> vertex;
+    std::unique_ptr<CompiledHull> hull;
+    std::unique_ptr<CompiledDomain> domain;
+    bool quad = false;
+    uint32_t points = 0, attributes = 0, partition = 0, winding = 0;
+};
+
 std::unique_ptr<CompiledDomain> compilePatchDomain(const void* bitcode, size_t size, const CompiledHull& hull,
                                                    std::string* why, const FunctionConstants& constants = {});
 
