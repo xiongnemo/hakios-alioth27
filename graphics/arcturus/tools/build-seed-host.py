@@ -30,6 +30,8 @@ def main():
     parser.add_argument('root', type=Path, help='graphics/arcturus of the exact target checkout')
     parser.add_argument('engine', type=Path, help='unstripped or stripped target ArcturusEngine')
     parser.add_argument('out', type=Path, help='new private directory')
+    parser.add_argument('--apple3', type=int, choices=(0, 1), default=0)
+    parser.add_argument('--icb-gpu', type=int, choices=(0, 1), default=0)
     args = parser.parse_args()
     root = args.root.resolve()
     # A test worker has no device provenance. Never label it with a real build's generation.
@@ -61,7 +63,7 @@ def main():
             subprocess.run(['cc', *shlex.split(flags[1]), '-O1', '-g0', '-c', root/f'tools/mesa/air/{name}.c',
                             '-o', temp/(name+'.o')], check=True, cwd=build)
         subprocess.run(['make', '-s', '-j1', '-f', 'Makefile', '-f', TOOLS/'seed-host.mk',
-                        'ARCTURUS_CHIP=650', 'MESA=1', 'CXXFLAGS=-O1 -Itools/mesa/air',
+                        'ARCTURUS_CHIP=650', 'MESA=1', f'CXXFLAGS=-O1 -Itools/mesa/air -DSEED_APPLE3={args.apple3} -DSEED_GPU_ICB={args.icb_gpu}',
                         'SEED_STAMP=' + stamp, 'SEED_TMP=' + tmp, 'SEED_TOOL=' + str(TOOLS/'seed-host.cpp'),
                         'seedbench'], cwd=root, check=True)
         info = subprocess.check_output([temp/'seed-host','info']).decode().split()

@@ -29,14 +29,19 @@ std::vector<uint8_t> file(const char* path) {
     if (!f.read(reinterpret_cast<char*>(bytes.data()),bytes.size())) throw std::runtime_error("input read");
     return bytes;
 }
-int indexLib(const char* path) {
-    auto bytes=file(path);
+// A pipeline library or an archive can contain several MTLB images.
+// Keep offsets relative to the original file. Do not pass native GPU
+// binary payloads to the AIR front end.
+bool indexImage(const std::vector<uint8_t>& bytes, size_t at, size_t length) {
+    auto data=bytes.data()+at;
     MetalLibrary lib;
-    if (!lib.parse(bytes.data(),bytes.size())) return 2;
+    if (!lib.parse(data,length)) return false;
+    bool found=false;
     for (auto& f:lib.functions()) {
         const uint8_t* bc=nullptr;
         uint64_t n=0;
-        if (!lib.bitcode(f,&bc,&n) || !n) continue;
+        if (!lib.bitcode(f,&bc,&n) || n < 4 || memcmp(bc,"BC\xc0\xde",4) || f.name.empty()) continue;
+        found=true;
         std::string name=hexBytes(reinterpret_cast<const uint8_t*>(f.name.data()),f.name.size());
         const uint8_t *plain=bc;
         auto emit=[&](const uint8_t *bc,uint64_t n){
@@ -50,16 +55,36 @@ int indexLib(const char* path) {
         emit(bc,n);
         // bitcodeData can include the wrapper and/or alignment bytes. Preserve
         // each real subspan for the full-key check, even in a universal file.
-        size_t limit=std::min<size_t>(4096,bc-bytes.data());
+        size_t limit=std::min<size_t>(4096,bc-data);
         for(size_t d=16;d<=limit;d+=4) {
             auto m=plain-d;
-            if (memcmp(m,"\xde\xc0\x17\x0b",4) || size_t(m[8]+(m[9]<<8))!=d || d+n>f.moduleSize || f.moduleSize>size_t(bytes.data()+bytes.size()-m)) continue;
+            if (memcmp(m,"\xde\xc0\x17\x0b",4) || size_t(m[8]+(m[9]<<8))!=d || d+n>f.moduleSize || f.moduleSize>size_t(data+length-m)) continue;
             emit(m,f.moduleSize);
             if(f.moduleSize!=d+n) { emit(m,d+n); emit(plain,f.moduleSize-d); }
             break;
         }
     }
-    return 0;
+    return found;
+}
+
+int indexLib(const char* path) {
+    auto bytes=file(path);
+    if (bytes.size()<4) return 2;
+    if (!memcmp(bytes.data(),"MTLB",4)) return indexImage(bytes,0,bytes.size()) ? 0 : 2;
+    bool found=false;
+    for (size_t at=0; at+88<=bytes.size();) {
+        if (memcmp(bytes.data()+at,"MTLB",4)) { ++at; continue; }
+        uint64_t length=0;
+        for (unsigned i=0;i<8;++i) length |= uint64_t(bytes[at+16+i]) << (8*i);
+        if (length<88 || length>bytes.size()-at) { ++at; continue; }
+        if (indexImage(bytes,at,length)) {
+            found=true;
+            at+=length;
+        } else ++at;
+    }
+    // Some older universal files do not report a slice length in MTLB.
+    if (!found) found=indexImage(bytes,0,bytes.size());
+    return found ? 0 : 2;
 }
 uint64_t number(std::istream& in, uint64_t limit=UINT32_MAX) {
     std::string s;
@@ -193,7 +218,28 @@ int command(int argc, char** argv) {
 }
 }
 }
+// A build may bake in a phone profile. Each invocation may select
+// another profile, without changing the target compiler stamp.
+#ifndef SEED_APPLE3
+#define SEED_APPLE3 0
+#define SEED_GPU_ICB 0
+#endif
 int main(int argc,char** argv) {
+    bool apple3 = SEED_APPLE3, icb = SEED_GPU_ICB, seenA = false, seenI = false;
+    while (argc > 1 && !strncmp(argv[1], "--", 2)) {
+        if (argc < 3 || (strcmp(argv[2], "1") && strcmp(argv[2], "0"))) return 2;
+        if (!strcmp(argv[1], "--apple3") && !seenA) {
+            apple3 = argv[2][0] == '1';
+            seenA = true;
+        } else if (!strcmp(argv[1], "--icb-gpu") && !seenI) {
+            icb = argv[2][0] == '1';
+            seenI = true;
+        } else return 2;
+        argc -= 2;
+        argv += 2;
+    }
+    arcturus::engine::compilerSetApple3(apple3);
+    arcturus::engine::compilerSetGpuIcb(icb);
     setenv("ARCTURUS_ENGINE_SPLIT_LOCALS","1",1);
     setenv("ARCTURUS_ENGINE_LISTING","0",1);
     setenv("ARCTURUS_ENGINE_CACHE","/dev/null",1);

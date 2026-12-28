@@ -16,7 +16,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 BENCH = runpy.run_path(str(HERE.parents[2]/'darwin/tools/bench-out.py'))
-PARSE = runpy.run_path(str(HERE/'seed-replay.py'))['parse']
+REPLAY = runpy.run_path(str(HERE/'seed-replay.py'))
+PARSE = REPLAY['parse']
 CHIP = 0x06050002
 LIMIT = 64 << 20
 
@@ -64,12 +65,19 @@ def main():
     parser.add_argument('log', type=Path)
     parser.add_argument('out', type=Path)
     parser.add_argument('--generation', help='also match this exact compiler generation')
+    parser.add_argument('--host', type=Path, help='compare the selected worker generation before extraction')
+    REPLAY['add_profile'](parser)
     args = parser.parse_args()
+    if not args.host and (args.apple3 is not None or args.icb_gpu is not None):
+        parser.error('profile check needs --host')
     os.umask(0o077)
     check(not os.path.lexists(args.out), 'output must be new')
     check(8 <= args.raw.stat().st_size <= LIMIT, 'raw size outside 8 B to 64 MiB')
     gen, totals = log_facts(args.log)
     check(args.generation is None or args.generation.lower() == gen, 'unexpected generation')
+    if args.host:
+        info = REPLAY['run'](REPLAY['worker'](args), 'info').split()
+        check(info and info[0] == gen, 'worker profile does not match the phone')
     raw = BENCH['read_capture'](args.raw)
     seen, references, requests = {}, set(), {}
     count = duplicate = other = req_bytes = req_wire = 0

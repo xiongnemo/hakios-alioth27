@@ -478,6 +478,17 @@ from exactly the source checkout given as argument one. The embedded stamp
 selects the namespace, it cannot attest to the provenance of the checkout or
 its Mesa archives. A650 normal split-locals builds only. No probe flags.
 
+For the A650 defaults since the Apple3 and GPU ICB trials, append
+`--apple3 1 --icb-gpu 1` to the build command. Without the flags a build
+retains the older profile. `seed-host --apple3 0 --icb-gpu 1 info` overrides
+the two settings for one command. The same overrides can follow
+`--host WORKER` in capture, recover and replay. Capture checks the selected
+worker against the phone's generation before extracting. Recovery indexes
+embedded MTLB images as well as standalone libraries. Add the IPSW-relative
+paths of the corresponding `.pipelinelib/functions` files to the library
+list where available. A missing source or a difference in any byte of the
+output excludes the entry from the verified seed.
+
 * Cold diagnostic only, metal_recipe=NAME or metal_recipe=1. Capture the
   cache root with to_bench (includes the UID directories one level down)
   and retain the engine's R1 marker, chip, generation and to_bench totals.
