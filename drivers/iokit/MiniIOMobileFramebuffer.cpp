@@ -2845,12 +2845,12 @@ IOMobileFramebuffer::swapPair(MiniIOSurface *s, uint64_t began, uint32_t first, 
 	const bool late = stamp && stamp->at > fShowAt && stamp->fence != prior;
 	if ((!stamp || old || late) && fStale.pairs < 8) {
 		fStale.pairs++;
-		IOLog("fb-pair: swap=%u sid=%u tid=%llu depth=%u in=%llu queued=%llu show=%llu end=%llu "
-		    "queue_q=%u show_q=%u used=%u write=%llu prev=%u by=%u pin=%llu pend=%llu pwrite=%llu held=%u\n",
-		    fShowingSwap, s->sid, fPairOut.tid, fPairOut.waiting, micros(fShowAt), micros(fPairOut.queued),
-		    micros(began), micros(now), fPairOut.fence, first, stamp ? stamp->fence : 0, stamp ? micros(stamp->at) : 0,
-		    prior, p ? p->swap : 0, p ? micros(p->entered) : 0, p ? micros(p->used) : 0,
-		    p ? micros(p->written) : 0, (unsigned)(stamp == NULL));
+		const uint64_t entry = micros(fShowAt);
+		IOLog(FB_PAIR_LINE_A, fShowingSwap, s->sid, entry, fPairOut.tid, fPairOut.waiting,
+		    micros(fPairOut.queued), micros(began), micros(now), fPairOut.fence, first);
+		IOLog(FB_PAIR_LINE_B, fShowingSwap, s->sid, entry, stamp ? stamp->fence : 0,
+		    stamp ? micros(stamp->at) : 0, prior, p ? p->swap : 0, p ? micros(p->entered) : 0,
+		    p ? micros(p->used) : 0, p ? micros(p->written) : 0, (unsigned)(stamp == NULL));
 	}
 	if (stamp) {
 		struct fb_pair used = { fShowAt, now, stamp->at, s->sid, stamp->fence, fShowingSwap };
