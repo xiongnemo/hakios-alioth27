@@ -762,7 +762,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "boot-console", 1);
 		dt_end(&w);
 	}
-	dt_end(&w);
+	dt_end_arm_io(&w, plat->name, ba->commandLine);
 
 	dt_end(&w);
 

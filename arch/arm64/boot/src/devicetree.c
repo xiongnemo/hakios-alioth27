@@ -146,3 +146,69 @@ dt_end(struct dt_writer *w)
 {
 	w->depth--;
 }
+
+/* Discovery only. Require exact, unique boot words on alioth. The modem
+ * driver alone owns the hardware, including the choice to start it. */
+static int
+dt_baseband_wanted(const char *board, const char *args)
+{
+	int discover = 0, modem = 0;
+
+	if (!board || !str_eq(board, "alioth")) {
+		return 0;
+	}
+	while (*args) {
+		const char *word = args;
+		while (*args && *args != ' ') {
+			if ((unsigned char)*args < ' ') {
+				return 0;
+			}
+			args++;
+		}
+		size_t len = (size_t)(args - word), n = 0;
+		while (n < len && word[n] != '=') {
+			n++;
+		}
+		if (n == sizeof("dt_baseband") - 1 && memcmp(word, "dt_baseband", n) == 0) {
+			if (discover || len != n + 2 || word[n + 1] != '1') {
+				return 0;
+			}
+			discover = 1;
+		}
+		if (n == sizeof("mdm") - 1 && memcmp(word, "mdm", n) == 0) {
+			if (modem || len != n + 2 || word[n + 1] != '7') {
+				return 0;
+			}
+			modem = 1;
+		}
+		if (*args) {
+			args++;
+		}
+	}
+	return discover && modem;
+}
+
+static void
+dt_baseband(struct dt_writer *w)
+{
+	dt_begin(w, "baseband");
+	dt_prop_str(w, "device_type", "baseband");
+	dt_prop_str(w, "compatible", "baseband,sdx55");
+	dt_end(w);
+}
+
+/* The same two paths as the K40's 16.5 discovery mode. No Apple modem
+ * configuration, boot stage, or chipset properties on either node. */
+static void
+dt_end_arm_io(struct dt_writer *w, const char *board, const char *args)
+{
+	int discover = dt_baseband_wanted(board, args);
+
+	if (discover) {
+		dt_baseband(w);
+	}
+	dt_end(w);
+	if (discover) {
+		dt_baseband(w);
+	}
+}

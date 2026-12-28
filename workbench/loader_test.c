@@ -219,6 +219,50 @@ device_tree(void)
 	CHECK(found("/device-tree/cpus", "reg") == NULL && found("/device-tree", "darwin-board") == NULL, "nothing lands in another node");
 }
 
+/* Exercise the loader's actual arm-io close, including the root-level sibling. */
+static void
+baseband_discovery(void)
+{
+	static const struct { const char *board, *args; int wanted; } cases[] = {
+		{ "alioth", "", 0 }, { "alioth", "mdm=7", 0 }, { "alioth", "dt_baseband=1", 0 },
+		{ "alioth", "mdm=7 dt_baseband=1", 1 }, { "alioth", "  debug=0x8 dt_baseband=1   mdm=7 -v", 1 },
+		{ "alioth", "mdm=6 dt_baseband=1", 0 }, { "alioth", "mdm=7 dt_baseband=0", 0 },
+		{ "alioth", "mdm=7 dt_baseband=1 dt_baseband=1", 0 }, { "alioth", "dt_baseband=0 mdm=7 dt_baseband=1", 0 },
+		{ "alioth", "mdm=7 dt_baseband=1 mdm=6", 0 }, { "alioth", "mdm=7 mdm=7 dt_baseband=1", 0 },
+		{ "alioth", "mdm=70 dt_baseband=1", 0 }, { "alioth", "mdm=7 dt_baseband=10", 0 },
+		{ "alioth", "mdm=7 dt_baseband=1x", 0 }, { "alioth", "xmdm=7 dt_baseband=1", 0 },
+		{ "alioth", "mdm=7 x=dt_baseband=1", 0 }, { "alioth", "mdm=7 dt_baseband=1 mdm", 0 },
+		{ "alioth", "mdm=7 dt_baseband=1 dt_baseband=", 0 }, { "alioth", "mdm=7 dt_baseband", 0 },
+		{ "alioth", "x=1\tmdm=2 mdm=7 dt_baseband=1", 0 },
+		{ "aliothin", "mdm=7 dt_baseband=1", 0 }, { "other", "dt_baseband=1 mdm=7", 0 },
+	};
+	static const char *const paths[] = { "/device-tree/arm-io/baseband", "/device-tree/baseband" };
+	_Alignas(4) uint8_t tree[1024];
+
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct dt_writer w = { .base = tree, .cur = tree, .end = tree + sizeof(tree) };
+
+		dt_begin(&w, "device-tree");
+		dt_begin(&w, "arm-io");
+		dt_end_arm_io(&w, cases[i].board, cases[i].args);
+		dt_end(&w);
+		seen_count = bad_padding = bad_name = 0;
+		CHECK(!w.overflow && w.depth == 0 && walk(tree, "") == w.cur && !bad_padding && !bad_name,
+		    "case %u: malformed device tree", i);
+		CHECK(seen_count == (cases[i].wanted ? 8u : 2u), "case %u: unexpected properties", i);
+		for (unsigned p = 0; p < 2; p++) {
+			const struct seen *type = found(paths[p], "device_type"), *compat = found(paths[p], "compatible");
+			if (cases[i].wanted) {
+				CHECK(type && type->length == sizeof("baseband") && strcmp((const char *)type->value, "baseband") == 0 &&
+				    compat && compat->length == sizeof("baseband,sdx55") && strcmp((const char *)compat->value, "baseband,sdx55") == 0,
+				    "case %u: wrong type or compatible at %s", i, paths[p]);
+			} else {
+				CHECK(!found(paths[p], "name") && !type && !compat, "case %u: unsolicited %s", i, paths[p]);
+			}
+		}
+	}
+}
+
 /* a tree that does not fit the room it is given: nothing written past its end, the writer says so, its nodes still end */
 static void
 device_tree_full(void)
@@ -1045,7 +1089,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "memory_and_strings", memory_and_strings }, { "device_tree", device_tree }, { "identity", identity },
+		{ "memory_and_strings", memory_and_strings }, { "device_tree", device_tree }, { "baseband_discovery", baseband_discovery }, { "identity", identity },
 		{ "identity_given", identity_given }, { "identity_from_mkidentity", identity_from_mkidentity },
 		{ "unit", unit }, { "clock_as_seconds", clock_as_seconds }, { "nvram", nvram }, { "payload", payload }, { "packed_payload", packed_payload },
 		{ "payload_damaged_ones", payload_damaged_ones }, { "kernel_checked", kernel_checked }, { "device_tree_full", device_tree_full },
