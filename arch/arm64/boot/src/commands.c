@@ -426,48 +426,6 @@ fb_command(char *cmd)
 	}
 }
 
-/*
- * A kernel is running on another core and this one watches it: see whether the host has said
- * something meanwhile, without waiting for it to. This is how a run can be asked to end, and
- * the screen and the log be had while it lasts.
- */
-static void
-usb_poll_command(void)
-{
-	uint32_t msg = UsbDeviceEventNoEvent;
-	uint64_t size = 0, n;
-	usb_device_event_data data;
-	char cmd[128];
-
-	if (USB == NULL) {
-		return;         /* this run was not started over USB */
-	}
-	watch_stage(WATCH_USB_RX, 0);
-	if (!usb_rx_queued && usb_connected && !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf))) {
-		usb_rx_queued = 1;
-	}
-	watch_stage(WATCH_USB_EVENT, 0);
-	USB->handle_event(&msg, &size, &data);
-	if (msg == UsbDeviceEventDeviceStateChange) {
-		usb_connected = (data.device_state == UsbDeviceStateConnected);
-		usb_rx_queued = 0;
-		return;
-	}
-	if (msg != UsbDeviceEventTransferNotification || data.transfer.endpoint_index != USB_EP_OUT) {
-		return;
-	}
-	usb_rx_queued = 0;
-	if (data.transfer.status != UsbDeviceTransferStatusCompleteOK || data.transfer.bytes_completed == 0) {
-		return;
-	}
-	n = data.transfer.bytes_completed < sizeof(cmd) - 1 ? data.transfer.bytes_completed : sizeof(cmd) - 1;
-	memcpy(cmd, usb_rx_buf, (size_t)n);
-	cmd[n] = 0;
-	watch_stage(WATCH_USB_COMMAND, (uint32_t)(uint8_t)cmd[0] | (uint32_t)(uint8_t)cmd[1] << 8 | (uint32_t)(uint8_t)cmd[2] << 16 |
-	    (uint32_t)(uint8_t)cmd[3] << 24);
-	fb_command(cmd);
-}
-
 static void
 usb_command_loop(void)
 {

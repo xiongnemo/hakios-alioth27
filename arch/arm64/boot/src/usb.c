@@ -98,6 +98,36 @@ usb_start(void)
 }
 
 /*
+ * With a kernel running: a transfer of ours the host never took is taken back, or the controller holds it for good and
+ * refuses every one after it on that endpoint. Its own notice (cancelled) is waited for, a moment only, so that it is
+ * not read as the end of the next transfer.
+ */
+static void
+usb_take_back(uint8_t endpoint)
+{
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), began;
+
+	if (EFI_ERROR(USB->abort_xfer(endpoint))) {
+		return;
+	}
+	began = READ_SYSREG(CNTVCT_EL0);
+	while (READ_SYSREG(CNTVCT_EL0) - began < freq / 50) {
+		uint32_t msg = UsbDeviceEventNoEvent;
+		uint64_t size = 0;
+		usb_device_event_data data;
+
+		USB->handle_event(&msg, &size, &data);
+		if (msg == UsbDeviceEventDeviceStateChange) {
+			usb_connected = (data.device_state == UsbDeviceStateConnected);
+			return;
+		}
+		if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == endpoint) {
+			return;
+		}
+	}
+}
+
+/*
  * Pump controller events until a transfer on `endpoint` finishes.
  * Returns the byte count, or -1 if the transfer was cancelled or the cable
  * state changed. Keeps the watchdog fed while idle.
@@ -124,6 +154,7 @@ usb_wait(uint8_t endpoint)
 		}
 		/* with a kernel running, a host that went away must not keep this core from watching it */
 		if (running_live != NULL && READ_SYSREG(CNTVCT_EL0) - began > 3 * freq) {
+			usb_take_back(endpoint);
 			return -1;
 		}
 		if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == endpoint) {
@@ -196,6 +227,68 @@ starts_with(const char *s, const char *prefix)
 		}
 	}
 	return 1;
+}
+
+static void fb_command(char *cmd);              /* (commands.c) */
+
+#define USB_RX_STALE    30      /* seconds a receive may wait with nothing from the host before it is given again */
+
+/*
+ * A kernel is running on another core and this one watches it: see whether the host has said
+ * something meanwhile, without waiting for it to. This is how a run can be asked to end, and
+ * the screen and the log be had while it lasts.
+ */
+static void
+usb_poll_command(void)
+{
+	static uint64_t usb_rx_since;   /* the receive for the next command was given to the controller, or tried */
+	uint32_t msg = UsbDeviceEventNoEvent;
+	uint64_t size = 0, n, now, freq;
+	usb_device_event_data data;
+	char cmd[128];
+
+	if (USB == NULL) {
+		return;         /* this run was not started over USB */
+	}
+	/*
+	 * A cable that moved: the firmware said "disconnected", the host has set the device up again since, and
+	 * nothing told this side (12-28, twice with the phone in the hand: the interface was there, no command was
+	 * ever taken again, and the run could not be ended from the host). So what the firmware last said is not
+	 * believed for ever: once a second the receive is tried all the same, and one that has waited half a minute
+	 * with nothing at all from the host is taken back and given again.
+	 */
+	now = READ_SYSREG(CNTVCT_EL0);
+	freq = READ_SYSREG(CNTFRQ_EL0);
+	if (usb_rx_queued && now - usb_rx_since > USB_RX_STALE * freq) {
+		watch_stage(WATCH_USB_RX, 1);
+		usb_take_back(USB_EP_OUT);
+		usb_rx_queued = 0;
+	}
+	watch_stage(WATCH_USB_RX, 0);
+	if (!usb_rx_queued && (usb_connected || now - usb_rx_since > freq)) {
+		usb_rx_since = now;
+		usb_rx_queued = !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf));
+	}
+	watch_stage(WATCH_USB_EVENT, 0);
+	USB->handle_event(&msg, &size, &data);
+	if (msg == UsbDeviceEventDeviceStateChange) {
+		usb_connected = (data.device_state == UsbDeviceStateConnected);
+		usb_rx_queued = 0;
+		return;
+	}
+	if (msg != UsbDeviceEventTransferNotification || data.transfer.endpoint_index != USB_EP_OUT) {
+		return;
+	}
+	usb_rx_queued = 0;
+	if (data.transfer.status != UsbDeviceTransferStatusCompleteOK || data.transfer.bytes_completed == 0) {
+		return;
+	}
+	n = data.transfer.bytes_completed < sizeof(cmd) - 1 ? data.transfer.bytes_completed : sizeof(cmd) - 1;
+	memcpy(cmd, usb_rx_buf, (size_t)n);
+	cmd[n] = 0;
+	watch_stage(WATCH_USB_COMMAND, (uint32_t)(uint8_t)cmd[0] | (uint32_t)(uint8_t)cmd[1] << 8 | (uint32_t)(uint8_t)cmd[2] << 16 |
+	    (uint32_t)(uint8_t)cmd[3] << 24);
+	fb_command(cmd);
 }
 
 /*
