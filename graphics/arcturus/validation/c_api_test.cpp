@@ -1432,3 +1432,37 @@ TEST(c_api_the_device_counts_what_it_has_allocated) {
     CHECK_EQ(arcturus_engine_device_allocated_bytes(d), before);
     arcturus_engine_close(d);
 }
+
+TEST(c_api_volume_sampling_is_opt_in_per_device_and_keeps_the_heap_and_upload_in_sync) {
+    arcturus_engine_device *a = arcturus_engine_open_fake(), *b = arcturus_engine_open_fake();
+    CHECK_EQ(arcturus_engine_device_apple3(a), 0);
+    arcturus_engine_device_set_apple3(a, 1);
+    CHECK_EQ(arcturus_engine_device_apple3(a), 1);
+    CHECK_EQ(arcturus_engine_device_apple3(b), 0);
+    uint64_t bytes = 0;
+    CHECK_EQ(arcturus_engine_texture_plan_bytes(7, 204, 8, 8, 3, 1, 1, 1, &bytes), -1);
+    CHECK_EQ(arcturus_engine_device_texture_plan_bytes(b, 7, 204, 8, 8, 3, 1, 1, 1, &bytes), -1);
+    CHECK_EQ(arcturus_engine_device_texture_plan_bytes(a, 7, 204, 8, 8, 3, 2, 1, 1, &bytes), 0);
+    CHECK_EQ(bytes, 4 * 4096u);
+    CHECK(arcturus_engine_texture_new_3d(b, 204, 8, 8, 3, 1) == nullptr);
+    auto* t = arcturus_engine_texture_new_layered(a, 7, 204, 8, 8, 3, 2, 1);
+    CHECK(t != nullptr);
+    if (t) {
+        CHECK_EQ(arcturus_engine_texture_allocated_bytes(t), bytes);
+        CHECK_EQ(arcturus_engine_texture_levels(t), 2u);
+        auto* buf = arcturus_engine_buffer_new(a, 4096);
+        CHECK_EQ(arcturus_engine_buffer_holds_region(buf, 4096 - 192, t, 8, 8, 3, 32, 64), 0);
+        CHECK_EQ(arcturus_engine_buffer_holds_region(buf, 4096 - 191, t, 8, 8, 3, 32, 64), -1);
+        uint8_t blocks[192], out[192] = {};
+        for (unsigned i = 0; i < sizeof blocks; ++i) blocks[i] = uint8_t(17 + i);
+        CHECK_EQ(arcturus_engine_texture_replace_3d(t, 0, 0, 0, 0, 8, 8, 3, blocks, 32, 64), 0);
+        CHECK_EQ(arcturus_engine_texture_read_3d(t, 0, 0, 0, 0, 8, 8, 3, out, 32, 64), 0);
+        CHECK(memcmp(blocks, out, sizeof out) == 0);
+        arcturus_engine_buffer_free(buf);
+        arcturus_engine_texture_free(t);
+    }
+    arcturus_engine_device_set_apple3(a, 0);
+    CHECK(!arcturus_engine_texture_new_3d(a, 204, 8, 8, 3, 1));
+    arcturus_engine_close(a);
+    arcturus_engine_close(b);
+}

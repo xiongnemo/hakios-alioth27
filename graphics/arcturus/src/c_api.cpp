@@ -141,7 +141,14 @@ thread_local bool Deferrer::worker_ = false;
 
 struct arcturus_engine_device {
     std::unique_ptr<Gpu> gpu;
+    bool apple3 = false;
 };
+
+void arcturus_engine_device_set_apple3(arcturus_engine_device* d, int enabled) {
+    if (d != nullptr) d->apple3 = enabled != 0;
+}
+
+int arcturus_engine_device_apple3(const arcturus_engine_device* d) { return d != nullptr && d->apple3; }
 struct arcturus_engine_buffer {
     std::shared_ptr<Buffer> buffer;
 };
@@ -545,22 +552,7 @@ unsigned arcturus_engine_texture_levels(arcturus_engine_texture* t) { return t->
 
 arcturus_engine_texture* arcturus_engine_texture_new_3d(arcturus_engine_device* d, unsigned pixelFormat, unsigned width, unsigned height, unsigned depth,
                                                   unsigned usage) {
-    TextureDesc desc;
-    desc.type = TextureType::k3D;
-    desc.format = PixelFormat(pixelFormat);
-    desc.width = width;
-    desc.height = height;
-    desc.depth = depth;
-    desc.usage = usage;
-    std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
-    if (t == nullptr) {
-        failed(why);
-        return nullptr;
-    }
-    auto* r = new arcturus_engine_texture;
-    r->texture = std::move(t);
-    return r;
+    return arcturus_engine_texture_new_layered(d, unsigned(TextureType::k3D), pixelFormat, width, height, depth, 1, usage);
 }
 
 arcturus_engine_texture* arcturus_engine_texture_new_array(arcturus_engine_device* d, unsigned pixelFormat, unsigned width, unsigned height, unsigned layers,
@@ -585,22 +577,7 @@ arcturus_engine_texture* arcturus_engine_texture_new_array(arcturus_engine_devic
 
 arcturus_engine_texture* arcturus_engine_texture_new_layers(arcturus_engine_device* d, unsigned type, unsigned pixelFormat, unsigned width, unsigned height,
                                                       unsigned layers, unsigned usage) {
-    TextureDesc desc;
-    desc.type = TextureType(type);
-    desc.format = PixelFormat(pixelFormat);
-    desc.width = width;
-    desc.height = height;
-    desc.depth = layers;
-    desc.usage = usage;
-    std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
-    if (t == nullptr) {
-        failed(why);
-        return nullptr;
-    }
-    auto* r = new arcturus_engine_texture;
-    r->texture = std::move(t);
-    return r;
+    return arcturus_engine_texture_new_layered(d, type, pixelFormat, width, height, layers, 1, usage);
 }
 
 arcturus_engine_texture* arcturus_engine_texture_new_layered(arcturus_engine_device* d, unsigned type, unsigned pixelFormat, unsigned width, unsigned height,
@@ -611,6 +588,7 @@ arcturus_engine_texture* arcturus_engine_texture_new_layered(arcturus_engine_dev
     desc.width = width;
     desc.height = height;
     desc.depth = layers;
+    desc.allowBlock3D = arcturus_engine_device_apple3(d);
     desc.mipLevels = levels;
     desc.usage = usage;
     std::string why;
@@ -721,6 +699,7 @@ arcturus_engine_texture* arcturus_engine_texture_new_levels(arcturus_engine_devi
                                                       unsigned levels, unsigned usage) {
     TextureDesc desc;
     desc.mipLevels = levels;
+    desc.allowBlock3D = arcturus_engine_device_apple3(d);
     desc.type = TextureType(type);           // Metal's own numbers, as the header says: an unknown one is refused by name
     desc.format = PixelFormat(pixelFormat);
     desc.width = width;
@@ -864,12 +843,18 @@ arcturus_engine_texture* arcturus_engine_texture_new_swizzled(arcturus_engine_te
 
 int arcturus_engine_texture_plan_bytes(unsigned type, unsigned pixelFormat, unsigned width, unsigned height, unsigned depth, unsigned levels, unsigned samples,
                                     unsigned usage, uint64_t* bytes) {
+    return arcturus_engine_device_texture_plan_bytes(nullptr, type, pixelFormat, width, height, depth, levels, samples, usage, bytes);
+}
+
+int arcturus_engine_device_texture_plan_bytes(const arcturus_engine_device* device, unsigned type, unsigned pixelFormat, unsigned width, unsigned height,
+                                               unsigned depth, unsigned levels, unsigned samples, unsigned usage, uint64_t* bytes) {
     TextureDesc d;
     d.type = TextureType(type);
     d.format = PixelFormat(pixelFormat);
     d.width = width;
     d.height = height;
     d.depth = depth;
+    d.allowBlock3D = arcturus_engine_device_apple3(device);
     d.mipLevels = levels;
     d.samples = samples;
     d.usage = usage;

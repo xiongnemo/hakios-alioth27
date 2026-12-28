@@ -90,6 +90,9 @@ arcturus_engine_device *arcturus_engine_open(void);
 bool arcturus_engine_chip_known(uint32_t chip);
 /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
 arcturus_engine_device *arcturus_engine_open_fake(void);
+/* Opt-in experiments on this device, set at creation. Does not advertise a GPU family. */
+void arcturus_engine_device_set_apple3(arcturus_engine_device *device, int enabled);
+int arcturus_engine_device_apple3(const arcturus_engine_device *device);
 void arcturus_engine_close(arcturus_engine_device *device);
 /* The name for a kernel chip ID. An unreported or unfamiliar chip has no model suffix. */
 const char *arcturus_engine_chip_name(uint32_t chip);
@@ -226,6 +229,9 @@ arcturus_engine_texture *arcturus_engine_texture_new_view(arcturus_engine_textur
  * plan the texture's creation follows, so a heap sized by it holds the texture. -1 with the reason creation gives. */
 int arcturus_engine_texture_plan_bytes(unsigned type, unsigned pixel_format, unsigned width, unsigned height, unsigned depth, unsigned levels,
     unsigned samples, unsigned usage, uint64_t *bytes);
+/* As above, with the same per-device options as allocation. */
+int arcturus_engine_device_texture_plan_bytes(const arcturus_engine_device *device, unsigned type, unsigned pixel_format,
+    unsigned width, unsigned height, unsigned depth, unsigned levels, unsigned samples, unsigned usage, uint64_t *bytes);
 /* the bytes of memory TEXTURE's layout takes (MTLResource.allocatedSize); a view answers with its parent's memory */
 uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture *texture);
 unsigned arcturus_engine_texture_iosurface(arcturus_engine_texture *texture);   /* its IOSurface's ID, 0 for a texture of its own */
@@ -265,12 +271,12 @@ arcturus_engine_texture *arcturus_engine_texture_new_layers(arcturus_engine_devi
 /* a cube (MTLTextureTypeCube) of SIZE x SIZE faces, one level, sampled alone; face f (Metal's slice) is the slice copies' Z */
 arcturus_engine_texture *arcturus_engine_texture_new_cube(arcturus_engine_device *device, unsigned pixel_format, unsigned size, unsigned usage);
 /* a layered texture of TYPE (MTLTextureType: 1DArray 1, 2DArray 3, Cube 5, CubeArray 6) with LEVELS mip levels: each
- * layer the chain of them, as fdl6 lays it (arcturus_engine_texture_new_layers is LEVELS 1); LAYERS counts faces for a
- * cube or cube array, six a cube */
+ * layer the chain of them, as fdl6 lays it (arcturus_engine_texture_new_layers is LEVELS 1). LAYERS counts faces for a
+ * cube or cube array, six a cube. 3D (7) uses LAYERS for depth and, for block formats, one stack per level. */
 arcturus_engine_texture *arcturus_engine_texture_new_layered(arcturus_engine_device *device, unsigned type, unsigned pixel_format, unsigned width,
     unsigned height, unsigned layers, unsigned levels, unsigned usage);
 unsigned arcturus_engine_texture_depth(arcturus_engine_texture *texture);   /* a 3D texture's slices, a 2D array's layers, else 1 */
-/* slices Z to Z + D - 1 of mip level LEVEL (a layered texture's levels are each layer's own; a 3D texture has one) */
+/* slices Z to Z + D - 1 of mip level LEVEL (a layered texture's levels are each layer's own; a 3D level's depth shrinks too) */
 int arcturus_engine_texture_replace_3d(arcturus_engine_texture *texture, unsigned level, unsigned x, unsigned y, unsigned z, unsigned w, unsigned h,
     unsigned d, const void *bytes, uint64_t bytes_per_row, uint64_t bytes_per_image);
 int arcturus_engine_texture_read_3d(arcturus_engine_texture *texture, unsigned level, unsigned x, unsigned y, unsigned z, unsigned w, unsigned h,

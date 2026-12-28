@@ -4133,6 +4133,7 @@ hm_device_policy(uint32_t chip)
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
 	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
 	hm_device_policy(chip);
+	arcturus_engine_device_set_apple3(_gpu, hm_apple3_enabled());
 	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
 	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
 	if (strcmp(getprogname(), "backboardd") == 0) {
@@ -4596,6 +4597,11 @@ hm_print_callers(const char *what)
 		const NSUInteger levels = MAX([descriptor mipmapLevelCount], (NSUInteger)1);
 		NSUInteger offset, row, rows;
 
+		if ([descriptor textureType] == MTLTextureType3D && bw > 1) {
+			hm_print("refused: no-copy layout is only defined for 1D and 2D textures\n");
+			[texture release];
+			return nil;
+		}
 		hm_tight_level(width, height, levels, bw, bh, bytesPer, levels, &offset, &row, &rows);
 		if (bytes == NULL || length < offset) {
 			hm_print("refused: a no-copy %s texture of %lux%lu, %lu levels over %lu bytes: its layout takes %lu\n", bw > 1 ? "compressed" : "mipmapped",
@@ -6106,8 +6112,13 @@ hm_memoryless_give(arcturus_engine_texture *t, unsigned type, unsigned format, u
 							   faces ? (unsigned)[descriptor width] : type == MTLTextureType1DArray ? 1 : (unsigned)[descriptor height],
 							   (unsigned)layers, (unsigned)[descriptor mipmapLevelCount], (unsigned)usage);
 	} else if ([descriptor textureType] == MTLTextureType3D) {
-		texture = arcturus_engine_texture_new_3d(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width], (unsigned)[descriptor height],
-						      (unsigned)[descriptor depth], (unsigned)usage);
+		unsigned bw, bh, bytes;
+		const BOOL blocks = arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && bw > 1;
+		if ([descriptor depth] > UINT32_MAX || [descriptor mipmapLevelCount] > UINT32_MAX)
+			return hm_refuse_texture(@"the volume depth or level count exceeds 32 bits");
+		texture = arcturus_engine_texture_new_layered(_gpu, MTLTextureType3D, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+							   (unsigned)[descriptor height], (unsigned)[descriptor depth],
+							   blocks ? (unsigned)[descriptor mipmapLevelCount] : 1, (unsigned)usage);
 	} else if (hm_compress(descriptor, usage)) {
 		texture = arcturus_engine_texture_new_compressed(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 							      (unsigned)[descriptor height], (unsigned)usage);
@@ -6570,7 +6581,9 @@ hm_refuse_sampler(NSString *why)
 	if (type == MTLTextureType2DMultisample && [descriptor pixelFormat] != MTLPixelFormatStencil8) {
 		usage &= ~(MTLTextureUsage)MTLTextureUsageShaderWrite;
 	}
-	if (arcturus_engine_texture_plan_bytes((unsigned)type, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+	if (type == MTLTextureType3D && ([descriptor depth] > UINT32_MAX || [descriptor width] > UINT32_MAX ||
+	    [descriptor height] > UINT32_MAX || [descriptor mipmapLevelCount] > UINT32_MAX)) return (MTLSizeAndAlign){ 0, 4096 };
+	if (arcturus_engine_device_texture_plan_bytes(_gpu, (unsigned)type, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 					    (unsigned)[descriptor height], layers, (unsigned)[descriptor mipmapLevelCount],
 					    hm_target_samples(_hmMaxSamples, [descriptor sampleCount]), (unsigned)usage, &bytes) != 0) {
 		hm_print("refused: -heapTextureSizeAndAlignWithDescriptor: of %lux%lu, pixel format %lu, type %lu: %s; it answers 0 bytes\n",
@@ -7262,6 +7275,11 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (level >= arcturus_engine_texture_levels(_texture) || (slice != 0 && !(layered && slice < arcturus_engine_texture_depth(_texture)))) {
 		hm_print("refused: %s of level %lu, slice %lu: this texture has %u level(s) and one slice; nothing is copied\n",
 			 what, (unsigned long)level, (unsigned long)slice, arcturus_engine_texture_levels(_texture));
+		return NO;
+	}
+	if (region.origin.x > UINT32_MAX || region.origin.y > UINT32_MAX || region.origin.z > UINT32_MAX ||
+	    region.size.width > UINT32_MAX || region.size.height > UINT32_MAX || region.size.depth > UINT32_MAX) {
+		hm_print("refused: %s of a region outside the core's 32-bit range\n", what);
 		return NO;
 	}
 	if ((region.origin.z != 0 || region.size.depth != 1) && arcturus_engine_texture_type(_texture) != MTLTextureType3D) {
@@ -10738,7 +10756,10 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 		const BOOL planes = arcturus_engine_texture_type(to) == MTLTextureType3D;
 
 		/* (the offset and the strides are the caller's: what the copy reads is checked against the buffer before it is read) */
-		if (base == NULL || (!planes && sourceSize.depth != 1) ||
+		if (base == NULL || (!planes && sourceSize.depth != 1) || (planes && destinationSlice != 0) ||
+		    destinationLevel > UINT32_MAX || destinationSlice > UINT32_MAX || destinationOrigin.x > UINT32_MAX ||
+		    destinationOrigin.y > UINT32_MAX || destinationOrigin.z > UINT32_MAX || sourceSize.width > UINT32_MAX ||
+		    sourceSize.height > UINT32_MAX || sourceSize.depth > UINT32_MAX ||
 		    arcturus_engine_buffer_holds_region(from, sourceOffset, to, (unsigned)sourceSize.width, (unsigned)sourceSize.height,
 						     (unsigned)sourceSize.depth, sourceBytesPerRow, sourceBytesPerImage) != 0 ||
 		    arcturus_engine_texture_replace_3d(to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y,

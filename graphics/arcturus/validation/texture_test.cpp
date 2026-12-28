@@ -711,6 +711,110 @@ TEST(a_3d_texture_is_slices_of_a_2d_layout) {
     CHECK(has(why, "2 slices from 2 of a 3D texture 3 deep"));
 }
 
+// 3D block compression uses a 2D block independently in each Z plane.
+// 512x128x8 ASTC: 128x32 blocks of 16 bytes, 64 KiB per plane. At L1
+// 1024 x 16 = 16 KiB. At L2 pitch stops halving, fixing an 8 KiB floor.
+// The stack at each level shrinks in depth, and each new stack starts
+// after every plane of the previous one.
+TEST(a_compressed_volume_is_mip_major_with_a_minimum_slice_pitch) {
+    using namespace a6xx;
+    Rig r;
+    TextureDesc d;
+    d.type = TextureType::k3D;
+    d.width = 512;
+    d.height = 128;
+    d.depth = 8;
+    d.mipLevels = 4;
+    d.format = PixelFormat::kASTC_4x4_LDR;
+    std::string why;
+    CHECK(Texture::make(r.gpu, d, &why) == nullptr);
+    d.allowBlock3D = true;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (!t) return;
+    const uint64_t kb = 1024;
+    CHECK_EQ(t->sliceBytes(0), 64 * kb);
+    CHECK_EQ(t->sliceBytes(1), 16 * kb);
+    CHECK_EQ(t->sliceBytes(2), 8 * kb);
+    CHECK_EQ(t->sliceBytes(3), 8 * kb);
+    CHECK_EQ(t->sliceBytes(~0u), 0u);
+    CHECK_EQ(t->level(1).offset, 512 * kb);
+    CHECK_EQ(t->level(2).offset, 576 * kb);
+    CHECK_EQ(t->level(3).offset, 592 * kb);
+    CHECK_EQ(t->buffer()->length(), 600 * kb);
+    const TexConst c = t->sampledDescriptor();
+    CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_FMT__MASK) >> A6XX_TEX_CONST_0_FMT__SHIFT, uint32_t(FMT6_ASTC_4x4));
+    CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_MIPLVLS__MASK) >> A6XX_TEX_CONST_0_MIPLVLS__SHIFT, 3u);
+    CHECK_EQ((c.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_3D));
+    CHECK_EQ((c.dword[3] & A6XX_TEX_CONST_3_ARRAY_PITCH__MASK) >> A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT, 16u);
+    CHECK_EQ((c.dword[3] & A6XX_TEX_CONST_3_MIN_LAYERSZ__MASK) >> A6XX_TEX_CONST_3_MIN_LAYERSZ__SHIFT, 2u);
+    CHECK_EQ((c.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 8u);
+
+    // Two block rows at non-zero x and y in two adjacent planes, both
+    // caller strides padded. Destination is checked directly, independently of readSlices.
+    uint8_t src[192], back[192];
+    for (unsigned i = 0; i < sizeof src; ++i) src[i] = uint8_t(1 + i);
+    memset(back, 0, sizeof back);
+    CHECK(t->replaceSlices(2, 4, 8, 0, 8, 8, 2, src, 40, 96, &why));
+    CHECK(t->readSlices(2, 4, 8, 0, 8, 8, 2, back, 40, 96, &why));
+    for (unsigned z = 0; z < 2; ++z) {
+        for (unsigned y = 0; y < 2; ++y) {
+            const size_t srcOff = z * 96 + y * 40;
+            auto* mem = static_cast<const uint8_t*>(t->contents()) + (576 + 8 * z + 2 + y) * kb + 16;
+            CHECK(memcmp(mem, src + srcOff, 32) == 0);
+            CHECK(memcmp(back + srcOff, src + srcOff, 32) == 0);
+            CHECK_EQ(back[srcOff + 32], 0);
+        }
+    }
+    uint64_t span = 0;
+    CHECK(t->sourceBytes(8, 8, 2, 40, 96, &span));
+    CHECK_EQ(span, 168u);
+    CHECK(!t->replaceSlices(2, 0, 0, 1, 8, 8, 2, src, 32, 64, &why));
+    CHECK(!t->replaceSlices(2, 1, 0, 0, 8, 8, 2, src, 32, 64, &why));
+    CHECK(!t->readSlices(2, 0, 0, 0, 8, 8, 2, back, 31, 64, &why));
+    CHECK(!t->readSlices(2, 0, 0, 0, 8, 8, 2, back, 32, 63, &why));
+    CHECK(!t->readSlices(2, 0, 0, 0, 4, 4, 2, back, 0, 15, &why));
+    CHECK(!t->replaceSlices(2, 0, 0, 0, 8, 8, 2, src, 32, UINT64_MAX, &why));
+    CHECK(!t->readSlices(2, 0, 0, 0, 8, 8, 1, back, UINT64_MAX, 0, &why));
+    CHECK(!t->readSlices(~0u, 0, 0, 0, 4, 4, 1, back, 16, 0, &why));
+    CHECK(!t->readSlices(2, 0, 0, 0, 4, 4, 1, nullptr, 16, 0, &why));
+    d.usage = kTextureUsageWrite;
+    CHECK(!Texture::make(r.gpu, d, &why));
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    CHECK(!Texture::make(r.gpu, d, &why));
+    d.usage = kTextureUsageRead;
+    d.compressed = true;
+    CHECK(!Texture::make(r.gpu, d, &why));
+    d.compressed = false;
+    CHECK(Texture::view(t, d.format, d.type, 0, 2, 0, 1, &why) != nullptr);
+    d.height = 4;   // the parent's first mip is 4 KiB per plane, a one-level alias would use 8 KiB
+    t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK_EQ(t->sliceBytes(), 4096u);
+    CHECK(Texture::view(t, d.format, d.type, 0, 1, 0, 1, &why) == nullptr);
+    d.format = PixelFormat::kASTC_4x4_HDR;
+    CHECK(!Texture::make(r.gpu, d, &why));
+    d.format = PixelFormat::kETC2_RGB8;
+    d.type = TextureType::k2DArray;
+    CHECK(!Texture::make(r.gpu, d, &why));
+    d.type = TextureType::k3D;
+    d.depth = 16;
+    d.width = d.height = 6;
+    d.mipLevels = 5;   // 16 in Z gives five levels, despite X and Y being 6
+    t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK_EQ(t->sliceBytes(), 4096u);
+    CHECK_EQ(t->level(4).offset, 30 * 4096u);
+    CHECK(t->replaceSlices(0, 4, 4, 15, 2, 2, 1, src, 8, 0, &why));   // partial block at edge
+    CHECK(memcmp(static_cast<const uint8_t*>(t->contents()) + 15 * 4096 + 512 + 8, src, 8) == 0);
+    CHECK(!t->replaceSlices(0, 0, 0, 15, 2, 2, 1, src, 8, 0, &why));
+    CHECK(t->replaceSlices(4, 0, 0, 0, 1, 1, 1, src, 8, 0, &why));
+    CHECK(memcmp(static_cast<const uint8_t*>(t->contents()) + 30 * 4096, src, 8) == 0);
+    CHECK(!t->replaceSlices(4, 0, 0, 1, 1, 1, 1, src, 8, 0, &why));
+}
+
 // A 2D array, one level: its layers laid out as a 3D texture's slices (4096-aligned each), its descriptor the TP's 2D
 // type with DEPTH the layers and ARRAY_PITCH one layer, and no MIN_LAYERSZ (an array view's, fdl6_view_init)
 TEST(a_2d_array_is_layers_of_a_2d_layout) {
@@ -1479,3 +1583,47 @@ TEST(single_channel_texture_swizzle_keeps_the_original_pixels) {
     CHECK(mapped->read(0, 0, 4, 1, back, 4, &why));
     for (int i = 0; i < 4; i++) CHECK_EQ(back[i], data[i]);
 }
+
+#ifdef ARCTURUS_ENGINE_MESA
+#include "fdl/freedreno_layout.h"
+
+// Cross-check the GPU-visible dimensions against Mesa's independent linear
+// fdl6_layout, including non-power-of-two blocks, small tails and odd Z.
+TEST(compressed_volume_slices_match_fdl6) {
+    Rig r;
+    fd_dev_id id{};
+    id.chip_id = a6xx::kChipId;
+    const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
+    CHECK(dev != nullptr);
+    if (!dev) return;
+    const struct { PixelFormat metal; enum pipe_format pipe; } formats[] = {
+        {PixelFormat::kASTC_4x4_LDR, PIPE_FORMAT_ASTC_4x4},
+        {PixelFormat::kASTC_10x6_sRGB, PIPE_FORMAT_ASTC_10x6_SRGB},
+        {PixelFormat::kETC2_RGB8, PIPE_FORMAT_ETC2_RGB8},
+        {PixelFormat::kEAC_RG11Snorm, PIPE_FORMAT_ETC2_RG11_SNORM},
+    };
+    const unsigned shapes[][4] = {{8,8,4,2}, {12,32,3,1}, {17,129,5,5}, {512,128,8,4}, {764,39,7,10}, {128,289,11,6}};
+    for (const auto& fmt : formats) for (const auto& shape : shapes) {
+        TextureDesc d;
+        d.allowBlock3D = true;
+        d.type = TextureType::k3D;
+        d.format = fmt.metal;
+        d.width = shape[0];
+        d.height = shape[1];
+        d.depth = shape[2];
+        d.mipLevels = shape[3];
+        fdl_layout layout{};
+        CHECK(fdl6_layout(&layout, dev, fmt.pipe, 1, d.width, d.height, d.depth, d.mipLevels, 1, true, false, false, nullptr));
+        std::string why;
+        auto t = Texture::make(r.gpu, d, &why);
+        CHECK(t != nullptr);
+        if (!t) continue;
+        CHECK_EQ(t->buffer()->length(), layout.size);
+        for (unsigned l = 0; l < d.mipLevels; ++l) {
+            CHECK_EQ(t->level(l).pitch, fdl_pitch(&layout, l));
+            CHECK_EQ(t->level(l).offset, layout.slices[l].offset);
+            CHECK_EQ(t->sliceBytes(l), layout.slices[l].size0);
+        }
+    }
+}
+#endif

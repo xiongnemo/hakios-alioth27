@@ -205,8 +205,8 @@ struct FormatInfo {
 void decodePvrtc(const uint8_t* data, uint32_t w, uint32_t h, uint32_t bpp, uint8_t* rgba);
 // how many bytes of PVRTC1 a W x H level is: blocks of 4 x 4 (8 x 4 at 2 bpp), at least two each way, eight bytes each
 uint64_t pvrtcBytes(uint32_t w, uint32_t h, uint32_t bpp);
-inline uint32_t blocksAcross(const FormatInfo& f, uint32_t width) { return (width + f.blockW - 1) / f.blockW; }
-inline uint32_t blocksDown(const FormatInfo& f, uint32_t height) { return (height + f.blockH - 1) / f.blockH; }
+inline uint32_t blocksAcross(const FormatInfo& f, uint32_t width) { return width / f.blockW + (width % f.blockW != 0); }
+inline uint32_t blocksDown(const FormatInfo& f, uint32_t height) { return height / f.blockH + (height % f.blockH != 0); }
 // nullptr when the format is not served
 const FormatInfo* formatInfo(PixelFormat format);
 
@@ -231,9 +231,9 @@ struct TextureDesc {
     PixelFormat format = PixelFormat::kRGBA8Unorm;
     uint32_t width = 1;
     uint32_t height = 1;
-    uint32_t mipLevels = 1;               // MTLTextureDescriptor.mipmapLevelCount: 1 to floor(log2(max(width, height))) + 1
+    uint32_t mipLevels = 1;               // MTLTextureDescriptor.mipmapLevelCount: 1 to floor(log2(longest dimension)) + 1
     uint32_t usage = kTextureUsageRead;   // kTextureUsage* bits; a kernel that writes a texture made without kTextureUsageWrite is refused, a draw into one made without kTextureUsageRenderTarget too
-    uint32_t depth = 1;                   // a 3D texture's slices (TextureType::k3D, one level); 1 for every other type
+    uint32_t depth = 1;                   // a 3D texture's slices (TextureType::k3D, base depth); 1 for every other type
     uint32_t samples = 1;                 // MTLTextureDescriptor.sampleCount: 2 or 4 for TextureType::k2DMultisample, 1 for every other type
     // laid out for the GPU alone, tiled and compressed (UBWC, Mesa's fdl6_layout): no rows a CPU can address, its bytes
     // what the GPU reads compressed. A 2D, one-level, single-sample RGBA8 or BGRA8 texture no kernel stores into, in a
@@ -241,6 +241,7 @@ struct TextureDesc {
     // drawn, cleared, loaded and stored by the tiles, copied and resolved into and out of, sampled and fetched -- all
     // through its flag buffer -- and has no rows at all (replace and read refuse it)
     bool compressed = false;
+    bool allowBlock3D = false;           // device opt-in for sampled 3D ASTC LDR, ETC2 and EAC, independent of UBWC
 };
 
 class Texture {
@@ -352,10 +353,10 @@ public:
     bool sourceBytes(uint32_t w, uint32_t h, uint32_t d, uint64_t bytesPerRow, uint64_t bytesPerImage, uint64_t* out) const;
     bool readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, void* bytes, uint64_t bytesPerRow,
                     uint64_t bytesPerImage, std::string* why) const;
-    // how far apart its slices are (ARRAY_PITCH): a 3D texture's depth slice (fd6_layout.c's size0 for level 0: the rows,
+    // how far apart its slices are (ARRAY_PITCH): a 3D texture's depth slice (fd6_layout.c's size0 at level L,
     // 4096-aligned); an array's or cube's layer, which holds every level of it (fdl6's layer_first: the 2D chain of its
     // levels, 4096-aligned) -- a view keeps its parent's; 0 for any other type
-    uint64_t sliceBytes() const;
+    uint64_t sliceBytes(uint32_t level = 0) const;
 
     // the descriptor a sam/isaml reads this texture through: TYPE 2D, PITCHALIGN log2(cpp), MIPLVLS 0, SAMPLES one,
     // DEPTH 1, ARRAY_PITCH the layer's bytes, the format's swap and swizzle (fd6_view.c:232-250)
