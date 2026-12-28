@@ -49,6 +49,7 @@ values, and the slider follows the light when brightness is automatic. It also s
 | `bl_bytes=1/2`, `bl_le=1` | per board | Width of the 0x51 parameter; `bl_le=1` sends the least significant byte first |
 | `bl_lp=0/1` | per board | The command at the DSI's high speed (0) or in its low power mode (1) |
 | `bl_floor=N` | 24 | `soft` backend: share of each pixel kept at level 0, out of 256 |
+| `bl_tick=N` | 50 | Milliseconds between two steps of the light on its way to a new level, 8 to 50. 50 is 20 steps a second, seen as steps; 16 follows the finger once a frame at 60 Hz, in the same fifth of a second |
 | `bl_trace=1` | 0 | The library logs every CoreBrightness key it sees (to find the keys of a newer Darwin), the kernel every level the panel was brought to |
 
 ## sysctl `hw.backlight`

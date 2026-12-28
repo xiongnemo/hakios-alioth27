@@ -191,6 +191,29 @@ bl_step(uint32_t now, uint32_t target)
 }
 
 /*
+ * The same way in shorter steps, `tick` milliseconds each (BL_TICK: the pace above). By hand the light is where the
+ * finger put it in some fifth of a second at every pace: a quarter of the way each 50 ms (the first form), or
+ * tick / 96 of it, always at least one 1024th of a level so that it arrives. Automatic: bl_step()'s move, shared out.
+ */
+#define BL_TICK                 50
+
+static inline uint32_t
+bl_follow(uint32_t now, uint32_t target, uint32_t tick, bool by_hand)
+{
+	uint32_t way = now < target ? target - now : now - target, move;
+
+	if (by_hand) {
+		move = tick >= BL_TICK ? (way + 3) / 4 : (way * tick + 95) / 96;
+	} else {
+		uint32_t next = bl_step(now, target);
+
+		move = next > now ? next - now : now - next;
+		move = tick >= BL_TICK ? move : (move * tick + BL_TICK - 1) / BL_TICK;
+	}
+	return now < target ? now + move : now - move;
+}
+
+/*
  * MIPI DCS set_display_brightness (0x51) as a Qualcomm DSI controller (2.2 and later) takes a command
  * in its FIFO: 32-bit words, of which the first is the packet's header in the controller's order
  * (two data bytes or the word count, then the data identifier, then the controller's own flags:

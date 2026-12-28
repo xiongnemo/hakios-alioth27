@@ -139,6 +139,53 @@ test_step(void)
 	CHECK(bl_step(5, 5) == 5, "still");
 }
 
+/* the way in shorter steps: as long as in 50 ms ones, arriving, never past the goal, no step the eye would see */
+static void
+test_follow(void)
+{
+	static const uint32_t ticks[] = { 8, 16, 33, 50 };
+
+	for (int i = 0; i < 4; i++) {
+		for (int by_hand = 0; by_hand < 2; by_hand++) {
+			for (int down = 0; down < 2; down++) {
+				uint32_t from = (down ? 900 : 100) * 1024, target = (down ? 100 : 900) * 1024, now = from;
+				uint32_t most = 0;
+				int steps, near = 0;
+
+				for (steps = 0; now != target && steps < 5000; steps++) {
+					uint32_t next = bl_follow(now, target, ticks[i], by_hand);
+
+					CHECK(down ? next < now && next >= target : next > now && next <= target,
+					    "%u ms: from %u to %u", ticks[i], now, next);
+					most = (down ? now - next : next - now) > most ? (down ? now - next : next - now) : most;
+					now = next;
+					near += (down ? now - target : target - now) > 40 * 1024;
+				}
+				CHECK(now == target, "%u ms: does not arrive", ticks[i]);
+				/* within 5% of the way: by hand in some half a second at most */
+				CHECK(!by_hand || near * (int)ticks[i] <= 600, "%u ms: %d ms by hand", ticks[i], near * (int)ticks[i]);
+				CHECK(!by_hand || steps * (int)ticks[i] <= 3000, "%u ms: %d ms to the end", ticks[i],
+				    steps * (int)ticks[i]);
+				/* automatic: as long as at the old pace, within a fifth */
+				if (!by_hand) {
+					int old = 0;
+
+					for (now = from; now != target; old += BL_TICK) {
+						now = bl_step(now, target);
+					}
+					CHECK(steps * (int)ticks[i] >= old * 8 / 10 && steps * (int)ticks[i] <= old * 12 / 10,
+					    "%u ms: automatic took %d ms, %d before", ticks[i], steps * (int)ticks[i], old);
+				}
+				CHECK(!by_hand || ticks[i] > 16 || most <= 800 * 1024 / 6 + 1, "%u ms: a step of %u", ticks[i], most);
+			}
+		}
+	}
+	CHECK(bl_follow(7, 7, 16, true) == 7 && bl_follow(7, 8, 8, true) == 8 && bl_follow(8, 7, 8, false) == 7, "the last bit");
+	/* 50 ms: exactly the steps there were before there was a choice */
+	CHECK(bl_follow(0, 1000, 50, true) == 250 && bl_follow(1000, 0, 50, true) == 750 &&
+	    bl_follow(100 * 1024, 800 * 1024, 50, false) == bl_step(100 * 1024, 800 * 1024), "the old pace");
+}
+
 static void
 test_dcs(void)
 {
@@ -171,6 +218,7 @@ main(void)
 	test_dim();
 	test_lux();
 	test_step();
+	test_follow();
 	test_dcs();
 	printf("backlight_test: %d checks, %d failed\n", checks, failures);
 	return failures != 0;

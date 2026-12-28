@@ -51,6 +51,8 @@
  *   bl_lp=0|1          the command at the DSI's high speed or in its low power mode
  *   bl_level=N         the level at boot (default 600)
  *   bl_auto=1          automatic brightness from the start
+ *   bl_tick=N          milliseconds between two steps of the light on its way, 8 to 50 (default 50: 20 steps a
+ *                      second, which the eye sees as steps; 16 is one a frame at 60 Hz)
  *   bl_trace=1         log every level the panel was brought to, with the number it was given
  *   bl_floor=N         backend soft: what is kept of a pixel at level 0, of 256 (default 24)
  *
@@ -206,6 +208,7 @@ static bool broken;                             /* backend dcs: something went w
 static uint32_t unsent;                         /* backend dcs: commands not sent in time, one after another */
 static uint32_t sent_count;                     /* backend dcs: commands the controller reported sent */
 static uint32_t trace;                          /* bl_trace=1 */
+static uint32_t tick = BL_TICK;                 /* bl_tick=: milliseconds between two steps of the light */
 static bool error_said;                         /* backend dcs: the controller's error said, for the commands since */
 static int poke;                                /* the thread's wait channel */
 static void (*soft_redraw)(void);
@@ -666,7 +669,7 @@ apply_dark(void)
 /* dimmed (the idle timer's first step, or Darwin's dimmed display mode): at most this */
 #define BL_DIMMED_MAX   150
 
-#define TICK_MS         50
+#define TICK_MS         50                      /* (a panel to be told it is dark is tried again at this pace) */
 
 static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
@@ -724,8 +727,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		goal = goal > cap ? cap : goal;
 		if (now != goal << 10) {
 			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
-			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
-			    now - (now - (goal << 10) + 3) / 4) : bl_step(now, goal << 10);
+			now = bl_follow(now, goal << 10, tick, by_hand);
 			behind = true;
 		}
 		if (behind) {
@@ -739,7 +741,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		if (now == goal << 10 && by_hand && (!behind || broken)) {
 			assert_wait(&poke, THREAD_UNINT);
 		} else {
-			assert_wait_timeout(&poke, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
+			assert_wait_timeout(&poke, THREAD_UNINT, now == goal << 10 ? TICK_MS : tick, NSEC_PER_MSEC);
 		}
 		/*
 		 * A poke that came after this turn read what it acted on and before the wait above was
@@ -884,6 +886,9 @@ hakios_backlight_init(void)
 		automatic = value != 0;
 	}
 	PE_parse_boot_argn("bl_trace", &trace, sizeof(trace));
+	if (PE_parse_boot_argn("bl_tick", &value, sizeof(value))) {
+		tick = value < 8 ? 8 : value > BL_TICK ? BL_TICK : value;
+	}
 	PE_parse_boot_argn("alioth_panel", &panel_timing, sizeof(panel_timing));
 	if (PE_parse_boot_argn("bl_floor", &value, sizeof(value))) {
 		soft_floor = value > 256 ? 256 : value;

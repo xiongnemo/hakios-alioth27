@@ -1066,6 +1066,28 @@ automatic_brightness(void)
 	CHECK(m.errors == 0, "%s", m.error);
 }
 
+/* bl_tick=16: the way to a new level in more and smaller steps, every one told to the panel, none past the goal */
+static void
+smooth_by_hand(void)
+{
+	uint32_t before, steps;
+
+	phone("phone-cmd", false);
+	boot_args = "backlight=2 bl_level=300 bl_tick=16";
+	hakios_backlight_init();
+	WAIT_FOR(last_sent() == bl_level_to_raw(300, 1, 2047), 1000);
+	before = m.sent_n;
+	set("level", 900);
+	WAIT_FOR(last_sent() == bl_level_to_raw(900, 1, 2047), 4000);
+	steps = m.sent_n - before;
+	CHECK(last_sent() == bl_level_to_raw(900, 1, 2047), "at the new level: %u", last_sent());
+	CHECK(steps >= 20, "in %u steps (in 50 ms ones some 17)", steps);
+	for (uint32_t i = before + 1; i < m.sent_n && i < sizeof(m.sent) / sizeof(m.sent[0]); i++) {
+		CHECK(m.sent[i] > m.sent[i - 1], "step %u: %u after %u", i, m.sent[i], m.sent[i - 1]);
+	}
+	CHECK(m.errors == 0, "%s", m.error);
+}
+
 static void
 display_power(void)
 {
@@ -1172,7 +1194,7 @@ main(int argc, char **argv)
 		{ "lit_again_after_a_failed_send", lit_again_after_a_failed_send }, { "dark_once_told", dark_once_told },
 		{ "quiesce_after_broken", quiesce_after_broken }, { "controller_error", controller_error },
 		{ "soft_unknown_board", soft_unknown_board }, { "asked_just_before_it_sleeps", asked_just_before_it_sleeps }, { "automatic", automatic_brightness },
-		{ "display_power", display_power }, { "soft_power", soft_power }, { "display_clock_stays_off", display_clock_stays_off },
+		{ "smooth_by_hand", smooth_by_hand }, { "display_power", display_power }, { "soft_power", soft_power }, { "display_clock_stays_off", display_clock_stays_off },
 		{ "backend_from_boot_arg", backend_from_boot_arg }, { "incomplete_profile", incomplete_profile }, { "no_controller", no_controller },
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },
