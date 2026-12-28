@@ -2201,6 +2201,7 @@ hm_slot_bind(struct hm_sampler_slot *slot, ArcturusSamplerState *state, const fl
 @interface ArcturusComputePipelineState : _MTLComputePipelineState {
 	ArcturusDevice *_device;
 	arcturus_engine_kernel *_kernel;
+	BOOL _hmSupportsICB;
 	NSString *_label;
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device kernel:(arcturus_engine_kernel *)kernel descriptor:(id)descriptor;
@@ -2852,6 +2853,8 @@ hm_dump_refused(const char *label, id function)
 {
 	hm_dump_function(label, function, "metal_dump=refused", NULL, 0);
 }
+
+#include "indirect_commands.h"
 
 @implementation ArcturusDevice
 
@@ -3939,7 +3942,6 @@ hm_fp32_pair(id device, SEL query)
 static bool hm_fp32_probe, hm_linkfc_on, hm_linkscope_on;
 
 static bool hm_inline, hm_queue_qos, hm_compat_stats;
-static bool hm_signed_base;
 static NSUInteger hm_dynamic_stride;
 
 /* The build SDK predates these selectors. Install the four public entry points
@@ -3981,6 +3983,7 @@ hm_device_policy(uint32_t chip)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		if (chip == 0x06050002u) {
+			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_vertex_trial(chip, name, args, "metal_signed_base");
 			if (hm_signed_base) hm_print("metal-family: signed base enabled for %s\n", name);
 			if (hm_vertex_trial(chip, name, args, "metal_vertex_stride")) {
@@ -5184,7 +5187,7 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 	if ([[d vertexPreloadedLibraries] count] != 0 || [[d fragmentPreloadedLibraries] count] != 0) {
 		return @"preloaded dynamic libraries are not served";
 	}
-	if ([d supportIndirectCommandBuffers]) {
+	if (!hm_icb_render && [d supportIndirectCommandBuffers]) {
 		HM_ONCE("a render pipeline was asked to support indirect command buffers; the flag is kept by the base class, and the "
 			"encoder refuses -executeCommandsInBuffer: by name\n");
 	}
@@ -7512,6 +7515,8 @@ HM_REFUSES_OUT_LOUD
 	}
 	_device = [device retain];
 	_kernel = kernel;
+	_hmSupportsICB = hm_icb_compute && [descriptor isKindOfClass:[MTLComputePipelineDescriptor class]] &&
+	                 [(MTLComputePipelineDescriptor *)descriptor supportIndirectCommandBuffers];
 	_label = [[descriptor label] copy];
 	return self;
 }
@@ -7534,7 +7539,7 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)staticThreadgroupMemoryLength { return arcturus_engine_kernel_threadgroup_memory(_kernel); }
 - (id)device                                { return _device; }
 - (NSString *)label                         { return _label; }
-- (BOOL)supportIndirectCommandBuffers       { return NO; }   /* a dispatch's grid is read here, not by the GPU */
+- (BOOL)supportIndirectCommandBuffers       { return _hmSupportsICB; }
 
 @end
 
@@ -10811,8 +10816,26 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	}
 }
 
-/* indirect command buffers: every one of those selectors is declared by <MTLBlitCommandEncoder>, so each is refused
- * through -forwardInvocation: with its name and its caller */
+/* Blit operations execute in GPU order. Resetting or copying CPU slots here
+ * would change the contents before the corresponding GPU operation runs. */
+- (void)hm_resetCommandsInBuffer:(id)buffer withRange:(NSRange)range
+{
+	(void)buffer; (void)range;
+	arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer], "blit reset of an indirect command buffer");
+}
+- (void)hm_copyIndirectCommandBuffer:(id)src sourceRange:(NSRange)range destination:(id)dst destinationIndex:(NSUInteger)i
+{
+	(void)src; (void)range; (void)dst; (void)i;
+	arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer], "blit copy of an indirect command buffer");
+}
+- (void)hm_optimizeIndirectCommandBuffer:(id)buffer withRange:(NSRange)range
+{
+	/* A CPU range already skips holes. There is no GPU layout to compact. */
+	ArcturusIndirectBuffer *icb = buffer;
+	if (![buffer isKindOfClass:[ArcturusIndirectBuffer class]] || icb->_owner != [self device] ||
+	    !hm_binding_range(range.location, range.length, icb->_layout.count))
+		arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer], "invalid indirect command optimisation range");
+}
 
 /* the base class retains the command buffer in its initialiser and releases it only here; its -dealloc aborts on an
  * encoder released without this */
@@ -11171,6 +11194,71 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)size
 {
 	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size gridInThreads:NO];
+}
+
+- (void)hm_executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
+{
+	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
+	NSArray *commands = hm_icb_commands(buffer, range, [self device], YES, _pipeline, cb);
+	if (![commands count]) return;
+	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&
+	    (!hm_icb_inherited(_buffers, _offsets, _highest, [self device], YES))) {
+		arcturus_engine_cb_fail(cb, "invalid inherited buffers in an indirect command");
+		return;
+	}
+	HM_ONCE("metal-icb: compute range=%lu+%lu active=%lu\n",
+		(unsigned long)range.location, (unsigned long)range.length, (unsigned long)[commands count]);
+	if (_refused[0]) {
+		arcturus_engine_cb_fail(cb, _refused);
+		return;
+	}
+
+	/* Borrow from the immutable snapshot. No setters: the encoder keeps
+	 * ownership of its original objects while the snapshot owns the
+	 * temporary ones. Dispatch records its own GPU resource references.
+	 * Both inheritance decisions are relative to the parent, never to
+	 * the previous slot. The serial dispatch path already orders barriers. */
+	ArcturusComputePipelineState *pipeline = _pipeline;
+	ArcturusBuffer *buffers[HM_MAX_BUFFERS];
+	uint64_t offsets[HM_MAX_BUFFERS];
+	unsigned highest = _highest;
+	NSUInteger lengths[8], length = _threadgroupLength;
+	memcpy(buffers, _buffers, sizeof(buffers));
+	memcpy(offsets, _offsets, sizeof(offsets));
+	memcpy(lengths, _threadgroupLengths, sizeof(lengths));
+	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
+	for (ArcturusIndirectCommand *cmd in commands) {
+		@try {
+			if (cmd->_pipeline) _pipeline = cmd->_pipeline;
+			if (!cmd->_inheritBuffers) {
+				memcpy(_buffers, cmd->_buffers, sizeof(_buffers));
+				memcpy(_offsets, cmd->_offsets, sizeof(_offsets));
+				_highest = cmd->_highest;
+			}
+			memcpy(_threadgroupLengths, cmd->_lengths, sizeof(_threadgroupLengths));
+			_threadgroupLength = _threadgroupLengths[0];
+			[self hakiosDispatch:cmd->_grid indirect:nil offset:0 threads:cmd->_group gridInThreads:cmd->_threads];
+		} @finally {
+			_pipeline = pipeline;
+			memcpy(_buffers, buffers, sizeof(buffers));
+			memcpy(_offsets, offsets, sizeof(offsets));
+			_highest = highest;
+			memcpy(_threadgroupLengths, lengths, sizeof(lengths));
+			_threadgroupLength = length;
+		}
+		if (arcturus_engine_cb_error(cb)[0]) return;
+		if (arcturus_engine_cb_skipped(cb, NULL) != skipped) {
+			arcturus_engine_cb_fail(cb, "a compute command in an indirect command buffer was refused");
+			return;
+		}
+	}
+}
+
+- (void)hm_executeCommandsInBuffer:(id)buffer indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)offset
+{
+	(void)buffer; (void)indirectBuffer; (void)offset;
+	/* The range may be produced by earlier GPU work in this command buffer. */
+	arcturus_engine_cb_fail([_commandBuffer hakiosCommandBuffer], "a GPU-selected compute ICB range is not supported");
 }
 
 /*
@@ -13490,16 +13578,111 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	[self hakiosRefuseDraw:_cmd what:"has no mesh or object stages; the command buffer is failed"];
 }
 
-- (void)executeCommandsInBuffer:(id)icb withRange:(NSRange)range
+- (void)executeCommandsInBuffer:(id)buffer withRange:(NSRange)range
 {
-	(void)icb; (void)range;
-	[self hakiosRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+	if (!hm_icb_render) {
+		[self hakiosRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+		return;
+	}
+	arcturus_engine_cb *cb = [self hakiosCb];
+	NSArray *commands = hm_icb_commands(buffer, range, [self device], NO, _pipeline, cb);
+	if (![commands count]) return;
+	if (((ArcturusIndirectCommand *)[commands firstObject])->_inheritBuffers &&
+	    (!hm_icb_inherited(_vsBuffers, _vsOffsets, _vsHighest, [self device], NO) ||
+	     !hm_icb_inherited(_fsBuffers, _fsOffsets, _fsHighest, [self device], NO))) {
+		arcturus_engine_cb_fail(cb, "invalid inherited buffers in an indirect command");
+		return;
+	}
+	HM_ONCE("metal-icb: render range=%lu+%lu active=%lu\n",
+		(unsigned long)range.location, (unsigned long)range.length, (unsigned long)[commands count]);
+	if (_refused[0]) {
+		arcturus_engine_cb_fail(cb, _refused);
+		return;
+	}
+
+	/* Move the encoder's owned bindings to the stack while drawing. Each
+	 * slot gets its own retains via the ordinary setters: even a path draw
+	 * that temporarily replaces vertex bytes can safely release them.
+	 * Inherit from the outer encoder, never from the previous slot. Only
+	 * strides belong to this snapshot of the pass. Clears, visibility
+	 * counters and path coverage must advance with the emitted draws. */
+	ArcturusRenderPipelineState *pipeline = _pipeline;
+	id indirect = _indirectArgs;
+	NSUInteger offset = _indirectOffset;
+	unsigned nv = _vsHighest, nf = _fsHighest;
+	ArcturusBuffer *vs[HM_MAX_BUFFERS], *fs[HM_MAX_BUFFERS];
+	arcturus_engine_buffer *vp[HM_MAX_BUFFERS], *fp[HM_MAX_BUFFERS];
+	uint64_t vo[HM_MAX_BUFFERS], fo[HM_MAX_BUFFERS];
+	uint16_t strides[HM_MAX_BUFFERS];
+	memcpy(vs, _vsBuffers, sizeof(vs));
+	memcpy(fs, _fsBuffers, sizeof(fs));
+	memcpy(vp, _vsBufPtr, sizeof(vp));
+	memcpy(fp, _fsBufPtr, sizeof(fp));
+	memcpy(vo, _vsOffsets, sizeof(vo));
+	memcpy(fo, _fsOffsets, sizeof(fo));
+	memcpy(strides, _pass.vertex.strides, sizeof(strides));
+	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
+	for (ArcturusIndirectCommand *cmd in commands) {
+		BOOL inherit = cmd->_inheritBuffers;
+		_pipeline = nil;
+		_indirectArgs = nil;
+		_indirectOffset = 0;
+		_vsHighest = _fsHighest = 0;
+		memset(_vsBuffers, 0, sizeof(_vsBuffers));
+		memset(_fsBuffers, 0, sizeof(_fsBuffers));
+		memset(_vsBufPtr, 0, sizeof(_vsBufPtr));
+		memset(_fsBufPtr, 0, sizeof(_fsBufPtr));
+		memset(_vsOffsets, 0, sizeof(_vsOffsets));
+		memset(_fsOffsets, 0, sizeof(_fsOffsets));
+		memset(_pass.vertex.strides, 0, sizeof(strides));
+		@try {
+			[self setRenderPipelineState:cmd->_pipeline ?: pipeline];
+			for (unsigned i = 0; i < (inherit ? nv : cmd->_highest); ++i)
+				[self setVertexBuffer:(inherit ? vs[i] : cmd->_buffers[i]) offset:(inherit ? vo[i] : cmd->_offsets[i]) atIndex:i];
+			for (unsigned i = 0; i < (inherit ? nf : cmd->_fragHighest); ++i)
+				[self setFragmentBuffer:(inherit ? fs[i] : cmd->_fragment[i]) offset:(inherit ? fo[i] : cmd->_fragOffsets[i]) atIndex:i];
+			if (inherit) memcpy(_pass.vertex.strides, strides, sizeof(strides));
+			if (cmd->_indexBuffer) {
+				[self drawIndexedPrimitives:cmd->_primitive indexCount:cmd->_count indexType:cmd->_indexType
+				    indexBuffer:cmd->_indexBuffer indexBufferOffset:cmd->_indexOffset instanceCount:cmd->_instances
+				    baseVertex:cmd->_baseVertex baseInstance:cmd->_baseInstance];
+			} else {
+				[self drawPrimitives:cmd->_primitive vertexStart:cmd->_start vertexCount:cmd->_count
+				    instanceCount:cmd->_instances baseInstance:cmd->_baseInstance];
+			}
+		} @finally {
+			[_pipeline release];
+			for (unsigned i = 0; i < _vsHighest; ++i) [_vsBuffers[i] release];
+			for (unsigned i = 0; i < _fsHighest; ++i) [_fsBuffers[i] release];
+			_pipeline = pipeline;
+			_indirectArgs = indirect;
+			_indirectOffset = offset;
+			_vsHighest = nv;
+			_fsHighest = nf;
+			memcpy(_vsBuffers, vs, sizeof(vs));
+			memcpy(_fsBuffers, fs, sizeof(fs));
+			memcpy(_vsBufPtr, vp, sizeof(vp));
+			memcpy(_fsBufPtr, fp, sizeof(fp));
+			memcpy(_vsOffsets, vo, sizeof(vo));
+			memcpy(_fsOffsets, fo, sizeof(fo));
+			memcpy(_pass.vertex.strides, strides, sizeof(strides));
+		}
+		if (arcturus_engine_cb_error(cb)[0]) return;
+		if (arcturus_engine_cb_skipped(cb, NULL) != skipped) {
+			arcturus_engine_cb_fail(cb, "a render command in an indirect command buffer was refused");
+			return;
+		}
+	}
 }
 
-- (void)executeCommandsInBuffer:(id)icb indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset
+- (void)executeCommandsInBuffer:(id)buffer indirectBuffer:(id)indirectBuffer indirectBufferOffset:(NSUInteger)offset
 {
-	(void)icb; (void)indirectBuffer; (void)indirectBufferOffset;
-	[self hakiosRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+	(void)buffer; (void)indirectBuffer; (void)offset;
+	if (!hm_icb_render) {
+		[self hakiosRefuseDraw:_cmd what:"has no indirect command buffers (the GPU reads no draw arguments here); the command buffer is failed"];
+		return;
+	}
+	arcturus_engine_cb_fail([self hakiosCb], "a GPU-selected render ICB range is not supported");
 }
 
 /*

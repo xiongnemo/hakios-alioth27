@@ -103,6 +103,25 @@ and compile options before submission. A completed request delivers its state or
 Use `metal_fps` for slow main-thread calls and `metal_phases=1` for compiler timings. Moving a callback
 off the calling thread can shorten that thread's stall even when compiling the source takes just as long.
 
+### CPU-encoded indirect command buffers on alioth
+
+`metal_icb_compute=SystemCheck` and `metal_icb_render=SystemCheck` independently
+enable fixed-range execution for one named A650 process. Both default off.
+The device continues to report the same GPU families. Request shared storage
+with options zero and create the pipeline with `supportIndirectCommandBuffers`.
+The trial accepts up to 4096 slots. It supports dispatch by threadgroups or
+threads, ordinary and indexed draws, and separate inheritance of the pipeline
+and buffer bindings. A CPU reset releases only the selected slots.
+
+The encoder takes a snapshot when the CPU calls `executeCommandsInBuffer:withRange:`.
+It skips holes, validates the range and replays the commands through the existing
+dispatch and draw paths. Recording checks run after each command. Measure the
+resulting pixels and words before drawing conclusions about performance.
+
+The buffer has no GPU address. GPU-authored commands, GPU-selected ranges, blit
+copy or reset, patches, ray tracing and dynamic strides in the ICB are outside
+this trial. Negative indexed bases still need the separate signed-base trial.
+
 ### Compile timings
 
 Use `metal_phases=1` in the boot arguments for a local diagnostic run. Each `compile phases:` line
