@@ -289,6 +289,13 @@ static TUNABLE(uint32_t, gAliothPool, "fb_alioth_pool", 0);
  * kept the kernel at a second of processor time in two; the phone ran at 85 C, its cores held at 1.2-1.5 GHz.
  */
 static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
+/*
+ * Boot-arg fb_default_direct=1: the display's default surface is made in one piece for the display controller too, as the window
+ * server's own frames are. CoreAnimation takes it as the second of its buffers once it redraws only what changed (it had refused
+ * it for its pixel format before): every other frame was then copied to the panel, 1.5 ms of a processor each, and 120 Hz fell to
+ * 107 to 113 frames a second (HZQ1 of 2026-12-28; 120 without the partial redraw, HZQ0). Off by default until it has been seen.
+ */
+static TUNABLE(uint32_t, gDefaultDirect, "fb_default_direct", 0);
 #define INTF_INTR_CLEAR         0x1c8
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
@@ -1846,7 +1853,7 @@ IOMobileFramebuffer::defaultSurface(void)
 {
 	IOLockLock(fLock);
 	if (fDefaultSurface == NULL) {
-		fDefaultSurface = MiniIOSurfaceCreateSimple(fWidth, fHeight, FOURCC('B', 'G', 'R', 'A'));
+		fDefaultSurface = MiniIOSurfaceCreateSimple(fWidth, fHeight, FOURCC('B', 'G', 'R', 'A'), gDefaultDirect == 1);
 	}
 	IOLockUnlock(fLock);
 	return fDefaultSurface;

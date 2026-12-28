@@ -1213,7 +1213,7 @@ MiniIOSurfaceDrop(MiniIOSurface * s)
 }
 
 MiniIOSurface *
-MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
+MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat, bool display)
 {
 	OSDictionary * props = OSDictionary::withCapacity(4);
 	MiniIOSurface * s = NULL;
@@ -1227,6 +1227,12 @@ MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
 	n = OSNumber::withNumber(width, 32); props->setObject("IOSurfaceWidth", n); n->release();
 	n = OSNumber::withNumber(height, 32); props->setObject("IOSurfaceHeight", n); n->release();
 	n = OSNumber::withNumber(pixelFormat, 32); props->setObject("IOSurfacePixelFormat", n); n->release();
+	if (display) {
+		OSString * region = OSString::withCString("PurpleGfxMem");
+
+		props->setObject("IOSurfaceMemoryRegion", region);
+		region->release();
+	}
 	s = surfaceCreate(props, &error);
 	props->release();
 	if (s != NULL) {

@@ -234,7 +234,8 @@ void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
-MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
+/* display: asked for as the window server asks for a frame of its own, so in one piece for the display controller if one is free */
+MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat, bool display);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /*
  * The display's size (the framebuffer driver's): the window server's surfaces of that size and BGRA are made of memory
