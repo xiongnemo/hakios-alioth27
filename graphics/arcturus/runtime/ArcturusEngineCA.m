@@ -688,6 +688,7 @@ struct hm_host_texture {
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (arcturus_engine_texture *)hakiosTexture;
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
+- (IOSurfaceRef)hakiosTraceSurface;
 - (void)hakiosShadow:(IOSurfaceRef)surface;
 - (BOOL)hakiosIsShadow;
 - (BOOL)hakiosIsTurned;
@@ -3421,6 +3422,10 @@ hm_shown(const char *name)
 	if ((at = strstr(args, "arcturus_not=")) != NULL && hm_listed(at + 13, name)) {
 		return false;
 	}
+	if (hm_camera_requested(arcturus_engine_chip_known(0x06050002u), name, args)) {
+		HM_ONCE("metal-camera: cameracaptured admitted by metal_camera=1\n");
+		return true;
+	}
 	if (strstr(args, "metal_all=1") != NULL || strstr(args, "arcturus_all=1") != NULL || hm_listed(HM_SHOWN, name)) {
 		return true;
 	}
@@ -4286,6 +4291,20 @@ hm_install_patch_setters(void)
 			    method_getImplementation(scale), method_getTypeEncoding(scale));
 }
 
+static bool hm_skip_import;
+_Static_assert((MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget |
+    MTLTextureUsagePixelFormatView) == 23, "shared shadow usage bits");
+static uint32_t hm_trace_row;
+
+static void
+hm_trace_surface_use(ArcturusTexture *texture, const char *where)
+{
+	static atomic_uint said;
+	IOSurfaceRef surface = [texture hakiosTraceSurface];
+	if (surface && IOSurfaceGetBytesPerRow(surface) == hm_trace_row && atomic_fetch_add(&said, 1) < 64)
+		hm_print("surf-row: use sid=%u as=%s row=%u\n", IOSurfaceGetID(surface), where, hm_trace_row);
+}
+
 static bool hm_apple3;
 static bool hm_nocopy;     /* metal_nocopy */
 static bool hm_ms_stencil; /* metal_ms_stencil */
@@ -4313,6 +4332,9 @@ hm_device_policy(uint32_t chip)
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
+			hm_trace_row = hm_surface_row(args);
+			hm_skip_import = hm_skip_import_requested(chip, name, args);
+			if (hm_skip_import) hm_print("surf-row: skip failed 992 imports enabled for %s\n", name);
 			hm_apple3 = hm_apple3_requested(chip, name, args);
 			arcturus_engine_compiler_apple3(hm_apple3);
 			if (hm_apple3) hm_patch_setters = hm_install_patch_setters();
@@ -6700,6 +6722,13 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 							    (unsigned long)[descriptor mipmapLevelCount], (unsigned long)[descriptor sampleCount],
 							    (unsigned long)[descriptor arrayLength]]);
 	}
+	if (hm_trace_row && IOSurfaceGetBytesPerRow(surface) == hm_trace_row) {
+		static atomic_uint said;
+		if (atomic_fetch_add(&said, 1) < 64)
+			hm_print("surf-row: import sid=%u %ux%u fmt=%u usage=%x plane=%u row=%u\n", IOSurfaceGetID(surface),
+			    (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)[descriptor pixelFormat],
+			    (unsigned)[descriptor usage], (unsigned)plane, hm_trace_row);
+	}
 	usage = [descriptor usage];
 	if (usage == MTLTextureUsageUnknown) {
 		usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
@@ -6809,6 +6838,13 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 		t = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:MTLTextureUsageShaderRead];
 		[t hakiosShadowYCbCr:surface format:[descriptor pixelFormat]];
 		return t;
+	} else if (hm_skip_import && hm_skip_import_992(IOSurfaceGetBytesPerRow(surface), IOSurfaceGetPlaneCount(surface),
+	    plane, [descriptor width], [descriptor height], [descriptor pixelFormat], [descriptor usage])) {
+		/* BoardGPU returns info.bytesPerRow unchanged for either kind of
+		 * surface. Avoid making a GPU mapping (or a client snapshot) just
+		 * to learn that a 992-byte row has a remainder of 32. */
+		texture = NULL;
+		HM_ONCE("surf-row: skipped 992 import sid=%u shadow required\n", IOSurfaceGetID(surface));
 	} else {
 		/* A surface is drawn into whatever usage its texture was asked with: CoreAnimation renders a material's
 		 * snapshot (the App Library's blurred wallpaper) into a texture it made with ShaderRead alone, and Apple's
@@ -7470,6 +7506,7 @@ HM_REFUSES_OUT_LOUD
 - (id)buffer                        { return nil; }   /* not a view of an MTLBuffer either: the memory is the texture's own */
 - (NSUInteger)bufferOffset          { return 0; }
 - (NSUInteger)bufferBytesPerRow     { return (NSUInteger)arcturus_engine_texture_bytes_per_row(_texture); }   /* the GPU's pitch */
+- (IOSurfaceRef)hakiosTraceSurface { return _iosurface ? _iosurface : [_parent hakiosTraceSurface]; }
 - (IOSurfaceRef)iosurface           { return _iosurface; }
 - (NSUInteger)iosurfacePlane        { return _iosurfacePlane; }
 /* A surface whose rows the GPU cannot take as they lie (a pitch that is not a multiple of 64 bytes: a client that chose
@@ -9368,6 +9405,7 @@ hm_shadow_target(id t, id<MTLCommandBuffer> cb)
 	if (t == nil || ![t isKindOfClass:[ArcturusTexture class]] || ![(ArcturusTexture *)t hakiosIsShadow]) {
 		return;
 	}
+	if (hm_trace_row) hm_trace_surface_use(t, "target");
 	[(ArcturusTexture *)t hakiosRefreshShadow];
 	{
 		ArcturusTexture *drawn = [(ArcturusTexture *)t retain];
@@ -11119,6 +11157,7 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 		arcturus_engine_cb_refuse(cb, why);
 		return NULL;
 	}
+	if (hm_trace_row) hm_trace_surface_use(object, what);
 	return [(ArcturusTexture *)object hakiosTexture];
 }
 
@@ -11684,6 +11723,7 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	_textures[index] = texture;
 	/* a surface read through a copy: the copy as the surface is now, and what a kernel writes back into the surface
 	 * once the command buffer is done */
+	if (hm_trace_row) hm_trace_surface_use(texture, "compute");
 	[(ArcturusTexture *)texture hakiosRefreshShadow];
 	if ([(ArcturusTexture *)texture hakiosIsShadow] && ([(ArcturusTexture *)texture usage] & MTLTextureUsageShaderWrite) != 0) {
 		ArcturusTexture *written = [(ArcturusTexture *)texture retain];
@@ -13235,6 +13275,7 @@ hm_prewarm_start(void)
 	if (vertex) {
 		_vsTexDirty = YES;
 	}
+	if (hm_trace_row) hm_trace_surface_use(texture, stage);
 	[(ArcturusTexture *)texture hakiosRefreshShadow];
 	if (texture != nil && index + 1 > *highest) {
 		*highest = (unsigned)index + 1;

@@ -276,3 +276,8 @@ clears in small planes with and without a short last tile. On A650 the trial
 The same render suite runs `apple3_high_texture_slots_keep_samplers_and_buffers_separate`,
 checking slots 16 and 30 in both stages against sampler 15 and 31 buffer descriptors, the compact
 layout's refusal, and the high-slot bounds with the A650 Apple3 trial enabled.
+The process selection tests in `graphics/arcturus/validation/fp32_probe_test.cpp` run with the
+same target. They check that `metal_camera=1` admits only cameracaptured on the A650, and
+refuse missing, malformed or repeated keys.
+The same suite checks that the IOSurface trace accepts only one bounded decimal row size.
+It also checks the 992-byte import trial against aligned pitches and multi-plane surfaces.

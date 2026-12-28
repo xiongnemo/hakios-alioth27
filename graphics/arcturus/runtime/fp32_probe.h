@@ -92,6 +92,53 @@ hm_readonly_requested(const char *name, const char *args)
 	       value && strlen(name) == length && !memcmp(value, name, length);
 }
 
+/* Shown at device enumeration, before a kernel GPU client exists. The
+ * general exclusion lists in hm_shown still take precedence. */
+static inline bool
+hm_camera_requested(bool a650, const char *name, const char *args)
+{
+	const char *value;
+	size_t length;
+	return a650 && name && !strcmp(name, "cameracaptured") &&
+	       hm_device_option(args, "metal_camera", &value, &length) && length == 1 && value[0] == '1';
+}
+
+/* Match MiniIOSurface's row selector, in decimal bytes. A zero row
+ * would match an absent option so the caller always checks it first. */
+static inline uint32_t
+hm_surface_row(const char *args)
+{
+	const char *value;
+	size_t length;
+	uint32_t row = 0;
+	if (!hm_device_option(args, "surf_row", &value, &length) || !value || *value == '0') return 0;
+	for (size_t i = 0; i < length; i++) {
+		if (value[i] < '0' || value[i] > '9') return 0;
+		row = row * 10 + (unsigned)(value[i] - '0');
+		if (row > 16384u * 16) return 0;
+	}
+	return row;
+}
+
+/* The K40 trial only skips imports that wrapSurface would reject for
+ * pitch alone. Keep all the usual shadow and write-back requirements. */
+static inline bool
+hm_skip_import_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *value;
+	size_t length;
+	return chip == 0x06050002u && name && !strcmp(name, "backboardd") &&
+	       hm_device_option(args, "metal_skip_import", &value, &length) && value &&
+	       length == strlen(name) && !memcmp(name, value, length);
+}
+
+static inline bool
+hm_skip_import_992(size_t row, size_t planes, size_t plane, size_t width, size_t height, size_t format, size_t usage)
+{
+	return row == 992 && planes <= 1 && !plane && width && height && format != 500 && format != 540 &&
+	       !(usage & ~(size_t)(1 | 2 | 4 | 16)); /* read, write, render target or pixel format view */
+}
+
 /* Opt in one process for independent Apple3 tests. No family claim, no wildcards. */
 static inline bool
 hm_apple3_requested(uint32_t chip, const char *name, const char *args)

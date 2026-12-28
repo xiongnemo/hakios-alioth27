@@ -286,3 +286,51 @@ TEST(gmem_heavy_distinguishes_the_compositors_normal_bits_from_an_override) {
     CHECK(!hm_gmem_heavy_armed("backboardd", true, true, 0x0c000280u));  // canary
     CHECK(!hm_gmem_heavy_armed("Window", true, true, 640u));
 }
+
+TEST(camera_visibility_is_an_exact_opt_in_at_enumeration) {
+    const char* who = "cameracaptured";
+    const char* on = "metal_procs=SystemCheck\tmetal_camera=1 gpu=1";
+    CHECK(hm_camera_requested(true, who, on));
+    CHECK(!hm_camera_requested(false, who, on));
+    CHECK(!hm_camera_requested(true, nullptr, on));
+    CHECK(!hm_camera_requested(true, who, nullptr));
+    for (const char* other : {"", "Camera", "cameracaptured2", "cameracapture", "mediaserverd", "backboardd"})
+        CHECK(!hm_camera_requested(true, other, on));
+    for (const char* bad : {"", "metal_camera", "metal_camera=", "metal_camera=0", "metal_camera=10", "metal_camera=1x",
+                            "xmetal_camera=1", "key=metal_camera=1", "metal_camera=1 metal_camera=1", "metal_camera=1 metal_camera=0"})
+        CHECK(!hm_camera_requested(true, who, bad));
+}
+
+TEST(surface_row_selector_requires_a_unique_bounded_decimal_pitch) {
+    CHECK_EQ(hm_surface_row("surf_row=992"), 992u);
+    CHECK_EQ(hm_surface_row("gpu=1 surf_row=262144\tmetal=1"), 262144u);
+    CHECK_EQ(hm_surface_row(nullptr), 0u);
+    for (const char* bad : {"", "surf_row", "surf_row=", "surf_row=0", "surf_row=0992", "surf_row=262145",
+                            "xsurf_row=992", "surf_row=992m", "surf_row=992 surf_row=992", "surf_row=4294968288"})
+        CHECK_EQ(hm_surface_row(bad), 0u);
+}
+
+TEST(skip_failed_import_leaves_eligible_pitches_and_planes_alone) {
+    constexpr uint32_t chip = 0x06050002u;
+    const char* who = "backboardd";
+    const char* on = "gpu=1 metal_skip_import=backboardd surf_row=992";
+    CHECK(hm_skip_import_requested(chip, who, on));
+    CHECK(!hm_skip_import_requested(0x06030500u, who, on));
+    CHECK(!hm_skip_import_requested(chip, nullptr, on));
+    CHECK(!hm_skip_import_requested(chip, "SpringBoard", on));
+    for (const char* bad : {"", "metal_skip_import=1", "metal_skip_import", "metal_skip_import=backboardd,Other",
+                            "metal_skip_import=backboardd metal_skip_import=0", "metal_skip_import=backboardd2"})
+        CHECK(!hm_skip_import_requested(chip, who, bad));
+    for (unsigned u : {0u, 1u, 2u, 4u, 16u, 23u}) {
+        CHECK(hm_skip_import_992(992, 0, 0, 248, 64, 80, u));
+        CHECK(hm_skip_import_992(992, 1, 0, 992, 64, 10, u));
+        for (unsigned pitch : {0u, 64u, 960u, 1024u, 4512u})
+            CHECK(!hm_skip_import_992(pitch, 0, 0, 248, 64, 80, u));
+    }
+    CHECK(!hm_skip_import_992(992, 2, 0, 248, 64, 80, 1));
+    CHECK(!hm_skip_import_992(992, 1, 1, 248, 64, 80, 1));
+    CHECK(!hm_skip_import_992(992, 0, 0, 0, 64, 80, 1));
+    CHECK(!hm_skip_import_992(992, 0, 0, 248, 64, 80, 8));
+    CHECK(!hm_skip_import_992(992, 0, 0, 248, 64, 500, 1));
+    CHECK(!hm_skip_import_992(992, 0, 0, 248, 64, 540, 1));
+}
