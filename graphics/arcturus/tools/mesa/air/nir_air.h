@@ -652,6 +652,9 @@ struct air_to_nir_options {
    /* Keep independent, non-escaping small arrays addressable by ir3. */
    bool split_locals;
 
+   /* Enable the wide integer operations implemented by the Apple3 trial. */
+   bool apple3;
+
    /* One complete scope per linked function, in linked[] order. An empty
     * scope supplies nothing. NULL keeps the legacy shared entry-point scope.
     */

@@ -3995,6 +3995,7 @@ hm_device_policy(uint32_t chip)
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		if (chip == 0x06050002u) {
 			hm_apple3 = hm_apple3_requested(chip, name, args);
+			arcturus_engine_compiler_apple3(hm_apple3);
 			if (hm_apple3) hm_print("metal-apple3: enabled for %s (family unchanged)\n", name);
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");

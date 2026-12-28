@@ -1368,6 +1368,50 @@ TEST(compiler_workgroup_barrier_keeps_room_for_an_indexed_local) {
     if (ARCTURUS_ENGINE_CHIP == 650) CHECK(k->kernel.pvtmemSize >= 32 * 4);
 }
 
+// The four per-process combinations share the cache directory. A process
+// must neither use a peer's kernel nor unlink it at its next prune.
+TEST(compiler_apple3_isolates_cache_generations_including_split_locals) {
+    if (!hasCompiler()) return;
+    char dir[] = "/tmp/arcturus-engine-apple3-XXXXXX";
+    if (!mkdtemp(dir)) {
+        CHECK(false);
+        return;
+    }
+    const char* keys[] = {"ARCTURUS_ENGINE_SPLIT_LOCALS", "ARCTURUS_ENGINE_CACHE"};
+    std::string saved[2];
+    bool had[2] = {};
+    for (unsigned i = 0; i < 2; ++i) {
+        if (auto* value = getenv(keys[i])) {
+            saved[i] = value;
+            had[i] = true;
+        }
+    }
+    const bool savedMode = compilerSetApple3(false);
+    setenv(keys[1], dir, 1);
+    std::string names[4];
+    uint32_t generations[4] = {};
+    for (unsigned i = 0; i < 4; ++i) {
+        compilerSetApple3(i & 1);
+        setenv(keys[0], i & 2 ? "1" : "0", 1);
+        generations[i] = stageCacheGen();
+        for (unsigned j = 0; j < i; ++j) CHECK(generations[i] != generations[j]);
+        char basename[40];
+        snprintf(basename, sizeof(basename), "/%08x-peertest.kernel", generations[i]);
+        names[i] = std::string(dir) + basename;
+        FILE* file = fopen(names[i].c_str(), "wb");
+        CHECK(file);
+        if (file) fclose(file);
+    }
+    CHECK_EQ(stageCachePrune(), 0u);
+    for (const auto& path : names) CHECK_EQ(remove(path.c_str()), 0);
+    CHECK_EQ(rmdir(dir), 0);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (had[i]) setenv(keys[i], saved[i].c_str(), 1);
+        else unsetenv(keys[i]);
+    }
+    compilerSetApple3(savedMode);
+}
+
 TEST(compiler_narrow_count_id) {
     if (hasCompiler()) checkAirKernel("narrow_count_id");
 }

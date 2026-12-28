@@ -1701,6 +1701,7 @@ const char* arcturus_engine_compiler_build(void) { return compilerBuild(); }
 unsigned arcturus_engine_cache_prune(void) { return stageCachePrune(); }
 unsigned arcturus_engine_cache_generation(void) { return stageCacheGen(); }
 
+void arcturus_engine_compiler_apple3(int enabled) { compilerSetApple3(enabled != 0); }
 int arcturus_engine_compiler_probe(unsigned mask, unsigned* ir3Flags) { return compilerProbe(mask, ir3Flags); }
 
 void arcturus_engine_program_fragment_info(arcturus_engine_program* p, char* out, size_t size) {

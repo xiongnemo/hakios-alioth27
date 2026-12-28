@@ -410,6 +410,7 @@ unsigned arcturus_engine_cache_prune(void);
 unsigned arcturus_engine_cache_generation(void);
 /* Process-local diagnostic. A zero mask requests the unmodified compiler. */
 int arcturus_engine_compiler_probe(unsigned mask, unsigned *ir3_flags);
+void arcturus_engine_compiler_apple3(int enabled);
 void arcturus_engine_program_fragment_info(arcturus_engine_program *program, char *out, size_t size);
 /* Which of the LENGTH bytes of the fragment function's constant buffer at [[buffer(BINDING)]] its control flow depends on
  * (compiler.hpp: knownBufferControlBytes): MASK gets LENGTH bytes, 1 where so. 0, or -1 with the reason. */

@@ -121,6 +121,9 @@ bool hasCompiler();
 // Set once at device creation, before the first compilation or cache lookup.
 bool compilerProbe(unsigned mask, unsigned* ir3Flags);
 
+// Select once, before any compile, cache warmup or prune. Return the old mode for host tests.
+bool compilerSetApple3(bool enabled);
+
 // A function constant's value as the pipeline supplies it (MTLFunctionConstantValues): INDEX is the module's
 // [[function_constant(n)]], BITS the value as the bits of its type -- a bool 0 or 1, an integer or a float its own bits
 // in the low end, a vector's component i at bit i * its width (nir_air.h: air_constant_value). A constant not supplied

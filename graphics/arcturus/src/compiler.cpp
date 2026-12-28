@@ -37,6 +37,9 @@ thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
 }
 
 void (*stageLookedUp)() = nullptr;
+static std::atomic<bool> apple3Trial{false};
+bool compilerSetApple3(bool enabled) { return apple3Trial.exchange(enabled); }
+
 static std::atomic<PhaseLog> phaseLog{nullptr};
 void setPhaseLog(PhaseLog sink) { phaseLog.store(sink); }
 
@@ -723,6 +726,9 @@ static void lowerBarrierArrays(nir_shader* nir, const ir3_compiler* compiler) {
 // Keep this opt-in per process. The ordinary variant keeps its existing
 // keys, including seeds prepared for the system compositor.
 constexpr uint32_t kSplitLocalsTag = 0x53504c36u;
+constexpr uint32_t kApple3Tag = 0x41503336u;
+bool apple3() { return apple3Trial.load(); }
+
 bool splitLocals() {
     const char* flag = getenv("ARCTURUS_ENGINE_SPLIT_LOCALS");
     return flag && strcmp(flag, "1") == 0 && !(probe().mask & 0x20u) && getenv("ARCTURUS_ENGINE_KEEP_SCRATCH") == nullptr;
@@ -780,6 +786,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         });
         key ^= size;
         if (splitLocals()) key ^= kSplitLocalsTag;
+        if (apple3()) key ^= kApple3Tag;
         key ^= probe().mask << 1;
         translatedAgain(key, t);
     }
@@ -819,6 +826,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         air_to_nir_options options{};
         options.split_grid = splitGrid;
         options.split_locals = splitLocals();
+        options.apple3 = apple3();
         options.constants = constants;
         options.num_constants = numConstants;
         air_stage_in stageIn{};
@@ -1852,10 +1860,11 @@ static uint32_t stageCacheGeneration() {
         return h | 1u;
     }();
     // Also isolates kernel, fold and read-only seed lookups.
-    // Both normal generations are odd. The 8 probe bits keep that
-    // invariant and cannot alias the split-locals tag.
-    static_assert(kSplitLocalsTag > (255u << 1));
-    return (splitLocals() ? g ^ kSplitLocalsTag : g) ^ (probe().mask << 1);
+    // All four normal generations are odd and distinct even with the 8 probe bits.
+    static_assert(((kSplitLocalsTag | kApple3Tag) & 1u) == 0);
+    static_assert(kSplitLocalsTag > (255u << 1) && kApple3Tag > (255u << 1) &&
+                  (kSplitLocalsTag ^ kApple3Tag) > (255u << 1));
+    return g ^ (splitLocals() ? kSplitLocalsTag : 0u) ^ (apple3() ? kApple3Tag : 0u) ^ (probe().mask << 1);
 }
 
 // The file name of a stage in the cache (no directory), "" when no cache is configured: the writable directory
@@ -2147,17 +2156,20 @@ unsigned stageCachePrune() {
     if (dir == nullptr || dir[0] == 0) return 0;
     DIR* d = opendir(dir);
     if (d == nullptr) return 0;
-    // Processes with and without split locals share this directory.
-    char mine[16], peer[16];
+    // Processes with independent split-locals and Apple3 selections share this directory.
+    char keep[4][10];
     const uint32_t generation = stageCacheGeneration();
-    snprintf(mine, sizeof(mine), "%08x-", generation);
-    snprintf(peer, sizeof(peer), "%08x-", generation ^ kSplitLocalsTag);
+    for (unsigned i = 0; i < 4; ++i)
+        snprintf(keep[i], sizeof(keep[i]), "%08x-", generation ^ (i & 1 ? kSplitLocalsTag : 0u) ^ (i & 2 ? kApple3Tag : 0u));
     unsigned gone = 0;
     while (struct dirent* e = readdir(d)) {
         const size_t n = strlen(e->d_name);
         const bool isCacheFile = (n >= 6 && strcmp(e->d_name + n - 6, ".stage") == 0) ||
                                  (n >= 7 && strcmp(e->d_name + n - 7, ".kernel") == 0);
-        if (!isCacheFile || strncmp(e->d_name, mine, 9) == 0 || strncmp(e->d_name, peer, 9) == 0) continue;
+        if (!isCacheFile) continue;
+        bool current = false;
+        for (const auto& prefix : keep) current |= strncmp(e->d_name, prefix, 9) == 0;
+        if (current) continue;
         const std::string path = std::string(dir) + "/" + e->d_name;
         if (unlink(path.c_str()) == 0) gone++;
     }
