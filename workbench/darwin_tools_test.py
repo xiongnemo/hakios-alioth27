@@ -401,12 +401,37 @@ class Jobs(unittest.TestCase):
             program.parent.mkdir(parents=True, exist_ok=True)
             program.write_bytes(b'')
 
-    def jobs(self, *labels, rest=False):
+    def jobs(self, *labels, rest=False, first_unlock=False):
         out = self.dir / 'jobs'
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin')}       # (no DARWIN_FW, ALLOW or OSLOG of this shell's)
+        if first_unlock:
+            env['REPLICATOR_FIRST_UNLOCK'] = '1'
         subprocess.run([sys.executable, str(self.MKJOBS), *(['--rest'] if rest else []), str(self.dir / 'rootfs'),
                         str(out), *labels], env=env, check=True, stdout=subprocess.DEVNULL)
         return {p.stem: plistlib.loads(p.read_bytes()) for p in out.glob('*.plist')}
+
+    def test_replicator_first_unlock(self):
+        label = 'com.apple.replicatord'
+        stream = 'com.apple.notifyd.matching'
+        first = {'Notification': 'com.apple.mobile.keybagd.first_unlock'}
+        entry = dict(self.KEPT, Label=label, RunAtLoad=True,
+                     LaunchEvents={stream: {'keybag-first-unlock': first, 'other': {}}, 'unrelated': {}})
+        path = self.dir / 'rootfs/System/Library/LaunchDaemons' / (label + '.plist')
+        path.write_bytes(plistlib.dumps(entry))
+        normal = self.jobs(rest=True)
+        self.assertNotIn('LaunchEvents', normal[label])
+        self.assertNotIn('RunAtLoad', normal[label])
+        self.assertNotIn('KeepAlive', normal[label])
+        normal[label]['LaunchEvents'] = {stream: {'keybag-first-unlock': first}}
+        self.assertEqual(self.jobs(rest=True, first_unlock=True), normal)
+        first['Notification'] = 'something.else'
+        path.write_bytes(plistlib.dumps(entry))
+        for labels in [(), (label,)]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.jobs(*labels, rest=True, first_unlock=True)
+        path.unlink()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.jobs(rest=True, first_unlock=True)
 
     def check_fairplayd(self, job):
         self.assertIs(job['KeepAlive'], False)

@@ -3,6 +3,9 @@
 
 usage: mkjobs.py [--rest] [--root-volume LISTING] DARWIN_ROOTFS DEST_DIR label...
 
+REPLICATOR_FIRST_UNLOCK=1 with --rest retains only the stock first-unlock launch
+event of the on-demand replicatord. This is an image experiment, off by default.
+
 For every label, DARWIN_ROOTFS/System/Library/LaunchDaemons/<label>.plist is copied to DEST_DIR with
 its standard error sent to the console, which is where a daemon's last words are read (there
 is no log viewer or crash reporter yet). For the jobs named in the environment variable OSLOG
@@ -315,6 +318,11 @@ def quiet_fairplayd(label, job):
 
 
 angels = f'{src_root}/System/Library/LaunchAngels'
+replicator = 'com.apple.replicatord'
+first_unlock = os.environ.get('REPLICATOR_FIRST_UNLOCK') == '1'
+if first_unlock and (not rest or replicator in labels):
+    sys.exit('REPLICATOR_FIRST_UNLOCK needs replicatord in the --rest group')
+event_kept = False
 os.makedirs(dest, exist_ok=True)
 for label in labels:
     with open(f'{src}/{label}.plist', 'rb') as f:
@@ -374,9 +382,20 @@ if rest:
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
         if not job.get('MachServices') or not present(program):
             continue
+        events = job.get('LaunchEvents')
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
                     'QueueDirectories', 'StartOnMount', 'LaunchEvents', '_Conclave', '_LimitLoadToDeviceTree'):
             job.pop(key, None)
+        if first_unlock and label == replicator:
+            # Do not synthesize a notification or copy back the other triggers.
+            stream = 'com.apple.notifyd.matching'
+            event_name = 'keybag-first-unlock'
+            event = (events or {}).get(stream, {}).get(event_name)
+            if (job.get('Label') != replicator or event_kept or
+                    event != {'Notification': 'com.apple.mobile.keybagd.first_unlock'}):
+                sys.exit('unexpected replicatord first-unlock entry')
+            job['LaunchEvents'] = {stream: {event_name: event}}
+            event_kept = True
         job['StandardErrorPath'] = '/dev/console'
         job['StandardOutPath'] = '/dev/console'
         # One experiment at a time, carried to every job because the thing being measured is what
@@ -395,4 +414,9 @@ if rest:
         with open(f'{dest}/{name}', 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
         count += 1
-    print(f'  ... and {count} more jobs, started on demand only')
+    if first_unlock:
+        if not event_kept:
+            sys.exit('no eligible replicatord job for REPLICATOR_FIRST_UNLOCK')
+        print(f'  ... and {count} more jobs, replicatord also on first unlock')
+    else:
+        print(f'  ... and {count} more jobs, started on demand only')
