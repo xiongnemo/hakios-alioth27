@@ -213,6 +213,19 @@ jobs:
           QEMU_BOOT_LOGS=$XNUDEPS workbench/qemu_boot_test.sh "$XNU_SRC/BUILD/obj/mach.development.bcm2837" | tee "$RUNNER_TEMP/qemu_boot_test.log" || true
           grep -q '^ok   no panic$' "$RUNNER_TEMP/qemu_boot_test.log"
           ! grep '^FAIL' "$RUNNER_TEMP/qemu_boot_test.log" | grep -v '^FAIL its second processor joins it$'
+      - name: The kernel started with more than 8 GB of memory (QEMU, 12 GB)
+        # (a loader of its own that gives the kernel the whole block, up to 11 GB. A kernel whose bootstrap page tables
+        # do not cover it says nothing at all after "jumping to")
+        timeout-minutes: 10
+        run: |
+          cp arch/arm64/boot/loader.efi "$RUNNER_TEMP/loader.keep"
+          LOADER_CFLAGS=-DMAX_MEM_SIZE=0x2C0000000ULL arch/arm64/boot/build.sh
+          QEMU_MEMORY=12G tools/qemu-kernel.sh --seconds 240 --no-devices --log "$RUNNER_TEMP/big.log" \
+            "$XNU_SRC/BUILD/obj/mach.development.bcm2837" || true
+          cp "$RUNNER_TEMP/loader.keep" arch/arm64/boot/loader.efi
+          grep -a -E 'phys window|vm_page_bootstrap|kmem: |Waiting on|panic' "$RUNNER_TEMP/big.log" | cut -c1-200
+          grep -a -q -E 'phys window [0-9a-f]+ size 2[0-9a-f]{8},' "$RUNNER_TEMP/big.log"
+          grep -a -q 'Waiting on <dict' "$RUNNER_TEMP/big.log"
       # (a kernel that failed a test in QEMU is kept as well, to look into it: the run is a failure all the same)
       - name: The artifact
         if: success() || failure()
