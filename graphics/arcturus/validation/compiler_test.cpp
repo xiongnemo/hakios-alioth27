@@ -738,6 +738,36 @@ TEST(compiler_depth_compare_instructions_and_constexpr_samplers) {
     compilerSetApple3(saved);
 }
 
+TEST(compiler_depth_gather_compare_returns_four_lanes) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("tri_gather_shadow_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const bool saved = compilerSetApple3(false);
+    std::string why;
+    CHECK(!compileStage(bc.data(), bc.size(), &why));
+    CHECK(why.find("gather_compare") != std::string::npos);
+    compilerSetApple3(true);
+    auto s = compileStage(bc.data(), bc.size(), &why);
+    CHECK(s != nullptr);
+    if (!s) {
+        std::printf("       tri_gather_shadow_fs: %s\n", why.c_str());
+    } else {
+        CHECK_EQ(s->stage.k.samplerMask, 1u);
+        // Ordinary 2D, 2D array with an offset, cube, cube array. All four
+        // compare results must reach the target even for a one-channel depth map.
+        const char* ops[] = {"gather4r.s ", "gather4r.a.o.s ", "gather4r.3d.s ", "gather4r.3d.a.s "};
+        for (unsigned i = 0; i < 4; ++i) {
+            const size_t at = s->listing.find(std::string(ops[i]) + "(f32)(xyzw)");
+            CHECK(at != std::string::npos);
+            if (at == std::string::npos) continue;
+            const auto op = s->listing.substr(at, s->listing.find('\n', at) - at);
+            CHECK(op.find("s#0, t#" + std::to_string(i)) != std::string::npos);
+        }
+    }
+    compilerSetApple3(saved);
+}
+
 // The four render stages compiled in-process against the fixtures the patched ir3_compiler wrote: the same words, the
 // same tables, the same regids -- the fixture writer and compileStage run the same passes in the same order (turnip's)
 TEST(compiler_matches_the_stage_fixtures) {

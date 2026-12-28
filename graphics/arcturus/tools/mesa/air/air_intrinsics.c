@@ -2638,19 +2638,40 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                        n->part[0]);
    if (t.is_buffer)
       return air_error(c, "intrinsic: air.%s (texture buffers, not yet)", n->part[0]);
-   /* A comparison belongs to a depth texture and to a sample: Apple's header declares
-    * sample_compare and gather_compare on depth2d and depth2d_array and on nothing
-    * else, so a name claiming either of the other two shapes is a misparse and not a
-    * gap. Said by name rather than translated into a plausible instruction.
-    */
    if (t.compare && !t.depth)
       return air_error(c, "intrinsic: air.%s (a comparison of a colour texture, which "
                           "Metal declares on depth textures only)", n->part[0]);
-   if (t.compare && !strcmp(t.op, "gather"))
-      return air_error(c, "intrinsic: air.%s (gather_compare: four comparisons in one "
-                          "instruction, which nothing measured here attests -- no module "
-                          "of the 456 and none of Resident Evil 4's 7 879 calls one -- so "
-                          "there is nothing to check an answer against)", n->part[0]);
+   const bool gather_compare = t.compare && !strcmp(t.op, "gather");
+   if (gather_compare) {
+      if (!c->options || !c->options->apple3)
+         return air_error(c, "intrinsic: air.%s (gather_compare requires the Apple3 trial)", n->part[0]);
+
+      /* The depth forms in metal_texture: (tex, sampler, AIR aspect,
+       * coord, [layer,] reference, [has_offset, offset,] flags). No colour
+       * component selector. Check before reading flags or constructing a
+       * NIR instruction with the wrong type. Operand zero is the callee. */
+      const unsigned ref = 5 + t.is_array;
+      const unsigned flags = ref + (t.no_offset ? 1 : 3);
+      const struct air_type *out = in->base.type;
+      if (out->kind == AIR_TYPE_STRUCT && out->num_members)
+         out = out->members[0];
+      if (t.is_ms || (t.dim != GLSL_SAMPLER_DIM_2D && t.dim != GLSL_SAMPLER_DIM_CUBE) ||
+          in->num_operands != flags + 1 || out->kind != AIR_TYPE_VECTOR || out->count != 4 ||
+          out->elem->kind != AIR_TYPE_FLOAT || in->operands[ref]->type->kind != AIR_TYPE_FLOAT ||
+          in->operands[4]->type->kind != AIR_TYPE_VECTOR ||
+          in->operands[4]->type->count != (t.no_offset ? 3u : 2u) ||
+          in->operands[4]->type->elem->kind != AIR_TYPE_FLOAT ||
+          (t.is_array && (in->operands[5]->type->kind != AIR_TYPE_INT ||
+                          in->operands[5]->type->bits != 32)) ||
+          in->operands[flags]->type->kind != AIR_TYPE_INT || in->operands[flags]->type->bits != 32)
+         return air_error(c, "intrinsic: air.%s with an unknown depth gather signature", n->part[0]);
+      if (!t.no_offset) {
+         const struct air_type *off = in->operands[ref + 2]->type;
+         if (off->kind != AIR_TYPE_VECTOR || off->count != 2 ||
+             off->elem->kind != AIR_TYPE_INT || off->elem->bits != 32)
+            return air_error(c, "intrinsic: air.%s needs a two-component texel offset", n->part[0]);
+      }
+   }
    /* Only a sample has a gradient form -- Apple's header has
     * __metal_sample_*_t_grad and no gather, read or write counterpart -- and a
     * name that claimed one would be read by the sample branch's rules below,
@@ -3070,12 +3091,16 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * accident; this says what the operation is.
     */
    tex_instr->is_shadow = t.compare;
-   tex_instr->is_new_style_shadow = t.compare;
+   /* A depth gather compares once per tap and returns all four values.
+    * NIR's single-component shadow result would throw away three. */
+   tex_instr->is_new_style_shadow = t.compare && !gather_compare;
    tex_instr->dest_type = dest_type;
    tex_instr->coord_components = ncoord;
    tex_instr->texture_index = tex.binding;
    tex_instr->sampler_index = have_sampler ? samp.binding : 0;
-   if (op == nir_texop_tg4) {
+   if (gather_compare) {
+      tex_instr->component = 0;
+   } else if (op == nir_texop_tg4) {
       uint64_t component;
       if (!tex_flag(c, in, arg, &component))
          return false;
