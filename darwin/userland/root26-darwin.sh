@@ -11,6 +11,8 @@
 # (the RAM part of a boot whose system image is on the flash).
 # JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
 # APPCHECK=1 includes a read-only registry metadata probe. It is never run automatically.
+# INSTALL27_SOURCE=PATH adds one private, unchanged app to the 24B119 test kit.
+# RC_JOBS=darwin/userland/rc.jobs.install27 runs its opt-in, one-shot OS install check.
 # SLPI_FW_DIR points at a private alioth split image. SLPI_REGISTRY=1 includes its sensor tree.
 # SHARE=1: an image that is going to somebody else, without the Wi-Fi network and this machine's ssh keys.
 # (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
@@ -114,6 +116,20 @@ for f in ${EXTRA_BIN:-}; do
 	chmod 755 "$T/bin/$(basename "$f")"
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
+if [ -n "${INSTALL27_SOURCE:-}" ]; then
+	if [ "${SHARE:-0}" != 0 ]; then
+		echo 'INSTALL27_SOURCE is private, not for distributed images' >&2
+		exit 1
+	fi
+	(
+		plan=$(mktemp -d "$OBJ/install27.XXXXXX")
+		trap 'rm -f "$plan/install27_input.h"; rmdir "$plan"' EXIT
+		python3 -IB "$RN/userland/install27.py" "$INSTALL27_SOURCE" "$T/share/install27.ipa" "$plan/install27_input.h"
+		chmod 644 "$T/share/install27.ipa"
+		$DYN -fobjc-arc -I"$plan" -o "$T/bin/ipainstall" "$RN/userland/ipainstall.m" -framework Foundation -lobjc
+		pac_strip "$T/bin/ipainstall"
+	)
+fi
 if [ "${APPCHECK:-0}" = 1 ]; then
 	$DYN -o "$OBJ/appcheck" "$US/src/appcheck.c" -lobjc
 	pac_strip "$OBJ/appcheck"
