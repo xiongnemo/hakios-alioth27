@@ -41,11 +41,29 @@ struct alioth_gpu_load {
 
 struct alioth_gpu_policy {
 	unsigned mode, max_level, ceiling, target;
+	int32_t warmer;         /* tenths of a degree on top of the three limits (adreno_hot=); 0: the trial's */
 	bool sampled, locked;
 	uint64_t last_ms, sample_ms;
 	uint64_t frame_ms;      /* last slow compositor submission, 0 before the first */
 	unsigned idle_ms, low_ms, cool_ms;
 };
+
+static inline int32_t
+alioth_gpu_policy_limit(const struct alioth_gpu_policy *p, int32_t limit)
+{
+	return limit + p->warmer;
+}
+
+/* The trip in whole degrees, 60 to 80, and the clear and the stop with it. Before the first step only. */
+static inline bool
+alioth_gpu_policy_warmer(struct alioth_gpu_policy *p, uint32_t trip)
+{
+	if (!p || p->mode == ALIOTH_GPU_OFF || p->sampled || p->locked || trip < ALIOTH_GPU_POLICY_TRIP / 10 || trip > 80) {
+		return false;
+	}
+	p->warmer = (int32_t)trip * 10 - ALIOTH_GPU_POLICY_TRIP;
+	return true;
+}
 
 /* The exact speed bin and ordered voltage levels used by this board. A
  * missing switch, incompatible table or invalid cap never starts voting. */
@@ -134,9 +152,10 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 	/* At the floor both GPU channels read about 35..44 C. The CPU can
 	 * already be much hotter under load. Give the GPU its own conservative
 	 * 60 C trip, 5 C of hysteresis and a hard 70 C stop independent of
-	 * CPU throttling. These are trial limits, not silicon ratings. */
+	 * CPU throttling. These are trial limits, not silicon ratings: the
+	 * vendor's kernels act from 85 to 95 C. adreno_hot= moves all three. */
 	const int32_t hot = th_hottest(s->tenths, 2);
-	if (hot >= ALIOTH_GPU_POLICY_STOP) {
+	if (hot >= alioth_gpu_policy_limit(p, ALIOTH_GPU_POLICY_STOP)) {
 		return alioth_gpu_policy_fail(p);
 	}
 	const unsigned elapsed = p->sampled ? (unsigned)(now_ms - p->last_ms) : 0;
@@ -144,7 +163,7 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 	 * immediate boost or thermal cut. Never count an interval twice. */
 	bool touch = p->mode == ALIOTH_GPU_LOAD && load->touch;
 	bool frame = p->mode == ALIOTH_GPU_LOAD && load->frame;
-	if (p->sampled && elapsed < ALIOTH_GPU_PERIOD_MS && hot < ALIOTH_GPU_POLICY_TRIP &&
+	if (p->sampled && elapsed < ALIOTH_GPU_PERIOD_MS && hot < alioth_gpu_policy_limit(p, ALIOTH_GPU_POLICY_TRIP) &&
 	    (!(touch || frame) || !elapsed || confirmed == p->ceiling)) {
 		return confirmed;
 	}
@@ -155,10 +174,10 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 	p->last_ms = now_ms;
 	p->sample_ms = s->time_ms;
 
-	if (hot >= ALIOTH_GPU_POLICY_TRIP) {
+	if (hot >= alioth_gpu_policy_limit(p, ALIOTH_GPU_POLICY_TRIP)) {
 		p->ceiling = confirmed > 1 ? confirmed - 1 : 1;
 		p->cool_ms = 0;
-	} else if (hot > ALIOTH_GPU_POLICY_CLEAR) {
+	} else if (hot > alioth_gpu_policy_limit(p, ALIOTH_GPU_POLICY_CLEAR)) {
 		/* Never promote into a warm band, including on the first tick. */
 		p->ceiling = confirmed;
 		p->cool_ms = 0;
@@ -176,7 +195,7 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 		 * timestamps cannot make a whole interval of pending work idle.
 		 * Sustained light work drops one row, 100 ms idle goes to 1. */
 		want = confirmed;
-		if (elapsed && frame && hot <= ALIOTH_GPU_POLICY_CLEAR) {
+		if (elapsed && frame && hot <= alioth_gpu_policy_limit(p, ALIOTH_GPU_POLICY_CLEAR)) {
 			p->frame_ms = now_ms;
 		}
 		/* Skip intermediate votes only for a fresh, qualifying job.

@@ -106,6 +106,12 @@ alioth_runtime_start(const struct hakios_board *b)
 		    mode, cap, speed_bin);
 		return;
 	}
+	/* Boot-arg adreno_hot=N: the GPU's speed is held back from N degrees on (60 to 80, default 60), not raised above N - 5,
+	 * and stays at the lowest after N + 10. */
+	uint32_t trip = 0;
+	if (PE_parse_boot_argn("adreno_hot", &trip, sizeof(trip))) {
+		printf("alioth-dvfs: adreno_hot=%u %s\n", trip, alioth_gpu_policy_warmer(&dvfs.policy, trip) ? "taken" : "refused (60 to 80)");
+	}
 	dvfs.touch_enabled = mode == ALIOTH_GPU_LOAD && alioth_runtime_touch_requested();
 	alioth_frame_enabled = mode == ALIOTH_GPU_LOAD && gpu_exact && alioth_runtime_frame_requested();
 	dvfs.frame_top = alioth_frame_enabled && alioth_runtime_frame_top();
@@ -476,8 +482,8 @@ rest_policy_temperature(void)
 	int32_t pair[2];
 	if (hakios_alioth_gpu_tenths(pair) != 3) return false;
 	int32_t hot = th_hottest(pair, 2);
-	if (hot > ALIOTH_GPU_POLICY_CLEAR && dvfs.policy.mode) dvfs.policy.ceiling = 1;
-	return hot < ALIOTH_GPU_POLICY_STOP;
+	if (hot > alioth_gpu_policy_limit(&dvfs.policy, ALIOTH_GPU_POLICY_CLEAR) && dvfs.policy.mode) dvfs.policy.ceiling = 1;
+	return hot < alioth_gpu_policy_limit(&dvfs.policy, ALIOTH_GPU_POLICY_STOP);
 }
 
 /* A failed readback, unknown queue or unsuccessful wake cannot be
@@ -641,8 +647,8 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 	if (dvfs.resumed && ms == policy->sample_ms && valid == 3 &&
 	    dvfs.confirmed == 1 && policy->target == 1) {
 		int32_t hot = th_hottest(pair, 2);
-		if (hot < ALIOTH_GPU_POLICY_STOP) {
-			if (hot > ALIOTH_GPU_POLICY_CLEAR) policy->ceiling = 1;
+		if (hot < alioth_gpu_policy_limit(policy, ALIOTH_GPU_POLICY_STOP)) {
+			if (hot > alioth_gpu_policy_limit(policy, ALIOTH_GPU_POLICY_CLEAR)) policy->ceiling = 1;
 			return;
 		}
 	}

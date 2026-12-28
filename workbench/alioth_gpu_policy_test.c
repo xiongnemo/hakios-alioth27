@@ -294,6 +294,30 @@ timing(const struct hakios_board *b)
 	CHECK(alioth_gpu_policy_step(&p, 4, 51, &s, NULL) == 1 && p.locked); /* immediate stop */
 }
 
+/* adreno_hot=: the three limits move together, and nothing else changes */
+static void
+warmer(const struct hakios_board *b)
+{
+	static const uint32_t refused[] = { 0, 59, 81, 600, ~0u };
+	for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+		struct alioth_gpu_policy p = start(b, ALIOTH_GPU_LOAD, 5);
+		CHECK(!alioth_gpu_policy_warmer(&p, refused[i]) && p.warmer == 0);
+	}
+	struct alioth_gpu_policy off = { 0 };
+	CHECK(!alioth_gpu_policy_warmer(&off, 70) && !alioth_gpu_policy_warmer(NULL, 70));
+	for (uint32_t trip = 60; trip <= 80; trip += 5) {
+		const int32_t at = (int32_t)trip * 10;
+		struct alioth_gpu_policy p = start(b, ALIOTH_GPU_LOAD, 5);
+		CHECK(alioth_gpu_policy_warmer(&p, trip));
+		CHECK(tick(&p, 400, &busy) == 1);                                      /* (the first look is the baseline) */
+		CHECK(tick(&p, at - 50, &busy) == 2 && tick(&p, at - 50, &busy) == 3); /* up to the clear */
+		CHECK(tick(&p, at - 49, &busy) == 3 && tick(&p, at - 1, &busy) == 3);  /* held in the band */
+		CHECK(!alioth_gpu_policy_warmer(&p, 80) && p.warmer == at - 600);      /* not once it runs */
+		CHECK(tick(&p, at, &busy) == 2 && tick(&p, at + 99, &busy) == 1 && !p.locked);
+		CHECK(tick(&p, at + 100, &busy) == 1 && p.locked);
+	}
+}
+
 int
 main(void)
 {
@@ -308,6 +332,7 @@ main(void)
 		return 1;
 	}
 	selection(b);
+	warmer(b);
 	interaction(b);
 	load_steps(b);
 	frames(b);
