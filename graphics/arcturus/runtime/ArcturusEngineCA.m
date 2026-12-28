@@ -3949,8 +3949,9 @@ static NSUInteger hm_dynamic_stride;
 static NSUInteger
 hm_install_dynamic_stride(void)
 {
-	const NSUInteger *dynamic = dlsym(RTLD_DEFAULT, "MTLBufferLayoutStrideDynamic");
-	if (!dynamic || !*dynamic) return 0;
+	/* MTLBufferLayoutStrideDynamic: a constant of the headers (NSUIntegerMax), compiled into the application. Metal
+	 * exports no symbol of that name. */
+	const NSUInteger dynamic = NSUIntegerMax;
 	Class encoder = [ArcturusRenderCommandEncoder class];
 	static const struct { const char *api, *impl; } names[] = {
 		{"setVertexBuffer:offset:attributeStride:atIndex:", "hm_buffer:offset:attributeStride:atIndex:"},
@@ -3967,7 +3968,7 @@ hm_install_dynamic_stride(void)
 		if (!class_addMethod(encoder, sel_registerName(names[i].api), method_getImplementation(methods[i]),
 				     method_getTypeEncoding(methods[i]))) return 0;
 	}
-	return *dynamic;
+	return dynamic;
 }
 
 static void
