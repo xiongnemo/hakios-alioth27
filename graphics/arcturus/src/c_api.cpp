@@ -2704,6 +2704,14 @@ void arcturus_engine_cb_wait_scheduled(arcturus_engine_cb* cb) {
     syncOne(cb);   // the posted commit has run: CommandQueue::submit has handed the buffer to the kernel (or it failed)
 }
 
+enum arcturus_engine_status arcturus_engine_cb_observe(arcturus_engine_cb* cb, uint32_t* fence) {
+    // Do not call syncOne: a handler may run on the recorder. Only read
+    // the non-atomic number after submit has published it via status_.
+    const auto status = cb->cb->status();
+    *fence = status == CommandBuffer::kScheduled || status == CommandBuffer::kCompleted ? cb->cb->fenceNumber() : 0;
+    return static_cast<arcturus_engine_status>(status);
+}
+
 enum arcturus_engine_status arcturus_engine_cb_status(arcturus_engine_cb* cb) {
     syncOne(cb);
     return static_cast<enum arcturus_engine_status>(cb->cb->status());

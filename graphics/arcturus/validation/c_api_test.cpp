@@ -115,10 +115,19 @@ TEST(c_api_copy_and_callbacks) {
     CHECK_EQ(arcturus_engine_cb_copy(cb, a, 0, b, 0, 4096), 0);
     // the caller lets go of the source before the GPU has run: the command buffer keeps it
     arcturus_engine_buffer_free(a);
+    uint32_t observed = 99;
+    CHECK(arcturus_engine_cb_observe(cb, &observed) == ARCTURUS_ENGINE_NOT_ENQUEUED);
+    CHECK_EQ(observed, 0u);
     arcturus_engine_cb_commit(cb, counted, &done);
+    auto afterSubmit = arcturus_engine_cb_observe(cb, &observed);
+    CHECK(afterSubmit == ARCTURUS_ENGINE_SCHEDULED || afterSubmit == ARCTURUS_ENGINE_COMPLETED);
+    CHECK(observed != 0);
+    CHECK_EQ(observed, arcturus_engine_cb_fence(cb));
     arcturus_engine_cb_wait(cb);
     CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
     CHECK_EQ(done.load(), 1);
+    CHECK(arcturus_engine_cb_observe(cb, &observed) == ARCTURUS_ENGINE_COMPLETED);
+    CHECK_EQ(observed, arcturus_engine_cb_fence(cb));
     CHECK_EQ(static_cast<uint8_t*>(arcturus_engine_buffer_contents(b))[4095], 0x3c);
     arcturus_engine_cb_free(cb);
 
@@ -128,6 +137,8 @@ TEST(c_api_copy_and_callbacks) {
     arcturus_engine_cb_commit(bad, nullptr, nullptr);
     arcturus_engine_cb_wait(bad);
     CHECK(arcturus_engine_cb_status(bad) == ARCTURUS_ENGINE_ERROR);
+    CHECK(arcturus_engine_cb_observe(bad, &observed) == ARCTURUS_ENGINE_ERROR);
+    CHECK_EQ(observed, 0u);
     arcturus_engine_cb_free(bad);
 
     // freed while in flight: waited for, not left dangling

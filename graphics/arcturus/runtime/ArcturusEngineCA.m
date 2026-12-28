@@ -120,6 +120,7 @@
 #include "linked_fc.h"
 #include "flow_history.h"
 #include "poster_idle.h"
+#include "swap_engine.h"
 
 static void hm_prewarm_start(void);
 
@@ -462,6 +463,135 @@ static uint64_t
 hm_now_us(void)
 {
 	return (uint64_t)(hm_now() * 1e6);
+}
+
+/* metal_sg_at=N, backboardd on A650 with the kernel's pair trace.
+ * Record in place. No console IO or queue drains in the measured paths.
+ * A slot belongs to one buffer or callback, never wraps, and is published
+ * once. Keep storage for this opt-in process's lifetime: a callback that
+ * outlives the dump may still return into its slot. */
+struct hm_sg_cb {
+	uint64_t caller;
+	uint32_t born, commit, issue, submit, accepted, fence, done;
+	unsigned sid, q, state, handlers, waits, signals;
+	char route;
+	unsigned ready;
+};
+struct hm_sg_call {
+	uint64_t tid;
+	uint32_t queued, dispatched, enter, leave;
+	unsigned cb, q, state;
+	char kind;
+	unsigned ready;
+};
+static struct hm_sg_log {
+	uint64_t epoch;
+	unsigned buffers, calls;
+	struct hm_sg_cb jobs[HM_SG_CBS];
+	struct hm_sg_call events[HM_SG_CALLS];
+} *hm_sg;
+
+static uint64_t
+hm_sg_tid(void)
+{
+	uint64_t tid = 0;
+	return pthread_threadid_np(NULL, &tid) ? 0 : tid;
+}
+
+static uint32_t
+hm_sg_now(void)
+{
+	return hm_sg_delta(hm_sg->epoch, hm_now_us());
+}
+
+static void
+hm_sg_dump(void)
+{
+	const unsigned n = __atomic_load_n(&hm_sg->buffers, __ATOMIC_ACQUIRE);
+	const unsigned m = __atomic_load_n(&hm_sg->calls, __ATOMIC_ACQUIRE);
+	unsigned jobs = 0, events = 0;
+	hm_print("sgE: begin %llu %u %u!\n", (unsigned long long)hm_sg->epoch, n, m);
+	for (unsigned i = 0; i < n && i < HM_SG_CBS; i++) {
+		struct hm_sg_cb *b = &hm_sg->jobs[i];
+		if (!__atomic_load_n(&b->ready, __ATOMIC_ACQUIRE)) continue;
+		hm_print(HM_SG_CB, i + 1, b->q, __atomic_load_n(&b->sid, __ATOMIC_RELAXED), (unsigned long long)b->caller,
+		    b->born, b->commit, b->issue, b->submit, b->accepted, b->fence, b->done,
+		    b->route, b->handlers, b->waits, b->signals, b->state);
+		jobs++;
+	}
+	for (unsigned i = 0; i < m && i < HM_SG_CALLS; i++) {
+		struct hm_sg_call *h = &hm_sg->events[i];
+		if (!__atomic_load_n(&h->ready, __ATOMIC_ACQUIRE)) continue;
+		hm_print(HM_SG_CALL, i + 1, h->cb, h->kind, (unsigned long long)h->tid,
+		    h->queued, h->dispatched, h->enter, h->leave, h->state, h->q);
+		events++;
+	}
+	hm_print("sgE: end %llu %u %u %u %u!\n", (unsigned long long)hm_sg->epoch,
+	    jobs, events, __atomic_load_n(&hm_sg->buffers, __ATOMIC_ACQUIRE), __atomic_load_n(&hm_sg->calls, __ATOMIC_ACQUIRE));
+}
+
+static void
+hm_sg_arm(uint64_t epoch)
+{
+	if (!epoch) return;
+	uint64_t now = hm_now_us();
+	if (now > epoch || !(hm_sg = calloc(1, sizeof(*hm_sg)))) {
+		hm_print("sgE: unavailable!\n");
+		return;
+	}
+	hm_sg->epoch = epoch;
+	hm_print("sgE: armed %llu %u!\n", (unsigned long long)epoch, HM_SG_WINDOW);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(epoch - now) * 1000 +
+	    (int64_t)(HM_SG_WINDOW + HM_SG_GRACE) * NSEC_PER_SEC),
+	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ hm_sg_dump(); });
+}
+
+static struct hm_sg_cb *
+hm_sg_new(void)
+{
+	uint64_t now = hm_now_us();
+	if (!hm_sg_inside(hm_sg->epoch, now)) return NULL;
+	const unsigned i = __atomic_fetch_add(&hm_sg->buffers, 1, __ATOMIC_RELAXED);
+	if (i >= HM_SG_CBS) return NULL;
+	struct hm_sg_cb *b = &hm_sg->jobs[i];
+	b->born = hm_sg_delta(hm_sg->epoch, now);
+	return b;
+}
+
+static void
+hm_sg_done(struct hm_sg_cb *b, arcturus_engine_cb *cb)
+{
+	b->done = hm_sg_now();
+	struct arcturus_engine_host_times t = arcturus_engine_cb_host_times(cb);
+	b->submit = hm_sg_delta(hm_sg->epoch, t.submit / 1000);
+	b->accepted = hm_sg_delta(hm_sg->epoch, t.accepted / 1000);
+	b->fence = hm_sg_delta(hm_sg->epoch, t.fence / 1000);
+	b->state = arcturus_engine_cb_observe(cb, &b->q);
+	__atomic_store_n(&b->ready, 1u, __ATOMIC_RELEASE);
+}
+
+static struct hm_sg_call *
+hm_sg_enter(struct hm_sg_cb *b, arcturus_engine_cb *cb, char kind, uint32_t queued, uint32_t dispatched)
+{
+	const unsigned i = __atomic_fetch_add(&hm_sg->calls, 1, __ATOMIC_RELAXED);
+	if (i >= HM_SG_CALLS) return NULL;
+	struct hm_sg_call *h = &hm_sg->events[i];
+	h->cb = (unsigned)(b - hm_sg->jobs) + 1;
+	h->kind = kind;
+	h->tid = hm_sg_tid();
+	h->queued = queued;
+	h->dispatched = dispatched;
+	h->state = arcturus_engine_cb_observe(cb, &h->q);
+	h->enter = hm_sg_now();
+	return h;
+}
+
+static void
+hm_sg_leave(struct hm_sg_call *h)
+{
+	if (!h) return;
+	h->leave = hm_sg_now();
+	__atomic_store_n(&h->ready, 1u, __ATOMIC_RELEASE);
 }
 
 static void
@@ -2354,6 +2484,7 @@ struct hm_spec_note {
 	unsigned _canaryCount;
 	uint64_t _commitSeq;                     /* (metal_canary) this process's commits, in order */
 	BOOL _wasHeld;                           /* (metal_canary) its commit was held for an event */
+	struct hm_sg_cb *_sg;                  /* metal_sg_at: one bounded trace slot, or NULL */
 	struct hm_shot **_shots;                 /* (metal_shots) taken in it, written as it completes */
 	unsigned _shotCount, _shotCb, _shotEncoders, _shotDraws;
 }
@@ -2361,6 +2492,7 @@ struct hm_spec_note {
 - (void)hakiosCanaryNote:(id)buffer offset:(uint64_t)offset stage:(unsigned)stage index:(unsigned)index;
 - (ArcturusBuffer *)hakiosArenaBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset;
 - (void)hakiosTurnAtCommit:(id)texture;
+- (void)hakiosTraceTarget:(arcturus_engine_texture *)texture;
 - (arcturus_engine_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
 - (double)hakiosCommittedAt;
@@ -4328,6 +4460,7 @@ hm_device_policy(uint32_t chip)
 		size_t size = sizeof(args);
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
+		hm_sg_arm(hm_sg_epoch(chip, name, args));
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
@@ -8742,6 +8875,7 @@ hm_touch_lat_on(void)
 	}
 	_queue = [queue retain];
 	_cb = arcturus_engine_cb_new([queue hakiosQueue]);
+	if (hm_sg && _cb) _sg = hm_sg_new();
 	hm_shot_setup();
 	if (hm_shots) _shotCb = __atomic_add_fetch(&hm_shot_cbs, 1, __ATOMIC_RELAXED);
 	if (hm_fps_on() || hm_timeline_on() || hm_touch_lat_on()) {
@@ -10484,6 +10618,21 @@ hm_timeline(double created, double committed, double completed, double gpu)
 	hm_print("timeline: made %.1f committed %.1f done %.1f gpu %.2f\n", created * 1e3, committed * 1e3, completed * 1e3, gpu * 1e3);
 }
 
+- (void)hakiosTraceDone
+{
+	if (_sg) hm_sg_done(_sg, _cb);
+}
+
+- (void)hakiosTraceTarget:(arcturus_engine_texture *)texture
+{
+	if (!_sg || !texture) return;
+	const unsigned sid = arcturus_engine_texture_iosurface(texture);
+	if (!sid) return;
+	unsigned old = __atomic_load_n(&_sg->sid, __ATOMIC_RELAXED);
+	while (old != sid && old != UINT32_MAX &&
+	    !__atomic_compare_exchange_n(&_sg->sid, &old, hm_sg_target(old, sid), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
 /* A failed commit can deliver completion on the submitting thread. Release
  * the head before running application handlers, which may reenter this queue.
  * No queue or buffer lock is held across the call into the engine. */
@@ -10499,6 +10648,7 @@ static void
 hm_completed(arcturus_engine_cb *cb, void *context)
 {
 	ArcturusCommandBuffer *self = (ArcturusCommandBuffer *)context;
+	if (hm_sg) [self hakiosTraceDone];
 	if (hm_poster) hm_poster_completed(cb);
 	const BOOL needTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on();
 	const double now = needTime ? hm_now() : 0.0;
@@ -10536,6 +10686,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 {
 	HM_MAIN_TIMED("commit");
 	BOOL met = YES;
+	const uint32_t start = _sg ? hm_sg_now() : 0;
 
 	@synchronized (self) {
 		if (_committed) {
@@ -10551,6 +10702,13 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 				_scheduledGroup = dispatch_group_create();
 				dispatch_group_enter(_scheduledGroup);
 			}
+		}
+		if (_sg) {
+			_sg->commit = start;
+			_sg->caller = hm_sg_tid();
+			_sg->handlers = (unsigned)[_scheduled count];
+			_sg->waits = (unsigned)[_waits count];
+			_sg->signals = (unsigned)[_signals count];
 		}
 		_committed = YES;
 	}
@@ -10598,6 +10756,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		[self retain];
 		__atomic_store_n(&_inlinePending, 1u, __ATOMIC_RELEASE);
 		const double began = hm_fps_on() ? hm_now() : 0.0;
+		if (_sg) { _sg->route = 'i'; _sg->issue = hm_sg_now(); }
 		arcturus_engine_cb_commit(_cb, hm_completed, self);
 		if (began != 0.0) hm_fps_commit(hm_now() - began, YES);
 		[self hakiosPublishInline];
@@ -10631,6 +10790,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 				}
 			}
 			[waits release];
+			if (_sg) { _sg->route = 'w'; _sg->issue = hm_sg_now(); }
 			arcturus_engine_cb_commit(_cb, hm_completed, self);
 			dispatch_semaphore_signal(_sent);
 			[self hakiosDeliverScheduled];
@@ -10641,6 +10801,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	{
 		const double began = hm_fps_on() ? hm_now() : 0.0;
 
+		if (_sg) { _sg->route = 'd'; _sg->issue = hm_sg_now(); }
 		arcturus_engine_cb_commit(_cb, hm_completed, self);
 		if (began != 0.0) hm_fps_commit(hm_now() - began, NO);
 	}
@@ -10794,6 +10955,25 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	handler((id<MTLCommandBuffer>)self);
 }
 
+/* Mark the block itself on its final delivery queue. Enclosing
+ * hakiosDeliver: instead would time dispatch_async, not its callback. */
+- (void)hakiosDeliver:(MTLCommandBufferHandler)handler sgKind:(char)kind queued:(uint32_t)queued
+{
+	if (!_sg) {
+		[self hakiosDeliver:handler];
+		return;
+	}
+	const uint32_t dispatched = hm_sg_now();
+	[self hakiosDeliver:^(id<MTLCommandBuffer> delivered) {
+		struct hm_sg_call *h = hm_sg_enter(_sg, _cb, kind, queued, dispatched);
+		@try {
+			handler(delivered);
+		} @finally {
+			hm_sg_leave(h);
+		}
+	}];
+}
+
 - (void)hakiosDeliverScheduled
 {
 	NSArray *scheduled;
@@ -10806,9 +10986,10 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		[scheduled release];
 		return;
 	}
+	const uint32_t queued = _sg ? hm_sg_now() : 0;
 	if (hm_sched_old() && !_scheduledGroup) {
 		for (id handler in scheduled) {
-			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
+			[self hakiosDeliver:(MTLCommandBufferHandler)handler sgKind:'o' queued:queued];
 		}
 		[scheduled release];
 		return;
@@ -10820,7 +11001,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	dispatch_async(delivery, ^{
 		arcturus_engine_cb_wait_scheduled(_cb);
 		for (id handler in scheduled) {
-			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
+			[self hakiosDeliver:(MTLCommandBufferHandler)handler sgKind:'s' queued:queued];
 		}
 		[scheduled release];
 		if (_scheduledGroup) dispatch_group_leave(_scheduledGroup);
@@ -10861,7 +11042,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		_completedTaken = YES;
 	}
 	for (id handler in completed) {
-		[self hakiosDeliver:(MTLCommandBufferHandler)handler];
+		[self hakiosDeliver:(MTLCommandBufferHandler)handler sgKind:'c' queued:(_sg ? hm_sg_now() : 0)];
 	}
 	[completed release];
 	[self hakiosPaySlot];
@@ -10955,7 +11136,7 @@ hm_note_handler(const char *kind, id handler)
 			return;
 		}
 	}
-	[self hakiosDeliver:handler];
+	[self hakiosDeliver:handler sgKind:'l' queued:(_sg ? hm_sg_now() : 0)];
 }
 
 - (void)addCompletedHandler:(MTLCommandBufferHandler)handler
@@ -10975,7 +11156,7 @@ hm_note_handler(const char *kind, id handler)
 			return;
 		}
 	}
-	[self hakiosDeliver:handler];
+	[self hakiosDeliver:handler sgKind:'x' queued:(_sg ? hm_sg_now() : 0)];
 }
 
 /* --- presenting --- */
@@ -14155,6 +14336,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_refuse(cb, arcturus_engine_error());
 		return;
 	}
+	if (hm_sg) [_commandBuffer hakiosTraceTarget:_pass.color0];
 	if (hm_poster) hm_poster_draw(_pass.color0, _fsTexPtr, _fsHighestTexture);
 	hm_spend_clears(&_pass);   /* the fills are recorded: the pass's later draws load what they left */
 	_shotDrawn++;
