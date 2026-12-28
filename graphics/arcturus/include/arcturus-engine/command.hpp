@@ -129,6 +129,8 @@ public:
               const render::Options& options = render::Options{});
     // Resolve the whole 2x/4x D32F plane to sample zero in a 1x target of the same format. Leave S8 alone.
     bool resolveDepthSample0(const Texture& src, const Texture& dst);
+    // One GPU draw over a backed D32F target, taking the minimum or maximum of the samples.
+    bool resolveDepthExtrema(const Texture& src, const Texture& dst, bool maximum);
     // A buffer holds only one D32S8 plane, in caller-strided rows. A short or unaligned pitch may require staging.
     bool copyPlane(const Texture& texture, render::BlitRect region, const std::shared_ptr<Buffer>& rows,
                    uint64_t offset, uint64_t stride, render::BlitPlane plane, bool upload);

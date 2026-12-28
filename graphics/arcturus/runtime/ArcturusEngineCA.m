@@ -8546,7 +8546,7 @@ hm_needs_depth_resolve(MTLRenderPassDepthAttachmentDescriptor *a)
 }
 
 /* Keep a backed depth image through the last draw. Its Store also rules out a
- * GMEM pass that can discard the samples before the separate R2D resolve. */
+ * GMEM pass that can discard the samples before the separate resolve. */
 static BOOL
 hm_check_depth_resolve(MTLRenderPassDescriptor *d, id device, char *why, size_t size)
 {
@@ -8567,8 +8567,8 @@ hm_check_depth_resolve(MTLRenderPassDescriptor *d, id device, char *why, size_t 
 	    [from width] != [to width] || [from height] != [to height] ||
 	    ([d renderTargetWidth] && [d renderTargetWidth] != [from width]) || ([d renderTargetHeight] && [d renderTargetHeight] != [from height]) ||
 	    [a level] || [a slice] || [a depthPlane] || [a resolveLevel] || [a resolveSlice] || [a resolveDepthPlane] ||
-	    [a depthResolveFilter] != MTLMultisampleDepthResolveFilterSample0 || [a storeActionOptions] || [d getSamplePositions:NULL count:0]) {
-		snprintf(why, size, "depth resolve needs whole matching backed D32F or D32F_S8 render targets, 2x or 4x to 1x, standard positions and Sample0");
+	    !hm_depth_resolve_filter([from pixelFormat], [a depthResolveFilter]) || [a storeActionOptions] || [d getSamplePositions:NULL count:0]) {
+		snprintf(why, size, "depth resolve needs whole matching backed D32F or D32F_S8 render targets, 2x or 4x to 1x, standard positions, Sample0 or D32F Min/Max");
 		return NO;
 	}
 	return YES;
@@ -8596,16 +8596,27 @@ hm_end_depth_resolve(arcturus_engine_cb *cb, MTLRenderPassDepthAttachmentDescrip
 		return;
 	}
 	if (!hm_resolves_depth([a storeAction])) return;
-	if (arcturus_engine_cb_resolve_depth_sample0(cb, [(ArcturusTexture *)[a texture] hakiosTexture],
-	                                           [(ArcturusTexture *)[a resolveTexture] hakiosTexture]) != 0) {
+	arcturus_engine_texture *from = [(ArcturusTexture *)[a texture] hakiosTexture];
+	arcturus_engine_texture *to = [(ArcturusTexture *)[a resolveTexture] hakiosTexture];
+	const MTLMultisampleDepthResolveFilter filter = [a depthResolveFilter];
+	const BOOL combined = [[a texture] pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
+	if (!hm_depth_resolve_filter([[a texture] pixelFormat], filter)) {
+		arcturus_engine_cb_fail(cb, "invalid depth resolve filter");
+		return;
+	}
+	int result = filter == MTLMultisampleDepthResolveFilterSample0
+	    ? arcturus_engine_cb_resolve_depth_sample0(cb, from, to)
+	    : arcturus_engine_cb_resolve_depth_extrema(cb, from, to, (unsigned)filter);
+	if (result != 0) {
 		arcturus_engine_cb_fail(cb, arcturus_engine_error());
 		return;
 	}
-	static dispatch_once_t first[2][2];
+	static dispatch_once_t first[2][2][3];
 	const unsigned samples = (unsigned)[[a texture] sampleCount];
-	const BOOL combined = [[a texture] pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
-	dispatch_once(&first[combined][samples == 4], ^{
-		hm_print("encoded depth resolve %s %ux to 1x Sample0\n", combined ? "D32F_S8" : "D32F", samples);
+	dispatch_once(&first[combined][samples == 4][filter], ^{
+		const char *name = filter == MTLMultisampleDepthResolveFilterMin ? "Min" :
+		                   filter == MTLMultisampleDepthResolveFilterMax ? "Max" : "Sample0";
+		hm_print("encoded depth resolve %s %ux to 1x %s\n", combined ? "D32F_S8" : "D32F", samples, name);
 	});
 }
 

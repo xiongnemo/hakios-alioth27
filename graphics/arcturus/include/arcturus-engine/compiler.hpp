@@ -118,6 +118,9 @@ struct CompiledProgram {
 
 // whether a compiler is in this build
 bool hasCompiler();
+
+// One internal, immutable full-screen program for each D32F resolve by sample count and reduction.
+const Program* depthReductionProgram(uint32_t samples, bool maximum, std::string* why);
 // Set once at device creation, before the first compilation or cache lookup.
 bool compilerProbe(unsigned mask, unsigned* ir3Flags);
 

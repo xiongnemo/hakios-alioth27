@@ -83,6 +83,10 @@ StageInScope::~StageInScope() { tStageIn = saved_; }
 #ifndef ARCTURUS_ENGINE_MESA
 
 bool hasCompiler() { return false; }
+const Program* depthReductionProgram(uint32_t, bool, std::string* why) {
+    *why = "a Min/Max depth resolve needs the Mesa compiler";
+    return nullptr;
+}
 bool compilerProbe(unsigned, unsigned*) { return false; }
 
 std::unique_ptr<CompiledKernel> compileAir(const void*, size_t, std::string* why, const FunctionConstants&, bool) {
@@ -2844,6 +2848,67 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     return out;
 }
 
+// A full-screen triangle and an unrolled depth2d_ms.read at each sample. Build the
+// two private stages directly so a resolve never needs an app library, a call to
+// MTLCompilerService, a CPU mapping or an extra submission. Use the same ir3 path,
+// texture table, late-Z export and linker as a client draw.
+std::shared_ptr<CompiledStage> depthReductionStage(bool vertex, uint32_t samples, bool maximum, std::string* why) {
+    ir3_compiler* compiler = theCompiler();
+    if (!compiler) {
+        refuse(why, kNoCompiler);
+        return nullptr;
+    }
+    Translation t;
+    nir_builder b = nir_builder_init_simple_shader(vertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
+                                                  ir3_get_compiler_options(compiler), "depth_%s_%u",
+                                                  vertex ? "triangle" : maximum ? "max" : "min", samples);
+    t.mem = t.nir = b.shader;
+    nir_variable* result = nir_variable_create(t.nir, nir_var_shader_out, vertex ? glsl_vec4_type() : glsl_float_type(), "result");
+    result->data.driver_location = t.nir->num_outputs++;
+    if (vertex) {
+        // (-1,-1), (3,-1), (-1,3). The interpolated depth is never the answer.
+        result->data.location = VARYING_SLOT_POS;
+        t.nir->info.outputs_written = VARYING_BIT_POS;
+        BITSET_SET(t.nir->info.system_values_read, SYSTEM_VALUE_VERTEX_ID);
+        nir_def* id = nir_load_vertex_id(&b);
+        nir_def* low = nir_imm_float(&b, -1), *high = nir_imm_float(&b, 3);
+        nir_def* x = nir_bcsel(&b, nir_ieq_imm(&b, id, 1), high, low);
+        nir_def* y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), high, low);
+        nir_store_var(&b, result, nir_vec4(&b, x, y, nir_imm_float(&b, 0), nir_imm_float(&b, 1)), 0xf);
+    } else {
+        result->data.location = FRAG_RESULT_DEPTH;
+        t.nir->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+        t.nir->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+        t.nir->info.fs.origin_upper_left = true;
+        BITSET_SET(t.nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+        BITSET_SET(t.nir->info.textures_used, 0);
+        nir_def* xy = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+        nir_def* depth = nullptr;
+        for (unsigned i = 0; i < samples; ++i) {
+            nir_tex_instr* tx = nir_tex_instr_create(t.nir, 2);
+            tx->op = nir_texop_txf_ms;
+            tx->sampler_dim = GLSL_SAMPLER_DIM_MS;
+            tx->coord_components = 2;
+            tx->dest_type = nir_type_float32;
+            tx->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, xy);
+            tx->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_imm_int(&b, i));
+            nir_def_init(&tx->instr, &tx->def, 4, 32);
+            nir_builder_instr_insert(&b, &tx->instr);
+            nir_def* z = nir_channel(&b, &tx->def, 0);
+            depth = !depth ? z : maximum ? nir_fmax(&b, depth, z) : nir_fmin(&b, depth, z);
+        }
+        nir_store_var(&b, result, depth, 1);
+    }
+    auto out = std::make_shared<CompiledStage>();
+    out->writesMemory = false;
+    uint32_t highestSampler = 0;
+    if (!walkTextures(t.nir, out->stage.k, &highestSampler, why, t.info)) return nullptr;
+    if (!compileVariant(t, PassOrder::kGraphics, why)) return nullptr;
+    KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
+    if (!fillKernel(t, home, highestSampler, why) || !fillStage(t, OutputClasses{}, out->stage, why)) return nullptr;
+    return out;
+}
+
 // The names still belong to the logical AIR fields. Each VPC entry can copy a run of consecutive VS
 // registers to the FS's chosen inloc. Rebuild only the link tables on the program's private copies,
 // splitting a run when the FS skipped a name or packed a different set of interpolation modes.
@@ -2961,6 +3026,32 @@ bool linkVaryingNames(const CompiledStage& vs, const CompiledStage& fs, Stage& l
     return true;
 }
 }  // namespace
+
+const Program* depthReductionProgram(uint32_t samples, bool maximum, std::string* why) {
+    if (samples != 2 && samples != 4) {
+        refuse(why, "a depth reduction needs two or four samples");
+        return nullptr;
+    }
+    struct Builtin {
+        std::once_flag once;
+        std::unique_ptr<CompiledProgram> program;
+        std::string error;
+    };
+    static Builtin builtins[2][2];
+    Builtin& entry = builtins[samples == 4][maximum];
+    std::call_once(entry.once, [&] {
+        auto vs = depthReductionStage(true, samples, maximum, &entry.error);
+        if (!vs) return;
+        auto fs = depthReductionStage(false, samples, maximum, &entry.error);
+        if (!fs) return;
+        entry.program = linkProgram(vs, fs, PixelFormat(0), &entry.error);
+    });
+    if (!entry.program) {
+        refuse(why, entry.error);
+        return nullptr;
+    }
+    return &entry.program->program;
+}
 
 std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, std::shared_ptr<CompiledStage> fs, PixelFormat color0,
                                              std::string* why) {

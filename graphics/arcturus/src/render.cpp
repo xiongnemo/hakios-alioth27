@@ -16,6 +16,7 @@
 
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
+#include "arcturus-engine/compiler.hpp"
 #include "arcturus-engine/texture.hpp"
 #include "arcturus-engine/stencil_copy.h"
 
@@ -3080,23 +3081,24 @@ static bool dsRect(const Texture& t, BlitRect r) {
            uint64_t(r.x) + r.w <= t.width() && uint64_t(r.y) + r.h <= t.height();
 }
 
+static bool wholeDepth(const Texture& t, BlitRect region) {
+    // D32F_S8 has a separate S8 plane after the aligned D32F image.
+    // Never treat a partial view or a packed format as that layout.
+    const bool ds = t.format() == PixelFormat::kDepth32FloatStencil8 &&
+                    t.stencilOffset() == t.depthPlaneBytes() &&
+                    t.stencilOffset() + t.stencilPlaneBytes() == t.buffer()->length();
+    return (t.format() == PixelFormat::kDepth32Float || ds) && (t.usage() & kTextureUsageRenderTarget) &&
+           t.levels() == 1 && !t.overBufferRows() && !t.compressed() &&
+           t.gpuAddress() == t.buffer()->gpuAddress() && t.gpuAddress() % 4096 == 0 &&
+           !region.x && !region.y && region.w == t.width() && region.h == t.height() && dsRect(t, region);
+}
+
 // Mesa's copy_format and tu6_plane_format select Z32_FLOAT and S8_UINT. The 2D engine sees a
 // TILE6_3 image at each end that is D32S8 and linear rows only at a buffer end. No UBWC flags.
 static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, const Texture& dst, BlitRect d,
                          uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane) {
     const bool resolve = plane == BlitPlane::kDepthSample0;
     if (resolve) {
-        auto wholeDepth = [](const Texture& t, BlitRect region) {
-            // D32F_S8 has a separate S8 plane after the aligned D32F image.
-            // Never treat a partial view or a packed format as that layout.
-            const bool ds = t.format() == PixelFormat::kDepth32FloatStencil8 &&
-                            t.stencilOffset() == t.depthPlaneBytes() &&
-                            t.stencilOffset() + t.stencilPlaneBytes() == t.buffer()->length();
-            return (t.format() == PixelFormat::kDepth32Float || ds) && (t.usage() & kTextureUsageRenderTarget) &&
-                   t.levels() == 1 && !t.overBufferRows() && !t.compressed() &&
-                   t.gpuAddress() == t.buffer()->gpuAddress() && t.gpuAddress() % 4096 == 0 &&
-                   !region.x && !region.y && region.w == t.width() && region.h == t.height() && dsRect(t, region);
-        };
         if (src.format() != dst.format() || !wholeDepth(src, s) || !wholeDepth(dst, d) ||
             src.type() != TextureType::k2DMultisample ||
             (src.samples() != 2 && src.samples() != 4) ||
@@ -4597,6 +4599,42 @@ bool CommandBuffer::resolveDepthSample0(const Texture& src, const Texture& dst) 
     if (src.buffer() == dst.buffer()) return fail("a depth resolve cannot overwrite its source");
     const render::BlitRect all{0, 0, src.width(), src.height()};
     return blitInto(src, 0, all, dst, 0, all, false, {}, render::BlitPlane::kDepthSample0);
+}
+
+bool CommandBuffer::resolveDepthExtrema(const Texture& src, const Texture& dst, bool maximum) {
+    if (status_ > kEnqueued) return fail("depth resolve after commit");
+    if (!error_.empty()) return false;
+    const render::BlitRect all{0, 0, src.width(), src.height()};
+    if (src.format() != PixelFormat::kDepth32Float || dst.format() != src.format() || src.buffer() == dst.buffer() ||
+        src.type() != TextureType::k2DMultisample || (src.samples() != 2 && src.samples() != 4) ||
+        dst.type() != TextureType::k2D || dst.samples() != 1 ||
+        !render::wholeDepth(src, all) || !render::wholeDepth(dst, all))
+        return fail("Min/Max depth resolve needs distinct matching whole D32F targets (2x or 4x to 1x)");
+
+    std::string why;
+    const Program* reduction = depthReductionProgram(src.samples(), maximum, &why);
+    if (!reduction) return fail(why);
+    // Store and flush the multisample depth before the texture unit reads it.
+    // The single-sample pass has no colour output and stores the shader's depth.
+    closePass(true);
+    if (!error_.empty()) return false;
+    RenderPass pass;
+    pass.depth = &dst;
+    pass.depthStore = StoreAction::kStore;
+    Draw triangle;
+    triangle.vertexCount = 3;
+    triangle.viewport = {0, 0, double(dst.width()), double(dst.height()), 0, 1};
+    triangle.depth.write = true;
+    Bindings fragment;
+    fragment.textures = {&src};
+    render::Options options;
+    options.gmem = false;
+    if (!draw(*reduction, pass, triangle, {}, fragment, options)) {
+        // A resolve is mandatory even when a client enabled skipRefused.
+        return fail("refused depth reduction draw: " + lastSkipped_);
+    }
+    closePass(true);
+    return error_.empty();
 }
 
 bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,

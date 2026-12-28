@@ -35,3 +35,10 @@ static inline bool hm_supports_samples(unsigned limit, uint64_t asked)
 {
 	return asked != 0 && hm_target_samples(limit, asked) == asked;
 }
+
+/* The reduction shader reads the D32 plane only. Keep the combined format
+ * on the 2D engine's existing Sample0 path. Check before narrowing NSUInteger. */
+static inline bool hm_depth_resolve_filter(uint64_t format, uint64_t filter)
+{
+	return (format == 252 && filter <= 2) || (format == 260 && filter == 0);
+}

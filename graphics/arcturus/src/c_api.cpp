@@ -160,12 +160,14 @@ struct arcturus_engine_kernel {
     std::shared_ptr<CompiledKernel> kernel;   // shared with every command buffer that dispatched it and has not completed
 };
 struct arcturus_engine_queue {
+    bool depthExtrema = false;
     bool orderBufferWrites = false;
     std::shared_ptr<CommandQueue> queue;   // (its command buffers hold it too: freed with the last of them)
     std::shared_ptr<Deferrer> deferrer;   // arcturus_engine_queue_set_deferred's; destroyed first (its thread drains)
     ~arcturus_engine_queue() { deferrer.reset(); }
 };
 struct arcturus_engine_cb {
+    bool depthExtrema = false;
     render::Options drawOptions;
     std::shared_ptr<CommandBuffer> cb;
     // arcturus_engine_cb_set_vertex_textures's tables, sticky as an encoder's state is: the texture objects held so that
@@ -1031,6 +1033,7 @@ arcturus_engine_queue* arcturus_engine_queue_new(arcturus_engine_device* d) {
     }
     auto* r = new arcturus_engine_queue;
     r->queue = std::move(q);
+    r->depthExtrema = arcturus_engine_device_apple3(d);
     r->orderBufferWrites = arcturus_engine_device_apple3(d);
     return r;
 }
@@ -1050,6 +1053,7 @@ void arcturus_engine_queue_set_deferred(arcturus_engine_queue* q, int on) {
 arcturus_engine_cb* arcturus_engine_cb_new(arcturus_engine_queue* q) {
     auto* r = new arcturus_engine_cb;
     r->cb = q->queue->commandBuffer();
+    r->depthExtrema = q->depthExtrema;
     r->drawOptions.orderBufferWrites = q->orderBufferWrites;
     r->deferrer = q->deferrer;
     return r;
@@ -1111,6 +1115,23 @@ int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb* cb, arcturus_en
     syncAll(cb);
     if (!cb->cb->resolveDepthSample0(*from->texture, *to->texture)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
+        return -1;
+    }
+    cb->cb->keepAlive(from->texture);
+    cb->cb->keepAlive(to->texture);
+    return 0;
+}
+
+int arcturus_engine_cb_resolve_depth_extrema(arcturus_engine_cb* cb, arcturus_engine_texture* from,
+                                             arcturus_engine_texture* to, unsigned filter) {
+    syncAll(cb);
+    if (!cb->depthExtrema || (filter != 1 && filter != 2) || !from || !to) {
+        cb->cb->refuse("Min/Max depth resolve disabled or invalid");
+        failed(cb->cb->error());
+        return -1;
+    }
+    if (!cb->cb->resolveDepthExtrema(*from->texture, *to->texture, filter == 2)) {
+        failed(cb->cb->error());
         return -1;
     }
     cb->cb->keepAlive(from->texture);

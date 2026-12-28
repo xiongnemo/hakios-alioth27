@@ -1,10 +1,13 @@
 // Exercise the plug-in's sample-count policy without Mesa or a Metal framework.
 #include "arcturus-engine/arcturus_engine.h"
 #include "arcturus-engine/msaa_policy.h"
+#include "arcturus-engine/compiler.hpp"
 #include "arcturus-engine/stencil_copy.h"
 #include "test.hpp"
 
 #include <cstdint>
+#include <cstring>
+#include "arcturus-engine/a6xx.hpp"
 #include <initializer_list>
 
 TEST(msaa_caps_do_not_convert_unsupported_counts_to_two) {
@@ -175,4 +178,99 @@ TEST(depth_sample_zero_clear_lifetime_and_rejections) {
     }
     arcturus_engine_queue_free(queue);
     arcturus_engine_close(gpu);
+}
+
+TEST(depth_extrema_reject_other_formats_and_out_of_range_filters) {
+    for (uint64_t format : {252ull, 260ull, 253ull, 80ull, 0x1000000fcull}) {
+        for (uint64_t f : {0ull, 1ull, 2ull, 3ull, 0x100000001ull}) {
+            CHECK_EQ(hm_depth_resolve_filter(format, f), (format == 252 && f < 3) || (format == 260 && f == 0));
+        }
+    }
+    auto* device = arcturus_engine_open_fake();
+    auto* off = arcturus_engine_queue_new(device);
+    arcturus_engine_device_set_apple3(device, 1);
+    auto* on = arcturus_engine_queue_new(device);
+    auto* src = arcturus_engine_texture_new_multisample(device, 252, 73, 37, 4, 4);
+    auto* dst = arcturus_engine_texture_new(device, 2, 252, 73, 37, 4);
+    auto* small = arcturus_engine_texture_new(device, 2, 252, 72, 37, 4);
+    auto* ds = arcturus_engine_texture_new_multisample(device, 260, 73, 37, 4, 4);
+    auto* single = arcturus_engine_texture_new(device, 2, 260, 73, 37, 4);
+    CHECK(src && dst && small && ds && single);
+    auto reject = [&](auto* queue, auto* from, auto* to, unsigned filter) {
+        auto* cb = arcturus_engine_cb_new(queue);
+        arcturus_engine_cb_skip_refused(cb, 1);
+        CHECK_EQ(arcturus_engine_cb_resolve_depth_extrema(cb, from, to, filter), -1);
+        CHECK(arcturus_engine_cb_error(cb)[0]);
+        CHECK_EQ(arcturus_engine_cb_skipped(cb, nullptr), 0u);
+        arcturus_engine_cb_free(cb);
+    };
+    reject(off, src, dst, 1);
+    reject(on, src, dst, 0);
+    reject(on, src, dst, 3);
+    reject(on, src, small, 1);
+    reject(on, src, src, 2);
+    reject(on, ds, single, 2);
+    reject(on, dst, small, 1);
+    for (auto* t : {src, dst, small, ds, single}) arcturus_engine_texture_free(t);
+    arcturus_engine_queue_free(off);
+    arcturus_engine_queue_free(on);
+    arcturus_engine_close(device);
+}
+
+TEST(depth_extrema_draw_on_the_parent_after_clear_and_keep_both_targets) {
+    using namespace arcturus::engine;
+    if (!hasCompiler()) return;
+    auto* device = arcturus_engine_open_fake();
+    arcturus_engine_device_set_apple3(device, 1);
+    auto* queue = arcturus_engine_queue_new(device);
+    arcturus_engine_queue_set_deferred(queue, 1);
+    for (unsigned n : {2u, 4u}) {
+        const Program* lo = nullptr;
+        for (unsigned f : {1u, 2u}) {
+            std::string why;
+            const Program* p = depthReductionProgram(n, f == 2, &why);
+            CHECK(p != nullptr);
+            if (!p) { std::printf("       %s\n", why.c_str()); continue; }
+            CHECK_EQ(p->samples, 1u);
+            CHECK_EQ(p->fs.numColorOutputs, 0u);
+            CHECK_EQ(p->fs.k.numTextureSlots, 1u);
+            CHECK_EQ(p->fs.k.textures[0].dim, kTexDimMS);
+            CHECK_EQ(p->fs.k.textures[0].read, 1u);
+            CHECK(p->fs.depthRegid != a6xx::kRegidNone);
+            CHECK(p->fs.fragCoordRegid != a6xx::kRegidNone);
+            if (lo) CHECK(lo->fs.k.numWords != p->fs.k.numWords ||
+                          std::memcmp(lo->fs.k.words, p->fs.k.words, p->fs.k.numWords * 4u) != 0);
+            lo = p;
+            auto* src = arcturus_engine_texture_new_multisample(device, 252, 73, 37, n, 4);
+            auto* dst = arcturus_engine_texture_new(device, 2, 252, 73, 37, 4);
+            CHECK(src && dst);
+            auto* cb = arcturus_engine_cb_new(queue);
+            auto* sub = f == 2 ? arcturus_engine_cb_new(queue) : nullptr;
+            arcturus_engine_render_pass pass{};
+            pass.depth = src;
+            pass.depth_load_action = 2;
+            pass.depth_store_action = 1;
+            pass.clear_depth = 0.375;
+            CHECK_EQ(arcturus_engine_cb_clear(sub ? sub : cb, &pass), 0);
+            if (sub) {
+                CHECK_EQ(arcturus_engine_cb_append(cb, sub), 0);
+                arcturus_engine_cb_free(sub);
+            }
+            CHECK_EQ(arcturus_engine_cb_resolve_depth_extrema(cb, src, dst, f), 0);
+            if (arcturus_engine_cb_error(cb)[0]) std::printf("       %s\n", arcturus_engine_cb_error(cb));
+            arcturus_engine_texture_free(src);
+            arcturus_engine_texture_free(dst);
+            arcturus_engine_cb_commit(cb, nullptr, nullptr);
+            arcturus_engine_cb_wait(cb);
+            CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+            if (arcturus_engine_cb_error(cb)[0]) std::printf("       %s\n", arcturus_engine_cb_error(cb));
+            unsigned draws = 0, copies = 0;
+            arcturus_engine_cb_counts(cb, nullptr, &draws, nullptr, &copies, nullptr);
+            CHECK_EQ(draws, 1u);
+            CHECK_EQ(copies, 0u);
+            arcturus_engine_cb_free(cb);
+        }
+    }
+    arcturus_engine_queue_free(queue);
+    arcturus_engine_close(device);
 }
