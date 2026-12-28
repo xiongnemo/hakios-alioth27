@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT
+// Linux host only. Share the engine's real keys, compiler and serializers.
+#include "seed-compiler.inc"
+#include "arcturus-engine/metallib.hpp"
+#include <fstream>
+#include <iostream>
+#include <cstdlib>
+#include <iomanip>
+#include <sstream>
+
+namespace arcturus::engine {
+namespace {
+std::string hexBytes(const uint8_t* p, size_t n) {
+    std::string s;
+    const char hex[] = "0123456789abcdef";
+    for (size_t i=0;i<n;++i) { s.push_back(hex[p[i]>>4]); s.push_back(hex[p[i]&15]); }
+    return s;
+}
+uint64_t fingerprint(const uint8_t* p,size_t n) {
+    uint64_t h=0xcbf29ce484222325ull;
+    for (size_t i=0;i<n;++i) h=(h^p[i])*0x100000001b3ull;
+    return h;
+}
+std::vector<uint8_t> file(const char* path) {
+    std::ifstream f(path,std::ios::binary|std::ios::ate);
+    if (!f || f.tellg()<=0 || f.tellg()>256*1024*1024) throw std::runtime_error("input size");
+    std::vector<uint8_t> bytes(size_t(f.tellg()));
+    f.seekg(0);
+    if (!f.read(reinterpret_cast<char*>(bytes.data()),bytes.size())) throw std::runtime_error("input read");
+    return bytes;
+}
+int indexLib(const char* path) {
+    auto bytes=file(path);
+    MetalLibrary lib;
+    if (!lib.parse(bytes.data(),bytes.size())) return 2;
+    for (auto& f:lib.functions()) {
+        const uint8_t* bc=nullptr;
+        uint64_t n=0;
+        if (!lib.bitcode(f,&bc,&n) || !n) continue;
+        std::string name=hexBytes(reinterpret_cast<const uint8_t*>(f.name.data()),f.name.size());
+        const uint8_t *plain=bc;
+        auto emit=[&](const uint8_t *bc,uint64_t n){
+            std::cout<<unsigned(f.type)<<" "<<name<<" "<<(bc-bytes.data())<<" "<<n<<" "<<std::hex<<fingerprint(bc,n)<<std::dec;
+            if (f.type<2) std::cout<<" "<<stageCacheName(bc,n,{},0,nullptr,1).substr(1);
+            if (f.type==2) {
+                for (bool split:{false,true}) std::cout<<" "<<kernelCacheName(bc,n,{},nullptr,split).substr(1);
+            }
+            std::cout<<"\n";
+        };
+        emit(bc,n);
+        // bitcodeData can include the wrapper and/or alignment bytes. Preserve
+        // each real subspan for the full-key check, even in a universal file.
+        size_t limit=std::min<size_t>(4096,bc-bytes.data());
+        for(size_t d=16;d<=limit;d+=4) {
+            auto m=plain-d;
+            if (memcmp(m,"\xde\xc0\x17\x0b",4) || size_t(m[8]+(m[9]<<8))!=d || d+n>f.moduleSize || f.moduleSize>size_t(bytes.data()+bytes.size()-m)) continue;
+            emit(m,f.moduleSize);
+            if(f.moduleSize!=d+n) { emit(m,d+n); emit(plain,f.moduleSize-d); }
+            break;
+        }
+    }
+    return 0;
+}
+uint64_t number(std::istream& in, uint64_t limit=UINT32_MAX) {
+    std::string s;
+    if (!(in>>s) || s.size()>20 || s.find_first_not_of("0123456789")!=std::string::npos)
+        throw std::runtime_error("integer");
+    uint64_t v=std::stoull(s);
+    if (v>limit) throw std::runtime_error("bound");
+    return v;
+}
+FunctionConstants assignments(std::istream& in) {
+    FunctionConstants result(number(in,4096));
+    for (auto& v:result) {
+        v.index=number(in);
+        v.bits=number(in,UINT64_MAX);
+        for (auto& lo:v.more) lo=number(in,UINT64_MAX);
+    }
+    return result;
+}
+std::vector<uint8_t> module(std::istream& in) {
+    std::string path;
+    size_t off=number(in), len=number(in);
+    if (!std::getline(in >> std::ws,path) || !len) throw std::runtime_error("module");
+    auto data=file(path.c_str());
+    if (off>data.size() || len>data.size()-off) throw std::runtime_error("extent");
+    return {data.begin()+off,data.begin()+off+len};
+}
+int replay(bool generate, const char* dir) {
+    std::istream& in=std::cin;
+    std::string kind;
+    in>>kind;
+    auto data=module(in);
+    const uint8_t* p=data.data();
+    size_t n=data.size();
+    auto c=assignments(in);
+    std::vector<LinkedFunction> links(number(in,256));
+    for (auto& l:links) {
+        l.scoped=number(in,1);
+        l.constants=assignments(in);
+        in>>l.name;
+        l.bitcode=module(in);
+    }
+    LinkedScope scope(std::move(links));
+    std::string why,name;
+    if (generate && (!dir || !dir[0])) return 2;
+    if (generate) setenv("ARCTURUS_ENGINE_CACHE",dir,1);
+    if (kind=="S") {
+        const unsigned ibo=number(in,255), samples=number(in,4);
+        KnownBuffer b;
+        b.binding=number(in,255);
+        b.bytes.resize(number(in,256));
+        b.fold.resize(number(in,256));
+        for (auto& x:b.bytes) x=number(in,255);
+        for (auto& x:b.fold) x=number(in,1);
+        if ((!b.fold.empty() && b.bytes.size()!=b.fold.size()) || (samples!=1 && samples!=2 && samples!=4)) return 2;
+        KnownBuffer *k=b.bytes.empty()?nullptr:&b;
+        name=stageCacheName(p,n,c,ibo,k,samples);
+        if (generate && !compileStage(p,n,&why,c,ibo,k,samples)) return 3;
+    } else if (kind=="K") {
+        bool split=number(in,1), has=number(in,1);
+        KernelStageInput desc;
+        if (has) {
+            desc.indexType=number(in);
+            desc.indexBufferIndex=number(in);
+            desc.attributes.resize(number(in,31));
+            for (auto& a:desc.attributes) {
+                a.location=number(in); a.format=number(in); a.offset=number(in); a.bufferIndex=number(in);
+            }
+            desc.layouts.resize(number(in,31));
+            for (auto& a:desc.layouts) {
+                a.bufferIndex=number(in); a.stride=number(in); a.stepFunction=number(in); a.stepRate=number(in);
+            }
+        }
+        StageInScope inputs(has?&desc:nullptr);
+        name=kernelCacheName(p,n,c,has?&desc:nullptr,split);
+        if (generate && !compileAir(p,n,&why,c,split)) return 3;
+    } else if (kind=="F") {
+        uint32_t binding=number(in,255),length=number(in,256);
+        if (!length) return 2;
+        uint64_t h=fingerprint(p,n);
+        auto mix=[&](uint64_t v){h=(h^v)*0x100000001b3ull;};
+        for(auto& v:c){mix(v.index);mix(v.bits);}
+        mix(binding); mix(length);
+        for(const char* b=compilerBuild();*b;++b) mix(uint8_t(*b));
+        char out[80];
+        snprintf(out,sizeof(out),"/%08x-fold-%016llx.stage",stageCacheGen(),(unsigned long long)h);
+        name=out;
+        if (generate) {
+            std::vector<uint8_t> mask;
+            if (!knownBufferControlBytes(p,n,c,binding,length,&mask,&why) || mask.size()!=length) return 3;
+            std::ofstream f(std::string(dir)+name,std::ios::binary);
+            if (!f.write((const char*)mask.data(),mask.size())) return 4;
+        }
+    } else return 2;
+    in>>std::ws;
+    if (!in.eof() || name.empty()) return 2;
+    std::cout<<name.substr(1)<<"\n";
+    return 0;
+}
+int describe() {
+    std::string path;
+    while (std::getline(std::cin,path)) {
+        std::string name;
+        if (path.find(".stage")!=std::string::npos) {
+            auto s=stageCacheLoad(path,false);
+            if (s) name=s->name;
+        } else {
+            for (bool split:{false,true}) {
+                auto k=kernelCacheLoad(path,false,split);
+                if(k) name=k->name;
+            }
+        }
+        std::cout<<hexBytes((const uint8_t*)name.data(),name.size())<<"\n";
+    }
+    return 0;
+}
+int command(int argc, char** argv) {
+    const std::string op=argc>1?argv[1]:"";
+    if (op=="info") {
+        printf("%08x %s %zu %zu %zu %zu\n",stageCacheGen(),compilerBuild(),sizeof(Stage),sizeof(Kernel),sizeof(CompiledKernel),sizeof(Sampler));
+        return 0;
+    }
+    if (op=="describe" && argc==2) return describe();
+    if (op=="emit" && argc==3) return replay(true,argv[2]);
+    if (op=="capture-test" && argc==3 && !strcmp(compilerBuild(), "host-tests-only")) {
+        setenv("ARCTURUS_ENGINE_RECIPE","1",1);
+        return replay(true,argv[2]);
+    }
+    if (op=="key" && argc==2) return replay(false,"");
+    if (op=="index" && argc==3) return indexLib(argv[2]);
+    return 2;
+}
+}
+}
+int main(int argc,char** argv) {
+    setenv("ARCTURUS_ENGINE_SPLIT_LOCALS","1",1);
+    setenv("ARCTURUS_ENGINE_LISTING","0",1);
+    setenv("ARCTURUS_ENGINE_CACHE","/dev/null",1);
+    try { return arcturus::engine::command(argc,argv); }
+    catch (...) { return 2; }
+}

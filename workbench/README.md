@@ -350,3 +350,41 @@ misses, ordinary fallback, a hit in the second archive, GPU readback and stale
 file refusal. These are Arcturus files for the same compiler generation and
 device. Linked functions, patch pipelines, standalone functions and tile
 pipelines are outside the trial. No GPU family selector changes.
+
+### A650 private seed replay
+
+In graphics/arcturus, set MESA_HOST to the matching host Mesa tree (with
+build/build.ninja) and SEED_IOS_CXX to the iOS clang++ command including
+-arch arm64e and the SDK. Use a fresh private directory outside the checkout.
+The size probe emits target assembly only. Run one build at a time.
+
+    python3 -IB tools/build-seed-host.py . test-only "$private/test"
+    python3 -IB tools/seed_replay_test.py "$private/test/seed-host" out/host/kernels
+
+The two fixture inputs are chain_fs.bc and thread_grid.bc from the existing
+host test build. The test captures plain, folded, mask-only and compute
+requests. It checks a private sidecar, masked bytes, the original filename
+and every byte on replay. Changing the library or a descriptor while leaving
+the instruction stream intact must prevent admission.
+
+For a real build replace test-only with the matching target engine, built
+from exactly the source checkout given as argument one. The embedded stamp
+selects the namespace, it cannot attest to the provenance of the checkout or
+its Mesa archives. A650 normal split-locals builds only. No probe flags.
+
+* Cold diagnostic only, metal_recipe=NAME or metal_recipe=1. Capture the
+  normal cache directory with to_bench, unpack without --stages or --cache.
+  Keep the .req files private. They contain function constants and selected
+  control bytes. Full unmasked uniforms are omitted. Never publish the
+  reference, a sidecar or a generated cache. Review any recipe before sharing.
+* seed-replay.py recover needs --host, --root (the unpacked IPSW),
+  --libraries (relative metallib names, one per line), --recipe (new file)
+  and --reference (directory of records). Without a sidecar only provable
+  default requests are recovered. Missing input is counted, not guessed.
+* seed-replay.py replay uses --host, --root, --recipe, --reference and
+  --out (new). It rechecks the library and module digests and runs a fresh
+  compiler per entry. Only files identical to the reference are written,
+  under the current compiler's keys. --report writes a private verdict per
+  key. --candidates instead of --reference is an unverified experiment.
+  Exit 3 means partial recovery, a difference or unverified output. A
+  successful replay of a partial recipe does not imply a complete harvest.
