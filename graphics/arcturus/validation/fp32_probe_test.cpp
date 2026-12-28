@@ -2,6 +2,7 @@
 #include "../runtime/swap_engine.h"
 #include <cstdio>
 #include "../runtime/fp32_probe.h"
+#include "../runtime/icb.h"
 #include "../runtime/gmem_heavy.h"
 #include "test.hpp"
 #include <cstdlib>
@@ -175,55 +176,32 @@ TEST(apple3_limit_shared_memory_follows_the_client_selection) {
     CHECK_EQ(bytes(0x06030500u, "SystemCheck", args), 0u);
 }
 
-TEST(a650_xr_round_accepts_a_local_override) {
-    constexpr auto on = hm_xr_round_requested;
+TEST(a650_six_defaults_match_the_all_client_run_and_can_be_overridden_independently) {
     constexpr uint32_t chip = 0x06050002u;
-    for (auto name : {"SystemCheck", "backboardd"}) {
-        CHECK(on(chip, name, ""));
-        CHECK(on(chip, name, "metal_xr_round=1"));
-        CHECK(!on(chip, name, "metal_xr_round=0"));
-        CHECK(!on(chip, name, "metal_xr_round="));
-        CHECK(!on(chip, name, "metal_xr_round=1 metal_xr_round=1"));
-        CHECK(!on(0x06030500u, name, ""));
+    const struct {
+        const char* key;
+        bool (*on)(uint32_t, const char*, const char*);
+    } policy[] = {
+        {"metal_apple3", hm_apple3_requested}, {"metal_archive", hm_archive_requested},
+        {"metal_icb_gpu", hm_icb_gpu_on}, {"metal_xr_round", hm_xr_round_requested},
+        {"metal_nocopy", hm_nocopy_requested}, {"metal_nocopy_tex", hm_nocopy_tex_requested},
+    };
+    std::string all;
+    for (auto& p : policy) all += std::string(" ") + p.key + "=1";
+    for (auto& p : policy) {
+        const std::string key(p.key);
+        for (auto name : {"SystemCheck", "backboardd"}) {
+            CHECK(p.on(chip, name, ""));
+            CHECK(p.on(chip, name, all.c_str()));
+            CHECK(!p.on(chip, name, (key + "=").c_str()));
+            CHECK(!p.on(chip, name, (all + " " + key + "=1").c_str()));
+            CHECK(!p.on(0x06030500u, name, ""));
+            for (auto& q : policy)
+                CHECK(q.on(chip, name, (key + "=0").c_str()) == (&p != &q));
+        }
+        CHECK(p.on(chip, "SystemCheck", (key + "=SystemCheck").c_str()));
+        CHECK(!p.on(chip, "backboardd", (key + "=SystemCheck").c_str()));
     }
-    CHECK(on(chip, "SystemCheck", "metal_xr_round=SystemCheck"));
-    CHECK(!on(chip, "backboardd", "metal_xr_round=SystemCheck"));
-}
-
-TEST(a650_nocopy_accepts_a_local_override) {
-    constexpr auto on = hm_nocopy_requested;
-    constexpr uint32_t chip = 0x06050002u;
-    for (auto name : {"SystemCheck", "backboardd"}) {
-        CHECK(on(chip, name, ""));
-        CHECK(on(chip, name, "metal_nocopy=1"));
-        CHECK(!on(chip, name, "metal_nocopy=0"));
-        CHECK(!on(chip, name, "metal_nocopy="));
-        CHECK(!on(chip, name, "metal_nocopy=1 metal_nocopy=1"));
-        CHECK(!on(0x06030500u, name, ""));
-    }
-    CHECK(on(chip, "SystemCheck", "metal_nocopy=SystemCheck"));
-    CHECK(!on(chip, "backboardd", "metal_nocopy=SystemCheck"));
-}
-
-TEST(a650_nocopy_tex_accepts_a_local_override) {
-    constexpr auto on = hm_nocopy_tex_requested;
-    constexpr uint32_t chip = 0x06050002u;
-    for (auto name : {"SystemCheck", "backboardd"}) {
-        CHECK(on(chip, name, ""));
-        CHECK(on(chip, name, "metal_nocopy_tex=1"));
-        CHECK(!on(chip, name, "metal_nocopy_tex=0"));
-        CHECK(!on(chip, name, "metal_nocopy_tex="));
-        CHECK(!on(chip, name, "metal_nocopy_tex=1 metal_nocopy_tex=1"));
-        CHECK(!on(0x06030500u, name, ""));
-    }
-    CHECK(on(chip, "SystemCheck", "metal_nocopy_tex=SystemCheck"));
-    CHECK(!on(chip, "backboardd", "metal_nocopy_tex=SystemCheck"));
-}
-
-TEST(host_buffer_and_texture_overrides_do_not_select_each_other) {
-    constexpr uint32_t chip = 0x06050002u;
-    CHECK(hm_nocopy_requested(chip, "SystemCheck", "metal_nocopy_tex=0"));
-    CHECK(hm_nocopy_tex_requested(chip, "SystemCheck", "metal_nocopy=0"));
 }
 
 TEST(an_unproven_metal_option_is_off_unless_asked_for) {

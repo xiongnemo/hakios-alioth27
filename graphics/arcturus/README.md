@@ -131,12 +131,28 @@ Compare runs of the same build and seed generation. A seed hit already avoids a 
 that would otherwise create files in the RAM filesystem can save space. Another process, a restart or
 a cache trim may require another compile. Leave the option off when collecting new seeds.
 
-### Apple3 validation on alioth
+### Per-process defaults on alioth
 
-Use `metal_apple3=SystemCheck` to opt a single executable into the Apple3
-experiments on chip 0x06050002. The value must be its process name.
-Omitting the argument, repeating it, passing a list, 0 or 1 leaves the
-experiments off. This does not change the reported Metal families.
+On the A650 (chip 0x06050002) each option below defaults on for all valid
+process names. Set one to `0` to disable it, `1` for all clients, or one
+exact executable name to enable it only there. For example,
+`metal_nocopy=0 metal_nocopy_tex=SystemCheck` disables buffer import and
+limits texture import to SystemCheck. Bare, empty and duplicate keys
+disable that option. The GPU family and feature set answers stay unchanged.
+
+| Option | Operation and cost |
+|---|---|
+| `metal_apple3` | Apple3 operations including patch draws, depth resolves and 16 KiB threadgroup memory. Device buffer stores use sysmem. Explicit stage barriers and encoder boundaries preserve ordering. |
+| `metal_archive` | Private binary archives on request. A strict miss fails pipeline creation. |
+| `metal_icb_gpu` | GPU indirect commands and ranges. A GPU range needs a filter dispatch. Existing compute and render ICB gates still apply. |
+| `metal_xr_round` | Standalone XR and per-write quantization. Blending can read the destination. Each XR resolve adds a draw. `metal_xr` alone remains opt-in when rounding is off. |
+| `metal_nocopy` | Wire eligible caller pages for buffers. |
+| `metal_nocopy_tex` | Import eligible tight 2D rows directly. |
+
+The last two options are independent. A rejected import can use the older
+copy path. Check for `a no-copy buffer was asked for` or
+`metal-nocopy-tex: copy fallback`. Later CPU and GPU writes then use separate
+storage. Exercise both ownership and content checks before deploying.
 
 ### Negative base vertices and dynamic vertex strides on alioth
 

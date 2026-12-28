@@ -301,8 +301,8 @@ limit 16. System Check 84 checks the corresponding pixels with
 metal.apple3.patch.sparse32 and metal.apple3.patch.perpatch.
 System Check 82 adds `metal.apple3.patch.resources` and `metal.apple3.patch.msaa` for pixel
 checks with `metal_apple3=SystemCheck` on the A650. The System Check source cases for build 80 live in the separate System Check checkout.
-`metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the
-`metal_nocopy_tex=SystemCheck` option.
+`metal.texture.nocopy` is the corresponding no-copy texture case on A650.
+Use `metal_nocopy_tex=SystemCheck` to restrict direct imports to the test client.
 
 The A650 compiler_test.cpp case for apple3_int64.ll checks signed and
 unsigned high products, quotient and remainder, carries, borrows and
@@ -348,12 +348,15 @@ same target. They check that `metal_camera=1` admits only cameracaptured on the 
 refuse missing, malformed or repeated keys.
 The same suite checks that the IOSurface trace accepts only one bounded decimal row size.
 It also checks the 992-byte import trial against aligned pitches and multi-plane surfaces.
+The six-option matrix in `validation/fp32_probe_test.cpp` compares the A650
+defaults with six explicit `=1` entries, restricts each to one client, then
+checks independent opt-outs, malformed words and a different chip.
 The Arcturus Makefile also runs `validation/icb_test.cpp` for `metal_icb_gpu`.
 It checks the on-device range kernel's predicate on the host, including live
 guards on both sides, sparse slots, uint wrap, empty ranges and misalignment.
 The same suite checks the 64-byte GPU-authored records, inherited state,
-unsupported topologies and the 1x1x1 workgroup limit. The A650 trial
-`metal_icb_gpu=SystemCheck` supports a single command handle in the
+unsupported topologies and the 1x1x1 workgroup limit. The A650 implementation
+supports a single command handle in the
 argument buffer. A GPU-selected render range can follow a draw on a stored,
 reloadable single colour target. Fixed ranges consume GPU records in place.
 No GPU pointer becomes a packet.
@@ -364,8 +367,8 @@ restored archive, two slots swapping real vertex and fragment buffers, four
 slot-relative kernel bindings, invalid offsets, foreign resources, lifetime
 and partial and full reset. The icb_test.cpp cases check header-preserving
 reset ranges and the constraints for closing and resuming a render pass.
-Rebuild all AIR consumers with the updated nir_air.h. The device trial still
-requires metal_icb_gpu=SystemCheck. GPU reset preserves the host-owned plan.
+Rebuild all AIR consumers with the updated nir_air.h. Use metal_icb_gpu=SystemCheck
+to restrict this feature to one client. GPU reset preserves the host-owned plan.
 A CPU reset after completion releases the plan for the selected slots.
 
 The same Arcturus target runs `validation/c_api_test.cpp` to check the nonblocking
@@ -404,7 +407,7 @@ pass. The 2x and 4x cases expect one extra draw per XR resolve and check
 that ordinary resolves still run.
 
 `metal_xr_round=SystemCheck` includes `metal_xr` and enables per-store rounding
-for that process. It defaults off. On hardware, use `metal.xr.round` to check
+only for that process. Without the option all A650 clients get both. On hardware, use `metal.xr.round` to check
 per-encoder results and `metal.xr.mrt.resolve` to check mixed targets with
 a changing blend colour at 1x, 2x and 4x. The latter reads the result on
 the GPU before checking packed bytes. CPU packing can hide a missing round
