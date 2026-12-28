@@ -207,6 +207,7 @@ public:
     // the next N buffers the driver asks for hold 0xcd in every byte, as a kernel's recycled memory may, rather than the
     // zeros a fresh allocation has: what a test of the driver's own clearing needs
     void dirtyNextBuffers(uint32_t n);
+    void forget(void* address, uint64_t size) override;
     void pause();
     void resume();
     // what each binning pass leaves in every pipe's VSC_STATE (a bit for each bin a primitive reaches; nothing is
@@ -236,6 +237,10 @@ private:
     struct Buffer {
         uint64_t iova;
         std::vector<uint8_t> bytes;
+        // host memory: BYTES is what is in memory, HOST what the processor sees through its cache. A submission pushes the
+        // one into the other, and only forget() brings back what the GPU wrote
+        uint8_t* host = nullptr;
+        uint64_t hostBytes = 0;
     };
     struct Job {
         uint32_t fence;

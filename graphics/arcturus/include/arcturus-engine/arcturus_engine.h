@@ -106,6 +106,11 @@ void arcturus_engine_set_phase_log(void (*sink)(const char *line));
 
 arcturus_engine_buffer *arcturus_engine_buffer_new(arcturus_engine_device *device, uint64_t length);
 arcturus_engine_buffer *arcturus_engine_buffer_new_unzeroed(arcturus_engine_device *device, uint64_t length);
+/* LENGTH bytes of the program's own memory from MEMORY, the start of a page, as a buffer: nothing is copied, contents is MEMORY.
+ * RELEASED(CONTEXT), once, when neither the caller nor a command buffer nor the kernel uses the memory any more (on whichever
+ * thread that is). NULL, and RELEASED never called, when the kernel does not take the pages. */
+arcturus_engine_buffer *arcturus_engine_buffer_new_host(arcturus_engine_device *device, void *memory, uint64_t length,
+    void (*released)(void *context), void *context);
 void arcturus_engine_buffer_free(arcturus_engine_buffer *buffer);
 void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer *buffer);

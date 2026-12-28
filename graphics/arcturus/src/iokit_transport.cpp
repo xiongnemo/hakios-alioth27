@@ -3,6 +3,7 @@
 // same as hakios's tools/mesa/hakios-drm/hakios.drm.c does for freedreno.
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <libkern/OSCacheControl.h>
 #include <mach/mach_time.h>
 
 #include <cerrno>
@@ -55,6 +56,12 @@ public:
     int64_t nowNs() override {
         // the driver's deadlines are of mach_continuous_time (drivers/gpu/hakios.gpu.cpp, millisecondsUntil)
         return int64_t(mach_continuous_time() * timebase_.numer / timebase_.denom);
+    }
+
+    void forget(void* address, uint64_t size) override {
+        // (cleaned and invalidated: the kernel pushed these lines out as the work was submitted, and only a line read
+        // again meanwhile, by a prefetch or by the program, is here to be dropped)
+        sys_dcache_flush(address, size_t(size));
     }
 
 private:

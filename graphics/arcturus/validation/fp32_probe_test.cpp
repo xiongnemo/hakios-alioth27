@@ -154,6 +154,19 @@ TEST(apple3_experiments_select_exactly_one_process_on_alioth) {
         CHECK(!on(args));
 }
 
+TEST(an_unproven_metal_option_is_off_unless_asked_for) {
+    auto on = [](const char* args) { return hm_metal_opt_in(0x06050002u, "SystemCheck", args, "metal_nocopy"); };
+    CHECK(!on(""));
+    CHECK(!on("gpu=1 metal=1"));
+    CHECK(!on("metal_nocopy"));                       // bare
+    CHECK(!on("metal_nocopy=0"));
+    CHECK(!on("metal_nocopy=Safari"));
+    CHECK(!on("xmetal_nocopy=1"));
+    CHECK(on("gpu=1 metal_nocopy=1 metal=1"));
+    CHECK(on("metal_nocopy=SystemCheck"));
+    CHECK(!hm_metal_opt_in(0x06030500u, "SystemCheck", "metal_nocopy=1", "metal_nocopy"));   // the A650 alone, so far
+}
+
 TEST(signed_base_has_a_per_client_gate_and_never_truncates_ns_integer) {
     const auto on = [](const char* args) {
         return hm_metal_option(0x06050002u, "SystemCheck", args, "metal_signed_base");

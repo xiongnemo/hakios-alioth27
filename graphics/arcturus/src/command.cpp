@@ -85,6 +85,16 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, b
     return addressed(new Buffer(std::move(bo), length));
 }
 
+std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* memory, uint64_t length, std::string* why) {
+    int error = 0;
+    std::unique_ptr<Bo> bo = gpu.hostBo(memory, length, &error);
+    if (bo == nullptr) {
+        *why = "the driver did not take " + std::to_string(length) + " bytes of the program's own memory: " + strerror(error);
+        return nullptr;
+    }
+    return addressed(new Buffer(std::move(bo), length));
+}
+
 namespace {
 // One slab is 32 draw tables. Pieces are cut at 256 bytes, which is more than anything in them wants (128 for a
 // program's preload and the border colour, 64 for a texture descriptor), and a piece of a page or more starts on a
@@ -694,6 +704,10 @@ void CommandBuffer::finish(Status s, bool recycle) {
     // (the queue kept alive to the end of this, whatever the handlers let go of: on the waiter's thread the waiter
     // holds it too, but a refused commit finishes on the committing thread, a deferred one on the Deferrer's)
     const std::shared_ptr<CommandQueue> queue = owner_;
+    // (before anybody is told it is done: whoever waits reads the memory next)
+    for (const BoUse& u : uses_) {
+        if (u.write && u.bo->host()) gpu_.written(*u.bo);
+    }
     status_ = s;
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
     if (s == kCompleted && tuning_) {

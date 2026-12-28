@@ -33,6 +33,7 @@ enum Request : uint32_t {
     kWaitFence = 0x47,
     kSubmitQueueNew = 0x4a,
     kSubmitQueueClose = 0x4b,
+    kHakiosHost = 0x7c,      // hakios's own (BoardGPU.cpp hostBuffer): pages of the caller's own memory as a buffer
     kHakiosSurface = 0x7e,   // hakios's own (hakios.gpu.cpp surfaceBuffer): an IOSurface's memory as a buffer, by the surface's ID
 };
 
@@ -61,11 +62,15 @@ struct DrmGemClose { uint32_t handle, pad; };
 // FourCC, 'BGRA' and so on) and PLANES
 struct HakiosSurface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
 constexpr uint32_t kHakiosDescribe = 0xffffffffu;
+// struct hakios_host (BoardGPU.cpp): BYTES of the caller's memory from ADDRESS (on a 4 KB page) in, the buffer's HANDLE back.
+// The kernel wires the pages for as long as the buffer is there and pushes them out of the cache at every submission
+// that names it. FLAGS: kBoGpuReadOnly or 0.
+struct HakiosHost { uint64_t address, bytes; uint32_t handle, flags; };
 
 static_assert(sizeof(MsmParam) == 24 && sizeof(MsmGemNew) == 16 && sizeof(MsmGemInfo) == 24, "msm_drm.h layout");
 static_assert(sizeof(MsmSubmitCmd) == 32 && sizeof(MsmSubmitBo) == 16 && sizeof(MsmGemSubmit) == 72, "msm_drm.h layout");
 static_assert(sizeof(MsmWaitFence) == 32, "msm_drm.h layout");
-static_assert(sizeof(HakiosSurface) == 40, "hakios.gpu.cpp layout");
+static_assert(sizeof(HakiosSurface) == 40 && sizeof(HakiosHost) == 24, "hakios.gpu.cpp layout");
 
 // what the kernel says of an IOSurface whose memory became a buffer
 struct SurfaceInfo {
@@ -114,6 +119,9 @@ public:
     virtual void unmap(uint32_t handle, void* address) = 0;
     // now, in nanoseconds of the clock the driver's deadlines are in (mach_continuous_time on the phone)
     virtual int64_t nowNs() = 0;
+    // the processor's cached copies of this process's ordinary memory given up: the GPU, which writes past the cache, has
+    // written it (host memory only; the buffers the driver makes are write-combined and never cached)
+    virtual void forget(void* address, uint64_t size) { (void)address; (void)size; }
 };
 
 // HakiosGPU's user client (Darwin only: src/iokit_transport.cpp). nullptr when there is no such service: no gpu=1,
@@ -135,6 +143,7 @@ public:
     uint64_t size() const { return size_; }
     uint64_t gpuAddress() const { return iova_; }
     void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
+    bool host() const { return host_; }     // the caller's own, ordinary memory (Gpu::hostBo)
 
 private:
     friend class Gpu;
@@ -148,6 +157,7 @@ private:
     uint32_t flags_ = 0;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown / pooled)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
+    bool host_ = false;      // the program's memory: never unmapped here
     bool poolable_ = false;  // true for Bo allocated via newBo (eligible for Gpu pool reuse)
 };
 
@@ -203,6 +213,12 @@ public:
     // (command.cpp: surfaceBuffer). nullptr with *error: ENOENT no such surface, ENOTSUP a surface around a program's
     // own memory, ENOMEM.
     std::unique_ptr<Bo> surfaceBo(uint32_t surfaceId, SurfaceInfo* info, int* error);
+    // SIZE bytes of this process's own memory from ADDRESS (the start of a page) as a buffer: no copy, the GPU reads and
+    // writes the same pages. The caller keeps the memory until the Bo is gone. nullptr with *error: EINVAL, ENOMEM, or
+    // what the kernel said of pages it cannot wire.
+    std::unique_ptr<Bo> hostBo(void* address, uint64_t size, int* error);
+    // after a submission that wrote BO, host memory: what the processor still holds of it is old
+    void written(const Bo& bo) { if (bo.host_) t_->forget(bo.cpu_, bo.size_); }
     // a Bo whose handle another Bo already owns (surfaceBo's second answer for a surface): its mapping undone, the
     // handle left open for the owner to close
     void disown(std::unique_ptr<Bo> bo);

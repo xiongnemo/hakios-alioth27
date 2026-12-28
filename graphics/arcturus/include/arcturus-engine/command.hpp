@@ -39,6 +39,13 @@ class Texture;
 class Buffer {
 public:
     Buffer(std::unique_ptr<Bo> bo, uint64_t length) : bo_(std::move(bo)), length_(length) {}
+    // (host memory) RELEASED once the last user has let go and the kernel has the pages no more: a command buffer the GPU
+    // has not finished is a user, so the memory's owner is told no earlier than it may use it again
+    ~Buffer() {
+        bo_.reset();
+        if (released_) released_();
+    }
+    void setReleased(std::function<void()> released) { released_ = std::move(released); }
     uint64_t length() const { return length_; }
     void* contents() const { return bo_->cpu(); }
     uint64_t gpuAddress() const { return bo_->gpuAddress(); }
@@ -57,11 +64,14 @@ public:
 private:
     std::unique_ptr<Bo> bo_;
     uint64_t length_;
+    std::function<void()> released_;
     std::atomic<bool> gpuOnly_{false};
     mutable std::atomic<bool> discarded_{false};
 };
 
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero = true);
+// LENGTH bytes of the program's own memory from MEMORY (the start of a page) as a Buffer, nothing copied (Gpu::hostBo)
+std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* memory, uint64_t length, std::string* why);
 // the live Buffer whose memory holds GPU address ADDRESS, and *OFFSET its offset in it; nullptr when none does. An
 // argument buffer names a buffer member by the address it was encoded with (setBuffer:offset:atIndex:, or the
 // gpuAddress an application writes itself), and this is how the draw finds the Buffer to bind and keep.

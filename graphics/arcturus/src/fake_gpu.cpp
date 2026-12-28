@@ -2910,6 +2910,13 @@ void FakeGpu::worker() {
     }
 }
 
+void FakeGpu::forget(void* address, uint64_t size) {
+    std::unique_lock<std::mutex> g(lock_);
+    for (auto& [handle, b] : buffers_) {
+        if (b.host == address && size == b.hostBytes) memcpy(b.host, b.bytes.data(), b.hostBytes);
+    }
+}
+
 int FakeGpu::call(uint32_t request, void* data, size_t size) {
     std::unique_lock<std::mutex> g(lock_);
     switch (request) {
@@ -2974,6 +2981,19 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         }
         return buffers_.erase(handle) ? 0 : ENOENT;
     }
+    case kHakiosHost: {
+        if (size != sizeof(HakiosHost)) return EINVAL;
+        auto* h = static_cast<HakiosHost*>(data);
+        if (h->bytes == 0 || (h->address & 4095) != 0) return EINVAL;   // hostBuffer's own checks
+        const uint64_t whole = (h->bytes + 4095) & ~4095ull;
+        Buffer b{nextIova_, std::vector<uint8_t>(whole, 0xcd)};
+        b.host = reinterpret_cast<uint8_t*>(uintptr_t(h->address));
+        b.hostBytes = h->bytes;
+        nextIova_ += (whole + 0xffff) & ~0xffffull;
+        h->handle = nextHandle_++;
+        buffers_.emplace(h->handle, std::move(b));
+        return 0;
+    }
     case kHakiosSurface: {
         if (size != sizeof(HakiosSurface)) return EINVAL;
         auto* r = static_cast<HakiosSurface*>(data);
@@ -3022,7 +3042,9 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s->bos));
         auto* cmds = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s->cmds));
         for (uint32_t i = 0; i < s->nr_bos; i++) {
-            if (buffers_.count(bos[i].handle) == 0) return ENOENT;   // a buffer the GPU would not know: refused
+            auto b = buffers_.find(bos[i].handle);
+            if (b == buffers_.end()) return ENOENT;   // a buffer the GPU would not know: refused
+            if (b->second.host != nullptr) memcpy(b->second.bytes.data(), b->second.host, b->second.hostBytes);
         }
         Job job{0, {}};
         for (uint32_t i = 0; i < s->nr_cmds; i++) {

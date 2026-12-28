@@ -90,6 +90,52 @@ TEST(copy_moves_the_bytes) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// The program's own memory as a buffer (Metal's no-copy buffer): the GPU sees what the program writes after the buffer was
+// made, the program what the GPU wrote, and the memory's owner is told only once nothing uses it.
+TEST(host_memory_is_shared_and_let_go_last) {
+    constexpr size_t kBytes = 0x8000;
+    Rig r;
+    uint8_t* mine = static_cast<uint8_t*>(aligned_alloc(0x4000, kBytes));
+    memset(mine, 0x11, kBytes);
+    std::string why;
+    CHECK(hostBuffer(*r.gpu, mine + 64, 0x4000, &why) == nullptr);   // not the start of a page
+    CHECK(!why.empty());
+    auto host = hostBuffer(*r.gpu, mine, kBytes, &why);
+    CHECK(host != nullptr);
+    if (host == nullptr) return;
+    CHECK(host->contents() == mine);
+    CHECK_EQ(host->length(), uint64_t(kBytes));
+    std::atomic<int> released{0};
+    host->setReleased([&released] { released++; });
+    auto other = buffer(r, kBytes);
+
+    memset(mine, 0x22, kBytes);                      // after the buffer was made, before the GPU reads it
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->copy(*host, 0, *other, 0, kBytes));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK_EQ(static_cast<uint8_t*>(other->contents())[kBytes - 1], 0x22);
+
+    memset(other->contents(), 0x33, kBytes);         // and back: the GPU writes the program's pages
+    cb = r.queue->commandBuffer();
+    CHECK(cb->copy(*other, 0, *host, 0, kBytes));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK_EQ(mine[0], 0x33);
+    CHECK_EQ(mine[kBytes - 1], 0x33);
+
+    cb = r.queue->commandBuffer();                   // let go of while a command buffer still uses it
+    cb->keep(host);
+    CHECK(cb->copy(*host, 0, *other, 0, kBytes));
+    host.reset();
+    CHECK_EQ(released.load(), 0);
+    cb->commit();
+    cb->waitUntilCompleted();
+    cb.reset();
+    CHECK_EQ(released.load(), 1);
+    free(mine);
+}
+
 TEST(fill_any_length) {
     Rig r;
     auto b = buffer(r, 1 << 20);

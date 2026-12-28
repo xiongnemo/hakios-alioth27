@@ -605,8 +605,11 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	void (^_deallocator)(void *, NSUInteger);
 	void *_callerBytes;
 	NSUInteger _callerLength;
+	BOOL _host;             /* the caller's own pages, not the driver's memory (metal_nocopy) */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length;
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device host:(void *)bytes length:(NSUInteger)length
+			 deallocator:(void (^)(void *, NSUInteger))deallocator;
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length zero:(BOOL)zero;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (arcturus_engine_buffer *)hakiosBuffer;
@@ -4087,6 +4090,7 @@ hm_install_dynamic_stride(void)
 }
 
 static bool hm_apple3;
+static bool hm_nocopy;     /* metal_nocopy */
 
 static bool
 hm_apple3_enabled(void)
@@ -4113,6 +4117,8 @@ hm_device_policy(uint32_t chip)
 			if (hm_apple3) hm_print("metal-apple3: enabled for %s (family unchanged)\n", name);
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
+			hm_nocopy = hm_metal_opt_in(chip, name, args, "metal_nocopy");
+			if (hm_nocopy) hm_print("metal-nocopy: enabled for %s\n", name);
 			if (hm_metal_option(chip, name, args, "metal_vertex_stride")) {
 				hm_dynamic_stride = hm_install_dynamic_stride();
 				if (!hm_dynamic_stride) hm_print("metal-family: dynamic stride unavailable for %s\n", name);
@@ -4663,8 +4669,9 @@ hm_print_callers(const char *what)
 	return buffer;
 }
 
-/* The GPU's memory is the kernel's allocation and nothing else: an application's own pages cannot be handed to it as
- * they are. So the bytes are copied into GPU memory as the buffer is made, and the deallocator is kept and called when
+/* Boot-arg metal_nocopy (=1 every client, =NAME that one, off by default): the application's own pages are the buffer, as Metal
+ * promises: the kernel wires them and gives them to the GPU (kHakiosHost). Without it, or when the kernel does not take
+ * them, the bytes are copied into GPU memory as the buffer is made, and the deallocator is kept and called when
  * the buffer goes, as Metal promises. What the copy loses is the sharing: a write by the GPU is not seen in the caller's
  * pages, nor a later write by the caller in the GPU's. QuartzCore's one caller (CA::OGL::MetalContext::
  * copy_image_to_texture) wraps a decoded image to blit it into a texture at once, which loses neither; refusing it had
@@ -4672,8 +4679,16 @@ hm_print_callers(const char *what)
 - (id)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	ArcturusBuffer *buffer = [self newBufferWithBytes:bytes length:length options:options];
+	ArcturusBuffer *buffer = nil;
 
+	if (hm_nocopy && bytes != NULL && length != 0) {
+		buffer = [[ArcturusBuffer alloc] initWithHakiosDevice:self host:bytes length:length deallocator:deallocator];
+		if (buffer != nil) {
+			HM_ONCE("a no-copy buffer of %lu bytes: the program's own pages, nothing copied\n", (unsigned long)length);
+			return buffer;
+		}
+	}
+	buffer = [self newBufferWithBytes:bytes length:length options:options];
 	HM_ONCE("a no-copy buffer was asked for; its bytes are copied into GPU memory, so neither side sees the other's later "
 		"writes\n");
 	if (buffer != nil && deallocator != nil) {
@@ -6840,6 +6855,55 @@ HM_REFUSES_OUT_LOUD
 	_callerLength = length;
 }
 
+/* what a no-copy buffer owes its caller, told by the engine once neither the GPU nor the kernel has the pages */
+struct hm_host_caller {
+	void (^deallocator)(void *, NSUInteger);
+	void *bytes;
+	NSUInteger length;
+};
+
+static void
+hm_host_released(void *context)
+{
+	struct hm_host_caller *c = context;
+
+	c->deallocator(c->bytes, c->length);
+	[c->deallocator release];
+	free(c);
+}
+
+/* nil when the kernel does not take the pages (not the start of a page, not wirable): the caller copies then */
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device host:(void *)bytes length:(NSUInteger)length
+			 deallocator:(void (^)(void *, NSUInteger))deallocator
+{
+	struct hm_host_caller *c = NULL;
+
+	self = [super init];
+	if (self == nil) {
+		return nil;
+	}
+	if (deallocator != nil) {
+		if ((c = malloc(sizeof(*c))) == NULL) {
+			[self release];
+			return nil;
+		}
+		*c = (struct hm_host_caller){ [deallocator copy], bytes, length };
+	}
+	_buffer = arcturus_engine_buffer_new_host([device hakiosDevice], bytes, length, c != NULL ? hm_host_released : NULL, c);
+	if (_buffer == NULL) {
+		HM_ONCE("a no-copy buffer of %lu bytes from %p: %s; copied instead\n", (unsigned long)length, bytes, arcturus_engine_error());
+		if (c != NULL) {
+			[c->deallocator release];
+			free(c);
+		}
+		[self release];
+		return nil;
+	}
+	_host = YES;
+	_device = [device retain];
+	return self;
+}
+
 - (arcturus_engine_buffer *)hakiosBuffer { return _buffer; }
 
 - (void *)contents          { return arcturus_engine_buffer_contents(_buffer); }
@@ -6854,8 +6918,8 @@ HM_REFUSES_OUT_LOUD
 
 /* what was asked for does not change what was given: one kind of memory, described as what it is */
 - (MTLStorageMode)storageMode               { return MTLStorageModeShared; }
-- (MTLCPUCacheMode)cpuCacheMode             { return MTLCPUCacheModeWriteCombined; }
-- (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
+- (MTLCPUCacheMode)cpuCacheMode             { return _host ? MTLCPUCacheModeDefaultCache : MTLCPUCacheModeWriteCombined; }
+- (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | (_host ? MTLResourceCPUCacheModeDefaultCache : MTLResourceCPUCacheModeWriteCombined); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return nil; }   /* every buffer is its own allocation; nil is Metal's answer for that */
 - (NSUInteger)heapOffset                    { return 0; }

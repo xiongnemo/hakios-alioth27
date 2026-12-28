@@ -555,6 +555,19 @@ arcturus_engine_buffer* arcturus_engine_buffer_new_unzeroed(arcturus_engine_devi
     return bufferNewImpl(d, length, false);
 }
 
+arcturus_engine_buffer* arcturus_engine_buffer_new_host(arcturus_engine_device* d, void* memory, uint64_t length, void (*released)(void*), void* context) {
+    std::string why;
+    auto b = hostBuffer(*d->gpu, memory, length, &why);
+    if (b == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    if (released != nullptr) b->setReleased([released, context] { released(context); });
+    auto* r = new arcturus_engine_buffer;
+    r->buffer = std::move(b);
+    return r;
+}
+
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }

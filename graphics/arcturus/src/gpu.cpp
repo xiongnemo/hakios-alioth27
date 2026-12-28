@@ -132,9 +132,34 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
 }
 
+std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error) {
+    *error = 0;
+    if (address == nullptr || size == 0 || (uintptr_t(address) & (kPage - 1)) != 0) {
+        *error = EINVAL;
+        return nullptr;
+    }
+    HakiosHost h{};
+    h.address = uint64_t(uintptr_t(address));
+    h.bytes = size;
+    if ((*error = t_->call(kHakiosHost, &h, sizeof(h))) != 0) {
+        return nullptr;
+    }
+    MsmGemInfo info{};
+    info.handle = h.handle;
+    info.info = kInfoGetIova;
+    if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
+        DrmGemClose c{h.handle, 0};
+        t_->call(kGemClose, &c, sizeof(c));
+        return nullptr;
+    }
+    std::unique_ptr<Bo> bo(new Bo(*this, h.handle, size, info.value, address));
+    bo->host_ = true;
+    return bo;
+}
+
 void Gpu::disown(Bo& bo) {
     if (bo.cpu_ != nullptr) {
-        t_->unmap(bo.handle_, bo.cpu_);
+        if (!bo.host_) t_->unmap(bo.handle_, bo.cpu_);
         bo.cpu_ = nullptr;
     }
     bo.owned_ = false;
@@ -183,7 +208,7 @@ void Gpu::release(Bo& bo) {
         }
         if (!bo.owned_) return;
     }
-    if (bo.cpu_ != nullptr) {
+    if (bo.cpu_ != nullptr && !bo.host_) {
         t_->unmap(bo.handle_, bo.cpu_);
     }
     DrmGemClose c{bo.handle_, 0};

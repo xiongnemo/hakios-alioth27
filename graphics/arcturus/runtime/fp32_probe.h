@@ -116,6 +116,16 @@ hm_metal_option(uint32_t chip, const char *name, const char *args, const char *k
 	return length == strlen(name) && !memcmp(value, name, length);
 }
 
+/* The other way round, for what has not been seen on the phone yet: off, unless KEY=1 (every client) or KEY=NAME (that one). */
+static inline bool
+hm_metal_opt_in(uint32_t chip, const char *name, const char *args, const char *key)
+{
+	const char *value;
+	size_t length;
+	if (chip != 0x06050002u || !hm_device_process(name) || !hm_device_option(args, key, &value, &length) || !value) return false;
+	return (length == 1 && *value == '1') || (length == strlen(name) && !memcmp(value, name, length));
+}
+
 static inline bool
 hm_base_fits(int64_t base)
 {
