@@ -87,7 +87,7 @@ fg_percent(uint8_t raw)
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 
 struct rest_edge {
-	uint64_t time, idle[8], level[6], ticks, lost;
+	uint64_t time, idle[8], level[REST_GPU_STATES], ticks, lost;
 	unsigned idle_valid, light;
 	bool gpu_valid;
 };
@@ -126,11 +126,11 @@ rest_edge(struct rest_edge *e, uint64_t now)
 		if (v & 1) continue;
 		unsigned row = __atomic_load_n(&g->level, __ATOMIC_RELAXED);
 		uint64_t since = __atomic_load_n(&g->change, __ATOMIC_RELAXED);
-		for (unsigned i = 0; i < 6; i++) {
+		for (unsigned i = 0; i < REST_GPU_STATES; i++) {
 			e->level[i] = __atomic_load_n(&g->residence[i], __ATOMIC_RELAXED);
 		}
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		if (v == __atomic_load_n(&g->version, __ATOMIC_RELAXED) && since <= now && row < 6) {
+		if (v == __atomic_load_n(&g->version, __ATOMIC_RELAXED) && since <= now && row < REST_GPU_STATES) {
 			e->level[row] += now - since;
 			e->gpu_valid = true;
 			break;
@@ -168,12 +168,12 @@ rest_sample(uint64_t now, bool valid, int ua, int usb, int charger)
 	unsigned span = rest_ms(now - s->time);
 	if (span < 30000) return;
 	rest_edge(&e, now);
-	int idle[8], level[6];
+	int idle[8], level[REST_GPU_STATES];
 	for (unsigned i = 0; i < 8; i++) {
 		idle[i] = (s->idle_valid & e.idle_valid & (1u << i)) && e.idle[i] >= s->idle[i] ?
 		    (int)rest_ms(e.idle[i] - s->idle[i]) : -1;
 	}
-	for (unsigned i = 0; i < 6; i++) {
+	for (unsigned i = 0; i < REST_GPU_STATES; i++) {
 		level[i] = s->gpu_valid && e.gpu_valid && e.level[i] >= s->level[i] ?
 		    (int)rest_ms(e.level[i] - s->level[i]) : -1;
 	}
@@ -185,12 +185,17 @@ rest_sample(uint64_t now, bool valid, int ua, int usb, int charger)
 		at += snprintf(raw + at, sizeof(raw) - at, "%s%d", i ? "," : "", meter.samples[i]);
 	}
 	if (meter.good) snprintf(average, sizeof(average), "%d", (int)(meter.sum / meter.good));
+	/* Preserve the original line on boots without GX slumber. Unknown
+	 * time stays unknown, including when a transition fails. */
+	char gx[64] = "";
+	if (level[REST_GX_ASLEEP] > 0 || level[REST_GX_SWITCH] > 0)
+		snprintf(gx, sizeof(gx), " gx_off_ms=%d gx_switch_ms=%d", level[REST_GX_ASLEEP], level[REST_GX_SWITCH]);
 	say("power-rest: ms=%u avg_out_ua=%s n=%u bad=%u usb=%d charging=%d suspend=hw-only light=%d "
-	    "cpu_idle_ms=%d,%d,%d,%d,%d,%d,%d,%d gpu_ms_1_5=%d,%d,%d,%d,%d unknown=%d work_us=%llu lost=%llu seq=%u out_ua=%s end\n",
+	    "cpu_idle_ms=%d,%d,%d,%d,%d,%d,%d,%d gpu_ms_1_5=%d,%d,%d,%d,%d unknown=%d%s work_us=%llu lost=%llu seq=%u out_ua=%s end\n",
 	    span, average, meter.good, meter.bad, meter.usb, meter.charger,
 	    s->light != e.light ? 2 : (e.light & 3) == REST_DARK ? 0 : (e.light & 3) == REST_LIT ? 1 : -1,
 	    idle[0], idle[1], idle[2], idle[3], idle[4], idle[5], idle[6], idle[7],
-	    level[1], level[2], level[3], level[4], level[5], level[0],
+	    level[1], level[2], level[3], level[4], level[5], level[0], gx,
 	    (unsigned long long)((e.ticks - s->ticks) * 10 / 192), (unsigned long long)(e.lost - s->lost), ++meter.seq, raw);
 	*s = e;
 	meter.sum = meter.good = meter.bad = 0;

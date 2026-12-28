@@ -120,6 +120,7 @@ gx_sleep(void)
 	/* Publish both flags before the very first write that can drop GX.
 	 * A panic from here on must never try to halt RBBM. */
 	gx_rest.phase = GX_DOWN;
+	if (gx_rest.mode == 2 && rest_enabled()) rest_state_at(REST_GX_SWITCH, mach_absolute_time());
 	core_runs = core_is_on = false;
 	hakios_barrier();
 	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1u << 31);
@@ -144,7 +145,7 @@ gx_sleep(void)
 	gx_rest.since = now_us();
 	gx_rest.phase = GX_SLEEP;
 	gx_rest.sleeps++;
-	if (rest_enabled()) rest_change_at(0, mach_absolute_time());
+	if (gx_rest.mode == 2 && rest_enabled()) rest_state_at(REST_GX_ASLEEP, mach_absolute_time());
 	gx_note("RSCC asleep, GX off, CX SMMU zap retained");
 	return true;
 }
@@ -156,6 +157,7 @@ gx_wake(void)
 		return false;
 	uint64_t began = now_us();
 	gx_rest.phase = GX_WAKING;
+	if (gx_rest.mode == 2 && rest_enabled()) rest_state_at(REST_GX_SWITCH, mach_absolute_time());
 	gx_rest.asleep += began - gx_rest.since;
 	gx_note("waking GMU and restoring HFI queues");
 	if (!rest_llc_clocks() || !rest_llc_context() || !rest_gmu_restart()) return gx_rest_fail("GMU restart");

@@ -298,6 +298,35 @@ rest_window(void)
 }
 
 static void
+rest_sleep_windows(void)
+{
+	phone("alioth");
+	boot_args = "battery=1 power_rest=1 gpu_rest=2";
+	rest_start();
+	const uint64_t ms = 1000000;
+	hakios_rest_light = REST_LIT;
+	rest_change_at(1, ms);
+	rest_sample(ms, true, 0, 0, 0);
+	for (unsigned i = 1; i <= 12; ++i) {
+		/* The same sleep straddles the edge between the two windows. */
+		if (i == 1) {
+			rest_state_at(REST_GX_SWITCH, 2001 * ms);
+			rest_state_at(REST_GX_ASLEEP, 2004 * ms);
+		}
+		if (i == 7) {
+			rest_state_at(REST_GX_SWITCH, 33001 * ms);
+			rest_change_at(1, 33026 * ms);
+		}
+		rest_sample((1 + i * 5000) * ms, true, 250000, 0, 0);
+	}
+	CHECK(logged("gpu_ms_1_5=2000,0,0,0,0 unknown=0 gx_off_ms=27997 gx_switch_ms=3"), "sleep entry: %s", log_text);
+	CHECK(logged("gpu_ms_1_5=26975,0,0,0,0 unknown=0 gx_off_ms=3000 gx_switch_ms=25"), "wake: %s", log_text);
+	rest_change_at(6, 60002 * ms);
+	CHECK(hakios_rest_gpu.level == 0, "invalid OPP cannot be counted as GX off");
+	no_write();
+}
+
+static void
 rest_polls(void)
 {
 	phone("alioth");
@@ -322,7 +351,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "rest_off", rest_off }, { "rest_foreign", rest_foreign }, { "rest_window", rest_window }, { "rest_polls", rest_polls },
+		{ "rest_sleep_windows", rest_sleep_windows }, { "rest_off", rest_off }, { "rest_foreign", rest_foreign }, { "rest_window", rest_window }, { "rest_polls", rest_polls },
 		{ "reads_the_battery", reads_the_battery }, { "the_scale", the_scale }, { "charging", charging },
 		{ "copies_differ", copies_differ }, { "dropped", dropped }, { "silent_charger", silent_charger },
 		{ "no_battery", no_battery }, { "gauge_alone", gauge_alone }, { "no_gauge", no_gauge },

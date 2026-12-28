@@ -4,9 +4,10 @@
 #ifndef HAKIOS_POWER_REST_H
 #define HAKIOS_POWER_REST_H
 
+enum { REST_GX_ASLEEP = 6, REST_GX_SWITCH, REST_GPU_STATES };
 struct rest_gpu {
-	uint32_t version, level;             /* 0 unknown, 1..5 last confirmed OPP */
-	uint64_t change, residence[6];       /* absolute ticks */
+	uint32_t version, level;             /* 0 unknown, 1..5 last confirmed OPP, 6..7 GX transition accounting */
+	uint64_t change, residence[REST_GPU_STATES];       /* absolute ticks */
 	uint64_t ticks, lost;                /* 19.2 MHz work ticks and unmeasured jobs */
 };
 extern struct rest_gpu hakios_rest_gpu;
@@ -26,10 +27,10 @@ rest_enabled(void)
 /* Single writer: startup before publication, then under the GPU lock.
  * The reader cannot block a submission. It discards a racing snapshot. */
 static inline void
-rest_change_at(unsigned level, uint64_t now)
+rest_state_at(unsigned level, uint64_t now)
 {
 	struct rest_gpu *g = &hakios_rest_gpu;
-	if (level > 5) level = 0;
+	if (level >= REST_GPU_STATES) level = 0;
 	unsigned old = __atomic_load_n(&g->level, __ATOMIC_RELAXED);
 	uint64_t last = __atomic_load_n(&g->change, __ATOMIC_RELAXED);
 	if (level == old || now < last) return;
@@ -38,6 +39,13 @@ rest_change_at(unsigned level, uint64_t now)
 	__atomic_store_n(&g->change, now, __ATOMIC_RELAXED);
 	__atomic_store_n(&g->level, level, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&g->version, 1, __ATOMIC_RELEASE);
+}
+
+static inline void
+rest_change_at(unsigned level, uint64_t now)
+{
+	/* Never interpret a bad operating point as a power transition. */
+	rest_state_at(level <= 5 ? level : 0, now);
 }
 
 static inline void

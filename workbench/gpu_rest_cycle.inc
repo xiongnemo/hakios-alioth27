@@ -102,6 +102,7 @@ static void
 gx_cycle(void)
 {
 	gx_setup(true, true);
+	hakios_rest_enabled = true;
 	uint64_t leaf = core_space.last_table[0];
 	*gx_done = 40;
 	gx_idle_tick(1000);
@@ -114,7 +115,8 @@ gx_cycle(void)
 	CHECK(hakios_alioth_gpu_guard_tick() && !gx_rest.sleeps, "no early stop");
 	gx_inject = true;
 	cmd_us++;
-	CHECK(hakios_alioth_gpu_guard_tick() && gx_rest.phase == GX_SLEEP && !gx_inject,
+	CHECK(hakios_alioth_gpu_guard_tick() && gx_rest.phase == GX_SLEEP && !gx_inject &&
+	    hakios_rest_gpu.level == REST_GX_ASLEEP,
 	    "slept at the deadline: %s", log_text);
 	uint64_t ib[2] = {1,1};
 	unsigned before = write_count;
@@ -123,7 +125,7 @@ gx_cycle(void)
 	CHECK(hakios_alioth_gpu_guard_tick() && logged("sleeping=1") && !ib[0] && !ib[1] &&
 	    !hakios_adreno_core_mhz() && write_count == before && gpu_kept, "quiet while asleep");
 	CHECK(hakios_gpu_submit(NULL, NULL, 0, true) == 42 && gx_rest.wakes == 1 &&
-	    gx_rest.longest && *gx_done == 41 && core_space.last_table[0] == leaf,
+	    hakios_rest_gpu.level == 1 && gx_rest.longest && *gx_done == 41 && core_space.last_table[0] == leaf,
 	    "new fence after a verified cycle: %s", log_text);
 	*gx_done = 42;
 	CHECK(!gx_rest.idle && gx_sleep() && hakios_gpu_submit(NULL, NULL, 0, false) == 43 &&
