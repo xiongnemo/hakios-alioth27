@@ -132,9 +132,10 @@ hm_icb_range_buffer(uint64_t bytes, uint64_t offset)
 
 // Shared verbatim by the MSL kernel and the host tests. Input and output
 // are trusted, separate allocations. Only the two range words are dynamic.
+// (No bool in it: <stdbool.h> makes that _Bool on the way into the text, which the MSL compiler does not know.)
 #define HM_ICB_GATE \
 	unsigned slot = cmd[0], cap = cmd[1]; \
-	bool take = first <= cap && count <= cap-first && slot >= first && slot-first < count; \
+	unsigned take = first <= cap && count <= cap-first && slot >= first && slot-first < count; \
 	for (unsigned j=0; j<5; ++j) dst[j] = take ? cmd[2+j] : 0u;
 #define HM_ICB_TEXT_(...) #__VA_ARGS__
 #define HM_ICB_TEXT(...) HM_ICB_TEXT_(__VA_ARGS__)
@@ -158,9 +159,9 @@ hm_icb_gpu_layout(const struct hm_icb_layout *d)
 #define HM_ICB_READ_SLOT \
 	unsigned slot = i, cap = commands[0], op = commands[1]; \
 	unsigned at = 4 + 16*i; \
-	bool ok = commands[at]==op && ((op==1 && commands[at+1]==3) || \
+	unsigned ok = commands[at]==op && ((op==1 && commands[at+1]==3) || \
 	    (op==32 && commands[at+7]==1 && commands[at+8]==1 && commands[at+9]==1)); \
-	bool take = ok && first <= cap && count <= cap-first && slot >= first && slot-first < count; \
+	unsigned take = ok && first <= cap && count <= cap-first && slot >= first && slot-first < count; \
 	for (unsigned j=0; j<5; ++j) dst[j] = take ? commands[at+2+j] : 0u;
 #define HM_ICB_ENCODE_MSL "#include <metal_stdlib>\nusing namespace metal;\n" \
 	"kernel void hm_filter_icb(device const uint *range [[buffer(0)]]," \
