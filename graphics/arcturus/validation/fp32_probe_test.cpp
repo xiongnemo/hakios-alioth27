@@ -158,7 +158,7 @@ TEST(apple3_experiments_select_one_process_or_all_on_alioth) {
         CHECK(!on(args));
 }
 
-TEST(apple3_limit_shared_memory_is_published_only_in_the_selected_process) {
+TEST(apple3_limit_shared_memory_is_published_only_where_it_is_asked_for) {
     auto bytes = [](uint32_t chip, const char* name, const char* args) {
         return hm_apple3_shared_bytes(hm_apple3_requested(chip, name, args));
     };
@@ -166,7 +166,7 @@ TEST(apple3_limit_shared_memory_is_published_only_in_the_selected_process) {
     const char* args = "metal_apple3=SystemCheck";
     CHECK_EQ(bytes(chip, "SystemCheck", args), 16384u);
     CHECK_EQ(bytes(chip, "SystemCheck", ""), 0u);   // keep the base class, even an absent selector
-    CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=1"), 0u);
+    CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=1"), 16384u);  // every program
     CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=SystemCheck metal_apple3=0"), 0u);
     CHECK_EQ(bytes(chip, "SystemCheck", "metal_apple3=0"), 0u);
     CHECK_EQ(bytes(chip, "SpringBoard", args), 0u);
