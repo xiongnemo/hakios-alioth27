@@ -4292,6 +4292,9 @@ hm_install_patch_setters(void)
 			    method_getImplementation(scale), method_getTypeEncoding(scale));
 }
 
+static bool hm_skip_import;
+_Static_assert((MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget |
+    MTLTextureUsagePixelFormatView) == 23, "shared shadow usage bits");
 static uint32_t hm_trace_row;
 
 static void
@@ -4330,6 +4333,8 @@ hm_device_policy(uint32_t chip)
 		if (chip == 0x06050002u) {
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
 			hm_trace_row = hm_surface_row(args);
+			hm_skip_import = hm_skip_import_requested(chip, name, args);
+			if (hm_skip_import) hm_print("surf-row: skip failed 992 imports enabled for %s\n", name);
 			hm_apple3 = hm_apple3_requested(chip, name, args);
 			arcturus_engine_compiler_apple3(hm_apple3);
 			if (hm_apple3) hm_patch_setters = hm_install_patch_setters();
@@ -6825,6 +6830,13 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 		t = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:MTLTextureUsageShaderRead];
 		[t hakiosShadowYCbCr:surface format:[descriptor pixelFormat]];
 		return t;
+	} else if (hm_skip_import && hm_skip_import_992(IOSurfaceGetBytesPerRow(surface), IOSurfaceGetPlaneCount(surface),
+	    plane, [descriptor width], [descriptor height], [descriptor pixelFormat], [descriptor usage])) {
+		/* BoardGPU returns info.bytesPerRow unchanged for either kind of
+		 * surface. Avoid making a GPU mapping (or a client snapshot) just
+		 * to learn that a 992-byte row has a remainder of 32. */
+		texture = NULL;
+		HM_ONCE("surf-row: skipped 992 import sid=%u shadow required\n", IOSurfaceGetID(surface));
 	} else {
 		/* A surface is drawn into whatever usage its texture was asked with: CoreAnimation renders a material's
 		 * snapshot (the App Library's blurred wallpaper) into a texture it made with ShaderRead alone, and Apple's

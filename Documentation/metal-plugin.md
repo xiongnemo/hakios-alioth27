@@ -388,6 +388,10 @@ path at slope 0.625. Host tests cover the policy and backing allocation. Pixel c
   explicit row size. `wrap` marks existing user memory. `room64` only measures
   capacity for an aligned packed layout. Even where it fits, the producer must
   choose the stride before it writes. No pixel data or addresses are logged.
+  A separate A650 trial, `metal_skip_import=backboardd`, bypasses doomed 992-byte
+  single-plane imports before making the same aligned shadow. This saves GPU
+  mapping attempts and can save copying a client snapshot. The texture still
+  needs its own aligned rows and retains the same write-back behaviour.
 - **Camera service on the A650.** The opt-in `metal_camera=1` shows cameracaptured the device
   without changing `metal_procs`. A matching `metal_not` or `arcturus_not` still excludes it.
   A missing or repeated option leaves the existing visibility rules in effect. The

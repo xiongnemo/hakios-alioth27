@@ -272,3 +272,4 @@ The process selection tests in `graphics/arcturus/validation/fp32_probe_test.cpp
 same target. They check that `metal_camera=1` admits only cameracaptured on the A650, and
 refuse missing, malformed or repeated keys.
 The same suite checks that the IOSurface trace accepts only one bounded decimal row size.
+It also checks the 992-byte import trial against aligned pitches and multi-plane surfaces.

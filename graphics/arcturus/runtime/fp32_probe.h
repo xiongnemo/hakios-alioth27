@@ -120,6 +120,25 @@ hm_surface_row(const char *args)
 	return row;
 }
 
+/* The K40 trial only skips imports that wrapSurface would reject for
+ * pitch alone. Keep all the usual shadow and write-back requirements. */
+static inline bool
+hm_skip_import_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *value;
+	size_t length;
+	return chip == 0x06050002u && name && !strcmp(name, "backboardd") &&
+	       hm_device_option(args, "metal_skip_import", &value, &length) && value &&
+	       length == strlen(name) && !memcmp(name, value, length);
+}
+
+static inline bool
+hm_skip_import_992(size_t row, size_t planes, size_t plane, size_t width, size_t height, size_t format, size_t usage)
+{
+	return row == 992 && planes <= 1 && !plane && width && height && format != 500 && format != 540 &&
+	       !(usage & ~(size_t)(1 | 2 | 4 | 16)); /* read, write, render target or pixel format view */
+}
+
 /* Opt in one process for independent Apple3 tests. No family claim, no wildcards. */
 static inline bool
 hm_apple3_requested(uint32_t chip, const char *name, const char *args)
