@@ -239,6 +239,13 @@ void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
+enum mini_event_state { ME_FORMAT, ME_NONE, ME_BAD, ME_PENDING, ME_READY, ME_STATES };
+struct mini_event_sample {
+	enum mini_event_state state;
+	int32_t signaller; /* latest observed trap, not necessarily the first to cross this value */
+};
+void MiniIOSurfaceSampleEvent(OSObject *obj, uint64_t target, struct mini_event_sample *sample);
+
 struct mini_submit_stamp {
 	uint64_t at, held;       /* absolute time of successful submission, time held for a display reader */
 	int32_t pid;

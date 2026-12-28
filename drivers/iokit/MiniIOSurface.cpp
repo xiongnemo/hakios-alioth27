@@ -1262,6 +1262,7 @@ MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat,
 /* The event: kept by an IOSurfaceSendRight (whose port is the event's) in memory of no type -- a class of its own was one kalloc type
  * too many for its size (g2k17 panicked at boot: KT_ZONES_FOR_SIZE_SIZE). */
 struct mini_event_data {
+	int32_t                        signaller;     /* fb_swap_guard, under gEventLock */
 	IOBufferMemoryDescriptor *      page;
 	volatile uint64_t *             value;
 	uint64_t                        id;
@@ -2589,6 +2590,19 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+/* Only observe an event resolved from the caller's own port space.
+ * Never wait, signal, alias the shared page or retain a right in the queue. */
+void
+MiniIOSurfaceSampleEvent(OSObject *obj, uint64_t target, struct mini_event_sample *sample)
+{
+	MiniSharedEvent *event = OSDynamicCast(IOSurfaceSendRight, obj);
+	if (!event || !event->ev || !event->ev->value) return;
+	IOLockLock(gEventLock);
+	sample->state = *event->ev->value >= target ? ME_READY : ME_PENDING;
+	if (sample->state == ME_READY) sample->signaller = event->ev->signaller;
+	IOLockUnlock(gEventLock);
+}
+
 /* IOSurfaceSharedEvent (MiniSharedEvent above) */
 
 MiniSharedEvent *
@@ -2923,6 +2937,7 @@ IOSurfaceRootUserClient::trapEventSignal(void * p1, void * p2, void * p3, void *
 		return kIOReturnBadArgument;
 	}
 	IOLockLock(gEventLock);
+	if (MiniIOSurfaceTracing()) event->ev->signaller = proc_selfpid();
 	*event->ev->value = value;
 	IOLockWakeup(gEventLock, (event_t) event, false);
 	IOLockUnlock(gEventLock);

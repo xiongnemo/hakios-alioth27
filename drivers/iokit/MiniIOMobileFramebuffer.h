@@ -165,6 +165,18 @@ fb_alioth_big_frame(uint64_t address, uint32_t allocation, uint32_t page)
 }
 
 
+/* 24B119 kern_SwapEnd sends the 0x6e0 bytes at connection+0x18. Read
+ * the original packet here, before SWAP26_SHIFT. Only the bottom layer.
+ * Never guess an event from a shorter or a newer format. */
+static inline bool
+fb_wait_event(const uint8_t *packet, size_t len, uint32_t *port, uint64_t *target)
+{
+	if (!packet || len != 0x6e0) return false;
+	memcpy(port, packet + 0x2a8, sizeof(*port));
+	memcpy(target, packet + 0x50, sizeof(*target));
+	return true;
+}
+
 /* fb_swap_guard on alioth. A pending direct flip has no buffer number. A
  * front being retired is not a repeat: by show time its successor can latch. */
 enum fb_scan_role { FB_SAME, FB_NEXT, FB_ELSE, FB_ROLES };

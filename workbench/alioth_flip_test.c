@@ -261,6 +261,19 @@ test_native(void)
 static void
 test_swap_guard(void)
 {
+	uint8_t storage[0x6e0 + 1] = { 0 }, *raw = storage + 1;
+	uint32_t port = 0, input = 123;
+	uint64_t value = 0, goal = 0x100000007ull;
+	assert(!fb_wait_event(NULL, 0x6e0, &port, &value));
+	assert(!fb_wait_event(raw, 0x588, &port, &value));
+	assert(!fb_wait_event(raw, 0x6e1, &port, &value));
+	assert(fb_wait_event(raw, 0x6e0, &port, &value) && !port);
+	/* Kernel backend offsets, relative to its object, not to the packet.
+	 * Its signal and the next layer's wait must not leak into layer 0. */
+	memcpy(raw + 0x2c0 - 0x18, &input, sizeof(input));
+	memcpy(raw + 0x68 - 0x18, &goal, sizeof(goal));
+	raw[0x2c4 - 0x18] = raw[0x2d4 - 0x18] = raw[0x90 - 0x18] = 0xff;
+	assert(fb_wait_event(raw, 0x6e0, &port, &value) && port == input && value == goal);
 	/* A on the panel, B pending. A is retiring, B is about to become the
 	 * front, C has not been drawn again. Dropping C must not retire A. */
 	assert(fb_scan_role_of(true, false, false) == FB_SAME);

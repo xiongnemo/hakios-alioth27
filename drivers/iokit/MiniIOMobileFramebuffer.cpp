@@ -578,12 +578,14 @@ public:
 	uint8_t         fLayers[SWAP_SIZE];
 	uint64_t        fSwapAt[SWAP_QUEUE], fShowAt, fGuardSince;
 	int32_t         fSwapPid[SWAP_QUEUE], fShowPid;
+	struct mini_event_sample fSwapEvent[SWAP_QUEUE], fShowEvent;
 	uint32_t        fGuard;
 	struct {
 		uint32_t seen[FB_ROLES], timeout[FB_ROLES], late[6];
 		uint32_t drops, cpu, held, beforeShow, unknown, probes;
 		uint64_t maxUs, holdUs;
-		int32_t swapPid, writePid;
+		int32_t swapPid, writePid, signaller;
+		uint32_t events[ME_STATES], unchanged[ME_STATES];
 	}               fStale;
 	uint32_t        fShowFresh;                     /* show(): the layers the swap being shown gave anew */
 	unsigned        fSwapFirst, fSwapsWaiting;
@@ -682,7 +684,7 @@ public:
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
-	void present(const uint8_t * swap);
+	void present(const uint8_t * swap, struct mini_event_sample sample, uint64_t entered);
 	bool show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool wholePage(const uint8_t * swap, MiniIOSurface * s);
 	enum fb_scan_role scanRole(MiniIOSurface * s);
@@ -2609,7 +2611,7 @@ IOMobileFramebuffer::reportFrameTimes(void)
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
 void
-IOMobileFramebuffer::present(const uint8_t * swap)
+IOMobileFramebuffer::present(const uint8_t * swap, struct mini_event_sample sample, uint64_t entered)
 {
 	AbsoluteTime deadline;
 
@@ -2669,7 +2671,8 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		memcpy(fSwap[slot] + SWAP_LAYERS_SET, &all, 4);
 	}
 	if (fGuard) {
-		fSwapAt[slot] = now;
+		fSwapAt[slot] = entered ? entered : now;
+		fSwapEvent[slot] = sample;
 		fSwapPid[slot] = proc_selfpid();
 	}
 	fSwapFresh[slot] = set & ~cleared;
@@ -2749,6 +2752,7 @@ IOMobileFramebuffer::presenter(void)
 		if (fGuard) {
 			fShowAt = fSwapAt[fSwapFirst];
 			fShowPid = fSwapPid[fSwapFirst];
+			fShowEvent = fSwapEvent[fSwapFirst];
 			if (!fGuardSince) fGuardSince = fShowAt;
 		}
 		IOLockUnlock(fSwapLock);
@@ -2818,6 +2822,12 @@ IOMobileFramebuffer::swapReport(void)
 	IOLog("fb-stale: submit_ms=<1/4/8/16/33/+ %u/%u/%u/%u/%u/%u max_us=%llu in_queue=%u reader=%u max_hold_us=%llu unknown=%u\n",
 	    g.late[0], g.late[1], g.late[2], g.late[3], g.late[4], g.late[5], g.maxUs, g.beforeShow,
 	    g.held, g.holdUs, g.unknown);
+	char signal[17] = {};
+	swapOwner(g.signaller, signal, sizeof(signal));
+	IOLog("fb-stale: wait0 all/unchanged absent=%u/%u pending=%u/%u ready=%u/%u bad=%u/%u format=%u/%u last_signal=%s[%d]\n",
+	    g.events[ME_NONE], g.unchanged[ME_NONE], g.events[ME_PENDING], g.unchanged[ME_PENDING],
+	    g.events[ME_READY], g.unchanged[ME_READY], g.events[ME_BAD], g.unchanged[ME_BAD],
+	    g.events[ME_FORMAT], g.unchanged[ME_FORMAT], signal, g.signaller);
 	bzero(&fStale, sizeof(fStale));
 	fGuardSince = mach_absolute_time();
 }
@@ -2866,6 +2876,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		bool fresh = (fShowFresh & (1u << layer)) != 0;
 
 		if (!s || !fresh) continue;
+		if (fGuard && layer == 0) {
+			fStale.events[fShowEvent.state]++;
+			swapPid(&fStale.signaller, fShowEvent.signaller);
+		}
 		for (slot = 0; slot < SHOWN_SLOTS && fShown[slot].sid != s->sid; slot++) {
 		}
 		const uint32_t prior = fGuard == 2 ? s->fbPresented :
@@ -2892,6 +2906,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				const bool cpu = fGuard && s->fbSeed != __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE);
 				if (fGuard) {
 					fStale.timeout[role]++;
+					if (!layer) fStale.unchanged[fShowEvent.state]++;
 					fStale.cpu += cpu;
 					/* At most four live probes in this window. Never pin
 					 * a surface to wait for a future submission. */
@@ -3756,10 +3771,25 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			uint8_t old[SWAP_SIZE];
 
 			memcpy(old, (const uint8_t *) args->structureInput + SWAP26_SHIFT, SWAP_SIZE);
-			fOwner->present(old);
+			struct mini_event_sample sample = {};
+			uint64_t entered = 0;
+			if (fOwner->fGuard) {
+				entered = mach_absolute_time();
+				uint32_t port;
+				uint64_t target;
+				if (fb_wait_event((const uint8_t *) args->structureInput, args->structureInputSize, &port, &target)) {
+					sample.state = port ? ME_BAD : ME_NONE;
+					OSObject *obj = NULL;
+					if (port && fTask == current_task() && copyObjectForPortNameInTask(fTask, port, &obj) == kIOReturnSuccess) {
+						if (obj) MiniIOSurfaceSampleEvent(obj, target, &sample);
+						OSSafeReleaseNULL(obj);
+					}
+				}
+			}
+			fOwner->present(old, sample, entered);
 			return kIOReturnSuccess;
 		}
-		fOwner->present((const uint8_t *) args->structureInput);
+		fOwner->present((const uint8_t *) args->structureInput, {}, 0);
 		return kIOReturnSuccess;
 
 	case kFBMethodSwapWait:                         /* in: the swap, options (fb_swap_wait=0: on the screen as soon as it is made) */
