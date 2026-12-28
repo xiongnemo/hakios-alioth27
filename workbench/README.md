@@ -259,6 +259,25 @@ tests are built with from these and the repository's own boards.
   driver whose scenarios wait take minutes and not hours.
 - Add it to `workbench/run.sh` (`make lint` says so of a test that no script of `workbench/` runs).
 
+### A650 draw encoding cost
+
+`graphics/arcturus/validation/draw_cost_test.cpp` uses the repository's shader fixtures.
+It times the window server's approximate draw counts, pipeline changes and bindings at the
+C++ encoder, including pass changes. The timer ends before the final commit and excludes
+the packet inspector. Compare on the same host with the same fixtures and flags.
+
+```sh
+cd graphics/arcturus
+make -j1 ARCTURUS_CHIP=650 CXXFLAGS=-O2 out/host-a650/tests
+ARCTURUS_DRAW_ROUNDS=31 ARCTURUS_DRAW_CAPTURE=/tmp/before.bin out/host-a650/tests draw_cost_two
+# Rebuild after the edit, repeat with /tmp/after.bin, then compare
+cmp /tmp/before.bin /tmp/after.bin
+```
+
+The optional capture saves the first submission of each workload in full, including the
+buffers with tile bodies, group state and descriptor tables. It needs about 50 MiB per
+build. The test checks completion and binning in both routes. Timing has no pass mark.
+
 ### A650 optional pass diagnostics
 
 The Mesa target below runs the three `pass_cost_` cases in
