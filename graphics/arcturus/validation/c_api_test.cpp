@@ -71,6 +71,110 @@ TEST(host_texture_shares_tight_rows_until_the_last_view_and_blit_are_done) {
     arcturus_engine_close(d);
 }
 
+TEST(upload_reader_recorded_first_but_submitted_last_uses_the_promoted_storage) {
+    alignas(16384) uint8_t pages[65536];
+    memset(pages, 0x11, sizeof(pages));
+    constexpr size_t n = 36000;
+    int ro = 0;
+    std::atomic<int> released{0};
+    const auto done = [](void* p) { ++*static_cast<std::atomic<int>*>(p); };
+    auto* d = arcturus_engine_open_fake();
+    auto* q = arcturus_engine_queue_new(d);
+    auto* src = arcturus_engine_buffer_new_upload(d, pages + 8192, n, done, &released, &ro);
+    auto* dst = arcturus_engine_buffer_new(d, n);
+    CHECK(src && dst && ro);
+    auto* rows = arcturus_engine_texture_new_buffer(src, 2, 80, 64, 64, 1, 256, 256);
+    auto* img = arcturus_engine_texture_new(d, 2, 80, 64, 64, 7);
+    CHECK(rows && img);
+    auto* read = arcturus_engine_cb_new(q);
+    CHECK_EQ(arcturus_engine_cb_copy(read, src, 4, dst, 0, 256), 0);
+    CHECK_EQ(arcturus_engine_cb_copy(read, src, 513, dst, 257, 34001), 0);
+    if (rows && img)
+        CHECK_EQ(arcturus_engine_cb_blit(read, rows, 0, 0, 0, 64, 64, img, 0, 0, 0, 64, 64, 0), 0);
+    auto* own = arcturus_engine_buffer_upload_copy(d, src);
+    auto* again = arcturus_engine_buffer_upload_copy(d, src);
+    CHECK(own && again && arcturus_engine_buffer_contents(own) == arcturus_engine_buffer_contents(again));
+    auto* write = arcturus_engine_cb_new(q);
+    CHECK_EQ(arcturus_engine_cb_fill(write, own, 0, n, 0x22), 0);
+    arcturus_engine_cb_commit(write, nullptr, nullptr);
+    arcturus_engine_cb_wait(write);
+    CHECK_EQ(arcturus_engine_cb_status(write), ARCTURUS_ENGINE_COMPLETED);
+    arcturus_engine_cb_free(write);
+    auto* cpu = static_cast<uint8_t*>(arcturus_engine_buffer_contents(again));
+    cpu[4] = 0x45;
+    cpu[513] = 0x52;
+    cpu[256] = 0x91;
+    arcturus_engine_buffer_free(own);
+    arcturus_engine_buffer_free(again);
+    arcturus_engine_texture_free(rows);
+    arcturus_engine_buffer_free(src);
+    CHECK_EQ(released.load(), 0);
+    arcturus_engine_cb_commit(read, nullptr, nullptr);
+    arcturus_engine_cb_wait(read);
+    CHECK_EQ(arcturus_engine_cb_status(read), ARCTURUS_ENGINE_COMPLETED);
+    auto* got = static_cast<uint8_t*>(arcturus_engine_buffer_contents(dst));
+    CHECK_EQ(got[0], 0x45);
+    CHECK_EQ(got[255], 0x22);
+    CHECK_EQ(got[256], 0);
+    CHECK_EQ(got[257], 0x52);
+    CHECK_EQ(got[34257], 0x22);
+    uint8_t image[16384]{};
+    CHECK_EQ(arcturus_engine_texture_read(img, 0, 0, 64, 64, image, 256), 0);
+    CHECK_EQ(image[0], 0x91);
+    CHECK_EQ(image[16383], 0x22);
+    CHECK_EQ(pages[8192], 0x11);
+    CHECK_EQ(pages[8192 + n], 0x11);
+    arcturus_engine_cb_free(read);
+    arcturus_engine_buffer_free(dst);
+    arcturus_engine_texture_free(img);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(d);
+    CHECK_EQ(released.load(), 1);
+}
+
+TEST(subpage_blit_reads_original_bytes_and_writable_fallback_owns_only_the_requested_range) {
+    alignas(16384) uint8_t pages[32768];
+    memset(pages, 0xaa, sizeof(pages));
+    uint8_t* ptr = pages + 8192;
+    constexpr size_t n = 10752;
+    int ro = 0;
+    std::atomic<int> released{0};
+    const auto done = [](void* p) { ++*static_cast<std::atomic<int>*>(p); };
+    auto* d = arcturus_engine_open_fake();
+    auto* q = arcturus_engine_queue_new(d);
+    CHECK(!arcturus_engine_buffer_new_host(d, ptr, n, done, &released));
+    auto* src = arcturus_engine_buffer_new_upload(d, ptr, n, done, &released, &ro);
+    CHECK(src && ro && arcturus_engine_buffer_contents(src) == ptr);
+    auto* dst = arcturus_engine_buffer_new(d, n);
+    auto* cb = arcturus_engine_cb_new(q);
+    CHECK_EQ(arcturus_engine_cb_copy(cb, src, 0, dst, 0, n), 0);
+    memset(ptr, 0x3b, n);
+    auto* own = arcturus_engine_buffer_upload_copy(d, src);
+    CHECK(own && arcturus_engine_buffer_contents(own) != ptr);
+    CHECK_EQ(arcturus_engine_buffer_length(own), n);
+    CHECK(!memcmp(arcturus_engine_buffer_contents(own), ptr, n));
+    CHECK(!arcturus_engine_buffer_upload_copy(d, own));
+    CHECK_EQ(arcturus_engine_cb_fill(cb, own, 0, n, 0xf1), 0);
+    arcturus_engine_buffer_free(src);
+    CHECK_EQ(released.load(), 0);
+    arcturus_engine_cb_commit(cb, nullptr, nullptr);
+    arcturus_engine_cb_wait(cb);
+    CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+    CHECK(!memcmp(arcturus_engine_buffer_contents(dst), ptr, n));
+    CHECK_EQ(static_cast<uint8_t*>(arcturus_engine_buffer_contents(own))[n - 1], 0xf1);
+    CHECK_EQ(ptr[-1], 0xaa);
+    CHECK_EQ(ptr[0], 0x3b);
+    CHECK_EQ(ptr[n - 1], 0x3b);
+    CHECK_EQ(ptr[n], 0xaa);
+    arcturus_engine_cb_free(cb);
+    arcturus_engine_buffer_free(dst);
+    CHECK_EQ(released.load(), 0);
+    arcturus_engine_buffer_free(own);
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(d);
+    CHECK_EQ(released.load(), 1);
+}
+
 TEST(host_texture_rejects_layouts_without_taking_the_callers_bytes) {
     auto* d = arcturus_engine_open_fake();
     alignas(16384) uint8_t memory[32768]{};
@@ -83,6 +187,12 @@ TEST(host_texture_rejects_layouts_without_taking_the_callers_bytes) {
     CHECK(!go(memory + 4096, 16384, 80, 64, 64));
     CHECK(!go(nullptr, 16384, 80, 64, 64));
     CHECK(!go(memory, 16383, 80, 64, 64));
+    // Both shapes have the same tight byte count, neither has 64-byte aligned rows.
+    void* padded = aligned_alloc(16384, 2605056);
+    CHECK(padded);
+    CHECK(!go(padded, 2605056, 10, 1080, 2400));
+    CHECK(!go(padded, 2605056, 204, 1080, 2400));
+    free(padded);
     CHECK(!go(memory, 32768, 80, 64, 64));
     CHECK(!go(memory, 63 * 64 * 4, 80, 63, 64));
     CHECK(!go(memory, 16384, 80, 64, 64, 8));

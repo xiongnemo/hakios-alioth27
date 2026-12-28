@@ -697,16 +697,37 @@ arcturus_engine_buffer* arcturus_engine_buffer_new_unzeroed(arcturus_engine_devi
 }
 
 arcturus_engine_buffer* arcturus_engine_buffer_new_host(arcturus_engine_device* d, void* memory, uint64_t length, void (*released)(void*), void* context) {
+    return arcturus_engine_buffer_new_upload(d, memory, length, released, context, nullptr);
+}
+
+arcturus_engine_buffer* arcturus_engine_buffer_new_upload(arcturus_engine_device* d, void* memory, uint64_t length,
+        void (*released)(void*), void* context, int* readOnly) {
+    if (readOnly) *readOnly = 0;
     std::string why;
-    auto b = hostBuffer(*d->gpu, memory, length, &why);
+    auto b = hostBuffer(*d->gpu, memory, length, &why, readOnly != nullptr);
     if (b == nullptr) {
         failed(why);
         return nullptr;
     }
+    if (readOnly) *readOnly = b->bo().readOnlyHost();
     if (released != nullptr) b->setReleased([released, context] { released(context); });
     auto* r = new arcturus_engine_buffer;
     r->buffer = std::move(b);
     return r;
+}
+
+arcturus_engine_buffer* arcturus_engine_buffer_upload_copy(arcturus_engine_device* d, arcturus_engine_buffer* b) {
+    if (!d || !b || !b->buffer->bo().readOnlyHost()) return nullptr;
+    const uint64_t n = b->buffer->length();
+    if (auto current = b->buffer->uploadCopy()) return new arcturus_engine_buffer{current};
+    auto* copy = bufferNewImpl(d, n, false);
+    if (!copy) return nullptr;
+    memcpy(copy->buffer->contents(), b->buffer->contents(), n);
+    if (!b->buffer->publishUpload(copy->buffer)) {
+        delete copy;
+        return nullptr;
+    }
+    return copy;
 }
 
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }

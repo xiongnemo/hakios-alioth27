@@ -198,6 +198,12 @@ hm_nocopy_requested(uint32_t chip, const char *name, const char *args)
 }
 
 static inline bool
+hm_upload_ro_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_nocopy_requested(chip, name, args) && hm_metal_opt_in(chip, name, args, "metal_upload_ro");
+}
+
+static inline bool
 hm_nocopy_tex_requested(uint32_t chip, const char *name, const char *args)
 {
 	return hm_metal_option(chip, name, args, "metal_nocopy_tex");
