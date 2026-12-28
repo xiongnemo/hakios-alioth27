@@ -372,3 +372,17 @@ TEST(swap_engine_only_observes_window_server_callbacks_in_the_chosen_window) {
     CHECK(prefix + snprintf(nullptr, 0, HM_SG_CALL, unsigned(HM_SG_CALLS), unsigned(HM_SG_CBS),
         's', ~0ull, m, m, m, m, 5u, m) <= 191);
 }
+
+TEST(cost_trace_uses_its_own_bounded_window_on_alioth_only) {
+    auto epoch = [](const char* args, const char* proc = "backboardd", unsigned chip = 0x06050002u) {
+        return hm_trace_epoch(chip, proc, args, "gpu_cost_at");
+    };
+    CHECK_EQ(epoch("metal_sg_at=350 gpu_cost_at=608 other=2"), 608000000ull);
+    CHECK(!epoch("gpu_cost_at=1", "SpringBoard"));
+    CHECK(!epoch("gpu_cost_at=1", "backboardd", 0x06030500u));
+    for (const char* s : {"", "gpu_cost_at=0", "gpu_cost_at=-1", "gpu_cost_at=86401", "gpu_cost_at=1x", "mygpu_cost_at=1",
+                          "metal_sg_at=52", "gpu_cost_at=00042"}) CHECK(!epoch(s));
+    CHECK(!hm_sg_inside(epoch("gpu_cost_at=608"), 607999999));
+    CHECK(hm_sg_inside(epoch("gpu_cost_at=608"), 608000000));
+    CHECK(!hm_sg_inside(epoch("gpu_cost_at=608"), 612000000));
+}

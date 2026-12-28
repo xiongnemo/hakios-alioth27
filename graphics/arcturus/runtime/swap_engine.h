@@ -7,20 +7,29 @@
 enum { HM_SG_WINDOW = 4, HM_SG_GRACE = 2, HM_SG_CBS = 768, HM_SG_CALLS = 3072 };
 
 static inline uint64_t
-hm_sg_epoch(uint32_t chip, const char *name, const char *args)
+hm_trace_epoch(uint32_t chip, const char *name, const char *args, const char *key)
 {
-	const char *at, *guard, *pairs;
-	size_t n, g, p;
+	const char *at;
+	size_t n;
 	if (chip != 0x06050002u || !name || strcmp(name, "backboardd") ||
-	    !hm_device_option(args, "fb_swap_guard", &guard, &g) || g != 1 || (*guard != '1' && *guard != '2') ||
-	    !hm_device_option(args, "fb_swap_pairs", &pairs, &p) || p != 1 || *pairs != '1' ||
-	    !hm_device_option(args, "metal_sg_at", &at, &n) || !n || n > 5 || *at == '0') return 0;
+	    !hm_device_option(args, key, &at, &n) || !n || n > 5 || *at == '0') return 0;
 	unsigned sec = 0;
 	for (size_t i = 0; i < n; i++) {
 		if (at[i] < '0' || at[i] > '9') return 0;
 		sec = 10 * sec + (at[i] - '0');
 	}
 	return sec <= 86400 ? (uint64_t)sec * 1000000 : 0;
+}
+
+static inline uint64_t
+hm_sg_epoch(uint32_t chip, const char *name, const char *args)
+{
+	const char *guard, *pairs;
+	size_t g, p;
+	if (!args ||
+	    !hm_device_option(args, "fb_swap_guard", &guard, &g) || g != 1 || (*guard != '1' && *guard != '2') ||
+	    !hm_device_option(args, "fb_swap_pairs", &pairs, &p) || p != 1 || *pairs != '1') return 0;
+	return hm_trace_epoch(chip, name, args, "metal_sg_at");
 }
 
 static inline uint32_t
