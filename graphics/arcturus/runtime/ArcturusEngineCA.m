@@ -13814,19 +13814,32 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 }
 
 /*
- * A pass flushes at its end. Within a pass the Apple3 trial orders all VS/FS device buffer
- * writers in encodeDraw, covering these buffer barrier requests even for an indirect draw.
- * Allocations stay resident for their whole life. No cross-queue fence is implemented here.
+ * Within an encoder the two Metal stage bits describe buffer ordering. One
+ * cache barrier covers every buffer. Do not impose it on texture-only calls.
+ * The queue already executes different encoders in order. No cross-queue fence.
  */
-- (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages  { (void)fence; (void)stages; }
-- (void)waitForFence:(id)fence beforeStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
+- (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages
+{
+    if (fence && hm_apple3_enabled()) arcturus_engine_cb_render_barrier([self hakiosCb], (unsigned)stages, 3);
+}
+- (void)waitForFence:(id)fence beforeStages:(MTLRenderStages)stages
+{
+    if (fence && hm_apple3_enabled()) arcturus_engine_cb_render_barrier([self hakiosCb], 3, (unsigned)stages);
+}
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before
 {
-	(void)scope; (void)after; (void)before;
+    if (hm_apple3_enabled() && (scope & MTLBarrierScopeBuffers))
+        arcturus_engine_cb_render_barrier([self hakiosCb], (unsigned)after, (unsigned)before);
 }
 - (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before
 {
-	(void)resources; (void)count; (void)after; (void)before;
+    if (!hm_apple3_enabled() || !resources) return;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if ([resources[i] isKindOfClass:[ArcturusBuffer class]]) {
+            arcturus_engine_cb_render_barrier([self hakiosCb], (unsigned)after, (unsigned)before);
+            break;
+        }
+    }
 }
 - (void)useResource:(id)resource usage:(MTLResourceUsage)usage { (void)resource; (void)usage; }
 - (void)useResource:(id)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages { (void)resource; (void)usage; (void)stages; }
@@ -13872,6 +13885,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		arcturus_engine_cb_refuse([self hakiosCb], arcturus_engine_error());
 	}
 	hm_spend_clears(&_pass);
+	if (hm_apple3_enabled()) arcturus_engine_cb_end_render_encoder([self hakiosCb]);
 	/* the resolves, after the pass: each multisample attachment's samples into its resolveTexture, pixel for pixel (the
 	 * blit closes the pass first, so it reads what the draws wrote) */
 	for (unsigned i = 0; i < 8; i++) {

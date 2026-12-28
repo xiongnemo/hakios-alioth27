@@ -589,6 +589,9 @@ void arcturus_engine_cb_set_vertex_textures(arcturus_engine_cb *cb, arcturus_eng
 /* A pass with no draw, as an encoder that recorded none ends: only a Clear writes anything then (PASS's load action
  * must be 2), and the attachment is filled with its clear colour. -1 with the reason otherwise. With draws, each
  * arcturus_engine_cb_draw is a whole pass of its own: the caller passes the Clear to the first and Load to the rest. */
+void arcturus_engine_cb_render_barrier(arcturus_engine_cb *cb, unsigned after, unsigned before);
+void arcturus_engine_cb_end_render_encoder(arcturus_engine_cb *cb);
+
 int arcturus_engine_cb_clear(arcturus_engine_cb *cb, const struct arcturus_engine_render_pass *pass);
 
 arcturus_engine_queue *arcturus_engine_queue_new(arcturus_engine_device *device);

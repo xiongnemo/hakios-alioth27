@@ -8223,9 +8223,8 @@ TEST(msaa_stencil_survives_a_nonreplayable_draw_in_the_middle) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
-// Decode the draw body, excluding the pass tail. A tail alone is too late if another draw in
-// this pass reads a VS/FS store. A read-only stage with an IBO should not pay for the flush.
-TEST(joined_device_buffer_writers_wait_on_their_own_flush_under_apple3) {
+// Same-program atomics may overlap until the application actually asks for an ordering point.
+TEST(apple3_device_writers_do_not_wait_between_unordered_draws) {
     using namespace a6xx;
     Rig r;
     auto t = target(r);
@@ -8244,32 +8243,12 @@ TEST(joined_device_buffer_writers_wait_on_their_own_flush_under_apple3) {
         Encoded e(r, p, pass, wholeDraw(3), o, b, b);
         CHECK(e.ok);
         e.stream.clear();
-        std::memset(e.table->contents(), 0xee, render::kTableBytes);
         CHECK(render::encodeInPass(e.stream, p, pass, wholeDraw(3), b, b, e.vsProgram->gpuAddress(), e.fsProgram->gpuAddress(),
                                    e.table->gpuAddress(), static_cast<uint8_t*>(e.table->contents()), &e.error, o, nullptr, false));
-        const size_t draw = e.find(CP_DRAW_INDX_OFFSET), flush = e.findEvent(CACHE_FLUSH_TS);
-        CHECK(draw != size_t(-1));
+        CHECK(e.find(CP_DRAW_INDX_OFFSET) != size_t(-1));
         CHECK_EQ(render::gmemDrawOk(p, pass, wholeDraw(3), b, b, nullptr), !writer);
-        if (!trial || !writer) {
-            CHECK_EQ(flush, size_t(-1));
-            continue;
-        }
-        const auto& w = e.stream.words();
-        CHECK_EQ(e.find(pm4::kWaitForIdle), 0u);
-        CHECK_EQ(flush, draw + 5);
-        CHECK(flush < w.size() && w.size() - flush >= 13);
-        if (flush >= w.size() || w.size() - flush < 13 || draw >= flush) continue;
-        CHECK_EQ(pm4::decode(w[flush - 1]).opcode, pm4::kWaitForIdle);
-        CHECK_EQ(w[flush + 1], uint32_t(CACHE_FLUSH_TS));
-        const uint64_t ts = e.table->gpuAddress() + render::kTableBufferFlushAt;
-        CHECK_EQ(static_cast<uint32_t*>(e.table->contents())[render::kTableBufferFlushAt / 4], 0u);
-        CHECK_EQ(e.find(CP_WAIT_MEM_GTE), flush + 5);
-        for (size_t cmd : {flush, flush + 5}) {
-            CHECK_EQ(w[cmd + 2] | uint64_t(w[cmd + 3]) << 32, ts);
-            CHECK_EQ(w[cmd + 4], render::kBufferFlushValue);
-        }
-        CHECK_EQ(e.findEvent(CACHE_INVALIDATE), flush + 10);
-        CHECK_EQ(pm4::decode(w[flush + 12]).opcode, pm4::kWaitForIdle);
+        CHECK_EQ(e.findEvent(CACHE_FLUSH_TS), size_t(-1));
+        CHECK_EQ(e.find(CP_WAIT_MEM_GTE), size_t(-1));
     }
 }
 
@@ -8426,6 +8405,55 @@ TEST(a_load_of_what_a_pass_in_tiles_left_undefined_loads_nothing) {
         before = r.fake->stats().tileLoads;
         frame(LoadAction::kLoad);
         CHECK_EQ(r.fake->stats().tileLoads - before, tiles);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+TEST(apple3_buffer_barrier_occurs_only_between_requested_stages) {
+    for (bool vertex : {true, false}) for (bool trial : {false, true}) {
+        Rig r;
+        auto t = target(r);
+        auto buf = bufferWith(r, "abcd", 4);
+        Bindings b, empty;
+        b.buffers = {Binding{buf.get(), 0}};
+        RenderPass pass;
+        pass.color0 = t.get();
+        auto p = flatProgram();
+        auto& stage = vertex ? p.vs : p.fs;
+        stage.k.numSsbos = stage.k.numIbos = 1;
+        p.ssboWrites = vertex ? 1 : 2;
+        auto cb = r.queue->commandBuffer();
+        render::Options o;
+        o.orderBufferWrites = trial;
+        o.gmem = false;
+        auto draw = [&] {
+            CHECK(cb->draw(p, pass, wholeDraw(3), vertex ? b : empty, vertex ? empty : b, o));
+            pass.load = LoadAction::kLoad;
+        };
+        cb->renderBufferBarrier(3, 3);
+        CHECK_EQ(cb->streamWords(), 0u);
+        for (unsigned n = 0; n < 2; ++n) {
+            draw();
+            draw();
+            const size_t end = cb->streamWords();
+            cb->renderBufferBarrier(vertex ? 2 : 1, 3);
+            cb->renderBufferBarrier(3, 0);
+            CHECK_EQ(cb->streamWords(), end);
+            cb->renderBufferBarrier(vertex ? 1 : 2, vertex ? 2 : 1);
+            const size_t after = end + (trial ? 14 : 0);
+            CHECK_EQ(cb->streamWords(), after);
+            cb->renderBufferBarrier(3, 3);
+            CHECK_EQ(cb->streamWords(), after);
+        }
+        draw();
+        const size_t last = cb->streamWords();
+        cb->endRenderEncoder();
+        CHECK_EQ(cb->streamWords() > last, trial);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().passes, 1u);
+        CHECK_EQ(r.fake->stats().draws, 5u);
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }

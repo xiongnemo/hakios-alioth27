@@ -429,7 +429,7 @@ constexpr uint32_t kBlitFlushValue = 11;
 // the binning pass's cache flush, before the tiles read the visibility streams (fd6's FD6_FLUSH_CACHE after it)
 constexpr uint32_t kTableBinFlushAt = 76;
 constexpr uint32_t kBinFlushValue = 12;
-// A draw writing a device buffer waits on its own table (not the pass's tail or a framebuffer fetch).
+// An explicit barrier uses the preceding draw table, once per group of draws.
 constexpr uint32_t kTableBufferFlushAt = 80;
 constexpr uint32_t kBufferFlushValue = 13;
 constexpr uint32_t kTableZeroedBytes = 96;        // what tableStart zeroes from kTableTimestampsAt: every word above
@@ -502,7 +502,7 @@ struct Options {
     bool tailCacheFlush = true;  // CACHE_FLUSH_TS + CP_WAIT_MEM_GTE, as compute's tail
     bool tailRbDone = false;     // RB_DONE_TS + wait: in neither witness's render end; here for the bisect
     bool tailTimestampBit = false;   // must stay clear (28 October); here for the fake's test only
-    bool orderBufferWrites = false;   // Apple3 trial: serialize VS/FS device writes even between draws of one pass
+    bool orderBufferWrites = false;   // Apple3 trial: honor buffer barriers inside a pass and preserve depth on a fallback
     bool dedupRegs = true;       // in an open pass, a register write that would put the value the register already holds is
                                  // left out (CommandBuffer::draw); off: every draw writes all of its state, as before
     bool gmem = true;            // a pass that qualifies (gmemPlan) is drawn tile by tile in GMEM: each tile loaded, every draw of the

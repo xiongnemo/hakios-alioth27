@@ -115,6 +115,9 @@ public:
     // --- the render encoder's work (render.hpp): one draw of PROGRAM into PASS's colour target, one complete pass per
     // call (begin, state, draw, end). The two programs' words and the pass's table go into buffers of their own that live
     // until this completes; the target's memory is used for write and kept. False with the reason recorded (render::encode's).
+    // Metal stage bits: 1 vertex, 2 fragment. No implicit dependence between draws.
+    void renderBufferBarrier(unsigned after, unsigned before);
+    void endRenderEncoder();
     bool draw(const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings, const Bindings& fsBindings,
               const render::Options& options = render::Options{});
     // a pass with no draw whose load action is Clear (render::encodeClear): the target filled with the clear colour, a
@@ -498,6 +501,9 @@ private:
         int lastStaticIdx = -1;
         uint64_t staticSet = 0;
         bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (render.cpp)
+        uint64_t barrierWord = 0;
+        unsigned bufferStages = 0;   // accesses since the last full cache barrier
+        bool bufferStores = false;
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         bool wroteSsbo = false;     // a shader wrote via UCHE/stib (needs CACHE_FLUSH_TS on close even before commit)
         uint64_t lastVsProgram = 0, lastFsProgram = 0;   // the last draw's programs, by address (setSyncProg)

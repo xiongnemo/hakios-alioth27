@@ -2263,6 +2263,19 @@ int arcturus_engine_cb_draw_indexed(arcturus_engine_cb* cb, arcturus_engine_prog
     return r;
 }
 
+void arcturus_engine_cb_render_barrier(arcturus_engine_cb* cb, unsigned after, unsigned before) {
+    if (!cb || !cb->drawOptions.orderBufferWrites) return;
+    if (deferring(cb))
+        return cb->deferrer->post(cb->pending, [cb, after, before] { cb->cb->renderBufferBarrier(after, before); });
+    cb->cb->renderBufferBarrier(after, before);
+}
+
+void arcturus_engine_cb_end_render_encoder(arcturus_engine_cb* cb) {
+    if (!cb || !cb->drawOptions.orderBufferWrites) return;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb] { cb->cb->endRenderEncoder(); });
+    cb->cb->endRenderEncoder();
+}
+
 int arcturus_engine_cb_clear(arcturus_engine_cb* cb, const struct arcturus_engine_render_pass* pass) {
     // (no pass is posted too: a clear refused records into the buffer as one served does, on the recording thread)
     if (deferring(cb)) {

@@ -1720,17 +1720,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
     }
 
-    const bool orderWrites = !whole && o.orderBufferWrites && writesDeviceBuffers(program);
-    if (orderWrites && gmem != nullptr) return refuse(why, "cannot replay a device buffer write in GMEM");
+    if (gmem && o.orderBufferWrites && writesDeviceBuffers(program))
+        return refuse(why, "cannot replay a device buffer write in GMEM");
 
     // --- nothing is refused from here on: the table, then the stream ---
     if (whole) {
         tableStart(tableCpu);
-    }
-    if (orderWrites) {
-        // Earlier draws may still be reading the buffer. Drain them before this draw can start.
-        stream.waitForIdle();
-        memset(tableCpu + kTableBufferFlushAt, 0, 4);
     }
     memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
     memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
@@ -2360,16 +2355,6 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                          uint32_t(end), uint32_t(end >> 32), uint32_t(snapshots), uint32_t(snapshots >> 32)};
         stream.packet(CP_MEM_TO_MEM, w, 9);
         stream.packet(pm4::kWaitMemWrites, nullptr, 0);
-    }
-    if (orderWrites) {
-        // Draws in one encoder can share a pass. Its tail would come too late for a following draw's
-        // vertex, fragment or indirect reads. Use the compute dispatch's cache flush and wait here,
-        // then invalidate for the consumer. No CCU flush or break of the attachment's lifetime.
-        stream.waitForIdle();
-        eventTimestamp(stream, CACHE_FLUSH_TS, table + kTableBufferFlushAt, kBufferFlushValue, false);
-        waitForWordAtLeast(stream, table + kTableBufferFlushAt, kBufferFlushValue);
-        event(stream, CACHE_INVALIDATE);
-        stream.waitForIdle();
     }
     if (whole) {
         passTail(stream, table, o, pass.depth != nullptr);
@@ -3373,7 +3358,34 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
     passTail(stream, table, blitEnd, false);
 }
 
+// A6xx has one UCHE domain for both stages. Narrow the issuing conditions to
+// the requested stages, then drain both. A second barrier without intervening
+// work must not wait on a word that already contains the completion value.
+static void bufferBarrier(pm4::Stream& stream, uint64_t word) {
+    stream.waitForIdle();
+    eventTimestamp(stream, a6xx::CACHE_FLUSH_TS, word, kBufferFlushValue, false);
+    waitForWordAtLeast(stream, word, kBufferFlushValue);
+    event(stream, a6xx::CACHE_INVALIDATE);
+    stream.waitForIdle();
+}
 }  // namespace render
+
+void CommandBuffer::renderBufferBarrier(unsigned after, unsigned before) {
+    if (status_ > kEnqueued || !open_ || !open_->options.orderBufferWrites ||
+        !(before & 3u) || !(after & open_->bufferStages)) return;
+    // Tile replay never admits a VS/FS buffer writer. Preserve the barrier
+    // only in the sysmem stream, including a depth prepass's fallback copy.
+    if (!open_->gmem || open_->dual)
+        render::bufferBarrier(open_->dual ? open_->sysStream : stream_, open_->barrierWord);
+    open_->bufferStages = 0;
+    open_->bufferStores = false;
+}
+
+void CommandBuffer::endRenderEncoder() {
+    // Adjacent encoders with identical attachments can otherwise join one
+    // hardware pass. Do not let a later encoder see an unflushed store.
+    if (status_ <= kEnqueued && open_ && open_->bufferStores) closePass(true);
+}
 
 namespace {
 // What of a draw's words is its program, as Gallium's program state object and turnip's PROGRAM_CONFIG and shader draw
@@ -4477,6 +4489,15 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     } else {
         appendStream(into, body);
         if (open_->dual) appendStream(open_->sysStream, bodySys);
+    }
+    if (options.orderBufferWrites) {
+        if (program.vs.k.numSsbos || !vsb->buffers.empty() || d.indirect || d.indexBuffer) open_->bufferStages |= 1;
+        if (program.fs.k.numSsbos || !fsb->buffers.empty()) open_->bufferStages |= 2;
+        open_->bufferStores |= render::writesDeviceBuffers(program);
+        if (open_->bufferStages) {
+            open_->barrierWord = table.gpuAddress() + render::kTableBufferFlushAt;
+            memset(table.contents() + render::kTableBufferFlushAt, 0, 4);
+        }
     }
     if (timed) drawStamp(uint32_t(2 * (timedDraws_ - 1) + 1));
     counts_.draws++;
