@@ -116,6 +116,9 @@ static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up
 static uint32_t level, seconds = 3, below = BRING_UP_BELOW, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
 static bool cirrus;                     /* the amplifiers are CS35L41, on an MI2S interface (the board's "speaker-cs35l41") */
 #define ZERO_DB                 (cirrus ? "full scale" : "Android's level")     /* what `below' is under */
+/* sound_levels=1: report the guard's paired input/output peaks including the window before amplifier start,
+ * and Darwin's requested attenuation in eighths of a dB. No gain change or recording. */
+static uint32_t sound_levels;
 static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
 static char last_write[96] = "nothing written";
 
@@ -1205,6 +1208,15 @@ guard_say(const char *when, bool quiet)
 	char t[6][16];
 
 	hakios_guard_take_report(&r);
+	/* A short click can be queued in full before the feeder sees guard_on.
+	 * Report the same snapshot once, including when the usual line is suppressed.
+	 * These are extrema over the same blocks, not necessarily the same sample. */
+	if (sound_levels == 1 && r.blocks) {
+		say("svol: window=%s at_us=%llu blocks=%u in=%u out=%u limit=%u rms=%u fast=%u slow=%u "
+		    "fed_total=%llu dropped_total=%llu\n", quiet ? "pre" : "on", now_us(), r.blocks,
+		    r.peak_in, r.peak_out, r.limited_frames, r.rms_blocks, r.fast_blocks, r.slow_blocks,
+		    fed_frames, dropped_frames);
+	}
 	if (r.blocks == 0 || quiet) {
 		return;
 	}
@@ -1433,6 +1445,10 @@ watch(void)
 		}
 
 		if (hakios_audio_volume(&extra_now, &muted_now, &generation_now) && generation_now != generation) {
+			if (sound_levels == 1 && (!generation || extra_now != extra || muted_now != muted)) {
+				say("svol: control at_us=%llu gen=%u extra_eighths=%u mute=%d on=%d\n",
+				    now, generation_now, extra_now, muted_now, on);
+			}
 			generation = generation_now;
 			extra = extra_now;
 			muted = muted_now;
@@ -1489,6 +1505,10 @@ watch(void)
 				last_look = now_us();
 				last_monitor = 0;
 				monitor_looks = 0;
+				if (sound_levels == 1) {
+					say("svol: up at_us=%llu gen=%u base_eighths=%u extra_eighths=%u gain_eighths=%u "
+					    "lead_ms=%u\n", last_look, generation, below, extra, gain, lead_ms);
+				}
 				/* (what is written now is heard after the periods already queued at the DSP: PERIODS x 20 ms) */
 				say("sound: the amplifiers are up %llu ms after the first write that was not silence; that write reaches "
 				    "them %u ms after it was made, behind the periods queued at the DSP%s\n", (last_look - sounded) / 1000,
@@ -1782,6 +1802,7 @@ hakios_sound_dsp_up(void)
 	/* boot-arg sound_pause=MS: the pause after each step is said, for the loader to note it (default 1000; 0: none) */
 	PE_parse_boot_argn("sound_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("sound_guard_as", &guard_as, sizeof(guard_as));
+	PE_parse_boot_argn("sound_levels", &sound_levels, sizeof(sound_levels));
 	if (cirrus) {
 		/* (what Darwin plays reached full scale on this phone with 16.5: a gain only drove the guard's limiter) */
 		gain = 0;

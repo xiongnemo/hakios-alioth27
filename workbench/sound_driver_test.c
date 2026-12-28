@@ -246,8 +246,16 @@ hakios_guard_process(int16_t *frames __unused, uint32_t count __unused)
 	}
 }
 /* the guard's report: as many blocks as a scenario says it has worked on since it was last taken */
-static uint32_t guard_blocks;
-void hakios_guard_take_report(struct hakios_guard_report *report) { memset(report, 0, sizeof(*report)); report->blocks = guard_blocks; guard_blocks = 0; }
+static uint32_t guard_blocks, test_peak_in, test_peak_out;
+void
+hakios_guard_take_report(struct hakios_guard_report *report)
+{
+	memset(report, 0, sizeof(*report));
+	report->blocks = guard_blocks;
+	report->peak_in = test_peak_in;
+	report->peak_out = test_peak_out;
+	guard_blocks = test_peak_in = test_peak_out = 0;
+}
 int hakios_guard_decibels(uint64_t ratio __unused) { return 0; }
 void hakios_audio_set_sink(const char *name __unused, hakios_audio_sink_t sink __unused) { }
 /* the volume Darwin has set (HAKIOS_AUDIO_SET_VOLUME): none, unless a scenario sets one */
@@ -653,7 +661,7 @@ the_guards_line(void)
 {
 	guard_blocks = 5;
 	guard_say(", 5 s", true);
-	CHECK(!logged("sound: the guard"), "not when quiet: %s", log_text);
+	CHECK(!logged("sound: the guard") && !logged("svol:"), "not when quiet: %s", log_text);
 	guard_blocks = 5;
 	guard_say(", 5 s", false);
 	CHECK(logged("sound: the guard, 5 s: peaks in 0, out 0") && logged("of 5 periods"), "said: %s", log_text);
@@ -874,6 +882,39 @@ far_under_and_darwin_under_that(void)
 	CHECK(least_asked >= 90 * 8, "the amplifiers asked for %u eighths of a dB under Android's level", least_asked);
 	stopping = true;
 	pthread_join(thread, NULL);
+}
+
+/* Match the noisy part of a short sound and its quiet tail in separate guard windows. */
+static void
+volume_report(void)
+{
+	pthread_t thread;
+	boot_args = "sound=4 sound_levels=1 sound_below=240 sound_gain=0 sound_pause=0";
+	hakios_sound_dsp_up();
+	WAIT_FOR(logged("STOPPED SHORT"), 5000); /* no amp configuration in the model */
+	CHECK(logged("STOPPED SHORT"), "setup ended");
+	stopping = false;
+	darwin_below = 16;
+	darwin_generation = 3;
+	playing(&thread);
+	stopping = true;
+	pthread_join(thread, NULL);
+	CHECK(logged("svol: control at_us=") && logged("gen=3 extra_eighths=16 mute=0 on=0") &&
+	    logged("svol: up at_us=") && logged("base_eighths=240 extra_eighths=16 gain_eighths=0"), "control and power on");
+	CHECK(least_asked == 256, "same target with tracing: %u", least_asked);
+	guard_blocks = 8;
+	test_peak_in = 2288;
+	test_peak_out = 2000;
+	guard_say("", true);
+	CHECK(logged("svol: window=pre") && logged("blocks=8 in=2288 out=2000") && !logged("sound: the guard: peaks"),
+	    "the formerly discarded window: %s", log_text);
+	test_peak_in = 262;
+	test_peak_out = 77;
+	guard_blocks = 152;
+	guard_say(" until the amplifiers stopped", false);
+	CHECK(logged("svol: window=on") && logged("blocks=152 in=262 out=77") &&
+	    logged("the guard until the amplifiers stopped: peaks in 262, out 77"), "usual report still present");
+	CHECK(recorded_calls == 0 && guard_blocks == 0, "nothing recorded or left for the next window");
 }
 
 /* ---- two CS35L41 on an MI2S interface (phone-i2c's: the quaternary, SD0) ------------------------------------------------------- */
@@ -1131,7 +1172,7 @@ main(int argc, char **argv)
 		{ "darwins_frames_through_the_ring", darwins_frames_through_the_ring, 1 }, { "said_off", said_off, 2 },
 		{ "no_amplifiers", no_amplifiers, 1 }, { "the_tone_in_both_channels", the_tone_in_both_channels, 1 },
 		{ "sound_in_one_channel", sound_in_one_channel, 1 }, { "decibels_as_text", decibels_as_text, 1 },
-		{ "the_guards_line", the_guards_line, 1 }, { "recording_fed_what_is_played", recording_fed_what_is_played, 1 },
+		{ "volume_report", volume_report, 1 }, { "the_guards_line", the_guards_line, 1 }, { "recording_fed_what_is_played", recording_fed_what_is_played, 1 },
 		{ "given_up_darwin_not_fed", given_up_darwin_not_fed, 1 },
 		{ "given_up_while_a_period_is_guarded", given_up_while_a_period_is_guarded, 1 },
 		{ "smmu_taken_meanwhile", smmu_taken_meanwhile, 1 }, { "a_write_not_sent_is_tried_again", a_write_not_sent_is_tried_again, 1 },
