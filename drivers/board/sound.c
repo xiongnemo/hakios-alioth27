@@ -114,6 +114,7 @@ static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up
 
 #define BRING_UP_BELOW          240             /* 30 dB: the loudest until something says that louder is safe */
 static uint32_t level, seconds = 3, below = BRING_UP_BELOW, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
+static bool trial_no_restart;            /* keep silence after a failed listening trial until the run ends */
 static bool cirrus;                     /* the amplifiers are CS35L41, on an MI2S interface (the board's "speaker-cs35l41") */
 #define ZERO_DB                 (cirrus ? "full scale" : "Android's level")     /* what `below' is under */
 /* sound_levels=1: report the guard's paired input/output peaks including the window before amplifier start,
@@ -1385,7 +1386,7 @@ static void
 give_up(void)
 {
 	if (!cut_off) {
-		say("sound: THE AMPLIFIERS ARE GIVEN UP ON: silence goes to the DSP in place of what Darwin plays, until %s\n", cirrus ?
+		say("sound: THE AMPLIFIERS ARE GIVEN UP ON: silence goes to the DSP in place of what Darwin plays, until %s\n", (cirrus && !trial_no_restart) ?
 		    "they are set up again" : "the run ends");
 	}
 	cut_off = true;
@@ -1474,7 +1475,7 @@ watch(void)
 				guard_level(below + extra);
 			}
 		}
-		if (cirrus && given_up && !muted && now >= again_at && sounded != 0 && now - sounded < 100000) {
+		if (cirrus && !trial_no_restart && given_up && !muted && now >= again_at && sounded != 0 && now - sounded < 100000) {
 			uint32_t wait_s = again_after_s[set_ups < 3 ? set_ups : 3];
 
 			set_ups++;
@@ -1608,7 +1609,7 @@ take_down(void)
 
 /* Boot-arg sound_trial=1: with sound=4 on CS35L41, omit pre-gain and fall back to -30 dB
  * if sound_below is missing or asks for more than -24 dB. Preserve quieter requests
- * and the lower ceiling when calibration is missing. Off by default. */
+ * and the lower ceiling when calibration is missing. Stay silent after amplifier failure. Off by default. */
 static bool
 volume_trial(void)
 {
@@ -1833,7 +1834,8 @@ hakios_sound_dsp_up(void)
 	if (gain > HAKIOS_GUARD_MAX_GAIN) {
 		gain = HAKIOS_GUARD_MAX_GAIN;
 	}
-	if (cirrus && level == 4 && volume_trial()) {
+	trial_no_restart = cirrus && level == 4 && volume_trial();
+	if (trial_no_restart) {
 		gain = 0;
 	}
 	hakios_guard_configure(true, gain);
