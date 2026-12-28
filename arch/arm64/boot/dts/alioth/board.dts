@@ -258,6 +258,9 @@
 	loader {
 		fb-base = <0x9c000000>;
 		banner = "Redmi K40 / POCO F3 / Xiaomi Mi 11X  ported with <3 by GitHub @xiongnemo";
+		// The free block of a 12 GB phone is 10.4 GB; with the 7.75 of before, iOS 27 killed programs for want of
+		// memory (371 in one run; none in the logs of four with this, 6 to 10 minutes each, 2026-12-28). An 8 GB phone gets what its firmware has.
+		max-memory-mb = <11264>;
 	};
 
 	// The 16.5 port's Mu-Silicium UEFI (devices/redmi-k40/uefi there, Mu-Silicium 42fe563): FD_BASE and FD size of its

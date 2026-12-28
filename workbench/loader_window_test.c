@@ -32,6 +32,9 @@ print(const char *format, ...)
 #include "src/xnu.h"
 #include "src/base.c"
 #include "src/payload.c"
+struct platform { const char *name; uint32_t max_memory_mb; };
+static const struct platform *PLAT;     /* NULL: a machine no board file describes */
+
 #include "src/window.c"
 
 #undef memset
@@ -228,6 +231,26 @@ ends_are_cut(void)
 	sound();
 }
 
+/* a board that says how much (loader { max-memory-mb }): that much and no more, and what there is where that is less */
+static void
+as_the_board_says(void)
+{
+	static const struct platform big = { .name = "big", .max_memory_mb = 11264 };
+
+	PLAT = &big;
+	range(EfiConventionalMemory, 0x100000000ULL, 0x400000000ULL);  /* 12 GB */
+	CHECK(choose() == 1 && win_base == 0x100000000ULL && win_size == 11264ULL << 20, "%#llx + %#llx", (unsigned long long)win_base,
+	    (unsigned long long)win_size);
+	win_size = 0;
+	range_count = 0;
+	claim_count = 0;
+	range(EfiConventionalMemory, 0x180000000ULL, 0x280000000ULL);  /* the largest block of an 8 GB phone: 4 GB */
+	CHECK(choose() == 1 && win_base == 0x180000000ULL && win_size == 0x100000000ULL, "%#llx + %#llx", (unsigned long long)win_base,
+	    (unsigned long long)win_size);
+	sound();
+	PLAT = NULL;
+}
+
 /* more RAM than the kernel's first page tables cover: the window is that much, from the range's start */
 static void
 more_than_the_kernel_takes(void)
@@ -366,7 +389,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "result_line", result_line }, { "format_lines", format_lines },
 		{ "phone_8gb", phone_8gb }, { "payload_near_the_end", payload_near_the_end }, { "ends_are_cut", ends_are_cut },
-		{ "more_than_the_kernel_takes", more_than_the_kernel_takes }, { "largest_free_range", largest_free_range },
+		{ "as_the_board_says", as_the_board_says }, { "more_than_the_kernel_takes", more_than_the_kernel_takes }, { "largest_free_range", largest_free_range },
 		{ "longer_descriptors", longer_descriptors }, { "nothing_free", nothing_free }, { "firmware_says_no", firmware_says_no },
 		{ "no_low_memory", no_low_memory }, { "forced_base", forced_base }, { "up_to_the_payload", up_to_the_payload },
 		{ "payload_in_the_middle", payload_in_the_middle }, { "ends_in_the_payload", ends_in_the_payload }, { "memory_map_said", memory_map_said },

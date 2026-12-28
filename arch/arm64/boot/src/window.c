@@ -64,6 +64,7 @@ choose_window(const struct payload_info *pi)
 	uint32_t desc_ver;
 	uint64_t best_base = 0, best_size = 0;
 	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
+	const uint64_t most = PLAT != NULL && PLAT->max_memory_mb != 0 ? (uint64_t)PLAT->max_memory_mb << 20 : MAX_MEM_SIZE;
 
 	if (win_size != 0) {
 		return 1;
@@ -102,10 +103,10 @@ choose_window(const struct payload_info *pi)
 		print("physbase %x is not a multiple of %x: not taken\n", pi->forced_base, (uint64_t)BASE_ALIGN);
 	} else if (pi->forced_base != 0) {
 		best_base = pi->forced_base;
-		best_size = MAX_MEM_SIZE;
+		best_size = most;
 	}
-	if (best_size > MAX_MEM_SIZE) {
-		best_size = MAX_MEM_SIZE;
+	if (best_size > most) {
+		best_size = most;
 	}
 	if (best_size == 0) {
 		/* (said here: what a firmware answers to a claim of no pages at address 0 is its own affair) */

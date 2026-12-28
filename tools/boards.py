@@ -205,7 +205,7 @@ BOARD_SCHEMA = {
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
-               'banner': (str, False)},
+               'banner': (str, False), 'max_memory_mb': (int, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True),
              'zone_va_gb': (int, False), 'ramfs_map': (bool, False)},
@@ -1131,6 +1131,10 @@ def load(problems=None):
                 # (the loader puts it on the screen a byte a character, and a firmware's font has ASCII)
                 problems.add(f'{rel} [loader]', 'banner: one line of printable ASCII, at most 100 characters '
                                                 '(a heart is written <3)')
+            most = data['loader'].get('max_memory_mb')
+            if isinstance(most, int) and (not 1024 <= most <= 14336 or most % 32):
+                # (kernel/patches/0002: the bootstrap page tables cover 14 GB; the loader gives whole blocks of 32 MB)
+                problems.add(f'{rel} [loader]', 'max_memory_mb: 1024 to 14336, a multiple of 32')
         cores = soc.get('platform', {}).get('cores')
         if isinstance(cores, int) and not 1 <= cores <= 8:
             # (the loader keeps a table of eight cores' MPIDRs, arch/arm64/boot/src/run.c, and HAKIOS's boards have eight)
@@ -1619,6 +1623,8 @@ def platforms_text(socs, boards):
                    f'.description = {c_string(board["description"])}']
         if 'banner' in loader:
             fields.append(f'.banner = {c_string(loader["banner"])}')
+        if 'max_memory_mb' in loader:
+            fields.append(f'.max_memory_mb = {loader["max_memory_mb"]}')
         own = board.get('storage')
         if own:
             fields.append(f'.own = {{ .type = {c_guid(own["type_guid"])}, .unique = {c_guid(own["unique_guid"])},\n'

@@ -15,8 +15,8 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
 #define KERNEL_VIRT_BASE    0xFFFFFFF004000000ULL /* boot_args.virtBase */
 #define KERNEL_LINK_OFFSET  0x03000000ULL         /* kernel text sits 48 MB above the base */
 #define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages */
-/* The most memory the kernel is given, in one block. Its bootstrap page tables cover 14 GB (kernel/patches/0002). More than
- * 8 GB was not run on a phone yet: -DMAX_MEM_SIZE=0x2C0000000ULL in LOADER_CFLAGS asks for up to 11. */
+/* The most memory the kernel is given, in one block, where the board's file does not say (loader { max-memory-mb }). Its
+ * bootstrap page tables cover 14 GB (kernel/patches/0002). 10.4 GB ran on a Redmi K40 (2026-12-28). */
 #ifndef MAX_MEM_SIZE
 #define MAX_MEM_SIZE        0x1F0000000ULL        /* 7.75 GB */
 #endif

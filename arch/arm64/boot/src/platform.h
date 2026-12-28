@@ -21,6 +21,7 @@ struct platform {
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
 	const char *description;         /* "Maker Model", the board file's */
 	const char *banner;              /* the line under the banner on the screen (loader { banner }); NULL: none */
+	uint32_t max_memory_mb;          /* the most memory the kernel is given (loader { max-memory-mb }), 0: MAX_MEM_SIZE */
 	/*
 	 * The one partition of the phone's storage a write may reach, named "darwin": the port's own. Its
 	 * GPT entry as it was when the port was set up (the board file's storage { }); last_lba 0: the
