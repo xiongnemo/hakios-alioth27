@@ -1159,12 +1159,12 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
             const uint64_t rows = (height + align - 1) / align * align;
             return addr % 4096 == 0 && stride % (s8 ? 128 : 256) == 0 && at(addr, rows * stride) != nullptr;
         };
-        const bool depthResolve = ns == 4 && !average && zsSource && tiled && fmt == FMT6_32_FLOAT &&
-                                  spitch % 1024 == 0 && !sx0 && !sy0 && !x0 && !y0 && sw == dw && sh == dh;
+        const bool depthResolve = (ns == 2 || ns == 4) && !average && zsSource && tiled && fmt == FMT6_32_FLOAT &&
+                                  spitch % (256 * ns) == 0 && !sx0 && !sy0 && !x0 && !y0 && sw == dw && sh == dh;
         if ((ns != 1 && !depthResolve) || filter || srw != dw || srh != dh || sswap != WZYX || dswap != WZYX ||
             (reg(REG_A6XX_RB_2D_DST_INFO) & A6XX_RB_2D_DST_INFO_FLAGS) ||
             (tiled && !planeFits(base, pitch, y1 + 1)) || (zsSource && !planeFits(sbase, spitch, sh))) {
-            fault("a depth or stencil copy needs unscaled single-sample planes or a full 4x D32 sample-zero resolve with aligned complete tiles");
+            fault("a depth or stencil copy needs unscaled single-sample planes or a full 2x/4x D32 sample-zero resolve with aligned complete tiles");
             return false;
         }
     }

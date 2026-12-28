@@ -3085,9 +3085,10 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
                    t.gpuAddress() == t.buffer()->gpuAddress() && t.gpuAddress() % 4096 == 0 &&
                    !region.x && !region.y && region.w == t.width() && region.h == t.height() && dsRect(t, region);
         };
-        if (!wholeDepth(src, s) || !wholeDepth(dst, d) || src.type() != TextureType::k2DMultisample || src.samples() != 4 ||
+        if (!wholeDepth(src, s) || !wholeDepth(dst, d) || src.type() != TextureType::k2DMultisample ||
+            (src.samples() != 2 && src.samples() != 4) ||
             dst.type() != TextureType::k2D || dst.samples() != 1 || s.w != d.w || s.h != d.h || src.buffer() == dst.buffer()) {
-            return refuse(why, "sample-zero depth resolve needs two distinct whole, equally sized D32F render targets (4x to 1x)");
+            return refuse(why, "sample-zero depth resolve needs two distinct whole, equally sized D32F render targets (2x or 4x to 1x)");
         }
     }
     const bool fromDs = resolve || dsAllocation(src), toDs = resolve || dsAllocation(dst);
@@ -3114,7 +3115,7 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
         uint32_t srcInfo = sp2dSrcInfo(fmt, WZYX, false, false);
         // Mesa 25.0.7 resolve_sysmem (tu_clear_blit.cc:3457-3505) uses R2D. The depth
         // view sets SAMPLES but never SAMPLES_AVERAGE (fd6_view.c:313-328), selecting sample 0.
-        if (resolve) srcInfo |= A6XX_SP_PS_2D_SRC_INFO_SAMPLES(MSAA_FOUR);
+        if (resolve) srcInfo |= A6XX_SP_PS_2D_SRC_INFO_SAMPLES(src.samples() == 4 ? MSAA_FOUR : MSAA_TWO);
         if (fromDs) {
             srcInfo = (srcInfo & ~A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
                       field(TILE6_3, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK);

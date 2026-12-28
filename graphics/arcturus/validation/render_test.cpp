@@ -2742,7 +2742,7 @@ TEST(only_a_stencil_plane_to_uint_buffer_rows_uses_the_tiled_2d_readback) {
 
 // FakeGpu models logical texels in rows. Check both the physical R2D state and
 // the selected values, including odd dimensions and padding on both planes.
-TEST(depth_sample_zero_uses_one_tiled_four_to_one_blit_without_averaging) {
+static void checkDepthSampleZero(unsigned samples) {
     using namespace a6xx;
     Rig r;
     TextureDesc desc;
@@ -2750,7 +2750,7 @@ TEST(depth_sample_zero_uses_one_tiled_four_to_one_blit_without_averaging) {
     desc.height = 37;
     desc.format = PixelFormat::kDepth32Float;
     desc.type = TextureType::k2DMultisample;
-    desc.samples = 4;
+    desc.samples = samples;
     desc.usage = kTextureUsageRenderTarget;
     std::string why;
     auto src = Texture::make(*r.gpu, desc, &why);
@@ -2773,10 +2773,10 @@ TEST(depth_sample_zero_uses_one_tiled_four_to_one_blit_without_averaging) {
     const auto info = lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_INFO);
     CHECK_EQ((info & A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) >> A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, TILE6_3);
     CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK, FMT6_32_FLOAT);
-    CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_SAMPLES__MASK, A6XX_SP_PS_2D_SRC_INFO_SAMPLES(MSAA_FOUR));
+    CHECK_EQ(info & A6XX_SP_PS_2D_SRC_INFO_SAMPLES__MASK, A6XX_SP_PS_2D_SRC_INFO_SAMPLES(samples == 4 ? MSAA_FOUR : MSAA_TWO));
     CHECK_EQ(info & (A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE | A6XX_SP_PS_2D_SRC_INFO_FILTER | A6XX_SP_PS_2D_SRC_INFO_FLAGS), 0u);
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_INFO), rb2dDstInfo(FMT6_32_FLOAT, TILE6_3, WZYX, false));
-    CHECK_EQ(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_PITCH), sp2dSrcPitch(2048));
+    CHECK_EQ(lastBlitReg(stream, REG_A6XX_SP_PS_2D_SRC_PITCH), sp2dSrcPitch(512 * samples));
     CHECK_EQ(lastBlitReg(stream, REG_A6XX_RB_2D_DST_PITCH), A6XX_RB_2D_DST_PITCH(512));
     unsigned copies = 0;
     for (size_t i = 0; i < stream.words().size();) {
@@ -2791,9 +2791,11 @@ TEST(depth_sample_zero_uses_one_tiled_four_to_one_blit_without_averaging) {
     for (unsigned y = 0; y < 37; ++y) for (unsigned x = 0; x < 73; ++x) {
         float* f = pixel(*src, x, y);
         f[0] = 0.25f + float(y * 73 + x) / 8192.0f;
-        f[1] = 1;
-        f[2] = 0;
-        f[3] = 0.875f;
+        f[1] = ((x + y) & 1) ? 1.0f : 0.0f;
+        if (samples == 4) {
+            f[2] = 1 - f[1];
+            f[3] = 0.875f;
+        }
     }
     auto cb = r.queue->commandBuffer();
     CHECK(cb->resolveDepthSample0(*src, *dst));
@@ -2805,6 +2807,9 @@ TEST(depth_sample_zero_uses_one_tiled_four_to_one_blit_without_averaging) {
         bad += *pixel(*dst, x, y) != 0.25f + float(y * 73 + x) / 8192.0f;
     CHECK_EQ(bad, 0u);
 }
+
+TEST(depth_sample_zero_uses_one_tiled_four_to_one_blit_without_averaging) { checkDepthSampleZero(4); }
+TEST(depth_sample_zero_uses_one_tiled_two_to_one_blit_without_averaging) { checkDepthSampleZero(2); }
 
 // A logical round trip cannot detect a pair of wrong but matching tilings. Inspect both R2D
 // commands independently, with dimensions chosen to give the two textures different pitches.

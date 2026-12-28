@@ -144,8 +144,11 @@ TEST(depth_sample_zero_clear_lifetime_and_rejections) {
         auto* small = arcturus_engine_texture_new(gpu, 2, 252, 72, 37, 5);
         reject(src, small);
         arcturus_engine_texture_free(small);
-        for (unsigned format : {252u, 260u, 80u}) {
-            auto* in = arcturus_engine_texture_new_multisample(gpu, format, 73, 37, format == 252 ? 2 : 4, 4);
+        auto* single = arcturus_engine_texture_new(gpu, 2, 252, 73, 37, 5);
+        reject(single, dst);
+        arcturus_engine_texture_free(single);
+        for (unsigned format : {260u, 80u}) {
+            auto* in = arcturus_engine_texture_new_multisample(gpu, format, 73, 37, 4, 4);
             reject(in, dst);
             arcturus_engine_texture_free(in);
         }

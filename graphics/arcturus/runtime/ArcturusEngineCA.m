@@ -8412,13 +8412,13 @@ hm_check_depth_resolve(MTLRenderPassDescriptor *d, id device, char *why, size_t 
 	    [from device] != device || [to device] != device || [(ArcturusTexture *)from hakiosMemoryless] || [(ArcturusTexture *)to hakiosMemoryless] ||
 	    [from pixelFormat] != MTLPixelFormatDepth32Float || [to pixelFormat] != MTLPixelFormatDepth32Float ||
 	    [from textureType] != MTLTextureType2DMultisample || [to textureType] != MTLTextureType2D ||
-	    [from sampleCount] != 4 || [to sampleCount] != 1 || [from mipmapLevelCount] != 1 || [to mipmapLevelCount] != 1 ||
+	    ([from sampleCount] != 2 && [from sampleCount] != 4) || [to sampleCount] != 1 || [from mipmapLevelCount] != 1 || [to mipmapLevelCount] != 1 ||
 	    !([from usage] & MTLTextureUsageRenderTarget) || !([to usage] & MTLTextureUsageRenderTarget) ||
 	    [from width] != [to width] || [from height] != [to height] ||
 	    ([d renderTargetWidth] && [d renderTargetWidth] != [from width]) || ([d renderTargetHeight] && [d renderTargetHeight] != [from height]) ||
 	    [a level] || [a slice] || [a depthPlane] || [a resolveLevel] || [a resolveSlice] || [a resolveDepthPlane] ||
 	    [a depthResolveFilter] != MTLMultisampleDepthResolveFilterSample0 || [a storeActionOptions] || [d getSamplePositions:NULL count:0]) {
-		snprintf(why, size, "depth resolve needs whole equal backed D32F render targets, 4x to 1x, standard positions and Sample0");
+		snprintf(why, size, "depth resolve needs whole equal backed D32F render targets, 2x or 4x to 1x, standard positions and Sample0");
 		return NO;
 	}
 	return YES;
@@ -8451,8 +8451,9 @@ hm_end_depth_resolve(arcturus_engine_cb *cb, MTLRenderPassDepthAttachmentDescrip
 		arcturus_engine_cb_fail(cb, arcturus_engine_error());
 		return;
 	}
-	static dispatch_once_t first;
-	dispatch_once(&first, ^{ hm_print("encoded depth resolve D32F 4x to 1x Sample0\n"); });
+	static dispatch_once_t first[2];
+	const unsigned samples = (unsigned)[[a texture] sampleCount];
+	dispatch_once(&first[samples == 4], ^{ hm_print("encoded depth resolve D32F %ux to 1x Sample0\n", samples); });
 }
 
 /* A colour attachment's store action as the core takes it, and its resolve: a texture of one sample, the attachment's
