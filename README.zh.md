@@ -2,7 +2,7 @@
 
 [English](README.md) · 中文
 
-> 英文原文：[README.md](README.md)，译自提交 0aafd276。
+> 英文原文：[README.md](README.md)，译自提交 d5abda80。
 
 > **欢迎提 issue，也欢迎贡献修复。** 发现问题、有疑问，或者知道某处该怎么改，欢迎开
 > [issue](https://github.com/xiongnemo/hakios-alioth27/issues)。修复也可以直接放在 issue 里：文字描述、diff 或附上补丁文件都行。
@@ -65,7 +65,7 @@ Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日到 29 日，画面由手机�
 | --- | --- |
 | 启动 | 从内存启动，内核启动后约一分钟到锁屏。 |
 | 触摸 | 能用。 |
-| GPU（Adreno 650）、Metal | HakiOS 的 Metal 驱动 Arcturus Engine [默认向所有 App 开放](graphics/arcturus/README.md#per-process-defaults-on-alioth)面片绘制、深度解析、XR 颜色写入、二进制归档和 GPU 编码的间接命令。App 可以与 GPU 直接共享符合条件的缓冲区和纹理，省去复制。[System Check](https://github.com/xiongnemo/ios-system-check) 第 84 版用默认启用的 Metal 功能实测 194 项，189 项通过，5 项跳过，无失败或崩溃。GPU 频率随负载在 305 到 670 MHz 之间调节，发热时会降频。 |
+| GPU（Adreno 650）、Metal | 能用，走的是 HakiOS 自己的 Metal 驱动 Arcturus Engine。用我们的 [System Check](https://github.com/xiongnemo/ios-system-check) 跑 Metal 测试：194 项里 189 项通过，0 项失败，5 项跳过（build 84，12 月 29 日，没有为它们打开任何开关）。曲面细分、深度解析、扩展颜色、二进制归档、由 GPU 写入的绘制命令，所有应用[默认就能用](graphics/arcturus/README.md#per-process-defaults-on-alioth)；应用的内存只要布局合适，就直接和 GPU 共用，不再复制。驱动对外仍自称 Apple2 级别的设备。频率按负载在 305 到 670 MHz 之间自动调节，发热时会降频。 |
 | 流畅度 | 屏幕按 60 Hz 运行。着色器准备好之后，解锁和滚动有 59 到 60 帧；App 第一次打开时要编译着色器，会慢一些，而且每次重启后都要重新编译。120 Hz（`alioth_panel=120`，默认关闭）12 月 28 日跑了 12 轮，每轮约 5 分钟，有几轮同时开着 Wi-Fi、蓝牙、声音、传感器和亮度调节，结束时都自动回到 60 Hz；动画大多有 115 到 120 帧，打开计算器和返回主屏幕是 91 到 96 帧。当天晚上在屏幕上亲眼看过：画面不抖。 |
 | 画面尺寸 | iOS 默认按 828 x 1792 画，再由手机放大。屏幕自己的 1080 x 2400（`fb_alioth_native=1 fbwidth=720 fbheight=1600 fbscale=3`，默认关闭）很清晰，不经复制直接上屏，有 117 到 120 帧（12 月 28 日）。这个尺寸下要加 `statusbar_native=1`，状态栏才有时钟；打开设置时看到过一瞬间的画面撕裂，正在修。 |
 | 屏幕亮度 | 能用，可以在控制中心调，也能自动调节；加上 `bl_tick=16` 后变化平滑。默认关闭。 |
