@@ -143,7 +143,7 @@ rest_policy_floor(void)
 	CHECK(rest_policy_prepare() && rp_counts == 2 && !clock_test.bells && hfi_number == 5,
 	    "already at floor: verify, never re-vote");
 	rp_restart();
-	*reg(0x0c2630dc) = TSENS_VALID | 605;
+	*reg(0x0c2630dc) = TSENS_VALID | (10 * ALIOTH_GPU_HOT + 5);
 	CHECK(rest_policy_resume() && dvfs.policy.ceiling == 1 && !dvfs.policy.locked, "warm restart capped");
 	CHECK(runtime_clock_tick(30250) == 50 && !dvfs.policy.locked && dvfs.policy.ceiling == 1,
 	    "the deferred poll can share the first warm millisecond");
@@ -226,7 +226,7 @@ rp_invalid(unsigned what)
 	if (what == 0) rest_gmu_hz = 0;
 	if (what == 1) hfi->queue[1].write += 4;
 	if (what == 2) *reg(0x0c2650c0) = 0;
-	if (what == 3) *reg(0x0c2650c0) = TSENS_VALID | 700;
+	if (what == 3) *reg(0x0c2650c0) = TSENS_VALID | (10 * ALIOTH_GPU_HOT + 100);
 	if (what == 4) hfi_number = 6;
 	if (what == 5) dvfs.policy.locked = true;
 	if (what == 6) gpu_fence = *rp_done = gpu_timed = 0;
@@ -252,7 +252,7 @@ rest_policy_fast_trip(void)
 	CHECK(rest_policy_prepare(), "enter");
 	rp_restart();
 	CHECK(rest_policy_resume(), "exit");
-	*reg(0x0c2630dc) = TSENS_VALID | 700;
+	*reg(0x0c2630dc) = TSENS_VALID | (10 * ALIOTH_GPU_HOT + 100);
 	runtime_clock_tick(30250);
 	CHECK(dvfs.policy.locked && !clock_test.bells && dvfs.confirmed == 1,
 	    "an immediate hard trip overrides the resume sample");
