@@ -1980,7 +1980,9 @@ TEST(compiler_apple3_integer_fields_cross_dwords_and_return_both_words) {
                    Case{0x0123456789abcdefull, 0xfedcba9876543210ull, 31, 28, 12},
                    Case{0x9800ffff80000000ull, 0x0000000100000003ull, 32, 31, 33},
                    Case{0x8181818181818181ull, 0x9999999999999999ull, 33, 32, 32},
-                   Case{top + 1, top + 3, 63, 63, 1}}) {
+                   Case{top + 1, top + 3, 63, 63, 1}, Case{0xffffffffu, 1, 48, 0, 64},
+                   Case{0x100000000ull, 1, 62, 16, 36}, Case{top + 3, 7, 51, 3, 60},
+                   Case{top - 7, uint64_t(-13), 37, 0, 0}, Case{~0ull, top + 5, 45, 5, 47}}) {
         const auto [x, y, n, off, bits] = c;
         const uint64_t inputs[] = {x, y, n, off, bits};
         uint64_t mask = bits ? ~0ull >> (64 - bits) : 0;
@@ -1989,10 +1991,16 @@ TEST(compiler_apple3_integer_fields_cross_dwords_and_return_both_words) {
         uint64_t ins = bits ? (x & ~(mask << off)) | ((y & mask) << off) : x;
         uint64_t distance = (x ^ top) < (y ^ top) ? y - x : x - y;
         uint64_t arithmetic = x & top ? ~(~x >> n) : x >> n;
+        const int64_t sx = int64_t(x), sy = int64_t(y);
+        const uint64_t den = y ? y : 1;
+        const int64_t sd = int64_t(den);
+        const uint64_t hi = uint64_t((__uint128_t(x) * y) >> 64);
+        const uint64_t shi = uint64_t(__uint128_t(__int128_t(sx) * sy) >> 64);
         const uint64_t expected[] = {reverse(x), u, s, ins, distance, x * y, x << n, x >> n, arithmetic,
                                      reverse(y), n ? (x << n) | (y >> (64 - n)) : x,
                                      n ? (x << (64 - n)) | (y >> n) : y,
-                                     n ? (x << n) | (x >> (64 - n)) : x, y ? uint64_t(__builtin_clzll(y)) : 64u};
+                                     n ? (x << n) | (x >> (64 - n)) : x, y ? uint64_t(__builtin_clzll(y)) : 64u,
+                                     x + y, x - y, shi, hi, uint64_t(sx / sd), uint64_t(sx % sd), x / den, x % den};
         void* mem = ralloc_context(nullptr);
         nir_shader_compiler_options compiler{};
         air_to_nir_options options{};

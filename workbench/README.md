@@ -304,6 +304,12 @@ checks with `metal_apple3=SystemCheck` on the A650. The System Check source case
 `metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the
 `metal_nocopy_tex=SystemCheck` option.
 
+The A650 compiler_test.cpp case for apple3_int64.ll checks signed and
+unsigned high products, quotient and remainder, carries, borrows and
+shifts through bit 63. Compile dynamic inputs with ir3, then replace
+loads in a separate translation and compare every folded result against
+host arithmetic. The device check also exercises generated code.
+
 The same Mesa target runs the three `compiler_apple3_texture_arrays_` cases in
 `validation/compiler_test.cpp`. Assemble `tools/kernels/apple3_array_direct.ll` and
 `tools/kernels/apple3_array_set.ll` with the other test inputs. The host AIR archive must be
