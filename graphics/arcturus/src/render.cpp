@@ -1142,6 +1142,7 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
     }
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         const Attachment a = attachmentOf(pass, i);
+        if (a.resolve && a.resolve->xrRounded()) return refuse(why, "multisample resolve into rounded XR");
         if (a.texture == nullptr) continue;
         const Texture& t = *a.texture;
         const FormatInfo& f = t.info();
@@ -1265,7 +1266,9 @@ bool clearsOf(const RenderPass& pass, ClearWords out[kMaxColorOutputs], std::str
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         const Attachment a = attachmentOf(pass, i);
         out[i] = ClearWords{};
-        if (a.texture != nullptr && a.load == LoadAction::kClear && !clearWords(a.texture->info(), a.clearColor, &out[i], why)) {
+        double rounded[4];
+        if (a.texture != nullptr && a.load == LoadAction::kClear &&
+            !clearWords(a.texture->info(), a.texture->clearComponents(a.clearColor, rounded), &out[i], why)) {
             return i == 0 ? false : refuse(why, "colour attachment " + n(i) + ": " + *why);
         }
     }
@@ -3322,6 +3325,8 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
 
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
                 uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane) {
+    if (dst.xrRounded() && (!src.xrRounded() || linear))
+        return refuse(why, "rounded XR blit requires an unfiltered copy from rounded XR");
     if ((src.xrConverted() || dst.xrConverted()) &&
         (!src.xrConverted() || !dst.xrConverted() || src.format() != dst.format() || !dst.xrCanReceiveBlit()))
         return refuse(why, "XR blit needs matching converted formats and a single destination representation");
@@ -4351,7 +4356,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
                 const LoadAction la = i == 0 ? pass.load : pass.more[i - 1].load;
                 const double* cc = i == 0 ? pass.clearColor : pass.more[i - 1].clearColor;
-                if (t != nullptr && la == LoadAction::kClear && render::gmemClearWords(t->info(), cc, gmemClearWords_[i])) gmemClears_ |= 1u << i;
+                double rounded[4];
+                if (t != nullptr && la == LoadAction::kClear &&
+                    render::gmemClearWords(t->info(), t->clearComponents(cc, rounded), gmemClearWords_[i])) gmemClears_ |= 1u << i;
             }
             // (a GMEM plan has the depth and stencil only in their bins: their Clear is there too)
             if (pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) gmemClears_ |= 1u << render::kGmemClearDepthBit;

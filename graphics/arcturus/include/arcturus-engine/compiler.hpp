@@ -42,6 +42,7 @@ struct Resource {
     std::string typeName;   // air.arg_type_name as declared
     // a member of an argument buffer (air_resource.argbuf_*): the set's own Metal [[buffer(n)]] and the member's byte
     // offset in it; INDEX is then the binding the front end allocated it, not a Metal index. ~0u: not a member
+    uint8_t icbIndexWidth = 0, icbIndexBinding = 0; // command_buffer member with a direct device stream
     uint32_t argbufSet = ~0u;
     uint32_t argbufOffset = 0;   // kArgbufWhole: the set ITSELF, bound from its first byte (air_resource.argbuf_whole)
 };
@@ -181,6 +182,15 @@ struct FunctionConstant {
 };
 using FunctionConstants = std::vector<FunctionConstant>;
 
+// Bit n follows [[texture(n)]] for compute or [[color(n)]] for render.
+// Never cache these variants under the AIR-only key.
+struct XrWrites {
+    uint32_t mask = 0, gamma = 0, alpha = 0;
+    ColorBlend blend{};
+};
+std::unique_ptr<CompiledStage> compileXrFragment(const void*, size_t, const FunctionConstants&, uint32_t iboBase, const XrWrites&, std::string*);
+std::unique_ptr<CompiledKernel> compileXrKernel(const void*, size_t, const FunctionConstants&, const XrWrites&, std::string*);
+
 // A domain variant owns its post-tessellation stage. Old cached stages do
 // not contain system register assignments or primitive-map allocations.
 struct CompiledDomain {
@@ -269,6 +279,7 @@ struct LinkedFunction {
 };
 class LinkedScope {
 public:
+    static bool active();
     explicit LinkedScope(std::vector<LinkedFunction> functions);
     ~LinkedScope();
     LinkedScope(const LinkedScope&) = delete;

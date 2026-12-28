@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "arcturus-engine/compiler.hpp"
+#include "arcturus-engine/archive.hpp"
 #include "arcturus-engine/patch.hpp"
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/fake_gpu.hpp"
@@ -1442,7 +1443,8 @@ static std::unique_ptr<CompiledKernel> checkAirKernel(const char* entry) {
 // Fold the producer itself, including the control flow guarding its SSBO
 // stores. Every untouched word retains the poison value, including the
 // entire header, all holes and the sentinel record beyond the capacity.
-static void checkIcbRecord(const std::vector<uint8_t>& bc, bool draw, uint32_t count, uint32_t mask, uint32_t gid) {
+static void checkIcbRecord(const std::vector<uint8_t>& bc, bool draw, uint32_t count, uint32_t mask, uint32_t gid,
+                           unsigned width = 0, unsigned binding = 0, unsigned available = 0, unsigned claimed = 0) {
     void* mem = ralloc_context(nullptr);
     nir_shader_compiler_options compiler{};
     air_to_nir_options options{};
@@ -1465,10 +1467,14 @@ static void checkIcbRecord(const std::vector<uint8_t>& bc, bool draw, uint32_t c
             if (op->intrinsic == nir_intrinsic_load_global_invocation_id)
                 nir_def_rewrite_uses(&op->def, nir_imm_ivec3(&b, gid, 0, 0));
             if (op->intrinsic == nir_intrinsic_load_ssbo) {
-                CHECK(nir_src_is_const(op->src[0]) && !nir_src_as_uint(op->src[0]));
+                CHECK(nir_src_is_const(op->src[0]) && nir_src_as_uint(op->src[0]) == binding);
                 CHECK(nir_src_is_const(op->src[1]) && !nir_src_as_uint(op->src[1]));
-                CHECK_EQ(op->def.num_components, 2u);
-                nir_def_rewrite_uses(&op->def, nir_imm_ivec2(&b, count, mask));
+                if (width && op->def.num_components == 4) {
+                    nir_def_rewrite_uses(&op->def, nir_imm_ivec4(&b, count, mask, available, claimed));
+                } else {
+                    CHECK_EQ(op->def.num_components, 2u);
+                    nir_def_rewrite_uses(&op->def, nir_imm_ivec2(&b, count, mask));
+                }
             }
         }
     }
@@ -1479,7 +1485,7 @@ static void checkIcbRecord(const std::vector<uint8_t>& bc, bool draw, uint32_t c
             if (instr->type != nir_instr_type_intrinsic) continue;
             auto* op = nir_instr_as_intrinsic(instr);
             if (op->intrinsic != nir_intrinsic_store_ssbo) continue;
-            CHECK(nir_src_is_const(op->src[1]) && !nir_src_as_uint(op->src[1]));
+            CHECK(nir_src_is_const(op->src[1]) && nir_src_as_uint(op->src[1]) == binding);
             CHECK(nir_src_is_const(op->src[0]) && nir_src_is_const(op->src[2]));
             if (!nir_src_is_const(op->src[0]) || !nir_src_is_const(op->src[2])) continue;
             const uint32_t offset = nir_src_as_uint(op->src[2]);
@@ -1492,7 +1498,17 @@ static void checkIcbRecord(const std::vector<uint8_t>& bc, bool draw, uint32_t c
             }
         }
     }
-    if (mask == (draw ? 1u : 32u) && count && count <= 4096) {
+    if (width && count && count <= 4096 && (mask == 1 || mask == 2)) {
+        std::fill_n(want.begin() + 4, 16, 0u);
+        if (mask == 2 && gid < count && gid < 6) {
+            auto dst = want.begin() + 4 + 16 * gid;
+            std::fill_n(dst, 16, 0u);
+            if (claimed == width && (gid + 1) * 3 <= available) {
+                const unsigned args[] = {2, 3, 3, 2, gid * 3, ~0u, 5};
+                std::copy_n(args, 7, dst);
+            }
+        }
+    } else if (!width && mask == (draw ? 1u : 32u) && count && count <= 4096) {
         std::fill_n(want.begin() + 4, 16, 0u);  // explicit reset
         const uint32_t slot = draw ? gid : gid + 2;
         if (slot < count && slot < 6) {
@@ -1510,6 +1526,134 @@ static void checkIcbRecord(const std::vector<uint8_t>& bc, bool draw, uint32_t c
     CHECK(got == want);
     if (got != want) std::printf("       ICB %s capacity=%u mask=%u lane=%u\n", draw ? "draw" : "groups", count, mask, gid);
     ralloc_free(mem);
+}
+
+TEST(compiler_gpu_icb_indexed_commands) {
+    if (!hasCompiler()) return;
+    const bool saved = compilerSetGpuIcb(true);
+    glsl_type_singleton_init_or_ref();
+    for (unsigned width : {2u, 4u}) {
+        const char* name = width == 2 ? "gpu_icb_index16" : "gpu_icb_index32";
+        auto bc = bitcodeOf(name);
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        std::string why;
+        compilerSetGpuIcb(false);
+        CHECK(!compileAir(bc.data(), bc.size(), &why));
+        compilerSetGpuIcb(true);
+        auto k = checkAirKernel(name);
+        if (!k) continue;
+        auto it = std::find_if(k->resources.begin(), k->resources.end(),
+            [](const Resource& r) { return r.typeName == "command_buffer"; });
+        CHECK(it != k->resources.end());
+        if (it == k->resources.end()) continue;
+        CHECK(it->argbufSet == 3 && it->icbIndexBinding == 1 && it->icbIndexWidth == width);
+        checkIcbRecord(bc,true,4,2,3,width,it->index,12,width);
+        checkIcbRecord(bc,true,4,2,1,width,it->index,12,width);
+        checkIcbRecord(bc,true,4,2,3,width,it->index,11,width);
+        checkIcbRecord(bc,true,4,2,3,width,it->index,12,6-width);
+        checkIcbRecord(bc,true,4,2,4,width,it->index,16,width);
+        checkIcbRecord(bc,true,4,1,3,width,it->index,12,width);
+        checkIcbRecord(bc,true,4097,2,3,width,it->index,12,width);
+
+        Gpu gpu(std::make_unique<FakeGpu>());
+        auto set = newBuffer(gpu, 8, &why);
+        auto dst = newBuffer(gpu, 16 + 4*64, &why);
+        auto indices = newBuffer(gpu, 4 + 12*width, &why);
+        CHECK(set && dst && indices);
+        if (!set || !dst || !indices) continue;
+        auto header = static_cast<uint32_t*>(dst->contents());
+        header[0] = 4;
+        header[1] = 2;
+        *static_cast<uint64_t*>(set->contents()) = dst->gpuAddress();
+        auto bind = [&](Buffer* index, uint64_t offset) {
+            Bindings b;
+            b.buffers.resize(4);
+            b.buffers[3] = Binding{set.get(), 0};
+            b.buffers[1] = Binding{index, offset};
+            std::vector<std::shared_ptr<const void>> kept;
+            return bindArgumentBuffers(k->resources, &b, &kept, &why);
+        };
+        CHECK(!bind(indices.get(), 4)); // ordinary buffer with forged header
+        header[0] = 5;
+        CHECK(!dst->prepareIndexedCommands());
+        header[0] = 4;
+        CHECK(dst->prepareIndexedCommands());
+        {
+            Gpu foreign(std::make_unique<FakeGpu>());
+            auto other = newBuffer(foreign, 32, &why);
+            CHECK(other && !dst->bindIndexStream(Binding{other.get(),0},width));
+        }
+        CHECK(!bind(nullptr, 0));
+        CHECK(!bind(dst.get(), 0));
+        CHECK(!bind(indices.get(), 2));
+        CHECK(!bind(indices.get(), indices->length()));
+        CHECK(!dst->indexStream().buffer);
+        CHECK(bind(indices.get(), 4));
+        CHECK(header[2] == 12 && header[3] == width);
+        CHECK(!bind(set.get(), 0));
+        CHECK(!bind(indices.get(), 0));
+        CHECK(!dst->bindIndexStream(Binding{indices.get(),4}, 6-width));
+        CHECK(bind(indices.get(), 4));
+        std::weak_ptr<Buffer> lifetime = indices;
+        indices.reset();
+        CHECK(!lifetime.expired());
+        auto held = dst->indexStream();
+        dst.reset();
+        CHECK(!lifetime.expired() && lifetime.lock() == held.buffer && held.width == width && held.offset == 4);
+        held = {};
+        CHECK(lifetime.expired());
+    }
+    glsl_type_singleton_decref();
+    compilerSetGpuIcb(saved);
+}
+
+TEST(compiler_gpu_icb_index_stream_survives_kernel_cache_roundtrip) {
+    if (!hasCompiler()) return;
+    char dir[] = "/tmp/arcturus-engine-icb-XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(false); return; }
+    const char* env = "ARCTURUS_ENGINE_CACHE";
+    const bool saved = compilerSetGpuIcb(true);
+    const bool had = getenv(env) != nullptr;
+    const std::string old = had ? getenv(env) : "";
+    setenv(env, dir, 1);
+    std::string why;
+    unsigned stages = 0, kernels = 0;
+    for (unsigned width : {2u,4u}) {
+        auto bc = bitcodeOf(width == 2 ? "gpu_icb_index16" : "gpu_icb_index32");
+        CHECK(!bc.empty());
+        if (bc.empty()) continue;
+        const auto key = BinaryArchive::kernelKey(bc.data(),bc.size(),{});
+        trimCompilerCaches(stages,kernels);
+        CHECK(compileAir(bc.data(),bc.size(),&why,{},true));
+        trimCompilerCaches(stages,kernels);
+        // This has to be a disk hit even after BinaryArchive stopped consulting
+        // the shared cache. Also round-trip the same resource through its own payload.
+        static unsigned hits;
+        hits = 0;
+        setPhaseLog([](const char* s) { if (strstr(s, "status=hit")) ++hits; });
+        auto disk = compileAir(bc.data(),bc.size(),&why,{},true);
+        setPhaseLog(nullptr);
+        CHECK_EQ(hits,1u);
+        BinaryArchive archive;
+        CHECK(disk && archive.add(key,disk.get(),nullptr));
+        disk.reset();
+        auto hit = archive.kernel(key);
+        CHECK(hit);
+        if (hit) {
+            unsigned linked = 0;
+            for (auto& r : hit->resources) if (r.typeName == "command_buffer") {
+                CHECK(r.argbufSet==3 && r.icbIndexWidth==width && r.icbIndexBinding==1);
+                ++linked;
+            }
+            CHECK_EQ(linked,1u);
+        }
+        CHECK_EQ(remove((std::string(dir)+key).c_str()),0);
+    }
+    CHECK_EQ(rmdir(dir),0);
+    if (had) setenv(env,old.c_str(),1);
+    else unsetenv(env);
+    compilerSetGpuIcb(saved);
 }
 
 TEST(compiler_gpu_icb_inherited_commands) {
@@ -3712,4 +3856,83 @@ TEST(apple3_draw_patches_reaches_the_packet_decoder_with_and_without_binning) {
     arcturus_engine_queue_free(q);
     arcturus_engine_close(device);
     compilerSetApple3(saved);
+}
+
+#ifdef ARCTURUS_ENGINE_MESA
+TEST(xr_round_lowered_before_ir3_for_render_blend_and_compute) {
+    const auto frag = bitcodeOf("tri_color_fs");
+    const auto kernel = bitcodeOf("tex_fill_h");
+    std::string why;
+    XrWrites x;
+    x.mask = x.alpha = 1;
+    auto plain = compileStage(frag.data(), frag.size(), &why);
+    auto xr = compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why);
+    if (!xr) printf("%s\n", why.c_str());
+    CHECK(plain && xr && plain->words != xr->words && !xr->stage.fbRead);
+    x.gamma = 1;
+    x.blend.enabled = true;
+    x.blend.dstRgb = x.blend.dstAlpha = 5;
+    auto over = compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why);
+    if (!over) printf("%s\n", why.c_str());
+    CHECK(over && over->stage.fbRead && over->stage.k.textures[0].fbTarget == 1);
+    x.blend.srcRgb = 14;
+    CHECK(!compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why));
+    x.blend = {};
+    auto copy = compileAir(kernel.data(), kernel.size(), &why, {}, true);
+    auto write = compileXrKernel(kernel.data(), kernel.size(), {}, x, &why);
+    if (!write) printf("%s\n", why.c_str());
+    CHECK(copy && write && write->words != copy->words && write->kernel.textures[0].write);
+    x.mask = 2;
+    CHECK(!compileXrKernel(kernel.data(), kernel.size(), {}, x, &why));
+}
+#endif
+
+TEST(xr_round_draw_and_dispatch_share_a_cb_in_tiles_and_sysmem) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002u) return;
+    auto* device = arcturus_engine_open_fake();
+    arcturus_engine_enable_xr_round(1);
+    arcturus_engine_device_set_xr(device, 1);
+    auto* queue = arcturus_engine_queue_new(device);
+    const auto kernel = bitcodeOf("tex_fill_h");
+    auto* k = arcturus_engine_kernel_compile_bitcode(kernel.data(), kernel.size());
+    const auto vs = bitcodeOf("tri_color_vs"), fs = bitcodeOf("tri_color_fs");
+    const unsigned one[] = {1, 1, 1};
+    for (unsigned fmt : {552u, 553u, 554u, 555u, 115u}) {
+        auto* program = arcturus_engine_program_new_bitcode(vs.data(), vs.size(), fs.data(), fs.size(), fmt);
+        auto* t = arcturus_engine_texture_new(device, 2, fmt, 512, 512, 7);
+        CHECK(program && t && k);
+        if (program && t && k) for (bool gmem : {false, true}) {
+            arcturus_engine_program_set_blend(program, gmem, 0, 0, 1, 1, 1, 1, 15);
+            auto* cb = arcturus_engine_cb_new(queue);
+            arcturus_engine_cb_set_gmem(cb, gmem);
+            arcturus_engine_cb_set_gmem_min_draws(cb, 0);
+            int rc = arcturus_engine_cb_dispatch2(cb, k, one, one, nullptr, nullptr, 0, &t, 1, nullptr, 0);
+            CHECK_EQ(rc, 0);
+            if (rc) std::printf("XR dispatch: %s\n", arcturus_engine_error());
+            arcturus_engine_render_pass rp{};
+            rp.color0 = t;
+            rp.store_action = 1;
+            rp.load_action = 2;
+            for (int i = 0; i < 2; ++i) {
+                rc = arcturus_engine_cb_draw(cb, program, &rp, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0);
+                CHECK_EQ(rc, 0);
+                if (rc) std::printf("XR draw: %s\n", arcturus_engine_error());
+                rp.load_action = 1;
+            }
+            arcturus_engine_cb_commit(cb, nullptr, nullptr);
+            arcturus_engine_cb_wait(cb);
+            CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
+            if (*arcturus_engine_cb_error(cb)) std::printf("XR packet: %s\n", arcturus_engine_cb_error(cb));
+            unsigned tiled = 0;
+            arcturus_engine_cb_gmem_counts(cb, &tiled, nullptr);
+            CHECK_EQ(tiled, gmem ? 1u : 0u);
+            arcturus_engine_cb_free(cb);
+        }
+        arcturus_engine_texture_free(t);
+        arcturus_engine_program_free(program);
+    }
+    arcturus_engine_kernel_free(k);
+    arcturus_engine_queue_free(queue);
+    arcturus_engine_enable_xr_round(0);
+    arcturus_engine_close(device);
 }

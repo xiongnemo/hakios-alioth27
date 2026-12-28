@@ -8842,3 +8842,41 @@ TEST(xr_2d_clear_preserves_extended_components_in_public_byte_order) {
         CHECK_EQ(r.fake->stats().faults,0u);
     }
 }
+
+TEST(xr_round_clear_reaches_the_gpu_plane_before_any_cpu_conversion) {
+    Rig r;
+    for (unsigned fmt : {552u, 553u, 554u, 555u}) {
+        for (bool enabled : {false, true}) {
+            TextureDesc d;
+            d.format = PixelFormat(fmt);
+            d.width = 3;
+            d.height = 2;
+            d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+            d.xrConvert = true;
+            d.xrRound = enabled;
+            std::string why;
+            auto t = Texture::make(*r.gpu, d, &why);
+            CHECK(t != nullptr);
+            if (!t) continue;
+            RenderPass p;
+            p.color0 = t.get();
+            p.load = LoadAction::kClear;
+            p.store = StoreAction::kStore;
+            p.clearColor[0] = 0.00002;
+            p.clearColor[1] = 2;
+            p.clearColor[2] = -2;
+            p.clearColor[3] = 1.25;
+            auto cb = r.queue->commandBuffer();
+            CHECK(cb->clear(p));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+            _Float16 pixel[4];
+            memcpy(pixel, t->contents(), sizeof(pixel));
+            CHECK((float(pixel[0]) == 0) == enabled);
+            CHECK((float(pixel[1]) < 2) == enabled);
+            CHECK((float(pixel[2]) > -2) == enabled);
+            if (enabled) CHECK(float(pixel[3]) == 1);
+        }
+    }
+}

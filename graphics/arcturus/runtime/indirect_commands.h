@@ -344,6 +344,12 @@ hm_icb_storage(id object, id device)
 		memset(words,0,bytes);
 		words[0] = (uint32_t)icb->_layout.count;
 		words[1] = (uint32_t)icb->_layout.types;
+		if (icb->_layout.types == HM_ICB_INDEXED &&
+		    !arcturus_engine_buffer_prepare_indexed_icb([(ArcturusBuffer *)store hakiosBuffer])) {
+			[store release];
+			icb->_invalid = YES;
+			return nil;
+		}
 		icb->_encoded = store;
 		return store;
 	}
@@ -549,6 +555,24 @@ hm_icb_replay_encoded(id object, id<MTLCommandBuffer> owner, id encoder, id pipe
 		}
 	}
 	if (!range.length) return YES;
+	// Only scalar indirect arguments come from the GPU. The producer's host
+	// binding owns the index buffer and fixes its type and base for this ICB.
+	ArcturusBuffer *indices = nil;
+	uint64_t base = 0;
+	unsigned width = 0;
+	if (icb->_layout.types == HM_ICB_INDEXED) {
+		arcturus_engine_buffer *source = arcturus_engine_buffer_icb_indices(
+		    [(ArcturusBuffer *)args hakiosBuffer], &base, &width);
+		if (source) {
+			ArcturusBuffer *wrapper = [ArcturusBuffer alloc];
+			if (wrapper) indices = [[wrapper initWithHakiosDevice:(id)owner.device indices:source] autorelease];
+			else arcturus_engine_buffer_free(source);
+		}
+		if (!indices) {
+			arcturus_engine_cb_fail(cb,"GPU-encoded indexed ICB has no bound index stream");
+			return YES;
+		}
+	}
 	NSUInteger stride = HM_ICB_RECORD_BYTES, prefix = HM_ICB_HEADER_BYTES + 8;
 	if (gpuRange) {
 		if (alreadyDrew) {
@@ -565,12 +589,18 @@ hm_icb_replay_encoded(id object, id<MTLCommandBuffer> owner, id encoder, id pipe
 		const NSUInteger at = prefix + i*stride;
 		if (compute) [(id<MTLComputeCommandEncoder>)encoder dispatchThreadgroupsWithIndirectBuffer:args
 		    indirectBufferOffset:at threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+		else if (indices) [(id<MTLRenderCommandEncoder>)encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+		    indexType:(width == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32)
+		    indexBuffer:(id)indices indexBufferOffset:base indirectBuffer:args indirectBufferOffset:at];
 		else [(id<MTLRenderCommandEncoder>)encoder drawPrimitives:MTLPrimitiveTypeTriangle
 		    indirectBuffer:args indirectBufferOffset:at];
 		if (arcturus_engine_cb_error(cb)[0] || arcturus_engine_cb_skipped(cb,NULL)!=skipped) {
 			arcturus_engine_cb_fail(cb,"GPU-authored ICB replay refused");
 			return YES;
 		}
+	}
+	if (indices) {
+		HM_ONCE("metal-icb-gpu: indexed replay, CPU-bound stream\n");
 	}
 	HM_ONCE("metal-icb-gpu: encoded replay %s\n",compute?"compute":"render");
 	return YES;

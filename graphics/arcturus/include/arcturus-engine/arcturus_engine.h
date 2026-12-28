@@ -92,6 +92,7 @@ bool arcturus_engine_chip_known(uint32_t chip);
 arcturus_engine_device *arcturus_engine_open_fake(void);
 /* Opt-in experiments on this device, set at creation. Does not advertise a GPU family. */
 void arcturus_engine_device_set_xr(arcturus_engine_device *device, int enabled);
+void arcturus_engine_enable_xr_round(int enabled);   /* process option, before pipeline creation */
 void arcturus_engine_device_set_ms_stencil(arcturus_engine_device *device, int enabled);
 void arcturus_engine_device_set_apple3(arcturus_engine_device *device, int enabled);
 int arcturus_engine_device_apple3(const arcturus_engine_device *device);
@@ -117,6 +118,10 @@ void arcturus_engine_buffer_free(arcturus_engine_buffer *buffer);
 void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_gpu_address(arcturus_engine_buffer *buffer);
+int arcturus_engine_buffer_prepare_indexed_icb(arcturus_engine_buffer *buffer);
+// New reference to the actual index buffer recorded at dispatch, or NULL.
+arcturus_engine_buffer *arcturus_engine_buffer_icb_indices(arcturus_engine_buffer *buffer,
+                                                            uint64_t *offset, unsigned *width);
 
 /* a .metallib's bytes (thin or universal), copied; NULL when the file does not hold together, with the reason */
 arcturus_engine_library *arcturus_engine_library_open(const void *data, size_t size);

@@ -214,6 +214,9 @@ struct air_resource {
     * samplers. The word's layout is not decoded yet -- see components/metal/docs/air.md.
     */
    bool inline_sampler;
+   /* A GPU-indexed ICB consumes only one direct index stream. The CPU
+    * binds the stream itself, the shader writes an element offset only. */
+   uint8_t icb_index_width, icb_index_binding;
    uint64_t sampler_state;         /* the word itself, for a runtime that wants it raw */
    struct air_sampler_state sampler;  /* ... and decoded */
 

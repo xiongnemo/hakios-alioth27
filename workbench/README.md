@@ -294,6 +294,13 @@ linear words in that tail case; `metal_ms_stencil=0` brings the tiled clear back
 The same render suite runs `apple3_high_texture_slots_keep_samplers_and_buffers_separate`,
 checking slots 16 and 30 in both stages against sampler 15 and 31 buffer descriptors, the compact
 layout's refusal, and the high-slot bounds with the A650 Apple3 trial enabled.
+
+The Mesa host case `compiler_gpu_icb_indexed_commands` checks indexed indirect draws with
+the gpu_icb_index16.ll and gpu_icb_index32.ll fixtures, including offset and
+range validation, a signed base vertex and lifetime of the bound index buffer.
+The companion compiler_gpu_icb_index_stream_survives_kernel_cache_roundtrip
+evicts the in-process copy and checks the binding and width from disk.
+
 The Mesa host suite also runs `compiler_gpu_icb_inherited_commands`. Rebuild the
 AIR front end and its consumers with the same `nir_air.h`. The test compiles
 `tools/kernels/gpu_icb_draw.ll` and `tools/kernels/gpu_icb_groups.ll` to ir3,
@@ -333,22 +340,38 @@ regions and overflow. The render test `xr_2d_clear_preserves_extended_components
 uses the packet decoder for the four clears. On A650 use `metal_xr=SystemCheck`
 to try the one-level 2D storage path. No IOSurface or display format changes.
 
+The A650 Mesa target runs the three `xr_round_` tests in
+`graphics/arcturus/validation/{compiler,render}_test.cpp`. The render test
+checks actual clear values in the GPU plane before packing. The compiler tests
+compare AIR variants, check the blend's coherent read and reject unsupported
+factors. The packet decoder covers compute and drawing in both GMEM and sysmem
+and an ordinary RGBA16F binding on the same compute pipeline.
+`metal_xr_round=SystemCheck` includes `metal_xr` and enables per-store rounding
+for that process. It defaults off. Use `metal.xr.round` on hardware to check
+the numbers after every encoder. The host decoder does not execute ir3.
+
 ### A650 binary archives
 
 Run `graphics/arcturus/validation/archive_test.cpp` through
 `make -C graphics/arcturus -j1 ARCTURUS_CHIP=650 MESA=1 test` with the Mesa host
-compiler and the engine's kernel fixtures. The test adds render and compute
-functions, closes the archive and clears the process caches. Reopened entries
-must link without a compiler request. An empty archive must miss even with warm
-process caches. The app file contains an index. A hit requires both membership
-and real binaries in the engine cache or seed. Eviction makes lookup miss again.
-The suite also checks version, compiler generation, chip, file bounds,
-corruption and the process gate.
+compiler and the engine's kernel fixtures. On Linux, install the development
+files for libcrypto and pkg-config for the file tests. Without libcrypto the
+host checks that saving unsigned files fails. The phone uses CommonCrypto.
+
+The test adds render and compute functions and evicts both disk and memory
+caches. Reopening must link without a seed or a compiler request. An empty
+archive must miss even with warm caches. It checks the signed header, key
+permissions, duplicate entries, bounds, tampering and compiler generation.
+Version 2 carries a kernel or both stages for each entry, up to 4096 entries
+and 16 MiB including the HMAC. On first save the client needs its own writable
+Library directory in HOME to keep a 0600 key outside the shader cache. Losing
+that key invalidates the files. Never package or export the key.
 
 Only `metal_archive=NAME` selects one process. Run the separate System Check
-case `metal.binary.archive` with `metal_archive=SystemCheck` to check strict
-misses, ordinary fallback, a hit in the second archive, GPU readback and stale
-file refusal. These are Arcturus files for the same compiler generation and
+cases `metal.binary.archive` and `metal.binary.archive.payload` with
+`metal_archive=SystemCheck` to check strict misses, ordinary fallback, a hit
+in the second archive, GPU readback and file refusal. These are Arcturus
+files for the same private user directory, compiler generation and
 device. Linked functions, patch pipelines, standalone functions and tile
 pipelines are outside the trial. No GPU family selector changes.
 

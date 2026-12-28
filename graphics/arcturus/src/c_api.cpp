@@ -169,8 +169,37 @@ struct arcturus_engine_library {
     std::vector<uint8_t> bytes;   // the library's own copy: MetalLibrary points into it
     MetalLibrary lib;
 };
+// The format is a runtime property of an image binding. Keep at most the
+// last variant per pipeline, only in the process that opted in. In-flight
+// buffers retain older variants through keepAlive. Do not give an XR
+// variant to a normal binding or store it under the normal disk key.
+static std::atomic<bool> xrPerWrite{false};
+
+void arcturus_engine_enable_xr_round(int enable) {
+    xrPerWrite.store(enable != 0);
+}
+
+template <class T>
+struct XrVariant {
+    std::mutex mu;
+    std::vector<uint8_t> bytes;
+    FunctionConstants constants;
+    XrWrites key{};
+    std::shared_ptr<T> target;
+    XrVariant(const void* src, size_t size, FunctionConstants fc)
+        : bytes(static_cast<const uint8_t*>(src), static_cast<const uint8_t*>(src) + size), constants(std::move(fc)) {}
+    bool matches(const XrWrites& x) const {
+        const ColorBlend& a = key.blend;
+        const ColorBlend& b = x.blend;
+        return target && key.mask == x.mask && key.gamma == x.gamma && key.alpha == x.alpha &&
+               a.enabled == b.enabled && a.writeMask == b.writeMask && a.rgbOp == b.rgbOp && a.alphaOp == b.alphaOp &&
+               a.srcRgb == b.srcRgb && a.dstRgb == b.dstRgb && a.srcAlpha == b.srcAlpha && a.dstAlpha == b.dstAlpha;
+    }
+};
+
 struct arcturus_engine_kernel {
     std::shared_ptr<CompiledKernel> kernel;   // shared with every command buffer that dispatched it and has not completed
+    std::shared_ptr<XrVariant<CompiledKernel>> xr{};
 };
 struct arcturus_engine_queue {
     bool depthExtrema = false;
@@ -216,6 +245,7 @@ struct arcturus_engine_sampler {
     Sampler sampler;                    // four words, copied into each dispatch's table: nothing of it stays on the GPU
 };
 struct arcturus_engine_program {
+    std::shared_ptr<XrVariant<CompiledProgram>> xr{};
     struct Patches {
         arcturus_engine_patch_pipeline layout{};
         PatchInputs inputs{};
@@ -479,7 +509,9 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_stage_in(const vo
                                                                  const arcturus_engine_stage_in* stageIn) {
     KernelStageInput input = stageInputOf(stageIn);
     StageInScope scope(stageIn != nullptr ? &input : nullptr);
-    return arcturus_engine_kernel_compile_bitcode_constants(bitcode, size, constants, count);
+    auto* result = arcturus_engine_kernel_compile_bitcode_constants(bitcode, size, constants, count);
+    if (result && stageIn) result->xr.reset();
+    return result;
 }
 
 arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const arcturus_engine_constant* constants, unsigned count) {
@@ -491,6 +523,12 @@ arcturus_engine_kernel* arcturus_engine_kernel_compile_bitcode_constants(const v
     }
     auto* r = new arcturus_engine_kernel;
     r->kernel = std::move(k);
+    if (xrPerWrite.load()) {
+        for (auto& t : r->kernel->kernel.textures) if (t.write && t.element == kElemFloat) {
+            r->xr = std::make_shared<XrVariant<CompiledKernel>>(bitcode, size, constantsOf(constants, count));
+            break;
+        }
+    }
     return r;
 }
 
@@ -537,12 +575,10 @@ arcturus_engine_kernel* arcturus_engine_archive_kernel(arcturus_engine_archive* 
     KernelStageInput input = stageInputOf(stageIn);
     StageInScope scope(stageIn ? &input : nullptr);
     auto key = BinaryArchive::kernelKey(f.bytes, f.size, constantsOf(f.constants, f.count));
-    if (a->contains(key)) {
-        if (auto k = BinaryArchive::cachedKernel(key)) return new arcturus_engine_kernel{std::move(k)};
-    }
+    if (auto k = a->kernel(key)) return new arcturus_engine_kernel{std::move(k)};
     if (mode == ARCTURUS_ARCHIVE_ADD) {
         auto* k = arcturus_engine_kernel_compile_bitcode_constants(f.bytes, f.size, f.constants, f.count);
-        if (!k || a->add(key)) return k;
+        if (!k || a->add(key, k->kernel.get(), nullptr)) return k;
         arcturus_engine_kernel_free(k);
         failed("could not add compute function to archive");
         return nullptr;
@@ -668,6 +704,17 @@ arcturus_engine_buffer* arcturus_engine_buffer_new_host(arcturus_engine_device* 
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }
+int arcturus_engine_buffer_prepare_indexed_icb(arcturus_engine_buffer* b) {
+    return b && b->buffer && compilerGpuIcbEnabled() && b->buffer->prepareIndexedCommands();
+}
+arcturus_engine_buffer* arcturus_engine_buffer_icb_indices(arcturus_engine_buffer* b, uint64_t* offset, unsigned* width) {
+    if (!b || !b->buffer || !offset || !width) return nullptr;
+    auto src = b->buffer->indexStream();
+    if (!src.buffer) return nullptr;
+    *offset = src.offset;
+    *width = src.width;
+    return new arcturus_engine_buffer{std::move(src.buffer)};
+}
 uint64_t arcturus_engine_buffer_gpu_address(arcturus_engine_buffer* b) { return b->buffer->gpuAddress(); }
 
 // --- textures and samplers ---------------------------------------------------------------------------------------------
@@ -830,6 +877,9 @@ arcturus_engine_texture* arcturus_engine_texture_new_levels(arcturus_engine_devi
                                                       unsigned levels, unsigned usage) {
     TextureDesc desc;
     desc.xrConvert = d && d->xrConvert && type == unsigned(TextureType::k2D) && levels == 1 && pixelFormat >= 552 && pixelFormat <= 555;
+#ifdef ARCTURUS_ENGINE_MESA
+    desc.xrRound = desc.xrConvert && xrPerWrite.load();
+#endif
     desc.mipLevels = levels;
     desc.allowBlock3D = arcturus_engine_device_apple3(d);
     desc.type = TextureType(type);           // Metal's own numbers, as the header says: an unknown one is refused by name
@@ -1526,11 +1576,25 @@ int arcturus_engine_cb_generate_mipmaps(arcturus_engine_cb* cb, arcturus_engine_
 }
 
 namespace {
+#ifdef ARCTURUS_ENGINE_MESA
+static void noteXr(XrWrites& w, unsigned slot, const Texture* t) {
+    static_assert(kMaxTextureSlots <= 32, "XR write masks follow texture slots");
+    if (!t || !t->xrRounded()) return;
+    w.mask |= 1u << slot;
+    if (unsigned(t->format()) & 1) w.gamma |= 1u << slot;
+    if (t->info().hasAlpha) w.alpha |= 1u << slot;
+}
+static int refuseXr(arcturus_engine_cb* cb, const std::string& why) {
+    failed(why);
+    cb->cb->refuse(why);
+    return -1;
+}
+#endif
 // the dispatches' shared half: the bindings from the C tables, the dispatch itself (DO), and what has to live until
 // the GPU is done with it
 int dispatchWith(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
                  arcturus_engine_texture* const* textures, unsigned textureCount, arcturus_engine_sampler* const* samplers, unsigned samplerCount,
-                 const std::function<bool(const Bindings&)>& dispatch) {
+                 const std::function<bool(const Bindings&, const Kernel&)>& dispatch) {
     Bindings b;
     b.buffers.resize(count);
     for (unsigned i = 0; i < count; i++) {
@@ -1585,7 +1649,29 @@ int dispatchWith(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_eng
             b.threadgroupBases[9 + 2 * i] = uint32_t(address >> 32);
         }
     }
-    if (!dispatch(b)) {
+    const Kernel* selected = &k->kernel->kernel;
+#ifdef ARCTURUS_ENGINE_MESA
+    if (xrPerWrite.load()) {
+        XrWrites writes;
+        for (unsigned i = 0; i < b.textures.size() && i < kMaxTextureSlots; ++i)
+            if (selected->textures[i].write) noteXr(writes, i, b.textures[i]);
+        if (writes.mask) {
+            if (!k->xr) return refuseXr(cb, "XR writes require a plain AIR compute pipeline");
+            auto& v = *k->xr;
+            std::lock_guard<std::mutex> guard(v.mu);
+            if (!v.matches(writes)) {
+                std::string why;
+                auto next = compileXrKernel(v.bytes.data(), v.bytes.size(), v.constants, writes, &why);
+                if (!next) return refuseXr(cb, why);
+                v.target = std::move(next);
+                v.key = writes;
+            }
+            selected = &v.target->kernel;
+            cb->cb->keepAlive(v.target);
+        }
+    }
+#endif
+    if (!dispatch(b, *selected)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }
@@ -1612,7 +1698,7 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
     syncAll(cb);
     const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
     return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                        [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
+                        [&](const Bindings& b, const Kernel& selected) { return cb->cb->dispatch(selected, g, t, b); });
 }
 
 int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb* cb, arcturus_engine_kernel* k, const unsigned grid[3], const unsigned local[3],
@@ -1622,7 +1708,7 @@ int arcturus_engine_cb_dispatch_threads(arcturus_engine_cb* cb, arcturus_engine_
     syncAll(cb);
     if (!grid[0] || !grid[1] || !grid[2]) return 0;
     return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                        [&](const Bindings& b) { return cb->cb->dispatchThreads(k->kernel->kernel, grid, local, b); });
+                        [&](const Bindings& b, const Kernel& selected) { return cb->cb->dispatchThreads(selected, grid, local, b); });
 }
 
 int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* args, uint64_t argsOffset, const unsigned threads[3],
@@ -1632,7 +1718,7 @@ int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine
     syncAll(cb);
     const uint32_t t[3] = {threads[0], threads[1], threads[2]};
     const int r = dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                               [&](const Bindings& b) { return cb->cb->dispatchIndirect(k->kernel->kernel, *args->buffer, argsOffset, t, b); });
+                               [&](const Bindings& b, const Kernel& selected) { return cb->cb->dispatchIndirect(selected, *args->buffer, argsOffset, t, b); });
     if (r == 0) cb->cb->keep(args->buffer);   // the GPU reads the counts out of it as it runs
     return r;
 }
@@ -1695,36 +1781,22 @@ arcturus_engine_program* arcturus_engine_archive_program(arcturus_engine_archive
         failed("invalid archived render descriptor");
         return nullptr;
     }
-    // The VS identity determines the FS buffer base. Obtain both actual
-    // stages from the engine and never compile on a lookup, even if the
-    // index survived eviction of one of its two backing records.
     if (!f.size) f = {kernels::null_fs_bc, sizeof kernels::null_fs_bc, nullptr, 0};
-    auto vc = constantsOf(v.constants, v.count), fc = constantsOf(f.constants, f.count);
-    const auto vk = stageCacheFileName(v.bytes, v.size, vc, 0, nullptr, 1);
-    const auto fk = stageCacheFileName(f.bytes, f.size, fc, 0, nullptr, samples);
-    if (vk.empty() || fk.empty()) {
-        failed("render binary archive requires the engine stage cache");
-        return nullptr;
+    const auto key = BinaryArchive::renderKey(v.bytes, v.size, constantsOf(v.constants, v.count),
+                                              f.bytes, f.size, constantsOf(f.constants, f.count), format, samples);
+    std::unique_ptr<CompiledStage> vs, fs;
+    if (a->stages(key, vs, fs)) {
+        auto* p = programOf(std::move(vs), std::move(fs), format);
+        if (p) p->program->program.samples = samples;
+        return p;
     }
-    const auto key = vk + fk + "/" + std::to_string(format) + "/" + std::to_string(samples);
     if (mode == ARCTURUS_ARCHIVE_ADD) {
         auto* p = arcturus_engine_program_new_bitcode_samples(v.bytes, v.size, v.constants, v.count,
             f.bytes, f.size, f.constants, f.count, nullptr, 0, format, samples);
-        if (!p) return nullptr;
-        if (compileStageCached(v.bytes, v.size, vc) &&
-            compileStageCached(f.bytes, f.size, fc, p->program->vs->stage.k.numSsbos, nullptr, samples) && a->add(key)) return p;
+        if (!p || a->add(key, nullptr, p->program.get())) return p;
         arcturus_engine_program_free(p);
-        failed("could not cache both render functions for archive");
+        failed("could not add both render stages to archive");
         return nullptr;
-    }
-    if (a->contains(key)) {
-        auto vs = compileStageCached(v.bytes, v.size, vc);
-        auto fs = vs ? compileStageCached(f.bytes, f.size, fc, vs->stage.k.numSsbos, nullptr, samples) : nullptr;
-        if (vs && fs) {
-            auto* p = programOf(std::move(vs), std::move(fs), format);
-            if (p) p->program->program.samples = samples;
-            return p;
-        }
     }
 #else
     (void)a; (void)mode; (void)v; (void)f; (void)format; (void)samples;
@@ -1812,13 +1884,17 @@ static arcturus_engine_program* compileProgram(const void* vsBitcode, size_t vsS
         fsConstants = nullptr;
         fsCount = 0;
     }
+    const bool plainFragment = (!fsLinks || fsLinks->empty()) && !LinkedScope::active();
     // the FS's device buffers past the VS's in the one IBO table the two share
     std::unique_ptr<CompiledStage> fs = stage(fsBitcode, fsSize, fsConstants, fsCount, fsLinks, vs->stage.k.numSsbos, samples);
     if (fs == nullptr) {
         failed(why);
         return nullptr;
     }
-    return programOf(std::move(vs), std::move(fs), colorPixelFormat);
+    auto* p = programOf(std::move(vs), std::move(fs), colorPixelFormat);
+    if (p && plainFragment && xrPerWrite.load() && colorPixelFormat >= 552 && colorPixelFormat <= 555)
+        p->xr = std::make_shared<XrVariant<CompiledProgram>>(fsBitcode, fsSize, constantsOf(fsConstants, fsCount));
+    return p;
 }
 
 arcturus_engine_program* newProgram(const void* vsBitcode, size_t vsSize, const arcturus_engine_constant* vsConstants, unsigned vsCount,
@@ -2493,7 +2569,45 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
             d.visibilityReset = pass->visibility_reset != 0;
         }
     }
-    if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb, cb->drawOptions)) {
+    const Program* selected = &p->program->program;
+#ifdef ARCTURUS_ENGINE_MESA
+    if (xrPerWrite.load()) {
+        // Render stages writing image bindings need a separate lowering.
+        // Fail before drawing, not after a nonrepresentable value escapes.
+        auto writesImage = [](const Bindings& b, const Kernel& k) {
+            for (unsigned i = 0; i < b.textures.size() && i < kMaxTextureSlots; ++i)
+                if (b.textures[i] && b.textures[i]->xrRounded() && k.textures[i].write) return true;
+            return false;
+        };
+        if (writesImage(vsb, selected->vs.k) || writesImage(fsb, selected->fs.k))
+            return refuseXr(cb, "XR image stores in a render stage");
+        for (const auto& a : rp.more) if (a.texture && a.texture->xrRounded()) return refuseXr(cb, "XR at color index above zero");
+        if (rp.color0 && rp.color0->xrRounded()) {
+            if (!p->xr || p->color != unsigned(rp.color0->format()) || selected->samples != 1 || selected->fs.dualSrcBlend)
+                return refuseXr(cb, "XR writes require a matching single-sample AIR render pipeline");
+            for (const auto& a : rp.more) if (a.texture) return refuseXr(cb, "XR with multiple render targets");
+            XrWrites writes;
+            noteXr(writes, 0, rp.color0);
+            writes.blend = selected->blend;
+            auto& v = *p->xr;
+            std::lock_guard<std::mutex> guard(v.mu);
+            if (!v.matches(writes)) {
+                std::string why;
+                auto fs = compileXrFragment(v.bytes.data(), v.bytes.size(), v.constants, selected->fsIboBase, writes, &why);
+                if (!fs) return refuseXr(cb, why);
+                auto next = linkProgram(p->program->vs, std::move(fs), rp.color0->format(), &why);
+                if (!next) return refuseXr(cb, why);
+                next->program.blend.writeMask = selected->blend.writeMask;
+                next->program.vertexDescriptor = selected->vertexDescriptor;
+                v.target = std::move(next);
+                v.key = writes;
+            }
+            selected = &v.target->program;
+            cb->cb->keepAlive(v.target);
+        }
+    }
+#endif
+    if (!cb->cb->draw(*selected, rp, d, vsb, fsb, cb->drawOptions)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }

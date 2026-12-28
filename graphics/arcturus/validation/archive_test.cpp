@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Exercise the plug-in's C entry points without a window server or a GPU.
 #include <cstdio>
+#if defined(ARCTURUS_ARCHIVE_OPENSSL)
+#include <openssl/hmac.h>
+#endif
 #include <dirent.h>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +68,30 @@ std::string readBytes(const std::string& path) {
     return {std::istreambuf_iterator<char>(f), {}};
 }
 
+// Keep the private signing location separate from the disposable cache.
+// Never use the developer's own home directory in a test.
+struct Home {
+    const bool hadHome = getenv("HOME") != nullptr;
+    const std::string home = hadHome ? getenv("HOME") : "";
+    char dir[48] = "/tmp/arcturus-archive-home-XXXXXX";
+    bool ok = mkdtemp(dir) != nullptr;
+    std::string library = std::string(dir) + "/Library";
+    std::string key = library + "/.arcturus-archive-key";
+    Home() {
+        CHECK(ok);
+        if (ok) ok = mkdir(library.c_str(), 0700) == 0 && setenv("HOME", dir, 1) == 0;
+        CHECK(ok);
+    }
+    ~Home() {
+        if (hadHome) setenv("HOME", home.c_str(), 1);
+        else unsetenv("HOME");
+        if (!ok) return;
+        unlink(key.c_str());
+        rmdir(library.c_str());
+        rmdir(dir);
+    }
+};
+
 struct Function {
     std::string bytes;
     explicit Function(const char* name) : bytes(readBytes(std::string("out/host/kernels/") + name + ".bc")) {
@@ -73,6 +100,13 @@ struct Function {
     operator arcturus_engine_binary_function() const { return {bytes.data(), bytes.size(), nullptr, 0}; }
 };
 
+bool fileArchivesSupported() {
+#if defined(__APPLE__) || defined(ARCTURUS_ARCHIVE_OPENSSL)
+    return hasCompiler();
+#else
+    return false;
+#endif
+}
 unsigned requests;
 }  // namespace
 
@@ -85,8 +119,10 @@ TEST(binary_archive_requires_one_named_A650_client) {
     CHECK(!hm_archive_requested(0x06030500u, "SystemCheck", "metal_archive=SystemCheck"));
 }
 
-TEST(binary_archive_requires_membership_and_real_cached_stages_and_kernel) {
-    if (!hasCompiler()) return;
+TEST(binary_archive_reopens_render_and_compute_after_full_cache_eviction) {
+    if (!fileArchivesSupported()) return;
+    Home privateHome;
+    if (!privateHome.ok) return;
     Cache cache;
     if (!cache.ok) return;
     const Function vs("tri_color_vs"), fs("tri_color_fs"), cs("fill_id");
@@ -109,6 +145,11 @@ TEST(binary_archive_requires_membership_and_real_cached_stages_and_kernel) {
     arcturus_engine_program_free(render);
     CHECK(arcturus_engine_archive_save(a, file.path));
     arcturus_engine_archive_free(a);
+    const auto saved = readBytes(file.path);
+    CHECK(saved.size() >= 52 && !memcmp(saved.data(), "ARBA\002\000\000\000", 8));
+    CHECK(saved.find("HMCK") != std::string::npos);
+    auto pos = saved.find("HMCS");
+    CHECK(pos != std::string::npos && saved.find("HMCS", pos + 4) != std::string::npos);
     // A cache hit in this process is not a hit in a different, empty archive.
     requests = 0;
     setPhaseLog([](const char*) { ++requests; });
@@ -116,8 +157,8 @@ TEST(binary_archive_requires_membership_and_real_cached_stages_and_kernel) {
     CHECK(!arcturus_engine_archive_kernel(a, ARCTURUS_ARCHIVE_LOOKUP, cs, nullptr));
     CHECK(!arcturus_engine_archive_program(a, ARCTURUS_ARCHIVE_LOOKUP, vs, fs, 80, 1));
     arcturus_engine_archive_free(a);
-    unsigned stages, kernels;
-    trimCompilerCaches(stages, kernels);
+    cache.clear();
+    unsetenv("ARCTURUS_ENGINE_CACHE");
     a = arcturus_engine_archive_open(file.path);
     CHECK(a);
     CHECK(!arcturus_engine_archive_program(a, ARCTURUS_ARCHIVE_LOOKUP, vs, fs, 70, 1));
@@ -135,10 +176,10 @@ TEST(binary_archive_requires_membership_and_real_cached_stages_and_kernel) {
     CHECK(!arcturus_engine_archive_kernel(a, ARCTURUS_ARCHIVE_LOOKUP, cs, &input));
     render = arcturus_engine_archive_program(a, ARCTURUS_ARCHIVE_LOOKUP, vs, fs, 80, 1);
     compute = arcturus_engine_archive_kernel(a, ARCTURUS_ARCHIVE_LOOKUP, cs, nullptr);
-    // An intact index is insufficient if the compiler cache was evicted.
-    cache.clear();
-    CHECK(!arcturus_engine_archive_program(a, ARCTURUS_ARCHIVE_LOOKUP, vs, fs, 80, 1));
-    CHECK(!arcturus_engine_archive_kernel(a, ARCTURUS_ARCHIVE_LOOKUP, cs, nullptr));
+    // The live handle also owns its bytes and supports reserialization.
+    CHECK_EQ(unlink(file.path), 0);
+    CHECK(arcturus_engine_archive_save(a, file.path));
+    CHECK(readBytes(file.path) == saved);
     setPhaseLog(nullptr);
     CHECK_EQ(requests, 0u);
     arcturus_engine_archive_free(a);
@@ -149,7 +190,9 @@ TEST(binary_archive_requires_membership_and_real_cached_stages_and_kernel) {
 }
 
 TEST(binary_archive_refuses_stale_corrupt_and_unsafe_files) {
-    if (!hasCompiler()) return;
+    if (!fileArchivesSupported()) return;
+    Home privateHome;
+    if (!privateHome.ok) return;
     Cache cache;
     if (!cache.ok) return;
     Scratch file;
@@ -166,24 +209,46 @@ TEST(binary_archive_refuses_stale_corrupt_and_unsafe_files) {
     auto bytes = readBytes(file.path);
     CHECK(bytes.size() > 24);
     if (bytes.size() <= 24) return;
-    CHECK(bytes.find("HMCK") == std::string::npos);
+    CHECK(bytes.find("HMCK") != std::string::npos);
     CHECK(bytes.find(cs.bytes) == std::string::npos);
     const auto reject = [&](std::string bad) {
         std::ofstream(file.path, std::ios::binary).write(bad.data(), bad.size());
         CHECK(!arcturus_engine_archive_open(file.path));
     };
-    // File version, chip, compiler generation, count, entry and checksum.
+    // Tamper with the version, chip, generation, count, payload and tag.
     for (size_t i : {size_t(4), size_t(8), size_t(12), size_t(16), bytes.size() / 2, bytes.size() - 1}) {
         auto bad = bytes;
         bad[i] ^= 1;
-        if (i <= 16) {
-            // A well-formed checksum must never mask a stale or foreign header.
-            uint32_t sum = 2166136261u;
-            for (size_t j = 0; j < bad.size() - 4; j++) sum = (sum ^ uint8_t(bad[j])) * 16777619u;
-            memcpy(bad.data() + bad.size() - 4, &sum, 4);
-        }
         reject(bad);
     }
+#ifdef ARCTURUS_ARCHIVE_OPENSSL
+    // Give malformed test records the correct tag, to test the envelope
+    // parser independently of authentication. The key is a disposable fixture.
+    auto key = readBytes(privateHome.key);
+    const auto authenticated = [&](std::string body) {
+        uint8_t tag[32];
+        unsigned n = 0;
+        CHECK(key.size() == 32 && HMAC(EVP_sha256(), key.data(), 32,
+            reinterpret_cast<const uint8_t*>(body.data()), body.size(), tag, &n) && n == sizeof(tag));
+        body.append(reinterpret_cast<const char*>(tag), sizeof(tag));
+        return body;
+    };
+    if (bytes.size() > 63) {
+        auto body = bytes.substr(0, bytes.size() - 32);
+        CHECK(authenticated(body) == bytes);
+        // Bad magic, version, chip, generation, count, key size, payload size.
+        for (size_t i : {0u, 4u, 8u, 12u, 16u, 20u, 24u + unsigned(uint8_t(body[20]))}) {
+            if (i >= body.size()) { CHECK(false); break; }
+            auto bad = body;
+            bad[i] ^= 1;
+            reject(authenticated(bad));
+        }
+        auto duplicate = body + body.substr(20);
+        duplicate[16] = 2;
+        reject(authenticated(duplicate));
+        reject(authenticated(body + "x"));
+    }
+#endif
     reject(bytes.substr(0, bytes.size() - 1));
     reject(bytes + "x");
     std::ofstream(file.path, std::ios::binary).write(bytes.data(), bytes.size());
@@ -193,8 +258,47 @@ TEST(binary_archive_refuses_stale_corrupt_and_unsafe_files) {
     CHECK_EQ(chmod(file.path, 0666), 0);
     CHECK(!arcturus_engine_archive_open(file.path));
     CHECK_EQ(chmod(file.path, 0600), 0);
+    struct stat st{};
+    CHECK_EQ(lstat(privateHome.key.c_str(), &st), 0);
+    CHECK_EQ(st.st_size, 32);
+    CHECK_EQ(st.st_mode & 0777u, 0600u);
+    {
+        Home stranger;
+        if (!stranger.ok) return;
+        CHECK(!arcturus_engine_archive_open(file.path));
+        CHECK(access(stranger.key.c_str(), F_OK) != 0); // read never provisions a key
+        auto* blank = arcturus_engine_archive_open(nullptr);
+        Scratch other;
+        CHECK(arcturus_engine_archive_save(blank, other.path));
+        arcturus_engine_archive_free(blank);
+        CHECK(!arcturus_engine_archive_open(file.path)); // a different private key
+    }
+    if (st.st_size == 32) {
+        CHECK_EQ(chmod(privateHome.key.c_str(), 0644), 0);
+        CHECK(!arcturus_engine_archive_open(file.path));
+        CHECK_EQ(chmod(privateHome.key.c_str(), 0600), 0);
+        Scratch keyLink;
+        CHECK_EQ(unlink(keyLink.path), 0);
+        CHECK_EQ(rename(privateHome.key.c_str(), keyLink.path), 0);
+        CHECK_EQ(symlink(keyLink.path, privateHome.key.c_str()), 0);
+        CHECK(!arcturus_engine_archive_open(file.path));
+        CHECK_EQ(unlink(privateHome.key.c_str()), 0);
+        CHECK_EQ(rename(keyLink.path, privateHome.key.c_str()), 0);
+    }
     Scratch link;
     CHECK_EQ(unlink(link.path), 0);
     CHECK_EQ(symlink(file.path, link.path), 0);
     CHECK(!arcturus_engine_archive_open(link.path));
 }
+
+#if !defined(__APPLE__) && !defined(ARCTURUS_ARCHIVE_OPENSSL)
+TEST(binary_archive_never_serializes_unsigned_when_backend_missing) {
+    if (!hasCompiler()) return;
+    Scratch file;
+    auto* a = arcturus_engine_archive_open(nullptr);
+    CHECK(a);
+    CHECK(!arcturus_engine_archive_save(a, file.path));
+    arcturus_engine_archive_free(a);
+    CHECK(!arcturus_engine_archive_open(file.path));
+}
+#endif

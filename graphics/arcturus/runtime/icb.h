@@ -146,20 +146,23 @@ hm_icb_range_buffer(uint64_t bytes, uint64_t offset)
 	" uint first=range[0],count=range[1]; device const uint *cmd=commands+i*8u;" \
 	" device uint *dst=args+i*8u;" HM_ICB_TEXT(HM_ICB_GATE) "}"
 
-// Encoder ABI: header uint4 = {capacity, opcode, 0, 0}. Every slot
+// Encoder ABI: header uint4 = {capacity, opcode, indexLimit, indexBytes}. Every slot
 // occupies 16 words. The device never receives addresses of PM4 packets.
 enum { HM_ICB_HEADER_BYTES = 16, HM_ICB_RECORD_BYTES = 64 };
 static inline bool
 hm_icb_gpu_layout(const struct hm_icb_layout *d)
 {
 	return hm_icb_layout_ok(d, true, true) && d->inherit_buffers && d->inherit_pipeline &&
-	       d->types == (d->compute ? HM_ICB_GROUPS : HM_ICB_DRAW);
+	       (d->compute ? d->types == HM_ICB_GROUPS : (d->types == HM_ICB_DRAW || d->types == HM_ICB_INDEXED));
 }
 
 #define HM_ICB_READ_SLOT \
 	unsigned slot = i, cap = commands[0], op = commands[1]; \
 	unsigned at = 4 + 16*i; \
 	unsigned ok = commands[at]==op && ((op==1 && commands[at+1]==3) || \
+	    (op==2 && commands[at+1]==3 && (commands[3]==2 || commands[3]==4) && \
+	     commands[at+4] < commands[2] && commands[at+2] && commands[at+2] <= commands[2]-commands[at+4] && \
+	     commands[at+3] && commands[at+3]-1u <= ~commands[at+6]) || \
 	    (op==32 && commands[at+7]==1 && commands[at+8]==1 && commands[at+9]==1)); \
 	unsigned take = ok && first <= cap && count <= cap-first && slot >= first && slot-first < count; \
 	for (unsigned j=0; j<5; ++j) dst[j] = take ? commands[at+2+j] : 0u;

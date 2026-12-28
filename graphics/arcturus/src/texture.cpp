@@ -275,6 +275,17 @@ struct Texture::XrStorage {
     std::shared_ptr<Buffer> plane[2];
     bool blitDestination = false;
 };
+const double* Texture::clearComponents(const double* original, double* rounded) const {
+    if (!xrRounded()) return original;
+    static const XRCodebook table;
+    for (unsigned i = 0; i < 4; ++i) {
+        const bool gamma = i < 3 && (unsigned(format()) & 1);
+        if (!std::isfinite(original[i])) return original;   // normal validation
+        rounded[i] = i == 3 && !info_->hasAlpha ? 1.0 : double(table.decoded[gamma][xrEncode(float(original[i]), gamma, i == 3)]);
+    }
+    return rounded;
+}
+
 bool Texture::xrCanReceiveBlit() const {
     if (!xr_) return true;
     std::lock_guard<std::mutex> lock(xr_->lock);

@@ -284,6 +284,8 @@ TEST(icb_device_commands_reach_only_inherited_pipeline_slots_in_gpu_range) {
     CHECK(!hm_icb_gpu_layout(&d));
     d.inherit_pipeline=true;
     d.types=HM_ICB_INDEXED;
+    CHECK(hm_icb_gpu_layout(&d));
+    d.types|=HM_ICB_DRAW;
     CHECK(!hm_icb_gpu_layout(&d));
     d.compute=true; d.types=HM_ICB_GROUPS;
     CHECK(hm_icb_gpu_layout(&d));
@@ -302,6 +304,18 @@ TEST(icb_device_commands_reach_only_inherited_pipeline_slots_in_gpu_range) {
     select(1,2,1,data,out); CHECK_EQ(out[0],0u);
     select(2,UINT32_MAX,2,data,out); CHECK_EQ(out[0],0u);
     s[1]=1; select(2,1,2,data,out); CHECK_EQ(out[0],0u);
+    data[1]=s[0]=2; data[2]=9; data[3]=2; s[1]=3; s[5]=~0u; s[6]=5;
+    select(2,1,2,data,out);
+    CHECK(out[0]==6 && out[1]==2 && out[2]==3 && out[3]==~0u && out[4]==5);
+    data[3]=4; select(2,1,2,data,out); CHECK_EQ(out[0],6u);
+    for (unsigned* field : {&data[3],s+2,s+3,s+4,s+6}) {
+        unsigned save=*field;
+        *field=UINT32_MAX;
+        select(2,1,2,data,out);
+        for (unsigned j=0; j<5; ++j) CHECK_EQ(out[j],0u);
+        *field=save;
+    }
+    data[2]=8; select(2,1,2,data,out); CHECK_EQ(out[0],0u);
     data[1]=32; s[0]=32; s[7]=s[8]=s[9]=1;
     select(2,1,2,data,out); CHECK_EQ(out[0],6u);
     s[9]=7; select(2,1,2,data,out); CHECK_EQ(out[0],0u);

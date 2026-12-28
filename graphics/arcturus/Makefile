@@ -49,6 +49,13 @@ IOS_ARCH  ?= arm64
 ifneq ($(strip $(MESA)),)
 override CXXFLAGS += -DARCTURUS_ENGINE_MESA $(ARCTURUS_ENGINE_MESA_CXXFLAGS)
 HOSTLIBS  += $(ARCTURUS_ENGINE_MESA_LIBS)
+# The optional Linux host archive tests use libcrypto. Apple targets use CommonCrypto.
+ifeq ($(shell uname),Linux)
+ifneq ($(shell pkg-config --exists libcrypto 2>/dev/null && echo yes),)
+override CXXFLAGS += -DARCTURUS_ARCHIVE_OPENSSL $(shell pkg-config --cflags libcrypto)
+HOSTLIBS += $(shell pkg-config --libs libcrypto)
+endif
+endif
 HOSTOUT   = out/host-mesa$(if $(SAN),-$(SAN))-a$(ARCTURUS_CHIP)
 endif
 # the SDK: DARWIN_SDK (as kernel/build.sh takes it), or as hakios lays it out: theos, or on macOS xnu-deps/theos-mac
@@ -74,7 +81,7 @@ TESTS     = $(wildcard validation/*_test.cpp) validation/main.cpp
 .PHONY: test tsan asan check ios darwin clean sweep helper helper-test
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
-$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp include/arcturus-engine/*.h) $(wildcard validation/fixtures/*.hpp) validation/test.hpp runtime/ca_paths.c runtime/ca_paths.h runtime/icb.h runtime/fp32_probe.h runtime/gmem_heavy.h runtime/poster_idle.h \
+$(HOSTOUT)/tests: src/archive.inc $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp include/arcturus-engine/*.h) $(wildcard validation/fixtures/*.hpp) validation/test.hpp runtime/ca_paths.c runtime/ca_paths.h runtime/icb.h runtime/fp32_probe.h runtime/gmem_heavy.h runtime/poster_idle.h \
 		$(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -pthread -o $@ $(HOST) $(TESTS) $(HOSTLIBS)
@@ -82,7 +89,7 @@ $(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp incl
 # the metallib sweep (tools/sweep.cpp): every function of the libraries given through the compiler, the refusals counted;
 # `make sweep MESA=1` builds $(HOSTOUT)/sweep, then run it on the libraries where they lie (relinked when the front end's
 # archive changes, as the tests are: a sweep of the old front end reports refusals the new one does not make)
-$(HOSTOUT)/sweep: tools/sweep.cpp $(HOST) $(wildcard include/arcturus-engine/*.hpp) \
+$(HOSTOUT)/sweep: src/archive.inc tools/sweep.cpp $(HOST) $(wildcard include/arcturus-engine/*.hpp) \
 		$(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -pthread -o $@ tools/sweep.cpp $(HOST) $(HOSTLIBS)
@@ -136,7 +143,7 @@ out/ios/.target: ios-config
 	@printf '%s\n' '$(IOS_ARCH) $(ARCTURUS_CHIP) $(MESA) $(IOS_CACHE_BUILD)' > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
-out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/arcturus-engine/*.hpp include/arcturus-engine/*.h) out/ios/.target
+out/ios/libarcturus-engine.a: src/archive.inc $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/arcturus-engine/*.hpp include/arcturus-engine/*.h) out/ios/.target
 	@mkdir -p out/ios/obj
 	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
