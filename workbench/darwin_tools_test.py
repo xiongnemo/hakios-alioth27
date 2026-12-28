@@ -237,6 +237,72 @@ class Arm64e(unittest.TestCase):
             self.assertFalse(mkimage26.is_arm64e_macho(self.dir / name), name)
 
 
+class LeaveOut(unittest.TestCase):
+    """The board's own rules (--leave-out, darwin/tools/leave_out.py), on a made-up system of a few files."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        for name in ('Applications/Big.app/Big', 'private/var/staged_system_apps/Staged.app/Staged', 'usr/bin/tool',
+                     'System/Library/Nets/one.hwx', 'System/Library/Nets/one.net', 'System/Library/Only/Big/scene'):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'x' * 100)
+        self.module = load('leave_out')
+
+    def rules(self, text):
+        return self.module.LeaveOut(text, str(self.root))
+
+    def missed(self, rules, jobs=None):
+        return rules.missed([(str(self.root), '/')], jobs)
+
+    @staticmethod
+    def macho(command, target):
+        text = target.encode() + b'\0'
+        body = struct.pack('<III', command, 12 + len(text), 12) + text
+        return struct.pack('<IiiIIIII', 0xfeedfacf, *ARM64E, 2, 1, len(body), 0, 0) + body
+
+    def test_what_the_rules_take(self):
+        rules = self.rules('Big\nStaged.app  # an application a user may delete\nNone\n\npath:System/Library/Only/\next:.HWX\n')
+        self.assertEqual(rules.absent, ['None'])
+        for rel, rule in (('Applications/Big.app/Big', 'Big.app'), ('Applications/Staged.app/Staged', 'Staged.app'),
+                          ('System/Library/Only/Big/scene', 'path:System/Library/Only'), ('System/Library/Nets/one.hwx', 'ext:.hwx'),
+                          ('Applications/Bigger.app/x', None), ('System/Library/OnlyThis/x', None),
+                          ('System/Library/Nets/one.net', None)):
+            self.assertEqual(rules.rule(rel), rule, rel)
+        self.assertTrue(rules.takes('Applications/Big.app/Big', self.root / 'Applications/Big.app/Big'))
+        self.assertFalse(rules.takes('usr/bin/tool', self.root / 'usr/bin/tool'))
+        self.assertEqual(rules.tally, {'Big.app': (1, 100)})
+        self.assertEqual(self.missed(rules), [])
+
+    def test_what_is_not_a_rule(self):
+        for line in ('path:', 'path:/', 'path:System/../usr', 'ext:hwx', 'ext:.', 'Applications/Big', '..', 'name:Big'):
+            with self.assertRaises(ValueError, msg=line):
+                self.rules(line)
+
+    def test_what_stays_and_needs_what_goes(self):
+        rules = self.rules('Big\nStaged\npath:System/Library/Only\n')
+        (self.root / 'usr/bin/tool').write_bytes(self.macho(0xc, '/System/Library/Only/Big/lib.dylib'))
+        (self.root / 'usr/bin/run').write_bytes(self.macho(0x8000001c, '@executable_path/../../Applications/Big.app/Frameworks'))
+        (self.root / 'usr/bin/link').symlink_to('/var/staged_system_apps/Staged.app/Staged')
+        (self.root / 'usr/bin/unpacked').symlink_to(self.root / 'Applications/Big.app/Big')     # (the computer's path in it)
+        (self.root / 'usr/bin/relative').symlink_to('../../Applications/Big.app')
+        (self.root / 'Applications/Big.app/own').symlink_to('Big')                              # (goes as well)
+        jobs = self.root / 'jobs'
+        jobs.mkdir()
+        for name, program in (('a', '/Applications/Staged.app/Staged'), ('b', '/usr/bin/tool')):
+            with open(jobs / (name + '.plist'), 'wb') as f:
+                plistlib.dump({'Label': name, 'ProgramArguments': [program]}, f)
+        found = self.missed(rules, str(jobs))
+        self.assertEqual(sorted(line.split(' ')[0] for line in found if not line.startswith('the job')),
+                         ['/usr/bin/link', '/usr/bin/relative', '/usr/bin/run', '/usr/bin/tool', '/usr/bin/unpacked'])
+        self.assertEqual([line for line in found if line.startswith('the job')], ['the job a.plist runs /Applications/Staged.app/Staged'])
+
+    def test_the_lists_in_the_repository(self):
+        for path in sorted((ROOT / 'arch/arm64/boot/dts').glob('*/ram-image.txt')):
+            rules = self.rules(path.read_text())
+            self.assertTrue(rules.absent and rules.paths, path)
+
 class Pruned(unittest.TestCase):
     def test_what_a_pruned_image_leaves_out(self):
         for rel in ('Applications/Bridge.app/Bridge', 'Applications/CollectionsPosterApp.app/x',

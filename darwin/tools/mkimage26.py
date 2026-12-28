@@ -3,7 +3,7 @@
 phone's ARMv8.2 cores: every arm64e Mach-O goes through pacstrip, the dyld shared cache is the one
 pacstrip rewrote (darwin26/dyld-strip).
 
-usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--metal] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
+usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune [--leave-out FILE]] [--metal] OUT.apfs      (IOS: the unpacked IPSW, default ios27 beside the
                                                               repository; darwin/tools/unpack.sh)
 
   --min   only what proves the user space runs: launchd, dyld, the cache and a few programs of /bin
@@ -12,6 +12,8 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
   --prune the same, smaller for 6 GB of RAM (Documentation/ram-budget.md, scenario B): .loctable string
           tables cut to English and Base, the heavy apps nothing at boot needs and the poster apps
           left out, and Fonts/AppFonts
+  --leave-out FILE   with --prune, what this board leaves out besides (darwin/tools/leave_out.py has the rules and the
+          checks); the K40's is arch/arm64/boot/dts/alioth/ram-image.txt
   METAL=1 keeps the runtime shader libraries in the smaller RAM image, including
           the matrix, icon, poster, SpriteKit and SceneKit libraries. METAL=0
           leaves the minimal selection alone. Neither changes --min.
@@ -29,6 +31,8 @@ on /hakios and runs its init), the real one /sbin/launchd.darwin. With LAUNCHDAE
 the jobs are in /System/Library/LaunchDaemons itself and in the launchd job cache
 System/Library/xpc/launchd.plist; without it /System/Library/LaunchDaemons leads to /hakios/LaunchDaemons,
 as on 16.5 (enough for the restore-mode boot of the first probes, not for a normal one).
+
+MKIMAGE_JOBS=N: that many files placed and compressed at a time (default: as many as the computer has processors).
 
 PACSTRIP=FILE: the pacstrip the arm64e files go through, by default arch/arm64/tools/pacstrip (darwin/userland/env.sh builds it).
 """
@@ -611,14 +615,42 @@ def write_job_cache(jobs):
     print(f'mkimage26: launchd job cache with {len(daemons)} jobs')
 
 
+def left_out(path):
+    """the board's own rules (--leave-out), checked against what stays"""
+    spec = importlib.util.spec_from_file_location('leave_out', HERE + '/leave_out.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        with open(path) as f:
+            rules = module.LeaveOut(f.read(), ROOT)
+    except (OSError, ValueError) as e:
+        sys.exit(f'mkimage26: --leave-out {path}: {e}')
+    if rules.absent:
+        print('mkimage26: not in this iOS, nothing to leave out: ' + ', '.join(rules.absent))
+    missed = rules.missed([(ROOT, '/'), (I + '/cryptex/os', '/System/Cryptexes/OS'), (I + '/cryptex/app', '/System/Cryptexes/App')],
+                          os.environ.get('LAUNCHDAEMONS'))
+    if missed:
+        sys.exit(f'mkimage26: --leave-out {path}: what stays needs what goes:\n  ' + '\n  '.join(missed))
+    return rules
+
+
 def main():
     global PRUNE, METAL
     minimal = '--min' in sys.argv
     PRUNE = '--prune' in sys.argv
     METAL = '--metal' in sys.argv
-    out = [a for a in sys.argv[1:] if not a.startswith('--')]
+    args, leave = sys.argv[1:], None
+    if '--leave-out' in args:
+        at = args.index('--leave-out')
+        if not PRUNE or at + 1 >= len(args) or args[at + 1].startswith('--'):
+            sys.exit(__doc__)
+        leave = left_out(args[at + 1])                              # (its checks stop the build here, before anything is placed)
+        del args[at:at + 2]
+    out = [a for a in args if not a.startswith('--')]
     if len(out) != 1:
         sys.exit(__doc__)
+    workers = int(os.environ.get('MKIMAGE_JOBS') or os.cpu_count())
+    os.environ['MKAPFS_JOBS'] = str(workers)
     if os.environ.get('WALLPAPER', 'stock') != 'stock':
         wallpaper_identifier(os.environ['WALLPAPER'])               # (a wrong name stops the build here, not after it)
     if not os.access(PACSTRIP, os.X_OK):                            # (and so does a missing pacstrip)
@@ -635,7 +667,10 @@ def main():
     chosen = list(dict(selection(minimal)).items())      # (one source for each path: the last)
     if PRUNE:
         chosen = [(rel, src) for rel, src in chosen if not pruned(rel)]
-    with ThreadPoolExecutor(os.cpu_count()) as pool:
+    if leave:
+        chosen = [(rel, src) for rel, src in chosen if not leave.takes(rel, src)]
+        print('mkimage26: ' + leave.summary().lstrip())
+    with ThreadPoolExecutor(workers) as pool:
         stripped = sum(pool.map(place, chosen))
     lprojs = english_lprojs()
     # an identity of this image, new at every build: var_store keeps LaunchServices' database across boots only while the
