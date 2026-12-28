@@ -47,9 +47,13 @@ iOS 27.2 on a Redmi K40, 27 and 28 December 2026, drawn by the phone's GPU.
   </tr>
   <tr>
     <td align="center"><img src="Documentation/assets/alioth/ios27-bluetooth-2026-12-28.jpg" width="195" alt="Bluetooth settings on iOS 27.2 on the Redmi K40, another phone connected"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-safari-2026-12-28.jpg" width="195" alt="Google in Safari on iOS 27.2 on the Redmi K40"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-notes-2026-12-28.jpg" width="195" alt="Notes with the keyboard on iOS 27.2 on the Redmi K40"></td>
   </tr>
   <tr>
     <td width="25%">Settings > Bluetooth, another phone just paired and connected.</td>
+    <td width="25%">Google in Safari over Wi-Fi, at the panel's own 1080 x 2400. The list of trending searches is blurred.</td>
+    <td width="25%">Notes with the keyboard, 1080 x 2400 too.</td>
   </tr>
 </table>
 

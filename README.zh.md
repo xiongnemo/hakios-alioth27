@@ -42,9 +42,13 @@ Redmi K40 上的 iOS 27.2，2026 年 12 月 27 日和 28 日，画面由手机�
   </tr>
   <tr>
     <td align="center"><img src="Documentation/assets/alioth/ios27-bluetooth-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的蓝牙设置，已连接另一台手机"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-safari-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的 Safari，打开谷歌"></td>
+    <td align="center"><img src="Documentation/assets/alioth/ios27-notes-2026-12-28.jpg" width="195" alt="Redmi K40 上 iOS 27.2 的备忘录和键盘"></td>
   </tr>
   <tr>
     <td width="25%">设置 > 蓝牙，刚和另一台手机配对并连接上。</td>
+    <td width="25%">Safari 通过 Wi-Fi 打开谷歌，画面是屏幕自己的 1080 x 2400。热搜列表已模糊处理。</td>
+    <td width="25%">备忘录和键盘，同样是 1080 x 2400。</td>
   </tr>
 </table>
 
