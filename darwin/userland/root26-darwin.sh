@@ -463,10 +463,11 @@ done
 echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
-# HEIC pictures in the programs that are no application (src: darwin/userland/heic_vt.c; an application has it in
+# HEIC pictures in the one poster that needs it (src: darwin/userland/heic_vt.c; an application has it in
 # libhakios-statusbar.dylib). A wallpaper in layers, the clownfish, came with its back layer alone: the front ones are HEIC
-# pictures with transparency, and CollectionsPoster got them empty.
-echo "/hakios/lib/libhakios-heic.dylib CollectionsPoster PosterBoard PhotosPosterProvider MercuryPosterExtension AvatarPosterExtension LegacyPoster DynamicBackgroundPosterExtension GradientBackgroundPosterExtension AmbientPhotoFramePosterProvider PhotosPicker PhotoPicker PhotosMessagesApp PhotosReliveWidget ImageThumbnailExtension ContactThumbnailExtension assetsd com.apple.quicklook.ThumbnailsAgent" >> $T/etc/inject.conf
+# pictures with transparency, and CollectionsPoster got them empty. Not PosterBoard: with it the gallery stayed empty for
+# good (2026-12-28, not one pipeline made by it), and it decodes what it shows by itself.
+echo "/hakios/lib/libhakios-heic.dylib CollectionsPoster" >> $T/etc/inject.conf
 # BlueTool: the job bluetoothd asks to boot its controller, which here the kernel boots (bsd/dev/board/bt_wcn6750.c, bt=2):
 # answered by the kernel's kern.hakios.bt_state (src: darwin/userland/inject_bluetool.c)
 echo "/hakios/lib/libhakios-bluetool.dylib BlueTool" >> $T/etc/inject.conf

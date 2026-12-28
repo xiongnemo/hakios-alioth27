@@ -1,7 +1,7 @@
 /*
  * HEIC PICTURES DECODED BY VIDEOTOOLBOX, NOT BY ITS TILE DECODER. Linked into libhakios-statusbar.dylib (every
- * application) and libhakios-sb.dylib (SpringBoard), and alone as libhakios-heic.dylib for the posters, the photo pickers
- * and the thumbnails (etc/inject.conf).
+ * application) and libhakios-sb.dylib (SpringBoard), and alone as libhakios-heic.dylib in CollectionsPoster
+ * (etc/inject.conf).
  *
  * No HEIC picture decoded on this phone: ImageIO handed back an image of the right size with not one pixel in it --
  * the App Store's icons (124x124Icon.ApSiOS01-60.heic, every pixel's alpha 0 when CoreAnimation got it), and any

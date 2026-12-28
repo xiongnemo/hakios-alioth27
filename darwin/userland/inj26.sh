@@ -85,8 +85,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework Cor
 # (WALLPAPER_PNG=FILE: that picture built into it, shown over the poster: inject_wallpaper.m's own_picture)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-wallpaper.dylib -framework Foundation -framework QuartzCore -framework CoreGraphics -lobjc \
 	${WALLPAPER_PNG:+-Wl,-sectcreate,__DATA,__hakios_wall,"$WALLPAPER_PNG"} -o "$O/libhakios-wallpaper.dylib" "$RN/../components/wallpaper/inject_wallpaper.m"
-# HEIC pictures again (darwin/userland/heic_vt.c), alone, for the programs that are no application: the posters that draw
-# the wallpapers, the photo pickers, the thumbnails (root26-darwin.sh names them)
+# HEIC pictures again (darwin/userland/heic_vt.c), alone, for the poster of the collections' wallpapers, which is no
+# application (root26-darwin.sh)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-heic.dylib -framework CoreFoundation -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-heic.dylib" "$RN/userland/heic_vt.c"
 # Setup: its Wi-Fi pane left out while the phone has no Wi-Fi (src: darwin/userland/inject_setup.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-setup.dylib -lobjc -o "$O/libhakios-setup.dylib" "$RN/userland/inject_setup.c"
