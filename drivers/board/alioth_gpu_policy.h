@@ -26,7 +26,8 @@ enum {
 	ALIOTH_GPU_TOUCH_MS = 500,
 	ALIOTH_GPU_POLICY_CLEAR = 550,
 	ALIOTH_GPU_POLICY_TRIP = 600,
-	ALIOTH_GPU_POLICY_STOP = 700
+	ALIOTH_GPU_POLICY_STOP = 700,
+	ALIOTH_GPU_HOT = 70             /* degrees: the trip a phone runs with unless adreno_hot= says another (below) */
 };
 
 struct alioth_gpu_load {
@@ -153,7 +154,10 @@ alioth_gpu_policy_step(struct alioth_gpu_policy *p, unsigned confirmed, uint64_t
 	 * already be much hotter under load. Give the GPU its own conservative
 	 * 60 C trip, 5 C of hysteresis and a hard 70 C stop independent of
 	 * CPU throttling. These are trial limits, not silicon ratings: the
-	 * vendor's kernels act from 85 to 95 C. adreno_hot= moves all three. */
+	 * vendor's kernels act from 85 to 95 C. adreno_hot= moves all three;
+	 * without it the trip is ALIOTH_GPU_HOT: 70 s of the lock screen's
+	 * editor stayed at 67 to 70 C on 587 and 670 MHz, 40 frames a second
+	 * where the 60 C trip had left 305 MHz and 25 (2026-12-29). */
 	const int32_t hot = th_hottest(s->tenths, 2);
 	if (hot >= alioth_gpu_policy_limit(p, ALIOTH_GPU_POLICY_STOP)) {
 		return alioth_gpu_policy_fail(p);

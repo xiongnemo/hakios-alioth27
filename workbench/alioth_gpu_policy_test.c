@@ -303,6 +303,11 @@ warmer(const struct hakios_board *b)
 		struct alioth_gpu_policy p = start(b, ALIOTH_GPU_LOAD, 5);
 		CHECK(!alioth_gpu_policy_warmer(&p, refused[i]) && p.warmer == 0);
 	}
+	/* (the driver sets its default first: a refused adreno_hot= leaves that, a good one takes its place) */
+	struct alioth_gpu_policy usual = start(b, ALIOTH_GPU_LOAD, 5);
+	CHECK(alioth_gpu_policy_warmer(&usual, ALIOTH_GPU_HOT) && usual.warmer == 100);
+	CHECK(!alioth_gpu_policy_warmer(&usual, 90) && usual.warmer == 100);
+	CHECK(alioth_gpu_policy_warmer(&usual, 60) && usual.warmer == 0);
 	struct alioth_gpu_policy off = { 0 };
 	CHECK(!alioth_gpu_policy_warmer(&off, 70) && !alioth_gpu_policy_warmer(NULL, 70));
 	for (uint32_t trip = 60; trip <= 80; trip += 5) {

@@ -106,9 +106,10 @@ alioth_runtime_start(const struct hakios_board *b)
 		    mode, cap, speed_bin);
 		return;
 	}
-	/* Boot-arg adreno_hot=N: the GPU's speed is held back from N degrees on (60 to 80, default 60), not raised above N - 5,
+	/* Boot-arg adreno_hot=N: the GPU's speed is held back from N degrees on (60 to 80, default 70), not raised above N - 5,
 	 * and stays at the lowest after N + 10. */
 	uint32_t trip = 0;
+	(void)alioth_gpu_policy_warmer(&dvfs.policy, ALIOTH_GPU_HOT);
 	if (PE_parse_boot_argn("adreno_hot", &trip, sizeof(trip))) {
 		printf("alioth-dvfs: adreno_hot=%u %s\n", trip, alioth_gpu_policy_warmer(&dvfs.policy, trip) ? "taken" : "refused (60 to 80)");
 	}

@@ -695,7 +695,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `adreno_hot` | adreno_hot=N: the GPU's speed is held back from N degrees on (60 to 80, default 60), not raised above N - 5, and stays at the lowest after N + 10. |
+| `adreno_hot` | adreno_hot=N: the GPU's speed is held back from N degrees on (60 to 80, default 70), not raised above N - 5, and stays at the lowest after N + 10. |
 
 ### `bsd/dev/board/bt_qca6390.h`
 
