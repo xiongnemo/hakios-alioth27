@@ -7,7 +7,7 @@ The engine makes a few libraries out of source text on the phone (runtime/icb.h)
 alone, as a refused library: <stdbool.h> turns `bool` into `_Bool`, which Metal does not know (2026-12-29, four checks of
 indirect commands). Each FILE is run through the preprocessor first, so that a text put together out of macros is read as the
 phone gets it; every string that begins with #include <metal_stdlib> is written to OUT/FILE.N.metal and compiled for iOS 16
-(-std=metal3.0). One with a place to fill in (%@, %u) is named and left out. --list writes them and compiles nothing (for a
+(-std=metal3.0). One with a place to fill in (%@, %u), or that is made with options of its own, is named and left out. --list writes them and compiles nothing (for a
 machine without Xcode; CLANG and SDK, a compiler and an iPhoneOS SDK, are taken from the environment then). Exit 1 if one
 does not compile, or if none is found.
 """
@@ -54,6 +54,9 @@ def main(argv):
             path = out / ('%s.%d.metal' % (Path(name).stem, n))
             if re.search(r'%[@a-z0-9.]', body.replace('%%', '')) and not re.search(r'\w\s*%\s*\w', body):
                 print('msl-check: %s: has a place to fill in, left out' % path.name)
+                continue
+            if '#error' in body:
+                print('msl-check: %s: made with options of its own (it has an #error without them), left out' % path.name)
                 continue
             path.write_text(body)
             count += 1
