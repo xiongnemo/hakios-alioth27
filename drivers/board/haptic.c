@@ -303,6 +303,9 @@ healthy(const char *when)
 
 static bool load_waveforms(void);
 static bool wait_standby(unsigned ms);
+/* haptic_trace=1: the first taps' times from Darwin's write through the AW8697's GO. */
+static uint32_t haptic_trace;
+static uint64_t hpt_activate_us, hpt_active_us;
 #include "haptic_aw8697.h"
 
 /* Android's registers as its driver leaves them, read from the phone's sysfs (fw-haptic/android/haptic-sysfs.txt) */
@@ -899,6 +902,11 @@ serve(void)
 					say("haptic: tap %u: Darwin's waveform peaks at %u of 32768: Android's waveform %u at gain 0x%02x; the "
 					    "chip's state %u; started %llu us after the waveform's first write\n", taps, peak, tap_waveform, tap,
 					    chip_state(), started);
+					if (haptic_trace == 1 && aw8697) {
+						say("hpt: tap=%u onset_us=%llu worker_us=%llu activate_us=%llu active_us=%llu go_us=%llu\n",
+						    taps, began, now < began ? 0 : now - began, hpt_activate_us - began,
+						    hpt_active_us - began, started);
+					}
 				}
 				break;
 			}
@@ -1082,6 +1090,7 @@ hakios_haptic_init(void)
 	if (aw8697) {
 		tap_waveform = 2;
 	}
+	PE_parse_boot_argn("haptic_trace", &haptic_trace, sizeof(haptic_trace));
 	if (level > 5) {
 		level = 5;
 	}

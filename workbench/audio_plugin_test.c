@@ -214,6 +214,19 @@ static int ioctls;
 static uint32_t ioctl_below, ioctl_muted;
 static char said_text[16384];
 
+#define kAudioTimeStampHostTimeValid 2u
+#define FAKE_ACTUATOR 1002
+static const char *startup = "";
+static bool actuator_present, short_mix;
+static int __unused
+sysctlbyname(const char *name, void *out, size_t *size, void *in, size_t count)
+{
+	if (strcmp(name, "kern.bootargs") || in || count || *size <= strlen(startup)) return -1;
+	*size = strlen(startup) + 1;
+	memcpy(out, startup, *size);
+	return 0;
+}
+
 #define FAKE_MIC        1001
 static unsigned mic_opens, mic_reads, mic_closes;
 static bool mic_opened;
@@ -233,6 +246,7 @@ test_sample(size_t index)
 static int
 test_open(const char *path, int flags, ...)
 {
+	if (actuator_present && !strcmp(path, "/dev/hakios-haptic")) return FAKE_ACTUATOR;
 	if (strcmp(path, "/dev/hakios-mic") == 0) {
 		mic_opens++;
 		mic_flags = flags;
@@ -320,6 +334,7 @@ test_write(int fd, const void *data, size_t size)
 		}
 		return write(2, data, size);
 	}
+	if (fd == FAKE_ACTUATOR) return short_mix ? (ssize_t)size - 2 : (ssize_t)size;
 	return fd == FAKE_SINK ? (ssize_t)size : (errno = EBADF, -1);
 }
 
@@ -585,11 +600,67 @@ scenario_codec_denied(void)
 	CHECK(mic_reads == 1, "no further device read after close");
 }
 
+static void
+scenario_tap_trace(void)
+{
+	startup = "haptic=5 haptic_trace=1";
+	actuator_present = true;
+	AudioServerPlugInDriverRef d = plugin();
+	AudioServerPlugInIOCycleInfo cycle = {0};
+	int16_t buf[96] = { -257 };
+#define MIX() (*d)->DoIOOperation(d, OBJECT_ACTUATOR, OBJECT_ACTUATOR_OUTPUT, 7, \
+	kAudioServerPlugInIOOperationWriteMix, 96, &cycle, buf, NULL)
+	CHECK(MIX() == 0, "outside the session");
+	CHECK((*d)->StartIO(d, OBJECT_ACTUATOR, 7) == 0 && (*d)->StopIO(d, OBJECT_ACTUATOR, 7) == 0, "no calls");
+	CHECK(strstr(said_text, "hpt: run=1 mixes=0 zero=0 over256=0") &&
+	    strstr(said_text, "outside_total=1 nonzero_outside_total=1"), "report a write before start separately");
+	(*d)->StartIO(d, OBJECT_ACTUATOR, 7);
+	buf[0] = 0;
+	CHECK(MIX() == 0, "quiet mix");
+	(*d)->StopIO(d, OBJECT_ACTUATOR, 7);
+	CHECK(strstr(said_text, "hpt: run=2 mixes=1 zero=1 over256=0"), "silent callback");
+	(*d)->StartIO(d, OBJECT_ACTUATOR, 7);
+	(*d)->StartIO(d, OBJECT_ACTUATOR, 8);
+	now_ticks += 24000;
+	buf[0] = -256;
+	CHECK(MIX() == 0, "under threshold");
+	(*d)->StopIO(d, OBJECT_ACTUATOR, 8);
+	CHECK(!strstr(said_text, "hpt: run=3"), "second client leaving does not end the run");
+	now_ticks += 24000;
+	buf[48] = -257;
+	cycle.mOutputTime.mFlags = kAudioTimeStampHostTimeValid;
+	cycle.mOutputTime.mHostTime = now_ticks + 120000;
+	short_mix = true;
+	CHECK(MIX() == 0, "first crossing");
+	short_mix = false;
+	CHECK(MIX() == 0, "another crossing");
+	(*d)->StopIO(d, OBJECT_ACTUATOR, 7);
+	CHECK(strstr(said_text, "hpt: run=3 mixes=3 zero=0 over256=2 nofd=0 short=1 err=0") &&
+	    strstr(said_text, "mix_us=1000 nonzero_us=1000 over_us=2000 offset=48 valid=1 ahead_us=6000"), "first timing");
+	(*d)->StartIO(d, OBJECT_ACTUATOR, 7);
+	cycle.mOutputTime.mHostTime = now_ticks - 72000;
+	CHECK(MIX() == 0, "late callback");
+	(*d)->StopIO(d, OBJECT_ACTUATOR, 7);
+	CHECK(strstr(said_text, "offset=48 valid=1 ahead_us=-2000"), "negative lead survives");
+#undef MIX
+}
+
+static void
+scenario_tap_off(void)
+{
+	startup = "foo_haptic_trace=1 haptic_trace=10";
+	AudioServerPlugInDriverRef d = plugin();
+	(*d)->StartIO(d, OBJECT_ACTUATOR, 7);
+	(*d)->StopIO(d, OBJECT_ACTUATOR, 7);
+	CHECK(!strstr(said_text, "hpt:"), "opt in by whole word only");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "volume", scenario_volume },
+		{ "tap_trace", scenario_tap_trace }, { "tap_off", scenario_tap_off },
 		{ "speaker_and_actuator", scenario_speaker_and_actuator },
 		{ "codec", scenario_codec },
 		{ "codec_denied", scenario_codec_denied },

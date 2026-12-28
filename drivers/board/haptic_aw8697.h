@@ -203,6 +203,7 @@ aw97_activate(void)
 {
 	uint8_t flags = 0, status = 0;
 
+	if (haptic_trace == 1) hpt_activate_us = now_us();
 	if (!aw97_update(AW97_SYSCTRL, 0xf2, 0x00)) {
 		return false;
 	}
@@ -216,7 +217,9 @@ aw97_activate(void)
 		give_up("its supply is low");
 		return false;
 	}
-	return healthy("once active");
+	if (!healthy("once active")) return false;
+	if (haptic_trace == 1) hpt_active_us = now_us();
+	return true;
 }
 
 static bool
