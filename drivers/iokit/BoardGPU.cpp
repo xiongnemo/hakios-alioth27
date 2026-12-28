@@ -48,6 +48,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
 #include "MiniIOSurface.h"
 #include "GPUCost.h"
+#include "GPUHost.h"
 #include <vm/vm_kern_xnu.h>             /* kmem_alloc for the allocation diagnostic (gemNew) */
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
 
@@ -176,7 +177,7 @@ struct hakios_user_memory {
 	uint32_t flags;
 };
 /*
- * kHakiosHost: `bytes` of the caller's memory from `address` (both 4 KB aligned) as a buffer: the pages are wired and entered
+ * kHakiosHost: `bytes` of the caller's memory from `address` (4 KB aligned, length in bytes) as a buffer: the pages are wired and entered
  * into the GPU's address space for as long as the buffer is there, and pushed out of the cache before every submission that
  * names the buffer (the memory is the program's ordinary, cached memory). Back: the buffer.
  */
@@ -186,7 +187,6 @@ struct hakios_host {
 	uint32_t handle;
 	uint32_t flags;                         /* MSM_BO_GPU_READONLY, or 0 */
 };
-#define GPU_BUFFER_HOST         0x40000000u     /* in gpu_buffer.flags: a kHakiosHost buffer (never kept for another) */
 
 struct hakios_surface {
 	uint32_t surface;                       /* the IOSurface's ID */
@@ -236,15 +236,11 @@ struct hakios_worked {
 #define MSM_INFO_SET_NAME       2
 #define MSM_INFO_SET_IOVA       4
 #define MSM_INFO_GET_FLAGS      5
-#define MSM_BO_GPU_READONLY     0x00000002
 #define MSM_PREP_NOSYNC         0x04
 #define MSM_SUBMIT_CMD_BUF      1
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
 
-#define MSM_SUBMIT_BO_READ      0x0001          /* a submission's buffer flags: read by it ... */
-#define MSM_SUBMIT_BO_WRITE     0x0002          /* ... written by it */
 #define GPU_BUFFERS             8192            /* a client's, at most */
-#define GPU_BUFFER_MAX          (4ull << 30)    /* allow large game heaps (was 256 MiB) */
 #define GPU_SUBMIT_CMDS         128
 #define GPU_IB_WORDS_MOST       0xfffffu        /* CP_INDIRECT_BUFFER's size field: 20 bits */
 
@@ -1800,21 +1796,18 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 IOReturn
 HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
 {
-	const uint64_t start = trunc_page_64(request->address), end = round_page_64(request->address + request->bytes);
-	const uint64_t from = request->address - start, size = (request->bytes + 4095) & ~4095ull;
+	struct gpu_host_span span;
 	struct gpu_buffer * b;
 	IOMemoryDescriptor * memory;
 	IOReturn ret;
 
-	/*
-	 * (the size before it is rounded: bytes within 4095 of 2^64 round to a size of 0, which passed, and the GPU address
-	 * given for it was given again to the next buffer)
-	 */
-	if (request->bytes == 0 || request->bytes > GPU_BUFFER_MAX || (request->address & 4095) != 0 || size == 0 ||
-	    size > GPU_BUFFER_MAX || end <= start) {
+	if (!gpu_host_range(request->address, request->bytes, request->flags, PAGE_SIZE, &span)) {
 		return kIOReturnBadArgument;
 	}
-	memory = IOMemoryDescriptor::withAddressRange(start, end - start, kIODirectionInOut, fTask);
+	/* A producer may only have read access to these pages. Match the
+	 * direction, cache alias and GPU PTE, including the last partial page. */
+	memory = IOMemoryDescriptor::withAddressRange(span.start, span.length,
+	    span.readOnly ? kIODirectionOut : kIODirectionInOut, fTask);
 	if (memory == NULL) {
 		return kIOReturnNoMemory;
 	}
@@ -1822,19 +1815,20 @@ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
 		memory->release();
 		return ret;
 	}
-	IOMemoryMap * map = memory->map(kIOMapAnywhere);       /* the kernel's view, to push the program's writes out of the cache */
-	if (map == NULL) {
+	IOMemoryMap * map = memory->map(kIOMapAnywhere | (span.readOnly ? kIOMapReadOnly : 0));
+	if (!map || !map->getVirtualAddress() || map->getLength() < span.length) {
+		if (map) map->release();
 		memory->complete();
 		memory->release();
 		return kIOReturnVMError;
 	}
 	bool pinned = false;
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (request->flags & MSM_BO_GPU_READONLY), &request->handle, 0, 0, false, &pinned);
+	b = newBuffer(memory, span.from, span.size, GPU_BUFFER_HOST | (request->flags & MSM_BO_GPU_READONLY), &request->handle, 0, 0, false, &pinned);
 	if (b != NULL) {
 		b->memory = memory;
 		b->map = map;
-		b->kernel = (uint8_t *) map->getVirtualAddress() + from;
+		b->kernel = (uint8_t *) map->getVirtualAddress() + span.from;
 		b->flushSize = request->bytes;
 		b->seen = true;                 /* the program writes it whenever it likes: pushed out for every submission */
 	}
@@ -2275,6 +2269,11 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	for (uint32_t i = 0; i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
 
+		/* Check even a second use of the same handle before skipping its cache flush. */
+		if (b && !gpu_host_permits(b->flags, bos[i].flags)) {
+			IOLockUnlock(gGPULock);
+			goto out;
+		}
 		/*
 		 * (a buffer named again in the same submission is not pushed out again: one 256 MB buffer of the program's own named
 		 * 8192 times would be 2 TB pushed out of the cache, with the lock every program's GPU work waits for held all along)
@@ -2642,7 +2641,8 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 
 	IOLockLock(gGPULock);
 	b = fClosed ? NULL : buffer(type);
-	if (b != NULL) {
+	/* No second user mapping of a read-only upload's enclosing pages. */
+	if (b != NULL && !gpu_host_read_only(b->flags)) {
 		b->memory->retain();
 		b->seen = true;
 		*memory = b->memory;

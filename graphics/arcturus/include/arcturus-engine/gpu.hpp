@@ -144,6 +144,7 @@ public:
     uint64_t gpuAddress() const { return iova_; }
     void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
     bool sameDevice(const Bo& other) const { return &gpu_ == &other.gpu_; }
+    bool readOnlyHost() const { return host_ && (flags_ & kBoGpuReadOnly); }
     bool host() const { return host_; }     // the caller's own, ordinary memory (Gpu::hostBo)
 
 private:
@@ -217,7 +218,7 @@ public:
     // SIZE bytes of this process's own memory from ADDRESS (the start of a page) as a buffer: no copy, the GPU reads and
     // writes the same pages. The caller keeps the memory until the Bo is gone. nullptr with *error: EINVAL, ENOMEM, or
     // what the kernel said of pages it cannot wire.
-    std::unique_ptr<Bo> hostBo(void* address, uint64_t size, int* error);
+    std::unique_ptr<Bo> hostBo(void* address, uint64_t size, int* error, bool allowUpload = false);
     // after a submission that wrote BO, host memory: what the processor still holds of it is old
     void written(const Bo& bo) { if (bo.host_) t_->forget(bo.cpu_, bo.size_); }
     // a Bo whose handle another Bo already owns (surfaceBo's second answer for a surface): its mapping undone, the

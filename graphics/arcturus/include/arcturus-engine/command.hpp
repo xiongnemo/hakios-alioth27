@@ -71,6 +71,10 @@ public:
     bool prepareIndexedCommands();
     bool bindIndexStream(const Binding& binding, unsigned width);
     IcbIndexSource indexStream() const;
+    // Published once on the first potential write. Reads may already be
+    // encoded but not committed. Their old handle keeps both allocations alive.
+    bool publishUpload(const std::shared_ptr<Buffer>& copy);
+    std::shared_ptr<Buffer> uploadCopy() const { return std::atomic_load(&uploadCopy_); }
     void setReleased(std::function<void()> released) { released_ = std::move(released); }
     uint64_t length() const { return length_; }
     void* contents() const { return bo_->cpu(); }
@@ -103,13 +107,14 @@ private:
     std::unique_ptr<Bo> bo_;
     uint64_t length_;
     std::function<void()> released_;
+    std::shared_ptr<Buffer> uploadCopy_;
     std::atomic<bool> gpuOnly_{false};
     mutable std::atomic<bool> discarded_{false};
 };
 
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero = true);
 // LENGTH bytes of the program's own memory from MEMORY (the start of a page) as a Buffer, nothing copied (Gpu::hostBo)
-std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* memory, uint64_t length, std::string* why);
+std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* memory, uint64_t length, std::string* why, bool allowUpload = false);
 // the live Buffer whose memory holds GPU address ADDRESS, and *OFFSET its offset in it; nullptr when none does. An
 // argument buffer names a buffer member by the address it was encoded with (setBuffer:offset:atIndex:, or the
 // gpuAddress an application writes itself), and this is how the draw finds the Buffer to bind and keep.
@@ -712,6 +717,13 @@ private:
     struct UseSlot { const Bo* bo = nullptr; uint32_t idx = 0; };
     UseSlot useHash_[kUseHash]{};
     std::vector<BoUse> uses_;
+    struct UploadReads {
+        std::shared_ptr<Buffer> source;
+        std::vector<size_t> words;
+    };
+    std::vector<UploadReads> uploads_;
+    bool recordUpload(const Buffer& b, size_t word);
+    bool resolveUploads(uint32_t* dst, const std::vector<uint32_t>& words);
     std::vector<std::shared_ptr<const Buffer>> kept_;   // the buffers it uses stay alive until it completes
     std::vector<std::shared_ptr<const void>> keptAny_;
     std::vector<std::function<void(CommandBuffer&)>> handlers_;

@@ -132,18 +132,27 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
 }
 
-std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error) {
+std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error, bool allowUpload) {
     *error = 0;
-    if (address == nullptr || size == 0 || (uintptr_t(address) & (kPage - 1)) != 0) {
+    // The GPU maps 4 KiB inside a wired Darwin page. Only the opt-in
+    // upload path may admit subpages. Never expose the tail to writes.
+    const uintptr_t start = uintptr_t(address);
+    if (!start || !size || size > UINTPTR_MAX - start || (start & (allowUpload ? 4095 : kPage - 1))) {
         *error = EINVAL;
         return nullptr;
     }
     HakiosHost h{};
     h.address = uint64_t(uintptr_t(address));
     h.bytes = size;
-    if ((*error = t_->call(kHakiosHost, &h, sizeof(h))) != 0) {
-        return nullptr;
+    const bool subpage = allowUpload && ((start & (kPage - 1)) || (size & 4095));
+    if (subpage) h.flags = kBoGpuReadOnly;
+    *error = t_->call(kHakiosHost, &h, sizeof(h));
+    if (allowUpload && !subpage && *error == EACCES) {
+        // Retry only a protection failure, never an exhausted GPU or bad address.
+        h = HakiosHost{start, size, 0, kBoGpuReadOnly};
+        *error = t_->call(kHakiosHost, &h, sizeof(h));
     }
+    if (*error) return nullptr;
     MsmGemInfo info{};
     info.handle = h.handle;
     info.info = kInfoGetIova;
@@ -152,7 +161,7 @@ std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error) {
         t_->call(kGemClose, &c, sizeof(c));
         return nullptr;
     }
-    std::unique_ptr<Bo> bo(new Bo(*this, h.handle, size, info.value, address));
+    std::unique_ptr<Bo> bo(new Bo(*this, h.handle, size, info.value, address, h.flags));
     bo->host_ = true;
     return bo;
 }
@@ -306,6 +315,7 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     bos.reserve(uses.size() + 1);
     bos.push_back(MsmSubmitBo{kSubmitBoRead, commands.handle(), commands.gpuAddress()});
     for (const BoUse& u : uses) {
+        if (u.write && u.bo->readOnlyHost()) return EACCES;
         if (u.bo == &commands) {
             continue;
         }

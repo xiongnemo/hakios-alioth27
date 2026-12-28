@@ -154,6 +154,20 @@ copy path. Check for `a no-copy buffer was asked for` or
 `metal-nocopy-tex: copy fallback`. Later CPU and GPU writes then use separate
 storage. Exercise both ownership and content checks before deploying.
 
+### Read-only upload trial
+
+`metal_upload_ro=NAME` or `metal_upload_ro=1` requires buffer import on the
+A650. It defaults off. A 4 KiB-aligned subpage or a partial final GPU page
+uses read-only GPU mappings. Whole aligned inputs try read/write first,
+then read-only on a protection failure. Blit sources can use those pages.
+CPU access, addresses, shader bindings, depth/stencil plane copies and
+destinations require a private copy, shared by all subsequent uses.
+An earlier recorded blit submitted later reads the copy too. The original
+owner is released after the last user of either allocation. This mode is
+intended for uploads. After promotion, edits through the caller's original
+pointer and edits to the private copy are independent. Check `metal-upload:`
+for the route taken and the layout of a rejected 1080 by 2400 texture.
+
 ### Negative base vertices and dynamic vertex strides on alioth
 
 An indexed draw takes a negative `baseVertex` (Apple3), and a vertex buffer layout whose stride is

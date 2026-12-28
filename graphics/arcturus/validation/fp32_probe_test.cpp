@@ -204,6 +204,20 @@ TEST(a650_six_defaults_match_the_all_client_run_and_can_be_overridden_independen
     }
 }
 
+TEST(upload_requires_both_host_import_and_the_explicit_trial) {
+    const auto on = [](const char* args) { return hm_upload_ro_requested(0x06050002, "backboardd", args); };
+    CHECK(!on(""));
+    CHECK(!on("metal_nocopy=1"));
+    CHECK(!on("metal_upload_ro=0"));
+    CHECK(!on("metal_upload_ro=1 metal_upload_ro=1"));
+    CHECK(!on("metal_upload_ro=1 metal_nocopy=0"));
+    CHECK(!on("metal_upload_ro=1 metal_nocopy=SpringBoard"));
+    CHECK(!on("metal_upload_ro=backboard"));
+    CHECK(on("metal_upload_ro=backboardd"));
+    CHECK(on("metal_upload_ro=1"));
+    CHECK(!hm_upload_ro_requested(0x06030500, "backboardd", "metal_upload_ro=1"));
+}
+
 TEST(an_unproven_metal_option_is_off_unless_asked_for) {
     auto on = [](const char* args) { return hm_metal_opt_in(0x06050002u, "SystemCheck", args, "metal_recipe"); };
     CHECK(!on(""));

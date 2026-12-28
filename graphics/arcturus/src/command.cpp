@@ -60,6 +60,18 @@ std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset) {
     return b;
 }
 
+bool Buffer::publishUpload(const std::shared_ptr<Buffer>& copy) {
+    if (!bo().readOnlyHost() || !copy || copy->bo().host() || !bo().sameDevice(copy->bo()) || copy->length() != length()) return false;
+    std::lock_guard<std::mutex> g(gAddressLock);
+    if (uploadCopy()) return false;
+    // The original keeps the copy alive. The callback therefore runs
+    // after both sets of fence references and the host mapping are gone.
+    copy->released_ = std::move(released_);
+    released_ = {};
+    std::atomic_store(&uploadCopy_, copy);
+    return true;
+}
+
 // Attach one strong reference per slot and destination. A GPU record
 // cannot supply a pointer. Read the plan only, never data the producer
 // will write later. Refuse a changed mapping until the CPU resets its
@@ -200,9 +212,9 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, b
     return addressed(new Buffer(std::move(bo), length));
 }
 
-std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* memory, uint64_t length, std::string* why) {
+std::shared_ptr<Buffer> hostBuffer(Gpu& gpu, void* memory, uint64_t length, std::string* why, bool allowUpload) {
     int error = 0;
-    std::unique_ptr<Bo> bo = gpu.hostBo(memory, length, &error);
+    std::unique_ptr<Bo> bo = gpu.hostBo(memory, length, &error, allowUpload);
     if (bo == nullptr) {
         *why = "the driver did not take " + std::to_string(length) + " bytes of the program's own memory: " + strerror(error);
         return nullptr;
@@ -980,6 +992,7 @@ void CommandBuffer::finish(Status s, bool recycle) {
         // the GPU has finished with this buffer, or never had it: its slabs and the memory it kept go back, before the
         // handlers, which touch nothing of them (the stamps they may read are held apart) and may let go of the queue
         clearCaches();
+        uploads_.clear();
         kept_.clear();
         slab_.reset();
         groupSlab_.reset();
@@ -1000,6 +1013,46 @@ void CommandBuffer::finish(Status s, bool recycle) {
         finished_ = true;
     }
     done_.notify_all();
+}
+
+bool CommandBuffer::recordUpload(const Buffer& b, size_t word) {
+    for (auto& entry : uploads_) {
+        if (entry.source.get() != &b) continue;
+        entry.words.push_back(word);
+        return true;
+    }
+    uint64_t offset = 0;
+    auto source = bufferAt(b.gpuAddress(), &offset);
+    if (source.get() != &b || offset) return fail("missing upload source");
+    uploads_.push_back({std::move(source), {word}});
+    return true;
+}
+
+// Only the addresses recorded by the packet writers may change. Validate
+// them against the original stream, never scan command data for an address.
+// A prior write in another command buffer may have committed first.
+bool CommandBuffer::resolveUploads(uint32_t* dst, const std::vector<uint32_t>& words) {
+    for (auto& entry : uploads_) {
+        const auto& src = *entry.source;
+        auto copy = src.uploadCopy();
+        for (size_t at : entry.words) {
+            if (at >= words.size() || words.size() - at < 2) return false;
+            const uint64_t off = (words[at] | (uint64_t(words[at + 1]) << 32)) - src.gpuAddress();
+            if (off >= src.length()) return false;
+            if (copy) {
+                uint64_t address = copy->gpuAddress() + off;
+                dst[at] = uint32_t(address);
+                dst[at + 1] = uint32_t(address >> 32);
+            }
+        }
+        if (copy) {
+            for (auto& u : uses_) if (u.bo == &src.bo()) {
+                if (u.write) return false;
+                u.bo = &copy->bo();
+            }
+        }
+    }
+    return true;
 }
 
 bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length) {
@@ -1023,8 +1076,13 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
             return fail(std::string("no memory for the copy's table: ") + why);
         }
         pm4::Stream added;
-        render::encodeBytes(added, from.gpuAddress() + fromOffset, to.gpuAddress() + toOffset, length, table.gpuAddress(), table.contents());
+        std::vector<size_t> sources;
+        const bool upload = from.bo().readOnlyHost();
+        render::encodeBytes(added, from.gpuAddress() + fromOffset, to.gpuAddress() + toOffset, length, table.gpuAddress(), table.contents(),
+                            {}, upload ? &sources : nullptr);
         appendStream(stream_, added);
+        if (upload && sources.empty()) return fail("untracked byte upload");
+        for (size_t at : sources) if (!recordUpload(from, streamWords() - added.words().size() + at)) return false;
         use(from, false);
         use(to, true);
         return true;
@@ -1033,6 +1091,8 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
     while (done < words) {
         uint32_t n = uint32_t(std::min<uint64_t>(words - done, kMemcpyMax));
         stream_.memcpy(to.gpuAddress() + toOffset + 4 * done, from.gpuAddress() + fromOffset + 4 * done, n);
+        // CP_MEMCPY ends with two address pairs, source first.
+        if (from.bo().readOnlyHost() && !recordUpload(from, streamWords() - 4)) return false;
         // what comes after may read what this wrote: the copy lands before the next packet is taken
         stream_.waitMemWrites();
         stream_.waitForMe();
@@ -1274,6 +1334,11 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // the stream is written in order, as write-combined memory wants it, and read back by nobody
     if (cost) cost->at[C::GetBo] = gpu_.transport().nowNs();
     memcpy(cb->commands_->cpu(), w.data(), 4 * w.size());
+    if (!cb->uploads_.empty() && !cb->resolveUploads(static_cast<uint32_t*>(cb->commands_->cpu()), w)) {
+        cb->error_ = "invalid upload address";
+        cb->finish(CommandBuffer::kError);
+        return;
+    }
     if (cost) cost->at[C::Copy] = gpu_.transport().nowNs();
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
     if (cost) cost->at[C::QueueLock] = gpu_.transport().nowNs();

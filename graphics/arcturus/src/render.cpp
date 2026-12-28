@@ -3326,7 +3326,7 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
 }
 
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
-                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane) {
+                uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane, size_t* uploadWord) {
     if (dst.xrRounded() && src.samples() > 1)
         return refuse(why, "XR resolves must round the average with the fragment program");
     if (dst.xrRounded() && (!src.xrRounded() || linear))
@@ -3462,6 +3462,8 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
         regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {tiled, sp2dSrcSize(SL.width, SL.height), uint32_t(from), uint32_t(from >> 32), sp2dSrcPitch(uint32_t(SL.pitch))});
         regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {uint32_t(src.flagAddress()), uint32_t(src.flagAddress() >> 32), A6XX_SP_PS_2D_SRC_FLAGS_PITCH(src.flagPitch())});
     } else {
+        // Type-4 header, source info, size, then the two address words.
+        if (uploadWord) *uploadWord = stream.words().size() + 3;
         regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {srcInfo, sp2dSrcSize(SL.width, SL.height), uint32_t(from),
                                                   uint32_t(from >> 32), sp2dSrcPitch(uint32_t(SL.pitch))});
         regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
@@ -3489,7 +3491,8 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     return true;
 }
 
-void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t length, uint64_t table, uint8_t* tableCpu, const Options& o) {
+void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t length, uint64_t table, uint8_t* tableCpu, const Options& o,
+                 std::vector<size_t>* uploadWords) {
     constexpr uint32_t kRow = 0x4000;   // the widest row: GRAS_2D_*'s 14-bit x, and the size turnip keeps x + width under
     tableStart(tableCpu);
     passStart(stream, kRow, 1, table, o);
@@ -3506,6 +3509,7 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
         // still says how wide a row is)
         const uint32_t spitch = (sx + w + 63) & ~63u, dpitch = (dx + w + 63) & ~63u;
         regs(stream, REG_A6XX_GRAS_2D_SRC_TL_X, {gras2dSrc(sx), gras2dSrc(sx + w - 1), gras2dSrc(0), gras2dSrc(0), regXY(dx, 0), regXY(dx + w - 1, 0)});
+        if (uploadWords) uploadWords->push_back(stream.words().size() + 3);
         regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {sp2dSrcInfo(FMT6_8_UNORM, WZYX, false, false), sp2dSrcSize(sx + w, 1), uint32_t(sbase),
                                                   uint32_t(sbase >> 32), sp2dSrcPitch(spitch)});
         regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
@@ -4970,7 +4974,10 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     }
     static thread_local pm4::Stream added;
     added.clear();
-    if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, options, plane)) {
+    const bool upload = src.buffer()->bo().readOnlyHost();
+    size_t source = SIZE_MAX;
+    if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, options, plane,
+                            upload ? &source : nullptr)) {
         // A requested depth resolve is part of the pass contract. A skipped
         // copy would leave its target stale while reporting a successful pass.
         return plane == render::BlitPlane::kDepthSample0 ? fail(why) : refuseWork(why);
@@ -4978,6 +4985,10 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     counts_.copies++;
     stampStart(kPassCopy, d.w, d.h);
     appendStream(stream_, added);
+    if (upload) {
+        if (source >= added.words().size()) return fail("untracked texture upload");
+        if (!recordUpload(*src.buffer(), streamWords() - added.words().size() + source)) return false;
+    }
     stampEnd();
     use(*src.buffer(), false);
     use(*dst.buffer(), true);
