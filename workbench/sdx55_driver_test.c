@@ -66,7 +66,7 @@ static struct {
 	bool sahara_silent, sahara_past_end, sahara_unknown, sahara_wraps, sahara_crash, sahara_junk;
 	bool takes_nothing;                     /* the loader's channel takes no element any more, in the middle of a program */
 	bool low_power_refused, mode_unchanged, revision_error, revision_silent, uim_lost;
-	uint8_t card_state;
+	uint8_t card_state, qm_fault;
 } wrong;
 
 /* what the model counts */
@@ -614,6 +614,7 @@ static struct {
 	unsigned mode_sets, revisions, cards;
 	uint16_t asked[32];
 	unsigned asked_count;
+	uint32_t qm_port[4];
 	uint32_t location_port;                 /* of ours, that the location service speaks to */
 	/* the file system's channel */
 	unsigned file_words;
@@ -719,10 +720,13 @@ router_hears(const uint8_t *bytes, uint32_t length)
 		if (f.data[3] == 0x23) {
 			uint8_t reply[] = { 2, 4, 0, wrong.revision_error, 0, 0, 0, 1, 11, 0, 'n','o','t','-','f','o','r','-','l','o','g' };
 			hears.revisions++;
+			if (hears.revisions > 1 && hears.revisions <= 3) hears.qm_port[hears.revisions - 2] = f.from_port;
+			if (hears.revisions > 1 && wrong.qm_fault == 2) reply[10] = 0;
+			if (hears.revisions > 1 && wrong.qm_fault == 3) return;
 			if (f.size != 7 || hears.mode != 1) scribbled++;
 			if (!wrong.revision_silent) service_answers(&f, reply, sizeof(reply));
 		} else if (word_of(f.data) >> 24 == 0x2d) {
-			const uint8_t mode[11] = { 2, 4, 0, 0, 0, 0, 0, 1, 1, 0, (uint8_t)hears.mode };
+			const uint8_t mode[11] = { 2, 4, 0, 0, 0, 0, 0, 1, 1, 0, hears.cards && wrong.qm_fault == 1 ? 3 : (uint8_t)hears.mode };
 
 			service_answers(&f, mode, 11);
 		} else {
@@ -740,7 +744,9 @@ router_hears(const uint8_t *bytes, uint32_t length)
 		uint8_t reply[31] = { 2, 4, 0, 0, 0, 0, 0, 0x10, 21, 0, [18] = 2, [19] = wrong.card_state };
 		if (hears.mode != 1 || !hears.revisions || f.size != 7 || f.data[3] != 0x2f) scribbled++;
 		hears.cards++;
-		if (wrong.uim_lost) router_says_service(11, 1, NODE_B, 0x23, 5);
+		if (hears.cards > 1 && hears.cards <= 3) hears.qm_port[hears.cards] = f.from_port;
+		if (hears.cards > 1 && wrong.qm_fault == 4) reply[19] = 1;
+		if (wrong.uim_lost || (hears.cards == 3 && wrong.qm_fault == 5)) router_says_service(11, 1, NODE_B, 0x23, 5);
 		else service_answers(&f, reply, sizeof(reply));
 	} else if (f.type == 1 && f.to_node == NODE_B && f.to_port == 0x21) {
 		static const uint8_t good[7] = { 2, 4, 0, 0, 0, 0, 0 };
@@ -1684,6 +1690,15 @@ int board_baseband_probe(void)
 	return match_fail ? 0 : 22;
 }
 
+static unsigned snapshot_calls;
+int board_baseband_snapshot(unsigned mode, unsigned revision_bytes, unsigned slots, unsigned present)
+{
+	snapshot_calls++;
+	CHECK(mode == 1 && revision_bytes == 11 && slots == 2 && !present, "only the real observations");
+	CHECK(qm_trial.next == 6 && !qm_trial.running && !qm.failed, "complete before publication");
+	return board_baseband_probe();
+}
+
 /* One independent inventory trip. In particular, a SET response is not the
  * readback: on a lying modem neither a revision nor a card is asked for. */
 static void
@@ -1701,6 +1716,7 @@ probe_trial(const char *args, unsigned revision, unsigned cards, const char *lin
 	}
 	hakios_sdx55_stop();
 	quieted("inventory");
+	CHECK(!snapshot_calls, "no QMUX snapshot on a passive trial");
 	CHECK(match_calls == (line && strstr(line, "mdm-match:") ? 1 : 0), "exactly one publication only when allowed");
 }
 
@@ -1723,6 +1739,151 @@ static void probe_error(void) { wrong.card_state = 2; probe_trial(PROBE_ARGS, 1,
 static void probe_bad_result(void) { wrong.revision_error = true; probe_trial(PROBE_ARGS, 1, 0, "stopped (management reply)"); }
 static void probe_silent(void) { wrong.revision_silent = true; probe_trial(PROBE_ARGS, 1, 0, "stopped (response timeout)"); }
 static void probe_lost(void) { wrong.uim_lost = true; probe_trial(PROBE_ARGS, 1, 1, "stopped (UIM withdrawn)"); }
+
+#define QM_ARGS MATCH_ARGS " mdm_qmux=1"
+
+static void
+qm_check_closed(void)
+{
+	for (unsigned i = 0; i < QM_CHANS; i++) {
+		for (unsigned j = 0; j < QM_SERVICES; j++) {
+			struct qm_client *c = &qm.channel[i].client[j];
+			uint8_t empty[QM_REPLY_MAX] = {0};
+			CHECK(!c->port && !c->request && !c->length && !memcmp(c->bytes, empty, sizeof(empty)), "port and scratch cleared");
+		}
+	}
+}
+
+static void
+qm_run(const char *result)
+{
+	phone(QM_ARGS);
+	hakios_sdx55_init();
+	WAIT_FOR(hears.asked_count >= 7 && SAID(result), 5000);
+	CHECK(SAID(result), "expected %s", result);
+	CHECK(hears.mode_sets == 1 && hears.mode == 1 && hears.asked_count >= 7, "only the existing low-power SET, GNSS available");
+	CHECK(!SAID("not-for-log"), "no revision text");
+	hakios_sdx55_stop();
+	quieted("qmux");
+	CHECK(snapshot_calls == !wrong.qm_fault, "snapshot once or not at all");
+	CHECK(match_calls == !wrong.qm_fault, "publish only after all six answers, calls=%d", match_calls);
+	CHECK(!qm_trial.running && qm.failed == !!wrong.qm_fault, "trial retired");
+	qm_check_closed();
+}
+
+static void
+qm_both(void)
+{
+	qm_run("mdm-match: published nodes=22 transport=off");
+	CHECK(hears.revisions == 3 && hears.cards == 3 && qm.issued == 4, "one check and two independent reads");
+	CHECK(SAID("6 replies mode=1 revision_present=1 slots=2 present=0 local_clients=0 done"), "both passed");
+	for (unsigned i = 0; i < 4; i++) {
+		CHECK(hears.qm_port[i] != 0, "used a QRTR port");
+		for (unsigned j = 0; j < i; j++) CHECK(hears.qm_port[i] != hears.qm_port[j], "distinct QRTR ports");
+	}
+}
+static void qm_bad_mode(void) { wrong.qm_fault = 1; qm_run("mdm-qmux: stopped (service or reply), replies=0"); }
+static void qm_bad_revision(void) { wrong.qm_fault = 2; qm_run("mdm-qmux: stopped (service or reply), replies=1"); }
+static void qm_silent(void) { wrong.qm_fault = 3; qm_run("mdm-qmux: stopped (timeout), replies=1"); }
+static void qm_changed_card(void) { wrong.qm_fault = 4; qm_run("mdm-qmux: stopped (service or reply), replies=2"); }
+static void qm_withdrawal(void) { wrong.qm_fault = 5; qm_run("mdm-qmux: stopped (service or reply), replies=5"); }
+static void qm_disabled(void) { probe_trial(MATCH_ARGS " mdm_qmux=0", 1, 1, "mdm-match: published"); CHECK(!qm.issued, "off"); }
+static void qm_not_requested(void) { probe_trial(PROBE_ARGS " mdm_qmux=1", 1, 1, "present=0 low_power=1 done"); CHECK(!qm.issued, "alone"); }
+static void qm_initial_card(void) { wrong.card_state = 1; probe_trial(QM_ARGS, 1, 1, "present=1 low_power=1 done"); CHECK(!qm.issued, "card"); }
+
+/* A GET reply starts the SET inside router_input, after the poll timestamp.
+ * Crossing the next millisecond must not instantly time out the SET. */
+static void
+dms_same_poll(void)
+{
+	dms.there = true;
+	dms.waiting = DMS_SET_OPERATING_MODE;
+	dms.sent_at = 373;
+	dms.again_at = 20000;
+	receiver_tick(372);
+	CHECK(dms.waiting && !dms.settled, "reply sent in the same poll is not late");
+	receiver_tick(373 + DMS_ANSWER_MS - 1);
+	CHECK(dms.waiting && !dms.settled, "reply still has one millisecond");
+	receiver_tick(373 + DMS_ANSWER_MS);
+	CHECK(!dms.waiting && dms.settled, "real timeout still at its deadline");
+}
+
+static void
+qm_isolation(void)
+{
+	/* A fixture with no MHI device. All writes below are malformed or local. */
+	mdm_thread_is = current_thread();
+	router_up = true;
+	dms.there = true;
+	dms.node = inventory.node = NODE_B;
+	dms.mode = 1;
+	dms.number = 0x20;
+	inventory.number = 0x23;
+	for (unsigned i = 0; i < 2; i++) {
+		router_servers[i].there = true;
+		router_servers[i].node = NODE_B;
+		router_servers[i].port = i ? 0x23 : 0x20;
+		router_servers[i].service = qm_services[i];
+		router_servers[i].instance = 1;
+	}
+	uint8_t f[18] = {1,15,0,0,0,0,0,1,QM_GET,0,4,0,1,1,0,3};
+	for (unsigned n = 0; n < sizeof(f); n++) CHECK(!qm_write(0, f, n, 0), "refuse service 3 and bad lengths");
+	CHECK(!qm_write(2, f, 16, 0), "no other channel");
+	f[15] = DMS_SERVICE;
+	CHECK(qm_write(0, f, 16, 0), "local allocation");
+	uint8_t reply[64];
+	CHECK(!qm_read(0, reply, 23) && !qm_read(1, reply, sizeof(reply)), "no truncation or other channel");
+	CHECK(qm_read(0, reply, sizeof(reply)) == 24 && reply[23] == 1, "local CTL reply");
+	CHECK(!qm_write(0, f, 16, 0) && qm_trial_ctl(1, QM_GET, 0, 0), "duplicate refused, other channel separate");
+	uint8_t q[14] = {1,12,0,0,DMS_SERVICE,1,0,42,0,0x2e,0,0,0};
+	CHECK(!qm_write(0, q, 13, 0), "no SET");
+	q[9] = 0x25;
+	CHECK(!qm_write(0, q, 13, 0), "no identities");
+	q[9] = 0x2d;
+	CHECK(!qm_write(1, q, 13, 0), "no other owner");
+	q[1]++;
+	CHECK(!qm_write(0, q, 14, 0), "no data following a GET");
+	q[1]--;
+	q[11] = 1;
+	CHECK(!qm_write(0, q, 13, 0), "no body");
+	q[11] = 0;
+	q[6] = 1;
+	CHECK(!qm_write(0, q, 13, 0), "no compound SDU");
+	uint8_t del[17] = {1,16,0,0,0,0,0,8,QM_RELEASE,0,5,0,1,2,0,DMS_SERVICE,1};
+	CHECK(!qm_write(1, del, 17, 0), "no release on another channel");
+	struct qm_client *c = &qm.channel[0].client[0];
+	c->request = DMS_GET_OPERATING_MODE;
+	c->serial = 2;
+	c->txn = 0x1234;
+	c->sent = since_reset_ms();
+	uint8_t packet[] = {2,2,0,0x2d,0,15,0, 2,4,0,0,0,0,0, 1,1,0,1, 9,1,0,0xac};
+	qm_receive(c, NODE_B, 0x21, packet, sizeof(packet));
+	packet[1] = 1;
+	qm_receive(c, NODE_B, 0x20, packet, sizeof(packet));
+	packet[1] = 2;
+	packet[3] = 0x23;
+	qm_receive(c, NODE_B, 0x20, packet, sizeof(packet));
+	CHECK(c->request && !c->length, "an unrelated sender, late transaction or other operation cannot complete a read");
+	packet[3] = 0x2d;
+	qm_receive(c, NODE_B, 0x20, packet, sizeof(packet));
+	CHECK(qm_read(0, reply, sizeof(reply)) == 24 && reply[23] == 1 && qm_get16(reply+7) == 0x1234, "only the selected TLV and original transaction");
+	uint8_t sync[12] = {1,11,0,0,0,0,0,5,QM_SYNC,0,0,0};
+	CHECK(qm_write(0, sync, sizeof(sync), 0) && qm_read(0, reply, sizeof(reply)) == 19, "local sync");
+	CHECK(!c->port && qm.channel[1].client[0].port, "sync is local");
+	CHECK(qm_trial_ctl(1, QM_RELEASE, 0, 0), "second channel release");
+	CHECK(!router_out, "no radio requests");
+	qm_check_closed();
+	struct hakios_qrtr_port *occupied[7];
+	for (unsigned i = 0; i < 7; i++) occupied[i] = qrtr_open(NULL, NULL, NULL);
+	inventory.qmux = inventory.publish = true;
+	qm_tick(1);
+	CHECK(!inventory.publish && qm.failed && !qm_trial.running, "no partial table after running out of ports");
+	qm_check_closed();
+	for (unsigned i = 0; i < 7; i++) {
+		CHECK(occupied[i] && occupied[i]->number, "a different client keeps its port");
+		qrtr_close(occupied[i]);
+	}
+}
 
 static void
 probe_wire(void)
@@ -2059,6 +2220,17 @@ static const struct {
 	{ "files_read", files_read }, { "files_written", files_written }, { "malformed", malformed }, { "file_system", file_system },
 	{ "probe_default", probe_default },
 	{ "probe_bad_switch", probe_bad_switch },
+	{ "dms_same_poll", dms_same_poll },
+	{ "qm_both", qm_both },
+	{ "qm_bad_mode", qm_bad_mode },
+	{ "qm_bad_revision", qm_bad_revision },
+	{ "qm_silent", qm_silent },
+	{ "qm_changed_card", qm_changed_card },
+	{ "qm_withdrawal", qm_withdrawal },
+	{ "qm_disabled", qm_disabled },
+	{ "qm_not_requested", qm_not_requested },
+	{ "qm_initial_card", qm_initial_card },
+	{ "qm_isolation", qm_isolation },
 	{ "match_empty", match_empty },
 	{ "match_missing_dt", match_missing_dt },
 	{ "match_missing_cc", match_missing_cc },

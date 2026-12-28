@@ -93,6 +93,7 @@ extern lck_mtx_t hakios_smmu_lock;      /* (board/soc.c: the SMMU's match regist
 const struct hakios_qrtr_ops *hakios_sdx55_qrtr(void);
 void hakios_sdx55_init(void);
 extern int board_baseband_probe(void);
+extern int board_baseband_snapshot(unsigned mode, unsigned revision_bytes, unsigned slots, unsigned present);
 void hakios_sdx55_stop(void);
 void hakios_sdx55_quiesce(void);
 
@@ -1124,6 +1125,8 @@ router_server_new(const struct qrtr_control *control)
 	router_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
 }
 
+static void qm_withdrawn(uint32_t service, uint32_t node, uint32_t number);
+
 /* A server gone (service, node, port), or with `node_gone' every one of a node's. */
 static void
 router_server_gone(const struct qrtr_control *control, bool node_gone, uint32_t node)
@@ -1138,6 +1141,7 @@ router_server_gone(const struct qrtr_control *control, bool node_gone, uint32_t 
 		router_servers[i].there = router_servers[i].there && !gone;
 		lck_mtx_unlock(&router_lock);
 		if (gone) {
+			qm_withdrawn(router_servers[i].service, router_servers[i].node, router_servers[i].port);
 			router_tell(router_servers[i].service, router_servers[i].instance, router_servers[i].node, router_servers[i].port, false);
 		}
 	}
@@ -1867,8 +1871,8 @@ static struct {
 	uint32_t node, number;
 	uint64_t began, sent;
 	uint16_t request, sequence;
-	unsigned revision;
-	bool enabled, done, match, publish;
+	unsigned revision, slots;
+	bool enabled, done, match, publish, qmux;
 } inventory;
 
 static void
@@ -1957,6 +1961,20 @@ inventory_cards(const uint8_t *field, size_t n, unsigned *present)
 	return at == n;
 }
 
+static bool
+inventory_revision(const uint8_t *field, size_t size)
+{
+	if (!size || size > 255) {
+		return false;
+	}
+	for (size_t i = 0; i < size; i++) {
+		if (field[i] < 0x20 || field[i] > 0x7e) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void
 inventory_receive(__unused void *context, uint32_t node, uint32_t from, const void *data, size_t length)
 {
@@ -1984,15 +2002,9 @@ inventory_receive(__unused void *context, uint32_t node, uint32_t from, const vo
 		}
 		say("mdm-probe: low power read back (1)\n");
 	} else if (inventory.request == PROBE_REVISION) {
-		if (size > 255) {
-			inventory_fail("revision size");
+		if (!inventory_revision(field, size)) {
+			inventory_fail("revision size or encoding");
 			return;
-		}
-		for (size_t i = 0; i < size; i++) {
-			if (field[i] < 0x20 || field[i] > 0x7e) {
-				inventory_fail("revision encoding");
-				return;
-			}
 		}
 		inventory.revision = (unsigned)size;
 		say("mdm-probe: revision present (%u bytes)\n", inventory.revision);
@@ -2003,6 +2015,7 @@ inventory_receive(__unused void *context, uint32_t node, uint32_t from, const vo
 			return;
 		}
 		inventory.done = true;
+		inventory.slots = field[8];
 		inventory.publish = inventory.match && !present;
 		if (inventory.match && present) {
 			say("mdm-match: skipped, empty slots required\n");
@@ -2051,6 +2064,8 @@ inventory_tick(uint64_t now)
 	}
 }
 
+#include "sdx55_qmux.h"
+
 static void
 dms_server(__unused void *context, bool arrived, __unused uint32_t service, __unused uint32_t version, __unused uint32_t instance, uint32_t node,
     uint32_t number)
@@ -2074,7 +2089,9 @@ receiver_tick(uint64_t now)
 {
 	static uint64_t gnss_at;
 
-	if (dms.there && dms.waiting != 0 && now - dms.sent_at >= DMS_ANSWER_MS) {
+	/* A GET reply can start the SET in this poll's receive callback.
+	 * Its timestamp can therefore be newer than this poll's "now". */
+	if (dms.there && dms.waiting != 0 && now >= dms.sent_at && now - dms.sent_at >= DMS_ANSWER_MS) {
 		say("mdm: 7: the modem's management service does not answer %#x\n", dms.waiting);
 		dms.waiting = 0;
 		dms.settled = true;
@@ -2216,6 +2233,9 @@ serve(void)
 			receiver_tick(now);
 			if (inventory.enabled) {
 				inventory_tick(now);
+				if (inventory.qmux) {
+					qm_tick(now);
+				}
 			}
 		}
 		lck_mtx_unlock(&router_calling);
@@ -2223,7 +2243,9 @@ serve(void)
 		 * inventory may publish the diagnostic once, even if publication fails. */
 		if (inventory.publish && !ending) {
 			inventory.publish = false;
-			int n = board_baseband_probe();
+			int n = inventory.qmux ?
+			    board_baseband_snapshot(qm_trial.mode, qm_trial.revision_bytes, qm_trial.slots, qm_trial.present) :
+			    board_baseband_probe();
 			say("mdm-match: %s nodes=%d transport=off\n", n ? "published" : "failed", n);
 		}
 		if (now >= hello_at) {
@@ -2250,6 +2272,9 @@ serve_end(int error)
 		    pin_high(WIRED.status_in), pin_high(WIRED.error_in));
 	}
 	serve_say(up);
+	if (qm_trial.running) {
+		qm_end();
+	}
 	if (gnss_open) {
 		hakios_gnss_close();
 		gnss_open = false;
@@ -2385,6 +2410,9 @@ hakios_sdx55_init(void)
 	inventory.match = inventory.enabled && PE_parse_boot_argn("mdm_match", &match, sizeof(match)) && match == 1 &&
 	    PE_parse_boot_argn("dt_baseband", &dt, sizeof(dt)) && dt == 1 &&
 	    PE_parse_boot_argn("cc_probe", &cc, sizeof(cc)) && cc == 1;
+	/* mdm_qmux=1: after the confirmed no-card inventory, exercise the two local QMUX channels, DMS/UIM reads only. */
+	uint32_t qm_mode = 0;
+	inventory.qmux = inventory.match && PE_parse_boot_argn("mdm_qmux", &qm_mode, sizeof(qm_mode)) && qm_mode == 1;
 	last_step = last_step > STEPS ? STEPS : last_step;
 	tlmm = ml_io_map(b->pins.tlmm, TLMM_SIZE);
 	if (tlmm == 0 || !port_map()) {
