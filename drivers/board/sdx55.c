@@ -92,6 +92,7 @@ extern lck_mtx_t hakios_smmu_lock;      /* (board/soc.c: the SMMU's match regist
 
 const struct hakios_qrtr_ops *hakios_sdx55_qrtr(void);
 void hakios_sdx55_init(void);
+extern int board_baseband_probe(void);
 void hakios_sdx55_stop(void);
 void hakios_sdx55_quiesce(void);
 
@@ -1867,7 +1868,7 @@ static struct {
 	uint64_t began, sent;
 	uint16_t request, sequence;
 	unsigned revision;
-	bool enabled, done;
+	bool enabled, done, match, publish;
 } inventory;
 
 static void
@@ -2002,6 +2003,10 @@ inventory_receive(__unused void *context, uint32_t node, uint32_t from, const vo
 			return;
 		}
 		inventory.done = true;
+		inventory.publish = inventory.match && !present;
+		if (inventory.match && present) {
+			say("mdm-match: skipped, empty slots required\n");
+		}
 		say("mdm-probe: slots=%u present=%u low_power=1 done\n", field[8], present);
 	}
 	inventory.request = 0;
@@ -2214,6 +2219,13 @@ serve(void)
 			}
 		}
 		lck_mtx_unlock(&router_calling);
+		/* Never call IOKit while holding the router lock. A single successful
+		 * inventory may publish the diagnostic once, even if publication fails. */
+		if (inventory.publish && !ending) {
+			inventory.publish = false;
+			int n = board_baseband_probe();
+			say("mdm-match: %s nodes=%d transport=off\n", n ? "published" : "failed", n);
+		}
 		if (now >= hello_at) {
 			(void)router_hello();
 			hello_at = now + HELLO_MS;
@@ -2366,6 +2378,13 @@ hakios_sdx55_init(void)
 	/* mdm_probe=1 with mdm=7: confirm low power, ask only for revision length and SIM slot counts, once. */
 	uint32_t probe = 0;
 	inventory.enabled = last_step == 7 && PE_parse_boot_argn("mdm_probe", &probe, sizeof(probe)) && probe == 1;
+	/* mdm_match=1: trace a bounded set of IOKit opens and method shapes after a verified empty inventory. No transport.
+	 * dt_baseband=1: require the loader's SDX55 node for the match trial.
+	 * cc_probe=1: select the RAM launchd overlay in init and permit the separate match trial. */
+	uint32_t match = 0, dt = 0, cc = 0;
+	inventory.match = inventory.enabled && PE_parse_boot_argn("mdm_match", &match, sizeof(match)) && match == 1 &&
+	    PE_parse_boot_argn("dt_baseband", &dt, sizeof(dt)) && dt == 1 &&
+	    PE_parse_boot_argn("cc_probe", &cc, sizeof(cc)) && cc == 1;
 	last_step = last_step > STEPS ? STEPS : last_step;
 	tlmm = ml_io_map(b->pins.tlmm, TLMM_SIZE);
 	if (tlmm == 0 || !port_map()) {

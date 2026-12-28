@@ -306,6 +306,7 @@ F:	drivers/board/ipa.c
 F:	drivers/board/loc.c
 F:	drivers/board/gnss.c
 F:	drivers/board/sdx55.c
+F:	drivers/iokit/BoardBaseband.cpp
 F:	drivers/board/sdx55_pcie.h
 F:	drivers/board/mhi_sdx55.h
 F:	drivers/board/sahara.h

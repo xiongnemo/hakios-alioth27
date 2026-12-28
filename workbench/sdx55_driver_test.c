@@ -1676,6 +1676,14 @@ receiver(void)
 	quieted("a receiver");
 }
 
+static int match_calls, match_fail;
+int board_baseband_probe(void)
+{
+	match_calls++;
+	CHECK(inventory.done && inventory.revision && !inventory.port, "inventory complete and port closed first");
+	return match_fail ? 0 : 22;
+}
+
 /* One independent inventory trip. In particular, a SET response is not the
  * readback: on a lying modem neither a revision nor a card is asked for. */
 static void
@@ -1693,9 +1701,19 @@ probe_trial(const char *args, unsigned revision, unsigned cards, const char *lin
 	}
 	hakios_sdx55_stop();
 	quieted("inventory");
+	CHECK(match_calls == (line && strstr(line, "mdm-match:") ? 1 : 0), "exactly one publication only when allowed");
 }
 
 #define PROBE_ARGS "mdm=7 mdm_probe=1"
+#define MATCH_ARGS PROBE_ARGS " dt_baseband=1 cc_probe=1 mdm_match=1"
+static void match_empty(void) { probe_trial(MATCH_ARGS, 1, 1, "mdm-match: published nodes=22 transport=off"); }
+static void match_missing_dt(void) { probe_trial(PROBE_ARGS " cc_probe=1 mdm_match=1", 1, 1, "present=0 low_power=1 done"); }
+static void match_missing_cc(void) { probe_trial(PROBE_ARGS " dt_baseband=1 mdm_match=1", 1, 1, "present=0 low_power=1 done"); }
+static void match_missing_inventory(void) { probe_trial("mdm=7 dt_baseband=1 cc_probe=1 mdm_match=1", 0, 0, NULL); }
+static void match_disabled(void) { probe_trial(PROBE_ARGS " dt_baseband=1 cc_probe=1 mdm_match=0", 1, 1, "present=0 low_power=1 done"); }
+static void match_card(void) { wrong.card_state = 1; probe_trial(MATCH_ARGS, 1, 1, "present=1 low_power=1 done"); }
+static void match_error(void) { wrong.card_state = 2; probe_trial(MATCH_ARGS, 1, 1, "stopped (invalid card status)"); }
+static void match_denied(void) { match_fail = 1; probe_trial(MATCH_ARGS, 1, 1, "mdm-match: failed nodes=0 transport=off"); }
 static void probe_default(void) { probe_trial("mdm=7", 0, 0, NULL); }
 static void probe_bad_switch(void) { probe_trial("mdm=7 mdm_probe=2", 0, 0, NULL); }
 static void probe_absent(void) { probe_trial(PROBE_ARGS, 1, 1, "slots=2 present=0 low_power=1 done"); }
@@ -2041,6 +2059,14 @@ static const struct {
 	{ "files_read", files_read }, { "files_written", files_written }, { "malformed", malformed }, { "file_system", file_system },
 	{ "probe_default", probe_default },
 	{ "probe_bad_switch", probe_bad_switch },
+	{ "match_empty", match_empty },
+	{ "match_missing_dt", match_missing_dt },
+	{ "match_missing_cc", match_missing_cc },
+	{ "match_missing_inventory", match_missing_inventory },
+	{ "match_disabled", match_disabled },
+	{ "match_card", match_card },
+	{ "match_error", match_error },
+	{ "match_denied", match_denied },
 	{ "probe_absent", probe_absent },
 	{ "probe_one", probe_one },
 	{ "probe_wrong_mode", probe_wrong_mode },
