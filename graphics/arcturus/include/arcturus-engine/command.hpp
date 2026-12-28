@@ -269,6 +269,12 @@ public:
     // 22 ms in GMEM against 17 to 31 in sysmem, its passes of 45 to 49 draws 8 to 10 against 6 to 8, its light ones 5
     // against 0.13.
     void setGmemMinDraws(uint32_t draws) { gmemMinDraws_ = draws; }
+    // Opt in to deciding the first heavy, fetching screen pass after light frames at close.
+    void setGmemHeavy(bool on) { gmemHeavy_ = on; }
+    void logGmemHeavy(void (*emit)(unsigned, unsigned, unsigned, unsigned)) const {
+        if (!emit || status() != kCompleted) return;
+        for (const auto& p : heavyChanges_) emit(p.peak, p.draws, p.fetches, p.tiles);
+    }
     void setGmemMaxTiles(uint32_t tiles) { gmemMaxTiles_ = tiles; }
     // what a pass weighs against that bar: its draws, and kFetchWeight more for each that reads its attachments -- in
     // sysmem each such draw waits for the colour cache's flush and reads the target from memory (render::encodeInPass's
@@ -338,6 +344,9 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
+    bool gmemHeavy_ = false;
+    struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
+    std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
     bool gmemBinning_ = false;
     bool syncProg_ = kSyncProgDefault;   // (setSyncProg)
     bool nullFsTextures_ = false;
@@ -465,6 +474,7 @@ private:
         // SYS_STREAM (its head included, deduplicated through REGS), the GMEM head held in HEAD_GMEM; closePass takes the
         // one the pass's draws call for, now that they are known
         bool dual = false;
+        uint32_t heavyPeak = 0;    // nonzero when history alone would have selected sysmem
         pm4::Stream sysStream, headGmem;
         uint32_t clears = 0;        // the attachments a GMEM pass clears in its tiles (render::gmemClearWords), and their words
         uint32_t clearWords[kMaxColorOutputs][4] = {};

@@ -7588,6 +7588,106 @@ TEST(a_pass_whose_like_was_light_is_recorded_for_sysmem_alone) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// The first full-screen animation after a quiet frame can start with a clear or a plain draw.
+// A late framebuffer fetch must be represented in both recordings. Submit one whole pass, even
+// if the last draw uses visibility and forbids replay.
+TEST(gmem_heavy_only_reconsiders_replayable_heavy_fetches_after_light_history) {
+    enum Policy { normal, enabled, forceSysmem, capTiles, appDefaults, compositor, canary, lateQuery, noProfile };
+    struct Case { Policy policy; unsigned history, draws, fetches, width, height; bool tiles; };
+    const Case cases[] = {
+        {normal, 1, 60, 30, 828, 1792, false}, {enabled, 1, 60, 30, 828, 1792, true},
+        {enabled, 1, 60, 29, 828, 1792, false}, {enabled, 8, 107, 105, 828, 1792, true},
+        {enabled, 3, 81, 70, 828, 1792, true}, {enabled, 3, 107, 53, 828, 1792, false},
+        {enabled, 3, 107, 54, 828, 1792, true}, {enabled, 1, 60, 1, 828, 1792, false},
+        {enabled, 5, 81, 61, 828, 1792, true}, {enabled, 1, 59, 59, 828, 1792, false},
+        {enabled, 1, 80, 0, 828, 1792, false}, {enabled, 1, 60, 60, 827, 1792, false},
+        {enabled, 1, 60, 60, 828, 1788, false}, {forceSysmem, 1, 60, 60, 828, 1792, false},
+        {capTiles, 1, 60, 60, 828, 1792, false}, {appDefaults, 1, 60, 60, 828, 1792, false},
+        {normal, 3, 104, 75, 828, 1792, false}, {compositor, 3, 104, 75, 828, 1792, true},
+        {compositor, 2, 107, 105, 828, 1792, true}, {compositor, 3, 59, 59, 828, 1792, false},
+        {compositor, 3, 104, 0, 828, 1792, false}, {canary, 3, 104, 75, 828, 1792, false},
+        {noProfile, 3, 90, 65, 828, 1792, true},
+        {lateQuery, 1, 61, 51, 828, 1792, false},
+        // Empty history still follows the existing dual/weighted choice, even for one fetch.
+        {enabled, 0, 1, 1, 828, 1792, true},
+    };
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    for (const auto& c : cases) {
+        Rig r;
+        auto t = target(r, c.width, c.height);
+        RenderPass pass;
+        pass.color0 = t.get();
+        if (c.history) {
+            auto prev = r.queue->commandBuffer();
+            prev->setGmemMinDraws(32);
+            for (unsigned i = 0; i < c.history; ++i) CHECK(prev->draw(flatProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}));
+            prev->commit();
+            prev->waitUntilCompleted();
+            CHECK(prev->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(prev->counts().gmemPasses, 0u);
+        }
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        // Use the numeric values sent by the real plug-in, independently of the engine enums.
+        const unsigned mask = c.policy == canary ? 0x0c000280u : c.policy == appDefaults ? 0x04000200u :
+                              !c.history ? 0x04000000u : 0x04000280u;
+        cb->setGmemOff(mask);
+        const bool compositorMode = c.policy == compositor || c.policy == normal;
+        if (compositorMode) {
+            cb->setGmemTuned(true);
+            cb->setGmemBinning(true);
+        }
+        if (c.policy != normal) cb->setGmemHeavy(true);
+        if (c.policy == forceSysmem) cb->setGmem(false);
+        if (c.policy == capTiles) cb->setGmemMaxTiles(1);
+        cb->setProfile(c.policy != noProfile);
+        std::string why;
+        auto vis = newBuffer(*r.gpu, 64, &why);
+        for (unsigned i = 0; i < c.draws; ++i) {
+            Draw d = wholeDraw(6, c.width, c.height);
+            if (c.policy == lateQuery && i + 1 == c.draws) {
+                d.visibilityMode = 1;
+                d.visibility = vis.get();
+            }
+            CHECK(cb->draw(i >= c.draws - c.fetches ? fb : flatProgram(), pass, d, Bindings{}, Bindings{}));
+        }
+        static unsigned reported, peak, draws, fetches, count;
+        reported = 0;
+        auto capture = [](unsigned p, unsigned d, unsigned f, unsigned tiles) {
+            ++reported;
+            peak = p;
+            draws = d;
+            fetches = f;
+            count = tiles;
+        };
+        cb->logGmemHeavy(capture);
+        CHECK_EQ(reported, 0u);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().passes, 1u);
+        CHECK_EQ(cb->counts().draws, c.draws);
+        const bool tiles = c.tiles && (c.history == 0 || ARCTURUS_ENGINE_CHIP == 650);
+        CHECK_EQ(cb->counts().gmemPasses, tiles ? 1u : 0u);
+        if (compositorMode) CHECK_EQ(cb->counts().binnedPasses, tiles ? 1u : 0u);
+        const auto times = cb->passTimes();
+        CHECK_EQ(times.size(), c.policy == noProfile ? 0u : 1u);
+        cb->logGmemHeavy(capture);
+        CHECK_EQ(reported, tiles && c.history ? 1u : 0u);
+        if (reported) {
+            CHECK_EQ(peak, c.history);
+            CHECK_EQ(draws, c.draws);
+            CHECK_EQ(fetches, c.fetches);
+            CHECK_EQ(count, cb->counts().tiles);
+        }
+        if (!times.empty()) {
+            CHECK_EQ(times[0].fetches, c.fetches);
+            CHECK_EQ(times[0].barriers, tiles && c.fetches ? 1u : c.fetches);
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
 // A pass whose like cleared the bar last time is recorded for tiles alone, its head straight onto the stream (a pass
 // recorded both ways keeps both off the stream until it closes): with a bar of 8, the second pass of 10 draws is, and so
 // is a light one after it (3 draws, drawn in tiles this once); the next one, after that light one, is recorded both ways

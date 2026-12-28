@@ -313,6 +313,16 @@ C (clear), K (dispatch). `first` identifies the first draw of the longest pass w
 name alone cannot identify the most expensive draw. Exclude `incomplete` lines from comparisons.
 `gpu_log=1 gpu_log_owner=1 gpu_log_hz=1` add the per-fence kernel evidence.
 
+For a separate A650 experiment, add `metal_gmem_heavy=backboardd` to a second run. This is off
+by default. Keep automatic GMEM and its default draw threshold. Explicit GMEM draw, cycle or
+policy overrides disable this comparison. A single-sample 828×1792 pass that would otherwise
+stay in sysmem solely because recent passes were light records both paths until the pass closes.
+Only a pass of at least 60 draws with half or more reading the framebuffer may switch to tiles.
+All eligibility checks still apply. The extra recording costs CPU time even on a prediction
+that turns out to be right, so compare both submission gaps and GPU time with the same workload.
+Look for `gmem-heavy: startup active=1` and one `gmem-heavy: completed` per changed pass. A
+startup message alone gives no evidence of a route change.
+
 Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
 `cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
 Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.

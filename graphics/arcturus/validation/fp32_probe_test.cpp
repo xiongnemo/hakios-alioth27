@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../runtime/fp32_probe.h"
+#include "../runtime/gmem_heavy.h"
 #include "test.hpp"
 #include <cstdlib>
 #include <initializer_list>
@@ -252,4 +253,36 @@ TEST(trim_waits_for_normal_pressure_and_foreground_before_reuse) {
     CHECK(hm_trim_pause(&state, HM_TRIM_FOREGROUND));
     CHECK(hm_trim_pause(&state, HM_TRIM_WARNING));
     CHECK(!hm_trim_pause(&state, HM_TRIM_NORMAL));
+}
+
+TEST(gmem_heavy_requires_one_explicit_a650_client) {
+    constexpr uint32_t id = 0x06050002u;
+    const char* args = "gpu=1 metal_gmem_heavy=backboardd metal=1";
+    CHECK(hm_gmem_heavy_requested(id, "backboardd", args));
+    CHECK(!hm_gmem_heavy_requested(id, "Window", "metal_gmem_heavy=Window"));
+    CHECK(!hm_gmem_heavy_requested(0x06030500u, "backboardd", args));
+    CHECK(!hm_gmem_heavy_requested(id, "Other", args));
+    CHECK(!hm_gmem_heavy_requested(id, nullptr, args));
+    CHECK(!hm_gmem_heavy_requested(id, "backboardd", nullptr));
+    for (const auto* bad : {"", "metal_gmem_heavy", "metal_gmem_heavy=", "metal_gmem_heavy=0", "metal_gmem_heavy=1",
+                            "metal_gmem_heavy=Win", "metal_gmem_heavy=backboardd1", "metal_gmem_heavy=backboardd,Other",
+                            "metal_gmem_heavy=backboardd metal_gmem_heavy=backboardd", "metal_gmem_heavy=backboardd metal_gmem_draws=0",
+                            "metal_gmem_heavy=backboardd metal_gmem_off=512", "metal_gmem_heavy=backboardd metal_gmem_off=0",
+                            "metal_gmem_heavy=backboardd metal_gmem_cycle=0,8", "other_metal_gmem_heavy=backboardd"})
+        CHECK(!hm_gmem_heavy_requested(id, "backboardd", bad));
+}
+
+TEST(gmem_heavy_distinguishes_the_compositors_normal_bits_from_an_override) {
+    CHECK_EQ(hm_gmem_default_off("backboardd"), 640u);
+    CHECK_EQ(hm_gmem_default_off("Window"), 512u);
+    CHECK(hm_gmem_heavy_requested(0x06050002u, "backboardd", "metal_fps metal_gmem_heavy=backboardd"));
+    CHECK(!hm_gmem_heavy_requested(0x06050002u, "backboardd", "metal_gmem_heavy=backboardd metal_gmem_off=640"));
+    CHECK(hm_gmem_heavy_armed("backboardd", true, true, 0x04000280u));
+    CHECK(hm_gmem_heavy_armed("backboardd", true, true, 640u));
+    CHECK(!hm_gmem_heavy_armed("Window", true, true, 512u));
+    CHECK(!hm_gmem_heavy_armed("backboardd", true, true, 512u));
+    CHECK(!hm_gmem_heavy_armed("backboardd", false, true, 640u));
+    CHECK(!hm_gmem_heavy_armed("backboardd", true, false, 640u));
+    CHECK(!hm_gmem_heavy_armed("backboardd", true, true, 0x0c000280u));  // canary
+    CHECK(!hm_gmem_heavy_armed("Window", true, true, 640u));
 }

@@ -115,6 +115,7 @@
 #include "arcturus-engine/commit_order.h"
 #include "arcturus-engine/stencil_copy.h"
 #include "ca_paths.h"
+#include "gmem_heavy.h"
 #include "fp32_probe.h"
 #include "linked_fc.h"
 #include "flow_history.h"
@@ -3521,6 +3522,16 @@ hm_color_fb_path(const char *arg, const char *name)
 	return HM_FB_AUTO;
 }
 
+static bool hm_gmem_heavy;
+
+static void
+hm_gmem_heavy_completed(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles)
+{
+	static unsigned total;
+	const unsigned n = __atomic_add_fetch(&total, 1, __ATOMIC_RELAXED);
+	hm_print("gmem-heavy: completed n=%u 828x1792 peak=%u draws=%u fetch=%u tiles=%u\n", n, peak, draws, fetches, tiles);
+}
+
 static void
 hm_color_init(void)
 {
@@ -4116,6 +4127,7 @@ hm_device_policy(uint32_t chip)
 		size_t size = sizeof(args);
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
+		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		if (chip == 0x06050002u) {
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
 			hm_apple3 = hm_apple3_requested(chip, name, args);
@@ -8440,7 +8452,17 @@ hm_touch_lat_on(void)
 		 * one part of the static state kept out of it (arcturus-engine-statics-exclude: with every part out it draws, with
 		 * any part in it does not). /private/var/tmp/arcturus-engine-statics turns them on again, to go on looking.
 		 */
-		arcturus_engine_cb_set_gmem_off(_cb, hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u));
+		const unsigned bits = hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u);
+		arcturus_engine_cb_set_gmem_off(_cb, bits);
+		if (hm_gmem_heavy) {
+			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
+			static dispatch_once_t reportHeavy;
+			dispatch_once(&reportHeavy, ^{
+				hm_print("gmem-heavy: startup active=%u gmem=%u auto=%u off=%#x canary=%u\n",
+				    (unsigned)active, (unsigned)gmem, (unsigned)(hm_fb_path == HM_FB_AUTO), bits, (bits >> 27) & 1u);
+			});
+			if (active) arcturus_engine_cb_set_gmem_heavy(_cb, 1);
+		}
 		arcturus_engine_cb_set_statics_exclude(_cb, hm_statics_exclude());
 		arcturus_engine_cb_set_gmem_tuned(_cb, hm_fb_path != HM_FB_GMEM && (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
 		arcturus_engine_cb_set_profile_draws(_cb, hm_fps_draws());
@@ -9296,7 +9318,7 @@ hm_gmem_off(void)
 	if (bits < 0) {
 		char val[128] = "";
 
-		bits = strcmp(getprogname(), "backboardd") == 0 ? (512 | 128) : 512;
+		bits = (int)hm_gmem_default_off(getprogname());
 		if (hm_boot_arg_value("metal_gmem_off=", val, sizeof(val))) {
 			bits = atoi(val);
 		}
@@ -10152,6 +10174,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
 			[self hakiosCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
 	}
+	if (hm_gmem_heavy) arcturus_engine_cb_log_gmem_heavy(cb, hm_gmem_heavy_completed);
 	if (hm_passlog_active()) {
 		arcturus_engine_cb_log_passes(cb, hm_passlog.minUs, hm_passlog.draws, hm_passlog_emit, NULL);
 	}

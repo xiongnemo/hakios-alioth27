@@ -664,6 +664,10 @@ void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb *cb, unsigned bits);
 void arcturus_engine_cb_set_gmem_tuned(arcturus_engine_cb *cb, int on);
 /* GMEM only for a pass whose like had at least DRAWS draws the last time (CommandBuffer::setGmemMinDraws); 0: off */
 void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb *cb, unsigned draws);
+/* Reconsider a low-history A650 screen pass at close for 60+ draws with at least half fetching. */
+void arcturus_engine_cb_set_gmem_heavy(arcturus_engine_cb *cb, int on);
+/* Completion only. Reports just the passes that went to GMEM instead of the historical sysmem choice. */
+void arcturus_engine_cb_log_gmem_heavy(arcturus_engine_cb *cb, void (*emit)(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles));
 /* GMEM only when a single-sample pass spans at most TILES tiles (CommandBuffer::setGmemMaxTiles); 0: no limit */
 void arcturus_engine_cb_set_gmem_max_tiles(arcturus_engine_cb *cb, unsigned tiles);
 /* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning) */

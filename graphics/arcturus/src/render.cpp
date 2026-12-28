@@ -4037,6 +4037,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     }
     render::GmemPlan plan;
     bool gmem = false, dual = false, promoted = false, tunedChoice = false;
+    uint32_t heavyPeak = 0;
     uint64_t tuneKey = 0, kind = 0;
     uint32_t ordinal = 0;
     if (joins) {
@@ -4098,6 +4099,19 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             } else {
                 dual = true;
             }
+            // The first fetch can follow several plain draws. Only reconsider the two low-history
+            // decisions above, after all hardware and tile-count checks. Keep the whole pass available
+            // both ways from its first draw, and choose exactly one stream at close.
+            // The plug-in checks the process defaults before opting in. Preserve its actual
+            // weighting and ordering bits on both paths. Never relax a hardware or debug veto.
+            const uint32_t policy = gmemOff_ & ~kGmemNoStatics;
+            if (!gmem && gmemHeavy_ && a6xx::kChipId == 0x06050002u &&
+                policy == (kGmemFetchWeight | kGmemOrderAll) && gmemMinDraws_ == 32 && pass.color0 &&
+                plan.samples == 1 && pass.level == 0 && pass.color0->width() == 828 && pass.color0->height() == 1792) {
+                heavyPeak = peak;
+                dual = gmem = true;
+                gmemWhy_.clear();
+            }
         } else if (gmem && tuning_) {
             // (by what the pass draws into, not where: the plug-in draws into a fresh copy of a surface each frame; and by
             // its place in the buffer and how many draws it had last time, as a class of 1, 2-15, 16-63, 64-127, more:
@@ -4124,7 +4138,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // iconservicesagent (a cleared depth, the coverage attachments touched now and then), Settings' icon drawn
         // without its background (28.11; with metal_gmem_off=65536 whole, and with this: whole, CoreAnimation's own
         // passes, which have no depth, still narrowed)
-        if (gmem && kind != 0 && pass.depth == nullptr && pass.stencil == nullptr && !(gmemOff_ & (kGmemEveryAttachment | kGmemNoLikely))) {
+        // The new dual recording must admit a late fetch of any attachment without splitting
+        // the pass or dropping an earlier write from the fallback recording.
+        if (gmem && !heavyPeak && kind != 0 && pass.depth == nullptr && pass.stencil == nullptr &&
+            !(gmemOff_ & (kGmemEveryAttachment | kGmemNoLikely))) {
             uint32_t likely = queue_.likelyTouched(kind, ordinal), attached = 0;
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
                 const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
@@ -4401,6 +4418,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             appendStream(stream_, head);
         }
         open_->dual = dual;
+        open_->heavyPeak = heavyPeak;
         open_->gmem = gmem;
         open_->plan = plan;
         open_->clears = gmemClears_;
@@ -4805,6 +4823,10 @@ bool CommandBuffer::append(CommandBuffer& other) {
     counts_.gmemPasses += other.counts_.gmemPasses;
     counts_.binnedPasses += other.counts_.binnedPasses;
     counts_.tiles += other.counts_.tiles;
+    if (!other.heavyChanges_.empty()) {
+        heavyChanges_.insert(heavyChanges_.end(), other.heavyChanges_.begin(), other.heavyChanges_.end());
+        other.heavyChanges_.clear();
+    }
     other.counts_ = Counts{};
     return true;
 }
@@ -4823,6 +4845,17 @@ void CommandBuffer::closePass(bool flushCache) {
             needEndCcuFlush_ = false;
         }
         return;
+    }
+    // Only flip a light-history prediction for a large pass in which at least half the draws
+    // read the framebuffer. Keep other passes in sysmem and preserve ordinary history.
+    if (open_->heavyPeak &&
+        (!open_->dual || open_->draws < 60 || open_->fetches < open_->draws - open_->draws / 2 || !open_->read)) {
+        if (open_->dual) {
+            appendStream(stream_, open_->sysStream);
+            open_->gmem = open_->dual = false;
+            if (open_->tuneIdx < profiled_.size()) profiled_[open_->tuneIdx].sysmemWhy = "below 60 draws or less than half fetching";
+        }
+        open_->barriers = open_->fetches;   // sysmem orders each fetching draw
     }
     const uint32_t weight = gmemWeight(open_->draws, open_->fetches);
     if ((profile_ || tuning_) && !profiled_.empty()) {
@@ -4960,6 +4993,7 @@ void CommandBuffer::closePass(bool flushCache) {
         counts_.gmemPasses++;
         if (vsc != 0) counts_.binnedPasses++;
         counts_.tiles += plan.tiles();
+        if (open_->heavyPeak) heavyChanges_.push_back({open_->heavyPeak, open_->draws, open_->fetches, plan.tiles()});
         if ((profile_ || tuning_) && !profiled_.empty()) {
             profiled_.back().tiles = plan.tiles();
             uint8_t attached = 0;
