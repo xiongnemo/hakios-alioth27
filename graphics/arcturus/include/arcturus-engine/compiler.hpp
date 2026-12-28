@@ -167,6 +167,19 @@ struct FunctionConstant {
 };
 using FunctionConstants = std::vector<FunctionConstant>;
 
+// A domain variant owns its post-tessellation stage. Old cached stages do
+// not contain system register assignments or primitive-map allocations.
+struct CompiledDomain {
+    std::unique_ptr<CompiledStage> stage;
+    uint32_t controlPoints = 0, factorWords = 0, outputWords = 0;
+    uint32_t primitiveRegid = 0, relativePatchRegid = 0, tessX = 0, tessY = 0;
+    uint32_t paramsVec4 = 0, paramsCount = 0, inputMapVec4 = 0, inputMapWords = 0;
+    std::vector<uint32_t> inputMap; // HS offsets in dwords, padded to vec4
+};
+std::unique_ptr<CompiledDomain> compilePatchDomain(const void* bitcode, size_t size, const CompiledHull& hull,
+                                                   std::string* why, const FunctionConstants& constants = {});
+
+
 // One AIR module holding a vertex or a fragment function, compiled for this chip: the lowering turnip runs
 // (nir_lower_system_values, ir3_nir_lower_io_to_temporaries on variables, ir3_finalize_nir, ir3_nir_post_finalize --
 // which does the nir_lower_io -- then ir3), the Stage filled from the variant (inputs, outputs, the sysval regids, the

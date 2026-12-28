@@ -3182,3 +3182,50 @@ TEST(apple3_patch_vertices_link_to_hull_with_and_without_control_indices) {
     }
     compilerSetApple3(saved);
 }
+
+TEST(apple3_domain_carries_real_coordinates_and_the_hull_dword_map) {
+    const bool saved = compilerSetApple3(false);
+    std::string why;
+    CHECK(!compilePatchDomain(nullptr, 0, CompiledHull{}, &why));
+    if (hasCompiler() && a6xx::kChipId == 0x06050002u) {
+        for (bool quad : {false, true}) {
+            const auto bc = bitcodeOf(quad ? "apple3_patch_quad" : "apple3_patch");
+            CHECK(!bc.empty());
+            if (bc.empty()) continue;
+            const unsigned points = quad ? 4 : 3, slots = quad ? 2 : 1;
+            compilerSetApple3(true);
+            auto h = compilePatchHull(quad, true, false, points, slots, &why);
+            CHECK(h);
+            if (!h) continue;
+            compilerSetApple3(false);
+            CHECK(!compilePatchDomain(bc.data(), bc.size(), *h, &why));
+            compilerSetApple3(true);
+            auto d = compilePatchDomain(bc.data(), bc.size(), *h, &why);
+            CHECK(d);
+            if (!d) { std::printf("domain: %s\n", why.c_str()); continue; }
+            CHECK_EQ(d->controlPoints, points);
+            CHECK_EQ(d->factorWords, quad ? 7u : 5u);
+            CHECK(d->stage && !d->stage->words.empty());
+            CHECK(d->tessX < a6xx::kRegidNone);
+            CHECK_EQ(d->tessY, d->tessX + 1);
+            CHECK(d->primitiveRegid < a6xx::kRegidNone);
+            CHECK_EQ(d->inputMapWords, quad ? 15u : 0u);
+            if (quad) {
+                CHECK(d->relativePatchRegid < a6xx::kRegidNone);
+                CHECK_EQ(d->paramsCount, 2u);
+                CHECK_EQ(d->inputMap.size(), 16u);
+                for (unsigned i = 0; i < d->inputMap.size(); ++i)
+                    CHECK_EQ(d->inputMap[i], i == 14 ? 16u : 0u);
+                h->outputMap[14] = 64;
+                CHECK(!compilePatchDomain(bc.data(), bc.size(), *h, &why));
+                h->outputMap[14] = 16;
+            }
+            h->factorWords = 12 - h->factorWords;
+            CHECK(!compilePatchDomain(bc.data(), bc.size(), *h, &why));
+            h->factorWords = d->factorWords;
+            ++h->controlPoints;
+            CHECK(!compilePatchDomain(bc.data(), bc.size(), *h, &why));
+        }
+    }
+    compilerSetApple3(saved);
+}

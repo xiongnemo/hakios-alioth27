@@ -92,6 +92,11 @@ std::unique_ptr<CompiledHull> compilePatchHull(bool, bool, bool, unsigned, unsig
     return nullptr;
 }
 
+std::unique_ptr<CompiledDomain> compilePatchDomain(const void*, size_t, const CompiledHull&, std::string* why, const FunctionConstants&) {
+    if (why) *why = "no patch domain compiler in this build";
+    return nullptr;
+}
+
 bool hasCompiler() { return false; }
 const Program* depthReductionProgram(uint32_t, bool, std::string* why) {
     *why = "a Min/Max depth resolve needs the Mesa compiler";
@@ -1352,6 +1357,11 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     if (nir_shader_intrinsics_pass(nir, widenHalfVarying, nir_metadata_control_flow, nullptr)) {
         ir3_optimize_loop(compiler, &t.shader->options.nir_options, nir);
     }
+    // Only the surviving per-control-point loads need HS map entries.
+    // air.patch_control_point_input declares arrays, not direct VS inputs.
+    // Without gathering, ir3 computes a zero-word map for live DS inputs.
+    if (apple3() && nir->info.stage == MESA_SHADER_TESS_EVAL)
+        nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     ir3_shader_variant* v = static_cast<ir3_shader_variant*>(rzalloc_size(t.shader, sizeof(ir3_shader_variant)));
     t.v = v;
     v->type = t.shader->type;   // the key stays zero: no ucp, msaa, sample shading or rasterflat (ir3_cmdline.c:336, 504)
@@ -1360,6 +1370,14 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
         v->key.tessellation = order == PassOrder::kPatchQuads ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
     } else if (v->type == MESA_SHADER_TESS_EVAL || v->type == MESA_SHADER_TESS_CTRL) {
         v->key.tessellation = nir->info.tess._primitive_mode == TESS_PRIMITIVE_QUADS ? IR3_TESS_QUADS : IR3_TESS_TRIANGLES;
+    }
+    // ir3_shader.c alloc_variant normally copies the patch interface.
+    if (apple3() && (v->type == MESA_SHADER_TESS_EVAL || v->type == MESA_SHADER_TESS_CTRL)) {
+        v->tess.primitive_mode = nir->info.tess._primitive_mode;
+        v->tess.tcs_vertices_out = nir->info.tess.tcs_vertices_out;
+        v->tess.spacing = gl_tess_spacing(nir->info.tess.spacing);
+        v->tess.ccw = nir->info.tess.ccw;
+        v->tess.point_mode = nir->info.tess.point_mode;
     }
     v->compiler = compiler;
     v->const_state = static_cast<struct ir3_const_state*>(rzalloc_size(v, sizeof(struct ir3_const_state)));
@@ -2014,7 +2032,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples);
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain = nullptr);
 }  // namespace
 
 // A stage compiled as turnip compiles it, unless that spills: ir3's preamble pass hoists what is uniform into a
@@ -2564,6 +2582,39 @@ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t si
     return compileStageCachedInto(bitcode, size, constants, iboBase, known, fbSamples, nullptr);
 }
 
+std::unique_ptr<CompiledDomain> compilePatchDomain(const void* bitcode, size_t size, const CompiledHull& hull,
+                                                   std::string* why, const FunctionConstants& constants) {
+    if (!apple3() || a6xx::kChipId != 0x06050002u || !hasCompiler() || !bitcode || !size) {
+        refuse(why, "a patch domain requires AIR and the A650 Apple3 trial");
+        return nullptr;
+    }
+    // Compile uncached. Neither a fragment nor a plain vertex stage carries
+    // enough information to bind the HS to DS interface.
+    Phases timer;
+    auto d = std::make_unique<CompiledDomain>();
+    d->stage = compileStageOnce(timer, bitcode, size, why, constants, 0, nullptr, 1, d.get());
+    if (!d->stage) return nullptr;
+    if (d->controlPoints != hull.controlPoints || d->factorWords != hull.factorWords ||
+        d->stage->stage.positionRegid == a6xx::kRegidNone || d->inputMapWords > hull.outputMap.size()) {
+        refuse(why, "post-tessellation domain does not match the hull");
+        return nullptr;
+    }
+    // Generated HS outputs are dense, with one float4 per control point.
+    // VAR0 starts at primitive map index 13. Only send live map words,
+    // leaving the fixed-slot holes and trailing vec4 padding at zero.
+    const unsigned stride = 4 * d->controlPoints;
+    d->inputMap.resize((d->inputMapWords + 3) & ~3u);
+    for (unsigned i = 13; i < d->inputMapWords; ++i) {
+        const unsigned offset = hull.outputMap[i];
+        if (offset != (i - 13) * stride || offset + stride > hull.outputWords) {
+            refuse(why, "post-tessellation control point missing from the hull");
+            return nullptr;
+        }
+        d->inputMap[i] = offset;
+    }
+    return d;
+}
+
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                            const KnownBuffer* known, uint32_t fbSamples) {
     if (theCompiler() == nullptr) {
@@ -3009,7 +3060,7 @@ bool packVaryings(Translation& t, CompiledStage& out, std::string* why) {
 }
 
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples) {
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain) {
     Translation t(&timer);
     t.fbSamples = fbSamples;
     if (!translate(bitcode, size, t, why, constants, known)) return nullptr;
@@ -3032,6 +3083,10 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
         return nullptr;
     }
     auto out = std::make_unique<CompiledStage>();
+    if (domain && t.nir->info.stage != MESA_SHADER_TESS_EVAL) {
+        refuse(why, "a post-tessellation vertex function is required");
+        return nullptr;
+    }
     if (!packVaryings(t, *out, why)) return nullptr;
     // read off the NIR before any lowering touches it: the textures the instructions address and the outputs' classes
     uint32_t highestSampler = 0;
@@ -3054,6 +3109,33 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
     // ir3 preserves a slot and register but not the source language type. AIR supplies the destination
     // type of each fetch. Index by Metal location, not by argument order or the dense driver_location.
+    if (domain) {
+        const auto* v = t.v;
+        const auto* cs = ir3_const_state(v);
+        const auto& param = cs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_PARAM];
+        const auto& map = cs->allocs.consts[IR3_CONST_ALLOC_PRIMITIVE_MAP];
+        domain->controlPoints = v->tess.tcs_vertices_out;
+        domain->factorWords = ir3_tess_factor_stride(v->key.tessellation) / 4;
+        domain->outputWords = v->output_size;
+        domain->relativePatchRegid = ir3_find_sysval_regid(v, SYSTEM_VALUE_REL_PATCH_ID_IR3);
+        domain->primitiveRegid = ir3_find_sysval_regid(v, SYSTEM_VALUE_PRIMITIVE_ID);
+        domain->tessX = ir3_find_sysval_regid(v, SYSTEM_VALUE_TESS_COORD);
+        domain->tessY = domain->tessX == a6xx::kRegidNone ? a6xx::kRegidNone : domain->tessX + 1;
+        domain->inputMapWords = v->input_size;
+        const unsigned mapCount = (domain->inputMapWords + 3) / 4;
+        // Unused primitive constants can be trimmed from the end of constlen.
+        domain->paramsVec4 = param.offset_vec4;
+        domain->paramsCount = param.offset_vec4 < v->constlen ?
+            std::min(2u, std::min(unsigned(param.size_vec4), unsigned(v->constlen - param.offset_vec4))) : 0;
+        if (mapCount) domain->inputMapVec4 = map.offset_vec4;
+        if (v->tess.point_mode || v->tess.spacing != TESS_SPACING_EQUAL || !domain->controlPoints ||
+            domain->controlPoints > 32 || (domain->tessX != a6xx::kRegidNone && domain->tessY >= a6xx::kRegidNone) ||
+            (mapCount && (map.size_vec4 < mapCount || map.offset_vec4 + mapCount > v->constlen ||
+                          domain->paramsCount != 2 || domain->relativePatchRegid >= a6xx::kRegidNone))) {
+            refuse(why, "invalid domain coordinates or primitive constant allocations");
+            return nullptr;
+        }
+    }
     if (out->stage.kind == kStageVertex && out->stage.numAttributes) {
         for (unsigned i = 0; i < t.info.num_vertex_attributes; ++i) {
             const air_vertex_attribute& a = t.info.vertex_attributes[i];
