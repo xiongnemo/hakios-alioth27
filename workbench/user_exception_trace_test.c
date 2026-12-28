@@ -338,6 +338,7 @@ stack_pair(void)
 	CHECK(strstr(console, "ustacks: ShortcutsWidgetExtension[321] 1 threads") != NULL, "%s", console);
 	CHECK(strstr(console, "holds=2 user_stops=1") != NULL, "%s", console);
 	CHECK(strstr(console, "holds=0 user_stops=0") != NULL, "%s", console);
+	CHECK(strstr(console, "state=0 pid=321 round=1") != NULL, "%s", console);
 	CHECK(strstr(console, "ustacks: absent missing") != NULL, "%s", console);
 	CHECK(strstr(console, "0x100004000 0x100004100") != NULL, "%s", console);
 	CHECK(references == 2 && releases == 2 && !ustacks_count, "refs %u %u", references, releases);

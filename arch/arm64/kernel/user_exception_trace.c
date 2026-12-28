@@ -265,6 +265,7 @@ ustacks_task(task_t task, struct proc *proc, const char *label, bool many)
 	} snap[USTACKS_MAX_THREADS];
 	char line[512];
 	int at, holds, user_stops;
+	int pid = proc_pid(proc);
 	vm_shared_region_t region;
 	vm_map_t map;
 	vm_map_switch_context_t old_map;  /* xnu-12377: switch returns an opaque context */
@@ -304,7 +305,7 @@ ustacks_task(task_t task, struct proc *proc, const char *label, bool many)
 	task_unlock(task);
 	if (map == VM_MAP_NULL) {
 		if (many) {
-			snprintf(line, sizeof(line), "ustacks: no map %s[%d] round=%u\n", label, proc_pid(proc), ustacks_round);
+			snprintf(line, sizeof(line), "ustacks: no map %s[%d] round=%u\n", label, pid, ustacks_round);
 			ustacks_say(line);
 		}
 		return;
@@ -327,7 +328,7 @@ ustacks_task(task_t task, struct proc *proc, const char *label, bool many)
 		snprintf(extra, sizeof(extra), " round=%u holds=%d user_stops=%d", ustacks_round, holds, user_stops);
 	}
 	snprintf(line, sizeof(line), "ustacks: %s[%d] %u threads, shared cache slide 0x%x, uptime %lu.%03u, at %llu%s\n",
-	    label, proc_pid(proc), count, slide, (unsigned long)secs, (unsigned)usecs / 1000, nanos / 1000, extra);
+	    label, pid, count, slide, (unsigned long)secs, (unsigned)usecs / 1000, nanos / 1000, extra);
 	ustacks_say(line);
 
 	old_map = vm_map_switch_to(map);
@@ -350,8 +351,9 @@ ustacks_task(task_t task, struct proc *proc, const char *label, bool many)
 			}
 			fp = frame[0];
 		}
-		if (many && at < (int)sizeof(line) - 24) {
-			at += snprintf(line + at, sizeof(line) - at, " state=%x", (unsigned)snap[i].state);
+		if (many && at < (int)sizeof(line) - 56) {
+			at += snprintf(line + at, sizeof(line) - at, " state=%x pid=%d round=%u",
+			    (unsigned)snap[i].state, pid, ustacks_round);
 		}
 		snprintf(line + at, sizeof(line) - at, "\n");
 		ustacks_say(line);
