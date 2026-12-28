@@ -103,6 +103,13 @@ and compile options before submission. A completed request delivers its state or
 Use `metal_fps` for slow main-thread calls and `metal_phases=1` for compiler timings. Moving a callback
 off the calling thread can shorten that thread's stall even when compiling the source takes just as long.
 
+### Apple3 validation on alioth
+
+Use `metal_apple3=SystemCheck` to opt a single executable into the Apple3
+experiments on chip 0x06050002. The value must be its process name.
+Omitting the argument, repeating it, passing a list, 0 or 1 leaves the
+experiments off. This does not change the reported Metal families.
+
 ### Negative base vertices and dynamic vertex strides on alioth
 
 An indexed draw takes a negative `baseVertex` (Apple3), and a vertex buffer layout whose stride is

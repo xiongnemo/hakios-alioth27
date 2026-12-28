@@ -3971,6 +3971,14 @@ hm_install_dynamic_stride(void)
 	return dynamic;
 }
 
+static bool hm_apple3;
+
+bool
+hm_apple3_enabled(void)
+{
+	return hm_apple3;
+}
+
 static void
 hm_device_policy(uint32_t chip)
 {
@@ -3984,6 +3992,8 @@ hm_device_policy(uint32_t chip)
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		if (chip == 0x06050002u) {
+			hm_apple3 = hm_apple3_requested(chip, name, args);
+			if (hm_apple3) hm_print("metal-apple3: enabled for %s (family unchanged)\n", name);
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
 			if (hm_metal_option(chip, name, args, "metal_vertex_stride")) {
