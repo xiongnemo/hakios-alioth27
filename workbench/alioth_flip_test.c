@@ -359,9 +359,33 @@ test_swap_pair_lines(void)
 	assert(!strcmp(line, "fb-pair: 2b 40 6 10000 23 9890 23 39 9300 10100 9890 0!\n"));
 }
 
+static void
+test_rotation(void)
+{
+	struct fb_rotation r = {0};
+	const unsigned two[] = {8,9,8,9,8,9};
+	for (unsigned i = 0; i < 6; i++) fb_rotation_issue(&r, two[i]);
+	assert(r.count == 2 && !r.overflow && r.distance[2] == 4 && r.distance[0] == 2);
+	fb_rotation_issue(&r, 0); /* copied frame, no issue counted */
+	fb_rotation_issue(&r, 8);
+	assert(r.count == 2 && r.distance[0] == 3 && r.distance[2] == 4);
+	memset(&r, 0, sizeof(r));
+	for (unsigned i = 0; i < 30; i++) fb_rotation_issue(&r, 8 + i % 3);
+	assert(r.count == 3 && r.distance[3] == 27 && r.distance[0] == 3);
+	fb_rotation_issue(&r, 10);
+	fb_rotation_issue(&r, 11);
+	fb_rotation_issue(&r, 9);
+	assert(r.distance[1] == 1 && r.distance[4] == 1);
+	for (unsigned i = 12; i < 20; i++) fb_rotation_issue(&r, i);
+	assert(r.count == 8 && r.overflow == 4 && r.id[7] == 15);
+	fb_rotation_issue(&r, 19);
+	assert(r.overflow == 5 && r.distance[1] == 2);
+}
+
 int
 main(void)
 {
+	test_rotation();
 	test_swap_guard();
 	test_swap_pair_lines();
 	test_loader_pool();
