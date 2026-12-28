@@ -419,7 +419,17 @@ selects the namespace, it cannot attest to the provenance of the checkout or
 its Mesa archives. A650 normal split-locals builds only. No probe flags.
 
 * Cold diagnostic only, metal_recipe=NAME or metal_recipe=1. Capture the
-  normal cache directory with to_bench, unpack without --stages or --cache.
+  cache root with to_bench (includes the UID directories one level down)
+  and retain the engine's R1 marker, chip, generation and to_bench totals.
+  Use python3 -IB tools/seed-capture.py OUT.bin RUN.log NEW_PRIVATE_DIR
+  [--generation 8HEX] to import one 64 MiB or smaller cold run. It checks
+  transfer length, duplicate names, generation, cache headers and R1 rows.
+  A partial directory (missing requests or unrelated records) gives exit
+  3. Unpaired requests, conflicts or bad framing fail before publishing.
+  Exit 0 confirms matching records, not compiler output equality. Use
+  bench-out.py --seed-generation separately for a cache without requests.
+  Test with python3 -B workbench/darwin_tools_test.py ShaderSeed from the
+  repository root, including missing records at an exact record boundary.
   Keep the .req files private. They contain function constants and selected
   control bytes. Full unmasked uniforms are omitted. Never publish the
   reference, a sidecar or a generated cache. Review any recipe before sharing.

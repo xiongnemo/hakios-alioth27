@@ -135,6 +135,75 @@ class ShaderSeed(unittest.TestCase):
         self.assertNotEqual(self.unpack(first, '--merge-capture', str(more)).returncode, 0)
         self.assertFalse(self.out.exists())
 
+    def harvest(self, records, count, size=None, marker=True, extra='', args=()):
+        """A private capture uses RWF1 names and the compositor's normal generation."""
+        self.raw.write_bytes(b'RWOUT001'+records)
+        log = self.raw.with_name('run.log')
+        log.write_text('ArcturusEngine[backboardd 36]: cache: chip=0x06050002 generation='+self.generation+'\n'
+                       + ('ArcturusEngine[backboardd 36]: metal-recipe: private R1 sidecars for backboardd (cold writes only)\n' if marker else '')
+                       + f'to_bench: /private/var/db/arcturus-engine-cache: so far {count} files, '
+                       + f'{len(records) if size is None else size} bytes\n' + extra)
+        return subprocess.run([sys.executable, '-IB', str(ROOT / 'graphics/arcturus/tools/seed-capture.py'),
+                               str(self.raw), str(log), str(self.out), *args], text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_recipe_raw_pairs_are_private_and_seed_excludes_them(self):
+        files = {self.stage: self.stage_data, self.kernel: self.kernel_data, self.fold: b'\x01\x00',
+                 self.stage+'.req': b'R1 S 24 17 0 0 0 1 2 2 1 0 3\n',
+                 self.kernel+'.req': b'R1 K 12 28 0 0 1 0\n', self.fold+'.req': b'R1 F 24 17 0 0 2 2\n'}
+        raw = b''.join(self.record(n, b) for n, b in files.items())
+        raw += self.record(self.stage, files[self.stage]) + self.record(self.stage+'.req', files[self.stage+'.req'])
+        result = self.harvest(raw, 8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('requests=3', result.stdout)
+        self.assertIn('duplicates=2', result.stdout)
+        self.assertEqual({p.name: p.read_bytes() for p in self.out.iterdir()}, files)
+        if os.name == 'posix':
+            self.assertEqual(self.out.stat().st_mode & 0o777, 0o700)
+            self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in self.out.iterdir()))
+        self.out = self.out.with_name('private-cache-only')
+        result = self.unpack(raw, *self.options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {self.stage, self.kernel, self.fold})
+
+    def test_recipe_refuses_bad_pairs_wrong_logs_and_short_captures(self):
+        one = self.record(self.stage, self.stage_data)
+        req = self.record(self.stage+'.req', b'R1 S 2 3 0 0 0 1 0 0\n')
+        a = one+req
+        def bad(*args, **kwargs):
+            result = self.harvest(*args, **kwargs)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(self.out.exists())
+
+        bad(one, 1)
+        bad(a[:-2], 2)
+        bad(a, 3)
+        bad(a, 2, size=len(a)+80)
+        bad(a, 2, marker=False)
+        bad(a, 2, args=('--generation', '11223344'))
+        bad(a, 2, extra='to_bench: /dev/hakios-out is full\n')
+        bad(a+self.record(self.stage, self.stage_data+b'!'), 3)
+        bad(a+self.record(self.stage+'.req', b'R1 S 2 4 0 0 0 1 0 0\n'), 3)
+        bad(a+self.record(self.kernel+'.req', b'R1 K 2 4 0 0 0 0\n'), 3)
+        bad(a+self.record(self.kernel, self.stage_data), 3)
+        bad(a+self.record(self.fold, b'\x02'), 3)
+        bad(a+self.record('../'+self.stage, self.stage_data), 3)
+        bad(a+self.record(self.fold,b'\x00')+self.record(self.fold+'.req', b'R1 F 2 3 0 0 2 2\n'), 4)
+        for data in (b'R1 K 2 3 0 0 0 0\n', b'R1 F 2 3 0 0 1 2\n', b'R1 S 2 3 0 0 0 1 0 0',
+                     b'R1 S 2 3 0 0 0 1 0 0\n\n', b'R1 S 2 3 0 0 0 1 1 1 1 0\n',
+                     b'\x00', b'x'*65536+b'\n', b'R1 S 2 3 0 0 0 1 0 0\nillegal\n'):
+            bad(one+self.record(self.stage+'.req', data), 2)
+
+    def test_recipe_reports_a_missing_request_as_partial(self):
+        raw = self.record(self.stage, self.stage_data) + self.record(self.stage+'.req', b'R1 S 2 3 0 0 0 1 0 0\n')
+        raw += self.record(self.kernel, self.kernel_data)
+        result = self.harvest(raw, 3)
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('missing=1', result.stdout)
+        self.assertTrue((self.out/self.kernel).exists())
+        self.assertFalse((self.out/(self.kernel+'.req')).exists())
+        self.assertNotEqual(self.harvest(raw, 3).returncode, 0)
+
     def test_wrong_loader_slot(self):
         self.raw.write_bytes(b'OTHER001')
         run = subprocess.run([sys.executable, str(ROOT / 'darwin/tools/bench-out.py'), str(self.raw),
