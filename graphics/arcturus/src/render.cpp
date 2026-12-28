@@ -1142,7 +1142,14 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
     }
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         const Attachment a = attachmentOf(pass, i);
-        if (a.resolve && a.resolve->xrRounded()) return refuse(why, "multisample resolve into rounded XR");
+        if (a.resolve && (a.resolve->xrRounded() || (a.texture && a.texture->xrRounded()))) {
+            if (!a.texture || !a.texture->xrRounded() || !a.resolve->xrRounded() ||
+                a.resolve->format() != a.texture->format() || a.level || a.resolveLevel ||
+                a.texture->samples() == 1 || a.resolve->samples() != 1 ||
+                a.texture->width() != a.resolve->width() || a.texture->height() != a.resolve->height() ||
+                !(a.resolve->usage() & kTextureUsageRenderTarget))
+                return refuse(why, "XR resolve needs matching, rounded multisample and single-sample targets");
+        }
         if (a.texture == nullptr) continue;
         const Texture& t = *a.texture;
         const FormatInfo& f = t.info();
@@ -3331,6 +3338,8 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
 
 bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, BlitRect s, const Texture& dst, uint32_t dstLevel, BlitRect d, bool linear,
                 uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, BlitPlane plane) {
+    if (dst.xrRounded() && src.samples() > 1)
+        return refuse(why, "XR resolves must round the average with the fragment program");
     if (dst.xrRounded() && (!src.xrRounded() || linear))
         return refuse(why, "rounded XR blit requires an unfiltered copy from rounded XR");
     if ((src.xrConverted() || dst.xrConverted()) &&
@@ -4813,6 +4822,36 @@ bool CommandBuffer::copyPlane(const Texture& texture, render::BlitRect region, c
 
 bool CommandBuffer::blit(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
                          const render::Options& options) {
+    // RP resolves, clear-only passes and the runtime's late store action all
+    // come through here. A plain 2D resolve would leave an off-grid mean that
+    // could be sampled before the CPU ever gets the packed rows.
+    if (src.samples() > 1 && dst.xrRounded()) {
+        if (status_ > kEnqueued || !error_.empty()) return fail("cannot resolve XR after completion or error");
+        if (!src.xrRounded() || dst.samples() != 1 || src.format() != dst.format() ||
+            src.buffer() == dst.buffer() || srcLevel || dstLevel || linear || options.rotate2d ||
+            s.x || s.y || d.x || d.y || s.w != src.width() || s.h != src.height() ||
+            d.w != dst.width() || d.h != dst.height() || s.w != d.w || s.h != d.h ||
+            !(dst.usage() & kTextureUsageRenderTarget))
+            return fail("XR resolves require whole, matching targets");
+        std::string why;
+        const Program* mean = xrResolveProgram(src.samples(), dst.format(), &why);
+        if (!mean) return fail(why);
+        closePass(true);
+        if (!error_.empty()) return false;
+        RenderPass pass;
+        pass.color0 = &dst;
+        pass.store = StoreAction::kStore;
+        Draw triangle;
+        triangle.vertexCount = 3;
+        triangle.viewport = {0, 0, double(dst.width()), double(dst.height()), 0, 1};
+        Bindings fragment;
+        fragment.textures = {&src};
+        render::Options opt;
+        opt.gmem = false;
+        if (!draw(*mean, pass, triangle, {}, fragment, opt)) return fail("XR resolve rejected: " + lastSkipped_);
+        closePass(true);
+        return error_.empty();
+    }
     // A compressed texture's rows are its truth (Texture::staging): a copy reads them and writes them, and a draw that
     // samples it after one wrote copies them into the compressed layout first (freshen)
     if (src.staging() != nullptr || dst.staging() != nullptr) {
@@ -5161,6 +5200,7 @@ void CommandBuffer::closePass(bool flushCache) {
         }
         open_->dual = false;
     }
+    uint32_t shaderResolve = 0;
     if (open_->gmem && open_->bodies.size() != 0) {
         Piece ib;
         std::string why;
@@ -5188,7 +5228,10 @@ void CommandBuffer::closePass(bool flushCache) {
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
             const Texture* r = i == 0 ? open_->pass.resolve : open_->pass.more[i - 1].resolve;
-            if (t != nullptr && r != nullptr) resolving |= 1u << i;
+            if (t != nullptr && r != nullptr) {
+                resolving |= 1u << i;
+                if (r->xrRounded()) shaderResolve |= 1u << i;
+            }
         }
         const uint32_t touched = (gmemOff_ & kGmemEveryAttachment) ? ~0u : (open_->written | open_->read | open_->clears | resolving);
         const bool shared = !(gmemOff_ & kGmemNoShare) && render::gmemShare(&plan, touched);
@@ -5214,6 +5257,10 @@ void CommandBuffer::closePass(bool flushCache) {
             if (!cleared && (every || !((la == LoadAction::kDontCare || undefinedLoad) && inside))) load |= 1u << i;
             if ((every || cleared || ((open_->written >> i) & 1)) && (sa != StoreAction::kDontCare || open_->goesOn)) store |= 1u << i;
         }
+        // XR needs every sample later, even for resolve-only. Suppress
+        // just those event blits and preserve ordinary MRT resolves.
+        store |= shaderResolve;
+        resolving &= ~shaderResolve;
         // Binned only with the grid's corner at the window's: the hardware bins the binning pass's primitives on a grid from
         // the window's corner, and a pass tiled over its render area alone (gmemTiles: the corner at the area's, aligned
         // down) would give each tile the visibility of a bin somewhere else on the screen -- on the phone the low-battery
@@ -5280,6 +5327,13 @@ void CommandBuffer::closePass(bool flushCache) {
             profiled_.back().touched = uint8_t(open_->written | open_->read);
         }
     }
+    if (shaderResolve || (!open_->gmem && !flushCache && render::firstAttachment(open_->pass) &&
+                          render::firstAttachment(open_->pass)->samples() > 1)) {
+        for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
+            const Texture* r = i ? open_->pass.more[i-1].resolve : open_->pass.resolve;
+            if (r && r->xrRounded()) flushCache = true;
+        }
+    }
     const bool deferEnd = !flushCache && !open_->wroteSsbo && open_->pass.depth == nullptr && open_->pass.stencil == nullptr &&
                           open_->options.tailCcuFlush && !open_->options.tailRbDone && !open_->options.tailDepthFlush;
     if (cost_ && open_->tuneIdx < kMaxProfiled) {
@@ -5319,7 +5373,8 @@ void CommandBuffer::closePass(bool flushCache) {
         hwInited_ = false;
         ccuSysmem_ = false;
     }
-    for (uint32_t i = 0; !tiled && i < kMaxColorOutputs; i++) {
+    for (uint32_t i = 0; (!tiled || shaderResolve) && i < kMaxColorOutputs; i++) {
+        if (tiled && !((shaderResolve >> i) & 1u)) continue;
         const render::Attachment a = render::attachmentOf(done, i);
         if (a.texture == nullptr || a.resolve == nullptr) continue;
         const uint32_t w = a.texture->level(a.level).width, h = a.texture->level(a.level).height;

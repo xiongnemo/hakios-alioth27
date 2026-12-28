@@ -367,15 +367,21 @@ regions and overflow. The render test `xr_2d_clear_preserves_extended_components
 uses the packet decoder for the four clears. On A650 use `metal_xr=SystemCheck`
 to try the one-level 2D storage path. No IOSurface or display format changes.
 
-The A650 Mesa target runs the three `xr_round_` tests in
+The A650 Mesa target runs five `xr_round_` tests in
 `graphics/arcturus/validation/{compiler,render}_test.cpp`. The render test
-checks actual clear values in the GPU plane before packing. The compiler tests
-compare AIR variants, check the blend's coherent read and reject unsupported
-factors. The packet decoder covers compute and drawing in both GMEM and sysmem
-and an ordinary RGBA16F binding on the same compute pipeline.
+checks clear values in the GPU plane before packing. The compiler tests
+compare AIR variants, check coherent reads by colour slot and sample, and
+reject unsupported factors. The packet decoder covers compute and drawing
+in both GMEM and sysmem, including ordinary and XR attachments in the same
+pass. The 2x and 4x cases expect one extra draw per XR resolve and check
+that ordinary resolves still run.
+
 `metal_xr_round=SystemCheck` includes `metal_xr` and enables per-store rounding
-for that process. It defaults off. Use `metal.xr.round` on hardware to check
-the numbers after every encoder. The host decoder does not execute ir3.
+for that process. It defaults off. On hardware, use `metal.xr.round` to check
+per-encoder results and `metal.xr.mrt.resolve` to check mixed targets with
+a changing blend colour at 1x, 2x and 4x. The latter reads the result on
+the GPU before checking packed bytes. CPU packing can hide a missing round
+after averaging, and the host decoder does not execute ir3.
 
 ### A650 binary archives
 

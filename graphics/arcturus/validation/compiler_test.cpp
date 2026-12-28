@@ -3875,7 +3875,7 @@ TEST(xr_round_lowered_before_ir3_for_render_blend_and_compute) {
     auto over = compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why);
     if (!over) printf("%s\n", why.c_str());
     CHECK(over && over->stage.fbRead && over->stage.k.textures[0].fbTarget == 1);
-    x.blend.srcRgb = 14;
+    x.blend.srcRgb = 15;
     CHECK(!compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why));
     x.blend = {};
     auto copy = compileAir(kernel.data(), kernel.size(), &why, {}, true);
@@ -4027,3 +4027,115 @@ TEST(fetch_blend_and_xr_choose_the_right_fragment_in_one_queue) {
     arcturus_engine_enable_xr_round(0);
     arcturus_engine_close(device);
 }
+
+#ifdef ARCTURUS_ENGINE_MESA
+TEST(xr_round_distinguishes_mrt_slots_and_uses_the_ms_sample_for_blending) {
+    if (a6xx::kChipId != 0x06050002) return;
+    auto bc = bitcodeOf("tri_mrt_fs");
+    CHECK(!bc.empty());
+    std::string why;
+    XrWrites x;
+    x.mask = x.gamma = x.alpha = 2;
+    x.more[0].enabled = true;
+    x.more[0].srcRgb = 11;
+    x.more[0].srcAlpha = 13;
+    x.more[0].dstRgb = x.more[0].dstAlpha = 1;
+    x.constant[0] = x.constant[3] = .25f;
+    for (unsigned n : {1u, 2u, 4u}) {
+        x.samples = n;
+        auto fs = compileXrFragment(bc.data(),bc.size(),{},0,x,&why);
+        if (!fs) std::printf("XR slots: %s\n",why.c_str());
+        CHECK(fs && fs->stage.fbRead && fs->stage.numColorOutputs == 2);
+        if (!fs) continue;
+        CHECK_EQ(fs->stage.k.textures[0].fbTarget, 2u);
+        CHECK((fs->stage.k.textures[0].dim == kTexDimMS) == (n > 1));
+        CHECK((fs->stage.sampleIdRegid != a6xx::kRegidNone) == (n > 1));
+        XrWrites both = x;
+        both.mask |= 1u;
+        both.blend.enabled = true;
+        both.blend.srcRgb = 10;
+        both.blend.dstRgb = both.blend.dstAlpha = 1;
+        auto two = compileXrFragment(bc.data(),bc.size(),{},0,both,&why);
+        CHECK(two && two->stage.fbRead && two->stage.k.textures[0].fbTarget + two->stage.k.textures[1].fbTarget == 3);
+    }
+    x.mask = 4;
+    CHECK(!compileXrFragment(bc.data(),bc.size(),{},0,x,&why));
+    x.mask = 2;
+    x.more[0].srcRgb = 15;
+    CHECK(!compileXrFragment(bc.data(),bc.size(),{},0,x,&why));
+    for (unsigned n : {2u,4u}) for (unsigned fmt = 552; fmt <= 555; ++fmt) {
+        auto* p = xrResolveProgram(n,PixelFormat(fmt),&why);
+        if (!p) std::printf("XR reduce: %s\n",why.c_str());
+        CHECK(p && p->samples==1 && !p->fs.fbRead && p->fs.numColorOutputs==1 && p->fs.k.textures[0].dim==kTexDimMS);
+        CHECK(p && p == xrResolveProgram(n,PixelFormat(fmt),&why));
+    }
+    CHECK(!xrResolveProgram(1,PixelFormat(552),&why));
+    CHECK(!xrResolveProgram(4,PixelFormat(70),&why));
+}
+
+TEST(xr_round_mrt_msaa_reduces_the_right_attachments_in_both_routes) {
+    if (a6xx::kChipId != 0x06050002) return;
+    auto* d = arcturus_engine_open_fake();
+    arcturus_engine_device_set_xr(d,1);
+    auto* q = arcturus_engine_queue_new(d);
+    const auto vs = bitcodeOf("tri_flat_vs"), fs = bitcodeOf("tri_mrt_fs");
+    CHECK(!vs.empty() && !fs.empty());
+    uint64_t oldBytes = 0, newBytes = 0;
+    arcturus_engine_enable_xr_round(0);
+    CHECK_EQ(arcturus_engine_device_texture_plan_bytes(d,4,555,256,256,1,1,4,4,&oldBytes),0);
+    arcturus_engine_enable_xr_round(1);
+    CHECK_EQ(arcturus_engine_device_texture_plan_bytes(d,4,555,256,256,1,1,4,4,&newBytes),0);
+    CHECK_EQ(newBytes, 2*oldBytes);
+    for (unsigned n : {1u,2u,4u}) for (bool tiled : {false,true}) for (unsigned fmt0 : {70u,552u}) {
+        auto* p = arcturus_engine_program_new_bitcode(vs.data(),vs.size(),fs.data(),fs.size(),fmt0);
+        CHECK(p);
+        if (!p) continue;
+        arcturus_engine_program_set_samples(p,n);
+        arcturus_engine_program_set_blend(p,1,0,0,1,1,1,1,12);
+        arcturus_engine_program_set_blend_at(p,1,1,0,0,11,1,14,1,15);
+        auto* cb = arcturus_engine_cb_new(q);
+        arcturus_engine_cb_set_gmem(cb,tiled);
+        arcturus_engine_cb_set_gmem_min_draws(cb,0);
+        arcturus_engine_render_pass pass{};
+        auto make = [&](unsigned fmt) {
+            return n == 1 ? arcturus_engine_texture_new(d,2,fmt,256,256,5) :
+                            arcturus_engine_texture_new_multisample(d,fmt,256,256,n,4);
+        };
+        pass.color0 = make(fmt0);
+        pass.more[0].texture = make(555);
+        pass.load_action = pass.more[0].load_action = 2;
+        pass.store_action = 1;
+        pass.more[0].store_action = n == 1;
+        CHECK(pass.color0 && pass.more[0].texture);
+        if (n > 1) {
+            pass.resolve[0] = arcturus_engine_texture_new(d,2,fmt0,256,256,5);
+            pass.resolve[1] = arcturus_engine_texture_new(d,2,555,256,256,5);
+            CHECK(pass.resolve[0] && pass.resolve[1]);
+        }
+        for (float factor : {.25f,.5f}) {
+            pass.blend_color[0] = pass.blend_color[3] = factor;
+            int rc = arcturus_engine_cb_draw(cb,p,&pass,nullptr,nullptr,3,0,3,1,nullptr,nullptr,0,nullptr,nullptr,0);
+            CHECK_EQ(rc,0);
+            if (rc) std::printf("XR MRT draw: %s\n",arcturus_engine_error());
+            pass.load_action = pass.more[0].load_action = 1;
+        }
+        arcturus_engine_program_free(p);
+        arcturus_engine_cb_commit(cb,nullptr,nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+        if (*arcturus_engine_cb_error(cb)) std::printf("XR MRT packet %u %s %u: %s\n",n,tiled?"gmem":"sysmem",fmt0,arcturus_engine_cb_error(cb));
+        unsigned passes=0, draws=0, dispatches=0, copies=0, clears=0, tiles=0;
+        arcturus_engine_cb_counts(cb,&passes,&draws,&dispatches,&copies,&clears);
+        CHECK_EQ(draws, 2u + (n == 1 ? 0u : fmt0 == 70 ? 1u : 2u));
+        CHECK_EQ(copies, !tiled && n>1 && fmt0 == 70 ? 1u : 0u);
+        arcturus_engine_cb_gmem_counts(cb,&tiles,nullptr);
+        CHECK_EQ(tiles, tiled ? 1u : 0u);
+        arcturus_engine_cb_free(cb);
+        for (auto* t : {pass.color0,pass.more[0].texture,pass.resolve[0],pass.resolve[1]})
+            if (t) arcturus_engine_texture_free(t);
+    }
+    arcturus_engine_queue_free(q);
+    arcturus_engine_enable_xr_round(0);
+    arcturus_engine_close(d);
+}
+#endif

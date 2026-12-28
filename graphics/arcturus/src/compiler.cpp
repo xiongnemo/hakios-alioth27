@@ -125,6 +125,10 @@ std::unique_ptr<CompiledKernel> compileXrKernel(const void*, size_t, const Funct
 }
 
 bool hasCompiler() { return false; }
+const Program* xrResolveProgram(uint32_t, PixelFormat, std::string* why) {
+    if (why) *why = "an XR resolve needs the Mesa compiler";
+    return nullptr;
+}
 const Program* depthReductionProgram(uint32_t, bool, std::string* why) {
     *why = "a Min/Max depth resolve needs the Mesa compiler";
     return nullptr;
@@ -1371,14 +1375,20 @@ static nir_def* xrCode(nir_builder* b, nir_def* v, bool gamma, bool alpha) {
 }
 
 // RB blend would run *after* the rounding. Replace it with the same
-// operation in the fragment stage using the coherent [[color(0)]] path.
+// operation in the fragment stage using the coherent [[color(i)]] path.
 // The existing draw code still owns the write mask and overlap ordering.
-static nir_def* xrBlend(nir_builder* b, const ColorBlend& m, unsigned lane, nir_def* src, nir_def* dst, nir_def* sa, nir_def* da) {
+static nir_def* xrBlend(nir_builder* b, const ColorBlend& m, const float constant[4], unsigned lane,
+                        nir_def* src, nir_def* dst, nir_def* sa, nir_def* da) {
     const unsigned op = lane == 3 ? m.alphaOp : m.rgbOp;
     if (op == 3) return nir_fmin(b, src, dst);
     if (op == 4) return nir_fmax(b, src, dst);
     auto factor = [&](unsigned f) {
         if (f < 2) return nir_imm_float(b, float(f));
+        if (f == 10) return lane == 3 ? nir_imm_float(b, 1) : nir_fmin(b, sa, nir_fsub(b, nir_imm_float(b, 1), da));
+        if (f >= 11) {
+            nir_def* term = nir_imm_float(b, constant[f >= 13 ? 3 : lane]);
+            return (f & 1) ? term : nir_fsub(b, nir_imm_float(b, 1), term);
+        }
         nir_def* a[] = {src, sa, dst, da};
         nir_def* term = a[(f >> 1) - 1];
         return (f & 1) ? nir_fsub(b, nir_imm_float(b, 1), term) : term;
@@ -1400,7 +1410,7 @@ static bool xrStore(nir_builder* b, nir_intrinsic_instr* in, void* data) {
     auto& lower = *static_cast<XrLower*>(data);
     const XrWrites& writes = lower.writes;
     nir_src* value;
-    uint32_t bit;
+    uint32_t bit, slot = 0;
     auto reject = [&]() { lower.unsupported = true; return false; };
     if (b->shader->info.stage == MESA_SHADER_COMPUTE && in->intrinsic == nir_intrinsic_image_store) {
         if (!nir_src_is_const(in->src[0])) return reject();
@@ -1413,10 +1423,12 @@ static bool xrStore(nir_builder* b, nir_intrinsic_instr* in, void* data) {
     } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT && in->intrinsic == nir_intrinsic_store_deref) {
         auto* d = nir_src_as_deref(in->src[0]);
         if (d->deref_type != nir_deref_type_var || d->var->data.mode != nir_var_shader_out ||
-            d->var->data.location != FRAG_RESULT_DATA0) return false;
+            d->var->data.location < FRAG_RESULT_DATA0) return false;
+        slot = d->var->data.location - FRAG_RESULT_DATA0;
+        if (slot >= kMaxColorOutputs || !(writes.mask & (1u << slot))) return false;
         if (d->var->data.index != 0 || d->var->data.location_frac || nir_intrinsic_write_mask(in) != 15 ||
             !glsl_type_is_float_16_32_64(d->var->type)) return reject();
-        bit = 1;
+        bit = 1u << slot;
         value = &in->src[1];
     } else return false;
     nir_def* v = value->ssa;
@@ -1424,15 +1436,16 @@ static bool xrStore(nir_builder* b, nir_intrinsic_instr* in, void* data) {
     b->cursor = nir_before_instr(&in->instr);
     nir_def* src = v->bit_size == 16 ? nir_f2f32(b, v) : v;
     nir_def* dst = nullptr;
-    if (writes.blend.enabled) {
+    const auto& blend = writes.at(slot);
+    if (blend.enabled) {
         _nir_load_output_indices opts{};
         opts.dest_type = nir_type_float32;
-        opts.io_semantics.location = FRAG_RESULT_DATA0;
+        opts.io_semantics.location = FRAG_RESULT_DATA0 + slot;
         opts.io_semantics.num_slots = 1;
         opts.io_semantics.fb_fetch_output = true;
         opts.io_semantics.fb_fetch_output_coherent = true;
         dst = _nir_build_load_output(b, 4, 32, nir_imm_int(b, 0), opts);
-        b->shader->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+        b->shader->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + slot);
         b->shader->info.fs.uses_fbfetch_output = true;
         b->shader->info.fs.fbfetch_coherent = true;
     }
@@ -1442,7 +1455,7 @@ static bool xrStore(nir_builder* b, nir_intrinsic_instr* in, void* data) {
         nir_def* x = nir_channel(b, src, c);
         if (dst) {
             nir_def* da = alpha ? nir_channel(b, dst, 3) : nir_imm_float(b, 1);
-            x = xrBlend(b, writes.blend, c, x, nir_channel(b, dst, c), nir_channel(b, src, 3), da);
+            x = xrBlend(b, blend, writes.constant, c, x, nir_channel(b, dst, c), nir_channel(b, src, 3), da);
         }
         pixel[c] = c == 3 && !alpha ? nir_imm_float(b, 1) : xrCode(b, x, c != 3 && (writes.gamma & bit), c == 3);
     }
@@ -1453,10 +1466,13 @@ static bool xrStore(nir_builder* b, nir_intrinsic_instr* in, void* data) {
 }
 
 static bool lowerXr(nir_shader* nir, const XrWrites& writes, std::string* why) {
-    const ColorBlend& m = writes.blend;
-    if (m.enabled && (nir->info.stage != MESA_SHADER_FRAGMENT || m.rgbOp > 4 || m.alphaOp > 4 ||
-                      m.srcRgb > 9 || m.dstRgb > 9 || m.srcAlpha > 9 || m.dstAlpha > 9))
-        return refuse(why, "XR writes: unsupported blend operation or factor");
+    for (unsigned slot = 0; slot < kMaxColorOutputs; ++slot) {
+        const ColorBlend& m = writes.at(slot);
+        if (m.enabled && nir->info.stage != MESA_SHADER_FRAGMENT) return refuse(why, "XR blend outside fragment stage");
+        if (m.enabled && ((writes.mask >> slot) & 1u) && (m.rgbOp > 4 || m.alphaOp > 4 ||
+            m.srcRgb > 14 || m.dstRgb > 14 || m.srcAlpha > 14 || m.dstAlpha > 14))
+            return refuse(why, "XR writes: unsupported blend operation or factor");
+    }
     XrLower lower{writes};
     nir_shader_intrinsics_pass(nir, xrStore, nir_metadata_control_flow, &lower);
     if (lower.unsupported || !writes.mask || lower.changed != writes.mask)
@@ -3473,7 +3489,8 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
 // two private stages directly so a resolve never needs an app library, a call to
 // MTLCompilerService, a CPU mapping or an extra submission. Use the same ir3 path,
 // texture table, late-Z export and linker as a client draw.
-std::shared_ptr<CompiledStage> depthReductionStage(bool vertex, uint32_t samples, bool maximum, std::string* why) {
+std::shared_ptr<CompiledStage> depthReductionStage(bool vertex, uint32_t samples, bool maximum, std::string* why,
+                                                    const XrWrites* xr = nullptr) {
     ir3_compiler* compiler = theCompiler();
     if (!compiler) {
         refuse(why, kNoCompiler);
@@ -3482,9 +3499,9 @@ std::shared_ptr<CompiledStage> depthReductionStage(bool vertex, uint32_t samples
     Translation t;
     nir_builder b = nir_builder_init_simple_shader(vertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
                                                   ir3_get_compiler_options(compiler), "depth_%s_%u",
-                                                  vertex ? "triangle" : maximum ? "max" : "min", samples);
+                                                  vertex ? "triangle" : xr ? "xr_mean" : maximum ? "max" : "min", samples);
     t.mem = t.nir = b.shader;
-    nir_variable* result = nir_variable_create(t.nir, nir_var_shader_out, vertex ? glsl_vec4_type() : glsl_float_type(), "result");
+    nir_variable* result = nir_variable_create(t.nir, nir_var_shader_out, vertex || xr ? glsl_vec4_type() : glsl_float_type(), "result");
     result->data.driver_location = t.nir->num_outputs++;
     if (vertex) {
         // (-1,-1), (3,-1), (-1,3). The interpolated depth is never the answer.
@@ -3497,14 +3514,14 @@ std::shared_ptr<CompiledStage> depthReductionStage(bool vertex, uint32_t samples
         nir_def* y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), high, low);
         nir_store_var(&b, result, nir_vec4(&b, x, y, nir_imm_float(&b, 0), nir_imm_float(&b, 1)), 0xf);
     } else {
-        result->data.location = FRAG_RESULT_DEPTH;
-        t.nir->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DEPTH);
-        t.nir->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+        result->data.location = xr ? FRAG_RESULT_DATA0 : FRAG_RESULT_DEPTH;
+        t.nir->info.outputs_written = BITFIELD64_BIT(result->data.location);
+        if (!xr) t.nir->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
         t.nir->info.fs.origin_upper_left = true;
         BITSET_SET(t.nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
         BITSET_SET(t.nir->info.textures_used, 0);
         nir_def* xy = nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
-        nir_def* depth = nullptr;
+        nir_def* value = nullptr;
         for (unsigned i = 0; i < samples; ++i) {
             nir_tex_instr* tx = nir_tex_instr_create(t.nir, 2);
             tx->op = nir_texop_txf_ms;
@@ -3515,16 +3532,22 @@ std::shared_ptr<CompiledStage> depthReductionStage(bool vertex, uint32_t samples
             tx->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_imm_int(&b, i));
             nir_def_init(&tx->instr, &tx->def, 4, 32);
             nir_builder_instr_insert(&b, &tx->instr);
-            nir_def* z = nir_channel(&b, &tx->def, 0);
-            depth = !depth ? z : maximum ? nir_fmax(&b, depth, z) : nir_fmin(&b, depth, z);
+            if (xr) {
+                // The MS image contains linear, already rounded samples.
+                value = value ? nir_fadd(&b, value, &tx->def) : &tx->def;
+            } else {
+                nir_def* z = nir_channel(&b, &tx->def, 0);
+                value = !value ? z : maximum ? nir_fmax(&b, value, z) : nir_fmin(&b, value, z);
+            }
         }
-        nir_store_var(&b, result, depth, 1);
+        if (xr) value = nir_fmul_imm(&b, value, 1.f / samples);
+        nir_store_var(&b, result, value, xr ? 15 : 1);
     }
     auto out = std::make_shared<CompiledStage>();
     out->writesMemory = false;
     uint32_t highestSampler = 0;
     if (!walkTextures(t.nir, out->stage.k, &highestSampler, why, t.info)) return nullptr;
-    if (!compileVariant(t, PassOrder::kGraphics, why)) return nullptr;
+    if (!compileVariant(t, PassOrder::kGraphics, why, xr)) return nullptr;
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why) || !fillStage(t, OutputClasses{}, out->stage, why)) return nullptr;
     return out;
@@ -3647,6 +3670,39 @@ bool linkVaryingNames(const CompiledStage& vs, const CompiledStage& fs, Stage& l
     return true;
 }
 }  // namespace
+
+// Reuse the depth reducer's triangle and multisample reads. A colour
+// resolve averages all lanes in linear float32, then runs xrStore once.
+// Keep private programs out of the application's stage and archive keys.
+const Program* xrResolveProgram(uint32_t samples, PixelFormat format, std::string* why) {
+    const unsigned fmt = unsigned(format);
+    if ((samples != 2 && samples != 4) || fmt < 552 || fmt > 555) {
+        refuse(why, "XR resolve needs two or four samples of a public XR format");
+        return nullptr;
+    }
+    struct Builtin {
+        std::once_flag once;
+        std::unique_ptr<CompiledProgram> program;
+        std::string error;
+    };
+    static Builtin builtins[2][4];
+    Builtin& entry = builtins[samples == 4][fmt - 552];
+    std::call_once(entry.once, [&] {
+        auto vs = depthReductionStage(true, samples, false, &entry.error);
+        if (!vs) return;
+        XrWrites writes;
+        writes.mask = 1;
+        writes.gamma = fmt & 1;
+        writes.alpha = fmt < 554;
+        auto fs = depthReductionStage(false, samples, false, &entry.error, &writes);
+        if (fs) entry.program = linkProgram(vs, fs, format, &entry.error);
+    });
+    if (!entry.program) {
+        refuse(why, entry.error);
+        return nullptr;
+    }
+    return &entry.program->program;
+}
 
 const Program* depthReductionProgram(uint32_t samples, bool maximum, std::string* why) {
     if (samples != 2 && samples != 4) {
@@ -3895,7 +3951,11 @@ bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::v
 std::unique_ptr<CompiledStage> compileXrFragment(const void* bc, size_t size, const FunctionConstants& constants,
                                                   uint32_t iboBase, const XrWrites& writes, std::string* why) {
     Phases timer;
-    return compileStageOnce(timer, bc, size, why, constants, iboBase, nullptr, 1, nullptr, 0, &writes);
+    if (writes.samples != 1 && writes.samples != 2 && writes.samples != 4) {
+        refuse(why, "XR writes require one, two or four samples");
+        return nullptr;
+    }
+    return compileStageOnce(timer, bc, size, why, constants, iboBase, nullptr, writes.samples, nullptr, 0, &writes);
 }
 
 std::unique_ptr<CompiledKernel> compileXrKernel(const void* bc, size_t size, const FunctionConstants& constants,

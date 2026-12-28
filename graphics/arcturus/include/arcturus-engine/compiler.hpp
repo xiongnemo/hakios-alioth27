@@ -188,8 +188,14 @@ using FunctionConstants = std::vector<FunctionConstant>;
 // Never cache these variants under the AIR-only key.
 struct XrWrites {
     uint32_t mask = 0, gamma = 0, alpha = 0;
-    ColorBlend blend{};
+    ColorBlend blend{}, more[kMaxColorOutputs - 1]{};
+    uint32_t samples = 1;
+    float constant[4] = {};
+
+    const ColorBlend& at(unsigned slot) const { return slot ? more[slot - 1] : blend; }
 };
+// A private post-pass draw reads the stored samples and writes a rounded XR pixel.
+const Program* xrResolveProgram(uint32_t samples, PixelFormat, std::string* why);
 std::unique_ptr<CompiledStage> compileXrFragment(const void*, size_t, const FunctionConstants&, uint32_t iboBase, const XrWrites&, std::string*);
 std::unique_ptr<CompiledKernel> compileXrKernel(const void*, size_t, const FunctionConstants&, const XrWrites&, std::string*);
 

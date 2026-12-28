@@ -190,11 +190,15 @@ struct XrVariant {
     XrVariant(const void* src, size_t size, FunctionConstants fc)
         : bytes(static_cast<const uint8_t*>(src), static_cast<const uint8_t*>(src) + size), constants(std::move(fc)) {}
     bool matches(const XrWrites& x) const {
-        const ColorBlend& a = key.blend;
-        const ColorBlend& b = x.blend;
-        return target && key.mask == x.mask && key.gamma == x.gamma && key.alpha == x.alpha &&
-               a.enabled == b.enabled && a.writeMask == b.writeMask && a.rgbOp == b.rgbOp && a.alphaOp == b.alphaOp &&
-               a.srcRgb == b.srcRgb && a.dstRgb == b.dstRgb && a.srcAlpha == b.srcAlpha && a.dstAlpha == b.dstAlpha;
+        if (!target || key.mask != x.mask || key.gamma != x.gamma || key.alpha != x.alpha || key.samples != x.samples ||
+            std::memcmp(key.constant, x.constant, sizeof(x.constant))) return false;
+        for (unsigned slot = 0; slot < kMaxColorOutputs; ++slot) {
+            const ColorBlend& a = key.at(slot);
+            const ColorBlend& b = x.at(slot);
+            if (a.enabled != b.enabled || a.writeMask != b.writeMask || a.rgbOp != b.rgbOp || a.alphaOp != b.alphaOp ||
+                a.srcRgb != b.srcRgb || a.dstRgb != b.dstRgb || a.srcAlpha != b.srcAlpha || a.dstAlpha != b.dstAlpha) return false;
+        }
+        return true;
     }
 };
 
@@ -841,6 +845,9 @@ arcturus_engine_texture* arcturus_engine_texture_new_multisample(arcturus_engine
     desc.samples = samples;
     desc.usage = usage;
     desc.msStencilLinear = d && d->msStencilLinear;
+#ifdef ARCTURUS_ENGINE_MESA
+    desc.xrConvert = desc.xrRound = d && d->xrConvert && xrPerWrite.load() && pixelFormat >= 552 && pixelFormat <= 555;
+#endif
     if (pixelFormat == kMetalStencil8) return newStencil8(d, desc);
     desc.msDepthPitch = arcturus_engine_device_apple3(d);
     std::string why;
@@ -1083,6 +1090,10 @@ int arcturus_engine_device_texture_plan_bytes(const arcturus_engine_device* devi
     d.allowBlock3D = arcturus_engine_device_apple3(device);
     d.xrConvert = device && device->xrConvert && type == unsigned(TextureType::k2D) && levels == 1 &&
                   samples == 1 && pixelFormat >= 552 && pixelFormat <= 555;
+#ifdef ARCTURUS_ENGINE_MESA
+    if (device && device->xrConvert && xrPerWrite.load() && pixelFormat >= 552 && pixelFormat <= 555 &&
+        type == unsigned(TextureType::k2DMultisample)) d.xrConvert = d.xrRound = true;
+#endif
     d.mipLevels = levels;
     d.samples = samples;
     d.usage = usage;
@@ -1921,7 +1932,10 @@ static arcturus_engine_program* compileProgram(const void* vsBitcode, size_t vsS
         return nullptr;
     }
     auto* p = programOf(std::move(vs), std::move(fs), colorPixelFormat);
-    if (p && plainFragment && xrPerWrite.load() && colorPixelFormat >= 552 && colorPixelFormat <= 555)
+    // Only slot zero's format is known here. A fragment with other
+    // outputs may later be bound to an XR target at any of those slots.
+    if (p && plainFragment && xrPerWrite.load() &&
+        ((colorPixelFormat >= 552 && colorPixelFormat <= 555) || p->program->program.fs.numColorOutputs > 1))
         p->xr = std::make_shared<XrVariant<CompiledProgram>>(fsBitcode, fsSize, constantsOf(fsConstants, fsCount));
     return p;
 }
@@ -2679,23 +2693,40 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         };
         if (writesImage(vsb, selected->vs.k) || writesImage(fsb, selected->fs.k))
             return refuseXr(cb, "XR image stores in a render stage");
-        for (const auto& a : rp.more) if (a.texture && a.texture->xrRounded()) return refuseXr(cb, "XR at color index above zero");
-        if (rp.color0 && rp.color0->xrRounded()) {
-            if (!p->xr || p->color != unsigned(rp.color0->format()) || selected->samples != 1 || selected->fs.dualSrcBlend)
-                return refuseXr(cb, "XR writes require a matching single-sample AIR render pipeline");
-            for (const auto& a : rp.more) if (a.texture) return refuseXr(cb, "XR with multiple render targets");
-            XrWrites writes;
-            noteXr(writes, 0, rp.color0);
+        XrWrites writes;
+        const unsigned outputs = arcturus_engine_program_color_writes(p);
+        for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
+            if ((outputs >> i) & 1u) noteXr(writes, i, i ? rp.more[i-1].texture : rp.color0);
+        }
+        if (writes.mask) {
+            if (!p->xr || (rp.color0 && p->color != unsigned(rp.color0->format())) || selected->fs.dualSrcBlend || selected->patch)
+                return refuseXr(cb, "XR writes require a matching single-source AIR render pipeline");
+            writes.samples = selected->samples;
             writes.blend = selected->blend;
+            for (uint32_t i = 1; i < kMaxColorOutputs; ++i) writes.more[i-1] = selected->moreBlend[i-1];
+            for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
+                const auto& m = writes.at(i);
+                if (((writes.mask >> i) & 1u) && m.enabled &&
+                    (m.srcRgb >= 11 || m.dstRgb >= 11 || m.srcAlpha >= 11 || m.dstAlpha >= 11)) {
+                    for (unsigned c = 0; c < 4; ++c) writes.constant[c] = d.blendColor[c];
+                }
+            }
             auto& v = *p->xr;
             std::lock_guard<std::mutex> guard(v.mu);
             if (!v.matches(writes)) {
                 std::string why;
                 auto fs = compileXrFragment(v.bytes.data(), v.bytes.size(), v.constants, selected->fsIboBase, writes, &why);
                 if (!fs) return refuseXr(cb, why);
-                auto next = linkProgram(p->program->vs, std::move(fs), rp.color0->format(), &why);
+                auto next = linkProgram(p->program->vs, std::move(fs), PixelFormat(p->color), &why);
                 if (!next) return refuseXr(cb, why);
-                next->program.blend.writeMask = selected->blend.writeMask;
+                next->program.samples = selected->samples;
+                // Only the XR attachments blend in the shader. Keep the
+                // other RB state, and every attachment's write mask.
+                for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
+                    ColorBlend& out = i ? next->program.moreBlend[i-1] : next->program.blend;
+                    out = writes.at(i);
+                    if ((writes.mask >> i) & 1u) out.enabled = false;
+                }
                 next->program.vertexDescriptor = selected->vertexDescriptor;
                 v.target = std::move(next);
                 v.key = writes;
