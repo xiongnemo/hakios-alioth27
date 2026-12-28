@@ -270,6 +270,8 @@ uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture *textur
 unsigned arcturus_engine_texture_iosurface(arcturus_engine_texture *texture);   /* its IOSurface's ID, 0 for a texture of its own */
 /* what an argument buffer holds for TEXTURE or SAMPLER (MTLTexture/MTLSamplerState.gpuResourceID): never 0, and found
  * again by a draw or dispatch reading the argument buffer while the object lives. A buffer's is its GPU address. */
+void arcturus_engine_texture_colour_tag(arcturus_engine_texture *texture, unsigned tag);
+void arcturus_engine_cb_enable_colour_log(arcturus_engine_cb *cb, unsigned width, unsigned height);
 uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture *texture);
 uint64_t arcturus_engine_sampler_resource_id(arcturus_engine_sampler *sampler);
 void arcturus_engine_texture_free(arcturus_engine_texture *texture);

@@ -3667,7 +3667,7 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 // The process must be named explicitly. Reserve a bounded number of
 // single-line writes across its command queues, without a GPU round trip.
 static struct {
-	unsigned width, height, draws, minUs, limit, spec, summary, cost;
+	unsigned width, height, draws, minUs, limit, spec, summary, cost, colour;
 	double after;
 } hm_passlog;
 static unsigned hm_passlog_written;
@@ -3699,6 +3699,8 @@ hm_passlog_active(void)
 		hm_passlog.summary = hm_passlog_number("metal_passlog_summary=", 0, 1);
 		hm_passlog.cost = hm_passlog_number("metal_passlog_cost=", 0, 1);
 		hm_passlog.spec = hm_passlog_number("metal_passlog_spec=", 0, 1);
+		hm_passlog.colour = hm_passlog_number("metal_passlog_colour=", 0, 1);
+		if (hm_passlog.colour && (hm_passlog.summary || hm_passlog.cost)) return;
 		if (hm_passlog.summary && (hm_passlog.width || hm_passlog.draws || hm_passlog.spec || hm_passlog.cost)) {
 			hm_print("joblog: incompatible size, draw count, spec filter or cost ranking\n");
 			return;
@@ -7270,6 +7272,30 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 			}
 		}
 	}
+	/* Read only whitelisted strings, never dump arbitrary attachment data. */
+	static BOOL colourImport;
+	static dispatch_once_t colourOnce;
+	dispatch_once(&colourOnce, ^{
+		char list[256];
+		colourImport = getprogname() && hm_boot_arg_value("metal_passlog=", list, sizeof(list)) &&
+		    strlen(list) < sizeof(list) - 1 && hm_listed(list, getprogname()) &&
+		    hm_passlog_number("metal_passlog_colour=", 0, 1) == 1;
+	});
+	if (colourImport && surface && texture) {
+		CFTypeRef v = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceColorSpace"));
+		unsigned tag = 1;  /* queried, no value */
+		if (v) {
+			tag = 2;  /* unknown or not a string */
+			if (CFGetTypeID(v) == CFStringGetTypeID()) {
+				if (CFEqual(v, CFSTR("kCGColorSpaceSRGB"))) tag = 3;
+				else if (CFEqual(v, CFSTR("kCGColorSpaceDisplayP3"))) tag = 4;
+				else if (CFEqual(v, CFSTR("kCGColorSpaceExtendedLinearSRGB"))) tag = 5;
+				else if (CFEqual(v, CFSTR("kCGColorSpaceExtendedLinearDisplayP3"))) tag = 6;
+			}
+			CFRelease(v);
+		}
+		arcturus_engine_texture_colour_tag(texture, tag);
+	}
 	t = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
 	[t hakiosSetIOSurface:surface plane:plane];
 	return t;
@@ -9141,6 +9167,7 @@ hm_touch_lat_on(void)
 		if (hm_passlog_active()) {
 			if (hm_passlog.summary) arcturus_engine_cb_enable_job_log(_cb);
 			else if (hm_passlog.cost) arcturus_engine_cb_enable_pass_cost_log(_cb, hm_passlog.width, hm_passlog.height);
+			else if (hm_passlog.colour) arcturus_engine_cb_enable_colour_log(_cb, hm_passlog.width, hm_passlog.height);
 			else arcturus_engine_cb_enable_pass_log(_cb, hm_passlog.width, hm_passlog.height);
 		}
 		/* The draw threshold selects passes only after GMEM has been enabled. */

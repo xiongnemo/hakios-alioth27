@@ -5088,7 +5088,30 @@ void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pas
     }
     if (name[i]) entry.name[i - 1] = '~';
     if (ranked) ranked->draw = entry;
-    else logDraws_.push_back(entry);
+    else {
+        logDraws_.push_back(entry);
+        if (!logColour_) return;
+        ColourDraw item{};
+        auto view = [&](const Texture* t, unsigned slot) {
+            if (!t) return ColourView{};
+            // The same surface may be imported twice. Log only an ordinal
+            // within the submission. A different view may use different bytes.
+            bool external = t->surface() != 0;
+            const auto k = std::make_pair(external, external ? uint64_t(t->surface()) : t->buffer()->gpuAddress());
+            auto it = std::find(backings_.begin(), backings_.end(), k);
+            uint32_t index = uint32_t(it - backings_.begin());
+            if (it == backings_.end()) backings_.push_back(k);
+            return ColourView{t->resourceId(), index + 1, uint32_t(t->format()), t->width(), t->height(), slot,
+                              t->logColourTag(), external};
+        };
+        item.out = view(pass.color0, pass.level);
+        for (uint32_t i = 0; i < program.fs.k.numTextureSlots && i < kMaxDrawTextureSlots && i < fs.textures.size(); ++i) {
+            const auto& k = program.fs.k.textures[i];
+            if (k.kind != kTexSampled || k.fbTarget || k.isNull || !fs.textures[i] || ((fs.nullMask >> i) & 1)) continue;
+            if (item.sampled++ == 0) item.in = view(fs.textures[i], i);
+        }
+        colours_.push_back(item);
+    }
 }
 
 // the open pass's tail: what puts its colour and depth in memory, before anything else is recorded or the buffer runs

@@ -283,6 +283,7 @@ public:
     void setProfileDraws(bool on) { profileDraws_ = on; }
     // The pass log lists programs without adding per-draw idle waits.
     // Start before recording, read after successful completion.
+    void enableColourLog(uint32_t width, uint32_t height) { enablePassLog(width, height); logColour_ = true; }
     void enablePassLog(uint32_t width, uint32_t height, bool summary = false, bool cost = false);
     void logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const char*, void*), void* context) const;
     std::vector<DrawTime> drawTimes() const;
@@ -420,6 +421,16 @@ private:
         unsigned load = 0, store = 0, clear = 0, resolve = 0;
         bool binned = false, conditional = false, continued = false;
     };
+    bool logColour_ = false;
+    struct ColourView {
+        uint64_t id = 0;
+        uint32_t alias = 0, format = 0, width = 0, height = 0, slot = 0;
+        uint8_t tag = 0;
+        bool surface = false;
+    };
+    struct ColourDraw { ColourView out, in; unsigned sampled = 0; };
+    std::vector<ColourDraw> colours_;    // same order as logDraws_ when enabled
+    std::vector<std::pair<bool, uint64_t>> backings_;
     bool logCost_ = false;
     std::vector<PassCost> logCosts_;
     void recordPassDraw(const Program&, const RenderPass&, const Draw&, const Bindings&, const Bindings&);

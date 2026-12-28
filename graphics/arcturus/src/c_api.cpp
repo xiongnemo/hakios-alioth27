@@ -1126,6 +1126,15 @@ int arcturus_engine_device_texture_plan_bytes(const arcturus_engine_device* devi
 uint64_t arcturus_engine_texture_allocated_bytes(arcturus_engine_texture* t) { return t->texture->buffer()->length(); }
 
 unsigned arcturus_engine_texture_iosurface(arcturus_engine_texture* t) { return t->texture->surface(); }
+void arcturus_engine_texture_colour_tag(arcturus_engine_texture* t, unsigned tag) {
+    if (t && t->texture) t->texture->logColourTag(uint8_t(tag));
+}
+
+void arcturus_engine_cb_enable_colour_log(arcturus_engine_cb* cb, unsigned width, unsigned height) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, width, height] { cb->cb->enableColourLog(width, height); });
+    cb->cb->enableColourLog(width, height);
+}
+
 uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture* t) { return t->texture->resourceId(); }
 uint64_t arcturus_engine_sampler_resource_id(arcturus_engine_sampler* s) { return s->sampler.id; }
 

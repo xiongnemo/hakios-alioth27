@@ -3628,6 +3628,43 @@ Sampler nearestClamp() {
 }
 }  // namespace
 
+TEST(colour_trace_pairs_two_passes_without_logging_addresses_or_changing_commands) {
+    Rig r;
+    auto t = target(r), u = target(r), s = target(r, 8, 8, kTextureUsageRead);
+    Sampler sampler = nearestClamp();
+    Bindings fs;
+    fs.textures = {s.get()};
+    fs.samplers = {&sampler};
+    s->logColourTag(4);
+    size_t words = 0;
+    for (int run = 0; run < 2; ++run) {
+        auto cb = r.queue->commandBuffer();
+        if (run) cb->enableColourLog(64, 64);
+        else cb->enablePassLog(64, 64);
+        for (auto target : {t.get(), u.get()}) {
+            RenderPass p;
+            p.color0 = target;
+            CHECK(cb->draw(texProgram(), p, wholeDraw(6), Bindings{}, fs));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        if (!run) words = cb->streamWords();
+        CHECK_EQ(words, cb->streamWords());
+        std::vector<std::string> lines;
+        cb->logPasses(0, 0, [](const char* text, void* out) {
+            static_cast<std::vector<std::string>*>(out)->emplace_back(text);
+            return 1;
+        }, &lines);
+        CHECK_EQ(lines.size(), size_t(2));
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string tag = " n1 t0=#" + std::to_string(s->resourceId()) + "B2:" +
+                                    std::to_string(uint32_t(s->format())) + ":4:8x8]";
+            CHECK_EQ(lines[i].find(tag) != std::string::npos, run != 0);
+            if (run) CHECK(lines[i].find(i == 0 ? "B1:" : "B3:") != std::string::npos);
+        }
+    }
+}
+
 // The cost trace counts even draws beyond the ordinary log's 16/128 limits.
 // Only the three heaviest rectangles are listed. Ties stay in submission order.
 TEST(pass_cost_ranks_late_draws_without_changing_streams_or_waits) {

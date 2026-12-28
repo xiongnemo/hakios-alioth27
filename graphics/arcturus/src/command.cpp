@@ -770,6 +770,18 @@ void CommandBuffer::logPasses(uint32_t minUs, uint32_t draws, int (*emit)(const 
             if (d.pass != i) continue;
             char label[192];
             int len = snprintf(label, sizeof(label), " %u:%s/%uw/%uv/%ux%u", d.index, d.name, d.fsWords, d.vertices, d.width, d.height);
+            if (logColour_ && j < colours_.size() && len >= 0 && size_t(len) < sizeof(label)) {
+                const auto& cs = colours_[j];
+                const auto& o = cs.out;
+                const auto& t = cs.in;
+                const int more = snprintf(label + len, sizeof(label) - size_t(len),
+                    "[L%u=#%llu%c%u:%u:%u n%u t%u=#%llu%c%u:%u:%u:%ux%u]",
+                    o.slot, (unsigned long long)o.id, o.surface ? 'S' : 'B', o.alias, o.format, unsigned(o.tag),
+                    cs.sampled, t.slot, (unsigned long long)t.id, t.surface ? 'S' : 'B', t.alias, t.format, unsigned(t.tag),
+                    t.width, t.height);
+                if (more < 0 || size_t(more) >= sizeof(label) - size_t(len)) break;
+                len += more;
+            }
             if (d.selection && len >= 0 && size_t(len) < sizeof(label)) {
                 const int nTag = snprintf(label + len, sizeof(label) - size_t(len), "@%u.%u%c",
                                           uint32_t(d.selection >> 24), unsigned((d.selection >> 8) & 0xffff), int(d.selection & 0xff));
