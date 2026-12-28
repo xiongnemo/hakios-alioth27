@@ -2386,6 +2386,8 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
     return stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
 }
 
+#include "seed_record.inc"
+
 bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
                              std::vector<uint8_t>* mask, std::string* why) {
     if (theCompiler() == nullptr) return refuse(why, kNoCompiler);
@@ -2452,6 +2454,7 @@ bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionCon
             for (uint64_t i = at; i < at + n && i < length; i++) (*mask)[i] = 1;
         }
     }
+    seedFold(bitcode, size, constants, binding, length);
     return true;
 }
 
@@ -2728,6 +2731,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         c.mem[key] = StageMemEntry{"", 0, 0, 0, std::move(stage)};
     } else if (chosen && !cached.empty()) {
         stageCacheSave(cached, *chosen);
+        seedRequest(cached, 'S', bitcode, size, constants, iboBase, fbSamples, known, nullptr, false);
         storeStageMem(cached, std::make_shared<const CompiledStage>(*cloneStage(*chosen)));
     }
     return timer.result(std::move(chosen), false);
@@ -3109,7 +3113,10 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     std::unique_ptr<CompiledKernel> out = compileAirOnce(timer, bitcode, size, why, constants, splitGrid);
     if (out != nullptr) {
         const std::string cached = stageCacheLocalPath(name);
-        if (!cached.empty() && !cacheReadOnly.load()) kernelCacheSave(cached, *out, splitGrid);
+        if (!cached.empty() && !cacheReadOnly.load()) {
+            kernelCacheSave(cached, *out, splitGrid);
+            seedRequest(cached, 'K', bitcode, size, constants, 0, 0, nullptr, tStageIn, splitGrid);
+        }
         KernelMemCache& c = kernelMemCache();
         std::lock_guard<std::mutex> lk(c.mu);
         if (c.mem.size() >= 1024 && c.mem.find(name) == c.mem.end()) c.mem.clear();
