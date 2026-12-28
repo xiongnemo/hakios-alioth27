@@ -352,6 +352,55 @@ static unsigned times_logged(const char *text);
 
 /* the K40's own board: DSI 2.4, its commands in low power mode and the most significant byte first */
 static void
+preview(const char *args, const char *expect)
+{
+	phone("alioth", false);
+	m.version = 0x20040000;
+	m.low_power_panel = true;
+	m.dma_ctrl = 0x14000000;
+	m.length = 0x18;
+	m.shared = true;
+	c.gcc_disp_ahb = 1;
+	c.ahb = 1;
+	if (!strcmp(expect, "controller")) c.gcc_disp_ahb = 0;
+	if (!strcmp(expect, "busy")) m.stuck_status = 4;
+	if (!strcmp(expect, "foreign")) m.int_status = INT_ERROR;
+	boot_args = args;
+	hakios_backlight_init();
+	CHECK(logged("bl-rehearse: armed"), "probe not armed");
+	set("power", 1);
+	WAIT_FOR(logged("bl-rehearse: request="), 1000);
+	char check[128];
+	snprintf(check, sizeof(check), "bl-rehearse: request=1 check=%s ", expect);
+	CHECK(logged(check), "missing result for %s", expect);
+	if (!strcmp(expect, "ready")) {
+		snprintf(check, sizeof(check), "planned=%u,0,%u,175 writes=0",
+		    bl_level_to_raw(150, 1, 2047), bl_level_to_raw(300, 1, 2047));
+		CHECK(logged(check), "planned words and restore");
+	}
+	if (!strcmp(expect, "controller") || !strcmp(expect, "profile"))
+		CHECK(!m.accesses && c.gcc_disp_ahb == (!strcmp(expect, "profile") ? 1u : 0u), "gated or overridden");
+	if (!strcmp(expect, "foreign")) CHECK(m.int_status == INT_ERROR, "another command's error");
+	set("power", 2);
+	set("power", 0);
+	set("level", 0);
+	set("power", 1);
+	settle();
+	hakios_backlight_quiesce();
+	CHECK(!m.writes && !m.errors && !m.sent_n && c.ahb == 1, "wrote during rehearsal or exit");
+	CHECK(!hakios_rest_light && !ddr_edges && !hakios_alioth_dark(), "no hint for consumers");
+	CHECK(times_logged("bl-rehearse: request=") == 1, "exactly one check");
+}
+
+#define PREVIEW "bl_rehearse=1 bl_level=300 alioth_panel=120"
+static void preview_read(void) { preview("backlight=1 " PREVIEW, "ready"); }
+static void preview_active(void) { preview("backlight=2 " PREVIEW, "ready"); }
+static void preview_clocks(void) { preview("backlight=2 " PREVIEW, "controller"); }
+static void preview_busy(void) { preview("backlight=1 " PREVIEW, "busy"); }
+static void preview_foreign(void) { preview("backlight=1 " PREVIEW, "foreign"); }
+static void preview_profile(void) { preview("backlight=1 " PREVIEW " bl_le=1", "profile"); }
+
+static void
 alioth_observed(void)
 {
 	phone("alioth", false);
@@ -1182,6 +1231,8 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "preview_read", preview_read }, { "preview_active", preview_active }, { "preview_clocks", preview_clocks },
+		{ "preview_busy", preview_busy }, { "preview_foreign", preview_foreign }, { "preview_profile", preview_profile },
 		{ "alioth_observed", alioth_observed }, { "dark_requires_success", dark_requires_success },
 		{ "command_panel", command_panel }, { "alioth_panel", alioth_panel }, { "fifo_shared_with_the_timing", fifo_shared_with_the_timing },
 		{ "shared_error_is_cleared", shared_error_is_cleared }, { "shared_busy_is_left_alone", shared_busy_is_left_alone },

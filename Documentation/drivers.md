@@ -96,6 +96,9 @@ its vote back, at the run's end.
 observed USB insertion or removal. An initial unknown USB value followed by a valid one gives
 `event=known`. An edge at the minute boundary gives one line. The option is off by default.
 It adds no thread, writes no peripheral and does not change what is handed to Darwin.
+For a timed `alioth_wall=1` test, the next USB insertion replays the last 24 observations
+as `charger-prev:`, keyed by poll number. These are the same readings, rounded to mV
+and whole percent, with no additional bus traffic. See the [loader](../arch/arm64/boot/README.md).
 
 * `apsd` is the PM8150B source classification. `raw` gives decimal status/result. This does
   not verify PD, the power delivered or any negotiated rate. `icl_cfg_ma` and `fcc_ma` are

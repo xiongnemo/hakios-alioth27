@@ -198,6 +198,17 @@ Playback and input together have not been qualified.
   foreground client and the rebuilt audio plug-in. The four logical channels
   repeat the same microphone. Silence alone may indicate a failed open or a short read.
 
+For an attended first input use `mic=4 mic_alioth=4 mic_trial=1` together with
+`adsp=1 battmgr=0 sound=0`. This explicit trial lowers ADC1 to code 4, checks
+the gain before starting the data path and restricts input to one service
+session. The driver stops at close, 400 periods or eight seconds of streaming,
+whichever comes first. Shutdown acknowledgements are separate. The summary
+gives the number of frames and a single aggregate peak after warm-up. A
+second open requires a new boot. Use a foreground, non-recording meter. Do
+not collect audio or memory dumps. The input service can open the microphone
+before an app requests it. Stay with the phone from startup. Omit both
+`mic_alioth` and `mic_trial` for an initial silent service check.
+
 ADC1 feeds TX DP1, master port 2 and DEC0. The driver checks each period's
 identity and metadata. Closing clears the ring and stops the stream. If the
 DSP release cannot be verified the pages stay reserved until reset. Stop on

@@ -109,6 +109,10 @@ struct bl_profile {
 /* the profile in use: the board's, with the boot-args over it */
 static struct bl_profile profile;
 static uint32_t mode;                   /* backlight=: 0 off, 1 look only, 2 in use */
+/* Boot-arg bl_rehearse=1 on alioth replaces the brightness worker with one read-only check of the dim/off/on packets and DSI readiness.
+ * Also demote the active brightness backend. No brightness command, even on the way back to the loader. */
+static bool rehearse;
+static uint32_t saw_power;
 static bool chosen;
 /* (the display driver asks, from its own thread, while the drivers are started: the second to ask waits for the first's answer) */
 static LCK_GRP_DECLARE(bl_lock_group, "backlight");
@@ -152,6 +156,11 @@ bl_choose(void)
 		mode = 0;
 	}
 	mode = mode > 2 ? 2 : mode;
+	if (mode && profile.board && !strcmp(profile.board, "alioth") &&
+	    PE_parse_boot_argn("bl_rehearse", &value, sizeof(value)) && value == 1) {
+		rehearse = true;
+		mode = 1;
+	}
 	if (PE_parse_boot_argn("bl_backend", backend, sizeof(backend))) {
 		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
 	}
@@ -279,6 +288,9 @@ dsi_reachable(bool may_enable)
 		return false;
 	}
 	found = rd(gcc + profile.gcc_disp_ahb_cbcr);
+	if (rehearse && (found & CBCR_OFF)) {
+		return false;
+	}
 	if (!(found & CBCR_ENABLE)) {
 		if (!may_enable) {
 			return false;
@@ -671,6 +683,67 @@ apply_dark(void)
 
 #define TICK_MS         50                      /* (a panel to be told it is dark is tried again at this pace) */
 
+/* Readiness only. Do not ask the window server to sleep, start a ramp,
+ * enter dcs_send(), assign power or publish a dark hint. Even an early
+ * power request and the final quiesce cannot turn this into a write. */
+static bool
+rehearse_packet(uint32_t raw)
+{
+	uint32_t words[4], length = 0;
+
+	return bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length) == 2 &&
+	    length == 8 && words[0] == 0xc0390003u &&
+	    words[1] == (0xff000051u | ((raw >> 8) << 8) | ((raw & 255u) << 16));
+}
+
+static const char *
+rehearse_ready(void)
+{
+	/* mode was demoted before this driver could start. Leave gated
+	 * clocks alone and take no register access behind a stopped bus. */
+	if (mode != 1 || profile.dsi != 0x0ae94000 || profile.video_mode ||
+	    profile.raw_min != 1 || profile.raw_max != 2047 || profile.raw_restore != 175 ||
+	    profile.bytes != 2 || profile.little_endian || !profile.low_power)
+		return "profile";
+	if (!dcs_start())
+		return "controller";
+	if (profile.video_mode || rd(dsi + DSI_HW_VERSION) != 0x20040000 || rd(dsi + DSI_CTRL) != 0x1f5 ||
+	    rd(dsi + DSI_COMMAND_MODE_DMA_CTRL) != 0x14000000)
+		return "mode";
+	if (!shared_idle(20000))
+		return "busy";
+	if ((rd(dsi + DSI_INT_CTRL) & (INT_ERROR | INT_CMD_DMA_DONE)) || rd(dsi + DSI_TEST_PATTERN_GEN_CTRL))
+		return "foreign";
+	return NULL;
+}
+
+static void
+rehearse_thread(__unused void *argument, __unused wait_result_t result)
+{
+	/* Prefer a real power request after display setup. An absent
+	 * request is reported distinctly from a successful callback. */
+	assert_wait_timeout(&saw_power, THREAD_UNINT, 120000, NSEC_PER_MSEC);
+	if (__atomic_load_n(&saw_power, __ATOMIC_ACQUIRE))
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	else
+		thread_block(THREAD_CONTINUE_NULL);
+
+	uint32_t level = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
+	uint32_t cap = thermal_cap;
+	if (level > cap) level = cap;
+	uint32_t dim = bl_level_to_raw(level > BL_DIMMED_MAX ? BL_DIMMED_MAX : level, profile.raw_min, profile.raw_max);
+	uint32_t on = bl_level_to_raw(level, profile.raw_min, profile.raw_max);
+	hakios_dsi_fifo_take();
+	const char *why = rehearse_ready();
+	hakios_dsi_fifo_give();
+	if (!why && (!dim || !on || !rehearse_packet(dim) || !rehearse_packet(0) ||
+	    !rehearse_packet(on) || !rehearse_packet(profile.raw_restore)))
+		why = "packet";
+	say("bl-rehearse: request=%u check=%s planned=%u,0,%u,%u writes=0\n",
+	    __atomic_load_n(&saw_power, __ATOMIC_ACQUIRE), why ? why : "ready", dim, on, profile.raw_restore);
+	thread_terminate(current_thread());
+}
+
 static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
 {
@@ -831,6 +904,10 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		automatic = value;
 	} else if (arg1 == &power) {
 		power = value > 2 ? 1 : value;
+		if (rehearse) {
+			__atomic_store_n(&saw_power, 1u, __ATOMIC_RELEASE);
+			thread_wakeup(&saw_power);
+		}
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
@@ -895,6 +972,18 @@ hakios_backlight_init(void)
 	}
 	say("backlight: board %s, backend %s%s, level %u%s\n", profile.board, bl_backend_names[profile.backend],
 	    mode == 1 ? " (backlight=1: looking only)" : "", user_level, automatic ? ", automatic" : "");
+	if (rehearse) {
+		const bool eligible = profile.backend == BL_DCS;
+		profile.backend = BL_NONE;
+		if (eligible && kernel_thread_start(rehearse_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "backlight rehearsal");
+			thread_deallocate(thread);
+			say("bl-rehearse: armed, brightness writes disabled\n");
+		} else {
+			say("bl-rehearse: refused, brightness writes disabled\n");
+		}
+		return;
+	}
 	if (profile.backend == BL_DCS) {
 		if (!dcs_start() || mode < 2) {
 			profile.backend = BL_NONE;
@@ -922,7 +1011,7 @@ hakios_backlight_init(void)
 void
 hakios_backlight_quiesce(void)
 {
-	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
+	if (rehearse || profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}
 	leaving = true;
