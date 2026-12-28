@@ -142,9 +142,11 @@
  *   wifi_prefer5=0     alioth with wifi=1, do not favour 5 GHz by 15 dB for an unpinned join (default on: a router
  *                      that steers to 5 GHz refuses and drops a phone on its 2.4 GHz).
  *                      Only association refusal allows trying up to three more cached candidates.
+ *   wifi_early=1       the handshake's first message is left alone until the driver knows of the association (default on
+ *                      alioth; the access point sends it again), 2: kept, and answered then; 0: answered at once, and the
+ *                      network drops the phone 3 s after most of the joins whose handshake went through so early.
  *   wifi_m4_ack=1      the keys go to the radio once the access point has acknowledged the handshake's last message
- *                      (default on alioth, 0: after a fixed 30 ms; a message still queued then leaves ciphered, and the
- *                      network drops the phone after 3 s).
+ *                      (default on alioth, 0: after a fixed 30 ms).
  *   wifi_off_ms=N      how long the radio's enable is low before its firmware is started again after the calibration
  *                      (default 100 on alioth, longer at each further try; 0: not at all, as before: the link then often
  *                      does not come up at the first try).
@@ -387,7 +389,7 @@ alioth_station_option(const struct hakios_board *b, const char *name)
 	if (!strcmp(name, "wifi_prefer5")) {
 		return !PE_parse_boot_argn("wifi_prefer5", &v, sizeof(v)) || v == 1;
 	}
-	if (!strcmp(name, "wifi_m4_ack")) {
+	if (!strcmp(name, "wifi_m4_ack") || !strcmp(name, "wifi_early")) {
 		return 1;
 	}
 	if (!strcmp(name, "wifi_off_ms")) {
@@ -429,9 +431,13 @@ hakios_wifi_option(const char *name)
 	if (!strcmp(name, "wifi_off_ms") && PE_parse_boot_argn("wifi_off_ms", &value, sizeof(value))) {
 		return value;
 	}
+	if (!strcmp(name, "wifi_early") && PE_parse_boot_argn("wifi_early", &value, sizeof(value))) {
+		return value;
+	}
 	if (!strcmp(name, "wifi_mimo") || !strcmp(name, "wifi_ht_ampdu") || !strcmp(name, "wifi_prefer5") ||
 	    !strcmp(name, "wifi_m4_ack") || !strcmp(name, "wifi_irq_stats") || !strcmp(name, "wifi_wq_idle") ||
-	    !strcmp(name, "wifi_timer_idle") || !strcmp(name, "wifi_ps_dark") || !strcmp(name, "wifi_off_ms")) {
+	    !strcmp(name, "wifi_timer_idle") || !strcmp(name, "wifi_ps_dark") || !strcmp(name, "wifi_off_ms") ||
+	    !strcmp(name, "wifi_early")) {
 		return alioth_station_option(hakios_board(), name);
 	}
 	if (on_pcie() && qca_option(name, &value)) {

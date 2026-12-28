@@ -547,6 +547,7 @@ F:	include/board/net.h
 F:	include/board/sta.h
 F:	kernel/lx/src/lx_80211.c
 F:	kernel/lx/src/lx_ht.h
+F:	kernel/lx/src/lx_early.h
 F:	kernel/lx/src/lx_prefer.h
 F:	kernel/lx/src/lx_wpa.c
 F:	kernel/lx/src/lx_wpa.h
@@ -557,6 +558,7 @@ T:	workbench/station_test.c
 T:	workbench/lx_test.c
 T:	workbench/lx_base_test.c
 T:	workbench/lx_ht_test.c
+T:	workbench/lx_early_test.c
 T:	workbench/lx_prefer_test.c
 T:	workbench/lx_wpa_test.c
 D:	Documentation/drivers.md

@@ -1582,10 +1582,15 @@ alioth_defaults(void)
 	whole = true;
 	CHECK(hakios_wifi_option("wifi_off_ms") == 100, "off for 100 ms before the firmware is started again");
 	CHECK(hakios_wifi_option("wifi_m4_ack") == 1, "the keys wait for message 4's acknowledgement");
+	CHECK(hakios_wifi_option("wifi_early") == 1, "message 1 is left alone until the driver knows of the association");
 	CHECK(hakios_wifi_option("wifi_prefer5") == 1, "5 GHz is favoured");
 	boot_args = "wifi_off_ms=0 wifi_m4_ack=0 wifi_prefer5=0";
 	CHECK(!hakios_wifi_option("wifi_off_ms") && !hakios_wifi_option("wifi_m4_ack") && !hakios_wifi_option("wifi_prefer5"),
 	    "and each can be left out");
+	boot_args = "wifi_early=2";
+	CHECK(hakios_wifi_option("wifi_early") == 2, "or message 1 kept and answered then");
+	boot_args = "wifi_early=0";
+	CHECK(!hakios_wifi_option("wifi_early"), "or answered at once");
 }
 
 /* A board without the radio: the arguments do nothing to a port it does not have. */

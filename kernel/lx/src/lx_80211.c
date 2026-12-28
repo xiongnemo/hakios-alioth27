@@ -36,6 +36,7 @@
 #include "lx_ht.h"
 #include "lx_wpa.h"
 #include "lx_prefer.h"
+#include "lx_early.h"
 
 /* the noise floor ath11k measures every signal against (ATH11K_DEFAULT_NOISE_FLOOR): it reports a signal as an SNR above it */
 #define LX_NOISE_FLOOR  (-95)
@@ -112,6 +113,7 @@ struct lx_radio {
 	struct lx_wpa wpa;
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
+	struct lx_early early;			/* its first message, before the driver knows of the association */
 	/* the handshake's message 4 on its way, and what became of it: 0 not known yet, 1 acknowledged, 2 not (frame_done()) */
 	struct sk_buff *message4;
 	volatile int message4_fate;
@@ -864,16 +866,15 @@ to_ethernet(struct sk_buff *skb, bool cipher_header_gone)
 	return (true);
 }
 
-/* A message of the handshake from the access point: answered at once; the keys are for join() to give to the driver. */
+/* A message of the handshake from the access point, answered; the keys are for join() to give to the driver. */
 static void
-handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
+handshake_answer(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
 	uint8_t reply[14 + LX_WPA_REPLY_MOST];
 	unsigned reply_length = 0;
 	const char *why = "";
 	int said;
 
-	radio->eapol++;
 	if (radio->sta == NULL || memcmp(frame + 6, radio->target.address, ETH_ALEN) != 0) {
 		return;
 	}
@@ -913,6 +914,43 @@ handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 		}
 		lx_os_wakeup(&radio->handshake);
 		lx_os_unlock();
+	}
+}
+
+/* A message of the handshake as it comes in: answered at once, but for one before the driver knows of the association. */
+static void
+handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
+{
+	bool early;
+
+	radio->eapol++;
+	lx_os_lock();
+	early = lx_early_message(&radio->early, frame, length);
+	lx_os_unlock();
+	if (!early) {
+		handshake_answer(radio, frame, length);
+	}
+}
+
+/* The driver knows of the association: from here on the access point's messages are answered (lx_early.h) */
+static void
+handshake_open(struct lx_radio *radio)
+{
+	uint8_t frame[sizeof(radio->early.frame)];
+	unsigned length, came;
+
+	do {
+		lx_os_lock();
+		length = lx_early_take(&radio->early, frame);
+		came = radio->early.came;
+		lx_os_unlock();
+		if (length != 0) {
+			handshake_answer(radio, frame, length);
+		}
+	} while (length != 0);
+	if (came != 0) {
+		lx_tell("lx: the access point began the handshake before the driver knew of the association: %u of its messages %s\n",
+		    came, radio->early.mode == LX_EARLY_KEEP ? "kept, the last one answered now" : "left alone, it sends them again");
 	}
 }
 
@@ -2038,6 +2076,9 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what, in
 	radio->handshake = LX_WPA_NOTHING;
 	radio->message4 = NULL;
 	radio->message4_fate = 0;
+	lx_os_lock();
+	lx_early_start(&radio->early, lx_os_option("wifi_early"));
+	lx_os_unlock();
 	printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
 	    name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
 
@@ -2178,6 +2219,7 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what, in
 
 	/* the handshake: the access point begins it; its messages come in as frames and are answered where they come in */
 	began = lx_os_nanoseconds();
+	handshake_open(radio);
 	lx_os_lock();
 	/*
 	 * (A message that is not good does not end the wait: it may be a forged frame, and a frame that fails its check is discarded
@@ -2202,9 +2244,8 @@ station_join_once(struct lx_radio *radio, const struct hakios_sta_join *what, in
 	 * Message 4 has to have left -- unciphered -- before there is a key to cipher with: the keys go to the driver once the
 	 * access point has acknowledged it (frame_done()). Not acknowledged: the access point sends message 3 again and it is
 	 * answered again, up to 2 s; no word of it at all: 500 ms. With a fixed 30 ms (wifi_m4_ack=0) a message 4 still queued
-	 * when the key came left ciphered, and the access point, with no key yet to read it with, dropped a Redmi K40 3 s after
-	 * the join with reason 15 (its handshake timed out): the 16.5 port in 2026-10, cured by this, and this one on 2026-12-28,
-	 * in both of the joins of fourteen whose handshake was through before the driver was done with the association.
+	 * when the key came would leave ciphered, and the access point has no key yet to read it with. The 16.5 port does the
+	 * same. (It does not cure the drop 3 s after a join, reason 15, that it was made for there: lx_early.h does.)
 	 */
 	if (lx_os_option("wifi_m4_ack") == 1) {
 		unsigned long long waited = lx_os_nanoseconds();
