@@ -4,7 +4,8 @@
 #include <stdbool.h>
 #include <string.h>
 
-/* Two private, disjoint trials. Do not accept truncated or duplicate keys. */
+/* Two private, disjoint trials. Do not accept truncated or duplicate keys. The kernel blanks rd=md0 in kern.bootargs once it
+ * has the root, so its absence says nothing; another root device is refused. That /private/var is the ramfs is asked apart. */
 static inline bool ipa_requested(const char *args, unsigned trial)
 {
     if (!args || (trial != 1 && trial != 2)) return false;
@@ -29,7 +30,7 @@ static inline bool ipa_requested(const char *args, unsigned trial)
 #undef KEY
         p += n;
     }
-    return runs == 1 && ram == 1;
+    return runs == 1 && ram <= 1;
 }
 
 struct ipa_record {

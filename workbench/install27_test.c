@@ -6,10 +6,13 @@ int main(void)
 {
     assert(ipa_requested("rd=md0 trace=0 ipa_test=1", 1));
     assert(ipa_requested(" ipa_test=2\trd=md0\n", 2));
+    /* what the phone gives: the word blanked by the kernel */
+    assert(ipa_requested("lowdma_mb=128        vm_compression_limit=262144 ipa_test=1", 1));
+    assert(ipa_requested("ipa_test=1", 1));
     assert(!ipa_requested("rd=md0 ipa_test=2", 1));
     assert(!ipa_requested("rd=md0 ipa_test=1", 2));
     assert(!ipa_requested("rd=md0 ipa_test=3", 3));
-    const char *bad[] = { NULL, "", "rd=md0", "ipa_test=1", "rd=md1 ipa_test=1",
+    const char *bad[] = { NULL, "", "rd=md0", "rd=md1 ipa_test=1", "rd=disk0s1 ipa_test=1",
         "rd=md0 ipa_test=1 ipa_test=1", "rd=md0 rd=md0 ipa_test=1",
         "rd=md0 ipa_test=01", "rd=md0 ipa_test=1,", "rd=md0 xipa_test=1",
         "rd=md0 ipa_test=1 root_apfs=dev", "rd=md0 ipa_test=1 var_apfs=format",
@@ -27,5 +30,5 @@ int main(void)
         if (ipa_start_allowed(1, true, r)) ++launches;
     }
     assert(launches == 1);
-    puts("install27: 19 argument cases, 128 registry states, one launch path");
+    puts("install27: 21 argument cases, 128 registry states, one launch path");
 }
