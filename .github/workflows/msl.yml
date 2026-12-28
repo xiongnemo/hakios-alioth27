@@ -1,0 +1,31 @@
+# The Metal sources our Objective-C files hold as text (the engine's own, runtime/icb.h, and its on-phone checks), compiled
+# with Apple's Metal compiler: graphics/arcturus/tools/msl-check.py. Only that needs a Mac.
+name: msl
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'graphics/arcturus/runtime/**'
+      - 'graphics/arcturus/tools/msl-check.py'
+      - '.github/workflows/msl.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msl-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msl:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Every Metal source in the runtime compiles for iOS 16
+        run: |
+          xcodebuild -version
+          xcrun -sdk iphoneos metal --version || { xcodebuild -downloadComponent MetalToolchain; xcrun -sdk iphoneos metal --version; }
+          python3 -IB graphics/arcturus/tools/msl-check.py "$RUNNER_TEMP/msl" graphics/arcturus/runtime/ArcturusEngineCA.m \
+              graphics/arcturus/runtime/validation/*/*.m
