@@ -2742,13 +2742,13 @@ TEST(only_a_stencil_plane_to_uint_buffer_rows_uses_the_tiled_2d_readback) {
 
 // FakeGpu models logical texels in rows. Check both the physical R2D state and
 // the selected values, including odd dimensions and padding on both planes.
-static void checkDepthSampleZero(unsigned samples) {
+static void checkDepthSampleZero(unsigned samples, bool stencil = false) {
     using namespace a6xx;
     Rig r;
     TextureDesc desc;
     desc.width = 73;
     desc.height = 37;
-    desc.format = PixelFormat::kDepth32Float;
+    desc.format = stencil ? PixelFormat::kDepth32FloatStencil8 : PixelFormat::kDepth32Float;
     desc.type = TextureType::k2DMultisample;
     desc.samples = samples;
     desc.usage = kTextureUsageRenderTarget;
@@ -2797,6 +2797,22 @@ static void checkDepthSampleZero(unsigned samples) {
             f[3] = 0.875f;
         }
     }
+    // Check the entire stencil allocation, including tile padding and the
+    // last row. Distinct non-uniform patterns catch a copy, a clear or overlap.
+    auto guard = [](const Texture& t, uint8_t seed, bool write) {
+        auto* base = static_cast<uint8_t*>(t.buffer()->contents()) + t.stencilOffset();
+        size_t changed = 0;
+        for (size_t i = 0; i < t.stencilPlaneBytes(); ++i) {
+            const auto pattern = uint8_t(seed ^ i ^ (i >> 8));
+            if (write) base[i] = pattern;
+            else changed += base[i] != pattern;
+        }
+        return changed;
+    };
+    if (stencil) {
+        guard(*src, 0x35, true);
+        guard(*dst, 0xca, true);
+    }
     auto cb = r.queue->commandBuffer();
     CHECK(cb->resolveDepthSample0(*src, *dst));
     cb->commit();
@@ -2806,8 +2822,16 @@ static void checkDepthSampleZero(unsigned samples) {
     for (unsigned y = 0; y < 37; ++y) for (unsigned x = 0; x < 73; ++x)
         bad += *pixel(*dst, x, y) != 0.25f + float(y * 73 + x) / 8192.0f;
     CHECK_EQ(bad, 0u);
+    if (stencil) {
+        CHECK_EQ(guard(*src, 0x35, false), 0u);
+        CHECK_EQ(guard(*dst, 0xca, false), 0u);
+    }
 }
 
+TEST(d32s8_sample_zero_preserves_both_stencil_planes) {
+    checkDepthSampleZero(2, true);
+    checkDepthSampleZero(4, true);
+}
 TEST(depth_sample_zero_uses_one_tiled_four_to_one_blit_without_averaging) { checkDepthSampleZero(4); }
 TEST(depth_sample_zero_uses_one_tiled_two_to_one_blit_without_averaging) { checkDepthSampleZero(2); }
 

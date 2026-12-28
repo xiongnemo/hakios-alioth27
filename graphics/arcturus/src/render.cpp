@@ -3080,15 +3080,21 @@ static bool encodeDsBlit(pm4::Stream& stream, const Texture& src, BlitRect s, co
     const bool resolve = plane == BlitPlane::kDepthSample0;
     if (resolve) {
         auto wholeDepth = [](const Texture& t, BlitRect region) {
-            return t.format() == PixelFormat::kDepth32Float && (t.usage() & kTextureUsageRenderTarget) &&
+            // D32F_S8 has a separate S8 plane after the aligned D32F image.
+            // Never treat a partial view or a packed format as that layout.
+            const bool ds = t.format() == PixelFormat::kDepth32FloatStencil8 &&
+                            t.stencilOffset() == t.depthPlaneBytes() &&
+                            t.stencilOffset() + t.stencilPlaneBytes() == t.buffer()->length();
+            return (t.format() == PixelFormat::kDepth32Float || ds) && (t.usage() & kTextureUsageRenderTarget) &&
                    t.levels() == 1 && !t.overBufferRows() && !t.compressed() &&
                    t.gpuAddress() == t.buffer()->gpuAddress() && t.gpuAddress() % 4096 == 0 &&
                    !region.x && !region.y && region.w == t.width() && region.h == t.height() && dsRect(t, region);
         };
-        if (!wholeDepth(src, s) || !wholeDepth(dst, d) || src.type() != TextureType::k2DMultisample ||
+        if (src.format() != dst.format() || !wholeDepth(src, s) || !wholeDepth(dst, d) ||
+            src.type() != TextureType::k2DMultisample ||
             (src.samples() != 2 && src.samples() != 4) ||
             dst.type() != TextureType::k2D || dst.samples() != 1 || s.w != d.w || s.h != d.h || src.buffer() == dst.buffer()) {
-            return refuse(why, "sample-zero depth resolve needs two distinct whole, equally sized D32F render targets (2x or 4x to 1x)");
+            return refuse(why, "sample-zero depth resolve needs distinct matching whole D32F or D32F_S8 targets (2x or 4x to 1x)");
         }
     }
     const bool fromDs = resolve || dsAllocation(src), toDs = resolve || dsAllocation(dst);

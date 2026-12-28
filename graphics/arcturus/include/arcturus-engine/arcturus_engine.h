@@ -614,7 +614,7 @@ int arcturus_engine_cb_fill(arcturus_engine_cb *cb, arcturus_engine_buffer *buff
 int arcturus_engine_cb_blit(arcturus_engine_cb *cb, arcturus_engine_texture *from, unsigned from_level, unsigned sx, unsigned sy,
     unsigned sw, unsigned sh, arcturus_engine_texture *to, unsigned to_level, unsigned dx, unsigned dy, unsigned dw,
     unsigned dh, int linear);
-/* Depth render attachment resolve only. The ordinary texture blit does not resolve depth. */
+/* Resolve only the depth plane of equal-format D32F or D32F_S8 attachments. This is not a stencil resolve. */
 int arcturus_engine_cb_resolve_depth_sample0(arcturus_engine_cb *cb, arcturus_engine_texture *from, arcturus_engine_texture *to);
 /* One D32S8 aspect (1 depth or 2 stencil) between a 2D texture's level zero and strided buffer rows.
  * UPLOAD selects buffer to texture. A texture-to-texture blit above copies both planes. */
