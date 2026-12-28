@@ -244,6 +244,7 @@ struct TextureDesc {
     bool compressed = false;
     bool allowBlock3D = false;           // device opt-in for sampled 3D ASTC LDR, ETC2 and EAC, independent of UBWC
     bool msDepthPitch = false;           // opt in to the sampled D32 plane's MSAA alignment (4 bytes x samples)
+    bool xrRound = false;               // opt-in: round GPU writes as well as CPU transfers
     bool xrConvert = false;             // standalone XR: packed CPU rows, linear RGBA16F GPU storage
     bool msStencilLinear = false;        // fill a short final MSAA stencil tile by linear words
 };
@@ -323,6 +324,8 @@ public:
     const FormatInfo& info() const { return *info_; }
     bool xrConverted() const { return bool(xr_); }
     unsigned callerPixelBytes() const { return xr_ && !info_->hasAlpha ? 4u : info_->bytesPerPixel; }
+    bool xrRounded() const { return xr_ && desc_.xrRound; }
+    const double* clearComponents(const double* original, double* rounded) const;
     bool xrCanReceiveBlit() const;
     uint64_t bytesPerRow() const { return pitch_; }                  // the GPU's pitch
     const std::shared_ptr<Buffer>& buffer() const { return buffer_; }

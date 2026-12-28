@@ -4539,7 +4539,10 @@ hm_device_policy(uint32_t chip)
 			hm_nocopy = hm_metal_opt_in(chip, name, args, "metal_nocopy");
 			hm_ms_stencil = hm_metal_option(chip, name, args, "metal_ms_stencil");
 			if (chip == 0x06050002u && !hm_ms_stencil) hm_print("metal-ms-stencil: off for %s\n", name);
-			hm_xr = hm_metal_opt_in(chip, name, args, "metal_xr");
+			bool roundXR = hm_metal_opt_in(chip, name, args, "metal_xr_round");
+			hm_xr = roundXR || hm_metal_opt_in(chip, name, args, "metal_xr");
+			arcturus_engine_enable_xr_round(roundXR);
+			if (roundXR) hm_print("metal-xr: per-write rounding enabled for %s\n", name);
 			if (hm_xr) hm_print("metal-xr: standalone 2D XR for %s\n", name);
 			hm_nocopy_tex = hm_metal_opt_in(chip, name, args, "metal_nocopy_tex");
 			if (hm_nocopy_tex) hm_print("metal-nocopy-tex: enabled for %s\n", name);

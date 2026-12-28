@@ -58,6 +58,7 @@ bool compilerGpuIcbEnabled() { return gpuIcbTrial.load(); }
 static std::atomic<PhaseLog> phaseLog{nullptr};
 void setPhaseLog(PhaseLog sink) { phaseLog.store(sink); }
 
+bool LinkedScope::active() { return !tLinked.empty(); }
 LinkedScope::LinkedScope(std::vector<LinkedFunction> functions) : saved_(std::move(tLinked)) { tLinked = std::move(functions); }
 LinkedScope::~LinkedScope() { tLinked = std::move(saved_); }
 thread_local const KernelStageInput* tStageIn = nullptr;   // StageInScope's
@@ -109,6 +110,16 @@ std::unique_ptr<CompiledHull> compilePatchHull(bool, bool, bool, unsigned, unsig
 
 std::unique_ptr<CompiledDomain> compilePatchDomain(const void*, size_t, const CompiledHull&, std::string* why, const FunctionConstants&, uint32_t) {
     if (why) *why = "no patch domain compiler in this build";
+    return nullptr;
+}
+
+std::unique_ptr<CompiledStage> compileXrFragment(const void*, size_t, const FunctionConstants&, uint32_t,
+                                                const XrWrites&, std::string* why) {
+    if (why) *why = "no XR fragment compiler in this build";
+    return nullptr;
+}
+std::unique_ptr<CompiledKernel> compileXrKernel(const void*, size_t, const FunctionConstants&, const XrWrites&, std::string* why) {
+    if (why) *why = "no XR image compiler in this build";
     return nullptr;
 }
 
@@ -1334,7 +1345,124 @@ bool usesSubgroup(nir_shader* nir) {
     return false;
 }
 
-bool compileVariant(Translation& t, PassOrder order, std::string* why) {
+// The A650 stores these converted targets as linear RGBA16F. Encode and
+// decode each store, not just the last readback: a later sample, even in
+// another invocation of this pass, must see a representable XR value.
+static nir_def* xrTransfer(nir_builder* b, nir_def* v, bool encode) {
+    nir_def* a = nir_fabs(b, v);
+    nir_def* x = encode ? a : nir_fmul_imm(b, nir_fadd_imm(b, a, .055f), 1.f / 1.055f);
+    nir_def* y = nir_fpow(b, x, nir_imm_float(b, encode ? 1.f / 2.4f : 2.4f));
+    if (encode) y = nir_fadd_imm(b, nir_fmul_imm(b, y, 1.055f), -.055f);
+    nir_def* lo = nir_fmul_imm(b, a, encode ? 12.92f : 1.f / 12.92f);
+    y = nir_bcsel(b, nir_fge(b, nir_imm_float(b, encode ? .0031308f : .04045f), a), lo, y);
+    return nir_bcsel(b, nir_flt(b, v, nir_imm_float(b, 0)), nir_fneg(b, y), y);
+}
+
+static nir_def* xrCode(nir_builder* b, nir_def* v, bool gamma, bool alpha) {
+    v = nir_bcsel(b, nir_feq(b, v, v), v, nir_imm_float(b, 0));
+    if (alpha) v = nir_fsat(b, v);
+    if (gamma) v = xrTransfer(b, v, true);
+    nir_def* code = nir_fadd_imm(b, nir_fmul_imm(b, v, 510.f), 384.f);
+    code = nir_fmin(b, nir_imm_float(b, 1023), nir_fmax(b, nir_imm_float(b, 0), code));
+    v = nir_fmul_imm(b, nir_fadd_imm(b, nir_fround_even(b, code), -384.f), 1.f / 510.f);
+    return gamma ? xrTransfer(b, v, false) : v;
+}
+
+// RB blend would run *after* the rounding. Replace it with the same
+// operation in the fragment stage using the coherent [[color(0)]] path.
+// The existing draw code still owns the write mask and overlap ordering.
+static nir_def* xrBlend(nir_builder* b, const ColorBlend& m, unsigned lane, nir_def* src, nir_def* dst, nir_def* sa, nir_def* da) {
+    const unsigned op = lane == 3 ? m.alphaOp : m.rgbOp;
+    if (op == 3) return nir_fmin(b, src, dst);
+    if (op == 4) return nir_fmax(b, src, dst);
+    auto factor = [&](unsigned f) {
+        if (f < 2) return nir_imm_float(b, float(f));
+        nir_def* a[] = {src, sa, dst, da};
+        nir_def* term = a[(f >> 1) - 1];
+        return (f & 1) ? nir_fsub(b, nir_imm_float(b, 1), term) : term;
+    };
+    nir_def* s = nir_fmul(b, src, factor(lane == 3 ? m.srcAlpha : m.srcRgb));
+    nir_def* d = nir_fmul(b, dst, factor(lane == 3 ? m.dstAlpha : m.dstRgb));
+    if (op == 1) return nir_fsub(b, s, d);
+    if (op == 2) return nir_fsub(b, d, s);
+    return nir_fadd(b, s, d);
+}
+
+struct XrLower {
+    const XrWrites& writes;
+    uint32_t changed = 0;
+    bool unsupported = false;
+};
+
+static bool xrStore(nir_builder* b, nir_intrinsic_instr* in, void* data) {
+    auto& lower = *static_cast<XrLower*>(data);
+    const XrWrites& writes = lower.writes;
+    nir_src* value;
+    uint32_t bit;
+    auto reject = [&]() { lower.unsupported = true; return false; };
+    if (b->shader->info.stage == MESA_SHADER_COMPUTE && in->intrinsic == nir_intrinsic_image_store) {
+        if (!nir_src_is_const(in->src[0])) return reject();
+        const unsigned slot = nir_src_as_uint(in->src[0]);
+        if (slot >= 32) return false;
+        bit = 1u << slot;
+        if (!(writes.mask & bit)) return false;
+        if (nir_alu_type_get_base_type(nir_intrinsic_src_type(in)) != nir_type_float) return reject();
+        value = &in->src[3];
+    } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT && in->intrinsic == nir_intrinsic_store_deref) {
+        auto* d = nir_src_as_deref(in->src[0]);
+        if (d->deref_type != nir_deref_type_var || d->var->data.mode != nir_var_shader_out ||
+            d->var->data.location != FRAG_RESULT_DATA0) return false;
+        if (d->var->data.index != 0 || d->var->data.location_frac || nir_intrinsic_write_mask(in) != 15 ||
+            !glsl_type_is_float_16_32_64(d->var->type)) return reject();
+        bit = 1;
+        value = &in->src[1];
+    } else return false;
+    nir_def* v = value->ssa;
+    if (v->num_components != 4 || (v->bit_size != 16 && v->bit_size != 32)) return reject();
+    b->cursor = nir_before_instr(&in->instr);
+    nir_def* src = v->bit_size == 16 ? nir_f2f32(b, v) : v;
+    nir_def* dst = nullptr;
+    if (writes.blend.enabled) {
+        _nir_load_output_indices opts{};
+        opts.dest_type = nir_type_float32;
+        opts.io_semantics.location = FRAG_RESULT_DATA0;
+        opts.io_semantics.num_slots = 1;
+        opts.io_semantics.fb_fetch_output = true;
+        opts.io_semantics.fb_fetch_output_coherent = true;
+        dst = _nir_build_load_output(b, 4, 32, nir_imm_int(b, 0), opts);
+        b->shader->info.outputs_read |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+        b->shader->info.fs.uses_fbfetch_output = true;
+        b->shader->info.fs.fbfetch_coherent = true;
+    }
+    nir_def* pixel[4];
+    const bool alpha = (writes.alpha & bit) != 0;
+    for (unsigned c = 0; c < 4; ++c) {
+        nir_def* x = nir_channel(b, src, c);
+        if (dst) {
+            nir_def* da = alpha ? nir_channel(b, dst, 3) : nir_imm_float(b, 1);
+            x = xrBlend(b, writes.blend, c, x, nir_channel(b, dst, c), nir_channel(b, src, 3), da);
+        }
+        pixel[c] = c == 3 && !alpha ? nir_imm_float(b, 1) : xrCode(b, x, c != 3 && (writes.gamma & bit), c == 3);
+    }
+    nir_def* encoded = nir_vec(b, pixel, 4);
+    nir_src_rewrite(value, v->bit_size == 16 ? nir_f2f16(b, encoded) : encoded);
+    lower.changed |= bit;
+    return true;
+}
+
+static bool lowerXr(nir_shader* nir, const XrWrites& writes, std::string* why) {
+    const ColorBlend& m = writes.blend;
+    if (m.enabled && (nir->info.stage != MESA_SHADER_FRAGMENT || m.rgbOp > 4 || m.alphaOp > 4 ||
+                      m.srcRgb > 9 || m.dstRgb > 9 || m.srcAlpha > 9 || m.dstAlpha > 9))
+        return refuse(why, "XR writes: unsupported blend operation or factor");
+    XrLower lower{writes};
+    nir_shader_intrinsics_pass(nir, xrStore, nir_metadata_control_flow, &lower);
+    if (lower.unsupported || !writes.mask || lower.changed != writes.mask)
+        return refuse(why, "XR writes require direct float4 or half4 output stores");
+    return true;
+}
+
+bool compileVariant(Translation& t, PassOrder order, std::string* why, const XrWrites* xr = nullptr) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
     // what the consumer owes before ir3: the front end emits NIR's own system values, as the SPIR-V one does
@@ -1357,6 +1485,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     nir_shader_intrinsics_pass(nir, lowerHalfDerivative, nir_metadata_control_flow, nullptr);
     nir_shader_instructions_pass(nir, lowerUclz, nir_metadata_control_flow, nullptr);
     ir3_nir_lower_io_to_temporaries(nir);
+    if (xr && !lowerXr(nir, *xr, why)) return false;
     scratchToLocal(nir);
     t.begin(Phases::Finalize);
     ir3_finalize_nir(compiler, &nirOptions, nir);
@@ -2039,7 +2168,7 @@ bool compilerProbe(unsigned mask, unsigned* ir3Flags) {
     return mode.mask == mask && (mask ? mode.ready : !getenv("IR3_SHADER_DEBUG") && theCompiler() && !ir3_shader_debug);
 }
 
-std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid) {
+std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid, const XrWrites* xr = nullptr) {
     if (theCompiler() == nullptr) {
         refuse(why, kNoCompiler);
         return nullptr;
@@ -2057,7 +2186,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
     if (!walkTextures(t.nir, out->kernel, &highestSampler, why, t.info)) return nullptr;
     nullTextures(t, out->kernel);
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
-    if (!compileVariant(t, PassOrder::kCompute, why)) return nullptr;
+    if (!compileVariant(t, PassOrder::kCompute, why, xr)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     out->threadgroupBytes = t.info.threadgroup_bytes;
@@ -2072,7 +2201,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain = nullptr);
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain = nullptr, const XrWrites* xr = nullptr);
 }  // namespace
 
 // A stage compiled as turnip compiles it, unless that spills: ir3's preamble pass hoists what is uniform into a
@@ -3168,7 +3297,7 @@ bool packVaryings(Translation& t, CompiledStage& out, std::string* why) {
 }
 
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain) {
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain, const XrWrites* xr) {
     Translation t(&timer);
     t.fbSamples = fbSamples;
     if (!translate(bitcode, size, t, why, constants, known)) return nullptr;
@@ -3217,7 +3346,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
         t.nir->info.num_ssbos += iboBase;
         out->iboBase = iboBase;
     }
-    if (!compileVariant(t, PassOrder::kGraphics, why)) return nullptr;
+    if (!compileVariant(t, PassOrder::kGraphics, why, xr)) return nullptr;
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
@@ -3709,6 +3838,18 @@ bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::v
     }
     std::sort(members->begin(), members->end());
     return true;
+}
+
+std::unique_ptr<CompiledStage> compileXrFragment(const void* bc, size_t size, const FunctionConstants& constants,
+                                                  uint32_t iboBase, const XrWrites& writes, std::string* why) {
+    Phases timer;
+    return compileStageOnce(timer, bc, size, why, constants, iboBase, nullptr, 1, nullptr, &writes);
+}
+
+std::unique_ptr<CompiledKernel> compileXrKernel(const void* bc, size_t size, const FunctionConstants& constants,
+                                                 const XrWrites& writes, std::string* why) {
+    Phases timer;
+    return compileAirOnce(timer, bc, size, why, constants, true, &writes);
 }
 
 #endif

@@ -3846,3 +3846,82 @@ TEST(apple3_draw_patches_reaches_the_packet_decoder_with_and_without_binning) {
     arcturus_engine_close(device);
     compilerSetApple3(saved);
 }
+
+#ifdef ARCTURUS_ENGINE_MESA
+TEST(xr_round_lowered_before_ir3_for_render_blend_and_compute) {
+    const auto frag = bitcodeOf("tri_color_fs");
+    const auto kernel = bitcodeOf("tex_fill_h");
+    std::string why;
+    XrWrites x;
+    x.mask = x.alpha = 1;
+    auto plain = compileStage(frag.data(), frag.size(), &why);
+    auto xr = compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why);
+    if (!xr) printf("%s\n", why.c_str());
+    CHECK(plain && xr && plain->words != xr->words && !xr->stage.fbRead);
+    x.gamma = 1;
+    x.blend.enabled = true;
+    x.blend.dstRgb = x.blend.dstAlpha = 5;
+    auto over = compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why);
+    if (!over) printf("%s\n", why.c_str());
+    CHECK(over && over->stage.fbRead && over->stage.k.textures[0].fbTarget == 1);
+    x.blend.srcRgb = 14;
+    CHECK(!compileXrFragment(frag.data(), frag.size(), {}, 0, x, &why));
+    x.blend = {};
+    auto copy = compileAir(kernel.data(), kernel.size(), &why, {}, true);
+    auto write = compileXrKernel(kernel.data(), kernel.size(), {}, x, &why);
+    if (!write) printf("%s\n", why.c_str());
+    CHECK(copy && write && write->words != copy->words && write->kernel.textures[0].write);
+    x.mask = 2;
+    CHECK(!compileXrKernel(kernel.data(), kernel.size(), {}, x, &why));
+}
+#endif
+
+TEST(xr_round_draw_and_dispatch_share_a_cb_in_tiles_and_sysmem) {
+    if (!hasCompiler() || a6xx::kChipId != 0x06050002u) return;
+    auto* device = arcturus_engine_open_fake();
+    arcturus_engine_enable_xr_round(1);
+    arcturus_engine_device_set_xr(device, 1);
+    auto* queue = arcturus_engine_queue_new(device);
+    const auto kernel = bitcodeOf("tex_fill_h");
+    auto* k = arcturus_engine_kernel_compile_bitcode(kernel.data(), kernel.size());
+    const auto vs = bitcodeOf("tri_color_vs"), fs = bitcodeOf("tri_color_fs");
+    const unsigned one[] = {1, 1, 1};
+    for (unsigned fmt : {552u, 553u, 554u, 555u, 115u}) {
+        auto* program = arcturus_engine_program_new_bitcode(vs.data(), vs.size(), fs.data(), fs.size(), fmt);
+        auto* t = arcturus_engine_texture_new(device, 2, fmt, 512, 512, 7);
+        CHECK(program && t && k);
+        if (program && t && k) for (bool gmem : {false, true}) {
+            arcturus_engine_program_set_blend(program, gmem, 0, 0, 1, 1, 1, 1, 15);
+            auto* cb = arcturus_engine_cb_new(queue);
+            arcturus_engine_cb_set_gmem(cb, gmem);
+            arcturus_engine_cb_set_gmem_min_draws(cb, 0);
+            int rc = arcturus_engine_cb_dispatch2(cb, k, one, one, nullptr, nullptr, 0, &t, 1, nullptr, 0);
+            CHECK_EQ(rc, 0);
+            if (rc) std::printf("XR dispatch: %s\n", arcturus_engine_error());
+            arcturus_engine_render_pass rp{};
+            rp.color0 = t;
+            rp.store_action = 1;
+            rp.load_action = 2;
+            for (int i = 0; i < 2; ++i) {
+                rc = arcturus_engine_cb_draw(cb, program, &rp, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0);
+                CHECK_EQ(rc, 0);
+                if (rc) std::printf("XR draw: %s\n", arcturus_engine_error());
+                rp.load_action = 1;
+            }
+            arcturus_engine_cb_commit(cb, nullptr, nullptr);
+            arcturus_engine_cb_wait(cb);
+            CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
+            if (*arcturus_engine_cb_error(cb)) std::printf("XR packet: %s\n", arcturus_engine_cb_error(cb));
+            unsigned tiled = 0;
+            arcturus_engine_cb_gmem_counts(cb, &tiled, nullptr);
+            CHECK_EQ(tiled, gmem ? 1u : 0u);
+            arcturus_engine_cb_free(cb);
+        }
+        arcturus_engine_texture_free(t);
+        arcturus_engine_program_free(program);
+    }
+    arcturus_engine_kernel_free(k);
+    arcturus_engine_queue_free(queue);
+    arcturus_engine_enable_xr_round(0);
+    arcturus_engine_close(device);
+}
