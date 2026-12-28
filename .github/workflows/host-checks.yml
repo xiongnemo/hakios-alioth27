@@ -1,0 +1,33 @@
+# The whole of `make check` on this branch, each part by itself, so that one failure does not hide the others.
+# (check.yml, upstream's, stops at the first; this branch is only here to look at what is left to put right.)
+name: host-checks
+
+on:
+  push:
+    branches: [w26-checks]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  part:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint, boards-check, kconfig-check, docs-check, test]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu qemu-user shellcheck clang lld zlib1g-dev libssl-dev qemu-system-arm qemu-efi-aarch64
+      - name: make ${{ matrix.part }}
+        run: make ${{ matrix.part }}
