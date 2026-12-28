@@ -1582,6 +1582,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!stageTextures(vs, vsBindings, pass, &vsTex, why, gmem) || !stageTextures(fs, fsBindings, pass, &fsTex, why, gmem)) {
         return false;
     }
+    // Min and Max resolve the attachment's physical depth, like Sample0. Only the
+    // internal draw's descriptor changes. Ordinary sampling keeps the view's swizzle.
+    if (program.reducePhysicalDepth) {
+        auto& word = fsTex.texWords[0][0];
+        word = (word & ~A6XX_TEX_CONST_0_SWIZ_X__MASK) | A6XX_TEX_CONST_0_SWIZ_X(A6XX_TEX_X);
+    }
     static thread_local std::vector<uint32_t> vsUbos, fsUbos;
     if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
         return false;

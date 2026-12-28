@@ -260,6 +260,7 @@ struct Program {
     // found in the NIR: a stage that only reads them may be replayed tile by tile (gmemDrawOk). A program not made by
     // linkProgram says all: unknown is taken as writing.
     uint8_t ssboWrites = 3;
+    bool reducePhysicalDepth = false;   // Private depth Min/Max reads the stored depth in slot 0.
 };
 
 namespace render {

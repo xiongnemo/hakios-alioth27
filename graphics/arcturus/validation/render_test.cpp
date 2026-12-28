@@ -18,6 +18,7 @@
 
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
+#include "arcturus-engine/compiler.hpp"
 #include "arcturus-engine/fake_gpu.hpp"
 #include "arcturus-engine/render.hpp"
 #include "arcturus-engine/texture.hpp"
@@ -6164,6 +6165,64 @@ TEST(a_multisample_texture_is_cleared_whole_and_resolved_to_the_mean) {
     cb = r.queue->commandBuffer();
     CHECK(!cb->blit(*ms, 0, render::BlitRect{0, 0, 64, 64}, *out, 0, render::BlitRect{0, 0, 32, 32}, true));
     expectRefusal(cb->error(), "a resolve that scales or filters: a multisample source is resolved pixel for pixel");
+}
+
+TEST(depth_reductions_read_physical_x_even_on_a_swizzled_view) {
+    using namespace a6xx;
+    if (!hasCompiler()) return;
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.width = d.height = 64;
+    d.format = PixelFormat::kDepth32Float;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto dst = Texture::make(*r.gpu, d, &why);
+    CHECK(dst);
+    if (!dst) return;
+    RenderPass pass;
+    pass.depth = dst.get();
+    pass.depthStore = StoreAction::kStore;
+    Draw draw = wholeDraw(3);
+    draw.depth.write = true;
+    d.type = TextureType::k2DMultisample;
+    d.msDepthPitch = true;
+    for (unsigned n : {2u, 4u}) {
+        d.samples = n;
+        auto src = Texture::make(*r.gpu, d, &why);
+        CHECK(src);
+        if (!src) return;
+        const auto physical = src->sampledDescriptor();
+        for (uint8_t red : {0, 1}) {
+            const uint8_t swizzle[4] = {red, 3, 4, 5};
+            auto view = Texture::swizzled(src, swizzle, &why);
+            CHECK(view);
+            if (!view) return;
+            Bindings fs;
+            fs.textures = {view.get()};
+            for (bool maximum : {false, true}) {
+                const Program* p = depthReductionProgram(n, maximum, &why);
+                CHECK(p);
+                if (!p) return;
+                Encoded e(r, *p, pass, draw, {}, {}, fs);
+                CHECK(e.ok);
+                if (!e.ok) return;
+                CHECK(std::memcmp(e.tableWords() + render::kTableFsAt / 4, physical.dword, sizeof physical.dword) == 0);
+            }
+            // A normal sampler reading that very view must still see the requested constant.
+            auto normal = texProgram();
+            normal.fs.k.textures[0].dim = kTexDimMS;
+            auto color = target(r);
+            RenderPass cp;
+            cp.color0 = color.get();
+            Sampler sampler = nearestClamp();
+            fs.samplers = {&sampler};
+            Encoded e(r, normal, cp, wholeDraw(6), {}, {}, fs);
+            CHECK(e.ok);
+            if (!e.ok) return;
+            CHECK_EQ(e.tableWords()[render::kTableFsAt / 4] & A6XX_TEX_CONST_0_SWIZ_X__MASK,
+                     A6XX_TEX_CONST_0_SWIZ_X(red ? A6XX_TEX_ONE : A6XX_TEX_ZERO));
+        }
+    }
 }
 
 // Exercise the real descriptor path with an MS texture slot in the fixture

@@ -3045,6 +3045,7 @@ const Program* depthReductionProgram(uint32_t samples, bool maximum, std::string
         auto fs = depthReductionStage(false, samples, maximum, &entry.error);
         if (!fs) return;
         entry.program = linkProgram(vs, fs, PixelFormat(0), &entry.error);
+        if (entry.program) entry.program->program.reducePhysicalDepth = true;
     });
     if (!entry.program) {
         refuse(why, entry.error);
