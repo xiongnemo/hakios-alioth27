@@ -394,11 +394,13 @@ arcturus_engine_program *arcturus_engine_program_new_bitcode_samples(const void 
     const arcturus_engine_constant *fs_constants, unsigned fs_count, const arcturus_engine_linked *linked, unsigned count,
     unsigned color_pixel_format, unsigned samples);
 
-/* A650 Apple3 trial. Consecutive float4 locations, each with an offset
- * and a fixed per-control-point stride. A nonzero vertex_stride names
- * the original interleaved layout instead of the attribute array. */
+/* A650 Apple3 trial. List the active descriptor entries in dense order.
+ * location is the Metal attribute number. format is MTLVertexFormatFloat
+ * through Float4. A zero format keeps the original dense float4 convention.
+ * A nonzero vertex_stride selects the original interleaved layout instead. */
 struct arcturus_engine_patch_attribute {
 	unsigned buffer, stride, offset;
+	unsigned location, format, per_patch;
 };
 struct arcturus_engine_patch_pipeline {
 	unsigned patch_type, points, attributes, vertex_buffer, vertex_stride, index_bytes;

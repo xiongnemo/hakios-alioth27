@@ -294,6 +294,11 @@ pixels. The factor bounds and ring calculations are covered by
 domain and fragment bindings at the same Metal indices, sparse descriptors, deferred recording,
 and 1×, 2× and 4× targets. Its hand-written fixtures are
 `graphics/arcturus/tools/kernels/apple3_patch_resources.ll` and `apple3_patch_fs.ll`.
+The apple3_patch_layout.ll domain adds a reverse-order float3 and float2,
+sparse attribute numbers, and a per-patch stream. The tests check each
+stream's step and byte span and decode a 32-control-point draw at factor
+limit 16. System Check 84 checks the corresponding pixels with
+metal.apple3.patch.sparse32 and metal.apple3.patch.perpatch.
 System Check 82 adds `metal.apple3.patch.resources` and `metal.apple3.patch.msaa` for pixel
 checks with `metal_apple3=SystemCheck` on the A650. The System Check source cases for build 80 live in the separate System Check checkout.
 `metal.texture.nocopy` is the corresponding no-copy texture case and must be run with the

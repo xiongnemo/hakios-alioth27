@@ -122,6 +122,7 @@ DRIVER_LL       += tools/kernels/apple3_array_direct.ll tools/kernels/apple3_arr
 DRIVER_LL       += tools/kernels/tri_cshadow_fs.ll
 DRIVER_LL       += tools/kernels/apple3_patch.ll tools/kernels/apple3_patch_quad.ll
 DRIVER_LL       += tools/kernels/apple3_patch_resources.ll tools/kernels/apple3_patch_fs.ll
+DRIVER_LL       += tools/kernels/apple3_patch_layout.ll
 DRIVER_LL       += tools/kernels/tri_gather_shadow_fs.ll
 DRIVER_LL       += tools/kernels/gpu_icb_draw.ll tools/kernels/gpu_icb_groups.ll
 DRIVER_LL       += tools/kernels/gpu_icb_index16.ll tools/kernels/gpu_icb_index32.ll

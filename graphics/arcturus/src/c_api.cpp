@@ -2020,24 +2020,43 @@ arcturus_engine_program* arcturus_engine_program_new_patches(const void* vsBitco
     result->patches = std::make_shared<arcturus_engine_program::Patches>();
     result->patches->layout = l;
     auto& inputs = result->patches->inputs;
+    KernelStageInput domainInputs;
+    uint32_t locations = 0;
+    bool control = false;
     for (unsigned i = 0; i < l.attributes; ++i) {
-        const auto a = l.vertex_stride ? arcturus_engine_patch_attribute{l.vertex_buffer, l.vertex_stride, 16 * i} : l.inputs[i];
-        if (a.buffer >= kMaxVertexBuffers || a.stride < 16 || a.offset > a.stride - 16 || ((a.offset | a.stride) & 3)) {
-            failed("a patch attribute needs a word-aligned float4 inside its control point stride");
+        const auto a = l.vertex_stride ? arcturus_engine_patch_attribute{l.vertex_buffer, l.vertex_stride, 16 * i, i, 31, 0} : l.inputs[i];
+        const unsigned loc = a.format ? a.location : i;
+        const unsigned fmt = a.format ? a.format : 31;
+        if (loc >= kMaxVertexAttributes || (locations & (1u << loc)) || fmt < 28 || fmt > 31 || a.per_patch > 1) {
+            failed("missing or duplicate patch attribute location, invalid format or step");
+            return nullptr;
+        }
+        locations |= 1u << loc;
+        const unsigned components = fmt - 27;
+        const unsigned bytes = components * 4;
+        if (a.buffer >= kMaxVertexBuffers || a.stride < bytes || a.offset > a.stride - bytes || ((a.offset | a.stride) & 3)) {
+            failed("a patch attribute needs aligned floats inside its record");
             return nullptr;
         }
         unsigned slot = 0;
         while (slot < inputs.count && inputs.streams[slot].buffer != a.buffer) ++slot;
         auto& stream = inputs.streams[slot];
         if (slot == inputs.count) {
-            stream = {a.buffer, a.stride, 0};
+            stream = {a.buffer, a.stride, 0, bool(a.per_patch)};
             ++inputs.count;
-        } else if (stream.stride != a.stride) {
-            failed("patch attributes in the same buffer need the same stride");
+            domainInputs.layouts.push_back({a.buffer, a.stride, a.per_patch ? 3u : 4u, 1});
+        } else if (stream.stride != a.stride || stream.perPatch != bool(a.per_patch)) {
+            failed("patch attributes in the same buffer need the same stride and step");
             return nullptr;
         }
-        stream.bytes = std::max(stream.bytes, a.offset + 16);
-        inputs.attributes[i] = {slot, a.offset};
+        control |= !stream.perPatch;
+        stream.bytes = std::max(stream.bytes, a.offset + bytes);
+        inputs.attributes[i] = {slot, a.offset, components};
+        domainInputs.attributes.push_back({loc, fmt, a.offset, a.buffer});
+    }
+    if (!control && l.index_bytes) {
+        failed("control point indices without a control point stream");
+        return nullptr;
     }
     std::string why;
     for (bool remap : {false, true}) {
@@ -2052,7 +2071,12 @@ arcturus_engine_program* arcturus_engine_program_new_patches(const void* vsBitco
         stages->hull = compilePatchHull(stages->quad, remap, l.partition == 0, l.points, std::max(1u, l.attributes), &why);
         if (!stages->hull) { failed(why); return nullptr; }
         const unsigned prefix = 2 + remap + inputs.count + (l.index_bytes != 0);
-        stages->domain = compilePatchDomain(vsBitcode, vsSize, *stages->hull, &why, constantsOf(vsConstants, vsCount), prefix);
+        {
+            // Only the uncached domain stage needs the descriptor to map
+            // Metal locations to the generated VS and HS's dense slots.
+            StageInScope scope(&domainInputs);
+            stages->domain = compilePatchDomain(vsBitcode, vsSize, *stages->hull, &why, constantsOf(vsConstants, vsCount), prefix);
+        }
         if (!stages->domain) { failed(why); return nullptr; }
         const CompiledStage& domain = *stages->domain->stage;
         const Kernel& dk = domain.stage.k;
@@ -2851,13 +2875,16 @@ int arcturus_engine_cb_draw_patches(arcturus_engine_cb* cb, arcturus_engine_prog
             return -1;
         }
         const uint64_t points = 1 + (r.length - r.offset - input.bytes) / input.stride;
-        if (points < limit) {
+        if (input.perPatch) {
+            if (!batch.patchLimit || points < batch.patchLimit) batch.patchLimit = uint32_t(points);
+        } else if (points < limit) {
             limit = points;
             batch.vertices = r;
             batch.vertexStride = input.stride;
             batch.vertexSpan = input.bytes;
         }
     }
+    batch.patchOnly = batch.patchLimit && limit == UINT64_MAX;
     PatchStreams streams{};
     if (!patchStreams(batch, 0, 16, streams)) {
         failed("invalid tessellation scale, factors, indices or control point range");

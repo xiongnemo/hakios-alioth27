@@ -5758,8 +5758,12 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 }
 
 /* Metal calls the domain function its vertex function. The generated VS
- * reads control points from one buffer, and the HS reads half factors.
- * Never hand a per-control-point descriptor to the ordinary vertex fetch. */
+ * reads the control point and per-patch streams, and the HS reads half factors.
+ * Never hand a patch descriptor to the ordinary vertex fetch. */
+_Static_assert(MTLVertexFormatFloat == 28 && MTLVertexFormatFloat2 == 29 &&
+               MTLVertexFormatFloat3 == 30 && MTLVertexFormatFloat4 == 31 &&
+               MTLVertexStepFunctionPerPatch == 3 && MTLVertexStepFunctionPerPatchControlPoint == 4,
+               "the AIR patch input table uses Metal format and step numbers");
 _Static_assert(MTLPatchTypeTriangle == 1 && MTLPatchTypeQuad == 2 &&
                MTLWindingClockwise == 0 && MTLWindingCounterClockwise == 1, "patch type and output winding ABI");
 _Static_assert(MTLTessellationPartitionModePow2 == 0 && MTLTessellationPartitionModeInteger == 1 &&
@@ -5807,15 +5811,17 @@ hm_patch_descriptor(MTLRenderPipelineDescriptor *d, struct arcturus_engine_patch
 	for (unsigned i = 0; i < HM_MAX_VERTEX_ATTRIBUTES; ++i) {
 		MTLVertexAttributeDescriptor *a = [[vd attributes] objectAtIndexedSubscript:i];
 		if ([a format] == MTLVertexFormatInvalid) continue;
-		if (i != p->attributes || [a format] != MTLVertexFormatFloat4 || [a bufferIndex] >= HM_MAX_BUFFERS)
-			return @"patch attributes must be consecutive float4s starting at location zero";
+		if ([a format] < MTLVertexFormatFloat || [a format] > MTLVertexFormatFloat4 || [a bufferIndex] >= HM_MAX_BUFFERS)
+			return @"patch attributes must use float, float2, float3 or float4";
+		const unsigned bytes = 4 * ((unsigned)[a format] - MTLVertexFormatFloat + 1);
 		MTLVertexBufferLayoutDescriptor *layout = [[vd layouts] objectAtIndexedSubscript:[a bufferIndex]];
-		if ([layout stepFunction] != MTLVertexStepFunctionPerPatchControlPoint || [layout stepRate] != 1 ||
-		    [layout stride] < 16 || [layout stride] > UINT32_MAX || [a offset] > [layout stride] - 16 ||
+		const BOOL perPatch = [layout stepFunction] == MTLVertexStepFunctionPerPatch;
+		if ((!perPatch && [layout stepFunction] != MTLVertexStepFunctionPerPatchControlPoint) || [layout stepRate] != 1 ||
+		    [layout stride] < bytes || [layout stride] > UINT32_MAX || [a offset] > [layout stride] - bytes ||
 		    (([a offset] | [layout stride]) & 3))
-			return @"patch input needs word-aligned float4s inside a fixed stride per control point";
-		p->inputs[i] = (struct arcturus_engine_patch_attribute){(unsigned)[a bufferIndex], (unsigned)[layout stride], (unsigned)[a offset]};
-		p->attributes++;
+			return @"patch input needs aligned floats inside a fixed stride per patch or control point";
+		p->inputs[p->attributes++] = (struct arcturus_engine_patch_attribute){
+		    (unsigned)[a bufferIndex], (unsigned)[layout stride], (unsigned)[a offset], i, (unsigned)[a format], perPatch ? 1u : 0u};
 	}
 	if (!p->attributes && p->index_bytes) {
 		return @"indexed control points require a vertex stream";

@@ -215,6 +215,7 @@ T:	graphics/arcturus/validation/compiler_test.cpp (run by the Arcturus Makefile 
 T:	graphics/arcturus/tools/kernels/apple3_array_direct.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/tools/kernels/apple3_array_set.ll (input to compiler_test.cpp)
 T:	graphics/arcturus/validation/fp32_probe_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/tools/kernels/apple3_patch_layout.ll (input to patch_resources_test.cpp)
 T:	graphics/arcturus/validation/patch_resources_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/patch_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/msaa_test.cpp (run by the Arcturus Makefile below)

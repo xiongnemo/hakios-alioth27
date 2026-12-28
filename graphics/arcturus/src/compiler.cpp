@@ -1918,8 +1918,9 @@ bool hasCompiler() { return theCompiler() != nullptr; }
 // same IBO table. Slot 0 is the factors, 1 two vec4s of draw parameters,
 // 2 the optional patch index buffer, followed by control point streams
 // and optionally their common indices. No readback of either index list.
-// The first interface supports dense float4 attributes, or a procedural
-// domain shader which needs no attributes but still requires a VS->HS link.
+// The internal interface is dense float4. The generated VS reads only the
+// actual components and repeats patch attributes across the patch's lanes.
+// A procedural domain still requires a VS->HS link.
 std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, unsigned indexBytes, unsigned points,
                                                         unsigned attributes, std::string* why, const PatchInputs* inputs) {
     if (!apple3() || a6xx::kChipId != 0x06050002u || !hasCompiler() || !points || points > 32 ||
@@ -1960,6 +1961,7 @@ std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, u
     // any per-control-point index. The HS indexes its factors independently.
     auto* vertex = nir_load_vertex_id(&b);
     nir_def* at = nullptr;
+    nir_def* patchAt = nullptr;
     if (attributes) {
         auto* local = nir_udiv(&b, vertex, nir_imm_int(&b, points));
         auto* lane = nir_isub(&b, vertex, nir_imul_imm(&b, local, points));
@@ -1971,6 +1973,7 @@ std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, u
         auto* limits = load(1, nir_imm_int(&b, 16), indexBytes == 2 ? 4 : 3);
         auto* zero = nir_imm_int(&b, 0);
         patch = nir_bcsel(&b, nir_ult(&b, patch, nir_channel(&b, limits, 0)), patch, zero);
+        patchAt = patch;
         auto* point = nir_iadd(&b, nir_imul_imm(&b, patch, points), lane);
         if (indexBytes) {
             auto* offset = nir_imul_imm(&b, point, indexBytes);
@@ -1997,8 +2000,22 @@ std::unique_ptr<CompiledPatchVertex> compilePatchVertex(bool quad, bool remap, u
                 refuse(why, "missing patch input stream");
                 return nullptr;
             }
-            auto* base = nir_imul_imm(&b, at, inputs->streams[a.stream].stride);
-            data = load(stream + a.stream, nir_iadd_imm(&b, base, a.offset), 4);
+            const auto& input = inputs->streams[a.stream];
+            if (!a.components || a.components > 4 || input.stride < a.components * 4 ||
+                a.offset > input.stride - a.components * 4 || ((input.stride | a.offset) & 3)) {
+                refuse(why, "invalid patch attribute span");
+                return nullptr;
+            }
+            // A per-patch value follows patch indices, never control-point
+            // indices. The last element can end exactly at the BO boundary.
+            auto* base = nir_imul_imm(&b, input.perPatch ? patchAt : at, input.stride);
+            data = load(stream + a.stream, nir_iadd_imm(&b, base, a.offset), a.components);
+            if (a.components < 4) {
+                nir_def* values[4];
+                for (unsigned j = 0; j < 4; ++j)
+                    values[j] = j < a.components ? nir_channel(&b, data, j) : nir_imm_float(&b, j == 3 ? 1.0f : 0.0f);
+                data = nir_vec(&b, values, 4);
+            }
         } else {
             data = load(stream, nir_iadd_imm(&b, at, i * 16), 4);
         }

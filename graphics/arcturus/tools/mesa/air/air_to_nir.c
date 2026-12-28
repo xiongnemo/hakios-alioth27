@@ -3921,6 +3921,49 @@ translate_direct_array(struct air_ctx *c, const struct air_md *node, unsigned pa
    return true;
 }
 
+/* A patch descriptor uses the stage-in table only for the uncached
+ * domain compile. The generated VS and HS carry one vec4 per descriptor
+ * entry. Keep Metal attribute locations and declaration order distinct.
+ * For a per-patch stream the same value is present on every lane. */
+static nir_variable *
+patch_input_var(struct air_ctx *c, const struct air_md *node, const struct air_type *t,
+                unsigned location, bool per_patch)
+{
+   const struct air_stage_in *s = c->options && c->options->apple3 ? c->options->stage_in : NULL;
+   unsigned slot = location;
+   if (s) {
+      if (s->num_attributes > ARRAY_SIZE(s->attributes) || s->num_layouts > ARRAY_SIZE(s->layouts))
+         return NULL;
+      for (slot = 0; slot < s->num_attributes; slot++)
+         if (s->attributes[slot].location == location)
+            break;
+      if (slot == s->num_attributes || slot >= 31 ||
+          air_type_scalar(t)->kind != AIR_TYPE_FLOAT ||
+          s->attributes[slot].format != 27 + air_nir_components(t))
+         return NULL;
+      unsigned b = 0;
+      while (b < s->num_layouts && s->layouts[b].buffer_index != s->attributes[slot].buffer_index)
+         b++;
+      if (b == s->num_layouts || s->layouts[b].step_rate != 1 ||
+          s->layouts[b].step_function != (per_patch ? 3 : 4))
+         return NULL;
+   } else if (per_patch || slot >= ARRAY_SIZE(c->cp_vars)) {
+      return NULL;
+   }
+   nir_foreach_variable_with_modes(prev, c->nir, nir_var_shader_in)
+      if (prev->data.location == VARYING_SLOT_VAR0 + (int)slot)
+         return NULL;
+   const struct glsl_type *type = glsl_vector_type(air_type_is_float(air_type_scalar(t))
+                                                       ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT,
+                                                    air_nir_components(t));
+   nir_variable *v = nir_variable_create(c->nir, nir_var_shader_in,
+                                          glsl_array_type(type, c->cp_count, 0),
+                                          md_key_str(node, "air.arg_name"));
+   v->data.location = VARYING_SLOT_VAR0 + slot;
+   v->data.driver_location = c->nir->num_inputs++;
+   return v;
+}
+
 static bool
 translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_varying)
 {
@@ -3972,22 +4015,19 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       const struct air_type *rt = c->cp_fn->fn_type ? c->cp_fn->fn_type->elem : NULL;
       if (!rt || rt->kind != AIR_TYPE_STRUCT)
          return air_error(c, "interface: a control point function that returns no struct");
-      for (unsigned k = 3, m = 0; k < node->num_ops && m < rt->num_members; k++, m++) {
-         const struct air_md *an = node->ops[k];
+      if (rt->num_members > ARRAY_SIZE(c->cp_vars) || node->num_ops < 3 + rt->num_members)
+         return air_error(c, "interface: invalid control point attribute count");
+      for (unsigned m = 0; m < rt->num_members; m++) {
+         const struct air_md *an = node->ops[3 + m];
          uint64_t loc = 0;
-         if (!an || an->kind != AIR_MD_NODE || !md_key_int(an, "air.location_index", &loc) ||
-             loc >= ARRAY_SIZE(c->cp_vars))
+         if (!an || an->kind != AIR_MD_NODE || !md_key_int(an, "air.location_index", &loc) || loc >= 31)
             return air_error(c, "interface: a control point attribute without a location");
-         const struct air_type *mt = rt->members[m];
-         const struct glsl_type *et = glsl_vector_type(air_type_is_float(air_type_scalar(mt))
-                                                          ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT,
-                                                       air_nir_components(mt));
-         nir_variable *v = nir_variable_create(c->nir, nir_var_shader_in,
-                                               glsl_array_type(et, c->cp_count, 0),
-                                               md_key_str(an, "air.arg_name"));
-         v->data.location = VARYING_SLOT_VAR0 + (unsigned)loc;
-         v->data.driver_location = c->nir->num_inputs++;
-         c->cp_vars[loc] = v;
+         nir_variable *v = patch_input_var(c, an, rt->members[m], (unsigned)loc, false);
+         if (!v)
+            return air_error(c, "interface: missing or incompatible control point attribute %u", (unsigned)loc);
+         /* extractvalue on a described patch addresses the struct member in
+          * declaration order. Preserve the old convention outside the trial. */
+         c->cp_vars[c->options && c->options->apple3 && c->options->stage_in ? m : (unsigned)loc] = v;
       }
       struct air_ptr np = { .class = AIR_PTR_NONE };
       c->params[param] = air_val_ptr(c, np);
@@ -4280,6 +4320,24 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       }
       c->params[param] = fetch_target(c, node, t, n);
       return c->params[param] != NULL;
+   }
+
+   if (c->nir->info.stage == MESA_SHADER_TESS_EVAL && c->options && c->options->apple3 &&
+       (md_key(node, "air.vertex_input") >= 0 || md_key(node, "air.stage_in") >= 0 ||
+        md_key(node, "air.patch_input") >= 0)) {
+      if (md_key(node, "air.arg_unused") >= 0) {
+         c->params[param] = air_zero_val(c, t);
+         return c->params[param] != NULL;
+      }
+      uint64_t loc;
+      if (!md_key_int(node, "air.location_index", &loc) || loc >= 31)
+         return air_error(c, "interface: missing per-patch attribute location");
+      nir_variable *v = patch_input_var(c, node, t, (unsigned)loc, true);
+      if (!v)
+         return air_error(c, "interface: missing or incompatible per-patch attribute %u", (unsigned)loc);
+      nir_deref_instr *lane = nir_build_deref_array(&c->b, nir_build_deref_var(&c->b, v), nir_imm_int(&c->b, 0));
+      c->params[param] = air_val_ssa(c, nir_load_deref(&c->b, lane));
+      return true;
    }
 
    if (md_key(node, "air.fragment_input") >= 0 || md_key(node, "air.vertex_input") >= 0 ||

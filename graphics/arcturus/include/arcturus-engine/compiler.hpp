@@ -96,8 +96,8 @@ struct CompiledKernel {
 // Metal locations map to dense, private VS descriptors, one per distinct
 // buffer. The DS still sees application resources at their Metal indices.
 struct PatchInputs {
-    struct Stream { uint32_t buffer, stride, bytes; } streams[kMaxVertexBuffers]{};
-    struct Attribute { uint32_t stream, offset; } attributes[kMaxVertexAttributes]{};
+    struct Stream { uint32_t buffer, stride, bytes; bool perPatch; } streams[kMaxVertexBuffers]{};
+    struct Attribute { uint32_t stream, offset, components; } attributes[kMaxVertexAttributes]{};
     uint32_t count = 0;
 };
 
