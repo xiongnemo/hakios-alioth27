@@ -296,6 +296,21 @@ test_swap_guard(void)
 	assert(fb_swap_reject(2, FB_ELSE, true, 7, 7, 2, 2)); /* used to show this */
 	assert(!fb_swap_reject(2, FB_ELSE, true, 7, 8, 2, 2)); /* final check sees a late submission */
 	assert(!fb_swap_reject(2, FB_ELSE, true, 0xffffffff, 1, 2, 2));
+	/* SG2, A retires after B, then another B and a new C. Only B may
+	 * skip the wait. Neither kind of repeat is a timeout or a drop. */
+	assert(fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 7, 7, 5, 5));
+	assert(fb_repeat_direct(1, 2, FB_SAME, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, fb_scan_role_of(true, false, true), true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_ELSE, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(0, 2, FB_NEXT, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(2, 2, FB_NEXT, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 1, FB_NEXT, true, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, false, true, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, false, true, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, false, 7, 7, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 0, 0, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 7, 8, 5, 5));
+	assert(!fb_repeat_direct(1, 2, FB_NEXT, true, true, true, 7, 7, 5, 6));
 	const unsigned lim[] = { 1000, 4000, 8000, 16000, 33000 };
 	for (unsigned i = 0; i < 5; i++) {
 		assert(fb_submit_bucket(lim[i] - 1) == i);

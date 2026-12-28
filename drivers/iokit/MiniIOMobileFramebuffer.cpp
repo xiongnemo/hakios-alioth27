@@ -313,6 +313,10 @@ static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", 0);
  * presenting a different stale full-screen page after 33 ms. Multi-layer swaps keep their old policy.
  * Off by default. Independently of fb_swap_wait, never signal a latch on a drop. */
 static TUNABLE(uint32_t, gSwapGuard, "fb_swap_guard", 0);
+/* Boot-arg fb_swap_repeat=1: with fb_swap_guard=2 on alioth, skip the wait for a new
+ * submission on an unchanged direct repeat of the front or pending page. Still wait
+ * for GPU completion and a real display latch. Off by default. */
+static TUNABLE(uint32_t, gSwapRepeat, "fb_swap_repeat", 0);
 #define SWAP_WAIT_GONE_MS       50                      /* one that asks to be held: no longer than this */
 #define SWAP_WAIT_OLD_MS        100                     /* after the last swap by this, whatever was handed over is on the panel or never will be */
 #define INTF_INTR_CLEAR         0x1c8
@@ -582,7 +586,7 @@ public:
 	uint32_t        fGuard;
 	struct {
 		uint32_t seen[FB_ROLES], timeout[FB_ROLES], late[6];
-		uint32_t drops, cpu, held, beforeShow, unknown, probes;
+		uint32_t drops, cpu, held, beforeShow, unknown, probes, sameRepeat, nextRepeat;
 		uint64_t maxUs, holdUs;
 		int32_t swapPid, writePid, signaller;
 		uint32_t events[ME_STATES], unchanged[ME_STATES];
@@ -2828,6 +2832,9 @@ IOMobileFramebuffer::swapReport(void)
 	    g.events[ME_NONE], g.unchanged[ME_NONE], g.events[ME_PENDING], g.unchanged[ME_PENDING],
 	    g.events[ME_READY], g.unchanged[ME_READY], g.events[ME_BAD], g.unchanged[ME_BAD],
 	    g.events[ME_FORMAT], g.unchanged[ME_FORMAT], signal, g.signaller);
+	if (fGuard == 2 && gSwapRepeat == 1) {
+		IOLog("fb-stale: repeat front=%u pending=%u\n", g.sameRepeat, g.nextRepeat);
+	}
 	bzero(&fStale, sizeof(fStale));
 	fGuardSince = mach_absolute_time();
 }
@@ -2886,11 +2893,18 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    (slot < SHOWN_SLOTS ? fShown[slot].drawn : 0);
 		if (prior && prior == __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE)) {
 			uint64_t waitedUs = 0;
-			enum fb_scan_role role = fGuard ? scanRole(s) : FB_ELSE;
 			const bool page = fGuard == 2 && layer == 0 && fGraphics && !fFlipQuiescing && fLayersShown == 1 &&
 			    s->info.width == fWidth && s->info.height == fHeight && wholePage(swap, s);
+			const bool candidate = page && gSwapRepeat == 1 && fShowEvent.state == ME_NONE && fFlipCount != 0;
+			if (candidate) pollFlipSettle();
+			const enum fb_scan_role role = fGuard ? scanRole(s) : FB_ELSE;
+			uint64_t address;
+			const bool repeat = candidate && role != FB_ELSE &&
+			    fb_repeat_direct(gSwapRepeat, fGuard, role, page, scanoutOf(swap, surfaces, &address) == s,
+			        fShowEvent.state == ME_NONE, prior, __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE),
+			        s->fbSeed, __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE));
 			const uint64_t limit = page ? began + usToAbs(SWAP_NEW_MS * 1000) : 0;
-			while (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior && waitedUs < SWAP_NEW_MS * 1000) {
+			while (!repeat && __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior && waitedUs < SWAP_NEW_MS * 1000) {
 				if (page && role == FB_ELSE && mach_absolute_time() >= limit) break;
 				delay_for_interval(200, NSEC_PER_USEC);
 				waitedUs += 200;
@@ -2900,7 +2914,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				fStale.seen[role]++;
 				swapPid(&fStale.swapPid, fShowPid);
 			}
-			if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior) {
+			if (repeat) {
+				if (role == FB_NEXT) fStale.nextRepeat++;
+				else fStale.sameRepeat++;
+				/* Fall through to MiniIOSurfaceDrawn and the normal flip. */
+			} else if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == prior) {
 				/* A completed CPU write also supplies new pixels. A shared
 				 * page's seed by itself changes at lock as well as unlock. */
 				const bool cpu = fGuard && s->fbSeed != __atomic_load_n(&s->fbUnlocked, __ATOMIC_ACQUIRE);
