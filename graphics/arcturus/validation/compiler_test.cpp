@@ -2610,6 +2610,79 @@ TEST(dispatch_threads_compiles_global_grid_values_and_a_barrier_with_distinct_ca
     CHECK(seen);
 }
 
+TEST(readonly_cache_reads_seed_and_private_files_and_keeps_new_compiles_in_memory_only) {
+    if (!hasCompiler()) return;
+    const auto vs = bitcodeOf("tri_flat_vs"), cs = bitcodeOf("tex_fill");
+    CHECK(!vs.empty() && !cs.empty());
+    if (vs.empty() || cs.empty()) return;
+    char base[] = "/tmp/arcturus-readonly-XXXXXX";
+    if (!mkdtemp(base)) { CHECK(false); return; }
+    const std::string seed = std::string(base) + "/seed";
+    const std::string local = std::string(base) + "/local";
+    CHECK(mkdir(seed.c_str(), 0700) == 0);
+    CHECK(mkdir(local.c_str(), 0700) == 0);
+    auto files = [](const std::string& dir) {
+        std::vector<std::string> paths;
+        if (DIR* d = opendir(dir.c_str())) {
+            while (dirent* e = readdir(d))
+                if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) paths.push_back(dir + "/" + e->d_name);
+            closedir(d);
+        }
+        return paths;
+    };
+    unsigned stages = 0, kernels = 0;
+    trimCompilerCaches(stages, kernels);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    setenv("ARCTURUS_ENGINE_CACHE", seed.c_str(), 1);
+    std::string why;
+    auto compile = [&] {
+        CHECK(compileStage(vs.data(), vs.size(), &why) != nullptr);
+        CHECK(compileAir(cs.data(), cs.size(), &why) != nullptr);
+    };
+    compile(); // Default writes both files. Use them as an image seed and then as a private cache.
+    CHECK_EQ(files(seed).size(), size_t(2));
+    trimCompilerCaches(stages, kernels);
+    arcturus_engine_cache_readonly(1);
+    setenv("ARCTURUS_ENGINE_CACHE_SEED", seed.c_str(), 1);
+    setenv("ARCTURUS_ENGINE_CACHE", local.c_str(), 1);
+    static unsigned hits;
+    hits = 0;
+    setPhaseLog([](const char* s) { if (strstr(s, "status=hit")) ++hits; });
+    compile();
+    CHECK_EQ(hits, 2u);
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    setenv("ARCTURUS_ENGINE_CACHE", seed.c_str(), 1);
+    trimCompilerCaches(stages, kernels);
+    compile();
+    CHECK_EQ(hits, 4u);
+    setenv("ARCTURUS_ENGINE_CACHE", local.c_str(), 1);
+    trimCompilerCaches(stages, kernels);
+    compile();
+    CHECK_EQ(hits, 4u);
+    compile();
+    CHECK_EQ(hits, 6u);
+    CHECK(files(local).empty());
+    const std::string stale = local + "/stale.stage";
+    if (FILE* f = fopen(stale.c_str(), "wb")) fclose(f);
+    CHECK_EQ(arcturus_engine_cache_prune(), 0u);
+    CHECK(access(stale.c_str(), F_OK) == 0);
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    trimCompilerCaches(stages, kernels);
+    CHECK(compileStageCached(vs.data(), vs.size()) == nullptr);
+    compile();
+    CHECK_EQ(hits, 6u);
+    compile();
+    CHECK_EQ(hits, 8u);
+    setPhaseLog(nullptr);
+    arcturus_engine_cache_readonly(0);
+    trimCompilerCaches(stages, kernels);
+    for (const auto& dir : {seed, local}) {
+        for (const auto& file : files(dir)) CHECK(unlink(file.c_str()) == 0);
+        CHECK(rmdir(dir.c_str()) == 0);
+    }
+    CHECK(rmdir(base) == 0);
+}
+
 TEST(render_and_compute_cache_files_belong_to_the_build_chip) {
     if (!hasCompiler()) return;
     auto vertex = bitcodeOf("tri_flat_vs"), compute = bitcodeOf("tex_fill");

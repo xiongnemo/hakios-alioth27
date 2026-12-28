@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../runtime/fp32_probe.h"
 #include "test.hpp"
+#include <cstdlib>
 #include <initializer_list>
 #include <string>
 
@@ -186,6 +187,34 @@ TEST(dynamic_stride_gate_and_ns_width_values_are_independent_of_signed_base) {
     CHECK(!hm_binding_stride(0) && !hm_binding_stride(4096) && !hm_binding_stride(65536 + 12));
     CHECK(hm_binding_range(30, 1, 31) && hm_binding_range(31, 0, 31));
     CHECK(!hm_binding_range(31, 1, 31) && !hm_binding_range(2, UINT64_MAX, 31) && !hm_binding_range(UINT64_MAX, 2, 31));
+}
+
+TEST(readonly_cache_requires_an_exact_process_and_never_creates_or_repairs_a_directory) {
+    const char* args = "metal=1 metal_cache_readonly=ArcCheck gpu=1";
+    CHECK(hm_readonly_requested("ArcCheck", args));
+    CHECK(!hm_readonly_requested("ArcOrder", args));
+    for (const char* arg : {"", "metal_cache_readonly", "metal_cache_readonly=", "metal_cache_readonly=0", "metal_cache_readonly=1",
+                            "metal_cache_readonly=ArcCheck,ArcOrder", "metal_cache_readonly=ArcCheck metal_cache_readonly=ArcCheck"})
+        CHECK(!hm_readonly_requested("ArcCheck", arg));
+    char base[] = "/tmp/arcturus-dir-XXXXXX";
+    if (!mkdtemp(base)) { CHECK(false); return; }
+    const std::string leaf = std::string(base) + "/cache";
+    const char* dir = leaf.c_str();
+    CHECK(!hm_own_cache_dir(dir, true));
+    CHECK(access(dir, F_OK) != 0);
+    CHECK(hm_own_cache_dir(dir, false));
+    CHECK(hm_own_cache_dir(dir, true));
+    CHECK(chmod(dir, 0777) == 0);
+    CHECK(!hm_own_cache_dir(dir, true));
+    struct stat st{};
+    CHECK(lstat(dir, &st) == 0 && (st.st_mode & 0777) == 0777);
+    CHECK(hm_own_cache_dir(dir, false));
+    CHECK(lstat(dir, &st) == 0 && (st.st_mode & 0777) == 0700);
+    CHECK(rmdir(dir) == 0);
+    CHECK(symlink(base, dir) == 0);
+    CHECK(!hm_own_cache_dir(dir, true));
+    CHECK(unlink(dir) == 0);
+    CHECK(rmdir(base) == 0);
 }
 
 TEST(trim_needs_a_single_opted_in_process_and_chip) {

@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* A missing token has a NULL value. Bare, empty and repeated keys are
  * ambiguous and must never turn a feature on. Scan the whole argument list. */
@@ -58,6 +60,35 @@ hm_trim_requested(uint32_t chip, const char *name, const char *args)
 	size_t length;
 	return chip == 0x06050002u && hm_device_process(name) &&
 	       hm_device_option(args, "metal_trim", &value, &length) &&
+	       value && strlen(name) == length && !memcmp(value, name, length);
+}
+
+/*
+ * Whether DIR may hold this process's compiled stages: made 0700 when missing, and taken only when it is a directory
+ * (not a link) of this process's user. The stages in it are machine code the GPU runs in the window server and loaded
+ * without a second look at where they came from, so no one else may write there. A process shown the device compiles
+ * its own stages (hm_shown(): iconservicesagent and the others of metal_procs=, as mobile), so the cache is per user:
+ * one that finds the directory another user's goes on to the next. A directory of its own that an older build made open
+ * to all (01777) is closed again; a stage someone else left in it is not this user's or root's, and the loader
+ * (compiler.cpp: stageCacheLoad) passes over it and compiles the stage again.
+ * A read-only client never creates a directory, changes its mode or upgrades it to a trusted seed.
+ */
+static inline bool
+hm_own_cache_dir(const char *dir, bool read_only)
+{
+	struct stat st;
+	if (!read_only) mkdir(dir, 0700);
+	if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return false;
+	if ((st.st_mode & 07077) != 0 && (read_only || chmod(dir, 0700) != 0)) return false;
+	return access(dir, (read_only ? R_OK : W_OK) | X_OK) == 0;
+}
+
+static inline bool
+hm_readonly_requested(const char *name, const char *args)
+{
+	const char *value;
+	size_t length;
+	return hm_device_process(name) && hm_device_option(args, "metal_cache_readonly", &value, &length) &&
 	       value && strlen(name) == length && !memcmp(value, name, length);
 }
 

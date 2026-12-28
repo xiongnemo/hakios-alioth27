@@ -3980,28 +3980,26 @@ hmd_install(void)
 	}
 }
 
-/*
- * Whether DIR may hold this process's compiled stages: made 0700 when missing, and taken only when it is a directory
- * (not a link) of this process's user. The stages in it are machine code the GPU runs in the window server and loaded
- * without a second look at where they came from, so no one else may write there. A process shown the device compiles
- * its own stages (hm_shown(): iconservicesagent and the others of metal_procs=, as mobile), so the cache is per user:
- * one that finds the directory another user's goes on to the next. A directory of its own that an older build made open
- * to all (01777) is closed again; a stage someone else left in it is not this user's or root's, and the loader
- * (compiler.cpp: stageCacheLoad) passes over it and compiles the stage again.
- */
-static bool
-hm_own_cache_dir(const char *dir)
-{
-	struct stat st;
+static bool hm_cache_readonly;
 
-	mkdir(dir, 0700);
-	if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
-		return false;
-	}
-	if ((st.st_mode & 07077) != 0 && chmod(dir, 0700) != 0) {
-		return false;
-	}
-	return access(dir, W_OK | X_OK) == 0;
+static void
+hm_cache_policy(void)
+{
+	/* Before touching any directory. The device open itself consults the
+	 * local cache for the boot progress count. */
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		char args[2048] = "";
+		size_t size = sizeof(args);
+		if (arcturus_engine_chip_known(0x06050002u) &&
+		    sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		    size && size <= sizeof(args) && args[size - 1] == 0 &&
+		    hm_readonly_requested(getprogname(), args)) {
+			hm_cache_readonly = true;
+			arcturus_engine_cache_readonly(1);
+			hm_print("metal-cache: read-only enabled for %s\n", getprogname());
+		}
+	});
 }
 
 /*
@@ -4195,22 +4193,23 @@ hm_device_policy(uint32_t chip)
 	/* (HM_CACHE_DIR made by the system for all, root's and sticky: this user's directory inside it, HM_CACHE_DIR/UID --
 	 * hm_shared_cache_parent()) */
 	{
+		hm_cache_policy();
 		char mine[64], shared[sizeof(HM_CACHE_DIR) + 16];
 		const char *dir = NULL;
 		const bool parent = hm_shared_cache_parent(HM_CACHE_DIR);
 
 		snprintf(mine, sizeof(mine), "/var/tmp/arcturus-engine-cache-%u", (unsigned)geteuid());
 		snprintf(shared, sizeof(shared), "%s/%u", HM_CACHE_DIR, (unsigned)geteuid());
-		if (hm_own_cache_dir(parent ? shared : HM_CACHE_DIR)) {
+		if (hm_own_cache_dir(parent ? shared : HM_CACHE_DIR, hm_cache_readonly)) {
 			dir = parent ? shared : HM_CACHE_DIR;
-		} else if (hm_own_cache_dir("/var/tmp/arcturus-engine-cache")) {
+		} else if (hm_own_cache_dir("/var/tmp/arcturus-engine-cache", hm_cache_readonly)) {
 			dir = "/var/tmp/arcturus-engine-cache";
-		} else if (hm_own_cache_dir(mine)) {
+		} else if (hm_own_cache_dir(mine, hm_cache_readonly)) {
 			dir = mine;
 		}
 		if (dir != NULL) {
 			setenv("ARCTURUS_ENGINE_CACHE", dir, 0);
-		} else {
+		} else if (!hm_cache_readonly) {
 			HM_ONCE("shader cache: no writable directory selected (all three candidates unavailable)\n");
 		}
 	}
@@ -11983,7 +11982,7 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 	if (hm_folds == nil) hm_folds = [[NSMutableDictionary alloc] init];
 	[hm_folds setObject:[NSData dataWithBytes:fold length:length] forKey:@(key)];
 	pthread_mutex_unlock(&hm_folds_lock);
-	if (!hm_fold_path(key, path, sizeof(path))) return;
+	if (hm_cache_readonly || !hm_fold_path(key, path, sizeof(path))) return;
 	snprintf(tmp, sizeof(tmp), "%s.%d", path, getpid());
 	FILE *f = fopen(tmp, "wb");
 	if (f == NULL) return;
@@ -11998,6 +11997,7 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 static void
 hm_warmup_write_status(uint32_t done, uint32_t total, int running, uint32_t folds, const char *label)
 {
+	if (hm_cache_readonly) return;
 	const char *path = "/private/var/tmp/arcturus_warmup.status";
 	char tmp[96];
 	snprintf(tmp, sizeof(tmp), "%s.%d", path, getpid());
@@ -12067,7 +12067,8 @@ hm_prewarm_start(void)
 		return;
 	}
 	hm_warmup_write_status(0, total, 0, 0, "waiting_for_start");
-	if (!hm_boot_arg_set("arcturus_hud=0")) {
+	/* No status file in read-only mode, so the HUD will have nothing to acknowledge. */
+	if (!hm_cache_readonly && !hm_boot_arg_set("arcturus_hud=0")) {
 		for (unsigned waitMs = 0; waitMs < 300000; waitMs += 40) {
 			if (access("/private/var/tmp/arcturus_warmup.go", F_OK) == 0) break;
 			if (access("/private/var/tmp/arcturus_warmup.done", F_OK) == 0) {

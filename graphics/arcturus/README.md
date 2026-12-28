@@ -120,6 +120,17 @@ The line reports idle BO bytes and estimated texture storage in KiB, cache entry
 in KiB before and after the event. A footprint of -1 means the kernel did not provide that field.
 References held by pending commands can delay an actual reduction in footprint.
 
+### Read-only shader cache on alioth
+
+Use `metal_cache_readonly=backboardd` for one exact process on the A650. The option defaults to off.
+Look for `metal-cache: read-only enabled for backboardd`. This process can read image seeds and existing
+private cache files. Its newly compiled stages, kernels and fold maps stay in memory. It skips directory
+creation, mode repairs, pruning and the warmup status file. Other processes keep their own write policy.
+
+Compare runs of the same build and seed generation. A seed hit already avoids a new file. Only misses
+that would otherwise create files in the RAM filesystem can save space. Another process, a restart or
+a cache trim may require another compile. Leave the option off when collecting new seeds.
+
 ### Apple3 validation on alioth
 
 Use `metal_apple3=SystemCheck` to opt a single executable into the Apple3

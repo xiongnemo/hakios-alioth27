@@ -1740,6 +1740,7 @@ arcturus_engine_program* arcturus_engine_program_specialize_cached(arcturus_engi
 
 const char* arcturus_engine_compiler_build(void) { return compilerBuild(); }
 unsigned arcturus_engine_cache_prune(void) { return stageCachePrune(); }
+void arcturus_engine_cache_readonly(int enabled) { compilerCacheReadOnly(enabled != 0); }
 unsigned arcturus_engine_cache_generation(void) { return stageCacheGen(); }
 
 void arcturus_engine_compiler_apple3(int enabled) { compilerSetApple3(enabled != 0); }

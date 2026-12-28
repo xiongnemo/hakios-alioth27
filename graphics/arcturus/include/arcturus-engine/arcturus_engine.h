@@ -410,6 +410,8 @@ const char *arcturus_engine_compiler_build(void);
 /* the compiled stages of the writable cache (ARCTURUS_ENGINE_CACHE) that are of other builds of the compiler, taken away:
  * how many */
 unsigned arcturus_engine_cache_prune(void);
+/* Set once before use. Still load local and seed entries, keep misses only in this process. */
+void arcturus_engine_cache_readonly(int enabled);
 /* the stage cache's generation: its files' names begin with it as 8 hex digits (0: no compiler) */
 unsigned arcturus_engine_cache_generation(void);
 /* Process-local diagnostic. A zero mask requests the unmodified compiler. */

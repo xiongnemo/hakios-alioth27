@@ -37,6 +37,8 @@ thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
 }
 
 void (*stageLookedUp)() = nullptr;
+static std::atomic<bool> cacheReadOnly{false};
+void compilerCacheReadOnly(bool enabled) { cacheReadOnly.store(enabled); }
 static std::atomic<bool> apple3Trial{false};
 bool compilerSetApple3(bool enabled) { return apple3Trial.exchange(enabled); }
 
@@ -2140,14 +2142,15 @@ static uint32_t stageCacheGeneration() {
     return g ^ (splitLocals() ? kSplitLocalsTag : 0u) ^ (apple3() ? kApple3Tag : 0u) ^ (probe().mask << 1);
 }
 
-// The file name of a stage in the cache (no directory), "" when no cache is configured: the writable directory
+// The file name of a stage in the cache (no directory), "" when no cache is configured. Read-only clients
+// always use the key to remember their own compiles. The disk search order is the user directory
 // ARCTURUS_ENGINE_CACHE, and the read-only ones ARCTURUS_ENGINE_CACHE_SEED (':' between them) -- stages compiled on an
 // earlier boot and put into the system image, looked in after the writable one and never written.
 std::string stageCacheName(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known,
                            uint32_t fbSamples) {
     const char* dir = getenv("ARCTURUS_ENGINE_CACHE");
     const char* seed = getenv("ARCTURUS_ENGINE_CACHE_SEED");
-    if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0)) return {};
+    if ((dir == nullptr || dir[0] == 0) && (seed == nullptr || seed[0] == 0) && !cacheReadOnly.load()) return {};
     uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
     auto mix = [&](const void* p, size_t n) {
         for (size_t i = 0; i < n; i++) {
@@ -2196,8 +2199,8 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
     return name;
 }
 
-// the writable cache's path for NAME, "" when there is none
-std::string stageCacheWritable(const std::string& name) {
+// The user cache path for NAME. The same path is searched in read-only mode.
+std::string stageCacheLocalPath(const std::string& name) {
     const char* dir = getenv("ARCTURUS_ENGINE_CACHE");
     if (dir == nullptr || dir[0] == 0 || name.empty()) return {};
     return std::string(dir) + name;
@@ -2426,7 +2429,7 @@ uint32_t stageCacheGen() { return stageCacheGeneration(); }
 // Every stage of the writable cache (ARCTURUS_ENGINE_CACHE) that is not of this build's generation, taken away: those of
 // other builds, and those named before the generation was in the name. How many went.
 unsigned stageCachePrune() {
-    if (probe().mask) return 0;
+    if (probe().mask || cacheReadOnly.load()) return 0;
     const char* dir = getenv("ARCTURUS_ENGINE_CACHE");
     if (dir == nullptr || dir[0] == 0) return 0;
     DIR* d = opendir(dir);
@@ -2539,11 +2542,22 @@ void storeStageMem(const std::string& fullPath, const std::shared_ptr<const Comp
     c.mem[fullPath] = StageMemEntry{fullPath, sz, sec, nsec, stage};
 }
 
+// A locally compiled miss has no backing file. Separate those entries from
+// path keys with a byte that cannot occur in a filesystem path. A disk hit
+// always goes through the existing ownership and file-change checks.
+static std::string transientKey(const std::string& name) { return std::string(1, '\0') + name; }
+
 std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
                                                       const KnownBuffer* known, uint32_t fbSamples, std::string* hitPath) {
     if (theCompiler() == nullptr) return nullptr;
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
-    const std::string cached = stageCacheWritable(name);
+    if (cacheReadOnly.load() && !name.empty()) {
+        StageMemCache& c = stageMemCache();
+        std::lock_guard<std::mutex> lk(c.mu);
+        auto it = c.mem.find(transientKey(name));
+        if (it != c.mem.end()) return cloneStage(*it->second.stage);
+    }
+    const std::string cached = stageCacheLocalPath(name);
     if (!cached.empty()) {
         if (std::unique_ptr<CompiledStage> s = lookupStageMem(cached, false)) {
             if (hitPath != nullptr) *hitPath = cached;
@@ -2630,7 +2644,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     Phases timer;
     if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples)) return timer.result(std::move(s), true);
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples);
-    const std::string cached = stageCacheWritable(name);
+    const std::string cached = stageCacheLocalPath(name);
     // Deduplicate concurrent compiles of the identical specialization key across pipelines while still respecting
     // disk/seed changes cleanly via cached path validation.
     bool enteredInFlight = false;
@@ -2672,7 +2686,14 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         theCompiler()->has_preamble = true;
         chosen = without != nullptr && preferWithoutPreamble(with->stage.k, without->stage.k) ? std::move(without) : std::move(with);
     }
-    if (chosen != nullptr && !cached.empty()) {
+    if (chosen && cacheReadOnly.load() && !name.empty()) {
+        StageMemCache& c = stageMemCache();
+        const std::string key = transientKey(name);
+        std::shared_ptr<const CompiledStage> stage = cloneStage(*chosen);
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (c.mem.size() >= 1024 && c.mem.find(key) == c.mem.end()) c.mem.clear();
+        c.mem[key] = StageMemEntry{"", 0, 0, 0, std::move(stage)};
+    } else if (chosen && !cached.empty()) {
         stageCacheSave(cached, *chosen);
         storeStageMem(cached, std::make_shared<const CompiledStage>(*cloneStage(*chosen)));
     }
@@ -2877,7 +2898,7 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name, bool
         if (c.mem.size() >= 1024 && c.mem.find(name) == c.mem.end()) c.mem.clear();
         c.mem[name] = k;
     };
-    const std::string cached = stageCacheWritable(name);
+    const std::string cached = stageCacheLocalPath(name);
     if (!cached.empty()) {
         if (std::unique_ptr<CompiledKernel> k = kernelCacheLoad(cached, false, splitGrid)) {
             store(std::make_shared<const CompiledKernel>(*cloneKernel(*k)));
@@ -2955,8 +2976,8 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
 
     std::unique_ptr<CompiledKernel> out = compileAirOnce(timer, bitcode, size, why, constants, splitGrid);
     if (out != nullptr) {
-        const std::string cached = stageCacheWritable(name);
-        if (!cached.empty()) kernelCacheSave(cached, *out, splitGrid);
+        const std::string cached = stageCacheLocalPath(name);
+        if (!cached.empty() && !cacheReadOnly.load()) kernelCacheSave(cached, *out, splitGrid);
         KernelMemCache& c = kernelMemCache();
         std::lock_guard<std::mutex> lk(c.mu);
         if (c.mem.size() >= 1024 && c.mem.find(name) == c.mem.end()) c.mem.clear();
