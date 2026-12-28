@@ -692,6 +692,52 @@ bool stagesCompiled() {
 }
 }  // namespace
 
+// One raw depth read and all sixteen compare/filter pairs survive AIR -> NIR
+// -> ir3. The Never sampler has the same state for both uses. In that case
+// the difference between the raw depth and false is the shadow instruction.
+TEST(compiler_depth_compare_instructions_and_constexpr_samplers) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("tri_cshadow_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const bool saved = compilerSetApple3(false);
+    for (const bool trial : {false, true}) {
+        compilerSetApple3(trial);
+        std::string why;
+        auto s = compileStage(bc.data(), bc.size(), &why);
+        CHECK(s != nullptr);
+        if (!s) {
+            std::printf("       tri_cshadow_fs: %s\n", why.c_str());
+            continue;
+        }
+        CHECK_EQ(s->inlineSamplers.size(), size_t(16));
+        CHECK_EQ(s->stage.k.samplerMask, 0xffffu);
+        for (const auto& entry : s->inlineSamplers) {
+            const auto slot = entry.first;
+            CHECK(slot < 16);
+            SamplerDesc d;
+            d.compareFunction = slot % 8;
+            d.minFilter = d.magFilter = slot / 8;
+            d.lodMaxClamp = 65504.0f;
+            Sampler want;
+            CHECK(makeSampler(d, &want, &why));
+            CHECK(memcmp(entry.second.words, want.words, 16) == 0);
+        }
+        unsigned shadow = 0, raw = 0;
+        for (size_t start = 0, end; start < s->listing.size(); start = end + 1) {
+            end = s->listing.find('\n', start);
+            const auto line = s->listing.substr(start, end - start);
+            if (line.find("sam.s ") != std::string::npos) ++shadow;
+            if (line.find("sam ") != std::string::npos && line.find("s#0, t#0") != std::string::npos) ++raw;
+            if (end == std::string::npos) break;
+        }
+        CHECK_EQ(shadow, 16u);
+        CHECK_EQ(raw, 1u);
+        if (shadow != 16 || raw != 1) std::printf("%s\n", s->listing.c_str());
+    }
+    compilerSetApple3(saved);
+}
+
 // The four render stages compiled in-process against the fixtures the patched ir3_compiler wrote: the same words, the
 // same tables, the same regids -- the fixture writer and compileStage run the same passes in the same order (turnip's)
 TEST(compiler_matches_the_stage_fixtures) {

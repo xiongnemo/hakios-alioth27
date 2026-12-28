@@ -6258,6 +6258,22 @@ TEST(a_draw_samples_a_depth_texture_through_a_compare_sampler) {
     CHECK(cb->status() == CommandBuffer::kCompleted);
     if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
     CHECK_EQ(r.fake->stats().faults, 0u);
+    // Every Metal compare enum in an actual FS binding. Never encodes as
+    // zero too: the shader instruction, tested in compiler_test, requests comparison.
+    for (uint32_t filter = 0; filter < 2; ++filter) {
+        for (uint32_t fn = 0; fn < 8; ++fn) {
+            sdesc.compareFunction = fn;
+            sdesc.minFilter = sdesc.magFilter = filter;
+            CHECK(makeSampler(sdesc, &smp, &why));
+            Encoded draw(r, p, pass, wholeDraw(6), render::Options{}, Bindings{}, fsb);
+            CHECK(draw.ok);
+            if (!draw.ok) continue;
+            const auto* d = draw.tableWords() + (render::kTableFsAt + 16 * 64) / 4;
+            CHECK_EQ((d[1] & A6XX_TEX_SAMP_1_COMPARE_FUNC__MASK) >> A6XX_TEX_SAMP_1_COMPARE_FUNC__SHIFT, fn);
+            CHECK_EQ((d[0] & A6XX_TEX_SAMP_0_XY_MAG__MASK) >> A6XX_TEX_SAMP_0_XY_MAG__SHIFT, filter);
+            CHECK_EQ((d[0] & A6XX_TEX_SAMP_0_XY_MIN__MASK) >> A6XX_TEX_SAMP_0_XY_MIN__SHIFT, filter);
+        }
+    }
     // the twin: the encoded words run raw, as they are (the control) and then with TILE_ALL taken off the descriptor in
     // their table
     Raw raw(r);
