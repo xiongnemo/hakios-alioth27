@@ -52,6 +52,21 @@ values, and the slider follows the light when brightness is automatic. It also s
 | `bl_tick=N` | 50 | Milliseconds between two steps of the light on its way to a new level, 8 to 50. 50 is 20 steps a second, seen as steps; 16 follows the finger once a frame at 60 Hz, in the same fifth of a second |
 | `bl_trace=1` | 0 | The library logs every CoreBrightness key it sees (to find the keys of a newer Darwin), the kernel every level the panel was brought to |
 
+## Lit rehearsal on alioth
+
+Use `backlight=1 bl_rehearse=1 idle_timer=0` with the usual display route and no lock button or idle-timer test.
+Replace existing values rather than appending duplicates. Keep the real sleep test for someone with the phone.
+The read-only worker waits for the first `hw.backlight.power` write or 120 seconds from driver startup. Under
+the panel FIFO lock it checks the clocks, controller, mode, busy bits and foreign status. It builds the
+three `0x51` brightness packets and the loader restore packet in memory. It sends none, starts no ramp, and
+publishes no dark power hint. Even `backlight=2` is demoted to look-only on this board for this trial.
+
+Look for `bl-rehearse: request=1 check=ready planned=... writes=0`. A zero request count means the
+timer woke the worker without evidence of a power callback. A refusal, inaccessible controller or
+foreign command means stop and inspect the configuration. Other display work, including any existing
+refresh-rate transition, still runs. The report describes this probe only. It cannot confirm that a
+command was accepted or that the panel goes dark, wakes, or stays connected to the wireless radios.
+
 ## sysctl `hw.backlight`
 
 | Name | Access | |

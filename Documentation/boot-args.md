@@ -82,6 +82,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `bl_lp` | bl_lp=0\|1 the command at the DSI's high speed or in its low power mode |
 | `bl_max` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |
 | `bl_min` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |
+| `bl_rehearse` | bl_rehearse=1 on alioth replaces the brightness worker with one read-only check of the dim/off/on packets and DSI readiness. |
 | `bl_tick` | bl_tick=N milliseconds between two steps of the light on its way, 8 to 50 (default 50: 20 steps a second, which the eye sees as steps; 16 is one a frame at 60 Hz) |
 | `bl_trace` | bl_trace=1 log every level the panel was brought to, with the number it was given |
 
