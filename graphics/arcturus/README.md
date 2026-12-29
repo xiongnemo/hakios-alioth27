@@ -173,6 +173,26 @@ intended for uploads. After promotion, edits through the caller's original
 pointer and edits to the private copy are independent. Check `metal-upload:`
 for the route taken and the layout of a rejected 1080 by 2400 texture.
 
+### Linear views used only for source blits
+
+For one A650 process with read-only buffer uploads enabled, add
+`metal_upload_view=NAME`. This trial is off by default. A linear 2D
+texture over imported, read-only pages can serve as the source of a
+texture-to-texture blit without making a writable mirror first. It
+requires a single layer, sample and level, RGBA8 or BGRA8 (including
+sRGB), usage read or unknown, 64-byte aligned offset and pitch, and all
+rows within the buffer. A 992-byte IOSurface pitch is a separate path.
+
+CPU transfers, a new view, resource ID or GPU address, shader bindings,
+a destination or an in-place blit still use the buffer's writable copy.
+An earlier source blit follows that copy if promotion precedes submission.
+
+Use `metal_copy_log=NAME` on both sides of a comparison. Match `via=N`
+to `seq=N` in the same process. The first use explains each
+`upload-writable` copy and the plane details explain each shadow upload.
+`view=deferred` and `view=source` describe opportunities, not byte savings.
+Compare actual `seq` totals with the same workload and check GPU faults.
+
 ### Optional ASTC host import and copy counters on A650
 
 `metal_host_astc=NAME` or `=1` additionally tries the caller's own pages

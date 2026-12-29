@@ -781,6 +781,8 @@ struct hm_host_texture {
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device indices:(arcturus_engine_buffer *)indices;
 - (arcturus_engine_buffer *)hakiosBuffer;
 - (arcturus_engine_buffer *)hakiosUploadSource;
+- (BOOL)hakiosUploadPromoted;
+- (arcturus_engine_buffer *)hakiosBufferFor:(const char *)reason;
 - (void *)contents;
 @end
 
@@ -797,6 +799,9 @@ struct hm_host_texture {
 @interface ArcturusTexture : _MTLResource {
 	ArcturusDevice *_device;
 	arcturus_engine_texture *_texture;
+	ArcturusBuffer *_uploadOwner;        /* immutable blit view, held until the texture dies */
+	NSUInteger _uploadOffset;
+	arcturus_engine_texture *_uploadWritable; /* only for that view, shared with the buffer's private copy */
 	MTLTextureUsage _usage;             /* what arcturus-engine was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
@@ -828,6 +833,8 @@ struct hm_host_texture {
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device texture:(arcturus_engine_texture *)texture
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (arcturus_engine_texture *)hakiosTexture;
+- (arcturus_engine_texture *)hakiosBlitSource;
+- (void)hakiosDeferUpload:(ArcturusBuffer *)owner offset:(NSUInteger)offset;
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (IOSurfaceRef)hakiosTraceSurface;
 - (void)hakiosShadow:(IOSurfaceRef)surface;
@@ -4557,6 +4564,7 @@ static bool hm_archive;
 static bool hm_apple3;
 static bool hm_nocopy;     /* metal_nocopy */
 static bool hm_upload_ro;  /* metal_upload_ro */
+static bool hm_upload_view; /* metal_upload_view */
 static bool hm_xr; /* metal_xr */
 static bool hm_ms_stencil; /* metal_ms_stencil */
 static bool hm_nocopy_tex; /* metal_nocopy_tex */
@@ -4566,11 +4574,13 @@ static bool hm_copy_log;
 
 /* Opt-in per-event sizes, no content, addresses or object identifiers. Gaps
  * in seq mean that a retained console stream cannot give exact totals. */
-static void
+static unsigned
 hm_copy_event(const char *reason, uint64_t bytes)
 {
 	static atomic_uint serial;
-	hm_print("metal-copy: seq=%u reason=%s bytes=%llu\n", atomic_fetch_add(&serial, 1) + 1, reason, (unsigned long long)bytes);
+	const unsigned seq = atomic_fetch_add(&serial, 1) + 1;
+	hm_print("metal-copy: seq=%u reason=%s bytes=%llu\n", seq, reason, (unsigned long long)bytes);
+	return seq;
 }
 
 
@@ -4672,6 +4682,8 @@ hm_device_policy(uint32_t chip)
 			if (hm_host_astc) hm_print("metal-astc: native rows enabled for %s\n", name);
 			if (hm_copy_log) hm_print("metal-copy: recording for %s\n", name);
 			hm_upload_ro = hm_upload_ro_requested(chip, name, args);
+			hm_upload_view = hm_upload_view_requested(chip, name, args);
+			if (hm_upload_view) hm_print("metal-copy: blit source views enabled for %s\n", name);
 			if (hm_upload_ro) hm_print("metal-upload: read-only sources enabled for %s\n", name);
 			if (hm_nocopy_tex) hm_print("metal-nocopy-tex: enabled for %s\n", name);
 			if (hm_nocopy) hm_print("metal-nocopy: enabled for %s\n", name);
@@ -7802,6 +7814,12 @@ HM_REFUSES_OUT_LOUD
 		}
 	}
 	if (_buffer == NULL) {
+		if (hm_copy_log) {
+			const char *error = arcturus_engine_error();
+			const char *kind = !error ? "unknown" : strstr(error, "Input/output error") ? "io" :
+			    strstr(error, "Invalid argument") ? "layout" : strstr(error, "Cannot allocate memory") ? "memory" : "other";
+			hm_print("metal-copy: import-refused=%s bytes=%lu\n", kind, (unsigned long)length);
+		}
 		HM_ONCE("a no-copy buffer of %lu bytes: %s; copied instead\n", (unsigned long)length, arcturus_engine_error());
 		if (c != NULL) {
 			[c->deallocator release];
@@ -7815,9 +7833,13 @@ HM_REFUSES_OUT_LOUD
 	return self;
 }
 
-/* Only a source of a blit is known not to escape as a writable binding.
- * Once another use needs ordinary storage, all later calls see that copy.
- * Both handles remain valid for readers that already recorded a command. */
+/* A buffer can also be promoted by accesses outside a texture view.
+ * Keep both handles valid for readers that already recorded a command. */
+- (BOOL)hakiosUploadPromoted
+{
+	@synchronized (self) { return _writable != NULL; }
+}
+
 - (arcturus_engine_buffer *)hakiosUploadSource
 {
 	if (!_uploadOnly) return _buffer;
@@ -7828,7 +7850,9 @@ HM_REFUSES_OUT_LOUD
 	}
 }
 
-- (arcturus_engine_buffer *)hakiosBuffer
+- (arcturus_engine_buffer *)hakiosBuffer { return [self hakiosBufferFor:"binding"]; }
+
+- (arcturus_engine_buffer *)hakiosBufferFor:(const char *)reason
 {
 	if (!_uploadOnly) return _buffer;
 	@synchronized (self) {
@@ -7838,7 +7862,10 @@ HM_REFUSES_OUT_LOUD
 				hm_print("metal-upload: writable allocation failed, no write submitted\n");
 				return NULL;
 			}
-			if (hm_copy_log) hm_copy_event("upload-writable", arcturus_engine_buffer_length(_buffer));
+			if (hm_copy_log) {
+				unsigned seq = hm_copy_event("upload-writable", arcturus_engine_buffer_length(_buffer));
+				hm_print("metal-copy: via=%u first=%s\n", seq, reason);
+			}
 			HM_ONCE("metal-upload: writable fallback, %lu bytes\n", (unsigned long)arcturus_engine_buffer_length(_buffer));
 		}
 		return _writable;
@@ -7847,13 +7874,13 @@ HM_REFUSES_OUT_LOUD
 
 - (void *)contents
 {
-	arcturus_engine_buffer *b = [self hakiosBuffer];
+	arcturus_engine_buffer *b = [self hakiosBufferFor:"contents"];
 	return b ? arcturus_engine_buffer_contents(b) : NULL;
 }
 - (NSUInteger)length        { return (NSUInteger)arcturus_engine_buffer_length(_buffer); }
 - (uint64_t)gpuAddress
 {
-	arcturus_engine_buffer *b = [self hakiosBuffer];
+	arcturus_engine_buffer *b = [self hakiosBufferFor:"gpu-address"];
 	return b ? arcturus_engine_buffer_gpu_address(b) : 0;
 }
 - (NSUInteger)allocatedSize { return [self length]; }
@@ -7903,13 +7930,31 @@ HM_REFUSES_OUT_LOUD
 	usage = [descriptor usage] == MTLTextureUsageUnknown ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)
 							      : [descriptor usage];
 	usage &= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
-	arcturus_engine_buffer *backing = [self hakiosBuffer];
+	/* A buffer view used only as the source of a 2D blit can keep
+	 * the original read-only mapping. Never hand that descriptor to
+	 * a shader, render pass, destination or CPU store. */
+	if (hm_upload_view && _uploadOnly && [descriptor textureType] == MTLTextureType2D &&
+	    [descriptor arrayLength] == 1 && [descriptor sampleCount] == 1 && [descriptor mipmapLevelCount] == 1 &&
+	    [descriptor width] <= UINT32_MAX && [descriptor height] <= UINT32_MAX &&
+	    [descriptor pixelFormat] <= UINT32_MAX && [descriptor usage] <= UINT32_MAX &&
+	    [descriptor storageMode] != MTLStorageModeMemoryless) {
+		texture = arcturus_engine_texture_new_upload_view(_buffer, (unsigned)[descriptor pixelFormat],
+		    (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)[descriptor usage], offset, bytesPerRow);
+		if (texture) {
+			ArcturusTexture *view = [[ArcturusTexture alloc] initWithHakiosDevice:_device texture:texture descriptor:descriptor usage:usage];
+			[view hakiosDeferUpload:self offset:offset];
+			if (view && hm_copy_log) hm_print("metal-copy: view=deferred bytes=%lu row=%lu\n",
+			    (unsigned long)[self length], (unsigned long)bytesPerRow);
+			return view;
+		}
+	}
+	arcturus_engine_buffer *backing = [self hakiosBufferFor:(bytesPerRow % 64 || offset % 64) ? "view-pitch" : "view"];
 	if (!backing) return nil;
 	texture = arcturus_engine_texture_new_buffer(backing, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
 						  (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage, (uint64_t)offset,
 						  (uint64_t)bytesPerRow);
 	if (texture == NULL && (bytesPerRow % 64 != 0 || offset % 64 != 0)) {
-		const uint8_t *from = (const uint8_t *)arcturus_engine_buffer_contents(backing) + offset;
+		const uint8_t *base = arcturus_engine_buffer_contents(backing);
 
 		HM_ONCE("a texture over a buffer's rows of %lu bytes from %lu, which the GPU cannot take as they lie, is a copy of them, "
 			"made now\n", (unsigned long)bytesPerRow, (unsigned long)offset);
@@ -7918,11 +7963,13 @@ HM_REFUSES_OUT_LOUD
 		/* (the rows the copy reads, from the caller's offset at the caller's stride, inside the buffer first) */
 		if (texture != NULL && (arcturus_engine_buffer_holds_region(backing, (uint64_t)offset, texture, (unsigned)[descriptor width],
 									 (unsigned)[descriptor height], 0, (uint64_t)bytesPerRow, 0) != 0 ||
-					arcturus_engine_texture_replace(texture, 0, 0, (unsigned)[descriptor width], (unsigned)[descriptor height], from,
+					arcturus_engine_texture_replace(texture, 0, 0, (unsigned)[descriptor width], (unsigned)[descriptor height], base + offset,
 								     (uint64_t)bytesPerRow) != 0)) {
 			arcturus_engine_texture_free(texture);
 			texture = NULL;
 		}
+		if (texture && hm_copy_log) hm_copy_event("view-pitch", (uint64_t)[descriptor width] *
+		    [descriptor height] * arcturus_engine_texture_bytes_per_pixel(texture));
 	}
 	if (texture == NULL) {
 		hm_print("refused: a texture over a buffer (%lux%lu, pixel format %lu, rows of %lu bytes from %lu): %s; nil\n",
@@ -8013,6 +8060,8 @@ HM_REFUSES_OUT_LOUD
 		CFRelease(_iosurface);
 	}
 	free(_shadowBase);
+	if (_uploadWritable) arcturus_engine_texture_free(_uploadWritable);
+	[_uploadOwner release];
 	if (_turnedSurface != NULL) {
 		arcturus_engine_texture_free(_turnedSurface);
 	}
@@ -8025,7 +8074,41 @@ HM_REFUSES_OUT_LOUD
 	[super dealloc];
 }
 
-- (arcturus_engine_texture *)hakiosTexture { return _texture; }
+- (void)hakiosDeferUpload:(ArcturusBuffer *)owner offset:(NSUInteger)offset
+{
+	_uploadOwner = [owner retain];
+	_uploadOffset = offset;
+}
+
+/* Keep both descriptors alive. A prior blit may already reference the
+ * original. CommandBuffer::resolveUploads redirects that packet on submit
+ * if this view or another user of the buffer has since needed a write. */
+- (arcturus_engine_texture *)hakiosBlitSource
+{
+	if (!_uploadOwner) return _texture;
+	if ([_uploadOwner hakiosUploadPromoted]) return [self hakiosTexture];
+	@synchronized (self) {
+		if (_uploadWritable) return _uploadWritable;
+		if (hm_copy_log) hm_print("metal-copy: view=source bytes=%lu\n", (unsigned long)[_uploadOwner length]);
+		return _texture;
+	}
+}
+
+- (arcturus_engine_texture *)hakiosTexture
+{
+	if (!_uploadOwner) return _texture;
+	@synchronized (self) {
+		if (!_uploadWritable) {
+			arcturus_engine_buffer *copy = [_uploadOwner hakiosBufferFor:"view-access"];
+			if (!copy) return NULL;
+			_uploadWritable = arcturus_engine_texture_new_buffer(copy, MTLTextureType2D,
+			    (unsigned)[self pixelFormat], (unsigned)[self width], (unsigned)[self height], (unsigned)_usage,
+			    _uploadOffset, arcturus_engine_texture_bytes_per_row(_texture));
+			if (!_uploadWritable) hm_print("metal-copy: refused writable view, source remains read only\n");
+		}
+		return _uploadWritable;
+	}
+}
 
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length
 {
@@ -8038,7 +8121,7 @@ HM_REFUSES_OUT_LOUD
 
 - (id)device                                { return _device; }
 - (MTLStorageMode)storageMode               { return MTLStorageModeShared; }
-- (MTLCPUCacheMode)cpuCacheMode             { return arcturus_engine_texture_is_host(_texture) ? MTLCPUCacheModeDefaultCache : MTLCPUCacheModeWriteCombined; }
+- (MTLCPUCacheMode)cpuCacheMode             { return !_uploadOwner && arcturus_engine_texture_is_host(_texture) ? MTLCPUCacheModeDefaultCache : MTLCPUCacheModeWriteCombined; }
 - (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | ((MTLResourceOptions)[self cpuCacheMode] << MTLResourceCPUCacheModeShift); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return nil; }
@@ -8288,8 +8371,12 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	} else {
 		int status = arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture),
 		    arcturus_engine_texture_height(_texture), IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
-		if (hm_copy_log && !status) hm_copy_event("shadow-pitch", (uint64_t)arcturus_engine_texture_width(_texture) *
-		    arcturus_engine_texture_height(_texture) * arcturus_engine_texture_bytes_per_pixel(_texture));
+		if (hm_copy_log && !status) {
+			const unsigned w = arcturus_engine_texture_width(_texture), h = arcturus_engine_texture_height(_texture);
+			unsigned seq = hm_copy_event("shadow-pitch", (uint64_t)w * h * arcturus_engine_texture_bytes_per_pixel(_texture));
+			hm_print("metal-copy: via=%u plane=shadow row=%zu w=%u h=%u fmt=%u usage=%lu\n",
+			    seq, IOSurfaceGetBytesPerRow(_iosurface), w, h, arcturus_engine_texture_format(_texture), (unsigned long)_usage);
+		}
 		/* a copy something writes keeps what it took, for -hakiosWriteBackShadow to tell its own drawing from */
 		if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
 			const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
@@ -8332,7 +8419,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
  * texture by (a view of a level or slices is a texture of its own, with its own) */
 - (MTLResourceID)gpuResourceID
 {
-	MTLResourceID rid = { arcturus_engine_texture_resource_id(_texture) };
+	arcturus_engine_texture *storage = [self hakiosTexture];
+	MTLResourceID rid = { storage ? arcturus_engine_texture_resource_id(storage) : 0 };
 
 	return rid;
 }
@@ -8348,6 +8436,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
  * the core has retained the shared allocation. Stores and CPU transfers keep the original layout. */
 - (BOOL)hakiosApplySwizzle:(MTLTextureSwizzleChannels)swizzle
 {
+	if (_uploadOwner) return NO; /* swizzle the child's promoted view only */
 	arcturus_engine_texture *next = arcturus_engine_texture_new_swizzled(_texture, swizzle.red, swizzle.green,
 	    swizzle.blue, swizzle.alpha);
 	if (next == NULL) {
@@ -8368,6 +8457,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 - (id)hakiosViewWithPixelFormat:(MTLPixelFormat)pixelFormat textureType:(MTLTextureType)type levels:(NSRange)levels
 			 slices:(NSRange)slices asked:(SEL)cmd
 {
+	arcturus_engine_texture *storage = [self hakiosTexture];
+	if (!storage) return nil;
 	ArcturusTexture *view;
 	arcturus_engine_texture *own = NULL;
 	if (levels.location > UINT32_MAX || levels.length > UINT32_MAX || slices.location > UINT32_MAX || slices.length > UINT32_MAX) {
@@ -8381,7 +8472,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	 * pixel -- MPS takes each level of a pyramid so) is the core's own view of the same memory */
 	if (pixelFormat != [self pixelFormat] || type != [self textureType] || levels.location != 0 ||
 	    levels.length != [self mipmapLevelCount] || slices.location != 0 || slices.length != allSlices) {
-		own = arcturus_engine_texture_new_view(_texture, (unsigned)pixelFormat, (unsigned)type, (unsigned)levels.location, (unsigned)levels.length,
+		own = arcturus_engine_texture_new_view(storage, (unsigned)pixelFormat, (unsigned)type, (unsigned)levels.location, (unsigned)levels.length,
 						    (unsigned)slices.location, (unsigned)slices.length);
 		if (own == NULL) {
 			hm_print("refused: -[%s %s] format %lu type %lu levels %lu+%lu slices %lu+%lu of a texture of format %lu type %lu "
@@ -8400,9 +8491,9 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	}
 	view->_parent = [self retain];
 	view->_device = [_device retain];
-	view->_texture = own != NULL ? own : _texture;
+	view->_texture = own != NULL ? own : storage;
 	view->_ownsView = own != NULL;
-	if (own != NULL) hm_mask_view("view", _texture, own, (unsigned)levels.location, (unsigned)slices.location);
+	if (own != NULL) hm_mask_view("view", storage, own, (unsigned)levels.location, (unsigned)slices.location);
 	view->_parentLevel = levels.location;
 	view->_parentSlice = slices.location;
 	view->_usage = _usage;
@@ -8485,9 +8576,11 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (![self hakiosRegion:region level:level slice:slice bytes:bytes isFor:"replaceRegion"]) {
 		return;
 	}
+	arcturus_engine_texture *storage = [self hakiosTexture];
+	if (!storage) return;
 	/* a 2D array's layer SLICE, or a cube's face: the core's slice copy, one slice at the layer */
-	if (hm_layered(arcturus_engine_texture_type(_texture))) {
-		if (arcturus_engine_texture_replace_3d(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)slice, (unsigned)region.size.width,
+	if (hm_layered(arcturus_engine_texture_type(storage))) {
+		if (arcturus_engine_texture_replace_3d(storage, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)slice, (unsigned)region.size.width,
 						    (unsigned)region.size.height, 1, bytes, bytesPerRow, bytesPerImage) != 0) {
 			hm_print("refused: replaceRegion of %lux%lu of layer %lu of a 2D array: %s; nothing is copied\n", (unsigned long)region.size.width,
 				 (unsigned long)region.size.height, (unsigned long)slice, arcturus_engine_error());
@@ -8495,8 +8588,8 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		return;
 	}
 	/* a 3D texture's slices, each image BYTES_PER_IMAGE further on in the caller's memory (ignored for one image) */
-	if (arcturus_engine_texture_type(_texture) == MTLTextureType3D) {
-		if (arcturus_engine_texture_replace_3d(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)region.origin.z,
+	if (arcturus_engine_texture_type(storage) == MTLTextureType3D) {
+		if (arcturus_engine_texture_replace_3d(storage, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)region.origin.z,
 						    (unsigned)region.size.width, (unsigned)region.size.height, (unsigned)region.size.depth, bytes,
 						    bytesPerRow, bytesPerImage) != 0) {
 			hm_print("refused: replaceRegion of %lux%lux%lu of a 3D texture: %s; nothing is copied\n", (unsigned long)region.size.width,
@@ -8507,13 +8600,13 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	/* BYTES_PER_ROW is the CALLER's stride for the caller's memory; the texture's rows are arcturus-engine's pitch apart, and
 	 * the core copies row by row between the two (a region outside the texture, or a stride shorter than its rows, is
 	 * its refusal, with the numbers) */
-	if (arcturus_engine_texture_replace_level(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y,
+	if (arcturus_engine_texture_replace_level(storage, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y,
 					       (unsigned)region.size.width, (unsigned)region.size.height, bytes, bytesPerRow) != 0) {
 		hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
 			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
 			 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, arcturus_engine_error());
 	} else if (hm_history) {
-		hm_origin_store(_texture, NULL, 0, "replaceRegion");
+		hm_origin_store(storage, NULL, 0, "replaceRegion");
 	}
 }
 
@@ -8529,16 +8622,18 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (![self hakiosRegion:region level:level slice:slice bytes:bytes isFor:"getBytes"]) {
 		return;
 	}
-	if (hm_layered(arcturus_engine_texture_type(_texture))) {
-		if (arcturus_engine_texture_read_3d(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)slice, (unsigned)region.size.width,
+	arcturus_engine_texture *storage = [self hakiosTexture];
+	if (!storage) return;
+	if (hm_layered(arcturus_engine_texture_type(storage))) {
+		if (arcturus_engine_texture_read_3d(storage, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)slice, (unsigned)region.size.width,
 						 (unsigned)region.size.height, 1, bytes, bytesPerRow, bytesPerImage) != 0) {
 			hm_print("refused: getBytes of %lux%lu of layer %lu of a 2D array: %s; nothing is copied\n", (unsigned long)region.size.width,
 				 (unsigned long)region.size.height, (unsigned long)slice, arcturus_engine_error());
 		}
 		return;
 	}
-	if (arcturus_engine_texture_type(_texture) == MTLTextureType3D) {
-		if (arcturus_engine_texture_read_3d(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)region.origin.z,
+	if (arcturus_engine_texture_type(storage) == MTLTextureType3D) {
+		if (arcturus_engine_texture_read_3d(storage, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)region.origin.z,
 						 (unsigned)region.size.width, (unsigned)region.size.height, (unsigned)region.size.depth, bytes, bytesPerRow,
 						 bytesPerImage) != 0) {
 			hm_print("refused: getBytes of %lux%lux%lu of a 3D texture: %s; nothing is copied\n", (unsigned long)region.size.width,
@@ -8546,7 +8641,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		}
 		return;
 	}
-	if (arcturus_engine_texture_read_level(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y,
+	if (arcturus_engine_texture_read_level(storage, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y,
 					    (unsigned)region.size.width, (unsigned)region.size.height, bytes, bytesPerRow) != 0) {
 		hm_print("refused: getBytes of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
 			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
@@ -8568,7 +8663,11 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 - (NSUInteger)rotation                    { return 0; }
 - (uint64_t)uniqueIdentifier              { return _uniqueIdentifier; }
 - (uint64_t)gpuHandle                     { return _uniqueIdentifier; }
-- (uint64_t)gpuAddress                    { return arcturus_engine_texture_gpu_address(_texture); }   /* real: the Bo's */
+- (uint64_t)gpuAddress
+{
+	arcturus_engine_texture *storage = [self hakiosTexture];
+	return storage ? arcturus_engine_texture_gpu_address(storage) : 0;
+}
 - (uint64_t)sparseSurfaceDefaultValue     { return 0; }    /* nothing is sparse, so nothing is unmapped */
 
 /* the index in a resource table, for argument buffers: there is no table here (the dispatch binds by descriptor), so the
@@ -11851,7 +11950,7 @@ hm_buffer_of(id self, id object, const char *what, BOOL upload)
 		hm_print("refused: the %s buffer is a %s, not a buffer of this device\n", what, class_getName(object_getClass(object)));
 		return NULL;
 	}
-	return upload ? [(ArcturusBuffer *)object hakiosUploadSource] : [(ArcturusBuffer *)object hakiosBuffer];
+	return upload ? [(ArcturusBuffer *)object hakiosUploadSource] : [(ArcturusBuffer *)object hakiosBufferFor:"blit-write"];
 }
 
 - (void)copyFromBuffer:(id)source sourceOffset:(NSUInteger)sourceOffset toBuffer:(id)destination
@@ -11892,7 +11991,7 @@ hm_buffer_of(id self, id object, const char *what, BOOL upload)
 
 /* a texture of this device, or a refusal by name (the command buffer ends in error) */
 static arcturus_engine_texture *
-hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
+hm_blit_access(arcturus_engine_cb *cb, id object, const char *what, BOOL uploadSource)
 {
 	if (object == nil || ![object isKindOfClass:[ArcturusTexture class]]) {
 		char why[160];
@@ -11904,7 +12003,16 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 		return NULL;
 	}
 	if (hm_trace_row) hm_trace_surface_use(object, what);
-	return [(ArcturusTexture *)object hakiosTexture];
+	arcturus_engine_texture *texture = uploadSource ? [(ArcturusTexture *)object hakiosBlitSource] :
+	    [(ArcturusTexture *)object hakiosTexture];
+	if (!texture) arcturus_engine_cb_refuse(cb, "no writable blit texture");
+	return texture;
+}
+
+static arcturus_engine_texture *
+hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
+{
+	return hm_blit_access(cb, object, what, NO);
 }
 
 /* Texture copies are arcturus-engine's 2D engine (arcturus_engine_cb_blit: turnip's r2d copy, one pixel format, texel for
@@ -11915,10 +12023,16 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
       destinationOrigin:(MTLOrigin)destinationOrigin
 {
 	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
-	arcturus_engine_texture *from = hm_blit_texture(cb, sourceTexture, "source");
-	arcturus_engine_texture *to = from != NULL ? hm_blit_texture(cb, destinationTexture, "destination") : NULL;
-
-	if (to == NULL) {
+	arcturus_engine_texture *from, *to;
+	if (hm_upload_view) {
+		/* A second view of the same buffer may itself promote it. */
+		to = hm_blit_texture(cb, destinationTexture, "destination");
+		from = to ? hm_blit_access(cb, sourceTexture, "source", sourceTexture != destinationTexture) : NULL;
+	} else {
+		from = hm_blit_texture(cb, sourceTexture, "source");
+		to = from ? hm_blit_texture(cb, destinationTexture, "destination") : NULL;
+	}
+	if (!from || !to) {
 		return;
 	}
 	if (sourceLevel > UINT32_MAX || destinationLevel > UINT32_MAX || sourceOrigin.x > UINT32_MAX || sourceOrigin.y > UINT32_MAX ||

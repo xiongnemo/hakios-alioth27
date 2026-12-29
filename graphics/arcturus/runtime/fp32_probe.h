@@ -231,6 +231,17 @@ hm_nocopy_requested(uint32_t chip, const char *name, const char *args)
 	return hm_metal_option(chip, name, args, "metal_nocopy");
 }
 
+/* A trial for one named process that already allows read-only imports. */
+static inline bool
+hm_upload_view_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *v;
+	size_t len;
+	return chip == 0x06050002u && hm_device_process(name) && hm_nocopy_requested(chip, name, args) &&
+	       hm_metal_opt_in(chip, name, args, "metal_upload_ro") &&
+	       hm_device_option(args, "metal_upload_view", &v, &len) && v && len == strlen(name) && !memcmp(v, name, len);
+}
+
 static inline bool
 hm_upload_ro_requested(uint32_t chip, const char *name, const char *args)
 {

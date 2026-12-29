@@ -261,6 +261,15 @@ tests are built with from these and the repository's own boards.
   driver whose scenarios wait take minutes and not hours.
 - Add it to `workbench/run.sh` (`make lint` says so of a test that no script of `workbench/` runs).
 
+### A650 linear upload views
+
+The existing `graphics/arcturus/validation/fp32_probe_test.cpp` and
+`graphics/arcturus/validation/c_api_test.cpp` suites cover the named
+`metal_upload_view` trial, unsupported pitches and access modes, exact
+last-row bounds, deferred source blits, later writes before submission,
+caller lifetimes and preservation of adjacent bytes. Run the tests
+matching `upload_view` and `only_plain_aligned`.
+
 ### A650 draw encoding cost
 
 `graphics/arcturus/validation/draw_cost_test.cpp` uses the repository's shader fixtures.
