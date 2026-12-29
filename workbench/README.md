@@ -281,6 +281,12 @@ build. The test checks completion and binning in both routes. Timing has no pass
 
 ### A650 optional pass diagnostics
 
+The existing Mesa suites in `graphics/arcturus/validation/fp32_probe_test.cpp`
+and `graphics/arcturus/validation/render_test.cpp` run the three `plain_gmem`
+cases. These check the opt-in, alias vetoes, visibility skips, the ordering
+register and both mode transitions per tile, plus a host row comparison.
+They cannot test physical cache coherence on the phone.
+
 The Mesa target below runs the three `pass_cost_` cases in
 `graphics/arcturus/validation/render_test.cpp` and
 `graphics/arcturus/validation/ubwc_test.cpp`. They check the three

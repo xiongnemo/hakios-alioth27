@@ -163,6 +163,7 @@ public:
     struct Stats {
         uint32_t submits = 0;
         uint32_t packets = 0;
+        uint32_t waitsForIdle = 0, invalidates = 0;
         uint32_t faults = 0;        // submissions that stopped on a bad packet (each one a hang on the phone)
         uint32_t recoveries = 0;    // ... of which the GPU was reset after (what FAULTS answers)
         std::string lastFault;
@@ -232,7 +233,7 @@ public:
     // fragment on a clipped row. No IR execution or coverage inference.
     using ShadeRow = void (*)(uint8_t*, uint32_t, bool);
     void setTestShadeRow(ShadeRow effect) { shadeRow_ = effect; }
-    struct DrawSeen { uint32_t tile, draw; uint64_t state; std::map<uint32_t, uint32_t> regs; };
+    struct DrawSeen { uint32_t tile, draw; uint64_t state; std::map<uint32_t, uint32_t> regs; uint32_t waits, invalidates; };
     std::vector<DrawSeen> drawsSeen();
 
     // what the kernel says about this GPU, for the fake to say the same and for a test to check it does

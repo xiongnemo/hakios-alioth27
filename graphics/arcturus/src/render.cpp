@@ -4077,6 +4077,50 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
     return forgot;
 }
 
+// The compositor normally serialises overlapping primitives of every GMEM draw.
+// For short runs writing only colour zero, try ordinary RB ordering on the
+// draws that do not read the attachment. gmemDrawOk has already excluded
+// sampling an attached texture, device writes, queries and patches. Reject
+// shared storage even for a buffer binding, a view or an indirect argument.
+static bool plainCandidate(const Program& program, const RenderPass& pass, const Draw& d,
+                           const Bindings& vs, const Bindings& fs) {
+    const Texture* t = pass.color0;
+    if (!t || t->width() != 1080 || t->height() != 2400 || t->samples() != 1 ||
+        t->format() != PixelFormat::kBGRA8Unorm || pass.level || pass.slice || pass.resolve ||
+        pass.depth || pass.stencil || pass.load != LoadAction::kLoad || pass.store != StoreAction::kStore ||
+        program.fs.fbRead || program.vs.fbRead || program.fs.k.numWords > 128 || t->buffer()->bo().host()) return false;
+    const auto aliases = [](const Texture& rt, const Buffer* b, uint32_t surface = 0) {
+        if (!b) return false;
+        const Bo& out = rt.buffer()->bo();
+        // Independently imported handles may share an IOSurface. A host
+        // binding alongside an imported target has no disjointness proof.
+        if (out.handle() == b->bo().handle() || (rt.surface() && (surface == rt.surface() || b->bo().host()))) return true;
+        const auto overlap = [](uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
+            return a <= b ? b - a < n : a - b < m;
+        };
+        return overlap(out.gpuAddress(), out.size(), b->bo().gpuAddress(), b->bo().size()) ||
+               (out.cpu() && b->bo().cpu() && overlap(uintptr_t(out.cpu()), out.size(), uintptr_t(b->bo().cpu()), b->bo().size()));
+    };
+    for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
+        const Texture* rt = i ? pass.more[i - 1].texture : t;
+        if (i && pass.more[i - 1].resolve) return false;
+        if (!rt) continue;
+        if (i && (pass.more[i - 1].load == LoadAction::kClear || rt->buffer()->bo().host() ||
+                  aliases(*t, rt->buffer().get(), rt->surface()))) return false;
+        if (aliases(*rt, d.indexBuffer) || aliases(*rt, d.indirect)) return false;
+        for (const Bindings* b : {&vs, &fs}) {
+            for (const Binding& arg : b->buffers) if (aliases(*rt, arg.buffer)) return false;
+            for (const Texture* input : b->textures)
+                if (input && aliases(*rt, input->buffer().get(), input->surface())) return false;
+        }
+    }
+    for (const auto* s : {&program.vs, &program.fs}) {
+        if (s->k.numTextureSlots > kMaxDrawTextureSlots) return false;
+        for (uint32_t i = 0; i < s->k.numTextureSlots; ++i) if (s->k.textures[i].fbTarget) return false;
+    }
+    return true;
+}
+
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& input, const Bindings& vsBindings, const Bindings& fsBindings,
                          const render::Options& options) {
     if (status_ > kEnqueued) {
@@ -4513,7 +4557,24 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (gmemOff_ & kGmemFetchBarrier) encodeOptions.fbReadOrdered = false;
     if (gmemOff_ & kGmemSysmemUnordered) encodeOptions.fbReadOrderedSysmem = false;
     if (gmem && (gmemOff_ & (kGmemFetchNoBarrier | kGmemOrderAll))) encodeOptions.fbReadBarrier = false;
-    if (gmem && (gmemOff_ & kGmemOrderAll)) encodeOptions.fbReadOrderAll = true;
+    const bool plain = gmemPlain_ && gmem && !gmemGrid_ && !gmemScroll_ && a6xx::kChipId == 0x06050002u &&
+        (gmemOff_ & ~kGmemNoStatics) == (kGmemFetchWeight | kGmemOrderAll) && options.fbReadOrdered &&
+        options.fbReadBarrier && options.rast && needs == 1 &&
+        (!joins || (open_->draws < 16 && open_->fetches < 2 && open_->pass.load == LoadAction::kLoad &&
+                    ((open_->read | open_->written | open_->clears) & ~1u) == 0)) &&
+        plainCandidate(program, pass, d, *vsb, *fsb);
+    if (gmem && (gmemOff_ & kGmemOrderAll)) encodeOptions.fbReadOrderAll = !plain;
+    // These packets belong to the replay body, outside the visibility-skippable
+    // state groups. Drain on both transitions. Also discard texture-cache data
+    // on re-entry to the ordered run, even if its first draw does not fetch.
+    // The sysmem recording, if any, keeps its own barriers and register values.
+    if (joins && gmem && plain != open_->lastPlain) {
+        body.waitForIdle();
+        if (!plain) {
+            render::event(body, a6xx::CACHE_INVALIDATE);
+            body.waitForIdle();
+        }
+    }
     if (gmem && (gmemOff_ & kGmemHeavyBarrier)) encodeOptions.fbReadBarrierLight = false;
     const bool afterFetch = joins && open_->lastFetched;
     // (a binned pass's draws are skipped by the tiles they miss: USE_VISIBILITY, which an override of 1 ignores)
@@ -4709,6 +4770,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             open_->area[2] = std::max(open_->area[2], a[2]);
             open_->area[3] = std::max(open_->area[3], a[3]);
         }
+        open_->lastPlain = plain;
+        if (plain) open_->plainMask |= 1u << open_->draws;
         open_->written |= render::drawnAttachments(program, pass) & ~open_->plan.dead;   // (a dead one's writes dropped)
         for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
             if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
@@ -4827,6 +4890,36 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     }
     if (cost_ && open_->tuneIdx < kMaxProfiled) {
         auto& m = cost_->passes[open_->tuneIdx];
+        if (pass.color0 && m.format == uint32_t(PixelFormat::kBGRA8Unorm) && pass.color0->width() == 1080 &&
+            pass.color0->height() == 2400 && open_->draws <= 16) {
+            const uint16_t bit = uint16_t(1u << (open_->draws - 1));
+            if (program.fs.fbRead) m.fetch |= bit;
+            if (program.blend.enabled) m.blend |= bit;
+            uint32_t box[4];
+            if (render::drawArea(pass, d, box) && !box[0] && !box[1] && box[2] == 1079 && box[3] == 2399)
+                m.fullClip |= bit;
+            for (uint32_t j = 0; j < program.fs.k.numTextureSlots && j < kMaxDrawTextureSlots && j < fsb->textures.size(); ++j) {
+                const auto& a = program.fs.k.textures[j];
+                const Texture* src = fsb->textures[j];
+                if (!src || a.kind != kTexSampled || a.fbTarget || a.isNull || ((fsb->nullMask >> j) & 1)) continue;
+                const uint64_t offset = src->gpuAddress() - src->buffer()->gpuAddress();
+                const uint32_t handle = src->buffer()->bo().handle(), format = uint32_t(src->format());
+                if (!m.sampledFS) {
+                    m.firstBuffer = handle;
+                    m.firstOffset = offset;
+                    m.firstW = src->width();
+                    m.firstH = src->height();
+                    m.firstFormat = format;
+                }
+                if (m.firstBuffer == handle && m.firstOffset == offset && m.firstW == src->width() &&
+                    m.firstH == src->height() && m.firstFormat == format) m.firstDraws |= bit;
+                else m.otherDraws |= bit;
+                m.sampledFS |= bit;
+                if (src->compressed()) m.ubwcFS |= bit;
+                if (src->surface()) m.surfaceFS |= bit;
+                if (src->width() == 1080 && src->height() == 2400) m.nativeFS |= bit;
+            }
+        }
         if (d.visibilityMode) m.extra |= 4;
         m.largestFS = std::max(m.largestFS, uint32_t(program.fs.k.numWords));
         // Labels only. These counters overlap and cannot prove a mip chain.
@@ -5439,6 +5532,7 @@ void CommandBuffer::closePass(bool flushCache) {
             const uint32_t y = plan.area[1] / a6xx::kGmemAlignH * a6xx::kGmemAlignH;
             m.region = (render::alignUp(std::min(W, plan.area[2]+1), a6xx::kGmemAlignW) - x) *
                        (render::alignUp(std::min(H, plan.area[3]+1), a6xx::kGmemAlignH) - y);
+            m.plain = uint16_t(open_->plainMask); // only the final GMEM route
             m.tileLoad = load;
             m.tileStore = store;
             m.changed = open_->heavyPeak != 0;

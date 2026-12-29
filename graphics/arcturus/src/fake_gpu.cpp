@@ -2431,8 +2431,10 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
             }
         } else {
             switch (h.opcode) {
-            case pm4::kNop:
             case pm4::kWaitForIdle:
+                ++stats_.waitsForIdle;
+                break;
+            case pm4::kNop:
             case pm4::kWaitMemWrites:
             case pm4::kWaitForMe:
                 break;
@@ -2681,7 +2683,8 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 // VFD_INSTANCE_START_OFFSET from them and the draw goes on as CP_DRAW_INDX_OFFSET's would, checked the same
                 if (!tileDraw(depth)) break;
                 if (!runGroups(depth)) return false;
-                if (inTile_ && !binning_) seen_.push_back(DrawSeen{stats_.tiles, tileDraws_ - 1, stateHash(), regs_});
+                if (inTile_ && !binning_) seen_.push_back(DrawSeen{stats_.tiles, tileDraws_ - 1, stateHash(), regs_,
+                                                              stats_.waitsForIdle, stats_.invalidates});
                 const uint32_t op = p[1] & 0xfu;
                 const bool indexed = op == INDIRECT_OP_INDEXED;
                 if ((op != INDIRECT_OP_NORMAL && !indexed) || h.count != (indexed ? 9u : 6u) || p[2] != 1) {
@@ -2725,7 +2728,8 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 if (!runGroups(depth) || !execDraw(p, h.count)) {
                     return false;
                 }
-                if (inTile_ && !binning_) seen_.push_back(DrawSeen{stats_.tiles, tileDraws_ - 1, stateHash(), regs_});
+                if (inTile_ && !binning_) seen_.push_back(DrawSeen{stats_.tiles, tileDraws_ - 1, stateHash(), regs_,
+                                                              stats_.waitsForIdle, stats_.invalidates});
                 break;
             case CP_BLIT:
                 if (!execBlit(p, h.count)) {
@@ -2741,6 +2745,8 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 }
                 // ZPASS_DONE: the running sample count, 64 bits, where RB_SAMPLE_COUNT_ADDR points, when
                 // RB_SAMPLE_COUNT_CONTROL.COPY asks for it (turnip's occlusion query, A6XX path)
+                if (h.count == 1 && fieldOf(p[0], CP_EVENT_WRITE_0_EVENT__MASK, CP_EVENT_WRITE_0_EVENT__SHIFT) == CACHE_INVALIDATE)
+                    ++stats_.invalidates;
                 if (h.count == 1 && fieldOf(p[0], CP_EVENT_WRITE_0_EVENT__MASK, CP_EVENT_WRITE_0_EVENT__SHIFT) == BLIT && !eventBlit()) {
                     return false;
                 }
