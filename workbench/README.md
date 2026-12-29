@@ -665,3 +665,18 @@ compositor switch, layout vetoes, mixed draw types, private feedback
 pitches, binning on and off, and a byte comparison of the full BGRA
 surface including row padding. The row model checks tiling and overlap.
 Only a device can measure the resulting GPU cost.
+
+### A650 pass trace replay
+
+Run the synthetic tests and preview a single experimental policy from the
+repository root. Keep captures outside the checkout.
+
+    python3 -IB graphics/arcturus/tools/pass_preview_test.py
+    python3 -IB graphics/arcturus/tools/pass-preview.py --detail --action return --require aux "$private/run.log"
+
+Each input is one final log with its optional adjacent .live file. Only
+complete, non-conflicting frP tables count. Unobserved per-draw checks
+remain unknown. Times are ceilings assuming free passes, never additive
+across switches. Use --target for the narrow plain experiment or --json
+for pass IDs. Exit 1 means zero candidates for --require, 2 bad data,
+3 missing coverage. A candidate is no guarantee of a change or a win.
