@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../runtime/swap_engine.h"
+#include "../runtime/seed_stats.h"
 #include <cstdio>
 #include "../runtime/fp32_probe.h"
 #include "../runtime/icb.h"
@@ -8,6 +9,27 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <string>
+
+TEST(seed_counts_timing_only_accepts_the_explicit_profile_and_counts_only_cold_time) {
+    const auto on = [](const char* args) { return hm_seed_counts_requested(0x06050002u, args); };
+    CHECK(on("x=1 metal_phases=counts"));
+    CHECK(!hm_seed_counts_requested(0x06030500u, "metal_phases=counts"));
+    for (auto v : {"","metal_phases=1","metal_phases=counts2","xmetal_phases=counts",
+                   "metal_phases=counts metal_phases=counts","metal_phases=0 metal_phases=counts"}) CHECK(!on(v));
+    hm_seed_counts totals{};
+    hm_seed_add(&totals, "x status=hit attempts=0 total_ms=0.100 air_ms=0");
+    hm_seed_add(&totals, "x status=refused attempts=2 total_ms=7.100 air_ms=2");
+    hm_seed_add(&totals, "x status=hit status=compiled attempts=2 total_ms=17.125 air_ms=2");
+    hm_seed_add(&totals, "x status=compiled attempts=1 total_ms=1.002 air_ms=0");
+    hm_seed_add(&totals, "x status=compiled attempts=1 total_ms=1.1");
+    hm_seed_add(&totals, "x status=compiled attempts=1 total_ms=nan air_ms=0");
+    hm_seed_add(&totals, "x status=other attempts=1 total_ms=3.123 air_ms=0");
+    CHECK_EQ(totals.hits,1u);
+    CHECK_EQ(totals.refused,1u);
+    CHECK_EQ(totals.invalid,3u);
+    CHECK_EQ(totals.cold,2u);
+    CHECK_EQ(totals.cold_us,18127u);
+}
 
 TEST(host_astc_requires_a650_and_texture_import_and_a_unique_opt_in) {
     const auto on = [](const char* args) { return hm_host_astc_requested(0x06050002, "backboardd", args); };

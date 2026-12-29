@@ -286,6 +286,7 @@ TEST(c_api_copy_and_callbacks) {
     CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
     CHECK_EQ(done.load(), 1);
     CHECK(arcturus_engine_cb_observe(cb, &observed) == ARCTURUS_ENGINE_COMPLETED);
+    CHECK_EQ(arcturus_engine_cb_completed_draws(cb), 0u); // copy only
     CHECK_EQ(observed, arcturus_engine_cb_fence(cb));
     CHECK_EQ(static_cast<uint8_t*>(arcturus_engine_buffer_contents(b))[4095], 0x3c);
     arcturus_engine_cb_free(cb);
@@ -297,6 +298,7 @@ TEST(c_api_copy_and_callbacks) {
     arcturus_engine_cb_wait(bad);
     CHECK(arcturus_engine_cb_status(bad) == ARCTURUS_ENGINE_ERROR);
     CHECK(arcturus_engine_cb_observe(bad, &observed) == ARCTURUS_ENGINE_ERROR);
+    CHECK_EQ(arcturus_engine_cb_completed_draws(bad), 0u);
     CHECK_EQ(observed, 0u);
     arcturus_engine_cb_free(bad);
 
@@ -1227,8 +1229,10 @@ TEST(c_api_program_and_draw) {
     arcturus_engine_cb* cb = arcturus_engine_cb_new(q);
     CHECK_EQ(arcturus_engine_cb_draw(cb, p, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
     arcturus_engine_program_free(p);   // the command buffer keeps what the draw needs
+    CHECK_EQ(arcturus_engine_cb_completed_draws(cb), 0u);
     arcturus_engine_cb_commit(cb, nullptr, nullptr);
     arcturus_engine_cb_wait(cb);
+    CHECK_EQ(arcturus_engine_cb_completed_draws(cb), 1u);
     CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
     CHECK(arcturus_engine_cb_error(cb)[0] == 0);
     arcturus_engine_cb_free(cb);
