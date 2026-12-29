@@ -489,6 +489,22 @@ new layouts. Compare only with a matched `frP:` entry and its fence
 time. A count of 30 bins by itself says nothing about which shape ran.
 The trial is off by default.
 
+The optional A650 `metal_gmem_short=backboardd` trial folds a separate
+sysmem clear into GMEM for a 320 by 320 RGBA16F target with a single
+untextured draw and a retained primary result. It keeps the complete
+tile clears and stores, even with a partial scissor. In normal operation
+a single tile bypasses the visibility pass for this draw. A second draw,
+a texture, a retained auxiliary attachment or a plan over four tiles
+rules out this promotion. Keep native routing the same in both runs.
+Do not mix this with the other layout trials or fetch blending.
+
+With `metal_frame_map=backboardd`, pair `frP: short` with the map by
+queue number. `seen` counts matching primary shapes, `trial` the subset
+admitted to dual recording and `fused` the subset submitted in GMEM.
+Check `clean` equals `fused` for no attachment loads and just the primary
+store. `mrt` is the union of attachment masks. A zero hit count gives
+no evidence about GPU time saved.
+
 The optional A650 `metal_gmem_aux=backboardd` trial inspects grouped
 1080×2400 BGRA8 tile passes at close. It requires the standard policy,
 private state groups, 60 or more draws and at least half fetching. It

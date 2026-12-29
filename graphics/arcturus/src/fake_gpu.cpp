@@ -2267,8 +2267,10 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     if (patch) d.dsConsts = ds_.consts;
     d.fsConsts = fs_.consts;
     if (shadeRow_) {
-        if ((!allowAuxRows_ && d.mrtCount != 1) || d.samples != 1 || d.mrtTileMode != TILE6_LINEAR ||
-            d.mrtFormat != FMT6_8_8_8_8_UNORM || (d.mrtSwap != WXYZ && d.mrtSwap != WZYX) ||
+        const uint32_t bytes = halfRows_ ? 8u : 4u;
+        const bool formatOk = halfRows_ ? (d.mrtFormat == FMT6_16_16_16_16_FLOAT && d.mrtSwap == WZYX) :
+            (d.mrtFormat == FMT6_8_8_8_8_UNORM && (d.mrtSwap == WXYZ || d.mrtSwap == WZYX));
+        if ((!allowAuxRows_ && d.mrtCount != 1) || d.samples != 1 || d.mrtTileMode != TILE6_LINEAR || !formatOk ||
             d.numIndices != 6 || d.numInstances != 1 || (!d.fsTextureCount && !allowSolidRows_)) {
             fault("test row shader outside the linear framebuffer-fetch fixture");
             return false;
@@ -2281,8 +2283,8 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         for (uint32_t y = top; left <= right && y <= bottom; ++y) {
             const uint32_t pixels = right - left + 1;
             // tileState and gmemSpans checked the bin and its extent above.
-            uint8_t* row = inTile_ ? gmem_.data() + gmemSpans[0][0] + 4ull * ((y - w[1]) * binW + left - w[0])
-                                   : at(d.mrtBase + uint64_t(y) * d.mrtPitch + 4ull * left, pixels * 4);
+            uint8_t* row = inTile_ ? gmem_.data() + gmemSpans[0][0] + uint64_t(bytes) * ((y - w[1]) * binW + left - w[0])
+                                   : at(d.mrtBase + uint64_t(y) * d.mrtPitch + uint64_t(bytes) * left, pixels * bytes);
             if (!row) { fault("test row shader outside the target"); return false; }
             shadeRow_(row, pixels, !inTile_ && d.mrtSwap == WXYZ);
         }

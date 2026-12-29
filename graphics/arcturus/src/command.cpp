@@ -950,9 +950,24 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         return p.kind == kPassDraw && p.width == 1080 && p.height == 2400 && p.draws == 5 &&
                m.format == uint32_t(PixelFormat::kBGRA8Unorm) && !p.fetches && !m.inputW && m.largestFS <= 32;
     };
+    unsigned shortSeen = 0, attempted = 0, fused = 0, tiles = 0, mrt = 0, veto = 0, saved2D = 0;
     bool hasFive = false;
     unsigned mask = 0;
     for (size_t i = 0; i < profiled_.size(); ++i) {
+        if (gmemShort_) {
+            const auto& m = cost_->passes[i];
+            if (m.shortReason) {
+                ++shortSeen;
+                mrt |= m.shortAttachments;
+                if (m.shortReason == 1) veto |= m.shortVeto;
+                attempted += m.shortReason >= 2;
+                if (m.shortReason == 3 && profiled_[i].tiles) {
+                    ++fused;
+                    tiles += profiled_[i].tiles;
+                    if (!m.tileLoad && m.tileStore == 1) ++saved2D;
+                }
+            }
+        }
         hasFive |= five(i);
         if (!t[2*i] || t[2*i+1] <= t[2*i] || (i && t[2*i] < t[2*i-1])) return false;
         const auto& p = profiled_[i];
@@ -965,6 +980,7 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
     // Reserve one complete frame per window even if a previous slow
     // submission used up the timing bucket or this run is faster.
     if (hasFive && cost_->window <= 2) mask |= 1u << (18 + cost_->window);
+    if (shortSeen && cost_->window <= 2) mask |= 1u << (21 + cost_->window);
     if (!mask || !(mask & ~seen.fetch_or(mask))) return false;
     for (size_t i = 0; i < profiled_.size(); ++i) {
         const auto& p = profiled_[i];
@@ -1015,6 +1031,12 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                      b[0], b[1], b[2], b[3], b[4], a[0], a[1], a[2], a[3], a[4], samples);
             emit(line);
         }
+    }
+    if (shortSeen) {
+        char line[160];
+        snprintf(line, sizeof(line), "frP: short q=%u seen=%u trial=%u fused=%u tiles=%u mrt=%x veto=%x clean=%u!",
+                 fence_, shortSeen, attempted, fused, tiles, mrt, veto, saved2D);
+        emit(line);
     }
     return true;
 }

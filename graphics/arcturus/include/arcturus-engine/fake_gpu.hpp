@@ -229,13 +229,14 @@ public:
     // draw itself. And what each draw drawn in a tile found (DrawSeen: the tile, its place in the tile, a hash of every
     // register and of both stages' loads), to set a stream that skips beside one that does not
     void setSkipInTiles(uint32_t mask) { skipInTiles_ = mask; }
-    // Tests may supply the effect of a full-window, single-sample 8-bit
+    // Tests may supply the effect of a full-window, single-sample RGBA8 or RGBA16F
     // fragment on a clipped row. No IR execution or coverage inference.
     using ShadeRow = void (*)(uint8_t*, uint32_t, bool);
     // The optional row effect models RT0 only. With auxiliaries enabled
     // their descriptors, write masks and GMEM spans are still checked.
-    void setTestShadeRow(ShadeRow effect, bool allowSolid = false, bool allowAux = false) {
+    void setTestShadeRow(ShadeRow effect, bool allowSolid = false, bool allowAux = false, bool halfRows = false) {
         shadeRow_ = effect;
+        halfRows_ = halfRows;
         allowSolidRows_ = allowSolid;
         allowAuxRows_ = allowAux;
     }
@@ -353,7 +354,7 @@ private:
     // inside a GMEM tile (between RM6_BIN_RENDER_START | USES_GMEM and RM6_BIN_RENDER_END), and GMEM itself: what the
     // event blits load and store (the draws rasterize nothing, so a tile holds what its load put there)
     ShadeRow shadeRow_ = nullptr;
-    bool allowSolidRows_ = false, allowAuxRows_ = false;
+    bool allowSolidRows_ = false, allowAuxRows_ = false, halfRows_ = false;
     bool inTile_ = false;
     // The UBWC images the GPU has named, by the address of their data (fake_gpu.cpp: "UBWC images" says how the model
     // keeps them): the flag buffer every register naming the image must name too, its pitch and layer size in bytes as

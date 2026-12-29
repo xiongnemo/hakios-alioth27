@@ -272,6 +272,8 @@ public:
         struct Pass {
             uint64_t sampled = 0;
             uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
+            // Short clear trial. Reason codes are local to this command, no resource identity is exported.
+            uint8_t shortReason = 0, shortAttachments = 0, shortVeto = 0;
             uint8_t auxWrites = 0, auxReads = 0, auxDiscard = 0, auxDropped = 0, auxTiles = 0;
             uint32_t largestFS = 0, load = 0, store = 0;
             uint32_t blur = 0, downsample = 0, glass = 0;
@@ -398,6 +400,7 @@ public:
     void setGmemNative(bool on) { gmemNative_ = on; }
     void setGmemGrid(bool on) { gmemGrid_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
+    void setGmemShort(bool on) { gmemShort_ = on; }
     void setGmemAux(bool on) { gmemAux_ = on; }
     void setGmemPlain(bool on) { gmemPlain_ = on; }
     void setGmemFive(unsigned mode) { gmemFive_ = mode <= 3 ? mode : 0; }
@@ -511,6 +514,7 @@ private:
     uint32_t gmemMaxTiles_ = 0;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false;
     ScrollStats scrollStats_;
+    bool gmemShort_ = false;
     bool gmemAux_ = false;
     bool gmemPlain_ = false;
     unsigned gmemFive_ = 0;
@@ -646,6 +650,7 @@ private:
         struct OutputEdit { uint8_t* word; uint32_t value; };
         std::vector<OutputEdit> outputEdits;
         uint32_t outputRegs = 0;
+        bool shortCandidate = false, shortForced = false;
         bool canTrimOutputs = false;
         bool canRefit = false;
         uint64_t strips = 0, compact = 0;   // sum of clipped draw rectangles in each 30-bin grid
