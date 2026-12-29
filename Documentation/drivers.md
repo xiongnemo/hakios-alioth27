@@ -91,6 +91,25 @@ whose cores each vote, where only the first is written here). `cpufreq=1` raises
 leaves it there for the loader; `scmi_perf=2` asks its domains back to the levels they were found at, and `ddr=` gives
 its vote back, at the run's end.
 
+**USB source on alioth.** With `battery=1 charger_type=1`, the fuel gauge also reads
+PM8150B APSD status and result together on each successful poll with USB present.
+This optional read uses the SPMI observer channel. The poll interval stays at five seconds.
+No charger setting changes. Off by default.
+
+* Completed SDP, DCP and CDP readings give `usb_type` 1, 2 and 3 respectively.
+  The power source publishes these in `AdapterDetails.FamilyCode` as USB host,
+  dedicated charging port and downstream charging port. QC2 or QC3 with a
+  DCP result retains the dedicated port family. A QC flag alone is insufficient.
+* Pending, conflicting, floating, OCP or unreadable detection gives 0 (unknown).
+  A missed USB presence read retains the previous connection state but drops the type.
+  An observed unplug clears the adapter. Charging status still comes from SMB5.
+  APSD cannot confirm a USB PD contract. USB current, voltage and watts stay at
+  their existing unknown values. The battery current and AICL result are separate.
+* `charger-type:` logs the first report and changes. With `charger_look=1` the two
+  options share one APSD sample and `charger-look:` carries the type instead.
+  Look for `event=type` when detection finishes after insertion. Both that log
+  and `charger-prev:` include `usb_type` (-1 if no report) and `pd=unknown`.
+
 **Charger observation on alioth.** Add `charger_look=1` to `battery=1` to log
 `charger-look:` on the first fuel-gauge poll, every 12 polls (about one minute), and on each
 observed USB insertion or removal. An initial unknown USB value followed by a valid one gives

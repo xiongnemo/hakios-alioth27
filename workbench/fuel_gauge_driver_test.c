@@ -381,7 +381,7 @@ charger_off(void)
 	CHECK(fg_find(), "gauge");
 	charger_look_start();
 	CHECK(!look.enabled && fg_poll(false) && spmi.transfers == 6, "only normal reads");
-	boot_args = "battery=1 charger_look=2";
+	boot_args = "battery=1 charger_look=2 charger_type=2";
 	charger_look_start();
 	CHECK(!look.enabled && fg_poll(false) && spmi.transfers == 12 && !logged("charger-look:"), "no other mode");
 	no_write();
@@ -391,10 +391,12 @@ static void
 charger_foreign(void)
 {
 	phone("phone-keys");
-	boot_args = "battery=1 charger_look=1";
+	boot_args = "battery=1 charger_look=1 charger_type=1";
+	usb_model.reg[0x10] = 0x10;
+	bytes(&usb_model, 0x07, 1, 8);
 	CHECK(fg_find(), "gauge");
 	charger_look_start();
-	CHECK(!look.enabled && fg_poll(false) && spmi.transfers == 5 && !logged("charger-look:"), "alioth only");
+	CHECK(!look.enabled && fg_poll(false) && spmi.transfers == 6 && !told.usb_type && !logged("charger-look:"), "alioth only");
 	no_write();
 }
 
@@ -485,6 +487,88 @@ charger_history(void)
 }
 
 static void
+charger_types(void)
+{
+	static const struct { uint8_t status, result; int type; } cases[] = {
+		{0, 8, 0}, {17, 1, 1}, {1, 4, 3}, {1, 8, 2}, {1, 0x88, 2},
+		{3, 8, 2}, {3, 0x28, 2}, {3, 0x48, 2}, {3, 0xc8, 2},
+		{1, 2, 0}, {1, 16, 0}, {1, 9, 0}, {3, 1, 0}, {1, 0x40, 0}, {255, 255, 0}
+	};
+	charger_phone();
+	boot_args = "battery=1 charger_type=1";
+	CHECK(fg_find(), "gauge");
+	charger_look_start();
+	for (unsigned i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+		unsigned n = spmi.transfers;
+		bytes(&usb_model, 0x07, cases[i].status, cases[i].result);
+		CHECK(fg_poll(false) && told.external && told.status == 1 && told.usb_type == cases[i].type,
+		    "APSD %u expected %d got %d", i, cases[i].type, told.usb_type);
+		CHECK(spmi.transfers == n + 7 && !told.usb_current_ua && !told.usb_voltage_uv,
+		    "one extra observer read, no invented current, voltage or PD");
+	}
+	CHECK(!look.enabled && !logged("charger-look:") && logged("charger-type:"), "independent switches");
+	no_write();
+}
+
+/* Lose both attempts at APSD while the gauge, plug and charger still answer. */
+static void
+lose_apsd(struct spmi_peripheral *p, uint8_t reg)
+{
+	if (reg == CHARGER_STATE) {
+		p->looked_at = NULL;
+		spmi.drop_reads = 2;
+	}
+}
+
+static void
+charger_type_lost(void)
+{
+	charger_phone();
+	boot_args = "battery=1 charger_type=1 charger_look=1";
+	CHECK(fg_find(), "gauge");
+	charger_look_start();
+	CHECK(fg_poll(false) && told.usb_type == 2, "first DCP");
+	charger_model.looked_at = lose_apsd;
+	CHECK(fg_poll(false) && !told.usb_type && told.external && told.status == 1 &&
+	    logged("event=type usb=1 report=sent status=1 apsd=unknown raw=-1/-1"),
+	    "no stale type and no second observer snapshot after failure");
+	CHECK(fg_poll(false) && told.usb_type == 2, "APSD recovered");
+	no_write();
+}
+
+static void
+charger_type_edges(void)
+{
+	charger_phone();
+	boot_args = "battery=1 charger_type=1 charger_look=1 alioth_wall=1";
+	CHECK(fg_find(), "gauge");
+	charger_look_start();
+	bytes(&usb_model, 0x07, 0, 8);
+	CHECK(fg_poll(false) && !told.usb_type && logged("apsd=pending"), "DCP result still pending");
+	bytes(&usb_model, 0x07, 1, 8);
+	unsigned n = spmi.transfers;
+	CHECK(fg_poll(false) && told.usb_type == 2 && logged("poll=2 event=type"), "completion before minute");
+	CHECK(spmi.transfers == 2*n, "type and diagnostics share the APSD pair");
+	CHECK(fg_poll(false) && spmi.transfers == 2*n + 7 && wall_history.count == 2, "quiet on a repeat");
+	usb_model.reg[0x10] = 0;
+	CHECK(fg_poll(false) && !told.usb_type && !told.external && told.status == 2, "ignore stale DCP on unplug");
+	usb_model.reg[0x10] = 0x10;
+	bytes(&usb_model, 0x07, 1, 4);
+	charger_model.reg[0x06] = 5;
+	CHECK(fg_poll(false) && told.usb_type == 3 && told.external && told.status == 4,
+	    "CDP connected and full, no forced charge");
+	CHECK(logged("charger-prev: poll=2 usb=1 pct=50 status=1 apsd=DCP") && logged("usb_type=2 pd=unknown end"),
+	    "history includes the type reported while disconnected from PC");
+	usb_model.silent = true;
+	CHECK(fg_poll(false) && !told.usb_type && told.external && told.status == 4, "retain plug, drop stale type");
+	usb_model.silent = false;
+	CHECK(fg_poll(false) && told.usb_type == 3, "recover after missed read");
+	bytes(&charge_model, 0x09, 128, 127);
+	CHECK(!fg_poll(false) && times_told == 7, "no partial report");
+	no_write();
+}
+
+static void
 charger_apsd(void)
 {
 	static const struct { int status, result; const char *name; } table[] = {
@@ -493,8 +577,8 @@ charger_apsd(void)
 		{1,9,"unknown"}, {-1,8,"unknown"}, {3,-1,"unknown"}
 	};
 	for (unsigned i = 0; i < sizeof(table)/sizeof(*table); ++i)
-		CHECK(!strcmp(charger_source(1, table[i].status, table[i].result), table[i].name), "APSD %u", i);
-	CHECK(!strcmp(charger_source(-1, 1, 8), "unknown") && !strcmp(charger_source(0, 1, 8), "none"), "port validity");
+		CHECK(!strcmp(charger_source(1, table[i].status, table[i].result).name, table[i].name), "APSD %u", i);
+	CHECK(!strcmp(charger_source(-1, 1, 8).name, "unknown") && !strcmp(charger_source(0, 1, 8).name, "none"), "port validity");
 	CHECK(charger_ma(0, 5000) == 0 && charger_ma(100, 5000) == 5000 && charger_ma(-1, 5000) == -1, "ICL endpoints");
 }
 
@@ -502,6 +586,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "charger_types", charger_types }, { "charger_type_lost", charger_type_lost }, { "charger_type_edges", charger_type_edges },
 		{ "charger_history", charger_history }, { "charger_off", charger_off }, { "charger_foreign", charger_foreign }, { "charger_sample", charger_sample },
 		{ "charger_edges", charger_edges }, { "charger_missing", charger_missing }, { "charger_apsd", charger_apsd },
 		{ "rest_sleep_windows", rest_sleep_windows }, { "rest_off", rest_off }, { "rest_foreign", rest_foreign }, { "rest_window", rest_window }, { "rest_polls", rest_polls },

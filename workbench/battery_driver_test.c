@@ -474,6 +474,23 @@ from_the_dsp(void)
 
 static const struct hakios_battery_state *told(void) { return (const struct hakios_battery_state *)(const void *)last_report; }
 
+/* An alioth gauge can identify a USB family without knowing negotiated power. */
+static void
+adapter_changes(void)
+{
+	struct hakios_battery_state state = {
+		.size = sizeof(state), .percent_hundredths = 5800, .voltage_uv = 3900000, .current_ua = 100000,
+		.temperature_hundredths = -27300, .present = 1, .external = 1, .status = 1,
+	};
+	for (unsigned i = 0; i < 4; i++) {
+		state.usb_type = i;
+		hakios_battery_report(&state);
+		CHECK(reported == i + 1 && reported_size == sizeof(state) && told()->usb_type == (int)i &&
+		    told()->external == 1 && told()->status == 1 && !told()->usb_voltage_uv && !told()->usb_current_ua,
+		    "report %u reached IOKit with only the family changed", i);
+	}
+}
+
 /* the arithmetic: the table, the resistance, the firmware's figure believed only when the voltage agrees */
 static void
 the_arithmetic(void)
@@ -1137,7 +1154,7 @@ main(int argc, char **argv)
 		{ "torn_update", torn_update }, { "updated_while_copied", updated_while_copied }, { "empty_and_full", empty_and_full }, { "impossible_values", impossible_values }, { "not_a_cache", not_a_cache }, { "shorter_cache", shorter_cache }, { "goes_bad_later", goes_bad_later },
 		{ "another_version", another_version }, { "no_address", no_address }, { "off_by_default", off_by_default },
 		{ "board_without_it", board_without_it }, { "from_the_dsp", from_the_dsp }, { "asked_for_none", asked_for_none },
-		{ "the_arithmetic", the_arithmetic }, { "a_stale_figure_is_not_shown", a_stale_figure_is_not_shown },
+		{ "adapter_changes", adapter_changes }, { "the_arithmetic", the_arithmetic }, { "a_stale_figure_is_not_shown", a_stale_figure_is_not_shown },
 		{ "on_a_port_that_gives_too_little", on_a_port_that_gives_too_little },
 		{ "shown_a_little_at_a_time", shown_a_little_at_a_time }, { "the_dsp_knows_better", the_dsp_knows_better }, { "at_the_edges", at_the_edges },
 		{ "address_zero", address_zero }, { "full_on_the_charger", full_on_the_charger }, { "shown_as_told", shown_as_told },
