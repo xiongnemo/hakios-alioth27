@@ -4570,7 +4570,7 @@ static bool hm_xr; /* metal_xr */
 static bool hm_ms_stencil; /* metal_ms_stencil */
 static bool hm_nocopy_tex; /* metal_nocopy_tex */
 static bool hm_host_astc;  /* sampled native block rows only */
-static bool hm_astc_tight, hm_astc_guarded;
+static bool hm_astc_tight, hm_astc_guarded, hm_astc_repack;
 static bool hm_copy_log;
 
 /* Opt-in per-event sizes, no content, addresses or object identifiers. Gaps
@@ -4683,6 +4683,8 @@ hm_device_policy(uint32_t chip)
 			hm_nocopy_tex = hm_nocopy_tex_requested(chip, name, args);
 			hm_host_astc = hm_host_astc_requested(chip, name, args);
 			hm_astc_tight = hm_astc_tight_requested(chip, name, args);
+			hm_astc_repack = hm_astc_repack_requested(chip, name, args);
+			if (hm_astc_repack) hm_print("metal-astc: repack enabled for %s\n", name);
 			hm_astc_guarded = hm_astc_tight && !strcmp(name, "astc_probe");
 			hm_copy_log = hm_astc_tight || hm_metal_opt_in(chip, name, args, "metal_copy_log");
 			if (hm_astc_tight) hm_print("metal-astc: tight enabled for %s guarded=%d\n", name, hm_astc_guarded);
@@ -5336,7 +5338,8 @@ hm_print_callers(const char *what)
 			    (unsigned long)[descriptor usage], bw, bh, bytesPer, (unsigned long)row, (unsigned long)rows,
 			    (unsigned long)length, (unsigned)(!(row & 63)), (unsigned)(!((uintptr_t)bytes & 16383)));
 		}
-		HM_ONCE("metal-nocopy-tex: copy fallback %lux%lu, %lu bytes\n", (unsigned long)width, (unsigned long)height, (unsigned long)length);
+		if (!hm_astc_repack || width != 1080 || height != 2400 || [descriptor pixelFormat] != MTLPixelFormatASTC_4x4_LDR)
+			HM_ONCE("metal-nocopy-tex: copy fallback %lux%lu, %lu bytes\n", (unsigned long)width, (unsigned long)height, (unsigned long)length);
 	}
 	/* a compressed format, or levels: the bytes are in the layout -newTextureLayoutWithDescriptor: described (each level
 	 * in turn, rows of blocks packed tight), as ImageIO staged them through it */
@@ -5356,16 +5359,53 @@ hm_print_callers(const char *what)
 			[texture release];
 			return nil;
 		}
-		if (hm_copy_log) {
-			const NSUInteger tight = ((width + bw - 1) / bw) * bytesPer;
-			hm_copy_event(levels > 1 ? "texture-levels" :
-			    (hm_astc_tight && width == 1080 && height == 2400 && [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR) ?
-			    "tight-import-rejected" : (tight & 63) ? "block-pitch" : "block-not-imported", offset);
+		const BOOL wallpaper = width == 1080 && height == 2400 && [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR;
+		static atomic_uint astcSerial;
+		const unsigned serial = wallpaper ? atomic_fetch_add(&astcSerial, 1) + 1 : 0;
+		const NSUInteger payload = offset;
+		const uint64_t began = wallpaper ? hm_now_us() : 0;
+		const char *fallback = "block-pitch";
+		if (wallpaper && hm_astc_repack) {
+			fallback = "descriptor";
+			if (levels == 1 && [descriptor textureType] == MTLTextureType2D && [descriptor arrayLength] == 1 &&
+			    [descriptor sampleCount] == 1 && [descriptor storageMode] == MTLStorageModeShared &&
+			    [descriptor usage] == MTLTextureUsageShaderRead) {
+				int result = arcturus_engine_texture_repack_astc(_gpu, [texture hakiosTexture], bytes, length);
+				if (result < 0) {
+					hm_print("metal-astc: STOP reason=%s\n", arcturus_engine_error());
+					[texture release];
+					return nil;
+				}
+				if (result) {
+					const uint64_t elapsed = hm_now_us() - began;
+					if (hm_history) hm_origin_store([texture hakiosTexture], NULL, 0, "astc-repack");
+					if (deallocator != nil) [texture hakiosSetDeallocator:deallocator bytes:bytes length:length];
+					hm_print("metal-astc: path=gpu reason=block-pitch bytes=2592000 src=4320 dst=5120 blits=2 seq=%u us=%llu\n",
+					    serial, (unsigned long long)elapsed);
+					return texture;
+				}
+				fallback = arcturus_engine_error();
+			}
 		}
+		/* lastError is thread local and replaceRegion may change it. */
+		char reason[48];
+		if (wallpaper) snprintf(reason, sizeof(reason), "%s", levels > 1 ? "texture-levels" : fallback);
 		for (NSUInteger l = 0; l < levels; l++) {
 			hm_tight_level(width, height, levels, bw, bh, bytesPer, l, &offset, &row, &rows);
 			[(id<MTLTexture>)texture replaceRegion:MTLRegionMake2D(0, 0, MAX(width >> l, (NSUInteger)1), MAX(height >> l, (NSUInteger)1))
 						   mipmapLevel:l withBytes:(const uint8_t *)bytes + offset bytesPerRow:row];
+		}
+		if (wallpaper) {
+			const uint64_t elapsed = hm_now_us() - began;
+			hm_print("metal-astc: path=cpu reason=%s bytes=%lu src=4320 dst=%lu blits=0 seq=%u us=%llu\n",
+			    reason, (unsigned long)payload, (unsigned long)arcturus_engine_texture_bytes_per_row([texture hakiosTexture]),
+			    serial, (unsigned long long)elapsed);
+		}
+		if (hm_copy_log) {
+			const NSUInteger tight = ((width + bw - 1) / bw) * bytesPer;
+			hm_copy_event(levels > 1 ? "texture-levels" :
+			    (hm_astc_tight && width == 1080 && height == 2400 && [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR) ?
+			    "tight-import-rejected" : (tight & 63) ? "block-pitch" : "block-not-imported", payload);
 		}
 		if (deallocator != nil) {
 			[texture hakiosSetDeallocator:deallocator bytes:bytes length:length];

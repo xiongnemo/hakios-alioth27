@@ -304,14 +304,30 @@ hm_host_astc_requested(uint32_t chip, const char *name, const char *args)
 	return hm_nocopy_tex_requested(chip, name, args) && hm_metal_opt_in(chip, name, args, "metal_host_astc");
 }
 
-/* Deliberately no global =1. Only one client gets the non-native TP stride.
- * An explicit native-import opt-out takes precedence. */
+/* The hardware rejected the packed TP pitch. Keep that path in the
+ * guarded diagnostic only. Never select both layouts or accept a global 1. */
+static inline bool
+hm_astc_repack_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *value;
+	size_t length;
+	return name && (!strcmp(name, "astc_probe") || !strcmp(name, "backboardd")) &&
+	       hm_nocopy_tex_requested(chip, name, args) &&
+	       hm_device_option(args, "metal_host_astc", &value, &length) &&
+	       (!value || hm_host_astc_requested(chip, name, args)) &&
+	       hm_device_option(args, "gpu_cached", &value, &length) && (!value || (length == 1 && *value == '0')) &&
+	       hm_device_option(args, "metal_astc_tight", &value, &length) && !value &&
+	       hm_device_option(args, "metal_astc_repack", &value, &length) && value &&
+	       length == strlen(name) && !memcmp(value, name, length);
+}
+
 static inline bool
 hm_astc_tight_requested(uint32_t chip, const char *name, const char *args)
 {
 	const char *value;
 	size_t length;
-	return hm_nocopy_tex_requested(chip, name, args) &&
+	return name && !strcmp(name, "astc_probe") && hm_nocopy_tex_requested(chip, name, args) &&
+	       hm_device_option(args, "metal_astc_repack", &value, &length) && !value &&
 	       hm_device_option(args, "metal_host_astc", &value, &length) &&
 	       (!value || hm_host_astc_requested(chip, name, args)) &&
 	       hm_device_option(args, "metal_astc_tight", &value, &length) && value &&

@@ -84,8 +84,8 @@ TEST(tight_astc_is_never_global_and_respects_both_import_opt_outs) {
     CHECK(!on("metal_astc_tight=backboardd metal_host_astc=0"));
     CHECK(!on("metal_astc_tight=backboardd metal_nocopy_tex=0"));
     CHECK(!hm_astc_tight_requested(0x06030500, "backboardd", "metal_astc_tight=backboardd"));
-    CHECK(on("metal_astc_tight=backboardd"));
-    CHECK(on("metal_host_astc=backboardd metal_astc_tight=backboardd"));
+    CHECK(!on("metal_astc_tight=backboardd"));
+    CHECK(!on("metal_host_astc=backboardd metal_astc_tight=backboardd"));
     CHECK(hm_astc_tight_requested(0x06050002, "astc_probe", "metal_astc_tight=astc_probe"));
 }
 
@@ -735,4 +735,19 @@ TEST(short_masks_are_opt_in_on_a650_and_do_not_combine_with_other_layout_trials)
         CHECK(!hm_gmem_plain_requested(0x06050002, "backboardd", a));
         CHECK(!hm_gmem_five_requested(0x06050002, "backboardd", a));
     }
+}
+
+TEST(astc_repack_scoped_to_probe_or_compositor) {
+    auto on = [](const char* args) { return hm_astc_repack_requested(0x06050002, "backboardd", args); };
+    CHECK(!on(""));
+    CHECK(!on("metal_astc_repack=1"));
+    CHECK(!on("metal_astc_repack=backboardd metal_nocopy_tex=0"));
+    CHECK(!on("metal_astc_repack=backboardd gpu_cached=1"));
+    CHECK(!on("metal_astc_repack=backboardd metal_host_astc=0"));
+    CHECK(!on("metal_astc_repack=backboardd metal_astc_repack=backboardd"));
+    CHECK(!on("metal_astc_repack=backboardd metal_astc_tight=backboardd"));
+    CHECK(!hm_astc_repack_requested(0x06030500, "backboardd", "metal_astc_repack=backboardd"));
+    CHECK(!hm_astc_repack_requested(0x06050002, "other", "metal_astc_repack=other"));
+    CHECK(on("metal_astc_repack=backboardd"));
+    CHECK(hm_astc_repack_requested(0x06050002, "astc_probe", "metal_astc_repack=astc_probe"));
 }

@@ -1,5 +1,7 @@
 // The C interface the plug-in uses, on the fake GPU.
 #include <atomic>
+#include <cerrno>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -10,6 +12,7 @@
 #include <vector>
 
 #include "arcturus-engine/arcturus_engine.h"
+#include "arcturus-engine/fake_gpu.hpp"
 #include "test.hpp"
 
 namespace {
@@ -1880,4 +1883,99 @@ TEST(upload_view_blits_use_live_rows_and_follow_a_later_promotion_before_commit)
     }
     arcturus_engine_queue_free(q);
     arcturus_engine_close(d);
+}
+
+TEST(astc_repack_uses_two_raw_blits_for_all_600_rows) {
+    arcturus::engine::FakeGpu* gpu;
+    auto* d = arcturus::engine::openFakeDevice(gpu);
+    auto* t = arcturus_engine_texture_new(d, 2, 204, 1080, 2400, 1);
+    constexpr unsigned bytes = 2605056, pitch = 5120;
+    auto* src = static_cast<uint8_t*>(aligned_alloc(16384, bytes));
+    CHECK(t && src);
+    auto* dst = static_cast<uint8_t*>(arcturus_engine_texture_contents(t));
+    CHECK(dst);
+    CHECK_EQ(arcturus_engine_texture_bytes_per_row(t), uint64_t(pitch));
+    for (unsigned y = 0; y < 600; ++y)
+        for (unsigned x = 0; x < 4320; ++x)
+            src[y*4320+x] = uint8_t((y*17 + (y >> 8) + x*73) ^ (x >> 7));
+    memset(dst, 0xc7, pitch*600);
+    const auto start = gpu->stats();
+    const auto status = arcturus_engine_texture_repack_astc(d, t, src, bytes);
+    if (ARCTURUS_ENGINE_CHIP == 650) {
+        if (status != 1) fprintf(stderr, "repack: %s, %s\n", arcturus_engine_error(), gpu->stats().lastFault.c_str());
+        CHECK_EQ(status, 1);
+        std::vector<uint8_t> raw(bytes);
+        CHECK_EQ(arcturus_engine_texture_read(t, 0, 0, 1080, 2400, raw.data(), 4320), 0);
+        CHECK(!memcmp(raw.data(), src, 4320 * 600));
+        CHECK_EQ(gpu->stats().submits, start.submits + 1);
+        CHECK_EQ(gpu->stats().copies, start.copies + 2);
+        CHECK_EQ(gpu->stats().faults, start.faults);
+        std::vector<uint8_t> padding(pitch - 4320, 0xc7);
+        for (unsigned y = 0; y < 600; ++y) {
+            CHECK(!memcmp(src+y*4320, dst+y*pitch, 4320));
+            CHECK(!memcmp(dst+y*pitch+4320, padding.data(), padding.size()));
+        }
+        memset(src, 0, bytes);
+        CHECK(dst[599*pitch+4319] != 0);
+    } else CHECK_EQ(status, 0);
+    arcturus_engine_texture_free(t);
+    arcturus_engine_close(d);
+    free(src);
+}
+
+TEST(astc_repack_falls_back_before_submit_on_wrong_layout) {
+    arcturus::engine::FakeGpu* gpu;
+    auto* d = arcturus::engine::openFakeDevice(gpu);
+    auto* t = arcturus_engine_texture_new(d, 2, 204, 1080, 2400, 1);
+    auto* other = arcturus_engine_texture_new(d, 2, 80, 1080, 2400, 1);
+    auto* src = static_cast<uint8_t*>(aligned_alloc(16384, 2605056));
+    CHECK(t && other && src);
+    CHECK_EQ(arcturus_engine_texture_repack_astc(d, t, src, 2605055), 0);
+    CHECK_EQ(arcturus_engine_texture_repack_astc(d, t, src + 4096, 2605056), 0);
+    CHECK_EQ(arcturus_engine_texture_repack_astc(d, other, src, 2605056), 0);
+    CHECK_EQ(arcturus_engine_texture_repack_astc(d, t, nullptr, 2605056), 0);
+    CHECK_EQ(gpu->stats().submits, 0u);
+    arcturus_engine_texture_free(t);
+    arcturus_engine_texture_free(other);
+    arcturus_engine_close(d);
+    free(src);
+}
+
+TEST(astc_repack_refuses_pin_queue_and_submit_but_stops_on_missing_completion) {
+    using namespace arcturus::engine;
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    struct Failure : FakeGpu {
+        uint32_t failAt = 0;
+        bool readonly = false;
+        int call(uint32_t key, void* data, size_t size) override {
+            if (key == kHakiosHost) {
+                auto& h = *static_cast<HakiosHost*>(data);
+                readonly = h.bytes == 2592000 && h.flags == kBoGpuReadOnly;
+            }
+            if (key == failAt) return key == kWaitFence ? ETIMEDOUT : EIO;
+            return FakeGpu::call(key, data, size);
+        }
+    };
+    for (auto failure : {kHakiosHost, kSubmitQueueNew, kGemSubmit, kWaitFence}) {
+        auto model = std::make_unique<Failure>();
+        auto* ref = model.get();
+        auto* d = openFakeDevice(std::move(model));
+        auto* t = arcturus_engine_texture_new(d, 2, 204, 1080, 2400, 1);
+        void* p = aligned_alloc(16384, 2605056);
+        CHECK(t && p);
+        memset(p, 0xa9, 2605056);
+        ref->failAt = failure;
+        const bool stop = failure == kWaitFence;
+        CHECK_EQ(arcturus_engine_texture_repack_astc(d, t, p, 2605056), stop ? -1 : 0);
+        CHECK(ref->readonly);
+        CHECK_EQ(ref->stats().submits, unsigned(stop));
+        ref->failAt = 0;
+        if (stop) {
+            CHECK_EQ(arcturus_engine_texture_repack_astc(d, t, p, 2605056), -1);
+            CHECK_EQ(ref->stats().submits, 1u);
+        }
+        arcturus_engine_texture_free(t);
+        arcturus_engine_close(d);
+        free(p);
+    }
 }
