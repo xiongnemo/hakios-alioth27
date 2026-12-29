@@ -3,8 +3,7 @@
 
 #include "fp32_probe.h"
 
-/* Require the compositor or the pixel test by name. The latter can request
- * the compositor policy explicitly with metal_gmem_off=640. */
+/* Require the compositor or the pixel test by name. Both need metal_gmem_off=640 besides: every draw in raster order. */
 static inline bool
 hm_gmem_prefix_requested(uint32_t chip, const char *name, const char *args, const char *probe)
 {
@@ -21,12 +20,40 @@ hm_gmem_prefix_requested(uint32_t chip, const char *name, const char *args, cons
 	       n == strlen(name) && !memcmp(v, name, n);
 }
 
-/* The standard policy already counts fetching draws once and orders every draw
- * in the compositor. Those bits are not evidence of a command-line override. */
+/* The standard policy counts fetching draws once: no evidence of a command-line override. The compositor had every draw
+ * in raster order as well (128) while a fetch's barrier waited for idle; without that wait only the fetching draws are
+ * ordered, and a plain layer of 1080 x 2400 costs 163 us, not 537. */
 static inline unsigned
 hm_gmem_default_off(const char *name)
 {
-	return name && !strcmp(name, "backboardd") ? (512u | 128u) : 512u;
+	(void)name;
+	return 512u;
+}
+
+/* metal_sync_prog when it is not given, on the A650: the compositor waits only next to a program of more than
+ * HM_SYNC_LONG words. CoreAnimation's folded programs have 64 to 128 and change at nearly every draw, in every tile; its
+ * unfolded one has 56,896. Any other process keeps the wait at every change (-1), which cured a game's GPU hang. */
+#define HM_SYNC_LONG 1024
+static inline int
+hm_sync_prog_default(bool a650, const char *name)
+{
+	return a650 && name && !strcmp(name, "backboardd") ? HM_SYNC_LONG : -1;
+}
+
+/* A way of the vendor's driver taken over on the A650: on unless KEY=0, or KEY=NAME of another process. OWN: arguments
+ * that go before the boot's (the pixel test's). A bare or repeated KEY leaves it off. */
+static inline bool
+hm_vendor_way(uint32_t chip, const char *name, const char *args, const char *own, const char *key)
+{
+	const char *v;
+	size_t n;
+	if (chip != 0x06050002u || !name) return false;
+	if (own) {
+		if (!hm_device_option(own, key, &v, &n)) return false;
+		if (v) args = own;
+	}
+	if (!hm_device_option(args, key, &v, &n)) return false;
+	return !v || (n == 1 && *v == '1') || (n == strlen(name) && !memcmp(v, name, n));
 }
 
 static inline bool

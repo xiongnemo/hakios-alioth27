@@ -2285,8 +2285,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             // with the prefetch commands after it in the same pkt4 (fd6 emit_fs_inputs, fd6_program.cc:947-971; A6XX keeps the
             // slots in the command, no SP_FS_BINDLESS_PREFETCH_CMD)
             uint32_t w[1 + kMaxSamplerPrefetch];
-            w[0] = (vendorPrefetchCntl ? spFsPrefetchCntlVendor : spFsPrefetchCntl)(fs.numSamplerPrefetch, !validReg(ij[IJ_PERSP_PIXEL]),
-                                                                                     fs.prefetchEndOfQuad != 0);
+            w[0] = spFsPrefetchCntl(fs.numSamplerPrefetch, !validReg(ij[IJ_PERSP_PIXEL]), fs.prefetchEndOfQuad != 0);
             for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
                 const SamplerPrefetch& pf = fs.prefetch[i];
                 w[1 + i] = spFsPrefetchCmd(pf.src, pf.sampId, pf.texId, pf.dst, pf.wrmask, pf.half != 0, pf.cmd);

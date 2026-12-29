@@ -1623,7 +1623,6 @@ void arcturus_engine_cb_set_perf_counters(arcturus_engine_cb* cb) {
 void arcturus_engine_set_stream_dump(void (*emit)(const char*)) { streamDump = emit; }
 void arcturus_engine_set_frag_coord(int on) { render::fragCoordAlone = on != 0; }
 void arcturus_engine_set_tile_waits(int on) { render::tileWaits = on != 0; }
-void arcturus_engine_set_fs_prefetch(int on) { render::vendorPrefetchCntl = on != 0; }
 
 unsigned arcturus_engine_override_registers(const char* text) {
     pm4::overrideCount = 0;

@@ -746,9 +746,6 @@ void arcturus_engine_cb_set_perf_counters(arcturus_engine_cb *cb);
 /* "REG:VALUE,..." in hexadecimal: those registers get these values in every stream of the process from now on (a
  * measuring program's; before any command buffer is made). The number taken. */
 unsigned arcturus_engine_override_registers(const char *text);
-/* the fragment stage's prefetch control as the vendor's driver writes it on the A650 (render::vendorPrefetchCntl); before
- * any command buffer is made */
-void arcturus_engine_set_fs_prefetch(int on);
 /* 0: no wait for idle round a framebuffer fetch in tiles (render::tileWaits); before any command buffer is made */
 void arcturus_engine_set_tile_waits(int on);
 /* 1: a fragment stage that reads its position's x and y alone asks for no barycentric (render::fragCoordAlone); before

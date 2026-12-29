@@ -433,6 +433,19 @@ C (clear), K (dispatch). `first` identifies the first draw of the longest pass w
 name alone cannot identify the most expensive draw. Exclude `incomplete` lines from comparisons.
 `gpu_log=1 gpu_log_owner=1 gpu_log_hz=1` add the per-fence kernel evidence.
 
+Four settings follow the vendor's driver on the A650, compared command by command on the same
+phone (2026-12-30). A full 1080×2400 layer in tiles took 462 µs plain, 478 with a new program
+at every draw and 559 with a framebuffer fetch. It now takes 163, 163 and 182.
+
+| Setting | Default on the A650 | What the default does | The old way |
+|---|---|---|---|
+| `metal_tile_nowait` | on | A fetch in tiles gets `CACHE_INVALIDATE` alone. A wait for idle before a tile's first draw left the fragment stage running one wave at a time for the rest of the tile | `=0` |
+| `metal_frag_coord` | on | A stage that reads only its position's x and y asks for no barycentric with them | `=0` |
+| `metal_gmem_off` | 512 in every process | The window server puts only its fetching draws in raster order | `=640` in the window server |
+| `metal_sync_prog` | 1024 in the window server, 1 elsewhere | The window server waits for idle only next to a program of more than 1024 words. Other processes wait at every program change, which cured a game's GPU hang | `=1` |
+
+`metal_tile_nowait` and `metal_frag_coord` also take the name of one process.
+
 For a separate A650 experiment, add `metal_gmem_heavy=backboardd` to a second run. This is off
 by default. Keep automatic GMEM and its default draw threshold. Explicit GMEM draw, cycle or
 policy overrides disable this comparison. A single-sample 828×1792 pass that would otherwise
@@ -488,7 +501,7 @@ time. A count of 30 bins by itself says nothing about which shape ran.
 The trial is off by default.
 
 The A650 trial `metal_gmem_prefix=backboardd` is off by default.
-Use the usual ordered compositor policy (640, optionally with NoStatics).
+It needs the ordered policy, `metal_gmem_off=640`, optionally with NoStatics.
 For ArcFetch use `metal_gmem_prefix=ArcFetch metal_gmem_off=640`.
 A single-sample GMEM pass runs its leading ordinary draws without
 per-overlap flushing. Before its first framebuffer reader, an invalidate

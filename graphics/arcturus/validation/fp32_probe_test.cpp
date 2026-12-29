@@ -447,18 +447,43 @@ TEST(gmem_heavy_requires_one_explicit_a650_client) {
 }
 
 TEST(gmem_heavy_distinguishes_the_compositors_normal_bits_from_an_override) {
-    CHECK_EQ(hm_gmem_default_off("backboardd"), 640u);
+    CHECK_EQ(hm_gmem_default_off("backboardd"), 512u);
     CHECK_EQ(hm_gmem_default_off("Window"), 512u);
     CHECK(hm_gmem_heavy_requested(0x06050002u, "backboardd", "metal_fps metal_gmem_heavy=backboardd"));
     CHECK(!hm_gmem_heavy_requested(0x06050002u, "backboardd", "metal_gmem_heavy=backboardd metal_gmem_off=640"));
-    CHECK(hm_gmem_heavy_armed("backboardd", true, true, 0x04000280u));
-    CHECK(hm_gmem_heavy_armed("backboardd", true, true, 640u));
+    CHECK(hm_gmem_heavy_armed("backboardd", true, true, 0x04000200u));
+    CHECK(hm_gmem_heavy_armed("backboardd", true, true, 512u));
     CHECK(!hm_gmem_heavy_armed("Window", true, true, 512u));
-    CHECK(!hm_gmem_heavy_armed("backboardd", true, true, 512u));
-    CHECK(!hm_gmem_heavy_armed("backboardd", false, true, 640u));
-    CHECK(!hm_gmem_heavy_armed("backboardd", true, false, 640u));
-    CHECK(!hm_gmem_heavy_armed("backboardd", true, true, 0x0c000280u));  // canary
+    CHECK(!hm_gmem_heavy_armed("backboardd", true, true, 640u));
+    CHECK(!hm_gmem_heavy_armed("backboardd", false, true, 512u));
+    CHECK(!hm_gmem_heavy_armed("backboardd", true, false, 512u));
+    CHECK(!hm_gmem_heavy_armed("backboardd", true, true, 0x0c000200u));  // canary
     CHECK(!hm_gmem_heavy_armed("Window", true, true, 640u));
+}
+
+TEST(the_vendors_ways_are_on_for_the_a650_unless_taken_back) {
+    const uint32_t id = 0x06050002u;
+    const char* key = "metal_tile_nowait";
+    for (auto s : {"", "gpu=1 metal=1", "metal_tile_nowait=1", "gpu=1\tmetal_tile_nowait=backboardd cpus=7", "other_metal_tile_nowait=0"})
+        CHECK(hm_vendor_way(id, "backboardd", s, nullptr, key));
+    for (auto s : {"metal_tile_nowait=0", "metal_tile_nowait=Window", "metal_tile_nowait=backboard", "metal_tile_nowait=11",
+                   "metal_tile_nowait", "metal_tile_nowait=", "metal_tile_nowait=1 metal_tile_nowait=1"})
+        CHECK(!hm_vendor_way(id, "backboardd", s, nullptr, key));
+    CHECK(hm_vendor_way(id, "Window", "", nullptr, key));
+    CHECK(!hm_vendor_way(0x06030500u, "backboardd", "metal_tile_nowait=1", nullptr, key));
+    CHECK(!hm_vendor_way(id, nullptr, "", nullptr, key));
+    CHECK(!hm_vendor_way(id, "backboardd", nullptr, nullptr, key));
+    // the pixel test's own arguments go before the boot's
+    CHECK(!hm_vendor_way(id, "ArcFetch", "metal_tile_nowait=1", "metal_tile_nowait=0", key));
+    CHECK(hm_vendor_way(id, "ArcFetch", "metal_tile_nowait=0", "metal_tile_nowait=1", key));
+    CHECK(!hm_vendor_way(id, "ArcFetch", "metal_tile_nowait=0", "metal_gmem=1", key));
+}
+
+TEST(the_compositor_waits_next_to_long_programs_alone) {
+    CHECK_EQ(hm_sync_prog_default(true, "backboardd"), 1024);
+    CHECK_EQ(hm_sync_prog_default(true, "SystemCheck"), -1);
+    CHECK_EQ(hm_sync_prog_default(false, "backboardd"), -1);
+    CHECK_EQ(hm_sync_prog_default(true, nullptr), -1);
 }
 
 TEST(camera_visibility_is_an_exact_opt_in_at_enumeration) {

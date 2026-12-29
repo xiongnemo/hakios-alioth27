@@ -4756,29 +4756,17 @@ hm_device_policy(uint32_t chip)
 		if (hm_linkfc_on) hm_print("metal-linkfc: enabled limit=%u\n", (unsigned)HM_LINKFC_LIMIT);
 		/* The compiler generation depends on the array lowering mode.
 		 * Set it once using the kernel's chip ID, before pruning or warming. */
-		/* metal_frag_coord=NAME, or 1 for every process: the position's x and y without a barycentric, as the vendor's
-		 * driver asks for them. Off by default. */
-		char coord[64] = "";
-		if (chip == 0x06050002u && hm_boot_arg_value("metal_frag_coord=", coord, sizeof(coord)) &&
-		    (strcmp(coord, "1") == 0 || strcmp(coord, name) == 0)) {
-			arcturus_engine_set_frag_coord(1);
-			hm_print("metal-coord: the fragment's x and y alone in %s\n", name);
-		}
-		/* metal_tile_nowait=NAME, or 1 for every process: in tiles only the events the vendor's driver sends round a
-		 * framebuffer fetch, no wait for idle. Off by default. */
-		char nowait[64] = "";
-		if (chip == 0x06050002u && hm_boot_arg_value("metal_tile_nowait=", nowait, sizeof(nowait)) &&
-		    (strcmp(nowait, "1") == 0 || strcmp(nowait, name) == 0)) {
-			arcturus_engine_set_tile_waits(0);
-			hm_print("metal-tile: no waits for idle round a fetch in %s\n", name);
-		}
-		/* metal_fs_prefetch=NAME, or 1 for every process: a fragment stage without a texture prefetch as the
-		 * vendor's driver sets it up. Off by default; before the first command buffer. */
-		char prefetch[64] = "";
-		if (chip == 0x06050002u && hm_boot_arg_value("metal_fs_prefetch=", prefetch, sizeof(prefetch)) &&
-		    (strcmp(prefetch, "1") == 0 || strcmp(prefetch, name) == 0)) {
-			arcturus_engine_set_fs_prefetch(1);
-			hm_print("metal-prefetch: the vendor's control word for %s\n", name);
+		/* On for the A650, as its vendor's driver does both; metal_frag_coord=0 and metal_tile_nowait=0 bring the old way
+		 * back, =NAME leaves it to that process alone. A fragment's x and y without a barycentric, and in tiles only the
+		 * events the vendor sends round a framebuffer fetch, no wait for idle (render::fragCoordAlone, render::tileWaits). */
+		const char *mine = strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
+		const bool alone = hm_vendor_way(chip, name, args, mine, "metal_frag_coord");
+		const bool nowait = hm_vendor_way(chip, name, args, mine, "metal_tile_nowait");
+		if (alone) arcturus_engine_set_frag_coord(1);
+		if (nowait) arcturus_engine_set_tile_waits(0);
+		if (chip == 0x06050002u) {
+			hm_print("metal-coord: %s in %s, a fetch in tiles %s\n", alone ? "x and y alone" : "a barycentric with x and y",
+			    name, nowait ? "without a wait for idle" : "with waits for idle");
 		}
 		const char *own = strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
 		int mask = hm_compat_mask(chip, name, own != NULL && strstr(own, "metal_compat=") != NULL ? own : args);
@@ -10478,8 +10466,9 @@ hm_binning_on(void)
  * boot-arg metal_sync_prog=0 (or arcturus_sync_prog=0): no wait for idle before a draw whose programs are not the draw
  * before's (CommandBuffer::setSyncProg); metal_sync_prog=1 has them where the engine's default does not. That default is
  * on for the A650 alone: hakios 16.5's Mesa waits so there (metal_fd_sync_prog, since 24.12), as two draws of different
- * programs in flight hung its GPU. -1 when not given: the engine's default stands. metal_sync_prog=N, N over 1: the wait
- * only where one of the two draws has a program of more than N words (CommandBuffer::setSyncProgLong).
+ * programs in flight hung its GPU. metal_sync_prog=N, N over 1: the wait only where one of the two draws has a program of
+ * more than N words (CommandBuffer::setSyncProgLong), which is what the window server has by itself
+ * (hm_sync_prog_default). -1 when not given to any other process: the engine's default stands.
  */
 static int
 hm_sync_prog(void)
@@ -10489,7 +10478,7 @@ hm_sync_prog(void)
 	if (on == -2) {
 		char val[64] = "";
 
-		on = -1;
+		on = hm_sync_prog_default(arcturus_engine_chip_known(0x06050002u), getprogname());
 		if (hm_boot_arg_value("metal_sync_prog=", val, sizeof(val))) {
 			const int n = atoi(val);
 

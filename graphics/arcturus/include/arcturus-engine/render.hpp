@@ -555,9 +555,6 @@ static_assert(alignof(Options) == 1, "render::Options holds bools and bytes only
 // against the tile there, and the tile is stored once. The tiles: as few columns as the bin width allows
 // (kTileMaxW), as tall as the GMEM below the CCU's colour cache holds (kGmemCcuColorOffset), balanced so the last
 // row and column are not slivers.
-// arcturus_engine_set_fs_prefetch: SP_FS_PREFETCH_CNTL without a prefetch as the vendor's driver writes it (a6xx.hpp,
-// spFsPrefetchCntlVendor). The whole process's, set before its first command buffer.
-inline bool vendorPrefetchCntl = false;
 // arcturus_engine_set_tile_waits(0): in tiles a framebuffer fetch gets CACHE_INVALIDATE alone, no wait for idle after the
 // tile's loads nor round the barrier: what the vendor's driver sends on the A650 (its own command stream, 2026-12-30).
 // There a wait for idle before a pass's draws left the fragment stage running one wave at a time, a third of its speed,
