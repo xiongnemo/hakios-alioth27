@@ -8,6 +8,8 @@
 /* Mode 1 remains the explicit wait test. Mode 2 is the narrow policy
  * for a verified native fast panel. A slot count is capacity, not proof
  * of rotation. The compositor chooses its own IOSurfaces. */
+enum { FB_WAIT_DEFAULT = 2 };
+
 static inline bool
 fb_wait_enabled(unsigned mode, bool alioth, bool verified120, bool direct, unsigned slots,
     unsigned width, unsigned height)

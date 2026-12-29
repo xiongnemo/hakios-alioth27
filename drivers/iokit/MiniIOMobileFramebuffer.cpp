@@ -301,11 +301,11 @@ static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
  */
 static TUNABLE(uint32_t, gDefaultDirect, "fb_default_direct", 1);
 /*
- * Boot-arg fb_swap_wait=2: report actual presentation and retirement on the K40 with verified 120 Hz, native
- * 1080x2400 and at least three direct slots. 1 forces the queries on all paths, 0 answers immediately (default).
- * This lets CoreAnimation choose a third surface. Never change the display reader hold.
+ * Boot-arg fb_swap_wait=2 (default) reports presentation and retirement only on the K40 with verified 120 Hz,
+ * native 1080x2400 and at least three direct scanout slots. 0 answers immediately, 1 forces tracking on all paths.
+ * CoreAnimation can rotate a third surface in the existing pool. The display reader hold applies in every mode.
  */
-static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", 0);
+static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", FB_WAIT_DEFAULT);
 /* Boot-arg fb_rotation=1 counts distinct direct surface IDs and their reuse distances on alioth in each flip report.
  * With gpu_cost_at, also identify the held page and account for the flushed ranges. Off by default. */
 static TUNABLE(uint32_t, gRotation, "fb_rotation", 0);
