@@ -135,7 +135,7 @@
  *   wifi_file=0        with wifi=1: the network of fw/network is not joined at the start
  *   wifi_irq=1         use CE and data interrupts (default on the integrated radio, opt-in on PCIe).
  *   wifi_irq=2         alioth with wifi=1, also try MHI interrupts after calibration.
- *   wifi_irq_stats=1   on alioth with wifi=1 and wifi_irq set to 1 or 2, report IRQs, MHI events and CPU time every 10 s (default off).
+ *   wifi_irq_stats=1   on alioth with wifi=1 and an explicit wifi_irq of 0, 1 or 2, report IRQs, MHI events and CPU time every 10 s (default off).
  *   wifi_wq_idle=100   alioth with wifi=1, recheck an empty work queue every 100 ms instead of 5. Enqueue still wakes it.
  *   wifi_timer_idle=1  alioth with wifi=1, let the ticker wait 2 to 10 ms for timers and delayed work (default off).
  *   wifi_ps_dark=1     alioth requests station power save on a joined QCA6390 only after confirmed display-off.
@@ -373,8 +373,8 @@ alioth_station_option(const struct hakios_board *b, const char *name)
 	}
 	if (!strcmp(name, "wifi_irq_stats")) {
 		if (!PE_parse_boot_argn("wifi_irq_stats", &v, sizeof(v)) || v != 1) return 0;
-		uint32_t mode = hakios_wifi_option("wifi_irq");
-		return mode == 1 || mode == 2;
+		/* Mode zero is a requested polling control, not an omitted option. */
+		return PE_parse_boot_argn("wifi_irq", &v, sizeof(v)) && v <= 2;
 	}
 	if (!strcmp(name, "wifi_wq_idle")) {
 		return PE_parse_boot_argn("wifi_wq_idle", &v, sizeof(v)) && v == 100 ? v : 0;

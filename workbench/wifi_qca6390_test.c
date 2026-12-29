@@ -1701,6 +1701,36 @@ mhi_irq_options(void)
 	CHECK(!mhi_lines.attempts && !qca_irq_idle(100), "poll unless explicitly requested on the verified layout");
 }
 
+/* Collect a real no-interrupt baseline without opening an interrupt line. */
+static void
+poll_stats(void)
+{
+	struct qca_survey s = { 0 };
+	struct qca_sample next;
+
+	mhi_for_irq();
+	boot_args = "wifi=1 wifi_irq_stats=1";
+	CHECK(!hakios_wifi_option("wifi_irq_stats"), "poll baseline requires an explicit mode");
+	boot_args = "wifi=1 wifi_irq=0 wifi_irq_stats=1";
+	CHECK(!hakios_wifi_option("wifi_irq") && hakios_wifi_option("wifi_irq_stats"), "survey the unchanged poll loop");
+	qca_irq_start();
+	CHECK(qca_irq.survey && !qca_irq.survey_mode && !qca_irq.attached && !mhi_lines.attempts && !qca_irq_idle(99), "no MHI interrupt or sleep");
+	mock_lx = (struct hakios_lx_irq_stats){ .link_us = 4, .irq_us = UINT64_MAX, .rings_us = 7 };
+	CHECK(qca_survey_look(&s, &next, 0), "poll baseline");
+	qca_survey_report(&s, &next);
+	CHECK(!qca_survey_look(&s, &next, 9999999) && !SAID("wifi-irq:"), "no premature zero-mode window");
+	mock_lx.link_us += 40;
+	mock_lx.rings_us += 80;
+	CHECK(qca_survey_look(&s, &next, 10000000), "poll interval");
+	qca_survey_report(&s, &next);
+	CHECK(SAID("wifi-irq: mode=0 span_us=10000000 looks=2") &&
+	    SAID("ce_irq=-1 dp_irq=-1 link_cpu_us=40 irq_cpu_us=-1 rings_cpu_us=80"), "time the two workers and preserve unavailable counters");
+	qca.starts++;
+	CHECK(qca_survey_look(&s, &next, 10000001), "restart takes a baseline");
+	qca_survey_report(&s, &next);
+	CHECK(!SAID("span_us=1 "), "no delta across firmware restart");
+}
+
 static void
 irq_stats(void)
 {
@@ -1725,7 +1755,7 @@ irq_stats(void)
 	CHECK(!hakios_wifi_option("wifi_irq_stats"), "not for steps");
 	whole = true;
 	qca_irq_start();
-	CHECK(qca_irq.survey == 1 && !mhi_lines.attempts, "mode one attaches no MHI handlers");
+	CHECK(qca_irq.survey && qca_irq.survey_mode == 1 && !mhi_lines.attempts, "mode one attaches no MHI handlers");
 	mock_lx = (struct hakios_lx_irq_stats){ .ce = 30, .dp = 22, .vectors = (1u << 3) | (1u << 14),
 	    .link_us = 200, .irq_us = 100, .rings_us = 350 };
 	qca.mhi.events_taken = UINT32_MAX - 1;
@@ -1761,7 +1791,7 @@ irq_stats(void)
 
 	boot_args = "wifi=1 wifi_irq=2 wifi_irq_stats=1";
 	qca_irq_start();
-	CHECK(qca_irq.survey == 2 && qca_irq.attached == 3, "normal mode two");
+	CHECK(qca_irq.survey && qca_irq.survey_mode == 2 && qca_irq.attached == 3, "normal mode two");
 	if (qca_irq.attached != 3) return;
 	s = (struct qca_survey){ 0 };
 	CHECK(qca_survey_look(&s, &next, 5), "mode two baseline");
@@ -1777,7 +1807,7 @@ irq_stats(void)
 	CHECK(SAID("wifi-irq: mode=2") && SAID("idle_waits=1 mhi_irq=2 mhi_entries=1 mhi_rx=1 attached=3 verified=1"),
 	    "delivered MHI edges differ from entries");
 	qca.mhi.received++;
-	CHECK(!qca_irq_idle(12) && !qca_irq.attached && qca_irq.survey == 2, "poll fallback retains survey");
+	CHECK(!qca_irq_idle(12) && !qca_irq.attached && qca_irq.survey && qca_irq.survey_mode == 2, "poll fallback retains survey");
 	CHECK(qca_survey_look(&s, &next, 20000005), "mode two after fallback");
 	qca_survey_report(&s, &next);
 	CHECK(SAID("mhi_irq=0 mhi_entries=0 mhi_rx=1 attached=0 verified=0"), "fallback visible");
@@ -1907,7 +1937,7 @@ static const struct {
 	{ "another_board", another_board },
 	{ "the_drivers_files", the_drivers_files },
 	{ "mhi_irq_silent", mhi_irq_silent },
-	{ "irq_stats", irq_stats },
+	{ "irq_stats", irq_stats }, { "poll_stats", poll_stats },
 	{ "mhi_irq_options", mhi_irq_options }, { "mhi_irq_partial", mhi_irq_partial },
 	{ "mhi_irq_wakeup", mhi_irq_wakeup }, { "mhi_irq_lost", mhi_irq_lost },
 };
