@@ -7,3 +7,13 @@ sleep 185
 /hakios/bin/ArcFetch --fill sn metal_perfctr=ArcFetch+metal_fb=sysmem:ArcFetch+metal_sync_prog=0
 /hakios/bin/ArcFetch --fill go metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128
 /hakios/bin/ArcFetch --fill gb metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_binning=0
+/hakios/bin/ArcFetch --fill qrb metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=8e04:0
+/hakios/bin/ArcFetch --fill qsp metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=ae00:0
+/hakios/bin/ArcFetch --fill qchk metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=ae03:0
+/hakios/bin/ArcFetch --fill qtp metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=b600:0
+/hakios/bin/ArcFetch --fill quche metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=e19:81
+/hakios/bin/ArcFetch --fill qpow0 metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=9805:0,a0f8:0
+/hakios/bin/ArcFetch --fill qpow2 metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=9805:2,a0f8:2
+/hakios/bin/ArcFetch --fill qhl metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=be00:0,b605:0
+/hakios/bin/ArcFetch --fill q8811 metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=8811:0
+/hakios/bin/ArcFetch --fill qvpc metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=9600:0
