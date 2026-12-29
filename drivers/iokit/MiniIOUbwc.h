@@ -21,6 +21,16 @@ fb_ubwc_allowed(unsigned mode, bool alioth, bool native, unsigned slots, unsigne
 	return mode == 1 && alioth && native && slots == FB_ALIOTH_SLOTS && !hwc;
 }
 
+/* Linear boot still paints one frame before enabling flips. An armed UBWC
+ * bottom layer cannot be painted by the CPU. Let it TRY the normal scanout
+ * checks with a completed submission, without giving up the console yet. */
+static inline bool
+fb_try_direct(bool graphics, unsigned flips, bool saved, bool trial, bool encoded, uint32_t fence, bool quiescing)
+{
+	if (graphics) return flips != 0;
+	return flips == 2 && saved && trial && encoded && fence && !quiescing;
+}
+
 /* MDSS globals are NOT VIG0 shadow fields. Require firmware's active
  * decoder to match Kona's UBWC 4.0 configuration before exposing any
  * compressed surface. No global write or decoder reconfiguration. See

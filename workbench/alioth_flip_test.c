@@ -740,6 +740,25 @@ test_ubwc_slot(void)
 }
 
 static void
+test_ubwc_first_frame(void)
+{
+	/* Starting in the console, no CPU frame may bootstrap compressed
+	 * scanout. This is eligibility only, never proof of a latch. */
+	assert(fb_try_direct(false, 2, true, true, true, 17, false));
+	assert(!fb_try_direct(false, 2, false, true, true, 17, false));
+	assert(!fb_try_direct(false, 2, true, false, true, 17, false));
+	assert(!fb_try_direct(false, 2, true, true, false, 17, false));
+	assert(!fb_try_direct(false, 2, true, true, true, 0, false));
+	assert(!fb_try_direct(false, 2, true, true, true, 17, true));
+	assert(!fb_try_direct(false, 1, true, true, true, 17, false));
+	assert(!fb_try_direct(false, 0, true, true, true, 17, false));
+	for (unsigned n = 0; n <= 3; ++n) {
+		assert(!fb_try_direct(false, n, false, true, false, 17, false));
+		assert(fb_try_direct(true, n, false, true, false, 0, false) == (n != 0));
+	}
+}
+
+static void
 test_ubwc_flip(void)
 {
 	uint32_t vig[1024], before[1024], expected[1024];
@@ -838,6 +857,7 @@ test_ubwc_flip(void)
 int
 main(void)
 {
+	test_ubwc_first_frame();
 	test_ubwc_slot();
 	test_ubwc_flip();
 	test_color_requests();
