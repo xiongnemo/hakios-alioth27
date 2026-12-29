@@ -214,6 +214,7 @@ static BOOL verify(const struct plan *test)
 #include "prim_order.h"
 #include "winding.h"
 #include "fill.h"
+#include "tiles.h"
 
 int main(int argc, char **argv)
 {
@@ -266,6 +267,7 @@ int main(int argc, char **argv)
         if (covered) return runCover(device, q);
         if (xy) return runXYCheck(device, q);
         if (merge) return runMergeCheck(device, q);
+        if (fill && argv[2][0] == 'm') return runTiles(device, q, argv[2]);
         if (fill) return runFill(device, q, argv[2]);
         if (order) return runOrder(device, q);
         if (winding || init) return runWinding(device, q, init, unorm);
