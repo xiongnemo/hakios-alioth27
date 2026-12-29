@@ -725,6 +725,10 @@ uint32_t gmemFlagMrts(const RenderPass& pass, uint32_t dead) {
     return bits;
 }
 
+static uint32_t tileFetchPitch(uint32_t bytes) {
+    return A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(bytes);
+}
+
 bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, StageTextures* out, std::string* why, const GmemPlan* gmem = nullptr) {
     const Kernel& k = fs.k;
     const StageNameOf name{fs};
@@ -773,7 +777,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
                 // (turnip's cpp: the format's bytes times the samples), and is read a sample at a time as in memory.
                 d.dword[0] &= ~(A6XX_TEX_CONST_0_TILE_MODE__MASK | A6XX_TEX_CONST_0_SWAP__MASK);
                 d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
-                d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel * a.texture->samples());
+                d.dword[2] = tileFetchPitch(gmem->binW * a.texture->info().bytesPerPixel * a.texture->samples());
                 d.dword[3] = 0;
                 d.dword[4] = gmem->base[kt.fbTarget - 1u];
                 d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
@@ -2705,7 +2709,8 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
     const uint32_t w = area[2] + 1 - p.x0, h = area[3] + 1 - p.y0;
     // The bin width is fixed once a plan has one: a framebuffer fetch's descriptor holds it as its pitch (encodeInPass,
     // written before the area was known), and a tile laid out narrower read through it as sheared rows (the screen in
-    // stripes over two tile columns). Only the grid's corner, the columns, the rows and the bin height follow the area.
+    // stripes over two tile columns). closePass can try a different width
+    // only with a complete list of the draw tables to update. Only the grid's corner, the columns, the rows and the bin height follow the area.
     if (p.binW == 0) {
         p.cols = divUp(alignUp(w, kTileAlignW), kTileMaxW);
         p.binW = alignUp(divUp(w, p.cols), kTileAlignW);
@@ -4625,6 +4630,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->heavyPeak = heavyPeak;
         open_->gmem = gmem;
         open_->plan = plan;
+        open_->canRefit = gmemGrid_ && gmem && a6xx::kChipId == 0x06050002u &&
+            (gmemOff_ & ~kGmemNoStatics) == (kGmemFetchWeight | kGmemOrderAll) &&
+            pass.color0 && pass.color0->format() == PixelFormat::kBGRA8Unorm &&
+            pass.color0->width() == 1080 && pass.color0->height() == 2400 &&
+            !pass.level && !pass.slice && !pass.resolve && !pass.depth && !pass.stencil &&
+            plan.samples == 1 && plan.binW == 576 && plan.rows == 22 && plan.cols == 2;
         open_->clears = gmemClears_;
         memcpy(open_->clearWords, gmemClearWords_, sizeof open_->clearWords);
         gmemClears_ = 0;
@@ -4658,6 +4669,29 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         counts_.passes++;
     }
     if (open_->gmem) {
+        if (open_->canRefit) {
+            // Only ordinary fragment feedback. A dual recording has a
+            // separate sysmem table for every such draw. Track the pitch
+            // words, never pointers to temporary Program/Bindings objects.
+            auto& pitches = open_->pitches;
+            if (program.patch || program.vs.fbRead || !encodeOptions.fsTextures ||
+                program.vs.k.numTextureSlots > kMaxDrawTextureSlots || program.fs.k.numTextureSlots > kMaxDrawTextureSlots)
+                open_->canRefit = false;
+            for (unsigned i = 0; open_->canRefit && i < program.vs.k.numTextureSlots; ++i)
+                if (program.vs.k.textures[i].fbTarget) open_->canRefit = false;
+            for (unsigned i = 0; open_->canRefit && i < program.fs.k.numTextureSlots; ++i) {
+                const auto& slot = program.fs.k.textures[i];
+                if (!slot.fbTarget) continue;
+                const unsigned target = slot.fbTarget - 1;
+                if (!program.fs.fbRead || slot.kind != kTexSampled || target >= kMaxColorOutputs ||
+                    !plan.bpp[target] || (plan.unplanned & (1u << target)) || pitches.size() >= 1024) {
+                    open_->canRefit = false;
+                    break;
+                }
+                const auto layout = render::drawTable(program.vs.k, program.fs.k, program.vs.k.numSsbos);
+                pitches.push_back({table.contents() + layout.fsTex + 64 * i + 8, plan.bpp[target]});
+            }
+        }
         uint32_t a[4];
         if (render::drawArea(pass, d, a)) {
             open_->area[0] = std::min(open_->area[0], a[0]);
@@ -5192,6 +5226,8 @@ bool CommandBuffer::append(CommandBuffer& other) {
     counts_.gmemPasses += other.counts_.gmemPasses;
     counts_.binnedPasses += other.counts_.binnedPasses;
     counts_.tiles += other.counts_.tiles;
+    gridChanges_ += other.gridChanges_;
+    other.gridChanges_ = 0;
     if (!other.heavyChanges_.empty()) {
         heavyChanges_.insert(heavyChanges_.end(), other.heavyChanges_.begin(), other.heavyChanges_.end());
         other.heavyChanges_.clear();
@@ -5304,6 +5340,26 @@ void CommandBuffer::closePass(bool flushCache) {
         } else if (shared) {
             const uint32_t whole[4] = {0, 0, W - 1, H - 1};
             render::gmemTiles(&plan, whole);
+        }
+        // Decide after attachment sharing and clipping. An early decision
+        // could increase a one-target pass from ten bins to twelve. The
+        // bin width is also the row pitch in every GMEM fetch descriptor.
+        // All heads, bases and load/store masks stay the same. Only change
+        // these private words before the IB and its tables go to the GPU.
+        if (open_->canRefit && !resolving && open_->draws >= 60 && open_->fetches * 2 >= open_->draws &&
+            open_->pitches.size() >= open_->fetches && plan.cols == 2 && plan.rows == 22 &&
+            plan.binW == 576 && plan.binH == 112 && plan.area[0] == 0 && plan.area[1] == 0 &&
+            plan.area[2] == 1079 && plan.area[3] == 2399) {
+            render::GmemPlan trial = plan;
+            trial.binW = 288;
+            if (render::gmemTiles(&trial, plan.area) && trial.cols == 4 && trial.rows == 10 && trial.binH == 240) {
+                for (const auto& ref : open_->pitches) {
+                    const uint32_t word = render::tileFetchPitch(trial.binW * ref.bpp);
+                    std::memcpy(ref.word, &word, sizeof(word));
+                }
+                plan = trial;
+                gridChanges_++;
+            }
         }
         // (past the right edge the granules land in the row's own padding, which gmemPlan saw the pitch hold; only the
         // rows past the bottom may be another layer's or level's)
