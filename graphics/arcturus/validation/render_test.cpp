@@ -9374,8 +9374,8 @@ TEST(native_grid_requires_a_fetch_majority_and_preserves_the_thirty_tile_route) 
     }
 }
 
-// 88 draws with 14 fetches. The longest run starts and ends in the
-// middle of inherited raster state. Its interior changes the scissor.
+// 88 draws with 14 fetches. The scissor changes twice inside the
+// longest run. Keep its bounds even if visibility skips a boundary.
 TEST(scroll_span_keeps_fetch_order_and_survives_invisible_boundaries) {
     using namespace a6xx;
     if (ARCTURUS_ENGINE_CHIP != 650) return;
@@ -9467,9 +9467,10 @@ TEST(scroll_span_keeps_fetch_order_and_survives_invisible_boundaries) {
                 const bool normal = on && draw.draw >= 4 && draw.draw < 24;
                 const auto sc = draw.regs[REG_A6XX_GRAS_SC_CNTL];
                 const auto clip = draw.regs[REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL];
-                if (sc != (normal ? grasScCntlSysmem() :
-                      A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP))) {
-                    CHECK(false);
+                const auto expected = normal ? grasScCntlSysmem() :
+                    A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP);
+                if (sc != expected) {
+                    CHECK_EQ(sc,expected);
                     break;
                 }
                 if (!on) {
@@ -9494,7 +9495,7 @@ TEST(scroll_span_checks_each_binding_and_the_closed_pass) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
     using namespace a6xx;
     constexpr uint32_t W = 1080, H = 2400;
-    for (unsigned mode = 0; mode < 8; ++mode) {
+    for (unsigned mode = 0; mode < 9; ++mode) {
         Rig r;
         auto make = [&](PixelFormat f) { return target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,f); };
         auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float);
@@ -9514,6 +9515,9 @@ TEST(scroll_span_checks_each_binding_and_the_closed_pass) {
         cb->setGmemScroll(mode == 5);
         cb->setGmem(mode != 6);
         cb->setGmemBinning(true);
+        // Draws 2..27 in this case all have the same raster group.
+        // The first draws on both sides of each change can be invisible.
+        if (mode == 8) r.fake->setSkipInTiles((1u<<3) | (1u<<26));
         cb->enableSubmitCost(2);
         cb->setProfile(true);
         const unsigned count = mode == 3 ? 59 : 60;
@@ -9521,6 +9525,8 @@ TEST(scroll_span_checks_each_binding_and_the_closed_pass) {
             Draw d = wholeDraw(6,W,H);
             const bool read = mode == 1 ? i == 0 : mode == 4 ? i%2 == 0 : mode == 7 ? i%6 == 5 : i+1 == count;
             Bindings vs;
+            if (mode == 8 && !read && (i < 3 || i >= 26))
+                vs.buffers.push_back({a->buffer().get(),0});
             if (mode == 2 && !read && i % 6 == 5)
                 vs.buffers.push_back({(i % 12 == 5 ? a : b)->buffer().get(),0});
             CHECK(cb->draw(read ? fb : flatProgram(),pass,d,vs,{}));
@@ -9530,14 +9536,17 @@ TEST(scroll_span_checks_each_binding_and_the_closed_pass) {
         CHECK(cb->status() == CommandBuffer::kCompleted);
         CHECK_EQ(r.fake->stats().faults,0u);
         const auto& m = cb->submitCost()->passes[0];
-        CHECK_EQ(m.spanApplied,mode < 2 ? 59u : 0u);
+        CHECK_EQ(m.spanApplied,mode < 2 ? 59u : mode == 8 ? 23u : 0u);
         if (mode == 2 || mode == 7) CHECK_EQ(m.spanLength,5u);
         if (mode == 6) CHECK_EQ(cb->counts().tiles,0u);
         for (auto& item : r.fake->drawsSeen()) {
-            const bool plain = (mode == 0 && item.draw < 59) || (mode == 1 && item.draw > 0);
+            const bool plain = (mode == 0 && item.draw < 59) || (mode == 1 && item.draw > 0) ||
+                               (mode == 8 && item.draw >= 3 && item.draw < 26);
             const auto sc = item.regs[REG_A6XX_GRAS_SC_CNTL];
-            if (plain != (sc == grasScCntlSysmem())) {
-                CHECK(false);
+            const auto expected = plain ? grasScCntlSysmem() :
+                A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP);
+            if (sc != expected) {
+                CHECK_EQ(sc,expected);
                 break;
             }
         }

@@ -291,6 +291,12 @@ build. The test checks completion and binning in both routes. Timing has no pass
 
 ### A650 optional pass diagnostics
 
+The three `scroll_span_` cases in `graphics/arcturus/validation/fp32_probe_test.cpp`
+and `graphics/arcturus/validation/render_test.cpp` check explicit activation,
+late selection of one run in 30 tiles, attachment aliases and ordering
+across skipped draws. They compare the model's clipped rows and registers.
+Physical cache coherence and the effect on cadence need a device run.
+
 The two `aux96_` cases in `graphics/arcturus/validation/fp32_probe_test.cpp`
 and `graphics/arcturus/validation/render_test.cpp` check the compositor
 gate and complete tile replay. A late feedback read, an unidentified
