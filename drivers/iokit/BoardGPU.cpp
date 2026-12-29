@@ -472,12 +472,12 @@ MiniIOSurfacePinPair(MiniIOSurface *bottom, MiniIOSurface *upper, uint32_t first
 	IOLockLock(gGPULock);
 	const bool ok = hakios_gpu_ready() && !gGPUReported &&
 	    gpu_pair_ready(first, second, __atomic_load_n(&bottom->drawn, __ATOMIC_ACQUIRE),
-	    __atomic_load_n(&upper->drawn, __ATOMIC_ACQUIRE), hakios_gpu_done(first), hakios_gpu_done(second));
+	    __atomic_load_n(&upper->drawn, __ATOMIC_ACQUIRE), hakios_gpu_done(first), hakios_gpu_done(second)) &&
+	    fb_pair_enter(&bottom->pairAccess, &upper->pairAccess, __atomic_load_n(&bottom->fbUnlocked, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&upper->fbUnlocked, __ATOMIC_ACQUIRE));
 	if (ok) {
 		OSIncrementAtomic((volatile SInt32 *)&bottom->shownReading);
 		OSIncrementAtomic((volatile SInt32 *)&upper->shownReading);
-		OSIncrementAtomic((volatile SInt32 *)&bottom->pairReading);
-		OSIncrementAtomic((volatile SInt32 *)&upper->pairReading);
 	}
 	IOLockUnlock(gGPULock);
 	return ok;
@@ -2324,7 +2324,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		 * after the ordinary 30 ms reader bound. Never draw into either
 		 * half of a live pair, including an unconfirmed rollback. */
 		if (b && b->surface &&
-		    !gpu_pair_permits(__atomic_load_n(&b->surface->pairReading, __ATOMIC_ACQUIRE), bos[i].flags)) {
+		    !gpu_pair_permits(__atomic_load_n(&b->surface->pairAccess.readers, __ATOMIC_ACQUIRE), bos[i].flags)) {
 			IOLockUnlock(gGPULock);
 			IOLog("fb-hwc: STOP write to active pair refused\n");
 			ret = kIOReturnBusy;

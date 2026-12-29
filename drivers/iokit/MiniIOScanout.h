@@ -66,4 +66,43 @@ fb_alioth_pieces(uint32_t width, uint32_t height, uint64_t phys, uint64_t length
 	    bytes >= page + ((width * 4 + 255u) & ~255u) * height + 65536u && !(bytes % page) && bytes <= spacing;
 }
 
+/* The display and CPU write locks live under different mutexes.
+ * Publish intent before observing the other side in one total order.
+ * A write lock permanently excludes this IOSurface from the experiment.
+ * Like IOSurfaceLock itself this cannot prevent unannounced raw stores. */
+struct fb_pair_access {
+	uint32_t readers, written;
+	bool eligible;
+};
+
+static inline bool
+fb_pair_gpu_only(const struct fb_pair_access *p, uint32_t unlocked)
+{
+	return p->eligible && !unlocked && !__atomic_load_n(&p->written, __ATOMIC_SEQ_CST);
+}
+
+static inline bool
+fb_pair_cpu_write(struct fb_pair_access *p)
+{
+	__atomic_store_n(&p->written, 1u, __ATOMIC_SEQ_CST);
+	return __atomic_load_n(&p->readers, __ATOMIC_SEQ_CST) == 0;
+}
+
+static inline void
+fb_pair_leave(struct fb_pair_access *p)
+{
+	__atomic_sub_fetch(&p->readers, 1u, __ATOMIC_SEQ_CST);
+}
+
+static inline bool
+fb_pair_enter(struct fb_pair_access *a, struct fb_pair_access *b, uint32_t unlock_a, uint32_t unlock_b)
+{
+	__atomic_add_fetch(&a->readers, 1u, __ATOMIC_SEQ_CST);
+	__atomic_add_fetch(&b->readers, 1u, __ATOMIC_SEQ_CST);
+	if (fb_pair_gpu_only(a, unlock_a) && fb_pair_gpu_only(b, unlock_b)) return true;
+	fb_pair_leave(a);
+	fb_pair_leave(b);
+	return false;
+}
+
 #endif

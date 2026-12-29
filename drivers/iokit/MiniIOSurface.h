@@ -14,6 +14,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniDrivers.h"
+#include "MiniIOScanout.h"
 
 #define MINISURF_MAX_PLANES     4
 #define MINISURF_RESULT_MAX     0xa68           /* what IOSurface.framework reserves for a result */
@@ -164,7 +165,7 @@ public:
 	 * of two frames in one picture.
 	 */
 	volatile uint32_t               shownReading;
-	volatile uint32_t               pairReading;    /* DMA0 + VIG0 readers cannot expire on a writer's timeout */
+	struct fb_pair_access           pairAccess;    /* DMA0 + VIG0 readers cannot expire on a writer's timeout */
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
@@ -256,7 +257,7 @@ struct mini_submit_stamp {
 	int32_t pid;
 	uint32_t fence;
 };
-extern bool     gMiniTraceSubmits;
+extern bool     gMiniTraceSubmits, gMiniCheckPair;
 static inline bool
 MiniIOSurfaceTracing(void)
 {

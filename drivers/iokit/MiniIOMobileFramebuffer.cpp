@@ -1082,6 +1082,9 @@ IOMobileFramebuffer::start(IOService * provider)
 		const struct hakios_board *board = hakios_board();
 		if (board && board->name && !strcmp(board->name, "alioth")) {
 			fGuard = gSwapGuard;
+			if (fGuard == 2 && (gHwc == 1 || gHwc == 2)) {
+				__atomic_store_n(&gMiniCheckPair, true, __ATOMIC_RELEASE);
+			}
 			__atomic_store_n(&gMiniTraceSubmits, true, __ATOMIC_RELAXED);
 			IOLog("fb-stale: armed mode=%u bound_ms=%u\n", fGuard, SWAP_NEW_MS);
 		}
@@ -1632,8 +1635,8 @@ void
 IOMobileFramebuffer::releaseFront(MiniIOSurface *bottom, MiniIOSurface *upper)
 {
 	if (upper) {
-		OSDecrementAtomic((volatile SInt32 *)&upper->pairReading);
-		OSDecrementAtomic((volatile SInt32 *)&bottom->pairReading);
+		fb_pair_leave(&upper->pairAccess);
+		fb_pair_leave(&bottom->pairAccess);
 		OSDecrementAtomic((volatile SInt32 *)&upper->shownReading);
 	}
 	if (bottom) OSDecrementAtomic((volatile SInt32 *)&bottom->shownReading);
@@ -2998,6 +3001,10 @@ IOMobileFramebuffer::hwcPair(const uint8_t *swap, MiniIOSurface **surfaces, cons
 	    prior[0], prior[1], stamps[0].fence, stamps[1].fence) ||
 	    !aliothDisplayClock() || !fb_hwc_matches(&fHwc, fHwc.upper)) return false;
 
+	for (unsigned i = 0; i < 2; i++) {
+		if (!fb_pair_gpu_only(&surfaces[i]->pairAccess, __atomic_load_n(&surfaces[i]->fbUnlocked, __ATOMIC_ACQUIRE)) ||
+		    surfaces[i]->shared()->tiled) return false;
+	}
 	if (++fHwc.candidates <= 3) {
 		IOLog("fb-hwc: candidate mode=%u swap=%u fresh=%x!\n", gHwc, fShowingSwap, fShowFresh);
 	}

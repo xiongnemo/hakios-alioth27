@@ -524,6 +524,31 @@ test_color_requests(void)
 }
 
 static void
+test_hwc_claim(void)
+{
+	struct fb_pair_access a = {0}, b = { .eligible = true }, c = { .eligible = true };
+	assert(!fb_pair_enter(&a, &b, 0, 0) && !a.readers && !b.readers);
+	a.eligible = true;
+	assert(!fb_pair_enter(&a, &b, 0, 1));
+	assert(!fb_pair_enter(&a, &b, 1, 0));
+	assert(fb_pair_cpu_write(&c));
+	assert(!fb_pair_enter(&b, &c, 0, 0));
+	assert(!b.readers && !c.readers);
+	assert(fb_pair_enter(&a, &b, 0, 0));
+	assert(fb_pair_enter(&b, &a, 0, 0));
+	fb_pair_leave(&b);
+	fb_pair_leave(&a);
+	assert(a.readers == 1 && b.readers == 1);
+	assert(!fb_pair_cpu_write(&a));
+	assert(!fb_pair_enter(&a, &b, 0, 0));
+	assert(a.readers == 1 && b.readers == 1);
+	fb_pair_leave(&a);
+	fb_pair_leave(&b);
+	assert(fb_pair_cpu_write(&a));
+	assert(!fb_pair_gpu_only(&a, 0) && fb_pair_gpu_only(&b, 0));
+}
+
+static void
 test_hwc_offer(void)
 {
 	struct fb_plane_set pair = { .mask = 3, .found = 3 };
@@ -666,6 +691,7 @@ main(void)
 	test_swap_wait();
 	test_rotation();
 	test_planes();
+	test_hwc_claim();
 	test_hwc_offer();
 	test_hwc_latch();
 	test_pulse();

@@ -334,6 +334,7 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
  * a window of some 190 MB, taken in pages by then.
  */
 #define SCANOUT_SLOTS   FB_ALIOTH_SLOTS
+bool gMiniCheckPair;
 static uint32_t gScanoutWidth, gScanoutHeight;
 static IOLock * gScanoutLock;
 static struct {
@@ -1090,6 +1091,12 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	info->prohibitUseCount = (uint8_t) dictNumber(props, "IOSurfaceProhibitUseCount", 0);
 	info->sliceCount = dictNumber(props, "IOSurfaceSliceCount", 0);
 	info->protectionOptions = dictNumber(props, "IOSurfaceProtectionOptions", 0);
+	/* A converted XR, ten-bit or compressed surface can also report
+	 * BGRA. The two-plane trial takes only the original linear layout. */
+	if (s->scanoutWComb && __atomic_load_n(&gMiniCheckPair, __ATOMIC_ACQUIRE)) {
+		s->pairAccess.eligible = asked == 'BGRA' && format == asked && ew == 1 && eh == 1 &&
+		    !info->subsampling && !info->protectionOptions && info->sliceCount <= 1;
+	}
 	s->touched = mach_absolute_time();
 
 	IOLockLock(gSurfaceLock);
@@ -3170,6 +3177,11 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 
 		if (!(options & kSurfaceLockReadOnly)) {
 			MiniIOSurface * s = ref->surface;
+			if (locking && s->pairAccess.eligible && !fb_pair_cpu_write(&s->pairAccess)) {
+				IOLockUnlock(gSurfaceLock);
+				IOLog("fb-hwc: STOP CPU write lock on active pair refused\n");
+				return kIOReturnBusy;
+			}
 			if (s->snapshotLock != NULL) {
 				IOLockLock(s->snapshotLock);
 				if (locking) {
