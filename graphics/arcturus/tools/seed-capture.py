@@ -148,8 +148,14 @@ def main():
             check(not complete or names <= air, 'incomplete A1 inputs')
             incomplete += not complete
         check(air <= expected, 'orphan AIR')
+        # An unselected client can still submit R1. No failed A1 writes
+        # does not imply that every request has an owner or a module.
+        untagged = requests.keys() - {record[0] for record in origins.values()}
+        missing_raw = sum(any(REPLAY['air_name'](hint) not in air
+                              for hint in REPLAY['labels'](seen[key+'.req'].decode('ascii')))
+                          for key in requests)
         print(f'private_modules={len(air)} private_bytes={sum(len(seen[n]) for n in air)} '
-              f'owners={owners} incomplete={incomplete}')
+              f'owners={owners} incomplete={incomplete} untagged={len(untagged)} missing_raw={missing_raw}')
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
         out = Path(tmp)/'private'

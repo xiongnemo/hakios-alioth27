@@ -474,6 +474,19 @@ requests. It checks a private sidecar, masked bytes, the original filename
 and every byte on replay. Changing the library or a descriptor while leaving
 the instruction stream intact must prevent admission.
 
+To replay the arm64e build using a GCC-built Mesa 25.0.7 on Linux, add
+`--device-order` to build-seed-host.py. This requires clang-19 and clang++-19.
+It builds AIR and the engine plus three order-sensitive Mesa passes from
+the matching host sources, retaining the host ABI. Objects stay private and
+the shared Mesa build is unchanged. The generation is only an input check.
+Only a byte match to the device reference admits an entry. In a private
+capture, `incomplete` counts failed tagged captures, `untagged` counts
+requests without an owner marker and `missing_raw` counts requests missing
+at least one raw module. Recover may still find those in local libraries.
+Use `recover --embedded-air` to search those libraries for bounded,
+padded LLVM wrappers omitted by the named index. The option requires
+the same reference keys and does not allow unverified cache entries.
+
 For a real build replace test-only with the matching target engine, built
 from exactly the source checkout given as argument one. The embedded stamp
 selects the namespace, it cannot attest to the provenance of the checkout or

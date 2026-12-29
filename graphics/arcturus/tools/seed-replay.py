@@ -4,6 +4,7 @@ import argparse
 from collections import Counter, defaultdict
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -158,6 +159,34 @@ def encode(row, sources):
     return request + ' '.join(map(str, suffix)) + '\n'
 
 
+def embedded_spans(path, missing):
+    """A container may expose only the first MTLB. Look for bounded LLVM
+    wrappers of requested length, including at most 15 bytes of padding.
+    Never guess a key or manufacture padding. The normal key, digest and
+    byte-for-byte reference checks still apply.
+    """
+    sizes = {size for size, _ in missing if 24 <= size <= 2 << 20}
+    if not sizes or not 24 <= path.stat().st_size <= 256 << 20:
+        return
+    with path.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        pos = -1
+        while True:
+            pos = data.find(b'\xde\xc0\x17\x0b', pos+1)
+            if pos < 0 or pos+20 > len(data):
+                return
+            offset = int.from_bytes(data[pos+8:pos+12], 'little')
+            length = int.from_bytes(data[pos+12:pos+16], 'little')
+            if not 20 <= offset <= 4096 or length < 4 or data[pos+offset:pos+offset+4] != b'BC\xc0\xde':
+                continue
+            for size in range(offset+length, offset+length+16):
+                if size not in sizes or pos+size > len(data):
+                    continue
+                blob = data[pos:pos+size]
+                for hint in missing:
+                    if hint[0] == size and air_ok(air_name(hint), blob):
+                        yield hint, pos
+
+
 def recover(args, generation):
     directory = args.reference
     files = sorted(p.name for p in directory.iterdir() if NAME.fullmatch(p.name) and p.name.startswith(generation+'-'))
@@ -211,6 +240,17 @@ def recover(args, generation):
             # Prefer a system library wherever available, to keep recipes portable.
             direct[hint] = ('@A1/'+leaf,0,hint[0],'')
         stats['local_modules'] = len(direct)
+    if args.embedded_air:
+        unresolved = hints - candidates.keys() - direct.keys()
+        if unresolved:
+            for lib in sorted(set(args.libraries.read_text().splitlines())):
+                try:
+                    path = local(args.root, lib)
+                    for hint, pos in embedded_spans(path, unresolved):
+                        candidates[hint].add((str(path.relative_to(args.root)), pos, hint[0], ''))
+                except OSError:
+                    continue
+            stats['embedded_hints'] = len(unresolved & candidates.keys())
     manifest = {'format': 1, 'generation': generation, 'entries': {}, 'libraries': {}}
     for key in files:
         row = rows.get(key) or simple.get(key)
@@ -340,8 +380,11 @@ def main():
     parser.add_argument('--report', type=Path, help='private per-key verdicts')
     parser.add_argument('--candidates', action='store_true', help='only without reference, never exits as verified')
     parser.add_argument('--private-air', action='store_true', help='also use A1 modules from the private reference')
+    parser.add_argument('--embedded-air', action='store_true',
+                        help='recover missing R1 inputs in local library wrappers')
     add_profile(parser)
     args = parser.parse_args()
+    require(not args.embedded_air or args.operation == 'recover', 'embedded input is a recovery option')
     args.host = worker(args)
     os.umask(0o077)
     args.root = args.root.resolve(strict=True)
