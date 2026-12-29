@@ -1079,6 +1079,25 @@ arcturus_engine_texture* arcturus_engine_texture_new_host(arcturus_engine_device
     return t;
 }
 
+arcturus_engine_texture* arcturus_engine_texture_new_host_astc(arcturus_engine_device* d, void* memory, uint64_t length,
+        unsigned pixelFormat, unsigned width, unsigned height, unsigned usage, void (*released)(void*), void* context) {
+    TextureDesc desc;
+    desc.format = PixelFormat(pixelFormat);
+    desc.width = width;
+    desc.height = height;
+    desc.usage = usage;
+    std::string why;
+    auto t = Texture::hostAstc(*d->gpu, memory, length, desc, &why);
+    if (!t) {
+        failed(why);
+        return nullptr;
+    }
+    auto* result = new arcturus_engine_texture;
+    result->texture = std::move(t);
+    if (released) result->texture->buffer()->setReleased([released, context] { released(context); });
+    return result;
+}
+
 int arcturus_engine_texture_is_host(arcturus_engine_texture* t) {
     return t && t->texture->buffer()->bo().host();
 }
