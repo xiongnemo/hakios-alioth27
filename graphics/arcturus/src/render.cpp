@@ -2914,7 +2914,7 @@ static void cpRegWrite(pm4::Stream& stream, reg_tracker tracker, uint32_t r, uin
 
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc,
-                uint32_t resolve) {
+                uint32_t resolve, uint64_t tileMarks) {
     const auto [W, H] = windowOf(pass);
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
@@ -3118,6 +3118,10 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 if (conditional && !((clear >> i) & 1)) {
                     tileBody.clear();
                     blitInto(tileBody, i, BLIT_EVENT_LOAD);
+                    if (tileMarks && !i && plan.tiles() == 10) {
+                        const uint32_t index = 2 * (ty * plan.cols + tx) + 0;
+                        tileBody.memWrite(tileMarks + 4 * index, &index, 1);
+                    }
                     condExec(stream, tileBody);
                 } else {
                     blit(i, BLIT_EVENT_LOAD);
@@ -3175,6 +3179,10 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 if (((store >> i) & 1) && conditional && !((clear >> i) & 1)) {
                     tileBody.clear();
                     blitInto(tileBody, i, BLIT_EVENT_STORE);
+                    if (tileMarks && !i && plan.tiles() == 10) {
+                        const uint32_t index = 2 * (ty * plan.cols + tx) + 1;
+                        tileBody.memWrite(tileMarks + 4 * index, &index, 1);
+                    }
                     condExec(stream, tileBody);
                 } else if ((store >> i) & 1) {
                     blit(i, BLIT_EVENT_STORE);
@@ -3187,6 +3195,12 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_RENDER_END));
             crumb(0x400 + ty * plan.cols + tx);
         }
+    }
+    if (tileMarks && plan.tiles() == 10) {
+        // Distinguish ten skipped tiles from a missing diagnostic.
+        const uint32_t done = 20;
+        stream.memWrite(tileMarks + 4 * done, &done, 1);
+        stream.waitMemWrites();
     }
     // (the draw-state groups put away: a draw after this pass, in sysmem, would otherwise have the last of them run before it)
     if (o.gmemGrouped) {
@@ -4237,6 +4251,28 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if ((fetched & deadNow) != 0) queue_.noteRead(open_->kind, open_->ordinal, fetched & deadNow);
         gmemWhy = "a draw into attachments " + std::to_string(wanted & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
     }
+    // Short native, untextured UI passes can inherit the tiles of a much
+    // heavier predecessor. Keep an alternative recording only while the
+    // complete five-draw shape remains possible. Do not extend this to
+    // texture reads, patch/indirect draws, other aliases or device writes.
+    const bool fiveDraw = (gmemFive_ == 1 || gmemFive_ == 2) && a6xx::kChipId == 0x06050002u &&
+        !gmemHeavy_ && !gmemPlain_ && !gmemGrid_ && !gmemScroll_ && gmemMinDraws_ == 32 &&
+        gmemOff_ == (kGmemFetchWeight | kGmemOrderAll | kGmemNoStatics) &&
+        tileable && !missed && options.rast && !d.indirect && needs == 1 && !program.fs.dualSrcBlend &&
+        program.fs.k.numWords <= 32 && !program.fs.k.numTextureSlots && !program.vs.k.numTextureSlots &&
+        std::none_of(vsb->textures.begin(), vsb->textures.end(), [](const Texture* t) { return t; }) &&
+        std::none_of(fsb->textures.begin(), fsb->textures.end(), [](const Texture* t) { return t; }) &&
+        plainCandidate(program, pass, d, *vsb, *fsb);
+    if (joins && open_->fiveCandidate && (!fiveDraw || open_->draws >= 5)) {
+        open_->fiveCandidate = false;
+        if (open_->fiveExtra) {
+            // Restore the original GMEM-only decision *before* the normal
+            // split rules see a non-replayable draw.
+            appendStream(stream_, open_->headGmem);
+            open_->sysStream.clear();
+            open_->dual = open_->fiveExtra = false;
+        }
+    }
     if (joins && open_->dual && !tileable) {
         // (recorded both ways: the pass goes on in sysmem, what it has so far onto the stream)
         gmemWhy_ = gmemWhy;
@@ -4419,6 +4455,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
     }
+    const bool fiveExtra = !joins && fiveDraw && gmem && !dual;
+    if (fiveExtra) dual = true;
     Piece passTable;
     pm4::Stream head, headSys;
     bool seedQuick = false;
@@ -4679,6 +4717,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             seedOpts.ccuCntl = !seedNoCcu;
             render::seedBatchStaticRegs(open_->regs, seedOpts);
         }
+        if (cost_) open_->fiveStart = stream_.size();
         if (dual) {
             appendDeduped(open_->sysStream, headSys, open_->regs);
             open_->headGmem = std::move(head);
@@ -4687,6 +4726,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         } else {
             appendStream(stream_, head);
         }
+        open_->fiveCandidate = fiveDraw && gmem && dual;
+        open_->fiveExtra = fiveExtra;
         open_->dual = dual;
         open_->heavyPeak = heavyPeak;
         open_->gmem = gmem;
@@ -4793,6 +4834,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->lastVsProgram = vsProgram;
         open_->lastFsProgram = fsProgram;
         if (syncProg_) {
+            if (cost_ && open_->tuneIdx < kMaxProfiled && open_->draws <= 5)
+                cost_->passes[open_->tuneIdx].fiveSync |= 1u << (open_->draws - 1);
             into.waitForIdle();
             if (open_->dual) open_->sysStream.waitForIdle();
         }
@@ -4896,8 +4939,20 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if (program.fs.fbRead) m.fetch |= bit;
             if (program.blend.enabled) m.blend |= bit;
             uint32_t box[4];
-            if (render::drawArea(pass, d, box) && !box[0] && !box[1] && box[2] == 1079 && box[3] == 2399)
-                m.fullClip |= bit;
+            const bool clipped = render::drawArea(pass, d, box);
+            if (clipped && !box[0] && !box[1] && box[2] == 1079 && box[3] == 2399) m.fullClip |= bit;
+            if (open_->draws <= 5) {
+                const auto i = open_->draws - 1;
+                const auto& b = program.blend;
+                if (clipped) m.fiveArea[i] = (box[2] - box[0] + 1) * (box[3] - box[1] + 1);
+                // Metal state: enabled, write mask, RGB and alpha operations,
+                // then source/destination factors for RGB and alpha.
+                m.fiveBlend[i] = (uint32_t(b.enabled) << 30) | (b.writeMask << 26) | (b.rgbOp << 23) |
+                                 (b.alphaOp << 20) | (b.srcRgb << 15) | (b.dstRgb << 10) | (b.srcAlpha << 5) | b.dstAlpha;
+                if (encodeOptions.fbReadOrderAll && encodeOptions.fbReadOrdered) m.fiveOrder |= bit;
+                if (fiveDraw) m.fiveEligible |= bit;
+                m.fiveClears = open_->clears;
+            }
             for (uint32_t j = 0; j < program.fs.k.numTextureSlots && j < kMaxDrawTextureSlots && j < fsb->textures.size(); ++j) {
                 const auto& a = program.fs.k.textures[j];
                 const Texture* src = fsb->textures[j];
@@ -5339,6 +5394,55 @@ bool CommandBuffer::append(CommandBuffer& other) {
     return true;
 }
 
+// Private to one command buffer. Each profiled pass may own six
+// counter snapshots or twenty conditional tile markers and a sentinel.
+uint64_t CommandBuffer::fiveScratch(unsigned p) {
+    if (p >= kMaxProfiled || !cost_) return 0;
+    if (!fiveSamples_) {
+        std::string why;
+        fiveSamples_ = queue_.takeBuffer(kMaxProfiled * 6 * 16, &why);
+        if (!fiveSamples_) return 0;
+        memset(fiveSamples_->contents(), 0xff, kMaxProfiled * 6 * 16);
+        keep(fiveSamples_);
+        use(*fiveSamples_, true);
+    }
+    return fiveSamples_->gpuAddress() + 96 * p;
+}
+
+// Only a final sysmem recording. Six 16-byte-spaced snapshots bracket
+// the five draws. No application result buffer is touched. Read only
+// after the normal fence, never consume a pending count on the CP.
+bool CommandBuffer::sampleFive(pm4::Stream& sys, unsigned p) {
+    if (p >= kMaxProfiled || !cost_) return false;
+    const auto& words = sys.words();
+    size_t edges[6] = {}, draws = 0;
+    for (size_t i = 0; i < words.size();) {
+        auto h = pm4::decode(words[i]);
+        if (h.kind == pm4::Header::kBad || h.count >= words.size() - i) return false;
+        if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_DRAW_INDX_OFFSET) {
+            if (draws >= 5) return false;
+            if (!draws) edges[0] = i;
+            edges[++draws] = i + 1 + h.count;
+        }
+        i += h.count + 1;
+    }
+    if (draws != 5) return false;
+    const uint64_t base = fiveScratch(p);
+    if (!base) return false;
+    pm4::Stream probe;
+    size_t pos = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        probe.appendWords(words.data() + pos, edges[i] - pos);
+        pos = edges[i];
+        render::reg(probe, a6xx::REG_A6XX_RB_SAMPLE_COUNT_CONTROL, a6xx::A6XX_RB_SAMPLE_COUNT_CONTROL_COPY);
+        render::reg64(probe, a6xx::REG_A6XX_RB_SAMPLE_COUNT_ADDR, base + i * 16);
+        render::event(probe, a6xx::ZPASS_DONE);
+    }
+    probe.appendWords(words.data() + pos, words.size() - pos);
+    sys = std::move(probe);
+    return true;
+}
+
 void CommandBuffer::closePass(bool flushCache) {
     if (open_ == nullptr) {
         if (flushCache && (!dirtyCcu_.empty() || needEndCcuFlush_)) {
@@ -5353,6 +5457,17 @@ void CommandBuffer::closePass(bool flushCache) {
             needEndCcuFlush_ = false;
         }
         return;
+    }
+    // The extra recording alone must never demote a neighbouring shape.
+    // A match in a native retry already destined for sysmem is observational.
+    const bool five = open_->fiveCandidate && open_->dual && open_->draws == 5 && !open_->goesOn &&
+        !open_->clears && !open_->fetches && !open_->read && open_->written == 1 && !open_->missed &&
+        !open_->bufferStores && !(open_->undefined & 1) && !open_->area[0] && !open_->area[1] &&
+        open_->area[2] == 1079 && open_->area[3] == 2399;
+    if (five && cost_ && open_->tuneIdx < kMaxProfiled) {
+        auto& m = cost_->passes[open_->tuneIdx];
+        m.fiveMatched = true;
+        if (gmemFive_ == 2) m.fiveSampled = sampleFive(open_->sysStream, unsigned(open_->tuneIdx));
     }
     // Only flip a light-history prediction for a large pass in which at least half the draws
     // read the framebuffer. Keep other passes in sysmem and preserve ordinary history.
@@ -5390,12 +5505,21 @@ void CommandBuffer::closePass(bool flushCache) {
                                      : gmemMinDraws_;
     if (open_->dual) {
         // recorded both ways: tiles for a pass of enough draws (gmemWeight), else the sysmem words, head and all
-        if (weight >= effMinClose || open_->plan.samples > 1 || open_->promoted) {
+        const bool preferTiles = open_->fiveExtra || weight >= effMinClose || open_->plan.samples > 1 || open_->promoted;
+        if (preferTiles && !five) {
             appendStream(stream_, open_->headGmem);
         } else {
             appendStream(stream_, open_->sysStream);
             open_->gmem = false;
-            if ((profile_ || tuning_) && !profiled_.empty()) {
+            if (preferTiles && five) {
+                if (cost_ && open_->tuneIdx < kMaxProfiled) cost_->passes[open_->tuneIdx].fiveChanged = true;
+                if (open_->tuneIdx < profiled_.size()) {
+                    auto& p = profiled_[open_->tuneIdx];
+                    p.sysmemWhy = "five native draws without textures";
+                    // Avoid teaching unrelated 3..11 draw passes our forced route.
+                    p.tuneKey = 0;
+                }
+            } else if ((profile_ || tuning_) && !profiled_.empty()) {
                 profiled_.back().sysmemWhy = std::to_string(open_->draws) + " draws" +
                                              (open_->fetches ? " (" + std::to_string(open_->fetches) + " fetching, weighing " + std::to_string(weight) + ")" : "") +
                                              ", fewer than metal_gmem_draws=" + std::to_string(gmemMinDraws_);
@@ -5548,8 +5672,18 @@ void CommandBuffer::closePass(bool flushCache) {
             cost.conditional = vsc != 0 && tileOptions.gmemBinningStage == 0 && tileOptions.gmemCondLoadStore;
             cost.continued = open_->goesOn;
         }
+        uint64_t tileMarks = 0;
+        if (gmemFive_ == 3 && cost_ && open_->tuneIdx < kMaxProfiled && open_->draws == 5 &&
+            !open_->fetches && plan.tiles() == 10 && W == 1080 && H == 2400 && !open_->clears &&
+            (load & store & 1) && !resolving && tileOptions.gmemLoad) {
+            auto& m = cost_->passes[open_->tuneIdx];
+            if (m.conditional && !m.inputW && m.largestFS <= 32 && m.format == uint32_t(PixelFormat::kBGRA8Unorm)) {
+                tileMarks = fiveScratch(unsigned(open_->tuneIdx));
+                m.fiveTiles = tileMarks != 0;
+            }
+        }
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
-                           open_->clears, open_->clearWords, vsc, resolving);
+                           open_->clears, open_->clearWords, vsc, resolving, tileMarks);
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* r = i == 0 ? open_->pass.resolve : open_->pass.more[i - 1].resolve;
             if ((resolving >> i) & 1) {
@@ -5610,6 +5744,23 @@ void CommandBuffer::closePass(bool flushCache) {
             dirtyCcu_.clear();
             needEndCcuFlush_ = false;
         }
+    }
+    if (cost_ && open_->tuneIdx < kMaxProfiled && open_->draws == 5 && !open_->fetches) {
+        // Count inline packets only. Tile draws are in a replay IB and
+        // conditional packets may be skipped. Neither count is a duration.
+        const auto waits = [](const pm4::Stream& s, size_t at) {
+            uint32_t n = 0;
+            while (at < s.size()) {
+                const auto h = pm4::decode(s.words()[at]);
+                if (h.kind == pm4::Header::kBad || h.count >= s.size() - at) break;
+                if (h.kind == pm4::Header::kCommand && h.opcode == pm4::kWaitForIdle) ++n;
+                at += h.count + 1;
+            }
+            return n;
+        };
+        auto& m = cost_->passes[open_->tuneIdx];
+        m.outerIdle = waits(stream_, open_->fiveStart);
+        if (open_->gmem) m.bodyIdle = waits(open_->bodies, 0);
     }
     stampEnd();
     // A pass drawn in sysmem has its samples in memory: its resolves are the 2D engine's, after it (as the plug-in's

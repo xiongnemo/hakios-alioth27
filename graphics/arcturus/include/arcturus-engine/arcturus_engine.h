@@ -757,6 +757,7 @@ unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb *cb);
 /* Independent 30-bin shape trial. Counts bound draw/bin intersections before visibility culling. */
 void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_plain(arcturus_engine_cb *cb, int on);
+void arcturus_engine_cb_set_gmem_five(arcturus_engine_cb *cb, unsigned mode);
 unsigned arcturus_engine_cb_scroll_stats(arcturus_engine_cb *cb, unsigned *rejected, uint64_t *strips, uint64_t *compact);
 /* Completion only. Reports just the passes that went to GMEM instead of the historical sysmem choice. */
 void arcturus_engine_cb_log_gmem_heavy(arcturus_engine_cb *cb, void (*emit)(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles));

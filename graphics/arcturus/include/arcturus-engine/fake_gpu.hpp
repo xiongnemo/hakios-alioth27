@@ -232,7 +232,7 @@ public:
     // Tests may supply the effect of a full-window, single-sample 8-bit
     // fragment on a clipped row. No IR execution or coverage inference.
     using ShadeRow = void (*)(uint8_t*, uint32_t, bool);
-    void setTestShadeRow(ShadeRow effect) { shadeRow_ = effect; }
+    void setTestShadeRow(ShadeRow effect, bool allowSolid = false) { shadeRow_ = effect; allowSolidRows_ = allowSolid; }
     struct DrawSeen { uint32_t tile, draw; uint64_t state; std::map<uint32_t, uint32_t> regs; uint32_t waits, invalidates; };
     std::vector<DrawSeen> drawsSeen();
 
@@ -347,6 +347,7 @@ private:
     // inside a GMEM tile (between RM6_BIN_RENDER_START | USES_GMEM and RM6_BIN_RENDER_END), and GMEM itself: what the
     // event blits load and store (the draws rasterize nothing, so a tile holds what its load put there)
     ShadeRow shadeRow_ = nullptr;
+    bool allowSolidRows_ = false;
     bool inTile_ = false;
     // The UBWC images the GPU has named, by the address of their data (fake_gpu.cpp: "UBWC images" says how the model
     // keeps them): the flag buffer every register naming the image must name too, its pitch and layer size in bytes as
