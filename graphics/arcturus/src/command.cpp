@@ -741,9 +741,10 @@ bool CommandQueue::preferGmem(uint64_t key) {
     return t.passes % (ratio > 1.5 ? 64 : 16) == 0 ? !better : better;
 }
 
-int CommandQueue::likeVerdict(uint64_t key) {
+int CommandQueue::likeVerdict(uint64_t key, uint32_t layers) {
     std::lock_guard<std::mutex> g(lock_);
     Tune& t = tune_[key];
+    if (layers >= CommandBuffer::kTileLayers && t.runs[0] < 2) return ++t.passes % 16 == 0 ? 0 : 1;
     // (two sysmem times first; count probe passes only once those two exist so async completion never skips the first probe)
     if (t.runs[0] < 2) return 0;
     t.passes++;
@@ -762,6 +763,17 @@ uint32_t CommandQueue::lastDraws(uint64_t kind, uint32_t ordinal) {
     std::lock_guard<std::mutex> g(lock_);
     auto it = lastDraws_.find(kindKey(kind, ordinal));
     return it == lastDraws_.end() ? 0 : it->second;
+}
+
+uint32_t CommandQueue::lastLayers(uint64_t kind, uint32_t ordinal) {
+    std::lock_guard<std::mutex> g(lock_);
+    auto it = lastLayers_.find(kindKey(kind, ordinal));
+    return it == lastLayers_.end() ? 0 : it->second;
+}
+
+void CommandQueue::noteLayers(uint64_t kind, uint32_t ordinal, uint32_t layers) {
+    std::lock_guard<std::mutex> g(lock_);
+    lastLayers_[kindKey(kind, ordinal)] = layers;
 }
 
 void CommandQueue::noteDraws(uint64_t kind, uint32_t ordinal, uint32_t draws) {

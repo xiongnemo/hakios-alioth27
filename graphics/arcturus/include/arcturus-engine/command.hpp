@@ -428,6 +428,10 @@ public:
     // app opened, its stripes by the path renderer -- 9 draws, 2 of them fetches, weighing 25 -- took 293 ms in sysmem,
     // a frame of a third of a second (logs/113822-run.log).
     static constexpr uint32_t kFetchWeight = 8;
+    // Tiles for a pass that covers a large target this many times over, however few its draws, where a tile's draws do not
+    // wait for idle (render::tileWaits off: the A650). A 1080 x 2400 layer costs 165 us in tiles there and 500 to 770 in
+    // sysmem, a pass's load and store 400: five plain layers took 1226 us in tiles and 2554 in sysmem (2026-12-30).
+    static constexpr uint32_t kTileLayers = 2;
     uint32_t gmemWeight(uint32_t draws, uint32_t fetches) const {
         if ((gmemOff_ & kGmemFetchWeight) || fetches == 0) return draws;
         return std::max(draws + kFetchWeight * fetches, gmemMinDraws_);
@@ -657,6 +661,7 @@ private:
         // what the draws touch: the render area (X0 Y0 X1 Y1, the union of render::drawArea's) and the attachments they
         // write and read (a framebuffer fetch), as masks -- what closePass tiles, loads and stores
         uint32_t area[4] = {~0u, ~0u, 0, 0};
+        uint64_t covered = 0;      // ...and the sum of theirs, in pixels (kTileLayers)
         uint32_t written = 0, read = 0;
         // closed for a draw the tiles cannot replay, and the same pass going on in sysmem after it: what the tiles wrote
         // is stored whatever the store action, as the rest of the pass draws on over it (a DontCare or memoryless
@@ -908,7 +913,8 @@ public:
     // 0 nothing: the draws decide. The bar counts draws, not what they cover: backboardd's passes over Maps, a handful of
     // full-screen layers each, took 7 to 9 ms in sysmem (every layer read and written through memory) and stayed there.
     // The dearer mode is tried again every kLikeRetry-th time, what a pass costs drifting.
-    int likeVerdict(uint64_t key);
+    // LAYERS (lastLayers): two or more, and tiles are tried first, sysmem on every 16th time until it has its two times.
+    int likeVerdict(uint64_t key, uint32_t layers = 0);
     static constexpr double kHeavySysmemUs = 2000;
     static constexpr uint32_t kLikeRetry = 32;
     // What tells passes into one kind of target apart: the draws the pass at that place in a command buffer (the Nth into
@@ -919,6 +925,9 @@ public:
     // only now and then (CoreAnimation's: light frames between the heavy ones of an animation) counts as heavy
     uint32_t peakDraws(uint64_t kind, uint32_t ordinal);
     void noteDraws(uint64_t kind, uint32_t ordinal, uint32_t draws);
+    // ...and how many times over its draws' scissors covered its render area (CommandBuffer::kTileLayers)
+    uint32_t lastLayers(uint64_t kind, uint32_t ordinal);
+    void noteLayers(uint64_t kind, uint32_t ordinal, uint32_t layers);
     // ...and the attachments it touched (a mask) in any of its last kLikelyTimes times drawn for tiles: those its GMEM is
     // shared among as it opens (render::gmemPlan's LIKELY). ~0u when not seen yet: all of them. An attachment touched
     // now and then keeps its bin, and one touched for the first time ends its pass there once (GmemPlan::unplanned).
@@ -960,6 +969,7 @@ private:
     struct Tune { double us[2] = {0, 0}; uint32_t runs[2] = {0, 0}; uint32_t passes = 0; };
     std::unordered_map<uint64_t, Tune> tune_;   // (under lock_) preferGmem's, by target
     std::unordered_map<uint64_t, uint32_t> lastDraws_;   // (under lock_) noteDraws', by kind and ordinal
+    std::unordered_map<uint64_t, uint32_t> lastLayers_;  // (under lock_) noteLayers'
     struct Peak { uint32_t draws = 0, below = 0; };
     std::unordered_map<uint64_t, Peak> peakDraws_;        // (under lock_) noteDraws' too: peakDraws'
     // (under lock_) noteTouched's, by kind and ordinal: how many times noted, and for each attachment the count at the

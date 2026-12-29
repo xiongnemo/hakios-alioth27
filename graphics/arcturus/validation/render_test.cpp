@@ -7896,6 +7896,40 @@ TEST(gmem_for_a_pass_of_enough_draws_decided_at_its_end) {
     CHECK(cb->counts().gmemPasses == 0 && cb->counts().passes == 1);
 }
 
+// Two layers over the whole of a large target go to tiles where a tile's draws do not wait for idle (kTileLayers): at the
+// first time, and by the like's record afterwards. One layer, three draws of small scissors and a small target stay in
+// sysmem, and so does everything while the tiles wait (the default outside the A650's plug-in).
+TEST(a_pass_of_full_layers_goes_to_tiles_where_they_do_not_wait) {
+    struct Case { unsigned draws, side, scissor; bool waits; uint32_t want; };
+    const Case cases[] = {{2, 1024, 0, false, 1}, {5, 1024, 0, false, 1}, {1, 1024, 0, false, 0}, {5, 1024, 64, false, 0},
+                          {5, 256, 0, false, 0}, {5, 1024, 0, true, 0}};
+    for (const auto& c : cases) {
+        Rig r;
+        auto t = target(r, c.side, c.side);
+        RenderPass a;
+        a.color0 = t.get();
+        render::tileWaits = c.waits;
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(32);
+            cb->setGmemTuned(true);
+            cb->setGmemOff(0x04000200u);
+            for (unsigned i = 0; i < c.draws; ++i) {
+                Draw d = wholeDraw(6, c.side, c.side);
+                if (c.scissor) d.scissor = {0, 0, c.scissor, c.scissor};
+                CHECK(cb->draw(flatProgram(), a, d, Bindings{}, Bindings{}));
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, c.want);
+            CHECK_EQ(cb->counts().passes, 1u);
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        render::tileWaits = true;
+    }
+}
+
 // A pass's fetching draws weigh 9 against the bar (gmemWeight): CoreAnimation's path pass with path_blit cut to its mask,
 // 47 draws of which 12 fetch, is GMEM under the phone's bar of 56 -- 35 plain draws are not, and nor are the 47 with the
 // weighting off (metal_gmem_off=512)

@@ -4355,8 +4355,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             const uint32_t tier = last <= 2 ? 0 : last < 12 ? 1 : last < 36 ? 2 : 3;
             const uint64_t like = (kind * 0x100000001b3ull ^ (uint64_t(ordinal) << 10 | uint64_t(tier) << 8 | 0xa5)) | 1;
             if (tuning_ && !(gmemOff_ & kGmemByDrawsAlone)) tuneKey = like;
-            promoted = tuneKey != 0 && plan.samples <= 1 && last >= std::min(gmemMinDraws_, 4u) &&
-                       (peak == 0 || peak >= std::min(gmemMinDraws_, 4u)) && queue_.likeVerdict(like) > 0;
+            const uint32_t layers = largeTarget && !render::tileWaits ? queue_.lastLayers(kind, ordinal) : 0;   // (kTileLayers)
+            const bool enough = last >= std::min(gmemMinDraws_, 4u) && (peak == 0 || peak >= std::min(gmemMinDraws_, 4u));
+            promoted = tuneKey != 0 && plan.samples <= 1 && (enough || layers >= kTileLayers) && queue_.likeVerdict(like, layers) > 0;
             if (promoted) {
                 // tiles alone: its like's times say so whatever its draws (the bar's other side, as below)
             } else if (peak != 0 && (largeTarget ? peak <= 1 : peak < effMin / 2)) {
@@ -4800,6 +4801,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             open_->area[1] = std::min(open_->area[1], a[1]);
             open_->area[2] = std::max(open_->area[2], a[2]);
             open_->area[3] = std::max(open_->area[3], a[3]);
+            open_->covered += uint64_t(a[2] - a[0] + 1) * (a[3] - a[1] + 1);
         }
         open_->written |= render::drawnAttachments(program, pass) & ~open_->plan.dead;   // (a dead one's writes dropped)
         for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
@@ -5416,6 +5418,14 @@ void CommandBuffer::closePass(bool flushCache) {
         profiled_.back().barriers = open_->barriers;
     }
     if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, weight);
+    // (kTileLayers; not for a pass whose like is judged by its draws alone, metal_gmem_off's 8, nor under GMEM's own bisects)
+    uint32_t layers = 0;
+    if (open_->kind != 0 && !render::tileWaits && !(gmemOff_ & (kGmemByDrawsAlone | kGmemAlwaysDual)) && open_->plan.samples <= 1 &&
+        open_->pass.color0 != nullptr && open_->pass.color0->width() >= 512 && open_->pass.color0->height() >= 512) {
+        const auto [w, h] = render::windowOf(open_->pass);
+        layers = w && h ? uint32_t(open_->covered / (uint64_t(w) * h)) : 0;
+        queue_.noteLayers(open_->kind, open_->ordinal, layers);
+    }
     // Tag completion timing under the pass's actual closed draw tier instead of the previous frame's tier guess.
     if (open_->kind != 0 && open_->tuneIdx < profiled_.size() && profiled_[open_->tuneIdx].tuneKey != 0 &&
         gmemMinDraws_ != 0 && !(gmemOff_ & kGmemByDrawsAlone)) {
@@ -5435,7 +5445,7 @@ void CommandBuffer::closePass(bool flushCache) {
                                      : gmemMinDraws_;
     if (open_->dual) {
         // recorded both ways: tiles for a pass of enough draws (gmemWeight), else the sysmem words, head and all
-        const bool preferTiles = open_->singleExtra || weight >= effMinClose || open_->plan.samples > 1 || open_->promoted;
+        const bool preferTiles = open_->singleExtra || weight >= effMinClose || open_->plan.samples > 1 || open_->promoted || layers >= kTileLayers;
         bool direct = false;
         if (preferTiles && open_->single && open_->draws >= 8 && open_->draws <= 11 && open_->fetches == 1 &&
             !open_->goesOn && !open_->clears && !open_->missed && open_->written == 1 && open_->read == 1 &&
