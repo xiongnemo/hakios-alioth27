@@ -90,6 +90,9 @@ public:
     bool gpuOnly() const { return gpuOnly_.load(std::memory_order_relaxed); }
     void setDiscarded(bool on) const { discarded_.store(on && gpuOnly(), std::memory_order_relaxed); }
     bool discarded() const { return discarded_.load(std::memory_order_relaxed); }
+    // whether any command buffer was ever recorded that writes it (CommandBuffer::use): the CPU's bytes may not be the last
+    void setGpuWritten() const { gpuWritten_.store(true, std::memory_order_relaxed); }
+    bool gpuWritten() const { return gpuWritten_.load(std::memory_order_relaxed); }
 
 private:
     struct IndexLock {
@@ -109,7 +112,7 @@ private:
     std::function<void()> released_;
     std::shared_ptr<Buffer> uploadCopy_;
     std::atomic<bool> gpuOnly_{false};
-    mutable std::atomic<bool> discarded_{false};
+    mutable std::atomic<bool> discarded_{false}, gpuWritten_{false};
 };
 
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero = true);
@@ -236,7 +239,9 @@ public:
     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
-    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
+    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0;
+                    uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0; };   // (dropCovered: rectangles looked at, understood, over the whole pass, and draws left out)
+   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     const Counts& counts() const { return counts_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
     // of each pass and after its tail -- whose wait for idle makes the end the end -- for the first kMaxProfiled passes:
@@ -412,6 +417,10 @@ public:
     void setGmemScroll(bool on) { gmemScroll_ = on; }
     // Keep raster ordering from the first colour fetch through the end of a pass.
     void setCover(bool on) { cover_ = on; }
+    // The draws under a later one that covers the whole pass, left out as the buffer is submitted (CommandQueue::submit):
+    // CoreAnimation's vertices are in buffers it may write until its commit, so that is the first moment they can be read.
+    // A draw's packet becomes a NOP of its length; its state, events and waits stay.
+    void dropCovered();
     void setGmemPrefix(bool on) { gmemPrefix_ = on; }
     void setGmemSingle(bool on) { gmemSingle_ = on; }
     // A pass in tiles stays open while passes that do not meet it are recorded, and takes the draws of the next pass into
@@ -538,6 +547,15 @@ private:
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
     bool cover_ = false;
+    // a closed pass with such draws: its words (IB, or none: STREAM_), where each draw's packet is, and the draws
+    struct LateCover {
+        uint32_t* ib;
+        std::vector<size_t> packets;
+        std::vector<std::pair<uint32_t, CoverGeometry>> covers;
+        size_t pass;
+    };
+    std::vector<LateCover> late_;
+    void noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base);
     bool gmemPrefix_ = false;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;
     ScrollStats scrollStats_;
@@ -582,6 +600,7 @@ private:
                 dst.idx = idx;
             }
         }
+        if (write && !b.gpuWritten()) b.setGpuWritten();
         if (write && b.discarded()) b.setDiscarded(false);   // (written: its contents defined again)
     }
     void clearCaches() {
@@ -596,6 +615,7 @@ private:
         dirtyCcu_.clear();
         needEndCcuFlush_ = false;
         nullTex_.reset();
+        late_.clear();
     }
 public:
     // What each register written in a pass holds, for appendDeduped: a draw writes some 500 of them and almost all
@@ -668,6 +688,7 @@ private:
         Span spans[2][2];
         uint32_t wide[4] = {~0u, ~0u, 0, 0};
         bool coverUnsafe = false, overwrite = false;
+        std::vector<std::pair<uint32_t, CoverGeometry>> covers;   // opaque draws whose rectangle is to be read at the submit
         render::GmemPlan plan;
         // Only for the native grid trial. Draw tables are private, unsubmitted
         // pieces owned by this command buffer until after its fence.

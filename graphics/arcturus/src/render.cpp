@@ -4840,6 +4840,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 open_->overwrite = true;
                 open_->covered = 0;
             }
+        } else if (!open_->coverUnsafe && !rect.known && open_->draws != 0 && open_->dead == 0 && open_->covers.size() < 16 &&
+                   cover::opaque(program, pass, *vsb, *fsb)) {
+            // (its vertices may still change: looked at when the buffer is submitted)
+            CoverGeometry g;
+            if (cover::describe(program, pass, d, *vsb, uses_, true, &g) && !g.clip[0] && !g.clip[1] && g.clip[2] + 1 == g.width && g.clip[3] + 1 == g.height) {
+                open_->covers.emplace_back(open_->draws, g);
+            }
         }
     }
     if (open_->gmem) {
@@ -5552,6 +5559,43 @@ bool CommandBuffer::park(const RenderPass& pass, const Program& program, const D
     return true;
 }
 
+// (dropCovered) the open pass's draws in WORDS from AT on, as they are about to go into IB, or into STREAM_ from BASE on
+void CommandBuffer::noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base) {
+    LateCover late{ib, {}, std::move(open_->covers), open_->tuneIdx};
+    open_->covers.clear();
+    if (open_->dead != 0 || !cover::gather(words, at, open_->draws, late.packets)) return;
+    for (size_t& p : late.packets) p += base;
+    late_.push_back(std::move(late));
+}
+
+void CommandBuffer::dropCovered() {
+    for (LateCover& late : late_) {
+        for (size_t k = late.covers.size(); k-- > 0;) {
+            const auto& [draws, g] = late.covers[k];
+            if (g.vertices->gpuWritten() || (g.matrix && g.matrix->gpuWritten())) continue;
+            const cover::Rect r = cover::measure(g);
+            counts_.coverAsked++;
+            counts_.coverKnown += r.known;
+            counts_.coverFull += r.full;
+            if (cost_ && late.pass < kMaxProfiled) {
+                cost_->passes[late.pass].known += r.known;
+                cost_->passes[late.pass].full += r.full;
+            }
+            if (!r.full || draws > late.packets.size()) continue;
+            late.packets.resize(draws);
+            if (late.ib != nullptr) {
+                for (size_t at : late.packets) late.ib[at] = pm4::type7(pm4::kNop, 3);
+            } else {
+                stream_.omitTriangles(late.packets);
+            }
+            counts_.coverDropped += draws;
+            if (cost_ && late.pass < kMaxProfiled) cost_->passes[late.pass].dead = draws;
+            break;   // (the last such draw covers the ones before it too)
+        }
+    }
+    late_.clear();
+}
+
 void CommandBuffer::closePass(bool flushCache) {
     if (flushCache && parked_ != nullptr) {
         // (setPassMerge) what the caller records next comes after all of it: the pass left open last, the rest before it
@@ -5611,6 +5655,7 @@ void CommandBuffer::closePass(bool flushCache) {
         queue_.noteTouched(open_->kind, open_->ordinal, open_->written | open_->read | open_->clears | open_->missed);
         if (open_->read != 0) queue_.noteRead(open_->kind, open_->ordinal, open_->read);
     }
+    if (!open_->covers.empty() && !open_->gmem && !open_->dual) noteCovers(stream_, open_->coverBegin, nullptr, 0);
     const uint32_t effMinClose = (open_->pass.color0 != nullptr && open_->pass.color0->width() >= 512 &&
                                   open_->pass.color0->height() >= 512 && !(gmemOff_ & kGmemAlwaysDual))
                                      ? (open_->plan.tiles() <= 16 ? std::min(gmemMinDraws_, 10u)
@@ -5633,6 +5678,8 @@ void CommandBuffer::closePass(bool flushCache) {
             appendStream(stream_, open_->headGmem);
         } else {
             appendStream(stream_, open_->sysStream);
+            // (counted back from the end: appendStream puts a word of its own first)
+            if (!open_->covers.empty()) noteCovers(open_->sysStream, open_->coverSys, nullptr, stream_.size() - open_->sysStream.size());
             open_->gmem = false;
             if (direct) {
                 if (cost_ && open_->tuneIdx < kMaxProfiled) cost_->passes[open_->tuneIdx].singleChanged = true;
@@ -5717,6 +5764,7 @@ void CommandBuffer::closePass(bool flushCache) {
             return;
         }
         std::memcpy(ib.contents(), w.data(), 4 * w.size());
+        if (!open_->covers.empty()) noteCovers(open_->bodies, 0, reinterpret_cast<uint32_t*>(ib.contents()), 0);
         // Decide after attachment sharing and clipping. An early decision
         // could increase a one-target pass from ten bins to twelve. The
         // bin width is also the row pitch in every GMEM fetch descriptor.

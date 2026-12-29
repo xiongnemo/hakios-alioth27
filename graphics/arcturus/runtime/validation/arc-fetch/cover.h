@@ -12,8 +12,9 @@ static NSString *const coverSource =
     "}\n";
 
 enum { CoverW = 256, CoverH = 128 };
-enum { CoverOpaque, CoverEdge, CoverBlend, CoverKill, CoverMask, CoverLate };
-static const char *const coverNames[] = { "opaque", "edge", "blend", "discard", "mask", "late" };
+enum { CoverOpaque, CoverEdge, CoverBlend, CoverKill, CoverMask, CoverLate, CoverBuffer, CoverGrown };
+static const char *const coverNames[] = { "opaque", "edge", "blend", "discard", "mask", "late", "buffer", "grown" };
+// (late, buffer, grown: the last rectangle comes from a buffer and is, at the commit, a part, the whole, the whole)
 
 static void coverRect(float v[6][4], unsigned x0, unsigned x1)
 {
@@ -60,7 +61,7 @@ static BOOL coverCase(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib
     NSMutableData *image = [NSMutableData dataWithLength:CoverW * CoverH * 4];
     float v[6][4];
     id<MTLBuffer> late = nil;
-    if (kind == CoverLate) {
+    if (kind >= CoverLate) {
         late = [d newBufferWithLength:sizeof(v) options:MTLResourceStorageModeShared];
         if (!late.contents) return NO;
     }
@@ -87,6 +88,7 @@ static BOOL coverCase(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib
         coverRect(v, lo[i], hi[i]);
         [e setRenderPipelineState:i == 3 ? last : first];
         if (late && i == 3) {
+            if (kind == CoverGrown) coverRect(v, 0, 32);
             memcpy(late.contents, v, sizeof(v));
             [e setVertexBuffer:late offset:0 atIndex:0];
         } else {
@@ -97,7 +99,7 @@ static BOOL coverCase(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib
     }
     [e endEncoding];
     if (late) {
-        coverRect(v, 0, 32);
+        coverRect(v, 0, kind == CoverLate ? 32 : CoverW);
         memcpy(late.contents, v, sizeof(v));
     }
     [cb commit];

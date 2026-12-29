@@ -10387,7 +10387,7 @@ std::vector<uint8_t> coverTrace(Veto veto, bool on, bool tile, bool dual = false
                 case Veto::Viewport: d.viewport.width--; break;
                 case Veto::Diagonal: q[12] = q[13] = -1; break;
                 case Veto::Unknown: p.vs.cover = {}; break;
-                case Veto::Short: d.vertexBytes[0]--; break;
+                case Veto::Short: b.buffers[0].offset = 4004; break;   // (92 bytes left of the 96)
                 default: break;
             }
         }
@@ -10428,6 +10428,50 @@ TEST(cover_rejects_unchanged_including_all_draw_groups_and_tables) {
     for (auto v : {Veto::Edge,Veto::Mask,Veto::Blend,Veto::Kill,Veto::Channel,Veto::Near,Veto::Far,Veto::Perspective,
                    Veto::Scissor,Veto::Viewport,Veto::Diagonal,Veto::Unknown,Veto::Mutable,Veto::Short}) {
         for (bool tile : {false,true}) CHECK(coverTrace(v, false, tile) == coverTrace(v, true, tile));
+    }
+}
+
+// (dropCovered) vertices in a buffer the application may write until its commit: what stands there at the submit counts. The
+// load stays; a draw made smaller, or a buffer the GPU has written, keeps every draw.
+TEST(cover_reads_a_buffers_vertices_as_it_is_submitted) {
+    enum Case { whole, grown, shrunk, written, off };
+    for (Case c : {whole, grown, shrunk, written, off}) for (bool tile : {false, true}) for (bool dual : {false, true}) {
+        if (dual && !tile) continue;
+        Rig r;
+        auto t = target(r, 256, 128, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get();
+        auto cb = r.queue->commandBuffer();
+        cb->setCover(c != off);
+        cb->setGmem(tile);
+        if (dual) cb->setGmemMinDraws(32);
+        cb->setProfile(true);
+        cb->enableSubmitCost(1);
+        std::string why;
+        auto data = newBuffer(*r.gpu, 4096, &why);
+        auto* v = static_cast<float*>(data->contents());
+        if (c == written) data->setGpuWritten();
+        Bindings b;
+        b.buffers = {{data.get(), 0}};
+        for (unsigned i = 0; i < 4; ++i) {
+            b.buffers[0].offset = 256 * i;
+            const float size = i < 3 ? float(i)/4 : c == grown ? .5f : 1.f;
+            coverQuad(v + i*64, size, size);
+            CHECK(cb->draw(coverProgram(), a, wholeDraw(6, 256, 128), b, {}));
+        }
+        if (c == grown) coverQuad(v + 192);
+        if (c == shrunk) coverQuad(v + 192, .5f, .5f);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const bool drops = (c == whole || c == grown) && a6xx::kChipId == 0x06050002u;
+        const bool sampled = tile && !dual;
+        CHECK_EQ(cb->submitCost()->passes[0].dead, drops ? 3u : 0u);
+        CHECK_EQ(cb->counts().coverDropped, drops ? 3u : 0u);
+        if (!sampled) CHECK_EQ(r.fake->stats().draws, drops ? 1u : 4u);
+        else CHECK_EQ(r.fake->stats().draws, cb->counts().tiles * (drops ? 1u : 4u));
+        if (sampled) CHECK(r.fake->stats().tileLoads > 0);
+        CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
 

@@ -38,19 +38,24 @@ inline bool harmless(const Program& p, const RenderPass& pass, const Draw& d, co
     return true;
 }
 
-// setVertexBytes copies into an encoder-owned, never-rewritten extent.
-// All other sources, including the app's shared buffers and identical BOs
-// with different handles into a surface, must stay completely opaque.
-inline const uint8_t* bytes(const Draw& d, const Bindings& b, const std::vector<BoUse>& uses,
-                            unsigned slot, uint64_t off, unsigned size) {
-    if (slot >= kMaxVertexBuffers || slot >= b.buffers.size() || off > d.vertexBytes[slot] ||
-        size > d.vertexBytes[slot] - off) return nullptr;
+// setVertexBytes copies into an encoder-owned, never-rewritten extent: read at once. LATE: any buffer the CPU can read, its
+// bytes looked at as the command buffer is submitted -- after the application's commit, which ends its right to change
+// them -- and not where the GPU has ever written (Buffer::gpuWritten).
+inline bool source(const Draw& d, const Bindings& b, const std::vector<BoUse>& uses, unsigned slot, uint64_t off, unsigned size,
+                   bool late, const Buffer** from, uint64_t* at) {
+    if (slot >= kMaxVertexBuffers || slot >= b.buffers.size()) return false;
     const auto& x = b.buffers[slot];
-    auto* buf = x.buffer;
-    if (!buf || buf->gpuOnly() || buf->bo().host() || !buf->contents() || x.offset > buf->length() ||
-        d.vertexBytes[slot] > buf->length() - x.offset || ((x.offset + off) & 3)) return nullptr;
-    for (const auto& u : uses) if (u.write && u.bo->handle() == buf->bo().handle()) return nullptr;
-    return static_cast<const uint8_t*>(buf->contents()) + x.offset + off;
+    const Buffer* buf = x.buffer;
+    if (!buf || buf->gpuOnly() || !buf->contents() || x.offset > buf->length() || off > buf->length() - x.offset ||
+        size > buf->length() - x.offset - off || ((x.offset + off) & 3)) return false;
+    if (!late) {
+        if (off > d.vertexBytes[slot] || size > d.vertexBytes[slot] - off || buf->bo().host() ||
+            d.vertexBytes[slot] > buf->length() - x.offset) return false;
+        for (const auto& u : uses) if (u.write && u.bo->handle() == buf->bo().handle()) return false;
+    }
+    *from = buf;
+    *at = x.offset + off;
+    return true;
 }
 
 // Keep a conservative bound for fused vs split products and reassociation.
@@ -61,38 +66,47 @@ inline bool small(float x) {
     return std::isfinite(x) && std::abs(x) <= 16777216.0f && (x == 0 || std::abs(x) >= 1e-12f);
 }
 
-inline Rect project(const Program& p, const RenderPass& pass, const Draw& d, const Bindings& vs,
-                    const std::vector<BoUse>& uses) {
+inline bool describe(const Program& p, const RenderPass& pass, const Draw& d, const Bindings& vs,
+                     const std::vector<BoUse>& uses, bool late, CoverGeometry* g) {
     const auto& v = d.viewport;
     auto c = p.vs.cover;
     if (!c.kind || !pass.color0 || pass.level || pass.slice || p.patch || d.primitive != Primitive::kTriangle || d.vertexCount != 6 || d.instanceCount != 1 ||
         d.vertexStart > 0xffff || d.baseInstance || d.cullMode || d.depthClipMode || d.indirect || d.indexBuffer ||
         p.vs.clipMask || p.vs.cullMask || p.vs.writesLayer || p.vs.writesViewport || p.vs.k.numSsbos ||
         c.input >= kMaxVertexAttributes || v.x != 0 || v.y != 0 || v.znear != 0 || v.zfar != 1 ||
-        v.width != pass.color0->width() || v.height != pass.color0->height() || !v.width || !v.height) return {};
+        v.width != pass.color0->width() || v.height != pass.color0->height() || !v.width || !v.height) return false;
     uint32_t clip[4];
-    if (!render::drawArea(pass, d, clip)) return {};
+    if (!render::drawArea(pass, d, clip)) return false;
     uint32_t slot = c.input, offset = 0, stride = 16;
     if (c.kind != CoverPosition::VertexId) {
-        if (c.kind != CoverPosition::Attribute && c.kind != CoverPosition::Matrix) return {};
+        if (c.kind != CoverPosition::Attribute && c.kind != CoverPosition::Matrix) return false;
         auto& a = p.vertexDescriptor.attributes[c.input];
-        if (a.bufferIndex >= kMaxVertexBuffers || a.format != VertexFormat::kFloat4) return {};
+        if (a.bufferIndex >= kMaxVertexBuffers || a.format != VertexFormat::kFloat4) return false;
         slot = a.bufferIndex;
         offset = a.offset;
         auto& l = p.vertexDescriptor.layouts[slot];
         stride = l.stride == kDynamicVertexStride ? d.vertexStrides[slot] : l.stride;
         if (l.step != VertexStep::kPerVertex || !stride || stride > 4095 || (stride & 3) ||
-            offset > stride || stride - offset < 16) return {};
+            offset > stride || stride - offset < 16) return false;
     }
+    if (c.kind == CoverPosition::Matrix && !source(d, vs, uses, c.matrix, c.offset, 64, late, &g->matrix, &g->matrixAt)) return false;
+    if (!source(d, vs, uses, slot, uint64_t(d.vertexStart) * stride + offset, 5 * stride + 16, late, &g->vertices, &g->verticesAt)) return false;
+    g->stride = stride;
+    g->width = v.width;
+    g->height = v.height;
+    std::memcpy(g->clip, clip, sizeof clip);
+    return true;
+}
+
+inline Rect measure(const CoverGeometry& v) {
+    const uint32_t* const clip = v.clip;
+    const uint32_t stride = v.stride;
     float matrix[16]{};
-    if (c.kind == CoverPosition::Matrix) {
-        auto* src = bytes(d, vs, uses, c.matrix, c.offset, 64);
-        if (!src) return {};
-        std::memcpy(matrix, src, sizeof matrix);
+    if (v.matrix) {
+        std::memcpy(matrix, static_cast<const uint8_t*>(v.matrix->contents()) + v.matrixAt, sizeof matrix);
         for (float k : matrix) if (!small(k)) return {};
     }
-    auto* start = bytes(d, vs, uses, slot, uint64_t(d.vertexStart) * stride + offset, 5 * stride + 16);
-    if (!start) return {};
+    const uint8_t* start = static_cast<const uint8_t*>(v.vertices->contents()) + v.verticesAt;
     struct Vertex { float raw[4]; double x, y, w; } corners[6];
     double left = v.width, right = 0, top = v.height, bottom = 0;
     for (unsigned j = 0; j < 6; j++) {
@@ -101,7 +115,7 @@ inline Rect project(const Program& p, const RenderPass& pass, const Draw& d, con
         for (float x : pt.raw) if (!small(x)) return {};
         double pos[4]{}, err[4]{};
         for (unsigned i = 0; i < 4; i++) {
-            if (c.kind != CoverPosition::Matrix) { pos[i] = pt.raw[i]; continue; }
+            if (!v.matrix) { pos[i] = pt.raw[i]; continue; }
             for (unsigned k = 0; k < 4; k++) {
                 double term = double(matrix[4*k+i]) * pt.raw[k];
                 pos[i] += term;
@@ -142,6 +156,11 @@ inline Rect project(const Program& p, const RenderPass& pass, const Draw& d, con
     bool full = !clip[0] && !clip[1] && clip[2]+1 == v.width && clip[3]+1 == v.height &&
                 left < 0.25 && top < 0.25 && right > v.width - 0.25 && bottom > v.height - 0.25;
     return {uint64_t(std::ceil(w) * std::ceil(h)), true, full};
+}
+
+inline Rect project(const Program& p, const RenderPass& pass, const Draw& d, const Bindings& vs, const std::vector<BoUse>& uses) {
+    CoverGeometry g;
+    return describe(p, pass, d, vs, uses, false, &g) ? measure(g) : Rect{};
 }
 
 inline bool opaque(const Program& p, const RenderPass& pass, const Bindings& vs, const Bindings& fs) {
