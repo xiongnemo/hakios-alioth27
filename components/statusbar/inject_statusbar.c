@@ -11,7 +11,9 @@
 #include <fcntl.h>
 #include <objc/message.h>
 #include <sys/sysctl.h>
-#include "native_layout.h"
+#include "scroll_rate.h"
+#include <pthread.h>
+#include <mach/mach_time.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,12 +150,106 @@ hook_phone(int mode, const char *name, const char *wide, const char *regular)
 	return hook != NULL;
 }
 
+/* Observe just UIScrollView's own deceleration callback. No global change to
+ * CADisplayLink, the compositor, or the meaning of a completed swap. */
+static int
+scroll_abi(Class cls, SEL sel, const char *encoding)
+{
+	Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+	const char *types = m ? method_getTypeEncoding(m) : NULL;
+	return types && !strcmp(types, encoding);
+}
+
+static int
+scroll_link_abi(Class link, SEL reason, SEL target, SEL get, SEL set)
+{
+	return scroll_abi(link, reason, "I16@0:8") && scroll_abi(link, target, "d16@0:8") &&
+	    scroll_abi(link, get, "{CAFrameRateRange=fff}16@0:8") &&
+	    scroll_abi(link, set, "v28@0:8{CAFrameRateRange=fff}16");
+}
+
+static int
+scroll_hook(int mode)
+{
+	Class view = objc_getClass("UIScrollView"), link = objc_getClass("CADisplayLink");
+	Class screen = objc_getClass("UIScreen"), system = objc_getClass("_CASystemDisplayLink");
+	SEL tick = sel_registerName("_smoothScrollDisplayLink:");
+	SEL reason = sel_registerName("highFrameRateReason"), target = sel_registerName("targetTimestamp");
+	SEL get = sel_registerName("preferredFrameRateRange"), set = sel_registerName("setPreferredFrameRateRange:");
+	SEL main = sel_registerName("mainScreen"), max = sel_registerName("maximumFramesPerSecond");
+	SEL window = sel_registerName("window"), display = sel_registerName("screen");
+	mach_timebase_info_data_t tb;
+	if (!scroll_abi(view, tick, "v24@0:8@16") || !scroll_abi(view, window, "@16@0:8") ||
+	    !scroll_abi(objc_getClass("UIWindow"), display, "@16@0:8") ||
+	    !scroll_abi(screen, max, "q16@0:8") || !has_signature((id)screen, main, "@16@0:8") ||
+	    !scroll_link_abi(link, reason, target, get, set) || mach_timebase_info(&tb) || !tb.denom) return 0;
+	if (!scroll_link_abi(system, reason, target, get, set)) system = Nil;
+	Method m = class_getInstanceMethod(view, tick);
+	if (m == class_getInstanceMethod(class_getSuperclass(view), tick)) return 0;
+	void (*original)(id, SEL, id) = (void (*)(id, SEL, id))method_getImplementation(m);
+	/* UIKit calls this on the main thread. Keep no reference to a link or view.
+	 * Log eight inputs at a time, with at most 48 records per process. */
+	__block struct {
+		unsigned count, eligible, applied, kept;
+		char in[9], gaps[9];
+		double prev;
+	} trace = {0};
+	void (^observe)(id, id) = ^(id self, id dl) {
+		Class actual = object_getClass(dl);
+		if (pthread_main_np() && actual && (actual == link || actual == system)) {
+			id (*obj)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+			id w = obj(self, window), s = w ? obj(w, display) : nil;
+			long hz = s && s == obj((id)screen, main) ? ((long (*)(id, SEL))objc_msgSend)(s, max) : 0;
+			unsigned why = ((unsigned (*)(id, SEL))objc_msgSend)(dl, reason);
+			struct scroll_range (*read_range)(id, SEL) = (struct scroll_range (*)(id, SEL))objc_msgSend;
+			struct scroll_range r = read_range(dl, get), before = r;
+			char code = scroll_code(why, r);
+			double next = ((double (*)(id, SEL))objc_msgSend)(dl, target);
+			int apply = scroll_request(mode, hz, code, &r);
+			if (apply) ((void (*)(id, SEL, struct scroll_range))objc_msgSend)(dl, set, r);
+			if (trace.count < 384) {
+				unsigned i = trace.count++ % 8;
+				trace.in[i] = code;
+				trace.gaps[i] = scroll_gap(trace.prev, next);
+				trace.prev = next;
+				trace.eligible += scroll_eligible(hz, code);
+				trace.applied += apply;
+				trace.kept += apply && scroll_code(why, read_range(dl, get)) == 'a';
+				if (i == 7) {
+					unsigned long long us = mach_absolute_time() * (double)tb.numer / tb.denom / 1000;
+					int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+					if (fd >= 0) {
+						dprintf(fd, "scroll-rate: m=%d n=%u us=%llu hz=%ld in=%s dt=%s eligible=%u set=%u kept=%u last=%#x/%.0f,%.0f,%.0f\n",
+						    mode, trace.count, us, hz, trace.in, trace.gaps,
+						    trace.eligible, trace.applied, trace.kept, why, before.min, before.max, before.preferred);
+						close(fd);
+					}
+					trace.eligible = trace.applied = trace.kept = 0;
+				}
+			}
+		}
+		original(self, tick, dl);
+	};
+	IMP hook = imp_implementationWithBlock((id)(void *)observe);
+	if (hook) method_setImplementation(m, hook);
+	return hook != NULL;
+}
+
 static void
 native_layout_init(void)
 {
 	char args[4096];
 	size_t size = sizeof(args);
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !size || size > sizeof(args) || args[size - 1]) return;
+	int rate = scroll_rate_mode(args, getprogname());
+	if (rate) {
+		int armed = scroll_hook(rate);
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+		if (fd >= 0) {
+			dprintf(fd, "scroll-rate: Preferences mode=%d armed=%d\n", rate, armed);
+			close(fd);
+		}
+	}
 	int mode = statusbar_mode(args);
 	if (!mode) return;
 	int stui = hook_phone(mode, "STUIStatusBarVisualProvider_Phone",

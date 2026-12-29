@@ -74,6 +74,14 @@ checks their types, and leaves alone what is not as it expects.
 
 The libraries and the images are the same for every phone. These things are not:
 
+- **Settings scroll cadence on alioth (off by default).** With the matching `libhakios-statusbar.dylib`,
+  `scroll_rate=1` observes the scroll view's own smooth-scroll callbacks in Preferences. Each
+  `scroll-rate:` line covers eight calls, up to 48 lines. `in` encodes 48/60/80 requests as 4/6/8,
+  adaptive 120 as c, fixed 120 as a, a different reason as x and another range as ?. `dt` counts
+  120 Hz periods between target timestamps (x for a break). Verify that the calls are eligible
+  before comparing with `scroll_rate=2`. Only the latter requests a fixed 120 on the main 120 Hz
+  screen for the three lower adaptive ranges with the known scroll reason. `kept` means immediate
+  setter readback. Check actual pacing separately. Remove the option to undo the experiment.
 - **The status bar's shift:** `[screen] statusbar_leading_shift` of the board file, in points. `inj26.sh` runs
   `tools/boards.py gen` and compiles the generated `hakios_boards.h` into the library. The library finds its
   row at run time by the name in `/chosen/darwin-board`. So it knows the boards whose packages were present
