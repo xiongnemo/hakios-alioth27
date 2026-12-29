@@ -206,6 +206,7 @@ static BOOL verify(const struct plan *test)
 }
 
 #include "layers.h"
+#include "tile_load.h"
 #include "alpha_view.h"
 #include "prim_order.h"
 #include "winding.h"
@@ -217,6 +218,7 @@ int main(int argc, char **argv)
         BOOL layers = argc == 2 && strcmp(argv[1], "--layers") == 0;
         BOOL alphaView = argc == 2 && strcmp(argv[1], "--alpha-view") == 0;
         BOOL cover = argc == 2 && strcmp(argv[1], "--coverage") == 0;
+        if (argc == 2 && strcmp(argv[1], "--tile-load") == 0) return runTileLoad();
         BOOL order = argc == 2 && strcmp(argv[1], "--prim-order") == 0;
         BOOL winding = argc == 2 && strcmp(argv[1], "--winding") == 0;
         BOOL unorm = argc == 2 && strcmp(argv[1], "--winding-u8") == 0;
