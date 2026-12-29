@@ -9798,3 +9798,84 @@ TEST(five_pass_tile_markers_follow_conditional_blits_including_an_empty_screen) 
         CHECK(m.outerIdle >= 10u);
     }
 }
+
+// A complete 114/86 pass. Only the final draw decides whether the value
+// written to the second output has a consumer. The row function models
+// the primary result, not the fragment program or the invisible output.
+TEST(aux96_only_discards_unobserved_outputs_in_the_final_tile_stream) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr unsigned W = 1080, H = 2400;
+    for (unsigned mode = 0; mode < 10; ++mode) {
+        Rig r;
+        auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
+        auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.more[0].texture = b.get();
+        if (mode != 2) pass.more[1].texture = c.get();
+        pass.more[0].store = mode == 4 ? StoreAction::kStore : StoreAction::kDontCare;
+        pass.more[1].store = StoreAction::kDontCare;
+        pass.more[0].load = mode == 5 ? LoadAction::kClear : mode == 2 ? LoadAction::kLoad : LoadAction::kDontCare;
+        pass.more[1].load = LoadAction::kDontCare;
+        Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "aux_primary"};
+        Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "aux_pair"};
+        if (mode == 9) mrt.fs.fbRead = 1; // unspecified slot, no proof of the read set
+        const auto bytes = a->bytesPerRow() * H;
+        auto* pixels = static_cast<uint8_t*>(a->contents());
+        CHECK(pixels && bytes <= a->buffer()->length());
+        if (!pixels || bytes > a->buffer()->length()) return;
+        for (size_t i = 0; i < bytes; ++i) pixels[i] = uint8_t(i * 47 + i / 799);
+        std::vector<uint8_t> expected(pixels, pixels + bytes);
+        r.fake->setTestShadeRow([](uint8_t* row, uint32_t count, bool) {
+            for (; count; --count, row += 4) row[1] += 13;
+        }, true, true);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        cb->setGmemOff(mode == 6 ? 0x280u : 0x04000280u);
+        cb->setGmemBinning(mode != 2);
+        cb->setGmemAux(mode != 0);
+        cb->enableSubmitCost(2);
+        cb->setProfile(true);
+        const unsigned n = mode == 7 ? 59 : 114;
+        for (unsigned i = 0; i < n; ++i) {
+            Draw d = wholeDraw(6, W, H);
+            const Scissor s = i ? Scissor{(i*67)%913, (i*43)%2221, 167, 179} : Scissor{0,0,W,H};
+            d.scissor = s;
+            const bool late = mode == 3 && i+1 == n;
+            if (late) fb.fs.k.textures[0].fbTarget = 2;
+            CHECK(cb->draw((i < (mode == 8 ? 56u : n - 28) || late) ? fb : mrt, pass, d, {}, {}));
+            for (unsigned y = s.y; y < s.y+s.height; ++y)
+                for (unsigned x = s.x; x < s.x+s.width; ++x) expected[y*a->bytesPerRow()+x*4+1] += 13;
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        const auto stats = r.fake->stats();
+        const auto& m = cb->submitCost()->passes[0];
+        const bool changed = mode == 1 || mode == 2;
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(stats.faults, 0u);
+        if (stats.faults) std::printf("aux96 mode %u %s\n",mode,stats.lastFault.c_str());
+        // This auxiliary Clear is encoded in sysmem, even with the trial on.
+        CHECK_EQ(cb->counts().gmemPasses, mode == 5 ? 0u : 1u);
+        CHECK_EQ(cb->counts().tiles, changed ? 10u : mode == 5 ? 0u : 44u);
+        CHECK_EQ(unsigned(m.auxDropped), changed ? 2u : 0u);
+        if (mode != 3) CHECK_EQ(stats.lastDraw.mrtCount, changed ? 1u : 2u);
+        if (mode == 3) CHECK_EQ(unsigned(m.auxReads), 3u);
+        if (mode == 1) {
+            static bool found;
+            found = false;
+            std::atomic<unsigned> seen{0};
+            CHECK(cb->logFrameMap([](const char* line) {
+                if (std::strstr(line, "frP: aux q=") &&
+                    std::strstr(line, "p=0 write=3 read=1 discard=6 drop=2 tiles=44->10!")) found = true;
+            }, seen));
+            CHECK(found);
+        }
+        if (changed) {
+            CHECK_EQ(m.tileLoad,1u);
+            CHECK_EQ(m.tileStore,1u);
+            CHECK_EQ(stats.tileStores,10u);
+        }
+        CHECK(std::memcmp(expected.data(), pixels, bytes) == 0);
+    }
+}
