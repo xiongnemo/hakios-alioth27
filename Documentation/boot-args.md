@@ -241,7 +241,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `surf_clear` | surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) |
 | `surf_row` | surf_row=N: log up to 64 creators of IOSurfaces whose row is N bytes, for matching Metal imports by ID (default off). |
-| `surf_snapshot` | surf_snapshot=1 counts wrapped surface copies, 2 also preserves the published creation seed to skip the first redundant copy. |
+| `surf_snapshot` | surf_snapshot=1 counts surface paths and client snapshot copies, 2 also preserves the creation seed to skip the first redundant copy. |
 | `surftrace` | surftrace=N: log the first N surfaces created (default 24). |
 | `surftrace_of` | surftrace_of=NAME: only the surfaces made by programs whose name begins with NAME count for surftrace (then up to N of theirs), and what becomes of them is said as well: the ports made for them and who looks them up from a port (another program, which shows it: the window server for a layer). |
 

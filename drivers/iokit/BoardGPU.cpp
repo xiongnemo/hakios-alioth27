@@ -48,6 +48,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
 #include "MiniIOSurface.h"
 #include "GPUCost.h"
+#include "SurfaceSnapshot.h"
 #include "GPUHost.h"
 #include <vm/vm_kern_xnu.h>             /* kmem_alloc for the allocation diagnostic (gemNew) */
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
@@ -1835,6 +1836,7 @@ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
 		b->map = map;
 		b->kernel = (uint8_t *) map->getVirtualAddress() + span.from;
 		b->flushSize = request->bytes;
+		MiniIOSurface::snapshotPath(SNAP_MAP_HOST, request->bytes);
 		b->seen = true;                 /* the program writes it whenever it likes: pushed out for every submission */
 	}
 	IOLockUnlock(gGPULock);
@@ -1845,6 +1847,15 @@ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
 		return kIOReturnNoMemory;
 	}
 	return kIOReturnSuccess;
+}
+
+/* Record success while the request still holds the surface. A second
+ * take on the same connection returns the first handle unchanged. */
+static inline void
+gpuSurfacePath(MiniIOSurface *s, enum snapshot_action action, bool copy = false)
+{
+	MiniIOSurface::snapshotPath(snapshot_path_for(action, s->client != NULL, s->scanoutPhys != 0,
+	    s->snapshot != NULL, copy), s->info.allocSize);
 }
 
 /*
@@ -1867,11 +1878,14 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		return kIOReturnNotFound;
 	}
 	if (s->client != NULL) {
-		return clientSurfaceBuffer(s, request, began);
+		IOReturn result = clientSurfaceBuffer(s, request, began);
+		if (result != kIOReturnSuccess) MiniIOSurface::snapshotPath(SNAP_FAIL_MAP, 0);
+		return result;
 	}
 	size = round_page_64(s->info.allocSize);
 	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
 	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
+		MiniIOSurface::snapshotPath(SNAP_FAIL_MAP, 0);
 		OSSafeReleaseNULL(memory);
 		MiniIOSurfaceDrop(s);
 		return kIOReturnNoMemory;
@@ -1892,6 +1906,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	request->planes = s->info.planeCount;
 	if (request->handle == kHakiosDescribe) {
 		request->handle = 0;
+		gpuSurfacePath(s, SNAP_DESCRIBE);
 		memory->release();
 		MiniIOSurfaceDrop(s);
 		return kIOReturnSuccess;
@@ -1906,6 +1921,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		}
 	}
 	if (b != NULL) {
+		gpuSurfacePath(s, SNAP_RETAIN);
 		memory->release();
 		MiniIOSurfaceDrop(s);
 	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size, false, &pinned)) != NULL) {
@@ -1913,7 +1929,10 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		b->kernel = s->kbase + PAGE_SIZE;
 		b->flushSize = size;
 		b->surface = s;
+		gpuSurfacePath(s, SNAP_MAP);
 		gGPUStat.surfaces++;
+	} else {
+		MiniIOSurface::snapshotPath(SNAP_FAIL_MAP, 0);
 	}
 	if (pinned) s->retain();  /* keep the surface owner too if rollback could not flush this mapping */
 	gGPUStat.taking += mach_absolute_time() - began;
@@ -1963,6 +1982,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 	request->planes = s->info.planeCount;
 	if (request->handle == kHakiosDescribe) {
 		request->handle = 0;
+		gpuSurfacePath(s, SNAP_DESCRIBE);
 		MiniIOSurfaceDrop(s);
 		return kIOReturnSuccess;
 	}
@@ -1976,6 +1996,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 		}
 	}
 	if (b != NULL) {
+		gpuSurfacePath(s, SNAP_RETAIN);
 		MiniIOSurfaceDrop(s);
 	} else if (gGPUClientSnapshot && s->snapshot != NULL) {
 		/* the copy made with the surface (MiniIOSurface.h `snapshot`), again if its maker has written it since */
@@ -1992,6 +2013,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 			b->kernel = (uint8_t *) copy->getBytesNoCopy();
 			b->surface = s;
 			b->seed = s->snapshotSeed;
+			gpuSurfacePath(s, SNAP_MAP, true);
 			gGPUStat.surfaces++;
 		}
 	} else if (gGPUClientSnapshot && s->kpixels != NULL) {
@@ -2017,6 +2039,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 				b->memory = copy;
 				b->kernel = (uint8_t *) copy->getBytesNoCopy();
 				b->surface = s;
+				gpuSurfacePath(s, SNAP_MAP, true);
 				gGPUStat.surfaces++;
 			} else {
 				copy->release();
@@ -2031,6 +2054,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 		b->kernel = s->kpixels;
 		b->flushSize = length;
 		b->surface = s;
+		gpuSurfacePath(s, SNAP_MAP);
 		gGPUStat.surfaces++;
 	}
 	if (pinned) s->retain();  /* keep the surface owner too if rollback could not flush this mapping */
@@ -2101,6 +2125,7 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 		b->kernel = NULL;
 		b->client = true;
 		b->seen = true;
+		MiniIOSurface::snapshotPath(SNAP_MAP_USER, request->size);
 		gGPUStat.surfaces++;
 	}
 	gGPUStat.taking += mach_absolute_time() - began;

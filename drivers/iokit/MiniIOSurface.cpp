@@ -5,7 +5,7 @@
  * followed by the pixels. Every client that knows a surface has the whole of it mapped once.
  * Surfaces travel between processes as Mach send rights (IOSurfaceSendRight) or by number.
  *
- * What is not here: child surfaces, wrapping of client memory, purgeability (what is marked
+ * What is not here: child surfaces, wrapping disjoint client ranges, purgeability (what is marked
  * volatile is only counted: MiniIOSurfaceVolatile()), compression, notifications. Calls that are
  * not implemented are logged once and refused.
  */
@@ -135,7 +135,7 @@ static uint64_t         gSurfaceLogged[2];                      /* selectors alr
 static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 24);
 /* surf_row=N: log up to 64 creators of IOSurfaces whose row is N bytes, for matching Metal imports by ID (default off). */
 static TUNABLE(uint32_t, gSurfaceRow, "surf_row", 0);
-/* surf_snapshot=1 counts wrapped surface copies, 2 also preserves the published creation seed to skip the first redundant copy. Default off. */
+/* surf_snapshot=1 counts surface paths and client snapshot copies, 2 also preserves the creation seed to skip the first redundant copy. Default off. */
 static TUNABLE(uint32_t, gSurfaceSnapshot, "surf_snapshot", 0);
 /* Boot totals at GPU shutdown. Creation can run on a different CPU from
  * import. Do not count page padding in the descriptor or cache maintenance. */
@@ -161,6 +161,25 @@ MiniIOSurface::snapshotFallback(uint64_t bytes)
 	snapshotRecord(SNAP_NO_STORAGE, bytes);
 }
 
+/* Keep the original seven copy counters comparable across boots. Path
+ * bytes count the logical allocation observed at each event. They may
+ * name the same pages many times. Emit only at the existing stop point. */
+static const char *const pathNames[] = {
+	"made-normal", "made-scan", "made-client", "made-bare",
+	"describe-normal", "describe-client", "retain-normal", "retain-client",
+	"map-normal", "map-scan", "map-snapshot", "map-copy", "map-client",
+	"map-user", "map-host", "bad-address", "ranges",
+	"selector-six", "selector-seven", "fail-create", "fail-client", "fail-map"
+};
+static_assert(sizeof(pathNames) / sizeof(pathNames[0]) == SNAP_PATH_COUNT, "route labels");
+static struct snapshot_count pathStats[SNAP_PATH_COUNT];
+
+void
+MiniIOSurface::snapshotPath(unsigned path, uint64_t bytes)
+{
+	snapshot_path_add(gSurfaceSnapshot, pathStats, path, bytes);
+}
+
 void
 MiniIOSurface::snapshotReport(void)
 {
@@ -169,6 +188,11 @@ MiniIOSurface::snapshotReport(void)
 		IOLog("surf-snap: mode=%u total=%s count=%llu bytes=%llu\n", gSurfaceSnapshot, snapshotNames[i],
 		    __atomic_load_n(&snapshotStats[i].count, __ATOMIC_RELAXED),
 		    __atomic_load_n(&snapshotStats[i].bytes, __ATOMIC_RELAXED));
+	}
+	for (unsigned i = 0; i < SNAP_PATH_COUNT; ++i) {
+		IOLog("surf-snap: mode=%u path=%s count=%llu bytes=%llu!\n", gSurfaceSnapshot, pathNames[i],
+		    __atomic_load_n(&pathStats[i].count, __ATOMIC_RELAXED),
+		    __atomic_load_n(&pathStats[i].bytes, __ATOMIC_RELAXED));
 	}
 }
 
@@ -1123,6 +1147,8 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
 	IOLockUnlock(gSurfaceLock);
 
+	MiniIOSurface::snapshotPath(snapshot_path_for(SNAP_PUBLISH, s->client != NULL,
+	    s->scanoutPhys != 0, s->snapshot != NULL, false), alloc);
 	if (gSurfaceRow && bpr == gSurfaceRow && bpr <= MINISURF_MAX_BYTES_PER_ROW) {
 		static SInt32 told;
 
@@ -1899,6 +1925,12 @@ IOSurfaceRootUserClient::methodCreate(IOExternalMethodArguments * args)
 	uint64_t made_at = mach_absolute_time();
 	s = surfaceCreate(props, &ret);
 	made_at = mach_absolute_time() - made_at;
+	if (snapshot_traced(gSurfaceSnapshot)) {
+		OSObject *address = props->getObject("IOSurfaceAddress");
+		if (props->getObject("IOSurfaceAddressRanges")) MiniIOSurface::snapshotPath(SNAP_RANGES, 0);
+		if (address && !OSDynamicCast(OSNumber, address)) MiniIOSurface::snapshotPath(SNAP_BAD_ADDRESS, 0);
+		if (!s) MiniIOSurface::snapshotPath(address ? SNAP_FAIL_CLIENT : SNAP_FAIL_CREATE, 0);
+	}
 	if (s == NULL) {
 		IOLog("MiniIOSurface: create failed 0x%x: %ux%u format 0x%x alloc %u\n", ret,
 		    dictNumber(props, "IOSurfaceWidth", 0), dictNumber(props, "IOSurfaceHeight", 0),
@@ -2640,6 +2672,10 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 		break;
 	}
 
+	/* These selector names date to 16.5. Count only their numbers here.
+	 * They still take the same unsupported path as before. */
+	if (selector == kSurfaceMethodWrapClientImage) MiniIOSurface::snapshotPath(SNAP_UNSUPPORTED_IMAGE, 0);
+	if (selector == kSurfaceMethodWrapClientMemory) MiniIOSurface::snapshotPath(SNAP_UNSUPPORTED_MEMORY, 0);
 	if (selector < 128 && !(gSurfaceLogged[selector / 64] & (1ULL << (selector % 64)))) {
 		gSurfaceLogged[selector / 64] |= 1ULL << (selector % 64);
 		IOLog("MiniIOSurface: selector %u not implemented (scalars %u in, %u out; structure %u in, %u out)\n", selector,

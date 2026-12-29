@@ -48,10 +48,51 @@ snapshots(void)
 	assert(snapshot_published_seed(2, 3, 9) == 9);
 }
 
+/* Most imports are direct. They must be visible even if no client ever
+ * wraps its own pages. A description and another take are not new maps. */
+static void
+snapshot_paths(void)
+{
+	for (unsigned mode = 0; mode <= 3; ++mode) {
+		struct snapshot_count count[SNAP_PATH_COUNT] = {0};
+		for (unsigned client = 0; client <= 1; ++client) {
+			const bool c = client != 0;
+			snapshot_path_add(mode, count, snapshot_path_for(SNAP_PUBLISH, c, false, c, false), 16384);
+			snapshot_path_add(mode, count, snapshot_path_for(SNAP_DESCRIBE, c, false, c, false), 16384);
+			snapshot_path_add(mode, count, snapshot_path_for(SNAP_MAP, c, false, c, c), 16384);
+			snapshot_path_add(mode, count, snapshot_path_for(SNAP_RETAIN, c, false, c, false), 16384);
+		}
+		snapshot_path_add(mode, count, snapshot_path_for(SNAP_PUBLISH, false, true, false, false), 10444800);
+		snapshot_path_add(mode, count, snapshot_path_for(SNAP_MAP, false, true, false, false), 10444800);
+		snapshot_path_add(mode, count, SNAP_MAP_USER, 4096);
+		snapshot_path_add(mode, count, SNAP_MAP_HOST, 4096);
+		snapshot_path_add(mode, count, ~0u, 1);
+		unsigned n = mode == 1 || mode == 2;
+		uint64_t events = 0;
+		for (unsigned i = 0; i < SNAP_PATH_COUNT; ++i) events += count[i].count;
+		assert(events == n * 12);
+		assert(count[SNAP_MADE_NORMAL].count == n && count[SNAP_MADE_CLIENT].count == n);
+		assert(count[SNAP_MADE_SCAN].count == n && count[SNAP_MAP_SCAN].bytes == n * 10444800);
+		assert(count[SNAP_MAP_NORMAL].count == n && count[SNAP_MAP_NORMAL].bytes == n * 16384);
+		assert(count[SNAP_MAP_SNAPSHOT].count == n && count[SNAP_MAP_SNAPSHOT].bytes == n * 16384);
+		assert(count[SNAP_DESCRIBE_NORMAL].count == n && count[SNAP_DESCRIBE_CLIENT].count == n);
+		assert(count[SNAP_RETAIN_NORMAL].count == n && count[SNAP_RETAIN_CLIENT].count == n);
+		assert(count[SNAP_MAP_HOST].count == n && count[SNAP_MAP_USER].count == n);
+		assert(!count[SNAP_MAP_COPY].count && !count[SNAP_MAP_CLIENT].count);
+	}
+	assert(snapshot_path_for(SNAP_PUBLISH, true, false, false, false) == SNAP_MADE_BARE);
+	assert(snapshot_path_for(SNAP_MAP, true, false, false, true) == SNAP_MAP_COPY);
+	assert(snapshot_path_for(SNAP_MAP, true, false, false, false) == SNAP_MAP_CLIENT);
+	assert(snapshot_path_for(SNAP_MAP, true, false, true, false) == SNAP_MAP_CLIENT);
+	assert(snapshot_path_for(SNAP_MAP, false, false, false, true) == SNAP_MAP_NORMAL);
+	puts("Snapshot creation, description, import, retention and bypass routes OK");
+}
+
 int
 main(void)
 {
 	snapshots();
+	snapshot_paths();
 	struct gpu_cost_ranges r = {0};
 	gpu_cost_page(&r, 8, true);
 	gpu_cost_page(&r, 9, false);
