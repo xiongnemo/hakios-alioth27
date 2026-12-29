@@ -767,6 +767,7 @@ void arcturus_engine_cb_set_gmem_native(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_grid(arcturus_engine_cb *cb, int on);
 unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb *cb);
 /* Try system memory for a short native pass with one fetching draw. */
+void arcturus_engine_cb_set_gmem_prefix(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb *cb, int on);
 /* Independent 30-bin shape trial. Counts bound draw/bin intersections before visibility culling. */
 void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb *cb, int on);

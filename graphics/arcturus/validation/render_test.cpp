@@ -9985,3 +9985,68 @@ TEST(single_fetch_route_checks_the_closed_pass_and_all_bgra_bytes) {
         CHECK(!memcmp(expected.data(),pixels,bytes));
     }
 }
+
+// The first fetch can be invisible in a bin. The next visible non-fetch
+// must still pick up the ordered group. Keep the transition outside the
+// draw-state groups so its barrier also covers a skipped first reader.
+TEST(gmem_prefix_only_relaxes_the_draws_before_the_first_reader) {
+    using namespace a6xx;
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "prefix_reader"};
+    for (unsigned kind = 0; kind < 5; ++kind) {
+        const bool grouped = kind == 1 || kind == 2, skip = kind == 2;
+        const bool sys = kind == 3, other = kind == 4;
+        const unsigned w = grouped ? 1080 : 64, h = grouped ? 2400 : 64;
+        for (unsigned mask : {0u, 1u, 0x24u}) {
+            FakeGpu::Stats before{};
+            for (bool on : {false, true}) {
+                Rig r;
+                auto a = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+                RenderPass pass;
+                pass.color0 = a.get();
+                pass.load = LoadAction::kLoad;
+                if (skip) r.fake->setSkipInTiles(1u << 2);
+                auto cb = r.queue->commandBuffer();
+                cb->setSyncProg(false);
+                cb->setGmemOff(other ? 0x04000200u : 0x04000280u);
+                cb->setGmemBinning(grouped);
+                if (sys) cb->setGmem(false);
+                if (on) cb->setGmemPrefix(true);
+                cb->enableSubmitCost(2);
+                cb->setProfile(true);
+                for (unsigned i = 0; i < 8; ++i)
+                    CHECK(cb->draw((mask >> i) & 1 ? fb : flatProgram(), pass, wholeDraw(6, w, h), {}, {}));
+                cb->commit();
+                cb->waitUntilCompleted();
+                CHECK(cb->status() == CommandBuffer::kCompleted);
+                const unsigned tiles = cb->counts().tiles;
+                CHECK_EQ(cb->counts().gmemPasses, sys ? 0u : 1u);
+                CHECK_EQ(cb->counts().binnedPasses, grouped ? 1u : 0u);
+                const unsigned leading = on && !sys && !other ? (mask ? __builtin_ctz(mask) : 8u) : 0u;
+                CHECK_EQ(cb->submitCost()->passes[0].prefixDraws, leading);
+                const auto stats = r.fake->stats();
+                CHECK_EQ(stats.faults, 0u);
+                if (!on) before = stats;
+                const unsigned extra = leading && mask ? tiles + unsigned(grouped) : 0u;
+                CHECK_EQ(stats.invalidates, before.invalidates + extra);
+                CHECK_EQ(stats.waitsForIdle, before.waitsForIdle + extra);
+                auto seen = r.fake->drawsSeen();
+                CHECK_EQ(seen.size(), tiles * (skip ? 7u : 8u));
+                if (sys) CHECK_EQ(stats.draws, 8u);
+                for (unsigned j = 0; j < seen.size(); ++j) {
+                    unsigned i = j % (skip ? 7u : 8u);
+                    if (skip && i >= 2) ++i;
+                    const bool read = (mask >> i) & 1;
+                    const auto mode = (other ? read : i >= leading) ? FLUSH_PER_OVERLAP : NO_FLUSH;
+                    if (leading && i) {
+                        const bool transition = mask && i >= leading && seen[j - 1].draw < leading;
+                        CHECK_EQ(seen[j].waits - seen[j - 1].waits, unsigned(transition));
+                        CHECK_EQ(seen[j].invalidates - seen[j - 1].invalidates, unsigned(transition));
+                    }
+                    const auto sc = seen[j].regs.at(REG_A6XX_GRAS_SC_CNTL);
+                    CHECK_EQ(sc, A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(mode));
+                }
+            }
+        }
+    }
+}

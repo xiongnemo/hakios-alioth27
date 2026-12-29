@@ -1680,6 +1680,11 @@ unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb* cb) {
     return cb->cb->gridChanges();
 }
 
+void arcturus_engine_cb_set_gmem_prefix(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemPrefix(on != 0); });
+    cb->cb->setGmemPrefix(on != 0);
+}
+
 void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemSingle(on != 0); });
     cb->cb->setGmemSingle(on != 0);
