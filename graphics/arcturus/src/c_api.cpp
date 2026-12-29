@@ -1620,6 +1620,21 @@ void arcturus_engine_cb_set_perf_counters(arcturus_engine_cb* cb) {
     cb->cb->setPerfCounters();
 }
 
+unsigned arcturus_engine_override_registers(const char* text) {
+    pm4::overrideCount = 0;
+    while (text != nullptr && *text && pm4::overrideCount < pm4::kMaxOverrides) {
+        char* end = nullptr;
+        const unsigned long r = strtoul(text, &end, 16);
+        if (end == text || *end != ':' || r > 0x3ffff) break;
+        const char* v = end + 1;
+        const unsigned long value = strtoul(v, &end, 16);
+        if (end == v) break;
+        pm4::overrides[pm4::overrideCount++] = {uint32_t(r), uint32_t(value)};
+        text = *end == ',' ? end + 1 : nullptr;
+    }
+    return pm4::overrideCount;
+}
+
 int arcturus_engine_cb_perf_counters(arcturus_engine_cb* cb, char* out, unsigned cap) {
     syncOne(cb);
     const std::vector<uint64_t> v = cb->cb->perfCounters();

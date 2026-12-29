@@ -16,6 +16,7 @@
 #include <map>
 #include <vector>
 
+#include "arcturus-engine/arcturus_engine.h"
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/compiler.hpp"
@@ -8268,6 +8269,22 @@ TEST(perf_counters_bracket_the_buffer_and_cost_nothing_when_off) {
             CHECK(CommandBuffer::kPerfCounters[i].value != CommandBuffer::kPerfCounters[j].value);
         }
     }
+}
+
+// arcturus_engine_override_registers: a value given wins wherever the engine writes that register; bad text is not taken
+TEST(register_overrides_replace_what_the_engine_writes) {
+    CHECK_EQ(arcturus_engine_override_registers("8000:1234,8001:ffffffff"), 2u);
+    pm4::Stream s;
+    const uint32_t v[3] = {7, 8, 9};
+    s.registers(0x8000, v, 3);
+    CHECK_EQ(s.words()[1], 0x1234u);
+    CHECK_EQ(s.words()[2], 0xffffffffu);
+    CHECK_EQ(s.words()[3], 9u);
+    CHECK_EQ(arcturus_engine_override_registers("80zz"), 0u);
+    CHECK_EQ(arcturus_engine_override_registers(nullptr), 0u);
+    pm4::Stream t;
+    t.registers(0x8000, v, 3);
+    CHECK_EQ(t.words()[1], 7u);
 }
 
 // sync_prog (CommandBuffer::setSyncProg): a wait for idle before a pass's first draw and before each draw whose

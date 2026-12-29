@@ -4162,6 +4162,13 @@ hm_perfctr_on(void)
 
 		on = name != NULL && *name && hm_boot_arg_value("metal_perfctr=", list, sizeof(list)) && strcmp(list, name) == 0;
 		if (on) hm_print("metal_perfctr: counters round every command buffer of %s\n", name);
+		/* (metal_regs=REG:VALUE,...: the same test program tries register values, from its own ARC_ARGS alone) */
+		char regs[400] = "";
+		const char *own = getenv("ARC_ARGS");
+		if (on && strcmp(name, "ArcFetch") == 0 && own != NULL && strstr(own, "metal_regs=") != NULL &&
+		    hm_boot_arg_value("metal_regs=", regs, sizeof(regs))) {
+			hm_print("metal_regs: %u taken of %s\n", arcturus_engine_override_registers(regs), regs);
+		}
 	});
 	return on;
 }

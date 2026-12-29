@@ -743,6 +743,9 @@ void arcturus_engine_cb_set_profile(arcturus_engine_cb *cb, int on);
 /* the GPU's performance counters round CB (CommandBuffer::setPerfCounters, before anything is recorded, after
  * set_profile) and, once it has completed, one line of text "us=T NAME=N ..." into OUT; its length, 0 when there is none */
 void arcturus_engine_cb_set_perf_counters(arcturus_engine_cb *cb);
+/* "REG:VALUE,..." in hexadecimal: those registers get these values in every stream of the process from now on (a
+ * measuring program's; before any command buffer is made). The number taken. */
+unsigned arcturus_engine_override_registers(const char *text);
 int arcturus_engine_cb_perf_counters(arcturus_engine_cb *cb, char *out, unsigned cap);
 void arcturus_engine_cb_enable_submit_cost(arcturus_engine_cb *cb);
 void arcturus_engine_cb_enable_window_cost(arcturus_engine_cb *cb, unsigned window);

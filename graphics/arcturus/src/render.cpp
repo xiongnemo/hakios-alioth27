@@ -1335,6 +1335,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         for (const RegWrite& w : kStaticStateTail) reg(stream, w.reg, w.value);
+        for (unsigned i = 0; i < pm4::overrideCount; i++) reg(stream, pm4::overrides[i].reg, pm4::overrides[i].value);
         // a chip with the early preamble (the A650: a6xx.hpp kHasEarlyPreamble) ends the static state with SP_FS_CTRL_REG0
         // 0, so that an FS preamble another process left there is not run for a draw the visibility skips (fd6_emit.cc:
         // 1066-1081, tu_cmd_buffer.cc:1484-1501). Not held in the shadow: the next draw writes its own. (A quick batch start

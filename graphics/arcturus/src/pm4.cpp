@@ -74,6 +74,9 @@ void Stream::registers(uint32_t reg, const uint32_t* values, uint32_t count) {
     while (count > 0) {
         uint32_t n = count < kMaxType4Count ? count : kMaxType4Count;
         append(words_, type4(reg, n), values, n);
+        if (__builtin_expect(overrideCount != 0, 0)) {
+            for (uint32_t i = 0; i < n; i++) words_[words_.size() - n + i] = overridden(reg + i, values[i]);
+        }
         reg += n;
         values += n;
         count -= n;
