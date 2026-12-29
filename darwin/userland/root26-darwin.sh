@@ -10,6 +10,7 @@
 # Writes $IOS/root26-darwin.apfs, $IOS/jobs26, $OBJ/stage0 (the system image's /sbin/launchd) and $IOS/flashboot.apfs
 # (the RAM part of a boot whose system image is on the flash).
 # JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
+# ACTION_MARKS=1: timestamp gestures and the export in a foreground RC_JOBS tour.
 # APPCHECK=1 includes a read-only registry metadata probe. It is never run automatically.
 # INSTALL27_SOURCE=PATH adds one private, unchanged app to the 24B119 test kit.
 # RC_JOBS=darwin/userland/rc.jobs.install27 runs its opt-in, one-shot OS install check.
@@ -697,6 +698,10 @@ fi
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
 { echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+if [ "${ACTION_MARKS:-0}" = 1 ]; then
+	python3 -IB "$RN/tools/mark_actions.py" "$T/etc/rc.jobs" "$T/etc/rc.jobs.timed"
+	mv "$T/etc/rc.jobs.timed" "$T/etc/rc.jobs"
+fi
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.
