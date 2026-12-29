@@ -236,7 +236,7 @@ public:
     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
-    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
+    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0; };   // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     const Counts& counts() const { return counts_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
     // of each pass and after its tail -- whose wait for idle makes the end the end -- for the first kMaxProfiled passes:
@@ -409,6 +409,13 @@ public:
     // Keep raster ordering from the first colour fetch through the end of a pass.
     void setGmemPrefix(bool on) { gmemPrefix_ = on; }
     void setGmemSingle(bool on) { gmemSingle_ = on; }
+    // A pass in tiles stays open while passes that do not meet it are recorded, and takes the draws of the next pass into
+    // the same attachments: one load and one store of the target where there were two. They run before it then, so none of
+    // them may read or draw what it draws into, nor draw into what it read (CommandBuffer::meets); a copy, a dispatch, a
+    // clear, a device buffer's write or the commit ends it first, as before. CoreAnimation draws the screen in some five
+    // passes a frame, small blurs between them, and an uncompressed 1080 x 2400 surface loads and stores in about 1 ms on
+    // the A650. Off by default.
+    void setPassMerge(bool on) { passMerge_ = on; }
     struct ScrollStats {
         unsigned changed = 0, rejected = 0;
         uint64_t strips = 0, compact = 0;
@@ -543,7 +550,7 @@ private:
     // the counter into stamp slot SLOT (two a pass: start, end), when profiling and there is room
     void stamp(uint32_t slot);
     void stampStart(PassKind kind, uint32_t width, uint32_t height);
-    void stampEnd();
+    void stampEnd(size_t pass = ~size_t(0));   // (PASS: that one of the profiled, not the last)
     uint32_t skipped_ = 0;
     std::string lastSkipped_;
     // dispatch and dispatchIndirect: GROUPS, or (GROUPS null) the counts at OFFSET of ARGS
@@ -662,6 +669,13 @@ private:
         // write and read (a framebuffer fetch), as masks -- what closePass tiles, loads and stores
         uint32_t area[4] = {~0u, ~0u, 0, 0};
         uint64_t covered = 0;      // ...and the sum of theirs, in pixels (kTileLayers)
+        // (setPassMerge) left open once while other passes were recorded, and how many; the memory its draws read; its
+        // attachments, held until it is written out: its encoder may be gone by then
+        bool parked = false;
+        bool pinned = false;       // (it has a query, an indirect draw or patches: never left open)
+        uint32_t passed = 0;
+        std::vector<std::pair<const Buffer*, uint32_t>> reads;
+        std::vector<std::shared_ptr<const Texture>> held;
         uint32_t written = 0, read = 0;
         // closed for a draw the tiles cannot replay, and the same pass going on in sysmem after it: what the tiles wrote
         // is stored whatever the store action, as the rest of the pass draws on over it (a DontCare or memoryless
@@ -748,6 +762,13 @@ private:
     std::unique_ptr<OpenPass> takePass();
     void retirePass();
     std::unique_ptr<OpenPass> sparePass_;
+    // (setPassMerge) the pass left open while others are recorded, and whether a pass meets one: shares memory with it so
+    // that their order matters. PARK: OPEN_ becomes it, unless it cannot wait.
+    static constexpr uint32_t kMostPassed = 6;
+    bool passMerge_ = false;
+    std::unique_ptr<OpenPass> parked_;
+    static bool meets(const OpenPass& p, const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs);
+    bool park(const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs);
     void useAttachments(const RenderPass& pass);
     std::unique_ptr<OpenPass> open_;
     // A piece of a larger buffer, for a draw's or a dispatch's table and a program's words. A buffer of its own for each

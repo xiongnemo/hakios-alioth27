@@ -4214,18 +4214,48 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // attachments are the same textures, it asks for no Clear (a Clear begins a pass), and the options are the same.
     // (the same level and slice of each: a draw into another face of the cube, or another layer of the depth array, is
     // another pass, whose attachments are other memory)
-    bool joins = open_ != nullptr && open_->pass.color0 == pass.color0 && open_->pass.level == pass.level && open_->pass.slice == pass.slice &&
-                 open_->pass.depth == pass.depth && open_->pass.depthLevel == pass.depthLevel && open_->pass.depthSlice == pass.depthSlice &&
-                 open_->pass.stencil == pass.stencil && !(pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) &&
-                 pass.load != LoadAction::kClear &&
-                 !(pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) && pass.store == open_->pass.store &&
-                 pass.depthStore == open_->pass.depthStore && pass.resolve == open_->pass.resolve && pass.resolveLevel == open_->pass.resolveLevel &&
-                 std::memcmp(&open_->options, &options, sizeof options) == 0;
-    for (uint32_t i = 0; joins && i < kMaxColorOutputs - 1; i++) {
-        // (the attachments past 0 the same textures and stores, none asking for a Clear: the same pass)
-        const ColorAttachment &a = pass.more[i], &b = open_->pass.more[i];
-        joins = a.texture == b.texture && a.level == b.level && a.slice == b.slice && a.store == b.store && a.resolve == b.resolve &&
-                a.resolveLevel == b.resolveLevel && (a.texture == nullptr || a.load != LoadAction::kClear);
+    const auto same = [&](const OpenPass& o) {
+        bool is = o.pass.color0 == pass.color0 && o.pass.level == pass.level && o.pass.slice == pass.slice &&
+                  o.pass.depth == pass.depth && o.pass.depthLevel == pass.depthLevel && o.pass.depthSlice == pass.depthSlice &&
+                  o.pass.stencil == pass.stencil && !(pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) &&
+                  pass.load != LoadAction::kClear &&
+                  !(pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) && pass.store == o.pass.store &&
+                  pass.depthStore == o.pass.depthStore && pass.resolve == o.pass.resolve && pass.resolveLevel == o.pass.resolveLevel &&
+                  std::memcmp(&o.options, &options, sizeof options) == 0;
+        for (uint32_t i = 0; is && i < kMaxColorOutputs - 1; i++) {
+            // (the attachments past 0 the same textures and stores, none asking for a Clear: the same pass)
+            const ColorAttachment &a = pass.more[i], &b = o.pass.more[i];
+            is = a.texture == b.texture && a.level == b.level && a.slice == b.slice && a.store == b.store && a.resolve == b.resolve &&
+                 a.resolveLevel == b.resolveLevel && (a.texture == nullptr || a.load != LoadAction::kClear);
+        }
+        return is;
+    };
+    bool joins = open_ != nullptr && same(*open_);
+    if (parked_ != nullptr) {
+        // (setPassMerge) back to the pass left open: what came between goes onto the stream before it. A draw that meets
+        // it has it written out first; one in the middle of a pass ends that pass there, what it drew stored, and goes on
+        // in another that loads it.
+        if (!joins && same(*parked_)) {
+            if (open_ != nullptr) closePass();
+            open_ = std::move(parked_);
+            joins = true;
+            counts_.mergedPasses++;
+        } else if ((!joins && parked_->passed >= kMostPassed) || meets(*parked_, pass, program, d, *vsb, *fsb)) {
+            if (open_ != nullptr) {
+                open_->goesOn = joins;
+                closePass();
+            }
+            open_ = std::move(parked_);
+            closePass();
+            if (joins) {
+                RenderPass rest = pass;
+                if (rest.load == LoadAction::kDontCare) rest.load = LoadAction::kLoad;
+                for (ColorAttachment& a : rest.more) {
+                    if (a.load == LoadAction::kDontCare) a.load = LoadAction::kLoad;
+                }
+                return draw(program, rest, input, vsBindings, fsBindings, options);
+            }
+        }
     }
     // GMEM is decided as a pass opens, before its first draw is encoded (a draw in a tile is encoded for the tile:
     // encodeInPass). A draw a tile cannot replay ends a GMEM pass and opens a sysmem one of its own.
@@ -4305,13 +4335,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
     }
-    if (joins && dirtyHit) {
+    if (joins && dirtyHit && !open_->parked) {   // (a pass left open has the flush before its tiles: closePass)
         gmemWhy_ = "flushing deferred CCU writes for sampled or loaded target";
         closePass(true);
         joins = false;
-    } else if (!joins) {
+    } else if (!joins && !park(pass, program, d, *vsb, *fsb)) {
         closePass();
     }
+    if (!joins && parked_ != nullptr) parked_->passed++;
     render::GmemPlan plan;
     bool gmem = false, dual = false, promoted = false, tunedChoice = false;
     uint32_t heavyPeak = 0;
@@ -4691,6 +4722,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
         open_ = takePass();
         open_->pass = pass;
+        if (passMerge_) {
+            for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+                const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
+                if (t != nullptr) open_->held.push_back(t->weak_from_this().lock());
+            }
+        }
         open_->options = options;
         open_->table = passTable.gpuAddress();
         // (what was undefined as the pass opened, before its own writes make it defined: a Load of it loads nothing)
@@ -4812,6 +4849,16 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     open_->barriers += program.fs.fbRead != 0 && (!open_->gmem || !afterFetch) ? 1 : 0;
     open_->lastFetched = program.fs.fbRead != 0;
     open_->wroteSsbo = open_->wroteSsbo || program.vs.k.numSsbos != 0 || program.fs.k.numSsbos != 0;
+    if (passMerge_ && open_->gmem) {
+        for (const Bindings* b : {vsb, fsb}) {
+            for (const Texture* t : b->textures) {
+                if (t == nullptr) continue;
+                const std::pair<const Buffer*, uint32_t> memory{t->buffer().get(), t->surface()};
+                if (std::find(open_->reads.begin(), open_->reads.end(), memory) == open_->reads.end()) open_->reads.push_back(memory);
+            }
+        }
+        if (d.visibilityMode != 0 || d.indirect != nullptr || program.patch) open_->pinned = true;
+    }
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
     open_->draws++;
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
@@ -4907,7 +4954,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (timed) drawStamp(uint32_t(2 * (timedDraws_ - 1) + 1));
     counts_.draws++;
     if ((profile_ || tuning_) && !profiled_.empty()) {
-        auto& stats = profiled_.back();
+        auto& stats = open_->tuneIdx < profiled_.size() ? profiled_[open_->tuneIdx] : profiled_.back();
         stats.draws++;
         if (program.fetchRewrite) {
             stats.converted++;
@@ -5247,11 +5294,12 @@ void CommandBuffer::useAttachments(const RenderPass& pass) {
 // unsafe, and stamping each draw would serialize sysmem and replay per tile.
 void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vs, const Bindings& fs) {
     if (profiled_.empty() || passLogOverflow_) return;
-    const auto& p = profiled_.back();
+    const size_t at = open_->tuneIdx < profiled_.size() ? open_->tuneIdx : profiled_.size() - 1;
+    const auto& p = profiled_[at];
     if ((!logCost_ && p.draws >= (jobSummary_ ? 1u : 16u)) || (logWidth_ && p.width != logWidth_) || (logHeight_ && p.height != logHeight_)) return;
     uint32_t area[4];
     PassDraw entry{};
-    entry.pass = uint32_t(profiled_.size() - 1);
+    entry.pass = uint32_t(at);
     entry.index = p.draws;
     entry.fsWords = program.fs.k.numWords;
     entry.vertices = d.vertexCount;
@@ -5386,7 +5434,65 @@ bool CommandBuffer::append(CommandBuffer& other) {
     return true;
 }
 
+// (setPassMerge) whether PASS's draw D and the pass P, left open, touch the same memory so that their order matters
+bool CommandBuffer::meets(const OpenPass& p, const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs) {
+    if (render::writesDeviceBuffers(program) || d.visibilityMode != 0 || d.indirect != nullptr || program.patch) return true;
+    const auto one = [](const Buffer* a, uint32_t aSurface, const Buffer* b, uint32_t bSurface) {
+        return a == b || (aSurface != 0 && aSurface == bSurface);
+    };
+    const auto drawn = [&](const Buffer* b, uint32_t surface) {
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+            const Texture* t = i == 0 ? p.pass.color0 : p.pass.more[i - 1].texture;
+            if (t != nullptr && one(t->buffer().get(), t->surface(), b, surface)) return true;
+        }
+        return false;
+    };
+    const auto attached = [&](const Texture* t) {
+        if (t == nullptr) return false;
+        if (drawn(t->buffer().get(), t->surface())) return true;
+        for (const auto& [b, surface] : p.reads) {
+            if (one(b, surface, t->buffer().get(), t->surface())) return true;
+        }
+        return false;
+    };
+    if (attached(pass.depth) || attached(pass.stencil)) return true;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if (attached(i == 0 ? pass.color0 : pass.more[i - 1].texture) || attached(i == 0 ? pass.resolve : pass.more[i - 1].resolve)) return true;
+    }
+    for (const Bindings* b : {&vs, &fs}) {
+        for (const Texture* t : b->textures) {
+            if (t != nullptr && drawn(t->buffer().get(), t->surface())) return true;
+        }
+        for (const Binding& x : b->buffers) {
+            if (x.buffer != nullptr && drawn(x.buffer, 0)) return true;
+        }
+    }
+    return false;
+}
+
+// Whether the open pass may wait for the next one into its attachments while PASS's draw D is recorded: tiles alone, a large
+// target loaded or left undefined, nothing that another part of the stream depends on; then it is PARKED_.
+bool CommandBuffer::park(const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs) {
+    if (!passMerge_ || open_ == nullptr || parked_ != nullptr) return false;
+    const OpenPass& p = *open_;
+    if (!p.gmem || p.dual || p.single || p.goesOn || p.clears != 0 || p.wroteSsbo || p.bufferStores || p.pinned || p.plan.samples > 1 || p.pass.depth != nullptr ||
+        p.pass.stencil != nullptr || p.pass.color0 == nullptr || p.pass.color0->width() < 512 || p.pass.color0->height() < 512) return false;
+    for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+        if ((i == 0 ? p.pass.resolve : p.pass.more[i - 1].resolve) != nullptr) return false;
+        if ((i == 0 ? p.pass.load : p.pass.more[i - 1].load) == LoadAction::kClear) return false;
+    }
+    if (meets(p, pass, program, d, vs, fs)) return false;
+    open_->parked = true;
+    parked_ = std::move(open_);
+    return true;
+}
+
 void CommandBuffer::closePass(bool flushCache) {
+    if (flushCache && parked_ != nullptr) {
+        // (setPassMerge) what the caller records next comes after all of it: the pass left open last, the rest before it
+        if (open_ != nullptr) closePass();
+        open_ = std::move(parked_);
+    }
     if (open_ == nullptr) {
         if (flushCache && (!dirtyCcu_.empty() || needEndCcuFlush_)) {
             Piece tbl;
@@ -5413,9 +5519,11 @@ void CommandBuffer::closePass(bool flushCache) {
         open_->barriers = open_->fetches;   // sysmem orders each fetching draw
     }
     const uint32_t weight = gmemWeight(open_->draws, open_->fetches);
-    if ((profile_ || tuning_) && !profiled_.empty()) {
-        profiled_.back().fetches = open_->fetches;
-        profiled_.back().barriers = open_->barriers;
+    // (this pass's own: not the last, when others were recorded while it was left open)
+    PassTime* const profiled = (profile_ || tuning_) && !profiled_.empty() ? &profiled_[std::min(open_->tuneIdx, profiled_.size() - 1)] : nullptr;
+    if (profiled != nullptr) {
+        profiled->fetches = open_->fetches;
+        profiled->barriers = open_->barriers;
     }
     if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, weight);
     // (kTileLayers; not for a pass whose like is judged by its draws alone, metal_gmem_off's 8, nor under GMEM's own bisects)
@@ -5468,8 +5576,8 @@ void CommandBuffer::closePass(bool flushCache) {
                     p.sysmemWhy = "single native colour fetch";
                     p.tuneKey = 0;
                 }
-            } else if ((profile_ || tuning_) && !profiled_.empty()) {
-                profiled_.back().sysmemWhy = std::to_string(open_->draws) + " draws" +
+            } else if (profiled != nullptr) {
+                profiled->sysmemWhy = std::to_string(open_->draws) + " draws" +
                                              (open_->fetches ? " (" + std::to_string(open_->fetches) + " fetching, weighing " + std::to_string(weight) + ")" : "") +
                                              ", fewer than metal_gmem_draws=" + std::to_string(gmemMinDraws_);
             }
@@ -5516,6 +5624,26 @@ void CommandBuffer::closePass(bool flushCache) {
         }
         Piece ib;
         std::string why;
+        if (open_->parked) {
+            // Its head again: the passes recorded since it opened have set the registers, and the colour cache's place, as
+            // they needed them. What they drew goes to memory first, as before any pass in tiles.
+            Piece table;
+            pm4::Stream head;
+            if (!piece(render::kTableBytes, &table, &why, false) ||
+                !render::encodeBegin(head, open_->pass, table.gpuAddress(), table.contents(), &why, open_->options)) {
+                retirePass();
+                fail(std::string("a pass left open cannot begin again: ") + why);
+                return;
+            }
+            if (!dirtyCcu_.empty() || needEndCcuFlush_) {
+                render::flushCcu(stream_, table.gpuAddress(), false);
+                dirtyCcu_.clear();
+                needEndCcuFlush_ = false;
+            }
+            if (profiled != nullptr && open_->tuneIdx < profiled_.size()) stamp(uint32_t(2 * open_->tuneIdx));
+            appendStream(stream_, head);
+            open_->table = table.gpuAddress();
+        }
         const std::vector<uint32_t>& w = open_->bodies.words();
         if (!piece(4 * w.size(), &ib, &why)) {
             // (the draws were encoded for tiles: they cannot run in sysmem instead)
@@ -5647,12 +5775,12 @@ void CommandBuffer::closePass(bool flushCache) {
         if (vsc != 0) counts_.binnedPasses++;
         counts_.tiles += plan.tiles();
         if (open_->heavyPeak) heavyChanges_.push_back({open_->heavyPeak, open_->draws, open_->fetches, plan.tiles()});
-        if ((profile_ || tuning_) && !profiled_.empty()) {
-            profiled_.back().tiles = plan.tiles();
+        if (profiled != nullptr) {
+            profiled->tiles = plan.tiles();
             uint8_t attached = 0;
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) attached |= (i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture) != nullptr ? 1u << i : 0u;
-            profiled_.back().attached = attached;
-            profiled_.back().touched = uint8_t(open_->written | open_->read);
+            profiled->attached = attached;
+            profiled->touched = uint8_t(open_->written | open_->read);
         }
     }
     if (shaderResolve || (!open_->gmem && !flushCache && render::firstAttachment(open_->pass) &&
@@ -5691,7 +5819,7 @@ void CommandBuffer::closePass(bool flushCache) {
             needEndCcuFlush_ = false;
         }
     }
-    stampEnd();
+    stampEnd(open_->tuneIdx);
     // A pass drawn in sysmem has its samples in memory: its resolves are the 2D engine's, after it (as the plug-in's
     // copy at -endEncoding was), each pixel's samples averaged into the resolveTexture
     const bool tiled = open_->gmem;

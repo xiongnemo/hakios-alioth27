@@ -763,6 +763,8 @@ int arcturus_engine_cb_pass_time(arcturus_engine_cb *cb, unsigned i, unsigned *k
 void arcturus_engine_cb_counts(arcturus_engine_cb *cb, unsigned *passes, unsigned *draws, unsigned *dispatches, unsigned *copies, unsigned *clears);
 /* of CB's GMEM passes, those binned by the hardware first (0 once a visibility stream overran: CommandQueue::binningOk) */
 unsigned arcturus_engine_cb_binned_passes(arcturus_engine_cb *cb);
+/* the passes that joined one left open before them (arcturus_engine_cb_set_pass_merge) */
+unsigned arcturus_engine_cb_merged_passes(arcturus_engine_cb *cb);
 /* tiled rendering (render::Options::gmem) for CB's passes from now on, on by default; and of what CB holds, the passes
  * drawn in GMEM and their tiles, and pass I's tiles as profiled (0: in sysmem, -1 past them) */
 void arcturus_engine_cb_set_gmem(arcturus_engine_cb *cb, int on);
@@ -783,6 +785,9 @@ unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb *cb);
 /* Try system memory for a short native pass with one fetching draw. */
 void arcturus_engine_cb_set_gmem_prefix(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb *cb, int on);
+/* 1: a pass in tiles left open while passes that do not meet it are recorded, so that the next pass into the same
+ * attachments joins it (CommandBuffer::setPassMerge) */
+void arcturus_engine_cb_set_pass_merge(arcturus_engine_cb *cb, int on);
 /* Independent 30-bin shape trial. Counts bound draw/bin intersections before visibility culling. */
 void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb *cb, int on);
 unsigned arcturus_engine_cb_scroll_stats(arcturus_engine_cb *cb, unsigned *rejected, uint64_t *strips, uint64_t *compact);

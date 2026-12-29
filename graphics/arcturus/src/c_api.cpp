@@ -1724,6 +1724,10 @@ void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemSingle(on != 0); });
     cb->cb->setGmemSingle(on != 0);
 }
+void arcturus_engine_cb_set_pass_merge(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setPassMerge(on != 0); });
+    cb->cb->setPassMerge(on != 0);
+}
 
 void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemScroll(on != 0); });
@@ -1823,6 +1827,11 @@ int arcturus_engine_cb_draw_time(arcturus_engine_cb* cb, unsigned i, const char*
 unsigned arcturus_engine_cb_binned_passes(arcturus_engine_cb* cb) {
     syncOne(cb);
     return cb->cb->counts().binnedPasses;
+}
+
+unsigned arcturus_engine_cb_merged_passes(arcturus_engine_cb* cb) {
+    syncOne(cb);
+    return cb->cb->counts().mergedPasses;
 }
 
 void arcturus_engine_cb_gmem_counts(arcturus_engine_cb* cb, unsigned* passes, unsigned* tiles) {

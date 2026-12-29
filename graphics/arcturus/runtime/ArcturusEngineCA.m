@@ -3783,6 +3783,7 @@ hm_color_fb_path(const char *arg, const char *name)
 }
 
 static bool hm_gmem_prefix;
+static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single;
 
 static void
@@ -4760,6 +4761,9 @@ hm_device_policy(uint32_t chip)
 		 * back, =NAME leaves it to that process alone. A fragment's x and y without a barycentric, and in tiles only the
 		 * events the vendor sends round a framebuffer fetch, no wait for idle (render::fragCoordAlone, render::tileWaits). */
 		const char *mine = strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
+		hm_pass_merge = mine != NULL && strstr(mine, "metal_merge=") != NULL ? hm_metal_opt_in(chip, name, mine, "metal_merge") :
+		    hm_metal_opt_in(chip, name, args, "metal_merge");
+		if (hm_pass_merge) hm_print("metal-merge: passes into the same attachments joined in %s\n", name);
 		const bool alone = hm_vendor_way(chip, name, args, mine, "metal_frag_coord");
 		const bool nowait = hm_vendor_way(chip, name, args, mine, "metal_tile_nowait");
 		if (alone) arcturus_engine_set_frag_coord(1);
@@ -9634,6 +9638,7 @@ hm_touch_lat_on(void)
 		 */
 		const unsigned bits = hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u);
 		arcturus_engine_cb_set_gmem_off(_cb, bits);
+		if (hm_pass_merge) arcturus_engine_cb_set_pass_merge(_cb, 1);
 		if (hm_gmem_prefix) {
 			const bool active = gmem && (bits & ~(1u << 26)) == (512u | 128u);
 			static dispatch_once_t reportPrefix;
@@ -10632,6 +10637,15 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 {
 	const double now = hm_now();
 
+	if (hm_pass_merge && !present && cb != NULL) {
+		/* (said as the count passes each power of two: that it happens, and how often, without a line a frame) */
+		static unsigned long long joined;
+		const unsigned n = arcturus_engine_cb_merged_passes(cb);
+		if (n != 0) {
+			const unsigned long long was = __atomic_fetch_add(&joined, n, __ATOMIC_RELAXED), is = was + n;
+			if (was == 0 || (63 - __builtin_clzll(was)) != (63 - __builtin_clzll(is))) hm_print("metal-merge: %llu passes joined\n", is);
+		}
+	}
 	if (!hm_fps_on()) {
 		return;
 	}

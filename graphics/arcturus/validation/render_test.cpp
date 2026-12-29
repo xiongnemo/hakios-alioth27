@@ -7930,6 +7930,59 @@ TEST(a_pass_of_full_layers_goes_to_tiles_where_they_do_not_wait) {
     }
 }
 
+// (setPassMerge) a large pass in tiles, a small one elsewhere, and the first one's attachments again: two passes, not three,
+// the small one's words before the tiles', also where the rest of the large one reads what the small one drew. It stays three where the small one reads what the large one draws, draws what the
+// large one read, or draws into the same memory, where a copy stands between them, and with merging off.
+TEST(a_pass_left_open_takes_the_next_draws_into_its_target) {
+    enum Between { apart, feedsIt, readsIt, drawsWhatItRead, sameTarget, copyBetween, off, tooMany };
+    for (Between b : {apart, feedsIt, readsIt, drawsWhatItRead, sameTarget, copyBetween, off, tooMany}) {
+        Rig r;
+        auto screen = target(r, 1024, 1024), blur = target(r, 256, 256), other = target(r, 1024, 1024), copy = target(r, 256, 256);
+        RenderPass large, small;
+        large.color0 = screen.get();
+        small.color0 = b == sameTarget ? screen.get() : blur.get();
+        if (b == sameTarget) small.load = LoadAction::kClear;
+        Bindings reads;
+        Sampler sampler = nearestClamp();
+        reads.textures = {b == readsIt ? screen.get() : b == drawsWhatItRead || b == feedsIt ? blur.get() : other.get()};
+        reads.samplers = {&sampler};
+        render::tileWaits = false;
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(32);
+            cb->setGmemTuned(true);
+            cb->setGmemOff(0x04000200u);
+            cb->setPassMerge(b != off);
+            const auto drawLarge = [&](unsigned n, bool again = false) {
+                for (unsigned i = 0; i < n; ++i) {
+                    const bool textured = i == 0 && (again ? b == feedsIt : b == drawsWhatItRead);
+                    CHECK(cb->draw(textured ? texProgram() : flatProgram(), large, wholeDraw(6, 1024, 1024), Bindings{}, textured ? reads : Bindings{}));
+                }
+            };
+            drawLarge(3);
+            const unsigned between = b == tooMany ? 8 : 1;
+            for (unsigned i = 0; i < between; ++i) {
+                RenderPass s = small;
+                if (b == tooMany && (i & 1)) s.color0 = copy.get();
+                CHECK(cb->draw(b == readsIt ? texProgram() : flatProgram(), s, wholeDraw(3, b == sameTarget ? 1024 : 256, b == sameTarget ? 1024 : 256),
+                               Bindings{}, b == readsIt ? reads : Bindings{}));
+            }
+            if (b == copyBetween) CHECK(cb->blit(*blur, 0, render::BlitRect{0, 0, 256, 256}, *copy, 0, render::BlitRect{0, 0, 256, 256}, false));
+            drawLarge(2, true);
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            // (the first time its like is not known: recorded both ways, which does not wait)
+            const bool merged = (b == apart || b == feedsIt) && frame != 0;
+            CHECK_EQ(cb->counts().mergedPasses, merged ? 1u : 0u);
+            CHECK_EQ(cb->counts().passes, merged || b == sameTarget ? 2u : 2u + between);   // (the same target: its Clear, and all after it)
+            CHECK_EQ(cb->counts().draws, 5u + between);
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        render::tileWaits = true;
+    }
+}
+
 // A pass's fetching draws weigh 9 against the bar (gmemWeight): CoreAnimation's path pass with path_blit cut to its mask,
 // 47 draws of which 12 fetch, is GMEM under the phone's bar of 56 -- 35 plain draws are not, and nor are the 47 with the
 // weighting off (metal_gmem_off=512)

@@ -843,9 +843,9 @@ void CommandBuffer::stampStart(PassKind kind, uint32_t width, uint32_t height) {
     stamp(uint32_t(2 * (profiled_.size() - 1)));
 }
 
-void CommandBuffer::stampEnd() {
+void CommandBuffer::stampEnd(size_t pass) {
     if (!(profile_ || tuning_) || profiled_.empty()) return;
-    stamp(uint32_t(2 * (profiled_.size() - 1) + 1));
+    stamp(uint32_t(2 * (pass < profiled_.size() ? pass : profiled_.size() - 1) + 1));
 }
 
 void CommandBuffer::enablePassLog(uint32_t width, uint32_t height, bool summary, bool cost) {

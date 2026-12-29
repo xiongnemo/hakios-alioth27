@@ -1,0 +1,15 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --merge-check --args metal_fb=auto:ArcFetch
+/hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch
+/hakios/bin/ArcFetch --args metal_fb=gmem:ArcFetch+metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --layers --args metal_fb=gmem:ArcFetch+metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --prim-order --args metal_fb=gmem:ArcFetch+metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --coverage --args metal_fb=gmem:ArcFetch+metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --switch --args metal_fb=gmem:ArcFetch+metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --winding --args metal_fb=gmem:ArcFetch+metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --winding-init --args metal_fb=gmem:ArcFetch+metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --xy-check --args metal_fb=gmem:ArcFetch+metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch+metal_sync_prog=1024

@@ -249,7 +249,7 @@ struct TextureDesc {
     bool msStencilLinear = false;        // fill a short final MSAA stencil tile by linear words
 };
 
-class Texture {
+class Texture : public std::enable_shared_from_this<Texture> {
 public:
     // nullptr with *why: a type, format or usage not served, a width or height outside 1..32767 (TEX_CONST_1's fields
     // are 15 bits), or no memory. The memory is a Buffer of textureBytes() bytes, so CommandBuffer::use()/keep() apply.
