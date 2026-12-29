@@ -849,6 +849,12 @@ main(void)
 	test_hwc_latch();
 	test_pulse();
 	test_swap_guard();
+	uint32_t issued = 0;
+	assert(!fb_time_take(0, 10, &issued, 1) && !fb_time_take(411, 410999999, &issued, 1));
+	assert(!fb_time_take(86401, 86401000000ull, &issued, 1) && issued == 0);
+	assert(fb_time_take(411, 411000000, &issued, 2) && fb_time_take(411, 414999999, &issued, 2));
+	assert(!fb_time_take(411, 414999999, &issued, 2) && issued == 2);
+	assert(!fb_time_take(411, 415000000, &issued, 3) && issued == 2);
 	test_swap_pair_lines();
 	test_loader_pool();
 	test_native();

@@ -1669,6 +1669,36 @@ release_all(IOHIDServiceClientRef screen, IOHIDServiceClientRef buttons)
  * microseconds of mach_absolute_time, the kernel's own time (tools/latency.py).
  */
 static bool touch_latency;
+
+/* A bounded, coordinate-free correlation with direct flips. Only events that
+ * actually reached send_touch are counted. Report coalescing separately. */
+#define HAKIOS_INPUT_TIMING 1
+static uint64_t
+touch_trace_start(const char *args)
+{
+	const char key[] = "fb_time_at=";
+	const char *p = args;
+	while ((p = strstr(p, key)) != NULL) {
+		if (p == args || p[-1] == ' ' || p[-1] == '\t') {
+			unsigned value = 0;
+			p += sizeof(key) - 1;
+			while (*p >= '0' && *p <= '9') {
+				value = value * 10 + (unsigned)(*p++ - '0');
+				if (value > 86400) return 0;
+			}
+			if (!*p || *p == ' ' || *p == '\t') return value * 1000000ULL;
+			return 0;
+		}
+		p += sizeof(key) - 1;
+	}
+	return 0;
+}
+
+static bool
+touch_trace_active(uint64_t start, uint64_t now, unsigned count)
+{
+	return start && now >= start && now - start < 4000000 && count < 1024;
+}
 static mach_timebase_info_data_t timebase;
 
 static uint64_t
@@ -2007,6 +2037,8 @@ input_thread(__unused void *arg)
 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
 	int device;
 
+	uint64_t trace_start = 0;
+	unsigned trace_count = 0;
 	pthread_setname_np("hakios input");
 	/*
 	 * Above the window server's own work: a touch that waits behind its drawing is a finger the screen follows late.
@@ -2020,6 +2052,7 @@ input_thread(__unused void *arg)
 
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
+			trace_start = touch_trace_start(arguments);
 		}
 		mach_timebase_info(&timebase);
 	}
@@ -2134,6 +2167,12 @@ input_thread(__unused void *arg)
 				}
 			} else {
 				send_touch(screen, &t);
+				if (trace_start && touch_trace_active(trace_start, micros(read_at), trace_count)) {
+					uint64_t sent = micros(mach_absolute_time());
+					trace_count++;
+					say("ft: i %u %u %llu %llu!\n", trace_count, t.type, micros(t.time), micros(read_at));
+					say("ft: h %u %llu %u %u!\n", trace_count, sent, n, skipped_moves);
+				}
 				if (touch_latency) {
 					say("tl: i %u posted %llu read %llu sent %llu (%u of %u read, %u moves skipped so far)\n", t.type,
 					    micros(t.time), micros(read_at), micros(mach_absolute_time()), k + 1, n, skipped_moves);

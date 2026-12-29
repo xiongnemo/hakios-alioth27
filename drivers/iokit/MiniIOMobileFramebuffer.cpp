@@ -333,6 +333,11 @@ static TUNABLE(uint32_t, gSwapGuard, "fb_swap_guard", 0);
  * submission on an unchanged direct repeat of the front or pending page. Still wait
  * for GPU completion and a real display latch. Off by default. */
 static TUNABLE(uint32_t, gSwapRepeat, "fb_swap_repeat", 0);
+/* Boot-arg fb_time_at=N records four seconds of direct flips, observed latches, waits,
+ * VSync sends and coordinate-free input starting at uptime N seconds (1 to 86400, default off,
+ * verified alioth 120 Hz with fb_swap_guard=2, use the matching input library). */
+static TUNABLE(uint32_t, gTimeAt, "fb_time_at", 0);
+static uint32_t gTimeFlips, gTimeLatches, gTimeWaits, gTimeVbl;
 /* Boot-arg fb_swap_pairs=1: with fb_swap_guard, relate an old or late
  * layer-zero fence to the preceding swap that consumed it. Off by default. */
 static TUNABLE(uint32_t, gSwapPairs, "fb_swap_pairs", 0);
@@ -678,6 +683,8 @@ public:
 	uint64_t        fAliothLastTime;
 	/* swap numbers (SWAP_ID): of the frame show() has in hand, of the flush not yet taken, of what is on the panel (gSwapWait) */
 	uint32_t        fShowingSwap, fPendingSwap;
+	uint64_t        fIssueUs;
+	uint32_t        fIssueFrame, fIssueLine;
 	volatile uint32_t fPanelSwap;
 	unsigned        fWaitSlots;
 	bool swapWaitEnabled() const
@@ -1737,6 +1744,14 @@ IOMobileFramebuffer::acceptFlip(MiniIOSurface **upper)
 	MiniIOSurface * drop = fFrontSurface;
 
 	if (fFlush.alioth) {
+		if (gTimeAt && gAliothFast && fPendingSurface && fGuard == 2) {
+			const uint64_t at = micros(mach_absolute_time());
+			if (fb_time_take(gTimeAt, at, &gTimeLatches, 512)) {
+				uint32_t frame, line;
+				if (!hakios_display_scan(&frame, &line)) frame = line = ~0u;
+				hakios_tl("ft: l %u %llu %u %u!\n", fPendingSwap, at, frame, line);
+			}
+		}
 		fAliothLatches++;
 		fAliothDirect += fPendingSurface != NULL;
 		if (fUbwc.dirty) {
@@ -1999,6 +2014,15 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIO
 		MiniIOSurfaceDrop(held);
 		aliothStop();
 		return;
+	}
+	/* Timestamp after the CTL trigger, before a polling SwapWait can accept it.
+	 * These counters are observations only. Do not change the scan model. */
+	if (gTimeAt && gAliothFast && fGuard == 2) {
+		const uint64_t at = micros(mach_absolute_time());
+		if (fb_time_take(gTimeAt, at, &gTimeFlips, 512)) {
+			fIssueUs = at;
+			if (!hakios_display_scan(&fIssueFrame, &fIssueLine)) fIssueFrame = fIssueLine = ~0u;
+		}
 	}
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
@@ -2973,7 +2997,7 @@ IOMobileFramebuffer::present(const uint8_t * swap, struct mini_event_sample samp
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
 	}
-	if (fGuard && gSwapPairs == 1) {
+	if (fGuard && (gSwapPairs == 1 || gTimeAt)) {
 		/* Sample after lookup under the existing reference, before waking
 		 * the presenter. The door time above includes queue backpressure. */
 		MiniIOSurface *s = fSwapSurfaces[slot][0];
@@ -3045,7 +3069,7 @@ IOMobileFramebuffer::presenter(void)
 		fShowFresh = fSwapFresh[fSwapFirst];
 		if (fGuard) {
 			fShowAt = fSwapAt[fSwapFirst];
-			if (gSwapPairs == 1) fPairOut = fPairIn[fSwapFirst];
+			if (gSwapPairs == 1 || gTimeAt) fPairOut = fPairIn[fSwapFirst];
 			fShowPid = fSwapPid[fSwapFirst];
 			fShowEvent = fSwapEvent[fSwapFirst];
 			if (!fGuardSince) fGuardSince = fShowAt;
@@ -3269,6 +3293,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	hakios_cpufreq_hint();                  /* (a frame: the interface moves -- board/cpufreq.c GOV_HINT_MS) */
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
+	const uint64_t presenterAt = began;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
 	bool report;
@@ -3751,6 +3776,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fComposing = false;
 	}
 	if (scanned != NULL) {
+		if (gTimeAt) fIssueUs = 0;
 		flipShowSurface(scanned, scannedAt, pair);
 	} else if (flipTo != FLIP_NONE) {
 		flipShow(flipTo);
@@ -3798,6 +3824,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {
 		record(recorded);
+	}
+	if (gTimeAt && scanned && fIssueUs) {
+		hakios_tl("ft: p %u %u %u %llu %llu %llu %llu %llu %llu %u %u!\n",
+		    fShowingSwap, scanned->sid, stamps[0].fence, micros(fShowAt), micros(fPairOut.queued),
+		    micros(presenterAt), micros(ready), micros(fScanTarget), fIssueUs, fIssueFrame, fIssueLine);
 	}
 	fSwapsShown++;
 	if (gCadence) {
@@ -3996,7 +4027,7 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID
 	 */
 	fTask = owningTask;
 	task_reference(fTask);
-	if (gPulse == 1) {
+	if (gPulse == 1 || gTimeAt) {
 		static volatile SInt32 serial;
 		fPulseId = (unsigned)OSIncrementAtomic(&serial) + 1;
 		fPulsePid = (unsigned)proc_selfpid();
@@ -4147,8 +4178,8 @@ IOMobileFramebufferUserClient::vsync(void)
 {
 	OSAsyncReference64 ref;
 	io_user_reference_t args[6];
-	uint64_t now;
-	bool send = false, report = false;
+	uint64_t now, sentAt = 0;
+	bool send = false, report = false, sendOk = false;
 	struct fb_pulse sample;
 
 	IOLockLock(fLock);
@@ -4172,12 +4203,18 @@ IOMobileFramebufferUserClient::vsync(void)
 		 * not hold the lock for long.)
 		 */
 		const IOReturn result = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+		if (gTimeAt && gAliothFast) {
+			sentAt = micros(mach_absolute_time());
+			sendOk = result == kIOReturnSuccess;
+		}
 		if (gPulse == 1 && gAliothFast)
 			report = fb_pulse_note(&fPulse, &sample, FB_PULSE_VBL, micros(mach_absolute_time()),
 			    micros(now), refreshHz(), result != kIOReturnSuccess);
 	}
 	IOLockUnlock(fLock);
 	if (send) {
+		if (sentAt && fb_time_take(gTimeAt, sentAt, &gTimeVbl, 1536))
+			hakios_tl("ft: v %u %llu %llu %u!\n", fPulsePid, micros(now), sentAt, (unsigned)sendOk);
 		uint64_t late;
 
 		absolutetime_to_nanoseconds(mach_absolute_time() - now, &late);
@@ -4370,7 +4407,17 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
-		return args->scalarInputCount >= 2 ? fOwner->swapWait((uint32_t) in[0], (uint32_t) in[1]) : kIOReturnSuccess;
+		if (args->scalarInputCount < 2) return kIOReturnSuccess;
+		if (gTimeAt && gAliothFast) {
+			const uint64_t start = micros(mach_absolute_time());
+			const IOReturn answer = fOwner->swapWait((uint32_t)in[0], (uint32_t)in[1]);
+			const uint64_t end = micros(mach_absolute_time());
+			if (fb_time_take(gTimeAt, start, &gTimeWaits, 1536))
+				hakios_tl("ft: w %u %u %llu %llu %u %u!\n", (unsigned)in[0], (unsigned)in[1],
+				    start, end, fOwner->fPanelSwap, (unsigned)(answer == kIOReturnBusy));
+			return answer;
+		}
+		return fOwner->swapWait((uint32_t)in[0], (uint32_t)in[1]);
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:

@@ -1427,10 +1427,28 @@ scenario_gyro_without_the_call(void)
 	    service_count, sent_count, kernel_sample.asked);
 }
 
+#ifdef HAKIOS_INPUT_TIMING
+static void
+scenario_input_timing(void)
+{
+	const uint64_t start = touch_trace_start("debug=1 fb_time_at=411 gpu=1");
+	CHECK(start == 411000000ull && !touch_trace_start("other_fb_time_at=411") &&
+	    !touch_trace_start("fb_time_at=411junk") && !touch_trace_start("fb_time_at=99999999999"),
+	    "take only a whole bounded argument");
+	CHECK(!touch_trace_active(0, 1, 0) && !touch_trace_active(start, start - 1, 0) &&
+	    touch_trace_active(start, start, 0) && touch_trace_active(start, start + 3999999, 1023) &&
+	    !touch_trace_active(start, start + 4000000, 0) && !touch_trace_active(start, start + 1, 1024),
+	    "only samples inside the time and event limits");
+}
+#endif
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+#ifdef HAKIOS_INPUT_TIMING
+	{ "input_timing", scenario_input_timing },
+#endif
 	{ "fingers", scenario_fingers },
 	{ "interrupted", scenario_interrupted },
 	{ "read_fails", scenario_read_fails },

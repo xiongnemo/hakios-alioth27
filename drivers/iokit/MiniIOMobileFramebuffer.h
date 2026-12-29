@@ -5,6 +5,26 @@
 #ifndef HAKIOS_MINI_IO_MOBILE_FRAMEBUFFER_H
 #define HAKIOS_MINI_IO_MOBILE_FRAMEBUFFER_H
 
+/* A short diagnostic on the verified 120 Hz path. Bound both the time
+ * and each source of messages, even for a client spinning in SwapWait. */
+static inline bool
+fb_time_window(uint32_t first, uint64_t us)
+{
+	return first && first <= 86400 && us >= (uint64_t)first * 1000000 &&
+	    us - (uint64_t)first * 1000000 < 4000000;
+}
+
+static inline bool
+fb_time_take(uint32_t first, uint64_t us, uint32_t *count, uint32_t limit)
+{
+	if (!fb_time_window(first, us)) return false;
+	uint32_t n = __atomic_load_n(count, __ATOMIC_RELAXED);
+	while (n < limit) {
+		if (__atomic_compare_exchange_n(count, &n, n + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return true;
+	}
+	return false;
+}
+
 /* Mode 1 remains the explicit wait test. Mode 2 is the narrow policy
  * for a verified native fast panel. A slot count is capacity, not proof
  * of rotation. The compositor chooses its own IOSurfaces. */
