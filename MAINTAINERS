@@ -218,6 +218,7 @@ T:	graphics/arcturus/tools/seed_replay_test.py (local A650 host worker, AIR fixt
 T:	graphics/arcturus/tools/pass_preview_test.py (A650 pass trace replay)
 T:	graphics/arcturus/validation/archive_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/c_api_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/ca_paths_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/command_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/fp32_probe_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/fetch_nir_test.cpp (run by the Arcturus Makefile below)

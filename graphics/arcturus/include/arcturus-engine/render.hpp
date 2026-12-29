@@ -35,6 +35,7 @@
 #pragma once
 
 #include <cstdint>
+#include "arcturus-engine/cover_position.hpp"
 #include <string>
 #include <vector>
 
@@ -124,6 +125,7 @@ struct Stage {
     SamplerPrefetch prefetch[kMaxSamplerPrefetch];
     uint8_t prefetchEndOfQuad;          // SP_FS_PREFETCH_CNTL.ENDOFQUAD: the prefetch is the last use of helper invocations
     uint8_t pad3[3];
+    CoverPosition cover{};   // checked only when the command buffer opts in
 };
 
 // --- the link of a VS with an FS, as ir3_link_shaders computes it (ir3_shader.h) -----------------------------------------
@@ -393,6 +395,7 @@ struct Draw {
     const Bindings* patchInputs = nullptr;    // generated VS/HS buffers, borrowed during draw()
     Buffer* patchScratch = nullptr;            // factor + parameter rings, private to the command buffer
     uint64_t patchHull = 0, patchDomain = 0;    // GPU addresses for the two additional stages
+    uint32_t vertexBytes[31] = {};   // immutable setVertexBytes extent (never a general MTLBuffer)
     bool allowSignedBase = false;               // direct indexed draws may use the signed VFD base, including INT32_MIN
 };
 

@@ -7,8 +7,13 @@
 #include <vector>
 
 #include "test.hpp"
+#include "arcturus-engine/cover.hpp"
+#include "arcturus-engine/fake_gpu.hpp"
+#include "fixtures/tri_flat_vs_air.hpp"
+#include "fixtures/tri_flat_fs_air.hpp"
 
 #include "../runtime/ca_paths.c"
+#include "../runtime/gmem_heavy.h"
 
 namespace {
 
@@ -269,4 +274,106 @@ TEST(ca_paths_pieces_side_by_side_zero_the_mask) {
     CHECK(left[size_t(kH / 8) * kW + 300] == 0);
     CHECK(left[size_t(kH * 7 / 8) * kW + 300] == 0);
     ca_paths_end(&map);
+}
+
+TEST(cover_only_the_exact_compositor_or_test_process_can_opt_in) {
+    constexpr uint32_t gpu = 0x06050002;
+    CHECK(hm_cover_requested(gpu, "backboardd", "x=1 metal_cover=backboardd", nullptr));
+    CHECK(!hm_cover_requested(0x06030500, "backboardd", "metal_cover=backboardd", nullptr));
+    CHECK(!hm_cover_requested(gpu, "SpringBoard", "metal_cover=SpringBoard", nullptr));
+    CHECK(!hm_cover_requested(gpu, "backboardd", "", "metal_cover=backboardd"));
+    CHECK(!hm_cover_requested(gpu, nullptr, "metal_cover=ArcFetch", nullptr));
+    for (const char* args : {"", "metal_cover", "metal_cover=", "metal_cover=0", "metal_cover=1",
+                             "metal_cover=backboardd2", "metal_cover=ArcFetch", "xmetal_cover=backboardd",
+                             "metal_cover=backboardd metal_cover=backboardd"}) {
+        CHECK(!hm_cover_requested(gpu, "backboardd", args, nullptr));
+    }
+}
+
+TEST(cover_arcfetch_control_selects_only_the_counters) {
+    constexpr uint32_t gpu = 0x06050002;
+    const char* on = "metal_fb=gmem:ArcFetch metal_cover=ArcFetch";
+    const char* off = "metal_fb=gmem:ArcFetch metal_cover=0";
+    const char* twice = "metal_cover=0 metal_cover=ArcFetch";
+    CHECK(hm_cover_requested(gpu, "ArcFetch", "", on));
+    CHECK(hm_cover_requested(gpu, "ArcFetch", on, nullptr));
+    CHECK(!hm_cover_requested(gpu, "ArcFetch", on, off));
+    CHECK(!hm_cover_requested(gpu, "ArcFetch", on, twice));
+    CHECK(!hm_cover_requested(gpu, "ArcFetch", "", "metal_cover=1"));
+    CHECK(hm_cover_probe_requested(gpu, "ArcFetch", on, true));
+    CHECK(hm_cover_probe_requested(gpu, "ArcFetch", off, false));
+    CHECK(!hm_cover_probe_requested(gpu, "ArcFetch", nullptr, false));
+    CHECK(!hm_cover_probe_requested(gpu, "ArcFetch", twice, false));
+    CHECK(!hm_cover_probe_requested(gpu, "backboardd", off, false));
+    CHECK(!hm_cover_probe_requested(0x06030500, "ArcFetch", off, false));
+}
+
+// Compare actual packet-elision decisions on the matrix path with the
+// existing path tests' pixel-centre raster. Include a near-full negative
+// case. The packet model alone cannot tell whether a pixel was missed.
+TEST(cover_quartz_rectangles_preserve_every_channel) {
+    using namespace arcturus::engine;
+    Gpu gpu(std::make_unique<FakeGpu>());
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    auto data = newBuffer(gpu, 4096, &why);
+    TextureDesc desc;
+    desc.format = PixelFormat::kBGRA8Unorm;
+    desc.usage = kTextureUsageRenderTarget;
+    desc.width = kW;
+    desc.height = kH;
+    auto dst = Texture::make(gpu, desc, &why);
+    CHECK(queue && data && dst);
+    Matrix M;
+    auto* in = static_cast<float*>(data->contents());
+    std::memcpy(in, M.m, sizeof M.m);
+    for (unsigned edge : {0u,1u}) {
+        std::vector<Rect> rects = {{{0,0},{512,800},{}}, {{24,0},{700,1080},{}},
+                                   {{121,160},{kW,kH},{}}, {{0,0},{float(kW-edge),kH},{}}};
+        std::vector<uint32_t> pixels[2];
+        const uint32_t colors[] = {0xff101233,0x9a880077,0x99120204,0x550101aa};
+        for (unsigned enabled : {0u,1u}) {
+            auto cb = queue->commandBuffer();
+            cb->setCover(enabled);
+            cb->setProfile(true);
+            cb->enableSubmitCost(1);
+            Program p{kernels::tri_flat_vs_air, kernels::tri_flat_fs_air, {}, "quad"};
+            p.vs.cover = {CoverPosition::Matrix,0,2,0,0};
+            p.fs.cover.rgba = 1;
+            p.vertexDescriptor.attributes[0] = {VertexFormat::kFloat4,0,1};
+            p.vertexDescriptor.layouts[1].stride = 16;
+            RenderPass pass;
+            pass.color0 = dst.get();
+            Draw d;
+            d.viewport = {0,0,kW,kH,0,1};
+            d.vertexCount = 6;
+            d.vertexBytes[1] = 96;
+            d.vertexBytes[2] = 64;
+            for (unsigned j = 0; j < rects.size(); ++j) {
+                unsigned at = (j+1)*64;
+                Bindings b;
+                b.buffers = {{}, {data.get(),at*4}, {data.get(),0}};
+                const auto& r = rects[j];
+                for (unsigned i : {0u,1u,2u,1u,3u,2u}) {
+                    in[at++] = (i&1 ? r.max : r.min)[0];
+                    in[at++] = (i&2 ? r.max : r.min)[1];
+                    in[at++] = 0.5f;
+                    in[at++] = 1;
+                }
+                CHECK(cb->draw(p,pass,d,b,{}));
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            auto dead = cb->submitCost()->passes[0].dead;
+            CHECK_EQ(dead, enabled && !edge && a6xx::kChipId == 0x06050002u ? 3u : 0u);
+            auto& image = pixels[enabled];
+            image.assign(kW*kH, dead ? 0xa5a5a5a5 : 0x88ff4500);
+            for (unsigned j = dead; j < rects.size(); ++j) {
+                auto pix = raster({rects[j]}, M);
+                for (unsigned i = 0; i < pix.size(); ++i) if (pix[i]) image[i] = colors[j];
+            }
+        }
+        CHECK(pixels[0] == pixels[1]);
+    }
 }

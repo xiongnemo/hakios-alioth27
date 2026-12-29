@@ -1145,14 +1145,16 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
     for (size_t i = 0; i < profiled_.size(); ++i) {
         const auto& p = profiled_[i];
         const auto& m = cost_->passes[i];
-        char line[384];
+        char line[384], detail[96] = {};
+        if (cover_) snprintf(detail, sizeof(detail), " dead=%u load=%u known=%u full=%u veto=%x!",
+                             m.dead, m.coverLoad, m.known, m.full, m.veto);
         snprintf(line, sizeof(line), "frP: q=%u p=%zu/%zu k=%u %ux%u fmt=%u s=%u d=%u f=%u t=%u us=%u fs=%u prev=%u src=%llx"
-                 " in=%ux%u/%u ls=%u%u gm=%x/%x px=%u cond=%u changed=%u fx=%u/%u/%u route=%c x=%x end=%x!",
+                 " in=%ux%u/%u ls=%u%u gm=%x/%x px=%u cond=%u changed=%u fx=%u/%u/%u route=%c x=%x end=%x!%s",
                  fence_, i, profiled_.size(), unsigned(p.kind), p.width, p.height, m.format, m.samples,
                  p.draws, p.fetches, p.tiles, unsigned((t[2*i+1] - t[2*i])/19.2 + 0.5), m.largestFS, m.previous,
                  (unsigned long long)m.sampled, m.inputW, m.inputH, m.input, m.load, m.store, m.tileLoad,
                  m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
-                 m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail);
+                 m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail, detail);
         emit(line);
         if (gmemSingle_ && p.kind == kPassDraw && p.width == 1080 && p.height == 2400 &&
             ((p.draws >= 8 && p.draws <= 11 && p.fetches == 1) || p.draws >= 60)) {

@@ -342,3 +342,40 @@ succeeds before sample averaging.
 
 Require the baseline to pass before attributing a failure to the option.
 The program leaves the image and all shader outputs on the device.
+
+## Opaque coverage and late vertex changes
+
+Use `RC_JOBS="$check/rc.cover"` with the ArcFetch executable above. Leave
+`metal_cover` unset on the boot line. The job runs four separate processes
+in this order. Each row gives the value of the process-local `--args` option
+for `ArcFetch --cover`.
+
+| Requested path | Coverage | Arguments |
+|---|---|---|
+| GMEM | Off | `metal_fb=gmem:ArcFetch+metal_cover=0` |
+| GMEM | On | `metal_fb=gmem:ArcFetch+metal_cover=ArcFetch` |
+| System memory | Off | `metal_fb=sysmem:ArcFetch+metal_cover=0` |
+| System memory | On | `metal_fb=sysmem:ArcFetch+metal_cover=ArcFetch` |
+
+Keep `ArcFetch,frP:` in the log and confirm the
+actual route on the GPU. The opt-in names only the diagnostic executable.
+Each case loads a 256 by 128 BGRA8Unorm target filled with cyan, draws
+overlapping blue, green and white rectangles with a gap for the original
+cyan, then draws red. The reference checks all four bytes at every pixel.
+The colours and additive blend use only zero and one after saturation.
+
+| Case | Last draw | Pixels outside the last draw or discarded |
+|---|---|---:|
+| opaque | Full opaque rectangle from inline vertex bytes | 0 |
+| edge | One column short at the right edge | 128 |
+| blend | Adds red to the existing destination | 0 |
+| discard | Discards alternating pixels | 16384 |
+| mask | Preserves destination green | 0 |
+| late | Shared buffer narrowed to 32 columns after endEncoding and before commit | 28672 |
+
+Require six `cover case=` lines with `pixels=32768`, the listed
+`unshaded` counts and `bad=0`, followed by `PASS cover cases=6/6` and
+exit 0 in each process. Only the enabled opaque case may report three
+omitted draws. In GMEM this should also skip the load. System memory has no tile load. Check the engine counters independently.
+A clean image alone cannot prove the optimisation ran. Treat any mismatch
+with the feature off as a baseline failure.

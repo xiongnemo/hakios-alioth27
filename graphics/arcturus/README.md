@@ -509,6 +509,16 @@ new layouts. Compare only with a matched `frP:` entry and its fence
 time. A count of 30 bins by itself says nothing about which shape ran.
 The trial is off by default.
 
+The A650 trial `metal_cover=backboardd` is off by default. It uses
+immutable inline vertex data to estimate the clipped area of six-vertex
+rectangles. When a single-sample rectangle overwrites every pixel of
+colour zero, earlier side-effect-free draws in that pass can be omitted
+along with the tile load. Unknown inputs keep the scissor estimate.
+Mutable buffers never supply proof, even if mapped. Use `metal_frame_map=backboardd`
+with a timing window to see `known`, `full`, `dead` and the actual colour-zero
+tile `load` in the frame map. Rebuild the stage cache for the new layout.
+See `runtime/validation/arc-fetch/rc.cover` for the isolated pixel check.
+
 The A650 trial `metal_gmem_prefix=backboardd` is off by default.
 It needs the ordered policy, `metal_gmem_off=640`, optionally with NoStatics.
 For ArcFetch use `metal_gmem_prefix=ArcFetch metal_gmem_off=640`.

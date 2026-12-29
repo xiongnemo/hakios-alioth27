@@ -209,6 +209,7 @@ static BOOL verify(const struct plan *test)
 #include "tile_load.h"
 #include "xy_check.h"
 #include "merge_check.h"
+#include "cover.h"
 #include "alpha_view.h"
 #include "prim_order.h"
 #include "winding.h"
@@ -228,6 +229,7 @@ int main(int argc, char **argv)
         BOOL switches = argc == 2 && strcmp(argv[1], "--switch") == 0;
         BOOL layers = argc == 2 && strcmp(argv[1], "--layers") == 0;
         BOOL alphaView = argc == 2 && strcmp(argv[1], "--alpha-view") == 0;
+        BOOL covered = argc == 2 && strcmp(argv[1], "--cover") == 0;
         BOOL xy = argc == 2 && strcmp(argv[1], "--xy-check") == 0;
         BOOL merge = argc == 2 && strcmp(argv[1], "--merge-check") == 0;
         BOOL cover = argc == 2 && strcmp(argv[1], "--coverage") == 0;
@@ -244,12 +246,12 @@ int main(int argc, char **argv)
             for (char *p = own; *p; ++p) if (*p == '+') *p = ' ';
             setenv("ARC_ARGS", own, 1);
         }
-        if (argc != 1 && !xy && !merge && !fill && !init && !switches && !layers && !alphaView && !cover && !order && !winding) {
-            report("FAIL usage ArcFetch [--xy-check|--merge-check|--tile-load|--switch|--layers|--alpha-view|--coverage|--prim-order|--winding|--winding-init|--winding-u8|--fill VARIANT ARGS]");
+        if (argc != 1 && !covered && !xy && !merge && !fill && !init && !switches && !layers && !alphaView && !cover && !order && !winding) {
+            report("FAIL usage ArcFetch [--cover|--xy-check|--merge-check|--tile-load|--switch|--layers|--alpha-view|--coverage|--prim-order|--winding|--winding-init|--winding-u8|--fill VARIANT ARGS]");
             return 2;
         }
         const unsigned count = cover ? CoverageCount : switches ? Trials : FixedOnly;
-        report("%s", xy ? "begin xy" : merge ? "begin merge" : fill ? "begin fill" : unorm ? "begin winding-u8" : init ? "begin winding-init" : winding ? "begin winding" : order ? "begin prim-order" : cover ? "begin coverage" : alphaView ? "begin alpha-view" : layers ? "begin layers" : switches ? "begin switch" : "begin");
+        report("%s", covered ? "begin cover" : xy ? "begin xy" : merge ? "begin merge" : fill ? "begin fill" : unorm ? "begin winding-u8" : init ? "begin winding-init" : winding ? "begin winding" : order ? "begin prim-order" : cover ? "begin coverage" : alphaView ? "begin alpha-view" : layers ? "begin layers" : switches ? "begin switch" : "begin");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC),
             dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 report("FAIL timeout 120s");
@@ -261,6 +263,7 @@ int main(int argc, char **argv)
             return 1;
         }
         id<MTLCommandQueue> q = [device newCommandQueue];
+        if (covered) return runCover(device, q);
         if (xy) return runXYCheck(device, q);
         if (merge) return runMergeCheck(device, q);
         if (fill) return runFill(device, q, argv[2]);

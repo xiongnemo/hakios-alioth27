@@ -37,6 +37,7 @@
 #include "common/freedreno_dev_info.h"
 #include "util/ralloc.h"
 #include "arcturus-engine/fetch_blend.hpp"
+#include "arcturus-engine/cover_nir.hpp"
 #include "arcturus-engine/a6xx.hpp"
 #endif
 
@@ -505,6 +506,7 @@ struct Phases {
 // The front end's output and everything ir3 built on it, freed together when the compile is over (the Kernel and the
 // Stage copy what they keep: the words, the immediates, the tables).
 struct Translation {
+    CoverPosition cover{};
     void* mem = nullptr;                  // ralloc context: the function constants, the NIR, the front end's info
     nir_shader* nir = nullptr;
     air_shader_info info{};
@@ -1524,6 +1526,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why, const XrW
     t.shader->type = nir->info.stage;
     t.shader->nir = nir;
     ir3_nir_post_finalize(t.shader);
+    t.cover = cover_nir::inspect(nir);
     t.begin(Phases::Lower);
     // (and what the widening left -- f2f16 of an f2f32 -- folded as ir3's own passes leave nothing to fold: its variant
     // lowering asserts that the loop has no more to do)
@@ -1834,6 +1837,7 @@ uint32_t writtenOutputRegid(const ir3_shader_variant* v, unsigned slot) {
 bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* why) {
     const ir3_shader_variant* v = t.v;
     const bool vs = v->type == MESA_SHADER_VERTEX;
+    s.cover = t.cover;
     s.kind = vs ? kStageVertex : v->type == MESA_SHADER_TESS_EVAL ? kStageTessEval : kStageFragment;
     if (v->inputs_count > kMaxStageInputs) {
         return refuse(why, std::string(t.name()) + " has " + std::to_string(v->inputs_count) + " inputs: the Stage holds " + std::to_string(kMaxStageInputs));
@@ -2448,6 +2452,7 @@ void stageCacheEncode(CacheWriter& w, const CompiledStage& s) {
     if (s.fetchFormat) { w.u32(s.fetchFormat); w.u32(s.fetchRewrite); }
     w.u32(a6xx::kChipId);
     Stage disk = s.stage;
+    disk.pad3[0] = 1;   // CoverPosition v1. sizeof(Stage) also changes the seed and archive generation.
     clearCachePointers(disk.k);
     w.raw(&disk, sizeof(disk));
     w.u32(uint32_t(s.words.size()));
@@ -2536,7 +2541,8 @@ std::unique_ptr<CompiledStage> stageCacheDecode(CacheReader r, uint32_t fetchFor
         s->fetchRewrite = r.u32();
         if (s->fetchFormat != fetchFormat || s->fetchRewrite > 2) return nullptr;
     }
-    if (r.u32() != a6xx::kChipId || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
+    if (r.u32() != a6xx::kChipId || !r.raw(&s->stage, sizeof(s->stage)) || s->stage.pad3[0] != 1) return nullptr;
+    s->stage.pad3[0] = 0;
     s->words.resize(r.count(4));
     r.raw(s->words.data(), s->words.size() * 4);
     s->immediates.resize(r.count(4));

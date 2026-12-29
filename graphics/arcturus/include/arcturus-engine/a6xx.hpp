@@ -4097,7 +4097,13 @@ constexpr uint32_t regVfdDestCntlInstr(uint32_t i) { return REG_A6XX_VFD_DEST_CN
 // by 2^23 (exact: a float has 24 significant bits). A finite value round-trips exactly (tests/a6xx_test.cpp holds it
 // to memcpy); NaN gives the quiet NaN, an infinity 0x7f800000 with its sign.
 constexpr uint32_t fui(float f) {
+#if defined(__clang__) && __has_builtin(__builtin_bit_cast)
+    // Clang's signbit is not constexpr in C++17. Preserve negative zero
+    // and leave the canonical NaN and the rest of the conversion alone.
+    uint32_t sign = __builtin_bit_cast(uint32_t, f) & 0x80000000u;
+#else
     uint32_t sign = __builtin_signbit(f) ? 0x80000000u : 0u;
+#endif
     if (f != f) {
         return 0x7fc00000u;
     }
