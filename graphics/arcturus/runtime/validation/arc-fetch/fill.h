@@ -104,6 +104,8 @@ static int runFill(id<MTLDevice> device, id<MTLCommandQueue> q, const char *vari
     for (unsigned t = 0; t < 2; ++t) {
         for (unsigned j = 0; j < sizeof(fillCases) / sizeof(fillCases[0]); ++j) @autoreleasepool {
             const struct fillCase *c = &fillCases[j];
+            // (one that begins with r: SP_FS_PREFETCH_CNTL forced, so nothing that prefetches a texture)
+            if (variant[0] == 'r' && !strcmp(c->name, "tx")) continue;
             // (a variant whose name begins with q: a register tried, "bl" and "aluh" on the private target alone)
             if (variant[0] == 'q' && (t != 0 || (strcmp(c->name, "bl") && strcmp(c->name, "aluh")))) continue;
             id<MTLRenderPipelineState> a = fillPipe(device, lib, c->fs, c->blend), b = c->other ? fillPipe(device, lib, c->other, c->blend) : a;
