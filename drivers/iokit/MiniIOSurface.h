@@ -143,7 +143,10 @@ public:
 	uint32_t                        snapshotSeed;
 	IOLock *                        snapshotLock;   /* serializes a new write lock with the snapshot copy */
 	uint32_t                        writers;
-	bool                            refreshSnapshot(void);
+	bool                            snapshotFirst;  /* first check without a writer, for copy accounting */
+	bool                            refreshSnapshot(bool importing);
+	static void                     snapshotFallback(uint64_t bytes);
+	static void                     snapshotReport(void);
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; BoardGPU.cpp) */
 	/* fb_swap_guard. Presenter only. Keep the accepted fence on the object,
 	 * independent of recycled IDs and the small legacy history. */

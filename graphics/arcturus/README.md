@@ -173,6 +173,31 @@ intended for uploads. After promotion, edits through the caller's original
 pointer and edits to the private copy are independent. Check `metal-upload:`
 for the route taken and the layout of a rejected 1080 by 2400 texture.
 
+### Optional ASTC host import and copy counters on A650
+
+`metal_host_astc=NAME` or `=1` additionally tries the caller's own pages
+for single-level, shared, sample-only ASTC 4x4 LDR and sRGB textures. This
+requires texture import and defaults off. The block rows must have exactly
+the same pitch as an engine allocation. Only the normal GPU footprint or
+its 16 KiB page rounding is accepted, at a Darwin page boundary. The
+existing format, single-plane and device checks still apply. Failed imports
+keep the original packed layout and copy by block rows. A 1080 by 2400
+image has 4320 bytes per block row. Its page padding cannot supply the
+native 5120-byte pitch. Look for `metal-astc: mapped` or the reason in
+`metal-nocopy-tex: fallback`. No change to the file layout or watermark.
+
+`metal_copy_log=NAME` or `=1` logs sizes of individual buffer promotions,
+fallback uploads and CPU surface shadows. It defaults off. Use short runs
+and check for gaps in the per-process sequence. The texture uploads count
+payload bytes requested, excluding final page padding. Shadow baselines
+include row padding. A diff write counts just the changed bytes. A YCbCr
+conversion and its upload are separate operations. No pixel data or
+pointers are included. This trace measures neither GPU cache maintenance
+nor the kernel's own IOSurface snapshots. Use `surf_snapshot=1` to count
+the latter and `=2` to also reuse a still-current creation image. At GPU
+shutdown `surf-snap:` prints cumulative counts and byte totals by reason.
+The first-reuse bytes are avoided copies. The writer count is a deferral.
+
 ### Negative base vertices and dynamic vertex strides on alioth
 
 An indexed draw takes a negative `baseVertex` (Apple3), and a vertex buffer layout whose stride is

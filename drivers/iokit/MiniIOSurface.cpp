@@ -34,6 +34,7 @@
 
 #include "MiniIOSurface.h"
 #include "MiniIOScanout.h"
+#include "SurfaceSnapshot.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -134,6 +135,43 @@ static uint64_t         gSurfaceLogged[2];                      /* selectors alr
 static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 24);
 /* surf_row=N: log up to 64 creators of IOSurfaces whose row is N bytes, for matching Metal imports by ID (default off). */
 static TUNABLE(uint32_t, gSurfaceRow, "surf_row", 0);
+/* surf_snapshot=1 counts wrapped surface copies, 2 also preserves the published creation seed to skip the first redundant copy. Default off. */
+static TUNABLE(uint32_t, gSurfaceSnapshot, "surf_snapshot", 0);
+/* Boot totals at GPU shutdown. Creation can run on a different CPU from
+ * import. Do not count page padding in the descriptor or cache maintenance. */
+static const char *const snapshotNames[] = {
+	"handoff", "first-copy", "first-reuse", "changed-import", "changed-submit", "no-storage", "writer"
+};
+static_assert(sizeof(snapshotNames) / sizeof(snapshotNames[0]) == SNAP_UNCHANGED, "snapshot labels");
+static struct { uint64_t count, bytes; } snapshotStats[SNAP_UNCHANGED];
+
+static void
+snapshotRecord(enum snapshot_reason reason, uint64_t bytes)
+{
+	if (!snapshot_traced(gSurfaceSnapshot) || reason >= SNAP_UNCHANGED) return;
+	__atomic_fetch_add(&snapshotStats[reason].bytes, bytes, __ATOMIC_RELAXED);
+	if (__atomic_fetch_add(&snapshotStats[reason].count, 1, __ATOMIC_RELAXED) == 0) {
+		IOLog("surf-snap: mode=%u first=%s bytes=%llu\n", gSurfaceSnapshot, snapshotNames[reason], bytes);
+	}
+}
+
+void
+MiniIOSurface::snapshotFallback(uint64_t bytes)
+{
+	snapshotRecord(SNAP_NO_STORAGE, bytes);
+}
+
+void
+MiniIOSurface::snapshotReport(void)
+{
+	if (!snapshot_traced(gSurfaceSnapshot)) return;
+	for (unsigned i = 0; i < SNAP_UNCHANGED; ++i) {
+		IOLog("surf-snap: mode=%u total=%s count=%llu bytes=%llu\n", gSurfaceSnapshot, snapshotNames[i],
+		    __atomic_load_n(&snapshotStats[i].count, __ATOMIC_RELAXED),
+		    __atomic_load_n(&snapshotStats[i].bytes, __ATOMIC_RELAXED));
+	}
+}
+
 static uint32_t         gSurfaceTraced;                         /* (a tunable is read-only after boot) */
 /*
  * Boot-arg surftrace_of=NAME: only the surfaces made by programs whose name begins with NAME count for
@@ -1009,6 +1047,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			}
 			memcpy(s->snapshot->getBytesNoCopy(), s->kpixels, alloc);
 			s->snapshotSeed = s->shared()->seed;
+			snapshotRecord(SNAP_HANDOFF, alloc);
 		}
 	}
 
@@ -1058,6 +1097,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	struct minisurf_shared * sh = s->shared();
 	sh->registryID = 0x100000000ULL + sid;
 	sh->seed = 1;
+	if (s->snapshot != NULL) {
+		s->snapshotSeed = snapshot_published_seed(gSurfaceSnapshot, s->snapshotSeed, sh->seed);
+		s->snapshotFirst = true;
+	}
 	sh->valuesSeed = 1;
 	/*
 	 * The ten-bit FourCCs without alpha ('w30r': two bits of padding, not alpha) made BGRA above: whoever made the surface
@@ -1399,17 +1442,14 @@ MiniIOSurfaceStart(IOService * provider)
 /* Called with the GPU lock held. Keep the last complete snapshot until every writer has let go.
  * A new write lock cannot return halfway through the copy, even if the seed changed at lock time. */
 bool
-MiniIOSurface::refreshSnapshot(void)
+MiniIOSurface::refreshSnapshot(bool importing)
 {
 	IOLockLock(snapshotLock);
-	uint32_t seed = shared()->seed;
-	bool changed = writers == 0 && seed != snapshotSeed;
-	if (changed) {
-		memcpy(snapshot->getBytesNoCopy(), kpixels, (size_t) info.allocSize);
-		snapshotSeed = seed;
-	}
+	enum snapshot_reason reason = snapshot_refresh(&snapshotSeed, &snapshotFirst, shared()->seed, writers,
+	    importing, snapshot->getBytesNoCopy(), kpixels, (size_t) info.allocSize);
 	IOLockUnlock(snapshotLock);
-	return changed;
+	if (reason != SNAP_UNCHANGED) snapshotRecord(reason, reason == SNAP_WRITER ? 0 : info.allocSize);
+	return snapshot_copied(reason);
 }
 
 /* One surface as one client has it. */

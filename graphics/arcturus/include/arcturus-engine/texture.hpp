@@ -254,6 +254,8 @@ public:
     // nullptr with *why: a type, format or usage not served, a width or height outside 1..32767 (TEX_CONST_1's fields
     // are 15 bits), or no memory. The memory is a Buffer of textureBytes() bytes, so CommandBuffer::use()/keep() apply.
     static std::shared_ptr<Texture> make(Gpu& gpu, const TextureDesc& desc, std::string* why);
+    // One caller-owned ASTC 4x4 level, only when its tight rows already have the native layout.
+    static std::shared_ptr<Texture> hostAstc(Gpu& gpu, void* memory, uint64_t length, const TextureDesc& desc, std::string* why);
     // what make would lay DESC out as, allocating nothing: its format, pitch and bytes (the memory make asks for), or
     // false with make's own refusal. -heapTextureSizeAndAlignWithDescriptor: answers with these bytes so that a heap
     // sized from it holds the texture make then gives

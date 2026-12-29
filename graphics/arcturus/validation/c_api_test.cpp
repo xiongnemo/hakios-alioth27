@@ -28,6 +28,55 @@ TEST(chip_names_do_not_select_or_enable_a_driver) {
     CHECK(!arcturus_engine_chip_known(ARCTURUS_ENGINE_CHIP == 635 ? 0x06050002 : 0x06030500));
 }
 
+TEST(astc_host_rows_match_a_copied_texture_and_a_view_pins_the_caller) {
+    auto* d = arcturus_engine_open_fake();
+    alignas(16384) uint8_t data[32768]{};
+    int released = 0;
+    auto import = [&](void* p, uint64_t size, unsigned fmt, unsigned w, unsigned h, unsigned usage = 1) {
+        return arcturus_engine_texture_new_host_astc(d, p, size, fmt, w, h, usage, [](void* p) { ++*static_cast<int*>(p); }, &released);
+    };
+    // 270 blocks per row and 600 rows, padded only once at the end. No
+    // bytes may be borrowed from the following row, even with spare pages.
+    auto* padded = aligned_alloc(16384, 2605056);
+    CHECK(padded);
+    CHECK(!import(padded, 2605056, 204, 1080, 2400));
+    CHECK(strstr(arcturus_engine_error(), "4320") != nullptr);
+    free(padded);
+    CHECK(!import(data, 16384, 204, 128, 64)); // a 512-byte row is 64-aligned but not native
+    CHECK(!import(data, 16384, 204, 256, 65));
+    CHECK(!import(data, 16383, 204, 256, 64));
+    CHECK(!import(data, 32768, 204, 256, 64));
+    CHECK(!import(data + 4096, 16384, 204, 256, 64));
+    CHECK(!import(data, 16384, 204, 256, 64, 3));
+    CHECK(!import(data, 16384, 204, 256, 64, 5));
+    CHECK(!import(data, 16384, 222, 256, 64));
+    CHECK(!import(data, 16384, 80, 256, 64));
+    CHECK(!import(data, 16384, 204, UINT32_MAX, 1));
+    CHECK_EQ(released, 0);
+    for (unsigned fmt : {204, 186}) {
+        const int before = released;
+        auto* a = import(data, 16384, fmt, 256, 64);
+        auto* b = arcturus_engine_texture_new(d, 2, fmt, 256, 64, 1);
+        CHECK(a && b && arcturus_engine_texture_is_host(a));
+        CHECK(arcturus_engine_texture_contents(a) == data);
+        CHECK_EQ(arcturus_engine_texture_bytes_per_row(a), 1024u);
+        CHECK_EQ(arcturus_engine_texture_bytes_per_row(a), arcturus_engine_texture_bytes_per_row(b));
+        auto* v = arcturus_engine_texture_new_view(a, fmt, 2, 0, 1, 0, 1);
+        CHECK(v && arcturus_engine_texture_is_host(v));
+        arcturus_engine_texture_free(a);
+        CHECK_EQ(released, before);
+        for (unsigned i = 0; i < 16384; i++) data[i] = uint8_t(i * 37 + i / 1024 + fmt);
+        CHECK_EQ(arcturus_engine_texture_replace(b, 0, 0, 256, 64, data, 1024), 0);
+        uint8_t out[16384]{};
+        CHECK_EQ(arcturus_engine_texture_read(v, 0, 0, 256, 64, out, 1024), 0);
+        CHECK(!memcmp(out, arcturus_engine_texture_contents(b), sizeof(out)));
+        arcturus_engine_texture_free(v);
+        CHECK_EQ(released, before + 1);
+        arcturus_engine_texture_free(b);
+    }
+    arcturus_engine_close(d);
+}
+
 TEST(host_texture_shares_tight_rows_until_the_last_view_and_blit_are_done) {
     auto* d = arcturus_engine_open_fake();
     auto* q = arcturus_engine_queue_new(d);

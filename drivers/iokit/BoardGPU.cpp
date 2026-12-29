@@ -674,6 +674,7 @@ void
 HakiosGPUStop(void)
 {
 	IOLockLock(gGPULock);
+	MiniIOSurface::snapshotReport();
 	hakios_gpu_stop();
 	IOLockUnlock(gGPULock);
 }
@@ -1976,7 +1977,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 		/* the copy made with the surface (MiniIOSurface.h `snapshot`), again if its maker has written it since */
 		IOBufferMemoryDescriptor * copy = s->snapshot;
 
-		s->refreshSnapshot();
+		s->refreshSnapshot(true);
 		uint64_t mapped = copy->getLength();
 
 		request->size = mapped;
@@ -2005,6 +2006,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 			uint64_t mapped = copy->getLength();
 
 			memcpy(copy->getBytesNoCopy(), s->kpixels, (size_t) length);
+			MiniIOSurface::snapshotFallback(length);
 			request->size = mapped;
 			request->offset = (uint32_t) s->info.offset;
 			if ((b = newBuffer(copy, 0, mapped, 0, &request->handle, 0, 0, false, &pinned)) != NULL) {
@@ -2297,7 +2299,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			 * surface under a lock since, and then out of the cache; never merely because time has passed, which
 			 * would copy whatever the maker has drawn into that memory since */
 			if (s->snapshot != NULL && b->memory == s->snapshot) {
-				if (!s->refreshSnapshot()) {
+				if (!s->refreshSnapshot(false)) {
 					continue;
 				}
 				b->seed = s->snapshotSeed;

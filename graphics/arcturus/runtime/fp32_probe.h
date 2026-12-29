@@ -244,6 +244,12 @@ hm_nocopy_tex_requested(uint32_t chip, const char *name, const char *args)
 }
 
 static inline bool
+hm_host_astc_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_nocopy_tex_requested(chip, name, args) && hm_metal_opt_in(chip, name, args, "metal_host_astc");
+}
+
+static inline bool
 hm_base_fits(int64_t base)
 {
 	return base >= INT32_MIN && base <= INT32_MAX;

@@ -665,6 +665,33 @@ const Sampler* samplerById(uint64_t id) {
     return it != gSamplers.end() ? &it->second : nullptr;   // (an unordered_map's elements stay where they are)
 }
 
+std::shared_ptr<Texture> Texture::hostAstc(Gpu& gpu, void* memory, uint64_t length, const TextureDesc& desc, std::string* why) {
+    if ((desc.format != PixelFormat::kASTC_4x4_LDR && desc.format != PixelFormat::kASTC_4x4_sRGB) ||
+        desc.type != TextureType::k2D || desc.depth != 1 || desc.mipLevels != 1 || desc.samples != 1 ||
+        desc.compressed || desc.xrConvert || desc.usage != kTextureUsageRead) {
+        refuse(why, "expected one sampled ASTC 4x4 LDR or sRGB plane");
+        return nullptr;
+    }
+    const FormatInfo* info = nullptr;
+    uint64_t pitch = 0, bytes = 0;
+    if (!plan(desc, &info, &pitch, &bytes, why)) return nullptr;
+    // As for make(), including the last row and any padding the TP can access.
+    // Do not distribute allocation tail bytes among the rows. An ATX written
+    // without a Metal device must remain readable under the plain watermark.
+    const uint64_t tight = uint64_t(blocksAcross(*info, desc.width)) * info->bytesPerPixel;
+    if (pitch != tight) {
+        refuse(why, "tight block pitch " + n(tight) + " differs from native " + n(pitch));
+        return nullptr;
+    }
+    if (length != bytes && length != ((bytes + 16383) & ~uint64_t(16383))) {
+        refuse(why, "ASTC allocation must cover the native layout up to the last GPU or CPU page");
+        return nullptr;
+    }
+    auto buffer = hostBuffer(gpu, memory, length, why);
+    if (!buffer) return nullptr;
+    return adopt(new Texture(std::move(buffer), desc, info, pitch));
+}
+
 std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::string* why) {
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;

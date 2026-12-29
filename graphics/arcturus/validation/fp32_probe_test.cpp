@@ -9,6 +9,19 @@
 #include <initializer_list>
 #include <string>
 
+TEST(host_astc_requires_a650_and_texture_import_and_a_unique_opt_in) {
+    const auto on = [](const char* args) { return hm_host_astc_requested(0x06050002, "backboardd", args); };
+    CHECK(!on(""));
+    CHECK(!on("metal_host_astc=0"));
+    CHECK(!on("metal_host_astc=1 metal_host_astc=1"));
+    CHECK(!on("metal_host_astc=backboard"));
+    CHECK(!on("metal_host_astc=1 metal_nocopy_tex=0"));
+    CHECK(!on("metal_host_astc=1 metal_nocopy_tex=other"));
+    CHECK(on("metal_host_astc=1"));
+    CHECK(on("metal_host_astc=backboardd"));
+    CHECK(!hm_host_astc_requested(0x06030500, "backboardd", "metal_host_astc=1"));
+}
+
 TEST(fp32_probe_requires_one_exact_process_chip_and_opt_in_token) {
     constexpr uint32_t id = 0x06050002u;
     const char* args = "gpu=1\tmetal_fp32_filter=ArcMPS metal=1";

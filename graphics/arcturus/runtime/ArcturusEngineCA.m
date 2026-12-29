@@ -4519,6 +4519,18 @@ static bool hm_upload_ro;  /* metal_upload_ro */
 static bool hm_xr; /* metal_xr */
 static bool hm_ms_stencil; /* metal_ms_stencil */
 static bool hm_nocopy_tex; /* metal_nocopy_tex */
+static bool hm_host_astc;  /* sampled native block rows only */
+static bool hm_copy_log;
+
+/* Opt-in per-event sizes, no content, addresses or object identifiers. Gaps
+ * in seq mean that a retained console stream cannot give exact totals. */
+static void
+hm_copy_event(const char *reason, uint64_t bytes)
+{
+	static atomic_uint serial;
+	hm_print("metal-copy: seq=%u reason=%s bytes=%llu\n", atomic_fetch_add(&serial, 1) + 1, reason, (unsigned long long)bytes);
+}
+
 
 static bool
 hm_apple3_enabled(void)
@@ -4594,6 +4606,10 @@ hm_device_policy(uint32_t chip)
 			if (roundXR) hm_print("metal-xr: per-write rounding enabled for %s\n", name);
 			if (hm_xr) hm_print("metal-xr: standalone 2D XR for %s\n", name);
 			hm_nocopy_tex = hm_nocopy_tex_requested(chip, name, args);
+			hm_host_astc = hm_host_astc_requested(chip, name, args);
+			hm_copy_log = hm_metal_opt_in(chip, name, args, "metal_copy_log");
+			if (hm_host_astc) hm_print("metal-astc: native rows enabled for %s\n", name);
+			if (hm_copy_log) hm_print("metal-copy: recording for %s\n", name);
 			hm_upload_ro = hm_upload_ro_requested(chip, name, args);
 			if (hm_upload_ro) hm_print("metal-upload: read-only sources enabled for %s\n", name);
 			if (hm_nocopy_tex) hm_print("metal-nocopy-tex: enabled for %s\n", name);
@@ -5173,6 +5189,7 @@ hm_print_callers(const char *what)
 		}
 	}
 	buffer = [self newBufferWithBytes:bytes length:length options:options];
+	if (hm_copy_log && buffer && bytes) hm_copy_event(hm_nocopy ? "host-buffer-rejected" : "host-buffer-off", length);
 	HM_ONCE("a no-copy buffer was asked for; its bytes are copied into GPU memory, so neither side sees the other's later "
 		"writes\n");
 	if (buffer != nil && deallocator != nil) {
@@ -5215,6 +5232,10 @@ hm_print_callers(const char *what)
 	}
 	if (hm_nocopy_tex) {
 		if (arcturus_engine_texture_is_host([texture hakiosTexture])) {
+			if (hm_host_astc && ([descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR ||
+			    [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_sRGB)) {
+				HM_ONCE("metal-astc: mapped %lux%lu length=%lu\n", (unsigned long)width, (unsigned long)height, (unsigned long)length);
+			}
 			HM_ONCE("metal-nocopy-tex: mapped %lux%lu, %lu bytes\n", (unsigned long)width, (unsigned long)height, (unsigned long)length);
 			return texture;
 		}
@@ -5250,6 +5271,10 @@ hm_print_callers(const char *what)
 			[texture release];
 			return nil;
 		}
+		if (hm_copy_log) {
+			const NSUInteger tight = ((width + bw - 1) / bw) * bytesPer;
+			hm_copy_event(levels > 1 ? "texture-levels" : (tight & 63) ? "block-pitch" : "block-not-imported", offset);
+		}
 		for (NSUInteger l = 0; l < levels; l++) {
 			hm_tight_level(width, height, levels, bw, bh, bytesPer, l, &offset, &row, &rows);
 			[(id<MTLTexture>)texture replaceRegion:MTLRegionMake2D(0, 0, MAX(width >> l, (NSUInteger)1), MAX(height >> l, (NSUInteger)1))
@@ -5266,6 +5291,8 @@ hm_print_callers(const char *what)
 		[texture release];
 		return nil;
 	}
+	if (hm_copy_log) hm_copy_event(hm_nocopy_tex ? "linear-not-imported" : "host-texture-off",
+	    width * height * arcturus_engine_texture_bytes_per_pixel([texture hakiosTexture]));
 	HM_ONCE("a no-copy texture was asked for; its bytes are copied into GPU memory, so neither side sees the other's later writes\n");
 	[(id<MTLTexture>)texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:bytes bytesPerRow:pitch];
 	if (deallocator != nil) {
@@ -6916,9 +6943,14 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 	    [descriptor pixelFormat] <= UINT32_MAX && [descriptor sampleCount] == 1) {
 		struct hm_host_caller *c = host->deallocator ? calloc(1, sizeof(*c)) : NULL;
 		if (!host->deallocator || c) {
-			texture = arcturus_engine_texture_new_host(_gpu, host->bytes, host->length, (unsigned)[descriptor pixelFormat],
-								   (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage,
-								   c ? hm_host_released : NULL, c);
+			BOOL astc = hm_host_astc && ([descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR ||
+			    [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_sRGB);
+			texture = (astc ? arcturus_engine_texture_new_host_astc : arcturus_engine_texture_new_host)(
+			    _gpu, host->bytes, host->length, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+			    (unsigned)[descriptor height], (unsigned)usage, c ? hm_host_released : NULL, c);
+			if (!texture && (astc || hm_copy_log))
+				hm_print("metal-nocopy-tex: fallback fmt=%lu %lux%lu reason=%s\n", (unsigned long)[descriptor pixelFormat],
+				    (unsigned long)[descriptor width], (unsigned long)[descriptor height], arcturus_engine_error());
 			if (texture) {
 				ArcturusTexture *made = [ArcturusTexture alloc];
 				if (!made) {
@@ -7731,6 +7763,7 @@ HM_REFUSES_OUT_LOUD
 				hm_print("metal-upload: writable allocation failed, no write submitted\n");
 				return NULL;
 			}
+			if (hm_copy_log) hm_copy_event("upload-writable", arcturus_engine_buffer_length(_buffer));
 			HM_ONCE("metal-upload: writable fallback, %lu bytes\n", (unsigned long)arcturus_engine_buffer_length(_buffer));
 		}
 		return _writable;
@@ -8052,16 +8085,23 @@ HM_REFUSES_OUT_LOUD
 	uint8_t *surface = IOSurfaceGetBaseAddress(_iosurface);
 
 	memcpy(now, _shadowBase != NULL ? _shadowBase : surface, bytes);
-	(void)arcturus_engine_texture_read(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture), now,
-					(uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
+	if (hm_copy_log) hm_copy_event("shadow-merge-base", bytes);
+	int readStatus = arcturus_engine_texture_read(_texture, 0, 0, arcturus_engine_texture_width(_texture),
+	    arcturus_engine_texture_height(_texture), now, (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
+	if (hm_copy_log && !readStatus) hm_copy_event("shadow-readback", (uint64_t)arcturus_engine_texture_width(_texture) *
+	    arcturus_engine_texture_height(_texture) * arcturus_engine_texture_bytes_per_pixel(_texture));
 	if (_shadowBase == NULL) {
 		memcpy(surface, now, bytes);
+		if (hm_copy_log) hm_copy_event("shadow-full-write", bytes);
 	} else {
+		size_t written = 0;
 		for (size_t i = 0; i < bytes; i++) {
 			if (now[i] != _shadowBase[i]) {
 				surface[i] = now[i];
+				if (hm_copy_log) written++;
 			}
 		}
+		if (hm_copy_log) hm_copy_event("shadow-diff-write", written);
 	}
 	IOSurfaceUnlock(_iosurface, 0, NULL);
 	free(_shadowBase);
@@ -8145,7 +8185,11 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 			out[4 * i + 3] = 255;
 		}
 	}
-	(void)arcturus_engine_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, rows, (uint64_t)w * 4);
+	int status = arcturus_engine_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, rows, (uint64_t)w * 4);
+	if (hm_copy_log) {
+		hm_copy_event("ycbcr-converted", w * h * 4);
+		if (!status) hm_copy_event("ycbcr-upload", w * h * 4);
+	}
 	free(rows);
 }
 
@@ -8167,8 +8211,10 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (_ycbcr != 0) {
 		[self hakiosConvertYCbCr];
 	} else {
-		(void)arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture), arcturus_engine_texture_height(_texture),
-						   IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
+		int status = arcturus_engine_texture_replace(_texture, 0, 0, arcturus_engine_texture_width(_texture),
+		    arcturus_engine_texture_height(_texture), IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
+		if (hm_copy_log && !status) hm_copy_event("shadow-pitch", (uint64_t)arcturus_engine_texture_width(_texture) *
+		    arcturus_engine_texture_height(_texture) * arcturus_engine_texture_bytes_per_pixel(_texture));
 		/* a copy something writes keeps what it took, for -hakiosWriteBackShadow to tell its own drawing from */
 		if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
 			const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
@@ -8178,6 +8224,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 			}
 			if (_shadowBase != NULL) {
 				memcpy(_shadowBase, IOSurfaceGetBaseAddress(_iosurface), bytes);
+				if (hm_copy_log) hm_copy_event("shadow-write-base", bytes);
 			}
 		}
 	}
