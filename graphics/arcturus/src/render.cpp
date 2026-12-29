@@ -4304,9 +4304,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             // The plug-in checks the process defaults before opting in. Preserve its actual
             // weighting and ordering bits on both paths. Never relax a hardware or debug veto.
             const uint32_t policy = gmemOff_ & ~kGmemNoStatics;
-            if (!gmem && gmemHeavy_ && a6xx::kChipId == 0x06050002u &&
+            if (!gmem && gmemHeavy_ != gmemNative_ && a6xx::kChipId == 0x06050002u &&
                 policy == (kGmemFetchWeight | kGmemOrderAll) && gmemMinDraws_ == 32 && pass.color0 &&
-                plan.samples == 1 && pass.level == 0 && pass.color0->width() == 828 && pass.color0->height() == 1792) {
+                plan.samples == 1 && pass.level == 0 &&
+                (gmemNative_ ? (pass.color0->width() == 1080 && pass.color0->height() == 2400 && !pass.slice &&
+                                !pass.depth && !pass.stencil && !pass.resolve && pass.color0->format() == PixelFormat::kBGRA8Unorm)
+                             : (pass.color0->width() == 828 && pass.color0->height() == 1792))) {
                 heavyPeak = peak;
                 dual = gmem = true;
                 gmemWhy_.clear();
@@ -4631,6 +4634,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if (cost_ && tuneIdx < kMaxProfiled) {
             auto& m = cost_->passes[tuneIdx];
             if (pass.color0) {
+                m.format = uint32_t(pass.color0->format());
+                m.samples = pass.color0->samples();
                 m.handle = pass.color0->buffer()->bo().handle();
                 m.previous = cost_->producer(tuneIdx, m.handle);
             }
@@ -4780,8 +4785,20 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         auto& m = cost_->passes[open_->tuneIdx];
         if (d.visibilityMode) m.extra |= 4;
         m.largestFS = std::max(m.largestFS, uint32_t(program.fs.k.numWords));
+        // Labels only. These counters overlap and cannot prove a mip chain.
+        if (program.name) {
+            m.blur += std::strstr(program.name, "blur") != nullptr;
+            m.downsample += std::strstr(program.name, "downsample") != nullptr;
+            m.glass += std::strstr(program.name, "glass") != nullptr;
+        }
         for (const Bindings* stage : {vsb, fsb}) {
             for (const Texture* input : stage->textures) if (input) {
+                // Largest bound image, not proof of a shader access.
+                if (uint64_t(input->width()) * input->height() > uint64_t(m.inputW) * m.inputH) {
+                    m.input = uint32_t(input->format());
+                    m.inputW = input->width();
+                    m.inputH = input->height();
+                }
                 const uint32_t h = input->buffer()->bo().handle();
                 if (h == m.handle) m.extra |= 16;
                 const uint32_t prior = cost_->producer(open_->tuneIdx, h);
@@ -5337,6 +5354,18 @@ void CommandBuffer::closePass(bool flushCache) {
         for (const auto& [first, words] : pm4::ibRuns(w)) bodies.emplace_back(ib.gpuAddress() + 4ull * first, words);
         // The final encoding decisions, after dual recording, spills and
         // load elimination. A conditional transfer can still skip empty tiles.
+        if (cost_ && open_->tuneIdx < kMaxProfiled) {
+            auto& m = cost_->passes[open_->tuneIdx];
+            // Match the event blit scissor, including alignment into row padding.
+            const uint32_t x = plan.area[0] / a6xx::kGmemAlignW * a6xx::kGmemAlignW;
+            const uint32_t y = plan.area[1] / a6xx::kGmemAlignH * a6xx::kGmemAlignH;
+            m.region = (render::alignUp(std::min(W, plan.area[2]+1), a6xx::kGmemAlignW) - x) *
+                       (render::alignUp(std::min(H, plan.area[3]+1), a6xx::kGmemAlignH) - y);
+            m.tileLoad = load;
+            m.tileStore = store;
+            m.changed = open_->heavyPeak != 0;
+            m.conditional = vsc != 0 && tileOptions.gmemBinningStage == 0 && tileOptions.gmemCondLoadStore;
+        }
         if (logCost_ && open_->tuneIdx < logCosts_.size()) {
             auto& cost = logCosts_[open_->tuneIdx];
             cost.load = load;

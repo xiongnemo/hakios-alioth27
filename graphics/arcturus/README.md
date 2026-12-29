@@ -365,6 +365,14 @@ that turns out to be right, so compare both submission gaps and GPU time with th
 Look for `gmem-heavy: startup active=1` and one `gmem-heavy: completed` per changed pass. A
 startup message alone gives no evidence of a route change.
 
+For the native screen use `metal_gmem_native=backboardd` **instead** of the above switch.
+This A650 experiment is also off by default. Specifying both disables both. The native trial
+requires a 1080×2400 BGRA8Unorm colour target at level and slice zero, one sample, no depth,
+stencil or primary resolve. The same safety checks and 60-draw and fetch thresholds apply.
+Expect `gmem-heavy: startup active=1` with `native=1`. Only `completed` with `1080x2400`
+identifies an actual change. Timed passes already using GMEM, small passes, and ineligible
+passes cannot establish a gain. Compare at the same clock with the same gesture and seed.
+
 Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
 `cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
 Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.
@@ -437,3 +445,32 @@ A missing input has count zero. The import-time IOSurfaceColorSpace tags are 0 u
 linear Display P3. A view may have no tag. These tags identify explicit names only.
 Compare ordinals only inside one submission. Shared backing does not imply identical
 samples, transforms or destination contents.
+
+### Inspect a short compositor submission
+
+On the A650 add `metal_frame_map=backboardd` alongside `gpu_cost_at=S gpu_log=1 metal_fps`
+to use the existing four-second submit sampling window. S is the kernel uptime in seconds.
+Capture `frP:` in addition to `edU:` and `edK:`. This replaces the editor-only `edP:`
+selection for that run. The probe changes no GPU commands and does not force profiling,
+synchronous recording, or a tile layout. Only completed, fully timestamped command buffers
+of at most 64 passes qualify. The first command for each of the following cases is listed
+once per process, at most five commands in total.
+
+* 1080×2400, at least 60 draws, separately for sysmem, normal tiles and a changed decision.
+* 1088×2432, at least 10 draws, for the padded pass at application launch.
+* The first remaining command spanning over 1/120 second between pass stamps.
+
+The three fx counts are draws whose program names contain blur, downsample and glass.
+A draw can count towards more than one. Follow src and the target sizes to trace candidate
+levels. Neither a number in a name nor the draw count determines the number of levels.
+
+Join q to the kernel fence. p is zero-based. Route uses the joblog codes above, so H
+distinguishes a light prediction from other sysmem draws even without joblog. fmt and s are the primary colour's pixel format
+and sample count. in is the largest bound texture, including vertex bindings. src is a bit
+mask of earlier colour producers in this command, prev the last writer index plus one (0 if
+unknown). Bindings do not prove sampling, full coverage or identical contents. gm contains
+the actual GMEM load/store slot masks in hex. px counts the aligned event region in pixels,
+including row padding. cond indicates that empty bins may skip transfers. These fields are
+not external memory counters or separate transfer timers. Zero fields for a copy, dispatch,
+or missing colour attachment do not imply a zero cost. changed=1 marks an actual switch from
+the sysmem prediction. Check the pass count, stamps and full records before drawing conclusions.

@@ -102,7 +102,7 @@ installed is left out, and said.
 | `ufs_driver_test.c` | The storage's driver (`board/ufs.c`), unchanged, against a loader: a thread that answers its page over a made-up disk and notes every request (`board/ufshc.c`, its own controller driver, is left out: there and not used) | Partitions become devices and whole units do not; reads of any offset and length go a bufferful at a time; without `ufs_write=1` nothing takes a write; with it only darwin does, whole blocks from `storage { }`'s `write-first` to the partition's end, and only for the process that holds the claim; a loader offer or a partition that differs from the board's in anything makes no write possible; a loader that fails or goes silent is an error and is asked nothing more; a page whose buffer or block sizes no request could be made with makes no devices. In every scenario the loader is never asked for a write outside what the port may write |
 | `var_store_test.c` | The data volume's store (`init/var_store.c`), as it is, built against libmini's header with the host's C library behind it, over a sparse file standing in for the partition darwin | `var_store erase` zeroes the archive of each slot whose header checks out, a last part block too, then the header, and writes nothing past what the header said; a header that claims more than a slot holds is no header; the keychain is packed only with `var_store_keychain=1`, nothing else by that name is left out, and the rest of the directories left out stay so. |
 | `init_test.c` | Process 1 (`init/init.c`), as it is, built against libmini's header with the host's C library behind it: its paths under `/private` in a directory of the test's, its children only noted, the boot line the test's | A preferences file a boot argument asks for (`dark=1`, `btnolpcore=1`) is made anew where it is named and given to mobile: a symbolic link, a second name of a file of root's or a linked directory that the store put back in its way is not followed, and root's file is left as it was. A job line of more words than there is room for is not run, rather than run with its `&` lost; a job list longer than its buffer runs no half line; a directory record of length 0 ends each of the walks; `sleep` and `epoch=` with more digits than a number holds give a day and no clock; the kernel's build date is read from its version string as the kernel reads it (`drivers/iokit/build_date.h`), and the clock is raised to the newest time of the volumes, left when it is ahead of them, and not taken to a stamp more than ten years past the build; the PMIC clock's count (`hw.rtc_seconds`) and the host's `epoch=` give the difference saved in `/private/var/db/rtc-offset` (made anew, not written through a link the store put back), and a boot without the host raises the clock to the count plus it, never back, never past ten years after the build, with a difference below 0 taken and a file of words or none left alone; an exec that fails with `etc/quiet` gives process 1 its standard error back, and `>>` on an exec line is refused. |
-| `darwin_tools_test.py` | The parts of the Darwin image tool (`darwin/tools/mkimage26.py`) that need no IPSW | Which files a pruned image leaves out and keeps; a thin or fat Mach-O is arm64e by its subtype, whatever its capability bits; a file with the fat magic that is no Mach-O (a Java class file, a header cut short) is not one and does not stop the tool; a string table keeps English, Base and its `Loc` keys; of `MODEM_FW` an SDX55 modem's files go in as they are, another's as its driver looks for them. |
+| `darwin_tools_test.py` | The parts of the Darwin image tool (`darwin/tools/mkimage26.py`) that need no IPSW | Which files a pruned image leaves out and keeps; a thin or fat Mach-O is arm64e by its subtype, whatever its capability bits; a file with the fat magic that is no Mach-O (a Java class file, a header cut short) is not one and does not stop the tool; a string table keeps English, Base and its `Loc` keys; of `MODEM_FW` an SDX55 modem's files go in as they are, another's as its driver looks for them. The ActionMarks cases check the annotated tours, unchanged gestures and waits, distinct labels and the argument limit. |
 | `to_bench_test.c` | Export a nested directory tree with the RAM test helper | Sibling directories survive traversal and each regular file appears exactly once |
 | `jb_preinstall_test.py` | `components/tweaks/tools/jb-preinstall.py`, run on a prefix and .debs made in the test | A package goes into the prefix and into dpkg's database, through a link the prefix has inside itself; a .deb whose SHA256 is not the index's, a file under a link that leads out of the prefix (the package's own or the prefix's) and a hard link to a file outside it are refused, and nothing is written outside |
 | `apfs_image_test.sh`, `image_file_test.c` | The image builder (`tools/apfs/mkapfs.py`) and the kernel's APFS reader (`bsd/miscfs/apfs/apfs_lib.c`, built here as `apfs-tool`) against each other, and the drivers' lookup of firmware in the RAM disks (`board/image.c`) on what they make | Every entry of every volume of two made-up images (firmware stored as it is, compressed text, a file in its attribute, a link, a second volume) reads back as it was made; firmware stored as it is is used where it lies in the RAM disk, a compressed file is read out once and kept; md1 is looked in before md0; a directory, an empty file, a missing one and a path too long for the lookup are nothing; a directory record whose name has a zero byte or a '/' in it (its block summed again) is reported as damage, not listed, and one that names the root again is not walked into |
@@ -505,6 +505,20 @@ output excludes the entry from the verified seed.
   Keep the .req files private. They contain function constants and selected
   control bytes. Full unmasked uniforms are omitted. Never publish the
   reference, a sidecar or a generated cache. Review any recipe before sharing.
+* For a private RAM-only run of the local system renderer, keep metal_recipe=1,
+  out_mb=64 and explicitly select e.g. metal_recipe_air=backboardd,SpringBoard.
+  The small client allowlist is in runtime/fp32_probe.h. No wildcard or storage
+  option is accepted. No extra files by default. The process must report
+  metal-recipe: private A1 inputs. This mode keeps raw AIR, including linked
+  modules, beside R1 requests and adds a cold writer tag per key. The bounds
+  per process are 2 MiB per module, 12 MiB total and 4096 extra records.
+  All captures, manifests and raw bytes stay in a private development
+  directory (0700) off-tree. Do not share, log, publish or seed these files.
+  Use --private-air on seed-capture.py and on both seed-replay.py steps,
+  always with the same private reference. Only a missing IPSW span may use
+  this source. Verify the whole output. Exit 3 includes an incomplete tagged
+  request. seed_replay_test.py also tests deduplication, owner tags, corrupt
+  inputs, explicit opt-in, and replay without the synthetic metallibs.
 * seed-replay.py recover needs --host, --root (the unpacked IPSW),
   --libraries (relative metallib names, one per line), --recipe (new file)
   and --reference (directory of records). Without a sidecar only provable
@@ -530,3 +544,23 @@ source actions, late resolves, odd-sized destination levels and rejection
 before narrowing. They check the R2D base and pitch for both D32 formats,
 the bytes on either side and D32 Min and Max encoding under metal_apple3.
 The host does not execute the reduction shader.
+
+### Timing a gesture tour
+
+With an unmarked foreground tour such as RC_JOBS=darwin/userland/rc.jobs.fps,
+set ACTION_MARKS=1 while building the private image. To annotate a staged job
+list instead, use the following command on a fresh output path and stage the
+result as etc/rc.jobs before packing the image.
+
+    python3 -IB darwin/tools/mark_actions.py rc.jobs rc.jobs.marked
+
+Each rwtouch action gains an fb-mark pair using mach_absolute_time in
+microseconds. The end includes the original wait after the action. Names
+identify the requested gesture, so confirm the screen or the application's
+open acknowledgement too. A foreground to_bench export is bracketed by two
+short marker jobs. A long touch command is split between actions when the
+markers would exceed the runner's 63 words. RC_JOBS with its own marks, such
+as rc.jobs.cadence, needs no annotation. No touches are added by the tool.
+
+Test the transformation without a device with
+python3 -IB workbench/darwin_tools_test.py ActionMarks.

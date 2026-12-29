@@ -8,6 +8,7 @@ nothing has authenticated when it is read, and the launchd jobs mkjobs.py writes
 """
 import importlib.util
 import io
+import re
 import os
 import plistlib
 import shutil
@@ -725,6 +726,58 @@ class CadenceTests(unittest.TestCase):
             self.assertEqual(self.tool.report(records[:-1]), 1)
 
 
+class ActionMarks(unittest.TestCase):
+    def setUp(self):
+        self.tool = load('mark_actions')
+
+    def check_tour(self, text):
+        marked = self.tool.annotate(text)
+        def plan(script):
+            gestures, others = [], []
+            for row in script.splitlines():
+                self.assertLess(len(row.split()), 64)
+                if row.startswith(self.tool.TOUCH):
+                    gestures.extend(re.sub(r' mark [a-zA-Z0-9_-]+', '', row).split()[1:])
+                else:
+                    others.append(row)
+            return gestures, others
+        self.assertEqual(plan(text), plan(marked))
+        labels = re.findall(r' mark ([a-zA-Z0-9_-]+)', marked)
+        self.assertTrue(all(len(k) <= 48 for k in labels))
+        self.assertEqual(len(labels), len(set(labels)))
+        self.assertTrue(labels)
+        self.assertEqual([x[:-6] + '-end' for x in labels[::2]], labels[1::2])
+        self.assertTrue(all(k.endswith('-start') for k in labels[::2]))
+        self.assertIn('to_bench-start', labels[-2])
+        return marked
+
+    def test_shipped_tours(self):
+        for name in ('fps', 'apps'):
+            self.check_tour((ROOT / ('darwin/userland/rc.jobs.' + name)).read_text())
+
+    def test_gestures(self):
+        h = self.tool.TOUCH
+        marked = self.check_tour(
+            'sleep 4\n' + h + (' swipe .85 .5 .15 .5 200 wait 3' * 6) +
+            '\n' + h + ' swipe .15 .5 .85 .5 wait 3 swipe .9 .004 .9 .6 300 wait 5\n' +
+            h + ' swipe .5 .95 .5 .3 200 wait 4 open com.apple.calculator wait 6\n' +
+            self.tool.EXPORT + ' /tmp/synthetic\n')
+        self.assertIn('a006-swipe-left-end', marked)
+        self.assertIn('a007-swipe-right-start', marked)
+        self.assertIn('a008-control-center-open-start', marked)
+        self.assertIn('a009-control-center-close-end', marked)
+        self.assertIn('wait 6 mark a010-open-calculator-end', marked)
+        self.assertGreater(marked.count(h + ' mark a00'), 3)
+
+    def test_refusals(self):
+        for row in ('sleep 30', self.tool.TOUCH + ' mark x-start',
+                    self.tool.TOUCH + ' tap 0', self.tool.TOUCH + ' open id &',
+                    self.tool.EXPORT + ' >> /tmp/out', self.tool.EXPORT + ' x' * 63,
+                    '#' * 65525 + '\n' + self.tool.EXPORT):
+            with self.assertRaises(ValueError):
+                self.tool.annotate(row)
+
+
 class SlpiImage(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
@@ -897,10 +950,10 @@ class LinksOfTheImage(unittest.TestCase):
         self.assertEqual(self.links(self.dir / 'fresh/rootfs'), wanted)
 
     def test_a_link_to_this_machine_stops_the_image(self):
-        os.symlink('/home/somebody/elsewhere/rootfs/sbin/fsck_hfs', self.rootfs / 'System/fsck_hfs')
+        os.symlink('/home/user/elsewhere/rootfs/sbin/fsck_hfs', self.rootfs / 'System/fsck_hfs')
         with self.assertRaises(SystemExit) as stopped:
             self.links(self.rootfs)
-        self.assertIn('System/fsck_hfs is a link to /home/somebody', str(stopped.exception))
+        self.assertIn('System/fsck_hfs is a link to /home/user', str(stopped.exception))
 
 
 if __name__ == '__main__':

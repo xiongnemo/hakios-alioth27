@@ -669,6 +669,14 @@ void CommandBuffer::enablePassLog(uint32_t width, uint32_t height, bool summary,
 }
 
 // One line per completed command buffer. Keep the counter arithmetic in ticks.
+static char passRoute(const CommandBuffer::PassTime& p) {
+    if (p.kind == CommandBuffer::kPassClear) return 'C';
+    if (p.kind == CommandBuffer::kPassCopy) return 'B';
+    if (p.kind == CommandBuffer::kPassDispatch) return 'K';
+    if (p.tiles) return 'G';
+    return p.sysmemWhy.find("its like weighed ") == 0 ? 'H' : 'S';
+}
+
 // Pass timings can leave gaps at either end and between passes. A truncated
 // or overlapping profile has no valid decomposition and must say so.
 void CommandBuffer::logJob(uint32_t minUs, int (*emit)(const char*, void*), void* context) const {
@@ -712,11 +720,9 @@ void CommandBuffer::logJob(uint32_t minUs, int (*emit)(const char*, void*), void
     for (size_t i : top) {
         if (i == n) break;
         const PassTime& p = profiled_[i];
-        const char route = p.kind == kPassClear ? 'C' : p.kind == kPassCopy ? 'B' : p.kind == kPassDispatch ? 'K' :
-                           p.tiles ? 'G' : p.sysmemWhy.find("its like weighed ") == 0 ? 'H' : 'S';
         len = snprintf(line + used, sizeof(line) - used, " p=%zu@%llu+%llu/%c/%ux%u/%u/%u/%u",
                        i, (unsigned long long)(ticks[2*i] - start), (unsigned long long)duration(i),
-                       route, p.width, p.height, p.draws, p.fetches, p.tiles);
+                       passRoute(p), p.width, p.height, p.draws, p.fetches, p.tiles);
         if (len < 0 || size_t(len) >= sizeof(line) - used) return;
         used += len;
     }
@@ -900,6 +906,40 @@ bool CommandBuffer::logSubmitPasses(void (*emit)(const char*)) const {
                  fence_, i, profiled_.size(), unsigned(p.kind), p.width, p.height, p.draws, p.fetches, p.tiles,
                  a && b > a ? unsigned((b-a) / 19.2 + 0.5) : 0, m.largestFS, m.previous,
                  (unsigned long long)m.sampled, m.load, m.store, m.extra, m.tail);
+        emit(line);
+    }
+    return true;
+}
+
+// Select by actual native pass and final route at completion. In particular,
+// don't let a small intervening pass or the 32-pass editor cutoff hide the
+// first compositor pass. No extra GPU packets, raw addresses or surface data.
+bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>& seen) const {
+    if (!cost_ || !emit || !fence_ || status() != kCompleted || cost_->overflow || !profileStamps_ ||
+        profiled_.empty() || profiled_.size() > kMaxProfiled) return false;
+    const auto* t = static_cast<const uint64_t*>(profileStamps_->contents());
+    unsigned mask = 0;
+    for (size_t i = 0; i < profiled_.size(); ++i) {
+        if (!t[2*i] || t[2*i+1] <= t[2*i] || (i && t[2*i] < t[2*i-1])) return false;
+        const auto& p = profiled_[i];
+        if (p.kind != kPassDraw) continue;
+        if (p.width == 1088 && p.height == 2432 && p.draws >= 10) mask |= 8;
+        if (p.width == 1080 && p.height == 2400 && p.draws >= 60)
+            mask |= cost_->passes[i].changed ? 4u : p.tiles ? 2u : 1u;
+    }
+    mask = SubmitCost::frameGroup(mask, t[2 * profiled_.size() - 1] - t[0]);
+    if (!mask || !(mask & ~seen.fetch_or(mask))) return false;
+    for (size_t i = 0; i < profiled_.size(); ++i) {
+        const auto& p = profiled_[i];
+        const auto& m = cost_->passes[i];
+        char line[384];
+        snprintf(line, sizeof(line), "frP: q=%u p=%zu/%zu k=%u %ux%u fmt=%u s=%u d=%u f=%u t=%u us=%u fs=%u prev=%u src=%llx"
+                 " in=%ux%u/%u ls=%u%u gm=%x/%x px=%u cond=%u changed=%u fx=%u/%u/%u route=%c x=%x end=%x!",
+                 fence_, i, profiled_.size(), unsigned(p.kind), p.width, p.height, m.format, m.samples,
+                 p.draws, p.fetches, p.tiles, unsigned((t[2*i+1] - t[2*i])/19.2 + 0.5), m.largestFS, m.previous,
+                 (unsigned long long)m.sampled, m.inputW, m.inputH, m.input, m.load, m.store, m.tileLoad,
+                 m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
+                 m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail);
         emit(line);
     }
     return true;

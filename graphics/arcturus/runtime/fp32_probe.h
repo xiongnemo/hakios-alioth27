@@ -171,6 +171,40 @@ hm_metal_opt_in(uint32_t chip, const char *name, const char *args, const char *k
 	return (length == 1 && *value == '1') || (length == strlen(name) && !memcmp(value, name, length));
 }
 
+/* Raw compiler inputs are a separate, explicit, local RAM experiment. Only
+ * these system renderers and the validation app. Never enable every client. */
+static inline bool
+hm_recipe_air_requested(uint32_t chip, const char *name, const char *args)
+{
+	static const char *const clients[] = {"backboardd", "SpringBoard", "PosterBoard", "MercuryPosterExtension",
+	    "WidgetRenderer_Default", "iconservicesagent", "SystemCheck"};
+	const char *v;
+	size_t n;
+	if (chip != 0x06050002u || !hm_device_process(name) ||
+	    !hm_device_option(args, "metal_recipe", &v, &n) || n != 1 || *v != '1' ||
+	    !hm_device_option(args, "out_mb", &v, &n) || n != 2 || memcmp(v, "64", 2) ||
+	    !hm_device_option(args, "var_store", &v, &n) || v ||
+	    !hm_device_option(args, "var_apfs", &v, &n) || v ||
+	    !hm_device_option(args, "ufs_write", &v, &n) || v ||
+	    !hm_device_option(args, "metal_recipe_air", &v, &n) || !v || n > 127 || v[n-1] == ',') return false;
+	unsigned seen = 0;
+	bool picked = false;
+	while (n) {
+		const char *sep = (const char *)memchr(v, ',', n);
+		size_t len = sep ? (size_t)(sep - v) : n;
+		unsigned bit = 0;
+		for (size_t i = 0; i < sizeof(clients)/sizeof(clients[0]); ++i)
+			if (len == strlen(clients[i]) && !memcmp(v, clients[i], len)) bit = 1u << i;
+		if (!bit || (bit & seen)) return false;
+		seen |= bit;
+		if (len == strlen(name) && !memcmp(v, name, len)) picked = true;
+		if (!sep) break;
+		v = sep + 1;
+		n -= len + 1;
+	}
+	return picked;
+}
+
 /* metal_archive: the Arcturus binary archive. */
 static inline bool
 hm_archive_requested(uint32_t chip, const char *name, const char *args)
