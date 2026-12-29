@@ -426,6 +426,21 @@ TEST(surface_row_selector_requires_a_unique_bounded_decimal_pitch) {
         CHECK_EQ(hm_surface_row(bad), 0u);
 }
 
+TEST(upload_views_require_a_named_client_and_both_host_import_permissions) {
+    const char* arg = "metal_upload_ro=1 metal_upload_view=backboardd";
+    const uint32_t chip = 0x06050002u;
+    CHECK(hm_upload_view_requested(chip, "backboardd", arg));
+    CHECK(!hm_upload_view_requested(0x06030500u, "backboardd", arg));
+    CHECK(!hm_upload_view_requested(chip, nullptr, arg));
+    CHECK(!hm_upload_view_requested(chip, "SpringBoard", arg));
+    for (const char* opt : {"", "metal_upload_ro=1", "metal_upload_ro=1 metal_upload_view=1",
+            "metal_upload_ro=1 metal_upload_view=0", "metal_upload_view=backboardd",
+            "metal_upload_ro=1 metal_upload_view=backboardd metal_upload_view=backboardd",
+            "metal_upload_ro=1 metal_upload_view=backboardd metal_nocopy=0",
+            "metal_upload_ro=icons metal_upload_view=backboardd"})
+        CHECK(!hm_upload_view_requested(chip, "backboardd", opt));
+}
+
 TEST(skip_failed_import_leaves_eligible_pitches_and_planes_alone) {
     constexpr uint32_t chip = 0x06050002u;
     const char* who = "backboardd";

@@ -1747,3 +1747,87 @@ TEST(c_api_volume_sampling_is_opt_in_per_device_and_keeps_the_heap_and_upload_in
     arcturus_engine_close(a);
     arcturus_engine_close(b);
 }
+
+TEST(only_plain_aligned_colour_rows_can_defer_a_read_only_upload_copy) {
+    alignas(16384) uint8_t pages[32768]{};
+    auto* d = arcturus_engine_open_fake();
+    int ro = 0;
+    auto* src = arcturus_engine_buffer_new_upload(d, pages + 8192, 10752, nullptr, nullptr, &ro);
+    CHECK(src && ro);
+    if (!src) { arcturus_engine_close(d); return; }
+    for (auto format : {70u, 71u, 80u, 81u}) {
+        // Last row ends exactly at the caller's logical boundary.
+        auto* view = arcturus_engine_texture_new_upload_view(src, format, 64, 41, 1, 256, 256);
+        CHECK(view && arcturus_engine_texture_contents(view) == pages + 8192 + 256);
+        arcturus_engine_texture_free(view);
+    }
+    for (unsigned usage : {2u, 3u, 4u, 5u, 7u, 16u, ~0u})
+        CHECK(!arcturus_engine_texture_new_upload_view(src, 80, 64, 41, usage, 256, 256));
+    for (unsigned format : {0u, 10u, 204u, 252u, 500u})
+        CHECK(!arcturus_engine_texture_new_upload_view(src, format, 64, 41, 1, 256, 256));
+    CHECK(!arcturus_engine_texture_new_upload_view(src, 80, 64, 42, 1, 256, 256));
+    CHECK(!arcturus_engine_texture_new_upload_view(src, 80, 64, 41, 1, 32, 256));
+    CHECK(!arcturus_engine_texture_new_upload_view(src, 80, 64, 41, 1, UINT64_MAX - 63, 256));
+    CHECK(!arcturus_engine_texture_new_upload_view(src, 80, 246, 9, 1, 0, 992));
+    auto* own = arcturus_engine_buffer_upload_copy(d, src);
+    CHECK(own);
+    CHECK(!arcturus_engine_texture_new_upload_view(src, 80, 64, 41, 1, 256, 256));
+    CHECK(!arcturus_engine_texture_new_upload_view(own, 80, 64, 41, 1, 256, 256));
+    arcturus_engine_buffer_free(own);
+    arcturus_engine_buffer_free(src);
+    arcturus_engine_close(d);
+}
+
+TEST(upload_view_blits_use_live_rows_and_follow_a_later_promotion_before_commit) {
+    alignas(16384) uint8_t pages[32768];
+    auto* d = arcturus_engine_open_fake();
+    auto* q = arcturus_engine_queue_new(d);
+    for (bool promote : {false, true}) {
+        memset(pages, 0xad, sizeof pages);
+        auto* p = pages + 8192;
+        int ro = 0;
+        std::atomic<int> releases{0};
+        auto* src = arcturus_engine_buffer_new_upload(d, p, 10752,
+            [](void* ctx){ ++*static_cast<std::atomic<int>*>(ctx); }, &releases, &ro);
+        // Metal's usage=Unknown may be a blit source. The original stays
+        // read-only even if a CPU or ordinary texture use later promotes it.
+        auto* rows = arcturus_engine_texture_new_upload_view(src, 80, 60, 40, 0, 256, 256);
+        auto* dst = arcturus_engine_texture_new(d, 2, 80, 60, 40, 7);
+        CHECK(src && ro && rows && dst);
+        if (!rows || !dst) return;
+        CHECK(arcturus_engine_texture_contents(rows) == p + 256);
+        auto* cb = arcturus_engine_cb_new(q);
+        CHECK_EQ(arcturus_engine_cb_blit(cb, rows, 0, 0, 0, 60, 40, dst, 0, 0, 0, 60, 40, 0), 0);
+        uint8_t* data = p;
+        auto* owned = promote ? arcturus_engine_buffer_upload_copy(d, src) : nullptr;
+        if (promote) {
+            CHECK(owned);
+            if (!owned) return;
+            data = static_cast<uint8_t*>(arcturus_engine_buffer_contents(owned));
+            CHECK(data != p);
+        }
+        uint8_t expected[40][240], actual[40][240]{};
+        for (unsigned i = 0; i < 40; ++i) {
+            for (unsigned j = 0; j < 240; ++j)
+                expected[i][j] = uint8_t(i + j + 1);
+            memcpy(data + 256 + i * 256, expected[i], 240);
+        }
+        arcturus_engine_texture_free(rows);
+        arcturus_engine_buffer_free(owned);
+        arcturus_engine_buffer_free(src);
+        CHECK_EQ(releases.load(), 0);
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK_EQ(arcturus_engine_cb_status(cb), ARCTURUS_ENGINE_COMPLETED);
+        CHECK_EQ(arcturus_engine_texture_read(dst, 0, 0, 60, 40, actual, 240), 0);
+        CHECK(!memcmp(expected, actual, sizeof actual));
+        CHECK_EQ(p[-1], 0xad);
+        CHECK_EQ(p[10752], 0xad);
+        CHECK_EQ(p[256], promote ? 0xad : 1);
+        arcturus_engine_cb_free(cb);
+        arcturus_engine_texture_free(dst);
+        CHECK_EQ(releases.load(), 1);
+    }
+    arcturus_engine_queue_free(q);
+    arcturus_engine_close(d);
+}

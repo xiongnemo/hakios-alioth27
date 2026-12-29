@@ -1024,6 +1024,23 @@ arcturus_engine_texture* arcturus_engine_texture_new_iosurface_plane(arcturus_en
     return r;
 }
 
+arcturus_engine_texture* arcturus_engine_texture_new_upload_view(arcturus_engine_buffer* b, unsigned format,
+        unsigned width, unsigned height, unsigned usage, uint64_t offset, uint64_t pitch) {
+    if (!b || !b->buffer->bo().readOnlyHost() || b->buffer->uploadCopy() ||
+        (usage && usage != kTextureUsageRead)) return nullptr;
+    switch (PixelFormat(format)) {
+    case PixelFormat::kRGBA8Unorm:
+    case PixelFormat::kRGBA8UnormSrgb:
+    case PixelFormat::kBGRA8Unorm:
+    case PixelFormat::kBGRA8UnormSrgb:
+        // Even Unknown stays source-only on this handle. overBuffer checks
+        // row size, pitch and offset alignment, overflow and logical length.
+        return arcturus_engine_texture_new_buffer(b, unsigned(TextureType::k2D), format, width, height,
+                                                  kTextureUsageRead, offset, pitch);
+    default: return nullptr;
+    }
+}
+
 arcturus_engine_texture* arcturus_engine_texture_new_buffer(arcturus_engine_buffer* b, unsigned type, unsigned pixelFormat, unsigned width, unsigned height, unsigned usage,
                                                       uint64_t offset, uint64_t bytesPerRow) {
     TextureDesc desc;

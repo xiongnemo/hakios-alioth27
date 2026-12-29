@@ -118,6 +118,10 @@ arcturus_engine_buffer *arcturus_engine_buffer_new_host(arcturus_engine_device *
  * finish. Use the same private copy for ALL accesses after a possible write. */
 arcturus_engine_buffer *arcturus_engine_buffer_new_upload(arcturus_engine_device *, void *, uint64_t,
     void (*released)(void*), void *, int *read_only);
+/* A 2D read-only host view for a blit SOURCE only. Before any other use
+ * get the writable buffer and make the same view over that allocation. */
+arcturus_engine_texture *arcturus_engine_texture_new_upload_view(arcturus_engine_buffer *, unsigned pixel_format,
+    unsigned width, unsigned height, unsigned usage, uint64_t offset, uint64_t pitch);
 arcturus_engine_buffer *arcturus_engine_buffer_upload_copy(arcturus_engine_device *, arcturus_engine_buffer *);
 void arcturus_engine_buffer_free(arcturus_engine_buffer *buffer);
 void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
