@@ -448,9 +448,44 @@ test_swap_wait(void)
 	assert(fb_swap_answer(0xffffffffu, 1, ask|1, 0, 0) == FB_SWAP_BUSY);
 }
 
+static void
+test_color_requests(void)
+{
+	uint8_t bytes[3085] = {0};
+	uint8_t *v = bytes + 1; /* the inline input need not be naturally aligned */
+	uint64_t in[2] = {9, 0};
+	struct fb_color_note n;
+	assert(fb_color_note_make(27, NULL, 0, 0, NULL, 0, 3084, &n) && !strcmp(n.shape, "query"));
+	assert(fb_color_note_make(57, NULL, 0, 1, NULL, 0, 0, &n));
+	assert(!fb_color_note_make(27, NULL, 0, 0, NULL, 0, 3083, &n));
+	assert(!fb_color_note_make(17, NULL, 0, 0, NULL, 3084, 0, &n));
+	assert(fb_color_note_make(17, NULL, 0, 0, v, 3084, 0, &n) && !strcmp(n.shape, "zero"));
+	unsigned signature = n.signature;
+	v[3083] = 2;
+	assert(fb_color_note_make(17, NULL, 0, 0, v, 3084, 0, &n) && signature != n.signature);
+	assert(fb_color_note_make(84, NULL, 0, 0, v, 4, 0, &n));
+	assert(!fb_color_note_make(55, in, 1, 0, v, 71, 0, &n));
+	assert(!fb_color_note_make(55, NULL, 1, 0, v, 72, 0, &n));
+	v[7] = v[39] = v[71] = 1;
+	assert(fb_color_note_make(55, in, 1, 0, v, 72, 0, &n));
+	assert(n.key == 9 && !strcmp(n.shape, "equal-diagonal64"));
+	signature = n.signature;
+	v[16] = 7;
+	assert(fb_color_note_make(55, in, 1, 0, v, 72, 0, &n));
+	assert(strcmp(n.shape, "equal-diagonal64") && n.signature != signature);
+	assert(!fb_color_note_make(68, in, 1, 0, v, 8, 0, &n));
+	in[0] = 6;
+	assert(fb_color_note_make(68, in, 1, 0, v, 8, 0, &n));
+	in[0] = 0x10000;
+	assert(fb_color_note_make(50, in, 2, 0, NULL, 0, 0, &n) && !strcmp(n.shape, "65536/0"));
+	assert(!fb_color_note_make(50, in, 1, 0, NULL, 0, 0, &n));
+	assert(!fb_color_note_make(5, in, 2, 0, v, 72, 0, &n));
+}
+
 int
 main(void)
 {
+	test_color_requests();
 	test_swap_wait();
 	test_rotation();
 	test_pulse();

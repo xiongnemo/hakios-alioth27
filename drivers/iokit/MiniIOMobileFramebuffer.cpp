@@ -311,6 +311,8 @@ static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", FB_WAIT_DEFAULT);
 static TUNABLE(uint32_t, gRotation, "fb_rotation", 0);
 /* Boot-arg fb_pulse=1 reports half-second per-client VSync sends, SwapEnd and SwapWait costs on verified alioth 120 Hz. */
 static TUNABLE(uint32_t, gPulse, "fb_pulse", 0);
+/* Boot-arg fb_color_trace=1 on alioth logs backboardd colour request shapes and changes without programming the display. */
+static TUNABLE(uint32_t, gFBColorTrace, "fb_color_trace", 0);
 /* Boot-arg fb_swap_guard=1: on alioth distinguish repeated front/pending layers from swaps still missing
  * a write, and time actual GPU submissions from SwapEnd. =2 also keeps the previous picture instead of
  * presenting a different stale full-screen page after 33 ms. Multi-layer swaps keep their old policy.
@@ -3814,6 +3816,28 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	return result;
 }
 
+/* No private bytes in the log. Each selector gets its own budget so a
+ * rapid series of matrix requests cannot hide the initial gamma query. */
+static void
+fbColorTrace(uint32_t selector, const IOExternalMethodArguments *args)
+{
+	static uint32_t last[85], count[85];
+	if (selector >= 85 || args->structureInputDescriptor || args->structureOutputDescriptor) return;
+	const struct hakios_board *board = hakios_board();
+	if (!board || !board->name || strcmp(board->name, "alioth")) return;
+	char proc[32] = "";
+	proc_selfname(proc, sizeof(proc));
+	if (strcmp(proc, "backboardd")) return;
+	struct fb_color_note note;
+	if (!fb_color_note_make(selector, args->scalarInput, args->scalarInputCount, args->scalarOutputCount,
+	    args->structureInput, args->structureInputSize, args->structureOutputSize, &note)) return;
+	if (__atomic_exchange_n(&last[selector], note.signature, __ATOMIC_RELAXED) == note.signature) return;
+	const unsigned n = __atomic_add_fetch(&count[selector], 1u, __ATOMIC_RELAXED);
+	if (n <= 24)
+		IOLog("fb-color: backboardd sel=%u key=%u n=%u shape=%s answer=%s\n", selector, note.key, n,
+		    note.shape, selector == 27 || selector == 57 ? "zero" : "ignored");
+}
+
 IOReturn
 IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArguments * args)
 {
@@ -3984,6 +4008,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		break;
 	}
 
+	if (gFBColorTrace == 1) fbColorTrace(selector, args);
 	if (selector < 128 && !(gFBLogged[selector / 64] & (1ULL << (selector % 64)))) {
 		gFBLogged[selector / 64] |= 1ULL << (selector % 64);
 		IOLog("MiniIOMobileFramebuffer: selector %u not implemented (scalars %u in [0x%llx 0x%llx 0x%llx], %u out; "

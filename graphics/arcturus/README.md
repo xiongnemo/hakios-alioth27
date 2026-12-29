@@ -626,6 +626,29 @@ linear Display P3. A view may have no tag. These tags identify explicit names on
 Compare ordinals only inside one submission. Shared backing does not imply identical
 samples, transforms or destination contents.
 
+### Check the compositor's luminance pass on alioth
+
+Leave `metal_luma_boost` unset to preserve the current skip. With the same display settings and
+picture, compare two A650 runs. Keep `metal-luma:` lines from the engine.
+
+* `metal_luma_boost=probe` inspects backboardd's bindings and still skips the draw.
+* `metal_luma_boost=backboardd` submits only the checked `std_vert1_lph+luma_boost_lph`
+  draw. It must fetch and write a single BGRA8 target, have a separate 2D lookup texture
+  in slot 3 and at least six bytes from the offset of fragment buffer 1. The trial uses the
+  compositor's own program and data. A failed check leaves the skip in place. The older
+  `=1` experiment is unrestricted and unsuitable for this comparison.
+* Compare `action=skip check=ok` with `action=encode check=ok`. The latter is a decision to
+  continue down the normal encoding path. Confirm completion and compare the visible image
+  separately. Counts are per result and logged for the first three draws, then at 60, 600
+  and 6000. No lookup data, colour values, buffer contents or addresses appear in the trace.
+
+Optionally add kernel argument `fb_color_trace=1` on both runs. `fb-color:` reports the first
+request and changes in selected inline backboardd display calls, up to 24 lines per selector.
+The trace leaves existing replies unchanged. Gamma queries still return zero and writes
+are ignored. `equal-diagonal64` means only that a 72-byte payload has three equal nonzero
+eight-byte diagonal groups and zeros elsewhere. This does not identify the numeric format
+or calibrate a panel. Neither switch changes display capabilities, backlight or panel commands.
+
 ### Inspect a short compositor submission
 
 On the A650 add `metal_frame_map=backboardd` alongside `gpu_cost_at=S gpu_log=1 metal_fps`

@@ -103,6 +103,50 @@ hm_camera_requested(bool a650, const char *name, const char *args)
 	       hm_device_option(args, "metal_camera", &value, &length) && length == 1 && value[0] == '1';
 }
 
+/* Value 1 is the original unrestricted experiment. Only the exact K40
+ * window server may opt in to the checked draw or its observe-only twin. */
+enum hm_luma_mode { HM_LUMA_OFF, HM_LUMA_ALL, HM_LUMA_OBSERVE, HM_LUMA_CHECKED };
+static inline enum hm_luma_mode
+hm_luma_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *v;
+	size_t n;
+	if (!hm_device_option(args, "metal_luma_boost", &v, &n) || !v) return HM_LUMA_OFF;
+	if (n == 1 && v[0] == '1') return HM_LUMA_ALL;
+	if (chip != 0x06050002u || !name || strcmp(name, "backboardd")) return HM_LUMA_OFF;
+	if (n == 5 && !memcmp(v, "probe", n)) return HM_LUMA_OBSERVE;
+	return n == strlen(name) && !memcmp(v, name, n) ? HM_LUMA_CHECKED : HM_LUMA_OFF;
+}
+
+struct hm_luma_bindings {
+	unsigned format, samples, reads, writes;
+	bool single_target;
+	unsigned lut_type, lut_samples;
+	bool separate;
+	uint64_t coeff_size, coeff_offset;
+};
+
+/* The observed 24B119 SDR draw reads the existing colour at 0, a 2D
+ * lookup at texture 3 and three half values at fragment buffer 1. No substitute
+ * shader, HDR format, coordinate transform or guessed coefficients. */
+enum hm_luma_check { HM_LUMA_OK, HM_LUMA_PROGRAM, HM_LUMA_TARGET, HM_LUMA_LUT, HM_LUMA_BUFFER };
+static inline enum hm_luma_check
+hm_luma_check_draw(const char *program, const struct hm_luma_bindings *b)
+{
+	if (!program || strcmp(program, "std_vert1_lph+luma_boost_lph")) return HM_LUMA_PROGRAM;
+	if (!b || b->format != 80 || b->samples != 1 || !b->single_target || b->reads != 1 || b->writes != 1)
+		return HM_LUMA_TARGET;
+	if (b->lut_type != 2 || b->lut_samples != 1 || !b->separate) return HM_LUMA_LUT;
+	if (b->coeff_offset > b->coeff_size || b->coeff_size - b->coeff_offset < 6) return HM_LUMA_BUFFER;
+	return HM_LUMA_OK;
+}
+
+static inline bool
+hm_luma_draw(enum hm_luma_mode mode, enum hm_luma_check check)
+{
+	return mode == HM_LUMA_ALL || (mode == HM_LUMA_CHECKED && check == HM_LUMA_OK);
+}
+
 /* Match MiniIOSurface's row selector, in decimal bytes. A zero row
  * would match an absent option so the caller always checks it first. */
 static inline uint32_t
