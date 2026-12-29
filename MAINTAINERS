@@ -171,6 +171,7 @@ T:	workbench/appcheck_test.c
 T:	workbench/install27_test.c
 T:	workbench/install27_test.py
 T:	workbench/chrono_reply_test.c
+T:	workbench/poster_tmp_test.c
 T:	workbench/darwin_tools_test.py
 T:	workbench/to_bench_test.c
 T:	workbench/jb_preinstall_test.py

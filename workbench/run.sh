@@ -128,6 +128,7 @@ run alioth_flip_test "$HERE/alioth_flip_test.c"
 # parts of the user space that are plain C: the look at the application registry, the widget service's answer, the installer
 run appcheck_test "$HERE/appcheck_test.c"
 run chrono_reply_test "$HERE/chrono_reply_test.c"
+run poster_tmp_test "$HERE/poster_tmp_test.c"
 run install27_test "$HERE/install27_test.c"
 python3 "$HERE/install27_test.py" 2>&1 | tail -3 || failed=1
 run init_test -I"$HERE/../lib/libmini" "$HERE/init_test.c"
