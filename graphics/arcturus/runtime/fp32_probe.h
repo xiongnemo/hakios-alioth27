@@ -441,14 +441,17 @@ static inline int
 hm_compat_mask(uint32_t chip, const char *name, const char *args)
 {
 	const char *value;
-	static const char prefix[] = "iconservicesagent:0x";
-	size_t n;
-	if (chip != 0x06050002u || !name || strcmp(name, "iconservicesagent") ||
+	/* the icon service, the window server and the measuring program, each named in full */
+	static const char *const programs[] = {"iconservicesagent", "backboardd", "ArcFetch"};
+	size_t n, at = 0;
+	for (size_t i = 0; name && i < sizeof(programs) / sizeof(programs[0]); ++i) {
+		if (!strcmp(name, programs[i])) at = strlen(name);
+	}
+	if (chip != 0x06050002u || !at ||
 	    !hm_device_option(args, "metal_compat", &value, &n) || !value ||
-	    n < sizeof(prefix) || n > sizeof(prefix) + 1 ||
-	    memcmp(value, prefix, sizeof(prefix) - 1)) return -1;
+	    n < at + 4 || n > at + 5 || memcmp(value, name, at) || memcmp(value + at, ":0x", 3)) return -1;
 	int mask = 0;
-	for (size_t i = sizeof(prefix) - 1; i < n; ++i) {
+	for (size_t i = at + 3; i < n; ++i) {
 		char c = value[i];
 		int digit;
 		if (c >= '0' && c <= '9') digit = c - '0';

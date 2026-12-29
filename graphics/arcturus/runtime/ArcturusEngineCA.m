@@ -4751,7 +4751,8 @@ hm_device_policy(uint32_t chip)
 		if (hm_linkfc_on) hm_print("metal-linkfc: enabled limit=%u\n", (unsigned)HM_LINKFC_LIMIT);
 		/* The compiler generation depends on the array lowering mode.
 		 * Set it once using the kernel's chip ID, before pruning or warming. */
-		int mask = hm_compat_mask(chip, name, args);
+		const char *own = strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
+		int mask = hm_compat_mask(chip, name, own != NULL && strstr(own, "metal_compat=") != NULL ? own : args);
 		if (mask >= 0) {
 			unsigned flags = 0;
 			hm_compat_stats = arcturus_engine_compiler_probe((unsigned)mask, &flags);

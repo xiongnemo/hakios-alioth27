@@ -1,0 +1,13 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --fill ge metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_compat=ArcFetch:0x01
+/hakios/bin/ArcFetch --fill gne metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_compat=ArcFetch:0x01
+/hakios/bin/ArcFetch --fill go metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128
+/hakios/bin/ArcFetch --fill goe metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128+metal_compat=ArcFetch:0x01
+/hakios/bin/ArcFetch --fill gone metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128+metal_sync_prog=0+metal_compat=ArcFetch:0x01
+/hakios/bin/ArcFetch --fill gv metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=e12:3200000,ae00:3000000,b600:0
+/hakios/bin/ArcFetch --fill gve metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=e12:3200000,ae00:3000000,b600:0+metal_compat=ArcFetch:0x01
+/hakios/bin/ArcFetch --fill sn metal_perfctr=ArcFetch+metal_fb=sysmem:ArcFetch+metal_sync_prog=0
+/hakios/bin/ArcFetch --fill se metal_perfctr=ArcFetch+metal_fb=sysmem:ArcFetch+metal_compat=ArcFetch:0x01
+/hakios/bin/ArcFetch --fill sne metal_perfctr=ArcFetch+metal_fb=sysmem:ArcFetch+metal_sync_prog=0+metal_compat=ArcFetch:0x01
