@@ -7948,7 +7948,7 @@ TEST(a_pass_whose_like_was_light_is_recorded_for_sysmem_alone) {
 // A late framebuffer fetch must be represented in both recordings. Submit one whole pass, even
 // if the last draw uses visibility and forbids replay.
 TEST(gmem_heavy_only_reconsiders_replayable_heavy_fetches_after_light_history) {
-    enum Policy { normal, enabled, forceSysmem, capTiles, appDefaults, compositor, canary, lateQuery, noProfile };
+    enum Policy { normal, enabled, forceSysmem, capTiles, overridden, ordered, compositor, canary, lateQuery, noProfile };
     struct Case { Policy policy; unsigned history, draws, fetches, width, height; bool tiles; };
     const Case cases[] = {
         {normal, 1, 60, 30, 828, 1792, false}, {enabled, 1, 60, 30, 828, 1792, true},
@@ -7958,7 +7958,7 @@ TEST(gmem_heavy_only_reconsiders_replayable_heavy_fetches_after_light_history) {
         {enabled, 5, 81, 61, 828, 1792, true}, {enabled, 1, 59, 59, 828, 1792, false},
         {enabled, 1, 80, 0, 828, 1792, false}, {enabled, 1, 60, 60, 827, 1792, false},
         {enabled, 1, 60, 60, 828, 1788, false}, {forceSysmem, 1, 60, 60, 828, 1792, false},
-        {capTiles, 1, 60, 60, 828, 1792, false}, {appDefaults, 1, 60, 60, 828, 1792, false},
+        {capTiles, 1, 60, 60, 828, 1792, false}, {overridden, 1, 60, 60, 828, 1792, false}, {ordered, 1, 60, 60, 828, 1792, true},
         {normal, 3, 104, 75, 828, 1792, false}, {compositor, 3, 104, 75, 828, 1792, true},
         {compositor, 2, 107, 105, 828, 1792, true}, {compositor, 3, 59, 59, 828, 1792, false},
         {compositor, 3, 104, 0, 828, 1792, false}, {canary, 3, 104, 75, 828, 1792, false},
@@ -7985,8 +7985,8 @@ TEST(gmem_heavy_only_reconsiders_replayable_heavy_fetches_after_light_history) {
         auto cb = r.queue->commandBuffer();
         cb->setGmemMinDraws(32);
         // Use the numeric values sent by the real plug-in, independently of the engine enums.
-        const unsigned mask = c.policy == canary ? 0x0c000280u : c.policy == appDefaults ? 0x04000200u :
-                              !c.history ? 0x04000000u : 0x04000280u;
+        const unsigned mask = c.policy == canary ? 0x0c000280u : c.policy == overridden ? 0x04000240u :
+                              c.policy == ordered ? 0x04000280u : !c.history ? 0x04000000u : 0x04000200u;
         cb->setGmemOff(mask);
         const bool compositorMode = c.policy == compositor || c.policy == normal;
         if (compositorMode) {

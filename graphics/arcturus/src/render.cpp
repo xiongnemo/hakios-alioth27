@@ -4252,7 +4252,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // non-replayable draw: it must split exactly as GMEM alone would.
     const bool singleDraw = gmemSingle_ && (!joins || open_->single) && a6xx::kChipId == 0x06050002u &&
         !gmemGrid_ && !gmemScroll_ && !gmemHeavy_ &&
-        gmemMinDraws_ == 32 && (gmemOff_ & ~kGmemNoStatics) == (kGmemFetchWeight | kGmemOrderAll) &&
+        gmemMinDraws_ == 32 && (gmemOff_ & ~(kGmemNoStatics | kGmemOrderAll)) == kGmemFetchWeight &&
         tileable && !missed && needs == 1 && !program.fs.dualSrcBlend && !d.indirect && !d.visibilityMode &&
         options.rast && options.fbReadOrdered && options.fbReadOrderedSysmem && options.fbReadBarrier &&
         !program.vs.k.numSsbos && !program.fs.k.numSsbos && pass.color0 && !pass.color0->xrRounded() &&
@@ -4381,9 +4381,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             // both ways from its first draw, and choose exactly one stream at close.
             // The plug-in checks the process defaults before opting in. Preserve its actual
             // weighting and ordering bits on both paths. Never relax a hardware or debug veto.
-            const uint32_t policy = gmemOff_ & ~kGmemNoStatics;
+            const uint32_t policy = gmemOff_ & ~(kGmemNoStatics | kGmemOrderAll);
             if (!gmem && gmemHeavy_ != gmemNative_ && a6xx::kChipId == 0x06050002u &&
-                policy == (kGmemFetchWeight | kGmemOrderAll) && gmemMinDraws_ == 32 && pass.color0 &&
+                policy == kGmemFetchWeight && gmemMinDraws_ == 32 && pass.color0 &&
                 plan.samples == 1 && pass.level == 0 &&
                 (gmemNative_ ? (pass.color0->width() == 1080 && pass.color0->height() == 2400 && !pass.slice &&
                                 !pass.depth && !pass.stencil && !pass.resolve && pass.color0->format() == PixelFormat::kBGRA8Unorm)
@@ -4718,7 +4718,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->gmem = gmem;
         open_->plan = plan;
         open_->canRefit = (gmemGrid_ != gmemScroll_) && gmem && a6xx::kChipId == 0x06050002u &&
-            (gmemOff_ & ~kGmemNoStatics) == (kGmemFetchWeight | kGmemOrderAll) &&
+            (gmemOff_ & ~(kGmemNoStatics | kGmemOrderAll)) == kGmemFetchWeight &&
             pass.color0 && pass.color0->format() == PixelFormat::kBGRA8Unorm &&
             pass.color0->width() == 1080 && pass.color0->height() == 2400 &&
             !pass.level && !pass.slice && !pass.resolve && !pass.depth && !pass.stencil &&
