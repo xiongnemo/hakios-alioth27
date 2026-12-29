@@ -6366,6 +6366,53 @@ std::shared_ptr<Texture> msTarget(Rig& r, uint32_t samples = 4) {
 }
 }  // namespace
 
+TEST(frag_coord_xy_drops_only_the_redundant_linear_pixel_request) {
+    using namespace a6xx;
+    Rig r;
+    auto one = target(r);
+    RenderPass pass;
+    pass.color0 = one.get();
+    render::GmemPlan plan;
+    CHECK(render::gmemPlan(pass, &plan, nullptr));
+    const bool saved = render::fragCoordAlone;
+    const Program fetch{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    auto compare = [&](const Program& p, uint32_t extra, bool canDrop) {
+        for (bool tiled : {false, true}) {
+            for (bool on : {false, true}) {
+                render::fragCoordAlone = on;
+                Encoded e(r, p, pass, wholeDraw(6), {}, {}, {}, tiled ? &plan : nullptr);
+                CHECK(e.ok);
+                if (!e.ok) continue;
+                const uint32_t bits = extra | (canDrop && on ? 0u : A6XX_GRAS_CNTL_IJ_LINEAR_PIXEL);
+                CHECK_EQ(e.reg(REG_A6XX_GRAS_CNTL), grasCntl(bits, p.fs.fragcoordCompmask));
+                CHECK_EQ(e.reg(REG_A6XX_RB_RENDER_CONTROL0), rbRenderControl0(bits, p.fs.fragcoordCompmask, false));
+                CHECK_EQ(e.reg(REG_A6XX_HLSQ_CONTROL_2_REG) >> 24, p.fs.ijRegid[IJ_PERSP_CENTER_RHW]);
+            }
+        }
+    };
+    for (uint32_t mask : {1u, 2u, 3u, 4u, 7u, 8u, 15u}) {
+        Program p = fetch;
+        p.fs.fragcoordCompmask = mask;
+        compare(p, 0, mask < 4);
+    }
+    Program p = fetch;
+    p.fs.faceRegid = regid(1, 0);
+    compare(p, 0, false);
+    p = fetch;
+    p.fs.ijRegid[IJ_LINEAR_PIXEL] = regid(1, 0);
+    compare(p, 0, false);
+    p = fetch;
+    p.fs.ijRegid[IJ_PERSP_PIXEL] = regid(1, 0);
+    compare(p, A6XX_GRAS_CNTL_IJ_PERSP_PIXEL, true);
+    // Smooth interpolation at an offset takes a separate reciprocal W
+    // even if the fragment position itself has no z or w.
+    p.fs.ijRegid[IJ_PERSP_CENTER_RHW] = regid(2, 0);
+    compare(p, A6XX_GRAS_CNTL_IJ_PERSP_PIXEL, false);
+    p.fs.perSamp = 1;
+    compare(p, A6XX_GRAS_CNTL_IJ_PERSP_PIXEL | A6XX_GRAS_CNTL_IJ_LINEAR_SAMPLE, false);
+    render::fragCoordAlone = saved;
+}
+
 TEST(centroid_barycentrics_follow_the_single_sample_target) {
     using namespace a6xx;
     Rig r;
