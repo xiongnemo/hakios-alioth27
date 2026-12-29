@@ -32,6 +32,52 @@ fb_swap_answer(uint32_t panel, uint32_t swap, uint32_t options, uint32_t polls, 
 	return polls >= FB_WAIT_POLLS ? FB_SWAP_DONE : FB_SWAP_SLEEP;
 }
 
+/* One user client per counter set. Bucket by completion time, not GPU
+ * time. A successful asynchronous send is not a user-space receipt. */
+enum fb_pulse_event { FB_PULSE_VBL, FB_PULSE_END, FB_PULSE_WAIT };
+struct fb_pulse {
+	uint64_t bucket, due, end_us, wait_us, late_us;
+	unsigned sends, errors, single, twice, other, ends, waits, busy, blocked;
+};
+
+static inline bool
+fb_pulse_note(struct fb_pulse *p, struct fb_pulse *out, enum fb_pulse_event event,
+    uint64_t now, uint64_t stamp, unsigned hz, bool error)
+{
+	const uint64_t bucket = now / 500000;
+	const uint64_t us = now > stamp ? now - stamp : 0;
+	const bool report = bucket != p->bucket && (p->sends || p->ends || p->waits);
+	if (bucket != p->bucket) {
+		if (report) *out = *p;
+		p->bucket = bucket;
+		p->due = p->end_us = p->wait_us = p->late_us = 0;
+		p->sends = p->errors = p->single = p->twice = p->other = 0;
+		p->ends = p->waits = p->busy = p->blocked = 0;
+	}
+	if (event == FB_PULSE_VBL) {
+		if (p->sends) {
+			const uint64_t d = stamp > p->due ? stamp - p->due : 0;
+			const uint64_t scaled = d < 1000000 && hz <= 240 ? d * hz : 0;
+			if (scaled >= 750000 && scaled < 1250000) p->single++;
+			else if (scaled >= 1750000 && scaled < 2250000) p->twice++;
+			else p->other++;
+		}
+		p->due = stamp;
+		p->sends++;
+		p->errors += error;
+		if (us > p->late_us) p->late_us = us;
+	} else if (event == FB_PULSE_END) {
+		p->ends++;
+		p->end_us += us;
+	} else {
+		p->waits++;
+		p->busy += error;
+		p->blocked += us >= 500;
+		p->wait_us += us;
+	}
+	return report;
+}
+
 /* Count actual direct issues, never assume that an allocated slot is in use.
  * Each report starts a new sample. A copied frame breaks the sequence.
  * overflow counts issues with an unlisted ID, not unique IDs. */
