@@ -11,6 +11,7 @@
 # (the RAM part of a boot whose system image is on the flash).
 # JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
 # ACTION_MARKS=1: timestamp gestures and the export in a foreground RC_JOBS tour.
+# SNAPSHOT_PROBE=1 adds an optional synthetic IOSurface test. It never runs automatically.
 # APPCHECK=1 includes a read-only registry metadata probe. It is never run automatically.
 # INSTALL27_SOURCE=PATH adds one private, unchanged app to the 24B119 test kit.
 # RC_JOBS=darwin/userland/rc.jobs.install27 runs its opt-in, one-shot OS install check.
@@ -133,6 +134,12 @@ if [ -n "${INSTALL27_SOURCE:-}" ]; then
 		# (installcoordinationd takes no request from a client without it)
 		"$LDID" -S"$RN/userland/ipainstall.entitlements" "$T/bin/ipainstall"
 	)
+fi
+if [ "${SNAPSHOT_PROBE:-0}" = 1 ]; then
+	$DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -framework IOSurface -o "$OBJ/snapshot_probe" "$RN/userland/snapshot_probe.c"
+	pac_strip "$OBJ/snapshot_probe"
+	cp "$OBJ/snapshot_probe" "$T/bin/snapshot_probe"
+	"$LDID" -S "$T/bin/snapshot_probe"
 fi
 if [ "${APPCHECK:-0}" = 1 ]; then
 	$DYN -o "$OBJ/appcheck" "$US/src/appcheck.c" -lobjc
