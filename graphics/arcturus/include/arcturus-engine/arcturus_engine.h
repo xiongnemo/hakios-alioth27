@@ -751,6 +751,8 @@ unsigned arcturus_engine_override_registers(const char *text);
 void arcturus_engine_set_fs_prefetch(int on);
 /* 0: no wait for idle round a framebuffer fetch in tiles (render::tileWaits); before any command buffer is made */
 void arcturus_engine_set_tile_waits(int on);
+/* a measuring program's record of its own command buffers, a line at a time (engine::streamDump); NULL: none */
+void arcturus_engine_set_stream_dump(void (*emit)(const char *line));
 int arcturus_engine_cb_perf_counters(arcturus_engine_cb *cb, char *out, unsigned cap);
 void arcturus_engine_cb_enable_submit_cost(arcturus_engine_cb *cb);
 void arcturus_engine_cb_enable_window_cost(arcturus_engine_cb *cb, unsigned window);

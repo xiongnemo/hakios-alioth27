@@ -104,6 +104,8 @@ static int runFill(id<MTLDevice> device, id<MTLCommandQueue> q, const char *vari
     for (unsigned t = 0; t < 2; ++t) {
         for (unsigned j = 0; j < sizeof(fillCases) / sizeof(fillCases[0]); ++j) @autoreleasepool {
             const struct fillCase *c = &fillCases[j];
+            // (one that begins with d: four layers of five kinds, once each, for metal_dump)
+            if (variant[0] == 'd' && (t != 0 || c->layers != 4 || !strncmp(c->name, "alu", 3) || !strcmp(c->name, "opf"))) continue;
             // (one that begins with r: SP_FS_PREFETCH_CNTL forced, so nothing that prefetches a texture)
             if (variant[0] == 'r' && !strcmp(c->name, "tx")) continue;
             // (a variant whose name begins with q: a register tried, "bl" and "aluh" on the private target alone)
@@ -114,7 +116,7 @@ static int runFill(id<MTLDevice> device, id<MTLCommandQueue> q, const char *vari
             double best = 1e9;
             NSString *perf = nil;
             bool ran = true;
-            for (unsigned k = 0; k < FillTries && ran; ++k) {
+            for (unsigned k = 0; k < (variant[0] == 'd' ? 1u : FillTries) && ran; ++k) {
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 pass.colorAttachments[0].texture = rts[t];
                 pass.colorAttachments[0].loadAction = MTLLoadActionLoad;

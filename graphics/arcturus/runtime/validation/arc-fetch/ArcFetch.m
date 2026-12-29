@@ -214,14 +214,6 @@ static BOOL verify(const struct plan *test)
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        BOOL switches = argc == 2 && strcmp(argv[1], "--switch") == 0;
-        BOOL layers = argc == 2 && strcmp(argv[1], "--layers") == 0;
-        BOOL alphaView = argc == 2 && strcmp(argv[1], "--alpha-view") == 0;
-        BOOL cover = argc == 2 && strcmp(argv[1], "--coverage") == 0;
-        BOOL order = argc == 2 && strcmp(argv[1], "--prim-order") == 0;
-        BOOL winding = argc == 2 && strcmp(argv[1], "--winding") == 0;
-        BOOL unorm = argc == 2 && strcmp(argv[1], "--winding-u8") == 0;
-        BOOL init = unorm || (argc == 2 && strcmp(argv[1], "--winding-init") == 0);
         // ... --args ARGS after any mode: the settings of this process, '+' for a space, before Metal is first asked for
         if (argc > 2 && strcmp(argv[argc - 2], "--args") == 0) {
             char own[256];
@@ -230,6 +222,14 @@ int main(int argc, char **argv)
             setenv("ARC_ARGS", own, 1);
             argc -= 2;
         }
+        BOOL switches = argc == 2 && strcmp(argv[1], "--switch") == 0;
+        BOOL layers = argc == 2 && strcmp(argv[1], "--layers") == 0;
+        BOOL alphaView = argc == 2 && strcmp(argv[1], "--alpha-view") == 0;
+        BOOL cover = argc == 2 && strcmp(argv[1], "--coverage") == 0;
+        BOOL order = argc == 2 && strcmp(argv[1], "--prim-order") == 0;
+        BOOL winding = argc == 2 && strcmp(argv[1], "--winding") == 0;
+        BOOL unorm = argc == 2 && strcmp(argv[1], "--winding-u8") == 0;
+        BOOL init = unorm || (argc == 2 && strcmp(argv[1], "--winding-init") == 0);
         // --fill VARIANT ARGS: the settings of this process, '+' for a space, before Metal is first asked for
         BOOL fill = argc == 4 && strcmp(argv[1], "--fill") == 0;
         if (fill) {

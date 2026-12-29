@@ -1,0 +1,16 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --fill d metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_dump=1
+/hakios/bin/ArcFetch --layers --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --prim-order --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --coverage --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --switch --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --winding-init --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --winding-u8 --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_gmem_off=128+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --layers --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --prim-order --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --coverage --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --switch --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --winding-init --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --winding-u8 --args metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1

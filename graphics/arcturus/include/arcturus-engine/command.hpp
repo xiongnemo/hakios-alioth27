@@ -831,6 +831,11 @@ private:
     uint64_t tick_ = 0, uptime_ = 0, previous_ = 0;
 };
 
+// A measuring program's record of what it sends (metal_dump, ArcFetch alone): each command buffer's words, the buffers
+// they call and their draw-state groups, one line of hexadecimal at a time. Off: a null pointer looked at once a commit.
+inline void (*streamDump)(const char* line) = nullptr;
+void dumpStream(const std::vector<BoUse>& uses, uint64_t at, const uint32_t* words, uint64_t count, unsigned depth, unsigned tag);
+
 class CommandQueue : public std::enable_shared_from_this<CommandQueue> {
 public:
     // a queue of its own with the driver; nullptr with *why when the driver has none to give. Shared: each of its

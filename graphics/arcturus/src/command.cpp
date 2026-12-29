@@ -1519,6 +1519,40 @@ std::unique_ptr<Bo> CommandQueue::takeCommandBo(size_t bytes, int* error) {
     return gpu_.newBo(std::max(bytes, kCommandBo), kBoGpuReadOnly | kBoWriteCombined, error);
 }
 
+void dumpStream(const std::vector<BoUse>& uses, uint64_t at, const uint32_t* w, uint64_t n, unsigned depth, unsigned tag) {
+    static thread_local std::vector<uint64_t> seen;
+    if (depth == 0) seen.clear();
+    if (depth > 4 || w == nullptr || std::find(seen.begin(), seen.end(), at) != seen.end()) return;
+    seen.push_back(at);
+    char line[320];
+    for (uint64_t i = 0; i < n; i += 24) {
+        int k = snprintf(line, sizeof(line), "aib %u %u %llx %llu %llu", tag, depth, (unsigned long long)at, (unsigned long long)n, (unsigned long long)i);
+        for (uint64_t j = i; j < n && j < i + 24; j++) k += snprintf(line + k, sizeof(line) - size_t(k), " %x", w[j]);
+        streamDump(line);
+    }
+    const auto host = [&](uint64_t a, uint64_t words) -> const uint32_t* {
+        for (const BoUse& u : uses) {
+            const uint64_t base = u.bo->gpuAddress();
+            if (u.bo->cpu() != nullptr && a >= base && a + 4 * words <= base + u.bo->size()) return reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(u.bo->cpu()) + (a - base));
+        }
+        return nullptr;
+    };
+    for (uint64_t i = 0; i < n;) {
+        const pm4::Header h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kCommand && h.opcode == pm4::kIndirectBuffer && h.count >= 3) {
+            const uint64_t a = w[i + 1] | uint64_t(w[i + 2]) << 32, c = w[i + 3] & 0xfffff;
+            dumpStream(uses, a, host(a, c), c, depth + 1, tag);
+        }
+        if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_SET_DRAW_STATE) {
+            for (uint32_t k = 1; k + 2 <= h.count; k += 3) {
+                const uint64_t c = w[i + k] & 0xffff, a = w[i + k + 1] | uint64_t(w[i + k + 2]) << 32;
+                if (c != 0) dumpStream(uses, a, host(a, c), c, depth + 1, tag);
+            }
+        }
+        i += 1 + h.count;
+    }
+}
+
 // Metal reports system uptime. Transport::nowNs on the phone includes sleep for kernel deadlines,
 // so it is a different clock. Per-pass GPU counter stamps keep their independent origin and units.
 static uint64_t hostUptimeNs(Gpu& gpu) {
@@ -1610,6 +1644,10 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         return;
     }
     if (cost) cost->at[C::Copy] = gpu_.transport().nowNs();
+    if (__builtin_expect(streamDump != nullptr, 0)) {
+        static std::atomic<unsigned> dumped{0};
+        dumpStream(cb->uses_, 0, w.data(), w.size(), 0, dumped.fetch_add(1));
+    }
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
     if (cost) cost->at[C::QueueLock] = gpu_.transport().nowNs();
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
