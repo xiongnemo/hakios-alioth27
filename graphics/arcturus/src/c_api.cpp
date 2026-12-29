@@ -1555,6 +1555,19 @@ unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb* cb) {
     return cb->cb->gridChanges();
 }
 
+void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemScroll(on != 0); });
+    cb->cb->setGmemScroll(on != 0);
+}
+
+unsigned arcturus_engine_cb_scroll_stats(arcturus_engine_cb* cb, unsigned* rejected, uint64_t* strips, uint64_t* compact) {
+    const auto stats = cb->cb->scrollStats();
+    if (rejected) *rejected = stats.rejected;
+    if (strips) *strips = stats.strips;
+    if (compact) *compact = stats.compact;
+    return stats.changed;
+}
+
 void arcturus_engine_cb_set_gmem_native(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemNative(on != 0); });
     cb->cb->setGmemNative(on != 0);

@@ -424,6 +424,25 @@ in `frP:` still refers to the native or heavy route. Check the tile count
 and completed fence separately. Reject a run with wrong pixels, faults,
 missing frames or a failed return to the boot display mode.
 
+A separate A650 trial uses `metal_gmem_scroll=backboardd` on a native
+1080×2400 single-sample BGRA8 pass of at least 60 draws. Leave
+`metal_gmem_grid` absent. Giving both disables both. Keep the native
+routing and flip policy unchanged across the comparison. At close, an
+eligible full-screen GMEM pass with 2×15 bins of 576×160 can run in
+3×10 bins of 384×240. Both layouts use 30 bins. The trial keeps the strip
+layout if the sum of viewport/scissor rectangles counted per bin would
+increase. These are upper bounds before visibility culling. All active
+attachments must fit and every framebuffer fetch must have a private
+descriptor that can take the new pitch. Load/store, ordering and shading
+stay unchanged.
+
+Check for `gmem-scroll: startup active=1`. For a matching fence,
+`gmem-scroll: completed` reports changed passes, rejections due to extra
+crossings and `clip_bins` for the changed passes in the original and
+new layouts. Compare only with a matched `frP:` entry and its fence
+time. A count of 30 bins by itself says nothing about which shape ran.
+The trial is off by default.
+
 Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
 `cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
 Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.

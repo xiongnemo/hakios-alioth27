@@ -3769,7 +3769,7 @@ hm_color_fb_path(const char *arg, const char *name)
 	return HM_FB_AUTO;
 }
 
-static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid;
+static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll;
 
 static void
 hm_gmem_heavy_completed(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles)
@@ -4620,6 +4620,7 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
 		hm_gmem_grid = hm_gmem_grid_requested(chip, name, args);
+		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
@@ -9389,13 +9390,15 @@ hm_touch_lat_on(void)
 		 */
 		const unsigned bits = hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u);
 		arcturus_engine_cb_set_gmem_off(_cb, bits);
-		if (hm_gmem_grid) {
+		if (hm_gmem_grid || hm_gmem_scroll) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportGrid;
 			dispatch_once(&reportGrid, ^{
-				hm_print("gmem-grid: startup active=%u native=%u\n", (unsigned)active, (unsigned)hm_gmem_native);
+				hm_print("%s: startup active=%u native=%u\n", hm_gmem_scroll ? "gmem-scroll" : "gmem-grid",
+				    (unsigned)active, (unsigned)hm_gmem_native);
 			});
-			if (active) arcturus_engine_cb_set_gmem_grid(_cb, 1);
+			if (active && hm_gmem_grid) arcturus_engine_cb_set_gmem_grid(_cb, 1);
+			if (active && hm_gmem_scroll) arcturus_engine_cb_set_gmem_scroll(_cb, 1);
 		}
 		if (hm_gmem_heavy || hm_gmem_native) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
@@ -11145,6 +11148,22 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	}
 	if (hm_frame_map) arcturus_engine_cb_log_frame_map(cb, hm_cost_emit);
 	else if (hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);
+	if (hm_gmem_scroll) {
+		unsigned rejected = 0;
+		uint64_t strips = 0, compact = 0;
+		unsigned changed = arcturus_engine_cb_scroll_stats(cb, &rejected, &strips, &compact);
+		if (changed || rejected) {
+			static unsigned total;
+			unsigned first = __atomic_fetch_add(&total, changed + rejected, __ATOMIC_RELAXED);
+			if (first < 8 || (first >> 6) != ((first + changed + rejected) >> 6) ||
+			    (hm_frame_map && hm_cost_window(hm_cost_epoch, hm_cost_next, hm_now_us()))) {
+				uint32_t q = 0;
+				(void)arcturus_engine_cb_observe(cb, &q);
+				hm_print("gmem-scroll: completed q=%u changed=%u rejected=%u clip_bins=%llu/%llu\n",
+				    q, changed, rejected, (unsigned long long)strips, (unsigned long long)compact);
+			}
+		}
+	}
 	if (hm_gmem_grid) {
 		unsigned count = arcturus_engine_cb_grid_changes(cb);
 		if (count) {

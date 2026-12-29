@@ -608,3 +608,14 @@ as rc.jobs.cadence, needs no annotation. No touches are added by the tool.
 
 Test the transformation without a device with
 python3 -IB workbench/darwin_tools_test.py ActionMarks.
+
+
+### A650 compositor scroll layout
+
+The A650 host suite runs three `scroll_bins_` cases in
+`graphics/arcturus/validation/fp32_probe_test.cpp` and
+`graphics/arcturus/validation/render_test.cpp`. They cover the named
+compositor switch, layout vetoes, mixed draw types, private feedback
+pitches, binning on and off, and a byte comparison of the full BGRA
+surface including row padding. The row model checks tiling and overlap.
+Only a device can measure the resulting GPU cost.
