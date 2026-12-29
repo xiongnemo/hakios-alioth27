@@ -25,6 +25,32 @@ unsigned sizes[] = {sizeof(Stage),sizeof(Kernel),sizeof(CompiledKernel),sizeof(S
     return result
 
 
+# These lowerings construct sibling IR builders inside one argument list.
+# Their evaluation order affects instruction order, allocation and descriptors.
+# Overlay exactly these objects before the archives. Use the HOST configuration
+# and debug layout for the entire worker, never individual target ABI defines.
+ORDER_UNITS = (
+    'compiler/nir/libnir.a.p/nir_lower_packing.c',
+    'compiler/nir/libnir.a.p/nir_lower_ubo_vec4.c',
+    'freedreno/ir3/libfreedreno_ir3.a.p/ir3_a6xx.c',
+)
+
+
+def device_objects(ninja, build, temp):
+    objects = []
+    for unit in ORDER_UNITS:
+        match = re.search(r'^build src/' + re.escape(unit) +
+                          r'\.o: c_COMPILER (\S+) .*\n(?: .*\n){0,3}? ARGS = (.*)$', ninja, re.M)
+        if not match or Path(match[1]).name != Path(unit).name:
+            raise ValueError('missing host rule for ' + unit)
+        obj = temp/(Path(unit).name + '.o')
+        flags = [a for a in shlex.split(match[2]) if not a.startswith(('-W', '-mtls-dialect='))]
+        subprocess.run(['clang-19', *flags, '-O1', '-g0', '-c', match[1], '-o', obj],
+                       cwd=build, check=True)
+        objects.append(str(obj))
+    return objects
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path, help='graphics/arcturus of the exact target checkout')
@@ -32,6 +58,8 @@ def main():
     parser.add_argument('out', type=Path, help='new private directory')
     parser.add_argument('--apple3', type=int, choices=(0, 1), default=0)
     parser.add_argument('--icb-gpu', type=int, choices=(0, 1), default=0)
+    parser.add_argument('--device-order', action='store_true',
+                        help='use Clang 19 for AIR, engine and order-sensitive Mesa passes')
     args = parser.parse_args()
     root = args.root.resolve()
     # A test worker has no device provenance. Never label it with a real build's generation.
@@ -47,8 +75,9 @@ def main():
         parser.error('unexpected kernel name layout')
     build = Path(os.environ['MESA_HOST']).resolve()/'build'
     # Use the target AIR front end. Do not pick up libair from a different branch.
+    ninja = (build/'build.ninja').read_text()
     flags = re.search(r'^build src/compiler/air/libair.a.p/air_to_nir.c.o:.*\n(?: .*\n){0,3}? ARGS = (.*)$',
-                      (build/'build.ninja').read_text(), re.M)
+                      ninja, re.M)
     if not flags:
         parser.error('AIR compiler flags missing')
     out = args.out.resolve()
@@ -58,14 +87,20 @@ def main():
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         temp = Path(tmp)
         (temp/'seed-compiler.inc').write_text(src.replace(token, 'uint32_t(%d)' % layout[2]))
+        objects = device_objects(ninja, build, temp) if args.device_order else []
+        cc = ['cc', *shlex.split(flags[1])]
+        extra = []
+        if args.device_order:
+            cc = ['clang-19', *(a for a in cc[1:] if not a.startswith(('-W', '-mtls-dialect=')))]
+            extra = ['CXX=clang++-19 -Wno-invalid-constexpr', 'SEED_LOWERINGS=' + ' '.join(objects)]
         for unit in ('bitcode', 'intrinsics', 'layout', 'metallib', 'module', 'print', 'stitch', 'to_nir'):
             name = 'air_' + unit
-            subprocess.run(['cc', *shlex.split(flags[1]), '-O1', '-g0', '-c', root/f'tools/mesa/air/{name}.c',
+            subprocess.run([*cc, '-O1', '-g0', '-c', root/f'tools/mesa/air/{name}.c',
                             '-o', temp/(name+'.o')], check=True, cwd=build)
         subprocess.run(['make', '-s', '-j1', '-f', 'Makefile', '-f', TOOLS/'seed-host.mk',
                         'ARCTURUS_CHIP=650', 'MESA=1', f'CXXFLAGS=-O1 -Itools/mesa/air -DSEED_APPLE3={args.apple3} -DSEED_GPU_ICB={args.icb_gpu}',
                         'SEED_STAMP=' + stamp, 'SEED_TMP=' + tmp, 'SEED_TOOL=' + str(TOOLS/'seed-host.cpp'),
-                        'seedbench'], cwd=root, check=True)
+                        *extra, 'seedbench'], cwd=root, check=True)
         info = subprocess.check_output([temp/'seed-host','info']).decode().split()
         host = list(map(int, info[2:]))
         if host[:2]+host[3:] != layout[:2]+layout[3:] or info[1] != stamp:

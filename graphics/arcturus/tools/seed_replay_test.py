@@ -107,6 +107,32 @@ def main():
         def invoke(*extra, code=0):
             return call(sys.executable,'-IB',TOOL,*extra,*args,code=code)
         assert json.loads(invoke('recover','--libraries',libs))['captured'] == 4
+        # A valid, padded LLVM wrapper outside the named library index.
+        wrapped = root/'wrapped'
+        wrapped.mkdir(mode=0o700)
+        bc = (fixtures/'chain_fs.bc').read_bytes()
+        if bc.startswith(b'\xde\xc0\x17\x0b'):
+            offset, size = struct.unpack_from('<2I', bc, 8)
+            bc = bc[offset:offset+size]
+        wire = struct.pack('<5I',0x0b17c0de,0,20,len(bc),0xffffffff) + bc + bytes(4)
+        prefix = b'outer'
+        nested.write_bytes(prefix+wire+wire[:-1])
+        q = f'S {len(prefix)} {len(wire)} {nested}\n0 0 0 1 0 0 0'
+        call(host,*switches,'capture-test',wrapped,data=q)
+        paths = root/'paths'
+        paths.write_text(nested.name+'\n')
+        def wrapped_run(*extra,code=0):
+            return json.loads(call(sys.executable,'-IB',TOOL,*extra,*switches,'--host',host,
+                                   '--root',root,'--recipe',root/'more','--reference',wrapped,code=code))
+        assert wrapped_run('recover','--libraries',paths,code=3)['missing_source'] == 1
+        (root/'more').unlink()
+        assert wrapped_run('recover','--embedded-air','--libraries',paths)['embedded_hints'] == 1
+        assert wrapped_run('replay','--out',root/'again') == {'identical':1}
+        changed = bytearray(nested.read_bytes())
+        changed[len(prefix)+len(wire)-1] = 1
+        nested.write_bytes(changed)
+        (root/'more').unlink()
+        assert wrapped_run('recover','--embedded-air','--libraries',paths,code=3)['missing_source'] == 1
         ok = root/'ok'
         assert json.loads(invoke('replay','--out',ok)) == {'identical':4}
         assert len(list(ok.iterdir())) == 4 and not list(ok.glob('*.req'))
@@ -134,7 +160,7 @@ def main():
             private.write_bytes(b'RWOUT001'+body)
             log.write_text(f'ArcturusEngine[backboardd 1]: cache: chip=0x06050002 generation={profiles[profile]}\n'
                'ArcturusEngine[backboardd 1]: metal-recipe: private R1 sidecars for backboardd (cold writes only)\n'
-               f'to_bench: /private/var/db/arcturus-engine-cache: so far 14 files, {len(body)} bytes\n')
+               f'to_bench: /private/var/db/arcturus-engine-cache: so far {len(list(a1.iterdir()))} files, {len(body)} bytes\n')
             return private
         for tweak in (
             lambda n,b: (n,b[:-1]+bytes([b[-1]^1]) if n.endswith('.air') else b),
@@ -153,7 +179,18 @@ def main():
         call(sys.executable,'-IB',bench,raw,root/'seed','--seed-generation',profiles[profile],
              '--chip','0x06050002')
         assert len(list((root/'seed').iterdir()))==4
-        call(sys.executable,'-IB',capture,raw,log,target,'--private-air')
+        captured = call(sys.executable,'-IB',capture,raw,log,target,'--private-air')
+        assert 'incomplete=0 untagged=0 missing_raw=0' in captured
+        # No owner marker for the compute request. It can still be recovered
+        # from a system library, so do not make this a failed A1 write.
+        compute = next(a1.glob('*.kernel.SystemCheck.origin'))
+        compute.unlink()
+        for path in a1.glob('*.air'):
+            if path.read_bytes() == (fixtures/'thread_grid.bc').read_bytes():
+                path.unlink()
+        partial = transfer(lambda n,b:(n,b), 'partial.bin')
+        result = call(sys.executable,'-IB',capture,partial,log,root/'partial','--private-air')
+        assert 'incomplete=0 untagged=1 missing_raw=1' in result
         no_lib = root/'empty'
         no_lib.write_text('')
         opts = [*switches,'--host',host,'--root',root,'--recipe',root/'localrecipe','--reference',target]
