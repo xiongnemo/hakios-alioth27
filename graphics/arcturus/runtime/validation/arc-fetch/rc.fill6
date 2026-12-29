@@ -12,6 +12,7 @@ sleep 60
 /hakios/bin/ArcFetch --fill ebz metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_gmem_binning=0+metal_regs=80a1:6201e12,8800:6201e12
 /hakios/bin/ArcFetch --fill eop metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_gmem_off=128+metal_regs=8109:1,8810:1
 /hakios/bin/ArcFetch --fill eopc metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_gmem_off=128+metal_regs=8109:1,8810:1,8005:c0,8809:c0
-/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_sync_prog=0
-/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1
-/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_gmem_off=512
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_gmem_off=512+metal_sync_prog=0+metal_tile_nowait=0
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_gmem_off=512+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_gmem_off=640+metal_sync_prog=0+metal_tile_nowait=0
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_gmem_off=640+metal_sync_prog=0+metal_tile_nowait=1
