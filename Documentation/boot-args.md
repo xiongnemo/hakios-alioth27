@@ -772,11 +772,12 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `cc_probe` | cc_probe=1: select the RAM launchd overlay in init and permit the separate match trial. |
+| `cc_probe` | cc_probe=1: select the launchd overlay on an md0 root with temporary data and permit the separate match trial. |
 | `dt_baseband` | dt_baseband=1: require the loader's SDX55 node for the match trial. |
 | `mdm` | mdm=N: the external modem (an SDX55) up to step N of 7: 1 looks, 2 resets it, 3 its link, 4 its first program, 5 all of them, 6 its services, 7 the GNSS receiver; 0: not touched |
 | `mdm_match` | mdm_match=1: trace a bounded set of IOKit opens and method shapes after a verified empty inventory. |
 | `mdm_probe` | mdm_probe=1 with mdm=7: confirm low power, ask only for revision length and SIM slot counts, once. |
+| `mdm_probe_serial` | mdm_probe_serial=1 during the inventory: defer the first location request until a successful inventory. |
 | `mdm_qmux` | mdm_qmux=1: after the confirmed no-card inventory, exercise the two local QMUX channels, DMS/UIM reads only. |
 
 ### `bsd/kern/kern_exec.c`

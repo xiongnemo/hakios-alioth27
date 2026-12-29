@@ -1872,7 +1872,7 @@ static struct {
 	uint64_t began, sent;
 	uint16_t request, sequence;
 	unsigned revision, slots;
-	bool enabled, done, match, publish, qmux;
+	bool enabled, done, match, publish, qmux, serial;
 } inventory;
 
 static void
@@ -1997,6 +1997,8 @@ inventory_receive(__unused void *context, uint32_t node, uint32_t from, const vo
 	}
 	if (inventory.request == DMS_GET_OPERATING_MODE) {
 		if (size != 1 || *field != DMS_LOW_POWER) {
+			say("mdm-probe: mode_bytes=%u mode=%u serial=%u\n", (unsigned)size,
+			    size == 1 ? (unsigned)*field : UINT32_MAX, (unsigned)inventory.serial);
 			inventory_fail("low power not confirmed");
 			return;
 		}
@@ -2100,7 +2102,11 @@ receiver_tick(uint64_t now)
 		dms.again_at = now + DMS_AGAIN_MS;
 		dms_ask(DMS_GET_OPERATING_MODE);
 	}
-	if (gnss_open && dms.settled && (hakios_gnss_poked() || now >= gnss_at)) {
+	/* A SET acknowledgement alone does not confirm low power. The serial
+	 * trial keeps the LOC lookup, but leaves its poke pending until a
+	 * validated inventory (including the independent GET) is available. */
+	if (gnss_open && dms.settled && (!inventory.serial || inventory.slots) &&
+	    (hakios_gnss_poked() || now >= gnss_at)) {
 		gnss_at = now + 2000;
 		hakios_gnss_advance();
 	}
@@ -2124,6 +2130,9 @@ receiver_begin(void)
 		return;
 	}
 	if (inventory.enabled) {
+		if (inventory.serial) {
+			say("mdm-probe: LOC waits for verified inventory\n");
+		}
 		inventory.began = since_reset_ms();
 		inventory.port = qrtr_open(inventory_receive, inventory_server, NULL);
 		if (!inventory.port || qrtr_lookup(inventory.port, PROBE_UIM, 0, 0)) {
@@ -2403,9 +2412,12 @@ hakios_sdx55_init(void)
 	/* mdm_probe=1 with mdm=7: confirm low power, ask only for revision length and SIM slot counts, once. */
 	uint32_t probe = 0;
 	inventory.enabled = last_step == 7 && PE_parse_boot_argn("mdm_probe", &probe, sizeof(probe)) && probe == 1;
+	/* mdm_probe_serial=1 during the inventory: defer the first location request until a successful inventory. */
+	uint32_t serial = 0;
+	inventory.serial = inventory.enabled && PE_parse_boot_argn("mdm_probe_serial", &serial, sizeof(serial)) && serial == 1;
 	/* mdm_match=1: trace a bounded set of IOKit opens and method shapes after a verified empty inventory. No transport.
 	 * dt_baseband=1: require the loader's SDX55 node for the match trial.
-	 * cc_probe=1: select the RAM launchd overlay in init and permit the separate match trial. */
+	 * cc_probe=1: select the launchd overlay on an md0 root with temporary data and permit the separate match trial. */
 	uint32_t match = 0, dt = 0, cc = 0;
 	inventory.match = inventory.enabled && PE_parse_boot_argn("mdm_match", &match, sizeof(match)) && match == 1 &&
 	    PE_parse_boot_argn("dt_baseband", &dt, sizeof(dt)) && dt == 1 &&

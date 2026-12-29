@@ -239,6 +239,7 @@ t_stat(const char *path, struct stat *st)
 	return 0;
 }
 
+static int cc_root;
 static int cc_model, cc_binds, cc_refuse, cc_undos, cc_bad, cc_mode;
 static const char *const cc_targets[] = { CC_SUPPORT, CC_DAEMONS, CC_XPC };
 static const char *const cc_sources[] = { CC_SRC "/Support", CC_SRC "/LaunchDaemons", CC_SRC "/xpc" };
@@ -247,6 +248,16 @@ static int
 cc_stat(const char *path, struct stat *st)
 {
 	memset(st, 0, sizeof(*st));
+	if (!strcmp(path, "/")) {
+		st->st_mode = S_IFDIR;
+		st->st_dev = cc_root == 1 ? 0x6000001 : cc_root == 5 ? 0 : 0x6000000;
+		return cc_root == 2 ? -1 : 0;
+	}
+	if (!strcmp(path, "/dev/md0")) {
+		st->st_mode = cc_root == 4 ? S_IFLNK : S_IFBLK;
+		st->st_rdev = cc_root == 5 ? 0 : 0x6000000;
+		return cc_root == 3 ? -1 : 0;
+	}
 	for (int i = 0; i < 3; i++) {
 		if (!strcmp(path, cc_sources[i]) || !strcmp(path, cc_targets[i])) {
 			st->st_mode = S_IFDIR;
@@ -1159,7 +1170,8 @@ static void
 scenario_cc_probe(void)
 {
 	const char *save = base;
-	const char *const off[] = { "rd=md0", "rd=md0 cc_probe=0", "rd=md0 cc_probe=11", "cc_probe=1",
+	const char *const off[] = { "rd=md0", "rd=md0 cc_probe=0", "rd=md0 cc_probe=11", "rd=md1 cc_probe=1",
+		"cc_probe=1 var_store=data", "cc_probe=1 var_apfs=data", "cc_probe=1 root_apfs=flash",
 		"rd=md0 cc_probe=1 root_apfs=flash", "rd=md0 var_store=1 cc_probe=1", "rd=md0 cc_probe=1 var_apfs=data" };
 
 	base = "/hakios";
@@ -1170,6 +1182,28 @@ scenario_cc_probe(void)
 		cc_probe();
 		CHECK(cc_binds == 0, "no trial with %s", boot_line);
 	}
+	/* The kernel consumes rd=md0 before PID 1 can read kern.bootargs. */
+	boot_line = "lowdma_mb=128        vm_compression_limit=262144 cc_probe=1";
+	cc_probe();
+	CHECK(cc_binds == 3, "root on md0, rd already consumed");
+	cc_binds = 0;
+	flash_root_mode = 1;
+	cc_probe();
+	CHECK(!cc_binds, "flash mode must refuse");
+	flash_root_mode = 0;
+	base = "/image";
+	cc_probe();
+	CHECK(!cc_binds, "foreign payload must refuse");
+	base = "/hakios";
+	for (cc_root = 1; cc_root <= 5; cc_root++) {
+		cc_probe();
+		CHECK(!cc_binds, "missing or invalid root evidence %d", cc_root);
+		boot_line = "rd=md0 cc_probe=1";
+		cc_probe();
+		CHECK(!cc_binds, "rd alone cannot prove md0 %d", cc_root);
+		boot_line = "cc_probe=1";
+	}
+	cc_root = 0;
 	boot_line = "rd=md0 cc_probe=1";
 	for (cc_mode = 2; cc_mode <= 6; cc_mode++) {
 		cc_probe();

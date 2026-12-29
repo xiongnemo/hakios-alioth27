@@ -125,6 +125,19 @@ cc_regular(const char *path, int executable, off_t bytes)
 	    (!bytes || st.st_size == bytes) && (!executable || (st.st_mode & 0111) != 0);
 }
 
+/* XNU consumes rd before exec. The read-only APFS mount puts its backing
+ * device in fsid[0] and reports that value as st_dev (apfs_vfsops.c,
+ * apfs_vnops.c). A root mount's name may just be "root_device". */
+static int
+cc_ram_root(void)
+{
+	struct stat root, md;
+
+	return !lstat("/", &root) && (root.st_mode & S_IFMT) == S_IFDIR &&
+	    !lstat("/dev/md0", &md) && (md.st_mode & S_IFMT) == S_IFBLK &&
+	    md.st_rdev != 0 && md.st_rdev != -1 && root.st_dev == md.st_rdev;
+}
+
 static void
 cc_probe(void)
 {
@@ -137,8 +150,8 @@ cc_probe(void)
 		return;
 	}
 	arg = boot_arg("rd");
-	if (!arg || strcmp(arg, "md0") || flash_root_mode || strcmp(base, "/hakios") || boot_arg("root_apfs") ||
-	    boot_arg("var_apfs") || boot_arg("var_store")) {
+	if ((arg && strcmp(arg, "md0")) || flash_root_mode || strcmp(base, "/hakios") || boot_arg("root_apfs") ||
+	    boot_arg("var_apfs") || boot_arg("var_store") || !cc_ram_root()) {
 		printf("cc-probe: RAM system and temporary data required\n");
 		return;
 	}

@@ -613,7 +613,7 @@ static struct {
 	uint32_t mode;
 	unsigned mode_sets, revisions, cards;
 	uint16_t asked[32];
-	unsigned asked_count;
+	unsigned asked_count, loc_before_cards;
 	uint32_t qm_port[4];
 	uint32_t location_port;                 /* of ours, that the location service speaks to */
 	/* the file system's channel */
@@ -752,6 +752,7 @@ router_hears(const uint8_t *bytes, uint32_t length)
 		static const uint8_t good[7] = { 2, 4, 0, 0, 0, 0, 0 };
 		uint16_t message = (uint16_t)(f.data[3] | f.data[4] << 8);
 
+		if (!hears.cards) hears.loc_before_cards++;
 		hears.location_port = f.from_port;
 		if (hears.asked_count < 32) {
 			hears.asked[hears.asked_count++] = message;
@@ -1742,6 +1743,37 @@ static void probe_lost(void) { wrong.uim_lost = true; probe_trial(PROBE_ARGS, 1,
 
 #define QM_ARGS MATCH_ARGS " mdm_qmux=1"
 
+/* CC3: the location service was already known when the SET was
+ * accepted. Exercise both orders without changing which services arrive. */
+static void
+probe_serial(void)
+{
+	probe_trial(PROBE_ARGS " mdm_probe_serial=1", 1, 1, "slots=2 present=0 low_power=1 done");
+	CHECK(!hears.loc_before_cards, "LOC waited for the readback and slot inventory");
+}
+
+static void
+probe_parallel(void)
+{
+	probe_trial(PROBE_ARGS " mdm_probe_serial=0", 1, 1, "slots=2 present=0 low_power=1 done");
+	CHECK(hears.loc_before_cards, "unchanged order unless requested");
+}
+
+static void
+probe_serial_rejected(void)
+{
+	wrong.mode_unchanged = true;
+	phone(QM_ARGS " mdm_probe_serial=1");
+	hears.mode = 5;
+	hakios_sdx55_init();
+	WAIT_FOR(SAID("stopped (low power not confirmed)"), 5000);
+	CHECK(SAID("mode_bytes=1 mode=5") && SAID("low power not confirmed"), "distinguish an unconfirmed mode");
+	hakios_sdx55_stop();
+	quieted("probe failed");
+	CHECK(hears.mode_sets == 1 && !hears.revisions && !hears.cards && !hears.asked_count, "no retry or LOC on failure");
+	CHECK(!snapshot_calls && !match_calls, "no snapshot or service on failure");
+}
+
 static void
 qm_check_closed(void)
 {
@@ -2240,6 +2272,7 @@ static const struct {
 	{ "match_error", match_error },
 	{ "match_denied", match_denied },
 	{ "probe_absent", probe_absent },
+	{ "probe_serial", probe_serial }, { "probe_parallel", probe_parallel }, { "probe_serial_rejected", probe_serial_rejected },
 	{ "probe_one", probe_one },
 	{ "probe_wrong_mode", probe_wrong_mode },
 	{ "probe_error", probe_error },
