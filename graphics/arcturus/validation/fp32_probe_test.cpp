@@ -10,6 +10,49 @@
 #include <initializer_list>
 #include <string>
 
+TEST(luma_only_the_named_window_server_may_enable_the_checked_trial) {
+    const auto mode = [](const char* args) { return hm_luma_requested(0x06050002u,"backboardd",args); };
+    CHECK_EQ(mode("x=1 metal_luma_boost=probe"), HM_LUMA_OBSERVE);
+    CHECK_EQ(mode("metal_luma_boost=backboardd"), HM_LUMA_CHECKED);
+    CHECK_EQ(mode("metal_luma_boost=1"), HM_LUMA_ALL);
+    for (auto v : {"", "metal_luma_boost=0", "metal_luma_boost=10", "xmetal_luma_boost=1", "metal_luma_boost",
+                   "metal_luma_boost=", "metal_luma_boost=backboard", "metal_luma_boost=backboardd metal_luma_boost=1"})
+        CHECK_EQ(mode(v), HM_LUMA_OFF);
+    CHECK_EQ(hm_luma_requested(0x06050002u, "SpringBoard", "metal_luma_boost=backboardd"), HM_LUMA_OFF);
+    CHECK_EQ(hm_luma_requested(0x06050002u, nullptr, "metal_luma_boost=probe"), HM_LUMA_OFF);
+    CHECK_EQ(hm_luma_requested(0x06030500u, "backboardd", "metal_luma_boost=backboardd"), HM_LUMA_OFF);
+}
+
+TEST(luma_probe_keeps_the_baseline_and_checked_draw_requires_the_real_lut_and_coefficients) {
+    const char* name = "std_vert1_lph+luma_boost_lph";
+    const hm_luma_bindings good = {80,1,1,1,true,2,1,true,70,64};
+    CHECK_EQ(hm_luma_check_draw(name,&good), HM_LUMA_OK);
+    CHECK(!hm_luma_draw(HM_LUMA_OFF,HM_LUMA_OK));
+    CHECK(!hm_luma_draw(HM_LUMA_OBSERVE,HM_LUMA_OK));
+    CHECK(hm_luma_draw(HM_LUMA_CHECKED,HM_LUMA_OK));
+    CHECK(hm_luma_draw(HM_LUMA_ALL,HM_LUMA_BUFFER));
+    CHECK_EQ(hm_luma_check_draw(name,nullptr), HM_LUMA_TARGET);
+    for (auto bad : {"std_vert1_lph+inplace_copy_lph","std_vert1_lpf+luma_boost_lpf","other+luma_boost_lph",
+                     "std_vert1_lph+luma_boost_lph2"}) CHECK_EQ(hm_luma_check_draw(bad,&good), HM_LUMA_PROGRAM);
+    for (int i = 0; i < 11; i++) {
+        auto b = good;
+        switch (i) {
+        case 0: b.format = 115; break;
+        case 1: b.samples = 4; break;
+        case 2: b.reads = 0; break;
+        case 3: b.writes = 3; break;
+        case 4: b.single_target = false; break;
+        case 5: b.lut_type = 3; break;
+        case 6: b.lut_samples = 0; break;
+        case 7: b.separate = false; break;
+        case 8: b.coeff_size = 69; break;
+        case 9: b.coeff_offset = UINT64_MAX; break;
+        case 10: b.coeff_size = b.coeff_offset = 0; break;
+        }
+        CHECK(!hm_luma_draw(HM_LUMA_CHECKED,hm_luma_check_draw(name,&b)));
+    }
+}
+
 TEST(seed_counts_timing_only_accepts_the_explicit_profile_and_counts_only_cold_time) {
     const auto on = [](const char* args) { return hm_seed_counts_requested(0x06050002u, args); };
     CHECK(on("x=1 metal_phases=counts"));

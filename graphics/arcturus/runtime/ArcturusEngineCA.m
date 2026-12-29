@@ -4590,6 +4590,7 @@ hm_threadgroup_capacity(id device, SEL cmd)
 }
 
 static bool hm_fetch_blend;
+static enum hm_luma_mode hm_luma;
 
 static void
 hm_device_policy(uint32_t chip)
@@ -4619,6 +4620,9 @@ hm_device_policy(uint32_t chip)
 			hm_print("frP: armed native screen, up to five commands, enable metal_fps for pass timing\n");
 		if (hm_cost_next) hm_print("edU: second start_us=%llu duration=4\n", (unsigned long long)hm_cost_next);
 		if (hm_cost_epoch) hm_print("edU: armed start_us=%llu duration=4\n", (unsigned long long)hm_cost_epoch);
+		hm_luma = hm_luma_requested(chip, name, args);
+		if (hm_luma == HM_LUMA_CHECKED || hm_luma == HM_LUMA_OBSERVE)
+			hm_print("metal-luma: backboardd armed mode=%s\n", hm_luma == HM_LUMA_CHECKED ? "checked" : "probe");
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
 		hm_gmem_grid = hm_gmem_grid_requested(chip, name, args);
@@ -14467,29 +14471,54 @@ hm_dump_config(const char *program, arcturus_engine_buffer *const *buffers, cons
 }
 
 /*
- * YES for a draw of luma_boost, unless boot-arg metal_luma_boost=1. A library that has its own (an iOS 17
- * QuartzCore's, CA_QC_METALLIB off a Mac: the colour already drawn, by framebuffer fetch, through a LUT) gets it
- * drawn as a full-screen pass at 1.5 ms a draw, 83% of the GPU's timed passes (logs/224205-run.log,
- * metal_fps=draws); its stand-in there, inplace_copy, stores through texture 3 as an image, which a draw cannot
- * (logs/225648-run.log: backboardd aborted). The picture as it is -- what inplace_copy stands for -- is the draw
- * left out.
+ * The original metal_luma_boost=1 draws every matching program. The
+ * backboardd trial only submits the observed SDR path with its own
+ * resources. The probe makes the same checks and leaves the draw out.
+ * Neither reads the LUT, constants or target pixels back to the CPU.
  */
 static BOOL
-hm_luma_boost_left_out(const char *program)
+hm_luma_boost_left_out(const char *name, arcturus_engine_program *program,
+    const struct arcturus_engine_render_pass *pass, arcturus_engine_texture *lut,
+    arcturus_engine_buffer *coeff, uint64_t offset)
 {
-	static int keep = -1;
-
-	if (program == NULL || strstr(program, "+luma_boost_l") == NULL) {
-		return NO;
+	if (hm_luma == HM_LUMA_OFF || hm_luma == HM_LUMA_ALL) {
+		HM_ONCE("luma_boost: %s (metal_luma_boost=1 draws it)\n",
+		    hm_luma == HM_LUMA_ALL ? "drawn" : "left out, the picture as it is");
+		return hm_luma == HM_LUMA_OFF;
 	}
-	if (keep < 0) {
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		keep = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_luma_boost=1") != NULL;
-		HM_ONCE("luma_boost: %s (metal_luma_boost=1 draws it)\n", keep ? "drawn" : "left out, the picture as it is");
+	struct hm_luma_bindings b = {0};
+	arcturus_engine_texture *out = pass->color0;
+	if (out && program) {
+		b.format = arcturus_engine_texture_format(out);
+		b.samples = arcturus_engine_texture_samples(out);
+		b.reads = arcturus_engine_program_color_reads(program);
+		b.writes = arcturus_engine_program_color_writes(program);
+		b.single_target = !pass->color0_level && !pass->color0_slice && !pass->resolve[0];
+		for (unsigned i = 0; i < 7; i++)
+			if (pass->more[i].texture || pass->resolve[i + 1]) b.single_target = false;
 	}
-	return !keep;
+	if (lut && out) {
+		b.lut_type = arcturus_engine_texture_type(lut);
+		b.lut_samples = arcturus_engine_texture_samples(lut);
+		const unsigned sid = arcturus_engine_texture_iosurface(out);
+		b.separate = lut != out && (!sid || sid != arcturus_engine_texture_iosurface(lut)) &&
+		    arcturus_engine_texture_gpu_address(lut) != arcturus_engine_texture_gpu_address(out);
+	}
+	b.coeff_size = coeff ? arcturus_engine_buffer_length(coeff) : 0;
+	b.coeff_offset = offset;
+	const enum hm_luma_check check = hm_luma_check_draw(name, &b);
+	const bool draw = hm_luma_draw(hm_luma, check);
+	static unsigned counts[HM_LUMA_BUFFER + 1];
+	const unsigned n = __atomic_add_fetch(&counts[check], 1u, __ATOMIC_RELAXED);
+	if (n <= 3 || n == 60 || n == 600 || n == 6000) {
+		static const char *const reason[] = { "ok", "program", "target", "lut", "buffer" };
+		hm_print("metal-luma: action=%s check=%s n=%u out=%ux%u fmt=%u samples=%u rw=%x/%x t3=%ux%u t3_fmt=%u b1_ok=%u\n",
+		    draw ? "encode" : "skip", reason[check], n, out ? arcturus_engine_texture_width(out) : 0,
+		    out ? arcturus_engine_texture_height(out) : 0, b.format, b.samples, b.reads, b.writes,
+		    lut ? arcturus_engine_texture_width(lut) : 0, lut ? arcturus_engine_texture_height(lut) : 0,
+		    lut ? arcturus_engine_texture_format(lut) : 0, (unsigned)(offset <= b.coeff_size && b.coeff_size - offset >= 6));
+	}
+	return !draw;
 }
 
 /* boot-arg metal_geom=SECONDS (a diagnostic): from SECONDS after the first draw on, 400 draws said with their vertices and
@@ -14829,7 +14858,10 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	if (hm_trace_draw([_pipeline hakiosProgram], arcturus_engine_program_name([_pipeline hakiosProgram]), &_pass, _fsTexPtr, _fsHighestTexture, (unsigned)primitive, 0)) {
 		return;
 	}
-	if (hm_luma_boost_left_out(arcturus_engine_program_name([_pipeline hakiosProgram]))) {
+	const char *lumaName = arcturus_engine_program_name([_pipeline hakiosProgram]);
+	if (lumaName && strstr(lumaName, "+luma_boost_l") &&
+	    hm_luma_boost_left_out(lumaName, program, &_pass, _fsHighestTexture > 3 ? _fsTexPtr[3] : NULL,
+	        _fsHighest > 1 ? _fsBufPtr[1] : NULL, _fsHighest > 1 ? _fsOffsets[1] : 0)) {
 		return;
 	}
 	if (indexBuffer != nil && ![indexBuffer isKindOfClass:[ArcturusBuffer class]]) {

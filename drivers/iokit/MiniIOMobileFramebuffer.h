@@ -106,6 +106,59 @@ fb_rotation_issue(struct fb_rotation *r, unsigned sid)
 	r->recent[0] = sid;
 }
 
+/* The 24B119 display client's colour requests. Observe only the inline
+ * shapes we know. Never map an input descriptor or interpret floats in
+ * the kernel. The signatures stay local and can only suppress log lines. */
+struct fb_color_note {
+	uint32_t signature;
+	unsigned key;
+	const char *shape;
+};
+
+static inline bool
+fb_color_note_make(unsigned selector, const uint64_t *in, unsigned ni, unsigned no,
+    const void *data, unsigned bytes, unsigned out_bytes, struct fb_color_note *note)
+{
+	unsigned required;
+	note->key = 0;
+	note->signature = 1;
+	note->shape = "query";
+	if (selector == 27) return !ni && !no && !bytes && out_bytes == 3084;
+	if (selector == 57) return !ni && no == 1 && !bytes && !out_bytes;
+	if (no || out_bytes || (ni && !in)) return false;
+	switch (selector) {
+	case 17: required = 3084; break; /* gamma */
+	case 84: required = 4; break;    /* contrast path */
+	case 50:                         /* brightness correction */
+		if (ni != 2 || bytes) return false;
+		note->signature = in[0] == 0x10000 && !in[1] ? 1 : 2;
+		note->shape = note->signature == 1 ? "65536/0" : "other";
+		return true;
+	case 55: case 68:
+		if (ni != 1 || in[0] > 255 || (selector == 68 && in[0] != 6)) return false;
+		note->key = (unsigned)in[0];
+		required = selector == 55 ? 72 : 8;
+		break;
+	default: return false;
+	}
+	if ((ni && selector != 55 && selector != 68) || !data || bytes != required) return false;
+	const uint8_t *v = (const uint8_t *)data;
+	uint32_t sig = 2166136261u ^ note->key;
+	unsigned any = 0, other = 0;
+	for (unsigned i = 0; i < bytes; i++) {
+		any |= v[i];
+		sig = (sig ^ v[i]) * 16777619u;
+		if (selector == 55) {
+			/* Three identical eight-byte groups separated by three
+			 * groups of zeros. No assumption of a numeric encoding. */
+			other |= (i / 8) % 4 ? v[i] : (v[i] ^ v[i % 8]);
+		}
+	}
+	note->signature = sig ? sig : 1u;
+	note->shape = !any ? "zero" : selector == 55 && !other ? "equal-diagonal64" : "other";
+	return true;
+}
+
 struct fb_flush {
 	uint32_t pipe;          /* the bit to wait for in CTL_FLUSH */
 	uint32_t intf;          /* CTL_INTF_FLUSH, zero when this register must not be touched */
