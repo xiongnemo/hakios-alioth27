@@ -489,6 +489,25 @@ new layouts. Compare only with a matched `frP:` entry and its fence
 time. A count of 30 bins by itself says nothing about which shape ran.
 The trial is off by default.
 
+The A650 compositor trial `metal_gmem_span=backboardd` is off by
+default. Only the first render pass can qualify. It must load and store
+a full 1080×2400 BGRA8 target, use 30 tiles and have 60–256 draws with
+some framebuffer reads but fewer than half fetching. The trial uses
+ordinary raster order for the longest consecutive run of at least six
+eligible draws. These write just target zero, have no framebuffer reads,
+use at most 128 fragment words and pass the attachment alias checks.
+It keeps the original shader, blending, geometry and every draw. It
+drains on mode changes and invalidates before returning to ordered
+rasterization. Do not combine with fetch blending or another layout
+trial. Keep native routing identical in both arms.
+
+Use `metal_frame_map=backboardd` to capture a matching first pass in
+each measurement window. Look for `frP: span startup active=1` in the
+trial. The `frP: span q=` record pairs with pass zero of the same fence.
+Only `mode=1` tracks eligibility. Check `applied=longest` with a nonzero
+count and compare both pass and submission times against the control.
+A zero count gives no timing evidence for the change.
+
 The optional A650 `metal_gmem_short=backboardd` trial folds a separate
 sysmem clear into GMEM for a 320 by 320 RGBA16F target with a single
 untextured draw and a retained primary result. It keeps the complete

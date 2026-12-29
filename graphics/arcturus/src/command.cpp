@@ -950,6 +950,14 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         return p.kind == kPassDraw && p.width == 1080 && p.height == 2400 && p.draws == 5 &&
                m.format == uint32_t(PixelFormat::kBGRA8Unorm) && !p.fetches && !m.inputW && m.largestFS <= 32;
     };
+    // The early scroll prefix also has a large tiled pass, but later
+    // in the frame. Reserve one sample specifically for the first pass.
+    const auto& head = profiled_.front();
+    const auto& primary = cost_->passes[0];
+    const bool hasScroll = head.kind == kPassDraw && head.width == 1080 && head.height == 2400 &&
+        head.tiles == 30 && head.draws >= 60 && head.fetches && 2 * head.fetches < head.draws &&
+        primary.samples == 1 && primary.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
+        primary.load == unsigned(LoadAction::kLoad) && primary.store == unsigned(StoreAction::kStore);
     unsigned shortSeen = 0, attempted = 0, fused = 0, tiles = 0, mrt = 0, veto = 0, saved2D = 0;
     bool hasFive = false;
     unsigned mask = 0;
@@ -977,6 +985,7 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
             mask |= cost_->passes[i].changed ? 4u : p.tiles ? 2u : 1u;
     }
     mask = SubmitCost::frameGroup(mask, t[2 * profiled_.size() - 1] - t[0], cost_->window);
+    if (hasScroll && cost_->window <= 2) mask |= 1u << (cost_->window == 2 ? 31 : 30);
     // Reserve one complete frame per window even if a previous slow
     // submission used up the timing bucket or this run is faster.
     if (hasFive && cost_->window <= 2) mask |= 1u << (18 + cost_->window);
@@ -994,6 +1003,12 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                  m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
                  m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail);
         emit(line);
+        if (hasScroll && !i) {
+            snprintf(line, sizeof(line), "frP: span q=%u p=%zu mode=%u eligible=%u first=%u longest=%u applied=%u!",
+                     fence_, i, unsigned(gmemSpan_), unsigned(m.spanEligible), unsigned(m.spanFirst),
+                     unsigned(m.spanLength), unsigned(m.spanApplied));
+            emit(line);
+        }
         if (m.auxTiles) {
             snprintf(line, sizeof(line), "frP: aux q=%u p=%zu write=%x read=%x discard=%x drop=%x tiles=%u->%u!",
                      fence_, i, unsigned(m.auxWrites), unsigned(m.auxReads), unsigned(m.auxDiscard),

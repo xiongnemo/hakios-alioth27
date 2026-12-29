@@ -756,6 +756,7 @@ void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb *cb, unsigned draw
 void arcturus_engine_cb_set_gmem_heavy(arcturus_engine_cb *cb, int on);
 /* Same comparison for the native 1080 x 2400 compositor. Mutually exclusive. */
 void arcturus_engine_cb_set_gmem_native(arcturus_engine_cb *cb, int on);
+void arcturus_engine_cb_set_gmem_span(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_short(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_aux(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_grid(arcturus_engine_cb *cb, int on);

@@ -275,6 +275,7 @@ public:
             // Short clear trial. Reason codes are local to this command, no resource identity is exported.
             uint8_t shortReason = 0, shortAttachments = 0, shortVeto = 0;
             uint8_t auxWrites = 0, auxReads = 0, auxDiscard = 0, auxDropped = 0, auxTiles = 0;
+            uint16_t spanFirst = 0, spanLength = 0, spanEligible = 0, spanApplied = 0;
             uint32_t largestFS = 0, load = 0, store = 0;
             uint32_t blur = 0, downsample = 0, glass = 0;
             uint32_t format = 0, samples = 0, tileLoad = 0, tileStore = 0, region = 0;
@@ -399,6 +400,7 @@ public:
     void setGmemHeavy(bool on) { gmemHeavy_ = on; }
     void setGmemNative(bool on) { gmemNative_ = on; }
     void setGmemGrid(bool on) { gmemGrid_ = on; }
+    void setGmemSpan(bool on) { gmemSpan_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
     void setGmemShort(bool on) { gmemShort_ = on; }
     void setGmemAux(bool on) { gmemAux_ = on; }
@@ -513,6 +515,7 @@ private:
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false;
+    bool gmemSpan_ = false;
     ScrollStats scrollStats_;
     bool gmemShort_ = false;
     bool gmemAux_ = false;
@@ -641,6 +644,13 @@ private:
         bool gmem = false;
         bool lastPlain = false;
         uint32_t plainMask = 0;
+        // The span trial saves only the grouped raster state and IB offsets.
+        // Do not hold client objects or read back write-combined storage.
+        struct SpanDraw { size_t start; bool safe; };
+        struct Raster { uint32_t first; size_t address; uint64_t gpu; std::vector<uint32_t> words; };
+        bool trackSpan = false;
+        std::vector<SpanDraw> spanDraws;
+        std::vector<Raster> rasters;
         render::GmemPlan plan;
         // Only for the native grid trial. Draw tables are private, unsubmitted
         // pieces owned by this command buffer until after its fence.
@@ -737,6 +747,7 @@ private:
         const std::vector<uint8_t>* key;
         uint64_t hash;
     };
+    void applyGmemSpan(const render::GmemPlan& plan);
     bool appendGrouped(pm4::Stream& to, const pm4::Stream& from, const StaticUse* statics = nullptr);
     // A pass's record, the one closed last kept with its streams' and shadows' memory for the next pass of this buffer:
     // made anew for every pass, its streams grew from nothing to a pass's size each time, and the frees of the large ones

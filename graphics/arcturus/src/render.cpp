@@ -4038,6 +4038,11 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
              */
             uint64_t gpu = 0;
             if (!groupWords(c, &gpu)) return false;
+            // Only the raster group, including inherited registers. The pointer
+            // pair follows the packet header and this entry's control word.
+            // draw() counts this draw immediately before appendGrouped().
+            if (p.trackSpan && g == drawGroupOf(REG_A6XX_GRAS_SC_CNTL))
+                p.rasters.push_back({p.draws - 1, to.size() + 2 + n, gpu, c});
             G.last = c;
             if (g == 0) p.staticSet = 0;   // (group 0 is the program group's now: a static group is set again, above)
             // (DIRTY on the programs': it loads state, which runs again however the group was set before -- turnip's)
@@ -4869,6 +4874,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // inline words' differences -- 11.90 ms a frame with groups against 11.51 inline, where the window server's
         // passes took 8.87 against 10.07 (mapsab5, metal_gmem_cycle, 26.11))
         open_->grouped = gmem && plan.tiles() >= kGroupedFromTiles && plan.samples <= 1 && !(gmemOff_ & kGmemInlineState) && options.dedupRegs;
+        open_->trackSpan = gmemSpan_ && !counts_.passes && !gmemAux_ && !gmemGrid_ && !gmemPlain_ && !gmemScroll_ &&
+            !gmemShort_ && !gmemFive_ && !gmemHeavy_ && open_->grouped && a6xx::kChipId == 0x06050002u &&
+            gmemMinDraws_ == 32 && gmemOff_ == (kGmemFetchWeight | kGmemOrderAll | kGmemNoStatics) &&
+            plan.samples == 1 && pass.color0 && pass.color0->width() == 1080 && pass.color0->height() == 2400 &&
+            pass.color0->format() == PixelFormat::kBGRA8Unorm && !pass.color0->xrRounded() &&
+            pass.load == LoadAction::kLoad && pass.store == StoreAction::kStore &&
+            !pass.level && !pass.slice && !pass.depth && !pass.stencil && !pass.resolve &&
+            options.fbReadOrdered && options.fbReadBarrier && options.rast;
         open_->canTrimOutputs = gmemAux_ && !gmemGrid_ && !gmemPlain_ && !gmemScroll_ && !gmemHeavy_ && !gmemFive_ &&
             open_->grouped && a6xx::kChipId == 0x06050002u && gmemMinDraws_ == 32 &&
             gmemOff_ == (kGmemFetchWeight | kGmemOrderAll | kGmemNoStatics) &&
@@ -4881,6 +4894,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         counts_.passes++;
     }
     if (open_->gmem) {
+        if (open_->trackSpan) {
+            open_->trackSpan = !staticsOk && !d.indirect && open_->draws < 256;
+            if (open_->trackSpan) {
+                const bool safe = needs == 1 && !program.fs.dualSrcBlend &&
+                    plainCandidate(program, pass, d, *vsb, *fsb);
+                open_->spanDraws.push_back({open_->bodies.size(), safe});
+            }
+        }
         if (open_->canTrimOutputs) {
             // The common output count cannot describe a second blend source.
             // Reject any feedback other than the primary, even on the last
@@ -5572,6 +5593,104 @@ bool CommandBuffer::sampleFive(pm4::Stream& sys, unsigned p) {
     return true;
 }
 
+// Only after final route selection. Pick a single long run so there
+// are at most two mode transitions per tile, regardless of fetch count.
+// The draw-state processor can skip a whole group on an invisible draw.
+// A plain inline register override would then lose to a pending group.
+void CommandBuffer::applyGmemSpan(const render::GmemPlan& plan) {
+    using namespace a6xx;
+    OpenPass& p = *open_;
+    if (!p.trackSpan || p.draws < 60 || p.draws != p.spanDraws.size() || !p.fetches ||
+        p.fetches * 2 >= p.draws || p.goesOn || p.clears || p.missed || p.bufferStores ||
+        plan.tiles() != 30 || plan.area[0] || plan.area[1] || plan.area[2] != 1079 || plan.area[3] != 2399) return;
+    unsigned eligible = 0, first = 0, length = 0, run = 0;
+    for (unsigned i = 0; i < p.draws; ++i) {
+        if (!p.spanDraws[i].safe) { run = 0; continue; }
+        ++eligible;
+        if (++run > length) { first = i + 1 - run; length = run; }
+    }
+    auto* stat = cost_ && p.tuneIdx < kMaxProfiled ? &cost_->passes[p.tuneIdx] : nullptr;
+    if (stat) {
+        stat->spanEligible = eligible;
+        stat->spanFirst = first;
+        stat->spanLength = length;
+    }
+    // Six is a trial threshold to amortise the two drains, not a chip limit.
+    if (length < 6 || p.rasters.empty() || p.rasters.front().first) return;
+    const unsigned end = first + length;
+    const auto& w = p.bodies.words();
+    pm4::Stream out;
+    out.reserve(w.size() + 16);
+    size_t cursor = 0;
+    auto until = [&](size_t at) {
+        out.appendWords(w.data() + cursor, at - cursor);
+        cursor = at;
+    };
+    auto bind = [&](size_t words, uint64_t address) {
+        const uint32_t entry[] = {
+            setDrawState0(uint32_t(words), kDrawGroupModes, drawGroupOf(REG_A6XX_GRAS_SC_CNTL)),
+            uint32_t(address), uint32_t(address >> 32)};
+        out.packet(CP_SET_DRAW_STATE, entry, 3);
+    };
+    until(p.spanDraws[first].start);
+    if (first) out.waitForIdle();
+    const OpenPass::Raster* last = nullptr;
+    size_t next = 0;
+    for (size_t j = 0; j < p.rasters.size(); ++j) {
+        auto& r = p.rasters[j];
+        next = j + 1 < p.rasters.size() ? p.rasters[j + 1].first : p.draws;
+        if (next <= first) continue;
+        // Leave every original group intact until all replacements succeed.
+        // Only the one ordering field changes. All other raster state,
+        // particularly every new scissor, must follow the original draws.
+        auto& words = r.words;
+        unsigned edits = 0;
+        for (size_t i = 0; i < words.size();) {
+            const auto h = render::ownHeader(words[i++]);
+            if (h.kind != pm4::Header::kRegisters || h.count > words.size() - i) return;
+            if (h.reg <= REG_A6XX_GRAS_SC_CNTL && REG_A6XX_GRAS_SC_CNTL - h.reg < h.count) {
+                auto& sc = words[i + (REG_A6XX_GRAS_SC_CNTL - h.reg)];
+                if (sc != (A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) |
+                           A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP))) return;
+                sc = grasScCntlSysmem();
+                ++edits;
+            }
+            i += h.count;
+        }
+        if (edits != 1) return;
+        Piece group;
+        std::string why;
+        if (!groupPiece(4 * words.size(), &group, &why)) return;
+        std::memcpy(group.contents(), words.data(), 4 * words.size());
+        const uint64_t addr = group.gpuAddress();
+        if (r.first < first) {
+            bind(words.size(), addr);   // inherited state straddled entry
+        } else {
+            if (r.address < cursor || r.address + 2 > w.size() ||
+                w[r.address] != uint32_t(r.gpu) || w[r.address + 1] != uint32_t(r.gpu >> 32)) return;
+            until(r.address);
+            const uint32_t pair[] = {uint32_t(addr), uint32_t(addr >> 32)};
+            out.appendWords(pair, 2);
+            cursor += 2;
+        }
+        last = &r;
+        if (next >= end) break;
+    }
+    if (!last || next < end) return;
+    if (end < p.draws) {
+        if (cursor > p.spanDraws[end].start) return;
+        until(p.spanDraws[end].start);
+        // Unskippable even when both neighbouring draws miss a bin.
+        out.waitForIdle();
+        render::event(out, CACHE_INVALIDATE);
+        out.waitForIdle();
+        if (next > end) bind(last->words.size(), last->gpu);
+    }
+    until(w.size());
+    p.bodies = std::move(out);
+    if (stat) stat->spanApplied = length;
+}
+
 void CommandBuffer::closePass(bool flushCache) {
     if (open_ == nullptr) {
         if (flushCache && (!dirtyCcu_.empty() || needEndCcuFlush_)) {
@@ -5666,16 +5785,6 @@ void CommandBuffer::closePass(bool flushCache) {
     }
     uint32_t shaderResolve = 0;
     if (open_->gmem && open_->bodies.size() != 0) {
-        Piece ib;
-        std::string why;
-        const std::vector<uint32_t>& w = open_->bodies.words();
-        if (!piece(4 * w.size(), &ib, &why)) {
-            // (the draws were encoded for tiles: they cannot run in sysmem instead)
-            retirePass();
-            fail(std::string("no memory for a GMEM pass's draws: ") + why);
-            return;
-        }
-        std::memcpy(ib.contents(), w.data(), 4 * w.size());
         // The tiles over the render area alone, and of the attachments only those the draws touch: one they neither
         // write nor read keeps its memory as it is. A touched one is loaded unless its load action is DontCare and the
         // area's granules stay above its last row (below it the store would put back what it never loaded into the
@@ -5736,6 +5845,17 @@ void CommandBuffer::closePass(bool flushCache) {
                 }
             }
         }
+        if (open_->trackSpan && !resolving) applyGmemSpan(plan);
+        Piece ib;
+        std::string why;
+        const std::vector<uint32_t>& w = open_->bodies.words();
+        if (!piece(4 * w.size(), &ib, &why)) {
+            // (the draws were encoded for tiles: they cannot run in sysmem instead)
+            retirePass();
+            fail(std::string("no memory for a GMEM pass's draws: ") + why);
+            return;
+        }
+        std::memcpy(ib.contents(), w.data(), 4 * w.size());
         // Decide after attachment sharing and clipping. An early decision
         // could increase a one-target pass from ten bins to twelve. The
         // bin width is also the row pitch in every GMEM fetch descriptor.
