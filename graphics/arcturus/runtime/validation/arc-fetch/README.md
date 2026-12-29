@@ -299,3 +299,19 @@ all triangles and twice that total, in units of 1/255. Each nonzero tag
 is a byte from 1 to 96, leaving room for the counts without saturation.
 The four sample fields for byte targets are unpacked RGBA byte values,
 printed in hexadecimal. This checks the linear UNORM formats only.
+
+## Binned reload with a sparse resolve
+
+Run ArcFetch --tile-load under metal_fb=gmem:ArcFetch. Its six cases span
+1x, 2x and 4x, each with a full quad and a central 64x64 quad in a 512x512
+viewport. A first command buffer stores location tags. A second loads them,
+clears another target, fetches both, discards alternating pixels and stores
+(1x) or resolves (2x and 4x) both entire targets. Every channel is 0 or 255.
+
+Expect twelve tile-load result rows with outside_bad, killed_bad and
+shaded_bad all zero, PASS tile-load cases=6/6, and exit 0. Confirm actual
+GMEM binning on the device. Compare identical runs with and without the
+wait policy under test. If only the sparse MSAA target 0 fails outside
+the quad in both runs, repeat with 524288 added to metal_gmem_off (if
+absent, OR it into the existing mask). That forces tile loads and stores
+even in bins with no primitives. Keep the same full viewport throughout.
