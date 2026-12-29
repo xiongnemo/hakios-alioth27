@@ -251,12 +251,21 @@ public:
     struct SubmitCost {
         enum Point { Start, Prepare, EndPass, SplitIB, GetBo, Copy, QueueLock, Faults, Pack, Call, Publish, Count };
         int64_t at[Count] = {};
+        // Also cover slow swipes with fewer than sixty draws or a different
+        // surface. Keep this separate from the four route-specific slots.
+        static unsigned frameGroup(unsigned routes, uint64_t elapsedTicks) {
+            return routes ? routes : elapsedTicks > 19200000u / 120u ? 16u : 0u;
+        }
         // A diagnostic of texture flow, not a liveness proof. Preserve no
         // texture pointers. Only pass indices and bitsets leave this buffer.
         struct Pass {
             uint64_t sampled = 0;
             uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
             uint32_t largestFS = 0, load = 0, store = 0;
+            uint32_t blur = 0, downsample = 0, glass = 0;
+            uint32_t format = 0, samples = 0, tileLoad = 0, tileStore = 0, region = 0;
+            uint32_t input = 0, inputW = 0, inputH = 0;
+            bool conditional = false, changed = false;
         } passes[kMaxProfiled];
         bool overflow = false;
         uint32_t producer(size_t before, uint32_t handle) const {
@@ -278,6 +287,7 @@ public:
     void logSubmitCost(void (*emit)(const char*)) const;
     // Log one sample via the completion thread, if all passes fit.
     bool logSubmitPasses(void (*emit)(const char*)) const;
+    bool logFrameMap(void (*emit)(const char*), std::atomic<unsigned>& seen) const;
     const SubmitCost* submitCost() const { return cost_.get(); }
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which
@@ -349,6 +359,7 @@ public:
     void setGmemMinDraws(uint32_t draws) { gmemMinDraws_ = draws; }
     // Opt in to deciding the first heavy, fetching screen pass after light frames at close.
     void setGmemHeavy(bool on) { gmemHeavy_ = on; }
+    void setGmemNative(bool on) { gmemNative_ = on; }
     void logGmemHeavy(void (*emit)(unsigned, unsigned, unsigned, unsigned)) const {
         if (!emit || status() != kCompleted) return;
         for (const auto& p : heavyChanges_) emit(p.peak, p.draws, p.fetches, p.tiles);
@@ -449,7 +460,7 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
-    bool gmemHeavy_ = false;
+    bool gmemHeavy_ = false, gmemNative_ = false;
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
     bool gmemBinning_ = false;

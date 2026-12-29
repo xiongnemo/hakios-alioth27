@@ -55,6 +55,44 @@ def digest(path):
     return h.hexdigest()
 
 
+AIR = re.compile(r'a1-([0-9a-f]{8})-([0-9a-f]{16})\.air')
+CLIENTS = {'backboardd','SpringBoard','PosterBoard','MercuryPosterExtension',
+           'WidgetRenderer_Default','iconservicesagent','SystemCheck'}
+
+
+def labels(row):
+    _, main, links, _ = parse(row)
+    return [main[0], *(x[2][0] for x in links)]
+
+
+def air_name(hint):
+    return 'a1-%08x-%016x.air' % hint
+
+
+def air_ok(name, data):
+    if not (4 <= len(data) <= 2 << 20 and data[:4] in (b'BC\xc0\xde', b'\xde\xc0\x17\x0b')):
+        return False
+    h = 0xcbf29ce484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+    return name == air_name((len(data),h))
+
+
+def private_dir(path):
+    # Fail closed even if the final file would be 0600.
+    path = path.resolve(strict=True)
+    st = path.stat()
+    return path.is_dir() and st.st_uid == os.geteuid() and st.st_mode & 0o077 == 0
+
+
+def source(args, lib):
+    # No private AIR path in the IPSW tree. No arbitrary reference files.
+    if lib.startswith('@A1/'):
+        require(args.private_air and AIR.fullmatch(lib[4:]), 'need private AIR reference')
+        return local(args.reference,lib[4:])
+    return local(args.root,lib)
+
+
 def parse(row):
     """Return input locators and ordered scalar arguments. An R1 row is limited before parsing."""
     require(0 < len(row) <= 65536, 'row length')
@@ -154,13 +192,25 @@ def recover(args, generation):
             hint = (int(size), int(fingerprint,16))
             if not (hint in hints or wanted.intersection(keys)):
                 continue
-            source = (str(path.relative_to(args.root)), int(off), int(size), name)
-            candidates[hint].add(source)
+            entry = (str(path.relative_to(args.root)), int(off), int(size), name)
+            candidates[hint].add(entry)
             for split, key in enumerate(keys):
                 if key in wanted and key not in rows:
                     kind = 'K' if stage == '2' else 'S'
                     extras = f'{split} 0' if kind == 'K' else '0 1 0 0'
                     simple[key] = f'R1 {kind} {hint[0]} {hint[1]} 0 0 {extras}'
+    direct = {}
+    if args.private_air:
+        for hint in hints:
+            leaf = air_name(hint)
+            candidate = directory/leaf
+            if not candidate.exists():
+                continue
+            require(not candidate.is_symlink() and candidate.stat().st_size == hint[0] <= 2 << 20
+                    and air_ok(leaf,candidate.read_bytes()), 'changed AIR')
+            # Prefer a system library wherever available, to keep recipes portable.
+            direct[hint] = ('@A1/'+leaf,0,hint[0],'')
+        stats['local_modules'] = len(direct)
     manifest = {'format': 1, 'generation': generation, 'entries': {}, 'libraries': {}}
     for key in files:
         row = rows.get(key) or simple.get(key)
@@ -172,25 +222,30 @@ def recover(args, generation):
         parts, spans = [], []
         for hint, _ in [mod] + [link[2] for link in links]:
             if not candidates[hint]:
-                break
+                if hint not in direct:
+                    break
+                candidates[hint].add(direct[hint])
+                stats['private_hints'] += 1
             # Recognize duplicate libraries only if the actual bytes agree.
             choices = sorted(candidates[hint])
             hashes = set()
             for lib, offset, size, fn in choices:
-                with local(args.root, lib).open('rb') as f:
+                with source(args, lib).open('rb') as f:
                     f.seek(offset)
                     hashes.add(hashlib.sha256(f.read(size)).hexdigest())
             require(len(hashes) == 1, 'ambiguous module')
             lib, offset, size, fn = next((s for s in choices if s[3] == known.get(key)), choices[0])
             parts.append([lib, offset, size, bytes.fromhex(fn).decode(), hashes.pop()])
-            spans.append((local(args.root,lib), offset, size))
+            spans.append((source(args,lib), offset, size))
         if len(parts) != len(links)+1:
             stats['missing_source'] += 1
             continue
         require(run(args.host, 'key', stdin=encode(row, spans)).strip() == key, 'request does not name original')
         for lib, *_ in parts:
             if lib not in manifest['libraries']:
-                manifest['libraries'][lib] = digest(local(args.root, lib))
+                manifest['libraries'][lib] = digest(source(args,lib))
+        if any(entry[0].startswith('@A1/') for entry in parts):
+            stats['using_private_air'] += 1
         manifest['entries'][key] = [row, parts]
         stats['captured' if key in rows else 'inferred'] += 1
     with args.recipe.open('x') as out:
@@ -224,7 +279,7 @@ def replay(args, generation):
     require(args.out and not args.out.exists(), 'fresh output required')
     libraries = {}
     for lib, expected in recipe['libraries'].items():
-        p = local(args.root, lib)
+        p = source(args, lib)
         require(digest(p) == expected, 'library changed')
         libraries[lib] = p
     stats, results = Counter(), {}
@@ -284,11 +339,16 @@ def main():
     parser.add_argument('--out', type=Path, help='new directory for verified output')
     parser.add_argument('--report', type=Path, help='private per-key verdicts')
     parser.add_argument('--candidates', action='store_true', help='only without reference, never exits as verified')
+    parser.add_argument('--private-air', action='store_true', help='also use A1 modules from the private reference')
     add_profile(parser)
     args = parser.parse_args()
     args.host = worker(args)
     os.umask(0o077)
     args.root = args.root.resolve(strict=True)
+    if args.private_air:
+        require(args.reference and private_dir(args.reference) and private_dir(args.recipe.parent)
+                and not args.candidates, 'private reference and recipe directory required')
+        args.reference = args.reference.resolve(strict=True)
     if args.operation == 'recover':
         require(args.libraries and args.reference, 'need libraries and reference')
     else:

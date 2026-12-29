@@ -20,14 +20,21 @@ hm_gmem_heavy_armed(const char *name, bool gmem, bool automatic, unsigned bits)
 
 /* Only the A650 compositor. Keep experiments with an explicit draw policy separate. */
 static inline bool
-hm_gmem_heavy_requested(uint32_t chip, const char *name, const char *args)
+hm_gmem_screen_requested(uint32_t chip, const char *name, const char *args, bool native)
 {
 	const char *value;
 	size_t n;
 	if (chip != 0x06050002u || !name || strcmp(name, "backboardd") ||
-	    !hm_device_option(args, "metal_gmem_heavy", &value, &n) ||
+	    !hm_device_option(args, native ? "metal_gmem_heavy" : "metal_gmem_native", &value, &n) || value ||
+	    !hm_device_option(args, native ? "metal_gmem_native" : "metal_gmem_heavy", &value, &n) ||
 	    !value || n != strlen(name) || memcmp(value, name, n)) return false;
 	return hm_device_option(args, "metal_gmem_off", &value, &n) && !value &&
 	       hm_device_option(args, "metal_gmem_draws", &value, &n) && !value &&
 	       hm_device_option(args, "metal_gmem_cycle", &value, &n) && !value;
+}
+
+static inline bool
+hm_gmem_heavy_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_gmem_screen_requested(chip, name, args, false);
 }

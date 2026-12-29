@@ -117,6 +117,7 @@
 #include "arcturus-engine/stencil_copy.h"
 #include "ca_paths.h"
 #include "gmem_heavy.h"
+#include <sys/mount.h>
 #include "fp32_probe.h"
 #include "fetch_option.h"
 #include "linked_fc.h"
@@ -473,6 +474,7 @@ hm_now_us(void)
  * once. Keep storage for this opt-in process's lifetime: a callback that
  * outlives the dump may still return into its slot. */
 static uint64_t hm_cost_epoch;
+static bool hm_frame_map;
 
 struct hm_sg_cb {
 	uint64_t caller;
@@ -3766,14 +3768,15 @@ hm_color_fb_path(const char *arg, const char *name)
 	return HM_FB_AUTO;
 }
 
-static bool hm_gmem_heavy;
+static bool hm_gmem_heavy, hm_gmem_native;
 
 static void
 hm_gmem_heavy_completed(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles)
 {
 	static unsigned total;
 	const unsigned n = __atomic_add_fetch(&total, 1, __ATOMIC_RELAXED);
-	hm_print("gmem-heavy: completed n=%u 828x1792 peak=%u draws=%u fetch=%u tiles=%u\n", n, peak, draws, fetches, tiles);
+	hm_print("gmem-heavy: completed n=%u %s peak=%u draws=%u fetch=%u tiles=%u\n",
+	    n, hm_gmem_native ? "1080x2400" : "828x1792", peak, draws, fetches, tiles);
 }
 
 static void
@@ -4549,8 +4552,11 @@ hm_device_policy(uint32_t chip)
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
 		hm_sg_arm(hm_sg_epoch(chip, name, args));
 		hm_cost_epoch = hm_trace_epoch(chip, name, args, "gpu_cost_at");
+		hm_frame_map = hm_cost_epoch && hm_metal_opt_in(chip, name, args, "metal_frame_map");
+		if (hm_frame_map) hm_print("frP: armed native screen, up to five commands, enable metal_fps for pass timing\n");
 		if (hm_cost_epoch) hm_print("edU: armed start_us=%llu duration=4\n", (unsigned long long)hm_cost_epoch);
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
+		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
@@ -4569,9 +4575,16 @@ hm_device_policy(uint32_t chip)
 			if (hm_apple3) hm_print("metal-apple3: enabled for %s (family unchanged)\n", name);
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
+			unsetenv("ARCTURUS_ENGINE_RECIPE_AIR");
 			if (hm_metal_opt_in(chip, name, args, "metal_recipe") &&
-			    setenv("ARCTURUS_ENGINE_RECIPE", "1", 1) == 0)
+			    setenv("ARCTURUS_ENGINE_RECIPE", "1", 1) == 0) {
 				hm_print("metal-recipe: private R1 sidecars for %s (cold writes only)\n", name);
+				struct statfs fs;
+				if (hm_recipe_air_requested(chip, name, args) && !statfs("/private/var", &fs) &&
+				    !strcmp(fs.f_mntfromname, "ramfs") &&
+				    !setenv("ARCTURUS_ENGINE_RECIPE_AIR", name, 1))
+					hm_print("metal-recipe: private A1 inputs for %s (RAM only)\n", name);
+			}
 			hm_nocopy = hm_nocopy_requested(chip, name, args);
 			hm_ms_stencil = hm_metal_option(chip, name, args, "metal_ms_stencil");
 			if (chip == 0x06050002u && !hm_ms_stencil) hm_print("metal-ms-stencil: off for %s\n", name);
@@ -9275,14 +9288,15 @@ hm_touch_lat_on(void)
 		 */
 		const unsigned bits = hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u);
 		arcturus_engine_cb_set_gmem_off(_cb, bits);
-		if (hm_gmem_heavy) {
+		if (hm_gmem_heavy || hm_gmem_native) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportHeavy;
 			dispatch_once(&reportHeavy, ^{
-				hm_print("gmem-heavy: startup active=%u gmem=%u auto=%u off=%#x canary=%u\n",
-				    (unsigned)active, (unsigned)gmem, (unsigned)(hm_fb_path == HM_FB_AUTO), bits, (bits >> 27) & 1u);
+				hm_print("gmem-heavy: startup active=%u gmem=%u auto=%u off=%#x canary=%u native=%u\n",
+				    (unsigned)active, (unsigned)gmem, (unsigned)(hm_fb_path == HM_FB_AUTO), bits, (bits >> 27) & 1u, (unsigned)hm_gmem_native);
 			});
-			if (active) arcturus_engine_cb_set_gmem_heavy(_cb, 1);
+			if (active && hm_gmem_native) arcturus_engine_cb_set_gmem_native(_cb, 1);
+			else if (active) arcturus_engine_cb_set_gmem_heavy(_cb, 1);
 		}
 		arcturus_engine_cb_set_statics_exclude(_cb, hm_statics_exclude());
 		arcturus_engine_cb_set_gmem_tuned(_cb, hm_fb_path != HM_FB_GMEM && (hm_gmem_off() & 8) == 0);   /* metal_gmem_off's 8: GMEM wherever a pass can have it */
@@ -11019,8 +11033,9 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
 			[self hakiosCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
 	}
-	if (hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);
-	if (hm_gmem_heavy) arcturus_engine_cb_log_gmem_heavy(cb, hm_gmem_heavy_completed);
+	if (hm_frame_map) arcturus_engine_cb_log_frame_map(cb, hm_cost_emit);
+	else if (hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);
+	if (hm_gmem_heavy || hm_gmem_native) arcturus_engine_cb_log_gmem_heavy(cb, hm_gmem_heavy_completed);
 	if (hm_passlog_active()) {
 		arcturus_engine_cb_log_passes(cb, hm_passlog.minUs, hm_passlog.draws, hm_passlog_emit, NULL);
 	}

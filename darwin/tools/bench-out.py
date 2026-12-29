@@ -131,6 +131,8 @@ def main():
         parser.error("--chip, --max-mib and --merge-capture require --seed-generation")
     data = read_capture(raw)
     files = {os.path.basename(name): body for name, body in records(data, strict=False)}
+    if not args.stages and any(n.endswith('.origin') or (n.startswith('a1-') and n.endswith('.air')) for n in files):
+        sys.exit("bench-out.py: private AIR. Use seed-capture.py --private-air or select only a seed")
     if args.stages:
         files = {n: b for n, b in files.items() if n.endswith(".stage")}
         gens = {}

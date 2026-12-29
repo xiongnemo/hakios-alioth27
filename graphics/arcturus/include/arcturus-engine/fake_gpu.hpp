@@ -228,6 +228,10 @@ public:
     // draw itself. And what each draw drawn in a tile found (DrawSeen: the tile, its place in the tile, a hash of every
     // register and of both stages' loads), to set a stream that skips beside one that does not
     void setSkipInTiles(uint32_t mask) { skipInTiles_ = mask; }
+    // Tests may supply the effect of a full-window, single-sample 8-bit
+    // fragment on a clipped row. No IR execution or coverage inference.
+    using ShadeRow = void (*)(uint8_t*, uint32_t, bool);
+    void setTestShadeRow(ShadeRow effect) { shadeRow_ = effect; }
     struct DrawSeen { uint32_t tile, draw; uint64_t state; std::map<uint32_t, uint32_t> regs; };
     std::vector<DrawSeen> drawsSeen();
 
@@ -341,6 +345,7 @@ private:
     bool passBegun_ = false, ccuCntlWritten_ = false, ccuCntlAfterWfi_ = false, lastWasWfi_ = false;
     // inside a GMEM tile (between RM6_BIN_RENDER_START | USES_GMEM and RM6_BIN_RENDER_END), and GMEM itself: what the
     // event blits load and store (the draws rasterize nothing, so a tile holds what its load put there)
+    ShadeRow shadeRow_ = nullptr;
     bool inTile_ = false;
     // The UBWC images the GPU has named, by the address of their data (fake_gpu.cpp: "UBWC images" says how the model
     // keeps them): the flag buffer every register naming the image must name too, its pitch and layer size in bytes as
