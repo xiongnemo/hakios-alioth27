@@ -216,7 +216,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `fb_swap_guard` | fb_swap_guard=1: on alioth distinguish repeated front/pending layers from swaps still missing a write, and time actual GPU submissions from SwapEnd. =2 also keeps the previous picture instead of presenting a different stale full-screen page after 33 ms. |
 | `fb_swap_pairs` | fb_swap_pairs=1: with fb_swap_guard, relate an old or late layer-zero fence to the preceding swap that consumed it. |
 | `fb_swap_repeat` | fb_swap_repeat=1: with fb_swap_guard=2 on alioth, skip the wait for a new submission on an unchanged direct repeat of the front or pending page. |
-| `fb_swap_wait` | fb_swap_wait=1: "is this swap on the screen, is it gone from it" (kFBMethodSwapWait) answered as it is, not "yes" the moment it is asked. |
+| `fb_swap_wait` | fb_swap_wait=2: report actual presentation and retirement on the K40 with verified 120 Hz, native 1080x2400 and at least three direct slots. 1 forces the queries on all paths, 0 answers immediately (default). |
 | `fb_threads` | fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see drawRows()). |
 | `fb_yuv` | fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha (premultiplied, as CoreAnimation renders them). iOS hands a video to the display as a… |
 | `fbheight` | fbwidth= and fbheight= change the size reported (0: the panel's). |

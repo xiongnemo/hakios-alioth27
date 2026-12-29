@@ -382,9 +382,37 @@ test_rotation(void)
 	assert(r.overflow == 5 && r.distance[1] == 2);
 }
 
+static void
+test_swap_wait(void)
+{
+	const uint32_t ask = 0x80000000u;
+	assert(!fb_wait_enabled(0, true, true, true, 4, 1080, 2400));
+	assert(fb_wait_enabled(1, false, false, false, 0, 0, 0));
+	assert(fb_wait_enabled(2, true, true, true, 3, 1080, 2400));
+	assert(fb_wait_enabled(2, true, true, true, 4, 1080, 2400));
+	assert(!fb_wait_enabled(2, false, true, true, 4, 1080, 2400));
+	assert(!fb_wait_enabled(2, true, false, true, 4, 1080, 2400));
+	assert(!fb_wait_enabled(2, true, true, false, 4, 1080, 2400));
+	assert(!fb_wait_enabled(2, true, true, true, 2, 1080, 2400));
+	assert(!fb_wait_enabled(2, true, true, true, 4, 828, 1792));
+	assert(!fb_wait_enabled(2, true, true, true, 4, 1125, 2436));
+	assert(fb_swap_answer(8, 0, ask, 0, 0) == FB_SWAP_DONE);
+	assert(fb_swap_answer(8, 8, ask|1, 0, 0) == FB_SWAP_DONE);
+	assert(fb_swap_answer(8, 8, ask, 0, 200000) == FB_SWAP_BUSY);
+	assert(fb_swap_answer(9, 8, ask, 0, 0) == FB_SWAP_DONE);
+	assert(fb_swap_answer(8, 9, ask|1, 0, 100000) == FB_SWAP_BUSY);
+	assert(fb_swap_answer(8, 9, ask|1, 0, 100001) == FB_SWAP_DONE);
+	assert(fb_swap_answer(8, 8, 0, 99, 200000) == FB_SWAP_SLEEP);
+	assert(fb_swap_answer(8, 8, 0, 100, 0) == FB_SWAP_DONE);
+	assert(fb_swap_answer(8, 8, ask, 100, 0) == FB_SWAP_BUSY);
+	assert(fb_swap_answer(1, 0xffffffffu, ask, 0, 0) == FB_SWAP_DONE);
+	assert(fb_swap_answer(0xffffffffu, 1, ask|1, 0, 0) == FB_SWAP_BUSY);
+}
+
 int
 main(void)
 {
+	test_swap_wait();
 	test_rotation();
 	test_swap_guard();
 	test_swap_pair_lines();
