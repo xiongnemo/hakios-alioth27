@@ -4630,12 +4630,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->heavyPeak = heavyPeak;
         open_->gmem = gmem;
         open_->plan = plan;
-        open_->canRefit = gmemGrid_ && gmem && a6xx::kChipId == 0x06050002u &&
+        open_->canRefit = (gmemGrid_ != gmemScroll_) && gmem && a6xx::kChipId == 0x06050002u &&
             (gmemOff_ & ~kGmemNoStatics) == (kGmemFetchWeight | kGmemOrderAll) &&
             pass.color0 && pass.color0->format() == PixelFormat::kBGRA8Unorm &&
             pass.color0->width() == 1080 && pass.color0->height() == 2400 &&
             !pass.level && !pass.slice && !pass.resolve && !pass.depth && !pass.stencil &&
-            plan.samples == 1 && plan.binW == 576 && plan.rows == 22 && plan.cols == 2;
+            plan.samples == 1 && plan.binW == 576 && plan.cols == 2 &&
+            (plan.rows == 22 || (gmemScroll_ && plan.rows == 15));
         open_->clears = gmemClears_;
         memcpy(open_->clearWords, gmemClearWords_, sizeof open_->clearWords);
         gmemClears_ = 0;
@@ -4694,6 +4695,15 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
         uint32_t a[4];
         if (render::drawArea(pass, d, a)) {
+            if (gmemScroll_ && open_->canRefit) {
+                // The inclusive viewport/scissor bounds give an upper bound, not actual samples.
+                // Count both shapes now; only a full-screen grid at the origin may use them.
+                const auto bins = [&](uint32_t w, uint32_t h) {
+                    return (a[2] / w - a[0] / w + 1) * (a[3] / h - a[1] / h + 1);
+                };
+                open_->strips += bins(576, 160);
+                open_->compact += bins(384, 240);
+            }
             open_->area[0] = std::min(open_->area[0], a[0]);
             open_->area[1] = std::min(open_->area[1], a[1]);
             open_->area[2] = std::max(open_->area[2], a[2]);
@@ -5346,19 +5356,31 @@ void CommandBuffer::closePass(bool flushCache) {
         // bin width is also the row pitch in every GMEM fetch descriptor.
         // All heads, bases and load/store masks stay the same. Only change
         // these private words before the IB and its tables go to the GPU.
-        if (open_->canRefit && !resolving && open_->draws >= 60 && open_->fetches * 2 >= open_->draws &&
-            open_->pitches.size() >= open_->fetches && plan.cols == 2 && plan.rows == 22 &&
-            plan.binW == 576 && plan.binH == 112 && plan.area[0] == 0 && plan.area[1] == 0 &&
-            plan.area[2] == 1079 && plan.area[3] == 2399) {
+        const bool grid44 = gmemGrid_ && plan.rows == 22 && plan.binH == 112 && open_->fetches * 2 >= open_->draws;
+        const bool grid30 = gmemScroll_ && plan.rows == 15 && plan.binH == 160 && open_->strips;
+        if (open_->canRefit && (grid44 || grid30) && !resolving && open_->draws >= 60 &&
+            open_->pitches.size() >= open_->fetches && plan.cols == 2 && plan.binW == 576 &&
+            plan.area[0] == 0 && plan.area[1] == 0 && plan.area[2] == 1079 && plan.area[3] == 2399) {
             render::GmemPlan trial = plan;
-            trial.binW = 288;
-            if (render::gmemTiles(&trial, plan.area) && trial.cols == 4 && trial.rows == 10 && trial.binH == 240) {
+            trial.binW = grid30 ? 384 : 288;
+            // On the 30-bin path there is no reduction in bin count. Reject a layout
+            // that increases clipped draw/bin intersections (e.g. many short wide rows).
+            if (grid30 && open_->compact > open_->strips) {
+                ++scrollStats_.rejected;
+            } else if (render::gmemTiles(&trial, plan.area) && trial.cols == (grid30 ? 3u : 4u) &&
+                       trial.rows == 10 && trial.binH == 240) {
                 for (const auto& ref : open_->pitches) {
                     const uint32_t word = render::tileFetchPitch(trial.binW * ref.bpp);
                     std::memcpy(ref.word, &word, sizeof(word));
                 }
                 plan = trial;
-                gridChanges_++;
+                if (grid30) {
+                    ++scrollStats_.changed;
+                    scrollStats_.strips += open_->strips;
+                    scrollStats_.compact += open_->compact;
+                } else {
+                    ++gridChanges_;
+                }
             }
         }
         // (past the right edge the granules land in the row's own padding, which gmemPlan saw the pitch hold; only the

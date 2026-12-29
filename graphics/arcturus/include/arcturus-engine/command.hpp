@@ -372,6 +372,12 @@ public:
     void setGmemHeavy(bool on) { gmemHeavy_ = on; }
     void setGmemNative(bool on) { gmemNative_ = on; }
     void setGmemGrid(bool on) { gmemGrid_ = on; }
+    void setGmemScroll(bool on) { gmemScroll_ = on; }
+    struct ScrollStats {
+        unsigned changed = 0, rejected = 0;
+        uint64_t strips = 0, compact = 0;
+    };
+    ScrollStats scrollStats() const { return status() == kCompleted ? scrollStats_ : ScrollStats{}; }
     unsigned gridChanges() const { return status() == kCompleted ? gridChanges_ : 0; }
     void logGmemHeavy(void (*emit)(unsigned, unsigned, unsigned, unsigned)) const {
         if (!emit || status() != kCompleted) return;
@@ -473,7 +479,8 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
-    bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false;
+    bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false;
+    ScrollStats scrollStats_;
     unsigned gridChanges_ = 0;
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
@@ -598,6 +605,7 @@ private:
         struct Pitch { uint8_t* word; uint32_t bpp; };
         std::vector<Pitch> pitches;
         bool canRefit = false;
+        uint64_t strips = 0, compact = 0;   // sum of clipped draw rectangles in each 30-bin grid
         pm4::Stream bodies;
         RegShadow bodyRegs;
         // what the draws touch: the render area (X0 Y0 X1 Y1, the union of render::drawArea's) and the attachments they

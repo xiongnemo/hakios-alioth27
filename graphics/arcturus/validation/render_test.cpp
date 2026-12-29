@@ -9373,3 +9373,112 @@ TEST(native_grid_requires_a_fetch_majority_and_preserves_the_thirty_tile_route) 
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
+
+// A native single-sample screen with 4- and 8-byte attachments. The tile
+// count alone cannot verify this layout: both alternatives have 30 bins.
+TEST(scroll_bins_update_both_pitches_and_preserve_all_rows) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr uint32_t W = 1080, H = 2400;
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        Rig r;
+        auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
+        auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.load = LoadAction::kLoad;
+        pass.store = StoreAction::kStore;
+        pass.more[0].texture = b.get();
+        pass.more[0].load = LoadAction::kDontCare;
+        pass.more[0].store = StoreAction::kDontCare;
+        Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "scroll_fetch"};
+        fb.fs.k.numTextureSlots = fb.fs.k.numSamp = 2;
+        fb.fs.k.textures[1] = fb.fs.k.textures[0];
+        fb.fs.k.textures[0].fbTarget = 2;
+        fb.fs.k.textures[1].fbTarget = 1;
+        const auto bytes = a->bytesPerRow() * H;
+        auto* pixels = static_cast<uint8_t*>(a->contents());
+        CHECK(pixels && bytes <= a->buffer()->length());
+        if (!pixels || bytes > a->buffer()->length()) return;
+        for (size_t i=0; i<bytes; ++i) pixels[i] = uint8_t(i * 47 + i / 799);
+        std::vector<uint8_t> expected(pixels,pixels+bytes);
+        // GMEM is RGBA. The reference below works directly on the stored BGRA bytes.
+        r.fake->setTestShadeRow([](uint8_t* row, uint32_t count, bool bgra) {
+            for (; count; --count, row += 4) {
+                ++row[bgra ? 0 : 2]; row[1] ^= 91; row[bgra ? 2 : 0] += 7; row[3] = 255;
+            }
+        });
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemScroll(mode != 0);
+        cb->setGmemBinning(mode != 2);
+        const unsigned draws = mode == 4 ? 59 : 90;
+        for (unsigned i = 0; i < draws; ++i) {
+            Draw d = wholeDraw(6,W,H);
+            Scissor s{(i * 71)%340,0,17,H};
+            if (!i) s = {0,0,W,H};
+            if (i == 1) s = {W-1,H-1,1,1};
+            if (i == 2) s = {380,158,402,100};
+            if (mode == 3 && i) s = {0,0,W,11};
+            if (mode == 5) s = {0,0,170,180};
+            d.scissor = s;
+            CHECK(cb->draw(fb,pass,d,{},{}));
+            for (unsigned y=s.y; y<s.y+s.height; ++y)
+                for (unsigned x=s.x; x<s.x+s.width; ++x) {
+                    auto* p = &expected[y * a->bytesPerRow() + x * 4];
+                    ++p[0]; p[1] ^= 91; p[2] += 7; p[3]=255;
+                }
+        }
+        CHECK_EQ(cb->scrollStats().changed, 0u);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto stats = r.fake->stats();
+        CHECK_EQ(stats.faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(cb->counts().tiles, mode == 5 ? 2u : 30u);
+        CHECK_EQ(cb->counts().draws, draws);
+        CHECK_EQ(cb->gridChanges(), 0u);
+        const auto shape = cb->scrollStats();
+        const bool changed = mode == 1 || mode == 2;
+        CHECK_EQ(shape.changed, changed ? 1u : 0u);
+        CHECK_EQ(shape.rejected, mode == 3 ? 1u : 0u);
+        CHECK_EQ(shape.strips, changed ? 30u+1+4+87*15 : 0u);
+        CHECK_EQ(shape.compact, changed ? 30u+1+6+87*10 : 0u);
+        CHECK_EQ(stats.tileLoads, cb->counts().tiles);
+        CHECK_EQ(stats.tileStores, cb->counts().tiles);
+        CHECK(std::memcmp(expected.data(),pixels,bytes)==0);
+    }
+}
+
+TEST(scroll_bins_keep_the_original_count_on_ties_and_do_not_rewrite_other_plans) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        Rig r;
+        auto make = [&](PixelFormat f) { return target(r,1080,2400,kTextureUsageRenderTarget | kTextureUsageRead,f); };
+        auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.more[0].texture = b.get();
+        if (mode == 2) pass.more[1].texture = c.get();
+        const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "scroll"};
+        const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "scroll_pair"};
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemBinning(true);
+        cb->setGmemScroll(true);
+        cb->setGmemGrid(mode == 3);
+        for (unsigned i = 0; i < 88; ++i)
+            CHECK(cb->draw(i < (mode == 1 ? 0u : mode == 4 ? 88u : 35u) ? fb : mrt,pass,wholeDraw(6,1080,2400),{},{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->gridChanges(), 0u);
+        CHECK_EQ(cb->scrollStats().changed, mode < 2 ? 1u : 0u);
+        CHECK_EQ(cb->scrollStats().strips, cb->scrollStats().compact);
+        CHECK_EQ(cb->counts().tiles, mode == 2 ? 44u : mode == 4 ? 10u : 30u);
+        CHECK_EQ(cb->counts().binnedPasses, 1u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
