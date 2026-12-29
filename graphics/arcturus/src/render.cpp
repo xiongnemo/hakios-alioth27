@@ -2278,8 +2278,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // VPC_VAR_DISABLE[0..3] = ~varmask; VPC_CNTL_0 with NUMNONPOSVAR = total_in
     const bool perSamp = fs.perSamp != 0;
     const a6xx_fragcoord_sample_mode fragcoordMode = perSamp ? FRAGCOORD_SAMPLE : FRAGCOORD_CENTER;
-    const bool needSize = validReg(fs.faceRegid) || (fs.fragcoordCompmask & (fragCoordAlone ? ~0x3u : ~0u)) != 0;   // (fragCoordAlone)
-    const uint32_t ijbits = ijBits(ij, needSize, perSamp && validReg(ij[IJ_PERSP_CENTER_RHW]));
+    // ir3 can request centre reciprocal W independently of FragCoord.w
+    // (perspective interpolation at an offset). Keep the old IJ enables
+    // in that case, including the sample enable for per-sample shading.
+    const bool centerRhw = validReg(ij[IJ_PERSP_CENTER_RHW]);
+    const bool needSize = validReg(fs.faceRegid) ||
+                          (fs.fragcoordCompmask & (fragCoordAlone && !centerRhw ? ~0x3u : ~0u)) != 0;
+    const uint32_t ijbits = ijBits(ij, needSize, perSamp && centerRhw);
     if (o.fsInputs) {
         {
             // with the prefetch commands after it in the same pkt4 (fd6 emit_fs_inputs, fd6_program.cc:947-971; A6XX keeps the
