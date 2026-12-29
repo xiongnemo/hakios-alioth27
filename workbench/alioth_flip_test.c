@@ -365,6 +365,47 @@ test_swap_pair_lines(void)
 }
 
 static void
+test_planes(void)
+{
+	const unsigned page = 16384, bgra = 0x42475241u;
+	const uint64_t first = FB_ALIOTH_BIG_BASE + FB_ALIOTH_COPY_SIZE + page, second = first + FB_ALIOTH_BIG_SLOT;
+	const int32_t whole[] = { 0, 0, 1080, 2400 }, full[] = { 0, 0, 0, 0 }, crop[] = { 1, 0, 1079, 2400 };
+	struct fb_plane_stats totals = {0};
+	const int32_t bad[] = { 0, 0, -1, 2400 };
+	assert(!fb_plane_whole(bad));
+	for (unsigned mask = 0; mask < 16; mask++) {
+		/* SWAP_LAYERS_SET may be 0xf for all of these. Count surfaces. */
+		struct fb_plane_set s = { .mask = mask };
+		for (unsigned i = 0; i < 4; i++) {
+			if (mask & (1u << i)) fb_plane_layer(&s, i, first + i * FB_ALIOTH_BIG_SLOT, page,
+			    bgra, 0, 4, 1080, 2400, 4352, 0, 4352 * 2400, 0, whole, full);
+		}
+		assert(fb_plane_note(&totals, &s, true) == (mask == 3));
+	}
+	assert(totals.count[0] == 1 && totals.count[1] == 4 && totals.count[2] == 6 &&
+	    totals.count[3] == 4 && totals.count[4] == 1 && totals.upper == 14);
+	assert(totals.pair01 == 1 && totals.fit == 1 && !totals.missing);
+	/* A retained base plus a changed upper layer. A lost lookup still counts. */
+	struct fb_plane_set base = { .mask = 3 };
+	fb_plane_layer(&base, 0, first, page, bgra, 0, 4, 1080, 2400, 4352, 0, 4352 * 2400, 0, full, whole);
+	assert(!fb_plane_note(&totals, &base, true) && totals.missing == 1);
+	for (unsigned n = 0; n < 12; n++) {
+		struct fb_plane_set s = base;
+		fb_plane_layer(&s, 1, n == 0 ? first : n == 1 ? 0 : n == 2 ? second + page : second, page,
+		    n == 3 ? 0x34323066 : n == 4 ? 0x34323076 : bgra, n == 3 || n == 4 ? 2 : 0, 4,
+		    1080, 2400, n == 5 ? 4320 : 4352, n == 6 ? 64 : 0, 4352 * 2400 - (n == 7), n == 11,
+		    n == 8 ? crop : whole, n == 9 ? crop : whole);
+		assert(!fb_plane_note(&totals, &s, n != 10));
+	}
+	assert(totals.fit == 1 && totals.alias == 1 && totals.video == 2 && totals.format == 3 &&
+	    totals.rect == 2 && totals.pool == 7 && totals.pair01 == 14);
+	/* Two YUV planes are still just one compositor layer. */
+	struct fb_plane_set y = { .mask = 1 };
+	fb_plane_layer(&y, 0, 0, page, 0x34323076, 2, 1, 1080, 2400, 1088, 0, 4000000, 0, full, full);
+	assert(!fb_plane_note(&totals, &y, true) && totals.video == 3 && totals.count[1] == 5 && totals.pair01 == 14);
+}
+
+static void
 test_pulse(void)
 {
 	struct fb_pulse a = {0}, b = {0}, out = {0};
@@ -488,6 +529,7 @@ main(void)
 	test_color_requests();
 	test_swap_wait();
 	test_rotation();
+	test_planes();
 	test_pulse();
 	test_swap_guard();
 	test_swap_pair_lines();

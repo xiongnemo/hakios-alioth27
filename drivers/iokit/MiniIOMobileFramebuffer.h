@@ -347,6 +347,65 @@ fb_full_rect(const int32_t *r, uint32_t w, uint32_t h)
 	return r[2] <= 0 || r[3] <= 0 || (!r[0] && !r[1] && (uint32_t)r[2] == w && (uint32_t)r[3] == h);
 }
 
+/* fb_planes observes a *complete* presentation, including unchanged layers.
+ * A layout match says nothing about opacity, fences or the availability of
+ * a second pipe. Never use it to authorise a scanout. */
+struct fb_plane_set {
+	unsigned mask, found, yuv, format, rect, pool;
+	uint64_t first;
+	bool alias;
+};
+
+/* Zeroed rectangles are the implicit whole surface. Do not classify
+ * malformed rectangles as fitting, even where the copy path tolerates them. */
+static inline bool
+fb_plane_whole(const int32_t *r)
+{
+	return !r[0] && !r[1] && ((!r[2] && !r[3]) || (r[2] == 1080 && r[3] == 2400));
+}
+
+static inline void
+fb_plane_layer(struct fb_plane_set *s, unsigned i, uint64_t address, unsigned page, uint32_t format,
+    unsigned planes, unsigned element, unsigned width, unsigned height, unsigned pitch,
+    unsigned offset, unsigned size, uint64_t protection, const int32_t *src, const int32_t *dst)
+{
+	if (i >= 4) return;
+	const unsigned bit = 1u << i;
+	s->found |= bit;
+	if (planes == 2 && (format == 0x34323066u || format == 0x34323076u)) s->yuv |= bit;
+	if (protection || format != 0x42475241u || planes || element != 4) s->format |= bit;
+	if (!fb_alioth_unscaled(width, height) || !fb_plane_whole(src) || !fb_plane_whole(dst)) s->rect |= bit;
+	if (!fb_alioth_frame(1, address, width, height, pitch, format, offset, size) ||
+	    !fb_alioth_big_frame(address, size, page)) s->pool |= bit;
+	if (i == 0) s->first = address;
+	if (i == 1 && address && address == s->first) s->alias = true;
+}
+
+struct fb_plane_stats {
+	unsigned count[5], upper, pair01, missing, video, format, rect, pool, alias, fit;
+};
+
+static inline bool
+fb_plane_note(struct fb_plane_stats *r, const struct fb_plane_set *s, bool native)
+{
+	unsigned n = 0;
+	if (s->mask > 15) return false;
+	for (unsigned v = s->mask; v; v >>= 1) n += v & 1u;
+	r->count[n]++;
+	r->upper += (s->mask & ~1u) != 0;
+	r->missing += s->found != s->mask;
+	r->video += s->yuv != 0;
+	if (s->mask != 3) return false;
+	r->pair01++;
+	r->format += s->format != 0;
+	r->rect += s->rect != 0;
+	r->pool += s->pool != 0;
+	r->alias += s->alias;
+	if (!native || s->found != 3 || s->format || s->rect || s->pool || s->alias) return false;
+	r->fit++;
+	return true;
+}
+
 /* A swap can move or clear layers without drawing, or retain an old layer
  * beneath a new one. Reject only a complete replacement of the single page. */
 static inline bool
