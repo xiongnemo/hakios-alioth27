@@ -555,6 +555,10 @@ static_assert(alignof(Options) == 1, "render::Options holds bools and bytes only
 // against the tile there, and the tile is stored once. The tiles: as few columns as the bin width allows
 // (kTileMaxW), as tall as the GMEM below the CCU's colour cache holds (kGmemCcuColorOffset), balanced so the last
 // row and column are not slivers.
+// arcturus_engine_set_fs_prefetch: SP_FS_PREFETCH_CNTL without a prefetch as the vendor's driver writes it (a6xx.hpp,
+// spFsPrefetchCntlVendor). The whole process's, set before its first command buffer.
+inline bool vendorPrefetchCntl = false;
+
 struct GmemPlan {
     // Where in GMEM each colour attachment's bin lies (RB_MRT's BASE_GMEM) and how much room it has there: GMEM below
     // the CCU's colour cache shared out by bytes a pixel. Fixed when the pass opens -- the draws are encoded with it --

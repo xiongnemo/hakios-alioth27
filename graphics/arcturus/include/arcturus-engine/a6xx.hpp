@@ -4430,6 +4430,14 @@ constexpr uint32_t spFsPrefetchCntl(uint32_t count, bool ijWriteDisable, bool en
            (endOfQuad ? A6XX_SP_FS_PREFETCH_CNTL_ENDOFQUAD : 0u);
 }
 
+// ...and as the vendor's driver writes it on the A650 for a stage without a prefetch (its own command stream, 2026-12-30):
+// no constant slot (0x1ff), where Mesa 25.0.7 leaves slot 0 on A6XX, and never IJ_WRITE_DISABLE by itself. With Mesa's
+// word a stage that reads neither a barycentric nor a prefetch ran one wave at a time after a wait for idle, a third of
+// the speed.
+constexpr uint32_t spFsPrefetchCntlVendor(uint32_t count, bool ijWriteDisable, bool endOfQuad = false) {
+    return count != 0 ? spFsPrefetchCntl(count, ijWriteDisable, endOfQuad) : A6XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID(0x1ff);
+}
+
 // the FS output registers (tu_shader.cc:1816-1898)
 constexpr uint32_t spFsOutputCntl0(uint32_t depthRegid, uint32_t sampmaskRegid, uint32_t stencilrefRegid, bool dualColorIn = false) {
     return (dualColorIn ? A6XX_SP_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u) | A6XX_SP_FS_OUTPUT_CNTL0_DEPTH_REGID(depthRegid) |

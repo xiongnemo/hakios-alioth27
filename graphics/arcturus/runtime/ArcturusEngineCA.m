@@ -4751,6 +4751,14 @@ hm_device_policy(uint32_t chip)
 		if (hm_linkfc_on) hm_print("metal-linkfc: enabled limit=%u\n", (unsigned)HM_LINKFC_LIMIT);
 		/* The compiler generation depends on the array lowering mode.
 		 * Set it once using the kernel's chip ID, before pruning or warming. */
+		/* metal_fs_prefetch=NAME, or 1 for every process: a fragment stage without a texture prefetch as the
+		 * vendor's driver sets it up. Off by default; before the first command buffer. */
+		char prefetch[64] = "";
+		if (chip == 0x06050002u && hm_boot_arg_value("metal_fs_prefetch=", prefetch, sizeof(prefetch)) &&
+		    (strcmp(prefetch, "1") == 0 || strcmp(prefetch, name) == 0)) {
+			arcturus_engine_set_fs_prefetch(1);
+			hm_print("metal-prefetch: the vendor's control word for %s\n", name);
+		}
 		const char *own = strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
 		int mask = hm_compat_mask(chip, name, own != NULL && strstr(own, "metal_compat=") != NULL ? own : args);
 		if (mask >= 0) {

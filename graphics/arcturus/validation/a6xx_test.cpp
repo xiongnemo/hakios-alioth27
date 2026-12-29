@@ -848,6 +848,11 @@ TEST(a6xx_first_draw_fs_input_output_and_raster_words) {
     CHECK_EQ(spFsPrefetchCntl(0, true), 0x8u);
     CHECK_EQ(spFsPrefetchCntl(0, false), 0u);
     CHECK_EQ(spFsPrefetchCntl(2, false, true), 0x12u);
+    // the vendor's words on the A650: 0x7fc0 without a prefetch, whatever is read; 0x9 with one and no barycentric
+    CHECK_EQ(spFsPrefetchCntlVendor(0, true), 0x7fc0u);
+    CHECK_EQ(spFsPrefetchCntlVendor(0, false), 0x7fc0u);
+    CHECK_EQ(spFsPrefetchCntlVendor(1, true), 0x9u);
+    CHECK_EQ(spFsPrefetchCntlVendor(2, false, true), 0x12u);
     // the FS outputs: SP_FS_OUTPUT_CNTL0 with no depth/mask/stencil output = 0xfcfcfc00; SP_FS_OUTPUT_REG(0) = the colour's
     // regid (r0.x = 0), HALF_PRECISION 0x100 for a half output; RB_FS_OUTPUT_CNTL0 = 0
     CHECK_EQ(spFsOutputCntl0(kRegidNone, kRegidNone, kRegidNone), 0xfcfcfc00u);

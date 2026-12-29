@@ -746,6 +746,9 @@ void arcturus_engine_cb_set_perf_counters(arcturus_engine_cb *cb);
 /* "REG:VALUE,..." in hexadecimal: those registers get these values in every stream of the process from now on (a
  * measuring program's; before any command buffer is made). The number taken. */
 unsigned arcturus_engine_override_registers(const char *text);
+/* the fragment stage's prefetch control as the vendor's driver writes it on the A650 (render::vendorPrefetchCntl); before
+ * any command buffer is made */
+void arcturus_engine_set_fs_prefetch(int on);
 int arcturus_engine_cb_perf_counters(arcturus_engine_cb *cb, char *out, unsigned cap);
 void arcturus_engine_cb_enable_submit_cost(arcturus_engine_cb *cb);
 void arcturus_engine_cb_enable_window_cost(arcturus_engine_cb *cb, unsigned window);
