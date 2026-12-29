@@ -443,6 +443,29 @@ new layouts. Compare only with a matched `frP:` entry and its fence
 time. A count of 30 bins by itself says nothing about which shape ran.
 The trial is off by default.
 
+The A650 `metal_gmem_plain=backboardd` trial leaves routing unchanged.
+Keep the grid and scroll arguments absent. In the first 16 draws, before
+two fetches or use of another colour target, an ordinary draw of at most
+128 fragment words to native single-sample BGRA8 (load and store) can use
+the normal RB path. The final pass can be longer than this prefix.
+Framebuffer reads still use raster ordering. Switching modes drains the
+pipeline and returning to ordered draws invalidates the texture cache
+before replay continues. This trial is off by default.
+
+Use the same `metal_frame_map=backboardd` windows in both runs. Match
+`frP: plain` to the original `frP:` by fence and pass index. In each hex
+mask bit zero is draw zero, through bit 15 at most. `normal` counts only
+draws that ran in GMEM with the trial's ordering. `fetch` and `blend`
+indicate framebuffer reads and fixed-function blending. `tex` indicates
+a sampled fragment texture binding, with `ubwc`, `surf` and `native`
+showing compressed, IOSurface and 1080×2400 bindings. `clip` means the
+clip bounds span the target. Geometry and shader control flow determine
+actual coverage and sampling. `first` lists a source ordinal, size, format,
+and masks for this source and any other sources. The ordinal is the first
+pass index plus one using the same first fragment input (buffer, offset,
+size and format), or zero for none. Compare only within a fence. This
+does not detect a second import or prove that pixel contents are unchanged.
+
 Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
 `cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
 Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.

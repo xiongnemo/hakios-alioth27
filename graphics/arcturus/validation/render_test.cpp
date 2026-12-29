@@ -9482,3 +9482,132 @@ TEST(scroll_bins_keep_the_original_count_on_ties_and_do_not_rewrite_other_plans)
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
+
+// Observe the actual state of each draw after replay into each tile, including a
+// tile where visibility skips the first fetch. No execution of shader code is
+// implied by the byte comparison: these draws use the same host row operation.
+TEST(plain_gmem_keeps_feedback_ordered_and_protects_both_transitions) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    using namespace a6xx;
+    constexpr uint32_t W = 1080, H = 2400;
+    for (unsigned visibility = 0; visibility < 3; ++visibility) {
+        std::vector<uint8_t> reference;
+        std::vector<FakeGpu::DrawSeen> prev;
+        for (unsigned on = 0; on < 2; ++on) {
+            Rig r;
+            auto a = target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+            RenderPass pass;
+            pass.color0 = a.get();
+            pass.load = LoadAction::kLoad;
+            pass.store = StoreAction::kStore;
+            const Program fb{kernels::tri_flat_vs_air,kernels::tri_fb_fs_air,Linkage{},"plain_fetch"};
+            const auto plain = texProgram();
+            auto source = target(r,32,32,kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+            Sampler sampler = nearestClamp();
+            Bindings fs;
+            fs.textures = {source.get()};
+            fs.samplers = {&sampler};
+            const auto bytes = a->bytesPerRow() * H;
+            auto* pixels = static_cast<uint8_t*>(a->contents());
+            CHECK(pixels && bytes <= a->buffer()->length());
+            if (!pixels || bytes > a->buffer()->length()) return;
+            for (size_t i = 0; i < bytes; ++i) pixels[i] = uint8_t(i * 47 + i / 799);
+            r.fake->setTestShadeRow([](uint8_t* row, uint32_t count, bool bgra) {
+                for (; count; --count, row += 4) {
+                    ++row[bgra ? 0 : 2]; row[1] ^= 91; row[bgra ? 2 : 0] += 7; row[3] = 255;
+                }
+            });
+            r.fake->setVscVisible(~0u);
+            if (visibility == 2) r.fake->setSkipInTiles(1u << 2);
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemOff(0x04000280u);
+            cb->setGmemPlain(on);
+            cb->setGmemBinning(visibility != 0);
+            cb->enableSubmitCost(2);
+            cb->setProfile(true);
+            for (unsigned i = 0; i < 8; ++i) {
+                const bool fetch = i == 2 || i == 5;
+                CHECK(cb->draw(fetch ? fb : plain, pass, wholeDraw(6,W,H), {}, fetch ? Bindings{} : fs));
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().tiles, 10u);
+            CHECK_EQ(cb->counts().binnedPasses, visibility ? 1u : 0u);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            const auto& m = cb->submitCost()->passes[0];
+            CHECK_EQ(m.plain, on ? 0x1bu : 0u);
+            CHECK_EQ(m.fetch, 0x24u);
+            CHECK_EQ(m.sampledFS, 0xdbu);
+            CHECK_EQ(m.firstDraws, 0xdbu);
+            CHECK_EQ(m.otherDraws, 0u);
+            CHECK_EQ(m.firstW, 32u);
+            CHECK_EQ(m.firstH, 32u);
+            auto alias = *cb->submitCost();
+            CHECK_EQ(alias.firstSample(1), 0u);
+            alias.passes[1] = m;
+            CHECK_EQ(alias.firstSample(1), 1u);
+            ++alias.passes[1].firstOffset;
+            CHECK_EQ(alias.firstSample(1), 2u);
+            CHECK_EQ(m.fullClip, 0xffu);
+            auto seen = r.fake->drawsSeen();
+            CHECK_EQ(seen.size(), visibility == 2 ? 70u : 80u);
+            for (size_t j = 0; j < seen.size(); ++j) {
+                auto& item = seen[j];
+                const auto sc = item.regs[REG_A6XX_GRAS_SC_CNTL];
+                const bool normal = on && (0x1bu & (1u << item.draw));
+                CHECK_EQ((sc & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >> A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT,
+                         normal ? 0u : uint32_t(FLUSH_PER_OVERLAP));
+                if (!on || !item.draw || !j || j >= prev.size()) continue;
+                // Draws 2 and 5 enter ordered runs. Draw 3 leaves the first
+                // one even if the visibility stream skipped draw 2.
+                const bool enter = item.draw == 2 || (item.draw == 3 && visibility == 2) || item.draw == 5;
+                CHECK_EQ(item.waits - seen[j-1].waits,
+                         prev[j].waits - prev[j-1].waits + 2u * enter + (item.draw == 3));
+                CHECK_EQ(item.invalidates - seen[j-1].invalidates,
+                         prev[j].invalidates - prev[j-1].invalidates + enter);
+            }
+            if (!on) {
+                prev = std::move(seen);
+                reference.assign(pixels, pixels + bytes);
+            } else CHECK(memcmp(pixels,reference.data(),bytes) == 0);
+        }
+    }
+}
+
+TEST(plain_gmem_excludes_a_buffer_alias_and_mixed_policies) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    Rig r;
+    auto a = target(r,1080,2400,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+    RenderPass pass;
+    pass.color0 = a.get();
+    pass.load = LoadAction::kLoad;
+    pass.store = StoreAction::kStore;
+    auto aux = target(r,1080,2400,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kRGBA16Float);
+    for (unsigned mode = 0; mode < 8; ++mode) {
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemPlain(true);
+        if (mode == 7) cb->setGmemMinDraws(32);
+        pass.more[0].texture = mode == 5 || mode == 6 ? aux.get() : nullptr;
+        pass.more[0].load = LoadAction::kDontCare;
+        pass.more[0].store = StoreAction::kDontCare;
+        cb->setGmemGrid(mode == 2);
+        cb->setGmemScroll(mode == 3);
+        cb->enableSubmitCost(2);
+        cb->setProfile(true);
+        Bindings vs;
+        if (mode == 1) vs.buffers.push_back({a->buffer().get(),0});
+        if (mode == 5) vs.buffers.push_back({aux->buffer().get(),0});
+        const auto p = flatProgram();
+        pass.load = mode == 4 ? LoadAction::kClear : LoadAction::kLoad;
+        for (unsigned i = 0; i < (mode == 7 ? 4u : 17u); ++i)
+            CHECK(cb->draw(p,pass,wholeDraw(6,1080,2400),vs,{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->submitCost()->passes[0].plain, mode == 0 || mode == 6 ? 0xffffu : 0u);
+        if (mode == 7) CHECK_EQ(cb->counts().tiles, 0u);
+    }
+}

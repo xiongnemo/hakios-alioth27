@@ -35,16 +35,21 @@ hm_gmem_screen_requested(uint32_t chip, const char *name, const char *args, bool
 
 /* Allow the native route in both arms. Do not change its history or thresholds. */
 static inline bool
-hm_gmem_layout_requested(uint32_t chip, const char *name, const char *args, bool scroll)
+hm_gmem_layout_requested(uint32_t chip, const char *name, const char *args, const char *trial)
 {
 	const char *v;
 	size_t n;
-	if (chip != 0x06050002u || !name || strcmp(name, "backboardd") ||
-	    !hm_device_option(args, scroll ? "metal_gmem_grid" : "metal_gmem_scroll", &v, &n) || v ||
-	    !hm_device_option(args, scroll ? "metal_gmem_scroll" : "metal_gmem_grid", &v, &n) ||
-	    !v || n != strlen(name) || memcmp(v, name, n))
-		return false;
-	if (!hm_device_option(args, "metal_gmem_native", &v, &n)) return false;
+	if (chip != 0x06050002u || !name || strcmp(name, "backboardd")) return false;
+	bool selected = false;
+	const char *const trials[] = { "metal_gmem_grid", "metal_gmem_scroll", "metal_gmem_plain" };
+	for (unsigned i = 0; i < sizeof(trials)/sizeof(*trials); ++i) {
+		if (!hm_device_option(args, trials[i], &v, &n)) return false;
+		if (trial && strcmp(trials[i], trial) == 0) {
+			selected = true;
+			if (!v || n != strlen(name) || memcmp(v, name, n)) return false;
+		} else if (v) return false;
+	}
+	if (!selected || !hm_device_option(args, "metal_gmem_native", &v, &n)) return false;
 	if (v) return hm_gmem_screen_requested(chip, name, args, true);
 	return hm_device_option(args, "metal_gmem_off", &v, &n) && !v &&
 	       hm_device_option(args, "metal_gmem_draws", &v, &n) && !v &&
@@ -55,13 +60,19 @@ hm_gmem_layout_requested(uint32_t chip, const char *name, const char *args, bool
 static inline bool
 hm_gmem_grid_requested(uint32_t chip, const char *name, const char *args)
 {
-	return hm_gmem_layout_requested(chip, name, args, false);
+	return hm_gmem_layout_requested(chip, name, args, "metal_gmem_grid");
 }
 
 static inline bool
 hm_gmem_scroll_requested(uint32_t chip, const char *name, const char *args)
 {
-	return hm_gmem_layout_requested(chip, name, args, true);
+	return hm_gmem_layout_requested(chip, name, args, "metal_gmem_scroll");
+}
+
+static inline bool
+hm_gmem_plain_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_gmem_layout_requested(chip, name, args, "metal_gmem_plain");
 }
 
 static inline bool

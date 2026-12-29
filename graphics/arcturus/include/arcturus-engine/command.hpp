@@ -276,9 +276,27 @@ public:
             uint32_t blur = 0, downsample = 0, glass = 0;
             uint32_t format = 0, samples = 0, tileLoad = 0, tileStore = 0, region = 0;
             uint32_t input = 0, inputW = 0, inputH = 0;
+            // Draw masks for the first sixteen draws of a short native pass.
+            uint16_t plain = 0, fetch = 0, blend = 0, sampledFS = 0, ubwcFS = 0, surfaceFS = 0, fullClip = 0;
+            uint16_t nativeFS = 0, firstDraws = 0, otherDraws = 0;
+            // Internal identity, never logged. A suballocation or differently
+            // shaped view of the same backing store is a different source.
+            uint64_t firstOffset = 0;
+            uint32_t firstBuffer = 0, firstW = 0, firstH = 0, firstFormat = 0;
+            bool sameSource(const Pass& b) const {
+                return firstBuffer == b.firstBuffer && firstOffset == b.firstOffset && firstW == b.firstW &&
+                       firstH == b.firstH && firstFormat == b.firstFormat;
+            }
             bool conditional = false, changed = false;
         } passes[kMaxProfiled];
         bool overflow = false;
+        // First occurrence as the first sampled fragment input, pass index + 1.
+        unsigned firstSample(unsigned p) const {
+            if (p >= kMaxProfiled || !passes[p].firstDraws) return 0;
+            for (unsigned i = 0; i < p; ++i)
+                if (passes[i].firstDraws && passes[i].sameSource(passes[p])) return i + 1;
+            return p + 1;
+        }
         uint32_t producer(size_t before, uint32_t handle) const {
             for (size_t i = before; i; --i)
                 if (passes[i - 1].handle == handle) return uint32_t(i);
@@ -373,6 +391,7 @@ public:
     void setGmemNative(bool on) { gmemNative_ = on; }
     void setGmemGrid(bool on) { gmemGrid_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
+    void setGmemPlain(bool on) { gmemPlain_ = on; }
     struct ScrollStats {
         unsigned changed = 0, rejected = 0;
         uint64_t strips = 0, compact = 0;
@@ -481,6 +500,7 @@ private:
     uint32_t gmemMaxTiles_ = 0;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false;
     ScrollStats scrollStats_;
+    bool gmemPlain_ = false;
     unsigned gridChanges_ = 0;
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
@@ -599,6 +619,8 @@ private:
         // in BODIES, deduplicated among themselves from nothing (BODY_REGS) since each tile replays them after the
         // tile's own register writes, and closePass puts them in the tiles.
         bool gmem = false;
+        bool lastPlain = false;
+        uint32_t plainMask = 0;
         render::GmemPlan plan;
         // Only for the native grid trial. Draw tables are private, unsubmitted
         // pieces owned by this command buffer until after its fence.

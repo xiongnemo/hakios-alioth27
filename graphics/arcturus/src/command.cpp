@@ -942,6 +942,16 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                  m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
                  m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail);
         emit(line);
+        if (p.kind == kPassDraw && p.width == 1080 && p.height == 2400 && m.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
+            ((p.draws <= 16 && p.fetches <= 1) || m.plain)) {
+            snprintf(line, sizeof(line), "frP: plain q=%u p=%zu n=%u normal=%x fetch=%x blend=%x tex=%x ubwc=%x surf=%x native=%x clip=%x"
+                     " first=%u/%ux%u/%u/%x/%x!",
+                     fence_, i, p.draws, unsigned(m.plain), unsigned(m.fetch), unsigned(m.blend), unsigned(m.sampledFS),
+                     unsigned(m.ubwcFS), unsigned(m.surfaceFS), unsigned(m.nativeFS), unsigned(m.fullClip),
+                     cost_->firstSample(unsigned(i)), m.firstW, m.firstH, m.firstFormat,
+                     unsigned(m.firstDraws), unsigned(m.otherDraws));
+            emit(line);
+        }
     }
     return true;
 }
