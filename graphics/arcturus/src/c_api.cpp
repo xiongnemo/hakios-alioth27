@@ -1574,6 +1574,11 @@ void arcturus_engine_cb_set_gmem_heavy(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmemHeavy(on != 0);
 }
 
+void arcturus_engine_cb_set_gmem_short(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemShort(on != 0); });
+    cb->cb->setGmemShort(on != 0);
+}
+
 void arcturus_engine_cb_set_gmem_aux(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemAux(on != 0); });
     cb->cb->setGmemAux(on != 0);

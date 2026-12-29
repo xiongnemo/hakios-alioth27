@@ -9879,3 +9879,126 @@ TEST(aux96_only_discards_unobserved_outputs_in_the_final_tile_stream) {
         CHECK(std::memcmp(expected.data(), pixels, bytes) == 0);
     }
 }
+
+// Same clipped row effect on both paths. Clear must cover the entire image,
+// including skipped rows, and the subsequent reader needs the stored result.
+TEST(short_mask_fuses_the_fill_and_draw_and_preserves_every_half_lane) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr uint32_t W = 320, H = 320;
+    for (bool warm : {false, true}) for (bool aux : {false, true}) {
+        std::vector<uint8_t> reference;
+        for (bool enabled : {false, true}) {
+            Rig r;
+            auto a = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+            auto b = target(r, W, H, kTextureUsageRenderTarget, PixelFormat::kRG32Float);
+            RenderPass p;
+            p.color0 = a.get();
+            p.load = LoadAction::kClear;
+            p.clearColor[0] = 0.25;
+            p.clearColor[3] = 1.0;
+            if (aux) {
+                p.more[0].texture = b.get();
+                p.more[0].load = LoadAction::kDontCare;
+                p.more[0].store = StoreAction::kDontCare;
+            }
+            if (warm) r.queue->noteDraws(render::tuneKeyOf(p), 0, 1);
+            r.fake->setVscVisible(~0u);
+            const auto bytes = a->bytesPerRow() * H;
+            auto* out = static_cast<uint8_t*>(a->contents());
+            CHECK(out && bytes <= a->buffer()->length());
+            if (!out || bytes > a->buffer()->length()) return;
+            memset(out, 0xad, bytes);
+            r.fake->setTestShadeRow([](uint8_t* row, uint32_t n, bool) {
+                for (; n; --n, row += 8) { row[1] ^= 1; row[3] = 0x38; }
+            }, true, true, true);
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemOff(0x04000280u);
+            cb->setGmemBinning(aux);
+            cb->setGmemMinDraws(32);
+            cb->setGmemShort(enabled);
+            cb->setGmemTuned(true);
+            cb->setProfile(true);
+            cb->enableSubmitCost(2);
+            Draw d = wholeDraw(6,W,H);
+            d.scissor = Scissor{17,5,297,251};
+            CHECK(cb->draw(flatProgram(), p, d, {}, {}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            const auto stats = r.fake->stats();
+            CHECK_EQ(stats.faults, 0u);
+            const auto& m = cb->submitCost()->passes[0];
+            CHECK_EQ(cb->counts().gmemPasses, enabled ? 1u : 0u);
+            CHECK_EQ(stats.fills, enabled ? 0u : 1u);
+            CHECK_EQ(m.tileLoad, 0u);
+            CHECK_EQ(m.tileStore, enabled ? 1u : 0u);
+            CHECK_EQ(unsigned(m.shortReason), enabled ? 3u : 0u);
+            CHECK_EQ(stats.tileClears, cb->counts().tiles);
+            CHECK_EQ(stats.tileStores, cb->counts().tiles);
+            const uint8_t lo[8] = {0,0x34,0,0,0,0,0,0x3c};
+            const uint8_t hi[8] = {0,0x35,0,0x38,0,0,0,0x3c};
+            size_t bad = 0;
+            for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+                bool inside = x >= 17 && x < 314 && y >= 5 && y < 256;
+                bad += std::memcmp(out + y*a->bytesPerRow() + x*8, inside ? hi : lo, 8) != 0;
+            }
+            CHECK_EQ(bad, size_t(0));
+            if (!enabled) reference.assign(out, out + bytes);
+            else {
+                CHECK(std::memcmp(out, reference.data(), bytes) == 0);
+                static bool found;
+                found = false;
+                std::atomic<unsigned> seen{0};
+                CHECK(cb->logFrameMap([](const char* line) {
+                    if (std::strstr(line, "frP: short q=") && std::strstr(line, "seen=1 trial=1 fused=1 ") &&
+                        std::strstr(line, " clean=1!")) found = true;
+                }, seen));
+                CHECK(found);
+            }
+        }
+    }
+}
+
+TEST(short_mask_keeps_sysmem_for_a_second_draw_or_an_unproven_attachment) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    enum Mode { another, read, extraClear, extraStore, extraAlias, cap, policy, load };
+    constexpr uint32_t W = 320, H = 320;
+    for (bool warm : {false, true}) for (Mode mode : {another, read, extraClear, extraStore, extraAlias, cap, policy, load}) {
+        Rig r;
+        auto a = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        auto b = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRG32Float);
+        RenderPass p;
+        p.color0 = a.get();
+        p.load = mode == load ? LoadAction::kLoad : LoadAction::kClear;
+        if (mode >= extraClear && mode <= cap) {
+            p.more[0].texture = mode == extraAlias ? a.get() : b.get();
+            p.more[0].load = mode == extraClear ? LoadAction::kClear : LoadAction::kDontCare;
+            p.more[0].store = mode == extraStore ? StoreAction::kStore : StoreAction::kDontCare;
+        }
+        if (warm) r.queue->noteDraws(render::tuneKeyOf(p), 0, 1);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemOff(mode == policy ? 0x04000200u : 0x04000280u);
+        cb->setGmemMinDraws(32);
+        if (mode == cap) cb->setGmemMaxTiles(1);
+        cb->setGmemShort(true);
+        cb->setGmemTuned(true);
+        cb->setProfile(true);
+        cb->enableSubmitCost(2);
+        Bindings fs;
+        if (mode == read) fs.textures = {b.get()};
+        CHECK(cb->draw(flatProgram(), p, wholeDraw(6,W,H), {}, fs));
+        if (mode == another) {
+            p.load = LoadAction::kLoad;
+            CHECK(cb->draw(flatProgram(), p, wholeDraw(6,W,H), {}, {}));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 0u);
+        CHECK(cb->submitCost()->passes[0].shortReason != 3);
+        if (mode == extraStore) CHECK(cb->submitCost()->passes[0].shortVeto & 1u);
+        if (mode == extraClear) CHECK(cb->submitCost()->passes[0].shortVeto & 2u);
+        CHECK_EQ(r.fake->stats().fills, mode == load ? 0u : mode == extraClear ? 2u : 1u);
+    }
+}
