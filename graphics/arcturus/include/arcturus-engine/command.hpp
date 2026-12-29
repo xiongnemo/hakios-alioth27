@@ -288,7 +288,11 @@ public:
                 return firstBuffer == b.firstBuffer && firstOffset == b.firstOffset && firstW == b.firstW &&
                        firstH == b.firstH && firstFormat == b.firstFormat;
             }
-            bool conditional = false, changed = false;
+            bool conditional = false, changed = false, singleChanged = false;
+            // Observed at encoding. Masks describe only colour zero and draws,
+            // never an address or a hash of application data.
+            bool rtCompressed = false, rtSurface = false, rtHost = false;
+            uint16_t singleOK = 0, halfOutput = 0;
         } passes[kMaxProfiled];
         bool overflow = false;
         // First occurrence as the first sampled fragment input, pass index + 1.
@@ -393,6 +397,7 @@ public:
     void setGmemGrid(bool on) { gmemGrid_ = on; }
     void setGmemSpan(bool on) { gmemSpan_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
+    void setGmemSingle(bool on) { gmemSingle_ = on; }
     void setGmemPlain(bool on) { gmemPlain_ = on; }
     struct ScrollStats {
         unsigned changed = 0, rejected = 0;
@@ -500,7 +505,7 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
-    bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false;
+    bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;
     bool gmemSpan_ = false;
     ScrollStats scrollStats_;
     bool gmemPlain_ = false;
@@ -636,6 +641,8 @@ private:
         // pieces owned by this command buffer until after its fence.
         struct Pitch { uint8_t* word; uint32_t bpp; };
         std::vector<Pitch> pitches;
+        // The optional sysmem copy may be abandoned as soon as a second fetch arrives.
+        bool single = false, singleExtra = false;
         bool canRefit = false;
         uint64_t strips = 0, compact = 0;   // sum of clipped draw rectangles in each 30-bin grid
         pm4::Stream bodies;

@@ -936,7 +936,7 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         // duration and large-pass route. Sample the short pass by its
         // own final route, identically in the control and the plain trial.
         const auto& m = cost_->passes[i];
-        if (p.width == 1080 && p.height == 2400 && p.tiles == 10 && m.samples == 1 &&
+        if (p.width == 1080 && p.height == 2400 && (p.tiles == 10 || m.singleChanged) && m.samples == 1 &&
             m.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
             m.load == unsigned(LoadAction::kLoad) && m.store == unsigned(StoreAction::kStore)) {
             if (p.draws == 5 && !p.fetches) plainShapes |= 1;
@@ -965,6 +965,17 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                  m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
                  m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail);
         emit(line);
+        if (gmemSingle_ && p.kind == kPassDraw && p.width == 1080 && p.height == 2400 &&
+            ((p.draws >= 8 && p.draws <= 11 && p.fetches == 1) || p.draws >= 60)) {
+            snprintf(line, sizeof(line), "frP: rt q=%u p=%zu ubwc=%u surf=%u host=%u half_out=%u prefix=%x!",
+                     fence_, i, unsigned(m.rtCompressed), unsigned(m.rtSurface), unsigned(m.rtHost),
+                     unsigned(m.halfOutput), unsigned(m.singleOK));
+            emit(line);
+        }
+        if (m.singleChanged) {
+            snprintf(line, sizeof(line), "frP: single q=%u p=%zu from=10 changed=1!", fence_, i);
+            emit(line);
+        }
         if (hasScroll && !i) {
             snprintf(line, sizeof(line), "frP: span q=%u p=%zu mode=%u eligible=%u first=%u longest=%u applied=%u!",
                      fence_, i, unsigned(gmemSpan_), unsigned(m.spanEligible), unsigned(m.spanFirst),

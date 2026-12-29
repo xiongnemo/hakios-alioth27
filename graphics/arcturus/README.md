@@ -506,6 +506,26 @@ Only `mode=1` tracks eligibility. Check `applied=longest` with a nonzero
 count and compare both pass and submission times against the control.
 A zero count gives no timing evidence for the change.
 
+The A650 compositor trial `metal_gmem_single=backboardd` is off by
+default. Use the automatic GMEM policy. The native policy can be on in
+both arms. Omit other layout trials. The trial keeps a system-memory
+recording of short native BGRA8 passes with a single read of colour zero.
+It can select that recording only for 8 to 11 draws with one fetching
+draw, at most 128 words per fragment program, single sampling, Load and
+Store, full render area and a final ten-tile plan. A second fetch, another
+active attachment or an unsafe binding vetoes the change. The existing
+system-memory feedback ordering, compression and image ownership stay
+intact. The control may already choose system memory.
+
+With `metal_frame_map=backboardd` and a cost window, look for
+`frP: single q=… p=… from=10 changed=1!` with `t=0 route=S` for that pass.
+The optional `frP: rt` line records the first output's UBWC, IOSurface and
+host flags, the number of draws with a half colour output and a hex mask
+of the eligible prefix. The `frP: plain` masks describe input bindings.
+Use `tools/pass-preview.py --action return --require single` on a control
+trace before running a pair. A possible match still depends on actual
+bindings. Compare matched passes, CPU encoding time and the whole frame.
+
 The A650 `metal_gmem_plain=backboardd` trial leaves routing unchanged.
 Keep the grid and scroll arguments absent. In the first 16 draws, before
 two fetches or use of another colour target, an ordinary draw of at most

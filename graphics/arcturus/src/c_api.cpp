@@ -1656,6 +1656,11 @@ void arcturus_engine_cb_set_gmem_plain(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmemPlain(on != 0);
 }
 
+void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemSingle(on != 0); });
+    cb->cb->setGmemSingle(on != 0);
+}
+
 void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemScroll(on != 0); });
     cb->cb->setGmemScroll(on != 0);

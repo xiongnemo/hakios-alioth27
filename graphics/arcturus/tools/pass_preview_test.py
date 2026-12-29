@@ -36,6 +36,16 @@ class Replay(unittest.TestCase):
         self.assertEqual(analyse(t + line() + line(2), 'return')['selected'], 1)
         self.assertEqual(analyse(t + line(), 'scroll')['selected'], 0)
 
+    def test_single_fetch_requires_a_confirmed_change(self):
+        self.assertEqual(bounds('single', line(d=8,f=1,fs=128,x=9)), (0,1))
+        for other in (dict(d=12,f=1), dict(d=11,f=2), dict(d=8,f=1,t=0),
+                      dict(d=11,f=1,t=30), dict(d=11,f=1,fs=160), dict(d=8,f=1,x='10')):
+            self.assertEqual(bounds('single', line(**other)), (0,0))
+        mark = 'frP: single q=1 p=0 from=10 changed=1!\n'
+        self.assertEqual(bounds('single', line(d=11,f=1,t=0).replace('route=H','route=S')+mark), (1,1))
+        with self.assertRaises(ValueError):
+            bounds('single', line(d=11,f=1)+mark)
+
     def test_plain_prefix(self):
         t = line(d=88, f=8, t=30, fs=896) + 'frP: plain q=1 p=0 n=88 normal=f fetch=10!\n'
         self.assertEqual(bounds('plain', t), (1, 1))

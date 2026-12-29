@@ -10042,3 +10042,83 @@ TEST(native_default_clipped_clear_stays_in_sysmem) {
         CHECK_EQ(bad, size_t(0));
     }
 }
+
+// A native Load/Store over a dirty surface, with another colour plane
+// attached but unused. Compare complete rows, including untouched padding.
+TEST(single_fetch_route_checks_the_closed_pass_and_all_bgra_bytes) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr unsigned W=1080, H=2400;
+    struct Case { unsigned draws, fetches, history, tiles; bool on, changed; };
+    for (Case c : {
+        Case{8,1,90,10,false,false}, {8,1,90,0,true,true}, {11,1,90,0,true,true},
+        {11,1,0,0,true,true}, {8,1,2,0,true,false}, {7,1,90,10,true,false},
+        {12,1,90,10,true,false}, {11,2,90,10,true,false}, {11,0,90,10,true,false},
+        {8,1,0,0,true,false}, {114,86,90,10,true,false}
+    }) {
+        Rig r;
+        auto a = target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+        auto aux = target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kRGBA16Float);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.load = LoadAction::kLoad;
+        pass.store = StoreAction::kStore;
+        pass.more[0].texture = aux.get();
+        pass.more[0].load = LoadAction::kDontCare;
+        pass.more[0].store = StoreAction::kDontCare;
+        const auto key = render::tuneKeyOf(pass);
+        if (c.history) r.queue->noteDraws(key,0,c.history);
+        r.queue->noteTouched(key,0,1);
+        auto* pixels = static_cast<uint8_t*>(a->contents());
+        const size_t bytes = H * a->bytesPerRow();
+        CHECK(pixels && bytes <= a->buffer()->length());
+        if (!pixels || bytes > a->buffer()->length()) return;
+        for (size_t i=0; i<bytes; ++i) pixels[i] = uint8_t(i*11+i/251);
+        std::vector<uint8_t> expected(pixels,pixels+bytes);
+        r.fake->setVscVisible(~0u);
+        r.fake->setTestShadeRow([](uint8_t* row, uint32_t n, bool) {
+            for (; n; --n,row+=4) row[1] = uint8_t(3*row[1]+1);
+        },true,true);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemBinning(true);
+        cb->setGmemTuned(true);
+        cb->setGmemSingle(c.on);
+        cb->enableSubmitCost(2);
+        cb->setProfile(true);
+        Program flat = flatProgram();
+        Program fb{kernels::tri_flat_vs_air,kernels::tri_fb_fs_air,Linkage{},"single_fetch"};
+        for (unsigned i=0; i<c.draws; ++i) {
+            Draw d = wholeDraw(6,W,H);
+            const Scissor s = i ? Scissor{(i*67)%913,(i*43)%2221,167,179} : Scissor{0,0,W,H};
+            d.scissor = s;
+            CHECK(cb->draw(i >= 4 && i < 4+c.fetches ? fb : flat,pass,d,{},{}));
+            for (unsigned y=s.y; y<s.y+s.height; ++y)
+                for (unsigned x=s.x; x<s.x+s.width; ++x) {
+                    auto& g = expected[y*a->bytesPerRow()+4*x+1];
+                    g = uint8_t(g*3+1);
+                }
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status()==CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults,0u);
+        CHECK_EQ(cb->counts().passes,1u);
+        CHECK_EQ(cb->counts().tiles,c.tiles);
+        CHECK_EQ(cb->counts().draws,c.draws);
+        CHECK_EQ(cb->submitCost()->passes[0].singleChanged,c.changed);
+        if (c.changed) {
+            std::atomic<unsigned> seen{0};
+            static std::string log;
+            log.clear();
+            CHECK(cb->logFrameMap([](const char* line) { log += line; }, seen));
+            CHECK(log.find("frP: single q=") != std::string::npos);
+            CHECK(log.find("from=10 changed=1!") != std::string::npos);
+            CHECK(log.find("rt q=") != std::string::npos);
+            CHECK(log.find("route=S ") != std::string::npos);
+            CHECK_EQ(cb->submitCost()->passes[0].singleOK,(1u << c.draws) - 1);
+        }
+        CHECK_EQ(r.queue->lastDraws(key,0),c.draws);
+        CHECK(!memcmp(expected.data(),pixels,bytes));
+    }
+}

@@ -4088,12 +4088,12 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
 // sampling an attached texture, device writes, queries and patches. Reject
 // shared storage even for a buffer binding, a view or an indirect argument.
 static bool plainCandidate(const Program& program, const RenderPass& pass, const Draw& d,
-                           const Bindings& vs, const Bindings& fs) {
+                           const Bindings& vs, const Bindings& fs, bool allowPrimaryFetch = false) {
     const Texture* t = pass.color0;
     if (!t || t->width() != 1080 || t->height() != 2400 || t->samples() != 1 ||
         t->format() != PixelFormat::kBGRA8Unorm || pass.level || pass.slice || pass.resolve ||
         pass.depth || pass.stencil || pass.load != LoadAction::kLoad || pass.store != StoreAction::kStore ||
-        program.fs.fbRead || program.vs.fbRead || program.fs.k.numWords > 128 || t->buffer()->bo().host()) return false;
+        (program.fs.fbRead && !allowPrimaryFetch) || program.vs.fbRead || program.fs.k.numWords > 128 || t->buffer()->bo().host()) return false;
     const auto aliases = [](const Texture& rt, const Buffer* b, uint32_t surface = 0) {
         if (!b) return false;
         const Bo& out = rt.buffer()->bo();
@@ -4121,7 +4121,10 @@ static bool plainCandidate(const Program& program, const RenderPass& pass, const
     }
     for (const auto* s : {&program.vs, &program.fs}) {
         if (s->k.numTextureSlots > kMaxDrawTextureSlots) return false;
-        for (uint32_t i = 0; i < s->k.numTextureSlots; ++i) if (s->k.textures[i].fbTarget) return false;
+        for (uint32_t i = 0; i < s->k.numTextureSlots; ++i) {
+            const auto target = s->k.textures[i].fbTarget;
+            if (target && !(allowPrimaryFetch && target == 1 && s == &program.fs && program.fs.fbRead)) return false;
+        }
     }
     return true;
 }
@@ -4241,6 +4244,27 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->missed |= wanted & open_->plan.unplanned;
         if ((fetched & deadNow) != 0) queue_.noteRead(open_->kind, open_->ordinal, fetched & deadNow);
         gmemWhy = "a draw into attachments " + std::to_string(wanted & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
+    }
+    // A native BGRA Load/Store costs a full read and write even for
+    // the lightest tiled pass. Keep an alternative only until we know
+    // the pass is too large or needs another framebuffer fetch. Never
+    // give a forced dual recording the ordinary dual fallback on a
+    // non-replayable draw: it must split exactly as GMEM alone would.
+    const bool singleDraw = gmemSingle_ && (!joins || open_->single) && a6xx::kChipId == 0x06050002u &&
+        !gmemGrid_ && !gmemScroll_ && !gmemSpan_ && !gmemPlain_ && !gmemHeavy_ &&
+        gmemMinDraws_ == 32 && (gmemOff_ & ~kGmemNoStatics) == (kGmemFetchWeight | kGmemOrderAll) &&
+        tileable && !missed && needs == 1 && !program.fs.dualSrcBlend && !d.indirect && !d.visibilityMode &&
+        options.rast && options.fbReadOrdered && options.fbReadOrderedSysmem && options.fbReadBarrier &&
+        !program.vs.k.numSsbos && !program.fs.k.numSsbos && pass.color0 && !pass.color0->xrRounded() &&
+        plainCandidate(program, pass, d, *vsb, *fsb, true);
+    if (joins && open_->single &&
+        (!singleDraw || open_->draws >= 11 || (program.fs.fbRead && open_->fetches))) {
+        open_->single = false;
+        if (open_->singleExtra) {
+            appendStream(stream_, open_->headGmem);
+            open_->sysStream.clear();
+            open_->dual = open_->singleExtra = false;
+        }
     }
     if (joins && open_->dual && !tileable) {
         // (recorded both ways: the pass goes on in sysmem, what it has so far onto the stream)
@@ -4424,6 +4448,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
     }
+    const bool single = !joins && singleDraw && gmem && !heavyPeak && plan.samples == 1;
+    const bool singleExtra = single && !dual;
+    if (singleExtra) dual = true;
     Piece passTable;
     pm4::Stream head, headSys;
     bool seedQuick = false;
@@ -4693,6 +4720,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             appendStream(stream_, head);
         }
         open_->dual = dual;
+        open_->single = single;
+        open_->singleExtra = singleExtra;
         open_->heavyPeak = heavyPeak;
         open_->gmem = gmem;
         open_->plan = plan;
@@ -4714,6 +4743,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if (pass.color0) {
                 m.format = uint32_t(pass.color0->format());
                 m.samples = pass.color0->samples();
+                if (gmemSingle_) {
+                    m.rtCompressed = pass.color0->compressed();
+                    m.rtSurface = pass.color0->surface() != 0;
+                    m.rtHost = pass.color0->buffer()->bo().host();
+                }
                 m.handle = pass.color0->buffer()->bo().handle();
                 m.previous = cost_->producer(tuneIdx, m.handle);
             }
@@ -4942,6 +4976,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
         if (d.visibilityMode) m.extra |= 4;
+        if (gmemSingle_) {
+            if (open_->single && open_->draws <= 16) m.singleOK |= 1u << (open_->draws - 1);
+            if (program.fs.colorHalf[0]) ++m.halfOutput;
+        }
         m.largestFS = std::max(m.largestFS, uint32_t(program.fs.k.numWords));
         // Labels only. These counters overlap and cannot prove a mip chain.
         if (program.name) {
@@ -5509,12 +5547,30 @@ void CommandBuffer::closePass(bool flushCache) {
                                      : gmemMinDraws_;
     if (open_->dual) {
         // recorded both ways: tiles for a pass of enough draws (gmemWeight), else the sysmem words, head and all
-        if (weight >= effMinClose || open_->plan.samples > 1 || open_->promoted) {
+        const bool preferTiles = open_->singleExtra || weight >= effMinClose || open_->plan.samples > 1 || open_->promoted;
+        bool direct = false;
+        if (preferTiles && open_->single && open_->draws >= 8 && open_->draws <= 11 && open_->fetches == 1 &&
+            !open_->goesOn && !open_->clears && !open_->missed && open_->written == 1 && open_->read == 1 &&
+            !open_->area[0] && !open_->area[1] && open_->area[2] == 1079 && open_->area[3] == 2399) {
+            // Decide using the final shared layout, not the pessimistic
+            // layout that reserved room for all the unused MRTs.
+            auto plan = open_->plan;
+            render::gmemShare(&plan, 1);
+            direct = render::gmemTiles(&plan, open_->area) && plan.tiles() == 10;
+        }
+        if (preferTiles && !direct) {
             appendStream(stream_, open_->headGmem);
         } else {
             appendStream(stream_, open_->sysStream);
             open_->gmem = false;
-            if ((profile_ || tuning_) && !profiled_.empty()) {
+            if (direct) {
+                if (cost_ && open_->tuneIdx < kMaxProfiled) cost_->passes[open_->tuneIdx].singleChanged = true;
+                if (open_->tuneIdx < profiled_.size()) {
+                    auto& p = profiled_[open_->tuneIdx];
+                    p.sysmemWhy = "single native colour fetch";
+                    p.tuneKey = 0;
+                }
+            } else if ((profile_ || tuning_) && !profiled_.empty()) {
                 profiled_.back().sysmemWhy = std::to_string(open_->draws) + " draws" +
                                              (open_->fetches ? " (" + std::to_string(open_->fetches) + " fetching, weighing " + std::to_string(weight) + ")" : "") +
                                              ", fewer than metal_gmem_draws=" + std::to_string(gmemMinDraws_);

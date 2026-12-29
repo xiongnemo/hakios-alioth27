@@ -764,6 +764,7 @@ void arcturus_engine_cb_set_gmem_span(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_grid(arcturus_engine_cb *cb, int on);
 unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb *cb);
 /* Independent 30-bin shape trial. Counts bound draw/bin intersections before visibility culling. */
+void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_plain(arcturus_engine_cb *cb, int on);
 unsigned arcturus_engine_cb_scroll_stats(arcturus_engine_cb *cb, unsigned *rejected, uint64_t *strips, uint64_t *compact);
