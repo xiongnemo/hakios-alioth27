@@ -3778,7 +3778,7 @@ hm_color_fb_path(const char *arg, const char *name)
 
 static bool hm_gmem_short;
 static bool hm_gmem_aux;
-static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_plain;
+static bool hm_gmem_span, hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_plain;
 static unsigned hm_gmem_five;
 
 static void
@@ -4640,6 +4640,7 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_short = hm_gmem_short_requested(chip, name, args);
 		hm_gmem_aux = hm_gmem_aux_requested(chip, name, args);
 		hm_gmem_grid = hm_gmem_grid_requested(chip, name, args);
+		hm_gmem_span = hm_gmem_span_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
 		hm_gmem_plain = hm_gmem_plain_requested(chip, name, args);
 		hm_gmem_five = hm_gmem_five_requested(chip, name, args);
@@ -9526,6 +9527,15 @@ hm_touch_lat_on(void)
 				hm_print("frP: short startup active=%u native=%u\n", (unsigned)active, (unsigned)hm_gmem_native);
 			});
 			if (active) arcturus_engine_cb_set_gmem_short(_cb, 1);
+		}
+		if (hm_gmem_span) {
+			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits) &&
+			    (bits & (1u << 26)) && minDraws == 32 && !hm_fetch_blend;
+			static dispatch_once_t reportSpan;
+			dispatch_once(&reportSpan, ^{
+				hm_print("frP: span startup active=%u native=%u\n", (unsigned)active, (unsigned)hm_gmem_native);
+			});
+			if (active) arcturus_engine_cb_set_gmem_span(_cb, 1);
 		}
 		if (hm_gmem_aux) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits) &&

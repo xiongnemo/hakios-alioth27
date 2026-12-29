@@ -9374,6 +9374,176 @@ TEST(native_grid_requires_a_fetch_majority_and_preserves_the_thirty_tile_route) 
     }
 }
 
+// 88 draws with 14 fetches. The longest run starts and ends in the
+// middle of inherited raster state. Its interior changes the scissor.
+TEST(scroll_span_keeps_fetch_order_and_survives_invisible_boundaries) {
+    using namespace a6xx;
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr uint32_t W = 1080, H = 2400;
+    struct Trace { unsigned draw, waits, invalidates, scissor; };
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        std::vector<Trace> traces;
+        std::vector<uint8_t> reference;
+        for (unsigned on = 0; on < 2; ++on) {
+            Rig r;
+            auto make = [&](PixelFormat f) { return target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,f); };
+            auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float);
+            RenderPass pass;
+            pass.color0 = a.get();
+            pass.load = LoadAction::kLoad;
+            pass.store = StoreAction::kStore;
+            pass.more[0].texture = b.get();
+            pass.more[0].load = LoadAction::kDontCare;
+            pass.more[0].store = StoreAction::kDontCare;
+            Program fb{kernels::tri_flat_vs_air,kernels::tri_fb_fs_air,Linkage{},"span_fetch"};
+            fb.fs.k.numTextureSlots = fb.fs.k.numSamp = 2;
+            fb.fs.k.textures[1] = fb.fs.k.textures[0];
+            fb.fs.k.textures[0].fbTarget = 2;
+            fb.fs.k.textures[1].fbTarget = 1;
+            const auto plain = texProgram();
+            auto source = target(r,416,61,kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+            Sampler sampler = nearestClamp();
+            Bindings fs;
+            fs.textures = {source.get()};
+            fs.samplers = {&sampler};
+            const auto bytes = a->bytesPerRow() * H;
+            auto* pixels = static_cast<uint8_t*>(a->contents());
+            CHECK(pixels && bytes <= a->buffer()->length());
+            if (!pixels || bytes > a->buffer()->length()) return;
+            for (size_t i=0; i<bytes; ++i) pixels[i] = uint8_t(i*13 + i/91);
+            r.fake->setTestShadeRow([](uint8_t* row, uint32_t count, bool) {
+                for (; count; --count, row+=4) row[1] += 7;
+            }, true, true);
+            r.fake->setVscVisible(~0u);
+            if (mode == 2) r.fake->setSkipInTiles((1u << 4) | (1u << 24));
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemOff(0x04000280u);
+            cb->setGmemMinDraws(32);
+            cb->setGmemSpan(on);
+            cb->setGmemBinning(mode != 0);
+            cb->enableSubmitCost(1);
+            cb->setProfile(true);
+            for (unsigned i=0; i<88; ++i) {
+                Draw d = wholeDraw(6,W,H);
+                if (i) d.scissor = {i < 8 ? 1u : i < 17 ? 440u : 88u, 153, 433, 126};
+                const bool read = i < 4 || (i >= 24 && (i-24)%7 == 0);
+                CHECK(cb->draw(read ? fb : plain,pass,d,{},read ? Bindings{} : fs));
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().tiles,30u);
+            CHECK_EQ(cb->counts().draws,88u);
+            CHECK_EQ(cb->counts().binnedPasses,mode ? 1u : 0u);
+            CHECK_EQ(r.fake->stats().faults,0u);
+            const auto& m = cb->submitCost()->passes[0];
+            CHECK_EQ(m.spanEligible,on ? 74u : 0u);
+            CHECK_EQ(m.spanFirst,on ? 4u : 0u);
+            CHECK_EQ(m.spanApplied,on ? 20u : 0u);
+            CHECK_EQ(m.tileLoad,1u);
+            CHECK_EQ(m.tileStore,1u);
+            if (on) {
+                std::atomic<unsigned> seen{(1u<<30)-1};
+                static bool logged;
+                logged = false;
+                CHECK(cb->logFrameMap([](const char* line) {
+                    if (std::strstr(line,"frP: span q=") &&
+                        std::strstr(line,"p=0 mode=1 eligible=74 first=4 longest=20 applied=20!")) logged = true;
+                },seen));
+                CHECK(logged);
+                CHECK(!cb->logFrameMap([](const char*) {},seen));
+                CHECK(std::memcmp(reference.data(),pixels,bytes) == 0);
+            } else {
+                const auto i = a->bytesPerRow()*154+4*100+1;
+                CHECK(pixels[i] != uint8_t(i*13 + i/91));
+                reference.assign(pixels,pixels+bytes);
+            }
+            auto seen = r.fake->drawsSeen();
+            // Mask repeats per 32 draws. Skip 4,24,36,56,68.
+            CHECK_EQ(seen.size(),30u*(mode == 2 ? 83u : 88u));
+            if (on) CHECK_EQ(seen.size(),traces.size());
+            for (size_t j=0; j<seen.size(); ++j) {
+                auto& draw = seen[j];
+                const bool normal = on && draw.draw >= 4 && draw.draw < 24;
+                const auto sc = draw.regs[REG_A6XX_GRAS_SC_CNTL];
+                const auto clip = draw.regs[REG_A6XX_GRAS_SC_SCREEN_SCISSOR_TL];
+                if (sc != (normal ? grasScCntlSysmem() :
+                      A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE(2) | A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE(FLUSH_PER_OVERLAP))) {
+                    CHECK(false);
+                    break;
+                }
+                if (!on) {
+                    traces.push_back({draw.draw,draw.waits,draw.invalidates,clip});
+                } else if (j < traces.size()) {
+                    CHECK_EQ(traces[j].draw,draw.draw);
+                    CHECK_EQ(traces[j].scissor,clip);
+                    if (!j || !draw.draw) continue;
+                    const unsigned enter = draw.draw >= 4 && seen[j-1].draw < 4;
+                    const unsigned leave = draw.draw >= 24 && seen[j-1].draw < 24;
+                    CHECK_EQ(draw.waits-seen[j-1].waits,traces[j].waits-traces[j-1].waits+enter+2*leave);
+                    CHECK_EQ(draw.invalidates-seen[j-1].invalidates,traces[j].invalidates-traces[j-1].invalidates+leave);
+                }
+            }
+        }
+    }
+}
+
+// Prefix and suffix are legal. An auxiliary or primary buffer alias
+// breaks a run. A later draw can still veto the final route or threshold.
+TEST(scroll_span_checks_each_binding_and_the_closed_pass) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    using namespace a6xx;
+    constexpr uint32_t W = 1080, H = 2400;
+    for (unsigned mode = 0; mode < 8; ++mode) {
+        Rig r;
+        auto make = [&](PixelFormat f) { return target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,f); };
+        auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.load = LoadAction::kLoad;
+        pass.store = StoreAction::kStore;
+        pass.more[0].texture = b.get();
+        pass.more[0].load = LoadAction::kDontCare;
+        pass.more[0].store = StoreAction::kDontCare;
+        Program fb{kernels::tri_flat_vs_air,kernels::tri_fb_fs_air,Linkage{},"span"};
+        fb.fs.k.textures[0].fbTarget = 2;
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemSpan(true);
+        cb->setGmemScroll(mode == 5);
+        cb->setGmem(mode != 6);
+        cb->setGmemBinning(true);
+        cb->enableSubmitCost(2);
+        cb->setProfile(true);
+        const unsigned count = mode == 3 ? 59 : 60;
+        for (unsigned i=0; i<count; ++i) {
+            Draw d = wholeDraw(6,W,H);
+            const bool read = mode == 1 ? i == 0 : mode == 4 ? i%2 == 0 : mode == 7 ? i%6 == 5 : i+1 == count;
+            Bindings vs;
+            if (mode == 2 && !read && i % 6 == 5)
+                vs.buffers.push_back({(i % 12 == 5 ? a : b)->buffer().get(),0});
+            CHECK(cb->draw(read ? fb : flatProgram(),pass,d,vs,{}));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults,0u);
+        const auto& m = cb->submitCost()->passes[0];
+        CHECK_EQ(m.spanApplied,mode < 2 ? 59u : 0u);
+        if (mode == 2 || mode == 7) CHECK_EQ(m.spanLength,5u);
+        if (mode == 6) CHECK_EQ(cb->counts().tiles,0u);
+        for (auto& item : r.fake->drawsSeen()) {
+            const bool plain = (mode == 0 && item.draw < 59) || (mode == 1 && item.draw > 0);
+            const auto sc = item.regs[REG_A6XX_GRAS_SC_CNTL];
+            if (plain != (sc == grasScCntlSysmem())) {
+                CHECK(false);
+                break;
+            }
+        }
+    }
+}
+
 // A native single-sample screen with 4- and 8-byte attachments. The tile
 // count alone cannot verify this layout: both alternatives have 30 bins.
 TEST(scroll_bins_update_both_pitches_and_preserve_all_rows) {
