@@ -209,6 +209,7 @@ F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
 F:	drivers/iokit/MiniIOMobileFramebuffer.h
+F:	drivers/iokit/MiniIOPlane.h
 F:	drivers/iokit/MiniIOScanout.h
 F:	graphics/arcturus/
 T:	graphics/arcturus/tools/seed_replay_test.py (local A650 host worker, AIR fixtures and image seed)
