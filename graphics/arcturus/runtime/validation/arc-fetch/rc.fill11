@@ -1,0 +1,7 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --merge-check --args metal_merge=0
+/hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch
+/hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch+metal_sync_prog=0

@@ -9796,6 +9796,8 @@ hm_touch_lat_on(void)
 
 	return arcturus_engine_cb_perf_counters(_cb, line, sizeof(line)) > 0 ? @(line) : nil;
 }
+/* (a completed buffer's passes that joined one left open before them: validation/arc-fetch) */
+- (NSUInteger)arcturusMergedPasses { return arcturus_engine_cb_merged_passes(_cb); }
 - (CFTimeInterval)GPUEndTime      { return (double)arcturus_engine_cb_device_times(_cb).end / 1e9; }
 
 /* --- the encoders --- */
@@ -10631,21 +10633,26 @@ hm_fps_on(void)
 	return on != 0;
 }
 
+/* metal_merge: the passes a completed buffer joined, said as their sum passes each power of two: that it happens, and how
+ * often, without a line a frame */
+static void
+hm_merge_note(arcturus_engine_cb *cb)
+{
+	static unsigned long long joined;
+	const unsigned n = arcturus_engine_cb_merged_passes(cb);
+
+	if (n != 0) {
+		const unsigned long long was = __atomic_fetch_add(&joined, n, __ATOMIC_RELAXED), is = was + n;
+		if (was == 0 || (63 - __builtin_clzll(was)) != (63 - __builtin_clzll(is))) hm_print("metal-merge: %llu passes joined\n", is);
+	}
+}
+
 /* one buffer done (GPU seconds, commit-to-completion seconds, what it held) or one frame presented (present set) */
 static void
 hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 {
 	const double now = hm_now();
 
-	if (hm_pass_merge && !present && cb != NULL) {
-		/* (said as the count passes each power of two: that it happens, and how often, without a line a frame) */
-		static unsigned long long joined;
-		const unsigned n = arcturus_engine_cb_merged_passes(cb);
-		if (n != 0) {
-			const unsigned long long was = __atomic_fetch_add(&joined, n, __ATOMIC_RELAXED), is = was + n;
-			if (was == 0 || (63 - __builtin_clzll(was)) != (63 - __builtin_clzll(is))) hm_print("metal-merge: %llu passes joined\n", is);
-		}
-	}
 	if (!hm_fps_on()) {
 		return;
 	}
@@ -11460,6 +11467,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	if (hm_passlog_active()) {
 		arcturus_engine_cb_log_passes(cb, hm_passlog.minUs, hm_passlog.draws, hm_passlog_emit, NULL);
 	}
+	if (hm_pass_merge) hm_merge_note(cb);
 	if (hm_fps_on()) {
 		hm_fps_note(NO, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e9, now - [self hakiosCommittedAt], cb);
 	}

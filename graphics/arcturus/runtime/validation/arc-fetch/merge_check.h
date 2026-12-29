@@ -17,6 +17,10 @@ static NSString *const mgSource =
     "fragment half4 mg_flat(constant uint &n [[buffer(0)]]) { return half4(0.h,0.h,half(float(n&255u)/255.f),1.h); }\n"
     "fragment half4 mg_copy(texture2d<half> t [[texture(0)]], float4 p [[position]]) { return t.read(uint2(p.xy)+uint2(8,4)); }\n";
 
+@protocol MergeCount
+- (NSUInteger)arcturusMergedPasses;
+@end
+
 static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
 {
     enum { W = 1080, H = 2400, S = 32, Frames = 6 };
@@ -52,10 +56,13 @@ static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
     }
     (void)big[1];
     static const char *const names[] = {"feeds", "reads", "keeps"};
+    // (with metal_merge given to this process the first order joins from its second frame on, or this says nothing)
+    const char *own = getenv("ARC_ARGS");
+    const bool asked = own && (strstr(own, "metal_merge=ArcFetch") || strstr(own, "metal_merge=1"));
     NSMutableData *buf = [NSMutableData dataWithLength:W * H * 4];
     unsigned passed = 0;
     for (unsigned mode = 0; mode < 3; ++mode) @autoreleasepool {
-        unsigned bad = 0, smallBad = 0, before = 0;
+        unsigned bad = 0, smallBad = 0, before = 0, joined = 0;
         for (unsigned f = 0; f < Frames; ++f) {
             const uint32_t tag = 17u + 40u*f + mode, mark = 200u - 23u*f;
             id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -98,6 +105,7 @@ static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
                 report("FAIL merge %s frame=%u status=%lu", names[mode], f, (unsigned long)cb.status);
                 return 1;
             }
+            if ([(id)cb respondsToSelector:@selector(arcturusMergedPasses)]) joined += (unsigned)[(id<MergeCount>)cb arcturusMergedPasses];
             [big[0] getBytes:buf.mutableBytes bytesPerRow:W*4 fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
             const uint8_t *b = buf.bytes;
             for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x, b += 4) {
@@ -118,8 +126,9 @@ static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
             }
             before = mark;
         }
-        report("merge %s frames=%u bad=%u small_bad=%u", names[mode], (unsigned)Frames, bad, smallBad);
-        if (!bad && !smallBad) ++passed;
+        const unsigned least = asked && mode == 0 ? Frames - 1 : 0;
+        report("merge %s frames=%u bad=%u small_bad=%u joined=%u want=%u", names[mode], (unsigned)Frames, bad, smallBad, joined, least);
+        if (!bad && !smallBad && joined == least) ++passed;
     }
     report("%s merge cases=%u/3", passed == 3 ? "PASS" : "FAIL", passed);
     return passed == 3 ? 0 : 1;
