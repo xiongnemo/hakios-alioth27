@@ -28,6 +28,56 @@ TEST(chip_names_do_not_select_or_enable_a_driver) {
     CHECK(!arcturus_engine_chip_known(ARCTURUS_ENGINE_CHIP == 635 ? 0x06050002 : 0x06030500));
 }
 
+TEST(astc_tight_keeps_every_block_of_all_four_fullscreen_imports_in_place) {
+    auto* d = arcturus_engine_open_fake();
+    constexpr unsigned bytes = 4320 * 600, ordinary = 2605056, guarded = 3080192;
+    auto* data = static_cast<uint8_t*>(aligned_alloc(16384, guarded));
+    CHECK(data);
+    memset(data, 0x5a, guarded);
+    int released = 0;
+    auto attempt = [&](void* p, unsigned len, int guard, unsigned fmt = 204, unsigned usage = 1) {
+        return arcturus_engine_texture_new_host_astc_tight(d, p, len, fmt, 1080, 2400, usage,
+            [](void* c) { ++*static_cast<int*>(c); }, &released, guard);
+    };
+    CHECK(!attempt(data, bytes, 0));
+    CHECK(!attempt(data, ordinary - 1, 0));
+    CHECK(!attempt(data + 4096, ordinary, 0));
+    CHECK(!attempt(data, ordinary, 0, 186));
+    CHECK(!attempt(data, ordinary, 0, 204, 3));
+    CHECK(!attempt(data, ordinary, 1));
+    CHECK(!attempt(data, guarded, 0));
+    CHECK_EQ(released, 0);
+    if (ARCTURUS_ENGINE_CHIP == 650) {
+        auto* copy = arcturus_engine_texture_new(d, 2, 204, 1080, 2400, 1);
+        CHECK(copy);
+        CHECK_EQ(arcturus_engine_texture_bytes_per_row(copy), 5120u);
+        std::vector<uint8_t> a(bytes), b(bytes);
+        for (int i = 0; i < 5; ++i) {
+            auto* t = attempt(data, i ? ordinary : guarded, !i);
+            CHECK(t && arcturus_engine_texture_is_host(t));
+            if (!t) break;
+            CHECK_EQ(arcturus_engine_texture_bytes_per_row(t), 4320u);
+            auto* v = arcturus_engine_texture_new_view(t, 204, 2, 0, 1, 0, 1);
+            CHECK(v && arcturus_engine_texture_contents(v) == data);
+            arcturus_engine_texture_free(t);
+            CHECK_EQ(released, i);
+            for (unsigned j = 0; j < bytes; ++j) data[j] = uint8_t(71*j + j/4320 + 13*i);
+            CHECK_EQ(arcturus_engine_texture_replace(copy, 0, 0, 1080, 2400, data, 4320), 0);
+            CHECK_EQ(arcturus_engine_texture_read(copy, 0, 0, 1080, 2400, a.data(), 4320), 0);
+            CHECK_EQ(arcturus_engine_texture_read(v, 0, 0, 1080, 2400, b.data(), 4320), 0);
+            CHECK(a == b && !memcmp(data, b.data(), bytes));
+            arcturus_engine_texture_free(v);
+            CHECK_EQ(released, i + 1);
+        }
+        arcturus_engine_texture_free(copy);
+        for (unsigned i = bytes; i < guarded; ++i) CHECK_EQ(data[i], 0x5a);
+    } else {
+        CHECK(!attempt(data, ordinary, 0));
+    }
+    free(data);
+    arcturus_engine_close(d);
+}
+
 TEST(astc_host_rows_match_a_copied_texture_and_a_view_pins_the_caller) {
     auto* d = arcturus_engine_open_fake();
     alignas(16384) uint8_t data[32768]{};

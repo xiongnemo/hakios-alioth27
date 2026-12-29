@@ -31,6 +31,21 @@ TEST(seed_counts_timing_only_accepts_the_explicit_profile_and_counts_only_cold_t
     CHECK_EQ(totals.cold_us,18127u);
 }
 
+TEST(tight_astc_is_never_global_and_respects_both_import_opt_outs) {
+    const auto on = [](const char* args) { return hm_astc_tight_requested(0x06050002, "backboardd", args); };
+    CHECK(!on(""));
+    CHECK(!on("metal_host_astc=backboardd"));
+    CHECK(!on("metal_astc_tight=1"));
+    CHECK(!on("metal_astc_tight=other"));
+    CHECK(!on("metal_astc_tight=backboardd metal_astc_tight=backboardd"));
+    CHECK(!on("metal_astc_tight=backboardd metal_host_astc=0"));
+    CHECK(!on("metal_astc_tight=backboardd metal_nocopy_tex=0"));
+    CHECK(!hm_astc_tight_requested(0x06030500, "backboardd", "metal_astc_tight=backboardd"));
+    CHECK(on("metal_astc_tight=backboardd"));
+    CHECK(on("metal_host_astc=backboardd metal_astc_tight=backboardd"));
+    CHECK(hm_astc_tight_requested(0x06050002, "astc_probe", "metal_astc_tight=astc_probe"));
+}
+
 TEST(host_astc_requires_a650_and_texture_import_and_a_unique_opt_in) {
     const auto on = [](const char* args) { return hm_host_astc_requested(0x06050002, "backboardd", args); };
     CHECK(!on(""));

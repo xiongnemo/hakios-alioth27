@@ -4559,6 +4559,7 @@ static bool hm_xr; /* metal_xr */
 static bool hm_ms_stencil; /* metal_ms_stencil */
 static bool hm_nocopy_tex; /* metal_nocopy_tex */
 static bool hm_host_astc;  /* sampled native block rows only */
+static bool hm_astc_tight, hm_astc_guarded;
 static bool hm_copy_log;
 
 /* Opt-in per-event sizes, no content, addresses or object identifiers. Gaps
@@ -4660,7 +4661,10 @@ hm_device_policy(uint32_t chip)
 			if (hm_xr) hm_print("metal-xr: standalone 2D XR for %s\n", name);
 			hm_nocopy_tex = hm_nocopy_tex_requested(chip, name, args);
 			hm_host_astc = hm_host_astc_requested(chip, name, args);
-			hm_copy_log = hm_metal_opt_in(chip, name, args, "metal_copy_log");
+			hm_astc_tight = hm_astc_tight_requested(chip, name, args);
+			hm_astc_guarded = hm_astc_tight && !strcmp(name, "astc_probe");
+			hm_copy_log = hm_astc_tight || hm_metal_opt_in(chip, name, args, "metal_copy_log");
+			if (hm_astc_tight) hm_print("metal-astc: tight enabled for %s guarded=%d\n", name, hm_astc_guarded);
 			if (hm_host_astc) hm_print("metal-astc: native rows enabled for %s\n", name);
 			if (hm_copy_log) hm_print("metal-copy: recording for %s\n", name);
 			hm_upload_ro = hm_upload_ro_requested(chip, name, args);
@@ -5285,7 +5289,12 @@ hm_print_callers(const char *what)
 	}
 	if (hm_nocopy_tex) {
 		if (arcturus_engine_texture_is_host([texture hakiosTexture])) {
-			if (hm_host_astc && ([descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR ||
+			if (hm_astc_tight && width == 1080 && height == 2400 && [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR) {
+				static atomic_uint mapped;
+				hm_print("metal-astc: tight mapped row=%lu rows=600 payload=2592000 length=%lu guarded=%d seq=%u\n",
+				    (unsigned long)arcturus_engine_texture_bytes_per_row([texture hakiosTexture]), (unsigned long)length,
+				    hm_astc_guarded, atomic_fetch_add(&mapped, 1) + 1);
+			} else if (hm_host_astc && ([descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR ||
 			    [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_sRGB)) {
 				HM_ONCE("metal-astc: mapped %lux%lu length=%lu\n", (unsigned long)width, (unsigned long)height, (unsigned long)length);
 			}
@@ -5326,7 +5335,9 @@ hm_print_callers(const char *what)
 		}
 		if (hm_copy_log) {
 			const NSUInteger tight = ((width + bw - 1) / bw) * bytesPer;
-			hm_copy_event(levels > 1 ? "texture-levels" : (tight & 63) ? "block-pitch" : "block-not-imported", offset);
+			hm_copy_event(levels > 1 ? "texture-levels" :
+			    (hm_astc_tight && width == 1080 && height == 2400 && [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR) ?
+			    "tight-import-rejected" : (tight & 63) ? "block-pitch" : "block-not-imported", offset);
 		}
 		for (NSUInteger l = 0; l < levels; l++) {
 			hm_tight_level(width, height, levels, bw, bh, bytesPer, l, &offset, &row, &rows);
@@ -6998,9 +7009,16 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 		if (!host->deallocator || c) {
 			BOOL astc = hm_host_astc && ([descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR ||
 			    [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_sRGB);
-			texture = (astc ? arcturus_engine_texture_new_host_astc : arcturus_engine_texture_new_host)(
-			    _gpu, host->bytes, host->length, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
-			    (unsigned)[descriptor height], (unsigned)usage, c ? hm_host_released : NULL, c);
+			BOOL tight = hm_astc_tight && [descriptor pixelFormat] == MTLPixelFormatASTC_4x4_LDR &&
+			    [descriptor width] == 1080 && [descriptor height] == 2400;
+			if (tight)
+				texture = arcturus_engine_texture_new_host_astc_tight(
+				    _gpu, host->bytes, host->length, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+				    (unsigned)[descriptor height], (unsigned)usage, c ? hm_host_released : NULL, c, hm_astc_guarded);
+			else
+				texture = (astc ? arcturus_engine_texture_new_host_astc : arcturus_engine_texture_new_host)(
+				    _gpu, host->bytes, host->length, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+				    (unsigned)[descriptor height], (unsigned)usage, c ? hm_host_released : NULL, c);
 			if (!texture && (astc || hm_copy_log))
 				hm_print("metal-nocopy-tex: fallback fmt=%lu %lux%lu reason=%s\n", (unsigned long)[descriptor pixelFormat],
 				    (unsigned long)[descriptor width], (unsigned long)[descriptor height], arcturus_engine_error());

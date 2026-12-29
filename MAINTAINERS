@@ -166,6 +166,7 @@ F:	components/tweaks/
 F:	components/wallpaper/
 F:	components/upstream.dts
 T:	workbench/qemu_post_test.sh (with a kernel: make qemu)
+T:	darwin/userland/astc_probe.m (optional A650 device check with ASTC_PROBE=1)
 T:	workbench/appcheck_test.c
 T:	workbench/install27_test.c
 T:	workbench/install27_test.py

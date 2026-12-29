@@ -1,10 +1,12 @@
 // Textures and samplers as objects: the layout rule (fdl6_layout's pitch and size for a linear 2D image), the row
 // conversion between the caller's stride and the GPU's, the two descriptors against literals, the sampler words
 // against literals, and every refusal by its sentence. Nothing here reaches a dispatch; compute_test does that.
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -49,6 +51,70 @@ std::string refusedSampler(const SamplerDesc& d) {
 
 bool has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
 }  // namespace
+
+TEST(tight_astc_uses_byte_pitch_at_both_texture_entry_points) {
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kASTC_4x4_LDR;
+    d.width = 1080;
+    d.height = 2400;
+    d.usage = kTextureUsageRead;
+    std::string why;
+    auto* data = aligned_alloc(16384, 2605056);
+    CHECK(data);
+    auto import = [&] { return Texture::hostAstc(r.gpu, data, 2605056, d, &why, Texture::AstcRows::Tight); };
+    d.mipLevels = 2;
+    CHECK(!import());
+    d.mipLevels = 1;
+    d.width = 1081;
+    CHECK(!import());
+    d.width = 1080;
+    if (a6xx::kChipId == 0x06050002u) {
+        auto t = import();
+        CHECK(t && t->level(0).pitch == 4320);
+        if (!t) { free(data); return; }
+        for (auto desc : {t->sampledDescriptor(), t->levelDescriptor(0)}) {
+            CHECK_EQ((desc.dword[2] >> 7) & 0x3fffffu, 4320u);
+            CHECK_EQ(desc.dword[2] & 15u, 0u);
+            CHECK_EQ(desc.dword[3], (4320u * 600 + 4095) / 4096);
+            CHECK_EQ(desc.dword[4], uint32_t(t->gpuAddress()));
+        }
+    } else {
+        CHECK(!import());
+    }
+    free(data);
+}
+
+TEST(tight_astc_respects_read_only_caller_pages) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    struct Protected : FakeGpu {
+        int call(uint32_t request, void* data, size_t bytes) override {
+            if (request == kHakiosHost && !static_cast<HakiosHost*>(data)->flags) return EACCES;
+            return FakeGpu::call(request, data, bytes);
+        }
+    };
+    Gpu gpu(std::make_unique<Protected>());
+    TextureDesc d;
+    d.format = PixelFormat::kASTC_4x4_LDR;
+    d.width = 1080;
+    d.height = 2400;
+    d.usage = kTextureUsageRead;
+    auto* data = aligned_alloc(16384, 2605056);
+    CHECK(data);
+    std::string why;
+    auto t = Texture::hostAstc(gpu, data, 2605056, d, &why, Texture::AstcRows::Tight);
+    CHECK(t && t->buffer()->bo().readOnlyHost());
+    if (t) {
+        const uint8_t block[16] = {};
+        CHECK(!t->replace(0, 0, 0, 4, 4, block, 16, &why));
+        CHECK(why.find("read-only") != std::string::npos);
+        why.clear();
+        CHECK(!t->replaceSlices(0, 0, 0, 0, 4, 4, 1, block, 16, 16, &why));
+        CHECK(why.find("read-only") != std::string::npos);
+    }
+    t.reset();
+    free(data);
+}
 
 TEST(texture_pitch_is_mesas_layout_rule) {
     // pitch = align(width * cpp, 64 * cpp) (fd6_layout.c:181-201 with pitchalign = cpp_shift): a row is a whole number

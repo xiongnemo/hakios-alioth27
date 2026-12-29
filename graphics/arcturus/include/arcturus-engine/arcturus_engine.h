@@ -252,6 +252,10 @@ arcturus_engine_texture *arcturus_engine_texture_new_host(arcturus_engine_device
  * must equal the normal native pitch, including for the last partial block. */
 arcturus_engine_texture *arcturus_engine_texture_new_host_astc(arcturus_engine_device *device, void *memory, uint64_t length,
     unsigned pixel_format, unsigned width, unsigned height, unsigned usage, void (*released)(void *context), void *context);
+/* Trial for a single sampled ATX plane. guarded=1 requires the probe's
+ * additional tail pages. Neither mode distributes the tail between rows. */
+arcturus_engine_texture *arcturus_engine_texture_new_host_astc_tight(arcturus_engine_device *device, void *memory, uint64_t length,
+    unsigned pixel_format, unsigned width, unsigned height, unsigned usage, void (*released)(void *context), void *context, int guarded);
 int arcturus_engine_texture_is_host(arcturus_engine_texture *texture);
 /* -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a texture over BUFFER's bytes from OFFSET, BYTES_PER_ROW apart
  * (the same memory). NULL with the reason: a pitch or start that is not a multiple of 64 bytes, a pitch past the
