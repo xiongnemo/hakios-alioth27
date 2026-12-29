@@ -1642,16 +1642,6 @@ void arcturus_engine_cb_set_gmem_span(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmemSpan(on != 0);
 }
 
-void arcturus_engine_cb_set_gmem_short(arcturus_engine_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemShort(on != 0); });
-    cb->cb->setGmemShort(on != 0);
-}
-
-void arcturus_engine_cb_set_gmem_aux(arcturus_engine_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemAux(on != 0); });
-    cb->cb->setGmemAux(on != 0);
-}
-
 void arcturus_engine_cb_set_gmem_grid(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemGrid(on != 0); });
     cb->cb->setGmemGrid(on != 0);
@@ -1659,11 +1649,6 @@ void arcturus_engine_cb_set_gmem_grid(arcturus_engine_cb* cb, int on) {
 
 unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb* cb) {
     return cb->cb->gridChanges();
-}
-
-void arcturus_engine_cb_set_gmem_five(arcturus_engine_cb* cb, unsigned mode) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, mode] { cb->cb->setGmemFive(mode); });
-    cb->cb->setGmemFive(mode);
 }
 
 void arcturus_engine_cb_set_gmem_plain(arcturus_engine_cb* cb, int on) {

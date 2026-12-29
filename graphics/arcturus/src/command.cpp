@@ -915,41 +915,10 @@ bool CommandBuffer::logSubmitPasses(void (*emit)(const char*)) const {
 // Select by actual native pass and final route at completion. In particular,
 // don't let a small intervening pass or the 32-pass editor cutoff hide the
 // first compositor pass. No extra GPU packets, raw addresses or surface data.
-bool CommandBuffer::fiveTileMasks(unsigned p, uint32_t& loads, uint32_t& stores) const {
-    if (p >= kMaxProfiled || !cost_ || !cost_->passes[p].fiveTiles ||
-        status() != kCompleted || !fiveSamples_) return false;
-    const auto* s = static_cast<const uint32_t*>(fiveSamples_->contents()) + 24 * p;
-    if (s[20] != 20) return false;
-    loads = stores = 0;
-    for (unsigned i = 0; i < 20; ++i) {
-        if (s[i] == ~0u) continue;
-        if (s[i] != i) return false;
-        (i & 1 ? stores : loads) |= 1u << (i / 2);
-    }
-    return true;
-}
-
-bool CommandBuffer::fiveSamples(unsigned p, uint64_t out[5]) const {
-    if (p >= kMaxProfiled || !out || !cost_ || !cost_->passes[p].fiveSampled ||
-        status() != kCompleted || !fiveSamples_) return false;
-    const auto* s = static_cast<const uint64_t*>(fiveSamples_->contents()) + 12 * p;
-    for (unsigned i = 0; i < 5; ++i) {
-        if (s[2*i+2] == ~uint64_t(0) || s[2*i+2] < s[2*i]) return false;
-        out[i] = s[2*i+2] - s[2*i];
-    }
-    return true;
-}
-
 bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>& seen) const {
     if (!cost_ || !emit || !fence_ || status() != kCompleted || cost_->overflow || !profileStamps_ ||
         profiled_.empty() || profiled_.size() > kMaxProfiled) return false;
     const auto* t = static_cast<const uint64_t*>(profileStamps_->contents());
-    const auto five = [&](size_t i) {
-        const auto& p = profiled_[i];
-        const auto& m = cost_->passes[i];
-        return p.kind == kPassDraw && p.width == 1080 && p.height == 2400 && p.draws == 5 &&
-               m.format == uint32_t(PixelFormat::kBGRA8Unorm) && !p.fetches && !m.inputW && m.largestFS <= 32;
-    };
     // The early scroll prefix also has a large tiled pass, but later
     // in the frame. Reserve one sample specifically for the first pass.
     const auto& head = profiled_.front();
@@ -958,25 +927,8 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         head.tiles == 30 && head.draws >= 60 && head.fetches && 2 * head.fetches < head.draws &&
         primary.samples == 1 && primary.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
         primary.load == unsigned(LoadAction::kLoad) && primary.store == unsigned(StoreAction::kStore);
-    unsigned shortSeen = 0, attempted = 0, fused = 0, tiles = 0, mrt = 0, veto = 0, saved2D = 0;
-    bool hasFive = false;
     unsigned mask = 0, plainShapes = 0;
     for (size_t i = 0; i < profiled_.size(); ++i) {
-        if (gmemShort_) {
-            const auto& m = cost_->passes[i];
-            if (m.shortReason) {
-                ++shortSeen;
-                mrt |= m.shortAttachments;
-                if (m.shortReason == 1) veto |= m.shortVeto;
-                attempted += m.shortReason >= 2;
-                if (m.shortReason == 3 && profiled_[i].tiles) {
-                    ++fused;
-                    tiles += profiled_[i].tiles;
-                    if (!m.tileLoad && m.tileStore == 1) ++saved2D;
-                }
-            }
-        }
-        hasFive |= five(i);
         if (!t[2*i] || t[2*i+1] <= t[2*i] || (i && t[2*i] < t[2*i-1])) return false;
         const auto& p = profiled_[i];
         if (p.kind != kPassDraw) continue;
@@ -997,10 +949,6 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
     }
     mask = SubmitCost::frameGroup(mask, t[2 * profiled_.size() - 1] - t[0], cost_->window);
     if (hasScroll && cost_->window <= 2) mask |= 1u << (cost_->window == 2 ? 31 : 30);
-    // Reserve one complete frame per window even if a previous slow
-    // submission used up the timing bucket or this run is faster.
-    if (hasFive && cost_->window <= 2) mask |= 1u << (18 + cost_->window);
-    if (shortSeen && cost_->window <= 2) mask |= 1u << (21 + cost_->window);
     // A single-window capture uses 0 instead of 1. The dual-window
     // capture uses 1 then 2, leaving bits 30 and 31 available.
     if (cost_->window <= 2) mask |= plainShapes << (cost_->window == 2 ? 27 : 24);
@@ -1023,12 +971,6 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                      unsigned(m.spanLength), unsigned(m.spanApplied));
             emit(line);
         }
-        if (m.auxTiles) {
-            snprintf(line, sizeof(line), "frP: aux q=%u p=%zu write=%x read=%x discard=%x drop=%x tiles=%u->%u!",
-                     fence_, i, unsigned(m.auxWrites), unsigned(m.auxReads), unsigned(m.auxDiscard),
-                     unsigned(m.auxDropped), unsigned(m.auxTiles), p.tiles);
-            emit(line);
-        }
         if (p.kind == kPassDraw && p.width == 1080 && p.height == 2400 && m.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
             ((p.draws <= 16 && p.fetches <= 1) || m.plain)) {
             snprintf(line, sizeof(line), "frP: plain q=%u p=%zu n=%u normal=%x fetch=%x blend=%x tex=%x ubwc=%x surf=%x native=%x clip=%x"
@@ -1039,33 +981,6 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                      unsigned(m.firstDraws), unsigned(m.otherDraws));
             emit(line);
         }
-        if (five(i)) {
-            uint64_t z[5];
-            char samples[128] = "-";
-            if (fiveSamples(unsigned(i), z))
-                snprintf(samples, sizeof(samples), "%llu,%llu,%llu,%llu,%llu",
-                         (unsigned long long)z[0], (unsigned long long)z[1], (unsigned long long)z[2],
-                         (unsigned long long)z[3], (unsigned long long)z[4]);
-            else if (m.fiveSampled) samples[0] = '?';
-            char marks[24] = "-";
-            uint32_t loads, stores;
-            if (fiveTileMasks(unsigned(i), loads, stores)) snprintf(marks, sizeof(marks), "%x/%x", loads, stores);
-            else if (m.fiveTiles) marks[0] = '?';
-            const auto* a = m.fiveArea;
-            const auto* b = m.fiveBlend;
-            snprintf(line, sizeof(line), "frP: five q=%u p=%zu changed=%u ok=%x/%u clear=%x order=%x sync=%x wfi=%u/%u lsbits=%s "
-                     "b=%x,%x,%x,%x,%x px=%u,%u,%u,%u,%u z=%s!", fence_, i, unsigned(m.fiveChanged),
-                     unsigned(m.fiveEligible), unsigned(m.fiveMatched), m.fiveClears,
-                     p.tiles ? m.fiveOrder : 0u, m.fiveSync, m.outerIdle, m.bodyIdle, marks,
-                     b[0], b[1], b[2], b[3], b[4], a[0], a[1], a[2], a[3], a[4], samples);
-            emit(line);
-        }
-    }
-    if (shortSeen) {
-        char line[160];
-        snprintf(line, sizeof(line), "frP: short q=%u seen=%u trial=%u fused=%u tiles=%u mrt=%x veto=%x clean=%u!",
-                 fence_, shortSeen, attempted, fused, tiles, mrt, veto, saved2D);
-        emit(line);
     }
     return true;
 }
@@ -1124,7 +1039,6 @@ CommandBuffer::~CommandBuffer() {
     if (finished_ && owner_ != nullptr) {
         queue_.giveBuffer(std::move(profileStamps_));
         queue_.giveBuffer(std::move(drawStamps_));
-        if (fiveSamples_) queue_.giveBuffer(std::move(fiveSamples_));
     }
     // the record of its last pass, with its streams' memory, for the next command buffer's first pass (render.cpp)
     if (sparePass_ != nullptr) sparepass::give(sparePass_.release(), [](void* p) { delete static_cast<OpenPass*>(p); });

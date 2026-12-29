@@ -642,7 +642,7 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
 inline constexpr uint32_t kGmemClearDepthBit = 8, kGmemClearStencilBit = 9;
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear = 0, const uint32_t (*clearWords)[4] = nullptr,
-                uint64_t vsc = 0, uint32_t resolve = 0, uint64_t tileMarks = 0);
+                uint64_t vsc = 0, uint32_t resolve = 0);
 // the visibility streams' memory a binned GMEM pass needs: each pipe's draw stream and its size word, each pipe's
 // primitive stream
 constexpr uint32_t kVscDrawPitch = 0x4000, kVscPrimPitch = 0x20000;

@@ -42,6 +42,7 @@
 #include "fixtures/tri_flat_vs_air.hpp"
 #include <chrono>
 
+#include "submit_capture.hpp"
 #include "test.hpp"
 
 using namespace arcturus::engine;
@@ -53,8 +54,8 @@ extern std::atomic<uint64_t> builtBy[8], staticOverlap;   // (render.cpp: the st
 
 namespace {
 struct Rig {
-    Rig() {
-        auto f = std::make_unique<FakeGpu>();
+    explicit Rig(FILE* capture = nullptr) {
+        std::unique_ptr<FakeGpu> f = capture ? std::make_unique<Capture>(capture) : std::make_unique<FakeGpu>();
         fake = f.get();
         gpu = std::make_unique<Gpu>(std::move(f));
         std::string why;
@@ -9834,7 +9835,7 @@ TEST(plain_gmem_samples_the_first_tiled_shape_in_each_window) {
                     auto emit = [](const char* s) { lines.emplace_back(s); };
                     CHECK_EQ(cb->logFrameMap(emit,seen),!light);
                     CHECK(!cb->logFrameMap(emit,seen));
-                    CHECK_EQ(lines.size(),light ? 0u : n == 5 ? 3u : 2u);
+                    CHECK_EQ(lines.size(),light ? 0u : 2u);
                     if (lines.size() >= 2) {
                         CHECK(has(lines[0],"route=G"));
                         CHECK(has(lines[1],"frP: plain "));
@@ -9846,14 +9847,22 @@ TEST(plain_gmem_samples_the_first_tiled_shape_in_each_window) {
     }
 }
 
-// A heavy predecessor can leave a short pass in tiles. Change only the
-// native five-draw match. The optional sample probes must bracket the
-// exact five draws and never consume a value before fence completion.
-TEST(five_pass_matches_loaded_colour_and_samples_the_sysmem_replay) {
+// Optional binary capture across all eight cases, for comparing revisions.
+static FILE* nativeCapture() {
+    const char* path = std::getenv("ARCTURUS_NATIVE_CAPTURE");
+    if (!path || !*path) return nullptr;
+    static std::unique_ptr<FILE, int (*)(FILE*)> file(std::fopen(path, "wb"), std::fclose);
+    CHECK(file != nullptr);
+    return file.get();
+}
+
+// A pass with a heavy predecessor should retain all five draws in tiles.
+// A light predecessor selects sysmem. Check the entire surface on both paths.
+TEST(native_default_load_and_store_follow_history) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
     constexpr uint32_t W = 1080, H = 2400;
-    for (unsigned mode = 0; mode < 4; ++mode) {
-        Rig r;
+    for (bool light : {false, true}) {
+        Rig r(nativeCapture());
         auto a = target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
         auto aux = target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kRGBA16Float);
         RenderPass pass;
@@ -9864,7 +9873,7 @@ TEST(five_pass_matches_loaded_colour_and_samples_the_sysmem_replay) {
         pass.more[0].load = LoadAction::kDontCare;
         pass.more[0].store = StoreAction::kDontCare;
         const uint64_t key = render::tuneKeyOf(pass);
-        r.queue->noteDraws(key,0,mode == 3 ? 2 : 90);
+        r.queue->noteDraws(key,0,light ? 2 : 90);
         r.queue->noteTouched(key,0,1);
         r.fake->setVscVisible(~0u);
         const auto bytes = a->bytesPerRow() * H;
@@ -9883,10 +9892,8 @@ TEST(five_pass_matches_loaded_colour_and_samples_the_sysmem_replay) {
         auto cb = r.queue->commandBuffer();
         cb->setGmemOff(0x04000280u);
         cb->setGmemBinning(true);
-        cb->setGmemNative(true);
         cb->setGmemMinDraws(32);
         cb->setGmemTuned(true);
-        cb->setGmemFive(mode == 3 ? 2 : mode);
         cb->enableSubmitCost(2);
         cb->setProfile(true);
         Program flat = flatProgram();
@@ -9905,155 +9912,35 @@ TEST(five_pass_matches_loaded_colour_and_samples_the_sysmem_replay) {
                     p[0]+=37; p[1]^=78; p[2]+=3; p[3]=255;
                 }
         }
-        uint64_t z[5] = {};
-        CHECK(!cb->fiveSamples(0,z));
         cb->commit();
         cb->waitUntilCompleted();
         CHECK(cb->status() == CommandBuffer::kCompleted);
         CHECK_EQ(r.fake->stats().faults, 0u);
-        CHECK_EQ(cb->counts().tiles, mode ? 0u : 10u);
+        CHECK_EQ(cb->counts().tiles, light ? 0u : 10u);
         CHECK_EQ(cb->counts().draws, 5u);
         CHECK(!memcmp(expected.data(),pixels,bytes));
         CHECK_EQ(r.queue->lastDraws(key,0),5u);
-        const auto& m = cb->submitCost()->passes[0];
-        CHECK_EQ(m.fiveChanged,mode == 1 || mode == 2);
-        CHECK_EQ(m.fiveMatched,mode != 0);
-        if (mode == 1 || mode == 2) {
-            const auto times = cb->passTimes();
-            CHECK_EQ(times.size(),1u);
-            if (!times.empty()) CHECK_EQ(times[0].tuneKey,0u);
-        }
-        CHECK_EQ(m.fiveEligible,mode ? 31u : 0u);
-        CHECK_EQ(m.fiveSampled,mode >= 2);
-        CHECK_EQ(m.fiveArea[0],W*H);
-        CHECK_EQ(m.fiveArea[1],300u*213u);
-        CHECK_EQ(m.fiveArea[4],1u);
-        CHECK_EQ(m.fiveBlend[1], (1u<<30) | (15u<<26) | (1u<<15) | (5u<<10) | (1u<<5) | 5u);
-        CHECK_EQ(m.tileStore,mode ? 0u : 1u);
-        CHECK_EQ(m.tileLoad,mode ? 0u : 1u);
-        CHECK_EQ(cb->fiveSamples(0,z), mode >= 2);
-        if (mode >= 2) for (uint64_t v : z) CHECK_EQ(v,6u); // fake RB counts indices
-        CHECK(!cb->fiveSamples(1,z));
-        static std::vector<std::string> lines;
-        lines.clear();
-        auto emit = [](const char* l) { lines.emplace_back(l); };
-        std::atomic<unsigned> seen{0x3ffff};
-        CHECK(cb->logFrameMap(emit,seen));
-        CHECK(!cb->logFrameMap(emit,seen));
-        CHECK_EQ(lines.size(),3u);
-        if (lines.size() == 3) {
-            CHECK(lines[2].find("frP: five ") == 0);
-            CHECK(lines[2].find(mode ? "order=0 " : "order=1f ") != std::string::npos);
-            CHECK(lines[2].find(mode >= 2 ? "z=6,6,6,6,6!" : "z=-!") != std::string::npos);
-        }
     }
 }
 
-TEST(five_pass_never_demotes_four_six_fetch_texture_alias_or_partial_draws) {
-    if (ARCTURUS_ENGINE_CHIP != 650) return;
-    Rig r;
-    auto a = target(r,1080,2400,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
-    auto b = target(r,32,32,kTextureUsageRead,PixelFormat::kBGRA8Unorm);
-    RenderPass pass;
-    pass.color0 = a.get();
-    pass.load = LoadAction::kLoad;
-    pass.store = StoreAction::kStore;
-    const Program fb{kernels::tri_flat_vs_air,kernels::tri_fb_fs_air,Linkage{},"five_fetch"};
-    const auto flat = flatProgram(), tx = texProgram();
-    Sampler sampler = nearestClamp();
-    for (unsigned mode = 0; mode < 8; ++mode) {
-        r.queue->noteDraws(render::tuneKeyOf(pass),0,90);
-        auto cb = r.queue->commandBuffer();
-        cb->setGmemOff(0x04000280u);
-        cb->setGmemBinning(true);
-        cb->setGmemMinDraws(32);
-        cb->setGmemFive(2);
-        cb->setGmemScroll(mode == 6);
-        cb->enableSubmitCost(2);
-        cb->setProfile(true);
-        const unsigned n = mode == 0 ? 4 : mode == 1 ? 6 : 5;
-        for (unsigned i = 0; i < n; ++i) {
-            Draw d = wholeDraw(6,1080,2400);
-            if (mode == 5) d.scissor = Scissor{40,20,60,21};
-            Bindings vs,fs;
-            if (mode == 4 && i == 4) vs.buffers.push_back({a->buffer().get(),0});
-            const bool texture = mode == 3 && i == 4;
-            if (texture) { fs.textures = {b.get()}; fs.samplers = {&sampler}; }
-            if (mode == 7 && i == 2) fs.textures = {b.get()};
-            CHECK(cb->draw(texture ? tx : mode == 2 && i == 4 ? fb : flat,pass,d,vs,fs));
-        }
-        cb->commit();
-        cb->waitUntilCompleted();
-        CHECK(cb->status() == CommandBuffer::kCompleted);
-        CHECK_EQ(r.fake->stats().faults, 0u);
-        CHECK(cb->counts().tiles > 0);
-        CHECK_EQ(cb->counts().draws,n);
-        const auto& m = cb->submitCost()->passes[0];
-        CHECK(!m.fiveChanged && !m.fiveSampled);
-    }
-}
-
-TEST(five_pass_tile_markers_follow_conditional_blits_including_an_empty_screen) {
-    if (ARCTURUS_ENGINE_CHIP != 650) return;
-    for (unsigned visible = 0; visible < 2; ++visible) {
-        Rig r;
-        auto a = target(r,1080,2400,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
-        RenderPass pass;
-        pass.color0 = a.get();
-        pass.load = LoadAction::kLoad;
-        pass.store = StoreAction::kStore;
-        r.queue->noteDraws(render::tuneKeyOf(pass),0,90);
-        r.fake->setVscVisible(visible ? ~0u : 0u);
-        auto cb = r.queue->commandBuffer();
-        cb->setGmemOff(0x04000280u);
-        cb->setGmemBinning(true);
-        cb->setGmemMinDraws(32);
-        cb->setGmemFive(3);
-        cb->enableSubmitCost(2);
-        cb->setProfile(true);
-        const auto flat = flatProgram();
-        for (unsigned i = 0; i < 5; ++i) CHECK(cb->draw(flat,pass,wholeDraw(6,1080,2400),{},{}));
-        uint32_t loads = 0, stores = 0;
-        CHECK(!cb->fiveTileMasks(0,loads,stores));
-        cb->commit();
-        cb->waitUntilCompleted();
-        CHECK(cb->status() == CommandBuffer::kCompleted);
-        CHECK_EQ(r.fake->stats().faults,0u);
-        CHECK_EQ(cb->counts().tiles,10u);
-        CHECK_EQ(r.fake->stats().tileLoads,visible ? 10u : 0u);
-        CHECK_EQ(r.fake->stats().tileStores,visible ? 10u : 0u);
-        CHECK_EQ(r.fake->stats().tileClears,0u);
-        CHECK(cb->fiveTileMasks(0,loads,stores));
-        CHECK_EQ(loads,visible ? 0x3ffu : 0u);
-        CHECK_EQ(stores,loads);
-        CHECK(!cb->fiveTileMasks(1,loads,stores));
-        const auto& m = cb->submitCost()->passes[0];
-        CHECK(m.fiveTiles && !m.fiveChanged && !m.fiveSampled);
-        CHECK(m.outerIdle >= 10u);
-    }
-}
-
-// A complete 114/86 pass. Only the final draw decides whether the value
-// written to the second output has a consumer. The row function models
-// the primary result, not the fragment program or the invisible output.
-TEST(aux96_only_discards_unobserved_outputs_in_the_final_tile_stream) {
+// Even if a secondary output is discarded, the last fragment may read it.
+TEST(native_default_feedback_keeps_the_whole_tile_layout) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
     constexpr unsigned W = 1080, H = 2400;
-    for (unsigned mode = 0; mode < 10; ++mode) {
-        Rig r;
+    for (bool lateRead : {false, true}) {
+        Rig r(nativeCapture());
         auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
         auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
         RenderPass pass;
         pass.color0 = a.get();
         pass.more[0].texture = b.get();
-        if (mode != 2) pass.more[1].texture = c.get();
-        pass.more[0].store = mode == 4 ? StoreAction::kStore : StoreAction::kDontCare;
+        pass.more[1].texture = c.get();
+        pass.more[0].store = StoreAction::kDontCare;
         pass.more[1].store = StoreAction::kDontCare;
-        pass.more[0].load = mode == 5 ? LoadAction::kClear : mode == 2 ? LoadAction::kLoad : LoadAction::kDontCare;
+        pass.more[0].load = LoadAction::kDontCare;
         pass.more[1].load = LoadAction::kDontCare;
         Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "aux_primary"};
         Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "aux_pair"};
-        if (mode == 9) mrt.fs.fbRead = 1; // unspecified slot, no proof of the read set
         const auto bytes = a->bytesPerRow() * H;
         auto* pixels = static_cast<uint8_t*>(a->contents());
         CHECK(pixels && bytes <= a->buffer()->length());
@@ -10065,179 +9952,93 @@ TEST(aux96_only_discards_unobserved_outputs_in_the_final_tile_stream) {
         }, true, true);
         auto cb = r.queue->commandBuffer();
         cb->setGmemMinDraws(32);
-        cb->setGmemOff(mode == 6 ? 0x280u : 0x04000280u);
-        cb->setGmemBinning(mode != 2);
-        cb->setGmemAux(mode != 0);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemBinning(true);
         cb->enableSubmitCost(2);
         cb->setProfile(true);
-        const unsigned n = mode == 7 ? 59 : 114;
+        const unsigned n = 114;
         for (unsigned i = 0; i < n; ++i) {
             Draw d = wholeDraw(6, W, H);
             const Scissor s = i ? Scissor{(i*67)%913, (i*43)%2221, 167, 179} : Scissor{0,0,W,H};
             d.scissor = s;
-            const bool late = mode == 3 && i+1 == n;
+            const bool late = lateRead && i+1 == n;
             if (late) fb.fs.k.textures[0].fbTarget = 2;
-            CHECK(cb->draw((i < (mode == 8 ? 56u : n - 28) || late) ? fb : mrt, pass, d, {}, {}));
+            CHECK(cb->draw((i < (n - 28) || late) ? fb : mrt, pass, d, {}, {}));
             for (unsigned y = s.y; y < s.y+s.height; ++y)
                 for (unsigned x = s.x; x < s.x+s.width; ++x) expected[y*a->bytesPerRow()+x*4+1] += 13;
         }
         cb->commit();
         cb->waitUntilCompleted();
         const auto stats = r.fake->stats();
-        const auto& m = cb->submitCost()->passes[0];
-        const bool changed = mode == 1 || mode == 2;
         CHECK(cb->status() == CommandBuffer::kCompleted);
         CHECK_EQ(stats.faults, 0u);
-        if (stats.faults) std::printf("aux96 mode %u %s\n",mode,stats.lastFault.c_str());
-        // This auxiliary Clear is encoded in sysmem, even with the trial on.
-        CHECK_EQ(cb->counts().gmemPasses, mode == 5 ? 0u : 1u);
-        CHECK_EQ(cb->counts().tiles, changed ? 10u : mode == 5 ? 0u : 44u);
-        CHECK_EQ(unsigned(m.auxDropped), changed ? 2u : 0u);
-        if (mode != 3) CHECK_EQ(stats.lastDraw.mrtCount, changed ? 1u : 2u);
-        if (mode == 3) CHECK_EQ(unsigned(m.auxReads), 3u);
-        if (mode == 1) {
-            static bool found;
-            found = false;
-            std::atomic<unsigned> seen{0};
-            CHECK(cb->logFrameMap([](const char* line) {
-                if (std::strstr(line, "frP: aux q=") &&
-                    std::strstr(line, "p=0 write=3 read=1 discard=6 drop=2 tiles=44->10!")) found = true;
-            }, seen));
-            CHECK(found);
-        }
-        if (changed) {
-            CHECK_EQ(m.tileLoad,1u);
-            CHECK_EQ(m.tileStore,1u);
-            CHECK_EQ(stats.tileStores,10u);
-        }
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(cb->counts().tiles, 44u);
+        if (!lateRead) CHECK_EQ(stats.lastDraw.mrtCount, 2u);
         CHECK(std::memcmp(expected.data(), pixels, bytes) == 0);
     }
 }
 
-// Same clipped row effect on both paths. Clear must cover the entire image,
-// including skipped rows, and the subsequent reader needs the stored result.
-TEST(short_mask_fuses_the_fill_and_draw_and_preserves_every_half_lane) {
+// A one-draw clipped mask must still clear every pixel outside its scissor.
+TEST(native_default_clipped_clear_stays_in_sysmem) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
     constexpr uint32_t W = 320, H = 320;
     for (bool warm : {false, true}) for (bool aux : {false, true}) {
-        std::vector<uint8_t> reference;
-        for (bool enabled : {false, true}) {
-            Rig r;
-            auto a = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
-            auto b = target(r, W, H, kTextureUsageRenderTarget, PixelFormat::kRG32Float);
-            RenderPass p;
-            p.color0 = a.get();
-            p.load = LoadAction::kClear;
-            p.clearColor[0] = 0.25;
-            p.clearColor[3] = 1.0;
-            if (aux) {
-                p.more[0].texture = b.get();
-                p.more[0].load = LoadAction::kDontCare;
-                p.more[0].store = StoreAction::kDontCare;
-            }
-            if (warm) r.queue->noteDraws(render::tuneKeyOf(p), 0, 1);
-            r.fake->setVscVisible(~0u);
-            const auto bytes = a->bytesPerRow() * H;
-            auto* out = static_cast<uint8_t*>(a->contents());
-            CHECK(out && bytes <= a->buffer()->length());
-            if (!out || bytes > a->buffer()->length()) return;
-            memset(out, 0xad, bytes);
-            r.fake->setTestShadeRow([](uint8_t* row, uint32_t n, bool) {
-                for (; n; --n, row += 8) { row[1] ^= 1; row[3] = 0x38; }
-            }, true, true, true);
-            auto cb = r.queue->commandBuffer();
-            cb->setGmemOff(0x04000280u);
-            cb->setGmemBinning(aux);
-            cb->setGmemMinDraws(32);
-            cb->setGmemShort(enabled);
-            cb->setGmemTuned(true);
-            cb->setProfile(true);
-            cb->enableSubmitCost(2);
-            Draw d = wholeDraw(6,W,H);
-            d.scissor = Scissor{17,5,297,251};
-            CHECK(cb->draw(flatProgram(), p, d, {}, {}));
-            cb->commit();
-            cb->waitUntilCompleted();
-            CHECK(cb->status() == CommandBuffer::kCompleted);
-            const auto stats = r.fake->stats();
-            CHECK_EQ(stats.faults, 0u);
-            const auto& m = cb->submitCost()->passes[0];
-            CHECK_EQ(cb->counts().gmemPasses, enabled ? 1u : 0u);
-            CHECK_EQ(stats.fills, enabled ? 0u : 1u);
-            CHECK_EQ(m.tileLoad, 0u);
-            CHECK_EQ(m.tileStore, enabled ? 1u : 0u);
-            CHECK_EQ(unsigned(m.shortReason), enabled ? 3u : 0u);
-            // One tile and one draw: no visibility stream can save an
-            // invocation, even when the queue has enabled binning.
-            CHECK_EQ(stats.binningPasses, 0u);
-            CHECK_EQ(stats.binnedDraws, 0u);
-            CHECK_EQ(stats.draws, 1u);
-            CHECK_EQ(stats.tileClears, cb->counts().tiles);
-            CHECK_EQ(stats.tileStores, cb->counts().tiles);
-            const uint8_t lo[8] = {0,0x34,0,0,0,0,0,0x3c};
-            const uint8_t hi[8] = {0,0x35,0,0x38,0,0,0,0x3c};
-            size_t bad = 0;
-            for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
-                bool inside = x >= 17 && x < 314 && y >= 5 && y < 256;
-                bad += std::memcmp(out + y*a->bytesPerRow() + x*8, inside ? hi : lo, 8) != 0;
-            }
-            CHECK_EQ(bad, size_t(0));
-            if (!enabled) reference.assign(out, out + bytes);
-            else {
-                CHECK(std::memcmp(out, reference.data(), bytes) == 0);
-                static bool found;
-                found = false;
-                std::atomic<unsigned> seen{0};
-                CHECK(cb->logFrameMap([](const char* line) {
-                    if (std::strstr(line, "frP: short q=") && std::strstr(line, "seen=1 trial=1 fused=1 ") &&
-                        std::strstr(line, " clean=1!")) found = true;
-                }, seen));
-                CHECK(found);
-            }
-        }
-    }
-}
-
-TEST(short_mask_keeps_sysmem_for_a_second_draw_or_an_unproven_attachment) {
-    if (ARCTURUS_ENGINE_CHIP != 650) return;
-    enum Mode { another, read, extraClear, extraStore, extraAlias, cap, policy, load };
-    constexpr uint32_t W = 320, H = 320;
-    for (bool warm : {false, true}) for (Mode mode : {another, read, extraClear, extraStore, extraAlias, cap, policy, load}) {
-        Rig r;
+        Rig r(nativeCapture());
         auto a = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
-        auto b = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRG32Float);
+        auto b = target(r, W, H, kTextureUsageRenderTarget, PixelFormat::kRG32Float);
         RenderPass p;
         p.color0 = a.get();
-        p.load = mode == load ? LoadAction::kLoad : LoadAction::kClear;
-        if (mode >= extraClear && mode <= cap) {
-            p.more[0].texture = mode == extraAlias ? a.get() : b.get();
-            p.more[0].load = mode == extraClear ? LoadAction::kClear : LoadAction::kDontCare;
-            p.more[0].store = mode == extraStore ? StoreAction::kStore : StoreAction::kDontCare;
+        p.load = LoadAction::kClear;
+        p.clearColor[0] = 0.25;
+        p.clearColor[3] = 1.0;
+        if (aux) {
+            p.more[0].texture = b.get();
+            p.more[0].load = LoadAction::kDontCare;
+            p.more[0].store = StoreAction::kDontCare;
         }
         if (warm) r.queue->noteDraws(render::tuneKeyOf(p), 0, 1);
+        r.fake->setVscVisible(~0u);
+        const auto bytes = a->bytesPerRow() * H;
+        auto* out = static_cast<uint8_t*>(a->contents());
+        CHECK(out && bytes <= a->buffer()->length());
+        if (!out || bytes > a->buffer()->length()) return;
+        memset(out, 0xad, bytes);
+        r.fake->setTestShadeRow([](uint8_t* row, uint32_t n, bool) {
+            for (; n; --n, row += 8) { row[1] ^= 1; row[3] = 0x38; }
+        }, true, true, true);
         auto cb = r.queue->commandBuffer();
-        cb->setGmemOff(mode == policy ? 0x04000200u : 0x04000280u);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemBinning(aux);
         cb->setGmemMinDraws(32);
-        if (mode == cap) cb->setGmemMaxTiles(1);
-        cb->setGmemShort(true);
         cb->setGmemTuned(true);
         cb->setProfile(true);
         cb->enableSubmitCost(2);
-        Bindings fs;
-        if (mode == read) fs.textures = {b.get()};
-        CHECK(cb->draw(flatProgram(), p, wholeDraw(6,W,H), {}, fs));
-        if (mode == another) {
-            p.load = LoadAction::kLoad;
-            CHECK(cb->draw(flatProgram(), p, wholeDraw(6,W,H), {}, {}));
-        }
+        Draw d = wholeDraw(6,W,H);
+        d.scissor = Scissor{17,5,297,251};
+        CHECK(cb->draw(flatProgram(), p, d, {}, {}));
         cb->commit();
         cb->waitUntilCompleted();
         CHECK(cb->status() == CommandBuffer::kCompleted);
-        CHECK_EQ(r.fake->stats().faults, 0u);
+        const auto stats = r.fake->stats();
+        CHECK_EQ(stats.faults, 0u);
+        const auto& m = cb->submitCost()->passes[0];
         CHECK_EQ(cb->counts().gmemPasses, 0u);
-        CHECK(cb->submitCost()->passes[0].shortReason != 3);
-        if (mode == extraStore) CHECK(cb->submitCost()->passes[0].shortVeto & 1u);
-        if (mode == extraClear) CHECK(cb->submitCost()->passes[0].shortVeto & 2u);
-        CHECK_EQ(r.fake->stats().fills, mode == load ? 0u : mode == extraClear ? 2u : 1u);
+        CHECK_EQ(stats.fills, 1u);
+        CHECK_EQ(m.tileLoad, 0u);
+        CHECK_EQ(m.tileStore, 0u);
+        CHECK_EQ(stats.binningPasses, 0u);
+        CHECK_EQ(stats.binnedDraws, 0u);
+        CHECK_EQ(stats.draws, 1u);
+        CHECK_EQ(stats.tileClears, cb->counts().tiles);
+        CHECK_EQ(stats.tileStores, cb->counts().tiles);
+        const uint8_t lo[8] = {0,0x34,0,0,0,0,0,0x3c};
+        const uint8_t hi[8] = {0,0x35,0,0x38,0,0,0,0x3c};
+        size_t bad = 0;
+        for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x) {
+            bool inside = x >= 17 && x < 314 && y >= 5 && y < 256;
+            bad += std::memcmp(out + y*a->bytesPerRow() + x*8, inside ? hi : lo, 8) != 0;
+        }
+        CHECK_EQ(bad, size_t(0));
     }
 }
