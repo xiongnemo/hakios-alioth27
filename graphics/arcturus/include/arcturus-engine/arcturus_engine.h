@@ -751,6 +751,9 @@ unsigned arcturus_engine_override_registers(const char *text);
 void arcturus_engine_set_fs_prefetch(int on);
 /* 0: no wait for idle round a framebuffer fetch in tiles (render::tileWaits); before any command buffer is made */
 void arcturus_engine_set_tile_waits(int on);
+/* 1: a fragment stage that reads its position's x and y alone asks for no barycentric (render::fragCoordAlone); before
+ * any command buffer is made */
+void arcturus_engine_set_frag_coord(int on);
 /* a measuring program's record of its own command buffers, a line at a time (engine::streamDump); NULL: none */
 void arcturus_engine_set_stream_dump(void (*emit)(const char *line));
 int arcturus_engine_cb_perf_counters(arcturus_engine_cb *cb, char *out, unsigned cap);

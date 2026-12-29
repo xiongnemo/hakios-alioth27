@@ -563,6 +563,12 @@ inline bool vendorPrefetchCntl = false;
 // There a wait for idle before a pass's draws left the fragment stage running one wave at a time, a third of its speed,
 // for the rest of the tile. The whole process's, set before its first command buffer.
 inline bool tileWaits = true;
+// arcturus_engine_set_frag_coord(1): a fragment stage that reads its position's x and y alone, as every framebuffer fetch
+// here does, gets those two and no barycentric with them: GRAS_CNTL and RB_RENDER_CONTROL0 0xc0, what the vendor's driver
+// writes on the A650 (its own command stream, 2026-12-30), where Mesa adds IJ_LINEAR_PIXEL ("size") to any read of the
+// position (fd6_program.cc need_size, tu_shader.cc). With it a fetch in raster order ran one wave at a time: a layer of
+// 1080 x 2400 took 559 us, without it 182 (the vendor's 256). z, w or the facing still get it.
+inline bool fragCoordAlone = false;
 
 struct GmemPlan {
     // Where in GMEM each colour attachment's bin lies (RB_MRT's BASE_GMEM) and how much room it has there: GMEM below

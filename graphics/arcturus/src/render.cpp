@@ -2278,7 +2278,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // VPC_VAR_DISABLE[0..3] = ~varmask; VPC_CNTL_0 with NUMNONPOSVAR = total_in
     const bool perSamp = fs.perSamp != 0;
     const a6xx_fragcoord_sample_mode fragcoordMode = perSamp ? FRAGCOORD_SAMPLE : FRAGCOORD_CENTER;
-    const bool needSize = validReg(fs.faceRegid) || fs.fragcoordCompmask != 0;
+    const bool needSize = validReg(fs.faceRegid) || (fs.fragcoordCompmask & (fragCoordAlone ? ~0x3u : ~0u)) != 0;   // (fragCoordAlone)
     const uint32_t ijbits = ijBits(ij, needSize, perSamp && validReg(ij[IJ_PERSP_CENTER_RHW]));
     if (o.fsInputs) {
         {

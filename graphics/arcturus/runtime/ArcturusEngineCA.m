@@ -4756,6 +4756,14 @@ hm_device_policy(uint32_t chip)
 		if (hm_linkfc_on) hm_print("metal-linkfc: enabled limit=%u\n", (unsigned)HM_LINKFC_LIMIT);
 		/* The compiler generation depends on the array lowering mode.
 		 * Set it once using the kernel's chip ID, before pruning or warming. */
+		/* metal_frag_coord=NAME, or 1 for every process: the position's x and y without a barycentric, as the vendor's
+		 * driver asks for them. Off by default. */
+		char coord[64] = "";
+		if (chip == 0x06050002u && hm_boot_arg_value("metal_frag_coord=", coord, sizeof(coord)) &&
+		    (strcmp(coord, "1") == 0 || strcmp(coord, name) == 0)) {
+			arcturus_engine_set_frag_coord(1);
+			hm_print("metal-coord: the fragment's x and y alone in %s\n", name);
+		}
 		/* metal_tile_nowait=NAME, or 1 for every process: in tiles only the events the vendor's driver sends round a
 		 * framebuffer fetch, no wait for idle. Off by default. */
 		char nowait[64] = "";
