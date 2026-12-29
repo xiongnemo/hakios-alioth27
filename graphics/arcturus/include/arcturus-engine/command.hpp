@@ -272,9 +272,6 @@ public:
         struct Pass {
             uint64_t sampled = 0;
             uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
-            // Short clear trial. Reason codes are local to this command, no resource identity is exported.
-            uint8_t shortReason = 0, shortAttachments = 0, shortVeto = 0;
-            uint8_t auxWrites = 0, auxReads = 0, auxDiscard = 0, auxDropped = 0, auxTiles = 0;
             uint16_t spanFirst = 0, spanLength = 0, spanEligible = 0, spanApplied = 0;
             uint32_t largestFS = 0, load = 0, store = 0;
             uint32_t blur = 0, downsample = 0, glass = 0;
@@ -283,12 +280,6 @@ public:
             // Draw masks for the first sixteen draws of a short native pass.
             uint16_t plain = 0, fetch = 0, blend = 0, sampledFS = 0, ubwcFS = 0, surfaceFS = 0, fullClip = 0;
             uint16_t nativeFS = 0, firstDraws = 0, otherDraws = 0;
-            // Native five-draw pass. Areas are clip bounds. Only mode 2 measures samples.
-            uint32_t fiveArea[5] = {}, fiveBlend[5] = {};
-            uint32_t fiveOrder = 0, fiveSync = 0, fiveClears = 0;
-            uint32_t outerIdle = 0, bodyIdle = 0;
-            uint8_t fiveEligible = 0;
-            bool fiveMatched = false, fiveChanged = false, fiveSampled = false, fiveTiles = false;
             // Internal identity, never logged. A suballocation or differently
             // shaped view of the same backing store is a different source.
             uint64_t firstOffset = 0;
@@ -297,7 +288,11 @@ public:
                 return firstBuffer == b.firstBuffer && firstOffset == b.firstOffset && firstW == b.firstW &&
                        firstH == b.firstH && firstFormat == b.firstFormat;
             }
-            bool conditional = false, changed = false;
+            bool conditional = false, changed = false, singleChanged = false;
+            // Observed at encoding. Masks describe only colour zero and draws,
+            // never an address or a hash of application data.
+            bool rtCompressed = false, rtSurface = false, rtHost = false;
+            uint16_t singleOK = 0, halfOutput = 0;
         } passes[kMaxProfiled];
         bool overflow = false;
         // First occurrence as the first sampled fragment input, pass index + 1.
@@ -402,12 +397,8 @@ public:
     void setGmemGrid(bool on) { gmemGrid_ = on; }
     void setGmemSpan(bool on) { gmemSpan_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
-    void setGmemShort(bool on) { gmemShort_ = on; }
-    void setGmemAux(bool on) { gmemAux_ = on; }
+    void setGmemSingle(bool on) { gmemSingle_ = on; }
     void setGmemPlain(bool on) { gmemPlain_ = on; }
-    void setGmemFive(unsigned mode) { gmemFive_ = mode <= 3 ? mode : 0; }
-    bool fiveTileMasks(unsigned pass, uint32_t& loads, uint32_t& stores) const;
-    bool fiveSamples(unsigned pass, uint64_t out[5]) const;
     struct ScrollStats {
         unsigned changed = 0, rejected = 0;
         uint64_t strips = 0, compact = 0;
@@ -514,16 +505,10 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
-    bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false;
+    bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;
     bool gmemSpan_ = false;
     ScrollStats scrollStats_;
-    bool gmemShort_ = false;
-    bool gmemAux_ = false;
     bool gmemPlain_ = false;
-    unsigned gmemFive_ = 0;
-    std::shared_ptr<Buffer> fiveSamples_;
-    uint64_t fiveScratch(unsigned p);
-    bool sampleFive(pm4::Stream& sys, unsigned p);
     unsigned gridChanges_ = 0;
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
@@ -656,12 +641,8 @@ private:
         // pieces owned by this command buffer until after its fence.
         struct Pitch { uint8_t* word; uint32_t bpp; };
         std::vector<Pitch> pitches;
-        // Only private draw-state packets, never shared static groups or the sysmem stream.
-        struct OutputEdit { uint8_t* word; uint32_t value; };
-        std::vector<OutputEdit> outputEdits;
-        uint32_t outputRegs = 0;
-        bool shortCandidate = false, shortForced = false;
-        bool canTrimOutputs = false;
+        // The optional sysmem copy may be abandoned as soon as a second fetch arrives.
+        bool single = false, singleExtra = false;
         bool canRefit = false;
         uint64_t strips = 0, compact = 0;   // sum of clipped draw rectangles in each 30-bin grid
         pm4::Stream bodies;
@@ -678,8 +659,6 @@ private:
         // SYS_STREAM (its head included, deduplicated through REGS), the GMEM head held in HEAD_GMEM; closePass takes the
         // one the pass's draws call for, now that they are known
         bool dual = false;
-        size_t fiveStart = 0;
-        bool fiveCandidate = false, fiveExtra = false;  // independent of normal dual-route selection
         uint32_t heavyPeak = 0;    // nonzero when history alone would have selected sysmem
         pm4::Stream sysStream, headGmem;
         uint32_t clears = 0;        // the attachments a GMEM pass clears in its tiles (render::gmemClearWords), and their words

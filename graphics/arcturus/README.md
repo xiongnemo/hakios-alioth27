@@ -506,36 +506,25 @@ Only `mode=1` tracks eligibility. Check `applied=longest` with a nonzero
 count and compare both pass and submission times against the control.
 A zero count gives no timing evidence for the change.
 
-The optional A650 `metal_gmem_short=backboardd` trial folds a separate
-sysmem clear into GMEM for a 320 by 320 RGBA16F target with a single
-untextured draw and a retained primary result. It keeps the complete
-tile clears and stores, even with a partial scissor. In normal operation
-a single tile bypasses the visibility pass for this draw. A second draw,
-a texture, a retained auxiliary attachment or a plan over four tiles
-rules out this promotion. Keep native routing the same in both runs.
-Do not mix this with the other layout trials or fetch blending.
+The A650 compositor trial `metal_gmem_single=backboardd` is off by
+default. Use the automatic GMEM policy. The native policy can be on in
+both arms. Omit other layout trials. The trial keeps a system-memory
+recording of short native BGRA8 passes with a single read of colour zero.
+It can select that recording only for 8 to 11 draws with one fetching
+draw, at most 128 words per fragment program, single sampling, Load and
+Store, full render area and a final ten-tile plan. A second fetch, another
+active attachment or an unsafe binding vetoes the change. The existing
+system-memory feedback ordering, compression and image ownership stay
+intact. The control may already choose system memory.
 
-With `metal_frame_map=backboardd`, pair `frP: short` with the map by
-queue number. `seen` counts matching primary shapes, `trial` the subset
-admitted to dual recording and `fused` the subset submitted in GMEM.
-Check `clean` equals `fused` for no attachment loads and just the primary
-store. `mrt` is the union of attachment masks. A zero hit count gives
-no evidence about GPU time saved.
-
-The optional A650 `metal_gmem_aux=backboardd` trial inspects grouped
-1080×2400 BGRA8 tile passes at close. It requires the standard policy,
-private state groups, 60 or more draws and at least half fetching. It
-can run with `metal_gmem_native=backboardd`. Leave grid, scroll, plain,
-five and fetch blending off. With no secondary read, clear, resolve,
-continuation, alias or retained secondary output, narrow both output
-counts to one and reuse the discarded space for taller bins. The
-primary base, row pitch, programs and ordering stay the same.
-
-Use `metal_frame_map=backboardd` in both runs. Pair `frP: aux` with
-`frP: q=` by fence and pass. The hexadecimal masks describe writes,
-feedback reads, discardable slots and actual removals. Only a nonzero
-`drop` and `tiles=44->10` or `30->10` count as a change. A first draw
-or a store mask alone cannot establish whether later draws use a slot.
+With `metal_frame_map=backboardd` and a cost window, look for
+`frP: single q=… p=… from=10 changed=1!` with `t=0 route=S` for that pass.
+The optional `frP: rt` line records the first output's UBWC, IOSurface and
+host flags, the number of draws with a half colour output and a hex mask
+of the eligible prefix. The `frP: plain` masks describe input bindings.
+Use `tools/pass-preview.py --action return --require single` on a control
+trace before running a pair. A possible match still depends on actual
+bindings. Compare matched passes, CPU encoding time and the whole frame.
 
 The A650 `metal_gmem_plain=backboardd` trial leaves routing unchanged.
 Keep the grid and scroll arguments absent. In the first 16 draws, before
@@ -562,32 +551,6 @@ and masks for this source and any other sources. The ordinal is the first
 pass index plus one using the same first fragment input (buffer, offset,
 size and format), or zero for none. Compare only within a fence. This
 does not detect a second import or prove that pixel contents are unchanged.
-
-The off-by-default `metal_gmem_five=backboardd` trial chooses sysmem at
-pass close for five replayable, untextured native BGRA8 draws. It requires
-load/store, a full-window clip union, no clear, only attachment zero
-written, at most 32 fragment words per draw and no framebuffer reads.
-The compositor may record both routes for the candidate prefix. Only
-one runs. Keep the native routing switch the same across the pair and
-omit the grid, scroll, plain, fetch-blend and policy overrides.
-
-In a frame-map window pair `frP: five` with `frP: q=` by fence and pass.
-`changed=1` on the five line means this trial actually switched the pass.
-`px` gives per-draw clip areas, `b` the Metal blend states in hex (enabled
-bit 30, write mask bits 29..26, RGB and alpha operations at 23 and 20,
-then source and destination factors for RGB and alpha at 15, 10, 5 and 0).
-`order` and `sync` are masks for overlap ordering and program-change waits.
-`wfi` counts encoded idle waits in the outer stream and one tile draw
-body. Do not interpret them as elapsed time.
-
-For separate diagnostics use one of these values instead. With
-`metal_gmem_five=backboardd:samples` the eligible sysmem recording
-adds six RB snapshots. `z` shows the five consecutive differences after
-fence completion, including overdraw. With
-`metal_gmem_five=backboardd:tiles` the original ten-tile route records
-which conditional loads and stores of colour zero were issued. `lsbits`
-gives those two masks in row-major order. A dash means unmeasured and
-a question mark means incomplete. Exclude both diagnostics from timing.
 
 Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
 `cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.

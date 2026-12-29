@@ -298,19 +298,14 @@ late selection of one run in 30 tiles, attachment aliases and ordering
 across skipped draws. They compare the model's clipped rows and registers.
 Physical cache coherence and the effect on cadence need a device run.
 
-The two `aux96_` cases in `graphics/arcturus/validation/fp32_probe_test.cpp`
-and `graphics/arcturus/validation/render_test.cpp` check the compositor
-gate and complete tile replay. A late feedback read, an unidentified
-read slot, a clear or a store must preserve the original path. The
-row fixture checks primary bytes including padding. Hardware output
-and the frequency of eligible passes still need a device run.
-
-The four `five_pass` cases in the existing Mesa suites
-`graphics/arcturus/validation/fp32_probe_test.cpp` and
-`graphics/arcturus/validation/render_test.cpp` cover routing, matching
-and rejected shapes, clipped model rows, post-fence sample deltas and
-conditional tile markers. The host's sample counter counts indices.
-Only the device can establish coverage and timing.
+The three `native_default_` tests in `graphics/arcturus/validation/render_test.cpp`
+exercise eight A650 submissions. They check BGRA loads and stores with both
+light and heavy history, the complete tile layout with a late MRT read,
+and the clear outside a clipped RGBA16F draw. Set `ARCTURUS_NATIVE_CAPTURE`
+to a file path to save each submission before execution, including its
+command and BO tables and all referenced buffer bytes. Compare captures
+from the same synthetic inputs across revisions, just as for
+`ARCTURUS_DRAW_CAPTURE` in the draw timing tests.
 
 The existing Mesa suites in `graphics/arcturus/validation/fp32_probe_test.cpp`
 and `graphics/arcturus/validation/render_test.cpp` run the four `plain_gmem`
@@ -672,8 +667,9 @@ Run the synthetic tests and preview a single experimental policy from the
 repository root. Keep captures outside the checkout.
 
     python3 -IB graphics/arcturus/tools/pass_preview_test.py
-    python3 -IB graphics/arcturus/tools/pass-preview.py --detail --action return --require aux "$private/run.log"
+    python3 -IB graphics/arcturus/tools/pass-preview.py --detail --action return --require plain "$private/run.log"
 
+The reader also accepts historical diagnostic records for retired trials.
 Each input is one final log with its optional adjacent .live file. Only
 complete, non-conflicting frP tables count. Unobserved per-draw checks
 remain unknown. Times are ceilings assuming free passes, never additive

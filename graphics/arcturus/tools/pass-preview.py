@@ -15,13 +15,13 @@ from pathlib import Path
 import re
 import sys
 
-FLAGS = ('plain', 'five', 'aux', 'short', 'span')
+FLAGS = ('plain', 'five', 'aux', 'short', 'span', 'single')
 PASS = re.compile(
     r'frP: q=(\d+) p=(\d+)/(\d+) k=(\d+) (\d+)x(\d+) fmt=(\d+) s=(\d+) d=(\d+) '
     r'f=(\d+) t=(\d+) us=(\d+) fs=(\d+) prev=\d+ src=[a-f0-9]+ in=(\d+)x(\d+)/\d+ '
     r'ls=(\d\d) gm=[a-f0-9]+/[a-f0-9]+ px=(\d+) cond=\d+ changed=\d+ '
     r'fx=\d+/\d+/\d+ route=(.) x=([a-f0-9]+) end=[a-f0-9]+!')
-EXTRA = re.compile(r'frP: (plain|five|aux|span|short) q=(\d+) (?:p=(\d+) )?([^!\n\r]{1,340})!')
+EXTRA = re.compile(r'frP: (plain|five|aux|span|short|single) q=(\d+) (?:p=(\d+) )?([^!\n\r]{1,340})!')
 MARK = re.compile(r'fb-mark: ([A-Za-z0-9_-]+)-(start|end) (\d+)(?=[\r\n])')
 SUB = re.compile(r'tl: Q (\d+) at (\d+): \d+ buffers, \d+ big, \d+ words')
 COST = re.compile(r'ed([UK]): q=(\d+) [^!\r\n]{10,300}!')
@@ -99,6 +99,16 @@ def classify(flag, a, siblings):
         return 'no', 'shape'
     if not d or a['x'] & 6:
         return 'no', 'query-or-write'
+    if flag == 'single':
+        if not (8 <= d <= 11 and f == 1 and a['fs'] <= 128) or a['x'] & 16:
+            return 'no', 'shape-or-alias'
+        if m:
+            if not (m.get('from') == '10' and m.get('changed') == '1' and a['route'] == 'S'):
+                raise ValueError('invalid single route')
+            return 'hit', 'direct-single-fetch'
+        if not tiles or t != 10 or a['px'] != 1088 * 2400:
+            return 'no', 'not-ten-full-tiles'
+        return 'maybe', 'missing-binding-and-attachment-state'
     if flag == 'plain':
         if not tiles or f >= d or (d == 1 and a['fs'] > 128):
             return 'no', 'route-or-fetch'

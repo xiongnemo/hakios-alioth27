@@ -554,3 +554,61 @@ TEST(a_compressed_target_refuses_what_its_layout_cannot_serve) {
     }
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
+
+TEST(single_fetch_keeps_native_ubwc_clear_flags_and_linear_readback) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr unsigned W = 1080, H = 2400;
+    std::vector<uint32_t> reference;
+    for (bool on : {false, true}) {
+        Rig r;
+        std::string why;
+        const auto fmt = PixelFormat::kBGRA8Unorm;
+        auto t = compressed(r,W,H,fmt,&why);
+        if (!t && noMesa(why)) return;
+        CHECK(t);
+        if (!t) return;
+        const uint64_t base = t->buffer()->gpuAddress(), data = t->gpuAddress();
+        CHECK(t->flagAddress() == base && data > base);
+        if (data <= base) return;
+        auto flags = r.fake->memory(base,data-base);
+        CHECK(!flags.empty());
+        for (auto b : flags) if (b) { CHECK(b == 0); break; }
+        auto out = linear(r,W,H,fmt);
+        RenderPass pass;
+        pass.color0 = t.get();
+        pass.load = LoadAction::kClear;
+        pass.store = StoreAction::kStore;
+        pass.clearColor[0] = 1;
+        pass.clearColor[3] = 1;
+        auto first = r.queue->commandBuffer();
+        first->setGmem(false);
+        first->setGmemSingle(on);
+        CHECK(first->draw(flatProgram(),pass,wholeDraw(3,W,H),{},{}));
+        CHECK(run(*first));
+        CHECK_EQ(r.fake->stats().ubwcFills,1u);
+        pass.load = LoadAction::kLoad;
+        r.queue->noteDraws(render::tuneKeyOf(pass),0,90);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemSingle(on);
+        cb->enableSubmitCost(2);
+        cb->setProfile(true);
+        const auto flat = flatProgram(), fb = fbProgram();
+        for (unsigned i=0; i<11; ++i)
+            CHECK(cb->draw(i == 4 ? fb : flat,pass,wholeDraw(6,W,H),{},{}));
+        CHECK(cb->blit(*t,0,whole(*t),*out,0,whole(*out),false));
+        CHECK(run(*cb));
+        CHECK_EQ(cb->counts().tiles,on ? 0u : 10u);
+        if (on) CHECK(cb->submitCost()->passes[0].rtCompressed);
+        const auto stats = r.fake->stats();
+        CHECK_EQ(stats.faults,0u);
+        CHECK_EQ(stats.ubwcLoads,on ? 0u : 10u);
+        CHECK_EQ(stats.ubwcStores,on ? 0u : 10u);
+        std::vector<uint32_t> pixels(W*H);
+        CHECK(out->read(0,0,W,H,pixels.data(),W*4,&why));
+        CHECK_EQ(pixels[0],0xffff0000u);
+        if (on) CHECK(pixels == reference);
+        else reference = std::move(pixels);
+    }
+}

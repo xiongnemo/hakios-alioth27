@@ -3776,10 +3776,7 @@ hm_color_fb_path(const char *arg, const char *name)
 	return HM_FB_AUTO;
 }
 
-static bool hm_gmem_short;
-static bool hm_gmem_aux;
-static bool hm_gmem_span, hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_plain;
-static unsigned hm_gmem_five;
+static bool hm_gmem_span, hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_plain, hm_gmem_single;
 
 static void
 hm_gmem_heavy_completed(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles)
@@ -4637,13 +4634,11 @@ hm_device_policy(uint32_t chip)
 			hm_print("metal-luma: backboardd armed mode=%s\n", hm_luma == HM_LUMA_CHECKED ? "checked" : "probe");
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
-		hm_gmem_short = hm_gmem_short_requested(chip, name, args);
-		hm_gmem_aux = hm_gmem_aux_requested(chip, name, args);
 		hm_gmem_grid = hm_gmem_grid_requested(chip, name, args);
 		hm_gmem_span = hm_gmem_span_requested(chip, name, args);
+		hm_gmem_single = hm_gmem_single_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
 		hm_gmem_plain = hm_gmem_plain_requested(chip, name, args);
-		hm_gmem_five = hm_gmem_five_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
@@ -9559,15 +9554,6 @@ hm_touch_lat_on(void)
 		 */
 		const unsigned bits = hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u);
 		arcturus_engine_cb_set_gmem_off(_cb, bits);
-		if (hm_gmem_short) {
-			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits) &&
-			    (bits & (1u << 26)) && minDraws == 32 && !hm_fetch_blend;
-			static dispatch_once_t reportShort;
-			dispatch_once(&reportShort, ^{
-				hm_print("frP: short startup active=%u native=%u\n", (unsigned)active, (unsigned)hm_gmem_native);
-			});
-			if (active) arcturus_engine_cb_set_gmem_short(_cb, 1);
-		}
 		if (hm_gmem_span) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits) &&
 			    (bits & (1u << 26)) && minDraws == 32 && !hm_fetch_blend;
@@ -9577,23 +9563,6 @@ hm_touch_lat_on(void)
 			});
 			if (active) arcturus_engine_cb_set_gmem_span(_cb, 1);
 		}
-		if (hm_gmem_aux) {
-			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits) &&
-			    (bits & (1u << 26)) && minDraws == 32 && !hm_fetch_blend;
-			static dispatch_once_t reportAux;
-			dispatch_once(&reportAux, ^{
-				hm_print("frP: aux startup active=%u native=%u\n", (unsigned)active, (unsigned)hm_gmem_native);
-			});
-			if (active) arcturus_engine_cb_set_gmem_aux(_cb, 1);
-		}
-		if (hm_gmem_five) {
-			const bool active = hm_gmem_five_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits, minDraws, hm_fetch_blend);
-			static dispatch_once_t reportFive;
-			dispatch_once(&reportFive, ^{
-				hm_print("frP: five startup active=%u mode=%u native=%u\n", (unsigned)active, hm_gmem_five, (unsigned)hm_gmem_native);
-			});
-			if (active) arcturus_engine_cb_set_gmem_five(_cb, hm_gmem_five);
-		}
 		if (hm_gmem_plain) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportPlain;
@@ -9602,13 +9571,14 @@ hm_touch_lat_on(void)
 			});
 			if (active) arcturus_engine_cb_set_gmem_plain(_cb, 1);
 		}
-		if (hm_gmem_grid || hm_gmem_scroll) {
+		if (hm_gmem_grid || hm_gmem_scroll || hm_gmem_single) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportGrid;
 			dispatch_once(&reportGrid, ^{
-				hm_print("%s: startup active=%u native=%u\n", hm_gmem_scroll ? "gmem-scroll" : "gmem-grid",
+				hm_print("%s: startup active=%u native=%u\n", hm_gmem_single ? "frP: single" : hm_gmem_scroll ? "gmem-scroll" : "gmem-grid",
 				    (unsigned)active, (unsigned)hm_gmem_native);
 			});
+			if (active && hm_gmem_single) arcturus_engine_cb_set_gmem_single(_cb, 1);
 			if (active && hm_gmem_grid) arcturus_engine_cb_set_gmem_grid(_cb, 1);
 			if (active && hm_gmem_scroll) arcturus_engine_cb_set_gmem_scroll(_cb, 1);
 		}

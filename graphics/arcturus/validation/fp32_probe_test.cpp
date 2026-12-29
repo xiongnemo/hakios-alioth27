@@ -656,48 +656,6 @@ TEST(plain_gmem_requires_the_compositor_and_excludes_both_layout_trials) {
     }
 }
 
-TEST(five_pass_requires_the_compositor_and_reserves_a_separate_sampling_mode) {
-    const auto trial = [](const char* args) { return hm_gmem_five_requested(0x06050002, "backboardd", args); };
-    const char* yes = "metal_gmem_five=backboardd";
-    CHECK_EQ(trial(yes), 1u);
-    CHECK_EQ(trial("metal_gmem_five=backboardd:samples metal_gmem_native=backboardd"), 2u);
-    CHECK_EQ(trial("metal_gmem_five=backboardd:tiles"), 3u);
-    CHECK(hm_gmem_five_armed("backboardd",true,true,0x04000280u,32,false));
-    CHECK(!hm_gmem_five_armed("backboardd",true,true,0x280u,32,false));
-    CHECK(!hm_gmem_five_armed("backboardd",true,true,0x04000280u,16,false));
-    CHECK(!hm_gmem_five_armed("backboardd",true,true,0x04000280u,32,true));
-    CHECK(!hm_gmem_five_armed("backboardd",true,false,0x04000280u,32,false));
-    CHECK_EQ(hm_gmem_five_requested(0x06030500, "backboardd", yes), 0u);
-    CHECK_EQ(hm_gmem_five_requested(0x06050002, "Other", yes), 0u);
-    for (auto args : {"", "metal_gmem_five=0", "metal_gmem_five=1", "metal_gmem_five=backboardd,Other",
-                      "metal_gmem_five=backboardd:samples2", "metal_gmem_five=backboardd metal_gmem_five=backboardd",
-                      "metal_gmem_five=backboardd metal_gmem_cycle=1", "metal_gmem_five=backboardd metal_gmem_off=0",
-                      "metal_gmem_five=backboardd metal_gmem_draws=32", "metal_gmem_five=backboardd metal_gmem_native=Other",
-                      "metal_gmem_five=backboardd metal_gmem_heavy=backboardd", "metal_gmem_five=backboardd metal_gmem_grid=backboardd",
-                      "metal_gmem_five=backboardd metal_gmem_scroll=backboardd", "metal_gmem_five=backboardd:samples metal_gmem_plain=backboardd"}) {
-        CHECK_EQ(trial(args), 0u);
-        CHECK(!hm_gmem_grid_requested(0x06050002, "backboardd", args));
-        CHECK(!hm_gmem_scroll_requested(0x06050002, "backboardd", args));
-        CHECK(!hm_gmem_plain_requested(0x06050002, "backboardd", args));
-    }
-}
-
-TEST(aux96_process_and_conflict_gate) {
-    auto on = [](const char* a) { return hm_gmem_aux_requested(0x06050002, "backboardd", a); };
-    CHECK(on("metal_gmem_aux=backboardd"));
-    CHECK(on("metal_gmem_native=backboardd metal_gmem_aux=backboardd"));
-    CHECK(!hm_gmem_aux_requested(0x06030500, "backboardd", "metal_gmem_aux=backboardd"));
-    CHECK(!hm_gmem_aux_requested(0x06050002, "Other", "metal_gmem_aux=Other"));
-    for (auto a : {"", "metal_gmem_aux=1", "metal_gmem_aux=0", "metal_gmem_aux=backboardd metal_gmem_plain=backboardd",
-                   "metal_gmem_aux=backboardd metal_gmem_scroll=backboardd", "metal_gmem_aux=backboardd metal_gmem_five=backboardd",
-                   "metal_gmem_aux=backboardd metal_gmem_grid=backboardd", "metal_gmem_aux=backboardd metal_gmem_off=0",
-                   "metal_gmem_aux=backboardd metal_gmem_aux=backboardd"}) {
-        CHECK(!on(a));
-        CHECK(!hm_gmem_grid_requested(0x06050002,"backboardd",a));
-        CHECK(!hm_gmem_five_requested(0x06050002,"backboardd",a));
-    }
-}
-
 TEST(scroll_span_is_explicit_and_exclusive_on_native_a650) {
     const auto on = [](const char* a) { return hm_gmem_span_requested(0x06050002, "backboardd", a); };
     CHECK(on("metal_gmem_span=backboardd"));
@@ -708,32 +666,10 @@ TEST(scroll_span_is_explicit_and_exclusive_on_native_a650) {
                    "metal_gmem_span=backboardd metal_gmem_scroll=backboardd", "metal_gmem_span=backboardd metal_gmem_plain=backboardd",
                    "metal_gmem_span=backboardd metal_gmem_span=backboardd", "metal_gmem_span=backboardd metal_gmem_cycle=1",
                    "metal_gmem_span=backboardd metal_gmem_grid=backboardd", "metal_gmem_span=backboardd metal_gmem_off=0",
-                   "metal_gmem_span=backboardd metal_gmem_aux=backboardd", "metal_gmem_span=backboardd metal_gmem_draws=32",
-                   "metal_gmem_span=backboardd metal_gmem_five=backboardd", "metal_gmem_span=backboardd metal_gmem_short=backboardd"}) {
+                   "metal_gmem_span=backboardd metal_gmem_draws=32"}) {
         CHECK(!on(a));
-        CHECK(!hm_gmem_short_requested(0x06050002,"backboardd",a));
         CHECK(!hm_gmem_scroll_requested(0x06050002,"backboardd",a));
         CHECK(!hm_gmem_plain_requested(0x06050002,"backboardd",a));
-    }
-}
-
-TEST(short_masks_are_opt_in_on_a650_and_do_not_combine_with_other_layout_trials) {
-    const auto on = [](const char* a) { return hm_gmem_short_requested(0x06050002, "backboardd", a); };
-    CHECK(on("metal_gmem_short=backboardd"));
-    CHECK(on("metal_gmem_native=backboardd metal_gmem_short=backboardd"));
-    CHECK(!hm_gmem_short_requested(0x06030500, "backboardd", "metal_gmem_short=backboardd"));
-    CHECK(!hm_gmem_short_requested(0x06050002, "Other", "metal_gmem_short=Other"));
-    for (auto a : {"", "metal_gmem_short=1", "metal_gmem_short=0", "metal_gmem_short=backboardd metal_gmem_plain=backboardd",
-                   "metal_gmem_short=backboardd metal_gmem_scroll=backboardd", "metal_gmem_short=backboardd metal_gmem_five=backboardd",
-                   "metal_gmem_short=backboardd metal_gmem_grid=backboardd", "metal_gmem_short=backboardd metal_gmem_off=0",
-                   "metal_gmem_short=backboardd metal_gmem_aux=backboardd", "metal_gmem_short=backboardd metal_gmem_draws=32",
-                   "metal_gmem_short=backboardd metal_gmem_short=backboardd"}) {
-        CHECK(!on(a));
-        CHECK(!hm_gmem_aux_requested(0x06050002, "backboardd", a));
-        CHECK(!hm_gmem_grid_requested(0x06050002, "backboardd", a));
-        CHECK(!hm_gmem_scroll_requested(0x06050002, "backboardd", a));
-        CHECK(!hm_gmem_plain_requested(0x06050002, "backboardd", a));
-        CHECK(!hm_gmem_five_requested(0x06050002, "backboardd", a));
     }
 }
 
@@ -750,4 +686,19 @@ TEST(astc_repack_scoped_to_probe_or_compositor) {
     CHECK(!hm_astc_repack_requested(0x06050002, "other", "metal_astc_repack=other"));
     CHECK(on("metal_astc_repack=backboardd"));
     CHECK(hm_astc_repack_requested(0x06050002, "astc_probe", "metal_astc_repack=astc_probe"));
+}
+
+TEST(single_fetch_trial_requires_the_native_compositor_policy) {
+    const char *on = "metal_gmem_single=backboardd";
+    CHECK(hm_gmem_single_requested(0x06050002, "backboardd", on));
+    CHECK(hm_gmem_single_requested(0x06050002, "backboardd", "metal_gmem_single=backboardd metal_gmem_native=backboardd"));
+    CHECK(!hm_gmem_single_requested(0x06050002, "SpringBoard", on));
+    CHECK(!hm_gmem_single_requested(0x06050003, "backboardd", on));
+    for (auto s : {"", "metal_gmem_single=1", "metal_gmem_single=backboarddX",
+                   "metal_gmem_single=backboardd metal_gmem_draws=32",
+                   "metal_gmem_single=backboardd metal_gmem_plain=backboardd",
+                   "metal_gmem_single=backboardd metal_gmem_scroll=backboardd",
+                   "metal_gmem_single=backboardd metal_gmem_grid=backboardd",
+                   "metal_gmem_single=backboardd metal_gmem_span=backboardd"})
+        CHECK(!hm_gmem_single_requested(0x06050002, "backboardd", s));
 }
