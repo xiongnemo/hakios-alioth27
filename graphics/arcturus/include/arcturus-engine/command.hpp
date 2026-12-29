@@ -272,13 +272,12 @@ public:
         struct Pass {
             uint64_t sampled = 0;
             uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
-            uint16_t spanFirst = 0, spanLength = 0, spanEligible = 0, spanApplied = 0;
             uint32_t largestFS = 0, load = 0, store = 0;
             uint32_t blur = 0, downsample = 0, glass = 0;
             uint32_t format = 0, samples = 0, tileLoad = 0, tileStore = 0, region = 0;
             uint32_t input = 0, inputW = 0, inputH = 0;
             // Draw masks for the first sixteen draws of a short native pass.
-            uint16_t plain = 0, fetch = 0, blend = 0, sampledFS = 0, ubwcFS = 0, surfaceFS = 0, fullClip = 0;
+            uint16_t fetch = 0, blend = 0, sampledFS = 0, ubwcFS = 0, surfaceFS = 0, fullClip = 0;
             uint16_t nativeFS = 0, firstDraws = 0, otherDraws = 0;
             // Internal identity, never logged. A suballocation or differently
             // shaped view of the same backing store is a different source.
@@ -395,10 +394,8 @@ public:
     void setGmemHeavy(bool on) { gmemHeavy_ = on; }
     void setGmemNative(bool on) { gmemNative_ = on; }
     void setGmemGrid(bool on) { gmemGrid_ = on; }
-    void setGmemSpan(bool on) { gmemSpan_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
     void setGmemSingle(bool on) { gmemSingle_ = on; }
-    void setGmemPlain(bool on) { gmemPlain_ = on; }
     struct ScrollStats {
         unsigned changed = 0, rejected = 0;
         uint64_t strips = 0, compact = 0;
@@ -506,9 +503,7 @@ private:
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;
-    bool gmemSpan_ = false;
     ScrollStats scrollStats_;
-    bool gmemPlain_ = false;
     unsigned gridChanges_ = 0;
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
@@ -627,15 +622,6 @@ private:
         // in BODIES, deduplicated among themselves from nothing (BODY_REGS) since each tile replays them after the
         // tile's own register writes, and closePass puts them in the tiles.
         bool gmem = false;
-        bool lastPlain = false;
-        uint32_t plainMask = 0;
-        // The span trial saves only the grouped raster state and IB offsets.
-        // Do not hold client objects or read back write-combined storage.
-        struct SpanDraw { size_t start; bool safe; };
-        struct Raster { uint32_t first; size_t address; uint64_t gpu; std::vector<uint32_t> words; };
-        bool trackSpan = false;
-        std::vector<SpanDraw> spanDraws;
-        std::vector<Raster> rasters;
         render::GmemPlan plan;
         // Only for the native grid trial. Draw tables are private, unsubmitted
         // pieces owned by this command buffer until after its fence.
@@ -726,7 +712,6 @@ private:
         const std::vector<uint8_t>* key;
         uint64_t hash;
     };
-    void applyGmemSpan(const render::GmemPlan& plan);
     bool appendGrouped(pm4::Stream& to, const pm4::Stream& from, const StaticUse* statics = nullptr);
     // A pass's record, the one closed last kept with its streams' and shadows' memory for the next pass of this buffer:
     // made anew for every pass, its streams grew from nothing to a pass's size each time, and the frees of the large ones
