@@ -706,7 +706,7 @@ public:
 	struct fb_ubwc  fUbwc;
 	volatile uint32_t *fUbwcMdss;
 	bool            fUbwcStop;
-	uint32_t        fUbwcFrames;
+	uint32_t        fUbwcFrames, fUbwcRefusals;
 	void hwcStart(void);
 	bool hwcPair(const uint8_t *swap, MiniIOSurface **surfaces, const struct mini_submit_stamp *stamps,
 	    const uint32_t *prior, MiniIOSurface **held);
@@ -743,6 +743,7 @@ public:
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap, struct mini_event_sample sample, uint64_t entered);
 	bool show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	void releaseConsole(void);
 	bool wholePage(const uint8_t * swap, MiniIOSurface * s);
 	enum fb_scan_role scanRole(MiniIOSurface * s);
 	void swapReport(void);
@@ -2042,6 +2043,16 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIO
 	 * loader can only fall back to its linear firmware image. */
 	if (meta) loader_screen_shown(~0ULL);
 	else loader_screen_shown_frame(address, s->info.width, s->info.height, s->info.bytesPerRow);
+}
+
+/* Under fLock, once the first drawable is known to be usable. */
+void
+IOMobileFramebuffer::releaseConsole(void)
+{
+	if (fGraphics) return;
+	fGraphics = true;
+	PE_initialize_console(NULL, kPEGraphicsMode);
+	PE_initialize_console(NULL, kPEReleaseScreen);
 }
 
 /*
@@ -3603,7 +3614,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	MiniIOSurface * scanned = NULL;
 	uint64_t scannedAt = 0;
 	MiniIOSurface *pair[2] = {};
-	if (fFlipCount != 0 && fGraphics) {
+	if (fb_try_direct(fGraphics, fFlipCount, fUbwc.saved, fAliothLatched,
+	    surfaces[0] && surfaces[0]->ubwcOwner, stamps[0].fence, fFlipQuiescing)) {
 		flipSettle();
 		if (fUbwcStop || fHwc.quarantine) {
 			return discardLocked();
@@ -3633,8 +3645,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 					return discardLocked();
 				}
 				pair[0] = held;
+				if (!fGraphics) {
+					/* Whole page checked, completed generation pinned under the
+					 * GPU lock. Never enter graphics on a rejected first frame. */
+					releaseConsole();
+					IOLog("fb-ubwc: first direct frame pinned, console released\n");
+				}
 			}
-			if (scanned == NULL) {
+			if (scanned == NULL && fGraphics) {
 				flipTo = flipBack();
 				fBase = fFlipVirt[flipTo];
 			}
@@ -3643,7 +3661,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (!scanned && fUbwc.saved) {
 		for (unsigned layer = 0; layer < SWAP_LAYERS; ++layer) {
 			if (surfaces[layer] && surfaces[layer]->ubwcOwner) {
-				IOLog("fb-ubwc: refused CPU composition or capture layer=%u, retaining last frame\n", layer);
+				if (++fUbwcRefusals <= 3 || !(fUbwcRefusals % 600)) {
+					IOLog("fb-ubwc: refused CPU composition or capture layer=%u, retaining last frame "
+					    "n=%u graphics=%u scan=%u rec=%u diff=%u whole=%u trial=%u fence=%u\n",
+					    layer, fUbwcRefusals, (unsigned)fGraphics, (unsigned)fScanoutOK,
+					    (unsigned)(fRecBase != NULL), (unsigned)!!fDiff, (unsigned)wholePage(swap, surfaces[0]),
+					    (unsigned)fAliothLatched, stamps[0].fence);
+				}
 				return discardLocked();
 			}
 		}
@@ -3781,12 +3805,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			}
 		}
 		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
-			if (!fGraphics) {
-				/* the first picture: the kernel's text console must stop drawing over it */
-				fGraphics = true;
-				PE_initialize_console(NULL, kPEGraphicsMode);
-				PE_initialize_console(NULL, kPEReleaseScreen);
-			}
+			releaseConsole();
 			OSIncrementAtomic((volatile SInt32 *) &s->shownReading);
 			drawLayer(s, src, dst);
 			OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
