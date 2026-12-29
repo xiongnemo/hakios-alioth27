@@ -309,6 +309,8 @@ static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", 0);
 /* Boot-arg fb_rotation=1 counts distinct direct surface IDs and their reuse distances on alioth in each flip report.
  * With gpu_cost_at, also identify the held page and account for the flushed ranges. Off by default. */
 static TUNABLE(uint32_t, gRotation, "fb_rotation", 0);
+/* Boot-arg fb_pulse=1 reports half-second per-client VSync sends, SwapEnd and SwapWait costs on verified alioth 120 Hz. */
+static TUNABLE(uint32_t, gPulse, "fb_pulse", 0);
 /* Boot-arg fb_swap_guard=1: on alioth distinguish repeated front/pending layers from swaps still missing
  * a write, and time actual GPU submissions from SwapEnd. =2 also keeps the previous picture instead of
  * presenting a different stale full-screen page after 33 ms. Multi-layer swaps keep their old policy.
@@ -3533,6 +3535,9 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	thread_call_t           fVSyncCall;
 	uint64_t                fVSyncCount;
 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
+	struct fb_pulse         fPulse;                 /* serialised by fLock */
+	unsigned                fPulseId, fPulsePid;
+	void pulseReport(const struct fb_pulse &p, bool enabled);
 	bool                    fVSyncRunning;
 	bool                    fClosed;
 
@@ -3566,6 +3571,12 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID
 	 */
 	fTask = owningTask;
 	task_reference(fTask);
+	if (gPulse == 1) {
+		static volatile SInt32 serial;
+		fPulseId = (unsigned)OSIncrementAtomic(&serial) + 1;
+		fPulsePid = (unsigned)proc_selfpid();
+		bzero(&fPulse, sizeof(fPulse));
+	}
 	{
 		char procname[32] = "?";
 		proc_selfname(procname, sizeof(procname));
@@ -3691,6 +3702,17 @@ IOMobileFramebufferUserClient::armVSync(void)
 	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
 }
 
+/* The interval is [b/2, (b+1)/2) seconds of uptime. Report only
+ * completed intervals with activity. Never print under the client lock. */
+void
+IOMobileFramebufferUserClient::pulseReport(const struct fb_pulse &p, bool enabled)
+{
+	IOLog("fb-pulse: b=%llu id=%u pid=%u hz=%u sub=%u attempts=%u err=%u gaps=%u,%u,%u late=%llu "
+	    "end=%u/%llu wait=%u/%u/%u/%llu!\n", p.bucket, fPulseId, fPulsePid, refreshHz(), (unsigned)enabled,
+	    p.sends, p.errors, p.single, p.twice, p.other, p.late_us, p.ends, p.end_us,
+	    p.waits, p.busy, p.blocked, p.wait_us);
+}
+
 /*
  * One refresh: tell the client, which gets three 64-bit numbers as six 32-bit halves --
  * the time of this refresh, the same again (the time it was presented), and a counter.
@@ -3701,7 +3723,8 @@ IOMobileFramebufferUserClient::vsync(void)
 	OSAsyncReference64 ref;
 	io_user_reference_t args[6];
 	uint64_t now;
-	bool send = false;
+	bool send = false, report = false;
+	struct fb_pulse sample;
 
 	IOLockLock(fLock);
 	now = fVSyncTime;
@@ -3723,7 +3746,10 @@ IOMobileFramebufferUserClient::vsync(void)
 		 * a send after the lock was let go could be to a port freed meanwhile. (The send drops rather than waits: it does
 		 * not hold the lock for long.)
 		 */
-		sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+		const IOReturn result = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 6, kIOUserNotifyOptionCanDrop);
+		if (gPulse == 1 && gAliothFast)
+			report = fb_pulse_note(&fPulse, &sample, FB_PULSE_VBL, micros(mach_absolute_time()),
+			    micros(now), refreshHz(), result != kIOReturnSuccess);
 	}
 	IOLockUnlock(fLock);
 	if (send) {
@@ -3737,6 +3763,7 @@ IOMobileFramebufferUserClient::vsync(void)
 	} else if (gTouchLat) {
 		hakios_tl("tl: Y off at %llu\n", micros(mach_absolute_time()));
 	}
+	if (report) pulseReport(sample, true);
 }
 
 /*
@@ -3758,7 +3785,24 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	result = fClosed ? kIOReturnNotOpen : kIOReturnSuccess;
 	IOLockUnlock(fLock);
 	if (result == kIOReturnSuccess) {
+		const bool trace = gPulse == 1 && gAliothFast &&
+		    (selector == kFBMethodSwapEnd || selector == kFBMethodSwapWait);
+		const uint64_t before = trace ? micros(mach_absolute_time()) : 0;
 		result = method(selector, args);
+		if (trace) {
+			struct fb_pulse sample;
+			const uint64_t finish = micros(mach_absolute_time());
+			IOLockLock(fLock);
+			/* Bucket under the lock so a callback cannot move the counter backwards.
+			 * The duration excludes acquiring this extra diagnostic lock. */
+			const uint64_t now = micros(mach_absolute_time());
+			const bool report = fb_pulse_note(&fPulse, &sample,
+			    selector == kFBMethodSwapEnd ? FB_PULSE_END : FB_PULSE_WAIT,
+			    now, now - (finish - before), refreshHz(), result == kIOReturnBusy);
+			const bool enabled = fVSyncRunning;
+			IOLockUnlock(fLock);
+			if (report) pulseReport(sample, enabled);
+		}
 	}
 
 	(void) dispatch;

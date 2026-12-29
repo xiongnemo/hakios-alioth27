@@ -360,6 +360,32 @@ test_swap_pair_lines(void)
 }
 
 static void
+test_pulse(void)
+{
+	struct fb_pulse a = {0}, b = {0}, out = {0};
+	for (unsigned i = 0; i < 60; i++) {
+		uint64_t due = 412000000ull + 8240 * i;
+		assert(!fb_pulse_note(&a, &out, FB_PULSE_VBL, due + 30, due, 120, i == 3));
+		if (!(i & 1)) {
+			assert(!fb_pulse_note(&a, &out, FB_PULSE_END, due + 230, due + 30, 120, false));
+			assert(!fb_pulse_note(&b, &out, FB_PULSE_VBL, due + 1, due, 120, false));
+		}
+	}
+	assert(!fb_pulse_note(&a, &out, FB_PULSE_WAIT, 412499998, 412499498, 120, false));
+	assert(!fb_pulse_note(&a, &out, FB_PULSE_WAIT, 412499999, 412499989, 120, true));
+	assert(fb_pulse_note(&a, &out, FB_PULSE_END, 412500000, 412499950, 120, false));
+	assert(out.bucket == 824 && out.sends == 60 && out.errors == 1 && out.late_us == 30);
+	assert(out.single == 59 && out.twice == 0 && out.other == 0 && out.ends == 30 && out.end_us == 6000);
+	assert(out.waits == 2 && out.busy == 1 && out.blocked == 1 && out.wait_us == 510);
+	assert(a.ends == 1 && a.sends == 0 && a.end_us == 50 && !a.waits);
+	assert(fb_pulse_note(&b, &out, FB_PULSE_VBL, 414000000, 414000001, 120, false));
+	assert(out.single == 0 && out.twice == 29 && out.other == 0 && !out.ends);
+	assert(!b.late_us && !b.other && !b.twice);
+	assert(!fb_pulse_note(&b, &out, FB_PULSE_VBL, 414010000, 414000001, 120, false));
+	assert(b.other == 1 && b.late_us == 9999);
+}
+
+static void
 test_rotation(void)
 {
 	struct fb_rotation r = {0};
@@ -414,6 +440,7 @@ main(void)
 {
 	test_swap_wait();
 	test_rotation();
+	test_pulse();
 	test_swap_guard();
 	test_swap_pair_lines();
 	test_loader_pool();
