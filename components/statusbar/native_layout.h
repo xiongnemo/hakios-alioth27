@@ -4,10 +4,9 @@
 
 /* An ambiguous command line is off. Only the loader's whole word counts. */
 static inline int
-statusbar_mode(const char *args)
+statusbar_option(const char *args, const char *key)
 {
-	const char key[] = "statusbar_native=";
-	const size_t n = sizeof(key) - 1;
+	const size_t n = strlen(key);
 	const char *delims = " \t\r\n";
 	int mode = 0;
 	while (*(args += strspn(args, delims))) {
@@ -19,6 +18,12 @@ statusbar_mode(const char *args)
 		args += len;
 	}
 	return mode;
+}
+
+static inline int
+statusbar_mode(const char *args)
+{
+	return statusbar_option(args, "statusbar_native=");
 }
 
 enum statusbar_layout { KEEP_LAYOUT, SPLIT_1080_WIDE, SPLIT_1125 };
