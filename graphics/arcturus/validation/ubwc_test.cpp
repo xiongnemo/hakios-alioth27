@@ -834,4 +834,170 @@ TEST(scanout_ubwc_gmem_and_sysmem_draw_fetch_sample_and_explicit_decode) {
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
+
+namespace {
+struct ShotDriver : FakeGpu {
+    enum Fault { Good, RejectSubmit, NoWait, LostTail, Reset, Expired, RefusePoll, LateCompletion } fault = Good;
+    HakiosShot next{}, reply{};
+    unsigned polls = 0, replies = 0, submissions = 0, waits = 0, badWords = 0;
+    uint32_t out = 0, table = 0, source = 0, submitted = 0, salt = 0;
+    int64_t clock = 1000000;
+
+    int64_t nowNs() override { return clock; }
+
+    void* map(uint32_t handle, uint64_t n) override {
+        CHECK(handle != source);
+        return FakeGpu::map(handle, n);
+    }
+
+    int call(uint32_t r, void* data, size_t size) override {
+        if (r == kHakiosShot) {
+            CHECK_EQ(size, 24u);
+            auto& a = *static_cast<HakiosShot*>(data);
+            if (!a.op) {
+                CHECK(!a.ticket && !a.sid && !a.handle && !a.fence);
+                polls++;
+                if (fault == RefusePoll) return EIO;
+                a = next;
+                return 0;
+            }
+            CHECK(a.ticket == next.ticket && a.sid == next.sid);
+            replies++;
+            reply = a;
+            if (a.op == 1) {
+                CHECK(out && a.handle == out && a.fence == submitted && a.fence && waits);
+                const auto* p = static_cast<uint32_t*>(FakeGpu::map(a.handle, 10452992));
+                CHECK(p);
+                if (p) {
+                    for (unsigned i = 0; i < 10452992 / 4; ++i) {
+                        unsigned y = i / 1088, x = i % 1088;
+                        badWords += p[i] != (salt && x < 1080 && y < 2400 ? ((y << 16 | x) ^ salt) : 0u);
+                    }
+                }
+            } else {
+                CHECK(a.op == 2 && !a.handle);
+            }
+            return fault == LateCompletion ? ETIMEDOUT : 0;
+        }
+        if (r == kGemSubmit && polls) {
+            auto& s = *static_cast<MsmGemSubmit*>(data);
+            auto* b = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
+            CHECK(s.queueid && s.nr_bos == 4 && s.nr_cmds == 1);
+            if (s.nr_bos != 4) return EINVAL;
+            CHECK(b[1].handle == source && b[1].flags == kSubmitBoRead);
+            CHECK(b[2].handle == out && b[2].flags == kSubmitBoWrite);
+            table = b[3].handle;
+            if (fault == RejectSubmit) return ENOMEM;
+            submissions++;
+            int e = FakeGpu::call(r, data, size);
+            submitted = s.fence;
+            return e;
+        }
+        if (r == kWaitFence && polls) {
+            const auto& w = *static_cast<MsmWaitFence*>(data);
+            CHECK(w.queueid && w.fence == submitted);
+            CHECK(w.timeout.seconds == 0 && w.timeout.nanoseconds <= clock + 200000000);
+            waits++;
+            if (fault == NoWait) return ETIMEDOUT;
+            int e = FakeGpu::call(r, data, size);
+            if (fault == LostTail) {
+                auto* p = static_cast<uint8_t*>(FakeGpu::map(table, render::kTableBytes));
+                if (p) memset(p + render::kTableHoleAt, 0, 8);
+            }
+            if (fault == Expired) clock += 700000000;
+            return e;
+        }
+        int e = FakeGpu::call(r, data, size);
+        if (r == kGetParam && waits && fault == Reset) static_cast<MsmParam*>(data)->value++;
+        if (r == kHakiosSurface && !e) source = static_cast<HakiosSurface*>(data)->handle;
+        if (r == kGemNew && !e && polls) {
+            auto& a = *static_cast<MsmGemNew*>(data);
+            if (a.size == 10452992) {
+                CHECK_EQ(a.flags, uint32_t(kBoWriteCombined));
+                out = a.handle;
+            }
+        }
+        return e;
+    }
+};
+} // namespace
+
+TEST(scanout_ubwc_shot_decodes_once_on_request_without_staging_or_reuse) {
+    auto driver = std::make_unique<ShotDriver>();
+    auto* k = driver.get();
+    Gpu gpu(std::move(driver), true);
+    gpu.setScanoutUbwc(true);
+    uint32_t q = 0;
+    CHECK(gpu.newQueue(0, &q) == 0 && q);
+    uint64_t last = 0;
+    gpu.setPoolEnabled(true);
+    CHECK(!serviceScanoutShot(gpu, q, last, nullptr) && !k->polls);
+    gpu.setPoolEnabled(false);
+    k->addSurface(51, 1080, 2400, 4352, 0x42475241u, 0, kHakiosScanoutUbwc);
+    k->salt = 0xc5742318;
+    {
+        // Seed a displayed image with every pixel different via the real
+        // 2D encoder. Preserve the fake's handle and UBWC flag ownership
+        // for the one upcoming import, as if another client held it.
+        std::string why;
+        auto slot = Texture::wrapSurface(gpu, 51, scanoutShape(), &why);
+        auto rows = Texture::make(gpu, scanoutShape(), &why);
+        auto setup = CommandQueue::make(gpu, &why);
+        CHECK(setup && slot && rows);
+        if (!setup || !slot || !rows) return;
+        fillCoords(*rows, k->salt);
+        auto cb = setup->commandBuffer();
+        CHECK(cb->blit(*rows, 0, whole(*rows), *slot, 0, whole(*slot), false));
+        CHECK(run(*cb));
+        gpu.disown(slot->buffer()->bo());
+    }
+    CHECK(serviceScanoutShot(gpu, q, last, nullptr));
+    CHECK(!k->submissions && !k->replies && !last);
+    k->next = {0x123456789ull, 0, 51, 0, 0};
+    k->dirtyNextBuffers(3);
+    k->fault = ShotDriver::LateCompletion;
+    CHECK(serviceScanoutShot(gpu, q, last, nullptr));
+    CHECK(k->reply.op == 1 && k->submissions == 1 && k->waits == 1 && k->badWords == 0);
+    CHECK_EQ(k->stats().ubwcReads, 1u);
+    CHECK_EQ(k->liveBuffers(), 0u);
+    const auto old = k->out;
+    CHECK(serviceScanoutShot(gpu, q, last, nullptr)); // stale ticket
+    CHECK(k->reply.op == 2 && !k->reply.fence && k->submissions == 1);
+    k->fault = ShotDriver::Good;
+    k->next.ticket++;
+    // New, blank protected slot. No bytes of the previous job may escape.
+    k->next.sid++;
+    k->addSurface(52, 1080, 2400, 4352, 0x42475241u, 0, kHakiosScanoutUbwc);
+    k->salt = 0;
+    k->dirtyNextBuffers(3);
+    CHECK(serviceScanoutShot(gpu, q, last, nullptr));
+    CHECK(k->reply.op == 1 && k->out != old && k->submissions == 2 && k->waits == 2);
+    CHECK_EQ(k->badWords, 0u);
+    CHECK_EQ(k->liveBuffers(), 0u);
+    CHECK_EQ(k->stats().faults, 0u);
+    gpu.closeQueue(q);
+}
+
+TEST(scanout_ubwc_shot_requires_this_submission_and_completed_gpu_tail) {
+    for (auto fault : {ShotDriver::RejectSubmit, ShotDriver::NoWait, ShotDriver::LostTail, ShotDriver::Reset,
+                       ShotDriver::Expired, ShotDriver::RefusePoll, ShotDriver::Good}) {
+        auto driver = std::make_unique<ShotDriver>();
+        auto* k = driver.get();
+        k->fault = fault;
+        k->next = {5, 0, 53, 0, 0};
+        k->addSurface(53, 1080, 2400, 4352, 0x42475241u, 0, fault == ShotDriver::Good ? 1 : kHakiosScanoutUbwc);
+        Gpu gpu(std::move(driver), true);
+        gpu.setScanoutUbwc(true);
+        uint32_t q = 0;
+        uint64_t last = 0;
+        CHECK_EQ(gpu.newQueue(0, &q), 0);
+        const bool again = serviceScanoutShot(gpu, q, last, nullptr);
+        CHECK(again == (fault == ShotDriver::RejectSubmit || fault == ShotDriver::Expired || fault == ShotDriver::Good));
+        if (fault == ShotDriver::RefusePoll) CHECK(!k->replies);
+        else CHECK(k->replies == 1 && k->reply.op == 2 && !k->reply.handle && k->reply.fence == k->submitted);
+        CHECK_EQ(k->submissions, unsigned(fault != ShotDriver::RefusePoll && fault != ShotDriver::Good && fault != ShotDriver::RejectSubmit));
+        CHECK_EQ(k->liveBuffers(), 0u);
+        gpu.closeQueue(q);
+    }
+}
 #endif

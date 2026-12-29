@@ -317,7 +317,7 @@ static TUNABLE(uint32_t, gPlanes, "fb_planes", 0);
 static TUNABLE(uint32_t, gHwc, "fb_hwc", 0);
 /* Boot-arg fb_ubwc=1 tests GPU-only native BGRA scanout on alioth (off by default, requires four slots,
  * direct flips, fb_swap_guard=2 and the matching engine and loader, no fb_hwc, recording, diff,
- * CPU pixel access or screenshots). */
+ * CPU pixel access or linear screenshots, oem screenshot requests a fenced GPU decode). */
 static TUNABLE(uint32_t, gUbwc, "fb_ubwc", 0);
 static bool aliothDisplayClock(void);
 /* Boot-arg fb_pulse=1 reports half-second per-client VSync sends, SwapEnd and SwapWait costs on verified alioth 120 Hz. */
@@ -2085,6 +2085,41 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 		return NULL;
 	}
 	return *address != 0 && (*address & 63) == 0 ? s : NULL;
+}
+
+bool
+MiniDisplayShotsEnabled(void)
+{
+	return gUbwc == 1 && gFlipping && gFlipping->fUbwc.saved &&
+	    !gFlipping->fUbwcStop && !gFlipping->fFlipQuiescing;
+}
+
+/* Do not involve a new DPU transfer or wait for a new swap. The last
+ * confirmed frame may be stationary. Release the flip lock before taking
+ * the GPU lock. No pixel address goes to the caller. */
+MiniIOSurface *
+MiniDisplayShot(int pid, uint32_t *writer)
+{
+	IOMobileFramebuffer *fb = gFlipping;
+	if (!fb || !MiniDisplayShotsEnabled() || !fb->fFlipLock) return NULL;
+	IOLockLock(fb->fFlipLock);
+	MiniIOSurface *s = fb->fFrontSurface;
+	uint32_t sid = 0;
+	if (MiniDisplayShotsEnabled() && fb->fFlipCount && !fb->fFrontUpper && s &&
+	    pid > 0 && s->ubwcOwner == pid && __atomic_load_n(&s->pairAccess.readers, __ATOMIC_ACQUIRE)) {
+		*writer = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+		if (*writer) sid = s->sid;
+	}
+	IOLockUnlock(fb->fFlipLock);
+	/* Do not nest the surface table lock inside the flip lock. Reject
+	 * SID reuse and recheck the writer again under gGPULock at submit. */
+	MiniIOSurface *hold = sid ? MiniIOSurfaceCopy(sid) : NULL;
+	if (hold && (hold != s || hold->ubwcOwner != pid ||
+	    __atomic_load_n(&hold->drawn, __ATOMIC_ACQUIRE) != *writer)) {
+		MiniIOSurfaceDrop(hold);
+		return NULL;
+	}
+	return hold;
 }
 
 /* Before the kernel gives the phone back to the loader: the frame on the panel put into the firmware's buffer, which is

@@ -434,6 +434,32 @@ void bootProgressFrom(Transport& t) {
 #endif
 #endif
 
+void arcturus_engine_scanout_shots(void (*report)(const char*)) {
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(ARCTURUS_ENGINE_IOKIT))
+    if (!report) return;
+    std::string why;
+    auto transport = openKernelGpu(&why);
+    if (!transport) {
+        report("fb-ubwc: shot worker stopped at open");
+        return;
+    }
+    Gpu gpu(std::move(transport), true);
+    uint32_t queue = 0;
+    const uint32_t chip = gpu.chipId();
+    if (chip != 0x06050002u || !chipKnown(chip) || gpu.newQueue(0, &queue) || !queue) {
+        report("fb-ubwc: shot worker stopped at setup");
+        return;
+    }
+    gpu.setScanoutUbwc(true);
+    uint64_t last = 0;
+    report("fb-ubwc: shot worker ready");
+    while (serviceScanoutShot(gpu, queue, last, report)) {}
+    gpu.closeQueue(queue);
+#else
+    (void)report;
+#endif
+}
+
 arcturus_engine_device* arcturus_engine_open(void) {
 #ifdef __APPLE__
 #if TARGET_OS_IPHONE || defined(ARCTURUS_ENGINE_IOKIT)

@@ -774,7 +774,8 @@ std::shared_ptr<Texture> Texture::compressedImage(Gpu& gpu, const TextureDesc& d
     t->ubwcLogH_ = log2ceil((desc.height + bh - 1) / bh);
     t->stale_ = staging != nullptr;  // the flag buffer's zeros are not known to read as zeros
     t->staging_ = std::move(staging);
-    return adopt(t);
+    // Screenshot-only textures have no public resource ID or global map entry.
+    return gpu.shotWorker() ? std::shared_ptr<Texture>(t) : adopt(t);
 }
 #endif
 
@@ -819,7 +820,8 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
     const bool msDepth = desc.msDepthPitch && desc.samples > 1 &&
                          (desc.format == PixelFormat::kDepth32Float || desc.format == PixelFormat::kDepth32FloatStencil8);
     const uint32_t align = msDepth ? log2u(info->bytesPerPixel * desc.samples) : ~0u;
-    auto result = adopt(new Texture(std::move(buffer), desc, info, pitch, 0, align));
+    auto* t = new Texture(std::move(buffer), desc, info, pitch, 0, align);
+    auto result = gpu.shotWorker() ? std::shared_ptr<Texture>(t) : adopt(t);
     if (desc.xrConvert) {
         result->xr_ = std::make_shared<XrStorage>(gpu);
         result->xr_->plane[unsigned(desc.format)&1] = result->buffer_;

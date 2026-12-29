@@ -4,9 +4,33 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "../drivers/iokit/GPUHost.h"
+#include "../drivers/iokit/MiniIOShot.h"
+
+static void shot_contract(void)
+{
+	struct scan_shot_call r = { 2, 1, 18, 27, 99 };
+	assert(sizeof(r) == 24 && SCAN_SHOT_ALLOC == 10452992);
+	assert(scan_shot_pending(2, 1) && !scan_shot_pending(0, 1) && !scan_shot_pending(2, 2) &&
+	    !scan_shot_pending(2, ~2ull) && !scan_shot_pending(1ull << 63, 0));
+	assert(!scan_shot_page(0, 0, ~0ULL) && !scan_shot_page(~0ULL - 16383, 0, ~0ULL));
+	assert(!scan_shot_page(16384, 32768, 65536) && !scan_shot_page(16384, 16384, 1));
+	assert(scan_shot_page(32768, 16384, 32768));
+	for (int wrong = -1; wrong < 12; ++wrong) {
+		struct scan_shot_call x = r;
+		if (wrong == 0) x.ticket = 1;
+		if (wrong == 1) x.op = 2;
+		if (wrong == 2) x.sid = 0;
+		if (wrong == 3) x.handle = 0;
+		if (wrong == 4) x.fence = 0;
+		assert(scan_shot_result(&x, 2, wrong == 5 ? 98 : 99, wrong == 6 ? 98 : 99,
+		    wrong != 7, wrong != 8, wrong != 9, SCAN_SHOT_ALLOC - (wrong == 10),
+		    SCAN_SHOT_WC | (wrong == 11 ? MSM_BO_GPU_READONLY : 0)) == (wrong == -1));
+	}
+}
 
 int main(void)
 {
+	shot_contract();
 	/* A submission racing the wait must not acquire a reader on an old generation. */
 	assert(gpu_pair_ready(7, 8, 7, 8, true, true));
 	assert(!gpu_pair_ready(7, 8, 9, 8, true, true));

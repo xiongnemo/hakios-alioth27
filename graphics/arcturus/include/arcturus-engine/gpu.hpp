@@ -33,6 +33,7 @@ enum Request : uint32_t {
     kWaitFence = 0x47,
     kSubmitQueueNew = 0x4a,
     kSubmitQueueClose = 0x4b,
+    kHakiosShot = 0x79,      // on-demand, one request at a time, on a dedicated backboardd connection
     kHakiosHost = 0x7c,      // hakios's own (BoardGPU.cpp hostBuffer): pages of the caller's own memory as a buffer
     kHakiosSurface = 0x7e,   // hakios's own (hakios.gpu.cpp surfaceBuffer): an IOSurface's memory as a buffer, by the surface's ID
 };
@@ -67,6 +68,8 @@ constexpr uint32_t kHakiosDescribe = 0xffffffffu;
 // Untagged imports remain linear even with the experiment enabled.
 constexpr uint32_t kHakiosCanScanoutUbwc = 0x55425731u;
 constexpr uint32_t kHakiosScanoutUbwc = 0x80000000u;
+struct HakiosShot { uint64_t ticket; uint32_t op, sid, handle, fence; };
+static_assert(sizeof(HakiosShot) == 24, "BoardGPU screenshot ABI");
 // struct hakios_host (BoardGPU.cpp): BYTES of the caller's memory from ADDRESS (on a 4 KB page) in, the buffer's HANDLE back.
 // The kernel wires the pages for as long as the buffer is there and pushes them out of the cache at every submission
 // that names it. FLAGS: kBoGpuReadOnly or 0.
@@ -178,9 +181,15 @@ struct BoUse {
 // the surface buffers command.cpp's surfaceBuffer keeps past their last user for GPU, let go (before GPU itself goes)
 void forgetSurfaceBuffers(const class Gpu* gpu);
 
+// Poll once. False closes just this dedicated connection. No Metal queue,
+// shared resource cache or worker in the window server participates.
+bool serviceScanoutShot(Gpu& gpu, uint32_t queue, uint64_t& lastTicket, void (*report)(const char*));
+
 class Gpu {
 public:
-    explicit Gpu(std::unique_ptr<Transport> transport) : t_(std::move(transport)) {}
+    explicit Gpu(std::unique_ptr<Transport> transport, bool shotWorker = false)
+        : shotWorker_(shotWorker), t_(std::move(transport)) {}
+    bool shotWorker() const { return shotWorker_; }
     // (after every CommandQueue over it is gone: QueueHold)
     ~Gpu();
 
@@ -282,6 +291,7 @@ private:
     bool paused_ = false;  // under poolLock_, independent of closing_
     bool closing_ = false;
     void release(Bo& bo);
+    const bool shotWorker_;
     std::unique_ptr<Transport> t_;
 };
 

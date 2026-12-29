@@ -15,6 +15,7 @@
 #define CHECK(x) do { if (!(x)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
 #include "efi.h"
+#include "../drivers/iokit/MiniIOShot.h"
 
 #define WIDTH 270
 #define HEIGHT 600
@@ -22,7 +23,8 @@
 #define BYTES ((uint64_t)STRIDE * HEIGHT)
 
 struct kernel_live {
-	uint64_t magic2, magic3, screen, magic4, screen_seq, screen_geometry;
+	uint64_t magic2, magic3, screen, magic4, screen_seq, screen_geometry, stop;
+	struct scan_shot_link shot;
 };
 #define KERNEL_LIVE_MAGIC2 2
 #define KERNEL_LIVE_MAGIC3 3
@@ -36,6 +38,8 @@ static uint64_t staged_len;
 static char said[256];
 static void print(const char *format, ...) { snprintf(said, sizeof(said), "%s", format); }
 
+static uint64_t dropped, win_base, win_size;
+static unsigned answer;
 static uint64_t now_us = 5000000;
 static uint8_t *surface[3], *firmware;
 static int block_next;
@@ -46,6 +50,17 @@ static void
 time_passes(uint64_t us)
 {
 	now_us += us;
+	if (kernel.shot.request) {
+		/* A delayed answer from the preceding ticket must never win. */
+		if (answer == 1) kernel.shot.reply = kernel.shot.request;
+		if (answer == 2) kernel.shot.reply = ~kernel.shot.request;
+		if (answer == 3) now_us += 1000;
+		if (answer == 4) kernel.stop = 1;
+		if (answer == 5) {
+			if (!dropped) kernel.shot.reply = kernel.shot.request;
+			else kernel.shot.reply = ~kernel.shot.request;
+		}
+	}
 	while (frame_us != 0 && now_us >= next_flip) {
 		unsigned shown = ++flips % 3, left = (shown + 2) % 3;
 
@@ -60,7 +75,6 @@ static uint64_t clock_read(void) { time_passes(1); return now_us * 192 / 10; }
 #define READ_SYSREG(r) fake_##r
 #define fake_CNTFRQ_EL0 19200000ull
 #define fake_CNTVCT_EL0 clock_read()
-static uint64_t dropped;
 static void
 flush_dcache(uint64_t start, uint64_t end)
 {
@@ -220,12 +234,63 @@ no_linear(void)
 	CHECK(!shot_width && !shot_height && !shot_stride && strstr(said, "UBWC"));
 }
 
+static void
+gpu_frame(void)
+{
+	start(0);
+	kernel.screen = ~0ULL;
+	kernel.shot.magic = SCAN_SHOT_MAGIC;
+	uint8_t *ram = aligned_alloc(SCAN_SHOT_PAGE, SCAN_SHOT_ALLOC);
+	CHECK(ram && SCAN_SHOT_PAGES == 638 && SCAN_SHOT_ALLOC == 10452992);
+	win_base = (uint64_t)(uintptr_t)ram;
+	win_size = SCAN_SHOT_ALLOC;
+	for (unsigned i = 0; i < SCAN_SHOT_PAGES; ++i) {
+		uint8_t *p = ram + (SCAN_SHOT_PAGES - 1 - i) * SCAN_SHOT_PAGE;
+		kernel.shot.pages[i] = (uint64_t)(uintptr_t)p;
+		memset(p, i & 255, SCAN_SHOT_PAGE);
+	}
+	answer = 1;
+	CHECK(take_screenshot() && !kernel.shot.request && kernel.shot.reply == 1);
+	CHECK(staged_len == 10444800 && dropped == staged_len && shot_width == 1080 &&
+	    shot_height == 2400 && shot_stride == 4352 && strstr(said, "reason=oem-screenshot"));
+	for (unsigned i = 0; i < staged_len; ++i)
+		CHECK((uint8_t)staged_data[i] == ((i / SCAN_SHOT_PAGE) & 255));
+	/* The returned blob is independent of the worker and of future frames. */
+	memset(ram, 88, SCAN_SHOT_ALLOC);
+	CHECK(!staged_data[0] && take_screenshot() && kernel.shot.reply == 2 && staged_data[0] == 88);
+	for (answer = 2; answer <= 5; ++answer) {
+		dropped = 0;
+		kernel.stop = 0;
+		CHECK(!take_screenshot() && !kernel.shot.request && !staged_data && !staged_len && !shot_width);
+		if (answer == 3) CHECK(dropped == 0);
+	}
+	answer = 1;
+	kernel.stop = 0;
+	uint64_t last = kernel.shot.pages[SCAN_SHOT_PAGES-1];
+	kernel.shot.pages[SCAN_SHOT_PAGES-1] = win_base + win_size;
+	CHECK(!take_screenshot() && !staged_data && !staged_len);
+	kernel.shot.pages[SCAN_SHOT_PAGES-1] = last + 1;
+	CHECK(!take_screenshot() && !staged_data && !staged_len);
+	free(ram);
+}
+
+static void
+gpu_no_room(void)
+{
+	start(0);
+	kernel.screen = ~0ULL;
+	kernel.shot.magic = SCAN_SHOT_MAGIC;
+	memory_left = false;
+	CHECK(!take_screenshot() && !kernel.shot.request && !staged_len && !staged_data);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "moving", moving }, { "moving_from_the_frame_itself", moving_from_the_frame_itself }, { "still", still },
 		{ "too_slow", too_slow }, { "older_kernel", older_kernel }, { "geometry", geometry }, { "no_linear", no_linear },
+		{ "gpu_frame", gpu_frame }, { "gpu_no_room", gpu_no_room },
 	};
 
 	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {

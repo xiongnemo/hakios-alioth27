@@ -27,6 +27,97 @@ constexpr uint32_t kFillHead = 64;                 // words written by CP_MEM_WR
 constexpr uint32_t kMemcpyMax = 64 * 1024;
 }  // namespace
 
+// The front slot is pinned by BoardGPU for this ticket. Never map it on
+// the CPU, even as a fallback. No other submission uses this user client.
+bool serviceScanoutShot(Gpu& gpu, uint32_t queue, uint64_t& lastTicket, void (*report)(const char*)) {
+    if (!gpu.shotWorker() || !gpu.scanoutUbwc() || gpu.poolEnabled() || !queue) return false;
+    auto& io = gpu.transport();
+    HakiosShot task{};
+    int error = io.call(kHakiosShot, &task, sizeof(task));
+    if (error || !task.ticket) {
+        if (!error && !task.op && !task.sid && !task.handle && !task.fence) return true; // idle
+        if (report) {
+            char line[96];
+            snprintf(line, sizeof(line), "fb-ubwc: shot worker stopped poll=%d", error);
+            report(line);
+        }
+        return false;
+    }
+    const auto start = io.nowNs();
+    uint32_t fence = 0;
+    // Synchronous: keep both objects, the packet buffer and the table live
+    // until the kernel has consumed the rows or taken over a pending fence.
+    auto finish = [&](const char* reason, uint32_t handle = 0, bool stop = false) {
+        HakiosShot reply{task.ticket, handle ? 1u : 2u, task.sid, handle, fence};
+        const int sent = io.call(kHakiosShot, &reply, sizeof(reply));
+        if (report) {
+            char line[224];
+            snprintf(line, sizeof(line),
+                     "fb-ubwc: shot ticket=%llu path=gpu-decode reason=%s fence=%u error=%d reply=%d us=%lld stop=%u",
+                     static_cast<unsigned long long>(task.ticket), reason, fence, error, sent,
+                     static_cast<long long>((io.nowNs() - start) / 1000), unsigned(stop));
+            report(line);
+        }
+        return !stop;
+    };
+    if (task.ticket <= lastTicket) return finish("stale-ticket");
+    lastTicket = task.ticket;
+    if (!task.sid || task.op || task.handle || task.fence) return finish("bad-ticket");
+    std::string why;
+    TextureDesc d;
+    d.format = PixelFormat::kBGRA8Unorm;
+    d.width = 1080;
+    d.height = 2400;
+    auto src = Texture::wrapSurface(gpu, task.sid, d, &why);
+    if (!src || !src->compressed() || !src->buffer()->bo().protectedScanout()) return finish("source-layout");
+
+    d.usage = kTextureUsageRenderTarget;
+    auto dst = Texture::make(gpu, d, &why);
+    constexpr uint32_t pitch = 4352, allocation = 10452992;
+    if (!dst || dst->compressed() || dst->bytesPerRow() != pitch || !dst->contents() ||
+        dst->gpuAddress() != dst->buffer()->gpuAddress() || dst->buffer()->bo().size() != allocation ||
+        !dst->buffer()->bo().handle()) return finish("destination");
+    // The blit overwrites all pixels. Do not leak row or page padding to
+    // the kernel, even if a fresh WC allocation came back dirty.
+    auto* rows = static_cast<uint8_t*>(dst->contents());
+    for (unsigned y = 0; y < d.height; ++y) memset(rows + y * pitch + 4 * d.width, 0, pitch - 4 * d.width);
+    memset(rows + d.height * pitch, 0, allocation - d.height * pitch);
+
+    auto table = gpu.newBo(render::kTableBytes, kBoWriteCombined, &error);
+    if (!table) return finish("table");
+    pm4::Stream packets;
+    const render::BlitRect whole{0, 0, d.width, d.height};
+    auto* stamps = static_cast<uint8_t*>(table->cpu());
+    if (!render::encodeBlit(packets, *src, 0, whole, *dst, 0, whole, false, table->gpuAddress(), stamps, &why))
+        return finish("encode");
+    // A fence can retire after a GPU reset. Require both flushes and a
+    // ticket-specific GPU write *after* the blit's last wait for memory.
+    const uint32_t tag[] = {uint32_t(task.ticket), uint32_t(task.ticket >> 32)};
+    memset(stamps + render::kTableHoleAt, 0, sizeof(tag));
+    packets.waitForIdle();
+    packets.memWrite(table->gpuAddress() + render::kTableHoleAt, tag, 2);
+    packets.waitForIdle();
+    const auto& words = packets.words();
+    auto ib = gpu.newBo(words.size() * 4, kBoGpuReadOnly | kBoWriteCombined, &error);
+    if (!ib) return finish("command-buffer");
+    memcpy(ib->cpu(), words.data(), words.size() * 4);
+    uint64_t before = 0, after = 0;
+    if ((error = gpu.param(kParamFaults, &before))) return finish("fault-counter");
+    if (io.nowNs() - start > 400000000) return finish("setup-deadline");
+    error = gpu.submit(queue, *ib, 0, uint32_t(words.size()),
+                       {{&src->buffer()->bo(), false}, {&dst->buffer()->bo(), true}, {table.get(), true}}, &fence);
+    if (error || !fence) return finish("submit", 0, !error || error == ETIMEDOUT);
+    if ((error = gpu.wait(queue, fence, 180000000))) return finish("wait", 0, true);
+    if ((error = gpu.param(kParamFaults, &after)) || before != after) return finish("gpu-reset", 0, true);
+    const auto* check = reinterpret_cast<const volatile uint32_t*>(stamps);
+    if (check[render::kTableClearFlushAt / 4] != render::kClearFlushValue ||
+        check[render::kTableTimestampsAt / 4 + 1] != 2 ||
+        check[render::kTableHoleAt / 4] != tag[0] || check[render::kTableHoleAt / 4 + 1] != tag[1])
+        return finish("missing-marker", 0, true);
+    if (io.nowNs() - start > 600000000) return finish("expired");
+    return finish("oem-screenshot", dst->buffer()->bo().handle());
+}
+
 void appendStream(pm4::Stream& to, const pm4::Stream& from);   // render.cpp's: a pass of its own onto the buffer's stream
 
 namespace {
@@ -198,6 +289,7 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, b
         *why = "the driver gave no buffer of " + std::to_string(length) + " bytes: " + strerror(error);
         return nullptr;
     }
+    if (gpu.shotWorker()) return std::make_shared<Buffer>(std::move(bo), length);
     if (!zero && reused && bo->cpu() != nullptr && length < bo->size()) {
         // Ensure padded trailing words past length (used by vec4 UBO fetches) are zeroed even on unzeroed pooled buffers.
         const uint64_t tail = std::min<uint64_t>(64, bo->size() - length);
@@ -438,6 +530,7 @@ void forgetSurfaceBuffers(const Gpu* gpu) {
 }
 
 void forgetSurfaceBuffer(const Gpu* gpu, const std::shared_ptr<Buffer>& b) {
+    if (gpu->shotWorker()) return;
     std::shared_ptr<Buffer> dropped;   // (let go after the lock)
     std::lock_guard<std::mutex> g(gSurfaceLock);
     for (auto it = gRecentSurfaces.begin(); it != gRecentSurfaces.end(); ++it) {
@@ -450,6 +543,17 @@ void forgetSurfaceBuffer(const Gpu* gpu, const std::shared_ptr<Buffer>& b) {
 }
 
 std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo* info, std::string* why) {
+    // One import per ticket on a separate user client. A cached handle
+    // could survive the pin on the displayed frame and name a later one.
+    if (gpu.shotWorker()) {
+        int error = 0;
+        auto bo = gpu.surfaceBo(surfaceId, info, &error);
+        if (!bo || !bo->protectedScanout()) {
+            *why = "fb-ubwc: missing protected scanout";
+            return nullptr;
+        }
+        return std::make_shared<Buffer>(std::move(bo), info->size);
+    }
     std::vector<std::shared_ptr<Buffer>> dropped;   // (let go after the lock: declared before it)
     std::lock_guard<std::mutex> g(gSurfaceLock);
     const auto id = std::make_pair(static_cast<const Gpu*>(&gpu), surfaceId);

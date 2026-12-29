@@ -38,6 +38,7 @@ shown_frame_now(void)
 		steady = (seq & 1) == 0 && (!counts || live->screen_seq == seq);
 	}
 	if (!steady) {
+		if (counts && live->shot.magic == SCAN_SHOT_MAGIC) f.at = 0;
 		return f;
 	}
 	/* The kernel deliberately withholds the address of a non-linear
@@ -87,12 +88,61 @@ shot_refused(void)
 	return 0;
 }
 
+/* A live compressed page is never a loader input. Ask the kernel for
+ * an independently fenced linear image. Copy only that image into the
+ * ordinary USB staging area. No physical page comes from the user client. */
+static int
+shot_decompressed(void)
+{
+	static uint64_t next;
+	struct kernel_live *live = (struct kernel_live *)(uintptr_t)running_live;
+	if (!live || live->magic4 != KERNEL_LIVE_MAGIC4 || live->shot.magic != SCAN_SHOT_MAGIC ||
+	    live->stop || live->screen != ~0ULL || next >= 0x7fffffffffffffffULL) return shot_refused();
+	struct scan_shot_link *link = &live->shot;
+	uint8_t *copy = shot_room(SCAN_SHOT_BYTES);
+	if (!copy) return shot_refused();
+	uint64_t ticket = ++next;
+	const uint64_t start = READ_SYSREG(CNTVCT_EL0);
+	const uint64_t limit = READ_SYSREG(CNTFRQ_EL0) * SCAN_SHOT_TIMEOUT_MS / 1000;
+	__atomic_store_n(&link->request, ticket, __ATOMIC_RELEASE);
+	int ok = 0;
+	while (READ_SYSREG(CNTVCT_EL0) - start < limit) {
+		uint64_t reply = __atomic_load_n(&link->reply, __ATOMIC_ACQUIRE);
+		if (reply == ~ticket || *(volatile uint64_t *)&live->stop) break;
+		if (reply != ticket) continue;
+		uint32_t done = 0;
+		for (unsigned i = 0; i < SCAN_SHOT_PAGES; ++i) {
+			uint64_t phys = link->pages[i];
+			if (!scan_shot_page(phys, win_base, win_size)) break;
+			uint32_t n = SCAN_SHOT_BYTES - done;
+			if (n > SCAN_SHOT_PAGE) n = SCAN_SHOT_PAGE;
+			flush_dcache(phys, phys + n);
+			memcpy(copy + done, (const void *)(uintptr_t)phys, n);
+			done += n;
+		}
+		ok = done == SCAN_SHOT_BYTES && READ_SYSREG(CNTVCT_EL0) - start < limit &&
+		    !*(volatile uint64_t *)&live->stop && __atomic_load_n(&link->reply, __ATOMIC_ACQUIRE) == ticket;
+		break;
+	}
+	/* Even a failed transfer must relinquish the pages. The producer
+	 * cannot recycle them until this store is visible. */
+	__atomic_store_n(&link->request, 0, __ATOMIC_RELEASE);
+	if (!ok) return shot_refused();
+	shot_width = 1080;
+	shot_height = 2400;
+	shot_stride = SCAN_SHOT_STRIDE;
+	staged_len = SCAN_SHOT_BYTES;
+	staged_data = (const char *)copy;
+	print("screenshot: staged GPU linear frame ticket=%d bytes=%d reason=oem-screenshot\n", ticket, staged_len);
+	return 1;
+}
+
 static int
 take_screenshot(void)
 {
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), took = 0, changes = 0;
 	struct shown_frame f = shown_frame_now();
-	if (!f.at) return shot_refused();
+	if (!f.at) return shot_decompressed();
 	uint8_t *copy = f.seq != 0 ? shot_room(f.stride * f.height) : NULL;
 	unsigned tries = 0;
 

@@ -12,6 +12,7 @@
  * Only valid while the kernel does not drive hardware that UEFI also uses.
  */
 #include <mach/mach_types.h>
+#include "../../iokit/Kernel/MiniIOShot.h"
 #include <machine/atomic.h>
 #include <kern/cpu_number.h>
 #include <kern/debug.h>
@@ -419,6 +420,7 @@ struct loader_live {
 	 * two change, so that the loader never takes one frame's address with another's geometry */
 	volatile uint64_t screen_seq;
 	volatile uint64_t screen_geometry;
+	struct scan_shot_link shot;
 };
 
 /*
@@ -436,7 +438,15 @@ struct loader_live loader_live = {
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
 	.magic3 = 0x334556494c554e58ULL,
 	.magic4 = 0x344556494c554e58ULL,
+	.shot = { .magic = SCAN_SHOT_MAGIC },
 };
+
+struct scan_shot_link *loader_scan_shot(void);
+struct scan_shot_link *
+loader_scan_shot(void)
+{
+	return &loader_live.shot;
+}
 
 void loader_screen_shown(uint64_t phys);
 void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);

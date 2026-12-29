@@ -50,6 +50,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include "GPUCost.h"
 #include "SurfaceSnapshot.h"
 #include "GPUHost.h"
+#include "MiniIOShot.h"
 #include <vm/vm_kern_xnu.h>             /* kmem_alloc for the allocation diagnostic (gemNew) */
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
 
@@ -109,6 +110,7 @@ enum {
 	kMsmSubmitQueueNew      = 0x4a,
 	kMsmSubmitQueueClose    = 0x4b,
 	kMsmSubmitQueueQuery    = 0x4c,
+	kHakiosShot            = 0x79,         /* dedicated backboardd connection, GPU decode on loader request */
 	kHakiosBootProgress    = 0x7a,         /* ours: how far the window server's shaders are, for the boot screen's bar */
 	kHakiosUserMemory      = 0x7b,         /* ours: pages of the caller's own as a buffer (Linux's userptr: hakios-metal, Turnip) */
 	kHakiosHost            = 0x7c,         /* ours: pages of the caller's own memory as a buffer (Metal's no-copy buffers) */
@@ -266,6 +268,29 @@ gpuRefusalSaid(void)
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
+static uint64_t gShotEpoch;
+static MiniIOSurface *gShotPin;
+static uint32_t gShotFence;
+static IOMemoryDescriptor *gShotOutput;
+static uint64_t gShotPublished, gShotTaken;
+extern "C" struct scan_shot_link *loader_scan_shot(void);
+
+/* Under gGPULock, including after a timeout or a client exit. The read
+ * ends only on real GPU retirement. No unbounded wait on the presenter. */
+static void
+gpuShotCollect(void)
+{
+	if (gShotPin && (!hakios_gpu_ready() || hakios_gpu_done(gShotFence))) {
+		fb_pair_leave(&gShotPin->pairAccess);
+		OSDecrementAtomic((volatile SInt32 *)&gShotPin->shownReading);
+		MiniIOSurfaceDrop(gShotPin);
+		gShotPin = NULL;
+	}
+	/* An in-flight USB upload uses the loader's own staging area. Only
+	 * the short page gather below needs this prepared memory. */
+	if (gShotOutput && __atomic_load_n(&loader_scan_shot()->request, __ATOMIC_ACQUIRE) != gShotPublished)
+		OSSafeReleaseNULL(gShotOutput);
+}
 static uint32_t gGPURotation;                  /* fb_rotation=1 adds a breakdown within gpu_cost_at only. */
 static uint32_t gGPUCostNext;                  /* gpu_cost_next=S optionally sample a second four seconds at S, after the first window. */
 static uint32_t gGPUCostAt;                    /* gpu_cost_at=S times backboardd submissions for four seconds at uptime S (gpu_log=1). */
@@ -395,6 +420,7 @@ gpuStopped(const char * why)
 
 	hakios_gpu_report(why);
 	gpuSayWhose();
+	++gShotEpoch;  /* no pre-reset capture can be published */
 	gGPUReported = !hakios_gpu_recover();
 	if (!gGPUReported) {
 		gpuBlame(guilty, stuck);
@@ -1020,6 +1046,12 @@ class HakiosGPUUserClient : public IOUserClient
 	task_t                  fTask;
 	struct gpu_buffer *     fBuffers;               /* handle n is fBuffers[n - 1] */
 	bool                    fClosed;                /* clientClose() gives everything back: nothing more is made (under gGPULock) */
+	bool                    fShotClient;
+	MiniIOSurface *         fShotSource;
+	uint64_t                fShotTicket, fShotEpoch;
+	uint32_t                fShotWriter, fShotFence, fShotHandle, fShotSid;
+	IOReturn shot(struct scan_shot_call *r);
+	void shotEnd(void);
 	uint32_t                fNextQueue;
 	uint32_t                fNextBuffer;            /* where the search for a free handle starts: one given back is not the next given */
 	uint32_t                fBufferCount;
@@ -1400,7 +1432,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 			if (said++ < 8) {
 				IOLog("HakiosGPU: the GPU is not done with what it was given: a buffer of %llu bytes stays its own\n", b->size);
 			}
-		} else if (b->surface == NULL && !b->client && hakios_gpu_ready() &&
+		} else if (!fShotClient && b->surface == NULL && !b->client && hakios_gpu_ready() &&
 		    keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
 			b->memory = NULL;               /* (now the kept one's) */
 		} else if (hakios_gpu_ready()) {
@@ -1494,6 +1526,7 @@ HakiosGPUUserClient::clientClose(void)
 		 * gemNew) and nothing more is kept (keep).
 		 */
 		fClosed = true;
+		if (fShotClient) shotEnd();
 		/*
 		 * what the client had the GPU do last may still be going on, in these buffers (its own last submission: every fence
 		 * of its buffers is one of its own. Not all the GPU had been given -- another program's second of work queued behind
@@ -1674,6 +1707,7 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
 bool
 HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags)
 {
+	if (fShotClient) return false;
 	if (flags & GPU_BUFFER_HOST) {
 		return false;                   /* the program's own pages: never another's */
 	}
@@ -1732,7 +1766,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	uint64_t old;
 
 	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
-	for (uint32_t i = 0; i < GPU_KEPT; i++) {
+	for (uint32_t i = 0; !fShotClient && i < GPU_KEPT; i++) {
 		struct gpu_kept * k = &fKept[i];
 
 		if (k->memory != NULL && began - k->since > old) {
@@ -1768,7 +1802,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			return kIOReturnSuccess;
 		}
 	}
-	for (uint32_t i = 0; gGPUSpare != 0 && !(request->flags & MSM_BO_GPU_READONLY) && i < GPU_SPARES; i++) {
+	for (uint32_t i = 0; !fShotClient && gGPUSpare != 0 && !(request->flags & MSM_BO_GPU_READONLY) && i < GPU_SPARES; i++) {
 		struct gpu_spare * s = &gSpares[i];
 
 		if (s->memory == NULL || s->making || s->size != size) {
@@ -1825,7 +1859,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		b->kernel = NULL;               /* (no kernel mapping is kept: gpu_cached=1 and gpu_keep=2 have nothing to clear) */
 		gGPUStat.made++;
 		gGPUStat.making += mach_absolute_time() - began;
-		spareAsked(size, true);
+		if (!fShotClient) spareAsked(size, true);
 	}
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
@@ -1926,7 +1960,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		MiniIOSurfaceDrop(s);
 		return kIOReturnUnsupported;
 	}
-	const bool readOnly = compressed && fPid != s->ubwcOwner;
+	const bool readOnly = compressed && (fShotClient || fPid != s->ubwcOwner);
 	size = compressed ? FB_SCAN_GPU : round_page_64(s->info.allocSize);
 	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
 	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
@@ -2252,6 +2286,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
 	uint64_t began, nanos, again, held = 0;
+	bool shotRead = false;
+	uint32_t shotHandle = 0;
 	struct gpu_cost cost;
 	const bool sample = gGPUCostAt && gpu_log && !fYields && proc_selfpid() == fPid &&
 	    gpu_cost_begin_pair(&cost, gGPUCostAt, gGPUCostNext, gpuCostUs());
@@ -2292,6 +2328,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 */
 	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
 		bool reading = false;
+		if (gShotPin) gpuShotCollect();
 
 		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {
 			struct gpu_buffer * b = buffer(bos[i].handle);
@@ -2347,6 +2384,16 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	for (uint32_t i = 0; i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
 
+		if (fShotClient && gShotOutput && b && b->memory == gShotOutput) {
+			IOLockUnlock(gGPULock);
+			goto out;
+		}
+		if (fShotClient && b) {
+			const uint32_t access = bos[i].flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE);
+			if (b->surface && b->surface == fShotSource && access == MSM_SUBMIT_BO_READ) shotRead = true;
+			if (!b->surface && !b->client && b->size == SCAN_SHOT_ALLOC && b->flags == SCAN_SHOT_WC &&
+			    (access & MSM_SUBMIT_BO_WRITE)) shotHandle = bos[i].handle;
+		}
 		/* gpuWait can drop the lock. Recheck after the fair wait and even
 		 * after the ordinary 30 ms reader bound. Never draw into either
 		 * half of a live pair, including an unconfirmed rollback. */
@@ -2472,6 +2519,18 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		goto out;
 	}
 	if (sample) gpu_cost_mark(&cost, GPU_COST_CHECK, gpuCostUs());
+	/* The held object can have rotated off screen during packet creation.
+	 * Under the same lock as every writer, reject any such reuse before
+	 * placing the decode on the ring. The caller cannot name a different
+	 * read generation or substitute a client or surface as staging. */
+	if (fShotClient && (!fShotSource || !fShotTicket || fShotFence || gShotPin || fShotEpoch != gShotEpoch ||
+	    !shotHandle || !shotRead || !MiniDisplayShotsEnabled() ||
+	    __atomic_load_n(&loader_scan_shot()->request, __ATOMIC_ACQUIRE) != fShotTicket ||
+	    __atomic_load_n(&fShotSource->drawn, __ATOMIC_ACQUIRE) != fShotWriter ||
+	    !hakios_gpu_done(fShotWriter))) {
+		IOLockUnlock(gGPULock);
+		goto out;
+	}
 	request->fence = hakios_gpu_submit(addresses, words, count, !fYields && proc_selfpid() == fPid);
 	/*
 	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
@@ -2481,7 +2540,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 */
 	if (request->fence == 0 && !gGPUReported) {
 		gpuStopped("the ring is full");
-		if (!gGPUReported) {
+		if (!gGPUReported && !fShotClient) {
 			request->fence = hakios_gpu_submit(addresses, words, count, !fYields && proc_selfpid() == fPid);
 		}
 	}
@@ -2495,6 +2554,16 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		stamp->held = held;
 		stamp->pid = proc_selfpid();
 		stamp->fence = request->fence;
+	}
+	if (fShotClient && request->fence) {
+		/* Transfer the held reference. It outlives even a client killed
+		 * before the completion message. No future writer can pass it. */
+		gShotPin = fShotSource;
+		fShotSource = NULL;
+		gShotFence = fShotFence = request->fence;
+		fShotHandle = shotHandle;
+		__atomic_add_fetch(&gShotPin->pairAccess.readers, 1u, __ATOMIC_SEQ_CST);
+		OSIncrementAtomic((volatile SInt32 *)&gShotPin->shownReading);
 	}
 	gpuOwnerNote(request->fence, fPid);
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
@@ -2747,6 +2816,113 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 	return ret;
 }
 
+/* The FBO is borrowed only for the read fence. The GPU's separate WC
+ * output is held until the loader has staged all pages, even if the
+ * worker exits early. It cannot enter either the spare or kept pool. */
+void
+HakiosGPUUserClient::shotEnd(void)
+{
+	if (fShotSource) {
+		MiniIOSurfaceDrop(fShotSource);
+		fShotSource = NULL;
+	}
+	if (fShotTicket) {
+		struct scan_shot_link *link = loader_scan_shot();
+		if (__atomic_load_n(&link->request, __ATOMIC_ACQUIRE) == fShotTicket &&
+		    scan_shot_pending(fShotTicket, __atomic_load_n(&link->reply, __ATOMIC_RELAXED)))
+			__atomic_store_n(&link->reply, ~fShotTicket, __ATOMIC_RELEASE);
+	}
+	fShotTicket = fShotFence = fShotHandle = fShotSid = 0;
+	gpuShotCollect();
+}
+
+IOReturn
+HakiosGPUUserClient::shot(struct scan_shot_call *r)
+{
+	static_assert(sizeof(*r) == 24, "scanout capture ABI");
+	if (fPid != proc_selfpid() || fTask != current_task() || strcmp(fName, "backboardd") ||
+	    gGPUCached || PAGE_SIZE != SCAN_SHOT_PAGE) return kIOReturnNotPermitted;
+	struct scan_shot_link *link = loader_scan_shot();
+	if (!r->op) {
+		if (r->ticket || r->sid || r->handle || r->fence || !MiniDisplayShotsEnabled())
+			return kIOReturnBadArgument;
+		/* No frame polling. The loader does not send an interrupt.
+		 * Sleep on a separate connection, without either device lock. */
+		IOLockLock(gGPULock);
+		if (fClosed || fShotTicket || (!fShotClient && (fBufferCount || fLastFence))) {
+			IOLockUnlock(gGPULock);
+			return kIOReturnNotReady;
+		}
+		fShotClient = true;
+		gpuShotCollect();
+		IOLockUnlock(gGPULock);
+		uint64_t ticket = __atomic_load_n(&link->request, __ATOMIC_ACQUIRE);
+		if (!ticket) {
+			IOSleep(80);
+			ticket = __atomic_load_n(&link->request, __ATOMIC_ACQUIRE);
+		}
+		if (!scan_shot_pending(ticket, __atomic_load_n(&link->reply, __ATOMIC_ACQUIRE))) {
+			if (ticket) IOSleep(1);
+			return kIOReturnSuccess;
+		}
+		uint32_t writer = 0;
+		MiniIOSurface *front = MiniDisplayShot(fPid, &writer);
+		IOLockLock(gGPULock);
+		gpuShotCollect();
+		if (!fClosed && !fShotTicket && !gShotPin && !gShotOutput && ticket > gShotTaken &&
+		    ticket == __atomic_load_n(&link->request, __ATOMIC_ACQUIRE)) {
+			gShotTaken = ticket;
+			if (front && !gGPUReported && hakios_gpu_ready() && hakios_gpu_done(writer)) {
+				fShotSource = front;
+				fShotWriter = writer;
+				fShotEpoch = gShotEpoch;
+				r->ticket = fShotTicket = ticket;
+				r->sid = fShotSid = front->sid;
+				front = NULL;
+			} else {
+				__atomic_store_n(&link->reply, ~ticket, __ATOMIC_RELEASE);
+			}
+		}
+		IOLockUnlock(gGPULock);
+		if (front) MiniIOSurfaceDrop(front);
+		if (!r->ticket) IOSleep(1);
+		return kIOReturnSuccess;
+	}
+
+	IOLockLock(gGPULock);
+	if (!fShotClient || fClosed || !fShotTicket || r->ticket != fShotTicket ||
+	    fShotSid != r->sid || (r->op != 1 && r->op != 2)) {
+		IOLockUnlock(gGPULock);
+		return kIOReturnBadArgument;
+	}
+	gpuShotCollect();
+	struct gpu_buffer *out = r->op == 1 && r->handle == fShotHandle && r->handle ? buffer(r->handle) : NULL;
+	bool good = out && !gShotOutput && MiniDisplayShotsEnabled() && !gGPUReported && hakios_gpu_ready() &&
+	    scan_shot_result(r, __atomic_load_n(&link->request, __ATOMIC_ACQUIRE),
+	    fShotFence, out->fence, hakios_gpu_done(fShotFence), fShotEpoch == gShotEpoch,
+	    !out->surface && !out->client && !out->map && out->memory &&
+	    OSDynamicCast(IOBufferMemoryDescriptor, out->memory) && out->memory->getLength() == SCAN_SHOT_ALLOC,
+	    out->size, out->flags);
+	for (unsigned i = 0; good && i < SCAN_SHOT_PAGES; ++i) {
+		IOByteCount length = 0;
+		addr64_t p = out->memory->getPhysicalSegment(i * SCAN_SHOT_PAGE, &length, kIOMemoryMapperNone);
+		good = length >= SCAN_SHOT_PAGE && scan_shot_page(p, 0, ~0ULL);
+		if (good) link->pages[i] = p;
+	}
+	if (good && __atomic_load_n(&link->request, __ATOMIC_ACQUIRE) == r->ticket) {
+		/* Memory came from gpuMakeMemory() and stays prepared until
+		 * release. Do not let a second submit target these pages. */
+		gShotOutput = out->memory;
+		gShotOutput->retain();
+		gShotPublished = r->ticket;
+		__atomic_store_n(&link->reply, r->ticket, __ATOMIC_RELEASE);
+	} else good = false;
+	shotEnd();
+	IOLockUnlock(gGPULock);
+	if (!good) IOLog("fb-ubwc: screenshot refused op=%u expired, failed or incomplete\n", r->op);
+	return good || r->op == 2 ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
 IOReturn
 HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
     IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
@@ -2768,6 +2944,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		struct hakios_show show;
 		struct hakios_worked worked;
 		struct hakios_boot_progress progress;
+		struct scan_shot_call shot;
 	} r;
 	size_t size = args->structureInputSize;
 	struct gpu_buffer * b;
@@ -2905,6 +3082,11 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	}
 	case kHakiosShow:
 		ret = show(&r.show);
+		break;
+	case kHakiosShot:
+		if (size != sizeof(r.shot) || !args->structureOutput || args->structureOutputSize < size)
+			return kIOReturnBadArgument;
+		ret = shot(&r.shot);
 		break;
 	case kHakiosBootProgress:
 		hakios_boot_progress(r.progress.done, r.progress.expected);
