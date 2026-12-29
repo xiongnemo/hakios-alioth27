@@ -3776,7 +3776,7 @@ hm_color_fb_path(const char *arg, const char *name)
 	return HM_FB_AUTO;
 }
 
-static bool hm_gmem_span, hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_plain, hm_gmem_single;
+static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single;
 
 static void
 hm_gmem_heavy_completed(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles)
@@ -4635,10 +4635,8 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
 		hm_gmem_grid = hm_gmem_grid_requested(chip, name, args);
-		hm_gmem_span = hm_gmem_span_requested(chip, name, args);
 		hm_gmem_single = hm_gmem_single_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
-		hm_gmem_plain = hm_gmem_plain_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
@@ -9554,23 +9552,6 @@ hm_touch_lat_on(void)
 		 */
 		const unsigned bits = hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u);
 		arcturus_engine_cb_set_gmem_off(_cb, bits);
-		if (hm_gmem_span) {
-			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits) &&
-			    (bits & (1u << 26)) && minDraws == 32 && !hm_fetch_blend;
-			static dispatch_once_t reportSpan;
-			dispatch_once(&reportSpan, ^{
-				hm_print("frP: span startup active=%u native=%u\n", (unsigned)active, (unsigned)hm_gmem_native);
-			});
-			if (active) arcturus_engine_cb_set_gmem_span(_cb, 1);
-		}
-		if (hm_gmem_plain) {
-			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
-			static dispatch_once_t reportPlain;
-			dispatch_once(&reportPlain, ^{
-				hm_print("frP: plain startup active=%u native=%u\n", (unsigned)active, (unsigned)hm_gmem_native);
-			});
-			if (active) arcturus_engine_cb_set_gmem_plain(_cb, 1);
-		}
 		if (hm_gmem_grid || hm_gmem_scroll || hm_gmem_single) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportGrid;

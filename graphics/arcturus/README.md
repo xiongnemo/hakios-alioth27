@@ -487,25 +487,6 @@ new layouts. Compare only with a matched `frP:` entry and its fence
 time. A count of 30 bins by itself says nothing about which shape ran.
 The trial is off by default.
 
-The A650 compositor trial `metal_gmem_span=backboardd` is off by
-default. Only the first render pass can qualify. It must load and store
-a full 1080×2400 BGRA8 target, use 30 tiles and have 60–256 draws with
-some framebuffer reads but fewer than half fetching. The trial uses
-ordinary raster order for the longest consecutive run of at least six
-eligible draws. These write just target zero, have no framebuffer reads,
-use at most 128 fragment words and pass the attachment alias checks.
-It keeps the original shader, blending, geometry and every draw. It
-drains on mode changes and invalidates before returning to ordered
-rasterization. Do not combine with fetch blending or another layout
-trial. Keep native routing identical in both arms.
-
-Use `metal_frame_map=backboardd` to capture a matching first pass in
-each measurement window. Look for `frP: span startup active=1` in the
-trial. The `frP: span q=` record pairs with pass zero of the same fence.
-Only `mode=1` tracks eligibility. Check `applied=longest` with a nonzero
-count and compare both pass and submission times against the control.
-A zero count gives no timing evidence for the change.
-
 The A650 compositor trial `metal_gmem_single=backboardd` is off by
 default. Use the automatic GMEM policy. The native policy can be on in
 both arms. Omit other layout trials. The trial keeps a system-memory
@@ -526,22 +507,16 @@ Use `tools/pass-preview.py --action return --require single` on a control
 trace before running a pair. A possible match still depends on actual
 bindings. Compare matched passes, CPU encoding time and the whole frame.
 
-The A650 `metal_gmem_plain=backboardd` trial leaves routing unchanged.
-Keep the grid and scroll arguments absent. In the first 16 draws, before
-two fetches or use of another colour target, an ordinary draw of at most
-128 fragment words to native single-sample BGRA8 (load and store) can use
-the normal RB path. The final pass can be longer than this prefix.
-Framebuffer reads still use raster ordering. Switching modes drains the
-pipeline and returning to ordered draws invalidates the texture cache
-before replay continues. This trial is off by default.
-
 Use the same `metal_frame_map=backboardd` windows in both runs. Each
-window reserves a complete frame for the first 10-tile native BGRA8
-load/store pass of each shape (5 draws with no fetch, 8 or 11 with
-one fetch). An earlier sysmem sample cannot spend this allowance.
+window reserves a sample for a native BGRA8 first pass with 30 tiles
+and at least 60 draws including some feedback below half the draw count.
+Short native Load/Store passes have separate samples for 5 draws with
+no fetch and 8 or 11 draws with one fetch. An earlier system-memory
+sample cannot spend these slots. A pass redirected from ten tiles by
+the single-fetch policy still qualifies.
 Match `frP: plain` to the original `frP:` by fence and pass index. In each hex
-mask bit zero is draw zero, through bit 15 at most. `normal` counts only
-draws that ran in GMEM with the trial's ordering. `fetch` and `blend`
+mask bit zero is draw zero, through bit 15 at most. The `normal=0` field
+keeps older readers compatible. `fetch` and `blend`
 indicate framebuffer reads and fixed-function blending. `tex` indicates
 a sampled fragment texture binding, with `ubwc`, `surf` and `native`
 showing compressed, IOSurface and 1080×2400 bindings. `clip` means the

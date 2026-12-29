@@ -760,13 +760,12 @@ void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb *cb, unsigned draw
 void arcturus_engine_cb_set_gmem_heavy(arcturus_engine_cb *cb, int on);
 /* Same comparison for the native 1080 x 2400 compositor. Mutually exclusive. */
 void arcturus_engine_cb_set_gmem_native(arcturus_engine_cb *cb, int on);
-void arcturus_engine_cb_set_gmem_span(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_grid(arcturus_engine_cb *cb, int on);
 unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb *cb);
-/* Independent 30-bin shape trial. Counts bound draw/bin intersections before visibility culling. */
+/* Try system memory for a short native pass with one fetching draw. */
 void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb *cb, int on);
+/* Independent 30-bin shape trial. Counts bound draw/bin intersections before visibility culling. */
 void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb *cb, int on);
-void arcturus_engine_cb_set_gmem_plain(arcturus_engine_cb *cb, int on);
 unsigned arcturus_engine_cb_scroll_stats(arcturus_engine_cb *cb, unsigned *rejected, uint64_t *strips, uint64_t *compact);
 /* Completion only. Reports just the passes that went to GMEM instead of the historical sysmem choice. */
 void arcturus_engine_cb_log_gmem_heavy(arcturus_engine_cb *cb, void (*emit)(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles));

@@ -292,11 +292,12 @@ build. The test checks completion and binning in both routes. Timing has no pass
 
 ### A650 optional pass diagnostics
 
-The three `scroll_span_` cases in `graphics/arcturus/validation/fp32_probe_test.cpp`
-and `graphics/arcturus/validation/render_test.cpp` check explicit activation,
-late selection of one run in 30 tiles, attachment aliases and ordering
-across skipped draws. They compare the model's clipped rows and registers.
-Physical cache coherence and the effect on cadence need a device run.
+The two `order_default_` cases in `graphics/arcturus/validation/render_test.cpp`
+check a 30-tile scrolling frame and a 10-tile pass mixing feedback and sampled
+textures. Each runs without binning, with binning and with some draws skipped.
+The tests compare the ordering register on every visible draw and the complete
+model image including row padding. `ARCTURUS_NATIVE_CAPTURE` saves the six
+submissions when running this filter. Use a separate file for each filter.
 
 The three `native_default_` tests in `graphics/arcturus/validation/render_test.cpp`
 exercise eight A650 submissions. They check BGRA loads and stores with both
@@ -307,13 +308,13 @@ command and BO tables and all referenced buffer bytes. Compare captures
 from the same synthetic inputs across revisions, just as for
 `ARCTURUS_DRAW_CAPTURE` in the draw timing tests.
 
-The existing Mesa suites in `graphics/arcturus/validation/fp32_probe_test.cpp`
-and `graphics/arcturus/validation/render_test.cpp` run the four `plain_gmem`
-cases. These check the opt-in, alias vetoes, visibility skips, the ordering
-register and both mode transitions per tile, plus a host row comparison.
-Both timing windows retain the first tiled sample of each short
-shape after a sysmem pass and exhausted frame timing buckets.
-They cannot test physical cache coherence on the phone.
+The `frame_map_samples_the_first_tiled_shape_in_each_window` test checks
+that a system-memory pass cannot hide a later tiled sample, even after the
+ordinary frame timing buckets are exhausted. The single-fetch tests in
+`graphics/arcturus/validation/fp32_probe_test.cpp` and
+`graphics/arcturus/validation/render_test.cpp` cover activation and final
+routing, including a vertex binding that aliases either attachment on the
+last draw. Timing and physical cache coherence require a device.
 
 The Mesa target below runs the three `pass_cost_` cases in
 `graphics/arcturus/validation/render_test.cpp` and
@@ -667,12 +668,12 @@ Run the synthetic tests and preview a single experimental policy from the
 repository root. Keep captures outside the checkout.
 
     python3 -IB graphics/arcturus/tools/pass_preview_test.py
-    python3 -IB graphics/arcturus/tools/pass-preview.py --detail --action return --require plain "$private/run.log"
+    python3 -IB graphics/arcturus/tools/pass-preview.py --detail --action return --require single "$private/run.log"
 
 The reader also accepts historical diagnostic records for retired trials.
 Each input is one final log with its optional adjacent .live file. Only
 complete, non-conflicting frP tables count. Unobserved per-draw checks
 remain unknown. Times are ceilings assuming free passes, never additive
-across switches. Use --target for the narrow plain experiment or --json
-for pass IDs. Exit 1 means zero candidates for --require, 2 bad data,
+across switches. Use --json for pass IDs. Exit 1 means zero candidates
+for --require, 2 bad data,
 3 missing coverage. A candidate is no guarantee of a change or a win.

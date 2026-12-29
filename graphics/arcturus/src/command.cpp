@@ -927,21 +927,21 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         head.tiles == 30 && head.draws >= 60 && head.fetches && 2 * head.fetches < head.draws &&
         primary.samples == 1 && primary.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
         primary.load == unsigned(LoadAction::kLoad) && primary.store == unsigned(StoreAction::kStore);
-    unsigned mask = 0, plainShapes = 0;
+    unsigned mask = 0, nativeShapes = 0;
     for (size_t i = 0; i < profiled_.size(); ++i) {
         if (!t[2*i] || t[2*i+1] <= t[2*i] || (i && t[2*i] < t[2*i-1])) return false;
         const auto& p = profiled_[i];
         if (p.kind != kPassDraw) continue;
         // A sysmem pass and a later tiled one can share the same frame
         // duration and large-pass route. Sample the short pass by its
-        // own final route, identically in the control and the plain trial.
+        // own final route, including a ten-tile plan redirected to sysmem.
         const auto& m = cost_->passes[i];
         if (p.width == 1080 && p.height == 2400 && (p.tiles == 10 || m.singleChanged) && m.samples == 1 &&
             m.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
             m.load == unsigned(LoadAction::kLoad) && m.store == unsigned(StoreAction::kStore)) {
-            if (p.draws == 5 && !p.fetches) plainShapes |= 1;
-            if (p.draws == 8 && p.fetches == 1) plainShapes |= 2;
-            if (p.draws == 11 && p.fetches == 1) plainShapes |= 4;
+            if (p.draws == 5 && !p.fetches) nativeShapes |= 1;
+            if (p.draws == 8 && p.fetches == 1) nativeShapes |= 2;
+            if (p.draws == 11 && p.fetches == 1) nativeShapes |= 4;
         }
         if (p.width == 1088 && p.height == 2432 && p.draws >= 10) mask |= 8;
         if (p.width == 1080 && p.height == 2400 && p.draws >= 60)
@@ -951,7 +951,7 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
     if (hasScroll && cost_->window <= 2) mask |= 1u << (cost_->window == 2 ? 31 : 30);
     // A single-window capture uses 0 instead of 1. The dual-window
     // capture uses 1 then 2, leaving bits 30 and 31 available.
-    if (cost_->window <= 2) mask |= plainShapes << (cost_->window == 2 ? 27 : 24);
+    if (cost_->window <= 2) mask |= nativeShapes << (cost_->window == 2 ? 27 : 24);
     if (!mask || !(mask & ~seen.fetch_or(mask))) return false;
     for (size_t i = 0; i < profiled_.size(); ++i) {
         const auto& p = profiled_[i];
@@ -976,17 +976,13 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
             snprintf(line, sizeof(line), "frP: single q=%u p=%zu from=10 changed=1!", fence_, i);
             emit(line);
         }
-        if (hasScroll && !i) {
-            snprintf(line, sizeof(line), "frP: span q=%u p=%zu mode=%u eligible=%u first=%u longest=%u applied=%u!",
-                     fence_, i, unsigned(gmemSpan_), unsigned(m.spanEligible), unsigned(m.spanFirst),
-                     unsigned(m.spanLength), unsigned(m.spanApplied));
-            emit(line);
-        }
         if (p.kind == kPassDraw && p.width == 1080 && p.height == 2400 && m.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
-            ((p.draws <= 16 && p.fetches <= 1) || m.plain)) {
-            snprintf(line, sizeof(line), "frP: plain q=%u p=%zu n=%u normal=%x fetch=%x blend=%x tex=%x ubwc=%x surf=%x native=%x clip=%x"
+            p.draws <= 16 && p.fetches <= 1) {
+            // Keep the historical input-mask record parseable. All draws
+            // retain the regular framebuffer ordering policy.
+            snprintf(line, sizeof(line), "frP: plain q=%u p=%zu n=%u normal=0 fetch=%x blend=%x tex=%x ubwc=%x surf=%x native=%x clip=%x"
                      " first=%u/%ux%u/%u/%x/%x!",
-                     fence_, i, p.draws, unsigned(m.plain), unsigned(m.fetch), unsigned(m.blend), unsigned(m.sampledFS),
+                     fence_, i, p.draws, unsigned(m.fetch), unsigned(m.blend), unsigned(m.sampledFS),
                      unsigned(m.ubwcFS), unsigned(m.surfaceFS), unsigned(m.nativeFS), unsigned(m.fullClip),
                      cost_->firstSample(unsigned(i)), m.firstW, m.firstH, m.firstFormat,
                      unsigned(m.firstDraws), unsigned(m.otherDraws));
