@@ -529,8 +529,11 @@ Framebuffer reads still use raster ordering. Switching modes drains the
 pipeline and returning to ordered draws invalidates the texture cache
 before replay continues. This trial is off by default.
 
-Use the same `metal_frame_map=backboardd` windows in both runs. Match
-`frP: plain` to the original `frP:` by fence and pass index. In each hex
+Use the same `metal_frame_map=backboardd` windows in both runs. Each
+window reserves a complete frame for the first 10-tile native BGRA8
+load/store pass of each shape (5 draws with no fetch, 8 or 11 with
+one fetch). An earlier sysmem sample cannot spend this allowance.
+Match `frP: plain` to the original `frP:` by fence and pass index. In each hex
 mask bit zero is draw zero, through bit 15 at most. `normal` counts only
 draws that ran in GMEM with the trial's ordering. `fetch` and `blend`
 indicate framebuffer reads and fixed-function blending. `tex` indicates

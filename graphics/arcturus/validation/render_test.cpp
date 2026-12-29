@@ -9612,6 +9612,61 @@ TEST(plain_gmem_excludes_a_buffer_alias_and_mixed_policies) {
     }
 }
 
+// An earlier sysmem occurrence must not consume the only opportunity to
+// observe the same short pass in tiles. Use the actual route after a native
+// retry and exhaust every ordinary frame/time bucket before sampling.
+TEST(plain_gmem_samples_the_first_tiled_shape_in_each_window) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr uint32_t W = 1080, H = 2400;
+    const Program fetch{kernels::tri_flat_vs_air,kernels::tri_fb_fs_air,Linkage{},"plain_fetch"};
+    const Program flat = flatProgram();
+    for (bool on : {false, true}) {
+        std::atomic<unsigned> seen{0xffffffu};
+        for (unsigned window : {1u, 2u}) {
+            for (unsigned n : {5u, 8u, 11u}) {
+                for (bool light : {true, false}) {
+                    Rig r;
+                    auto target0 = target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+                    RenderPass pass;
+                    pass.color0 = target0.get();
+                    pass.load = LoadAction::kLoad;
+                    pass.store = StoreAction::kStore;
+                    r.queue->noteDraws(render::tuneKeyOf(pass),0,light ? 1 : 90);
+                    auto cb = r.queue->commandBuffer();
+                    cb->setGmemOff(0x04000280u);
+                    cb->setGmemMinDraws(32);
+                    cb->setGmemNative(true);
+                    cb->setGmemPlain(on);
+                    cb->enableSubmitCost(window);
+                    cb->setProfile(true);
+                    const unsigned reads = n == 5 ? 0u : n == 8 ? 0x40u : 0x10u;
+                    for (unsigned i = 0; i < n; ++i)
+                        CHECK(cb->draw((reads >> i) & 1 ? fetch : flat,pass,wholeDraw(6,W,H),{},{}));
+                    cb->commit();
+                    cb->waitUntilCompleted();
+                    CHECK(cb->status() == CommandBuffer::kCompleted);
+                    CHECK_EQ(r.fake->stats().faults,0u);
+                    CHECK_EQ(cb->counts().tiles,light ? 0u : 10u);
+                    const auto& m = cb->submitCost()->passes[0];
+                    CHECK_EQ(m.fetch,reads);
+                    CHECK_EQ(m.plain, on && !light ? ((1u << n) - 1) & ~reads : 0u);
+                    static std::vector<std::string> lines;
+                    lines.clear();
+                    auto emit = [](const char* s) { lines.emplace_back(s); };
+                    CHECK_EQ(cb->logFrameMap(emit,seen),!light);
+                    CHECK(!cb->logFrameMap(emit,seen));
+                    CHECK_EQ(lines.size(),light ? 0u : n == 5 ? 3u : 2u);
+                    if (lines.size() >= 2) {
+                        CHECK(has(lines[0],"route=G"));
+                        CHECK(has(lines[1],"frP: plain "));
+                        CHECK_EQ(has(lines[1],"normal=0 "),!on);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // A heavy predecessor can leave a short pass in tiles. Change only the
 // native five-draw match. The optional sample probes must bracket the
 // exact five draws and never consume a value before fence completion.

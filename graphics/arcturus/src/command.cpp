@@ -952,7 +952,7 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
     };
     unsigned shortSeen = 0, attempted = 0, fused = 0, tiles = 0, mrt = 0, veto = 0, saved2D = 0;
     bool hasFive = false;
-    unsigned mask = 0;
+    unsigned mask = 0, plainShapes = 0;
     for (size_t i = 0; i < profiled_.size(); ++i) {
         if (gmemShort_) {
             const auto& m = cost_->passes[i];
@@ -972,6 +972,17 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         if (!t[2*i] || t[2*i+1] <= t[2*i] || (i && t[2*i] < t[2*i-1])) return false;
         const auto& p = profiled_[i];
         if (p.kind != kPassDraw) continue;
+        // A sysmem pass and a later tiled one can share the same frame
+        // duration and large-pass route. Sample the short pass by its
+        // own final route, identically in the control and the plain trial.
+        const auto& m = cost_->passes[i];
+        if (p.width == 1080 && p.height == 2400 && p.tiles == 10 && m.samples == 1 &&
+            m.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
+            m.load == unsigned(LoadAction::kLoad) && m.store == unsigned(StoreAction::kStore)) {
+            if (p.draws == 5 && !p.fetches) plainShapes |= 1;
+            if (p.draws == 8 && p.fetches == 1) plainShapes |= 2;
+            if (p.draws == 11 && p.fetches == 1) plainShapes |= 4;
+        }
         if (p.width == 1088 && p.height == 2432 && p.draws >= 10) mask |= 8;
         if (p.width == 1080 && p.height == 2400 && p.draws >= 60)
             mask |= cost_->passes[i].changed ? 4u : p.tiles ? 2u : 1u;
@@ -981,6 +992,9 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
     // submission used up the timing bucket or this run is faster.
     if (hasFive && cost_->window <= 2) mask |= 1u << (18 + cost_->window);
     if (shortSeen && cost_->window <= 2) mask |= 1u << (21 + cost_->window);
+    // A single-window capture uses 0 instead of 1. The dual-window
+    // capture uses 1 then 2, leaving bits 30 and 31 available.
+    if (cost_->window <= 2) mask |= plainShapes << (cost_->window == 2 ? 27 : 24);
     if (!mask || !(mask & ~seen.fetch_or(mask))) return false;
     for (size_t i = 0; i < profiled_.size(); ++i) {
         const auto& p = profiled_[i];
