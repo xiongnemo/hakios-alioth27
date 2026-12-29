@@ -316,6 +316,12 @@ ordinary frame timing buckets are exhausted. The single-fetch tests in
 routing, including a vertex binding that aliases either attachment on the
 last draw. Timing and physical cache coherence require a device.
 
+The A650 Mesa host target also runs the coverage cases in
+`graphics/arcturus/validation/ca_paths_test.cpp`, `fetch_nir_test.cpp`
+and `render_test.cpp`. They check the transform proof, inline vertex
+lifetime, packet and buffer identity on refusal, and pixel coverage.
+Use ArcFetch `--cover` for the six on-device comparisons.
+
 The Mesa target below runs the three `pass_cost_` cases in
 `graphics/arcturus/validation/render_test.cpp` and
 `graphics/arcturus/validation/ubwc_test.cpp`. They check the three

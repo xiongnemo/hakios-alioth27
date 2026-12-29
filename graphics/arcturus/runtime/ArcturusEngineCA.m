@@ -3783,6 +3783,7 @@ hm_color_fb_path(const char *arg, const char *name)
 }
 
 static bool hm_gmem_prefix;
+static bool hm_cover, hm_cover_probe;
 static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single;
 
 static void
@@ -4686,6 +4687,10 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_grid = hm_gmem_grid_requested(chip, name, args);
 		hm_gmem_prefix = hm_gmem_prefix_requested(chip, name, args,
 		    !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL);
+		const char *coverArgs = !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL;
+		hm_cover = hm_cover_requested(chip, name, args, coverArgs);
+		hm_cover_probe = hm_cover_probe_requested(chip, name, coverArgs, hm_cover);
+		if (hm_cover || hm_cover_probe) hm_print("frP: cover startup active=%u in %s\n", (unsigned)hm_cover, name);
 		hm_gmem_single = hm_gmem_single_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
@@ -9246,7 +9251,7 @@ static char hm_delivery_key;
  * this way that was 25 buffers a frame, and every draw of the home screen paid 70 us for them on average
  * (logs/063415-run.log: 520 to 546 buffers made in 2 s, 45 before).
  */
-#define HM_ARENA_BYTES (64 * 1024)
+#define HM_ARENA_BYTES ARCTURUS_ENGINE_ARENA_BYTES
 #define HM_ARENA_ALIGN 256          /* (as a constant buffer's binding wants it) */
 #define HM_ARENA_POOL 64
 static pthread_mutex_t hm_arena_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -9273,6 +9278,9 @@ hm_arenas_give(NSArray *arenas)
 	pthread_mutex_lock(&hm_arena_lock);
 	if (hm_arena_pool == nil) hm_arena_pool = [[NSMutableArray alloc] init];
 	for (ArcturusBuffer *arena in arenas) {
+		/* cb_free drained the recorder. Do not pool storage still referenced
+		 * by an ICB or a quarantined command. The caller releases its array. */
+		if (hm_cover && !arcturus_engine_buffer_scratch_alone([arena hakiosUploadSource])) continue;
 		if ([hm_arena_pool count] < HM_ARENA_POOL) [hm_arena_pool addObject:arena];
 	}
 	pthread_mutex_unlock(&hm_arena_lock);
@@ -9586,8 +9594,9 @@ hm_touch_lat_on(void)
 	}
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
-		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
-		if (hm_cost_epoch) {
+		arcturus_engine_cb_set_profile(_cb, hm_fps_on() || hm_cover_probe);
+		if (hm_cover || hm_cover_probe) arcturus_engine_cb_set_cover(_cb, hm_cover, hm_cover_probe);
+		if (hm_cost_epoch && !hm_cover_probe) {
 			unsigned window = hm_cost_window(hm_cost_epoch, hm_cost_next, hm_now_us());
 			if (window && hm_cost_next && hm_frame_map) arcturus_engine_cb_enable_window_cost(_cb, window);
 			else if (window) arcturus_engine_cb_enable_submit_cost(_cb);
@@ -11411,8 +11420,9 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 		fprintf(stderr, "tl: M made %.0f committed %.0f done %.0f gpu %.0f\n", [self hakiosCreatedAt] * 1e6,
 			[self hakiosCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
 	}
-	if (hm_frame_map) arcturus_engine_cb_log_frame_map(cb, hm_cost_emit);
-	else if (hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);
+	if (hm_cover || hm_cover_probe) arcturus_engine_cb_log_cover(cb, hm_cost_emit);
+	if (!hm_cover_probe && hm_frame_map) arcturus_engine_cb_log_frame_map(cb, hm_cost_emit);
+	else if (!hm_cover_probe && hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);
 	if (hm_gmem_scroll) {
 		unsigned rejected = 0;
 		uint64_t strips = 0, compact = 0;
@@ -14134,7 +14144,10 @@ hm_prewarm_start(void)
 {
 	/* A new ordinary binding (including nil or bytes) cannot inherit an old dynamic stride.
 	 * Moving the offset of the same binding leaves its stride in place. */
-	if (index < HM_MAX_BUFFERS) _pass.vertex.strides[index] = 0;
+	if (index < HM_MAX_BUFFERS) {
+		_pass.vertex.strides[index] = 0;
+		_pass.vertex.vertexBytes[index] = 0;
+	}
 	[self hakiosBind:buffer offset:offset atIndex:index stage:"vertex" table:_vsBuffers ptrs:_vsBufPtr offsets:_vsOffsets highest:&_vsHighest];
 }
 
@@ -14147,6 +14160,7 @@ hm_prewarm_start(void)
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	if (index < HM_MAX_BUFFERS && _vsBuffers[index] != nil) {
+		_pass.vertex.vertexBytes[index] = 0;
 		_vsOffsets[index] = offset;
 	}
 }
@@ -14205,6 +14219,11 @@ hm_prewarm_start(void)
 
 	if (buffer != nil) {
 		[self setVertexBuffer:buffer offset:offset atIndex:index];
+		/* hakiosScratch copied exactly this range into command-private storage.
+		 * Do not extend the proof into padding, another binding, or a path rewrite. */
+		if (hm_cover && !_inPathDraw && index < HM_MAX_BUFFERS && bytes && length && length <= HM_ARENA_BYTES &&
+		    _vsBuffers[index] == buffer && _vsOffsets[index] == offset && _vsBufPtr[index])
+			_pass.vertex.vertexBytes[index] = (uint32_t)length;
 	}
 }
 
@@ -15512,6 +15531,9 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	memcpy(strides, _pass.vertex.strides, sizeof(strides));
 	id args = rebound.args ?: (gpuRange ? hm_icb_arguments(buffer, commands, slots, NO, (id)_commandBuffer, gpuRange, at, cb) : nil);
 	if (gpuRange && !args) return;
+	/* ICB replay replaces the tables directly. Also forget inherited ranges
+	 * after replay, even when the original buffer handles are restored. */
+	memset(_pass.vertex.vertexBytes, 0, sizeof(_pass.vertex.vertexBytes));
 	NSUInteger record = 0;
 	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
 	for (ArcturusIndirectCommand *cmd in commands) {

@@ -1,0 +1,7 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 185
+/hakios/bin/ArcFetch --cover --args metal_fb=gmem:ArcFetch+metal_cover=0
+/hakios/bin/ArcFetch --cover --args metal_fb=gmem:ArcFetch+metal_cover=ArcFetch
+/hakios/bin/ArcFetch --cover --args metal_fb=sysmem:ArcFetch+metal_cover=0
+/hakios/bin/ArcFetch --cover --args metal_fb=sysmem:ArcFetch+metal_cover=ArcFetch

@@ -223,6 +223,8 @@ struct arcturus_engine_queue {
     ~arcturus_engine_queue() { deferrer.reset(); }
 };
 struct arcturus_engine_cb {
+    bool cover = false, coverProbe = false;   // set on the recorder before the first draw
+    uint32_t coverDraws = 0, coverTagged = 0, coverSlot0 = 0, coverPeak = 0;
     // Each recording, including a parallel encoder's, owns a pair of
     // tessellator rings. Pack immutable VS/HS parameters in a page at a
     // time, with a fresh range for each API call until the GPU is done.
@@ -768,6 +770,9 @@ arcturus_engine_buffer* arcturus_engine_buffer_upload_copy(arcturus_engine_devic
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }
+int arcturus_engine_buffer_scratch_alone(const arcturus_engine_buffer* b) {
+    return b && b->buffer && b->buffer.use_count() == 1 && !b->buffer->bo().host();
+}
 int arcturus_engine_buffer_prepare_icb_slots(arcturus_engine_buffer* b, unsigned primary, unsigned fragment) {
     return b && b->buffer && compilerGpuIcbEnabled() && b->buffer->prepareSlotCommands(primary, fragment);
 }
@@ -1718,6 +1723,59 @@ unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb* cb) {
 void arcturus_engine_cb_set_gmem_prefix(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemPrefix(on != 0); });
     cb->cb->setGmemPrefix(on != 0);
+}
+
+void arcturus_engine_cb_set_cover(arcturus_engine_cb* cb, int on, int probe) {
+    auto setup = [cb, on, probe] {
+        cb->cover = on != 0;
+        cb->coverProbe = probe != 0;
+        cb->cb->setCover(cb->cover);
+        // ArcFetch only wants counters, including on a deferred recorder.
+        // No recorder CPU durations are reported as client timings.
+        if (probe) cb->cb->enableSubmitCost();
+    };
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, std::move(setup));
+    setup();
+}
+
+void arcturus_engine_cb_log_cover(arcturus_engine_cb* cb, void (*emit)(const char*)) {
+    if (!emit || cb->cb->status() != CommandBuffer::kCompleted) return;
+    if (!cb->coverProbe) {
+        if (!cb->coverDraws) return;
+        // Count draws with a validated setVertexBytes binding, before
+        // geometry and previous writes veto the proof. No application bytes.
+        static std::atomic<uint32_t> buffers{0}, draws{0}, tagged{0}, slot0{0}, peak{0};
+        const auto order = std::memory_order_relaxed;
+        const auto n = buffers.fetch_add(1, order) + 1;
+        const auto total = draws.fetch_add(cb->coverDraws, order) + cb->coverDraws;
+        const auto yes = tagged.fetch_add(cb->coverTagged, order) + cb->coverTagged;
+        const auto zero = slot0.fetch_add(cb->coverSlot0, order) + cb->coverSlot0;
+        auto old = peak.load(order);
+        while (old < cb->coverPeak && !peak.compare_exchange_weak(old, cb->coverPeak, order)) {}
+        if (n == 1 || !(n % 256)) {
+            char line[144];
+            snprintf(line, sizeof(line), "frP: cover source buffers=%u draws=%u tagged=%u slot0=%u peak=%u limit=%u!",
+                     n, total, yes, zero, peak.load(order), ARCTURUS_ENGINE_ARENA_BYTES);
+            emit(line);
+        }
+        return;
+    }
+    const auto* cost = cb->cb->submitCost();
+    if (!cost || cost->overflow) {
+        emit("frP: cover unavailable!");
+        return;
+    }
+    const auto passes = cb->cb->passTimes();
+    for (size_t i = 0; i < passes.size() && i < CommandBuffer::kMaxProfiled; ++i) {
+        const auto& p = passes[i];
+        if (p.kind != CommandBuffer::kPassDraw) continue;
+        const auto& m = cost->passes[i];
+        char line[160];
+        snprintf(line, sizeof(line), "frP: cover q=%u p=%zu %ux%u d=%u t=%u dead=%u load=%u known=%u!",
+                 cb->cb->fenceNumber(), i, p.width, p.height, p.draws, p.tiles,
+                 unsigned(m.dead), unsigned(m.coverLoad), unsigned(m.known));
+        emit(line);
+    }
 }
 
 void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb* cb, int on) {
@@ -2936,6 +2994,35 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
         d.allowSignedBase = pass->vertex.allow_signed_base != 0;
         static_assert(sizeof d.vertexStrides == sizeof pass->vertex.strides);
         std::memcpy(d.vertexStrides, pass->vertex.strides, sizeof d.vertexStrides);
+        // PassCopy snapshots each extent together with the binding and offset.
+        // Never transfer it to a rebinding performed by argument expansion.
+        static_assert(sizeof d.vertexBytes == sizeof pass->vertex.vertexBytes);
+        if (cb->cover) ++cb->coverDraws;
+        if (cb->cover && !patchScratch && !indexBuffer && !indirect && vsBuffers) {
+            // A set may occupy the same index as its own expanded member.
+            // Even pointer+offset equality is not proof of a direct binding.
+            uint32_t indirectSlots = 0;
+            for (const auto& r : effective->vs->resources) {
+                if (r.argbufSet == ~0u) continue;
+                if (r.argbufSet < 31) indirectSlots |= 1u << r.argbufSet;
+                if ((r.kind == Resource::kConstantBuffer || r.kind == Resource::kDeviceBuffer) && r.index < 31)
+                    indirectSlots |= 1u << r.index;
+            }
+            bool tagged = false;
+            for (unsigned i = 0; i < vsCount && i < 31 && i < vsb.buffers.size(); ++i) {
+                const uint32_t bytes = pass->vertex.vertexBytes[i];
+                if (!bytes || bytes > ARCTURUS_ENGINE_ARENA_BYTES || !vsBuffers[i] || (indirectSlots & (1u << i))) continue;
+                const auto& b = vsb.buffers[i];
+                if (!b.buffer || b.buffer != vsBuffers[i]->buffer.get() || b.offset != (vsOffsets ? vsOffsets[i] : 0) ||
+                    b.buffer->gpuOnly() || b.buffer->bo().host() || !b.buffer->contents() ||
+                    b.offset > b.buffer->length() || bytes > b.buffer->length() - b.offset) continue;
+                d.vertexBytes[i] = bytes;
+                cb->coverPeak = std::max(cb->coverPeak, bytes);
+                tagged = true;
+            }
+            cb->coverTagged += tagged;
+            cb->coverSlot0 += d.vertexBytes[0] != 0;
+        }
         if (pass->stencil_state_set) {
             auto face = [](const arcturus_engine_render_pass::arcturus_engine_stencil_face& f) {
                 return StencilFace{f.compare, f.stencil_fail, f.depth_fail, f.pass, f.read_mask, f.write_mask};

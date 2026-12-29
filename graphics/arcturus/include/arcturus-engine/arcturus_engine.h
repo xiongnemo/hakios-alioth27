@@ -129,6 +129,10 @@ arcturus_engine_buffer *arcturus_engine_buffer_upload_copy(arcturus_engine_devic
 void arcturus_engine_buffer_free(arcturus_engine_buffer *buffer);
 void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer *buffer);
+/* Command-private setBytes storage. A quarantined submission or an ICB
+ * retaining its source prevents recycling the original allocation. */
+int arcturus_engine_buffer_scratch_alone(const arcturus_engine_buffer *buffer);
+#define ARCTURUS_ENGINE_ARENA_BYTES (64u * 1024u)
 uint64_t arcturus_engine_buffer_gpu_address(arcturus_engine_buffer *buffer);
 int arcturus_engine_buffer_prepare_indexed_icb(arcturus_engine_buffer *buffer);
 /* Each returned binding holds a reference transferred to the caller. */
@@ -624,6 +628,7 @@ struct arcturus_engine_render_pass {
 	struct {
 		uint16_t allow_signed_base;          /* opt in to signed direct indexed draws */
 		uint16_t strides[31];                 /* by buffer, zero if unspecified. A UINT32_MAX layout consumes one. */
+		uint32_t vertexBytes[31];            /* exact setVertexBytes extent at the bound offset, zero for ordinary bindings */
 	} vertex;
 	unsigned depth_resolve;   /* the parent will read the stored samples, including a parallel child's Clear */
 };
@@ -782,6 +787,8 @@ void arcturus_engine_cb_set_gmem_grid(arcturus_engine_cb *cb, int on);
 unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb *cb);
 /* Try system memory for a short native pass with one fetching draw. */
 void arcturus_engine_cb_set_gmem_prefix(arcturus_engine_cb *cb, int on);
+void arcturus_engine_cb_set_cover(arcturus_engine_cb *cb, int on, int probe);
+void arcturus_engine_cb_log_cover(arcturus_engine_cb *cb, void (*emit)(const char *));
 void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb *cb, int on);
 /* Independent 30-bin shape trial. Counts bound draw/bin intersections before visibility culling. */
 void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb *cb, int on);

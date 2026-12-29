@@ -3,6 +3,33 @@
 
 #include "fp32_probe.h"
 
+/* Only the named compositor or the on-device pixel comparison. ArcFetch
+ * can explicitly turn the experiment off in one half of the comparison. */
+static inline bool
+hm_cover_requested(uint32_t chip, const char *name, const char *args, const char *probe)
+{
+	const char *v;
+	size_t n;
+	if (chip != 0x06050002u || !name || (strcmp(name, "backboardd") && strcmp(name, "ArcFetch"))) return false;
+	if (!strcmp(name, "ArcFetch") && probe) {
+		if (!hm_device_option(probe, "metal_cover", &v, &n)) return false;
+		if (v) return n == strlen(name) && !memcmp(v, name, n);
+	}
+	return hm_device_option(args, "metal_cover", &v, &n) && v &&
+	       n == strlen(name) && !memcmp(v, name, n);
+}
+
+/* Match the profiling overhead on ArcFetch's explicit control run too.
+ * Never arm a counter just because the system booted with metal_cover=0. */
+static inline bool
+hm_cover_probe_requested(uint32_t chip, const char *name, const char *probe, bool enabled)
+{
+	const char *v;
+	size_t n;
+	if (chip != 0x06050002u || !name || strcmp(name, "ArcFetch")) return false;
+	return enabled || (hm_device_option(probe, "metal_cover", &v, &n) && v && n == 1 && *v == '0');
+}
+
 /* Require the compositor or the pixel test by name. Both need metal_gmem_off=640 besides: every draw in raster order. */
 static inline bool
 hm_gmem_prefix_requested(uint32_t chip, const char *name, const char *args, const char *probe)

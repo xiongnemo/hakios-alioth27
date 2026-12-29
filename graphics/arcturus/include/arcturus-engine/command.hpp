@@ -281,6 +281,7 @@ public:
         // texture pointers. Only pass indices and bitsets leave this buffer.
         struct Pass {
             uint64_t sampled = 0;
+            uint32_t dead = 0, coverLoad = 0, known = 0, full = 0, veto = 0;
             uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
             uint32_t largestFS = 0, load = 0, store = 0;
             uint32_t blur = 0, downsample = 0, glass = 0;
@@ -407,6 +408,7 @@ public:
     void setGmemGrid(bool on) { gmemGrid_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
     // Keep raster ordering from the first colour fetch through the end of a pass.
+    void setCover(bool on) { cover_ = on; }
     void setGmemPrefix(bool on) { gmemPrefix_ = on; }
     void setGmemSingle(bool on) { gmemSingle_ = on; }
     struct ScrollStats {
@@ -525,6 +527,7 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
+    bool cover_ = false;
     bool gmemPrefix_ = false;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;
     ScrollStats scrollStats_;
@@ -647,6 +650,10 @@ private:
         // in BODIES, deduplicated among themselves from nothing (BODY_REGS) since each tile replays them after the
         // tile's own register writes, and closePass puts them in the tiles.
         bool gmem = false;
+        // Offsets point just past the pass head, never into the preceding pass.
+        size_t coverBegin = 0, coverSys = 0;
+        uint32_t dead = 0, known = 0, full = 0, veto = 0;
+        bool coverUnsafe = false, overwrite = false;
         render::GmemPlan plan;
         // Only for the native grid trial. Draw tables are private, unsubmitted
         // pieces owned by this command buffer until after its fence.

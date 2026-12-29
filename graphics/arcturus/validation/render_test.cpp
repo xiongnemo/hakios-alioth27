@@ -22,6 +22,7 @@
 #include "arcturus-engine/compiler.hpp"
 #include "arcturus-engine/fake_gpu.hpp"
 #include "arcturus-engine/render.hpp"
+#include "arcturus-engine/cover.hpp"
 #include "arcturus-engine/texture.hpp"
 #include "arcturus-engine/fetch_policy.hpp"
 #include "fixtures/end_only.hpp"
@@ -10243,5 +10244,199 @@ TEST(gmem_prefix_only_relaxes_the_draws_before_the_first_reader) {
                 }
             }
         }
+    }
+}
+
+namespace {
+void coverQuad(float* v, float x1 = 1.0f, float y1 = 1.0f) {
+    unsigned j = 0;
+    for (unsigned i : {0u,1u,2u,2u,1u,3u}) {
+        v[j++] = i & 1 ? x1 : -1;
+        v[j++] = i & 2 ? y1 : -1;
+        v[j++] = .5f;
+        v[j++] = 1;
+    }
+}
+Program coverProgram() {
+    Program p = handProgram();
+    p.vs.cover = {CoverPosition::VertexId, 0, 0, 0, 0};
+    p.fs.cover.rgba = 1;
+    return p;
+}
+
+enum class Veto { None, Edge, Mutable, Mask, Blend, Kill, Channel, Near, Far, Perspective,
+                  Scissor, Viewport, Diagonal, Repeat, Unknown, Short };
+
+std::vector<uint8_t> coverTrace(Veto veto, bool on, bool tile, bool dual = false, bool grouped = false) {
+    FILE* file = grouped ? nullptr : std::tmpfile();
+    CHECK(grouped || file);
+    Rig r(file);
+    const unsigned w = grouped ? 1080 : 256, h = grouped ? 2400 : 128;
+    auto t = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    RenderPass a;
+    a.color0 = t.get();
+    auto cb = r.queue->commandBuffer();
+    cb->setCover(on);
+    cb->setGmem(tile);
+    if (dual) cb->setGmemMinDraws(32);
+    cb->setGmemBinning(grouped);
+    cb->setProfile(true);
+    cb->enableSubmitCost(1);
+    std::string why;
+    auto data = newBuffer(*r.gpu, 4096, &why);
+    CHECK(data != nullptr);
+    Bindings b;
+    b.buffers = {{data.get(), 0}};
+    auto d = wholeDraw(6, w, h);
+    d.vertexBytes[0] = 96;
+    float *v = static_cast<float*>(data->contents());
+    for (unsigned i = 0; i < 4; ++i) {
+        b.buffers[0].offset = 256 * i;
+        float* q = v + i*64;
+        auto p = coverProgram();
+        coverQuad(q, i == 3 || (i == 2 && veto == Veto::Repeat) ? 1 : float(i)/4);
+        if (i == 3) {
+            switch (veto) {
+                case Veto::Edge: coverQuad(q, 1 - 2.0f/w); break;
+                case Veto::Mutable: d.vertexBytes[0] = 0; break;
+                case Veto::Mask: p.blend.writeMask = 13; break;
+                case Veto::Blend: p.blend.enabled = true; p.blend.dstRgb = 1; break;
+                case Veto::Kill: p.fs.hasKill = true; break;
+                case Veto::Channel: p.fs.cover.rgba = 0; break;
+                case Veto::Near: q[2] = 0; break;
+                case Veto::Far: q[2] = 1; break;
+                case Veto::Perspective: q[3] = 2; break;
+                case Veto::Scissor: d.scissor = {1,0,w-1,h}; break;
+                case Veto::Viewport: d.viewport.width--; break;
+                case Veto::Diagonal: q[12] = q[13] = -1; break;
+                case Veto::Unknown: p.vs.cover = {}; break;
+                case Veto::Short: d.vertexBytes[0]--; break;
+                default: break;
+            }
+        }
+        CHECK(cb->draw(p, a, d, b, {}));
+    }
+    if (veto == Veto::Mutable) coverQuad(v + 192, -.5f);
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    const auto& m = cb->submitCost()->passes[0];
+    const bool skip = on && a6xx::kChipId == 0x06050002u && (veto == Veto::None || veto == Veto::Repeat);
+    CHECK_EQ(m.dead, skip ? 3u : 0u);
+    if (skip) CHECK_EQ(m.known, 4u);
+    if (!grouped) CHECK_EQ(r.fake->stats().draws, skip ? 1u : 4u);
+    if (skip) CHECK_EQ(r.fake->stats().tileLoads, 0u);
+    if (tile && !dual && !skip) CHECK(r.fake->stats().tileLoads > 0);
+    CHECK_EQ(m.coverLoad, unsigned(r.fake->stats().tileLoads != 0));
+    std::vector<uint8_t> bytes;
+    if (file) {
+        const long n = std::ftell(file);
+        CHECK(n > 0);
+        std::rewind(file);
+        bytes.resize(n);
+        CHECK_EQ(std::fread(bytes.data(), 1, bytes.size(), file), bytes.size());
+        std::fclose(file);
+    }
+    return bytes;
+}
+}
+
+TEST(cover_only_drops_prior_draw_packets_on_a_proven_overwrite) {
+    for (auto v : {Veto::None, Veto::Repeat}) {
+        for (unsigned mode : {0u,1u,2u}) coverTrace(v, true, mode > 0, mode == 2);
+        coverTrace(v, true, true, false, true);
+    }
+}
+TEST(cover_rejects_unchanged_including_all_draw_groups_and_tables) {
+    for (auto v : {Veto::Edge,Veto::Mask,Veto::Blend,Veto::Kill,Veto::Channel,Veto::Near,Veto::Far,Veto::Perspective,
+                   Veto::Scissor,Veto::Viewport,Veto::Diagonal,Veto::Unknown,Veto::Mutable,Veto::Short}) {
+        for (bool tile : {false,true}) CHECK(coverTrace(v, false, tile) == coverTrace(v, true, tile));
+    }
+}
+
+TEST(cover_matrix_bounds_effects_and_aliases) {
+    Rig r;
+    auto dst = target(r);
+    RenderPass a;
+    a.color0 = dst.get();
+    auto p = coverProgram();
+    p.vs.cover = {CoverPosition::Matrix, 0, 2, 0, 16};
+    p.vertexDescriptor.attributes[0] = {VertexFormat::kFloat4, 0, 1};
+    p.vertexDescriptor.layouts[1].stride = 16;
+    auto d = wholeDraw(6);
+    std::string why;
+    auto vb = newBuffer(*r.gpu, 4096, &why);
+    Bindings b;
+    b.buffers = {{}, {vb.get(), 256}, {vb.get(), 512}};
+    float* q = (float*)vb->contents() + 64;
+    auto* mat = (float*)vb->contents() + 132;
+    std::memset(mat, 0, 64);
+    for (unsigned i = 0; i < 4; i++) mat[5*i] = 1;
+    d.vertexBytes[1] = 96;
+    d.vertexBytes[2] = 80;
+    coverQuad(q);
+    CHECK(cover::project(p,a,d,b,{}).full);
+    CHECK(cover::harmless(p,a,d,{}));
+    CHECK(cover::opaque(p,a,b,{}));
+    coverQuad(q,0,0);
+    CHECK_EQ(cover::project(p,a,d,b,{}).pixels, 1024u);
+    coverQuad(q);
+    CHECK(!cover::project(p,a,d,b,{{&vb->bo(),true},{&vb->bo(),false}}).known);
+    vb->setGpuOnly(true);
+    CHECK(!cover::project(p,a,d,b,{}).known);
+    vb->setGpuOnly(false);
+    mat[0] = NAN;
+    CHECK(!cover::project(p,a,d,b,{}).known);
+    mat[0] = 1;
+    mat[15] = 0;
+    CHECK(!cover::project(p,a,d,b,{}).known);
+    mat[15] = 1;
+    auto bad = d;
+    bad.vertexBytes[2] = 79;
+    CHECK(!cover::project(p,a,bad,b,{}).known);
+    bad = d; bad.cullMode = 2;
+    CHECK(!cover::project(p,a,bad,b,{}).known);
+    bad = d; bad.instanceCount = 2;
+    CHECK(!cover::project(p,a,bad,b,{}).known);
+    auto aux = target(r);
+    auto mrt = a;
+    mrt.more[0].texture = aux.get();
+    CHECK(cover::harmless(p,mrt,d,{}));
+    auto writer = p;
+    writer.fs.numColorOutputs = 2;
+    writer.fs.colorRegid[1] = 4;
+    CHECK(!cover::harmless(writer,mrt,d,{}));
+    auto altered = p;
+    altered.vs.clipMask = 1;
+    CHECK(!cover::project(altered,a,d,b,{}).known);
+    for (int i = 0; i < 10; ++i) {
+        auto x = a; auto y = p; auto z = d;
+        switch (i) {
+            case 0: x.depth = dst.get(); break;
+            case 1: x.stencil = dst.get(); break;
+            case 2: x.more[0].texture = dst.get(); break;
+            case 3: y.samples = 4; break;
+            case 4: y.vs.k.numSsbos = 1; break;
+            case 5: y.fs.k.numTextureSlots = 1; y.fs.k.textures[0].kind = kTexImage; break;
+            case 6: z.visibilityMode = 1; break;
+            case 7: z.indirect = vb.get(); break;
+            case 8: z.indexBuffer = vb.get(); break;
+            case 9: x.resolve = dst.get(); break;
+        }
+        CHECK(!cover::harmless(y,x,z,{}));
+    }
+    for (int i = 0; i < 7; ++i) {
+        auto y = p;
+        Bindings fs;
+        switch (i) {
+            case 0: y.fs.fbRead = true; break;
+            case 1: y.fs.writesSmask = true; break;
+            case 2: y.fs.sampleMaskRegid = 0; break;
+            case 3: y.fs.dualSrcBlend = true; break;
+            case 4: y.fs.writesPos = true; break;
+            case 5: fs.textures.push_back(dst.get()); break;
+            case 6: fs.buffers.push_back({dst->buffer().get(),0}); break;
+        }
+        CHECK(!cover::opaque(y,a,b,fs));
     }
 }

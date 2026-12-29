@@ -11,6 +11,7 @@
 #include "common/freedreno_dev_info.h"
 
 #include "arcturus-engine/fetch_blend.hpp"
+#include "arcturus-engine/cover_nir.hpp"
 
 TEST(fetch_blend_matches_only_independent_rgba_source_over) {
     glsl_type_singleton_init_or_ref();
@@ -87,6 +88,84 @@ TEST(fetch_blend_matches_only_independent_rgba_source_over) {
         ralloc_free(n);
     }
     ir3_compiler_destroy(compiler);
+    glsl_type_singleton_decref();
+}
+
+// Build lowered IO directly. Use nonzero locations and an unrelated varying
+// so a match cannot depend on names, descriptor order or a fixed slot.
+TEST(cover_nir_proves_the_position_and_full_color_store) {
+    using arcturus::engine::CoverPosition;
+    glsl_type_singleton_init_or_ref();
+    const nir_shader_compiler_options options{};
+    enum Shape { Attr, Matrix, MixedSlot, BadOffset, Transposed, RepeatLane, ById, ShortStride,
+                 OtherId, Branch, DoubleStore, Color, ColorPartial, ColorTwice };
+    for (Shape shape : {Attr, Matrix, MixedSlot, BadOffset, Transposed, RepeatLane, ById, ShortStride,
+                        OtherId, Branch, DoubleStore, Color, ColorPartial, ColorTwice}) {
+        const bool fs = shape == Color || shape == ColorPartial || shape == ColorTwice;
+        auto b = nir_builder_init_simple_shader(fs ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX, &options, "probe");
+        auto* zero = nir_imm_int(&b, 0);
+        auto ubo = [&](unsigned slot, nir_def* offset) {
+            _nir_load_ubo_indices u{};
+            u.align_mul = 16;
+            u.range = ~0u;
+            return _nir_build_load_ubo(&b, 4, 32, nir_imm_int(&b, slot), offset, u);
+        };
+        _nir_store_output_indices out{};
+        out.src_type = nir_type_float32;
+        out.write_mask = shape == ColorPartial ? 7 : 15;
+        nir_def* value;
+        if (fs) {
+            out.io_semantics.location = FRAG_RESULT_DATA0;
+            value = ubo(1, zero);
+        } else {
+            _nir_load_input_indices in{};
+            in.dest_type = nir_type_float32;
+            in.io_semantics.location = VERT_ATTRIB_GENERIC0 + 4;
+            auto* a = _nir_build_load_input(&b, 4, 32, zero, in);
+            value = a;
+            out.io_semantics.location = VARYING_SLOT_VAR0;
+            _nir_build_store_output(&b, a, zero, out);
+            out.io_semantics.location = VARYING_SLOT_POS;
+            if (shape == ById || shape == ShortStride || shape == OtherId) {
+                auto* id = shape == OtherId ? nir_load_instance_id(&b) : nir_load_vertex_id(&b);
+                value = ubo(6, nir_ishl_imm(&b, id, shape == ShortStride ? 3 : 4));
+            } else if (shape == Matrix || shape == MixedSlot || shape == BadOffset ||
+                       shape == Transposed || shape == RepeatLane) {
+                nir_def* cols[4];
+                for (unsigned col = 0; col < 4; ++col) {
+                    unsigned slot = shape == MixedSlot && col == 3 ? 1 : 7;
+                    unsigned off = 96 + col * 16 + (shape == BadOffset && col == 2 ? 16 : 0);
+                    cols[col] = ubo(slot, nir_imm_int(&b, off));
+                }
+                nir_def* rows[4]{};
+                for (unsigned r = 0; r < 4; ++r) {
+                    for (unsigned c = 0; c < 4; ++c) {
+                        auto* x = nir_channel(&b, a, shape == RepeatLane && c == 2 ? 1 : c);
+                        auto* y = shape == Transposed ? nir_channel(&b, cols[r], c) : nir_channel(&b, cols[c], r);
+                        auto* term = c & 1 ? nir_fmul(&b, y, x) : nir_fmul(&b, x, y);
+                        rows[r] = c ? nir_fadd(&b, rows[r], term) : term;
+                    }
+                }
+                value = nir_vec4(&b, rows[0], rows[1], rows[2], rows[3]);
+            }
+        }
+        nir_if* cond = nullptr;
+        if (shape == Branch) cond = nir_push_if(&b, nir_ine(&b, nir_load_vertex_id(&b), zero));
+        _nir_build_store_output(&b, value, zero, out);
+        if (cond) nir_pop_if(&b, cond);
+        if (shape == DoubleStore || shape == ColorTwice) _nir_build_store_output(&b, value, zero, out);
+
+        auto* before = nir_shader_as_str(b.shader, b.shader);
+        const auto result = arcturus::engine::cover_nir::inspect(b.shader);
+        CHECK_EQ(result.kind, shape == Matrix ? CoverPosition::Matrix : shape == Attr ? CoverPosition::Attribute :
+                              shape == ById ? CoverPosition::VertexId : CoverPosition::Unknown);
+        CHECK_EQ(result.input, shape == Matrix || shape == Attr ? 4 : shape == ById ? 6 : 0);
+        CHECK_EQ(result.matrix, shape == Matrix ? 7 : 0);
+        CHECK_EQ(result.offset, shape == Matrix ? 96u : 0u);
+        CHECK_EQ(result.rgba, shape == Color ? 1 : 0);
+        CHECK_EQ(std::strcmp(before, nir_shader_as_str(b.shader, b.shader)), 0);
+        ralloc_free(b.shader);
+    }
     glsl_type_singleton_decref();
 }
 #endif

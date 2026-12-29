@@ -108,6 +108,11 @@ public:
 
     const std::vector<uint32_t>& words() const { return words_; }
     size_t size() const { return words_.size(); }
+    // Caller has preflighted these direct 3-word draw packets. Preserve
+    // offsets, including any separately tracked profiling markers.
+    void omitTriangles(const std::vector<size_t>& starts) {
+        for (auto at : starts) words_[at] = type7(kNop, 3);
+    }
     size_t capacity() const { return words_.capacity(); }
     void clear() { words_.clear(); }   // (the memory stays: a stream used again grows no more)
     void reserve(size_t words) { words_.reserve(words); }

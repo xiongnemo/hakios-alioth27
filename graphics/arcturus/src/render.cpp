@@ -21,6 +21,7 @@
 #include "arcturus-engine/patch.hpp"
 #include "arcturus-engine/texture.hpp"
 #include "arcturus-engine/stencil_copy.h"
+#include "arcturus-engine/cover.hpp"
 
 namespace arcturus::engine {
 
@@ -4272,6 +4273,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         appendStream(stream_, open_->sysStream);
         open_->sysStream.clear();
         open_->bodies.clear();
+        open_->coverUnsafe = true;  // the prefix has moved into another stream
         open_->dual = open_->gmem = false;
     }
     if (joins && open_->gmem && (!tileable || missed)) {
@@ -4762,6 +4764,40 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         useAttachments(pass);
         counts_.passes++;
     }
+    cover::Rect rect;
+    if (cover_ && a6xx::kChipId == 0x06050002u) {
+        pm4::Stream& prior = open_->gmem ? open_->bodies : stream_;
+        if (!open_->draws) {
+            open_->coverBegin = prior.size();
+            open_->coverSys = open_->sysStream.size();
+        }
+        // Run after validation, before emitting this draw. Mutable buffers
+        // are never inspected, even when commit happens to run on this thread.
+        const bool pure = cover::harmless(program, pass, d, options);
+        // Geometry is useful to the tile heuristic even if blending, a
+        // depth test, etc. prevent eliminating any draw. Do not infer
+        // colour writes from this footprint.
+        if (!render::writesDeviceBuffers(program)) rect = cover::project(program, pass, d, *vsb, uses_);
+        open_->known += rect.known;
+        open_->full += rect.full;
+        if (pass.depth || pass.stencil) open_->veto |= 1;
+        if (pass.slice || pass.level || pass.resolve || program.samples > 1) open_->veto |= 2;
+        if (render::drawnAttachments(program, pass) & ~1u) open_->veto |= 4;
+        if (!pure) open_->veto |= 8;
+        open_->coverUnsafe |= !pure || open_->clears || profileDraws_ || (gmemOff_ & kGmemEveryAttachment);
+        if (!open_->coverUnsafe && rect.full && cover::opaque(program, pass, *vsb, *fsb)) {
+            std::vector<size_t> toDrop, sysDrop;
+            const unsigned alive = open_->draws - open_->dead;
+            if (cover::gather(prior, open_->coverBegin, alive, toDrop) &&
+                (!open_->dual || cover::gather(open_->sysStream, open_->coverSys, alive, sysDrop))) {
+                prior.omitTriangles(toDrop);
+                if (open_->dual) open_->sysStream.omitTriangles(sysDrop);
+                open_->dead = open_->draws;
+                open_->overwrite = true;
+                open_->covered = 0;
+            }
+        }
+    }
     if (open_->gmem) {
         if (open_->canRefit) {
             // Only ordinary fragment feedback. A dual recording has a
@@ -4801,7 +4837,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             open_->area[1] = std::min(open_->area[1], a[1]);
             open_->area[2] = std::max(open_->area[2], a[2]);
             open_->area[3] = std::max(open_->area[3], a[3]);
-            open_->covered += uint64_t(a[2] - a[0] + 1) * (a[3] - a[1] + 1);
+            open_->covered += rect.known ? rect.pixels : uint64_t(a[2] - a[0] + 1) * (a[3] - a[1] + 1);
         }
         open_->written |= render::drawnAttachments(program, pass) & ~open_->plan.dead;   // (a dead one's writes dropped)
         for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
@@ -5568,7 +5604,8 @@ void CommandBuffer::closePass(bool flushCache) {
             const LoadAction la = i == 0 ? open_->pass.load : open_->pass.more[i - 1].load;
             const StoreAction sa = i == 0 ? open_->pass.store : open_->pass.more[i - 1].store;
             // (a Load of undefined memory loads nothing, as DontCare: Buffer::discarded)
-            const bool undefinedLoad = la == LoadAction::kLoad && ((open_->undefined >> i) & 1) != 0;
+            const bool undefinedLoad = la == LoadAction::kLoad &&
+                (((open_->undefined >> i) & 1) != 0 || (i == 0 && open_->overwrite));
             if (!cleared && (every || !((la == LoadAction::kDontCare || undefinedLoad) && inside))) load |= 1u << i;
             if ((every || cleared || ((open_->written >> i) & 1)) && (sa != StoreAction::kDontCare || open_->goesOn)) store |= 1u << i;
         }
@@ -5666,6 +5703,11 @@ void CommandBuffer::closePass(bool flushCache) {
                           open_->options.tailCcuFlush && !open_->options.tailRbDone && !open_->options.tailDepthFlush;
     if (cost_ && open_->tuneIdx < kMaxProfiled) {
         auto& m = cost_->passes[open_->tuneIdx];
+        m.dead = open_->dead;
+        m.known = open_->known;
+        m.full = open_->full;
+        m.veto = open_->veto;
+        m.coverLoad = open_->gmem ? (m.tileLoad & 1u) : 0; // actual GMEM target load only
         if (open_->wroteSsbo || open_->bufferStores) m.extra |= 2;
         // Outer pass tail only. GMEM also has its tile loads, stores and waits.
         m.tail = deferEnd ? 8u : 1u | (open_->options.tailCcuFlush ? 2u : 0u) |
