@@ -163,6 +163,10 @@ void arcturus_engine_device_set_ms_stencil(arcturus_engine_device* d, int enable
     if (d != nullptr) d->msStencilLinear = enabled != 0;
 }
 
+void arcturus_engine_device_set_scanout_ubwc(arcturus_engine_device* d, int enabled) {
+    if (d && d->gpu) d->gpu->setScanoutUbwc(enabled && a6xx::kChipId == 0x06050002u);
+}
+
 void arcturus_engine_device_set_apple3(arcturus_engine_device* d, int enabled) {
     if (d != nullptr) d->apple3 = enabled != 0;
 }
@@ -949,6 +953,10 @@ arcturus_engine_texture* arcturus_engine_texture_new_levels(arcturus_engine_devi
     auto* r = new arcturus_engine_texture;
     r->texture = std::move(t);
     return r;
+}
+
+bool arcturus_engine_texture_scanout_ubwc(arcturus_engine_texture* t) {
+    return t && t->texture && t->texture->buffer()->bo().protectedScanout();
 }
 
 unsigned arcturus_engine_texture_origin(arcturus_engine_texture* t) {

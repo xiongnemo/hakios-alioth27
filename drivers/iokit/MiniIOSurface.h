@@ -173,6 +173,7 @@ public:
 	/* the physical address of `memory` when it is one piece below 4 GB, for the display controller to fetch the pixels
 	 * from itself (MiniIOSurfaceSetScanout); 0 otherwise */
 	uint64_t                        scanoutPhys;
+	int32_t                         ubwcOwner;    /* v1 GPU-only scanout. Zero for every ordinary surface. */
 	bool                            scanoutWComb;  /* loader RAM, mapped Normal NC by every CPU client */
 	uint32_t                        purgeable;
 	/*
@@ -205,7 +206,7 @@ public:
 	uint8_t *
 	pixels(void) const
 	{
-		return kpixels + info.offset;
+		return ubwcOwner ? NULL : kpixels + info.offset;
 	}
 	/*
 	 * Whether LENGTH bytes from byte AT of the pixels (from pixels()) lie in the surface's memory, which is allocSize bytes
@@ -217,7 +218,7 @@ public:
 	{
 		uint64_t start = (uint64_t) info.offset + at;
 
-		return start <= info.allocSize && length <= info.allocSize - start;
+		return !ubwcOwner && start <= info.allocSize && length <= info.allocSize - start;
 	}
 	void updateValuesState(void);
 };
@@ -263,6 +264,7 @@ MiniIOSurfaceTracing(void)
 {
 	return __atomic_load_n(&gMiniTraceSubmits, __ATOMIC_RELAXED);
 }
+bool            MiniIOSurfacePinScanout(MiniIOSurface *s, uint32_t fence);
 bool            MiniIOSurfacePinPair(MiniIOSurface *bottom, MiniIOSurface *upper, uint32_t first, uint32_t second);
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, struct mini_submit_stamp * stamp = NULL);
 /* display: asked for as the window server asks for a frame of its own, so in one piece for the display controller if one is free */
@@ -277,7 +279,7 @@ struct minisurf_pool {
 	uint64_t phys, length, stride;
 	uint8_t * base;
 };
-unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_pool *pool = NULL);
+unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_pool *pool = NULL, bool ubwc = false);
 /* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
 uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

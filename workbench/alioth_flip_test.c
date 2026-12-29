@@ -5,6 +5,7 @@
 
 #include "../drivers/board/board.h"
 #include "../drivers/iokit/MiniIOMobileFramebuffer.h"
+#include "../drivers/iokit/MiniIOUbwc.h"
 
 static const struct hakios_board k40 = {
 	.name = "alioth",
@@ -684,9 +685,161 @@ test_hwc_latch(void)
 	assert(!fb_hwc_latched(&h, 11, 0x9c000000u, 4320));
 }
 
+static void
+test_ubwc_slot(void)
+{
+	assert(FB_SCAN_GPU == 10534912 && FB_SCAN_MAPPING == 10304 * 1024);
+	assert(fb_scan_import_ok(FB_SCAN_CAP_V1, FB_SCAN_MAPPING, 16384));
+	assert(fb_scan_import_ok(0xffffffffu, FB_SCAN_MAPPING, 16384));
+	assert(!fb_scan_import_ok(0, FB_SCAN_MAPPING, 16384));
+	assert(!fb_scan_import_ok(FB_SCAN_CAP_V1, 10288 * 1024, 16384));
+	assert(!fb_scan_import_ok(FB_SCAN_CAP_V1, FB_SCAN_MAPPING, 4096));
+	assert(fb_scan_user_base(false, false, 0x204000) == 0x204000);
+	assert(!fb_scan_user_base(false, true, 0x204000));
+	assert(fb_scan_user_base(true, true, 0x204000) == ~0ULL);
+	assert(fb_scan_v1_compatible(0x42475241,1080,2400,4352,0,FB_SCAN_BODY,16384));
+	assert(!fb_scan_v1_compatible(0x42475241,1080,2400,4352,1,FB_SCAN_BODY,16384));
+	assert(!fb_scan_v1_compatible(0x42475241,1080,2400,4320,0,FB_SCAN_BODY,16384));
+	assert(!fb_scan_v1_compatible(0x52474241,1080,2400,4352,0,FB_SCAN_BODY,16384));
+	assert(!fb_scan_v1_compatible(0x42475241,1080,2400,4352,0,FB_SCAN_BODY - 1,16384));
+	const uint64_t first = 0xed404000ULL;
+	const unsigned regs[] = {0, 0x58, 0x144, 0x150, 0x154};
+	uint32_t globals[1024] = {[0] = 0x60000000, [0x58/4] = 0x40000001,
+	                          [0x144/4] = 0x103e, [0x150/4] = 2, [0x154/4] = 1};
+	assert(!fb_ubwc_global_ok(NULL));
+	assert(fb_ubwc_global_ok(globals));
+	for (unsigned i = 0; i < sizeof(regs)/sizeof(regs[0]); ++i) {
+		const uint32_t old = globals[regs[i]/4];
+		globals[regs[i]/4] = 0;
+		assert(!fb_ubwc_global_ok(globals));
+		globals[regs[i]/4] = old;
+	}
+	globals[0x144/4] = 0x102e; /* another DRAM bank configuration */
+	assert(!fb_ubwc_global_ok(globals));
+	assert(FB_UBWC_PAGE == 16384 && FB_UBWC_PITCH == 4352);
+	assert(FB_UBWC_META_PITCH == 128 && FB_UBWC_META == 77824);
+	assert(FB_UBWC_PAYLOAD == 10444800 && FB_UBWC_MAP == 10304 * 1024);
+	assert(FB_UBWC_MAP < FB_ALIOTH_BIG_SLOT);
+	assert(fb_ubwc_allowed(1, true, true, 4, 0));
+	assert(!fb_ubwc_allowed(2, true, true, 4, 0));
+	assert(!fb_ubwc_allowed(1, false, true, 4, 0));
+	assert(!fb_ubwc_allowed(1, true, false, 4, 0));
+	assert(!fb_ubwc_allowed(1, true, true, 3, 0));
+	assert(!fb_ubwc_allowed(1, true, true, 4, 1));
+	assert(!fb_ubwc_allowed(1, true, true, 4, 2));
+	for (uint64_t i = 0; i < 4; ++i) {
+		const uint64_t meta = first + i * (11u << 20);
+		assert(fb_ubwc_slot(meta) && fb_ubwc_pixels(meta) == meta + 0x13000);
+		assert(!fb_ubwc_slot(meta - FB_UBWC_PAGE) && !fb_ubwc_slot(meta + 4096));
+		assert(!fb_ubwc_slot(meta + FB_UBWC_META) && !fb_ubwc_slot(meta + (1ULL << 32)));
+		assert(fb_ubwc_pixels(meta + 1) == 0);
+	}
+	assert(!fb_ubwc_slot(first - FB_ALIOTH_BIG_SLOT));
+	assert(!fb_ubwc_slot(first + 4 * FB_ALIOTH_BIG_SLOT));
+	assert(!fb_ubwc_slot(~0ULL));
+}
+
+static void
+test_ubwc_flip(void)
+{
+	uint32_t vig[1024], before[1024], expected[1024];
+	const uint32_t base = 0x9c000000, size = 0x9600438, m = 0xed404000;
+	struct fb_ubwc s = {0};
+
+	/* Firmware has non-zero values in both unused source and QoS words.
+	 * Sentinels outside the write set must survive every transition too. */
+	for (unsigned i = 0; i < 1024; ++i) vig[i] = 0xb0000000u + i;
+	vig[0] = vig[3] = size;
+	vig[2] = vig[4] = vig[0x40/4] = vig[0x70/4] = vig[0xb4/4] = 0;
+	vig[0x170/4] = vig[0x138/4] = vig[0xa04/4] = 0;
+	vig[0x14/4] = base;
+	vig[0x24/4] = 4320;
+	vig[0x30/4] = 0x237ff;
+	vig[0x34/4] = 0x03020001;
+	vig[0x38/4] = 0;
+	memcpy(before, vig, sizeof(vig));
+	if (fb_ubwc_allowed(0, true, true, 4, 0)) {
+		assert(fb_ubwc_save(&s, vig) && fb_ubwc_stage(&s, m));
+	}
+	assert(!s.saved && !fb_ubwc_stage(&s, m) && !memcmp(before, vig, sizeof(vig)));
+
+	/* Any of these mismatches vetoes the experiment without an MMIO write. */
+	const unsigned bad[] = {0, 8, 0x0c, 0x10, 0x24, 0x30, 0x34, 0x38, 0x40, 0x70, 0xb4, 0x138, 0x170, 0xa04};
+	for (unsigned i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
+		vig[bad[i]/4] ^= 1;
+		assert(!fb_ubwc_save(&s, vig) && !s.saved);
+		vig[bad[i]/4] ^= 1;
+		assert(!memcmp(before, vig, sizeof(vig)));
+	}
+	assert(fb_ubwc_save(&s, vig) && !fb_ubwc_save(&s, vig));
+	assert(!fb_ubwc_stage(&s, (1ULL << 32) + m) && !s.dirty);
+	assert(!memcmp(before, vig, sizeof(vig)));
+
+	/* Expected transaction from DPU 6, independent of the implementation's
+	 * register table. Only SRC0 and the final CTL flush belong to the caller. */
+	memcpy(expected, before, sizeof(vig));
+	expected[0x18/4] = expected[0x20/4] = 0;
+	expected[0x1c/4] = m;
+	expected[0x24/4] = 4352;
+	expected[0x28/4] = 128;
+	expected[0x30/4] = 0x800237ffu;
+	expected[0x34/4] = 0x03010002u;
+	expected[0x38/4] = 0x80000001u;
+	expected[0x44/4] = 0x40000000u;
+	expected[0x48/4] = 0x000c0087u;
+	expected[0x60/4] = 0xffff;
+	expected[0x64/4] = 0xff00;
+	expected[0x6c/4] = 1;
+	expected[0x74/4] = 0x44556677;
+	expected[0x78/4] = 0x00112233;
+	expected[0x134/4] = 15;
+	for (unsigned i = 0x100; i <= 0x120; i += 0x10) {
+		expected[i/4] = expected[i/4 + 1] = 0;
+		expected[i/4 + 2] = size;
+	}
+	assert(fb_ubwc_stage(&s, m) && s.dirty && !s.timed);
+	assert(!memcmp(expected, vig, sizeof(vig)));
+	const uint32_t px = m + 77824;
+	vig[0x14/4] = px;
+	s.frame = 9;
+	assert(!fb_ubwc_latched(&s, 10, px));
+	s.timed = true;
+	assert(!fb_ubwc_latched(&s, 9, px) && fb_ubwc_latched(&s, 10, px));
+	assert(!fb_ubwc_latched(&s, 10, m));
+	for (unsigned i = 0; i < FB_UBWC_FIELDS; ++i) {
+		const unsigned reg = fb_ubwc_vig[i].offset / 4;
+		vig[reg] ^= 1;
+		assert(!fb_ubwc_latched(&s, 10, px));
+		assert(!fb_ubwc_stage(&s, m + FB_ALIOTH_BIG_SLOT));
+		vig[reg] ^= 1;
+	}
+	const uint32_t next = m + FB_ALIOTH_BIG_SLOT;
+	assert(fb_ubwc_stage(&s, next) && !s.timed);
+	vig[0x14/4] = expected[0x14/4] = next + 77824;
+	expected[0x1c/4] = next;
+	assert(!memcmp(expected, vig, sizeof(vig)));
+	s.frame = ~0u;
+	s.timed = true;
+	assert(fb_ubwc_latched(&s, 0, next + 77824));
+	vig[0x138/4] = 4;
+	assert(!fb_ubwc_latched(&s, 0, next + 77824) && !fb_ubwc_stage(&s, m));
+	/* A failed read-back still permits complete linear recovery. A sticky
+	 * error must remain observable. This path never clears the error. */
+	vig[0x30/4] ^= 1;
+	assert(fb_ubwc_stage(&s, 0) && s.dirty && !s.timed);
+	vig[0x14/4] = base;
+	s.frame = 1;
+	s.timed = true;
+	assert(fb_ubwc_latched(&s, 2, base) && fb_ubwc_error(&s) == 4);
+	vig[0x138/4] = 0;
+	assert(!memcmp(before, vig, sizeof(vig)));
+}
+
 int
 main(void)
 {
+	test_ubwc_slot();
+	test_ubwc_flip();
 	test_color_requests();
 	test_swap_wait();
 	test_rotation();

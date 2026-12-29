@@ -292,8 +292,8 @@ fb_command(char *cmd)
 				fb_reply("FAIL", "no display");
 				return;
 			}
-			take_screenshot();
-			fb_reply("OKAY", "");
+			if (take_screenshot()) fb_reply("OKAY", "");
+			else fb_reply("FAIL", "UBWC frame cannot be read as linear");
 		} else if (starts_with(cmd, "oem recording")) {
 			/* stage what the kernel's display driver recorded (boot-arg rec_secs) */
 			if (recording_data == NULL) {

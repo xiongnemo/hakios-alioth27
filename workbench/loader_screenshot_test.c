@@ -38,6 +38,7 @@ static void print(const char *format, ...) { snprintf(said, sizeof(said), "%s", 
 
 static uint64_t now_us = 5000000;
 static uint8_t *surface[3], *firmware;
+static int block_next;
 static uint64_t frame_us, copy_piece_us = 20, next_flip, flips;
 
 /* the kernel and the GPU as far as the time has come: the next surface shown, the one that left the panel drawn into */
@@ -49,7 +50,7 @@ time_passes(uint64_t us)
 		unsigned shown = ++flips % 3, left = (shown + 2) % 3;
 
 		kernel.screen_seq += 2;
-		kernel.screen = (uint64_t)(uintptr_t)surface[shown];
+		kernel.screen = block_next ? ~0ULL : (uint64_t)(uintptr_t)surface[shown];
 		memset(surface[left], (int)(flips + 2) & 0xff, BYTES / 2);      /* (half of it: it is being drawn) */
 		memset(surface[shown] + BYTES / 2, (int)flips & 0xff, BYTES / 2);
 		next_flip += frame_us;
@@ -202,12 +203,29 @@ geometry(void)
 	CHECK(allocations == 2 && given_back == 1 && staged_len == BYTES);
 }
 
+static void
+no_linear(void)
+{
+	start(0);
+	staged_data = "old";
+	staged_len = 3;
+	kernel.screen = ~0ULL;
+	CHECK(!take_screenshot() && !staged_data && !staged_len && !allocations && !dropped);
+	CHECK(!shot_width && !shot_height && !shot_stride && strstr(said, "UBWC"));
+	kernel.screen = (uint64_t)(uintptr_t)surface[0];
+	block_next = 1;
+	frame_us = 8333;
+	next_flip = now_us + 500;
+	CHECK(!take_screenshot() && !staged_data && !staged_len && !dropped);
+	CHECK(!shot_width && !shot_height && !shot_stride && strstr(said, "UBWC"));
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "moving", moving }, { "moving_from_the_frame_itself", moving_from_the_frame_itself }, { "still", still },
-		{ "too_slow", too_slow }, { "older_kernel", older_kernel }, { "geometry", geometry },
+		{ "too_slow", too_slow }, { "older_kernel", older_kernel }, { "geometry", geometry }, { "no_linear", no_linear },
 	};
 
 	for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {

@@ -62,6 +62,11 @@ struct DrmGemClose { uint32_t handle, pad; };
 // FourCC, 'BGRA' and so on) and PLANES
 struct HakiosSurface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
 constexpr uint32_t kHakiosDescribe = 0xffffffffu;
+// BoardGPU accepts this input HANDLE only as a capability. The output
+// PLANES tag is the kernel's decision for this particular allocation.
+// Untagged imports remain linear even with the experiment enabled.
+constexpr uint32_t kHakiosCanScanoutUbwc = 0x55425731u;
+constexpr uint32_t kHakiosScanoutUbwc = 0x80000000u;
 // struct hakios_host (BoardGPU.cpp): BYTES of the caller's memory from ADDRESS (on a 4 KB page) in, the buffer's HANDLE back.
 // The kernel wires the pages for as long as the buffer is there and pushes them out of the cache at every submission
 // that names it. FLAGS: kBoGpuReadOnly or 0.
@@ -145,6 +150,7 @@ public:
     void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
     bool sameDevice(const Bo& other) const { return &gpu_ == &other.gpu_; }
     bool readOnlyHost() const { return host_ && (flags_ & kBoGpuReadOnly); }
+    bool protectedScanout() const { return protectedScanout_; }
     bool host() const { return host_; }     // the caller's own, ordinary memory (Gpu::hostBo)
 
 private:
@@ -157,6 +163,7 @@ private:
     uint64_t iova_;
     void* cpu_;
     uint32_t flags_ = 0;
+    bool protectedScanout_ = false;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown / pooled)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
     bool host_ = false;      // the program's memory: never unmapped here
@@ -199,6 +206,9 @@ public:
     // how many times the kernel has reset a hung GPU in this run (0 when it cannot say)
     uint64_t faults();
 
+    // Once, before the first import. No other client may reinterpret a tagged slot as rows.
+    void setScanoutUbwc(bool on) { scanoutUbwc_ = on; }
+    bool scanoutUbwc() const { return scanoutUbwc_; }
     void setPoolEnabled(bool on) { poolEnabled_ = on; }
     bool poolEnabled() const { return poolEnabled_; }
     // Suspend reuse and detach idle buffers. Buffers held by commands and queues stay live.
@@ -268,6 +278,7 @@ private:
     std::vector<PooledBo> pool_;
     uint64_t poolBytes_ = 0;
     bool poolEnabled_ = false;
+    bool scanoutUbwc_ = false;
     bool paused_ = false;  // under poolLock_, independent of closing_
     bool closing_ = false;
     void release(Bo& bo);

@@ -40,6 +40,12 @@ shown_frame_now(void)
 	if (!steady) {
 		return f;
 	}
+	/* The kernel deliberately withholds the address of a non-linear
+	 * frame. Do not serve a stale shot or substitute the firmware image. */
+	if (at == ~0ULL) {
+		f.at = 0;
+		return f;
+	}
 	uint64_t gw = geometry & 0xffff, gh = (geometry >> 16) & 0xffff, gs = geometry >> 32;
 	if (geometry != 0 && at >= 0x80000000ULL && gw != 0 && gh != 0 && gw <= 8192 && gh <= 8192 && gs >= 4 * gw && gs <= 65536) {
 		f.at = at, f.width = gw, f.height = gh, f.stride = gs, f.seq = seq;
@@ -72,11 +78,21 @@ shot_room(uint64_t bytes)
 }
 
 /* stages the frame; its geometry is in shot_width, shot_height and shot_stride */
-static void
+static int
+shot_refused(void)
+{
+	staged_data = NULL;
+	staged_len = shot_width = shot_height = shot_stride = 0;
+	print("screenshot: refused UBWC, no linear frame\n");
+	return 0;
+}
+
+static int
 take_screenshot(void)
 {
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), took = 0, changes = 0;
 	struct shown_frame f = shown_frame_now();
+	if (!f.at) return shot_refused();
 	uint8_t *copy = f.seq != 0 ? shot_room(f.stride * f.height) : NULL;
 	unsigned tries = 0;
 
@@ -86,6 +102,7 @@ take_screenshot(void)
 
 		do {
 			next = shown_frame_now();
+			if (!next.at) return shot_refused();
 		} while (next.seq == f.seq && READ_SYSREG(CNTVCT_EL0) - began < freq / 1000 * SHOT_WAIT_US / 1000);
 		f = next;
 		if (f.seq == 0 || (copy = shot_room(f.stride * f.height)) == NULL) {
@@ -102,6 +119,7 @@ take_screenshot(void)
 		}
 		took = (READ_SYSREG(CNTVCT_EL0) - began) * 1000 / (freq / 1000);
 		next = shown_frame_now();
+		if (!next.at) return shot_refused();
 		changes = (next.seq - f.seq) / 2;
 		if (changes == 0) {
 			break;
@@ -117,4 +135,5 @@ take_screenshot(void)
 		flush_dcache(f.at, f.at + staged_len);
 		print("screenshot: sent from the frame itself: one that changes comes out in pieces\n");
 	}
+	return 1;
 }

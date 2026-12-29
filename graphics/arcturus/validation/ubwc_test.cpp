@@ -23,6 +23,7 @@
 #include "fixtures/tri_mrt_fs_air.hpp"
 #include "fixtures/tri_tex_fs_air.hpp"
 
+#include "submit_capture.hpp"
 #include "test.hpp"
 
 using namespace arcturus::engine;
@@ -612,3 +613,225 @@ TEST(single_fetch_keeps_native_ubwc_clear_flags_and_linear_readback) {
         else reference = std::move(pixels);
     }
 }
+
+#if ARCTURUS_ENGINE_CHIP == 650 && defined(ARCTURUS_ENGINE_MESA)
+// The default import sends the original unversioned request and uses a
+// linear MRT. Compare against the same test on the pre-experiment engine.
+TEST(scanout_default_unversioned_surface_is_linear_in_both_paths) {
+    struct Plain : Capture {
+        using Capture::Capture;
+        int call(uint32_t req, void* data, size_t size) override {
+            if (req == kHakiosSurface) CHECK_EQ(static_cast<HakiosSurface*>(data)->handle, 0u);
+            return Capture::call(req, data, size);
+        }
+    };
+    const char* path = std::getenv("ARCTURUS_SCANOUT_CAPTURE");
+    std::unique_ptr<FILE, int (*)(FILE*)> log(path && *path ? std::fopen(path, "wb") : nullptr, std::fclose);
+    if (path && *path) CHECK(log);
+    for (unsigned gm = 0; gm <= 1; ++gm) {
+        auto driver = std::make_unique<Plain>(log.get());
+        auto* fake = driver.get();
+        Gpu gpu(std::move(driver));
+        std::string why;
+        auto queue = CommandQueue::make(gpu, &why);
+        TextureDesc d;
+        d.width = 1080;
+        d.height = 2400;
+        d.format = PixelFormat::kBGRA8Unorm;
+        d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+        fake->addSurface(74, d.width, d.height, 4352, 0x42475241u);
+        auto slot = Texture::wrapSurface(gpu, 74, d, &why);
+        CHECK(slot && slot->contents() && !slot->compressed());
+        if (!slot) return;
+        RenderPass pass;
+        pass.color0 = slot.get();
+        pass.load = LoadAction::kLoad;
+        render::Options opt;
+        opt.gmem = gm;
+        opt.gmemLoad = true;
+        auto cb = queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(3, d.width, d.height), {}, {}, opt));
+        CHECK(cb->draw(fbProgram(), pass, wholeDraw(6, d.width, d.height), {}, {}, opt));
+        CHECK(run(*cb));
+        CHECK_EQ(cb->counts().gmemPasses, gm);
+        CHECK_EQ(fake->stats().faults, 0u);
+        CHECK_EQ(fake->stats().ubwcDraws, 0u);
+    }
+}
+namespace {
+TextureDesc scanoutShape() {
+    TextureDesc d;
+    d.width = 1080;
+    d.height = 2400;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    d.format = PixelFormat::kBGRA8Unorm;
+    return d;
+}
+}  // namespace
+
+// One producer slot imported by two clients. Even the first import in
+// another client must preserve a currently displayed producer's flag bytes.
+TEST(scanout_ubwc_import_preserves_producer_flags_and_rejects_cpu_and_linear_aliases) {
+    const auto d = scanoutShape();
+    const uint32_t tag = 0x80000000u, fourcc = 0x42475241u;
+    const uint8_t marker = 0x5a;
+    for (unsigned i = 0; i < 2; ++i) {
+        Rig r;
+        std::string why;
+        r.fake->addSurface(79, d.width, d.height, 4352, fourcc, 0, tag);
+        r.fake->writeSurface(79, 77823, &marker, 1);
+        CHECK(!Texture::wrapSurface(*r.gpu, 79, d, &why));    // no negotiation
+        r.gpu->setScanoutUbwc(true);
+        auto request = d;
+        if (i) request.usage = kTextureUsageRead;
+        auto slot = Texture::wrapSurface(*r.gpu, 79, request, &why);
+        CHECK(slot);
+        if (!slot) { std::printf("scanout import: %s\n", why.c_str()); return; }
+        CHECK(slot->compressed() && !slot->staging() && !slot->contents() && !slot->buffer()->contents());
+        CHECK_EQ(slot->surface(), 79u);
+        CHECK_EQ(slot->flagAddress(), slot->buffer()->gpuAddress());
+        CHECK_EQ(slot->flagPitch(), 128u);
+        CHECK_EQ(slot->flagLayerSize(), 77824u);
+        CHECK_EQ(slot->gpuAddress(), slot->flagAddress() + 77824);
+        CHECK_EQ(slot->bytesPerRow(), 4352u);
+        CHECK_EQ(slot->buffer()->length(), 10534912u);
+        auto asSrgb = Texture::view(slot, PixelFormat::kBGRA8UnormSrgb, TextureType::k2D, 0, 1, 0, 1, &why);
+        CHECK(asSrgb && asSrgb->compressed() && asSrgb->surface() == slot->surface() && asSrgb->flagAddress() == slot->flagAddress());
+        const uint8_t swizzle[4] = {4, 3, 2, 5};
+        auto reversed = Texture::swizzled(slot, swizzle, &why);
+        CHECK(reversed && reversed->compressed() && reversed->surface() == slot->surface() && reversed->gpuAddress() == slot->gpuAddress());
+        uint32_t sample = 0xabcd4321u;
+        CHECK(!slot->read(0, 0, 1, 1, &sample, 4, &why) && why.find("fb-ubwc") != std::string::npos);
+        CHECK_EQ(sample, 0xabcd4321u);
+        CHECK(!slot->replace(0, 0, 1, 1, &sample, 4, &why) && why.find("fb-ubwc") != std::string::npos);
+        CHECK(!Texture::view(slot, PixelFormat::kRGBA8Unorm, TextureType::k2D, 0, 1, 0, 1, &why));
+        CHECK(!Texture::wrapSurfacePlane(*r.gpu, 79, d, {0, 4352, 1080, 2400, 4}, &why));
+        CHECK(!Texture::overBuffer(slot->buffer(), 0, 4352, d, &why));
+        CHECK(!r.queue->commandBuffer()->fill(*slot->buffer(), 0, 4, 1));
+        auto raw = newBuffer(*r.gpu, 4, &why);
+        CHECK(raw && !r.queue->commandBuffer()->copy(*slot->buffer(), 0, *raw, 0, 4));
+        CHECK(raw && !r.queue->commandBuffer()->copy(*raw, 0, *slot->buffer(), 0, 4));
+        for (int mode = 0; mode < 5; ++mode) {
+            auto bad = d;
+            if (mode == 0) bad.width--;
+            if (mode == 1) bad.usage |= kTextureUsageWrite;
+            if (mode == 2) bad.format = PixelFormat::kRGBA8Unorm;
+            if (mode == 3) bad.mipLevels++;
+            if (mode == 4) bad.samples++;
+            CHECK(!Texture::wrapSurface(*r.gpu, 79, bad, &why));
+        }
+        CHECK_EQ(r.fake->memory(slot->flagAddress() + 77823, 1).at(0), marker);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+// Format and row width alone do not convey layout. Neither a client
+// enabling the option nor the panel geometry may tile an ordinary surface.
+TEST(scanout_ubwc_requires_kernel_layout_and_exact_geometry) {
+    auto d = scanoutShape();
+    // A response one Darwin page short cannot contain the tail of the image.
+    struct Short : FakeGpu {
+        int call(uint32_t req, void* data, size_t size) override {
+            int err = FakeGpu::call(req, data, size);
+            if (!err && req == kHakiosSurface) static_cast<HakiosSurface*>(data)->size -= 16384;
+            return err;
+        }
+    };
+    {
+        auto kernel = std::make_unique<Short>();
+        kernel->addSurface(82, 1080, 2400, 4352, 0x42475241u, 0, 0x80000000u);
+        Gpu gpu(std::move(kernel));
+        gpu.setScanoutUbwc(true);
+        std::string why;
+        CHECK(!Texture::wrapSurface(gpu, 82, d, &why) && why.find("fb-ubwc") != std::string::npos);
+    }
+    for (int mode = 0; mode < 7; ++mode) {
+        Rig r;
+        std::string why;
+        r.gpu->setScanoutUbwc(mode != 0);
+        const unsigned tag = mode < 2 ? 1u : mode == 2 ? 0x80000001u : 0x80000000u;
+        r.fake->addSurface(81, mode == 3 ? 1081 : 1080, 2400, mode == 4 ? 4416 : 4352,
+                           mode == 5 ? 0x52474241u : 0x42475241u, mode == 6 ? 64 : 0, tag);
+        auto t = Texture::wrapSurface(*r.gpu, 81, d, &why);
+        if (mode >= 2) {
+            CHECK(!t && why.find("fb-ubwc") != std::string::npos);
+        } else {
+            CHECK(t && !t->compressed() && t->contents() && t->gpuAddress() == t->buffer()->gpuAddress());
+        }
+    }
+}
+
+// Model image bytes are masked, not real compressed blocks. These checks
+// exercise the actual packets' flag pointers, pitches and BGRA/WZYX swap.
+TEST(scanout_ubwc_gmem_and_sysmem_draw_fetch_sample_and_explicit_decode) {
+    using namespace a6xx;
+    const auto d = scanoutShape();
+    for (unsigned gm = 0; gm <= 1; ++gm) {
+        Rig r;
+        std::string why;
+        r.gpu->setScanoutUbwc(true);
+        r.fake->addSurface(80, d.width, d.height, 4352, 0x42475241u, 0, 0x80000000u);
+        auto slot = Texture::wrapSurface(*r.gpu, 80, d, &why);
+        CHECK(slot);
+        if (!slot) return;
+        auto rows = linear(r, d.width, d.height, d.format);
+        auto out = linear(r, d.width, d.height, d.format);
+        fillCoords(*rows, 0xff987654u);
+        RenderPass pass;
+        pass.color0 = slot.get();
+        pass.load = LoadAction::kLoad;
+        render::Options opt;
+        opt.gmem = gm;
+        opt.gmemLoad = true;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->blit(*rows, 0, whole(*rows), *slot, 0, whole(*slot), false));
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(3, d.width, d.height), {}, {}, opt));
+        CHECK(cb->draw(fbProgram(), pass, wholeDraw(6, d.width, d.height), {}, {}, opt));
+        CHECK(cb->blit(*slot, 0, whole(*slot), *out, 0, whole(*out), false));
+        CHECK(run(*cb));
+        const auto s = r.fake->stats();
+        lastFault(r);
+        CHECK_EQ(s.faults, 0u);
+        CHECK_EQ(s.lastDraw.mrtTileMode, uint32_t(TILE6_3));
+        CHECK_EQ(s.lastDraw.mrtSwap, uint32_t(WZYX));
+        CHECK_EQ(s.ubwcReads, 1u);
+        CHECK_EQ(s.ubwcCopies, 1u);
+        CHECK_EQ(cb->counts().gmemPasses, gm);
+        CHECK(gm ? (s.ubwcLoads && s.ubwcLoads == s.ubwcStores) : (s.ubwcSamples == 1));
+        CHECK_EQ(coordsWrong(*out, 0xff987654u), 0u);
+        auto sampled = d;
+        sampled.usage = kTextureUsageRead;
+        auto reader = Texture::wrapSurface(*r.gpu, 80, sampled, &why);
+        CHECK(reader && reader->compressed() && reader->buffer() == slot->buffer());
+        if (!reader) return;
+        Sampler smp;
+        CHECK(makeSampler(SamplerDesc{}, &smp, &why));
+        Bindings fs;
+        fs.textures = {reader.get()};
+        fs.samplers = {&smp};
+        RenderPass into;
+        into.color0 = out.get();
+        opt.gmem = false;
+        auto sample = r.queue->commandBuffer();
+        CHECK(sample->draw(texProgram(), into, wholeDraw(6, d.width, d.height), {}, fs, opt));
+        CHECK(run(*sample));
+        CHECK_EQ(r.fake->stats().ubwcSamples, s.ubwcSamples + 1);
+        // An asymmetric colour reveals swapped channels. Check both corners
+        // of the decoded image, including the last row of the protected BO.
+        auto clear = r.queue->commandBuffer();
+        opt.gmem = gm;
+        pass.load = LoadAction::kClear;
+        pass.clearColor[0] = 1;
+        pass.clearColor[3] = 1;
+        CHECK(clear->draw(flatProgram(), pass, wholeDraw(3, d.width, d.height), {}, {}, opt));
+        CHECK(clear->blit(*slot, 0, whole(*slot), *out, 0, whole(*out), false));
+        CHECK(run(*clear));
+        uint32_t pixel = 0;
+        CHECK(out->read(0, 0, 1, 1, &pixel, 4, &why));
+        CHECK_EQ(pixel, 0xffff0000u);
+        CHECK(out->read(1079, 2399, 1, 1, &pixel, 4, &why));
+        CHECK_EQ(pixel, 0xffff0000u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+#endif

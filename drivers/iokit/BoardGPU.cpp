@@ -463,6 +463,22 @@ gpuWaitList(const uint32_t * fences, unsigned count, uint64_t milliseconds)
 	return true;
 }
 
+/* Freeze a completed v1 frame and exclude later writers under the submit lock. */
+bool
+MiniIOSurfacePinScanout(MiniIOSurface *s, uint32_t fence)
+{
+	if (!gGPULock || !s || !s->ubwcOwner || !fence) return false;
+	IOLockLock(gGPULock);
+	const bool ok = hakios_gpu_ready() && !gGPUReported &&
+	    __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == fence && hakios_gpu_done(fence);
+	if (ok) {
+		__atomic_add_fetch(&s->pairAccess.readers, 1u, __ATOMIC_SEQ_CST);
+		OSIncrementAtomic((volatile SInt32 *)&s->shownReading);
+	}
+	IOLockUnlock(gGPULock);
+	return ok;
+}
+
 /* Serialize the last generation check and the two reader claims with submit.
  * Both objects already have independent kernel holds. Do not wait here. */
 bool
@@ -1902,7 +1918,16 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		if (result != kIOReturnSuccess) MiniIOSurface::snapshotPath(SNAP_FAIL_MAP, 0);
 		return result;
 	}
-	size = round_page_64(s->info.allocSize);
+	const bool compressed = s->ubwcOwner != 0;
+	if (compressed && (!fb_scan_import_ok(request->handle, s->memory->getLength(), PAGE_SIZE) ||
+	    !fb_scan_v1_compatible(s->info.pixelFormat, s->info.width, s->info.height, s->info.bytesPerRow,
+	    s->info.offset, s->info.allocSize, PAGE_SIZE))) {
+		IOLog("fb-ubwc: STOP sid=%u GPU layout or client version refused\n", s->sid);
+		MiniIOSurfaceDrop(s);
+		return kIOReturnUnsupported;
+	}
+	const bool readOnly = compressed && fPid != s->ubwcOwner;
+	size = compressed ? FB_SCAN_GPU : round_page_64(s->info.allocSize);
 	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
 	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
 		MiniIOSurface::snapshotPath(SNAP_FAIL_MAP, 0);
@@ -1915,7 +1940,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	 * rows, and SpringBoard's 2622x1206 surfaces -- 1208 rows of 10496 bytes -- were refused for wanting
 	 * 14 KB more than they have; the pages past the end repeat the last one, as for a program's memory)
 	 */
-	uint64_t mapped = round_page_64(size + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
+	uint64_t mapped = compressed ? size : round_page_64(size + 4 * (uint64_t)s->info.bytesPerRow) + PAGE_SIZE;
 
 	request->size = mapped;
 	request->offset = s->info.offset;
@@ -1923,7 +1948,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	request->width = s->info.width;
 	request->height = s->info.height;
 	request->pixelFormat = s->info.pixelFormat;
-	request->planes = s->info.planeCount;
+	request->planes = compressed ? FB_SCAN_PLANES_V1 : s->info.planeCount;
 	if (request->handle == kHakiosDescribe) {
 		request->handle = 0;
 		gpuSurfacePath(s, SNAP_DESCRIBE);
@@ -1944,9 +1969,11 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		gpuSurfacePath(s, SNAP_RETAIN);
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, 0, &request->handle, 0, size, false, &pinned)) != NULL) {
+	} else if ((b = newBuffer(s->memory, PAGE_SIZE, mapped, readOnly ? MSM_BO_GPU_READONLY : 0, &request->handle, 0, size, false, &pinned)) != NULL) {
 		b->memory = memory;
-		b->kernel = s->kbase + PAGE_SIZE;
+		/* GPU-only, no CPU mapping or cache push over the encoded pixels. */
+		b->kernel = compressed ? NULL : s->kbase + PAGE_SIZE;
+		if (compressed) IOLog("fb-ubwc: GPU import sid=%u v=1 bytes=%llu ro=%u\n", s->sid, size, readOnly);
 		b->flushSize = size;
 		b->surface = s;
 		gpuSurfacePath(s, SNAP_MAP);
@@ -2324,9 +2351,12 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		 * after the ordinary 30 ms reader bound. Never draw into either
 		 * half of a live pair, including an unconfirmed rollback. */
 		if (b && b->surface &&
-		    !gpu_pair_permits(__atomic_load_n(&b->surface->pairAccess.readers, __ATOMIC_ACQUIRE), bos[i].flags)) {
+		    !gpu_pair_permits(b->surface->ubwcOwner && (b->flags & MSM_BO_GPU_READONLY) ? 1u :
+		    __atomic_load_n(&b->surface->pairAccess.readers, __ATOMIC_ACQUIRE), bos[i].flags)) {
+			const bool compressed = b->surface->ubwcOwner != 0;
 			IOLockUnlock(gGPULock);
-			IOLog("fb-hwc: STOP write to active pair refused\n");
+			if (compressed) IOLog("fb-ubwc: STOP write to active or read-only slot refused\n");
+			else IOLog("fb-hwc: STOP write to active pair refused\n");
 			ret = kIOReturnBusy;
 			goto out;
 		}
@@ -2703,7 +2733,10 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 	IOLockLock(gGPULock);
 	b = fClosed ? NULL : buffer(type);
 	/* No second user mapping of a read-only upload's enclosing pages. */
-	if (b != NULL && !gpu_host_read_only(b->flags)) {
+	if (b && b->surface && b->surface->ubwcOwner) {
+		IOLog("fb-ubwc: CPU GEM mapping refused sid=%u\n", b->surface->sid);
+		ret = kIOReturnUnsupported;
+	} else if (b != NULL && !gpu_host_read_only(b->flags)) {
 		b->memory->retain();
 		b->seen = true;
 		*memory = b->memory;

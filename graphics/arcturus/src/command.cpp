@@ -1143,6 +1143,7 @@ bool CommandBuffer::resolveUploads(uint32_t* dst, const std::vector<uint32_t>& w
 }
 
 bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length) {
+    if (from.bo().protectedScanout() || to.bo().protectedScanout()) return fail("fb-ubwc: no raw copy of protected scanout");
     closePass(true);
     if (status_ > kEnqueued) {
         return fail("copy after commit");
@@ -1191,6 +1192,7 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
 }
 
 bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint8_t value) {
+    if (b.bo().protectedScanout()) return fail("fb-ubwc: no raw fill of protected scanout");
     closePass(true);
     if (status_ > kEnqueued) {
         return fail("fill after commit");

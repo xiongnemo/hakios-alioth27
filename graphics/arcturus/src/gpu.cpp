@@ -117,6 +117,7 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
 std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* error) {
     HakiosSurface s{};
     s.surface = surfaceId;
+    if (scanoutUbwc_) s.handle = kHakiosCanScanoutUbwc;
     if ((*error = t_->call(kHakiosSurface, &s, sizeof(s))) != 0) {
         return nullptr;
     }
@@ -129,7 +130,12 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
         return nullptr;
     }
     *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
-    return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
+    // A protected surface consists of UBWC flags followed by tiled data.
+    // Never request a CPU mapping, even for a layout tag we cannot use.
+    void* cpu = (s.planes & kHakiosScanoutUbwc) ? nullptr : t_->map(s.handle, s.size);
+    std::unique_ptr<Bo> bo(new Bo(*this, s.handle, s.size, info.value, cpu));
+    bo->protectedScanout_ = (s.planes & kHakiosScanoutUbwc) != 0;
+    return bo;
 }
 
 std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error, bool allowUpload) {
