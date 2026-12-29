@@ -722,6 +722,7 @@ void arcturus_engine_cb_skip_refused(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_profile(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_enable_submit_cost(arcturus_engine_cb *cb);
 void arcturus_engine_cb_log_submit_cost(arcturus_engine_cb *cb, void (*emit)(const char *));
+void arcturus_engine_cb_log_frame_map(arcturus_engine_cb *cb, void (*emit)(const char *));
 int arcturus_engine_cb_pass_time(arcturus_engine_cb *cb, unsigned i, unsigned *kind, unsigned *width, unsigned *height, unsigned *draws, double *us);
 /* what CB holds so far (CommandBuffer::counts): passes opened, draws, dispatches, copies and clears; any pointer NULL */
 void arcturus_engine_cb_counts(arcturus_engine_cb *cb, unsigned *passes, unsigned *draws, unsigned *dispatches, unsigned *copies, unsigned *clears);
@@ -740,6 +741,8 @@ void arcturus_engine_cb_set_fetch_log(arcturus_engine_cb *cb);
 void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb *cb, unsigned draws);
 /* Reconsider a low-history A650 screen pass at close for 60+ draws with at least half fetching. */
 void arcturus_engine_cb_set_gmem_heavy(arcturus_engine_cb *cb, int on);
+/* Same comparison for the native 1080 x 2400 compositor. Mutually exclusive. */
+void arcturus_engine_cb_set_gmem_native(arcturus_engine_cb *cb, int on);
 /* Completion only. Reports just the passes that went to GMEM instead of the historical sysmem choice. */
 void arcturus_engine_cb_log_gmem_heavy(arcturus_engine_cb *cb, void (*emit)(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles));
 /* GMEM only when a single-sample pass spans at most TILES tiles (CommandBuffer::setGmemMaxTiles); 0: no limit */
