@@ -298,6 +298,7 @@ public:
                        firstH == b.firstH && firstFormat == b.firstFormat;
             }
             bool conditional = false, changed = false, singleChanged = false;
+            uint32_t prefixDraws = 0;
             // Observed at encoding. Masks describe only colour zero and draws,
             // never an address or a hash of application data.
             bool rtCompressed = false, rtSurface = false, rtHost = false;
@@ -405,6 +406,8 @@ public:
     void setGmemNative(bool on) { gmemNative_ = on; }
     void setGmemGrid(bool on) { gmemGrid_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
+    // Keep raster ordering from the first colour fetch through the end of a pass.
+    void setGmemPrefix(bool on) { gmemPrefix_ = on; }
     void setGmemSingle(bool on) { gmemSingle_ = on; }
     struct ScrollStats {
         unsigned changed = 0, rejected = 0;
@@ -518,6 +521,7 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
+    bool gmemPrefix_ = false;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;
     ScrollStats scrollStats_;
     unsigned gridChanges_ = 0;
@@ -670,6 +674,7 @@ private:
         uint32_t ordinal = 0, draws = 0;
         size_t tuneIdx = ~size_t(0); // index in profiled_ so closePass updates tuneKey to the actual closed tier
         bool promoted = false;      // GMEM by what its like cost (CommandQueue::likeVerdict), its draws under the bar or not
+        uint32_t prefixDraws = 0;   // consecutive leading GMEM draws recorded without raster ordering
         uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
         uint32_t barriers = 0;      // ...those that had the fetch barrier (render.cpp:1709): in tiles a run's first, in sysmem each
         uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here

@@ -3782,6 +3782,7 @@ hm_color_fb_path(const char *arg, const char *name)
 	return HM_FB_AUTO;
 }
 
+static bool hm_gmem_prefix;
 static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single;
 
 static void
@@ -4683,6 +4684,8 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
 		hm_gmem_grid = hm_gmem_grid_requested(chip, name, args);
+		hm_gmem_prefix = hm_gmem_prefix_requested(chip, name, args,
+		    !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL);
 		hm_gmem_single = hm_gmem_single_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
@@ -9635,6 +9638,14 @@ hm_touch_lat_on(void)
 		 */
 		const unsigned bits = hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u);
 		arcturus_engine_cb_set_gmem_off(_cb, bits);
+		if (hm_gmem_prefix) {
+			const bool active = gmem && (bits & ~(1u << 26)) == (512u | 128u);
+			static dispatch_once_t reportPrefix;
+			dispatch_once(&reportPrefix, ^{
+				hm_print("frP: order startup active=%u off=%#x\n", (unsigned)active, bits);
+			});
+			if (active) arcturus_engine_cb_set_gmem_prefix(_cb, 1);
+		}
 		if (hm_gmem_grid || hm_gmem_scroll || hm_gmem_single) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportGrid;

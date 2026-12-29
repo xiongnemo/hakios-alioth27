@@ -4587,7 +4587,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (gmemOff_ & kGmemFetchBarrier) encodeOptions.fbReadOrdered = false;
     if (gmemOff_ & kGmemSysmemUnordered) encodeOptions.fbReadOrderedSysmem = false;
     if (gmem && (gmemOff_ & (kGmemFetchNoBarrier | kGmemOrderAll))) encodeOptions.fbReadBarrier = false;
-    if (gmem && (gmemOff_ & kGmemOrderAll)) encodeOptions.fbReadOrderAll = true;
+    // Leave ordinary primitives unordered only at the start of an ordered
+    // pass. Once any attachment is fetched the entire suffix stays ordered,
+    // even for bins in which the first reader is culled.
+    const bool prefix = gmemPrefix_ && gmem && a6xx::kChipId == 0x06050002u &&
+        (gmemOff_ & ~kGmemNoStatics) == (kGmemFetchWeight | kGmemOrderAll) &&
+        plan.samples == 1 && options.rast && options.fbReadOrdered && options.fbReadBarrier &&
+        !program.fs.fbRead && (!joins || open_->prefixDraws == open_->draws);
+    if (gmem && (gmemOff_ & kGmemOrderAll)) encodeOptions.fbReadOrderAll = !prefix;
     if (gmem && (gmemOff_ & kGmemHeavyBarrier)) encodeOptions.fbReadBarrierLight = false;
     const bool afterFetch = joins && open_->lastFetched;
     // (a binned pass's draws are skipped by the tiles they miss: USE_VISIBILITY, which an override of 1 ignores)
@@ -4802,6 +4809,15 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
     open_->draws++;
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
+    if (prefix) {
+        ++open_->prefixDraws;
+    } else if (open_->gmem && open_->prefixDraws && open_->prefixDraws == open_->draws - 1) {
+        // Raster ordering cannot order a read after a preceding NO_FLUSH
+        // write. Keep this boundary outside draw-state groups and out of
+        // the sysmem recording. It also applies with sync_prog disabled.
+        render::event(into, a6xx::CACHE_INVALIDATE);
+        into.waitForIdle();
+    }
     // sync_prog (setSyncProg): a wait for idle before a draw whose programs are not the draw before's in the pass -- the
     // pass's first draw among them, its words being each tile's first --, as hakios 16.5's Mesa has it on the A650
     // (tools/mesa/metal/fd6-syncprog.patch there: OUT_WFI5 in fd6_draw.cc's draw_vbos where FD6_GROUP_PROG is dirty,
@@ -5582,6 +5598,7 @@ void CommandBuffer::closePass(bool flushCache) {
             const uint32_t y = plan.area[1] / a6xx::kGmemAlignH * a6xx::kGmemAlignH;
             m.region = (render::alignUp(std::min(W, plan.area[2]+1), a6xx::kGmemAlignW) - x) *
                        (render::alignUp(std::min(H, plan.area[3]+1), a6xx::kGmemAlignH) - y);
+            m.prefixDraws = open_->prefixDraws;
             m.tileLoad = load;
             m.tileStore = store;
             m.changed = open_->heavyPeak != 0;

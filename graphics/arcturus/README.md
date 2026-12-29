@@ -487,6 +487,19 @@ new layouts. Compare only with a matched `frP:` entry and its fence
 time. A count of 30 bins by itself says nothing about which shape ran.
 The trial is off by default.
 
+The A650 trial `metal_gmem_prefix=backboardd` is off by default.
+Use the usual ordered compositor policy (640, optionally with NoStatics).
+For ArcFetch use `metal_gmem_prefix=ArcFetch metal_gmem_off=640`.
+A single-sample GMEM pass runs its leading ordinary draws without
+per-overlap flushing. Before its first framebuffer reader, an invalidate
+and a wait cover those earlier writes even with program waits disabled.
+That reader and all later draws retain raster ordering. A pass starting
+with a reader, a sysmem recording, and MSAA keep their previous commands.
+This switch does not alter the program-switch or tile-load waits.
+The first command buffer logs `frP: order startup`. In a sampled frame
+map, `frP: order` reports the prefix and ordered draw counts and whether
+the pass needed a transition. These count encoded draws before binning.
+
 The A650 compositor trial `metal_gmem_single=backboardd` is off by
 default. Use the automatic GMEM policy. The native policy can be on in
 both arms. Omit other layout trials. The trial keeps a system-memory

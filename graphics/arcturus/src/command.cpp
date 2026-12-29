@@ -1149,6 +1149,11 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                      unsigned(m.halfOutput), unsigned(m.singleOK));
             emit(line);
         }
+        if (m.prefixDraws && p.tiles) {
+            snprintf(line, sizeof(line), "frP: order q=%u p=%zu prefix=%u ordered=%u bridge=%u!",
+                     fence_, i, m.prefixDraws, p.draws - m.prefixDraws, unsigned(p.fetches != 0));
+            emit(line);
+        }
         if (m.singleChanged) {
             snprintf(line, sizeof(line), "frP: single q=%u p=%zu from=10 changed=1!", fence_, i);
             emit(line);
