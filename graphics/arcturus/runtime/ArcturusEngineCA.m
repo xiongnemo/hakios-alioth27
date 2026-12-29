@@ -124,6 +124,7 @@
 #include "flow_history.h"
 #include "poster_idle.h"
 #include "swap_engine.h"
+#include "seed_stats.h"
 
 static void hm_prewarm_start(void);
 
@@ -4069,6 +4070,44 @@ hm_color_trace(unsigned *encoder, const char *name, arcturus_engine_program *pro
 	}
 }
 
+/* Cumulative snapshots tolerate interleaved workers and a dropped middle
+ * of the console log. The compiler emits one phase result per timed lookup. */
+static bool hm_seed_stats;
+static os_unfair_lock hm_seed_lock = OS_UNFAIR_LOCK_INIT;
+static struct hm_seed_counts hm_seed_totals;
+
+static void
+hm_seed_report(const char *phase, uint32_t fence, unsigned draws, uint64_t submit, uint64_t done)
+{
+	os_unfair_lock_lock(&hm_seed_lock);
+	if (phase) hm_seed_add(&hm_seed_totals, phase);
+	const struct hm_seed_counts c = hm_seed_totals;
+	os_unfair_lock_unlock(&hm_seed_lock);
+	hm_print("seed-stat: %s at=%llu hit=%u cold=%u us=%llu refused=%u invalid=%u q=%u draws=%u submit=%llu done=%llu!\n",
+	    phase ? "lookup" : "first", (unsigned long long)hm_now_us(), c.hits, c.cold, (unsigned long long)c.cold_us,
+	    c.refused, c.invalid, fence, draws, (unsigned long long)submit, (unsigned long long)done);
+}
+
+static void
+hm_seed_log(const char *line)
+{
+	hm_seed_report(line, 0, 0, 0, 0);
+}
+
+static void
+hm_seed_first(arcturus_engine_cb *cb)
+{
+	static unsigned seen;
+	if (__atomic_load_n(&seen, __ATOMIC_RELAXED)) return;
+	const unsigned draws = arcturus_engine_cb_completed_draws(cb);
+	if (!draws) return;
+	uint32_t fence;
+	(void)arcturus_engine_cb_observe(cb, &fence);
+	const struct arcturus_engine_host_times t = arcturus_engine_cb_host_times(cb);
+	if (fence && t.submit && t.fence >= t.submit && !__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED))
+		hm_seed_report(NULL, fence, draws, t.submit / 1000, t.fence / 1000);
+}
+
 static void
 hm_phase_log(const char *line)
 {
@@ -4562,6 +4601,12 @@ hm_device_policy(uint32_t chip)
 		size_t size = sizeof(args);
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
 		    !size || size > sizeof(args) || args[size - 1] != 0) return;
+		if (hm_seed_counts_requested(chip, args)) {
+			hm_seed_stats = true;
+			const uint64_t begin = hm_now_us();
+			hm_print("seed-stat: begin=%llu!\n", (unsigned long long)begin);
+			arcturus_engine_set_phase_log(hm_seed_log);
+		}
 		hm_sg_arm(hm_sg_epoch(chip, name, args));
 		hm_cost_epoch = hm_trace_epoch(chip, name, args, "gpu_cost_at");
 		hm_frame_map = hm_cost_epoch && hm_metal_opt_in(chip, name, args, "metal_frame_map");
@@ -11085,6 +11130,7 @@ static void
 hm_completed(arcturus_engine_cb *cb, void *context)
 {
 	ArcturusCommandBuffer *self = (ArcturusCommandBuffer *)context;
+	if (hm_seed_stats) hm_seed_first(cb);
 	if (hm_sg) [self hakiosTraceDone];
 	if (hm_poster) hm_poster_completed(cb);
 	const BOOL needTime = hm_fps_on() || hm_timeline_on() || hm_touch_lat_on();

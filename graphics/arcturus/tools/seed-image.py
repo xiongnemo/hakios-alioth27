@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Produce a private image seed from a local A650 cold capture. Never distribute its output."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+R = runpy.run_path(str(HERE/'seed-replay.py'))
+digest = R['digest']
+
+
+class Refusal(Exception):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise Refusal(message)
+CACHE = Path('share/arcturus-engine-cache')
+
+
+def git(*cmd):
+    return subprocess.check_output(['git', '-C', REPO, *cmd], stderr=subprocess.DEVNULL)
+
+
+def resolve(short, builds):
+    require(re.fullmatch('[0-9a-f]{8,40}', short), 'invalid revision')
+    rev = git('rev-parse', '--verify', short+'^{commit}').decode().strip()
+    require(rev.startswith(short), 'ambiguous revision')
+    engine = builds/short/'ArcturusEngine'
+    require(engine.is_file() and not engine.is_symlink(), 'target engine required')
+    return rev, engine
+
+
+def build(tmp, rev, engine):
+    work = tmp/rev
+    work.mkdir()
+    with tempfile.TemporaryFile(dir=work) as archive:
+        subprocess.run(['git','-C', REPO,'archive',rev,'graphics/arcturus'], stdout=archive, check=True)
+        archive.seek(0)
+        subprocess.run(['tar','-xf','-','-C',work], stdin=archive, check=True)
+    out = work/'worker'
+    subprocess.run([sys.executable,'-IB',HERE/'build-seed-host.py',work/'graphics/arcturus',
+                    engine,out,'--apple3','1','--icb-gpu','1','--device-order'],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    return out/'seed-host'
+
+
+def entries(path, generation):
+    records = {}
+    for item in sorted(path.iterdir()):
+        require(R['NAME'].fullmatch(item.name) and item.name.startswith(generation+'-')
+                and item.is_file() and not item.is_symlink() and item.stat().st_nlink == 1
+                and item.stat().st_mode & 0o077 == 0 and item.stat().st_size, 'unexpected seed content')
+        records[item.name] = dict(bytes=item.stat().st_size, sha256=digest(item))
+    require(records, 'empty seed')
+    return dict(count=len(records), bytes=sum(e['bytes'] for e in records.values()), files=records)
+
+
+def verify(target, rev, engine, generation):
+    cache = target/CACHE
+    path = target/'manifest.json'
+    for folder in [target,cache.parent,cache]:
+        require(not folder.is_symlink() and R['private_dir'](folder), 'nonprivate seed')
+    require(not path.is_symlink() and path.is_file(), 'missing manifest')
+    data = json.loads(path.read_text())
+    require(data['format'] == 1 and data['generation'] == generation and data['revision'] == rev
+            and data['engine_sha256'] == digest(engine), 'wrong target')
+    facts = entries(cache,generation)
+    require(all(data[k] == v for k,v in facts.items()), 'manifest mismatch')
+    return data
+
+
+def publish(staging, target, args, rev, engine, generation):
+    # Keys include the build stamp. Never relabel a reference. Re-derive the destination key
+    # from each recovered request and compare the WHOLE new file with its original device bytes.
+    recipe = json.loads(args.recipe.read_text())
+    old = recipe['generation']
+    out = staging/CACHE
+    facts = entries(out,generation)
+    checked = set()
+    for key,(row,parts) in recipe['entries'].items():
+        require(R['NAME'].fullmatch(key) and key.startswith(old+'-'), 'source generation')
+        spans = [(R['source'](args,lib), off, size) for lib,off,size,*_ in parts]
+        name = R['run'](args.host,'key',stdin=R['encode'](row,spans)).strip()
+        require(name in facts['files'] and name not in checked, 'missing or duplicate destination')
+        require((out/name).read_bytes() == (args.reference/key).read_bytes(), 'unverified entry')
+        checked.add(name)
+    require(checked == facts['files'].keys(), 'unexpected entry')
+    manifest = dict(format=1, revision=rev, engine_sha256=digest(engine),
+                    generation=generation, reference_generation=old, **facts)
+    with (staging/'manifest.json').open('x') as f:
+        json.dump(manifest,f,indent=1,sort_keys=True)
+        f.write('\n')
+    verify(staging,rev,engine,generation)
+    require(not os.path.lexists(target), 'need fresh destination')
+    staging.rename(target)
+    return manifest
+
+
+def make(a, tmp, target, rev, engine):
+    os.environ['TMPDIR'] = str(tmp)
+    host = build(tmp,rev,engine)
+    require(R['run']([host],'info').split()[0] == a.generation, 'wrong target generation')
+    original = host
+    if a.from_engine:
+        source, binary = resolve(a.from_engine,a.builds)
+        if source != rev:
+            original = build(tmp,source,binary)
+    ref = tmp/'reference'
+    capture = [sys.executable,'-IB',HERE/'seed-capture.py',a.private/'raw.bin',
+               a.private/a.log,ref,'--host',original,'--private-air']
+    subprocess.run(capture, check=True, stdout=subprocess.DEVNULL)
+    request = tmp/'requests.json'
+    cmd = [sys.executable,'-IB',HERE/'seed-replay.py','recover','--host',original,
+           '--private-air','--embedded-air','--root',a.root,'--libraries',a.libraries,
+           '--reference',ref,'--recipe',request]
+    result = subprocess.run(cmd,stdout=subprocess.PIPE,check=False)
+    require(result.returncode in (0,3), 'recovery failed')
+    stats = json.loads(result.stdout)
+    require(stats['captured'] + stats.get('missing_source',0) == stats['reference'],
+            'incomplete capture')
+    print('references=%d recovered=%d missing_source=%d' %
+          (stats['reference'],stats['captured'],stats.get('missing_source',0)),flush=True)
+    staging = tmp/'seed'
+    args = argparse.Namespace(host=[host],root=a.root,recipe=request,reference=ref,
+                              private_air=True,out=staging/CACHE,report=None,candidates=False)
+    require(not R['replay'](args,a.generation), 'target recompile diverged')
+    return publish(staging,target,args,rev,engine,a.generation)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    parser.add_argument('revision',help='engine Git SHA, same spelling as its build directory')
+    parser.add_argument('private',type=Path,help='0700, outside Git, with raw.bin and run.clean.log')
+    parser.add_argument('--generation',required=True,help='expected TARGET generation')
+    parser.add_argument('--builds',required=True,type=Path,help='contains SHA/ArcturusEngine')
+    parser.add_argument('--root',type=Path,help='extracted system root')
+    parser.add_argument('--libraries',type=Path,help='local library catalogue')
+    parser.add_argument('--from-engine',help='explicit source SHA for full recompilation across builds')
+    parser.add_argument('--log',choices=['run.log','run.clean.log'],default='run.clean.log')
+    parser.add_argument('--check',action='store_true',help='only verify the existing seed and target')
+    a = parser.parse_args()
+    require(re.fullmatch('[0-9a-f]{8}',a.generation), 'invalid generation')
+    require(not a.private.is_symlink() and R['private_dir'](a.private), 'private directory required')
+    a.private = a.private.resolve()
+    require(not any((p/'.git').exists() for p in (a.private,*a.private.parents)), 'outside Git only')
+    rev,engine = resolve(a.revision,a.builds.resolve())
+    target = a.private/('image-'+a.revision)
+    if a.check:
+        data = verify(target,rev,engine,a.generation)
+    else:
+        require(a.root and a.libraries and not os.path.lexists(target), 'fresh output and catalogue required')
+        a.root = a.root.resolve(strict=True)
+        for path in [a.private/'raw.bin',a.private/a.log]:
+            require(not path.is_symlink() and path.is_file() and path.stat().st_mode & 0o077 == 0,
+                    'need private input files')
+        with tempfile.TemporaryDirectory(dir=a.private) as tmp:
+            data = make(a,Path(tmp),target,rev,engine)
+    print('verified generation={generation} files={count} bytes={bytes}'.format(**data))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Refusal as e:
+        sys.exit('seed image refused: '+str(e))
+    except (ValueError, OSError, KeyError, TypeError, IndexError, StopIteration, subprocess.SubprocessError) as e:
+        sys.exit('seed image refused: '+type(e).__name__)

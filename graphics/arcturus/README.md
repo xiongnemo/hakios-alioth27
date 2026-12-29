@@ -234,6 +234,15 @@ stencil, visibility queries, resolves or parallel encoding.
 
 ### Compile timings
 
+On A650, use `metal_phases=counts` instead for a private cold/warm comparison.
+The `seed-stat:` records omit shader names. Each process reports its device
+start time, cumulative timed compiler hits, compiles, cold microseconds,
+refusals and invalid records. The first successful drawing completion adds
+its fence and submit and completion uptime in microseconds. Copies and
+compute-only buffers do not count. Hits include memory and local caches.
+The completion timestamp precedes any wait for the physical display.
+Leave instrumentation off for throughput measurements.
+
 Use `metal_phases=1` in the boot arguments for a local diagnostic run. Each `compile phases:` line
 reports one graphics stage or compute kernel, including cached and refused requests. The iOS plug-in also
 reports `pipeline: render` and `pipeline: compute` from entry through the compiler call. On the host, run

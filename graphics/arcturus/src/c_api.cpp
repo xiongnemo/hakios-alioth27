@@ -3238,6 +3238,11 @@ enum arcturus_engine_status arcturus_engine_cb_observe(arcturus_engine_cb* cb, u
     return static_cast<arcturus_engine_status>(status);
 }
 
+unsigned arcturus_engine_cb_completed_draws(arcturus_engine_cb* cb) {
+    // No syncOne here. A failed completion can run on the recorder.
+    return cb->cb->status() == CommandBuffer::kCompleted ? cb->cb->counts().draws : 0;
+}
+
 enum arcturus_engine_status arcturus_engine_cb_status(arcturus_engine_cb* cb) {
     syncOne(cb);
     return static_cast<enum arcturus_engine_status>(cb->cb->status());

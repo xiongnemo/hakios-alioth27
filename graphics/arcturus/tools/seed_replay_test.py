@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """A cold request, the removable private sidecars and a second build. Only the project's own AIR fixtures."""
 from pathlib import Path
+import argparse
+import runpy
 import json
 import struct
 import subprocess
@@ -200,6 +202,46 @@ def main():
         use('replay','--out',root/'rejected',code=1)
         assert json.loads(use('replay','--private-air','--out',root/'verified')) == {'identical':4}
         assert len(list((root/'verified').iterdir())) == 4
+        # The image contains no private sidecars, only the exact target keys.
+        image = runpy.run_path(str(TOOL.with_name('seed-image.py')))
+        check = image['verify']
+        def refused(fn, *args):
+            try:
+                fn(*args)
+            except image['Refusal']:
+                return
+            raise AssertionError('accepted invalid image')
+        gen = profiles[profile]
+        staging, output = root/'staging',root/'image'
+        cache = staging/image['CACHE']
+        cache.parent.mkdir(parents=True)
+        (root/'verified').rename(cache)
+        for path in [staging,cache.parent,cache]:
+            path.chmod(0o700)
+        for path in cache.iterdir():
+            path.chmod(0o600)
+        image_args = argparse.Namespace(host=[host,*switches],root=root,private_air=True,reference=target,
+                                  recipe=root/'localrecipe')
+        pub = (staging,output,image_args,'recipe-build',raw,gen)
+        refused(image['publish'],*pub[:-1],default)
+        bad = next(cache.glob('*.kernel'))
+        good = bad.read_bytes()
+        bad.write_bytes(good+b'x')
+        refused(image['publish'],*pub)
+        assert not output.exists()
+        bad.write_bytes(good)
+        (cache/'extra.req').write_bytes(b'not a stage')
+        refused(image['publish'],*pub)
+        (cache/'extra.req').unlink()
+        manifest = image['publish'](*pub)
+        assert manifest['count']==4 and manifest['bytes']==sum(p.stat().st_size for p in (output/image['CACHE']).iterdir())
+        assert check(output,'recipe-build',raw,gen)==manifest
+        refused(check,output,'recipe-build',raw,default)
+        refused(check,output,'recipe-build',log,gen)
+        refused(check,output,'different',raw,gen)
+        bad = output/image['CACHE']/bad.name
+        bad.write_bytes(good[:-1])
+        refused(check,output,'recipe-build',raw,gen)
         altered = next(target.glob('*.air'))
         altered.write_bytes(altered.read_bytes()+b'x')
         use('replay','--private-air','--out',root/'rejected',code=1)

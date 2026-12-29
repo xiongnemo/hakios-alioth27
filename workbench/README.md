@@ -468,6 +468,37 @@ The size probe emits target assembly only. Run one build at a time.
     python3 -IB tools/build-seed-host.py . test-only "$private/test"
     python3 -IB tools/seed_replay_test.py "$private/test/seed-host" out/host/kernels
 
+The same fixture test checks private seed publication. It rejects a wrong
+target generation, changed bytes, a foreign file, another build or engine,
+and damage after publication. For a local A650 image run from this checkout
+with the same build environment as above. Use a private directory (0700)
+outside Git containing only local inputs and outputs. The capture files
+are raw.bin and run.clean.log (0600). Use a new destination per build.
+
+    python3 -IB tools/seed-image.py "$sha" "$private" --builds "$engine_builds" --generation "$target_gen" --root "$system" --libraries "$catalog"
+    python3 -IB tools/seed-image.py "$sha" "$private" --builds "$engine_builds" --generation "$target_gen" --check
+
+For a paired RAM boot measurement with A650, use metal_phases=counts on
+both boots. Save cache generation, preload and seed-stat lines. Compare
+cold count and accumulated time per process, then elapsed time from
+device setup to the first completed draw. Ignore incomplete logs, invalid
+snapshots and restarted clients. The host tests include the option and
+status parser in fp32_probe_test.cpp and completions in c_api_test.cpp.
+
+The binary must be at $engine_builds/$sha/ArcturusEngine. The new worker
+uses the Git source at that revision with --device-order --apple3 1
+--icb-gpu 1. When the capture belongs to another revision, explicitly
+supply --from-engine "$capture_sha" at build time. Recovery uses that
+revision's keys. Recompile every available request under the target
+revision and compare the full emitted bytes to the original device
+reference before publishing. An unresolvable input stays out. A generation
+mismatch or divergent output stops publication. This comparison does
+not prove which stages a later device run will request.
+
+For a private RAM test only, pass the verified image-$sha/share/arcturus-engine-cache
+directory as ARCTURUS_CACHE_SEED. Keep manifest.json outside the seed. Do
+not distribute the cache or include the private capture in a build log.
+
 The two fixture inputs are chain_fs.bc and thread_grid.bc from the existing
 host test build. The test captures plain, folded, mask-only and compute
 requests. It checks a private sidecar, masked bytes, the original filename
