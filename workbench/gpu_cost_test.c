@@ -3,11 +3,55 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include "../drivers/iokit/SurfaceSnapshot.h"
 #include "../drivers/iokit/GPUCost.h"
+
+static void
+snapshots(void)
+{
+	for (unsigned mode = 0; mode < 4; ++mode) {
+		unsigned char saved[] = {0xa5, 1, 2, 3, 4, 0x5a};
+		unsigned char client[] = {5, 6, 7, 8};
+		uint32_t seed = snapshot_published_seed(mode, 0, 1);
+		bool first = true;
+		assert(snapshot_traced(mode) == (mode == 1 || mode == 2));
+		assert(seed == (mode == 2 ? 1u : 0u));
+		/* The client has already reused the handoff bytes. Waiting for a
+		 * writer must not consume the first check or expose partial data. */
+		assert(snapshot_refresh(&seed, &first, 1, 2, true, saved+1, client, 4) == SNAP_WRITER);
+		assert(first && saved[1] == 1);
+		enum snapshot_reason firstRead = snapshot_refresh(&seed, &first, 1, 0, true, saved+1, client, 4);
+		assert(firstRead == (mode == 2 ? SNAP_FIRST_REUSE : SNAP_FIRST_COPY));
+		assert(snapshot_copied(firstRead) == (mode != 2));
+		assert(!first && seed == 1);
+		assert(!memcmp(saved+1, mode == 2 ? "\1\2\3\4" : "\5\6\7\10", 4));
+		memset(client, 0x9c, 4);
+		assert(snapshot_refresh(&seed, &first, 1, 0, false, saved+1, client, 4) == SNAP_UNCHANGED);
+		assert(saved[1] != client[0]);
+		assert(snapshot_refresh(&seed, &first, 2, 1, false, saved+1, client, 4) == SNAP_WRITER);
+		assert(seed == 1 && saved[1] != client[0]);
+		assert(snapshot_refresh(&seed, &first, 3, 0, false, saved+1, client, 4) == SNAP_SUBMIT);
+		assert(snapshot_copied(SNAP_SUBMIT) && seed == 3 && !memcmp(saved+1, client, 4));
+		assert(snapshot_refresh(&seed, &first, 3, 0, true, saved+1, client, 4) == SNAP_UNCHANGED);
+		/* A real write before the first import must replace the handoff. */
+		first = true;
+		seed = snapshot_published_seed(mode, 0, 1);
+		client[3] = 42;
+		assert(snapshot_refresh(&seed, &first, 3, 0, true, saved+1, client, 4) == SNAP_IMPORT);
+		assert(snapshot_copied(SNAP_IMPORT) && seed == 3 && saved[4] == 42);
+		seed = UINT32_MAX;
+		assert(snapshot_refresh(&seed, &first, 0, 0, false, saved+1, client, 4) == SNAP_SUBMIT);
+		assert(seed == 0 && saved[0] == 0xa5 && saved[5] == 0x5a);
+	}
+	assert(!snapshot_copied(SNAP_WRITER) && !snapshot_copied(SNAP_UNCHANGED));
+	assert(snapshot_published_seed(2, 3, 9) == 9);
+}
 
 int
 main(void)
 {
+	snapshots();
 	struct gpu_cost_ranges r = {0};
 	gpu_cost_page(&r, 8, true);
 	gpu_cost_page(&r, 9, false);
