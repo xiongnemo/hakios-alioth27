@@ -389,6 +389,31 @@ class Pruned(unittest.TestCase):
             self.assertFalse(mkimage26.pruned(rel), rel)
 
 
+class Kept(unittest.TestCase):
+    """What a program ends without stays, whatever its size and suffix."""
+
+    def test_the_selection_has_it(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        frameworks = 'System/Library/PrivateFrameworks/'
+        kept = (frameworks + 'ChatKit.framework/Assets.car',
+                frameworks + 'MCCKitCategorization.framework/BlackPearlAssets/a/NER_bloom_V1.bin',
+                frameworks + 'FinHealthCore.framework/ModelResources/a/b.mlmodelc/coremldata.bin')
+        left = (frameworks + 'Other.framework/Assets.car', frameworks + 'MCCKitCategorization.framework/other.bin',
+                frameworks + 'Other.framework/b.mlmodelc/coremldata.bin')
+        for rel in kept + left:
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            with open(root / rel, 'wb') as f:
+                f.truncate(5 << 20)
+        with mock.patch.object(mkimage26, 'ROOT', str(root)), mock.patch.dict(os.environ):
+            os.environ.pop('LAUNCHDAEMONS', None)
+            names = [rel for rel, _ in mkimage26.selection(False)]
+        for rel in kept:
+            self.assertIn(rel, names)
+        for rel in left:
+            self.assertNotIn(rel, names)
+
+
 class Loctable(unittest.TestCase):
     def test_only_english_base_and_the_loc_keys_stay(self):
         d = Path(tempfile.mkdtemp())
@@ -808,6 +833,74 @@ class SlpiImage(unittest.TestCase):
         build('wrong', False, BOARD='other', SLPI_FW_DIR=str(self.src))
         build('missing', False, SLPI_REGISTRY='1')
         build('invalid', False, SLPI_REGISTRY='2', SLPI_FW_DIR=str(self.src))
+
+
+    def test_mobileassetd_is_told_its_room(self):
+        # 2026-12-29: 330-480 MB of automatic assets fetched into a /private/var in RAM at every start, unless told otherwise.
+        import plistlib
+        script = (ROOT / 'darwin/userland/root26-darwin.sh').read_text()
+        section = script[script.index('# ASSET_ROOM_MB=N (100'):script.index('# The persona manifest.')]
+
+        def build(label, ok=True, **options):
+            target = self.base / label
+            (target / 'etc').mkdir(parents=True)
+            (target / 'etc/var.skel').write_text('')
+            env = dict(PATH=os.environ['PATH'], T=str(target))
+            env.update(options)
+            done = subprocess.run(['bash', '-ec', section], env=env, capture_output=True)
+            self.assertEqual(done.returncode == 0, ok, done.stderr)
+            return target
+
+        rels = ['root/Library/Preferences', 'mobile/Library/Preferences', 'preferences']
+        for label, options, told in (('default', {}, 100_000_000), ('more', {'ASSET_ROOM_MB': '250'}, 250_000_000)):
+            target = build(label, **options)
+            skel = (target / 'etc/var.skel').read_text().splitlines()
+            self.assertEqual(len(skel), 3)
+            for rel, line, (mode, owner) in zip(rels, skel, ((600, 0), (600, 501), (644, 0))):
+                path = f'{rel}/com.apple.MobileAsset.plist'
+                self.assertEqual(line, f'f\t{mode}\t{owner}\t{owner}\t/private/var/{path}\t/var/{path}')
+                with open(target / 'var' / path, 'rb') as f:
+                    self.assertEqual(plistlib.load(f), {'FakeAvailableSpaceInBytesForSpaceCheck': told})
+        target = build('none', ASSET_ROOM_MB='0')
+        self.assertEqual((target / 'etc/var.skel').read_text(), '')
+        self.assertFalse((target / 'var').exists())
+        build('words', False, ASSET_ROOM_MB='lots')
+
+
+
+class LinksOfTheImage(unittest.TestCase):
+    """The IPSW's absolute links, which the extraction writes with this machine's path in front, as the phone has to read them."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.rootfs = self.dir / 'unpacked/rootfs'
+        bundles = self.rootfs / 'System/Library/LocationBundles'
+        bundles.mkdir(parents=True)
+        (self.rootfs / 'System/Library/Weather.framework').mkdir()
+        os.symlink(f'{self.rootfs}/System/Library/Weather.framework', bundles / 'Weather.framework')
+        os.symlink('../Weather.framework', bundles / 'Beside.framework')
+        os.symlink('/System/Library/Weather.framework', bundles / 'Plain.framework')
+
+    def links(self, root):
+        with mock.patch.object(mkimage26, 'ROOT', str(root)):
+            return dict((rel.split('/')[-1], target) for rel, target in mkimage26.links(False))
+
+    def test_a_link_is_the_phones_also_through_a_second_name_of_the_rootfs(self):
+        wanted = {'Weather.framework': '/System/Library/Weather.framework', 'Beside.framework': '../Weather.framework',
+                  'Plain.framework': '/System/Library/Weather.framework'}
+        self.assertEqual(self.links(self.rootfs), wanted)
+        # another directory for what is built, its rootfs only a link to the one that was unpacked
+        (self.dir / 'fresh').mkdir()
+        os.symlink(self.rootfs, self.dir / 'fresh/rootfs')
+        self.assertEqual(self.links(self.dir / 'fresh/rootfs/.'), wanted)
+        self.assertEqual(self.links(self.dir / 'fresh/rootfs'), wanted)
+
+    def test_a_link_to_this_machine_stops_the_image(self):
+        os.symlink('/home/somebody/elsewhere/rootfs/sbin/fsck_hfs', self.rootfs / 'System/fsck_hfs')
+        with self.assertRaises(SystemExit) as stopped:
+            self.links(self.rootfs)
+        self.assertIn('System/fsck_hfs is a link to /home/somebody', str(stopped.exception))
 
 
 if __name__ == '__main__':

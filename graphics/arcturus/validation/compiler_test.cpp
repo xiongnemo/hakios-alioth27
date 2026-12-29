@@ -4028,6 +4028,34 @@ TEST(apple3_draw_patches_reaches_the_packet_decoder_with_and_without_binning) {
 }
 
 #ifdef ARCTURUS_ENGINE_MESA
+// SC84 gamma red: 1.125 and 287/255 both encode to XR 921. Its decoded
+// linear value (1.1246936) is above the midpoint between 0x3c7f and 0x3c80.
+// Both halves pack back to the same XR code, so checking packed bytes alone
+// misses truncation. Check the value reaching the float colour export.
+TEST(xr_round_exports_the_nearest_half_after_transfer) {
+    if (a6xx::kChipId != 0x06050002) return;
+    const auto frag = bitcodeOf("tri_fc_fs");
+    std::string why;
+    XrWrites x;
+    x.gamma = x.mask = 1;
+    auto check = [&](unsigned input, const char* red) {
+        auto fs = compileXrFragment(frag.data(), frag.size(), {{0,input}}, 0, x, &why);
+        CHECK(fs && fs->stage.numColorOutputs == 1 && !fs->stage.colorHalf[0]);
+        if (!fs) return;
+        CHECK(fs->listing.find(std::string("mov.u32u32 r0.x, ") + red + "\n") != std::string::npos);
+        CHECK(fs->listing.find("mov.u32u32 r0.z, 0x3e802000\n") != std::string::npos); // code 658
+    };
+    check(287, "0x3f900000"); // 921 -> 1.125
+    check(268, "0x3f866000"); // 905 -> 1.0498046875
+    check(270, "0x3f878000"); // 907 -> 1.05859375 (round down)
+    // A nonconstant store must carry the explicit mode through optimisation.
+    auto dynamic = bitcodeOf("tri_cflat_fs");
+    auto fs = compileXrFragment(dynamic.data(), dynamic.size(), {}, 0, x, &why);
+    CHECK(fs && fs->listing.find("cov.f32f16 (even)") != std::string::npos);
+    auto ordinary = compileStage(dynamic.data(), dynamic.size(), &why);
+    CHECK(ordinary && ordinary->listing.find("cov.f32f16") == std::string::npos);
+}
+
 TEST(xr_round_lowered_before_ir3_for_render_blend_and_compute) {
     const auto frag = bitcodeOf("tri_color_fs");
     const auto kernel = bitcodeOf("tex_fill_h");

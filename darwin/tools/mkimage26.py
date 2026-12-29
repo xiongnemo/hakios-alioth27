@@ -111,11 +111,19 @@ EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # safetyalertsd makes its settings from the strings of this bundle; without them a nil went into a dictionary and it
 # aborted at every start, 22 times in six minutes on a Redmi K40. All of it but the sound and the pictures, 0.3 MB.
 SAFETY_ALERTS = 'System/Library/UserNotifications/Bundles/com.apple.safetyalerts.gen.bundle/'
+# ChatKit's asset catalog is 21 MB, over select-system.py's limit for one: a picture it asks for by name comes back as nil,
+# and Messages (and MobileSMS in the background) ends with an exception, on a Redmi K40 at every start.
 KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
-              'System/Library/Frameworks/QuartzCore.framework/default.metallib') + \
+              'System/Library/Frameworks/QuartzCore.framework/default.metallib',
+              'System/Library/PrivateFrameworks/ChatKit.framework/Assets.car') + \
     tuple(SAFETY_ALERTS + name for name in (
         'Info.plist', 'com.apple.safetyalerts.gen', 'com.apple.safetyalerts.gen.plist', 'haptics.plist',
         'safetyAlertsSettings.loctable', 'safetyAlertTranslation.loctable', 'safety_alerts.loctable'))
+# ... and what is left out by its suffix (.bin, .dat, .mlmodelc) where a program ends without it: the models that sort
+# mail and messages, whose weights icloudmailagent opens without a second way (10.4 MB), and those of Wallet's
+# FinHealthXPCServices, which threw at its start on the same phone (0.4 MB).
+KEPT_UNDER = ('System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/',
+              'System/Library/PrivateFrameworks/FinHealthCore.framework/ModelResources/')
 LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
@@ -316,7 +324,7 @@ def selection(minimal):
                 rel = 'Applications/' + rel[len(sel.STAGED_APPS):]
             elif rel.startswith('private/var/'):
                 continue
-            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+            if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or rel.startswith(KEPT_UNDER) or \
                     (metal_ram and small_shader_library(sel, rel, os.path.getsize(full))) or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
                     (METAL and flash_resource(sel, rel)):
@@ -370,10 +378,19 @@ def device_target(target):
     """a link's target as the phone resolves it: the extraction wrote 190 of the IPSW's absolute links with this
     machine's path to the rootfs in front (/home/.../ios27/rootfs/System/...), which on the phone is nothing --
     /System/Library/LocationBundles/MercuryPosterExtension.appex among them, and locationd, asked for authorization in
-    that bundle's name, failed CLAppMonitor's assert `bundle != nullptr` and died (the wallpaper gallery's crashes)"""
-    if target == ROOT or target.startswith(ROOT + '/'):
-        return target[len(ROOT):] or '/'
+    that bundle's name, failed CLAppMonitor's assert `bundle != nullptr` and died (the wallpaper gallery's crashes).
+    IOS may be another directory whose rootfs is a link to the extracted one: the links say where that one is"""
+    for root in (ROOT, os.path.realpath(ROOT)):
+        if target == root or target.startswith(root + '/'):
+            return target[len(root):] or '/'
     return target
+
+
+def foreign_target(target):
+    """whether a link leads to a place of this machine and not of the phone: absolute, and its first directory is none of the root
+    filesystem's (a tree that was moved after its extraction)"""
+    top = target.split('/')[1] if target.startswith('/') else ''
+    return top in ('home', 'Users', 'root', 'mnt', 'tmp') and not os.path.lexists(os.path.join(ROOT, top))
 
 
 def links(minimal):
@@ -386,7 +403,11 @@ def links(minimal):
                 rel = full[len(ROOT) + 1:]
                 if minimal and '/' in rel and not rel.startswith(('usr/lib/', 'System/Library/Frameworks/')):
                     continue
-                out.append((rel, device_target(os.readlink(full))))
+                target = device_target(os.readlink(full))
+                if foreign_target(target):
+                    sys.exit(f'mkimage26: {rel} is a link to {target}, a place of this machine: was the IPSW unpacked elsewhere? '
+                             f'({ROOT} is {os.path.realpath(ROOT)})')
+                out.append((rel, target))
     return out
 
 

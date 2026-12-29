@@ -114,6 +114,11 @@ arcturus_engine_buffer *arcturus_engine_buffer_new_unzeroed(arcturus_engine_devi
  * thread that is). NULL, and RELEASED never called, when the kernel does not take the pages. */
 arcturus_engine_buffer *arcturus_engine_buffer_new_host(arcturus_engine_device *device, void *memory, uint64_t length,
     void (*released)(void *context), void *context);
+/* Opt-in read-only blit sources. Keep the original until all recorded reads
+ * finish. Use the same private copy for ALL accesses after a possible write. */
+arcturus_engine_buffer *arcturus_engine_buffer_new_upload(arcturus_engine_device *, void *, uint64_t,
+    void (*released)(void*), void *, int *read_only);
+arcturus_engine_buffer *arcturus_engine_buffer_upload_copy(arcturus_engine_device *, arcturus_engine_buffer *);
 void arcturus_engine_buffer_free(arcturus_engine_buffer *buffer);
 void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer *buffer);

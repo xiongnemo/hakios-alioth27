@@ -343,6 +343,12 @@ fb_command(char *cmd)
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
 			}
+			if (wall_reset_needed()) {
+				/* XNU normally returned through its timer, with the drivers
+				 * shut down. Do not wait for a PC or try a second boot. */
+				ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+				for (;;) {}  /* watchdog if the firmware returns */
+			}
 		} else if (starts_with(cmd, "oem watchdog") && !busy) {
 			/* the SoC's own watchdog from here on: a phone that stands still for 30 s is reset (src/watchdog.c) */
 			const char *why = soc_wdt_on();

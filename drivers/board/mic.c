@@ -8,6 +8,8 @@
  * Boot-arg mic_zero=1 adds a muted DEC0 digital zero test only to the alioth link probe with battmgr=0. No microphone input.
  * Boot-arg mic_alioth=N on alioth must match mic=N. 3 reports one peak at boot, 4 selects real input for the audio service.
  * Both use the main microphone and require adsp=1 battmgr=0 sound=0.
+ * Boot-arg mic_trial=1 on alioth selects ADC1 gain code 4 instead of 20 for the explicitly enabled real microphone.
+ * With the audio service only one session is allowed, with up to eight seconds of stream time. Off by default.
  * board/adsp.c calls hakios_mic_dsp_up() once the DSP's audio services are up.
  *
  * The main microphone under Android (mixer paths "handset-mic" = "amic1", "audio-record"): the
@@ -93,6 +95,9 @@ static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_
 /* alioth_probe also selects the v1.5.1 master (no HCTL) and strict
  * DSP teardown for both forms of DEC0 DMA. Only live may turn on ADC1. */
 static bool alioth_probe, alioth_zero, alioth_live, alioth_muted, restoring, restore_failed;
+static bool mic_trial;
+#define TRIAL_ADC_GAIN 4
+#define TRIAL_STREAM_US 8000000u
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -1186,8 +1191,8 @@ adc1_on(void)
 	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB4_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_ANA_MICB1, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
-	       /* NORMAL mode and gain 20 on alioth. */
-	       codec_bits(WCD_ANA_TX_CH1, 0x1f, alioth_live ? hakios_board()->mic.gain : 6) &&
+	       /* Use the same normal mode, bias and clocks for the low gain trial. */
+	       codec_bits(WCD_ANA_TX_CH1, 0x1f, alioth_live ? (mic_trial ? TRIAL_ADC_GAIN : hakios_board()->mic.gain) : 6) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
 	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) &&
@@ -2139,7 +2144,7 @@ alioth_enumerate(void)
 	say("mic: alioth: %s DP%u to master %u interval=%u offset1=%u lane=%u, ADC%u mode=%u gain=%u mux=%u DEC%u DMA mask=%u\n",
 	    alioth_live ? "ROUTE" : "PLAN ONLY", b->mic.codec_dp, b->mic.master_port, b->mic.interval, b->mic.offset1,
 	    b->mic.lane, b->mic.adc,
-	    b->mic.adc_mode, b->mic.gain, b->mic.adc_mux, b->mic.decimator, b->mic.dma_mask);
+	    b->mic.adc_mode, mic_trial ? TRIAL_ADC_GAIN : b->mic.gain, b->mic.adc_mux, b->mic.decimator, b->mic.dma_mask);
 	if (stopping || !reset_release()) return "codec reset";
 	if (stopping || !pins_on()) return "LPASS pins";
 	if (stopping || !tx_clocks_on()) return "macro clocks";
@@ -2365,6 +2370,13 @@ live_settle(const struct live_dec *dec)
 	return put_bits(&tx_macro, "DEC0 gate", 0x418, 3, 1);
 }
 
+/* No extension by fast completions, slow completions or a stalled reader. */
+static bool
+trial_limit(uint64_t elapsed_us, uint64_t periods)
+{
+	return elapsed_us >= TRIAL_STREAM_US || periods >= TRIAL_STREAM_US / 20000;
+}
+
 static bool
 live_run(const struct live_dec *dec, bool darwin)
 {
@@ -2392,6 +2404,7 @@ live_run(const struct live_dec *dec, bool darwin)
 		if (now - last > 1500000 || (!darwin && now - start > 3000000) ||
 		    __atomic_load_n(&live_bad, __ATOMIC_ACQUIRE)) return false;
 		if (alioth_muted && !zero_isolated()) return false;
+		if (mic_trial && darwin && trial_limit(now - start, periods)) break;
 		if (!alioth_muted && muted && now - start >= 200000) {
 			if (!put_bits(&tx_macro, "DEC0 unmute", 0x400, 0x10, 0)) return false;
 			muted = false;
@@ -2417,10 +2430,13 @@ live_run(const struct live_dec *dec, bool darwin)
 			static const int16_t silence[MIC_PERIOD_FRAMES];
 			live_ring_put(silence);
 		} else if (periods >= 25) {
-			if (held_input || muted || !live_active()) return false;
-			if (darwin) {
-				live_ring_put(samples);
-			} else {
+			if (held_input || muted) return false;
+			if (!live_active()) {
+				if (mic_trial && darwin) break;
+				return false;
+			}
+			if (darwin) live_ring_put(samples);
+			if (!darwin || mic_trial) {
 				for (unsigned i = 0; i < MIC_PERIOD_FRAMES; i++) {
 					int v = samples[i];
 					unsigned magnitude = v < 0 ? -v : v;
@@ -2430,12 +2446,20 @@ live_run(const struct live_dec *dec, bool darwin)
 		}
 		bzero((void *)page, 4096);
 		hakios_cache_flush(page, page + 4096);
-		if (++periods == 75 && !darwin) {
+		++periods;
+		if (mic_trial && darwin && trial_limit(now_us() - start, periods)) break;
+		if (periods == 75 && !darwin) {
 			say("mic: alioth: meter frames=%u peak=%u of 32768\n", MIC_RATE, peak);
 			return true;
 		}
-		if (!live_queue()) return false;
+		if (!live_queue()) {
+			if (mic_trial && darwin && !live_active()) break;
+			return false;
+		}
 	}
+	if (mic_trial && darwin && !broken && !__atomic_load_n(&live_bad, __ATOMIC_ACQUIRE))
+		say("mic: alioth: trial frames=%u peak=%u of 32768\n",
+		    (unsigned)(periods > 25 ? periods - 25 : 0) * MIC_PERIOD_FRAMES, peak);
 	return darwin && !broken;
 }
 
@@ -2468,6 +2492,11 @@ alioth_input(bool darwin)
 	if (!live_active() || !live_dec_on(&dec)) goto out;
 	failure = "ADC1";
 	if (!live_active() || !adc1_on()) goto out;
+	if (mic_trial) {
+		uint8_t gain = 0;
+		if (!swr_read(codec_device, WCD_ANA_TX_CH1, &gain) || (gain & 0x1f) != TRIAL_ADC_GAIN) goto out;
+		say("mic: alioth: trial gain=%u verified\n", TRIAL_ADC_GAIN);
+	}
 	failure = "DP1 to port 2";
 	if (!live_active() || !datapath_on()) goto out;
 	failure = "input stream";
@@ -2557,7 +2586,7 @@ live_darwin(void)
 			uint64_t reads = app_reads, frames = app_frames;
 			live_clear();
 			mic_live_busy = false;
-			if (!ok || darwin_wants) mic_live_disabled = true;
+			if (mic_trial || !ok || darwin_wants) mic_live_disabled = true;
 			lck_mtx_unlock(&live_lock);
 			say("mic: alioth: input source=%s reads=%llu frames=%llu\n",
 			    alioth_muted ? "zero" : "adc", reads, frames);
@@ -2690,6 +2719,7 @@ alioth_live_args(const char *args, unsigned mode)
 	const char *const names[] = { "adsp", "battmgr", "sound", "mic", "mic_alioth" };
 	const unsigned values[] = { 1, 0, 0, mode, mode };
 	unsigned seen = 0;
+	mic_trial = false;
 
 	if (!args) return false;
 	while (*args) {
@@ -2699,6 +2729,12 @@ alioth_live_args(const char *args, unsigned mode)
 		size_t n = args - word;
 		const char *value = args;
 		while (*args && *args != ' ' && *args != '\t') args++;
+		if (n == sizeof("mic_trial") - 1 && !memcmp(word, "mic_trial", n)) {
+			/* Only the live pair can request this. A malformed trial must
+			 * never silently select the ordinary gain. */
+			if (alioth_muted || mic_trial || args - value != 2 || memcmp(value, "=1", 2)) return false;
+			mic_trial = true;
+		}
 		for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 			if (n != strlen(names[i]) || memcmp(word, names[i], n)) continue;
 			if ((seen & (1u << i)) || args - value != 2 || value[0] != '=' ||
@@ -2739,15 +2775,17 @@ hakios_mic_dsp_up(void)
 	uint32_t probe = 0;
 
 	alioth_probe = false;
-	uint32_t zero = 0, other, battmgr = 1;
+	uint32_t zero = 0, other, battmgr = 1, trial = 0;
 	bool has_probe = PE_parse_boot_argn("mic_alioth_probe", &probe, sizeof(probe));
 	bool has_zero = PE_parse_boot_argn("mic_zero", &zero, sizeof(zero));
-	alioth_zero = alioth_live = false;
+	bool has_trial = PE_parse_boot_argn("mic_trial", &trial, sizeof(trial));
+	alioth_zero = alioth_live = mic_trial = false;
 	PE_parse_boot_argn("mic_alioth", &live, sizeof(live));
 	alioth_muted = !live && level == 4 && alioth_mic_layout();
 	if (live || alioth_muted) {
 		if ((!alioth_muted && live != level) || (level != 3 && level != 4) || has_probe || has_zero || !alioth_mic_layout() ||
 		    !alioth_route(b) || !alioth_live_args(PE_boot_args(), level) ||
+		    has_trial != mic_trial || (has_trial && trial != 1) ||
 		    PE_parse_boot_argn("mic_secs", &other, sizeof(other)) ||
 		    PE_parse_boot_argn("rec_sound_mic", &other, sizeof(other))) {
 			say("mic: alioth: incompatible live input request\n");

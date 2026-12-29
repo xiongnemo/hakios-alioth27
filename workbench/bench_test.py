@@ -289,6 +289,12 @@ class Bench(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn('no identity', done.stderr)
 
+    def test_the_phones_own_radio_address_goes_with_a_run_about_wifi(self):
+        (self.top / 'firmware/zeta/wifi-mac').write_text('02:00:00:00:00:01\n')
+        self.bench('run', BENCH_CMDLINE='wifi=1 wifi_mac=02:00:00:00:00:02')
+        line = payload_entries((self.phone / 'staged').read_bytes())['cmdline'].rstrip(b'\0').decode().split()
+        self.assertEqual([word for word in line if word.startswith('wifi')], ['wifi=1', 'wifi_mac=02:00:00:00:00:01'])
+
     def test_no_kernel(self):
         self.at('loader')
         done = self.bench('run', BENCH_KERNEL=str(self.dir / 'none'))

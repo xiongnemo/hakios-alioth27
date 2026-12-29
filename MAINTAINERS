@@ -196,6 +196,8 @@ F:	drivers/board/alioth_panel.h
 F:	drivers/board/gen8_regs.h
 F:	drivers/iokit/GPUCost.h
 T:	workbench/gpu_cost_test.c
+F:	drivers/iokit/GPUHost.h
+T:	workbench/gpu_host_test.c
 F:	drivers/iokit/BoardGPU.cpp
 F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
@@ -220,6 +222,7 @@ T:	graphics/arcturus/tools/kernels/apple3_patch_layout.ll (input to patch_resour
 T:	graphics/arcturus/validation/patch_resources_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/patch_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/msaa_test.cpp (run by the Arcturus Makefile below)
+T:	graphics/arcturus/validation/draw_cost_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/render_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/compute_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/link_test.cpp (run by the Arcturus Makefile below)

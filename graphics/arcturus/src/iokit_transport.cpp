@@ -23,6 +23,7 @@ public:
     int call(uint32_t request, void* data, size_t size) override {
         size_t returned = size;
         kern_return_t r = IOConnectCallStructMethod(c_, request, data, size, data, &returned);
+        if (r == KERN_PROTECTION_FAILURE && request == kHakiosHost) return EACCES;
         switch (r) {
         case KERN_SUCCESS: return 0;
         case kIOReturnNoMemory: return ENOMEM;

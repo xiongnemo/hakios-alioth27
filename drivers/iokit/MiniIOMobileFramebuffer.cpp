@@ -308,6 +308,9 @@ static TUNABLE(uint32_t, gDefaultDirect, "fb_default_direct", 1);
  * 2026-12-28). Told the truth it makes itself a third. Off by default until it has been seen.
  */
 static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", 0);
+/* Boot-arg fb_rotation=1 counts distinct direct surface IDs and their reuse distances on alioth in each flip report.
+ * With gpu_cost_at, also identify the held page and account for the flushed ranges. Off by default. */
+static TUNABLE(uint32_t, gRotation, "fb_rotation", 0);
 /* Boot-arg fb_swap_guard=1: on alioth distinguish repeated front/pending layers from swaps still missing
  * a write, and time actual GPU submissions from SwapEnd. =2 also keeps the previous picture instead of
  * presenting a different stale full-screen page after 33 ms. Multi-layer swaps keep their old policy.
@@ -676,6 +679,7 @@ public:
 	bool            fPipeScaled, fStrideOnly, fScanoutOK;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
+	struct fb_rotation fRotation;           /* presenter thread only */
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
 	uint64_t        fDiffPixels;
@@ -1730,6 +1734,7 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 		IOLockUnlock(fFlipLock);
 	}
 	fStatFlips++;
+	if (gRotation == 1 && fFlush.alioth) fb_rotation_issue(&fRotation, 0);
 	/* Without geometry the loader accepts only addresses near the firmware
 	 * framebuffer. A copy at the far end of low DMA is not in that range. */
 	if (fFlush.alioth && gAliothNative == 1 && buffer != 0) {
@@ -1767,6 +1772,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	}
 	fStatFlips++;
 	fStatScanned++;
+	if (gRotation == 1 && fFlush.alioth) fb_rotation_issue(&fRotation, s->sid);
 	/* (the loader's screenshot is of this surface then, at its own size: "oem screenshot") */
 	loader_screen_shown_frame(address, s->info.width, s->info.height, s->info.bytesPerRow);
 }
@@ -3418,6 +3424,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				/* The DPU 7 underrun counter is unavailable here. Distinguish requests from confirmed latches. */
 				IOLog("MiniIOMobileFramebuffer: alioth: %u flips issued (%u direct), VIG0 latches since boot %u (%u direct)\n",
 				    fStatFlips, fStatScanned, fAliothLatches, fAliothDirect);
+				if (gRotation == 1) {
+					const struct fb_rotation &r = fRotation;
+					IOLog("fb-rotation: wait=%u issued=%u ids=%u over=%u d1=%u d2=%u d3=%u d4=%u miss=%u first=%u,%u,%u,%u!\n",
+					    gSwapWait, fStatScanned, r.count, r.overflow, r.distance[1], r.distance[2],
+					    r.distance[3], r.distance[4], r.distance[0], r.id[0], r.id[1], r.id[2], r.id[3]);
+					bzero(&fRotation, sizeof(fRotation));
+				}
 				if (gSwapWait) {
 					IOLog("MiniIOMobileFramebuffer: alioth: asked %u times whether a swap is shown, %u of them \"not yet\"\n",
 					    fSwapAsked, fSwapNotYet);

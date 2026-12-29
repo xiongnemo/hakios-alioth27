@@ -131,12 +131,47 @@ Compare runs of the same build and seed generation. A seed hit already avoids a 
 that would otherwise create files in the RAM filesystem can save space. Another process, a restart or
 a cache trim may require another compile. Leave the option off when collecting new seeds.
 
-### Apple3 validation on alioth
+### Per-process defaults on alioth
 
-Use `metal_apple3=SystemCheck` to opt a single executable into the Apple3
-experiments on chip 0x06050002. The value must be its process name.
-Omitting the argument, repeating it, passing a list, 0 or 1 leaves the
-experiments off. This does not change the reported Metal families.
+On the Adreno 650 (chip `0x06050002`) the following six options are on for
+every Metal client by default. Leave them out of the boot arguments for
+ordinary use, including System Check. The device still reports Apple1,
+Apple2 and Common1 under its default feature profile. Applications that
+require a positive `supportsFamily:` result for Apple3 still see `NO`.
+
+Set an option to `0` to disable it, `1` for all clients or one exact executable
+name to enable it only there. For example, `metal_nocopy=0 metal_nocopy_tex=SystemCheck`
+disables buffer import and limits texture import to SystemCheck. A bare,
+empty or repeated key disables that option.
+
+| Option | Operation and cost |
+|---|---|
+| `metal_apple3` | Selected Apple3 features including patch draws, depth resolves and 16 KiB of memory per threadgroup. Draws that write device buffers use sysmem. Explicit stage barriers and encoder boundaries preserve ordering. |
+| `metal_archive` | Private binary archives on request. A strict miss fails pipeline creation. |
+| `metal_icb_gpu` | GPU-encoded indirect commands and GPU-selected ranges. Each range selection adds a compute dispatch. The [compute and render options](#indirect-command-buffers-on-alioth) still apply. |
+| `metal_xr_round` | Standalone XR textures with per-write quantization. Blending can read the destination. Each XR resolve adds a draw. With rounding off, `metal_xr` can still enable standalone XR textures separately. |
+| `metal_nocopy` | Map eligible caller pages directly for buffers. |
+| `metal_nocopy_tex` | Map eligible linear 2D textures directly. |
+
+The two import options are independent. An import can fall back to a copy if
+the kernel cannot wire the pages or the texture layout is unsuitable.
+Look for `copied instead`, `a no-copy buffer was asked for` or
+`metal-nocopy-tex: copy fallback` in the process log. With a copy, later
+writes to the caller's memory and to the GPU resource are independent.
+
+### Read-only upload trial
+
+`metal_upload_ro=NAME` or `metal_upload_ro=1` requires buffer import on the
+A650. It defaults off. A 4 KiB-aligned subpage or a partial final GPU page
+uses read-only GPU mappings. Whole aligned inputs try read/write first,
+then read-only on a protection failure. Blit sources can use those pages.
+CPU access, addresses, shader bindings, depth/stencil plane copies and
+destinations require a private copy, shared by all subsequent uses.
+An earlier recorded blit submitted later reads the copy too. The original
+owner is released after the last user of either allocation. This mode is
+intended for uploads. After promotion, edits through the caller's original
+pointer and edits to the private copy are independent. Check `metal-upload:`
+for the route taken and the layout of a rejected 1080 by 2400 texture.
 
 ### Negative base vertices and dynamic vertex strides on alioth
 
@@ -145,25 +180,32 @@ An indexed draw takes a negative `baseVertex` (Apple3), and a vertex buffer layo
 every process of the A650. `metal_signed_base=0` and `metal_vertex_stride=0` turn them off, `=NAME` leaves one to that
 process alone.
 
-### CPU-encoded indirect command buffers on alioth
+### Indirect command buffers on alioth
 
-Fixed-range execution is on for every process of the A650. `metal_icb_compute=0` and `metal_icb_render=0` turn
-dispatches and draws off separately, `=NAME` leaves one to that process alone.
-The device continues to report the same GPU families. Request shared storage
-with options zero and create the pipeline with `supportIndirectCommandBuffers`.
-A buffer holds up to 4096 slots. It supports dispatch by threadgroups or
-threads, ordinary and indexed draws, and separate inheritance of the pipeline
-and buffer bindings. A CPU reset releases only the selected slots.
+The A650 enables both compute and render indirect command buffers (ICBs).
+`metal_icb_compute=0` and `metal_icb_render=0` disable dispatches and draws
+separately. `metal_icb_gpu=0` leaves CPU recording and fixed ranges available.
+Request shared storage with options zero and set `supportIndirectCommandBuffers`
+on the pipeline. Each buffer holds up to 4096 slots. Use one recording method
+per buffer.
 
-The encoder takes a snapshot when the CPU calls `executeCommandsInBuffer:withRange:`.
-It skips holes, validates the range and replays the commands through the existing
-dispatch and draw paths. Recording checks run after each command. Measure the
-resulting pixels and words before drawing conclusions about performance.
+- **CPU recording.** Record dispatches by threadgroup or thread, or record
+  ordinary and indexed draws. Pipeline and buffer inheritance are independent.
+  For a fixed range the encoder snapshots the commands at
+  `executeCommandsInBuffer:withRange:`. It skips holes and commands with zero
+  vertices, instances or threads. Invalid commands fail the range.
+- **GPU recording.** Inherit the pipeline and choose one command type per
+  buffer. Supported commands are triangle draws, indexed triangle draws and
+  dispatches with one thread per threadgroup. The GPU supplies scalar arguments.
+  The driver validates the index stream and per-slot buffer bindings on the CPU.
+  Blit reset clears selected records in GPU order. Blit copy, patch commands,
+  ray tracing and dynamic attribute strides remain unsupported in an ICB.
 
-The buffer has no GPU address. GPU-authored commands, GPU-selected ranges, blit
-copy or reset, patches, ray tracing and dynamic strides in the ICB are not served: the buffer is refused at its
-creation, or the command buffer fails and names the reason.
-A command with no vertices, instances or threads is skipped, the rest of its range is replayed.
+For either recording method, a GPU-selected range uses a compute pass to
+read the start and count at execution time. Non-uniform thread grids require
+a fixed range. After an earlier draw, resuming the render pass requires a
+single stored and reloadable colour target with one sample, without depth,
+stencil, visibility queries, resolves or parallel encoding.
 
 ### Compile timings
 

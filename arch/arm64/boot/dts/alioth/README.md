@@ -17,6 +17,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | --- | --- | --- |
 | Loader recognises the phone | `loader { }` | Works |
 | Boot to the home screen | | Works, from RAM; nothing is kept over a reboot |
+| RAM taken by iOS's automatic assets | `ASSET_ROOM_MB=` of `darwin/userland/root26-darwin.sh`: 100 unless given, `0` leaves it out | Works (2026-12-29): mobileassetd is told it has 100 MB of room, so the 330 to 480 MB it fetched over Wi-Fi at every start (Siri's language models the most) are no longer unpacked into RAM; the RAM file system after 9 minutes: 1230 MB untold, 608 MB told |
 | Buttons | `buttons-pmic` / `buttons=1` | Listed (written 2026-12-26), not yet run on the phone; the same PMIC peripherals as the POCO F4 |
 | Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Works (2026-12-26). `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes; `touch { coordinates }` are the panel's pixels |
 | CPU speeds, heat | `cpufreq-epss`, `thermal { }` / `cpufreq=1`, `thermal=2` | Works (2026-12-27): the big cores from 710 MHz, where the firmware leaves them, to 2419, the prime one from 844 to 2841; the same loop runs 3.4 times as fast and the lock screen is up by the screenshot at 61 s, 123 to 154 s before. 69 C at most in a ten-minute run, held back only while booting. By their load (`cpu_gov`, on by default) the animations were as smooth. `thermal=1` only reads |
@@ -197,6 +198,17 @@ Playback and input together have not been qualified.
   permissions. An application granted input can save it. Test with a consenting
   foreground client and the rebuilt audio plug-in. The four logical channels
   repeat the same microphone. Silence alone may indicate a failed open or a short read.
+
+For an attended first input use `mic=4 mic_alioth=4 mic_trial=1` together with
+`adsp=1 battmgr=0 sound=0`. This explicit trial lowers ADC1 to code 4, checks
+the gain before starting the data path and restricts input to one service
+session. The driver stops at close, 400 periods or eight seconds of streaming,
+whichever comes first. Shutdown acknowledgements are separate. The summary
+gives the number of frames and a single aggregate peak after warm-up. A
+second open requires a new boot. Use a foreground, non-recording meter. Do
+not collect audio or memory dumps. The input service can open the microphone
+before an app requests it. Stay with the phone from startup. Omit both
+`mic_alioth` and `mic_trial` for an initial silent service check.
 
 ADC1 feeds TX DP1, master port 2 and DEC0. The driver checks each period's
 identity and metadata. Closing clears the ring and stops the stream. If the

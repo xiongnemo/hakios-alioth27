@@ -1134,6 +1134,16 @@ how_loud_they_may_be(void)
 {
 	static const struct { bool calibrated; const char *args; uint32_t given, loudest; } cases[] = {
 		{ true, "sound=4", 240, 96 }, { true, "sound=4 sound_below=40", 40, 40 }, { false, "sound=4", 240, 240 },
+		{ true, "sound=4 sound_trial=1", 240, 240 },
+		{ true, "sound=4 sound_trial=1 sound_below=0", 0, 240 },
+		{ true, "sound=4 sound_trial=1 sound_below=191", 191, 240 },
+		{ true, "sound=4 sound_trial=1 sound_below=192", 192, 192 },
+		{ true, "sound=4 sound_trial=1 sound_below=216", 216, 216 },
+		{ true, "sound=4 sound_trial=1 sound_below=240", 240, 240 },
+		{ true, "sound=4 sound_trial=1 sound_below=320", 320, 320 },
+		{ false, "sound=4 sound_trial=1 sound_below=192", 192, 240 },
+		{ false, "sound=4 sound_trial=1 sound_below=320", 320, 320 },
+		{ true, "sound=4 sound_trial=0", 240, 96 },
 		{ false, "sound=4 sound_below=0", 0, 240 }, { false, "sound=4 sound_below=400", 400, 400 },
 	};
 
@@ -1146,6 +1156,27 @@ how_loud_they_may_be(void)
 		CHECK(below == cases[i].loudest, "%s, %scalibrated: %u", cases[i].args, cases[i].calibrated ? "" : "not ", below);
 	}
 	CHECK(logged("A SPEAKER'S OWN CALIBRATION IS MISSING"), "said: %s", log_text);
+}
+
+static void
+trial_stays_silent(void)
+{
+	cs35l41_phone();
+	trial_no_restart = true;
+	no_set_up_again_without_a_reset();
+	CHECK(cut_off && logged("until the run ends"), "no restart after trial failure: %s", log_text);
+}
+
+/* Start only the configuration path. No DSP in this case. */
+static void
+trial_gain(void)
+{
+	board = "phone-i2c";
+	boot_args = "sound=4 sound_trial=1 sound_pause=0 sound_gain=96";
+	hakios_sound_dsp_up();
+	CHECK(gain == 0 && trial_no_restart, "trial requested gain=%u or automatic restart", gain);
+	WAIT_FOR(logged("STOPPED SHORT"), 5000);
+	CHECK(logged("STOPPED SHORT"), "level ended: %s", log_text);
 }
 
 /* the gain before the guard: none for these unless it is asked for; and their first sound's lead */
@@ -1181,7 +1212,8 @@ main(int argc, char **argv)
 		{ "the_mi2s_pins", the_mi2s_pins, 1 }, { "the_mi2s_port", the_mi2s_port, 1 }, { "the_levels_on_cs35l41", the_levels_on_cs35l41, 3 },
 		{ "a_first_sound_waits", a_first_sound_waits, 1 }, { "set_up_again_after_a_fault", set_up_again_after_a_fault, 1 },
 		{ "no_set_up_again_without_a_reset", no_set_up_again_without_a_reset, 1 }, { "how_loud_they_may_be", how_loud_they_may_be, 1 },
-		{ "their_gain_and_lead", their_gain_and_lead, 1 },
+		{ "their_gain_and_lead", their_gain_and_lead, 1 }, { "trial_gain", trial_gain, 1 },
+		{ "trial_stays_silent", trial_stays_silent, 1 },
 	};
 	char name[64];
 	const char *colon;

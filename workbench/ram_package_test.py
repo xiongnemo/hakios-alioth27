@@ -3,7 +3,9 @@ computer (pwsh or powershell), scripts/ram-start.ps1 is rehearsed on that folder
 
     python3 workbench/ram_package_test.py
 """
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import struct
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -65,6 +68,19 @@ class RamPackage(unittest.TestCase):
         (self.out / 'mine').write_text('x')
         self.assertIn('is not empty', self.make(ok=False))
         self.assertEqual([p.name for p in self.out.iterdir()], ['mine'])
+
+    def test_the_script_asks_for_what_the_phones_fastboot_says(self):
+        spec = importlib.util.spec_from_file_location('ram_package', ROOT / 'scripts/ram-package.py')
+        package = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(package)
+        name, board = package.image.board_of(self.board)
+        other = {**board, 'boot': {**board.get('boot', {}), 'fastboot_product': 'another_name'}}
+        given = ['ram-package.py', str(self.out), '--board', name, '--defconfig', name, '--ios', str(self.dir / 'ios'), '--kernel',
+                 str(self.dir / 'kernel'), '--loader', str(self.dir / 'loader.efi'), '--wifi-mac', str(self.dir / 'mac')]
+        with mock.patch.object(package.image, 'board_of', return_value=(name, other)), mock.patch.object(sys, 'argv', given), \
+                mock.patch.object(package.subprocess, 'run'), contextlib.redirect_stdout(io.StringIO()):
+            package.main()
+        self.assertIn("$Product = 'another_name'", (self.out / 'start.ps1').read_text(encoding='utf-8-sig'))
 
     @unittest.skipUnless(packages() and all((ROOT / 'firmware' / packages()[0] / 'uefi' / f).is_file() for f in image.UEFI_FILES),
                          "no UEFI build of the phone's here")

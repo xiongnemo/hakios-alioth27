@@ -30,3 +30,22 @@ path:System/Library/PrivateFrameworks/WeatherUI.framework/VFX
 
 # programs for the iPhone's Neural Engine, which this phone has not: the networks for the CPU lie beside them
 ext:.hwx
+
+# Face ID's networks: the phone has no such camera
+path:System/Library/Pearl/DCNKernels
+
+# the pictures of Settings and of the first start for languages written from right to left: the image has English only
+path:System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Classic-Standard-RTL~iphone.ca
+path:System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Classic-Standard-RTL-Dark~iphone.ca
+path:System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Classic-Zoomed-RTL~iphone.ca
+path:System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Classic-Zoomed-RTL-Dark~iphone.ca
+path:System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Modern-Standard-RTL~iphone.ca
+path:System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Modern-Standard-RTL-Dark~iphone.ca
+path:System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Modern-Zoomed-RTL~iphone.ca
+path:System/Library/PrivateFrameworks/Settings/DisplayAndBrightnessSettings.framework/Modern-Zoomed-RTL-Dark~iphone.ca
+path:Applications/Setup.app/RTL-Dark-default~iphone.ca
+path:Applications/Setup.app/RTL-Dark-large~iphone.ca
+path:Applications/Setup.app/RTL-Dark-medium~iphone.ca
+path:Applications/Setup.app/RTL-Light-default~iphone.ca
+path:Applications/Setup.app/RTL-Light-large~iphone.ca
+path:Applications/Setup.app/RTL-Light-medium~iphone.ca

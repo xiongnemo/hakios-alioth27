@@ -15,6 +15,7 @@
 # RC_JOBS=darwin/userland/rc.jobs.install27 runs its opt-in, one-shot OS install check.
 # SLPI_FW_DIR points at a private alioth split image. SLPI_REGISTRY=1 includes its sensor tree.
 # SHARE=1: an image that is going to somebody else, without the Wi-Fi network and this machine's ssh keys.
+# ASSET_ROOM_MB=N: the room mobileassetd is told it has (100 MB unless given, 0: not told); below, at the persona manifest.
 # (pipefail: mkapfs.py's output goes through tail, which would otherwise hide a failed image)
 set -eo pipefail
 RN=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -451,6 +452,28 @@ print('root26-darwin.sh: appstored is told it has already migrated for build ' +
 APPSTORED_PY
 	# the walk that fills var.skel happens earlier in this script, so this one is listed by hand
 	printf 'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.appstored.plist\t/var/mobile/Library/Preferences/com.apple.appstored.plist\n' >> $T/etc/var.skel
+fi
+
+# ASSET_ROOM_MB=N (100 unless given; 0 leaves it out): mobileassetd is told it has N MB of room. Untold, iOS 27 fetches 330 to
+# 480 MB of automatic assets over Wi-Fi in the first minutes of every start (Siri's language models the most: 655 MB in one) and
+# unpacks them into /private/var, which is in RAM here and new at every boot: on a Redmi K40 the RAM file system came to 1230 MB
+# after 9 minutes, and to 608 MB with 100 MB told, the image otherwise the same (2026-12-29). mobileassetd reads com.apple.MobileAsset's
+# FakeAvailableSpaceInBytesForSpaceCheck in its space check (MADCacheDeleteManager) on every build, not only on Apple's own; it is
+# written in the three places a daemon's setting can lie: root's, mobile's and everybody's preferences.
+ASSET_ROOM_MB=${ASSET_ROOM_MB:-100}
+case $ASSET_ROOM_MB in ''|*[!0-9]*) echo "root26-darwin.sh: ASSET_ROOM_MB=$ASSET_ROOM_MB: a number of MB, 0 for none" >&2; exit 1;; esac
+if [ "$ASSET_ROOM_MB" != 0 ]; then
+	mkdir -p "$T/var/root/Library/Preferences" "$T/var/mobile/Library/Preferences" "$T/var/preferences"
+	python3 - "$T" "$ASSET_ROOM_MB" >> "$T/etc/var.skel" <<'ASSET_PY'
+import plistlib, sys
+t, mb = sys.argv[1], int(sys.argv[2])
+for rel, mode, owner in (('root/Library/Preferences', 600, 0), ('mobile/Library/Preferences', 600, 501), ('preferences', 644, 0)):
+    rel += '/com.apple.MobileAsset.plist'
+    with open(f'{t}/var/{rel}', 'wb') as f:
+        plistlib.dump({'FakeAvailableSpaceInBytesForSpaceCheck': mb * 1000 * 1000}, f, fmt=plistlib.FMT_BINARY)
+    print(f'f\t{mode}\t{owner}\t{owner}\t/private/var/{rel}\t/var/{rel}')
+ASSET_PY
+	echo "root26-darwin.sh: mobileassetd is told it has $ASSET_ROOM_MB MB of room"
 fi
 
 # The persona manifest. usermanagerd reads /private/var/keybags/persona.kb as it starts and aborts without

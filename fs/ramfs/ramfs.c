@@ -29,6 +29,7 @@
 #include <kern/startup.h>
 #include <libkern/libkern.h>
 #include <mach/vm_param.h>
+#include <pexpert/pexpert.h>
 #include <sys/attr.h>
 #include <sys/content_protection.h>
 #include <sys/dirent.h>
@@ -57,6 +58,7 @@
 #include <dev/board/log.h>          /* hakios_say: the loader's log too */
 
 #include "ramfs_ledger.h"
+#include "ramfs_install.h"
 
 #define RAMFS_MAX_NAME          255
 #define RAMFS_MAX_XATTR         (16u * 1024 * 1024)  /* of a node's extended attributes together, names and values */
@@ -145,6 +147,7 @@ struct ramfs_node {
 #define RAMFS_N_WANTED          0x2         /* somebody sleeps on the node */
 
 struct ramfs_mount {
+	bool                rm_install;         /* isolated RAM installation trial */
 	mount_t             rm_mp;
 	lck_mtx_t           rm_lock;
 	struct ramfs_node  *rm_root;
@@ -164,6 +167,23 @@ struct ramfs_mount {
 
 /* file pages in use on all the mounts together (each mount has its own lock): for the kernel's memory report */
 _Atomic uint64_t ramfs_pages_in_use;
+/* Boot-arg ramfs_install=1 with ipa_test=1 or 2 gives only the three 24B119 installation services the APFS type name on the memory data mount. Off by default. */
+static TUNABLE(uint32_t, ramfs_install, "ramfs_install", 0);
+static uint64_t ramfs_install_copied;
+static uint32_t ramfs_install_seen;
+static uint32_t ramfs_install_unsupported;
+
+static unsigned
+ramfs_install_client(struct ramfs_mount *rm)
+{
+	if (!rm || !rm->rm_install) return 0;
+	proc_t p = current_proc();
+	if (p == PROC_NULL) return 0;
+	uuid_t uuid = {0};
+	proc_getexecutableuuid(p, uuid, sizeof(uuid));
+	return rf_inst_client(true, rm->rm_mp->mnt_vfsstat.f_mntonname, proc_best_name(p), uuid);
+}
+
 /* Boot-arg ramfs_usage=1 counts file pages by creation class and direct allocations by PID every minute. Off by default. */
 static TUNABLE(uint32_t, ramfs_usage, "ramfs_usage", 0);
 static struct rf_ledger ledger;
@@ -403,6 +423,11 @@ void
 ramfs_slabs_minute(void)
 {
 	if (ramfs_usage == 1) ramfs_usage_minute();
+	if (ramfs_install == 1 && os_atomic_load(&ramfs_install_seen, relaxed)) {
+		hakios_say("ramfs-install: clients=%u clone_bytes=%llu unsupported_J=%u\n",
+		    os_atomic_load(&ramfs_install_seen, relaxed), os_atomic_load(&ramfs_install_copied, relaxed),
+		    os_atomic_load(&ramfs_install_unsupported, relaxed));
+	}
 	const uint64_t failures = os_atomic_load(&ramfs_slab_failures, relaxed);
 	const unsigned long long shared = (unsigned long long)(kmem_range_id_size(KMEM_RANGE_ID_DATA_SHARED) >> 20);
 
@@ -1785,6 +1810,11 @@ ramfs_copy_pages(struct ramfs_node *src, struct ramfs_node *dst)
 	if (spare != NULL) {
 		ramfs_page_free(spare);
 	}
+	/* A fresh clone owns all the pages actually copied, including any
+	 * partial result on error. Sparse holes did not cost a memcpy. */
+	if (rm->rm_install && dst->rn_nalloc && ramfs_install_client(rm)) {
+		os_atomic_add(&ramfs_install_copied, dst->rn_nalloc * PAGE_SIZE, relaxed);
+	}
 	return error;
 }
 
@@ -2626,6 +2656,11 @@ ramfs_ioctl(struct vnop_ioctl_args *ap)
 		return 0;
 	}
 	if (IOCGROUP(ap->a_command) == 'J') {
+		if (rm->rm_install && ramfs_install_client(rm) &&
+		    os_atomic_inc(&ramfs_install_unsupported, relaxed) == 1) {
+			printf("ramfs-install: unsupported J operation=%u, returning ENOTSUP\n",
+			    (unsigned)(ap->a_command & 255));
+		}
 		return ENOTSUP;
 	}
 	return ENOTTY;
@@ -3128,6 +3163,7 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	rm = kalloc_type(struct ramfs_mount, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	lck_mtx_init(&rm->rm_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
 	rm->rm_mp = mp;
+	rm->rm_install = ramfs_install == 1 && rf_inst_args(PE_boot_args());
 	rm->rm_next_ino = RAMFS_ROOT_INO + 1;
 	{
 		struct timespec now;
@@ -3402,12 +3438,9 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
  * "On My iPhone" in Files: fileproviderd keeps its library only on a volume it takes for APFS -- local, writable and
  * of the type name "apfs" (-[FPDVolume isEligibleForFPFS:]); on any other it says "Non-eligible device ... non-apfs",
  * skips it, and the local domain is never made, so Files shows no "On My iPhone" at all. /private/var is this memory
- * filesystem, local and writable but named "ramfs". So to fileproviderd, and to nobody else, it is named "apfs":
- * statfs(2), getfsstat(2) and getattrlist(2) take the name from here (bsd/vfs/vfs_subr.c,
- * vfs_getfstypenameref_locked), while the kernel's own checks read f_fstypename and still see "ramfs" -- the APFS
- * driver never takes this volume for one of its own -- and every other program sees "ramfs" too, so none of the
- * daemons that do something else on APFS (cloning, snapshots, purgeable space) is sent down that way. What APFS alone
- * does, fileproviderd is refused cleanly (ramfs_ioctl() above, VNOP_CLONEFILE not implemented: ENOTSUP).
+ * filesystem, local and writable but named "ramfs". The kernel always sees the real type. The file provider
+ * and, separately, the optional installation trial get a different name through vfs_getfstypenameref_locked
+ * (statfs, getfsstat and getattrlist). A clone here really copies the allocated pages. Unsupported APFS calls fail.
  * After the OnePlus Nord 2 port of iOS (frxncyyy/ios-denniz, the idea of its piece 0734), which found the check and
  * named its root volume "apfs" to every program once fileproviderd had started.
  *
@@ -3426,8 +3459,17 @@ ramfs_fstypename_shown(mount_t mp, char *name)
 {
 	proc_t p = current_proc();
 
-	if (!ramfs_var_apfs || mp->mnt_op != &ramfs_vfsops || p == PROC_NULL ||
-	    strcmp(mp->mnt_vfsstat.f_mntonname, "/private/var") != 0 || strcmp(proc_best_name(p), "fileproviderd") != 0) {
+	if (mp->mnt_op != &ramfs_vfsops || p == PROC_NULL ||
+	    strcmp(mp->mnt_vfsstat.f_mntonname, "/private/var") != 0) return name;
+	if (ramfs_install == 1) {
+		unsigned client = ramfs_install_client(vfs_fsprivate(mp));
+		if (client) {
+			if (!(os_atomic_or_orig(&ramfs_install_seen, client, relaxed) & client))
+				printf("ramfs-install: client=%u type=apfs uuid=mount\n", client);
+			return ramfs_apfs_name;
+		}
+	}
+	if (!ramfs_var_apfs || strcmp(proc_best_name(p), "fileproviderd") != 0) {
 		return name;
 	}
 	if (!ramfs_apfs_said) {

@@ -92,6 +92,66 @@ TEST(copy_moves_the_bytes) {
 
 // The program's own memory as a buffer (Metal's no-copy buffer): the GPU sees what the program writes after the buffer was
 // made, the program what the GPU wrote, and the memory's owner is told only once nothing uses it.
+TEST(host_upload_retries_only_protection_failures_and_rejects_writers) {
+    struct Probe : FakeGpu {
+        int rw = EACCES, ro = 0;
+        std::vector<uint32_t> flags;
+        int call(uint32_t request, void* data, size_t bytes) override {
+            if (request == kHakiosHost) {
+                const auto flag = static_cast<HakiosHost*>(data)->flags;
+                flags.push_back(flag);
+                if (int err = flag ? ro : rw) return err;
+            }
+            return FakeGpu::call(request, data, bytes);
+        }
+    };
+    alignas(16384) uint8_t bytes[65536]{};
+    auto transport = std::make_unique<Probe>();
+    auto& p = *transport;
+    Gpu g(std::move(transport));
+    int e = 0;
+    CHECK(!g.hostBo(bytes, sizeof(bytes), &e));
+    CHECK_EQ(e, EACCES);
+    CHECK(p.flags == std::vector<uint32_t>{0});
+    p.flags.clear();
+    auto b = g.hostBo(bytes, sizeof(bytes), &e, true);
+    CHECK(b && b->readOnlyHost());
+    CHECK((p.flags == std::vector<uint32_t>{0, kBoGpuReadOnly}));
+    auto cmd = g.newBo(4096, 0, &e);
+    CHECK(cmd);
+    if (cmd && b) {
+        uint32_t f = 0;
+        CHECK_EQ(g.submit(0, *cmd, 0, 1, {{b.get(), false}, {b.get(), true}}, &f), EACCES);
+    }
+    p.flags.clear();
+    p.ro = EACCES;
+    CHECK(!g.hostBo(bytes, sizeof(bytes), &e, true));
+    CHECK_EQ(e, EACCES);
+    CHECK_EQ(p.flags.size(), 2u);
+    p.ro = 0;
+    for (int err : {EIO, ENOMEM, EINVAL, EBUSY}) {
+        p.rw = err;
+        p.flags.clear();
+        CHECK(!g.hostBo(bytes, sizeof(bytes), &e, true));
+        CHECK_EQ(e, err);
+        CHECK(p.flags == std::vector<uint32_t>{0});
+    }
+    p.rw = 0;
+    auto ordinary = g.hostBo(bytes, 16384, &e, true);
+    auto tail = g.hostBo(bytes, 10752, &e, true);
+    CHECK(tail && tail->readOnlyHost());
+    CHECK(ordinary && !ordinary->readOnlyHost());
+    p.flags.clear();
+    CHECK(!g.hostBo(bytes + 1, 10752, &e, true));
+    CHECK(!g.hostBo(bytes + 8192, 0, &e, true));
+    CHECK(!g.hostBo(bytes, UINT64_MAX, &e, true));
+    CHECK(!g.hostBo(bytes + 8192, 10752, &e));
+    CHECK(p.flags.empty());
+    auto sub = g.hostBo(bytes + 8192, 10752, &e, true);
+    CHECK(sub && sub->readOnlyHost());
+    CHECK(p.flags == std::vector<uint32_t>{kBoGpuReadOnly});
+}
+
 TEST(host_memory_is_shared_and_let_go_last) {
     constexpr size_t kBytes = 0x8000;
     Rig r;

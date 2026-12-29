@@ -31,6 +31,18 @@ def library(name, stage, raw):
 
 def main():
     host, fixtures = map(Path, sys.argv[1:])
+    profiles = {}
+    for a in ('0', '1'):
+        for i in ('0', '1'):
+            profiles[a,i] = call(host, '--apple3', a, '--icb-gpu', i, 'info').split()[0]
+    assert len(set(profiles.values())) == 4
+    assert int(profiles['0','0'], 16) ^ int(profiles['1','1'], 16) == 0x41503430 ^ 0x49434236
+    call(host, '--apple3', '2', 'info', code=2)
+    call(host, '--icb-gpu', '0', '--icb-gpu', '1', 'info', code=2)
+    call(host, '--apple3', '1', '--apple3', '0', 'info', code=2)
+    default = call(host, 'info').split()[0]
+    profile = next((a,i) for (a,i), g in profiles.items() if g != default)
+    switches = ['--apple3', profile[0], '--icb-gpu', profile[1]]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         ref, libs, recipe = root/'ref', root/'list', root/'recipe'
@@ -39,6 +51,18 @@ def main():
         for name, stage in [('chain_fs',1), ('thread_grid',2)]:
             raw = (fixtures/(name+'.bc')).read_bytes()
             (root/(name+'.metallib')).write_bytes(library(name,stage,raw))
+        # A non-AIR outer container with two complete libraries inside it.
+        nested = root/'functions'
+        data = bytearray(b'outer')
+        for lib in ('chain_fs.metallib', 'thread_grid.metallib'):
+            image = bytearray((root/lib).read_bytes())
+            struct.pack_into('<Q',image,16,len(image))
+            data.extend(image)
+        nested.write_bytes(data)
+        names = {r.split()[1] for r in call(host, *switches, 'index', nested).splitlines()}
+        assert names == {s.encode().hex() for s in ('chain_fs','thread_grid')}
+        nested.write_bytes(data[:32])
+        call(host, 'index', nested, code=2)
         rows = [
             ('S','chain_fs','0 1 0 0 0'),
             ('S','chain_fs','0 1 2 4 4 7 99 8 97 1 0 1 0'),
@@ -48,7 +72,7 @@ def main():
         for kind,name,tail in rows:
             p = fixtures/(name+'.bc')
             q = f'{kind} 0 {p.stat().st_size} {p}\n0 0 {tail}'
-            leaf = call(host, 'capture-test', ref, data=q)
+            leaf = call(host, *switches, 'capture-test', ref, data=q)
             record = ref/(leaf+'.req')
             assert record.stat().st_mode & 0o777 == 0o600
             if tail.endswith('1 0 1 0'):
@@ -61,10 +85,25 @@ def main():
         p = fixtures/'chain_fs.bc'
         for spec in ['4 0 7 99 8 97', '4 4 7 99 8 97 1 1 1 1']:
             q = f'S 0 {p.stat().st_size} {p}\n0 0 0 1 2 {spec}'
-            leaf = call(host, 'capture-test', private, data=q)
+            leaf = call(host, *switches, 'capture-test', private, data=q)
             assert (private/leaf).is_file() and (private/leaf).stat().st_size
             assert not list(private.glob('*.req'))
-        args = ['--host',host,'--root',root,'--recipe',recipe,'--reference',ref]
+        capture = TOOL.with_name('seed-capture.py')
+        records = bytearray()
+        for path in ref.iterdir():
+            raw = path.read_bytes()
+            records += b'RWF1'+struct.pack('<IQ',len(path.name),len(raw))+path.name.encode()+raw
+        raw = root/'out.bin'
+        log = root/'run.log'
+        raw.write_bytes(b'RWOUT001'+records)
+        log.write_text(f'ArcturusEngine[backboardd 1]: cache: chip=0x06050002 generation={profiles[profile]}\n'
+                       'ArcturusEngine[backboardd 1]: metal-recipe: private R1 sidecars for backboardd (cold writes only)\n'
+                       f'to_bench: /private/var/db/arcturus-engine-cache: so far 8 files, {len(records)} bytes\n')
+        call(sys.executable,'-IB',capture,raw,log,root/'mismatch','--host',host,code=1)
+        assert not (root/'mismatch').exists()
+        call(sys.executable,'-IB',capture,raw,log,root/'capture','--host',host,*switches)
+        assert len(list((root/'capture').iterdir())) == 8
+        args = [*switches,'--host',host,'--root',root,'--recipe',recipe,'--reference',ref]
         def invoke(*extra, code=0):
             return call(sys.executable,'-IB',TOOL,*extra,*args,code=code)
         assert json.loads(invoke('recover','--libraries',libs))['captured'] == 4

@@ -319,10 +319,10 @@ run() { # run OEM-COMMAND LABEL
 		local args
 		args=$(run_args) || return 1
 		# a run about Wi-Fi is given this phone's own radio address: firmware/NAME/wifi-mac, one line -- as one more of
-		# the run's arguments, so that a wifi_mac= of XL_CMDLINE is replaced, not doubled
+		# the run's arguments, so that a wifi_mac= of BENCH_CMDLINE is replaced, not doubled
 		case " $args " in
 		*" wifi="*) [ -s "firmware/$BOARD/wifi-mac" ] &&
-			args=$(XL_CMDLINE="${XL_CMDLINE:-} wifi_mac=$(tr -d ' \n\r' < "firmware/$BOARD/wifi-mac")" run_args) ;;
+			args=$(BENCH_CMDLINE="${BENCH_CMDLINE:-} wifi_mac=$(tr -d ' \n\r' < "firmware/$BOARD/wifi-mac")" run_args) ;;
 		esac
 		# (the loader puts some 200 bytes of its own first, and the kernel takes 1024 in all: loader/loader.c BOOT_LINE_LENGTH;
 		# what is past that is cut, and the loader says so in its log)

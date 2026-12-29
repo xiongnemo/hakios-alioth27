@@ -19,10 +19,23 @@ def require(ok, why):
         raise ValueError(why)
 
 
+def add_profile(parser):
+    parser.add_argument('--apple3', choices=('0', '1'), help='override the worker Apple3 setting')
+    parser.add_argument('--icb-gpu', choices=('0', '1'), help='override the worker GPU ICB setting')
+
+
+def worker(args):
+    cmd = [args.host]
+    for key, value in (('--apple3', args.apple3), ('--icb-gpu', args.icb_gpu)):
+        if value is not None:
+            cmd.extend([key, value])
+    return cmd
+
+
 def run(host, *args, stdin=''):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('ARCTURUS_ENGINE_', 'IR3_', 'MESA_', 'NIR_'))}
-    return subprocess.run([host, *args], input=stdin, env=env, text=True,
+    return subprocess.run([*host, *args], input=stdin, env=env, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90, check=True).stdout
 
 
@@ -271,7 +284,9 @@ def main():
     parser.add_argument('--out', type=Path, help='new directory for verified output')
     parser.add_argument('--report', type=Path, help='private per-key verdicts')
     parser.add_argument('--candidates', action='store_true', help='only without reference, never exits as verified')
+    add_profile(parser)
     args = parser.parse_args()
+    args.host = worker(args)
     os.umask(0o077)
     args.root = args.root.resolve(strict=True)
     if args.operation == 'recover':

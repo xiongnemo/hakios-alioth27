@@ -77,6 +77,7 @@ fake_smc(uint64_t id)
 }
 static void print(const char *format, ...) { (void)format; }
 
+static int str_eq(const char *a, const char *b) { return !strcmp(a,b); }
 #include "src/watchdog.c"
 
 /* a phone like the K40: nothing is touched at the start; asked, it is on for 30 s */
@@ -179,12 +180,89 @@ hypervisors(void)
 	CHECK(pets == was + 1 && wdt_armed == WDT_HYPERVISOR && writes == 0);
 }
 
+static const struct platform k40 = { "alioth", 0x17c10000 };
+#define WALL_BASE "bootcpu=7 battery=1 rd=md0 charger_look=1 "
+#define WALL_TIMED WALL_BASE "loader_return_after=900 "
+#define WALL_RUN WALL_TIMED "alioth_wall=1"
+
+static void
+wall_guard(void)
+{
+	static const char *bad[] = {
+		WALL_RUN " alioth_wall=1", WALL_RUN " alioth_wall=0", WALL_TIMED "alioth_wall=11",
+		WALL_TIMED "alioth_wall", WALL_BASE "alioth_wall=1", WALL_RUN " rd=md1", WALL_RUN " ufs=2",
+		WALL_RUN " root_apfs=1", WALL_RUN " var_apfs=1", WALL_RUN " var_store=1",
+		WALL_RUN " ufs_write=1", WALL_RUN " loader_return_after=900", WALL_RUN " bootcpu=0",
+		WALL_RUN " return_panic=0", WALL_RUN " return_cpu=7", WALL_RUN " dsu_name=x",
+		WALL_RUN " charger_look=1", WALL_RUN " battery=1", WALL_RUN "x",
+		WALL_BASE "loader_return_after=0900 alioth_wall=1", WALL_BASE "loader_return_after=900x alioth_wall=1",
+		WALL_BASE "loader_return_after=18446744073709552516 alioth_wall=1",
+		WALL_BASE "loader_return_after alioth_wall=1",
+		"loader_return_after=900 alioth_wall=1 bootcpu=7 rd=md0 battery=1",
+		"loader_return_after=900 alioth_wall=1 bootcpu=7 rd=md0 charger_look=1",
+		"loader_return_after=900 alioth_wall=1 bootcpu=7 battery=1 charger_look=1",
+		"loader_return_after=900 alioth_wall=1 rd=md0 battery=1 charger_look=1"
+	};
+	on(&k40);
+	CHECK(wall_request(WALL_TIMED,900,1)==0 && wall_request(WALL_TIMED "alioth_wall=0",900,1)==0);
+	CHECK(wall_request(WALL_TIMED "xalioth_wall=1",900,1)==0);
+	CHECK(wall_request(WALL_RUN,900,1)<0 && writes==0);
+	CHECK(soc_wdt_on()==NULL);
+	uint64_t prior = writes;
+	for (unsigned i=0;i<sizeof(bad)/sizeof(*bad);i++) CHECK(wall_request(bad[i],900,1)<0);
+	CHECK(wall_request(WALL_RUN,900,0)<0 && wall_request(WALL_RUN,60,1)<0);
+	CHECK(wall_request(WALL_BASE "loader_return_after=59 alioth_wall=1",59,1)<0);
+	CHECK(wall_request(WALL_BASE "loader_return_after=1201 alioth_wall=1",1201,1)<0);
+	PLAT=&with;
+	CHECK(wall_request(WALL_RUN,900,1)<0 && !wall_reset_needed() && writes==prior);
+}
+
+static void
+wall_return(void)
+{
+	on(&k40);
+	CHECK(soc_wdt_on()==NULL && wall_request(WALL_RUN,900,1)==1);
+	for (unsigned i=0;i<180;i++) {
+		wdt_pet();
+		pass(5000000);
+	}
+	CHECK(!reset && wall_reset_needed() && !wall_reset_needed());
+}
+
+static void
+wall_lease(void)
+{
+	on(&k40);
+	CHECK(soc_wdt_on()==NULL && wall_request(WALL_RUN,900,1)==1);
+	for (unsigned i=0;i<196;i++) {
+		if (i>180) host_last_cmd=READ_SYSREG(CNTVCT_EL0);   /* even a chatty host cannot extend it */
+		wdt_pet();
+		pass(5000000);
+	}
+	CHECK(!reset);
+	wdt_pet();
+	pass(6000000);
+	CHECK(reset);
+}
+
+static void
+wall_stall(void)
+{
+	on(&k40);
+	CHECK(soc_wdt_on()==NULL && wall_request(WALL_RUN,900,1)==1);
+	wdt_pet();
+	pass(31000000);
+	CHECK(reset);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } all[] = { { "stands_still", stands_still }, { "fed", fed },
 		{ "host_gone", host_gone }, { "does_not_count", does_not_count }, { "not_named", not_named },
-		{ "switched_off", switched_off }, { "hypervisors", hypervisors } };
+		{ "switched_off", switched_off }, { "hypervisors", hypervisors },
+		{ "wall_guard", wall_guard }, { "wall_return", wall_return }, { "wall_lease", wall_lease },
+		{ "wall_stall", wall_stall } };
 
 	for (unsigned i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
 		if (argc < 2) {

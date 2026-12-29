@@ -1343,7 +1343,8 @@ enum zero_case {
 };
 static enum zero_case fault;
 static unsigned reads_sent, unmaps_sent;
-static uint32_t zero_ops[256];
+static uint32_t zero_ops[512];
+static bool expect_low_gain;
 
 #define LIVE_BASE    "adsp=1 battmgr=0 sound=0 "
 #define LIVE_ARGS    LIVE_BASE "mic=3 mic_alioth=3"
@@ -1441,8 +1442,8 @@ live_ready(void)
 		    "codec DP1 to master 2, bank %u, interval and offset 1, lane 0", b);
 	}
 	CHECK((d[0x3022] & 0xc0) == 0x40 && (d[0x3457] & 3) == 2 && (d[0x3410] & 15) == 3 &&
-	    (d[0x300e] & 31) == 20 && !(d[0x300f] & 0x40) && (d[0x3417] & 1) &&
-	    (d[0x3408] & 0x18) == 0x18 && (d[0x3409] & 0xf0) == 0xf0, "MICB1 and ADC1, normal, gain 20");
+	    (d[0x300e] & 31) == (expect_low_gain ? 4 : 20) && !(d[0x300f] & 0x40) && (d[0x3417] & 1) &&
+	    (d[0x3408] & 0x18) == 0x18 && (d[0x3409] & 0xf0) == 0xf0, "MICB1 and ADC1, normal, selected gain");
 	CHECK((*cell(K40_TX + 0x400) & 63) == 0x34 && (*cell(K40_TX + 0x404) & 0xe6) == 0x40 &&
 	    (*cell(K40_TX + 0x42c) & 63) == 10 && *cell(K40_TX + 0x40c) == 84 && written(K40_TX + 0x40c),
 	    "DEC0 muted with high-pass at 150 Hz and 0 dB");
@@ -1713,6 +1714,48 @@ test_live_service(void)
 	CHECK(!memcmp(ring, empty, sizeof(empty)) && !ring_written && alioth_idle(), "clear and restored");
 }
 
+/* Run the actual service path with a reader that closes, or leaves the
+ * descriptor open. Neither case may give a second session on this boot. */
+static void
+trial_service(bool abandoned)
+{
+	setup_live(Z_OK);
+	expect_low_gain = true;
+	boot_args = LIVE_IO_ARGS " mic_trial=1";
+	audio_identity();
+	hakios_mic_dsp_up();
+	EVENTUALLY(logged("ready for audio service"), 1500, "node");
+	CHECK(mic_trial && !memory_got && !maps && !reads_sent && !darwin_wants, "idle, low gain selected");
+	if (!ring) return;
+	CHECK(!mic_dev_open(0, 0, 0, current_proc()), "first input");
+	EVENTUALLY(__atomic_load_n(&ring_written, __ATOMIC_ACQUIRE) >= RING_KEEP, 3500, "ADC primed");
+	struct uio uio = { .base = (char *)got, .resid = 960, .to_kernel = false };
+	CHECK(!mic_dev_read(0, &uio, 0) && !uio.resid && got[0] == 1234 && got[479] == -1234, "mono frames");
+	if (!abandoned) CHECK(!mic_dev_close(0,0,0,current_proc()), "owner stopped");
+	EVENTUALLY(logged("mic: done"), 10500, "one-shot ended");
+	if (abandoned) {
+		CHECK(reads_sent > 100 && reads_sent <= 407, "bounded stream (%u periods)", reads_sent);
+		CHECK(mic_dev_read(0,&uio,0) == EPERM, "stale descriptor revoked");
+		mic_dev_close(0,0,0,current_proc());
+	}
+	CHECK(mic_dev_open(0,0,0,current_proc()) == ENXIO, "no second recording");
+	hakios_mic_dsp_down();
+	static const int16_t empty[RING_FRAMES];
+	static const uint8_t wiped[sizeof(dsp_memory)];
+	CHECK(mic_live_disabled && !ring_written && !fed_calls && !test_handler && !dsp_held && memory_put == 1 &&
+	    !memcmp(ring, empty, sizeof(empty)) && !memcmp(dsp_memory, wiped, sizeof(wiped)) && alioth_idle(),
+	    "disabled, erased and released");
+	CHECK(logged("trial gain=4 verified") && logged("live OK stage=complete release=acknowledged") &&
+	    logged("trial frames=") && logged("peak=1234 of 32768") && logged("input source=adc reads=1 frames=480") &&
+	    !logged("meter frames="), "gain readback and aggregate only: %s", log_text);
+}
+static void test_trial_close(void) { trial_service(false); }
+static void test_trial_limit(void)
+{
+	CHECK(!trial_limit(7999999,399) && trial_limit(8000000,1) && trial_limit(1,400), "time and DMA bounds");
+	trial_service(true);
+}
+
 static void
 test_muted_service(void)
 {
@@ -1763,6 +1806,8 @@ test_live_disabled(void)
 		LIVE_IO_ARGS " mic_secs=1", LIVE_ARGS " mic=3", LIVE_ARGS " sound=0", LIVE_ARGS " adsp=0",
 		LIVE_ARGS " mic_alioth=4", LIVE_IO_ARGS " battmgr=1", LIVE_BASE "mic=3 mic_alioth=03",
 		LIVE_ARGS " rec_sound=0", LIVE_IO_ARGS " rec_sound_mic=0",
+		LIVE_IO_ARGS " mic_trial", LIVE_IO_ARGS " mic_trial=01", LIVE_IO_ARGS " mic_trial=2",
+		LIVE_BASE "mic=4 mic_trial=1", LIVE_ARGS " mic_trial=1 mic_trial=1", LIVE_ARGS " mic_trial=0",
 	};
 	board = "alioth";
 	for (unsigned i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
@@ -2141,6 +2186,7 @@ main(int argc, char **argv)
 		{ "alioth_route", alioth_route_test },
 		{ "live_owner", test_live_owner },
 		{ "live_service", test_live_service },
+		{ "trial_close", test_trial_close }, { "trial_limit", test_trial_limit },
 		{ "muted_service", test_muted_service },
 		{ "live_disabled", test_live_disabled },
 		{ "live_bank", test_live_bank },

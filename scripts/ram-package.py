@@ -101,7 +101,7 @@ def main():
         subprocess.run([sys.executable, str(ROOT / 'arch/arm64/boot/mkboot.py'), '--board', name, '-p', str(resident),
                         '-o', str(out / 'boot/loader.img')], check=True, stdout=subprocess.DEVNULL)
     shutil.copyfile(system, out / 'boot/system.apfs')
-    product = board.get('boot', {}).get('fastboot-product', name)
+    product = board.get('boot', {}).get('fastboot_product', name)
     # (Windows PowerShell 5.1 takes a file without a byte order mark for the computer's own code page)
     script = (ROOT / 'scripts/ram-start.ps1').read_text(encoding='utf-8').replace('@PRODUCT@', product)
     (out / 'start.ps1').write_bytes(('\ufeff' + script).replace('\n', '\r\n').encode('utf-8'))
