@@ -2454,6 +2454,29 @@ test_time(void)
 	check(elapsed >= 190 && elapsed < 1000, "sleep and wall clock agree");
 }
 
+/* The image enumerates @apps before a user can install an application.
+ * Append one fixed, optional rate-only companion after the named groups.
+ * Keep the original configuration if the image is old or the table full. */
+static long
+rate_companion(char *conf, long n, size_t capacity)
+{
+	static const char suffix[] = "\n/hakios/lib/libhakios-rate.dylib @rate-apps";
+	struct stat st;
+	const char *a = boot_arg("app_120");
+	if (!(a && (!strcmp(a, "1") || !strcmp(a, "2")))) {
+		a = boot_arg("scroll_fixed");
+		if (!(a && (!strcmp(a, "1") || !strcmp(a, "2")))) return n;
+	}
+	if (strcmp(base, "/hakios") || lstat(in_image("/lib/libhakios-rate.dylib"), &st) ||
+	    (st.st_mode & S_IFMT) != S_IFREG || !st.st_size) return n;
+	if (n <= 0 || (size_t)n >= capacity || sizeof(suffix) > capacity - (size_t)n) {
+		printf("init: rate companion omitted, application list full\n");
+		return n;
+	}
+	memcpy(conf + n, suffix, sizeof(suffix));
+	return n + sizeof(suffix) - 1;
+}
+
 /*
  * etc/inject.conf is one line, "LIBRARY NAME NAME ...": the kernel starts the programs with
  * these file names with the library inserted (sysctl kern.exec_inject, see libhakios).
@@ -2480,6 +2503,7 @@ configure_inject(void)
 	if (n <= 0) {
 		return;
 	}
+	n = rate_companion(conf, n, sizeof(conf));
 	conf[n] = 0;
 	/* one "LIBRARY NAME..." per line in the file; the kernel wants them separated by ";" */
 	for (long i = 0; i < n; i++) {

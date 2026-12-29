@@ -1012,7 +1012,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7016,145 @@ bad:
+@@ -6724,16 +7016,168 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -1032,12 +1032,25 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
 +    "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
 +
++/* A fixed companion for UI bundles installed after the image was made.
++ * Never match a helper or an XPC service nested in an app by ancestry. */
++static bool
++exec_rate_bundle(const char *saved)
++{
++	if (!saved || strncmp(saved, EXECUTABLE_KEY, sizeof(EXECUTABLE_KEY) - 1)) return false;
++	const char *path = saved + sizeof(EXECUTABLE_KEY) - 1;
++	if (*path != '/') return false;
++	const char *end = strrchr(path, '/');
++	return end && end[1] && ((end - path >= 4 && !memcmp(end - 4, ".app", 4)) ||
++	    (end - path >= 6 && !memcmp(end - 6, ".appex", 6)));
++}
++
 +static bool
 +exec_inject_env(struct image_params *imgp, char *env, size_t size)
 +{
 +	const char *name, *p = exec_inject_conf;
 +	size_t namelen, used;
-+	bool any = false;
++	bool any = false, rate_loaded = false;
 +
 +	if (*p == 0 || imgp->ip_ndp == NULL) {
 +		return false;
@@ -1064,6 +1077,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			while (*p != 0 && *p != ' ' && *p != ';') {
 +				p++;
 +			}
++			if (liblen == sizeof("/hakios/lib/libhakios-rate.dylib") - 1 &&
++			    !memcmp(library, "/hakios/lib/libhakios-rate.dylib", liblen) &&
++			    p - word == sizeof("@rate-apps") - 1 && !memcmp(word, "@rate-apps", sizeof("@rate-apps") - 1)) {
++				matched = !rate_loaded && exec_rate_bundle(imgp->ip_strings);
++				continue;
++			}
 +			if (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&
 +			    strncmp(word, name, namelen) == 0) {
 +				matched = true;         /* this group names this program; its library is added once */
@@ -1076,6 +1095,10 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			memcpy(env + used, library, liblen);
 +			used += liblen;
 +			env[used] = 0;
++			if ((liblen == sizeof("/hakios/lib/libhakios-statusbar.dylib") - 1 &&
++			    !memcmp(library, "/hakios/lib/libhakios-statusbar.dylib", liblen)) ||
++			    (liblen == sizeof("/hakios/lib/libhakios-sb.dylib") - 1 &&
++			    !memcmp(library, "/hakios/lib/libhakios-sb.dylib", liblen))) rate_loaded = true;
 +			any = true;
 +		}
 +	}
@@ -1158,7 +1181,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7318,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7341,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1273,7 +1296,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8318,33 @@ handle_mac_transition:
+@@ -7789,11 +8341,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1312,7 +1335,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9318,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9341,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:

@@ -496,6 +496,16 @@ qca_port_up(void)
 	return problem;
 }
 
+/* Consult the root port, never the endpoint, during a normal stop. A
+ * missing link cuts the wait short. PERST still follows in pcie_quiet. */
+static bool
+qca_reset_linked(void)
+{
+	if (pcie_linked(&qca.port)) return true;
+	printf("wifi: MHI reset: link lost, skipping the remaining BAR accesses\n");
+	return false;
+}
+
 /* The radio off the bus and in reset, whatever it was doing; its context of the SMMU stays (qca_stop() takes it away). */
 static void
 qca_port_down(void)
@@ -506,8 +516,8 @@ qca_port_down(void)
 		qca_irq.survey = false;       /* mhi_begin() clears the ring counters on restart */
 		qca_irq_off("radio down");
 	}
-	if (asked && !qca.port.spin && pcie_linked(&qca.port)) {
-		answered = mhi_stop(&qca.mhi);
+	if (asked && !qca.port.spin) {
+		answered = mhi_stop(&qca.mhi, qca_reset_linked);
 	}
 	qca.mhi.open = qca.mhi.ready = false;
 	pcie_quiet(&qca.port);

@@ -8766,6 +8766,54 @@ TEST(a_multisample_pass_in_tiles_clears_its_bins_and_the_store_resolves) {
     CHECK_EQ(pixelsNot(*out, 0xffbf8040u), 0u);
 }
 
+// A resolve writes a second image. The VSC bit describes draws only, as
+// does the draw scissor. Neither limits which loaded samples are resolved.
+// The second target gets no shader outputs and was unused by the last pass.
+TEST(loaded_msaa_resolves_cover_empty_bins_and_pixels_outside_the_scissor) {
+    for (uint32_t samples : {2u, 4u}) for (bool empty : {true, false}) {
+        Rig r;
+        auto a = msTarget(r, samples), b = msTarget(r, samples);
+        auto ra = target(r), rb = target(r);
+        if (!a || !b || !ra || !rb) return;
+        for (uint32_t y = 0; y < 64; ++y) {
+            auto* row = static_cast<uint8_t*>(a->buffer()->contents()) + y * a->bytesPerRow();
+            for (uint32_t x = 0; x < 64 * samples; ++x) std::memset(row + 4 * x, (x & 1) ? 0x60 : 0x20, 4);
+        }
+        std::memset(b->buffer()->contents(), 0x75, b->bytesPerRow() * 64);
+        std::memset(ra->contents(), 0x11, ra->bytesPerRow() * 64);
+        std::memset(rb->contents(), 0x22, rb->bytesPerRow() * 64);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.resolve = ra.get();
+        pass.store = StoreAction::kDontCare;
+        pass.more[0].texture = b.get();
+        pass.more[0].resolve = rb.get();
+        pass.more[0].store = StoreAction::kDontCare;
+        r.queue->noteTouched(render::tuneKeyOf(pass), 0, 1u);
+        r.fake->setVscVisible(0);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemBinning(empty);
+        Program p = flatProgram();
+        p.samples = samples;
+        Draw d = wholeDraw();
+        if (!empty) d.scissor = Scissor{0, 0, 16, 8};
+        CHECK(cb->draw(p, pass, d, {}, {}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(cb->counts().binnedPasses, empty ? 1u : 0u);
+        CHECK_EQ(s.tileLoads, 2 * cb->counts().tiles);
+        CHECK_EQ(s.tileStores, 2 * cb->counts().tiles);
+        CHECK_EQ(s.condSkipped, empty ? cb->counts().tiles : 0u);
+        // The model performs the event blits but has no test shader changing the samples.
+        CHECK_EQ(pixelsNot(*ra, 0x40404040u), 0u);
+        CHECK_EQ(pixelsNot(*rb, 0x75757575u), 0u);
+    }
+}
+
 // A fragment stage writing draw arguments is not replayable. A split here would lose
 // everything written to the stencil in GMEM. Require a single sysmem pass, including
 // the initial clears, the non-replayable draw and an indexed indirect draw at offset 4.

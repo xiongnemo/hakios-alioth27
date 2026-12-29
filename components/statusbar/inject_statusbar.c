@@ -12,6 +12,11 @@
 #include <objc/message.h>
 #include <sys/sysctl.h>
 #include "scroll_rate.h"
+#include <dispatch/dispatch.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/vm_prot.h>
+#include "rate_policy.h"
 #include <pthread.h>
 #include <mach/mach_time.h>
 #include <objc/runtime.h>
@@ -22,6 +27,7 @@
 
 #include "user_boards.h"      /* generated from arch/arm64/boot/dts/NAME/board.dts by tools/boards.py gen */
 
+#ifndef HAKIOS_RATE_ONLY
 static const char *const providers[] = {
 	"_UIStatusBarVisualProvider_Split", "_UIStatusBarVisualProvider_Split828", "_UIStatusBarVisualProvider_Split1080",
 	"_UIStatusBarVisualProvider_Split1080_Wide", "_UIStatusBarVisualProvider_Split1125",
@@ -36,6 +42,8 @@ static const char *const providers[] = {
 };
 
 static __thread int depth;      /* > 0 inside a hooked metric: a call to the superclass's is not shifted again */
+
+#endif
 
 /* The points this board's status bar is shifted by: its row of the generated table, by the name the
  * loader put in /chosen/darwin-board. 0 for a board that is not there or asks for none. */
@@ -67,6 +75,7 @@ leading_shift(int *alioth)
 	return points;
 }
 
+#ifndef HAKIOS_RATE_ONLY
 /* Ignore inherited methods: changing one must not hook its superclass twice. */
 static Method
 own_class_method(Class cls, SEL sel)
@@ -76,6 +85,8 @@ own_class_method(Class cls, SEL sel)
 	return method && (!parent || method != class_getClassMethod(parent, sel)) ? method : NULL;
 }
 
+#endif
+
 static int
 has_signature(id obj, SEL sel, const char *type)
 {
@@ -84,6 +95,179 @@ has_signature(id obj, SEL sel, const char *type)
 	return t && strcmp(t, type) == 0;
 }
 
+/* The private policy queries aren't exports and read CFBundle directly.
+ * Publish the per-process opt-ins, not altered Info.plist keys or new link
+ * preferences. Never turn a request for e.g. 30 fps into a 120 fps request. */
+static struct {
+	int app, scroll, first, phone, apt, vfd, sdk;
+	unsigned applied;
+	struct rate_answer min, onPhone, odd, isPhone, supports, effective, restrictHigh, variable;
+} rate;
+
+static const uint8_t *
+rate_uuid(const struct mach_header_64 *mh, int *sdk)
+{
+	const uint8_t *uuid = NULL;
+	const uint8_t *p = (const uint8_t *)(mh + 1);
+	size_t left = mh->sizeofcmds;
+	for (uint32_t i = 0; i < mh->ncmds; i++) {
+		const struct load_command *lc = (const struct load_command *)p;
+		if (left < sizeof(*lc) || lc->cmdsize > left || lc->cmdsize < sizeof(*lc) || (lc->cmdsize & 7)) return NULL;
+		if (lc->cmd == LC_UUID && lc->cmdsize == sizeof(struct uuid_command))
+			uuid = ((const struct uuid_command *)p)->uuid;
+		if (sdk && lc->cmd == LC_BUILD_VERSION && lc->cmdsize >= sizeof(struct build_version_command))
+			*sdk = (int)(((const struct build_version_command *)p)->sdk >> 16);
+		if (sdk && lc->cmd == LC_VERSION_MIN_IPHONEOS && lc->cmdsize == sizeof(struct version_min_command))
+			*sdk = (int)(((const struct version_min_command *)p)->sdk >> 16);
+		left -= lc->cmdsize;
+		p += lc->cmdsize;
+	}
+	return uuid;
+}
+
+static struct rate_answer
+rate_answer_at(const struct mach_header_64 *mh, intptr_t slide, uintptr_t token, uintptr_t byte)
+{
+	struct rate_answer a = {0};
+	if (token % sizeof(dispatch_once_t)) return a;
+	/* rate_uuid validated the load-command boundaries. Require the
+	 * exact section and a writable mapping for both halves independently. */
+	const uint8_t *p = (const uint8_t *)(mh + 1);
+	for (uint32_t i = 0; i < mh->ncmds; ++i) {
+		const struct load_command *lc = (const struct load_command *)p;
+		p += lc->cmdsize;
+		if (lc->cmd != LC_SEGMENT_64 || lc->cmdsize < sizeof(struct segment_command_64)) continue;
+		const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+		if (!(seg->initprot & VM_PROT_WRITE) ||
+		    (strncmp(seg->segname, "__DATA", 16) && strncmp(seg->segname, "__DATA_DIRTY", 16)) ||
+		    seg->nsects > (lc->cmdsize - sizeof(*seg)) / sizeof(struct section_64)) continue;
+		const struct section_64 *s = (const struct section_64 *)(seg + 1);
+		for (uint32_t j = 0; j < seg->nsects; ++j, ++s) {
+			if (strncmp(s->sectname, "__bss", 16) || (s->flags & SECTION_TYPE) != S_ZEROFILL ||
+			    !rate_contains(seg->vmaddr, seg->vmsize, s->addr, s->size)) continue;
+			if (rate_contains(s->addr, s->size, token, sizeof(dispatch_once_t)))
+				a.token = (dispatch_once_t *)(token + slide);
+			if (rate_contains(s->addr, s->size, byte, 1)) a.byte = (uint8_t *)(byte + slide);
+		}
+	}
+	return a;
+}
+
+static int
+rate_key(CFDictionaryRef info, CFStringRef name)
+{
+	CFTypeRef v = info ? CFDictionaryGetValue(info, name) : NULL;
+	int n;
+	if (!v) return -1;
+	if (CFGetTypeID(v) == CFBooleanGetTypeID()) return CFBooleanGetValue(v);
+	if (CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue(v, kCFNumberIntType, &n)) return n != 0;
+	return -2;
+}
+
+static int
+rate_preference(void)
+{
+	return rate_apt(rate_read(rate.odd), rate_read(rate.isPhone), rate_read(rate.supports));
+}
+
+static long
+rate_maximum(void)
+{
+	Class screen = objc_getClass("UIScreen");
+	SEL main = sel_registerName("mainScreen"), max = sel_registerName("maximumFramesPerSecond");
+	id display = has_signature((id)screen, main, "@16@0:8") ? ((id (*)(id, SEL))objc_msgSend)((id)screen, main) : nil;
+	return has_signature(display, max, "q16@0:8") ? ((long (*)(id, SEL))objc_msgSend)(display, max) : -1;
+}
+
+/* One line on the main queue, after image loading. Observation never calls
+ * the private once blocks, which would itself decide the result. */
+static void
+rate_report(void *unused)
+{
+	(void)unused;
+	long max = rate_maximum();
+	CFBundleRef bundle = CFBundleGetMainBundle();
+	CFDictionaryRef info = bundle ? CFBundleGetInfoDictionary(bundle) : NULL;
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (fd >= 0) {
+		dprintf(fd, "app-120: %s[%d] mode=%d fixed=%d sdk=%d keys=%d/%d cache=%d/%d->%d/%d disable=%d->%d apt=%d->%d phone=%d supports=%d policy=%d limit=%d vfd=%d->%d applied=%x max=%ld\n",
+		    getprogname(), getpid(), rate.app, rate.scroll, rate.sdk,
+		    rate_key(info, CFSTR("CADisableMinimumFrameDuration")),
+		    rate_key(info, CFSTR("CADisableMinimumFrameDurationOnPhone")),
+		    rate.first, rate.phone, rate_read(rate.min), rate_read(rate.onPhone),
+		    rate.sdk >= 11 ? 1 : rate.first, rate.sdk >= 11 ? 1 : rate_read(rate.min),
+		    rate.apt, rate_preference(), rate_read(rate.isPhone), rate_read(rate.supports),
+		    rate_read(rate.effective), rate_read(rate.restrictHigh), rate.vfd,
+		    rate_read(rate.variable), rate.applied, max);
+		close(fd);
+	}
+}
+
+static void
+rate_start(const char *args)
+{
+	if (!statusbar_option(args, "app_120=") && !statusbar_option(args, "scroll_fixed=")) return;
+	char path[1024];
+	uint32_t len = sizeof(path);
+	if (_NSGetExecutablePath(path, &len)) return;
+	CFBundleRef bundle = CFBundleGetMainBundle();
+	CFStringRef name = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+	if (!name || !CFStringGetLength(name)) return;
+	rate.app = rate_app_mode(args, path, CFStringHasPrefix(name, CFSTR("com.apple.")));
+	rate.scroll = rate_scroll_mode(args, path, CFEqual(name, CFSTR("com.apple.springboard")));
+	if (!rate.app && !rate.scroll) return;
+	/* Both images are dependencies of UIKit applications. Never load a
+	 * framework just to change its policy. Unknown layouts stay untouched. */
+	for (uint32_t i = 0, count = _dyld_image_count(); i < count; ++i) {
+		const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		if (!mh || mh->magic != MH_MAGIC_64) continue;
+		if (!i) (void)rate_uuid(mh, &rate.sdk);
+		intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+		uintptr_t base = (uintptr_t)mh - slide;
+		if (base != RATE_QC_BASE && base != RATE_UI_BASE) continue;
+		if (!rate_build(base, rate_uuid(mh, NULL))) continue;
+		if (base == RATE_UI_BASE) {
+			rate.variable = rate_answer_at(mh, slide, 0x1ede1be10UL, 0x1ede1be00UL);
+		} else {
+			rate.min = rate_answer_at(mh, slide, 0x1eb03f7f8UL, 0x1eb03f800UL);
+			rate.onPhone = rate_answer_at(mh, slide, 0x1edec6748UL, 0x1eb03db30UL);
+			rate.odd = rate_answer_at(mh, slide, 0x1edeca128UL, 0x1edec9ef0UL);
+			rate.isPhone = rate_answer_at(mh, slide, 0x1edeca168UL, 0x1edeca0b0UL);
+			rate.supports = rate_answer_at(mh, slide, 0x1edeca378UL, 0x1edeca1e0UL);
+			rate.effective = rate_answer_at(mh, slide, 0x1edec67b8UL, 0x1edec6770UL);
+			rate.restrictHigh = rate_answer_at(mh, slide, 0x1edec6788UL, 0x1edec6700UL);
+		}
+	}
+	rate.first = rate_read(rate.min);
+	rate.phone = rate_read(rate.onPhone);
+	rate.apt = rate_preference();
+	rate.vfd = rate_read(rate.variable);
+	if (rate.min.token && rate.min.byte && rate.onPhone.token && rate.onPhone.byte) {
+		rate.applied = rate_prime(rate.min, rate.app, 1);
+		rate.applied |= rate_prime(rate.onPhone, rate.app, 1) << 1;
+	}
+	/* _UIVariableFrameDurationEnabled is a narrower choice than changing
+	 * the process-wide CA_FRAME_RATE_POLICY. Use UIKit's fixed timer path,
+	 * including after lift-off. Don't replace a published decision. */
+	rate.applied |= rate_prime(rate.variable, rate.scroll, 0) << 2;
+	dispatch_async_f(dispatch_get_main_queue(), NULL, rate_report);
+}
+
+#ifdef HAKIOS_RATE_ONLY
+/* The small image's @apps list is static. A later installation can use
+ * this companion without importing the status bar, HEIC or other changes. */
+__attribute__((constructor))
+static void
+rate_only_init(void)
+{
+	int alioth = 0;
+	(void)leading_shift(&alioth);
+	char args[4096];
+	size_t size = sizeof(args);
+	if (alioth && !sysctlbyname("kern.bootargs", args, &size, NULL, 0) && size && size <= sizeof(args) && !args[size - 1])
+		rate_start(args);
+}
+#else
 static Class
 phone_child(Class phone, const char *name)
 {
@@ -241,6 +425,7 @@ native_layout_init(void)
 	char args[4096];
 	size_t size = sizeof(args);
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !size || size > sizeof(args) || args[size - 1]) return;
+	rate_start(args);
 	int rate = scroll_rate_mode(args, getprogname());
 	if (rate) {
 		int armed = scroll_hook(rate);
@@ -297,3 +482,5 @@ statusbar26_init(void)
 		close(fd);
 	}
 }
+
+#endif /* HAKIOS_RATE_ONLY */

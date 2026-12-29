@@ -61,6 +61,7 @@ static struct {
 	bool domain_dead, clock_dead, phy_dead, link_dead, other_device, no_msi;
 	bool sbl_refused, sbl_error, never_ready, m0_error, amss_refused, amss_silent, amss_crashes;
 	bool commands_silent, commands_refused, no_service, silent;
+	unsigned drop_reset;                    /* lose the link at RESET (1) or after a busy reply (2) */
 	bool sticky_reset;                      /* MHI's reset is never answered */
 	bool holds_messages;                    /* it takes no message of ours */
 	bool table_of_junk;                     /* out of its reset the port's table of streams holds something, and is passed by */
@@ -471,6 +472,7 @@ radio_wr(uint32_t offset, uint32_t value)
 	} else if (offset == 0x38) {                            /* the state asked for, or a reset */
 		if (value & 2) {
 			mhi_resets++;
+			if (wrong.drop_reset == 1) wrong.link_dead = true;
 			if (!wrong.sticky_reset) {
 				radio.out_open = radio.in_open = false;
 				REG(0x38) = 0;
@@ -628,6 +630,7 @@ bus_rd(vm_offset_t address)
 		if (!registers_open()) {
 			return NOBODY;
 		}
+		if (offset == 0x38 && wrong.drop_reset == 2 && mhi_resets) wrong.link_dead = true;
 		return offset == BHI_AT + 0x28 ? radio.environment : offset < 0x1000 ? REG(offset) : offset == 0x310c ? radio.window[1] :
 		       offset == 0x8031c && radio.window[1] == 0x4000003f ? radio.window[0] : 0xdeadbeef;
 	}
@@ -1261,6 +1264,21 @@ reset_not_answered(void)
 	CHECK(mhi_resets == 1 && SAID("MHI's reset not answered"), "said");
 	quieted("a reset that is not answered");
 }
+
+static void
+reset_disconnect(unsigned where)
+{
+	wrong.drop_reset = where;
+	wrong.sticky_reset = true;
+	phone("wifi_step=3 wifi_pause=0");
+	hakios_wifi_init();
+	CHECK(wrong.link_dead && mhi_resets == 1, "the link dropped during RESET");
+	CHECK(SAID("MHI reset: link lost") && SAID("MHI's reset not answered"), "reported interrupted reset");
+	quieted("link lost while waiting for RESET");
+}
+
+static void reset_drop_write(void) { reset_disconnect(1); }
+static void reset_drop_poll(void) { reset_disconnect(2); }
 
 /* The firmware gives up while the radio is in use: said once, what is sent then comes back at once, the end is in order. */
 static int
@@ -1925,6 +1943,8 @@ static const struct {
 	{ "breaks_memory", breaks_memory },
 	{ "breaks_memory_later", breaks_memory_later },
 	{ "reset_not_answered", reset_not_answered },
+	{ "reset_drop_write", reset_drop_write },
+	{ "reset_drop_poll", reset_drop_poll },
 	{ "firmware_gives_up", firmware_gives_up },
 	{ "switched_off", switched_off },
 	{ "the_radio_lies", the_radio_lies },

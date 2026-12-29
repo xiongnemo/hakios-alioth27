@@ -3117,7 +3117,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             static thread_local pm4::Stream tileBody, tileDrawn;
             for (uint32_t i = 0; o.gmemLoad && i < kMaxColorOutputs; i++) {
                 if (!((load >> i) & 1)) continue;
-                if (conditional && !((clear >> i) & 1)) {
+                // The resolve below writes another image even when VSC found no primitives.
+                // It still needs this tile's samples, not the previous tile's contents.
+                if (conditional && !(((clear | resolve) >> i) & 1)) {
                     tileBody.clear();
                     blitInto(tileBody, i, BLIT_EVENT_LOAD);
                     condExec(stream, tileBody);
@@ -4421,7 +4423,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 const Texture* t = i == 0 ? pass.color0 : pass.more[i - 1].texture;
                 if (t == nullptr) continue;
                 attached |= 1u << i;
-                if ((i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear) likely |= 1u << i;
+                // Resolving consumes a bin even if the shader never touches this attachment.
+                if ((i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear ||
+                    (i == 0 ? pass.resolve : pass.more[i - 1].resolve) != nullptr) likely |= 1u << i;
             }
             // (an attachment past 0 stored by nothing and never read by its like: GmemPlan::dead -- not on a first sight,
             // everRead ~0u, nor where a store, a resolve or this draw's fetch wants it)
@@ -5457,17 +5461,24 @@ void CommandBuffer::closePass(bool flushCache) {
         // the RGBA16Float screen and the path mask attached and draw into the first screen alone, in 56 bins where 14 do)
         // (a multisample attachment with a resolveTexture is resolved whether the draws touched it or not: it has a bin)
         uint32_t resolving = 0;
+        bool resolveWhole = false;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
             const Texture* r = i == 0 ? open_->pass.resolve : open_->pass.more[i - 1].resolve;
             if (t != nullptr && r != nullptr) {
                 resolving |= 1u << i;
-                if (r->xrRounded()) shaderResolve |= 1u << i;
+                if (r->xrRounded()) {
+                    shaderResolve |= 1u << i;
+                } else {
+                    // A draw scissor never clips an event resolve of defined pixels.
+                    const LoadAction la = i == 0 ? open_->pass.load : open_->pass.more[i - 1].load;
+                    if (la == LoadAction::kClear || (la == LoadAction::kLoad && !(open_->undefined & (1u << i)))) resolveWhole = true;
+                }
             }
         }
         const uint32_t touched = (gmemOff_ & kGmemEveryAttachment) ? ~0u : (open_->written | open_->read | open_->clears | resolving);
         const bool shared = !(gmemOff_ & kGmemNoShare) && render::gmemShare(&plan, touched);
-        if (open_->area[0] <= open_->area[2] && open_->area[1] <= open_->area[3] && !(gmemOff_ & kGmemWholeArea) && open_->clears == 0) {
+        if (open_->area[0] <= open_->area[2] && open_->area[1] <= open_->area[3] && !(gmemOff_ & kGmemWholeArea) && open_->clears == 0 && !resolveWhole) {
             render::gmemTiles(&plan, open_->area);
         } else if (shared) {
             const uint32_t whole[4] = {0, 0, W - 1, H - 1};
