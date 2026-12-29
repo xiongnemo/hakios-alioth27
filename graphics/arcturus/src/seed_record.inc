@@ -10,6 +10,57 @@ static uint64_t seedFingerprint(const void* p, size_t n) {
     return h;
 }
 
+// Private bench only. R1 never changes. Use separate content-addressed
+// files for raw compiler inputs. An owner tag joins this request to the
+// process which made it, even if another process writes the same R1.
+static void seedAir(const std::string& path, const void* p, size_t n) {
+    const char* owner = getenv("ARCTURUS_ENGINE_RECIPE_AIR");
+    if (!owner || !*owner || strlen(owner) > 32 ||
+        owner[strspn(owner, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")]) return;
+#if defined(__APPLE__)
+    if (!getprogname() || strcmp(owner, getprogname())) return;
+#else
+    if (strcmp(kCacheBuild, "host-tests-only")) return;
+#endif
+    const auto slash = path.rfind('/');
+    if (slash == std::string::npos || slash == 0) return;
+    const std::string dir = path.substr(0, slash);
+    struct stat st;
+    if (lstat(dir.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077)) return;
+    constexpr size_t maxOne = 2u << 20, maxTotal = 12u << 20;
+    static std::mutex lock;
+    static size_t bytes, count;
+    std::lock_guard<std::mutex> guard(lock);
+    auto save = [&](const std::string& dest, const void* data, size_t size) {
+        // One process can share a UID with another writer. Never follow
+        // an existing symlink. Publish complete files by atomic rename.
+        struct stat existing;
+        if (!lstat(dest.c_str(), &existing))
+            return S_ISREG(existing.st_mode) && existing.st_uid == geteuid() &&
+                   !(existing.st_mode & 0077) && size_t(existing.st_size) == size;
+        if (errno != ENOENT || count >= 4096 || size > maxTotal - bytes) return false;
+        std::string tmp = dest + ".XXXXXX";
+        int fd = mkstemp(tmp.data());
+        if (fd < 0) return false;
+        bool ok = write(fd, data, size) == ssize_t(size);
+        if (close(fd) || !ok || rename(tmp.c_str(), dest.c_str())) { unlink(tmp.c_str()); return false; }
+        bytes += size;
+        ++count;
+        return true;
+    };
+    auto module = [&](const void* data, size_t size) {
+        if (!data || size < 4 || size > maxOne ||
+            (memcmp(data,"BC\xc0\xde",4) && memcmp(data,"\xde\xc0\x17\x0b",4))) return false;
+        char leaf[48];
+        snprintf(leaf,sizeof leaf,"/a1-%08x-%016llx.air",unsigned(size),
+                 (unsigned long long)seedFingerprint(data,size));
+        return save(dir+leaf,data,size);
+    };
+    bool ok = module(p,n);
+    for (const auto& l : tLinked) ok = module(l.bitcode.data(),l.bitcode.size()) && ok;
+    save(path+"."+owner+".origin",ok ? "A1\n" : "A0\n",3);
+}
+
 static void seedRequest(const std::string& path, char kind, const void* p, size_t n,
                         const FunctionConstants& constants, unsigned ibo, unsigned samples,
                         const KnownBuffer* known, const KernelStageInput* desc, bool split) {
@@ -74,6 +125,7 @@ static void seedRequest(const std::string& path, char kind, const void* p, size_
     if (fd < 0) return;
     bool ok = write(fd, row.data(), row.size()) == ssize_t(row.size());
     if (close(fd) != 0 || !ok || rename(tmp.c_str(), dest.c_str()) != 0) unlink(tmp.c_str());
+    else seedAir(path,p,n);
 }
 
 static void seedFold(const void* p, size_t n, const FunctionConstants& fc, uint32_t binding, size_t length) {

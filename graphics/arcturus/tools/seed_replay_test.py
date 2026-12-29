@@ -112,6 +112,61 @@ def main():
         assert len(list(ok.iterdir())) == 4 and not list(ok.glob('*.req'))
         for item in ok.iterdir():
             assert item.read_bytes() == (ref/item.name).read_bytes()
+        # Explicit raw-input experiment. Two different requests use one module.
+        assert not list(ref.glob('*.air')) and not list(ref.glob('*.origin'))
+        a1 = root/'a1'
+        a1.mkdir(mode=0o700)
+        for kind,name,tail in rows:
+            p = fixtures/(name+'.bc')
+            q = f'{kind} 0 {p.stat().st_size} {p}\n0 0 {tail}'
+            call(host,*switches,'capture-air-test',a1,data=q)
+        assert len(list(a1.glob('*.air'))) == 2
+        assert len(list(a1.glob('*.origin'))) == 4
+        assert all(p.stat().st_mode & 0o777 == 0o600 for p in a1.glob('*.air'))
+        assert all(p.read_bytes()==b'A1\n' for p in a1.glob('*.origin'))
+
+        def transfer(tweak, filename='private.bin'):
+            body = bytearray()
+            for path in a1.iterdir():
+                name, data = tweak(path.name,path.read_bytes())
+                body += b'RWF1'+struct.pack('<IQ',len(name),len(data))+name.encode()+data
+            private = root/filename
+            private.write_bytes(b'RWOUT001'+body)
+            log.write_text(f'ArcturusEngine[backboardd 1]: cache: chip=0x06050002 generation={profiles[profile]}\n'
+               'ArcturusEngine[backboardd 1]: metal-recipe: private R1 sidecars for backboardd (cold writes only)\n'
+               f'to_bench: /private/var/db/arcturus-engine-cache: so far 14 files, {len(body)} bytes\n')
+            return private
+        for tweak in (
+            lambda n,b: (n,b[:-1]+bytes([b[-1]^1]) if n.endswith('.air') else b),
+            lambda n,b: (n.replace('.SystemCheck.origin','.Other.origin'),b),
+            lambda n,b: ('../'+n if n.endswith('.air') else n,b),
+            lambda n,b: (n,b'A2\n' if n.endswith('.origin') else b)):
+            call(sys.executable,'-IB',capture,transfer(tweak),log,root/'bad','--private-air',code=1)
+            assert not (root/'bad').exists()
+        raw = transfer(lambda n,b:(n,b))
+        target = root/'reference'
+        call(sys.executable,'-IB',capture,raw,log,target,code=1)
+        assert not target.exists()
+        bench = TOOL.parents[3]/'darwin/tools/bench-out.py'
+        call(sys.executable,'-IB',bench,raw,target,code=1)
+        assert not target.exists()
+        call(sys.executable,'-IB',bench,raw,root/'seed','--seed-generation',profiles[profile],
+             '--chip','0x06050002')
+        assert len(list((root/'seed').iterdir()))==4
+        call(sys.executable,'-IB',capture,raw,log,target,'--private-air')
+        no_lib = root/'empty'
+        no_lib.write_text('')
+        opts = [*switches,'--host',host,'--root',root,'--recipe',root/'localrecipe','--reference',target]
+        def use(*extra,code=0):
+            return call(sys.executable,'-IB',TOOL,*extra,*opts,code=code)
+        assert json.loads(use('recover','--private-air','--libraries',no_lib))['using_private_air'] == 4
+        use('replay','--out',root/'rejected',code=1)
+        assert json.loads(use('replay','--private-air','--out',root/'verified')) == {'identical':4}
+        assert len(list((root/'verified').iterdir())) == 4
+        altered = next(target.glob('*.air'))
+        altered.write_bytes(altered.read_bytes()+b'x')
+        use('replay','--private-air','--out',root/'rejected',code=1)
+        assert not (root/'rejected').exists()
         # A metadata difference with unchanged instructions must exclude that file.
         corrupt = next(p for p in ref.glob('*.stage') if '-fold-' not in p.name)
         data = bytearray(corrupt.read_bytes())

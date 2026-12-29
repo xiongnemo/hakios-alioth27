@@ -117,6 +117,7 @@
 #include "arcturus-engine/stencil_copy.h"
 #include "ca_paths.h"
 #include "gmem_heavy.h"
+#include <sys/mount.h>
 #include "fp32_probe.h"
 #include "fetch_option.h"
 #include "linked_fc.h"
@@ -4574,9 +4575,16 @@ hm_device_policy(uint32_t chip)
 			if (hm_apple3) hm_print("metal-apple3: enabled for %s (family unchanged)\n", name);
 			hm_icb_install(chip, name, args);
 			hm_signed_base = hm_metal_option(chip, name, args, "metal_signed_base");
+			unsetenv("ARCTURUS_ENGINE_RECIPE_AIR");
 			if (hm_metal_opt_in(chip, name, args, "metal_recipe") &&
-			    setenv("ARCTURUS_ENGINE_RECIPE", "1", 1) == 0)
+			    setenv("ARCTURUS_ENGINE_RECIPE", "1", 1) == 0) {
 				hm_print("metal-recipe: private R1 sidecars for %s (cold writes only)\n", name);
+				struct statfs fs;
+				if (hm_recipe_air_requested(chip, name, args) && !statfs("/private/var", &fs) &&
+				    !strcmp(fs.f_mntfromname, "ramfs") &&
+				    !setenv("ARCTURUS_ENGINE_RECIPE_AIR", name, 1))
+					hm_print("metal-recipe: private A1 inputs for %s (RAM only)\n", name);
+			}
 			hm_nocopy = hm_nocopy_requested(chip, name, args);
 			hm_ms_stencil = hm_metal_option(chip, name, args, "metal_ms_stencil");
 			if (chip == 0x06050002u && !hm_ms_stencil) hm_print("metal-ms-stencil: off for %s\n", name);

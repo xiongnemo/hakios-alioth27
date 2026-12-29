@@ -66,6 +66,7 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--generation', help='also match this exact compiler generation')
     parser.add_argument('--host', type=Path, help='compare the selected worker generation before extraction')
+    parser.add_argument('--private-air', action='store_true', help='accept private A1 inputs and owner tags')
     REPLAY['add_profile'](parser)
     args = parser.parse_args()
     if not args.host and (args.apple3 is not None or args.icb_gpu is not None):
@@ -78,11 +79,31 @@ def main():
     if args.host:
         info = REPLAY['run'](REPLAY['worker'](args), 'info').split()
         check(info and info[0] == gen, 'worker profile does not match the phone')
+    if args.private_air:
+        check(args.out.parent.exists() and REPLAY['private_dir'](args.out.parent), 'need private parent directory')
+    air, origins = set(), {}
     raw = BENCH['read_capture'](args.raw)
     seen, references, requests = {}, set(), {}
     count = duplicate = other = req_bytes = req_wire = 0
     for name, body in BENCH['records'](raw, strict=True):
         count += 1
+        if name.endswith(('.air', '.origin')):
+            check(args.private_air, 'raw AIR requires --private-air')
+            if name in seen:
+                check(seen[name] == body, 'conflicting private files')
+                duplicate += 1
+                continue
+            check(len(seen) < 65536, 'too many entries')
+            if name.endswith('.air'):
+                check(REPLAY['air_ok'](name,body), 'invalid AIR')
+                air.add(name)
+            else:
+                tag = name.rsplit('.',2)
+                check(len(tag)==3 and tag[1] in REPLAY['CLIENTS'] and body in (b'A1\n',b'A0\n'),
+                      'bad AIR origin')
+                origins[name] = (tag[0],tag[1],body==b'A1\n')
+            seen[name] = body
+            continue
         req = name.endswith('.req')
         key = name[:-4] if req else name
         match = BENCH['CACHE_NAME'].fullmatch(key)
@@ -115,6 +136,20 @@ def main():
     check(requests.keys() <= references, 'an R1 row has no reference')
     for key, length in requests.items():
         check(length is None or length == len(seen[key]), 'fold length mismatch')
+    incomplete = 0
+    if args.private_air:
+        check(origins, 'no A1 owner tags')
+        expected, owners = set(), {}
+        for key, owner, complete in origins.values():
+            check(key in requests, 'orphan origin')
+            owners[owner] = owners.get(owner,0)+1
+            names = {REPLAY['air_name'](h) for h in REPLAY['labels'](seen[key+'.req'].decode('ascii'))}
+            expected |= names
+            check(not complete or names <= air, 'incomplete A1 inputs')
+            incomplete += not complete
+        check(air <= expected, 'orphan AIR')
+        print(f'private_modules={len(air)} private_bytes={sum(len(seen[n]) for n in air)} '
+              f'owners={owners} incomplete={incomplete}')
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out.parent) as tmp:
         out = Path(tmp)/'private'
@@ -127,7 +162,7 @@ def main():
     print(f'generation={gen} raw_files={count} raw_bytes={len(raw)} references={len(references)} '
           f'requests={len(requests)} missing={missing} duplicates={duplicate} other={other} '
           f'request_bytes={req_bytes} request_wire_bytes={req_wire}')
-    return 3 if missing or other else 0
+    return 3 if missing or other or incomplete else 0
 
 
 if __name__ == '__main__':

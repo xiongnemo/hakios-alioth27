@@ -505,6 +505,20 @@ output excludes the entry from the verified seed.
   Keep the .req files private. They contain function constants and selected
   control bytes. Full unmasked uniforms are omitted. Never publish the
   reference, a sidecar or a generated cache. Review any recipe before sharing.
+* For a private RAM-only run of the local system renderer, keep metal_recipe=1,
+  out_mb=64 and explicitly select e.g. metal_recipe_air=backboardd,SpringBoard.
+  The small client allowlist is in runtime/fp32_probe.h. No wildcard or storage
+  option is accepted. No extra files by default. The process must report
+  metal-recipe: private A1 inputs. This mode keeps raw AIR, including linked
+  modules, beside R1 requests and adds a cold writer tag per key. The bounds
+  per process are 2 MiB per module, 12 MiB total and 4096 extra records.
+  All captures, manifests and raw bytes stay in a private development
+  directory (0700) off-tree. Do not share, log, publish or seed these files.
+  Use --private-air on seed-capture.py and on both seed-replay.py steps,
+  always with the same private reference. Only a missing IPSW span may use
+  this source. Verify the whole output. Exit 3 includes an incomplete tagged
+  request. seed_replay_test.py also tests deduplication, owner tags, corrupt
+  inputs, explicit opt-in, and replay without the synthetic metallibs.
 * seed-replay.py recover needs --host, --root (the unpacked IPSW),
   --libraries (relative metallib names, one per line), --recipe (new file)
   and --reference (directory of records). Without a sidecar only provable
