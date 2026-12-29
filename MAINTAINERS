@@ -212,6 +212,7 @@ F:	drivers/iokit/MiniIOMobileFramebuffer.h
 F:	drivers/iokit/MiniIOPlane.h
 F:	drivers/iokit/MiniIOScanout.h
 F:	drivers/iokit/MiniIOUbwc.h
+F:	drivers/iokit/MiniIOShot.h
 F:	graphics/arcturus/
 T:	graphics/arcturus/tools/seed_replay_test.py (local A650 host worker, AIR fixtures and image seed)
 T:	graphics/arcturus/tools/pass_preview_test.py (A650 pass trace replay)

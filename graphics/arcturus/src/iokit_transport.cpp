@@ -25,7 +25,7 @@ public:
         kern_return_t r = IOConnectCallStructMethod(c_, request, data, size, data, &returned);
         if (r == KERN_PROTECTION_FAILURE && request == kHakiosHost) return EACCES;
         switch (r) {
-        case KERN_SUCCESS: return 0;
+        case KERN_SUCCESS: return request == kHakiosShot && returned != size ? EIO : 0;
         case kIOReturnNoMemory: return ENOMEM;
         case kIOReturnBadArgument: return EINVAL;
         case kIOReturnTimeout: return ETIMEDOUT;

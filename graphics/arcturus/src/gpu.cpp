@@ -132,7 +132,7 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
     // A protected surface consists of UBWC flags followed by tiled data.
     // Never request a CPU mapping, even for a layout tag we cannot use.
-    void* cpu = (s.planes & kHakiosScanoutUbwc) ? nullptr : t_->map(s.handle, s.size);
+    void* cpu = (shotWorker_ || (s.planes & kHakiosScanoutUbwc)) ? nullptr : t_->map(s.handle, s.size);
     std::unique_ptr<Bo> bo(new Bo(*this, s.handle, s.size, info.value, cpu));
     bo->protectedScanout_ = (s.planes & kHakiosScanoutUbwc) != 0;
     return bo;
@@ -257,7 +257,7 @@ Gpu::~Gpu() {
         std::unique_lock<std::mutex> g(queuesLock_);
         queuesGone_.wait(g, [this] { return queues_ == 0; });
     }
-    forgetSurfaceBuffers(this);
+    if (!shotWorker_) forgetSurfaceBuffers(this);
     std::vector<PooledBo> drain;
     {
         std::lock_guard<std::mutex> g(poolLock_);

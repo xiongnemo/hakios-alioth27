@@ -228,6 +228,10 @@ public:
  * A surface found or made here is held until MiniIOSurfaceDrop().
  */
 MiniIOSurface * MiniIOSurfaceCopy(uint32_t sid);
+/* Last confirmed compressed bottom, held as for MiniIOSurfaceCopy.
+ * The caller must check the captured writer again at GPU submission. */
+MiniIOSurface * MiniDisplayShot(int pid, uint32_t *writer);
+bool MiniDisplayShotsEnabled(void);
 /*
  * What making and freeing surfaces has cost since this was last asked: how many, microseconds
  * each; how many got memory that was kept from one before.

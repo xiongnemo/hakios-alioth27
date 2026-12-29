@@ -4602,6 +4602,21 @@ static bool hm_fetch_blend;
 static enum hm_luma_mode hm_luma;
 
 static void
+hm_scanout_report(const char *line)
+{
+	hm_print("%s\n", line);
+}
+
+static void *
+hm_scanout_shots(void *unused)
+{
+	(void)unused;
+	pthread_setname_np("fb-ubwc-shot");
+	arcturus_engine_scanout_shots(hm_scanout_report);
+	return NULL;
+}
+
+static void
 hm_device_policy(uint32_t chip)
 {
 	static dispatch_once_t once;
@@ -4832,8 +4847,18 @@ hm_device_policy(uint32_t chip)
 	arcturus_engine_device_set_apple3(_gpu, hm_apple3_enabled());
 	/* All Metal clients must decode the same kernel-selected layout. */
 	char scanoutUBWC[8];
-	if (chip == 0x06050002u && hm_boot_arg_value("fb_ubwc=", scanoutUBWC, sizeof(scanoutUBWC)) && strcmp(scanoutUBWC, "1") == 0)
+	if (chip == 0x06050002u && hm_boot_arg_value("fb_ubwc=", scanoutUBWC, sizeof(scanoutUBWC)) && strcmp(scanoutUBWC, "1") == 0) {
 		arcturus_engine_device_set_scanout_ubwc(_gpu, 1);
+		if (strcmp(getprogname(), "backboardd") == 0) {
+			static dispatch_once_t shot;
+			dispatch_once(&shot, ^{
+				pthread_t t;
+				int e = pthread_create(&t, NULL, hm_scanout_shots, NULL);
+				if (e) hm_print("fb-ubwc: shot worker creation failed %d\n", e);
+				else pthread_detach(t);
+			});
+		}
+	}
 	if (hm_trim_enabled) _trim = [[ArcturusTrim alloc] initWithGPU:_gpu];
 	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
 	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
