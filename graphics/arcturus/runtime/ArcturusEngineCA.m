@@ -3770,6 +3770,7 @@ hm_color_fb_path(const char *arg, const char *name)
 }
 
 static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_plain;
+static unsigned hm_gmem_five;
 
 static void
 hm_gmem_heavy_completed(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles)
@@ -4622,6 +4623,7 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_grid = hm_gmem_grid_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
 		hm_gmem_plain = hm_gmem_plain_requested(chip, name, args);
+		hm_gmem_five = hm_gmem_five_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
 			hm_trim_enabled = hm_trim_requested(chip, name, args);
@@ -9391,6 +9393,14 @@ hm_touch_lat_on(void)
 		 */
 		const unsigned bits = hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u);
 		arcturus_engine_cb_set_gmem_off(_cb, bits);
+		if (hm_gmem_five) {
+			const bool active = hm_gmem_five_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits, minDraws, hm_fetch_blend);
+			static dispatch_once_t reportFive;
+			dispatch_once(&reportFive, ^{
+				hm_print("frP: five startup active=%u mode=%u native=%u\n", (unsigned)active, hm_gmem_five, (unsigned)hm_gmem_native);
+			});
+			if (active) arcturus_engine_cb_set_gmem_five(_cb, hm_gmem_five);
+		}
 		if (hm_gmem_plain) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportPlain;

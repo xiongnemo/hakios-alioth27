@@ -9611,3 +9611,190 @@ TEST(plain_gmem_excludes_a_buffer_alias_and_mixed_policies) {
         if (mode == 7) CHECK_EQ(cb->counts().tiles, 0u);
     }
 }
+
+// A heavy predecessor can leave a short pass in tiles. Change only the
+// native five-draw match. The optional sample probes must bracket the
+// exact five draws and never consume a value before fence completion.
+TEST(five_pass_matches_loaded_colour_and_samples_the_sysmem_replay) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr uint32_t W = 1080, H = 2400;
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        Rig r;
+        auto a = target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+        auto aux = target(r,W,H,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kRGBA16Float);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.load = LoadAction::kLoad;
+        pass.store = StoreAction::kStore;
+        pass.more[0].texture = aux.get();
+        pass.more[0].load = LoadAction::kDontCare;
+        pass.more[0].store = StoreAction::kDontCare;
+        const uint64_t key = render::tuneKeyOf(pass);
+        r.queue->noteDraws(key,0,mode == 3 ? 2 : 90);
+        r.queue->noteTouched(key,0,1);
+        r.fake->setVscVisible(~0u);
+        const auto bytes = a->bytesPerRow() * H;
+        auto* pixels = static_cast<uint8_t*>(a->contents());
+        CHECK(pixels && bytes <= a->buffer()->length());
+        if (!pixels || bytes > a->buffer()->length()) return;
+        for (size_t i = 0; i < bytes; ++i) pixels[i] = uint8_t(i * 7 + i / 389);
+        std::vector<uint8_t> expected(pixels,pixels+bytes);
+        // Same deterministic host row operation on GMEM's RGBA and
+        // memory's BGRA. This checks rows, padding and load/store routing.
+        r.fake->setTestShadeRow([](uint8_t* row, uint32_t n, bool bgra) {
+            for (; n; --n,row+=4) {
+                row[bgra ? 0 : 2] += 37; row[1] ^= 78; row[bgra ? 2 : 0] += 3; row[3] = 255;
+            }
+        },true);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemBinning(true);
+        cb->setGmemNative(true);
+        cb->setGmemMinDraws(32);
+        cb->setGmemTuned(true);
+        cb->setGmemFive(mode == 3 ? 2 : mode);
+        cb->enableSubmitCost(2);
+        cb->setProfile(true);
+        Program flat = flatProgram();
+        CHECK(flat.fs.k.numWords <= 32);
+        for (unsigned i = 0; i < 5; ++i) {
+            Draw d = wholeDraw(6,W,H);
+            Scissor s = i ? Scissor{17u*i,3u*i,300,213} : Scissor{0,0,W,H};
+            if (i == 4) s = {W-1,H-1,1,1};
+            d.scissor = s;
+            flat.blend.enabled = (i % 2 == 1);
+            flat.blend.dstRgb = flat.blend.dstAlpha = 5;
+            CHECK(cb->draw(flat,pass,d,{},{}));
+            for (unsigned y=s.y; y<s.y+s.height; ++y)
+                for (unsigned x=s.x; x<s.x+s.width; ++x) {
+                    auto* p = expected.data() + y * a->bytesPerRow() + x * 4;
+                    p[0]+=37; p[1]^=78; p[2]+=3; p[3]=255;
+                }
+        }
+        uint64_t z[5] = {};
+        CHECK(!cb->fiveSamples(0,z));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().tiles, mode ? 0u : 10u);
+        CHECK_EQ(cb->counts().draws, 5u);
+        CHECK(!memcmp(expected.data(),pixels,bytes));
+        CHECK_EQ(r.queue->lastDraws(key,0),5u);
+        const auto& m = cb->submitCost()->passes[0];
+        CHECK_EQ(m.fiveChanged,mode == 1 || mode == 2);
+        CHECK_EQ(m.fiveMatched,mode != 0);
+        if (mode == 1 || mode == 2) {
+            const auto times = cb->passTimes();
+            CHECK_EQ(times.size(),1u);
+            if (!times.empty()) CHECK_EQ(times[0].tuneKey,0u);
+        }
+        CHECK_EQ(m.fiveEligible,mode ? 31u : 0u);
+        CHECK_EQ(m.fiveSampled,mode >= 2);
+        CHECK_EQ(m.fiveArea[0],W*H);
+        CHECK_EQ(m.fiveArea[1],300u*213u);
+        CHECK_EQ(m.fiveArea[4],1u);
+        CHECK_EQ(m.fiveBlend[1], (1u<<30) | (15u<<26) | (1u<<15) | (5u<<10) | (1u<<5) | 5u);
+        CHECK_EQ(m.tileStore,mode ? 0u : 1u);
+        CHECK_EQ(m.tileLoad,mode ? 0u : 1u);
+        CHECK_EQ(cb->fiveSamples(0,z), mode >= 2);
+        if (mode >= 2) for (uint64_t v : z) CHECK_EQ(v,6u); // fake RB counts indices
+        CHECK(!cb->fiveSamples(1,z));
+        static std::vector<std::string> lines;
+        lines.clear();
+        auto emit = [](const char* l) { lines.emplace_back(l); };
+        std::atomic<unsigned> seen{0x3ffff};
+        CHECK(cb->logFrameMap(emit,seen));
+        CHECK(!cb->logFrameMap(emit,seen));
+        CHECK_EQ(lines.size(),3u);
+        if (lines.size() == 3) {
+            CHECK(lines[2].find("frP: five ") == 0);
+            CHECK(lines[2].find(mode ? "order=0 " : "order=1f ") != std::string::npos);
+            CHECK(lines[2].find(mode >= 2 ? "z=6,6,6,6,6!" : "z=-!") != std::string::npos);
+        }
+    }
+}
+
+TEST(five_pass_never_demotes_four_six_fetch_texture_alias_or_partial_draws) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    Rig r;
+    auto a = target(r,1080,2400,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+    auto b = target(r,32,32,kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+    RenderPass pass;
+    pass.color0 = a.get();
+    pass.load = LoadAction::kLoad;
+    pass.store = StoreAction::kStore;
+    const Program fb{kernels::tri_flat_vs_air,kernels::tri_fb_fs_air,Linkage{},"five_fetch"};
+    const auto flat = flatProgram(), tx = texProgram();
+    Sampler sampler = nearestClamp();
+    for (unsigned mode = 0; mode < 8; ++mode) {
+        r.queue->noteDraws(render::tuneKeyOf(pass),0,90);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemBinning(true);
+        cb->setGmemMinDraws(32);
+        cb->setGmemFive(2);
+        cb->setGmemScroll(mode == 6);
+        cb->enableSubmitCost(2);
+        cb->setProfile(true);
+        const unsigned n = mode == 0 ? 4 : mode == 1 ? 6 : 5;
+        for (unsigned i = 0; i < n; ++i) {
+            Draw d = wholeDraw(6,1080,2400);
+            if (mode == 5) d.scissor = Scissor{40,20,60,21};
+            Bindings vs,fs;
+            if (mode == 4 && i == 4) vs.buffers.push_back({a->buffer().get(),0});
+            const bool texture = mode == 3 && i == 4;
+            if (texture) { fs.textures = {b.get()}; fs.samplers = {&sampler}; }
+            if (mode == 7 && i == 2) fs.textures = {b.get()};
+            CHECK(cb->draw(texture ? tx : mode == 2 && i == 4 ? fb : flat,pass,d,vs,fs));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK(cb->counts().tiles > 0);
+        CHECK_EQ(cb->counts().draws,n);
+        const auto& m = cb->submitCost()->passes[0];
+        CHECK(!m.fiveChanged && !m.fiveSampled);
+    }
+}
+
+TEST(five_pass_tile_markers_follow_conditional_blits_including_an_empty_screen) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (unsigned visible = 0; visible < 2; ++visible) {
+        Rig r;
+        auto a = target(r,1080,2400,kTextureUsageRenderTarget | kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.load = LoadAction::kLoad;
+        pass.store = StoreAction::kStore;
+        r.queue->noteDraws(render::tuneKeyOf(pass),0,90);
+        r.fake->setVscVisible(visible ? ~0u : 0u);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemBinning(true);
+        cb->setGmemMinDraws(32);
+        cb->setGmemFive(3);
+        cb->enableSubmitCost(2);
+        cb->setProfile(true);
+        const auto flat = flatProgram();
+        for (unsigned i = 0; i < 5; ++i) CHECK(cb->draw(flat,pass,wholeDraw(6,1080,2400),{},{}));
+        uint32_t loads = 0, stores = 0;
+        CHECK(!cb->fiveTileMasks(0,loads,stores));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults,0u);
+        CHECK_EQ(cb->counts().tiles,10u);
+        CHECK_EQ(r.fake->stats().tileLoads,visible ? 10u : 0u);
+        CHECK_EQ(r.fake->stats().tileStores,visible ? 10u : 0u);
+        CHECK_EQ(r.fake->stats().tileClears,0u);
+        CHECK(cb->fiveTileMasks(0,loads,stores));
+        CHECK_EQ(loads,visible ? 0x3ffu : 0u);
+        CHECK_EQ(stores,loads);
+        CHECK(!cb->fiveTileMasks(1,loads,stores));
+        const auto& m = cb->submitCost()->passes[0];
+        CHECK(m.fiveTiles && !m.fiveChanged && !m.fiveSampled);
+        CHECK(m.outerIdle >= 10u);
+    }
+}

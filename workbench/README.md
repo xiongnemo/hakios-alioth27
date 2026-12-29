@@ -282,6 +282,13 @@ build. The test checks completion and binning in both routes. Timing has no pass
 
 ### A650 optional pass diagnostics
 
+The four `five_pass` cases in the existing Mesa suites
+`graphics/arcturus/validation/fp32_probe_test.cpp` and
+`graphics/arcturus/validation/render_test.cpp` cover routing, matching
+and rejected shapes, clipped model rows, post-fence sample deltas and
+conditional tile markers. The host's sample counter counts indices.
+Only the device can establish coverage and timing.
+
 The existing Mesa suites in `graphics/arcturus/validation/fp32_probe_test.cpp`
 and `graphics/arcturus/validation/render_test.cpp` run the three `plain_gmem`
 cases. These check the opt-in, alias vetoes, visibility skips, the ordering

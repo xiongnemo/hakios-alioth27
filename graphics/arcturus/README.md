@@ -466,6 +466,32 @@ pass index plus one using the same first fragment input (buffer, offset,
 size and format), or zero for none. Compare only within a fence. This
 does not detect a second import or prove that pixel contents are unchanged.
 
+The off-by-default `metal_gmem_five=backboardd` trial chooses sysmem at
+pass close for five replayable, untextured native BGRA8 draws. It requires
+load/store, a full-window clip union, no clear, only attachment zero
+written, at most 32 fragment words per draw and no framebuffer reads.
+The compositor may record both routes for the candidate prefix. Only
+one runs. Keep the native routing switch the same across the pair and
+omit the grid, scroll, plain, fetch-blend and policy overrides.
+
+In a frame-map window pair `frP: five` with `frP: q=` by fence and pass.
+`changed=1` on the five line means this trial actually switched the pass.
+`px` gives per-draw clip areas, `b` the Metal blend states in hex (enabled
+bit 30, write mask bits 29..26, RGB and alpha operations at 23 and 20,
+then source and destination factors for RGB and alpha at 15, 10, 5 and 0).
+`order` and `sync` are masks for overlap ordering and program-change waits.
+`wfi` counts encoded idle waits in the outer stream and one tile draw
+body. Do not interpret them as elapsed time.
+
+For separate diagnostics use one of these values instead. With
+`metal_gmem_five=backboardd:samples` the eligible sysmem recording
+adds six RB snapshots. `z` shows the five consecutive differences after
+fence completion, including overdraw. With
+`metal_gmem_five=backboardd:tiles` the original ten-tile route records
+which conditional loads and stores of colour zero were issued. `lsbits`
+gives those two masks in row-major order. A dash means unmeasured and
+a question mark means incomplete. Exclude both diagnostics from timing.
+
 Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
 `cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
 Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.

@@ -582,3 +582,29 @@ TEST(plain_gmem_requires_the_compositor_and_excludes_both_layout_trials) {
         CHECK(!hm_gmem_scroll_requested(0x06050002, "backboardd", s));
     }
 }
+
+TEST(five_pass_requires_the_compositor_and_reserves_a_separate_sampling_mode) {
+    const auto trial = [](const char* args) { return hm_gmem_five_requested(0x06050002, "backboardd", args); };
+    const char* yes = "metal_gmem_five=backboardd";
+    CHECK_EQ(trial(yes), 1u);
+    CHECK_EQ(trial("metal_gmem_five=backboardd:samples metal_gmem_native=backboardd"), 2u);
+    CHECK_EQ(trial("metal_gmem_five=backboardd:tiles"), 3u);
+    CHECK(hm_gmem_five_armed("backboardd",true,true,0x04000280u,32,false));
+    CHECK(!hm_gmem_five_armed("backboardd",true,true,0x280u,32,false));
+    CHECK(!hm_gmem_five_armed("backboardd",true,true,0x04000280u,16,false));
+    CHECK(!hm_gmem_five_armed("backboardd",true,true,0x04000280u,32,true));
+    CHECK(!hm_gmem_five_armed("backboardd",true,false,0x04000280u,32,false));
+    CHECK_EQ(hm_gmem_five_requested(0x06030500, "backboardd", yes), 0u);
+    CHECK_EQ(hm_gmem_five_requested(0x06050002, "Other", yes), 0u);
+    for (auto args : {"", "metal_gmem_five=0", "metal_gmem_five=1", "metal_gmem_five=backboardd,Other",
+                      "metal_gmem_five=backboardd:samples2", "metal_gmem_five=backboardd metal_gmem_five=backboardd",
+                      "metal_gmem_five=backboardd metal_gmem_cycle=1", "metal_gmem_five=backboardd metal_gmem_off=0",
+                      "metal_gmem_five=backboardd metal_gmem_draws=32", "metal_gmem_five=backboardd metal_gmem_native=Other",
+                      "metal_gmem_five=backboardd metal_gmem_heavy=backboardd", "metal_gmem_five=backboardd metal_gmem_grid=backboardd",
+                      "metal_gmem_five=backboardd metal_gmem_scroll=backboardd", "metal_gmem_five=backboardd:samples metal_gmem_plain=backboardd"}) {
+        CHECK_EQ(trial(args), 0u);
+        CHECK(!hm_gmem_grid_requested(0x06050002, "backboardd", args));
+        CHECK(!hm_gmem_scroll_requested(0x06050002, "backboardd", args));
+        CHECK(!hm_gmem_plain_requested(0x06050002, "backboardd", args));
+    }
+}
