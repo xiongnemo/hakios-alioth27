@@ -654,7 +654,7 @@ mhi_send(struct hakios_mhi *m, const void *data, uint32_t length)
  * memory then. Whether it answers or not, its reset pin follows (the caller's). Only while the link is up. True: it did.
  */
 static bool
-mhi_stop(struct hakios_mhi *m)
+mhi_stop(struct hakios_mhi *m, bool (*linked)(void))
 {
 	uint32_t control;
 
@@ -662,11 +662,15 @@ mhi_stop(struct hakios_mhi *m)
 	if (m->broken == NULL) {
 		m->broken = "stopped";
 	}
-	if (m->bar == 0 || (control = mhi_reg(m, MHI_REG_CONTROL)) == 0xffffffffu) {
+	if (m->bar == 0 || !linked() || (control = mhi_reg(m, MHI_REG_CONTROL)) == 0xffffffffu) {
 		return false;
 	}
+	if (!linked()) return false;
 	mhi_set(m, MHI_REG_CONTROL, control | MHI_CONTROL_RESET);
 	for (uint32_t ms = 0; ms < 250; ms++) {
+		/* RESET itself, or the wait between polls, can cost the link.
+		 * An all-ones check after a read cannot protect a dead BAR. */
+		if (!linked()) return false;
 		control = mhi_reg(m, MHI_REG_CONTROL);
 		if (control == 0xffffffffu) {
 			return false;
