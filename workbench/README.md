@@ -312,9 +312,11 @@ conditional tile markers. The host's sample counter counts indices.
 Only the device can establish coverage and timing.
 
 The existing Mesa suites in `graphics/arcturus/validation/fp32_probe_test.cpp`
-and `graphics/arcturus/validation/render_test.cpp` run the three `plain_gmem`
+and `graphics/arcturus/validation/render_test.cpp` run the four `plain_gmem`
 cases. These check the opt-in, alias vetoes, visibility skips, the ordering
 register and both mode transitions per tile, plus a host row comparison.
+Both timing windows retain the first tiled sample of each short
+shape after a sysmem pass and exhausted frame timing buckets.
 They cannot test physical cache coherence on the phone.
 
 The Mesa target below runs the three `pass_cost_` cases in
