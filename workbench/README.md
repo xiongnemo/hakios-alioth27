@@ -282,6 +282,13 @@ build. The test checks completion and binning in both routes. Timing has no pass
 
 ### A650 optional pass diagnostics
 
+The two `aux96_` cases in `graphics/arcturus/validation/fp32_probe_test.cpp`
+and `graphics/arcturus/validation/render_test.cpp` check the compositor
+gate and complete tile replay. A late feedback read, an unidentified
+read slot, a clear or a store must preserve the original path. The
+row fixture checks primary bytes including padding. Hardware output
+and the frequency of eligible passes still need a device run.
+
 The four `five_pass` cases in the existing Mesa suites
 `graphics/arcturus/validation/fp32_probe_test.cpp` and
 `graphics/arcturus/validation/render_test.cpp` cover routing, matching

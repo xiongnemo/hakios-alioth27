@@ -978,6 +978,12 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                  m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
                  m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail);
         emit(line);
+        if (m.auxTiles) {
+            snprintf(line, sizeof(line), "frP: aux q=%u p=%zu write=%x read=%x discard=%x drop=%x tiles=%u->%u!",
+                     fence_, i, unsigned(m.auxWrites), unsigned(m.auxReads), unsigned(m.auxDiscard),
+                     unsigned(m.auxDropped), unsigned(m.auxTiles), p.tiles);
+            emit(line);
+        }
         if (p.kind == kPassDraw && p.width == 1080 && p.height == 2400 && m.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
             ((p.draws <= 16 && p.fetches <= 1) || m.plain)) {
             snprintf(line, sizeof(line), "frP: plain q=%u p=%zu n=%u normal=%x fetch=%x blend=%x tex=%x ubwc=%x surf=%x native=%x clip=%x"

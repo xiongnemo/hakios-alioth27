@@ -3862,6 +3862,35 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
             *gpu = at.gpuAddress();
             cpu = at.contents();
         }
+        // The grouped replay's immutable source words are still in ordinary memory.
+        // Remember just the private output state. Do not reread a WC slab or
+        // change the draws, fetch tables, binning or ordering. The last draw
+        // can still make every one of these edits ineligible.
+        if (p.canTrimOutputs) {
+            for (size_t i = 0; i < c.size() && p.canTrimOutputs;) {
+                const auto h = render::ownHeader(c[i++]);
+                if (h.count > c.size() - i) { p.canTrimOutputs = false; break; }
+                if (h.kind == pm4::Header::kRegisters) {
+                    for (unsigned j = 0; j < h.count; ++j) {
+                        const uint32_t v = c[i + j];
+                        uint32_t value;
+                        switch (h.reg + j) {
+                        case REG_A6XX_SP_FS_OUTPUT_CNTL1: p.outputRegs |= 1; value = A6XX_SP_FS_OUTPUT_CNTL1_MRT(1); break;
+                        case REG_A6XX_RB_FS_OUTPUT_CNTL1: p.outputRegs |= 2; value = A6XX_RB_FS_OUTPUT_CNTL1_MRT(1); break;
+                        case REG_A6XX_SP_FS_RENDER_COMPONENTS: p.outputRegs |= 4; value = v & 15u; break;
+                        case REG_A6XX_RB_RENDER_COMPONENTS: p.outputRegs |= 8; value = v & 15u; break;
+                        case REG_A6XX_SP_BLEND_CNTL: p.outputRegs |= 16; value = v & ~0xfeu; break;
+                        case REG_A6XX_RB_BLEND_CNTL: p.outputRegs |= 32; value = v & ~0xfeu; break;
+                        default: continue;
+                        }
+                        if (value == v) continue;
+                        if (p.outputEdits.size() >= 2048) { p.canTrimOutputs = false; break; }
+                        p.outputEdits.push_back({cpu + 4 * (i + j), value});
+                    }
+                }
+                i += h.count;
+            }
+        }
         std::memcpy(cpu, c.data(), 4 * c.size());
         if (cpuOut != nullptr) *cpuOut = cpu;
         return true;
@@ -4091,18 +4120,9 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
     return forgot;
 }
 
-// The compositor normally serialises overlapping primitives of every GMEM draw.
-// For short runs writing only colour zero, try ordinary RB ordering on the
-// draws that do not read the attachment. gmemDrawOk has already excluded
-// sampling an attached texture, device writes, queries and patches. Reject
-// shared storage even for a buffer binding, a view or an indirect argument.
-static bool plainCandidate(const Program& program, const RenderPass& pass, const Draw& d,
-                           const Bindings& vs, const Bindings& fs) {
+// After gmemDrawOk. Include views and independently imported handles.
+static bool separateNativeAttachments(const RenderPass& pass, const Draw& d, const Bindings& vs, const Bindings& fs) {
     const Texture* t = pass.color0;
-    if (!t || t->width() != 1080 || t->height() != 2400 || t->samples() != 1 ||
-        t->format() != PixelFormat::kBGRA8Unorm || pass.level || pass.slice || pass.resolve ||
-        pass.depth || pass.stencil || pass.load != LoadAction::kLoad || pass.store != StoreAction::kStore ||
-        program.fs.fbRead || program.vs.fbRead || program.fs.k.numWords > 128 || t->buffer()->bo().host()) return false;
     const auto aliases = [](const Texture& rt, const Buffer* b, uint32_t surface = 0) {
         if (!b) return false;
         const Bo& out = rt.buffer()->bo();
@@ -4128,6 +4148,22 @@ static bool plainCandidate(const Program& program, const RenderPass& pass, const
                 if (input && aliases(*rt, input->buffer().get(), input->surface())) return false;
         }
     }
+    return true;
+}
+
+// The compositor normally serialises overlapping primitives of every GMEM draw.
+// For short runs writing only colour zero, try ordinary RB ordering on the
+// draws that do not read the attachment. gmemDrawOk has already excluded
+// sampling an attached texture, device writes, queries and patches. Reject
+// shared storage even for a buffer binding, a view or an indirect argument.
+static bool plainCandidate(const Program& program, const RenderPass& pass, const Draw& d,
+                           const Bindings& vs, const Bindings& fs) {
+    const Texture* t = pass.color0;
+    if (!t || t->width() != 1080 || t->height() != 2400 || t->samples() != 1 ||
+        t->format() != PixelFormat::kBGRA8Unorm || pass.level || pass.slice || pass.resolve ||
+        pass.depth || pass.stencil || pass.load != LoadAction::kLoad || pass.store != StoreAction::kStore ||
+        program.fs.fbRead || program.vs.fbRead || program.fs.k.numWords > 128 || t->buffer()->bo().host()) return false;
+    if (!separateNativeAttachments(pass, d, vs, fs)) return false;
     for (const auto* s : {&program.vs, &program.fs}) {
         if (s->k.numTextureSlots > kMaxDrawTextureSlots) return false;
         for (uint32_t i = 0; i < s->k.numTextureSlots; ++i) if (s->k.textures[i].fbTarget) return false;
@@ -4768,10 +4804,38 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // inline words' differences -- 11.90 ms a frame with groups against 11.51 inline, where the window server's
         // passes took 8.87 against 10.07 (mapsab5, metal_gmem_cycle, 26.11))
         open_->grouped = gmem && plan.tiles() >= kGroupedFromTiles && plan.samples <= 1 && !(gmemOff_ & kGmemInlineState) && options.dedupRegs;
+        open_->canTrimOutputs = gmemAux_ && !gmemGrid_ && !gmemPlain_ && !gmemScroll_ && !gmemHeavy_ && !gmemFive_ &&
+            open_->grouped && a6xx::kChipId == 0x06050002u && gmemMinDraws_ == 32 &&
+            gmemOff_ == (kGmemFetchWeight | kGmemOrderAll | kGmemNoStatics) &&
+            !plan.dead && !plan.unplanned && plan.samples == 1 && !plan.base[0] &&
+            pass.color0 && pass.color0->width() == 1080 && pass.color0->height() == 2400 &&
+            pass.color0->format() == PixelFormat::kBGRA8Unorm && !pass.color0->buffer()->bo().host() &&
+            pass.load == LoadAction::kLoad && pass.store == StoreAction::kStore &&
+            !pass.depth && !pass.stencil && !pass.level && !pass.slice && !pass.resolve;
         useAttachments(pass);
         counts_.passes++;
     }
     if (open_->gmem) {
+        if (open_->canTrimOutputs) {
+            // The common output count cannot describe a second blend source.
+            // Reject any feedback other than the primary, even on the last
+            // draw, including a read that is also a write to the same slot.
+            open_->canTrimOutputs = !staticsOk && !program.fs.dualSrcBlend && !program.vs.fbRead &&
+                options.dedupRegs && options.blendZsa && options.fsOutputs && options.mrt &&
+                options.fbReadOrdered && options.fbReadBarrier && !d.indirect &&
+                separateNativeAttachments(pass, d, *vsb, *fsb);
+            for (const auto* s : {&program.vs, &program.fs}) {
+                bool feedback = false;
+                if (s->k.numTextureSlots > kMaxDrawTextureSlots) open_->canTrimOutputs = false;
+                for (unsigned i = 0; open_->canTrimOutputs && i < s->k.numTextureSlots; ++i) {
+                    const auto& slot = s->k.textures[i];
+                    if (!slot.fbTarget) continue;
+                    feedback = true;
+                    if (slot.fbTarget != 1 || slot.kind != kTexSampled) open_->canTrimOutputs = false;
+                }
+                if (feedback != bool(s->fbRead)) open_->canTrimOutputs = false;
+            }
+        }
         if (open_->canRefit) {
             // Only ordinary fragment feedback. A dual recording has a
             // separate sysmem table for every such draw. Track the pitch
@@ -5568,6 +5632,37 @@ void CommandBuffer::closePass(bool flushCache) {
             const uint32_t whole[4] = {0, 0, W - 1, H - 1};
             render::gmemTiles(&plan, whole);
         }
+        // At close we know the read set of the complete tile pass. On a
+        // continuation even DontCare contents must survive for later draws.
+        // Retain the ordinary history and discard bookkeeping. Narrow both
+        // SP and RB to one target only when no auxiliary value can escape.
+        const unsigned beforeAux = plan.tiles();
+        const uint32_t aux = open_->written & ~1u;
+        const bool inspectAux = (gmemAux_ || cost_) && W == 1080 && H == 2400 &&
+            open_->pass.color0 && open_->pass.color0->format() == PixelFormat::kBGRA8Unorm && plan.samples == 1 &&
+            open_->draws >= 60 && open_->fetches * 2 >= open_->draws &&
+            plan.cols == 2 && plan.binW == 576 && (plan.rows == 15 || plan.rows == 22);
+        uint32_t discard = 0, dropped = 0;
+        if (inspectAux) {
+            for (unsigned i = 1; i < kMaxColorOutputs; ++i) {
+                const auto& a = open_->pass.more[i-1];
+                if (a.texture && !a.texture->surface() && !a.level && !a.slice && !a.resolve &&
+                    a.store == StoreAction::kDontCare && a.load != LoadAction::kClear) discard |= 1u << i;
+            }
+            if (open_->canTrimOutputs && aux && (aux & ~discard) == 0 && open_->read == 1 &&
+                (open_->written & 1) && !open_->clears && !resolving && !open_->missed && !open_->goesOn &&
+                open_->outputRegs == 63 && !open_->outputEdits.empty() &&
+                !plan.area[0] && !plan.area[1] && plan.area[2] == W-1 && plan.area[3] == H-1) {
+                auto trial = plan;
+                if (render::gmemShare(&trial, 1) && render::gmemTiles(&trial, plan.area) &&
+                    trial.tiles() == 10 && trial.binW == plan.binW && trial.base[0] == plan.base[0]) {
+                    for (const auto& edit : open_->outputEdits)
+                        std::memcpy(edit.word, &edit.value, sizeof(edit.value));
+                    plan = trial;
+                    dropped = aux;
+                }
+            }
+        }
         // Decide after attachment sharing and clipping. An early decision
         // could increase a one-target pass from ten bins to twelve. The
         // bin width is also the row pitch in every GMEM fetch descriptor.
@@ -5607,6 +5702,7 @@ void CommandBuffer::closePass(bool flushCache) {
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
             const bool every = (gmemOff_ & kGmemEveryAttachment) != 0;
+            if (dropped & (1u << i)) continue;
             const bool cleared = (open_->clears >> i) & 1;   // (cleared in the tiles: stored though no draw wrote it)
             if (t == nullptr || (!every && !cleared && (((open_->written | open_->read | resolving) >> i) & 1) == 0)) continue;
             const LoadAction la = i == 0 ? open_->pass.load : open_->pass.more[i - 1].load;
@@ -5656,6 +5752,13 @@ void CommandBuffer::closePass(bool flushCache) {
             const uint32_t y = plan.area[1] / a6xx::kGmemAlignH * a6xx::kGmemAlignH;
             m.region = (render::alignUp(std::min(W, plan.area[2]+1), a6xx::kGmemAlignW) - x) *
                        (render::alignUp(std::min(H, plan.area[3]+1), a6xx::kGmemAlignH) - y);
+            if (inspectAux) {
+                m.auxTiles = uint8_t(beforeAux);
+                m.auxWrites = uint8_t(open_->written);
+                m.auxReads = uint8_t(open_->read);
+                m.auxDiscard = uint8_t(discard);
+                m.auxDropped = uint8_t(dropped);
+            }
             m.plain = uint16_t(open_->plainMask); // only the final GMEM route
             m.tileLoad = load;
             m.tileStore = store;

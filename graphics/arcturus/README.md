@@ -469,6 +469,21 @@ new layouts. Compare only with a matched `frP:` entry and its fence
 time. A count of 30 bins by itself says nothing about which shape ran.
 The trial is off by default.
 
+The optional A650 `metal_gmem_aux=backboardd` trial inspects grouped
+1080×2400 BGRA8 tile passes at close. It requires the standard policy,
+private state groups, 60 or more draws and at least half fetching. It
+can run with `metal_gmem_native=backboardd`. Leave grid, scroll, plain,
+five and fetch blending off. With no secondary read, clear, resolve,
+continuation, alias or retained secondary output, narrow both output
+counts to one and reuse the discarded space for taller bins. The
+primary base, row pitch, programs and ordering stay the same.
+
+Use `metal_frame_map=backboardd` in both runs. Pair `frP: aux` with
+`frP: q=` by fence and pass. The hexadecimal masks describe writes,
+feedback reads, discardable slots and actual removals. Only a nonzero
+`drop` and `tiles=44->10` or `30->10` count as a change. A first draw
+or a store mask alone cannot establish whether later draws use a slot.
+
 The A650 `metal_gmem_plain=backboardd` trial leaves routing unchanged.
 Keep the grid and scroll arguments absent. In the first 16 draws, before
 two fetches or use of another colour target, an ordinary draw of at most

@@ -2267,7 +2267,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     if (patch) d.dsConsts = ds_.consts;
     d.fsConsts = fs_.consts;
     if (shadeRow_) {
-        if (d.mrtCount != 1 || d.samples != 1 || d.mrtTileMode != TILE6_LINEAR ||
+        if ((!allowAuxRows_ && d.mrtCount != 1) || d.samples != 1 || d.mrtTileMode != TILE6_LINEAR ||
             d.mrtFormat != FMT6_8_8_8_8_UNORM || (d.mrtSwap != WXYZ && d.mrtSwap != WZYX) ||
             d.numIndices != 6 || d.numInstances != 1 || (!d.fsTextureCount && !allowSolidRows_)) {
             fault("test row shader outside the linear framebuffer-fetch fixture");
