@@ -222,6 +222,14 @@ int main(int argc, char **argv)
         BOOL winding = argc == 2 && strcmp(argv[1], "--winding") == 0;
         BOOL unorm = argc == 2 && strcmp(argv[1], "--winding-u8") == 0;
         BOOL init = unorm || (argc == 2 && strcmp(argv[1], "--winding-init") == 0);
+        // ... --args ARGS after any mode: the settings of this process, '+' for a space, before Metal is first asked for
+        if (argc > 2 && strcmp(argv[argc - 2], "--args") == 0) {
+            char own[256];
+            strlcpy(own, argv[argc - 1], sizeof(own));
+            for (char *p = own; *p; ++p) if (*p == '+') *p = ' ';
+            setenv("ARC_ARGS", own, 1);
+            argc -= 2;
+        }
         // --fill VARIANT ARGS: the settings of this process, '+' for a space, before Metal is first asked for
         BOOL fill = argc == 4 && strcmp(argv[1], "--fill") == 0;
         if (fill) {

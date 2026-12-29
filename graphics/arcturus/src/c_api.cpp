@@ -1620,6 +1620,7 @@ void arcturus_engine_cb_set_perf_counters(arcturus_engine_cb* cb) {
     cb->cb->setPerfCounters();
 }
 
+void arcturus_engine_set_tile_waits(int on) { render::tileWaits = on != 0; }
 void arcturus_engine_set_fs_prefetch(int on) { render::vendorPrefetchCntl = on != 0; }
 
 unsigned arcturus_engine_override_registers(const char* text) {

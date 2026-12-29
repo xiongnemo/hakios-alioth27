@@ -4751,6 +4751,14 @@ hm_device_policy(uint32_t chip)
 		if (hm_linkfc_on) hm_print("metal-linkfc: enabled limit=%u\n", (unsigned)HM_LINKFC_LIMIT);
 		/* The compiler generation depends on the array lowering mode.
 		 * Set it once using the kernel's chip ID, before pruning or warming. */
+		/* metal_tile_nowait=NAME, or 1 for every process: in tiles only the events the vendor's driver sends round a
+		 * framebuffer fetch, no wait for idle. Off by default. */
+		char nowait[64] = "";
+		if (chip == 0x06050002u && hm_boot_arg_value("metal_tile_nowait=", nowait, sizeof(nowait)) &&
+		    (strcmp(nowait, "1") == 0 || strcmp(nowait, name) == 0)) {
+			arcturus_engine_set_tile_waits(0);
+			hm_print("metal-tile: no waits for idle round a fetch in %s\n", name);
+		}
 		/* metal_fs_prefetch=NAME, or 1 for every process: a fragment stage without a texture prefetch as the
 		 * vendor's driver sets it up. Off by default; before the first command buffer. */
 		char prefetch[64] = "";

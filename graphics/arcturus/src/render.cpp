@@ -1916,7 +1916,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (barrier && gmem != nullptr) {
         if (!o.fbReadBarrierLight) stream.waitForIdle();
         event(stream, CACHE_INVALIDATE);
-        stream.waitForIdle();
+        if (tileWaits) stream.waitForIdle();
     }
     if (barrier && gmem == nullptr) {
         stream.waitForIdle();
@@ -3158,7 +3158,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             tileDrawn.clear();
             pm4::Stream& into = conditional && o.gmemCondDraws ? tileDrawn : stream;
             if (fetch) {
-                if (load != 0) into.waitForIdle();
+                if (load != 0 && tileWaits) into.waitForIdle();   // (render::tileWaits)
                 event(into, CACHE_INVALIDATE);
             }
             if (o.gmemGrouped && !o.gmemGroupedNoCtrlReset) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);

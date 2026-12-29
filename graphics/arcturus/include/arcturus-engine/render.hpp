@@ -558,6 +558,11 @@ static_assert(alignof(Options) == 1, "render::Options holds bools and bytes only
 // arcturus_engine_set_fs_prefetch: SP_FS_PREFETCH_CNTL without a prefetch as the vendor's driver writes it (a6xx.hpp,
 // spFsPrefetchCntlVendor). The whole process's, set before its first command buffer.
 inline bool vendorPrefetchCntl = false;
+// arcturus_engine_set_tile_waits(0): in tiles a framebuffer fetch gets CACHE_INVALIDATE alone, no wait for idle after the
+// tile's loads nor round the barrier: what the vendor's driver sends on the A650 (its own command stream, 2026-12-30).
+// There a wait for idle before a pass's draws left the fragment stage running one wave at a time, a third of its speed,
+// for the rest of the tile. The whole process's, set before its first command buffer.
+inline bool tileWaits = true;
 
 struct GmemPlan {
     // Where in GMEM each colour attachment's bin lies (RB_MRT's BASE_GMEM) and how much room it has there: GMEM below
