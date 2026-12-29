@@ -4651,7 +4651,8 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
 		hm_gmem_grid = hm_gmem_grid_requested(chip, name, args);
-		hm_gmem_prefix = hm_gmem_prefix_requested(chip, name, args);
+		hm_gmem_prefix = hm_gmem_prefix_requested(chip, name, args,
+		    !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL);
 		hm_gmem_single = hm_gmem_single_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);

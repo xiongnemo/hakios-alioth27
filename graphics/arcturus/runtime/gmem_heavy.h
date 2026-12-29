@@ -6,14 +6,19 @@
 /* Require the compositor or the pixel test by name. The latter can request
  * the compositor policy explicitly with metal_gmem_off=640. */
 static inline bool
-hm_gmem_prefix_requested(uint32_t chip, const char *name, const char *args)
+hm_gmem_prefix_requested(uint32_t chip, const char *name, const char *args, const char *probe)
 {
 	const char *v;
 	size_t n;
-	return chip == 0x06050002u && name && (!strcmp(name, "backboardd") || !strcmp(name, "ArcFetch")) &&
-	       hm_device_option(args, "metal_gmem_prefix", &v, &n) && v &&
-	       n == strlen(name) && !memcmp(v, name, n) &&
-	       hm_device_option(args, "metal_gmem_cycle", &v, &n) && !v;
+	if (chip != 0x06050002u || !name || (strcmp(name, "backboardd") && strcmp(name, "ArcFetch"))) return false;
+	if (!hm_device_option(args, "metal_gmem_cycle", &v, &n) || v) return false;
+	if (!strcmp(name, "ArcFetch") && probe) {
+		if (!hm_device_option(probe, "metal_gmem_cycle", &v, &n) || v ||
+		    !hm_device_option(probe, "metal_gmem_prefix", &v, &n)) return false;
+		if (v) return n == strlen(name) && !memcmp(v, name, n);
+	}
+	return hm_device_option(args, "metal_gmem_prefix", &v, &n) && v &&
+	       n == strlen(name) && !memcmp(v, name, n);
 }
 
 /* The standard policy already counts fetching draws once and orders every draw

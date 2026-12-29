@@ -668,11 +668,15 @@ TEST(single_fetch_trial_requires_the_native_compositor_policy) {
 }
 
 TEST(gmem_prefix_requires_a_named_compositor_or_pixel_check) {
-    CHECK(hm_gmem_prefix_requested(0x06050002, "backboardd", "metal_gmem_prefix=backboardd"));
-    CHECK(hm_gmem_prefix_requested(0x06050002, "ArcFetch", "metal_gmem_off=640 metal_gmem_prefix=ArcFetch"));
-    CHECK(!hm_gmem_prefix_requested(0x06030500, "backboardd", "metal_gmem_prefix=backboardd"));
-    CHECK(!hm_gmem_prefix_requested(0x06050002, "SpringBoard", "metal_gmem_prefix=SpringBoard"));
+    CHECK(hm_gmem_prefix_requested(0x06050002, "backboardd", "metal_gmem_prefix=backboardd", nullptr));
+    CHECK(hm_gmem_prefix_requested(0x06050002, "ArcFetch", "metal_gmem_off=640 metal_gmem_prefix=ArcFetch", nullptr));
+    CHECK(!hm_gmem_prefix_requested(0x06030500, "backboardd", "metal_gmem_prefix=backboardd", nullptr));
+    CHECK(!hm_gmem_prefix_requested(0x06050002, "SpringBoard", "metal_gmem_prefix=SpringBoard", nullptr));
     for (auto s : {"", "metal_gmem_prefix=1", "metal_gmem_prefix=0", "metal_gmem_prefix=ArcFetch",
                    "metal_gmem_prefix=backboarddX", "metal_gmem_prefix=backboardd metal_gmem_cycle=512,640@20"})
-        CHECK(!hm_gmem_prefix_requested(0x06050002, "backboardd", s));
+        CHECK(!hm_gmem_prefix_requested(0x06050002, "backboardd", s, nullptr));
+    CHECK(hm_gmem_prefix_requested(0x06050002, "ArcFetch", "", "metal_gmem_prefix=ArcFetch"));
+    CHECK(!hm_gmem_prefix_requested(0x06050002, "backboardd", "", "metal_gmem_prefix=backboardd"));
+    CHECK(!hm_gmem_prefix_requested(0x06050002, "ArcFetch", "metal_gmem_prefix=ArcFetch", "metal_gmem_prefix=0"));
+    CHECK(!hm_gmem_prefix_requested(0x06050002, "ArcFetch", "", "metal_gmem_prefix=ArcFetch metal_gmem_prefix=ArcFetch"));
 }
