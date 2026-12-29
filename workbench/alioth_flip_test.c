@@ -232,6 +232,11 @@ test_native(void)
 		for (unsigned page = 4096; page <= 16384; page *= 4) {
 			uint32_t bytes = page + (((w * 4 + 255) / 256 * 256 * h + 65536 + page - 1) / page) * page;
 			assert(fb_alioth_pieces(w, h, base, length, slot, bytes, page));
+			if (w == 1080 && page == 16384) {
+				/* The third direct surface uses an existing slot. */
+				assert(bytes == 10288u * 1024);
+				assert(FB_ALIOTH_COPY_SIZE + FB_ALIOTH_SLOTS * slot == (54u << 20));
+			}
 			assert(!fb_alioth_pieces(w, h, base, length - 1, slot, bytes, page));
 			assert(!fb_alioth_pieces(w, h, base, length, slot, bytes - page, page));
 			assert(!fb_alioth_pieces(w, h, base, length, slot, slot + page, page));
@@ -412,16 +417,24 @@ static void
 test_swap_wait(void)
 {
 	const uint32_t ask = 0x80000000u;
-	assert(!fb_wait_enabled(0, true, true, true, 4, 1080, 2400));
-	assert(fb_wait_enabled(1, false, false, false, 0, 0, 0));
-	assert(fb_wait_enabled(2, true, true, true, 3, 1080, 2400));
-	assert(fb_wait_enabled(2, true, true, true, 4, 1080, 2400));
-	assert(!fb_wait_enabled(2, false, true, true, 4, 1080, 2400));
-	assert(!fb_wait_enabled(2, true, false, true, 4, 1080, 2400));
-	assert(!fb_wait_enabled(2, true, true, false, 4, 1080, 2400));
-	assert(!fb_wait_enabled(2, true, true, true, 2, 1080, 2400));
-	assert(!fb_wait_enabled(2, true, true, true, 4, 828, 1792));
-	assert(!fb_wait_enabled(2, true, true, true, 4, 1125, 2436));
+	/* Both the bare command line and the alioth preset omit the override.
+	 * The enlarged and downscaled sizes still answer immediately at 120 Hz. */
+	static const unsigned sizes[][2] = {
+		{1080, 2400}, {828, 1792}, {1125, 2436}, {1080, 2436}, {1125, 2400}
+	};
+	assert(FB_WAIT_DEFAULT == 2);
+	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+		for (unsigned flags = 0; flags < 8; ++flags) {
+			const bool alioth = flags & 1, fast = flags & 2, direct = flags & 4;
+			for (unsigned slots = 0; slots <= FB_ALIOTH_SLOTS; ++slots) {
+				const unsigned w = sizes[i][0], h = sizes[i][1];
+				const bool active = i == 0 && flags == 7 && slots >= 3;
+				assert(fb_wait_enabled(FB_WAIT_DEFAULT, alioth, fast, direct, slots, w, h) == active);
+				assert(!fb_wait_enabled(0, alioth, fast, direct, slots, w, h));
+				assert(fb_wait_enabled(1, alioth, fast, direct, slots, w, h));
+			}
+		}
+	}
 	assert(fb_swap_answer(8, 0, ask, 0, 0) == FB_SWAP_DONE);
 	assert(fb_swap_answer(8, 8, ask|1, 0, 0) == FB_SWAP_DONE);
 	assert(fb_swap_answer(8, 8, ask, 0, 200000) == FB_SWAP_BUSY);
