@@ -1615,6 +1615,22 @@ void arcturus_engine_cb_set_profile(arcturus_engine_cb* cb, int on) {
     cb->cb->setProfile(on != 0);
 }
 
+void arcturus_engine_cb_set_perf_counters(arcturus_engine_cb* cb) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb] { cb->cb->setPerfCounters(); });
+    cb->cb->setPerfCounters();
+}
+
+int arcturus_engine_cb_perf_counters(arcturus_engine_cb* cb, char* out, unsigned cap) {
+    syncOne(cb);
+    const std::vector<uint64_t> v = cb->cb->perfCounters();
+    if (v.empty() || out == nullptr || cap == 0) return 0;
+    int n = snprintf(out, cap, "us=%.2f", cb->cb->perfMicroseconds());
+    for (size_t i = 0; i < v.size() && n > 0 && unsigned(n) < cap; i++) {
+        n += snprintf(out + n, cap - unsigned(n), " %s=%llu", CommandBuffer::kPerfCounters[i].name, (unsigned long long)v[i]);
+    }
+    return n > 0 && unsigned(n) < cap ? n : 0;
+}
+
 int arcturus_engine_cb_pass_time(arcturus_engine_cb* cb, unsigned i, unsigned* kind, unsigned* width, unsigned* height, unsigned* draws, double* us) {
     syncOne(cb);
     const std::vector<CommandBuffer::PassTime> t = cb->cb->passTimes();

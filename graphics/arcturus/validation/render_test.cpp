@@ -8240,6 +8240,36 @@ TEST(a_pass_in_tiles_sets_rb_render_cntl_as_the_chip_takes_it) {
     }
 }
 
+// setPerfCounters: every select once and each counter read twice, the draws the same; without it not a word more.
+TEST(perf_counters_bracket_the_buffer_and_cost_nothing_when_off) {
+    size_t words[2] = {};
+    for (int k = 0; k < 2; k++) {
+        Rig r;
+        auto t = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        auto cb = r.queue->commandBuffer();
+        cb->setProfile(true);
+        if (k == 1) cb->setPerfCounters();
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}, render::Options{}));
+        words[k] = cb->streamWords();
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().draws, 1u);
+        CHECK_EQ(cb->perfCounters().size(), k == 1 ? size_t(CommandBuffer::kNumPerfCounters) : size_t(0));
+    }
+    // two waits of one word, a select of two words and a read of four for each counter, before the first draw
+    CHECK_EQ(words[1], words[0] + 2 + 6 * CommandBuffer::kNumPerfCounters);
+    for (uint32_t i = 0; i < CommandBuffer::kNumPerfCounters; i++) {
+        for (uint32_t j = i + 1; j < CommandBuffer::kNumPerfCounters; j++) {
+            CHECK(CommandBuffer::kPerfCounters[i].select != CommandBuffer::kPerfCounters[j].select);
+            CHECK(CommandBuffer::kPerfCounters[i].value != CommandBuffer::kPerfCounters[j].value);
+        }
+    }
+}
+
 // sync_prog (CommandBuffer::setSyncProg): a wait for idle before a pass's first draw and before each draw whose
 // programs are not the draw before's -- three draws of two programs, A B B, are two waits, one word each, more than
 // without --, on by default on the A650 alone. The fake runs all three either way.

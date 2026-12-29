@@ -640,6 +640,79 @@ void CommandBuffer::stamp(uint32_t slot) {
     use(*profileStamps_, true);
 }
 
+// name, select register, value register (a pair), countable: registers/adreno/a6xx.xml, perfcntrs/fd6_perfcntr.c. CP's
+// first select stays the kernel's (PERF_CP_ALWAYS_COUNT), as there.
+const CommandBuffer::PerfCounter CommandBuffer::kPerfCounters[] = {
+    {"cyc", 0x08d1, 0x0402, 0},          // PERF_CP_ALWAYS_COUNT
+    {"sp", 0xae10, 0x04a6, 0},           // PERF_SP_BUSY_CYCLES
+    {"spalu", 0xae11, 0x04a8, 1},        // PERF_SP_ALU_WORKING_CYCLES
+    {"sp<tp", 0xae12, 0x04aa, 4},        // PERF_SP_STALL_CYCLES_TP
+    {"sp<rb", 0xae13, 0x04ac, 6},        // PERF_SP_STALL_CYCLES_RB
+    {"spidle", 0xae14, 0x04ae, 7},       // PERF_SP_NON_EXECUTION_CYCLES
+    {"fsw", 0xae15, 0x04b0, 10},         // PERF_SP_FS_STAGE_WAVE_CYCLES
+    {"fsws", 0xae16, 0x04b2, 11},        // PERF_SP_FS_STAGE_WAVE_SAMPLES
+    {"full", 0xae17, 0x04b4, 40},        // PERF_SP_FS_STAGE_FULL_ALU_INSTRUCTIONS
+    {"half", 0xae18, 0x04b6, 41},        // PERF_SP_FS_STAGE_HALF_ALU_INSTRUCTIONS
+    {"tp", 0xb610, 0x048e, 0},           // PERF_TP_BUSY_CYCLES
+    {"rb", 0x8e10, 0x04d6, 0},           // PERF_RB_BUSY_CYCLES
+    {"rb<sp", 0x8e11, 0x04d8, 5},        // PERF_RB_STARVE_CYCLES_SP
+    {"rb<ccu", 0x8e12, 0x04da, 44},      // PERF_RB_STALL_CYCLES_CCU
+    {"blend", 0x8e13, 0x04dc, 20},       // PERF_RB_BLENDED_FXP_COMPONENTS
+    {"ccu", 0x8e18, 0x045c, 0},          // PERF_CCU_BUSY_CYCLES
+    {"ccu<rb", 0x8e19, 0x045e, 2},       // PERF_CCU_STALL_CYCLES_RB_COLOR_RETURN
+    {"gmrd", 0x8e1a, 0x0460, 9},         // PERF_CCU_GMEM_READ
+    {"gmwr", 0x8e1b, 0x0462, 10},        // PERF_CCU_GMEM_WRITE
+    {"ras", 0x8614, 0x046e, 0},          // PERF_RAS_BUSY_CYCLES
+    {"8x4", 0x8615, 0x0470, 5},          // PERF_RAS_8X4_TILES
+    {"hlsq", 0xbe10, 0x0444, 0},         // PERF_HLSQ_BUSY_CYCLES
+    {"hlsq<fs", 0xbe11, 0x0446, 3},      // PERF_HLSQ_STALL_CYCLES_SP_FS_STAGE
+    {"rdtp", 0x0e1c, 0x0476, 4},         // PERF_UCHE_VBIF_READ_BEATS_TP
+    {"rd0", 0x0e1d, 0x0478, 27},         // PERF_UCHE_VBIF_READ_BEATS_CH0
+    {"rd1", 0x0e1e, 0x047a, 28},         // PERF_UCHE_VBIF_READ_BEATS_CH1
+};
+const uint32_t CommandBuffer::kNumPerfCounters = sizeof(kPerfCounters) / sizeof(kPerfCounters[0]);
+
+void CommandBuffer::perfStamp(bool end) {
+    stream_.waitForIdle();
+    for (uint32_t i = 0; i < kNumPerfCounters; i++) {
+        const uint64_t at = perfStamps_->gpuAddress() + 8ull * (i + (end ? kNumPerfCounters : 0));
+        const uint32_t w[3] = {a6xx::CP_REG_TO_MEM_0_REG(kPerfCounters[i].value) | a6xx::CP_REG_TO_MEM_0_CNT(2) | a6xx::CP_REG_TO_MEM_0_64B,
+                               uint32_t(at), uint32_t(at >> 32)};
+        stream_.packet(a6xx::CP_REG_TO_MEM, w, 3);
+    }
+    use(*perfStamps_, true);
+}
+
+void CommandBuffer::setPerfCounters() {
+    if (perfStamps_ != nullptr || counts_.passes != 0) return;
+    if (!counterPair_) setProfile(true);
+    std::string why;
+    perfStamps_ = queue_.takeBuffer(16 * kNumPerfCounters, &why);
+    if (perfStamps_ == nullptr) return;
+    memset(perfStamps_->contents(), 0, 16 * kNumPerfCounters);
+    keep(perfStamps_);
+    stream_.waitForIdle();
+    for (uint32_t i = 0; i < kNumPerfCounters; i++) {
+        const uint32_t v = kPerfCounters[i].countable;
+        stream_.registers(kPerfCounters[i].select, &v, 1);
+    }
+    perfStamp(false);
+}
+
+std::vector<uint64_t> CommandBuffer::perfCounters() const {
+    std::vector<uint64_t> out;
+    if (status() != kCompleted || perfStamps_ == nullptr) return out;
+    const auto* t = static_cast<const uint64_t*>(perfStamps_->contents());
+    for (uint32_t i = 0; i < kNumPerfCounters; i++) out.push_back(t[i + kNumPerfCounters] - t[i]);
+    return out;
+}
+
+double CommandBuffer::perfMicroseconds() const {
+    if (status() != kCompleted || !counterPair_ || profileStamps_ == nullptr) return 0;
+    const auto* t = static_cast<const uint64_t*>(profileStamps_->contents()) + 2 * kMaxProfiled;
+    return double(t[1] - t[0]) / 19.2;
+}
+
 std::shared_ptr<Buffer> CommandQueue::vscBuffer(std::string* why) {
     std::lock_guard<std::mutex> g(lock_);
     if (vsc_ == nullptr) vsc_ = newBuffer(gpu_, render::vscBytes(), why);
@@ -1501,6 +1574,10 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     cb->stream_.waitForIdle();
     if (cb->counterPair_) {
         cb->stamp(2 * CommandBuffer::kMaxProfiled + 1);
+        cb->stream_.waitMemWrites();
+    }
+    if (cb->perfStamps_) {
+        cb->perfStamp(true);
         cb->stream_.waitMemWrites();
     }
     if (cost) cost->at[C::EndPass] = gpu_.transport().nowNs();

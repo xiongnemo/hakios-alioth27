@@ -740,6 +740,10 @@ void arcturus_engine_cb_skip_refused(arcturus_engine_cb *cb, int on);
  * completed, pass I's kind (0 draw, 1 copy, 2 clear, 3 dispatch), target size, draws and microseconds; the count of
  * passes timed is returned, -1 for an I past them (any pointer may be NULL) */
 void arcturus_engine_cb_set_profile(arcturus_engine_cb *cb, int on);
+/* the GPU's performance counters round CB (CommandBuffer::setPerfCounters, before anything is recorded, after
+ * set_profile) and, once it has completed, one line of text "us=T NAME=N ..." into OUT; its length, 0 when there is none */
+void arcturus_engine_cb_set_perf_counters(arcturus_engine_cb *cb);
+int arcturus_engine_cb_perf_counters(arcturus_engine_cb *cb, char *out, unsigned cap);
 void arcturus_engine_cb_enable_submit_cost(arcturus_engine_cb *cb);
 void arcturus_engine_cb_enable_window_cost(arcturus_engine_cb *cb, unsigned window);
 void arcturus_engine_cb_log_submit_cost(arcturus_engine_cb *cb, void (*emit)(const char *));

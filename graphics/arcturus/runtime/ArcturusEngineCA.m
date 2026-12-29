@@ -3656,7 +3656,13 @@ hm_boot_arg_value(const char *what, char *out, size_t outCap)
 	const char *at = NULL;
 	size_t prefixLen = 0;
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+	/* The test program alone (validation/arc-fetch): ARC_ARGS in its environment goes before the boot's arguments, so
+	 * that one boot tries a row of settings, each in a process of its own. */
+	const char *name = getprogname();
+	const char *own = name != NULL && strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
+	if (own != NULL && strlen(own) < sizeof(args) && strstr(own, what) != NULL) {
+		strlcpy(args, own, sizeof(args));
+	} else if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		return false;
 	}
 	if ((at = strstr(args, what)) != NULL) {
@@ -4140,6 +4146,24 @@ static bool
 hm_boot_arg_set(const char *what)
 {
 	return hm_boot_arg_value(what, NULL, 0);
+}
+
+/* boot-arg metal_perfctr=NAME: the GPU's performance counters round every command buffer of the program NAME, read with
+ * -arcturusPerf (a test program's: the counters are the whole GPU's). Off by default. */
+static bool
+hm_perfctr_on(void)
+{
+	static dispatch_once_t once;
+	static bool on;
+
+	dispatch_once(&once, ^{
+		char list[64] = "";
+		const char *name = getprogname();
+
+		on = name != NULL && *name && hm_boot_arg_value("metal_perfctr=", list, sizeof(list)) && strcmp(list, name) == 0;
+		if (on) hm_print("metal_perfctr: counters round every command buffer of %s\n", name);
+	});
+	return on;
 }
 
 /*
@@ -9549,6 +9573,7 @@ hm_touch_lat_on(void)
 			else if (hm_passlog.colour) arcturus_engine_cb_enable_colour_log(_cb, hm_passlog.width, hm_passlog.height);
 			else arcturus_engine_cb_enable_pass_log(_cb, hm_passlog.width, hm_passlog.height);
 		}
+		if (hm_perfctr_on()) arcturus_engine_cb_set_perf_counters(_cb);
 		/* The draw threshold selects passes only after GMEM has been enabled. */
 		const BOOL gmem = hm_gmem_on() && hm_fb_path != HM_FB_SYSMEM;
 		const unsigned minDraws = hm_fb_path == HM_FB_GMEM ? 0u : hm_gmem_draws();
@@ -9726,6 +9751,12 @@ hm_touch_lat_on(void)
 		HM_ONCE("GPU time: command processor counter, 19.2 MHz\n");
 	}
 	return (double)t.start / 1e9;
+}
+- (NSString *)arcturusPerf
+{
+	char line[1024];
+
+	return arcturus_engine_cb_perf_counters(_cb, line, sizeof(line)) > 0 ? @(line) : nil;
 }
 - (CFTimeInterval)GPUEndTime      { return (double)arcturus_engine_cb_device_times(_cb).end / 1e9; }
 

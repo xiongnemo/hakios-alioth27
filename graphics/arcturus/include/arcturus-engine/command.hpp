@@ -246,6 +246,16 @@ public:
     struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; uint32_t converted = 0, over = 0; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
     static constexpr uint32_t kMaxProfiled = 64;
     void setProfile(bool on);
+    // The chip's own performance counters (RBBM_PERFCTR_*, the selects and countables of Mesa's fd6_perfcntr.c) round the
+    // whole buffer: which units worked and which waited for which, what a time alone does not tell. Asked for before
+    // anything is recorded, after setProfile. The selects are the GPU's, not the process's: for a test program that has
+    // the GPU to itself (metal_perfctr=NAME), never on by default.
+    struct PerfCounter { const char* name; uint16_t select, value; uint8_t countable; };
+    static const PerfCounter kPerfCounters[];
+    static const uint32_t kNumPerfCounters;
+    void setPerfCounters();
+    std::vector<uint64_t> perfCounters() const;   // each one's count over the buffer; empty before completion or if off
+    double perfMicroseconds() const;              // the buffer's own time by the always-on counter, 0 without a pair
     // gpu_cost_at. Keep the synchronous submit path free of logging and new
     // synchronization. Fence publication transfers these samples to completion.
     struct SubmitCost {
@@ -455,6 +465,8 @@ private:
     bool profile_ = false;
     std::unique_ptr<SubmitCost> cost_;
     bool counterPair_ = false;   // two additional slots bracket the entire stream, including unprofiled work
+    std::shared_ptr<Buffer> perfStamps_;   // (setPerfCounters: each counter before, then each after)
+    void perfStamp(bool end);
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
     struct PassDraw {
         uint32_t pass, index, fsWords, vertices, width, height;
