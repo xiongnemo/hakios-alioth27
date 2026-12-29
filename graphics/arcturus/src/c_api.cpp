@@ -148,6 +148,11 @@ struct arcturus_engine_device {
     bool apple3 = false;
     bool xrConvert = false;
     bool msStencilLinear = false;
+    // A private queue never waits behind an uncommitted client encoder.
+    // Release it and any quarantined buffers before the GPU.
+    std::mutex astcLock;
+    std::shared_ptr<Buffer> astcStoppedSrc, astcStoppedDst;
+    std::shared_ptr<CommandQueue> astcQueue;
 };
 
 void arcturus_engine_device_set_xr(arcturus_engine_device* d, int enabled) {
@@ -1113,6 +1118,64 @@ static arcturus_engine_texture* newHostAstc(arcturus_engine_device* d, void* mem
     result->texture = std::move(t);
     if (released) result->texture->buffer()->setReleased([released, context] { released(context); });
     return result;
+}
+
+// A 4320-byte row cannot be sampled directly. Copy pairs of alternate
+// block rows into the native BO. Treat four bytes as one raw RGBA texel.
+// Every base and stride is a multiple of 64, even for the odd rows whose
+// first texel is 32 bytes into the source view.
+int arcturus_engine_texture_repack_astc(arcturus_engine_device* d, arcturus_engine_texture* t,
+                                        void* memory, uint64_t length) {
+    auto fallback = [](const char* reason) { failed(reason); return 0; };
+    constexpr unsigned tight = 4320, pitch = 5120, rows = 600;
+    if (a6xx::kChipId != 0x06050002u || !d || !t || !t->texture || !memory ||
+        length != 2605056 || (uintptr_t(memory) & 16383) || uintptr_t(memory) > UINTPTR_MAX - length)
+        return fallback("source-layout");
+    const auto& dst = *t->texture;
+    if (dst.type() != TextureType::k2D || dst.format() != PixelFormat::kASTC_4x4_LDR ||
+        dst.width() != 1080 || dst.height() != 2400 || dst.samples() != 1 || dst.levels() != 1 ||
+        dst.usage() != kTextureUsageRead || dst.compressed() || dst.staging() || dst.surface() ||
+        dst.overBufferRows() || dst.buffer()->bo().host() || dst.level(0).pitch != pitch ||
+        dst.levelAddress(0) != dst.buffer()->gpuAddress() || dst.buffer()->length() < pitch*rows)
+        return fallback("target-layout");
+
+    std::lock_guard<std::mutex> lock(d->astcLock);
+    if (d->astcStoppedSrc) { failed("queue-stopped"); return -1; }
+    std::string why;
+    // The payload ends mid-page. Request GPU read-only pinning, never
+    // import the allocator's tail as writable storage.
+    auto src = hostBuffer(*d->gpu, memory, tight*rows, &why, true);
+    if (!src || !src->bo().readOnlyHost()) return fallback("readonly-pin");
+    if (!src->bo().sameDevice(dst.buffer()->bo())) return fallback("device");
+    if (!d->astcQueue) d->astcQueue = CommandQueue::make(*d->gpu, &why);
+    if (!d->astcQueue) return fallback("queue");
+    auto cb = d->astcQueue->commandBuffer();
+    if (!cb) return fallback("command-buffer");
+    for (unsigned parity = 0; parity < 2; ++parity) {
+        const unsigned x = parity * 8;
+        TextureDesc v;
+        v.format = PixelFormat::kRGBA8Unorm;
+        v.height = rows/2;
+        v.width = tight/4 + x;
+        auto in = Texture::overBuffer(src, parity * (tight - 32), tight*2, v, &why);
+        v.width = tight/4;
+        v.usage = kTextureUsageWrite;
+        auto out = Texture::overBuffer(dst.buffer(), parity * pitch, pitch*2, v, &why);
+        if (!in || !out) return fallback("row-view");
+        if (!cb->blit(*in, 0, {x, 0, v.width, v.height}, *out, 0, {0, 0, v.width, v.height}, false))
+            return fallback("encode");
+    }
+    if (cb->counts().copies != 2 || cb->skipped()) return fallback("incomplete");
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() == CommandBuffer::kCompleted) return 1;
+    if (!cb->fenceNumber()) return fallback("submit");
+    // A failed wait can still have a writer. Never fall through to CPU
+    // replaceRegion on that BO, recycle it, or publish a partial texture.
+    d->astcStoppedSrc = std::move(src);
+    d->astcStoppedDst = dst.buffer();
+    failed("gpu-wait");
+    return -1;
 }
 
 arcturus_engine_texture* arcturus_engine_texture_new_host_astc(arcturus_engine_device* d, void* memory, uint64_t length,
@@ -3334,6 +3397,10 @@ int64_t arcturus_engine_cb_gpu_nanoseconds(arcturus_engine_cb* cb) {
 }
 
 }  // extern "C"
+
+arcturus_engine_device* arcturus::engine::openFakeDevice(std::unique_ptr<FakeGpu> model) {
+    return deviceOn(std::move(model));
+}
 
 arcturus_engine_device* arcturus::engine::openFakeDevice(FakeGpu*& inspector) {
     auto gpu = std::make_unique<FakeGpu>(true);

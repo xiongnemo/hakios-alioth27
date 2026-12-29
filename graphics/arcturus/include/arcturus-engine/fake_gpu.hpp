@@ -90,6 +90,7 @@ namespace arcturus::engine {
 class FakeGpu;
 // The returned device owns the packet inspector until arcturus_engine_close.
 arcturus_engine_device* openFakeDevice(FakeGpu*& inspector);
+arcturus_engine_device* openFakeDevice(std::unique_ptr<FakeGpu> model);
 
 class FakeGpu : public Transport {
 public:

@@ -206,31 +206,29 @@ image has 4320 bytes per block row. Its page padding cannot supply the
 native 5120-byte pitch. Look for `metal-astc: mapped` or the reason in
 `metal-nocopy-tex: fallback`. No change to the file layout or watermark.
 
-A separate sampler trial, `metal_astc_tight=NAME`, accepts exactly one
-process name. It defaults off and rejects `=1`. It also enables copy
-logging for the selected process. Both `metal_nocopy_tex=0` and
-`metal_host_astc=0` veto the trial. The trial accepts only the shared,
-sample-only 1080 by 2400 ASTC 4x4 LDR plane with 600 packed block rows
-and one level. The texture unit gets a linear pitch of 4320 bytes over
-the caller's page-aligned 2,605,056 bytes. An ordinary allocation still
-has 5120-byte rows. The host tests cannot prove the sampler honours a
-pitch that is 32 modulo 64.
+The A650 misreads tight 4320-byte ASTC rows. The guarded negative
+control `metal_astc_tight=astc_probe` remains probe-only. The compositor
+cannot opt into this pitch.
 
-First include `ASTC_PROBE=1` in the small image build. Add
-`gpu=1 metal=1 metal_procs=astc_probe metal_astc_tight=astc_probe gpu_smmu_watch=1`
-to a RAM run and execute `/hakios/bin/astc_probe` once from the job list.
-This process alone requires 3,080,192 bytes, enough even for native pitch.
-It changes the caller's blocks after import and samples every block twice.
-Require `tight mapped` with `guarded=1`, `blocks=162000 passes=2 bad=0`,
-`probe exit=0` and clean GPU fault counters through shutdown. A missing
-result or a copy is inconclusive. Stop on a mismatch or fault.
+The separate `metal_astc_repack=astc_probe` experiment uses two raw 2D
+copies into ordinary 5120-byte rows. A single submission covers even
+and odd rows, waits for completion, and preserves the snapshot semantics
+of the CPU fallback. It accepts a single-sample, one-level, shared,
+sample-only 1080 by 2400 ASTC 4x4 LDR image in a 16 KiB-aligned
+2,605,056-byte allocation. It defaults off. A global 1, `gpu_cached=1`,
+`metal_host_astc=0`, `metal_nocopy_tex=0` and the tight trial veto it.
 
-Only after that control, compare a compositor run with and without
-`metal_astc_tight=backboardd`. Keep `metal_host_astc=backboardd` and
-`metal_copy_log=backboardd` on both. Compare `metal-astc: tight mapped`
-sequences with the missing `metal-copy:` entries of 2,592,000 bytes
-each. A rejected import keeps the old copy route and logs the reason.
-Check colours, edges and motion against the control.
+Include `ASTC_PROBE=1` in the small RAM image and select
+`gpu=1 metal=1 metal_procs=astc_probe metal_astc_repack=astc_probe gpu_smmu_watch=1`.
+Execute `/hakios/bin/astc_probe repack` once.
+Require two `metal-astc: path=gpu` rows with `blits=2`, then `raw_bad=0 bad=0`,
+exit 0 and clean SMMU checks through shutdown. CPU fallback invalidates
+the trial. Stop on a fault, timeout, STOP line or mismatch.
+Only after this probe, compare `metal_astc_repack=backboardd` with the
+unchanged CPU route. Each `metal-astc: path=` line includes the reason,
+payload, pitches, sequence and elapsed microseconds including any queue
+wait. The GPU still moves the payload. Compare end-to-end costs and
+verify image quality before considering any change to the default.
 
 `metal_copy_log=NAME` or `=1` logs sizes of individual buffer promotions,
 fallback uploads and CPU surface shadows. It defaults off. Use short runs

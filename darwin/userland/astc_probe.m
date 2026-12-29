@@ -1,5 +1,5 @@
-/* A650 sampler trial. Run only in a RAM image, before enabling tight rows in
- * a compositor. Every block, including the guard pages, is valid ASTC LDR. */
+/* A650 sampler diagnostics. The guarded negative control maps the source.
+ * "repack" instead imports a fresh snapshot for each pattern. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <stdint.h>
@@ -22,9 +22,9 @@ pattern(unsigned i)
 }
 
 static void
-fill(uint16_t *ptr, unsigned flip)
+fill(uint16_t *ptr, unsigned flip, unsigned size)
 {
-	for (unsigned i = 0; i < bytes / 16; ++i, ptr += 8) {
+	for (unsigned i = 0; i < size / 16; ++i, ptr += 8) {
 		const unsigned c = i < blocks ? pattern(i) ^ flip : 0;
 		ptr[0] = 0xfdfc; /* constant-colour LDR block, all extents 0x1fff */
 		ptr[1] = ptr[2] = ptr[3] = ptr[7] = 0xffff;
@@ -33,7 +33,7 @@ fill(uint16_t *ptr, unsigned flip)
 }
 
 static int
-probe(void)
+probe(int repack)
 {
 	id<MTLDevice, AstcImport> dev = (id)MTLCreateSystemDefaultDevice();
 	if (![dev respondsToSelector:@selector(newTextureWithBytesNoCopy:length:descriptor:deallocator:)]) return 1;
@@ -57,22 +57,34 @@ probe(void)
 	    width:1080 height:2400 mipmapped:NO];
 	desc.storageMode = MTLStorageModeShared;
 	desc.usage = MTLTextureUsageShaderRead;
+	const unsigned size = repack ? (blocks * 16 + 16383) & ~16383u : bytes;
+	__attribute__((objc_precise_lifetime)) NSData *owner = nil;
 	void *data = NULL;
-	if (posix_memalign(&data, 16384, bytes)) return 4;
-	/* The probe and the callback retain the same allocation, including on
-	 * the fallback path. Nothing releases storage while a sample is pending. */
-	__attribute__((objc_precise_lifetime)) NSData *owner = [[NSData alloc] initWithBytesNoCopy:data length:bytes freeWhenDone:YES];
-	if (!owner) return 4;
-	fill(data, 7);
-	id<MTLTexture> texture = [dev newTextureWithBytesNoCopy:data length:bytes descriptor:desc
-	    deallocator:^(void *p, NSUInteger n) { (void)p; (void)n; (void)owner; }];
-	if (!texture) return 5;
-
-	/* Change the caller's bytes after import to detect a snapshot. */
-	unsigned bad = 0;
+	id<MTLTexture> texture = nil;
+	unsigned bad = 0, rawBad = 0;
 	for (unsigned pass = 0; pass < 2; ++pass) {
 		unsigned flip = pass ? 7 : 0;
-		fill(data, flip);
+		if (!pass || repack) {
+			if (posix_memalign(&data, 16384, size)) return 4;
+			owner = [[NSData alloc] initWithBytesNoCopy:data length:size freeWhenDone:YES];
+			if (!owner) return 4;
+			fill(data, repack ? flip : 7, size);
+			texture = [dev newTextureWithBytesNoCopy:data length:size descriptor:desc
+			    deallocator:^(void *p, NSUInteger n) { (void)p; (void)n; (void)owner; }];
+			if (!texture) return 5;
+		}
+		if (repack) {
+			/* Check every byte, not just the three bits observed by the shader. */
+			uint8_t *raw = malloc(blocks * 16);
+			if (!raw) return 9;
+			memset(raw, 0x5a, blocks * 16);
+			[texture getBytes:raw bytesPerRow:4320 fromRegion:MTLRegionMake2D(0, 0, 1080, 2400) mipmapLevel:0];
+			for (unsigned i = 0; i < blocks * 16; i++) rawBad += raw[i] != ((const uint8_t *)data)[i];
+			free(raw);
+		} else {
+			/* Only the old direct-mapping probe mutates bytes after import. */
+			fill(data, flip, size);
+		}
 		memset(output.contents, 0xff, output.length);
 		id<MTLCommandBuffer> cmd = [queue commandBuffer];
 		id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
@@ -88,15 +100,19 @@ probe(void)
 		const uint32_t *result = output.contents;
 		for (unsigned i = 0; i < blocks; ++i) bad += result[i] != (8 | (pattern(i) ^ flip));
 	}
-	fprintf(stderr, "metal-astc: probe guarded=%u blocks=%u passes=2 bad=%u\n", bytes, blocks, bad);
-	return bad ? 8 : 0;
+	if (repack)
+		fprintf(stderr, "metal-astc: repack probe bytes=%u blocks=%u passes=2 raw_bad=%u bad=%u\n", size, blocks, rawBad, bad);
+	else
+		fprintf(stderr, "metal-astc: probe guarded=%u blocks=%u passes=2 bad=%u\n", bytes, blocks, bad);
+	return bad || rawBad ? 8 : 0;
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
 	@autoreleasepool {
-		int rc = probe();
+		int repack = argc == 2 && !strcmp(argv[1], "repack");
+		int rc = argc == 1 || repack ? probe(repack) : 10;
 		fprintf(stderr, "metal-astc: probe exit=%d\n", rc);
 		return rc;
 	}

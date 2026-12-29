@@ -261,6 +261,10 @@ arcturus_engine_texture *arcturus_engine_texture_new_host_astc(arcturus_engine_d
 arcturus_engine_texture *arcturus_engine_texture_new_host_astc_tight(arcturus_engine_device *device, void *memory, uint64_t length,
     unsigned pixel_format, unsigned width, unsigned height, unsigned usage, void (*released)(void *context), void *context, int guarded);
 int arcturus_engine_texture_is_host(arcturus_engine_texture *texture);
+/* Fresh, unpublished native texture only. Synchronous snapshot, two raw
+ * 2D blits. 1 done, 0 safe CPU fallback, -1 discard and stop (GPU fault). */
+int arcturus_engine_texture_repack_astc(arcturus_engine_device *device, arcturus_engine_texture *texture,
+    void *memory, uint64_t length);
 /* -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a texture over BUFFER's bytes from OFFSET, BYTES_PER_ROW apart
  * (the same memory). NULL with the reason: a pitch or start that is not a multiple of 64 bytes, a pitch past the
  * descriptor's field (4 MiB less 64 bytes), rows past the buffer, a format, type or level count a buffer does not take. */
