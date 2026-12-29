@@ -4880,6 +4880,28 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
             if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
         }
+        if (cost_ && (needs & 6u) != 0) {
+            const uint32_t writes = render::drawnAttachments(program, pass) & ~open_->plan.dead;
+            uint32_t reads = 0;
+            for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
+                if (program.fs.k.textures[i].fbTarget != 0) reads |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
+            }
+            for (uint32_t i = 0; i < 2; i++) {
+                for (uint32_t k = 0; k < 2; k++) {
+                    if ((((k ? reads : writes) >> (i + 1)) & 1) == 0) continue;
+                    Span& span = open_->spans[i][k];
+                    if (span.count++ == 0) span.first = open_->draws;
+                    span.last = open_->draws;
+                }
+            }
+            uint32_t w[4];
+            if (((writes | reads) & 6u) != 0 && render::drawArea(pass, d, w)) {
+                open_->wide[0] = std::min(open_->wide[0], w[0]);
+                open_->wide[1] = std::min(open_->wide[1], w[1]);
+                open_->wide[2] = std::max(open_->wide[2], w[2]);
+                open_->wide[3] = std::max(open_->wide[3], w[3]);
+            }
+        }
     }
     // (a barrier as render::encodeInPass puts it: in tiles before the first fetch of a run of them, in sysmem before each)
     open_->barriers += program.fs.fbRead != 0 && (!open_->gmem || !afterFetch) ? 1 : 0;
@@ -5831,6 +5853,8 @@ void CommandBuffer::closePass(bool flushCache) {
                           open_->options.tailCcuFlush && !open_->options.tailRbDone && !open_->options.tailDepthFlush;
     if (cost_ && open_->tuneIdx < kMaxProfiled) {
         auto& m = cost_->passes[open_->tuneIdx];
+        std::memcpy(m.spans, open_->spans, sizeof m.spans);
+        std::memcpy(m.wide, open_->wide, sizeof m.wide);
         m.dead = open_->dead;
         m.known = open_->known;
         m.full = open_->full;

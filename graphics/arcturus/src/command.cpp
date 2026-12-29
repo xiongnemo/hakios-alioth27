@@ -1156,6 +1156,13 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                  m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
                  m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail, detail);
         emit(line);
+        if (p.width >= 512 && p.height >= 512 && (m.spans[0][0].count | m.spans[0][1].count | m.spans[1][0].count | m.spans[1][1].count)) {
+            const auto& c = m.spans;
+            snprintf(line, sizeof(line), "frP: att q=%u p=%zu d=%u t=%u c1w=%u-%u/%u c1r=%u-%u/%u c2w=%u-%u/%u c2r=%u-%u/%u at=%u,%u-%u,%u!", fence_, i, p.draws, p.tiles,
+                     c[0][0].first, c[0][0].last, c[0][0].count, c[0][1].first, c[0][1].last, c[0][1].count,
+                     c[1][0].first, c[1][0].last, c[1][0].count, c[1][1].first, c[1][1].last, c[1][1].count, m.wide[0], m.wide[1], m.wide[2], m.wide[3]);
+            emit(line);
+        }
         if (gmemSingle_ && p.kind == kPassDraw && p.width == 1080 && p.height == 2400 &&
             ((p.draws >= 8 && p.draws <= 11 && p.fetches == 1) || p.draws >= 60)) {
             snprintf(line, sizeof(line), "frP: rt q=%u p=%zu ubwc=%u surf=%u host=%u half_out=%u prefix=%x!",

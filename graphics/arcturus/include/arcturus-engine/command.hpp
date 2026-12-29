@@ -258,6 +258,7 @@ public:
     double perfMicroseconds() const;              // the buffer's own time by the always-on counter, 0 without a pair
     // gpu_cost_at. Keep the synchronous submit path free of logging and new
     // synchronization. Fence publication transfers these samples to completion.
+    struct Span { uint32_t first = 0, last = 0, count = 0; };   // a pass's draws of one kind: the first, the last, how many
     struct SubmitCost {
         enum Point { Start, Prepare, EndPass, SplitIB, GetBo, Copy, QueueLock, Faults, Pack, Call, Publish, Count };
         int64_t at[Count] = {};
@@ -282,6 +283,8 @@ public:
         struct Pass {
             uint64_t sampled = 0;
             uint32_t dead = 0, coverLoad = 0, known = 0, full = 0, veto = 0;
+            Span spans[2][2];               // OpenPass::spans, and the area of those draws
+            uint32_t wide[4] = {~0u, ~0u, 0, 0};
             uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
             uint32_t largestFS = 0, load = 0, store = 0;
             uint32_t blur = 0, downsample = 0, glass = 0;
@@ -660,6 +663,10 @@ private:
         // Offsets point just past the pass head, never into the preceding pass.
         size_t coverBegin = 0, coverSys = 0;
         uint32_t dead = 0, known = 0, full = 0, veto = 0;
+        // the draws that write [i][0] and read [i][1] attachment i + 1, the ones whose bins cut a pass into more tiles, and
+        // their area together (frP: att)
+        Span spans[2][2];
+        uint32_t wide[4] = {~0u, ~0u, 0, 0};
         bool coverUnsafe = false, overwrite = false;
         render::GmemPlan plan;
         // Only for the native grid trial. Draw tables are private, unsubmitted
