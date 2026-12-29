@@ -835,6 +835,38 @@ class SlpiImage(unittest.TestCase):
         build('invalid', False, SLPI_REGISTRY='2', SLPI_FW_DIR=str(self.src))
 
 
+    def test_mobileassetd_is_told_its_room(self):
+        # 2026-12-29: 330-480 MB of automatic assets fetched into a /private/var in RAM at every start, unless told otherwise.
+        import plistlib
+        script = (ROOT / 'darwin/userland/root26-darwin.sh').read_text()
+        section = script[script.index('# ASSET_ROOM_MB=N (100'):script.index('# The persona manifest.')]
+
+        def build(label, ok=True, **options):
+            target = self.base / label
+            (target / 'etc').mkdir(parents=True)
+            (target / 'etc/var.skel').write_text('')
+            env = dict(PATH=os.environ['PATH'], T=str(target))
+            env.update(options)
+            done = subprocess.run(['bash', '-ec', section], env=env, capture_output=True)
+            self.assertEqual(done.returncode == 0, ok, done.stderr)
+            return target
+
+        rels = ['root/Library/Preferences', 'mobile/Library/Preferences', 'preferences']
+        for label, options, told in (('default', {}, 100_000_000), ('more', {'ASSET_ROOM_MB': '250'}, 250_000_000)):
+            target = build(label, **options)
+            skel = (target / 'etc/var.skel').read_text().splitlines()
+            self.assertEqual(len(skel), 3)
+            for rel, line, (mode, owner) in zip(rels, skel, ((600, 0), (600, 501), (644, 0))):
+                path = f'{rel}/com.apple.MobileAsset.plist'
+                self.assertEqual(line, f'f\t{mode}\t{owner}\t{owner}\t/private/var/{path}\t/var/{path}')
+                with open(target / 'var' / path, 'rb') as f:
+                    self.assertEqual(plistlib.load(f), {'FakeAvailableSpaceInBytesForSpaceCheck': told})
+        target = build('none', ASSET_ROOM_MB='0')
+        self.assertEqual((target / 'etc/var.skel').read_text(), '')
+        self.assertFalse((target / 'var').exists())
+        build('words', False, ASSET_ROOM_MB='lots')
+
+
 
 class LinksOfTheImage(unittest.TestCase):
     """The IPSW's absolute links, which the extraction writes with this machine's path in front, as the phone has to read them."""

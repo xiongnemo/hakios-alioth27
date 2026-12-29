@@ -17,6 +17,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | --- | --- | --- |
 | Loader recognises the phone | `loader { }` | Works |
 | Boot to the home screen | | Works, from RAM; nothing is kept over a reboot |
+| RAM taken by iOS's automatic assets | `ASSET_ROOM_MB=` of `darwin/userland/root26-darwin.sh`: 100 unless given, `0` leaves it out | Works (2026-12-29): mobileassetd is told it has 100 MB of room, so the 330 to 480 MB it fetched over Wi-Fi at every start (Siri's language models the most) are no longer unpacked into RAM; the RAM file system after 9 minutes: 1230 MB untold, 608 MB told |
 | Buttons | `buttons-pmic` / `buttons=1` | Listed (written 2026-12-26), not yet run on the phone; the same PMIC peripherals as the POCO F4 |
 | Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Works (2026-12-26). `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes; `touch { coordinates }` are the panel's pixels |
 | CPU speeds, heat | `cpufreq-epss`, `thermal { }` / `cpufreq=1`, `thermal=2` | Works (2026-12-27): the big cores from 710 MHz, where the firmware leaves them, to 2419, the prime one from 844 to 2841; the same loop runs 3.4 times as fast and the lock screen is up by the screenshot at 61 s, 123 to 154 s before. 69 C at most in a ten-minute run, held back only while booting. By their load (`cpu_gov`, on by default) the animations were as smooth. `thermal=1` only reads |
