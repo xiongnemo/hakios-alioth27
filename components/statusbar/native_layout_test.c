@@ -3,6 +3,60 @@
 #include <math.h>
 #include <assert.h>
 #include <stdio.h>
+/* Simulate a competing initializer winning the first publication. */
+typedef long dispatch_once_t;
+static int rate_compete;
+static void
+dispatch_once_f(dispatch_once_t *once, void *ctx, void (*run)(void *))
+{
+	assert(!*once);
+	if (!rate_compete) run(ctx);
+	*once = -1;
+}
+#include "rate_policy.h"
+
+static void
+app_rate_test(void)
+{
+	const char *app = "/private/var/containers/Bundle/Application/id/Game.app/Game";
+	const char *ext = "/Applications/Example.app/PlugIns/Widget.appex/Widget";
+	assert(!rate_app_mode("", app, 0));
+	assert(!rate_app_mode("app_120=0", app, 0));
+	assert(!rate_app_mode("app_120=1 app_120=2", app, 0));
+	assert(!rate_app_mode("app_120=1", app, 1));
+	assert(!rate_app_mode("app_120=1", "/Foo.app/bin/helper", 0));
+	assert(!rate_app_mode("app_120=1", "/Foo.app/", 0));
+	assert(rate_app_mode("app_120=1", app, 0) == 1);
+	assert(rate_app_mode("app_120=2", ext, 0) == 2);
+	assert(!rate_scroll_mode("app_120=1", app, 0));
+	assert(!rate_scroll_mode("scroll_fixed=1 scroll_rate=1", app, 0));
+	assert(!rate_scroll_mode("scroll_fixed=1", "/usr/bin/worker", 0));
+	assert(rate_scroll_mode("scroll_fixed=1", app, 0) == 1);
+	assert(rate_scroll_mode("scroll_fixed=2", "/SpringBoard", 1) == 2);
+	assert(rate_apt(1, 1, 1) == 1 && rate_apt(0, -1, -1) == 0 && rate_apt(1, 0, 0) == -1);
+	assert(rate_contains(32, 16, 40, 8));
+	assert(!rate_contains(32, 16, 41, 8) && !rate_contains(32, 16, UINTPTR_MAX, 8));
+	uint8_t qc[] = {0x1f,0xba,0xcb,0x38,0xcb,0xcd,0x39,0xcd,0x8d,0x9a,0xd0,0x64,0x39,0x26,0x54,0xf7};
+	assert(rate_build(RATE_QC_BASE, qc) && !rate_build(RATE_UI_BASE, qc));
+	qc[15] ^= 1;
+	assert(!rate_build(RATE_QC_BASE, qc) && !rate_build(RATE_QC_BASE, NULL));
+	dispatch_once_t token = 0;
+	uint8_t value = 0;
+	struct rate_answer answer = {&token, &value};
+	assert(rate_read(answer) == -1 && !rate_prime(answer, 2, 1) && !token && !value);
+	assert(!rate_prime((struct rate_answer){&token, NULL}, 1, 1));
+	assert(rate_prime(answer, 1, 1) && rate_read(answer) == 1);
+	assert(!rate_prime(answer, 1, 0) && rate_read(answer) == 1);
+	token = 1;
+	assert(!rate_prime(answer, 1, 0) && rate_read(answer) == -1 && value == 1);
+	token = 0;
+	rate_compete = 1;
+	assert(!rate_prime(answer, 1, 0) && rate_read(answer) == 1);
+	token = rate_compete = 0;
+	assert(rate_prime(answer, 1, 0) && rate_read(answer) == 0);
+	puts("app and fixed rate PASS");
+}
+
 static void
 scroll_test(void)
 {
@@ -73,4 +127,5 @@ main(void)
 	assert(statusbar_layout(1, 1, 0, 1080, 2400, 2, 3) == KEEP_LAYOUT);
 	puts("statusbar native layout PASS");
 	scroll_test();
+	app_rate_test();
 }

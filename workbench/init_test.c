@@ -1167,6 +1167,31 @@ scenario_exec(void)
 }
 
 static void
+scenario_rate_companion(void)
+{
+	const char *oldbase = base, *oldline = boot_line;
+	char cfg[96] = "one app";
+	base = "/hakios";
+	boot_line = "app_120=1";
+	CHECK(rate_companion(cfg, 7, sizeof(cfg)) == 7, "without companion");
+	cc_model = 1; /* regular-file fixture */
+	CHECK(rate_companion(cfg, 7, 16) == 7 && !strcmp(cfg, "one app"), "no partial injection group");
+	boot_line = "scroll_rate=2 app_120=0";
+	CHECK(rate_companion(cfg, 7, sizeof(cfg)) == 7, "SR2 and default unchanged");
+	boot_line = "app_120=2";
+	long n = rate_companion(cfg, 7, sizeof(cfg));
+	CHECK(n > 7 && (size_t)n == strlen(cfg) && !strcmp(cfg + 7, "\n/hakios/lib/libhakios-rate.dylib @rate-apps"),
+	    "late applications get the observer");
+	boot_line = "scroll_fixed=1";
+	CHECK(rate_companion(cfg, 7, n + 1) == n, "exact fit for scroll trial");
+	base = "/other";
+	CHECK(rate_companion(cfg, 7, sizeof(cfg)) == 7, "different image root");
+	base = oldbase;
+	boot_line = oldline;
+	cc_model = 0;
+}
+
+static void
 scenario_cc_probe(void)
 {
 	const char *save = base;
@@ -1255,6 +1280,7 @@ main(void)
 	scenario_rtc_applied();
 	scenario_exec();
 	scenario_zero_record();
+	scenario_rate_companion();
 	scenario_cc_probe();
 
 	{
