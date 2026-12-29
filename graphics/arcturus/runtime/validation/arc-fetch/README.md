@@ -315,3 +315,30 @@ wait policy under test. If only the sparse MSAA target 0 fails outside
 the quad in both runs, repeat with 524288 added to metal_gmem_off (if
 absent, OR it into the existing mask). That forces tile loads and stores
 even in bins with no primitives. Keep the same full viewport throughout.
+
+## Fragment coordinates without the extra linear input
+
+ArcFetch --xy-check checks 1024x384 absolute pixel tags and fractional
+coordinates. Run each line in a separate process on an engine with the
+metal_frag_coord option. Leave every other setting unchanged.
+
+~~~sh
+/hakios/bin/ArcFetch --xy-check --args metal_fb=gmem:ArcFetch+metal_frag_coord=0
+/hakios/bin/ArcFetch --xy-check --args metal_fb=gmem:ArcFetch+metal_frag_coord=ArcFetch
+~~~
+
+Expect ten rows with tag_bad=0 and fraction_bad=0, PASS xy cases=10/10
+and exit 0 in each. Look for the metal-coord line only in the second
+process. Check that the GPU actually used tiles. Red, green and blue
+encode the pixel index. Alpha is 255 only when the fractional check
+succeeds before sample averaging.
+
+* xy_center checks pixel centres at 1x, 2x and 4x.
+* xy_linear adds a center_no_perspective control at each count. Varying
+  clip w makes incorrect perspective interpolation visible.
+* xy_sample uses the invoking sample ID to compare the fractional part
+  against get_sample_position at 2x and 4x. xy_z also reads the known
+  depth to keep the implicit linear input on the same sample path.
+
+Require the baseline to pass before attributing a failure to the option.
+The program leaves the image and all shader outputs on the device.
