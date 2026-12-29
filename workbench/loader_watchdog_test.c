@@ -221,7 +221,7 @@ static void
 wall_return(void)
 {
 	on(&k40);
-	CHECK(soc_wdt_on()==NULL && wall_request(WALL_RUN,900,1)==1);
+	CHECK(soc_wdt_on()==NULL && wall_request(WALL_RUN " charger_type=1",900,1)==1);
 	for (unsigned i=0;i<180;i++) {
 		wdt_pet();
 		pass(5000000);

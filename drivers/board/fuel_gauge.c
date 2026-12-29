@@ -5,6 +5,7 @@
  * on are read and handed to board/battery.c (hakios_battery_report()), which passes them on to Darwin's power source.
  *
  *   battery=1  starts it, on a board that lists the feature and has a fuel-gauge { }
+ *   charger_type=1   on alioth report the USB family from completed PM8150B APSD reads. No PD inference or charger writes.
  *   charger_look=1   on alioth with the fuel gauge, read SMB5 at the first poll, once a minute and on USB changes.
  *   alioth_wall=1   with charger observation enabled, replay up to 24 observations on plug and use the timed RAM return in the matching loader.
  *   power_rest=1   alioth reports existing gauge samples, CPU idle and GPU work and OPP time every 30 s.
@@ -221,11 +222,11 @@ rest_start(void)
  * qcom,qpnp-smb5 children chgr@1000, dcdc@1100, usb@1300 and misc@1600
  * are four different observer channels. No access to a write channel, ADC
  * request, gauge memory window, interrupt latch or external I2C device.
- * Keep the five-second sample rate and the states passed to Darwin intact.
+ * Only charger_type adds a field to what the gauge reports to Darwin.
  */
 static struct {
-	bool enabled;
-	int dcdc, misc, usb;
+	bool enabled, report_type;
+	int dcdc, misc, usb, last_type, last_port;
 } look;
 
 /* Keep only the observation fields while unplugged from the host. The live
@@ -245,8 +246,12 @@ charger_look_start(void)
 
 	if (!b || strcmp(b->name, "alioth") || strcmp(b->soc, "sm8250") ||
 	    b->fuel_gauge.charge != 0x240 || b->fuel_gauge.info != 0x241 ||
-	    b->fuel_gauge.charger != 0x210 || b->fuel_gauge.usb != 0x213 ||
-	    !PE_parse_boot_argn("charger_look", &enabled, sizeof(enabled)) || enabled != 1)
+	    b->fuel_gauge.charger != 0x210 || b->fuel_gauge.usb != 0x213)
+		return;
+	uint32_t type = 0;
+	look.report_type = PE_parse_boot_argn("charger_type", &type, sizeof(type)) && type == 1;
+	look.last_type = look.last_port = -1;
+	if (!PE_parse_boot_argn("charger_look", &enabled, sizeof(enabled)) || enabled != 1)
 		return;
 	look.dcdc = hakios_spmi_find(&arb, 0x211, NULL);
 	look.misc = hakios_spmi_find(&arb, 0x216, NULL);
@@ -266,22 +271,44 @@ charger_byte(int channel, uint8_t reg)
 /* SMB5 APSD_RESULT_STATUS and APSD_STATUS, as in the sm8250 Linux
  * drivers/power/supply/qcom/smb5-reg.h and smb5-lib.c. The APSD result
  * alone does not establish PD, a QC3.5 authentication or a negotiated rate. */
-static const char *
+struct charger_detection {
+	int status, result;
+};
+
+static struct charger_detection
+charger_detect(int usb)
+{
+	uint8_t pair[2];
+	if (usb == 1 && !fg_read(usb_channel, 0x07, pair, 2))
+		return (struct charger_detection){ pair[0], pair[1] };
+	return (struct charger_detection){ -1, -1 };
+}
+
+/* USB types are POWER_SUPPLY_USB_TYPE_* as consumed by BoardBattery.cpp.
+ * Preserve the QC diagnostic, but a QC flag alone cannot establish DCP.
+ * Neither APSD nor AICL tells us a PD contract or actual input current. */
+struct charger_port {
+	const char *name;
+	int usb_type;
+};
+
+static struct charger_port
 charger_source(int usb, int status, int result)
 {
-	if (usb == 0) return "none";
-	if (usb < 0 || status < 0 || result < 0) return "unknown";
-	if (!(status & 1)) return "pending";
+	if (usb == 0) return (struct charger_port){ "none", 0 };
+	if (usb < 0 || status < 0 || result < 0) return (struct charger_port){ "unknown", 0 };
+	if (!(status & 1)) return (struct charger_port){ "pending", 0 };
 	result &= 0x7f;
-	if (result == 0x48) return "HVDCP3";
-	if ((status & 2) || result == 0x28) return "HVDCP2";
+	if (result == 0x48) return (struct charger_port){ "HVDCP3", 2 };
+	if ((status & 2) || result == 0x28)
+		return (struct charger_port){ "HVDCP2", (result == 8 || result == 0x28) ? 2 : 0 };
 	switch (result) {
-	case 1: return "SDP";
-	case 2: return "OCP";
-	case 4: return "CDP";
-	case 8: return "DCP";
-	case 16: return "FLOAT";
-	default: return "unknown";
+	case 1: return (struct charger_port){ "SDP", 1 };
+	case 2: return (struct charger_port){ "OCP", 0 };
+	case 4: return (struct charger_port){ "CDP", 3 };
+	case 8: return (struct charger_port){ "DCP", 2 };
+	case 16: return (struct charger_port){ "FLOAT", 0 };
+	default: return (struct charger_port){ "unknown", 0 };
 	}
 }
 
@@ -294,12 +321,14 @@ charger_ma(int reg, int limit)
 }
 
 static void
-charger_observe(int usb, const struct hakios_battery_state *sample, bool current_valid)
+charger_observe(int usb, const struct hakios_battery_state *sample, bool current_valid,
+    const struct charger_detection *d, bool type_changed)
 {
 	const char *event = NULL;
 	if (reads == 1) event = "first";
 	else if (usb >= 0 && usb != look.usb)
 		event = look.usb < 0 ? "known" : usb ? "plug" : "unplug";
+	else if (type_changed) event = "type";
 	else if ((reads - 1) % FG_LINE_EVERY == 0) event = "minute";
 	if (wall_history.enabled && usb == 1 && look.usb == 0) {
 		for (unsigned n = wall_history.count; n; n--)
@@ -311,13 +340,9 @@ charger_observe(int usb, const struct hakios_battery_state *sample, bool current
 	/* A disconnect can leave the old results latched. Keep configuration
 	 * separate from the AICL result and label the measured battery current
 	 * with its own sign convention (positive into the cell). */
-	uint8_t pair[2];
-	int apsd = -1, result = -1, done = -1, settled = -1, ceiling = -1;
+	struct charger_detection det = d ? *d : charger_detect(usb);
+	int apsd = det.status, result = det.result, done = -1, settled = -1, ceiling = -1;
 	if (usb == 1) {
-		if (!fg_read(usb_channel, 0x07, pair, 2)) {
-			apsd = pair[0];
-			result = pair[1];
-		}
 		int stat = charger_byte(look.dcdc, 0x0a);
 		if (stat >= 0) done = stat & 1;
 		if (done == 1) settled = charger_ma(charger_byte(look.dcdc, 0x08), 5000);
@@ -330,18 +355,19 @@ charger_observe(int usb, const struct hakios_battery_state *sample, bool current
 	int batt = charger_byte(charger_channel, 0x0d);
 	uint8_t temp[4];
 	bool thermal = !fg_read(look.misc, 0x07, temp, sizeof(temp));
-	char ua[16] = "na";
+	char ua[16] = "na", type_note[40] = "";
+	if (look.report_type) snprintf(type_note, sizeof(type_note), " usb_type=%d pd=unknown", sample ? sample->usb_type : -1);
 	if (sample && current_valid) snprintf(ua, sizeof(ua), "%d", sample->current_ua);
 
 	if (wall_history.enabled) {
 		char *slot = wall_history.lines[wall_history.next];
 		int n = snprintf(slot, sizeof(wall_history.lines[0]),
 		    "poll=%u usb=%d pct=%d status=%d apsd=%s cfg/max/done/ma=%d/%d/%d/%d fcc=%d ua=%s mv=%d "
-		    "temp_bits=%d/%d/%d/%d/%d end", reads, usb, sample ? sample->percent_hundredths / 100 : -1,
-		    sample ? sample->status : -1, charger_source(usb, apsd, result), icl, ceiling, done, settled, fcc, ua,
+		    "temp_bits=%d/%d/%d/%d/%d%s end", reads, usb, sample ? sample->percent_hundredths / 100 : -1,
+		    sample ? sample->status : -1, charger_source(usb, apsd, result).name, icl, ceiling, done, settled, fcc, ua,
 		    sample && sample->voltage_uv > 0 ? sample->voltage_uv / 1000 : -1,
 		    batt < 0 ? -1 : batt & 63, thermal ? temp[0] & 15 : -1, thermal ? temp[1] & 15 : -1,
-		    thermal ? temp[2] & 15 : -1, thermal ? temp[3] & 15 : -1);
+		    thermal ? temp[2] & 15 : -1, thermal ? temp[3] & 15 : -1, type_note);
 		if (n < 0 || n >= (int)sizeof(wall_history.lines[0])) slot[0] = 0;
 		wall_history.next = (wall_history.next + 1) % 24;
 		if (wall_history.count < 24) wall_history.count++;
@@ -351,12 +377,12 @@ charger_observe(int usb, const struct hakios_battery_state *sample, bool current
 	 * I2C bus at 0x66. No pin or supply is changed to reach it. */
 	say("charger-look: poll=%u event=%s usb=%d report=%s status=%d apsd=%s raw=%d/%d "
 	    "icl_cfg_ma=%d icl_max_ma=%d aicl_done=%d aicl_ma=%d fcc_ma=%d ibat_ua=%s vbat_uv=%d fv_mv=%d "
-	    "temp_c=unknown temp_bits=%d/%d/%d/%d/%d bq25970=unknown end\n",
+	    "temp_c=unknown temp_bits=%d/%d/%d/%d/%d bq25970=unknown%s end\n",
 	    reads, event, usb, !sample ? "none" : usb < 0 ? "held" : "sent", sample ? sample->status : -1,
-	    charger_source(usb, apsd, result), apsd, result, icl, ceiling, done, settled, fcc, ua,
+	    charger_source(usb, apsd, result).name, apsd, result, icl, ceiling, done, settled, fcc, ua,
 	    sample && sample->voltage_uv > 0 ? sample->voltage_uv : -1, float_mv,
 	    batt < 0 ? -1 : batt & 63, thermal ? temp[0] & 15 : -1, thermal ? temp[1] & 15 : -1,
-	    thermal ? temp[2] & 15 : -1, thermal ? temp[3] & 15 : -1);
+	    thermal ? temp[2] & 15 : -1, thermal ? temp[3] & 15 : -1, type_note);
 }
 
 static bool
@@ -378,7 +404,7 @@ fg_poll(bool say_it)
 		 * passing a partial report on or changing the driver's plugged. */
 		if (look.enabled) {
 			int usb = charger_byte(usb_channel, USB_STATE);
-			charger_observe(usb < 0 ? -1 : !!(usb & USB_PLUGGED), NULL, false);
+			charger_observe(usb < 0 ? -1 : !!(usb & USB_PLUGGED), NULL, false, NULL, false);
 		}
 		(void)hakios_battery_temperature();     /* (looks whether it has been so for long, and says so) */
 		return false;
@@ -414,8 +440,24 @@ fg_poll(bool say_it)
 	}
 	if (rest_enabled()) rest_sample(mach_absolute_time(), status_ok && current_ok, -state.current_ua,
 	    usb_ok ? plugged : -1, charging);
+	int usb = usb_ok ? plugged : -1;
+	struct charger_detection d = { -1, -1 };
+	bool changed = false;
+	if (look.report_type) {
+		/* Detection may finish several polls after insertion. Never reuse a
+		 * type across a lost USB read, even if external is held for one. */
+		d = charger_detect(usb);
+		state.usb_type = charger_source(usb, d.status, d.result).usb_type;
+		changed = usb != look.last_port || state.usb_type != look.last_type;
+		look.last_port = usb;
+		look.last_type = state.usb_type;
+	}
 	hakios_battery_report(&state);
-	if (look.enabled) charger_observe(usb_ok ? plugged : -1, &state, status_ok && current_ok);
+	if (changed && !look.enabled)
+		say("charger-type: poll=%u usb=%d apsd=%s usb_type=%d pd=unknown end\n",
+		    reads, usb, charger_source(usb, d.status, d.result).name, state.usb_type);
+	if (look.enabled)
+		charger_observe(usb, &state, status_ok && current_ok, look.report_type ? &d : NULL, changed);
 	if (say_it) {
 		say("battery: %d%% (raw %#x), %d mV, %d mA, battery %d, charger %d, status %d (%u reads, %u failed)\n",
 		    state.percent_hundredths / 100, charge[0], state.voltage_uv / 1000, state.current_ua / 1000, state.present,
