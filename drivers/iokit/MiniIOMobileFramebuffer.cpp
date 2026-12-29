@@ -309,6 +309,8 @@ static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", FB_WAIT_DEFAULT);
 /* Boot-arg fb_rotation=1 counts distinct direct surface IDs and their reuse distances on alioth in each flip report.
  * With gpu_cost_at, also identify the held page and account for the flushed ranges. Off by default. */
 static TUNABLE(uint32_t, gRotation, "fb_rotation", 0);
+/* Boot-arg fb_planes=1 counts retained swap layers and native two-plane layout candidates on alioth (read only, default off). */
+static TUNABLE(uint32_t, gPlanes, "fb_planes", 0);
 /* Boot-arg fb_pulse=1 reports half-second per-client VSync sends, SwapEnd and SwapWait costs on verified alioth 120 Hz. */
 static TUNABLE(uint32_t, gPulse, "fb_pulse", 0);
 /* Boot-arg fb_color_trace=1 on alioth logs backboardd colour request shapes and changes without programming the display. */
@@ -686,6 +688,10 @@ public:
 	bool            fPipeScaled, fStrideOnly, fScanoutOK;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
+	struct fb_plane_stats fPlanes;         /* seen by the presenter, including attempts rejected by the guard */
+	uint32_t fPlaneShapes;
+	uint64_t fPlaneBucket;
+	void countPlanes(const uint8_t *swap, MiniIOSurface **surfaces);
 	struct fb_rotation fRotation;           /* presenter thread only */
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
@@ -986,6 +992,9 @@ IOMobileFramebuffer::start(IOService * provider)
 	fLock = IOLockAlloc();
 	fFlipLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
+	bzero(&fPlanes, sizeof(fPlanes));
+	fPlaneShapes = 0;
+	fPlaneBucket = 0;
 	bzero(fLayers, sizeof(fLayers));        /* no layer yet */
 	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
@@ -1077,6 +1086,10 @@ IOMobileFramebuffer::start(IOService * provider)
 				aliothStop();
 			}
 		}
+	}
+	if (gPlanes == 1 && fFlush.alioth) {
+		IOLog("fb-planes: observing %ux%u slots=%u direct=%u hz=%u!\n", (unsigned)fWidth, (unsigned)fHeight,
+		    fWaitSlots, (unsigned)fScanoutOK, refreshHz());
 	}
 	if (gSwapWait == 2 && fFlush.alioth) {
 		IOLog("MiniIOMobileFramebuffer: swap policy 2 active=%u slots=%u fast=%u direct=%u %ux%u\n",
@@ -2797,6 +2810,7 @@ IOMobileFramebuffer::presenter(void)
 			bindDrawer(0, "the presenter");
 		}
 		fShowingSwap = swapWord(swap, SWAP_ID);
+		if (gPlanes == 1 && fFlush.alioth) countPlanes(swap, surfaces);
 		const bool accepted = show(swap, surfaces);
 		if (fFlipCount == 0 && (accepted || fGuard != 2)) {
 			fPanelSwap = fShowingSwap;      /* (drawn into the panel's one buffer: there as soon as it is drawn) */
@@ -2807,6 +2821,53 @@ IOMobileFramebuffer::presenter(void)
 			}
 		}
 		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
+	}
+}
+
+/* present() has merged partial swaps. Read the retained references before
+ * show() lets the producer reuse the queue slot. No pixel access, pin,
+ * allocation, capability change or controller access. Only the first
+ * instance of each mask (and the first fitting pair) needs detail. */
+void
+IOMobileFramebuffer::countPlanes(const uint8_t *swap, MiniIOSurface **surfaces)
+{
+	static_assert(SWAP_LAYERS == 4, "plane census masks");
+	/* Same half-second time base as fb-pulse. Report the previous
+	 * populated interval only, even after a long pause in drawing. */
+	const uint64_t bucket = micros(mach_absolute_time()) / 500000;
+	if (fPlaneShapes && bucket != fPlaneBucket) {
+		const struct fb_plane_stats &p = fPlanes;
+		IOLog("fb-planes: b=%llu n0-4=%u,%u,%u,%u,%u upper=%u absent=%u yuv=%u pair01=%u fmt=%u rect=%u pool=%u alias=%u fit=%u!\n",
+		    fPlaneBucket, p.count[0], p.count[1], p.count[2], p.count[3], p.count[4],
+		    p.upper, p.missing, p.video, p.pair01, p.format, p.rect, p.pool, p.alias, p.fit);
+		bzero(&fPlanes, sizeof(fPlanes));
+	}
+	fPlaneBucket = bucket;
+	struct fb_plane_set s = {};
+	for (unsigned i = 0; i < SWAP_LAYERS; i++) {
+		if (!swapWord(swap, SWAP_SURFACE(i))) continue;
+		s.mask |= 1u << i;
+		MiniIOSurface *p = surfaces[i];
+		if (!p) continue;
+		const struct minisurf_result &v = p->info;
+		int32_t src[4], dst[4];
+		memcpy(src, swap + SWAP_SOURCE(i), sizeof(src));
+		memcpy(dst, swap + SWAP_DEST(i), sizeof(dst));
+		fb_plane_layer(&s, i, MiniIOSurfaceScanoutAddress(p), PAGE_SIZE, v.pixelFormat, v.planeCount,
+		    v.bytesPerElement, v.width, v.height, v.bytesPerRow, v.offset, v.allocSize, v.protectionOptions, src, dst);
+	}
+	const bool fit = fb_plane_note(&fPlanes, &s, fScanoutOK && fFlipCount && !fRecBase && !fDiff &&
+	    gAliothNative == 1 && fb_alioth_unscaled(fWidth, fHeight));
+	const unsigned shape = 1u << (fit ? 16 : s.mask);
+	if (fPlaneShapes & shape) return;
+	fPlaneShapes |= shape;
+	IOLog("fb-planes: b=%llu swap=%u mask=%x fresh=%x found=%x yuv=%x fmt=%x rect=%x pool=%x alias=%u fit=%u!\n",
+	    fPlaneBucket, fShowingSwap, s.mask, fShowFresh, s.found, s.yuv, s.format, s.rect, s.pool, (unsigned)s.alias, (unsigned)fit);
+	for (unsigned i = 0; i < SWAP_LAYERS; i++) {
+		if (!(s.found & (1u << i))) continue;
+		const struct minisurf_result &v = surfaces[i]->info;
+		IOLog("fb-planes: swap=%u layer=%u fourcc=%x planes=%u size=%ux%u pitch=%u enabled=%x!\n",
+		    fShowingSwap, i, v.pixelFormat, v.planeCount, v.width, v.height, v.bytesPerRow, swapWord(swap, SWAP_ENABLED(i)));
 	}
 }
 
