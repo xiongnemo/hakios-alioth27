@@ -950,10 +950,10 @@ class LinksOfTheImage(unittest.TestCase):
         self.assertEqual(self.links(self.dir / 'fresh/rootfs'), wanted)
 
     def test_a_link_to_this_machine_stops_the_image(self):
-        os.symlink('/home/somebody/elsewhere/rootfs/sbin/fsck_hfs', self.rootfs / 'System/fsck_hfs')
+        os.symlink('/home/user/elsewhere/rootfs/sbin/fsck_hfs', self.rootfs / 'System/fsck_hfs')
         with self.assertRaises(SystemExit) as stopped:
             self.links(self.rootfs)
-        self.assertIn('System/fsck_hfs is a link to /home/somebody', str(stopped.exception))
+        self.assertIn('System/fsck_hfs is a link to /home/user', str(stopped.exception))
 
 
 if __name__ == '__main__':
