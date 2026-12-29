@@ -17,6 +17,15 @@ static NSString *const fillSource =
     "fragment float4 fl_float(constant float4 &s [[buffer(0)]]) { return s; }\n"
     "fragment half4 fl_tex(V in [[stage_in]], texture2d<half> t [[texture(0)]]) {\n"
     " constexpr sampler n(filter::nearest); return t.sample(n, in.uv)*0.25h; }\n"
+    "fragment half4 fl_texl(V in [[stage_in]], texture2d<half> t [[texture(0)]]) {\n"
+    " constexpr sampler n(filter::linear); return t.sample(n, in.uv)*0.25h; }\n"
+    // (the wallpaper's gradient as CoreAnimation draws it: a ramp of 256 x 1 and a 32 x 32 pattern by the fragment's place)
+    "static half4 ramp(V in, texture2d<half> g, texture2d<half> n) {\n"
+    " constexpr sampler l(filter::linear), r(filter::nearest, address::repeat);\n"
+    " return g.sample(l, float2(in.uv.y, 0.5f))*0.25h + (n.sample(r, in.p.xy/32.f).r - 0.5h)/255.h; }\n"
+    "fragment half4 fl_ramp(V in [[stage_in]], texture2d<half> g [[texture(1)]], texture2d<half> n [[texture(2)]]) { return ramp(in, g, n); }\n"
+    "fragment half4 fl_rampf(V in [[stage_in]], texture2d<half> g [[texture(1)]], texture2d<half> n [[texture(2)]], half4 d [[color(0)]]) {\n"
+    " half4 h = ramp(in, g, n); return h + d*(1.h - h.a); }\n"
     "fragment half4 fl_fetch(constant float4 &s [[buffer(0)]], half4 d [[color(0)]]) { half4 h = half4(s); return h + d*(1.h - h.a); }\n"
     "fragment half4 fl_aluh(V in [[stage_in]], constant float4 &s [[buffer(0)]]) {\n"
     " half4 x = half4(in.uv.xyxy), a = half4(s) + 0.5h, b = half4(s.wzyx);\n"
@@ -25,7 +34,7 @@ static NSString *const fillSource =
     " float4 x = in.uv.xyxy, a = s + 0.5f, b = s.wzyx;\n"
     " for (int i = 0; i < 32; ++i) x = x*a + b; return x*0.01f; }\n";
 
-struct fillCase { const char *name, *fs, *other; bool blend; unsigned layers; bool small; };
+struct fillCase { const char *name, *fs, *other; bool blend; unsigned layers; bool small, linear; };
 static const struct fillCase fillCases[] = {
     {"op", "fl_half", NULL, false, 4, false},   {"op", "fl_half", NULL, false, 16, false},
     {"opf", "fl_float", NULL, false, 4, false}, {"opf", "fl_float", NULL, false, 16, false},
@@ -37,6 +46,19 @@ static const struct fillCase fillCases[] = {
     {"aluf", "fl_aluf", NULL, false, 1, false}, {"aluf", "fl_aluf", NULL, false, 4, false},
     // 100 pieces of a hundredth of the screen each, one layer in all: the window server's many small draws
     {"sm", "fl_half", NULL, true, 100, true},   {"smsw", "fl_half", "fl_half2", true, 100, true},
+};
+
+// (a variant whose name begins with w, instead of those: the layers of the wallpaper's own pass, which the return draws every
+// frame at 0.6 to 1 ms each; "l" at the end: the texture is shared, so its rows lie one after another)
+static const struct fillCase fillWall[] = {
+    {"op", "fl_half", NULL, false, 4, false},       {"op", "fl_half", NULL, false, 16, false},
+    {"txn", "fl_tex", NULL, true, 4, false},        {"txn", "fl_tex", NULL, true, 16, false},
+    {"txf", "fl_texl", NULL, true, 4, false},       {"txf", "fl_texl", NULL, true, 16, false},
+    {"txnl", "fl_tex", NULL, true, 4, false, true}, {"txnl", "fl_tex", NULL, true, 16, false, true},
+    {"txfl", "fl_texl", NULL, true, 4, false, true}, {"txfl", "fl_texl", NULL, true, 16, false, true},
+    {"txol", "fl_texl", NULL, false, 4, false, true}, {"txol", "fl_texl", NULL, false, 16, false, true},
+    {"rb", "fl_ramp", NULL, true, 4, false},        {"rb", "fl_ramp", NULL, true, 16, false},
+    {"rf", "fl_rampf", NULL, false, 4, false},      {"rf", "fl_rampf", NULL, false, 16, false},
 };
 
 static id<MTLRenderPipelineState> fillPipe(id<MTLDevice> device, id<MTLLibrary> lib, const char *fs, bool blend)
@@ -88,6 +110,35 @@ static int runFill(id<MTLDevice> device, id<MTLCommandQueue> q, const char *vari
         report("FAIL fill targets");
         return 1;
     }
+    // (the wallpaper's: a shared picture a little larger than the screen, the ramp and the pattern)
+    id<MTLTexture> flat = nil, ramp = nil, pattern = nil;
+    const bool wall = variant[0] == 'w';
+    if (wall) {
+        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1088 height:2432 mipmapped:NO];
+        t.storageMode = MTLStorageModeShared;
+        flat = [device newTextureWithDescriptor:t];
+        t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:256 height:1 mipmapped:NO];
+        t.storageMode = MTLStorageModeShared;
+        ramp = [device newTextureWithDescriptor:t];
+        t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:32 height:32 mipmapped:NO];
+        t.storageMode = MTLStorageModeShared;
+        pattern = [device newTextureWithDescriptor:t];
+        if (!flat || !ramp || !pattern) {
+            report("FAIL fill wallpaper textures");
+            return 1;
+        }
+        static uint32_t row[1088];
+        static uint16_t half[256*4];
+        for (unsigned y = 0; y < 2432; ++y) {
+            for (unsigned x = 0; x < 1088; ++x) row[x] = (x*7u + y*13u)*0x010305u | 0xff000000u;
+            [flat replaceRegion:MTLRegionMake2D(0, y, 1088, 1) mipmapLevel:0 withBytes:row bytesPerRow:sizeof(row)];
+        }
+        for (unsigned i = 0; i < 256*4; ++i) half[i] = (uint16_t)(0x3000u + i);
+        [ramp replaceRegion:MTLRegionMake2D(0, 0, 256, 1) mipmapLevel:0 withBytes:half bytesPerRow:sizeof(half)];
+        [pattern replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:row bytesPerRow:32*4];
+    }
+    const struct fillCase *cases = wall ? fillWall : fillCases;
+    const unsigned caseCount = wall ? sizeof(fillWall)/sizeof(fillWall[0]) : sizeof(fillCases)/sizeof(fillCases[0]);
     unsigned good = 0, count = 0;
     // (the source drawn once, and both targets given a first content)
     for (unsigned t = 0; t < 3; ++t) @autoreleasepool {
@@ -102,8 +153,8 @@ static int runFill(id<MTLDevice> device, id<MTLCommandQueue> q, const char *vari
         [cb waitUntilCompleted];
     }
     for (unsigned t = 0; t < 2; ++t) {
-        for (unsigned j = 0; j < sizeof(fillCases) / sizeof(fillCases[0]); ++j) @autoreleasepool {
-            const struct fillCase *c = &fillCases[j];
+        for (unsigned j = 0; j < caseCount; ++j) @autoreleasepool {
+            const struct fillCase *c = &cases[j];
             // (one that begins with e: the fetch and two plain kinds, private target)
             if (variant[0] == 'e' && (t != 0 || (strcmp(c->name, "fe") && strcmp(c->name, "bl") && strcmp(c->name, "op")))) continue;
             // (one that begins with d: four layers of five kinds, once each, for metal_dump)
@@ -127,7 +178,11 @@ static int runFill(id<MTLDevice> device, id<MTLCommandQueue> q, const char *vari
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
                 const float s[4] = {0.10f, 0.20f, 0.15f, 0.25f};
                 [enc setFragmentBytes:s length:sizeof(s) atIndex:0];
-                [enc setFragmentTexture:source atIndex:0];
+                [enc setFragmentTexture:c->linear ? flat : source atIndex:0];
+                if (wall) {
+                    [enc setFragmentTexture:ramp atIndex:1];
+                    [enc setFragmentTexture:pattern atIndex:2];
+                }
                 for (unsigned i = 0; i < c->layers; ++i) {
                     const float x = (float)(i % 10), y = (float)(i / 10);
                     const float r[4] = {c->small ? x*0.2f - 1.f : -1.f, c->small ? y*0.2f - 1.f : -1.f, c->small ? 0.2f : 2.f, c->small ? 0.2f : 2.f};
