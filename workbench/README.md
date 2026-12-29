@@ -398,6 +398,13 @@ Rebuild all AIR consumers with the updated nir_air.h. Use metal_icb_gpu=SystemCh
 to restrict this feature to one client. GPU reset preserves the host-owned plan.
 A CPU reset after completion releases the plan for the selected slots.
 
+A650 tight ASTC imports have negative controls in validation/c_api_test.cpp,
+validation/texture_test.cpp and validation/fp32_probe_test.cpp. They exercise
+the two strides, views, bounds, release timing and per-process opt-in. Before
+a compositor trial build darwin/userland/astc_probe.m with ASTC_PROBE=1.
+Run /hakios/bin/astc_probe separately as described in graphics/arcturus/README.md.
+This checks hardware sampling that the host descriptor test cannot exercise.
+
 The same Arcturus target runs `validation/c_api_test.cpp` to check the nonblocking
 submission observation before and after publication and on failure. The case in
 `validation/fp32_probe_test.cpp` checks the `metal_sg_at` gate, time bounds,

@@ -1079,15 +1079,15 @@ arcturus_engine_texture* arcturus_engine_texture_new_host(arcturus_engine_device
     return t;
 }
 
-arcturus_engine_texture* arcturus_engine_texture_new_host_astc(arcturus_engine_device* d, void* memory, uint64_t length,
-        unsigned pixelFormat, unsigned width, unsigned height, unsigned usage, void (*released)(void*), void* context) {
+static arcturus_engine_texture* newHostAstc(arcturus_engine_device* d, void* memory, uint64_t length,
+        unsigned pixelFormat, unsigned width, unsigned height, unsigned usage, void (*released)(void*), void* context, Texture::AstcRows rows) {
     TextureDesc desc;
     desc.format = PixelFormat(pixelFormat);
     desc.width = width;
     desc.height = height;
     desc.usage = usage;
     std::string why;
-    auto t = Texture::hostAstc(*d->gpu, memory, length, desc, &why);
+    auto t = Texture::hostAstc(*d->gpu, memory, length, desc, &why, rows);
     if (!t) {
         failed(why);
         return nullptr;
@@ -1096,6 +1096,17 @@ arcturus_engine_texture* arcturus_engine_texture_new_host_astc(arcturus_engine_d
     result->texture = std::move(t);
     if (released) result->texture->buffer()->setReleased([released, context] { released(context); });
     return result;
+}
+
+arcturus_engine_texture* arcturus_engine_texture_new_host_astc(arcturus_engine_device* d, void* memory, uint64_t length,
+        unsigned pixelFormat, unsigned width, unsigned height, unsigned usage, void (*released)(void*), void* context) {
+    return newHostAstc(d, memory, length, pixelFormat, width, height, usage, released, context, Texture::AstcRows::Native);
+}
+
+arcturus_engine_texture* arcturus_engine_texture_new_host_astc_tight(arcturus_engine_device* d, void* memory, uint64_t length,
+        unsigned pixelFormat, unsigned width, unsigned height, unsigned usage, void (*released)(void*), void* context, int guarded) {
+    return newHostAstc(d, memory, length, pixelFormat, width, height, usage, released, context,
+                       guarded ? Texture::AstcRows::GuardedProbe : Texture::AstcRows::Tight);
 }
 
 int arcturus_engine_texture_is_host(arcturus_engine_texture* t) {

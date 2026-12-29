@@ -186,6 +186,32 @@ image has 4320 bytes per block row. Its page padding cannot supply the
 native 5120-byte pitch. Look for `metal-astc: mapped` or the reason in
 `metal-nocopy-tex: fallback`. No change to the file layout or watermark.
 
+A separate sampler trial, `metal_astc_tight=NAME`, accepts exactly one
+process name. It defaults off and rejects `=1`. It also enables copy
+logging for the selected process. Both `metal_nocopy_tex=0` and
+`metal_host_astc=0` veto the trial. The trial accepts only the shared,
+sample-only 1080 by 2400 ASTC 4x4 LDR plane with 600 packed block rows
+and one level. The texture unit gets a linear pitch of 4320 bytes over
+the caller's page-aligned 2,605,056 bytes. An ordinary allocation still
+has 5120-byte rows. The host tests cannot prove the sampler honours a
+pitch that is 32 modulo 64.
+
+First include `ASTC_PROBE=1` in the small image build. Add
+`gpu=1 metal=1 metal_procs=astc_probe metal_astc_tight=astc_probe gpu_smmu_watch=1`
+to a RAM run and execute `/hakios/bin/astc_probe` once from the job list.
+This process alone requires 3,080,192 bytes, enough even for native pitch.
+It changes the caller's blocks after import and samples every block twice.
+Require `tight mapped` with `guarded=1`, `blocks=162000 passes=2 bad=0`,
+`probe exit=0` and clean GPU fault counters through shutdown. A missing
+result or a copy is inconclusive. Stop on a mismatch or fault.
+
+Only after that control, compare a compositor run with and without
+`metal_astc_tight=backboardd`. Keep `metal_host_astc=backboardd` and
+`metal_copy_log=backboardd` on both. Compare `metal-astc: tight mapped`
+sequences with the missing `metal-copy:` entries of 2,592,000 bytes
+each. A rejected import keeps the old copy route and logs the reason.
+Check colours, edges and motion against the control.
+
 `metal_copy_log=NAME` or `=1` logs sizes of individual buffer promotions,
 fallback uploads and CPU surface shadows. It defaults off. Use short runs
 and check for gaps in the per-process sequence. The texture uploads count

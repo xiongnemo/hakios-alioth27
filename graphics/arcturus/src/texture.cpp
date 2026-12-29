@@ -665,7 +665,8 @@ const Sampler* samplerById(uint64_t id) {
     return it != gSamplers.end() ? &it->second : nullptr;   // (an unordered_map's elements stay where they are)
 }
 
-std::shared_ptr<Texture> Texture::hostAstc(Gpu& gpu, void* memory, uint64_t length, const TextureDesc& desc, std::string* why) {
+std::shared_ptr<Texture> Texture::hostAstc(Gpu& gpu, void* memory, uint64_t length, const TextureDesc& desc, std::string* why,
+                                           AstcRows rows) {
     if ((desc.format != PixelFormat::kASTC_4x4_LDR && desc.format != PixelFormat::kASTC_4x4_sRGB) ||
         desc.type != TextureType::k2D || desc.depth != 1 || desc.mipLevels != 1 || desc.samples != 1 ||
         desc.compressed || desc.xrConvert || desc.usage != kTextureUsageRead) {
@@ -679,6 +680,24 @@ std::shared_ptr<Texture> Texture::hostAstc(Gpu& gpu, void* memory, uint64_t leng
     // Do not distribute allocation tail bytes among the rows. An ATX written
     // without a Metal device must remain readable under the plain watermark.
     const uint64_t tight = uint64_t(blocksAcross(*info, desc.width)) * info->bytesPerPixel;
+    if (rows != AstcRows::Native) {
+        // Trial for one observed ATX layout. TEX_CONST_2.PITCH is in bytes. Only
+        // level 0 exists, so no mip stride is derived from PITCHALIGN. Test the
+        // sampler with a padded allocation first, in a separate process.
+        if (a6xx::kChipId != 0x06050002u || desc.format != PixelFormat::kASTC_4x4_LDR ||
+            desc.width != 1080 || desc.height != 2400 || tight != 4320 || pitch != 5120) {
+            refuse(why, "tight rows require A650 and the 1080x2400 LDR layout");
+            return nullptr;
+        }
+        const uint64_t extent = rows == AstcRows::GuardedProbe ? bytes : tight * blocksDown(*info, desc.height);
+        if (!memory || (uintptr_t(memory) & 16383) || length != ((extent + 16383) & ~uint64_t(16383))) {
+            refuse(why, "expected page-aligned ASTC memory and exact page-rounded extent");
+            return nullptr;
+        }
+        auto buffer = hostBuffer(gpu, memory, length, why, true);
+        if (!buffer) return nullptr;
+        return adopt(new Texture(std::move(buffer), desc, info, tight, 0, 0));
+    }
     if (pitch != tight) {
         refuse(why, "tight block pitch " + n(tight) + " differs from native " + n(pitch));
         return nullptr;
@@ -949,6 +968,7 @@ void decodePvrtc(const uint8_t* data, uint32_t w, uint32_t h, uint32_t bpp, uint
 }
 
 bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* bytes, uint64_t bytesPerRow, std::string* why) {
+    if (info_->blockW > 1 && buffer_->bo().readOnlyHost()) return refuse(why, "read-only imported block texture");
     if (staging_ != nullptr) {
         const bool ok = staging_->replace(level, x, y, w, h, bytes, bytesPerRow, why);
         if (ok) stale_ = true;
@@ -1082,6 +1102,7 @@ bool slicesFit(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_
 
 bool Texture::replaceSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, const void* bytes,
                             uint64_t bytesPerRow, uint64_t bytesPerImage, std::string* why) {
+    if (info_->blockW > 1 && buffer_->bo().readOnlyHost()) return refuse(why, "read-only imported block texture");
     SliceCopy c;
     if (!slicesFit(*this, level, x, y, z, w, h, d, bytes, bytesPerRow, bytesPerImage, sliceBytes(level), c, why)) return false;
     for (uint32_t s = 0; s < d; s++) {
@@ -1132,6 +1153,8 @@ a6xx::TexConst Texture::sampledDescriptor() const {
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
     a6xx::TexConst d = texture2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
                                  info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb, desc_.mipLevels, desc_.mipLevels > 1 ? buffer_->length() : 0);
+    if (info_->blockW > 1 && pitchAlign_ == 0 && buffer_->bo().host())
+        d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(layerBytes2d(blocksDown(*info_, desc_.height), pitch_)));
     if (desc_.type == TextureType::k1D) {
         d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(A6XX_TEX_1D);
     }
@@ -1203,6 +1226,8 @@ a6xx::TexConst Texture::levelDescriptor(uint32_t level) const {
     const TextureLevel L = this->level(level);
     a6xx::TexConst d = texture2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
                                  info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
+    if (info_->blockW > 1 && pitchAlign_ == 0 && buffer_->bo().host())
+        d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(layerBytes2d(blocksDown(*info_, desc_.height), pitch_)));
     d.dword[0] = swizzleWord(d.dword[0]);
     return d;
 }
