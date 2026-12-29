@@ -37,6 +37,20 @@ gpu_host_read_only(uint32_t flags)
 	return (flags & mask) == mask;
 }
 
+/* Neither half of an overlay has a timeout-based release. */
+static inline bool
+gpu_pair_permits(uint32_t readers, uint32_t access)
+{
+	return !readers || (access & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == MSM_SUBMIT_BO_READ;
+}
+
+static inline bool
+gpu_pair_ready(uint32_t first, uint32_t second, uint32_t current_first, uint32_t current_second,
+    bool first_done, bool second_done)
+{
+	return first && second && first == current_first && second == current_second && first_done && second_done;
+}
+
 static inline bool
 gpu_host_permits(uint32_t flags, uint32_t access)
 {

@@ -475,4 +475,6 @@ fb_submit_bucket(uint64_t us)
 	return us < 1000 ? 0 : us < 4000 ? 1 : us < 8000 ? 2 : us < 16000 ? 3 : us < 33000 ? 4 : 5;
 }
 
+#include "MiniIOPlane.h"
+
 #endif

@@ -7,6 +7,19 @@
 
 int main(void)
 {
+	/* A submission racing the wait must not acquire a reader on an old generation. */
+	assert(gpu_pair_ready(7, 8, 7, 8, true, true));
+	assert(!gpu_pair_ready(7, 8, 9, 8, true, true));
+	assert(!gpu_pair_ready(7, 8, 7, 9, true, true));
+	assert(!gpu_pair_ready(7, 8, 7, 8, true, false));
+	assert(!gpu_pair_ready(7, 8, 7, 8, false, true));
+	assert(!gpu_pair_ready(0, 8, 0, 8, true, true));
+	for (unsigned readers = 0; readers < 3; readers++) {
+		assert(gpu_pair_permits(readers, MSM_SUBMIT_BO_READ));
+		assert(gpu_pair_permits(readers, 0) == !readers);
+		assert(gpu_pair_permits(readers, MSM_SUBMIT_BO_WRITE) == !readers);
+		assert(gpu_pair_permits(readers, MSM_SUBMIT_BO_WRITE | MSM_SUBMIT_BO_READ) == !readers);
+	}
 	struct gpu_host_span s;
 	const uint32_t ro = MSM_BO_GPU_READONLY, host = GPU_BUFFER_HOST;
 	assert(gpu_host_range(0x12000, 10752, ro, 16384, &s));

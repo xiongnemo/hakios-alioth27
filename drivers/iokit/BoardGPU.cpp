@@ -463,6 +463,26 @@ gpuWaitList(const uint32_t * fences, unsigned count, uint64_t milliseconds)
 	return true;
 }
 
+/* Serialize the last generation check and the two reader claims with submit.
+ * Both objects already have independent kernel holds. Do not wait here. */
+bool
+MiniIOSurfacePinPair(MiniIOSurface *bottom, MiniIOSurface *upper, uint32_t first, uint32_t second)
+{
+	if (!gGPULock || bottom == upper || !first || !second) return false;
+	IOLockLock(gGPULock);
+	const bool ok = hakios_gpu_ready() && !gGPUReported &&
+	    gpu_pair_ready(first, second, __atomic_load_n(&bottom->drawn, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&upper->drawn, __ATOMIC_ACQUIRE), hakios_gpu_done(first), hakios_gpu_done(second));
+	if (ok) {
+		OSIncrementAtomic((volatile SInt32 *)&bottom->shownReading);
+		OSIncrementAtomic((volatile SInt32 *)&upper->shownReading);
+		OSIncrementAtomic((volatile SInt32 *)&bottom->pairReading);
+		OSIncrementAtomic((volatile SInt32 *)&upper->pairReading);
+	}
+	IOLockUnlock(gGPULock);
+	return ok;
+}
+
 bool
 MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, struct mini_submit_stamp * stamp)
 {
@@ -2300,6 +2320,16 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	for (uint32_t i = 0; i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
 
+		/* gpuWait can drop the lock. Recheck after the fair wait and even
+		 * after the ordinary 30 ms reader bound. Never draw into either
+		 * half of a live pair, including an unconfirmed rollback. */
+		if (b && b->surface &&
+		    !gpu_pair_permits(__atomic_load_n(&b->surface->pairReading, __ATOMIC_ACQUIRE), bos[i].flags)) {
+			IOLockUnlock(gGPULock);
+			IOLog("fb-hwc: STOP write to active pair refused\n");
+			ret = kIOReturnBusy;
+			goto out;
+		}
 		/* Check even a second use of the same handle before skipping its cache flush. */
 		if (b && !gpu_host_permits(b->flags, bos[i].flags)) {
 			IOLockUnlock(gGPULock);

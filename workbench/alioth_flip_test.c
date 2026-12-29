@@ -523,6 +523,142 @@ test_color_requests(void)
 	assert(!fb_color_note_make(5, in, 2, 0, v, 72, 0, &n));
 }
 
+static void
+test_hwc_offer(void)
+{
+	struct fb_plane_set pair = { .mask = 3, .found = 3 };
+	uint8_t raw[0x6e0] = {0};
+	uint32_t port;
+	uint64_t target;
+	assert(fb_hwc_allowed(1, true, true, 60, false, 4, 2, 1));
+	assert(fb_hwc_allowed(2, true, true, 60, false, 4, 2, 1));
+	assert(!fb_hwc_allowed(0, true, true, 60, false, 4, 2, 1));
+	assert(!fb_hwc_allowed(3, true, true, 60, false, 4, 2, 1));
+	assert(!fb_hwc_allowed(2, false, true, 60, false, 4, 2, 1));
+	assert(!fb_hwc_allowed(2, true, false, 60, false, 4, 2, 1));
+	assert(!fb_hwc_allowed(2, true, true, 120, false, 4, 2, 1));
+	assert(!fb_hwc_allowed(2, true, true, 60, true, 4, 2, 1));
+	assert(!fb_hwc_allowed(2, true, true, 60, false, 3, 2, 1));
+	assert(!fb_hwc_allowed(2, true, true, 60, false, 4, 1, 1));
+	assert(!fb_hwc_allowed(2, true, true, 60, false, 4, 2, 2));
+	assert(fb_wait_event(raw, sizeof(raw), &port, &target) && !port);
+	assert(fb_hwc_events_clear(raw + 0x48, 0x46c, 0x48, true));
+	assert(!fb_hwc_events_clear(raw + 0x48, 0x46c, 0x48, false));
+	assert(!fb_hwc_events_clear(raw + 0x48, 0x46b, 0x48, true));
+	assert(!fb_hwc_events_clear(raw, 0x46c, 0, true));
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned at = (i & 2 ? 0x2bc : 0x2a8) + 4 * (i & 1);
+		raw[at] = 3;
+		assert(!fb_hwc_events_clear(raw + 0x48, 0x46c, 0x48, true));
+		raw[at] = 0;
+	}
+	for (unsigned fresh = 0; fresh < 16; fresh++)
+		assert(fb_hwc_frame(&pair, fresh, true, 1, 1, 10, 11, 14, 15) == ((fresh & 3) == 3));
+	assert(!fb_hwc_frame(&pair, 3, false, 1, 1, 10, 11, 14, 15));
+	assert(!fb_hwc_frame(&pair, 3, true, 1, 0, 10, 11, 14, 15));
+	assert(!fb_hwc_frame(&pair, 3, true, 0, 1, 10, 11, 14, 15));
+	assert(!fb_hwc_frame(&pair, 3, true, 1, 1, 10, 11, 10, 15));
+	assert(!fb_hwc_frame(&pair, 3, true, 1, 1, 10, 11, 14, 11));
+	assert(!fb_hwc_frame(&pair, 3, true, 1, 1, 10, 11, 14, 0));
+#define DENY(field) do { pair.field = 1; assert(!fb_hwc_frame(&pair, 3, true, 1, 1, 10, 11, 14, 15)); pair.field = 0; } while (0)
+	DENY(alias);
+	DENY(pool);
+	DENY(rect);
+	DENY(format);
+	DENY(yuv);
+	DENY(found);
+	pair.found = 3;
+	DENY(mask);
+#undef DENY
+}
+
+/* Volatile shadow registers. A read-back of either address is insufficient
+ * until every bit of the atomic flush cleared and a new transfer began. */
+static void
+test_hwc_latch(void)
+{
+	uint32_t ctl[1024] = {0}, vig[256] = {0}, dma[256] = {0}, lm[256] = {0}, top[256] = {0};
+	uint32_t before[256], mix[256];
+	struct fb_hwc h = { .ctl = ctl, .vig = vig, .dma = dma, .lm = lm, .top = top };
+	const uint32_t first = 0xed404000u, second = first + FB_ALIOTH_BIG_SLOT;
+	assert(FB_HWC_DMA == 0xae25000 && FB_HWC_LM == 0xae45000 && FB_HWC_BITS == 0x20841);
+	ctl[0] = 0x01000005;
+	lm[1] = vig[0] = vig[3] = (2400 << 16) | 1080;
+	vig[0x30/4] = 0x237ff;
+	vig[0x34/4] = 0x03020001;
+	vig[0x24/4] = 4352;
+	lm[0] = 0x10;
+	lm[0x80/4] = 0x100;
+	lm[0x84/4] = 0x100001;
+	for (unsigned i = 0; i < FB_HWC_FIELDS; i++) dma[fb_hwc_dma[i].offset/4] = 0x1110+i;
+	dma[0x38/4] = 0;
+	dma[0x14/4] = 0x123400;
+	memcpy(before, dma, sizeof(before));
+	memcpy(mix, lm, sizeof(mix));
+	assert(fb_hwc_save(&h) && fb_hwc_matches(&h, 0));
+#define REJECT(reg) do { reg ^= 1; assert(!fb_hwc_save(&h)); reg ^= 1; } while (0)
+	REJECT(ctl[0]);
+	REJECT(ctl[0x18/4]);
+	REJECT(ctl[(5*0x200+0x24)/4]);
+	REJECT(ctl[(3*0x200+0xa0)/4+2]);
+	REJECT(dma[0x170/4]);
+	REJECT(dma[0x70/4]);
+	REJECT(dma[0x38/4]);
+	REJECT(dma[0xb4/4]);
+	REJECT(lm[1]);
+	REJECT(vig[0x34/4]);
+	REJECT(vig[0x70/4]);
+#undef REJECT
+	top[0x2ac/4] = 1u << 8;
+	assert(!fb_hwc_save(&h));
+	top[0x2ac/4] = 0;
+	assert(!memcmp(before, dma, sizeof(before)) && !memcmp(mix, lm, sizeof(mix)));
+	assert(fb_hwc_save(&h));
+	fb_hwc_stage(&h, second, 8);
+	assert(h.dirty && ctl[0] == 0x01180005 && ctl[0x18/4] == 0);
+	assert(lm[0] == 0x30 && lm[0x80/4] == 0x600 && lm[0x84/4] == 0xff0000);
+	assert(dma[0x14/4] == second && dma[0x24/4] == 4352 && dma[0x30/4] == 0x237ff);
+	assert(dma[0x34/4] == 0x03020001 && dma[0x38/4] == 0x80000000u);
+	assert(dma[0x74/4] == 0x22335777 && dma[0x78/4] == 0x00112222);
+	assert(dma[0x0c/4] == vig[0] && dma[0x128/4] == vig[0]);
+	vig[0x14/4] = first;
+	assert(!fb_hwc_latched(&h, 9, first, 4352)); /* clock lost after issue */
+	h.timed = true;
+	for (unsigned bit = 1; bit <= (1u << 17); bit <<= 1) {
+		if (!(bit & FB_HWC_BITS)) continue;
+		ctl[0x18/4] = bit;
+		assert(!fb_hwc_latched(&h, 9, first, 4352));
+	}
+	ctl[0x18/4] = 0;
+	assert(!fb_hwc_latched(&h, 8, first, 4352));
+	assert(!fb_hwc_latched(&h, 9, second, 4352));
+	assert(!fb_hwc_latched(&h, 9, first, 4320));
+	assert(fb_hwc_latched(&h, 9, first, 4352));
+	assert(!fb_hwc_matches(&h, first));
+	for (unsigned i = 0; i < FB_HWC_FIELDS; i++) {
+		const unsigned r = fb_hwc_dma[i].offset / 4;
+		dma[r] ^= 1;
+		assert(!fb_hwc_latched(&h, 9, first, 4352));
+		dma[r] ^= 1;
+	}
+	/* Both generations can rotate before leaving paired mode. */
+	fb_hwc_stage(&h, first, 9);
+	vig[0x14/4] = second;
+	assert(!h.timed);
+	h.timed = true;
+	assert(fb_hwc_latched(&h, 10, second, 4352));
+	fb_hwc_stage(&h, 0, 10);
+	vig[0x14/4] = 0x9c000000u;
+	vig[0x24/4] = 4320;
+	h.timed = true;
+	assert(!fb_hwc_latched(&h, 10, 0x9c000000u, 4320));
+	assert(fb_hwc_latched(&h, 11, 0x9c000000u, 4320));
+	assert(ctl[0] == 0x01000005);
+	assert(!memcmp(before, dma, sizeof(before)) && !memcmp(mix, lm, sizeof(mix)));
+	lm[0x84/4] ^= 1;
+	assert(!fb_hwc_latched(&h, 11, 0x9c000000u, 4320));
+}
+
 int
 main(void)
 {
@@ -530,6 +666,8 @@ main(void)
 	test_swap_wait();
 	test_rotation();
 	test_planes();
+	test_hwc_offer();
+	test_hwc_latch();
 	test_pulse();
 	test_swap_guard();
 	test_swap_pair_lines();
