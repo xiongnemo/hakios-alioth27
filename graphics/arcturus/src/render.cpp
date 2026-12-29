@@ -5795,7 +5795,11 @@ void CommandBuffer::closePass(bool flushCache) {
         // alert left out of most frames while a finger moved on it. Such a pass draws every draw in its few tiles: its
         // draws' USE_VISIBILITY is ignored under CP_SET_VISIBILITY_OVERRIDE 1.
         uint64_t vsc = 0;
-        if ((open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0) {
+        // A promoted single-tile clear + draw must visit that tile anyway.
+        // The non-binned path overrides visibility and retains the store.
+        const bool singleShort = fuseShort && plan.tiles() == 1 && open_->options.gmemBinningStage == 0;
+        if (!singleShort && (open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() &&
+            plan.x0 == 0 && plan.y0 == 0) {
             std::shared_ptr<Buffer> v = queue_.vscBuffer(&why);
             if (v == nullptr) {
                 retirePass();

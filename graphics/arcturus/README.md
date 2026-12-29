@@ -492,7 +492,8 @@ The trial is off by default.
 The optional A650 `metal_gmem_short=backboardd` trial folds a separate
 sysmem clear into GMEM for a 320 by 320 RGBA16F target with a single
 untextured draw and a retained primary result. It keeps the complete
-tile clears and stores, even with a partial scissor. A second draw,
+tile clears and stores, even with a partial scissor. In normal operation
+a single tile bypasses the visibility pass for this draw. A second draw,
 a texture, a retained auxiliary attachment or a plan over four tiles
 rules out this promotion. Keep native routing the same in both runs.
 Do not mix this with the other layout trials or fetch blending.

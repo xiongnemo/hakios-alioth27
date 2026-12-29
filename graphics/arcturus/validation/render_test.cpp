@@ -9933,6 +9933,11 @@ TEST(short_mask_fuses_the_fill_and_draw_and_preserves_every_half_lane) {
             CHECK_EQ(m.tileLoad, 0u);
             CHECK_EQ(m.tileStore, enabled ? 1u : 0u);
             CHECK_EQ(unsigned(m.shortReason), enabled ? 3u : 0u);
+            // One tile and one draw: no visibility stream can save an
+            // invocation, even when the queue has enabled binning.
+            CHECK_EQ(stats.binningPasses, 0u);
+            CHECK_EQ(stats.binnedDraws, 0u);
+            CHECK_EQ(stats.draws, 1u);
             CHECK_EQ(stats.tileClears, cb->counts().tiles);
             CHECK_EQ(stats.tileStores, cb->counts().tiles);
             const uint8_t lo[8] = {0,0x34,0,0,0,0,0,0x3c};
