@@ -460,6 +460,19 @@ once per process, at most five commands in total.
 * 1088×2432, at least 10 draws, for the padded pass at application launch.
 * The first remaining command spanning over 1/120 second between pass stamps.
 
+To compare two movements in one boot, add `gpu_cost_next=T` to the same line.
+Both the kernel and the plug-in must include the change. T is a second uptime in
+seconds, at least S + 4 and at most 86400. It has no effect by itself. The driver
+times submissions in either interval. The plug-in assigns each buffer at creation,
+so a late completion cannot spend the next interval's allowance. Match complete
+records by fence and check both sides at a window edge.
+
+With both times and the frame map enabled, each interval gets its own five slots
+and four more for the first pass spans in [7.5, 1000/120], (1000/120, 12.5),
+[12.5, 15) and [15, infinity) ms. One buffer can fill several slots and is printed
+only once. These spans run from the first pass start to the last pass end. They
+exclude the rest of the GPU job and do not measure the time a frame was on screen.
+
 The three fx counts are draws whose program names contain blur, downsample and glass.
 A draw can count towards more than one. Follow src and the target sizes to trace candidate
 levels. Neither a number in a name nor the draw count determines the number of levels.

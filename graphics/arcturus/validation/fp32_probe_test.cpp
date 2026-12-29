@@ -466,6 +466,23 @@ TEST(cost_trace_uses_its_own_bounded_window_on_alioth_only) {
     CHECK(!hm_sg_inside(epoch("gpu_cost_at=608"), 612000000));
 }
 
+TEST(compositor_cost_windows_have_independent_bounded_starts) {
+    const char* args = "gpu_cost_at=412 gpu_cost_next=434";
+    auto first = hm_trace_epoch(0x06050002u, "backboardd", args, "gpu_cost_at");
+    auto second = hm_trace_epoch(0x06050002u, "backboardd", args, "gpu_cost_next");
+    CHECK_EQ(hm_cost_window(first, second, 412000000), 1u);
+    CHECK_EQ(hm_cost_window(first, second, 416000000), 0u);
+    CHECK_EQ(hm_cost_window(first, second, 433999999), 0u);
+    CHECK_EQ(hm_cost_window(first, second, 434000000), 2u);
+    CHECK_EQ(hm_cost_window(first, second, 437999999), 2u);
+    CHECK_EQ(hm_cost_window(first, second, 438000000), 0u);
+    CHECK(!hm_cost_window(first, 415000000, 416000000));
+    CHECK(!hm_cost_window(first, 0, second));
+    CHECK(!hm_cost_window(0, second, second));
+    CHECK(!hm_cost_second(second, first));
+    CHECK(!hm_trace_epoch(0x06050002u, "SpringBoard", args, "gpu_cost_next"));
+}
+
 TEST(gmem_native_is_separate_and_requires_automatic_a650_compositor_policy) {
     auto native = [](const char* args) { return hm_gmem_screen_requested(0x06050002, "backboardd", args, true); };
     const char* yes = "metal_gmem_native=backboardd";

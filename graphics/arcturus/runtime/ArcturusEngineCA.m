@@ -473,7 +473,7 @@ hm_now_us(void)
  * A slot belongs to one buffer or callback, never wraps, and is published
  * once. Keep storage for this opt-in process's lifetime: a callback that
  * outlives the dump may still return into its slot. */
-static uint64_t hm_cost_epoch;
+static uint64_t hm_cost_epoch, hm_cost_next;
 static bool hm_frame_map;
 
 struct hm_sg_cb {
@@ -4553,7 +4553,12 @@ hm_device_policy(uint32_t chip)
 		hm_sg_arm(hm_sg_epoch(chip, name, args));
 		hm_cost_epoch = hm_trace_epoch(chip, name, args, "gpu_cost_at");
 		hm_frame_map = hm_cost_epoch && hm_metal_opt_in(chip, name, args, "metal_frame_map");
-		if (hm_frame_map) hm_print("frP: armed native screen, up to five commands, enable metal_fps for pass timing\n");
+		if (hm_cost_epoch) hm_cost_next = hm_cost_second(hm_cost_epoch, hm_trace_epoch(chip, name, args, "gpu_cost_next"));
+		if (hm_frame_map && hm_cost_next)
+			hm_print("frP: armed paired windows, up to nine commands each, enable metal_fps for pass timing\n");
+		else if (hm_frame_map)
+			hm_print("frP: armed native screen, up to five commands, enable metal_fps for pass timing\n");
+		if (hm_cost_next) hm_print("edU: second start_us=%llu duration=4\n", (unsigned long long)hm_cost_next);
 		if (hm_cost_epoch) hm_print("edU: armed start_us=%llu duration=4\n", (unsigned long long)hm_cost_epoch);
 		hm_gmem_heavy = hm_gmem_heavy_requested(chip, name, args);
 		hm_gmem_native = hm_gmem_screen_requested(chip, name, args, true);
@@ -9245,8 +9250,11 @@ hm_touch_lat_on(void)
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
-		if (hm_cost_epoch && hm_sg_inside(hm_cost_epoch, hm_now_us()))
-			arcturus_engine_cb_enable_submit_cost(_cb);
+		if (hm_cost_epoch) {
+			unsigned window = hm_cost_window(hm_cost_epoch, hm_cost_next, hm_now_us());
+			if (window && hm_cost_next && hm_frame_map) arcturus_engine_cb_enable_window_cost(_cb, window);
+			else if (window) arcturus_engine_cb_enable_submit_cost(_cb);
+		}
 		if (hm_passlog_active()) {
 			if (hm_passlog.summary) arcturus_engine_cb_enable_job_log(_cb);
 			else if (hm_passlog.cost) arcturus_engine_cb_enable_pass_cost_log(_cb, hm_passlog.width, hm_passlog.height);
