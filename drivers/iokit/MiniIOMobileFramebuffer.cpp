@@ -301,11 +301,9 @@ static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
  */
 static TUNABLE(uint32_t, gDefaultDirect, "fb_default_direct", 1);
 /*
- * Boot-arg fb_swap_wait=1: "is this swap on the screen, is it gone from it" (kFBMethodSwapWait) answered as it is, not "yes" the
- * moment it is asked. CoreAnimation gives a buffer free by that answer (QuartzCore 24B119, IOMFBDisplay::can_update_): told yes at
- * once it drew with two buffers in turn, the next frame's into the one still on the panel, and the GPU's work for it was held until
- * the panel had left it -- 1.8 to 3.3 ms in every commit, the calculator's opening at 69 to 82 frames a second of 120 (HZQ1, HZQ2 of
- * 2026-12-28). Told the truth it makes itself a third. Off by default until it has been seen.
+ * Boot-arg fb_swap_wait=2: report actual presentation and retirement on the K40 with verified 120 Hz, native
+ * 1080x2400 and at least three direct slots. 1 forces the queries on all paths, 0 answers immediately (default).
+ * This lets CoreAnimation choose a third surface. Never change the display reader hold.
  */
 static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", 0);
 /* Boot-arg fb_rotation=1 counts distinct direct surface IDs and their reuse distances on alioth in each flip report.
@@ -323,8 +321,6 @@ static TUNABLE(uint32_t, gSwapRepeat, "fb_swap_repeat", 0);
 /* Boot-arg fb_swap_pairs=1: with fb_swap_guard, relate an old or late
  * layer-zero fence to the preceding swap that consumed it. Off by default. */
 static TUNABLE(uint32_t, gSwapPairs, "fb_swap_pairs", 0);
-#define SWAP_WAIT_GONE_MS       50                      /* one that asks to be held: no longer than this */
-#define SWAP_WAIT_OLD_MS        100                     /* after the last swap by this, whatever was handed over is on the panel or never will be */
 #define INTF_INTR_CLEAR         0x1c8
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
@@ -668,6 +664,13 @@ public:
 	/* swap numbers (SWAP_ID): of the frame show() has in hand, of the flush not yet taken, of what is on the panel (gSwapWait) */
 	uint32_t        fShowingSwap, fPendingSwap;
 	volatile uint32_t fPanelSwap;
+	unsigned        fWaitSlots;
+	bool swapWaitEnabled() const
+	{
+		if (gSwapWait != 2) return gSwapWait != 0;
+		return fb_wait_enabled(gSwapWait, fFlush.alioth, gAliothFast, fScanoutOK && fFlipCount != 0,
+		    fWaitSlots, fWidth, fHeight);
+	}
 	uint32_t        fSwapAsked, fSwapNotYet;        /* how often it was asked, and answered "not yet" */
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
@@ -1071,6 +1074,11 @@ IOMobileFramebuffer::start(IOService * provider)
 			}
 		}
 	}
+	if (gSwapWait == 2 && fFlush.alioth) {
+		IOLog("MiniIOMobileFramebuffer: swap policy 2 active=%u slots=%u fast=%u direct=%u %ux%u\n",
+		    (unsigned)swapWaitEnabled(), fWaitSlots, (unsigned)gAliothFast, (unsigned)fScanoutOK,
+		    (unsigned)fWidth, (unsigned)fHeight);
+	}
 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
 	fScanLead = usToAbs(gScanLeadUs >= 1000 && gScanLeadUs <= 8000 ? gScanLeadUs : 2000);
 	if (gScan) {
@@ -1355,6 +1363,7 @@ IOMobileFramebuffer::flipStart(void)
 		IOLog("MiniIOMobileFramebuffer: flipping: the pipe as the firmware left it: size %#x xy %#x stride %u, pixel extension %#x %#x "
 		    "%#x, scaler %#x\n", fPipeSaved[0], fPipeSaved[1], fPipeSaved[2], fPipeSaved[3], fPipeSaved[4], fPipeSaved[5], fPipeSaved[12]);
 	}
+	fWaitSlots = scanSlots;
 	fScanoutOK = fFlush.alioth ? scanSlots >= 2 : scanSlots != 0;
 	if (fFlush.alioth) {
 		IOLog("MiniIOMobileFramebuffer: alioth: VIG0 command flips, %u scanout slots, direct after latch %u\n",
@@ -2723,10 +2732,9 @@ IOMobileFramebuffer::present(const uint8_t * swap, struct mini_event_sample samp
 IOReturn
 IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t options)
 {
-	const bool shown = (options & 1) != 0, ask = (options & 0x80000000u) != 0;
 	static uint32_t told;
 
-	if (gSwapWait == 0 || swap == 0) {
+	if (!swapWaitEnabled() || swap == 0) {
 		return kIOReturnSuccess;
 	}
 	fSwapAsked++;
@@ -2734,24 +2742,18 @@ IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t options)
 		if (fFlipCount != 0) {
 			pollFlipSettle();
 		}
-		const int32_t past = (int32_t) (fPanelSwap - swap);
+		const uint32_t panel = fPanelSwap;
 
 		if (told < 12 && waited == 0) {
 			told++;
-			IOLog("MiniIOMobileFramebuffer: swap %u asked for, options %#x: on the panel %u\n", swap, options, fPanelSwap);
+			IOLog("MiniIOMobileFramebuffer: swap %u asked for, options %#x: on the panel %u\n", swap, options, panel);
 		}
-		if (shown ? past >= 0 : past > 0) {
-			return kIOReturnSuccess;
-		}
-		if (shown && micros(mach_absolute_time() - fSwapTime) > SWAP_WAIT_OLD_MS * 1000) {
-			return kIOReturnSuccess;
-		}
-		if (ask) {
+		const uint64_t age = options & 1u ? micros(mach_absolute_time() - fSwapTime) : 0;
+		const enum fb_swap_reply reply = fb_swap_answer(panel, swap, options, waited, age);
+		if (reply == FB_SWAP_DONE) return kIOReturnSuccess;
+		if (reply == FB_SWAP_BUSY) {
 			fSwapNotYet++;
 			return kIOReturnBusy;
-		}
-		if (waited >= SWAP_WAIT_GONE_MS * 2) {
-			return kIOReturnSuccess;
 		}
 		delay_for_interval(500, NSEC_PER_USEC);
 	}
@@ -3427,11 +3429,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				if (gRotation == 1) {
 					const struct fb_rotation &r = fRotation;
 					IOLog("fb-rotation: wait=%u issued=%u ids=%u over=%u d1=%u d2=%u d3=%u d4=%u miss=%u first=%u,%u,%u,%u!\n",
-					    gSwapWait, fStatScanned, r.count, r.overflow, r.distance[1], r.distance[2],
+					    (unsigned)swapWaitEnabled(), fStatScanned, r.count, r.overflow, r.distance[1], r.distance[2],
 					    r.distance[3], r.distance[4], r.distance[0], r.id[0], r.id[1], r.id[2], r.id[3]);
 					bzero(&fRotation, sizeof(fRotation));
 				}
-				if (gSwapWait) {
+				if (swapWaitEnabled()) {
 					IOLog("MiniIOMobileFramebuffer: alioth: asked %u times whether a swap is shown, %u of them \"not yet\"\n",
 					    fSwapAsked, fSwapNotYet);
 					fSwapAsked = fSwapNotYet = 0;

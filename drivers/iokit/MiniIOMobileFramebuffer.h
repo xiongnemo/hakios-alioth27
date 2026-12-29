@@ -5,6 +5,33 @@
 #ifndef HAKIOS_MINI_IO_MOBILE_FRAMEBUFFER_H
 #define HAKIOS_MINI_IO_MOBILE_FRAMEBUFFER_H
 
+/* Mode 1 remains the explicit wait test. Mode 2 is the narrow policy
+ * for a verified native fast panel. A slot count is capacity, not proof
+ * of rotation. The compositor chooses its own IOSurfaces. */
+static inline bool
+fb_wait_enabled(unsigned mode, bool alioth, bool verified120, bool direct, unsigned slots,
+    unsigned width, unsigned height)
+{
+	if (mode != 2) return mode != 0;
+	return alioth && verified120 && direct && slots >= 3 && width == 1080 && height == 2400;
+}
+
+enum fb_swap_reply { FB_SWAP_DONE, FB_SWAP_BUSY, FB_SWAP_SLEEP };
+enum { FB_WAIT_POLLS = 100, FB_WAIT_OLD_US = 100000 };
+
+/* Compare serials modulo 2^32. The current surface has been shown but
+ * cannot yet be reused. An old 'shown' query must not retire that page. */
+static inline enum fb_swap_reply
+fb_swap_answer(uint32_t panel, uint32_t swap, uint32_t options, uint32_t polls, uint64_t age_us)
+{
+	const bool shown = (options & 1u) != 0;
+	const uint32_t past = panel - swap;
+	if (!swap || (past < 0x80000000u && (shown || past != 0)) || (shown && age_us > FB_WAIT_OLD_US))
+		return FB_SWAP_DONE;
+	if (options & 0x80000000u) return FB_SWAP_BUSY;
+	return polls >= FB_WAIT_POLLS ? FB_SWAP_DONE : FB_SWAP_SLEEP;
+}
+
 /* Count actual direct issues, never assume that an allocated slot is in use.
  * Each report starts a new sample. A copied frame breaks the sequence.
  * overflow counts issues with an unlisted ID, not unique IDs. */
