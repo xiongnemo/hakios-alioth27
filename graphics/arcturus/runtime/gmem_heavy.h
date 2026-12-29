@@ -33,6 +33,23 @@ hm_gmem_screen_requested(uint32_t chip, const char *name, const char *args, bool
 	       hm_device_option(args, "metal_gmem_cycle", &value, &n) && !value;
 }
 
+/* Allow the native route in both arms. Do not change its history or thresholds. */
+static inline bool
+hm_gmem_grid_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *v;
+	size_t n;
+	if (chip != 0x06050002u || !name || strcmp(name, "backboardd") ||
+	    !hm_device_option(args, "metal_gmem_grid", &v, &n) || !v || n != strlen(name) || memcmp(v, name, n))
+		return false;
+	if (!hm_device_option(args, "metal_gmem_native", &v, &n)) return false;
+	if (v) return hm_gmem_screen_requested(chip, name, args, true);
+	return hm_device_option(args, "metal_gmem_off", &v, &n) && !v &&
+	       hm_device_option(args, "metal_gmem_draws", &v, &n) && !v &&
+	       hm_device_option(args, "metal_gmem_cycle", &v, &n) && !v &&
+	       hm_device_option(args, "metal_gmem_heavy", &v, &n) && !v;
+}
+
 static inline bool
 hm_gmem_heavy_requested(uint32_t chip, const char *name, const char *args)
 {

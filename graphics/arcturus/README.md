@@ -398,6 +398,23 @@ Expect `gmem-heavy: startup active=1` with `native=1`. Only `completed` with `10
 identifies an actual change. Timed passes already using GMEM, small passes, and ineligible
 passes cannot establish a gain. Compare at the same clock with the same gesture and seed.
 
+For a separate, off-by-default A650 trial add `metal_gmem_grid=backboardd`.
+Keep the native routing option the same on both runs. A full 1080×2400
+single-sample BGRA8 GMEM pass of at least 60 draws with at least half fetching
+can use 4×10 bins of 288×240 in place of 2×22 bins of 576×112. This is decided
+after clipping, attachment sharing and the choice between GMEM and sysmem.
+It requires a complete list of writable private fetch table entries and room
+for the new bin in each live attachment. It leaves the load and store masks,
+ordering, pixel math and visibility policy intact. More columns can change
+which bins a primitive reaches, so fewer bins alone do not establish a gain.
+
+Look for `gmem-grid: startup active=1`, then `gmem-grid: completed` for an
+actual change. With `metal_frame_map=backboardd` the selected timing windows
+include fence numbers for comparison with `frP:` and `tl: q`. The `changed` flag
+in `frP:` still refers to the native or heavy route. Check the tile count
+and completed fence separately. Reject a run with wrong pixels, faults,
+missing frames or a failed return to the boot display mode.
+
 Each `passlog:` line identifies the submitted fence `f` used by the kernel's `tl: Q` and `tl: q` records.
 `cb` brackets the command stream and `pt` brackets one pass. Both are raw 19.2 MHz GPU counter pairs.
 Multiply each endpoint by 5/96 to compare with `tl: q` in microseconds. `us` gives the pass duration.

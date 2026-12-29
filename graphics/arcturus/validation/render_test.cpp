@@ -9265,3 +9265,111 @@ TEST(native_compositor_after_two_light_draws_preserves_every_bgra_byte) {
         else CHECK(std::memcmp(reference.data(), pixels, bytes) == 0);
     }
 }
+
+// Read three targets through shuffled slots. Only the primary has a colour
+// output. The model checks all fetch pitches against the actual bin and the
+// row effect checks the primary's load, clipping, overlap, store and padding.
+TEST(native_grid_rewrites_every_fetch_pitch_after_sharing_and_preserves_pixels) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    constexpr uint32_t W = 1080, H = 2400;
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        Rig r;
+        auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
+        auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.load = LoadAction::kLoad;
+        pass.store = StoreAction::kStore;
+        pass.more[0].texture = b.get();
+        pass.more[1].texture = c.get();
+        pass.more[0].load = pass.more[1].load = LoadAction::kDontCare;
+        pass.more[0].store = pass.more[1].store = StoreAction::kDontCare;
+        Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "grid_fetch"};
+        if (mode != 3) {
+            const unsigned attachments[] = {2, 3, 1};
+            fb.fs.k.numTextureSlots = fb.fs.k.numSamp = 3;
+            for (unsigned i = 0; i < 3; ++i) {
+                fb.fs.k.textures[i] = fb.fs.k.textures[0];
+                fb.fs.k.textures[i].fbTarget = attachments[i];
+            }
+        }
+        const auto bytes = a->bytesPerRow() * H;
+        auto* pixels = static_cast<uint8_t*>(a->contents());
+        CHECK(pixels && bytes <= a->buffer()->length());
+        if (!pixels || bytes > a->buffer()->length()) return;
+        for (size_t i=0; i<bytes; ++i) pixels[i] = uint8_t(i * 37 + i / 953);
+        std::vector<uint8_t> expected(pixels, pixels + bytes);
+        r.fake->setTestShadeRow([](uint8_t* row, uint32_t count, bool bgra) {
+            for (; count; --count, row += 4) {
+                const unsigned r = bgra ? 2 : 0, b = 2 - r;
+                const uint8_t red = row[r];
+                row[r] = row[1]; row[1] = row[b]; row[b] = red; row[3] = 255;
+            }
+        });
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemGrid(mode != 0);
+        cb->setGmemBinning(mode != 2);
+        const unsigned draws = mode == 4 ? 59 : 113;
+        for (unsigned i = 0; i < draws; ++i) {
+            Draw d = wholeDraw(6,W,H);
+            Scissor s = i ? Scissor{(i * 67) % 913,(i * 43) % 2221,167,179} : Scissor{0,0,W,H};
+            if (i == 1) s = {W-1,H-1,1,1};
+            if (mode == 5) s = {1,0,W-1,240};
+            d.scissor = s;
+            CHECK(cb->draw(fb,pass,d,{},{}));
+            for (unsigned y=s.y; y<s.y+s.height; ++y)
+                for (unsigned x=s.x; x<s.x+s.width; ++x) {
+                    auto* p = &expected[y * a->bytesPerRow() + x * 4];
+                    std::swap(p[0],p[2]); std::swap(p[1],p[2]); p[3]=255;
+                }
+        }
+        CHECK_EQ(cb->gridChanges(), 0u);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto stats = r.fake->stats();
+        CHECK_EQ(stats.faults, 0u);
+        if (stats.faults) std::printf("model %u: %s\n", mode, stats.lastFault.c_str());
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        CHECK_EQ(cb->counts().draws, draws);
+        const bool changed = mode == 1 || mode == 2;
+        CHECK_EQ(cb->gridChanges(), changed ? 1u : 0u);
+        CHECK_EQ(cb->counts().tiles, changed ? 40u : mode == 3 ? 10u : mode == 5 ? 6u : 44u);
+        CHECK_EQ(stats.tileLoads, cb->counts().tiles);
+        CHECK_EQ(stats.tileStores, cb->counts().tiles);
+        CHECK(std::memcmp(expected.data(),pixels,bytes)==0);
+    }
+}
+
+// A 113/86 mix has both real fetch tables and shared non-fetch tables.
+// Crossing below half fetches must leave the strip plan and all tables intact.
+TEST(native_grid_requires_a_fetch_majority_and_preserves_the_thirty_tile_route) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        Rig r;
+        auto make = [&](PixelFormat f) { return target(r, 1080, 2400, kTextureUsageRenderTarget | kTextureUsageRead, f); };
+        auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.more[0].texture = b.get();
+        if (mode != 2) pass.more[1].texture = c.get();
+        const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "grid_mixed"};
+        const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "grid_pair"};
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemMinDraws(32);
+        cb->setGmemGrid(true);
+        cb->setGmemOff(0x04000280u);
+        cb->setGmemBinning(true);
+        for (unsigned i = 0; i < 113; ++i)
+            CHECK(cb->draw(i < (mode == 1 ? 56u : 86u) ? fb : mrt, pass, wholeDraw(6,1080,2400), {}, {}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->gridChanges(), mode == 0 ? 1u : 0u);
+        CHECK_EQ(cb->counts().tiles, mode == 0 ? 40u : mode == 1 ? 44u : 30u);
+        CHECK_EQ(cb->counts().binnedPasses, 1u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}

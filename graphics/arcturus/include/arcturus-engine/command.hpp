@@ -371,6 +371,8 @@ public:
     // Opt in to deciding the first heavy, fetching screen pass after light frames at close.
     void setGmemHeavy(bool on) { gmemHeavy_ = on; }
     void setGmemNative(bool on) { gmemNative_ = on; }
+    void setGmemGrid(bool on) { gmemGrid_ = on; }
+    unsigned gridChanges() const { return status() == kCompleted ? gridChanges_ : 0; }
     void logGmemHeavy(void (*emit)(unsigned, unsigned, unsigned, unsigned)) const {
         if (!emit || status() != kCompleted) return;
         for (const auto& p : heavyChanges_) emit(p.peak, p.draws, p.fetches, p.tiles);
@@ -471,7 +473,8 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
-    bool gmemHeavy_ = false, gmemNative_ = false;
+    bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false;
+    unsigned gridChanges_ = 0;
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
     bool gmemBinning_ = false;
@@ -590,6 +593,11 @@ private:
         // tile's own register writes, and closePass puts them in the tiles.
         bool gmem = false;
         render::GmemPlan plan;
+        // Only for the native grid trial. Draw tables are private, unsubmitted
+        // pieces owned by this command buffer until after its fence.
+        struct Pitch { uint8_t* word; uint32_t bpp; };
+        std::vector<Pitch> pitches;
+        bool canRefit = false;
         pm4::Stream bodies;
         RegShadow bodyRegs;
         // what the draws touch: the render area (X0 Y0 X1 Y1, the union of render::drawArea's) and the attachments they
