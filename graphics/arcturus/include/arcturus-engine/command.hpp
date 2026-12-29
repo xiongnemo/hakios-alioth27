@@ -440,7 +440,11 @@ public:
 #else
     static constexpr bool kSyncProgDefault = false;
 #endif
-    void setSyncProg(bool on) { syncProg_ = on; }
+    void setSyncProg(bool on) { syncProg_ = on; syncProgWords_ = 0; }
+    // ...only where one of the two draws has a program of more than WORDS words. In tiles the wait is replayed in every
+    // tile, and CoreAnimation changes its (short) programs at nearly every draw: some thousands of waits a frame. The
+    // programs that hung the GPU on 16.5 were long ones.
+    void setSyncProgLong(uint32_t words) { syncProg_ = true; syncProgWords_ = words; }
     // every fragment texture the null texture (1x1, always in the texture cache): wrong pictures, but a draw's time then
     // says what its shader costs without its texture reads -- a measurement switch, as setGmemOff is a bisect's
     void setNullFsTextures(bool on) { nullFsTextures_ = on; }
@@ -521,6 +525,7 @@ private:
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
     bool gmemBinning_ = false;
     bool syncProg_ = kSyncProgDefault;   // (setSyncProg)
+    uint32_t syncProgWords_ = 0;         // (setSyncProgLong; 0: whatever the length)
     bool nullFsTextures_ = false;
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
     std::string gmemWhy_;
@@ -713,6 +718,7 @@ private:
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         bool wroteSsbo = false;     // a shader wrote via UCHE/stib (needs CACHE_FLUSH_TS on close even before commit)
         uint64_t lastVsProgram = 0, lastFsProgram = 0;   // the last draw's programs, by address (setSyncProg)
+        uint32_t lastProgramWords = 0;                   // the longer of them (setSyncProgLong)
     };
     void closePass(bool flushCache = false);
     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)

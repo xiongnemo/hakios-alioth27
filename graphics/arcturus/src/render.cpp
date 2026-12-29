@@ -4804,7 +4804,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (vsProgram != open_->lastVsProgram || fsProgram != open_->lastFsProgram) {
         open_->lastVsProgram = vsProgram;
         open_->lastFsProgram = fsProgram;
-        if (syncProg_) {
+        const uint32_t longer = std::max<uint32_t>(program.vs.k.numWords, program.fs.k.numWords);
+        const bool next = syncProgWords_ == 0 || std::max(longer, open_->lastProgramWords) > syncProgWords_;   // (setSyncProgLong)
+        open_->lastProgramWords = longer;
+        if (syncProg_ && next) {
             into.waitForIdle();
             if (open_->dual) open_->sysStream.waitForIdle();
         }

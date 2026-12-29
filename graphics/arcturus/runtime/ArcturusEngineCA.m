@@ -10433,7 +10433,8 @@ hm_binning_on(void)
  * boot-arg metal_sync_prog=0 (or arcturus_sync_prog=0): no wait for idle before a draw whose programs are not the draw
  * before's (CommandBuffer::setSyncProg); metal_sync_prog=1 has them where the engine's default does not. That default is
  * on for the A650 alone: hakios 16.5's Mesa waits so there (metal_fd_sync_prog, since 24.12), as two draws of different
- * programs in flight hung its GPU. -1 when not given: the engine's default stands.
+ * programs in flight hung its GPU. -1 when not given: the engine's default stands. metal_sync_prog=N, N over 1: the wait
+ * only where one of the two draws has a program of more than N words (CommandBuffer::setSyncProgLong).
  */
 static int
 hm_sync_prog(void)
@@ -10445,7 +10446,11 @@ hm_sync_prog(void)
 
 		on = -1;
 		if (hm_boot_arg_value("metal_sync_prog=", val, sizeof(val))) {
-			on = atoi(val) != 0;
+			const int n = atoi(val);
+
+			on = n < 0 ? 0 : n;
+			hm_print("metal_sync_prog=%d: %s\n", on, on == 0 ? "no wait for idle where the program changes" :
+			    on == 1 ? "a wait for idle where the program changes" : "that wait only next to a program of more words");
 		}
 	}
 	return on;

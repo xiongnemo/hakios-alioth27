@@ -8296,6 +8296,25 @@ TEST(sync_prog_waits_for_idle_where_the_program_changes) {
     }
     CHECK_EQ(words[1], words[0] + 2);
     CHECK_EQ(words[2], CommandBuffer::kSyncProgDefault ? words[1] : words[0]);
+    // setSyncProgLong: as many waits as always when any program is over the bound, none when all are under it
+    for (int k = 0; k < 2; k++) {
+        Rig r;
+        auto t = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        render::Options o;
+        o.gmem = false;
+        auto cb = r.queue->commandBuffer();
+        cb->setSyncProgLong(k == 0 ? 1u : 1u << 20);
+        CHECK(cb->draw(flatProgram(), pass, wholeDraw(), Bindings{}, Bindings{}, o));
+        CHECK(cb->draw(colorProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}, o));
+        CHECK(cb->draw(colorProgram(), pass, wholeDraw(6), Bindings{}, Bindings{}, o));
+        CHECK_EQ(cb->streamWords(), k == 0 ? words[1] : words[0]);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().draws, 3u);
+    }
     CHECK_EQ(CommandBuffer::kSyncProgDefault, ARCTURUS_ENGINE_CHIP == 650);
 }
 
