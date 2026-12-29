@@ -25,6 +25,15 @@ gpu_cost_begin(struct gpu_cost *sample, unsigned start, uint64_t now_us)
 	return true;
 }
 
+/* Use the same clock sample for both intervals. The optional interval
+ * cannot arm sampling by itself or extend an overlapping window. */
+static inline bool
+gpu_cost_begin_pair(struct gpu_cost *sample, unsigned start, unsigned next, uint64_t now_us)
+{
+	return gpu_cost_begin(sample, start, now_us) ||
+	    (start && start <= 86400 && next >= start + 4 && gpu_cost_begin(sample, next, now_us));
+}
+
 static inline void
 gpu_cost_mark(struct gpu_cost *sample, enum gpu_cost_phase phase, uint64_t now_us)
 {

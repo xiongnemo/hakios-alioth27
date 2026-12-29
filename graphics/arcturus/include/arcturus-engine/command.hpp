@@ -253,8 +253,19 @@ public:
         int64_t at[Count] = {};
         // Also cover slow swipes with fewer than sixty draws or a different
         // surface. Keep this separate from the four route-specific slots.
-        static unsigned frameGroup(unsigned routes, uint64_t elapsedTicks) {
-            return routes ? routes : elapsedTicks > 19200000u / 120u ? 16u : 0u;
+        unsigned window = 0; // 0: original sampling, 1 or 2: chosen at creation, never at completion
+        static unsigned frameGroup(unsigned routes, uint64_t elapsedTicks, unsigned window = 0) {
+            unsigned mask = routes ? routes : elapsedTicks > 19200000u / 120u ? 16u : 0u;
+            if (!window) return mask;
+            if (window > 2) return 0;
+            // The first tiled pass may be cheap. Reserve a sample for each
+            // slower band in each window, even for an already-seen route.
+            constexpr uint64_t ms = 19200;
+            if (elapsedTicks >= 15 * ms) mask |= 256u;
+            else if (elapsedTicks >= 25 * ms / 2) mask |= 128u;
+            else if (elapsedTicks > 19200000u / 120u) mask |= 64u;
+            else if (elapsedTicks >= 15 * ms / 2) mask |= 32u;
+            return mask << (window == 2 ? 9 : 0);
         }
         // A diagnostic of texture flow, not a liveness proof. Preserve no
         // texture pointers. Only pass indices and bitsets leave this buffer.
@@ -282,7 +293,7 @@ public:
             return unsigned((at[i] - at[Start]) / 1000 - (at[i-1] - at[Start]) / 1000);
         }
     };
-    void enableSubmitCost();
+    void enableSubmitCost(unsigned window = 0);
     void beginSubmitCost();
     void logSubmitCost(void (*emit)(const char*)) const;
     // Log one sample via the completion thread, if all passes fit.

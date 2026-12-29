@@ -9153,6 +9153,24 @@ TEST(frame_map_keeps_a_slow_swipe_even_without_a_large_draw_count) {
     CHECK_EQ(Cost::frameGroup(4, 1), 4u);
 }
 
+TEST(paired_frame_map_preserves_slow_jobs_on_the_same_route) {
+    using C = CommandBuffer::SubmitCost;
+    CHECK_EQ(C::frameGroup(2, 143999, 1), 2u);
+    CHECK_EQ(C::frameGroup(2, 144000, 1), 34u);
+    CHECK_EQ(C::frameGroup(2, 160000, 1), 34u);
+    CHECK_EQ(C::frameGroup(2, 160001, 1), 66u);
+    CHECK_EQ(C::frameGroup(2, 239999, 1), 66u);
+    CHECK_EQ(C::frameGroup(2, 240000, 1), 130u);
+    CHECK_EQ(C::frameGroup(2, 288000, 1), 258u);
+    CHECK_EQ(C::frameGroup(2, 288000, 2), 258u << 9);
+    CHECK_EQ(C::frameGroup(2, 288000, 3), 0u);
+    const unsigned early = C::frameGroup(2, 999, 1);
+    const unsigned steady = C::frameGroup(2, 156000, 1);
+    const unsigned late = C::frameGroup(2, 320000, 2);
+    CHECK((steady & ~early) && !(late & (early | steady)));
+    CHECK_EQ(C::frameGroup(0, 144000, 0), 0u);
+}
+
 // Mirror probe 9u's full-screen tri_fb_fs (g,b,r,1) in the host command model.
 // This checks the submitted scissors, bin pitches, loads and stores, including
 // row padding. It does not execute an A650 shader or infer a real scene's alpha.
@@ -9191,7 +9209,7 @@ TEST(native_compositor_after_two_light_draws_preserves_every_bgra_byte) {
         cb->setGmemMinDraws(32);
         cb->setGmemTuned(true);
         cb->setGmemOff(0x04000280u);
-        cb->enableSubmitCost();
+        cb->enableSubmitCost(mode);
         cb->setProfile(true);
         cb->setGmemNative(mode == 2);
         cb->setGmemHeavy(mode == 1);
@@ -9226,10 +9244,15 @@ TEST(native_compositor_after_two_light_draws_preserves_every_bgra_byte) {
         static std::vector<std::string> trace;
         trace.clear();
         auto emit = [](const char* l) { trace.emplace_back(l); };
-        std::atomic<unsigned> seen{0};
+        // A second-window completion must survive the first window's
+        // entire allowance having been spent, even on the same route.
+        const unsigned prior = mode == 2 ? 0x1ffu : 0;
+        std::atomic<unsigned> seen{prior};
         CHECK(cb->logFrameMap(emit, seen));
         CHECK(!cb->logFrameMap(emit, seen));
-        CHECK_EQ(seen.load(), mode == 2 ? 4u : 1u);
+        CHECK_EQ((seen.load() & ~prior) & (mode == 2 ? 31u << 9 : 31u), mode == 2 ? 4u << 9 : 1u);
+        if (!mode) CHECK_EQ(seen.load(), 1u);
+        CHECK_EQ(seen.load() & prior, prior);
         CHECK_EQ(trace.size(), 1u);
         if (trace.size() == 1) {
             CHECK(trace[0].find("p=0/1 k=0 1080x2400 fmt=80 s=1 d=113 f=113") != std::string::npos);

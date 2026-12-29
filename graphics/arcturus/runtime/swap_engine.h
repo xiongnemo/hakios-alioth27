@@ -44,6 +44,19 @@ hm_sg_inside(uint64_t epoch, uint64_t us)
 	return epoch && us >= epoch && us - epoch < HM_SG_WINDOW * 1000000;
 }
 
+/* Zero when the second window is absent, too early, or overlaps. */
+static inline uint64_t
+hm_cost_second(uint64_t first, uint64_t second)
+{
+	return first && second > first && second - first >= HM_SG_WINDOW * 1000000 ? second : 0;
+}
+
+static inline unsigned
+hm_cost_window(uint64_t first, uint64_t second, uint64_t now)
+{
+	return hm_sg_inside(first, now) ? 1u : hm_sg_inside(hm_cost_second(first, second), now) ? 2u : 0u;
+}
+
 // A submitted buffer may have more than one IOSurface output. In this
 // case only the kernel's fence stamp can identify the affected layer.
 static inline uint32_t

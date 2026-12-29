@@ -266,6 +266,7 @@ gpuRefusalSaid(void)
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
 static uint32_t gGPURotation;                  /* fb_rotation=1 adds a breakdown within gpu_cost_at only. */
+static uint32_t gGPUCostNext;                  /* gpu_cost_next=S optionally sample a second four seconds at S, after the first window. */
 static uint32_t gGPUCostAt;                    /* gpu_cost_at=S times backboardd submissions for four seconds at uptime S (gpu_log=1). */
 static bool gGPUTraceOwner;                     /* gpu_log_owner=1 adds client name, pid and guard timing in us to gpu_log=1. */
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
@@ -640,6 +641,9 @@ HakiosGPUStart(void)
 
 	(void)PE_parse_boot_argn("fb_rotation", &gGPURotation, sizeof(gGPURotation));
 	(void)PE_parse_boot_argn("gpu_cost_at", &gGPUCostAt, sizeof(gGPUCostAt));
+	if (gGPUCostAt) {
+		(void)PE_parse_boot_argn("gpu_cost_next", &gGPUCostNext, sizeof(gGPUCostNext));
+	}
 	gGPUTraceOwner = PE_parse_boot_argn("gpu_log_owner", &owner, sizeof(owner)) && owner == 1;
 	gGPUCached = PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0;
 	(void)PE_parse_boot_argn("gpu_fair_ms", &gGPUFairMs, sizeof(gGPUFairMs));
@@ -2178,7 +2182,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	uint64_t began, nanos, again, held = 0;
 	struct gpu_cost cost;
 	const bool sample = gGPUCostAt && gpu_log && !fYields && proc_selfpid() == fPid &&
-	    gpu_cost_begin(&cost, gGPUCostAt, gpuCostUs());
+	    gpu_cost_begin_pair(&cost, gGPUCostAt, gGPUCostNext, gpuCostUs());
 	const bool ranges = sample && gGPURotation == 1;
 	struct gpu_cost_ranges pushed;
 	if (ranges) bzero(&pushed, sizeof(pushed));

@@ -883,8 +883,9 @@ void CommandBuffer::enqueue() {
     status_.compare_exchange_strong(expected, kEnqueued);
 }
 
-void CommandBuffer::enableSubmitCost() {
+void CommandBuffer::enableSubmitCost(unsigned window) {
     cost_ = std::make_unique<SubmitCost>();
+    cost_->window = window;
 }
 
 void CommandBuffer::beginSubmitCost() {
@@ -927,7 +928,7 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         if (p.width == 1080 && p.height == 2400 && p.draws >= 60)
             mask |= cost_->passes[i].changed ? 4u : p.tiles ? 2u : 1u;
     }
-    mask = SubmitCost::frameGroup(mask, t[2 * profiled_.size() - 1] - t[0]);
+    mask = SubmitCost::frameGroup(mask, t[2 * profiled_.size() - 1] - t[0], cost_->window);
     if (!mask || !(mask & ~seen.fetch_or(mask))) return false;
     for (size_t i = 0; i < profiled_.size(); ++i) {
         const auto& p = profiled_[i];

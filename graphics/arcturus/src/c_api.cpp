@@ -1465,6 +1465,10 @@ void arcturus_engine_cb_enable_submit_cost(arcturus_engine_cb* cb) {
     if (!cb->deferrer) cb->cb->enableSubmitCost();
 }
 
+void arcturus_engine_cb_enable_window_cost(arcturus_engine_cb* cb, unsigned window) {
+    if (!cb->deferrer && (window == 1 || window == 2)) cb->cb->enableSubmitCost(window);
+}
+
 void arcturus_engine_cb_log_submit_cost(arcturus_engine_cb* cb, void (*emit)(const char*)) {
     cb->cb->logSubmitCost(emit);
     // Bound the pass listing to one multi-pass frame per process. A
