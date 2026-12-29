@@ -61,6 +61,16 @@ static const struct fillCase fillWall[] = {
     {"rf", "fl_rampf", NULL, false, 4, false},      {"rf", "fl_rampf", NULL, false, 16, false},
 };
 
+// (a variant whose name begins with x: what reading a picture of the screen's size costs the first time. Every layer has a
+// picture of its own: "l" shared, its rows one after another, "c" the same pixels copied into a private one; n: noise, g: a
+// gradient)
+static const struct fillCase fillRead[] = {
+    {"rln", "fl_tex", NULL, true, 1, false}, {"rln", "fl_tex", NULL, true, 4, false},
+    {"rcn", "fl_tex", NULL, true, 1, false}, {"rcn", "fl_tex", NULL, true, 4, false},
+    {"rlg", "fl_tex", NULL, true, 1, false}, {"rlg", "fl_tex", NULL, true, 4, false},
+    {"rcg", "fl_tex", NULL, true, 1, false}, {"rcg", "fl_tex", NULL, true, 4, false},
+};
+
 static id<MTLRenderPipelineState> fillPipe(id<MTLDevice> device, id<MTLLibrary> lib, const char *fs, bool blend)
 {
     static NSMutableDictionary *made;
@@ -137,8 +147,41 @@ static int runFill(id<MTLDevice> device, id<MTLCommandQueue> q, const char *vari
         [ramp replaceRegion:MTLRegionMake2D(0, 0, 256, 1) mipmapLevel:0 withBytes:half bytesPerRow:sizeof(half)];
         [pattern replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:row bytesPerRow:32*4];
     }
-    const struct fillCase *cases = wall ? fillWall : fillCases;
-    const unsigned caseCount = wall ? sizeof(fillWall)/sizeof(fillWall[0]) : sizeof(fillCases)/sizeof(fillCases[0]);
+    const bool reads = variant[0] == 'x';
+    id<MTLTexture> pictures[2][2][4] = {};   // [private][gradient][layer]
+    for (unsigned g = 0; reads && g < 2; ++g) for (unsigned i = 0; i < 4; ++i) @autoreleasepool {
+        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1088 height:2432 mipmapped:NO];
+        t.storageMode = MTLStorageModeShared;
+        id<MTLTexture> flat = [device newTextureWithDescriptor:t];
+        t.storageMode = MTLStorageModePrivate;
+        t.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        id<MTLTexture> own = [device newTextureWithDescriptor:t];
+        if (!flat || !own) {
+            report("FAIL fill pictures");
+            return 1;
+        }
+        static uint32_t line[1088];
+        uint32_t seed = 1u + i*977u + g*7919u;
+        for (unsigned y = 0; y < 2432; ++y) {
+            for (unsigned x = 0; x < 1088; ++x) {
+                seed = seed*1664525u + 1013904223u;
+                line[x] = g ? ((x >> 3) + i) << 16 | (y >> 4) << 8 | ((x + y) >> 5) | 0xff000000u : seed | 0xff000000u;
+            }
+            [flat replaceRegion:MTLRegionMake2D(0, y, 1088, 1) mipmapLevel:0 withBytes:line bytesPerRow:sizeof(line)];
+        }
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+        [copy copyFromTexture:flat sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1088, 2432, 1)
+                    toTexture:own destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [copy endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) report("FAIL fill picture copy");
+        pictures[0][g][i] = flat;
+        pictures[1][g][i] = own;
+    }
+    const struct fillCase *cases = reads ? fillRead : wall ? fillWall : fillCases;
+    const unsigned caseCount = reads ? sizeof(fillRead)/sizeof(fillRead[0]) : wall ? sizeof(fillWall)/sizeof(fillWall[0]) : sizeof(fillCases)/sizeof(fillCases[0]);
     unsigned good = 0, count = 0;
     // (the source drawn once, and both targets given a first content)
     for (unsigned t = 0; t < 3; ++t) @autoreleasepool {
@@ -187,6 +230,7 @@ static int runFill(id<MTLDevice> device, id<MTLCommandQueue> q, const char *vari
                     const float x = (float)(i % 10), y = (float)(i / 10);
                     const float r[4] = {c->small ? x*0.2f - 1.f : -1.f, c->small ? y*0.2f - 1.f : -1.f, c->small ? 0.2f : 2.f, c->small ? 0.2f : 2.f};
                     if (i == 0 || a != b) [enc setRenderPipelineState:i & 1 ? b : a];
+                    if (reads) [enc setFragmentTexture:pictures[c->name[1] == 'c'][c->name[2] == 'g'][i & 3] atIndex:0];
                     if (i == 0 || c->small) [enc setVertexBytes:r length:sizeof(r) atIndex:1];
                     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
                 }
