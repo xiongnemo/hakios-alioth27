@@ -2329,19 +2329,26 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             if ((activeColorMask & (1u << i)) == 0) components &= ~(0xfu << (4 * i));
         }
+        uint32_t mrt = numRt;
+        if (mrtWritten && !dual) {
+            while (mrt > 1 && ((activeColorMask >> (mrt - 1) & 1) == 0 || (program.moreBlend[mrt - 2].writeMask & 0xf) == 0)) {
+                mrt--;
+                components &= ~(0xfu << (4 * mrt));
+            }
+        }
         // (a depth written by the stage, into a pass with a depth attachment: its register, and FRAG_WRITES_Z, as
         // tu6_emit_fs_outputs sets them for a stage writing FRAG_RESULT_DEPTH)
         const bool fragDepth = fs.depthRegid != kRegidNone && pass.depth != nullptr;
         uint32_t out[3 + kMaxColorOutputs] = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, kRegidNone, kRegidNone, dual),
-                                              A6XX_SP_FS_OUTPUT_CNTL1_MRT(numRt)};
+                                              A6XX_SP_FS_OUTPUT_CNTL1_MRT(mrt)};
         uint32_t outCount = 3;
         for (uint32_t i = 0; i < numOut && i < kMaxColorOutputs; i++) {
-            const uint32_t regid = (activeColorMask & (1u << i)) != 0 ? fs.colorRegid[i] : kRegidNone;
+            const uint32_t regid = (activeColorMask & (1u << i)) != 0 && (i < mrt || dual) ? fs.colorRegid[i] : kRegidNone;
             out[outCount++] = spFsOutputReg(regid, fs.colorHalf[i] != 0);
         }
         sFsOutputs.registers(REG_A6XX_SP_FS_RENDER_COMPONENTS, out, outCount);
         regs(sFsOutputs, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
-                                                   A6XX_RB_FS_OUTPUT_CNTL1_MRT(numRt), components});
+                                                   A6XX_RB_FS_OUTPUT_CNTL1_MRT(mrt), components});
     }
     // 15. the rasterizer (tu6_emit_rast, tu_pipeline.cc:3120-3218; fd6_rasterizer.cc:22-140): GRAS_CL_CNTL with Metal's
     // [0, 1] depth (ZERO_GB_SCALE_Z) and VP_CLIP_CODE_IGNORE (0xc0, turnip's for Vulkan); GRAS_SU_CNTL the draw's cull

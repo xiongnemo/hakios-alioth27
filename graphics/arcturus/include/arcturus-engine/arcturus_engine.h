@@ -756,6 +756,8 @@ void arcturus_engine_set_tile_waits(int on);
 /* 1: a fragment stage that reads its position's x and y alone asks for no barycentric (render::fragCoordAlone); before
  * any command buffer is made */
 void arcturus_engine_set_frag_coord(int on);
+/* 1: a draw's output count up to the last target it writes (render::mrtWritten); before any command buffer is made */
+void arcturus_engine_set_mrt_count(int on);
 /* a measuring program's record of its own command buffers, a line at a time (engine::streamDump); NULL: none */
 void arcturus_engine_set_stream_dump(void (*emit)(const char *line));
 int arcturus_engine_cb_perf_counters(arcturus_engine_cb *cb, char *out, unsigned cap);

@@ -569,6 +569,10 @@ inline bool tileWaits = true;
 // position (fd6_program.cc need_size, tu_shader.cc). With it a fetch in raster order ran one wave at a time: a layer of
 // 1080 x 2400 took 559 us, without it 182 (the vendor's 256). Keep it with z, w, facing or a separate centre reciprocal W.
 inline bool fragCoordAlone = false;
+// arcturus_engine_set_mrt_count(1): MRT in SP_FS_OUTPUT_CNTL1 and RB_FS_OUTPUT_CNTL1 counts up to the last target a draw
+// writes, not all the outputs its stage declares: CoreAnimation's stages declare three and mostly write one. The whole
+// process's, set before its first command buffer. Off by default.
+inline bool mrtWritten = false;
 
 struct GmemPlan {
     // Where in GMEM each colour attachment's bin lies (RB_MRT's BASE_GMEM) and how much room it has there: GMEM below

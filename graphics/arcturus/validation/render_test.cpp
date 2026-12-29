@@ -7897,6 +7897,30 @@ TEST(gmem_for_a_pass_of_enough_draws_decided_at_its_end) {
     CHECK(cb->counts().gmemPasses == 0 && cb->counts().passes == 1);
 }
 
+// (set_mrt_count) a stage of two outputs into a pass of one attachment, or with the second one's writes masked: MRT 1 and
+// one target's components in both copies with the switch, 2 without it; 2 with it too where the second is written
+TEST(the_output_count_stops_at_the_last_target_written) {
+    enum Second { written, masked, absent };
+    for (Second second : {written, masked, absent}) for (const bool on : {false, true}) {
+        Rig r;
+        auto t = target(r), u = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        if (second != absent) pass.more[0].texture = u.get();
+        Program p{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
+        if (second == masked) p.moreBlend[0].writeMask = 0;
+        render::mrtWritten = on;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(p, pass, wholeDraw(), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        render::mrtWritten = false;
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().lastDraw.mrtCount, on && second != written ? 1u : 2u);
+    }
+}
+
 // Two layers over the whole of a large target go to tiles where a tile's draws do not wait for idle (kTileLayers): at the
 // first time, and by the like's record afterwards. One layer, three draws of small scissors and a small target stay in
 // sysmem, and so does everything while the tiles wait (the default outside the A650's plug-in).

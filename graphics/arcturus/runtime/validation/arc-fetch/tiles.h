@@ -28,10 +28,10 @@ static int runTiles(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
             return 1;
         }
     }
-    // [attachments 1 or 3][program: a, b, all]
+    // [attachments 1 or 3][program: a, b, all] ("o": the stage that declares three outputs, all blended layers of it)
     id<MTLRenderPipelineState> pipes[2][3] = {};
     static const char *const names[3] = {"tc_a", "tc_b", "tc_all"};
-    for (unsigned m = 0; m < 2; ++m) for (unsigned k = 0; k < 2 + m; ++k) {
+    for (unsigned m = 0; m < 2; ++m) for (unsigned k = 0; k < 3; ++k) {
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = [lib newFunctionWithName:@"tc_v"];
         d.fragmentFunction = [lib newFunctionWithName:@(names[k])];
@@ -39,7 +39,7 @@ static int runTiles(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
             d.colorAttachments[i].pixelFormat = formats[i];
             if (i && k < 2) d.colorAttachments[i].writeMask = MTLColorWriteMaskNone;
         }
-        if (k < 2) {
+        if (k < 2 || m == 0) {
             MTLRenderPipelineColorAttachmentDescriptor *a = d.colorAttachments[0];
             a.blendingEnabled = YES;
             a.sourceRGBBlendFactor = a.sourceAlphaBlendFactor = MTLBlendFactorOne;
@@ -52,7 +52,7 @@ static int runTiles(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
     }
     static const struct { const char *name; unsigned draws; bool small, turns; } cases[] = {
         {"1", 1, false, false}, {"4", 4, false, false}, {"16", 16, false, false}, {"s", 25, true, false}, {"s", 100, true, false},
-        {"w", 25, true, true}, {"w", 100, true, true}};
+        {"w", 25, true, true}, {"w", 100, true, true}, {"o", 4, false, false}, {"o", 16, false, false}};
     unsigned good = 0;
     const unsigned count = 2*sizeof(cases)/sizeof(cases[0]);
     for (unsigned m = 0; m < 2; ++m) for (unsigned j = 0; j < count/2; ++j) @autoreleasepool {
@@ -73,7 +73,7 @@ static int runTiles(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
             for (unsigned i = 0; i < cases[j].draws; ++i) {
                 const float x = (float)(i % 10), y = (float)(i / 10);
                 const float r[4] = {cases[j].small ? x*0.2f - 1.f : -1.f, cases[j].small ? y*0.2f - 1.f : -1.f, cases[j].small ? 0.2f : 2.f, cases[j].small ? 0.2f : 2.f};
-                const unsigned want = m && i == 0 ? 2 : cases[j].turns ? i & 1 : 0;
+                const unsigned want = (m && i == 0) || cases[j].name[0] == 'o' ? 2 : cases[j].turns ? i & 1 : 0;
                 if (i < 2 || cases[j].turns) [e setRenderPipelineState:pipes[m][want]];
                 [e setVertexBytes:r length:sizeof(r) atIndex:1];
                 [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];

@@ -4769,6 +4769,11 @@ hm_device_policy(uint32_t chip)
 		hm_pass_merge = mine != NULL && strstr(mine, "metal_merge=") != NULL ? hm_metal_opt_in(chip, name, mine, "metal_merge") :
 		    hm_metal_opt_in(chip, name, args, "metal_merge");
 		if (hm_pass_merge) hm_print("metal-merge: passes into the same attachments joined in %s\n", name);
+		if (mine != NULL && strstr(mine, "metal_mrt_count=") != NULL ? hm_metal_opt_in(chip, name, mine, "metal_mrt_count") :
+		    hm_metal_opt_in(chip, name, args, "metal_mrt_count")) {
+			arcturus_engine_set_mrt_count(1);
+			hm_print("metal-mrt: outputs counted up to the last one written in %s\n", name);
+		}
 		const bool alone = hm_vendor_way(chip, name, args, mine, "metal_frag_coord");
 		const bool nowait = hm_vendor_way(chip, name, args, mine, "metal_tile_nowait");
 		if (alone) arcturus_engine_set_frag_coord(1);
