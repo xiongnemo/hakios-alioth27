@@ -335,9 +335,9 @@ extern bool hakios_vm_privileged(void);
  * Where the slabs come from. kmem_alloc(kernel_map, KMA_DATA_SHARED) takes them from the kernel's shared data range
  * (vm_kern.c, kmem_apply_security_policy), and there, once launchd runs, each goes into a slot of a chunk of guard
  * objects (vm_map_store.c: with this kernel's 37-bit pointers a 2 MB allocation is one of the 8 slots of a 16 MB
- * chunk, 6 of them given out). That range is small here: 508 MB on the alioth board, what the zone map's 24 GB and the
+ * chunk, 6 of them given out). The range was 508 MB on the 12-26 alioth build, what the zone map's 24 GB and the
  * other claims leave of the kernel's address space split three ways (vm_kern.c, kmem_add_extra_claims), the private
- * data range as small -- and IOKit's buffers, the IOSurfaces and the GPU's memory are in it too. On 12-26's iOS 27
+ * data range as small. The shared range also backs IOSurfaces and UPL mappings. On 12-26's iOS 27
  * boots it said KERN_NO_SPACE with 136 slabs, 272 MB, held and 1.5 GB of memory available, the GPU in use or not:
  * from then on every write to /private/var was refused (ENOSPC), SpringBoard exiting on SQLITE_FULL.
  *
@@ -355,6 +355,14 @@ extern bool hakios_vm_privileged(void);
  */
 static TUNABLE(uint32_t, ramfs_map_arg, "ramfs_map", UINT32_MAX);
 static TUNABLE(uint32_t, ramfs_map_mb, "ramfs_map_mb", 1024);
+/*
+ * Boot-arg ramfs_guard=1 (default off) requires an IOKit pageable map at mount and stops file
+ * growth with ENOSPC at ramfs_map_mb (at most 1024 MiB) or if that map refuses a slab.
+ * No fallback to the shared range needed by APFS for page-ins.
+ */
+static TUNABLE(uint32_t, ramfs_guard, "ramfs_guard", 0);
+static uint32_t ramfs_guard_claims;             /* live, being allocated or still being unmapped, under ramfs_slab_lock */
+static _Atomic uint64_t ramfs_guard_stops, ramfs_guard_writes, ramfs_guard_retries, ramfs_guard_clones;
 /* Resolve an omitted argument from the board, including the explicit zero override on alioth. */
 static bool
 ramfs_map_enabled(void)
@@ -400,7 +408,7 @@ ramfs_slab_failed(const char *what, kern_return_t kr, bool wait)
 	}
 }
 
-/* IOKit's pageable map refused a slab, said the 1st, 2nd, 4th... time: the slab is asked of kernel_map then */
+/* Refusal falls back to kernel_map only without the guard. */
 static void
 ramfs_map_refused(kern_return_t kr, bool wait)
 {
@@ -408,8 +416,8 @@ ramfs_map_refused(kern_return_t kr, bool wait)
 
 	if ((n & (n - 1)) == 0) {
 		hakios_say("ramfs: IOKit's pageable map refused a slab (%llu times): kmem_alloc %d, %s; %u of ramfs's slabs in it, "
-		    "%u in all; the slab asked of kernel_map\n", n, kr, wait ? "for a writer" : "for the pager", ramfs_map_slabs,
-		    ramfs_nslabs);
+		    "%u in all; %s\n", n, kr, wait ? "for a writer" : "for the pager", ramfs_map_slabs,
+		    ramfs_nslabs, ramfs_guard == 1 ? "no fallback" : "the slab asked of kernel_map");
 	}
 }
 
@@ -431,12 +439,24 @@ ramfs_slabs_minute(void)
 	const uint64_t failures = os_atomic_load(&ramfs_slab_failures, relaxed);
 	const unsigned long long shared = (unsigned long long)(kmem_range_id_size(KMEM_RANGE_ID_DATA_SHARED) >> 20);
 
+	if (ramfs_guard == 1 && os_atomic_load(&ramfs_map, acquire) != VM_MAP_NULL) {
+		lck_mtx_lock(&ramfs_slab_lock);
+		const uint32_t used = ramfs_nslabs, peak = ramfs_slabs_most, mapped = ramfs_map_slabs;
+		const uint32_t claims = ramfs_guard_claims;
+		lck_mtx_unlock(&ramfs_slab_lock);
+		hakios_say("ramfs: slabs guard used=%u peak=%u claimed=%u limit=%u spill=%u full=%llu refused=%llu failed=%llu "
+		    "writes=%llu retries=%llu clones=%llu\n",
+		    used, peak, claims, ramfs_map_room, used - mapped, os_atomic_load(&ramfs_guard_stops, relaxed),
+		    os_atomic_load(&ramfs_map_refusals, relaxed), failures, os_atomic_load(&ramfs_guard_writes, relaxed),
+		    os_atomic_load(&ramfs_guard_retries, relaxed), os_atomic_load(&ramfs_guard_clones, relaxed));
+	}
 	if (os_atomic_load(&ramfs_map, relaxed) != VM_MAP_NULL) {
 		hakios_say("ramfs: %u slabs, %llu MB (the most %u; %llu made, %llu given back); %u of them in IOKit's pageable map "
 		    "(ramfs_map=1, %u MB of it at most), which refused %llu, the rest in kernel_map's shared data range of "
 		    "%llu MB; no slab had %llu times\n", ramfs_nslabs, os_atomic_load(&ramfs_slab_bytes, relaxed) >> 20,
 		    ramfs_slabs_most, os_atomic_load(&ramfs_slabs_made, relaxed), os_atomic_load(&ramfs_slabs_freed, relaxed),
-		    ramfs_map_slabs, ramfs_map_mb, os_atomic_load(&ramfs_map_refusals, relaxed), shared, failures);
+		    ramfs_map_slabs, ramfs_guard == 1 ? MIN(1024u, ramfs_map_mb) : ramfs_map_mb,
+		    os_atomic_load(&ramfs_map_refusals, relaxed), shared, failures);
 	} else if (ramfs_map_enabled() || failures != 0) {
 		hakios_say("ramfs: %u slabs, %llu MB (the most %u; %llu made, %llu given back), all in kernel_map's shared data "
 		    "range of %llu MB; no slab had %llu times; IOKit's pageable map not used: %s\n", ramfs_nslabs,
@@ -467,21 +487,33 @@ ramfs_map_make(void)
 	}
 	if (!ramfs_map_enabled()) {
 		ramfs_map_why = "not asked for (ramfs_map=0)";
+		if (ramfs_guard == 1) {
+			return;
+		}
 		hakios_say("ramfs: slabs from kernel_map, its shared data range of %llu MB (ramfs_map=1: IOKit's pageable map "
 		    "first)\n", shared);
 		return;
 	}
-	ramfs_map_room = (uint32_t)(((uint64_t)ramfs_map_mb << 20) / slab);
+	const uint32_t limit = ramfs_guard == 1 ? MIN(1024u, ramfs_map_mb) : ramfs_map_mb;
+	ramfs_map_room = (uint32_t)(((uint64_t)limit << 20) / slab);
 	kr = IOIteratePageableMaps((vm_size_t)slab, ramfs_iokit_map, &map);
 	if (kr != KERN_SUCCESS || map == VM_MAP_NULL || ramfs_map_room == 0) {
 		ramfs_map_why = kr != KERN_SUCCESS ? "IOIteratePageableMaps refused" :
 		    map == VM_MAP_NULL ? "IOKit has no pageable map" : "ramfs_map_mb is less than a slab";
+		if (ramfs_guard == 1) {
+			return; /* mount reports the refusal */
+		}
 		hakios_say("ramfs: ramfs_map=1 but no slabs of IOKit's pageable map (%s, %d): slabs from kernel_map, its shared "
 		    "data range of %llu MB\n", ramfs_map_why, kr, shared);
 		return;
 	}
 	ramfs_map_why = "";
 	os_atomic_store(&ramfs_map, map, release);
+	if (ramfs_guard == 1) {
+		hakios_say("ramfs: slabs guard active slabs=%u MiB=%llu fallback=0 shared_MiB=%llu\n",
+		    ramfs_map_room, (slab * ramfs_map_room) >> 20, shared);
+		return;
+	}
 	hakios_say("ramfs: slabs of IOKit's pageable map (ramfs_map=1), %u MB of it at most; then of kernel_map's shared data "
 	    "range of %llu MB\n", ramfs_map_mb, shared);
 }
@@ -541,6 +573,44 @@ ramfs_slab_take(bool wait, bool *zero)
 	return NULL;
 }
 
+/* Account local metadata and all mounts' file pages. Availability is
+ * advisory, the slab lock arbitrates actual allocations. */
+static uint64_t
+ramfs_available(uint64_t quota, uint64_t used)
+{
+	uint64_t avail = quota - MIN(used, quota);
+
+	if (ramfs_guard == 1) {
+		const uint64_t limit = (uint64_t)ramfs_map_room * RAMFS_SLAB_PAGES;
+		const uint64_t taken = os_atomic_load(&ramfs_pages_in_use, relaxed);
+		avail = MIN(avail, limit - MIN(limit, taken));
+	}
+	return avail;
+}
+
+/* Count actual ENOSPC results separately from refused spare pages.
+ * A sparse zero write, for example, can succeed without a spare. */
+static void
+ramfs_guard_enospc(_Atomic uint64_t *count, const char *op)
+{
+	uint64_t n = os_atomic_inc(count, relaxed);
+
+	if ((n & (n - 1)) == 0) {
+		hakios_say("ramfs: slabs guard ENOSPC op=%s count=%llu\n", op, n);
+	}
+}
+
+/* A retiring mapping still occupies the VM until kmem_free returns. */
+static void
+ramfs_guard_release(void)
+{
+	if (ramfs_guard == 1) {
+		lck_mtx_lock(&ramfs_slab_lock);
+		ramfs_guard_claims--;
+		lck_mtx_unlock(&ramfs_slab_lock);
+	}
+}
+
 static void *
 ramfs_page_alloc(bool wait)
 {
@@ -551,27 +621,41 @@ ramfs_page_alloc(bool wait)
 
 	lck_mtx_lock(&ramfs_slab_lock);
 	page = ramfs_slab_take(wait, &zero);
-	lck_mtx_unlock(&ramfs_slab_lock);
 	if (page == NULL) {
 		const kma_flags_t flags = KMA_PAGEABLE | KMA_DATA_SHARED | (wait ? KMA_NONE : KMA_NOPAGEWAIT);
 		vm_map_t map = os_atomic_load(&ramfs_map, acquire);
 		kern_return_t kr = KERN_SUCCESS;
 
-		/* a slab more: its memory is the VM's to give when touched, zero; of IOKit's pageable map first (ramfs_map=1) */
-		if (map != VM_MAP_NULL && ramfs_map_slabs >= ramfs_map_room) {
-			map = VM_MAP_NULL;      /* (ramfs's share of it taken: of kernel_map) */
+		/* Reserve before dropping the lock. Two mounts can grow at once. Never
+		 * carry the lock through kmem_alloc or a diagnostic. Existing pages
+		 * and holes need no new slab, even with all slots claimed. */
+		if (ramfs_guard == 1) {
+			if (map == VM_MAP_NULL || ramfs_guard_claims >= ramfs_map_room) {
+				lck_mtx_unlock(&ramfs_slab_lock);
+				uint64_t n = os_atomic_inc(&ramfs_guard_stops, relaxed);
+				if ((n & (n - 1)) == 0) {
+					hakios_say("ramfs: slabs guard full=%llu caller=%s limit=%u\n",
+					    n, wait ? "writer" : "pager", ramfs_map_room);
+				}
+				return NULL;
+			}
+			ramfs_guard_claims++;
+		} else if (map != VM_MAP_NULL && ramfs_map_slabs >= ramfs_map_room) {
+			map = VM_MAP_NULL;
 		}
+		lck_mtx_unlock(&ramfs_slab_lock);
 		slab = wait ? kalloc_type(struct ramfs_slab, Z_WAITOK | Z_ZERO | Z_NOFAIL) : kalloc_type(struct ramfs_slab, Z_NOWAIT | Z_ZERO);
 		if (slab != NULL && map != VM_MAP_NULL &&
 		    (kr = kmem_alloc(map, &base, RAMFS_SLAB_PAGES * PAGE_SIZE, flags, VM_KERN_MEMORY_FILE)) != KERN_SUCCESS) {
 			ramfs_map_refused(kr, wait);
 			map = VM_MAP_NULL;
 		}
-		if (slab != NULL && map == VM_MAP_NULL) {
+		if (slab != NULL && map == VM_MAP_NULL && ramfs_guard != 1) {
 			map = kernel_map;
 			kr = kmem_alloc(kernel_map, &base, RAMFS_SLAB_PAGES * PAGE_SIZE, flags, VM_KERN_MEMORY_FILE);
 		}
 		if (slab == NULL || kr != KERN_SUCCESS) {
+			ramfs_guard_release();
 			ramfs_slab_failed(slab == NULL ? "its record not had" : "its memory refused", kr, wait);
 			if (slab != NULL) {
 				kfree_type(struct ramfs_slab, slab);
@@ -590,6 +674,7 @@ ramfs_page_alloc(bool wait)
 				lck_mtx_unlock(&ramfs_slab_lock);
 				ramfs_slab_failed("the table of slabs not grown", KERN_SUCCESS, wait);
 				kmem_free(map, base, RAMFS_SLAB_PAGES * PAGE_SIZE);
+				ramfs_guard_release();
 				kfree_type(struct ramfs_slab, slab);
 				return NULL;
 			}
@@ -616,13 +701,21 @@ ramfs_page_alloc(bool wait)
 		}
 		os_atomic_inc(&ramfs_slabs_made, relaxed);
 		os_atomic_add(&ramfs_slab_bytes, (uint64_t)RAMFS_SLAB_PAGES * PAGE_SIZE, relaxed);
-		page = ramfs_slab_take(wait, &zero);
-		lck_mtx_unlock(&ramfs_slab_lock);
-		if (page == NULL) {
-			ramfs_slab_failed("no page in the new slab", KERN_SUCCESS, wait);
-			return NULL;
+		if (ramfs_guard == 1) {
+			/* An intervening free must not leave a new empty slab charged. */
+			slab->used[0] = slab->touched[0] = 1;
+			slab->nused = 1;
+			page = (void *)base;
+		} else {
+			page = ramfs_slab_take(wait, &zero);
+			if (page == NULL) {
+				lck_mtx_unlock(&ramfs_slab_lock);
+				ramfs_slab_failed("no page in the new slab", KERN_SUCCESS, wait);
+				return NULL;
+			}
 		}
 	}
+	lck_mtx_unlock(&ramfs_slab_lock);
 	if (zero) {
 		bzero(page, PAGE_SIZE);
 	}
@@ -659,6 +752,7 @@ ramfs_page_free(void *page)
 	lck_mtx_unlock(&ramfs_slab_lock);
 	if (gone != NULL) {
 		kmem_free(gone->map, gone->base, RAMFS_SLAB_PAGES * PAGE_SIZE);
+		ramfs_guard_release();
 		kfree_type(struct ramfs_slab, gone);
 	}
 }
@@ -1780,7 +1874,7 @@ ramfs_copy_pages(struct ramfs_node *src, struct ramfs_node *dst)
 			spare = ramfs_page_alloc(true);
 			lck_mtx_lock(&rm->rm_lock);
 			if (spare == NULL) {
-				error = ENOMEM;
+				error = ramfs_guard == 1 ? ENOSPC : ENOMEM;
 				break;
 			}
 			if (i >= src->rn_nslots || src->rn_pages[i] == NULL) {
@@ -1809,6 +1903,9 @@ ramfs_copy_pages(struct ramfs_node *src, struct ramfs_node *dst)
 	lck_mtx_unlock(&rm->rm_lock);
 	if (spare != NULL) {
 		ramfs_page_free(spare);
+	}
+	if (ramfs_guard == 1 && error == ENOSPC) {
+		ramfs_guard_enospc(&ramfs_guard_clones, "clone");
 	}
 	/* A fresh clone owns all the pages actually copied, including any
 	 * partial result on error. Sparse holes did not cost a memcpy. */
@@ -2469,10 +2566,15 @@ ramfs_write(struct vnop_write_args *ap)
 		if (ubc_pages_resident(vp)) {
 			ramfs_refresh_cache(vp, node, start, (uint64_t)uio_offset(uio));
 		}
+		if (ramfs_guard == 1 && error == ENOSPC) {
+			ramfs_guard_enospc(&ramfs_guard_writes, "short");
+		}
 		/* a partial write is a success */
 		if (error == ENOSPC || error == ENOMEM || error == EFBIG) {
 			error = 0;
 		}
+	} else if (ramfs_guard == 1 && error == ENOSPC) {
+		ramfs_guard_enospc(&ramfs_guard_writes, "write");
 	}
 	lck_rw_unlock_exclusive(&node->rn_io_lock);
 	return error;
@@ -2850,6 +2952,9 @@ ramfs_pageout(struct vnop_pageout_args *ap)
 			ubc_upl_commit_range(upl, ap->a_pl_offset, size, UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
 		}
 	}
+	if (ramfs_guard == 1 && error == ENOSPC) {
+		ramfs_guard_enospc(&ramfs_guard_retries, "pageout");
+	}
 	return error;
 }
 
@@ -3160,6 +3265,10 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 		return 0;
 	}
 	ramfs_map_make();               /* (the first mount: IOKit's pageable map, if asked for; where the slabs come from) */
+	if (ramfs_guard == 1 && os_atomic_load(&ramfs_map, acquire) == VM_MAP_NULL) {
+		hakios_say("ramfs: slabs guard refused mount (%s)\n", ramfs_map_why);
+		return ENOSPC;
+	}
 	rm = kalloc_type(struct ramfs_mount, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	lck_mtx_init(&rm->rm_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
 	rm->rm_mp = mp;
@@ -3178,6 +3287,9 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	 * and would not capture.
 	 */
 	rm->rm_max_pages = (max_mem / 2) / PAGE_SIZE;
+	if (ramfs_guard == 1) {
+		rm->rm_max_pages = MIN(rm->rm_max_pages, (uint64_t)ramfs_map_room * RAMFS_SLAB_PAGES);
+	}
 
 	rm->rm_hash = kalloc_type(struct ramfs_node *, RAMFS_HASH_SIZE, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
@@ -3294,12 +3406,14 @@ ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 	nodes = rm->rm_nodes;
 	lck_mtx_unlock(&rm->rm_lock);
 
+	const uint64_t avail = ramfs_available(rm->rm_max_pages, used);
+
 	VFSATTR_RETURN(fsap, f_objcount, nodes);
 	VFSATTR_RETURN(fsap, f_bsize, PAGE_SIZE);
 	VFSATTR_RETURN(fsap, f_iosize, PAGE_SIZE);
 	VFSATTR_RETURN(fsap, f_blocks, rm->rm_max_pages);
-	VFSATTR_RETURN(fsap, f_bfree, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
-	VFSATTR_RETURN(fsap, f_bavail, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
+	VFSATTR_RETURN(fsap, f_bfree, avail);
+	VFSATTR_RETURN(fsap, f_bavail, avail);
 	VFSATTR_RETURN(fsap, f_bused, used);
 	VFSATTR_RETURN(fsap, f_files, rm->rm_max_pages);
 	VFSATTR_RETURN(fsap, f_ffree, rm->rm_max_pages - MIN(nodes, rm->rm_max_pages));
