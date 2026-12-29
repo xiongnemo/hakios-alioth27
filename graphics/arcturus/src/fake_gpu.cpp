@@ -2880,7 +2880,9 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 const uint32_t reg = p[0] & CP_REG_TO_MEM_0_REG__MASK;
                 const uint64_t to = p[1] | uint64_t(p[2]) << 32;
                 uint8_t* d = at(to, 8);
-                if (reg != 0x0980 || !(p[0] & CP_REG_TO_MEM_0_64B) || d == nullptr || to % 8 != 0) {
+                // (and the performance counters, RBBM_PERFCTR_CP to _CMP, each a pair of registers: they count here as well)
+                const bool counter = reg >= 0x0400 && reg < 0x04fa && reg % 2 == 0;
+                if ((reg != 0x0980 && !counter) || !(p[0] & CP_REG_TO_MEM_0_64B) || d == nullptr || to % 8 != 0) {
                     fault(text("CP_REG_TO_MEM of register %#x to %#llx: the fake serves CP_ALWAYS_ON_COUNTER, 64-bit, into a buffer", reg, to));
                     return false;
                 }
