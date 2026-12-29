@@ -446,6 +446,15 @@ at every draw and 559 with a framebuffer fetch. It now takes 163, 163 and 182.
 
 `metal_tile_nowait` and `metal_frag_coord` also take the name of one process.
 
+`metal_merge=backboardd` is off by default. CoreAnimation draws the screen in several passes a
+frame with small blurs between them, and the uncompressed 1080×2400 surface takes about 1 ms to
+load and store each time. With this setting a pass in tiles stays open while passes that do not
+touch the same memory are recorded, and the next pass into the same attachments joins it. The
+passes between run first. One that reads or draws what the open pass draws, or draws what it
+read, ends it, and so does a copy, a dispatch, a clear, a device buffer write or the commit.
+The log says `metal-merge: N passes joined` each time N passes a power of two.
+`ArcFetch --merge-check` compares every pixel in the three orders that matter.
+
 For a separate A650 experiment, add `metal_gmem_heavy=backboardd` to a second run. This is off
 by default. Keep automatic GMEM and its default draw threshold. Explicit GMEM draw, cycle or
 policy overrides disable this comparison. A single-sample 828×1792 pass that would otherwise

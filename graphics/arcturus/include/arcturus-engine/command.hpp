@@ -436,8 +436,8 @@ public:
     // a frame of a third of a second (logs/113822-run.log).
     static constexpr uint32_t kFetchWeight = 8;
     // Tiles for a pass that covers a large target this many times over, however few its draws, where a tile's draws do not
-    // wait for idle (render::tileWaits off: the A650). A 1080 x 2400 layer costs 165 us in tiles there and 500 to 770 in
-    // sysmem, a pass's load and store 400: five plain layers took 1226 us in tiles and 2554 in sysmem (2026-12-30).
+    // wait for idle (render::tileWaits off: the A650). A 1080 x 2400 layer costs 165 us in tiles there and 444 to 868 in
+    // sysmem, a pass's load and store 250 to 1000: five plain layers took 1226 us in tiles and 2554 in sysmem (2026-12-30).
     static constexpr uint32_t kTileLayers = 2;
     uint32_t gmemWeight(uint32_t draws, uint32_t fetches) const {
         if ((gmemOff_ & kGmemFetchWeight) || fetches == 0) return draws;
