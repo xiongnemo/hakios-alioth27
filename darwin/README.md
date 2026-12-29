@@ -74,6 +74,18 @@ checks their types, and leaves alone what is not as it expects.
 
 The libraries and the images are the same for every phone. These things are not:
 
+- **Application and scrolling frame rates on alioth (24B119, off by default).**
+  `app_120=2` observes third-party applications and extensions. `app_120=1` opts them
+  into both minimum-frame-duration exceptions in QuartzCore. The bundle dictionary
+  stays unchanged. `scroll_fixed=2` observes UIKit in applications and SpringBoard.
+  `scroll_fixed=1` selects its fixed maximum-refresh scroll timer, including deceleration.
+  Leave `scroll_rate` out for this test. Both experiments leave initialized decisions,
+  unknown builds and explicit application frame limits alone. The single `app-120:`
+  line per process reports the original keys, cached decisions, applied bits (1 and 2
+  for the two app exceptions, 4 for the fixed timer), and main screen maximum.
+  A value of -1 is unknown or absent. Measure actual delivery after finger lift separately.
+  Rebuild the kernel, init, and the small image with the statusbar, sb and rate libraries.
+  The last library covers app bundles outside the image's program list. Remove the options to revert.
 - **Settings scroll cadence on alioth (off by default).** With the matching `libhakios-statusbar.dylib`,
   `scroll_rate=1` observes the scroll view's own smooth-scroll callbacks in Preferences. Each
   `scroll-rate:` line covers eight calls, up to 48 lines. `in` encodes 48/60/80 requests as 4/6/8,
