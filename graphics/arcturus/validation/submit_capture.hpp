@@ -38,6 +38,10 @@ public:
             const auto* b = static_cast<const MsmGemNew*>(data);
             sizes_[b->handle] = b->size;
         }
+        if (e == 0 && request == kHakiosSurface && file_ != nullptr) {
+            const auto* b = static_cast<const HakiosSurface*>(data);
+            if (b->handle) sizes_[b->handle] = b->size;
+        }
         return e;
     }
 private:

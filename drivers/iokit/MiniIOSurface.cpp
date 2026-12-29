@@ -15,6 +15,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOKitServer.h>                  /* ipc_port_copy_send_mqueue: a send right of its own for each waiting notification */
 #include <libkern/c++/OSSerialize.h>
@@ -336,6 +337,7 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
 #define SCANOUT_SLOTS   FB_ALIOTH_SLOTS
 bool gMiniCheckPair;
 static uint32_t gScanoutWidth, gScanoutHeight;
+static bool gScanoutUbwc;
 static IOLock * gScanoutLock;
 static struct {
 	IOMemoryDescriptor *            memory;
@@ -504,15 +506,16 @@ MiniIOSurface::free(void)
 }
 
 unsigned
-MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_pool *pool)
+MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_pool *pool, bool ubwc)
 {
 	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare */
-	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
+	const vm_size_t bytes = ubwc ? FB_SCAN_MAPPING : PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
 	unsigned made = 0;
 
 	if (gScanoutLock != NULL || width == 0 || height == 0) {
 		return 0;
 	}
+	if (ubwc && (!pool || width != 1080 || height != 2400 || PAGE_SIZE != FB_SCAN_HEADER)) return 0;
 	if (pool != NULL && (!pool->base || !fb_alioth_pieces(width, height, pool->phys, pool->length,
 	    pool->stride, bytes, PAGE_SIZE))) {
 		return 0;
@@ -562,6 +565,7 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_p
 	}
 	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below 4 GB put aside for the window server's %ux%u frames, the first at %#llx\n",
 	    made, (unsigned long) (bytes >> 10), width, height, (unsigned long long) gScanoutSlot[0].phys);
+	gScanoutUbwc = ubwc && made == FB_ALIOTH_SLOTS;
 	gScanoutWidth = made != 0 ? width : 0;
 	gScanoutHeight = made != 0 ? height : 0;
 	return made;
@@ -963,7 +967,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		OSString * region = OSDynamicCast(OSString, props->getObject("IOSurfaceMemoryRegion"));
 
 		proc_selfname(who, sizeof(who));
-		if (strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")) {
+		const bool native = !gScanoutUbwc || (asked == format && ew == 1 && eh == 1 &&
+		    fb_scan_v1_compatible(format, width, height, bpr, offset, alloc, PAGE_SIZE) &&
+		    !dictNumber(props, "IOSurfaceSubsampling", 0) && !dictNumber(props, "IOSurfaceProtectionOptions", 0) &&
+		    dictNumber(props, "IOSurfaceSliceCount", 0) <= 1 && proc_selfpid() > 0);
+		if (native && strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")) {
 			IOLockLock(gScanoutLock);
 			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 				/* (a piece whose last holder has let go since its surface did) */
@@ -981,6 +989,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 					s->scanoutPhys = gScanoutSlot[i].phys;
 					s->kbase = gScanoutSlot[i].base;
 					s->scanoutWComb = gScanoutSlot[i].loader;
+					/* Set once, before publication. The existing slot-wide zero
+					 * below initializes all flags and data once per generation. */
+					if (gScanoutUbwc) s->ubwcOwner = proc_selfpid();
 				}
 			}
 			IOLockUnlock(gScanoutLock);
@@ -1005,6 +1016,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			static SInt32 told;
 
 			if (OSIncrementAtomic(&told) < 12) {
+				if (!native && region && region->isEqualTo("PurpleGfxMem")) {
+					IOLog("fb-ubwc: slot refused format=%#x/%#x pitch=%u offset=%u alloc=%u, linear only\n",
+					    (unsigned)asked, (unsigned)format, (unsigned)bpr, (unsigned)offset, (unsigned)alloc);
+				}
 				IOLog("MiniIOSurface: a %ux%u surface of the window server's, region %s: made as any other\n", width, height,
 				    region != NULL ? region->getCStringNoCopy() : "none");
 			}
@@ -1029,7 +1044,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		return NULL;
 	}
 	s->values = OSDictionary::withCapacity(4);
-	s->kpixels = s->kbase + PAGE_SIZE;
+	s->kpixels = s->ubwcOwner ? NULL : s->kbase + PAGE_SIZE;
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
 		s->clientAddress = wrapped->unsigned64BitValue();
@@ -1692,7 +1707,18 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefs = refs;
 		fRefCapacity = capacity;
 	}
-	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | (surface->scanoutWComb ? kIOMapWriteCombineCache : 0));
+	if (surface->ubwcOwner) {
+		/* A lock is advisory. Never expose either plane, even to the
+		 * creator or a client which skips IOSurfaceLock entirely. */
+		IOSubMemoryDescriptor *state = IOSubMemoryDescriptor::withSubRange(surface->memory, 0, PAGE_SIZE, kIODirectionInOut);
+		if (!state) return NULL;
+		map = state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+		state->release();
+		if (map && map->getLength() != PAGE_SIZE) OSSafeReleaseNULL(map);
+		if (map) IOLog("fb-ubwc: sid=%u state only, CPU base and snapshot refused\n", surface->sid);
+	} else {
+		map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | (surface->scanoutWComb ? kIOMapWriteCombineCache : 0));
+	}
 	if (map == NULL) {
 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
 		return NULL;
@@ -1774,8 +1800,8 @@ IOSurfaceRootUserClient::returnSurface26(struct minisurf_client_ref * ref, bool 
 		return kIOReturnBadArgument;
 	}
 	bzero(r, size);
-	put64(r, 0x00, known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
-	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress);
+	put64(r, 0x00, fb_scan_user_base(known, s->ubwcOwner != 0, s->client == NULL ? address + PAGE_SIZE :
+	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress));
 	put64(r, 0x08, address);
 	put64(r, 0x10, address + MINISURF_AUX_OFFSET);
 	put32(r, 0x18, i->sid);
@@ -1822,8 +1848,8 @@ IOSurfaceRootUserClient::returnSurface(struct minisurf_client_ref * ref, bool kn
 	memcpy(r + 1, s->planes, size - sizeof(*r));
 	r->shared = address;
 	r->aux = address + MINISURF_AUX_OFFSET;
-	r->base = known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
-	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress;
+	r->base = fb_scan_user_base(known, s->ubwcOwner != 0, s->client == NULL ? address + PAGE_SIZE :
+	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress);
 	args->structureOutputSize = size;
 	return kIOReturnSuccess;
 }
@@ -3173,6 +3199,11 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
 	if (ref != NULL) {
+		if (ref->surface->ubwcOwner) {
+			IOLockUnlock(gSurfaceLock);
+			IOLog("fb-ubwc: sid=%u CPU %s refused (no linear pixels)\n", sid, locking ? "lock" : "unlock");
+			return kIOReturnUnsupported;
+		}
 		struct minisurf_shared * sh = ref->surface->shared();
 
 		if (!(options & kSurfaceLockReadOnly)) {
@@ -3223,7 +3254,7 @@ surfaceSyncWithGPU(MiniIOSurface * s)
 {
 	const uint32_t fence = s->drawn;
 
-	if (fence == 0 || fence == s->cpuSynced) {
+	if (s->ubwcOwner || fence == 0 || fence == s->cpuSynced) {
 		return;
 	}
 	OSIncrementAtomic64((volatile SInt64 *) &gSurfaceLockSyncs);

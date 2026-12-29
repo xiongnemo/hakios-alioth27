@@ -66,6 +66,38 @@ fb_alioth_pieces(uint32_t width, uint32_t height, uint64_t phys, uint64_t length
 	    bytes >= page + ((width * 4 + 255u) & ~255u) * height + 65536u && !(bytes % page) && bytes <= spacing;
 }
 
+/* Private scanout ABI v1. The shared state page stays CPU accessible.
+ * Only a layout-aware GPU client can import the following two regions.
+ * No tail-page aliasing: both the flag plane and payload are real RAM. */
+#define FB_SCAN_CAP_V1       0x55425731u
+#define FB_SCAN_PLANES_V1    0x80000000u
+#define FB_SCAN_HEADER       16384u
+#define FB_SCAN_FLAGS        (128u * 608u)
+#define FB_SCAN_BODY         (4352u * 2400u)
+#define FB_SCAN_GPU          ((FB_SCAN_FLAGS + FB_SCAN_BODY + FB_SCAN_HEADER - 1u) & ~(FB_SCAN_HEADER - 1u))
+#define FB_SCAN_MAPPING      (FB_SCAN_HEADER + FB_SCAN_GPU)
+
+static inline bool
+fb_scan_v1_compatible(uint32_t format, uint32_t width, uint32_t height, uint32_t row,
+    uint32_t offset, uint32_t size, uint32_t page)
+{
+	return format == 0x42475241u && width == 1080 && height == 2400 && row == 4352 &&
+	    offset == 0 && size >= FB_SCAN_BODY && size <= FB_SCAN_GPU && page == FB_SCAN_HEADER;
+}
+
+static inline bool
+fb_scan_import_ok(uint32_t handle, uint64_t bytes, uint32_t page)
+{
+	return (handle == FB_SCAN_CAP_V1 || handle == 0xffffffffu /* describe */) &&
+	    page == FB_SCAN_HEADER && bytes == FB_SCAN_MAPPING;
+}
+
+static inline uint64_t
+fb_scan_user_base(bool known, bool compressed, uint64_t linear)
+{
+	return known ? ~0ULL : compressed ? 0 : linear;
+}
+
 /* The display and CPU write locks live under different mutexes.
  * Publish intent before observing the other side in one total order.
  * A write lock permanently excludes this IOSurface from the experiment.

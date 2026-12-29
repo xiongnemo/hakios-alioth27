@@ -94,6 +94,7 @@ arcturus_engine_device *arcturus_engine_open_fake(void);
 void arcturus_engine_device_set_xr(arcturus_engine_device *device, int enabled);
 void arcturus_engine_enable_xr_round(int enabled);   /* process option, before pipeline creation */
 void arcturus_engine_device_set_ms_stencil(arcturus_engine_device *device, int enabled);
+void arcturus_engine_device_set_scanout_ubwc(arcturus_engine_device *device, int enabled);
 void arcturus_engine_device_set_apple3(arcturus_engine_device *device, int enabled);
 int arcturus_engine_device_apple3(const arcturus_engine_device *device);
 void arcturus_engine_close(arcturus_engine_device *device);
@@ -218,6 +219,7 @@ arcturus_engine_texture *arcturus_engine_texture_new_compressed(arcturus_engine_
     unsigned usage);
 /* where a texture's pixels live: 0 its own memory, 1 an IOSurface, 2 a buffer's rows, 3 compressed (with rows of its own) */
 unsigned arcturus_engine_texture_origin(arcturus_engine_texture *texture);
+bool arcturus_engine_texture_scanout_ubwc(arcturus_engine_texture *texture);
 /* ...of LEVELS mip levels (MTLTextureDescriptor.mipmapLevelCount: 1 to floor(log2(max(width, height))) + 1) */
 arcturus_engine_texture *arcturus_engine_texture_new_levels(arcturus_engine_device *device, unsigned type, unsigned pixel_format,
     unsigned width, unsigned height, unsigned levels, unsigned usage);

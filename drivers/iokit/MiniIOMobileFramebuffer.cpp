@@ -42,6 +42,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 
 #include "MiniIOSurface.h"
 #include "MiniIOMobileFramebuffer.h"
+#include "MiniIOUbwc.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
@@ -314,6 +315,11 @@ static TUNABLE(uint32_t, gPlanes, "fb_planes", 0);
 /* Boot-arg fb_hwc=1 audits DMA0 and LM0 without writes. =2 enables checked full-screen
  * two-plane BGRA on alioth at native 60 Hz with fb_swap_guard=2 and fb_swap_wait=1. Off by default. */
 static TUNABLE(uint32_t, gHwc, "fb_hwc", 0);
+/* Boot-arg fb_ubwc=1 tests GPU-only native BGRA scanout on alioth (off by default, requires four slots,
+ * direct flips, fb_swap_guard=2 and the matching engine and loader, no fb_hwc, recording, diff,
+ * CPU pixel access or screenshots). */
+static TUNABLE(uint32_t, gUbwc, "fb_ubwc", 0);
+static bool aliothDisplayClock(void);
 /* Boot-arg fb_pulse=1 reports half-second per-client VSync sends, SwapEnd and SwapWait costs on verified alioth 120 Hz. */
 static TUNABLE(uint32_t, gPulse, "fb_pulse", 0);
 /* Boot-arg fb_color_trace=1 on alioth logs backboardd colour request shapes and changes without programming the display. */
@@ -690,6 +696,10 @@ public:
 	MiniIOSurface * fFrontUpper;
 	MiniIOSurface * fPendingUpper;
 	struct fb_hwc   fHwc;
+	struct fb_ubwc  fUbwc;
+	volatile uint32_t *fUbwcMdss;
+	bool            fUbwcStop;
+	uint32_t        fUbwcFrames;
 	void hwcStart(void);
 	bool hwcPair(const uint8_t *swap, MiniIOSurface **surfaces, const struct mini_submit_stamp *stamps,
 	    const uint32_t *prior, MiniIOSurface **held);
@@ -760,7 +770,7 @@ public:
 	void scanCalibrate(void);
 	void record(MiniIOSurface * s);
 	void flipStart(void);
-	bool flushAddress(uint64_t address, uint32_t upper = 0, bool restore = false);
+	bool flushAddress(uint64_t address, uint32_t upper = 0, bool restore = false, uint32_t meta = 0);
 	void aliothStop(void);
 	bool aliothLatch(uint64_t address);
 	bool flipTaken(void);
@@ -1090,13 +1100,23 @@ IOMobileFramebuffer::start(IOService * provider)
 		}
 	}
 	flipStart();
+	if (gUbwc && !fUbwc.saved) {
+		IOLog("fb-ubwc: refused mode=%u hwc=%u guard=%u native=%u slots=%u, keeping linear\n",
+		    gUbwc, gHwc, fGuard, gAliothNative, fWaitSlots);
+	}
 	if (fFlipCount != 0) {
 		gFlipping = this;
 		/* Exercise both directions before the first timing change. The alternate is a copy
 		 * of the boot frame. No surface has been published or handed to the pipe yet. */
-		if (fFlush.alioth && fFlipCount == 2 && hakios_alioth_fast_requested()) {
+		if (fFlush.alioth && fFlipCount == 2 && (fUbwc.saved || hakios_alioth_fast_requested())) {
 			if (aliothLatch(fFlipPhys[1]) && aliothLatch(fFlipPhys[0])) {
-				gAliothFast = hakios_alioth_fast_start();
+				/* A compressed first frame cannot establish the normal copy latch. */
+				if (fUbwc.saved) {
+					fAliothLatched = true;
+					IOLog("fb-ubwc: armed slots=4 v=1 map_kib=%u flags=%u pitch=%u/%u, CPU access refused\n",
+					    FB_UBWC_MAP >> 10, FB_UBWC_META, FB_UBWC_PITCH, FB_UBWC_META_PITCH);
+				}
+				if (hakios_alioth_fast_requested()) gAliothFast = hakios_alioth_fast_start();
 			} else {
 				IOLog("MiniIOMobileFramebuffer: alioth: failed 60 Hz latch trial, no timing change\n");
 				aliothStop();
@@ -1174,7 +1194,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
 	publishModes();
-	if (gHwc && fFlush.alioth) hwcStart();
+	if (gHwc && fFlush.alioth && !gUbwc) hwcStart();
 	setName("disp0");
 	startReporting();
 	registerService();
@@ -1375,7 +1395,31 @@ IOMobileFramebuffer::flipStart(void)
 		if (gAliothPool == 1) {
 			const minisurf_pool pool = { fFlipPhys[1] + frame, FB_ALIOTH_POOL_END - fFlipPhys[1] - frame,
 				slot, fFlipVirt[1] + frame };
-			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight, &pool);
+			/* No new register access until all board and ownership checks pass. */
+			if (gUbwc && fGuard == 2 && PAGE_SIZE == FB_UBWC_PAGE && count == 2 &&
+			    fb_ubwc_allowed(gUbwc, fFlush.alioth, gAliothNative == 1 && fb_alioth_unscaled(fWidth, fHeight),
+			    (unsigned)(pool.length / slot), gHwc) && aliothDisplayClock() &&
+			    !fCtlRegs[CTL_FLUSH / 4] && fCtlRegs[0] == FB_HWC_ROUTE &&
+			    fPipeRegs[SSPP_SRC0_ADDR / 4] == fFlipPhys[0]) {
+				/* The decoder is shared. Inspect only while the DPU is awake.
+				 * Never rewrite global settings to make a mismatched pipe fit. */
+				fUbwcMdss = (volatile uint32_t *)mapPhysical(FB_UBWC_MDSS, 0x1000, kIOMapInhibitCache);
+				if (!fUbwcMdss || !aliothDisplayClock()) {
+					IOLog("fb-ubwc: refused MDSS mapping or clock\n");
+				} else {
+					hakios_mmio_watch("MDSS UBWC global", FB_UBWC_MDSS);
+					IOLog("fb-ubwc: mdss=%#x decoder=%#x config=%#x/%#x/%#x\n", fUbwcMdss[0],
+					    fUbwcMdss[0x58/4], fUbwcMdss[0x144/4], fUbwcMdss[0x150/4], fUbwcMdss[0x154/4]);
+					hakios_mmio_watch("VIG0 UBWC preflight", fPipePhys);
+					if (!fb_ubwc_global_ok(fUbwcMdss) || !fb_ubwc_save(&fUbwc, fPipeRegs)) {
+						IOLog("fb-ubwc: refused global or pipe layout format=%#x unpack=%#x op=%#x\n",
+						    fPipeRegs[0x30/4], fPipeRegs[0x34/4], fPipeRegs[0x38/4]);
+					}
+					hakios_mmio_watch(NULL, 0);
+				}
+			}
+			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight, &pool, fUbwc.saved);
+			if (scanSlots != FB_ALIOTH_SLOTS) fUbwc.saved = false;
 		} else {
 			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight);
 		}
@@ -1569,6 +1613,11 @@ IOMobileFramebuffer::flipTaken(void)
 	}
 	hakios_mmio_watch("ctl0 CTL_FLUSH", fCtlPhys + CTL_FLUSH);
 	bool taken = (fCtlRegs[CTL_FLUSH / 4] & fFlush.pipe) == 0;
+	if (taken && fUbwc.dirty) {
+		uint32_t frame, line;
+		taken = fCtlRegs[0] == FB_HWC_ROUTE && hakios_display_scan(&frame, &line) &&
+		    fb_ubwc_latched(&fUbwc, frame, fAliothExpected);
+	}
 	if (taken && fHwc.dirty) {
 		uint32_t frame, line;
 		const uint32_t stride = fStrideOnly ? (fPipeSaved[2] & 0xffff0000u) | 4352 : fPipeSaved[2];
@@ -1594,7 +1643,7 @@ IOMobileFramebuffer::aliothLatch(uint64_t address)
 	}
 	/* Exit can preempt the presenter between issue and verification.
 	 * Wait without locks. Never flush over an outstanding transaction. */
-	if (fHwc.dirty) {
+	if (fHwc.dirty || fUbwc.dirty) {
 		for (unsigned i = 0; fCtlRegs[CTL_FLUSH / 4]; i++) {
 			if (i == 250) return false;
 			IODelay(100);
@@ -1615,6 +1664,7 @@ IOMobileFramebuffer::aliothLatch(uint64_t address)
 				const uint32_t stride = fPipeRegs[SSPP_SRC_YSTRIDE0 / 4];
 				const uint32_t op = fPipeRegs[QSEED_OP_MODE / 4];
 				const bool ok = src == fPipeSaved[0] && stride == fPipeSaved[2] && op == fPipeSaved[12];
+				if (ok && fUbwc.dirty && !fUbwc.meta) fUbwc.dirty = false;
 				if (ok && fHwc.dirty) {
 					fHwc.dirty = false;
 					IOLog("fb-hwc: firmware restored=1 exit=%u\n", fFlipQuiescing);
@@ -1639,6 +1689,7 @@ IOMobileFramebuffer::releaseFront(MiniIOSurface *bottom, MiniIOSurface *upper)
 		fb_pair_leave(&bottom->pairAccess);
 		OSDecrementAtomic((volatile SInt32 *)&upper->shownReading);
 	}
+	if (bottom && bottom->ubwcOwner) fb_pair_leave(&bottom->pairAccess);
 	if (bottom) OSDecrementAtomic((volatile SInt32 *)&bottom->shownReading);
 }
 
@@ -1651,7 +1702,12 @@ IOMobileFramebuffer::aliothStop(void)
 	fScanoutOK = false;
 	fBase = fFlipVirt[0];
 	IOLockUnlock(fFlipLock);
+	const uint32_t error = fUbwc.saved && aliothDisplayClock() ? fb_ubwc_error(&fUbwc) : 0;
 	bool restored = aliothLatch(fFlipPhys[0]);
+	if (fUbwc.saved) {
+		fUbwcStop = true;
+		IOLog("fb-ubwc: STOP error=%#x restored=%u keeping_readers=%u\n", error, restored, !restored);
+	}
 	if (restored) {
 		MiniIOSurface * held[4] = { fFrontSurface, fFrontUpper, fPendingSurface, fPendingUpper };
 		releaseFront(fFrontSurface, fFrontUpper);
@@ -1683,6 +1739,16 @@ IOMobileFramebuffer::acceptFlip(MiniIOSurface **upper)
 	if (fFlush.alioth) {
 		fAliothLatches++;
 		fAliothDirect += fPendingSurface != NULL;
+		if (fUbwc.dirty) {
+			if (!fUbwc.meta) {
+				fUbwc.dirty = false;
+			} else {
+				++fUbwcFrames;
+				if (fUbwcFrames <= 3 || !(fUbwcFrames % 600)) {
+					IOLog("fb-ubwc: latched=%u format=BGRA8 src=0/2 pitch=4352/128 verified=1 error=0\n", fUbwcFrames);
+				}
+			}
+		}
 		if (fPending == 1) {
 			fAliothLatched = true;
 		}
@@ -1817,8 +1883,22 @@ IOMobileFramebuffer::flipBack(void)
 /* The source address is double buffered. VIG0 on K11A needs its own bit alone at the
  * next auto-refresh. The video path also flushes its interface at frame start. */
 bool
-IOMobileFramebuffer::flushAddress(uint64_t address, uint32_t upper, bool restore)
+IOMobileFramebuffer::flushAddress(uint64_t address, uint32_t upper, bool restore, uint32_t meta)
 {
+	const bool layout = meta || fUbwc.dirty;
+	if (layout) {
+		uint32_t frame, line;
+		if (upper || fHwc.dirty || !fUbwc.saved || !hakios_display_scan(&frame, &line) ||
+		    (!restore && fUbwc.dirty && fb_ubwc_error(&fUbwc)) ||
+		    (meta && !fb_ubwc_global_ok(fUbwcMdss)) ||
+		    fCtlRegs[0] != FB_HWC_ROUTE || fCtlRegs[CTL_FLUSH / 4] ||
+		    (meta ? address != fb_ubwc_pixels(meta) : (address != fFlipPhys[0] && address != fFlipPhys[1]))) return false;
+		/* Never publish SRC2 to hardware separately from its matching SRC0. */
+		hakios_mmio_watch("VIG0 UBWC shadow", fPipePhys);
+		bool ok = fb_ubwc_stage(&fUbwc, meta);
+		hakios_mmio_watch(NULL, 0);
+		if (!ok) return false;
+	}
 	const bool pairFlush = upper || fHwc.dirty;
 	if (pairFlush) {
 		uint32_t frame, line;
@@ -1849,6 +1929,11 @@ IOMobileFramebuffer::flushAddress(uint64_t address, uint32_t upper, bool restore
 	fCtlRegs[CTL_FLUSH / 4] = pairFlush ? FB_HWC_BITS : fFlush.trigger;
 	__builtin_arm_dsb(0xf);
 	hakios_mmio_watch(NULL, 0);
+	if (layout) {
+		uint32_t frame, line;
+		fUbwc.timed = hakios_display_scan(&frame, &line);
+		if (fUbwc.timed) fUbwc.frame = frame;
+	}
 	if (pairFlush) {
 		uint32_t frame, line;
 		/* The trigger has already been issued. Without a post-trigger
@@ -1903,8 +1988,10 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIO
 	if (!held) return;
 	if (!pair[0]) OSIncrementAtomic((volatile SInt32 *)&held->shownReading);
 	const bool clock = !fFlush.alioth || aliothDisplayClock();
-	if (clock) pipeScaled(held);
-	if (!clock || !flushAddress(address, pair[1] ? (uint32_t)MiniIOSurfaceScanoutAddress(pair[1]) : 0)) {
+	const uint32_t meta = held->ubwcOwner ? (uint32_t)address : 0;
+	if (clock && !meta) pipeScaled(held);
+	if (!clock || !flushAddress(meta ? fb_ubwc_pixels(meta) : address,
+	    pair[1] ? (uint32_t)MiniIOSurfaceScanoutAddress(pair[1]) : 0, false, meta)) {
 		/* No flush was issued. The previous (possibly double) scanout
 		 * still owns its own holds until the firmware latch succeeds. */
 		releaseFront(held, pair[1]);
@@ -1927,7 +2014,10 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIO
 	fStatScanned++;
 	if (gRotation == 1 && fFlush.alioth) fb_rotation_issue(&fRotation, s->sid);
 	/* (the loader's screenshot is of this surface then, at its own size: "oem screenshot") */
-	loader_screen_shown_frame(address, s->info.width, s->info.height, s->info.bytesPerRow);
+	/* Never send a physical address for an encoded frame. Even an older
+	 * loader can only fall back to its linear firmware image. */
+	if (meta) loader_screen_shown(~0ULL);
+	else loader_screen_shown_frame(address, s->info.width, s->info.height, s->info.bytesPerRow);
 }
 
 /*
@@ -1955,6 +2045,7 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	MiniIOSurface * s = surfaces[0];
 	if (!fScanoutOK || fRecBase != NULL || fDiff || !wholePage(swap, s)) return NULL;
 	*address = MiniIOSurfaceScanoutAddress(s);
+	if (fUbwc.saved && (!s->ubwcOwner || !fb_ubwc_slot(*address))) return NULL;
 	if (fFlush.alioth && (!fAliothLatched || s->drawn == 0 || s->info.width != fWidth || s->info.height != fHeight ||
 	    !fb_alioth_frame(gAliothNative, *address, s->info.width, s->info.height, s->info.bytesPerRow, s->info.pixelFormat,
 	    s->info.offset, s->info.allocSize) || (fWidth != 828 && !fb_alioth_big_frame(*address, s->info.allocSize, PAGE_SIZE)))) {
@@ -1981,10 +2072,21 @@ IOMobileFramebuffer::flipQuiesce(void)
 	unsigned shown;
 	const bool audit = fHwc.audited;
 	const bool active = fHwc.dirty;
-	if (fFlipCount == 0 && !fHwc.quarantine) {
+	if (fFlipCount == 0 && !fHwc.quarantine && !fUbwc.dirty) {
 		return;
 	}
 	fFlipQuiescing = true;
+	if (fUbwc.saved) {
+		/* No CPU draw or reader retirement on return, including a panic
+		 * between the shadow writes and their CTL trigger. */
+		const uint32_t error = aliothDisplayClock() ? fb_ubwc_error(&fUbwc) : ~0u;
+		const bool ok = aliothLatch(fFlipPhys[0]) && fb_ubwc_matches(&fUbwc);
+		IOLog("fb-ubwc: exit restored=%u latched=%u error=%#x%s\n", ok, fUbwcFrames, error,
+		    ok && !error ? "" : " STOP");
+		fFlipCount = 0;
+		loader_screen_shown(0);
+		return;
+	}
 	if (fHwc.dirty || fHwc.quarantine) {
 		/* No lock, allocation or drawing into a possibly live boot
 		 * buffer. Use the firmware image already there. No reader is
@@ -3186,7 +3288,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	const uint32_t firstFence = trace ? __atomic_load_n(&surfaces[0]->drawn, __ATOMIC_ACQUIRE) : 0;
 	uint32_t seeds[SWAP_LAYERS] = {};
 	uint32_t priorPair[2] = {};
-	if (fHwc.quarantine) {
+	if (fUbwcStop || fHwc.quarantine) {
 		discardSwap(began);
 		return false;
 	}
@@ -3443,7 +3545,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	MiniIOSurface *pair[2] = {};
 	if (fFlipCount != 0 && fGraphics) {
 		flipSettle();
-		if (fHwc.quarantine) {
+		if (fUbwcStop || fHwc.quarantine) {
 			return discardLocked();
 		}
 		if (fFlipCount != 0) {
@@ -3463,9 +3565,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 					}
 				}
 			}
+			if (scanned && scanned->ubwcOwner) {
+				MiniIOSurface *held = MiniIOSurfaceCopy(scanned->sid);
+				if (!held || held != scanned || !MiniIOSurfacePinScanout(held, stamps[0].fence)) {
+					if (held) MiniIOSurfaceDrop(held);
+					IOLog("fb-ubwc: refused unconfirmed fence, retaining last frame\n");
+					return discardLocked();
+				}
+				pair[0] = held;
+			}
 			if (scanned == NULL) {
 				flipTo = flipBack();
 				fBase = fFlipVirt[flipTo];
+			}
+		}
+	}
+	if (!scanned && fUbwc.saved) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; ++layer) {
+			if (surfaces[layer] && surfaces[layer]->ubwcOwner) {
+				IOLog("fb-ubwc: refused CPU composition or capture layer=%u, retaining last frame\n", layer);
+				return discardLocked();
 			}
 		}
 	}
@@ -3636,6 +3755,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	} else if (flipTo != FLIP_NONE) {
 		flipShow(flipTo);
 	}
+	if (fUbwc.dirty && fFlipCount) flipSettle();
+	if (fUbwcStop) return discardLocked();
 	if (fHwc.dirty && fFlipCount) {
 		/* A stationary last pair also needs a bounded verification,
 		 * independent of the next swap or another GPU submission. */

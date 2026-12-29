@@ -711,6 +711,73 @@ std::shared_ptr<Texture> Texture::hostAstc(Gpu& gpu, void* memory, uint64_t leng
     return adopt(new Texture(std::move(buffer), desc, info, pitch));
 }
 
+#ifdef ARCTURUS_ENGINE_MESA
+std::shared_ptr<Texture> Texture::compressedImage(Gpu& gpu, const TextureDesc& desc, const FormatInfo* info, std::string* why,
+                                                  std::shared_ptr<Buffer> buffer, uint32_t surface) {
+    // (rows for this processor only for one it does not draw into: a render target's truth is what the GPU drew,
+    // in the compressed layout alone, and replace and read refuse it)
+    std::shared_ptr<Texture> staging;
+    if (!surface && (desc.usage & kTextureUsageRenderTarget) == 0) {
+        TextureDesc linear = desc;
+        linear.compressed = false;
+        staging = make(gpu, linear, why);
+        if (staging == nullptr) return nullptr;
+    }
+    fd_dev_id id{};
+    id.chip_id = a6xx::kChipId;
+    const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
+    fdl_layout l{};
+    l.ubwc = true;
+    l.tile_mode = a6xx::TILE6_3;
+    const enum pipe_format pf = desc.format == PixelFormat::kRGBA16Float ? PIPE_FORMAT_R16G16B16A16_FLOAT : PIPE_FORMAT_R8G8B8A8_UNORM;
+    if (dev == nullptr || !fdl6_layout(&l, dev, pf, 1, desc.width, desc.height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc) {
+        refuse(why, "no UBWC layout for a " + n(desc.width) + " x " + n(desc.height) + " texture on this chip");
+        return nullptr;
+    }
+    const uint64_t data = fdl_surface_offset(&l, 0, 0);
+    uint32_t bw = 0, bh = 0;
+    fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
+    if (surface) {
+        // The descriptor starts at the flags, with no IOSurface header
+        // mapped into the GPU. An alias of a padding page cannot hold data.
+        // Reject the import if this Mesa build disagrees with the DPU.
+        if (!buffer || (buffer->gpuAddress() & 4095u) || buffer->length() < l.size ||
+            fdl_ubwc_offset(&l, 0, 0) != 0 || fdl_ubwc_pitch(&l, 0) != 128 || l.ubwc_layer_size != 77824 ||
+            data != 77824 || fdl_pitch(&l, 0) != 4352 || bw != 16 || bh != 4 || l.size != 10522624) {
+            refuse(why, "fb-ubwc: FDL layout or GPU mapping disagrees with scanout v1");
+            return nullptr;
+        }
+        // MiniIOSurface clears flags and tiled data exactly once, at slot
+        // allocation. Re-import may be reading a live producer's image.
+    } else {
+        buffer = newBuffer(gpu, l.size, why);
+        if (buffer == nullptr) return nullptr;
+        // The flag buffer zeroed before the GPU first reads or writes the texture. Gallium's freedreno clears the flags
+        // of every UBWC resource it allocates before the first write (freedreno_resource.c:213-222, needs_ubwc_clear;
+        // fd6_clear_ubwc, fd6_blitter.cc:485-540, fills the bytes before slices[0].offset): "intermittent failures with
+        // UBWC ... due to the HW having a hard time interpreting arbitrary values populating the flags buffer when the BO
+        // was recycled". A Load of a target nothing has drawn yet reads these flags too. The processor writes the zeros
+        // through the mapping, as nothing of the GPU's has touched the buffer
+        if (buffer->contents() == nullptr || data > buffer->length()) {
+            refuse(why, "a compressed texture's buffer is not mapped: its flag buffer cannot be cleared");
+            return nullptr;
+        }
+        memset(buffer->contents(), 0, data);
+    }
+    auto log2ceil = [](uint32_t v) { uint32_t r = 0; while ((1u << r) < v) r++; return r; };
+    Texture* t = new Texture(std::move(buffer), desc, info, fdl_pitch(&l, 0), fdl_surface_offset(&l, 0, 0), l.pitchalign - 6, surface);
+    t->ubwc_ = true;
+    t->ubwcOffset_ = fdl_ubwc_offset(&l, 0, 0);
+    t->ubwcPitch_ = fdl_ubwc_pitch(&l, 0);
+    t->ubwcLayerSize_ = l.ubwc_layer_size;
+    t->ubwcLogW_ = log2ceil((desc.width + bw - 1) / bw);
+    t->ubwcLogH_ = log2ceil((desc.height + bh - 1) / bh);
+    t->stale_ = staging != nullptr;  // the flag buffer's zeros are not known to read as zeros
+    t->staging_ = std::move(staging);
+    return adopt(t);
+}
+#endif
+
 std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::string* why) {
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
@@ -735,53 +802,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             refuse(why, std::string("a compressed ") + info->name + " texture with shader-write usage: a kernel stores through linear rows alone on this GPU");
             return nullptr;
         }
-        // (rows for this processor only for one it does not draw into: a render target's truth is what the GPU drew,
-        // in the compressed layout alone, and replace and read refuse it)
-        std::shared_ptr<Texture> staging;
-        if ((desc.usage & kTextureUsageRenderTarget) == 0) {
-            TextureDesc linear = desc;
-            linear.compressed = false;
-            staging = make(gpu, linear, why);
-            if (staging == nullptr) return nullptr;
-        }
-        fd_dev_id id{};
-        id.chip_id = a6xx::kChipId;
-        const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
-        fdl_layout l{};
-        l.ubwc = true;
-        l.tile_mode = a6xx::TILE6_3;
-        const enum pipe_format pf = desc.format == PixelFormat::kRGBA16Float ? PIPE_FORMAT_R16G16B16A16_FLOAT : PIPE_FORMAT_R8G8B8A8_UNORM;
-        if (dev == nullptr || !fdl6_layout(&l, dev, pf, 1, desc.width, desc.height, 1, 1, 1, false, false, true, nullptr) || !l.ubwc) {
-            refuse(why, "no UBWC layout for a " + n(desc.width) + " x " + n(desc.height) + " texture on this chip");
-            return nullptr;
-        }
-        std::shared_ptr<Buffer> buffer = newBuffer(gpu, l.size, why);
-        if (buffer == nullptr) return nullptr;
-        // The flag buffer zeroed before the GPU first reads or writes the texture. Gallium's freedreno clears the flags
-        // of every UBWC resource it allocates before the first write (freedreno_resource.c:213-222, needs_ubwc_clear;
-        // fd6_clear_ubwc, fd6_blitter.cc:485-540, fills the bytes before slices[0].offset): "intermittent failures with
-        // UBWC ... due to the HW having a hard time interpreting arbitrary values populating the flags buffer when the BO
-        // was recycled". A Load of a target nothing has drawn yet reads these flags too. The processor writes the zeros
-        // through the mapping, as nothing of the GPU's has touched the buffer
-        const uint64_t data = fdl_surface_offset(&l, 0, 0);
-        if (buffer->contents() == nullptr || data > buffer->length()) {
-            refuse(why, "a compressed texture's buffer is not mapped: its flag buffer cannot be cleared");
-            return nullptr;
-        }
-        memset(buffer->contents(), 0, data);
-        uint32_t bw = 0, bh = 0;
-        fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
-        auto log2ceil = [](uint32_t v) { uint32_t r = 0; while ((1u << r) < v) r++; return r; };
-        Texture* t = new Texture(std::move(buffer), desc, info, fdl_pitch(&l, 0), fdl_surface_offset(&l, 0, 0), l.pitchalign - 6);
-        t->ubwc_ = true;
-        t->ubwcOffset_ = fdl_ubwc_offset(&l, 0, 0);
-        t->ubwcPitch_ = fdl_ubwc_pitch(&l, 0);
-        t->ubwcLayerSize_ = l.ubwc_layer_size;
-        t->ubwcLogW_ = log2ceil((desc.width + bw - 1) / bw);
-        t->ubwcLogH_ = log2ceil((desc.height + bh - 1) / bh);
-        t->stale_ = staging != nullptr;
-        t->staging_ = std::move(staging);   // (its first draw copies the rows in, zeros or not: the flag buffer's zeros are not known to read as them)
-        return adopt(t);
+        return compressedImage(gpu, desc, info, why);
 #else
         refuse(why, "a compressed texture: the UBWC layout is Mesa's, and this build has none");
         return nullptr;
@@ -974,6 +995,7 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
         if (ok) stale_ = true;
         return ok;
     }
+    if (ubwc_ && surface_) return refuse(why, "fb-ubwc: CPU write refused for protected scanout");
     if (ubwc_) return refuse(why, "a compressed render target: its pixels are the GPU's alone, in a layout this processor does not write");
     if (info_->pvrtcBpp != 0) {
         // PVRTC: the whole level, as Metal requires of it (its blocks are read by their neighbours' texels), decoded
@@ -1020,6 +1042,7 @@ bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32
 
 bool Texture::read(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* bytes, uint64_t bytesPerRow, std::string* why) const {
     if (staging_ != nullptr) return staging_->read(level, x, y, w, h, bytes, bytesPerRow, why);   // (the GPU never writes it: read-only usage)
+    if (ubwc_ && surface_) return refuse(why, "fb-ubwc: CPU read refused for protected scanout");
     if (ubwc_) return refuse(why, "a compressed render target: its pixels are the GPU's alone, in a layout this processor does not read");
     if (desc_.samples != 1) {
         return refuse(why, "a multisample texture's samples are the GPU's alone: resolve it into a texture of one sample first (Metal refuses this too)");
@@ -1343,6 +1366,25 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         }
     } kept{gpu, buffer};
     const std::string name = "IOSurface " + n(surfaceId);
+    if ((s.planes & kHakiosScanoutUbwc) || buffer->bo().protectedScanout()) {
+#ifdef ARCTURUS_ENGINE_MESA
+        // v1 maps exactly 643 Darwin pages of real backing after the
+        // unexposed header. The last page includes the FDL padding.
+        if (gpu.scanoutUbwc() && buffer->bo().protectedScanout() && a6xx::kChipId == 0x06050002u && s.planes == kHakiosScanoutUbwc &&
+            s.width == 1080 && s.height == 2400 && s.rowBytes == 4352 && s.offset == 0 && s.pixelFormat == 0x42475241u &&
+            s.size == 643u * 16384u && desc.width == s.width && desc.height == s.height && !chroma && surfaceId &&
+            desc.depth == 1 && desc.samples == 1 && desc.mipLevels == 1 && !(desc.usage & kTextureUsageWrite) &&
+            (desc.format == PixelFormat::kBGRA8Unorm || desc.format == PixelFormat::kBGRA8UnormSrgb)) {
+            TextureDesc tiled = desc;
+            tiled.compressed = true;
+            auto t = compressedImage(gpu, tiled, info, why, std::move(buffer), surfaceId);
+            kept.wrapped = t != nullptr;
+            return t;
+        }
+#endif
+        refuse(why, "fb-ubwc: require v1 full native BGRA8 or sRGB scanout, 2D sample or render only, no shader writes");
+        return nullptr;
+    }
     // A ten-bit BGR10A2Unorm view of a 'BGRA' surface is the 8-bit BGRA the surface holds: CoreAnimation draws a
     // wide-gamut picture (MercuryPoster's wallpaper and its gallery snapshots, in-process) into an 'l10r' surface as
     // BGR10A2, and the kernel makes 'l10r' surfaces 'BGRA' (MiniIOSurface.cpp: nothing here shows ten bits), which
@@ -1453,6 +1495,10 @@ std::shared_ptr<Texture> Texture::wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId,
             if (!wrapped) forgetSurfaceBuffer(&gpu, buffer);
         }
     } kept{gpu, buffer};
+    if ((s.planes & kHakiosScanoutUbwc) || buffer->bo().protectedScanout()) {
+        refuse(why, "fb-ubwc: no linear plane view of compressed scanout");
+        return nullptr;
+    }
     if (plane.rowBytes % 64 != 0 || plane.offset % 64 != 0 || uint64_t(plane.rowBytes) < uint64_t(desc.width) * info->bytesPerPixel ||
         plane.offset + uint64_t(plane.rowBytes) * desc.height > s.size) {
         refuse(why, name + "'s rows of " + n(plane.rowBytes) + " bytes in its " + n(s.size) + " bytes: the GPU wants a pitch and a start that are "
@@ -1503,6 +1549,10 @@ std::shared_ptr<Texture> Texture::wrapTwoPlanes(std::shared_ptr<Buffer> buffer, 
 }
 
 std::shared_ptr<Texture> Texture::overBuffer(std::shared_ptr<Buffer> buffer, uint64_t offset, uint64_t bytesPerRow, const TextureDesc& desc, std::string* why) {
+    if (buffer && buffer->bo().protectedScanout()) {
+        refuse(why, "fb-ubwc: no buffer view of protected scanout");
+        return nullptr;
+    }
     if (!samplingUsage(desc.format, desc.usage, why)) return nullptr;
     const FormatInfo* info = formatInfo(desc.format);
     if (info == nullptr || info->depth || info->twoPlane || info->blockW > 1) {
@@ -1594,7 +1644,11 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         }
         TextureDesc d = p.desc_;
         d.format = format;
-        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, pair, p.pitch_, p.offset_, p.pitchAlign_));
+        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, pair, p.pitch_, p.offset_, p.pitchAlign_, p.surface_));
+        if (p.surface_) {
+            std::copy_n(p.swizzle_, 4, t->swizzle_);
+            t->colourTag_ = p.colourTag_;
+        }
         t->takeUbwc(p);
         return t;
     }

@@ -392,6 +392,8 @@ public:
     bool isShaped(const KernelTexture& t) const;
 
 private:
+    static std::shared_ptr<Texture> compressedImage(Gpu& gpu, const TextureDesc& desc, const FormatInfo* info, std::string* why,
+                                                    std::shared_ptr<Buffer> buffer = {}, uint32_t surface = 0);
     static std::shared_ptr<Texture> wrapTwoPlanes(std::shared_ptr<Buffer> buffer, const SurfaceInfo& s, const std::string& name, const TextureDesc& desc,
                                                   const FormatInfo* info, const SurfacePlane* chroma, std::string* why);
     Texture(std::shared_ptr<Buffer> buffer, const TextureDesc& desc, const FormatInfo* info, uint64_t pitch, uint64_t offset = 0,

@@ -4830,6 +4830,10 @@ hm_device_policy(uint32_t chip)
 	arcturus_engine_device_set_xr(_gpu, hm_xr);
 	arcturus_engine_device_set_ms_stencil(_gpu, hm_ms_stencil);
 	arcturus_engine_device_set_apple3(_gpu, hm_apple3_enabled());
+	/* All Metal clients must decode the same kernel-selected layout. */
+	char scanoutUBWC[8];
+	if (chip == 0x06050002u && hm_boot_arg_value("fb_ubwc=", scanoutUBWC, sizeof(scanoutUBWC)) && strcmp(scanoutUBWC, "1") == 0)
+		arcturus_engine_device_set_scanout_ubwc(_gpu, 1);
 	if (hm_trim_enabled) _trim = [[ArcturusTrim alloc] initWithGPU:_gpu];
 	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
 	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
@@ -7210,7 +7214,7 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 			 (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor usage],
 			 surface != NULL ? IOSurfaceGetID(surface) : 0);
 	}
-	/* (and with metal_ubwc_rt=1 and metal_fps: a large render target over a surface, which is never compressed, the first 6) */
+	/* (and with metal_ubwc_rt=1 and metal_fps: a large render target over a surface, the first 6) */
 	static unsigned surfaceSaid;
 	if (hm_compress_rt_ok() && hm_fps_on() && surfaceSaid < 6 && descriptor != nil && ([descriptor usage] & MTLTextureUsageRenderTarget) != 0 &&
 	    [descriptor width] * [descriptor height] >= 65536) {
@@ -7489,6 +7493,9 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 			CFRelease(v);
 		}
 		arcturus_engine_texture_colour_tag(texture, tag);
+	}
+	if (arcturus_engine_texture_scanout_ubwc(texture)) {
+		HM_ONCE("fb-ubwc: engine imported v1 BGRA8 1080x2400 pitch=4352 flags=77824 gpu-only\n");
 	}
 	t = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
 	[t hakiosSetIOSurface:surface plane:plane];
@@ -12075,8 +12082,11 @@ hm_blit_texture(arcturus_engine_cb *cb, id object, const char *what)
 			 (unsigned long)sourceLevel, (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
 			 (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y, (void *)destinationTexture,
 			 (unsigned long)destinationLevel, (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y);
-	} else if (hm_history) {
-		hm_origin_store(to, from, 0, "blit");
+	} else {
+		if (arcturus_engine_texture_scanout_ubwc(from) && !arcturus_engine_texture_scanout_ubwc(to))
+			hm_print("fb-ubwc: GPU copy encoded reason=explicit-texture-blit %lux%lu\n",
+			    (unsigned long)sourceSize.width, (unsigned long)sourceSize.height);
+		if (hm_history) hm_origin_store(to, from, 0, "blit");
 	}
 }
 
@@ -12397,6 +12407,9 @@ hm_blit_ds_plane(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, id te
 	if (failed) {
 		hm_print("refused: a texture-to-buffer copy of %lux%lu: %s\n", (unsigned long)sourceSize.width,
 			 (unsigned long)sourceSize.height, arcturus_engine_error());
+	} else if (arcturus_engine_texture_scanout_ubwc(from)) {
+		hm_print("fb-ubwc: GPU decompress encoded reason=explicit-buffer-blit %lux%lu staging=%u\n",
+		    (unsigned long)sourceSize.width, (unsigned long)sourceSize.height, staging != NULL);
 	}
 	arcturus_engine_texture_free(rows);
 	if (staging != NULL) {
