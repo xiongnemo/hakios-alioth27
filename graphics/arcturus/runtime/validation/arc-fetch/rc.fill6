@@ -1,0 +1,17 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --fill e0 metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --fill ep metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_regs=8109:1,8810:1
+/hakios/bin/ArcFetch --fill ec metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_regs=8005:c0,8809:c0
+/hakios/bin/ArcFetch --fill epc metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_regs=8109:1,8810:1,8005:c0,8809:c0
+/hakios/bin/ArcFetch --fill eps metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_regs=8109:1,8810:1,8101:1,880a:8
+/hakios/bin/ArcFetch --fill ex metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_regs=b309:b2,880e:5555,ae00:3000000,b600:0,e12:3200000
+/hakios/bin/ArcFetch --fill eall metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_regs=8109:1,8810:1,8005:c0,8809:c0,8101:1,880a:8,b309:b2,880e:5555,ae00:3000000,b600:0,e12:3200000
+/hakios/bin/ArcFetch --fill eb metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_gmem_binning=0
+/hakios/bin/ArcFetch --fill ebz metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_gmem_binning=0+metal_regs=80a1:6201e12,8800:6201e12
+/hakios/bin/ArcFetch --fill eop metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_gmem_off=128+metal_regs=8109:1,8810:1
+/hakios/bin/ArcFetch --fill eopc metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_gmem_off=128+metal_regs=8109:1,8810:1,8005:c0,8809:c0
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_sync_prog=0
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_sync_prog=0+metal_tile_nowait=1+metal_gmem_off=512
