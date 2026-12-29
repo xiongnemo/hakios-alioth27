@@ -31,6 +31,8 @@ a comment beside it in the code. This page is the map.
 - Interrupts through a GICv3 (`pe_fiq.c`), a performance-counter unit with no counters (`kpc.c`).
 - Memory: bootstrap tables for up to 8 GB, DMA memory outside the kernel's window mapped non-cacheable,
   no `DC ZVA` on mappings the Qualcomm hypervisor treats as device memory.
+- The unhandled platform error panic preserves ESR, FAR and the reporting CPU in the loader log.
+  For an asynchronous error, FAR alone does not locate the access that caused it.
 - The console: `/dev/console` is every daemon's standard error and is copied to the loader's log; the
   text console does not scroll by reading the framebuffer back.
 
