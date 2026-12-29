@@ -34,7 +34,7 @@ static NSString *const fillSource =
     " float4 x = in.uv.xyxy, a = s + 0.5f, b = s.wzyx;\n"
     " for (int i = 0; i < 32; ++i) x = x*a + b; return x*0.01f; }\n";
 
-struct fillCase { const char *name, *fs, *other; bool blend; unsigned layers; bool small, linear; };
+struct fillCase { const char *name, *fs, *other; bool blend; unsigned layers; bool small; };
 static const struct fillCase fillCases[] = {
     {"op", "fl_half", NULL, false, 4, false},   {"op", "fl_half", NULL, false, 16, false},
     {"opf", "fl_float", NULL, false, 4, false}, {"opf", "fl_float", NULL, false, 16, false},
@@ -54,9 +54,9 @@ static const struct fillCase fillWall[] = {
     {"op", "fl_half", NULL, false, 4, false},       {"op", "fl_half", NULL, false, 16, false},
     {"txn", "fl_tex", NULL, true, 4, false},        {"txn", "fl_tex", NULL, true, 16, false},
     {"txf", "fl_texl", NULL, true, 4, false},       {"txf", "fl_texl", NULL, true, 16, false},
-    {"txnl", "fl_tex", NULL, true, 4, false, true}, {"txnl", "fl_tex", NULL, true, 16, false, true},
-    {"txfl", "fl_texl", NULL, true, 4, false, true}, {"txfl", "fl_texl", NULL, true, 16, false, true},
-    {"txol", "fl_texl", NULL, false, 4, false, true}, {"txol", "fl_texl", NULL, false, 16, false, true},
+    {"txnl", "fl_tex", NULL, true, 4, false}, {"txnl", "fl_tex", NULL, true, 16, false},
+    {"txfl", "fl_texl", NULL, true, 4, false}, {"txfl", "fl_texl", NULL, true, 16, false},
+    {"txol", "fl_texl", NULL, false, 4, false}, {"txol", "fl_texl", NULL, false, 16, false},
     {"rb", "fl_ramp", NULL, true, 4, false},        {"rb", "fl_ramp", NULL, true, 16, false},
     {"rf", "fl_rampf", NULL, false, 4, false},      {"rf", "fl_rampf", NULL, false, 16, false},
 };
@@ -178,7 +178,7 @@ static int runFill(id<MTLDevice> device, id<MTLCommandQueue> q, const char *vari
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
                 const float s[4] = {0.10f, 0.20f, 0.15f, 0.25f};
                 [enc setFragmentBytes:s length:sizeof(s) atIndex:0];
-                [enc setFragmentTexture:c->linear ? flat : source atIndex:0];
+                [enc setFragmentTexture:wall && c->name[strlen(c->name) - 1] == 'l' ? flat : source atIndex:0];
                 if (wall) {
                     [enc setFragmentTexture:ramp atIndex:1];
                     [enc setFragmentTexture:pattern atIndex:2];
