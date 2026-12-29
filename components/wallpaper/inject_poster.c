@@ -36,6 +36,8 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include "poster_tmp.h"
+
 #define MERCURY     CFSTR("com.apple.MercuryPoster")
 #define COLLECTIONS CFSTR("com.apple.WallpaperKit.CollectionsPoster")
 
@@ -252,6 +254,92 @@ boot_arg_given(const char *word)
 		}
 	}
 	return false;
+}
+
+/* During poster store setup, a nil temporary URL reaches a versionsURL
+ * assertion before the caller can return an NSError. Observe where creation
+ * failed. Never manufacture a URL, edit a descriptor or skip an assertion. */
+static pt_create_fn pt_original;
+static unsigned pt_enabled;
+static bool pt_seen;
+
+static struct pt_error
+pt_describe(CFErrorRef error)
+{
+	if (!error) return (struct pt_error){ PT_NONE, 0 };
+	CFStringRef domain = CFErrorGetDomain(error);
+	enum pt_kind kind = CFEqual(domain, CFSTR("com.apple.PosterFoundation")) ? PT_POSTER :
+	    CFEqual(domain, kCFErrorDomainPOSIX) ? PT_POSIX :
+	    CFEqual(domain, kCFErrorDomainCocoa) ? PT_COCOA : PT_OTHER;
+	return (struct pt_error){ kind, CFErrorGetCode(error) };
+}
+
+static bool
+pt_failure(id error, unsigned attempt)
+{
+	static const char *const names[] = { "none", "poster", "cocoa", "posix", "other" };
+	CFErrorRef e = (CFErrorRef)error;
+	CFDictionaryRef info = e ? CFErrorCopyUserInfo(e) : NULL;
+	CFTypeRef under = info ? CFDictionaryGetValue(info, kCFErrorUnderlyingErrorKey) : NULL;
+	struct pt_error top = pt_describe(e);
+	struct pt_error cause = pt_describe(under && CFGetTypeID(under) == CFErrorGetTypeID() ?
+	    (CFErrorRef)under : NULL);
+	if (info && !under && top.kind == PT_POSTER && top.code == 4) {
+		CFStringRef reason = CFDictionaryGetValue(info, kCFErrorLocalizedFailureReasonKey);
+		if (reason && CFGetTypeID(reason) == CFStringGetTypeID()) {
+			char start[81] = {0};
+			CFIndex length = CFStringGetLength(reason);
+			CFStringGetBytes(reason, CFRangeMake(0, length < 80 ? length : 80),
+			    kCFStringEncodingASCII, 0, false, (UInt8 *)start, 80, NULL);
+			int code = pt_errno(start);
+			if (code) cause = (struct pt_error){ PT_POSIX, code };
+		}
+	}
+	bool retry = pt_retry(top, cause);
+	const char *stage = "unknown";
+	if (top.kind == PT_POSTER && top.code == 4) stage = "mkdtemp";
+	if (top.kind == PT_POSTER && top.code == 5) stage = "attributes";
+	if (top.kind == PT_COCOA || top.kind == PT_POSIX) stage = "parent";
+	char line[192];
+
+	if (info) CFRelease(info);
+	snprintf(line, sizeof(line),
+	    "poster-tmp: fail attempt=%u stage=%s error=%s/%ld cause=%s/%ld retry=%u\n",
+	    attempt, stage, names[top.kind], top.code, names[cause.kind], cause.code,
+	    (unsigned)(pt_enabled == 2 && attempt == 1 && retry));
+	say(line);
+	return retry;
+}
+
+static id
+poster_directory(id self, SEL sel, id parent, id prefix, id *error)
+{
+	if (!same(prefix, CFSTR("com.apple.posterkit.provider.path.generic")))
+		return pt_original(self, sel, parent, prefix, error);
+	if (!__atomic_exchange_n(&pt_seen, true, __ATOMIC_RELAXED))
+		say("poster-tmp: generic path reached\n");
+	bool recovered;
+	id url = pt_directory(pt_original, pt_failure, pt_enabled, self, sel, parent, prefix, error, &recovered);
+	if (recovered) say("poster-tmp: recovered attempt=2\n");
+	return url;
+}
+
+static void
+poster_tmp_init(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) return;
+	pt_enabled = pt_mode(getprogname(), args);
+	if (!pt_enabled) return;
+	Method method = method_of("NSURL", true, "pf_directoryURLWithContainerPath:basenamePrefix:error:", "@@:@@^@");
+	if (!method) {
+		say("poster-tmp: incompatible, unchanged\n");
+		return;
+	}
+	pt_original = (pt_create_fn)method_getImplementation(method);
+	method_setImplementation(method, (IMP)poster_directory);
+	say(pt_enabled == 2 ? "poster-tmp: armed mode=2\n" : "poster-tmp: armed mode=1\n");
 }
 
 /* the classes FrontBoard makes a watchdog's delegate, looked at first: asking the runtime for every class
@@ -647,6 +735,7 @@ watchdogs_off_later(void *context)
 __attribute__((constructor)) static void
 poster_init(void)
 {
+	poster_tmp_init();
 	if (software_metal()) {
 		watchdogs_off();
 		snapshot_timeouts_longer();
