@@ -119,6 +119,15 @@ run gpu_cost_test "$HERE/gpu_cost_test.c"
 run gpu_host_test "$HERE/gpu_host_test.c"
 run alioth_gpu_policy_test -I"$SRC" -I"$BOARDS" "$HERE/alioth_gpu_policy_test.c"
 run alioth_gpu_guard_test -I"$SRC" -I"$BOARDS" "$HERE/alioth_gpu_guard_test.c"
+# Standalone K40 camera models, one invocation tests every case.
+python3 -B "$HERE/../components/camera/tools/test_alioth_camera.py" 2>&1 | tail -3 || failed=1
+run alioth_camera_dma_test -I"$SRC" "$HERE/alioth_camera_dma_test.c"
+run alioth_camera_isp_test -I"$SRC" "$HERE/alioth_camera_isp_test.c"
+run alioth_camera_map_test "$HERE/alioth_camera_map_test.c"
+run alioth_camera_power_test -I"$SRC" "$HERE/alioth_camera_power_test.c"
+run alioth_camera_steps_test -I"$SRC" "$HERE/alioth_camera_steps_test.c"
+run alioth_camera_table_test -I"$SRC" "$HERE/alioth_camera_table_test.c"
+run alioth_camera_votes_test -I"$HERE/fakekernel" -I"$SRC" "$HERE/alioth_camera_votes_test.c"
 run synaptics_report_test -I"$SRC" "$HERE/synaptics_report_test.c"
 # the data volume's store (init/var_store.c), against libmini's header as on the phone, over a sparse file for the partition
 run var_store_test -I"$HERE/../lib/libmini" "$HERE/var_store_test.c"

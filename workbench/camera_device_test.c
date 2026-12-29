@@ -25,8 +25,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include "../userland/userland/src/board/camera.h"
+#include "../include/board/camera_map.h"
 
 static int failures, checks;
 
@@ -53,8 +56,18 @@ counted(void *p)
 	return p;
 }
 
-static void *counted_malloc(size_t n) { return counted(malloc(n)); }
-static void *counted_calloc(size_t n, size_t size) { return counted(calloc(n, size)); }
+static unsigned raw_allocs;
+static void *counted_malloc(size_t n)
+{
+	if (n >= HAKIOS_CAMERA_RAW) { ++raw_allocs; return NULL; }
+	return counted(malloc(n));
+}
+
+static void *counted_calloc(size_t n, size_t size)
+{
+	if (n && size > (HAKIOS_CAMERA_RAW - 1) / n) { ++raw_allocs; return NULL; }
+	return counted(calloc(n, size));
+}
 
 static void
 counted_free(void *p)
@@ -638,8 +651,6 @@ clock_gettime_nsec_np(clockid_t clock)
 
 /* ---- the kernel's /dev/hakios-camera, the test's ----------------------------------------------------------------- */
 
-#include "../userland/userland/src/board/camera.h"
-
 #define CAMERA_FD       900             /* (no file of the process's has this number) */
 #define WIDTH           64
 #define HEIGHT          48
@@ -654,6 +665,18 @@ static struct {
 	bool            broken;         /* EIO, for the rest of the run, as the kernel's give_up() */
 } kernel = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static const char *tuning_path;         /* what /hakios/fw/camera-<chip>.isp is here (NULL: none) */
+
+static uintptr_t raw_address;
+static uint64_t loan_token;
+static unsigned returned, bad_loan;
+
+static int
+test_stat(const char *path, struct stat *st)
+{
+	if (!raw_address || strcmp(path, HAKIOS_CAMERA_DEVICE)) return -1;
+	*st = (struct stat){ .st_mode = S_IFCHR | 0600, .st_uid = HAKIOS_CAMERA_LOAN_UID };
+	return 0;
+}
 
 static int
 test_open(const char *path, int flags, ...)
@@ -707,6 +730,29 @@ test_read(int fd, void *buffer, size_t bytes)
 	f.time = f.sequence * 33000000;
 	f.sensor = kernel.sensor;
 	pthread_mutex_unlock(&kernel.lock);
+	if (raw_address) {
+		f.width = 4000;
+		f.height = 3000;
+		f.stride = 5008;
+		f.unused = HAKIOS_CAMERA_LOAN;
+		f.darwin_front = HAKIOS_CAMERA_NONE;
+		f.focus = 300;  /* even a reported position must not enable a motor */
+		memcpy(f.chip, "IMX582", 7);
+		if (bytes == sizeof(f) && f.sequence == 1) {
+			memcpy(buffer, &f, sizeof(f));
+			return sizeof(f);
+		}
+		if (loan_token || bytes != sizeof(struct hakios_camera_lease)) {
+			bad_loan++;
+			errno = EINVAL;
+			return -1;
+		}
+		loan_token = (1ull << 38) + f.sequence;
+		struct hakios_camera_lease lease = { .frame = f, .address = raw_address, .bytes = HAKIOS_CAMERA_RAW,
+			.slot = 2, .token = loan_token };
+		memcpy(buffer, &lease, sizeof(lease));
+		return sizeof(lease);
+	}
 	n = bytes < sizeof(f) ? bytes : sizeof(f);
 	memcpy(buffer, &f, n);
 	if (bytes > sizeof(f)) {
@@ -725,6 +771,14 @@ test_write(int fd, const void *buffer, size_t bytes)
 
 	if (fd != CAMERA_FD) {
 		return write(fd, buffer, bytes);
+	}
+	if (raw_address) {
+		if (bytes != sizeof(*c)) bad_loan++;
+		else if (c->command == HAKIOS_CAMERA_RELEASE && loan_token && c->c == 2 && !c->d &&
+		    c->a == (uint32_t)loan_token && c->b == (uint32_t)(loan_token >> 32)) {
+			loan_token = 0;
+			returned++;
+		} else if (c->command != HAKIOS_CAMERA_EXPOSURE) bad_loan++;
 	}
 	if (bytes >= sizeof(*c) && c->command == HAKIOS_CAMERA_SENSOR) {
 		pthread_mutex_lock(&kernel.lock);
@@ -759,6 +813,7 @@ static void *test_dlsym(void *handle, const char *name);
 #define write                           test_write
 #define close                           test_close
 #define dlsym                           test_dlsym
+#define stat(path, st)                  test_stat(path, st)
 #define pthread_setname_np(name)        pthread_setname_np(pthread_self(), name)
 /* (as cameracaptured's library builds it, with iOS 27's formats; Darwin's uint64_t is an unsigned long long, and the
  * file's initializers leave the fields at the end to be zero) */
@@ -777,6 +832,7 @@ static void *test_dlsym(void *handle, const char *name);
 #undef write
 #undef close
 #undef dlsym
+#undef stat
 
 /* CoreMedia's derived objects, as the file lays out their tables */
 static OSStatus
@@ -878,7 +934,8 @@ device_make(void)
 	CFArrayRef streams = NULL;
 
 	CHECK(hakios_camera_device_create(NULL, NULL, &d) == 0 && d != NULL, "the device is made");
-	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 && CFArrayGetCount(streams) == 2, "two streams");
+	CHECK(device_copy_property(d, CFSTR("StreamArray"), NULL, &streams) == 0 && CFArrayGetCount(streams) == (raw_address ? 1 : 2),
+	    "only the installed cameras");
 	device_made = d;
 	stream_back = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, 0);
 	CFRelease(streams);
@@ -908,6 +965,11 @@ preview_configure(CMBaseObjectRef st)
 	set_one(st, "VideoOutputConfigurations", "PrimaryScaler", config);
 	set_one(st, "VideoOutputHandlers", "PrimaryScaler", handler);
 	set_one(st, "VideoOutputsEnabled", "PrimaryScaler", kCFBooleanTrue);
+	if (raw_address) {
+		set_one(st, "VideoOutputConfigurations", "StillImage", config);
+		set_one(st, "VideoOutputHandlers", "StillImage", handler);
+		set_one(st, "VideoOutputsEnabled", "StillImage", kCFBooleanTrue);
+	}
 	CFRelease(handler);
 	CFRelease(config);
 	CFRelease(pool);
@@ -950,6 +1012,36 @@ scenario_frames(void)
 	CHECK(kernel.opens == 1 && kernel.closes == 1, "the camera opened once and closed: %u, %u", kernel.opens, kernel.closes);
 	device_end();
 	CHECK(outstanding == 0, "nothing the files allocated is left: %ld", outstanding);
+}
+
+/* Synthetic read-only pages, one descriptor per picture, one port even
+ * before the first read. A fourth read of a lease would get EIO. */
+static void
+scenario_imx582(void)
+{
+	size_t bytes = HAKIOS_CAMERA_RAW + HAKIOS_CAMERA_PAGE;
+	void *p = mmap(NULL, bytes, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+
+	CHECK(p != MAP_FAILED, "a read-only test frame");
+	if (p == MAP_FAILED) return;
+	raw_address = ((uintptr_t)p + HAKIOS_CAMERA_PAGE - 1) & ~(uintptr_t)(HAKIOS_CAMERA_PAGE - 1);
+	kernel.fault_after = 4;
+	device_make();
+	preview_configure(stream_back);
+	struct stream *s = stream_of(stream_back);
+	CHECK(s->main_only && !s->camera->front, "only the wired rear camera");
+	s->af_now = true;
+	CHECK(stream_set_property(stream_back, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == 0, "one still");
+	CHECK(stream_start(stream_back) == 0, "a live start");
+	CHECK(wait_for(worker_ended, 20000), "worker stopped at the simulated fault");
+	CHECK(stream_stop(stream_back) == 0, "a live stop");
+	CHECK(pictures == 4 && s->stills_given == 1, "three previews and one still");
+	CHECK(returned == 3 && !loan_token, "all leases returned after rendering");
+	CHECK(!bad_loan && !kernel.sensor_commands, "only a header, leases, releases and exposure commands");
+	CHECK(!raw_allocs, "no second RAW frame");
+	device_end();
+	CHECK(!outstanding && kernel.opens == 1, "no worker allocations left");
+	munmap(p, bytes);
 }
 
 /* writes a camera tuning of the smallest kind (one light, one colour temperature: components/camera/tools/camtuning.py) */
@@ -1099,6 +1191,7 @@ static const struct {
 	void (*run)(void);
 } scenarios[] = {
 	{ "frames", scenario_frames },
+	{ "imx582", scenario_imx582 },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },
