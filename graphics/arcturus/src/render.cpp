@@ -2954,7 +2954,7 @@ static void cpRegWrite(pm4::Stream& stream, reg_tracker tracker, uint32_t r, uin
 
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc,
-                uint32_t resolve) {
+                uint32_t resolve, std::vector<pm4::Packet>* colorLoads) {
     const auto [W, H] = windowOf(pass);
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
@@ -2999,7 +2999,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         }
         reg(stream, REG_A6XX_RB_BLIT_BASE_GMEM, plan.base[i]);
         reg(stream, REG_A6XX_RB_BLIT_INFO, rbBlitInfo(type, false));
+        const size_t at = stream.size();
         event(stream, BLIT);
+        return at;
     };
     auto blit = [&](uint32_t i, a6xx_blit_event_type type, bool resolving = false) { blitInto(stream, i, type, resolving); };
     const uint32_t bin = binControlGmem(o.binControlLrzFeedback, plan.binW, plan.binH);
@@ -3157,13 +3159,16 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 if (!((load >> i) & 1)) continue;
                 // The resolve below writes another image even when VSC found no primitives.
                 // It still needs this tile's samples, not the previous tile's contents.
+                size_t at;
                 if (conditional && !(((clear | resolve) >> i) & 1)) {
                     tileBody.clear();
-                    blitInto(tileBody, i, BLIT_EVENT_LOAD);
+                    at = blitInto(tileBody, i, BLIT_EVENT_LOAD);
                     condExec(stream, tileBody);
+                    at += stream.size() - tileBody.size();
                 } else {
-                    blit(i, BLIT_EVENT_LOAD);
+                    at = blitInto(stream, i, BLIT_EVENT_LOAD);
                 }
+                if (!i && colorLoads) colorLoads->push_back({at, 1});
             }
             // a Clear in the tile (clear_gmem_attachment): the base format, the colour, all four components
             for (uint32_t i = 0; clearWords != nullptr && i < kMaxColorOutputs; i++) {
@@ -4861,17 +4866,22 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             const unsigned alive = open_->draws - open_->dead;
             if (cover::gather(prior, open_->coverBegin, alive, toDrop) &&
                 (!open_->dual || cover::gather(open_->sysStream, open_->coverSys, alive, sysDrop))) {
-                prior.omitTriangles(toDrop);
-                if (open_->dual) open_->sysStream.omitTriangles(sysDrop);
+                prior.omitPackets(toDrop);
+                if (open_->dual) open_->sysStream.omitPackets(sysDrop);
                 open_->dead = open_->draws;
                 open_->overwrite = true;
                 open_->covered = 0;
             }
-        } else if (!open_->coverUnsafe && !rect.known && open_->draws != 0 && open_->dead == 0 && open_->covers.size() < 16 &&
-                   cover::opaque(program, pass, *vsb, *fsb)) {
-            // (its vertices may still change: looked at when the buffer is submitted)
+        } else if (!open_->coverUnsafe && !rect.known && (open_->draws || (open_->gmem && pass.load == LoadAction::kLoad)) &&
+                   !open_->dead && cover::opaque(program, pass, *vsb, *fsb)) {
+            // Keep the original sixteen candidates in addition to a possible
+            // first draw, which can only eliminate a load. Vertices may still
+            // change, so read them at submission.
+            const auto& candidates = open_->covers;
+            const bool first = !candidates.empty() && candidates.front().first == 0;
             CoverGeometry g;
-            if (cover::describe(program, pass, d, *vsb, uses_, true, &g) && !g.clip[0] && !g.clip[1] && g.clip[2] + 1 == g.width && g.clip[3] + 1 == g.height) {
+            if (candidates.size() < 16u + first && cover::describe(program, pass, d, *vsb, uses_, true, &g) &&
+                !g.clip[0] && !g.clip[1] && g.clip[2] + 1 == g.width && g.clip[3] + 1 == g.height) {
                 open_->covers.emplace_back(open_->draws, g);
             }
         }
@@ -5488,6 +5498,7 @@ void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pas
 
 // the open pass's tail: what puts its colour and depth in memory, before anything else is recorded or the buffer runs
 bool CommandBuffer::append(CommandBuffer& other) {
+    if (this == &other) return fail("cannot append a command buffer to itself");
     if (status_ > kEnqueued || other.status_ > kEnqueued) {
         return fail("append after commit");
     }
@@ -5497,6 +5508,18 @@ bool CommandBuffer::append(CommandBuffer& other) {
     closePass(true);         // each pass ends in its own stream: nothing of this one's continues into the other's
     other.closePass(true);
     appendStream(stream_, other.stream_);
+    // A child loses its stream and resources here. Its packet offsets must
+    // neither escape into a reused child nor point at the parent's prefix.
+    if (cover_) {
+        const size_t base = stream_.size() - other.stream_.size();
+        for (auto& late : other.late_) {
+            if (!late.ib) for (auto& p : late.packets) p.at += base;
+            for (auto& p : late.loads) p.at += base;
+            late.pass = ~size_t(0);   // append does not transfer profiling records
+            late_.push_back(std::move(late));
+        }
+    }
+    other.late_.clear();
     other.stream_ = pm4::Stream{};
     for (const BoUse& u : other.uses_) {
         const size_t h = (reinterpret_cast<uintptr_t>(u.bo) >> 5) & (kUseHash - 1);
@@ -5587,12 +5610,13 @@ bool CommandBuffer::park(const RenderPass& pass, const Program& program, const D
 }
 
 // (dropCovered) the open pass's draws in WORDS from AT on, as they are about to go into IB, or into STREAM_ from BASE on
-void CommandBuffer::noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base) {
-    LateCover late{ib, {}, std::move(open_->covers), open_->tuneIdx};
+CommandBuffer::LateCover* CommandBuffer::noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base) {
+    LateCover late{ib, {}, std::move(open_->covers), open_->tuneIdx, {}};
     open_->covers.clear();
-    if (open_->dead != 0 || !cover::gather(words, at, open_->draws, late.packets)) return;
+    if (open_->dead != 0 || !cover::gather(words, at, open_->draws, late.packets)) return nullptr;
     for (pm4::Packet& p : late.packets) p.at += base;
     late_.push_back(std::move(late));
+    return &late_.back();
 }
 
 void CommandBuffer::dropCovered() {
@@ -5608,12 +5632,23 @@ void CommandBuffer::dropCovered() {
                 cost_->passes[late.pass].known += r.known;
                 cost_->passes[late.pass].full += r.full;
             }
-            if (!r.full || draws > late.packets.size()) continue;
+            if (!r.full || draws >= late.packets.size()) continue;
             late.packets.resize(draws);
             if (late.ib != nullptr) {
                 for (const pm4::Packet& p : late.packets) late.ib[p.at] = pm4::type7(pm4::kNop, p.count);
             } else {
-                stream_.omitTriangles(late.packets);
+                stream_.omitPackets(late.packets);
+            }
+            // The entire prefix is now gone, including from binning. A
+            // surviving first draw also qualifies when that prefix is empty.
+            if (cover::omitLoads(stream_, late.loads)) {
+                counts_.coverLoads += uint32_t(late.loads.size());
+                if (cost_ && late.pass < kMaxProfiled) {
+                    auto& m = cost_->passes[late.pass];
+                    m.tileLoad &= ~1u;
+                    m.coverLoad = 0;
+                }
+                if (logCost_ && late.pass < logCosts_.size()) logCosts_[late.pass].load &= ~1u;
             }
             counts_.coverDropped += draws;
             if (cost_ && late.pass < kMaxProfiled) cost_->passes[late.pass].dead = draws;
@@ -5792,7 +5827,8 @@ void CommandBuffer::closePass(bool flushCache) {
             return;
         }
         std::memcpy(ib.contents(), w.data(), 4 * w.size());
-        if (!open_->covers.empty()) noteCovers(open_->bodies, 0, reinterpret_cast<uint32_t*>(ib.contents()), 0);
+        LateCover* late = open_->covers.empty() ? nullptr :
+            noteCovers(open_->bodies, 0, reinterpret_cast<uint32_t*>(ib.contents()), 0);
         // Decide after attachment sharing and clipping. An early decision
         // could increase a one-target pass from ten bins to twelve. The
         // bin width is also the row pitch in every GMEM fetch descriptor.
@@ -5899,8 +5935,12 @@ void CommandBuffer::closePass(bool flushCache) {
             cost.conditional = vsc != 0 && tileOptions.gmemBinningStage == 0 && tileOptions.gmemCondLoadStore;
             cost.continued = open_->goesOn;
         }
+        auto* loads = late && (load & 1) && (open_->written & 1) && tileOptions.gmemLoad &&
+                      !tileOptions.gmemBinningStage && !open_->missed && !open_->goesOn &&
+                      cover::wholeLoad(open_->pass, plan) ? &late->loads : nullptr;
+        if (loads) loads->reserve(plan.tiles());
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
-                           open_->clears, open_->clearWords, vsc, resolving);
+                           open_->clears, open_->clearWords, vsc, resolving, loads);
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* r = i == 0 ? open_->pass.resolve : open_->pass.more[i - 1].resolve;
             if ((resolving >> i) & 1) {
@@ -5909,6 +5949,12 @@ void CommandBuffer::closePass(bool flushCache) {
             }
         }
         appendStream(stream_, tiles);
+        if (loads) {
+            // appendStream prefixes a marker. Count from the end rather
+            // than assuming a fixed marker or predicate size.
+            if (loads->size() != plan.tiles()) loads->clear();
+            for (auto& p : *loads) p.at += stream_.size() - tiles.size();
+        }
         // the GPU-only attachments the tiles touched and did not store: undefined now (Buffer::discarded)
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;

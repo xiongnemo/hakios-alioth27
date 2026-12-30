@@ -668,6 +668,15 @@ pitches, binning on and off, and a byte comparison of the full BGRA
 surface including row padding. The row model checks tiling and overlap.
 Only a device can measure the resulting GPU cost.
 
+### A650 full-cover loads
+
+Run the `cover_` tests in `graphics/arcturus/validation/render_test.cpp`
+in the A650 host suite. The `cover_load_` cases compare visible BGRA
+bytes with and without load removal on the fake GPU, check conditional
+packet lengths word by word, and exercise two targets, narrowed layouts,
+late geometry, appending a stream, MSAA and resolves. The fake shades
+scissored rows. Use the device pixel checks for hardware rasterization.
+
 ### A650 pass trace replay
 
 Run the synthetic tests and preview a single experimental policy from the

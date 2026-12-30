@@ -114,10 +114,10 @@ public:
 
     const std::vector<uint32_t>& words() const { return words_; }
     size_t size() const { return words_.size(); }
-    // Caller has preflighted these direct draw packets, of 3 words or an indexed one's 7. Preserve
-    // offsets, including any separately tracked profiling markers.
-    void omitTriangles(const std::vector<Packet>& draws) {
-        for (const Packet& p : draws) words_[p.at] = type7(kNop, p.count);
+    // The caller preflights the draw or event packets. Keep every packet
+    // length, including inside CP_COND_REG_EXEC and between profiling markers.
+    void omitPackets(const std::vector<Packet>& packets) {
+        for (const Packet& p : packets) words_[p.at] = type7(kNop, p.count);
     }
     size_t capacity() const { return words_.capacity(); }
     void clear() { words_.clear(); }   // (the memory stays: a stream used again grows no more)
