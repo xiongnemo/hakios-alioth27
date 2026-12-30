@@ -1630,6 +1630,7 @@ void arcturus_engine_set_stream_dump(void (*emit)(const char*)) { streamDump = e
 void arcturus_engine_set_frag_coord(int on) { render::fragCoordAlone = on != 0; }
 void arcturus_engine_set_mrt_count(int on) { render::mrtWritten = on != 0; }
 void arcturus_engine_set_tile_quiet(int on) { render::tileQuiet = on != 0; }
+void arcturus_engine_set_fs_waves(unsigned which) { render::narrowWaves = which & 3u; }
 void arcturus_engine_set_tile_waits(int on) { render::tileWaits = on != 0; }
 
 unsigned arcturus_engine_override_registers(const char* text) {

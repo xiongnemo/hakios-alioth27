@@ -134,6 +134,7 @@ public:
         uint32_t mrtFormats[8] = {};
         uint32_t spFsMrtReg = 0;
         uint32_t renderComponents = 0, fsRenderComponents = 0;   // RB_RENDER_COMPONENTS, SP_FS_RENDER_COMPONENTS
+        bool fsWide = false;                        // the fragment stage in waves of 128
         uint32_t mrtCount = 0;                      // RB_FS_OUTPUT_CNTL1.MRT (== SP_FS_OUTPUT_CNTL1.MRT)
         uint32_t samples = 1;                       // the DEST_MSAA_CNTL count: 1, 2 or 4
         uint32_t mrtControl = 0, mrtBlendControl = 0;   // RB_MRT_CONTROL[0] (blend bits, component enable), RB_MRT_BLEND_CONTROL[0]

@@ -577,6 +577,14 @@ inline bool fragCoordAlone = false;
 // middle took 5.83 ms, 4.60 without it. Not where a fetch has no such barrier (metal_gmem_off's 64 and 128). The whole
 // process's, set before its first command buffer.
 inline bool tileQuiet = false;
+// arcturus_engine_set_fs_waves(N): fragment stages in waves of 64 though their registers fit 128 (kernel.hpp's
+// doubleThreadsize): 1 those with a framebuffer fetch, 2 the others, 3 all. On the A650 a fetch in raster order leaves the
+// short stages after it, and in the next tile, at a third of their speed in waves of 128, and does nothing of the kind in
+// waves of 64: eight full layers, one of them a fetch, 4.37 ms against 2.27 (2.22 without a fetch), 3.67 against 1.42 on a
+// compressed target; the layers of a pass without a fetch take the same either way (2026-12-30). A stage's code and
+// registers are the same in both; one that works across its subgroup never had 128. The whole process's, set before its
+// first command buffer.
+inline uint32_t narrowWaves = 0;
 // arcturus_engine_set_mrt_count(1): MRT in SP_FS_OUTPUT_CNTL1 and RB_FS_OUTPUT_CNTL1 counts up to the last target a draw
 // writes, not all the outputs its stage declares: CoreAnimation's stages declare three and mostly write one. The whole
 // process's, set before its first command buffer; the A650's plug-in sets it (metal_mrt_count=0: not). A full layer of a

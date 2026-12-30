@@ -1,0 +1,35 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --fill n0 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fs_wave=0
+/hakios/bin/ArcFetch --fill n1 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fs_wave=1
+/hakios/bin/ArcFetch --fill n2 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fs_wave=2
+/hakios/bin/ArcFetch --fill n3 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fs_wave=3
+/hakios/bin/ArcFetch --fill A0 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_fs_wave=0
+/hakios/bin/ArcFetch --fill A1 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_fs_wave=1
+/hakios/bin/ArcFetch --fill A2 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_fs_wave=2
+/hakios/bin/ArcFetch --fill A3 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_fs_wave=3
+/hakios/bin/ArcFetch --fill w0 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_fs_wave=0
+/hakios/bin/ArcFetch --fill w3 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_fs_wave=3
+/hakios/bin/ArcFetch --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --layers --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --prim-order --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --coverage --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --switch --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --winding --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --winding-init --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --winding-u8 --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --xy-check --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --merge-check --args metal_fb=gmem:ArcFetch+metal_fs_wave=3
+/hakios/bin/ArcFetch --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --layers --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --prim-order --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --coverage --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --switch --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --winding --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --winding-init --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --winding-u8 --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --tile-load --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --xy-check --args metal_fb=gmem:ArcFetch+metal_fs_wave=1
+/hakios/bin/ArcFetch --merge-check --args metal_fb=gmem:ArcFetch+metal_fs_wave=1

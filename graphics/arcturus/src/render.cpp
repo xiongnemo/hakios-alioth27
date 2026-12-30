@@ -1879,7 +1879,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             if (attachmentOf(pass, i).texture != nullptr && ((o.deadMrt >> i) & 1) == 0) mrts[i].baseGmem = gmem->base[i];
         }
     }
-    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
+    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize && (narrowWaves & (fs.fbRead ? 1u : 2u)) == 0 ? THREAD128 : THREAD64;   // (narrowWaves)
     const uint32_t* ij = fs.ijRegid;
 
     if (whole) {

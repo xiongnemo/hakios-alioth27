@@ -67,6 +67,19 @@ hm_sync_prog_default(bool a650, const char *name)
 	return a650 && name && !strcmp(name, "backboardd") ? HM_SYNC_LONG : -1;
 }
 
+/* metal_fs_wave=N on the A650: which fragment stages run in waves of 64 (render::narrowWaves: 1 those with a framebuffer
+ * fetch, 2 the others, 3 all), 0 as compiled. OWN: arguments that go before the boot's (the pixel test's). */
+static inline unsigned
+hm_fs_wave(uint32_t chip, const char *args, const char *own)
+{
+	const char *v;
+	size_t n;
+	if (chip != 0x06050002u) return 0;
+	if (own && (!hm_device_option(own, "metal_fs_wave", &v, &n))) return 0;
+	if ((!own || !v) && !hm_device_option(args, "metal_fs_wave", &v, &n)) return 0;
+	return v && n == 1 && *v >= '0' && *v <= '3' ? (unsigned)(*v - '0') : 0;
+}
+
 /* A way of the vendor's driver taken over on the A650: on unless KEY=0, or KEY=NAME of another process. OWN: arguments
  * that go before the boot's (the pixel test's). A bare or repeated KEY leaves it off. */
 static inline bool

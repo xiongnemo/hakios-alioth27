@@ -4776,6 +4776,11 @@ hm_device_policy(uint32_t chip)
 		const bool counted = hm_vendor_way(chip, name, args, mine, "metal_mrt_count");
 		if (counted) arcturus_engine_set_mrt_count(1);
 		if (hm_vendor_way(chip, name, args, mine, "metal_tile_quiet")) arcturus_engine_set_tile_quiet(1);
+		const unsigned wave = hm_fs_wave(chip, args, mine);
+		if (wave != 0) {
+			arcturus_engine_set_fs_waves(wave);
+			hm_print("metal-fs-wave: %u in %s\n", wave, name);
+		}
 		if (alone) arcturus_engine_set_frag_coord(1);
 		if (nowait) arcturus_engine_set_tile_waits(0);
 		if (chip == 0x06050002u) {

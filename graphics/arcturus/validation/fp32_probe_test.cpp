@@ -693,6 +693,19 @@ TEST(gmem_split_named_compositor_only) {
         CHECK(!hm_gmem_split_requested(0x06050002, "backboardd", s));
 }
 
+TEST(fragment_waves_of_64_are_asked_for_by_a_digit) {
+    for (unsigned n = 0; n < 4; ++n) {
+        const std::string a = "x metal_fs_wave=" + std::to_string(n) + " y";
+        CHECK_EQ(hm_fs_wave(0x06050002, a.c_str(), nullptr), n);
+        CHECK_EQ(hm_fs_wave(0x06050002, "", a.c_str()), n);
+        CHECK_EQ(hm_fs_wave(0x06050002, "metal_fs_wave=3", a.c_str()), n);   // (its own first)
+        CHECK_EQ(hm_fs_wave(0x06030001, a.c_str(), nullptr), 0u);
+    }
+    for (const char* a : {"", "metal_fs_wave", "metal_fs_wave=4", "metal_fs_wave=33", "metal_fs_wave=backboardd", "metal_fs_wave=1 metal_fs_wave=2"})
+        CHECK_EQ(hm_fs_wave(0x06050002, a, nullptr), 0u);
+    CHECK_EQ(hm_fs_wave(0x06050002, "metal_fs_wave=3", "metal_fb=gmem:ArcFetch"), 3u);
+}
+
 TEST(single_fetch_trial_requires_the_native_compositor_policy) {
     const char *on = "metal_gmem_single=backboardd";
     CHECK(hm_gmem_single_requested(0x06050002, "backboardd", on));

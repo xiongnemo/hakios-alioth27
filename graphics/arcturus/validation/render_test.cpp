@@ -7952,6 +7952,30 @@ TEST(the_output_count_stops_at_the_last_target_written) {
     }
 }
 
+// (narrowWaves) a stage whose registers fit twice runs in waves of 128 unless its kind is asked for in 64, (both
+// registers that hold the size say the same: the fake checks that); a stage compiled for 64 stays there.
+TEST(fragment_stages_run_in_waves_of_64_where_asked) {
+    for (uint32_t which = 0; which < 4; ++which) for (bool fetch : {false, true}) for (bool wide : {false, true}) {
+        Rig r;
+        auto t = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get();
+        Program p = fetch ? Program{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "waves"} : flatProgram();
+        p.fs.k.doubleThreadsize = wide;
+        render::narrowWaves = which;
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(true);
+        CHECK(cb->draw(p, a, wholeDraw(6), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        render::narrowWaves = 0;
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const bool want = wide && (which & (fetch ? 1u : 2u)) == 0;
+        CHECK_EQ(r.fake->stats().lastDraw.fsWide, want);
+    }
+}
+
 // Two layers over the whole of a large target go to tiles where a tile's draws do not wait for idle (kTileLayers): at the
 // first time, and by the like's record afterwards. One layer, three draws of small scissors and a small target stay in
 // sysmem, and so does everything while the tiles wait (the default outside the A650's plug-in).

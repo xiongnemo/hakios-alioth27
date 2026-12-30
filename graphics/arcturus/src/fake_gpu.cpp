@@ -2268,6 +2268,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.vsConsts = vs_.consts;
     if (patch) d.dsConsts = ds_.consts;
     d.fsConsts = fs_.consts;
+    d.fsWide = (reg(REG_A6XX_SP_FS_CTRL_REG0) & A6XX_SP_FS_CTRL_REG0_THREADSIZE__MASK) != 0;
     if (shadePair_) {
         // Exercise the actual GMEM offsets, including an auxiliary fetch
         // in a draw with only one output. This fixture has no samplers.
