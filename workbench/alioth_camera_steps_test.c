@@ -65,6 +65,13 @@ int main(void)
 	struct kona_request r;
 	for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) REQUIRE(!kona_request_parse(bad[i], &r));
 	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 cam_fake=1", &r));
+	/* the user space's words beside the driver's: the camera starts as without them; any other cam_ word, or a value of two
+	 * digits, still refuses (12-31: cam_zoom=2 kept the sensor off) */
+	REQUIRE(kona_request_parse("cam_noover=1 alioth_cam=1 cam=5 alioth_cam_nom=1 cam_preview_trace=1 cam_zoom=2 cam_noprimary=0 cam_graph_trace=1", &r) &&
+	    r.cam == 5 && r.nom && !r.fake && r.last == K_START);
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=12", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zooms=1", &r));
 	struct kona_progress p = {0};
 	REQUIRE(r.fake && !r.nom && !kona_advance(&p, &r, up) && !count);
 	REQUIRE(kona_request_parse("foo=3 cam=1\talioth_cam=1 cam_step=3", &r) && r.limit == 3);

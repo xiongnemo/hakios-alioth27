@@ -25,7 +25,14 @@ kona_request_parse(const char *s, struct kona_request *r)
 #define KONA_KEY(k) (n == sizeof(k) - 1 && !memcmp(key, k, n))
 		unsigned bit = KONA_KEY("alioth_cam") ? 1 : KONA_KEY("cam") ? 2 :
 		    KONA_KEY("cam_step") ? 4 : KONA_KEY("cam_fake") ? 8 : KONA_KEY("alioth_cam_nom") ? 16 : 0;
+		/* the capture service's and the Camera application's own switches (components/camera): nothing of the hardware's */
+		bool user = KONA_KEY("cam_noprimary") || KONA_KEY("cam_noover") || KONA_KEY("cam_preview_trace") ||
+		    KONA_KEY("cam_graph_trace") || KONA_KEY("cam_zoom");
 #undef KONA_KEY
+		if (user) {
+			if (s - v != 2 || v[0] != '=' || v[1] < '0' || v[1] > '9') return false;
+			continue;
+		}
 		if (!bit) {
 			if ((n >= 4 && !memcmp(key, "cam_", 4)) || (n >= 10 && !memcmp(key, "alioth_cam", 10))) return false;
 			continue;
