@@ -709,7 +709,7 @@ static void
 rw_walk_say(struct apfs_rwmount *rm, const struct rw_walk *w)
 {
 	printf("apfs-rw: walk scans=%llu visits=%llu files=%llu active=%llu first_KiB=%llu again_KiB=%llu "
-	    "walk_us=%llu sync_us=%llu quiet_us=%llu pid1=%llu pid1_KiB=%llu errors=%llu busy=%llu\n",
+	    "walk_us=%llu sync_us=%llu quiet_us=%llu pid1=%llu pid1_KiB=%llu %llu errors busy=%llu\n",
 	    (unsigned long long)w->scans, (unsigned long long)w->visits, (unsigned long long)w->files,
 	    (unsigned long long)w->active, (unsigned long long)w->first / 1024, (unsigned long long)w->again / 1024,
 	    (unsigned long long)rw_tick_us(w->ticks), (unsigned long long)rw_tick_us(w->sync_ticks),

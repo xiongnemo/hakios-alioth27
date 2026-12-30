@@ -156,16 +156,17 @@ cat <<'C'
  * the push of clean file 1, file 2 submits a write. The mount counter
  * moves but the only second push must be for file 2. */
 enum { UBC_PUSHDIRTY = 1, UBC_SYNC = 2, VNODE_RETURNED = 3 };
-static unsigned probes[4], notes, traces;
+static unsigned probes[4], notes;
 static bool redirty;
 static int pid;
 static int proc_selfpid(void) { return pid; }
 static int ubc_getsize(int vp) { return vp == 3 ? 0 : 16384; }
-static void rw_walk_say(struct apfs_rwmount *rm, const struct rw_walk *w)
-{
-	assert(rm == &m && w->scans);
-	traces++;
-}
+#define absolutetime_to_nanoseconds(t,p) (*(p) = (t) * 1000)
+C
+sed -n '/^rw_tick_us(/,/^}/p; /^rw_walk_say(/,/^}/p' "$src" |
+	sed '/^rw_tick_us(/i static uint64_t
+	     /^rw_walk_say(/i static void'
+cat <<'C'
 static void rw_push_note(struct apfs_rwmount *rm, int vp, uint64_t first, uint64_t again)
 {
 	assert(rm == &m && vp == 2 && first == 16384 && again == (redirty ? 4096 : 0));
@@ -204,14 +205,14 @@ static void check_walk(void)
 	controlled = true;
 	m.rm_sample = false;
 	rw_push_all(&m);
-	assert(!m.rm_walk.scans && !m.rm_down_writes && !notes && !traces);
+	assert(!m.rm_walk.scans && !m.rm_down_writes && !notes);
 	assert(probes[1] == 1 && probes[2] == 1);
 	m.rm_push_log = true;
 	pid = 1;
 	rw_push_all(&m);
 	struct rw_walk *w = &m.rm_walk;
 	assert(w->scans == 1 && w->visits == 4 && w->files == 2 && w->active == 1);
-	assert(probes[1] == 1 && probes[2] == 2 && notes == 1 && traces == 1);
+	assert(probes[1] == 1 && probes[2] == 2 && notes == 1);
 	assert(!w->errors && w->pid1 == 1 && w->pid1_bytes == 16384);
 	assert(w->ticks == 13 && w->sync_ticks == 9 && w->quiet_ticks == 3);
 	assert(!w->again && w->first == 16384 && m.rm_down_writes == 2 && m.rm_down_bytes == 24576);
@@ -223,7 +224,7 @@ static void check_walk(void)
 	assert(w->first == 32768 && w->again == 4096 && w->pid1 == 1 && w->pid1_bytes == 16384);
 	assert(!nodes[1].n_down_bytes && nodes[2].n_down_bytes == 53248);
 	for (unsigned i = 2; i < 16; ++i) rw_push_all(&m);
-	assert(w->scans == 16 && traces == 2);
+	assert(w->scans == 16);
 	controlled = false;
 }
 static void *caller(void *arg)
@@ -321,4 +322,8 @@ int main(void)
 C
 } > "$tmp/main.c"
 "${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread "$tmp/main.c" -o "$tmp/test"
-"$tmp/test"
+"$tmp/test" | tee "$tmp/log"
+# The Data trial checker treats a nonzero decimal followed by " errors" as a fault.
+test "$(grep -c '^apfs-rw: walk ' "$tmp/log")" = 2
+grep -q 'pid1=1 pid1_KiB=16 0 errors busy=0$' "$tmp/log"
+grep -q 'pid1=1 pid1_KiB=16 15 errors busy=0$' "$tmp/log"
