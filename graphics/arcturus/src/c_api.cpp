@@ -1951,6 +1951,15 @@ void arcturus_engine_cb_log_passes(arcturus_engine_cb* cb, unsigned minUs, unsig
     cb->cb->logPasses(minUs, draws, emit, context);
 }
 
+void arcturus_engine_cb_set_pass_clock(arcturus_engine_cb* cb, unsigned nth, unsigned window, int detail) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setPassClock(nth, window, detail); });
+    cb->cb->setPassClock(nth, window, detail);
+}
+
+void arcturus_engine_cb_log_pass_clock(arcturus_engine_cb* cb, void (*emit)(const char*)) {
+    cb->cb->logPassClock(emit);
+}
+
 void arcturus_engine_cb_set_glass(arcturus_engine_cb* cb, unsigned nth, unsigned window) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setGlass(nth, window); });
     cb->cb->setGlass(nth, window);

@@ -5274,10 +5274,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
         if (cost_ && tuneIdx < kMaxProfiled) {
             auto& m = cost_->passes[tuneIdx];
+            m.dualRecorded = dual;
             if (pass.color0) {
                 m.format = uint32_t(pass.color0->format());
                 m.samples = pass.color0->samples();
-                if (gmemSingle_) {
+                if (gmemSingle_ || passClock_) {
                     m.rtCompressed = pass.color0->compressed();
                     m.rtSurface = pass.color0->surface() != 0;
                     m.rtHost = pass.color0->buffer()->bo().host();

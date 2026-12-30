@@ -12010,69 +12010,114 @@ TEST(cover_matrix_bounds_effects_and_aliases) {
 
 // Profiling is a diagnostic, not a different choice of pass or coverage.
 // Both IB1 and IB2 are captured. Fake counters advance by one per read.
+namespace {
+std::vector<std::string> sampleLines;
+std::vector<uint8_t> sampleFrame(unsigned nth, unsigned window, bool heavy, bool tiled, bool capture,
+                                 unsigned clock = 0, uint32_t* waits = nullptr) {
+    sampleLines.clear();
+    FILE* file = capture ? std::tmpfile() : nullptr;
+    CHECK(!capture || file);
+    Rig r(file);
+    unsigned w = tiled ? 1080 : 256, h = tiled ? 2400 : 128;
+    auto tex = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    auto* pixels = static_cast<uint8_t*>(tex->contents());
+    std::memset(pixels, 0x38, tex->bytesPerRow() * h);
+    r.fake->setTestShadeRow([](uint8_t* p, uint32_t n, bool) {
+        std::memset(p, 0xa7, n * 4);
+    }, true);
+    std::string why;
+    auto data = newBuffer(*r.gpu, 4096, &why);
+    auto padding = newBuffer(*r.gpu, 4096, &why);
+    auto cb = r.queue->commandBuffer();
+    cb->setProfile(true);
+    if (clock) cb->setPassClock(nth, window, clock == 2);
+    else cb->setGlass(nth, window);
+    cb->enableSubmitCost(1);
+    cb->setCover(true);
+    cb->setGmem(true);
+    cb->setGmemBinning(tiled);
+    if (!tiled) cb->setGmemMinDraws(32); // dual recorder chooses sysmem
+    RenderPass pass;
+    pass.color0 = tex.get();
+    auto* v = static_cast<float*>(data->contents());
+    for (unsigned i = 0; i < 3; ++i) {
+        coverQuad(v + i*64, .25f);
+        Bindings vs;
+        vs.buffers = {{data.get(), 256u*i}};
+        auto d = wholeDraw(6, w, h);
+        if (i != 2) d.scissor = {0,0,64,64};
+        CHECK(cb->draw(coverProgram(), pass, d, vs, {}));
+    }
+    cb->endRenderEncoder();
+    coverQuad(v + 128);
+    if (heavy) for (unsigned i = 0; i < 410; ++i) CHECK(cb->fill(*padding, 0, 256, 0x41));
+    CHECK_EQ(cb->streamWords() >= 28000, heavy);
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (r.fake->stats().faults) std::fprintf(stderr, "%s\n", r.fake->stats().lastFault.c_str());
+    CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+    CHECK_EQ(cb->counts().coverDropped, 2u);
+    CHECK_EQ(cb->counts().binnedPasses, unsigned(tiled));
+    CHECK_EQ(cb->counts().tiles, tiled ? 10u : 0u);
+    auto log = [](const char* s) { sampleLines.emplace_back(s); };
+    if (waits) *waits = r.fake->stats().waitsForIdle;
+    if (clock) cb->logPassClock(log);
+    else cb->logGlass(log);
+    std::vector<uint8_t> result;
+    if (file) {
+        std::fflush(file);
+        result.resize(std::ftell(file));
+        std::rewind(file);
+        CHECK_EQ(std::fread(result.data(), 1, result.size(), file), result.size());
+        std::fclose(file);
+    } else {
+        for (unsigned y = 0; y < h; ++y) {
+            const uint8_t* row = pixels + y * tex->bytesPerRow();
+            result.insert(result.end(), row, row + 4*w);
+        }
+    }
+    return result;
+}
+} // namespace
+
+TEST(pass_clock_preserves_ib1_at_edges_and_pixels_in_both_detail_routes) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    const auto& lines = sampleLines;
+    sampleFrame(1,1,false,false,false,2);
+    CHECK(lines.empty());
+    for (unsigned tile : {0u, 1u}) {
+        auto stream = sampleFrame(0,1+tile,true,tile,true);
+        CHECK(stream == sampleFrame(1,1+tile,true,tile,true,1));
+        CHECK_EQ(lines.size(), 4u);
+        if (lines.size() == 4) {
+            CHECK(lines[0].find(" parts=0 cuts=0 ") != std::string::npos);
+            CHECK(lines[1].find(tile ? " t=10 " : " t=0 ") != std::string::npos);
+            CHECK(lines[1].find(tile ? " ib=11 " : " ib=0 ") != std::string::npos);
+        }
+        uint32_t before = 0, after = 0;
+        auto pixels = sampleFrame(0,1+tile,true,tile,false,0,&before);
+        CHECK(pixels == sampleFrame(2,1+tile,true,tile,false,2,&after));
+        CHECK(before && before == after);
+        CHECK_EQ(lines.size(), 5u);
+        if (lines.size() != 5) continue;
+        CHECK(lines[0].find(" parts=1 cuts=") != std::string::npos);
+        CHECK(lines[1].find(" d=3 ") != std::string::npos);
+        CHECK(lines[2].find(" pass=0 dual=") != std::string::npos);
+        if (tile) CHECK(lines[1].find(" cond=0!") == std::string::npos);
+        CHECK(lines[3].find(tile ? " bin=1 " : " bin=0 ") != std::string::npos);
+        CHECK(lines[3].find(tile ? " load=10 " : " load=0 ") != std::string::npos);
+        CHECK(lines[3].find(tile ? " draw=10 " : " draw=1 ") != std::string::npos);
+        CHECK(lines[3].find(tile ? " store=10 " : " store=0 ") != std::string::npos);
+        CHECK(lines[3].find(" cache=0!") == std::string::npos);
+        CHECK(lines[4].find(" end=1!") != std::string::npos);
+    }
+}
+
 TEST(glass_only_samples_heavy_submissions_and_preserves_binning_and_culling) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
-    static std::vector<std::string> lines;
+    const auto& lines = sampleLines;
     auto run = [](unsigned nth, unsigned window, bool heavy, bool tiled, bool capture) {
-        lines.clear();
-        FILE* file = capture ? std::tmpfile() : nullptr;
-        CHECK(!capture || file);
-        Rig r(file);
-        unsigned w = tiled ? 1080 : 256, h = tiled ? 2400 : 128;
-        auto tex = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
-        auto* pixels = static_cast<uint8_t*>(tex->contents());
-        std::memset(pixels, 0x38, tex->bytesPerRow() * h);
-        r.fake->setTestShadeRow([](uint8_t* p, uint32_t n, bool) {
-            std::memset(p, 0xa7, n * 4);
-        }, true);
-        std::string why;
-        auto data = newBuffer(*r.gpu, 4096, &why);
-        auto padding = newBuffer(*r.gpu, 4096, &why);
-        auto cb = r.queue->commandBuffer();
-        cb->setGlass(nth, window);
-        cb->setProfile(true);
-        cb->enableSubmitCost(1);
-        cb->setCover(true);
-        cb->setGmem(true);
-        cb->setGmemBinning(tiled);
-        if (!tiled) cb->setGmemMinDraws(32); // dual recorder chooses sysmem
-        RenderPass pass;
-        pass.color0 = tex.get();
-        auto* v = static_cast<float*>(data->contents());
-        for (unsigned i = 0; i < 3; ++i) {
-            coverQuad(v + i*64, .25f);
-            Bindings vs;
-            vs.buffers = {{data.get(), 256u*i}};
-            auto d = wholeDraw(6, w, h);
-            if (i != 2) d.scissor = {0,0,64,64};
-            CHECK(cb->draw(coverProgram(), pass, d, vs, {}));
-        }
-        cb->endRenderEncoder();
-        coverQuad(v + 128);
-        if (heavy) for (unsigned i = 0; i < 410; ++i) CHECK(cb->fill(*padding, 0, 256, 0x41));
-        CHECK_EQ(cb->streamWords() >= 28000, heavy);
-        cb->commit();
-        cb->waitUntilCompleted();
-        if (r.fake->stats().faults) std::fprintf(stderr, "%s\n", r.fake->stats().lastFault.c_str());
-        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
-        CHECK_EQ(cb->counts().coverDropped, 2u);
-        CHECK_EQ(cb->counts().binnedPasses, unsigned(tiled));
-        CHECK_EQ(cb->counts().tiles, tiled ? 10u : 0u);
-        cb->logGlass([](const char* s) { lines.emplace_back(s); });
-        std::vector<uint8_t> result;
-        if (file) {
-            std::fflush(file);
-            result.resize(std::ftell(file));
-            std::rewind(file);
-            CHECK_EQ(std::fread(result.data(), 1, result.size(), file), result.size());
-            std::fclose(file);
-        } else {
-            for (unsigned y = 0; y < h; ++y) {
-                const uint8_t* row = pixels + y * tex->bytesPerRow();
-                result.insert(result.end(), row, row + 4*w);
-            }
-        }
-        return result;
+        return sampleFrame(nth,window,heavy,tiled,capture);
     };
     auto off = run(0,1,true,false,true);
     CHECK(lines.empty());
