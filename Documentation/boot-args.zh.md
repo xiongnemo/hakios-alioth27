@@ -35,6 +35,12 @@ A650 上所有进程默认 `metal_fs_wave=256`。片元阶段不超过 256 个 3
 显式指定 `metal_gmem_off`、`metal_gmem_draws` 或 `metal_gmem_cycle` 会关闭原生选路和拆趟。
 启用 `metal_merge` 或指定 grid、single、scroll 布局试验时关闭拆趟。遮挡判定独立。详见[引擎说明](../graphics/arcturus/README.md#a650-compositor-options)。
 
+## A650 压缩屏幕
+
+省略 `fb_ubwc` 时，alioth 要先核实 120 Hz、四个原生直扫槽、`fb_swap_guard=2` 和显示管线状态。
+加载器须提供匹配的截图协议，`backboardd` 的引擎须在首次分配显示面前确认布局。未满足条件时保留线性，日志给出原因。
+`fb_ubwc=0` 强制线性。`fb_ubwc=1` 保留原手动试验，包括 60 Hz 路径，需自行配齐加载器、内核和引擎。
+
 ## K40 主摄分级试验
 
 默认关闭。仅在机主在场时试写硬件。把原有的 `cam=0` 替换为本次的级别，不能追加同名参数。

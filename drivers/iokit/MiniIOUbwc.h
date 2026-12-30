@@ -7,6 +7,7 @@
 #define HAKIOS_MINI_IO_UBWC_H
 
 #include "MiniIOScanout.h"
+#include "MiniIOShot.h"
 
 #define FB_UBWC_PAGE        FB_SCAN_HEADER
 #define FB_UBWC_PITCH       4352u
@@ -19,6 +20,19 @@ static inline bool
 fb_ubwc_allowed(unsigned mode, bool alioth, bool native, unsigned slots, unsigned hwc)
 {
 	return mode == 1 && alioth && native && slots == FB_ALIOTH_SLOTS && !hwc;
+}
+
+/* Only omission takes the automatic path. An explicit trial can still
+ * run at 60 Hz. A request for 120 is not a successful timing change. */
+static inline const char *
+fb_ubwc_auto_refusal(uint64_t loader, bool fast, unsigned slots, bool direct, bool saved)
+{
+	if (loader != SCAN_SHOT_MAGIC) return "loader ABI";
+	if (!fast) return "120 Hz unverified";
+	if (slots != FB_ALIOTH_SLOTS) return "four slots required";
+	if (!direct) return "no direct scanout";
+	if (!saved) return "native/guard/pipe checks";
+	return NULL;
 }
 
 /* Linear boot still paints one frame before enabling flips. An armed UBWC

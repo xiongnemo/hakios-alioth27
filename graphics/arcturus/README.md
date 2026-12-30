@@ -389,6 +389,25 @@ make ios SDK=/path/to/iPhoneOS16.5.sdk IOS_ARCH=arm64e
 Licensed under the **MIT License** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).  
 Hardware register definitions and PM4 encoding conventions are cross-referenced against [Mesa Freedreno](https://gitlab.freedesktop.org/mesa/mesa) (MIT).
 
+### Alioth compressed scanout
+
+Omit `fb_ubwc` for automatic selection or set `fb_ubwc=0` for linear scanout.
+The original manual trial `fb_ubwc=1` still works at 60 Hz and requires a
+matching set of images. For automatic selection rebuild the loader, kernel
+and arm64e engine with Mesa. The loader reports the screenshot ABI under
+`/chosen/hakios,ubwc-shot` only for a matching live mailbox on another core.
+
+The kernel requires a verified 120 Hz transition, four direct native slots,
+`fb_swap_guard=2`, a matching decoder and no HWC, recording or diff.
+The engine checks the actual A650 layout and requests v1 on backboardd's
+GPU connection before its first display allocation. Each compressed slot
+requires the registered task. If allocation wins the race, that boot stays
+linear. `fb-ubwc: linear reason=` reports the refusal. Look for
+`fb-ubwc: armed slots=4 v=1 engine=1 loader=1 verified=120`, a ready
+screenshot worker and increasing verified latches before measuring.
+CPU access to compressed pixels is refused. Screenshots require a fenced
+GPU decode.
+
 ### Command buffer times
 
 With `metal_fps`, command buffers record the A6xx 19.2 MHz counter before

@@ -254,6 +254,7 @@ public:
     // nullptr with *why: a type, format or usage not served, a width or height outside 1..32767 (TEX_CONST_1's fields
     // are 15 bits), or no memory. The memory is a Buffer of textureBytes() bytes, so CommandBuffer::use()/keep() apply.
     static std::shared_ptr<Texture> make(Gpu& gpu, const TextureDesc& desc, std::string* why);
+    static bool scanoutLayoutV1();  // Actual FDL geometry, before any display surface can be allocated.
     // One caller-owned ASTC 4x4 level. Native requires the ordinary GPU layout.
     // The two trial modes carry the byte pitch of one specific sampled plane.
     enum class AstcRows { Native, Tight, GuardedProbe };

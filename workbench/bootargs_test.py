@@ -75,6 +75,11 @@ class Repository(unittest.TestCase):
         for policy in ('`backboardd`', '`=NAME`', '`=0`', '`=1`', '`metal_gmem_off`', '`metal_merge`'):
             self.assertIn(policy, section)
 
+    def test_alioth_automatic_scanout_and_manual_switches(self):
+        arg = bootargs.collect()['iokit/Kernel/MiniIOMobileFramebuffer.cpp']['fb_ubwc']
+        for policy in ('fb_ubwc=0', '=1', '60 Hz', 'verified 120 Hz', 'four direct slots', 'matching loader and engine'):
+            self.assertIn(policy, arg)
+
     def test_the_arguments_of_the_newer_drivers_are_described(self):
         found = bootargs.collect()
         for file, name in (('bsd/dev/board/backlight.c', 'backlight'), ('bsd/dev/board/thermal.c', 'thermal'),

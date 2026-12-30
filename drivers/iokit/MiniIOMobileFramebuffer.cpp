@@ -315,10 +315,11 @@ static TUNABLE(uint32_t, gPlanes, "fb_planes", 0);
 /* Boot-arg fb_hwc=1 audits DMA0 and LM0 without writes. =2 enables checked full-screen
  * two-plane BGRA on alioth at native 60 Hz with fb_swap_guard=2 and fb_swap_wait=1. Off by default. */
 static TUNABLE(uint32_t, gHwc, "fb_hwc", 0);
-/* Boot-arg fb_ubwc=1 tests GPU-only native BGRA scanout on alioth (off by default, requires four slots,
- * direct flips, fb_swap_guard=2 and the matching engine and loader, no fb_hwc, recording, diff,
- * CPU pixel access or linear screenshots, oem screenshot requests a fenced GPU decode). */
+/* Boot-arg fb_ubwc=0 forces linear on alioth, =1 keeps the manual trial including 60 Hz, omission selects
+ * native GPU-only BGRA only at verified 120 Hz with four direct slots, matching loader and engine,
+ * with fb_swap_guard=2 and no HWC, recording or diff. */
 static TUNABLE(uint32_t, gUbwc, "fb_ubwc", 0);
+static bool gUbwcAuto;
 /* Boot-arg fb_ubwc_settle=0: with fb_ubwc=1 the presenter goes on once a compressed frame is issued, as with a linear one,
  * and the panel's taking it is confirmed later with the same checks. 1 (default) waits for it each time, most of a refresh. */
 static TUNABLE(uint32_t, gUbwcSettle, "fb_ubwc_settle", 1);
@@ -1054,10 +1055,13 @@ IOMobileFramebuffer::start(IOService * provider)
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
 	uint32_t width = kFBDefaultWidth, height = kFBDefaultHeight, ownScale = kFBDefaultScale;
+	uint64_t loaderShot = 0;
 	{
 		IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
 		OSData * size = chosen ? OSDynamicCast(OSData, chosen->getProperty("display-size")) : NULL;
 		OSData * scale = chosen ? OSDynamicCast(OSData, chosen->getProperty("display-scale")) : NULL;
+		OSData * shot = chosen ? OSDynamicCast(OSData, chosen->getProperty(SCAN_SHOT_PROPERTY)) : NULL;
+		if (shot && shot->getLength() == sizeof(loaderShot)) memcpy(&loaderShot, shot->getBytesNoCopy(), sizeof(loaderShot));
 
 		if (size != NULL && size->getLength() == 2 * sizeof(uint32_t)) {
 			const uint32_t * pixels = (const uint32_t *) size->getBytesNoCopy();
@@ -1110,6 +1114,11 @@ IOMobileFramebuffer::start(IOService * provider)
 			IOLog("fb-stale: armed mode=%u bound_ms=%u\n", fGuard, SWAP_NEW_MS);
 		}
 	}
+	/* A versioned /chosen property belongs to the running loader. The
+	 * boot line is neither evidence of a matching loader nor of 120 Hz. */
+	char option[32];
+	const bool automatic = !gUbwc && !PE_parse_boot_arg_str("fb_ubwc", option, sizeof(option));
+	gUbwcAuto = automatic && loaderShot == SCAN_SHOT_MAGIC;
 	flipStart();
 	if (gUbwc && !fUbwc.saved) {
 		IOLog("fb-ubwc: refused mode=%u hwc=%u guard=%u native=%u slots=%u, keeping linear\n",
@@ -1122,7 +1131,7 @@ IOMobileFramebuffer::start(IOService * provider)
 		if (fFlush.alioth && fFlipCount == 2 && (fUbwc.saved || hakios_alioth_fast_requested())) {
 			if (aliothLatch(fFlipPhys[1]) && aliothLatch(fFlipPhys[0])) {
 				/* A compressed first frame cannot establish the normal copy latch. */
-				if (fUbwc.saved) {
+				if (fUbwc.saved && !gUbwcAuto) {
 					fAliothLatched = true;
 					IOLog("fb-ubwc: armed slots=4 v=1 map_kib=%u flags=%u pitch=%u/%u settle=%u, CPU access refused\n",
 					    FB_UBWC_MAP >> 10, FB_UBWC_META, FB_UBWC_PITCH, FB_UBWC_META_PITCH, gUbwcSettle);
@@ -1133,6 +1142,20 @@ IOMobileFramebuffer::start(IOService * provider)
 				aliothStop();
 			}
 		}
+	}
+	const struct hakios_board *scanBoard = hakios_board();
+	if (automatic && scanBoard && scanBoard->name && !strcmp(scanBoard->name, "alioth")) {
+		const char *reason = fb_ubwc_auto_refusal(loaderShot, gAliothFast, fWaitSlots,
+		    fFlipCount == 2 && fScanoutOK, fUbwc.saved);
+		if (!reason) {
+			fAliothLatched = true; /* both linear latch trials succeeded before 120 Hz */
+			if (MiniIOSurfaceScanoutReady())
+				IOLog("fb-ubwc: auto verified=120 slots=4 loader=1 awaiting engine ABI\n");
+			else reason = "early linear allocation";
+		}
+		if (reason)
+			IOLog("fb-ubwc: linear reason=%s fast=%u slots=%u hwc=%u guard=%u native=%u\n",
+			    reason, (unsigned)gAliothFast, fWaitSlots, gHwc, fGuard, gAliothNative);
 	}
 	if (gPlanes == 1 && fFlush.alioth) {
 		IOLog("fb-planes: observing %ux%u slots=%u direct=%u hz=%u!\n", (unsigned)fWidth, (unsigned)fHeight,
@@ -1407,8 +1430,9 @@ IOMobileFramebuffer::flipStart(void)
 			const minisurf_pool pool = { fFlipPhys[1] + frame, FB_ALIOTH_POOL_END - fFlipPhys[1] - frame,
 				slot, fFlipVirt[1] + frame };
 			/* No new register access until all board and ownership checks pass. */
-			if (gUbwc && fGuard == 2 && PAGE_SIZE == FB_UBWC_PAGE && count == 2 &&
-			    fb_ubwc_allowed(gUbwc, fFlush.alioth, gAliothNative == 1 && fb_alioth_unscaled(fWidth, fHeight),
+			const unsigned mode = gUbwcAuto && hakios_alioth_fast_requested() ? 1u : gUbwc;
+			if (mode && fGuard == 2 && PAGE_SIZE == FB_UBWC_PAGE && count == 2 &&
+			    fb_ubwc_allowed(mode, fFlush.alioth, gAliothNative == 1 && fb_alioth_unscaled(fWidth, fHeight),
 			    (unsigned)(pool.length / slot), gHwc) && aliothDisplayClock() &&
 			    !fCtlRegs[CTL_FLUSH / 4] && fCtlRegs[0] == FB_HWC_ROUTE &&
 			    fPipeRegs[SSPP_SRC0_ADDR / 4] == fFlipPhys[0]) {
@@ -1429,7 +1453,7 @@ IOMobileFramebuffer::flipStart(void)
 					hakios_mmio_watch(NULL, 0);
 				}
 			}
-			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight, &pool, fUbwc.saved);
+			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight, &pool, fUbwc.saved, gUbwcAuto);
 			if (scanSlots != FB_ALIOTH_SLOTS) fUbwc.saved = false;
 		} else {
 			scanSlots = MiniIOSurfaceSetScanout(fWidth, fHeight);
@@ -1713,9 +1737,10 @@ IOMobileFramebuffer::aliothStop(void)
 	fScanoutOK = false;
 	fBase = fFlipVirt[0];
 	IOLockUnlock(fFlipLock);
-	const uint32_t error = fUbwc.saved && aliothDisplayClock() ? fb_ubwc_error(&fUbwc) : 0;
+	const bool compressed = fUbwc.saved && MiniIOSurfaceScanoutCompressed();
+	const uint32_t error = compressed && aliothDisplayClock() ? fb_ubwc_error(&fUbwc) : 0;
 	bool restored = aliothLatch(fFlipPhys[0]);
-	if (fUbwc.saved) {
+	if (compressed) {
 		fUbwcStop = true;
 		IOLog("fb-ubwc: STOP error=%#x restored=%u keeping_readers=%u\n", error, restored, !restored);
 	}
@@ -2083,7 +2108,9 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 	MiniIOSurface * s = surfaces[0];
 	if (!fScanoutOK || fRecBase != NULL || fDiff || !wholePage(swap, s)) return NULL;
 	*address = MiniIOSurfaceScanoutAddress(s);
-	if (fUbwc.saved && (!s->ubwcOwner || !fb_ubwc_slot(*address))) return NULL;
+	if (s->ubwcOwner) {
+		if (!fUbwc.saved || !fb_ubwc_slot(*address)) return NULL;
+	} else if (fUbwc.saved && MiniIOSurfaceScanoutCompressed()) return NULL;
 	if (fFlush.alioth && (!fAliothLatched || s->drawn == 0 || s->info.width != fWidth || s->info.height != fHeight ||
 	    !fb_alioth_frame(gAliothNative, *address, s->info.width, s->info.height, s->info.bytesPerRow, s->info.pixelFormat,
 	    s->info.offset, s->info.allocSize) || (fWidth != 828 && !fb_alioth_big_frame(*address, s->info.allocSize, PAGE_SIZE)))) {
@@ -2104,7 +2131,7 @@ IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, 
 bool
 MiniDisplayShotsEnabled(void)
 {
-	return gUbwc == 1 && gFlipping && gFlipping->fUbwc.saved &&
+	return gFlipping && gFlipping->fUbwc.saved && MiniIOSurfaceScanoutCompressed() &&
 	    !gFlipping->fUbwcStop && !gFlipping->fFlipQuiescing;
 }
 
@@ -2149,7 +2176,7 @@ IOMobileFramebuffer::flipQuiesce(void)
 		return;
 	}
 	fFlipQuiescing = true;
-	if (fUbwc.saved) {
+	if (fUbwc.saved && MiniIOSurfaceScanoutCompressed()) {
 		/* No CPU draw or reader retirement on return, including a panic
 		 * between the shadow writes and their CTL trigger. */
 		const uint32_t error = aliothDisplayClock() ? fb_ubwc_error(&fUbwc) : ~0u;

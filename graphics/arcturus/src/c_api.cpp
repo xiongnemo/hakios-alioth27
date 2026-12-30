@@ -168,6 +168,14 @@ void arcturus_engine_device_set_scanout_ubwc(arcturus_engine_device* d, int enab
     if (d && d->gpu) d->gpu->setScanoutUbwc(enabled && a6xx::kChipId == 0x06050002u);
 }
 
+bool arcturus_engine_device_auto_scanout(arcturus_engine_device* d, bool producer) {
+    if (!d || !d->gpu || !Texture::scanoutLayoutV1() || d->gpu->chipId() != 0x06050002u) return false;
+    // The kernel may grant the first slot as soon as it receives the hello.
+    // Untagged imports remain linear on a refusal or on an older kernel.
+    d->gpu->setScanoutUbwc(true);
+    return producer && d->gpu->registerScanout();
+}
+
 void arcturus_engine_device_set_apple3(arcturus_engine_device* d, int enabled) {
     if (d != nullptr) d->apple3 = enabled != 0;
 }

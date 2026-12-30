@@ -113,6 +113,7 @@ enum {
 	kMsmSubmitQueueNew      = 0x4a,
 	kMsmSubmitQueueClose    = 0x4b,
 	kMsmSubmitQueueQuery    = 0x4c,
+	kHakiosScanout         = 0x78,         /* pre-allocation UBWC v1 negotiation */
 	kHakiosShot            = 0x79,         /* dedicated backboardd connection, GPU decode on loader request */
 	kHakiosBootProgress    = 0x7a,         /* ours: how far the window server's shaders are, for the boot screen's bar */
 	kHakiosUserMemory      = 0x7b,         /* ours: pages of the caller's own as a buffer (Linux's userptr: hakios-metal, Turnip) */
@@ -1081,6 +1082,7 @@ class HakiosGPUUserClient : public IOUserClient
 	task_t                  fTask;
 	struct gpu_buffer *     fBuffers;               /* handle n is fBuffers[n - 1] */
 	bool                    fClosed;                /* clientClose() gives everything back: nothing more is made (under gGPULock) */
+	bool                    fScanoutClient;
 	bool                    fShotClient;
 	MiniIOSurface *         fShotSource;
 	uint64_t                fShotTicket, fShotEpoch;
@@ -1561,6 +1563,7 @@ HakiosGPUUserClient::clientClose(void)
 		 * gemNew) and nothing more is kept (keep).
 		 */
 		fClosed = true;
+		if (fScanoutClient) MiniIOSurfaceScanoutUnregister(this);
 		if (fShotClient) shotEnd();
 		/*
 		 * what the client had the GPU do last may still be going on, in these buffers (its own last submission: every fence
@@ -1594,6 +1597,7 @@ HakiosGPUUserClient::free(void)
 		if (gGPULock != NULL) {
 			IOLockLock(gGPULock);
 			fClosed = true;
+			if (fScanoutClient) MiniIOSurfaceScanoutUnregister(this);
 			giveBack();
 			IOLockUnlock(gGPULock);
 		}
@@ -2979,6 +2983,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		struct hakios_show show;
 		struct hakios_worked worked;
 		struct hakios_boot_progress progress;
+		uint32_t scanout;
 		struct scan_shot_call shot;
 	} r;
 	size_t size = args->structureInputSize;
@@ -3117,6 +3122,23 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	}
 	case kHakiosShow:
 		ret = show(&r.show);
+		break;
+	case kHakiosScanout:
+		if (size != sizeof(r.scanout) || !args->structureOutput || args->structureOutputSize != size ||
+		    r.scanout != FB_SCAN_CAP_V1) return kIOReturnBadArgument;
+		if (fPid != proc_selfpid() || fTask != current_task() || strcmp(fName, "backboardd"))
+			return kIOReturnNotPermitted;
+		IOLockLock(gGPULock);
+		if (!fClosed && !fShotClient && !gGPUCached && !gGPUReported &&
+		    MiniIOSurfaceScanoutRegister(this, fTask, r.scanout)) {
+			fScanoutClient = true;
+			r.scanout = FB_SCAN_PLANES_V1;
+			IOLog("fb-ubwc: armed slots=4 v=1 engine=1 loader=1 verified=120 CPU access refused\n");
+		} else {
+			r.scanout = 0;
+			if (gGPUCached) IOLog("fb-ubwc: linear reason=gpu_cached incompatible with shot worker\n");
+		}
+		IOLockUnlock(gGPULock);
 		break;
 	case kHakiosShot:
 		if (size != sizeof(r.shot) || !args->structureOutput || args->structureOutputSize < size)

@@ -712,6 +712,31 @@ std::shared_ptr<Texture> Texture::hostAstc(Gpu& gpu, void* memory, uint64_t leng
 }
 
 #ifdef ARCTURUS_ENGINE_MESA
+static bool scanoutGeometry(fdl_layout& l) {
+    uint32_t bw = 0, bh = 0;
+    fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
+    return l.ubwc && fdl_ubwc_offset(&l, 0, 0) == 0 && fdl_ubwc_pitch(&l, 0) == 128 && l.ubwc_layer_size == 77824 &&
+           fdl_surface_offset(&l, 0, 0) == 77824 && fdl_pitch(&l, 0) == 4352 && bw == 16 && bh == 4 && l.size == 10522624;
+}
+#endif
+
+bool Texture::scanoutLayoutV1() {
+#ifdef ARCTURUS_ENGINE_MESA
+    fd_dev_id id{};
+    id.chip_id = a6xx::kChipId;
+    const auto* dev = ::fd_dev_info_raw(&id);
+    fdl_layout l{};
+    l.ubwc = true;
+    l.tile_mode = a6xx::TILE6_3;
+    return id.chip_id == 0x06050002u && dev &&
+           fdl6_layout(&l, dev, PIPE_FORMAT_R8G8B8A8_UNORM, 1, 1080, 2400, 1, 1, 1, false, false, true, nullptr) &&
+           scanoutGeometry(l);
+#else
+    return false;
+#endif
+}
+
+#ifdef ARCTURUS_ENGINE_MESA
 std::shared_ptr<Texture> Texture::compressedImage(Gpu& gpu, const TextureDesc& desc, const FormatInfo* info, std::string* why,
                                                   std::shared_ptr<Buffer> buffer, uint32_t surface) {
     // (rows for this processor only for one it does not draw into: a render target's truth is what the GPU drew,
@@ -741,9 +766,7 @@ std::shared_ptr<Texture> Texture::compressedImage(Gpu& gpu, const TextureDesc& d
         // The descriptor starts at the flags, with no IOSurface header
         // mapped into the GPU. An alias of a padding page cannot hold data.
         // Reject the import if this Mesa build disagrees with the DPU.
-        if (!buffer || (buffer->gpuAddress() & 4095u) || buffer->length() < l.size ||
-            fdl_ubwc_offset(&l, 0, 0) != 0 || fdl_ubwc_pitch(&l, 0) != 128 || l.ubwc_layer_size != 77824 ||
-            data != 77824 || fdl_pitch(&l, 0) != 4352 || bw != 16 || bh != 4 || l.size != 10522624) {
+        if (!buffer || (buffer->gpuAddress() & 4095u) || buffer->length() < l.size || !scanoutGeometry(l)) {
             refuse(why, "fb-ubwc: FDL layout or GPU mapping disagrees with scanout v1");
             return nullptr;
         }

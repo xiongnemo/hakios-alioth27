@@ -4919,9 +4919,19 @@ hm_device_policy(uint32_t chip)
 	arcturus_engine_device_set_apple3(_gpu, hm_apple3_enabled());
 	/* All Metal clients must decode the same kernel-selected layout. */
 	char scanoutUBWC[8];
-	if (chip == 0x06050002u && hm_boot_arg_value("fb_ubwc=", scanoutUBWC, sizeof(scanoutUBWC)) && strcmp(scanoutUBWC, "1") == 0) {
-		arcturus_engine_device_set_scanout_ubwc(_gpu, 1);
-		if (strcmp(getprogname(), "backboardd") == 0) {
+	if (chip == 0x06050002u) {
+		const bool producer = getprogname() && !strcmp(getprogname(), "backboardd");
+		bool shots = false;
+		if (hm_boot_arg_value("fb_ubwc=", scanoutUBWC, sizeof(scanoutUBWC))) {
+			if (!strcmp(scanoutUBWC, "1")) {
+				arcturus_engine_device_set_scanout_ubwc(_gpu, 1);
+				shots = producer;
+			}
+		} else {
+			shots = arcturus_engine_device_auto_scanout(_gpu, producer);
+			if (producer) hm_print("fb-ubwc: engine auto v=1 accepted=%u\n", (unsigned)shots);
+		}
+		if (shots) {
 			static dispatch_once_t shot;
 			dispatch_once(&shot, ^{
 				pthread_t t;
