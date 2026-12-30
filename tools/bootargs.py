@@ -212,7 +212,7 @@ def render(found):
         '| `cam_noprimary=1` | on | Disable primary capture rectangle changes. Use `cam_noprimary=0` to keep the original preview settings. |',
         '| `cam_noover=1` | off | Disable spatial over-capture at the source only when the preview sink override is active. |',
         '| `cam_isp4=1` | off | Process 2x2 pixels together for the K40 IMX582 1x PrimaryScaler preview (1504x1128 420f). Keep the original photo path and frame cadence. |',
-        '| `cam_noiris=1` | off | On the single IMX582 disable Live Photo support in the capture format and Camera app. Keep normal stills and video. |',
+        '| `cam_noiris=1` | on | The K40 rear camera (`alioth_cam=1 cam=5`) gives stills without the paired movie, so the capture format and the Camera app say that Live Photos are not supported. Without those two words only when asked for. Use `cam_noiris=0` to keep their own answers. |',
         '| `cam_graph_trace=1` | off | Report IMX582 node and connection state two seconds into each of the first four graph starts. No frame data. |',
         '| `cam_preview_trace=1` | off | Log a bounded sample of preview rectangle and fence requests. |',
         '| `cam_zoom=1` | off | In rear Photo mode show 1x full frame and 2x centered digital crop on supported dials. Use `cam_zoom=2` to trace the original zoom points without changing them. |',

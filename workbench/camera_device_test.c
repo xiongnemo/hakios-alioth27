@@ -1100,6 +1100,12 @@ answer(unsigned n)
 static void
 check_iris(void)
 {
+	/* the K40's own camera word turns it on by itself; cam_noiris=0 leaves Apple's answers alone */
+	CHECK(iris_requested("cam=5 alioth_cam=1 cam_graph_trace=1") && iris_requested("alioth_cam=1\tcam=5"), "on by itself with the K40's rear camera");
+	CHECK(!iris_requested("cam=5 alioth_cam=1 cam_noiris=0") && !iris_requested("cam_noiris=0 cam=5 alioth_cam=1"), "the word turns it off, wherever it stands");
+	CHECK(!iris_requested("cam=5") && !iris_requested("cam=1 alioth_cam=1") && !iris_requested("cam=5 alioth_cam=10") &&
+	    !iris_requested("cam=5 xalioth_cam=1") && !iris_requested("cam=50 alioth_cam=1"), "another board, or another step of the camera, is left alone");
+	CHECK(!iris_requested("cam=5 alioth_cam=1 cam_noiris=2") && !iris_requested("cam=5 alioth_cam=1 cam_noiris=1 cam_noiris=0"), "an unclear word changes nothing");
 	CHECK(!iris_requested("") && !iris_requested("cam_noiris=0") && !iris_requested("xcam_noiris=1") &&
 	    !iris_requested("cam_noiris=10") && !iris_requested("cam_noiris=1 cam_noiris=0") &&
 	    iris_requested("cam=5\tcam_noiris=1 cam_zoom=2"), "exact opt-in only");
