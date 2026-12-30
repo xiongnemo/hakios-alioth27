@@ -61,6 +61,9 @@ extern "C" {
 bool hakios_gpu_ready(void);
 bool hakios_gpu_timer_requested(void);
 unsigned hakios_alioth_gpu_guard_tick(void);
+bool hakios_alioth_gpu_boost_enabled(void);
+bool hakios_alioth_gpu_boost_tick(void);
+void hakios_alioth_set_down_wake(void (*wake)(void));
 bool hakios_gpu_parameter(uint32_t which, uint64_t * value);
 uint64_t hakios_gpu_address(uint64_t size);
 void hakios_gpu_address_free(uint64_t address, uint64_t size);
@@ -693,6 +696,29 @@ gpuGuardTick(thread_call_param_t unused0 __unused, thread_call_param_t unused1 _
 	}
 }
 
+/* Never vote from the touch path or move the periodic watchdog's deadline.
+ * Like gGPUGuardCall this lives for the boot. The stop path takes gGPULock. */
+static thread_call_t gGPUBoostCall;
+
+static void
+gpuBoostWake(void)
+{
+	thread_call_enter(gGPUBoostCall);
+}
+
+static void
+gpuBoostTick(thread_call_param_t unused0 __unused, thread_call_param_t unused1 __unused)
+{
+	IOLockLock(gGPULock);
+	bool retry = !gGPUReported && hakios_alioth_gpu_boost_tick();
+	IOLockUnlock(gGPULock);
+	if (retry) {
+		uint64_t deadline;
+		clock_interval_to_deadline(1, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(gGPUBoostCall, deadline);
+	}
+}
+
 static void spareStart(void);
 
 bool
@@ -728,6 +754,15 @@ HakiosGPUStart(void)
 		gGPUGuardCall = thread_call_allocate_with_options(gpuGuardTick, NULL, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
 		if (gGPUGuardCall) {
 			gpuGuardTick(NULL, NULL);
+			if (hakios_alioth_gpu_boost_enabled()) {
+				gGPUBoostCall = thread_call_allocate_with_options(gpuBoostTick, NULL,
+				    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+				if (gGPUBoostCall) {
+					hakios_alioth_set_down_wake(gpuBoostWake);
+				} else {
+					IOLog("alioth-boost: no deferred call, submission checks only\n");
+				}
+			}
 		} else {
 			IOLog("HakiosGPU: no GPU timer, guard and runtime rest unavailable\n");
 		}

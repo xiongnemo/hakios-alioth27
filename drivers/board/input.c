@@ -182,6 +182,29 @@ extern void hakios_cpufreq_input(void);         /* board/cpufreq.c */
  * hold the GPU lock and must not take the input queue's lock. */
 static bool alioth_panel;
 static uint64_t alioth_touch_at;
+static uint64_t alioth_down_at;
+static void (*down_wake)(void);
+
+uint64_t
+hakios_alioth_down_at(void)
+{
+	return __atomic_load_n(&alioth_down_at, __ATOMIC_ACQUIRE);
+}
+
+/* Published once after BoardGPU has allocated its own deferred call.
+ * No input lock is taken under gGPULock, or vice versa. */
+void
+hakios_alioth_set_down_wake(void (*wake)(void))
+{
+	__atomic_store_n(&down_wake, wake, __ATOMIC_RELEASE);
+}
+
+void
+hakios_alioth_wake_boost(void)
+{
+	void (*wake)(void) = __atomic_load_n(&down_wake, __ATOMIC_ACQUIRE);
+	if (wake) wake();
+}
 
 uint64_t
 hakios_alioth_touch_at(void)
@@ -204,6 +227,8 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	t->time = mach_absolute_time();
 	/* FT3658U reports DOWN and changed positions here. Key events, lifts
 	 * (including releases on read errors) and writes to the node do not count. */
+	bool down = alioth_panel && from_driver && type == HAKIOS_TOUCH_DOWN;
+	if (down) __atomic_store_n(&alioth_down_at, t->time, __ATOMIC_RELEASE);
 	if (alioth_panel && from_driver && (type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_MOVE)) {
 		__atomic_store_n(&alioth_touch_at, t->time, __ATOMIC_RELEASE);
 	}
@@ -222,6 +247,7 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	}
 	lck_mtx_unlock(&touch_lock);
 	wakeup(&touch_queue);
+	if (down) hakios_alioth_wake_boost();
 }
 
 /* when a finger last touched the screen, in absolute time */

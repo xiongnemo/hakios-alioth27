@@ -113,6 +113,9 @@ in_order(void)
 }
 
 /* An activity hint identifies a panel event solely by the queue's existing clock. */
+static unsigned down_calls;
+static void count_down(void) { down_calls++; }
+
 static void
 panel_hint(void)
 {
@@ -120,7 +123,8 @@ panel_hint(void)
 
 	board = "alioth";
 	hakios_input_init();
-	CHECK(!hakios_alioth_touch_at(), "no activity at boot");
+	hakios_alioth_set_down_wake(count_down);
+	CHECK(!hakios_alioth_touch_at() && !hakios_alioth_down_at(), "no activity at boot");
 	CHECK(!inject(HAKIOS_TOUCH_DOWN, 0, 0, 0) && !inject(HAKIOS_TOUCH_MOVE, 0, 1, 1), "posted from userspace");
 	hakios_touch_post(HAKIOS_BUTTON_DOWN, HAKIOS_BUTTON_LOCK, 0, 0);
 	hakios_touch_post(HAKIOS_BUTTON_UP, HAKIOS_BUTTON_LOCK, 0, 0);
@@ -135,6 +139,7 @@ panel_hint(void)
 	CHECK(take(got, 1) == 1 && moved > down && moved == got[0].time, "motion refreshes the hint");
 	hakios_touch_post(HAKIOS_TOUCH_UP, 0, 1, 1);
 	CHECK(!inject(HAKIOS_TOUCH_MOVE, 0, 2, 2) && hakios_alioth_touch_at() == moved, "no refresh on lift or replay");
+	CHECK(down_calls == 1 && hakios_alioth_down_at() == down, "only physical DOWN queues GPU work");
 	CHECK(cpu_inputs == 9, "the CPU sees all input immediately, including keys and replays: %u", cpu_inputs);
 	CHECK(!logged("tl: "), "hint does not turn on tracing");
 }

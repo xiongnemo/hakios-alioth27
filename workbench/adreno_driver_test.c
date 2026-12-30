@@ -2111,7 +2111,11 @@ static void hfi_repeat_panic(void) { repeat_replay(REPEAT_PANIC); }
  * Check the packet on each doorbell and supply clock counts independently of
  * the driver's selected rate. Each scenario starts a fresh process.
  */
-static uint64_t physical_touch;
+static uint64_t physical_touch, finger_down;
+static unsigned thermal_cut, boost_wakes;
+uint64_t hakios_alioth_down_at(void) { return finger_down; }
+uint32_t hakios_thermal_step(uint32_t *of) { return thermal_cut; }
+void hakios_alioth_wake_boost(void) { boost_wakes++; }
 
 uint64_t
 hakios_alioth_touch_at(void)
@@ -2397,6 +2401,149 @@ static void dvfs_top_60(void) { frame_boost("gpu=1 adreno_frame_top=1", false, 2
 static void dvfs_top_default(void) { frame_boost("gpu=1", true, 2); }
 static void dvfs_top_off(void) { frame_boost("gpu=1 adreno_frame=0 adreno_frame_top=1", true, 1); }
 static void dvfs_top_bad(void) { frame_boost("gpu=1 adreno_frame_top=2", true, 2); }
+
+/* Same fake GMU and two physical counter windows as dvfs_top. Input is
+ * absolute time, whereas the synthetic command clock is in microseconds. */
+static void
+boost_start(const char *args)
+{
+	uint32_t *scratch = gpu_hfi_start_args(args);
+	if (failures) return;
+	speed_bin = 2;
+	cmd_model = true;
+	cmd_us = 0;
+	clock_test.scenario = CLOCK_FRAME_TOP;
+	observe_write = runtime_clock_write;
+	observe_read = runtime_clock_read;
+	alioth_runtime_start(hakios_board());
+	gpu_opp_service(true);
+	gpu_fence = scratch[GPU_FENCE_AT / 4] = 1;
+	if (dvfs.policy.mode == ALIOTH_GPU_LOAD) CHECK(runtime_clock_tick(250) == 50 && !clock_test.bells, "idle floor");
+	dvfs.touch_cutoff = 0;
+}
+
+static void
+boost_down(void)
+{
+	boost_start("gpu=1 adreno_boost=64");
+	nanoseconds_to_absolutetime(250010000, &finger_down);
+	cmd_us = 250020;
+	CHECK(hakios_alioth_gpu_boost_tick() && !clock_test.bells, "defer a same-ms contact");
+	cmd_us += 1000;
+	CHECK(!hakios_alioth_gpu_boost_tick() && clock_test.bells == 1 && clock_test.counts[0] == 2 &&
+	    dvfs.confirmed == 5 && dvfs.measured > 669500000 && logged("alioth-boost: down") &&
+	    boost.downs == 1 && !boost.blocked && !boost.late, "fresh contact, one verified 1 to 5 transition");
+	CHECK(!hakios_alioth_gpu_boost_tick() && boost.downs == 1, "coalesced callback");
+	CHECK(boost_active(314009) && !boost_active(314010), "hold is measured from DOWN");
+	runtime_clock_tick(301);
+	CHECK(dvfs.confirmed == 5 && !dvfs.policy.idle_ms, "timer observes the active request");
+	runtime_clock_tick(351);
+	runtime_clock_tick(401);
+	CHECK(clock_test.bells == 2 && dvfs.confirmed == 1 && !dvfs.policy.locked, "normal idle release");
+}
+
+static void
+boost_pair(void)
+{
+	boost_start("gpu=1 adreno_boost=64");
+	cmd_us = 251000;
+	CHECK(alioth_boost_submit() && !clock_test.bells, "first compositor job");
+	cmd_us += 12000;
+	CHECK(alioth_boost_submit() && !clock_test.bells, "12ms does not qualify");
+	cmd_us += 11999;
+	CHECK(alioth_boost_submit() && dvfs.confirmed == 5 && boost.pairs == 1 && logged("alioth-boost: pair"),
+	    "11999us qualifies");
+	for (unsigned i = 0; i < 10; ++i) {
+		cmd_us += 8100;
+		CHECK(alioth_boost_submit(), "subsequent draw");
+	}
+	CHECK(clock_test.bells == 1 && boost.pairs == 1 && !boost_active(cmd_us), "no endless light-work hold");
+	cmd_us += 12000;
+	CHECK(alioth_boost_submit(), "quiet gap");
+	cmd_us += 5000;
+	CHECK(alioth_boost_submit() && boost.pairs == 2 && boost_active(cmd_us), "new burst");
+}
+
+static void
+boost_block(void)
+{
+	boost_start("gpu=1 adreno_boost=64");
+	cmd_us = 260000;
+	nanoseconds_to_absolutetime(261000000, &finger_down);
+	CHECK(!hakios_alioth_gpu_boost_tick() && !boost.downs, "future input");
+	cmd_us = 330000;
+	CHECK(!hakios_alioth_gpu_boost_tick() && !clock_test.bells && !boost.start, "expired event");
+	thermal_cut = 1;
+	nanoseconds_to_absolutetime(331000000, &finger_down);
+	cmd_us = 331500;
+	CHECK(!hakios_alioth_gpu_boost_tick() && !clock_test.bells && !boost.start, "thermal=2 has priority");
+	thermal_cut = 0;
+	*reg(0x0c2650c0) = TSENS_VALID | 660;
+	nanoseconds_to_absolutetime(332000000, &finger_down);
+	cmd_us = 332500;
+	CHECK(!hakios_alioth_gpu_boost_tick() && dvfs.policy.ceiling == 1 && !clock_test.bells, "warm sensor veto");
+	*reg(0x0c2650c0) = 0;
+	runtime_clock_tick(350);
+	CHECK(dvfs.policy.locked && !clock_test.bells, "lost sensor overrides the hold");
+}
+
+static void
+boost_busy(void)
+{
+	boost_start("gpu=1 adreno_boost=64");
+	gpu_fence++;
+	cmd_us = 251000;
+	CHECK(alioth_boost_submit(), "first job");
+	cmd_us += 6000;
+	CHECK(alioth_boost_submit() && boost_wakes == 1 && !clock_test.bells, "unadvanced queue retries off caller");
+	cmd_us += 7000;
+	CHECK(!hakios_alioth_gpu_boost_tick() && !clock_test.bells && boost.blocked == 1, "bounded retry, stalled queue");
+	rest_policy_prepared = true;
+	nanoseconds_to_absolutetime(265000000, &finger_down);
+	cmd_us += 1000;
+	CHECK(!hakios_alioth_gpu_boost_tick() && !boost.downs, "no vote during sleep");
+	rest_policy_prepared = false;
+	__atomic_store_n(&dvfs_quiesced, true, __ATOMIC_RELEASE);
+	CHECK(!hakios_alioth_gpu_boost_tick() && !clock_test.bells && !boost.downs, "late callback after stop");
+}
+
+static void
+boost_cap(void)
+{
+	boost_start("gpu=1 adreno_max=2 adreno_boost=64");
+	clock_test.scenario = CLOCK_FRAME;
+	cmd_us = 251000;
+	nanoseconds_to_absolutetime(cmd_us * 1000, &finger_down);
+	CHECK(!hakios_alioth_gpu_boost_tick() && clock_test.bells == 1 && dvfs.confirmed == 2 &&
+	    dvfs.policy.ceiling == 2 && !boost.blocked, "the requested cap stays authoritative");
+	thermal_cut = 1;
+	runtime_clock_tick(301);
+	CHECK(!boost.start && dvfs.policy.idle_ms == 50, "thermal cut cancels the tail");
+	runtime_clock_tick(351);
+	CHECK(dvfs.confirmed == 1 && !dvfs.policy.locked, "normal idle clock after thermal veto");
+}
+
+static void
+boost_progress(void)
+{
+	boost_start("gpu=1 adreno_boost=64");
+	uint32_t *done = (uint32_t *)((uintptr_t)core_scratch.memory + GPU_FENCE_AT);
+	gpu_fence += 2;
+	cmd_us = 255000;
+	nanoseconds_to_absolutetime(cmd_us * 1000, &finger_down);
+	CHECK(hakios_alioth_gpu_boost_tick() && !clock_test.bells, "pending without progress");
+	*done = gpu_fence - 1;
+	cmd_us += 1000;
+	CHECK(!hakios_alioth_gpu_boost_tick() && clock_test.bells == 1 && dvfs.confirmed == 5 &&
+	    !boost.blocked && !boost.late, "advancing queue permits the deferred vote");
+}
+
+static void boost_bad(void) { boost_start("gpu=1 adreno_boost=501"); CHECK(!hakios_alioth_gpu_boost_enabled(), "out of range"); }
+static void boost_off(void) { boost_start("gpu=1"); CHECK(!hakios_alioth_gpu_boost_enabled(), "default off"); }
+static void boost_fixed(void) {
+	boost_start("alioth_gpu_guard=1 adreno_gov=1 adreno_max=5 adreno_boost=64");
+	CHECK(!hakios_alioth_gpu_boost_enabled(), "fixed trial is independent");
+}
 
 static void dvfs_default(void) { service_run("gpu=1", true); }
 static void dvfs_disabled(void) { service_run("gpu=1 adreno_gov=0", false); }
@@ -3162,6 +3309,15 @@ main(int argc, char **argv)
 		{ "llc_rollback", llc_rollback },
 		{ "llc_stuck", llc_stuck },
 		{ "llc_busy", llc_busy },
+		{ "boost_off", boost_off },
+		{ "boost_bad", boost_bad },
+		{ "boost_fixed", boost_fixed },
+		{ "boost_down", boost_down },
+		{ "boost_pair", boost_pair },
+		{ "boost_block", boost_block },
+		{ "boost_busy", boost_busy },
+		{ "boost_cap", boost_cap },
+		{ "boost_progress", boost_progress },
 		{ "dvfs_top", dvfs_top }, { "dvfs_top_60", dvfs_top_60 },
 		{ "dvfs_top_default", dvfs_top_default }, { "dvfs_top_off", dvfs_top_off },
 		{ "dvfs_top_bad", dvfs_top_bad },
