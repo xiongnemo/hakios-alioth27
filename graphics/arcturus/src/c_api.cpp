@@ -1951,6 +1951,15 @@ void arcturus_engine_cb_log_passes(arcturus_engine_cb* cb, unsigned minUs, unsig
     cb->cb->logPasses(minUs, draws, emit, context);
 }
 
+void arcturus_engine_cb_set_glass(arcturus_engine_cb* cb, unsigned nth, unsigned window) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setGlass(nth, window); });
+    cb->cb->setGlass(nth, window);
+}
+
+void arcturus_engine_cb_log_glass(arcturus_engine_cb* cb, void (*emit)(const char*)) {
+    cb->cb->logGlass(emit);
+}
+
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setProfileDraws(on != 0); });
     cb->cb->setProfileDraws(on != 0);

@@ -910,6 +910,29 @@ are ignored. `equal-diagonal64` means only that a 72-byte payload has three equa
 eight-byte diagonal groups and zeros elsewhere. This does not identify the numeric format
 or calibrate a panel. Neither switch changes display capabilities, backlight or panel commands.
 
+### Sample individual draws in a heavy compositor submission
+
+On A650, `gpu_cost_at=S metal_glass=N` instruments only the Nth backboardd
+submission with at least 28,000 primary words in the four-second window.
+`gpu_cost_next=T` gives a second window with a separate counter. Use positive
+N, at most 65535. Omit `metal_glass` or set it to zero to disable the probe.
+Keep `glD:`. Use a separate control run without instrumentation.
+
+Each executed drawing replay gets its own counter pair. Binning uses the original
+body. A culled draw and an unused tile have no stamps. Compare the summed
+19.2 MHz ticks, CP cycles, RB and HLSQ pixel counters, full and half ALU
+counts and texture instructions by variant within the same submission. The
+pixel counters can include overdraw. The clip is an upper bound on the
+rectangle. The filters are bound sampler settings. The injected waits serialize
+the pipeline and can change throughput, so measure frame times on the control.
+
+A complete sample includes `begin`, all variants and draws, and `end bad=0`
+under one fence number. Each part ends with `!`. Reject incomplete records.
+The probe skips incompatible recording modes, indirect draws, unsupported
+bodies and jobs over 512 draws, 8192 replay slots or 12 MiB of new command
+storage. A `skip` leaves the original stream intact. Leave merge, split,
+per-draw profiling and other counter probes off for this run.
+
 ### Inspect a short compositor submission
 
 On the A650 add `metal_frame_map=backboardd` alongside `gpu_cost_at=S gpu_log=1 metal_fps`

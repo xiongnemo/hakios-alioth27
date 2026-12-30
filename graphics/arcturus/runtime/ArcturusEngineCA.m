@@ -482,6 +482,7 @@ hm_now_us(void)
  * outlives the dump may still return into its slot. */
 static uint64_t hm_cost_epoch, hm_cost_next;
 static bool hm_frame_map;
+static unsigned hm_glass;
 
 struct hm_sg_cb {
 	uint64_t caller;
@@ -4697,6 +4698,10 @@ hm_device_policy(uint32_t chip)
 		}
 		hm_sg_arm(hm_sg_epoch(chip, name, args));
 		hm_cost_epoch = hm_trace_epoch(chip, name, args, "gpu_cost_at");
+		if (hm_cost_epoch && chip == 0x06050002u && !strcmp(name, "backboardd")) {
+			hm_glass = hm_passlog_number("metal_glass=", 0, 65535);
+			if (hm_glass) hm_print("glD: armed nth=%u min=28000\n", hm_glass);
+		}
 		hm_frame_map = hm_cost_epoch && hm_metal_opt_in(chip, name, args, "metal_frame_map");
 		if (hm_cost_epoch) hm_cost_next = hm_cost_second(hm_cost_epoch, hm_trace_epoch(chip, name, args, "gpu_cost_next"));
 		if (hm_frame_map && hm_cost_next)
@@ -9677,6 +9682,7 @@ hm_touch_lat_on(void)
 		if (hm_cover || hm_cover_probe) arcturus_engine_cb_set_cover(_cb, hm_cover_part ? 3 : hm_cover, hm_cover_probe);
 		if (hm_cost_epoch && !hm_cover_probe) {
 			unsigned window = hm_cost_window(hm_cost_epoch, hm_cost_next, hm_now_us());
+			if (window && hm_glass) arcturus_engine_cb_set_glass(_cb, hm_glass, window);
 			if (window && hm_cost_next && hm_frame_map) arcturus_engine_cb_enable_window_cost(_cb, window);
 			else if (window) arcturus_engine_cb_enable_submit_cost(_cb);
 		}
@@ -11582,6 +11588,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 			[self hakiosCommittedAt] * 1e6, now * 1e6, (double)arcturus_engine_cb_gpu_nanoseconds(cb) / 1e3);
 	}
 	if (hm_cover || hm_cover_probe) arcturus_engine_cb_log_cover(cb, hm_cost_emit);
+	if (hm_glass) arcturus_engine_cb_log_glass(cb, hm_cost_emit);
 	if (!hm_cover_probe && hm_frame_map) arcturus_engine_cb_log_frame_map(cb, hm_cost_emit);
 	else if (!hm_cover_probe && hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);
 	if (hm_gmem_scroll) {
