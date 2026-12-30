@@ -4,6 +4,7 @@
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/texture.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -14,26 +15,49 @@ struct Rect {
     bool known = false, full = false;
 };
 
+// Why a draw did not qualify, counted over the process ("frP: cover why"): 1-31 it has an effect that must stay or stands
+// where the proof does not reach (unsafe), 32-47 it does not replace what is under it (seeThrough), 48-63 its rectangle
+// cannot be read (describe).
+inline std::atomic<uint32_t> why[64];
+inline bool no(unsigned code) {
+    why[code].fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
 // A side effect other than colour zero survives even a full overwrite.
 // Only a single written target is eligible, including the entire prefix.
 inline bool harmless(const Program& p, const RenderPass& pass, const Draw& d, const render::Options& opt) {
-    if (!pass.color0 || pass.color0->samples() != 1 || pass.color0->xrRounded() || p.samples != 1 ||
-        pass.level || pass.slice || pass.depth || pass.stencil || pass.resolve || pass.load == LoadAction::kClear ||
-        d.visibilityMode || d.visibility || d.indirect || d.indexBuffer || d.patchInputs || p.patch ||
-        p.vs.writesLayer || p.vs.writesViewport || d.depth.write || d.stencil.enabled ||
-        !opt.rast || !opt.viewportScissor || !opt.mrt || !opt.blendZsa || !opt.fsOutputs || !opt.vfd ||
-        !opt.programConfig || !opt.programVs || !opt.programFs || opt.deadMrt) return false;
+    if (!pass.color0) return no(1);
+    if (pass.color0->samples() != 1 || p.samples != 1) return no(2);
+    if (pass.color0->xrRounded()) return no(3);
+    if (pass.level || pass.slice) return no(4);
+    if (pass.depth || pass.stencil) return no(5);
+    if (pass.resolve) return no(6);
+    if (pass.load == LoadAction::kClear) return no(7);
+    if (d.visibilityMode || d.visibility) return no(8);
+    if (d.indirect) return no(9);
+    if (d.indexBuffer) return no(10);
+    if (d.patchInputs || p.patch) return no(11);
+    if (p.vs.writesLayer || p.vs.writesViewport) return no(12);
+    if (d.depth.write) return no(13);
+    if (d.stencil.enabled) return no(14);
+    if (!opt.rast || !opt.viewportScissor || !opt.mrt || !opt.blendZsa || !opt.fsOutputs || !opt.vfd ||
+        !opt.programConfig || !opt.programVs || !opt.programFs || opt.deadMrt) return no(15);
     // An attached but unwritten colour target need not block the proof.
     // Leave all its loads/stores alone. Never accept an alias or resolve.
-    if (render::drawnAttachments(p, pass) & ~1u) return false;
+    if (render::drawnAttachments(p, pass) & ~1u) return no(16);
     for (const auto& c : pass.more) {
-        if (c.resolve || (c.texture && (c.load == LoadAction::kClear || c.texture->samples() != 1 ||
-            c.texture->buffer()->bo().handle() == pass.color0->buffer()->bo().handle() ||
-            (c.texture->surface() && c.texture->surface() == pass.color0->surface())))) return false;
+        if (c.resolve) return no(17);
+        if (!c.texture) continue;
+        if (c.load == LoadAction::kClear) return no(18);
+        if (c.texture->samples() != 1) return no(19);
+        if (c.texture->buffer()->bo().handle() == pass.color0->buffer()->bo().handle() ||
+            (c.texture->surface() && c.texture->surface() == pass.color0->surface())) return no(20);
     }
     for (const auto* k : {&p.vs.k, &p.fs.k}) {
-        if (k->numSsbos || k->numTextureSlots > kMaxTextureSlots) return false;
-        for (unsigned i = 0; i < k->numTextureSlots; ++i) if (k->textures[i].kind == kTexImage) return false;
+        if (k->numSsbos) return no(k == &p.vs.k ? 21 : 22);
+        if (k->numTextureSlots > kMaxTextureSlots) return no(23);
+        for (unsigned i = 0; i < k->numTextureSlots; ++i) if (k->textures[i].kind == kTexImage) return no(24);
     }
     return true;
 }
@@ -70,27 +94,31 @@ inline bool describe(const Program& p, const RenderPass& pass, const Draw& d, co
                      const std::vector<BoUse>& uses, bool late, CoverGeometry* g) {
     const auto& v = d.viewport;
     auto c = p.vs.cover;
+    if (late && !c.kind) return no(48);
+    if (late && (d.vertexCount != 6 || d.primitive != Primitive::kTriangle)) return no(49);
+    if (late && d.cullMode) return no(50);
+    if (late && d.instanceCount != 1) return no(51);
     if (!c.kind || !pass.color0 || pass.level || pass.slice || p.patch || d.primitive != Primitive::kTriangle || d.vertexCount != 6 || d.instanceCount != 1 ||
         d.vertexStart > 0xffff || d.baseInstance || d.cullMode || d.depthClipMode || d.indirect || d.indexBuffer ||
         p.vs.clipMask || p.vs.cullMask || p.vs.writesLayer || p.vs.writesViewport || p.vs.k.numSsbos ||
         c.input >= kMaxVertexAttributes || v.x != 0 || v.y != 0 || v.znear != 0 || v.zfar != 1 ||
-        v.width != pass.color0->width() || v.height != pass.color0->height() || !v.width || !v.height) return false;
+        v.width != pass.color0->width() || v.height != pass.color0->height() || !v.width || !v.height) return late ? no(52) : false;
     uint32_t clip[4];
-    if (!render::drawArea(pass, d, clip)) return false;
+    if (!render::drawArea(pass, d, clip)) return late ? no(53) : false;
     uint32_t slot = c.input, offset = 0, stride = 16;
     if (c.kind != CoverPosition::VertexId) {
-        if (c.kind != CoverPosition::Attribute && c.kind != CoverPosition::Matrix) return false;
+        if (c.kind != CoverPosition::Attribute && c.kind != CoverPosition::Matrix) return late ? no(54) : false;
         auto& a = p.vertexDescriptor.attributes[c.input];
-        if (a.bufferIndex >= kMaxVertexBuffers || a.format != VertexFormat::kFloat4) return false;
+        if (a.bufferIndex >= kMaxVertexBuffers || a.format != VertexFormat::kFloat4) return late ? no(55) : false;
         slot = a.bufferIndex;
         offset = a.offset;
         auto& l = p.vertexDescriptor.layouts[slot];
         stride = l.stride == kDynamicVertexStride ? d.vertexStrides[slot] : l.stride;
         if (l.step != VertexStep::kPerVertex || !stride || stride > 4095 || (stride & 3) ||
-            offset > stride || stride - offset < 16) return false;
+            offset > stride || stride - offset < 16) return late ? no(56) : false;
     }
-    if (c.kind == CoverPosition::Matrix && !source(d, vs, uses, c.matrix, c.offset, 64, late, &g->matrix, &g->matrixAt)) return false;
-    if (!source(d, vs, uses, slot, uint64_t(d.vertexStart) * stride + offset, 5 * stride + 16, late, &g->vertices, &g->verticesAt)) return false;
+    if (c.kind == CoverPosition::Matrix && !source(d, vs, uses, c.matrix, c.offset, 64, late, &g->matrix, &g->matrixAt)) return late ? no(60) : false;
+    if (!source(d, vs, uses, slot, uint64_t(d.vertexStart) * stride + offset, 5 * stride + 16, late, &g->vertices, &g->verticesAt)) return late ? no(61) : false;
     g->stride = stride;
     g->width = v.width;
     g->height = v.height;
@@ -165,10 +193,15 @@ inline Rect project(const Program& p, const RenderPass& pass, const Draw& d, con
 
 inline bool opaque(const Program& p, const RenderPass& pass, const Bindings& vs, const Bindings& fs) {
     const auto& f = p.fs;
-    if (!pass.color0 || p.blend.enabled || p.blend.writeMask != 15 || !f.cover.rgba ||
-        f.numColorOutputs != 1 || f.colorRegid[0] == a6xx::kRegidNone || f.hasKill || f.writesSmask ||
-        f.writesPos || f.writesStencilref || f.dualSrcBlend || f.fbRead || f.perSamp || p.vs.fbRead ||
-        f.sampleMaskRegid != a6xx::kRegidNone || f.sampleMaskInRegid != a6xx::kRegidNone) return false;
+    if (!pass.color0) return no(32);
+    if (p.blend.enabled) return no(33);
+    if (p.blend.writeMask != 15) return no(34);
+    if (!f.cover.rgba) return no(35);
+    if (f.numColorOutputs != 1 || f.colorRegid[0] == a6xx::kRegidNone) return no(36);
+    if (f.hasKill || f.writesSmask || f.writesPos || f.writesStencilref) return no(37);
+    if (f.dualSrcBlend) return no(38);
+    if (f.fbRead || p.vs.fbRead) return no(39);
+    if (f.perSamp || f.sampleMaskRegid != a6xx::kRegidNone || f.sampleMaskInRegid != a6xx::kRegidNone) return no(40);
     const auto& rt = *pass.color0;
     for (const auto* k : {&p.vs.k, &f.k})
         for (unsigned i = 0; i < k->numTextureSlots; ++i) if (k->textures[i].fbTarget) return false;

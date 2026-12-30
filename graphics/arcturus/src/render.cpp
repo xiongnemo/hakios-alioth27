@@ -2317,6 +2317,15 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(sFsInputs, REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL,
             (validReg(fs.sampleIdRegid) ? A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID : 0u) | A6XX_GRAS_LRZ_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE(fragcoordMode));
         reg(sFsInputs, REG_A6XX_GRAS_SAMPLE_CNTL, perSamp ? A6XX_GRAS_SAMPLE_CNTL_PER_SAMP_MODE : 0u);
+        if ((fetchTry & 96) != 0 && fs.fbRead != 0 && gmem != nullptr) {
+            // (as the vendor's driver has a fetch: once a sample, 64, and the sample's number asked for, 32)
+            reg(sFsInputs, REG_A6XX_RB_SAMPLE_CNTL, A6XX_RB_SAMPLE_CNTL_PER_SAMP_MODE);
+            reg(sFsInputs, REG_A6XX_GRAS_SAMPLE_CNTL, A6XX_GRAS_SAMPLE_CNTL_PER_SAMP_MODE);
+            if ((fetchTry & 32) != 0) {
+                reg(sFsInputs, REG_A6XX_RB_RENDER_CONTROL1, 0x8u);
+                reg(sFsInputs, REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL, A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID);
+            }
+        }
         uint32_t disable[kVpcVarDisableRegs];
         for (uint32_t i = 0; i < kVpcVarDisableRegs; i++) disable[i] = vpcVarDisable(link.varmask[i]);
         sFsInputs.registers(regVpcVarDisable(0), disable, kVpcVarDisableRegs);

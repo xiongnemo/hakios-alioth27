@@ -576,7 +576,8 @@ inline bool fragCoordAlone = false;
 inline bool mrtWritten = false;
 // (a measurement, ArcFetch's metal_fetch_try=FLAGS[,EVENT] alone) how a pass in tiles goes round a framebuffer fetch: 1 no
 // CACHE_INVALIDATE at a tile's start, 2 EVENT before a plain draw that follows a fetch, 4 a wait for idle there, 8 the
-// fetch not in raster order, 16 EVENT behind the tile's CACHE_INVALIDATE
+// fetch not in raster order, 16 EVENT behind the tile's CACHE_INVALIDATE, 32 the fetching draw once a sample with the
+// sample's number asked for (as the vendor's driver has it), 64 once a sample alone
 inline uint32_t fetchTry = 0, fetchTryEvent = 63;
 
 struct GmemPlan {
