@@ -264,7 +264,10 @@ public:
         struct PagePair { uint64_t low, high; const char* reason; };
         std::vector<PagePair> pairs;
         std::vector<MergeDetail> details;
-        uint32_t proved = 0, unproved = 0, aliases = 0;
+        uint32_t proved = 0, unproved = 0, aliases = 0, pageHits = 0, pageCalls = 0, budget = 0;
+        uint64_t pageNs = 0;
+        uint32_t auxIdle = 0, multi = 0;
+        std::unordered_map<std::string, uint32_t> maskReasons;
         static constexpr size_t kDetails = 24;
         const char* collision(const Buffer& a, uint32_t as, const Buffer& b, uint32_t bs);
         uint32_t boundaries = 0, sys = 0, dual = 0, promoted = 0, joined = 0;

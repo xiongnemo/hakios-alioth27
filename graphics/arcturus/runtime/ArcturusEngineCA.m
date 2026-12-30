@@ -7323,6 +7323,10 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 	}
 	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
 	arcturus_engine_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
+	if (hm_merge_rename) {
+		arcturus_engine_texture_mask_origin(texture, hm_heap_texture != 0, [descriptor storageMode] == MTLStorageModePrivate,
+		    remap, [descriptor usage] == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead));
+	}
 	ArcturusTexture *made = [[ArcturusTexture alloc] initWithHakiosDevice:self texture:texture descriptor:descriptor usage:usage];
 	/* The pool key has no swizzle. A remapped handle must never return as an identity texture. */
 	if (remap && made != nil && ![made hakiosApplySwizzle:swizzle]) {
@@ -10762,7 +10766,7 @@ hm_merge_note(arcturus_engine_cb *cb)
 		static unsigned heavy, ordinary;
 		const bool big = m.words >= 28000;
 		const unsigned seq = __atomic_add_fetch(big ? &heavy : &ordinary, 1, __ATOMIC_RELAXED);
-		if ((big && seq <= 1024) || (!big && m.boundaries >= 8) || seq <= 4 || (seq & (seq - 1)) == 0) {
+		if (m.reached || (big && seq <= 1024) || (!big && m.boundaries >= 8) || seq <= 4 || (seq & (seq - 1)) == 0) {
 			const unsigned q = arcturus_engine_cb_fence(cb);
 			hm_print("metal-merge: q=%u n=%u sys=%u dual=%u promote=%u join=%u war=%u raw=%u waw=%u "
 			    "side=%u action=%u block=%u c1=%u c2=%u other=%u ssbo=%u!\n",
@@ -10771,6 +10775,11 @@ hm_merge_note(arcturus_engine_cb *cb)
 			hm_print("metal-merge: q=%u words=%u reached=%u isolated=%u shader=%u query=%u indirect=%u patch=%u "
 			    "image=%u missing=%u binding=%u unknown=%u proved=%u unproved=%u alias=%u!\n", q, m.words, m.reached, m.isolated, m.shader,
 			    m.query, m.indirect, m.patch, m.image, m.missing, m.binding, m.unknown, m.proved, m.unproved, m.aliases);
+			if (m.pageCalls || m.pageHits || m.budget)
+				hm_print("metal-merge: q=%u calls=%u cached=%u budget=%u page_ns=%llu!\n",
+				    q, m.pageCalls, m.pageHits, m.budget, (unsigned long long)m.pageNs);
+			if (hm_merge_rename && (m.reached || m.multi || m.reasons[0]))
+				hm_print("metal-merge: q=%u idleAux=%u multi=%u%s!\n", q, m.auxIdle, m.multi, m.reasons);
 			if (hm_merge_rename)
 				hm_print("metal-merge: q=%u rename=%u ineligible=%u untracked=%u external=%u decline=%u pool=%u!\n",
 				    q, m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool);

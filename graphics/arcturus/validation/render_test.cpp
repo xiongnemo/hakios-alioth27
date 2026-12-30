@@ -8142,6 +8142,58 @@ TEST(a_pass_left_open_takes_the_next_draws_into_its_target) {
     }
 }
 
+TEST(merge_surface_cpu_span) {
+    // Give a linear surface one extra GPU page and place a private GEM
+    // immediately after its CPU pixels. No commands access the fake mappings.
+    struct AdjacentGpu : FakeGpu {
+        uint8_t pages[2 * 16384]{};
+        uint64_t reported = 16384;
+        int call(uint32_t request, void* data, size_t size) override {
+            int e = FakeGpu::call(request, data, size);
+            if (!e && request == kHakiosSurface) static_cast<HakiosSurface*>(data)->size += 16384;
+            return e;
+        }
+        void* map(uint32_t, uint64_t) override { return pages + 16384; }
+        void* mapWithLength(uint32_t, uint64_t, uint64_t* mapped) override {
+            *mapped = reported;
+            return pages;
+        }
+        void unmap(uint32_t, void*) override {}
+    };
+    enum Mode { adjacent, overlap, sharedPage, noProof, zeroLength, oversized };
+    for (Mode mode : {adjacent, overlap, sharedPage, noProof, zeroLength, oversized}) {
+        auto model = std::make_unique<AdjacentGpu>();
+        auto* fake = model.get();
+        fake->addSurface(83, 64, 64, 256, 0x42475241u);
+        fake->setPageChecks(mode != noProof);
+        if (mode == overlap) ++fake->reported;
+        if (mode == zeroLength) fake->reported = 0;
+        if (mode == oversized) fake->reported = sizeof(fake->pages) + 1;
+        Gpu gpu(std::move(model));
+        int error = 0;
+        SurfaceInfo info{};
+        auto surface = gpu.surfaceBo(83, &info, &error);
+        auto gem = gpu.newBo(16384, 0, &error);
+        CHECK(surface && gem);
+        if (!surface || !gem) return;
+        CHECK_EQ(surface->size(), 32768u);
+        CHECK_EQ(surface->cpuSize(), fake->reported);
+        CHECK_EQ(gem->cpuSize(), 16384u);
+        if (mode == sharedPage) fake->aliasPages(surface->handle(), gem->handle());
+        Buffer output(std::move(surface), info.size), input(std::move(gem), 16384);
+        input.setGpuOnly(true);
+        CommandBuffer::MergeStats m;
+        const char* expected = mode == adjacent ? nullptr : mode == overlap ? "cpu" :
+            mode == sharedPage ? "page-alias" : mode == noProof ? "unproved" : "cpu-range";
+        for (auto reason : {m.collision(output, 83, input, 0), m.collision(input, 0, output, 83)}) {
+            CHECK(expected ? reason && !strcmp(reason, expected) : !reason);
+        }
+        CHECK_EQ(m.proved, unsigned(mode == adjacent));
+        CHECK_EQ(m.aliases, unsigned(mode == sharedPage));
+        CHECK_EQ(m.unproved, unsigned(mode == noProof));
+    }
+}
+
 // Twenty mask producers with a common full-size input and disposable scratch MRTs.
 // The trace has the pass graph and counts, but no host binding identities. Exercise
 // both placements of a caller's page and a read through another view of the output.
@@ -8319,6 +8371,167 @@ TEST(merge_import_identity) {
     CHECK_EQ(m.aliases, 1u);
 }
 
+// A fresh MergeStats for each recording. Cache only definitive results
+// for the same generations on this connection, regardless of argument order.
+TEST(merge_page_generations) {
+    alignas(16384) uint8_t bytes[32768]{};
+    Rig r;
+    r.gpu->setPoolEnabled(true);
+    std::string why;
+    auto a = hostBuffer(*r.gpu, bytes, 16384, &why);
+    auto b = hostBuffer(*r.gpu, bytes + 16384, 16384, &why);
+    CHECK(a && b);
+    if (!a || !b) return;
+    int error = 0;
+    auto fresh = [&](bool* hit) {
+        auto bo = r.gpu->newBo(16384, 0, &error, true, hit);
+        return std::make_unique<Buffer>(std::move(bo), 16384);
+    };
+    bool hit = false;
+    auto gem = fresh(&hit);
+    auto handle = gem->bo().handle();
+    auto instance = gem->bo().instance();
+    CommandBuffer::MergeStats cold, warm, recycled, afterFailure, afterAlias;
+    r.fake->setPageChecks(true);
+    CHECK(!cold.collision(*a, 0, *gem, 0));
+    CHECK_EQ(cold.pageCalls, 1u);
+    r.fake->setPageChecks(false);
+    CHECK(!warm.collision(*gem, 0, *a, 0));
+    CHECK(!warm.collision(*a, 0, *gem, 0));
+    CHECK_EQ(warm.pageHits, 1u);
+    CHECK_EQ(warm.pageCalls, 0u);
+    CHECK(!strcmp(warm.collision(*a, 81, *gem, 81), "surface"));
+    CHECK(!strcmp(warm.collision(*b, 0, *gem, 0), "unproved"));
+    r.fake->setPageChecks(true);
+    CHECK(!afterFailure.collision(*gem, 0, *b, 0));
+    CHECK_EQ(afterFailure.pageCalls, 1u);
+    gem.reset();
+    gem = fresh(&hit);
+    CHECK(hit && gem->bo().handle() == handle && gem->bo().instance() != instance);
+    r.fake->aliasPages(handle, a->bo().handle());
+    auto alias = recycled.collision(*a, 0, *gem, 0);
+    CHECK(alias && !strcmp(alias, "page-alias"));
+    CHECK_EQ(recycled.pageCalls, 1u);
+    r.fake->setPageChecks(false);
+    alias = afterAlias.collision(*gem, 0, *a, 0);
+    CHECK(alias && !strcmp(alias, "page-alias"));
+    CHECK_EQ(afterAlias.pageHits, 1u);
+}
+
+TEST(merge_page_budget) {
+    alignas(16384) uint8_t bytes[16384]{};
+    Rig r;
+    std::string why;
+    auto host = hostBuffer(*r.gpu, bytes, sizeof(bytes), &why);
+    CHECK(host);
+    if (!host) return;
+    r.fake->setPageChecks(true);
+    CommandBuffer::MergeStats previous, next;
+    std::vector<std::shared_ptr<Texture>> images;
+    for (unsigned k = 0; k < 194; ++k) images.push_back(target(r, 32, 32));
+    CHECK(!previous.collision(*host, 0, *images[192]->buffer(), 0));
+    for (unsigned i = 0; i < 192; ++i) CHECK(!next.collision(*host, 0, *images[i]->buffer(), 0));
+    CHECK(!next.collision(*host, 0, *images[192]->buffer(), 0));
+    auto whyNot = next.collision(*host, 0, *images[193]->buffer(), 0);
+    CHECK(whyNot && !strcmp(whyNot, "budget"));
+    CHECK_EQ(next.pageHits, 1u);
+    CHECK_EQ(next.pageCalls, 192u);
+    CHECK_EQ(next.budget, 1u);
+}
+
+// SWM p15..54. Every little pass had extra colour attachments but wrote
+// only c0. The other attachment's format/actions weren't recorded: vary
+// them and keep a real write, a clear and multiple draws as controls.
+TEST(merge_swm_aux) {
+    constexpr unsigned W = 1080, H = 2400;
+    constexpr uint32_t usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    enum Shape { single, mixed, declared, writes, clears, several };
+    for (Shape shape : {single, mixed, declared, writes, clears, several}) {
+        Rig r;
+        auto screen = target(r, W, H, usage, PixelFormat::kBGRA8Unorm);
+        auto c1 = target(r, W, H, usage, PixelFormat::kRGBA16Float);
+        auto c2 = target(r, W, H, usage, PixelFormat::kR32Float);
+        RenderPass big, small;
+        big.color0 = screen.get();
+        big.more[0].texture = c1.get();
+        big.more[1].texture = c2.get();
+        small.load = LoadAction::kClear;
+        std::shared_ptr<Texture> masks[2], extra[2];
+        for (unsigned k = 0; k < (shape == mixed ? 2u : 1u); k++) {
+            const unsigned w = shape == mixed ? 384 + k * 64 : 320, h = shape == mixed ? 448 : 320;
+            masks[k] = target(r, w, h, usage, PixelFormat::kRGBA16Float);
+            extra[k] = target(r, w, h, usage, PixelFormat::kRGBA16Float);
+            CHECK(masks[k]->prepareRename());
+        }
+        auto cb = r.queue->commandBuffer();
+        cb->setMergeRename(true);
+        cb->setPassMerge(true);
+        cb->setGmemMinDraws(32);
+        cb->setGmemTuned(true);
+        cb->setGmemOff(0x04000200u);
+        cb->setGmemNative(true);
+        const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "button_fetch"};
+        const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "button_write"};
+        Program disabled = mrt;
+        disabled.moreBlend[0].writeMask = 0;
+        auto readAux = fb, writeBoth = fb;
+        readAux.fs.k.textures[0].fbTarget = 2;
+        writeBoth.fs.numColorOutputs = 2;
+        writeBoth.fs.colorRegid[1] = writeBoth.fs.colorRegid[0];
+        writeBoth.fs.colorHalf[1] = writeBoth.fs.colorHalf[0];
+        auto background = target(r, W, H, usage, PixelFormat::kBGRA8Unorm);
+        Sampler sampler = nearestClamp();
+        for (unsigned i = 0; i < 20; ++i) {
+            const unsigned k = shape == mixed && (i % 4 == 1 || i % 4 == 2);
+            small.color0 = masks[k].get();
+            auto& aux = small.more[0];
+            aux.texture = extra[k].get();
+            if (shape == clears) aux.load = LoadAction::kClear;
+            if (shape == mixed) { aux.load = LoadAction::kDontCare; aux.store = StoreAction::kDontCare; }
+            auto d = wholeDraw(3, masks[k]->width(), masks[k]->height());
+            CHECK(cb->draw(shape == writes ? mrt : shape == declared ? disabled : flatProgram(), small, d, {}, {}));
+            if (shape == several) {
+                auto continuation = small;
+                continuation.load = LoadAction::kLoad;
+                CHECK(cb->draw(flatProgram(), continuation, d, {}, {}));
+            }
+            Bindings reads;
+            reads.samplers = {&sampler};
+            reads.textures = {small.color0};
+            d = wholeDraw(6, W, H);
+            d.scissor = {40 + i % 4 * 250, 100 + i / 4 * 420, 240, 240};
+            // c1 written on draws 2-4 and 6-8, read on 5 and 9.
+            CHECK(cb->draw(texProgram(), big, d, {}, reads));
+            for (unsigned j = 1; j <= 8; ++j)
+                CHECK(cb->draw(j < 4 ? mrt : j == 4 || j == 8 ? readAux : writeBoth, big, d, {}, {}));
+            // Both traces have a third c1 read at p20,22,30,46,48.
+            // The two-size frame has one further fetch on every button.
+            if (i == 2 || i == 3 || i == 7 || i == 15 || i == 16)
+                CHECK(cb->draw(readAux, big, d, {}, {}));
+            if (shape == mixed) CHECK(cb->draw(fb, big, d, {}, {}));
+            reads.textures = {background.get()};
+            CHECK(cb->draw(texProgram(), big, d, {}, reads));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        const auto& m = cb->mergeStats();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        if (shape <= declared) {
+            CHECK_EQ(cb->counts().passes, 21u);
+            CHECK_EQ(cb->counts().draws, shape == mixed ? 245u : 225u);
+            CHECK_EQ(m.auxIdle, m.renamed);
+        } else if (shape == several) {
+            CHECK_EQ(m.multi, 20u);
+        } else {
+            auto it = m.maskReasons.find(shape == writes ? "outputs" : "auxClear");
+            CHECK(it != m.maskReasons.end() && it->second == 19);
+        }
+        CHECK_EQ(m.joined, shape <= declared ? 19u : 0u);
+        CHECK_EQ(m.renamed, shape == mixed ? 18u : shape <= declared ? 19u : 0u);
+    }
+}
+
 // Twenty small producers and a common three-colour target. Rewriting a sampled
 // allocation (including a second owner of the very same texture) ends the run.
 TEST(merge_twenty_buttons_obeys_the_versions_of_the_mask) {
@@ -8408,7 +8621,12 @@ TEST(merge_twenty_buttons_obeys_the_versions_of_the_mask) {
         CHECK_EQ(masks.front()->gpuAddress(), original);
         CHECK_EQ(cb->mergeStats().renamed, mode == alternating ? 18u : mode >= renamed ? want : 0u);
         if (mode == fullPool) CHECK_EQ(cb->mergeStats().pool, 1u);
-        if (mode == held || mode == captured) CHECK_EQ(cb->mergeStats().external, 19u);
+        if (mode == held || mode == captured) {
+            CHECK_EQ(cb->mergeStats().external, 19u);
+            CHECK_EQ(cb->mergeStats().maskReasons.count(mode == held ? "bufferOwner" : "textureOwner"), 1u);
+        }
+        if (mode == viewed) CHECK_EQ(cb->mergeStats().maskReasons.count("view"), 1u);
+        if (mode == loadOnly) CHECK_EQ(cb->mergeStats().maskReasons.count("load"), 1u);
         if (mode == excluded || mode == viewed || mode == reused || mode == loadOnly) CHECK_EQ(cb->mergeStats().ineligible, 19u);
         if (mode == viaAlias) CHECK_EQ(cb->mergeStats().untracked, 19u);
         if (cb->counts().mergedPasses != want) {

@@ -312,6 +312,7 @@ void arcturus_engine_texture_free(arcturus_engine_texture *texture);
 /* Unpublished standalone private textures ONLY. Successful preparation
  * relinquishes the CPU mapping permanently, including for views. */
 bool arcturus_engine_texture_prepare_rename(arcturus_engine_texture *texture);
+void arcturus_engine_texture_mask_origin(arcturus_engine_texture *texture, bool heap, bool priv, bool remapped, bool usage);
 void arcturus_engine_texture_exclude_rename(arcturus_engine_texture *texture);
 void arcturus_engine_texture_set_gpu_only(arcturus_engine_texture *texture, int on);
 void *arcturus_engine_texture_contents(arcturus_engine_texture *texture);        /* the GPU's rows, write-combined */
@@ -792,6 +793,9 @@ typedef struct arcturus_merge_stats {
     uint32_t shader, query, indirect, patch, image, missing, binding, unknown;
     uint32_t reached, words, isolated;
     uint32_t proved, unproved, aliases;
+    uint32_t pageHits, pageCalls, budget, auxIdle, multi;
+    uint64_t pageNs;
+    char reasons[384];
 } arcturus_merge_stats;
 bool arcturus_engine_cb_merge_detail(arcturus_engine_cb *cb, unsigned i, char *text, size_t capacity);
 bool arcturus_engine_cb_merge_stats(arcturus_engine_cb *cb, arcturus_merge_stats *out);

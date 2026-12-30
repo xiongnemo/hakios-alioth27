@@ -1325,6 +1325,11 @@ bool arcturus_engine_texture_prepare_rename(arcturus_engine_texture* t) {
     return t && t->texture && t->texture->prepareRename();
 }
 
+void arcturus_engine_texture_mask_origin(arcturus_engine_texture* t, bool heap, bool priv, bool remapped, bool usage) {
+    if (t && t->texture) t->texture->maskOrigin(heap ? "heap" : !priv ? "nonprivate" :
+        remapped ? "swizzle" : !usage ? "usage" : nullptr);
+}
+
 void arcturus_engine_texture_exclude_rename(arcturus_engine_texture* t) {
     if (t && t->texture) t->texture->excludeRename();
 }
@@ -1994,8 +1999,16 @@ bool arcturus_engine_cb_merge_stats(arcturus_engine_cb* cb, arcturus_merge_stats
             m.side, m.action, m.blocked, m.aux1, m.aux2, m.other, m.ssbo,
             m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool,
             m.shader, m.query, m.indirect, m.patch, m.image, m.missing, m.binding, m.unknown,
-            m.reached, m.words, m.isolated, m.proved, m.unproved, m.aliases};
-    return m.boundaries || m.words >= 28000 || m.side || m.reached;
+            m.reached, m.words, m.isolated, m.proved, m.unproved, m.aliases,
+            m.pageHits, m.pageCalls, m.budget, m.auxIdle, m.multi, m.pageNs, {}};
+    size_t pos = 0;
+    for (const auto& why : m.maskReasons) {
+        const auto room = sizeof(out->reasons) - pos;
+        int n = std::snprintf(out->reasons + pos, room, " %s=%u", why.first.c_str(), why.second);
+        if (n < 0 || size_t(n) >= room) break;
+        pos += size_t(n);
+    }
+    return m.boundaries || m.words >= 28000 || m.side || m.reached || m.multi || pos;
 }
 
 bool arcturus_engine_cb_merge_detail(arcturus_engine_cb* cb, unsigned i, char* text, size_t capacity) {

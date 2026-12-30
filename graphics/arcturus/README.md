@@ -529,10 +529,17 @@ The GPU client checks both wired page sets. Only a complete, positive reply
 permits the pair. This includes linear targets with host constants and
 separately imported intermediate surfaces. Older kernels, incomplete descriptors
 and comparison limits keep the passes separate. The comparison has a 500 µs
-budget and admits up to 2,048 page fragments per side. Each command buffer
-remembers up to 192 pairs by allocation lifetime. The counts of distinct
-queries are `proved`, `unproved` and `alias`. These are independent of
-the number of refused pass boundaries.
+budget and admits up to 2,048 page fragments per side. The GPU extent can
+include padding that repeats the last page. For merge only, compare the CPU
+mapping length reported by IOKit, then require the page proof. An invalid
+mapping length fails closed.
+
+Each command buffer may issue 192 fresh comparisons. A GPU connection
+remembers up to 16,384 definitive pairs until either BO dies, including
+when its handle goes back to a pool. Failures stay local. A hit needs no
+budget, even after 192 calls. The log counts `proved`, `unproved` and
+`alias` decisions separately from `calls`, cross-recording `cached` hits,
+`budget` refusals and `page_ns` spent inside fresh transport calls.
 
 Keep `metal-merge:` for the first 24 `bind=` refusals of **each** submission
 even outside the summary quota. Read `site` (recording or resume), `end`
@@ -581,6 +588,15 @@ full clear overwrites this mask, the previous producer and its delayed
 sampler descriptors can use a private allocation instead. The last version
 remains at the application's original GPU address. A queue keeps at most
 32 such allocations of at most 2 MiB each. A refusal ends the merge.
+
+A bound higher attachment can stay in place if the only effective write
+is to c0. Additional clears, resolves, fetches, writes, subresources and
+unproved dependencies veto the move. The `idleAux` count is the number of
+such candidates reaching relocation. `multi` counts previous producers with
+multiple draws. Other nonzero fields explain rejected candidates by shape,
+ownership, usage, mapping, program or dependency. A `pre_` field is a
+shape rejection before the rename check. The named rename test also runs
+`buttons-idle-aux` and requires all 19 joins and every sentinel byte intact.
 
 For the additional test run
 `ArcFetch --merge-check --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch`.

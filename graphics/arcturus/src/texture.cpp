@@ -649,12 +649,25 @@ bool Texture::prepareRename() {
     // UBWC already hides its rows from contents(). Its flags were initialized
     // through the BO's mapping, which must be removed just as for linear data.
     if (buffer_.use_count() != 1 || !bo.unmapForRename()) {
+        maskOrigin_ = buffer_.use_count() != 1 ? "owner" : "unmap";
         excludeRename();
         return false;
     }
     buffer_->setGpuOnly(true);
     expected = Bo::Rename::Preparing;
     return bo.rename_.compare_exchange_strong(expected, Bo::Rename::Ready);
+}
+
+const char* Texture::maskExclusion() const {
+    if (renameable()) return nullptr;
+    if (maskOrigin_) return maskOrigin_;
+    const Bo& bo = buffer_->bo();
+    if (surface_ || bo.surfaceId()) return "surface";
+    if (overBuffer_ || staging_ || bo.host()) return "buffer";
+    if (bo.rename_.load(std::memory_order_acquire) == Bo::Rename::Excluded) return "view";
+    if (!buffer_->gpuOnly()) return "nonprivate";
+    if (usage() != (kTextureUsageRead | kTextureUsageRenderTarget)) return "usage";
+    return bo.cpu() ? "mapped" : "unprepared";
 }
 
 bool Texture::renameable() const {
