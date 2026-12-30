@@ -1449,6 +1449,24 @@ scenario_live_preview(void)
 	preview_configure(stream_back);
 	graph_hooks();
 	CHECK(graph_start(stream_back, NULL, NULL) && !observed, "off by default");
+	struct live_build b = live_take_build();
+	CHECK(!b.reads && b.parsed == -1 && b.connections == -1 && b.metal == -1 && b.queue == -1,
+	    "no observation is not an empty list or a failed Metal request");
+	live_parsed_result(1, "Preview", 1, 2);
+	live_parsed_result(1, "Preview", 1, 1);
+	live_metal_result(false, false);
+	b = live_take_build();
+	CHECK(b.reads == 2 && b.items == 1 && b.connections == 1 && b.metal == 0 && b.queue == -1,
+	    "CAM12 parsed primary, no Metal device, no queue request");
+	live_parsed_result(1, "Preview", 1, 1);
+	live_metal_result(false, true);
+	live_metal_result(true, true);
+	b = live_take_build();
+	CHECK(b.reads == 1 && b.parsed == 1 && b.metal == 1 && b.queue == 1, "device and queue observed");
+	live_parsed_result(0, "-", 0, 0);
+	b = live_take_build();
+	CHECK(b.parsed == 0 && !b.items && !b.connections && b.metal == -1 && b.queue == -1,
+	    "next graph cannot inherit a device observation");
 	graph_observe = watch_graph;
 	CHECK(graph_start(stream_back, NULL, NULL) && observed == 1, "armed before stream start");
 	CHECK(stream_start(stream_back) == 0, "live with the StillImage port present and idle");

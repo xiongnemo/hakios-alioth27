@@ -16,6 +16,47 @@ struct cam_live_counts {
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cam_live_counts live_counts;
 
+/* The session can ask for the same parsed list several times while
+ * building a graph. Keep just the latest observation since the last
+ * start, without keeping any session, queue or client object alive. */
+struct live_build {
+	unsigned reads;
+	int parsed, items, connections, metal, queue;
+	const char *type;
+};
+static struct live_build live_building = { 0, -1, -1, -1, -1, -1, "-" };
+
+static void
+live_parsed_result(int present, const char *type, int items, int connections)
+{
+	pthread_mutex_lock(&live_lock);
+	live_building.reads++;
+	live_building.parsed = present;
+	live_building.type = type;
+	live_building.items = items;
+	live_building.connections = connections;
+	pthread_mutex_unlock(&live_lock);
+}
+
+static void
+live_metal_result(bool queue, bool ok)
+{
+	pthread_mutex_lock(&live_lock);
+	if (queue) live_building.queue = ok;
+	else live_building.metal = ok;
+	pthread_mutex_unlock(&live_lock);
+}
+
+static struct live_build
+live_take_build(void)
+{
+	pthread_mutex_lock(&live_lock);
+	struct live_build result = live_building;
+	live_building = (struct live_build){ 0, -1, -1, -1, -1, -1, "-" };
+	pthread_mutex_unlock(&live_lock);
+	return result;
+}
+
 static void
 live_source_result(int status)
 {
@@ -53,11 +94,70 @@ struct live_trace {
 	unsigned serial, count, ports;
 	bool truncated;
 	struct cam_live_counts before;
+	struct live_build build;
 	id graph, nodes[LIVE_NODES];
 	struct live_port list[LIVE_PORTS];
 };
 static IMP live_was_emit, live_was_display, live_was_wait, live_was_remote;
 static unsigned live_started;
+static IMP live_was_parsed, live_was_metal, live_was_queue;
+static bool replace_class_method(const char *, const char *, const char *, IMP, IMP *);
+
+/* Observe the calls made by CMCapture. An extra metalDevice request
+ * would itself populate the process-wide once cache on this build. */
+static id
+live_metal(id obj, SEL sel)
+{
+	id device = ((graph_getter)live_was_metal)(obj, sel);
+	if (hakios_camera_single_live()) live_metal_result(false, device != nil);
+	return device;
+}
+
+static id
+live_queue(id obj, SEL sel)
+{
+	id q = ((graph_getter)live_was_queue)(obj, sel);
+	if (hakios_camera_single_live()) live_metal_result(true, q != nil);
+	return q;
+}
+
+static int
+live_list_count(id array)
+{
+	if (!array) return 0;
+	SEL count = sel_registerName("count");
+	if (!types_are(class_getInstanceMethod(object_getClass(array), count), "Q@:")) return -1;
+	unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(array, count);
+	return n <= LIVE_NODES ? (int)n : -1;
+}
+
+static id
+live_parsed(id obj, SEL sel)
+{
+	id list = ((graph_getter)live_was_parsed)(obj, sel);
+	if (!hakios_camera_single_live()) return list;
+	@try {
+		int count = live_list_count(list), connections = count < 0 ? -1 : 0;
+		const char *type = "-";
+		id it = count > 0 ? graph_object(list, "objectEnumerator") : nil;
+		for (int i = 0; i < count; ++i) {
+			id cfg = graph_object(it, "nextObject");
+			if (i == 0 && cfg) type = object_getClassName(cfg);
+			if (!cfg || strcmp(object_getClassName(cfg), "FigCaptureSessionParsedPreviewSinkConfiguration")) {
+				connections = -1;
+				break;
+			}
+			/* Both selectors are plain getters. Do not consume any source output. */
+			int other = live_list_count(graph_object(cfg, "secondaryVideoPreviewSinkConnectionConfigurations"));
+			if (other < 0) { connections = -1; break; }
+			connections += other + (graph_object(cfg, "videoPreviewSinkConnectionConfiguration") != nil);
+		}
+		live_parsed_result(list != nil, type, count, connections);
+	} @catch (id ex) {
+		live_parsed_result(list != nil, "-", -1, -1);
+	}
+	return list;
+}
 
 /* The device build is non-ARC. No graph-owned array is enumerated on the
  * timer queue. Hold the objects, not the *contents* of any pixel buffers. */
@@ -240,6 +340,9 @@ live_snapshot(void *context)
 		    live_flag(t->graph, "_running"), live_number(t->graph, "errorStatus"),
 		    live_scalar(t->graph, "_deferredPrepareState", "Ai"),
 		    live_flag(t->graph, "_haveStartedOrCancelledDeferredSourceNodes"), t->count, t->ports, t->truncated);
+		say(LIVE "g=%u parsed=%d type=%.48s configs=%d connections=%d reads=%u metal=%d queue=%d\n",
+		    s, t->build.parsed, t->build.type, t->build.items, t->build.connections, t->build.reads,
+		    t->build.metal, t->build.queue);
 		say(LIVE "g=%u willEmit=%u errors=%u last=%d sink=%u\n", s, now.calls - t->before.calls,
 		    now.errors - t->before.errors, now.errors == t->before.errors ? 0 : now.last, now.sink - t->before.sink);
 		for (unsigned i = 0; i < t->count; i++) {
@@ -290,6 +393,7 @@ live_arm(id graph)
 	struct live_trace *t = calloc(1, sizeof(*t));
 	if (!t) return;
 	t->serial = s;
+	t->build = live_take_build();
 	t->graph = live_hold(graph);
 	pthread_mutex_lock(&live_lock);
 	t->before = live_counts;
@@ -371,7 +475,11 @@ live_install(bool render)
 	    "v@:@", (IMP)live_remote, &live_was_remote);
 	bool wait = replace("BWGraph", "waitForStartOrCommitToCompleteWithWillBeStoppedImmediately:",
 	    "v@:B", (IMP)live_wait, &live_was_wait);
-	say(LIVE "armed render=%d emit=%d display=%d remote=%d wait=%d\n", render, src, display, remote, wait);
+	bool parsed = replace("FigCaptureSessionParsedConfiguration", "parsedPreviewSinkConfigurations", "@@:", (IMP)live_parsed, &live_was_parsed);
+	bool metal = replace_class_method("FigMetalContext", "metalDevice", "@@:", (IMP)live_metal, &live_was_metal);
+	bool q = replace("CMMTLDevice", "newCommandQueue", "@@:", (IMP)live_queue, &live_was_queue);
+	say(LIVE "armed render=%d emit=%d display=%d remote=%d wait=%d parsed=%d metal=%d queue=%d\n",
+	    render, src, display, remote, wait, parsed, metal, q);
 	graph_observe = live_arm;
 }
 #undef LIVE
