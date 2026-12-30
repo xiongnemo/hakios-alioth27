@@ -38,6 +38,9 @@ static int kernel_map, hakios_smmu_lock, depth;
 static unsigned checks, failures, writes, syncs, delay, skips, flush, locks, reads;
 static vm_offset_t fail_map, bad_pa;
 static uint64_t pa_value;
+static vm_offset_t change_at, reacquire_at;
+static uint32_t changed_bits;
+static unsigned reacquire;
 static bool leaving, timeout, no_mem, refuse_fault;
 #define CHECK(expr) do { checks++; if (!(expr)) { failures++; fprintf(stderr, "failed at line %u\n", (unsigned)__LINE__); } } while (0)
 
@@ -155,7 +158,19 @@ wr(vm_offset_t addr, uint32_t value)
 	if (addr == SMMU_PHYS + SMMU_S2CR(1) || addr == SMMU_PHYS + SMMU_S2CR(3)) {
 		value &= ~0x300u; /* implementation-defined upper index bits, 16.5 checks the low eight */
 	}
+	if (addr == change_at) {
+		value ^= changed_bits;
+	}
 	CELL(addr) = value;
+	if (addr == reacquire_at) {
+		/* After the routes, SCTLR and TLB have already been restored. */
+		if (!reacquire) {
+			CELL(BANK + SMMU_CB_SCTLR) |= 1;
+		} else {
+			CELL(SMMU_PHYS + SMMU_S2CR(reacquire)) = 4;
+			CELL(SMMU_PHYS + SMMU_SMR(reacquire)) |= 1u << 31;
+		}
+	}
 }
 
 #include "board/alioth_camera_dma.h"
@@ -171,6 +186,7 @@ setup(void)
 	leaving = timeout = no_mem = refuse_fault = false;
 	writes = reads = delay = skips = syncs = flush = locks = 0;
 	fail_map = bad_pa = pa_value = 0;
+	change_at = reacquire_at = changed_bits = reacquire = 0;
 	frames = 0x40000000;
 	ring_frame_bytes = 5008u * 3000u;
 	ring_place_bytes = round_page(ring_frame_bytes) + PLACE_SPARE;
@@ -296,6 +312,63 @@ quarantined(void)
 }
 
 static void
+attributes(void)
+{
+	static const struct {
+		unsigned step;
+		uint32_t prior, diff;
+		bool allow;
+	} cases[] = {
+		{ KONA_DMA_ATTR, 0x00f0ff12, 0x00f0ff00, true }, /* stage 2 */
+		{ KONA_DMA_ATTR, 0x00f2ff00, 0x00f0ff00, true }, /* stage 2 fault */
+		{ KONA_DMA_ATTR, 0x00f31234, 0x00f00000, true }, /* nested */
+		{ KONA_DMA_ATTR2, 0xfffc, 0xfffc, true },
+		{ KONA_DMA_ATTR, 0x20000, 0x20000, false }, /* lost TYPE */
+		{ KONA_DMA_ATTR, 0x10001, 1, false }, /* lost VMID */
+		{ KONA_DMA_ATTR, 0xff01, 0xff01, false }, /* reserved + VMID */
+		{ KONA_DMA_ATTR, 0x30112, 0x100, false }, /* nested CBNDX */
+		{ KONA_DMA_ATTR, 0x1f300, 0xf300, false }, /* bypass attributes */
+		{ KONA_DMA_ATTR, 0x310000, 0x300000, false }, /* RACFG */
+		{ KONA_DMA_ATTR, 0x1000000, 0x1000000, false }, /* interrupt index */
+		{ KONA_DMA_ATTR2, 0x10000, 0x10000, false }, /* VMID16 */
+		{ KONA_DMA_ATTR2, 2, 2, false }, /* MONC */
+		{ KONA_DMA_ATTR2, 1, 1, false }, /* VA64 */
+		{ KONA_DMA_TCR, 0x1000, 0x1000, false }, /* no masking other steps */
+	};
+	for (unsigned n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
+		setup();
+		vm_offset_t addr = cases[n].step == KONA_DMA_ATTR ? CFG + SMMU_CBAR(4) :
+		    cases[n].step == KONA_DMA_ATTR2 ? CFG + SMMU_CBA2R(4) : BANK + SMMU_CB_TCR;
+		CELL(addr) = cases[n].prior;
+		CHECK(kona_dma_up());
+		change_at = addr;
+		changed_bits = cases[n].diff;
+		CHECK(kona_dma_down() == cases[n].allow);
+		CHECK(CELL(addr) == (cases[n].prior ^ cases[n].diff));
+		if (cases[n].allow) {
+			CHECK(!kona_dma.quarantine && !kona_dma.taken && !kona_dma.active && writes == 2 * KONA_DMA_REGS);
+		} else {
+			quarantined();
+		}
+	}
+	/* Recheck before each attribute, including in the lockless exit path.
+	 * 0 re-enables M, 1 and 3 are ours, 5 is another stream to the same bank. */
+	static const unsigned routes[] = { 0, 1, 3, 5 };
+	for (unsigned i = KONA_DMA_ATTR2; i <= KONA_DMA_ATTR; i++) {
+		for (unsigned j = 0; j < sizeof(routes) / sizeof(routes[0]); j++) {
+			setup();
+			CHECK(kona_dma_up());
+			leaving = j & 1;
+			reacquire = routes[j];
+			reacquire_at = kona_dma.reg[i + 1].addr;
+			CHECK(!kona_dma_down() && kona_dma.taken == i + 1);
+			CHECK(writes == 2 * KONA_DMA_REGS - i - 1);
+			quarantined();
+		}
+	}
+}
+
+static void
 rollback(void)
 {
 	/* Lose each ordinary MMIO write once, including the second stream's
@@ -347,6 +420,7 @@ main(void)
 	preflight();
 	normal();
 	rollback();
+	attributes();
 	printf("alioth_camera_dma_test: %u checks, %u failed\n", checks, failures);
 	return failures != 0;
 }

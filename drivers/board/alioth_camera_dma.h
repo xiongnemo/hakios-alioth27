@@ -171,6 +171,42 @@ kona_dma_save(unsigned i, vm_offset_t addr, uint32_t value, uint32_t mask)
 	kona_dma.reg[i].mask = mask;
 }
 
+/* Both borrowed slots were invalid on entry. Check again immediately before
+ * each attribute write, even on partial setup and at lockless final quiesce.
+ * As in kona_dma_find, reject extended stream IDs and any live reference. */
+static bool
+kona_dma_bank_idle(void)
+{
+	if ((rd(smmu + SMMU_SCR0) & 9) || (rd(smmu_context + SMMU_CB_SCTLR) & 1) ||
+	    (rd(smmu_context + SMMU_CB_FSR) & SMMU_FSR_ALL) || (rd(smmu_context + SMMU_CB_TLBSTATUS) & 1)) {
+		return false;
+	}
+	for (unsigned n = 0; n < kona_dma.matches; n++) {
+		if ((rd(smmu + SMMU_SMR(n)) >> 31) && (n == kona_dma.match[0] || n == kona_dma.match[1] ||
+		    (rd(smmu + SMMU_S2CR(n)) & 255) == smmu_context_n)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Arm IHI 0062D.c 10.2.1-2. Only tolerate fields marked Reserved in the
+ * restored format of an idle bank. Section 9.5 does not promise read-as-zero.
+ * Keep TYPE, both VMIDs, IRQ index and even SBZ strict. For TYPE 01 the
+ * upper fields are allocation/shareability controls, for 11 [15:8] is CBNDX. */
+static uint32_t
+kona_dma_reserved(unsigned step, uint32_t prior)
+{
+	if (step == KONA_DMA_ATTR2) {
+		return 0x0000fffcu; /* [15:2], excluding MONC and VA64 */
+	}
+	unsigned type = (prior >> 16) & 3;
+	if (type == 1) {
+		return 0;
+	}
+	return 0x00f00000u | (type == 3 ? 0 : 0x0000ff00u);
+}
+
 /* Never undo a mapping we merely found. Never restore over a later owner,
  * including one that has acquired a stream we already let go. A failed
  * rollback cannot be retried after releasing the SMMU lock. */
@@ -202,8 +238,21 @@ kona_dma_restore(void)
 			say("camera: alioth DMA restore changed step=%u\n", i);
 			goto fail;
 		}
-		wr(addr, kona_dma.reg[i].prior);
-		if (rd(addr) != kona_dma.reg[i].prior) {
+		bool attr = i == KONA_DMA_ATTR || i == KONA_DMA_ATTR2;
+		if (attr && !kona_dma_bank_idle()) {
+			say("camera: alioth DMA restore bank busy step=%u\n", i);
+			goto fail;
+		}
+		uint32_t prior = kona_dma.reg[i].prior;
+		wr(addr, prior);
+		uint32_t back = rd(addr), diff = prior ^ back;
+		if (diff && attr) {
+			uint32_t reserved = kona_dma_reserved(i, prior);
+			say("camera: alioth DMA restore attr step=%u prior=%#x readback=%#x diff=%#x reserved=%#x\n",
+			    i, prior, back, diff, reserved);
+			diff &= ~reserved;
+		}
+		if (diff) {
 			say("camera: alioth DMA restore readback step=%u\n", i);
 			goto fail;
 		}
