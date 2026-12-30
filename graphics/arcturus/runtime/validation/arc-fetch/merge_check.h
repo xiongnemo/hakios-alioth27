@@ -4,7 +4,7 @@
 //   feeds: the second part samples what the small pass drew in this frame;
 //   reads: the small pass samples what the first part drew;
 //   keeps: the first part samples the small target as the frame before left it, then the small pass draws it anew.
-// Six frames, each with its own numbers: the first is recorded both ways and never joins. Every pixel compared.
+// Six frames, each with its own numbers: only automatic GMEM needs the first frame to learn. Every pixel compared.
 static NSString *const mgSource =
     @"#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -26,6 +26,7 @@ static NSString *const mgSource =
 
 @protocol MergeCount
 - (NSUInteger)arcturusMergedPasses;
+- (BOOL)arcturusMergeForcedGMEM;
 @end
 
 // Alternate a 320x320 half-float producer with one of twenty button composites.
@@ -293,15 +294,24 @@ static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
     }
     (void)big[1];
     static const char *const names[] = {"feeds", "reads", "keeps"};
-    // (with metal_merge given to this process the first order joins from its second frame on, or this says nothing)
+    // Only feeds can join. Automatic routing learns on frame zero. Forced GMEM starts tiled.
     const char *own = getenv("ARC_ARGS");
+    BOOL requestForced = NO;
+    for (const char *p = own; p && *p;) {
+        p += strspn(p, " \t\r\n");
+        const size_t len = strcspn(p, " \t\r\n");
+        const char key[] = "metal_fb=gmem:ArcFetch";
+        if (len == sizeof(key)-1 && !memcmp(p,key,len)) requestForced = YES;
+        p += len;
+    }
     const enum MgOption merge = mgOption(own, "metal_merge");
     const bool asked = merge != MgOff;
     const bool rename = merge == MgNamed && mgOption(own, "metal_merge_rename") == MgNamed;
     NSMutableData *buf = [NSMutableData dataWithLength:W * H * 4];
     unsigned passed = 0;
     for (unsigned mode = 0; mode < 3; ++mode) @autoreleasepool {
-        unsigned bad = 0, smallBad = 0, before = 0, joined = 0;
+        unsigned bad = 0, smallBad = 0, before = 0, joined = 0, want = 0, wrong = 0;
+        BOOL forced = NO;
         for (unsigned f = 0; f < Frames; ++f) {
             const uint32_t tag = 17u + 40u*f + mode, mark = 200u - 23u*f;
             id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -344,7 +354,23 @@ static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
                 report("FAIL merge %s frame=%u status=%lu", names[mode], f, (unsigned long)cb.status);
                 return 1;
             }
-            if ([(id)cb respondsToSelector:@selector(arcturusMergedPasses)]) joined += (unsigned)[(id<MergeCount>)cb arcturusMergedPasses];
+            if (![cb respondsToSelector:@selector(arcturusMergedPasses)] ||
+                ![cb respondsToSelector:@selector(arcturusMergeForcedGMEM)]) {
+                report("FAIL merge counter or routing query absent");
+                return 1;
+            }
+            const BOOL route = [(id<MergeCount>)cb arcturusMergeForcedGMEM];
+            if ((!route && requestForced) || (f && forced != route)) {
+                report("FAIL merge route frame=%u forced=%d requested=%d", f, route, requestForced);
+                return 1;
+            }
+            forced = route;
+            const unsigned got = (unsigned)[(id<MergeCount>)cb arcturusMergedPasses];
+            const unsigned expected = asked && mode == 0 && (forced || f != 0);
+            report("merge frame=%u case=%s forced=%d joined=%u want=%u", f,names[mode],forced,got,expected);
+            joined += got;
+            want += expected;
+            wrong += got != expected;
             [big[0] getBytes:buf.mutableBytes bytesPerRow:W*4 fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
             const uint8_t *b = buf.bytes;
             for (unsigned y = 0; y < H; ++y) for (unsigned x = 0; x < W; ++x, b += 4) {
@@ -365,9 +391,8 @@ static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
             }
             before = mark;
         }
-        const unsigned least = asked && mode == 0 ? Frames - 1 : 0;
-        report("merge %s frames=%u bad=%u small_bad=%u joined=%u want=%u", names[mode], (unsigned)Frames, bad, smallBad, joined, least);
-        if (!bad && !smallBad && joined == least) ++passed;
+        report("merge %s frames=%u bad=%u small_bad=%u joined=%u want=%u wrong=%u", names[mode], (unsigned)Frames, bad, smallBad, joined, want, wrong);
+        if (!bad && !smallBad && !wrong && joined == want) ++passed;
     }
     for (enum MgButtonMode mode = MgDistinct; mode < MgModeCount; ++mode) @autoreleasepool {
         const BOOL expectMerge = mode == MgDistinct ? asked : mode == MgRename && rename;

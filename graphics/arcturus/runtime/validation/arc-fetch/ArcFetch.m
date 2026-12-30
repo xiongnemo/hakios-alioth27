@@ -234,7 +234,11 @@ int main(int argc, char **argv)
         BOOL covered = argc == 2 && strcmp(argv[1], "--cover") == 0;
         BOOL xy = argc == 2 && strcmp(argv[1], "--xy-check") == 0;
         BOOL split = argc == 2 && strcmp(argv[1], "--split-check") == 0;
-        if (split && !getenv("ARC_ARGS")) setenv("ARC_ARGS", "metal_gmem_split=ArcFetch", 1);
+        if (split && !getenv("ARC_ARGS")) setenv("ARC_ARGS", "metal_gmem_split=ArcFetch metal_merge=0", 1);
+        if (split && mgOption(getenv("ARC_ARGS"), "metal_merge") != MgOff) {
+            report("FAIL split and merge are exclusive, repeat --split-check with metal_merge=0");
+            return 2;
+        }
         BOOL merge = argc == 2 && strcmp(argv[1], "--merge-check") == 0;
         BOOL cover = argc == 2 && strcmp(argv[1], "--coverage") == 0;
         if (argc == 2 && strcmp(argv[1], "--tile-load") == 0) return runTileLoad();

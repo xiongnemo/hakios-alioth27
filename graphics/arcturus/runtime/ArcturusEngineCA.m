@@ -9868,7 +9868,11 @@ hm_touch_lat_on(void)
 /* Explicitly scoped to the ArcFetch pixel check, before any commands. */
 - (BOOL)arcturusSplitTrial:(BOOL)enable
 {
-	if (!hm_split_probe || !_cb || hm_pass_merge || hm_fb_path != HM_FB_AUTO) return NO;
+	if (hm_pass_merge) {
+		hm_print("split trial refused: pass merging owns the open pass, set metal_merge=0\n");
+		return NO;
+	}
+	if (!hm_split_probe || !_cb || hm_fb_path != HM_FB_AUTO) return NO;
 	arcturus_engine_cb_skip_refused(_cb, 0);
 	arcturus_engine_cb_set_gmem_split(_cb, enable);
 	return YES;
@@ -9878,6 +9882,7 @@ hm_touch_lat_on(void)
 	return hm_split_probe && arcturus_engine_cb_split_result(_cb, out);
 }
 /* (a completed buffer's passes that joined one left open before them: validation/arc-fetch) */
+- (BOOL)arcturusMergeForcedGMEM { return hm_fb_path == HM_FB_GMEM; }
 - (NSUInteger)arcturusMergedPasses { return arcturus_engine_cb_merged_passes(_cb); }
 - (CFTimeInterval)GPUEndTime      { return (double)arcturus_engine_cb_device_times(_cb).end / 1e9; }
 
