@@ -94,3 +94,63 @@ static int runTiles(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
     report("%s done tiles v=%s cases=%u/%u", good == count ? "PASS" : "FAIL", variant, good, count);
     return good == count ? 0 : 1;
 }
+// (--fill n...) One layer that reads the target among plain ones, as the wallpaper's pass has it: "f" at that place, "p" the
+// plain ones, all of the whole screen; "r" reads and adds a dithered ramp as CoreAnimation's does. What each costs alone is
+// known (fill, wallpaper); the sum is what the mixed ones should take.
+static int runMixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *variant)
+{
+    NSError *error = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:fillSource options:nil error:&error];
+    id<MTLTexture> target = fillTarget(device, MTLStorageModeShared);
+    if (!lib || !target) return 1;
+    id<MTLTexture> small[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:i ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA16Float
+                                                                                     width:i ? 32 : 256 height:i ? 32 : 1 mipmapped:NO];
+        t.storageMode = MTLStorageModeShared;
+        if (!(small[i] = [device newTextureWithDescriptor:t])) return 1;
+        static uint16_t zeros[256*4];
+        [small[i] replaceRegion:MTLRegionMake2D(0, 0, i ? 32 : 256, i ? 32 : 1) mipmapLevel:0 withBytes:zeros bytesPerRow:i ? 32*4 : sizeof(zeros)];
+    }
+    static const char *const cases[] = {"pppp", "pppppppp", "ppppppppppp", "f", "ffffffff", "pppppppf", "fppppppp", "ppppfpppppp", "ppppfffpppp",
+                                        "r", "pppppppr", "rppppppp", "pppprpppppp", "bbbbbbbb", "bbbbfbbbbbb"};
+    unsigned good = 0;
+    const unsigned count = sizeof(cases)/sizeof(cases[0]);
+    for (unsigned j = 0; j < count; ++j) @autoreleasepool {
+        double best = 1e9;
+        NSString *perf = nil;
+        bool ran = true;
+        for (unsigned k = 0; k < 6 && ran; ++k) {
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = target;
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+            const float s[4] = {0.10f, 0.20f, 0.15f, 0.25f}, r[4] = {-1, -1, 2, 2};
+            [e setFragmentBytes:s length:sizeof(s) atIndex:0];
+            [e setVertexBytes:r length:sizeof(r) atIndex:1];
+            [e setFragmentTexture:small[0] atIndex:1];
+            [e setFragmentTexture:small[1] atIndex:2];
+            for (const char *c = cases[j]; *c; ++c) {
+                id<MTLRenderPipelineState> p = fillPipe(device, lib, *c == 'f' ? "fl_fetch" : *c == 'r' ? "fl_rampf" : "fl_half", *c == 'b');
+                if (!p) return 1;
+                if (c == cases[j] || c[0] != c[-1]) [e setRenderPipelineState:p];
+                [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            }
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            ran = cb.status == MTLCommandBufferStatusCompleted && !cb.error;
+            const double us = (cb.GPUEndTime - cb.GPUStartTime)*1e6;
+            if (ran && us > 0 && us < best) {
+                best = us;
+                perf = [(id)cb respondsToSelector:@selector(arcturusPerf)] ? [(id<FillPerf>)cb arcturusPerf] : nil;
+            }
+        }
+        if (ran) good++;
+        report("%s v=%s case=%s gpu=%.1f %s", ran ? "mixed" : "FAIL mixed", variant, cases[j], best, perf ? perf.UTF8String : "-");
+    }
+    report("%s done mixed v=%s cases=%u/%u", good == count ? "PASS" : "FAIL", variant, good, count);
+    return good == count ? 0 : 1;
+}

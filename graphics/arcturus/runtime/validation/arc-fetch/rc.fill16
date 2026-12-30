@@ -1,0 +1,10 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --fill n metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=1024
+/hakios/bin/ArcFetch --fill nz metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0
+/hakios/bin/ArcFetch --fill nb metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_gmem_off=576
+/hakios/bin/ArcFetch --fill no metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_gmem_off=640
+/hakios/bin/ArcFetch --fill nu metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_gmem_off=516
+/hakios/bin/ArcFetch --fill nn metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_gmem_binning=0
+/hakios/bin/ArcFetch --fill ns metal_fb=sysmem:ArcFetch+metal_perfctr=ArcFetch
