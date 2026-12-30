@@ -45,7 +45,8 @@ struct apfs_rwmount {
 	bool rm_explicit_flush, rm_sample, rm_push_log;
 	uint64_t rm_down_bytes, rm_down_writes, rm_pageout_busy;
 	struct rw_walk rm_walk;
-	int rm_mp;
+	int rm_mp, rm_lock, rm_v;
+	bool rm_broken;
 	uint64_t rm_meta_bytes, rm_file_bytes, rm_file_writes;
 	uint64_t rm_t_dwrite, rm_n_dwrite, rm_t_strategy, rm_n_strategy;
 	int rm_devvp;
@@ -133,7 +134,7 @@ cat <<'C'
 #define buf_count(bp) ((bp)->len)
 #define __DECONST(t, p) ((t)(p))
 static int target = 1;
-static struct apfs_rwnode { struct apfs_rwmount *n_mount; uint64_t n_down_bytes; }
+static struct apfs_rwnode { struct apfs_rwmount *n_mount; uint64_t n_down_bytes, n_id; }
 	nodes[4] = { [1] = { .n_mount = &m }, [2] = { .n_mount = &m } };
 struct buffer { unsigned flags, len; };
 struct vnop_strategy_args { struct buffer *a_bp; };
@@ -160,7 +161,8 @@ static unsigned probes[4], notes;
 static bool redirty;
 static int pid;
 static int proc_selfpid(void) { return pid; }
-static int ubc_getsize(int vp) { return vp == 3 ? 0 : 16384; }
+static int size = 16384;
+static int ubc_getsize(int vp) { return vp == 3 ? 0 : size; }
 #define absolutetime_to_nanoseconds(t,p) (*(p) = (t) * 1000)
 C
 sed -n '/^rw_tick_us(/,/^}/p; /^rw_walk_say(/,/^}/p' "$src" |
@@ -226,6 +228,68 @@ static void check_walk(void)
 	for (unsigned i = 2; i < 16; ++i) rw_push_all(&m);
 	assert(w->scans == 16);
 	controlled = false;
+}
+/* Exercise the real VM-pressure branch independently of the fsync gate.
+ * Only the owner of the UPL can abort it. A failed try-lock must never
+ * fall through to the cluster layer or count as a device write. */
+enum { UPL_NOCOMMIT = 1, UPL_ABORT_FREE_ON_EMPTY = 2, LCK_RW_TYPE_EXCLUSIVE = 3 };
+typedef unsigned upl_size_t;
+struct vnop_pageout_args {
+	vnode_t a_vp;
+	void *a_pl;
+	int a_flags, a_pl_offset, a_f_offset, a_size;
+};
+static unsigned aborts, blocks, submitted;
+static bool privileged, blocked;
+static int map_error;
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#define hakios_vm_privileged() privileged
+#define lck_rw_try_lock(lock,type) (!blocked)
+#define rw_hold_begin(m,s) ((void)0)
+#define rw_begin(m) ((void)0)
+#define rw_unlock(m) ((void)0)
+#define rw_changed(m,e,s) (e)
+#define map_put(m,n,b,p,len) (blocks += (len))
+static int apfs_fs_map(int *v, uint64_t id, uint64_t first, uint64_t want, bool alloc, uint64_t *p, uint64_t *run)
+{
+	assert(v == &m.rm_v && !id && !first && alloc && want);
+	*p = 123;
+	*run = want;
+	return map_error;
+}
+static void ubc_upl_abort_range(void *pl, int off, unsigned n, int flags)
+{
+	assert(pl == &m && !off && n == 16384 && flags == UPL_ABORT_FREE_ON_EMPTY);
+	aborts++;
+}
+static int cluster_pageout(int vp, void *pl, int off, int pos, int n, off_t eof, int flags)
+{
+	assert(vp == 1 && pl == &m && !off && !pos && n == 16384 && eof == size && !flags);
+	submitted++;
+	return 0;
+}
+C
+sed -n '/^apfs_rw_pageout(/,/^}/p' "$src" | sed '/^apfs_rw_pageout(/i static int'
+cat <<'C'
+static void check_pageout(void)
+{
+	struct vnop_pageout_args ap = {1, &m, 0, 0, 0, 16384};
+	assert(m.rm_push_log);
+	privileged = blocked = true;
+	assert(apfs_rw_pageout(&ap) == EAGAIN && aborts == 1 && !submitted && !blocks);
+	ap.a_flags = UPL_NOCOMMIT;
+	assert(apfs_rw_pageout(&ap) == EAGAIN && aborts == 1 && !submitted && m.rm_pageout_busy == 2);
+	ap.a_flags = 0;
+	blocked = false;
+	map_error = ENOSPC;
+	assert(apfs_rw_pageout(&ap) == ENOSPC && aborts == 2 && !blocks && !submitted);
+	map_error = 0;
+	assert(!apfs_rw_pageout(&ap) && blocks == 4 && submitted == 1);
+	size = 4097;
+	assert(!apfs_rw_pageout(&ap) && blocks == 6 && submitted == 2);
+	privileged = false;
+	blocked = true;
+	assert(!apfs_rw_pageout(&ap) && blocks == 6 && submitted == 3 && m.rm_pageout_busy == 2);
 }
 static void *caller(void *arg)
 {
@@ -314,6 +378,7 @@ int main(void)
 	m.rm_group.window_us = 1000;
 	assert(sync_ioctl(F_BARRIERFSYNC, 2) == EIO && io == 35);
 	check_walk();
+	check_pageout();
 	waves(0);
 	waves(2);
 	puts("apfs_group_test: ok");
