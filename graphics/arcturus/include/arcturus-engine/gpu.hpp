@@ -125,6 +125,8 @@ public:
     // the buffer's memory in this process (the driver's client memory of the type that is the handle); nullptr if not
     virtual void* map(uint32_t handle, uint64_t size) = 0;
     virtual void unmap(uint32_t handle, void* address) = 0;
+    // A transport that cannot confirm removal must leave the mapping alone.
+    virtual bool unmapChecked(uint32_t, void*) { return false; }
     // now, in nanoseconds of the clock the driver's deadlines are in (mach_continuous_time on the phone)
     virtual int64_t nowNs() = 0;
     // the processor's cached copies of this process's ordinary memory given up: the GPU, which writes past the cache, has
@@ -150,7 +152,7 @@ public:
     uint32_t handle() const { return handle_; }
     uint64_t size() const { return size_; }
     uint64_t gpuAddress() const { return iova_; }
-    void* cpu() const { return cpu_; }      // write-combined: write it in order, read it rarely
+    void* cpu() const { return cpu_.load(std::memory_order_acquire); }      // write-combined: write it in order, read it rarely
     bool sameDevice(const Bo& other) const { return &gpu_ == &other.gpu_; }
     bool readOnlyHost() const { return host_ && (flags_ & kBoGpuReadOnly); }
     bool protectedScanout() const { return protectedScanout_; }
@@ -163,13 +165,18 @@ public:
 
 private:
     friend class Gpu;
+    friend class Texture;
+    // All texture views share this state. Exclusion survives the last view.
+    enum class Rename : uint8_t { Fresh, Preparing, Ready, Excluded };
+    std::atomic<Rename> rename_{Rename::Fresh};
+    bool unmapForRename();
     Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu, uint32_t flags = 0)
         : gpu_(gpu), handle_(handle), size_(size), iova_(iova), cpu_(cpu), flags_(flags) {}
     Gpu& gpu_;
     uint32_t handle_;
     uint64_t size_;
     uint64_t iova_;
-    void* cpu_;
+    std::atomic<void*> cpu_;
     uint32_t flags_ = 0;
     bool protectedScanout_ = false;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown / pooled)
@@ -245,7 +252,7 @@ public:
     // what the kernel said of pages it cannot wire.
     std::unique_ptr<Bo> hostBo(void* address, uint64_t size, int* error, bool allowUpload = false);
     // after a submission that wrote BO, host memory: what the processor still holds of it is old
-    void written(const Bo& bo) { if (bo.host_) t_->forget(bo.cpu_, bo.size_); }
+    void written(const Bo& bo) { if (bo.host_) t_->forget(bo.cpu(), bo.size_); }
     // a Bo whose handle another Bo already owns (surfaceBo's second answer for a surface): its mapping undone, the
     // handle left open for the owner to close
     void disown(std::unique_ptr<Bo> bo);

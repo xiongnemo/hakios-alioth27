@@ -804,6 +804,7 @@ struct hm_host_texture {
 	arcturus_engine_texture *_uploadWritable; /* only for that view, shared with the buffer's private copy */
 	MTLTextureUsage _usage;             /* what arcturus-engine was given: ShaderRead, ShaderWrite, or both */
 	MTLResourceOptions _askedOptions;   /* the descriptor's, for -unfilteredResourceOptions; what was GIVEN is shared memory */
+	BOOL _unmappedMask;
 	BOOL _memoryless;                   /* asked for with MTLStorageModeMemoryless: nothing of it is kept past a pass */
 	BOOL _poolable;                     /* ... and made by arcturus_engine_texture_new_levels: its memory goes to hm_memoryless_give */
 	unsigned _shape[5];                 /* ... its type, format, width, height and levels there */
@@ -870,6 +871,7 @@ static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N:
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)hakiosMemoryless;         /* asked for with MTLStorageModeMemoryless */
 - (BOOL)hakiosApplySwizzle:(MTLTextureSwizzleChannels)swizzle;
+- (void)hakiosPrepareMask;
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
 - (void)hakiosAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
 @end
@@ -2234,6 +2236,9 @@ hm_cube_faces(MTLTextureDescriptor *descriptor)
 	return (unsigned)count * 6;
 }
 
+/* The heap methods implement even placement by calling back into the
+ * device allocator. They may not grant private mask ownership. */
+static __thread unsigned hm_heap_texture;
 @implementation ArcturusHeap
 /* MPS asks a heap Apple's SPI (-protectionOptions first, which raised and took mediaserverd down once heaps were sized
  * and made): what MTLHeapSPI declares is answered or named by the forwarding below, never an unrecognized selector */
@@ -2297,7 +2302,12 @@ HM_REFUSES_OUT_LOUD
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	return [self hakiosCounted:[_device newTextureWithDescriptor:descriptor]];
+	hm_heap_texture++;
+	@try {
+		return [self hakiosCounted:[_device newTextureWithDescriptor:descriptor]];
+	} @finally {
+		hm_heap_texture--;
+	}
 }
 /* a resource at an offset of a placement heap: its own allocation, refused (nil) only where it would not fit the heap there */
 - (id)hakiosPlaced:(id)resource offset:(NSUInteger)offset
@@ -2322,7 +2332,12 @@ HM_REFUSES_OUT_LOUD
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
 {
-	return [self hakiosPlaced:[_device newTextureWithDescriptor:descriptor] offset:offset];
+	hm_heap_texture++;
+	@try {
+		return [self hakiosPlaced:[_device newTextureWithDescriptor:descriptor] offset:offset];
+	} @finally {
+		hm_heap_texture--;
+	}
 }
 /* acceleration structures belong to ray tracing, which this GPU's path does not have (the device has none either) */
 - (id)newAccelerationStructureWithSize:(NSUInteger)size { (void)size; return [self hakiosNoRayTracing]; }
@@ -3783,6 +3798,7 @@ hm_color_fb_path(const char *arg, const char *name)
 }
 
 static bool hm_gmem_prefix;
+static bool hm_merge_rename;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_part, hm_cover_probe, hm_split_probe;
 static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single, hm_gmem_split;
@@ -4773,6 +4789,8 @@ hm_device_policy(uint32_t chip)
 		const char *mine = strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
 		hm_pass_merge = mine != NULL && strstr(mine, "metal_merge=") != NULL ? hm_metal_opt_in(chip, name, mine, "metal_merge") :
 		    hm_metal_opt_in(chip, name, args, "metal_merge");
+		hm_merge_rename = hm_pass_merge && hm_rename_requested(chip, name, mine ? mine : args);
+		if (hm_merge_rename) hm_print("metal-merge: private mask versions enabled for %s\n", name);
 		if (hm_pass_merge) hm_print("metal-merge: passes into the same attachments joined in %s\n", name);
 		const bool alone = hm_vendor_way(chip, name, args, mine, "metal_frag_coord");
 		const bool nowait = hm_vendor_way(chip, name, args, mine, "metal_tile_nowait");
@@ -7295,6 +7313,11 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 		[made release];
 		return nil;
 	}
+	if (hm_merge_rename && !remap && !hm_heap_texture && [descriptor storageMode] == MTLStorageModePrivate &&
+	    [descriptor pixelFormat] == MTLPixelFormatRGBA16Float && [descriptor textureType] == MTLTextureType2D &&
+	    [descriptor sampleCount] == 1 && [descriptor mipmapLevelCount] == 1 && [descriptor depth] == 1 &&
+	    [descriptor arrayLength] == 1 && [descriptor width] <= 448 && [descriptor height] <= 448 &&
+	    [descriptor usage] == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead)) [made hakiosPrepareMask];
 	if (!remap && memoryless && made != nil) [made hakiosKeepMemoryAs:shape];
 	return made;
 }
@@ -8146,6 +8169,10 @@ HM_REFUSES_OUT_LOUD
 
 @implementation ArcturusTexture
 
+- (void)hakiosPrepareMask
+{
+	_unmappedMask = arcturus_engine_texture_prepare_rename(_texture);
+}
 - (BOOL)hakiosMemoryless { return _memoryless; }
 
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape
@@ -8268,9 +8295,9 @@ HM_REFUSES_OUT_LOUD
 /* --- <MTLResource>: one kind of memory, described as what it is (the buffer says the same) --- */
 
 - (id)device                                { return _device; }
-- (MTLStorageMode)storageMode               { return MTLStorageModeShared; }
+- (MTLStorageMode)storageMode               { return _unmappedMask ? MTLStorageModePrivate : MTLStorageModeShared; }
 - (MTLCPUCacheMode)cpuCacheMode             { return !_uploadOwner && arcturus_engine_texture_is_host(_texture) ? MTLCPUCacheModeDefaultCache : MTLCPUCacheModeWriteCombined; }
-- (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | ((MTLResourceOptions)[self cpuCacheMode] << MTLResourceCPUCacheModeShift); }
+- (MTLResourceOptions)resourceOptions       { return (_unmappedMask ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared) | ((MTLResourceOptions)[self cpuCacheMode] << MTLResourceCPUCacheModeShift); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
 - (id)heap                                  { return nil; }
 - (NSUInteger)heapOffset                    { return 0; }
@@ -8637,6 +8664,9 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		if (own != NULL) arcturus_engine_texture_free(own);
 		return nil;
 	}
+	/* A full-range identity view bypasses Texture::adopt. Its descriptor
+	 * aliases the original storage for the rest of this BO's lifetime. */
+	if (_unmappedMask) arcturus_engine_texture_exclude_rename(storage);
 	view->_parent = [self retain];
 	view->_device = [_device retain];
 	view->_texture = own != NULL ? own : storage;
@@ -8647,6 +8677,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	view->_usage = _usage;
 	view->_askedOptions = _askedOptions;
 	view->_memoryless = _memoryless;
+	view->_unmappedMask = _unmappedMask;
 	view->_allowGPUOptimizedContents = _allowGPUOptimizedContents;
 	view->_uniqueIdentifier = hm_next_resource_id();
 	if (_iosurface != NULL) {
@@ -9666,6 +9697,7 @@ hm_touch_lat_on(void)
 		const unsigned bits = hm_gmem_off() | (hm_statics_on() ? 0u : 1u << 26) | (hm_canary_on() ? 1u << 27 : 0u);
 		arcturus_engine_cb_set_gmem_off(_cb, bits);
 		if (hm_pass_merge) arcturus_engine_cb_set_pass_merge(_cb, 1);
+		if (hm_merge_rename) arcturus_engine_cb_set_merge_rename(_cb, 1);
 		if (hm_gmem_prefix) {
 			const bool active = gmem && (bits & ~(1u << 26)) == (512u | 128u);
 			static dispatch_once_t reportPrefix;
@@ -10689,6 +10721,21 @@ hm_merge_note(arcturus_engine_cb *cb)
 {
 	static unsigned long long joined;
 	const unsigned n = arcturus_engine_cb_merged_passes(cb);
+	arcturus_merge_stats m;
+	if (arcturus_engine_cb_merge_stats(cb, &m)) {
+		static unsigned said;
+		const unsigned seq = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
+		if (m.boundaries >= 8 || seq <= 4 || (seq & (seq - 1)) == 0) {
+			const unsigned q = arcturus_engine_cb_fence(cb);
+			hm_print("metal-merge: q=%u n=%u sys=%u dual=%u promote=%u join=%u war=%u raw=%u waw=%u "
+			    "side=%u action=%u block=%u c1=%u c2=%u other=%u ssbo=%u!\n",
+			    q, m.boundaries, m.sys, m.dual, m.promoted, m.joined, m.war, m.raw, m.waw,
+			    m.side, m.action, m.blocked, m.aux1, m.aux2, m.other, m.ssbo);
+			if (hm_merge_rename)
+				hm_print("metal-merge: q=%u rename=%u ineligible=%u untracked=%u external=%u decline=%u pool=%u!\n",
+				    q, m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool);
+		}
+	}
 
 	if (n != 0) {
 		const unsigned long long was = __atomic_fetch_add(&joined, n, __ATOMIC_RELAXED), is = was + n;

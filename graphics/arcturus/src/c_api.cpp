@@ -1310,6 +1310,14 @@ uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture* t) { retur
 uint64_t arcturus_engine_sampler_resource_id(arcturus_engine_sampler* s) { return s->sampler.id; }
 
 void arcturus_engine_texture_free(arcturus_engine_texture* t) { delete t; }
+bool arcturus_engine_texture_prepare_rename(arcturus_engine_texture* t) {
+    return t && t->texture && t->texture->prepareRename();
+}
+
+void arcturus_engine_texture_exclude_rename(arcturus_engine_texture* t) {
+    if (t && t->texture) t->texture->excludeRename();
+}
+
 void arcturus_engine_texture_set_gpu_only(arcturus_engine_texture* t, int on) { t->texture->buffer()->setGpuOnly(on != 0); }
 void* arcturus_engine_texture_contents(arcturus_engine_texture* t) { return t->texture->contents(); }
 uint64_t arcturus_engine_texture_bytes_per_row(arcturus_engine_texture* t) { return t->texture->bytesPerRow(); }
@@ -1841,6 +1849,11 @@ void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemSingle(on != 0); });
     cb->cb->setGmemSingle(on != 0);
 }
+void arcturus_engine_cb_set_merge_rename(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setMergeRename(on != 0); });
+    cb->cb->setMergeRename(on != 0);
+}
+
 void arcturus_engine_cb_set_pass_merge(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setPassMerge(on != 0); });
     cb->cb->setPassMerge(on != 0);
@@ -1960,6 +1973,16 @@ bool arcturus_engine_cb_split_result(arcturus_engine_cb* cb, arcturus_split_resu
 unsigned arcturus_engine_cb_merged_passes(arcturus_engine_cb* cb) {
     syncOne(cb);
     return cb->cb->counts().mergedPasses;
+}
+
+bool arcturus_engine_cb_merge_stats(arcturus_engine_cb* cb, arcturus_merge_stats* out) {
+    if (!cb || !out) return false;
+    syncOne(cb);
+    const auto& m = cb->cb->mergeStats();
+    *out = {m.boundaries, m.sys, m.dual, m.promoted, m.joined, m.war, m.raw, m.waw,
+            m.side, m.action, m.blocked, m.aux1, m.aux2, m.other, m.ssbo,
+            m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool};
+    return m.boundaries != 0;
 }
 
 void arcturus_engine_cb_gmem_counts(arcturus_engine_cb* cb, unsigned* passes, unsigned* tiles) {

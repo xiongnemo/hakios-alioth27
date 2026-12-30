@@ -8142,6 +8142,120 @@ TEST(a_pass_left_open_takes_the_next_draws_into_its_target) {
     }
 }
 
+// Twenty small producers and a common three-colour target. Rewriting a sampled
+// allocation (including a second owner of the very same texture) ends the run.
+TEST(merge_twenty_buttons_obeys_the_versions_of_the_mask) {
+    constexpr unsigned W = 1080, H = 2400;
+    constexpr uint32_t usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    enum Mode { separate, reused, pairs, disabled, limited, otherAux, otherAux1, otherAction, readScreen, viaBuffer, viaIndex, renamed, alternating, excluded, loadOnly, held, fullPool, viaAlias, ubwc, captured, viewed };
+    for (Mode mode : {separate, reused, pairs, disabled, limited, otherAux, otherAux1, otherAction, readScreen, viaBuffer, viaIndex, renamed, alternating, excluded, loadOnly, held, fullPool, viaAlias, ubwc, captured, viewed}) {
+        Rig r;
+        auto a = target(r, W, H, usage, PixelFormat::kBGRA8Unorm);
+        auto b = target(r, W, H, usage, PixelFormat::kRGBA16Float);
+        auto c = target(r, W, H, usage, PixelFormat::kR32Float);
+        auto aux = mode == otherAux ? target(r, W, H, usage, PixelFormat::kR32Float) : nullptr;
+        auto aux1 = mode == otherAux1 ? target(r, W, H, usage, PixelFormat::kRGBA16Float) : nullptr;
+        RenderPass big, small;
+        big.color0 = a.get();
+        big.more[0].texture = b.get();
+        big.more[1].texture = c.get();
+        small.load = LoadAction::kClear;
+        std::vector<std::shared_ptr<Texture>> masks;
+        for (unsigned i = 0; i < (mode == pairs || mode == alternating ? 2u : mode == reused || mode >= renamed ? 1u : 20u); ++i)
+            masks.push_back(target(r, 320, 320, usage, PixelFormat::kRGBA16Float));
+        if (mode == ubwc) {
+            TextureDesc desc = masks.front()->desc();
+            desc.compressed = true;
+            std::string why;
+            auto t = Texture::make(*r.gpu, desc, &why);
+            if (!t) continue;  // requires Mesa
+            masks[0] = t;
+        }
+        if (mode >= renamed) for (const auto& mask : masks) {
+            CHECK(mask->prepareRename());
+            CHECK(mask->renameable());
+            CHECK(!mask->buffer()->contents());
+        }
+        if (mode == viewed) {
+            std::string why;
+            auto view = Texture::view(masks[0], PixelFormat::kRGBA16Float, TextureType::k2D, 0, 1, 0, 1, &why);
+            CHECK(view);
+            view.reset();
+            CHECK(!masks[0]->renameable());
+        }
+        if (mode == excluded) masks[0]->excludeRename();
+        if (mode == loadOnly) small.load = LoadAction::kLoad;
+        const auto original = masks.front()->gpuAddress();
+        const auto external = mode == held ? masks.front()->buffer() : nullptr;
+        const auto otherRecorder = mode == captured ? masks.front() : nullptr;
+        auto cb = r.queue->commandBuffer();
+        cb->setMergeRename(mode >= renamed || mode == reused);
+        const unsigned n = mode == fullPool ? 34 : 20;
+        cb->setGmemMinDraws(32);
+        cb->setGmemTuned(true);
+        cb->setGmemOff(0x04000200u);
+        cb->setGmemNative(true);
+        cb->setPassMerge(mode != disabled);
+        if (mode == limited) cb->setGmemMaxTiles(12);
+        const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "button_fetch"};
+        const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "button_write"};
+        Sampler sampler = nearestClamp();
+        for (unsigned i = 0; i < n; ++i) {
+            small.color0 = masks[i % masks.size()].get();
+            if (mode == renamed) cb->keepAlive(masks.front());  // C API retains the attachment
+            Bindings reads;
+            reads.textures = {a.get()};
+            reads.samplers = {&sampler};
+            CHECK(cb->draw(mode == readScreen ? texProgram() : flatProgram(), small, wholeDraw(3, 320, 320), {},
+                           mode == readScreen ? reads : Bindings{}));
+            reads.textures = {small.color0};
+            if (mode == otherAux1) big.more[0].texture = i % 2 ? aux1.get() : b.get();
+            if (mode == otherAux) big.more[1].texture = i % 2 ? aux.get() : c.get();
+            if (mode == otherAction) big.more[0].store = i % 2 ? StoreAction::kDontCare : StoreAction::kStore;
+            Bindings vs;
+            if (mode == viaAlias) vs.buffers.push_back({masks[0]->buffer().get(), 0});
+            if (mode == viaBuffer) vs.buffers.push_back({masks[(i + 1) % 20]->buffer().get(), 0});
+            Draw d = wholeDraw(6, W, H);
+            if (mode == viaIndex) d.indexBuffer = masks[(i + 1) % 20]->buffer().get();
+            d.scissor = {40 + i % 4 * 250, 100 + (i % 20) / 4 * 420, 240, 240};
+            for (unsigned j = 0; j < 10; ++j)
+                CHECK(cb->draw(j == 0 ? texProgram() : j < 5 ? mrt : fb, big, d, vs, j == 0 ? reads : Bindings{}));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        if (r.fake->stats().faults) std::printf("button %u %s\n", unsigned(mode), r.fake->stats().lastFault.c_str());
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const unsigned want = mode == fullPool ? 32 :
+            mode == separate || mode == renamed || mode == alternating || mode == ubwc ? 19 : mode == pairs ? 10 : 0;
+        CHECK_EQ(masks.front()->gpuAddress(), original);
+        CHECK_EQ(cb->mergeStats().renamed, mode == alternating ? 18u : mode >= renamed ? want : 0u);
+        if (mode == fullPool) CHECK_EQ(cb->mergeStats().pool, 1u);
+        if (mode == held || mode == captured) CHECK_EQ(cb->mergeStats().external, 19u);
+        if (mode == excluded || mode == viewed || mode == reused || mode == loadOnly) CHECK_EQ(cb->mergeStats().ineligible, 19u);
+        if (mode == viaAlias) CHECK_EQ(cb->mergeStats().untracked, 19u);
+        if (cb->counts().mergedPasses != want) {
+            auto m = cb->mergeStats();
+            std::printf("mode %d joined %u war %u ineligible %u untracked %u external %u declined %u pool %u\n",
+                     int(mode), m.joined, m.war, m.ineligible, m.untracked, m.external, m.declined, m.pool);
+        }
+        CHECK_EQ(cb->counts().mergedPasses, want);
+        CHECK_EQ(cb->counts().passes, 2 * n - want);
+        CHECK_EQ(cb->counts().draws, 11 * n);
+        const auto& stats = cb->mergeStats();
+        CHECK_EQ(stats.boundaries, mode == disabled ? 0u : n - 1);
+        CHECK_EQ(stats.joined, want);
+        if (mode == separate) CHECK_EQ(stats.promoted, 1u);
+        if (mode == limited) CHECK_EQ(stats.sys, 19u);
+        if (mode == reused || mode == viaBuffer || mode == viaIndex) CHECK_EQ(stats.war, 19u);
+        if (mode == pairs) CHECK_EQ(stats.war, 9u);
+        if (mode == readScreen) CHECK_EQ(stats.raw, 19u);
+        if (mode == otherAux) CHECK_EQ(stats.aux2, 19u);
+        if (mode == otherAux1) CHECK_EQ(stats.aux1, 19u);
+        if (mode == otherAction) CHECK_EQ(stats.action, 19u);
+    }
+}
+
 // A pass's fetching draws weigh 9 against the bar (gmemWeight): CoreAnimation's path pass with path_blit cut to its mask,
 // 47 draws of which 12 fetch, is GMEM under the phone's bar of 56 -- 35 plain draws are not, and nor are the 47 with the
 // weighting off (metal_gmem_off=512)

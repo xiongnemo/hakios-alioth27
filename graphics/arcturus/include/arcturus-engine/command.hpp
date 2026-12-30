@@ -242,6 +242,16 @@ public:
                     uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0, coverLoads = 0, coverPlates = 0, coverHidden = 0; };   // rectangles examined, known, full, draws and load events omitted
    // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     const Counts& counts() const { return counts_; }
+    // Per command buffer. Route and hazard counts can overlap (a dual
+    // pass can also have a source that the next producer would overwrite).
+    struct MergeStats {
+        uint32_t boundaries = 0, sys = 0, dual = 0, promoted = 0, joined = 0;
+        uint32_t war = 0, raw = 0, waw = 0, side = 0, action = 0, blocked = 0;
+        uint32_t aux1 = 0, aux2 = 0, other = 0, ssbo = 0;
+        uint32_t renamed = 0, ineligible = 0, untracked = 0, external = 0, declined = 0, pool = 0;
+    };
+    void setMergeRename(bool on) { mergeRename_ = on; }
+    const MergeStats& mergeStats() const { return merge_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
     // of each pass and after its tail -- whose wait for idle makes the end the end -- for the first kMaxProfiled passes:
     // what each costs, beside what it was (a draw pass with its target's size and its draws, a copy, a clear, a
@@ -758,6 +768,9 @@ private:
         // (setPassMerge) left open once while other passes were recorded, and how many; the memory its draws read; its
         // attachments, held until it is written out: its encoder may be gone by then
         bool parked = false;
+        size_t producerStart = 0;
+        bool maskCandidate = false;
+        bool button = false;       // eligible native MRT target, independent of its eventual route
         bool pinned = false;       // (it has a query, an indirect draw or patches: never left open)
         uint32_t passed = 0;
         std::vector<std::pair<const Buffer*, uint32_t>> reads;
@@ -853,9 +866,25 @@ private:
     // that their order matters. PARK: OPEN_ becomes it, unless it cannot wait.
     static constexpr uint32_t kMostPassed = 6;
     bool passMerge_ = false;
+    MergeStats merge_;
+    bool mergeRename_ = false;
+    struct MaskVersion {
+        std::shared_ptr<const Texture> source;
+        size_t begin, end;
+        std::vector<uint8_t*> slots;
+    };
+    struct MaskMove {
+        std::shared_ptr<Texture> temp;
+        size_t version;
+        size_t pos[4];
+    };
+    std::vector<MaskVersion> versions_;
+    void maskReads(const Program&, const Draw&, const Bindings&, const Bindings&, uint8_t*);
+    bool planMove(const Texture&, MaskMove&);
+    void moveMask(OpenPass&, MaskMove&);
     std::unique_ptr<OpenPass> parked_;
-    static bool meets(const OpenPass& p, const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs);
-    bool park(const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs);
+    bool meets(const OpenPass& p, const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs, bool* maskWar = nullptr);
+    bool park(const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs, MaskMove& move);
     void useAttachments(const RenderPass& pass);
     std::unique_ptr<OpenPass> open_;
     // A piece of a larger buffer, for a draw's or a dispatch's table and a program's words. A buffer of its own for each
@@ -1065,6 +1094,9 @@ private:
     std::shared_ptr<Buffer> vsc_;     // (under lock_) vscBuffer's
     // (under poolLock_, a lock of its own: a command buffer gives its stamps back as it is destroyed, which can be under
     // lock_ -- the queue letting go of the last one in flight -- and lock_ there was the window server hung at boot)
+    std::mutex maskLock_;
+    std::vector<std::shared_ptr<Texture>> masks_;
+    std::shared_ptr<Texture> takeMask(const Texture& source);
     std::mutex poolLock_;
     std::unordered_map<uint64_t, std::vector<std::shared_ptr<Buffer>>> freeBuffers_;   // by size: giveSlabs', giveBuffer's
     uint64_t freeBytes_ = 0;
