@@ -13,6 +13,7 @@ namespace arcturus::engine::cover {
 struct Rect {
     uint64_t pixels = 0;
     bool known = false, full = false;
+    float box[4] = {};   // left, top, right, bottom in the target's pixels, not cut by the scissor
 };
 
 // Why a draw did not qualify, counted over the process ("frP: cover why"): 1-31 it has an effect that must stay or stands
@@ -29,8 +30,12 @@ struct Sample {
     uint32_t clip[4] = {};
 };
 inline Sample samples[64];
+// (PROBING: a draw looked at for the log alone, CommandBuffer::noteShape, counts nowhere and leaves its reason in LAST)
+inline thread_local bool probing = false;
+inline thread_local unsigned last = 0;
 inline bool no(unsigned code) {
-    why[code].fetch_add(1, std::memory_order_relaxed);
+    last = code;
+    if (!probing) why[code].fetch_add(1, std::memory_order_relaxed);
     return false;
 }
 
@@ -156,6 +161,7 @@ inline Rect measure(const CoverGeometry& v) {
     struct Vertex { float raw[4]; double x, y, w; } corners[6] = {};
     const auto fails = [&](unsigned code) {
         no(code);
+        if (probing) return Rect{};
         uint32_t free = 0;
         Sample& s = samples[code];
         if (s.state.compare_exchange_strong(free, 1, std::memory_order_relaxed)) {
@@ -236,7 +242,7 @@ inline Rect measure(const CoverGeometry& v) {
     bool full = !clip[0] && !clip[1] && clip[2]+1 == v.width && clip[3]+1 == v.height &&
                 left < 0.25 && top < 0.25 && right > v.width - 0.25 && bottom > v.height - 0.25;
     if (!full) fails(0);
-    return {uint64_t(std::ceil(w) * std::ceil(h)), true, full};
+    return {uint64_t(std::ceil(w) * std::ceil(h)), true, full, {float(left), float(top), float(right), float(bottom)}};
 }
 
 inline Rect project(const Program& p, const RenderPass& pass, const Draw& d, const Bindings& vs, const std::vector<BoUse>& uses) {

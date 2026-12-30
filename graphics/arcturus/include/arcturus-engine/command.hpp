@@ -314,6 +314,16 @@ public:
             uint16_t singleOK = 0, halfOutput = 0;
         } passes[kMaxProfiled];
         bool overflow = false;
+        // What the first sixteen draws of a screen-size pass cover, for the log (noteShape; with metal_cover alone).
+        // BOX is the first two triangles', of QUADS pairs of them; CODE why it could not be read (cover::why).
+        struct Shape {
+            uint16_t pass = 0, draw = 0, quads = 0, code = 0;
+            char flags[8] = {}, name[24] = {};
+            float box[4] = {};
+            bool known = false;
+            CoverGeometry from;
+        };
+        std::vector<Shape> shapes;
         // First occurrence as the first sampled fragment input, pass index + 1.
         unsigned firstSample(unsigned p) const {
             if (p >= kMaxProfiled || !passes[p].firstDraws) return 0;
@@ -558,6 +568,7 @@ private:
         std::vector<pm4::Packet> loads;
     };
     std::vector<LateCover> late_;
+    void noteShape(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vs);
     LateCover* noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base);
     bool gmemPrefix_ = false;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;

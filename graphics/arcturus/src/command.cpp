@@ -1191,6 +1191,24 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                      unsigned(m.firstDraws), unsigned(m.otherDraws));
             emit(line);
         }
+        if (t[2*i+1] - t[2*i] < 19200u / 2) continue;   // (half a millisecond)
+        size_t used = 0;
+        unsigned held = 0;
+        const auto flush = [&] {
+            if (held != 0) emit(line);
+            held = 0;
+            used = 0;
+        };
+        for (const SubmitCost::Shape& s : cost_->shapes) {
+            if (s.pass != i) continue;
+            if (held == 0) used = size_t(snprintf(line, sizeof(line), "frP: rects q=%u p=%zu", fence_, i));
+            char what[40];
+            if (s.known) snprintf(what, sizeof(what), "%.0f,%.0f-%.0f,%.0f", s.box[0], s.box[1], s.box[2], s.box[3]);
+            else snprintf(what, sizeof(what), "why%u", unsigned(s.code));
+            used += size_t(snprintf(line + used, sizeof(line) - used, " %u:%s*%u/%s/%s", unsigned(s.draw), what, unsigned(s.quads), s.flags, s.name));
+            if (++held == 4) flush();
+        }
+        flush();
     }
     return true;
 }

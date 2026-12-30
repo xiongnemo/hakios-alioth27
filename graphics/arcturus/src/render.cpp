@@ -4829,6 +4829,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // depth test, etc. prevent eliminating any draw. Do not infer
         // colour writes from this footprint.
         if (!render::writesDeviceBuffers(program)) rect = cover::project(program, pass, d, *vsb, uses_);
+        if (cost_) noteShape(program, pass, d, *vsb);
         open_->known += rect.known;
         open_->full += rect.full;
         if (pass.depth || pass.stencil) open_->veto |= 1;
@@ -5594,7 +5595,47 @@ CommandBuffer::LateCover* CommandBuffer::noteCovers(const pm4::Stream& words, si
     return &late_.back();
 }
 
+// (metal_cover with metal_frame_map) what a draw of a screen-size pass covers, read at the submit as dropCovered reads it
+void CommandBuffer::noteShape(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vs) {
+    if (open_->draws >= 16 || pass.color0 == nullptr || pass.color0->width() != 1080 || pass.color0->height() != 2400 ||
+        open_->tuneIdx >= kMaxProfiled) return;
+    SubmitCost::Shape s;
+    s.pass = uint16_t(open_->tuneIdx);
+    s.draw = uint16_t(open_->draws);
+    s.quads = uint16_t(std::min(d.vertexCount / 6, 9999u));
+    unsigned n = 0;
+    if (program.blend.enabled) s.flags[n++] = 'b';
+    if (program.fs.fbRead) s.flags[n++] = 'f';
+    if (program.fs.k.numTextureSlots) s.flags[n++] = 't';
+    if (program.fs.cover.rgba) s.flags[n++] = 'w';
+    if (program.fs.numColorOutputs > 1) s.flags[n++] = 'm';
+    if (program.blend.writeMask != 15) s.flags[n++] = 'k';
+    if (program.name) snprintf(s.name, sizeof(s.name), "%s", program.name);
+    cover::probing = true;
+    s.known = cover::describe(program, pass, d, vs, uses_, true, &s.from);
+    cover::probing = false;
+    if (!s.known) s.code = uint16_t(cover::last);
+    cost_->shapes.push_back(s);
+}
+
 void CommandBuffer::dropCovered() {
+    for (size_t i = 0; cost_ && i < cost_->shapes.size(); ++i) {
+        SubmitCost::Shape& s = cost_->shapes[i];
+        const CoverGeometry& g = s.from;
+        if (!s.known) continue;
+        if (g.vertices->gpuWritten() || (g.matrix && g.matrix->gpuWritten()) || (g.indices && g.indices->gpuWritten())) {
+            s.known = false;
+            s.code = 64;
+            continue;
+        }
+        cover::probing = true;
+        const cover::Rect r = cover::measure(g);
+        cover::probing = false;
+        s.known = r.known;
+        if (!r.known) s.code = uint16_t(cover::last);
+        std::memcpy(s.box, r.box, sizeof s.box);
+        s.from = {};
+    }
     for (LateCover& late : late_) {
         for (size_t k = late.covers.size(); k-- > 0;) {
             const auto& [draws, g] = late.covers[k];
