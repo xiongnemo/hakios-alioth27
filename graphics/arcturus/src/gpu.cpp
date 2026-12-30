@@ -31,6 +31,22 @@ int Gpu::param(uint32_t which, uint64_t* value) {
     return e;
 }
 
+// Null means proven disjoint. An older kernel or a partial reply is
+// inconclusive, even if the second handle happens to equal the reply tag.
+const char* Bo::checkPages(const Bo& peer) const {
+    if (!sameDevice(peer) || !handle_ || !peer.handle_ || peer.handle_ == kDisjointReply) return "unknown";
+    MsmGemInfo i{handle_, kInfoDisjoint, peer.handle_, 0, 0};
+    if (gpu_.transport().call(kGemInfo, &i, sizeof(i)) != 0) return "unproved";
+    return i.value == kDisjointReply ? nullptr : i.value == 0 ? "page-alias" : "unknown";
+}
+
+const char* Bo::surfaceKind() const {
+    if (protectedScanout_) return "scanout";
+    MsmGemInfo i{handle_, kInfoScanout, 0, 0, 0};
+    if (gpu_.transport().call(kGemInfo, &i, sizeof(i)) != 0) return "surface-unknown";
+    return i.value ? "scanout" : "iosurface";
+}
+
 uint32_t Gpu::chipId() {
     uint64_t v = 0;
     return param(kParamChipId, &v) == 0 ? uint32_t(v) : 0;
@@ -134,6 +150,7 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     // Never request a CPU mapping, even for a layout tag we cannot use.
     void* cpu = (shotWorker_ || (s.planes & kHakiosScanoutUbwc)) ? nullptr : t_->map(s.handle, s.size);
     std::unique_ptr<Bo> bo(new Bo(*this, s.handle, s.size, info.value, cpu));
+    bo->surfaceId_ = surfaceId;
     bo->protectedScanout_ = (s.planes & kHakiosScanoutUbwc) != 0;
     return bo;
 }

@@ -226,6 +226,9 @@ public:
     void resume();
     // what each binning pass leaves in every pipe's VSC_STATE (a bit for each bin a primitive reaches; nothing is
     // rasterized here, so the fake does not work it out): every bin by default, 0 for a pass that reaches none
+    // Two distinct handles, CPU mappings and IOVAs can denote one page.
+    void aliasPages(uint32_t a, uint32_t b) { aliasA_ = a; aliasB_ = b; }
+    void setPageChecks(bool on) { pageChecks_ = on; }
     void setVscVisible(uint32_t bits) { vscVisible_ = bits; }
     // the draws of a tile left out as the hardware leaves out those a tile's visibility stream does not have: the Nth
     // draw of each tile (N mod 32) is skipped when bit N of MASK is set -- neither its draw-state groups run nor the
@@ -338,6 +341,8 @@ private:
         std::vector<uint8_t> bytes;   // while no buffer is open over it
         uint32_t handle = 0;          // the open buffer's, 0 when none
     };
+    bool pageChecks_ = true;
+    uint32_t aliasA_ = 0, aliasB_ = 0;
     std::map<uint32_t, Surface> surfaces_;
     std::map<uint32_t, uint32_t> bufferSurface_;   // an open surface buffer's handle -> the surface's ID
     std::set<uint32_t> queues_;

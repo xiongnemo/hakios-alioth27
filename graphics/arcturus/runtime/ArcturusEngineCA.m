@@ -133,6 +133,29 @@ static void hm_prewarm_start(void);
 static void hm_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static int hm_print_fd = -1;    /* where hm_print writes: stderr or the console */
 
+static void
+hm_write_line(const char *line)
+{
+	/* An application's stderr is /dev/null (a launchd job's is the log); there the line goes to the console instead, as
+	 * libhakios.sb.dylib's does in the programs it is given to, so that what this plug-in says inside Maps is read too */
+	{
+		int fd = hm_print_fd;
+
+		if (fd < 0) {
+			struct stat err, null;
+
+			fd = 2;
+			if (fstat(2, &err) == 0 && stat("/dev/null", &null) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == null.st_rdev) {
+				int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+
+				if (console >= 0) fd = console;
+			}
+		}
+		hm_print_fd = fd;
+		(void)!write(fd, line, strlen(line));
+	}
+}
+
 /* To stderr, as one write: a launchd job's stderr is the console (userland/userland/mkjobs.py sets StandardErrorPath) and its
  * stdout is nowhere, so the window server's lines -- the client this plug-in is for -- reached no log while they went
  * to stdout; one write keeps two threads' lines from interleaving. Flushed every time for the same reason as before:
@@ -154,24 +177,7 @@ hm_print(const char *fmt, ...)
 		line[sizeof(line) - 2] = '\n';   /* (cut: the line still ends where a line ends) */
 	}
 	va_end(ap);
-	/* An application's stderr is /dev/null (a launchd job's is the log); there the line goes to the console instead, as
-	 * libhakios.sb.dylib's does in the programs it is given to, so that what this plug-in says inside Maps is read too */
-	{
-		int fd = hm_print_fd;
-
-		if (fd < 0) {
-			struct stat err, null;
-
-			fd = 2;
-			if (fstat(2, &err) == 0 && stat("/dev/null", &null) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == null.st_rdev) {
-				int console = open("/dev/console", O_WRONLY | O_NOCTTY);
-
-				if (console >= 0) fd = console;
-			}
-		}
-		hm_print_fd = fd;
-		(void)!write(fd, line, strlen(line));
-	}
+	hm_write_line(line);
 }
 
 /* a sentence that is true every time and says nothing new after the first */
@@ -9322,7 +9328,10 @@ hm_arena_take(id<MTLDevice> device)
 		[hm_arena_pool removeLastObject];
 	}
 	pthread_mutex_unlock(&hm_arena_lock);
-	return arena != nil ? arena : [device newBufferWithLength:HM_ARENA_BYTES options:0];
+	if (arena) return arena;
+	arena = [device newBufferWithLength:HM_ARENA_BYTES options:0];
+	if (hm_pass_merge) arcturus_engine_buffer_mark_arena([arena hakiosUploadSource]);
+	return arena;
 }
 
 static void
@@ -10728,6 +10737,16 @@ hm_merge_note(arcturus_engine_cb *cb)
 	const unsigned n = arcturus_engine_cb_merged_passes(cb);
 	arcturus_merge_stats m;
 	if (arcturus_engine_cb_merge_stats(cb, &m)) {
+		/* Exact refusal samples have their own per-command-buffer cap. No
+		 * process prefix, CPU pointer, surface name or contents in these lines. */
+		if (m.binding) {
+			const unsigned q = arcturus_engine_cb_fence(cb);
+			char detail[288], line[384];
+			for (unsigned i = 0; i < m.binding && arcturus_engine_cb_merge_detail(cb, i, detail, sizeof(detail)); ++i) {
+				snprintf(line, sizeof(line), "metal-merge: q=%u bind=%u %s!\n", q, i + 1, detail);
+				hm_write_line(line);
+			}
+		}
 		/* A heavy submission can have no recognised button boundaries.
 		 * Keep a separate budget so small producers cannot crowd it out. */
 		static unsigned heavy, ordinary;
@@ -10740,8 +10759,8 @@ hm_merge_note(arcturus_engine_cb *cb)
 			    q, m.boundaries, m.sys, m.dual, m.promoted, m.joined, m.war, m.raw, m.waw,
 			    m.side, m.action, m.blocked, m.aux1, m.aux2, m.other, m.ssbo);
 			hm_print("metal-merge: q=%u words=%u reached=%u isolated=%u shader=%u query=%u indirect=%u patch=%u "
-			    "image=%u missing=%u binding=%u unknown=%u!\n", q, m.words, m.reached, m.isolated, m.shader,
-			    m.query, m.indirect, m.patch, m.image, m.missing, m.binding, m.unknown);
+			    "image=%u missing=%u binding=%u unknown=%u proved=%u unproved=%u alias=%u!\n", q, m.words, m.reached, m.isolated, m.shader,
+			    m.query, m.indirect, m.patch, m.image, m.missing, m.binding, m.unknown, m.proved, m.unproved, m.aliases);
 			if (hm_merge_rename)
 				hm_print("metal-merge: q=%u rename=%u ineligible=%u untracked=%u external=%u decline=%u pool=%u!\n",
 				    q, m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool);

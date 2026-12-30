@@ -472,9 +472,30 @@ have their own log quota, including buffers with zero recognised boundaries.
 while `rename` counts the versions actually moved. `isolated` counts
 successful binding checks using the protected scanout's state-only CPU
 mapping. The same draw can be checked both at resume and during recording.
-Linear surfaces still conflict with host memory. The cumulative joined count
-also appears as it crosses
-powers of two. Run `ArcFetch --merge-check --args metal_merge=0` and repeat with
+The cumulative joined count also appears as it crosses powers of two.
+
+The merge check compares whole allocations on one connection. Equal handles,
+equal surface IDs, unknown or overlapping GPU ranges and CPU overlaps fail.
+For ordinary imports a different virtual address alone cannot prove separation.
+The GPU client checks both wired page sets. Only a complete, positive reply
+permits the pair. This includes linear targets with host constants and
+separately imported intermediate surfaces. Older kernels, incomplete descriptors
+and comparison limits keep the passes separate. The comparison has a 500 µs
+budget and admits up to 2,048 page fragments per side. Each command buffer
+remembers up to 192 pairs by allocation lifetime. The counts of distinct
+queries are `proved`, `unproved` and `alias`. These are independent of
+the number of refused pass boundaries.
+
+Keep `metal-merge:` for the first 24 `bind=` refusals of **each** submission
+even outside the summary quota. Read `site` (recording or resume), `end`
+(screen, producer or other), zero-based draw, `slot` (`vb/fb` buffers,
+`vt/ft` textures, index, indirect or attachment), `why` and `vs=cN`.
+Each side gives its kind, protected scanout bit and whole GPU base in hex
+plus length in decimal bytes. Only the matching kernel distinguishes linear
+scanout from other surfaces. No CPU address, physical page, application name
+or payload is included in a binding detail. Keep these diagnostics local.
+
+Run `ArcFetch --merge-check --args metal_merge=0` and repeat with
 `metal_merge=ArcFetch`. In addition to the three ordering checks this compares every
 pixel of twenty button composites and their producers. Require 19 joins with
 distinct sources when enabled, zero for a reused Load source and zero when disabled.

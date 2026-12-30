@@ -131,6 +131,7 @@ void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer *buffer);
 /* Command-private setBytes storage. A quarantined submission or an ICB
  * retaining its source prevents recycling the original allocation. */
+void arcturus_engine_buffer_mark_arena(arcturus_engine_buffer *buffer);
 int arcturus_engine_buffer_scratch_alone(const arcturus_engine_buffer *buffer);
 #define ARCTURUS_ENGINE_ARENA_BYTES (64u * 1024u)
 uint64_t arcturus_engine_buffer_gpu_address(arcturus_engine_buffer *buffer);
@@ -788,7 +789,9 @@ typedef struct arcturus_merge_stats {
     uint32_t renamed, ineligible, untracked, external, declined, pool;
     uint32_t shader, query, indirect, patch, image, missing, binding, unknown;
     uint32_t reached, words, isolated;
+    uint32_t proved, unproved, aliases;
 } arcturus_merge_stats;
+bool arcturus_engine_cb_merge_detail(arcturus_engine_cb *cb, unsigned i, char *text, size_t capacity);
 bool arcturus_engine_cb_merge_stats(arcturus_engine_cb *cb, arcturus_merge_stats *out);
 /* A single tiled pass in ArcFetch. All positions are draw counts, zero for none. */
 struct arcturus_split_result {
