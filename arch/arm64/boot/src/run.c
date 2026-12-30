@@ -207,6 +207,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
 	 * loader asked for (the loader stays resident across runs) */
+	if (d27_requested) {
+		block_enabled = 0;
+		block_parts_kept = 0;
+	}
+	d27_part = -1;
+	d27_disk = NULL;
+	d27_requested = d27_select(pi.cmdline);
 	block_write_requested = 0;
 	block_write_part = -1;
 	block_probe_requested = 0;      /* (ufs_probe=, ufs_native=: as asked for this run, not the one before) */
@@ -234,6 +241,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
 	}
+	if (d27_requested && (d27_requested < 0 || ufs_requested != 2 || !PLAT->name ||
+	    kernel_mpidr == this_mpidr || checkpoint == CHECKPOINT_SELFTEST || LOG_PARTITION_WRITE ||
+	    !starts_with(PLAT->name, "alioth") || PLAT->name[6] || block_write_requested || hc_requested)) {
+		print("dsu-data: need alioth, separate bootcpu, ufs=2, one darwin27data_gsi and no other writer, refused\n");
+		return 0;
+	}
 	if (battery_requested) {
 		charger_start();
 	}
@@ -245,6 +258,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	if (ufs_requested >= 2) {
 		block_start();
+		if (d27_requested && d27_part < 0) {
+			return 0;
+		}
 	}
 	if (checkpoint == CHECKPOINT_SELFTEST) {
 		kernel_mpidr = this_mpidr;
@@ -861,6 +877,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
 		print("ufs: the kernel put its own list in %d times and took it out %d times\n",
 		    (uint64_t)block_shared.kernel_native.switched_in, (uint64_t)block_shared.kernel_native.switched_out);
+	}
+	if (d27_part >= 0) {
+		print("dsu-data: writes=%d bytes=%d flushed and checked, refused=%d\n",
+		    block_writes, block_write_bytes, block_writes_refused);
+		d27_part = -1;
+		d27_disk = NULL;
 	}
 	if (block_write_requested) {
 		print("ufs: %d writes into darwin, %d bytes, read back the same; %d refused\n", block_writes,

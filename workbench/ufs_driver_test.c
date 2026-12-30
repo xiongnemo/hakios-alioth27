@@ -18,7 +18,7 @@ void loader_log_putc(char c);
 
 /* what the driver says, kept where logged() looks */
 static void
-said(const char *format, ...)
+ufs_test_log(const char *format, ...)
 {
 	char line[768];
 	va_list arguments;
@@ -36,7 +36,9 @@ said(const char *format, ...)
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wunused-variable"
-#define printf said
+#define printf ufs_test_log
+#define buf_map_range buf_map
+#define buf_unmap_range buf_unmap
 #include "board/board.c"
 #include "board/ufs.c"
 #undef printf                           /* (the driver's is its own: what the test prints is the test's) */
@@ -62,7 +64,9 @@ enum { BOOT, UNIT0, DARWIN, SUPER, PARTS };
 
 static _Alignas(16384) uint8_t page_memory[2 * MAP_PAGE + sizeof(struct loader_block)];
 static struct loader_block *const page = (struct loader_block *)(void *)(page_memory + (PAGE_PA & (MAP_PAGE - 1)));
-static _Alignas(16384) uint8_t buffer[BUFFER];
+static _Alignas(16384) uint8_t buffer[D27_TRANSFER];
+static struct d27_map offer;
+static bool data_mode;
 static unsigned mapped_elsewhere;
 
 vm_offset_t
@@ -115,6 +119,9 @@ static unsigned flushes;
 static bool
 allowed(uint32_t part, uint64_t lba, uint64_t count)
 {
+	if (data_mode) {
+		return part == SUPER && count && lba < 65536 && count <= (lba < 2 ? 2 : 65536) - lba;
+	}
 	return part == DARWIN && lba >= WRITE_FIRST && count <= DARWIN_BLOCKS && lba <= DARWIN_BLOCKS - count;
 }
 
@@ -132,12 +139,16 @@ serve(void)
 	}
 	asked_n++;
 	page->answer.status = 0;
-	if (part >= PARTS || count == 0 || count > BUFFER / page->part[part].block_size) {
+	if (part >= PARTS || count == 0 || count > page->buffer_size / page->part[part].block_size) {
 		too_long++;
 		page->answer.status = (int64_t)0x8000000000000002ull;   /* (EFI_INVALID_PARAMETER) */
 		return;
 	}
 	size = page->part[part].block_size;
+	if (op == D27_GET_MAP && data_mode && part == SUPER && count * size == D27_TRANSFER) {
+		memcpy(buffer, &offer, sizeof(offer));
+		return;
+	}
 	if (op == BLOCK_OP_WRITE) {
 		writes_asked++;
 		if (!allowed(part, lba, count)) {
@@ -1075,10 +1086,65 @@ a_request_that_waits(void)
 	    sizeof(data)) && ufs_async == 0, "served at once, not queued");
 }
 
+static void
+dsu_data_disk(void)
+{
+	const char *which = getenv("UFS_CASE");
+	unsigned k = which ? (unsigned)atoi(which) : 0;
+	static uint8_t data[8192], back[8192];
+	loader(k == 7 ? "dsu_data=userdata_gsi" : k == 8 ? "dsu_data=darwin27data_gsi ufs_write=1" :
+	    "dsu_data=darwin27data_gsi");
+	board = "alioth";
+	data_mode = true;
+	page->buffer_size = D27_TRANSFER;
+	page->write_part_plus_one = page->write_first = 0;
+	partition(SUPER, D27_DATA_NAME, 4096, 65536, 0, D27_PART_FLAG);
+	page->part[SUPER].unit = 0xffff;
+	offer.magic = D27_MAGIC;
+	offer.limit = 100000;
+	for (unsigned i = 0; i < 3; i++) {
+		offer.vol[i] = (struct d27_volume){ 1, 100, {{ 100 + i * 100, 100 }} };
+	}
+	offer.vol[D27_VAR] = (struct d27_volume){ 2, 65536, {{ 500, 2 }, { 1000, 65534 }} };
+	if (k >= 1 && k <= 3) offer.vol[D27_VAR].span[0].start = 100 * k;
+	if (k == 4) offer.vol[D27_VAR].n = 0;
+	if (k == 5) offer.vol[D27_VAR].span[1].start = UINT32_MAX;
+	if (k == 9) offer.vol[D27_VAR].span[0].start = 999;
+	if (k == 10) offer.vol[D27_SYS16].n = 0;
+	page->part[SUPER].reserved = crc32(0, &offer, sizeof(offer)) ^ (k == 6);
+	hakios_ufs_init();
+	if (k) {
+		CHECK(ufs_write_part == -1 && !writes_asked && logged("storage refused"), "rejected %u: %s", k, log_text);
+		return;
+	}
+	CHECK(ufs_write_part == SUPER && !ufs_var_native && !ufs_native_on, "map not offered: %s", log_text);
+	if (ufs_write_part != SUPER) return;
+	size_t done = 0;
+	memset(data, 0xb7, sizeof(data));
+	CHECK(fake_dev_pwrite("rufs_darwin27_data", data, sizeof(data), 4096, &done) == 0 &&
+	    done == sizeof(data) && writes_asked == 2, "the write crosses the extent boundary");
+	CHECK(fake_dev_pread("rufs_darwin27_data", back, sizeof(back), 4096, &done) == 0 &&
+	    done == sizeof(back) && !memcmp(data, back, sizeof(data)), "raw read crosses both extents");
+	CHECK(fake_dev_pwrite("rufs_darwin27_data", data, sizeof(data), AT(65535), &done) != 0 &&
+	    !done && writes_asked == 2, "past the partition, no partial write");
+	CHECK(fake_dev_pwrite("rufs_darwin", data, 4096, AT(WRITE_FIRST), &done) == EROFS, "ordinary writer off");
+	CHECK(ufs_write(DARWIN, 0, data, 4096) == EROFS && ufs_write(SUPER, UINT64_MAX - 4095, data, 4096) == EROFS,
+	    "wrong partition or overflow");
+	struct buf request = { .dev = makedev(ufs_bmajor, UFS_VAR_MINOR), .blkno = 65535,
+		.data = data, .count = sizeof(data) };
+	ufs_var_strategy(&request);
+	CHECK(request.done && request.error && writes_asked == 2, "never clip a write");
+	answer_status = -1;
+	CHECK(ufs_var_io(true, 0, data, 4096) != 0 && writes_asked == 3, "flush/readback failure");
+	answer_status = 0;
+	CHECK(ufs_var_io(true, 0, data, 4096) != 0 && ufs_var_flush() != 0 && writes_asked == 3, "no further writes");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); unsigned cases; } scenarios[] = {
+		{ "dsu_data_disk", dsu_data_disk, 11 },
 		{ "partitions_listed", partitions_listed, 1 }, { "reads_any_alignment", reads_any_alignment, 1 },
 		{ "read_only_by_default", read_only_by_default, 1 }, { "writes_only_past_the_build", writes_only_past_the_build, 1 },
 		{ "long_write", long_write, 1 }, { "writer_claims_first", writer_claims_first, 1 },

@@ -151,7 +151,7 @@ cc_probe(void)
 	}
 	arg = boot_arg("rd");
 	if ((arg && strcmp(arg, "md0")) || flash_root_mode || strcmp(base, "/hakios") || boot_arg("root_apfs") ||
-	    boot_arg("var_apfs") || boot_arg("var_store") || !cc_ram_root()) {
+	    boot_arg("var_apfs") || boot_arg("var_store") || boot_arg("dsu_data") || !cc_ram_root()) {
 		printf("cc-probe: RAM system and temporary data required\n");
 		return;
 	}
@@ -1160,6 +1160,278 @@ fnv64(const unsigned char *p, size_t n, uint64_t h)
 }
 
 /*
+ * The DSU device is published only for a validated map. Never use the
+ * older /dev/ufs_darwin_var here, and never fall back to var_apfs_format.
+ * A new DSU file has a cleared first 4K but may contain *old* checkpoints
+ * anywhere else. Only an explicit dsu_format=<MiB> installs a template.
+ */
+#define DSU_DEV     "/dev/ufs_darwin27_data"
+#define DSU_RAW     "/dev/rufs_darwin27_data"
+#define DSU_MARK    "/private/var/.hakios-dsu-probe"
+#define DSU_BLOCK   4096u
+#define DSU_SMALL   256u
+#define DSU_NORMAL  49152u
+
+enum { DSU_STOP = -1, DSU_NONE, DSU_MOUNTED, DSU_DONE };
+
+/* APFS Fletcher-64, matching fs/apfs/apfs_lib.c. The kernel checks the
+ * live checkpoint. Check block zero independently before using its size. */
+static int
+dsu_nx(const uint32_t *nx, uint64_t blocks)
+{
+	const uint64_t mod = 0xffffffffULL;
+	uint64_t s = 0, t = 0;
+
+	if (nx[8] != 0x4253584e || nx[9] != DSU_BLOCK || nx[10] != blocks || nx[11] != 0 ||
+	    !nx[26] || nx[26] > blocks || nx[29] || !nx[28] || nx[28] > blocks - nx[26]) {
+		return 0;
+	}
+	for (unsigned i = 2; i < DSU_BLOCK / 4; i++) {
+		s = (s + nx[i]) % mod;
+		t = (t + s) % mod;
+	}
+	return nx[0] == mod - ((s + t) % mod) && nx[1] == mod - ((s + nx[0]) % mod);
+}
+
+static int
+dsu_flush(int fd)
+{
+	return mini_syscall(SYS_ioctl, fd, 0x20006416 /* DKIOCSYNCHRONIZECACHE */, 0, 0, 0, 0) == 0;
+}
+
+/* HKVAPFS1, like mkvarapfs.py. Validate every run, including the full
+ * descriptor ring, and the exact payload length and hash before writing.
+ * Keep the header block unpublished until all other blocks are durable. */
+static int
+dsu_seed(int fd, int tfd, uint64_t blocks)
+{
+	static struct { uint64_t start, count; } runs[4096];
+	struct {
+		char magic[8];
+		uint32_t version, bs;
+		uint64_t blocks;
+		uint32_t runs, pad;
+		uint64_t hash;
+	} head;
+	static unsigned char buf[65536];
+	static uint32_t nx[DSU_BLOCK / 4];
+	uint64_t hash = 0xcbf29ce484222325ULL, end = 0, payload = 0;
+
+	if (pread(tfd, &head, sizeof(head), 0) != (ssize_t)sizeof(head) || memcmp(head.magic, "HKVAPFS1", 8) ||
+	    head.version != 1 || head.bs != DSU_BLOCK || head.blocks != blocks || head.pad ||
+	    !head.runs || head.runs > sizeof(runs) / sizeof(runs[0])) {
+		return 0;
+	}
+	size_t table = head.runs * sizeof(runs[0]);
+	off_t data = sizeof(head) + table;
+	if (pread(tfd, runs, table, sizeof(head)) != (ssize_t)table || runs[0].start ||
+	    pread(tfd, nx, sizeof(nx), data) != (ssize_t)sizeof(nx) || !dsu_nx(nx, blocks)) {
+		return 0;
+	}
+	uint64_t next = nx[28], last = next + nx[26];
+	for (unsigned i = 0; i < head.runs; i++) {
+		uint64_t at = runs[i].start, count = runs[i].count;
+		if (at < end || count == 0 || count > blocks || at > blocks - count) {
+			return 0;
+		}
+		end = at + count;
+		payload += count * DSU_BLOCK;
+		if (at <= next && end > next) {
+			next = end;
+		}
+	}
+	if (next < last || lseek(tfd, 0, SEEK_END) != data + (off_t)payload) {
+		return 0;
+	}
+	hash = fnv64((const unsigned char *)runs, table, hash);
+	for (uint64_t at = 0; at < payload;) {
+		size_t n = payload - at < sizeof(buf) ? (size_t)(payload - at) : sizeof(buf);
+		if (pread(tfd, buf, n, data + (off_t)at) != (ssize_t)n) {
+			return 0;
+		}
+		hash = fnv64(buf, n, hash);
+		at += n;
+	}
+	if (hash != head.hash) {
+		return 0;
+	}
+	data += DSU_BLOCK;
+	for (unsigned i = 0; i < head.runs; i++) {
+		uint64_t skip = i == 0;
+		uint64_t pos = (runs[i].start + skip) * DSU_BLOCK;
+		uint64_t left = (runs[i].count - skip) * DSU_BLOCK;
+		while (left) {
+			size_t n = left < sizeof(buf) ? (size_t)left : sizeof(buf);
+			if (pread(tfd, buf, n, data) != (ssize_t)n || pwrite(fd, buf, n, (off_t)pos) != (ssize_t)n) {
+				return 0;
+			}
+			data += (off_t)n;
+			pos += n;
+			left -= n;
+		}
+	}
+	return dsu_flush(fd) && pwrite(fd, nx, sizeof(nx), 0) == (ssize_t)sizeof(nx) && dsu_flush(fd) &&
+	    pread(fd, buf, sizeof(nx), 0) == (ssize_t)sizeof(nx) && !memcmp(buf, nx, sizeof(nx));
+}
+
+static int
+dsu_volume(unsigned mib, int format)
+{
+	static uint32_t nx[DSU_BLOCK / 4];
+	uint64_t blocks = 0;
+	uint32_t bs = 0;
+	int fd = open(DSU_RAW, (format ? O_RDWR : O_RDONLY) | O_NOFOLLOW, 0);
+	int ok = 0;
+
+	if (fd < 0) {
+		printf("dsu-data: %s unavailable\n", DSU_RAW);
+		return 0;
+	}
+	if (mini_syscall(SYS_ioctl, fd, 0x40046418 /* DKIOCGETBLOCKSIZE */, (long)&bs, 0, 0, 0) ||
+	    mini_syscall(SYS_ioctl, fd, 0x40086419 /* DKIOCGETBLOCKCOUNT */, (long)&blocks, 0, 0, 0) ||
+	    bs != DSU_BLOCK || blocks != (uint64_t)mib * 256 ||
+	    pread(fd, nx, sizeof(nx), 0) != (ssize_t)sizeof(nx)) {
+		printf("dsu-data: need %u MiB of readable 4K blocks\n", mib);
+	} else if (format) {
+		for (unsigned i = 0; i < DSU_BLOCK / 4; i++) {
+			if (nx[i]) {
+				printf("dsu-data: format refused, block zero not empty\n");
+				goto out;
+			}
+		}
+		int tfd = open(in_image("/etc/dsu-data.tmpl"), O_RDONLY | O_NOFOLLOW, 0);
+		if (tfd >= 0) {
+			ok = dsu_seed(fd, tfd, blocks);
+			close(tfd);
+		}
+		if (!ok) {
+			printf("dsu-data: template or format failed, check offline\n");
+		}
+	} else if (!(ok = dsu_nx(nx, blocks))) {
+		printf("dsu-data: missing, damaged or wrong-size NXSB, no format\n");
+	}
+out:
+	return close(fd) == 0 && ok;
+}
+
+static int
+dsu_mount(void)
+{
+	if (mount("apfs", "/private/var", 0, (void *)(DSU_DEV ",rw")) != 0) {
+		printf("dsu-data: mount failed (%s)\n", strerror(errno));
+		return 0;
+	}
+	return 1;
+}
+
+/* The 256 MiB trial does not run launchd or populate the regular skeleton.
+ * Refuse an unexpected existing marker without overwriting it. */
+static int
+dsu_trial(void)
+{
+	static const char stamp[] = "hakios-darwin27-data-v1\n";
+	char got[sizeof(stamp)];
+	int created = 0;
+	for (unsigned pass = 0; pass < 2; pass++) {
+		if (!dsu_mount()) {
+			return 0;
+		}
+		int fd = open(DSU_MARK, O_RDONLY | O_NOFOLLOW, 0), ok;
+		if (!pass && fd < 0 && errno == 2 /* ENOENT */) {
+			fd = open(DSU_MARK, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+			ok = fd >= 0 && write(fd, stamp, sizeof(stamp) - 1) == (ssize_t)sizeof(stamp) - 1 && fsync(fd) == 0;
+			created = ok;
+		} else {
+			ok = fd >= 0 && read(fd, got, sizeof(got)) == (ssize_t)sizeof(stamp) - 1 &&
+			    !memcmp(got, stamp, sizeof(stamp) - 1);
+		}
+		if (fd >= 0 && close(fd)) {
+			ok = 0;
+		}
+		if (mini_syscall(36 /* SYS_sync */, 0, 0, 0, 0, 0, 0)) {
+			ok = 0;
+		}
+		if (mini_syscall(159 /* SYS_unmount */, (long)"/private/var", 0, 0, 0, 0, 0) || !ok) {
+			printf("dsu-data: probe failed pass=%u\n", pass + 1);
+			return 0;
+		}
+	}
+	printf("dsu-data: probe ok created=%d sync=1 remount=1 verified=1 unmounted=1\n", created);
+	return 1;
+}
+
+/* Called before flash_root, the archive reader and either formatter.
+ * Parse once. A repeated or malformed destructive option is not consent. */
+static int
+dsu_start(void)
+{
+	char args[1024];
+	size_t len = sizeof(args) - 1;
+	int enabled = 0, format = 0, probe = 0, conflict = 0;
+	unsigned mib = DSU_NORMAL;
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 || len >= sizeof(args)) {
+		return DSU_NONE; /* cannot authorize a DSU mount or format */
+	}
+	args[len] = 0;
+	for (char *p = args; *p;) {
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		char *arg = p;
+		while (*p && *p != ' ' && *p != '\t') {
+			p++;
+		}
+		if (*p) {
+			*p++ = 0;
+		}
+		if (!strncmp(arg, "dsu_data=", 9)) {
+			if (enabled || strcmp(arg + 9, "darwin27data_gsi")) {
+				return DSU_STOP;
+			}
+			enabled = 1;
+		} else if (!strncmp(arg, "dsu_format=", 11)) {
+			if (format || (strcmp(arg + 11, "256") && strcmp(arg + 11, "49152"))) {
+				return DSU_STOP;
+			}
+			mib = !strcmp(arg + 11, "256") ? DSU_SMALL : DSU_NORMAL;
+			format = 1;
+		} else if (!strncmp(arg, "dsu_probe=", 10)) {
+			if (probe || strcmp(arg + 10, "1")) {
+				return DSU_STOP;
+			}
+			probe = 1;
+			mib = DSU_SMALL;
+		} else if (!strncmp(arg, "root_apfs=", 10) || !strncmp(arg, "var_apfs=", 9) ||
+		    !strncmp(arg, "var_store=", 10) || !strncmp(arg, "ufs_write=", 10)) {
+			conflict = 1;
+		}
+	}
+	if (!enabled && !format && !probe) {
+		return DSU_NONE;
+	}
+	if (!enabled || conflict || (format && probe) || strcmp(base, "/hakios") || !cc_ram_root()) {
+		return DSU_STOP;
+	}
+	if (!dsu_volume(mib, format)) {
+		return DSU_STOP;
+	}
+	if (format) {
+		printf("dsu-data: format ok mib=%u synced=1 nxsb=1\n", mib);
+		return DSU_DONE;
+	}
+	if (probe) {
+		return dsu_trial() ? DSU_DONE : DSU_STOP;
+	}
+	if (!dsu_mount()) {
+		return DSU_STOP;
+	}
+	var_is_apfs = 1;
+	printf("dsu-data: mounted %s on /private/var rw mib=%u\n", DSU_DEV, mib);
+	return DSU_MOUNTED;
+}
+
+/*
  * The template's runs into the device, once: 1 when a container is there (now or already), 0 when none could be.
  * FORCE (var_apfs=format): written over whatever container is there -- a new, empty data volume.
  */
@@ -1273,7 +1545,7 @@ mount_writable(void)
 	struct stat st;
 
 	printf("\n-- writable filesystem --\n");
-	if (mount_var_apfs()) {
+	if (var_is_apfs || mount_var_apfs()) {
 		ok = 1;
 		check(ok, "mount the data volume (APFS on the flash, read-write) on /private/var");
 	} else {
@@ -2570,6 +2842,12 @@ main(int argc, char **argv, char **envp)
 	}
 
 	printf("\n=== init: process %d, started as %s ===\n", getpid(), argc > 0 ? argv[0] : "?");
+	int dsu = dsu_start();
+	if (dsu == DSU_STOP || dsu == DSU_DONE) {
+		printf("dsu-data: %s, stopping before launchd\n", dsu == DSU_STOP ? "refused" : "done");
+		reboot(RB_HALT);
+		return dsu == DSU_STOP;
+	}
 	{
 		const char *dev = boot_arg("root_apfs");
 
