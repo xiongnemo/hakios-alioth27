@@ -122,9 +122,18 @@ kona_frames(void)
 		uint64_t now = darwin_ms();
 		uint32_t bus = rd(ife + K_BUS_IRQ_STATUS0);
 		uint32_t rdi = rd(csid + K_CSID_RDI0_IRQ_STATUS);
-		if (bus == ~0u || (rdi & K_RDI_IRQ_OVERFLOW) || rd(ife + K_BUS_IRQ_STATUS1) ||
-		    rd(ife + K_BUS_VIOLATION0) || rd(ife + K_BUS_VIOLATION1) || kona_dma_fault()) {
-			say("camera: alioth: DMA or path fault bus=%#x rdi=%#x\n", bus, rdi);
+		/* All 736 successful 16.5 K40 captures reported STATUS1=1,
+		 * DONE0 and zero violations. Leave bit 0 alone as on 16.5.
+		 * It neither proves completion nor permits retiring a slot. */
+		uint32_t status1 = rd(ife + K_BUS_IRQ_STATUS1);
+		uint32_t v0 = rd(ife + K_BUS_VIOLATION0), v1 = rd(ife + K_BUS_VIOLATION1);
+		uint32_t fsr;
+		bool fault = kona_dma_fault(&fsr);
+		if (bus == ~0u || (rdi & K_RDI_IRQ_OVERFLOW) || (status1 & ~1u) || v0 || v1 || fault) {
+			uint32_t offset = fault ? rd(smmu_context + SMMU_CB_FAR) & (KONA_DMA_GRANULE - 1) : 0;
+			uint32_t syn = fault ? rd(smmu_context + SMMU_CB_FSYNR0) : 0;
+			say("camera: alioth: DMA or path fault bus=%#x rdi=%#x status1=%#x violation0=%#x violation1=%#x "
+			    "fsr=%#x far_off=%#x fsynr0=%#x\n", bus, rdi, status1, v0, v1, fsr, offset, syn);
 			return false;
 		}
 		if (now - last > MAX((uint64_t)FRAME_TIMEOUT_MS,

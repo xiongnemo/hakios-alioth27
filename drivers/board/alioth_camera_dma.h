@@ -155,9 +155,11 @@ kona_dma_sync(void)
 }
 
 static bool
-kona_dma_fault(void)
+kona_dma_fault(uint32_t *status)
 {
-	return kona_dma.active && (rd(smmu_context + SMMU_CB_FSR) & SMMU_FSR_ALL);
+	uint32_t fsr = kona_dma.active ? rd(smmu_context + SMMU_CB_FSR) : 0;
+	if (status) *status = fsr;
+	return (fsr & SMMU_FSR_ALL) != 0;
 }
 
 static void
@@ -180,6 +182,7 @@ kona_dma_restore(void)
 	}
 	for (unsigned i = 0; i < kona_dma.taken; i++) {
 		if (rd(kona_dma.reg[i].addr) != kona_dma.reg[i].seen) {
+			say("camera: alioth DMA restore precheck step=%u\n", i);
 			goto fail;
 		}
 	}
@@ -188,6 +191,7 @@ kona_dma_restore(void)
 			continue;
 		}
 		if ((rd(smmu + SMMU_SMR(n)) >> 31) && (rd(smmu + SMMU_S2CR(n)) & 255) == smmu_context_n) {
+			say("camera: alioth DMA restore extra stream index=%u\n", n);
 			goto fail;
 		}
 	}
@@ -195,10 +199,12 @@ kona_dma_restore(void)
 		unsigned i = kona_dma.taken - 1;
 		vm_offset_t addr = kona_dma.reg[i].addr;
 		if (rd(addr) != kona_dma.reg[i].seen) {
+			say("camera: alioth DMA restore changed step=%u\n", i);
 			goto fail;
 		}
 		wr(addr, kona_dma.reg[i].prior);
 		if (rd(addr) != kona_dma.reg[i].prior) {
+			say("camera: alioth DMA restore readback step=%u\n", i);
 			goto fail;
 		}
 		kona_dma.taken--;
@@ -211,6 +217,7 @@ kona_dma_restore(void)
 				say("camera: alioth DMA fault %#x\n", fsr);
 				wr(smmu_context + SMMU_CB_FSR, fsr);
 				if (rd(smmu_context + SMMU_CB_FSR) & SMMU_FSR_ALL) {
+					say("camera: alioth DMA restore sticky fault step=%u\n", i);
 					goto fail;
 				}
 			}

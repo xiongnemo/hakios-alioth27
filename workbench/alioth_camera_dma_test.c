@@ -201,7 +201,7 @@ static void
 restored(void)
 {
 	CHECK(kona_dma_down());
-	CHECK(!depth && !kona_dma_fault() && !kona_dma.quarantine && !kona_dma.active && !kona_dma.taken);
+	CHECK(!depth && !kona_dma_fault(NULL) && !kona_dma.quarantine && !kona_dma.active && !kona_dma.taken);
 	CHECK(!memcmp(saved, registers, sizeof(saved)));
 	unsigned before = writes;
 	CHECK(kona_dma_down() && writes == before);
@@ -212,7 +212,7 @@ normal(void)
 {
 	setup();
 	CHECK(kona_dma_up() && !depth && locks == 1 && writes == KONA_DMA_REGS && syncs == 1);
-	CHECK(!kona_dma_up() && !kona_dma_fault());
+	CHECK(!kona_dma_up() && !kona_dma_fault(NULL));
 	CHECK(smmu_context == BANK && smmu_context_n == 4);
 	CHECK(CELL(SMMU_PHYS + SMMU_SMR(1)) == 0x84000800 && CELL(SMMU_PHYS + SMMU_SMR(3)) == 0x84000840);
 	CHECK(CELL(SMMU_PHYS + SMMU_S2CR(1)) == 4 && CELL(SMMU_PHYS + SMMU_S2CR(3)) == 4);
@@ -235,7 +235,7 @@ normal(void)
 		}
 	}
 	CELL(BANK + SMMU_CB_FSR) = 0x402;
-	CHECK(kona_dma_fault());
+	CHECK(kona_dma_fault(NULL));
 	/* Only W1C fault bits are the owner's. */
 	saved[(BANK + SMMU_CB_FSR - SMMU_PHYS) / 4] = 0x400;
 	restored();

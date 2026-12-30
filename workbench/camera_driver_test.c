@@ -239,7 +239,7 @@ on_cci(vm_offset_t address)
 static struct {
 	bool active, short_frame, dma_fault, overflow, early;
 	unsigned sample, updates, bad_address;
-	uint32_t events[8];
+	uint32_t events[8], status1, violation0, violation1;
 } lite;
 
 uint32_t
@@ -253,6 +253,9 @@ hakios_test_rd(vm_offset_t address)
 		}
 		if (address == csid + K_CSID_RDI0_BYTES_PING || address == csid + K_CSID_RDI0_BYTES_PONG)
 			return lite.short_frame ? 14999999 : 15000000;
+		if (address == ife + K_BUS_IRQ_STATUS1) return lite.sample == 2 ? lite.status1 : 0;
+		if (address == ife + K_BUS_VIOLATION0) return lite.violation0;
+		if (address == ife + K_BUS_VIOLATION1) return lite.violation1;
 		if (address == smmu_context + SMMU_CB_FSR) return lite.dma_fault ? SMMU_FSR_ALL : 0;
 		if (address == csid + K_CSID_RDI0_IRQ_STATUS) return lite.overflow ? K_RDI_IRQ_OVERFLOW : 0;
 		return 0;
@@ -924,7 +927,7 @@ alioth_completion(void)
 	ring_frame_bytes = 5008u * 3000;
 	ring_place_bytes = round_page(ring_frame_bytes) + PLACE_SPARE;
 	ring_bytes = frames_bytes = RING * ring_place_bytes;
-	for (unsigned trial = 0; trial < 8; ++trial) {
+	for (unsigned trial = 0; trial < 13; ++trial) {
 		memset(&lite, 0, sizeof(lite));
 		memset(place, 0, sizeof(place));
 		lite.active = true;
@@ -941,10 +944,16 @@ alioth_completion(void)
 		if (trial == 5) lite.dma_fault = true;
 		if (trial == 6) lite.overflow = true;
 		if (trial == 7) { lite.events[1] |= K_BUS_RUP0; lite.events[2] = 0; }
+		if (trial == 8) lite.status1 = 1; /* DONE0 plus the normal second status word */
+		if (trial == 9) lite.status1 = 2;
+		if (trial == 10) lite.status1 = 3;
+		if (trial == 11) lite.violation0 = 1;
+		if (trial == 12) lite.violation1 = 1;
 		bool ok = kona_frames();
-		CHECK(ok == (trial <= 1 || trial == 7), "IRQ order %u", trial);
+		CHECK(ok == (trial <= 1 || trial == 7 || trial == 8), "IRQ order %u", trial);
 		CHECK(!lite.early && !lite.bad_address, "early release or unsafe target %u", trial);
-		bool publish = trial == 0 || trial == 7;
+		bool publish = trial == 0 || trial == 7 || trial == 8;
+		if (trial >= 8) CHECK(darwin_frames_done == (trial == 8), "DONE0 and STATUS1=%u, trial %u", lite.status1, trial);
 		CHECK((place[0].state == PLACE_READY) == publish, "retirement %u", trial);
 		if (publish) {
 			CHECK(lite.updates == 2 && place[0].sequence == 1 && place[1].state == PLACE_WRITING &&
