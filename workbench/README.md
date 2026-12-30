@@ -102,6 +102,7 @@ installed is left out, and said.
 | `ufs_driver_test.c` | The storage's driver (`board/ufs.c`), unchanged, against a loader: a thread that answers its page over a made-up disk and notes every request (`board/ufshc.c`, its own controller driver, is left out: there and not used) | Partitions become devices and whole units do not; reads of any offset and length go a bufferful at a time; without `ufs_write=1` nothing takes a write; with it only darwin does, whole blocks from `storage { }`'s `write-first` to the partition's end, and only for the process that holds the claim; a loader offer or a partition that differs from the board's in anything makes no write possible; a loader that fails or goes silent is an error and is asked nothing more; a page whose buffer or block sizes no request could be made with makes no devices. In every scenario the loader is never asked for a write outside what the port may write |
 | `var_store_test.c` | The data volume's store (`init/var_store.c`), as it is, built against libmini's header with the host's C library behind it, over a sparse file standing in for the partition darwin | `var_store erase` zeroes the archive of each slot whose header checks out, a last part block too, then the header, and writes nothing past what the header said; a header that claims more than a slot holds is no header; the keychain is packed only with `var_store_keychain=1`, nothing else by that name is left out, and the rest of the directories left out stay so. |
 | `init_test.c` | Process 1 (`init/init.c`), as it is, built against libmini's header with the host's C library behind it: its paths under `/private` in a directory of the test's, its children only noted, the boot line the test's | A preferences file a boot argument asks for (`dark=1`, `btnolpcore=1`) is made anew where it is named and given to mobile: a symbolic link, a second name of a file of root's or a linked directory that the store put back in its way is not followed, and root's file is left as it was. A job line of more words than there is room for is not run, rather than run with its `&` lost; a job list longer than its buffer runs no half line; a directory record of length 0 ends each of the walks; `sleep` and `epoch=` with more digits than a number holds give a day and no clock; the kernel's build date is read from its version string as the kernel reads it (`drivers/iokit/build_date.h`), and the clock is raised to the newest time of the volumes, left when it is ahead of them, and not taken to a stamp more than ten years past the build; the PMIC clock's count (`hw.rtc_seconds`) and the host's `epoch=` give the difference saved in `/private/var/db/rtc-offset` (made anew, not written through a link the store put back), and a boot without the host raises the clock to the count plus it, never back, never past ten years after the build, with a difference below 0 taken and a file of words or none left alone; an exec that fails with `etc/quiet` gives process 1 its standard error back, and `>>` on an exec line is refused. |
+| `rwtouch_test.c` | Timed multi-point paths in rwtouch | One down and one up, 120 Hz deadlines, continuous arc, horizontal motion, 600 ms hold, dropped late samples and refusal before touching on invalid input. |
 | `darwin_tools_test.py` | The parts of the Darwin image tool (`darwin/tools/mkimage26.py`) that need no IPSW | Which files a pruned image leaves out and keeps; a thin or fat Mach-O is arm64e by its subtype, whatever its capability bits; a file with the fat magic that is no Mach-O (a Java class file, a header cut short) is not one and does not stop the tool; a string table keeps English, Base and its `Loc` keys; of `MODEM_FW` an SDX55 modem's files go in as they are, another's as its driver looks for them. The ActionMarks cases check the annotated tours, unchanged gestures and waits, distinct labels and the argument limit. |
 | `to_bench_test.c` | Export a nested directory tree with the RAM test helper | Sibling directories survive traversal and each regular file appears exactly once |
 | `jb_preinstall_test.py` | `components/tweaks/tools/jb-preinstall.py`, run on a prefix and .debs made in the test | A package goes into the prefix and into dpkg's database, through a link the prefix has inside itself; a .deb whose SHA256 is not the index's, a file under a link that leads out of the prefix (the package's own or the prefix's) and a hard link to a file outside it are refused, and nothing is written outside |
@@ -656,6 +657,25 @@ as rc.jobs.cadence, needs no annotation. No touches are added by the tool.
 
 Test the transformation without a device with
 python3 -IB workbench/darwin_tools_test.py ActionMarks.
+
+
+### Switching between applications
+
+Set `RC_JOBS=darwin/userland/rc.jobs.switch ACTION_MARKS=0` on a private test
+image with the four named applications and a prompt-free launcher after
+unlock. The tour already marks a home-screen round trip and two runs of the
+same thirteen actions. Reopen the four apps in order before each run.
+Use the normal GPU governor and `fb_cadence=1` and retain `fb-mark:`,
+`fb-cad:` and `rwtouch:` in the log. Check the launches and actual transitions
+before interpreting the timings. A skipped sample means the requested
+path could not be delivered on time.
+
+`rwtouch path 0.25,0.99@0 0.45,0.72@200 0.9,0.93@450` sends one continuous
+contact sampled at 120 Hz. Each point gives screen fractions and elapsed
+milliseconds from touchdown. Repeat a position to hold it. The last point
+is the release. Test with `cc -std=c11 -Wall -Wextra -Werror -O2
+workbench/rwtouch_test.c -o /tmp/rwtouch-test && /tmp/rwtouch-test` and
+`python3 -IB workbench/darwin_tools_test.py ActionMarks`.
 
 
 ### A650 compositor scroll layout

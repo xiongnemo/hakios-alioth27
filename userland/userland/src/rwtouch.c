@@ -14,6 +14,8 @@
  *   flick X0 Y0 X1 Y1 MS         as a finger flicks: from rest, faster and faster (the way t squared grows), and
  *                                let go on the move at the end -- swipe and drag stay still a sample's time before
  *                                letting go, which UIKit reads as a drag that stopped, not a fling
+ *   path X,Y@MS X,Y@MS ...       one smooth contact at 120 Hz. Times from DOWN in integer milliseconds,
+ *                                starting at zero. Repeat a position later to hold there before release.
  *   hold X Y MS                  touch and stay
  *   zigzag X Y0 Y1 MS N [STEP]   touch at Y0, go to Y1 in MS milliseconds and back again, N times, then let go;
  *                                a sample every STEP milliseconds (default 8, what the touch screen gives, as
@@ -74,6 +76,12 @@ button(uint32_t which, int ms)
 
 static mach_timebase_info_data_t timebase;
 
+static uint64_t
+elapsed_us(uint64_t start)
+{
+	return (mach_absolute_time() - start) * timebase.numer / timebase.denom / 1000;
+}
+
 /* Until `at` microseconds after `start` (mach_absolute_time()): on a clock of its own, not one sleep after another */
 static void
 sleep_until(uint64_t start, uint64_t at)
@@ -81,12 +89,14 @@ sleep_until(uint64_t start, uint64_t at)
 	uint64_t now_us;
 
 	do {
-		now_us = (mach_absolute_time() - start) * timebase.numer / timebase.denom / 1000;
+		now_us = elapsed_us(start);
 		if (now_us < at) {
 			usleep((useconds_t)(at - now_us));
 		}
 	} while (now_us < at);
 }
+
+#include "rwtouch_path.h"
 
 /*
  * A sample every SAMPLE_MS on the way, each where the finger would be by then. (Once one sleep of a
@@ -221,6 +231,13 @@ main(int argc, char **argv)
 		if (strcmp(step, "wait") == 0 && left >= 1) {
 			usleep((useconds_t)(atof(argv[i + 1]) * 1e6));
 			i += 1;
+		} else if (strcmp(step, "path") == 0) {
+			int knots = touch_path(left, argv + i + 1);
+			if (!knots) {
+				fprintf(stderr, "rwtouch: path needs 2-32 X,Y@MS points in [0,1] from 0 to at most 60000 ms\n");
+				return 2;
+			}
+			i += knots;
 		} else if (strcmp(step, "tap") == 0 && left >= 2) {
 			double x = atof(argv[i + 1]), y = atof(argv[i + 2]);
 

@@ -1,0 +1,58 @@
+# RC_JOBS=darwin/userland/rc.jobs.switch, ACTION_MARKS=0. Disposable test image, no user data.
+# As in rc.jobs.fps, dismiss the first-boot Wallet prompt on the known home layout.
+sleep 110
+/hakios/bin/rwtouch swipe 0.5 0.985 0.5 0.3 200 wait 3
+/hakios/bin/rwtouch wait 33 tap 0.27 0.582 wait 5
+# One round trip on the home screen for reference.
+/hakios/bin/rwtouch mark a001-desk-l-start swipe 0.85 0.5 0.15 0.5 250 wait 0.5 mark a001-desk-l-end wait 0.5
+/hakios/bin/rwtouch mark a002-desk-r-start swipe 0.15 0.5 0.85 0.5 250 wait 0.5 mark a002-desk-r-end wait 0.5
+
+# Round 1. Rebuild the same recent app order outside the measurements.
+/hakios/bin/rwtouch open com.apple.Preferences wait 4
+/hakios/bin/rwtouch open com.apple.calculator wait 4
+/hakios/bin/rwtouch open com.apple.mobilenotes wait 4
+/hakios/bin/rwtouch open com.apple.mobilecal wait 4
+/hakios/bin/rwtouch mark a003-r1-arc1-start path 0.25,0.99@0 0.30,0.82@100 0.45,0.72@200 0.64,0.74@300 0.80,0.84@400 0.90,0.93@450 wait 0.5 mark a003-r1-arc1-end wait 0.5
+/hakios/bin/rwtouch mark a004-r1-arc2-start path 0.25,0.99@0 0.30,0.82@100 0.45,0.72@200 0.64,0.74@300 0.80,0.84@400 0.90,0.93@450 wait 0.5 mark a004-r1-arc2-end wait 0.5
+/hakios/bin/rwtouch mark a005-r1-arc3-start path 0.25,0.99@0 0.30,0.82@100 0.45,0.72@200 0.64,0.74@300 0.80,0.84@400 0.90,0.93@450 wait 0.5 mark a005-r1-arc3-end wait 0.5
+# Four cards have only three older neighbours. Start from Calendar again.
+/hakios/bin/rwtouch open com.apple.mobilecal wait 2
+/hakios/bin/rwtouch mark a006-r1-arc4-start path 0.25,0.99@0 0.30,0.82@100 0.45,0.72@200 0.64,0.74@300 0.80,0.84@400 0.90,0.93@450 wait 0.5 mark a006-r1-arc4-end wait 0.5
+/hakios/bin/rwtouch open com.apple.mobilecal wait 2
+/hakios/bin/rwtouch mark a007-r1-bar-r1-start path 0.2,0.985@0 0.8,0.985@250 wait 0.35 mark a007-r1-bar-r1-end wait 0.15
+/hakios/bin/rwtouch mark a008-r1-bar-l1-start path 0.8,0.985@0 0.2,0.985@250 wait 0.35 mark a008-r1-bar-l1-end wait 0.15
+/hakios/bin/rwtouch mark a009-r1-bar-r2-start path 0.2,0.985@0 0.8,0.985@250 wait 0.35 mark a009-r1-bar-r2-end wait 0.15
+/hakios/bin/rwtouch mark a010-r1-bar-l2-start path 0.8,0.985@0 0.2,0.985@250 wait 0.35 mark a010-r1-bar-l2-end wait 0.15
+/hakios/bin/rwtouch open com.apple.mobilecal wait 2
+/hakios/bin/rwtouch mark a011-r1-switch-up-start path 0.5,0.995@0 0.5,0.56@250 0.5,0.56@850 wait 0.5 mark a011-r1-switch-up-end wait 0.5
+/hakios/bin/rwtouch mark a012-r1-switch-r1-start swipe 0.24 0.5 0.76 0.5 250 wait 0.5 mark a012-r1-switch-r1-end wait 0.5
+/hakios/bin/rwtouch mark a013-r1-switch-l-start swipe 0.76 0.5 0.24 0.5 250 wait 0.5 mark a013-r1-switch-l-end wait 0.5
+/hakios/bin/rwtouch mark a014-r1-switch-r2-start swipe 0.24 0.5 0.76 0.5 250 wait 0.5 mark a014-r1-switch-r2-end wait 0.5
+/hakios/bin/rwtouch mark a015-r1-switch-tap-start tap 0.50 0.50 wait 0.5 mark a015-r1-switch-tap-end wait 0.5
+# Return home outside the measurement. Flush the last group of eight fb-cad stamps.
+/hakios/bin/rwtouch swipe 0.5 0.995 0.5 0.55 150 wait 3
+
+# Round 2. Rebuild the same recent app order outside the measurements.
+/hakios/bin/rwtouch open com.apple.Preferences wait 4
+/hakios/bin/rwtouch open com.apple.calculator wait 4
+/hakios/bin/rwtouch open com.apple.mobilenotes wait 4
+/hakios/bin/rwtouch open com.apple.mobilecal wait 4
+/hakios/bin/rwtouch mark a016-r2-arc1-start path 0.25,0.99@0 0.30,0.82@100 0.45,0.72@200 0.64,0.74@300 0.80,0.84@400 0.90,0.93@450 wait 0.5 mark a016-r2-arc1-end wait 0.5
+/hakios/bin/rwtouch mark a017-r2-arc2-start path 0.25,0.99@0 0.30,0.82@100 0.45,0.72@200 0.64,0.74@300 0.80,0.84@400 0.90,0.93@450 wait 0.5 mark a017-r2-arc2-end wait 0.5
+/hakios/bin/rwtouch mark a018-r2-arc3-start path 0.25,0.99@0 0.30,0.82@100 0.45,0.72@200 0.64,0.74@300 0.80,0.84@400 0.90,0.93@450 wait 0.5 mark a018-r2-arc3-end wait 0.5
+# Four cards have only three older neighbours. Start from Calendar again.
+/hakios/bin/rwtouch open com.apple.mobilecal wait 2
+/hakios/bin/rwtouch mark a019-r2-arc4-start path 0.25,0.99@0 0.30,0.82@100 0.45,0.72@200 0.64,0.74@300 0.80,0.84@400 0.90,0.93@450 wait 0.5 mark a019-r2-arc4-end wait 0.5
+/hakios/bin/rwtouch open com.apple.mobilecal wait 2
+/hakios/bin/rwtouch mark a020-r2-bar-r1-start path 0.2,0.985@0 0.8,0.985@250 wait 0.35 mark a020-r2-bar-r1-end wait 0.15
+/hakios/bin/rwtouch mark a021-r2-bar-l1-start path 0.8,0.985@0 0.2,0.985@250 wait 0.35 mark a021-r2-bar-l1-end wait 0.15
+/hakios/bin/rwtouch mark a022-r2-bar-r2-start path 0.2,0.985@0 0.8,0.985@250 wait 0.35 mark a022-r2-bar-r2-end wait 0.15
+/hakios/bin/rwtouch mark a023-r2-bar-l2-start path 0.8,0.985@0 0.2,0.985@250 wait 0.35 mark a023-r2-bar-l2-end wait 0.15
+/hakios/bin/rwtouch open com.apple.mobilecal wait 2
+/hakios/bin/rwtouch mark a024-r2-switch-up-start path 0.5,0.995@0 0.5,0.56@250 0.5,0.56@850 wait 0.5 mark a024-r2-switch-up-end wait 0.5
+/hakios/bin/rwtouch mark a025-r2-switch-r1-start swipe 0.24 0.5 0.76 0.5 250 wait 0.5 mark a025-r2-switch-r1-end wait 0.5
+/hakios/bin/rwtouch mark a026-r2-switch-l-start swipe 0.76 0.5 0.24 0.5 250 wait 0.5 mark a026-r2-switch-l-end wait 0.5
+/hakios/bin/rwtouch mark a027-r2-switch-r2-start swipe 0.24 0.5 0.76 0.5 250 wait 0.5 mark a027-r2-switch-r2-end wait 0.5
+/hakios/bin/rwtouch mark a028-r2-switch-tap-start tap 0.50 0.50 wait 0.5 mark a028-r2-switch-tap-end wait 0.5
+# Return home outside the measurement. Flush the last group of eight fb-cad stamps.
+/hakios/bin/rwtouch swipe 0.5 0.995 0.5 0.55 150 wait 3
