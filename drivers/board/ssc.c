@@ -1030,9 +1030,7 @@ out:
  * The lookup service may first return an empty set and then notify us as the registry becomes available.
  */
 static const unsigned slpi_types[] = { HAKIOS_MOTION_LIGHT, HAKIOS_MOTION_ACCEL, HAKIOS_MOTION_GYRO,
-	/* only looked for (HAKIOS_SSC_LOOK), never started */
 	HAKIOS_MOTION_MAG, HAKIOS_MOTION_PROXIMITY, HAKIOS_MOTION_STEPS, HAKIOS_MOTION_PICKUP };
-#define SLPI_STARTED    3u      /* how many of them, from the first on, this client starts */
 #define SLPI_TYPES (sizeof(slpi_types) / sizeof(slpi_types[0]))
 #define SLPI_ASK_AGAIN 5000000000ull            /* a sensor nobody has named yet is asked for again after so long */
 #define SLPI_STARTED_BITS (1u << HAKIOS_MOTION_LIGHT | 1u << HAKIOS_MOTION_ACCEL | 1u << HAKIOS_MOTION_GYRO)
@@ -1043,6 +1041,7 @@ static struct {
 	const struct hakios_qrtr_ops *ops;
 	struct hakios_qrtr_port *port;
 	uint32_t light_hz;
+	uint32_t allowed;               /* sensor bits for this session, independent of lookup order */
 	uint16_t tx;
 	enum hakios_ssc_slpi_use use;   /* written with ssc_lock held as well */
 } slpi;
@@ -1166,7 +1165,7 @@ slpi_event(uint64_t low, uint64_t high, struct pr r, int *millilux)
 		slpi_names(r);
 		return;
 	}
-	for (unsigned i = 0; i < SLPI_STARTED; i++) {
+	for (unsigned i = 0; i < SLPI_TYPES; i++) {
 		unsigned s = slpi_types[i], bit = 1u << s;
 
 		if (!(hub.enabled & bit) || low != hub.sensor[s].low || high != hub.sensor[s].high) continue;
@@ -1322,9 +1321,9 @@ slpi_receive(__unused void *ctx, uint32_t node, uint32_t port, const void *data,
 static size_t
 slpi_next(uint8_t frame[224], uint64_t now)
 {
-	uint32_t mask = slpi.use == HAKIOS_SSC_GIVE ? wanted : slpi.use == HAKIOS_SSC_TRY ? SLPI_STARTED_BITS : ~0u;
+	uint32_t mask = slpi.use == HAKIOS_SSC_GIVE ? wanted & slpi.allowed : slpi.allowed;
 
-	for (unsigned i = 0; i < (slpi.use == HAKIOS_SSC_LOOK ? SLPI_TYPES : SLPI_STARTED); i++) {
+	for (unsigned i = 0; i < SLPI_TYPES; i++) {
 		unsigned s = slpi_types[i], bit = 1u << s, message;
 		uint64_t low = hub.sensor[s].low, high = hub.sensor[s].high;
 		uint8_t body[48];
@@ -1424,7 +1423,15 @@ hakios_ssc_slpi_open(const struct hakios_qrtr_ops *ops, uint32_t light_hz, enum 
 	} else if (!(port = ops->open(slpi_receive, slpi_server, NULL))) {
 		error = ENXIO;
 	} else {
+		uint32_t allowed = use == HAKIOS_SSC_LOOK ? ~0u : SLPI_STARTED_BITS;
+		uint32_t mag = 0;
+
+		/* Boot-arg slpi_mag=1 enables the K40 magnetometer at 50 Hz on demand with slpi_step=8 (default off). */
+		if (use == HAKIOS_SSC_GIVE && PE_parse_boot_argn("slpi_mag", &mag, sizeof(mag)) && mag == 1) {
+			allowed |= 1u << HAKIOS_MOTION_MAG;
+		}
 		lck_mtx_lock(&ssc_lock);
+		slpi.allowed = allowed;
 		slpi.port = port;
 		slpi.ops = ops;
 		slpi.light_hz = light_hz;
