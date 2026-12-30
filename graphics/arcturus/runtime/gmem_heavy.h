@@ -19,6 +19,20 @@ hm_cover_requested(uint32_t chip, const char *name, const char *args, const char
 	       n == strlen(name) && !memcmp(v, name, n);
 }
 
+/* With metal_cover: a draw goes when any one later draw covers it, not only one over the whole pass. metal_cover_part=0 leaves it out. */
+static inline bool
+hm_cover_part_requested(const char *name, const char *args, const char *probe, bool cover)
+{
+	const char *v;
+	size_t n;
+	if (!cover || !name) return false;
+	if (!strcmp(name, "ArcFetch") && probe) {
+		if (!hm_device_option(probe, "metal_cover_part", &v, &n)) return false;
+		if (v) return !(n == 1 && *v == '0');
+	}
+	return hm_device_option(args, "metal_cover_part", &v, &n) && !(v && n == 1 && *v == '0');
+}
+
 /* Only ArcFetch itself can arm the per-command-buffer comparison.
  * Reading this from ARC_ARGS keeps the pair independent of boot defaults. */
 static inline bool

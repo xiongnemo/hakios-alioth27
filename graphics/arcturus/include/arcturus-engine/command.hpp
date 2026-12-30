@@ -239,7 +239,7 @@ public:
     struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0;
                     // Last tiled pass, for the single-pass device pixel check.
                     uint32_t splitProposed = 0, splitLast = 0, splitAt = 0, splitFirst = 0, splitRest = 0;
-                    uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0, coverLoads = 0; };   // rectangles examined, known, full, draws and load events omitted
+                    uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0, coverLoads = 0, coverPlates = 0, coverHidden = 0; };   // rectangles examined, known, full, draws and load events omitted
    // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     const Counts& counts() const { return counts_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
@@ -286,7 +286,7 @@ public:
         // texture pointers. Only pass indices and bitsets leave this buffer.
         struct Pass {
             uint64_t sampled = 0;
-            uint32_t dead = 0, coverLoad = 0, known = 0, full = 0, veto = 0;
+            uint32_t dead = 0, hidden = 0, coverLoad = 0, known = 0, full = 0, veto = 0;
             Span spans[2][2];               // OpenPass::spans, and the area of those draws
             uint32_t wide[4] = {~0u, ~0u, 0, 0};
             uint32_t handle = 0, previous = 0, extra = 0, tail = 0;
@@ -427,6 +427,8 @@ public:
     void setGmemGrid(bool on) { gmemGrid_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
     void setCover(bool on) { cover_ = on; }
+    // (with setCover) a draw goes too when one later draw of its pass covers it, wherever on the screen: hidePlates
+    void setCoverPart(bool on) { coverPart_ = on; }
     // The draws under a later one that covers the whole pass, left out as the buffer is submitted (CommandQueue::submit):
     // CoreAnimation's vertices are in buffers it may write until its commit, so that is the first moment they can be read.
     // A draw's packet becomes a NOP of its length; its state, events and waits stay.
@@ -558,12 +560,22 @@ private:
     uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
-    bool cover_ = false;
+    bool cover_ = false, coverPart_ = false;
+    // (setCoverPart) a draw whose rectangle is to be read at the submit: SOLID it replaces all under it, ONE it is that
+    // rectangle and nothing else, so it may go when a later solid one covers it. The first kMaxPlates of a large pass.
+    struct Plate {
+        uint32_t draw;
+        bool solid, one;
+        CoverGeometry from;
+    };
+    static constexpr size_t kMaxPlates = 48;
+    std::vector<pm4::Packet> hidePlates(const std::vector<Plate>& plates, uint32_t gone, const std::vector<pm4::Packet>& packets) const;
     // a closed pass with such draws: its words (IB, or none: STREAM_), where each draw's packet is, and the draws
     struct LateCover {
         uint32_t* ib;
         std::vector<pm4::Packet> packets;
         std::vector<std::pair<uint32_t, CoverGeometry>> covers;
+        std::vector<Plate> plates;
         size_t pass;
         // The draw packets may be in an IB. Loads are ALWAYS in stream_,
         // at word offsets which survive appending another pass or buffer.
@@ -717,6 +729,8 @@ private:
         uint32_t wide[4] = {~0u, ~0u, 0, 0};
         bool coverUnsafe = false, overwrite = false;
         std::vector<std::pair<uint32_t, CoverGeometry>> covers;   // opaque draws whose rectangle is to be read at the submit
+        std::vector<Plate> plates;
+        bool wantsLate() const { return !covers.empty() || plates.size() > 1; }
         render::GmemPlan plan;
         // Only for the native grid trial. Draw tables are private, unsubmitted
         // pieces owned by this command buffer until after its fence.

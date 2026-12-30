@@ -112,7 +112,8 @@ def publish(staging, target, args, rev, engine, generation):
 def make(a, tmp, target, rev, engine):
     os.environ['TMPDIR'] = str(tmp)
     host = build(tmp,rev,engine)
-    require(R['run']([host],'info').split()[0] == a.generation, 'wrong target generation')
+    own = R['run']([host],'info').split()[0]
+    require(own == a.generation, 'wrong target generation: this engine has '+own)
     original = host
     if a.from_engine:
         source, binary = resolve(a.from_engine,a.builds)
