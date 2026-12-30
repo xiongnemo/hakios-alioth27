@@ -910,6 +910,19 @@ alioth_completion(void)
 		if (!strcmp(hakios_boards[i].name, "alioth")) found = &hakios_boards[i];
 	kona = true;
 	level = 1;
+	CHECK(found, "missing alioth board");
+	if (!found) return;
+	const struct hakios_board *original = found;
+	struct hakios_board copy = *original;
+	found = &copy;
+	uint32_t *blocks[] = { &copy.alioth_camera.camcc, &copy.alioth_camera.ife_lite0, &copy.alioth_camera.csiphy1 };
+	for (unsigned i = 0; i < 3; ++i) {
+		uint32_t saved = *blocks[i];
+		*blocks[i] = 0;
+		CHECK(!kona_prepare() && !gcc, "mapped registers with camera block %u missing", i);
+		*blocks[i] = saved;
+	}
+	found = original;
 	for (unsigned n = 1; n <= 3; ++n) {
 		kr.limit = n;
 		CHECK(kona_prepare(), "the board's gate, TITAN and sensor pin mapping at %u", n);
@@ -918,9 +931,14 @@ alioth_completion(void)
 	}
 	CHECK(hakios_board()->pins.tlmm + tlmm_pin_offset(48) == 0xf530000 &&
 	    hakios_board()->pins.tlmm + tlmm_pin_offset(101) == 0xf965000, "pins on wrong tiles");
+	/* Stop after the mappings, before any vote. A test pattern needs no CSI receiver. */
+	kr.limit = 0;
+	level = 3;
+	CHECK(!kona_prepare() && ife == 0xacd9000 && csid == ife + 0x200 && !csiphy && !kona_nom_attempted,
+	    "IFE Lite 0 pattern path");
+	arbiter_there();
 	level = 5;
-	ife = 0xacd9000;
-	csid = ife + 0x200;
+	CHECK(!kona_prepare() && csiphy == 0xac6c000 && !kona_nom_attempted, "IMX582 on CSIPHY 1");
 	smmu_context = 0x15090000;
 	kona_dma.active = true;
 	ring = frames = 0x1000000;

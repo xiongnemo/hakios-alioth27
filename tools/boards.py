@@ -111,6 +111,7 @@ SOC_SCHEMA = {
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False), 'modem_stream': ([int], False)},
     'pcie': PCIE_PORT, 'pcie_modem': PCIE_PORT,
+    'camera_kona': {'camcc': (int, True), 'ife_lite0': (int, True), 'csiphy1': (int, True)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
@@ -1049,6 +1050,17 @@ def load(problems=None):
             problems.add(f'{rel} [mic]', 'codec_reset is a pin of the SoC, 0 to 255')
         if 'alioth_camera' in data:
             plan = data['alioth_camera']
+            blocks = soc.get('camera_kona')
+            if not blocks or 'camera' in soc:
+                problems.add(rel, 'alioth-camera needs camera-kona in soc.dtsi and cannot use the SM7325 camera block')
+            elif isinstance(blocks, dict):
+                # Each mapping must fit in its own aligned window, with room for the last register.
+                spans = sorted((blocks[k], blocks[k] + size) for k, size in
+                               (('camcc', 0x10000), ('ife_lite0', 0x2200), ('csiphy1', 0x2000))
+                               if isinstance(blocks.get(k), int))
+                if any(start <= 0 or start & 0xfff or end > (1 << 32) for start, end in spans) or \
+                        any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+                    problems.add(rel, 'camera-kona needs nonzero, 4 KiB aligned, non-overlapping register blocks')
             if name != 'alioth' or data.get('soc') != 'sm8250' or 'camera' in data or \
                     plan.get('pmic_pins') != [48, 49, 77]:
                 problems.add(rel, 'alioth-camera needs the passive SM8250 board and TLMM PM8008 reset')
@@ -1417,7 +1429,10 @@ def table_text(socs, boards):
         if board.get('alioth_camera'):
             plan = board['alioth_camera']
             pins = plan['pmic_pins']
-            out.append(f'\t\t.alioth_camera = {{ .pmic_sda = {pins[0]}, .pmic_scl = {pins[1]}, .pmic_reset = {pins[2]}, .cell = {{')
+            blocks = soc['camera_kona']
+            out.append(f'\t\t.alioth_camera = {{ .camcc = {blocks["camcc"]:#010x}, .ife_lite0 = {blocks["ife_lite0"]:#010x}, '
+                       f'.csiphy1 = {blocks["csiphy1"]:#010x},')
+            out.append(f'\t\t\t.pmic_sda = {pins[0]}, .pmic_scl = {pins[1]}, .pmic_reset = {pins[2]}, .cell = {{')
             for chip in ('imx582', 's5k3t2', 'imx355', 's5k5e9'):
                 fields = ', '.join(map(str, plan[chip]))
                 out.append(f'\t\t\t{{ "{chip.upper()}", {fields} }},')

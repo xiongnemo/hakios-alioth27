@@ -272,11 +272,12 @@ static bool
 kona_prepare(void)
 {
 	const struct hakios_board *b = hakios_board();
-	if (leaving || !alioth_cam_plan(b) || b->clocks.gcc != 0x100000) return false;
+	if (leaving || !alioth_cam_plan(b) || b->clocks.gcc != 0x100000 ||
+	    !b->alioth_camera.camcc || !b->alioth_camera.ife_lite0 || !b->alioth_camera.csiphy1) return false;
 	gcc = ml_io_map(GCC_PHYS, 0x30000);
 	if (!gcc) return false;
 	if (kr.limit == 1) return true;
-	camcc = ml_io_map(0xad00000, 0x10000);
+	camcc = ml_io_map(b->alioth_camera.camcc, 0x10000);
 	if (!camcc) return false;
 	if (kr.limit == 2) return true;
 	if (level != 3) {
@@ -288,10 +289,10 @@ kona_prepare(void)
 	cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
 	if (!cmd_db) return false;
 	if (level < 3) return true;
-	ife = ml_io_map(0xacd9000, 0x2200);
+	ife = ml_io_map(b->alioth_camera.ife_lite0, 0x2200);
 	if (!ife) return false;
 	csid = ife + 0x200;
-	if (level != 3 && !(csiphy = ml_io_map(0xac6c000, 0x2000))) return false;
+	if (level != 3 && !(csiphy = ml_io_map(b->alioth_camera.csiphy1, 0x2000))) return false;
 	return kr.nom && kona_ife_votes();
 }
 

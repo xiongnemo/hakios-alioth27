@@ -506,8 +506,9 @@ struct hakios_board {
 		} sensors[4];
 	} cameras;
 
-	/* Passive SM8250 inventory, never the active SM7325 driver table. */
+	/* SM8250 camera-kona blocks and alioth-camera inventory, separate from the SM7325 driver table. */
 	struct {
+		uint32_t camcc, ife_lite0, csiphy1;
 		uint8_t pmic_sda, pmic_scl, pmic_reset;
 		struct alioth_cam_cell {
 			const char *chip;

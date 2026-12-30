@@ -8,9 +8,10 @@
   licence (`LICENSES/other/APSL-2.0`). So do `arch/arm64/boot/` and `kernel/deps/`, which were HakiOS's `xnuloader/` and
   `xnu-deps/`.
 - `components/`: each file keeps the licence of where it came from. What came from `userland/` and `darwin/`
-  (the Metal device and its compiler's tests, the camera's capture device, the audio plug-in, the libraries put
-  into Darwin's programs) keeps HakiOS's, as above; `components/metal/plugin/` (hakios-metal) and the files with an
-  `SPDX-License-Identifier` say their own.
+  (the camera's capture device, the audio plug-in, the libraries put into Darwin's programs) keeps HakiOS's,
+  as above. Files with an `SPDX-License-Identifier` specify their own licence.
+- [Arcturus Engine](graphics/arcturus/) carries its own [licence](graphics/arcturus/LICENSE) and
+  [third-party notices](graphics/arcturus/NOTICE).
 - `tools/`, `workbench/`, `arch/arm64/boot/dts/`, `bench`, `build.config.*` of this repository and the documentation written
   for it: MIT (`LICENSES/preferred/MIT`).
 
