@@ -78,7 +78,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `bl_dsi` | bl_dsi=ADDRESS the DSI controller's registers (physical) |
 | `bl_floor` | bl_floor=N backend soft: what is kept of a pixel at level 0, of 256 (default 24) |
 | `bl_le` | bl_bytes=1\|2 how many bytes the panel's 0x51 takes; bl_le=1: least significant first |
-| `bl_level` | bl_auto=1 automatic brightness from the start: bl_level= is held until the light sensor's first reading |
+| `bl_level` | the brightness of a start, 0 to 1000: kept through the system's own first setting (0.5), until somebody moves the slider; with bl_auto=1, until the light sensor's first reading |
 | `bl_lp` | bl_lp=0\|1 the command at the DSI's high speed or in its low power mode |
 | `bl_max` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |
 | `bl_min` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |

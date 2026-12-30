@@ -239,10 +239,12 @@ static struct {
 	{ "hw.backlight.shown", 300, 0 },
 };
 
+static const char *bootargs = "debug=0x8 bl_trace=1";
+
 static int
 sysctlbyname(const char *name, void *old, size_t *old_size, void *new, size_t new_size)
 {
-	static const char bootargs[] = "debug=0x8 bl_trace=1", backend[] = "soft";
+	static const char backend[] = "soft";
 
 	if (strcmp(name, "kern.bootargs") == 0 || strcmp(name, "hw.backlight.backend") == 0) {
 		const char *text = name[0] == 'k' ? bootargs : backend;
@@ -498,6 +500,50 @@ scenario_copy(void)
 	CHECK(numbers_made == 0, "%d numbers made and not released", numbers_made);
 }
 
+/*
+ * backboardd's own first setting (0.5), then the slider's: as it is on a boot line that says nothing of the start, kept
+ * from the panel where the line does; the client's half (any process) is the user's from the first
+ */
+static void
+start(const char *line, bool kept)
+{
+	struct test_cf *half = number(0.5), *fifth = number(0.2);
+	id key = (id)(void *)CFSTR("DisplayBrightness");
+	int before;
+
+	bootargs = line;
+	brightness_init();
+	original_set[SERVER] = their_set_property;
+	*sysctl_value("hw.backlight.level") = 60;
+	before = their_set.calls;
+	(void)set_property(SERVER, NULL, NULL, (id)half, key);
+	CHECK(*sysctl_value("hw.backlight.level") == (kept ? 60 : 500), "%s: %d", line, *sysctl_value("hw.backlight.level"));
+	CHECK(their_set.calls == before + 1, "CoreBrightness's own is called either way");
+	(void)set_property(SERVER, NULL, NULL, (id)fifth, key);
+	CHECK(*sysctl_value("hw.backlight.level") == 200, "%s: the second is the user's: %d", line, *sysctl_value("hw.backlight.level"));
+	(void)set_property(SERVER, NULL, NULL, (id)half, key);
+	CHECK(*sysctl_value("hw.backlight.level") == 500, "%s: 0.5 by hand is taken: %d", line, *sysctl_value("hw.backlight.level"));
+	CFRelease(half), CFRelease(fifth);
+}
+
+static void scenario_start_plain(void) { start("debug=0x8 bl_trace=1", false); }
+static void scenario_start_level(void) { start("debug=0x8 backlight=2 bl_level=60", true); }
+static void scenario_start_auto(void) { start("debug=0x8 bl_auto=1 bl_tick=16", true); }
+static void scenario_start_auto_off(void) { start("debug=0x8 bl_auto=0 bl_tick=16", false); }
+
+static void
+scenario_start_client(void)
+{
+	struct test_cf *half = number(0.5);
+
+	bootargs = "debug=0x8 bl_level=60";
+	brightness_init();
+	*sysctl_value("hw.backlight.level") = 60;
+	(void)set_property(CLIENT, NULL, NULL, (id)half, (id)(void *)CFSTR("DisplayBrightness"));
+	CHECK(*sysctl_value("hw.backlight.level") == 500, "%d", *sysctl_value("hw.backlight.level"));
+	CFRelease(half);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -509,6 +555,11 @@ main(int argc, char **argv)
 		{ "available", scenario_available },
 		{ "auto", scenario_auto },
 		{ "copy", scenario_copy },
+		{ "start_plain", scenario_start_plain },
+		{ "start_level", scenario_start_level },
+		{ "start_auto", scenario_start_auto },
+		{ "start_auto_off", scenario_start_auto_off },
+		{ "start_client", scenario_start_client },
 	};
 
 	if (argc < 2) {
