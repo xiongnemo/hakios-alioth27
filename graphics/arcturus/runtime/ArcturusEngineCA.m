@@ -4772,6 +4772,13 @@ hm_device_policy(uint32_t chip)
 		const bool alone = hm_vendor_way(chip, name, args, mine, "metal_frag_coord");
 		const bool nowait = hm_vendor_way(chip, name, args, mine, "metal_tile_nowait");
 		/* (metal_mrt_count=0: all the outputs a stage declares counted, written or not, as Mesa does and as before) */
+		if (mine != NULL && strstr(mine, "metal_fetch_try=") != NULL) {
+			unsigned flags = 0, event = 63;
+			if (sscanf(strstr(mine, "metal_fetch_try="), "metal_fetch_try=%u,%u", &flags, &event) >= 1) {
+				arcturus_engine_set_fetch_try(flags, event & 0x3f);
+				hm_print("metal-fetch-try: %u event %u\n", flags, event);
+			}
+		}
 		const bool counted = hm_vendor_way(chip, name, args, mine, "metal_mrt_count");
 		if (counted) arcturus_engine_set_mrt_count(1);
 		if (alone) arcturus_engine_set_frag_coord(1);

@@ -1908,7 +1908,11 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // iconservicesagent's icons came out with rows missing and their right edges cut straight (the contributions of the
     // right-hand edges lost). FLUSH_PER_OVERLAP_AND_OVERWRITE is turnip's mode for a sysmem feedback loop
     // (tu6_emit_prim_mode_sysmem, tu_pipeline.cc:3351-3380): flushed where primitives overlap, nothing where they do not.
-    const bool ordered = (fs.fbRead || o.fbReadOrderAll) && o.fbReadOrdered && gmem != nullptr;
+    const bool ordered = (fs.fbRead || o.fbReadOrderAll) && o.fbReadOrdered && gmem != nullptr && (fetchTry & 8) == 0;
+    if (fetchTry != 0 && gmem != nullptr && afterFetch && !fs.fbRead) {
+        if ((fetchTry & 2) != 0) event(stream, vgt_event_type(fetchTryEvent));
+        if ((fetchTry & 4) != 0) stream.waitForIdle();
+    }
     const bool orderedSysmem = fs.fbRead && o.fbReadOrderedSysmem && gmem == nullptr;
     const bool barrier = fs.fbRead && o.fbReadBarrier && (!ordered || !afterFetch);
     // (the CACHE_INVALIDATE event goes down the pipeline behind the draws before it, as turnip's barrier has it -- its
@@ -3173,7 +3177,8 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             pm4::Stream& into = conditional && o.gmemCondDraws ? tileDrawn : stream;
             if (fetch) {
                 if (load != 0 && tileWaits) into.waitForIdle();   // (render::tileWaits)
-                event(into, CACHE_INVALIDATE);
+                if ((fetchTry & 1) == 0) event(into, CACHE_INVALIDATE);
+                if ((fetchTry & 16) != 0) event(into, vgt_event_type(fetchTryEvent));
             }
             if (o.gmemGrouped && !o.gmemGroupedNoCtrlReset) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
             // (an IB2: the draws' words once in memory, not once a tile in the stream; IB2s, past what one IB_SIZE counts)

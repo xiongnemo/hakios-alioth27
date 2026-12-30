@@ -1,0 +1,16 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --fill n metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0
+/hakios/bin/ArcFetch --fill na metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=1
+/hakios/bin/ArcFetch --fill nc metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=2,63
+/hakios/bin/ArcFetch --fill nd metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=3,63
+/hakios/bin/ArcFetch --fill ne metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=2,49
+/hakios/bin/ArcFetch --fill nf metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=3,49
+/hakios/bin/ArcFetch --fill ng metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=5,63
+/hakios/bin/ArcFetch --fill nh metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=9,63
+/hakios/bin/ArcFetch --fill ni metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=16,63
+/hakios/bin/ArcFetch --fill nj metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=18,63
+/hakios/bin/ArcFetch --fill nk metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=3,25
+/hakios/bin/ArcFetch --fill nl metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=11,49
+/hakios/bin/ArcFetch --fill nm metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_fetch_try=3,38
