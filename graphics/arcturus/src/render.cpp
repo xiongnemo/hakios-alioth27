@@ -4769,6 +4769,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // (recorded both ways: the pass goes on in sysmem, what it has so far onto the stream)
         gmemWhy_ = gmemWhy;
         appendStream(stream_, open_->sysStream);
+        if (glass_) glassSys();
         open_->sysStream.clear();
         open_->bodies.clear();
         open_->coverUnsafe = true;  // the prefix has moved into another stream
@@ -5524,6 +5525,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         drawsProfiled_.push_back(dt);
         if (timed) drawStamp(uint32_t(2 * dt.slot));
     }
+    const size_t glassBegin = into.size(), glassAlt = open_->sysStream.size();
     if (open_->gmem && open_->grouped) {
         if (!staticsOk) open_->nonStatic = true;
         const StaticUse su{staticFound, &staticWords, &staticKey, staticHash};
@@ -5541,6 +5543,45 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     } else {
         appendStream(into, body);
         if (open_->dual) appendStream(open_->sysStream, bodySys);
+    }
+    if (glass_ && !glass_->reject) {
+        auto& g = *glass_;
+        std::vector<pm4::Packet> main, alt;
+        if (g.draws.size() >= kMaxProfiledDraws || passMerge_ || gmemSplit_ || d.indirect ||
+            !cover::gather(into, glassBegin, 1, main) ||
+            (open_->dual && !cover::gather(open_->sysStream, glassAlt, 1, alt))) {
+            g.reject = "draw";
+        } else {
+            Glass::Draw rec;
+            rec.at = main.front().at;
+            if (open_->dual) rec.alt = alt.front().at;
+            rec.index = open_->draws - 1;
+            // Use the same ordinal as frP, even across non-render work.
+            // Untimed draws use a separate range of segment numbers.
+            rec.pass = open_->tuneIdx < profiled_.size() ? uint32_t(open_->tuneIdx) :
+                g.draws.empty() ? 1000u : std::max(1000u, g.draws.back().pass + unsigned(!rec.index));
+            uint32_t area[4];
+            if (render::drawArea(pass, d, area))
+                rec.clip = uint64_t(area[2] - area[0] + 1) * (area[3] - area[1] + 1);
+            rec.key = "w=" + std::to_string(program.fs.k.numWords);
+            rec.key += program.fs.k.doubleThreadsize && !render::narrowWave(program.fs) ? " wave=128" : " wave=64";
+            rec.key += program.fs.fbRead ? " fb=1 sm=" : " fb=0 sm=";
+            unsigned n = 0;
+            for (const auto* sm : fsBindings.samplers) {
+                if (!sm) continue;
+                char word[12];
+                snprintf(word, sizeof word, "%x", sm->words[0]);
+                if (n++) rec.key += ",";
+                rec.key += word;
+            }
+            if (!n) rec.key += "-";
+            rec.key += " name=";
+            const char* name = program.name ? program.name : "?";
+            for (; *name && rec.key.size() < 480; ++name)
+                rec.key += *name > ' ' && *name <= '~' ? *name : '_';
+            if (*name) g.reject = "long-key";
+            g.draws.push_back(std::move(rec));
+        }
     }
     if (options.orderBufferWrites) {
         if (program.vs.k.numSsbos || !vsb->buffers.empty() || d.indirect || d.indexBuffer) open_->bufferStages |= 1;
@@ -5992,7 +6033,21 @@ void CommandBuffer::recordPassDraw(const Program& program, const RenderPass& pas
 }
 
 // the open pass's tail: what puts its colour and depth in memory, before anything else is recorded or the buffer runs
+// The dual recorder has chosen its linear stream. appendStream may
+// insert a marker, so relocate from the measured end of that stream.
+void CommandBuffer::glassSys() {
+    if (glass_->reject) return;
+    auto& draws = glass_->draws;
+    if (open_->draws > draws.size()) {
+        glass_->reject = "relocate";
+        return;
+    }
+    for (size_t i = draws.size() - open_->draws; i < draws.size(); ++i)
+        draws[i].at = stream_.size() - open_->sysStream.size() + draws[i].alt;
+}
+
 bool CommandBuffer::append(CommandBuffer& other) {
+    if (glass_) glass_->reject = "append";
     if (this == &other) return fail("cannot append a command buffer to itself");
     if (status_ > kEnqueued || other.status_ > kEnqueued) {
         return fail("append after commit");
@@ -6329,6 +6384,7 @@ void CommandBuffer::closePass(bool flushCache) {
         (!open_->dual || open_->draws < 60 || open_->fetches < open_->draws - open_->draws / 2 || !open_->read)) {
         if (open_->dual) {
             appendStream(stream_, open_->sysStream);
+            if (glass_) glassSys();
             open_->gmem = open_->dual = false;
             if (open_->tuneIdx < profiled_.size()) profiled_[open_->tuneIdx].sysmemWhy = "below 60 draws or less than half fetching";
         }
@@ -6377,6 +6433,7 @@ void CommandBuffer::closePass(bool flushCache) {
             appendStream(stream_, open_->headGmem);
         } else {
             appendStream(stream_, open_->sysStream);
+            if (glass_) glassSys();
             // (counted back from the end: appendStream puts a word of its own first)
             if (open_->wantsLate()) noteCovers(open_->sysStream, open_->coverSys, nullptr, stream_.size() - open_->sysStream.size());
             open_->gmem = false;
@@ -6649,6 +6706,20 @@ void CommandBuffer::closePass(bool flushCache) {
             }
         }
         appendStream(stream_, tiles);
+        if (glass_ && !glass_->reject && open_->draws) {
+            auto& g = *glass_;
+            if (split || bodies.size() != 1 || tileOptions.gmemBinningStage || !tileCount || open_->draws > g.draws.size()) {
+                g.reject = "layout";
+            } else {
+                size_t first = g.draws.size() - open_->draws;
+                for (size_t i = first; i < g.draws.size(); ++i) {
+                    g.draws[i].tiles = tileCount;
+                    g.draws[i].maySkip = binned != 0;   // CP_SKIP_IB2_ENABLE_GLOBAL
+                }
+                g.replays.push_back({first, open_->draws, stream_.size() - tiles.size(), stream_.size(),
+                    ib.gpuAddress(), reinterpret_cast<const uint32_t*>(ib.contents()), w.size(), binned != 0});
+            }
+        }
         if (loads) {
             // appendStream prefixes a marker. Count from the end rather
             // than assuming a fixed marker or predicate size.

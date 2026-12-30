@@ -12007,3 +12007,95 @@ TEST(cover_matrix_bounds_effects_and_aliases) {
         CHECK(!cover::opaque(y,a,b,fs));
     }
 }
+
+// Profiling is a diagnostic, not a different choice of pass or coverage.
+// Both IB1 and IB2 are captured. Fake counters advance by one per read.
+TEST(glass_only_samples_heavy_submissions_and_preserves_binning_and_culling) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    static std::vector<std::string> lines;
+    auto run = [](unsigned nth, unsigned window, bool heavy, bool tiled, bool capture) {
+        lines.clear();
+        FILE* file = capture ? std::tmpfile() : nullptr;
+        CHECK(!capture || file);
+        Rig r(file);
+        unsigned w = tiled ? 1080 : 256, h = tiled ? 2400 : 128;
+        auto tex = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto* pixels = static_cast<uint8_t*>(tex->contents());
+        std::memset(pixels, 0x38, tex->bytesPerRow() * h);
+        r.fake->setTestShadeRow([](uint8_t* p, uint32_t n, bool) {
+            std::memset(p, 0xa7, n * 4);
+        }, true);
+        std::string why;
+        auto data = newBuffer(*r.gpu, 4096, &why);
+        auto padding = newBuffer(*r.gpu, 4096, &why);
+        auto cb = r.queue->commandBuffer();
+        cb->setGlass(nth, window);
+        cb->setProfile(true);
+        cb->enableSubmitCost(1);
+        cb->setCover(true);
+        cb->setGmem(true);
+        cb->setGmemBinning(tiled);
+        if (!tiled) cb->setGmemMinDraws(32); // dual recorder chooses sysmem
+        RenderPass pass;
+        pass.color0 = tex.get();
+        auto* v = static_cast<float*>(data->contents());
+        for (unsigned i = 0; i < 3; ++i) {
+            coverQuad(v + i*64, .25f);
+            Bindings vs;
+            vs.buffers = {{data.get(), 256u*i}};
+            auto d = wholeDraw(6, w, h);
+            if (i != 2) d.scissor = {0,0,64,64};
+            CHECK(cb->draw(coverProgram(), pass, d, vs, {}));
+        }
+        cb->endRenderEncoder();
+        coverQuad(v + 128);
+        if (heavy) for (unsigned i = 0; i < 410; ++i) CHECK(cb->fill(*padding, 0, 256, 0x41));
+        CHECK_EQ(cb->streamWords() >= 28000, heavy);
+        cb->commit();
+        cb->waitUntilCompleted();
+        if (r.fake->stats().faults) std::fprintf(stderr, "%s\n", r.fake->stats().lastFault.c_str());
+        CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().coverDropped, 2u);
+        CHECK_EQ(cb->counts().binnedPasses, unsigned(tiled));
+        CHECK_EQ(cb->counts().tiles, tiled ? 10u : 0u);
+        cb->logGlass([](const char* s) { lines.emplace_back(s); });
+        std::vector<uint8_t> result;
+        if (file) {
+            std::fflush(file);
+            result.resize(std::ftell(file));
+            std::rewind(file);
+            CHECK_EQ(std::fread(result.data(), 1, result.size(), file), result.size());
+            std::fclose(file);
+        } else {
+            for (unsigned y = 0; y < h; ++y) {
+                const uint8_t* row = pixels + y * tex->bytesPerRow();
+                result.insert(result.end(), row, row + 4*w);
+            }
+        }
+        return result;
+    };
+    auto off = run(0,1,true,false,true);
+    CHECK(lines.empty());
+    run(2,1,false,false,false);
+    CHECK(lines.empty());
+    CHECK(off == run(2,1,true,false,true));
+    CHECK(lines.empty());
+    for (bool tile : {false, true}) {
+        unsigned nth = tile ? 1 : 2, window = tile ? 2 : 1;
+        auto reference = run(0,window,true,tile,false);
+        CHECK(reference == run(nth,window,true,tile,false));
+        CHECK_EQ(lines.size(), 6u);
+        if (lines.size() != 6) {
+            for (const auto& s : lines) std::fprintf(stderr, "%s\n", s.c_str());
+            continue;
+        }
+        CHECK(lines[0].find("=begin words=") != std::string::npos);
+        CHECK(lines[1].find("=id=0 w=") != std::string::npos);
+        for (unsigned i = 2; i < 4; ++i) CHECK(lines[i].find(" hit=0 ") != std::string::npos);
+        CHECK(lines[4].find(tile ? " G=10 hit=10 " : " G=0 hit=1 ") != std::string::npos);
+        CHECK(lines[4].find(tile ? " t=10 c=30 " : " t=1 c=3 ") != std::string::npos);
+        CHECK(lines[5].find("=end bad=0!") != std::string::npos);
+    }
+    CHECK(off == run(2,1,true,false,true));
+    CHECK(lines.empty()); // a third heavy frame does not consume another sample
+}

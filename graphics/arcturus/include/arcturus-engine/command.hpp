@@ -416,6 +416,10 @@ public:
     struct DrawTime { std::string name; double us; uint32_t pass = 0, area[4] = {}; int32_t slot = -1; };
     static constexpr uint32_t kMaxProfiledDraws = 512;
     void setProfileDraws(bool on) { profileDraws_ = on; }
+    // One isolated-draw sample in each armed four-second window. Record
+    // offsets, instrument only at submit, after routing and late culling.
+    void setGlass(uint32_t nth, uint32_t window);
+    void logGlass(void (*emit)(const char*)) const;
     // The pass log lists programs without adding per-draw idle waits.
     // Start before recording, read after successful completion.
     void enableColourLog(uint32_t width, uint32_t height) { enablePassLog(width, height); logColour_ = true; }
@@ -606,6 +610,30 @@ private:
     bool logCost_ = false;
     std::vector<PassCost> logCosts_;
     void recordPassDraw(const Program&, const RenderPass&, const Draw&, const Bindings&, const Bindings&);
+    struct Glass {
+        struct Draw {
+            std::string key;
+            size_t at = 0, alt = 0;
+            uint32_t pass = 0, index = 0, tiles = 0, slot = 0;
+            bool maySkip = false;
+            uint64_t clip = 0;
+        };
+        struct Replay {
+            size_t first, count, begin, end;
+            uint64_t gpu;
+            const uint32_t* body;
+            size_t words;
+            bool bin;
+        };
+        std::vector<Draw> draws;
+        std::vector<Replay> replays;
+        std::shared_ptr<Buffer> stamps;
+        uint32_t nth = 0, window = 0, words = 0, slots = 0;
+        const char* reject = nullptr;
+    };
+    std::unique_ptr<Glass> glass_;
+    void glassSys();
+    void instrumentGlass();
     bool profileDraws_ = false;
     std::vector<DrawTime> drawsProfiled_;
     uint32_t timedDraws_ = 0;   // (drawsProfiled_ with stamps: the next one's slot)

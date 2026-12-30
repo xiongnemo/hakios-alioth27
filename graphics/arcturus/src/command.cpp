@@ -683,6 +683,231 @@ void CommandBuffer::perfStamp(bool end) {
     use(*perfStamps_, true);
 }
 
+namespace {
+// A650 only. CP_ALWAYS_ON (19.2 MHz), CP cycles, RB 3D pixels, HLSQ
+// pixels, FS full ALU, half ALU and texture instructions. These selectors
+// are already used by the queue's diagnostic perf counters. Leave CP's
+// always-count assignment alone. No other profiler may own them here.
+constexpr uint32_t glassRegs[] = {0x0980, 0x0402, 0x04dc, 0x0446, 0x04b4, 0x04b6, 0x04aa};
+constexpr size_t glassN = sizeof(glassRegs) / sizeof(glassRegs[0]);
+constexpr size_t glassBytes = 2 * glassN * sizeof(uint64_t);
+constexpr size_t glassExtra = 2 * (1 + 4 * glassN);   // two WFI + counter pairs
+void glassStamp(pm4::Stream& s, uint64_t addr, bool after) {
+    s.waitForIdle();
+    for (size_t j = 0; j < glassN; ++j) {
+        // Time innermost, so the tick pair excludes the other reads.
+        size_t i = after ? j : glassN - 1 - j;
+        uint64_t out = addr + (i + after * glassN) * 8;
+        const uint32_t w[3] = {a6xx::CP_REG_TO_MEM_0_REG(glassRegs[i]) |
+            a6xx::CP_REG_TO_MEM_0_CNT(2) | a6xx::CP_REG_TO_MEM_0_64B, uint32_t(out), uint32_t(out >> 32)};
+        s.packet(a6xx::CP_REG_TO_MEM, w, 3);
+    }
+}
+} // namespace
+
+void CommandBuffer::setGlass(uint32_t nth, uint32_t window) {
+    if (!nth || !window || window > 2 || glass_ || counts_.draws || a6xx::kChipId != 0x06050002u) return;
+    glass_ = std::make_unique<Glass>();
+    glass_->nth = nth;
+    glass_->window = window;
+}
+
+void CommandBuffer::instrumentGlass() {
+    // Eligibility depends on the final, uninstrumented IB1 length, just
+    // like tl: Q. Sample the Nth heavy job once per window per process.
+    static std::atomic<unsigned> seen[2]{};
+    auto& g = *glass_;
+    if (stream_.size() < 28000 || seen[g.window - 1].fetch_add(1) + 1 != g.nth) {
+        glass_.reset();
+        return;
+    }
+    if (g.reject) return;
+    g.reject = "conflict";
+    if (perfStamps_ || profileDraws_ || g.draws.empty() || g.draws.size() != counts_.draws || uses_.size() > 8192 - 3 ||
+        stream_.size() > pm4::kMaxIbWords - 128) return;
+    g.words = uint32_t(stream_.size());
+    g.reject = "budget";
+    size_t capacity = 0;
+    for (auto& d : g.draws) {
+        d.slot = g.slots;
+        if (g.slots >= 8192 || d.tiles > 8192 - g.slots) return;
+        g.slots += std::max(d.tiles, 1u);
+        if (!d.tiles) capacity += glassExtra + 8;
+    }
+    for (const auto& r : g.replays) {
+        if (!r.count || r.first >= g.draws.size() || r.count > g.draws.size() - r.first) return;
+        size_t n = r.words + r.count * glassExtra;
+        if (n > pm4::kMaxIbWords) return;
+        capacity += n * g.draws[r.first].tiles;
+    }
+    if (capacity > (12u << 18)) return;   // 12 MiB of PM4, no image copies
+    g.reject = "storage";
+    std::string why;
+    auto stamps = queue_.takeBuffer(glassBytes * g.slots, &why);
+    if (!stamps) return;
+    auto code = queue_.takeBuffer(4 * capacity, &why, false);
+    if (!code) return;
+    memset(stamps->contents(), 0, glassBytes * g.slots);
+
+    // Work on a copy until *every* patch has checked out. The render
+    // bodies live in CPU-owned, retained command memory. The binning
+    // pass keeps the original body. Never grow a conditional region in
+    // IB1 and never insert or move a draw inside a state group.
+    g.reject = "packet";
+    auto top = stream_.words();
+    size_t used = 0;
+    auto install = [&](size_t at, const pm4::Stream& body) {
+        if (body.size() > capacity - used || body.size() > pm4::kMaxIbWords || at + 4 > top.size()) return false;
+        memcpy(static_cast<uint32_t*>(code->contents()) + used, body.words().data(), body.size() * 4);
+        const uint64_t gpu = code->gpuAddress() + 4 * used;
+        top[at] = pm4::type7(pm4::kIndirectBuffer, 3);
+        top[at+1] = uint32_t(gpu);
+        top[at+2] = uint32_t(gpu >> 32);
+        top[at+3] = uint32_t(body.size());
+        used += body.size();
+        return true;
+    };
+    auto draw = [&](pm4::Stream& out, const uint32_t* data, size_t size, size_t& pos,
+                    Glass::Draw& d, unsigned tile) {
+        if (d.at < pos || d.at >= size) return false;
+        const auto h = pm4::decode(data[d.at]);
+        if (h.kind != pm4::Header::kCommand || (h.count != 3 && h.count != 7) ||
+            h.count >= size - d.at || (h.opcode != a6xx::CP_DRAW_INDX_OFFSET && h.opcode != pm4::kNop)) return false;
+        if (h.opcode == pm4::kNop) d.maySkip = true;
+        if (d.at > pos) out.appendWords(data + pos, d.at - pos);
+        const uint64_t dst = stamps->gpuAddress() + glassBytes * (d.slot + tile);
+        if (h.opcode != pm4::kNop) glassStamp(out, dst, false);
+        out.appendWords(data + d.at, 1 + h.count);
+        if (h.opcode != pm4::kNop) glassStamp(out, dst, true);
+        pos = d.at + 1 + h.count;
+        return true;
+    };
+    for (const auto& r : g.replays) {
+        unsigned tile = 0;
+        bool bin = r.bin;
+        if (r.end > top.size()) return;
+        for (size_t at = r.begin; at < r.end;) {
+            const auto h = pm4::decode(top[at]);
+            if (h.kind == pm4::Header::kBad || h.count >= r.end - at) return;
+            if (h.kind == pm4::Header::kCommand && h.opcode == pm4::kIndirectBuffer &&
+                h.count == 3 && (top[at+1] | (uint64_t(top[at+2]) << 32)) == r.gpu && top[at+3] == r.words) {
+                if (bin) bin = false;
+                else {
+                    if (tile >= g.draws[r.first].tiles) return;
+                    pm4::Stream out;
+                    size_t pos = 0;
+                    for (size_t i = r.first; i < r.first + r.count; i++)
+                        if (!draw(out, r.body, r.words, pos, g.draws[i], tile)) return;
+                    if (pos < r.words) out.appendWords(r.body + pos, r.words - pos);
+                    if (!install(at, out)) return;
+                    ++tile;
+                }
+            }
+            at += h.count + 1;
+        }
+        if (tile != g.draws[r.first].tiles) return;
+    }
+    for (auto& d : g.draws) {
+        if (d.tiles) continue;
+        pm4::Stream out;
+        size_t pos = d.at;
+        if (!draw(out, top.data(), top.size(), pos, d, 0)) return;
+        if (pm4::decode(top[d.at]).opcode == pm4::kNop) continue;
+        if (!install(d.at, out)) return;
+        if (pos - d.at == 8) top[d.at + 4] = pm4::type7(pm4::kNop, 3);
+    }
+    pm4::Stream replacement;
+    replacement.waitForIdle();
+    for (const auto& c : kPerfCounters) {
+        uint32_t v;
+        switch (c.value) {
+            case 0x04dc: v = 29; break;
+            case 0x0446: v = 19; break;
+            case 0x04aa: v = 37; break;
+            case 0x0402: case 0x04b4: case 0x04b6: v = c.countable; break;
+            default: continue;
+        }
+        replacement.registers(c.select, &v, 1);
+    }
+    const size_t prefix = replacement.size();
+    replacement.appendWords(top);
+    for (const auto& c : kPerfCounters) {
+        if (c.value == 0x04dc || c.value == 0x0446 || c.value == 0x04aa) {
+            const uint32_t v = c.countable;
+            replacement.registers(c.select, &v, 1);
+        }
+    }
+    if (replacement.size() > pm4::kMaxIbWords) return;
+    for (auto& up : uploads_) for (auto& at : up.words) at += prefix;
+    stream_ = std::move(replacement);
+    keep(code);
+    use(*code, false);
+    keep(stamps);
+    use(*stamps, true);
+    g.stamps = std::move(stamps);
+    g.reject = nullptr;
+}
+
+void CommandBuffer::logGlass(void (*emit)(const char*)) const {
+    if (!glass_ || !emit || status() != kCompleted) return;
+    const auto& g = *glass_;
+    char s[640];
+    // Keep even long variant names within the IOLog limit after the
+    // process header. The reader requires consecutive parts and a trailer.
+    auto record = [&](const char* payload) {
+        char line[160];
+        for (unsigned i = 0;; ++i) {
+            size_t left = strlen(payload);
+            snprintf(line, sizeof line, "glD: q=%u +%u%c%.120s!", fence_, i, left > 120 ? '+' : '=', payload);
+            emit(line);
+            if (left <= 120) break;
+            payload += 120;
+        }
+    };
+    if (g.reject || !g.stamps) {
+        snprintf(s, sizeof s, "glD: q=%u skip=%s", fence_, g.reject ? g.reject : "missing");
+        emit(s);
+        return;
+    }
+    snprintf(s, sizeof s, "begin words=%u draws=%u tiles=%u", g.words, unsigned(g.draws.size()), g.slots);
+    record(s);
+    const auto* data = static_cast<const uint64_t*>(g.stamps->contents());
+    std::map<std::string, unsigned> ids;
+    unsigned bad = 0, index = 0, executed = 0;
+    for (const auto& d : g.draws) {
+        auto it = ids.emplace(d.key, unsigned(ids.size()));
+        const unsigned id = it.first->second;
+        if (it.second) {
+            snprintf(s, sizeof s, "id=%u %s", id, d.key.c_str());
+            record(s);
+        }
+        unsigned hit = 0;
+        unsigned long long sum[glassN] = {};
+        for (unsigned t = 0; t < std::max(d.tiles, 1u); ++t) {
+            const uint64_t* a = data + 2 * glassN * (d.slot + t);
+            const uint64_t* b = a + glassN;
+            // A skipped IB2 or a late-cull NOP leaves its whole slot zero.
+            if (std::all_of(a, b + glassN, [](uint64_t v) { return v == 0; })) {
+                if (!d.maySkip) ++bad;
+                continue;
+            }
+            if (!a[0] || b[0] <= a[0] || b[1] <= a[1]) { ++bad; continue; }
+            ++hit;
+            for (size_t i = 0; i < glassN; ++i) {
+                if (b[i] < a[i]) ++bad;
+                else sum[i] += b[i] - a[i];
+            }
+        }
+        snprintf(s, sizeof s, "d=%u p=%u i=%u id=%u G=%u hit=%u clip=%llu t=%llu c=%llu r=%llu h=%llu f=%llu a=%llu x=%llu",
+                 index++, d.pass, d.index, id, d.tiles, hit, (unsigned long long)d.clip,
+                 sum[0], sum[1], sum[2], sum[3], sum[4], sum[5], sum[6]);
+        executed += hit;
+        record(s);
+    }
+    snprintf(s, sizeof s, "end bad=%u", bad + unsigned(!executed));
+    record(s);
+}
+
 void CommandBuffer::setPerfCounters() {
     if (perfStamps_ != nullptr || counts_.passes != 0) return;
     if (!counterPair_) setProfile(true);
@@ -1304,6 +1529,7 @@ CommandBuffer::~CommandBuffer() {
     if (finished_ && owner_ != nullptr) {
         queue_.giveBuffer(std::move(profileStamps_));
         queue_.giveBuffer(std::move(drawStamps_));
+        if (glass_) queue_.giveBuffer(std::move(glass_->stamps));
     }
     // the record of its last pass, with its streams' memory, for the next command buffer's first pass (render.cpp)
     if (sparePass_ != nullptr) sparepass::give(sparePass_.release(), [](void* p) { delete static_cast<OpenPass*>(p); });
@@ -1331,7 +1557,7 @@ void CommandBuffer::finish(Status s, bool recycle) {
     writersHeld_ = false;   // (not recycled: the GPU may write yet, and they stay counted for good)
     status_ = s;
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
-    if (s == kCompleted && tuning_) {
+    if (s == kCompleted && tuning_ && !(glass_ && glass_->stamps)) {
         for (const PassTime& t : passTimes()) {
             if (t.tuneKey != 0) queue_.tuned(t.tuneKey, t.tiles != 0, t.us);
         }
@@ -1699,6 +1925,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         cb->perfStamp(true);
         cb->stream_.waitMemWrites();
     }
+    if (cb->glass_) cb->instrumentGlass();
     if (cost) cost->at[C::EndPass] = gpu_.transport().nowNs();
     const std::vector<uint32_t>& w = cb->stream_.words();
     if (cb->passMerge_) cb->merge_.words = uint32_t(w.size()); // stream storage returns to the pool before completion

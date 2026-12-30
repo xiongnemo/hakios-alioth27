@@ -864,6 +864,8 @@ void arcturus_engine_cb_log_passes(arcturus_engine_cb *cb, unsigned min_us, unsi
 /* each draw of CB's sysmem passes timed alone (CommandBuffer::setProfileDraws, before anything is recorded) and, once it
  * has completed, draw I's program name (valid while CB lives) and microseconds; the count is returned, -1 past them */
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb *cb, int on);
+void arcturus_engine_cb_set_glass(arcturus_engine_cb *cb, unsigned nth, unsigned window);
+void arcturus_engine_cb_log_glass(arcturus_engine_cb *cb, void (*emit)(const char *));
 int arcturus_engine_cb_draw_time(arcturus_engine_cb *cb, unsigned i, const char **name, double *us);
 /* draw I's pass (an index of arcturus_engine_cb_pass_time's) and the pixels it can touch, X0 Y0 X1 Y1; -1 past them */
 int arcturus_engine_cb_draw_place(arcturus_engine_cb *cb, unsigned i, unsigned *pass, unsigned area[4]);
