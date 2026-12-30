@@ -84,6 +84,14 @@ class Links(Sandbox):
         self.assertIn('README.md:1: `tools/gone.py` is not in the repository', complained)
         self.assertNotIn('thing.py', complained)
 
+    def test_graphics_paths_after_the_move_are_checked(self):
+        self.write('graphics/arcturus/driver.m', '')
+        self.write('README.md', '`graphics/arcturus/driver.m` and `graphics/arcturus/missing.m`.\n')
+        code, _, complained = self.run_tool(self.links)
+        self.assertEqual(code, 1)
+        self.assertIn('`graphics/arcturus/missing.m` is not in the repository', complained)
+        self.assertNotIn('driver.m', complained)
+
     def test_what_the_builds_make_may_be_named_before_it_is_made(self):
         # (what .gitignore keeps out at a place of its own: a fresh checkout, or a release's tree, has none of it yet)
         self.write('.gitignore', '/tools/made.h\n/tools/out/\n/tools/fw-*/\n*.o\n')

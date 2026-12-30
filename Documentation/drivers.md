@@ -141,8 +141,9 @@ and whole percent, with no additional bus traffic. See the [loader](../arch/arm6
   Only an observed device can confirm SpringBoard's indicator and sound.
 
 Register sources are the board's PM8150B SID 2 SMB5 and FG Gen4 nodes, the K40 16.5
-`hakios.battery.c` gauge conversions, and the SM8250 Linux `drivers/power/supply/qcom`
-definitions in `smb5-reg.h`, `qpnp-smb5.c` (`smb5_pm8150b_params`) and
+`hakios.battery.c` gauge conversions, and the SM8250 Linux power supply driver
+in the external kernel tree (`$LINUX_SRC/drivers/power/supply/qcom`). Its register definitions
+are in `smb5-reg.h`, `qpnp-smb5.c` (`smb5_pm8150b_params`) and
 `smb5-lib.c` (`smblib_get_apsd_result`, `smblib_get_prop_input_current_settled`).
 
 **How long the charge lasts.** Darwin's power source says it in minutes, as a fuel gauge of Apple's does:
