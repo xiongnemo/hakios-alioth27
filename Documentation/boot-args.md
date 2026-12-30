@@ -72,13 +72,13 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `alioth_panel` | alioth_panel=120: the panel's timing goes through the same FIFO (board/alioth_panel.h), which wants the length register as the firmware left it; and at the run's end nobody is left to give the lock back |
 | `backlight` | backlight=1 the profile's backend, read only: the DSI controller's version and state logged |
-| `bl_auto` | bl_auto=1 automatic brightness from the start: bl_level= is held until the light sensor's first reading |
+| `bl_auto` | bl_auto=1 automatic brightness from the start: the level at boot is held until the light sensor's first reading |
 | `bl_backend` | bl_backend=dcs\|soft\|none |
 | `bl_bytes` | bl_bytes=1\|2 how many bytes the panel's 0x51 takes; bl_le=1: least significant first |
 | `bl_dsi` | bl_dsi=ADDRESS the DSI controller's registers (physical) |
 | `bl_floor` | bl_floor=N backend soft: what is kept of a pixel at level 0, of 256 (default 24) |
 | `bl_le` | bl_bytes=1\|2 how many bytes the panel's 0x51 takes; bl_le=1: least significant first |
-| `bl_level` | the brightness of a start, 0 to 1000: kept through the system's own first setting (0.5), until somebody moves the slider; with bl_auto=1, until the light sensor's first reading |
+| `bl_level` | bl_level=N the level at boot, 0 to 1000 (default 600; 130 with automatic brightness), kept through the system's own first setting (0.5) until somebody moves the slider |
 | `bl_lp` | bl_lp=0\|1 the command at the DSI's high speed or in its low power mode |
 | `bl_max` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |
 | `bl_min` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |
@@ -374,12 +374,10 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `cam_zoom` | cam_zoom=1 on the single live IMX582 pairs the rear Photo buttons with the full frame and a 2× digital crop. Keep the dial limit. Use `cam_zoom=2` to log the original points and requests only. Off by default. |
 | `alioth_cam` | alioth_cam=1 opts into the K40 main camera stages, with the owner present for every hardware write. |
 | `alioth_cam_bus` | alioth_cam_bus=1 with cam=0 tests and restores the two idle alioth GCC camera gates. |
 | `alioth_cam_gcc` | alioth_cam_gcc=1 reads the two GCC camera gates on alioth with cam absent or zero. |
 | `alioth_cam_nom` | alioth_cam_nom=1 explicitly permits the shared MMCX and MX votes to stay until reset for IFE trials. |
-| `cam_noover=1` | Pair a disabled primary rect with no spatial over-capture on the live IMX582. Off by default. `cam_noprimary=0` leaves both flags alone. `cam_preview_trace=1` logs bounded fence and crop requests without changing them. |
 | `alioth_cam_plan` | alioth_cam_plan=1 with cam=0 checks the four expected board identities in memory only. |
 | `cam` | sensors, modes and frame headers are cam=5's, from the same tables in fw/, but nothing of the phone is touched: the frames are a colour chart made here -- eight bars (white, beige, red, yellow, green, cyan, blue, 18 % grey) over a grey ramp -- in RAW10 in the sensor's own Bayer order, as bright as t… |
 | `cam_after` | cam_after=N: how many seconds after the start the camera is looked at (default 20: the system up first) |
