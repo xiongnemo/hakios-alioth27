@@ -910,7 +910,6 @@ are ignored. `equal-diagonal64` means only that a 72-byte payload has three equa
 eight-byte diagonal groups and zeros elsewhere. This does not identify the numeric format
 or calibrate a panel. Neither switch changes display capabilities, backlight or panel commands.
 
-<<<<<<< HEAD
 ### K40 camera preview
 
 On A650, `alioth_cam=1 cam=5 alioth_cam_nom=1` also shows the device to
@@ -921,7 +920,7 @@ diagnostics and `cam_fake=1` do not enable this path. Use `metal_camera=0`
 to suppress this implicit request or `metal_camera=1` for the independent
 enumeration trial. Explicit exclusions still win. Check `metal-camera:`
 and the image queue in the live graph, then verify the viewfinder on screen.
-=======
+
 ### Sample individual draws in a heavy compositor submission
 
 On A650, `gpu_cost_at=S metal_glass=N` instruments only the Nth backboardd
@@ -944,7 +943,6 @@ The probe skips incompatible recording modes, indirect draws, unsupported
 bodies and jobs over 512 draws, 8192 replay slots or 12 MiB of new command
 storage. A `skip` leaves the original stream intact. Leave merge, split,
 per-draw profiling and other counter probes off for this run.
->>>>>>> w26-glass133
 
 ### Inspect a short compositor submission
 
