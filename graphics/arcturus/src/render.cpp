@@ -1444,16 +1444,6 @@ bool writesDeviceBuffers(const Program& program) {
 // A draw, either WHOLE (its own pass: the batch start, the pass begin, the clears, the draw, the tail) or inside a pass
 // encodeBegin opened (the draw's state and the draw alone: TABLE is then the draw's own, holding only its descriptors;
 // the pass's table, which the batch start pointed the border colours at and the tail writes, is the pass's)
-// (fetchTry 128 and 256) which input a stage that asks for none is given all the same, 0 for any other stage
-static uint32_t bareInput(const Stage& fs) {
-    if ((fetchTry & 384) == 0 || fs.kind != kStageFragment || fs.fragcoordCompmask != 0 || fs.totalIn != 0 || fs.fbRead != 0 || fs.perSamp != 0 ||
-        fs.numSamplerPrefetch != 0 || validReg(fs.faceRegid) || validReg(fs.sampleIdRegid) || validReg(fs.sampleMaskInRegid)) return 0;
-    for (uint32_t i = 0; i < IJ_COUNT; i++) {
-        if (validReg(fs.ijRegid[i])) return 0;
-    }
-    return fetchTry & 384;
-}
-
 bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings,
                 const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
                 const Options& oIn, bool whole, const GmemPlan* gmem = nullptr, bool afterFetch = false, pm4::Stream* statics = nullptr,
@@ -1918,11 +1908,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // iconservicesagent's icons came out with rows missing and their right edges cut straight (the contributions of the
     // right-hand edges lost). FLUSH_PER_OVERLAP_AND_OVERWRITE is turnip's mode for a sysmem feedback loop
     // (tu6_emit_prim_mode_sysmem, tu_pipeline.cc:3351-3380): flushed where primitives overlap, nothing where they do not.
-    const bool ordered = (fs.fbRead || o.fbReadOrderAll) && o.fbReadOrdered && gmem != nullptr && (fetchTry & 8) == 0;
-    if (fetchTry != 0 && gmem != nullptr && afterFetch && !fs.fbRead) {
-        if ((fetchTry & 2) != 0) event(stream, vgt_event_type(fetchTryEvent));
-        if ((fetchTry & 4) != 0) stream.waitForIdle();
-    }
+    const bool ordered = (fs.fbRead || o.fbReadOrderAll) && o.fbReadOrdered && gmem != nullptr;
     const bool orderedSysmem = fs.fbRead && o.fbReadOrderedSysmem && gmem == nullptr;
     const bool barrier = fs.fbRead && o.fbReadBarrier && (!ordered || !afterFetch);
     // (the CACHE_INVALIDATE event goes down the pipeline behind the draws before it, as turnip's barrier has it -- its
@@ -2159,7 +2145,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     if (o.programFs) {
         programOf(fs, fsBindings, fsRanges, fsUbos, fsProgram,
-                  spFsCtrlReg0(std::max(uint32_t(fs.k.maxReg + 1), bareInput(fs) ? 1u : 0u), uint32_t(fs.k.maxHalfReg + 1), fs.k.branchstackHw, fsThreads, fs.totalIn != 0, fs.needFullQuad != 0,
+                  spFsCtrlReg0(uint32_t(fs.k.maxReg + 1), uint32_t(fs.k.maxHalfReg + 1), fs.k.branchstackHw, fsThreads, fs.totalIn != 0, fs.needFullQuad != 0,
                                fs.needPixlod != 0, fs.k.earlyPreamble, fs.k.mergedRegs),
                   REG_A6XX_SP_FS_CTRL_REG0, REG_A6XX_SP_FS_INSTRLEN, REG_A6XX_SP_FS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_FS_PVT_MEM_HW_STACK_OFFSET);
     }
@@ -2299,16 +2285,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     const bool centerRhw = validReg(ij[IJ_PERSP_CENTER_RHW]);
     const bool needSize = validReg(fs.faceRegid) ||
                           (fs.fragcoordCompmask & (fragCoordAlone && !centerRhw ? ~0x3u : ~0u)) != 0;
-    // (bareInput) a stage that reads nothing: its place, or a barycentric, into r0.x and r0.y before its first instruction
-    const uint32_t bare = bareInput(fs), placeRegid = (bare & 128) != 0 ? 0u : fs.fragCoordRegid;
-    const uint32_t ijbits = ijBits(ij, needSize, perSamp && centerRhw) | ((bare & 256) != 0 ? A6XX_GRAS_CNTL_IJ_PERSP_PIXEL : 0u);
-    const uint32_t placeMask = fs.fragcoordCompmask | ((bare & 128) != 0 ? 3u : 0u);
+    const uint32_t ijbits = ijBits(ij, needSize, perSamp && centerRhw);
     if (o.fsInputs) {
         {
             // with the prefetch commands after it in the same pkt4 (fd6 emit_fs_inputs, fd6_program.cc:947-971; A6XX keeps the
             // slots in the command, no SP_FS_BINDLESS_PREFETCH_CMD)
             uint32_t w[1 + kMaxSamplerPrefetch];
-            w[0] = spFsPrefetchCntl(fs.numSamplerPrefetch, !validReg(ij[IJ_PERSP_PIXEL]) && (bare & 256) == 0, fs.prefetchEndOfQuad != 0);
+            w[0] = spFsPrefetchCntl(fs.numSamplerPrefetch, !validReg(ij[IJ_PERSP_PIXEL]), fs.prefetchEndOfQuad != 0);
             for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
                 const SamplerPrefetch& pf = fs.prefetch[i];
                 w[1 + i] = spFsPrefetchCmd(pf.src, pf.sampId, pf.texId, pf.dst, pf.wrmask, pf.half != 0, pf.cmd);
@@ -2317,28 +2300,19 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
         regs(sFsInputs, REG_A6XX_HLSQ_CONTROL_1_REG,
              {hlsqControl1Reg(), hlsqControl2Reg(fs.faceRegid, fs.sampleIdRegid, fs.sampleMaskInRegid, ij[IJ_PERSP_CENTER_RHW]),
-              hlsqControl3Reg((bare & 256) != 0 ? 0u : ij[IJ_PERSP_PIXEL], ij[IJ_LINEAR_PIXEL], ij[IJ_PERSP_CENTROID], ij[IJ_LINEAR_CENTROID]),
-              hlsqControl4Reg(ij[IJ_PERSP_SAMPLE], ij[IJ_LINEAR_SAMPLE], placeRegid, validReg(fs.fragCoordRegid) ? fs.fragCoordRegid + 2 : kRegidNone),
+              hlsqControl3Reg(ij[IJ_PERSP_PIXEL], ij[IJ_LINEAR_PIXEL], ij[IJ_PERSP_CENTROID], ij[IJ_LINEAR_CENTROID]),
+              hlsqControl4Reg(ij[IJ_PERSP_SAMPLE], ij[IJ_LINEAR_SAMPLE], fs.fragCoordRegid, validReg(fs.fragCoordRegid) ? fs.fragCoordRegid + 2 : kRegidNone),
               hlsqControl5Reg()});
         reg(sFsInputs, REG_A6XX_HLSQ_FS_CNTL_0, hlsqFsCntl0(fsThreads, fs.totalIn != 0));
-        reg(sFsInputs, REG_A6XX_GRAS_CNTL, grasCntl(ijbits, placeMask));
+        reg(sFsInputs, REG_A6XX_GRAS_CNTL, grasCntl(ijbits, fs.fragcoordCompmask));
         regs(sFsInputs, REG_A6XX_RB_RENDER_CONTROL0,
-             {rbRenderControl0(ijbits, placeMask, fs.totalIn != 0),
+             {rbRenderControl0(ijbits, fs.fragcoordCompmask, fs.totalIn != 0),
               rbRenderControl1(validReg(fs.faceRegid), validReg(fs.sampleIdRegid), validReg(fs.sampleMaskInRegid), validReg(ij[IJ_PERSP_CENTER_RHW]),
                                fragcoordMode)});
         reg(sFsInputs, REG_A6XX_RB_SAMPLE_CNTL, perSamp ? A6XX_RB_SAMPLE_CNTL_PER_SAMP_MODE : 0u);
         reg(sFsInputs, REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL,
             (validReg(fs.sampleIdRegid) ? A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID : 0u) | A6XX_GRAS_LRZ_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE(fragcoordMode));
         reg(sFsInputs, REG_A6XX_GRAS_SAMPLE_CNTL, perSamp ? A6XX_GRAS_SAMPLE_CNTL_PER_SAMP_MODE : 0u);
-        if ((fetchTry & 96) != 0 && fs.fbRead != 0 && gmem != nullptr) {
-            // (as the vendor's driver has a fetch: once a sample, 64, and the sample's number asked for, 32)
-            reg(sFsInputs, REG_A6XX_RB_SAMPLE_CNTL, A6XX_RB_SAMPLE_CNTL_PER_SAMP_MODE);
-            reg(sFsInputs, REG_A6XX_GRAS_SAMPLE_CNTL, A6XX_GRAS_SAMPLE_CNTL_PER_SAMP_MODE);
-            if ((fetchTry & 32) != 0) {
-                reg(sFsInputs, REG_A6XX_RB_RENDER_CONTROL1, 0x8u);
-                reg(sFsInputs, REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL, A6XX_GRAS_LRZ_PS_INPUT_CNTL_SAMPLEID);
-            }
-        }
         uint32_t disable[kVpcVarDisableRegs];
         for (uint32_t i = 0; i < kVpcVarDisableRegs; i++) disable[i] = vpcVarDisable(link.varmask[i]);
         sFsInputs.registers(regVpcVarDisable(0), disable, kVpcVarDisableRegs);
@@ -3199,8 +3173,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             pm4::Stream& into = conditional && o.gmemCondDraws ? tileDrawn : stream;
             if (fetch) {
                 if (load != 0 && tileWaits) into.waitForIdle();   // (render::tileWaits)
-                if (o.gmemTileInvalidate && (fetchTry & 1) == 0) event(into, CACHE_INVALIDATE);
-                if ((fetchTry & 16) != 0) event(into, vgt_event_type(fetchTryEvent));
+                if (o.gmemTileInvalidate) event(into, CACHE_INVALIDATE);
             }
             if (o.gmemGrouped && !o.gmemGroupedNoCtrlReset) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
             // (an IB2: the draws' words once in memory, not once a tile in the stream; IB2s, past what one IB_SIZE counts)

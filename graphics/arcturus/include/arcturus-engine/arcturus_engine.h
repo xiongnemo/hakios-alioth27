@@ -760,8 +760,6 @@ void arcturus_engine_set_frag_coord(int on);
 void arcturus_engine_set_mrt_count(int on);
 /* 1: no cache invalidate at the start of a tile, the first fetch has its own (render::tileQuiet) */
 void arcturus_engine_set_tile_quiet(int on);
-/* a measuring program's: other ways round a framebuffer fetch in tiles (render::fetchTry) */
-void arcturus_engine_set_fetch_try(unsigned flags, unsigned event);
 /* a measuring program's record of its own command buffers, a line at a time (engine::streamDump); NULL: none */
 void arcturus_engine_set_stream_dump(void (*emit)(const char *line));
 int arcturus_engine_cb_perf_counters(arcturus_engine_cb *cb, char *out, unsigned cap);
