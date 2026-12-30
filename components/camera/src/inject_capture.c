@@ -318,24 +318,40 @@ static bool camera;                     /* /dev/hakios-camera is there */
 extern OSStatus hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out);
 
 #ifdef HAKIOS_IOS27
-extern void *hakios_camera_thumbnail_sinks(void *requested);
-static id (*original_thumbnail_sinks)(id, SEL);
-
-/* In 24B119 the graph builder passes videoThumbnailSinkOutput directly
- * to BWGraph. Never request that optional branch on a source without the
- * tap. An unknown Depth handler is independent and is already ignored. */
+/* Use class-checked object getters only. Never log a sample or a client object. */
 static id
-thumbnail_sinks(id self, SEL cmd)
+graph_object(id obj, const char *name)
 {
-	static bool told;
-	id requested = original_thumbnail_sinks(self, cmd);
-	id selected = (id)hakios_camera_thumbnail_sinks(requested);
-
-	if (requested && !selected && !__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
-		say("hakios: cameracaptured: IMX582 no filter thumbnail tap, preview retained\n");
-	}
-	return selected;
+	SEL sel = sel_registerName(name);
+	if (!obj || !types_are(class_getInstanceMethod(object_getClass(obj), sel), "@@:")) return NULL;
+	return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
 }
+
+static bool
+graph_has_still(id self)
+{
+	id still = graph_object(self, "parsedStillImageSinkConfigurations");
+	SEL count = sel_registerName("count");
+
+	return still && types_are(class_getInstanceMethod(object_getClass(still), count), "Q@:") &&
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(still, count) != 0;
+}
+
+static void
+graph_missing(id input, id stage)
+{
+	id node = graph_object(input, "node");
+	id name = graph_object(node, "name");
+	SEL utf8 = sel_registerName("UTF8String");
+	const char *label = NULL;
+
+	if (name && types_are(class_getInstanceMethod(object_getClass(name), utf8), "*@:"))
+		label = ((const char *(*)(id, SEL))objc_msgSend)(name, utf8);
+	say("hakios: cameracaptured: IMX582 skip nil output stage=%.56s node=%.56s name=%.64s\n",
+	    stage ? object_getClassName(stage) : "-", node ? object_getClassName(node) : "-", label ? label : "-");
+}
+
+#include "camera_graph.h"
 #endif
 
 typedef id (*factory_fn)(Class, SEL, void *);
@@ -559,10 +575,7 @@ camera_init(void)
 	}
 	original_factory = (factory_fn)was;
 #ifdef HAKIOS_IOS27
-	if (replace("FigCaptureSessionParsedConfiguration", "videoThumbnailSinkConfigurations", "@@:",
-	    (IMP)thumbnail_sinks, &was)) {
-		original_thumbnail_sinks = (id (*)(id, SEL))was;
-	}
+	graph_hooks();
 #endif
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", "i@:", (IMP)no_stabilization, NULL);
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
