@@ -6727,6 +6727,10 @@ alioth_measure(const struct hakios_board *b, struct alioth_display *d)
 	 * read pointer's wraps in its low half, as alioth_panel_frame_ns does.
 	 * Ignore a small backwards step. At 60 Hz a good wrap spans about 2400
 	 * lines. Independently time the complete periods inside this window. */
+	/* Up to three windows: a processor taken away for a refresh at a window's end loses a wrap there, and one such window in
+	 * some twenty-six boots left the panel at 60 Hz for the whole run (2026-12-30: 29 wraps, 31 frames). Each window is held
+	 * to every condition by itself. */
+	for (unsigned window = 0; window < 3; window++) {
 	uint32_t raw = rd(d->intf + ALIOTH_TEAR_COUNT), prev = raw & 0xffff;
 	uint32_t wraps = 0;
 	uint64_t first = 0, last = 0;
@@ -6765,7 +6769,11 @@ alioth_measure(const struct hakios_board *b, struct alioth_display *d)
 	    (!edges || alioth_sixty(edges, sent, us));
 	printf("alioth-scan: %u wraps period %llu us, high delta %u, %u INTF frames in %llu us, 60 Hz command path %s\n",
 	    wraps, period, edges, sent, us, ok ? "verified" : "unverified");
-	return ok;
+	if (ok) {
+		return true;
+	}
+	}
+	return false;
 }
 
 #include "alioth_panel.h"

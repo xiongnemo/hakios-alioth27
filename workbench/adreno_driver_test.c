@@ -278,6 +278,8 @@ in_memory(const void *table)
 #include "board/time.h"
 
 /* Drive the half-second display sample and the HFI timeout replay with synthetic time. */
+static unsigned cmd_oversleeps;
+static uint64_t cmd_from;
 static void
 test_sleep_us(uint32_t us)
 {
@@ -286,6 +288,11 @@ test_sleep_us(uint32_t us)
 		return;
 	}
 	cmd_us += us;
+	if (cmd_oversleeps && cmd_us - cmd_from >= 465000) {
+		cmd_us += 34500;   /* the processor taken away over two refreshes at the end of the window */
+		cmd_from = cmd_us;
+		cmd_oversleeps--;
+	}
 	if (cmd_lose_clock && cmd_us >= 100000) {
 		*reg(GCC + 0xb00c) = 1u << 31;
 	}
@@ -3125,6 +3132,12 @@ alioth_probe(void)
 	    !alioth_sixty(60, 60, 500000) && !alioth_sixty(~0u, ~0u, 500000), "reject stopped, short and wrong-rate samples");
 	CHECK(alioth_measure(&b, &probe) && logged("30 wraps period 16655 us, high delta 0, 30 INTF frames"),
 	    "an idle high word and moving read pointer, %s", log_text);
+	cmd_from = cmd_us;
+	cmd_oversleeps = 1;
+	CHECK(alioth_measure(&b, &probe) && logged("unverified") && logged("30 wraps"), "one window that lost its end is measured again, %s", log_text);
+	cmd_from = cmd_us;
+	cmd_oversleeps = 3;
+	CHECK(!alioth_measure(&b, &probe) && !cmd_oversleeps, "three such windows are not");
 	cmd_high_hz = 120;
 	CHECK(!alioth_measure(&b, &probe), "conflicting upper count");
 	cmd_high_hz = 60;
