@@ -113,7 +113,8 @@ static int runMixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
         [small[i] replaceRegion:MTLRegionMake2D(0, 0, i ? 32 : 256, i ? 32 : 1) mipmapLevel:0 withBytes:zeros bytesPerRow:i ? 32*4 : sizeof(zeros)];
     }
     static const char *const cases[] = {"pppp", "pppppppp", "ppppppppppp", "f", "ffffffff", "pppppppf", "fppppppp", "ppppfpppppp", "ppppfffpppp",
-                                        "r", "pppppppr", "rppppppp", "pppprpppppp", "bbbbbbbb", "bbbbfbbbbbb"};
+                                        "r", "pppppppr", "rppppppp", "pppprpppppp", "bbbbbbbb", "bbbbfbbbbbb",
+                                        "tttttttt", "tttttttf", "fttttttt", "ttttftttttt"};
     unsigned good = 0;
     const unsigned count = sizeof(cases)/sizeof(cases[0]);
     for (unsigned j = 0; j < count; ++j) @autoreleasepool {
@@ -130,10 +131,11 @@ static int runMixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
             const float s[4] = {0.10f, 0.20f, 0.15f, 0.25f}, r[4] = {-1, -1, 2, 2};
             [e setFragmentBytes:s length:sizeof(s) atIndex:0];
             [e setVertexBytes:r length:sizeof(r) atIndex:1];
+            [e setFragmentTexture:small[1] atIndex:0];   // ("t": a picture, by the draw's own coordinates)
             [e setFragmentTexture:small[0] atIndex:1];
             [e setFragmentTexture:small[1] atIndex:2];
             for (const char *c = cases[j]; *c; ++c) {
-                id<MTLRenderPipelineState> p = fillPipe(device, lib, *c == 'f' ? "fl_fetch" : *c == 'r' ? "fl_rampf" : "fl_half", *c == 'b');
+                id<MTLRenderPipelineState> p = fillPipe(device, lib, *c == 'f' ? "fl_fetch" : *c == 'r' ? "fl_rampf" : *c == 't' ? "fl_tex" : "fl_half", *c == 'b');
                 if (!p) return 1;
                 if (c == cases[j] || c[0] != c[-1]) [e setRenderPipelineState:p];
                 [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];

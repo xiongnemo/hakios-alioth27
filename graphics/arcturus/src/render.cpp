@@ -1444,6 +1444,16 @@ bool writesDeviceBuffers(const Program& program) {
 // A draw, either WHOLE (its own pass: the batch start, the pass begin, the clears, the draw, the tail) or inside a pass
 // encodeBegin opened (the draw's state and the draw alone: TABLE is then the draw's own, holding only its descriptors;
 // the pass's table, which the batch start pointed the border colours at and the tail writes, is the pass's)
+// (fetchTry 128 and 256) which input a stage that asks for none is given all the same, 0 for any other stage
+static uint32_t bareInput(const Stage& fs) {
+    if ((fetchTry & 384) == 0 || fs.kind != kStageFragment || fs.fragcoordCompmask != 0 || fs.totalIn != 0 || fs.fbRead != 0 || fs.perSamp != 0 ||
+        fs.numSamplerPrefetch != 0 || validReg(fs.faceRegid) || validReg(fs.sampleIdRegid) || validReg(fs.sampleMaskInRegid)) return 0;
+    for (uint32_t i = 0; i < IJ_COUNT; i++) {
+        if (validReg(fs.ijRegid[i])) return 0;
+    }
+    return fetchTry & 384;
+}
+
 bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings,
                 const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
                 const Options& oIn, bool whole, const GmemPlan* gmem = nullptr, bool afterFetch = false, pm4::Stream* statics = nullptr,
@@ -2149,7 +2159,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     if (o.programFs) {
         programOf(fs, fsBindings, fsRanges, fsUbos, fsProgram,
-                  spFsCtrlReg0(uint32_t(fs.k.maxReg + 1), uint32_t(fs.k.maxHalfReg + 1), fs.k.branchstackHw, fsThreads, fs.totalIn != 0, fs.needFullQuad != 0,
+                  spFsCtrlReg0(std::max(uint32_t(fs.k.maxReg + 1), bareInput(fs) ? 1u : 0u), uint32_t(fs.k.maxHalfReg + 1), fs.k.branchstackHw, fsThreads, fs.totalIn != 0, fs.needFullQuad != 0,
                                fs.needPixlod != 0, fs.k.earlyPreamble, fs.k.mergedRegs),
                   REG_A6XX_SP_FS_CTRL_REG0, REG_A6XX_SP_FS_INSTRLEN, REG_A6XX_SP_FS_OBJ_FIRST_EXEC_OFFSET, REG_A6XX_SP_FS_PVT_MEM_HW_STACK_OFFSET);
     }
@@ -2289,13 +2299,16 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     const bool centerRhw = validReg(ij[IJ_PERSP_CENTER_RHW]);
     const bool needSize = validReg(fs.faceRegid) ||
                           (fs.fragcoordCompmask & (fragCoordAlone && !centerRhw ? ~0x3u : ~0u)) != 0;
-    const uint32_t ijbits = ijBits(ij, needSize, perSamp && centerRhw);
+    // (bareInput) a stage that reads nothing: its place, or a barycentric, into r0.x and r0.y before its first instruction
+    const uint32_t bare = bareInput(fs), placeRegid = (bare & 128) != 0 ? 0u : fs.fragCoordRegid;
+    const uint32_t ijbits = ijBits(ij, needSize, perSamp && centerRhw) | ((bare & 256) != 0 ? A6XX_GRAS_CNTL_IJ_PERSP_PIXEL : 0u);
+    const uint32_t placeMask = fs.fragcoordCompmask | ((bare & 128) != 0 ? 3u : 0u);
     if (o.fsInputs) {
         {
             // with the prefetch commands after it in the same pkt4 (fd6 emit_fs_inputs, fd6_program.cc:947-971; A6XX keeps the
             // slots in the command, no SP_FS_BINDLESS_PREFETCH_CMD)
             uint32_t w[1 + kMaxSamplerPrefetch];
-            w[0] = spFsPrefetchCntl(fs.numSamplerPrefetch, !validReg(ij[IJ_PERSP_PIXEL]), fs.prefetchEndOfQuad != 0);
+            w[0] = spFsPrefetchCntl(fs.numSamplerPrefetch, !validReg(ij[IJ_PERSP_PIXEL]) && (bare & 256) == 0, fs.prefetchEndOfQuad != 0);
             for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
                 const SamplerPrefetch& pf = fs.prefetch[i];
                 w[1 + i] = spFsPrefetchCmd(pf.src, pf.sampId, pf.texId, pf.dst, pf.wrmask, pf.half != 0, pf.cmd);
@@ -2304,13 +2317,13 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
         regs(sFsInputs, REG_A6XX_HLSQ_CONTROL_1_REG,
              {hlsqControl1Reg(), hlsqControl2Reg(fs.faceRegid, fs.sampleIdRegid, fs.sampleMaskInRegid, ij[IJ_PERSP_CENTER_RHW]),
-              hlsqControl3Reg(ij[IJ_PERSP_PIXEL], ij[IJ_LINEAR_PIXEL], ij[IJ_PERSP_CENTROID], ij[IJ_LINEAR_CENTROID]),
-              hlsqControl4Reg(ij[IJ_PERSP_SAMPLE], ij[IJ_LINEAR_SAMPLE], fs.fragCoordRegid, validReg(fs.fragCoordRegid) ? fs.fragCoordRegid + 2 : kRegidNone),
+              hlsqControl3Reg((bare & 256) != 0 ? 0u : ij[IJ_PERSP_PIXEL], ij[IJ_LINEAR_PIXEL], ij[IJ_PERSP_CENTROID], ij[IJ_LINEAR_CENTROID]),
+              hlsqControl4Reg(ij[IJ_PERSP_SAMPLE], ij[IJ_LINEAR_SAMPLE], placeRegid, validReg(fs.fragCoordRegid) ? fs.fragCoordRegid + 2 : kRegidNone),
               hlsqControl5Reg()});
         reg(sFsInputs, REG_A6XX_HLSQ_FS_CNTL_0, hlsqFsCntl0(fsThreads, fs.totalIn != 0));
-        reg(sFsInputs, REG_A6XX_GRAS_CNTL, grasCntl(ijbits, fs.fragcoordCompmask));
+        reg(sFsInputs, REG_A6XX_GRAS_CNTL, grasCntl(ijbits, placeMask));
         regs(sFsInputs, REG_A6XX_RB_RENDER_CONTROL0,
-             {rbRenderControl0(ijbits, fs.fragcoordCompmask, fs.totalIn != 0),
+             {rbRenderControl0(ijbits, placeMask, fs.totalIn != 0),
               rbRenderControl1(validReg(fs.faceRegid), validReg(fs.sampleIdRegid), validReg(fs.sampleMaskInRegid), validReg(ij[IJ_PERSP_CENTER_RHW]),
                                fragcoordMode)});
         reg(sFsInputs, REG_A6XX_RB_SAMPLE_CNTL, perSamp ? A6XX_RB_SAMPLE_CNTL_PER_SAMP_MODE : 0u);
@@ -3186,7 +3199,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             pm4::Stream& into = conditional && o.gmemCondDraws ? tileDrawn : stream;
             if (fetch) {
                 if (load != 0 && tileWaits) into.waitForIdle();   // (render::tileWaits)
-                if ((fetchTry & 1) == 0) event(into, CACHE_INVALIDATE);
+                if (o.gmemTileInvalidate && (fetchTry & 1) == 0) event(into, CACHE_INVALIDATE);
                 if ((fetchTry & 16) != 0) event(into, vgt_event_type(fetchTryEvent));
             }
             if (o.gmemGrouped && !o.gmemGroupedNoCtrlReset) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
@@ -5854,6 +5867,7 @@ void CommandBuffer::closePass(bool flushCache) {
         if (gmemOff_ & kGmemUncondLoadStore) tileOptions.gmemCondLoadStore = false;
         if (gmemOff_ & kGmemUncondDraws) tileOptions.gmemCondDraws = false;
         tileOptions.gmemGrouped = open_->grouped;
+        tileOptions.gmemTileInvalidate = !render::tileQuiet || !open_->options.fbReadBarrier || gmemPrefix_ || (gmemOff_ & (kGmemFetchNoBarrier | kGmemOrderAll)) != 0;
         if (gmemOff_ & kGmemGroupsNoCtrlReset) tileOptions.gmemGroupedNoCtrlReset = true;
         // (the draws as IB2s of whole packets that IB_SIZE's 20 bits can count: a pass of some thousands of draws is more
         // than 2^20 words, which one IB2 ran modulo 2^20)

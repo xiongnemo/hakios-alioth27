@@ -528,6 +528,7 @@ struct Options {
     bool gmemBinningTrace = false;  // (the same bisect inside one run: the command processor writes where it has got to into the VSC
                                     // buffer's sizes page at kVscTraceAt, so that a hang still says which packet it stopped at)
     bool gmemTileWfi = true;     // a CP_WAIT_FOR_IDLE after each tile's stores (turnip's tu6_render_tile): off only to measure it
+    bool gmemTileInvalidate = true;   // a pass that fetches: the texture caches dropped at each tile's start (tileQuiet)
     bool gmemLoad = true;        // each tile's load from memory (off: the fake's twin, whose stores then show GMEM's own contents)
     bool gmemGrouped = false;    // (encodeGmem) the draws' state is in draw-state groups (CommandBuffer::appendGrouped): each tile and
                                  // the binning pass begin with SP_FS_CTRL_REG0 0 (a draw the command processor skips may run the FS's
@@ -569,6 +570,13 @@ inline bool tileWaits = true;
 // position (fd6_program.cc need_size, tu_shader.cc). With it a fetch in raster order ran one wave at a time: a layer of
 // 1080 x 2400 took 559 us, without it 182 (the vendor's 256). Keep it with z, w, facing or a separate centre reciprocal W.
 inline bool fragCoordAlone = false;
+// arcturus_engine_set_tile_quiet(1): no CACHE_INVALIDATE at the start of each tile of a pass that fetches, as the vendor's
+// driver sends none there (its own command stream, 2026-12-30): the first fetching draw of a tile has one of its own before
+// it (encodeDraw's barrier), so what the caches hold of the last tile's GMEM is gone before anything reads. The plain draws
+// before that fetch came straight behind the event and ran at a third of their speed: 11 full layers with a fetch in the
+// middle took 5.83 ms, 4.60 without it. Not where a fetch has no such barrier (metal_gmem_off's 64 and 128). The whole
+// process's, set before its first command buffer.
+inline bool tileQuiet = false;
 // arcturus_engine_set_mrt_count(1): MRT in SP_FS_OUTPUT_CNTL1 and RB_FS_OUTPUT_CNTL1 counts up to the last target a draw
 // writes, not all the outputs its stage declares: CoreAnimation's stages declare three and mostly write one. The whole
 // process's, set before its first command buffer; the A650's plug-in sets it (metal_mrt_count=0: not). A full layer of a
@@ -577,7 +585,8 @@ inline bool mrtWritten = false;
 // (a measurement, ArcFetch's metal_fetch_try=FLAGS[,EVENT] alone) how a pass in tiles goes round a framebuffer fetch: 1 no
 // CACHE_INVALIDATE at a tile's start, 2 EVENT before a plain draw that follows a fetch, 4 a wait for idle there, 8 the
 // fetch not in raster order, 16 EVENT behind the tile's CACHE_INVALIDATE, 32 the fetching draw once a sample with the
-// sample's number asked for (as the vendor's driver has it), 64 once a sample alone
+// sample's number asked for (as the vendor's driver has it), 64 once a sample alone, 128 the place of the fragment
+// given to a stage that asks for no input at all, 256 a barycentric to such a stage
 inline uint32_t fetchTry = 0, fetchTryEvent = 63;
 
 struct GmemPlan {

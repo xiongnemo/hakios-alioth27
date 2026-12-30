@@ -7897,6 +7897,37 @@ TEST(gmem_for_a_pass_of_enough_draws_decided_at_its_end) {
     CHECK(cb->counts().gmemPasses == 0 && cb->counts().passes == 1);
 }
 
+// (tileQuiet) a pass of plain draws and one fetch: one invalidate a tile, the fetch's own barrier, where there were two; both
+// stay where every draw is in raster order, as no fetch has a barrier then
+TEST(a_quiet_tile_leaves_the_invalidate_to_the_first_fetch) {
+    const Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    for (const unsigned off : {0x04000200u, 0x04000280u}) {
+        uint64_t events[2] = {};
+        uint32_t tiles = 0;
+        for (const bool quiet : {false, true}) {
+            Rig r;
+            auto t = target(r, 1024, 1024);
+            RenderPass a;
+            a.color0 = t.get();
+            render::tileWaits = false;
+            render::tileQuiet = quiet;
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemOff(off);
+            for (unsigned i = 0; i < 5; ++i) CHECK(cb->draw(i == 3 ? fb : flatProgram(), a, wholeDraw(6, 1024, 1024), Bindings{}, Bindings{}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            render::tileWaits = true;
+            render::tileQuiet = false;
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, 1u);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            events[quiet] = r.fake->stats().invalidates;
+            tiles = cb->counts().tiles;
+        }
+        CHECK_EQ(events[0] - events[1], off == 0x04000200u ? tiles : 0u);
+    }
+}
+
 // (set_mrt_count) a stage of two outputs into a pass of one attachment, or with the second one's writes masked: MRT 1 and
 // one target's components in both copies with the switch, 2 without it; 2 with it too where the second is written
 TEST(the_output_count_stops_at_the_last_target_written) {

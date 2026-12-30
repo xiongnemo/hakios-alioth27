@@ -758,6 +758,8 @@ void arcturus_engine_set_tile_waits(int on);
 void arcturus_engine_set_frag_coord(int on);
 /* 1: a draw's output count up to the last target it writes (render::mrtWritten); before any command buffer is made */
 void arcturus_engine_set_mrt_count(int on);
+/* 1: no cache invalidate at the start of a tile, the first fetch has its own (render::tileQuiet) */
+void arcturus_engine_set_tile_quiet(int on);
 /* a measuring program's: other ways round a framebuffer fetch in tiles (render::fetchTry) */
 void arcturus_engine_set_fetch_try(unsigned flags, unsigned event);
 /* a measuring program's record of its own command buffers, a line at a time (engine::streamDump); NULL: none */
