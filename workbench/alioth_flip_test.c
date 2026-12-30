@@ -854,9 +854,25 @@ test_ubwc_flip(void)
 	assert(!memcmp(before, vig, sizeof(vig)));
 }
 
+/* fb_ubwc_settle: 1 stays with every compressed flip, 0 only with the first ones and the way back to the linear layout */
+static void
+test_ubwc_settle(void)
+{
+	struct fb_ubwc s = {0};
+	assert(!fb_ubwc_settles(&s, 1, 100) && !fb_ubwc_settles(&s, 0, 0));
+	s.dirty = true;
+	s.meta = 0x90000000;
+	assert(fb_ubwc_settles(&s, 1, 0) && fb_ubwc_settles(&s, 1, 100000));
+	assert(fb_ubwc_settles(&s, 0, 0) && fb_ubwc_settles(&s, 0, 7));
+	assert(!fb_ubwc_settles(&s, 0, 8) && !fb_ubwc_settles(&s, 0, 100000));
+	s.meta = 0;
+	assert(fb_ubwc_settles(&s, 0, 100000));
+}
+
 int
 main(void)
 {
+	test_ubwc_settle();
 	test_ubwc_first_frame();
 	test_ubwc_slot();
 	test_ubwc_flip();

@@ -162,6 +162,16 @@ fb_ubwc_stage(struct fb_ubwc *s, uint64_t meta)
 
 /* The caller also verifies CTL_FLUSH consumption. Check the address pair,
  * complete register set and frame advance before retiring either reader. */
+/* Whether the presenter stays with a flip it has just issued until the panel has taken it (at most three refreshes, on
+ * average most of one: 6 ms a frame, 2026-12-30, where a linear frame takes 0.04). MODE 1 always. MODE 0 for the first
+ * frames and on the way back to the firmware's layout, which nothing else confirms; every other flip is confirmed with
+ * the same checks by pollFlipSettle, and at the latest before the next one is issued. */
+static inline bool
+fb_ubwc_settles(const struct fb_ubwc *s, uint32_t mode, uint32_t confirmed)
+{
+	return s->dirty && (mode != 0 || !s->meta || confirmed < 8);
+}
+
 static inline bool
 fb_ubwc_latched(const struct fb_ubwc *s, uint32_t frame, uint32_t address)
 {

@@ -319,6 +319,9 @@ static TUNABLE(uint32_t, gHwc, "fb_hwc", 0);
  * direct flips, fb_swap_guard=2 and the matching engine and loader, no fb_hwc, recording, diff,
  * CPU pixel access or linear screenshots, oem screenshot requests a fenced GPU decode). */
 static TUNABLE(uint32_t, gUbwc, "fb_ubwc", 0);
+/* Boot-arg fb_ubwc_settle=0: with fb_ubwc=1 the presenter goes on once a compressed frame is issued, as with a linear one,
+ * and the panel's taking it is confirmed later with the same checks. 1 (default) waits for it each time, most of a refresh. */
+static TUNABLE(uint32_t, gUbwcSettle, "fb_ubwc_settle", 1);
 static bool aliothDisplayClock(void);
 /* Boot-arg fb_pulse=1 reports half-second per-client VSync sends, SwapEnd and SwapWait costs on verified alioth 120 Hz. */
 static TUNABLE(uint32_t, gPulse, "fb_pulse", 0);
@@ -1121,8 +1124,8 @@ IOMobileFramebuffer::start(IOService * provider)
 				/* A compressed first frame cannot establish the normal copy latch. */
 				if (fUbwc.saved) {
 					fAliothLatched = true;
-					IOLog("fb-ubwc: armed slots=4 v=1 map_kib=%u flags=%u pitch=%u/%u, CPU access refused\n",
-					    FB_UBWC_MAP >> 10, FB_UBWC_META, FB_UBWC_PITCH, FB_UBWC_META_PITCH);
+					IOLog("fb-ubwc: armed slots=4 v=1 map_kib=%u flags=%u pitch=%u/%u settle=%u, CPU access refused\n",
+					    FB_UBWC_MAP >> 10, FB_UBWC_META, FB_UBWC_PITCH, FB_UBWC_META_PITCH, gUbwcSettle);
 				}
 				if (hakios_alioth_fast_requested()) gAliothFast = hakios_alioth_fast_start();
 			} else {
@@ -3835,7 +3838,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	} else if (flipTo != FLIP_NONE) {
 		flipShow(flipTo);
 	}
-	if (fUbwc.dirty && fFlipCount) flipSettle();
+	if (fb_ubwc_settles(&fUbwc, gUbwcSettle, fUbwcFrames) && fFlipCount) flipSettle();
 	if (fUbwcStop) return discardLocked();
 	if (fHwc.dirty && fFlipCount) {
 		/* A stationary last pair also needs a bounded verification,
