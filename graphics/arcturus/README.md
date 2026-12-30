@@ -511,7 +511,17 @@ Normally a producer overwriting even a single earlier texture, vertex or index
 allocation stays after that reader. No source is copied to make a merge possible.
 
 `metal-merge: q=` reports candidate boundaries, routes, promotions, joins and refusal
-counts per command buffer. The cumulative joined count also appears as it crosses
+counts per command buffer. The first 1,024 submissions of at least 28,000 words
+have their own log quota, including buffers with zero recognised boundaries.
+`side` counts the first reason at each refusal. Its breakdown is `shader`
+(device buffers), `query`, `indirect`, `patch`, `image`, `missing`, `binding`
+(disjointness unproven) and `unknown`. The legacy `ssbo` count overlaps
+`shader`. `reached` counts candidate rewrites considered for renaming,
+while `rename` counts the versions actually moved. `isolated` counts
+successful binding checks using the protected scanout's state-only CPU
+mapping. The same draw can be checked both at resume and during recording.
+Linear surfaces still conflict with host memory. The cumulative joined count
+also appears as it crosses
 powers of two. Run `ArcFetch --merge-check --args metal_merge=0` and repeat with
 `metal_merge=ArcFetch`. In addition to the three ordering checks this compares every
 pixel of twenty button composites and their producers. Require 19 joins with

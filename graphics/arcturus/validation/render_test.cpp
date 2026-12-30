@@ -8142,6 +8142,109 @@ TEST(a_pass_left_open_takes_the_next_draws_into_its_target) {
     }
 }
 
+// Twenty mask producers with a common full-size input and disposable scratch MRTs.
+// The trace has the pass graph and counts, but no host binding identities. Exercise
+// both placements of a caller's page and a read through another view of the output.
+TEST(merge_button_page_and_scanout) {
+#ifdef ARCTURUS_ENGINE_MESA
+    if (a6xx::kChipId != 0x06050002u) return;
+    constexpr unsigned W = 1080, H = 2400, usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    enum Case { linear, headPage, maskPage, bothPages, secondView, oldMask };
+    for (Case mode : {linear, headPage, maskPage, bothPages, secondView, oldMask}) {
+        alignas(16384) uint8_t bytes[16384]{};
+        Rig r;
+        std::string why;
+        auto host = hostBuffer(*r.gpu, bytes, sizeof bytes, &why);
+        CHECK(host && host->bo().host());
+        r.gpu->setScanoutUbwc(true);
+        r.fake->addSurface(83, W, H, 4352, 0x42475241u, 0, mode == linear ? 1 : kHakiosScanoutUbwc);
+        TextureDesc desc;
+        desc.width = W;
+        desc.height = H;
+        desc.format = PixelFormat::kBGRA8Unorm;
+        desc.usage = usage;
+        auto screen = Texture::wrapSurface(*r.gpu, 83, desc, &why);
+        CHECK(screen && screen->buffer()->bo().protectedScanout() == (mode != linear));
+        if (!screen || !host) return;
+        auto first = target(r, W, H, usage, PixelFormat::kRGBA16Float);
+        auto second = target(r, W, H, usage, PixelFormat::kR32Float);
+        auto common = target(r, W, H, usage, PixelFormat::kBGRA8Unorm);
+        auto mask = target(r, 320, 320, usage, PixelFormat::kRGBA16Float);
+        CHECK(mask->prepareRename());
+        auto cb = r.queue->commandBuffer();
+        cb->setMergeRename(true);
+        cb->setPassMerge(true);
+        cb->setGmemMinDraws(32);
+        cb->setGmemTuned(true);
+        cb->setGmemOff(0x04000200u);
+        cb->setGmemNative(true);
+        RenderPass p, s, background;
+        background.color0 = common.get();
+        CHECK(cb->draw(flatProgram(), background, wholeDraw(3, W, H), {}, {}));
+        p.color0 = screen.get();
+        p.more[0].texture = first.get();
+        p.more[1].texture = second.get();
+        for (unsigned i = 0; i < 2; ++i) {
+            p.more[i].load = LoadAction::kDontCare;
+            p.more[i].store = StoreAction::kDontCare;
+        }
+        s.color0 = mask.get();
+        s.load = mode == oldMask ? LoadAction::kLoad : LoadAction::kClear;
+        Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "read"};
+        Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "write"};
+        auto read = fb;
+        read.fs.k.textures[0].fbTarget = 2;
+        auto both = fb;
+        both.fs.numColorOutputs = 2;
+        both.fs.colorRegid[1] = both.fs.colorRegid[0];
+        both.fs.colorHalf[1] = both.fs.colorHalf[0];
+        Bindings page, maskInput, previous;
+        page.buffers.push_back({host.get(), 0});
+        Sampler sample = nearestClamp();
+        auto view = Texture::view(screen, PixelFormat::kBGRA8UnormSrgb, TextureType::k2D, 0, 1, 0, 1, &why);
+        if (mode == secondView) CHECK(view && view->surface() == screen->surface());
+        previous.textures = {mode == secondView ? view.get() : common.get()};
+        maskInput.textures = {mask.get()};
+        previous.samplers = maskInput.samplers = {&sample};
+        for (unsigned i = 0; i < 20; ++i) {
+            CHECK(cb->draw(flatProgram(), s, wholeDraw(3,320,320), mode == headPage ? Bindings{} : page, {}));
+            Draw d = wholeDraw(6,W,H);
+            d.scissor = {40 + (i%4)*250, 100 + (i/4)*420, 240, 240};
+            const Bindings vs = mode == maskPage ? Bindings{} : page;
+            CHECK(cb->draw(texProgram(), p, d, vs, maskInput));
+            for (unsigned j = 1; j <= 8; ++j)
+                CHECK(cb->draw(j < 4 ? mrt : j == 4 || j == 8 ? read : both, p, d, vs, {}));
+            CHECK(cb->draw(texProgram(), p, d, vs, previous));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        const auto& m = cb->mergeStats();
+        const unsigned want = mode == linear || mode == oldMask || mode == secondView ? 0u : 19u;
+        if (cb->status() != CommandBuffer::kCompleted || m.joined != want)
+            std::printf("case=%u status=%u n=%u side=%u raw=%u join=%u war=%u rename=%u err=%s\n",
+                unsigned(mode), unsigned(cb->status()), m.boundaries,m.side,m.raw,m.joined,m.war,m.renamed,cb->error().c_str());
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults,0u);
+        CHECK_EQ(m.joined,want);
+        CHECK_EQ(m.renamed,want);
+        CHECK(m.words > 0);
+        CHECK_EQ(m.side, m.shader + m.query + m.indirect + m.patch + m.image + m.missing + m.binding + m.unknown);
+        if (mode == linear) {
+            CHECK_EQ(m.binding,19u);
+            CHECK_EQ(m.isolated,0u);
+            CHECK_EQ(m.reached,0u);
+        } else if (want) {
+            CHECK_EQ(m.side,0u);
+            CHECK_EQ(m.reached,19u);
+            if (mode != maskPage) CHECK(m.isolated >= 20);
+        } else if (mode == oldMask) {
+            CHECK_EQ(m.reached,19u);
+            CHECK_EQ(m.ineligible,19u);
+        }
+    }
+#endif
+}
+
 // Twenty small producers and a common three-colour target. Rewriting a sampled
 // allocation (including a second owner of the very same texture) ends the run.
 TEST(merge_twenty_buttons_obeys_the_versions_of_the_mask) {

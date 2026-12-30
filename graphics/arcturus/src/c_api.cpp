@@ -1989,8 +1989,10 @@ bool arcturus_engine_cb_merge_stats(arcturus_engine_cb* cb, arcturus_merge_stats
     const auto& m = cb->cb->mergeStats();
     *out = {m.boundaries, m.sys, m.dual, m.promoted, m.joined, m.war, m.raw, m.waw,
             m.side, m.action, m.blocked, m.aux1, m.aux2, m.other, m.ssbo,
-            m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool};
-    return m.boundaries != 0;
+            m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool,
+            m.shader, m.query, m.indirect, m.patch, m.image, m.missing, m.binding, m.unknown,
+            m.reached, m.words, m.isolated};
+    return m.boundaries || m.words >= 28000 || m.side || m.reached;
 }
 
 void arcturus_engine_cb_gmem_counts(arcturus_engine_cb* cb, unsigned* passes, unsigned* tiles) {

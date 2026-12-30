@@ -1701,6 +1701,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     if (cost) cost->at[C::EndPass] = gpu_.transport().nowNs();
     const std::vector<uint32_t>& w = cb->stream_.words();
+    if (cb->passMerge_) cb->merge_.words = uint32_t(w.size()); // stream storage returns to the pool before completion
     // the stream as runs the GPU's IB_SIZE can count, cut between packets: one IB1 a run, run in order (a stream of
     // more than 2^20 words -- some thousands of draws in one command buffer -- was handed over as one, and the command
     // processor ran its size modulo 2^20)
