@@ -134,6 +134,19 @@ def menu_line(a):
     return boot_line(args, a.seconds, a.epoch, a.mode == 'persistent')
 
 
+def check_manual_root(root):
+    # A kernel trial image can contain real finger injections in rc.jobs.
+    # Accept only the passive stock stanza, never a tour or a diagnostic.
+    reader = mkboot.REPO / 'tools/apfs/apfs.py'
+    jobs = subprocess.run([sys.executable, '-IB', reader, 'cat', root, '/etc/rc.jobs', '-v', 'hakios'],
+                          capture_output=True)
+    permitted = {b'/hakios/bin/var_store watch &', b'/var/jb/bin/sh /var/jb/prep.sh &',
+                 b'/hakios/bin/xtra_fetch >> /var/xtra.log &'}
+    require(not jobs.returncode and all(line.strip() in permitted for line in jobs.stdout.split(b'\n')
+                                        if line.strip() and not line.lstrip().startswith(b'#')),
+            'expected a manual root, unexpected rc.jobs command')
+
+
 def check_data_init(root):
     # Check /sbin/init itself, including on a compressed small root.
     reader = mkboot.REPO / 'tools/apfs/apfs.py'
@@ -167,6 +180,8 @@ def build(a, tmp):
         f.seek(32)
         require(f.read(16) == struct.pack('<4sIQ', b'NXSB', BLOCK, root.stat().st_size // BLOCK)
                 and root.stat().st_size % BLOCK == 0, 'wrong RAM root')
+    if a.mode != 'ram':
+        check_manual_root(root)
     if a.mode == 'persistent':
         require(b'darwin27data_gsi' in kernel and b'ufs_darwin27_data' in kernel,
                 'need a kernel with iOS 27 Data support')
