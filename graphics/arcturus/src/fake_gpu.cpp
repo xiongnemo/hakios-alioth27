@@ -3137,6 +3137,16 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         auto b = buffers_.find(i->handle);
         if (b == buffers_.end()) return ENOENT;
         if (i->info == kInfoGetIova) { i->value = b->second.iova; return 0; }
+        if (i->info == kInfoScanout) { i->value = 0; return 0; }
+        if (i->info == kInfoDisjoint) {
+            if (!pageChecks_) return ENOSYS;
+            const uint32_t x = i->handle, y = uint32_t(i->value);
+            auto peer = buffers_.find(y);
+            if (i->value != y || peer == buffers_.end()) return EINVAL;
+            const bool alias = x == y || (x == aliasA_ && y == aliasB_) || (x == aliasB_ && y == aliasA_);
+            i->value = alias ? 0u : uint32_t(kDisjointReply);
+            return 0;
+        }
         if (i->info == kInfoGetOffset) { i->value = 0; return 0; }
         return EINVAL;
     }

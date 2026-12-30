@@ -4106,17 +4106,42 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
 
 // A clear of a small producer is a write even when its draw touches one
 // texel. Check whole allocations, including separately imported views.
-static bool mergeAlias(const Buffer& a, uint32_t as, const Buffer& b, uint32_t bs) {
-    const Bo& x = a.bo();
-    const Bo& y = b.bo();
-    if (x.handle() == y.handle() || (as && as == bs)) return true;
-    if ((as && y.host() && !x.protectedScanout()) || (bs && x.host() && !y.protectedScanout()) ||
-        (x.host() && y.host())) return true;
+static const char* addressConflict(const Bo& x, uint32_t as, const Bo& y, uint32_t bs) {
+    if (!x.sameDevice(y) || !x.handle() || !y.handle()) return "device";
+    if (x.handle() == y.handle()) return "handle";
+    if ((as && as == bs) || (x.surfaceId() && x.surfaceId() == y.surfaceId())) return "surface";
+    const auto invalid = [](const Bo& b) {
+        return !b.gpuAddress() || !b.size() || b.size() > UINT64_MAX - b.gpuAddress();
+    };
+    if (invalid(x) || invalid(y)) return "range";
     const auto overlaps = [](uint64_t p, uint64_t n, uint64_t q, uint64_t m) {
         return p <= q ? q - p < n : p - q < m;
     };
-    return overlaps(x.gpuAddress(), x.size(), y.gpuAddress(), y.size()) ||
-           (x.cpu() && y.cpu() && overlaps(uintptr_t(x.cpu()), x.size(), uintptr_t(y.cpu()), y.size()));
+    if (overlaps(x.gpuAddress(), x.size(), y.gpuAddress(), y.size())) return "iova";
+    if (x.cpu() && y.cpu() && overlaps(uintptr_t(x.cpu()), x.size(), uintptr_t(y.cpu()), y.size())) return "cpu";
+    return nullptr;
+}
+
+const char* CommandBuffer::MergeStats::collision(const Buffer& a, uint32_t as, const Buffer& b, uint32_t bs) {
+    const Bo& x = a.bo();
+    const Bo& y = b.bo();
+    if (const char* reason = addressConflict(x, as, y, bs)) return reason;
+    // Only the driver can prove independence of user pages and IOSurface
+    // aliases. Views can lose their texture's SID, hence use the BO as well.
+    // Two driver allocations are distinct. A protected slot maps only its
+    // state page to the CPU, never the image behind that page.
+    if (!as && !bs && !x.surfaceId() && !y.surfaceId() && !x.host() && !y.host()) return nullptr;
+    if ((x.protectedScanout() && !bs && !y.surfaceId()) ||
+        (y.protectedScanout() && !as && !x.surfaceId())) return nullptr;
+    const uint64_t low = std::min(x.instance(), y.instance()), high = std::max(x.instance(), y.instance());
+    for (const auto& pair : pairs) if (pair.low == low && pair.high == high) return pair.reason;
+    if (pairs.size() >= 192) return "budget";
+    const char* reason = x.checkPages(y);
+    pairs.push_back({low, high, reason});
+    if (!reason) ++proved;
+    else if (std::strcmp(reason, "page-alias") == 0) ++aliases;
+    else ++unproved;
+    return reason;
 }
 
 static bool mergeScreen(const RenderPass& p) {
@@ -4150,51 +4175,86 @@ static MergePin mergeSideEffects(const Program& program, const Draw& d) {
 
 // Neither an early store nor a change to sysmem is safe if any draw
 // sees its render target through a second CPU, GPU or IOSurface binding.
+using MergeDetail = CommandBuffer::MergeDetail;
+using MergeStats = CommandBuffer::MergeStats;
+
+static CommandBuffer::MergeEndpoint mergeResource(const Buffer* b, bool texture) {
+    if (!b) return {};
+    const Bo& bo = b->bo();
+    const char* kind = bo.surfaceId() ? bo.surfaceKind() : bo.host() ? (texture ? "nocopy" : "host") :
+        b->arena() ? "arena" : b->gpuOnly() ? "private" : "gem";
+    return {kind, bo.gpuAddress(), bo.size(), bo.protectedScanout()};
+}
+
 static bool disjointRenderBindings(const RenderPass& pass, const Draw& d, const Bindings& vs, const Bindings& fs,
-                                   bool* isolated = nullptr) {
-    const Texture* t = pass.color0;
-    const auto aliases = [isolated](const Texture& rt, const Buffer* b, uint32_t surface = 0) {
-        if (!b) return false;
-        const Bo& out = rt.buffer()->bo();
-        if (out.handle() == b->bo().handle() || (rt.surface() && surface == rt.surface())) return true;
-        // For merge alone: the negotiated scanout exposes only a state
-        // page to the task. BoardGPU imports pixels after that page and
-        // refuses CPU maps. An ordinary host span cannot name those pixels.
-        // Neither a null CPU pointer nor compression alone proves this.
-        if (rt.surface() && b->bo().host()) {
-            if (!isolated || !out.protectedScanout()) return true;
-            *isolated = true;
-        }
-        const auto overlap = [](uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
-            return a <= b ? b - a < n : a - b < m;
-        };
-        return overlap(out.gpuAddress(), out.size(), b->bo().gpuAddress(), b->bo().size()) ||
-               (out.cpu() && b->bo().cpu() && overlap(uintptr_t(out.cpu()), out.size(), uintptr_t(b->bo().cpu()), b->bo().size()));
-    };
+                                   MergeStats* stats = nullptr, MergeDetail* detail = nullptr) {
+    bool isolated = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; ++i) {
-        const Texture* rt = i ? pass.more[i - 1].texture : t;
-        if (i && pass.more[i - 1].resolve) return false;
+        const Texture* rt = i ? pass.more[i - 1].texture : pass.color0;
+        const auto conflict = [&](const char* reason, const char* slot, uint32_t index, const Buffer* in, bool texture) {
+            if (detail && stats && stats->details.size() < MergeStats::kDetails) {
+                detail->slot = slot;
+                detail->index = index;
+                detail->color = i;
+                detail->why = reason;
+                detail->input = mergeResource(in, texture);
+                detail->target = mergeResource(rt ? rt->buffer().get() : nullptr, true);
+            }
+            return true;
+        };
+        if (i && pass.more[i - 1].resolve) {
+            conflict("resolve", "c", i, pass.more[i - 1].resolve->buffer().get(), true);
+            return false;
+        }
         if (!rt) continue;
-        if (i && (pass.more[i - 1].load == LoadAction::kClear || rt->buffer()->bo().host() ||
-                  aliases(*t, rt->buffer().get(), rt->surface()))) return false;
-        if (aliases(*rt, d.indexBuffer) || aliases(*rt, d.indirect)) return false;
+        const auto aliases = [&](const Buffer* in, const char* slot, uint32_t index, const Texture* t = nullptr) {
+            if (!in) return false;
+            const Bo& out = rt->buffer()->bo();
+            const uint32_t surface = t ? t->surface() : 0;
+            if (!stats) {
+                // Single-fetch and split never opt into merge's page queries.
+                return (rt->surface() && in->bo().host()) ||
+                    addressConflict(out, rt->surface(), in->bo(), surface) != nullptr;
+            }
+            const char* why = stats->collision(*rt->buffer(), rt->surface(), *in, surface);
+            if (why) return conflict(why, slot, index, in, t != nullptr);
+            isolated |= out.protectedScanout() && in->bo().host();
+            return false;
+        };
+        if (i) {
+            if (pass.more[i - 1].load == LoadAction::kClear || rt->buffer()->bo().host()) {
+                conflict(rt->buffer()->bo().host() ? "host-rt" : "clear", "c", i, rt->buffer().get(), true);
+                return false;
+            }
+            for (uint32_t j = 0; j < (stats ? i : 1); ++j) {
+                const auto* other = j ? pass.more[j - 1].texture : pass.color0;
+                if (other && aliases(other->buffer().get(), "c", j, other)) return false;
+            }
+        }
+        if (aliases(d.indexBuffer, "index", 0) || aliases(d.indirect, "indirect", 0)) return false;
         for (const Bindings* b : {&vs, &fs}) {
-            for (const Binding& arg : b->buffers) if (aliases(*rt, arg.buffer)) return false;
-            for (const Texture* input : b->textures)
-                if (input && aliases(*rt, input->buffer().get(), input->surface())) return false;
+            for (size_t k = 0; k < b->buffers.size(); ++k)
+                if (aliases(b->buffers[k].buffer, b == &vs ? "vb" : "fb", uint32_t(k))) return false;
+            for (size_t k = 0; k < b->textures.size(); ++k) {
+                const Texture* input = b->textures[k];
+                if (input && aliases(input->buffer().get(), b == &vs ? "vt" : "ft", uint32_t(k), input)) return false;
+            }
         }
     }
+    if (stats && isolated) ++stats->isolated;
     return true;
 }
 
 static MergePin mergePin(const Program& program, const RenderPass& pass, const Draw& d,
-                         const Bindings& vs, const Bindings& fs, uint32_t& isolated) {
+                         const Bindings& vs, const Bindings& fs, MergeStats& stats, MergeDetail& detail,
+                         uint32_t draw, bool resume = false) {
     if (const auto reason = mergeSideEffects(program, d)) return reason;
     if (!pass.color0) return MergePin::kPinMissing;
-    bool used = false;
-    if (!disjointRenderBindings(pass, d, vs, fs, &used)) return MergePin::kPinBinding;
-    isolated += used;
-    return MergePin::kPinFree;
+    if (disjointRenderBindings(pass, d, vs, fs, &stats, &detail)) return MergePin::kPinFree;
+    detail.site = resume ? "resume" : "recording";
+    detail.end = mergeProducer(pass) ? "producer" : mergeScreen(pass) ? "screen" : "other";
+    detail.draw = draw;
+    return MergePin::kPinBinding;
 }
 
 // The alternative sysmem recording permits only fragment feedback
@@ -4350,7 +4410,7 @@ void CommandBuffer::maskReads(const Program& program, const Draw& d, const Bindi
     for (auto& v : versions_) {
         if (!v.source) continue;
         const auto& buf = *v.source->buffer();
-        auto aliases = [&](const Buffer* b) { return b && mergeAlias(buf, 0, *b, 0); };
+        auto aliases = [&](const Buffer* b) { return b && merge_.collision(buf, 0, *b, 0); };
         bool bad = aliases(d.indexBuffer) || aliases(d.indirect);
         for (const Bindings* stage : {&vs, &fs}) {
             for (const auto& b : stage->buffers) bad |= aliases(b.buffer);
@@ -4418,7 +4478,7 @@ bool CommandBuffer::planMove(const Texture& t, MaskMove& move) {
         auto temp = queue_.takeMask(t);
         if (!temp) { ++merge_.pool; return false; }
         if (!t.renameable() || !temp->renameable() || t.bytesPerRow() != temp->bytesPerRow() ||
-            (t.compressed() && t.flagPitch() != temp->flagPitch()) || mergeAlias(*b, 0, *temp->buffer(), 0)) return false;
+            (t.compressed() && t.flagPitch() != temp->flagPitch()) || merge_.collision(*b, 0, *temp->buffer(), 0)) return false;
         move.temp = std::move(temp);
         move.version = i - versions_.begin();
         std::copy_n(pos, count, move.pos);
@@ -4557,7 +4617,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // Check the returning encoder as well. Matching attachments do not
         // prove a normal sampler isn't also reading a view of the target.
         const bool match = !joins && same(*parked_);
-        const auto reason = match ? mergePin(program, pass, d, *vsb, *fsb, merge_.isolated) : MergePin::kPinFree;
+        MergeDetail detail;
+        const auto reason = match ? mergePin(program, pass, d, *vsb, *fsb, merge_, detail, 0, true) : MergePin::kPinFree;
         const bool resume = match && !reason &&
             render::gmemDrawOk(program, pass, d, *vsb, *fsb, nullptr);
         if (resume) {
@@ -4584,7 +4645,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 }
                 if (actions) ++merge_.action;
                 if (reason == MergePin::kPinShader) ++merge_.ssbo;
-                if (reason) merge_.reject(reason);
+                if (reason) merge_.reject(reason, &detail);
                 else if (!different && !actions) ++merge_.other;
             }
             if (open_ != nullptr) {
@@ -5334,7 +5395,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             for (const Texture* t : b->textures) if (t) remember(t->buffer().get(), t->surface());
             for (const Binding& x : b->buffers) remember(x.buffer, 0);
         }
-        if (!open_->pinned) open_->pinned = mergePin(program, pass, d, *vsb, *fsb, merge_.isolated);
+        if (!open_->pinned) open_->pinned = mergePin(program, pass, d, *vsb, *fsb, merge_, open_->pinDetail, open_->draws);
     }
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
     open_->draws++;
@@ -5939,7 +6000,7 @@ bool CommandBuffer::meets(const OpenPass& p, const RenderPass& pass, const Progr
     const auto drawn = [&](const Buffer* b, uint32_t surface) {
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? p.pass.color0 : p.pass.more[i - 1].texture;
-            if (t != nullptr && mergeAlias(*t->buffer(), t->surface(), *b, surface)) return true;
+            if (t != nullptr && merge_.collision(*t->buffer(), t->surface(), *b, surface)) return true;
         }
         return false;
     };
@@ -5947,7 +6008,7 @@ bool CommandBuffer::meets(const OpenPass& p, const RenderPass& pass, const Progr
         if (t == nullptr) return false;
         if (drawn(t->buffer().get(), t->surface())) { ++merge_.waw; return true; }
         for (const auto& [b, surface] : p.reads) {
-            if (!mergeAlias(*b, surface, *t->buffer(), t->surface())) continue;
+            if (!merge_.collision(*b, surface, *t->buffer(), t->surface())) continue;
             if (maskWar && !surface && t == pass.color0 && t->buffer().get() == b) {
                 *maskWar = true;
                 continue; // still reject every other dependency before making a plan
@@ -5997,7 +6058,7 @@ bool CommandBuffer::park(const RenderPass& pass, const Program& program, const D
         }
     }
     if (p.wroteSsbo || p.bufferStores) { ++merge_.ssbo; merge_.reject(MergePin::kPinShader); return false; }
-    if (p.pinned) { merge_.reject(p.pinned); return false; }
+    if (p.pinned) { merge_.reject(p.pinned, &p.pinDetail); return false; }
     if (!p.gmem || (p.dual && !(next && p.draws >= 10 && p.fetches >= 5))) {
         ++merge_.blocked;
         return false;
@@ -6006,8 +6067,14 @@ bool CommandBuffer::park(const RenderPass& pass, const Program& program, const D
     if (meets(p, pass, program, d, vs, fs, next && mergeRename_ ? &maskWar : nullptr)) return false;
     if (maskWar) {
         ++merge_.reached;
-        if (!wholeMask(pass) || !maskProgram(program, d) || !disjointRenderBindings(pass, d, vs, fs)) ++merge_.ineligible;
-        else planMove(*pass.color0, move);
+        if (!wholeMask(pass) || !maskProgram(program, d)) ++merge_.ineligible;
+        else {
+            MergeDetail detail;
+            if (const auto reason = mergePin(program, pass, d, vs, fs, merge_, detail, 0)) {
+                merge_.reject(reason, &detail);
+                ++merge_.ineligible;
+            } else planMove(*pass.color0, move);
+        }
         if (!move.temp) { ++merge_.war; return false; }
     }
     if (p.dual) {

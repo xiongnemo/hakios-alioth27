@@ -3,8 +3,87 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include "../drivers/iokit/GPUDisjoint.h"
 #include "../drivers/iokit/GPUHost.h"
 #include "../drivers/iokit/MiniIOShot.h"
+
+struct page_segment {
+	uint64_t phys, bytes;
+};
+
+static uint64_t ticks;
+
+static uint64_t test_clock(void)
+{
+	return ticks++;
+}
+
+/* A missing segment simulates an incomplete wire. */
+static uint64_t test_segment(void *source, uint64_t offset, uint64_t *bytes)
+{
+	const struct page_segment *s = source;
+	while (s->bytes && offset >= s->bytes) {
+		offset -= s->bytes;
+		++s;
+	}
+	if (!s->bytes) return 0;
+	assert(!offset);
+	*bytes = s->bytes;
+	return s->phys;
+}
+
+static void page_contract(void)
+{
+	assert(!gpu_pair_handle(0, 8192) && !gpu_pair_handle(8193, 8192));
+	assert(!gpu_pair_handle((1ull << 32) | 1, 8192) && !gpu_pair_handle(UINT64_MAX, 8192));
+	assert(gpu_pair_handle(1, 8192) == 1 && gpu_pair_handle(8192, 8192) == 8192);
+	static struct gpu_page_set set;
+	const uint64_t page = 16384, max = GPU_PAIR_PAGES * page;
+	struct page_segment a[] = {{page + 42, page}, {7 * page, page}, {7 * page, page}, {0, 0}};
+	struct page_segment b[] = {{10 * page, 2 * page}, {3 * page, page}, {0, 0}};
+#define COMPARE(n, m) gpu_compare_pages(&set, a, n, b, m, page, test_segment, test_clock, 10000)
+	assert(COMPARE(3 * page, 3 * page) == GPU_PAGES_SEPARATE);
+	/* A physically distinct 4 KiB subpage still belongs to the same Darwin page. */
+	b[1] = (struct page_segment){2 * page + 8192, 4096};
+	assert(COMPARE(3 * page, 2 * page + 4096) == GPU_PAGES_SHARED);
+	assert(gpu_compare_pages(&set, b, 2 * page + 4096, a, 3 * page,
+	    4096, test_segment, test_clock, 10000) == GPU_PAGES_SEPARATE);
+	b[1] = (struct page_segment){6 * page, page + 1};
+	assert(COMPARE(3 * page, 3 * page + 1) == GPU_PAGES_SHARED);
+	/* A hit must not hide an invalid tail on either side. */
+	assert(COMPARE(3 * page, 3 * page + 2) == GPU_PAGES_UNKNOWN);
+	assert(COMPARE(3 * page + 1, 3 * page + 1) == GPU_PAGES_UNKNOWN);
+	assert(COMPARE(3 * page, 3 * page) == GPU_PAGES_UNKNOWN);
+	b[1] = (struct page_segment){0, page};
+	assert(COMPARE(3 * page, 3 * page) == GPU_PAGES_UNKNOWN);
+	b[1].phys = UINT64_MAX - 1;
+	assert(COMPARE(3 * page, 3 * page) == GPU_PAGES_UNKNOWN);
+	a[0] = (struct page_segment){page, max};
+	b[0] = (struct page_segment){page + max, max};
+	assert(COMPARE(max, max) == GPU_PAGES_SEPARATE);
+	assert(COMPARE(max, max + 1) == GPU_PAGES_UNKNOWN);
+	assert(COMPARE(0, max) == GPU_PAGES_UNKNOWN);
+	assert(gpu_compare_pages(&set, a, max, b, max, page, test_segment,
+	    test_clock, 2) == GPU_PAGES_TIMEOUT);
+	/* Unaligned first page makes one extra page even within the byte budget. */
+	++a[0].phys;
+	assert(COMPARE(max, max) == GPU_PAGES_UNKNOWN);
+	/* Equal folded hash inputs still require full physical key matches.
+	 * Exhausting a probe chain cannot establish separation. */
+	struct page_segment collisions[66] = {0};
+	for (unsigned i = 1; i <= 65; ++i) {
+		uint64_t key = ((uint64_t)i << 32) | i;
+		collisions[i - 1] = (struct page_segment){(key - 1) * page, page};
+	}
+	assert(gpu_compare_pages(&set, collisions, 63 * page, &collisions[63], page, page,
+	    test_segment, test_clock, 10000) == GPU_PAGES_SEPARATE);
+	assert(gpu_compare_pages(&set, collisions, 64 * page, &collisions[63], page, page,
+	    test_segment, test_clock, 10000) == GPU_PAGES_SHARED);
+	assert(gpu_compare_pages(&set, collisions, 64 * page, &collisions[64], page, page,
+	    test_segment, test_clock, 10000) == GPU_PAGES_UNKNOWN);
+#undef COMPARE
+}
 
 static void shot_contract(void)
 {
@@ -30,6 +109,7 @@ static void shot_contract(void)
 
 int main(void)
 {
+	page_contract();
 	shot_contract();
 	/* A submission racing the wait must not acquire a reader on an old generation. */
 	assert(gpu_pair_ready(7, 8, 7, 8, true, true));
@@ -67,5 +147,5 @@ int main(void)
 	assert(!gpu_host_permits(host | ro, 0x8000 | MSM_SUBMIT_BO_WRITE));
 	assert(gpu_host_permits(host, MSM_SUBMIT_BO_WRITE));
 	assert(gpu_host_permits(ro, MSM_SUBMIT_BO_WRITE));
-	puts("gpu_host_test: ranges and read-only submissions passed");
+	puts("gpu_host_test: physical pages, ranges and read-only submissions passed");
 }

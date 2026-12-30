@@ -779,6 +779,9 @@ arcturus_engine_buffer* arcturus_engine_buffer_upload_copy(arcturus_engine_devic
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }
+void arcturus_engine_buffer_mark_arena(arcturus_engine_buffer* b) {
+    if (b && b->buffer) b->buffer->markArena();
+}
 int arcturus_engine_buffer_scratch_alone(const arcturus_engine_buffer* b) {
     return b && b->buffer && b->buffer.use_count() == 1 && !b->buffer->bo().host();
 }
@@ -1991,8 +1994,24 @@ bool arcturus_engine_cb_merge_stats(arcturus_engine_cb* cb, arcturus_merge_stats
             m.side, m.action, m.blocked, m.aux1, m.aux2, m.other, m.ssbo,
             m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool,
             m.shader, m.query, m.indirect, m.patch, m.image, m.missing, m.binding, m.unknown,
-            m.reached, m.words, m.isolated};
+            m.reached, m.words, m.isolated, m.proved, m.unproved, m.aliases};
     return m.boundaries || m.words >= 28000 || m.side || m.reached;
+}
+
+bool arcturus_engine_cb_merge_detail(arcturus_engine_cb* cb, unsigned i, char* text, size_t capacity) {
+    if (!cb || !text || !capacity) return false;
+    syncOne(cb);
+    const auto& list = cb->cb->mergeStats().details;
+    if (i >= list.size()) return false;
+    const auto& d = list[i];
+    const auto& x = d.input;
+    const auto& y = d.target;
+    const int n = std::snprintf(text, capacity,
+        "site=%s end=%s draw=%u slot=%s%u why=%s in=%s prot=%u gpu=%llx+%llu vs=c%u:%s prot=%u gpu=%llx+%llu",
+        d.site, d.end, d.draw, d.slot, d.index, d.why, x.kind, unsigned(x.protectedScanout),
+        (unsigned long long)x.gpu, (unsigned long long)x.size, d.color, y.kind,
+        unsigned(y.protectedScanout), (unsigned long long)y.gpu, (unsigned long long)y.size);
+    return n > 0 && size_t(n) < capacity;
 }
 
 void arcturus_engine_cb_gmem_counts(arcturus_engine_cb* cb, unsigned* passes, unsigned* tiles) {

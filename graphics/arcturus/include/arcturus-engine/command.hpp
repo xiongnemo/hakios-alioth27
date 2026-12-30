@@ -86,12 +86,15 @@ public:
     // only resolved) -- so that a Load from it can load nothing: Metal leaves such contents undefined, and Maps' 4x
     // target, resolved and not stored every frame, was loaded again by the next frame's pass, 23 MB of samples for
     // nothing (CommandBuffer::closePass). Any write recorded after (CommandBuffer::use) makes it defined again.
+    void markArena() { arena_ = true; }   // before the first binding, for diagnostics only
+    bool arena() const { return arena_; }
     void setGpuOnly(bool on) { gpuOnly_.store(on, std::memory_order_relaxed); }
     bool gpuOnly() const { return gpuOnly_.load(std::memory_order_relaxed); }
     void setDiscarded(bool on) const { discarded_.store(on && gpuOnly(), std::memory_order_relaxed); }
     bool discarded() const { return discarded_.load(std::memory_order_relaxed); }
 
 private:
+    bool arena_ = false;
     struct IndexLock {
         std::mutex lock;
         IcbIndexSource stream;
@@ -245,14 +248,32 @@ public:
     // Per command buffer. Route and hazard counts can overlap (a dual
     // pass can also have a source that the next producer would overwrite).
     enum MergePin : uint8_t { kPinFree, kPinShader, kPinQuery, kPinIndirect, kPinPatch, kPinImage, kPinMissing, kPinBinding, kPinOther };
+    // Value snapshots only: a binding can be gone when park() charges
+    // its rejection, and retaining a resource would change rename eligibility.
+    struct MergeEndpoint {
+        const char* kind = "none";
+        uint64_t gpu = 0, size = 0;
+        bool protectedScanout = false;
+    };
+    struct MergeDetail {
+        const char *site = "recording", *end = "other", *slot = "none", *why = "unknown";
+        uint32_t index = 0, color = 0, draw = 0;
+        MergeEndpoint input, target;
+    };
     struct MergeStats {
+        struct PagePair { uint64_t low, high; const char* reason; };
+        std::vector<PagePair> pairs;
+        std::vector<MergeDetail> details;
+        uint32_t proved = 0, unproved = 0, aliases = 0;
+        static constexpr size_t kDetails = 24;
+        const char* collision(const Buffer& a, uint32_t as, const Buffer& b, uint32_t bs);
         uint32_t boundaries = 0, sys = 0, dual = 0, promoted = 0, joined = 0;
         uint32_t war = 0, raw = 0, waw = 0, side = 0, action = 0, blocked = 0;
         uint32_t aux1 = 0, aux2 = 0, other = 0, ssbo = 0;
         uint32_t renamed = 0, ineligible = 0, untracked = 0, external = 0, declined = 0, pool = 0;
         uint32_t shader = 0, query = 0, indirect = 0, patch = 0, image = 0, missing = 0, binding = 0, unknown = 0;
         uint32_t reached = 0, words = 0, isolated = 0;
-        void reject(MergePin reason) {
+        void reject(MergePin reason, const MergeDetail* detail = nullptr) {
             if (!reason) return;
             ++side;
             switch (reason) {
@@ -262,7 +283,10 @@ public:
             case kPinPatch: ++patch; break;
             case kPinImage: ++image; break;
             case kPinMissing: ++missing; break;
-            case kPinBinding: ++binding; break;
+            case kPinBinding:
+                ++binding;
+                if (detail && details.size() < kDetails) details.push_back(*detail);
+                break;
             default: ++unknown; break;
             }
         }
@@ -788,6 +812,7 @@ private:
         size_t producerStart = 0;
         bool maskCandidate = false;
         bool button = false;       // eligible native MRT target, independent of its eventual route
+        MergeDetail pinDetail;
         MergePin pinned = kPinFree;      // first reason this pass cannot move
         uint32_t passed = 0;
         std::vector<std::pair<const Buffer*, uint32_t>> reads;

@@ -8149,26 +8149,43 @@ TEST(merge_button_page_and_scanout) {
 #ifdef ARCTURUS_ENGINE_MESA
     if (a6xx::kChipId != 0x06050002u) return;
     constexpr unsigned W = 1080, H = 2400, usage = kTextureUsageRenderTarget | kTextureUsageRead;
-    enum Case { linear, headPage, maskPage, bothPages, secondView, oldMask };
-    for (Case mode : {linear, headPage, maskPage, bothPages, secondView, oldMask}) {
+    enum Case { linear, headPage, maskPage, bothPages, secondView, oldMask,
+                clearHost, aliasHost, clearSurface, aliasSurface, noProof, resumeHost };
+    for (Case mode : {linear, headPage, maskPage, bothPages, secondView, oldMask, clearHost, aliasHost,
+                      clearSurface, aliasSurface, noProof, resumeHost}) {
+        const bool ubwc = mode >= headPage && mode <= oldMask;
+        const bool intermediate = mode == clearSurface || mode == aliasSurface || mode == noProof;
         alignas(16384) uint8_t bytes[16384]{};
         Rig r;
         std::string why;
         auto host = hostBuffer(*r.gpu, bytes, sizeof bytes, &why);
         CHECK(host && host->bo().host());
+        r.fake->setPageChecks(mode != linear && mode != noProof);
         r.gpu->setScanoutUbwc(true);
-        r.fake->addSurface(83, W, H, 4352, 0x42475241u, 0, mode == linear ? 1 : kHakiosScanoutUbwc);
+        r.fake->addSurface(83, W, H, 4352, 0x42475241u, 0, ubwc ? kHakiosScanoutUbwc : 1);
         TextureDesc desc;
         desc.width = W;
         desc.height = H;
         desc.format = PixelFormat::kBGRA8Unorm;
         desc.usage = usage;
         auto screen = Texture::wrapSurface(*r.gpu, 83, desc, &why);
-        CHECK(screen && screen->buffer()->bo().protectedScanout() == (mode != linear));
+        CHECK(screen && screen->buffer()->bo().protectedScanout() == ubwc);
         if (!screen || !host) return;
         auto first = target(r, W, H, usage, PixelFormat::kRGBA16Float);
         auto second = target(r, W, H, usage, PixelFormat::kR32Float);
         auto common = target(r, W, H, usage, PixelFormat::kBGRA8Unorm);
+        if (intermediate) {
+            r.fake->addSurface(84, W, H, 4352, 0x42475241u);
+            common = Texture::wrapSurface(*r.gpu, 84, desc, &why);
+            CHECK(common && common->surface() == 84);
+            if (!common) return;
+        }
+        if (mode == aliasHost || mode == aliasSurface || mode == resumeHost) {
+            const auto& peer = mode == aliasSurface ? common->buffer()->bo() : host->bo();
+            CHECK(peer.gpuAddress() != screen->buffer()->bo().gpuAddress());
+            CHECK(peer.cpu() != screen->buffer()->bo().cpu());
+            r.fake->aliasPages(peer.handle(), screen->buffer()->bo().handle());
+        }
         auto mask = target(r, 320, 320, usage, PixelFormat::kRGBA16Float);
         CHECK(mask->prepareRename());
         auto cb = r.queue->commandBuffer();
@@ -8199,18 +8216,18 @@ TEST(merge_button_page_and_scanout) {
         both.fs.colorRegid[1] = both.fs.colorRegid[0];
         both.fs.colorHalf[1] = both.fs.colorHalf[0];
         Bindings page, maskInput, previous;
-        page.buffers.push_back({host.get(), 0});
+        if (!intermediate) page.buffers.push_back({host.get(), 0});
         Sampler sample = nearestClamp();
         auto view = Texture::view(screen, PixelFormat::kBGRA8UnormSrgb, TextureType::k2D, 0, 1, 0, 1, &why);
         if (mode == secondView) CHECK(view && view->surface() == screen->surface());
         previous.textures = {mode == secondView ? view.get() : common.get()};
         maskInput.textures = {mask.get()};
         previous.samplers = maskInput.samplers = {&sample};
-        for (unsigned i = 0; i < 20; ++i) {
-            CHECK(cb->draw(flatProgram(), s, wholeDraw(3,320,320), mode == headPage ? Bindings{} : page, {}));
+        for (unsigned i = 0; i < (mode == aliasHost ? 27u : 20u); ++i) {
+            CHECK(cb->draw(flatProgram(), s, wholeDraw(3,320,320), (mode == headPage || mode == resumeHost) ? Bindings{} : page, {}));
             Draw d = wholeDraw(6,W,H);
-            d.scissor = {40 + (i%4)*250, 100 + (i/4)*420, 240, 240};
-            const Bindings vs = mode == maskPage ? Bindings{} : page;
+            d.scissor = {40 + (i%4)*250, 100 + ((i/4)%5)*420, 240, 240};
+            const Bindings vs = mode == maskPage || (mode == resumeHost && i == 0) ? Bindings{} : page;
             CHECK(cb->draw(texProgram(), p, d, vs, maskInput));
             for (unsigned j = 1; j <= 8; ++j)
                 CHECK(cb->draw(j < 4 ? mrt : j == 4 || j == 8 ? read : both, p, d, vs, {}));
@@ -8219,30 +8236,87 @@ TEST(merge_button_page_and_scanout) {
         cb->commit();
         cb->waitUntilCompleted();
         const auto& m = cb->mergeStats();
-        const unsigned want = mode == linear || mode == oldMask || mode == secondView ? 0u : 19u;
+        const unsigned want = mode == linear || mode == oldMask || mode == secondView ||
+            mode == aliasHost || mode == aliasSurface || mode == noProof || mode == resumeHost ? 0u : 19u;
         if (cb->status() != CommandBuffer::kCompleted || m.joined != want)
             std::printf("case=%u status=%u n=%u side=%u raw=%u join=%u war=%u rename=%u err=%s\n",
                 unsigned(mode), unsigned(cb->status()), m.boundaries,m.side,m.raw,m.joined,m.war,m.renamed,cb->error().c_str());
         CHECK(cb->status() == CommandBuffer::kCompleted);
         CHECK_EQ(r.fake->stats().faults,0u);
         CHECK_EQ(m.joined,want);
-        CHECK_EQ(m.renamed,want);
+        // The second producer may already have moved before the
+        // conflicting next consumer prevents resuming the first pass.
+        CHECK_EQ(m.renamed, mode == resumeHost ? 1u : want);
         CHECK(m.words > 0);
         CHECK_EQ(m.side, m.shader + m.query + m.indirect + m.patch + m.image + m.missing + m.binding + m.unknown);
-        if (mode == linear) {
+        CHECK_EQ(m.details.size(), std::min<size_t>(m.binding, 24));
+        if (mode == clearHost || mode == clearSurface) {
+            CHECK(m.proved > 0);
+            CHECK_EQ(m.aliases + m.unproved, 0u);
+            CHECK_EQ(m.reached, 19u);
+        }
+        if (mode == resumeHost || mode == aliasHost || mode == aliasSurface) {
+            CHECK_EQ(m.aliases, 1u);  // repeated pairs use the proof for these two live BOs
+            CHECK(!m.details.empty());
+            if (m.details.empty()) return;
+            const auto& detail = m.details[0];
+            CHECK(!strcmp(detail.site, mode == resumeHost ? "resume" : "recording"));
+            CHECK(!strcmp(detail.end, "screen"));
+            CHECK(!strcmp(detail.slot, intermediate ? "ft" : "vb"));
+            CHECK(!strcmp(detail.why, "page-alias"));
+            CHECK(!strcmp(detail.input.kind, intermediate ? "iosurface" : "host"));
+            CHECK_EQ(detail.target.gpu, screen->buffer()->gpuAddress());
+            CHECK_EQ(detail.target.size, screen->buffer()->bo().size());
+            CHECK_EQ(detail.color, 0u);
+            if (mode == aliasHost) CHECK_EQ(m.binding, 26u);
+            if (mode == resumeHost) CHECK_EQ(m.binding, 19u);  // resume plus the next 18 park attempts
+        }
+        if (mode == secondView) {
+            CHECK(m.binding && !m.details.empty());
+            if (!m.details.empty()) CHECK(!strcmp(m.details[0].why, "handle"));
+        }
+        if (mode == linear || mode == noProof) {
+            CHECK(m.unproved > 0);
             CHECK_EQ(m.binding,19u);
             CHECK_EQ(m.isolated,0u);
             CHECK_EQ(m.reached,0u);
         } else if (want) {
             CHECK_EQ(m.side,0u);
             CHECK_EQ(m.reached,19u);
-            if (mode != maskPage) CHECK(m.isolated >= 20);
+            if (ubwc && mode != maskPage) CHECK(m.isolated >= 20);
         } else if (mode == oldMask) {
             CHECK_EQ(m.reached,19u);
             CHECK_EQ(m.ineligible,19u);
         }
     }
 #endif
+}
+
+TEST(merge_import_identity) {
+    alignas(16384) uint8_t data[32768]{};
+    Rig r, other;
+    std::string why;
+    auto host = hostBuffer(*r.gpu, data, sizeof(data), &why);
+    auto tail = hostBuffer(*r.gpu, data + 16384, 16384, &why);
+    auto foreign = hostBuffer(*other.gpu, data, sizeof(data), &why);
+    CHECK(host && tail && foreign);
+    if (!host || !tail || !foreign) return;
+    CommandBuffer::MergeStats m;
+    CHECK(!strcmp(m.collision(*host, 0, *tail, 0), "cpu"));
+    CHECK(!strcmp(m.collision(*host, 0, *foreign, 0), "device"));
+    CHECK_EQ(m.pairs.size(), 0u);
+    auto arena = target(r, 32, 32);
+    auto& b = *arena->buffer();
+    b.markArena();
+    CHECK(b.arena());
+    CHECK(!strcmp(m.collision(*host, 54, b, 54), "surface"));
+    CHECK(!m.collision(*host, 0, b, 0));
+    CHECK(!m.collision(b, 0, *host, 0));
+    CHECK_EQ(m.proved, 1u);
+    r.fake->aliasPages(tail->bo().handle(), b.bo().handle());
+    const char* whyAlias = m.collision(b, 0, *tail, 0);
+    CHECK(whyAlias && !strcmp(whyAlias, "page-alias"));
+    CHECK_EQ(m.aliases, 1u);
 }
 
 // Twenty small producers and a common three-colour target. Rewriting a sampled

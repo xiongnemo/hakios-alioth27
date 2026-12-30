@@ -50,6 +50,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include "GPUCost.h"
 #include "SurfaceSnapshot.h"
 #include "GPUHost.h"
+#include "GPUDisjoint.h"
 #include "MiniIOShot.h"
 #include <vm/vm_kern_xnu.h>             /* kmem_alloc for the allocation diagnostic (gemNew) */
 extern "C" unsigned int vm_page_free_count, vm_page_wire_count;
@@ -2264,6 +2265,63 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 	return kIOReturnSuccess;
 }
 
+/* gGPULock holds both live handles through the walk. While live, GEM
+ * (including spare and kept allocations), host and user pages stay
+ * prepared. A surface holds either wired pixels, its prepared client
+ * pages or a wired snapshot. Use the descriptor installed on the GPU
+ * buffer, never the original address supplied by the surface maker. */
+static uint64_t
+gpuBackingLength(const struct gpu_buffer *b)
+{
+	if (!b->address || !b->size || !b->memory) return 0;
+	uint64_t length = b->memory->getLength();
+	if (b->map) {
+		/* hostBuffer maps a slice of the enclosing wired descriptor. */
+		uint64_t base = b->map->getVirtualAddress(), start = (uintptr_t)b->kernel;
+		if (!base || start < base || b->map->getLength() < length ||
+		    b->size > length || start - base > length - b->size) return 0;
+	} else if (b->surface && b->flushSize) {
+		/* Linear surfaces and direct imports repeat their last physical
+		 * page for GPU padding. flushSize is their real pixel extent. */
+		if (length != b->flushSize || length > b->size) return 0;
+	} else if (length != b->size) {
+		return 0;
+	}
+	return length;
+}
+
+static uint64_t
+gpuBackingSegment(void *descriptor, uint64_t offset, uint64_t *length)
+{
+	IOByteCount bytes = 0;
+	uint64_t phys = ((IOMemoryDescriptor *)descriptor)->getPhysicalSegment(offset, &bytes, kIOMemoryMapperNone);
+	*length = bytes;
+	return phys;
+}
+
+static IOReturn
+gpuCompareBackings(const struct gpu_buffer *a, const struct gpu_buffer *b, uint64_t *value)
+{
+	/* One bounded scratch set for the entire driver, serialized by
+	 * gGPULock. Do not allocate, fault pages in or wait for GPU work. */
+	static struct gpu_page_set pages;
+	uint64_t budget = 0;
+	nanoseconds_to_absolutetime(500 * NSEC_PER_USEC, &budget);
+	switch (gpu_compare_pages(&pages, a->memory, gpuBackingLength(a), b->memory, gpuBackingLength(b),
+	    PAGE_SIZE, gpuBackingSegment, mach_absolute_time, budget)) {
+	case GPU_PAGES_SEPARATE:
+		*value = GPU_DISJOINT;
+		return kIOReturnSuccess;
+	case GPU_PAGES_SHARED:
+		*value = 0;
+		return kIOReturnSuccess;
+	case GPU_PAGES_TIMEOUT:
+		return kIOReturnTimeout;
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
 IOReturn
 HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
 {
@@ -2274,6 +2332,19 @@ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
 	b = buffer(request->handle);
 	if (b == NULL) {
 		ret = kIOReturnBadArgument;
+	} else if (request->info == GPU_INFO_DISJOINT || request->info == GPU_INFO_SCANOUT) {
+		if (fClosed || !hakios_gpu_ready() || hakios_gpu_llc_quarantined()) {
+			ret = kIOReturnUnsupported;
+		} else if (request->len || request->pad) {
+			ret = kIOReturnBadArgument;
+		} else if (request->info == GPU_INFO_SCANOUT) {
+			/* Diagnostics only. Never return a physical address. */
+			if (request->value) ret = kIOReturnBadArgument;
+			else request->value = b->surface && b->surface->scanoutPhys;
+		} else {
+			struct gpu_buffer *peer = buffer(gpu_pair_handle(request->value, GPU_BUFFERS));
+			ret = peer ? gpuCompareBackings(b, peer, &request->value) : kIOReturnBadArgument;
+		}
 	} else if (request->info == MSM_INFO_GET_OFFSET) {
 		request->value = (uint64_t) request->handle << 32;      /* nobody maps by it here */
 	} else if (request->info == MSM_INFO_GET_IOVA) {
@@ -3017,6 +3088,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		ret = gemNew(&r.gemNew);
 		break;
 	case kMsmGemInfo:
+		if ((r.gemInfo.info == GPU_INFO_DISJOINT || r.gemInfo.info == GPU_INFO_SCANOUT) &&
+		    (size != sizeof(r.gemInfo) || !args->structureOutput || args->structureOutputSize < size))
+			return kIOReturnBadArgument;
 		ret = gemInfo(&r.gemInfo);
 		break;
 	case kMsmGemCpuPrep:                            /* is the GPU done with a buffer: with every submission that named it */

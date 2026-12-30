@@ -109,6 +109,9 @@ enum : uint32_t {
     kParamMacrotileMode = 0x13,
     kInfoGetOffset = 0,
     kInfoGetIova = 1,
+    kInfoDisjoint = 0x484d4401u,    // two live handles on this connection, no physical addresses
+    kDisjointReply = 0x4449534au,
+    kInfoScanout = 0x484d4402u,
     kBoGpuReadOnly = 0x2,
     kBoWriteCombined = 0x00020000,
     kSubmitBoRead = 0x1,
@@ -156,6 +159,10 @@ public:
     void* cpu() const { return cpu_.load(std::memory_order_acquire); }      // write-combined: write it in order, read it rarely
     bool sameDevice(const Bo& other) const { return &gpu_ == &other.gpu_; }
     bool readOnlyHost() const { return host_ && (flags_ & kBoGpuReadOnly); }
+    uint32_t surfaceId() const { return surfaceId_; }
+    uint64_t instance() const { return instance_; }
+    const char* checkPages(const Bo& peer) const;
+    const char* surfaceKind() const;
     bool protectedScanout() const { return protectedScanout_; }
     bool host() const { return host_; }     // the caller's own, ordinary memory (Gpu::hostBo)
     // How many command buffers that write it are recorded and not finished (CommandBuffer::use, finish). None: whatever the
@@ -179,6 +186,11 @@ private:
     uint64_t iova_;
     std::atomic<void*> cpu_;
     uint32_t flags_ = 0;
+    // Handles, pool slots and object addresses can be recycled. A proof expires
+    // with either wrapper, including on a new import at the same GPU address.
+    inline static std::atomic<uint64_t> nextInstance_{1};
+    const uint64_t instance_ = nextInstance_.fetch_add(1, std::memory_order_relaxed);
+    uint32_t surfaceId_ = 0;
     bool protectedScanout_ = false;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown / pooled)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)

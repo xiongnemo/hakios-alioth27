@@ -218,6 +218,7 @@ F:	drivers/iokit/GPUCost.h
 F:	drivers/iokit/SurfaceSnapshot.h
 T:	workbench/gpu_cost_test.c
 F:	drivers/iokit/GPUHost.h
+F:	drivers/iokit/GPUDisjoint.h
 T:	workbench/gpu_host_test.c
 F:	drivers/iokit/BoardGPU.cpp
 F:	drivers/iokit/MiniIOSurface.cpp
