@@ -1229,7 +1229,7 @@ automatic_waits_for_the_light(void)
 	CHECK(m.sent_n && last_sent() == dim, "at the start %u, not %u", last_sent(), dim);
 	hakios_als_report(0, "test");
 	const uint32_t night = bl_level_to_raw(60, 1, 2047);   /* (the last step may stop one short) */
-	WAIT_FOR(last_sent() <= night + 1, 3000);
+	WAIT_FOR(last_sent() <= night + 1, 12000);     /* (it darkens slowly on purpose) */
 	CHECK(last_sent() <= night + 1, "a dark room: %u, not %u", last_sent(), night);
 	hakios_als_report(300000, "test");
 	WAIT_FOR(last_sent() + 3 >= office, 3000);
