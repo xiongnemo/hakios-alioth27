@@ -41,6 +41,101 @@ say(const char *format, ...)
 	}
 }
 
+#ifdef HAKIOS_IOS27
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include "../../../include/board/camera_map.h"
+#include "camera_zoom.h"
+
+/* CameraUI consumes a pair of autoreleased arrays. Replace both together
+ * after the native decision. Keep the dial limit and the native point,
+ * button, snapping and delegate paths. Never create a physical camera. */
+typedef BOOL (*zoom_list_fn)(id, SEL, long, long, long, long, BOOL, id *, id *);
+static zoom_list_fn native_lists;
+static unsigned zoom_mode;
+
+static unsigned
+read_factors(id array, double values[3])
+{
+	if (!array || CFGetTypeID((CFTypeRef)array) != CFArrayGetTypeID()) return 0;
+	CFArrayRef list = (CFArrayRef)array;
+	CFIndex n = CFArrayGetCount(list);
+	if (n != 2 && n != 3) return 0;
+	for (CFIndex i = 0; i < n; ++i) {
+		CFNumberRef value = CFArrayGetValueAtIndex(list, i);
+		if (!value || CFGetTypeID(value) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue(value, kCFNumberDoubleType, values + i)) return 0;
+	}
+	return (unsigned)n;
+}
+
+static id
+make_factors(const double values[3])
+{
+	id numbers[3];
+	for (unsigned i = 0; i < 3; i++) {
+		numbers[i] = ((id (*)(id, SEL, double))objc_msgSend)((id)objc_getClass("NSNumber"),
+		    sel_registerName("numberWithDouble:"), values[i]);
+		if (!numbers[i]) return nil;
+	}
+	return ((id (*)(id, SEL, id *, unsigned long))objc_msgSend)((id)objc_getClass("NSArray"),
+	    sel_registerName("arrayWithObjects:count:"), numbers, 3);
+}
+
+static BOOL
+zoom_lists(id cls, SEL cmd, long mode, long device, long video, long stabilization, BOOL simultaneous,
+    id *raw, id *display)
+{
+	static unsigned lines;
+	BOOL use = native_lists(cls, cmd, mode, device, video, stabilization, simultaneous, raw, display);
+	struct camera_zoom_points in = { 0 }, out = { 0 };
+	unsigned n = 0;
+	bool changed = false;
+
+	if (use && raw && display && raw != display) {
+		n = read_factors(*raw, in.raw);
+		if (read_factors(*display, in.display) != n) n = 0;
+		if (camera_zoom_plan(zoom_mode, mode, device, simultaneous, n, &in, &out)) {
+			id a = make_factors(out.raw), b = make_factors(out.display);
+			if (a && b) {
+				*raw = a;
+				*display = b;
+				changed = true;
+			}
+		}
+	}
+	if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 16)
+		say("hakios: Camera: zoom mode=%ld device=%ld continuous=%d n=%u raw=%.3g,%.3g,%.3g labels=%.3g,%.3g,%.3g changed=%d\n",
+		    mode, device, !!use, n, in.raw[0], in.raw[1], in.raw[2], in.display[0], in.display[1], in.display[2], changed);
+	return use;
+}
+
+static void
+camera_zoom_install(void)
+{
+	struct stat st;
+	zoom_mode = camera_zoom_mode();
+	if (!zoom_mode) return;
+	if (stat(HAKIOS_CAMERA_DEVICE, &st) || !S_ISCHR(st.st_mode) || st.st_uid != HAKIOS_CAMERA_LOAN_UID ||
+	    (st.st_mode & 0777) != 0600) {
+		say("hakios: Camera: zoom unchanged, no live rear node\n");
+		return;
+	}
+	Class cls = objc_getClass("CAMZoomControlUtilities");
+	SEL sel = sel_registerName("shouldApplyContinuousZoomForMode:device:videoConfiguration:videoStabilizationStrength:"
+	    "frontRearSimultaneousVideoEnabled:zoomFactors:displayZoomFactors:");
+	Method m = cls ? class_getClassMethod(cls, sel) : NULL;
+	const char *t = m ? method_getTypeEncoding(m) : NULL;
+	if (!t || strcmp(t, "B68@0:8q16q24q32q40B48^@52^@60")) {
+		say("hakios: Camera: zoom unchanged, no matching CameraUI method\n");
+		return;
+	}
+	native_lists = (zoom_list_fn)method_getImplementation(m);
+	method_setImplementation(m, (IMP)zoom_lists);
+	say("hakios: Camera: IMX582 zoom option=%u\n", zoom_mode);
+}
+#endif
+
 static Class preview_class;
 
 static bool
@@ -227,6 +322,9 @@ camera_app_init(void)
 	if (name == NULL || strcmp(name, "Camera") != 0 || layer == Nil) {
 		return;
 	}
+#ifdef HAKIOS_IOS27
+	camera_zoom_install();
+#endif
 	preview_class = objc_getClass("AVCaptureVideoPreviewLayer");
 	bounds = class_getInstanceMethod(layer, sel_registerName("setBounds:"));
 	frame = class_getInstanceMethod(layer, sel_registerName("setFrame:"));

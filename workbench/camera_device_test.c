@@ -1175,6 +1175,70 @@ check_picture_configs(CMBaseObjectRef st)
 }
 
 static void
+check_zoom_points(struct stream *s)
+{
+	struct camera_zoom_points wide = { {1, 5}, {1, 5} }, dual = { {1, 2, 10}, {0.5, 1, 5} }, result;
+	CHECK(camera_zoom_option("cam=5 cam_zoom=1 x=0") == 1 && camera_zoom_option("cam_zoom=2") == 2 &&
+	    !camera_zoom_option("cam_zoom=10") && !camera_zoom_option("xcam_zoom=1") &&
+	    !camera_zoom_option("cam_zoom=1 cam_zoom=2"), "whole, unambiguous boot word");
+	CHECK(camera_zoom_plan(1, 0, 6, false, 3, &dual, &result) &&
+	    result.raw[0] == 2 && result.raw[1] == 4 && result.raw[2] == 10 &&
+	    result.display[0] == 1 && result.display[1] == 2 && result.display[2] == 5, "two buttons and dial end");
+	CHECK(camera_zoom_plan(1, 0, 2, false, 2, &wide, &result) && result.raw[2] == 5 && result.display[2] == 2.5,
+	    "plain wide retains its raw maximum");
+	CHECK(!camera_zoom_plan(0, 0, 6, false, 3, &dual, &result) &&
+	    !camera_zoom_plan(2, 0, 6, false, 3, &dual, &result), "default and observe leave the lists alone");
+	CHECK(!camera_zoom_plan(1, 1, 6, false, 3, &dual, &result) &&
+	    !camera_zoom_plan(1, 0, 1, false, 3, &dual, &result) &&
+	    !camera_zoom_plan(1, 0, 6, true, 3, &dual, &result), "video, front and simultaneous excluded");
+	CHECK(!camera_zoom_plan(1, 0, 6, false, 4, &dual, &result), "unknown points");
+	dual.display[0] = 1;
+	wide.raw[1] = NAN;
+	CHECK(!camera_zoom_plan(1, 0, 6, false, 3, &dual, &result) &&
+	    !camera_zoom_plan(1, 0, 2, false, 2, &wide, &result), "unrecognized scale or nonfinite maximum");
+	CHECK(!s->zoom_mode && s->camera->base_zoom == CAMERA_WIDE_BASE, "legacy scale and default");
+	s->zoom_mode = 1;
+	struct hakios_camera_frame f = { .width = 4000, .height = 3000 };
+	struct isp isp = { .digital = 1 };
+	struct isp_stats stats = { 0 };
+	float prior = 0;
+	for (unsigned i = 0; i < 4; i++) {
+		double graph = i == 2 ? 4 : 2, read = 0;
+		CFNumberRef answer = NULL;
+		if (i) {
+			CFNumberRef request = number_f(graph);
+			CHECK(!stream_set_property(stream_back, CFSTR("ZoomFactor"), request), "valid zoom");
+			CFRelease(request);
+		}
+		CHECK(!stream_copy_property(stream_back, CFSTR("ZoomFactor"), NULL, &answer), "zoom read");
+		CFNumberGetValue(answer, kCFNumberDoubleType, &read);
+		CFRelease(answer);
+		CHECK(read == graph, "graph units even before first request: %g", read);
+		if (i == 3) {
+			CFStringRef old = md_attachment, key = md_key[MD_ZOOM];
+			md_attachment = CFSTR("sample");
+			md_key[MD_ZOOM] = CFSTR("zoom");
+			CFDictionaryRef md = frame_metadata(&isp, &f, &stats, s->port, s, prior);
+			const struct cf *value = CFDictionaryGetValue(md, md_key[MD_ZOOM]);
+			CHECK(value && value->number == 4, "in-flight crop retains original graph attachment");
+			CFRelease(md);
+			md_attachment = old;
+			md_key[MD_ZOOM] = key;
+		}
+		prior = wide_request(s);
+		isp.zoom = wide_crop(prior);
+		for (unsigned still = 0; still < 2; ++still) {
+			uint32_t x, y, w, h;
+			crop(&isp, &f, still ? 4000 : 1504, still ? 3000 : 1128, &x, &y, &w, &h);
+			CHECK(i == 2 ? x == 500 && y == 375 && w == 1000 && h == 750 :
+			    !x && !y && w == 2000 && h == 1500, "same centered field for preview and still");
+		}
+	}
+	s->zoom_mode = 0;
+	s->zoom_asked = 0;
+}
+
+static void
 scenario_imx582(void)
 {
 	size_t bytes = HAKIOS_CAMERA_RAW + HAKIOS_CAMERA_PAGE;
@@ -1190,6 +1254,7 @@ scenario_imx582(void)
 	struct stream *s = stream_of(stream_back);
 	CHECK(s->main_only && !s->camera->front, "only the wired rear camera");
 	check_connections(true);
+	check_zoom_points(s);
 	CHECK(output_index(CFSTR("PrimaryScaler")) >= 0 && output_index(CFSTR("StillImage")) >= 0,
 	    "preview and still connections remain");
 	s->af_now = true;

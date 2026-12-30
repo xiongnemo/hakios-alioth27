@@ -374,6 +374,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
+| `cam_zoom` | cam_zoom=1 on the single live IMX582 pairs the rear Photo buttons with the full frame and a 2× digital crop. Keep the dial limit. Use `cam_zoom=2` to log the original points and requests only. Off by default. |
 | `alioth_cam` | alioth_cam=1 opts into the K40 main camera stages, with the owner present for every hardware write. |
 | `alioth_cam_bus` | alioth_cam_bus=1 with cam=0 tests and restores the two idle alioth GCC camera gates. |
 | `alioth_cam_gcc` | alioth_cam_gcc=1 reads the two GCC camera gates on alioth with cam absent or zero. |
