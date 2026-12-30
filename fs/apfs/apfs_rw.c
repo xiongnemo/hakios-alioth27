@@ -2103,6 +2103,10 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		return 0;
 	case F_FULLFSYNC:
 	case F_BARRIERFSYNC:
+		/* The barrier includes a file sync. File data may overwrite old
+		 * blocks in place. A later database write must not persist ahead
+		 * of its journal's new name and extents. The underlying device
+		 * has flush, but no separate ordering-only operation. */
 		error = rw_sync_pages(rm, ap->a_vp);
 		if (error) {
 			return error;

@@ -98,6 +98,19 @@ C
 sed -n '/^rw_sync_ticket(/,/^}/p; /^rw_sync_pages(/,/^}/p' "$src" |
 	sed '/^rw_sync_.*(/i static int'
 cat <<'C'
+enum { F_FULLFSYNC = 51, F_BARRIERFSYNC = 85 };
+static int sync_ioctl(int cmd, int vp)
+{
+	struct { int a_vp; } args = { vp }, *ap = &args;
+	struct apfs_rwmount *rm = &m;
+	int error;
+	switch (cmd) {
+C
+sed -n '/^	case F_FULLFSYNC:/,/return rw_sync_ticket(rm);/p' "$src"
+cat <<'C'
+	default: return EINVAL;
+	}
+}
 static void *caller(void *arg)
 {
 	unsigned n = (unsigned)(uintptr_t)arg;
@@ -160,6 +173,12 @@ int main(void)
 	printf("single: mean collection %llu us, requested 1000 us\n",
 	    (unsigned long long)m.rm_group.held_us / 32);
 	assert(timers == 32 && io == 33);
+	m.rm_group.window_us = 0;
+	assert(!sync_ioctl(F_FULLFSYNC, 1) && io == 34);
+	fail_at = 35;
+	assert(sync_ioctl(F_BARRIERFSYNC, 1) == EIO && io == 35);
+	m.rm_group.window_us = 1000;
+	assert(sync_ioctl(F_BARRIERFSYNC, 2) == EIO && io == 35);
 	waves(0);
 	waves(2);
 	puts("apfs_group_test: ok");
