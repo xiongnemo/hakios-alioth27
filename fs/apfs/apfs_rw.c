@@ -89,6 +89,13 @@ static LCK_GRP_DECLARE(apfs_rw_grp, "apfs-rw");
 
 struct apfs_rwnode;
 
+struct rw_group {
+	uint32_t window_us;
+	uint64_t entered, sealed, done, first, rounds, held_us;
+	int error;
+	bool busy;
+};
+
 struct apfs_rwmount {
 	mount_t              rm_mp;
 	vnode_t              rm_devvp;
@@ -115,6 +122,7 @@ struct apfs_rwmount {
 	const char          *rm_broken_why;
 	bool                 rm_stopping;
 	bool                 rm_committer_on;
+	struct rw_group      rm_group;
 	bool                 rm_coalesce;
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
@@ -512,6 +520,88 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	}
 	rw_unlock(rm);
 	lck_mtx_unlock(&rm->rm_cmtx);
+	return error;
+}
+
+/*
+ * Each ticket follows the caller's synchronous page push. Seal the group
+ * before entering rw_commit. A caller arriving during I/O needs the next
+ * group even if rm_dirty has already been cleared. Only a successful return
+ * from rw_commit (including its second flush) advances done. A failed
+ * commit makes this mount read-only. Earlier successes remain successes.
+ *
+ * rm_wake protects the tickets. Drop it before taking either commit lock.
+ * Charge a group one collection window from its first arrival, including
+ * any time spent behind the preceding group.
+ */
+static int
+rw_sync_ticket(struct apfs_rwmount *rm)
+{
+	struct rw_group *g = &rm->rm_group;
+	uint64_t ticket, sealed, age, held = 0;
+	int error;
+
+	os_atomic_add(&rm->rm_fsyncs, 1, relaxed);
+	if (!g->window_us) {
+		return rw_commit(rm, false);
+	}
+	lck_mtx_lock(&rm->rm_wake);
+	ticket = ++g->entered;
+	if (ticket == g->sealed + 1) {
+		g->first = mach_absolute_time();
+	}
+	while (ticket > g->done && !g->error && g->busy) {
+		(void)msleep(g, &rm->rm_wake, PRIBIO, "apfs-rw-group", NULL);
+	}
+	if (ticket <= g->done || g->error) {
+		error = ticket <= g->done ? 0 : g->error;
+		lck_mtx_unlock(&rm->rm_wake);
+		return error;
+	}
+	g->busy = true;
+	age = rw_us(g->first);
+	if (age < g->window_us) {
+		struct timespec ts = { 0, (long)((g->window_us - age) * 1000) };
+		uint64_t start = mach_absolute_time();
+		(void)msleep(&g->first, &rm->rm_wake, PRIBIO, "apfs-rw-collect", &ts);
+		held = rw_us(start);
+	}
+	sealed = g->sealed = g->entered;
+	lck_mtx_unlock(&rm->rm_wake);
+
+	error = rw_commit(rm, false);
+
+	lck_mtx_lock(&rm->rm_wake);
+	g->busy = false;
+	g->error = error;
+	if (!error) {
+		g->done = sealed;
+	}
+	++g->rounds;
+	g->held_us += held;
+	bool report = error || (g->rounds & (g->rounds - 1)) == 0 || !(g->rounds % 512);
+	uint64_t rounds = g->rounds, total = g->held_us;
+	wakeup(g);
+	lck_mtx_unlock(&rm->rm_wake);
+	if (report) {
+		printf("apfs-rw: group sealed=%llu rounds=%llu collect_us=%llu error=%d\n",
+		    (unsigned long long)sealed, (unsigned long long)rounds, (unsigned long long)total, error);
+	}
+	return error;
+}
+
+/* cluster_push_err returns a count. Only its last argument carries errno. */
+static int
+rw_sync_pages(struct apfs_rwmount *rm, vnode_t vp)
+{
+	int error = 0;
+	if (vnode_isreg(vp)) {
+		if (rm->rm_group.window_us) {
+			(void)cluster_push_err(vp, IO_SYNC, NULL, NULL, &error);
+		} else {
+			(void)cluster_push(vp, IO_SYNC);
+		}
+	}
 	return error;
 }
 
@@ -1806,8 +1896,9 @@ apfs_rw_fsync(struct vnop_fsync_args *ap)
 	vnode_t vp = ap->a_vp;
 	struct apfs_rwmount *rm = NODE(vp)->n_mount;
 
-	if (vnode_isreg(vp)) {
-		(void)cluster_push(vp, IO_SYNC);
+	int error = rw_sync_pages(rm, vp);
+	if (error) {
+		return error;
 	}
 	/*
 	 * fsync(2): the transaction committed. Not when the vnode is on its way out -- vclean asks every vnode it
@@ -1815,8 +1906,7 @@ apfs_rw_fsync(struct vnop_fsync_args *ap)
 	 * metadata goes with the next commit.
 	 */
 	if (ap->a_waitfor == MNT_WAIT && !vnode_isrecycled(vp) && !NODE(vp)->n_gone) {
-		rm->rm_fsyncs++;
-		return rw_commit(rm, false);
+		return rw_sync_ticket(rm);
 	}
 	return 0;
 }
@@ -1999,11 +2089,11 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 		return 0;
 	case F_FULLFSYNC:
 	case F_BARRIERFSYNC:
-		if (vnode_isreg(ap->a_vp)) {
-			(void)cluster_push(ap->a_vp, IO_SYNC);
+		error = rw_sync_pages(rm, ap->a_vp);
+		if (error) {
+			return error;
 		}
-		rm->rm_fsyncs++;
-		return rw_commit(rm, false);
+		return rw_sync_ticket(rm);
 	case RAMFSIOC_GET_DOCID:
 	case RAMFSIOC_GET_GENCOUNT:
 		rw_lock_shared(rm);
@@ -2443,6 +2533,14 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	/* apfs_coalesce=1: order deferred metadata by block before the first flush. Off by default. */
 	int coalesce = 0;
 	rm->rm_coalesce = PE_parse_boot_argn("apfs_coalesce", &coalesce, sizeof(coalesce)) && coalesce == 1;
+	/* apfs_group_us=1..2000 shares one commit among synchronous callers. Default 0 commits immediately. */
+	int group = 0;
+	if (PE_parse_boot_argn("apfs_group_us", &group, sizeof(group)) && group > 0 && group <= 2000) {
+		rm->rm_group.window_us = group;
+	}
+	if (rm->rm_coalesce || rm->rm_group.window_us) {
+		printf("apfs-rw: coalesce=%d group_us=%u\n", rm->rm_coalesce, rm->rm_group.window_us);
+	}
 	rm->rm_hash = kalloc_type(struct apfs_rwnode *, APFS_RW_HASH, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	rm->rm_dev.ctx = rm;
 	rm->rm_dev.read = rw_dev_read;

@@ -116,6 +116,9 @@ echo "== APFS images (tools/apfs/mkapfs.py) read back by the kernel's reader, an
 echo "== APFS checkpoints on a temporary Data volume"
 "$HERE/apfs_commit_test.sh" || failed=1
 
+echo "== APFS grouped concurrent fsync"
+"$HERE/apfs_group_test.sh" || failed=1
+
 echo "== the end of a run on an APFS volume (fs/apfs/apfs_rw.c: apfs_rw_sync_all)"
 "$HERE/apfs_sync_test.sh" || failed=1
 

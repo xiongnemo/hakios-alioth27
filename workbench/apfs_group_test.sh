@@ -1,0 +1,159 @@
+#!/bin/bash
+# Run the actual fsync gate, including the election and completion paths.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+src=${1:-fs/apfs/apfs_rw.c}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+{
+cat <<'C'
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <time.h>
+#define PRIBIO 0
+#define IO_SYNC 1
+#define os_atomic_add(p,n,o) __atomic_fetch_add(p,n,__ATOMIC_RELAXED)
+#define lck_mtx_lock pthread_mutex_lock
+#define lck_mtx_unlock pthread_mutex_unlock
+typedef int vnode_t;
+#define vnode_isreg(v) (v)
+static int cluster_push(int v, int flags) { assert(v && flags); return 5; }
+static int cluster_push_err(int v, int flags, void *a, void *b, int *e)
+{
+	assert(!a && !b && flags);
+	*e = v == 2 ? EIO : 0;
+	return 7;
+}
+C
+sed -n '/^struct rw_group {/,/^};/p' "$src"
+cat <<'C'
+struct apfs_rwmount {
+	struct rw_group rm_group;
+	pthread_mutex_t rm_wake;
+	uint64_t rm_fsyncs;
+	bool rm_explicit_flush;
+};
+static struct apfs_rwmount m = { .rm_wake = PTHREAD_MUTEX_INITIALIZER };
+static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
+static unsigned io, release, returned, fail_at, timers;
+static bool controlled;
+static uint64_t now;
+static uint64_t mach_absolute_time(void)
+{
+	if (controlled) return now;
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+static uint64_t rw_us(uint64_t start) { return mach_absolute_time() - start; }
+static void wakeup(void *channel)
+{
+	assert(channel == &m.rm_group);
+	pthread_cond_broadcast(&event);
+}
+static int msleep(void *channel, pthread_mutex_t *mu, int flags, const char *name, struct timespec *ts)
+{
+	assert(mu == &m.rm_wake && !flags && name);
+	pthread_cond_broadcast(&event);
+	if (!ts) {
+		assert(channel == &m.rm_group);
+		return pthread_cond_wait(&event, mu);
+	}
+	assert(channel == &m.rm_group.first && !ts->tv_sec && ts->tv_nsec > 0 && ts->tv_nsec <= 2000000);
+	++timers;
+	if (controlled) {
+		assert(!io);
+		while (m.rm_group.entered < 8) pthread_cond_wait(&event, mu);
+		now += ts->tv_nsec / 1000;
+	} else {
+		pthread_mutex_unlock(mu);
+		nanosleep(ts, NULL);
+		pthread_mutex_lock(mu);
+	}
+	return EWOULDBLOCK;
+}
+static int rw_commit(struct apfs_rwmount *rm, bool push)
+{
+	assert(!push && rm == &m);
+	pthread_mutex_lock(&m.rm_wake);
+	unsigned seq = ++io;
+	if (controlled) {
+		assert(m.rm_group.sealed == 8 * seq);
+		pthread_cond_broadcast(&event);
+		while (release < seq) pthread_cond_wait(&event, &m.rm_wake);
+	}
+	pthread_mutex_unlock(&m.rm_wake);
+	return seq == fail_at ? EIO : 0;
+}
+C
+sed -n '/^rw_sync_ticket(/,/^}/p; /^rw_sync_pages(/,/^}/p' "$src" |
+	sed '/^rw_sync_.*(/i static int'
+cat <<'C'
+static void *caller(void *arg)
+{
+	unsigned n = (unsigned)(uintptr_t)arg;
+	int e = rw_sync_ticket(&m);
+	pthread_mutex_lock(&m.rm_wake);
+	assert(release >= n / 8 + 1);
+	assert(e == ((n / 8 + 1 == fail_at) ? EIO : 0));
+	++returned;
+	pthread_mutex_unlock(&m.rm_wake);
+	return NULL;
+}
+static void waves(unsigned fail)
+{
+	pthread_t th[16];
+	m.rm_group = (struct rw_group){.window_us = 1000};
+	now = 100;
+	fail_at = fail;
+	timers = returned = release = io = 0;
+	controlled = true;
+	for (unsigned i = 0; i < 16; ++i) {
+		if (i == 8) {
+			pthread_mutex_lock(&m.rm_wake);
+			while (!io) pthread_cond_wait(&event, &m.rm_wake);
+			assert(!m.rm_group.done);
+			pthread_mutex_unlock(&m.rm_wake);
+		}
+		assert(!pthread_create(&th[i], NULL, caller, (void *)(uintptr_t)i));
+	}
+	pthread_mutex_lock(&m.rm_wake);
+	while (m.rm_group.entered < 16) pthread_cond_wait(&event, &m.rm_wake);
+	assert(!returned && io == 1);
+	now += 10000;
+	release = 1;
+	pthread_cond_broadcast(&event);
+	while (io < 2) pthread_cond_wait(&event, &m.rm_wake);
+	assert(m.rm_group.done == 8 && timers == 1);
+	release = 2;
+	pthread_cond_broadcast(&event);
+	pthread_mutex_unlock(&m.rm_wake);
+	for (unsigned i = 0; i < 16; ++i) assert(!pthread_join(th[i], NULL));
+	assert(io == 2 && returned == 16 && m.rm_group.done == (fail ? 8 : 16));
+	if (fail) assert(rw_sync_ticket(&m) == EIO && io == 2);
+}
+int main(void)
+{
+	alarm(15);
+	assert(rw_sync_ticket(&m) == 0 && !timers && io == 1);
+	assert(!rw_sync_pages(&m, 1));
+	m.rm_group.window_us = 1000;
+	assert(!rw_sync_pages(&m, 1) && rw_sync_pages(&m, 2) == EIO);
+	for (int i = 0; i < 32; ++i) assert(!rw_sync_ticket(&m));
+	printf("single: mean collection %llu us, requested 1000 us\n",
+	    (unsigned long long)m.rm_group.held_us / 32);
+	assert(timers == 32 && io == 33);
+	waves(0);
+	waves(2);
+	puts("apfs_group_test: ok");
+	return 0;
+}
+C
+} > "$tmp/main.c"
+"${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread "$tmp/main.c" -o "$tmp/test"
+"$tmp/test"

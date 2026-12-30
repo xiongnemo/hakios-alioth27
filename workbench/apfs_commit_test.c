@@ -197,7 +197,7 @@ transaction(struct apfs_w *w, unsigned start, unsigned count, unsigned bytes, bo
 }
 
 static void
-workload(const char *path)
+workload(const char *path, unsigned batch)
 {
 	printf("coalesce=%d\n", sorted);
 	FILE *f = tmpfile();
@@ -212,6 +212,16 @@ workload(const char *path)
 	assert(visible == 1);
 	apfs_w_set_deferred(&w, true);
 	cutting = true;
+	if (batch > 1) {
+		for (unsigned i = 0; i < 2; ++i) {
+			transaction(&w, 0, batch, BS, true, true);
+			assert(t.cuts == t.blocks && t.file == batch);
+		}
+		cutting = false;
+		apfs_w_close(&w);
+		fclose(f);
+		return;
+	}
 	transaction(&w, 0, 1, BS, true, true);
 	assert(t.cuts == 18 && t.blocks == 18 && t.metadata == (sorted ? 8u : 12u));
 	transaction(&w, 0, 1, BS, true, true);
@@ -246,8 +256,10 @@ int
 main(int argc, char **argv)
 {
 	assert(argc == 2);
-	workload(argv[1]);
+	workload(argv[1], 1);
+	workload(argv[1], 8);
 	sorted = true;
-	workload(argv[1]);
+	workload(argv[1], 1);
+	workload(argv[1], 8);
 	return 0;
 }
