@@ -10,6 +10,8 @@
  *   - exits boot services, turns the MMU off and jumps to the kernel entry
  */
 #include "efi.h"
+#include "kconfig.h"
+#include "shared/display_defaults.h"
 /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py). LOADER_IDENTITY (build.sh) names
  * another such header, for a Darwin whose files are another iPhone's */
 #ifdef LOADER_IDENTITY

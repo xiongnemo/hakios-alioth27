@@ -73,7 +73,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | `alioth_gpu_guard` | alioth_gpu_guard=1 selects the explicit K40 monitor with 10 s reports (observation only unless a runtime mode and ceiling are given). |
 | `alioth_hfi_trace` | alioth_hfi_trace=1 logs the existing GPU startup and slumber request echoes on alioth, plus queue space and timing for the speed request (default off, no extra messages). |
 | `alioth_hfi_watch` | alioth_hfi_watch=1 with alioth_gpu_guard=1 and alioth_hfi_trace=1 reports 10 s windows of read-only checks for a same-level 305 MHz request on alioth (default off, no queue updates or runtime votes). |
-| `alioth_panel` | alioth_panel=0 by default, 1 reads panel state, 2 with alioth_scan_probe set to 1 measures the 300 MHz MDP clock via temporary debug routing, 120 requests experimental K11A timing and 400 MHz after a verified 60 Hz flip round trip. |
+| `alioth_panel` | alioth_panel=0 keeps firmware timing, 120 is the K40 loader default outside HWC, 1 reads panel state, 2 with alioth_scan_probe set to 1 measures the 300 MHz MDP clock via temporary debug routing, 120 requests K11A timing and 400 MHz after a verified 60 Hz flip round trip. |
 | `alioth_scan_probe` | alioth_scan_probe=1 samples VIG0, CTL0 and INTF1 for 500 ms with flips and tracking disabled, leaving debug clocks untouched unless paired with alioth_panel=2. |
 | `alioth_tsens` | alioth_tsens=1 reads only the K40 GPU temperature sensors at GPU service start and once a minute while it is running (default off, no clock or thermal policy changes). |
 | `display_clocks` | display_clocks=1: an opt-in, read-only look at the display clocks' state. |
@@ -106,7 +106,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | --- | --- |
 | `alioth_panel` | alioth_panel=120: the panel's timing goes through the same FIFO (board/alioth_panel.h), which wants the length register as the firmware left it; and at the run's end nobody is left to give the lock back |
 | `backlight` | backlight=1 the profile's backend, read only: the DSI controller's version and state logged |
-| `bl_auto` | bl_auto=1 automatic brightness from the start: the level at boot is held until the light sensor's first reading |
+| `bl_auto` | bl_auto=1 automatic brightness at startup (K40 loader default, bl_auto=0 disables it) holds the boot level until the light sensor's first reading |
 | `bl_backend` | bl_backend=dcs\|soft\|none |
 | `bl_bytes` | bl_bytes=1\|2 how many bytes the panel's 0x51 takes; bl_le=1: least significant first |
 | `bl_dsi` | bl_dsi=ADDRESS the DSI controller's registers (physical) |
@@ -233,7 +233,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | `arcturus` | — |
 | `fb_alioth_flip` | fb_alioth_flip=0 keeps the firmware buffer (default), 1 opts into checked 60 Hz VIG0 flips on alioth, 2 additionally permits direct scanout after a copied frame has latched. |
 | `fb_alioth_native` | fb_alioth_native=1 enables 1080x2400 or 1125x2436 direct scanout with the loader pool on alioth. |
-| `fb_alioth_pool` | fb_alioth_pool=1 permits the tail of alioth's loader reservation for display after the measured scan, loader handoff and physical range checks, including with audio, sensors and QCA6390. |
+| `fb_alioth_pool` | fb_alioth_pool=1 (K40 loader default, =0 disables it) permits use of the display pool after the measured scan, loader handoff and physical range checks, including with audio, sensors and QCA6390. |
 | `fb_beat` | fb_beat=0: at once): frames then follow each other at an even pace whatever each took to draw, as long as there is one for every beat. |
 | `fb_cadence` | fb_cadence=1 logs the last swap number, advertised rate and eight driver completion times per line for darwin/tools/cadence.py. |
 | `fb_color_trace` | fb_color_trace=1 on alioth logs backboardd colour request shapes and changes without programming the display. |
@@ -260,7 +260,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | `fb_swap_wait` | fb_swap_wait=2 (default) reports presentation and retirement only on the K40 with verified 120 Hz, native 1080x2400 and at least three direct scanout slots. 0 answers immediately, 1 forces tracking on all paths. |
 | `fb_threads` | fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see drawRows()). |
 | `fb_time_at` | fb_time_at=N records four seconds of direct flips, observed latches, waits, VSync sends and coordinate-free input starting at uptime N seconds (1 to 86400, default off, verified alioth 120 Hz with fb_swap_guard=2, use the matching input library). |
-| `fb_ubwc` | fb_ubwc=0 or omitted keeps alioth linear (default), =1 keeps the manual trial including 60 Hz, =2 selects native GPU-only BGRA only at verified 120 Hz with four direct slots, matching loader and engine, with fb_swap_guard=2 and no HWC, recording or diff. |
+| `fb_ubwc` | fb_ubwc=0 forces linear, omitted means =2 with the K40 loader outside HWC, linear with older loaders, =1 keeps the manual trial including 60 Hz, =2 selects native GPU-only BGRA only at verified 120 Hz with four direct slots, matching loader and engine, with fb_swap_guard=2 and no HWC, recording or d… |
 | `fb_vsync_lock` | fb_vsync_lock=1 gives backboardd confirmed Presentation_time samples on verified alioth 120 Hz and times subscribed refresh callbacks from the panel. |
 | `fb_yuv` | fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha (premultiplied, as CoreAnimation renders them). iOS hands a video to the display as a… |
 | `fbheight` | fbwidth= and fbheight= change the size reported (0: the panel's). |

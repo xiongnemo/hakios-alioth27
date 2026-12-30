@@ -261,6 +261,9 @@
 		// The free block of a 12 GB phone is 10.4 GB; with the 7.75 of before, iOS 27 killed programs for want of
 		// memory (371 in one run; none in the logs of four with this, 6 to 10 minutes each, 2026-12-28). An 8 GB phone gets what its firmware has.
 		max-memory-mb = <11264>;
+		// Applied once at the XNU handoff. Each NAME=0 overrides its default.
+		// Auto UBWC requires a live loader, four direct slots, 120 Hz and a matching engine.
+		display-defaults = "bl_auto=1", "alioth_panel=120", "fb_alioth_pool=1", "fb_ubwc=2";
 	};
 
 	// The 16.5 port's Mu-Silicium UEFI (devices/redmi-k40/uefi there, Mu-Silicium 42fe563): FD_BASE and FD size of its

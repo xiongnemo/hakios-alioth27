@@ -206,7 +206,7 @@ BOARD_SCHEMA = {
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
-               'banner': (str, False), 'max_memory_mb': (int, False)},
+               'banner': (str, False), 'max_memory_mb': (int, False), 'display_defaults': ([str], False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True),
              'zone_va_gb': (int, False), 'ramfs_map': (bool, False)},
@@ -1143,6 +1143,10 @@ def load(problems=None):
                 # (the loader puts it on the screen a byte a character, and a firmware's font has ASCII)
                 problems.add(f'{rel} [loader]', 'banner: one line of printable ASCII, at most 100 characters '
                                                 '(a heart is written <3)')
+            display = data['loader'].get('display_defaults')
+            if display is not None and (name != 'alioth' or data.get('soc') != 'sm8250' or
+                                        display != ['bl_auto=1', 'alioth_panel=120', 'fb_alioth_pool=1', 'fb_ubwc=2']):
+                problems.add(f'{rel} [loader]', 'display-defaults: only the four checked alioth display options')
             most = data['loader'].get('max_memory_mb')
             if isinstance(most, int) and (not 1024 <= most <= 14336 or most % 32):
                 # (kernel/patches/0002: the bootstrap page tables cover 14 GB; the loader gives whole blocks of 32 MB)
@@ -1638,6 +1642,8 @@ def platforms_text(socs, boards):
                    f'.description = {c_string(board["description"])}']
         if 'banner' in loader:
             fields.append(f'.banner = {c_string(loader["banner"])}')
+        if 'display_defaults' in loader:
+            fields.append('.display_defaults = { ' + ', '.join(map(c_string, loader['display_defaults'])) + ' }')
         if 'max_memory_mb' in loader:
             fields.append(f'.max_memory_mb = {loader["max_memory_mb"]}')
         own = board.get('storage')

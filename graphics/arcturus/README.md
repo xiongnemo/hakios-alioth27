@@ -391,9 +391,8 @@ Hardware register definitions and PM4 encoding conventions are cross-referenced 
 
 ### Release checks for Alioth graphics candidates
 
-These are proposed acceptance criteria for a future integration. Keep the
-three decisions separate. The automatic scanout code below is a candidate
-on this branch. The button and rename checks require an engine and ArcFetch
+Keep the scanout regression checks separate from the pending merge and
+rename experiments. The button and rename checks require an engine and ArcFetch
 built with the six-case merge experiment.
 
 | Candidate | Runs and required observations |
@@ -415,8 +414,9 @@ skips. Abort on any new hang, GPU fault, decoder error or incorrect image.
 
 ### Alioth compressed scanout
 
-Omission and `fb_ubwc=0` keep scanout linear. Use `fb_ubwc=2` for the
-automatic negotiation trial.
+The K40 loader now supplies `fb_ubwc=2` when omitted, except for HWC.
+Use `fb_ubwc=0` to keep linear scanout. Older loaders that omit the
+option still get linear scanout.
 The original manual trial `fb_ubwc=1` still works at 60 Hz and requires a
 matching set of images. For automatic selection rebuild the loader, kernel
 and arm64e engine with Mesa. The loader reports the screenshot ABI under

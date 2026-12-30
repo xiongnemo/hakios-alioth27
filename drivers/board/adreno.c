@@ -6791,8 +6791,9 @@ alioth_measure(const struct hakios_board *b, struct alioth_display *d)
 
 static struct alioth_panel alioth_timing;
 
-/* Boot-arg alioth_panel=0 by default, 1 reads panel state, 2 with alioth_scan_probe set to 1
- * measures the 300 MHz MDP clock via temporary debug routing, 120 requests experimental
+/* Boot-arg alioth_panel=0 keeps firmware timing, 120 is the K40 loader default outside HWC,
+ * 1 reads panel state, 2 with alioth_scan_probe set to 1
+ * measures the 300 MHz MDP clock via temporary debug routing, 120 requests
  * K11A timing and 400 MHz after a verified 60 Hz flip round trip. */
 static uint32_t
 alioth_panel_mode(void)

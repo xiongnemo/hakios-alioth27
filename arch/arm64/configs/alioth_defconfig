@@ -18,21 +18,17 @@ metal=1
 adreno_skip=0           # every step of the GPU's start, the ones that only look as well: a cold start wants them
 arcturus_hud=0          # no list of compiled shaders over the interface
 
-# the panel: its own size and 120 Hz, the finished frame shown where the GPU drew it
-fb_hz=60                # what is counted from; the panel's 120 comes with the next line
-alioth_panel=120
+# The K40 loader supplies automatic brightness, 120 Hz, the native pool and negotiated UBWC.
+# Keep the firmware refresh baseline (60) and scan tracking (on) at their driver defaults.
 fbwidth=720
 fbheight=1600
 fbscale=3               # 720 x 1600 as a design, 360 x 800 points of three pixels: 1080 x 2400
-fb_scan=1
-fb_alioth_pool=1
 fb_alioth_flip=2
 fb_alioth_native=1
 fb_swap_guard=2         # a page whose drawing is not done yet waits for the next refresh
 fb_swap_repeat=1
 statusbar_native=1      # the lock screen's clock for this size, which no iPhone has
 backlight=2
-bl_level=300
 bl_tick=16              # the brightness moves in steps too small to see
 
 # touch and keys; the side button held does not call Siri
@@ -49,9 +45,6 @@ adsp=1
 battmgr=0
 sound=4
 sound_below=240
-mic=0
-haptic=0
-cam=0
 
 # accelerometer, gyroscope and light, through the sensor DSP
 sensors=1

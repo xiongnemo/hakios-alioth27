@@ -501,6 +501,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 	}
 
+	if (CONFIG_LOADER_DISPLAY_DEFAULTS && PLAT->display_defaults[0] &&
+	    !display_defaults(ba->commandLine, BOOT_LINE_LENGTH, PLAT->display_defaults)) {
+#ifdef K40_PICK_CHILD
+		print_shown("No room for display defaults, not started\n");
+#else
+		print("No room for display defaults, not started\n");
+#endif
+		return 0;
+	}
+
 	/* --- device tree ---------------------------------------------------- */
 	const struct platform *plat = PLAT;
 	struct dt_writer w = { .base = (uint8_t *)dt_pa, .cur = (uint8_t *)dt_pa, .end = (uint8_t *)dt_pa + dt_max, .depth = 0 };

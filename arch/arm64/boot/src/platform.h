@@ -19,6 +19,7 @@ struct platform {
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
+	const char *display_defaults[4]; /* optional loader defaults for the kernel and its display clients */
 	const char *description;         /* "Maker Model", the board file's */
 	const char *banner;              /* the line under the banner on the screen (loader { banner }); NULL: none */
 	uint32_t max_memory_mb;          /* the most memory the kernel is given (loader { max-memory-mb }), 0: MAX_MEM_SIZE */

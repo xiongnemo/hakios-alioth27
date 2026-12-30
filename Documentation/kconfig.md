@@ -21,7 +21,7 @@ its feature in `board.dts`, its addresses in the SoC file, its boot argument ([d
 | File | What it describes |
 | --- | --- |
 | `Kconfig` | The top: it reads the others. |
-| `arch/arm64/Kconfig` | The platform: PSCI, the GIC, the way back to the loader. Not choices: described so that the rest can depend on them. |
+| `arch/arm64/Kconfig` | PSCI, the GIC, return to the loader and the optional EFI display defaults. |
 | `drivers/board/Kconfig` | The phone's drivers, in three menus: **common to every Snapdragon**, **parts of particular chips and phones**, **the emulator**, and the shared helpers (TLMM, the clock controller, RPMh and the command database, SPMI, GENI, SMEM, GLINK, QRTR, TrustZone's calls, the SMMU), which nobody chooses and are on when a driver that uses them is. |
 | `drivers/iokit/Kconfig` | The stand-ins for Apple's closed kernel extensions: not choices, each following the driver it stands beside (the GPU service follows `ADRENO_A6XX`). |
 | `fs/Kconfig`, `security/Kconfig` | APFS and the RAM file system, the code-signing and MAC policies: not choices. |
@@ -44,6 +44,13 @@ GPU generation, a radio, a codec, a camera block.
 A fragment is Linux's: `CONFIG_NAME=y`, `CONFIG_NAME=n` or `# CONFIG_NAME is not set`, one a line, comments with `#`.
 Several are read in order, the later winning; what one asks is taken where the dependencies allow it, and said where
 they do not (a symbol that is selected is on whatever its own dependencies say, as in Linux, and that is said too).
+
+`CONFIG_LOADER_DISPLAY_DEFAULTS` defaults to `y`. Only alioth supplies the
+four display options in its loader node. To omit all four, add
+`CONFIG_LOADER_DISPLAY_DEFAULTS=n` to a fragment in `KCONFIG_FRAGMENTS`
+when rebuilding the USB loader or the menu child. A kernel build alone
+cannot change a previously packaged EFI image. Individual explicit boot
+options take precedence in either build.
 
 ## Making one
 
