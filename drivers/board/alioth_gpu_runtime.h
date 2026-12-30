@@ -12,6 +12,10 @@ static struct {
 	unsigned confirmed, transitions;
 	uint32_t fence, pending, completed, measured, last_request, last_level;
 	uint64_t ticks, at, report;
+	struct alioth_gpu_sample observed;
+	int32_t raw[2];
+	uint64_t gap_ms, sensor_gap_ms, age_ms;
+	unsigned prior, asked;
 	uint64_t touch_at, touch_cutoff;
 	bool sampled, tested, published, touch_enabled, frame_top, resumed;
 } dvfs;
@@ -132,7 +136,10 @@ alioth_runtime_start(const struct hakios_board *b)
 		return;
 	}
 	/* Boot-arg adreno_hot=N: the GPU's speed is held back from N degrees on (60 to 80, default 70), not raised above N - 5,
-	 * and stays at the lowest after N + 10. */
+	 * and drops to the floor at N + 10. */
+	/* Boot-arg adreno_rearm=1 (default) permits eight K40 sensor recoveries at 305 MHz (40 cool polls, at least 10 s after STOP), 0 latches the floor. */
+	uint32_t rearm = 1;
+	if (PE_parse_boot_argn("adreno_rearm", &rearm, sizeof(rearm))) dvfs.policy.rearm = rearm == 1;
 	uint32_t trip = 0;
 	(void)alioth_gpu_policy_warmer(&dvfs.policy, ALIOTH_GPU_HOT);
 	if (PE_parse_boot_argn("adreno_hot", &trip, sizeof(trip))) {
@@ -430,6 +437,7 @@ dvfs_vote(unsigned level, bool fallback)
 	if (!fallback) ok = hfi_vote_record(&dvfs.epoch, &tx, ok);
 	if (rest_enabled()) rest_change_at(ok ? level : 0, mach_absolute_time());
 	if (ok) {
+		if (level > 1) dvfs.policy.need_progress = false;
 		dvfs.confirmed = level;
 		dvfs.measured = hz;
 		frame_peak_us = frame_latest_slow_us = 0;
@@ -448,6 +456,17 @@ dvfs_vote(unsigned level, bool fallback)
 		    (unsigned long long)reply, hz, (unsigned)ok, (unsigned)fallback, (unsigned long long)elapsed);
 	}
 	return ok;
+}
+
+static void
+dvfs_lock_report(const char *why, const char *condition)
+{
+	const struct alioth_gpu_sample *s = &dvfs.observed;
+	printf("alioth-dvfs: locked reason=%s confirmed=%u hz=%u blocked=%u condition=%s gap_ms=%llu "
+	    "sample_gap_ms=%llu age_ms=%llu valid=%u temp=%d/%d prior=%u target=%u cooling=%u recovered=%u\n",
+	    why, dvfs.confirmed, dvfs.measured, (unsigned)dvfs_blocked, condition, dvfs.gap_ms, dvfs.sensor_gap_ms,
+	    dvfs.age_ms, s->valid, dvfs.raw[0], dvfs.raw[1],
+	    dvfs.prior, dvfs.asked, (unsigned)dvfs.policy.cooling, dvfs.policy.recoveries);
 }
 
 /* At most one fresh, separately acknowledged floor command. An unknown
@@ -476,10 +495,40 @@ dvfs_lock_floor(const char *why, bool uncertain, bool own_mux)
 		if (rest_enabled()) rest_change_at(0, mach_absolute_time());
 		__atomic_store_n(&dvfs_last_hz, 0, __ATOMIC_RELEASE);
 	}
-	if (dvfs_live()) {
-		printf("alioth-dvfs: locked reason=%s confirmed=%u hz=%u blocked=%u\n",
-		    why, dvfs.confirmed, dvfs.measured, (unsigned)dvfs_blocked);
+	if (dvfs_live()) dvfs_lock_report(why, why);
+}
+
+/* The emergency fallback is terminal: its reply never enters the normal
+ * HFI history. A recoverable cut must use an ordinary sequenced vote,
+ * including the independent counter. Any failure takes the old hard path. */
+static void
+dvfs_sensor_floor(void)
+{
+	struct alioth_gpu_policy *p = &dvfs.policy;
+
+	for (unsigned i = 0; i < 2; ++i) {
+		if (!(dvfs.observed.valid & (1u << i)) && dvfs.raw[i] != TH_NONE && !p->stopped)
+			p->reason = "range";
 	}
+	if (!p->cooling) {
+		dvfs_lock_floor(p->reason, false, false);
+		return;
+	}
+	if (dvfs.confirmed != 1) {
+		if (!lck_mtx_try_lock(&measure_lock)) {
+			dvfs_lock_floor("counter busy", false, false);
+			return;
+		}
+		bool ok = dvfs_vote(1, false);
+		if (!ok) dvfs_lock_floor("vote or counter", dvfs.published, true);
+		lck_mtx_unlock(&measure_lock);
+		if (!ok) return;
+	}
+	if (!dvfs_live() || !dvfs_good_rate(1, dvfs.measured)) {
+		dvfs_lock_floor("floor", true, false);
+		return;
+	}
+	dvfs_lock_report("temperature or sampling", p->reason);
 }
 
 /* Called only for runtime rest, after draining, never for the startup
@@ -634,7 +683,7 @@ rest_policy_resume(void)
 static void
 alioth_runtime_fault(void)
 {
-	if (dvfs.policy.mode && !dvfs.policy.locked && dvfs_live()) {
+	if (dvfs.policy.mode && (!dvfs.policy.locked || dvfs.policy.cooling)) {
 		dvfs_lock_floor("gpu fault", false, false);
 	}
 }
@@ -667,7 +716,18 @@ static void
 dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 {
 	struct alioth_gpu_policy *policy = &dvfs.policy;
-	if (rest_policy_prepared || !dvfs_live() || policy->locked) return;
+	if (rest_policy_prepared || !dvfs_live() || (policy->locked && !policy->cooling)) return;
+	dvfs.observed = (struct alioth_gpu_sample){ .time_ms = ms, .tenths = { pair[0], pair[1] }, .valid = valid };
+	dvfs.gap_ms = policy->sampled && ms >= policy->last_ms ? ms - policy->last_ms : 0;
+	dvfs.age_ms = 0;
+	dvfs.prior = dvfs.confirmed;
+	dvfs.asked = policy->target;
+	dvfs.sensor_gap_ms = policy->sampled && ms >= policy->sample_ms ? ms - policy->sample_ms : 0;
+	if (dvfs_blocked || dvfs.epoch.failed) {
+		(void)alioth_gpu_policy_fail(policy);
+		dvfs_lock_report("blocked", "transport");
+		return;
+	}
 	if (!core_scratch.memory || gpu_recoveries || !__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&gpu_hangs, __ATOMIC_RELAXED) || __atomic_load_n(&gpu_dropped, __ATOMIC_RELAXED)) {
 		dvfs_lock_floor("health", false, false);
@@ -726,25 +786,48 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 	dvfs.pending = done != gpu_fence ? gpu_fence : 0;
 	dvfs.at = ms;
 	dvfs.sampled = true;
-	struct alioth_gpu_sample sample = { .time_ms = ms, .tenths = { pair[0], pair[1] }, .valid = valid };
 	uint64_t previous = policy->last_ms;
-	unsigned target = alioth_gpu_policy_step(policy, dvfs.confirmed, ms, &sample, &load);
+	bool cooling = policy->cooling;
+	uint64_t now = now_us() / 1000;
+	dvfs.age_ms = now >= ms ? now - ms : 0;
+	dvfs.gap_ms = policy->sampled && now >= previous ? now - previous : 0;
+	if (cooling && (dvfs.confirmed != 1 || !dvfs_good_rate(1, dvfs.measured))) {
+		dvfs_lock_floor("floor", true, false);
+		return;
+	}
+	unsigned target = alioth_gpu_policy_step(policy, dvfs.confirmed, now, &dvfs.observed, &load);
 	if (alioth_frame_enabled && policy->last_ms != previous) {
 		frame_peak_us = frame_latest_slow_us = 0;
 	}
 	if (policy->locked) {
-		dvfs_lock_floor("temperature or sampling", false, false);
+		if (!cooling || !policy->cooling) dvfs_sensor_floor();
+		return;
+	}
+	if (cooling) {
+		/* Establish a fresh fence baseline at the floor. No pre-lock
+		 * frame, gesture, queue age or completion can trigger a raise. */
+		dvfs.pending = 0;
+		dvfs.touch_at = 0;
+		dvfs.touch_cutoff = mach_absolute_time();
+		boost.pending = boost.fast = false;
+		boost.last_submit = boost.start = 0;
+		frame_peak_us = frame_latest_slow_us = 0;
+		printf("alioth-dvfs: recovered count=%u locked_ms=%llu condition=%s stop=%u confirmed=%u ceiling=%u\n",
+		    policy->recoveries, now >= policy->locked_ms ? now - policy->locked_ms : 0, policy->reason, (unsigned)policy->stopped,
+		    dvfs.confirmed, policy->ceiling);
 		return;
 	}
 
 	bool probe = !dvfs.tested && policy->mode == ALIOTH_GPU_FIXED && policy->max_level == 1;
+	dvfs.asked = target;
 	bool promote = probe || target > dvfs.confirmed;
 	/* Fixed trials still start at an idle boundary. In load mode the
 	 * GMU can service a vote while commands run. Require an advancing
 	 * completion fence before promoting a nonempty queue. A stalled
 	 * workload cannot earn a boost by merely accumulating work. */
 	bool allow_busy = policy->mode == ALIOTH_GPU_LOAD && progress;
-	if (promote && (!gpu_fence || (load.pending && !allow_busy) || !dvfs_live() ||
+	if (promote && (!gpu_fence || (policy->need_progress && !progress) ||
+	    (load.pending && !allow_busy) || !dvfs_live() ||
 	    (rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0))) {
 		policy->target = dvfs.confirmed;
 		return;
@@ -808,7 +891,7 @@ hakios_alioth_gpu_boost_tick(void)
 	bool active = boost_active(now);
 	if (active && ms > dvfs.at && from < dvfs.policy.ceiling) {
 		int32_t pair[2];
-		unsigned valid = hakios_alioth_gpu_tenths(pair);
+		unsigned valid = alioth_gpu_pair(pair, dvfs.raw);
 		dvfs_tick(ms, valid, pair, false);
 	}
 	now = now_us();
@@ -861,7 +944,7 @@ alioth_frame_submit(void)
 	uint64_t ms = now_us() / 1000;
 	if (ms <= dvfs.at || !alioth_gpu_frame_slow(alioth_frame_peak(ms), alioth_frame_hz())) return true;
 	int32_t pair[2];
-	unsigned valid = hakios_alioth_gpu_tenths(pair);
+	unsigned valid = alioth_gpu_pair(pair, dvfs.raw);
 	dvfs_tick(ms, valid, pair, false);
 	return !dvfs_blocked && dvfs_live();
 }
@@ -882,7 +965,7 @@ alioth_runtime_new_touch(void)
 	uint64_t ms = now_us() / 1000;
 	if (ms <= dvfs.at) return true;
 	dvfs.touch_at = at;
-	unsigned valid = hakios_alioth_gpu_tenths(pair);
+	unsigned valid = alioth_gpu_pair(pair, dvfs.raw);
 	dvfs_tick(ms, valid, pair, true);
 	return !dvfs_blocked && dvfs_live();
 }

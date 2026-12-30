@@ -323,6 +323,71 @@ warmer(const struct hakios_board *b)
 	}
 }
 
+static void
+recovery(const struct hakios_board *b)
+{
+	/* Check the recovery on the public interface first. */
+	for (unsigned cause = 0; cause < 8; cause++) {
+		struct alioth_gpu_policy p = start(b, ALIOTH_GPU_LOAD, 5);
+		CHECK(tick(&p, 350, &busy) == 1);
+		uint64_t ms = 150;
+		struct alioth_gpu_sample s = { 150, { 400, 420 }, 3 };
+		switch (cause) {
+		case 0: s.time_ms = 99; break;
+		case 1: ms = s.time_ms = 251; break;
+		case 2: s.valid = 1; break;
+		case 3: s.valid = 2; break;
+		case 4: ms = 100; s.time_ms = 50; break;
+		case 5: s.tenths[0] = TH_PLAUSIBLE_LOW - 1; break;
+		case 6: s.tenths[1] = TH_PLAUSIBLE_HIGH + 1; break;
+		case 7: ms = s.time_ms = 50; s.tenths[0] = 601; break;
+		}
+		CHECK(alioth_gpu_policy_step(&p, 1, ms, &s, &busy) == 1 && p.locked);
+		for (unsigned i = 1; i <= 40; ++i) {
+			ms += 50;
+			s = (struct alioth_gpu_sample){ ms, { 550, 420 }, 3 };
+			CHECK(alioth_gpu_policy_step(&p, 1, ms, &s, &busy) == 1 && p.locked == (i < 40));
+		}
+		CHECK(!p.locked && p.ceiling == 2 && p.target == 1);
+	}
+}
+
+static void
+rearm_limits(const struct hakios_board *b)
+{
+	struct alioth_gpu_policy p = start(b, ALIOTH_GPU_LOAD, 5);
+	for (unsigned n = 1; n <= 9; n++) {
+		CHECK(alioth_gpu_policy_step(&p, 1, p.last_ms + 50, NULL, &busy) == 1 && p.locked);
+		for (unsigned i = 0; i < 40; i++) CHECK(tick(&p, 400, &busy) == 1);
+		CHECK(p.recoveries == (n < 9 ? n : 8) && p.locked == (n == 9));
+	}
+	for (unsigned i = 0; i < 250; i++) CHECK(tick(&p, 400, &busy) == 1 && p.locked && !p.cooling);
+	p = start(b, ALIOTH_GPU_LOAD, 5);
+	CHECK(tick(&p, 700, &busy) == 1 && p.locked && p.stopped);
+	for (unsigned i = 0; i < 200; i++) CHECK(tick(&p, 550, &busy) == 1 && p.locked);
+	CHECK(tick(&p, 551, &busy) == 1 && p.good == 0);
+	for (unsigned i = 0; i < 200; i++) CHECK(tick(&p, 550, &busy) == 1 && p.locked);
+	CHECK(tick(&p, 550, &busy) == 1 && !p.locked && p.ceiling == 2);
+	CHECK(tick(&p, 550, &busy) == 2);
+	p.need_progress = false; /* successful runtime ACK */
+	for (unsigned i = 1; i <= 30; ++i) CHECK(tick(&p, 400, &busy) == 2 + i / 10);
+
+	p = start(b, ALIOTH_GPU_LOAD, 5);
+	CHECK(alioth_gpu_policy_step(&p, 1, 50, NULL, &busy) == 1 && p.cooling);
+	for (unsigned i = 0; i < 39; ++i) CHECK(tick(&p, 400, &busy) == 1 && p.locked);
+	struct alioth_gpu_sample s = { p.last_ms + 50, { 700, TH_NONE }, 1 };
+	CHECK(alioth_gpu_policy_step(&p, 1, s.time_ms, &s, &busy) == 1 && p.good == 0 && p.stopped);
+	CHECK(tick(&p, 400, &busy) == 1 && p.good == 1);
+	s = (struct alioth_gpu_sample){ p.last_ms, { 400, 400 }, 3 };
+	CHECK(alioth_gpu_policy_step(&p, 1, s.time_ms, &s, &busy) == 1 && p.good == 0);
+	CHECK(tick(&p, 400, &busy) == 1 && p.stopped);
+	s.time_ms = p.last_ms + 201;
+	CHECK(alioth_gpu_policy_step(&p, 1, s.time_ms, &s, &busy) == 1 && p.good == 0 && p.stopped);
+	s.time_ms += 50;
+	CHECK(alioth_gpu_policy_step(&p, 2, s.time_ms, &s, &busy) == 1 && p.locked && !p.cooling);
+	for (unsigned i = 0; i < 250; ++i) CHECK(tick(&p, 400, &busy) == 1 && p.locked);
+}
+
 int
 main(void)
 {
@@ -345,6 +410,8 @@ main(void)
 	heat(b);
 	blind(b);
 	timing(b);
+	recovery(b);
+	rearm_limits(b);
 	printf("alioth_gpu_policy_test: %u checks, %u failed\n", checks, failures);
 	return failures != 0;
 }
