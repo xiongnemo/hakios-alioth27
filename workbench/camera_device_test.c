@@ -967,6 +967,8 @@ preview_configure(CMBaseObjectRef st)
 	set_one(st, "VideoOutputsEnabled", "PrimaryScaler", kCFBooleanTrue);
 	if (raw_address) {
 		set_one(st, "VideoOutputConfigurations", "StillImage", config);
+		set_one(st, "VideoOutputHandlers", "Depth", handler); /* an optional key in 24B119 */
+		CHECK(output_index(CFSTR("Depth")) < 0, "no manufactured depth output");
 		set_one(st, "VideoOutputHandlers", "StillImage", handler);
 		set_one(st, "VideoOutputsEnabled", "StillImage", kCFBooleanTrue);
 	}
@@ -1003,6 +1005,7 @@ scenario_frames(void)
 {
 	device_make();
 	preview_configure(stream_back);
+	CHECK(hakios_camera_thumbnail_sinks(stream_back) == stream_back, "other devices retain the requested list");
 	CHECK(stream_start(stream_back) == 0, "the stream starts");
 	want_pictures = 45;
 	CHECK(wait_for(enough_pictures, 20000), "pictures given: %u", pictures);
@@ -1030,6 +1033,12 @@ scenario_imx582(void)
 	preview_configure(stream_back);
 	struct stream *s = stream_of(stream_back);
 	CHECK(s->main_only && !s->camera->front, "only the wired rear camera");
+	/* As in the graph builder, a nonempty request would connect a
+	 * missing thumbnail output before any preview could be delivered. */
+	CHECK(!hakios_camera_thumbnail_sinks(stream_back) && !hakios_camera_thumbnail_sinks(NULL),
+	    "no filter-thumbnail connection to a nil preview tap");
+	CHECK(output_index(CFSTR("PrimaryScaler")) >= 0 && output_index(CFSTR("StillImage")) >= 0,
+	    "preview and still connections remain");
 	s->af_now = true;
 	CHECK(stream_set_property(stream_back, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == 0, "one still");
 	CHECK(stream_start(stream_back) == 0, "a live start");

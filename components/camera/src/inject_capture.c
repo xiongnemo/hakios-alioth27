@@ -317,6 +317,27 @@ flashlight_init(void)
 static bool camera;                     /* /dev/hakios-camera is there */
 extern OSStatus hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out);
 
+#ifdef HAKIOS_IOS27
+extern void *hakios_camera_thumbnail_sinks(void *requested);
+static id (*original_thumbnail_sinks)(id, SEL);
+
+/* In 24B119 the graph builder passes videoThumbnailSinkOutput directly
+ * to BWGraph. Never request that optional branch on a source without the
+ * tap. An unknown Depth handler is independent and is already ignored. */
+static id
+thumbnail_sinks(id self, SEL cmd)
+{
+	static bool told;
+	id requested = original_thumbnail_sinks(self, cmd);
+	id selected = (id)hakios_camera_thumbnail_sinks(requested);
+
+	if (requested && !selected && !__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
+		say("hakios: cameracaptured: IMX582 no filter thumbnail tap, preview retained\n");
+	}
+	return selected;
+}
+#endif
+
 typedef id (*factory_fn)(Class, SEL, void *);
 static factory_fn original_factory;
 
@@ -537,6 +558,12 @@ camera_init(void)
 		return;
 	}
 	original_factory = (factory_fn)was;
+#ifdef HAKIOS_IOS27
+	if (replace("FigCaptureSessionParsedConfiguration", "videoThumbnailSinkConfigurations", "@@:",
+	    (IMP)thumbnail_sinks, &was)) {
+		original_thumbnail_sinks = (id (*)(id, SEL))was;
+	}
+#endif
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", "i@:", (IMP)no_stabilization, NULL);
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
 	if (replace("BWAudioSourceNode", "start:", "B@:^@", (IMP)audio_source_start, &was)) {
