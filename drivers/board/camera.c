@@ -3411,7 +3411,11 @@ ring_alloc(uint32_t frame_bytes)
 	ring_bytes = RING * ring_place_bytes;
 	if (kona_live() ? !kona_storage_alloc(&ring) :
 	    kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		say("camera: no memory for %u frames (%llu KB)\n", RING, ring_bytes >> 10);
+		if (kona_live())
+			say("camera: alioth ring %llu KB: %s\n", ring_bytes >> 10,
+			    kona_issue == KONA_OWNER_GONE ? "owner closed" :
+			    kona_issue == KONA_NO_PAGES ? "allocation failed" : "storage rejected");
+		else say("camera: no memory for %u frames (%llu KB)\n", RING, ring_bytes >> 10);
 		ring = 0;
 		return false;
 	}
@@ -3916,7 +3920,7 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		return error;
 	}
 	darwin_last_read = darwin_ms();
-	if (!darwin_streaming && !darwin_wanted) {
+	if (!kona_live() && !darwin_streaming && !darwin_wanted) {
 		darwin_wanted = true;
 		wakeup(DARWIN_OPEN_CHANNEL);
 	}
@@ -3929,8 +3933,14 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			lck_mtx_unlock(&darwin_lock);
 			return EIO;
 		}
+		if (kona_live() && kona_loan.read_error) {
+			error = kona_loan.read_error;
+			kona_loan.read_error = 0;
+			lck_mtx_unlock(&darwin_lock);
+			return error;
+		}
 		b = -1;
-		for (int i = 0; i < RING; i++) {
+		for (int i = 0; i < RING && (!kona_live() || darwin_streaming); i++) {
 			if (place[i].state == PLACE_READY && place[i].sequence > darwin_given && (b < 0 || place[i].sequence > place[b].sequence)) {
 				b = i;
 			}
@@ -3942,7 +3952,7 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			lck_mtx_unlock(&darwin_lock);
 			return EAGAIN;
 		}
-		if (!darwin_streaming && !darwin_wanted) {
+		if (!darwin_streaming && !darwin_wanted && (!kona_live() || !kona_loan.serving)) {
 			darwin_wanted = true;      /* (the frames stopped meanwhile: another sensor) */
 			wakeup(DARWIN_OPEN_CHANNEL);
 		}
@@ -4255,6 +4265,7 @@ serve_darwin(void)
 		unsigned to = darwin_switch_to;
 
 		darwin_switch_to = 0;
+		if (!broken && !to && kona_live()) kona_begin_request();
 		lck_mtx_unlock(&darwin_lock);
 		if (broken) {
 			break;
@@ -4278,13 +4289,19 @@ serve_darwin(void)
 			}
 			continue;
 		}
-		lck_mtx_lock(&darwin_lock);
-		darwin_wanted = false;
-		lck_mtx_unlock(&darwin_lock);
+		if (!kona_live()) {
+			lck_mtx_lock(&darwin_lock);
+			darwin_wanted = false;
+			lck_mtx_unlock(&darwin_lock);
+		}
 		if (fake) {
 			fake_session();
 		} else if (kona) {
-			if (!kona_session()) give_up("alioth session refused");
+			bool ok = kona_session();
+			lck_mtx_lock(&darwin_lock);
+			if (!ok) give_up("alioth session refused");
+			kona_end_request();
+			lck_mtx_unlock(&darwin_lock);
 		} else if (!darwin_session()) {
 			/*
 			 * It did not start, with no fault, and everything is down again: back to the sensor and mode that

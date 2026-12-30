@@ -9,6 +9,10 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/types.h>
+#include <time.h>
+#define PZERO 0
+#define PCATCH 1
+#define NSEC_PER_MSEC 1000000
 #include "../include/board/camera_map.h"
 
 static unsigned checks;
@@ -38,7 +42,7 @@ enum { PLACE_FREE, PLACE_WRITING, PLACE_READY, PLACE_READING };
 static struct { unsigned state; } place[RING];
 static struct uio reply;
 static int refs, maps, calls, fail;
-enum { FAIL_ALLOC = 1, FAIL_ALIGN, FAIL_MAP, FAIL_VA, FAIL_COPY, FAIL_EXEC, FAIL_UNMAP };
+enum { FAIL_ALLOC = 1, FAIL_ALIGN, FAIL_MAP, FAIL_VA, FAIL_COPY, FAIL_EXEC, FAIL_UNMAP, CLOSE_DURING_ALLOC };
 static void lck_mtx_lock(int *l) { CHECK(!*l); *l = 1; }
 static void lck_mtx_unlock(int *l) { CHECK(*l); *l = 0; }
 static void wakeup(void *c) { (void)c; }
@@ -75,12 +79,24 @@ static int uiomove(caddr_t bytes, int n, struct uio *io)
 	calls++;
 	return 0;
 }
+static unsigned sleeps;
+static int msleep(void *channel, int *lock, int flags, const char *why, struct timespec *ts)
+{
+	CHECK(channel && lock == &darwin_lock && *lock && flags == PCATCH && why);
+	CHECK(ts && !ts->tv_sec && ts->tv_nsec == 100000000);
+	sleeps++;
+	return EWOULDBLOCK;
+}
 #include "../drivers/board/alioth_camera_map.h"
 
 void *hakios_cam_storage(uint64_t size, vm_offset_t *address)
 {
 	CHECK(size == ring_bytes && !darwin_lock);
 	if (fail == FAIL_ALLOC) return NULL;
+	if (fail == CLOSE_DURING_ALLOC) {
+		kona_camera_close();
+		CHECK(kona_camera_open(&who) == EBUSY && sleeps == 20);
+	}
 	*address = 0x40000000 + (fail == FAIL_ALIGN);
 	refs++;
 	return &refs;
@@ -138,6 +154,45 @@ int main(void)
 	CHECK(kona_check_read(sizeof(reply.reply) - 1) == EINVAL);
 	ring_place_bytes = round_page(ring_frame_bytes) + PLACE_SPARE;
 	ring_bytes = RING * ring_place_bytes;
+	/* A process can die with the worker between clock setup and
+	 * publishing the ring. Even a matching process cannot open mid-drain. */
+	darwin_wanted = true;
+	lck_mtx_lock(&darwin_lock);
+	kona_begin_request();
+	lck_mtx_unlock(&darwin_lock);
+	CHECK(!darwin_wanted && kona_loan.serving);
+	fail = CLOSE_DURING_ALLOC;
+	CHECK(!kona_storage_alloc(&ring) && !refs && !ring && !darwin_open);
+	CHECK(kona_issue == KONA_OWNER_GONE && kona_can_retry(true) && !kona_can_retry(false));
+	lck_mtx_lock(&darwin_lock);
+	kona_end_request();
+	lck_mtx_unlock(&darwin_lock);
+	CHECK(!kona_loan.serving && !kona_loan.read_error && !kona_camera_open(&who));
+	lck_mtx_lock(&darwin_lock);
+	kona_begin_request();
+	lck_mtx_unlock(&darwin_lock);
+	fail = FAIL_ALLOC;
+	CHECK(!kona_storage_alloc(&ring) && !refs && kona_issue == KONA_NO_PAGES);
+	CHECK(kona_can_retry(true) && !kona_can_retry(false));
+	broken = true;
+	CHECK(!kona_can_retry(true));
+	broken = false;
+	lck_mtx_lock(&darwin_lock);
+	kona_end_request();
+	CHECK(kona_loan.read_error == ENOMEM && !broken);
+	kona_loan.read_error = 0;
+	kona_begin_request();
+	lck_mtx_unlock(&darwin_lock);
+	fail = FAIL_ALIGN;
+	CHECK(!kona_storage_alloc(&ring) && !refs && !kona_can_retry(true));
+	fail = 0;
+	CHECK(kona_storage_alloc(&ring) && refs == 1 && ring);
+	hakios_cam_drop(kona_storage_detach());
+	ring = 0;
+	lck_mtx_lock(&darwin_lock);
+	kona_end_request();
+	lck_mtx_unlock(&darwin_lock);
+	CHECK(!kona_loan.read_error && !refs);
 	for (fail = FAIL_ALLOC; fail <= FAIL_ALIGN; fail++) CHECK(!kona_storage_alloc(&ring) && !refs);
 	fail = 0;
 	ring_bytes--; CHECK(!kona_storage_alloc(&ring)); ring_bytes++;

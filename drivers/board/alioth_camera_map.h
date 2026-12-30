@@ -29,8 +29,14 @@ static struct {
 	uint64_t owner, token;
 	int version;
 	unsigned slot;
-	bool detached, publishing;
+	bool detached, publishing, serving;
+	int read_error;
 } kona_loan;
+
+/* Only the camera worker sets this. A hardware refusal or incomplete
+ * restore must never be converted into a retry just because close raced it. */
+enum kona_start_issue { KONA_START_OK, KONA_OWNER_GONE, KONA_NO_PAGES };
+static enum kona_start_issue kona_issue;
 
 static bool
 kona_live(void)
@@ -70,15 +76,52 @@ kona_camera_open(proc_t p)
 {
 	if (!kona_camera_service(p)) return EPERM;
 	lck_mtx_lock(&darwin_lock);
-	int e = broken || leaving ? EIO : (darwin_open || darwin_streaming || kona_loan.memory ||
+	/* A relaunch can reach open while the old session is still powering
+	 * down. No handoff during that interval, even to the very same pid. */
+	for (unsigned n = 0; n < 20 && !darwin_open && kona_loan.serving && !broken && !leaving; ++n) {
+		struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
+		int rc = msleep(&kona_loan.serving, &darwin_lock, PZERO | PCATCH, "camera-drain", &ts);
+		if (rc && rc != EWOULDBLOCK) {
+			lck_mtx_unlock(&darwin_lock);
+			return rc;
+		}
+	}
+	int e = broken || leaving ? EIO : (darwin_open || kona_loan.serving || darwin_streaming || kona_loan.memory ||
 	    kona_loan.publishing || kona_loan.map || darwin_readers) ? EBUSY : 0;
 	if (!e) {
+		kona_loan.read_error = 0;
 		kona_loan.owner = proc_uniqueid(p);
 		kona_loan.version = proc_pidversion(p);
 		darwin_open = true;
 	}
 	lck_mtx_unlock(&darwin_lock);
 	return e;
+}
+
+/* Called under darwin_lock when taking a read and after ALL steps have
+ * been unwound. A read while starting must not enqueue a second start. */
+static void
+kona_begin_request(void)
+{
+	kona_issue = KONA_START_OK;
+	darwin_wanted = false;
+	kona_loan.serving = true;
+}
+
+static void
+kona_end_request(void)
+{
+	kona_loan.serving = false;
+	if (darwin_open && !broken && !leaving && kona_issue == KONA_NO_PAGES)
+		kona_loan.read_error = ENOMEM;
+	wakeup(&kona_loan.serving);
+	wakeup(&darwin_frames_done);
+}
+
+static bool
+kona_can_retry(bool restored)
+{
+	return restored && !broken && !leaving && kona_issue != KONA_START_OK;
 }
 
 static bool
@@ -88,17 +131,28 @@ kona_storage_alloc(vm_offset_t *out)
 	    ring_place_bytes != round_page((uint64_t)HAKIOS_CAMERA_RAW) + PLACE_SPARE ||
 	    ring_bytes != RING * ring_place_bytes || ring_bytes > (48u << 20)) return false;
 	vm_offset_t addr = 0;
-	void *m = hakios_cam_storage(ring_bytes, &addr);
-	if (!m) return false;
+	/* No owner change between these checks: serving covers the entire
+	 * attempt, including allocation with darwin_lock dropped. */
 	lck_mtx_lock(&darwin_lock);
-	bool ok = darwin_open && !kona_loan.memory && !kona_loan.map && !kona_loan.publishing &&
+	bool live = darwin_open && !broken && !leaving;
+	lck_mtx_unlock(&darwin_lock);
+	if (!live) {
+		kona_issue = KONA_OWNER_GONE;
+		return false;
+	}
+	void *m = hakios_cam_storage(ring_bytes, &addr);
+	lck_mtx_lock(&darwin_lock);
+	bool idle = !kona_loan.memory && !kona_loan.map && !kona_loan.publishing;
+	if (!darwin_open) kona_issue = KONA_OWNER_GONE;
+	else if (idle && !m) kona_issue = KONA_NO_PAGES;
+	bool ok = darwin_open && idle && !broken && !leaving && m &&
 	    addr && !(addr & PAGE_MASK) && addr + ring_bytes > addr;
 	if (ok) {
 		kona_loan.memory = m;
 		*out = addr;
 	}
 	lck_mtx_unlock(&darwin_lock);
-	if (!ok) hakios_cam_drop(m);
+	if (!ok && m) hakios_cam_drop(m);
 	return ok;
 }
 
