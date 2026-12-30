@@ -352,6 +352,7 @@ graph_missing(id input, id stage)
 }
 
 #include "camera_graph.h"
+#include "camera_preview.h"
 
 #ifdef __OBJC__
 /* This method returns an OSStatus to the graph builder. Only translate
@@ -601,6 +602,7 @@ camera_init(void)
 	original_factory = (factory_fn)was;
 #ifdef HAKIOS_IOS27
 	graph_hooks();
+	preview_hooks();
 #ifdef __OBJC__
 	replace("BWMultiStreamCameraSourceNode", "allocateOrReuseBufferPoolsFromSourceNode:",
 	    "i@:@", (IMP)prepare_pools, &was_pools);
