@@ -37,7 +37,12 @@ A650 上所有进程默认 `metal_fs_wave=256`。片元阶段不超过 256 个 3
 
 ## A650 压缩屏幕
 
-默认及 `fb_ubwc=0` 都用线性。只有 `fb_ubwc=2` 发起自动协商，alioth 要先核实 120 Hz、四个原生直扫槽、`fb_swap_guard=2` 和显示管线状态。
+K40 的 EFI 加载器按 `board.dts` 补齐缺失的 `bl_auto=1 alioth_panel=120 fb_alioth_pool=1 fb_ubwc=2`。各项独立，显式值优先。
+`bl_auto=0` 关闭自动亮度，原来的固定初值另加 `bl_level=300`。`alioth_panel=0` 保持固件时序，`fb_alioth_pool=0` 停用加载器显示池。
+非零 `fb_hwc` 不自动补刷新率和压缩参数，保留 60 Hz 线性实验。锁拍、合并和改名仍默认关闭。
+`CONFIG_LOADER_DISPLAY_DEFAULTS=n` 重新构建加载器可整体停用。旧加载器不会补参数。
+
+`fb_ubwc=2` 发起自动协商，alioth 要先核实 120 Hz、四个原生直扫槽、`fb_swap_guard=2` 和显示管线状态。
 加载器须提供匹配的截图协议，`backboardd` 的引擎须在首次分配显示面前确认布局。未满足条件时保留线性，日志给出原因。
 `fb_ubwc=0` 强制线性。`fb_ubwc=1` 保留原手动试验，包括 60 Hz 路径，需自行配齐加载器、内核和引擎。
 

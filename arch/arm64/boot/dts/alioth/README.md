@@ -24,8 +24,8 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Memory bandwidth | `ddr-rpmh` / on with `cpufreq=1`, `ddr=0` off | Works (2026-12-27): the vote at its most; the same GPU frames took 2 to 20 % less time |
 | The GPU's system cache | `gpu-a660` / on in `boot { }`, `gpu_llc=0` off | Works (2026-12-28): two slices of the system cache for the GPU's own buffers, put back at the end. At 120 Hz and the same GPU clock a frame took 11 % less time in the calculator's opening, 7 % on the way home, 4 % while scrolling (one run each) |
 | Battery | `battery-fg-gen4` / `battery=1` | Works (2026-12-27): the charge, voltage, current and charger from the PM8150B, read over SPMI, shown in the status bar. No temperature |
-| Brightness | `backlight { }` / `backlight=2` | Works (2026-12-28): DCS 0x51 as the 16.5 port sends it, iOS's automatic brightness and the slider in Control Center. Off unless asked for |
-| Display without copies, 120 Hz | `display-scan` / `fb_hz=60 fb_scan=1 fb_flip=1 fb_alioth_flip=2 fb_scanout=1 fb_alioth_pool=1`, and `alioth_panel=120` | Works (2026-12-27, 28): the panel shows the finished frames themselves. With `alioth_panel=120` the panel's own commands and a 400 MHz display clock, checked by measuring both, and 60 Hz again at the end; twelve runs of about five minutes on 28 December, some with Wi-Fi, Bluetooth, sound, sensors and brightness on, each back at 60 Hz by itself; 12,317 of 12,322 frames without a copy in the first. `fb_hz` stays 60: 120 there would only claim it. Lost lines are not counted on this board, and nobody has looked at the panel at 120 Hz yet. Off unless asked for |
+| Brightness | `backlight { }` / `backlight=2` | Works (2026-12-28): DCS 0x51 as the 16.5 port sends it, iOS's automatic brightness and the slider in Control Center. The daily profile enables the backlight |
+| Display without copies, 120 Hz | `display-scan` / `fb_hz=60 fb_scan=1 fb_flip=1 fb_alioth_flip=2 fb_scanout=1 fb_alioth_pool=1`, and `alioth_panel=120` | Works (2026-12-27, 28): the panel shows the finished frames themselves. With `alioth_panel=120` the panel's own commands and a 400 MHz display clock, checked by measuring both, and 60 Hz again at the end; twelve runs of about five minutes on 28 December, some with Wi-Fi, Bluetooth, sound, sensors and brightness on, each back at 60 Hz by itself; 12,317 of 12,322 frames without a copy in the first. `fb_hz` stays 60: 120 there would only claim it. The daily profile and loader supply these settings. See the overrides below |
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Works (2026-12-27): the home screen and apps are drawn by it, through the Arcturus Engine, at 305 to 670 MHz by its load (28 December 2026, 58.8 °C at most at the top speed). Icons need IconRendering's metallibs in the system image (`METAL=1 mkimage26.py` keeps them). `board/adreno.c` runs the A650 by its chip ID: the POCO F4 fork's commit, what the 16.5 port does on this phone, Linux's A650 register protection; `gpu { zap-memory }` is this phone's `pil_gpu_region`. Needs `a650_gmu.bin`, `a650_sqe.fw` and this phone's `a650_zap.*` in the small image's `fw/` (never published) |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Vibration motor (AW8697) | `haptic-aw8697` / `haptic=` | Found, set up and its waveforms loaded (`haptic=3`, 2026-12-27); with `haptic=5` iOS plays on it, felt in the hand (2026-12-28), not in the first minutes of a run. The 16.5 port's driver for this chip. Needs the phone's own `aw8697_haptic.bin` in the small image's `fw/` (never published) |
@@ -42,6 +42,28 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Camera | | No driver on this branch yet |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
+
+## K40 display defaults
+
+The USB loader and iOS 27 menu child add missing options at the XNU handoff.
+This lets the kernel, brightness service and Metal read the same policy.
+Rebuild the loader for the new defaults. The caller can still set each value.
+
+| K40 option | Evidence on this board | Override |
+| --- | --- | --- |
+| `bl_auto=1` | DIM2 held level 130 in a dark room through the system’s initial 0.5 setting | `bl_auto=0`, add `bl_level=300` for the previous fixed level |
+| `alioth_panel=120` | Over 100 runs with the measured 60 to 120 Hz transition | `alioth_panel=0` keeps firmware timing |
+| `fb_alioth_pool=1` | Four slots at 1080 × 2400, including 597/597 direct frames in hands6 | `fb_alioth_pool=0` |
+| `fb_ubwc=2` | SWX/SWQ median for heavy frames 12.50 to 9.43 ms and over 20 verified runs with manual compression | `fb_ubwc=0` forces linear |
+
+Automatic compression still needs a verified 120 Hz panel, four slots,
+a matching loader and engine and `fb_swap_guard=2`. Check for an armed
+engine and increasing verified latches. Other configurations stay linear.
+Nonzero `fb_hwc` leaves both the refresh and compression options alone.
+`fb_vsync_lock`, `metal_merge` and `metal_merge_rename` remain off.
+The daily profile keeps the sensor service and `backlight=2` enabled.
+Selecting `CONFIG_LOADER_DISPLAY_DEFAULTS=n` at loader build time skips
+the defaults for every board. Oversized lines fail before starting XNU.
 
 ## Experimental GPU clocks
 

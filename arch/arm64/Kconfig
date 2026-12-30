@@ -20,4 +20,13 @@ config LOADER_RETURN
 	  The way back to the resident loader: the drivers quiesced, the log handed over (arch/arm64/kernel/loader_return.c).
 	  Not a choice: every run on the bench ends there.
 
+config LOADER_DISPLAY_DEFAULTS
+	bool "Use the board's display defaults in the EFI handoff"
+	default y
+	help
+	  On alioth, supply bl_auto=1, alioth_panel=120, fb_alioth_pool=1
+	  and automatic fb_ubwc=2 where the caller omitted them. Explicit
+	  options win. No change on boards without display-defaults.
+	  Rebuild the loader, including the picker child, to change this.
+
 endmenu

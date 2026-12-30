@@ -320,6 +320,33 @@ class Sandbox(unittest.TestCase):
 
 
 class Check(Sandbox):
+    def test_k40_display_defaults(self):
+        src = ROOT / 'arch/arm64/boot/dts/alioth'
+        device = self.dir / 'devices/alioth'
+        device.mkdir()
+        shutil.copyfile(src / 'soc.dtsi', device / 'soc.dtsi')
+        path = device / 'board.dts'
+        data = (src / 'board.dts').read_text()
+        path.write_text(data)
+        self.assertEqual(self.problems(), '')
+        platforms = boards.platforms_text(*boards.load())
+        words = '"bl_auto=1", "alioth_panel=120", "fb_alioth_pool=1", "fb_ubwc=2"'
+        self.assertIn('.display_defaults = { ' + words + ' }', platforms)
+        self.assertEqual(platforms.count('.display_defaults'), 1)
+        config = (ROOT / 'arch/arm64/configs/alioth_defconfig').read_text()
+        supplied = {arg.partition('=')[0] for line in config.splitlines()
+                    for arg in line.partition('#')[0].split()}
+        self.assertFalse(supplied.intersection({
+            'alioth_panel', 'fb_alioth_pool', 'fb_ubwc', 'bl_auto', 'bl_level',
+            'fb_vsync_lock', 'metal_merge', 'metal_merge_rename'}))
+        self.assertTrue({'backlight', 'fb_alioth_flip', 'fb_alioth_native', 'fb_swap_guard'} <= supplied)
+        for bad in ['ufs=2', 'fb_ubwc=1', 'fb_vsync_lock=1', 'bl_auto=1', 'metal_merge=1']:
+            path.write_text(data.replace('fb_ubwc=2', bad))
+            self.assertIn('display-defaults', self.problems())
+        path.write_text(data)
+        self.board('\tloader {', '\tloader {\n\t\tdisplay-defaults = ' + words + ';')
+        self.assertIn('display-defaults', self.problems())
+
     def test_alioth_camera_blocks(self):
         src = ROOT / 'arch/arm64/boot/dts/alioth'
         device = self.dir / 'devices/alioth'

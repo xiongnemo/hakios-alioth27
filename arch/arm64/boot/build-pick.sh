@@ -9,7 +9,7 @@ export HAKIOS=$(cd "$here/../../.." && pwd)
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
 cd "$here"
-python3 -B "$HAKIOS/tools/gen_headers.py" --out "$out/boards" hakios
+KCONFIG_FRAGMENTS="${KCONFIG_FRAGMENTS:-hakios}" python3 -B "$HAKIOS/tools/gen_headers.py" --out "$out/boards"
 python3 -B mkidentity.py --placeholder > "$out/identity.h"
 for part in pick loader; do
     addr=0xA3000000

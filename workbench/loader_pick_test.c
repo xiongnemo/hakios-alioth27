@@ -20,6 +20,7 @@ static efi_block_io *partition_named(const char *name)
 }
 #include "shared/pick_disk.h"
 #include "shared/pick.h"
+#include "shared/display_defaults.h"
 
 /* Model the controller's W1C done flag, without touching any device. */
 static uint32_t regs[128], packets, raised;
@@ -169,6 +170,49 @@ inner(uint8_t *p, const char *line)
 
 static const char timed[] = "loader_return_after=180 bootcpu=7";
 #define NORMAL "loader_return_after=0 bootcpu=7 ufs=2 dsu_data=darwin27data_gsi"
+static void
+display_policy(void)
+{
+	const char *defaults[] = {"bl_auto=1", "alioth_panel=120", "fb_alioth_pool=1", "fb_ubwc=2"};
+	const char *empty[4] = {0};
+	char line[1024] = NORMAL;
+	CHECK(display_defaults(line, sizeof(line), empty) && !strcmp(line, NORMAL));
+	CHECK(display_defaults(line, sizeof(line), defaults));
+	const char expected[] = NORMAL " bl_auto=1 alioth_panel=120 fb_alioth_pool=1 fb_ubwc=2";
+	CHECK(!strcmp(line, expected) && pick_line((const uint8_t *)line, sizeof(expected)) == PICK_DATA);
+	CHECK(display_defaults(line, sizeof(line), defaults) && !strcmp(line, expected));
+	strcpy(line, NORMAL);
+	CHECK(!display_defaults(line, sizeof(expected)-1, defaults) && !strcmp(line, NORMAL));
+	CHECK(display_defaults(line, sizeof(expected), defaults) && !strcmp(line, expected));
+	for (unsigned i = 0; i < 4; ++i) {
+		strcpy(line, "bootcpu=7 loader_return_after=180 ");
+		char *eq = strchr(defaults[i], '=');
+		strncat(line, defaults[i], eq - defaults[i]);
+		strcat(line, "=0");
+		CHECK(display_defaults(line, sizeof(line), defaults));
+		CHECK(!strstr(line, defaults[i]) && !strstr(line, "fb_vsync_lock") && !strstr(line, "metal_merge"));
+		for (unsigned j = 0; j < 4; ++j)
+			if (i != j) CHECK(strstr(line, defaults[j]) != NULL);
+		CHECK(pick_line((const uint8_t *)line, strlen(line) + 1) == PICK_RAM);
+	}
+	const char own[] = "bl_auto=0 alioth_panel=2 fb_alioth_pool=0 fb_ubwc=1";
+	strcpy(line, own);
+	CHECK(display_defaults(line, sizeof(own), defaults) && !strcmp(line, own));
+	strcpy(line, "my_bl_auto=1 note=fb_ubwc=0 alioth_panelX=0 fb_hwc=0");
+	CHECK(display_defaults(line, sizeof(line), defaults) && strstr(line, " bl_auto=1") &&
+	    strstr(line, " fb_ubwc=2") && strstr(line, " alioth_panel=120"));
+	strcpy(line, "bl_auto=0\talioth_panel=0 fb_hwc=2");
+	CHECK(display_defaults(line, sizeof(line), defaults) && !strstr(line, "fb_ubwc") &&
+	    !strstr(line, "bl_auto=1") && !strstr(line, "alioth_panel=120"));
+	strcpy(line, "fb_hwc=2 fb_swap_wait=1");
+	CHECK(display_defaults(line, sizeof(line), defaults) && !strstr(line, "fb_ubwc") &&
+	    !strstr(line, "alioth_panel") && strstr(line, "fb_alioth_pool=1") && strstr(line, "bl_auto=1"));
+	strcpy(line, "fb_hwc=1 fb_ubwc=2");
+	CHECK(display_defaults(line, sizeof(line), defaults) && !strncmp(line, "fb_hwc=1 fb_ubwc=2 ", 19));
+	memset(line, 'x', sizeof(line));
+	CHECK(!display_defaults(line, sizeof(line), defaults));
+}
+
 static unsigned bundle(uint8_t *p) { return inner(p, timed); }
 
 /* Two independent LP tables on sparse synthetic media. Production
@@ -393,6 +437,7 @@ main(int argc, char **argv)
 	maps();
 	select_menu();
 	dimming();
+	display_policy();
 #define LINE(str) pick_line((const uint8_t *)(str), sizeof(str))
 	CHECK(LINE("bootcpu=7 loader_return_after=180") == PICK_RAM);
 	CHECK(LINE(NORMAL) == PICK_DATA);

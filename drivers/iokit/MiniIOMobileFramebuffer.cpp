@@ -258,7 +258,7 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 /* Boot-arg fb_alioth_flip=0 keeps the firmware buffer (default), 1 opts into checked 60 Hz VIG0 flips
  * on alioth, 2 additionally permits direct scanout after a copied frame has latched. */
 static TUNABLE(uint32_t, gAliothFlip, "fb_alioth_flip", 0);
-/* Boot-arg fb_alioth_pool=1 permits the tail of alioth's loader reservation for display after
+/* Boot-arg fb_alioth_pool=1 (K40 loader default, =0 disables it) permits use of the display pool after
  * the measured scan, loader handoff and physical range checks, including with audio, sensors and QCA6390. */
 static TUNABLE(uint32_t, gAliothPool, "fb_alioth_pool", 0);
 /* fb_alioth_native=1 enables 1080x2400 or 1125x2436 direct scanout with the loader pool on alioth.
@@ -320,7 +320,8 @@ static TUNABLE(uint32_t, gPlanes, "fb_planes", 0);
 /* Boot-arg fb_hwc=1 audits DMA0 and LM0 without writes. =2 enables checked full-screen
  * two-plane BGRA on alioth at native 60 Hz with fb_swap_guard=2 and fb_swap_wait=1. Off by default. */
 static TUNABLE(uint32_t, gHwc, "fb_hwc", 0);
-/* Boot-arg fb_ubwc=0 or omitted keeps alioth linear (default), =1 keeps the manual trial including 60 Hz, =2 selects
+/* Boot-arg fb_ubwc=0 forces linear, omitted means =2 with the K40 loader outside HWC, linear with
+ * older loaders, =1 keeps the manual trial including 60 Hz, =2 selects
  * native GPU-only BGRA only at verified 120 Hz with four direct slots, matching loader and engine,
  * with fb_swap_guard=2 and no HWC, recording or diff. */
 static TUNABLE(uint32_t, gUbwc, "fb_ubwc", 0);

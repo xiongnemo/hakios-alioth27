@@ -127,9 +127,10 @@ def menu_line(a):
     import image
     config = mkboot.REPO / 'arch/arm64/configs/alioth_defconfig'
     args = image.boot_arguments(image.board_of('alioth')[1], str(config)).split()
-    args += ['bl_auto=1', 'fb_ubwc=1', 'fb_vsync_lock=1', 'wifi_mac=' + wifi_address(a.wifi_mac)]
+    # The child applies its own board defaults once to the completed XNU line.
+    args += ['wifi_mac=' + wifi_address(a.wifi_mac)]
     require(len({w.partition('=')[0] for w in args}) == len(args), 'duplicate K40 argument')
-    require({'alioth_panel=120', 'fb_alioth_pool=1', 'wifi=1', 'bt=2', 'sound=4', 'sensors=1'} <= set(args),
+    require({'fb_alioth_flip=2', 'fb_alioth_native=1', 'fb_swap_guard=2', 'wifi=1', 'bt=2', 'sound=4', 'sensors=1'} <= set(args),
             'need the K40 display, radio, audio and sensor profile')
     return boot_line(args, a.seconds, a.epoch, a.mode == 'persistent')
 
