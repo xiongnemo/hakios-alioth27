@@ -8,6 +8,8 @@ A device is described by data, in two files of its package:
 | The **SoC file** | `NAME/soc.dtsi` | Where the blocks of its chip are: the interrupt controller and cores (`platform { }`), clock controllers (`clocks { }`), the DSI controller (`display { }`), its own pins (`pins { }`), the PMIC arbiter (`spmi { }`), its SMMU (`smmu { }`), the camera subsystem's blocks (`camera { }`), the audio subsystem's blocks on the microphones' path (`lpass { }`), the way to its other processors (`ipc { }`), RPMh (`rpmh { }`), the GPU's blocks (`adreno { }`), temperature sensors (`thermal { }`), the PCIe port a Wi-Fi radio is behind (`pcie { }`) and the one an external modem is (`pcie-modem { }`), the CPU frequency block and its groups of cores (`cpufreq { }`), its SCMI performance mailbox (`scmi-perf { }`), and an emulator's virtio transports (`virtio { }`). |
 
 The optional `alioth-camera { }` inventory lists only the four expected SM8250 module identities and pins on the K40. `cam=0 alioth_cam_plan=1` checks this table in memory. It does not start the camera or read any chips.
+For this inventory the SoC file supplies `camera-kona { }` with the CAMCC, IFE Lite 0 and CSIPHY 1 bases.
+The SM7325 driver uses its own `camera { }` block.
 
 `arch/arm64/boot/dts/_template/board.dts` and `arch/arm64/boot/dts/_template/soc.dtsi` explain every key;
 `arch/arm64/boot/dts/_template/README.md` is the form of a package's README, which `tools/boards.py new` copies

@@ -320,6 +320,23 @@ class Sandbox(unittest.TestCase):
 
 
 class Check(Sandbox):
+    def test_alioth_camera_blocks(self):
+        src = ROOT / 'arch/arm64/boot/dts/alioth'
+        device = self.dir / 'devices/alioth'
+        device.mkdir()
+        shutil.copyfile(src / 'board.dts', device / 'board.dts')
+        soc = device / 'soc.dtsi'
+        original = (src / 'soc.dtsi').read_text()
+        soc.write_text(original)
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.alioth_camera = { .camcc = 0x0ad00000, .ife_lite0 = 0x0acd9000, .csiphy1 = 0x0ac6c000,',
+                      boards.table_text(*boards.load()))
+        for old, new in (('camera-kona', 'missing'), ('camcc = <0x0ad00000>;', ''), ('0x0ad00000', '0'),
+                         ('0x0acd9000', '0x0acd9001'), ('0x0ac6c000', '0x0acda000'), ('0x0ad00000', '0xfffff000')):
+            self.assertIn(old, original)
+            soc.write_text(original.replace(old, new))
+            self.assertIn('camera-kona', self.problems())
+
     def test_alioth_mic_route(self):
         src = ROOT / 'arch/arm64/boot/dts/alioth'
         device = self.dir / 'devices/alioth'

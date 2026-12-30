@@ -124,6 +124,13 @@
 		msi = <0x17a10040 832>;
 	};
 
+	// SM8250 example for alioth-camera in board.dts. Keep only the camera block for the target SoC.
+	camera-kona {
+		camcc = <0x0ad00000>;
+		ife-lite0 = <0x0acd9000>;
+		csiphy1 = <0x0ac6c000>;
+	};
+
 	// The camera subsystem's blocks, for the feature "camera-sm7325". From the SoC's -camera.dtsi (the
 	// vendor's; tools/boards.py new does not read these yet).
 	camera {
