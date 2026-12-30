@@ -22,6 +22,90 @@ static const struct hakios_board k40 = {
 	.backlight = { .type = HAKIOS_BACKLIGHT_DCS, .dsi = 0x0ae94000 },
 };
 
+/* fb_vsync_lock=1 cannot promote a 60 Hz display, even with a stale fast
+ * sample. Swap policy 2 has the same verified-panel requirement. */
+static void
+test_lock_60hz(void)
+{
+	struct fb_phase p = {0};
+	assert(!fb_phase_start(&p, 1, false, 16667));
+	assert(!fb_phase_start(&p, 1, false, 8244));
+	assert(!fb_phase_start(&p, 1, true, 16667));
+	assert(!fb_phase_latch(&p, 10000, 41, 12));
+	assert(!fb_phase_next(&p, 10000, 0));
+	assert(!fb_wait_enabled(FB_WAIT_DEFAULT, true, false, true, 4, 1080, 2400));
+}
+
+/* Model a dark display with no new surface, then wake on a fresh scan.
+ * The old hardware frame counter need not survive the gap. */
+static void
+test_lock_dark_and_wake(void)
+{
+	struct fb_phase p = {0};
+	const uint64_t on = 100000, wake = on + 5000000;
+	assert(fb_phase_start(&p, 1, true, 8244));
+	assert(fb_phase_latch(&p, on, 777, 24));
+	uint64_t last = fb_phase_next(&p, on, 0);
+	assert(last == on + 350);
+	assert(!fb_info_ready(true, true, true, true, 1));
+	assert(!fb_info_ready(true, true, true, false, 0));
+	assert(!fb_phase_latch(&p, wake - 100, 1, 2400) && p.anchor == on);
+	assert(fb_info_ready(true, true, true, false, 1));
+	assert(fb_phase_latch(&p, wake, 1, 36));
+	assert(p.base == wake && p.first == 1 && p.frame == 1);
+	assert(!fb_phase_latch(&p, wake + 20, 1, 45));
+	last = fb_phase_next(&p, wake, last);
+	assert(last == wake + 350 && fb_phase_next(&p, wake + 1, last) == last + 8244);
+	assert(fb_phase_latch(&p, wake + 8244, 2, 45));
+	assert(fb_phase_next(&p, wake + 8244, last) == last + 8244);
+}
+
+/* Slow producers on a fast panel and a failed fast-mode trial differ.
+ * A restart after fallback must not leave a latch writer armed just
+ * because the previous trial had a valid period. */
+static void
+test_lock_panel_rollback(void)
+{
+	struct fb_phase p = {0};
+	assert(fb_phase_start(&p, 1, true, 8244));
+	assert(fb_phase_latch(&p, 50000, 50, 16));
+	assert(fb_phase_latch(&p, 66488, 52, 16));
+	assert(!fb_phase_latch(&p, 83155, 53, 16));
+	assert(p.period == 8244 && p.anchor == 66488);
+	assert(!fb_phase_start(&p, 1, false, 8244));
+	assert(!p.period && !p.anchor && !p.base && !p.first && !p.frame);
+	assert(!fb_phase_latch(&p, 99822, 54, 16) && !fb_phase_next(&p, 99822, 0));
+	assert(fb_phase_start(&p, 1, true, 8235));
+	assert(fb_phase_latch(&p, 100000, 1, 32));
+	assert(fb_phase_next(&p, 100000, 0) == 100350);
+}
+
+/* SwapWait may poll at 50 us intervals for a swap already handed to the
+ * panel. This never fabricates completion or moves the phase deadline. */
+static void
+test_lock_swap_grace(void)
+{
+	struct fb_phase p = {0};
+	const uint32_t ask = 0x80000001u;
+	assert(fb_phase_start(&p, 1, true, 8244));
+	assert(fb_phase_latch(&p, 10000, 40, 24));
+	const uint64_t due = fb_phase_next(&p, 17944, 10350);
+	assert(due == 18594);
+	for (unsigned waited = 0; waited < 300; waited += 50) {
+		assert(fb_swap_answer(10, 11, ask, waited / 50, waited) == FB_SWAP_BUSY);
+		assert(fb_swap_lingers(11, ask, true, 11, waited, 500));
+		assert(fb_phase_next(&p, 17944 + waited, 10350) == due);
+	}
+	assert(fb_phase_latch(&p, 18244, 41, 24));
+	assert(fb_swap_answer(11, 11, ask, 6, 300) == FB_SWAP_DONE);
+	assert(fb_swap_answer(11, 11, ask - 1, 6, 300) == FB_SWAP_BUSY);
+	assert(fb_phase_next(&p, 18244, 10350) == due);
+	assert(!fb_swap_lingers(12, ask, true, 11, 0, 500));
+	assert(!fb_swap_lingers(12, ask, true, 12, 2000, 9000));
+	assert(fb_swap_answer(11, 12, ask, 40, 2000) == FB_SWAP_BUSY);
+	assert(fb_phase_next(&p, due + 2000, due) == due + 8244);
+}
+
 static void
 test_phase(void)
 {
@@ -975,6 +1059,10 @@ main(void)
 	test_ubwc_slot();
 	test_ubwc_flip();
 	test_phase();
+	test_lock_60hz();
+	test_lock_dark_and_wake();
+	test_lock_panel_rollback();
+	test_lock_swap_grace();
 	test_color_requests();
 	test_swap_wait();
 	test_rotation();
