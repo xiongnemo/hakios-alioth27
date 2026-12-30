@@ -101,6 +101,47 @@ scroll_test(void)
 	puts("scroll rate PASS");
 }
 
+static void
+trailing_test(void)
+{
+	const double pt = statusbar_trailing("statusbar_native=1");
+	assert(statusbar_trailing("statusbar_native=1 statusbar_trailing=0") == 0);
+	assert(statusbar_trailing("statusbar_trailing=18.25\tstatusbar_native=1") == 18.25);
+	assert(statusbar_trailing("statusbar_native=1 statusbar_trailing=32") == 32);
+	assert(statusbar_trailing("statusbar_native=1 xstatusbar_trailing=0") == pt);
+	assert(statusbar_trailing("statusbar_native=2 statusbar_trailing=18") == 0);
+	assert(statusbar_trailing("statusbar_trailing=18") == 0);
+	assert(statusbar_trailing("statusbar_native=1 statusbar_trailing=4 statusbar_trailing=7") == 0);
+	const char *bad[] = { "", "-2", "32.001", "1.", ".1", "0x10", "nan", "2.3.4", "2.0001", "4pt", "123456789" };
+	for (size_t n = 0; n < sizeof(bad)/sizeof(*bad); n++) {
+		char cmdline[100];
+		snprintf(cmdline, sizeof(cmdline), "statusbar_native=1 statusbar_trailing=%s", bad[n]);
+		assert(statusbar_trailing(cmdline) == 0);
+	}
+	assert(!statusbar_trailing_delta(KEEP_LAYOUT, pt, 2.88));
+	assert(!statusbar_trailing_delta(SPLIT_1125, pt, 2.88));
+	assert(!statusbar_trailing_delta(SPLIT_1080_WIDE, pt, 3.0));
+	assert(!statusbar_trailing_delta(SPLIT_1080_WIDE, NAN, 2.88));
+	assert(!statusbar_trailing_delta(statusbar_layout(1, 1, 0, 2400, 1080, 3, 3), pt, 2.88));
+	assert(!statusbar_trailing_delta(statusbar_layout(1, 0, 0, 1080, 2400, 3, 3), pt, 2.88));
+	const double ref = 2.88;
+	double shift = statusbar_trailing_delta(statusbar_layout(1, 1, 0, 1080, 2400, 3, 3), pt, ref);
+	assert(fabs(shift * ref - 55) < 1e-8);
+	/* FixedSplit builds the region around this centre. Equal and opposite
+	 * changes of its two edge insets leave the allotted width unchanged. */
+	double region = (58.0/3 + 17 + 82.0/3 + 2 * 19.0/3);
+	double before = 1067 / ref - region/2;
+	assert(fabs((before - shift + region/2) * ref - 1012) < 1e-8);
+	assert(fabs((before - shift - region/2) * ref - (1012 - 219.84)) < 1e-8);
+	/* Measured inclusive Wi-Fi + charging battery, plus four bars and a gap.
+	 * Reserve another 64 px for an even wider variant in the stress case. */
+	int width = 1067 - 918 + 1 + 56 + 19;
+	assert(1012 - width - 673 == 114);
+	assert(1067 - 32 * 3 - width - 64 - 673 == 9);
+	assert(fabs(1080 - (1067 - shift * ref) - 68) < 1e-8);
+	puts("statusbar trailing PASS");
+}
+
 int
 main(void)
 {
@@ -126,6 +167,7 @@ main(void)
 	assert(statusbar_layout(1, 1, 0, 1080, 2400, 3, 2.88) == KEEP_LAYOUT);
 	assert(statusbar_layout(1, 1, 0, 1080, 2400, 2, 3) == KEEP_LAYOUT);
 	puts("statusbar native layout PASS");
+	trailing_test();
 	scroll_test();
 	app_rate_test();
 }

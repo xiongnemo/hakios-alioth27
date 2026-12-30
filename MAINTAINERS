@@ -170,6 +170,7 @@ T:	darwin/userland/astc_probe.m (optional A650 device check with ASTC_PROBE=1)
 T:	workbench/appcheck_test.c
 T:	workbench/install27_test.c
 T:	workbench/install27_test.py
+T:	components/statusbar/native_layout_test.c
 T:	workbench/chrono_reply_test.c
 T:	workbench/poster_tmp_test.c
 T:	workbench/darwin_tools_test.py
