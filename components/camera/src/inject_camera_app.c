@@ -104,9 +104,13 @@ zoom_lists(id cls, SEL cmd, long mode, long device, long video, long stabilizati
 			}
 		}
 	}
-	if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 16)
-		say("hakios: Camera: zoom mode=%ld device=%ld continuous=%d n=%u raw=%.3g,%.3g,%.3g labels=%.3g,%.3g,%.3g changed=%d\n",
-		    mode, device, !!use, n, in.raw[0], in.raw[1], in.raw[2], in.display[0], in.display[1], in.display[2], changed);
+	if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 16) {
+		say("hakios: Camera: IMX582 zoom mode=%ld device=%ld continuous=%d n=%u raw=%.3g,%.3g,%.3g labels=%.3g,%.3g,%.3g changed=%d simultaneous=%d\n",
+		    mode, device, !!use, n, in.raw[0], in.raw[1], in.raw[2], in.display[0], in.display[1], in.display[2], changed, !!simultaneous);
+		if (changed)
+			say("hakios: Camera: IMX582 zoom applied device=%ld raw=%.3g,%.3g,%.3g labels=%.3g,%.3g,%.3g\n",
+			    device, out.raw[0], out.raw[1], out.raw[2], out.display[0], out.display[1], out.display[2]);
+	}
 	return use;
 }
 

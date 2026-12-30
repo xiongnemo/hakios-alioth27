@@ -1185,7 +1185,9 @@ check_zoom_points(struct stream *s)
 	CHECK(camera_zoom_plan(1, 0, 6, false, 3, &dual, &result) &&
 	    result.raw[0] == 2 && result.raw[1] == 4 && result.raw[2] == 10 &&
 	    result.display[0] == 1 && result.display[1] == 2 && result.display[2] == 5, "two buttons and dial end");
-	CHECK(camera_zoom_plan(1, 0, 2, false, 2, &wide, &result) && result.raw[2] == 5 && result.display[2] == 2.5,
+	CHECK(camera_zoom_plan(1, 0, 2, false, 2, &wide, &result) &&
+	    result.raw[0] == 2 && result.raw[1] == 4 && result.raw[2] == 5 &&
+	    result.display[0] == 1 && result.display[1] == 2 && result.display[2] == 2.5,
 	    "plain wide retains its raw maximum");
 	CHECK(!camera_zoom_plan(0, 0, 6, false, 3, &dual, &result) &&
 	    !camera_zoom_plan(2, 0, 6, false, 3, &dual, &result), "default and observe leave the lists alone");
@@ -1203,8 +1205,8 @@ check_zoom_points(struct stream *s)
 	struct isp isp = { .digital = 1 };
 	struct isp_stats stats = { 0 };
 	float prior = 0;
-	for (unsigned i = 0; i < 4; i++) {
-		double graph = i == 2 ? 4 : 2, read = 0;
+	for (unsigned i = 0; i < 5; i++) {
+		double graph = i == 2 ? 4 : i == 4 ? 1 : 2, read = 0;
 		CFNumberRef answer = NULL;
 		if (i) {
 			CFNumberRef request = number_f(graph);
