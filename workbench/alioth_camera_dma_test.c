@@ -278,8 +278,8 @@ static void
 preflight(void)
 {
 	setup(); leaving = true; refused();
-	setup(); no_mem = true; refused();
-	setup(); frames++; refused();
+	setup(); no_mem = true; refused(); CHECK(kona_dma.no_tables);
+	setup(); frames++; refused(); CHECK(!kona_dma.no_tables);
 	setup(); frames_bytes--; refused();
 	setup(); ring_frame_bytes = 0; refused();
 	setup(); ring_tables_bytes--; refused();

@@ -47,8 +47,10 @@ kona_up(unsigned step)
 	case K_MODE: return sensor_table(darwin_res());
 	case K_CLOCKS: return kona_nom_taken && kona_clocks_up();
 	case K_DMA:
-		return !ring && !page_tables && w && h && stride <= 0xffffffffu / h &&
-		    ring_alloc(stride * h) && kona_dma_up();
+		if (ring || page_tables || !w || !h || stride > 0xffffffffu / h || !ring_alloc(stride * h)) return false;
+		if (kona_dma_up()) return true;
+		if (kona_live() && kona_dma.no_tables) kona_issue = KONA_NO_PAGES;
+		return false;
 	case K_CSID:
 		return kona_csid_reset() && kona_csid_config(test ? -1 : 1, 4, 0x3210, test ? K_TPG_VC : 0, w, h, false);
 	case K_IFE:
@@ -233,7 +235,9 @@ kona_session(void)
 		}
 		kona_prepared = true;
 	}
+	lck_mtx_lock(&darwin_lock);
 	darwin_frames_done = darwin_given = darwin_writes_late = 0;
+	lck_mtx_unlock(&darwin_lock);
 	darwin_longest_lines = 0;
 	darwin_next.from = 0;
 	kona_off_error = false;
@@ -258,6 +262,9 @@ kona_session(void)
 	if (level == 5 && !leaving) {
 		lck_mtx_lock(&darwin_lock);
 		darwin_streaming = false;
+		/* Discard stale READY slots, never revoke a live read pin here. */
+		for (unsigned i = 0; i < RING; ++i)
+			if (place[i].state == PLACE_READY) place[i].state = PLACE_FREE;
 		lck_mtx_unlock(&darwin_lock);
 		wakeup(&darwin_frames_done);
 	}
@@ -265,6 +272,12 @@ kona_session(void)
 	say("camera: alioth: cam=%u stage=%u power=%u frames=%llu lent=%llu ok=%u restored=%u quarantine=%u nom=%u\n",
 	    level, at, kp.stage, darwin_frames_done, darwin_given, (unsigned)(ok && !broken),
 	    (unsigned)restored, (unsigned)kprog.quarantine, (unsigned)kona_nom_taken);
+	if (level == 5 && !ok && at == K_DMA && kona_can_retry(restored) && !kprog.quarantine &&
+	    !kona_dma.quarantine && !ring && !page_tables) {
+		say("camera: alioth: %s, restored, next read may retry\n",
+		    kona_issue == KONA_OWNER_GONE ? "owner closed during start" : "out of pages");
+		return true;
+	}
 	return ok && restored && !broken;
 }
 

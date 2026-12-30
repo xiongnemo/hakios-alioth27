@@ -25,7 +25,7 @@ static struct {
 		uint32_t prior, written, mask, seen;
 	} reg[KONA_DMA_REGS];
 	uint32_t matches, match[2], taken;
-	bool active, quarantine;
+	bool active, quarantine, no_tables;
 } kona_dma;
 
 /* A 16K host page contains four independent 4K IO pages. Do not give
@@ -57,6 +57,7 @@ kona_dma_tables(void)
 	vm_offset_t tables = 0;
 	if (kmem_alloc(kernel_map, &tables, ring_tables_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT)
 	    != KERN_SUCCESS || !tables) {
+		kona_dma.no_tables = true;
 		return false;
 	}
 	page_tables = tables;
@@ -340,6 +341,7 @@ kona_dma_program(void)
 static bool
 kona_dma_up(void)
 {
+	kona_dma.no_tables = false;
 	if (leaving || kona_dma.active || kona_dma.quarantine || page_tables || !kona_dma_tables()) {
 		return false;
 	}
