@@ -5937,18 +5937,23 @@ alioth_gpu_temp_start(const struct hakios_board *b)
 	__atomic_store_n(&alioth_guard_enabled, poll, __ATOMIC_RELEASE);
 }
 
-unsigned
-hakios_alioth_gpu_tenths(int32_t tenths[2])
+static unsigned
+alioth_gpu_pair(int32_t tenths[2], int32_t *raw)
 {
 	unsigned valid = 0;
 
 	tenths[0] = tenths[1] = TH_NONE;
+	if (raw) raw[0] = raw[1] = TH_NONE;
 	if (!gpu_kept || !alioth_gpu_status[0] || !alioth_gpu_status[1]) {
 		return 0;
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		for (unsigned attempt = 0; attempt < 4; attempt++) {
-			tenths[i] = th_tsens_tenths(rd(alioth_gpu_status[i]));
+			uint32_t status = rd(alioth_gpu_status[i]);
+			/* Preserve even an implausible last reading for diagnostics
+			 * without another MMIO read or relaxing the public filter. */
+			if (raw) raw[i] = status & TSENS_VALID ? (int32_t)(status << 20) >> 20 : TH_NONE;
+			tenths[i] = th_tsens_tenths(status);
 			if (tenths[i] != TH_NONE) {
 				valid |= 1u << i;
 				break;
@@ -5956,6 +5961,12 @@ hakios_alioth_gpu_tenths(int32_t tenths[2])
 		}
 	}
 	return valid;
+}
+
+unsigned
+hakios_alioth_gpu_tenths(int32_t tenths[2])
+{
+	return alioth_gpu_pair(tenths, NULL);
 }
 
 /*
@@ -6254,7 +6265,7 @@ alioth_guard_tick(uint64_t now_ms)
 	    gpu_gx_lost || !gmu_talks || !alioth_gpu_status[0] || !alioth_gpu_status[1]) {
 		return 0;
 	}
-	valid = hakios_alioth_gpu_tenths(pair);
+	valid = alioth_gpu_pair(pair, dvfs.raw);
 	if (!alioth_default_cap) alioth_guard_report(now_ms, valid, pair);
 	if (dvfs.policy.mode) {
 		dvfs_tick(now_ms, valid, pair, false);

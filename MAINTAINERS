@@ -558,7 +558,7 @@ T:	workbench/thermal_test.c
 T:	workbench/alioth_gpu_policy_test.c
 T:	workbench/alioth_gpu_guard_test.c
 D:	Documentation/thermal.md
-K:	thermal { }; thermal=
+K:	thermal { }; thermal=, adreno_rearm=
 
 TOOLS, CHECKS AND RELEASES
 F:	Makefile

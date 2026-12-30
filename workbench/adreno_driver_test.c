@@ -2136,6 +2136,7 @@ enum clock_case {
 	CLOCK_MISMATCH, CLOCK_STUCK, CLOCK_NO_FLOOR, CLOCK_PANIC, CLOCK_RESET_MUX, CLOCK_RESET_COUNT, CLOCK_STALE, CLOCK_LATE, CLOCK_PREFILLED, CLOCK_RING, CLOCK_UNREAD, CLOCK_FLOW, CLOCK_TOUCH, CLOCK_WRAP, CLOCK_WRAP_BAD, CLOCK_SWEEP,
 	CLOCK_RECOUNT, CLOCK_RECOUNT_WRONG, CLOCK_NO_DONE, CLOCK_RECOUNT_TIMEOUT, CLOCK_COUNTER_BUSY,
 	CLOCK_RESET_RECOUNT, CLOCK_FLOOR_COUNT,
+	CLOCK_REARM, CLOCK_REARM_OFF, CLOCK_REARM_GPU, CLOCK_REARM_HEALTH, CLOCK_REARM_FENCE, CLOCK_REARM_NACK,
 	CLOCK_FRAME, CLOCK_FRAME_HOT, CLOCK_FRAME_120, CLOCK_FRAME_OFF, CLOCK_FRAME_STALL, CLOCK_FRAME_FIXED, CLOCK_FRAME_TOP
 };
 static struct {
@@ -2168,7 +2169,8 @@ static void
 runtime_clock_write(vm_offset_t address, uint32_t value)
 {
 	enum clock_case which = clock_test.scenario;
-	unsigned limit = which == CLOCK_SWEEP ? sizeof(sweep) / sizeof(*sweep) : 2;
+	unsigned limit = which == CLOCK_SWEEP ? sizeof(sweep) / sizeof(*sweep) :
+	    (which == CLOCK_REARM || which == CLOCK_REARM_NACK) ? 3 : 2;
 
 	if (clock_test.reset) {
 		clock_test.after_reset++;
@@ -2190,7 +2192,7 @@ runtime_clock_write(vm_offset_t address, uint32_t value)
 		}
 		CHECK((*reg(GPUCC + GPUCC_DEBUG_MUX) & 0xff) == GPUCC_DEBUG_GX_GFX3D &&
 		    (*reg(GCC + GCC_DEBUG_MUX) & 0x3ff) == GCC_DEBUG_MUX_GPUCC, "measure the 3D core");
-		bool fast = n == 1 && which != CLOCK_FLOOR && which != CLOCK_MISMATCH;
+		bool fast = (n == 1 && which != CLOCK_FLOOR && which != CLOCK_MISMATCH) || (which == CLOCK_REARM && n == 3);
 		uint32_t count = counts[fast][i != 0];
 		if (which == CLOCK_SWEEP || which == CLOCK_FRAME_TOP) {
 			static const uint32_t khz[] = { 0, 305000, 400000, 490000, 587000, 670000 };
@@ -2227,6 +2229,7 @@ runtime_clock_write(vm_offset_t address, uint32_t value)
 	if (at > HFI_RING_WORDS - 4 || n > limit) return;
 	unsigned level = which == CLOCK_SWEEP ? sweep[n-1] : n == 1 && which != CLOCK_FLOOR ? 2 : 1;
 	if (which == CLOCK_FRAME_TOP && n == 1) level = 5;
+	if (which == CLOCK_REARM && n == 3) level = 2;
 	CHECK(ring[at] == (((5u + n) << 20) | 0x41eu) && ring[at + 1] == 1 &&
 	    ring[at + 2] == level && ring[at + 3] == 255, "runtime request %u for level %u", n, level);
 	if (which == CLOCK_PANIC) {
@@ -2243,7 +2246,8 @@ runtime_clock_write(vm_offset_t address, uint32_t value)
 	if (which == CLOCK_SILENT && n == 1) return;  /* consumed but never answered */
 	uint32_t reply[] = { 0x31031e, ring[at], 0 };
 	if (which == CLOCK_ECHO && n == 1) reply[1] ^= 1;  /* right sequence, wrong command */
-	if ((which == CLOCK_REJECT && n == 1) || which == CLOCK_NO_FLOOR) reply[2] = 1;
+	if ((which == CLOCK_REJECT && n == 1) || which == CLOCK_NO_FLOOR ||
+	    (which == CLOCK_REARM_NACK && n == 2)) reply[2] = 1;
 	answer(reply, 3);
 	*reg(GMU + GMU_GMU2HOST_INTR_INFO) |= 1;
 }
@@ -2580,6 +2584,73 @@ dvfs_overrides(void)
 	CHECK(alioth_default_cap == 2 && !alioth_runtime_frame_requested(), "explicit lower cap and frame opt-out");
 }
 
+/* Longer than even a thermal stop. A hard lock has no release path. */
+static void
+runtime_hard_lock(unsigned ms)
+{
+	unsigned bells = clock_test.bells;
+	for (unsigned i = 1; i <= 250; ++i) runtime_clock_tick(ms + 50 * i);
+	CHECK(dvfs.policy.locked && clock_test.bells == bells && !logged("alioth-dvfs: recovered"),
+	    "no new vote after a hard failure, even with good sensors");
+}
+
+/* Interrupt a healthy L2 vote with a 201 ms gap. A transient sampling
+ * failure needs its own normal HFI acknowledgement at L1. Reusing a
+ * terminal fallback would leave a hole in the very next vote sequence. */
+static void
+runtime_rearm(enum clock_case which, uint32_t *done)
+{
+	dvfs_ticks += 900000;
+	*done = ++gpu_fence;
+	runtime_clock_tick(300);
+	CHECK(clock_test.bells == 1 && dvfs.confirmed == 2 && dvfs.epoch.acknowledged == 6, "verified first promotion");
+	runtime_clock_tick(501);
+	unsigned bells = which == CLOCK_REARM_NACK ? 3 : 2;
+	CHECK(dvfs.policy.locked && !dvfs_blocked && dvfs.confirmed == 1 && hakios_adreno_core_mhz() == 305 &&
+	    clock_test.bells == bells && logged("alioth-dvfs: locked"), "late poll returns to a measured floor");
+	if (which == CLOCK_REARM_NACK) {
+		CHECK(dvfs.epoch.failed && clock_test.counts[1] == 0 && clock_test.counts[2] == 2,
+		    "failed L1 request allows only a terminal fallback");
+	} else if (which != CLOCK_REARM_OFF) {
+		CHECK(logged("condition=timer-gap gap_ms=201 sample_gap_ms=201 age_ms=") &&
+		    logged("valid=3 temp=420/430 prior=2 target=2"), "trip records timing, sensors and previous vote");
+		CHECK(dvfs.epoch.acknowledged == 7 && !dvfs.epoch.failed && clock_test.counts[1] == 2,
+		    "cooldown floor belongs to the normal HFI epoch");
+	}
+	for (unsigned i = 1; i <= 40; ++i) {
+		if (i == 20) {
+			if (which == CLOCK_REARM_GPU) alioth_runtime_fault();
+			if (which == CLOCK_REARM_HEALTH) gpu_health_started = false;
+			if (which == CLOCK_REARM_FENCE) *done = gpu_fence + 1;
+		}
+		if (i == 40) *done = ++gpu_fence;  /* cooling progress cannot pay for a later promotion */
+		runtime_clock_tick(501 + 50 * i);
+		if (i == 20) {
+			gpu_health_started = true;
+			*done = gpu_fence;
+		}
+		if (i < 40) CHECK(dvfs.policy.locked && dvfs.confirmed == 1 && clock_test.bells == bells, "cooling %u", i);
+	}
+	if (which != CLOCK_REARM) {
+		runtime_hard_lock(2501);
+		CHECK(dvfs.confirmed == 1 && clock_test.bells == bells,
+		    "a disabled guard or hardware fault during cooling stays locked");
+		return;
+	}
+	CHECK(!dvfs.policy.locked && dvfs.policy.ceiling == 2 && dvfs.policy.target == 1 &&
+	    dvfs.confirmed == 1 && logged("alioth-dvfs: recovered count=1 locked_ms=2000"), "forty good ticks reopen only L2");
+	dvfs_ticks += 900000;
+	runtime_clock_tick(2551);
+	CHECK(clock_test.bells == 2 && dvfs.confirmed == 1 && dvfs.policy.target == 1,
+	    "even an empty queue with high utilisation needs a new completion");
+	dvfs_ticks += 900000;
+	*done = ++gpu_fence;
+	runtime_clock_tick(2601);
+	CHECK(clock_test.bells == 3 && clock_test.counts[2] == 2 && dvfs.confirmed == 2 &&
+	    hfi_number == 8 && dvfs.epoch.acknowledged == 8 && !dvfs.epoch.failed && canary_whole(),
+	    "first fresh fence promotes one row without skipping an HFI sequence");
+}
+
 static void
 runtime_clock(enum clock_case which)
 {
@@ -2590,8 +2661,12 @@ runtime_clock(enum clock_case which)
 	speed_bin = which == CLOCK_BAD_BIN ? 255 : 2;
 	alioth_hfi_watch = false;
 	bool frame_case = which >= CLOCK_FRAME;
+	bool rearm = which >= CLOCK_REARM && which <= CLOCK_REARM_NACK;
 	if (which == CLOCK_FRAME_OFF) gpu_exact = 0;
-	boot_args = which == CLOCK_FRAME_FIXED ? "alioth_gpu_guard=1 adreno_gov=1 adreno_max=2 adreno_frame=1" :
+	boot_args = which == CLOCK_REARM_OFF ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=5 adreno_rearm=0" :
+	    which == CLOCK_REARM ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=5" :
+	    rearm ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=5 adreno_rearm=1" :
+	    which == CLOCK_FRAME_FIXED ? "alioth_gpu_guard=1 adreno_gov=1 adreno_max=2 adreno_frame=1" :
 	    frame_case ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=2 adreno_frame=1" :
 	    which == CLOCK_SWEEP ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=5" :
 	    which == CLOCK_TOUCH ? "alioth_gpu_guard=1 adreno_gov=2 adreno_max=2 adreno_touch=1" :
@@ -2625,6 +2700,11 @@ runtime_clock(enum clock_case which)
 	CHECK(alioth_frame_enabled == (frame_case && which != CLOCK_FRAME_OFF && which != CLOCK_FRAME_FIXED),
 	    "frame samples require load mode, exact time and opt in");
 	unsigned period = runtime_clock_tick(250);
+	if (rearm) {
+		CHECK(period == 50 && !clock_test.bells, "load baseline at L1");
+		runtime_rearm(which, done);
+		return;
+	}
 	if (which == CLOCK_FRAME_OFF) {
 		CHECK(!clock_test.bells && !logged("frame_us="), "inexact CP stamps cannot change the policy");
 		return;
@@ -2714,12 +2794,16 @@ runtime_clock(enum clock_case which)
 			CHECK(clock_test.bells == i + 1 && dvfs.confirmed == sweep[i] && clock_test.counts[i] == 2,
 			    "two clock counts and a confirmed row at step %u", i);
 		}
-		CHECK(!dvfs_blocked && dvfs.policy.locked && dvfs.confirmed == 1 && logged("fallback=1"),
+		CHECK(!dvfs_blocked && dvfs.policy.locked && dvfs.confirmed == 1 && dvfs.epoch.acknowledged == 12 && !dvfs.epoch.failed,
 		    "hard trip locks to a measured floor despite heavy load");
 		*reg(0x0c2630dc) = *reg(0x0c2650c0) = TSENS_VALID | 400;
 		dvfs_ticks += 900000;
 		runtime_clock_tick(650);
-		CHECK(clock_test.bells == 7 && dvfs.confirmed == 1 && canary_whole(), "no rearm on cooling");
+		for (unsigned ms = 700; ms < 10650; ms += 50) runtime_clock_tick(ms);
+		CHECK(dvfs.policy.locked && clock_test.bells == 7 && dvfs.confirmed == 1, "no early release after STOP");
+		runtime_clock_tick(10650);
+		CHECK(!dvfs.policy.locked && dvfs.policy.ceiling == 2 && dvfs.confirmed == 1 && clock_test.bells == 7 &&
+		    canary_whole(), "ten seconds after first cool reading, no automatic boost");
 		return;
 	}
 	if (which == CLOCK_WRAP_BAD) {
@@ -2778,6 +2862,7 @@ runtime_clock(enum clock_case which)
 		cmd_us = 350000;
 		CHECK(alioth_runtime_ring_ok() && dvfs.policy.locked && dvfs.confirmed == 1 && clock_test.bells == 2,
 		    "long ring wait releases the boost");
+		runtime_hard_lock(350);
 		return;
 	}
 	if (which == CLOCK_BAD_BIN) {
@@ -2813,6 +2898,7 @@ runtime_clock(enum clock_case which)
 	if (which == CLOCK_COUNTER_BUSY || which == CLOCK_FLOOR_COUNT) {
 		CHECK(clock_test.bells == 2 && dvfs_blocked && !dvfs.confirmed && dvfs.policy.locked,
 		    "unverifiable fallback cannot run");
+		runtime_hard_lock(250);
 		if (which == CLOCK_COUNTER_BUSY) {
 			CHECK(!clock_test.counts[0] && !clock_test.counts[1] && logged("first=counter-busy") &&
 			    *reg(GCC + GCC_MEASURE_CTL) == MEASURE_RUN, "busy counter untouched");
@@ -2855,6 +2941,7 @@ runtime_clock(enum clock_case which)
 		CHECK(clock_test.counts[1] == (which == CLOCK_NO_FLOOR ? 0u : 2u),
 		    "only measure the floor after an affirmative reply");
 	}
+	if (fault) runtime_hard_lock(400);
 	if (which == CLOCK_NO_FLOOR) {
 		CHECK(dvfs_blocked && !dvfs.confirmed && !dvfs.measured && !hakios_adreno_core_mhz(),
 		    "no claimed floor following a second refusal");
@@ -2866,6 +2953,12 @@ runtime_clock(enum clock_case which)
 	CHECK(!memcmp(&gpu_opp, &boot, sizeof(boot)) && canary_whole(), "startup evidence and HFI bounds intact");
 }
 
+static void dvfs_rearm(void) { runtime_clock(CLOCK_REARM); }
+static void dvfs_rearm_off(void) { runtime_clock(CLOCK_REARM_OFF); }
+static void dvfs_rearm_gpu(void) { runtime_clock(CLOCK_REARM_GPU); }
+static void dvfs_rearm_health(void) { runtime_clock(CLOCK_REARM_HEALTH); }
+static void dvfs_rearm_fence(void) { runtime_clock(CLOCK_REARM_FENCE); }
+static void dvfs_rearm_nack(void) { runtime_clock(CLOCK_REARM_NACK); }
 static void dvfs_recount(void) { runtime_clock(CLOCK_RECOUNT); }
 static void dvfs_recount_wrong(void) { runtime_clock(CLOCK_RECOUNT_WRONG); }
 static void dvfs_no_done(void) { runtime_clock(CLOCK_NO_DONE); }
@@ -3343,6 +3436,12 @@ main(int argc, char **argv)
 		{ "dvfs_bad_bin", dvfs_bad_bin }, { "dvfs_sensor0", dvfs_sensor0 },
 		{ "dvfs_sensor1", dvfs_sensor1 }, { "dvfs_reject", dvfs_reject },
 		{ "dvfs_silent", dvfs_silent }, { "dvfs_echo", dvfs_echo },
+		{ "dvfs_rearm", dvfs_rearm },
+		{ "dvfs_rearm_off", dvfs_rearm_off },
+		{ "dvfs_rearm_gpu", dvfs_rearm_gpu },
+		{ "dvfs_rearm_health", dvfs_rearm_health },
+		{ "dvfs_rearm_fence", dvfs_rearm_fence },
+		{ "dvfs_rearm_nack", dvfs_rearm_nack },
 		{ "dvfs_recount", dvfs_recount },
 		{ "dvfs_recount_wrong", dvfs_recount_wrong },
 		{ "dvfs_no_done", dvfs_no_done },
