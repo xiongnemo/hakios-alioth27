@@ -678,6 +678,16 @@ TEST(astc_repack_scoped_to_probe_or_compositor) {
     CHECK(hm_astc_repack_requested(0x06050002, "astc_probe", "metal_astc_repack=astc_probe"));
 }
 
+TEST(gmem_split_arcfetch_requires_its_own_switch) {
+    const char* on = "metal_gmem_split=ArcFetch";
+    CHECK(hm_split_probe_requested(0x06050002, "ArcFetch", on));
+    CHECK(!hm_split_probe_requested(0x06050002, "backboardd", on));
+    CHECK(!hm_split_probe_requested(0x06030500, "ArcFetch", on));
+    CHECK(!hm_split_probe_requested(0x06050002, "ArcFetch", nullptr));
+    CHECK(!hm_split_probe_requested(0x06050002, "ArcFetch", "metal_gmem_split=1"));
+    CHECK(!hm_split_probe_requested(0x06050002, "ArcFetch", "metal_gmem_split=ArcFetch metal_gmem_split=0"));
+}
+
 TEST(gmem_split_named_compositor_only) {
     const char* on = "metal_gmem_split=backboardd";
     CHECK(hm_gmem_split_requested(0x06050002, "backboardd", on));

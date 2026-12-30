@@ -19,6 +19,18 @@ hm_cover_requested(uint32_t chip, const char *name, const char *args, const char
 	       n == strlen(name) && !memcmp(v, name, n);
 }
 
+/* Only ArcFetch itself can arm the per-command-buffer comparison.
+ * Reading this from ARC_ARGS keeps the pair independent of boot defaults. */
+static inline bool
+hm_split_probe_requested(uint32_t chip, const char *name, const char *own)
+{
+	const char *v;
+	size_t n;
+	return chip == 0x06050002u && name && !strcmp(name, "ArcFetch") && own &&
+		   hm_device_option(own, "metal_gmem_split", &v, &n) && v &&
+		   n == strlen(name) && !memcmp(v, name, n);
+}
+
 /* Match the profiling overhead on ArcFetch's explicit control run too.
  * Never arm a counter just because the system booted with metal_cover=0. */
 static inline bool

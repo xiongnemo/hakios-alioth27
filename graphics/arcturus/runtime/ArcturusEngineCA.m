@@ -3784,7 +3784,7 @@ hm_color_fb_path(const char *arg, const char *name)
 
 static bool hm_gmem_prefix;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
-static bool hm_cover, hm_cover_probe;
+static bool hm_cover, hm_cover_probe, hm_split_probe;
 static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single, hm_gmem_split;
 
 static void
@@ -4689,6 +4689,7 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_prefix = hm_gmem_prefix_requested(chip, name, args,
 		    !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL);
 		const char *coverArgs = !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL;
+		hm_split_probe = hm_split_probe_requested(chip, name, coverArgs);
 		hm_cover = hm_cover_requested(chip, name, args, coverArgs);
 		hm_cover_probe = hm_cover_probe_requested(chip, name, coverArgs, hm_cover);
 		if (hm_cover || hm_cover_probe) hm_print("frP: cover startup active=%u in %s\n", (unsigned)hm_cover, name);
@@ -8229,6 +8230,10 @@ HM_REFUSES_OUT_LOUD
 	}
 }
 
+- (BOOL)arcturusSplitCompressed
+{
+	return hm_split_probe && _texture && arcturus_engine_texture_origin(_texture) == 3;
+}
 - (arcturus_engine_texture *)hakiosTexture
 {
 	if (!_uploadOwner) return _texture;
@@ -9819,6 +9824,18 @@ hm_touch_lat_on(void)
 	char line[1024];
 
 	return arcturus_engine_cb_perf_counters(_cb, line, sizeof(line)) > 0 ? @(line) : nil;
+}
+/* Explicitly scoped to the ArcFetch pixel check, before any commands. */
+- (BOOL)arcturusSplitTrial:(BOOL)enable
+{
+	if (!hm_split_probe || !_cb || hm_pass_merge || hm_fb_path != HM_FB_AUTO) return NO;
+	arcturus_engine_cb_skip_refused(_cb, 0);
+	arcturus_engine_cb_set_gmem_split(_cb, enable);
+	return YES;
+}
+- (BOOL)arcturusSplitResult:(struct arcturus_split_result *)out
+{
+	return hm_split_probe && arcturus_engine_cb_split_result(_cb, out);
 }
 /* (a completed buffer's passes that joined one left open before them: validation/arc-fetch) */
 - (NSUInteger)arcturusMergedPasses { return arcturus_engine_cb_merged_passes(_cb); }

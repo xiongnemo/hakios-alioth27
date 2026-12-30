@@ -774,6 +774,11 @@ void arcturus_engine_cb_counts(arcturus_engine_cb *cb, unsigned *passes, unsigne
 unsigned arcturus_engine_cb_binned_passes(arcturus_engine_cb *cb);
 /* the passes that joined one left open before them (arcturus_engine_cb_set_pass_merge) */
 unsigned arcturus_engine_cb_merged_passes(arcturus_engine_cb *cb);
+/* A single tiled pass in ArcFetch. All positions are draw counts, zero for none. */
+struct arcturus_split_result {
+    unsigned draws, proposed, last, cut, first, rest;
+};
+bool arcturus_engine_cb_split_result(arcturus_engine_cb *cb, struct arcturus_split_result *out);
 /* tiled rendering (render::Options::gmem) for CB's passes from now on, on by default; and of what CB holds, the passes
  * drawn in GMEM and their tiles, and pass I's tiles as profiled (0: in sysmem, -1 past them) */
 void arcturus_engine_cb_set_gmem(arcturus_engine_cb *cb, int on);

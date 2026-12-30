@@ -10196,7 +10196,7 @@ struct SplitRun {
     uint32_t tiles, loads, stores;
 };
 SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false, bool keep = false,
-                      unsigned n = 114, unsigned end = 9, bool masked = false, bool alias = false) {
+                      unsigned n = 114, unsigned end = 9, bool masked = false, bool alias = false, bool rewrite = false) {
     constexpr unsigned W = 1080, H = 2400;
     auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
     auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
@@ -10237,11 +10237,11 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
         plain.moreBlend[0].writeMask = 0;
     }
     for (unsigned i = 0; i < n; ++i) {
-        const bool write = i >= end - 4 && i < end - 1, consume = i == end - 1 || (late && i == 57);
+        const bool write = (i >= end - 4 && i < end - 1) || (rewrite && i == 56), consume = i == end - 1 || (late && i == 57);
         Draw d = wholeDraw(6, W, H);
         Scissor s = i < end ? (partial ? Scissor{163, 721, 327, 108} : Scissor{0,0,W,H})
                             : (i == end ? Scissor{0,0,W,H} : Scissor{(i*31)%980,(i*53)%2300,87,85});
-        if (late && i == 57 && partial) s = {163, 721, 327, 108};
+        if (rewrite && (i == 56 || i == 57)) s = {163, 721, 327, 108};
         d.scissor = s;
         Bindings vs;
         if (alias && i + 1 == n) vs.buffers.push_back({b->buffer().get(), 0});
@@ -10271,6 +10271,14 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
         CHECK_EQ(cb->counts().passes, 2u);
     }
     if (late) CHECK(lines.find("last=57 cut=0 tiles=44+0 gm=1/1!") != std::string::npos);
+    if (on && !alias && !masked && n == 114 && end == 9) {
+        const auto& info = cb->counts();
+        CHECK_EQ(info.splitProposed, 9u);
+        CHECK_EQ(info.splitLast, late ? 58u : 9u);
+        CHECK_EQ(info.splitAt, late ? 0u : 9u);
+        CHECK_EQ(info.splitFirst, partial ? 1u : 44u);
+        CHECK_EQ(info.splitRest, late ? 0u : 10u);
+    }
     return {cb->counts().tiles, after.tileLoads - before.tileLoads, after.tileStores - before.tileStores};
 }
 }
@@ -10303,6 +10311,10 @@ TEST(gmem_split_clip_spill_miss_and_short_tails) {
         CHECK_EQ(wrong.loads, 44u);
         CHECK_EQ(wrong.stores, 44u);
     }
+    Rig updated;
+    auto twice = splitPicture(updated, true, true, true, false, false, 114, 9, false, false, true);
+    CHECK_EQ(twice.tiles, 44u);
+    CHECK_EQ(twice.stores, 44u);
     Rig shortRun, longHead, unsafe;
     CHECK_EQ(splitPicture(unsafe, true, false, true, false, false, 114, 9, false, true).tiles, 44u);
     CHECK_EQ(splitPicture(shortRun, true, false, false, false, false, 48).tiles, 44u);
