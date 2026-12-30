@@ -1317,7 +1317,23 @@ scenario_imx582(void)
 	check_iris();
 	check_connections(true);
 	check_zoom_points(s);
-	CHECK(!s->preview4, "off by default");
+	CHECK(!s->preview4 && !s->ae30, "off by default");
+	CHECK(preview_option("cam=5 cam_ae30=1 cam_isp4=1", "cam_ae30", 2) == 1 &&
+	    preview_option("cam_ae30=2", "cam_ae30", 2) == 2 && !preview_option("cam_ae30=3", "cam_ae30", 2) &&
+	    !preview_option("cam_ae30=1 cam_ae30=2", "cam_ae30", 2) &&
+	    !preview_option("cam_ae30=01", "cam_ae30", 2) && !preview_option("xcam_ae30=1", "cam_ae30", 2),
+	    "cadence needs one exact request");
+	s->ae30 = 1;
+	double before = stream_maximum(s);
+	s->max_fps = 24;
+	CHECK(!preview_cadence(s, true), "client maximum wins");
+	s->max_fps = 30;
+	CHECK(!preview_cadence(s, false) && preview_cadence(s, true) == 1, "leased preview only");
+	s->main_only = false;
+	CHECK(!preview_cadence(s, true), "single rear camera only");
+	s->main_only = true;
+	s->max_fps = before;
+	s->ae30 = 0;
 	s->preview4 = true;
 	CVPixelBufferPoolRef pool = pool_make(1504, 1128, PF_420F);
 	CFDictionaryRef config = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("BufferPool") }, (const void *[]){ pool }, 1, NULL, NULL);

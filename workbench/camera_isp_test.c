@@ -398,6 +398,125 @@ scenario_preview4(void)
 	free(fr.raw);
 }
 
+static void
+scenario_cadence(void)
+{
+	struct isp v;
+	isp_init(&v);
+	struct hakios_camera_frame f = { .exposure_lines = 6068, .gain_unity = 256, .gain = 1920,
+	    .gain_max = 4096, .frame_lines_min = 3054, .frame_lines_max = 65535, .margin = 40,
+	    .frame_lines = 6108, .line_ns = 10907 };
+	struct hakios_camera_command c = {0};
+	struct isp_stats stats = { .mean = {0, 144, 0}, .bright = 260 };
+	CHECK(!isp_ae(&v, &f, &stats, &c), "old dead band unchanged");
+	v.ae30 = 1;
+	CHECK(isp_ae(&v, &f, &stats, &c) && c.a == 3014 && c.b <= 4096 &&
+	    (c.c == 3054 || !c.c), "recover 30 when exposure fits even in the dead band");
+	CHECK(c.b == 3865 && c.c == 3054 && v.pending_digital == 1, "matched exposure at 15.10x, gain %u", c.b);
+	isp_ae_feedback(&v, &f);
+	CHECK(v.asked && !isp_ae(&v, &f, &stats, &c), "do not queue another change while waiting");
+	f.exposure_lines = c.a;
+	f.gain = c.b;
+	isp_ae_feedback(&v, &f);
+	CHECK(v.asked, "frame length has not changed");
+	f.frame_lines = c.c;
+	isp_ae_feedback(&v, &f);
+	CHECK(!v.asked && !isp_ae(&v, &f, &stats, &c), "settled fast");
+	f.exposure_lines = 6068;
+	f.frame_lines = 6108;
+	f.gain = 4096;
+	v.digital = 1.06f;
+	stats.mean[1] = 138;
+	stats.bright = 300;
+	CHECK(!isp_ae(&v, &f, &stats, &c), "mode one cannot gain enough at CAM16 levels");
+	v.ae30 = 2;
+	CHECK(isp_ae(&v, &f, &stats, &c) && c.a == 3014 && c.b == 4096 && c.c == 3054, "fast with a digital allowance");
+	CHECK(v.digital == 1.06f && fabs(v.pending_digital-2.1341) < 0.001, "no digital flash on the long frame");
+	isp_ae_refused(&v);
+	CHECK(!v.asked && !v.pending_digital && v.digital == 1.06f && isp_ae(&v, &f, &stats, &c), "write error allows retry");
+	for (int i = 0; i < 3; ++i) {
+		struct hakios_camera_frame mismatch = f;
+		mismatch.exposure_lines = c.a + (i == 0);
+		mismatch.gain = c.b - (i == 1);
+		mismatch.frame_lines = c.c + (i == 2);
+		isp_ae_feedback(&v, &mismatch);
+		CHECK(v.asked && v.digital == 1.06f && !isp_ae(&v, &mismatch, &stats, &c), "waiting for feedback %d", i);
+	}
+	f.exposure_lines = c.a;
+	f.frame_lines = c.c;
+	f.gain = c.b;
+	isp_ae_feedback(&v, &f);
+	CHECK(!v.asked && !v.pending_digital && fabs(v.digital * f.exposure_lines - 6068*1.06) < 0.001, "same exposure after the change");
+	stats.mean[1] *= 3014./6068;
+	stats.bright *= 3014./6068;
+	CHECK(!isp_ae(&v, &f, &stats, &c), "no chatter at equal brightness");
+	stats.mean[1] = 61;
+	CHECK(!isp_ae(&v, &f, &stats, &c) && v.digital > 2.25 && v.digital < 2.375, "digital-only adjustment in hysteresis band");
+	stats.mean[1] = 22;
+	CHECK(isp_ae(&v, &f, &stats, &c) && c.a == 6068 && c.b == 4096 && c.c == 6108, "back off in the dark");
+	CHECK(v.digital > 2.25 && v.pending_digital > 1 && v.pending_digital < 2.25, "long frame gain is deferred");
+	f.exposure_lines = 6068;
+	f.frame_lines = 6108;
+	isp_ae_feedback(&v, &f);
+	v.digital = 2.64f;
+	stats.mean[1] = 54;
+	CHECK(!isp_ae(&v, &f, &stats, &c) && v.digital == 2.64f, "dark CAM14 frame keeps the slow exposure");
+	v.digital = 1.06f;
+	stats.mean[1] = 138;
+	f.margin = 41;
+	CHECK(!isp_ae(&v, &f, &stats, &c), "do not apply IMX582 policy to another mode");
+	f.margin = 40;
+	/* A state reachable through the ordinary slow branch. Brightening
+	 * by 4% can leave the old programme just above the fast threshold. */
+	f.exposure_lines = 3100;
+	f.frame_lines = 3140;
+	stats.mean[1] = 150;
+	isp_init(&v);
+	CHECK(!isp_ae(&v, &f, &stats, &c), "baseline stays slow within six percent");
+	v.ae30 = 1;
+	CHECK(isp_ae(&v, &f, &stats, &c) && c.c == 3054 && c.a == 3014 && c.b < 4096 &&
+	    v.pending_digital == 1, "at target brightness the sensor has headroom");
+	/* Sweep a range of slow frames under steady illumination. */
+	for (unsigned mode = 1; mode <= 2; ++mode) {
+		for (unsigned extra = 1; extra <= 3054; extra += 31) {
+			isp_init(&v);
+			v.ae30 = mode;
+			f.frame_lines = 3054 + extra;
+			f.exposure_lines = f.frame_lines - f.margin;
+			f.gain = 4096;
+			stats.mean[1] = 0.15 * WHITE;
+			bool made = isp_ae(&v, &f, &stats, &c);
+			CHECK(made == (mode == 2), "gain budget mode %u extra %u", mode, extra);
+			if (made) {
+				double effective = (double)c.a * c.b * v.pending_digital;
+				CHECK(c.c == 3054 && c.a <= 3014 && c.b <= 4096 && v.pending_digital <= 2.25 &&
+				    fabs(effective / (f.exposure_lines * f.gain) - 1) < 0.0003, "fast budget and exposure");
+			}
+		}
+	}
+	/* The old loop also shortens the frame when there is enough light.
+	 * Feed the requested settings back with proportional sensor response. */
+	for (int mode = 0; mode <= 2; mode++) {
+		isp_init(&v);
+		v.ae30 = mode;
+		f.exposure_lines = 6068;
+		f.frame_lines = 6108;
+		f.gain = 4096;
+		for (unsigned i = 0; i < 12; ++i) {
+			isp_ae_feedback(&v, &f);
+			double scale = (double)f.exposure_lines * f.gain / (6068. * 4096.);
+			stats.mean[1] = 350 * scale;
+			stats.bright = 500 * scale;
+			if (!isp_ae(&v, &f, &stats, &c)) break;
+			f.frame_lines = c.c ? c.c : f.frame_lines_min;
+			f.exposure_lines = c.a;
+			f.gain = c.b;
+		}
+		CHECK(f.frame_lines == 3054 && f.exposure_lines <= 3014 && f.gain <= 4096 && v.digital == 1, "bright scene converges %d",mode);
+	}
+
+}
+
 int
 main(int argc, char **argv)
 {
@@ -407,6 +526,7 @@ main(int argc, char **argv)
 		{ "still_in_pieces", scenario_still_in_pieces },
 		{ "no_memory", scenario_no_memory },
 		{ "preview4", scenario_preview4 },
+		{ "cadence", scenario_cadence },
 	};
 
 	if (argc < 2) {

@@ -226,6 +226,26 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	}
 }
 
+/* The sensor takes a grouped exposure request after DONE. A leased frame
+ * can still describe the old exposure for two or more completions. */
+void
+isp_ae_feedback(struct isp *isp, const struct hakios_camera_frame *f)
+{
+	if (isp->pending_digital && isp->asked_lines == f->exposure_lines &&
+	    isp->asked_gain == f->gain && isp->asked_frame_lines == f->frame_lines) {
+		isp->digital = isp->pending_digital;
+		isp->pending_digital = 0;
+		isp->asked = false;
+	}
+}
+
+void
+isp_ae_refused(struct isp *isp)
+{
+	isp->pending_digital = 0;
+	isp->asked = false;
+}
+
 /*
  * Green's mean towards 15 % of white, unless that would put 1 % of the picture into white. The
  * exposure, longest first: the frame's lines at the shortest frame, then gain to 16x, then frames up
@@ -241,7 +261,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
 
-	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain)) {
+	if (isp->pending_digital || (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain))) {
 		return false;                   /* (the last change not in the frames yet) */
 	}
 	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
@@ -250,10 +270,23 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
-	if (ratio > 0.94 && ratio < 1.06) {
-		return false;
+	const bool settled = ratio > 0.94 && ratio < 1.06;
+	const bool trial = (isp->ae30 == 1 || isp->ae30 == 2) && f->frame_lines_min == 3054 &&
+	    f->margin == 40 && f->gain_unity == 256 && f->gain_max == 4096;
+	/* At constant brightness there may still be a shorter exposure with
+	 * the same integrated gain. Mode 1 allows no extra digital gain.
+	 * Mode 2 can trade noise for motion, with hysteresis on the way out. */
+	const double limit = (double)fast * 16;
+	const double budget = isp->ae30 == 2 ? (f->frame_lines == f->frame_lines_min ? 2.375 : 2.25) : 1;
+	if (settled) {
+		if (!trial || f->frame_lines <= f->frame_lines_min) return false;
+		/* Keep brightness if it fits. Just above the threshold, a
+		 * small brightening inside the dead band can also suffice. */
+		want = now <= limit * budget ? now : now * ratio;
+		if (want > limit * budget) return false;
+	} else {
+		want = now * pow(ratio, 0.7);
 	}
-	want = now * pow(ratio, 0.7);
 	if (want <= fast) {
 		lines = want < 4 ? 4 : (uint32_t)want;
 		gain = f->gain_unity;
@@ -265,6 +298,10 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		 * kernel, and the frames' gain would never again be what was asked: the exposure would stop for good)
 		 */
 		gain = gain > f->gain_max ? f->gain_max : gain;
+	} else if (trial && want <= limit * budget) {
+		lines = fast;
+		gain = f->gain_max;
+		digital = want / limit;
 	} else {
 		lines = (uint32_t)(want / 16);
 		lines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;
@@ -278,7 +315,16 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		}
 		gain = (uint32_t)(g * f->gain_unity);
 	}
-	isp->digital = (float)digital;
+	if (trial) {
+		if (!frame_lines) frame_lines = f->frame_lines_min;
+		if (lines == f->exposure_lines && gain == f->gain && frame_lines == f->frame_lines) {
+			isp->digital = (float)digital;
+			return false; /* no sensor write for a software-only correction */
+		}
+		isp->pending_digital = (float)digital;
+	} else {
+		isp->digital = (float)digital;
+	}
 	isp->asked_lines = lines;
 	isp->asked_gain = gain;
 	isp->asked_frame_lines = frame_lines;
