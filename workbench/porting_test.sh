@@ -57,6 +57,8 @@ cp -r "$REPO/arch/arm64/boot" "$R/arch/arm64/"
 # (the iPhone identity with nothing of Apple's in it: the one made from an IPSW is somebody's own)
 python3 "$R/arch/arm64/boot/mkidentity.py" --placeholder > "$R/arch/arm64/boot/identity.h"
 cp -r "$REPO"/drivers/board "$R/drivers/"
+mkdir -p "$R/drivers/iokit"
+cp "$REPO/drivers/iokit/MiniIOShot.h" "$R/drivers/iokit/"
 mkdir -p "$W/kernel/bsd/dev"
 ln -sfn "$R/drivers/board" "$W/kernel/bsd/dev/board"   # (the drivers at their path in the kernel's tree, as the kernel includes them)
 cp -r "$REPO/workbench/fakekernel" "$R/workbench/"

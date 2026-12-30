@@ -467,10 +467,10 @@ ac_begin(struct alioth_cam_power *p, const struct hakios_board *b, bool owner, u
 	if (!ac_power_sensor(p)) goto fail;
 	p->verified = true;
 	p->stage = 4;
-	say("camera: IMX582 mclk0 XO /1 running id=%#06x verified=1\n", (unsigned)p->id);
+	say("camera: IMX582 mclk0 XO /1 running id=0x%04x verified=1\n", (unsigned)p->id);
 	return true;
 fail:
-	say("camera: IMX582 start failed after stage=%u id=%#06x\n", p->stage, (unsigned)p->id);
+	say("camera: IMX582 start failed after stage=%u id=0x%04x\n", p->stage, (unsigned)p->id);
 	(void)alioth_cam_power_off(p);
 	return false;
 }
