@@ -91,12 +91,12 @@ static unsigned mgBlue(unsigned i, unsigned x, enum MgButtonMode mode)
     return mode == MgLoad && i ? 9 + 11*(i-1) : 0;
 }
 
-static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, enum MgButtonMode mode, BOOL expectMerge)
+static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, enum MgButtonMode mode, BOOL expectMerge, BOOL idleAux)
 {
     static const MTLPixelFormat formats[] = {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float};
     static const char *const stages[] = {"mg_flat", "mg_stamp", "mg_button"};
     const BOOL reuse = mode != MgDistinct;
-    const char *name = mode == MgRename ? "buttons-rename" : reuse ? "buttons-reuse" : "buttons";
+    const char *name = idleAux ? "buttons-idle-aux" : mode == MgRename ? "buttons-rename" : reuse ? "buttons-reuse" : "buttons";
     id<MTLCommandQueue> q = [d newCommandQueue];
     id<MTLRenderPipelineState> ps[3] = {};
     id<MTLTexture> big[3] = {}, small[MgButtons] = {};
@@ -110,8 +110,13 @@ static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, enum MgButtonMode
         MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
         p.vertexFunction = [lib newFunctionWithName:@"mg_full"];
         p.fragmentFunction = [lib newFunctionWithName:@(stages[i])];
-        if (!i) p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        else for (unsigned k = 0; k < 3; ++k) {
+        if (!i) {
+            p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            if (idleAux) {
+                p.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+                p.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+            }
+        } else for (unsigned k = 0; k < 3; ++k) {
             p.colorAttachments[k].pixelFormat = formats[k];
             if (k == 2 || (k == 1 && i == 2)) p.colorAttachments[k].writeMask = MTLColorWriteMaskNone;
         }
@@ -148,6 +153,15 @@ static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, enum MgButtonMode
             return NO;
         }
     }
+    // As in the two button traces, bind another attachment at the
+    // producer. This one must retain every byte through all 20 draws.
+    id<MTLTexture> idle = nil;
+    if (idleAux) {
+        t.storageMode = MTLStorageModeShared;
+        if (!(idle = [d newTextureWithDescriptor:t])) return NO;
+        memset(buf.mutableBytes, 0x35, MgS*MgS*8);
+        [idle replaceRegion:MTLRegionMake2D(0,0,MgS,MgS) mipmapLevel:0 withBytes:buf.bytes bytesPerRow:MgS*8];
+    }
     if (mode == MgLoad) {
         memset(buf.mutableBytes, 0, MgS*MgS*8);
         [small[0] replaceRegion:MTLRegionMake2D(0,0,MgS,MgS) mipmapLevel:0 withBytes:buf.bytes bytesPerRow:MgS*8];
@@ -159,6 +173,11 @@ static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, enum MgButtonMode
         id<MTLTexture> source = small[reuse ? 0 : i];
         MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor];
         r.colorAttachments[0].texture = source;
+        if (idle) {
+            r.colorAttachments[1].texture = idle;
+            r.colorAttachments[1].loadAction = MTLLoadActionLoad;
+            r.colorAttachments[1].storeAction = MTLStoreActionStore;
+        }
         r.colorAttachments[0].loadAction = mode == MgLoad ? MTLLoadActionLoad : MTLLoadActionClear;
         r.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
         r.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -231,6 +250,11 @@ static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, enum MgButtonMode
                 report("merge first %s small=%u xy=%u,%u got=%g,%g,%g,%g blue=%u", name, i, x, y,
                     (double)s[0], (double)s[1], (double)s[2], (double)s[3], blue);
         }
+    }
+    if (idle) {
+        memset(buf.mutableBytes, 0xa5, MgS*MgS*8);
+        [idle getBytes:buf.mutableBytes bytesPerRow:MgS*8 fromRegion:MTLRegionMake2D(0,0,MgS,MgS) mipmapLevel:0];
+        for (unsigned i = 0; i < MgS*MgS*8; ++i) auxBad += ((const uint8_t *)buf.bytes)[i] != 0x35;
     }
     report("merge %s pairs=%u d=10 f=5 bad=%u aux_bad_bytes=%u small_bad=%u joined=%u want=%u",
            name, (unsigned)MgButtons, bad, auxBad, smallBad, joined, want);
@@ -396,7 +420,11 @@ static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
     }
     for (enum MgButtonMode mode = MgDistinct; mode < MgModeCount; ++mode) @autoreleasepool {
         const BOOL expectMerge = mode == MgDistinct ? asked : mode == MgRename && rename;
-        if (mgButtonCheck(d, lib, mode, expectMerge)) ++passed;
+        BOOL ok = mgButtonCheck(d, lib, mode, expectMerge, NO);
+        if (ok && mode == MgRename && rename) @autoreleasepool {
+            ok = mgButtonCheck(d, lib, mode, YES, YES);
+        }
+        if (ok) ++passed;
         else report("FAIL merge buttons mode=%u", (unsigned)mode);
     }
     report("%s merge cases=%u/6", passed == 6 ? "PASS" : "FAIL", passed);

@@ -33,11 +33,44 @@ int Gpu::param(uint32_t which, uint64_t* value) {
 
 // Null means proven disjoint. An older kernel or a partial reply is
 // inconclusive, even if the second handle happens to equal the reply tag.
-const char* Bo::checkPages(const Bo& peer) const {
-    if (!sameDevice(peer) || !handle_ || !peer.handle_ || peer.handle_ == kDisjointReply) return "unknown";
+const char* Bo::checkPages(const Bo& peer, bool allowQuery, bool& cached, uint64_t& queryNs) const {
+    if (this == &peer || !sameDevice(peer) || !handle_ || !peer.handle_ || peer.handle_ == kDisjointReply) return "unknown";
+    // The driver's wired pages (including snapshots) are fixed until
+    // close. Writes change the bytes, never the page set. No lock across
+    // IOKit: simultaneous first users may both do the comparison.
+    {
+        std::lock_guard<std::mutex> g(gpu_.pageLock_);
+        auto row = gpu_.pages_.find(instance_);
+        if (row != gpu_.pages_.end()) {
+            auto it = row->second.find(peer.instance_);
+            if (it != row->second.end()) {
+                cached = true;
+                return it->second ? nullptr : "page-alias";
+            }
+        }
+    }
+    if (!allowQuery) return "budget";
     MsmGemInfo i{handle_, kInfoDisjoint, peer.handle_, 0, 0};
-    if (gpu_.transport().call(kGemInfo, &i, sizeof(i)) != 0) return "unproved";
-    return i.value == kDisjointReply ? nullptr : i.value == 0 ? "page-alias" : "unknown";
+    auto& transport = gpu_.transport();
+    const auto begin = transport.nowNs();
+    const int status = transport.call(kGemInfo, &i, sizeof(i));
+    const auto end = transport.nowNs();
+    if (end > begin) queryNs += uint64_t(end - begin);
+    if (status) return "unproved";
+    if (i.value != kDisjointReply && i.value != 0) return "unknown";
+    const bool apart = i.value == kDisjointReply;
+    {
+        std::lock_guard<std::mutex> g(gpu_.pageLock_);
+        // Bound metadata without evicting live proofs. At capacity the
+        // current comparison is still valid in the recording that asked.
+        if (gpu_.pagePairs_ < 16384 && gpu_.pages_[instance_].emplace(peer.instance_, apart).second) {
+            gpu_.pages_[peer.instance_].emplace(instance_, apart);
+            ++gpu_.pagePairs_;
+            linked_.store(true, std::memory_order_relaxed);
+            peer.linked_.store(true, std::memory_order_relaxed);
+        }
+    }
+    return apart ? nullptr : "page-alias";
 }
 
 const char* Bo::surfaceKind() const {
@@ -148,8 +181,10 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
     // A protected surface consists of UBWC flags followed by tiled data.
     // Never request a CPU mapping, even for a layout tag we cannot use.
-    void* cpu = (shotWorker_ || (s.planes & kHakiosScanoutUbwc)) ? nullptr : t_->map(s.handle, s.size);
+    uint64_t mapped = 0;
+    void* cpu = (shotWorker_ || (s.planes & kHakiosScanoutUbwc)) ? nullptr : t_->mapWithLength(s.handle, s.size, &mapped);
     std::unique_ptr<Bo> bo(new Bo(*this, s.handle, s.size, info.value, cpu));
+    bo->cpuSize_ = mapped;
     bo->surfaceId_ = surfaceId;
     bo->protectedScanout_ = (s.planes & kHakiosScanoutUbwc) != 0;
     return bo;
@@ -220,6 +255,19 @@ void Gpu::disown(std::unique_ptr<Bo> bo) {
 Bo::~Bo() { gpu_.release(*this); }
 
 void Gpu::release(Bo& bo) {
+    if (bo.linked_.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> g(pageLock_);
+        auto row = pages_.find(bo.instance_);
+        if (row != pages_.end()) {
+            for (const auto& entry : row->second) {
+                auto peer = pages_.find(entry.first);
+                peer->second.erase(bo.instance_);
+                if (peer->second.empty()) pages_.erase(peer);
+                --pagePairs_;
+            }
+            pages_.erase(row);
+        }
+    }
     if (!bo.owned_) {
         return;
     }

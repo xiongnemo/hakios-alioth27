@@ -41,13 +41,20 @@ public:
         }
     }
 
-    void* map(uint32_t handle, uint64_t) override {
+    void* map(uint32_t handle, uint64_t size) override {
+        uint64_t mapped = 0;
+        return mapWithLength(handle, size, &mapped);
+    }
+
+    void* mapWithLength(uint32_t handle, uint64_t, uint64_t* mapped) override {
+        *mapped = 0;
         mach_vm_address_t address = 0;
         mach_vm_size_t size = 0;
         // as the driver made the memory: write-combined, the way Linux hands it to freedreno
         if (IOConnectMapMemory64(c_, handle, mach_task_self(), &address, &size, kIOMapAnywhere) != KERN_SUCCESS) {
             return nullptr;
         }
+        *mapped = size;
         return reinterpret_cast<void*>(uintptr_t(address));
     }
 

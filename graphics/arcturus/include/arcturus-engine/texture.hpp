@@ -257,6 +257,9 @@ public:
     // For a newly made private target, before handing it to a caller. A
     // successful preparation permanently removes the BO's CPU mapping.
     bool prepareRename();
+    // Factory provenance is diagnostic only. No tag can make a BO eligible.
+    void maskOrigin(const char* why) { maskOrigin_ = why; }
+    const char* maskExclusion() const;
     bool renameable() const;
     void excludeRename();
     static bool scanoutLayoutV1();  // Actual FDL geometry, before any display surface can be allocated.
@@ -410,6 +413,7 @@ private:
     std::shared_ptr<XrStorage> xr_;
     bool xrRows(bool upload, unsigned x, unsigned y, unsigned w, unsigned h, void* data, uint64_t stride, std::string* why) const;
     std::shared_ptr<Buffer> buffer_;
+    const char* maskOrigin_ = nullptr;
     TextureDesc desc_;
     const FormatInfo* info_;
     uint64_t pitch_;

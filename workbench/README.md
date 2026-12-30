@@ -756,3 +756,13 @@ remain unknown. Times are ceilings assuming free passes, never additive
 across switches. Use --json for pass IDs. Exit 1 means zero candidates
 for --require, 2 bad data,
 3 missing coverage. A candidate is no guarantee of a change or a win.
+
+### Glass button passes on A650
+
+The `merge_swm_aux` case in `graphics/arcturus/validation/render_test.cpp`
+uses the two recorded sequences of twenty masks and rejects auxiliary writes,
+clears and multi-draw producers. `merge_surface_cpu_span` checks actual CPU
+extent, overlap and the independent page proof. `merge_page_generations` and
+`merge_page_budget` check proof reuse, failed comparisons and recycled handles.
+Run the A650 host suite with Mesa enabled. The device pixel check for the
+named rename trial includes the unused auxiliary attachment.

@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -128,6 +129,13 @@ public:
     virtual int call(uint32_t request, void* data, size_t size) = 0;
     // the buffer's memory in this process (the driver's client memory of the type that is the handle); nullptr if not
     virtual void* map(uint32_t handle, uint64_t size) = 0;
+    // IOSurface GPU padding can extend beyond the CPU mapping. Transports
+    // that map only the backing descriptor report its actual extent here.
+    virtual void* mapWithLength(uint32_t handle, uint64_t size, uint64_t* mapped) {
+        void* address = map(handle, size);
+        *mapped = address ? size : 0;
+        return address;
+    }
     virtual void unmap(uint32_t handle, void* address) = 0;
     // A transport that cannot confirm removal must leave the mapping alone.
     virtual bool unmapChecked(uint32_t, void*) { return false; }
@@ -157,11 +165,12 @@ public:
     uint64_t size() const { return size_; }
     uint64_t gpuAddress() const { return iova_; }
     void* cpu() const { return cpu_.load(std::memory_order_acquire); }      // write-combined: write it in order, read it rarely
+    uint64_t cpuSize() const { return cpuSize_; }  // only meaningful with a live cpu() mapping
     bool sameDevice(const Bo& other) const { return &gpu_ == &other.gpu_; }
     bool readOnlyHost() const { return host_ && (flags_ & kBoGpuReadOnly); }
     uint32_t surfaceId() const { return surfaceId_; }
     uint64_t instance() const { return instance_; }
-    const char* checkPages(const Bo& peer) const;
+    const char* checkPages(const Bo& peer, bool allowQuery, bool& cached, uint64_t& queryNs) const;
     const char* surfaceKind() const;
     bool protectedScanout() const { return protectedScanout_; }
     bool host() const { return host_; }     // the caller's own, ordinary memory (Gpu::hostBo)
@@ -185,11 +194,13 @@ private:
     uint64_t size_;
     uint64_t iova_;
     std::atomic<void*> cpu_;
+    uint64_t cpuSize_ = size_;
     uint32_t flags_ = 0;
     // Handles, pool slots and object addresses can be recycled. A proof expires
     // with either wrapper, including on a new import at the same GPU address.
     inline static std::atomic<uint64_t> nextInstance_{1};
     const uint64_t instance_ = nextInstance_.fetch_add(1, std::memory_order_relaxed);
+    mutable std::atomic<bool> linked_{false};
     uint32_t surfaceId_ = 0;
     bool protectedScanout_ = false;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown / pooled)
@@ -311,6 +322,11 @@ private:
         uint64_t iova;
         void* cpu;
     };
+    // Per connection. Both halves disappear before either GEM can be
+    // recycled. Neither handles, mappings nor IOSurface IDs are generations.
+    std::mutex pageLock_;
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, bool>> pages_;
+    size_t pagePairs_ = 0;
     std::mutex queuesLock_;
     std::condition_variable queuesGone_;
     uint32_t queues_ = 0;   // (under queuesLock_) QueueHolds alive
