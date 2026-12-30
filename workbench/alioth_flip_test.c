@@ -23,6 +23,50 @@ static const struct hakios_board k40 = {
 };
 
 static void
+test_phase(void)
+{
+	struct fb_phase p = {0};
+	assert(!fb_phase_start(&p, 0, true, 8244));
+	assert(!fb_phase_start(&p, 1, false, 8244));
+	assert(!fb_phase_start(&p, 1, true, 16666));
+	assert(fb_phase_start(&p, 1, true, 8244));
+	assert(fb_phase_next(&p, 500, 0) == 8744);
+	uint64_t last = 0, next = 0;
+	for (unsigned i = 0; i < 512; ++i) {
+		uint64_t ideal = 1000000ull + i * 8244;
+		uint64_t at = ideal + (i % 2 ? 100 : -100);
+		uint32_t frame = 0xffffff80u + i;
+		if (i == 220) {
+			assert(!fb_phase_latch(&p, at, frame, 2400));
+			assert(next > at && next < at + 600);
+		} else {
+			assert(fb_phase_latch(&p, at, frame, 32));
+			assert(!fb_phase_latch(&p, at + 1, frame, 32));
+		}
+		uint64_t when = fb_phase_next(&p, at, last);
+		assert(when >= ideal + 200 && when <= ideal + 500 && when > at);
+		if (last) assert(when - last >= 8000 && when - last <= 8500);
+		assert(fb_phase_next(&p, at + 1, when) == when + p.period);
+		next = fb_phase_next(&p, when + 40, when);
+		assert(next > ideal + 8244 && next < ideal + 8244 + 600);
+		last = when;
+	}
+	assert(last < 1000000ull + 511 * 8333);
+	assert(p.period >= 8237 && p.period <= 8251);
+	assert(fb_phase_next(&p, last + 10000000, last) > last + 10000000);
+	assert(fb_phase_latch(&p, last + 11000000, 12, 38));
+	assert(fb_phase_next(&p, last + 11000000, last) == last + 11000350);
+	assert(!fb_phase_latch(&p, last + 11000050, 13, 10));
+	assert(!fb_phase_latch(&p, last + 11008244, 13, 0));
+	assert(fb_info_ready(true, true, true, false, 1));
+	assert(!fb_info_ready(true, true, false, false, 1));
+	assert(!fb_info_ready(true, true, true, true, 1));
+	assert(!fb_info_ready(true, true, true, false, 2));
+	assert(!fb_info_ready(false, true, true, false, 1));
+	assert(!fb_info_ready(true, false, true, false, 1));
+}
+
+static void
 test_route(void)
 {
 	struct fb_flush f;
@@ -876,6 +920,7 @@ main(void)
 	test_ubwc_first_frame();
 	test_ubwc_slot();
 	test_ubwc_flip();
+	test_phase();
 	test_color_requests();
 	test_swap_wait();
 	test_rotation();

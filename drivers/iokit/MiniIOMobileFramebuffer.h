@@ -5,6 +5,67 @@
 #ifndef HAKIOS_MINI_IO_MOBILE_FRAMEBUFFER_H
 #define HAKIOS_MINI_IO_MOBILE_FRAMEBUFFER_H
 
+/* Microseconds of uptime. Only confirmed flips near the start of a scan
+ * can discipline the clock. Line 2400 can stand still for over 1 ms. */
+#define FB_PHASE_DELAY_US 350
+struct fb_phase {
+	uint64_t anchor, base;
+	uint32_t frame, first, period;
+};
+
+static inline bool
+fb_phase_start(struct fb_phase *p, uint32_t mode, bool fast, uint32_t measured)
+{
+	if (mode != 1 || !fast || measured < 8000 || measured > 8500) return false;
+	p->period = measured;
+	return true;
+}
+
+static inline bool
+fb_phase_latch(struct fb_phase *p, uint64_t at, uint32_t frame, uint32_t line)
+{
+	if (!p->period || !at || line == 0 || line > 128) return false;
+	const uint32_t elapsed = frame - p->frame; /* includes wrap */
+	if (!p->anchor || at > p->anchor + 64ull * p->period) {
+		p->first = frame;
+		p->base = at;
+	} else {
+		if (!elapsed || elapsed > 65 || at <= p->anchor) return false;
+		const uint64_t expected = p->anchor + (uint64_t)elapsed * p->period;
+		if (at + 1000 < expected || at > expected + 1000) return false;
+		/* Use hardware frames, not the number of submitted swaps. */
+		const uint32_t frames = frame - p->first;
+		if (frames >= 32) {
+			const uint64_t us = (at - p->base + frames / 2) / frames;
+			if (us >= 8000 && us <= 8500) p->period = (uint32_t)us;
+			p->first = frame;
+			p->base = at;
+		}
+	}
+	p->anchor = at;
+	p->frame = frame;
+	return true;
+}
+
+static inline uint64_t
+fb_phase_next(const struct fb_phase *p, uint64_t now, uint64_t last)
+{
+	const uint32_t period = p->period;
+	if (!period) return 0;
+	if (!p->anchor) return last && last + period > now ? last + period : now + period;
+	uint64_t next = p->anchor + FB_PHASE_DELAY_US;
+	uint64_t earliest = now + 1;
+	if (last && earliest < last + period / 2) earliest = last + period / 2;
+	if (next < earliest) next += ((earliest - next + period - 1) / period) * period;
+	return next;
+}
+
+static inline bool
+fb_info_ready(bool registered, bool callback, bool port, bool closed, uint64_t mask)
+{
+	return registered && callback && port && !closed && (mask & 1);
+}
+
 /* A short diagnostic on the verified 120 Hz path. Bound both the time
  * and each source of messages, even for a client spinning in SwapWait. */
 static inline bool
