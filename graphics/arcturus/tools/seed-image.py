@@ -86,13 +86,16 @@ def publish(staging, target, args, rev, engine, generation):
     old = recipe['generation']
     out = staging/CACHE
     facts = entries(out,generation)
-    checked = set()
+    checked, left = set(), 0
     for key,(row,parts) in recipe['entries'].items():
         require(R['NAME'].fullmatch(key) and key.startswith(old+'-'), 'source generation')
         spans = [(R['source'](args,lib), off, size) for lib,off,size,*_ in parts]
         name = R['run'](args.host,'key',stdin=R['encode'](row,spans)).strip()
+        if name not in facts['files'] and left < args.leave:
+            left += 1   # (compiled otherwise than the capture has it: not in the seed, the phone compiles it)
+            continue
         require(name in facts['files'] and name not in checked, 'missing or duplicate destination')
-        require((out/name).read_bytes() == (args.reference/key).read_bytes(), 'unverified entry')
+        require(R['without']((out/name).read_bytes(), key, args.inserted) == (args.reference/key).read_bytes(), 'unverified entry')
         checked.add(name)
     require(checked == facts['files'].keys(), 'unexpected entry')
     manifest = dict(format=1, revision=rev, engine_sha256=digest(engine),
@@ -132,7 +135,7 @@ def make(a, tmp, target, rev, engine):
           (stats['reference'],stats['captured'],stats.get('missing_source',0)),flush=True)
     staging = tmp/'seed'
     args = argparse.Namespace(host=[host],root=a.root,recipe=request,reference=ref,
-                              private_air=True,out=staging/CACHE,report=None,candidates=False)
+                              private_air=True,out=staging/CACHE,report=None,candidates=False,inserted=a.inserted,leave=a.leave)
     require(not R['replay'](args,a.generation), 'target recompile diverged')
     return publish(staging,target,args,rev,engine,a.generation)
 
@@ -147,6 +150,10 @@ def main():
     parser.add_argument('--root',type=Path,help='extracted system root')
     parser.add_argument('--libraries',type=Path,help='local library catalogue')
     parser.add_argument('--from-engine',help='explicit source SHA for full recompilation across builds')
+    parser.add_argument('--inserted',type=R['span'],metavar='AT:SIZE',
+                        help='bytes a graphics entry has now and the capture had not; every other byte must still agree')
+    parser.add_argument('--leave',type=int,default=0,metavar='N',
+                        help='at most N entries that compile otherwise than the capture has them are left out')
     parser.add_argument('--log',choices=['run.log','run.clean.log'],default='run.clean.log')
     parser.add_argument('--check',action='store_true',help='only verify the existing seed and target')
     a = parser.parse_args()

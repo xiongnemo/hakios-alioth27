@@ -3792,6 +3792,8 @@ hm_gmem_heavy_completed(unsigned peak, unsigned draws, unsigned fetches, unsigne
 {
 	static unsigned total;
 	const unsigned n = __atomic_add_fetch(&total, 1, __ATOMIC_RELAXED);
+	/* (in the hand there are some twenty a second, and each line is processor time: the first ones, then one in 1024) */
+	if (n > 64 && n % 1024 != 0) return;
 	hm_print("gmem-heavy: completed n=%u %s peak=%u draws=%u fetch=%u tiles=%u\n",
 	    n, hm_gmem_native ? "1080x2400" : "828x1792", peak, draws, fetches, tiles);
 }

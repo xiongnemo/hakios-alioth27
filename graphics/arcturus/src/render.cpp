@@ -5012,7 +5012,20 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             open_->area[1] = std::min(open_->area[1], a[1]);
             open_->area[2] = std::max(open_->area[2], a[2]);
             open_->area[3] = std::max(open_->area[3], a[3]);
-            open_->covered += rect.known ? rect.pixels : uint64_t(a[2] - a[0] + 1) * (a[3] - a[1] + 1);
+            // (what the draw covers, not its scissor, where that can be read: CoreAnimation draws a bar of 363 x 7 under a
+            // scissor of the whole screen, and passes of a few such went to tiles for layers they do not have, a load and a
+            // store of the screen each. The vertices may change until the commit: a guess is enough for the choice)
+            uint64_t area = rect.known ? rect.pixels : uint64_t(a[2] - a[0] + 1) * (a[3] - a[1] + 1);
+            if (!rect.known && cover_ && a6xx::kChipId == 0x06050002u && open_->draws < 16 && !render::tileWaits) {
+                CoverGeometry g;
+                cover::probing = true;
+                if (cover::describe(program, pass, d, *vsb, uses_, true, &g)) {
+                    const cover::Rect r = cover::measure(g);
+                    if (r.known) area = std::min(area, r.pixels * (d.vertexCount / 6));
+                }
+                cover::probing = false;
+            }
+            open_->covered += area;
         }
         open_->written |= render::drawnAttachments(program, pass) & ~open_->plan.dead;   // (a dead one's writes dropped)
         for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {

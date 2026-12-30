@@ -295,11 +295,30 @@ def recover(args, generation):
     return len(manifest['entries']) != len(files)
 
 
-def compare(old, new, key):
-    if old == new:
+def without(data, key, inserted):
+    """DATA less the bytes a later engine's Stage has and the reference's had not (AT, SIZE): a graphics entry's alone."""
+    if not inserted or '-fold-' in key or key.endswith('.kernel'):
+        return data
+    at, size = inserted
+    return data[:at] + data[at+size:]
+
+
+def span(text):
+    at, size = (int(x) for x in text.split(':'))
+    require(0 < at and 0 < size <= 64, 'inserted span')
+    return at, size
+
+
+def compare(old, new, key, inserted=None):
+    if old == without(new, key, inserted):
         return 'identical'
     if '-fold-' in key:
         return 'fold_diff'
+    if os.environ.get('SEED_DIFF'):   # (sizes and places alone: nothing of a shader is printed)
+        p = next((i for i,(x,y) in enumerate(zip(old,new)) if x != y), min(len(old),len(new)))
+        q = next((i for i,(x,y) in enumerate(zip(old[::-1],new[::-1])) if x != y), min(len(old),len(new)))
+        spots = [i for i in range(min(len(old),len(new)) & ~3) if old[i] != new[i]][:12]
+        print('differs: %s old=%d new=%d same_front=%d same_back=%d first_spots=%s' % (key.rsplit('.',1)[-1],len(old),len(new),p,q,spots), file=sys.stderr)
     header = 1064 if key.endswith('.kernel') else 1664
 
     def pieces(data):
@@ -352,7 +371,7 @@ def replay(args, generation):
                 category = 'unverified'
                 if args.reference:
                     old = local(args.reference.resolve(), key)
-                    category = compare(old.read_bytes(), new.read_bytes(), key)
+                    category = compare(old.read_bytes(), new.read_bytes(), key, getattr(args, 'inserted', None))
                 stats[category] += 1
                 results[key] = category
                 if category == 'identical' or (not args.reference and args.candidates):
@@ -365,7 +384,7 @@ def replay(args, generation):
                 json.dump(results, report, sort_keys=True, indent=1)
         target.rename(args.out)
     print(json.dumps(stats, sort_keys=True))
-    return stats['identical'] != len(results)
+    return len(results)-stats['identical'] > getattr(args, 'leave', 0)
 
 
 def main():

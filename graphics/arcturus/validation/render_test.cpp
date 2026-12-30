@@ -8046,6 +8046,48 @@ TEST(full_layers_go_to_tiles_after_light_passes_at_their_place) {
     }
 }
 
+namespace {
+void coverQuad(float* v, float x1, float y1);
+Program coverProgram();
+}
+// ...and by what the draws cover, not by their scissors, where metal_cover reads the rectangles: eight bars under a scissor
+// of the whole target are no layers.
+TEST(small_rectangles_under_a_whole_scissor_are_no_layers) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (bool whole : {true, false}) for (bool cover : {true, false}) {
+        Rig r;
+        auto t = target(r, 1080, 2400, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kLoad;
+        a.store = StoreAction::kStore;
+        std::string why;
+        auto data = newBuffer(*r.gpu, 4096, &why);
+        coverQuad(static_cast<float*>(data->contents()), whole ? 1.f : -.9f, whole ? 1.f : -.9f);
+        Bindings b;
+        b.buffers = {{data.get(), 0}};
+        render::tileWaits = false;
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(32);
+            cb->setGmemTuned(true);
+            cb->setGmemOff(0x04000200u);
+            cb->setGmemNative(true);
+            cb->setCover(cover);
+            Program p = coverProgram();
+            p.blend.enabled = true;   // (nothing is left out)
+            p.blend.dstRgb = 1;
+            for (unsigned i = 0; i < 8; ++i) CHECK(cb->draw(p, a, wholeDraw(6, 1080, 2400), b, {}));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, whole || !cover ? 1u : 0u);
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        render::tileWaits = true;
+    }
+}
+
 // (setPassMerge) a large pass in tiles, a small one elsewhere, and the first one's attachments again: two passes, not three,
 // the small one's words before the tiles', also where the rest of the large one reads what the small one drew. It stays three where the small one reads what the large one draws, draws what the
 // large one read, or draws into the same memory, where a copy stands between them, and with merging off.
