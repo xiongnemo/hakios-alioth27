@@ -6117,16 +6117,23 @@ void CommandBuffer::closePass(bool flushCache) {
             render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
                                open_->clears, open_->clearWords, vsc, resolving, loads);
         }
+        if (gmemSplit_) {
+            counts_.splitProposed = s.cut;
+            counts_.splitLast = s.watch ? s.last : 0;
+            counts_.splitAt = split ? s.cut : 0;
+            counts_.splitFirst = start.tiles();
+            counts_.splitRest = split ? rest.tiles() : 0;
+        }
         if (gmemSplit_ && cost_ && open_->tuneIdx < kMaxProfiled && open_->draws >= 96 && plan.tiles() == 44) {
             auto& m = cost_->passes[open_->tuneIdx];
             m.splitReason = split ? "split" : s.veto ? s.veto : !s.watch ? "layout" :
                 open_->goesOn || open_->missed || open_->wroteSsbo || open_->bufferStores ? "unsafe" :
                 s.cut && s.last != s.cut ? "late" : !s.last || s.last > 16 ? "shape" :
                 !s.cut ? "hint" : "history-or-plan";
-            m.splitLast = s.watch ? s.last : 0;
-            m.splitAt = split ? s.cut : 0;
-            m.splitFirst = start.tiles();
-            m.splitRest = split ? rest.tiles() : 0;
+            m.splitLast = counts_.splitLast;
+            m.splitAt = counts_.splitAt;
+            m.splitFirst = counts_.splitFirst;
+            m.splitRest = counts_.splitRest;
             m.tileStore = store;
         }
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {

@@ -1933,6 +1933,17 @@ unsigned arcturus_engine_cb_binned_passes(arcturus_engine_cb* cb) {
     return cb->cb->counts().binnedPasses;
 }
 
+bool arcturus_engine_cb_split_result(arcturus_engine_cb* cb, arcturus_split_result* out) {
+    if (!cb || !out) return false;
+    syncOne(cb);
+    const auto& n = cb->cb->counts();
+    *out = {n.draws, n.splitProposed, n.splitLast, n.splitAt,
+            n.splitAt ? n.splitFirst : n.tiles, n.splitRest};
+    return cb->cb->status() == CommandBuffer::kCompleted && !cb->cb->skipped() &&
+           n.passes == n.gmemPasses && n.gmemPasses == (n.splitAt ? 2u : 1u) &&
+           n.tiles == out->first + out->rest;
+}
+
 unsigned arcturus_engine_cb_merged_passes(arcturus_engine_cb* cb) {
     syncOne(cb);
     return cb->cb->counts().mergedPasses;

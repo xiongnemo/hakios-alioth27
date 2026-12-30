@@ -379,3 +379,30 @@ exit 0 in each process. Only the enabled opaque case may report three
 omitted draws. In GMEM this should also skip the load. System memory has no tile load. Check the engine counters independently.
 A clean image alone cannot prove the optimisation ran. Treat any mismatch
 with the feature off as a baseline failure.
+
+## Native split comparison
+
+Run `ArcFetch --split-check` with automatic GMEM and UBWC enabled. With no
+explicit arguments the program sets `ARC_ARGS=metal_gmem_split=ArcFetch`
+before asking Metal for a device. The equivalent explicit invocation is
+`ArcFetch --split-check --args metal_gmem_split=ArcFetch`. Do not force
+`metal_fb=gmem:ArcFetch`, which bypasses the normal 32-draw threshold.
+Keep merge and the other tile experiments off for this process.
+
+Each arm starts with a fresh queue. Both draw 114 times to a native
+BGRA8 target with two memoryless auxiliary attachments. The test reads
+every pixel through an explicit blit into a shared texture. It checks the
+actual compressed layout, compares the two arms, and checks a separate
+integer reference even if both arms agree. Linear and private UBWC must
+each pass all five cases. The control must run one 44-tile grid.
+
+| Case | proposed | last | splitAt | tiles |
+| --- | ---: | ---: | ---: | --- |
+| exact, blend-fetch | 9 | 9 | 9 | 44+10 |
+| clip | 9 | 9 | 9 | 1+10 |
+| late-read, late-write-read | 9 | 58 | 0 | 44+0 |
+
+Here `last` counts draws up to and including the final auxiliary use.
+The two late cases must propose a boundary and then cancel it. A missing
+proposal fails even with identical pixels. Require `route=1 diff=0 bad=0`
+on all ten lines, `PASS split 10/10` and exit 0.

@@ -670,6 +670,11 @@ Only a device can measure the resulting GPU cost.
 
 ### A650 auxiliary attachment split
 
+The device companion in `graphics/arcturus/runtime/validation/arc-fetch/split_check.h`
+runs as `ArcFetch --split-check`. Require ten passes including the
+late-use vetoes. Rebuild both ArcFetch and the plug-in. See the ArcFetch
+README for the expected tile counts.
+
 Run `gmem_split_` in the A650 host suite. The cases in
 `graphics/arcturus/validation/render_test.cpp` compare tiled output
 against a linear row model for a full prefix, offset scissors and a

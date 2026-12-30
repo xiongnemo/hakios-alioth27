@@ -237,6 +237,8 @@ public:
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
     struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0;
+                    // Last tiled pass, for the single-pass device pixel check.
+                    uint32_t splitProposed = 0, splitLast = 0, splitAt = 0, splitFirst = 0, splitRest = 0;
                     uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0, coverLoads = 0; };   // rectangles examined, known, full, draws and load events omitted
    // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     const Counts& counts() const { return counts_; }
