@@ -75,6 +75,17 @@ class Repository(unittest.TestCase):
         for policy in ('`backboardd`', '`=NAME`', '`=0`', '`=1`', '`metal_gmem_off`', '`metal_merge`'):
             self.assertIn(policy, section)
 
+    def test_camera_options_survive_regeneration_without_kernel_reads(self):
+        # Neither --check nor a comparison to the checked-in file catches a deletion
+        # from both the generator and the reference. These are read in user space.
+        section = bootargs.render({}).split('## Single rear camera (user space)', 1)[1].split('## ', 1)[0]
+        for name, default in (('cam_noprimary', 'on'), ('cam_noover', 'off'),
+                              ('cam_preview_trace', 'off'), ('cam_zoom', 'off')):
+            row = f'| `{name}=1` | {default} |'
+            self.assertEqual(section.count(row), 1, name)
+        for option in ('`cam_noprimary=0`', '`cam_zoom=2`'):
+            self.assertIn(option, section)
+
     def test_alioth_automatic_scanout_and_manual_switches(self):
         arg = bootargs.collect()['iokit/Kernel/MiniIOMobileFramebuffer.cpp']['fb_ubwc']
         for policy in ('fb_ubwc=0', 'omitted', '=1', '=2', '60 Hz', 'verified 120 Hz', 'four direct slots', 'matching loader and engine'):

@@ -202,10 +202,14 @@ def render(found):
     out += [
         '## Single rear camera (user space)',
         '',
-        '`cam_noprimary=1` is the default on the live IMX582. Use `cam_noprimary=0` to keep the original preview setting.',
-        '`cam_noover=1` pairs that override with disabled spatial over-capture. `cam_preview_trace=1` logs bounded pipeline counters.',
-        '`cam_zoom=1` pairs full-frame rear photos with a centered 2x digital crop. `cam_zoom=2` only traces the native zoom points.',
-        'All three additional options are off by default.',
+        'These settings apply to the live IMX582. They do not start the sensor.',
+        '',
+        '| Argument | Default | Effect |',
+        '| --- | --- | --- |',
+        '| `cam_noprimary=1` | on | Disable primary capture rectangle changes. Use `cam_noprimary=0` to keep the original preview settings. |',
+        '| `cam_noover=1` | off | Disable spatial over-capture at the source only when the preview sink override is active. |',
+        '| `cam_preview_trace=1` | off | Log a bounded sample of preview rectangle and fence requests. |',
+        '| `cam_zoom=1` | off | In rear Photo mode show 1x full frame and 2x centered digital crop on supported dials. Use `cam_zoom=2` to trace the original zoom points without changing them. |',
         '']
     by_area = {}
     for file, names in found.items():
