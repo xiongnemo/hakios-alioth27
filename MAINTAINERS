@@ -21,6 +21,8 @@ F:	include/board/apfs_check.h
 F:	include/board/sparse.h
 F:	include/board/virtio_blk.h
 T:	workbench/apfs_image_test.sh
+T:	workbench/apfs_commit_test.sh
+T:	workbench/apfs_commit_test.c (run by workbench/apfs_commit_test.sh)
 T:	workbench/apfs_sync_test.sh
 T:	darwin/userland/io_top.c (optional: what each process has written, with IO_TOP=1)
 T:	tools/apfs/test_dsu_template.py
