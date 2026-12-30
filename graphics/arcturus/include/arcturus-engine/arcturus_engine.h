@@ -306,6 +306,10 @@ uint64_t arcturus_engine_sampler_resource_id(arcturus_engine_sampler *sampler);
 void arcturus_engine_texture_free(arcturus_engine_texture *texture);
 /* TEXTURE's memory is the GPU's alone (MTLStorageModePrivate or Memoryless): no processor reads or writes it, so what a
  * pass leaves undefined in it (a pass in tiles that does not store it) is not loaded by the next (Buffer::setGpuOnly) */
+/* Unpublished standalone private textures ONLY. Successful preparation
+ * relinquishes the CPU mapping permanently, including for views. */
+bool arcturus_engine_texture_prepare_rename(arcturus_engine_texture *texture);
+void arcturus_engine_texture_exclude_rename(arcturus_engine_texture *texture);
 void arcturus_engine_texture_set_gpu_only(arcturus_engine_texture *texture, int on);
 void *arcturus_engine_texture_contents(arcturus_engine_texture *texture);        /* the GPU's rows, write-combined */
 uint64_t arcturus_engine_texture_bytes_per_row(arcturus_engine_texture *texture); /* the GPU's pitch (MTLTexture.bufferBytesPerRow) */
@@ -781,6 +785,7 @@ unsigned arcturus_engine_cb_merged_passes(arcturus_engine_cb *cb);
 typedef struct arcturus_merge_stats {
     uint32_t boundaries, sys, dual, promoted, joined;
     uint32_t war, raw, waw, side, action, blocked, aux1, aux2, other, ssbo;
+    uint32_t renamed, ineligible, untracked, external, declined, pool;
 } arcturus_merge_stats;
 bool arcturus_engine_cb_merge_stats(arcturus_engine_cb *cb, arcturus_merge_stats *out);
 /* A single tiled pass in ArcFetch. All positions are draw counts, zero for none. */
@@ -814,6 +819,7 @@ void arcturus_engine_cb_set_gmem_split(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb *cb, int on);
 /* 1: a pass in tiles left open while passes that do not meet it are recorded, so that the next pass into the same
  * attachments joins it (CommandBuffer::setPassMerge) */
+void arcturus_engine_cb_set_merge_rename(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_pass_merge(arcturus_engine_cb *cb, int on);
 /* Independent 30-bin shape trial. Counts bound draw/bin intersections before visibility culling. */
 void arcturus_engine_cb_set_gmem_scroll(arcturus_engine_cb *cb, int on);

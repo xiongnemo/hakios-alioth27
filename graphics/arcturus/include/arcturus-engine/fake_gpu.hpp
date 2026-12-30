@@ -204,6 +204,7 @@ public:
     int call(uint32_t request, void* data, size_t size) override;
     void* map(uint32_t handle, uint64_t size) override;
     void unmap(uint32_t handle, void* address) override;
+    bool unmapChecked(uint32_t handle, void* address) override;
     int64_t nowNs() override;
 
     Stats stats();
@@ -269,6 +270,7 @@ private:
         // one into the other, and only forget() brings back what the GPU wrote
         uint8_t* host = nullptr;
         uint64_t hostBytes = 0;
+        uint32_t mappings = 0;
     };
     struct Job {
         uint32_t fence;

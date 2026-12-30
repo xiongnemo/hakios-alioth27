@@ -172,9 +172,21 @@ std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error, bool a
     return bo;
 }
 
+bool Bo::unmapForRename() {
+    void* const address = cpu();
+    if (!address || !owned_ || !counted_ || !poolable_ || host_ || protectedScanout_ ||
+        gpu_.shotWorker() || writers() || size_ > (2u << 20)) return false;
+    // A renamed allocation retains its GEM handle and IOVA until release.
+    // Even an uncertain unmap must never feed the mapped allocation pool.
+    poolable_ = false;
+    if (!gpu_.transport().unmapChecked(handle_, address)) return false;
+    cpu_.store(nullptr, std::memory_order_release);
+    return true;
+}
+
 void Gpu::disown(Bo& bo) {
-    if (bo.cpu_ != nullptr) {
-        if (!bo.host_) t_->unmap(bo.handle_, bo.cpu_);
+    if (void* address = bo.cpu()) {
+        if (!bo.host_) t_->unmap(bo.handle_, address);
         bo.cpu_ = nullptr;
     }
     bo.owned_ = false;
@@ -201,12 +213,12 @@ void Gpu::release(Bo& bo) {
     constexpr uint64_t kMaxPoolBytes = 128ull << 20;
     constexpr uint64_t kMaxPoolEntry = 16ull << 20;
     constexpr size_t kMaxPoolCount = 256;
-    if (poolEnabled_ && bo.poolable_ && bo.size_ <= kMaxPoolEntry) {
+    if (poolEnabled_ && bo.poolable_ && bo.cpu() && bo.size_ <= kMaxPoolEntry) {
         std::vector<PooledBo> evict;
         {
             std::lock_guard<std::mutex> g(poolLock_);
             if (!closing_ && !paused_) {
-                pool_.push_back(PooledBo{bo.handle_, bo.flags_, bo.size_, bo.iova_, bo.cpu_});
+                pool_.push_back(PooledBo{bo.handle_, bo.flags_, bo.size_, bo.iova_, bo.cpu()});
                 poolBytes_ += bo.size_;
                 bo.owned_ = false;
                 while ((poolBytes_ > kMaxPoolBytes || pool_.size() > kMaxPoolCount) && !pool_.empty()) {
@@ -223,9 +235,7 @@ void Gpu::release(Bo& bo) {
         }
         if (!bo.owned_) return;
     }
-    if (bo.cpu_ != nullptr && !bo.host_) {
-        t_->unmap(bo.handle_, bo.cpu_);
-    }
+    if (void* address = bo.cpu(); address && !bo.host_) t_->unmap(bo.handle_, address);
     DrmGemClose c{bo.handle_, 0};
     t_->call(kGemClose, &c, sizeof(c));
 }

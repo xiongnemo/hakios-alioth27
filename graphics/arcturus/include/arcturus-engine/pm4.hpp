@@ -116,6 +116,11 @@ public:
     size_t size() const { return words_.size(); }
     // The caller preflights the draw or event packets. Keep every packet
     // length, including inside CP_COND_REG_EXEC and between profiling markers.
+    // Validated adjacent low/high words in an existing register packet.
+    void replaceAddress(size_t at, uint64_t address) {
+        words_[at] = uint32_t(address);
+        words_[at + 1] = uint32_t(address >> 32);
+    }
     void omitPackets(const std::vector<Packet>& packets) {
         for (const Packet& p : packets) words_[p.at] = type7(kNop, p.count);
     }

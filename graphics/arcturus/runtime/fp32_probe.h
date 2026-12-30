@@ -215,6 +215,17 @@ hm_metal_opt_in(uint32_t chip, const char *name, const char *args, const char *k
 	return (length == 1 && *value == '1') || (length == strlen(name) && !memcmp(value, name, length));
 }
 
+/* One measured client or its isolated pixel test, never the all-client option. */
+static inline bool
+hm_rename_requested(uint32_t chip, const char *name, const char *args)
+{
+	const char *v;
+	size_t n;
+	if (chip != 0x06050002u || !name || (strcmp(name, "backboardd") && strcmp(name, "ArcFetch"))) return false;
+	return hm_device_option(args, "metal_merge", &v, &n) && v && n == strlen(name) && !memcmp(v, name, n) &&
+	       hm_device_option(args, "metal_merge_rename", &v, &n) && v && n == strlen(name) && !memcmp(v, name, n);
+}
+
 /* Raw compiler inputs are a separate, explicit, local RAM experiment. Only
  * these system renderers and the validation app. Never enable every client. */
 static inline bool

@@ -51,7 +51,11 @@ public:
     }
 
     void unmap(uint32_t handle, void* address) override {
-        IOConnectUnmapMemory64(c_, handle, mach_task_self(), mach_vm_address_t(uintptr_t(address)));
+        (void)unmapChecked(handle, address);
+    }
+
+    bool unmapChecked(uint32_t handle, void* address) override {
+        return address && IOConnectUnmapMemory64(c_, handle, mach_task_self(), mach_vm_address_t(uintptr_t(address))) == KERN_SUCCESS;
     }
 
     int64_t nowNs() override {
