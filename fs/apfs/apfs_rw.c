@@ -2562,26 +2562,46 @@ apfs_rw_sync(mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
 	return rw_commit(RM(mp), true);
 }
 
+/*
+ * Each mount with changes committed, once. The system goes on while a run ends, so there are changes again as soon as
+ * a commit is out: waiting for none left kept a Redmi K40 with iOS 27 on its flash committing for a hundred seconds
+ * past its run's end (2026-12-31). What is changed after its mount's commit is what a crash there would lose.
+ */
+#define APFS_RW_SYNC_MOUNTS     8
+
 void
 apfs_rw_sync_all(void)
 {
-	for (;;) {
+	struct apfs_rwmount *seen[APFS_RW_SYNC_MOUNTS];
+	unsigned count = 0;
+
+	while (count < APFS_RW_SYNC_MOUNTS) {
 		struct apfs_rwmount *rm;
-		bool any = false;
 
 		lck_mtx_lock(&apfs_rw_list_lock);
 		for (rm = apfs_rw_mounts; rm != NULL; rm = rm->rm_next) {
-			if (rm->rm_dirty && !rm->rm_broken) {
-				any = true;
+			bool done = false;
+
+			for (unsigned i = 0; i < count; i++) {
+				done = done || seen[i] == rm;
+			}
+			if (!done && rm->rm_dirty && !rm->rm_broken) {
 				break;
 			}
 		}
 		lck_mtx_unlock(&apfs_rw_list_lock);
-		if (!any) {
-			return;
+		if (rm == NULL) {
+			break;
 		}
-		if (rw_commit(rm, true) != 0) {
-			return;
+		seen[count++] = rm;
+		if (rw_commit(rm, true) == 0) {
+			printf("apfs-rw: the end of a run: xid %llu, %llu commits (%llu ms, longest %llu), %llu fsyncs, %llu ops; "
+			    "%llu writes of theirs (%llu ms), %llu flushes (%llu ms), %llu of files\n", (unsigned long long)rm->rm_w.xid,
+			    (unsigned long long)rm->rm_commits, (unsigned long long)rm->rm_commit_us / 1000,
+			    (unsigned long long)rm->rm_commit_us_max / 1000, (unsigned long long)rm->rm_fsyncs,
+			    (unsigned long long)rm->rm_ops, (unsigned long long)rm->rm_n_dwrite, (unsigned long long)rm->rm_t_dwrite / 1000,
+			    (unsigned long long)rm->rm_n_flush, (unsigned long long)rm->rm_t_flush / 1000,
+			    (unsigned long long)rm->rm_n_strategy);
 		}
 	}
 }

@@ -1460,6 +1460,12 @@ hakios_var_save_on_return(void)
 {
 	/* the data volume on the flash (apfs_rw.c): its last changes committed, while the system is still whole */
 	apfs_rw_sync_all();
+	if (ufs_var_writes != 0) {
+		printf("apfs-rw: the flash: %llu writes, %llu KB; %llu flushes asked for; %llu reads, %llu KB\n",
+		    (unsigned long long)ufs_var_writes, (unsigned long long)ufs_var_write_bytes / 1024,
+		    (unsigned long long)ufs_var_flushes, (unsigned long long)ufs_var_reads,
+		    (unsigned long long)ufs_var_read_bytes / 1024);
+	}
 	uint32_t ms = VAR_SAVE_MS;
 	uint64_t waited = 0;
 
