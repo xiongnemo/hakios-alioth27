@@ -10689,6 +10689,18 @@ hm_merge_note(arcturus_engine_cb *cb)
 {
 	static unsigned long long joined;
 	const unsigned n = arcturus_engine_cb_merged_passes(cb);
+	arcturus_merge_stats m;
+	if (arcturus_engine_cb_merge_stats(cb, &m)) {
+		static unsigned said;
+		const unsigned seq = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
+		if (m.boundaries >= 8 || seq <= 4 || (seq & (seq - 1)) == 0) {
+			const unsigned q = arcturus_engine_cb_fence(cb);
+			hm_print("metal-merge: q=%u n=%u sys=%u dual=%u promote=%u join=%u war=%u raw=%u waw=%u "
+			    "side=%u action=%u block=%u c1=%u c2=%u other=%u ssbo=%u!\n",
+			    q, m.boundaries, m.sys, m.dual, m.promoted, m.joined, m.war, m.raw, m.waw,
+			    m.side, m.action, m.blocked, m.aux1, m.aux2, m.other, m.ssbo);
+		}
+	}
 
 	if (n != 0) {
 		const unsigned long long was = __atomic_fetch_add(&joined, n, __ATOMIC_RELAXED), is = was + n;

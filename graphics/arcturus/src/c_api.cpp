@@ -1962,6 +1962,15 @@ unsigned arcturus_engine_cb_merged_passes(arcturus_engine_cb* cb) {
     return cb->cb->counts().mergedPasses;
 }
 
+bool arcturus_engine_cb_merge_stats(arcturus_engine_cb* cb, arcturus_merge_stats* out) {
+    if (!cb || !out) return false;
+    syncOne(cb);
+    const auto& m = cb->cb->mergeStats();
+    *out = {m.boundaries, m.sys, m.dual, m.promoted, m.joined, m.war, m.raw, m.waw,
+            m.side, m.action, m.blocked, m.aux1, m.aux2, m.other, m.ssbo};
+    return m.boundaries != 0;
+}
+
 void arcturus_engine_cb_gmem_counts(arcturus_engine_cb* cb, unsigned* passes, unsigned* tiles) {
     syncOne(cb);
     if (passes) *passes = cb->cb->counts().gmemPasses;

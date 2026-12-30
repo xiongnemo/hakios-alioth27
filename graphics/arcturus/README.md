@@ -455,8 +455,19 @@ load and store each time. With this setting a pass in tiles stays open while pas
 touch the same memory are recorded, and the next pass into the same attachments joins it. The
 passes between run first. One that reads or draws what the open pass draws, or draws what it
 read, ends it, and so does a copy, a dispatch, a clear, a device buffer write or the commit.
-The log says `metal-merge: N passes joined` each time N passes a power of two.
-`ArcFetch --merge-check` compares every pixel in the three orders that matter.
+For a native BGRA8 Load/Store target with a half-float second attachment, the A650
+automatic policy keeps the tiled recording available even after a light history. It
+can choose tiles when at least ten draws, including five framebuffer reads, precede
+an independent half-float producer up to 448×448. The tile cap still applies.
+A producer overwriting even a single earlier texture, vertex or index allocation
+must stay after that reader. No source is copied to make a merge possible.
+
+`metal-merge: q=` reports candidate boundaries, routes, promotions, joins and refusal
+counts per command buffer. The cumulative joined count also appears as it crosses
+powers of two. Run `ArcFetch --merge-check --args metal_merge=0` and repeat with
+`metal_merge=ArcFetch`. In addition to the three ordering checks this compares every
+pixel of twenty button composites and their producers. Require 19 joins with
+distinct sources when enabled, zero for a reused source and zero when disabled.
 
 For a separate A650 experiment, add `metal_gmem_heavy=backboardd` to a second run. This is off
 by default. Keep automatic GMEM and its default draw threshold. Explicit GMEM draw, cycle or

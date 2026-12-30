@@ -242,6 +242,14 @@ public:
                     uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0, coverLoads = 0, coverPlates = 0, coverHidden = 0; };   // rectangles examined, known, full, draws and load events omitted
    // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     const Counts& counts() const { return counts_; }
+    // Per command buffer. Route and hazard counts can overlap (a dual
+    // pass can also have a source that the next producer would overwrite).
+    struct MergeStats {
+        uint32_t boundaries = 0, sys = 0, dual = 0, promoted = 0, joined = 0;
+        uint32_t war = 0, raw = 0, waw = 0, side = 0, action = 0, blocked = 0;
+        uint32_t aux1 = 0, aux2 = 0, other = 0, ssbo = 0;
+    };
+    const MergeStats& mergeStats() const { return merge_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
     // of each pass and after its tail -- whose wait for idle makes the end the end -- for the first kMaxProfiled passes:
     // what each costs, beside what it was (a draw pass with its target's size and its draws, a copy, a clear, a
@@ -758,6 +766,7 @@ private:
         // (setPassMerge) left open once while other passes were recorded, and how many; the memory its draws read; its
         // attachments, held until it is written out: its encoder may be gone by then
         bool parked = false;
+        bool button = false;       // eligible native MRT target, independent of its eventual route
         bool pinned = false;       // (it has a query, an indirect draw or patches: never left open)
         uint32_t passed = 0;
         std::vector<std::pair<const Buffer*, uint32_t>> reads;
@@ -853,8 +862,9 @@ private:
     // that their order matters. PARK: OPEN_ becomes it, unless it cannot wait.
     static constexpr uint32_t kMostPassed = 6;
     bool passMerge_ = false;
+    MergeStats merge_;
     std::unique_ptr<OpenPass> parked_;
-    static bool meets(const OpenPass& p, const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs);
+    bool meets(const OpenPass& p, const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs);
     bool park(const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs);
     void useAttachments(const RenderPass& pass);
     std::unique_ptr<OpenPass> open_;

@@ -777,6 +777,12 @@ void arcturus_engine_cb_counts(arcturus_engine_cb *cb, unsigned *passes, unsigne
 unsigned arcturus_engine_cb_binned_passes(arcturus_engine_cb *cb);
 /* the passes that joined one left open before them (arcturus_engine_cb_set_pass_merge) */
 unsigned arcturus_engine_cb_merged_passes(arcturus_engine_cb *cb);
+/* Per-buffer route and dependency diagnostics for metal_merge. */
+typedef struct arcturus_merge_stats {
+    uint32_t boundaries, sys, dual, promoted, joined;
+    uint32_t war, raw, waw, side, action, blocked, aux1, aux2, other, ssbo;
+} arcturus_merge_stats;
+bool arcturus_engine_cb_merge_stats(arcturus_engine_cb *cb, arcturus_merge_stats *out);
 /* A single tiled pass in ArcFetch. All positions are draw counts, zero for none. */
 struct arcturus_split_result {
     unsigned draws, proposed, last, cut, first, rest;
