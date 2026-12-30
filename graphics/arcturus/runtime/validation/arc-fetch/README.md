@@ -444,3 +444,29 @@ store. It excludes CPU checking. The counters are GPU-wide. Check
 the actual route, clock stability and repeated paired rounds before
 interpreting a difference. Passing verifies this workload only. The
 compiler may promote half or execute both arms of a branch.
+
+## Fixed cost of small passes
+
+Use `rc.fill-fixed` with ArcFetch in `metal_procs` and `keep_words`. It
+requests sysmem first, then GMEM. For one run use the corresponding line
+from that file. Leave per-draw profiling and other counter users off.
+
+`--fill fixed` records N independent shared BGRA8 targets back to back
+in one command buffer per sample. For each of 64, 192 and 448 square,
+`draw=0` measures Clear + Store. `draw=1` adds one unblended quad on the
+middle quarter of the pixels. Use the latter to study render passes.
+The standalone clear uses `CommandBuffer::clear` in sysmem even when
+GMEM is requested. Each submission and target has a distinct colour.
+All outputs are read after timing and must match every byte.
+
+After warm-up, six rounds alternate the order of the counts and the two
+variants. `us` always lists the GPU times for N = 1, 8, 22, 44 in that
+order. `base` and `slope` fit `us = base + N * slope`. Compare slopes at
+matching clocks. A slope includes the work on each target and driver
+bookkeeping on the GPU. It cannot isolate one wait or one flush. Use
+the change with area to check for pixel costs. Reject a comparison if
+the four samples are nonlinear or the clocks differ substantially.
+
+Expect 36 round lines, six totals with `bad=0` and `PASS done fill v=fixed`
+per process. The same `test_glass.c` command above checks the schedule,
+byte reference and fit. It does not time hardware.
