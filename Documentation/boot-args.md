@@ -12,6 +12,29 @@ beside the code, so the file named in each heading has the full explanation.
 - To document an argument, write a comment with `name=` in it next to where it is read, then run `make docs`.
 - Apple's own boot arguments (`debug=`, `serial=`, `-v` ...) work as in any XNU and are not listed.
 
+## A650 fragment waves
+
+`metal_fs_wave=256` applies to all processes on A650 by default. Fragment stages of at most 256
+32-bit words run in waves of 64. Use `=0` for the compiled width, `=1` for fetch stages only,
+`=2` for non-fetch stages, `=3` for both or a larger N for an inclusive word limit.
+
+## A650 compositor options
+
+These user-space settings are separate from the kernel count above.
+For cover and native routing use `=0` to disable, `=NAME` to select only that process or `=1` for all A650 clients.
+
+| Option | Default | Action |
+| --- | --- | --- |
+| `metal_cover` | `backboardd` | Skip draws hidden by a proven overwrite and eligible colour-zero tile loads. |
+| `metal_cover_part` | on with cover | Use `metal_cover_part=0` to limit cover to full-pass overwrites. |
+| `metal_gmem_native` | `backboardd` | Reconsider native and padded full-screen passes for GMEM. |
+| `metal_gmem_split` | off | Use `metal_gmem_split=backboardd` to try splitting after the last auxiliary colour use. |
+
+To restore the previous defaults use `metal_cover=0 metal_gmem_native=0 metal_fs_wave=0` and omit the split trial.
+Explicit `metal_gmem_off`, `metal_gmem_draws` or `metal_gmem_cycle` disables native routing and splitting.
+Active `metal_merge` or a grid, single or scroll trial excludes splitting. Cover remains independent.
+See the [engine policy](../graphics/arcturus/README.md#a650-compositor-options) for the full rules.
+
 ## Display, graphics and input
 
 ### `bsd/dev/board/adreno.c`

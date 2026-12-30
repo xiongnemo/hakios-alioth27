@@ -14,6 +14,27 @@
 - 要为一个参数写说明，在读取它的地方旁边写一条含有 `name=` 的注释，然后运行 `make docs`。
 - Apple 自己的启动参数（`debug=`、`serial=`、`-v` 等）与任何 XNU 中一样有效，不在列表中。
 
+## A650 片元波宽
+
+A650 上所有进程默认 `metal_fs_wave=256`。片元阶段不超过 256 个 32 位字时使用 64 宽的波，较长的阶段保留编译器的选择。
+`=0` 恢复编译时的波宽，`=1` 只缩窄读底色的片元阶段，`=2` 只缩窄其余片元阶段，`=3` 两者都选。
+大于 3 的 N 是包含端点的字数上限。
+
+## A650 合成器
+
+以下参数由用户态引擎读取。`metal_cover` 和 `metal_gmem_native` 可分别用 `=0` 关闭、用 `=进程名` 改为只给该进程开启，或用 `=1` 给所有进程开启。
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `metal_cover` | `backboardd` | 省去已证明完全被覆盖的绘制和符合条件的颜色 0 瓦片装入 |
+| `metal_cover_part` | 随 cover 开启 | 覆盖矩形只占部分画面时也可省去被它完全遮住的绘制。用 `metal_cover_part=0` 只保留整趟覆盖判定 |
+| `metal_gmem_native` | `backboardd` | 为原生大小和补齐尺寸的全屏目标重新判断是否用 GMEM |
+| `metal_gmem_split` | 关 | 用 `metal_gmem_split=backboardd` 试验在最后一次使用辅助颜色附件后拆趟 |
+
+要退回旧默认值，使用 `metal_cover=0 metal_gmem_native=0 metal_fs_wave=0` 并省略拆趟参数。
+显式指定 `metal_gmem_off`、`metal_gmem_draws` 或 `metal_gmem_cycle` 会关闭原生选路和拆趟。
+启用 `metal_merge` 或指定 grid、single、scroll 布局试验时关闭拆趟。遮挡判定独立。详见[引擎说明](../graphics/arcturus/README.md#a650-compositor-options)。
+
 ## K40 主摄分级试验
 
 默认关闭。仅在机主在场时试写硬件。把原有的 `cam=0` 替换为本次的级别，不能追加同名参数。

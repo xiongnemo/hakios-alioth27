@@ -60,6 +60,21 @@ class Repository(unittest.TestCase):
     def test_the_committed_reference_is_what_the_tool_writes(self):
         self.assertEqual(bootargs.OUT.read_text(), bootargs.render(bootargs.collect()), 'run `make docs`')
 
+    def test_a650_user_space_defaults_are_documented_separately(self):
+        reference = bootargs.render(bootargs.collect())
+        wave = reference.split('## A650 fragment waves', 1)[1].split('## ', 1)[0]
+        for policy in ('`metal_fs_wave=256`', 'all processes', '`=0`', '`=1`', '`=2`', '`=3`'):
+            self.assertIn(policy, wave)
+        section = reference.split('## A650 compositor options', 1)[1].split('## ', 1)[0]
+        for key in ('metal_cover', 'metal_gmem_native'):
+            self.assertIn(f'| `{key}` | `backboardd` |', section)
+        self.assertIn('| `metal_cover_part` | on with cover |', section)
+        self.assertIn('| `metal_gmem_split` | off |', section)
+        self.assertIn('`metal_cover_part=0`', section)
+        self.assertIn('`metal_cover=0 metal_gmem_native=0 metal_fs_wave=0`', section)
+        for policy in ('`backboardd`', '`=NAME`', '`=0`', '`=1`', '`metal_gmem_off`', '`metal_merge`'):
+            self.assertIn(policy, section)
+
     def test_the_arguments_of_the_newer_drivers_are_described(self):
         found = bootargs.collect()
         for file, name in (('bsd/dev/board/backlight.c', 'backlight'), ('bsd/dev/board/thermal.c', 'thermal'),

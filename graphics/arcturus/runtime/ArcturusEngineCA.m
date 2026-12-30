@@ -9696,7 +9696,7 @@ hm_touch_lat_on(void)
 			if (active && hm_gmem_scroll) arcturus_engine_cb_set_gmem_scroll(_cb, 1);
 		}
 		if (hm_gmem_heavy || hm_gmem_native) {
-			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
+			const bool active = hm_gmem_route_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportHeavy;
 			dispatch_once(&reportHeavy, ^{
 				hm_print("gmem-heavy: startup active=%u gmem=%u auto=%u off=%#x canary=%u native=%u\n",

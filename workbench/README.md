@@ -303,6 +303,14 @@ The optional capture saves the first submission of each workload in full, includ
 buffers with tile bodies, group state and descriptor tables. It needs about 50 MiB per
 build. The test checks completion and binning in both routes. Timing has no pass mark.
 
+### A650 compositor defaults
+
+`graphics/arcturus/validation/fp32_probe_test.cpp` checks the A650 process
+selection, native routing exclusions, explicit split trial and the 256-word
+fragment policy. `graphics/arcturus/validation/ca_paths_test.cpp` checks the
+cover and part switches together, including ArcFetch overrides.
+`bootargs_test.py` verifies the documented defaults and rollback arguments.
+
 ### A650 optional pass diagnostics
 
 The two `order_default_` cases in `graphics/arcturus/validation/render_test.cpp`

@@ -276,18 +276,37 @@ TEST(ca_paths_pieces_side_by_side_zero_the_mask) {
     ca_paths_end(&map);
 }
 
-TEST(cover_only_the_exact_compositor_or_test_process_can_opt_in) {
+TEST(cover_defaults_only_to_compositor_and_takes_an_explicit_process) {
     constexpr uint32_t gpu = 0x06050002;
     CHECK(hm_cover_requested(gpu, "backboardd", "x=1 metal_cover=backboardd", nullptr));
     CHECK(!hm_cover_requested(0x06030500, "backboardd", "metal_cover=backboardd", nullptr));
-    CHECK(!hm_cover_requested(gpu, "SpringBoard", "metal_cover=SpringBoard", nullptr));
-    CHECK(!hm_cover_requested(gpu, "backboardd", "", "metal_cover=backboardd"));
+    CHECK(hm_cover_requested(gpu, "SpringBoard", "metal_cover=SpringBoard", nullptr));
+    CHECK(hm_cover_requested(gpu, "backboardd", "", "metal_cover=0"));
     CHECK(!hm_cover_requested(gpu, nullptr, "metal_cover=ArcFetch", nullptr));
-    for (const char* args : {"", "metal_cover", "metal_cover=", "metal_cover=0", "metal_cover=1",
-                             "metal_cover=backboardd2", "metal_cover=ArcFetch", "xmetal_cover=backboardd",
+    for (const char* args : {"metal_cover", "metal_cover=", "metal_cover=0",
+                             "metal_cover=backboardd2", "metal_cover=ArcFetch", "metal_cover=1,2",
                              "metal_cover=backboardd metal_cover=backboardd"}) {
         CHECK(!hm_cover_requested(gpu, "backboardd", args, nullptr));
     }
+}
+
+TEST(cover_part_follows_cover_and_has_a_separate_opt_out) {
+    auto part = [](const char* name, const char* args, const char* own = nullptr) {
+        const bool cover = hm_cover_requested(0x06050002, name, args, own);
+        return hm_cover_part_requested(name, args, own, cover);
+    };
+    CHECK(part("backboardd", ""));
+    CHECK(part("backboardd", "metal_cover=backboardd"));
+    CHECK(part("backboardd", "xmetal_cover=0 xmetal_cover_part=0"));
+    CHECK(!part("backboardd", "metal_cover_part=0"));
+    CHECK(!part("backboardd", "metal_cover=0 metal_cover_part=1"));
+    CHECK(!part("backboardd", "metal_cover_part=0 metal_cover_part=1"));
+    CHECK(!part("SpringBoard", "metal_cover_part=1"));
+    CHECK(part("SpringBoard", "metal_cover=SpringBoard"));
+    CHECK(part("backboardd", "", "metal_cover_part=0"));
+    CHECK(!part("ArcFetch", "metal_cover=ArcFetch", "metal_cover_part=0"));
+    CHECK(part("ArcFetch", "metal_cover_part=0", "metal_cover=ArcFetch metal_cover_part=1"));
+    CHECK(!part("ArcFetch", "metal_cover=ArcFetch", "metal_cover=0 metal_cover_part=1"));
 }
 
 TEST(cover_arcfetch_control_selects_only_the_counters) {
@@ -299,7 +318,7 @@ TEST(cover_arcfetch_control_selects_only_the_counters) {
     CHECK(hm_cover_requested(gpu, "ArcFetch", on, nullptr));
     CHECK(!hm_cover_requested(gpu, "ArcFetch", on, off));
     CHECK(!hm_cover_requested(gpu, "ArcFetch", on, twice));
-    CHECK(!hm_cover_requested(gpu, "ArcFetch", "", "metal_cover=1"));
+    CHECK(hm_cover_requested(gpu, "ArcFetch", "", "metal_cover=1"));
     CHECK(hm_cover_probe_requested(gpu, "ArcFetch", on, true));
     CHECK(hm_cover_probe_requested(gpu, "ArcFetch", off, false));
     CHECK(!hm_cover_probe_requested(gpu, "ArcFetch", nullptr, false));

@@ -433,7 +433,7 @@ C (clear), K (dispatch). `first` identifies the first draw of the longest pass w
 name alone cannot identify the most expensive draw. Exclude `incomplete` lines from comparisons.
 `gpu_log=1 gpu_log_owner=1 gpu_log_hz=1` add the per-fence kernel evidence.
 
-Six settings bring the A650 close to the same phone's own driver, compared layer by layer and
+These settings bring the A650 close to the same phone's own driver, compared layer by layer and
 command by command (2026-12-30). A full 1080×2400 layer in tiles took 462 µs plain, 478 with a new program
 at every draw and 559 with a framebuffer fetch. It now takes 163, 163 and 182.
 
@@ -441,13 +441,18 @@ at every draw and 559 with a framebuffer fetch. It now takes 163, 163 and 182.
 |---|---|---|---|
 | `metal_tile_nowait` | on | A fetch in tiles gets `CACHE_INVALIDATE` alone. A wait for idle before a tile's first draw left the fragment stage running one wave at a time for the rest of the tile | `=0` |
 | `metal_tile_quiet` | on | A pass that fetches has no cache invalidate at each tile's start; the first fetch has its own. The plain layers straight behind the event ran at a third of their speed: 11 full layers with one fetch in the middle took 5.83 ms, 4.60 without it | `=0` |
-| `metal_fs_wave=N` | 0 | Fragment stages in waves of 64 where their registers fit 128: 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at most N instruction words. A fetch in raster order leaves the short stages after it at a third of their speed in waves of 128; a long stage is the quicker in 128 |
+| `metal_fs_wave=N` | 256 in every process | Run fragment stages of at most 256 32-bit words in waves of 64. Longer stages keep the compiler's choice. Short stages in waves of 128 slowed down after an ordered fetch | `=0` |
 | `metal_frag_coord` | on | A stage that reads only its position's x and y asks for no barycentric with them | `=0` |
 | `metal_mrt_count` | on | The output count stops at the last target a draw writes. Counting every output a stage declares made a layer of a three-output stage into one target take 392 µs instead of 161 | `=0` |
 | `metal_gmem_off` | 512 in every process | The window server puts only its fetching draws in raster order | `=640` in the window server |
 | `metal_sync_prog` | 1024 in the window server, 1 elsewhere | The window server waits for idle only next to a program of more than 1024 words. Other processes wait at every program change, which cured a game's GPU hang | `=1` |
 
 `metal_tile_nowait`, `metal_tile_quiet`, `metal_frag_coord` and `metal_mrt_count` also take the name of one process.
+
+`metal_fs_wave` takes a number for all A650 clients. Use `0` for the compiled width,
+`1` to narrow only framebuffer-fetch stages, `2` for the other fragment stages,
+`3` for both or a larger N for stages of at most N words. The setting leaves stages
+already compiled for 64 unchanged. ArcFetch can override the boot value with `ARC_ARGS`.
 
 `metal_merge=backboardd` is off by default. CoreAnimation draws the screen in several passes a
 frame with small blurs between them, and the uncompressed 1080×2400 surface takes about 1 ms to
@@ -468,10 +473,42 @@ that turns out to be right, so compare both submission gaps and GPU time with th
 Look for `gmem-heavy: startup active=1` and one `gmem-heavy: completed` per changed pass. A
 startup message alone gives no evidence of a route change.
 
-For the native screen use `metal_gmem_native=backboardd` **instead** of the above switch.
-This A650 experiment is also off by default. Specifying both disables both. The native trial
-requires a 1080×2400 BGRA8Unorm colour target at level and slice zero, one sample, no depth,
-stencil or primary resolve. The same safety checks and 60-draw and fetch thresholds apply.
+#### A650 compositor options
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `metal_cover` | `backboardd` | Prove overwrites and remove covered work |
+| `metal_cover_part` | on with cover | Drop a draw fully hidden by a later rectangle, even if the rectangle covers only part of the pass |
+| `metal_gmem_native` | `backboardd` | Reconsider full-screen passes with a light draw history |
+| `metal_gmem_split` | off | Set `metal_gmem_split=backboardd` to try a colour-zero tail after auxiliary outputs |
+
+Use `metal_cover=0 metal_gmem_native=0 metal_fs_wave=0` to restore the
+previous defaults. Leave `metal_gmem_split` absent for the control run.
+To keep full-pass cover alone, use `metal_cover_part=0`. Part cannot
+activate cover. Look for `frP: cover startup active=1 part=1` and
+`metal-fs-wave: 256` to verify the defaults.
+
+For cover and native routing individually use `=0` to disable, `=NAME`
+to replace the default client with one exact executable name or `=1`
+for all clients on A650. Bare, empty and duplicate keys disable that
+option. ArcFetch can override cover and part independently via `ARC_ARGS`.
+Cover checks can read shared geometry at commit and add CPU work. Games
+with dynamic buffers need separate pixel and timing checks.
+
+An explicit `metal_gmem_off` (even `=512`), `metal_gmem_cycle` or
+`metal_gmem_draws` disables native routing and splitting. Both require
+automatic GMEM selection. The older `metal_gmem_heavy=backboardd`
+overrides implicit native routing and excludes splitting. Explicitly
+requesting both screen routes disables both. Active `metal_merge`
+prevents splitting. Specify at most one of `metal_gmem_grid`,
+`metal_gmem_single`, `metal_gmem_scroll` and `metal_gmem_split`.
+Setting `metal_gmem_native=0` still allows an explicit split trial on
+passes that already use GMEM. Cover works independently.
+
+Native routing requires a 1080×2400 or padded 1088×2432 BGRA8Unorm colour
+target at level and slice zero, one sample, no depth, stencil or primary
+resolve. A deep stack of layers can qualify before the usual 60-draw and
+fetch checks.
 Expect `gmem-heavy: startup active=1` with `native=1`. Only `completed` with `1080x2400`
 identifies an actual change. Timed passes already using GMEM, small passes, and ineligible
 passes cannot establish a gain. Compare at the same clock with the same gesture and seed.
@@ -512,7 +549,7 @@ new layouts. Compare only with a matched `frP:` entry and its fence
 time. A count of 30 bins by itself says nothing about which shape ran.
 The trial is off by default.
 
-The A650 trial `metal_cover=backboardd` is off by default. It uses
+On A650 the compositor uses `metal_cover` by default. It uses
 immutable inline vertex data to estimate the clipped area of six-vertex
 rectangles. When a single-sample rectangle overwrites every pixel of
 colour zero, earlier side-effect-free draws in that pass can be omitted
