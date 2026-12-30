@@ -66,7 +66,8 @@ static _Alignas(16384) uint8_t page_memory[2 * MAP_PAGE + sizeof(struct loader_b
 static struct loader_block *const page = (struct loader_block *)(void *)(page_memory + (PAGE_PA & (MAP_PAGE - 1)));
 static _Alignas(16384) uint8_t buffer[D27_TRANSFER];
 static struct d27_map offer;
-static bool data_mode;
+static bool data_mode, barrier_mode;
+static unsigned barrier_requests;
 static unsigned mapped_elsewhere;
 
 vm_offset_t
@@ -139,13 +140,21 @@ serve(void)
 	}
 	asked_n++;
 	page->answer.status = 0;
+	if (op == D27_FLUSH) {
+		barrier_requests++;
+		CHECK(data_mode && barrier_mode && part == SUPER && !lba && !count,
+		    "flush reached the wrong disk or carried a payload");
+		page->answer.status = answer_status;
+		return;
+	}
 	if (part >= PARTS || count == 0 || count > page->buffer_size / page->part[part].block_size) {
 		too_long++;
 		page->answer.status = (int64_t)0x8000000000000002ull;   /* (EFI_INVALID_PARAMETER) */
 		return;
 	}
 	size = page->part[part].block_size;
-	if (op == D27_GET_MAP && data_mode && part == SUPER && count * size == D27_TRANSFER) {
+	if ((op == D27_GET_MAP || op == D27_GET_MAP_BARRIER) && data_mode && part == SUPER && count * size == D27_TRANSFER) {
+		CHECK(op == (barrier_mode ? D27_GET_MAP_BARRIER : D27_GET_MAP), "wrong map handshake");
 		memcpy(buffer, &offer, sizeof(offer));
 		return;
 	}
@@ -1093,12 +1102,15 @@ dsu_data_disk(void)
 	unsigned k = which ? (unsigned)atoi(which) : 0;
 	static uint8_t data[8192], back[8192];
 	loader(k == 7 ? "dsu_data=userdata_gsi" : k == 8 ? "dsu_data=darwin27data_gsi ufs_write=1" :
-	    "dsu_data=darwin27data_gsi");
+	    k == 19 ? "dsu_data=darwin27data_gsi dsu_verify=1" :
+	    k >= 11 && k != 16 ? "dsu_data=darwin27data_gsi dsu_verify=0" : "dsu_data=darwin27data_gsi");
 	board = "alioth";
 	data_mode = true;
 	page->buffer_size = D27_TRANSFER;
 	page->write_part_plus_one = page->write_first = 0;
-	partition(SUPER, D27_DATA_NAME, 4096, 65536, 0, D27_PART_FLAG);
+	barrier_mode = k >= 12;
+	partition(SUPER, D27_DATA_NAME, 4096, 65536, 0,
+	    D27_PART_FLAG | (barrier_mode ? D27_BARRIER_FLAG : 0) | (k == 17 ? 32 : 0));
 	page->part[SUPER].unit = 0xffff;
 	offer.magic = D27_MAGIC;
 	offer.limit = 100000;
@@ -1111,10 +1123,12 @@ dsu_data_disk(void)
 	if (k == 5) offer.vol[D27_VAR].span[1].start = UINT32_MAX;
 	if (k == 9) offer.vol[D27_VAR].span[0].start = 999;
 	if (k == 10) offer.vol[D27_SYS16].n = 0;
+	if (k >= 13 && k <= 15) offer.vol[D27_VAR].span[0].start = 100 * (k - 12);
 	page->part[SUPER].reserved = crc32(0, &offer, sizeof(offer)) ^ (k == 6);
 	hakios_ufs_init();
-	if (k) {
-		CHECK(ufs_write_part == -1 && !writes_asked && logged("storage refused"), "rejected %u: %s", k, log_text);
+	if (k && k != 11 && k != 12 && k != 18 && k != 20) {
+		CHECK(ufs_write_part == -1 && !ufs_dsu_explicit_flush(makedev(ufs_bmajor, UFS_VAR_MINOR)) && !writes_asked && logged("storage refused"),
+		    "rejected %u: %s", k, log_text);
 		return;
 	}
 	CHECK(ufs_write_part == SUPER && !ufs_var_native && !ufs_native_on, "map not offered: %s", log_text);
@@ -1123,6 +1137,16 @@ dsu_data_disk(void)
 	memset(data, 0xb7, sizeof(data));
 	CHECK(fake_dev_pwrite("rufs_darwin27_data", data, sizeof(data), 4096, &done) == 0 &&
 	    done == sizeof(data) && writes_asked == 2, "the write crosses the extent boundary");
+	CHECK(ufs_dsu_explicit_flush(makedev(ufs_bmajor, UFS_VAR_MINOR)) == barrier_mode && barrier_requests == (unsigned)barrier_mode, "raw write sync");
+	CHECK(!ufs_dsu_explicit_flush(makedev(ufs_bmajor, 0)) &&
+	    !ufs_dsu_explicit_flush(makedev(ufs_cmajor, UFS_VAR_MINOR)), "no other device changes sync policy");
+	CHECK(logged("verify=0 explicit loader flushes active") == barrier_mode, "active protocol logged");
+	if (barrier_mode) {
+		CHECK(asked_n >= 3 && asked[asked_n - 1].op == D27_FLUSH &&
+		    asked[asked_n - 2].op == BLOCK_OP_WRITE && asked[asked_n - 3].op == BLOCK_OP_WRITE, "barrier order");
+	}
+	CHECK(ufs_var_ioctl(DKIOCSYNCHRONIZE, NULL) == 0 && barrier_requests == 2 * (unsigned)barrier_mode,
+	    "filesystem flush reaches the loader");
 	CHECK(fake_dev_pread("rufs_darwin27_data", back, sizeof(back), 4096, &done) == 0 &&
 	    done == sizeof(back) && !memcmp(data, back, sizeof(data)), "raw read crosses both extents");
 	CHECK(fake_dev_pwrite("rufs_darwin27_data", data, sizeof(data), AT(65535), &done) != 0 &&
@@ -1134,6 +1158,16 @@ dsu_data_disk(void)
 		.data = data, .count = sizeof(data) };
 	ufs_var_strategy(&request);
 	CHECK(request.done && request.error && writes_asked == 2, "never clip a write");
+	if (k == 18 || k == 20) {
+		answer_status = -1;
+		list_in = k == 20;
+		CHECK(ufs_var_flush() == EIO && barrier_requests == (k == 20 ? 2u : 3u), "failed flush");
+		answer_status = 0;
+		list_in = false;
+		CHECK(ufs_dsu_explicit_flush(makedev(ufs_bmajor, UFS_VAR_MINOR)) && ufs_var_io(true, 0, data, 4096) != 0 &&
+		    ufs_var_ioctl(DKIOCSYNCHRONIZECACHE, NULL) == EIO && writes_asked == 2 && barrier_requests == (k == 20 ? 2u : 3u), "failed flush disables writes");
+		return;
+	}
 	answer_status = -1;
 	CHECK(ufs_var_io(true, 0, data, 4096) != 0 && writes_asked == 3, "flush/readback failure");
 	answer_status = 0;
@@ -1144,7 +1178,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); unsigned cases; } scenarios[] = {
-		{ "dsu_data_disk", dsu_data_disk, 11 },
+		{ "dsu_data_disk", dsu_data_disk, 21 },
 		{ "partitions_listed", partitions_listed, 1 }, { "reads_any_alignment", reads_any_alignment, 1 },
 		{ "read_only_by_default", read_only_by_default, 1 }, { "writes_only_past_the_build", writes_only_past_the_build, 1 },
 		{ "long_write", long_write, 1 }, { "writer_claims_first", writer_claims_first, 1 },

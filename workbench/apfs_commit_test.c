@@ -26,7 +26,7 @@ static struct apfs_dev dev;
 static int fd;
 static bool cutting, commit, sorted;
 static uint64_t visible;
-static unsigned files, repeats = 1;
+static unsigned files, repeats = 1, fail_flush;
 
 static int
 read_at(void *ctx, uint64_t off, void *p, size_t n)
@@ -91,6 +91,7 @@ flush(void *ctx)
 {
 	assert(commit && t.flush < 2);
 	++t.flush;
+	if (fail_flush == t.flush) return EIO;
 	return fsync(fd) ? EIO : 0;
 }
 
@@ -188,7 +189,20 @@ transaction(struct apfs_w *w, unsigned start, unsigned count, unsigned bytes, bo
 	apfs_wvol_close(&v);
 	commit = true;
 	l->coalesce = sorted;
-	OK(apfs_w_io_write(&dev, BS, l));
+	int status = apfs_w_io_write(&dev, BS, l);
+	if (fail_flush) {
+		uint64_t durable = w->durable;
+		assert(status == EIO && t.flush == fail_flush);
+		/* No publication before a successful first flush. A failed last
+		 * flush may expose the complete new root but never acknowledges it. */
+		assert(visible == durable + (fail_flush == 2));
+		assert(t.blocks == l->n + t.file - (fail_flush == 1 ? 2u : 0u));
+		apfs_w_io_done(w, l, status);
+		assert(w->durable == durable);
+		commit = false;
+		return;
+	}
+	OK(status);
 	for (unsigned k = 0; k < l->n; ++k) {
 		OK(read_at(NULL, l->v[k].addr * BS, data, BS));
 		assert(!memcmp(data, l->v[k].data, BS));
@@ -215,6 +229,14 @@ workload(const char *path, unsigned batch)
 	assert(visible == 1);
 	apfs_w_set_deferred(&w, true);
 	cutting = true;
+	if (fail_flush) {
+		transaction(&w, 0, batch, BS, true, false);
+		check_cut();
+		cutting = false;
+		apfs_w_close(&w);
+		fclose(f);
+		return;
+	}
 	if (batch > 1) {
 		for (unsigned i = 0; i < 2; ++i) {
 			transaction(&w, 0, batch, BS, true, true);
@@ -279,8 +301,12 @@ main(int argc, char **argv)
 	assert(argc == 2);
 	workload(argv[1], 1);
 	workload(argv[1], 8);
+	for (fail_flush = 1; fail_flush <= 2; ++fail_flush) workload(argv[1], 8);
+	fail_flush = 0;
 	sorted = true;
 	workload(argv[1], 1);
 	workload(argv[1], 8);
+	for (fail_flush = 1; fail_flush <= 2; ++fail_flush) workload(argv[1], 8);
+	fail_flush = 0;
 	return 0;
 }

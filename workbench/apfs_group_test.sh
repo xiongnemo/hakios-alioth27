@@ -111,6 +111,13 @@ cat <<'C'
 	default: return EINVAL;
 	}
 }
+static int flush_error;
+static unsigned flushes;
+static int rw_dev_flush(void *ctx) { assert(ctx == &m); ++flushes; return flush_error; }
+C
+sed -n '/^rw_clean_sync(/,/^}/p' "$src" | sed '/^rw_clean_sync(/i static int'
+grep -q 'error = rw_clean_sync(rm, error);' "$src"
+cat <<'C'
 static void *caller(void *arg)
 {
 	unsigned n = (unsigned)(uintptr_t)arg;
@@ -157,6 +164,14 @@ static void waves(unsigned fail)
 int main(void)
 {
 	alarm(15);
+	assert(!rw_clean_sync(&m, 0) && flushes == 0);
+	m.rm_explicit_flush = true;
+	assert(!rw_clean_sync(&m, 0) && flushes == 1);
+	assert(rw_clean_sync(&m, EIO) == EIO && flushes == 1);
+	flush_error = EIO;
+	assert(rw_clean_sync(&m, 0) == EIO && flushes == 2);
+	assert(rw_sync_pages(&m, 2) == EIO);
+	m.rm_explicit_flush = false;
 	assert(rw_age_limit(0) == 1000 && rw_age_limit(-1) == 1000 && rw_age_limit(999) == 1000);
 	assert(rw_age_limit(5000) == 5000 && rw_age_limit(10000) == 10000 && rw_age_limit(10001) == 1000);
 	for (unsigned i = 1000; i <= 10000; i += 1000) {

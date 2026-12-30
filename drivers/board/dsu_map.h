@@ -5,6 +5,11 @@
 #define HAKIOS_DSU_MAP_H
 #define D27_PART_FLAG   8u
 #define D27_GET_MAP     2u
+/* This offer requires a kernel that sends explicit flushes. A kernel
+ * that knows only D27_PART_FLAG rejects the extra flag before mounting. */
+#define D27_BARRIER_FLAG   16u
+#define D27_GET_MAP_BARRIER 3u
+#define D27_FLUSH           4u   /* no payload, lba and count both zero */
 #define D27_DATA_NAME   "darwin27data_gsi"
 #define D27_MAGIC       0x314d3744u /* D7M1 */
 #define D27_MAX         16384

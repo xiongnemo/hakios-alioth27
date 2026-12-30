@@ -88,6 +88,7 @@
 static LCK_GRP_DECLARE(apfs_rw_grp, "apfs-rw");
 
 struct apfs_rwnode;
+extern bool ufs_dsu_explicit_flush(dev_t dev);
 
 struct rw_group {
 	uint32_t window_us;
@@ -124,6 +125,7 @@ struct apfs_rwmount {
 	bool                 rm_committer_on;
 	struct rw_group      rm_group;
 	bool                 rm_coalesce;
+	bool                 rm_explicit_flush;
 	uint32_t             rm_commit_ms;
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
@@ -417,6 +419,18 @@ rw_changed(struct apfs_rwmount *rm, int error, const char *what)
 static int rw_commit(struct apfs_rwmount *rm, bool push);
 static int rw_push_cb(vnode_t vp, void *arg);
 
+/* A page push can follow a timer commit, or overwrite allocated blocks
+ * through a cached mapping. No dirty metadata need remain. The DSU loader
+ * in explicit mode still owes those writes a fence. Held here: rm_cmtx. */
+static int
+rw_clean_sync(struct apfs_rwmount *rm, int error)
+{
+	if (error || !rm->rm_explicit_flush) {
+		return error;
+	}
+	return rw_dev_flush(rm);
+}
+
 /*
  * May an operation change the volume now, with BLOCKS of data besides? Called with the lock held exclusive, returns
  * with it so; when the transaction must be committed first (to give back what it freed, or because it has grown),
@@ -472,6 +486,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	if (rm->rm_broken || !rm->rm_dirty) {
 		error = rm->rm_broken ? EIO : 0;
 		rw_unlock(rm);
+		error = rw_clean_sync(rm, error);
 		lck_mtx_unlock(&rm->rm_cmtx);
 		return error;
 	}
@@ -597,7 +612,7 @@ rw_sync_pages(struct apfs_rwmount *rm, vnode_t vp)
 {
 	int error = 0;
 	if (vnode_isreg(vp)) {
-		if (rm->rm_group.window_us) {
+		if (rm->rm_explicit_flush || rm->rm_group.window_us) {
 			(void)cluster_push_err(vp, IO_SYNC, NULL, NULL, &error);
 		} else {
 			(void)cluster_push(vp, IO_SYNC);
@@ -1745,7 +1760,14 @@ apfs_rw_write(struct vnop_write_args *ap)
 		}
 	}
 	if (error == 0 && (ap->a_ioflag & IO_SYNC)) {
-		error = cluster_push(vp, IO_SYNC);
+		if (rm->rm_explicit_flush) {
+			error = rw_sync_pages(rm, vp);
+			if (!error) {
+				error = rw_commit(rm, false);
+			}
+		} else {
+			error = cluster_push(vp, IO_SYNC);
+		}
 	}
 	return error;
 }
@@ -2547,6 +2569,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	rm->rm_mp = mp;
 	rm->rm_devvp = devvp;
 	rm->rm_devblock = devblock;
+	rm->rm_explicit_flush = ufs_dsu_explicit_flush(vnode_specrdev(devvp));
 	rm->rm_volume = volume < 0 ? 0 : volume;
 	/* apfs_coalesce=1: order deferred metadata by block before the first flush. Off by default. */
 	int coalesce = 0;

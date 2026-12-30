@@ -214,6 +214,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	d27_part = -1;
 	d27_disk = NULL;
 	d27_requested = d27_select(pi.cmdline);
+	d27_offer_barriers = d27_requested > 0 && d27_barriers_requested(pi.cmdline);
 	block_write_requested = 0;
 	block_write_part = -1;
 	block_probe_requested = 0;      /* (ufs_probe=, ufs_native=: as asked for this run, not the one before) */
@@ -885,8 +886,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (uint64_t)block_shared.kernel_native.switched_in, (uint64_t)block_shared.kernel_native.switched_out);
 	}
 	if (d27_part >= 0) {
-		print("dsu-data: writes=%d bytes=%d flushed and checked, refused=%d\n",
-		    block_writes, block_write_bytes, block_writes_refused);
+		if (d27_offer_barriers) {
+			print("dsu-data: writes=%d bytes=%d verify=0 flushes=%d refused=%d\n",
+			    block_writes, block_write_bytes, d27_flushes, block_writes_refused);
+		} else {
+			print("dsu-data: writes=%d bytes=%d flushed and checked, refused=%d\n",
+			    block_writes, block_write_bytes, block_writes_refused);
+		}
 		d27_part = -1;
 		d27_disk = NULL;
 	}

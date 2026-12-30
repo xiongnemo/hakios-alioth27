@@ -372,7 +372,8 @@ block_poll(void)
 	was_stage = block_area.watch.stage;
 	watch_stage(WATCH_BLOCK_READ, request);
 	/* (bounded by what this core listed, not by what the shared page says now) */
-	if (part < block_parts_kept && block_part_kept[part].block_size != 0 && count != 0 &&
+	if (part < block_parts_kept && block_part_kept[part].block_size != 0 &&
+	    (count || (op == D27_FLUSH && !lba && (int)part == d27_part)) &&
 	    count <= BLOCK_BUFFER_SIZE / block_part_kept[part].block_size &&
 	    lba < block_part_kept[part].blocks && count <= block_part_kept[part].blocks - lba) {
 		efi_block_io *bio = block_bios[part];
@@ -385,8 +386,10 @@ block_poll(void)
 			}
 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 			bytes = 0;
-		} else if ((int)part == d27_part && block_part_kept[part].flags == D27_PART_FLAG) {
-			s = d27_service(op, lba, count);
+		} else if ((int)part == d27_part) {
+			if (block_part_kept[part].flags == (D27_PART_FLAG | (d27_offer_barriers ? D27_BARRIER_FLAG : 0))) {
+				s = d27_service(op, lba, count);
+			}
 		} else if ((int)part == block_dsu_part) {
 			if (op != BLOCK_OP_READ) {
 				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED: the image is read only here */
@@ -462,9 +465,10 @@ block_poll(void)
 			bytes = 0;              /* an operation this loader does not know: nothing is touched */
 		}
 	}
-	if (d27_part >= 0 && op == BLOCK_OP_WRITE && EFI_ERROR(s)) {
+	if (d27_part >= 0 && (op == BLOCK_OP_WRITE || op == D27_FLUSH) && EFI_ERROR(s)) {
 		block_writes_refused++;
-		print("dsu-data: write refused part=%d lba=%d count=%d status=%x\n", (uint64_t)part, lba, count, s);
+		print("dsu-data: %s refused part=%d lba=%d count=%d status=%x\n",
+		    op == BLOCK_OP_WRITE ? "write" : "flush", (uint64_t)part, lba, count, s);
 	}
 	block_shared.answer.status = (int64_t)s;
 	block_shared.answer.ticks += READ_SYSREG(CNTVCT_EL0) - started;

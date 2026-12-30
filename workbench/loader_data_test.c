@@ -13,7 +13,9 @@ static struct loader_block block_shared;
 static int block_write_part = -1;
 static efi_block_io *block_bios[BLOCK_MAX_PARTS], host, meta;
 static uint64_t block_writes, block_write_bytes;
-static unsigned failed, checked, writes, flushes, physical;
+static unsigned failed, checked, writes, flushes, physical, reads;
+static uint8_t stable[4096];
+static int fail_write;
 static int fail_flush, corrupt;
 #define CHECK(x) do { checked++; if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); failed++; } } while (0)
 #define print(...) ((void)0)
@@ -45,6 +47,7 @@ read_blocks(efi_block_io *io, uint32_t id, uint64_t lba, uint64_t n, void *out)
 		if (lba >= sizeof(metadata) / 4096 || n > sizeof(metadata) - lba * 4096) return EFI_ERROR_BIT;
 		memcpy(out, metadata + lba * 4096, n);
 	} else {
+		reads++;
 		CHECK(n == 4096 && lba == physical);
 		memcpy(out, sector, sizeof(sector));
 		if (corrupt) ((uint8_t *)out)[1] ^= 1;
@@ -56,12 +59,20 @@ static efi_status
 write_blocks(efi_block_io *io, uint32_t id, uint64_t lba, uint64_t n, void *in)
 {
 	CHECK(io == &host && id == 7 && n == 4096 && (lba == 500 || lba == 501 || lba == 1000 || lba == 66533));
+	if (fail_write) return EFI_ERROR_BIT;
 	physical = (unsigned)lba;
 	writes++;
 	memcpy(sector, in, sizeof(sector));
 	return 0;
 }
-static efi_status flush(efi_block_io *io) { flushes++; return fail_flush ? EFI_ERROR_BIT : 0; }
+static efi_status
+flush(efi_block_io *io)
+{
+	flushes++;
+	if (fail_flush) return EFI_ERROR_BIT;
+	memcpy(stable, sector, sizeof(stable));
+	return 0;
+}
 static void u32(uint8_t *p, uint32_t x) { memcpy(p, &x, 4); }
 static void u64(uint8_t *p, uint64_t x) { memcpy(p, &x, 8); }
 
@@ -128,6 +139,11 @@ main(int argc, char **argv)
 	CHECK(d27_select("dsu_data=userdata_gsi") < 0 && d27_select("dsu_data=darwin27data_gsi2") < 0);
 	CHECK(d27_select("ufs_write=1 dsu_data=darwin27data_gsi") < 0);
 	CHECK(d27_select("dsu_data=darwin27data_gsi dsu_data=darwin27data_gsi") < 0);
+	CHECK(d27_barriers_requested("dsu_verify=0") && d27_barriers_requested("a=0 dsu_verify=0 b=0"));
+	const char *safe[] = { "", "dsu_verify", "dsu_verify=", "dsu_verify=1", "xdsu_verify=0",
+		"dsu_verify=00", "dsu_verify=0x0", "dsu_verify=2", "dsu_verify=0 dsu_verify=0",
+		"dsu_verify=1 dsu_verify=0", "dsu_verify=0 dsu_verify", "dsu_verify=0 dsu_verify=" };
+	for (unsigned i = 0; i < sizeof(safe) / sizeof(*safe); i++) CHECK(!d27_barriers_requested(safe[i]));
 	uint8_t hash[32];
 	sha256("abc", 3, hash);
 	CHECK(hash[0] == 0xba && hash[1] == 0x78 && hash[30] == 0x15 && hash[31] == 0xad);
@@ -191,7 +207,78 @@ main(int argc, char **argv)
 	CHECK(d27_service(BLOCK_OP_WRITE, 0, 1));
 	fail_flush = 0; corrupt = 1;
 	CHECK(d27_service(BLOCK_OP_WRITE, 0, 1));
-	CHECK(flushes == 5 && writes == 5 && block_writes == 3);
+	CHECK(flushes == 5 && writes == 5 && block_writes == 3 && reads == 4);
+	CHECK(d27_service(D27_GET_MAP_BARRIER, 0, D27_TRANSFER / 4096) && d27_service(D27_FLUSH, 0, 0));
+	/* A fresh offer for explicit flushes, including three overlaps in
+	 * valid-looking LP copies. Neither protocol may bypass the map checks. */
+	corrupt = 0;
+	d27_offer_barriers = 1;
+	block_shared.parts = 0;
+	d27_part = -1;
+	for (unsigned i = 0; i < 3; ++i) {
+		const unsigned protected[] = { 200, 210, 400 };
+		for (unsigned j = 0; j < 2; ++j) {
+			uint8_t *h = table(j ? copy : page, 1);
+			u64(h + 128 + 128 + 12, protected[i] * 8);
+			seal(h);
+		}
+		CHECK(!d27_offer() && d27_service(BLOCK_OP_WRITE, 0, 1));
+	}
+	table(page, 1); table(copy, 1);
+	CHECK(d27_offer() && block_shared.part[0].flags == (D27_PART_FLAG | D27_BARRIER_FLAG));
+	CHECK(d27_service(D27_GET_MAP, 0, D27_TRANSFER / 4096));
+	CHECK(d27_service(BLOCK_OP_WRITE, 0, 1) && d27_service(D27_FLUSH, 0, 0));
+	CHECK(!d27_service(D27_GET_MAP_BARRIER, 0, D27_TRANSFER / 4096));
+	CHECK(d27_service(D27_FLUSH, 0, 1) && d27_service(D27_FLUSH, 1, 0));
+	CHECK(d27_service(BLOCK_OP_WRITE, 0, 0) && d27_service(BLOCK_OP_WRITE, 1, 2));
+	CHECK(d27_service(BLOCK_OP_WRITE, 65535, 2) && d27_service(BLOCK_OP_WRITE, UINT64_MAX, 1));
+	CHECK(d27_service(BLOCK_OP_WRITE, 65536, 1) && d27_service(BLOCK_OP_WRITE, 2, BLOCK_BUFFER_SIZE / 4096 + 1));
+	media.media_id++;
+	CHECK(d27_service(D27_FLUSH, 0, 0) && d27_service(BLOCK_OP_WRITE, 0, 1));
+	media.media_id--;
+	media.read_only = 1;
+	CHECK(d27_service(BLOCK_OP_WRITE, 0, 1));
+	media.read_only = 0;
+	CHECK(flushes == 5 && writes == 5 && reads == 4);
+	memset(block_buffer, 0x29, 4096);
+	CHECK(!d27_service(BLOCK_OP_WRITE, 65535, 1) && physical == 66533);
+	CHECK(!d27_service(BLOCK_OP_WRITE, 0, 1) && physical == 500);
+	CHECK(flushes == 5 && reads == 4 && writes == 7 && block_writes == 5);
+	CHECK(sector[0] == 0x29 && stable[0] != 0x29);
+	CHECK(!d27_service(D27_FLUSH, 0, 0) && d27_flushes == 1 && stable[0] == 0x29);
+	memset(block_buffer, 0, 4096);
+	CHECK(!d27_service(BLOCK_OP_READ, 0, 1) && block_buffer[0] == 0x29);
+	block_buffer[0] = 0x30;
+	CHECK(!d27_service(BLOCK_OP_WRITE, 0, 1));
+	fail_flush = 1;
+	CHECK(d27_service(D27_FLUSH, 0, 0) && stable[0] == 0x29);
+	memcpy(sector, stable, sizeof(sector));   /* simulated power loss */
+	CHECK(!d27_service(BLOCK_OP_READ, 0, 1) && block_buffer[0] == 0x29);
+	fail_write = 1;
+	CHECK(d27_service(BLOCK_OP_WRITE, 2, 1) && block_writes == 6 && d27_flushes == 1);
+	CHECK(flushes == 7 && writes == 8 && reads == 6);
+
+	/* Same 26 requests and two checkpoint boundaries. Count UEFI calls
+	 * independently of filesystem coalescing and of the kernel totals. */
+	fail_flush = fail_write = 0;
+	for (int explicit = 0; explicit <= 1; ++explicit) {
+		d27_offer_barriers = explicit;
+		block_shared.parts = 0;
+		d27_part = -1;
+		CHECK(d27_offer() && !d27_accepted);
+		CHECK(!d27_service(explicit ? D27_GET_MAP_BARRIER : D27_GET_MAP, 0, D27_TRANSFER / 4096));
+		reads = writes = flushes = 0;
+		uint64_t before = block_write_bytes;
+		for (unsigned i = 0; i < 26; ++i) {
+			memset(block_buffer, i, 4096);
+			CHECK(!d27_service(BLOCK_OP_WRITE, i == 25, 1));
+			if (explicit && i >= 24) CHECK(!d27_service(D27_FLUSH, 0, 0));
+		}
+		CHECK(writes == 26 && block_write_bytes - before == 26 * 4096u);
+		CHECK(reads == (explicit ? 0u : 26u) && flushes == (explicit ? 2u : 26u));
+		CHECK(stable[0] == 25);
+	}
+
 	fprintf(stderr, "loader_data: %u checks, %u failed\n", checked, failed);
 	return failed != 0;
 }

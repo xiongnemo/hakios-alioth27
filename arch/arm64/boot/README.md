@@ -177,12 +177,25 @@ if you made it:
 | --- | --- | --- |
 | A partition named `logdump` | After a run, its log and the kernel's, so that a run that ends in a reset leaves something. A phone without such a partition keeps the log in RAM only. This fork builds the loader without the write (`LOG_PARTITION_WRITE=0`, 2026-12-25: the K40 port's rule is that a run changes nothing on the phone's storage, and the K40 has a `logdump`); the log stays in RAM and is fetched over USB. `LOADER_CFLAGS=-DLOG_PARTITION_WRITE=1` brings the write back. | `src/logstore.c` |
 | The Darwin system image stored as an Android DSU image (`system_gsi`) | Only on `fastboot oem dsu patch OFFSET` followed by a download: into the image's own extents, read back. | `src/dsu_write.c` |
-| `darwin27data_gsi` on the K40 | Only with `bootcpu=7 ufs=2 dsu_data=darwin27data_gsi` and matching, disjoint slot maps. Translates one bounded extent at a time, flushes and reads each write back. Refuses other write modes. | `src/dsu_data.c` |
+| `darwin27data_gsi` on the K40 | Only with `bootcpu=7 ufs=2 dsu_data=darwin27data_gsi` and matching, disjoint slot maps. Translates one bounded extent at a time. By default it flushes and reads each write back. Refuses other write modes. | `src/dsu_data.c` |
 | The port's own partition `darwin` | Only for a kernel started with `ufs_write=1`, only past what the build wrote there, and only if the partition's GPT entry is in every field the one the board file's `storage { }` gives. A board without `storage { }` has no such partition. | `src/ufs_service.c`, `src/own_partition.c` |
 
 Nothing else calls the firmware's `write_blocks`, and `make check` fails if another place appears
 without a row here. No partition table is touched, nothing is erased, and no tool in this repository
 flashes anything.
+
+For K40 Data, `dsu_verify=1` is the default. Only a single exact `dsu_verify=0` asks
+for explicit flushes. The loader marks the disk as requiring them and accepts no
+writes until the kernel requests the map with the matching operation. An older
+kernel refuses that disk. An older loader keeps checking every write.
+
+In explicit mode the kernel prints `dsu-data: verify=0 explicit loader flushes active`.
+Writes still go through the private map, media and range checks on each request.
+Each kernel sync asks the firmware to flush the disk under the write lock. The
+loader's final `verify=0 flushes=N` counts successful firmware flush calls. A
+failed write or flush disables further writes for the run. This mode skips the
+readback check and relies on firmware flushes for durability. A successful write
+alone need not survive power loss.
 
 Renoir is currently started by a resident USB loader from the team's working tree, which is not in this
 repository; it passes the same board name.

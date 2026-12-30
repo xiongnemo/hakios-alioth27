@@ -8,6 +8,30 @@ static struct d27_map d27_private;
 static int d27_requested, d27_part = -1;
 static uint32_t d27_media_id;
 static efi_block_io *d27_disk;
+static int d27_offer_barriers, d27_accepted;
+static uint64_t d27_flushes;
+
+/* Only a single exact dsu_verify=0 opts out. Missing, duplicate and
+ * malformed settings keep the write / flush / readback sequence. */
+static int
+d27_barriers_requested(const char *args)
+{
+	int found = 0;
+	for (const char *p = args; *p; p++) {
+		if ((p != args && p[-1] != ' ') || !starts_with(p, "dsu_verify")) {
+			continue;
+		}
+		const char *suffix = p + sizeof("dsu_verify") - 1;
+		if (*suffix && *suffix != ' ' && *suffix != '=') {
+			continue;
+		}
+		if (found || !starts_with(suffix, "=0") || (suffix[2] && suffix[2] != ' ')) {
+			return 0;
+		}
+		found = 1;
+	}
+	return found;
+}
 
 static int
 d27_select(const char *args)
@@ -53,7 +77,9 @@ d27_offer(void)
 	struct loader_block_part *bp = &block_shared.part[block_shared.parts];
 	memset(bp, 0, sizeof(*bp));
 	memcpy(bp->name, D27_DATA_NAME, sizeof(D27_DATA_NAME));
-	bp->flags = D27_PART_FLAG;
+	bp->flags = D27_PART_FLAG | (d27_offer_barriers ? D27_BARRIER_FLAG : 0);
+	d27_accepted = 0;
+	d27_flushes = 0;
 	bp->unit = 0xffff;
 	bp->lun = 0xff;
 	bp->block_size = 4096;
@@ -76,28 +102,49 @@ d27_service(uint32_t op, uint64_t lba, uint64_t count)
 	efi_status denied = EFI_ERROR_BIT | 15;
 	uint32_t at;
 	uint64_t lo = (uint64_t)(uintptr_t)block_buffer;
-	if (d27_part < 0 || !host || host->media->media_id != d27_media_id || !host->media->present ||
+	if (d27_part < 0 || !host || !host->media || host->media->media_id != d27_media_id || !host->media->present ||
 	    host->media->block_size != 4096 || host->media->last_block != d27_private.limit - 1u ||
-	    !hc_list_is_uefis() || !count || count > BLOCK_BUFFER_SIZE / 4096) {
+	    !hc_list_is_uefis() || count > BLOCK_BUFFER_SIZE / 4096) {
 		return denied;
 	}
 	uint64_t bytes = count * 4096;
-	if (op == D27_GET_MAP && !lba && bytes == D27_TRANSFER) {
+	/* The new map request acknowledges the protocol. Never rely on
+	 * the kernel's copy of the flags to waive per-write verification. */
+	if (op == (d27_offer_barriers ? D27_GET_MAP_BARRIER : D27_GET_MAP) &&
+	    !lba && bytes == D27_TRANSFER) {
+		d27_accepted = 1;
 		memcpy(block_buffer, &d27_private, sizeof(d27_private));
 		memset(block_buffer + sizeof(d27_private), 0, bytes - sizeof(d27_private));
 		clean_dcache(lo, lo + bytes);
 		return 0;
 	}
-	if (d27_piece(&d27_private, lba, count, &at) != count) {
+	if (d27_offer_barriers && !d27_accepted) {
+		return denied;
+	}
+	if (op == D27_FLUSH) {
+		if (!d27_offer_barriers || lba || count || !host->flush_blocks) {
+			return denied;
+		}
+		efi_status status = host->flush_blocks(host);
+		if (!EFI_ERROR(status)) d27_flushes++;
+		return status;
+	}
+	if (!count || d27_piece(&d27_private, lba, count, &at) != count) {
 		return denied;
 	}
 	efi_status s;
 	uint32_t crc = 0;
 	if (op == BLOCK_OP_WRITE && !host->media->read_only) {
 		flush_dcache(lo, lo + bytes);
-		crc = ufs_crc32(block_buffer, bytes);
+		if (!d27_offer_barriers) crc = ufs_crc32(block_buffer, bytes);
 		s = host->write_blocks(host, d27_media_id, at, bytes, block_buffer);
-		if (EFI_ERROR(s) || EFI_ERROR(s = host->flush_blocks(host))) {
+		if (EFI_ERROR(s)) return s;
+		if (d27_offer_barriers) {
+			block_writes++;
+			block_write_bytes += bytes;
+			return s;
+		}
+		if (EFI_ERROR(s = host->flush_blocks(host))) {
 			return s;
 		}
 	} else if (op != BLOCK_OP_READ) {

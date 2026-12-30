@@ -32,7 +32,7 @@ T:	workbench/sparse_driver_test.c
 T:	workbench/ramfs_ledger_test.c
 T:	workbench/ramfs_guard_test.py
 F:	workbench/ramfs_guard_host.c
-K:	ramfs_guard=
+K:	ramfs_guard=, apfs_coalesce=, apfs_group_us=, apfs_commit_ms=
 D:	Documentation/ram-budget.md
 
 AUDIO
@@ -533,7 +533,7 @@ T:	workbench/ufs_driver_test.c
 T:	workbench/ufs_whitelist_test.c
 T:	workbench/ufs_native_read_test.c
 D:	Documentation/porting.md
-K:	ufs=, ufs_native=, ufs_write=, var_apfs=, ramfs_map=, ramfs_map_mb=
+K:	ufs=, ufs_native=, ufs_write=, dsu_verify=, var_apfs=, ramfs_map=, ramfs_map_mb=
 
 THE DRIVERS' COMMON PARTS
 F:	drivers/board/kernel.h

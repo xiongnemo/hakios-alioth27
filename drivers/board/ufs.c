@@ -240,7 +240,7 @@ static int ufs_var_busy_pid;
 static int ufs_write_part = -1;
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
 static const struct d27_map *ufs_dsu;
-static bool ufs_dsu_failed;
+static bool ufs_dsu_failed, ufs_dsu_barriers;
 
 static int
 ufs_denied(const char *why)
@@ -392,7 +392,11 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	if (ufs_dead || ufs_closing) {
 		return EIO;
 	}
-	if (op == BLOCK_OP_READ || op == D27_GET_MAP) {
+	if (op == D27_FLUSH) {
+		if (!ufs_dsu_barriers || part != (uint32_t)ufs_write_part || lba || count || src || dst) {
+			return EINVAL;
+		}
+	} else if (op == BLOCK_OP_READ || op == D27_GET_MAP || op == D27_GET_MAP_BARRIER) {
 		if (part == ufs_last_part && lba == ufs_last_end) {
 			ufs_sequential++;
 		}
@@ -462,14 +466,18 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	}
 	status = ufs_page->answer.status;
 	if (status != 0) {
-		printf("ufs: %s: blocks %llu..%llu: the loader's %s failed (status %llx)\n",
-		    ufs_page->part[part].name, lba, lba + count - 1,
-		    op == BLOCK_OP_WRITE ? "write" : "read", (uint64_t)status);
+		if (op == D27_FLUSH) {
+			printf("ufs: loader Data flush failed (status %llx)\n", (uint64_t)status);
+		} else {
+			printf("ufs: %s: blocks %llu..%llu: the loader's %s failed (status %llx)\n",
+			    ufs_page->part[part].name, lba, lba + count - 1,
+			    op == BLOCK_OP_WRITE ? "write" : "read", (uint64_t)status);
+		}
 		ufs_errors++;
 		return EIO;
 	}
+	if (op == D27_FLUSH) return 0;   /* a barrier transfers no payload */
 	if (op == BLOCK_OP_WRITE) {
-		/* the loader has read the blocks back and found them the same */
 		ufs_writes++;
 		ufs_write_bytes += bytes;
 		return 0;
@@ -533,9 +541,10 @@ hakios_ufs_report(const char *when)
 		    "thread that asked, the queue full\n", when, ufs_async, ufs_queue_most, ufs_async_inline);
 	}
 	if (ufs_write_part >= 0 || ufs_writes != 0 || ufs_write_refused != 0) {
-		printf("ufs: %s: %llu writes into darwin, %llu bytes, read back by the loader; %llu did not "
-		    "finish, %llu refused here\n", when, ufs_writes, ufs_write_bytes, ufs_write_errors,
-		    ufs_write_refused);
+		printf("ufs: %s: %llu writes into darwin, %llu bytes, %s; %llu did not "
+		    "finish, %llu refused here\n", when, ufs_writes, ufs_write_bytes,
+		    ufs_dsu_barriers ? "explicit loader flushes" : "read back by the loader",
+		    ufs_write_errors, ufs_write_refused);
 	}
 }
 
@@ -543,18 +552,20 @@ hakios_ufs_report(const char *when)
  * checked APFS partition. Default off. Incompatible with ufs_native and ufs_write.
  * The exported virtual disk has no raw LU and no contiguous native write
  * window. Validate a private copy of all four maps before publishing it.
- * The resident CPU independently translates each request and verifies it. */
+ * The resident CPU independently checks and translates each request. */
 static bool
 ufs_dsu_init(void)
 {
 	char name[36] = { 0 };
 	uint32_t other;
 	int part = -1;
-	bool asked = PE_parse_boot_argn("dsu_data", name, sizeof(name));
+	bool asked = PE_parse_boot_argn("dsu_data", name, sizeof(name)), barriers = false;
 
 	for (uint32_t i = 0; i < ufs_parts; i++) {
 		if (ufs_page->part[i].flags & D27_PART_FLAG) {
-			if (part != -1 || ufs_page->part[i].flags != D27_PART_FLAG ||
+			const uint8_t flags = ufs_page->part[i].flags;
+			barriers = flags == (D27_PART_FLAG | D27_BARRIER_FLAG);
+			if (part != -1 || (!barriers && flags != D27_PART_FLAG) ||
 			    ufs_page->part[i].block_size != 4096 || ufs_page->part[i].unit != 0xffff ||
 			    ufs_page->part[i].lun != 0xff || ufs_page->part[i].start_lba ||
 			    strcmp((const char *)ufs_page->part[i].name, D27_DATA_NAME)) {
@@ -571,12 +582,20 @@ ufs_dsu_init(void)
 	    PE_parse_boot_argn("ufs_write", &other, sizeof(other)) || PE_parse_boot_argn("ufs_native", &other, sizeof(other))) {
 		return false;
 	}
+	/* Boot argument dsu_verify=1 (default) flushes and checks each K40 Data
+	 * write, =0 uses explicit kernel flushes with a matching loader.
+	 * An old loader never sets the new flag and still verifies every write. */
+	uint32_t verify = 1;
+	if (barriers && (!PE_parse_boot_argn("dsu_verify", &verify, sizeof(verify)) || verify)) {
+		return false;
+	}
 	struct d27_map *map = kalloc_data(D27_TRANSFER, Z_WAITOK);
 	if (!map) {
 		return false;
 	}
 	lck_mtx_lock(&ufs_lock);
-	int error = ufs_request(D27_GET_MAP, (uint32_t)part, 0, D27_TRANSFER / 4096, (uint8_t *)map, NULL);
+	int error = ufs_request(barriers ? D27_GET_MAP_BARRIER : D27_GET_MAP, (uint32_t)part,
+	    0, D27_TRANSFER / 4096, (uint8_t *)map, NULL);
 	lck_mtx_unlock(&ufs_lock);
 	if (error || crc32(0, (const void *)map, sizeof(*map)) != ufs_page->part[part].reserved ||
 	    !d27_valid(map) || ufs_page->part[part].blocks != map->vol[D27_VAR].blocks) {
@@ -584,8 +603,17 @@ ufs_dsu_init(void)
 		return false;
 	}
 	ufs_dsu = map;
+	ufs_dsu_barriers = barriers;
 	ufs_write_part = part;
 	return true;
+}
+
+/* APFS must still ask for a flush on a data-only sync in this mode.
+ * The protocol is fixed at mount, even if the disk later fails. */
+bool
+ufs_dsu_explicit_flush(dev_t dev)
+{
+	return ufs_dsu_barriers && ufs_bmajor >= 0 && dev == makedev(ufs_bmajor, UFS_VAR_MINOR);
 }
 
 static uint64_t
@@ -875,7 +903,7 @@ ufs_var_bytes(void)
 	       ufs_part_bytes((uint32_t)ufs_write_part) - UFS_VAR_FIRST * 4096;
 }
 
-/* Whole blocks: through this kernel's own driver when it is in, else through the loader (flushed, read back) */
+/* Whole blocks: through this kernel's own driver when it is in, else through the loader. */
 static int
 ufs_var_write_blocks(uint64_t offset, const uint8_t *p, uint64_t len)
 {
@@ -903,13 +931,23 @@ ufs_var_flush(void)
 	if (ufs_dsu) {
 		lck_mtx_lock(&ufs_write_mtx);
 		error = (ufs_dsu_failed || ufs_dead) ? EIO : 0;
+		if (!error && ufs_dsu_barriers) {
+			/* Same lock order as ufs_write. A failed durability request
+			 * invalidates pending writes and closes the path for this run. */
+			lck_mtx_lock(&ufs_lock);
+			error = ufshc_list_in() ? EIO :
+			    ufs_request(D27_FLUSH, (uint32_t)ufs_write_part, 0, 0, NULL, NULL);
+			lck_mtx_unlock(&ufs_lock);
+			if (error) {
+				ufs_dsu_failed = true;
+				printf("dsu-data: flush failed, further writes disabled\n");
+			}
+		}
 		lck_mtx_unlock(&ufs_write_mtx);
-	}
-
-	if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
+	} else if (ufs_var_native && ufs_native_on && ufshc_can_write()) {
 		error = ufshc_flush(ufs_var_lun);
 	}
-	/* (through the loader every write is flushed and read back before it is answered) */
+	/* Other loader paths flush and verify each write before returning. */
 	if (error == 0) {
 		os_atomic_inc(&ufs_var_flushes, relaxed);
 	}
@@ -2312,6 +2350,9 @@ hakios_ufs_init(void)
 		(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0600, "rufs_darwin27_data");
 		printf("dsu-data: /dev/ufs_darwin27_data mib=%llu extents=%u loader only, checked\n",
 		    ufs_var_bytes() >> 20, ufs_dsu->vol[D27_VAR].n);
+		if (ufs_dsu_barriers) {
+			printf("dsu-data: verify=0 explicit loader flushes active\n");
+		}
 	} else if (ufs_write_part >= 0) {
 		uint32_t native = 1;
 
