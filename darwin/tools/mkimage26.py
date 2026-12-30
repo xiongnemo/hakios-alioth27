@@ -123,7 +123,11 @@ KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIn
 # mail and messages, whose weights icloudmailagent opens without a second way (10.4 MB), and those of Wallet's
 # FinHealthXPCServices, which threw at its start on the same phone (0.4 MB).
 KEPT_UNDER = ('System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/',
-              'System/Library/PrivateFrameworks/FinHealthCore.framework/ModelResources/')
+              'System/Library/PrivateFrameworks/FinHealthCore.framework/ModelResources/',
+              # The notification server looks for these before falling back to the app.
+              # The two apps have no fallback settings in 24B119. Keep each stock policy.
+              'System/Library/UserNotifications/Bundles/com.apple.Passbook.bundle/',
+              'System/Library/UserNotifications/Bundles/com.apple.PassbookUIService.bundle/')
 LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
