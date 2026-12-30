@@ -4,15 +4,17 @@ sleep 60
 /hakios/bin/ArcFetch --merge-check --args metal_merge=0
 /hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch
 /hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch+metal_fb=gmem:ArcFetch
-/hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
-/hakios/bin/ArcFetch --cover --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
-/hakios/bin/ArcFetch --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
-/hakios/bin/ArcFetch --layers --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
-/hakios/bin/ArcFetch --prim-order --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
-/hakios/bin/ArcFetch --coverage --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
-/hakios/bin/ArcFetch --switch --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
-/hakios/bin/ArcFetch --winding --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
-/hakios/bin/ArcFetch --tile-load --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
-/hakios/bin/ArcFetch --xy-check --args metal_merge=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch
+/hakios/bin/ArcFetch --merge-check --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --cover --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --layers --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --prim-order --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --coverage --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --switch --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --winding --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --tile-load --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
+/hakios/bin/ArcFetch --xy-check --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch+metal_cover=ArcFetch+metal_fs_wave=256
 /hakios/bin/ArcFetch --split-check
 /hakios/bin/ArcFetch --split-check --args metal_gmem_split=ArcFetch+metal_merge=ArcFetch+metal_fs_wave=256+metal_cover=ArcFetch
