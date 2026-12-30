@@ -516,6 +516,10 @@ powers of two. Run `ArcFetch --merge-check --args metal_merge=0` and repeat with
 `metal_merge=ArcFetch`. In addition to the three ordering checks this compares every
 pixel of twenty button composites and their producers. Require 19 joins with
 distinct sources when enabled, zero for a reused Load source and zero when disabled.
+Check each of the six command buffers independently. With merging on, `feeds`
+expects 0/1/1/1/1/1 on automatic routing and 1/1/1/1/1/1 with
+`metal_fb=gmem:ArcFetch`. The other two orders and all disabled runs expect
+zero on every frame. A missing counter or ignored force request fails the run.
 
 An additional A650 trial requires both `metal_merge=backboardd` and
 `metal_merge_rename=backboardd`. Both are off by default. Only a private,
@@ -658,7 +662,10 @@ For a separate A650 trial use `metal_gmem_split=backboardd` (off by
 default). Leave automatic GMEM, normal draw thresholds and static groups
 at their shipping settings. Keep `metal_gmem_native=backboardd` identical
 in both arms when testing promotion from a light history. Omit
-`metal_merge` and other layout trials.
+`metal_merge` and other layout trials. Split and merge both require exclusive
+control of the open pass. The engine gives merge precedence. ArcFetch rejects
+an explicit conflicting `--split-check` request before the first arm. Use
+`metal_gmem_split=ArcFetch+metal_merge=0` in `--args` to test the split.
 
 A native BGRA8 Load/Store pass must still have its original 44-tile grid,
 at least 96 draws, auxiliary writes and a fetch in the first 16 draws

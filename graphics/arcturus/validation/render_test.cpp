@@ -8094,7 +8094,7 @@ TEST(small_rectangles_under_a_whole_scissor_are_no_layers) {
 // large one read, or draws into the same memory, where a copy stands between them, and with merging off.
 TEST(a_pass_left_open_takes_the_next_draws_into_its_target) {
     enum Between { apart, feedsIt, readsIt, drawsWhatItRead, sameTarget, copyBetween, off, tooMany };
-    for (Between b : {apart, feedsIt, readsIt, drawsWhatItRead, sameTarget, copyBetween, off, tooMany}) {
+    for (unsigned threshold : {32u, 0u}) for (Between b : {apart, feedsIt, readsIt, drawsWhatItRead, sameTarget, copyBetween, off, tooMany}) {
         Rig r;
         auto screen = target(r, 1024, 1024), blur = target(r, 256, 256), other = target(r, 1024, 1024), copy = target(r, 256, 256);
         RenderPass large, small;
@@ -8106,10 +8106,10 @@ TEST(a_pass_left_open_takes_the_next_draws_into_its_target) {
         reads.textures = {b == readsIt ? screen.get() : b == drawsWhatItRead || b == feedsIt ? blur.get() : other.get()};
         reads.samplers = {&sampler};
         render::tileWaits = false;
-        for (unsigned frame = 0; frame < 3; ++frame) {
+        for (unsigned frame = 0; frame < 6; ++frame) {
             auto cb = r.queue->commandBuffer();
-            cb->setGmemMinDraws(32);
-            cb->setGmemTuned(true);
+            cb->setGmemMinDraws(threshold);
+            cb->setGmemTuned(threshold != 0);
             cb->setGmemOff(0x04000200u);
             cb->setPassMerge(b != off);
             const auto drawLarge = [&](unsigned n, bool again = false) {
@@ -8131,8 +8131,8 @@ TEST(a_pass_left_open_takes_the_next_draws_into_its_target) {
             cb->commit();
             cb->waitUntilCompleted();
             CHECK(cb->status() == CommandBuffer::kCompleted);
-            // (the first time its like is not known: recorded both ways, which does not wait)
-            const bool merged = (b == apart || b == feedsIt) && frame != 0;
+            // Forced tiles can park even the first frame.
+            const bool merged = (b == apart || b == feedsIt) && (!threshold || frame != 0);
             CHECK_EQ(cb->counts().mergedPasses, merged ? 1u : 0u);
             CHECK_EQ(cb->counts().passes, merged || b == sameTarget ? 2u : 2u + between);   // (the same target: its Clear, and all after it)
             CHECK_EQ(cb->counts().draws, 5u + between);
