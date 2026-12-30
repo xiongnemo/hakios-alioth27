@@ -1459,7 +1459,10 @@ apfs_w_commit(struct apfs_w *w)
 		b->dirty = false;
 	}
 	w->ndirty = 0;
-	/* 5. the ephemeral objects: the free queues' trees (their counts into the space manager), the reaper, the space manager */
+	/* 5. Emit the full set of ephemeral objects in checkpoint-map order.
+	 * Even an idle reaper needs this checkpoint's xid and checksum.
+	 * Reusing an old map entry would leave a hole in the live ring.
+	 * Restamping the old block would destroy the fallback checkpoint. */
 	if ((err = fq_build(w, APFS_SFQ_IP, &el)) != 0 || (err = fq_build(w, APFS_SFQ_MAIN, &el)) != 0) {
 		goto out;
 	}

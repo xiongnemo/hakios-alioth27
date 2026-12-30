@@ -161,6 +161,21 @@ transaction(struct apfs_w *w, unsigned start, unsigned count, unsigned bytes, bo
 	OK(apfs_w_commit(w));
 	struct apfs_wiolist *l = apfs_w_take_io(w);
 	assert(l && l->super_from + 2 == l->n && l->v[l->super_from].addr && !l->v[l->n - 1].addr);
+	/* These tiny transactions fit even the two queue trees in one block
+	 * each. Check the map's data run before any device-side combining. */
+	if (cutting && count == 1) {
+		assert(l->super_from >= 5);
+		unsigned first = l->super_from - 5;
+		assert(!strcmp(kind(&l->v[first+4], &v), "map"));
+		const char *names[] = { "fq", "fq", "reaper", "sm" };
+		for (unsigned j = 0; j < 4; ++j) {
+			const struct apfs_wio *io = &l->v[first+j];
+			const struct apfs_obj_phys *obj = (const void *)io->data;
+			assert(!strcmp(kind(io, &v), names[j]));
+			assert(io->addr == l->v[first].addr + j && obj->o_xid == l->xid);
+			assert((obj->o_type & APFS_OBJ_STORAGETYPE_MASK) == APFS_OBJ_EPHEMERAL);
+		}
+	}
 	if (trace) {
 		printf("xid=%llu files=%u each=%u %s:", (unsigned long long)l->xid, count, bytes,
 		    replace ? "publish" : "overwrite");
