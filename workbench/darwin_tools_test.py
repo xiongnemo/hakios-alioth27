@@ -755,6 +755,48 @@ class ActionMarks(unittest.TestCase):
         for name in ('fps', 'apps'):
             self.check_tour((ROOT / ('darwin/userland/rc.jobs.' + name)).read_text())
 
+    def test_switch_tour(self):
+        tour = (ROOT / 'darwin/userland/rc.jobs.switch').read_text()
+        self.assertLess(len(tour.encode()), 65536)
+        lines = [line.split()[1:] for line in tour.splitlines() if line.startswith(self.tool.TOUCH)]
+        self.assertTrue(all(0 < len(parts) < self.tool.MAX_WORDS for parts in lines))
+        self.assertEqual(lines[-1][:5], ['swipe', '0.5', '0.995', '0.5', '0.55'])
+        apps = ['com.apple.' + bundle for bundle in ('Preferences', 'calculator', 'mobilenotes', 'mobilecal')]
+        opens, actions, seen = [], [], []
+        for parts in lines:
+            if parts[0] == 'open':
+                opens.append(parts[1])
+            elif parts[0] == 'mark':
+                tag = parts[1][:-6]
+                self.assertRegex(tag, r'^a[0-9]{3}-[a-z0-9-]{1,37}$')
+                self.assertEqual(tag[:4], 'a%03d' % (len(seen) + 1))
+                self.assertEqual(parts[1], tag + '-start')
+                self.assertEqual(parts[-4:], ['mark', tag + '-end', 'wait', parts[-1]])
+                self.assertEqual(parts[-6], 'wait')
+                seen.append(tag[5:])
+                actions.append((opens, parts[2:-6]))
+                opens = []
+        sequence = ['arc1', 'arc2', 'arc3', 'arc4', 'bar-r1', 'bar-l1', 'bar-r2', 'bar-l2',
+                    'switch-up', 'switch-r1', 'switch-l', 'switch-r2', 'switch-tap']
+        self.assertEqual(seen, ['desk-l', 'desk-r'] + ['r%d-%s' % (r, what)
+                                                      for r in (1, 2) for what in sequence])
+        self.assertEqual(actions[2:15], actions[15:])
+        arc = 'path 0.25,0.99@0 0.30,0.82@100 0.45,0.72@200 0.64,0.74@300 0.80,0.84@400 0.90,0.93@450'
+        for i, (reopened, words) in enumerate(actions[2:15]):
+            self.assertEqual(reopened, apps if i == 0 else [apps[-1]] if i in (3, 4, 8) else [])
+            if i < 4:
+                self.assertEqual(words, arc.split())
+            elif i < 8:
+                start, end = (0.8, 0.2) if i % 2 else (0.2, 0.8)
+                self.assertEqual(words, ['path', f'{start},0.985@0', f'{end},0.985@250'])
+            elif i == 8:
+                self.assertEqual(words, ['path', '0.5,0.995@0', '0.5,0.56@250', '0.5,0.56@850'])
+            elif i < 12:
+                self.assertEqual(words[0], 'swipe')
+                self.assertEqual(float(words[1]) < float(words[3]), i != 10)
+            else:
+                self.assertEqual(words, ['tap', '0.50', '0.50'])
+
     def test_gestures(self):
         h = self.tool.TOUCH
         marked = self.check_tour(
