@@ -87,7 +87,10 @@ def boot_line(args, seconds, epoch, persistent=False):
                     'system_gsi' in k or 'userdata_gsi' in k for k in args), 'conflicting boot argument')
     require(sum(k.lstrip('-').startswith('bootcpu') for k in args) == 1, 'conflicting bootcpu')
     data = 'ufs=2 dsu_data=darwin27data_gsi ' if persistent else ''
-    line = f'loader_return_after={seconds} epoch={epoch} ' + data + ' '.join(args)
+    # init trusts epoch= as a fresh measurement and replaces db/rtc-offset.
+    # A resident bundle must reuse the calibration from a host-assisted boot.
+    clock = '' if persistent else f'epoch={epoch} '
+    line = f'loader_return_after={seconds} ' + clock + data + ' '.join(args)
     require(len(line) <= 780 and line.isascii() and line.isprintable(), 'bad boot line or longer than 780')
     return line.encode('ascii') + b'\0'
 
