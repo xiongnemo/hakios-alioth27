@@ -541,6 +541,13 @@ CMSetAttachment(CFTypeRef target, CFStringRef key, CFTypeRef value, CMAttachment
 #define CVBufferGetAttachment   CMGetAttachment
 #define CVBufferSetAttachment   CMSetAttachment
 
+#define kCVPixelBufferPixelFormatTypeKey CFSTR("PixelFormatType")
+static __attribute__((unused)) CFDictionaryRef
+CVPixelBufferPoolGetPixelBufferAttributes(CVPixelBufferPoolRef pool)
+{
+	return pool->attachments;
+}
+
 static CVPixelBufferPoolRef
 pool_make(uint32_t width, uint32_t height, uint32_t format)
 {
@@ -549,6 +556,11 @@ pool_make(uint32_t width, uint32_t height, uint32_t format)
 	p->width = width;
 	p->height = height;
 	p->format = format;
+	int64_t fmt = format;
+	CFNumberRef code = CFNumberCreate(NULL, kCFNumberSInt64Type, &fmt);
+	p->attachments = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	CFDictionarySetValue(p->attachments, kCVPixelBufferPixelFormatTypeKey, code);
+	CFRelease(code);
 	return p;
 }
 
@@ -1095,6 +1107,65 @@ scenario_frames(void)
 
 /* Synthetic read-only pages, one descriptor per picture, one port even
  * before the first read. A fourth read of a lease would get EIO. */
+/* CAM7: first the graph asks for a stream configuration before a
+ * videoFormat exists, then reads it back, then sends just the pool. */
+static void
+check_picture_configs(CMBaseObjectRef st)
+{
+	CFStringRef property = CFSTR("VideoOutputConfigurations"), pf = CFSTR("PixelFormat");
+	CFStringRef count = CFSTR("BufferPoolCountForCaptureStream");
+	CFMutableDictionaryRef request = (CFMutableDictionaryRef)new_dict();
+	CFMutableDictionaryRef unset = (CFMutableDictionaryRef)new_dict();
+	put(unset, "PixelFormat", number_i(0));
+	put(unset, "BufferPoolCountForCaptureStream", number_i(4));
+	CFDictionarySetValue(request, CFSTR("PrimaryScaler"), unset);
+	CFDictionarySetValue(request, CFSTR("SecondaryScaler"), unset);
+	put(request, "StillImage", new_dict());
+	put(request, "Metadata", new_dict());
+	CHECK(stream_set_property(st, property, request) == 0, "first format request");
+	CFDictionaryRef answered = NULL;
+	CHECK(stream_copy_property(st, property, NULL, &answered) == 0 && answered, "format readback");
+	for (int i = 0; i < OUTPUTS; i++) {
+		CFStringRef key = CFStringCreateWithCString(NULL, output_names[i], 0);
+		CFDictionaryRef c = CFDictionaryGetValue(answered, key);
+		const struct cf *v = c ? CFDictionaryGetValue(c, pf) : NULL;
+		CHECK(v && v->integer == PF_420F, "zero or absent -> 420f for %s", output_names[i]);
+		CFRelease(key);
+	}
+	CHECK(CFDictionaryGetValue(answered, CFSTR("Metadata")) && output_index(CFSTR("Metadata")) < 0,
+	    "metadata survives negotiation without a new output");
+	CHECK(((const struct cf *)CFDictionaryGetValue(unset, pf))->integer == 0, "no mutation of caller");
+	CFRelease(answered);
+	CFMutableDictionaryRef patch = (CFMutableDictionaryRef)new_dict();
+	put(patch, "BufferPool", pool_make(8, 8, PF_420F));
+	set_one(st, "VideoOutputConfigurations", "PrimaryScaler", patch);
+	CHECK(stream_copy_property(st, property, NULL, &answered) == 0, "pool readback");
+	CFDictionaryRef c = CFDictionaryGetValue(answered, CFSTR("PrimaryScaler"));
+	CHECK(c && CFDictionaryGetValue(c, count) && CFDictionaryGetValue(c, pf) &&
+	    CFDictionaryGetValue(c, CFSTR("BufferPool")), "pool assignment retains format and count");
+	put(patch, "PixelFormat", number_i(PF_BGRA));
+	CFDictionarySetValue(request, CFSTR("StillImage"), patch);
+	CHECK(stream_set_property(st, property, request) == ERR_PARAM, "pool and explicit request must agree");
+	CHECK(stream_of(st)->out[0].config == c, "failed request rolls back all outputs");
+	CFRelease(answered);
+	put(patch, "BufferPool", pool_make(8, 8, PF_BGRA));
+	set_one(st, "VideoOutputConfigurations", "StillImage", patch);
+	c = stream_of(st)->out[2].config;
+	CHECK(c && ((const struct cf *)CFDictionaryGetValue(c, pf))->integer == PF_BGRA, "explicit BGRA preserved");
+	CFMutableDictionaryRef crop = (CFMutableDictionaryRef)new_dict();
+	CFDictionarySetValue(crop, CFSTR("GeometricDistortionCorrectionEnabled"), kCFBooleanFalse);
+	set_one(st, "VideoOutputConfigurations", "StillImage", crop);
+	c = stream_of(st)->out[2].config;
+	const struct cf *retained = c ? CFDictionaryGetValue(c, pf) : NULL;
+	CHECK(retained && retained->integer == PF_BGRA, "GDC delta does not reset the negotiated format");
+	set_one(st, "VideoOutputConfigurations", "StillImage", unset);
+	CHECK(!CFDictionaryGetValue(stream_of(st)->out[2].config, CFSTR("BufferPool")), "new request drops old pool");
+	CFRelease(crop);
+	CFRelease(patch);
+	CFRelease(unset);
+	CFRelease(request);
+}
+
 static void
 scenario_imx582(void)
 {
@@ -1106,6 +1177,7 @@ scenario_imx582(void)
 	raw_address = ((uintptr_t)p + HAKIOS_CAMERA_PAGE - 1) & ~(uintptr_t)(HAKIOS_CAMERA_PAGE - 1);
 	kernel.fault_after = 4;
 	device_make();
+	check_picture_configs(stream_back);
 	preview_configure(stream_back);
 	struct stream *s = stream_of(stream_back);
 	CHECK(s->main_only && !s->camera->front, "only the wired rear camera");
