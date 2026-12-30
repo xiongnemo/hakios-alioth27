@@ -234,9 +234,32 @@ on_cci(vm_offset_t address)
 	return address == GPIO_CFG(101) || address == GPIO_IO(101) || address == GPIO_CFG(102) || address == GPIO_IO(102);
 }
 
+/* Exercise the K40 production poll loop, including separate DONE and RUP.
+ * No frame memory is dereferenced by this interrupt/ownership model. */
+static struct {
+	bool active, short_frame, dma_fault, overflow, early;
+	unsigned sample, updates, bad_address;
+	uint32_t events[8], status1, violation0, violation1;
+} lite;
+
 uint32_t
 hakios_test_rd(vm_offset_t address)
 {
+	if (lite.active) {
+		if (address == ife + K_BUS_IRQ_STATUS0) {
+			if (lite.sample == 2 && !(lite.events[1] & K_BUS_RUP0) && place[0].state == PLACE_READY) lite.early = true;
+			if (lite.sample >= 8 || !lite.events[lite.sample]) { darwin_open = false; return 0; }
+			return lite.events[lite.sample++];
+		}
+		if (address == csid + K_CSID_RDI0_BYTES_PING || address == csid + K_CSID_RDI0_BYTES_PONG)
+			return lite.short_frame ? 14999999 : 15000000;
+		if (address == ife + K_BUS_IRQ_STATUS1) return lite.sample == 2 ? lite.status1 : 0;
+		if (address == ife + K_BUS_VIOLATION0) return lite.violation0;
+		if (address == ife + K_BUS_VIOLATION1) return lite.violation1;
+		if (address == smmu_context + SMMU_CB_FSR) return lite.dma_fault ? SMMU_FSR_ALL : 0;
+		if (address == csid + K_CSID_RDI0_IRQ_STATUS) return lite.overflow ? K_RDI_IRQ_OVERFLOW : 0;
+		return 0;
+	}
 	if (audit_cci && !on_cci(address)) {
 		outside_cci++;
 		return 0;
@@ -276,6 +299,18 @@ hakios_test_rd(vm_offset_t address)
 void
 hakios_test_wr(vm_offset_t address, uint32_t value)
 {
+	if (lite.active) {
+		if (address == ife + K_WM0_IMAGE_ADDR) {
+			uint64_t off = value - FRAME_ADDRESSES;
+			if (off >= ring_bytes || off % ring_place_bytes || place[off / ring_place_bytes].state != PLACE_QUEUED)
+				++lite.bad_address;
+		}
+		if (address == ife + K_IFE_REG_UPDATE) {
+			if (value != 1) ++lite.bad_address;
+			++lite.updates;
+		}
+		return;
+	}
 	if (audit_cci && !on_cci(address)) {
 		outside_cci++;
 		return;
@@ -868,13 +903,72 @@ alioth_imx582(void)
 	    !device.active && !outside_cci && !ife_model.streaming && !ctab, "side effect of read-only ID");
 }
 
+static void
+alioth_completion(void)
+{
+	for (unsigned i = 0; i < hakios_board_count; i++)
+		if (!strcmp(hakios_boards[i].name, "alioth")) found = &hakios_boards[i];
+	kona = true;
+	level = 1;
+	for (unsigned n = 1; n <= 3; ++n) {
+		kr.limit = n;
+		CHECK(kona_prepare(), "the board's gate, TITAN and sensor pin mapping at %u", n);
+		CHECK(gcc == 0x100000 && (n < 2 || camcc == 0xad00000) && (n < 3 || tlmm == 0xf100000) &&
+		    !rsc && !ife && !kona_nom_attempted, "mapping outside this level");
+	}
+	CHECK(hakios_board()->pins.tlmm + tlmm_pin_offset(48) == 0xf530000 &&
+	    hakios_board()->pins.tlmm + tlmm_pin_offset(101) == 0xf965000, "pins on wrong tiles");
+	level = 5;
+	ife = 0xacd9000;
+	csid = ife + 0x200;
+	smmu_context = 0x15090000;
+	kona_dma.active = true;
+	ring = frames = 0x1000000;
+	ring_frame_bytes = 5008u * 3000;
+	ring_place_bytes = round_page(ring_frame_bytes) + PLACE_SPARE;
+	ring_bytes = frames_bytes = RING * ring_place_bytes;
+	for (unsigned trial = 0; trial < 13; ++trial) {
+		memset(&lite, 0, sizeof(lite));
+		memset(place, 0, sizeof(place));
+		lite.active = true;
+		darwin_frames_done = 0;
+		darwin_open = true;
+		place[0].state = PLACE_WRITING;
+		lite.events[0] = K_BUS_RUP0;
+		lite.events[1] = K_BUS_DONE0;
+		lite.events[2] = K_BUS_RUP0;
+		if (trial == 1) lite.events[2] = 0; /* no permission to publish */
+		if (trial == 2) lite.events[0] = K_BUS_DONE0;
+		if (trial == 3) lite.events[1] = K_BUS_RUP0;
+		if (trial == 4) lite.short_frame = true;
+		if (trial == 5) lite.dma_fault = true;
+		if (trial == 6) lite.overflow = true;
+		if (trial == 7) { lite.events[1] |= K_BUS_RUP0; lite.events[2] = 0; }
+		if (trial == 8) lite.status1 = 1; /* DONE0 plus the normal second status word */
+		if (trial == 9) lite.status1 = 2;
+		if (trial == 10) lite.status1 = 3;
+		if (trial == 11) lite.violation0 = 1;
+		if (trial == 12) lite.violation1 = 1;
+		bool ok = kona_frames();
+		CHECK(ok == (trial <= 1 || trial == 7 || trial == 8), "IRQ order %u", trial);
+		CHECK(!lite.early && !lite.bad_address, "early release or unsafe target %u", trial);
+		bool publish = trial == 0 || trial == 7 || trial == 8;
+		if (trial >= 8) CHECK(darwin_frames_done == (trial == 8), "DONE0 and STATUS1=%u, trial %u", lite.status1, trial);
+		CHECK((place[0].state == PLACE_READY) == publish, "retirement %u", trial);
+		if (publish) {
+			CHECK(lite.updates == 2 && place[0].sequence == 1 && place[1].state == PLACE_WRITING &&
+			    place[2].state == PLACE_QUEUED, "rotation %u", trial);
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "long_frame_asked", long_frame_asked }, { "smmu_found_not_taken", smmu_found_not_taken },
 		{ "two_switched_supplies", two_switched_supplies }, { "no_tables_no_frames", no_tables_no_frames },
-		{ "second_bus", second_bus }, { "alioth_imx582", alioth_imx582 },
+		{ "second_bus", second_bus }, { "alioth_imx582", alioth_imx582 }, { "alioth_completion", alioth_completion },
 	};
 
 	if (argc < 2) {

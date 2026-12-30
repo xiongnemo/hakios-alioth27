@@ -1,6 +1,10 @@
 """Offline alioth camera tests. No device tree or vendor files needed."""
 from io import BytesIO
+from pathlib import Path
 import struct
+import tempfile
+
+import alioth_imx582 as imx
 import unittest
 
 from alioth_camera import Model, PANEL, SENSORS, VIO, read_power, sequence
@@ -88,6 +92,57 @@ class AliothCameraTest(unittest.TestCase):
                     self.assertIsNone(model.sensor)
                     model.probe(SENSORS[0], 1, 1)
                     self.assertEqual(model.active, existing | ({PANEL} if sticky else set()))
+
+
+class ImxTablesTest(unittest.TestCase):
+    @staticmethod
+    def v2(symbols):
+        blob = bytearray(0xa0)
+        blob[:20] = b"QTI Chromatix Header"
+        blob[32:32 + 23] = b"Parameter Parser V2.0.0"
+        table, pool = bytearray(), bytearray()
+        for k, (name, value) in enumerate(symbols):
+            table += struct.pack("<Q40s3Q", 1000 + k, name, 0, len(pool), len(value))
+            pool += value
+        struct.pack_into("<2I", blob, 0x98, 0xa0, 3)
+        blob += struct.pack("<9Q", 0, 0xe8, len(table), 1, 0xe8 + len(table), len(pool), 2, 0, 0)
+        return blob + table + pool
+
+    def test_settings(self):
+        reg = struct.pack("<10Q", 0, 0, 1, 1, 1001, 2, 1, 0, 1, 1002)
+        v = self.v2([(b"regSetting", reg), (b"registerData", struct.pack("<Q", 77)),
+                     (b"delayUs", struct.pack("<Q", 33))])
+        self.assertEqual(imx.registers(imx.CamX(v), 1, 1000), struct.pack("<HHII", 1, 77, 0x102, 33))
+        for short in (v[:3], v[:100], v[:-1]):
+            with self.assertRaises((ValueError, struct.error)):
+                imx.CamX(short)
+        v[-96] = 1   # a slave override
+        with self.assertRaises(ValueError):
+            imx.registers(imx.CamX(v), 1, 1000)
+
+    def test_tuning(self):
+        symbols = []
+        for name, values in ((b"cc13", [float(i % 4 == 0) for i in range(9)]),
+                             (b"cc13", [0.5] * 9), (b"lsc34", ([2.] * 221 + [99.]) * 4)):
+            ref = len(symbols) + 1000
+            symbols += [(b"mod_" + name + b"_led_idx_data", struct.pack("<3Q", 0, 1, ref + 1)),
+                        (b"aec", struct.pack("<6Q", 0, 0, 0, 0, 1, ref + 2)),
+                        (b"cct", struct.pack("<2Q%df" % len(values), 0, 0, *values))]
+        want = b"RWCISP02"
+        for values in ([0.5] * 9, [2.] * 884):
+            want += struct.pack("<I8xI8x%df" % len(values), 1, 1, *values)
+        self.assertEqual(imx.tuning(imx.CamX(self.v2(symbols))), want + bytes(4))
+        with self.assertRaises(ValueError):
+            imx.tuning(imx.CamX(self.v2(symbols[:3])))
+
+    def test_fitted(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td)
+            for fitted in ("", "alioth_a_imx582_wide\nalioth_b_imx582_wide", "../alioth_a_imx582_wide"):
+                (src / "fitted").write_text(fitted)
+                with self.assertRaises(ValueError):
+                    imx.extract(src, src / "fw")
+            self.assertFalse((src / "fw").exists())
 
 
 if __name__ == "__main__":

@@ -48,6 +48,9 @@
  *
  * Nothing here is done unless a boot-arg asks for it:
  *
+ * The list below describes SM7325. On alioth a hardware trial also needs
+ * an explicit board opt-in. See alioth_camera_steps.h for that sequence.
+ *
  *   cam=1   a look, reading only: the camera's clocks and power domain as they are, the pins, the
  *           PM8008i's reset pin, and if it is out of reset the PM8008i itself (its chip enable and
  *           the two LDOs)
@@ -86,6 +89,11 @@
 #include <miscfs/devfs/devfs.h>
 #include <sys/board/audio.h>
 #include <sys/board/camera.h>
+#include <sys/board/camera_map.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
+#include <sys/proc_private.h>
+#include <sys/vnode.h>
 #include <sys/board/input.h>
 
 #include "kernel.h"
@@ -94,11 +102,19 @@
 #include "board.h"
 #include "log.h"
 
+#include "alioth_camera_table.h"
+#include "alioth_camera_steps.h"
+
 static uint32_t level;
+static bool kona;
+static struct kona_request kr;
+static bool kona_send(const uint8_t *, unsigned);
+static bool kona_session(void);
 static bool broken, leaving;
 
 HAKIOS_DEFINE_SAY(!leaving && ml_get_interrupts_enabled())
 
+#define HAKIOS_MMIO_EXACT
 #include "mmio.h"
 #include "time.h"
 
@@ -1018,6 +1034,10 @@ ctab_load(void)
 	const uint8_t *at, *end;
 
 	ctab = (const struct ctab_head *)hakios_wifi_file(hw->tab, &ctab_size);
+	if (kona && !alioth_imx582_table_valid(ctab, ctab_size)) {
+		say("camera: IMX582 table rejected\n");
+		return false;
+	}
 	if (ctab == NULL || ctab_size < sizeof(*ctab) || memcmp(ctab->magic, "RWCTAB02", 8) != 0 || ctab->modes == 0 ||
 	    ctab->modes > 16) {
 		say("camera: no %s (RWCTAB02) in fw/ of the small image (made from fw-camera/ when it is built)\n", hw->tab);
@@ -2612,7 +2632,7 @@ sensor_table(const char *name)
 			out[n++] = (uint8_t)(e[i].data >> 8);
 		}
 		out[n++] = (uint8_t)e[i].data;
-		if (broken || !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0)) {
+		if (broken || (kona ? !kona_send(out, n) : !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0))) {
 			say("camera: \"%s\" %u: %#x <- %#x not acknowledged\n", name, i, e[i].address, e[i].data);
 			give_up("a sensor write nobody acknowledged");
 			return false;
@@ -2815,6 +2835,7 @@ sensor_write(uint16_t address, uint16_t value, bool sixteen)
 {
 	uint8_t out[4] = { (uint8_t)(address >> 8), (uint8_t)address, (uint8_t)(value >> 8), (uint8_t)value };
 
+	if (kona) return sixteen && kona_send(out, 4);
 	if (hw->regs == REGS_OV_PAGED) {
 		out[0] = (uint8_t)address;
 		out[1] = (uint8_t)value;
@@ -3322,6 +3343,11 @@ exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 {
 	bool ok;
 
+	if (kona) {
+		if (gain < 256 || gain > 4096) return false;
+		uint32_t code = 1024 - (1024u * 256 + gain / 2) / gain;
+		gain = code > 960 ? 960 : code;
+	}
 	switch (hw->regs) {
 	case REGS_SMIA:
 		ok = sensor_table("holdon") && sensor_write(0x0340, (uint16_t)frame_lines, true) && sensor_write(0x0202, (uint16_t)lines, true) &&
@@ -3351,20 +3377,26 @@ exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 	return true;
 }
 
+static bool fake;
+#include "alioth_camera_map.h"
+
 static void
 ring_free(void)
 {
+	void *storage = NULL;
 	lck_mtx_lock(&darwin_lock);
 	while (darwin_readers > 0) {
 		(void)msleep(&darwin_readers, &darwin_lock, PZERO, "hakios-camera-readers", NULL);
 	}
+	if (kona_live()) storage = kona_storage_detach();
 	lck_mtx_unlock(&darwin_lock);
 	if (page_tables != 0) {
 		kmem_free(kernel_map, page_tables, ring_tables_bytes);
 		page_tables = 0;
 	}
 	if (ring != 0) {
-		kmem_free(kernel_map, ring, ring_bytes);
+		if (storage) hakios_cam_drop(storage);
+		else kmem_free(kernel_map, ring, ring_bytes);
 		ring = 0;
 	}
 	frames = 0;
@@ -3377,7 +3409,8 @@ ring_alloc(uint32_t frame_bytes)
 	ring_frame_bytes = frame_bytes;
 	ring_place_bytes = round_page(frame_bytes) + PLACE_SPARE;
 	ring_bytes = RING * ring_place_bytes;
-	if (kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (kona_live() ? !kona_storage_alloc(&ring) :
+	    kmem_alloc(kernel_map, &ring, ring_bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		say("camera: no memory for %u frames (%llu KB)\n", RING, ring_bytes >> 10);
 		ring = 0;
 		return false;
@@ -3694,7 +3727,6 @@ darwin_session(void)
  * the media library, the capture graph, Camera.app) runs as it does on the phone and has a known
  * picture to show. cam_fake_fps: frames a second (default 5: QEMU's processor is slow).
  */
-static bool fake;
 
 /* the bars' linear reflectance, R, G, B in thousandths */
 static const uint16_t fake_bars[8][3] = {
@@ -3849,6 +3881,7 @@ darwin_res(void)
 static int
 camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	if (kona_live()) return kona_camera_open(p);
 	if (broken) {
 		return EIO;
 	}
@@ -3860,6 +3893,7 @@ camdev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused 
 static int
 camdev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	if (kona_live()) { kona_camera_close(); return 0; }
 	darwin_open = false;
 	darwin_wanted = false;
 	wakeup(DARWIN_OPEN_CHANNEL);
@@ -3874,15 +3908,24 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	int b = -1, error = 0;
 	vm_offset_t at;
 	uint32_t frame_bytes;
+	bool loaned = false;
 
 	lck_mtx_lock(&darwin_lock);
+	if (kona_live() && (error = kona_check_read((uint64_t)uio_resid(uio)))) {
+		lck_mtx_unlock(&darwin_lock);
+		return error;
+	}
 	darwin_last_read = darwin_ms();
 	if (!darwin_streaming && !darwin_wanted) {
 		darwin_wanted = true;
 		wakeup(DARWIN_OPEN_CHANNEL);
 	}
 	for (;;) {
-		if (broken) {
+		if (kona_live() && (error = kona_check_read((uint64_t)uio_resid(uio)))) {
+			lck_mtx_unlock(&darwin_lock);
+			return error;
+		}
+		if (broken || (kona_live() && leaving)) {
 			lck_mtx_unlock(&darwin_lock);
 			return EIO;
 		}
@@ -3937,15 +3980,23 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	f.frame_lines_max = FRAME_LINES_MAX;
 	f.margin = EXPOSURE_MARGIN;
 	f.sensor = hw_index;
-	f.focus = af_position;
+	f.focus = kona_live() ? HAKIOS_CAMERA_NO_FOCUS : af_position;
 	strlcpy(f.chip, hw->chip, sizeof(f.chip));
 	f.upside_down = hakios_board()->cameras.sensors[hw_index].upside_down;
 	f.darwin_back = hakios_board()->cameras.darwin_sensor;
-	f.darwin_front = hakios_board()->cameras.darwin_front;
+	f.darwin_front = kona ? 0xff : hakios_board()->cameras.darwin_front;
+	if (kona_live()) {
+		f.unused = HAKIOS_CAMERA_LOAN;
+		if (uio_resid(uio) == (user_ssize_t)sizeof(struct hakios_camera_lease)) {
+			error = kona_lend(&f, (unsigned)b, uio);
+			loaned = !error;
+			goto finish_read;
+		}
+	}
 	lck_mtx_unlock(&darwin_lock);
 
 	error = uiomove((caddr_t)&f, (int)MIN(sizeof(f), (size_t)uio_resid(uio)), uio);
-	if (error == 0 && uio_resid(uio) > 0) {
+	if (!kona_live() && error == 0 && uio_resid(uio) > 0) {
 		uint32_t n = (uint32_t)MIN((uint64_t)frame_bytes, (uint64_t)uio_resid(uio));
 
 		uint64_t t0 = mach_absolute_time(), t1, t2;
@@ -3965,7 +4016,8 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 	}
 	lck_mtx_lock(&darwin_lock);
-	if (place[b].state == PLACE_READING) {
+finish_read:
+	if (!loaned && place[b].state == PLACE_READING) {
 		place[b].state = PLACE_READY;
 	}
 	darwin_last_read = darwin_ms();
@@ -4028,6 +4080,15 @@ camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if ((error = uiomove((caddr_t)&c, sizeof(c), uio)) != 0) {
 		return error;           /* (the writer's memory could not be read: its own error, not "invalid") */
 	}
+	if (kona_live()) {
+		lck_mtx_lock(&darwin_lock);
+		if (!kona_owner()) error = EPERM;
+		else if (uio_resid(uio) || c.bytes) error = EINVAL;
+		else if (c.command == HAKIOS_CAMERA_RELEASE) error = kona_lease_release(&c);
+		else if (c.command != HAKIOS_CAMERA_EXPOSURE) error = EPERM;
+		lck_mtx_unlock(&darwin_lock);
+		if (error || c.command != HAKIOS_CAMERA_EXPOSURE) return error;
+	}
 	if (c.command == HAKIOS_CAMERA_EXPOSURE) {
 		lck_mtx_lock(&darwin_lock);
 		darwin_ask.lines = c.a;
@@ -4078,7 +4139,8 @@ camdev_make(void)
 {
 	int major = cdevsw_add(-1, &camdev_cdevsw);
 
-	camdev_made = major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-camera") != NULL;
+	camdev_made = major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR,
+	    kona_live() ? KONA_CAMERA_UID : UID_ROOT, GID_WHEEL, kona_live() ? 0600 : 0666, "hakios-camera") != NULL;
 }
 
 /*
@@ -4092,6 +4154,9 @@ camdev_make(void)
 static bool
 darwin_mode_fits(const struct ctab_mode *o)
 {
+	if (kona) return o->width == 4000 && o->height == 3000 && o->lanes == 4 && !o->cphy &&
+	    o->data_type == RAW10_DT && o->pixel_clock == 478080000 && o->line_length == 7872 &&
+	    o->frame_length == 3054 && o->fps_milli == 30020 && o->settle == 14;
 	return (uint64_t)o->width * o->height <= DARWIN_MOST_PIXELS && o->fps_milli <= DARWIN_MOST_FPS_MILLI;
 }
 
@@ -4105,7 +4170,7 @@ static bool
 darwin_select(unsigned index, uint32_t mode_n)
 {
 	select_sensor(index);
-	if (!fake) {
+	if (!fake && !kona) {
 		find_pins();
 	}
 	if (!ctab_load()) {
@@ -4218,6 +4283,8 @@ serve_darwin(void)
 		lck_mtx_unlock(&darwin_lock);
 		if (fake) {
 			fake_session();
+		} else if (kona) {
+			if (!kona_session()) give_up("alioth session refused");
 		} else if (!darwin_session()) {
 			/*
 			 * It did not start, with no fault, and everything is down again: back to the sensor and mode that
@@ -4530,6 +4597,8 @@ alioth_cam_gcc(const struct hakios_board *b)
 	    a, x, (unsigned)((a & 0x80000001u) == 1 && (x & 0x80000001u) == 1));
 }
 
+#include "alioth_camera.h"
+
 void
 hakios_camera_init(void)
 {
@@ -4537,6 +4606,25 @@ hakios_camera_init(void)
 	const struct hakios_board *b = hakios_board();
 
 	if (b && b->name && !strcmp(b->name, "alioth")) {
+		/* Boot-arg alioth_cam=1 opts into the K40 main camera stages, with the owner present for every hardware write.
+		 * Boot-arg alioth_cam_nom=1 explicitly permits the shared MMCX and MX votes to stay until reset for IFE trials.
+		 * Boot-arg cam_step=N stops an alioth stage at the specified substep before starting the next block.
+		 */
+		uint32_t enable = 0, nom = 0, step = 0;
+		if (PE_parse_boot_argn("alioth_cam", &enable, sizeof(enable))) {
+			(void)PE_parse_boot_argn("alioth_cam_nom", &nom, sizeof(nom));
+			(void)PE_parse_boot_argn("cam_step", &step, sizeof(step));
+			if (enable != 1 || !kona_request_parse(PE_boot_args(), &kr) ||
+			    nom != (unsigned)kr.nom || !alioth_cam_plan(b)) {
+				say("camera: alioth: arguments or board refused, no start\n");
+				return;
+			}
+			kona = true;
+			level = kr.cam;
+			fake = kr.fake;
+			if (kernel_thread_start(kona_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+			return;
+		}
 		alioth_cam_gcc(b);
 		return;
 	}
@@ -4598,6 +4686,11 @@ hakios_camera_init(void)
 void
 hakios_camera_quiesce(void)
 {
+	if (kona) {
+		leaving = true;
+		if (kprog.last) (void)kona_release();
+		return;
+	}
 	if (level < 2 || tlmm == 0) {
 		return;
 	}

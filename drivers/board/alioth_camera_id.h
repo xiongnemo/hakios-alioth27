@@ -1,6 +1,6 @@
 /*
- * IMX582, alioth cell 0. No MMIO, pin or regulator operations. Only the
- * host camera tests supply these observations. The 16.5 K40 driver's
+ * IMX582, alioth cell 0. No MMIO, pin or regulator operations. The
+ * separate power owner supplies the hardware observations. The 16.5 K40 driver's
  * sensors[], power_step(), healthy() and read_chip_id() and the fitted
  * table checks in components/camera/tools/alioth_camera.py are the
  * reference. No other sensor may use this profile, even at the same
@@ -80,7 +80,7 @@ alioth_imx582_cci_idle(uint32_t sda_cfg, uint32_t scl_cfg)
 	return ((sda_cfg | scl_cfg) & ~0x1ffu) == 0;
 }
 
-/* Required observations from a future exclusive power owner. PM8008 L2
+/* Required observations from an exclusive power owner. PM8008 L2
  * is the sensor's digital supply. No display regulator is represented.
  * 'settled' requires the recorded waits after each acknowledged step. */
 struct alioth_imx582_state {

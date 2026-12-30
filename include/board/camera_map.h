@@ -1,0 +1,45 @@
+/*
+ * A camera on the K40 that returns a read-only, single-frame lease.
+ */
+#ifndef HAKIOS_CAMERA_MAP_H
+#define HAKIOS_CAMERA_MAP_H
+
+#ifndef _SYS_HAKIOS_CAMERA_H_
+#include "camera.h"
+#endif
+
+#define HAKIOS_CAMERA_LOAN_UID 501u   /* private /dev/hakios-camera, mode 0600 */
+#define HAKIOS_CAMERA_LOAN     0x81u  /* unused field of a header-only read */
+#define HAKIOS_CAMERA_RELEASE  5u     /* a/b: token low/high, c: slot, d: 0 */
+#define HAKIOS_CAMERA_SLOTS    3u
+#define HAKIOS_CAMERA_RAW      (5008u * 3000u)
+#define HAKIOS_CAMERA_PAGE     16384u
+
+struct hakios_camera_lease {
+	struct hakios_camera_frame frame;
+	uint64_t address, token;
+	uint32_t bytes, slot;
+};
+
+_Static_assert(sizeof(struct hakios_camera_lease) == 144, "camera lease ABI");
+
+static inline int
+hakios_camera_loan_shape(const struct hakios_camera_frame *f)
+{
+	for (unsigned i = 0; i < 8; ++i) if (f->magic[i] != HAKIOS_CAMERA_MAGIC[i]) return 0;
+	return f->unused == HAKIOS_CAMERA_LOAN && f->header_bytes == sizeof(*f) &&
+	    f->sensor == 0 && f->width == 4000 && f->height == 3000 && f->stride == 5008 &&
+	    f->format == 1 && f->bayer <= 3 && f->gain_unity && f->line_ns &&
+	    f->chip[0] == 'I' && f->chip[1] == 'M' && f->chip[2] == 'X' && f->chip[3] == '5' &&
+	    f->chip[4] == '8' && f->chip[5] == '2' && !f->chip[6];
+}
+
+static inline int
+hakios_camera_lease_valid(const struct hakios_camera_lease *l)
+{
+	return hakios_camera_loan_shape(&l->frame) && l->token && l->slot < HAKIOS_CAMERA_SLOTS &&
+	    l->bytes == HAKIOS_CAMERA_RAW && l->address && !(l->address & (HAKIOS_CAMERA_PAGE - 1)) &&
+	    l->address <= UINT64_MAX - l->bytes;
+}
+
+#endif

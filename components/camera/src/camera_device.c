@@ -35,6 +35,7 @@
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <ctype.h>
+#include <sys/stat.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -49,6 +50,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "camera_isp.h"
+#include "../../../include/board/camera_map.h"
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -521,6 +523,7 @@ struct stream {
 	float           zoom_asked;     /* ...and the ZoomFactor itself, in the graph's units (cameras[].base_zoom) */
 	const struct camera *camera;
 	CFStringRef     port;
+	bool            main_only;      /* IMX582 live, no switch or lens motor */
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
@@ -1604,6 +1607,8 @@ worker(void *context)
 	CMBaseObjectRef o = context;
 	struct stream *s = stream_of(o);
 	struct hakios_camera_frame head;
+	struct hakios_camera_lease loan;
+	bool mapped = false;
 	struct isp isp;
 	struct isp_stats st;
 	uint8_t *buffer = NULL;
@@ -1641,7 +1646,7 @@ worker(void *context)
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
 
-		if (buffer == NULL) {
+		if (buffer == NULL && !mapped) {
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
@@ -1651,6 +1656,22 @@ worker(void *context)
 					break;
 				}
 				continue;
+			}
+			if (head.unused == HAKIOS_CAMERA_LOAN) {
+				/* Only the main camera has a live path on this board. Do
+				 * not substitute the rear camera for a missing front one. */
+				if (!hakios_camera_loan_shape(&head) || s->camera->front || !isp_frame_readable(&head)) {
+					say("no compatible wired sensor for this stream");
+					break;
+				}
+				mapped = true;
+				bytes = sizeof(loan);
+				say("IMX582 RAW10 4000x3000 stride 5008, read-only frame leases");
+				continue;
+			}
+			if (s->main_only) {
+				say("wired camera did not offer a frame lease");
+				break;
 			}
 			if (head.sensor != sensor_of(s->camera, &head)) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
@@ -1683,10 +1704,15 @@ worker(void *context)
 			continue;
 		}
 		uint64_t r0 = mach_absolute_time();
-		n = read(device, buffer, bytes);
+		n = read(device, mapped ? (void *)&loan : (void *)buffer, bytes);
 		uint64_t r1 = mach_absolute_time();
 
-		const struct hakios_camera_frame *f = (const void *)buffer;
+		const struct hakios_camera_frame *f = mapped ? &loan.frame : (const void *)buffer;
+		if (mapped && n >= 0 && (n != (ssize_t)sizeof(loan) || !hakios_camera_lease_valid(&loan) ||
+		    !same_shape(f, &head))) {
+			say("invalid RAW10 lease, closing the stream");
+			break;  /* close releases a lease even if the reply was malformed */
+		}
 
 		/*
 		 * (each frame the shape the buffer was sized for: a sensor or mode changed meanwhile -- another opener's
@@ -1711,7 +1737,7 @@ worker(void *context)
 		}
 		failures = 0;
 
-		const uint8_t *raw = buffer + f->header_bytes;
+		const uint8_t *raw = mapped ? (const uint8_t *)(uintptr_t)loan.address : buffer + f->header_bytes;
 		struct hakios_camera_command c;
 
 		if (window_start == 0) window_start = r0;
@@ -1735,7 +1761,7 @@ worker(void *context)
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
-		if (s->af_now) {
+		if (!mapped && s->af_now) {
 			s->af_now = false;
 			/* (whatever it was doing: at once, from the next frame) */
 			af.state = AF_STEADY;
@@ -1744,7 +1770,7 @@ worker(void *context)
 		}
 		uint64_t a0 = mach_absolute_time();
 		t_stats += a0 - r1;
-		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+		if (!mapped) af_frame(device, &af, f, raw, s->af_window, s->af_locked);
 		t_af += mach_absolute_time() - a0;
 		s->frames++;
 
@@ -1784,7 +1810,9 @@ worker(void *context)
 				continue;
 			}
 			uint64_t d0 = mach_absolute_time();
-			if (still && still_queue(s, out, &isp, f, raw, metadata)) {
+			/* The ordinary asynchronous still queue copies an entire RAW
+			 * image. Finish this still on its lease, before releasing it. */
+			if (still && !mapped && still_queue(s, out, &isp, f, raw, metadata)) {
 				say("a photograph queued");
 			} else if (still) {
 				/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
@@ -1808,6 +1836,14 @@ worker(void *context)
 		pthread_mutex_unlock(&s->lock);
 		if (metadata != NULL) {
 			CFRelease(metadata);
+		}
+		if (mapped) {
+			struct hakios_camera_command release = { .command = HAKIOS_CAMERA_RELEASE,
+			    .a = (uint32_t)loan.token, .b = (uint32_t)(loan.token >> 32), .c = loan.slot };
+			if (write(device, &release, sizeof(release)) != (ssize_t)sizeof(release)) {
+				say("RAW10 lease release failed, closing the stream");
+				break;
+			}
 		}
 		mark = mach_absolute_time();
 		/* (after a photograph, each frame said: where the next seconds' time goes) */
@@ -1837,7 +1873,7 @@ worker(void *context)
 			t_read = t_stats = t_af = t_wait = 0;
 			for (int i = 0; i < OUTPUTS; i++) t_out[i] = n_out[i] = 0;
 		}
-		if (s->frames == 1 || s->frames % 300 == 0) {
+		if (!mapped && (s->frames == 1 || s->frames % 300 == 0)) {
 			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
 			    "B %.2f, lux index %.0f, about %.0f K", f->sequence, f->exposure_lines * (double)f->line_ns / 1e6,
 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
@@ -2260,7 +2296,16 @@ OSStatus
 hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[2];
+	CMBaseObjectRef device = NULL, stream[2] = { NULL, NULL };
+	bool main_only = false;
+#ifdef HAKIOS_IOS27
+	/* Before the first read we must already know the port list. Only the
+	 * single-camera live node is private to the capture service. A stat
+	 * does not start the sensor. Access itself is checked by the kernel. */
+	struct stat st;
+	main_only = stat(HAKIOS_CAMERA_DEVICE, &st) == 0 && S_ISCHR(st.st_mode) &&
+	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600;
+#endif
 	struct device *d;
 
 	(void)options;
@@ -2274,27 +2319,29 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
+	stream_of(stream[0])->main_only = main_only;
+	if (!main_only && (stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
 		CFRelease(stream[0]);
 		return ERR_UNSUPPORTED;
 	}
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
 		CFRelease(stream[0]);
-		CFRelease(stream[1]);
+		if (stream[1]) CFRelease(stream[1]);
 		say("the device cannot be made");
 		return ERR_UNSUPPORTED;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
+	d->streams = CFArrayCreate(NULL, (const void **)stream, main_only ? 1 : 2, &kCFTypeArrayCallBacks);
 	pthread_mutex_lock(&run_lock);
 	all_streams[0] = stream[0];             /* (kept by the device's array) */
 	all_streams[1] = stream[1];
 	pthread_mutex_unlock(&run_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	CFRelease(stream[0]);
-	CFRelease(stream[1]);
+	if (stream[1]) CFRelease(stream[1]);
 	*out = device;
-	say("the device made: two streams, the back camera and the front one");
+	if (main_only) say("the device made: IMX582 back camera only, fixed focus");
+	else say("the device made: two streams, the back camera and the front one");
 	return 0;
 }

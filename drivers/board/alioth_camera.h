@@ -1,0 +1,320 @@
+/*
+ * K40 cell 0, Sony IMX582 + Titan 480 lite. Included by camera.c only.
+ * Adapted from the K40 16.5 port (hakios.camera.c, umi_camera.c,
+ * umi_camera_dma.c). The SM7325 clock tree, PHY addresses, IFE IRQs
+ * and SMMU context format do not describe this board.
+ */
+#ifndef HAKIOS_ALIOTH_CAMERA_H
+#define HAKIOS_ALIOTH_CAMERA_H
+#include "alioth_camera_power.h"
+#include "alioth_camera_votes.h"
+#include "alioth_camera_dma.h"
+#include "alioth_camera_isp.h"
+
+static struct alioth_cam_power kp;
+static struct kona_progress kprog;
+static bool kona_off_error;
+static bool kona_prepare(void);
+static bool kona_prepared;
+
+static bool
+kona_send(const uint8_t *bytes, unsigned n)
+{
+	return !leaving && !broken && alioth_cam_cci(&kp, bytes, n, NULL, 0);
+}
+
+static bool
+kona_addr(unsigned n, uint32_t *addr)
+{
+	return ring && frames == ring && frames_bytes == ring_bytes && kona_dma.active &&
+	    kona_slot(FRAME_ADDRESSES, ring_bytes, ring_place_bytes, RING, n, ring_frame_bytes, addr);
+}
+
+static bool
+kona_up(unsigned step)
+{
+	const bool test = level == 3;
+	const uint32_t w = test ? 1600 : darwin_mode ? darwin_mode->width : 0;
+	const uint32_t h = test ? 1200 : darwin_mode ? darwin_mode->height : 0;
+	const uint32_t stride = RAW10_STRIDE(w);
+	uint32_t addr;
+	if (broken || leaving) return false;
+	switch (step) {
+	case K_SENSOR:
+		kp.limit = kr.limit;
+		return test ? alioth_cam_domain_on(&kp) : alioth_cam_power_on(&kp, hakios_board(), true);
+	case K_INIT: return kp.verified && sensor_table("init");
+	case K_MODE: return sensor_table(darwin_res());
+	case K_CLOCKS: return kona_nom_taken && kona_clocks_up();
+	case K_DMA:
+		return !ring && !page_tables && w && h && stride <= 0xffffffffu / h &&
+		    ring_alloc(stride * h) && kona_dma_up();
+	case K_CSID:
+		return kona_csid_reset() && kona_csid_config(test ? -1 : 1, 4, 0x3210, test ? K_TPG_VC : 0, w, h, false);
+	case K_IFE:
+		return kona_addr(0, &addr) && kona_ife_config(addr, stride, 0);
+	case K_PHY:
+		return csiphy_up(4, false, 0x3210, darwin_mode->settle, (uint64_t)darwin_mode->pixel_clock * 10 / 4);
+	case K_START:
+		if (test) return kona_tpg_start();
+		darwin_sensor_on = true; /* even a failed last byte can have started the sensor */
+		return sensor_table("on") && exposure_write(darwin_now.lines, darwin_now.gain, darwin_now.frame_lines);
+	default: return false;
+	}
+}
+
+static bool
+kona_down(unsigned step)
+{
+	switch (step) {
+	case K_START:
+		if (darwin_sensor_on) {
+			const uint8_t off[3] = { 1, 0, 0 };
+			/* A normal table write refuses a broken session. Standby must
+			 * still be attempted before the reset pin is driven low. */
+			if (!alioth_cam_cci(&kp, off, sizeof(off), NULL, 0)) kona_off_error = true;
+			darwin_sensor_on = false;
+		}
+		return true;
+	case K_PHY:
+		csiphy_down();
+		return true;
+	case K_IFE:
+	case K_CSID:
+		return kona_paths_down();
+	case K_DMA:
+		if (!kona_dma_down()) return false;
+		if (!leaving && (ring || page_tables)) ring_free();
+		return true;
+	case K_CLOCKS: return kona_clocks_down();
+	case K_SENSOR: return !kp.active ? !kp.ahb_set || kp.restored : alioth_cam_power_off(&kp);
+	default: return true; /* reset and power removal release the sensor table */
+	}
+}
+
+static bool
+kona_release(void)
+{
+	return kona_unwind(&kprog, &kr, kona_down) && !kona_off_error;
+}
+
+/* RDI0 RUP and composite DONE share the low IRQ word on Titan 480.
+ * As in the K40 16.5 driver, poll the latched status. No CPU interrupt
+ * handler owns these lines. Never publish a range which may still be
+ * the current or next DMA destination. */
+static bool
+kona_frames(void)
+{
+	const bool live = level == 5;
+	const uint32_t payload = level == 3 ? 1600u * 1200 * 10 / 8 : 4000u * 3000 * 10 / 8;
+	uint64_t last = darwin_ms();
+	int writing = 0, next = 0;
+	bool started = false, complete = false;
+	if (live) {
+		lck_mtx_lock(&darwin_lock);
+		darwin_streaming = true;
+		darwin_last_read = last;
+		lck_mtx_unlock(&darwin_lock);
+	}
+	while (!broken && !leaving && (!live || darwin_open)) {
+		wait_ms(1);
+		if (leaving) return false;
+		uint64_t now = darwin_ms();
+		uint32_t bus = rd(ife + K_BUS_IRQ_STATUS0);
+		uint32_t rdi = rd(csid + K_CSID_RDI0_IRQ_STATUS);
+		/* All 736 successful 16.5 K40 captures reported STATUS1=1,
+		 * DONE0 and zero violations. Leave bit 0 alone as on 16.5.
+		 * It neither proves completion nor permits retiring a slot. */
+		uint32_t status1 = rd(ife + K_BUS_IRQ_STATUS1);
+		uint32_t v0 = rd(ife + K_BUS_VIOLATION0), v1 = rd(ife + K_BUS_VIOLATION1);
+		uint32_t fsr;
+		bool fault = kona_dma_fault(&fsr);
+		if (bus == ~0u || (rdi & K_RDI_IRQ_OVERFLOW) || (status1 & ~1u) || v0 || v1 || fault) {
+			uint32_t offset = fault ? rd(smmu_context + SMMU_CB_FAR) & (KONA_DMA_GRANULE - 1) : 0;
+			uint32_t syn = fault ? rd(smmu_context + SMMU_CB_FSYNR0) : 0;
+			say("camera: alioth: DMA or path fault bus=%#x rdi=%#x status1=%#x violation0=%#x violation1=%#x "
+			    "fsr=%#x far_off=%#x fsynr0=%#x\n", bus, rdi, status1, v0, v1, fsr, offset, syn);
+			return false;
+		}
+		if (now - last > MAX((uint64_t)FRAME_TIMEOUT_MS,
+		    2ull * darwin_longest_lines * darwin_line_ns / 1000000)) {
+			say("camera: alioth: frame timeout bus=%#x rdi=%#x\n", bus, rdi);
+			return false;
+		}
+		if (live && now - darwin_last_read > IDLE_MS) return true;
+		bus &= K_BUS_RUP0 | K_BUS_DONE0;
+		if (!bus) continue;
+		wr(ife + K_BUS_IRQ_CLEAR0, bus);
+		wr(ife + K_BUS_IRQ_GLOBAL_CLEAR, 1);
+		bool done = (bus & K_BUS_DONE0) != 0, rup = (bus & K_BUS_RUP0) != 0;
+		if (done) {
+			uint32_t ping = rd(csid + K_CSID_RDI0_BYTES_PING);
+			uint32_t pong = rd(csid + K_CSID_RDI0_BYTES_PONG);
+			if (!started || complete || ping != payload || (darwin_frames_done && pong != payload)) {
+				say("camera: alioth: frame refused started=%u bytes=%u/%u need=%u\n",
+				    (unsigned)started, ping, pong, payload);
+				return false;
+			}
+			last = now;
+			++darwin_frames_done;
+			if (!live && darwin_frames_done >= 2) return true;
+		}
+		if (!live) {
+			if (rup) started = true;
+			if (done) {
+				uint32_t addr;
+				if (!kona_addr(1, &addr)) return false;
+				wr(ife + K_WM0_IMAGE_ADDR, addr);
+				wr(ife + K_IFE_REG_UPDATE, 1);
+			}
+			continue;
+		}
+		lck_mtx_lock(&darwin_lock);
+		bool ok = true;
+		if (done) {
+			if (darwin_next.from && darwin_frames_done >= darwin_next.from) {
+				darwin_now = darwin_next;
+				darwin_next.from = 0;
+				darwin_longest_lines = darwin_now.frame_lines;
+			}
+			complete = true;
+		}
+		/* DONE alone is not a safe hand-off. Only the next RUP proves
+		 * the address changed. The lock covers retirement and selection. */
+		bool publish = false;
+		if (rup) {
+			uint32_t addr;
+			if (started) {
+				if (!complete || next == writing || !place_written(writing, next)) {
+					lck_mtx_unlock(&darwin_lock);
+					return false;
+				}
+				publish = true;
+				complete = false;
+			}
+			started = true;
+			place_started(&writing, &next);
+			ok = place[writing].state == PLACE_WRITING && next >= 0 && kona_addr((unsigned)next, &addr);
+			if (ok) {
+				wr(ife + K_WM0_IMAGE_ADDR, addr);
+				wr(ife + K_IFE_REG_UPDATE, 1);
+			}
+		}
+		bool ask = done && darwin_ask.pending;
+		uint32_t lines = darwin_ask.lines, gain = darwin_ask.gain, length = darwin_ask.frame_lines;
+		if (ask) darwin_ask.pending = false;
+		lck_mtx_unlock(&darwin_lock);
+		if (!ok) return false;
+		if (publish) wakeup(&darwin_frames_done);
+		if (ask) {
+			exposure_limits(&lines, &gain, &length);
+			if (!exposure_write(lines, gain, length)) return false;
+			darwin_next.lines = lines;
+			darwin_next.gain = gain;
+			darwin_next.frame_lines = length;
+			darwin_next.from = darwin_frames_done + 2;
+			darwin_longest_lines = MAX(length, darwin_longest_lines);
+		}
+	}
+	return live && !broken;
+}
+
+static bool
+kona_session(void)
+{
+	if (kprog.last || kprog.quarantine || ring || leaving || broken) return false;
+	/* A daemon being launched is not a request to turn on the camera.
+	 * Even the shared rail prerequisite waits for the first read. */
+	if (!kona_prepared) {
+		if (!kona_prepare()) {
+			say("camera: alioth: prerequisites refused, nom_attempted=%u nom=%u\n",
+			    (unsigned)kona_nom_attempted, (unsigned)kona_nom_taken);
+			return false;
+		}
+		kona_prepared = true;
+	}
+	darwin_frames_done = darwin_given = darwin_writes_late = 0;
+	darwin_longest_lines = 0;
+	darwin_next.from = 0;
+	kona_off_error = false;
+	if (level >= 4) {
+		lck_mtx_lock(&darwin_lock);
+		for (unsigned i = 0; i < RING; ++i) {
+			place[i].state = PLACE_FREE;
+			place[i].sequence = 0;
+		}
+		place[0].state = PLACE_WRITING;
+		darwin_now.lines = darwin_ask.lines;
+		darwin_now.gain = darwin_ask.gain;
+		darwin_now.frame_lines = darwin_ask.frame_lines;
+		darwin_ask.pending = false;
+		lck_mtx_unlock(&darwin_lock);
+		exposure_limits(&darwin_now.lines, &darwin_now.gain, &darwin_now.frame_lines);
+		darwin_longest_lines = darwin_now.frame_lines;
+	}
+	bool ok = kona_advance(&kprog, &kr, kona_up);
+	unsigned at = kprog.last;
+	if (ok && at == K_START) ok = kona_frames();
+	if (level == 5 && !leaving) {
+		lck_mtx_lock(&darwin_lock);
+		darwin_streaming = false;
+		lck_mtx_unlock(&darwin_lock);
+		wakeup(&darwin_frames_done);
+	}
+	bool restored = kona_release();
+	say("camera: alioth: cam=%u stage=%u power=%u frames=%llu lent=%llu ok=%u restored=%u quarantine=%u nom=%u\n",
+	    level, at, kp.stage, darwin_frames_done, darwin_given, (unsigned)(ok && !broken),
+	    (unsigned)restored, (unsigned)kprog.quarantine, (unsigned)kona_nom_taken);
+	return ok && restored && !broken;
+}
+
+static bool
+kona_prepare(void)
+{
+	const struct hakios_board *b = hakios_board();
+	if (leaving || !alioth_cam_plan(b) || b->clocks.gcc != 0x100000) return false;
+	gcc = ml_io_map(GCC_PHYS, 0x30000);
+	if (!gcc) return false;
+	if (kr.limit == 1) return true;
+	camcc = ml_io_map(0xad00000, 0x10000);
+	if (!camcc) return false;
+	if (kr.limit == 2) return true;
+	if (level != 3) {
+		if (TLMM_PHYS != 0xf100000 || !(tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE))) return false;
+		if (kr.limit == 3) return true;
+		if (!hakios_spmi_map(&arb)) return false;
+	}
+	if (!RSC_PHYS || !CMD_DB_PHYS || !CMD_DB_SIZE || !(rsc = ml_io_map(RSC_PHYS, 0x10000))) return false;
+	cmd_db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
+	if (!cmd_db) return false;
+	if (level < 3) return true;
+	ife = ml_io_map(0xacd9000, 0x2200);
+	if (!ife) return false;
+	csid = ife + 0x200;
+	if (level != 3 && !(csiphy = ml_io_map(0xac6c000, 0x2000))) return false;
+	return kr.nom && kona_ife_votes();
+}
+
+static void
+kona_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	sensors[0] = (struct sensor_hw){
+		.name = "wide (IMX582)", .tab = "camera-imx582.tab", .bus_name = "CCI 0 master 0",
+		.sda = 101, .scl = 102, .reset = 93, .mclk_pin = 94, .csiphy = 1,
+		.regs = REGS_SMIA, .bayer = 0, .pattern_bayer = 0, .exposure = true,
+		.chip = "IMX582", .gain_unity = 256, .gain_max = 4096
+	};
+	sensor_count = 1;
+	select_sensor(0);
+	if (level == 5) camdev_make();
+	if (level < 5) wait_ms(20000);
+	if ((level == 2 || level == 4) && !darwin_select(0, ~0u)) {
+		give_up("IMX582 table or mode refused");
+	} else if (level == 5) {
+		serve_darwin();
+	} else if (!kona_session()) {
+		give_up("alioth diagnostic stopped");
+	}
+	thread_terminate(current_thread());
+}
+#endif
