@@ -638,7 +638,38 @@ std::unordered_map<uint64_t, std::weak_ptr<Texture>> gTextures;
 std::unordered_map<uint64_t, Sampler> gSamplers;
 }  // namespace
 
-std::shared_ptr<Texture> Texture::adopt(Texture* t) {
+bool Texture::prepareRename() {
+    if (format() != PixelFormat::kRGBA16Float || type() != TextureType::k2D || depth() != 1 ||
+        levels() != 1 || samples() != 1 || usage() != (kTextureUsageRead | kTextureUsageRenderTarget) ||
+        width() > 448 || height() > 448 || surface_ || staging_ || overBuffer_ || xr_) return false;
+    Bo& bo = buffer_->bo();
+    auto expected = Bo::Rename::Fresh;
+    if (!bo.rename_.compare_exchange_strong(expected, Bo::Rename::Preparing))
+        return expected == Bo::Rename::Ready && renameable();
+    // UBWC already hides its rows from contents(). Its flags were initialized
+    // through the BO's mapping, which must be removed just as for linear data.
+    if (buffer_.use_count() != 1 || !bo.unmapForRename()) {
+        excludeRename();
+        return false;
+    }
+    buffer_->setGpuOnly(true);
+    expected = Bo::Rename::Preparing;
+    return bo.rename_.compare_exchange_strong(expected, Bo::Rename::Ready);
+}
+
+bool Texture::renameable() const {
+    const Bo& bo = buffer_->bo();
+    return bo.rename_.load(std::memory_order_acquire) == Bo::Rename::Ready && !bo.cpu() && buffer_->gpuOnly();
+}
+
+void Texture::excludeRename() {
+    buffer_->bo().rename_.store(Bo::Rename::Excluded, std::memory_order_release);
+}
+
+std::shared_ptr<Texture> Texture::adopt(Texture* t, bool standalone) {
+    // Only make() opts in. Views (including swizzles), overBuffer and
+    // imported textures exclude the shared backing before publication.
+    if (!standalone) t->excludeRename();
     std::lock_guard<std::mutex> g(gIdLock);
     t->id_ = gNextId++;
     const uint64_t id = t->id_;
@@ -775,7 +806,7 @@ std::shared_ptr<Texture> Texture::compressedImage(Gpu& gpu, const TextureDesc& d
     t->stale_ = staging != nullptr;  // the flag buffer's zeros are not known to read as zeros
     t->staging_ = std::move(staging);
     // Screenshot-only textures have no public resource ID or global map entry.
-    return gpu.shotWorker() ? std::shared_ptr<Texture>(t) : adopt(t);
+    return gpu.shotWorker() ? std::shared_ptr<Texture>(t) : adopt(t, !surface);
 }
 #endif
 
@@ -821,7 +852,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
                          (desc.format == PixelFormat::kDepth32Float || desc.format == PixelFormat::kDepth32FloatStencil8);
     const uint32_t align = msDepth ? log2u(info->bytesPerPixel * desc.samples) : ~0u;
     auto* t = new Texture(std::move(buffer), desc, info, pitch, 0, align);
-    auto result = gpu.shotWorker() ? std::shared_ptr<Texture>(t) : adopt(t);
+    auto result = gpu.shotWorker() ? std::shared_ptr<Texture>(t) : adopt(t, true);
     if (desc.xrConvert) {
         result->xr_ = std::make_shared<XrStorage>(gpu);
         result->xr_->plane[unsigned(desc.format)&1] = result->buffer_;

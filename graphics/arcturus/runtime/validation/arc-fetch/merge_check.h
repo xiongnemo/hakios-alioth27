@@ -21,6 +21,7 @@ static NSString *const mgSource =
     "  return {half4(half(float(uint(p.x)&255u)/255.f),0.h,0.h,1.h), half4(g,half(n&1u),0.h,1.h)}; }\n"
     "fragment half4 mg_button(half4 d [[color(0)]], half4 a [[color(1)]], texture2d<half> t [[texture(0)]], float4 p [[position]]) {\n"
     "  return half4(d.r,a.r,t.read(uint2(p.xy)&255u).b,a.g); }\n"
+    "fragment half4 mg_read(texture2d<half> t [[texture(0)]], float4 p [[position]]) { return t.read(uint2(p.xy)); }\n"
     "fragment half4 mg_copy(texture2d<half> t [[texture(0)]], float4 p [[position]]) { return t.read(uint2(p.xy)+uint2(8,4)); }\n";
 
 @protocol MergeCount
@@ -29,22 +30,72 @@ static NSString *const mgSource =
 
 // Alternate a 320x320 half-float producer with one of twenty button composites.
 // Each button has five disjoint bands, each a write then a fetch of colour zero.
-// Separate textures permit all 19 joins. The one-texture case loads and updates
-// alternating halves; a later producer must not run ahead of an earlier reader.
+// Separate textures permit all 19 joins. Updating alternating halves with Load
+// requires the previous contents. Clearing the whole private texture instead
+// allows renaming, but each composite must still see its own version.
 enum { MgW = 1080, MgH = 2400, MgS = 320, MgButtons = 20, MgBands = 5 };
 
-static unsigned mgBlue(unsigned i, unsigned x, BOOL reuse)
+enum MgButtonMode { MgDistinct, MgLoad, MgRename, MgModeCount };
+
+// The device exposes its unified backing as Shared. Check the storage bits
+// requested by the application, which are also used for GPU-only allocation.
+@protocol MgTextureOptions
+- (MTLResourceOptions)unfilteredResourceOptions;
+@end
+
+// Sample the original object again in a later command buffer. The last clear
+// and draw must survive both merging and release of the intermediate versions.
+static id<MTLTexture> mgReadLast(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib, id<MTLTexture> source)
 {
-    const unsigned right = x >= MgS/2;
-    if (right == (reuse && (i & 1u))) return 9 + 11*i;
-    return reuse && i ? 9 + 11*(i-1) : 0;
+    NSError *err = nil;
+    MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+    p.vertexFunction = [lib newFunctionWithName:@"mg_full"];
+    p.fragmentFunction = [lib newFunctionWithName:@"mg_read"];
+    p.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    id<MTLRenderPipelineState> ps = [d newRenderPipelineStateWithDescriptor:p error:&err];
+    if (!ps) {
+        report("FAIL merge buttons-rename read pipeline=%ld", (long)err.code);
+        return nil;
+    }
+    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+        width:MgS height:MgS mipmapped:NO];
+    t.storageMode = MTLStorageModeShared;
+    t.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> copy = [d newTextureWithDescriptor:t];
+    if (!copy) return nil;
+    MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor];
+    r.colorAttachments[0].texture = copy;
+    r.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    r.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:r];
+    if (!e) return nil;
+    [e setRenderPipelineState:ps];
+    [e setFragmentTexture:source atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+        report("FAIL merge buttons-rename read status=%lu code=%ld", (unsigned long)cb.status, (long)cb.error.code);
+        return nil;
+    }
+    return copy;
 }
 
-static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, BOOL reuse, BOOL asked)
+static unsigned mgBlue(unsigned i, unsigned x, enum MgButtonMode mode)
+{
+    const unsigned right = x >= MgS/2;
+    if (right == (mode != MgDistinct && (i & 1u))) return 9 + 11*i;
+    return mode == MgLoad && i ? 9 + 11*(i-1) : 0;
+}
+
+static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, enum MgButtonMode mode, BOOL expectMerge)
 {
     static const MTLPixelFormat formats[] = {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float};
     static const char *const stages[] = {"mg_flat", "mg_stamp", "mg_button"};
-    const char *name = reuse ? "buttons-reuse" : "buttons";
+    const BOOL reuse = mode != MgDistinct;
+    const char *name = mode == MgRename ? "buttons-rename" : reuse ? "buttons-reuse" : "buttons";
     id<MTLCommandQueue> q = [d newCommandQueue];
     id<MTLRenderPipelineState> ps[3] = {};
     id<MTLTexture> big[3] = {}, small[MgButtons] = {};
@@ -83,9 +134,20 @@ static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, BOOL reuse, BOOL 
     }
     MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:MgS height:MgS mipmapped:NO];
     t.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    t.storageMode = MTLStorageModeShared;
+    t.storageMode = mode == MgRename ? MTLStorageModePrivate : MTLStorageModeShared;
     for (unsigned i = 0; i < count; ++i) if (!(small[i] = [d newTextureWithDescriptor:t])) return NO;
-    if (reuse) {
+    if (mode == MgRename) {
+        id<MTLTexture> s = small[0];
+        const MTLResourceOptions options = [s respondsToSelector:@selector(unfilteredResourceOptions)] ?
+            [(id<MgTextureOptions>)s unfilteredResourceOptions] : s.resourceOptions;
+        if ((options & MTLResourceStorageModeMask) != MTLResourceStorageModePrivate || s.heap ||
+            s.textureType != MTLTextureType2D || s.sampleCount != 1 || s.mipmapLevelCount != 1 ||
+            s.pixelFormat != MTLPixelFormatRGBA16Float || s.usage != t.usage || s.width != MgS || s.height != MgS) {
+            report("FAIL merge %s texture options=%#lx usage=%#lx", name, (unsigned long)options, (unsigned long)s.usage);
+            return NO;
+        }
+    }
+    if (mode == MgLoad) {
         memset(buf.mutableBytes, 0, MgS*MgS*8);
         [small[0] replaceRegion:MTLRegionMake2D(0,0,MgS,MgS) mipmapLevel:0 withBytes:buf.bytes bytesPerRow:MgS*8];
     }
@@ -96,7 +158,7 @@ static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, BOOL reuse, BOOL 
         id<MTLTexture> source = small[reuse ? 0 : i];
         MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor];
         r.colorAttachments[0].texture = source;
-        r.colorAttachments[0].loadAction = reuse ? MTLLoadActionLoad : MTLLoadActionClear;
+        r.colorAttachments[0].loadAction = mode == MgLoad ? MTLLoadActionLoad : MTLLoadActionClear;
         r.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
         r.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:r];
@@ -129,14 +191,14 @@ static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, BOOL reuse, BOOL 
         return NO;
     }
     const unsigned joined = (unsigned)[(id<MergeCount>)cb arcturusMergedPasses];
-    const unsigned want = asked && !reuse ? MgButtons-1 : 0;
+    const unsigned want = expectMerge ? MgButtons-1 : 0;
     unsigned bad = 0, auxBad = 0, smallBad = 0;
     memset(buf.mutableBytes, 0xa5, buf.length);
     [big[0] getBytes:buf.mutableBytes bytesPerRow:MgW*4 fromRegion:MTLRegionMake2D(0,0,MgW,MgH) mipmapLevel:0];
     const uint8_t *b = buf.bytes;
     for (unsigned y = 0; y < MgH; ++y) for (unsigned x = 0; x < MgW; ++x, b += 4) {
         const bool inside = x%270 >= 15 && x%270 < 255 && y%480 >= 90 && y%480 < 390;
-        const unsigned blue = mgBlue((y/480)*4+x/270, x & 255u, reuse);
+        const unsigned blue = mgBlue((y/480)*4+x/270, x & 255u, mode);
         const uint8_t pixel[] = {inside ? blue : 0x3c, inside ? (y & 1u) * 255u : 0x3c, inside ? x & 255u : 0x3c, inside ? 255 : 0x3c};
         if (memcmp(b,pixel,4) && !bad++)
             report("merge first %s xy=%u,%u got=%02x%02x%02x%02x want=%02x%02x%02x%02x", name, x,y,
@@ -157,17 +219,43 @@ static BOOL mgButtonCheck(id<MTLDevice> d, id<MTLLibrary> lib, BOOL reuse, BOOL 
         }
     }
     for (unsigned i = 0; i < count; ++i) {
+        id<MTLTexture> check = mode == MgRename ? mgReadLast(d, q, lib, small[0]) : small[i];
+        if (!check) return NO;
         memset(buf.mutableBytes, 0xa5, MgS*MgS*8);
-        [small[i] getBytes:buf.mutableBytes bytesPerRow:MgS*8 fromRegion:MTLRegionMake2D(0,0,MgS,MgS) mipmapLevel:0];
+        [check getBytes:buf.mutableBytes bytesPerRow:MgS*8 fromRegion:MTLRegionMake2D(0,0,MgS,MgS) mipmapLevel:0];
         const __fp16 *s = buf.bytes;
         for (unsigned y = 0; y < MgS; ++y) for (unsigned x = 0; x < MgS; ++x, s += 4) {
-            const unsigned blue = mgBlue(reuse ? MgButtons-1 : i, x, reuse);
-            smallBad += s[0] != 0 || s[1] != 0 || s[2] != (__fp16)(blue/255.f) || s[3] != (blue != 0);
+            const unsigned blue = mgBlue(reuse ? MgButtons-1 : i, x, mode);
+            if ((s[0] != 0 || s[1] != 0 || s[2] != (__fp16)(blue/255.f) || s[3] != (blue != 0)) && !smallBad++)
+                report("merge first %s small=%u xy=%u,%u got=%g,%g,%g,%g blue=%u", name, i, x, y,
+                    (double)s[0], (double)s[1], (double)s[2], (double)s[3], blue);
         }
     }
     report("merge %s pairs=%u d=10 f=5 bad=%u aux_bad_bytes=%u small_bad=%u joined=%u want=%u",
            name, (unsigned)MgButtons, bad, auxBad, smallBad, joined, want);
     return !bad && !auxBad && !smallBad && joined == want;
+}
+
+// ARC_ARGS is space-delimited after ArcFetch expands '+'. Reject repeated
+// keys and partial process names, even if one token alone would enable it.
+enum MgOption { MgOff, MgAll, MgNamed };
+static enum MgOption mgOption(const char *args, const char *key)
+{
+    const char *space = " \t\r\n";
+    const size_t k = strlen(key);
+    enum MgOption result = MgOff;
+    for (const char *p = args; p && *p; ) {
+        p += strspn(p, space);
+        const size_t n = strcspn(p, space);
+        if (n >= k && !memcmp(p, key, k) && (n == k || p[k] == '=')) {
+            if (result != MgOff) return MgOff;
+            if (n == k+2 && p[k+1] == '1') result = MgAll;
+            else if (n == k+1+strlen("ArcFetch") && !memcmp(p+k+1, "ArcFetch", strlen("ArcFetch"))) result = MgNamed;
+            else return MgOff;
+        }
+        p += n;
+    }
+    return result;
 }
 
 static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
@@ -207,7 +295,9 @@ static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
     static const char *const names[] = {"feeds", "reads", "keeps"};
     // (with metal_merge given to this process the first order joins from its second frame on, or this says nothing)
     const char *own = getenv("ARC_ARGS");
-    const bool asked = own && (strstr(own, "metal_merge=ArcFetch") || strstr(own, "metal_merge=1"));
+    const enum MgOption merge = mgOption(own, "metal_merge");
+    const bool asked = merge != MgOff;
+    const bool rename = merge == MgNamed && mgOption(own, "metal_merge_rename") == MgNamed;
     NSMutableData *buf = [NSMutableData dataWithLength:W * H * 4];
     unsigned passed = 0;
     for (unsigned mode = 0; mode < 3; ++mode) @autoreleasepool {
@@ -279,10 +369,11 @@ static int runMergeCheck(id<MTLDevice> d, id<MTLCommandQueue> q)
         report("merge %s frames=%u bad=%u small_bad=%u joined=%u want=%u", names[mode], (unsigned)Frames, bad, smallBad, joined, least);
         if (!bad && !smallBad && joined == least) ++passed;
     }
-    for (unsigned reuse = 0; reuse < 2; ++reuse) @autoreleasepool {
-        if (mgButtonCheck(d, lib, reuse, asked)) ++passed;
-        else report("FAIL merge buttons reuse=%u", reuse);
+    for (enum MgButtonMode mode = MgDistinct; mode < MgModeCount; ++mode) @autoreleasepool {
+        const BOOL expectMerge = mode == MgDistinct ? asked : mode == MgRename && rename;
+        if (mgButtonCheck(d, lib, mode, expectMerge)) ++passed;
+        else report("FAIL merge buttons mode=%u", (unsigned)mode);
     }
-    report("%s merge cases=%u/5", passed == 5 ? "PASS" : "FAIL", passed);
-    return passed == 5 ? 0 : 1;
+    report("%s merge cases=%u/6", passed == 6 ? "PASS" : "FAIL", passed);
+    return passed == 6 ? 0 : 1;
 }

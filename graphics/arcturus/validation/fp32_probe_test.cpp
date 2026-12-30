@@ -744,3 +744,17 @@ TEST(gmem_prefix_requires_a_named_compositor_or_pixel_check) {
     CHECK(!hm_gmem_prefix_requested(0x06050002, "ArcFetch", "metal_gmem_prefix=ArcFetch", "metal_gmem_prefix=0"));
     CHECK(!hm_gmem_prefix_requested(0x06050002, "ArcFetch", "", "metal_gmem_prefix=ArcFetch metal_gmem_prefix=ArcFetch"));
 }
+
+TEST(merge_versions_need_two_matching_explicit_clients) {
+    constexpr unsigned chip = 0x06050002u;
+    const char* on = "metal_merge=backboardd metal_merge_rename=backboardd";
+    CHECK(hm_rename_requested(chip, "backboardd", on));
+    CHECK(hm_rename_requested(chip, "ArcFetch", "metal_merge_rename=ArcFetch metal_merge=ArcFetch"));
+    CHECK(!hm_rename_requested(chip, "SpringBoard", "metal_merge=SpringBoard metal_merge_rename=SpringBoard"));
+    CHECK(!hm_rename_requested(0x06030500u, "backboardd", on));
+    CHECK(!hm_rename_requested(chip, nullptr, on));
+    for (auto v : {"", "metal_merge=backboardd", "metal_merge_rename=backboardd", "metal_merge=1 metal_merge_rename=1",
+                   "metal_merge=backboardd metal_merge_rename=0", "metal_merge=backboardd metal_merge_rename=ArcFetch",
+                   "metal_merge=backboardd metal_merge_rename=1", "metal_merge=backboardd metal_merge_rename=backboardd metal_merge=1"})
+        CHECK(!hm_rename_requested(chip, "backboardd", v));
+}

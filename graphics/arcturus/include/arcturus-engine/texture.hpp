@@ -254,6 +254,11 @@ public:
     // nullptr with *why: a type, format or usage not served, a width or height outside 1..32767 (TEX_CONST_1's fields
     // are 15 bits), or no memory. The memory is a Buffer of textureBytes() bytes, so CommandBuffer::use()/keep() apply.
     static std::shared_ptr<Texture> make(Gpu& gpu, const TextureDesc& desc, std::string* why);
+    // For a newly made private target, before handing it to a caller. A
+    // successful preparation permanently removes the BO's CPU mapping.
+    bool prepareRename();
+    bool renameable() const;
+    void excludeRename();
     // One caller-owned ASTC 4x4 level. Native requires the ordinary GPU layout.
     // The two trial modes carry the byte pitch of one specific sampled plane.
     enum class AstcRows { Native, Tight, GuardedProbe };
@@ -339,7 +344,8 @@ public:
     const std::shared_ptr<Buffer>& buffer() const { return buffer_; }
     uint64_t gpuAddress() const { return buffer_->gpuAddress() + offset_; }
     void* contents() const {                                          // the rows, write-combined (nullptr for a surface the driver maps nowhere, or a compressed texture)
-        return buffer_->contents() != nullptr && !ubwc_ ? static_cast<uint8_t*>(buffer_->contents()) + offset_ : nullptr;
+        auto* rows = static_cast<uint8_t*>(buffer_->contents());
+        return rows && !ubwc_ ? rows + offset_ : nullptr;
     }
     // TextureDesc::compressed: its flag buffer (the compression's metadata) in the GPU's memory, that buffer's pitch and
     // layer size in bytes, and its blocks across and down as log2 (fdl_layout's)
@@ -414,7 +420,7 @@ private:
     uint32_t swizzleWord(uint32_t dword0) const;   // TEX_CONST_0 with this texture's swizzle over the format's
     uint8_t colourTag_ = 0;
     uint64_t id_ = 0;
-    static std::shared_ptr<Texture> adopt(Texture* t);   // every Texture is made through this: its id, and the registry
+    static std::shared_ptr<Texture> adopt(Texture* t, bool standalone = false);
     SurfacePlane chroma_{0, 0};   // a two-plane format's second plane, in the buffer
     bool overBuffer_ = false;     // made by overBuffer: its rows a Buffer's, which the CPU writes as it likes
     bool ubwc_ = false;           // TextureDesc::compressed: TILE6_3 and a flag buffer

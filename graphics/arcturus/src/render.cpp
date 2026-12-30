@@ -4280,6 +4280,155 @@ void CommandBuffer::markSplit(const Program& program, const Draw& draw, uint32_t
     }
 }
 
+// Keep the latest image at its public address. A subsequent full Clear is
+// proof that an *earlier* version can move, provided its only consumers are
+// in the parked tile recording. No handle or object visible to the caller
+// ever changes. All relocations below are internal, before submission.
+static bool wholeMask(const RenderPass& p) {
+    if (!mergeProducer(p) || p.load != LoadAction::kClear || p.store != StoreAction::kStore ||
+        !p.color0->renameable()) return false;
+    for (const auto& a : p.more) if (a.texture || a.resolve) return false;
+    return true;
+}
+
+static bool maskProgram(const Program& program, const Draw& d) {
+    if (mergeSideEffects(program, d) || program.fs.numColorOutputs != 1 || program.fs.dualSrcBlend ||
+        program.vs.fbRead || program.fs.fbRead) return false;
+    for (const auto* stage : {&program.vs, &program.fs})
+        for (unsigned i = 0; i < stage->k.numTextureSlots; ++i)
+            if (stage->k.textures[i].fbTarget) return false;
+    return true;
+}
+
+// Preserve the normal pool's rule that its BOs have CPU mappings. These
+// private images have none. They are reusable only after the last reference
+// AND writer go away (including appended CBs and timed-out submissions).
+std::shared_ptr<Texture> CommandQueue::takeMask(const Texture& t) {
+    std::lock_guard<std::mutex> g(maskLock_);
+    size_t slot = masks_.size();
+    for (size_t i = 0; i < masks_.size(); ++i) {
+        const auto& u = masks_[i];
+        if (u.use_count() != 1 || u->buffer().use_count() != 1 || u->buffer()->bo().writers()) continue;
+        if (u->renameable() && u->width() == t.width() && u->height() == t.height() &&
+            u->compressed() == t.compressed()) return u;
+        slot = i;
+    }
+    if (slot == masks_.size() && masks_.size() >= 32) return {};
+    std::string why;
+    auto u = Texture::make(gpu_, t.desc(), &why);
+    if (!u || !u->prepareRename() || u->compressed() != t.compressed()) return {};
+    if (slot == masks_.size()) masks_.push_back(u);
+    else masks_[slot] = u;
+    return u;
+}
+
+void CommandBuffer::maskReads(const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs, uint8_t* table) {
+    // A binding in a second producer, index/constant access or a view is
+    // not a private sampler descriptor in this delayed consumer.
+    for (auto& v : versions_) {
+        if (!v.source) continue;
+        const auto& buf = *v.source->buffer();
+        auto aliases = [&](const Buffer* b) { return b && mergeAlias(buf, 0, *b, 0); };
+        bool bad = aliases(d.indexBuffer) || aliases(d.indirect);
+        for (const Bindings* stage : {&vs, &fs}) {
+            for (const auto& b : stage->buffers) bad |= aliases(b.buffer);
+            for (size_t i = 0; i < stage->textures.size() && !bad; ++i) {
+                const Texture* t = stage->textures[i];
+                if (!t || !aliases(t->buffer().get())) continue;
+                if (stage != &fs || t != v.source.get() || !open_->button || !open_->gmem ||
+                    program.patch || v.slots.size() >= 128) { bad = true; break; }
+                // Unused binding slots have no descriptor. In particular
+                // fbTarget samples the render attachment, not this binding.
+                if (i >= program.fs.k.numTextureSlots) continue;
+                const auto& slot = program.fs.k.textures[i];
+                if (slot.fbTarget || slot.kind != kTexSampled) continue;
+                auto layout = render::drawTable(program.vs.k, program.fs.k, program.vs.k.numSsbos);
+                v.slots.push_back(table + layout.fsTex + 64 * i);
+            }
+        }
+        if (bad) v.source.reset();
+    }
+}
+
+bool CommandBuffer::planMove(const Texture& t, MaskMove& move) {
+    using namespace a6xx;
+    auto i = std::find_if(versions_.begin(), versions_.end(), [&](const MaskVersion& v) { return v.source.get() == &t; });
+    if (i == versions_.end() || i->slots.empty()) { ++merge_.untracked; return false; }
+    const auto& b = t.buffer();
+    // Only this CB's references to the storage may accompany its owner.
+    const auto refs = std::count_if(kept_.begin(), kept_.end(), [&](const auto& u) { return u.get() == b.get(); });
+    const auto writers = std::count_if(uses_.begin(), uses_.end(), [&](const auto& u) { return u.bo == &b->bo() && u.write; });
+    // The texture itself can also be held without a Buffer reference
+    // (e.g. a DrawCopy on a deferred queue). Allow the single public
+    // handle, this version and the lifetimes recorded by this CB only.
+    const auto handles = std::count_if(keptAny_.begin(), keptAny_.end(), [&](const auto& u) { return u.get() == &t; });
+    if (i->source.use_count() != 2 + handles || b.use_count() != 1 + refs ||
+        !writers || b->bo().writers() != uint32_t(writers)) {
+        ++merge_.external;
+        return false;
+    }
+    // Exactly one 2D clear and one direct MRT0 output. Do not search
+    // for literal addresses, follow IBs, or edit constant/program data.
+    const auto& w = stream_.words();
+    const auto relocate = [&]() {
+        size_t pos[4] = {};
+        const uint32_t reg[] = {REG_A6XX_RB_2D_DST_INFO + 1, REG_A6XX_RB_MRT_BUF_INFO + 3,
+                                REG_A6XX_RB_2D_DST_FLAGS, REG_A6XX_RB_MRT_FLAG_BUFFER_ADDR};
+        const unsigned count = t.compressed() ? 4 : 2;
+        if (i->end > w.size()) return false;
+        for (size_t at = i->begin; at < i->end;) {
+            const auto h = pm4::decode(w[at]);
+            if (h.kind == pm4::Header::kBad || at + 1 + h.count > i->end) return false;
+            if (h.kind == pm4::Header::kRegisters) {
+                for (unsigned k = 0; k < count; ++k) {
+                    if (reg[k] + 1 < h.reg || reg[k] >= h.reg + h.count) continue;
+                    if (pos[k] || reg[k] < h.reg || reg[k] + 1 >= h.reg + h.count) return false;
+                    const size_t off = at + 1 + reg[k] - h.reg;
+                    if ((uint64_t(w[off + 1]) << 32 | w[off]) != (k < 2 ? t.levelAddress(0) : t.flagAddress())) return false;
+                    pos[k] = off;
+                }
+            }
+            at += 1 + h.count;
+        }
+        for (unsigned k = 0; k < count; ++k) if (!pos[k]) return false;
+        const auto old = t.sampledDescriptor();
+        for (auto* dst : i->slots) if (std::memcmp(dst, old.dword, 64)) return false;
+        auto temp = queue_.takeMask(t);
+        if (!temp) { ++merge_.pool; return false; }
+        if (!t.renameable() || !temp->renameable() || t.bytesPerRow() != temp->bytesPerRow() ||
+            (t.compressed() && t.flagPitch() != temp->flagPitch()) || mergeAlias(*b, 0, *temp->buffer(), 0)) return false;
+        move.temp = std::move(temp);
+        move.version = i - versions_.begin();
+        std::copy_n(pos, count, move.pos);
+        return true;
+    };
+    if (relocate()) return true;
+    ++merge_.declined;
+    return false;
+}
+
+// Apply the plan only once encodeBegin AND encodeInPass succeeded. A
+// refused/skipped next draw must never strand the last public version.
+void CommandBuffer::moveMask(OpenPass& p, MaskMove& move) {
+    const auto i = versions_.begin() + move.version;
+    const auto& t = *i->source;
+    const auto& b = t.buffer();
+    const auto& temp = move.temp;
+    const unsigned count = t.compressed() ? 4 : 2;
+    const auto now = temp->sampledDescriptor();
+    // No fallible decision from here to promotion. Register shadows
+    // of the old sysmem pass are already retired. The merged pass
+    // always flushes producers before the first replay of its tiles.
+    keepAlive(temp);
+    use(*temp->buffer(), true);
+    for (unsigned k = 0; k < count; ++k) stream_.replaceAddress(move.pos[k], k < 2 ? temp->levelAddress(0) : temp->flagAddress());
+    for (auto* dst : i->slots) std::memcpy(dst, now.dword, 64);
+    for (auto& r : p.reads) if (r.first == b.get()) r.first = temp->buffer().get();
+    for (auto& dirty : dirtyCcu_) if (dirty == b.get()) dirty = temp->buffer().get();
+    versions_.erase(i);
+    ++merge_.renamed;
+}
+
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& input, const Bindings& vsBindings, const Bindings& fsBindings,
                          const render::Options& options) {
     if (status_ > kEnqueued) {
@@ -4511,11 +4660,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
     }
+    MaskMove move;
     if (joins && dirtyHit && !open_->parked) {   // (a pass left open has the flush before its tiles: closePass)
         gmemWhy_ = "flushing deferred CCU writes for sampled or loaded target";
         closePass(true);
         joins = false;
-    } else if (!joins && !park(pass, program, d, *vsb, *fsb)) {
+    } else if (!joins && !park(pass, program, d, *vsb, *fsb, move)) {
         closePass();
     }
     if (!joins && parked_ != nullptr) parked_->passed++;
@@ -4912,7 +5062,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
         open_ = takePass();
+        if (move.temp) moveMask(*parked_, move);
         open_->pass = pass;
+        if (mergeRename_ && passMerge_ && wholeMask(pass) && maskProgram(program, d) &&
+            disjointRenderBindings(pass, d, *vsb, *fsb)) {
+            open_->producerStart = stream_.size();
+            open_->maskCandidate = true;
+        }
         open_->button = button;
         if (passMerge_) {
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -5143,6 +5299,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     open_->barriers += program.fs.fbRead != 0 && (!open_->gmem || !afterFetch) ? 1 : 0;
     open_->lastFetched = program.fs.fbRead != 0;
     open_->wroteSsbo = open_->wroteSsbo || program.vs.k.numSsbos != 0 || program.fs.k.numSsbos != 0;
+    if (!versions_.empty()) maskReads(program, d, *vsb, *fsb, table.contents());
     if (passMerge_ && (open_->gmem || open_->button)) {
         const auto remember = [&](const Buffer* buf, uint32_t surface) {
             if (!buf) return;
@@ -5752,7 +5909,7 @@ bool CommandBuffer::append(CommandBuffer& other) {
 }
 
 // (setPassMerge) whether PASS's draw D and the pass P, left open, touch the same memory so that their order matters
-bool CommandBuffer::meets(const OpenPass& p, const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs) {
+bool CommandBuffer::meets(const OpenPass& p, const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs, bool* maskWar) {
     if (render::writesDeviceBuffers(program)) { ++merge_.ssbo; return true; }
     if (mergeSideEffects(program, d)) { ++merge_.side; return true; }
     const auto drawn = [&](const Buffer* b, uint32_t surface) {
@@ -5766,7 +5923,13 @@ bool CommandBuffer::meets(const OpenPass& p, const RenderPass& pass, const Progr
         if (t == nullptr) return false;
         if (drawn(t->buffer().get(), t->surface())) { ++merge_.waw; return true; }
         for (const auto& [b, surface] : p.reads) {
-            if (mergeAlias(*b, surface, *t->buffer(), t->surface())) { ++merge_.war; return true; }
+            if (!mergeAlias(*b, surface, *t->buffer(), t->surface())) continue;
+            if (maskWar && !surface && t == pass.color0 && t->buffer().get() == b) {
+                *maskWar = true;
+                continue; // still reject every other dependency before making a plan
+            }
+            ++merge_.war;
+            return true;
         }
         return false;
     };
@@ -5788,7 +5951,7 @@ bool CommandBuffer::meets(const OpenPass& p, const RenderPass& pass, const Progr
 
 // Whether the open pass may wait for the next one into its attachments while PASS's draw D is recorded: tiles alone, a large
 // target loaded or left undefined, nothing that another part of the stream depends on; then it is PARKED_.
-bool CommandBuffer::park(const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs) {
+bool CommandBuffer::park(const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs, MaskMove& move) {
     if (!passMerge_ || open_ == nullptr || parked_ != nullptr) return false;
     OpenPass& p = *open_;
     const bool next = p.button && mergeProducer(pass);
@@ -5815,7 +5978,13 @@ bool CommandBuffer::park(const RenderPass& pass, const Program& program, const D
         ++merge_.blocked;
         return false;
     }
-    if (meets(p, pass, program, d, vs, fs)) return false;
+    bool maskWar = false;
+    if (meets(p, pass, program, d, vs, fs, next && mergeRename_ ? &maskWar : nullptr)) return false;
+    if (maskWar) {
+        if (!wholeMask(pass) || !maskProgram(program, d) || !disjointRenderBindings(pass, d, vs, fs)) ++merge_.ineligible;
+        else planMove(*pass.color0, move);
+        if (!move.temp) { ++merge_.war; return false; }
+    }
     if (p.dual) {
         // Only the independent small producer can move up. closePass
         // rebuilds the parked head and flushes the producers before tile replay.
@@ -5962,6 +6131,7 @@ void CommandBuffer::dropCovered() {
 }
 
 void CommandBuffer::closePass(bool flushCache) {
+    if (flushCache) versions_.clear();
     if (flushCache && parked_ != nullptr) {
         // (setPassMerge) what the caller records next comes after all of it: the pass left open last, the rest before it
         if (open_ != nullptr) closePass();
@@ -6387,6 +6557,14 @@ void CommandBuffer::closePass(bool flushCache) {
     // copy at -endEncoding was), each pixel's samples averaged into the resolveTexture
     const bool tiled = open_->gmem;
     const RenderPass done = open_->pass;
+    if (mergeRename_ && !flushCache && !tiled && open_->maskCandidate && open_->draws == 1 &&
+        !open_->goesOn && !open_->wroteSsbo && !open_->bufferStores && wholeMask(done)) {
+        versions_.erase(std::remove_if(versions_.begin(), versions_.end(), [&](const MaskVersion& v) {
+            return !v.source || v.source.get() == done.color0;
+        }), versions_.end());
+        if (versions_.size() < 32)
+            versions_.push_back({done.color0->weak_from_this().lock(), open_->producerStart, stream_.size(), {}});
+    } else versions_.clear();
     retirePass();
     if (tiled) {
         hwInited_ = false;

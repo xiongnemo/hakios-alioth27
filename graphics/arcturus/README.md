@@ -459,15 +459,32 @@ For a native BGRA8 Load/Store target with a half-float second attachment, the A6
 automatic policy keeps the tiled recording available even after a light history. It
 can choose tiles when at least ten draws, including five framebuffer reads, precede
 an independent half-float producer up to 448×448. The tile cap still applies.
-A producer overwriting even a single earlier texture, vertex or index allocation
-must stay after that reader. No source is copied to make a merge possible.
+Normally a producer overwriting even a single earlier texture, vertex or index
+allocation stays after that reader. No source is copied to make a merge possible.
 
 `metal-merge: q=` reports candidate boundaries, routes, promotions, joins and refusal
 counts per command buffer. The cumulative joined count also appears as it crosses
 powers of two. Run `ArcFetch --merge-check --args metal_merge=0` and repeat with
 `metal_merge=ArcFetch`. In addition to the three ordering checks this compares every
 pixel of twenty button composites and their producers. Require 19 joins with
-distinct sources when enabled, zero for a reused source and zero when disabled.
+distinct sources when enabled, zero for a reused Load source and zero when disabled.
+
+An additional A650 trial requires both `metal_merge=backboardd` and
+`metal_merge_rename=backboardd`. Both are off by default. Only a private,
+single-level, single-sample RGBA16Float mask up to 448×448 with a full
+Clear and Store and a single direct producer draw can qualify. The driver
+first relinquishes the CPU mapping. Views, heap textures, external storage,
+another owner or any unaccounted read prevent relocation. When the next
+full clear overwrites this mask, the previous producer and its delayed
+sampler descriptors can use a private allocation instead. The last version
+remains at the application's original GPU address. A queue keeps at most
+32 such allocations of at most 2 MiB each. A refusal ends the merge.
+
+For the additional test run
+`ArcFetch --merge-check --args metal_merge=ArcFetch+metal_merge_rename=ArcFetch`.
+Require `PASS merge cases=6/6` and 19 joins for `buttons-rename`, including
+verification of the last version from another command buffer. Check the
+`metal-merge: q=` line for actual renames and refusal counts.
 
 For a separate A650 experiment, add `metal_gmem_heavy=backboardd` to a second run. This is off
 by default. Keep automatic GMEM and its default draw threshold. Explicit GMEM draw, cycle or
