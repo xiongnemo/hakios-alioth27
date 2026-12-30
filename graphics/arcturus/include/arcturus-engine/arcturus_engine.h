@@ -786,6 +786,8 @@ typedef struct arcturus_merge_stats {
     uint32_t boundaries, sys, dual, promoted, joined;
     uint32_t war, raw, waw, side, action, blocked, aux1, aux2, other, ssbo;
     uint32_t renamed, ineligible, untracked, external, declined, pool;
+    uint32_t shader, query, indirect, patch, image, missing, binding, unknown;
+    uint32_t reached, words, isolated;
 } arcturus_merge_stats;
 bool arcturus_engine_cb_merge_stats(arcturus_engine_cb *cb, arcturus_merge_stats *out);
 /* A single tiled pass in ArcFetch. All positions are draw counts, zero for none. */

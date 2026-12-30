@@ -244,11 +244,28 @@ public:
     const Counts& counts() const { return counts_; }
     // Per command buffer. Route and hazard counts can overlap (a dual
     // pass can also have a source that the next producer would overwrite).
+    enum MergePin : uint8_t { kPinFree, kPinShader, kPinQuery, kPinIndirect, kPinPatch, kPinImage, kPinMissing, kPinBinding, kPinOther };
     struct MergeStats {
         uint32_t boundaries = 0, sys = 0, dual = 0, promoted = 0, joined = 0;
         uint32_t war = 0, raw = 0, waw = 0, side = 0, action = 0, blocked = 0;
         uint32_t aux1 = 0, aux2 = 0, other = 0, ssbo = 0;
         uint32_t renamed = 0, ineligible = 0, untracked = 0, external = 0, declined = 0, pool = 0;
+        uint32_t shader = 0, query = 0, indirect = 0, patch = 0, image = 0, missing = 0, binding = 0, unknown = 0;
+        uint32_t reached = 0, words = 0, isolated = 0;
+        void reject(MergePin reason) {
+            if (!reason) return;
+            ++side;
+            switch (reason) {
+            case kPinShader: ++shader; break;
+            case kPinQuery: ++query; break;
+            case kPinIndirect: ++indirect; break;
+            case kPinPatch: ++patch; break;
+            case kPinImage: ++image; break;
+            case kPinMissing: ++missing; break;
+            case kPinBinding: ++binding; break;
+            default: ++unknown; break;
+            }
+        }
     };
     void setMergeRename(bool on) { mergeRename_ = on; }
     const MergeStats& mergeStats() const { return merge_; }
@@ -771,7 +788,7 @@ private:
         size_t producerStart = 0;
         bool maskCandidate = false;
         bool button = false;       // eligible native MRT target, independent of its eventual route
-        bool pinned = false;       // (it has a query, an indirect draw or patches: never left open)
+        MergePin pinned = kPinFree;      // first reason this pass cannot move
         uint32_t passed = 0;
         std::vector<std::pair<const Buffer*, uint32_t>> reads;
         std::vector<std::shared_ptr<const Texture>> held;

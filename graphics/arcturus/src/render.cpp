@@ -4110,7 +4110,8 @@ static bool mergeAlias(const Buffer& a, uint32_t as, const Buffer& b, uint32_t b
     const Bo& x = a.bo();
     const Bo& y = b.bo();
     if (x.handle() == y.handle() || (as && as == bs)) return true;
-    if ((as && y.host()) || (bs && x.host()) || (x.host() && y.host())) return true;
+    if ((as && y.host() && !x.protectedScanout()) || (bs && x.host() && !y.protectedScanout()) ||
+        (x.host() && y.host())) return true;
     const auto overlaps = [](uint64_t p, uint64_t n, uint64_t q, uint64_t m) {
         return p <= q ? q - p < n : p - q < m;
     };
@@ -4133,26 +4134,37 @@ static bool mergeProducer(const RenderPass& p) {
         !p.depth && !p.stencil && !p.resolve && !p.level && !p.slice;
 }
 
-static bool mergeSideEffects(const Program& program, const Draw& d) {
-    if (render::writesDeviceBuffers(program) || d.visibilityMode || d.indirect || program.patch) return true;
+using MergePin = CommandBuffer::MergePin;
+static MergePin mergeSideEffects(const Program& program, const Draw& d) {
+    if (render::writesDeviceBuffers(program)) return MergePin::kPinShader;
+    if (d.visibilityMode) return MergePin::kPinQuery;
+    if (d.indirect) return MergePin::kPinIndirect;
+    if (program.patch) return MergePin::kPinPatch;
     for (const auto* stage : {&program.vs, &program.fs}) {
-        if (stage->k.numTextureSlots > kMaxDrawTextureSlots) return true;
+        if (stage->k.numTextureSlots > kMaxDrawTextureSlots) return MergePin::kPinOther;
         for (uint32_t i = 0; i < stage->k.numTextureSlots; ++i)
-            if (stage->k.textures[i].kind == kTexImage) return true;
+            if (stage->k.textures[i].kind == kTexImage) return MergePin::kPinImage;
     }
-    return false;
+    return MergePin::kPinFree;
 }
 
 // Neither an early store nor a change to sysmem is safe if any draw
 // sees its render target through a second CPU, GPU or IOSurface binding.
-static bool disjointRenderBindings(const RenderPass& pass, const Draw& d, const Bindings& vs, const Bindings& fs) {
+static bool disjointRenderBindings(const RenderPass& pass, const Draw& d, const Bindings& vs, const Bindings& fs,
+                                   bool* isolated = nullptr) {
     const Texture* t = pass.color0;
-    const auto aliases = [](const Texture& rt, const Buffer* b, uint32_t surface = 0) {
+    const auto aliases = [isolated](const Texture& rt, const Buffer* b, uint32_t surface = 0) {
         if (!b) return false;
         const Bo& out = rt.buffer()->bo();
-        // Independently imported handles may share an IOSurface. A host
-        // binding alongside an imported target has no disjointness proof.
-        if (out.handle() == b->bo().handle() || (rt.surface() && (surface == rt.surface() || b->bo().host()))) return true;
+        if (out.handle() == b->bo().handle() || (rt.surface() && surface == rt.surface())) return true;
+        // For merge alone: the negotiated scanout exposes only a state
+        // page to the task. BoardGPU imports pixels after that page and
+        // refuses CPU maps. An ordinary host span cannot name those pixels.
+        // Neither a null CPU pointer nor compression alone proves this.
+        if (rt.surface() && b->bo().host()) {
+            if (!isolated || !out.protectedScanout()) return true;
+            *isolated = true;
+        }
         const auto overlap = [](uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
             return a <= b ? b - a < n : a - b < m;
         };
@@ -4173,6 +4185,16 @@ static bool disjointRenderBindings(const RenderPass& pass, const Draw& d, const 
         }
     }
     return true;
+}
+
+static MergePin mergePin(const Program& program, const RenderPass& pass, const Draw& d,
+                         const Bindings& vs, const Bindings& fs, uint32_t& isolated) {
+    if (const auto reason = mergeSideEffects(program, d)) return reason;
+    if (!pass.color0) return MergePin::kPinMissing;
+    bool used = false;
+    if (!disjointRenderBindings(pass, d, vs, fs, &used)) return MergePin::kPinBinding;
+    isolated += used;
+    return MergePin::kPinFree;
 }
 
 // The alternative sysmem recording permits only fragment feedback
@@ -4535,8 +4557,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // Check the returning encoder as well. Matching attachments do not
         // prove a normal sampler isn't also reading a view of the target.
         const bool match = !joins && same(*parked_);
-        const bool resume = match && !mergeSideEffects(program, d) &&
-            disjointRenderBindings(pass, d, *vsb, *fsb) &&
+        const auto reason = match ? mergePin(program, pass, d, *vsb, *fsb, merge_.isolated) : MergePin::kPinFree;
+        const bool resume = match && !reason &&
             render::gmemDrawOk(program, pass, d, *vsb, *fsb, nullptr);
         if (resume) {
             if (open_ != nullptr) closePass();
@@ -4561,8 +4583,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                     actions |= a.load != b.load || a.store != b.store || a.load == LoadAction::kClear;
                 }
                 if (actions) ++merge_.action;
-                if (match && render::writesDeviceBuffers(program)) ++merge_.ssbo;
-                else if (match && mergeSideEffects(program, d)) ++merge_.side;
+                if (reason == MergePin::kPinShader) ++merge_.ssbo;
+                if (reason) merge_.reject(reason);
                 else if (!different && !actions) ++merge_.other;
             }
             if (open_ != nullptr) {
@@ -5312,8 +5334,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             for (const Texture* t : b->textures) if (t) remember(t->buffer().get(), t->surface());
             for (const Binding& x : b->buffers) remember(x.buffer, 0);
         }
-        open_->pinned |= mergeSideEffects(program, d) || !pass.color0 ||
-                         !disjointRenderBindings(pass, d, *vsb, *fsb);
+        if (!open_->pinned) open_->pinned = mergePin(program, pass, d, *vsb, *fsb, merge_.isolated);
     }
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
     open_->draws++;
@@ -5910,8 +5931,11 @@ bool CommandBuffer::append(CommandBuffer& other) {
 
 // (setPassMerge) whether PASS's draw D and the pass P, left open, touch the same memory so that their order matters
 bool CommandBuffer::meets(const OpenPass& p, const RenderPass& pass, const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs, bool* maskWar) {
-    if (render::writesDeviceBuffers(program)) { ++merge_.ssbo; return true; }
-    if (mergeSideEffects(program, d)) { ++merge_.side; return true; }
+    if (const auto reason = mergeSideEffects(program, d)) {
+        if (reason == MergePin::kPinShader) ++merge_.ssbo;
+        merge_.reject(reason);
+        return true;
+    }
     const auto drawn = [&](const Buffer* b, uint32_t surface) {
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* t = i == 0 ? p.pass.color0 : p.pass.more[i - 1].texture;
@@ -5972,8 +5996,8 @@ bool CommandBuffer::park(const RenderPass& pass, const Program& program, const D
             return false;
         }
     }
-    if (p.wroteSsbo || p.bufferStores) { ++merge_.ssbo; return false; }
-    if (p.pinned) { ++merge_.side; return false; }
+    if (p.wroteSsbo || p.bufferStores) { ++merge_.ssbo; merge_.reject(MergePin::kPinShader); return false; }
+    if (p.pinned) { merge_.reject(p.pinned); return false; }
     if (!p.gmem || (p.dual && !(next && p.draws >= 10 && p.fetches >= 5))) {
         ++merge_.blocked;
         return false;
@@ -5981,6 +6005,7 @@ bool CommandBuffer::park(const RenderPass& pass, const Program& program, const D
     bool maskWar = false;
     if (meets(p, pass, program, d, vs, fs, next && mergeRename_ ? &maskWar : nullptr)) return false;
     if (maskWar) {
+        ++merge_.reached;
         if (!wholeMask(pass) || !maskProgram(program, d) || !disjointRenderBindings(pass, d, vs, fs)) ++merge_.ineligible;
         else planMove(*pass.color0, move);
         if (!move.temp) { ++merge_.war; return false; }

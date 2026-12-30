@@ -10723,14 +10723,20 @@ hm_merge_note(arcturus_engine_cb *cb)
 	const unsigned n = arcturus_engine_cb_merged_passes(cb);
 	arcturus_merge_stats m;
 	if (arcturus_engine_cb_merge_stats(cb, &m)) {
-		static unsigned said;
-		const unsigned seq = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
-		if (m.boundaries >= 8 || seq <= 4 || (seq & (seq - 1)) == 0) {
+		/* A heavy submission can have no recognised button boundaries.
+		 * Keep a separate budget so small producers cannot crowd it out. */
+		static unsigned heavy, ordinary;
+		const bool big = m.words >= 28000;
+		const unsigned seq = __atomic_add_fetch(big ? &heavy : &ordinary, 1, __ATOMIC_RELAXED);
+		if ((big && seq <= 1024) || (!big && m.boundaries >= 8) || seq <= 4 || (seq & (seq - 1)) == 0) {
 			const unsigned q = arcturus_engine_cb_fence(cb);
 			hm_print("metal-merge: q=%u n=%u sys=%u dual=%u promote=%u join=%u war=%u raw=%u waw=%u "
 			    "side=%u action=%u block=%u c1=%u c2=%u other=%u ssbo=%u!\n",
 			    q, m.boundaries, m.sys, m.dual, m.promoted, m.joined, m.war, m.raw, m.waw,
 			    m.side, m.action, m.blocked, m.aux1, m.aux2, m.other, m.ssbo);
+			hm_print("metal-merge: q=%u words=%u reached=%u isolated=%u shader=%u query=%u indirect=%u patch=%u "
+			    "image=%u missing=%u binding=%u unknown=%u!\n", q, m.words, m.reached, m.isolated, m.shader,
+			    m.query, m.indirect, m.patch, m.image, m.missing, m.binding, m.unknown);
 			if (hm_merge_rename)
 				hm_print("metal-merge: q=%u rename=%u ineligible=%u untracked=%u external=%u decline=%u pool=%u!\n",
 				    q, m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool);
