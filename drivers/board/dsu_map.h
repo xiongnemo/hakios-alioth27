@@ -25,16 +25,15 @@ struct d27_map {
 /* Check every member, including overlaps within a fragmented file. Bound
  * arithmetic by subtraction before adding. Never sort the file's extents. */
 static int
-d27_valid(const struct d27_map *m)
+d27_layout(const struct d27_map *m, unsigned required)
 {
-	if (m->magic != D27_MAGIC || !m->limit ||
-	    (m->vol[D27_VAR].blocks != 256u * 256 && m->vol[D27_VAR].blocks != 49152u * 256)) {
+	if (m->magic != D27_MAGIC || !m->limit) {
 		return 0;
 	}
 	for (unsigned i = 0; i < D27_PARTS; i++) {
 		const struct d27_volume *v = m->vol + i;
 		uint32_t total = 0;
-		if ((!v->n && i <= D27_VAR) || v->n > D27_MAX) {
+		if ((!v->n && (required & (1u << i))) || v->n > D27_MAX) {
 			return 0;
 		}
 		for (unsigned j = 0; j < v->n; j++) {
@@ -61,9 +60,16 @@ d27_valid(const struct d27_map *m)
 	return 1;
 }
 
+static inline int
+d27_valid(const struct d27_map *m)
+{
+	return (m->vol[D27_VAR].blocks == 256u * 256 || m->vol[D27_VAR].blocks == 49152u * 256) &&
+	    d27_layout(m, (1u << (D27_VAR + 1)) - 1);
+}
+
 /* The kernel cuts each request at the next boundary. The loader repeats
  * this check on its own immutable map and refuses a crossing request. */
-static uint32_t
+static inline uint32_t
 d27_piece(const struct d27_map *m, uint64_t lba, uint64_t count, uint32_t *physical)
 {
 	const struct d27_volume *v = &m->vol[D27_VAR];

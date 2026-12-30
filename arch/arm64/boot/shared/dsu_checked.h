@@ -126,8 +126,16 @@ d27_table(struct d27_map *m, const uint8_t *p, uint64_t room, uint8_t digest[2][
 	return 1;
 }
 
-static int
+static int d27_scan_lp(struct d27_map *, efi_block_io *, efi_block_io *, int);
+
+static inline int
 d27_scan(struct d27_map *m, efi_block_io *meta, efi_block_io *data)
+{
+	return d27_scan_lp(m, meta, data, 0);
+}
+
+static int
+d27_scan_lp(struct d27_map *m, efi_block_io *meta, efi_block_io *data, int boot_read_only)
 {
 	uint8_t digest[2][32];
 	unsigned have = 0;
@@ -147,6 +155,13 @@ d27_scan(struct d27_map *m, efi_block_io *meta, efi_block_io *data)
 		}
 		uint64_t step = at + n == size ? n : window - guard;
 		for (uint64_t b = 0; b < step; b += 4096) {
+			/* Only the read-only menu may see an earlier snapshot without
+			 * the boot partition. d27_table still requires every occurrence
+			 * of every named file to have identical extents. Data handoff
+			 * always compares the entire snapshot, including absent files. */
+			if (boot_read_only) {
+				have = 0;
+			}
 			if (d27_u32(ufs_buffer + b) == LP_GEOMETRY_MAGIC && !d27_table(m, ufs_buffer + b, n - b, digest, &have)) {
 				print("dsu-data: inconsistent or invalid lp_metadata, refused\n");
 				return 0;
