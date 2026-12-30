@@ -433,18 +433,19 @@ C (clear), K (dispatch). `first` identifies the first draw of the longest pass w
 name alone cannot identify the most expensive draw. Exclude `incomplete` lines from comparisons.
 `gpu_log=1 gpu_log_owner=1 gpu_log_hz=1` add the per-fence kernel evidence.
 
-Four settings follow the vendor's driver on the A650, compared command by command on the same
-phone (2026-12-30). A full 1080×2400 layer in tiles took 462 µs plain, 478 with a new program
+Five settings make the A650 as fast as the same phone's own driver, compared layer by layer and
+command by command (2026-12-30). A full 1080×2400 layer in tiles took 462 µs plain, 478 with a new program
 at every draw and 559 with a framebuffer fetch. It now takes 163, 163 and 182.
 
 | Setting | Default on the A650 | What the default does | The old way |
 |---|---|---|---|
 | `metal_tile_nowait` | on | A fetch in tiles gets `CACHE_INVALIDATE` alone. A wait for idle before a tile's first draw left the fragment stage running one wave at a time for the rest of the tile | `=0` |
 | `metal_frag_coord` | on | A stage that reads only its position's x and y asks for no barycentric with them | `=0` |
+| `metal_mrt_count` | on | The output count stops at the last target a draw writes. Counting every output a stage declares made a layer of a three-output stage into one target take 392 µs instead of 161 | `=0` |
 | `metal_gmem_off` | 512 in every process | The window server puts only its fetching draws in raster order | `=640` in the window server |
 | `metal_sync_prog` | 1024 in the window server, 1 elsewhere | The window server waits for idle only next to a program of more than 1024 words. Other processes wait at every program change, which cured a game's GPU hang | `=1` |
 
-`metal_tile_nowait` and `metal_frag_coord` also take the name of one process.
+`metal_tile_nowait`, `metal_frag_coord` and `metal_mrt_count` also take the name of one process.
 
 `metal_merge=backboardd` is off by default. CoreAnimation draws the screen in several passes a
 frame with small blurs between them, and the uncompressed 1080×2400 surface takes about 1 ms to

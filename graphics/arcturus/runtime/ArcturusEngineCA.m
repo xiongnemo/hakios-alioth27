@@ -4769,18 +4769,16 @@ hm_device_policy(uint32_t chip)
 		hm_pass_merge = mine != NULL && strstr(mine, "metal_merge=") != NULL ? hm_metal_opt_in(chip, name, mine, "metal_merge") :
 		    hm_metal_opt_in(chip, name, args, "metal_merge");
 		if (hm_pass_merge) hm_print("metal-merge: passes into the same attachments joined in %s\n", name);
-		if (mine != NULL && strstr(mine, "metal_mrt_count=") != NULL ? hm_metal_opt_in(chip, name, mine, "metal_mrt_count") :
-		    hm_metal_opt_in(chip, name, args, "metal_mrt_count")) {
-			arcturus_engine_set_mrt_count(1);
-			hm_print("metal-mrt: outputs counted up to the last one written in %s\n", name);
-		}
 		const bool alone = hm_vendor_way(chip, name, args, mine, "metal_frag_coord");
 		const bool nowait = hm_vendor_way(chip, name, args, mine, "metal_tile_nowait");
+		/* (metal_mrt_count=0: all the outputs a stage declares counted, written or not, as Mesa does and as before) */
+		const bool counted = hm_vendor_way(chip, name, args, mine, "metal_mrt_count");
+		if (counted) arcturus_engine_set_mrt_count(1);
 		if (alone) arcturus_engine_set_frag_coord(1);
 		if (nowait) arcturus_engine_set_tile_waits(0);
 		if (chip == 0x06050002u) {
-			hm_print("metal-coord: %s in %s, a fetch in tiles %s\n", alone ? "x and y alone" : "a barycentric with x and y",
-			    name, nowait ? "without a wait for idle" : "with waits for idle");
+			hm_print("metal-coord: %s in %s, a fetch in tiles %s, %s\n", alone ? "x and y alone" : "a barycentric with x and y",
+			    name, nowait ? "without a wait for idle" : "with waits for idle", counted ? "written outputs counted" : "declared outputs counted");
 		}
 		const char *own = strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
 		int mask = hm_compat_mask(chip, name, own != NULL && strstr(own, "metal_compat=") != NULL ? own : args);

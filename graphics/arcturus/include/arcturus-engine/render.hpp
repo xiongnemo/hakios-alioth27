@@ -571,7 +571,8 @@ inline bool tileWaits = true;
 inline bool fragCoordAlone = false;
 // arcturus_engine_set_mrt_count(1): MRT in SP_FS_OUTPUT_CNTL1 and RB_FS_OUTPUT_CNTL1 counts up to the last target a draw
 // writes, not all the outputs its stage declares: CoreAnimation's stages declare three and mostly write one. The whole
-// process's, set before its first command buffer. Off by default.
+// process's, set before its first command buffer; the A650's plug-in sets it (metal_mrt_count=0: not). A full layer of a
+// stage that declares three outputs, into one attachment: 392 us without, 161 with (2026-12-30).
 inline bool mrtWritten = false;
 
 struct GmemPlan {
