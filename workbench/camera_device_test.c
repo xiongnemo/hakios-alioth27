@@ -997,6 +997,82 @@ device_end(void)
 	CHECK(kernel.opens == kernel.closes, "each open of the camera closed: %u opens, %u closes", kernel.opens, kernel.closes);
 }
 
+/* Exercise the same typed selectors as the capture library. A nil movie
+ * edge used to get all the way to BWGraph's exception before start:. */
+typedef void *id;
+typedef const char *SEL;
+typedef void (*IMP)(void);
+static bool want_still;
+static int edges, skipped, finished, failures_logged;
+static id test_tap(id request, SEL cmd) { (void)cmd; return request; }
+static bool graph_has_still(id self) { return self && want_still; }
+static void graph_missing(id input, id stage) { (void)input; (void)stage; skipped++; }
+static bool test_edge(id g, SEL cmd, id output, id input, id stage, bool defer)
+{
+	(void)g; (void)cmd; (void)stage;
+	edges++;
+	return output && input && !defer;
+}
+static bool test_start(id g, SEL cmd, id *e) { (void)cmd; (void)e; return g != NULL; }
+static bool test_commit(id g, SEL cmd, int64_t n, id *e) { return n && test_start(g, cmd, e); }
+static void test_finish(id s, SEL cmd, id g, int32_t status)
+{
+	(void)s; (void)cmd; (void)g;
+	finished = status;
+}
+static void
+graph_test_log(const char *fmt, ...)
+{
+	va_list ap;
+	char text[160];
+	va_start(ap, fmt);
+	vsnprintf(text, sizeof(text), fmt, ap);
+	va_end(ap);
+	if (strstr(text, "failed")) failures_logged++;
+}
+static bool
+replace(const char *cls, const char *method, const char *types, IMP hook, IMP *saved)
+{
+	(void)cls; (void)hook;
+	if (!strcmp(types, "@@:")) *saved = (IMP)test_tap;
+	else if (!strcmp(method, "connectOutput:toInput:pipelineStage:deferredAttach:")) *saved = (IMP)test_edge;
+	else if (!strcmp(method, "start:")) *saved = (IMP)test_start;
+	else if (!strcmp(method, "commitConfigurationWithID:error:")) *saved = (IMP)test_commit;
+	else if (!strcmp(method, "graph:didFinishStartingWithError:")) *saved = (IMP)test_finish;
+	else return false;
+	return true;
+}
+#undef say
+#define say graph_test_log
+#include "../components/camera/src/camera_graph.h"
+#undef say
+
+static void
+check_connections(bool one)
+{
+	char token;
+	id g = &token;
+	graph_hooks();
+	want_still = true;
+	CHECK(tap_thumbnails(g, NULL) == (one ? NULL : g) && !tap_thumbnails(NULL, NULL), "thumbnail tap");
+	CHECK(tap_companion(g, NULL) == (one ? NULL : g) && tap_iris(g, NULL) == (one ? NULL : g),
+	    "movie scaler is absent in the one-camera photo graph");
+	CHECK(tap_depth(g, NULL) == (one ? NULL : g) && tap_lidar(g, NULL) == (one ? NULL : g) &&
+	    tap_cloud(g, NULL) == (one ? NULL : g) && tap_cinema(g, NULL) == (one ? NULL : g), "no depth sources");
+	CHECK(tap_vision(g, NULL) == (one ? NULL : g) && tap_secure(g, NULL) == (one ? NULL : g) &&
+	    tap_calibration(g, NULL) == (one ? NULL : g), "no special-purpose ISP taps");
+	want_still = false;
+	CHECK(tap_companion(g, NULL) == g, "standalone movie still requested");
+	CHECK(graph_connect(g, NULL, NULL, g, g, false) == one && skipped == one && edges == !one,
+	    "nil source guarded only on the IMX582");
+	CHECK(graph_connect(g, NULL, g, g, g, false) && !graph_connect(g, NULL, g, g, g, true) && edges == 2 + !one,
+	    "real edges and deferred failures are passed through");
+	CHECK(graph_commit(g, NULL, 1, NULL) && graph_start(g, NULL, NULL), "real configuration and start");
+	CHECK(!graph_commit(g, NULL, 0, NULL) && !graph_start(NULL, NULL, NULL), "synchronous errors retained");
+	graph_finished(g, NULL, g, -16401);
+	CHECK(finished == -16401 && failures_logged == 3 * one, "async error forwarded, live graph failures logged");
+}
+
 /* ---- the scenarios ------------------------------------------------------------------------------------------------ */
 
 /* Frames to the preview, as the graph starts and stops the stream: no CF object left behind by a frame, nothing kept. */
@@ -1005,7 +1081,7 @@ scenario_frames(void)
 {
 	device_make();
 	preview_configure(stream_back);
-	CHECK(hakios_camera_thumbnail_sinks(stream_back) == stream_back, "other devices retain the requested list");
+	check_connections(false);
 	CHECK(stream_start(stream_back) == 0, "the stream starts");
 	want_pictures = 45;
 	CHECK(wait_for(enough_pictures, 20000), "pictures given: %u", pictures);
@@ -1033,10 +1109,7 @@ scenario_imx582(void)
 	preview_configure(stream_back);
 	struct stream *s = stream_of(stream_back);
 	CHECK(s->main_only && !s->camera->front, "only the wired rear camera");
-	/* As in the graph builder, a nonempty request would connect a
-	 * missing thumbnail output before any preview could be delivered. */
-	CHECK(!hakios_camera_thumbnail_sinks(stream_back) && !hakios_camera_thumbnail_sinks(NULL),
-	    "no filter-thumbnail connection to a nil preview tap");
+	check_connections(true);
 	CHECK(output_index(CFSTR("PrimaryScaler")) >= 0 && output_index(CFSTR("StillImage")) >= 0,
 	    "preview and still connections remain");
 	s->af_now = true;

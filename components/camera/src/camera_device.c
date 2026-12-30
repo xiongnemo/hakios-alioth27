@@ -2290,16 +2290,14 @@ static const struct device_class device_derived = { 3, NULL, device_request_stre
 static const struct vtable device_vtable = { NULL, &device_base, &device_derived };
 
 #ifdef HAKIOS_IOS27
-/* 24B119 builds its optional filter-thumbnail pipeline after the preview.
- * The single live camera has no thumbnail tap. A nil list enumerates zero
- * requests, leaving the preview, still image and video connections alone. */
+/* Only the real IMX582 node publishes the single rear port. */
 static bool single_live_camera;
-void *hakios_camera_thumbnail_sinks(void *requested);
+bool hakios_camera_single_live(void);
 
-void *
-hakios_camera_thumbnail_sinks(void *requested)
+bool
+hakios_camera_single_live(void)
 {
-	return __atomic_load_n(&single_live_camera, __ATOMIC_ACQUIRE) ? NULL : requested;
+	return __atomic_load_n(&single_live_camera, __ATOMIC_ACQUIRE);
 }
 #endif
 
