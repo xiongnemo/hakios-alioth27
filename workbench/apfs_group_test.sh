@@ -30,6 +30,10 @@ static int cluster_push_err(int v, int flags, void *a, void *b, int *e)
 	return 7;
 }
 C
+echo '#define NSEC_PER_MSEC 1000000u'
+sed -n '/^#define APFS_RW_COMMIT_AGE_MS/p; /^rw_age_limit(/,/^}/p; /^rw_time_left(/,/^}/p' "$src" |
+	sed '/^rw_age_limit(/i static uint32_t
+	     /^rw_time_left(/i static uint64_t'
 sed -n '/^struct rw_group {/,/^};/p' "$src"
 cat <<'C'
 struct apfs_rwmount {
@@ -140,6 +144,14 @@ static void waves(unsigned fail)
 int main(void)
 {
 	alarm(15);
+	assert(rw_age_limit(0) == 1000 && rw_age_limit(-1) == 1000 && rw_age_limit(999) == 1000);
+	assert(rw_age_limit(5000) == 5000 && rw_age_limit(10000) == 10000 && rw_age_limit(10001) == 1000);
+	for (unsigned i = 1000; i <= 10000; i += 1000) {
+		uint64_t limit = (uint64_t)i * 1000000;
+		assert(rw_time_left(i, 0, false) == limit && !rw_time_left(i, 0, true));
+		assert(rw_time_left(i, limit - 1, false) == 1);
+		assert(!rw_time_left(i, limit, false) && !rw_time_left(i, limit + 1, false));
+	}
 	assert(rw_sync_ticket(&m) == 0 && !timers && io == 1);
 	assert(!rw_sync_pages(&m, 1));
 	m.rm_group.window_us = 1000;

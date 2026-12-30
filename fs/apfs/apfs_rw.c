@@ -10,7 +10,7 @@
  * mount's one lock (rm_lock), and reads go through the same trees, so what has been done is what is seen. A commit
  * writes the transaction and makes it live with one block (the container superblock); a crash, a panic or the
  * power going takes the volume back to the last commit, whole. Commits come from a thread of the mount's once
- * the transaction has had changes for APFS_RW_COMMIT_AGE_MS, from fsync(2), F_FULLFSYNC and F_BARRIERFSYNC
+ * the transaction reaches its age limit (default APFS_RW_COMMIT_AGE_MS), from fsync(2), F_FULLFSYNC and F_BARRIERFSYNC
  * (sqlite's and cfprefsd's way of saying "keep this", after every change they make), from sync(2), from the end of
  * a run (loader_return, apfs_rw_sync_all) and at unmount; and sooner when the transaction grows past what the free
  * queues or memory should hold. The flash's write cache is flushed before the superblock is written and after.
@@ -124,6 +124,7 @@ struct apfs_rwmount {
 	bool                 rm_committer_on;
 	struct rw_group      rm_group;
 	bool                 rm_coalesce;
+	uint32_t             rm_commit_ms;
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
 	uint64_t             rm_commits, rm_commit_us, rm_commit_us_max, rm_ops, rm_fsyncs, rm_purged;
@@ -615,6 +616,19 @@ rw_push_cb(vnode_t vp, __unused void *arg)
 	return VNODE_RETURNED;
 }
 
+static uint32_t
+rw_age_limit(int ms)
+{
+	return ms >= APFS_RW_COMMIT_AGE_MS && ms <= 10000 ? (uint32_t)ms : APFS_RW_COMMIT_AGE_MS;
+}
+
+static uint64_t
+rw_time_left(uint32_t ms, uint64_t age_ns, bool pressure)
+{
+	uint64_t limit = (uint64_t)ms * NSEC_PER_MSEC;
+	return pressure || age_ns >= limit ? 0 : limit - age_ns;
+}
+
 static void
 rw_committer(void *arg, __unused wait_result_t wr)
 {
@@ -628,14 +642,14 @@ rw_committer(void *arg, __unused wait_result_t wr)
 			uint64_t age_ns, left_ns;
 
 			absolutetime_to_nanoseconds(mach_absolute_time() - rm->rm_dirty_at, &age_ns);
-			if (rm->rm_commit_now || age_ns >= APFS_RW_COMMIT_AGE_MS * NSEC_PER_MSEC) {
+			left_ns = rw_time_left(rm->rm_commit_ms, age_ns, rm->rm_commit_now);
+			if (!left_ns) {
 				rm->rm_commit_now = false;
 				lck_mtx_unlock(&rm->rm_wake);
 				(void)rw_commit(rm, true);
 				lck_mtx_lock(&rm->rm_wake);
 				continue;
 			}
-			left_ns = APFS_RW_COMMIT_AGE_MS * NSEC_PER_MSEC - age_ns;
 			ts.tv_sec = (long)(left_ns / NSEC_PER_SEC);
 			ts.tv_nsec = (long)(left_ns % NSEC_PER_SEC);     /* (never 0 and 0: that would be no time limit) */
 		}
@@ -2538,8 +2552,12 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	if (PE_parse_boot_argn("apfs_group_us", &group, sizeof(group)) && group > 0 && group <= 2000) {
 		rm->rm_group.window_us = group;
 	}
-	if (rm->rm_coalesce || rm->rm_group.window_us) {
-		printf("apfs-rw: coalesce=%d group_us=%u\n", rm->rm_coalesce, rm->rm_group.window_us);
+	/* apfs_commit_ms=1000..10000 bounds dirty age. Default 1000 ms. Explicit sync and pressure still commit. */
+	int age = 0;
+	rm->rm_commit_ms = rw_age_limit(PE_parse_boot_argn("apfs_commit_ms", &age, sizeof(age)) ? age : 0);
+	if (rm->rm_coalesce || rm->rm_group.window_us || rm->rm_commit_ms != APFS_RW_COMMIT_AGE_MS) {
+		printf("apfs-rw: coalesce=%d group_us=%u commit_ms=%u\n",
+		    rm->rm_coalesce, rm->rm_group.window_us, rm->rm_commit_ms);
 	}
 	rm->rm_hash = kalloc_type(struct apfs_rwnode *, APFS_RW_HASH, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	rm->rm_dev.ctx = rm;

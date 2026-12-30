@@ -26,7 +26,7 @@ static struct apfs_dev dev;
 static int fd;
 static bool cutting, commit, sorted;
 static uint64_t visible;
-static unsigned files;
+static unsigned files, repeats = 1;
 
 static int
 read_at(void *ctx, uint64_t off, void *p, size_t n)
@@ -154,7 +154,10 @@ transaction(struct apfs_w *w, unsigned start, unsigned count, unsigned bytes, bo
 		memset(data, (uint8_t)(w->xid + i), BS);
 		if (replace) OK(apfs_fs_create(&v, ROOT, "temp", 0644, &id));
 		else OK(apfs_fs_lookup(&v, ROOT, name, strlen(name), &id, &type));
-		OK(apfs_fs_write(&v, id, 0, data, bytes));
+		for (unsigned j = 0; j < repeats; ++j) {
+			data[0] = (uint8_t)(w->xid + i + j);
+			OK(apfs_fs_write(&v, id, 0, data, bytes));
+		}
 		if (replace) OK(apfs_fs_rename(&v, ROOT, "temp", 4, ROOT, name, strlen(name), 0, false, &orphan));
 	}
 	OK(apfs_wvol_flush(&v));
@@ -245,6 +248,24 @@ workload(const char *path, unsigned batch)
 		    group, total.file + total.metadata, total.blocks * 4, total.flush);
 		assert(total.file == 8 && total.flush == 16 / group);
 	}
+	/* One update per second for ten seconds, with no explicit sync.
+	 * Use real file writes for each timer interval, not a byte estimate. */
+	const unsigned windows[] = {1, 5, 10};
+	for (unsigned j = 0; j < 3; ++j) {
+		repeats = windows[j];
+		struct tally total = {0};
+		for (unsigned elapsed = 0; elapsed < 10; elapsed += repeats) {
+			transaction(&w, 0, 1, BS, false, false);
+			total.file += t.file;
+			total.metadata += t.metadata;
+			total.blocks += t.blocks;
+			total.flush += t.flush;
+		}
+		printf("timer=%us 10 updates: writes=%u KiB=%u flush=%u\n",
+		    repeats, total.file + total.metadata, total.blocks * 4, total.flush);
+		assert(total.file == 10 && total.flush == 20 / repeats);
+	}
+	repeats = 1;
 	/* Trees large enough to have separate leaves. */
 	transaction(&w, 0, 1024, BS, true, false);
 	transaction(&w, 501, 1, BS, false, true);
