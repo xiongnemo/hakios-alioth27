@@ -62,6 +62,10 @@
 #include "src/commands.c"         /* the commands taken over USB */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
 
+#ifdef K40_PICK_CHILD
+#include "src/pick_system.c"
+#endif
+
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
 {
@@ -109,6 +113,16 @@ efi_main(efi_handle image, efi_system_table *st)
 	wdt_arm();
 
 	int have_payload = parse_payload(&pi, 0);
+#ifdef K40_PICK_CHILD
+	/* No recovery channel and no ordinary-boot fallback in the RAM menu. */
+	if (!have_payload || pi.usb_mode || !pi.kernel || !pick_system(&pi) || !run_kernel(0, 0)) {
+		print("iOS 27 failed. Returning to Android in 10 seconds.\n");
+		for (int n = 0; n < 10; n++) {
+			wdt_pet();
+			BS->stall(1000000);
+		}
+	}
+#else
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the
 	 * phone: bring up the same fastboot channel used by --usb payloads so the
@@ -133,6 +147,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	if (have_payload) {
 		run_kernel(0, 0);
 	}
+#endif
 	reboot();
 	return 0;
 }

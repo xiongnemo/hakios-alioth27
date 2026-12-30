@@ -335,6 +335,9 @@ D:	Documentation/building.md
 
 LOADER
 F:	arch/arm64/boot/loader.c
+F:	arch/arm64/boot/pick.c
+F:	arch/arm64/boot/build-pick.sh
+F:	arch/arm64/boot/mkpick.py
 F:	arch/arm64/boot/efi.h
 F:	arch/arm64/boot/src/
 F:	arch/arm64/boot/build.sh
@@ -344,6 +347,7 @@ T:	workbench/loader_test.c
 T:	workbench/loader_window_test.c
 T:	workbench/loader_tcs_test.c
 T:	workbench/loader_usb_test.c
+T:	workbench/loader_pick_test.c
 T:	workbench/loader_screenshot_test.c
 T:	workbench/loader_watchdog_test.c
 T:	workbench/loader_download_test.c

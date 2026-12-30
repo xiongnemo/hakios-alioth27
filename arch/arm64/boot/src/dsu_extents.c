@@ -2,8 +2,7 @@
 /* (the DSU image's place on the storage: see "oem dsu" below) */
 static efi_status dsu_read(efi_block_io *data, uint64_t offset, uint64_t n, uint8_t *dest);
 #define DSU_MAX_EXTENTS 4096
-#define LP_GEOMETRY_MAGIC 0x616c4467u
-#define LP_HEADER_MAGIC   0x414c5030u
+#include "lp_numbers.h"
 
 static struct {
 	uint64_t sector, count;         /* in userdata, 512-byte sectors */
@@ -40,21 +39,6 @@ dsu_name_given(const char *c)
 		dsu_name[i] = i < n ? c[i] : 0;
 	}
 	return 1;
-}
-
-/*
- * A 64-bit number of the metadata, a byte at a time: an extent is 24 bytes packed, so its sector (at 12)
- * lies on a 4-byte boundary only, and an unaligned load is no load to make (it faults in Device memory).
- */
-static uint64_t
-dsu_u64(const uint8_t *p)
-{
-	uint64_t v = 0;
-
-	for (int i = 7; i >= 0; i--) {
-		v = v << 8 | p[i];
-	}
-	return v;
 }
 
 /* The extents of the partition dsu_name from one lp_metadata found at `at` in buffer `p` (geometry first); 0 = none. */
