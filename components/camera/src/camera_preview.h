@@ -2,12 +2,9 @@
  * The preview's road to the screen. Included by inject_capture.c, after replace().
  *
  * Camera.app's viewfinder on iOS 27 is an AVSpatialOverCaptureVideoPreviewLayer, as Magnifier's on 16.5. For that
- * layer AVFoundation turns primaryCaptureRectModificationEnabled on, and the capture graph then puts the preview
- * stitcher before the preview's scaler, sizes the preview from the capture rect and hangs each frame on a fence of
- * the application's. With one camera without over-capture nothing came out at the end of that road: the graph
- * ran, 574 of 575 pictures were given to it (12-30, cam8), the window server never took one, and the viewfinder's
- * pixels were 0. The same was found with Magnifier on 16.5 (12-14) and is answered the same way: the flag is NO, so
- * the preview takes the plain road (its own size, a scaler, no stitcher and no fence).
+ * layer AVFoundation may request a primary capture rect. The source can
+ * independently ask for spatial over-capture. A queue fence is a third
+ * decision. Observe it without ever acknowledging a fence on the app's behalf.
  *
  * Only where the one-camera board is (hakios_camera_single_live()). Boot argument cam_noprimary=0: the flag as asked.
  *
@@ -32,6 +29,7 @@ static struct {
 	preview_flag_fn was;
 } primary_rects[8];
 static unsigned primary_rect_count;
+static bool preview_trace;
 static preview_render_fn was_sink_render;
 
 /* a word of the kernel's boot arguments, whole: "cam_noprimary=0" is not in "xcam_noprimary=0" nor "cam_noprimary=01" */
@@ -64,7 +62,11 @@ no_primary_rect(id self, SEL selector)
 	}
 	BOOL asked = was != NULL ? was(self, selector) : NO;
 
-	if (!asked || !hakios_camera_single_live()) {
+	static unsigned calls;
+	bool live = hakios_camera_single_live();
+	if (preview_trace && __atomic_fetch_add(&calls, 1, __ATOMIC_RELAXED) < 16)
+		say("hakios: cameracaptured: IMX582 preview primary asked=%d live=%d\n", !!asked, live);
+	if (!asked || !live) {
 		return asked;
 	}
 	if (!__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
@@ -171,6 +173,30 @@ preview_sink_render(id self, SEL selector, void *sample_buffer, id input)
 	}
 }
 
+/* Trace graph construction separately from sample delivery. A setter call
+ * is evidence of a request, not of a frame reaching the display. */
+static IMP was_fence, was_first;
+static void
+preview_flag_trace(id node, SEL cmd, BOOL requested, IMP saved, const char *what)
+{
+	static unsigned lines;
+	if (hakios_camera_single_live() && __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 16)
+		say("hakios: cameracaptured: IMX582 preview %s=%d\n", what, !!requested);
+	((void (*)(id, SEL, BOOL))saved)(node, cmd, requested);
+}
+
+static void
+preview_fence(id node, SEL cmd, BOOL requested)
+{
+	preview_flag_trace(node, cmd, requested, was_fence, "queueFence");
+}
+
+static void
+preview_first(id node, SEL cmd, BOOL requested)
+{
+	preview_flag_trace(node, cmd, requested, was_first, "stitcherWait");
+}
+
 /* every class of the capture stack that answers the flag itself: the name of the one that is asked may move */
 static void
 preview_hooks(void)
@@ -179,12 +205,16 @@ preview_hooks(void)
 	size_t size = sizeof(args) - 1;
 	Class sink = objc_getClass("BWImageQueueSinkNode");
 	const char *image = sink != Nil ? class_getImageName(sink) : NULL;
-	bool off = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && preview_boot_word(args, "cam_noprimary=0");
+	bool have_args = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0;
+	bool off = have_args && preview_boot_word(args, "cam_noprimary=0");
+	bool pair = have_args && preview_boot_word(args, "cam_noover=1");
+	bool sink_disabled = false;
 	unsigned count = 0;
 	const char **names = image != NULL && !off ? objc_copyClassNamesForImage(image, &count) : NULL;
 	SEL flag = sel_registerName(PRIMARY_RECT);
 	IMP was;
 
+	preview_trace = have_args && preview_boot_word(args, "cam_preview_trace=1");
 	for (unsigned i = 0; i < count && primary_rect_count < sizeof(primary_rects) / sizeof(primary_rects[0]); i++) {
 		Class cls = objc_getClass(names[i]);
 		Method m = cls != Nil ? class_getInstanceMethod(cls, flag) : NULL;
@@ -196,12 +226,21 @@ preview_hooks(void)
 		primary_rects[primary_rect_count].cls = cls;
 		primary_rects[primary_rect_count].was = (preview_flag_fn)method_getImplementation(m);
 		primary_rect_count++;
+		if (!strcmp(names[i], "FigCaptureVideoPreviewSinkConfiguration")) sink_disabled = true;
 		method_setImplementation(m, (IMP)no_primary_rect);
 		say("hakios: cameracaptured: the preview's primary capture rect is %s's to answer\n", names[i]);
 	}
 	free(names);
 	if (primary_rect_count == 0) {
 		say("hakios: cameracaptured: the preview's primary capture rect left as asked%s\n", off ? " (cam_noprimary=0)" : ": nobody answers it");
+	}
+	if (pair) {
+		bool active = install_plain_source(true, sink_disabled);
+		say("hakios: cameracaptured: preview pair=%d primary=%d\n", active, sink_disabled);
+	}
+	if (preview_trace) {
+		replace("BWImageQueueSinkNode", "setFenceSupportEnabled:", "v@:B", (IMP)preview_fence, &was_fence);
+		replace("BWPreviewStitcherNode", "setWaitsForFencedUpdateBeforeFirstEmit:", "v@:B", (IMP)preview_first, &was_first);
 	}
 	if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)preview_sink_render, &was)) {
 		was_sink_render = (preview_render_fn)was;

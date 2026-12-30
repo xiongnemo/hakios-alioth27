@@ -664,6 +664,11 @@ static int stitcher_rotation = -1;
 static void
 stitcher_set_rotation(id self, SEL sel, int degrees)
 {
+#ifdef HAKIOS_IOS27
+	static unsigned lines;
+	if (preview_trace && hakios_camera_single_live() && __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 12)
+		say("hakios: cameracaptured: IMX582 preview stitcherRotation=%d\n", degrees);
+#endif
 	stitcher_rotation = degrees;
 	original_stitcher_rotation(self, sel, degrees);
 }
@@ -673,6 +678,11 @@ set_crop_mode(id self, SEL sel, int mode)
 {
 	static int told;
 
+#ifdef HAKIOS_IOS27
+	static unsigned lines;
+	if (preview_trace && hakios_camera_single_live() && __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 12)
+		say("hakios: cameracaptured: IMX582 preview transferCrop=%d\n", mode);
+#endif
 	if (mode == 1 && !told) {
 		told = 1;
 		say("hakios: cameracaptured: a pixel transfer's crop mode 1 (the buffer's FinalCropRect) taken as 0\n");

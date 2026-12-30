@@ -9,6 +9,29 @@
 
 extern bool hakios_camera_single_live(void);
 
+/* The 24B119 parsed camera source initializer rejects spatial over-capture
+ * with primary rect modification disabled. Keep the source and sink in
+ * agreement on the single live rear camera. Leave Iris and other devices
+ * alone. Installation is conditional on the sink override being present. */
+static IMP was_spatial;
+static bool
+source_spatial(id source, SEL cmd)
+{
+	static bool told;
+	bool asked = ((bool (*)(id, SEL))was_spatial)(source, cmd);
+	if (!asked || !hakios_camera_single_live()) return asked;
+	if (!__atomic_exchange_n(&told, true, __ATOMIC_RELAXED))
+		say("hakios: cameracaptured: IMX582 spatial over-capture off with primary rect\n");
+	return false;
+}
+
+static bool
+install_plain_source(bool requested, bool sink_disabled)
+{
+	return requested && sink_disabled &&
+	    replace("FigCaptureSourceConfiguration", "spatialOverCaptureEnabled", "B@:", (IMP)source_spatial, &was_spatial);
+}
+
 typedef id (*graph_getter)(id, SEL);
 static IMP was_connect, was_commit, was_start, was_finished;
 
