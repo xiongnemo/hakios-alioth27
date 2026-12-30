@@ -694,7 +694,8 @@ class Container:
         self.used_end = at
         return at
 
-    def write(self, path):
+    def metadata(self):
+        """Build only the initialized blocks, including an empty volume on a large device."""
         bc = self.bc
         blocks = {}
         used = bytearray(div_up(bc, 8))
@@ -899,6 +900,11 @@ class Container:
         put(self.desc_base, bytes(cpm))
         put(self.desc_base + 1, bytes(nx))
 
+        return blocks, free_total
+
+    def write(self, path):
+        bc = self.bc
+        blocks, free_total = self.metadata()
         # --- out, in order (holes stay holes in a sparse file); the files' data straight from where it is
         with open(path, 'wb') as f:
             f.truncate(bc * BS)

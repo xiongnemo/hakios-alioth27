@@ -303,7 +303,8 @@ class Repository(unittest.TestCase):
             count = len(re.findall(r'->write_blocks\(', path.read_text()))
             if count:
                 places[path.relative_to(ROOT / 'arch/arm64/boot').as_posix()] = count
-        self.assertEqual(places, {'src/logstore.c': 1, 'src/dsu_write.c': 1, 'src/ufs_service.c': 1})
+        self.assertEqual(places, {'src/logstore.c': 1, 'src/dsu_write.c': 1, 'src/ufs_service.c': 1,
+                                  'src/dsu_data.c': 1})
         section = (ROOT / 'arch/arm64/boot/README.md').read_text().split('## What it writes to the phone\'s storage')[1]
         for place in places:
             self.assertIn(f'`{place}`', section, f'arch/arm64/boot/README.md does not say that {place} writes to the storage')

@@ -228,6 +228,9 @@ block_start(void)
 			log_len = saved;        /* (no DSU image: nothing to say about it) */
 		}
 	}
+	if (d27_requested && !d27_offer()) {
+		return;
+	}
 	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
 	if (hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
 		memset(hc_area, 0, sizeof(hc_area));
@@ -382,6 +385,8 @@ block_poll(void)
 			}
 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 			bytes = 0;
+		} else if ((int)part == d27_part && block_part_kept[part].flags == D27_PART_FLAG) {
+			s = d27_service(op, lba, count);
 		} else if ((int)part == block_dsu_part) {
 			if (op != BLOCK_OP_READ) {
 				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED: the image is read only here */
@@ -394,7 +399,7 @@ block_poll(void)
 			if ((block_part_kept[part].flags & BLOCK_PART_RAW_GPT) || block_write_part < 0 ||
 			    part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
 				/* not darwin, or not past what the build writes from the computer: never */
-				if (block_writes_refused++ < 8) {
+				if (d27_part < 0 && block_writes_refused++ < 8) {
 					print("ufs: a write of %d blocks from %d of partition %d: REFUSED\n", count, lba, part);
 				}
 				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
@@ -456,6 +461,10 @@ block_poll(void)
 		} else {
 			bytes = 0;              /* an operation this loader does not know: nothing is touched */
 		}
+	}
+	if (d27_part >= 0 && op == BLOCK_OP_WRITE && EFI_ERROR(s)) {
+		block_writes_refused++;
+		print("dsu-data: write refused part=%d lba=%d count=%d status=%x\n", (uint64_t)part, lba, count, s);
 	}
 	block_shared.answer.status = (int64_t)s;
 	block_shared.answer.ticks += READ_SYSREG(CNTVCT_EL0) - started;

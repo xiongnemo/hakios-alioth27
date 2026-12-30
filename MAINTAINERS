@@ -21,6 +21,7 @@ F:	include/board/apfs_check.h
 F:	include/board/sparse.h
 F:	include/board/virtio_blk.h
 T:	workbench/apfs_image_test.sh
+T:	tools/apfs/test_dsu_template.py
 T:	workbench/image_file_test.c (run by workbench/apfs_image_test.sh)
 T:	workbench/sparse_driver_test.c
 T:	workbench/ramfs_ledger_test.c
@@ -337,6 +338,7 @@ LOADER
 F:	arch/arm64/boot/loader.c
 F:	arch/arm64/boot/efi.h
 F:	arch/arm64/boot/src/
+F:	arch/arm64/boot/shared/
 F:	arch/arm64/boot/build.sh
 F:	bench
 F:	build.config.bench
@@ -348,6 +350,7 @@ T:	workbench/loader_screenshot_test.c
 T:	workbench/loader_watchdog_test.c
 T:	workbench/loader_download_test.c
 T:	workbench/loader_dsu_test.c
+T:	workbench/loader_data_test.c
 T:	workbench/loader_log_partition_test.c
 T:	workbench/loader_own_partition_test.c
 T:	workbench/loader_boot_test.sh
@@ -510,6 +513,7 @@ F:	drivers/iokit/MiniFairPlay.cpp
 T:	workbench/minicrypto_test.c
 
 STORAGE
+F:	drivers/board/dsu_map.h
 F:	drivers/board/ufs.c
 F:	drivers/board/ufshc.c
 F:	drivers/board/ufshc.h

@@ -38,6 +38,7 @@ python3 "$HERE/release_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/kconfig_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/bench_test.py" 2>&1 | tail -3 || failed=1
 
+python3 -IB "$HERE/../tools/apfs/test_dsu_template.py" || failed=1
 echo "== boards (arch/arm64/boot/dts/, tools/boards.py)"
 python3 "$HERE/boards_test.py" 2>&1 | tail -3 || failed=1
 "$HERE/../tools/boards.py" check || failed=1
@@ -64,10 +65,10 @@ if command -v clang > /dev/null && command -v lld-link > /dev/null; then
 	# (in a directory of its own, with the identity that has nothing of Apple's: identity.h is made from an IPSW,
 	# and one made here must not decide whether this compiles)
 	mkdir -p "$WORK/loader"
-	cp -r "$HERE/../arch/arm64/boot/loader.c" "$HERE/../arch/arm64/boot/efi.h" "$HERE/../arch/arm64/boot/src" "$WORK/loader/"
+	cp -r "$HERE/../arch/arm64/boot/loader.c" "$HERE/../arch/arm64/boot/efi.h" "$HERE/../arch/arm64/boot/src" "$HERE/../arch/arm64/boot/shared" "$WORK/loader/"
 	cp "$WORK/identity/identity.h" "$WORK/loader/"
 	if clang --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
-		-mgeneral-regs-only -O1 -Wall -Wextra -Werror -Wno-unused-parameter -I"$BOARDS" -c "$WORK/loader/loader.c" -o "$WORK/loader.obj" &&
+		-mgeneral-regs-only -O1 -Wall -Wextra -Werror -Wno-unused-parameter -I"$BOARDS" -iquote "$HERE/../drivers" -c "$WORK/loader/loader.c" -o "$WORK/loader.obj" &&
 	    lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /base:0xA1000000 /Brepro \
 		"/out:$WORK/loader.efi" "$WORK/loader.obj"; then
 		echo "loader.efi: $(stat -c %s "$WORK/loader.efi") bytes, ok"
@@ -176,7 +177,7 @@ scenarios() {
 		timeout 120 $runner "$binary" "$scenario" || failed=1
 	done
 }
-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_tcs_test loader_watchdog_test loader_usb_test loader_screenshot_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test slpi_driver_test slpi_start_test slpi_registry_test slpi_fastrpc_test ssc_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test fuel_gauge_driver_test plug_watch_test haptic_driver_test nfc_driver_test ir_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test sdx55_driver_test nas_test loc_xtra_test speaker_driver_test speaker_cs35l41_test cs35l41_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test wifi_qca6390_test mic_driver_test adsp_driver_test ramfs_ledger_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test a64emu_stats_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test amfi_jit_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_tcs_test loader_watchdog_test loader_usb_test loader_screenshot_test loader_download_test loader_data_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test slpi_driver_test slpi_start_test slpi_registry_test slpi_fastrpc_test ssc_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test fuel_gauge_driver_test plug_watch_test haptic_driver_test nfc_driver_test ir_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test sdx55_driver_test nas_test loc_xtra_test speaker_driver_test speaker_cs35l41_test cs35l41_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test wifi_qca6390_test mic_driver_test adsp_driver_test ramfs_ledger_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test a64emu_stats_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test amfi_jit_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
 	source=$HERE/$test.c
 	[ -f "$source" ] || source=$EXAMPLES/$test.c
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"

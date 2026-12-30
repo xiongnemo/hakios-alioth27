@@ -82,6 +82,7 @@ as when it was one file.
 | `src/partition_named.c` | A partition of the phone's storage, by its name. |
 | `src/dsu_extents.c` | Where the DSU image lies in userdata: Android's `lp_metadata`, read. |
 | `src/dsu_place.c` | The DSU image found on the phone, and read through its extents. |
+| `src/dsu_data.c` | Alioth only. The optional Data mailbox uses the checked LP map and hash routines in `shared/`. |
 | `src/ufs_service.c` | `ufs=2`, the service itself: the storage's units and partitions listed, the kernel's requests answered. |
 | `src/charger_start.c` | The firmware's charger protocols found, the first reading (`charger.c` reads). |
 | `src/othercore_start.c` | The kernel on another core: started through the firmware's power interface, watched. |
@@ -152,16 +153,17 @@ port), stock firmware under QEMU.
 
 ## What it writes to the phone's storage
 
-On a phone as it comes: nothing. The loader has three places where it writes, and each exists only
+On a phone as it comes: nothing. The loader has four places where it writes, and each exists only
 if you made it:
 
 | Where | When | The code |
 | --- | --- | --- |
 | A partition named `logdump` | After a run, its log and the kernel's, so that a run that ends in a reset leaves something. A phone without such a partition keeps the log in RAM only. This fork builds the loader without the write (`LOG_PARTITION_WRITE=0`, 2026-12-25: the K40 port's rule is that a run changes nothing on the phone's storage, and the K40 has a `logdump`); the log stays in RAM and is fetched over USB. `LOADER_CFLAGS=-DLOG_PARTITION_WRITE=1` brings the write back. | `src/logstore.c` |
 | The Darwin system image stored as an Android DSU image (`system_gsi`) | Only on `fastboot oem dsu patch OFFSET` followed by a download: into the image's own extents, read back. | `src/dsu_write.c` |
+| `darwin27data_gsi` on the K40 | Only with `bootcpu=7 ufs=2 dsu_data=darwin27data_gsi` and matching, disjoint slot maps. Translates one bounded extent at a time, flushes and reads each write back. Refuses other write modes. | `src/dsu_data.c` |
 | The port's own partition `darwin` | Only for a kernel started with `ufs_write=1`, only past what the build wrote there, and only if the partition's GPT entry is in every field the one the board file's `storage { }` gives. A board without `storage { }` has no such partition. | `src/ufs_service.c`, `src/own_partition.c` |
 
-Nothing else calls the firmware's `write_blocks`, and `make check` fails if a fourth place appears
+Nothing else calls the firmware's `write_blocks`, and `make check` fails if another place appears
 without a row here. No partition table is touched, nothing is erased, and no tool in this repository
 flashes anything.
 

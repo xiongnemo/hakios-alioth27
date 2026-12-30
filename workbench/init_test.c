@@ -17,6 +17,7 @@
 #define errno init_errno                /* (the host's errno is not a plain int) */
 #define printf(...) t_printf(__VA_ARGS__)
 #define open t_open
+#define pwrite t_pwrite
 #define unlink t_unlink
 #define stat(path, st) t_stat(path, st)  /* (a macro with arguments: struct stat stays what it is) */
 #define lstat t_lstat
@@ -38,6 +39,7 @@
 #undef errno
 #undef printf
 #undef open
+#undef pwrite
 #undef unlink
 #undef stat
 #undef lstat
@@ -66,6 +68,7 @@ char   *strstr(const char *haystack, const char *needle);
 char   *getenv(const char *name);
 int     system(const char *command);
 int     open(const char *path, int flags, ...);
+ssize_t pwrite(int fd, const void *data, size_t count, off_t pos);
 int     unlink(const char *path);
 int     chown(const char *path, unsigned uid, unsigned gid);
 int     fchown(int fd, unsigned uid, unsigned gid);
@@ -120,6 +123,10 @@ static int t_failures, t_checks;
 
 static char root[512];                  /* the test's directory: /private and /jb are in it */
 static const char *boot_line = "";
+static int dsu_model, dsu_opens, dsu_raw, dsu_writes, dsu_flushes, dsu_fail_flush, dsu_mounts, dsu_fail_mount;
+static int dsu_syncs, dsu_unmounts;
+static uint64_t dsu_blocks;
+static const char *in_root(const char *path);
 static const char *kernel_version;      /* kern.version, when a scenario gives one */
 static long long rtc_answer = -1;       /* hw.rtc_seconds, when a scenario gives one (the PMIC clock's count) */
 
@@ -197,7 +204,24 @@ forget_said(void)
 int
 t_open(const char *path, int flags, int mode)
 {
+	if (dsu_model && !strcmp(path, DSU_RAW)) {
+		dsu_opens++;
+		dsu_raw = answer(open(in_root("/raw"), host_flags(flags), mode));
+		return dsu_raw;
+	}
+	if (dsu_model && !strcmp(path, "/hakios/etc/dsu-data.tmpl")) {
+		return answer(open(in_root("/seed"), host_flags(flags), mode));
+	}
 	return answer(open(host_path(path), host_flags(flags), mode));
+}
+
+ssize_t
+t_pwrite(int fd, const void *data, size_t count, off_t pos)
+{
+	CHECK(dsu_model && fd == dsu_raw && !(pos % DSU_BLOCK) && count == DSU_BLOCK, "aligned seed write");
+	CHECK(pos ? !dsu_flushes : dsu_flushes == 1, "publish NXSB last");
+	dsu_writes++;
+	return pwrite(fd, data, count, pos);
 }
 
 int
@@ -283,7 +307,7 @@ cc_stat(const char *path, struct stat *st)
 int
 t_lstat(const char *path, struct stat *st)
 {
-	if (cc_model) return cc_stat(path, st);
+	if (cc_model || dsu_model) return cc_stat(path, st);
 	struct host_statx x;
 
 	if (answer(host_statx(host_path(path), 0, &x)) != 0) {
@@ -307,10 +331,25 @@ t_fchown(int fd, int uid, int gid)
 	return getuid() == 0 ? answer(fchown(fd, (unsigned)uid, (unsigned)gid)) : 0;
 }
 
-/* the calls init makes directly (a disk's block count and size for the data volume, sync): none of them here */
+/* The DSU trial models the raw disk ioctls and sync, but never uses a real device. */
 long
 mini_syscall(long number, long a, long b, long c, long d, long e, long f)
 {
+	if (dsu_model && number == SYS_ioctl && a == dsu_raw) {
+		if (b == 0x40046418) *(uint32_t *)c = DSU_BLOCK;
+		else if (b == 0x40086419) *(uint64_t *)c = dsu_blocks;
+		else if (b == 0x20006416) return ++dsu_flushes == dsu_fail_flush ? -1 : 0;
+		else return -1;
+		return 0;
+	}
+	if (dsu_model && number == 36) {
+		dsu_syncs++;
+		return 0;
+	}
+	if (dsu_model && number == 159 && !strcmp((const char *)a, "/private/var") && !b) {
+		dsu_unmounts++;
+		return 0;
+	}
 	if (cc_model && number == 159) {
 		int i = cc_refuse - 1 - cc_undos++;
 		if (i < 0 || i > 1 || strcmp((const char *)a, cc_targets[i]) || b) cc_bad++;
@@ -472,6 +511,12 @@ t_gettimeofday(struct timeval *tv, void *tz)
 int
 t_mount(const char *type, const char *dir, int flags, void *data)
 {
+	if (dsu_model) {
+		dsu_mounts++;
+		CHECK(!strcmp(type, "apfs") && !strcmp(dir, "/private/var") && !flags && data &&
+		    !strcmp(data, DSU_DEV ",rw"), "only the DSU data volume");
+		return dsu_fail_mount ? -1 : 0;
+	}
 	if (cc_model) {
 		int i = cc_binds++;
 		if (i >= 3 || strcmp(type, "bindfs") || flags != MNT_RDONLY || strcmp(dir, cc_targets[i]) ||
@@ -1196,7 +1241,7 @@ scenario_cc_probe(void)
 {
 	const char *save = base;
 	const char *const off[] = { "rd=md0", "rd=md0 cc_probe=0", "rd=md0 cc_probe=11", "rd=md1 cc_probe=1",
-		"cc_probe=1 var_store=data", "cc_probe=1 var_apfs=data", "cc_probe=1 root_apfs=flash",
+		"cc_probe=1 dsu_data=darwin27data_gsi", "cc_probe=1 var_store=data", "cc_probe=1 var_apfs=data", "cc_probe=1 root_apfs=flash",
 		"rd=md0 cc_probe=1 root_apfs=flash", "rd=md0 var_store=1 cc_probe=1", "rd=md0 cc_probe=1 var_apfs=data" };
 
 	base = "/hakios";
@@ -1252,6 +1297,127 @@ scenario_cc_probe(void)
 	base = save;
 }
 
+/* A small stand-in for a 256 MiB or 48 GiB device. Only three blocks
+ * need backing. The loader and UFS tests own the physical extents. */
+static void
+dsu_template(unsigned mib, int damage)
+{
+	static uint32_t body[3][DSU_BLOCK / 4];
+	uint64_t runs[4] = { 0, 2, 8, 1 };
+	const uint64_t mod = 0xffffffffULL;
+	uint64_t lo = 0, hi = 0;
+	struct {
+		char magic[8];
+		uint32_t version, bs;
+		uint64_t blocks;
+		uint32_t runs, pad;
+		uint64_t hash;
+	} head = { "HKVAPFS1", 1, DSU_BLOCK, mib * 256u, 2, 0, 0 };
+
+	memset(body, 0, sizeof(body));
+	body[0][8] = 0x4253584e;
+	body[0][9] = DSU_BLOCK;
+	body[0][10] = mib * 256u;
+	body[0][26] = 1;
+	body[0][28] = damage == 3 ? 2 : 1;
+	body[1][5] = 7;
+	body[2][5] = 17;
+	for (unsigned i = 2; i < DSU_BLOCK / 4; i++) {
+		lo = (lo + body[0][i]) % mod;
+		hi = (hi + lo) % mod;
+	}
+	body[0][0] = (uint32_t)(mod - ((lo + hi) % mod));
+	body[0][1] = (uint32_t)(mod - ((lo + body[0][0]) % mod));
+	if (damage == 1) runs[2] = ~(uint64_t)0;
+	if (damage == 2) runs[2] = 1;
+	if (damage == 4) body[0][1] ^= 1;
+	head.hash = fnv64((const unsigned char *)runs, sizeof(runs), 0xcbf29ce484222325ULL);
+	head.hash = fnv64((const unsigned char *)body, sizeof(body), head.hash);
+	if (damage == 5) head.hash++;
+	int fd = open(in_root("/seed"), O_WRONLY | HOST_O_CREAT | HOST_O_TRUNC, 0600);
+	CHECK(fd >= 0 && write(fd, &head, sizeof(head)) == sizeof(head) &&
+	    write(fd, runs, sizeof(runs)) == sizeof(runs) && write(fd, body, sizeof(body)) == sizeof(body), "template");
+	close(fd);
+}
+
+static void
+scenario_dsu(void)
+{
+	static const char *const reject[] = {
+		"dsu_data=darwin27data_gsi dsu_format=256 dsu_format=49152",
+		"dsu_data=darwin27data_gsi dsu_data=userdata_gsi",
+		"dsu_data=darwin27data_gsi dsu_probe=1 dsu_probe=1",
+		"dsu_probe=1", "dsu_format=256", "dsu_data=userdata_gsi", "dsu_data=darwin27data_gsi dsu_format=257",
+		"dsu_data=darwin27data_gsi var_apfs=format", "dsu_data=darwin27data_gsi var_store=new",
+		"root_apfs=flash dsu_data=darwin27data_gsi", "ufs_write=1 dsu_data=darwin27data_gsi",
+		"dsu_data=darwin27data_gsi dsu_format=256 dsu_probe=1", "dsu_data=darwin27data_gsi dsu_probe=2",
+	};
+	const char *saved = base;
+	base = "/hakios";
+	dsu_model = 1;
+	cc_root = 0;
+	boot_line = "rd=md0 var_apfs=1";
+	CHECK(dsu_start() == DSU_NONE, "legacy selection unchanged");
+	for (unsigned i = 0; i < sizeof(reject) / sizeof(reject[0]); i++) {
+		boot_line = reject[i];
+		CHECK(dsu_start() == DSU_STOP && !dsu_opens, "incompatible DSU selection %u", i);
+	}
+	boot_line = "dsu_data=darwin27data_gsi dsu_format=256";
+	cc_root = 1;
+	CHECK(dsu_start() == DSU_STOP && !dsu_opens, "root not on md0");
+	cc_root = 0;
+	CHECK(dsu_start() == DSU_STOP && init_said("unavailable"), "missing device");
+	static unsigned char blank[DSU_BLOCK];
+	for (int i = 0; i < 2; i++) {
+		unsigned mib = i ? DSU_NORMAL : DSU_SMALL;
+		dsu_blocks = (uint64_t)mib * 256;
+		dsu_writes = dsu_flushes = 0;
+		int fd = open(in_root("/raw"), O_RDWR | HOST_O_TRUNC | HOST_O_CREAT, 0600);
+		CHECK(fd >= 0 && write(fd, blank, sizeof(blank)) == sizeof(blank), "raw file");
+		close(fd);
+		boot_line = "dsu_data=darwin27data_gsi";
+		CHECK(dsu_start() == DSU_STOP && !dsu_mounts && !dsu_writes, "no automatic initialization");
+		boot_line = i ? "dsu_data=darwin27data_gsi dsu_format=49152" : "dsu_data=darwin27data_gsi dsu_format=256";
+		dsu_blocks--;
+		CHECK(dsu_start() == DSU_STOP && !dsu_writes, "raw size mismatch");
+		dsu_blocks++;
+		dsu_template(i ? DSU_SMALL : DSU_NORMAL, 0);
+		CHECK(dsu_start() == DSU_STOP && !dsu_writes, "template size mismatch");
+		for (int bad = 1; bad <= 5; bad++) {
+			dsu_template(mib, bad);
+			CHECK(dsu_start() == DSU_STOP && !dsu_writes, "refuse corrupt seed %d before writing", bad);
+		}
+		dsu_template(mib, 0);
+		dsu_fail_flush = 1;
+		CHECK(dsu_start() == DSU_STOP && dsu_writes == 2 && dsu_flushes == 1, "do not publish before a good flush");
+		dsu_fail_flush = dsu_writes = dsu_flushes = 0;
+		CHECK(dsu_start() == DSU_DONE && dsu_writes == 3 && dsu_flushes == 2 && !dsu_mounts, "explicit format");
+		CHECK(dsu_start() == DSU_STOP && dsu_writes == 3 && init_said("block zero not empty"), "no repeat format");
+		boot_line = "dsu_data=darwin27data_gsi dsu_probe=1";
+		if (!i) {
+			forget_said();
+			CHECK(dsu_start() == DSU_DONE && init_said("probe ok created=1"), "first trial");
+			forget_said();
+			CHECK(dsu_start() == DSU_DONE && init_said("probe ok created=0"), "persistent trial");
+			CHECK(dsu_mounts == 4 && dsu_syncs == 4 && dsu_unmounts == 4 && !var_is_apfs, "two sync and remount pairs");
+			put_file(in_root(DSU_MARK), "another file");
+			CHECK(dsu_start() == DSU_STOP && !strcmp(file_text(in_root(DSU_MARK)), "another file"), "refuse unknown marker");
+			dsu_mounts = 0;
+		} else {
+			CHECK(dsu_start() == DSU_STOP && !dsu_mounts, "probe only on small device");
+			boot_line = "dsu_data=darwin27data_gsi";
+			dsu_fail_mount = 1;
+			CHECK(dsu_start() == DSU_STOP && !var_is_apfs, "mount fails closed");
+			dsu_fail_mount = 0;
+			CHECK(dsu_start() == DSU_MOUNTED && var_is_apfs, "regular data volume");
+			var_is_apfs = 0;
+		}
+	}
+	dsu_model = 0;
+	base = saved;
+	boot_line = "";
+}
+
 int
 main(void)
 {
@@ -1282,6 +1448,7 @@ main(void)
 	scenario_zero_record();
 	scenario_rate_companion();
 	scenario_cc_probe();
+	scenario_dsu();
 
 	{
 		char command[700];
