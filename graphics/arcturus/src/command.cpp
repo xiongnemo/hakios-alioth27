@@ -759,6 +759,30 @@ namespace {
 uint64_t kindKey(uint64_t kind, uint32_t ordinal) { return kind * 0x100000001b3ull ^ ordinal; }
 }  // namespace
 
+uint32_t CommandQueue::splitHints(uint64_t kind, uint32_t ordinal) {
+    std::lock_guard<std::mutex> g(lock_);
+    auto it = splits_.find(kindKey(kind, ordinal));
+    if (it == splits_.end()) return 0;
+    uint32_t mask = 0;
+    for (const auto& t : it->second.tier)
+        if (t.last && t.last <= 16) mask |= 1u << t.last;
+    return mask;
+}
+
+bool CommandQueue::acceptSplit(uint64_t kind, uint32_t ordinal, uint32_t draws, uint32_t last) {
+    if (draws < 96 || ordinal >= CommandBuffer::kMaxProfiled || !kind) return false;
+    std::lock_guard<std::mutex> g(lock_);
+    auto& h = splits_[kindKey(kind, ordinal)];
+    auto& t = h.tier[unsigned(draws >= 128)];
+    // Cold attempts are verified at close too. After a change require
+    // three matching passes in a row. An alternating cut never oscillates.
+    if (!t.repeats) t.repeats = 3;
+    else if (t.last != last) t.repeats = 1;
+    else if (t.repeats < 3) ++t.repeats;
+    t.last = last;
+    return t.repeats == 3;
+}
+
 uint32_t CommandQueue::lastDraws(uint64_t kind, uint32_t ordinal) {
     std::lock_guard<std::mutex> g(lock_);
     auto it = lastDraws_.find(kindKey(kind, ordinal));
@@ -1117,6 +1141,7 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         primary.samples == 1 && primary.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
         primary.load == unsigned(LoadAction::kLoad) && primary.store == unsigned(StoreAction::kStore);
     unsigned mask = 0, nativeShapes = 0;
+    bool split = false, vetoed = false;
     for (size_t i = 0; i < profiled_.size(); ++i) {
         if (!t[2*i] || t[2*i+1] <= t[2*i] || (i && t[2*i] < t[2*i-1])) return false;
         const auto& p = profiled_[i];
@@ -1125,6 +1150,8 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
         // duration and large-pass route. Sample the short pass by its
         // own final route, including a ten-tile plan redirected to sysmem.
         const auto& m = cost_->passes[i];
+        split |= m.splitAt != 0;
+        vetoed |= m.splitReason && !m.splitAt;
         if (p.width == 1080 && p.height == 2400 && (p.tiles == 10 || m.singleChanged) && m.samples == 1 &&
             m.format == uint32_t(PixelFormat::kBGRA8Unorm) &&
             m.load == unsigned(LoadAction::kLoad) && m.store == unsigned(StoreAction::kStore)) {
@@ -1137,6 +1164,10 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
             mask |= cost_->passes[i].changed ? 4u : p.tiles ? 2u : 1u;
     }
     mask = SubmitCost::frameGroup(mask, t[2 * profiled_.size() - 1] - t[0], cost_->window);
+    // One split and one veto per window, even if the duration and
+    // original tile route have already been sampled.
+    if (split && cost_->window <= 2) mask |= 1u << (cost_->window == 2 ? 19 : 18);
+    if (vetoed && cost_->window <= 2) mask |= 1u << (cost_->window == 2 ? 21 : 20);
     if (hasScroll && cost_->window <= 2) mask |= 1u << (cost_->window == 2 ? 31 : 30);
     // A single-window capture uses 0 instead of 1. The dual-window
     // capture uses 1 then 2, leaving bits 30 and 31 available.
@@ -1156,6 +1187,12 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                  m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
                  m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail, detail);
         emit(line);
+        if (m.splitReason) {
+            snprintf(line, sizeof(line), "frP: split q=%u p=%zu draws=%u why=%s last=%d cut=%u tiles=%u+%u gm=%x/%x%s!",
+                     fence_, i, p.draws, m.splitReason, int(m.splitLast) - 1, m.splitAt, m.splitFirst, m.splitRest, m.tileLoad,
+                     m.tileStore, m.splitAt ? "+1/1" : "");
+            emit(line);
+        }
         if (p.width >= 512 && p.height >= 512 && (m.spans[0][0].count | m.spans[0][1].count | m.spans[1][0].count | m.spans[1][1].count)) {
             const auto& c = m.spans;
             snprintf(line, sizeof(line), "frP: att q=%u p=%zu d=%u t=%u c1w=%u-%u/%u c1r=%u-%u/%u c2w=%u-%u/%u c2r=%u-%u/%u at=%u,%u-%u,%u!", fence_, i, p.draws, p.tiles,

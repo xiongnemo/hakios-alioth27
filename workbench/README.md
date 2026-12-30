@@ -668,6 +668,16 @@ pitches, binning on and off, and a byte comparison of the full BGRA
 surface including row padding. The row model checks tiling and overlap.
 Only a device can measure the resulting GPU cost.
 
+### A650 auxiliary attachment split
+
+Run `gmem_split_` in the A650 host suite. The cases in
+`graphics/arcturus/validation/render_test.cpp` compare tiled output
+against a linear row model for a full prefix, offset scissors and a
+late auxiliary fetch, with binning on and off. They also check the
+transfer counts, trimmed outputs, layout vetoes, cut history and frame
+map. `graphics/arcturus/validation/fp32_probe_test.cpp` checks the
+process selector and conflicts with other layout trials.
+
 ### A650 full-cover loads
 
 Run the `cover_` tests in `graphics/arcturus/validation/render_test.cpp`

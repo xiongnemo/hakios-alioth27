@@ -307,6 +307,8 @@ public:
                        firstH == b.firstH && firstFormat == b.firstFormat;
             }
             bool conditional = false, changed = false, singleChanged = false;
+            const char* splitReason = nullptr;
+            uint32_t splitLast = 0, splitAt = 0, splitFirst = 0, splitRest = 0;
             uint32_t prefixDraws = 0;
             // Observed at encoding. Masks describe only colour zero and draws,
             // never an address or a hash of application data.
@@ -433,6 +435,7 @@ public:
     // Keep raster ordering from the first colour fetch through the end of a pass.
     void setGmemPrefix(bool on) { gmemPrefix_ = on; }
     void setGmemSingle(bool on) { gmemSingle_ = on; }
+    void setGmemSplit(bool on) { gmemSplit_ = on; }
     // A pass in tiles stays open while passes that do not meet it are recorded, and takes the draws of the next pass into
     // the same attachments: one load and one store of the target where there were two. They run before it then, so none of
     // them may read or draw what it draws into, nor draw into what it read (CommandBuffer::meets); a copy, a dispatch, a
@@ -571,6 +574,7 @@ private:
     void noteShape(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vs);
     LateCover* noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base);
     bool gmemPrefix_ = false;
+    bool gmemSplit_ = false;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;
     ScrollStats scrollStats_;
     unsigned gridChanges_ = 0;
@@ -710,6 +714,15 @@ private:
         std::vector<Pitch> pitches;
         // The optional sysmem copy may be abandoned as soon as a second fetch arrives.
         bool single = false, singleExtra = false;
+        // A proposed IB boundary, not a commitment to spill. The complete
+        // sequence can still run as one IB if any later draw needs aux.
+        struct Split {
+            bool watch = false;
+            const char* veto = nullptr;
+            uint32_t last = 0, cut = 0, hints = 0, written = 0, read = 0;
+            size_t words = 0;
+            uint32_t first[4] = {}, rest[4] = {~0u, ~0u, 0, 0};
+        } split;
         bool canRefit = false;
         uint64_t strips = 0, compact = 0;   // sum of clipped draw rectangles in each 30-bin grid
         pm4::Stream bodies;
@@ -793,6 +806,7 @@ private:
         uint64_t lastVsProgram = 0, lastFsProgram = 0;   // the last draw's programs, by address (setSyncProg)
         uint32_t lastProgramWords = 0;                   // the longer of them (setSyncProgLong)
     };
+    void markSplit(const Program&, const Draw&, uint32_t needs, const Bindings&, const Bindings&);
     void closePass(bool flushCache = false);
     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
     // (a draw's static state for appendGrouped: the place of its group in the pass's statics, or -1 and its words to make
@@ -1002,6 +1016,10 @@ public:
     // shared among as it opens (render::gmemPlan's LIKELY). ~0u when not seen yet: all of them. An attachment touched
     // now and then keeps its bin, and one touched for the first time ends its pass there once (GmemPlan::unplanned).
     static constexpr uint32_t kLikelyTimes = 8;
+    // Each bit is a predicted cut. Consider both draw tiers at open,
+    // then check the actual tier and last auxiliary use at close.
+    uint32_t splitHints(uint64_t kind, uint32_t ordinal);
+    bool acceptSplit(uint64_t kind, uint32_t ordinal, uint32_t draws, uint32_t last);
     uint32_t likelyTouched(uint64_t kind, uint32_t ordinal);
     void noteTouched(uint64_t kind, uint32_t ordinal, uint32_t touched);
     // ...and the attachments a draw of it has ever read (a framebuffer fetch): ~0u when not seen yet. One never read and
@@ -1046,6 +1064,10 @@ private:
     // last time it was touched (0: never)
     struct Touched { uint32_t times = 0; uint32_t at[kMaxColorOutputs] = {}; uint32_t everRead = 0; };
     std::unordered_map<uint64_t, Touched> touched_;
+    struct SplitHistory {
+        struct Tier { uint32_t last = 0, repeats = 0; } tier[2]; // [96,128), [128,+)
+    };
+    std::unordered_map<uint64_t, SplitHistory> splits_;
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;
     QueueClock clock_;   // used by waiter() only

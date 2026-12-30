@@ -4100,15 +4100,10 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
     return forgot;
 }
 
-// The alternative sysmem recording permits only fragment feedback
-// from colour zero. Check all bindings, even aliases of discarded targets.
-static bool singleFetchCandidate(const Program& program, const RenderPass& pass, const Draw& d,
-                                 const Bindings& vs, const Bindings& fs) {
+// Neither an early store nor a change to sysmem is safe if any draw
+// sees its render target through a second CPU, GPU or IOSurface binding.
+static bool disjointRenderBindings(const RenderPass& pass, const Draw& d, const Bindings& vs, const Bindings& fs) {
     const Texture* t = pass.color0;
-    if (!t || t->width() != 1080 || t->height() != 2400 || t->samples() != 1 ||
-        t->format() != PixelFormat::kBGRA8Unorm || pass.level || pass.slice || pass.resolve ||
-        pass.depth || pass.stencil || pass.load != LoadAction::kLoad || pass.store != StoreAction::kStore ||
-        program.vs.fbRead || program.fs.k.numWords > 128 || t->buffer()->bo().host()) return false;
     const auto aliases = [](const Texture& rt, const Buffer* b, uint32_t surface = 0) {
         if (!b) return false;
         const Bo& out = rt.buffer()->bo();
@@ -4134,6 +4129,19 @@ static bool singleFetchCandidate(const Program& program, const RenderPass& pass,
                 if (input && aliases(*rt, input->buffer().get(), input->surface())) return false;
         }
     }
+    return true;
+}
+
+// The alternative sysmem recording permits only fragment feedback
+// from colour zero. Check all bindings, even aliases of discarded targets.
+static bool singleFetchCandidate(const Program& program, const RenderPass& pass, const Draw& d,
+                                 const Bindings& vs, const Bindings& fs) {
+    const Texture* t = pass.color0;
+    if (!t || t->width() != 1080 || t->height() != 2400 || t->samples() != 1 ||
+        t->format() != PixelFormat::kBGRA8Unorm || pass.level || pass.slice || pass.resolve ||
+        pass.depth || pass.stencil || pass.load != LoadAction::kLoad || pass.store != StoreAction::kStore ||
+        program.vs.fbRead || program.fs.k.numWords > 128 || t->buffer()->bo().host()) return false;
+    if (!disjointRenderBindings(pass, d, vs, fs)) return false;
     for (const auto* s : {&program.vs, &program.fs}) {
         if (s->k.numTextureSlots > kMaxDrawTextureSlots) return false;
         for (uint32_t i = 0; i < s->k.numTextureSlots; ++i) {
@@ -4142,6 +4150,91 @@ static bool singleFetchCandidate(const Program& program, const RenderPass& pass,
         }
     }
     return true;
+}
+
+// Only the native three-colour layout from the compositor. An auxiliary
+// colour with no store action still needs room for a real event store.
+// gmemPlan checked the pitches, extents and blit formats of all three.
+bool render::splitTarget(const RenderPass& pass, const GmemPlan& p) {
+    if (!pass.color0 || pass.depth || pass.stencil || pass.resolve || pass.level || pass.slice ||
+        pass.load != LoadAction::kLoad || pass.store != StoreAction::kStore ||
+        pass.color0->format() != PixelFormat::kBGRA8Unorm || pass.color0->width() != 1080 ||
+        pass.color0->height() != 2400 || pass.color0->buffer()->bo().host() ||
+        !pass.more[0].texture || !pass.more[1].texture || p.samples != 1 || p.unplanned || p.dead ||
+        p.binW != 576 || p.cols != 2 || p.rows != 22 || p.bpp[1] != 8 || p.bpp[2] != 4) return false;
+    for (unsigned i = 0; i < kMaxColorOutputs - 1; ++i) {
+        const auto& a = pass.more[i];
+        if (a.resolve || (a.texture && (i > 1 || a.level || a.slice || a.load == LoadAction::kClear))) return false;
+        if (!a.texture) continue;
+        for (unsigned j = 0; j <= i; ++j) {
+            const Texture* b = j ? pass.more[j-1].texture : pass.color0;
+            if (!b || b->buffer()->bo().handle() == a.texture->buffer()->bo().handle() ||
+                (b->surface() && b->surface() == a.texture->surface())) return false;
+        }
+    }
+    return true;
+}
+
+// The proposed suffix also has to work as the first draw of a new IB.
+// Reset the recording shadows, without changing earlier groups or recording
+// a second copy of any draw. The split is speculative until closePass. A
+// later fetch of any auxiliary slot leaves the complete stream together.
+void CommandBuffer::markSplit(const Program& program, const Draw& draw, uint32_t needs,
+                              const Bindings& vs, const Bindings& fs) {
+    auto& p = *open_;
+    auto& s = p.split;
+    uint32_t box[4];
+    if (draw.visibility || draw.visibilityMode || draw.indirect || program.patch || program.vs.fbRead ||
+        program.fs.dualSrcBlend || render::writesDeviceBuffers(program) ||
+        !render::drawArea(p.pass, draw, box)) {
+        s.watch = false;
+        s.veto = "draw";
+        return;
+    }
+    if (!disjointRenderBindings(p.pass, draw, vs, fs)) {
+        s.watch = false;
+        s.veto = "binding";
+        return;
+    }
+    if (needs & ~1u) {
+        s.last = p.draws + 1; // include a draw which both reads and writes c1
+        return;
+    }
+    // A cut of 9 followed by 105 draws occurs on the very first
+    // promotion from a light history. Allow that first observation.
+    if (!s.cut && s.last && s.last == p.draws && s.last <= 16 && (!s.hints || (s.hints & (1u << s.last))) &&
+        (p.written & 1) && (p.written & ~1u) && (p.read & ~1u)) {
+        s.words = p.bodies.size();
+        s.cut = p.draws;
+        s.written = p.written;
+        s.read = p.read;
+        std::copy_n(p.area, 4, s.first);
+        p.staticKey.clear();
+        p.bodyRegs.clear();
+        p.groupGen = p.staticSet = 0;
+        for (auto& g : p.groups) {
+            g.regs.clear();
+            g.values.clear();
+            g.last.clear();
+            g.lastSeg.clear();
+            g.hint = 0;
+        }
+        p.lastVsProgram = p.lastFsProgram = 0;
+        p.lastFetched = false; // the first reader must invalidate even after another fetch
+    }
+    if (s.cut) {
+        // With mrtWritten the encoder trims every higher inactive or
+        // write-masked output. Without it insist on one declared colour:
+        // unused higher GMEM bases would lie inside the larger c0 tile.
+        if (needs != 1 || (!render::mrtWritten && program.fs.numColorOutputs != 1)) {
+            s.watch = false;
+            s.veto = "outputs";
+        }
+        for (unsigned k = 0; k < 2; ++k) {
+            s.rest[k] = std::min(s.rest[k], box[k]);
+            s.rest[k+2] = std::max(s.rest[k+2], box[k+2]);
+        }
+    }
 }
 
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& input, const Bindings& vsBindings, const Bindings& fsBindings,
@@ -4544,6 +4637,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         hwInited_ = true;
         ccuSysmem_ = true;
     }
+    if (joins && open_->split.watch) markSplit(program, d, needs, *vsb, *fsb);
     render::Options encodeOptions = options;
     encodeOptions.deadMrt = gmem ? uint8_t(plan.dead) : uint8_t(0);
     encodeOptions.staticsExcludeLo = uint8_t(staticsExclude_);
@@ -4784,6 +4878,16 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->kind = kind;
         open_->ordinal = ordinal;
         open_->tuneIdx = tuneIdx;
+        if (gmemSplit_ && gmem && kind && ordinal < kMaxProfiled && a6xx::kChipId == 0x06050002u &&
+            !passMerge_ && !gmemGrid_ && !gmemScroll_ && !gmemSingle_ && !gmemHeavy_ && !gmemPrefix_ &&
+            gmemMinDraws_ == 32 && gmemOff_ == (kGmemFetchWeight | kGmemNoStatics) &&
+            !profileDraws_ && !open_->clears && options.dedupRegs && options.gmemLoad &&
+            !options.gmemBinningStage && options.gmemTileWfi && options.fbReadBarrier && options.fbReadOrdered &&
+            options.tailCcuFlush && options.tailCacheFlush && render::splitTarget(pass, plan)) {
+            open_->split.watch = true;
+            open_->split.hints = queue_.splitHints(kind, ordinal);
+            markSplit(program, d, needs, *vsb, *fsb);
+        }
         if (cost_ && tuneIdx < kMaxProfiled) {
             auto& m = cost_->passes[tuneIdx];
             if (pass.color0) {
@@ -5951,12 +6055,69 @@ void CommandBuffer::closePass(bool flushCache) {
             cost.conditional = vsc != 0 && tileOptions.gmemBinningStage == 0 && tileOptions.gmemCondLoadStore;
             cost.continued = open_->goesOn;
         }
+        // Keep the logical pass (including its timestamps, ordinal and
+        // tuning) intact. Decide only after seeing every draw. In particular
+        // a misprediction never discards a DontCare write in mid-encoder.
+        const auto& s = open_->split;
+        bool split = false;
+        auto first = plan, rest = plan;
+        pm4::Stream restart;
+        Piece next;
+        if (s.watch && !open_->goesOn && !open_->missed && !open_->wroteSsbo && !open_->bufferStores &&
+            !open_->clears && !resolving && !shaderResolve && !open_->pinned && !open_->parked &&
+            queue_.acceptSplit(open_->kind, open_->ordinal, open_->draws, s.last) &&
+            s.cut && s.last == s.cut && open_->draws - s.cut >= 40 && plan.tiles() == 44 &&
+            bodies.size() == 1 && s.words && s.words < w.size() && s.written == open_->written &&
+            s.rest[0] <= s.rest[2] && s.rest[1] <= s.rest[3]) {
+            // Same base and row pitch as every c0 fetch descriptor already
+            // encoded. Only the height changes. Reduce each scissor separately.
+            render::gmemShare(&rest, 1);
+            split = render::gmemTiles(&first, s.first) && render::gmemTiles(&rest, s.rest) &&
+                    first.binW == plan.binW && rest.binW == plan.binW && rest.base[0] == plan.base[0] &&
+                    rest.tiles() <= 10 && piece(render::kTableBytes, &next, &why, false) &&
+                    render::encodeBegin(restart, open_->pass, next.gpuAddress(), next.contents(), &why, tileOptions);
+        }
+        const auto& start = split ? first : plan;
         auto* loads = late && (load & 1) && (open_->written & 1) && tileOptions.gmemLoad &&
                       !tileOptions.gmemBinningStage && !open_->missed && !open_->goesOn &&
-                      cover::wholeLoad(open_->pass, plan) ? &late->loads : nullptr;
-        if (loads) loads->reserve(plan.tiles());
-        render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
-                           open_->clears, open_->clearWords, vsc, resolving, loads);
+                      cover::wholeLoad(open_->pass, start) ? &late->loads : nullptr;
+        if (loads) loads->reserve(start.tiles());
+        uint32_t tileCount = plan.tiles(), binned = unsigned(vsc != 0);
+        if (split) {
+            // Same store rule as goesOn: preserve every written attachment
+            // regardless of StoreAction. End the visibility and CCU epochs.
+            // A fresh table keeps timestamp waits off already-signalled words.
+            const auto base = ib.gpuAddress();
+            const auto headVsc = first.x0 || first.y0 ? 0 : vsc;
+            const auto tailVsc = rest.x0 || rest.y0 ? 0 : vsc;
+            render::encodeGmem(tiles, open_->pass, first, {{base, uint32_t(s.words)}},
+                               open_->table, tileOptions, load, s.written, s.read != 0, 0, nullptr, headVsc, 0, loads);
+            render::encodeEnd(tiles, open_->pass, open_->table, tileOptions);
+            appendStream(tiles, restart);
+            open_->table = next.gpuAddress();
+            render::encodeGmem(tiles, open_->pass, rest, {{base + 4*s.words, uint32_t(w.size() - s.words)}},
+                               open_->table, tileOptions, 1, 1, true, 0, nullptr, tailVsc, 0);
+            tileCount = first.tiles() + rest.tiles();
+            binned = unsigned(headVsc != 0) + unsigned(tailVsc != 0);
+            store = s.written;
+            if (logCost_ && open_->tuneIdx < logCosts_.size()) logCosts_[open_->tuneIdx].store = store;
+            ++counts_.passes;
+        } else {
+            render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
+                               open_->clears, open_->clearWords, vsc, resolving, loads);
+        }
+        if (gmemSplit_ && cost_ && open_->tuneIdx < kMaxProfiled && open_->draws >= 96 && plan.tiles() == 44) {
+            auto& m = cost_->passes[open_->tuneIdx];
+            m.splitReason = split ? "split" : s.veto ? s.veto : !s.watch ? "layout" :
+                open_->goesOn || open_->missed || open_->wroteSsbo || open_->bufferStores ? "unsafe" :
+                s.cut && s.last != s.cut ? "late" : !s.last || s.last > 16 ? "shape" :
+                !s.cut ? "hint" : "history-or-plan";
+            m.splitLast = s.watch ? s.last : 0;
+            m.splitAt = split ? s.cut : 0;
+            m.splitFirst = start.tiles();
+            m.splitRest = split ? rest.tiles() : 0;
+            m.tileStore = store;
+        }
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* r = i == 0 ? open_->pass.resolve : open_->pass.more[i - 1].resolve;
             if ((resolving >> i) & 1) {
@@ -5968,7 +6129,7 @@ void CommandBuffer::closePass(bool flushCache) {
         if (loads) {
             // appendStream prefixes a marker. Count from the end rather
             // than assuming a fixed marker or predicate size.
-            if (loads->size() != plan.tiles()) loads->clear();
+            if (loads->size() != start.tiles()) loads->clear();
             for (auto& p : *loads) p.at += stream_.size() - tiles.size();
         }
         // the GPU-only attachments the tiles touched and did not store: undefined now (Buffer::discarded)
@@ -5976,12 +6137,12 @@ void CommandBuffer::closePass(bool flushCache) {
             const Texture* t = i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture;
             if (t != nullptr && (((open_->written | open_->read | open_->clears | resolving) >> i) & 1) != 0 && ((store >> i) & 1) == 0) t->buffer()->setDiscarded(true);
         }
-        counts_.gmemPasses++;
-        if (vsc != 0) counts_.binnedPasses++;
-        counts_.tiles += plan.tiles();
-        if (open_->heavyPeak) heavyChanges_.push_back({open_->heavyPeak, open_->draws, open_->fetches, plan.tiles()});
+        counts_.gmemPasses += split ? 2u : 1u;
+        counts_.binnedPasses += binned;
+        counts_.tiles += tileCount;
+        if (open_->heavyPeak) heavyChanges_.push_back({open_->heavyPeak, open_->draws, open_->fetches, tileCount});
         if (profiled != nullptr) {
-            profiled->tiles = plan.tiles();
+            profiled->tiles = tileCount;
             uint8_t attached = 0;
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) attached |= (i == 0 ? open_->pass.color0 : open_->pass.more[i - 1].texture) != nullptr ? 1u << i : 0u;
             profiled->attached = attached;

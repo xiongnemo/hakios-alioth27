@@ -545,6 +545,32 @@ The first command buffer logs `frP: order startup`. In a sampled frame
 map, `frP: order` reports the prefix and ordered draw counts and whether
 the pass needed a transition. These count encoded draws before binning.
 
+For a separate A650 trial use `metal_gmem_split=backboardd` (off by
+default). Leave automatic GMEM, normal draw thresholds and static groups
+at their shipping settings. Keep `metal_gmem_native=backboardd` identical
+in both arms when testing promotion from a light history. Omit
+`metal_merge` and other layout trials.
+
+A native BGRA8 Load/Store pass must still have its original 44-tile grid,
+at least 96 draws, auxiliary writes and a fetch in the first 16 draws
+and at least 40 draws left for colour zero alone. The recorder marks
+a possible cut after the last auxiliary draw. It checks the entire pass
+before issuing either half. A later auxiliary use keeps one grid. The
+queue tracks the cut by attachment kind, ordinal and draw tier. After a
+change three matching passes must agree. A new kind can use its first
+verified cut. Each half clips transfers to its own aligned draw area.
+The first stores all written colours even with DontCare. The second
+reloads colour zero and retains the pitch used by its fetch descriptors.
+
+Use `metal_frame_map=backboardd` in a cost window. Look for
+`frP: split startup active=1` then `frP: split` with `why=split last=8
+cut=9 tiles=44+10 gm=1/3+1/1` on a full-screen 114-draw pass. Draw
+indices start at zero. The parent pass reports combined time and tiles.
+Compare the whole cost including stores and binning. A zero cut means
+the original grid ran. The split is vetoed for unproven bindings,
+untrimmed outputs, depth/stencil, clears, resolves, multisampling,
+visibility queries, device writes and partial or ambiguous layouts.
+
 The A650 compositor trial `metal_gmem_single=backboardd` is off by
 default. Use the automatic GMEM policy. The native policy can be on in
 both arms. Omit other layout trials. The trial keeps a system-memory

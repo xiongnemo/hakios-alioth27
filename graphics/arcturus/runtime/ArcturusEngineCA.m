@@ -3785,7 +3785,7 @@ hm_color_fb_path(const char *arg, const char *name)
 static bool hm_gmem_prefix;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_probe;
-static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single;
+static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single, hm_gmem_split;
 
 static void
 hm_gmem_heavy_completed(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles)
@@ -4693,6 +4693,7 @@ hm_device_policy(uint32_t chip)
 		hm_cover_probe = hm_cover_probe_requested(chip, name, coverArgs, hm_cover);
 		if (hm_cover || hm_cover_probe) hm_print("frP: cover startup active=%u in %s\n", (unsigned)hm_cover, name);
 		hm_gmem_single = hm_gmem_single_requested(chip, name, args);
+		hm_gmem_split = hm_gmem_split_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
@@ -9659,6 +9660,16 @@ hm_touch_lat_on(void)
 				hm_print("frP: order startup active=%u off=%#x\n", (unsigned)active, bits);
 			});
 			if (active) arcturus_engine_cb_set_gmem_prefix(_cb, 1);
+		}
+		if (hm_gmem_split) {
+			const bool active = !hm_pass_merge && bits == 0x04000200u &&
+			    hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
+			static dispatch_once_t reportSplit;
+			dispatch_once(&reportSplit, ^{
+				hm_print("frP: split startup active=%u native=%u off=%#x merge=%u\n",
+				    (unsigned)active, (unsigned)hm_gmem_native, bits, (unsigned)hm_pass_merge);
+			});
+			if (active) arcturus_engine_cb_set_gmem_split(_cb, 1);
 		}
 		if (hm_gmem_grid || hm_gmem_scroll || hm_gmem_single) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
