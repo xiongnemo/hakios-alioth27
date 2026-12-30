@@ -945,7 +945,7 @@ alioth_completion(void)
 	ring_frame_bytes = 5008u * 3000;
 	ring_place_bytes = round_page(ring_frame_bytes) + PLACE_SPARE;
 	ring_bytes = frames_bytes = RING * ring_place_bytes;
-	for (unsigned trial = 0; trial < 13; ++trial) {
+	for (unsigned trial = 0; trial < 17; ++trial) {
 		memset(&lite, 0, sizeof(lite));
 		memset(place, 0, sizeof(place));
 		lite.active = true;
@@ -967,7 +967,35 @@ alioth_completion(void)
 		if (trial == 10) lite.status1 = 3;
 		if (trial == 11) lite.violation0 = 1;
 		if (trial == 12) lite.violation1 = 1;
+		/* CAM7: DONE is seen again before RUP. Never publish that
+		 * slot, even if both flags arrive in the very same poll. */
+		if (trial >= 13) {
+			lite.events[2] = K_BUS_DONE0;
+			if (trial == 13 || trial == 14) {
+				unsigned pos = 3;
+				if (trial == 13) lite.events[pos++] = K_BUS_RUP0;
+				else lite.events[2] |= K_BUS_RUP0;
+				lite.events[pos++] = K_BUS_DONE0;
+				lite.events[pos] = K_BUS_RUP0;
+			}
+			if (trial == 16) lite.events[3] = K_BUS_DONE0; /* stuck */
+		}
 		bool ok = kona_frames();
+		if (trial >= 13) {
+			CHECK(ok == (trial != 16), "duplicate DONE %u", trial);
+			CHECK(!lite.early && !lite.bad_address && !place[0].sequence &&
+			    place[0].state != PLACE_READY, "published ambiguous slot %u", trial);
+			if (trial <= 14) {
+				CHECK(lite.updates == 3 && darwin_frames_done == 2 &&
+				    place[1].state == PLACE_READY && place[1].sequence == 2 &&
+				    place[2].state == PLACE_WRITING, "did not recover with a fresh frame %u", trial);
+			} else {
+				CHECK(lite.updates == 1 && darwin_frames_done == 1 &&
+				    place[0].state == PLACE_WRITING && place[1].state == PLACE_QUEUED,
+				    "lost ownership without a RUP %u", trial);
+			}
+			continue;
+		}
 		CHECK(ok == (trial <= 1 || trial == 7 || trial == 8), "IRQ order %u", trial);
 		CHECK(!lite.early && !lite.bad_address, "early release or unsafe target %u", trial);
 		bool publish = trial == 0 || trial == 7 || trial == 8;

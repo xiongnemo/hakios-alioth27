@@ -111,7 +111,8 @@ kona_frames(void)
 	const uint32_t payload = level == 3 ? 1600u * 1200 * 10 / 8 : 4000u * 3000 * 10 / 8;
 	uint64_t last = darwin_ms();
 	int writing = 0, next = 0;
-	bool started = false, complete = false;
+	bool started = false, complete = false, discard = false;
+	unsigned drops = 0;
 	if (live) {
 		lck_mtx_lock(&darwin_lock);
 		darwin_streaming = true;
@@ -152,11 +153,23 @@ kona_frames(void)
 		if (done) {
 			uint32_t ping = rd(csid + K_CSID_RDI0_BYTES_PING);
 			uint32_t pong = rd(csid + K_CSID_RDI0_BYTES_PONG);
-			if (!started || complete || ping != payload || (darwin_frames_done && pong != payload)) {
-				say("camera: alioth: frame refused started=%u bytes=%u/%u need=%u\n",
-				    (unsigned)started, ping, pong, payload);
+			/* A second DONE before retirement cannot prove whose bytes
+			 * completed. With frame_inc=0 the WM can only stay put or
+			 * latch the queued address. Quarantine this one result up
+			 * to RUP, without advancing time, exposure or sequence. */
+			if (live && started && complete && !discard && ping == payload && pong == payload) {
+				discard = true;
+				done = false;
+				if (++drops <= 4 || !(drops & 63))
+					say("camera: alioth: drop duplicate DONE n=%u rup=%u elapsed=%llu ms\n",
+					    drops, (unsigned)rup, now - last);
+			} else if (!started || complete || ping != payload || (darwin_frames_done && pong != payload)) {
+				say("camera: alioth: frame refused started=%u complete=%u rup=%u bytes=%u/%u need=%u\n",
+				    (unsigned)started, (unsigned)complete, (unsigned)rup, ping, pong, payload);
 				return false;
 			}
+		}
+		if (done) {
 			last = now;
 			++darwin_frames_done;
 			if (!live && darwin_frames_done >= 2) return true;
@@ -187,12 +200,15 @@ kona_frames(void)
 		if (rup) {
 			uint32_t addr;
 			if (started) {
-				if (!complete || next == writing || !place_written(writing, next)) {
+				if (!complete || (unsigned)next >= RING || next == writing ||
+				    place[next].state != PLACE_QUEUED || place[writing].state != PLACE_WRITING ||
+				    (!discard && !place_written(writing, next))) {
 					lck_mtx_unlock(&darwin_lock);
 					return false;
 				}
-				publish = true;
-				complete = false;
+				if (discard) place[writing].state = PLACE_FREE;
+				else publish = true;
+				discard = complete = false;
 			}
 			started = true;
 			place_started(&writing, &next);
