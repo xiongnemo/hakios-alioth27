@@ -128,6 +128,14 @@ struct apfs_rwmount {
 	bool                 rm_explicit_flush;
 	bool                 rm_sample;
 	uint64_t             rm_meta_bytes, rm_file_writes, rm_file_bytes;
+	/* (apfs_push_log=1) what the files' pages pushed before a commit came to, for the files with the most */
+	bool                 rm_push_log;
+	uint64_t             rm_down_bytes, rm_down_writes;
+	struct apfs_rwpushed {
+		uint64_t     id, bytes, again, times, size;
+		bool         mapped, writable;
+		char         name[48];
+	} rm_pushed[24];
 	uint32_t             rm_commit_ms;
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
@@ -482,7 +490,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	int error;
 
 	if (push) {
-		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
+		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, rm);
 	}
 	lck_mtx_lock(&rm->rm_cmtx);
 	rw_lock(rm);
@@ -635,11 +643,89 @@ rw_sync_pages(struct apfs_rwmount *rm, vnode_t vp)
 }
 
 /* Every file's dirty pages to the device: what the extents committed next say is there, is (no lock held) */
-static int
-rw_push_cb(vnode_t vp, __unused void *arg)
+/*
+ * apfs_push_log=1: what one file's push wrote, and what a second push right after it wrote again: pages that are dirty
+ * once more at once, or never became clean. The files with the most are kept, by name and number; said at the end of a run.
+ */
+static void
+rw_push_note(struct apfs_rwmount *rm, vnode_t vp, uint64_t bytes, uint64_t again)
 {
+	struct apfs_rwpushed *slot = NULL;
+	uint64_t id = NODE(vp)->n_id;
+	const char *name;
+	boolean_t writable = FALSE;
+
+	lck_mtx_lock(&rm->rm_wake);
+	for (size_t i = 0; i < sizeof(rm->rm_pushed) / sizeof(rm->rm_pushed[0]); i++) {
+		struct apfs_rwpushed *p = &rm->rm_pushed[i];
+
+		if (p->id == id) {
+			slot = p;
+			break;
+		}
+		if (slot == NULL || p->bytes < slot->bytes) {
+			slot = p;
+		}
+	}
+	if (slot->id != id) {
+		if (slot->bytes > bytes) {
+			lck_mtx_unlock(&rm->rm_wake);
+			return;
+		}
+		memset(slot, 0, sizeof(*slot));
+		slot->id = id;
+		if ((name = vnode_getname(vp)) != NULL) {
+			strlcpy(slot->name, name, sizeof(slot->name));
+			vnode_putname(name);
+		}
+	}
+	slot->bytes += bytes;
+	slot->again += again;
+	slot->times++;
+	slot->size = (uint64_t)ubc_getsize(vp);
+	slot->mapped = ubc_is_mapped(vp, &writable) != 0;
+	slot->writable = writable != 0;
+	lck_mtx_unlock(&rm->rm_wake);
+}
+
+static void
+rw_push_say(struct apfs_rwmount *rm)
+{
+	if (!rm->rm_push_log) {
+		return;
+	}
+	printf("apfs-rw: push: %llu writes, %llu KB of files in all\n", (unsigned long long)rm->rm_down_writes,
+	    (unsigned long long)rm->rm_down_bytes / 1024);
+	for (size_t i = 0; i < sizeof(rm->rm_pushed) / sizeof(rm->rm_pushed[0]); i++) {
+		struct apfs_rwpushed *p = &rm->rm_pushed[i];
+
+		if (p->id != 0) {
+			printf("apfs-rw: push: %8llu KB in %llu pushes, %llu KB again at once, file of %llu KB%s%s %s [%llu]\n",
+			    (unsigned long long)p->bytes / 1024, (unsigned long long)p->times, (unsigned long long)p->again / 1024,
+			    (unsigned long long)p->size / 1024, p->mapped ? ", mapped" : "", p->writable ? " to write" : "", p->name,
+			    (unsigned long long)p->id);
+		}
+	}
+}
+
+static int
+rw_push_cb(vnode_t vp, void *arg)
+{
+	struct apfs_rwmount *rm = arg;
+
 	if (vnode_isreg(vp) && ubc_getsize(vp) != 0) {
+		uint64_t before = rm != NULL && rm->rm_push_log ? os_atomic_load(&rm->rm_down_bytes, relaxed) : 0;
+
 		(void)ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+		if (rm != NULL && rm->rm_push_log) {
+			uint64_t after = os_atomic_load(&rm->rm_down_bytes, relaxed), then;
+
+			if (after != before) {
+				(void)ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+				then = os_atomic_load(&rm->rm_down_bytes, relaxed);
+				rw_push_note(rm, vp, after - before, then - after);
+			}
+		}
 	}
 	return VNODE_RETURNED;
 }
@@ -1867,6 +1953,10 @@ apfs_rw_strategy(struct vnop_strategy_args *ap)
 		os_atomic_add(&node->n_mount->rm_file_writes, 1, relaxed);
 		os_atomic_add(&node->n_mount->rm_file_bytes, buf_count(ap->a_bp), relaxed);
 	}
+	if (node->n_mount->rm_push_log && !(buf_flags(ap->a_bp) & B_READ)) {
+		os_atomic_inc(&node->n_mount->rm_down_writes, relaxed);
+		os_atomic_add(&node->n_mount->rm_down_bytes, buf_count(ap->a_bp), relaxed);
+	}
 	int error = buf_strategy(node->n_mount->rm_devvp, ap);
 
 	node->n_mount->rm_t_strategy += rw_us(t0);
@@ -2592,6 +2682,9 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	/* apfs_coalesce=1: order deferred metadata by block before the first flush. Off by default. */
 	int coalesce = 0;
 	rm->rm_coalesce = PE_parse_boot_argn("apfs_coalesce", &coalesce, sizeof(coalesce)) && coalesce == 1;
+	/* apfs_push_log=1: at the end of a run, the files whose pages were pushed the most before commits, by name (off by default) */
+	uint32_t push_log = 0;
+	rm->rm_push_log = PE_parse_boot_argn("apfs_push_log", &push_log, sizeof(push_log)) && push_log == 1;
 	/* apfs_group_us=1..2000 shares one commit among synchronous callers. Default 0 commits immediately. */
 	int group = 0;
 	if (PE_parse_boot_argn("apfs_group_us", &group, sizeof(group)) && group > 0 && group <= 2000) {
@@ -2772,6 +2865,7 @@ apfs_rw_sync_all(void)
 			    (unsigned long long)rm->rm_n_flush, (unsigned long long)rm->rm_t_flush / 1000,
 			    (unsigned long long)rm->rm_n_strategy);
 		}
+		rw_push_say(rm);
 	}
 }
 

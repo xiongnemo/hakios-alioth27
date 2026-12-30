@@ -32,6 +32,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	rm->commits++;
 	return rm->fails;               /* (rm_dirty stays true: iOS changed something meanwhile) */
 }
+__attribute__((unused)) static void rw_push_say(struct apfs_rwmount *rm) { (void)rm; }
 C
 sed -n '/^#define APFS_RW_SYNC_MOUNTS/p' "$SRC"
 sed -n '/^void$/{N;/\napfs_rw_sync_all(void)$/!d;:a;N;/\n}$/!ba;p}' "$SRC"
