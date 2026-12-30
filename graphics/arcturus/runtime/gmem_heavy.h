@@ -239,3 +239,60 @@ hm_gmem_heavy_requested(uint32_t chip, const char *name, const char *args)
 {
 	return hm_gmem_screen_requested(chip, name, args, false);
 }
+
+/* Use the existing stage/recipe key size. Binding 1 remains a 288-byte buffer.
+ * Loads that cross the prefix or fall outside it stay in the shader (foldKnownLoad). */
+enum { HM_GLASS_PREFIX = 256, HM_GLASS_BLOCK = 288, HM_GLASS_LIMIT = 4 };
+
+static inline bool
+hm_glass_fold_requested(uint32_t chip, const char *name, const char *args)
+{
+	return name && !strcmp(name, "backboardd") && hm_a650_way(chip, name, args, NULL, "metal_glass_fold", false);
+}
+
+static inline bool
+hm_glass_block(const char *program, unsigned words, unsigned index, unsigned size)
+{
+	const char *fs = program ? strrchr(program, '+') : NULL;
+	return fs && !strcmp(fs + 1, "glass_background_sdf_all_lph") && words >= 4096 && index == 1 && size == HM_GLASS_BLOCK;
+}
+
+static inline bool
+hm_glass_bytes(uint64_t copied, uint64_t length, uint64_t at)
+{
+	return copied >= HM_GLASS_BLOCK && at <= length && length - at >= HM_GLASS_BLOCK;
+}
+
+static inline bool
+hm_glass_shorter(unsigned base, unsigned candidate)
+{
+	return candidate != 0 && candidate < base;
+}
+
+struct hm_glass_history {
+	unsigned samples, controls, skipped, uses;
+	uint8_t reference[HM_GLASS_PREFIX], mask[HM_GLASS_PREFIX];
+};
+
+/* Under the pipeline lock. History selects which loads to fold, never their
+ * values. Once a key can leave, its mask must stay immutable for all workers.
+ * Every draw contributes its actual bytes to an exact dictionary lookup. */
+static inline bool
+hm_glass_key(struct hm_glass_history *h, const uint8_t *bytes, const uint8_t *control, uint8_t *key)
+{
+	if (h->samples < 4) {
+		if (!h->samples) {
+			memcpy(h->reference, bytes, sizeof(h->reference));
+			memcpy(h->mask, control, sizeof(h->mask));
+		}
+		for (unsigned i = 0; i < HM_GLASS_PREFIX; i += 4)
+			if (memcmp(h->reference + i, bytes + i, 4) || memchr(h->mask + i, 0, 4))
+				memset(h->mask + i, 0, 4);
+		if (++h->samples != 4) return false;
+		memset(h->reference, 0, sizeof(h->reference));
+		for (unsigned i = 0; i < HM_GLASS_PREFIX; ++i) h->controls += h->mask[i] != 0;
+	}
+	if (!h->controls) return false;
+	for (unsigned i = 0; i < HM_GLASS_PREFIX; ++i) key[i] = h->mask[i] ? bytes[i] : 0;
+	return true;
+}

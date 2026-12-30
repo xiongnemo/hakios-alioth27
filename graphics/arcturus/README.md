@@ -987,6 +987,18 @@ samples are rejected. Neither mode logs shader data or addresses.
 
 ### Trim repeated depth events
 
+On A650, `metal_glass_fold=backboardd` (off by default, `=0` disables) tries
+specialising the large SDF glass background program on binding 1. It requires
+a full 288-byte constant block copied by `setFragmentBytes:`. Rebinding, moving
+the offset or replaying an indirect command clears that proof. Four observations
+select stable control words in the first 256 bytes. Each draw must still match
+the exact values baked into its variant. The final 32 bytes and all excluded
+loads stay dynamic. At most four keys per pipeline can start background compiles.
+An unavailable mask or a variant no shorter than the original keeps the original.
+Use `glass-fold:` to distinguish activation, a mutable or short binding, control
+byte count, compile size, disk hits and reuse. Compare like-for-like passes and
+check the moving edges against the original before considering any default.
+
 On A650, `metal_pass_trim=backboardd` (off by default, `=0` disables,
 `=1` or `=NAME` selects clients) tests two consecutive sysmem draw passes.
 Both must have only colour targets up to 448×448, one sample, no resolve,
