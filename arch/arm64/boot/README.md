@@ -199,3 +199,32 @@ alone need not survive power loss.
 
 Renoir is currently started by a resident USB loader from the team's working tree, which is not in this
 repository; it passes the same board name.
+
+### Measuring K40 Data writes
+
+Use the same desktop workload and run length for both sides. Start with
+`apfs_commit_ms=1000` to record the default policy. Change one argument at
+a time. Keep `dsu_verify=1` while testing filesystem changes.
+
+| Setting | Default | First trial | Effect and limits |
+| --- | --- | --- | --- |
+| `apfs_coalesce` | 0 | 1 | Order adjacent metadata blocks together only before the first flush. Up to 64 blocks per write. The block count stays the same. |
+| `apfs_group_us` | 0 | 1000 | Collect synchronous callers for up to 2000 µs. Each caller pushes its pages first. An arrival after the group closes waits for the next commit. |
+| `apfs_commit_ms` | 1000 | 5000 | Limit dirty age to 1–10 s. A longer interval can lose more unsynced work after power loss. Explicit sync and pressure still commit. |
+| `dsu_verify` | 1 | 0, separately | Require the matching loader and kernel. Measure flush overhead with readback disabled only on replaceable test data. |
+
+An explicit age or an active trial prints `apfs-rw: sample` after the first
+commit and every 256 commits. Compare metadata bytes and write requests
+per commit, then file write requests and bytes at the strategy entry.
+The older `of files` counter includes reads. Sampling is cumulative and
+concurrent with file I/O. Compare `apfs-rw: group` sealed callers, rounds
+and collection time in microseconds. A round can find a clean transaction.
+Use `apfs-rw: the flash` for the driver's write total. Lower request counts
+alone do not show fewer bytes written to flash.
+
+On a host, `workbench/apfs_commit_test.sh` creates a temporary Data file and
+reopens a checkpoint after each 4 KiB write of staged replacements. Existing
+allocated file data may be overwritten in place. Only a new file published
+by rename is tested for whole old or new content. The test does not model a
+tear within a block or a drive that acknowledges flushes prematurely.
+`workbench/apfs_group_test.sh` checks concurrent syncs and failed writes.

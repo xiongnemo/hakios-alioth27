@@ -40,7 +40,10 @@ struct apfs_rwmount {
 	struct rw_group rm_group;
 	pthread_mutex_t rm_wake;
 	uint64_t rm_fsyncs;
-	bool rm_explicit_flush;
+	bool rm_explicit_flush, rm_sample;
+	uint64_t rm_meta_bytes, rm_file_bytes, rm_file_writes;
+	uint64_t rm_t_dwrite, rm_n_dwrite, rm_t_strategy, rm_n_strategy;
+	int rm_devvp;
 };
 static struct apfs_rwmount m = { .rm_wake = PTHREAD_MUTEX_INITIALIZER };
 static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
@@ -118,6 +121,30 @@ C
 sed -n '/^rw_clean_sync(/,/^}/p' "$src" | sed '/^rw_clean_sync(/i static int'
 grep -q 'error = rw_clean_sync(rm, error);' "$src"
 cat <<'C'
+#define B_READ 1
+#define NODE(v) (v)
+#define buf_vnode(bp) (&fixture_node)
+#define buf_flags(bp) ((bp)->flags)
+#define buf_count(bp) ((bp)->len)
+#define __DECONST(t, p) ((t)(p))
+static struct apfs_rwnode { struct apfs_rwmount *n_mount; } fixture_node = { &m };
+struct buffer { unsigned flags, len; };
+struct vnop_strategy_args { struct buffer *a_bp; };
+static int buf_strategy(int dev, struct vnop_strategy_args *ap)
+{
+	assert(dev == 0);
+	ap->a_bp = NULL;
+	return 0;
+}
+static int rw_dev_io(void *ctx, bool write, uint64_t off, void *data, size_t n)
+{
+	assert(ctx == &m && write && !off && data && n);
+	return 0;
+}
+C
+sed -n '/^apfs_rw_strategy(/,/^}/p; /^rw_dev_write(/,/^}/p' "$src" |
+	sed '/^apfs_rw_strategy(\|^rw_dev_write(/i static int'
+cat <<'C'
 static void *caller(void *arg)
 {
 	unsigned n = (unsigned)(uintptr_t)arg;
@@ -164,6 +191,16 @@ static void waves(unsigned fail)
 int main(void)
 {
 	alarm(15);
+	struct buffer b = {0, 4096};
+	struct vnop_strategy_args ap = {&b};
+	assert(!apfs_rw_strategy(&ap) && !m.rm_file_writes);
+	m.rm_sample = true;
+	ap.a_bp = &b;
+	assert(!apfs_rw_strategy(&ap) && m.rm_file_writes == 1 && m.rm_file_bytes == 4096);
+	b.flags = B_READ;
+	ap.a_bp = &b;
+	assert(!apfs_rw_strategy(&ap) && m.rm_n_strategy == 3 && m.rm_file_writes == 1 && m.rm_file_bytes == 4096);
+	assert(!rw_dev_write(&m, 0, &m, 8192) && m.rm_n_dwrite == 1 && m.rm_meta_bytes == 8192);
 	assert(!rw_clean_sync(&m, 0) && flushes == 0);
 	m.rm_explicit_flush = true;
 	assert(!rw_clean_sync(&m, 0) && flushes == 1);

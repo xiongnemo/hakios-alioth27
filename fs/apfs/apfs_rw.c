@@ -126,6 +126,8 @@ struct apfs_rwmount {
 	struct rw_group      rm_group;
 	bool                 rm_coalesce;
 	bool                 rm_explicit_flush;
+	bool                 rm_sample;
+	uint64_t             rm_meta_bytes, rm_file_writes, rm_file_bytes;
 	uint32_t             rm_commit_ms;
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
@@ -257,6 +259,7 @@ rw_dev_write(void *ctx, uint64_t off, const void *buf, size_t len)
 
 	rm->rm_t_dwrite += rw_us(t0);
 	rm->rm_n_dwrite++;
+	rm->rm_meta_bytes += len;
 	return error;
 }
 
@@ -534,8 +537,18 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 			rm->rm_commit_us_max = ns / 1000;
 		}
 	}
+	/* The old strategy total includes reads. Sample the metadata and
+	 * data submission paths separately, without logging any filenames. */
+	uint64_t commits = rm->rm_commits, writes = rm->rm_n_dwrite, bytes = rm->rm_meta_bytes;
+	bool report = rm->rm_sample && !error && (commits == 1 || commits % 256 == 0);
 	rw_unlock(rm);
 	lck_mtx_unlock(&rm->rm_cmtx);
+	if (report) {
+		printf("apfs-rw: sample commits=%llu meta_writes=%llu meta_bytes=%llu file_writes=%llu file_bytes=%llu\n",
+		    (unsigned long long)commits, (unsigned long long)writes, (unsigned long long)bytes,
+		    (unsigned long long)os_atomic_load(&rm->rm_file_writes, relaxed),
+		    (unsigned long long)os_atomic_load(&rm->rm_file_bytes, relaxed));
+	}
 	return error;
 }
 
@@ -1849,6 +1862,11 @@ apfs_rw_strategy(struct vnop_strategy_args *ap)
 
 	/* (buf_strategy takes the arguments, not the buffer: it maps the logical block with VNOP_BLOCKMAP if need be) */
 	uint64_t t0 = mach_absolute_time();
+	if (node->n_mount->rm_sample && !(buf_flags(ap->a_bp) & B_READ)) {
+		/* Capture before dispatch. Completion may release the buffer. */
+		os_atomic_add(&node->n_mount->rm_file_writes, 1, relaxed);
+		os_atomic_add(&node->n_mount->rm_file_bytes, buf_count(ap->a_bp), relaxed);
+	}
 	int error = buf_strategy(node->n_mount->rm_devvp, ap);
 
 	node->n_mount->rm_t_strategy += rw_us(t0);
@@ -2581,8 +2599,10 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	}
 	/* apfs_commit_ms=1000..10000 bounds dirty age. Default 1000 ms. Explicit sync and pressure still commit. */
 	int age = 0;
-	rm->rm_commit_ms = rw_age_limit(PE_parse_boot_argn("apfs_commit_ms", &age, sizeof(age)) ? age : 0);
-	if (rm->rm_coalesce || rm->rm_group.window_us || rm->rm_commit_ms != APFS_RW_COMMIT_AGE_MS) {
+	bool age_given = PE_parse_boot_argn("apfs_commit_ms", &age, sizeof(age));
+	rm->rm_commit_ms = rw_age_limit(age_given ? age : 0);
+	rm->rm_sample = age_given || rm->rm_coalesce || rm->rm_group.window_us || rm->rm_explicit_flush;
+	if (rm->rm_sample) {
 		printf("apfs-rw: coalesce=%d group_us=%u commit_ms=%u\n",
 		    rm->rm_coalesce, rm->rm_group.window_us, rm->rm_commit_ms);
 	}
