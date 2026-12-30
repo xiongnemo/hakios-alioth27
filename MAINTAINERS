@@ -145,6 +145,7 @@ F:	drivers/board/alioth_camera*.h
 F:	drivers/iokit/BoardCamera.cpp
 F:	drivers/board/torch.c
 F:	components/camera/
+F:	components/camera/src/camera_iris.h
 F:	include/board/camera.h
 F:	include/board/camera_map.h
 T:	components/camera/tools/test_alioth_camera.py

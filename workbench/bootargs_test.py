@@ -79,7 +79,7 @@ class Repository(unittest.TestCase):
         # Neither --check nor a comparison to the checked-in file catches a deletion
         # from both the generator and the reference. These are read in user space.
         section = bootargs.render({}).split('## Single rear camera (user space)', 1)[1].split('## ', 1)[0]
-        for name, default in (('cam_noprimary', 'on'), ('cam_noover', 'off'),
+        for name, default in (('cam_noprimary', 'on'), ('cam_noover', 'off'), ('cam_noiris', 'off'),
                               ('cam_preview_trace', 'off'), ('cam_zoom', 'off')):
             row = f'| `{name}=1` | {default} |'
             self.assertEqual(section.count(row), 1, name)

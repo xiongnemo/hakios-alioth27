@@ -69,8 +69,13 @@ int main(void)
 	REQUIRE(r.fake && !r.nom && !kona_advance(&p, &r, up) && !count);
 	/* the user space's words beside the driver's: the camera starts as without them; any other cam_ word, or a value of two
 	 * digits, still refuses (12-31: cam_zoom=2 kept the sensor off) */
-	REQUIRE(kona_request_parse("cam_noover=1 alioth_cam=1 cam=5 alioth_cam_nom=1 cam_preview_trace=1 cam_zoom=2 cam_noprimary=0 cam_graph_trace=1", &r) &&
+	REQUIRE(kona_request_parse("cam_noover=1 alioth_cam=1 cam=5 alioth_cam_nom=1 cam_preview_trace=1 cam_zoom=2 cam_noprimary=0 cam_graph_trace=1 cam_noiris=1", &r) &&
 	    r.cam == 5 && r.nom && !r.fake && r.last == K_START);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_noiris=0", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_noiris=2", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_noiris=01", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_noiris", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_noiris=0 cam_noiris=1", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=12", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zooms=1", &r));

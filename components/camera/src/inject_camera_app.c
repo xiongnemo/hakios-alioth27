@@ -46,6 +46,7 @@ say(const char *format, ...)
 #include <sys/sysctl.h>
 #include "../../../include/board/camera_map.h"
 #include "camera_zoom.h"
+#include "camera_iris.h"
 
 /* CameraUI consumes a pair of autoreleased arrays. Replace both together
  * after the native decision. Keep the dial limit and the native point,
@@ -327,6 +328,7 @@ camera_app_init(void)
 		return;
 	}
 #ifdef HAKIOS_IOS27
+	camera_iris_install(true);
 	camera_zoom_install();
 #endif
 	preview_class = objc_getClass("AVCaptureVideoPreviewLayer");

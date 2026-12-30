@@ -1061,6 +1061,54 @@ replace(const char *cls, const char *method, const char *types, IMP hook, IMP *s
 #define say graph_test_log
 #include "../components/camera/src/camera_graph.h"
 #include "../components/camera/src/camera_live.h"
+
+/* The capture service and CameraUI have independent capability caches.
+ * Stand in only for the Objective-C runtime, including a build mismatch. */
+typedef const char *Class;
+typedef struct iris_getter { Class cls; SEL sel; const char *abi; IMP implementation; } *Method;
+static struct iris_getter iris_model[] = {
+	{ "FigCaptureSourceVideoFormat", "isIrisSupported", "B16@0:8", (IMP)test_spatial },
+	{ "CAMCaptureCapabilities", "isBackLivePhotoSupported", "B16@0:8", (IMP)test_spatial },
+	{ "CAMCaptureCapabilities", "isFrontLivePhotoSupported", "B16@0:8", (IMP)test_spatial },
+	{ "CAMCaptureCapabilities", "isLivePhotoAutoModeSupported", "B16@0:8", (IMP)test_spatial },
+	{ "CAMCaptureCapabilities", "isVideoSupported", "B16@0:8", (IMP)test_spatial },
+};
+static Class objc_getClass(const char *name) { return name; }
+static Class class_getSuperclass(Class cls) { (void)cls; return NULL; }
+static SEL sel_registerName(const char *name) { return name; }
+static Method class_getInstanceMethod(Class cls, SEL sel)
+{
+	for (unsigned i = 0; i < sizeof(iris_model) / sizeof(*iris_model); ++i)
+		if (cls && !strcmp(iris_model[i].cls, cls) && !strcmp(iris_model[i].sel, sel)) return &iris_model[i];
+	return NULL;
+}
+static const char *method_getTypeEncoding(Method m) { return m->abi; }
+static void method_setImplementation(Method m, IMP hook) { m->implementation = hook; }
+#include "../components/camera/src/camera_iris.h"
+
+static bool
+answer(unsigned n)
+{
+	Method m = &iris_model[n];
+	return ((bool (*)(id, SEL))m->implementation)(m, m->sel);
+}
+
+static void
+check_iris(void)
+{
+	CHECK(!iris_requested("") && !iris_requested("cam_noiris=0") && !iris_requested("xcam_noiris=1") &&
+	    !iris_requested("cam_noiris=10") && !iris_requested("cam_noiris=1 cam_noiris=0") &&
+	    iris_requested("cam=5\tcam_noiris=1 cam_zoom=2"), "exact opt-in only");
+	CHECK(!iris_install(true, false) && answer(0) && answer(1), "other devices untouched");
+	iris_model[3].abi = "i16@0:8";
+	CHECK(!iris_install(true, true) && answer(0) && answer(1) && answer(2) && answer(3), "no partial edits on ABI mismatch");
+	iris_model[3].abi = "B16@0:8";
+	CHECK(iris_install(false, true) && !answer(0) && answer(1) && answer(2), "service disables only the format capability");
+	iris_model[0].implementation = (IMP)test_spatial;
+	CHECK(iris_install(true, true) && !answer(0) && !(answer(1) || answer(2)) && !answer(3) && answer(4),
+	    "no paired movie requested and no Live modes on either camera, regular video stays available");
+}
+
 #undef say
 
 static void
@@ -1256,6 +1304,7 @@ scenario_imx582(void)
 	preview_configure(stream_back);
 	struct stream *s = stream_of(stream_back);
 	CHECK(s->main_only && !s->camera->front, "only the wired rear camera");
+	check_iris();
 	check_connections(true);
 	check_zoom_points(s);
 	CHECK(output_index(CFSTR("PrimaryScaler")) >= 0 && output_index(CFSTR("StillImage")) >= 0,
