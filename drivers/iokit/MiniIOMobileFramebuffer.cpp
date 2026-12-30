@@ -307,6 +307,9 @@ static TUNABLE(uint32_t, gDefaultDirect, "fb_default_direct", 1);
  * CoreAnimation can rotate a third surface in the existing pool. The display reader hold applies in every mode.
  */
 static TUNABLE(uint32_t, gSwapWait, "fb_swap_wait", FB_WAIT_DEFAULT);
+/* Boot-arg fb_swap_grace=US: a question whether a frame is on the panel, asked without waiting while that frame is with the
+ * display controller, is held up to US microseconds (2000 at most) for the panel to take it. 0 (default) answers at once. */
+static TUNABLE(uint32_t, gSwapGrace, "fb_swap_grace", 0);
 /* Boot-arg fb_rotation=1 counts distinct direct surface IDs and their reuse distances on alioth in each flip report.
  * With gpu_cost_at, also identify the held page and account for the flushed ranges. Off by default. */
 static TUNABLE(uint32_t, gRotation, "fb_rotation", 0);
@@ -3074,6 +3077,7 @@ IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t options)
 		return kIOReturnSuccess;
 	}
 	fSwapAsked++;
+	const uint64_t asked = gSwapGrace ? mach_absolute_time() : 0;
 	for (uint32_t waited = 0;; waited++) {
 		if (fFlipCount != 0) {
 			pollFlipSettle();
@@ -3087,6 +3091,11 @@ IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t options)
 		const uint64_t age = options & 1u ? micros(mach_absolute_time() - fSwapTime) : 0;
 		const enum fb_swap_reply reply = fb_swap_answer(panel, swap, options, waited, age);
 		if (reply == FB_SWAP_DONE) return kIOReturnSuccess;
+		if (reply == FB_SWAP_BUSY && gSwapGrace && fb_swap_lingers(swap, options, fPendingSurface != NULL || fPending != FLIP_NONE,
+		    fPendingSwap, micros(mach_absolute_time() - asked), gSwapGrace)) {
+			delay_for_interval(50, NSEC_PER_USEC);
+			continue;
+		}
 		if (reply == FB_SWAP_BUSY) {
 			fSwapNotYet++;
 			return kIOReturnBusy;

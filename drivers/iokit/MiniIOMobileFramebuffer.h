@@ -54,6 +54,18 @@ fb_swap_answer(uint32_t panel, uint32_t swap, uint32_t options, uint32_t polls, 
 	return polls >= FB_WAIT_POLLS ? FB_SWAP_DONE : FB_SWAP_SLEEP;
 }
 
+/* Whether to stay with a "no" for a moment (fb_swap_grace=US). CoreAnimation asks at its own tick, 120.0 Hz, whether the
+ * frame before is on the panel, some seven times 150 us apart, and leaves the refresh out if it is not. The K40's panel
+ * runs at 121.3 Hz, so the tick drifts through the panel's own beat every 0.8 s, and a frame that was handed to the
+ * controller long ago was asked for up to a few ms before it was taken (2026-12-30: given up 0.2 and 0.5 ms too early).
+ * Only for that question, only without waiting, and only for the frame ISSUED to the panel and not taken yet. */
+static inline bool
+fb_swap_lingers(uint32_t swap, uint32_t options, bool issued, uint32_t issued_swap, uint64_t waited_us, uint32_t grace_us)
+{
+	return grace_us != 0 && (options & 0x80000001u) == 0x80000001u && swap && issued && issued_swap == swap &&
+	    waited_us < (grace_us > 2000 ? 2000 : grace_us);
+}
+
 /* One user client per counter set. Bucket by completion time, not GPU
  * time. A successful asynchronous send is not a user-space receipt. */
 enum fb_pulse_event { FB_PULSE_VBL, FB_PULSE_END, FB_PULSE_WAIT };

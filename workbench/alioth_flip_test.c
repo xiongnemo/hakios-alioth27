@@ -488,6 +488,14 @@ test_swap_wait(void)
 	assert(fb_swap_answer(8, 8, ask, 100, 0) == FB_SWAP_BUSY);
 	assert(fb_swap_answer(1, 0xffffffffu, ask, 0, 0) == FB_SWAP_DONE);
 	assert(fb_swap_answer(0xffffffffu, 1, ask|1, 0, 0) == FB_SWAP_BUSY);
+	/* fb_swap_grace: the shown question about the very frame that is with the controller, for as long as was asked, no more */
+	assert(!fb_swap_lingers(9, ask|1, true, 9, 0, 0));
+	assert(fb_swap_lingers(9, ask|1, true, 9, 0, 500) && fb_swap_lingers(9, ask|1, true, 9, 499, 500));
+	assert(!fb_swap_lingers(9, ask|1, true, 9, 500, 500));
+	assert(!fb_swap_lingers(9, ask|1, false, 9, 0, 500) && !fb_swap_lingers(9, ask|1, true, 8, 0, 500));
+	assert(!fb_swap_lingers(9, ask, true, 9, 0, 500) && !fb_swap_lingers(9, 1, true, 9, 0, 500));
+	assert(!fb_swap_lingers(0, ask|1, true, 0, 0, 500));
+	assert(fb_swap_lingers(9, ask|1, true, 9, 1999, 9000) && !fb_swap_lingers(9, ask|1, true, 9, 2000, 9000));
 }
 
 static void
