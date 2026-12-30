@@ -232,6 +232,10 @@ public:
     void setSkipInTiles(uint32_t mask) { skipInTiles_ = mask; }
     // Tests may supply the effect of a full-window, single-sample RGBA8 or RGBA16F
     // fragment on a clipped row. No IR execution or coverage inference.
+    // A two-colour row fixture. An ordinary draw receives null auxiliary
+    // pointers, a writer its second MRT, a reader its TILE6_2 input.
+    using ShadePair = void (*)(uint8_t*, uint8_t*, const uint8_t*, uint32_t);
+    void setTestShadePair(ShadePair shade) { shadePair_ = shade; }
     using ShadeRow = void (*)(uint8_t*, uint32_t, bool);
     // The optional row effect models RT0 only. With auxiliaries enabled
     // their descriptors, write masks and GMEM spans are still checked.
@@ -355,6 +359,7 @@ private:
     // inside a GMEM tile (between RM6_BIN_RENDER_START | USES_GMEM and RM6_BIN_RENDER_END), and GMEM itself: what the
     // event blits load and store (the draws rasterize nothing, so a tile holds what its load put there)
     ShadeRow shadeRow_ = nullptr;
+    ShadePair shadePair_ = nullptr;
     bool allowSolidRows_ = false, allowAuxRows_ = false, halfRows_ = false;
     bool inTile_ = false;
     // The UBWC images the GPU has named, by the address of their data (fake_gpu.cpp: "UBWC images" says how the model

@@ -678,6 +678,21 @@ TEST(astc_repack_scoped_to_probe_or_compositor) {
     CHECK(hm_astc_repack_requested(0x06050002, "astc_probe", "metal_astc_repack=astc_probe"));
 }
 
+TEST(gmem_split_named_compositor_only) {
+    const char* on = "metal_gmem_split=backboardd";
+    CHECK(hm_gmem_split_requested(0x06050002, "backboardd", on));
+    CHECK(hm_gmem_split_requested(0x06050002, "backboardd", "metal_gmem_native=backboardd metal_gmem_split=backboardd"));
+    CHECK(!hm_gmem_split_requested(0x06050002, "SpringBoard", on));
+    CHECK(!hm_gmem_split_requested(0x06050003, "backboardd", on));
+    for (auto s : {"", "metal_gmem_split=1", "metal_gmem_split=backboarddX",
+                   "metal_gmem_split=backboardd metal_gmem_off=512",
+                   "metal_gmem_split=backboardd metal_gmem_split=backboardd",
+                   "metal_gmem_split=backboardd metal_gmem_single=backboardd",
+                   "metal_gmem_split=backboardd metal_gmem_grid=backboardd",
+                   "metal_gmem_split=backboardd metal_gmem_heavy=backboardd"})
+        CHECK(!hm_gmem_split_requested(0x06050002, "backboardd", s));
+}
+
 TEST(single_fetch_trial_requires_the_native_compositor_policy) {
     const char *on = "metal_gmem_single=backboardd";
     CHECK(hm_gmem_single_requested(0x06050002, "backboardd", on));

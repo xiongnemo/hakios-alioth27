@@ -10176,6 +10176,195 @@ TEST(native_default_feedback_keeps_the_whole_tile_layout) {
     }
 }
 
+// Model the native 114/86 pass. A second colour is written three times,
+// read by the fourth draw in that run and optionally fetched again later.
+// The reference is linear, independent of the tile grid and its offsets.
+namespace {
+void pairRow(uint8_t* c0, uint8_t* c1, const uint8_t* read, uint32_t n) {
+    for (unsigned x = 0; x < n; ++x) {
+        if (c1) c1[8*x] = uint8_t(3 * c0[4*x+1] + 7);
+        c0[4*x+1] = uint8_t(5 * c0[4*x+1] + (read ? read[8*x] : 13));
+    }
+}
+struct SplitRun {
+    uint32_t tiles, loads, stores;
+};
+SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false, bool keep = false,
+                      unsigned n = 114, unsigned end = 9, bool masked = false, bool alias = false) {
+    constexpr unsigned W = 1080, H = 2400;
+    auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
+    auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
+    RenderPass pass;
+    pass.color0 = a.get();
+    pass.more[0].texture = b.get();
+    pass.more[1].texture = c.get();
+    pass.more[0].store = keep ? StoreAction::kStore : StoreAction::kDontCare;
+    pass.more[1].store = StoreAction::kDontCare;
+    pass.more[0].load = keep ? LoadAction::kLoad : LoadAction::kDontCare;
+    pass.more[1].load = LoadAction::kDontCare;
+    const auto sz = a->bytesPerRow()*H;
+    auto* pixels = static_cast<uint8_t*>(a->contents());
+    std::memset(pixels, 0x32, sz);
+    std::memset(b->contents(), 0x28, b->bytesPerRow()*H);
+    std::vector<uint8_t> ref(pixels, pixels + sz), mask(b->bytesPerRow()*H, 0x28);
+    r.fake->setTestShadePair(pairRow);
+    // The TQ transition was promoted out of a light eight-draw history.
+    if (bin) r.queue->noteDraws(render::tuneKeyOf(pass), 0, 8);
+    const auto before = r.fake->stats();
+    auto cb = r.queue->commandBuffer();
+    cb->setProfile(true);
+    cb->enableSubmitCost(2);
+    cb->setGmemSplit(on);
+    cb->setCover(bin);
+    cb->setGmemTuned(bin);
+    cb->setGmemNative(true);
+    cb->setGmemMinDraws(32);
+    cb->setGmemOff(0x04000200u);
+    cb->setGmemBinning(bin);
+    Program plain = flatProgram();
+    Program fb{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "pair_read"};
+    Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "pair_write"};
+    auto read = fb;
+    read.fs.k.textures[0].fbTarget = 2;
+    if (masked) {
+        plain = mrt;
+        plain.moreBlend[0].writeMask = 0;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        const bool write = i >= end - 4 && i < end - 1, consume = i == end - 1 || (late && i == 57);
+        Draw d = wholeDraw(6, W, H);
+        Scissor s = i < end ? (partial ? Scissor{163, 721, 327, 108} : Scissor{0,0,W,H})
+                            : (i == end ? Scissor{0,0,W,H} : Scissor{(i*31)%980,(i*53)%2300,87,85});
+        if (late && i == 57 && partial) s = {163, 721, 327, 108};
+        d.scissor = s;
+        Bindings vs;
+        if (alias && i + 1 == n) vs.buffers.push_back({b->buffer().get(), 0});
+        CHECK(cb->draw(write ? mrt : consume ? read : i >= end && i < end+85 ? fb : plain, pass, d, vs, {}));
+        for (unsigned y = s.y; y < s.y + s.height; ++y) {
+            auto* m = mask.data() + y * b->bytesPerRow() + 8*s.x;
+            pairRow(ref.data() + y*a->bytesPerRow() + 4*s.x, write ? m : nullptr, consume ? m : nullptr, s.width);
+        }
+    }
+    cb->commit();
+    cb->waitUntilCompleted();
+    const auto& after = r.fake->stats();
+    if (after.faults != before.faults) std::printf("       %s\n", after.lastFault.c_str());
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(after.faults, before.faults);
+    CHECK(!std::memcmp(ref.data(), pixels, sz));
+    if (keep) CHECK(!std::memcmp(mask.data(), b->contents(), mask.size()));
+    static std::string lines;
+    lines.clear();
+    std::atomic<unsigned> seen{0};
+    CHECK_EQ(cb->logFrameMap([](const char* line) { lines += line; }, seen), n >= 60);
+    if (!on) CHECK(lines.find("frP: split") == std::string::npos);
+    if (alias) CHECK(lines.find("why=binding") != std::string::npos);
+    if (on && !late && !partial && !keep && !masked && !alias && n == 114 && end == 9) {
+        if (bin) CHECK(lines.find("changed=1") != std::string::npos);
+        CHECK(lines.find("last=8 cut=9 tiles=44+10 gm=1/3+1/1!") != std::string::npos);
+        CHECK_EQ(cb->counts().passes, 2u);
+    }
+    if (late) CHECK(lines.find("last=57 cut=0 tiles=44+0 gm=1/1!") != std::string::npos);
+    return {cb->counts().tiles, after.tileLoads - before.tileLoads, after.tileStores - before.tileStores};
+}
+}
+TEST(gmem_split_native_full_prefix_and_single_colour_suffix) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (bool bin : {false, true}) for (bool on : {false, true}) {
+        Rig r;
+        const auto s = splitPicture(r, on, false, bin);
+        CHECK_EQ(s.tiles, on ? 44u+10u : 44u);
+        CHECK_EQ(s.loads, on ? 44u+10u : 44u);
+        CHECK_EQ(s.stores, on ? 2u*44u+10u : 44u);
+    }
+}
+
+TEST(gmem_split_clip_spill_miss_and_short_tails) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (bool bin : {false, true}) {
+        // A 327x108 prefix away from the origin fits in a single tile.
+        // Check c1 outside the prefix too. Only the suffix may bin.
+        Rig r;
+        auto clipped = splitPicture(r, true, false, bin, true, true);
+        CHECK_EQ(clipped.tiles, 11u);
+        CHECK_EQ(clipped.loads, 12u);
+        CHECK_EQ(clipped.stores, 12u);
+        // After a predicted ninth draw the 58th fetches the old c1.
+        // No intermediate store, even for a DontCare attachment.
+        Rig other;
+        auto wrong = splitPicture(other, true, true, bin);
+        CHECK_EQ(wrong.tiles, 44u);
+        CHECK_EQ(wrong.loads, 44u);
+        CHECK_EQ(wrong.stores, 44u);
+    }
+    Rig shortRun, longHead, unsafe;
+    CHECK_EQ(splitPicture(unsafe, true, false, true, false, false, 114, 9, false, true).tiles, 44u);
+    CHECK_EQ(splitPicture(shortRun, true, false, false, false, false, 48).tiles, 44u);
+    CHECK_EQ(splitPicture(longHead, true, false, false, false, false, 114, 17).tiles, 44u);
+}
+
+TEST(gmem_split_keeps_untrimmed_mrt_out_of_the_suffix) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    const bool save = render::mrtWritten;
+    for (bool trim : {false, true}) {
+        Rig r;
+        render::mrtWritten = trim;
+        auto s = splitPicture(r, true, false, true, false, false, 114, 9, true);
+        CHECK_EQ(s.tiles, trim ? 54u : 44u);
+    }
+    render::mrtWritten = save;
+}
+
+TEST(gmem_split_retains_one_grid_for_ambiguous_targets) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    Rig r;
+    auto make = [&](PixelFormat f) { return target(r, 1080, 2400, kTextureUsageRenderTarget | kTextureUsageRead, f); };
+    auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
+    RenderPass p;
+    p.color0 = a.get();
+    p.more[0].texture = b.get();
+    p.more[1].texture = c.get();
+    render::GmemPlan plan;
+    CHECK(render::gmemPlan(p, &plan, nullptr));
+    CHECK(render::splitTarget(p, plan));
+    auto bad = [&](auto edit) {
+        auto pass = p;
+        auto g = plan;
+        edit(pass, g);
+        CHECK(!render::splitTarget(pass, g));
+    };
+    bad([&](auto& x, auto&) { x.depth = c.get(); });
+    bad([&](auto& x, auto&) { x.stencil = c.get(); });
+    bad([&](auto& x, auto&) { x.resolve = c.get(); });
+    bad([&](auto& x, auto&) { x.more[1].resolve = c.get(); });
+    bad([&](auto& x, auto&) { x.more[1].texture = b.get(); });
+    bad([&](auto& x, auto&) { x.load = LoadAction::kClear; });
+    bad([&](auto& x, auto&) { x.more[0].load = LoadAction::kClear; });
+    bad([](auto&, auto& g) { g.samples = 4; });
+    bad([](auto&, auto& g) { g.unplanned = 4; });
+    bad([](auto&, auto& g) { g.dead = 4; });
+    bad([](auto&, auto& g) { g.rows = 15; });
+}
+
+TEST(gmem_split_history_requires_a_stable_new_cut) {
+    Rig r;
+    auto& q = *r.queue;
+    CHECK_EQ(q.splitHints(31, 1), 0u);
+    CHECK(q.acceptSplit(31, 1, 114, 9));
+    CHECK_EQ(q.splitHints(31, 1), 1u << 9);
+    CHECK(!q.acceptSplit(31, 1, 115, 58));
+    CHECK_EQ(q.splitHints(31, 1), 0u);
+    CHECK_EQ(q.splitHints(31, 0), 0u);
+    CHECK_EQ(q.splitHints(32, 1), 0u);
+    for (unsigned i = 0; i < 16; ++i) CHECK(!q.acceptSplit(31, 1, 114, (i & 1) ? 58 : 9));
+    CHECK(!q.acceptSplit(31, 1, 114, 10));
+    CHECK(!q.acceptSplit(31, 1, 113, 10));
+    CHECK(q.acceptSplit(31, 1, 134, 8));
+    CHECK(q.acceptSplit(31, 1, 115, 10));
+    CHECK(!q.acceptSplit(31, 1, 89, 74));
+    CHECK_EQ(q.splitHints(31, 1), (1u << 10) | (1u << 8));
+}
+
 // A one-draw clipped mask must still clear every pixel outside its scissor.
 TEST(native_default_clipped_clear_stays_in_sysmem) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;

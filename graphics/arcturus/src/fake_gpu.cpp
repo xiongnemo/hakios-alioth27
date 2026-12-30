@@ -2268,6 +2268,32 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.vsConsts = vs_.consts;
     if (patch) d.dsConsts = ds_.consts;
     d.fsConsts = fs_.consts;
+    if (shadePair_) {
+        // Exercise the actual GMEM offsets, including an auxiliary fetch
+        // in a draw with only one output. This fixture has no samplers.
+        const auto* td = d.fsTextureCount ? reinterpret_cast<const uint32_t*>(at(d.fsTexConst, 64)) : nullptr;
+        const uint32_t pitch = (td && td[4] ? 8u : 4u) * binW;
+        const bool tiledFetch = td && fieldOf(td[0], A6XX_TEX_CONST_0_TILE_MODE__MASK, A6XX_TEX_CONST_0_TILE_MODE__SHIFT) == TILE6_2 &&
+            uint64_t(td[4]) + uint64_t(pitch) * binH <= gmem_.size() &&
+            td[2] == (A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(pitch));
+        if (!inTile_ || d.samples != 1 || !d.mrtCount || d.mrtCount > 2 || d.mrtFormat != FMT6_8_8_8_8_UNORM ||
+            gmemSpans[0][1] - gmemSpans[0][0] != 4ull * binW * binH ||
+            (d.mrtCount == 2 && gmemSpans[1][1] - gmemSpans[1][0] != 8ull * binW * binH) ||
+            (d.fsTextureCount && !tiledFetch)) {
+            fault("test colour pair requires tiled BGRA8 and RGBA16F");
+            return false;
+        }
+        const auto *w = d.windowScissor, *s = d.screenScissor, *v = d.viewportScissor;
+        const auto l = std::max({w[0], s[0], v[0]}), r = std::min({w[2], s[2], v[2]});
+        const auto t = std::max({w[1], s[1], v[1]}), b = std::min({w[3], s[3], v[3]});
+        for (uint32_t y = t; l <= r && y <= b; ++y) {
+            const uint64_t atPixel = uint64_t(y - w[1]) * binW + l - w[0];
+            auto* mem = gmem_.data();
+            shadePair_(mem + gmemSpans[0][0] + 4 * atPixel,
+                       d.mrtCount == 2 ? mem + gmemSpans[1][0] + 8 * atPixel : nullptr,
+                       td && td[4] ? mem + td[4] + 8 * atPixel : nullptr, r - l + 1);
+        }
+    }
     if (shadeRow_) {
         const uint32_t bytes = halfRows_ ? 8u : 4u;
         const bool formatOk = halfRows_ ? (d.mrtFormat == FMT6_16_16_16_16_FLOAT && d.mrtSwap == WZYX) :
