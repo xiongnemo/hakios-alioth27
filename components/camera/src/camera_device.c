@@ -51,6 +51,12 @@
 #include <unistd.h>
 #include "camera_isp.h"
 #include "../../../include/board/camera_map.h"
+#ifdef HAKIOS_IOS27
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+#include "camera_zoom.h"
+#endif
 
 void hakios_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -491,7 +497,7 @@ static const struct camera {
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4224, 2376 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, 2.0 },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503, CAMERA_WIDE_BASE },  /* N104's DefaultSensorIDs; the ultra-wide's 0.5x */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
@@ -513,6 +519,7 @@ sensor_of(const struct camera *camera, const struct hakios_camera_frame *head)
 struct stream {
 #ifdef HAKIOS_IOS27
 	CFDictionaryRef other_configs;
+	unsigned zoom_mode, zoom_lines, zoom_reads;
 #endif
 	CFArrayRef      formats;
 	CFDictionaryRef supported;
@@ -542,6 +549,24 @@ struct stream {
 	uint64_t        frames, stills_given;
 	uint32_t        stills_pending;         /* photographs on their own queue, not made yet (still_queue) */
 };
+
+#ifdef HAKIOS_IOS27
+/* The only mutable zoom value in mode 1 is the request in graph units.
+ * One load per frame supplies both the crop and its attachment. */
+static float
+wide_request(const struct stream *s)
+{
+	float request;
+	__atomic_load(&s->zoom_asked, &request, __ATOMIC_RELAXED);
+	return request > 0 ? request : CAMERA_WIDE_BASE;
+}
+
+static float
+wide_crop(float request)
+{
+	return request > CAMERA_WIDE_BASE ? (float)(request / CAMERA_WIDE_BASE) : 1;
+}
+#endif
 
 static struct stream *
 stream_of(CMBaseObjectRef o)
@@ -771,7 +796,13 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "MaxZoomFactor")) {
 		value = number_f(MAX_ZOOM);
 	} else if (key_is(key, "ZoomFactor")) {
-		value = number_f(s->zoom);
+		float answer = s->zoom;
+#ifdef HAKIOS_IOS27
+		if (s->zoom_mode == 1) answer = wide_request(s);
+		if (s->zoom_mode && __atomic_fetch_add(&s->zoom_reads, 1, __ATOMIC_RELAXED) < 8)
+			say("stream: IMX582 zoom read=%.3f option=%u", answer, s->zoom_mode);
+#endif
+		value = number_f(answer);
 	} else if (key_is(key, "SupportedColorSpaces")) {
 		CFNumberRef srgb = number_i(0);
 
@@ -892,6 +923,17 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 * NaN: 1, not a NaN crop) */
 		double base = s->camera->base_zoom > 0 ? s->camera->base_zoom : 1;
 
+#ifdef HAKIOS_IOS27
+		if (s->zoom_mode) {
+			float request = !isfinite(zoom) || zoom < 1 ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : (float)zoom;
+			if (__atomic_fetch_add(&s->zoom_lines, 1, __ATOMIC_RELAXED) < 16)
+				say("stream: IMX582 zoom request=%.3f crop=%.3f option=%u", zoom, wide_crop(request), s->zoom_mode);
+			if (s->zoom_mode == 1) {
+				__atomic_store(&s->zoom_asked, &request, __ATOMIC_RELAXED);
+				return 0;
+			}
+		}
+#endif
 		s->zoom_asked = (float)zoom;
 		zoom = zoom / base;
 		zoom = !(zoom >= 1) ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
@@ -1174,7 +1216,7 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
 static CFDictionaryRef
 frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port,
-    const struct stream *st_of)
+    const struct stream *st_of, float frame_request)
 {
 	CFMutableDictionaryRef m;
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
@@ -1210,7 +1252,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 */
 	/* (in the units it asked in: the sensor's zoom times the camera's base, or what it asked when that was less) */
 	{
-		double base = st_of != NULL && st_of->camera->base_zoom > 0 ? st_of->camera->base_zoom : 1, asked = st_of != NULL ? st_of->zoom_asked : 0;
+		double base = st_of != NULL && st_of->camera->base_zoom > 0 ? st_of->camera->base_zoom : 1, asked = frame_request > 0 ? frame_request : (st_of ? st_of->zoom_asked : 0);
 		double applied = isp->zoom * base;
 
 		md_put(m, MD_ZOOM, number_f(asked > 0 && asked < applied ? asked : applied));
@@ -1873,7 +1915,17 @@ worker(void *context)
 		lux = lux < 0 ? lux_index(&isp, f) : lux * 0.9f + lux_index(&isp, f) * 0.1f;
 		cct = cct < 0 ? colour_temperature(&isp) : cct * 0.97f + colour_temperature(&isp) * 0.03f;
 		isp_tune(&isp, lux, cct);
-		isp.zoom = s->zoom;
+		float frame_request;
+#ifdef HAKIOS_IOS27
+		if (s->zoom_mode == 1) {
+			frame_request = wide_request(s);
+			isp.zoom = wide_crop(frame_request);
+		} else
+#endif
+		{
+			isp.zoom = s->zoom;
+			frame_request = 0;
+		}
 		isp.turned = f->upside_down;
 		if (isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
@@ -1891,7 +1943,7 @@ worker(void *context)
 		t_af += mach_absolute_time() - a0;
 		s->frames++;
 
-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s, frame_request);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
@@ -2452,6 +2504,9 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 		return ERR_UNSUPPORTED;
 	}
 	stream_of(stream[0])->main_only = main_only;
+#ifdef HAKIOS_IOS27
+	if (main_only) stream_of(stream[0])->zoom_mode = camera_zoom_mode();
+#endif
 	if (!main_only && (stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
 		CFRelease(stream[0]);
 		return ERR_UNSUPPORTED;
