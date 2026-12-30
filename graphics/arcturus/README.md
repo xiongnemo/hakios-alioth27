@@ -389,6 +389,29 @@ make ios SDK=/path/to/iPhoneOS16.5.sdk IOS_ARCH=arm64e
 Licensed under the **MIT License** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).  
 Hardware register definitions and PM4 encoding conventions are cross-referenced against [Mesa Freedreno](https://gitlab.freedesktop.org/mesa/mesa) (MIT).
 
+### Release checks for Alioth graphics candidates
+
+These are proposed acceptance criteria for a future integration. Keep the
+three decisions separate. The automatic scanout code below is a candidate
+on this branch. The button and rename checks require an engine and ArcFetch
+built with the six-case merge experiment.
+
+| Candidate | Runs and required observations |
+| --- | --- |
+| `fb_ubwc` | Use SWX/SWQ for the linear and manual baselines. Repeat with `fb_ubwc=0` versus omission on matching images. Require four slots, verified 120 Hz, engine and loader v1, increasing verified latches, two correct screenshots of different frames and `exit restored=1 latched=N error=0` with N positive. Test a mismatched engine and loader separately, three slots, 60 Hz and HWC. Automatic selection must stay linear in each negative control. Require owner approval of live motion and colour. |
+| `metal_merge` | On FILL24 repeat `--merge-check` with the option disabled, on its own and with forced GMEM. Require 6/6 for each, zero bad pixels and bytes on every plane, zero joins for hazards and 19 joins for the independent buttons when enabled. Verify the first frame of `feeds` separately. With forced GMEM prove one join in each of six buffers before accepting six instead of the usual five. For gestures compare MGC with only `metal_merge=backboardd` added. Require joins in the measured heavy frames. |
+| `metal_merge_rename` | Only consider it after merge qualifies. In the same suite require 19 joins on private clear-and-reuse, zero for ordinary reuse, zero wrong bytes including the last image read in a later buffer. Reject shared or aliased storage and fall back at the 32-slot pool limit. Compare merge alone against MGM with `metal_merge_rename=backboardd` added. Require actual renames in the measured frames. Disabling merge must also disable renaming. |
+
+Use A/B/B/A with identical binaries, cache, clocks, display mode and eight
+bottom-bar gestures. Freeze the other options, including VSync. For each
+ordering, compare backboardd GPU jobs of at least 28,000 words inside the
+gesture marks. Require the median to fall by at least 10% for scanout or
+5% for each merge step, beyond the difference between controls. Require
+no increase in p95 or the share of display intervals over 12 ms during
+motion. A missing counter or incomplete trace leaves the result open.
+Run the same System Check suite on both sides with no new failures or
+skips. Abort on any new hang, GPU fault, decoder error or incorrect image.
+
 ### Alioth compressed scanout
 
 Omit `fb_ubwc` for automatic selection or set `fb_ubwc=0` for linear scanout.
