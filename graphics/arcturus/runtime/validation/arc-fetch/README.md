@@ -406,3 +406,41 @@ Here `last` counts draws up to and including the final auxiliary use.
 The two late cases must propose a boundary and then cancel it. A missing
 proposal fails even with identical pixels. Require `route=1 diff=0 bad=0`
 on all ten lines, `PASS split 10/10` and exit 0.
+
+## Button glass microbenchmark
+
+Select `rc.fill-glass` as RC_JOBS or run the two commands separately.
+Keep ArcFetch in `metal_procs` and `keep_words` as above.
+
+```sh
+/hakios/bin/ArcFetch --fill glass metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch
+/hakios/bin/ArcFetch --fill glass metal_perfctr=ArcFetch+metal_fb=sysmem:ArcFetch
+```
+
+Only the exact `glass` variant runs these synthetic shaders. Each command
+buffer draws one full 320 by 320 quad into shared BGRA8. Compare each
+candidate with its own float control on the same route.
+
+* `gl_edge_ref` and `gl_edge_half` use four widths of rounded contours
+  before discarding outside pixels. Only the highlight weights and tint
+  use half in the candidate. The magenta clear must survive the discard.
+* `gl_lens_ref` and `gl_lens_cut` use two bilinear samples with explicit
+  level zero. Only the latter returns transparent black early when the
+  first sample's alpha is exactly zero. Nonzero masks take the same
+  refraction and highlight path in both.
+
+Every readback must agree within one code per channel with the scalar CPU
+reference and with this GPU's warmed float result. The reference mask
+counts use unquantized coverage. After one warm-up per pipeline, six
+rounds alternate order. Require 24 timed results, four pixel summaries
+with `bad=0`, four totals and `PASS done fill v=glass pairs=2/2` per
+process. Missing or implausible clock pairs invalidate the comparison.
+The host test runs separately with
+`cc -std=c11 -O2 test_glass.c -lm -o /tmp/test_glass && /tmp/test_glass`.
+
+`cyc_px` divides summed CP cycles by 614400 rasterized pixels per case.
+This includes zero-mask invocations and the cost of the clear, draw and
+store. It excludes CPU checking. The counters are GPU-wide. Check
+the actual route, clock stability and repeated paired rounds before
+interpreting a difference. Passing verifies this workload only. The
+compiler may promote half or execute both arms of a branch.
