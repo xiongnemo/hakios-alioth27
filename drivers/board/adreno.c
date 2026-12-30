@@ -6881,6 +6881,13 @@ hakios_alioth_fast_start(void)
 	return ok;
 }
 
+/* Startup sample in the verified fast mode, before publishing the framebuffer. */
+uint32_t
+hakios_alioth_period_us(void)
+{
+	return alioth_timing.after.period_us;
+}
+
 /* IRQs disabled. Never re-enter RPMh or the console here. loader_log_line
  * preserves DAIF and bounds lock acquisition even if a CPU stopped in
  * the log writer. The loader linearizes its log after display quiesce. */

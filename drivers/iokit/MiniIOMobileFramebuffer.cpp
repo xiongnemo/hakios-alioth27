@@ -27,6 +27,7 @@
 #include <kern/thread_call.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -87,6 +88,7 @@ enum {
 #define SWAP_LAYERS             4
 
 #define kFBNotifyVSync          5
+#define kFBNotifyInfo           3
 #define kFBNotifyTypes          8
 #define kFBRefreshHz            60                      /* matches the 60 Hz hardware scanout left by DisplayDxe; overridable via fb_hz */
 
@@ -328,6 +330,10 @@ static TUNABLE(uint32_t, gUbwcSettle, "fb_ubwc_settle", 1);
 static bool aliothDisplayClock(void);
 /* Boot-arg fb_pulse=1 reports half-second per-client VSync sends, SwapEnd and SwapWait costs on verified alioth 120 Hz. */
 static TUNABLE(uint32_t, gPulse, "fb_pulse", 0);
+/* Boot-arg fb_vsync_lock=1 gives backboardd confirmed Presentation_time samples on verified
+ * alioth 120 Hz and times subscribed refresh callbacks from the panel. Nominal Hz is unchanged. */
+static TUNABLE(uint32_t, gVsyncLock, "fb_vsync_lock", 0);
+static uint32_t gTimeInfo;
 /* Boot-arg fb_color_trace=1 on alioth logs backboardd colour request shapes and changes without programming the display. */
 static TUNABLE(uint32_t, gFBColorTrace, "fb_color_trace", 0);
 /* Boot-arg fb_swap_guard=1: on alioth distinguish repeated front/pending layers from swaps still missing
@@ -405,6 +411,7 @@ extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_alioth_flip_ready(void);
 extern "C" bool hakios_alioth_fast_requested(void);
 extern "C" bool hakios_alioth_fast_start(void);
+extern "C" uint32_t hakios_alioth_period_us(void);
 extern "C" void hakios_alioth_panel_quiesce(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
 extern "C" bool hakios_display_scan_video(void);
@@ -566,6 +573,12 @@ class IOMobileFramebuffer : public IOService
 public:
 	IOLock *        fLock;
 	IOLock *        fFlipLock;
+	/* Protected by fFlipLock. The service never takes a client lock. */
+	struct fb_phase fPhase;
+	bool            fPhaseActive;
+	thread_call_t   fInfoSink;
+	uint64_t        fInfoTime, fInfoDue;
+	uint32_t        fInfoSwap;
 	bool            fFlipQuiescing;
 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
 	uint8_t *       fBackBuffer;            /* RAM backbuffer for tear-free double buffering */
@@ -1136,6 +1149,12 @@ IOMobileFramebuffer::start(IOService * provider)
 				aliothStop();
 			}
 		}
+	}
+	if (gVsyncLock == 1) {
+		fPhaseActive = fb_phase_start(&fPhase, gVsyncLock,
+		    fFlush.alioth && fFlipLock && gAliothFast && fFlipCount, hakios_alioth_period_us());
+		IOLog("fb-vsync: active=%u period=%u nominal=%u delay=%u!\n", fPhaseActive, fPhase.period,
+		    refreshHz(), FB_PHASE_DELAY_US);
 	}
 	if (gPlanes == 1 && fFlush.alioth) {
 		IOLog("fb-planes: observing %ux%u slots=%u direct=%u hz=%u!\n", (unsigned)fWidth, (unsigned)fHeight,
@@ -1751,6 +1770,21 @@ IOMobileFramebuffer::acceptFlip(MiniIOSurface **upper)
 	MiniIOSurface * drop = fFrontSurface;
 
 	if (fFlush.alioth) {
+		if (!fFlipQuiescing && fPhase.period && fPendingSurface && fPendingSwap) {
+			uint32_t frame, line;
+			if (hakios_display_scan(&frame, &line)) {
+				const uint64_t now = mach_absolute_time();
+				if (fb_phase_latch(&fPhase, micros(now), frame, line) && fInfoSink) {
+					/* The timestamp is the observation, never a prediction or the delivery time.
+					 * Like a display timer, coalesce stale samples if the callout fell behind. */
+					fInfoTime = mach_continuous_time();
+					fInfoSwap = fPendingSwap;
+					fInfoDue = now + usToAbs(FB_PHASE_DELAY_US);
+					thread_call_enter_delayed_with_leeway(fInfoSink, NULL, fInfoDue, 0,
+					    THREAD_CALL_DELAY_SYS_CRITICAL);
+				}
+			}
+		}
 		if (gTimeAt && gAliothFast && fPendingSurface && fGuard == 2) {
 			const uint64_t at = micros(mach_absolute_time());
 			if (fb_time_take(gTimeAt, at, &gTimeLatches, 512)) {
@@ -4055,6 +4089,12 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	mach_vm_address_t       fCallbacks[kFBNotifyTypes];
 	io_user_reference_t     fRefcons[kFBNotifyTypes];
 	thread_call_t           fVSyncCall;
+	thread_call_t           fInfoCall;
+	uint32_t                fInfoSent;
+	bool                    fInfoEligible, fInfoEnabled, fInfoAnnounced;
+	void updateInfo(void);
+	void frameInfo(void);
+	static void infoFired(thread_call_param_t self, thread_call_param_t unused);
 	uint64_t                fVSyncCount;
 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
 	struct fb_pulse         fPulse;                 /* serialised by fLock */
@@ -4102,6 +4142,7 @@ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID
 	{
 		char procname[32] = "?";
 		proc_selfname(procname, sizeof(procname));
+		fInfoEligible = gVsyncLock == 1 && type == 0 && !strcmp(procname, "backboardd");
 		IOLog("MiniIOMobileFramebuffer: opened by %s[%d], type %u\n", procname, proc_selfpid(), (unsigned) type);
 	}
 	return true;
@@ -4116,6 +4157,11 @@ IOMobileFramebufferUserClient::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fVSyncCall = thread_call_allocate(&IOMobileFramebufferUserClient::vsyncFired, this);
+	if (fInfoEligible && fLock && fVSyncCall && fOwner->fPhaseActive) {
+		fInfoCall = thread_call_allocate_with_options(&IOMobileFramebufferUserClient::infoFired, this,
+		    THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+		if (fInfoCall) fOwner->retain();
+	}
 	return fLock != NULL && fVSyncCall != NULL;
 }
 
@@ -4125,11 +4171,13 @@ IOMobileFramebufferUserClient::clientClose(void)
 	if (fLock != NULL) {
 		IOLockLock(fLock);
 		fClosed = true;
+		updateInfo();
 		IOLockUnlock(fLock);
 	}
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 	}
+	if (fInfoCall) thread_call_cancel_wait(fInfoCall);
 	if (!isInactive()) {
 		terminate();
 	}
@@ -4139,6 +4187,16 @@ IOMobileFramebufferUserClient::clientClose(void)
 void
 IOMobileFramebufferUserClient::free(void)
 {
+	if (fInfoCall) {
+		IOLockLock(fLock);
+		fClosed = true;
+		updateInfo();
+		IOLockUnlock(fLock);
+		thread_call_cancel_wait(fInfoCall);
+		thread_call_free(fInfoCall);
+		fInfoCall = NULL;
+		fOwner->release();
+	}
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 		thread_call_free(fVSyncCall);
@@ -4173,6 +4231,7 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
 	IOLockLock(fLock);
 	old = fPorts[type];
 	fPorts[type] = port;
+	if (type == kFBNotifyInfo) updateInfo();
 	if (type == kFBNotifyVSync && port != NULL && fCallbacks[type] != 0 && !fVSyncRunning && !fClosed) {
 		/* (the refreshes asked for before there was a port to send them to stopped at the first: started again) */
 		fVSyncRunning = true;
@@ -4183,6 +4242,63 @@ IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32
 		releaseNotificationPort(old);
 	}
 	return kIOReturnSuccess;
+}
+
+/* Client lock first, then flip lock. Close disconnects the callout before cancel_wait. */
+void
+IOMobileFramebufferUserClient::updateInfo(void)
+{
+	if (!fInfoCall) return;
+	const bool active = fb_info_ready(true, fCallbacks[kFBNotifyInfo] != 0,
+	    fPorts[kFBNotifyInfo] != NULL, fClosed, fInfoEnabled);
+	IOLockLock(fOwner->fFlipLock);
+	if (active || fOwner->fInfoSink == fInfoCall) {
+		fOwner->fInfoTime = 0;
+		fOwner->fInfoSink = active ? fInfoCall : NULL;
+	}
+	IOLockUnlock(fOwner->fFlipLock);
+}
+
+void
+IOMobileFramebufferUserClient::infoFired(thread_call_param_t self, thread_call_param_t unused)
+{
+	((IOMobileFramebufferUserClient *) self)->frameInfo();
+}
+
+void
+IOMobileFramebufferUserClient::frameInfo(void)
+{
+	OSAsyncReference64 ref;
+	io_user_reference_t args[3];
+	uint64_t at = 0;
+	uint32_t swap = 0, period = 0;
+	IOLockLock(fLock);
+	IOLockLock(fOwner->fFlipLock);
+	if (fb_info_ready(fOwner->fInfoSink == fInfoCall, fCallbacks[kFBNotifyInfo] != 0,
+	    fPorts[kFBNotifyInfo] != NULL, fClosed, fInfoEnabled) && !fOwner->fFlipQuiescing &&
+	    fOwner->fInfoTime && mach_absolute_time() >= fOwner->fInfoDue) {
+		at = fOwner->fPhase.anchor;
+		period = fOwner->fPhase.period;
+		swap = fOwner->fInfoSwap;
+		args[0] = 1; /* tag zero, one full-width timestamp */
+		args[1] = swap;
+		args[2] = fOwner->fInfoTime;
+		fOwner->fInfoTime = 0;
+	}
+	IOLockUnlock(fOwner->fFlipLock);
+	if (!at) {
+		IOLockUnlock(fLock);
+		return;
+	}
+	setAsyncReference64(ref, fPorts[kFBNotifyInfo], fCallbacks[kFBNotifyInfo], fRefcons[kFBNotifyInfo], fTask);
+	const uint64_t sent = micros(mach_absolute_time());
+	const IOReturn rc = sendAsyncResult64WithOptions(ref, kIOReturnSuccess, args, 3, kIOUserNotifyOptionCanDrop);
+	const uint32_t n = ++fInfoSent;
+	IOLockUnlock(fLock);
+	if (n <= 3 || n % 600 == 0)
+		IOLog("fb-vsync: info=%u swap=%u period=%u lag=%llu result=%#x!\n", n, swap, period, sent - at, rc);
+	if (gTimeAt && fb_time_take(gTimeAt, sent, &gTimeInfo, 512))
+		hakios_tl("ft: f %u %llu %llu %u!\n", swap, at, sent, (unsigned)(rc == kIOReturnSuccess));
 }
 
 void
@@ -4198,6 +4314,14 @@ IOMobileFramebufferUserClient::armVSync(void)
 	uint64_t period, now = mach_absolute_time();
 
 	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
+	if (gVsyncLock == 1 && fOwner->fPhaseActive) {
+		IOLockLock(fOwner->fFlipLock);
+		const struct fb_phase phase = fOwner->fPhase;
+		IOLockUnlock(fOwner->fFlipLock);
+		fVSyncTime = usToAbs(fb_phase_next(&phase, micros(now), micros(fVSyncTime)));
+		thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
+		return;
+	}
 	if (gPanel.ok) {
 		/*
 		 * The panel's own refresh: the next of its readouts to begin, at least half a refresh after
@@ -4253,6 +4377,20 @@ IOMobileFramebufferUserClient::vsync(void)
 	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
 		fVSyncRunning = false;
 	} else {
+		if (fOwner->fPhaseActive) {
+			/* A new latch may have arrived since the prediction was armed.
+			 * Retarget this tick in place. Calling armVSync here skips it. */
+			IOLockLock(fOwner->fFlipLock);
+			const uint64_t anchor = fOwner->fPhase.anchor;
+			IOLockUnlock(fOwner->fFlipLock);
+			const uint64_t due = usToAbs(anchor + FB_PHASE_DELAY_US);
+			if (anchor && due > mach_absolute_time()) {
+				fVSyncTime = due;
+				thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, due, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
+				IOLockUnlock(fLock);
+				return;
+			}
+		}
 		fVSyncCount++;
 		setAsyncReference64(ref, fPorts[kFBNotifyVSync], fCallbacks[kFBNotifyVSync], fRefcons[kFBNotifyVSync], fTask);
 		args[0] = (uint32_t) now;
@@ -4488,7 +4626,15 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
 	case kFBMethodRequestPowerChange:
+		return kIOReturnSuccess;
+
 	case kFBMethodChangeFrameInfo:
+		if (fInfoCall && args->scalarInputCount == 2 && in[0] == kFBNotifyInfo) {
+			IOLockLock(fLock);
+			fInfoEnabled = (in[1] & 1) != 0;
+			updateInfo();
+			IOLockUnlock(fLock);
+		}
 		return kIOReturnSuccess;
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
@@ -4498,6 +4644,7 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		IOLockLock(fLock);
 		fCallbacks[in[2]] = in[0];
 		fRefcons[in[2]] = in[1];
+		if (in[2] == kFBNotifyInfo) updateInfo();
 		if (in[2] == kFBNotifyVSync && gTouchLat) {
 			hakios_tl("tl: Y %s at %llu\n", in[0] != 0 ? (fVSyncRunning ? "on-running" : "on") : "asked-off",
 			    micros(mach_absolute_time()));
@@ -4509,7 +4656,22 @@ IOMobileFramebufferUserClient::method(uint32_t selector, IOExternalMethodArgumen
 		IOLockUnlock(fLock);
 		return kIOReturnSuccess;
 
-	case kFBMethodSupportedFrameInfo:               /* in: type; out: how many, and their tags: none */
+	case kFBMethodSupportedFrameInfo:               /* in: tag index, out: count, transport, tag */
+		if (fInfoCall && args->scalarInputCount == 1 && !in[0] &&
+		    args->scalarOutputCount >= 2 && args->structureOutput && args->structureOutputSize >= 64) {
+			out[0] = 1;
+			out[1] = 0; /* notification port, not IODataQueue */
+			args->scalarOutputCount = 2;
+			bzero(args->structureOutput, 64);
+			memcpy(args->structureOutput, "Presentation_time", sizeof("Presentation_time"));
+			args->structureOutputSize = 64;
+			IOLockLock(fLock);
+			bool announce = !fInfoAnnounced;
+			fInfoAnnounced = true;
+			IOLockUnlock(fLock);
+			if (announce) IOLog("fb-vsync: backboardd queried Presentation_time!\n");
+			return kIOReturnSuccess;
+		}
 		if (args->scalarOutputCount >= 1) {
 			out[0] = 0;
 			args->scalarOutputCount = 1;
