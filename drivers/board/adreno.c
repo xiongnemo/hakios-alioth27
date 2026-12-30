@@ -75,6 +75,7 @@
  *   adreno_frame_top=1  At verified 120 Hz on K40, let a slow compositor job request the thermal ceiling in load mode (off by default).
  *   gpu_log_hz=1     K40 with exact timings and GPU logging, report the last verified Hz per compositor job (0 if uncertain, off by default).
  *   adreno_max=1..5    limits adreno_gov to 305, 400, 490, 587 or 670 MHz on alioth (board policy defaults to 5).
+ *   adreno_boost=MS   K40 load mode: request the safe ceiling for 1..500 ms on physical down or the start of a compositor burst (default 0).
  *   adreno_touch=1    lets a real finger request the current thermal ceiling for 500 ms in load mode (off by default)
  *   adreno_speed=N     step 17 asks the GMU for entry N in the board's speeds-khz list (counting from 1),
  *                      using default-speed for an absent or invalid index (on alioth
@@ -4787,6 +4788,7 @@ static bool alioth_frame_enabled, alioth_frame_log, alioth_panel_fast;
 static void alioth_frame_done(uint32_t fence, uint64_t ticks);
 static void alioth_frame_tag(uint32_t fence, bool compositor);
 static bool alioth_frame_submit(void);
+static bool alioth_boost_submit(void);
 static bool alioth_runtime_new_touch(void);
 static bool alioth_runtime_ring_ok(void);
 static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
@@ -5624,6 +5626,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		return 0;
 	}
 	gpu_times();
+	if (compositor && !alioth_boost_submit()) return 0;
 	if (alioth_frame_enabled && compositor && !alioth_frame_submit()) return 0;
 	if (++gpu_fence == 0) {
 		gpu_fence = 1;

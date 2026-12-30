@@ -90,6 +90,31 @@ alioth_frame_peak(uint64_t ms)
 	return ms - frame_latest_slow_ms <= ALIOTH_GPU_PERIOD_MS ? frame_latest_slow_us : 0;
 }
 
+/* A gesture is one DOWN, not every motion sample. A burst gets one
+ * request on its second compositor job. Fast lightweight redraws alone
+ * cannot keep renewing it. Both times are in the now_us() time base. */
+static struct {
+	uint32_t duration_us;
+	uint64_t down, last_submit, start, report;
+	bool fast, finger, pending;
+	unsigned downs, pairs, late, blocked;
+} boost;
+
+bool
+hakios_alioth_gpu_boost_enabled(void)
+{
+	return boost.duration_us != 0;
+}
+
+/* A CPU thermal cut cancels the extra request, including its tail.
+ * The independent GPU sensor ceiling is checked in policy_step too. */
+static bool
+boost_active(uint64_t now)
+{
+	if (!boost.start || now < boost.start || now - boost.start >= boost.duration_us) return false;
+	return hakios_thermal_step(NULL) == 0;
+}
+
 /* The board policy and explicit trials share the same start checks,
  * guard timer, reply validation, measured clock and locked fallback. */
 static void
@@ -112,6 +137,15 @@ alioth_runtime_start(const struct hakios_board *b)
 	(void)alioth_gpu_policy_warmer(&dvfs.policy, ALIOTH_GPU_HOT);
 	if (PE_parse_boot_argn("adreno_hot", &trip, sizeof(trip))) {
 		printf("alioth-dvfs: adreno_hot=%u %s\n", trip, alioth_gpu_policy_warmer(&dvfs.policy, trip) ? "taken" : "refused (60 to 80)");
+	}
+	/* Boot-arg adreno_boost=MS in K40 load mode requests the safe ceiling for 1..500 ms on physical DOWN
+	 * or the first two backboardd submissions less than 12 ms apart. Default 0. Thermal cuts take priority. */
+	bzero(&boost, sizeof(boost));
+	uint32_t duration = 0;
+	if (mode == ALIOTH_GPU_LOAD && PE_parse_boot_argn("adreno_boost", &duration, sizeof(duration)) && duration) {
+		if (duration <= 500) boost.duration_us = duration * 1000;
+		printf("alioth-boost: %s ms=%u max=%u pair_us=12000\n",
+		    boost.duration_us ? "armed" : "refused", duration, cap);
 	}
 	dvfs.touch_enabled = mode == ALIOTH_GPU_LOAD && alioth_runtime_touch_requested();
 	alioth_frame_enabled = mode == ALIOTH_GPU_LOAD && gpu_exact && alioth_runtime_frame_requested();
@@ -572,7 +606,10 @@ rest_policy_resume(void)
 	dvfs.fence = dvfs.completed = gpu_fence;
 	dvfs.ticks = dvfs_ticks;
 	dvfs.report = dvfs.touch_at = 0;
+	if (boost.duration_us) dvfs.touch_cutoff = mach_absolute_time();
 	dvfs.touch_cutoff = mach_absolute_time();
+	boost.last_submit = boost.start = 0;
+	boost.pending = boost.fast = false;
 	bzero(frame_jobs, sizeof(frame_jobs));
 	frame_peak_us = frame_latest_slow_us = 0;
 	frame_seen_ms = frame_latest_slow_ms = 0;
@@ -662,6 +699,10 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 		if (dvfs.touch_at <= dvfs.touch_cutoff) dvfs.touch_at = 0;
 		touched = dvfs_recent(dvfs.touch_at, mach_absolute_time());
 	}
+	if (boost.start) {
+		if (boost_active(now_us())) touched = true;
+		else if (!boost.pending) boost.start = 0;
+	}
 	unsigned peak = 0, hz = alioth_frame_hz();
 	if (alioth_frame_enabled) {
 		/* Completion collection may cross a millisecond boundary. Keep
@@ -735,6 +776,78 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 	dvfs.tested = true;
 	if (!dvfs_vote(target, false)) dvfs_lock_floor("vote or counter", dvfs.published, true);
 	lck_mtx_unlock(&measure_lock);
+}
+
+/* Called under gGPULock before posting a compositor job or by the
+ * independent deferred call. Preserve the original start across retries.
+ * If the periodic sample just ran, wait for a distinct millisecond.
+ * A busy ring must still prove progress before any promotion. */
+bool
+hakios_alioth_gpu_boost_tick(void)
+{
+	if (!boost.duration_us || rest_policy_prepared || dvfs_blocked || dvfs.policy.locked ||
+	    !dvfs.sampled || !gpu_fence || !dvfs_live()) return false;
+	uint64_t down = hakios_alioth_down_at();
+	uint64_t now = now_us();
+	if (down && down > dvfs.touch_cutoff && down > boost.down) {
+		uint64_t ns;
+		absolutetime_to_nanoseconds(down, &ns);
+		uint64_t at = ns / NSEC_PER_USEC;
+		if (at <= now) {
+			boost.down = down;
+			boost.downs++;
+			if (at >= boost.start) {
+				boost.start = at;
+				boost.finger = boost.pending = true;
+			}
+		}
+	}
+	if (!boost.pending) return false;
+	unsigned from = dvfs.confirmed;
+	uint64_t ms = now / 1000;
+	bool active = boost_active(now);
+	if (active && ms > dvfs.at && from < dvfs.policy.ceiling) {
+		int32_t pair[2];
+		unsigned valid = hakios_alioth_gpu_tenths(pair);
+		dvfs_tick(ms, valid, pair, false);
+	}
+	now = now_us();
+	uint64_t age = now - boost.start;
+	if (active && age < 7000 && age < boost.duration_us && dvfs.confirmed < dvfs.policy.ceiling &&
+	    !dvfs.policy.locked && !dvfs_blocked && dvfs_live()) return true;
+	boost.pending = false;
+	bool reached = active && dvfs.confirmed == dvfs.policy.max_level && !dvfs.policy.locked && !dvfs_blocked;
+	if (!reached) boost.blocked++;
+	else if (age > 8000) boost.late++;
+	if (!boost.report || now - boost.report >= 1000000) {
+		printf("alioth-boost: %s at=%llu age_us=%llu row=%u->%u hz=%u cap=%u thermal=%u down=%u pair=%u blocked=%u late=%u\n",
+		    boost.finger ? "down" : "pair", boost.start, age, from, dvfs.confirmed, dvfs.measured,
+		    dvfs.policy.ceiling, hakios_thermal_step(NULL), boost.downs, boost.pairs, boost.blocked, boost.late);
+		boost.report = now;
+	}
+	if (!active) boost.start = 0;
+	return false;
+}
+
+static bool
+alioth_boost_submit(void)
+{
+	if (!boost.duration_us || dvfs.policy.locked || !dvfs_live()) return true;
+	/* Called after the live, room and health checks. No other process
+	 * contributes to this interval. A failed vote cannot re-arm. */
+	uint64_t now = now_us();
+	bool fast = boost.last_submit && now - boost.last_submit < 12000;
+	if (fast && !boost.fast) {
+		boost.start = now;
+		boost.finger = false;
+		boost.pending = true;
+		boost.pairs++;
+	}
+	if (hakios_alioth_gpu_boost_tick()) hakios_alioth_wake_boost();
+	if (dvfs_blocked || !dvfs_live()) return false;
+	boost.fast = fast;
+	boost.last_submit = now;
+	return true;
 }
 
 /* gpu_times() has already collected any recent completions. Reuse

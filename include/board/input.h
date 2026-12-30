@@ -60,6 +60,9 @@ struct hakios_hid_record {
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 /* Absolute time of the last active alioth panel sample. Zero until the first one. */
 uint64_t hakios_alioth_touch_at(void);
+uint64_t hakios_alioth_down_at(void);
+void hakios_alioth_wake_boost(void);
+uint32_t hakios_thermal_step(uint32_t *of);
 void hakios_drivers_init(void);         /* every driver started, in order: bsd_init() calls it (bsd/dev/board/drivers.c) */
 void hakios_input_init(void);          /* /dev/hakios-touch */
 void hakios_hid_init(void);            /* /dev/hakios-hid */
@@ -170,6 +173,9 @@ bool hakios_gpu_ready(void);
 bool hakios_alioth_gpu_guard_requested(void);
 bool hakios_gpu_timer_requested(void);
 unsigned hakios_alioth_gpu_guard_tick(void);
+bool hakios_alioth_gpu_boost_enabled(void);
+bool hakios_alioth_gpu_boost_tick(void);
+void hakios_alioth_set_down_wake(void (*wake)(void));
 bool hakios_gpu_parameter(uint32_t which, uint64_t *value);
 uint64_t hakios_gpu_address(uint64_t size);
 void hakios_gpu_address_free(uint64_t address, uint64_t size);
