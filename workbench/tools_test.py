@@ -8,11 +8,14 @@ import io
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'boot/opencore'))
+from Library import OcConfigurationLib, OcRamDiskLib  # noqa: E402
 
 
 def tool(name):
@@ -358,7 +361,8 @@ class Repository(unittest.TestCase):
 
     def test_every_defconfig_reads_and_names_arguments_that_are_read(self):
         # arch/arm64/configs: each defconfig gives a line of arguments, its includes found, and each argument is one
-        # the kernel reads (Documentation/boot-args.md), or the loader or Darwin's side of ours does (its sources say "NAME=")
+        # the kernel reads (Documentation/boot-args.md), the loader or Darwin reads (its sources say "NAME="),
+        # or OpenCore reads when sizing the picker. Exercise its parser so a default or comment cannot count as a read.
         defconfig = tool('defconfig')
         documented = set(re.findall(r'(?m)^\| `([^`]+)` \|', (ROOT / 'Documentation/boot-args.md').read_text()))
         darwin_side = '\n'.join(p.read_text(errors='replace') for d in ('components', 'userland/userland/src', 'darwin', 'arch/arm64/boot/src', 'graphics/arcturus/runtime')
@@ -373,8 +377,16 @@ class Repository(unittest.TestCase):
                 # (XNU's own: the console on the screen, how many cores it starts; and launchd's: its jobs' cache without AMFI's word)
                 if name in ('-v', 'cpus', 'launchd_unsecure_cache'):
                     continue
-                self.assertTrue(name in documented or f'{name}=' in darwin_side,
+                self.assertTrue(name in documented or f'{name}=' in darwin_side or
+                                OcConfigurationLib.console_scale([argument]) != OcConfigurationLib.console_scale([]),
                                 f'{path.name}: {name} is read by nothing here')
+
+    def test_opencore_sizes_the_picker_from_the_qualcomm_defconfig(self):
+        args = list(tool('defconfig').arguments('qcom_generic').values())
+        scale = OcConfigurationLib.console_scale
+        self.assertEqual(OcRamDiskLib.screen_of(1080, 2400, scale(args)), (67, 75))
+        self.assertEqual(OcRamDiskLib.screen_of(1080, 2400, scale(['console_scale=1'])), (135, 150))
+        self.assertEqual(scale(['unknown_scale=2']), scale([]))
 
     def test_this_repository_passes_both(self):
         for name, arguments in (('check-links', []), ('components', ['check']), ('translations', ['--check'])):
