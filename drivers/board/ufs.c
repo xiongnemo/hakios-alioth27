@@ -240,7 +240,7 @@ static int ufs_var_busy_pid;
 static int ufs_write_part = -1;
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
 static const struct d27_map *ufs_dsu;
-static bool ufs_dsu_failed, ufs_dsu_barriers;
+static bool ufs_dsu_failed, ufs_dsu_barriers, ufs_push_ro;
 
 static int
 ufs_denied(const char *why)
@@ -604,6 +604,13 @@ ufs_dsu_init(void)
 	}
 	ufs_dsu = map;
 	ufs_dsu_barriers = barriers;
+	/* Boot argument ufs_push_ro=1 maps K40 DSU Data write sources read-only
+	 * so the pageout itself does not mark the pages modified. Default off. */
+	uint32_t ro = 0;
+	ufs_push_ro = PE_parse_boot_argn("ufs_push_ro", &ro, sizeof(ro)) && ro == 1;
+	if (ufs_push_ro) {
+		printf("ufs: Data pageout uses read-only source mappings\n");
+	}
 	ufs_write_part = part;
 	return true;
 }
@@ -1042,8 +1049,14 @@ ufs_var_strategy(buf_t bp)
 	 * the UPL's pages were freed while the first still had them mapped: pmap_assert_free. buf_map_range() waits for
 	 * the UPL's mapping to be free instead.)
 	 */
-	if ((error = buf_map_range(bp, &mapped)) == 0) {
-		error = ufs_var_io(!(buf_flags(bp) & B_READ), offset, (uint8_t *)mapped, len);
+	/* ARM pmap marks a writable kernel alias modified at insertion. A
+	 * pageout has already sampled that bit and must preserve any new
+	 * modification until the next push. Even a partial block write
+	 * only reads these bytes. Page-in still needs a writable alias. */
+	bool write = !(buf_flags(bp) & B_READ);
+	error = write && ufs_push_ro ? buf_map_range_with_prot(bp, &mapped, VM_PROT_READ) : buf_map_range(bp, &mapped);
+	if (!error) {
+		error = ufs_var_io(write, offset, (uint8_t *)mapped, len);
 		buf_unmap_range(bp);
 	}
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));

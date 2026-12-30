@@ -10,6 +10,7 @@
  *   ufs_driver_test SCENARIO      one scenario a process: the driver keeps its state in statics
  */
 #include <unistd.h>
+#include <sys/mman.h>
 
 #include "fakekernel.h"
 
@@ -36,9 +37,47 @@ ufs_test_log(const char *format, ...)
 #pragma GCC diagnostic ignored "-Wformat"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wunused-variable"
+/* Model the ARM kernel alias, independently of whether the driver ever
+ * stores to it. pmap_enter sets PP_ATTR_MODIFIED for a writable alias.
+ * Use a real read-only host mapping to catch writes through a read alias. */
+#define VM_PROT_READ PROT_READ
+#define VM_PROT_DEFAULT (PROT_READ | PROT_WRITE)
+static struct {
+	void *page;
+	int prot, fail;
+	unsigned maps, unmaps;
+	bool modified, concurrent_store;
+} upl;
+
+static int
+buf_map_range_with_prot(buf_t bp, caddr_t *p, int prot)
+{
+	if (upl.page && bp->data == upl.page) {
+		upl.maps++;
+		upl.prot = prot;
+		if (upl.fail) return upl.fail;
+		if (mprotect(upl.page, 16384, prot)) abort();
+		if (prot & PROT_WRITE) upl.modified = true;
+	}
+	return buf_map(bp, p);
+}
+
+static int
+buf_unmap_range(buf_t bp)
+{
+	if (upl.page && bp->data == upl.page) {
+		if (mprotect(upl.page, 16384, VM_PROT_DEFAULT)) abort();
+		upl.unmaps++;
+		if (upl.concurrent_store) {
+			((unsigned char *)upl.page)[0] ^= 0x3a;
+			upl.modified = true;
+		}
+	}
+	return buf_unmap(bp);
+}
+
 #define printf ufs_test_log
-#define buf_map_range buf_map
-#define buf_unmap_range buf_unmap
+#define buf_map_range(bp, p) buf_map_range_with_prot(bp, p, VM_PROT_DEFAULT)
 #include "board/board.c"
 #include "board/ufs.c"
 #undef printf                           /* (the driver's is its own: what the test prints is the test's) */
@@ -1095,20 +1134,86 @@ a_request_that_waits(void)
 	    sizeof(data)) && ufs_async == 0, "served at once, not queued");
 }
 
+static int
+push_page(bool *dirty, unsigned size)
+{
+	if (!*dirty && !upl.modified) return 0;
+	/* UPL_COPYOUT_FROM samples and clears the prior hardware change.
+	 * An abort preserves the software dirty bit. Successful completion
+	 * leaves any modification made during I/O for the next push. */
+	*dirty = true;
+	upl.modified = false;
+	struct buf b = { .dev = makedev(ufs_bmajor, UFS_VAR_MINOR), .blkno = 6,
+		.data = upl.page, .count = size };
+	ufs_serve(&b);
+	CHECK(b.done && b.resid == (b.error ? b.count : 0), "write completion");
+	if (!b.error) *dirty = false;
+	return b.error;
+}
+
+static void
+data_pageout(bool ro)
+{
+	bool dirty = true;
+	unsigned before = writes_asked;
+	upl.page = mmap(NULL, 16384, VM_PROT_DEFAULT, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	if (upl.page == MAP_FAILED) abort();
+	memset(upl.page, 0xd1, 16384);
+	for (unsigned i = 0; i < 13; ++i) {
+		CHECK(!push_page(&dirty, 16384), "push %u", i);
+	}
+	CHECK(upl.prot == (ro ? VM_PROT_READ : VM_PROT_DEFAULT), "write protection %d", upl.prot);
+	CHECK(writes_asked == before + (ro ? 1 : 13), "idle pushes issued %u writes", writes_asked - before);
+	CHECK(upl.maps == upl.unmaps && upl.maps == (ro ? 1u : 13u), "balanced aliases");
+	CHECK(logged("Data pageout uses read-only source mappings") == ro, "mode announced");
+	if (ro) {
+		upl.concurrent_store = true;
+		upl.modified = true;
+		CHECK(!push_page(&dirty, 16384) && upl.modified, "new write while I/O completes");
+		upl.concurrent_store = false;
+		CHECK(!push_page(&dirty, 16384) && !upl.modified, "next push sees new write");
+		CHECK(writes_asked == before + 3 && written(SUPER, 6) && written(SUPER, 6)[0] == (0xd1 ^ 0x3a),
+		    "updated byte made it to the disk");
+		unsigned unmaps = upl.unmaps;
+		dirty = true;
+		upl.fail = ENOMEM;
+		CHECK(push_page(&dirty, 16384) == ENOMEM && dirty && upl.unmaps == unmaps &&
+		    writes_asked == before + 3, "mapping failure must leave a retry, no writable fallback");
+		upl.fail = 0;
+		memset(upl.page, 0xa3, 512);
+		CHECK(!push_page(&dirty, 512) && !dirty && upl.prot == VM_PROT_READ &&
+		    written(SUPER, 6) && written(SUPER, 6)[511] == 0xa3 && written(SUPER, 6)[512] == 0xd1,
+		    "partial last block reads its source and preserves the tail");
+		struct buf b = { .flags = B_READ, .dev = makedev(ufs_bmajor, UFS_VAR_MINOR),
+			.blkno = 6, .data = upl.page, .count = 16384 };
+		memset(upl.page, 0, 16384);
+		ufs_serve(&b);
+		CHECK(b.done && !b.error && !b.resid && upl.prot == VM_PROT_DEFAULT &&
+		    ((unsigned char *)upl.page)[0] == 0xa3 && ((unsigned char *)upl.page)[16383] == 0xd1,
+		    "page-in has a writable destination");
+		CHECK(upl.maps == upl.unmaps + 1, "only the failed map is not unmapped");
+	}
+	if (munmap(upl.page, 16384)) abort();
+	upl.page = NULL;
+}
+
 static void
 dsu_data_disk(void)
 {
 	const char *which = getenv("UFS_CASE");
 	unsigned k = which ? (unsigned)atoi(which) : 0;
 	static uint8_t data[8192], back[8192];
-	loader(k == 7 ? "dsu_data=userdata_gsi" : k == 8 ? "dsu_data=darwin27data_gsi ufs_write=1" :
+	loader(k == 21 ? "dsu_data=darwin27data_gsi ufs_push_ro=1" :
+	    k == 22 ? "dsu_data=darwin27data_gsi ufs_push_ro=0" :
+	    k == 23 ? "dsu_data=darwin27data_gsi ufs_push_ro=1 dsu_verify=0" :
+	    k == 7 ? "dsu_data=userdata_gsi" : k == 8 ? "dsu_data=darwin27data_gsi ufs_write=1" :
 	    k == 19 ? "dsu_data=darwin27data_gsi dsu_verify=1" :
 	    k >= 11 && k != 16 ? "dsu_data=darwin27data_gsi dsu_verify=0" : "dsu_data=darwin27data_gsi");
 	board = "alioth";
 	data_mode = true;
 	page->buffer_size = D27_TRANSFER;
 	page->write_part_plus_one = page->write_first = 0;
-	barrier_mode = k >= 12;
+	barrier_mode = (k >= 12 && k <= 20) || k == 23;
 	partition(SUPER, D27_DATA_NAME, 4096, 65536, 0,
 	    D27_PART_FLAG | (barrier_mode ? D27_BARRIER_FLAG : 0) | (k == 17 ? 32 : 0));
 	page->part[SUPER].unit = 0xffff;
@@ -1126,7 +1231,7 @@ dsu_data_disk(void)
 	if (k >= 13 && k <= 15) offer.vol[D27_VAR].span[0].start = 100 * (k - 12);
 	page->part[SUPER].reserved = crc32(0, &offer, sizeof(offer)) ^ (k == 6);
 	hakios_ufs_init();
-	if (k && k != 11 && k != 12 && k != 18 && k != 20) {
+	if (k && k < 21 && k != 11 && k != 12 && k != 18 && k != 20) {
 		CHECK(ufs_write_part == -1 && !ufs_dsu_explicit_flush(makedev(ufs_bmajor, UFS_VAR_MINOR)) && !writes_asked && logged("storage refused"),
 		    "rejected %u: %s", k, log_text);
 		return;
@@ -1158,6 +1263,10 @@ dsu_data_disk(void)
 		.data = data, .count = sizeof(data) };
 	ufs_var_strategy(&request);
 	CHECK(request.done && request.error && writes_asked == 2, "never clip a write");
+	if (k >= 21) {
+		data_pageout(k != 22);
+		return;
+	}
 	if (k == 18 || k == 20) {
 		answer_status = -1;
 		list_in = k == 20;
@@ -1178,7 +1287,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); unsigned cases; } scenarios[] = {
-		{ "dsu_data_disk", dsu_data_disk, 21 },
+		{ "dsu_data_disk", dsu_data_disk, 24 },
 		{ "partitions_listed", partitions_listed, 1 }, { "reads_any_alignment", reads_any_alignment, 1 },
 		{ "read_only_by_default", read_only_by_default, 1 }, { "writes_only_past_the_build", writes_only_past_the_build, 1 },
 		{ "long_write", long_write, 1 }, { "writer_claims_first", writer_claims_first, 1 },
