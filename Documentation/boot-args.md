@@ -712,7 +712,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | `apfs_coalesce` | apfs_coalesce=1: order deferred metadata by block before the first flush. |
 | `apfs_commit_ms` | apfs_commit_ms=1000..10000 bounds dirty age. |
 | `apfs_group_us` | apfs_group_us=1..2000 shares one commit among synchronous callers. |
-| `apfs_push_log` | apfs_push_log=1: what one file's push wrote, and what a second push right after it wrote again: pages that are dirty once more at once, or never became clean. |
+| `apfs_push_log` | apfs_push_log=1 records vnode walk times, requests a second sync for files that issued writes, and reports their names and repeat bytes at shutdown (default off). |
 
 ### `bsd/miscfs/apfs/apfs_vfsops.c`
 

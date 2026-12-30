@@ -32,7 +32,7 @@ T:	workbench/sparse_driver_test.c
 T:	workbench/ramfs_ledger_test.c
 T:	workbench/ramfs_guard_test.py
 F:	workbench/ramfs_guard_host.c
-K:	ramfs_guard=, apfs_coalesce=, apfs_group_us=, apfs_commit_ms=
+K:	ramfs_guard=, apfs_coalesce=, apfs_group_us=, apfs_commit_ms=, apfs_push_log=
 D:	Documentation/ram-budget.md
 
 AUDIO

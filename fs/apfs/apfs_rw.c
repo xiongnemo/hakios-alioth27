@@ -97,6 +97,13 @@ struct rw_group {
 	bool busy;
 };
 
+/* Counters only. Neither a clean push nor a stable counter permits
+ * skipping the next UBC check (shared mappings can change meanwhile). */
+struct rw_walk {
+	uint64_t scans, visits, files, active, errors, first, again;
+	uint64_t ticks, sync_ticks, quiet_ticks, pid1, pid1_bytes;
+};
+
 struct apfs_rwmount {
 	mount_t              rm_mp;
 	vnode_t              rm_devvp;
@@ -130,7 +137,8 @@ struct apfs_rwmount {
 	uint64_t             rm_meta_bytes, rm_file_writes, rm_file_bytes;
 	/* (apfs_push_log=1) what the files' pages pushed before a commit came to, for the files with the most */
 	bool                 rm_push_log;
-	uint64_t             rm_down_bytes, rm_down_writes;
+	uint64_t             rm_down_bytes, rm_down_writes, rm_pageout_busy;
+	struct rw_walk       rm_walk;          /* under rm_wake */
 	struct apfs_rwpushed {
 		uint64_t     id, bytes, again, times, size;
 		bool         mapped, writable;
@@ -160,6 +168,7 @@ struct apfs_rwnode {
 	struct apfs_rwnode  *n_next;            /* the hash chain */
 	struct apfs_rwmount *n_mount;
 	uint64_t             n_id;
+	uint64_t             n_down_bytes;     /* strategy writes issued for this vnode during tracing */
 	enum vtype           n_type;
 	vnode_t              n_vp;
 	uint32_t             n_vid;
@@ -428,7 +437,7 @@ rw_changed(struct apfs_rwmount *rm, int error, const char *what)
 }
 
 static int rw_commit(struct apfs_rwmount *rm, bool push);
-static int rw_push_cb(vnode_t vp, void *arg);
+static void rw_push_all(struct apfs_rwmount *rm);
 
 /* A page push can follow a timer commit, or overwrite allocated blocks
  * through a cached mapping. No dirty metadata need remain. The DSU loader
@@ -490,7 +499,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	int error;
 
 	if (push) {
-		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, rm);
+		rw_push_all(rm);
 	}
 	lck_mtx_lock(&rm->rm_cmtx);
 	rw_lock(rm);
@@ -642,10 +651,9 @@ rw_sync_pages(struct apfs_rwmount *rm, vnode_t vp)
 	return error;
 }
 
-/* Every file's dirty pages to the device: what the extents committed next say is there, is (no lock held) */
 /*
- * apfs_push_log=1: what one file's push wrote, and what a second push right after it wrote again: pages that are dirty
- * once more at once, or never became clean. The files with the most are kept, by name and number; said at the end of a run.
+ * apfs_push_log=1 counts file writes issued during the first and immediate repeat push, plus vnode walk times.
+ * Other writers on the same vnode can contribute. Keep the busiest files for the end of the run.
  */
 static void
 rw_push_note(struct apfs_rwmount *rm, vnode_t vp, uint64_t bytes, uint64_t again)
@@ -688,17 +696,45 @@ rw_push_note(struct apfs_rwmount *rm, vnode_t vp, uint64_t bytes, uint64_t again
 	lck_mtx_unlock(&rm->rm_wake);
 }
 
+static uint64_t
+rw_tick_us(uint64_t ticks)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return ns / 1000;
+}
+
+static void
+rw_walk_say(struct apfs_rwmount *rm, const struct rw_walk *w)
+{
+	printf("apfs-rw: walk scans=%llu visits=%llu files=%llu active=%llu first_KiB=%llu again_KiB=%llu "
+	    "walk_us=%llu sync_us=%llu quiet_us=%llu pid1=%llu pid1_KiB=%llu errors=%llu busy=%llu\n",
+	    (unsigned long long)w->scans, (unsigned long long)w->visits, (unsigned long long)w->files,
+	    (unsigned long long)w->active, (unsigned long long)w->first / 1024, (unsigned long long)w->again / 1024,
+	    (unsigned long long)rw_tick_us(w->ticks), (unsigned long long)rw_tick_us(w->sync_ticks),
+	    (unsigned long long)rw_tick_us(w->quiet_ticks), (unsigned long long)w->pid1,
+	    (unsigned long long)w->pid1_bytes / 1024, (unsigned long long)w->errors,
+	    (unsigned long long)os_atomic_load(&rm->rm_pageout_busy, relaxed));
+}
+
 static void
 rw_push_say(struct apfs_rwmount *rm)
 {
 	if (!rm->rm_push_log) {
 		return;
 	}
-	printf("apfs-rw: push: %llu writes, %llu KB of files in all\n", (unsigned long long)rm->rm_down_writes,
-	    (unsigned long long)rm->rm_down_bytes / 1024);
+	lck_mtx_lock(&rm->rm_wake);
+	struct rw_walk totals = rm->rm_walk;
+	lck_mtx_unlock(&rm->rm_wake);
+	rw_walk_say(rm, &totals);
+	printf("apfs-rw: push: %llu writes, %llu KB of files in all\n",
+	    (unsigned long long)os_atomic_load(&rm->rm_down_writes, relaxed),
+	    (unsigned long long)os_atomic_load(&rm->rm_down_bytes, relaxed) / 1024);
 	for (size_t i = 0; i < sizeof(rm->rm_pushed) / sizeof(rm->rm_pushed[0]); i++) {
-		struct apfs_rwpushed *p = &rm->rm_pushed[i];
-
+		lck_mtx_lock(&rm->rm_wake);
+		struct apfs_rwpushed copy = rm->rm_pushed[i], *p = &copy;
+		lck_mtx_unlock(&rm->rm_wake);
 		if (p->id != 0) {
 			printf("apfs-rw: push: %8llu KB in %llu pushes, %llu KB again at once, file of %llu KB%s%s %s [%llu]\n",
 			    (unsigned long long)p->bytes / 1024, (unsigned long long)p->times, (unsigned long long)p->again / 1024,
@@ -711,23 +747,84 @@ rw_push_say(struct apfs_rwmount *rm)
 static int
 rw_push_cb(vnode_t vp, void *arg)
 {
-	struct apfs_rwmount *rm = arg;
+	struct rw_walk *w = arg;
 
-	if (vnode_isreg(vp) && ubc_getsize(vp) != 0) {
-		uint64_t before = rm != NULL && rm->rm_push_log ? os_atomic_load(&rm->rm_down_bytes, relaxed) : 0;
-
+	if (w) {
+		w->visits++;
+	}
+	if (!vnode_isreg(vp) || !ubc_getsize(vp)) {
+		return VNODE_RETURNED;
+	}
+	if (!w) {
 		(void)ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
-		if (rm != NULL && rm->rm_push_log) {
-			uint64_t after = os_atomic_load(&rm->rm_down_bytes, relaxed), then;
+		return VNODE_RETURNED;
+	}
 
-			if (after != before) {
-				(void)ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
-				then = os_atomic_load(&rm->rm_down_bytes, relaxed);
-				rw_push_note(rm, vp, after - before, then - after);
-			}
-		}
+	/* vnode_iterate holds an iocount. Use this node's counter, so
+	 * unrelated asynchronous writes cannot trigger a second push. */
+	struct apfs_rwnode *node = NODE(vp);
+	uint64_t before = os_atomic_load(&node->n_down_bytes, relaxed);
+	uint64_t t = mach_absolute_time();
+	int error = ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+	uint64_t elapsed = mach_absolute_time() - t;
+	uint64_t after = os_atomic_load(&node->n_down_bytes, relaxed);
+
+	w->files++;
+	w->errors += error != 0;
+	w->sync_ticks += elapsed;
+	if (after == before) {
+		w->quiet_ticks += elapsed;
+	} else {
+		t = mach_absolute_time();
+		error = ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_PUSHDIRTY | UBC_SYNC);
+		w->sync_ticks += mach_absolute_time() - t;
+		uint64_t again = os_atomic_load(&node->n_down_bytes, relaxed) - after;
+
+		w->active++;
+		w->errors += error != 0;
+		w->first += after - before;
+		w->again += again;
+		rw_push_note(node->n_mount, vp, after - before, again);
 	}
 	return VNODE_RETURNED;
+}
+
+static void
+rw_push_all(struct apfs_rwmount *rm)
+{
+	if (!rm->rm_push_log) {
+		(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, NULL);
+		return;
+	}
+	struct rw_walk w = {0}, totals;
+	uint64_t t = mach_absolute_time();
+
+	(void)vnode_iterate(rm->rm_mp, 0, rw_push_cb, &w);
+	/* Includes waiting for the mount iterator. Accumulate absolute ticks
+	 * before converting to us to retain short calls on clean vnodes. */
+	w.ticks = mach_absolute_time() - t;
+	bool init = proc_selfpid() == 1;
+	lck_mtx_lock(&rm->rm_wake);
+	struct rw_walk *sum = &rm->rm_walk;
+	sum->scans++;
+	sum->visits += w.visits;
+	sum->files += w.files;
+	sum->active += w.active;
+	sum->errors += w.errors;
+	sum->first += w.first;
+	sum->again += w.again;
+	sum->ticks += w.ticks;
+	sum->sync_ticks += w.sync_ticks;
+	sum->quiet_ticks += w.quiet_ticks;
+	if (init) {
+		sum->pid1++;
+		sum->pid1_bytes += w.first + w.again;
+	}
+	totals = *sum;
+	lck_mtx_unlock(&rm->rm_wake);
+	if (totals.scans == 1 || totals.scans % 16 == 0) {
+		rw_walk_say(rm, &totals);
+	}
 }
 
 static uint32_t
@@ -1954,6 +2051,7 @@ apfs_rw_strategy(struct vnop_strategy_args *ap)
 		os_atomic_add(&node->n_mount->rm_file_bytes, buf_count(ap->a_bp), relaxed);
 	}
 	if (node->n_mount->rm_push_log && !(buf_flags(ap->a_bp) & B_READ)) {
+		os_atomic_add(&node->n_down_bytes, buf_count(ap->a_bp), relaxed);
 		os_atomic_inc(&node->n_mount->rm_down_writes, relaxed);
 		os_atomic_add(&node->n_mount->rm_down_bytes, buf_count(ap->a_bp), relaxed);
 	}
@@ -2006,6 +2104,9 @@ apfs_rw_pageout(struct vnop_pageout_args *ap)
 		end = (uint64_t)MIN((off_t)(ap->a_f_offset + ap->a_size), filesize);
 		end = (end + bs - 1) / bs;
 		if (!lck_rw_try_lock(&rm->rm_lock, LCK_RW_TYPE_EXCLUSIVE)) {
+			if (rm->rm_push_log) {
+				os_atomic_inc(&rm->rm_pageout_busy, relaxed);
+			}
 			if (!(ap->a_flags & UPL_NOCOMMIT)) {
 				ubc_upl_abort_range(ap->a_pl, ap->a_pl_offset, (upl_size_t)ap->a_size, UPL_ABORT_FREE_ON_EMPTY);
 			}
@@ -2682,7 +2783,8 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	/* apfs_coalesce=1: order deferred metadata by block before the first flush. Off by default. */
 	int coalesce = 0;
 	rm->rm_coalesce = PE_parse_boot_argn("apfs_coalesce", &coalesce, sizeof(coalesce)) && coalesce == 1;
-	/* apfs_push_log=1: at the end of a run, the files whose pages were pushed the most before commits, by name (off by default) */
+	/* apfs_push_log=1 records vnode walk times, requests a second sync for files that issued writes,
+	 * and reports their names and repeat bytes at shutdown (default off). */
 	uint32_t push_log = 0;
 	rm->rm_push_log = PE_parse_boot_argn("apfs_push_log", &push_log, sizeof(push_log)) && push_log == 1;
 	/* apfs_group_us=1..2000 shares one commit among synchronous callers. Default 0 commits immediately. */

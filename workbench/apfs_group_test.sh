@@ -17,6 +17,8 @@ cat <<'C'
 #include <time.h>
 #define PRIBIO 0
 #define IO_SYNC 1
+#define os_atomic_inc(p,o) os_atomic_add(p,1,o)
+#define os_atomic_load(p,o) __atomic_load_n(p,__ATOMIC_RELAXED)
 #define os_atomic_add(p,n,o) __atomic_fetch_add(p,n,__ATOMIC_RELAXED)
 #define lck_mtx_lock pthread_mutex_lock
 #define lck_mtx_unlock pthread_mutex_unlock
@@ -34,13 +36,16 @@ echo '#define NSEC_PER_MSEC 1000000u'
 sed -n '/^#define APFS_RW_COMMIT_AGE_MS/p; /^rw_age_limit(/,/^}/p; /^rw_time_left(/,/^}/p' "$src" |
 	sed '/^rw_age_limit(/i static uint32_t
 	     /^rw_time_left(/i static uint64_t'
-sed -n '/^struct rw_group {/,/^};/p' "$src"
+sed -n '/^struct rw_group {/,/^};/p; /^struct rw_walk {/,/^};/p' "$src"
 cat <<'C'
 struct apfs_rwmount {
 	struct rw_group rm_group;
 	pthread_mutex_t rm_wake;
 	uint64_t rm_fsyncs;
-	bool rm_explicit_flush, rm_sample;
+	bool rm_explicit_flush, rm_sample, rm_push_log;
+	uint64_t rm_down_bytes, rm_down_writes, rm_pageout_busy;
+	struct rw_walk rm_walk;
+	int rm_mp;
 	uint64_t rm_meta_bytes, rm_file_bytes, rm_file_writes;
 	uint64_t rm_t_dwrite, rm_n_dwrite, rm_t_strategy, rm_n_strategy;
 	int rm_devvp;
@@ -122,12 +127,14 @@ sed -n '/^rw_clean_sync(/,/^}/p' "$src" | sed '/^rw_clean_sync(/i static int'
 grep -q 'error = rw_clean_sync(rm, error);' "$src"
 cat <<'C'
 #define B_READ 1
-#define NODE(v) (v)
-#define buf_vnode(bp) (&fixture_node)
+#define NODE(v) (&nodes[(v)])
+#define buf_vnode(bp) (target)
 #define buf_flags(bp) ((bp)->flags)
 #define buf_count(bp) ((bp)->len)
 #define __DECONST(t, p) ((t)(p))
-static struct apfs_rwnode { struct apfs_rwmount *n_mount; } fixture_node = { &m };
+static int target = 1;
+static struct apfs_rwnode { struct apfs_rwmount *n_mount; uint64_t n_down_bytes; }
+	nodes[4] = { [1] = { .n_mount = &m }, [2] = { .n_mount = &m } };
 struct buffer { unsigned flags, len; };
 struct vnop_strategy_args { struct buffer *a_bp; };
 static int buf_strategy(int dev, struct vnop_strategy_args *ap)
@@ -145,6 +152,80 @@ C
 sed -n '/^apfs_rw_strategy(/,/^}/p; /^rw_dev_write(/,/^}/p' "$src" |
 	sed '/^apfs_rw_strategy(\|^rw_dev_write(/i static int'
 cat <<'C'
+/* Run both passes through the real vnode callback and strategy. During
+ * the push of clean file 1, file 2 submits a write. The mount counter
+ * moves but the only second push must be for file 2. */
+enum { UBC_PUSHDIRTY = 1, UBC_SYNC = 2, VNODE_RETURNED = 3 };
+static unsigned probes[4], notes, traces;
+static bool redirty;
+static int pid;
+static int proc_selfpid(void) { return pid; }
+static int ubc_getsize(int vp) { return vp == 3 ? 0 : 16384; }
+static void rw_walk_say(struct apfs_rwmount *rm, const struct rw_walk *w)
+{
+	assert(rm == &m && w->scans);
+	traces++;
+}
+static void rw_push_note(struct apfs_rwmount *rm, int vp, uint64_t first, uint64_t again)
+{
+	assert(rm == &m && vp == 2 && first == 16384 && again == (redirty ? 4096 : 0));
+	notes++;
+}
+static int ubc_msync(int vp, int start, int end, void *resid, int flags)
+{
+	assert(vp && vp < 3 && !start && end == 16384 && !resid && flags == (UBC_PUSHDIRTY | UBC_SYNC));
+	now += 3;
+	unsigned n = ++probes[vp];
+	if (vp == 1 || n == 1 || redirty) {
+		struct buffer b = {0, vp == 1 ? 8192 : n == 1 ? 16384 : 4096};
+		struct vnop_strategy_args ap = {&b};
+		target = 2;
+		assert(!apfs_rw_strategy(&ap));
+	}
+	return vp == 1 && redirty ? EAGAIN : 0;
+}
+static int vnode_iterate(int mp, int flags, int (*cb)(int, void *), void *arg)
+{
+	assert(!mp && !flags);
+	probes[1] = probes[2] = 0;
+	for (int vp = 0; vp < 4; vp++) {
+		now++;
+		assert(cb(vp, arg) == VNODE_RETURNED);
+	}
+	return 0;
+}
+C
+sed -n '/^rw_push_cb(/,/^}/p; /^rw_push_all(/,/^}/p' "$src" |
+	sed '/^rw_push_cb(/i static int
+	     /^rw_push_all(/i static void'
+cat <<'C'
+static void check_walk(void)
+{
+	controlled = true;
+	m.rm_sample = false;
+	rw_push_all(&m);
+	assert(!m.rm_walk.scans && !m.rm_down_writes && !notes && !traces);
+	assert(probes[1] == 1 && probes[2] == 1);
+	m.rm_push_log = true;
+	pid = 1;
+	rw_push_all(&m);
+	struct rw_walk *w = &m.rm_walk;
+	assert(w->scans == 1 && w->visits == 4 && w->files == 2 && w->active == 1);
+	assert(probes[1] == 1 && probes[2] == 2 && notes == 1 && traces == 1);
+	assert(!w->errors && w->pid1 == 1 && w->pid1_bytes == 16384);
+	assert(w->ticks == 13 && w->sync_ticks == 9 && w->quiet_ticks == 3);
+	assert(!w->again && w->first == 16384 && m.rm_down_writes == 2 && m.rm_down_bytes == 24576);
+	assert(!nodes[1].n_down_bytes && nodes[2].n_down_bytes == 24576);
+	redirty = true;
+	pid = 0;
+	rw_push_all(&m);
+	assert(w->scans == 2 && w->active == 2 && w->errors == 1 && notes == 2);
+	assert(w->first == 32768 && w->again == 4096 && w->pid1 == 1 && w->pid1_bytes == 16384);
+	assert(!nodes[1].n_down_bytes && nodes[2].n_down_bytes == 53248);
+	for (unsigned i = 2; i < 16; ++i) rw_push_all(&m);
+	assert(w->scans == 16 && traces == 2);
+	controlled = false;
+}
 static void *caller(void *arg)
 {
 	unsigned n = (unsigned)(uintptr_t)arg;
@@ -231,6 +312,7 @@ int main(void)
 	assert(sync_ioctl(F_BARRIERFSYNC, 1) == EIO && io == 35);
 	m.rm_group.window_us = 1000;
 	assert(sync_ioctl(F_BARRIERFSYNC, 2) == EIO && io == 35);
+	check_walk();
 	waves(0);
 	waves(2);
 	puts("apfs_group_test: ok");
