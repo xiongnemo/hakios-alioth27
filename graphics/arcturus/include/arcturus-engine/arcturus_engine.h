@@ -831,6 +831,8 @@ void arcturus_engine_cb_set_gmem_prefix(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_cover(arcturus_engine_cb *cb, int on, int probe);
 void arcturus_engine_cb_log_cover(arcturus_engine_cb *cb, void (*emit)(const char *));
 void arcturus_engine_cb_set_gmem_split(arcturus_engine_cb *cb, int on);
+/* Independent two-colour, 30-tile trial. Replaces the 44-tile policy. */
+void arcturus_engine_cb_set_gmem_split30(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_gmem_single(arcturus_engine_cb *cb, int on);
 /* 1: a pass in tiles left open while passes that do not meet it are recorded, so that the next pass into the same
  * attachments joins it (CommandBuffer::setPassMerge) */

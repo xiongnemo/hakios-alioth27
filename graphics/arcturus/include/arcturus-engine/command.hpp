@@ -499,7 +499,10 @@ public:
     // Keep raster ordering from the first colour fetch through the end of a pass.
     void setGmemPrefix(bool on) { gmemPrefix_ = on; }
     void setGmemSingle(bool on) { gmemSingle_ = on; }
-    void setGmemSplit(bool on) { gmemSplit_ = on; }
+    void setGmemSplit(bool on, bool split30 = false) {
+        gmemSplit_ = on;
+        gmemSplit30_ = on && split30;
+    }
     // A pass in tiles stays open while passes that do not meet it are recorded, and takes the draws of the next pass into
     // the same attachments: one load and one store of the target where there were two. They run before it then, so none of
     // them may read or draw what it draws into, nor draw into what it read (CommandBuffer::meets); a copy, a dispatch, a
@@ -691,7 +694,7 @@ private:
     void noteShape(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vs);
     LateCover* noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base);
     bool gmemPrefix_ = false;
-    bool gmemSplit_ = false;
+    bool gmemSplit_ = false, gmemSplit30_ = false;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;
     ScrollStats scrollStats_;
     unsigned gridChanges_ = 0;

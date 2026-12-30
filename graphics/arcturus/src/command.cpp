@@ -906,6 +906,18 @@ void CommandBuffer::logPassClock(void (*emit)(const char*)) const {
             snprintf(line, sizeof(line), "pT: q=%u pass=%zu dual=%u ubwc=%u tail=%x load=%x store=%x x=%x!",
                      fence_, p, unsigned(x.dualRecorded), unsigned(x.rtCompressed), x.tail, x.tileLoad, x.tileStore, x.extra);
             emit(line);
+            // Export the existing local colour-zero links alongside the
+            // sampled clocks. A missing link cannot prove independence.
+            if (c.detail && c.rows.size() > 1) {
+                snprintf(line, sizeof(line), "frP: dep q=%u p=%zu prev=%u src=%llx ls=%u%u!",
+                         fence_, p, x.previous, (unsigned long long)x.sampled, x.load, x.store);
+                emit(line);
+            }
+            if (gmemSplit30_ && x.splitReason) {
+                snprintf(line, sizeof(line), "frP: split30 q=%u p=%zu why=%s last=%d cut=%u tiles=%u+%u!",
+                         fence_, p, x.splitReason, int(x.splitLast)-1, x.splitAt, x.splitFirst, x.splitRest);
+                emit(line);
+            }
         }
         if (!c.detail) continue;
         uint64_t sums[PassClock::Parts]{};

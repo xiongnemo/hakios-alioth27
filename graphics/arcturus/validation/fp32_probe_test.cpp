@@ -720,6 +720,22 @@ TEST(gmem_split_named_compositor_only) {
         CHECK(!hm_gmem_split_requested(0x06050002, "backboardd", s));
 }
 
+TEST(gmem_split30_is_independent_and_needs_native_automatic_routing) {
+    const auto selected = [](const char* s) { return hm_gmem_split30_requested(0x06050002, "backboardd", s); };
+    const char* on = "metal_gmem_split30=backboardd";
+    CHECK(selected(on));
+    CHECK(selected("metal_gmem_native=backboardd metal_gmem_split30=backboardd"));
+    CHECK(!hm_gmem_split_requested(0x06050002, "backboardd", on));
+    CHECK(!hm_gmem_split30_requested(0x06050002, "SpringBoard", on));
+    CHECK(!hm_gmem_split30_requested(0x06050003, "backboardd", on));
+    for (auto s : {"", "metal_gmem_split30", "metal_gmem_split30=0", "metal_gmem_split30=1",
+                   "metal_gmem_split30=backboardd metal_gmem_split30=backboardd",
+                   "metal_gmem_split30=backboardd metal_gmem_split=backboardd",
+                   "metal_gmem_split30=backboardd metal_gmem_single=backboardd",
+                   "metal_gmem_split30=backboardd metal_gmem_off=512",
+                   "metal_gmem_split30=backboardd metal_gmem_native=0"}) CHECK(!selected(s));
+}
+
 TEST(fragment_wave_default_covers_the_a650_with_an_explicit_opt_out) {
     const uint32_t a650 = 0x06050002u;
     CHECK_EQ(hm_fs_wave(a650, "", nullptr), 256u);

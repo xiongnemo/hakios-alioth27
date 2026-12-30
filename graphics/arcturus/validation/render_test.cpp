@@ -10861,14 +10861,15 @@ struct SplitRun {
     uint32_t tiles, loads, stores;
 };
 SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false, bool keep = false,
-                      unsigned n = 114, unsigned end = 9, bool masked = false, bool alias = false, bool rewrite = false) {
+                      unsigned n = 114, unsigned end = 9, bool masked = false, bool alias = false, bool rewrite = false,
+                      unsigned layout30 = 0) {
     constexpr unsigned W = 1080, H = 2400;
     auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
     auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
     RenderPass pass;
     pass.color0 = a.get();
     pass.more[0].texture = b.get();
-    pass.more[1].texture = c.get();
+    pass.more[1].texture = layout30 == 1 ? nullptr : c.get();
     pass.more[0].store = keep ? StoreAction::kStore : StoreAction::kDontCare;
     pass.more[1].store = StoreAction::kDontCare;
     pass.more[0].load = keep ? LoadAction::kLoad : LoadAction::kDontCare;
@@ -10880,12 +10881,15 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
     std::vector<uint8_t> ref(pixels, pixels + sz), mask(b->bytesPerRow()*H, 0x28);
     r.fake->setTestShadePair(pairRow);
     // The TQ transition was promoted out of a light eight-draw history.
-    if (bin) r.queue->noteDraws(render::tuneKeyOf(pass), 0, 8);
+    if (layout30 == 2) {
+        r.queue->noteTouched(render::tuneKeyOf(pass), 0, 3);
+        r.queue->noteRead(render::tuneKeyOf(pass), 0, 2);
+    } else if (bin) r.queue->noteDraws(render::tuneKeyOf(pass), 0, 8);
     const auto before = r.fake->stats();
     auto cb = r.queue->commandBuffer();
     cb->setProfile(true);
     cb->enableSubmitCost(2);
-    cb->setGmemSplit(on);
+    cb->setGmemSplit(on, layout30 != 0);
     cb->setCover(bin);
     cb->setGmemTuned(bin);
     cb->setGmemNative(true);
@@ -10910,7 +10914,9 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
         d.scissor = s;
         Bindings vs;
         if (alias && i + 1 == n) vs.buffers.push_back({b->buffer().get(), 0});
-        CHECK(cb->draw(write ? mrt : consume ? read : i >= end && i < end+85 ? fb : plain, pass, d, vs, {}));
+        // Twenty runs separated by a plain draw, 85 c0 fetches plus the early c1 read.
+        bool fetch = i >= end && (layout30 ? (i-end >= 100 || (i-end)%5 != 1) : i < end+85);
+        CHECK(cb->draw(write ? mrt : consume ? read : fetch ? fb : plain, pass, d, vs, {}));
         for (unsigned y = s.y; y < s.y + s.height; ++y) {
             auto* m = mask.data() + y * b->bytesPerRow() + 8*s.x;
             pairRow(ref.data() + y*a->bytesPerRow() + 4*s.x, write ? m : nullptr, consume ? m : nullptr, s.width);
@@ -10930,23 +10936,48 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
     CHECK_EQ(cb->logFrameMap([](const char* line) { lines += line; }, seen), n >= 60);
     if (!on) CHECK(lines.find("frP: split") == std::string::npos);
     if (alias) CHECK(lines.find("why=binding") != std::string::npos);
-    if (on && !late && !partial && !keep && !masked && !alias && n == 114 && end == 9) {
+    if (layout30 && on && n >= 96 && !alias) {
+        CHECK(lines.find(late ? "why=late last=57 cut=0 tiles=30+0" :
+                                "why=split last=8 cut=9 tiles=30+10") != std::string::npos);
+    }
+    if (!layout30 && on && !late && !partial && !keep && !masked && !alias && n == 114 && end == 9) {
         if (bin) CHECK(lines.find("changed=1") != std::string::npos);
         CHECK(lines.find("last=8 cut=9 tiles=44+10 gm=1/3+1/1!") != std::string::npos);
         CHECK_EQ(cb->counts().passes, 2u);
     }
-    if (late) CHECK(lines.find("last=57 cut=0 tiles=44+0 gm=1/1!") != std::string::npos);
+    if (!layout30 && late) CHECK(lines.find("last=57 cut=0 tiles=44+0 gm=1/1!") != std::string::npos);
     if (on && !alias && !masked && n == 114 && end == 9) {
         const auto& info = cb->counts();
         CHECK_EQ(info.splitProposed, 9u);
         CHECK_EQ(info.splitLast, late ? 58u : 9u);
         CHECK_EQ(info.splitAt, late ? 0u : 9u);
-        CHECK_EQ(info.splitFirst, partial ? 1u : 44u);
+        CHECK_EQ(info.splitFirst, partial ? 1u : layout30 ? 30u : 44u);
         CHECK_EQ(info.splitRest, late ? 0u : 10u);
     }
     return {cb->counts().tiles, after.tileLoads - before.tileLoads, after.tileStores - before.tileStores};
 }
 }
+
+// Replay a long screen with c1 last read on draw 8. Test both an absent
+// c2 and a bound c2 which the ordinary attachment planner did not allocate.
+TEST(gmem_split30_replays_only_the_colour_tail) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (unsigned layout : {1u, 2u}) {
+        auto run = [&](bool on, bool late, bool alias, unsigned n = 114) {
+            Rig r;
+            return splitPicture(r, on, late, true, false, false, n, 9, false, alias, false, layout);
+        };
+        CHECK_EQ(run(false, false, false).tiles, 30u);
+        const auto hit = run(true, false, false);
+        CHECK_EQ(hit.tiles, 40u);
+        CHECK_EQ(hit.loads, 40u);
+        CHECK_EQ(hit.stores, 70u);
+        CHECK_EQ(run(true, true, false).tiles, 30u);
+        CHECK_EQ(run(true, false, true).tiles, 30u);
+        CHECK_EQ(run(true, false, false, 91).tiles, 30u);
+    }
+}
+
 TEST(gmem_split_native_full_prefix_and_single_colour_suffix) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
     for (bool bin : {false, true}) for (bool on : {false, true}) {
@@ -11010,6 +11041,22 @@ TEST(gmem_split_retains_one_grid_for_ambiguous_targets) {
     render::GmemPlan plan;
     CHECK(render::gmemPlan(p, &plan, nullptr));
     CHECK(render::splitTarget(p, plan));
+    CHECK(!render::splitTarget(p, plan, true));
+    auto two = plan;
+    CHECK(render::gmemPlan(p, &two, nullptr, 3));
+    CHECK(!render::splitTarget(p, two));
+    CHECK(render::splitTarget(p, two, true));
+    two.dead = 4;
+    CHECK(render::splitTarget(p, two, true));
+    two.dead = 2;
+    CHECK(!render::splitTarget(p, two, true));
+    two.dead = 0;
+    auto incompatible = p;
+    incompatible.more[1].resolve = c.get();
+    CHECK(!render::splitTarget(incompatible, two, true));
+    incompatible = p;
+    incompatible.more[0].load = LoadAction::kClear;
+    CHECK(!render::splitTarget(incompatible, two, true));
     auto bad = [&](auto edit) {
         auto pass = p;
         auto g = plan;

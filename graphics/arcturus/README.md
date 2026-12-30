@@ -642,10 +642,11 @@ startup message alone gives no evidence of a route change.
 | `metal_cover` | `backboardd` | Prove overwrites and remove covered work |
 | `metal_cover_part` | on with cover | Drop a draw fully hidden by a later rectangle, even if the rectangle covers only part of the pass |
 | `metal_gmem_native` | `backboardd` | Reconsider full-screen passes with a light draw history |
-| `metal_gmem_split` | off | Set `metal_gmem_split=backboardd` to try a colour-zero tail after auxiliary outputs |
+| `metal_gmem_split` | off | Try a colour-zero tail on a 44-tile pass in backboardd |
+| `metal_gmem_split30` | off | Try the 30-tile variant in backboardd with native routing |
 
 Use `metal_cover=0 metal_gmem_native=0 metal_fs_wave=0` to restore the
-previous defaults. Leave `metal_gmem_split` absent for the control run.
+previous defaults. Omit both split options for the control run.
 To keep full-pass cover alone, use `metal_cover_part=0`. Part cannot
 activate cover. Look for `frP: cover startup active=1 part=1` and
 `metal-fs-wave: 256` to verify the defaults.
@@ -663,8 +664,8 @@ automatic GMEM selection. The older `metal_gmem_heavy=backboardd`
 overrides implicit native routing and excludes splitting. Explicitly
 requesting both screen routes disables both. Active `metal_merge`
 prevents splitting. Specify at most one of `metal_gmem_grid`,
-`metal_gmem_single`, `metal_gmem_scroll` and `metal_gmem_split`.
-Setting `metal_gmem_native=0` still allows an explicit split trial on
+`metal_gmem_single`, `metal_gmem_scroll`, `metal_gmem_split` and
+`metal_gmem_split30`. Setting `metal_gmem_native=0` still allows the 44-tile trial on
 passes that already use GMEM. Cover works independently.
 
 Native routing requires a 1080×2400 or padded 1088×2432 BGRA8Unorm colour
@@ -773,6 +774,20 @@ Compare the whole cost including stores and binning. A zero cut means
 the original grid ran. The split is vetoed for unproven bindings,
 untrimmed outputs, depth/stencil, clears, resolves, multisampling,
 visibility queries, device writes and partial or ambiguous layouts.
+
+For the two-colour variant set `metal_gmem_split30=backboardd` alone.
+Keep native routing active. The same cut checks apply to 30 tiles (576×160)
+with BGRA8 and RGBA16F, at least 96 draws and at least 80 fetching draws.
+A bound R32F third target must have no tile allocation and no draw using it.
+This variant uses the same bounded physical page checks as merge, even
+though merge stays off. A 114-draw hit replays 9 draws in 30 tiles and
+105 in 10. It preserves the colour-zero pitch and adds a store and reload.
+Measure both sections together. With `metal_pass_time` in a cost window,
+retain `frP:` as well as `pT:`. Check `frP: split30 startup active=1`
+and a matching fence with `why=split last=8 cut=9 tiles=30+10`.
+Detailed multi-pass samples also emit `frP: dep` with the same local
+colour-zero producer indices as the frame map. These links describe
+bindings only and cannot rule out aliased resources.
 
 The A650 compositor trial `metal_gmem_single=backboardd` is off by
 default. Use the automatic GMEM policy. The native policy can be on in

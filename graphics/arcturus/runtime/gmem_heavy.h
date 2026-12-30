@@ -187,7 +187,7 @@ hm_gmem_layout_requested(uint32_t chip, const char *name, const char *args, cons
 	size_t n;
 	if (chip != 0x06050002u || !name || strcmp(name, "backboardd")) return false;
 	bool selected = false;
-	const char *const trials[] = { "metal_gmem_single", "metal_gmem_grid", "metal_gmem_scroll", "metal_gmem_split" };
+	const char *const trials[] = { "metal_gmem_single", "metal_gmem_grid", "metal_gmem_scroll", "metal_gmem_split", "metal_gmem_split30" };
 	for (unsigned i = 0; i < sizeof(trials)/sizeof(*trials); ++i) {
 		if (!hm_device_option(args, trials[i], &v, &n)) return false;
 		if (trial && strcmp(trials[i], trial) == 0) {
@@ -210,6 +210,13 @@ static inline bool
 hm_gmem_split_requested(uint32_t chip, const char *name, const char *args)
 {
 	return hm_gmem_layout_requested(chip, name, args, "metal_gmem_split");
+}
+
+static inline bool
+hm_gmem_split30_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_gmem_screen_requested(chip, name, args, true) &&
+	       hm_gmem_layout_requested(chip, name, args, "metal_gmem_split30");
 }
 
 static inline bool

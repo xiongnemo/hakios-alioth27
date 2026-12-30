@@ -4137,8 +4137,8 @@ static const char* addressConflict(const Bo& x, uint32_t as, const Bo& y, uint32
         return p <= q ? q - p < n : p - q < m;
     };
     if (overlaps(x.gpuAddress(), x.size(), y.gpuAddress(), y.size())) return "iova";
-    // Only merge can follow a padding-only CPU overlap with a physical
-    // page check. Single-fetch and split keep the full allocation test.
+    // Only a caller proving physical separation can disregard CPU padding.
+    // The single-fetch and original 44-tile trials keep testing the full BO.
     const uintptr_t a = uintptr_t(x.cpu()), b = uintptr_t(y.cpu());
     const auto invalidCpu = [](uintptr_t p, const Bo& bo) {
         return p && (!bo.cpuSize() || bo.cpuSize() > bo.size() || bo.cpuSize() > UINTPTR_MAX - p);
@@ -4269,7 +4269,7 @@ static bool disjointRenderBindings(const RenderPass& pass, const Draw& d, const 
             const Bo& out = rt->buffer()->bo();
             const uint32_t surface = t ? t->surface() : 0;
             if (!stats) {
-                // Single-fetch and split never opt into merge's page queries.
+                // Single-fetch and the original 44-tile split do not request page proofs.
                 return (rt->surface() && in->bo().host()) ||
                     addressConflict(out, rt->surface(), in->bo(), surface) != nullptr;
             }
@@ -4337,13 +4337,22 @@ static bool singleFetchCandidate(const Program& program, const RenderPass& pass,
 // Only the native three-colour layout from the compositor. An auxiliary
 // colour with no store action still needs room for a real event store.
 // gmemPlan checked the pitches, extents and blit formats of all three.
-bool render::splitTarget(const RenderPass& pass, const GmemPlan& p) {
+bool render::splitTarget(const RenderPass& pass, const GmemPlan& p, bool split30) {
     if (!pass.color0 || pass.depth || pass.stencil || pass.resolve || pass.level || pass.slice ||
         pass.load != LoadAction::kLoad || pass.store != StoreAction::kStore ||
         pass.color0->format() != PixelFormat::kBGRA8Unorm || pass.color0->width() != 1080 ||
         pass.color0->height() != 2400 || pass.color0->buffer()->bo().host() ||
-        !pass.more[0].texture || !pass.more[1].texture || p.samples != 1 || p.unplanned || p.dead ||
-        p.binW != 576 || p.cols != 2 || p.rows != 22 || p.bpp[1] != 8 || p.bpp[2] != 4) return false;
+        !pass.more[0].texture || p.samples != 1 || p.binW != 576 || p.cols != 2 || p.bpp[1] != 8) return false;
+    if (split30) {
+        // A bound but unplanned R32 attachment is common. Require the same
+        // two allocated colours as a real two-target pass. Check actual uses
+        // of c2 separately, including writes the history would have discarded.
+        const auto* c2 = pass.more[1].texture;
+        if (p.rows != 15 || p.binH != 160 || p.bpp[0] != 4 ||
+            pass.more[0].texture->format() != PixelFormat::kRGBA16Float ||
+            (c2 && (c2->format() != PixelFormat::kR32Float || p.bpp[2] != 4)) ||
+            p.unplanned != (c2 ? 4u : 0u) || (p.dead & ~p.unplanned)) return false;
+    } else if (!pass.more[1].texture || p.unplanned || p.dead || p.rows != 22 || p.bpp[2] != 4) return false;
     for (unsigned i = 0; i < kMaxColorOutputs - 1; ++i) {
         const auto& a = pass.more[i];
         if (a.resolve || (a.texture && (i > 1 || a.level || a.slice || a.load == LoadAction::kClear))) return false;
@@ -4373,7 +4382,14 @@ void CommandBuffer::markSplit(const Program& program, const Draw& draw, uint32_t
         s.veto = "draw";
         return;
     }
-    if (!disjointRenderBindings(p.pass, draw, vs, fs)) {
+    if (gmemSplit30_ && (needs & ~3u)) {
+        s.watch = false;
+        s.veto = "third";
+        return;
+    }
+    // A scanout and host constants may be disjoint. Reuse the bounded
+    // physical-page proof and reject ambiguity, including target aliases.
+    if (!disjointRenderBindings(p.pass, draw, vs, fs, gmemSplit30_ ? &merge_ : nullptr)) {
         s.watch = false;
         s.veto = "binding";
         return;
@@ -5292,7 +5308,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             gmemMinDraws_ == 32 && gmemOff_ == (kGmemFetchWeight | kGmemNoStatics) &&
             !profileDraws_ && !open_->clears && options.dedupRegs && options.gmemLoad &&
             !options.gmemBinningStage && options.gmemTileWfi && options.fbReadBarrier && options.fbReadOrdered &&
-            options.tailCcuFlush && options.tailCacheFlush && render::splitTarget(pass, plan)) {
+            options.tailCcuFlush && options.tailCacheFlush && render::splitTarget(pass, plan, gmemSplit30_)) {
             open_->split.watch = true;
             open_->split.hints = queue_.splitHints(kind, ordinal);
             markSplit(program, d, needs, *vsb, *fsb);
@@ -6661,13 +6677,15 @@ void CommandBuffer::closePass(bool flushCache) {
         // a misprediction never discards a DontCare write in mid-encoder.
         const auto& s = open_->split;
         bool split = false;
+        const bool splitGrid = plan.tiles() == (gmemSplit30_ ? 30u : 44u);
+        const bool enoughFetch = !gmemSplit30_ || open_->fetches >= 80;
         auto first = plan, rest = plan;
         pm4::Stream restart;
         Piece next;
         if (s.watch && !open_->goesOn && !open_->missed && !open_->wroteSsbo && !open_->bufferStores &&
             !open_->clears && !resolving && !shaderResolve && !open_->pinned && !open_->parked &&
-            queue_.acceptSplit(open_->kind, open_->ordinal, open_->draws, s.last) &&
-            s.cut && s.last == s.cut && open_->draws - s.cut >= 40 && plan.tiles() == 44 &&
+            enoughFetch && queue_.acceptSplit(open_->kind, open_->ordinal, open_->draws, s.last) &&
+            s.cut && s.last == s.cut && open_->draws - s.cut >= 40 && splitGrid &&
             bodies.size() == 1 && s.words && s.words < w.size() && s.written == open_->written &&
             s.rest[0] <= s.rest[2] && s.rest[1] <= s.rest[3]) {
             // Same base and row pitch as every c0 fetch descriptor already
@@ -6714,12 +6732,12 @@ void CommandBuffer::closePass(bool flushCache) {
             counts_.splitFirst = start.tiles();
             counts_.splitRest = split ? rest.tiles() : 0;
         }
-        if (gmemSplit_ && cost_ && open_->tuneIdx < kMaxProfiled && open_->draws >= 96 && plan.tiles() == 44) {
+        if (gmemSplit_ && cost_ && open_->tuneIdx < kMaxProfiled && open_->draws >= 96 && splitGrid) {
             auto& m = cost_->passes[open_->tuneIdx];
             m.splitReason = split ? "split" : s.veto ? s.veto : !s.watch ? "layout" :
                 open_->goesOn || open_->missed || open_->wroteSsbo || open_->bufferStores ? "unsafe" :
                 s.cut && s.last != s.cut ? "late" : !s.last || s.last > 16 ? "shape" :
-                !s.cut ? "hint" : "history-or-plan";
+                !enoughFetch ? "fetch" : !s.cut ? "hint" : "history-or-plan";
             m.splitLast = counts_.splitLast;
             m.splitAt = counts_.splitAt;
             m.splitFirst = counts_.splitFirst;

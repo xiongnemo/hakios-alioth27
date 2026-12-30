@@ -3812,7 +3812,7 @@ static bool hm_merge_rename;
 static bool hm_merge_stamps;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_part, hm_cover_probe, hm_split_probe;
-static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single, hm_gmem_split;
+static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single, hm_gmem_split, hm_gmem_split30;
 
 static void
 hm_gmem_heavy_completed(unsigned peak, unsigned draws, unsigned fetches, unsigned tiles)
@@ -4732,6 +4732,7 @@ hm_device_policy(uint32_t chip)
 		if (hm_cover || hm_cover_probe) hm_print("frP: cover startup active=%u part=%u in %s\n", (unsigned)hm_cover, (unsigned)hm_cover_part, name);
 		hm_gmem_single = hm_gmem_single_requested(chip, name, args);
 		hm_gmem_split = hm_gmem_split_requested(chip, name, args);
+		hm_gmem_split30 = hm_gmem_split30_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
 		hm_poster = hm_poster_role_for(chip, name, args);
 		if (chip == 0x06050002u) {
@@ -4807,7 +4808,7 @@ hm_device_policy(uint32_t chip)
 		const char *mine = strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
 		hm_pass_merge = mine != NULL && strstr(mine, "metal_merge=") != NULL ? hm_metal_opt_in(chip, name, mine, "metal_merge") :
 		    hm_metal_opt_in(chip, name, args, "metal_merge");
-		hm_merge_stamps = hm_pass_merge && hm_vendor_way(chip, name, args, mine, "metal_merge_stamp");
+		hm_merge_stamps = (hm_pass_merge || hm_gmem_split30) && hm_vendor_way(chip, name, args, mine, "metal_merge_stamp");
 		hm_merge_rename = hm_pass_merge && hm_rename_requested(chip, name, mine ? mine : args);
 		if (hm_merge_rename) hm_print("metal-merge: private mask versions enabled for %s\n", name);
 		if (hm_pass_merge) hm_print("metal-merge: passes into the same attachments joined in %s\n", name);
@@ -9749,15 +9750,16 @@ hm_touch_lat_on(void)
 			});
 			if (active) arcturus_engine_cb_set_gmem_prefix(_cb, 1);
 		}
-		if (hm_gmem_split) {
+		if (hm_gmem_split || hm_gmem_split30) {
 			const bool active = !hm_pass_merge && bits == 0x04000200u &&
 			    hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportSplit;
 			dispatch_once(&reportSplit, ^{
-				hm_print("frP: split startup active=%u native=%u off=%#x merge=%u\n",
+				hm_print("frP: split%s startup active=%u native=%u off=%#x merge=%u\n", hm_gmem_split30 ? "30" : "",
 				    (unsigned)active, (unsigned)hm_gmem_native, bits, (unsigned)hm_pass_merge);
 			});
-			if (active) arcturus_engine_cb_set_gmem_split(_cb, 1);
+			if (active && hm_gmem_split30) arcturus_engine_cb_set_gmem_split30(_cb, 1);
+			else if (active) arcturus_engine_cb_set_gmem_split(_cb, 1);
 		}
 		if (hm_gmem_grid || hm_gmem_scroll || hm_gmem_single) {
 			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);

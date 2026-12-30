@@ -665,7 +665,7 @@ uint64_t tuneKeyOf(const RenderPass& pass);
 // write mask that lets something through
 uint32_t drawnAttachments(const Program& program, const RenderPass& pass);
 // The A650 split trial accepts only the original native 44-tile plan.
-bool splitTarget(const RenderPass& pass, const GmemPlan& plan);
+bool splitTarget(const RenderPass& pass, const GmemPlan& plan, bool split30 = false);
 // whether a draw may be replayed per tile: the replay runs its vertex stage once a tile and reads the targets' memory
 // as it was before the pass, so no stage that writes buffers (Program::ssboWrites), no visibility result, no texture over an attachment's
 // memory (a framebuffer fetch reads the attachment's bin in GMEM instead: encodeInPass)
