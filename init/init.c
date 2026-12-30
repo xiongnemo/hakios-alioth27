@@ -1582,9 +1582,8 @@ mount_writable(void)
 		} else if (count == 6 && f[0][0] == 'f') {
 			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image
 			 * -- to start with: on the volume kept on the flash, one that is there is what iOS made of it since */
-			if (var_is_apfs && stat(f[4], &st) == 0) {
-				files++;
-			} else if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
+			if ((!var_is_apfs || (lstat(f[4], &st) && errno == 2 /* ENOENT */)) &&
+			    !copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
 			    (int)parse_number(f[3], 10))) {
 				printf("  %s: %s\n", f[4], strerror(errno));
 			}
@@ -1849,8 +1848,165 @@ launchservices_for_this_image(void)
 	}
 }
 
+#define DASD_BUDGETS    "/private/var/mobile/Library/Preferences/com.apple.dasd.widgetRefreshBudgets.plist"
+
+/*
+ * An independent DSU boot starts with an empty Data volume. Remember the
+ * system that will make the first LaunchServices database before publishing
+ * the move marker. Never relabel an imported database or overwrite a stamp.
+ */
 static void
-restore_var(void)
+dsu_first_image(void)
+{
+	struct stat st;
+	char id[128];
+	int fd;
+
+	if (!lstat(LS_DAEMONS, &st) || errno != 2 /* ENOENT */ || !first_line(IMAGE_ID, id, sizeof(id))) {
+		return;
+	}
+	fd = open(IMAGE_ID_KEPT, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+	if (fd >= 0) {
+		size_t n = strlen(id);
+		int ok = write(fd, id, n) == (ssize_t)n && write(fd, "\n", 1) == 1;
+
+		close(fd);
+		printf("kept: first image recorded=%d\n", ok);
+	}
+}
+
+#define KEPT_LIBRARY "/private/var/mobile/Library"
+#define KEPT_CHRONO  KEPT_LIBRARY "/chronod"
+#define KEPT_BEFORE  KEPT_LIBRARY "/.hakios-chronod-before"
+#define KEPT_AFTER   KEPT_LIBRARY "/.hakios-chronod-after"
+#define KEPT_BB      KEPT_LIBRARY "/BulletinBoard/VersionedSectionInfo.plist"
+
+/* An experiment must be explicit and unambiguous, also with tab separators. */
+static int
+kept_option(const char *name)
+{
+	char args[1024];
+	size_t len = sizeof(args) - 1, n = strlen(name);
+	int value = 0, found = 0;
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) || len >= sizeof(args)) {
+		return 0;
+	}
+	args[len] = 0;
+	for (char *p = args; *p;) {
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		char *arg = p;
+		while (*p && *p != ' ' && *p != '\t') {
+			p++;
+		}
+		if (*p) {
+			*p++ = 0;
+		}
+		if (!strncmp(arg, name, n) && (arg[n] == '=' || !arg[n])) {
+			if (found++ || arg[n] != '=' || arg[n + 1] < '0' || arg[n + 1] > '2' || arg[n + 2]) {
+				return 0;
+			}
+			value = arg[n + 1] - '0';
+		}
+	}
+	return value;
+}
+
+/* Only inode, size and mtime, never a notification, decision or timeline. */
+static void
+kept_trace(const char *phase)
+{
+	static const char *const paths[] = { KEPT_BB, KEPT_CHRONO, DASD_BUDGETS };
+	static const char *const tags[] = { "bb", "chrono", "budget" };
+
+	if (kept_option("kept_trace") != 1) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		struct stat st;
+
+		if (lstat(paths[i], &st)) {
+			printf("kept: %s %s errno=%d\n", phase, tags[i], errno);
+		} else {
+			printf("kept: %s %s ino=%llu bytes=%lld mtime=%ld.%09ld\n", phase, tags[i],
+			    (unsigned long long)st.st_ino, (long long)st.st_size, (long)st.st_mtimespec.tv_sec,
+			    (long)st.st_mtimespec.tv_nsec);
+		}
+	}
+}
+
+/* Absence and a lookup failure have different consequences here. */
+static int
+kept_directory(const char *path, int32_t dev)
+{
+	struct stat st;
+
+	if (lstat(path, &st)) {
+		return errno == 2 /* ENOENT */ ? 0 : -1;
+	}
+	return st.st_dev == dev && (st.st_mode & S_IFMT) == S_IFDIR ? 1 : -1;
+}
+
+static int
+kept_move(const char *from, const char *to)
+{
+	/* SYS_renameatx_np, AT_FDCWD on both sides, RENAME_EXCL. */
+	return mini_syscall(488, -2, (long)from, -2, (long)to, 4, 0) == 0;
+}
+
+/*
+ * The archive path omits chronod across boots. Test that difference on
+ * already initialized DSU Data before launchd, without deleting anything.
+ * A second boot with the same argument cannot replace either saved copy.
+ */
+static void
+kept_widgets(void)
+{
+	struct stat st;
+	int mode = kept_option("kept_widgets");
+	int live, before, after;
+
+	if (!mode) {
+		return;
+	}
+	if (lstat("/private/var", &st) || (st.st_mode & S_IFMT) != S_IFDIR ||
+	    kept_directory("/private/var/mobile", st.st_dev) != 1 || kept_directory(KEPT_LIBRARY, st.st_dev) != 1 ||
+	    (live = kept_directory(KEPT_CHRONO, st.st_dev)) < 0 ||
+	    (before = kept_directory(KEPT_BEFORE, st.st_dev)) < 0 ||
+	    (after = kept_directory(KEPT_AFTER, st.st_dev)) < 0) {
+		printf("kept: widgets unsafe directory, no change\n");
+		return;
+	}
+	if (mode == 1 && live && !before && !after) {
+		if (!kept_move(KEPT_CHRONO, KEPT_BEFORE)) {
+			printf("kept: widgets park refused errno=%d\n", errno);
+			return;
+		}
+		printf("kept: widgets parked, rebuild on launch\n");
+	} else if (mode == 2 && before && (!live || !after)) {
+		if (live && !kept_move(KEPT_CHRONO, KEPT_AFTER)) {
+			printf("kept: widgets preserve refused errno=%d\n", errno);
+			return;
+		}
+		if (!kept_move(KEPT_BEFORE, KEPT_CHRONO)) {
+			int err = errno;
+			int back = live && kept_move(KEPT_AFTER, KEPT_CHRONO);
+
+			printf("kept: widgets restore refused errno=%d rollback=%d\n", err, back);
+			return;
+		}
+		printf("kept: widgets restored\n");
+	} else {
+		printf("kept: widgets unchanged live=%d before=%d after=%d\n", live, before, after);
+		return;
+	}
+	(void)mini_syscall(36 /* SYS_sync */, 0, 0, 0, 0, 0, 0);
+}
+
+static void
+restore_var(int dsu)
 {
 	const char *wanted = boot_arg("var_store");
 	char *argv[3];
@@ -1870,6 +2026,9 @@ restore_var(void)
 			printf("  MobileGestalt's cache of answers dropped, to be made anew from this boot's device tree\n");
 		}
 		launchservices_for_this_image();
+		if (dsu == DSU_MOUNTED) {
+			kept_widgets();
+		}
 		return;
 	}
 	if (wanted != NULL && strcmp(wanted, "new") == 0) {
@@ -1897,7 +2056,12 @@ restore_var(void)
 moved:
 	/* the volume on the flash: what the store had is in it now, for good (it is not unpacked again) */
 	if (var_is_apfs) {
-		int fd = open(VAR_APFS_MOVED, O_WRONLY | O_CREAT, 0644);
+		int fd;
+
+		if (dsu == DSU_MOUNTED) {
+			dsu_first_image();
+		}
+		fd = open(VAR_APFS_MOVED, O_WRONLY | O_CREAT | O_NOFOLLOW, 0644);
 
 		if (fd >= 0) {
 			close(fd);
@@ -1999,7 +2163,7 @@ clock_floor(void)
  * writes binary ones), anything this reading does not follow. After the idea of the OnePlus Nord 2 port's dasdmod1
  * (frxncyyy/ios-denniz, heat-20261114), which found the walk and the key on its phone.
  */
-#define DASD_BUDGETS    "/private/var/mobile/Library/Preferences/com.apple.dasd.widgetRefreshBudgets.plist"
+
 #define DASD_KEY        "lastModulation"
 #define BPLIST_MAX      65536
 #define CF_EPOCH        978307200L      /* 1 January 2001, in seconds since 1970: CoreFoundation's dates count from it */
@@ -2835,6 +2999,14 @@ main(int argc, char **argv, char **envp)
 	}
 	/* Not process 1: a command runner, "init FILE" (this is how a launchd job runs a list of commands). */
 	if (getpid() != 1) {
+		if (argc == 2 && !strcmp(argv[1], "--kept")) {
+			const char *data = boot_arg("dsu_data");
+
+			if (data && !strcmp(data, "darwin27data_gsi")) {
+				kept_trace("live");
+			}
+			return 0;
+		}
 		if (argc > 1) {
 			run_rc(argv[1]);
 		}
@@ -2858,12 +3030,18 @@ main(int argc, char **argv, char **envp)
 
 	cc_probe();
 	show_system();
+	if (dsu == DSU_MOUNTED) {
+		kept_trace("mounted");
+	}
 	mount_writable();
-	restore_var();
+	restore_var(dsu);
 	clock_floor();
 	clock_rtc();
 	forget_old_modulation();
 	boot_arg_preferences();
+	if (dsu == DSU_MOUNTED) {
+		kept_trace("ready");
+	}
 	test_files();
 	test_writable();
 	test_memory();

@@ -397,10 +397,15 @@ class Kept(unittest.TestCase):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
         frameworks = 'System/Library/PrivateFrameworks/'
-        kept = (frameworks + 'ChatKit.framework/Assets.car',
+        sources = 'System/Library/UserNotifications/Bundles/'
+        kept = (sources + 'com.apple.Passbook.bundle/Info.plist',
+                sources + 'com.apple.PassbookUIService.bundle/Info.plist',
+                sources + 'com.apple.Passbook.bundle/en.lproj/Localizable.strings',
+                frameworks + 'ChatKit.framework/Assets.car',
                 frameworks + 'MCCKitCategorization.framework/BlackPearlAssets/a/NER_bloom_V1.bin',
                 frameworks + 'FinHealthCore.framework/ModelResources/a/b.mlmodelc/coremldata.bin')
-        left = (frameworks + 'Other.framework/Assets.car', frameworks + 'MCCKitCategorization.framework/other.bin',
+        left = (sources + 'com.apple.Passbook.bundle.other/Info.plist',
+                frameworks + 'Other.framework/Assets.car', frameworks + 'MCCKitCategorization.framework/other.bin',
                 frameworks + 'Other.framework/b.mlmodelc/coremldata.bin')
         for rel in kept + left:
             (root / rel).parent.mkdir(parents=True, exist_ok=True)

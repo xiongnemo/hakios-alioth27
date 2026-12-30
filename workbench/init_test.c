@@ -138,6 +138,9 @@ host_path(const char *path)
 	static int next;
 	char *out = buf[next++ % 4];
 
+	if (!strcmp(path, IMAGE_ID)) {
+		return in_root("/test-image-id");
+	}
 	if (strncmp(path, "/private/", 9) == 0 || strcmp(path, "/private") == 0 || strncmp(path, "/jb/", 4) == 0 ||
 	    strcmp(path, "/jb") == 0) {
 		snprintf(out, sizeof(buf[0]), "%s%s", root, path);
@@ -332,9 +335,24 @@ t_fchown(int fd, int uid, int gid)
 }
 
 /* The DSU trial models the raw disk ioctls and sync, but never uses a real device. */
+static int move_fail;
+int rename(const char *from, const char *to);
+
 long
 mini_syscall(long number, long a, long b, long c, long d, long e, long f)
 {
+	if (number == 488) {
+		struct stat st;
+
+		CHECK(a == -2 && c == -2 && e == 4 && !f, "rename with exclusive destination");
+		if (a != -2 || c != -2 || e != 4 || f || (move_fail && --move_fail == 0) ||
+		    !t_lstat((const char *)d, &st) || init_errno != 2) {
+			init_errno = 17;
+			return -1;
+		}
+		const char *from = host_path((const char *)b);
+		return answer(rename(from, host_path((const char *)d)));
+	}
 	if (dsu_model && number == SYS_ioctl && a == dsu_raw) {
 		if (b == 0x40046418) *(uint32_t *)c = DSU_BLOCK;
 		else if (b == 0x40086419) *(uint64_t *)c = dsu_blocks;
@@ -1418,6 +1436,86 @@ scenario_dsu(void)
 	boot_line = "";
 }
 
+static void
+scenario_kept(void)
+{
+	static const char *const bad[] = {
+		"", "kept_widgets=0", "kept_widgets=3", "kept_widgets=01", "kept_widgets=1\tkept_widgets=2",
+		"kept_widgets=1 kept_widgets", "xkept_widgets=1", "kept_widgets=1other",
+	};
+	struct stat st;
+	const char *dsu = "dsu_data=darwin27data_gsi";
+	const char *park = "dsu_data=darwin27data_gsi kept_widgets=1 kept_trace=1";
+
+	boot_line = dsu;
+	var_is_apfs = 1;
+	put_file(in_root("/test-image-id"), "image-A\n");
+	mkdir(in_root("/private/var/mobile/Containers"), 0700);
+	mkdir(in_root("/private/var/mobile/Containers/Data"), 0700);
+	mkdir(in_root(LS_DAEMONS), 0700);
+	dsu_first_image();
+	CHECK(t_lstat(IMAGE_ID_KEPT, &st) < 0, "do not stamp an imported database");
+	CHECK(!rmdir(in_root(LS_DAEMONS)), "empty daemon directory removed");
+	mkdir(in_root(KEPT_LIBRARY "/BulletinBoard"), 0700);
+	put_file(in_root(KEPT_BB), "private decision");
+	mkdir(in_root(KEPT_CHRONO), 0700);
+	put_file(in_root(KEPT_CHRONO "/test"), "old timeline");
+	forget_said();
+	boot_line = park;
+	restore_var(DSU_MOUNTED);
+	CHECK(!t_lstat(VAR_APFS_MOVED, &st) && !strcmp(file_text(in_root(IMAGE_ID_KEPT)), "image-A\n"),
+	    "first move records actual system before the next boot");
+	CHECK(!t_lstat(KEPT_CHRONO, &st) && t_lstat(KEPT_BEFORE, &st) < 0, "no cache experiment at first move");
+	forget_said();
+	boot_line = dsu;
+	restore_var(DSU_MOUNTED);
+	CHECK(init_said("database kept") && !init_said("make again"), "first reboot with same system keeps LS");
+	kept_trace("ready");
+	CHECK(!init_said("ready bb"), "no trace by default");
+	put_file(in_root("/test-image-id"), "image-B\n");
+	dsu_first_image();
+	CHECK(!strcmp(file_text(in_root(IMAGE_ID_KEPT)), "image-A\n"), "never relabel existing identity");
+	restore_var(DSU_MOUNTED);
+	CHECK(init_said("make again") && !strcmp(file_text(in_root(IMAGE_ID_KEPT)), "image-B\n"), "real update noticed");
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		boot_line = bad[i];
+		kept_widgets();
+		CHECK(!t_lstat(KEPT_CHRONO, &st) && t_lstat(KEPT_BEFORE, &st) < 0, "no action for %s", bad[i]);
+	}
+	boot_line = park;
+	restore_var(DSU_NONE);
+	CHECK(!t_lstat(KEPT_CHRONO, &st) && t_lstat(KEPT_BEFORE, &st) < 0, "no action for other APFS");
+	CHECK(!symlink(in_root(KEPT_CHRONO), in_root(KEPT_BEFORE)), "link at backup name");
+	kept_widgets();
+	CHECK(init_said("unsafe directory") && !t_lstat(KEPT_CHRONO, &st), "reject a symlink");
+	unlink(in_root(KEPT_BEFORE));
+	forget_said();
+	kept_trace("mounted");
+	restore_var(DSU_MOUNTED);
+	kept_trace("ready");
+	CHECK(init_said("mounted bb ino=") && init_said("ready chrono errno=2") &&
+	    !init_said("private decision") && !init_said("old timeline"), "only trace metadata");
+	CHECK(init_said("widgets parked") && !strcmp(file_text(in_root(KEPT_BEFORE "/test")), "old timeline"), "parked");
+	mkdir(in_root(KEPT_CHRONO), 0700);
+	put_file(in_root(KEPT_CHRONO "/test"), "new timeline");
+	restore_var(DSU_MOUNTED);
+	CHECK(!strcmp(file_text(in_root(KEPT_BEFORE "/test")), "old timeline") &&
+	    !strcmp(file_text(in_root(KEPT_CHRONO "/test")), "new timeline"), "never park twice");
+	boot_line = "kept_widgets=2";
+	move_fail = 2;
+	kept_widgets();
+	CHECK(init_said("rollback=1") && !strcmp(file_text(in_root(KEPT_CHRONO "/test")), "new timeline") &&
+	    !strcmp(file_text(in_root(KEPT_BEFORE "/test")), "old timeline"), "failed restore undoes first move");
+	CHECK(kept_move(KEPT_CHRONO, KEPT_AFTER), "interrupted between moves");
+	kept_widgets();
+	kept_widgets();
+	CHECK(!strcmp(file_text(in_root(KEPT_CHRONO "/test")), "old timeline") &&
+	    !strcmp(file_text(in_root(KEPT_AFTER "/test")), "new timeline"), "retry and repeat retain both");
+	CHECK(!strcmp(file_text(in_root(KEPT_BB)), "private decision"), "never rewrite notifications");
+	boot_line = "";
+	var_is_apfs = 0;
+}
+
 int
 main(void)
 {
@@ -1449,6 +1547,7 @@ main(void)
 	scenario_rate_companion();
 	scenario_cc_probe();
 	scenario_dsu();
+	scenario_kept();
 
 	{
 		char command[700];
