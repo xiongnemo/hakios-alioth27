@@ -623,7 +623,7 @@ TEST(gmem_native_is_separate_and_requires_automatic_a650_compositor_policy) {
     CHECK(!hm_gmem_heavy_requested(0x06050002, "backboardd", yes));
     CHECK(!hm_gmem_screen_requested(0x06030500, "backboardd", yes, true));
     CHECK(!hm_gmem_screen_requested(0x06050002, "Other", yes, true));
-    for (auto s : {"", "metal_gmem_native=1", "metal_gmem_native=0", "metal_gmem_native=backboardd,Other",
+    for (auto s : {"metal_gmem_native=0", "metal_gmem_native=backboardd,Other",
                    "metal_gmem_native=backboardd metal_gmem_native=backboardd",
                    "metal_gmem_native=backboardd metal_gmem_draws=32", "metal_gmem_native=backboardd metal_gmem_off=0",
                    "metal_gmem_native=backboardd metal_gmem_heavy=backboardd"}) CHECK(!native(s));
@@ -635,7 +635,7 @@ TEST(native_grid_requires_the_named_compositor_and_keeps_the_route_independent) 
     const char* yes = "metal_gmem_grid=backboardd";
     CHECK(enabled(yes));
     CHECK(enabled("metal_gmem_grid=backboardd metal_gmem_native=backboardd"));
-    CHECK(!hm_gmem_screen_requested(0x06050002, "backboardd", yes, true));
+    CHECK(hm_gmem_screen_requested(0x06050002, "backboardd", yes, true));
     CHECK(!hm_gmem_grid_requested(0x06030500, "backboardd", yes));
     CHECK(!hm_gmem_grid_requested(0x06050002, "Other", yes));
     for (auto s : {"", "metal_gmem_grid=0", "metal_gmem_grid=1", "metal_gmem_grid=backboardd,Other",
@@ -694,13 +694,26 @@ TEST(gmem_split_named_compositor_only) {
     CHECK(hm_gmem_split_requested(0x06050002, "backboardd", "metal_gmem_native=backboardd metal_gmem_split=backboardd"));
     CHECK(!hm_gmem_split_requested(0x06050002, "SpringBoard", on));
     CHECK(!hm_gmem_split_requested(0x06050003, "backboardd", on));
-    for (auto s : {"", "metal_gmem_split=1", "metal_gmem_split=backboarddX",
+    for (auto s : {"", "metal_gmem_split=0", "metal_gmem_split=1", "metal_gmem_split=backboarddX",
                    "metal_gmem_split=backboardd metal_gmem_off=512",
                    "metal_gmem_split=backboardd metal_gmem_split=backboardd",
                    "metal_gmem_split=backboardd metal_gmem_single=backboardd",
                    "metal_gmem_split=backboardd metal_gmem_grid=backboardd",
                    "metal_gmem_split=backboardd metal_gmem_heavy=backboardd"})
         CHECK(!hm_gmem_split_requested(0x06050002, "backboardd", s));
+}
+
+TEST(fragment_wave_default_covers_the_a650_with_an_explicit_opt_out) {
+    const uint32_t a650 = 0x06050002u;
+    CHECK_EQ(hm_fs_wave(a650, "", nullptr), 256u);
+    CHECK_EQ(hm_fs_wave(a650, "metal_cover=0", "metal_gmem_off=512"), 256u);
+    CHECK_EQ(hm_fs_wave(a650, "metal_fs_wave=0", "metal_gmem_off=512"), 0u);
+    CHECK_EQ(hm_fs_wave(a650, "", "metal_fs_wave=0"), 0u);
+    CHECK_EQ(hm_fs_wave(a650, "metal_fs_wave=0", "metal_fs_wave=448"), 448u);
+    CHECK_EQ(hm_fs_wave(a650, "metal_fs_wave=3", "metal_fs_wave="), 0u);
+    CHECK_EQ(hm_fs_wave(a650, nullptr, nullptr), 0u);
+    CHECK_EQ(hm_fs_wave(0x06050003u, "", nullptr), 0u);
+    CHECK_EQ(hm_fs_wave(0x06030001u, "", "metal_fs_wave=256"), 0u);
 }
 
 TEST(fragment_waves_of_64_are_asked_for_by_a_digit) {
@@ -711,7 +724,7 @@ TEST(fragment_waves_of_64_are_asked_for_by_a_digit) {
         CHECK_EQ(hm_fs_wave(0x06050002, "metal_fs_wave=3", a.c_str()), n);   // (its own first)
         CHECK_EQ(hm_fs_wave(0x06030001, a.c_str(), nullptr), 0u);
     }
-    for (const char* a : {"", "metal_fs_wave", "metal_fs_wave=", "metal_fs_wave=0256", "metal_fs_wave=123456", "metal_fs_wave=25x", "metal_fs_wave=-1", "metal_fs_wave=backboardd", "metal_fs_wave=1 metal_fs_wave=2"})
+    for (const char* a : {"metal_fs_wave", "metal_fs_wave=", "metal_fs_wave=0256", "metal_fs_wave=123456", "metal_fs_wave=25x", "metal_fs_wave=-1", "metal_fs_wave=backboardd", "metal_fs_wave=1 metal_fs_wave=2"})
         CHECK_EQ(hm_fs_wave(0x06050002, a, nullptr), 0u);
     CHECK_EQ(hm_fs_wave(0x06050002, "metal_fs_wave=3", "metal_fb=gmem:ArcFetch"), 3u);
     CHECK_EQ(hm_fs_wave(0x06050002, "metal_fs_wave=256", nullptr), 256u);
@@ -757,4 +770,38 @@ TEST(merge_versions_need_two_matching_explicit_clients) {
                    "metal_merge=backboardd metal_merge_rename=0", "metal_merge=backboardd metal_merge_rename=ArcFetch",
                    "metal_merge=backboardd metal_merge_rename=1", "metal_merge=backboardd metal_merge_rename=backboardd metal_merge=1"})
         CHECK(!hm_rename_requested(chip, "backboardd", v));
+}
+
+TEST(a650_compositor_default_selection_and_overrides) {
+    constexpr uint32_t chip = 0x06050002;
+    auto check = [&](const char* name, const char* args, bool cover, bool native, bool split) {
+        CHECK_EQ(hm_cover_requested(chip, name, args, nullptr), cover);
+        CHECK_EQ(hm_gmem_screen_requested(chip, name, args, true), native);
+        CHECK_EQ(hm_gmem_split_requested(chip, name, args), split);
+    };
+    check("backboardd", "", true, true, false);
+    check("backboardd", "metal_cover_part=0", true, true, false);
+    check("backboardd", "metal_gmem_split=backboardd", true, true, true);
+    check("backboardd", "metal_gmem_split=backboardd metal_gmem_native=0", true, false, true);
+    check("backboardd", "metal_gmem_native=0", true, false, false);
+    check("backboardd", "metal_cover=0", false, true, false);
+    check("backboardd", "metal_cover metal_gmem_native= metal_gmem_split", false, false, false);
+    check("backboardd", "metal_cover=1 metal_gmem_native=1 metal_gmem_split=1", true, true, false);
+    check("SpringBoard", "", false, false, false);
+    check("ArcFetch", "", false, false, false);
+    const char *other = "metal_cover=Other metal_gmem_native=Other metal_gmem_split=Other";
+    check("backboardd", other, false, false, false);
+    check("Other", other, true, true, false);
+    check("Other2", other, false, false, false);
+    check("Other", "metal_cover=1 metal_gmem_native=1 metal_gmem_split=1", true, true, false);
+    const char* rollback = "metal_cover=0 metal_gmem_native=0 metal_fs_wave=0";
+    check("backboardd", rollback, false, false, false);
+    CHECK_EQ(hm_fs_wave(chip, rollback, nullptr), 0u);
+    for (auto arg : {"metal_gmem_cycle=1", "metal_gmem_draws=32", "metal_gmem_off=512", "metal_gmem_heavy=backboardd"})
+        check("backboardd", arg, true, false, false);
+    CHECK(hm_gmem_heavy_requested(chip, "backboardd", "metal_gmem_native=0 metal_gmem_heavy=backboardd"));
+    CHECK(hm_gmem_route_armed("Other", true, true, 0x04000200u));
+    CHECK(!hm_gmem_route_armed("Other", true, true, 0x0c000200u));
+    CHECK(!hm_gmem_route_armed("Other", true, false, 512u));
+    CHECK(!hm_gmem_route_armed("Other", false, true, 512u));
 }

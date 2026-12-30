@@ -7,6 +7,7 @@
 #define HAKIOS_MINI_IO_UBWC_H
 
 #include "MiniIOScanout.h"
+#include "MiniIOShot.h"
 
 #define FB_UBWC_PAGE        FB_SCAN_HEADER
 #define FB_UBWC_PITCH       4352u
@@ -19,6 +20,25 @@ static inline bool
 fb_ubwc_allowed(unsigned mode, bool alioth, bool native, unsigned slots, unsigned hwc)
 {
 	return mode == 1 && alioth && native && slots == FB_ALIOTH_SLOTS && !hwc;
+}
+
+/* Stage a decoder only for the manual trial or the explicit ABI trial.
+ * The latter still requires the successful timing change below. */
+static inline unsigned
+fb_ubwc_request(unsigned mode, bool matching, bool fast_requested)
+{
+	return mode == 1 || (mode == 2 && matching && fast_requested) ? 1u : 0u;
+}
+
+static inline const char *
+fb_ubwc_auto_refusal(uint64_t loader, bool fast, unsigned slots, bool direct, bool saved)
+{
+	if (loader != SCAN_SHOT_MAGIC) return "loader ABI";
+	if (!fast) return "120 Hz unverified";
+	if (slots != FB_ALIOTH_SLOTS) return "four slots required";
+	if (!direct) return "no direct scanout";
+	if (!saved) return "native/guard/pipe checks";
+	return NULL;
 }
 
 /* Linear boot still paints one frame before enabling flips. An armed UBWC

@@ -283,7 +283,12 @@ struct minisurf_pool {
 	uint64_t phys, length, stride;
 	uint8_t * base;
 };
-unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_pool *pool = NULL, bool ubwc = false);
+unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_pool *pool = NULL,
+                    bool ubwc = false, bool automatic = false);
+bool            MiniIOSurfaceScanoutReady(void);
+bool            MiniIOSurfaceScanoutRegister(const void *client, task_t task, uint32_t abi);
+void            MiniIOSurfaceScanoutUnregister(const void *client);
+bool            MiniIOSurfaceScanoutCompressed(void);
 /* where the display controller fetches SURFACE's first pixel from, or 0 when it cannot (not such a surface) */
 uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

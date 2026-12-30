@@ -259,6 +259,7 @@ public:
     bool prepareRename();
     bool renameable() const;
     void excludeRename();
+    static bool scanoutLayoutV1();  // Actual FDL geometry, before any display surface can be allocated.
     // One caller-owned ASTC 4x4 level. Native requires the ordinary GPU layout.
     // The two trial modes carry the byte pitch of one specific sampled plane.
     enum class AstcRows { Native, Tight, GuardedProbe };

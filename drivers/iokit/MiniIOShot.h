@@ -6,6 +6,8 @@
  */
 #ifndef HAKIOS_SCAN_SHOT_H
 #define HAKIOS_SCAN_SHOT_H
+/* /chosen capability from the loader that implements this screenshot protocol. */
+#define SCAN_SHOT_PROPERTY "hakios,ubwc-shot"
 #define SCAN_SHOT_MAGIC   0x354556494c554e58ULL
 #define SCAN_SHOT_PAGE    16384u
 #define SCAN_SHOT_STRIDE  4352u

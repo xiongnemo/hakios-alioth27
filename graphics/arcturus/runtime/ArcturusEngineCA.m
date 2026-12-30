@@ -4937,9 +4937,19 @@ hm_device_policy(uint32_t chip)
 	arcturus_engine_device_set_apple3(_gpu, hm_apple3_enabled());
 	/* All Metal clients must decode the same kernel-selected layout. */
 	char scanoutUBWC[8];
-	if (chip == 0x06050002u && hm_boot_arg_value("fb_ubwc=", scanoutUBWC, sizeof(scanoutUBWC)) && strcmp(scanoutUBWC, "1") == 0) {
-		arcturus_engine_device_set_scanout_ubwc(_gpu, 1);
-		if (strcmp(getprogname(), "backboardd") == 0) {
+	if (chip == 0x06050002u) {
+		const bool producer = getprogname() && !strcmp(getprogname(), "backboardd");
+		bool shots = false;
+		if (hm_boot_arg_value("fb_ubwc=", scanoutUBWC, sizeof(scanoutUBWC))) {
+			if (!strcmp(scanoutUBWC, "1")) {
+				arcturus_engine_device_set_scanout_ubwc(_gpu, 1);
+				shots = producer;
+			} else if (!strcmp(scanoutUBWC, "2")) {
+				shots = arcturus_engine_device_auto_scanout(_gpu, producer);
+				if (producer) hm_print("fb-ubwc: engine auto v=1 accepted=%u\n", (unsigned)shots);
+			}
+		}
+		if (shots) {
 			static dispatch_once_t shot;
 			dispatch_once(&shot, ^{
 				pthread_t t;
@@ -9728,7 +9738,7 @@ hm_touch_lat_on(void)
 			if (active && hm_gmem_scroll) arcturus_engine_cb_set_gmem_scroll(_cb, 1);
 		}
 		if (hm_gmem_heavy || hm_gmem_native) {
-			const bool active = hm_gmem_heavy_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
+			const bool active = hm_gmem_route_armed(getprogname(), gmem, hm_fb_path == HM_FB_AUTO, bits);
 			static dispatch_once_t reportHeavy;
 			dispatch_once(&reportHeavy, ^{
 				hm_print("gmem-heavy: startup active=%u gmem=%u auto=%u off=%#x canary=%u native=%u\n",

@@ -3,20 +3,31 @@
 
 #include "fp32_probe.h"
 
-/* Only the named compositor or the on-device pixel comparison. ArcFetch
- * can explicitly turn the experiment off in one half of the comparison. */
+/* On A650, an explicit NAME or 1 replaces the default. Only ArcFetch
+ * gets its own arguments ahead of the boot line. */
 static inline bool
-hm_cover_requested(uint32_t chip, const char *name, const char *args, const char *probe)
+hm_a650_way(uint32_t chip, const char *name, const char *args, const char *own, const char *key, bool default_on)
 {
 	const char *v;
 	size_t n;
-	if (chip != 0x06050002u || !name || (strcmp(name, "backboardd") && strcmp(name, "ArcFetch"))) return false;
-	if (!strcmp(name, "ArcFetch") && probe) {
-		if (!hm_device_option(probe, "metal_cover", &v, &n)) return false;
-		if (v) return n == strlen(name) && !memcmp(v, name, n);
-	}
-	return hm_device_option(args, "metal_cover", &v, &n) && v &&
-	       n == strlen(name) && !memcmp(v, name, n);
+	if (chip != 0x06050002u || !name) return false;
+	if (own && strcmp(name, "ArcFetch")) own = NULL;
+	if (own && !hm_device_option(own, key, &v, &n)) return false;
+	if ((!own || !v) && !hm_device_option(args, key, &v, &n)) return false;
+	if (!v) return default_on;
+	return (n == 1 && *v == '1') || (n == strlen(name) && !memcmp(v, name, n));
+}
+
+static inline bool
+hm_compositor_way(uint32_t chip, const char *name, const char *args, const char *own, const char *key)
+{
+	return hm_device_process(name) && hm_a650_way(chip, name, args, own, key, !strcmp(name, "backboardd"));
+}
+
+static inline bool
+hm_cover_requested(uint32_t chip, const char *name, const char *args, const char *probe)
+{
+	return hm_compositor_way(chip, name, args, probe, "metal_cover");
 }
 
 /* With metal_cover: a draw goes when any one later draw covers it, not only one over the whole pass. metal_cover_part=0 leaves it out. */
@@ -93,6 +104,9 @@ hm_sync_prog_default(bool a650, const char *name)
 	return a650 && name && !strcmp(name, "backboardd") ? HM_SYNC_LONG : -1;
 }
 
+/* A650 process-wide policy, in 32-bit words. Larger programs keep the compiler's wave size. */
+#define HM_FS_WAVE_DEFAULT 256u
+
 /* metal_fs_wave=N on the A650: which fragment stages run in waves of 64 (render::narrowWaves: 1 those with a framebuffer
  * fetch, 2 the others, 3 all, a larger N those of at most N instruction words), 0 as compiled. OWN: arguments that go before the boot's (the pixel test's). */
 static inline unsigned
@@ -103,7 +117,8 @@ hm_fs_wave(uint32_t chip, const char *args, const char *own)
 	if (chip != 0x06050002u) return 0;
 	if (own && (!hm_device_option(own, "metal_fs_wave", &v, &n))) return 0;
 	if ((!own || !v) && !hm_device_option(args, "metal_fs_wave", &v, &n)) return 0;
-	if (!v || n == 0 || n > 5 || (n > 1 && *v == '0')) return 0;
+	if (!v) return HM_FS_WAVE_DEFAULT;
+	if (n == 0 || n > 5 || (n > 1 && *v == '0')) return 0;
 	unsigned which = 0;
 	for (size_t i = 0; i < n; ++i) {
 		if (v[i] < '0' || v[i] > '9') return 0;
@@ -112,42 +127,56 @@ hm_fs_wave(uint32_t chip, const char *args, const char *own)
 	return which;
 }
 
-/* A way of the vendor's driver taken over on the A650: on unless KEY=0, or KEY=NAME of another process. OWN: arguments
- * that go before the boot's (the pixel test's). A bare or repeated KEY leaves it off. */
+/* The vendor options default to all clients. */
 static inline bool
 hm_vendor_way(uint32_t chip, const char *name, const char *args, const char *own, const char *key)
 {
-	const char *v;
-	size_t n;
-	if (chip != 0x06050002u || !name) return false;
-	if (own) {
-		if (!hm_device_option(own, key, &v, &n)) return false;
-		if (v) args = own;
-	}
-	if (!hm_device_option(args, key, &v, &n)) return false;
-	return !v || (n == 1 && *v == '1') || (n == strlen(name) && !memcmp(v, name, n));
+	return hm_a650_way(chip, name, args, own, key, true);
+}
+
+static inline bool
+hm_gmem_route_armed(const char *name, bool gmem, bool automatic, unsigned bits)
+{
+	return hm_device_process(name) && gmem && automatic && (bits & ~(1u << 26)) == hm_gmem_default_off(name);
 }
 
 static inline bool
 hm_gmem_heavy_armed(const char *name, bool gmem, bool automatic, unsigned bits)
 {
-	/* Static groups may be disabled. Refuse canary mode and changes to the defaults. */
-	return name && !strcmp(name, "backboardd") && gmem && automatic && (bits & ~(1u << 26)) == hm_gmem_default_off(name);
+	return hm_gmem_route_armed(name, gmem, automatic, bits) && !strcmp(name, "backboardd");
 }
 
-/* Only the A650 compositor. Keep experiments with an explicit draw policy separate. */
+/* An explicit policy always wins, even when it spells the default. */
+static inline bool
+hm_gmem_automatic(const char *args)
+{
+	const char *v;
+	size_t n;
+	return hm_device_option(args, "metal_gmem_off", &v, &n) && !v &&
+	       hm_device_option(args, "metal_gmem_draws", &v, &n) && !v &&
+	       hm_device_option(args, "metal_gmem_cycle", &v, &n) && !v;
+}
+
+static inline bool
+hm_gmem_unselected(const char *args, const char *key)
+{
+	const char *v;
+	size_t n;
+	return hm_device_option(args, key, &v, &n) && (!v || (n == 1 && *v == '0'));
+}
+
 static inline bool
 hm_gmem_screen_requested(uint32_t chip, const char *name, const char *args, bool native)
 {
-	const char *value;
+	const char *v;
 	size_t n;
-	if (chip != 0x06050002u || !name || strcmp(name, "backboardd") ||
-	    !hm_device_option(args, native ? "metal_gmem_heavy" : "metal_gmem_native", &value, &n) || value ||
-	    !hm_device_option(args, native ? "metal_gmem_native" : "metal_gmem_heavy", &value, &n) ||
-	    !value || n != strlen(name) || memcmp(value, name, n)) return false;
-	return hm_device_option(args, "metal_gmem_off", &value, &n) && !value &&
-	       hm_device_option(args, "metal_gmem_draws", &value, &n) && !value &&
-	       hm_device_option(args, "metal_gmem_cycle", &value, &n) && !value;
+	if (chip != 0x06050002u || !name || !hm_gmem_automatic(args)) return false;
+	if (native)
+		return hm_gmem_unselected(args, "metal_gmem_heavy") &&
+		       hm_compositor_way(chip, name, args, NULL, "metal_gmem_native");
+	return !strcmp(name, "backboardd") && hm_gmem_unselected(args, "metal_gmem_native") &&
+	       hm_device_option(args, "metal_gmem_heavy", &v, &n) && v &&
+	       n == strlen(name) && !memcmp(v, name, n);
 }
 
 /* Allow the native route in both arms. Do not change its history or thresholds. */
@@ -166,12 +195,9 @@ hm_gmem_layout_requested(uint32_t chip, const char *name, const char *args, cons
 			if (!v || n != strlen(name) || memcmp(v, name, n)) return false;
 		} else if (v) return false;
 	}
-	if (!selected || !hm_device_option(args, "metal_gmem_native", &v, &n)) return false;
-	if (v) return hm_gmem_screen_requested(chip, name, args, true);
-	return hm_device_option(args, "metal_gmem_off", &v, &n) && !v &&
-	       hm_device_option(args, "metal_gmem_draws", &v, &n) && !v &&
-	       hm_device_option(args, "metal_gmem_cycle", &v, &n) && !v &&
-	       hm_device_option(args, "metal_gmem_heavy", &v, &n) && !v;
+	if (!selected || !hm_gmem_automatic(args) || !hm_gmem_unselected(args, "metal_gmem_heavy")) return false;
+	return hm_gmem_unselected(args, "metal_gmem_native") ||
+	       hm_compositor_way(chip, name, args, NULL, "metal_gmem_native");
 }
 
 static inline bool

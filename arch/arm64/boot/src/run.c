@@ -526,6 +526,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop(&w, "display-size", size, sizeof(size));
 	}
 	dt_prop_u32(&w, "display-rotation", 0);
+	/* Advertise the live GPU screenshot protocol only with a complete,
+	 * matching kernel mailbox and a resident loader on a separate core. */
+	if (kernel_mpidr != this_mpidr && kernel_live && sizeof(*kernel_live) <= kern_hi - (uintptr_t)kernel_live &&
+	    kernel_live->magic2 == KERNEL_LIVE_MAGIC2 && kernel_live->magic3 == KERNEL_LIVE_MAGIC3 &&
+	    kernel_live->magic4 == KERNEL_LIVE_MAGIC4 && kernel_live->shot.magic == SCAN_SHOT_MAGIC)
+		dt_prop_u64(&w, SCAN_SHOT_PROPERTY, SCAN_SHOT_MAGIC);
 	/* how the kernel is to ask the firmware for more cores (PSCI) */
 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
 	/*

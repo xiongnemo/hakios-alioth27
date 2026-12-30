@@ -95,7 +95,9 @@ void arcturus_engine_device_set_xr(arcturus_engine_device *device, int enabled);
 void arcturus_engine_enable_xr_round(int enabled);   /* process option, before pipeline creation */
 void arcturus_engine_device_set_ms_stencil(arcturus_engine_device *device, int enabled);
 void arcturus_engine_device_set_scanout_ubwc(arcturus_engine_device *device, int enabled);
-/* Blocking service on its own connection and thread, only for backboardd with fb_ubwc=1. */
+/* All clients must read protected slots. Only backboardd registers as their producer. */
+bool arcturus_engine_device_auto_scanout(arcturus_engine_device *device, bool producer);
+/* Blocking service on its own connection and thread, only for backboardd with GPU-only scanout. */
 void arcturus_engine_scanout_shots(void (*report)(const char *));
 void arcturus_engine_device_set_apple3(arcturus_engine_device *device, int enabled);
 int arcturus_engine_device_apple3(const arcturus_engine_device *device);

@@ -12,6 +12,36 @@ beside the code, so the file named in each heading has the full explanation.
 - To document an argument, write a comment with `name=` in it next to where it is read, then run `make docs`.
 - Apple's own boot arguments (`debug=`, `serial=`, `-v` ...) work as in any XNU and are not listed.
 
+## A650 fragment waves
+
+`metal_fs_wave=256` applies to all processes on A650 by default. Fragment stages of at most 256
+32-bit words run in waves of 64. Use `=0` for the compiled width, `=1` for fetch stages only,
+`=2` for non-fetch stages, `=3` for both or a larger N for an inclusive word limit.
+
+## A650 compositor options
+
+These user-space settings are separate from the kernel count above.
+For cover and native routing use `=0` to disable, `=NAME` to select only that process or `=1` for all A650 clients.
+
+| Option | Default | Action |
+| --- | --- | --- |
+| `metal_cover` | `backboardd` | Skip draws hidden by a proven overwrite and eligible colour-zero tile loads. |
+| `metal_cover_part` | on with cover | Use `metal_cover_part=0` to limit cover to full-pass overwrites. |
+| `metal_gmem_native` | `backboardd` | Reconsider native and padded full-screen passes for GMEM. |
+| `metal_gmem_split` | off | Use `metal_gmem_split=backboardd` to try splitting after the last auxiliary colour use. |
+
+To restore the previous defaults use `metal_cover=0 metal_gmem_native=0 metal_fs_wave=0` and omit the split trial.
+Explicit `metal_gmem_off`, `metal_gmem_draws` or `metal_gmem_cycle` disables native routing and splitting.
+Active `metal_merge` or a grid, single or scroll trial excludes splitting. Cover remains independent.
+See the [engine policy](../graphics/arcturus/README.md#a650-compositor-options) for the full rules.
+
+## Single rear camera (user space)
+
+`cam_noprimary=1` is the default on the live IMX582. Use `cam_noprimary=0` to keep the original preview setting.
+`cam_noover=1` pairs that override with disabled spatial over-capture. `cam_preview_trace=1` logs bounded pipeline counters.
+`cam_zoom=1` pairs full-frame rear photos with a centered 2x digital crop. `cam_zoom=2` only traces the native zoom points.
+All three additional options are off by default.
+
 ## Display, graphics and input
 
 ### `bsd/dev/board/adreno.c`
@@ -226,7 +256,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `fb_swap_wait` | fb_swap_wait=2 (default) reports presentation and retirement only on the K40 with verified 120 Hz, native 1080x2400 and at least three direct scanout slots. 0 answers immediately, 1 forces tracking on all paths. |
 | `fb_threads` | fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see drawRows()). |
 | `fb_time_at` | fb_time_at=N records four seconds of direct flips, observed latches, waits, VSync sends and coordinate-free input starting at uptime N seconds (1 to 86400, default off, verified alioth 120 Hz with fb_swap_guard=2, use the matching input library). |
-| `fb_ubwc` | fb_ubwc=1 tests GPU-only native BGRA scanout on alioth (off by default, requires four slots, direct flips, fb_swap_guard=2 and the matching engine and loader, no fb_hwc, recording, diff, CPU pixel access or linear screenshots, oem screenshot requests a fenced GPU decode). |
+| `fb_ubwc` | fb_ubwc=0 or omitted keeps alioth linear (default), =1 keeps the manual trial including 60 Hz, =2 selects native GPU-only BGRA only at verified 120 Hz with four direct slots, matching loader and engine, with fb_swap_guard=2 and no HWC, recording or diff. |
 | `fb_vsync_lock` | fb_vsync_lock=1 gives backboardd confirmed Presentation_time samples on verified alioth 120 Hz and times subscribed refresh callbacks from the panel. |
 | `fb_yuv` | fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha (premultiplied, as CoreAnimation renders them). iOS hands a video to the display as a… |
 | `fbheight` | fbwidth= and fbheight= change the size reported (0: the panel's). |

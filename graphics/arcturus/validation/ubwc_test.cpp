@@ -614,6 +614,41 @@ TEST(single_fetch_keeps_native_ubwc_clear_flags_and_linear_readback) {
     }
 }
 
+TEST(scanout_ubwc_auto_checks_layout_and_requires_a_kernel_reply) {
+#ifdef ARCTURUS_ENGINE_MESA
+    CHECK_EQ(Texture::scanoutLayoutV1(), a6xx::kChipId == 0x06050002u);
+#else
+    CHECK(!Texture::scanoutLayoutV1());
+#endif
+    struct Hello : FakeGpu {
+        uint32_t reply = 0, calls = 0;
+        int error = 0;
+        int call(uint32_t req, void* data, size_t size) override {
+            if (req != kHakiosScanout) return FakeGpu::call(req, data, size);
+            ++calls;
+            CHECK_EQ(size, sizeof(uint32_t));
+            CHECK_EQ(*static_cast<uint32_t*>(data), 0x55425731u);
+            *static_cast<uint32_t*>(data) = reply;
+            return error;
+        }
+    };
+    auto io = std::make_unique<Hello>();
+    auto* driver = io.get();
+    Gpu gpu(std::move(io));
+    CHECK(!gpu.registerScanout());
+    CHECK_EQ(driver->calls, 0u);
+    gpu.setScanoutUbwc(true);
+    CHECK(!gpu.registerScanout());
+    driver->reply = kHakiosCanScanoutUbwc;
+    CHECK(!gpu.registerScanout());
+    driver->reply = kHakiosScanoutUbwc;
+    driver->error = 1;
+    CHECK(!gpu.registerScanout());
+    driver->error = 0;
+    CHECK(gpu.registerScanout());
+    CHECK_EQ(driver->calls, 4u);
+}
+
 #if ARCTURUS_ENGINE_CHIP == 650 && defined(ARCTURUS_ENGINE_MESA)
 // The default import sends the original unversioned request and uses a
 // linear MRT. Compare against the same test on the pre-experiment engine.

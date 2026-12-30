@@ -33,6 +33,7 @@ enum Request : uint32_t {
     kWaitFence = 0x47,
     kSubmitQueueNew = 0x4a,
     kSubmitQueueClose = 0x4b,
+    kHakiosScanout = 0x78,  // pre-allocation hello on backboardd's own connection
     kHakiosShot = 0x79,      // on-demand, one request at a time, on a dedicated backboardd connection
     kHakiosHost = 0x7c,      // hakios's own (BoardGPU.cpp hostBuffer): pages of the caller's own memory as a buffer
     kHakiosSurface = 0x7e,   // hakios's own (hakios.gpu.cpp surfaceBuffer): an IOSurface's memory as a buffer, by the surface's ID
@@ -231,6 +232,12 @@ public:
     // Once, before the first import. No other client may reinterpret a tagged slot as rows.
     void setScanoutUbwc(bool on) { scanoutUbwc_ = on; }
     bool scanoutUbwc() const { return scanoutUbwc_; }
+    bool registerScanout() {
+        uint32_t abi = kHakiosCanScanoutUbwc;
+        // Registration is for producers only. Another connection of the
+        // same process must still be able to decode tagged surfaces.
+        return scanoutUbwc_ && !shotWorker_ && !t_->call(kHakiosScanout, &abi, sizeof(abi)) && abi == kHakiosScanoutUbwc;
+    }
     void setPoolEnabled(bool on) { poolEnabled_ = on; }
     bool poolEnabled() const { return poolEnabled_; }
     // Suspend reuse and detach idle buffers. Buffers held by commands and queues stay live.

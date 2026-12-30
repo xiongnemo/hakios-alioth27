@@ -77,6 +77,40 @@ fb_alioth_pieces(uint32_t width, uint32_t height, uint64_t phys, uint64_t length
 #define FB_SCAN_GPU          ((FB_SCAN_FLAGS + FB_SCAN_BODY + FB_SCAN_HEADER - 1u) & ~(FB_SCAN_HEADER - 1u))
 #define FB_SCAN_MAPPING      (FB_SCAN_HEADER + FB_SCAN_GPU)
 
+/* Automatic mode is negotiated before the first display allocation.
+ * The GPU connection holds a reference to its task. Never infer a match
+ * from a process name, a recycled pid or a later surface import. The
+ * scanout lock serializes registration, disconnection and allocation. */
+struct fb_scan_gate {
+	const void *client, *task;
+	bool ready, linear;
+};
+
+static inline bool
+fb_scan_register(struct fb_scan_gate *g, const void *client, const void *task, uint32_t abi)
+{
+	if (!g->ready || g->linear || !client || !task || abi != FB_SCAN_CAP_V1 ||
+	    (g->client && (g->client != client || g->task != task))) return false;
+	g->client = client;
+	g->task = task;
+	return true;
+}
+
+static inline void
+fb_scan_unregister(struct fb_scan_gate *g, const void *client)
+{
+	if (g->client == client) g->client = g->task = NULL;
+}
+
+static inline bool
+fb_scan_authorized(struct fb_scan_gate *g, const void *task)
+{
+	if (g->ready && !g->linear && g->client && task && g->task == task) return true;
+	/* A late hello cannot turn an existing linear pool into GPU-only slots. */
+	g->linear = true;
+	return false;
+}
+
 static inline bool
 fb_scan_v1_compatible(uint32_t format, uint32_t width, uint32_t height, uint32_t row,
     uint32_t offset, uint32_t size, uint32_t page)

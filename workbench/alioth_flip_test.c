@@ -738,6 +738,44 @@ test_hwc_latch(void)
 }
 
 static void
+test_ubwc_auto(void)
+{
+	assert(!fb_ubwc_auto_refusal(SCAN_SHOT_MAGIC, true, 4, true, true));
+	assert(fb_ubwc_auto_refusal(0, true, 4, true, true));
+	assert(fb_ubwc_auto_refusal(SCAN_SHOT_MAGIC ^ 1, true, 4, true, true));
+	assert(fb_ubwc_auto_refusal(SCAN_SHOT_MAGIC, false, 4, true, true));
+	assert(fb_ubwc_auto_refusal(SCAN_SHOT_MAGIC, true, 3, true, true));
+	assert(fb_ubwc_auto_refusal(SCAN_SHOT_MAGIC, true, 5, true, true));
+	assert(fb_ubwc_auto_refusal(SCAN_SHOT_MAGIC, true, 4, false, true));
+	assert(fb_ubwc_auto_refusal(SCAN_SHOT_MAGIC, true, 4, true, false));
+
+	int a = 0, b = 1, process = 2, other = 3;
+	struct fb_scan_gate g = {0};
+	assert(!fb_scan_register(&g, &a, &process, FB_SCAN_CAP_V1));
+	g.ready = true;
+	assert(!fb_scan_register(&g, NULL, &process, FB_SCAN_CAP_V1));
+	assert(!fb_scan_register(&g, &a, NULL, FB_SCAN_CAP_V1));
+	assert(!fb_scan_register(&g, &a, &process, FB_SCAN_CAP_V1 + 1));
+	assert(fb_scan_register(&g, &a, &process, FB_SCAN_CAP_V1));
+	assert(fb_scan_register(&g, &a, &process, FB_SCAN_CAP_V1));
+	assert(!fb_scan_register(&g, &b, &other, FB_SCAN_CAP_V1));
+	assert(!fb_scan_register(&g, &a, &other, FB_SCAN_CAP_V1));
+	assert(fb_scan_authorized(&g, &process));
+	fb_scan_unregister(&g, &b);
+	assert(fb_scan_authorized(&g, &process));
+	fb_scan_unregister(&g, &a);
+	assert(!fb_scan_authorized(&g, &process));
+	assert(!fb_scan_register(&g, &b, &other, FB_SCAN_CAP_V1));
+	struct fb_scan_gate early = { .ready = true };
+	assert(!fb_scan_authorized(&early, &process));
+	assert(!fb_scan_register(&early, &a, &process, FB_SCAN_CAP_V1));
+	struct fb_scan_gate stale = { .ready = true };
+	assert(fb_scan_register(&stale, &a, &process, FB_SCAN_CAP_V1));
+	assert(!fb_scan_authorized(&stale, &other));
+	assert(!fb_scan_authorized(&stale, &process));
+}
+
+static void
 test_ubwc_slot(void)
 {
 	assert(FB_SCAN_GPU == 10534912 && FB_SCAN_MAPPING == 10304 * 1024);
@@ -774,6 +812,12 @@ test_ubwc_slot(void)
 	assert(FB_UBWC_MAP < FB_ALIOTH_BIG_SLOT);
 	assert(fb_ubwc_allowed(1, true, true, 4, 0));
 	assert(!fb_ubwc_allowed(2, true, true, 4, 0));
+	assert(!fb_ubwc_request(0, true, true));
+	assert(fb_ubwc_request(1, false, false));
+	assert(!fb_ubwc_request(2, false, true));
+	assert(!fb_ubwc_request(2, true, false));
+	assert(fb_ubwc_request(2, true, true));
+	assert(!fb_ubwc_request(3, true, true));
 	assert(!fb_ubwc_allowed(1, false, true, 4, 0));
 	assert(!fb_ubwc_allowed(1, true, false, 4, 0));
 	assert(!fb_ubwc_allowed(1, true, true, 3, 0));
@@ -927,6 +971,7 @@ main(void)
 {
 	test_flip_timeout();
 	test_ubwc_first_frame();
+	test_ubwc_auto();
 	test_ubwc_slot();
 	test_ubwc_flip();
 	test_phase();

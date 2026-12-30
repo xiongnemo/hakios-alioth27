@@ -337,7 +337,8 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
 #define SCANOUT_SLOTS   FB_ALIOTH_SLOTS
 bool gMiniCheckPair;
 static uint32_t gScanoutWidth, gScanoutHeight;
-static bool gScanoutUbwc;
+static bool gScanoutUbwc, gScanoutAuto;
+static struct fb_scan_gate gScanoutGate;
 static IOLock * gScanoutLock;
 static struct {
 	IOMemoryDescriptor *            memory;
@@ -506,7 +507,7 @@ MiniIOSurface::free(void)
 }
 
 unsigned
-MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_pool *pool, bool ubwc)
+MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_pool *pool, bool ubwc, bool automatic)
 {
 	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare */
 	const vm_size_t bytes = ubwc ? FB_SCAN_MAPPING : PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
@@ -565,10 +566,51 @@ MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, const struct minisurf_p
 	}
 	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below 4 GB put aside for the window server's %ux%u frames, the first at %#llx\n",
 	    made, (unsigned long) (bytes >> 10), width, height, (unsigned long long) gScanoutSlot[0].phys);
-	gScanoutUbwc = ubwc && made == FB_ALIOTH_SLOTS;
+	/* Reserve the full layout but keep all automatic slots linear until
+	 * the panel has actually changed timing and the engine registers. */
+	gScanoutAuto = ubwc && automatic && made == FB_ALIOTH_SLOTS;
+	__atomic_store_n(&gScanoutUbwc, ubwc && !automatic && made == FB_ALIOTH_SLOTS, __ATOMIC_RELEASE);
 	gScanoutWidth = made != 0 ? width : 0;
 	gScanoutHeight = made != 0 ? height : 0;
 	return made;
+}
+
+bool
+MiniIOSurfaceScanoutReady(void)
+{
+	if (!gScanoutLock || !gScanoutAuto) return false;
+	IOLockLock(gScanoutLock);
+	const bool ready = !gScanoutGate.linear;
+	gScanoutGate.ready = ready;
+	IOLockUnlock(gScanoutLock);
+	return ready;
+}
+
+bool
+MiniIOSurfaceScanoutRegister(const void *client, task_t task, uint32_t abi)
+{
+	if (!gScanoutLock || !gScanoutAuto) return false;
+	IOLockLock(gScanoutLock);
+	const bool ok = fb_scan_register(&gScanoutGate, client, task, abi);
+	if (ok) __atomic_store_n(&gScanoutUbwc, true, __ATOMIC_RELEASE);
+	IOLockUnlock(gScanoutLock);
+	return ok;
+}
+
+void
+MiniIOSurfaceScanoutUnregister(const void *client)
+{
+	if (!gScanoutLock || !gScanoutAuto) return;
+	IOLockLock(gScanoutLock);
+	fb_scan_unregister(&gScanoutGate, client);
+	/* Existing encoded frames must retain the decoder and reader checks. */
+	IOLockUnlock(gScanoutLock);
+}
+
+bool
+MiniIOSurfaceScanoutCompressed(void)
+{
+	return __atomic_load_n(&gScanoutUbwc, __ATOMIC_ACQUIRE);
 }
 
 uint64_t
@@ -967,12 +1009,23 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		OSString * region = OSDynamicCast(OSString, props->getObject("IOSurfaceMemoryRegion"));
 
 		proc_selfname(who, sizeof(who));
-		const bool native = !gScanoutUbwc || (asked == format && ew == 1 && eh == 1 &&
+		const bool display = strcmp(who, "backboardd") == 0 && region && region->isEqualTo("PurpleGfxMem");
+		bool authorized = true;
+		if (display) {
+			IOLockLock(gScanoutLock);
+			if (gScanoutAuto) {
+				const bool first = !gScanoutGate.linear;
+				authorized = fb_scan_authorized(&gScanoutGate, current_task());
+				if (first && gScanoutGate.ready && !authorized)
+					IOLog("fb-ubwc: linear reason=engine ABI missing or stale before display allocation\n");
+			}
+		}
+		const bool compressed = MiniIOSurfaceScanoutCompressed();
+		const bool native = !compressed || (authorized && asked == format && ew == 1 && eh == 1 &&
 		    fb_scan_v1_compatible(format, width, height, bpr, offset, alloc, PAGE_SIZE) &&
 		    !dictNumber(props, "IOSurfaceSubsampling", 0) && !dictNumber(props, "IOSurfaceProtectionOptions", 0) &&
 		    dictNumber(props, "IOSurfaceSliceCount", 0) <= 1 && proc_selfpid() > 0);
-		if (native && strcmp(who, "backboardd") == 0 && region != NULL && region->isEqualTo("PurpleGfxMem")) {
-			IOLockLock(gScanoutLock);
+		if (native && display) {
 			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
 				/* (a piece whose last holder has let go since its surface did) */
 				if (gScanoutSlot[i].busy && gScanoutSlot[i].lingering && gScanoutSlot[i].memory->getRetainCount() == 1) {
@@ -991,7 +1044,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 					s->scanoutWComb = gScanoutSlot[i].loader;
 					/* Set once, before publication. The existing slot-wide zero
 					 * below initializes all flags and data once per generation. */
-					if (gScanoutUbwc) s->ubwcOwner = proc_selfpid();
+					if (compressed) s->ubwcOwner = proc_selfpid();
 				}
 			}
 			IOLockUnlock(gScanoutLock);
@@ -1009,6 +1062,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
 			    (unsigned long long) s->scanoutPhys);
 		} else if (strcmp(who, "backboardd") == 0) {
+			if (display) IOLockUnlock(gScanoutLock);
 			/*
 			 * One of its own of that size, made without the region: not for the display, as far as known. In one run of
 			 * seven (HZ3, 2026-12-28) a third of the frames shown had no piece and no line above said why.
