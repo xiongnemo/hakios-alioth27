@@ -100,6 +100,7 @@ as when it was one file.
 | `src/download.c` | Where a download over USB goes, and how much of it fits. |
 | `src/screenshot.c` | The frame on the panel, copied right after a page change and staged for the host (`oem screenshot`). |
 | `src/commands.c` | The commands taken over USB. |
+| `src/pick_system.c` | K40 menu child only. Read `darwin27_gsi` into the resident system reservation. |
 | `src/ramfb.c` | QEMU's display in the shape of the phone's screen. |
 
 The optional alioth snapshot reads only the existing device mapping. It checks the two ACTIVE
@@ -149,6 +150,22 @@ reads the battery through them.
 Under a UEFI started with `fastboot boot`: [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium)
 on the phones (the `hakios-uefi` repository has the two changes the UEFI needs, and a phone's device repository its own
 port), stock firmware under QEMU.
+
+## K40 RAM menu
+
+`build-pick.sh DIR` builds a separate `pick.efi` and a one-shot 27 `loader.efi`.
+`mkpick.py --help` lists the local inputs. Use `boot.img` for a temporary
+`fastboot boot` only. The 64 MiB `darwin27boot_gsi.bin` belongs in its own
+read-only DSU partition. It holds the 27 loader, kernel, small disk, identity and
+arguments. The reader checks the payload length and SHA-256 before launching
+the EFI child. Keep these files private.
+
+The picker defaults to Android after six seconds. Volume moves the highlight
+and Power confirms. The 16.5 option chains the original bootpart loader with
+its unchanged bundle pointer. The 27 child reads the existing system, supplies
+md0 and md1 in the usual order and uses temporary Data. Failure to load the
+chosen package displays an error and returns to Android after ten seconds.
+The picker uses only read operations. Neither menu selection installs a loader.
 
 ## What it writes to the phone's storage
 

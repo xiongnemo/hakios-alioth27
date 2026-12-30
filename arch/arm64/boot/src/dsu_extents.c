@@ -2,7 +2,7 @@
 /* (the DSU image's place on the storage: see "oem dsu" below) */
 static efi_status dsu_read(efi_block_io *data, uint64_t offset, uint64_t n, uint8_t *dest);
 #define DSU_MAX_EXTENTS 4096
-#include "lp_numbers.h"
+#include "../shared/lp_numbers.h"
 
 static struct {
 	uint64_t sector, count;         /* in userdata, 512-byte sectors */

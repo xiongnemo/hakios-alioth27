@@ -32,7 +32,7 @@ ufs_fnv(uint64_t h, const uint8_t *p, uint64_t n)
 	return h;
 }
 
-#include "gpt_name.h"
+#include "../shared/gpt_name.h"
 
 /* "bluetooth_a" and "bluetooth_b" are both "bluetooth": the image is the same for either slot */
 static int

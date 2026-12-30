@@ -1,7 +1,7 @@
-/* Only the dedicated K40 child is built this way. Its small disk is
- * md0. Read the existing APFS container into the same md1 reservation
- * as oem dsu load, before the ordinary 27 loader starts the kernel. */
-#include "pick_disk.h"
+/* Part of the loader (included by loader.c, not compiled alone): the K40 RAM menu child. */
+/* The resident container goes into the same reservation as oem dsu load.
+ * run.c publishes the resident system as md0 and the small disk as md1. */
+#include "../shared/pick_disk.h"
 #if LOG_PARTITION_WRITE
 #error "The RAM menu requires a memory-only log"
 #endif

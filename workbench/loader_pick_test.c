@@ -5,15 +5,15 @@
 #include <string.h>
 #include "efi.h"
 #include "src/conventions.h"
-#include "src/lp_numbers.h"
+#include "shared/lp_numbers.h"
 #define print(...) ((void)0)
 #define CHECK(x) do { ++count; if (!(x)) { ++failed; fprintf(stderr, "line %u: %s\n", __LINE__, #x); } } while (0)
 static unsigned count, failed, reads, fail_read;
 static uint8_t ufs_buffer[1 << 20], disk[16 * 4096], window[4 * 4096];
 static efi_block_io raw;
 static efi_block_io *partition_named(const char *name) { (void)name; return NULL; }
-#include "src/pick_disk.h"
-#include "src/pick.h"
+#include "shared/pick_disk.h"
+#include "shared/pick.h"
 
 static efi_status
 read_test(efi_block_io *io, uint32_t id, uint64_t lba, uint64_t bytes, void *out)

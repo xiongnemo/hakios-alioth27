@@ -3,9 +3,9 @@
 #include "efi.h"
 #include "src/conventions.h"
 #include "src/base.c"
-#include "src/gpt_name.h"
+#include "shared/gpt_name.h"
 #include "src/partition_named.c"
-#include "src/lp_numbers.h"
+#include "shared/lp_numbers.h"
 
 static uint8_t ufs_buffer[1024 * 1024] __attribute__((aligned(4096)));
 
@@ -22,8 +22,8 @@ print(const char *s)
 	}
 }
 
-#include "src/pick_disk.h"
-#include "src/pick.h"
+#include "shared/pick_disk.h"
+#include "shared/pick.h"
 
 struct menu_key { uint16_t scan, unicode; };
 struct menu_input {

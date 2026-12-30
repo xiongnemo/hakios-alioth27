@@ -340,6 +340,7 @@ F:	arch/arm64/boot/build-pick.sh
 F:	arch/arm64/boot/mkpick.py
 F:	arch/arm64/boot/efi.h
 F:	arch/arm64/boot/src/
+F:	arch/arm64/boot/shared/
 F:	arch/arm64/boot/build.sh
 F:	bench
 F:	build.config.bench
