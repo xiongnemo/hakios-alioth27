@@ -4526,7 +4526,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if (!gmem && gmemHeavy_ != gmemNative_ && a6xx::kChipId == 0x06050002u &&
                 policy == kGmemFetchWeight && gmemMinDraws_ == 32 && pass.color0 &&
                 plan.samples == 1 && pass.level == 0 &&
-                (gmemNative_ ? (pass.color0->width() == 1080 && pass.color0->height() == 2400 && !pass.slice &&
+                // (1088 x 2432: CoreAnimation's own surfaces of the screen's size, rounded up to 32. The way home drew eleven
+                // layers into one in 6.2 to 6.6 ms, sysmem by its light history)
+                (gmemNative_ ? (((pass.color0->width() == 1080 && pass.color0->height() == 2400) ||
+                                 (pass.color0->width() == 1088 && pass.color0->height() == 2432)) && !pass.slice &&
                                 !pass.depth && !pass.stencil && !pass.resolve && pass.color0->format() == PixelFormat::kBGRA8Unorm)
                              : (pass.color0->width() == 828 && pass.color0->height() == 1792))) {
                 heavyPeak = peak;

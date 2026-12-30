@@ -7990,9 +7990,10 @@ TEST(a_pass_of_full_layers_goes_to_tiles_where_they_do_not_wait) {
 // taken back to sysmem under 60 draws): eight full layers go to tiles, eight small draws do not.
 TEST(full_layers_go_to_tiles_after_light_passes_at_their_place) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
-    for (bool layers : {true, false}) for (bool waits : {false, true}) {
+    for (bool rounded : {false, true}) for (bool layers : {true, false}) for (bool waits : {false, true}) {
+        const uint32_t W = rounded ? 1088 : 1080, H = rounded ? 2432 : 2400;
         Rig r;
-        auto t = target(r, 1080, 2400, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto t = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
         RenderPass a;
         a.color0 = t.get();
         a.load = LoadAction::kLoad;
@@ -8006,7 +8007,7 @@ TEST(full_layers_go_to_tiles_after_light_passes_at_their_place) {
             cb->setGmemOff(0x04000200u);
             cb->setGmemNative(true);
             for (unsigned i = 0; i < (last ? 8u : 1u); ++i) {
-                Draw d = wholeDraw(6, 1080, 2400);
+                Draw d = wholeDraw(6, W, H);
                 if (!last || !layers) d.scissor = {0, 0, 64, 64};
                 CHECK(cb->draw(flatProgram(), a, d, Bindings{}, Bindings{}));
             }
