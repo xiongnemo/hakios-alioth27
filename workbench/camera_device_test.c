@@ -1015,6 +1015,7 @@ typedef void *id;
 typedef const char *SEL;
 typedef void (*IMP)(void);
 static bool want_still;
+static bool test_spatial(id source, SEL cmd) { (void)cmd; return source != NULL; }
 static int edges, skipped, finished, failures_logged;
 static id test_tap(id request, SEL cmd) { (void)cmd; return request; }
 static bool graph_has_still(id self) { return self && want_still; }
@@ -1048,6 +1049,8 @@ replace(const char *cls, const char *method, const char *types, IMP hook, IMP *s
 	(void)cls; (void)hook;
 	if (!strcmp(types, "@@:")) *saved = (IMP)test_tap;
 	else if (!strcmp(method, "connectOutput:toInput:pipelineStage:deferredAttach:")) *saved = (IMP)test_edge;
+	else if (!strcmp(cls, "FigCaptureSourceConfiguration") && !strcmp(method, "spatialOverCaptureEnabled") &&
+	    !strcmp(types, "B@:")) *saved = (IMP)test_spatial;
 	else if (!strcmp(method, "start:")) *saved = (IMP)test_start;
 	else if (!strcmp(method, "commitConfigurationWithID:error:")) *saved = (IMP)test_commit;
 	else if (!strcmp(method, "graph:didFinishStartingWithError:")) *saved = (IMP)test_finish;
@@ -1065,6 +1068,11 @@ check_connections(bool one)
 	char token;
 	id g = &token;
 	graph_hooks();
+	CHECK(!install_plain_source(false, true) && !install_plain_source(true, false), "explicit opt-in and live sink hook required");
+	CHECK(install_plain_source(true, true), "source flag selector and type");
+	bool spatial = source_spatial(g, NULL);
+	CHECK(!source_spatial(NULL, NULL) && spatial == !one, "only the live rear device drops the spatial request");
+	CHECK(!(spatial && one), "parsed camera source cannot pair spatial=YES with primary=NO");
 	want_still = true;
 	CHECK(tap_thumbnails(g, NULL) == (one ? NULL : g) && !tap_thumbnails(NULL, NULL), "thumbnail tap");
 	CHECK(tap_companion(g, NULL) == (one ? NULL : g) && tap_iris(g, NULL) == (one ? NULL : g),
