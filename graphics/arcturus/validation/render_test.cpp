@@ -8209,10 +8209,15 @@ TEST(merge_button_page_and_scanout) {
         const bool intermediate = mode == clearSurface || mode == aliasSurface || mode == noProof;
         alignas(16384) uint8_t bytes[16384]{};
         Rig r;
+        const bool stamped = mode == clearHost || mode == clearSurface;
+        if (stamped) {
+            r.fake->stampReplies(kStampVersion | 1u);
+            r.gpu->setPageStamps(true);
+        }
         std::string why;
         auto host = hostBuffer(*r.gpu, bytes, sizeof bytes, &why);
         CHECK(host && host->bo().host());
-        r.fake->setPageChecks(mode != linear && mode != noProof);
+        r.fake->setPageChecks(!stamped && mode != linear && mode != noProof);
         r.gpu->setScanoutUbwc(true);
         r.fake->addSurface(83, W, H, 4352, 0x42475241u, 0, ubwc ? kHakiosScanoutUbwc : 1);
         TextureDesc desc;
@@ -8303,6 +8308,8 @@ TEST(merge_button_page_and_scanout) {
         CHECK_EQ(m.side, m.shader + m.query + m.indirect + m.patch + m.image + m.missing + m.binding + m.unknown);
         CHECK_EQ(m.details.size(), std::min<size_t>(m.binding, 24));
         if (mode == clearHost || mode == clearSurface) {
+            CHECK_EQ(m.pageCalls, 0u);
+            CHECK_EQ(m.stamped, m.proved);
             CHECK(m.proved > 0);
             CHECK_EQ(m.aliases + m.unproved, 0u);
             CHECK_EQ(m.reached, 19u);
@@ -8416,6 +8423,88 @@ TEST(merge_page_generations) {
     alias = afterAlias.collision(*gem, 0, *a, 0);
     CHECK(alias && !strcmp(alias, "page-alias"));
     CHECK_EQ(afterAlias.pageHits, 1u);
+}
+
+// Three M3B recordings each ran out of the 192-call query budget. Full
+// allocation stamps must also cover a rotated arena and the last 240 KiB
+// texture, without relying on a prior command buffer warming a pair cache.
+TEST(merge_stamp_pressure) {
+    Rig r;
+    r.gpu->setPoolEnabled(true);
+    r.gpu->setPageStamps(true);
+    r.fake->stampReplies(kStampVersion | 1u);
+    r.fake->setPageChecks(false);
+    alignas(16384) uint8_t data[32768]{};
+    std::string why;
+    auto arena = hostBuffer(*r.gpu, data, sizeof(data), &why);
+    CHECK(arena);
+    if (!arena) return;
+    arena->markArena();
+    constexpr unsigned W = 1080, H = 2400;
+    r.fake->addSurface(83, W, H, 4352, 0x42475241u);
+    TextureDesc d;
+    d.width = W;
+    d.height = H;
+    d.format = PixelFormat::kBGRA8Unorm;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto surface = Texture::wrapSurface(*r.gpu, 83, d, &why);
+    CHECK(surface);
+    if (!surface) return;
+    std::vector<std::shared_ptr<Texture>> images;
+    for (unsigned i = 0; i < 193; ++i) images.push_back(target(r, 32, 32));
+    images.push_back(target(r, 240, 128, kTextureUsageRead, PixelFormat::kRGBA16Float));
+    uint32_t poolHandle = images.back()->buffer()->bo().handle();
+    r.fake->stampReplies(0);
+    for (int q = 0; q < 3; ++q) {
+        CommandBuffer::MergeStats m;
+        for (auto& image : images) {
+            auto& b = *image->buffer();
+            CHECK(!m.collision(*arena, 0, b, 0));
+            CHECK(!m.collision(b, 0, *surface->buffer(), 83));
+            CHECK(!m.collision(*surface->buffer(), 83, b, 0));
+        }
+        CHECK_EQ(m.pageCalls + m.budget + m.unproved, 0u);
+        CHECK_EQ(m.stamped, 388u);
+        CHECK_EQ(m.proved, m.stamped);
+        CHECK(!strcmp(m.collision(*arena, 83, *surface->buffer(), 83), "surface"));
+        images.pop_back();
+        images.push_back(target(r, 240, 128, kTextureUsageRead, PixelFormat::kRGBA16Float));
+        CHECK_EQ(poolHandle, images.back()->buffer()->bo().handle());
+    }
+}
+
+TEST(merge_stamp_only_proves_separation) {
+    Rig r;
+    r.gpu->setPageStamps(true);
+    r.fake->stampReplies(kStampVersion | 4u);
+    alignas(16384) uint8_t data[32768]{};
+    std::string why;
+    auto a = hostBuffer(*r.gpu, data, sizeof(data), &why);
+    CHECK(a);
+    if (!a) return;
+    auto overlap = hostBuffer(*r.gpu, data + 16384, 16384, &why);
+    CommandBuffer::MergeStats m;
+    CHECK(!strcmp(m.collision(*a, 0, *overlap, 0), "cpu"));
+    // Serial 4 sets bits 4 and 19. Ambiguous, equal, malformed, old
+    // and exhausted stamps must all require a fresh comparison.
+    const uint32_t shared = kStampValid | 16u | (1u << 19);
+    for (auto reply : {std::pair<uint32_t, uint32_t>{kStampVersion | 6u, shared},
+                       {kStampVersion | 6u, shared | 1u}, {kStampVersion | 6u, 0u},
+                       {kStampVersion | 6u, kStampValid | 8u}, {kStampVersion | 4u, kStampValid},
+                       {kStampVersion, kStampValid}, {0xb0000006u, kStampValid}, {0u, 0u}}) {
+        r.fake->stampReplies(reply.first, reply.second);
+        auto b = target(r, 32, 32);
+        r.fake->aliasPages(a->bo().handle(), b->buffer()->bo().handle());
+        CommandBuffer::MergeStats refused;
+        auto result = refused.collision(*a, 0, *b->buffer(), 0);
+        CHECK(result && !strcmp(result, "page-alias"));
+        CHECK_EQ(refused.pageCalls, 1u);
+        CHECK_EQ(refused.stamped, 0u);
+    }
+    r.fake->stampReplies(kStampVersion | 9u, kStampValid | 16u | (1u << 18));
+    auto distinct = target(r, 32, 32);
+    CHECK(!m.collision(*distinct->buffer(), 0, *a, 0));
+    CHECK_EQ(m.stamped, 1u);
 }
 
 TEST(merge_page_budget) {

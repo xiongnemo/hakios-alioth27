@@ -3805,6 +3805,7 @@ hm_color_fb_path(const char *arg, const char *name)
 
 static bool hm_gmem_prefix;
 static bool hm_merge_rename;
+static bool hm_merge_stamps;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_part, hm_cover_probe, hm_split_probe;
 static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single, hm_gmem_split;
@@ -4795,6 +4796,7 @@ hm_device_policy(uint32_t chip)
 		const char *mine = strcmp(name, "ArcFetch") == 0 ? getenv("ARC_ARGS") : NULL;
 		hm_pass_merge = mine != NULL && strstr(mine, "metal_merge=") != NULL ? hm_metal_opt_in(chip, name, mine, "metal_merge") :
 		    hm_metal_opt_in(chip, name, args, "metal_merge");
+		hm_merge_stamps = hm_pass_merge && hm_vendor_way(chip, name, args, mine, "metal_merge_stamp");
 		hm_merge_rename = hm_pass_merge && hm_rename_requested(chip, name, mine ? mine : args);
 		if (hm_merge_rename) hm_print("metal-merge: private mask versions enabled for %s\n", name);
 		if (hm_pass_merge) hm_print("metal-merge: passes into the same attachments joined in %s\n", name);
@@ -4938,6 +4940,7 @@ hm_device_policy(uint32_t chip)
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
 	const uint32_t chip = (uint32_t)arcturus_engine_gpu_id(_gpu);
 	hm_device_policy(chip);
+	arcturus_engine_device_set_page_stamps(_gpu, hm_merge_stamps);
 	arcturus_engine_device_set_xr(_gpu, hm_xr);
 	arcturus_engine_device_set_ms_stencil(_gpu, hm_ms_stencil);
 	arcturus_engine_device_set_apple3(_gpu, hm_apple3_enabled());
@@ -10776,8 +10779,9 @@ hm_merge_note(arcturus_engine_cb *cb)
 			    "image=%u missing=%u binding=%u unknown=%u proved=%u unproved=%u alias=%u!\n", q, m.words, m.reached, m.isolated, m.shader,
 			    m.query, m.indirect, m.patch, m.image, m.missing, m.binding, m.unknown, m.proved, m.unproved, m.aliases);
 			if (m.pageCalls || m.pageHits || m.budget)
-				hm_print("metal-merge: q=%u calls=%u cached=%u budget=%u page_ns=%llu!\n",
-				    q, m.pageCalls, m.pageHits, m.budget, (unsigned long long)m.pageNs);
+				hm_print("metal-merge: q=%u calls=%u cached=%u budget=%u page_ns=%llu stamped=%u proof_ns=%llu!\n",
+				    q, m.pageCalls, m.pageHits, m.budget, (unsigned long long)m.pageNs,
+				    m.stamped, (unsigned long long)m.proofNs);
 			if (hm_merge_rename && (m.reached || m.multi || m.reasons[0]))
 				hm_print("metal-merge: q=%u idleAux=%u multi=%u%s!\n", q, m.auxIdle, m.multi, m.reasons);
 			if (hm_merge_rename)

@@ -4141,13 +4141,34 @@ const char* CommandBuffer::MergeStats::collision(const Buffer& a, uint32_t as, c
     if ((x.protectedScanout() && !bs && !y.surfaceId()) ||
         (y.protectedScanout() && !as && !x.surfaceId())) return nullptr;
     const uint64_t low = std::min(x.instance(), y.instance()), high = std::max(x.instance(), y.instance());
-    for (const auto& pair : pairs) if (pair.low == low && pair.high == high) return pair.reason;
+    // A few hundred distinct pairs on a button frame, visited again for
+    // every binding. Hash only for lookup, always compare both instances.
+    if (pageIndex.empty()) pageIndex.resize(1024);
+    const size_t mask = pageIndex.size() - 1;
+    size_t slot = size_t(((low * 0x9e3779b97f4a7c15ull) ^ (high * 0xc2b2ae3d27d4eb4full)) >> 54);
+    while (pageIndex[slot]) {
+        const auto& pair = pairs[pageIndex[slot] - 1];
+        if (pair.low == low && pair.high == high) return pair.reason;
+        slot = (slot + 1) & mask;
+    }
     bool cached = false;
-    const char* reason = x.checkPages(y, pageCalls < 192, cached, pageNs);
+    const auto begin = x.proofTime();
+    const char* reason = nullptr;
+    if (x.stampedApart(y)) {
+        cached = true;
+        ++stamped;
+    } else {
+        reason = x.checkPages(y, pageCalls < 192, cached, pageNs);
+    }
+    const auto end = x.proofTime();
+    if (end > begin) proofNs += uint64_t(end - begin);
     if (reason && !std::strcmp(reason, "budget")) { ++budget; return reason; }
     if (cached) ++pageHits;
     else ++pageCalls;
-    if (pairs.size() < 512) pairs.push_back({low, high, reason});
+    if (pairs.size() < pageIndex.size() / 2) {
+        pairs.push_back({low, high, reason});
+        pageIndex[slot] = uint16_t(pairs.size());
+    }
     if (!reason) ++proved;
     else if (std::strcmp(reason, "page-alias") == 0) ++aliases;
     else ++unproved;
@@ -4441,6 +4462,7 @@ void CommandBuffer::maskReads(const Program& program, const Draw& d, const Bindi
     for (auto& v : versions_) {
         if (!v.source) continue;
         const auto& buf = *v.source->buffer();
+        const unsigned budgetBefore = merge_.budget;
         auto aliases = [&](const Buffer* b) { return b && merge_.collision(buf, 0, *b, 0); };
         bool bad = aliases(d.indexBuffer) || aliases(d.indirect);
         for (const Bindings* stage : {&vs, &fs}) {
@@ -4459,14 +4481,21 @@ void CommandBuffer::maskReads(const Program& program, const Draw& d, const Bindi
                 v.slots.push_back(table + layout.fsTex + 64 * i);
             }
         }
-        if (bad) v.source.reset();
+        if (bad) {
+            ++merge_.maskReasons[merge_.budget != budgetBefore ? "dropBudget" : "dropBinding"];
+            v.source.reset();
+        }
     }
 }
 
 bool CommandBuffer::planMove(const Texture& t, MaskMove& move) {
     using namespace a6xx;
     auto i = std::find_if(versions_.begin(), versions_.end(), [&](const MaskVersion& v) { return v.source.get() == &t; });
-    if (i == versions_.end() || i->slots.empty()) { ++merge_.untracked; return false; }
+    if (i == versions_.end() || i->slots.empty()) {
+        ++merge_.maskReasons[i == versions_.end() ? "noSource" : "noSamples"];
+        ++merge_.untracked;
+        return false;
+    }
     const auto& b = t.buffer();
     // Only this CB's references to the storage may accompany its owner.
     const auto refs = std::count_if(kept_.begin(), kept_.end(), [&](const auto& u) { return u.get() == b.get(); });

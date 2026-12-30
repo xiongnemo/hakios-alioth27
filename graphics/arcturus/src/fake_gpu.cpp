@@ -3136,7 +3136,14 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         auto* i = static_cast<MsmGemInfo*>(data);
         auto b = buffers_.find(i->handle);
         if (b == buffers_.end()) return ENOENT;
-        if (i->info == kInfoGetIova) { i->value = b->second.iova; return 0; }
+        if (i->info == kInfoGetIova) {
+            i->value = b->second.iova;
+            if (nextStamp_ && !i->len && i->pad == kStampRequest) {
+                i->len = nextStamp_++;
+                i->pad = prior_;
+            }
+            return 0;
+        }
         if (i->info == kInfoScanout) { i->value = 0; return 0; }
         if (i->info == kInfoDisjoint) {
             if (!pageChecks_) return ENOSYS;

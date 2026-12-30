@@ -94,6 +94,7 @@ arcturus_engine_device *arcturus_engine_open_fake(void);
 void arcturus_engine_device_set_xr(arcturus_engine_device *device, int enabled);
 void arcturus_engine_enable_xr_round(int enabled);   /* process option, before pipeline creation */
 void arcturus_engine_device_set_ms_stencil(arcturus_engine_device *device, int enabled);
+void arcturus_engine_device_set_page_stamps(arcturus_engine_device *device, int enabled);
 void arcturus_engine_device_set_scanout_ubwc(arcturus_engine_device *device, int enabled);
 /* All clients must read protected slots. Only backboardd registers as their producer. */
 bool arcturus_engine_device_auto_scanout(arcturus_engine_device *device, bool producer);
@@ -794,7 +795,8 @@ typedef struct arcturus_merge_stats {
     uint32_t reached, words, isolated;
     uint32_t proved, unproved, aliases;
     uint32_t pageHits, pageCalls, budget, auxIdle, multi;
-    uint64_t pageNs;
+    uint64_t pageNs, proofNs;
+    uint32_t stamped;
     char reasons[384];
 } arcturus_merge_stats;
 bool arcturus_engine_cb_merge_detail(arcturus_engine_cb *cb, unsigned i, char *text, size_t capacity);
