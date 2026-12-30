@@ -38,7 +38,7 @@ static int kernel_map, hakios_smmu_lock, depth;
 static unsigned checks, failures, writes, syncs, delay, skips, flush, locks, reads;
 static vm_offset_t fail_map, bad_pa;
 static uint64_t pa_value;
-static vm_offset_t change_at, reacquire_at;
+static vm_offset_t change_at, reacquire_at, stuck_at;
 static uint32_t changed_bits;
 static unsigned reacquire;
 static bool leaving, timeout, no_mem, refuse_fault;
@@ -161,7 +161,9 @@ wr(vm_offset_t addr, uint32_t value)
 	if (addr == change_at) {
 		value ^= changed_bits;
 	}
-	CELL(addr) = value;
+	if (addr != stuck_at) {
+		CELL(addr) = value;
+	}
 	if (addr == reacquire_at) {
 		/* After the routes, SCTLR and TLB have already been restored. */
 		if (!reacquire) {
@@ -186,7 +188,7 @@ setup(void)
 	leaving = timeout = no_mem = refuse_fault = false;
 	writes = reads = delay = skips = syncs = flush = locks = 0;
 	fail_map = bad_pa = pa_value = 0;
-	change_at = reacquire_at = changed_bits = reacquire = 0;
+	change_at = reacquire_at = stuck_at = changed_bits = reacquire = 0;
 	frames = 0x40000000;
 	ring_frame_bytes = 5008u * 3000u;
 	ring_place_bytes = round_page(ring_frame_bytes) + PLACE_SPARE;
@@ -368,6 +370,45 @@ attributes(void)
 	}
 }
 
+/* A register that keeps our value when the old one is written back. The two attributes of a bank that is off may, and the
+ * camera opens again after it. A route, a match, the enable bit or a table register may not. */
+static void
+stuck(void)
+{
+	for (unsigned i = 0; i < KONA_DMA_REGS; i++) {
+		bool attr = i == KONA_DMA_ATTR || i == KONA_DMA_ATTR2;
+		setup();
+		CHECK(kona_dma_up());
+		vm_offset_t addr = kona_dma.reg[i].addr;
+		uint32_t ours = CELL(addr);
+		if (ours == kona_dma.reg[i].prior) {
+			continue;
+		}
+		stuck_at = addr;
+		CHECK(kona_dma_down() == attr);
+		CHECK(CELL(addr) == ours);
+		if (!attr) {
+			quarantined();
+			continue;
+		}
+		CHECK(!kona_dma.quarantine && !kona_dma.taken && !kona_dma.active);
+		for (unsigned again = 0; again < 2; again++) {
+			page_tables = 0; /* the driver's own close gives them back */
+			writes = flush = 0;
+			CHECK(kona_dma_up() && kona_dma.reg[i].prior == ours);
+			CHECK(kona_dma_down() && !kona_dma.quarantine && !kona_dma.taken && !kona_dma.active);
+		}
+		/* the same register, the bank taken by somebody meanwhile: still refused */
+		setup();
+		CHECK(kona_dma_up());
+		stuck_at = addr;
+		reacquire = 5;
+		reacquire_at = kona_dma.reg[i + 1].addr;
+		CHECK(!kona_dma_down());
+		quarantined();
+	}
+}
+
 static void
 rollback(void)
 {
@@ -384,8 +425,14 @@ rollback(void)
 		setup();
 		CHECK(kona_dma_up());
 		skips = writes + i;
-		CHECK(!kona_dma_down());
-		quarantined();
+		/* the last two are the bank's attributes: a bank that is off may keep ours (stuck) */
+		bool attr = KONA_DMA_REGS - i <= KONA_DMA_ATTR;
+		CHECK(kona_dma_down() == attr);
+		if (attr) {
+			CHECK(!kona_dma.quarantine && !kona_dma.taken && !kona_dma.active);
+		} else {
+			quarantined();
+		}
 	}
 	for (unsigned i = 0; i < KONA_DMA_REGS; i++) {
 		setup();
@@ -421,6 +468,7 @@ main(void)
 	normal();
 	rollback();
 	attributes();
+	stuck();
 	printf("alioth_camera_dma_test: %u checks, %u failed\n", checks, failures);
 	return failures != 0;
 }

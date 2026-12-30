@@ -251,6 +251,14 @@ kona_dma_restore(void)
 			say("camera: alioth DMA restore attr step=%u prior=%#x readback=%#x diff=%#x reserved=%#x\n",
 			    i, prior, back, diff, reserved);
 			diff &= ~reserved;
+			/* The bank's kind can be a one-way door: on the K40 CBAR read 0 before us and kept our stage 1 value when 0
+			 * was written back. Such a bank is off and no stream points at it (just checked), and whoever takes it next
+			 * writes its kind first, as Linux does (arm_smmu_write_context_bank only clears SCTLR of a bank given back).
+			 * Exactly the value we left passes, nothing else. */
+			if (diff && back == kona_dma.reg[i].seen) {
+				say("camera: alioth DMA restore attr step=%u keeps our value, the bank is off\n", i);
+				diff = 0;
+			}
 		}
 		if (diff) {
 			say("camera: alioth DMA restore readback step=%u\n", i);
