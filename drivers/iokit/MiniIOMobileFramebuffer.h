@@ -16,6 +16,10 @@ struct fb_phase {
 static inline bool
 fb_phase_start(struct fb_phase *p, uint32_t mode, bool fast, uint32_t measured)
 {
+	/* The flip path also tests period directly. A rejected restart must
+	 * disarm it, and a verified restart needs a new frame counter base. */
+	p->anchor = p->base = 0;
+	p->frame = p->first = p->period = 0;
 	if (mode != 1 || !fast || measured < 8000 || measured > 8500) return false;
 	p->period = measured;
 	return true;

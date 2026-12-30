@@ -446,7 +446,8 @@ failures(void)
 	reset(); ignored = INTF + 0x288;
 	assert(!start() && packets == 14 && !p.pending && !strcmp(p.error, "K11A timing"));
 	reset(); no_fast = true;
-	assert(!start() && p.after.sent == 30 && !p.pending && packets == 14);
+	assert(!start() && p.after.sent == 30 && !p.pending && !p.active && packets == 14);
+	assert(*reg(INTF + 0x288) == K11A_SYNC60 && *reg(CC + K11A_MDP_CFG) == K11A_MDP300);
 	for (unsigned packet = 1; packet <= 7; ++packet) {
 		reset(); fail_at = packet;
 		assert(!start() && !p.pending && !p.active && p.voted && packets >= 8);
