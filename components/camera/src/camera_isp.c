@@ -594,6 +594,63 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0_
 	memcpy(uv_out, luv, (width + 1) & ~1u);
 }
 
+/* One 420f chroma pair owns exactly these four pixels. Keep the established
+ * Q12 shading and Q8 matrix rounding, including the green half-step. Do not
+ * round chroma per pixel. Only the unchanged gamma lookup is non-linear. */
+typedef int32_t isp_quad __attribute__((vector_size(16)));
+
+static inline isp_quad
+preview_gain(const int32_t *u, const int32_t *v, unsigned a, unsigned b, isp_quad fx)
+{
+	isp_quad left = { u[a], u[b], v[a], v[b] };
+	isp_quad right = { u[a + 1], u[b + 1], v[a + 1], v[b + 1] };
+
+	return left + (((right - left) * fx) >> 12);
+}
+
+static void
+preview_pairs(const struct isp *isp, const uint8_t *top[2], size_t stride, int32_t rg[2][3][LSC_W],
+    const uint32_t *col_byte, const uint8_t *col_o, const uint8_t *seg, const uint16_t *weight,
+    const int32_t m[3][3], const int32_t k[9], uint8_t *yo[2], uint8_t *uv, uint32_t width)
+{
+	for (uint32_t x = 0; x < width; x += 2) {
+		int v[4][4];
+		for (int i = 0; i < 4; ++i) {
+			unsigned j = x + (i & 1);
+			cell(top[i >> 1] + col_byte[j], stride, col_o[j] >> 1, v[i]);
+		}
+		isp_quad fx = { weight[x], weight[x + 1], weight[x], weight[x + 1] };
+		unsigned a = seg[x], b = seg[x + 1];
+		isp_quad r = { v[0][0], v[1][0], v[2][0], v[3][0] };
+		isp_quad g = { v[0][1] + v[0][2], v[1][1] + v[1][2], v[2][1] + v[2][2], v[3][1] + v[3][2] };
+		isp_quad blue = { v[0][3], v[1][3], v[2][3], v[3][3] };
+		r = (r * preview_gain(rg[0][0], rg[1][0], a, b, fx)) >> 12;
+		g = (g * preview_gain(rg[0][1], rg[1][1], a, b, fx)) >> 13;
+		blue = (blue * preview_gain(rg[0][2], rg[1][2], a, b, fx)) >> 12;
+		isp_quad y = { 32768, 32768, 32768, 32768 };
+		int32_t sum[3];
+		for (int c = 0; c < 3; ++c) {
+			isp_quad ix = (r * m[c][0] + g * m[c][1] + blue * m[c][2] + 128) >> 8;
+			ix &= ~(ix < 0);
+			ix |= ix > 4095;
+			ix &= 4095;
+			isp_quad p = { isp->gamma[ix[0]], isp->gamma[ix[1]], isp->gamma[ix[2]], isp->gamma[ix[3]] };
+			y += p * k[c];
+			sum[c] = p[0] + p[1] + p[2] + p[3];
+		}
+		y >>= 16;
+		yo[0][x] = y[0];
+		yo[0][x + 1] = y[1];
+		yo[1][x] = y[2];
+		yo[1][x + 1] = y[3];
+		for (int c = 0; c < 2; ++c) {
+			const int32_t *w = k + 3 + 3 * c;
+			int32_t z = (w[0] * sum[0] + w[1] * sum[1] + w[2] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
+			uv[x + c] = (uint8_t)(z < 0 ? 0 : z > 255 ? 255 : z);
+		}
+	}
+}
+
 /*
  * The moving picture the quick way: the same picture as render_line() and nv12_pair() make of the
  * nearest cell for each pixel (the picture no larger than the crop's cells), in whole numbers and in
@@ -606,7 +663,7 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0_
  */
 static bool
 render_nv12_nearest(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
-    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range, bool four)
 {
 	static const int32_t full[9] = { 19595, 38470, 7471, -11058, -21710, 32768, 32768, -27439, -5329 };
 	static const int32_t video[9] = { 16829, 33039, 6416, -9714, -19070, 28784, 28784, -24103, -4681 };
@@ -696,55 +753,59 @@ render_nv12_nearest(const struct isp *isp, const struct hakios_camera_frame *f, 
 				}
 			}
 		}
-		int32_t sum[3] = { 0, 0, 0 };
-		for (uint32_t x = 0; x < width; x++) {
-			const uint32_t cb = col_byte[x], o = col_o[x], seg = col_seg[x], fx = col_fx[x];
+		if (four) {
+			preview_pairs(isp, top, f->stride, rg, col_byte, col_o, col_seg, col_fx, m, k, yo, uvo, width);
+		} else {
+			int32_t sum[3] = { 0, 0, 0 };
+			for (uint32_t x = 0; x < width; x++) {
+				const uint32_t cb = col_byte[x], o = col_o[x], seg = col_seg[x], fx = col_fx[x];
 
-			for (int l = 0; l < 2; l++) {
-				const uint8_t *g0 = top[l] + cb, *gl = g0 + f->stride;
-				int v[4];
+				for (int l = 0; l < 2; l++) {
+					const uint8_t *g0 = top[l] + cb, *gl = g0 + f->stride;
+					int v[4];
 
-				v[0] = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - 64;
-				v[1] = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - 64;
-				v[2] = (gl[o] << 2 | (gl[4] >> (o * 2) & 3)) - 64;
-				v[3] = (gl[o + 1] << 2 | (gl[4] >> (o * 2 + 2) & 3)) - 64;
-				for (int i = 0; i < 4; i++) {
-					v[i] = v[i] < 0 ? 0 : v[i];
+					v[0] = (g0[o] << 2 | (g0[4] >> (o * 2) & 3)) - 64;
+					v[1] = (g0[o + 1] << 2 | (g0[4] >> (o * 2 + 2) & 3)) - 64;
+					v[2] = (gl[o] << 2 | (gl[4] >> (o * 2) & 3)) - 64;
+					v[3] = (gl[o + 1] << 2 | (gl[4] >> (o * 2 + 2) & 3)) - 64;
+					for (int i = 0; i < 4; i++) {
+						v[i] = v[i] < 0 ? 0 : v[i];
+					}
+					const int32_t (*q)[LSC_W] = rg[l];
+					int32_t gr = q[0][seg] + (((q[0][seg + 1] - q[0][seg]) * (int32_t)fx) >> 12);
+					int32_t gg = q[1][seg] + (((q[1][seg + 1] - q[1][seg]) * (int32_t)fx) >> 12);
+					int32_t gb = q[2][seg] + (((q[2][seg + 1] - q[2][seg]) * (int32_t)fx) >> 12);
+					int32_t R = (v[r] * gr) >> 12, G = ((v[g1] + v[g2]) * gg) >> 13, B = (v[b] * gb) >> 12;
+					uint8_t px[3];
+
+					for (int c = 0; c < 3; c++) {
+						int32_t o2 = (m[c][0] * R + m[c][1] * G + m[c][2] * B + 128) >> 8;
+
+						px[c] = isp->gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2];
+					}
+					if (yo[l] != NULL) {
+						yo[l][x] = (uint8_t)((k[0] * px[0] + k[1] * px[1] + k[2] * px[2] + oy) >> 16);
+					}
+					/* (a picture of an odd height: its last line counted twice for the chroma, as nv12_pair() has it) */
+					sum[0] += px[0];
+					sum[1] += px[1];
+					sum[2] += px[2];
 				}
-				const int32_t (*q)[LSC_W] = rg[l];
-				int32_t gr = q[0][seg] + (((q[0][seg + 1] - q[0][seg]) * (int32_t)fx) >> 12);
-				int32_t gg = q[1][seg] + (((q[1][seg + 1] - q[1][seg]) * (int32_t)fx) >> 12);
-				int32_t gb = q[2][seg] + (((q[2][seg + 1] - q[2][seg]) * (int32_t)fx) >> 12);
-				int32_t R = (v[r] * gr) >> 12, G = ((v[g1] + v[g2]) * gg) >> 13, B = (v[b] * gb) >> 12;
-				uint8_t px[3];
+				if ((x & 1) == 1 || x + 1 == width) {
+					if ((x & 1) == 0) {
+						/* (an odd width: the last column counted twice) */
+						sum[0] *= 2;
+						sum[1] *= 2;
+						sum[2] *= 2;
+					}
+					int32_t cbv = (k[3] * sum[0] + k[4] * sum[1] + k[5] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
+					int32_t crv = (k[6] * sum[0] + k[7] * sum[1] + k[8] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
+					uint32_t ux = x & ~1u;
 
-				for (int c = 0; c < 3; c++) {
-					int32_t o2 = (m[c][0] * R + m[c][1] * G + m[c][2] * B + 128) >> 8;
-
-					px[c] = isp->gamma[o2 < 0 ? 0 : o2 > 4095 ? 4095 : o2];
+					uvo[ux] = (uint8_t)(cbv < 0 ? 0 : cbv > 255 ? 255 : cbv);
+					uvo[ux + 1] = (uint8_t)(crv < 0 ? 0 : crv > 255 ? 255 : crv);
+					sum[0] = sum[1] = sum[2] = 0;
 				}
-				if (yo[l] != NULL) {
-					yo[l][x] = (uint8_t)((k[0] * px[0] + k[1] * px[1] + k[2] * px[2] + oy) >> 16);
-				}
-				/* (a picture of an odd height: its last line counted twice for the chroma, as nv12_pair() has it) */
-				sum[0] += px[0];
-				sum[1] += px[1];
-				sum[2] += px[2];
-			}
-			if ((x & 1) == 1 || x + 1 == width) {
-				if ((x & 1) == 0) {
-					/* (an odd width: the last column counted twice) */
-					sum[0] *= 2;
-					sum[1] *= 2;
-					sum[2] *= 2;
-				}
-				int32_t cbv = (k[3] * sum[0] + k[4] * sum[1] + k[5] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
-				int32_t crv = (k[6] * sum[0] + k[7] * sum[1] + k[8] * sum[2] + (128 << 18) + (1 << 17) - 1) >> 18;
-				uint32_t ux = x & ~1u;
-
-				uvo[ux] = (uint8_t)(cbv < 0 ? 0 : cbv > 255 ? 255 : cbv);
-				uvo[ux + 1] = (uint8_t)(crv < 0 ? 0 : crv > 255 ? 255 : crv);
-				sum[0] = sum[1] = sum[2] = 0;
 			}
 		}
 		memcpy(y + (size_t)row * y_stride, yline[0], width);
@@ -981,19 +1042,19 @@ render_nv12_bilinear(const struct isp *isp, const struct hakios_camera_frame *f,
 	return true;
 }
 
-void
+bool
 isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
 {
 	uint8_t line[2][3 * 8192];
 
-	if (width > 8192) {
-		return;
-	}
-	if (!isp_reference && (render_nv12_nearest(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range) ||
-	    render_nv12_bilinear(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range))) {
-		return;
-	}
+	if (width > 8192) return false;
+	bool four = isp->preview4 && !video_range && isp->zoom == 1 && f->format == 1 && f->bayer == 0 &&
+	    f->width == 4000 && f->height == 3000 && f->stride == 5008 && width == 1504 && height == 1128;
+	if (!isp_reference && render_nv12_nearest(isp, f, raw, y, y_stride, uv, uv_stride,
+	    width, height, first_row, end_row, video_range, four)) return four;
+	if (!isp_reference && render_nv12_bilinear(isp, f, raw, y, y_stride, uv, uv_stride,
+	    width, height, first_row, end_row, video_range)) return false;
 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
 		bool second = row + 1 < height;
 
@@ -1002,6 +1063,7 @@ isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, cons
 		nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
 		    uv + (size_t)(row / 2) * uv_stride, video_range);
 	}
+	return false;
 }
 
 void

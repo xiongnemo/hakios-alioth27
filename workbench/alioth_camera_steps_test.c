@@ -71,6 +71,13 @@ int main(void)
 	 * digits, still refuses (12-31: cam_zoom=2 kept the sensor off) */
 	REQUIRE(kona_request_parse("cam_noover=1 alioth_cam=1 cam=5 alioth_cam_nom=1 cam_preview_trace=1 cam_zoom=2 cam_noprimary=0 cam_graph_trace=1 cam_noiris=1", &r) &&
 	    r.cam == 5 && r.nom && !r.fake && r.last == K_START);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_noiris=1 cam_zoom=1 cam_isp4=1", &r) &&
+	    r.cam == 5 && r.nom && !r.fake && r.last == K_START);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_isp4=0", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_isp4=2", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_isp4=01", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_isp4", &r));
+	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_isp4=1 cam_isp4=1", &r));
 	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_noiris=0", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_noiris=2", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_noiris=01", &r));

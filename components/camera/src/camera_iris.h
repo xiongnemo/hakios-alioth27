@@ -5,21 +5,26 @@
 #ifndef HAKIOS_CAMERA_IRIS_H
 #define HAKIOS_CAMERA_IRIS_H
 
+/* The K40's live rear camera (alioth_cam=1 cam=5 on the boot line) asks for it by itself since the phone showed it right
+ * (no badge, stills opened in Photos). cam_noiris=0 leaves the answers alone, cam_noiris=1 asks for it without those two
+ * words. A word given twice or with another value changes nothing. */
 static bool
 iris_requested(const char *args)
 {
-	bool seen = false;
-	const char key[] = "cam_noiris=";
+	static const char *const keys[] = { "cam_noiris=", "alioth_cam=", "cam=" };
+	int value[3] = { -1, -1, -1 };
 	while (*args) {
 		args += strspn(args, " \t");
 		size_t n = strcspn(args, " \t");
-		if (n >= sizeof(key) - 1 && !memcmp(args, key, sizeof(key) - 1)) {
-			if (seen || n != sizeof(key) || args[n - 1] != '1') return false;
-			seen = true;
+		for (unsigned k = 0; k < 3; ++k) {
+			size_t l = strlen(keys[k]);
+			if (n < l || memcmp(args, keys[k], l)) continue;
+			if (value[k] != -1 || n != l + 1 || args[l] < '0' || args[l] > '9') return false;
+			value[k] = args[l] - '0';
 		}
 		args += n;
 	}
-	return seen;
+	return value[0] == 1 || (value[0] == -1 && value[1] == 1 && value[2] == 5);
 }
 
 static bool
