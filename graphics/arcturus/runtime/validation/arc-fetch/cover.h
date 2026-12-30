@@ -12,9 +12,13 @@ static NSString *const coverSource =
     "}\n";
 
 enum { CoverW = 256, CoverH = 128 };
-enum { CoverOpaque, CoverEdge, CoverBlend, CoverKill, CoverMask, CoverLate, CoverBuffer, CoverGrown };
-static const char *const coverNames[] = { "opaque", "edge", "blend", "discard", "mask", "late", "buffer", "grown" };
-// (late, buffer, grown: the last rectangle comes from a buffer and is, at the commit, a part, the whole, the whole)
+enum { CoverOpaque, CoverEdge, CoverBlend, CoverKill, CoverMask, CoverLate, CoverBuffer, CoverGrown,
+       CoverIndexed, CoverIndexGrown, CoverIndexPart };
+static const char *const coverNames[] = { "opaque", "edge", "blend", "discard", "mask", "late", "buffer", "grown",
+                                          "indexed", "index-grown", "index-part" };
+// (late, buffer, grown: the last rectangle comes from a buffer and is, at the commit, a part, the whole, the whole. indexed,
+// index-grown, index-part: every draw has an index buffer, and the last one's indices are written after it is encoded:
+// at the commit they name the whole rectangle, the whole, a part)
 
 static void coverRect(float v[6][4], unsigned x0, unsigned x1)
 {
@@ -61,9 +65,19 @@ static BOOL coverCase(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib
     NSMutableData *image = [NSMutableData dataWithLength:CoverW * CoverH * 4];
     float v[6][4];
     id<MTLBuffer> late = nil;
+    const BOOL indexed = kind >= CoverIndexed;
+    id<MTLBuffer> index = nil;
     if (kind >= CoverLate) {
-        late = [d newBufferWithLength:sizeof(v) options:MTLResourceStorageModeShared];
+        late = [d newBufferWithLength:2 * sizeof(v) options:MTLResourceStorageModeShared];
         if (!late.contents) return NO;
+        coverRect(v, 0, 32);
+        memcpy((char *)late.contents + sizeof(v), v, sizeof(v));   // (the part, vertices 6 to 11)
+    }
+    if (indexed) {
+        index = [d newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        if (!index.contents) return NO;
+        for (unsigned i = 0; i < 12; ++i)   // (0 to 5 for the first three draws; the last one's own six after them)
+            ((uint16_t *)index.contents)[i] = i < 6 || kind != CoverIndexGrown ? i % 6 : 6 + i % 6;
     }
     if (!dst || !image) return NO;
     uint8_t *b = image.mutableBytes;
@@ -95,12 +109,16 @@ static BOOL coverCase(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib
             [e setVertexBytes:v length:sizeof(v) atIndex:0];
         }
         [e setFragmentBytes:c[i] length:sizeof(c[i]) atIndex:0];
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        if (indexed) [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16
+                                  indexBuffer:index indexBufferOffset:i == 3 ? 12 : 0];
+        else [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     }
     [e endEncoding];
     if (late) {
         coverRect(v, 0, kind == CoverLate ? 32 : CoverW);
         memcpy(late.contents, v, sizeof(v));
+        for (unsigned i = 0; indexed && i < 6; ++i)
+            ((uint16_t *)index.contents)[6 + i] = kind == CoverIndexPart ? 6 + i : i;
     }
     [cb commit];
     [cb waitUntilCompleted];
@@ -115,7 +133,7 @@ static BOOL coverCase(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib
     for (unsigned y = 0; y < CoverH; ++y) for (unsigned x = 0; x < CoverW; ++x, b += 4) {
         BOOL prior = (kind == CoverEdge && x == CoverW - 1) ||
                      (kind == CoverKill && ((x ^ y) & 1)) ||
-                     (kind == CoverLate && x >= 32);
+                     ((kind == CoverLate || kind == CoverIndexPart) && x >= 32);
         if (prior) ++kept;
         // BGRA, only exact 0 or 1 components even in the additive case.
         uint8_t want[4] = {

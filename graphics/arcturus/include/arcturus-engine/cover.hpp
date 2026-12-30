@@ -36,7 +36,6 @@ inline bool harmless(const Program& p, const RenderPass& pass, const Draw& d, co
     if (pass.load == LoadAction::kClear) return no(7);
     if (d.visibilityMode || d.visibility) return no(8);
     if (d.indirect) return no(9);
-    if (d.indexBuffer) return no(10);
     if (d.patchInputs || p.patch) return no(11);
     if (p.vs.writesLayer || p.vs.writesViewport) return no(12);
     if (d.depth.write) return no(13);
@@ -95,11 +94,14 @@ inline bool describe(const Program& p, const RenderPass& pass, const Draw& d, co
     const auto& v = d.viewport;
     auto c = p.vs.cover;
     if (late && !c.kind) return no(48);
-    if (late && (d.vertexCount != 6 || d.primitive != Primitive::kTriangle)) return no(49);
+    if (late && d.primitive != Primitive::kTriangle) return no(49);
+    if (late && d.vertexCount < 6) return no(57);
     if (late && d.cullMode) return no(50);
     if (late && d.instanceCount != 1) return no(51);
-    if (!c.kind || !pass.color0 || pass.level || pass.slice || p.patch || d.primitive != Primitive::kTriangle || d.vertexCount != 6 || d.instanceCount != 1 ||
-        d.vertexStart > 0xffff || d.baseInstance || d.cullMode || d.depthClipMode || d.indirect || d.indexBuffer ||
+    // (late, only whether it is over the whole pass is asked: more triangles after the first two take nothing away from that)
+    if (!c.kind || !pass.color0 || pass.level || pass.slice || p.patch || d.primitive != Primitive::kTriangle ||
+        (late ? d.vertexCount < 6 : d.vertexCount != 6) || d.instanceCount != 1 ||
+        d.vertexStart > 0xffff || d.baseInstance || d.cullMode || d.depthClipMode || d.indirect || (d.indexBuffer && !late) ||
         p.vs.clipMask || p.vs.cullMask || p.vs.writesLayer || p.vs.writesViewport || p.vs.k.numSsbos ||
         c.input >= kMaxVertexAttributes || v.x != 0 || v.y != 0 || v.znear != 0 || v.zfar != 1 ||
         v.width != pass.color0->width() || v.height != pass.color0->height() || !v.width || !v.height) return late ? no(52) : false;
@@ -118,7 +120,18 @@ inline bool describe(const Program& p, const RenderPass& pass, const Draw& d, co
             offset > stride || stride - offset < 16) return late ? no(56) : false;
     }
     if (c.kind == CoverPosition::Matrix && !source(d, vs, uses, c.matrix, c.offset, 64, late, &g->matrix, &g->matrixAt)) return late ? no(60) : false;
-    if (!source(d, vs, uses, slot, uint64_t(d.vertexStart) * stride + offset, 5 * stride + 16, late, &g->vertices, &g->verticesAt)) return late ? no(61) : false;
+    if (d.indexBuffer) {
+        const Buffer* ib = d.indexBuffer;
+        const unsigned size = d.indexType == 0 ? 2 : 4;
+        if (d.indexType > 1 || ib->gpuOnly() || !ib->contents() || d.indexOffset % size || d.indexOffset > ib->length() ||
+            6 * size > ib->length() - d.indexOffset) return no(58);
+        g->indices = ib;
+        g->indicesAt = d.indexOffset;
+        g->indexSize = size;
+        g->baseVertex = d.baseVertex;
+        // (which vertices: measure's to check against the buffer's length)
+        if (!source(d, vs, uses, slot, offset, 16, late, &g->vertices, &g->verticesAt)) return no(61);
+    } else if (!source(d, vs, uses, slot, uint64_t(d.vertexStart) * stride + offset, 5 * stride + 16, late, &g->vertices, &g->verticesAt)) return late ? no(61) : false;
     g->stride = stride;
     g->width = v.width;
     g->height = v.height;
@@ -137,9 +150,24 @@ inline Rect measure(const CoverGeometry& v) {
     const uint8_t* start = static_cast<const uint8_t*>(v.vertices->contents()) + v.verticesAt;
     struct Vertex { float raw[4]; double x, y, w; } corners[6];
     double left = v.width, right = 0, top = v.height, bottom = 0;
+    uint64_t vertex[6] = {0, 1, 2, 3, 4, 5};
+    if (v.indices) {
+        const uint8_t* at = static_cast<const uint8_t*>(v.indices->contents()) + v.indicesAt;
+        const uint64_t room = v.vertices->length() - v.verticesAt;   // (16 or more: describe)
+        for (unsigned j = 0; j < 6; j++) {
+            uint16_t half = 0;
+            uint32_t index = 0;
+            if (v.indexSize == 2) std::memcpy(&half, at + 2 * j, 2), index = half;
+            else std::memcpy(&index, at + 4 * j, 4);
+            if (index == (v.indexSize == 2 ? 0xffffu : 0xffffffffu)) return {};   // (the primitive begins anew)
+            const int64_t which = int64_t(index) + v.baseVertex;
+            if (which < 0 || uint64_t(which) > (room - 16) / stride) return {};
+            vertex[j] = uint64_t(which);
+        }
+    }
     for (unsigned j = 0; j < 6; j++) {
         auto& pt = corners[j];
-        std::memcpy(pt.raw, start + j * stride, 16);
+        std::memcpy(pt.raw, start + vertex[j] * stride, 16);
         for (float x : pt.raw) if (!small(x)) return {};
         double pos[4]{}, err[4]{};
         for (unsigned i = 0; i < 4; i++) {
@@ -216,7 +244,7 @@ inline bool opaque(const Program& p, const RenderPass& pass, const Bindings& vs,
 // Only remove draws, never the register writes, draw-state groups, events
 // or waits they left for the next draw. Check both candidate streams
 // completely before changing either. The unsubmitted stream is CPU-owned.
-inline bool gather(const pm4::Stream& s, size_t at, unsigned expected, std::vector<size_t>& packets) {
+inline bool gather(const pm4::Stream& s, size_t at, unsigned expected, std::vector<pm4::Packet>& packets) {
     const auto& w = s.words();
     if (at > w.size()) return false;
     while (at < w.size()) {
@@ -225,8 +253,8 @@ inline bool gather(const pm4::Stream& s, size_t at, unsigned expected, std::vect
         if (h.kind == pm4::Header::kCommand) {
             if (h.opcode == a6xx::CP_DRAW_INDIRECT_MULTI) return false;
             if (h.opcode == a6xx::CP_DRAW_INDX_OFFSET) {
-                if (h.count != 3) return false;
-                packets.push_back(at);
+                if (h.count != 3 && h.count != 7) return false;   // (7: an indexed one)
+                packets.push_back({at, uint32_t(h.count)});
             }
         }
         at += 1 + h.count;

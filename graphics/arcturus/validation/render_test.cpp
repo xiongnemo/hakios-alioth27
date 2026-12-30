@@ -7986,6 +7986,41 @@ TEST(a_pass_of_full_layers_goes_to_tiles_where_they_do_not_wait) {
     }
 }
 
+// The same at a place in the buffer that had a light pass the last times (metal_gmem_native: recorded both ways then, and
+// taken back to sysmem under 60 draws): eight full layers go to tiles, eight small draws do not.
+TEST(full_layers_go_to_tiles_after_light_passes_at_their_place) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (bool layers : {true, false}) for (bool waits : {false, true}) {
+        Rig r;
+        auto t = target(r, 1080, 2400, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kLoad;
+        a.store = StoreAction::kStore;
+        render::tileWaits = waits;
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            const bool last = frame == 2;
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(32);
+            cb->setGmemTuned(true);
+            cb->setGmemOff(0x04000200u);
+            cb->setGmemNative(true);
+            for (unsigned i = 0; i < (last ? 8u : 1u); ++i) {
+                Draw d = wholeDraw(6, 1080, 2400);
+                if (!last || !layers) d.scissor = {0, 0, 64, 64};
+                CHECK(cb->draw(flatProgram(), a, d, Bindings{}, Bindings{}));
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(cb->counts().gmemPasses, last && layers && !waits ? 1u : 0u);
+            CHECK_EQ(cb->counts().passes, 1u);
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        render::tileWaits = true;
+    }
+}
+
 // (setPassMerge) a large pass in tiles, a small one elsewhere, and the first one's attachments again: two passes, not three,
 // the small one's words before the tiles', also where the rest of the large one reads what the small one drew. It stays three where the small one reads what the large one draws, draws what the
 // large one read, or draws into the same memory, where a copy stands between them, and with merging off.
@@ -10506,6 +10541,89 @@ TEST(cover_reads_a_buffers_vertices_as_it_is_submitted) {
     }
 }
 
+// (dropCovered) the same by an index buffer, of 16 or 32 bits, with a base vertex, and with more triangles after the first
+// two. Whatever makes the first six indices no whole rectangle, or unknown, keeps every draw.
+TEST(cover_reads_an_indexed_draws_first_six_indices) {
+    enum Case { whole, wide, based, longer, late, restart, outside, small, written, few };
+    for (Case c : {whole, wide, based, longer, late, restart, outside, small, written, few}) for (bool tile : {false, true}) for (bool dual : {false, true}) {
+        if (dual && !tile) continue;
+        Rig r;
+        auto t = target(r, 256, 128, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get();
+        auto cb = r.queue->commandBuffer();
+        cb->setCover(true);
+        cb->setGmem(tile);
+        if (dual) cb->setGmemMinDraws(32);
+        cb->setProfile(true);
+        cb->enableSubmitCost(1);
+        std::string why;
+        auto data = newBuffer(*r.gpu, 4096, &why), index = newBuffer(*r.gpu, 4096, &why);
+        auto* v = static_cast<float*>(data->contents());
+        // four corners a draw, 64 bytes each
+        for (unsigned i = 0; i < 4; ++i) for (unsigned k = 0; k < 4; ++k) {
+            const float size = i < 3 ? float(i + 1) / 8 : c == small ? .5f : 1.f;
+            const float p[4] = {k & 1 ? size : -size, k & 2 ? size : -size, .5f, 1};
+            std::memcpy(v + 16 * i + 4 * k, p, sizeof p);
+        }
+        const bool words = c == wide;
+        auto* half = static_cast<uint16_t*>(index->contents());
+        auto* full = static_cast<uint32_t*>(index->contents());
+        const unsigned order[9] = {0, 1, 2, 2, 1, 3, 0, 0, 0};
+        const auto fill = [&] {
+            for (unsigned k = 0; k < 9; ++k) if (words) full[k + 2] = order[k]; else half[k + 2] = uint16_t(order[k] + (c == based ? 2 : 0));
+        };
+        if (c != late) fill();
+        if (c == restart) half[4] = 0xffff;
+        if (c == outside) half[7] = 300;
+        if (c == written) index->setGpuWritten();
+        Bindings b;
+        b.buffers = {{data.get(), 0}};
+        for (unsigned i = 0; i < 4; ++i) {
+            b.buffers[0].offset = 64 * i;
+            Draw d = wholeDraw(c == longer ? 9 : c == few ? 3 : 6, 256, 128);
+            d.indexBuffer = index.get();
+            d.indexType = words;
+            d.indexOffset = words ? 8 : 4;
+            d.allowSignedBase = true;
+            d.baseVertex = c == based ? -2 : 0;
+            CHECK(cb->draw(coverProgram(), a, d, b, {}));
+        }
+        if (c == late) fill();   // (the application may write them until its commit)
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const bool drops = c <= late && a6xx::kChipId == 0x06050002u;
+        CHECK_EQ(cb->counts().coverDropped, drops ? 3u : 0u);
+        CHECK_EQ(cb->submitCost()->passes[0].dead, drops ? 3u : 0u);
+        CHECK_EQ(r.fake->stats().draws, (tile && !dual ? cb->counts().tiles : 1u) * (drops ? 1u : 4u));
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+    // (a vertex before the buffer's place, which no GPU may be asked for)
+    Rig r;
+    std::string why;
+    auto data = newBuffer(*r.gpu, 4096, &why), index = newBuffer(*r.gpu, 4096, &why);
+    const float corners[16] = {-1, -1, .5f, 1, 1, -1, .5f, 1, -1, 1, .5f, 1, 1, 1, .5f, 1};
+    const uint16_t order[6] = {0, 1, 2, 2, 1, 3};
+    std::memcpy(data->contents(), corners, sizeof corners);
+    std::memcpy(index->contents(), order, sizeof order);
+    CoverGeometry g;
+    g.vertices = data.get();
+    g.indices = index.get();
+    g.indexSize = 2;
+    g.stride = 16;
+    g.width = 256;
+    g.height = 128;
+    g.clip[2] = 255;
+    g.clip[3] = 127;
+    CHECK(cover::measure(g).full);
+    g.baseVertex = -1;
+    CHECK(!cover::measure(g).known);
+    g.baseVertex = 0;
+    g.verticesAt = 4096 - 48;   // (three vertices left of the four)
+    CHECK(!cover::measure(g).known);
+}
+
 TEST(cover_matrix_bounds_effects_and_aliases) {
     Rig r;
     auto dst = target(r);
@@ -10572,7 +10690,7 @@ TEST(cover_matrix_bounds_effects_and_aliases) {
             case 5: y.fs.k.numTextureSlots = 1; y.fs.k.textures[0].kind = kTexImage; break;
             case 6: z.visibilityMode = 1; break;
             case 7: z.indirect = vb.get(); break;
-            case 8: z.indexBuffer = vb.get(); break;
+            case 8: z.depth.write = true; break;
             case 9: x.resolve = dst.get(); break;
         }
         CHECK(!cover::harmless(y,x,z,{}));

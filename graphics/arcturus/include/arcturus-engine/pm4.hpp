@@ -81,6 +81,12 @@ std::vector<std::pair<uint32_t, uint32_t>> ibRuns(const std::vector<uint32_t>& w
 
 Header decode(uint32_t word);
 
+// a packet of a stream: where its header stands, and how many words follow it
+struct Packet {
+    size_t at = 0;
+    uint32_t count = 0;
+};
+
 // A stream of packets being written. Addresses are the GPU's (the IOVA of a buffer plus an offset).
 class Stream {
 public:
@@ -108,10 +114,10 @@ public:
 
     const std::vector<uint32_t>& words() const { return words_; }
     size_t size() const { return words_.size(); }
-    // Caller has preflighted these direct 3-word draw packets. Preserve
+    // Caller has preflighted these direct draw packets, of 3 words or an indexed one's 7. Preserve
     // offsets, including any separately tracked profiling markers.
-    void omitTriangles(const std::vector<size_t>& starts) {
-        for (auto at : starts) words_[at] = type7(kNop, 3);
+    void omitTriangles(const std::vector<Packet>& draws) {
+        for (const Packet& p : draws) words_[p.at] = type7(kNop, p.count);
     }
     size_t capacity() const { return words_.capacity(); }
     void clear() { words_.clear(); }   // (the memory stays: a stream used again grows no more)

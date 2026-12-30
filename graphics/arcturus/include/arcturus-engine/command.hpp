@@ -550,7 +550,7 @@ private:
     // a closed pass with such draws: its words (IB, or none: STREAM_), where each draw's packet is, and the draws
     struct LateCover {
         uint32_t* ib;
-        std::vector<size_t> packets;
+        std::vector<pm4::Packet> packets;
         std::vector<std::pair<uint32_t, CoverGeometry>> covers;
         size_t pass;
     };

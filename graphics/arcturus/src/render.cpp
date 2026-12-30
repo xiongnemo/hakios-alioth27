@@ -4857,7 +4857,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if (!pure) open_->veto |= 8;
         open_->coverUnsafe |= !pure || open_->clears || profileDraws_ || (gmemOff_ & kGmemEveryAttachment);
         if (!open_->coverUnsafe && rect.full && cover::opaque(program, pass, *vsb, *fsb)) {
-            std::vector<size_t> toDrop, sysDrop;
+            std::vector<pm4::Packet> toDrop, sysDrop;
             const unsigned alive = open_->draws - open_->dead;
             if (cover::gather(prior, open_->coverBegin, alive, toDrop) &&
                 (!open_->dual || cover::gather(open_->sysStream, open_->coverSys, alive, sysDrop))) {
@@ -5591,7 +5591,7 @@ void CommandBuffer::noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib
     LateCover late{ib, {}, std::move(open_->covers), open_->tuneIdx};
     open_->covers.clear();
     if (open_->dead != 0 || !cover::gather(words, at, open_->draws, late.packets)) return;
-    for (size_t& p : late.packets) p += base;
+    for (pm4::Packet& p : late.packets) p.at += base;
     late_.push_back(std::move(late));
 }
 
@@ -5599,7 +5599,7 @@ void CommandBuffer::dropCovered() {
     for (LateCover& late : late_) {
         for (size_t k = late.covers.size(); k-- > 0;) {
             const auto& [draws, g] = late.covers[k];
-            if (g.vertices->gpuWritten() || (g.matrix && g.matrix->gpuWritten())) continue;
+            if (g.vertices->gpuWritten() || (g.matrix && g.matrix->gpuWritten()) || (g.indices && g.indices->gpuWritten())) continue;
             const cover::Rect r = cover::measure(g);
             counts_.coverAsked++;
             counts_.coverKnown += r.known;
@@ -5611,7 +5611,7 @@ void CommandBuffer::dropCovered() {
             if (!r.full || draws > late.packets.size()) continue;
             late.packets.resize(draws);
             if (late.ib != nullptr) {
-                for (size_t at : late.packets) late.ib[at] = pm4::type7(pm4::kNop, 3);
+                for (const pm4::Packet& p : late.packets) late.ib[p.at] = pm4::type7(pm4::kNop, p.count);
             } else {
                 stream_.omitTriangles(late.packets);
             }
@@ -5643,9 +5643,18 @@ void CommandBuffer::closePass(bool flushCache) {
         }
         return;
     }
+    // (kTileLayers; not for a pass whose like is judged by its draws alone, metal_gmem_off's 8, nor under GMEM's own bisects)
+    uint32_t layers = 0;
+    if (open_->kind != 0 && !render::tileWaits && !(gmemOff_ & (kGmemByDrawsAlone | kGmemAlwaysDual)) && open_->plan.samples <= 1 &&
+        open_->pass.color0 != nullptr && open_->pass.color0->width() >= 512 && open_->pass.color0->height() >= 512) {
+        const auto [w, h] = render::windowOf(open_->pass);
+        layers = w && h ? uint32_t(open_->covered / (uint64_t(w) * h)) : 0;
+        queue_.noteLayers(open_->kind, open_->ordinal, layers);
+    }
     // Only flip a light-history prediction for a large pass in which at least half the draws
-    // read the framebuffer. Keep other passes in sysmem and preserve ordinary history.
-    if (open_->heavyPeak &&
+    // read the framebuffer, or one of full layers (the return's eight draws, first seen at this place in the buffer:
+    // 4.9 to 5.2 ms in sysmem, 2.7 in tiles). Keep other passes in sysmem and preserve ordinary history.
+    if (open_->heavyPeak && layers < kTileLayers &&
         (!open_->dual || open_->draws < 60 || open_->fetches < open_->draws - open_->draws / 2 || !open_->read)) {
         if (open_->dual) {
             appendStream(stream_, open_->sysStream);
@@ -5662,14 +5671,6 @@ void CommandBuffer::closePass(bool flushCache) {
         profiled->barriers = open_->barriers;
     }
     if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, weight);
-    // (kTileLayers; not for a pass whose like is judged by its draws alone, metal_gmem_off's 8, nor under GMEM's own bisects)
-    uint32_t layers = 0;
-    if (open_->kind != 0 && !render::tileWaits && !(gmemOff_ & (kGmemByDrawsAlone | kGmemAlwaysDual)) && open_->plan.samples <= 1 &&
-        open_->pass.color0 != nullptr && open_->pass.color0->width() >= 512 && open_->pass.color0->height() >= 512) {
-        const auto [w, h] = render::windowOf(open_->pass);
-        layers = w && h ? uint32_t(open_->covered / (uint64_t(w) * h)) : 0;
-        queue_.noteLayers(open_->kind, open_->ordinal, layers);
-    }
     // Tag completion timing under the pass's actual closed draw tier instead of the previous frame's tier guess.
     if (open_->kind != 0 && open_->tuneIdx < profiled_.size() && profiled_[open_->tuneIdx].tuneKey != 0 &&
         gmemMinDraws_ != 0 && !(gmemOff_ & kGmemByDrawsAlone)) {
