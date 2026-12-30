@@ -49,8 +49,9 @@
  *   bl_min= bl_max=    the panel's numbers for the lowest and the highest brightness
  *   bl_bytes=1|2       how many bytes the panel's 0x51 takes; bl_le=1: least significant first
  *   bl_lp=0|1          the command at the DSI's high speed or in its low power mode
- *   bl_level=N         the level at boot (default 600; 130 with bl_auto=1)
- *   bl_auto=1          automatic brightness from the start: bl_level= is held until the light sensor's first reading
+ *   bl_auto=1          automatic brightness from the start: the level at boot is held until the light sensor's first reading
+ *   bl_level=N         the level at boot, 0 to 1000 (default 600; 130 with automatic brightness), kept through the
+ *                      system's own first setting (0.5) until somebody moves the slider
  *   bl_tick=N          milliseconds between two steps of the light on its way, 8 to 50 (default 50: 20 steps a
  *                      second, which the eye sees as steps; 16 is one a frame at 60 Hz)
  *   bl_trace=1         log every level the panel was brought to, with the number it was given

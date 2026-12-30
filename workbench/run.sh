@@ -113,6 +113,9 @@ python3 "$HERE/place_kernel_test.py" 2>&1 | tail -3 || failed=1
 echo "== APFS images (tools/apfs/mkapfs.py) read back by the kernel's reader, and the drivers' firmware lookup in them"
 "$HERE/apfs_image_test.sh" || failed=1
 
+echo "== the end of a run on an APFS volume (fs/apfs/apfs_rw.c: apfs_rw_sync_all)"
+"$HERE/apfs_sync_test.sh" || failed=1
+
 echo "== qmi (drivers/board/qmi.c under the sanitizers)"
 "$HERE/qmi/run.sh" 2>&1 | grep -v "said once" || failed=1
 

@@ -27,6 +27,11 @@
  * whose framework is loaded later (a Control Center module's) is looked for again once an image is loaded, on the
  * main queue: the Objective-C runtime tells of a new image with its own lock held, and looking a class up takes it.
  *
+ * backboardd sets DisplayBrightness once by itself as it starts: 0.5 where it has nobody's setting to go by. Where the
+ * boot arguments say how a start is to look (bl_level=N, or bl_auto=1: dim until the light sensor's first reading), that
+ * one is not handed to the kernel: a phone started in a dark room went from 130 to 500 of 1000 for ten seconds (Redmi
+ * K40, 2026-12-31). The next one, and any from another process, is the user's and is taken as ever.
+ *
  * Boot-arg bl_trace=1: every key set or asked for through these methods, with its value, on standard error
  * (to find the keys of a newer Darwin).
  */
@@ -49,6 +54,7 @@ static const char *const class_names[CLASSES] = { "BrightnessSystemClient", "Bri
 static set_fn original_set[CLASSES];
 static copy_fn original_copy[CLASSES];
 static bool trace;
+static bool start_given;                /* bl_level= or bl_auto=1: the start's brightness is the boot arguments' */
 static char process[64] = "?";
 
 static void
@@ -123,9 +129,18 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 	say(line);
 }
 
+/* backboardd's own first setting of a start whose brightness the boot arguments give: true once, for that one */
+static bool
+start_setting(int which)
+{
+	static bool seen;
+
+	return which == SERVER && !__atomic_exchange_n(&seen, true, __ATOMIC_RELAXED) && start_given;
+}
+
 /* What the kernel is told, for a property of ours (any other is not looked at). */
 static void
-to_kernel(CFTypeRef key, CFTypeRef value)
+to_kernel(int which, CFTypeRef key, CFTypeRef value)
 {
 	double number;
 
@@ -144,6 +159,10 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 			return;
 		}
 		number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
+		if (start_setting(which)) {
+			say("hakios-brightness: the start's own brightness kept (bl_level= or bl_auto=1), not the system's first setting\n");
+			return;
+		}
 		write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
 	} else if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
 		write_value("hw.backlight.auto", number != 0.0);
@@ -183,7 +202,7 @@ static signed char
 set_property(int which, id self, SEL selector, id value, id key)
 {
 	trace_key("set", which, (CFTypeRef)key, (CFTypeRef)value);
-	to_kernel((CFTypeRef)key, (CFTypeRef)value);
+	to_kernel(which, (CFTypeRef)key, (CFTypeRef)value);
 	return original_set[which](self, selector, value, key);
 }
 
@@ -299,6 +318,7 @@ brightness_init(void)
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		arguments[sizeof(arguments) - 1] = '\0';
 		trace = strstr(arguments, "bl_trace=1") != NULL;
+		start_given = strstr(arguments, " bl_level=") != NULL || strstr(arguments, " bl_auto=1") != NULL;
 	}
 	{
 		const char *name = getprogname();
