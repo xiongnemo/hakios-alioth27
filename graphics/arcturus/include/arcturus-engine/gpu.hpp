@@ -112,6 +112,10 @@ enum : uint32_t {
     kInfoGetIova = 1,
     kInfoDisjoint = 0x484d4401u,    // two live handles on this connection, no physical addresses
     kDisjointReply = 0x4449534au,
+    kStampRequest = 0x484d5301u,   // optional GET_IOVA extension, GPUDisjoint.h
+    kStampVersion = 0xa0000000u,
+    kStampValid = 0x80000000u,
+    kStampMask = 0x0fffffffu,
     kInfoScanout = 0x484d4402u,
     kBoGpuReadOnly = 0x2,
     kBoWriteCombined = 0x00020000,
@@ -170,6 +174,20 @@ public:
     bool readOnlyHost() const { return host_ && (flags_ & kBoGpuReadOnly); }
     uint32_t surfaceId() const { return surfaceId_; }
     uint64_t instance() const { return instance_; }
+    // Stamps are only comparable within one connection. They describe the
+    // whole wired backing (including all arena slices), never a CPU address.
+    bool stampedApart(const Bo& peer) const {
+        if (!sameDevice(peer) || !handle_ || !peer.handle_ || handle_ == peer.handle_ ||
+            !stamp_.serial || !peer.stamp_.serial || stamp_.serial == peer.stamp_.serial) return false;
+        const bool earlier = stamp_.serial < peer.stamp_.serial;
+        const auto& a = earlier ? stamp_ : peer.stamp_;
+        const auto& b = earlier ? peer.stamp_ : stamp_;
+        // GPUDisjoint.h gpu_stamp_bits. A single overlapping page would
+        // have contributed both bits. A hit proves nothing either way.
+        const uint32_t bits = (1u << (a.serial % 15)) | (1u << (15 + (a.serial % 16)));
+        return (bits & b.prior) != bits;
+    }
+    int64_t proofTime() const;
     const char* checkPages(const Bo& peer, bool allowQuery, bool& cached, uint64_t& queryNs) const;
     const char* surfaceKind() const;
     bool protectedScanout() const { return protectedScanout_; }
@@ -195,6 +213,8 @@ private:
     uint64_t iova_;
     std::atomic<void*> cpu_;
     uint64_t cpuSize_ = size_;
+    struct PageStamp { uint32_t serial = 0, prior = 0; } stamp_;
+    void acceptStamp(const MsmGemInfo& info);
     uint32_t flags_ = 0;
     // Handles, pool slots and object addresses can be recycled. A proof expires
     // with either wrapper, including on a new import at the same GPU address.
@@ -261,6 +281,7 @@ public:
         // same process must still be able to decode tagged surfaces.
         return scanoutUbwc_ && !shotWorker_ && !t_->call(kHakiosScanout, &abi, sizeof(abi)) && abi == kHakiosScanoutUbwc;
     }
+    void setPageStamps(bool on) { pageStamps_ = on; }  // at device setup
     void setPoolEnabled(bool on) { poolEnabled_ = on; }
     bool poolEnabled() const { return poolEnabled_; }
     // Suspend reuse and detach idle buffers. Buffers held by commands and queues stay live.
@@ -321,6 +342,7 @@ private:
         uint64_t size;
         uint64_t iova;
         void* cpu;
+        Bo::PageStamp stamp;
     };
     // Per connection. Both halves disappear before either GEM can be
     // recycled. Neither handles, mappings nor IOSurface IDs are generations.
@@ -335,6 +357,7 @@ private:
     std::vector<PooledBo> pool_;
     uint64_t poolBytes_ = 0;
     bool poolEnabled_ = false;
+    std::atomic<bool> pageStamps_{false};
     bool scanoutUbwc_ = false;
     bool paused_ = false;  // under poolLock_, independent of closing_
     bool closing_ = false;

@@ -400,6 +400,7 @@ built with the six-case merge experiment.
 | --- | --- |
 | `fb_ubwc` | Use SWX/SWQ for the linear and manual baselines. Repeat with `fb_ubwc=0` versus `fb_ubwc=2` on matching images. Require four slots, verified 120 Hz, engine and loader v1, increasing verified latches, two correct screenshots of different frames and `exit restored=1 latched=N error=0` with N positive. Test a mismatched engine and loader separately, three slots, 60 Hz and HWC. Automatic selection must stay linear in each negative control. Require owner approval of live motion and colour. |
 | `metal_merge` | On FILL24 repeat `--merge-check` with the option disabled, on its own and with forced GMEM. Require 6/6 for each, zero bad pixels and bytes on every plane, zero joins for hazards and 19 joins for the independent buttons when enabled. Verify the first frame of `feeds` separately. With forced GMEM prove one join in each of six buffers before accepting six instead of the usual five. For gestures compare MGC with only `metal_merge=backboardd` added. Require joins in the measured heavy frames. |
+| `metal_merge_stamp` | Only with A650 merge. Use the driver’s page sets at import. Set to 0 for the per-pair control on the same binaries. Require actual joins and renames, the same pixel checks, no budget refusals and at most 300 µs of first comparisons per reached submission. |
 | `metal_merge_rename` | Only consider it after merge qualifies. In the same suite require 19 joins on private clear-and-reuse, zero for ordinary reuse, zero wrong bytes including the last image read in a later buffer. Reject shared or aliased storage and fall back at the 32-slot pool limit. Compare merge alone against MGM with `metal_merge_rename=backboardd` added. Require actual renames in the measured frames. Disabling merge must also disable renaming. |
 
 Use A/B/B/A with identical binaries, cache, clocks, display mode and eight
@@ -534,12 +535,32 @@ include padding that repeats the last page. For merge only, compare the CPU
 mapping length reported by IOKit, then require the page proof. An invalid
 mapping length fails closed.
 
+On A650, with merge enabled, the engine requests a stamp in the existing
+GET_IOVA call. Set `metal_merge_stamp=0` to disable it. Each connection
+assigns increasing serials to live kernel mappings. Each page accumulates
+two bits per serial until its reference count goes to zero. The later
+mapping sees a union of all bits already present across its pages. If
+either bit of the earlier mapping is absent, the two cannot share a page.
+Any ambiguity falls through to the full pair test. No physical page
+numbers cross the interface. The book grows on demand to at most 4096
+banks of 2 KiB per participating connection. Closing a handle retires
+its references. Returning a mapped allocation to the engine pool keeps
+its stamp until the underlying handle closes. Changing the contents of
+an arena does not change its backing. An IOSurface ID or user address on
+its own never authorizes reuse.
+
 Each command buffer may issue 192 fresh comparisons. A GPU connection
 remembers up to 16,384 definitive pairs until either BO dies, including
 when its handle goes back to a pool. Failures stay local. A hit needs no
 budget, even after 192 calls. The log counts `proved`, `unproved` and
-`alias` decisions separately from `calls`, cross-recording `cached` hits,
-`budget` refusals and `page_ns` spent inside fresh transport calls.
+`alias` decisions separately from `calls`, `cached` hits (including
+`stamped`), `budget` refusals and `page_ns` spent inside fresh transport
+calls. `proof_ns` times the first decisions including fallback. The
+kernel's `map_fence` line counts stamp work on import and close since
+this connection's last submission when it reaches 50 µs, with occasional
+samples below that. This includes concurrent encoders. A `dropBudget` or
+`dropBinding` retired an unsafe rename candidate. `noSource` and
+`noSamples` explain `untracked` refusals.
 
 Keep `metal-merge:` for the first 24 `bind=` refusals of **each** submission
 even outside the summary quota. Read `site` (recording or resume), `end`

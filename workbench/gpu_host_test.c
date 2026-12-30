@@ -85,6 +85,119 @@ static void page_contract(void)
 #undef COMPARE
 }
 
+/* Run the actual stamp book against the independent pair walk, including
+ * physical aliases, noncontiguous extents and reuse in a different order. */
+static struct gpu_stamp_bank pools[4];
+static unsigned given;
+static struct gpu_stamp_bank *bank(void)
+{
+	if (given == 4) return NULL;
+	return &pools[given++];
+}
+
+static bool stamped(const struct gpu_stamp *a, const struct gpu_stamp *b)
+{
+	if (a->serial > b->serial) return stamped(b, a);
+	const uint32_t mask = gpu_stamp_bits(a->serial);
+	return a->serial && a->serial != b->serial && (b->prior & mask) != mask;
+}
+
+static void stamp_contract(void)
+{
+	static gpu_stamp_bank_ptr banks[GPU_STAMP_BANKS];
+	static struct gpu_stamp_book book = {0, banks};
+	static struct gpu_page_set exact;
+	const uint64_t p = 16384, wrap = GPU_STAMP_BANKS * GPU_STAMP_ROWS * p;
+	struct page_segment base[] = {{2 * p, p}, {7 * p, p}, {7 * p, p}, {0, 0}};
+	struct page_segment tail[] = {{p + 1, p}, {0, 0}};
+	struct page_segment distant[] = {{6 * p, p}, {0, 0}};
+	struct page_segment collision[] = {{wrap + 2 * p, p}, {0, 0}};
+	struct gpu_stamp a = {0}, b = {0}, c = {0}, d = {0}, missing = {0};
+#define STAMP(out, obj, bytes, budget, fn) \
+	gpu_stamp_walk(&book, out, obj, bytes, p, test_segment, test_clock, budget, fn)
+	assert(STAMP(&a, base, 3*p, 1000, bank));
+	assert(!STAMP(&a, base, 3*p, 1000, bank));
+	/* Different segment boundaries must not subtract another handle's
+	 * reference. Two owners, first released in two half-page segments. */
+	struct page_segment one[] = {{16*p, p}, {0, 0}};
+	struct page_segment split[] = {{16*p, p/2}, {16*p+p/2, p/2}, {0, 0}};
+	struct gpu_stamp whole = {0}, survivor = {0}, later = {0};
+	assert(STAMP(&whole, one, p, 1000, bank));
+	assert(STAMP(&survivor, one, p, 1000, bank));
+	assert(STAMP(&whole, split, p, 1000, NULL));
+	assert(STAMP(&later, split, p, 1000, bank));
+	assert(!stamped(&survivor, &later));
+	assert(STAMP(&later, one, p, 1000, NULL));
+	assert(STAMP(&survivor, one, p, 1000, NULL));
+	assert(!book.banks[0]->rows[16].refs && !book.banks[0]->rows[16].bits);
+	assert(STAMP(&b, distant, p, 1000, bank));
+	assert(stamped(&a, &b) && stamped(&b, &a) && !stamped(&a, &a));
+	assert(STAMP(&c, tail, p, 1000, bank));
+	assert(!stamped(&a, &c) && stamped(&b, &c));
+	assert(STAMP(&d, collision, p, 1000, bank));
+	assert(!stamped(&d, &a)); /* folding never grants a proof */
+	assert(gpu_compare_pages(&exact, base, 3*p, collision, p, p, test_segment, test_clock, 1000)
+	    == GPU_PAGES_SEPARATE);
+	assert(STAMP(&d, collision, p, 1000, NULL));
+	assert(STAMP(&c, tail, p, 1000, NULL));
+	assert(STAMP(&d, tail, p, 1000, bank));
+	assert(!stamped(&a, &d)); /* first owner outlived two aliases */
+	assert(STAMP(&d, tail, p, 1000, NULL));
+	assert(STAMP(&a, base, 3*p, 1000, NULL));
+	assert(STAMP(&a, base, 3*p, 1000, bank));
+	assert(a.prior == gpu_stamp_bits(a.serial)); /* only its own repeated page */
+	assert(gpu_stamp_bits(4) == (16u | (1u << 19)));
+	assert(gpu_stamp_bits(4) == gpu_stamp_bits(244));
+	assert(!STAMP(&missing, base, 3*p + 1, 1000, bank));
+	assert(!STAMP(&missing, tail, p, 0, bank));
+	assert(!STAMP(&missing, tail, p, 1, bank));
+	assert(!STAMP(&missing, tail, (GPU_PAIR_PAGES + 1)*p, 1000, bank));
+	assert(!STAMP(&missing, tail, p, 1000, NULL));
+	assert(!missing.serial && !stamped(&a, &missing));
+	assert(STAMP(&c, tail, p, 1000, bank));
+	assert(!stamped(&c, &a)); /* partial failed walks never remove a live owner */
+	struct gpu_stamp dropping = {0};
+	struct page_segment long_run[] = {{1000*p, 32*p}, {0, 0}};
+	assert(STAMP(&dropping, long_run, 32*p, 1000, bank));
+	assert(!STAMP(&dropping, long_run, 32*p, 2, NULL));
+	assert(!dropping.serial && !STAMP(&dropping, long_run, 32*p, 1000, NULL));
+	const unsigned used = given;
+	given = 4;
+	struct page_segment full[] = {{2*GPU_STAMP_ROWS*p, p}, {0, 0}};
+	assert(!STAMP(&missing, full, p, 1000, bank));
+	assert(!missing.serial);
+	given = used;
+	/* Check every granted comparison against all live peers over churn. */
+	unsigned seed = 123;
+	struct page_segment chunk[30][4] = {0};
+	struct gpu_stamp tag[30] = {0};
+	unsigned fast = 0, aliases = 0;
+	for (unsigned i = 0; i < 600; ++i) {
+		const unsigned slot = (i * 17) % 30;
+		if (tag[slot].serial) assert(STAMP(&tag[slot], chunk[slot], 3*p, 1000, NULL));
+		for (unsigned j = 0; j < 3; ++j) {
+			seed = seed * 1664525u + 1013904223u;
+			chunk[slot][j] = (struct page_segment){(20 + (seed >> 24)) * p + (seed & 8191), p};
+		}
+		assert(STAMP(&tag[slot], chunk[slot], 3*p, 1000, bank));
+		for (unsigned j = 0; j < 30; ++j) {
+			if (j == slot || !tag[j].serial) continue;
+			enum gpu_page_result result = gpu_compare_pages(&exact, chunk[slot], 3*p,
+			    chunk[j], 3*p, p, test_segment, test_clock, 1000);
+			if (result == GPU_PAGES_SHARED) ++aliases;
+			if (stamped(&tag[slot], &tag[j])) {
+				assert(result == GPU_PAGES_SEPARATE);
+				++fast;
+			}
+		}
+	}
+	assert(fast > 10000 && aliases > 500);
+	book.next = GPU_STAMP_MAX - 1;
+	assert(STAMP(&d, distant, p, 1000, bank));
+	assert(!STAMP(&missing, base, 3*p, 1000, bank) && !missing.serial);
+#undef STAMP
+}
+
 static void shot_contract(void)
 {
 	struct scan_shot_call r = { 2, 1, 18, 27, 99 };
@@ -110,6 +223,7 @@ static void shot_contract(void)
 int main(void)
 {
 	page_contract();
+	stamp_contract();
 	shot_contract();
 	/* A submission racing the wait must not acquire a reader on an old generation. */
 	assert(gpu_pair_ready(7, 8, 7, 8, true, true));
@@ -147,5 +261,5 @@ int main(void)
 	assert(!gpu_host_permits(host | ro, 0x8000 | MSM_SUBMIT_BO_WRITE));
 	assert(gpu_host_permits(host, MSM_SUBMIT_BO_WRITE));
 	assert(gpu_host_permits(ro, MSM_SUBMIT_BO_WRITE));
-	puts("gpu_host_test: physical pages, ranges and read-only submissions passed");
+	puts("gpu_host_test: page stamps, physical pages, ranges and read-only submissions passed");
 }

@@ -786,6 +786,7 @@ HakiosGPUStop(void)
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 struct gpu_buffer {
+	struct gpu_stamp                stamp;          /* for this live mapping only */
 	IOMemoryDescriptor *            memory;         /* NULL: this handle is free */
 	uint8_t *                       kernel;         /* where it is in the kernel */
 	MiniIOSurface *                 surface;        /* whose memory it is, when not its own */
@@ -1082,6 +1083,9 @@ class HakiosGPUUserClient : public IOUserClient
 
 	task_t                  fTask;
 	struct gpu_buffer *     fBuffers;               /* handle n is fBuffers[n - 1] */
+	struct gpu_stamp_book   fStamps;                /* optional, under gGPULock */
+	uint64_t                fStampTicks;
+	uint32_t                fStampImports, fStampDrops, fStampMisses;
 	bool                    fClosed;                /* clientClose() gives everything back: nothing more is made (under gGPULock) */
 	bool                    fScanoutClient;
 	bool                    fShotClient;
@@ -1353,6 +1357,8 @@ HakiosGPUUserClient::start(IOService * provider)
 	if (!hakios_gpu_ready() || !IOUserClient::start(provider)) {
 		return false;
 	}
+	fStamps = {};
+	fStampTicks = fStampImports = fStampDrops = fStampMisses = 0;
 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
 	fLeft = IONewZero(struct gpu_left, GPU_LEFT);
 	fLeftRoom = fLeft != NULL ? GPU_LEFT : 0;
@@ -1398,6 +1404,8 @@ HakiosGPUUserClient::start(IOService * provider)
 	return fBuffers != NULL;
 }
 
+static void gpuStampBuffer(struct gpu_stamp_book *book, struct gpu_buffer *b, bool add);
+
 /*
  * With the lock held, and the GPU done with everything it has been given (`idle`). If it is
  * not -- it has stopped answering -- the buffer's memory stays the GPU's for good: it may yet be
@@ -1413,6 +1421,12 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 	struct gpu_buffer saved = *slot;
 	struct gpu_buffer * b = &saved;
 
+	if (slot->stamp.serial) {
+		const uint64_t start = mach_absolute_time();
+		gpuStampBuffer(&fStamps, slot, false);
+		fStampTicks += mach_absolute_time() - start;
+		++fStampDrops;
+	}
 	slot->memory = NULL;
 	slot->surface = NULL;
 	slot->map = NULL;
@@ -1614,6 +1628,13 @@ HakiosGPUUserClient::free(void)
 		fLeft = NULL;
 		fLeftRoom = 0;
 	}
+	if (fStamps.banks) {
+		for (unsigned i = 0; i < GPU_STAMP_BANKS; ++i) {
+			if (fStamps.banks[i]) IODelete(fStamps.banks[i], struct gpu_stamp_bank, 1);
+		}
+		IODelete(fStamps.banks, gpu_stamp_bank_ptr, GPU_STAMP_BANKS);
+		fStamps = {};
+	}
 	IOUserClient::free();
 }
 
@@ -1708,6 +1729,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 		}
 		return NULL;
 	}
+	b->stamp = {};
 	b->size = size;
 	b->flags = flags;
 	b->seed = 0;
@@ -2299,6 +2321,21 @@ gpuBackingSegment(void *descriptor, uint64_t offset, uint64_t *length)
 	return phys;
 }
 
+static struct gpu_stamp_bank *
+gpuStampAllocate(void)
+{
+	return IONewZero(struct gpu_stamp_bank, 1);
+}
+
+static void
+gpuStampBuffer(struct gpu_stamp_book *book, struct gpu_buffer *b, bool add)
+{
+	uint64_t budget = 0;
+	nanoseconds_to_absolutetime(500 * NSEC_PER_USEC, &budget);
+	(void)gpu_stamp_walk(book, &b->stamp, b->memory, gpuBackingLength(b), PAGE_SIZE,
+	    gpuBackingSegment, mach_absolute_time, budget, add ? gpuStampAllocate : NULL);
+}
+
 static IOReturn
 gpuCompareBackings(const struct gpu_buffer *a, const struct gpu_buffer *b, uint64_t *value)
 {
@@ -2354,6 +2391,21 @@ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
 		 * keep the answer -- which is what freedreno does (fd_bo_init_common).
 		 */
 		request->value = b->address;
+		if (!request->len && request->pad == GPU_STAMP_REQUEST && !fClosed &&
+		    hakios_gpu_ready() && !hakios_gpu_llc_quarantined()) {
+			if (!b->stamp.serial) {
+				const uint64_t start = mach_absolute_time();
+				if (!fStamps.banks) fStamps.banks = IONewZero(gpu_stamp_bank_ptr, GPU_STAMP_BANKS);
+				if (fStamps.banks) gpuStampBuffer(&fStamps, b, true);
+				fStampTicks += mach_absolute_time() - start;
+				++fStampImports;
+				if (!b->stamp.serial) ++fStampMisses;
+			}
+			if (b->stamp.serial) {
+				request->len = GPU_STAMP_VERSION | b->stamp.serial;
+				request->pad = GPU_STAMP_VALID | b->stamp.prior;
+			}
+		}
 	} else if (request->info == MSM_INFO_SET_IOVA) {
 		/*
 		 * Where a buffer goes is not the program's to choose here: every client is in the
@@ -2751,6 +2803,17 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		    (uint32_t)(watchMax >> 10), watchSurface);
 	}
 	reap();
+	/* Include the cost paid earlier. This is the interval on this
+	 * connection ending at this submit, not attribution to its encoder. */
+	if (fStampImports || fStampDrops) {
+		uint64_t elapsed = 0;
+		absolutetime_to_nanoseconds(fStampTicks, &elapsed);
+		if (elapsed >= 50000 || fSubmits < 4 || !(fSubmits & 127)) {
+			IOLog("metal-merge: map_fence=%u imports=%u close=%u missed=%u stamp_ns=%llu\n",
+			    request->fence, fStampImports, fStampDrops, fStampMisses, elapsed);
+		}
+		fStampTicks = fStampImports = fStampDrops = fStampMisses = 0;
+	}
 	if (fSubmits++ < 4 && !gpu_smmu_watching) {
 		/* (addresses and words are only set up to `count`: with no command buffer among the commands, the first would be stack garbage) */
 		IOLog("HakiosGPU: submission %u: %u command buffers, the first at %#llx, %u words\n", request->fence, count,

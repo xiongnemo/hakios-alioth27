@@ -263,9 +263,11 @@ public:
     struct MergeStats {
         struct PagePair { uint64_t low, high; const char* reason; };
         std::vector<PagePair> pairs;
+        std::vector<uint16_t> pageIndex;  // indices plus one, at most half full
         std::vector<MergeDetail> details;
         uint32_t proved = 0, unproved = 0, aliases = 0, pageHits = 0, pageCalls = 0, budget = 0;
-        uint64_t pageNs = 0;
+        uint64_t pageNs = 0, proofNs = 0;
+        uint32_t stamped = 0;
         uint32_t auxIdle = 0, multi = 0;
         std::unordered_map<std::string, uint32_t> maskReasons;
         static constexpr size_t kDetails = 24;

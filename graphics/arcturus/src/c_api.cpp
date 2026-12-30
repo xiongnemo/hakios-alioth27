@@ -164,6 +164,10 @@ void arcturus_engine_device_set_ms_stencil(arcturus_engine_device* d, int enable
     if (d != nullptr) d->msStencilLinear = enabled != 0;
 }
 
+void arcturus_engine_device_set_page_stamps(arcturus_engine_device* d, int enabled) {
+    if (d && d->gpu) d->gpu->setPageStamps(enabled && a6xx::kChipId == 0x06050002u);
+}
+
 void arcturus_engine_device_set_scanout_ubwc(arcturus_engine_device* d, int enabled) {
     if (d && d->gpu) d->gpu->setScanoutUbwc(enabled && a6xx::kChipId == 0x06050002u);
 }
@@ -2000,7 +2004,7 @@ bool arcturus_engine_cb_merge_stats(arcturus_engine_cb* cb, arcturus_merge_stats
             m.renamed, m.ineligible, m.untracked, m.external, m.declined, m.pool,
             m.shader, m.query, m.indirect, m.patch, m.image, m.missing, m.binding, m.unknown,
             m.reached, m.words, m.isolated, m.proved, m.unproved, m.aliases,
-            m.pageHits, m.pageCalls, m.budget, m.auxIdle, m.multi, m.pageNs, {}};
+            m.pageHits, m.pageCalls, m.budget, m.auxIdle, m.multi, m.pageNs, m.proofNs, m.stamped, {}};
     size_t pos = 0;
     for (const auto& why : m.maskReasons) {
         const auto room = sizeof(out->reasons) - pos;

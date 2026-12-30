@@ -228,6 +228,9 @@ public:
     // rasterized here, so the fake does not work it out): every bin by default, 0 for a pass that reaches none
     // Two distinct handles, CPU mappings and IOVAs can denote one page.
     void aliasPages(uint32_t a, uint32_t b) { aliasA_ = a; aliasB_ = b; }
+    // Explicit driver replies for tests with fixed backings. By default
+    // GET_IOVA echoes the request, like a pre-stamp kernel.
+    void stampReplies(uint32_t first, uint32_t prior = kStampValid) { nextStamp_ = first; prior_ = prior; }
     void setPageChecks(bool on) { pageChecks_ = on; }
     void setVscVisible(uint32_t bits) { vscVisible_ = bits; }
     // the draws of a tile left out as the hardware leaves out those a tile's visibility stream does not have: the Nth
@@ -341,6 +344,7 @@ private:
         std::vector<uint8_t> bytes;   // while no buffer is open over it
         uint32_t handle = 0;          // the open buffer's, 0 when none
     };
+    uint32_t nextStamp_ = 0, prior_ = 0;
     bool pageChecks_ = true;
     uint32_t aliasA_ = 0, aliasB_ = 0;
     std::map<uint32_t, Surface> surfaces_;

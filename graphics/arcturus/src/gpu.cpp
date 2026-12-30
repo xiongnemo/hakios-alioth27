@@ -31,6 +31,19 @@ int Gpu::param(uint32_t which, uint64_t* value) {
     return e;
 }
 
+int64_t Bo::proofTime() const { return gpu_.transport().nowNs(); }
+
+void Bo::acceptStamp(const MsmGemInfo& info) {
+    // Old kernels echo the request with len=0. Bad versions, incomplete
+    // results and exhausted cookies merely select the exact comparison.
+    const auto serial = info.len & kStampMask;
+    const uint32_t prior = info.pad & ~kStampValid;
+    if (prior && (!(prior & 0x7fffu) || !(prior >> 15))) return;
+    if (gpu_.pageStamps_ && info.handle == handle_ && info.info == kInfoGetIova &&
+        (info.len & ~kStampMask) == kStampVersion && serial && (info.pad & kStampValid))
+        stamp_ = {serial, prior};
+}
+
 // Null means proven disjoint. An older kernel or a partial reply is
 // inconclusive, even if the second handle happens to equal the reply tag.
 const char* Bo::checkPages(const Bo& peer, bool allowQuery, bool& cached, uint64_t& queryNs) const {
@@ -128,6 +141,9 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
                 memset(found.cpu, 0, found.size);
             }
             std::unique_ptr<Bo> bo(new Bo(*this, found.handle, found.size, found.iova, found.cpu, flags));
+            // Pooled handles have never closed. Their kernel mapping
+            // did not change, even though wrapper identity must change.
+            bo->stamp_ = found.stamp;
             bo->counted_ = true;
             bo->poolable_ = true;
             allocated_ += found.size;
@@ -144,6 +160,7 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
     MsmGemInfo info{};
     info.handle = n.handle;
     info.info = kInfoGetIova;
+    if (pageStamps_) info.pad = kStampRequest;
     if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
         DrmGemClose c{n.handle, 0};
         t_->call(kGemClose, &c, sizeof(c));
@@ -159,6 +176,7 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
     std::unique_ptr<Bo> bo(new Bo(*this, n.handle, n.size, info.value, cpu, flags));
     bo->counted_ = true;
     bo->poolable_ = true;
+    bo->acceptStamp(info);
     allocated_ += n.size;
     return bo;
 }
@@ -173,6 +191,7 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     MsmGemInfo info{};
     info.handle = s.handle;
     info.info = kInfoGetIova;
+    if (pageStamps_) info.pad = kStampRequest;
     if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
         DrmGemClose c{s.handle, 0};
         t_->call(kGemClose, &c, sizeof(c));
@@ -184,6 +203,7 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
     uint64_t mapped = 0;
     void* cpu = (shotWorker_ || (s.planes & kHakiosScanoutUbwc)) ? nullptr : t_->mapWithLength(s.handle, s.size, &mapped);
     std::unique_ptr<Bo> bo(new Bo(*this, s.handle, s.size, info.value, cpu));
+    bo->acceptStamp(info);
     bo->cpuSize_ = mapped;
     bo->surfaceId_ = surfaceId;
     bo->protectedScanout_ = (s.planes & kHakiosScanoutUbwc) != 0;
@@ -214,12 +234,14 @@ std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error, bool a
     MsmGemInfo info{};
     info.handle = h.handle;
     info.info = kInfoGetIova;
+    if (pageStamps_) info.pad = kStampRequest;
     if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
         DrmGemClose c{h.handle, 0};
         t_->call(kGemClose, &c, sizeof(c));
         return nullptr;
     }
     std::unique_ptr<Bo> bo(new Bo(*this, h.handle, size, info.value, address, h.flags));
+    bo->acceptStamp(info);
     bo->host_ = true;
     return bo;
 }
@@ -283,7 +305,7 @@ void Gpu::release(Bo& bo) {
         {
             std::lock_guard<std::mutex> g(poolLock_);
             if (!closing_ && !paused_) {
-                pool_.push_back(PooledBo{bo.handle_, bo.flags_, bo.size_, bo.iova_, bo.cpu()});
+                pool_.push_back(PooledBo{bo.handle_, bo.flags_, bo.size_, bo.iova_, bo.cpu(), bo.stamp_});
                 poolBytes_ += bo.size_;
                 bo.owned_ = false;
                 while ((poolBytes_ > kMaxPoolBytes || pool_.size() > kMaxPoolCount) && !pool_.empty()) {
