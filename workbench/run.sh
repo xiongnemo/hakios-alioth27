@@ -176,7 +176,7 @@ if "$CC" "${DRIVER_FLAGS[@]}" "${SANITIZE[@]}" "$HERE/alioth_panel_test.c" -o "$
 else
 	failed=1
 fi
-echo "== loader_pick_test (RAM menu)"
+echo "== loader_pick_test (K40 menu)"
 if "$CC" "${DRIVER_FLAGS[@]}" "${SANITIZE[@]}" "$HERE/loader_pick_test.c" -o "$WORK/loader_pick_test"; then
 	"$WORK/loader_pick_test" menu || failed=1
 else

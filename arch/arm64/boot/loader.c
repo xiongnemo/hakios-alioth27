@@ -43,6 +43,9 @@
 #include "src/dsu_extents.c"      /* where the DSU image lies in userdata: Android's lp_metadata, read */
 #include "src/dsu_place.c"        /* the DSU image found on the phone, and read through its extents */
 #include "src/dsu_data.c"         /* the K40 Data volume through its checked DSU extents */
+#ifdef K40_PICK_CHILD
+#include "shared/pick_disk.h"
+#endif
 #include "src/ufs_service.c"      /* ufs=2, the service itself: the storage's units and partitions listed, the kernel's requests answered */
 #include "src/charger_start.c"    /* the firmware's charger protocols found, the first reading (charger.c reads) */
 #include "src/othercore_start.c"  /* the kernel on another core: started through the firmware's power interface, watched */
@@ -117,8 +120,8 @@ efi_main(efi_handle image, efi_system_table *st)
 #ifdef K40_PICK_CHILD
 	/* No recovery channel and no ordinary-boot fallback in the RAM menu. */
 	if (!have_payload || pi.usb_mode || !pi.kernel || !pick_system(&pi) || !run_kernel(0, 0)) {
-		print("iOS 27 failed. Returning to Android in 10 seconds.\n");
-		for (int n = 0; n < 10; n++) {
+		print_shown("iOS 27 failed. Returning to Android in 6 seconds.\n");
+		for (int n = 0; n < PICK_ERROR_SECONDS; n++) {
 			wdt_pet();
 			BS->stall(1000000);
 		}

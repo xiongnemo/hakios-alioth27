@@ -73,6 +73,12 @@ show_boot_logo(const uint8_t *logo, uint32_t size)
 	flush_dcache(SCREEN.base, SCREEN.base + (uint64_t)SCREEN.stride * SCREEN.height);
 	return y0 + h + h / 3;
 }
+#ifdef K40_PICK_CHILD
+static int pick_mode;
+static efi_block_io *pick_device;
+static uint32_t pick_media;
+#endif
+
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
 {
@@ -248,6 +254,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("dsu-data: need alioth, separate bootcpu, ufs=2, one darwin27data_gsi and no other writer, refused\n");
 		return 0;
 	}
+	#ifdef K40_PICK_CHILD
+	/* run_kernel parses the payload again after the system read. No
+	 * service upgrade, fallback to RAM, or change in the write policy. */
+	if (pick_line((const uint8_t *)pi.cmdline, str_len(pi.cmdline) + 1) != pick_mode ||
+	    d27_requested != (pick_mode == PICK_DATA) ||
+	    ufs_requested != 2 * d27_requested || d27_offer_barriers) {
+		print_shown("Invalid Data handoff policy\n");
+		return 0;
+	}
+#endif
 	if (battery_requested) {
 		charger_start();
 	}
@@ -259,6 +275,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	if (ufs_requested >= 2) {
 		block_start();
+		#ifdef K40_PICK_CHILD
+		/* block_start has just run the USB loader's d27_offer. The host,
+		 * map and the actual offer must still match the preflight. */
+		if (d27_part < 0 || d27_disk != pick_device || d27_media_id != pick_media ||
+		    !pick_offer_matches(&menu_map, &d27_private, block_shared.part[d27_part].reserved,
+		    ufs_crc32((const uint8_t *)&menu_map, sizeof(menu_map)))) {
+			print_shown("Data handoff changed or unavailable, disk refused\n");
+			return 0;
+		}
+#endif
 		if (d27_requested && d27_part < 0) {
 			return 0;
 		}
@@ -465,8 +491,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			 * (what the loader decided from the whole line -- rd=, cpus=, ufs=, battery= -- the kernel would not be told past
 			 * the cut: a run that starts on a line it does not have is no run to read the log of)
 			 */
+#ifdef K40_PICK_CHILD
+			print_shown("Boot arguments too long, not started\n");
+#else
 			print("the boot arguments are %u characters past the %u the kernel takes, from \"%s\": not started\n",
 			    (unsigned)str_len(c), BOOT_LINE_LENGTH - 1, c);
+#endif
 			return 0;
 		}
 	}
@@ -796,7 +826,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	ba->deviceTreeP = dt_pa - slide;
 	ba->deviceTreeLength = dt_len;
 	print("device tree %x len %x, boot_args %x, top %x\n", dt_pa, (uint64_t)dt_len, ba_pa, top);
+#ifndef K40_PICK_CHILD
 	print("cmdline: %s\n", ba->commandLine);
+#endif
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}

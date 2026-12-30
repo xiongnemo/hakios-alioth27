@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
-"""Build local RAM-menu files. No USB, block devices, or flash commands."""
+"""Build local K40 menu files. No USB, block devices, or flash commands.
+
+ram (default) uses the original timed bench line in PARTS/cmdline.txt.
+persistent starts iOS 27 with its existing 48 GiB Data and no return timer.
+rehearsal embeds a timed iOS 27 with RAM Data in boot.img. No Boot DSU
+file is needed for it. All modes need the existing iOS 27 system image.
+Keep the output private. It contains the phone's identity and firmware.
+"""
 import argparse
 import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import struct
+import subprocess
+import sys
+import tempfile
 import time
 
 import mkboot
@@ -66,69 +77,149 @@ def check_pe(path):
             f'{path.name}: not an arm64 EFI application')
 
 
-def command(text, seconds, epoch):
-    args = text.split()
-    require(30 <= seconds <= 3600 and 0 < epoch <= 0xffffffff, 'invalid return time or epoch')
-    require(all(args.count(k) == 1 for k in ('bootcpu=7', 'a64emu_stats=1')), 'need the K40 bench line')
-    deny = ('ufs', 'dsu_', 'root_apfs', 'var_', 'rd=', 'loader_return', 'epoch=', 'checkpoint=')
-    require(not any(k.lstrip('-').startswith(deny) for k in args), 'non-RAM or conflicting boot argument')
-    require(sum(k.lstrip('-').startswith('bootcpu=') for k in args) == 1, 'conflicting bootcpu')
-    line = f'loader_return_after={seconds} epoch={epoch} ' + ' '.join(args)
+def boot_line(args, seconds, epoch, persistent=False):
+    require((seconds == 0 if persistent else 30 <= seconds <= 3600) and 0 < epoch <= 0xffffffff,
+            'invalid return time or epoch')
+    require(args.count('bootcpu=7') == 1, 'need bootcpu=7')
+    deny = ('ufs', 'dsu_', 'root_apfs', 'var_', 'rd=', 'loader_return', 'epoch=', 'checkpoint=',
+            'apfs_', 'rootdev', 'root-dmg')
+    require(not any(k.lstrip('-').startswith(deny) or 'loader_return_after=' in k or
+                    'system_gsi' in k or 'userdata_gsi' in k for k in args), 'conflicting boot argument')
+    require(sum(k.lstrip('-').startswith('bootcpu') for k in args) == 1, 'conflicting bootcpu')
+    data = 'ufs=2 dsu_data=darwin27data_gsi ' if persistent else ''
+    line = f'loader_return_after={seconds} epoch={epoch} ' + data + ' '.join(args)
     require(len(line) <= 780 and line.isascii() and line.isprintable(), 'bad boot line or longer than 780')
     return line.encode('ascii') + b'\0'
 
 
-def build(a):
-    a.out.mkdir(mode=0o700, parents=True, exist_ok=True)
+def command(text, seconds, epoch):
+    args = text.split()
+    require(args.count('a64emu_stats=1') == 1, 'need the K40 bench line')
+    return boot_line(args, seconds, epoch)
+
+
+def wifi_address(path):
+    # A private wifi-mac file or a previous local cmdline. Never pass
+    # through other words from a bench run or print the address.
+    require(path and path.is_file(), 'need --wifi-mac FILE for the K40 radio')
+    words = path.read_text('ascii').split()
+    values = [w[9:] for w in words if w.startswith('wifi_mac=')]
+    if not values and len(words) == 1:
+        values = words
+    require(len(values) == 1 and re.fullmatch(r'(?:[\da-fA-F]{2}:){5}[\da-fA-F]{2}', values[0]),
+            'need one Wi-Fi station address')
+    mac = bytes.fromhex(values[0].replace(':', ''))
+    require(any(mac) and not mac[0] & 1, 'invalid Wi-Fi station address')
+    return values[0]
+
+
+def menu_line(a):
+    if a.mode == 'ram':
+        require(not a.wifi_mac, 'RAM bench mode takes its arguments from cmdline.txt')
+        return command((a.parts / 'cmdline.txt').read_text('ascii'), a.seconds, a.epoch)
+
+    # mkboot puts the repository's tools directory on sys.path. Use the
+    # same board and daily defaults as scripts/ram-package.py, independent
+    # of whatever diagnostic flags happen to be in PARTS/cmdline.txt.
+    import image
+    config = mkboot.REPO / 'arch/arm64/configs/alioth_defconfig'
+    args = image.boot_arguments(image.board_of('alioth')[1], str(config)).split()
+    args += ['bl_auto=1', 'fb_ubwc=1', 'fb_vsync_lock=1', 'wifi_mac=' + wifi_address(a.wifi_mac)]
+    require(len({w.partition('=')[0] for w in args}) == len(args), 'duplicate K40 argument')
+    require({'alioth_panel=120', 'fb_alioth_pool=1', 'wifi=1', 'bt=2', 'sound=4', 'sensors=1'} <= set(args),
+            'need the K40 display, radio, audio and sensor profile')
+    return boot_line(args, a.seconds, a.epoch, a.mode == 'persistent')
+
+
+def check_data_init(root):
+    # Check /sbin/init itself, including on a compressed small root.
+    reader = mkboot.REPO / 'tools/apfs/apfs.py'
+    init = subprocess.run([sys.executable, '-IB', reader, 'cat', root, '/sbin/init', '-v', 'hakios'],
+                          capture_output=True)
+    require(not init.returncode and b'/dev/rufs_darwin27_data' in init.stdout and
+            b'dsu-data: mounted ' in init.stdout, 'need a small root with iOS 27 Data support')
+
+
+def build(a, tmp):
     picker, child = a.efi / 'pick.efi', a.efi / 'loader.efi'
     for path in (picker, child, a.bootpart):
         check_pe(path)
     require(b'bootpart: v1' in a.bootpart.read_bytes(), 'need the original bootpart loader')
-    require(b'darwin27_gsi' in child.read_bytes() and b'iOS 27: darwin27_gsi' in child.read_bytes(),
-            'wrong 27 loader, use build-pick.sh')
-    line = command((a.parts / 'cmdline.txt').read_text('ascii'), a.seconds, a.epoch)
-    kernel, root = a.parts / 'mach.development.bcm2837', a.parts / 'root26-darwin.apfs'
+    child_bytes = child.read_bytes()
+    require(b'iOS 27: darwin27_gsi' in child_bytes, 'wrong 27 loader, use build-pick.sh')
+    if a.mode != 'ram':
+        require(b'ios27.ram' in picker.read_bytes() and b'Data handoff changed or unavailable' in child_bytes,
+                'rebuild both picker and child with build-pick.sh')
+    line = menu_line(a)
+    path = a.kernel or a.parts / 'mach.development.bcm2837'
+    require(path.is_file() and 32 <= path.stat().st_size <= ROOM - BLOCK, 'bad kernel size')
+    kernel = path.read_bytes()
+    require(kernel[:4] == b'\xcf\xfa\xed\xfe', 'wrong kernel')
+    if a.kernel_sha256 is not None:
+        require(hashlib.sha256(kernel).hexdigest() == a.kernel_sha256.lower(), 'kernel SHA-256 mismatch')
+    root = a.parts / 'root26-darwin.apfs'
     ident = (a.parts / 'identity.bin').read_bytes()
     require(len(ident) >= 72 and ident[:12] == struct.pack('<4sII', b'IDNT', 1, len(ident)), 'bad identity')
-    with kernel.open('rb') as f:
-        require(f.read(4) == b'\xcf\xfa\xed\xfe', 'wrong kernel')
     with root.open('rb') as f:
         f.seek(32)
         require(f.read(16) == struct.pack('<4sIQ', b'NXSB', BLOCK, root.stat().st_size // BLOCK)
                 and root.stat().st_size % BLOCK == 0, 'wrong RAM root')
-    slot = io.BytesIO()
-    emit_xnup(slot, [('loader.efi', picker), ('ios16.efi', a.bootpart), ('bundle', b'boot_a 4000000\0')])
-    fd, shim, dtb = ((a.uefi / file).read_bytes() for file in mkboot.UEFI_FILES)
-    boot = mkboot.pack(shim, fd, dtb, slot.getvalue(), mkboot.uefi_board('alioth')[1])
-    with (a.out / (LABEL + '.tmp')).open('w+b') as f:
+    if a.mode == 'persistent':
+        require(b'darwin27data_gsi' in kernel and b'ufs_darwin27_data' in kernel,
+                'need a kernel with iOS 27 Data support')
+        check_data_init(root)
+    outer = [('loader.efi', picker), ('ios16.efi', a.bootpart), ('bundle', b'boot_a 4000000\0')]
+    with (tmp / LABEL).open('w+b') as f:
         f.write(bytes(BLOCK))
-        n = emit_xnup(f, [('loader.efi', child), ('kernel', kernel), ('ramdisk', root),
+        n = emit_xnup(f, [('loader.efi', child_bytes), ('kernel', kernel), ('ramdisk', root),
                           ('identity', ident), ('cmdline', line)])
         f.seek(BLOCK)
         sha = digest(f, n)
         f.seek(0)
         f.write(struct.pack('<8sIIQ32s', b'HK27RAM1', 1, BLOCK, n, sha))
+        if a.mode == 'rehearsal':
+            # Hash, exact length and payload as on disk, without the zero
+            # tail. The entire outer XNUP must fit the same reservation.
+            f.seek(0)
+            outer.append(('ios27.ram', f.read(BLOCK + n)))
         f.truncate(ROOM)
-    (a.out / 'boot.img.tmp').write_bytes(boot)
+
+    slot = io.BytesIO()
+    emit_xnup(slot, outer)
+    fd, shim, dtb = ((a.uefi / file).read_bytes() for file in mkboot.UEFI_FILES)
+    boot = mkboot.pack(shim, fd, dtb, slot.getvalue(), mkboot.uefi_board('alioth')[1])
+    require(len(boot) <= 96 * MIB, 'boot.img exceeds the K40 host limit')
+    (tmp / 'boot.img').write_bytes(boot)
     hashes = []
     for name in ('boot.img', LABEL):
-        tmp = a.out / (name + '.tmp')
-        with tmp.open('rb') as f:
-            hashes.append(f'{digest(f, tmp.stat().st_size).hex()}  {name}\n')
-        tmp.replace(a.out / name)
-    (a.out / 'SHA256SUMS').write_text(''.join(hashes), encoding='ascii')
-    print(f'RAM menu {len(boot)} B, iOS 27 XNUP {n} B in {ROOM} B, return after {a.seconds}s')
+        path = tmp / name
+        with path.open('rb') as f:
+            hashes.append(f'{digest(f, path.stat().st_size).hex()}  {name}\n')
+    (tmp / 'SHA256SUMS').write_bytes(''.join(hashes).encode('ascii'))
+    for name in ('boot.img', LABEL, 'SHA256SUMS'):
+        (tmp / name).replace(a.out / name)
+    timer = f'return after {a.seconds}s' if a.seconds else '48 GiB Data, no timer'
+    print(f'{a.mode} menu {len(boot)} B, iOS 27 XNUP {n} B in {ROOM} B, {timer}')
 
 
 def main():
     os.umask(0o077)
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for key in ('efi', 'uefi', 'parts', 'bootpart', 'out'):
         p.add_argument('--' + key, required=True, type=Path)
-    p.add_argument('--seconds', type=int, default=180)
+    p.add_argument('--mode', choices=('ram', 'persistent', 'rehearsal'), default='ram')
+    p.add_argument('--kernel', type=Path, help='override PARTS/mach.development.bcm2837')
+    p.add_argument('--kernel-sha256', metavar='HEX', help='require this SHA-256 of the packaged kernel')
+    p.add_argument('--wifi-mac', type=Path, help='private address file or local cmdline for persistent/rehearsal')
+    p.add_argument('--seconds', type=int, help='30..3600 seconds (default 180), persistent only accepts 0')
     p.add_argument('--epoch', type=int, default=int(time.time()))
+    a = p.parse_args()
+    if a.seconds is None:
+        a.seconds = 0 if a.mode == 'persistent' else 180
     try:
-        build(p.parse_args())
+        a.out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=a.out) as tmp:
+            build(a, Path(tmp))
     except (OSError, ValueError) as e:
         p.error(str(e))
 

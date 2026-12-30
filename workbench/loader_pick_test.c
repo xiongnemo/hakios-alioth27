@@ -1,4 +1,4 @@
-/* Run the RAM picker's own decoder on synthetic media, or on the two
+/* Run the picker's own decoder on synthetic media, or on the two
  * private build outputs and the original 16.5 boot image, read-only. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,9 +11,47 @@
 static unsigned count, failed, reads, fail_read;
 static uint8_t ufs_buffer[1 << 20], disk[16 * 4096], window[4 * 4096];
 static efi_block_io raw;
-static efi_block_io *partition_named(const char *name) { (void)name; return NULL; }
+static efi_block_io *metadata, *userdata, *legacy;
+static efi_block_io *partition_named(const char *name)
+{
+	if (!strcmp(name, "userdata")) return userdata;
+	if (!strcmp(name, "metadata")) return metadata;
+	return !strcmp(name, "boot_a") ? legacy : NULL;
+}
 #include "shared/pick_disk.h"
 #include "shared/pick.h"
+
+/* Model the controller's W1C done flag, without touching any device. */
+static uint32_t regs[128], packets, raised;
+static void
+pause_test(unsigned us)
+{
+	if (regs[0x90 / 4] && us == 20) {
+		regs[0x90 / 4] = 0;
+		CHECK(regs[0x4c / 4] == (packets ? 8u : 4u));
+		CHECK(regs[0x17c / 4] == (packets ? 0xaf0051u : 0));
+		packets++;
+		regs[0x110 / 4] = raised;
+	}
+	if (us == 1) regs[0x110 / 4] = 0;
+}
+#define PICK_BARRIER() ((void)0)
+#define PICK_PAUSE(us) pause_test(us)
+#include "shared/pick_dim.h"
+
+static void
+dimming(void)
+{
+	CHECK(!pick_dim(regs) && !packets);
+	regs[0] = 2u << 28; regs[1] = 5; regs[2] = 4;
+	CHECK(!pick_dim(regs) && !packets);
+	regs[2] = 0;
+	regs[0x3c/4] = 13; regs[0x4c/4] = 27; regs[0x84/4] = 11;
+	CHECK(!pick_dim(regs) && packets == 1);
+	packets = 0; raised = 1;
+	CHECK(pick_dim(regs) && packets == 2);
+	CHECK(regs[0x3c/4] == 13 && regs[0x4c/4] == 27 && regs[0x84/4] == 11);
+}
 
 static efi_status
 read_test(efi_block_io *io, uint32_t id, uint64_t lba, uint64_t bytes, void *out)
@@ -105,7 +143,7 @@ pe(uint8_t *p)
 }
 
 static unsigned
-bundle(uint8_t *p)
+inner(uint8_t *p, const char *line)
 {
 	memset(p, 0, 12288);
 	uint8_t *at = p + 8;
@@ -121,13 +159,164 @@ bundle(uint8_t *p)
 	put(at + 28, 1);
 	put(at + 32, 72);
 	at += entry(at, "identity", 72);
-	static const char line[] = "loader_return_after=180 bootcpu=7";
-	memcpy(at + 24, line, sizeof(line));
-	at += entry(at, "cmdline", sizeof(line));
+	memcpy(at + 24, line, strlen(line) + 1);
+	at += entry(at, "cmdline", strlen(line) + 1);
 	at += 24;
 	put(p, PAYLOAD_MAGIC);
 	put(p + 4, at - p - 8);
 	return at - p;
+}
+
+static const char timed[] = "loader_return_after=180 bootcpu=7";
+#define NORMAL "loader_return_after=0 bootcpu=7 ufs=2 dsu_data=darwin27data_gsi"
+static unsigned bundle(uint8_t *p) { return inner(p, timed); }
+
+/* Two independent LP tables on sparse synthetic media. Production
+ * selection, including reuse of the XNUP window. No write is permitted. */
+enum { CAPACITY = 16000000, VAR_AT = 40000, BOOT_AT = 20000, SIZE48 = 12582912 };
+static uint8_t nx[4096], old[8192], slot[16384], outer[24576];
+static unsigned writes;
+static void
+lp_slot(uint8_t *p, int first, unsigned n)
+{
+	const char *names[] = { "system_gsi", "userdata_gsi", "darwin27_gsi", D27_DATA_NAME, "darwin27boot_gsi" };
+	uint32_t starts[] = { 200, 400, 600, VAR_AT, BOOT_AT }, sizes[] = { 100, 100, 100, SIZE48, 16384 };
+	make_lp(p, n, 200);
+	uint8_t *h = p + 4096, *t = h + 128;
+	unsigned len = n * 76 + 112;
+	for (unsigned i = 0; i < n; i++) {
+		unsigned j = i + first;
+		uint8_t *e = t + i * 52, *ex = t + n * 52 + 24 * i;
+		memset(e, 0, 36);
+		strcpy((char *)e, names[j]);
+		put(e + 36, j != 1 && j != 3);
+		put(ex, sizes[j] * 8); put(ex + 12, starts[j] * 8);
+	}
+	uint64_t total = (uint64_t)CAPACITY * 4096;
+	memcpy(t + len - 48, &total, 8);
+	sha256(t, len, h + 48);
+	memset(h + 12, 0, 32);
+	sha256(h, 128, h + 12);
+}
+
+static efi_status
+sparse(efi_block_io *io, uint32_t id, uint64_t lba, uint64_t bytes, void *out)
+{
+	if (io == legacy && lba == 16384 && bytes == sizeof(old)) memcpy(out, old, bytes);
+	else if (io == userdata && lba == VAR_AT && bytes == 4096) memcpy(out, nx, bytes);
+	else if (io == userdata && lba >= BOOT_AT && lba < BOOT_AT + 4 &&
+	    bytes <= (BOOT_AT + 4 - lba) * 4096) memcpy(out, slot + (lba - BOOT_AT) * 4096, bytes);
+	else return EFI_ERROR_BIT;
+	return 0;
+}
+
+static efi_status
+no_flush(efi_block_io *io)
+{
+	writes++;
+	return EFI_ERROR_BIT;
+}
+
+static efi_status
+no_write(efi_block_io *io, uint32_t id, uint64_t lba, uint64_t bytes, void *buf)
+{
+	return no_flush(io);
+}
+
+static void
+make_outer(const char *line, int embed)
+{
+	memset(slot, 0, sizeof(slot));
+	unsigned n = inner(slot + 4096, line);
+	memcpy(slot, "HK27RAM1", 8);
+	put(slot + 8, 1); put(slot + 12, 4096); put(slot + 16, n);
+	sha256(slot + 4096, n, slot + 24);
+	memset(outer, 0, sizeof(outer));
+	uint8_t *p = outer + 8;
+	p += entry(p, "loader.efi", 32);
+	pe(p + 24);
+	p += entry(p, "ios16.efi", 160);
+	strcpy((char *)p + 24, "boot_a 4000000");
+	p += entry(p, "bundle", sizeof("boot_a 4000000"));
+	if (embed) {
+		memcpy(p + 24, slot, 4096 + n);
+		p += entry(p, "ios27.ram", 4096 + n);
+	}
+	put(outer, PAYLOAD_MAGIC); put(outer + 4, p - outer + 16);
+}
+
+static void
+select_menu(void)
+{
+	struct pick_image img;
+	efi_block_media m = { .block_size = 4096, .last_block = 3 };
+	efi_block_media b = { .block_size = 4096, .last_block = CAPACITY - 1, .present = 1, .logical = 1 };
+	efi_block_io table = { .media = &m, .read_blocks = read_lp };
+	efi_block_io data = { .media = &b, .read_blocks = sparse, .write_blocks = no_write, .flush_blocks = no_flush };
+	efi_block_io a = { .media = &b, .read_blocks = sparse };
+	metadata = &table; userdata = &data; legacy = &a;
+	/* A 16.5 kernel-first prefix. */
+	memcpy(old, "HKDBNDL1", 8); put(old + 8, 4096);
+	put(old + 4096, PAYLOAD_MAGIC); put(old + 4100, 4000);
+	memcpy(old + 4104, "kernel", 7); put(old + 4120, 32); put(old + 4128, 0xfeedfacf);
+	lp_slot(meta, 0, 2);
+	lp_slot(meta + 8192, 2, 2);
+	make_outer(NORMAL, 0);
+	CHECK(pick_select(PICK_27, outer, &img));
+	CHECK(!pick_select(PICK_ANDROID, NULL, &img));
+	CHECK(!pick_select(PICK_16, outer, &img) && img.n == 160);
+	make_outer(timed, 1);
+	CHECK(!pick_select(PICK_27, outer, &img) && img.mode == PICK_RAM);
+	make_outer(timed, 1);
+	CHECK(!pick_select(PICK_16, outer, &img) && img.n == 160);
+	CHECK(pick_entries(outer, d27_u32(outer+4)+8, PICK_16, &img) && !img.packed);
+	make_outer(NORMAL, 1);
+	CHECK(pick_select(PICK_27, outer, &img));
+	lp_slot(meta + 8192, 2, 3);
+	make_outer(NORMAL, 0);
+	CHECK(pick_select(PICK_27, outer, &img)); /* blank Data must not be formatted */
+	memcpy(nx + 32, "NXSB", 4); put(nx + 36, 4096); put(nx + 40, SIZE48);
+	put(nx + 104, 128); put(nx + 112, 1);
+	uint64_t s = 0, t = 0, mod = UINT32_MAX;
+	for (unsigned i = 8; i < 4096; i += 4) {
+		s = (s + d27_u32(nx + i)) % mod;
+		t = (t + s) % mod;
+	}
+	put(nx, mod - (s + t) % mod); put(nx + 4, mod - (s + d27_u32(nx)) % mod);
+	make_outer(NORMAL, 0);
+	CHECK(!pick_select(PICK_27, outer, &img) && img.mode == PICK_DATA);
+	static struct d27_map checked;
+	checked = menu_map;
+	CHECK(pick_offer_matches(&checked, &menu_map, 7, 7));
+	CHECK(!pick_offer_matches(&checked, &menu_map, 7, 8));
+	for (unsigned i = 0; i <= D27_BOOT; i++) {
+		menu_map.vol[i].span[0].start++;
+		CHECK(!pick_offer_matches(&checked, &menu_map, 7, 7));
+		menu_map = checked;
+		menu_map.vol[i].n = 0;
+		CHECK(!d27_valid(&menu_map));
+		menu_map = checked;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		meta[8192*i + 4096 + 48] ^= 1;
+		make_outer(NORMAL, 0);
+		CHECK(pick_select(PICK_27, outer, &img));
+		meta[8192*i + 4096 + 48] ^= 1;
+	}
+	uint8_t hash[32] = { 0 };
+	CHECK(pick_data_check(&table, &data, hash));
+	memset(meta, 0, 8192); /* the 16.5 protection table is missing */
+	make_outer(NORMAL, 0);
+	CHECK(pick_select(PICK_27, outer, &img));
+	lp_slot(meta, 0, 2);
+	b.read_only = 1;
+	CHECK(pick_data_check(&table, &data, NULL));
+	b.read_only = 0;
+	nx[64] ^= 1;
+	CHECK(pick_data_check(&table, &data, NULL));
+	CHECK(!writes);
+	metadata = userdata = legacy = NULL;
+	memset(&menu_map, 0, sizeof(menu_map));
 }
 
 static int
@@ -166,6 +355,9 @@ file_check(const char *name, int target)
 	uint8_t *buf = malloc(len);
 	int ok = buf && fread(buf, 1, len, f) == (size_t)len &&
 	    pick_entries(buf, len, target == 27 ? PICK_27 : PICK_16, &img);
+	if (ok && target == 0 && img.packed) {
+		ok = !pick_rehearse(buf, img.packed, img.size, &img);
+	}
 	if (ok && target == 27) {
 		sha256(buf, len, got);
 		ok = !memcmp(header + 24, got, 32);
@@ -196,11 +388,29 @@ main(int argc, char **argv)
 	CHECK(pick_step(&m, 1, 2, 0) == -1 && m.selected == PICK_16);
 	int early = 0;
 	for (unsigned i = 1; i < PICK_TICKS; i++) early |= pick_step(&m, 0, 0, 0) != -1;
-	CHECK(!early && pick_step(&m, 0, 0, 0) == PICK_ANDROID && PICK_ERROR_SECONDS == 10);
+	CHECK(!early && pick_step(&m, 0, 0, 0) == PICK_ANDROID && PICK_ERROR_SECONDS == 6);
 	CHECK(pick_disk() == NULL);
 	maps();
+	select_menu();
+	dimming();
 #define LINE(str) pick_line((const uint8_t *)(str), sizeof(str))
-	CHECK(LINE("bootcpu=7 loader_return_after=180"));
+	CHECK(LINE("bootcpu=7 loader_return_after=180") == PICK_RAM);
+	CHECK(LINE(NORMAL) == PICK_DATA);
+	CHECK(!LINE(NORMAL " ufs=2"));
+	CHECK(!LINE(NORMAL " dsu_data=darwin27data_gsi"));
+	CHECK(!LINE(NORMAL " -dsu_format=49152"));
+	CHECK(!LINE(NORMAL " dsu_probe=1"));
+	CHECK(!LINE(NORMAL " ufs_write=1"));
+	CHECK(!LINE(NORMAL " dsu_verify=0"));
+	CHECK(!LINE(NORMAL " var_store=1"));
+	CHECK(!LINE(NORMAL " rd=md0"));
+	CHECK(!LINE(NORMAL " extra=userdata_gsi"));
+	CHECK(!LINE(NORMAL " extra=system_gsi"));
+	CHECK(!LINE(NORMAL " note=loader_return_after=1"));
+	CHECK(!LINE("loader_return_after=0 bootcpu=7 ufs=2 dsu_data=userdata_gsi"));
+	CHECK(!LINE("loader_return_after=0 bootcpu=7 ufs=2 dsu_data=darwin27data_gsi.extra"));
+	CHECK(!LINE("loader_return_after=0 -bootcpu=7 ufs=2 dsu_data=darwin27data_gsi"));
+	CHECK(!LINE("loader_return_after=180 bootcpu=7 ufs=2 dsu_data=darwin27data_gsi"));
 	CHECK(!LINE("bootcpu=7 loader_return_after=0"));
 	CHECK(!LINE("bootcpu=7 loader_return_after=180 bootcpu=0"));
 	CHECK(!LINE("bootcpu=7 loader_return_after=180 ufs=2"));
@@ -279,6 +489,6 @@ main(int argc, char **argv)
 	put(window + 44, UINT32_MAX);
 	CHECK(!pick_nx_blocks(window, 1572864, UINT64_MAX));
 	CHECK(!pick_16_prefix(h, 0x4000000));
-	printf("RAM menu and disks: %u checks, failed %u\n", count, failed);
+	printf("K40 menu and disks: %u checks, failed %u\n", count, failed);
 	return !!failed;
 }

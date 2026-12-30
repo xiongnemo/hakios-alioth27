@@ -1,4 +1,4 @@
-/* RAM-only K40 boot menu. No storage writers or XNU handoff code.
+/* K40 boot menu. No storage writers or XNU handoff code.
  * Each child is a normal UEFI application with its own handoff. */
 #include "efi.h"
 #include "src/conventions.h"
@@ -24,6 +24,32 @@ print(const char *s)
 
 #include "shared/pick_disk.h"
 #include "shared/pick.h"
+#include "src/platform.h"
+#include "board/board.h"
+#include "board_table.h"
+#define PICK_BARRIER() __asm__ volatile("dsb sy" ::: "memory")
+#define PICK_PAUSE(us) BS->stall(us)
+#include "shared/pick_dim.h"
+
+static void
+dim_menu(void)
+{
+	static const efi_guid guid = EFI_GOP_GUID;
+	efi_gop *gop = NULL;
+	if (!BS->locate_protocol || EFI_ERROR(BS->locate_protocol(&guid, NULL, (void **)&gop)) ||
+	    !gop || !gop->mode || !gop->mode->info || gop->mode->info->width != 1080 ||
+	    gop->mode->info->height != 2400 || gop->mode->fb_base != platform_alioth.fb_base)
+		return;
+	for (unsigned i = 0; i < hakios_board_count; i++) {
+		const struct hakios_board *b = &hakios_boards[i];
+		if (str_eq(b->name, "alioth") && b->backlight.type == HAKIOS_BACKLIGHT_DCS &&
+		    b->backlight.dsi && !b->backlight.video_mode && b->backlight.bytes == 2 &&
+		    !b->backlight.lsb_first) {
+			(void)pick_dim((volatile uint32_t *)(uintptr_t)b->backlight.dsi);
+			break;
+		}
+	}
+}
 
 struct menu_key { uint16_t scan, unicode; };
 struct menu_input {
@@ -36,14 +62,17 @@ show(unsigned selected, unsigned seconds)
 {
 	static const char *titles[] = { "iOS 16.5", "iOS 27", "Android" };
 	efi_text_output *out = ST->con_out;
+	/* Dim text on black, including the selection. No bright inverted
+	 * rectangle, even when DSI is unavailable. */
+	if (out->set_attribute) out->set_attribute(out, 8);
 	if (out->clear_screen) out->clear_screen(out);
 	print("\n   K40   /   RAM boot\n\n");
 	for (unsigned i = 0; i < PICK_COUNT; i++) {
-		if (out->set_attribute) out->set_attribute(out, i == selected ? 0x70 : 0x07);
+		if (out->set_attribute) out->set_attribute(out, i == selected ? 0x03 : 0x08);
 		print(i == selected ? "  >  " : "     ");
 		print(titles[i]);
 		print("     ");
-		if (out->set_attribute) out->set_attribute(out, 7);
+		if (out->set_attribute) out->set_attribute(out, 8);
 		print("\n\n");
 	}
 	print("   Volume: move   Power: start\n");
@@ -76,32 +105,6 @@ choose(void)
 }
 
 static const char *
-select_image(int which, struct pick_image *child)
-{
-	uint8_t *window = (uint8_t *)(uintptr_t)PAYLOAD_BASE;
-	if (which == PICK_16) {
-		efi_block_io *part = partition_named("boot_a");
-		if (!part || !part->media || !part->read_blocks) return "No boot_a";
-		uint32_t bs = part->media->block_size;
-		if (bs < 512 || bs > 4096 || 4096 % bs ||
-		    part->media->last_block >= UINT64_MAX / bs ||
-		    part->media->last_block < (0x4000000 + 8192) / bs - 1 ||
-		    EFI_ERROR(part->read_blocks(part, part->media->media_id, 0x4000000 / bs, 8192, ufs_buffer)) ||
-		    !pick_16_prefix(ufs_buffer, (part->media->last_block + 1) * bs - 0x4000000))
-			return "No 16.5 kernel at boot_a + 64 MiB";
-		if (!pick_entries(window, d27_u32(window + 4) + 8ULL, which, child)) return "Bad 16.5 loader";
-		return NULL;
-	}
-	print("Reading darwin27boot_gsi ...\n");
-	const char *error = pick_27(pick_disk(), &menu_map.vol[D27_BOOT], window, child);
-	if (!error) {
-		__asm__ volatile("dsb sy" ::: "memory");
-		print("iOS 27 SHA-256 OK\n");
-	}
-	return error;
-}
-
-static const char *
 start_child(const struct pick_image *child)
 {
 	efi_status (EFIAPI *load)(uint8_t, efi_handle, void *, void *, uint64_t, efi_handle *) = BS->load_image;
@@ -127,14 +130,16 @@ efi_main(efi_handle image, efi_system_table *st)
 	IMAGE = image;
 	BS->set_watchdog_timer(0, 0, 0, NULL);
 	if (ST->con_out && ST->con_out->output_string) {
+		dim_menu();
 		int choice = choose();
 		if (choice != PICK_ANDROID) {
 			struct pick_image child = { 0 };
-			const char *error = select_image(choice, &child);
+			const char *error = pick_select(choice, (uint8_t *)(uintptr_t)PAYLOAD_BASE, &child);
+			__asm__ volatile("dsb sy" ::: "memory");
 			if (!error) error = start_child(&child);
 			print("\n");
 			print(error);
-			print("\nAndroid in 10 seconds.\n");
+			print("\nAndroid in 6 seconds.\n");
 			BS->stall(PICK_ERROR_SECONDS * 1000000);
 		}
 	}

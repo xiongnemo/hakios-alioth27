@@ -152,21 +152,31 @@ Under a UEFI started with `fastboot boot`: [Mu-Silicium](https://github.com/Proj
 on the phones (the `hakios-uefi` repository has the two changes the UEFI needs, and a phone's device repository its own
 port), stock firmware under QEMU.
 
-## K40 RAM menu
+## K40 EFI menu
 
-`build-pick.sh DIR` builds a separate `pick.efi` and a one-shot 27 `loader.efi`.
-`mkpick.py --help` lists the local inputs. Use `boot.img` for a temporary
-`fastboot boot` only. The 64 MiB `darwin27boot_gsi.bin` belongs in its own
-read-only DSU partition. It holds the 27 loader, kernel, small disk, identity and
-arguments. The reader checks the payload length and SHA-256 before launching
-the EFI child. Keep these files private.
+Use `build-pick.sh DIR` and `mkpick.py --help` for local builds. Keep both
+outputs private. The picker reads the existing 16.5 bundle at its original
+offset. Volume moves the highlight, Power confirms, six seconds of inactivity
+select Android. The return path is a cold reset. A normal boot must still
+select Android. **Use the v1 menu `boot.img` with `fastboot boot` only.**
+Installing that image as the normal boot path can cause a reset loop.
 
-The picker defaults to Android after six seconds. Volume moves the highlight
-and Power confirms. The 16.5 option chains the original bootpart loader with
-its unchanged bundle pointer. The 27 child reads the existing system, supplies
-md0 and md1 in the usual order and uses temporary Data. Failure to load the
-chosen package displays an error and returns to Android after ten seconds.
-The picker uses only read operations. Neither menu selection installs a loader.
+| Mode | 27 payload | Data and return |
+| --- | --- | --- |
+| `ram` (default) | separate Boot file | original timed RAM run |
+| `rehearsal` | embedded in the temporary image | timed RAM run even if Boot is absent |
+| `persistent` | separate Boot file | existing 48 GiB Data, no timed return |
+
+The separate `darwin27boot_gsi.bin` is exactly 64 MiB. Only the persistent
+build's file belongs on the read-only `darwin27boot_gsi` partition. The
+menu verifies XNUP size and SHA-256 before loading the child. All modes
+require `darwin27_gsi` for md0. The small root is md1. The persistent
+profile requires `ufs=2 dsu_data=darwin27data_gsi loader_return_after=0`.
+It checks both LP tables, the three protected volumes, Boot, the Data
+extent map and the APFS header. The child verifies the USB block server's
+actual offer against its checked map before starting the kernel. Invalid
+input stops the launch and a six-second error notice precedes reset.
+There is no format option. The default write verification remains enabled.
 
 ## What it writes to the phone's storage
 
