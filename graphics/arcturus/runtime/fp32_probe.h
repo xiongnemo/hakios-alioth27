@@ -99,8 +99,19 @@ hm_camera_requested(bool a650, const char *name, const char *args)
 {
 	const char *value;
 	size_t length;
-	return a650 && name && !strcmp(name, "cameracaptured") &&
-	       hm_device_option(args, "metal_camera", &value, &length) && length == 1 && value[0] == '1';
+	if (!a650 || !name || strcmp(name, "cameracaptured") ||
+	    !hm_device_option(args, "metal_camera", &value, &length)) return false;
+	if (value) return length == 1 && value[0] == '1';
+
+	/* 24B119 constructs the preview pipeline only after Metal has
+	 * returned a device and queue. The first lookup is cached, before
+	 * any camera session exists. Limit the implicit request to the
+	 * explicit K40 live-camera boot, excluding diagnostics and fakes. */
+	return hm_device_option(args, "alioth_cam", &value, &length) && length == 1 && value[0] == '1' &&
+	       hm_device_option(args, "cam", &value, &length) && length == 1 && value[0] == '5' &&
+	       hm_device_option(args, "alioth_cam_nom", &value, &length) && length == 1 && value[0] == '1' &&
+	       hm_device_option(args, "cam_fake", &value, &length) && (!value || (length == 1 && value[0] == '0')) &&
+	       hm_device_option(args, "cam_step", &value, &length) && !value;
 }
 
 /* Value 1 is the original unrestricted experiment. Only the exact K40

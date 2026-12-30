@@ -910,6 +910,17 @@ are ignored. `equal-diagonal64` means only that a 72-byte payload has three equa
 eight-byte diagonal groups and zeros elsewhere. This does not identify the numeric format
 or calibrate a panel. Neither switch changes display capabilities, backlight or panel commands.
 
+### K40 camera preview
+
+On A650, `alioth_cam=1 cam=5 alioth_cam_nom=1` also shows the device to
+`cameracaptured` at its first Metal lookup. The 24B119 preview builder
+can return success without an image queue when no device is available.
+The camera and its clocks remain off unless explicitly requested. Sensor
+diagnostics and `cam_fake=1` do not enable this path. Use `metal_camera=0`
+to suppress this implicit request or `metal_camera=1` for the independent
+enumeration trial. Explicit exclusions still win. Check `metal-camera:`
+and the image queue in the live graph, then verify the viewfinder on screen.
+
 ### Inspect a short compositor submission
 
 On the A650 add `metal_frame_map=backboardd` alongside `gpu_cost_at=S gpu_log=1 metal_fps`

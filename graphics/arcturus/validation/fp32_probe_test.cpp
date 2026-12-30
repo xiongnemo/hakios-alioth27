@@ -500,6 +500,23 @@ TEST(camera_visibility_is_an_exact_opt_in_at_enumeration) {
         CHECK(!hm_camera_requested(true, who, bad));
 }
 
+TEST(camera_real_rear_preview_needs_metal_before_the_first_graph) {
+    const char* args = "alioth_cam=1 cam=5 alioth_cam_nom=1";
+    auto visible = [](const std::string& line) {
+        return hm_camera_requested(true, "cameracaptured", line.c_str());
+    };
+    CHECK(visible(args));
+    CHECK(visible("cam=5\talioth_cam_nom=1 cam_fake=0 cam_graph_trace=1 alioth_cam=1"));
+    CHECK(!hm_camera_requested(false, "cameracaptured", args));
+    CHECK(!hm_camera_requested(true, "Camera", args));
+    for (const char* extra : {"cam=5", "alioth_cam=1", "alioth_cam_nom=1", "cam_fake=1", "cam_fake", "cam_step=1",
+                              "metal_camera=0", "metal_camera=", "metal_camera=2", "metal_camera=1 metal_camera=0"})
+        CHECK(!visible(std::string(args) + " " + extra));
+    for (const char* bad : {"alioth_cam=1 cam=4 alioth_cam_nom=1", "cam=5 alioth_cam_nom=1", "cam=5 alioth_cam=1",
+                            "alioth_cam=1 xcam=5 alioth_cam_nom=1", "alioth_cam=1 cam=50 alioth_cam_nom=1"})
+        CHECK(!visible(bad));
+}
+
 TEST(surface_row_selector_requires_a_unique_bounded_decimal_pitch) {
     CHECK_EQ(hm_surface_row("surf_row=992"), 992u);
     CHECK_EQ(hm_surface_row("gpu=1 surf_row=262144\tmetal=1"), 262144u);

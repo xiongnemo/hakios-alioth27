@@ -3654,7 +3654,10 @@ hm_shown(const char *name)
 		return false;
 	}
 	if (hm_camera_requested(arcturus_engine_chip_known(0x06050002u), name, args)) {
-		HM_ONCE("metal-camera: cameracaptured admitted by metal_camera=1\n");
+		const char *manual;
+		size_t length;
+		hm_device_option(args, "metal_camera", &manual, &length);
+		HM_ONCE("metal-camera: cameracaptured admitted by %s\n", manual ? "metal_camera=1" : "K40 cam=5");
 		return true;
 	}
 	if (strstr(args, "metal_all=1") != NULL || strstr(args, "arcturus_all=1") != NULL || hm_listed(HM_SHOWN, name)) {
