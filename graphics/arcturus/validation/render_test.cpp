@@ -10446,7 +10446,7 @@ std::vector<uint8_t> coverTrace(Veto veto, bool on, bool tile, bool dual = false
                 case Veto::Blend: p.blend.enabled = true; p.blend.dstRgb = 1; break;
                 case Veto::Kill: p.fs.hasKill = true; break;
                 case Veto::Channel: p.fs.cover.rgba = 0; break;
-                case Veto::Near: q[2] = 0; break;
+                case Veto::Near: q[2] = -.001f; break;
                 case Veto::Far: q[2] = 1; break;
                 case Veto::Perspective: q[3] = 2; break;
                 case Veto::Scissor: d.scissor = {1,0,w-1,h}; break;
@@ -10621,6 +10621,24 @@ TEST(cover_reads_an_indexed_draws_first_six_indices) {
     CHECK(!cover::measure(g).known);
     g.baseVertex = 0;
     g.verticesAt = 4096 - 48;   // (three vertices left of the four)
+    CHECK(!cover::measure(g).known);
+    // CoreAnimation's layers lie at z 0, the near plane itself, which is inside. Not a hair before it, and not a z that is
+    // 0 only by rounding.
+    g.verticesAt = 0;
+    auto* v = static_cast<float*>(data->contents());
+    for (unsigned i = 0; i < 4; ++i) v[4 * i + 2] = 0;
+    CHECK(cover::measure(g).full);
+    auto* m = v + 64;
+    const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    std::memcpy(m, identity, sizeof identity);
+    g.matrix = data.get();
+    g.matrixAt = 256;
+    CHECK(cover::measure(g).full);
+    m[14] = -.001f;
+    CHECK(!cover::measure(g).known);
+    m[14] = -.25f;
+    m[10] = .5f;
+    for (unsigned i = 0; i < 4; ++i) v[4 * i + 2] = .5f;   // (.25 - .25)
     CHECK(!cover::measure(g).known);
 }
 

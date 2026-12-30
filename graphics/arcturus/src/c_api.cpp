@@ -1778,6 +1778,19 @@ void arcturus_engine_cb_log_cover(arcturus_engine_cb* cb, void (*emit)(const cha
             }
             snprintf(reasons + used, sizeof(reasons) - used, "!");
             emit(reasons);
+            // (once each: what the first draw of each of measure's reasons looked like)
+            for (unsigned i = 0; i < 64; i++) {
+                cover::Sample& s = cover::samples[i];
+                uint32_t whole = 2;
+                if (!s.state.compare_exchange_strong(whole, 3, std::memory_order_acquire)) continue;
+                char text[640];
+                size_t at = size_t(snprintf(text, sizeof(text), "frP: cover rect why=%u clip=%u,%u-%u,%u v=", i, s.clip[0], s.clip[1], s.clip[2], s.clip[3]));
+                for (unsigned k = 0; k < 6; k++) at += size_t(snprintf(text + at, sizeof(text) - at, "%s%g,%g,%g,%g", k ? "/" : "", s.raw[k][0], s.raw[k][1], s.raw[k][2], s.raw[k][3]));
+                at += size_t(snprintf(text + at, sizeof(text) - at, " m="));
+                for (unsigned k = 0; k < 16; k++) at += size_t(snprintf(text + at, sizeof(text) - at, "%s%g", k ? "," : "", s.matrix[k]));
+                snprintf(text + at, sizeof(text) - at, "!");
+                emit(text);
+            }
         }
         return;
     }

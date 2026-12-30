@@ -16,9 +16,19 @@ struct Rect {
 };
 
 // Why a draw did not qualify, counted over the process ("frP: cover why"): 1-31 it has an effect that must stay or stands
-// where the proof does not reach (unsafe), 32-47 it does not replace what is under it (seeThrough), 48-63 its rectangle
-// cannot be read (describe).
+// where the proof does not reach (unsafe), 32-40 it does not replace what is under it (opaque), 48-61 its rectangle
+// cannot be read (describe). What was read and did not do (measure): 41 a matrix with an element out of range, 42 a
+// restart index, 43 an index past the buffer, 44 a position out of range, 45 a w that is not one and the same, 46 before
+// the near plane, 47 past the far one, 62 far outside or ill-conditioned, 63 no upright rectangle of two triangles; and 0
+// a rectangle, but not one over the whole pass.
 inline std::atomic<uint32_t> why[64];
+// The first six positions and the matrix of the first draw that failed for each of measure's reasons: for the log.
+struct Sample {
+    std::atomic<uint32_t> state{0};   // 1 being written, 2 whole
+    float raw[6][4] = {}, matrix[16] = {};
+    uint32_t clip[4] = {};
+};
+inline Sample samples[64];
 inline bool no(unsigned code) {
     why[code].fetch_add(1, std::memory_order_relaxed);
     return false;
@@ -143,12 +153,24 @@ inline Rect measure(const CoverGeometry& v) {
     const uint32_t* const clip = v.clip;
     const uint32_t stride = v.stride;
     float matrix[16]{};
+    struct Vertex { float raw[4]; double x, y, w; } corners[6] = {};
+    const auto fails = [&](unsigned code) {
+        no(code);
+        uint32_t free = 0;
+        Sample& s = samples[code];
+        if (s.state.compare_exchange_strong(free, 1, std::memory_order_relaxed)) {
+            for (unsigned i = 0; i < 6; ++i) std::memcpy(s.raw[i], corners[i].raw, 16);
+            std::memcpy(s.matrix, matrix, sizeof matrix);
+            std::memcpy(s.clip, clip, sizeof s.clip);
+            s.state.store(2, std::memory_order_release);
+        }
+        return Rect{};
+    };
     if (v.matrix) {
         std::memcpy(matrix, static_cast<const uint8_t*>(v.matrix->contents()) + v.matrixAt, sizeof matrix);
-        for (float k : matrix) if (!small(k)) return {};
+        for (float k : matrix) if (!small(k)) return fails(41);
     }
     const uint8_t* start = static_cast<const uint8_t*>(v.vertices->contents()) + v.verticesAt;
-    struct Vertex { float raw[4]; double x, y, w; } corners[6];
     double left = v.width, right = 0, top = v.height, bottom = 0;
     uint64_t vertex[6] = {0, 1, 2, 3, 4, 5};
     if (v.indices) {
@@ -159,16 +181,16 @@ inline Rect measure(const CoverGeometry& v) {
             uint32_t index = 0;
             if (v.indexSize == 2) std::memcpy(&half, at + 2 * j, 2), index = half;
             else std::memcpy(&index, at + 4 * j, 4);
-            if (index == (v.indexSize == 2 ? 0xffffu : 0xffffffffu)) return {};   // (the primitive begins anew)
+            if (index == (v.indexSize == 2 ? 0xffffu : 0xffffffffu)) return fails(42);   // (the primitive begins anew)
             const int64_t which = int64_t(index) + v.baseVertex;
-            if (which < 0 || uint64_t(which) > (room - 16) / stride) return {};
+            if (which < 0 || uint64_t(which) > (room - 16) / stride) return fails(43);
             vertex[j] = uint64_t(which);
         }
     }
+    for (unsigned j = 0; j < 6; j++) std::memcpy(corners[j].raw, start + vertex[j] * stride, 16);
     for (unsigned j = 0; j < 6; j++) {
         auto& pt = corners[j];
-        std::memcpy(pt.raw, start + vertex[j] * stride, 16);
-        for (float x : pt.raw) if (!small(x)) return {};
+        for (float x : pt.raw) if (!small(x)) return fails(44);
         double pos[4]{}, err[4]{};
         for (unsigned i = 0; i < 4; i++) {
             if (!v.matrix) { pos[i] = pt.raw[i]; continue; }
@@ -179,11 +201,13 @@ inline Rect measure(const CoverGeometry& v) {
             }
         }
         pt.w = pos[3];
-        if (pt.w <= err[3] || pt.w < 1e-5 || (j && pt.w != corners[0].w) ||
-            pos[2] <= err[2] || pos[2] + err[2] >= pt.w - err[3]) return {};
+        if (pt.w <= err[3] || pt.w < 1e-5 || (j && pt.w != corners[0].w)) return fails(45);
+        // (a z of nothing but zeros is on the near plane whatever the rounding, and the plane itself is inside: 0 <= z <= w)
+        if (pos[2] <= err[2] && !(pos[2] == 0 && err[2] == 0)) return fails(46);
+        if (pos[2] + err[2] >= pt.w - err[3]) return fails(47);
         for (unsigned i = 0; i < 2; ++i) {
             if (std::abs(pos[i]) > 2 * pt.w ||
-                (err[i] + 2 * err[3]) * (i ? v.height : v.width) > (pt.w - err[3]) / 16) return {};
+                (err[i] + 2 * err[3]) * (i ? v.height : v.width) > (pt.w - err[3]) / 16) return fails(62);
         }
         pt.x = (1 + pos[0] / pt.w) * (v.width * 0.5);
         pt.y = (1 - pos[1] / pt.w) * (v.height * 0.5);
@@ -191,26 +215,27 @@ inline Rect measure(const CoverGeometry& v) {
         left = std::min(left, pt.x); right = std::max(right, pt.x);
         top = std::min(top, pt.y); bottom = std::max(bottom, pt.y);
     }
-    if (!(left < right && top < bottom)) return {};
+    if (!(left < right && top < bottom)) return fails(63);
     unsigned mask[2]{};
     int first[4] = {-1,-1,-1,-1};
     for (unsigned i = 0; i < 6; ++i) {
         const auto& a = corners[i];
-        if ((a.x != left && a.x != right) || (a.y != top && a.y != bottom)) return {};
+        if ((a.x != left && a.x != right) || (a.y != top && a.y != bottom)) return fails(63);
         unsigned corner = (a.x == right) | ((a.y == bottom) << 1);
-        if (mask[i/3] & (1u << corner)) return {};
+        if (mask[i/3] & (1u << corner)) return fails(63);
         mask[i/3] |= 1u << corner;
         // Shared diagonal endpoints must be bit-identical even before the
         // matrix. Equal rounded positions alone do not prove a watertight seam.
-        if (first[corner] >= 0 && std::memcmp(a.raw, corners[first[corner]].raw, 16)) return {};
+        if (first[corner] >= 0 && std::memcmp(a.raw, corners[first[corner]].raw, 16)) return fails(63);
         first[corner] = int(i);
     }
     unsigned diagonal = mask[0] & mask[1];
-    if ((mask[0] | mask[1]) != 15 || (diagonal != 6 && diagonal != 9)) return {};
+    if ((mask[0] | mask[1]) != 15 || (diagonal != 6 && diagonal != 9)) return fails(63);
     double w = std::max(0., std::min(right, double(clip[2]+1)) - std::max(left, double(clip[0])));
     double h = std::max(0., std::min(bottom, double(clip[3]+1)) - std::max(top, double(clip[1])));
     bool full = !clip[0] && !clip[1] && clip[2]+1 == v.width && clip[3]+1 == v.height &&
                 left < 0.25 && top < 0.25 && right > v.width - 0.25 && bottom > v.height - 0.25;
+    if (!full) fails(0);
     return {uint64_t(std::ceil(w) * std::ceil(h)), true, full};
 }
 
