@@ -338,6 +338,66 @@ scenario_no_memory(void)
 	free(fr.raw);
 }
 
+/* A full IMX582 lease layout with synthetic RAW10, including clipped blacks,
+ * underflow and saturation. Each ISP piece owns whole pairs of rows. */
+static void
+scenario_preview4(void)
+{
+	struct frame fr;
+	struct picture a, b;
+	frame_make(&fr, 4000, 3000, 5008);
+	isp_init(&isp);
+	CHECK(!isp.preview4, "preview optimization is opt-in");
+	uint32_t state = 7;
+	for (size_t n = 0; n < 5008 * 3000; ++n) {
+		state = state * 1664525 + 1013904223;
+		fr.raw[n] = (uint8_t)(state >> 24);
+	}
+	picture_make(&a, 1536, 1128);
+	picture_make(&b, 1536, 1128);
+	isp.wb[0] = 1.72f;
+	isp.wb[2] = 2.37f;
+	isp_set_ccm(&isp, (const float[9]){ 1.8f,-0.6f,-0.2f, -0.4f,1.6f,-0.2f, 0.1f,-0.8f,1.7f });
+	for (unsigned c = 0; c < 3; ++c)
+		for (unsigned y = 0; y < LSC_H; ++y)
+			for (unsigned x = 0; x < LSC_W; ++x)
+				isp.lsc.gain[c][y][x] = 0.9f + ((13 * x + 19 * y + 47 * c) % 71) / 50.f;
+	for (int pass = 0; pass < 5; ++pass) {
+		isp.turned = !!(pass & 1);
+		isp.lsc.on = pass != 2;
+		isp.digital = pass == 1 ? 2.64f : 0.42f;
+		isp.preview4 = false;
+		memset(a.y, 0xa5, a.y_stride * a.height);
+		memset(a.uv, 0xa5, a.uv_stride * a.height / 2);
+		memset(b.y, 0xa5, b.y_stride * b.height);
+		memset(b.uv, 0xa5, b.uv_stride * b.height / 2);
+		CHECK(!isp_render_nv12(&isp, &fr.f, fr.raw, a.y, a.y_stride, a.uv, a.uv_stride, 1504, 1128, 0, 1128, false),
+		    "disabled path");
+		isp.preview4 = true;
+		for (unsigned i = 0; i < 8; ++i) {
+			unsigned first = (i * 141) & ~1u, end = ((i + 1) * 141) & ~1u;
+			bool oom = i == 3 && pass >= 3;
+			if (oom) refuse = allocations + (pass == 3 ? 1 : 4);
+			bool four = isp_render_nv12(&isp, &fr.f, fr.raw, b.y, b.y_stride, b.uv, b.uv_stride, 1504, 1128, first, end, false);
+			refuse = 0;
+			CHECK(four == !oom && outstanding == 0, "piece %d/%u route and lifetime", pass, i);
+		}
+		if (pass < 3) {
+			CHECK(!memcmp(a.y, b.y, a.y_stride * a.height) && !memcmp(a.uv, b.uv, a.uv_stride * a.height / 2),
+			    "full result and stride padding %d", pass);
+		}
+	}
+	for (int i = 0; i < 6; ++i) {
+		fr.f.bayer = i < 3 ? 1 + i : 0;
+		isp.zoom = i == 3 ? 2 : 1;
+		CHECK(!isp_render_nv12(&isp, &fr.f, fr.raw, b.y, b.y_stride, b.uv, b.uv_stride,
+		    i == 4 ? 1503 : 1504, 1128, 0, 2, i == 5), "non-qualifying format or zoom %d", i);
+	}
+	picture_free(&a);
+	picture_free(&b);
+	free(fr.raw);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -346,6 +406,7 @@ main(int argc, char **argv)
 		{ "odd_frames", scenario_odd_frames },
 		{ "still_in_pieces", scenario_still_in_pieces },
 		{ "no_memory", scenario_no_memory },
+		{ "preview4", scenario_preview4 },
 	};
 
 	if (argc < 2) {

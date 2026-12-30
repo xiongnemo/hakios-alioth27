@@ -533,6 +533,8 @@ struct stream {
 	float           zoom_asked;     /* ...and the ZoomFactor itself, in the graph's units (cameras[].base_zoom) */
 	const struct camera *camera;
 	CFStringRef     port;
+	bool            preview4;
+	unsigned        render_four;    /* complete conversions during this timing window */
 	bool            main_only;      /* IMX582 live, no switch or lens motor */
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
@@ -1097,6 +1099,35 @@ torch_set(struct stream *s, CFTypeRef value)
 
 /* ---- the frames ------------------------------------------------------------------------------------- */
 
+/* Read once, only for the live rear stream. The kernel also checks this
+ * whole word and rejects duplicates before any camera hardware is used. */
+static bool
+preview4_requested(const char *args)
+{
+	bool seen = false;
+	while (*args) {
+		args += strspn(args, " \t");
+		size_t n = strcspn(args, " \t");
+		if (n >= 8 && !memcmp(args, "cam_isp4", 8)) {
+			if (seen || n != 10 || memcmp(args + 8, "=1", 2)) return false;
+			seen = true;
+		}
+		args += n;
+	}
+	return seen;
+}
+
+static bool
+preview4_enabled(void)
+{
+	char args[2048] = "";
+#if defined(HAKIOS_IOS27) && defined(__APPLE__)
+	size_t n = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0)) return false;
+#endif
+	return preview4_requested(args);
+}
+
 struct render_job {
 	const struct isp *isp;
 	const struct hakios_camera_frame *f;
@@ -1104,6 +1135,7 @@ struct render_job {
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
 	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
+	volatile uint32_t four;         /* pieces rendered four pixels at a time */
 	volatile uint32_t done;         /* pieces finished (see the wait after dispatch_apply_f) */
 	volatile uint64_t busy;         /* the pieces' time, summed (against the job's own: how many cores it had) */
 	volatile uint64_t cpu_ns;       /* ...and the processor time they had (the rest of `busy' was waiting for a core) */
@@ -1128,9 +1160,10 @@ render_piece(void *context, size_t i)
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end, j->format == PF_420V);
 	} else {
-		isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
+		bool four = isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
 		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
 		    j->format == PF_420V);
+		if (four) __atomic_fetch_add(&j->four, 1, __ATOMIC_RELAXED);
 	}
 	__atomic_fetch_add(&j->busy, mach_absolute_time() - t0, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&j->cpu_ns, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c0, __ATOMIC_RELAXED);
@@ -1350,6 +1383,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		usleep(200);
 	}
 	if (!job.still) {
+		if (isp->preview4 && __atomic_load_n(&job.four, __ATOMIC_RELAXED) == job.pieces) ++s->render_four;
 		render_wall += mach_absolute_time() - began;
 		render_busy += __atomic_load_n(&job.busy, __ATOMIC_RELAXED);
 		render_cpu_ns += __atomic_load_n(&job.cpu_ns, __ATOMIC_RELAXED);
@@ -1795,6 +1829,9 @@ worker(void *context)
 		return NULL;
 	}
 	isp_init(&isp);
+	const bool use_four = s->main_only && s->preview4;
+	s->render_four = 0;
+	if (use_four) say("IMX582 isp4 armed for 1504x1128 420f at 1x");
 	/* (where a frame's time goes, said every 60 frames: the read, the statistics and exposure, the focus, each output) */
 	mach_timebase_info_data_t tb;
 	mach_timebase_info(&tb);
@@ -1979,6 +2016,7 @@ worker(void *context)
 				continue;
 			}
 			uint64_t d0 = mach_absolute_time();
+			isp.preview4 = use_four && mapped && i == 0 && !s->stills_wanted;
 			/* The ordinary asynchronous still queue copies an entire RAW
 			 * image. Finish this still on its lease, before releasing it. */
 			if (still && !mapped && still_queue(s, out, &isp, f, raw, metadata)) {
@@ -2036,6 +2074,8 @@ worker(void *context)
 			    output_names[0], n_out[0] ? t_out[0] * k * 60 / n_out[0] : 0.0, (unsigned long long)n_out[0], output_names[1],
 			    n_out[1] ? t_out[1] * k * 60 / n_out[1] : 0.0, (unsigned long long)n_out[1], output_names[2],
 			    n_out[2] ? t_out[2] * k * 60 / n_out[2] : 0.0, (unsigned long long)n_out[2]);
+			if (use_four) say("IMX582 isp4: %u complete conversions in 60 frames", s->render_four);
+			s->render_four = 0;
 			window_frames = 0;
 			window_start = mark;
 			render_wall = render_busy = render_cpu_ns = 0;
@@ -2504,6 +2544,7 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 		return ERR_UNSUPPORTED;
 	}
 	stream_of(stream[0])->main_only = main_only;
+	stream_of(stream[0])->preview4 = main_only && preview4_enabled();
 #ifdef HAKIOS_IOS27
 	if (main_only) stream_of(stream[0])->zoom_mode = camera_zoom_mode();
 #endif

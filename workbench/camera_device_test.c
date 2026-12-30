@@ -912,7 +912,7 @@ test_dlsym(void *handle, const char *name)
 /* ---- the capture graph's side ---------------------------------------------------------------------------------- */
 
 /* a block as clang lays one out, made by hand: ^(CVPixelBufferRef, CMTime), counting the pictures it is given */
-static unsigned pictures;
+static unsigned pictures, large_previews;
 static long live_at[2];                 /* CF objects there are at the 10th picture and at the 40th */
 
 static void
@@ -920,7 +920,11 @@ picture_given(void *block, CVPixelBufferRef pb, CMTime t)
 {
 	(void)block;
 	(void)t;
-	CHECK(pb != NULL && pb->width == WIDTH / 2 && pb->height == HEIGHT / 2, "a picture of the pool's size");
+	if (raw_address && pb && pb->width == 1504 && pb->height == 1128) {
+		++large_previews;
+	} else {
+		CHECK(pb != NULL && pb->width == WIDTH / 2 && pb->height == HEIGHT / 2, "a picture of the pool's size");
+	}
 	pictures++;
 	if (pictures == 10 || pictures == 40) {
 		live_at[pictures == 40] = __atomic_load_n(&live, __ATOMIC_RELAXED);
@@ -1307,6 +1311,16 @@ scenario_imx582(void)
 	check_iris();
 	check_connections(true);
 	check_zoom_points(s);
+	CHECK(!s->preview4, "off by default");
+	s->preview4 = true;
+	CVPixelBufferPoolRef pool = pool_make(1504, 1128, PF_420F);
+	CFDictionaryRef config = CFDictionaryCreate(NULL, (const void *[]){ CFSTR("BufferPool") }, (const void *[]){ pool }, 1, NULL, NULL);
+	set_one(stream_back, "VideoOutputConfigurations", "PrimaryScaler", config);
+	CFRelease(config);
+	CFRelease(pool);
+	CHECK(preview4_requested("cam=5\tcam_isp4=1 cam_zoom=1") && !preview4_requested("") &&
+	    !preview4_requested("cam_isp4=0") && !preview4_requested("cam_isp4=11") &&
+	    !preview4_requested("xcam_isp4=1") && !preview4_requested("cam_isp4=1 cam_isp4=1"), "one explicit preview word");
 	CHECK(output_index(CFSTR("PrimaryScaler")) >= 0 && output_index(CFSTR("StillImage")) >= 0,
 	    "preview and still connections remain");
 	s->af_now = true;
@@ -1314,7 +1328,8 @@ scenario_imx582(void)
 	CHECK(stream_start(stream_back) == 0, "a live start");
 	CHECK(wait_for(worker_ended, 20000), "worker stopped at the simulated fault");
 	CHECK(stream_stop(stream_back) == 0, "a live stop");
-	CHECK(pictures == 4 && s->stills_given == 1, "three previews and one still");
+	CHECK(pictures == 4 && large_previews == 3 && s->stills_given == 1, "three previews and one still");
+	CHECK(s->render_four == 2, "the still request stays on the original path, then two full eight-piece previews");
 	CHECK(returned == 3 && !loan_token, "all leases returned after rendering");
 	CHECK(!bad_loan && !kernel.sensor_commands, "only a header, leases, releases and exposure commands");
 	CHECK(!raw_allocs, "no second RAW frame");
