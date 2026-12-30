@@ -604,10 +604,12 @@ ufs_dsu_init(void)
 	}
 	ufs_dsu = map;
 	ufs_dsu_barriers = barriers;
-	/* Boot argument ufs_push_ro=1 maps K40 DSU Data write sources read-only
-	 * so the pageout itself does not mark the pages modified. Default off. */
-	uint32_t ro = 0;
-	ufs_push_ro = PE_parse_boot_argn("ufs_push_ro", &ro, sizeof(ro)) && ro == 1;
+	/* Boot argument ufs_push_ro=0 maps K40 DSU Data write sources writable again. By default they are read-only: a
+	 * writable kernel mapping marks the pages modified, and each was written anew before every commit (12-31: 270 MB
+	 * in 20 idle seconds of iOS 27, 3 MB with this). */
+	uint32_t ro = 1;
+	(void)PE_parse_boot_argn("ufs_push_ro", &ro, sizeof(ro));
+	ufs_push_ro = ro != 0;
 	if (ufs_push_ro) {
 		printf("ufs: Data pageout uses read-only source mappings\n");
 	}

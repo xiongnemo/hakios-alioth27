@@ -682,7 +682,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | `ufs_native` | ufs_native=1: through this kernel's own driver instead, its own transfer list in the controller for the run, if all is as expected; 2: only look; 3: a dry run -- the list in and out again, and in once more for the end of the run to take out, no command sent. |
 | `ufs_native_bench` | ufs_native_bench=1 (with ufs_native=1): what the flash gives with N reads in flight -- N threads each reading at random places of darwin, a size at a time -- MB/s and microseconds a read, for 1, 2, 4, 8, 16 and 31 threads. |
 | `ufs_native_check` | ufs_native_check=1: what this kernel's own driver reads is what the loader reads, byte for byte. |
-| `ufs_push_ro` | Boot argument ufs_push_ro=1 maps K40 DSU Data write sources read-only so the pageout itself does not mark the pages modified. |
+| `ufs_push_ro` | Boot argument ufs_push_ro=0 maps K40 DSU Data write sources writable again. |
 | `ufs_shared_pa` | page (ufs_shared_pa=) with the table of partitions, a request and an answer, and a buffer; this driver writes a request -- which partition, which blocks -- and core 0 reads them with that driver's ReadBlocks into the buffer (xnuloader/loader.c, block_poll). |
 | `ufs_var_native` | Its writes through this kernel's own driver into that window alone (ufs_var_native=0: through the loader), when the driver is in and knows darwin's unit. |
 | `ufs_workers` | ufs_workers=N: the requests that do not wait (read-ahead) served by N threads of this driver's own, up to 16 (default 4); 0: each in the thread that asks, as before. |

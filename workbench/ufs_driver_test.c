@@ -1203,7 +1203,7 @@ dsu_data_disk(void)
 	const char *which = getenv("UFS_CASE");
 	unsigned k = which ? (unsigned)atoi(which) : 0;
 	static uint8_t data[8192], back[8192];
-	loader(k == 21 ? "dsu_data=darwin27data_gsi ufs_push_ro=1" :
+	loader(k == 21 ? "dsu_data=darwin27data_gsi" :          /* (read-only sources are the default) */
 	    k == 22 ? "dsu_data=darwin27data_gsi ufs_push_ro=0" :
 	    k == 23 ? "dsu_data=darwin27data_gsi ufs_push_ro=1 dsu_verify=0" :
 	    k == 7 ? "dsu_data=userdata_gsi" : k == 8 ? "dsu_data=darwin27data_gsi ufs_write=1" :
