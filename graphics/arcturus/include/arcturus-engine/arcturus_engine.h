@@ -769,6 +769,8 @@ void arcturus_engine_set_frag_coord(int on);
 void arcturus_engine_set_mrt_count(int on);
 /* 1: no cache invalidate at the start of a tile, the first fetch has its own (render::tileQuiet) */
 void arcturus_engine_set_tile_quiet(int on);
+/* A650 only. Before the first command buffer (render::trimPassZ). */
+void arcturus_engine_set_pass_trim(int on);
 /* fragment stages in waves of 64: 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at
  * most N instruction words (render::narrowWaves) */
 void arcturus_engine_set_fs_waves(unsigned which);

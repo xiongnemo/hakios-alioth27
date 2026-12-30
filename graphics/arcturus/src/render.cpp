@@ -1310,7 +1310,7 @@ void tableStart(uint8_t* tableCpu) {
 
 // steps 1 to 3 of a pass: the batch start, the CCU set to sysmem, the pass begin -- what a draw and a Clear without a
 // draw both need before the 2D engine or the 3D pipe writes the target
-void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, const Options& o) {
+void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, const Options& o, bool trimZ = false) {
     // 1. batch start: fd6_emit_restore (fd6_emit.cc:1090-1160) with turnip's tu6_init_hw as the second witness
     // (tu_cmd_buffer.cc:1584-1660): CP_SET_MODE 0; the three invalidates (fd6_cache_inv, fd6_emit.h:271-276; turnip's A6XX
     // path has CACHE_INVALIDATE alone, the kernel already emits both CCU invalidates per submit); HLSQ_INVALIDATE_CMD;
@@ -1346,7 +1346,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         if (kHasEarlyPreamble) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
     } else if (o.batchStart && o.batchQuick) {
         event(stream, PC_CCU_INVALIDATE_COLOR);
-        event(stream, PC_CCU_INVALIDATE_DEPTH);
+        if (!trimZ) event(stream, PC_CCU_INVALIDATE_DEPTH);
         event(stream, CACHE_INVALIDATE);
     }
     // 2. RB_CCU_CNTL for sysmem after a WFI ("isn't pipelined", tu_cmd_buffer.cc:373-377; fd6_emit.cc:828 "early a6xx
@@ -1358,7 +1358,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
     }
     // fd6's LRZ_FLUSH at the start of a sysmem pass (fd6_gmem.cc:2001); turnip has none here. Under lrzOff with the LRZ
     // registers below, since it is the LRZ it flushes
-    if (o.lrzOff) {
+    if (o.lrzOff && !trimZ) {
         event(stream, LRZ_FLUSH);
     }
     // 3. pass begin (tu6_sysmem_render_begin, tu_cmd_buffer.cc:2093-2142; fd6_emit_sysmem_prep, fd6_gmem.cc:2020-2056):
@@ -2558,7 +2558,22 @@ bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass&
                       statics, staticsCached);
 }
 
-bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears) {
+// No Z/S load, store, clear or test can touch the depth CCU. A later pass
+// that needs Z/S still starts with its own invalidate. The preceding tail
+// flushed LRZ and no draw has intervened. Keep both colour and UCHE events:
+// the second draw may sample the first target even via a different view.
+static bool smallColor(const RenderPass& p, const Options& o) {
+    if (!p.color0 || p.color0->width() > 448 || p.color0->height() > 448 || p.color0->samples() != 1 ||
+        p.depth || p.stencil || p.resolve || !o.zsNone || !o.lrzOff || !o.batchStart ||
+        !o.tailLrzFlush || !o.tailCcuFlush || !o.tailDepthFlush) return false;
+    for (const auto& a : p.more) {
+        if (a.resolve || (a.texture && (a.texture->width() > 448 || a.texture->height() > 448 || a.texture->samples() != 1))) return false;
+    }
+    return true;
+}
+
+static bool encodeHead(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why,
+                       const Options& o, uint32_t skipClears, bool trimZ) {
     if (!checkTarget(pass, why)) {
         return false;
     }
@@ -2567,10 +2582,14 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
         return false;
     }
     tableStart(tableCpu);
-    passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
+    passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o, trimZ);
     clearAll(stream, pass, clears, table, skipClears);
     zsClears(stream, pass, table, skipClears);
     return true;
+}
+
+bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears) {
+    return encodeHead(stream, pass, table, tableCpu, why, o, skipClears, false);
 }
 
 void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) { passTail(stream, table, o, pass.depth != nullptr); }
@@ -4807,11 +4826,16 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     MaskMove move;
+    bool afterSmallColor = false;
     if (joins && dirtyHit && !open_->parked) {   // (a pass left open has the flush before its tiles: closePass)
         gmemWhy_ = "flushing deferred CCU writes for sampled or loaded target";
         closePass(true);
         joins = false;
     } else if (!joins && !park(pass, program, d, *vsb, *fsb, move)) {
+        // Local proof only: never transfer it across a submission, a parked
+        // pass, a dual route or a non-render command.
+        afterSmallColor = render::trimPassZ && ARCTURUS_ENGINE_CHIP == 650 && !passMerge_ && !parked_ &&
+                          open_ && !open_->gmem && !open_->dual && render::smallColor(open_->pass, open_->options);
         closePass();
     }
     if (!joins && parked_ != nullptr) parked_->passed++;
@@ -4973,7 +4997,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (singleExtra) dual = true;
     Piece passTable;
     pm4::Stream head, headSys;
-    bool seedQuick = false;
+    bool seedQuick = false, trimZ = false;
     bool seedNoCcu = false;
     pm4::Stream& body = drawBody_;
     pm4::Stream& bodySys = drawBodySys_;
@@ -5006,7 +5030,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         if (ccuSysmem_ && options.gmem) passOpts.ccuCntl = false;
         seedQuick = passOpts.batchQuick;
         seedNoCcu = !passOpts.ccuCntl;
-        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts, gmemClears_) ||
+        trimZ = afterSmallColor && !gmem && !dual && passOpts.batchQuick && !passOpts.ccuCntl && render::smallColor(pass, passOpts);
+        if (!render::encodeHead(head, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts, gmemClears_, trimZ) ||
             (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts))) {
             gmemClears_ = 0;
             return refuseWork(why);
@@ -5288,7 +5313,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             m.load = unsigned(pass.load);
             m.store = unsigned(pass.store);
             // x: 1 more resources than one simple colour target, 2 buffer writes,
-            // 4 visibility, 8 input without a local colour producer, 16 self-alias.
+            // 4 visibility, 8 input without a local colour producer, 16 self-alias,
+            // 32 depth invalidate and LRZ flush omitted at this sysmem start.
+            if (trimZ) m.extra |= 32;
             if (!pass.color0 || pass.color0->samples() > 1 || pass.depth || pass.stencil || pass.resolve ||
                 pass.slice || pass.level) m.extra |= 1;
             for (const auto& color : pass.more) if (color.texture || color.resolve) m.extra |= 1;

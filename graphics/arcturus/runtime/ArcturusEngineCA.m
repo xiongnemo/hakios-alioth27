@@ -4811,6 +4811,10 @@ hm_device_policy(uint32_t chip)
 		const bool counted = hm_vendor_way(chip, name, args, mine, "metal_mrt_count");
 		if (counted) arcturus_engine_set_mrt_count(1);
 		if (hm_vendor_way(chip, name, args, mine, "metal_tile_quiet")) arcturus_engine_set_tile_quiet(1);
+		if (hm_metal_opt_in(chip, name, mine && strstr(mine, "metal_pass_trim=") ? mine : args, "metal_pass_trim")) {
+			arcturus_engine_set_pass_trim(1);
+			hm_print("metal-pass-trim: trimming redundant depth events in %s\n", name);
+		}
 		const unsigned wave = hm_fs_wave(chip, args, mine);
 		if (wave != 0) {
 			arcturus_engine_set_fs_waves(wave);
