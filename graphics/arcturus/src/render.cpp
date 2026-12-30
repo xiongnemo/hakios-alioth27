@@ -5170,10 +5170,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             if (program.fetchRewrite == 2) stats.over++;
         }
     }
-    // a stage with device buffers may write them (ldib's table is stib's): its whole table is used for writing
-    for (const auto& [b, writes] : {std::pair<const Bindings*, bool>{vsb, program.vs.k.numSsbos != 0}, {fsb, program.fs.k.numSsbos != 0}}) {
+    // a stage with device buffers may write them (ldib's table is stib's): its whole table is used for writing. With
+    // metal_cover only when the compiler found a store in it: glass reads its parameters through a device buffer that
+    // shares its memory with the layers' vertices.
+    for (const auto& [b, writes, slots] : {std::tuple<const Bindings*, bool, uint32_t>{vsb, program.vs.k.numSsbos != 0 && (!cover_ || (program.ssboWrites & 1)), program.vs.k.numSsbos},
+                                           {fsb, program.fs.k.numSsbos != 0 && (!cover_ || (program.ssboWrites & 2)), program.fs.k.numSsbos}}) {
         for (const Binding& x : b->buffers) {
             if (x.buffer != nullptr) {
+                if (cover_ && slots) cover::noteHeld(cover::writers, x.buffer->bo().handle(), writes ? cover::kDrawWrites : cover::kDrawReads, x.offset, program.name);
                 use(*x.buffer, writes);
             }
         }

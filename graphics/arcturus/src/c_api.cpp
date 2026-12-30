@@ -1784,6 +1784,17 @@ void arcturus_engine_cb_log_cover(arcturus_engine_cb* cb, void (*emit)(const cha
                 const uint32_t times = cover::why[i].load(order);
                 if (times != 0 && used + 16 < sizeof(reasons)) used += size_t(snprintf(reasons + used, sizeof(reasons) - used, " %u:%u", i, times));
             }
+            const auto held = [&](const cover::Held& h) {
+                if (h.state.load(std::memory_order_acquire) != 2) return;
+                char text[160];
+                snprintf(text, sizeof(text), "frP: cover held bo=%u kind=%u off=%llu times=%u %s!", h.bo, h.kind, (unsigned long long)h.offset,
+                         h.times.load(order), h.name);
+                emit(text);
+            };
+            if (!(n % 1024)) {
+                for (const auto& h : cover::stopped) held(h);
+                for (const auto& h : cover::writers) held(h);
+            }
             snprintf(reasons + used, sizeof(reasons) - used, "!");
             emit(reasons);
             // (once each: what the first draw of each of measure's reasons looked like)

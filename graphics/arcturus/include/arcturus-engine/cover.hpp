@@ -155,9 +155,44 @@ inline bool describe(const Program& p, const RenderPass& pass, const Draw& d, co
     return true;
 }
 
+// For the log: the memory that kernels and stages with device buffers were given, and the memory a proof stopped at because
+// it was still being written ("frP: cover held"). One entry a buffer object and kind, the first ones seen.
+enum HeldKind : uint32_t { kKernelDevice = 1, kKernelConstant, kDrawWrites, kDrawReads, kStopped };
+struct Held {
+    std::atomic<uint32_t> state{0};   // 1 being written, 2 whole
+    uint32_t bo = 0, kind = 0;
+    uint64_t offset = 0;
+    char name[32] = {};
+    std::atomic<uint32_t> times{0};
+};
+inline Held writers[16], stopped[4];
+template <size_t N> inline void noteHeld(Held (&list)[N], uint32_t bo, uint32_t kind, uint64_t offset, const char* name) {
+    for (Held& h : list) {
+        uint32_t empty = 0;
+        if (h.state.compare_exchange_strong(empty, 1, std::memory_order_relaxed)) {
+            h.bo = bo;
+            h.kind = kind;
+            h.offset = offset;
+            if (name) strncpy(h.name, name, sizeof(h.name) - 1);
+            h.times.store(1, std::memory_order_relaxed);
+            h.state.store(2, std::memory_order_release);
+            return;
+        }
+        if (h.state.load(std::memory_order_acquire) != 2) return;
+        if (h.bo == bo && h.kind == kind) {
+            h.times.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
 // A command buffer that writes the memory a rectangle is read from is recorded and not finished: this one, or any other.
 inline bool unsettled(const CoverGeometry& g) {
-    for (const Buffer* b : {g.vertices, g.matrix, g.indices}) if (b && b->bo().writers()) return true;
+    for (const Buffer* b : {g.vertices, g.matrix, g.indices}) {
+        if (!b || !b->bo().writers()) continue;
+        if (!probing) noteHeld(stopped, b->bo().handle(), kStopped, 0, b == g.vertices ? "vertices" : b == g.matrix ? "matrix" : "indices");
+        return true;
+    }
     return false;
 }
 

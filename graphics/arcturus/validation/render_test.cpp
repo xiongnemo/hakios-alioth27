@@ -26,6 +26,7 @@
 #include "arcturus-engine/texture.hpp"
 #include "arcturus-engine/fetch_policy.hpp"
 #include "fixtures/end_only.hpp"
+#include "fixtures/fill_id_air.hpp"
 #include "fixtures/tri_attr_vs_air.hpp"
 #include "fixtures/tri_cflat_fs_air.hpp"
 #include "fixtures/tri_tex_fs_air.hpp"
@@ -11200,6 +11201,52 @@ TEST(memory_is_settled_when_its_writers_have_finished) {
         parent->commit();
         parent->waitUntilCompleted();
         CHECK_EQ(b->bo().writers(), 0u);
+    }
+}
+
+// (metal_cover) a kernel's constants and a stage that only reads its device buffer leave the memory they lie in settled;
+// the slot a kernel declares, and a stage with a store, do not. Without metal_cover every one of them counts as written.
+TEST(memory_only_read_by_kernels_and_stages_stays_settled) {
+    Rig r;
+    std::string why;
+    auto out = newBuffer(*r.gpu, 4096, &why), shared = newBuffer(*r.gpu, 4096, &why);
+    const uint32_t groups[3] = {16, 1, 1}, local[3] = {64, 1, 1};
+    for (bool on : {false, true}) {
+        auto cb = r.queue->commandBuffer();
+        cb->setCover(on);
+        CHECK(cb->dispatch(kernels::fill_id_air, groups, local, {Binding{out.get(), 0}, Binding{shared.get(), 256}}));
+        CHECK_EQ(out->bo().writers(), 1u);
+        CHECK_EQ(shared->bo().writers(), on ? 0u : 1u);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(out->bo().writers(), 0u);
+        CHECK_EQ(shared->bo().writers(), 0u);
+    }
+    // the declared slot in the shared memory itself, and a kernel that says nothing of its slots
+    for (bool named : {true, false}) {
+        auto cb = r.queue->commandBuffer();
+        cb->setCover(true);
+        Kernel k = kernels::fill_id_air;
+        if (!named) k.numSsbos = 2, k.numIbos = 2;
+        CHECK(cb->dispatch(k, groups, local, {Binding{named ? shared.get() : out.get(), 0}, Binding{named ? out.get() : shared.get(), 0}}));
+        CHECK_EQ(shared->bo().writers(), 1u);
+    }
+    // a fragment stage with a device buffer: read only as the compiler found (ssboWrites), or with a store
+    auto t = target(r);
+    for (bool on : {false, true}) for (unsigned writes : {0u, 1u, 2u, 3u}) {
+        Program p = flatProgram();
+        p.fs.k.numSsbos = p.fs.k.numIbos = 1;
+        p.ssboWrites = uint8_t(writes);
+        RenderPass pass{};
+        pass.color0 = t.get();
+        pass.load = LoadAction::kLoad;
+        Bindings fsb;
+        fsb.buffers = {Binding{shared.get(), 0}};
+        auto cb = r.queue->commandBuffer();
+        cb->setCover(on);
+        CHECK(cb->draw(p, pass, wholeDraw(6), Bindings{}, fsb));
+        CHECK_EQ(shared->bo().writers(), !on || (writes & 2) ? 1u : 0u);
     }
 }
 

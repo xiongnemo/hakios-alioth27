@@ -5,6 +5,7 @@
 
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
+#include "arcturus-engine/cover.hpp"
 #include "arcturus-engine/texture.hpp"
 
 namespace arcturus::engine {
@@ -821,10 +822,15 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         i += 1 + h.count;
     }
     stampEnd();
-    for (const Binding& bb : bindings.buffers) {
-        if (bb.buffer != nullptr) {
-            use(*bb.buffer, true);
-        }
+    for (size_t slot = 0; slot < bindings.buffers.size(); ++slot) {
+        const Binding& bb = bindings.buffers[slot];
+        if (bb.buffer == nullptr) continue;
+        // With metal_cover a constant buffer counts as read: CoreAnimation takes compute_average_luma's constants out of the
+        // same memory as its layers' vertices, and taken for written that memory was closed to dropCovered until the end of
+        // the frame, the longer the fuller the GPU. A slot the kernel declares as a device buffer is written as before.
+        const bool device = k.numBufs != 0 || slot >= 32 || (slot < k.numSsbos && !(k.ssboUndeclared >> slot & 1));
+        if (cover_) cover::noteHeld(cover::writers, bb.buffer->bo().handle(), device ? cover::kKernelDevice : cover::kKernelConstant, bb.offset, k.name);
+        use(*bb.buffer, device || !cover_);
     }
     if (scratch != nullptr) use(*scratch, true);
     if (args != nullptr) use(*args, false);   // the CP reads the counts from it as it runs
