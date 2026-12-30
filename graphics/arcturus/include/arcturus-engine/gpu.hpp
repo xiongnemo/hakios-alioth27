@@ -155,6 +155,11 @@ public:
     bool readOnlyHost() const { return host_ && (flags_ & kBoGpuReadOnly); }
     bool protectedScanout() const { return protectedScanout_; }
     bool host() const { return host_; }     // the caller's own, ordinary memory (Gpu::hostBo)
+    // How many command buffers that write it are recorded and not finished (CommandBuffer::use, finish). None: whatever the
+    // GPU was ever told to write here has landed, and the processor's view is what the next submission will read.
+    void addWriter() const { writers_.fetch_add(1, std::memory_order_relaxed); }
+    void dropWriter() const { writers_.fetch_sub(1, std::memory_order_release); }
+    uint32_t writers() const { return writers_.load(std::memory_order_acquire); }
 
 private:
     friend class Gpu;
@@ -171,6 +176,7 @@ private:
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
     bool host_ = false;      // the program's memory: never unmapped here
     bool poolable_ = false;  // true for Bo allocated via newBo (eligible for Gpu pool reuse)
+    mutable std::atomic<uint32_t> writers_{0};
 };
 
 struct BoUse {

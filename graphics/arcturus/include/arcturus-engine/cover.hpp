@@ -21,8 +21,8 @@ struct Rect {
 // cannot be read (describe). What was read and did not do (measure): 41 a matrix with an element out of range, 42 a
 // restart index, 43 an index past the buffer, 44 a position out of range, 45 a w that is not one and the same, 46 before
 // the near plane, 47 past the far one, 62 far outside or ill-conditioned, 63 no upright rectangle of two triangles; and 0
-// a rectangle, but not one over the whole pass.
-inline std::atomic<uint32_t> why[64];
+// a rectangle, but not one over the whole pass; 64 the GPU may still write what it is read from.
+inline std::atomic<uint32_t> why[65];
 // The first six positions and the matrix of the first draw that failed for each of measure's reasons: for the log.
 struct Sample {
     std::atomic<uint32_t> state{0};   // 1 being written, 2 whole
@@ -78,7 +78,8 @@ inline bool harmless(const Program& p, const RenderPass& pass, const Draw& d, co
 
 // setVertexBytes copies into an encoder-owned, never-rewritten extent: read at once. LATE: any buffer the CPU can read, its
 // bytes looked at as the command buffer is submitted -- after the application's commit, which ends its right to change
-// them -- and not where the GPU has ever written (Buffer::gpuWritten).
+// them -- and not while the GPU may still write there (unsettled). CoreAnimation's vertices lie in a buffer that a compute
+// pass writes now and then: that it was once written says nothing against it.
 inline bool source(const Draw& d, const Bindings& b, const std::vector<BoUse>& uses, unsigned slot, uint64_t off, unsigned size,
                    bool late, const Buffer** from, uint64_t* at) {
     if (slot >= kMaxVertexBuffers || slot >= b.buffers.size()) return false;
@@ -152,6 +153,12 @@ inline bool describe(const Program& p, const RenderPass& pass, const Draw& d, co
     g->height = v.height;
     std::memcpy(g->clip, clip, sizeof clip);
     return true;
+}
+
+// A command buffer that writes the memory a rectangle is read from is recorded and not finished: this one, or any other.
+inline bool unsettled(const CoverGeometry& g) {
+    for (const Buffer* b : {g.vertices, g.matrix, g.indices}) if (b && b->bo().writers()) return true;
+    return false;
 }
 
 inline Rect measure(const CoverGeometry& v) {

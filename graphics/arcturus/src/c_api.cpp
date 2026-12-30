@@ -1780,7 +1780,7 @@ void arcturus_engine_cb_log_cover(arcturus_engine_cb* cb, void (*emit)(const cha
             emit(line);
             char reasons[400];
             size_t used = size_t(snprintf(reasons, sizeof(reasons), "frP: cover why"));
-            for (unsigned i = 0; i < 64; i++) {
+            for (unsigned i = 0; i < 65; i++) {
                 const uint32_t times = cover::why[i].load(order);
                 if (times != 0 && used + 16 < sizeof(reasons)) used += size_t(snprintf(reasons + used, sizeof(reasons) - used, " %u:%u", i, times));
             }

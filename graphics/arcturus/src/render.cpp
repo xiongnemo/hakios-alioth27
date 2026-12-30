@@ -5608,7 +5608,8 @@ bool CommandBuffer::append(CommandBuffer& other) {
         const size_t h = (reinterpret_cast<uintptr_t>(u.bo) >> 5) & (kUseHash - 1);
         UseSlot& s = useHash_[h];
         if (s.bo == u.bo && s.idx < uses_.size() && uses_[s.idx].bo == u.bo) {
-            if (u.write) uses_[s.idx].write = true;
+            if (u.write && uses_[s.idx].write) u.bo->dropWriter();   // (one entry of the two is left)
+            uses_[s.idx].write |= u.write;
         } else {
             s.bo = u.bo;
             s.idx = static_cast<uint32_t>(uses_.size());
@@ -5730,7 +5731,7 @@ void CommandBuffer::dropCovered() {
         SubmitCost::Shape& s = cost_->shapes[i];
         const CoverGeometry& g = s.from;
         if (!s.known) continue;
-        if (g.vertices->gpuWritten() || (g.matrix && g.matrix->gpuWritten()) || (g.indices && g.indices->gpuWritten())) {
+        if (cover::unsettled(g)) {
             s.known = false;
             s.code = 64;
             continue;
@@ -5746,7 +5747,10 @@ void CommandBuffer::dropCovered() {
     for (LateCover& late : late_) {
         for (size_t k = late.covers.size(); k-- > 0;) {
             const auto& [draws, g] = late.covers[k];
-            if (g.vertices->gpuWritten() || (g.matrix && g.matrix->gpuWritten()) || (g.indices && g.indices->gpuWritten())) continue;
+            if (cover::unsettled(g)) {
+                cover::no(64);
+                continue;
+            }
             const cover::Rect r = cover::measure(g);
             counts_.coverAsked++;
             counts_.coverKnown += r.known;

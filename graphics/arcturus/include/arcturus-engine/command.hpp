@@ -90,9 +90,6 @@ public:
     bool gpuOnly() const { return gpuOnly_.load(std::memory_order_relaxed); }
     void setDiscarded(bool on) const { discarded_.store(on && gpuOnly(), std::memory_order_relaxed); }
     bool discarded() const { return discarded_.load(std::memory_order_relaxed); }
-    // whether any command buffer was ever recorded that writes it (CommandBuffer::use): the CPU's bytes may not be the last
-    void setGpuWritten() const { gpuWritten_.store(true, std::memory_order_relaxed); }
-    bool gpuWritten() const { return gpuWritten_.load(std::memory_order_relaxed); }
 
 private:
     struct IndexLock {
@@ -112,7 +109,7 @@ private:
     std::function<void()> released_;
     std::shared_ptr<Buffer> uploadCopy_;
     std::atomic<bool> gpuOnly_{false};
-    mutable std::atomic<bool> discarded_{false}, gpuWritten_{false};
+    mutable std::atomic<bool> discarded_{false};
 };
 
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero = true);
@@ -600,25 +597,36 @@ private:
                      const uint32_t* immediates, const compute::Options& options);
     // the end of it, however it ends: the status, the handlers (which see that status), and only then the waiters
     void finish(Status s, bool recycle = true);
+    // (each entry of uses_ that writes counts once in its Bo's writers, from here to the finish: finish, append, ~CommandBuffer)
+    static void setWrites(BoUse& u) {
+        if (!u.write) u.bo->addWriter();
+        u.write = true;
+    }
+    bool writersHeld_ = true;
+    void dropWriters() {
+        if (!writersHeld_) return;
+        for (const BoUse& u : uses_) if (u.write) u.bo->dropWriter();
+        writersHeld_ = false;
+    }
     void use(const Buffer& b, bool write) {
         const Bo* bo = &b.bo();
         const size_t h = ((reinterpret_cast<uintptr_t>(bo) >> 5) & (kUseHash - 1)) & ~size_t(1);
         UseSlot& s0 = useHash_[h];
         if (s0.bo == bo && s0.idx < uses_.size() && uses_[s0.idx].bo == bo) {
-            if (write) uses_[s0.idx].write = true;
+            if (write) setWrites(uses_[s0.idx]);
         } else {
             UseSlot& s1 = useHash_[h + 1];
             if (s1.bo == bo && s1.idx < uses_.size() && uses_[s1.idx].bo == bo) {
-                if (write) uses_[s1.idx].write = true;
+                if (write) setWrites(uses_[s1.idx]);
             } else {
                 const uint32_t idx = static_cast<uint32_t>(uses_.size());
-                uses_.push_back(BoUse{bo, write});
+                uses_.push_back(BoUse{bo, false});
+                if (write) setWrites(uses_.back());
                 UseSlot& dst = useHash_[h + ((useEvict_++) & 1)];
                 dst.bo = bo;
                 dst.idx = idx;
             }
         }
-        if (write && !b.gpuWritten()) b.setGpuWritten();
         if (write && b.discarded()) b.setDiscarded(false);   // (written: its contents defined again)
     }
     void clearCaches() {

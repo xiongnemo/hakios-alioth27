@@ -10735,7 +10735,7 @@ TEST(cover_reads_a_buffers_vertices_as_it_is_submitted) {
         std::string why;
         auto data = newBuffer(*r.gpu, 4096, &why);
         auto* v = static_cast<float*>(data->contents());
-        if (c == written) data->setGpuWritten();
+        if (c == written) data->bo().addWriter();   // (another command buffer that writes it is not finished)
         Bindings b;
         b.buffers = {{data.get(), 0}};
         for (unsigned i = 0; i < 4; ++i) {
@@ -10798,7 +10798,7 @@ TEST(cover_reads_an_indexed_draws_first_six_indices) {
         if (c != late) fill();
         if (c == restart) half[4] = 0xffff;
         if (c == outside) half[7] = 300;
-        if (c == written) index->setGpuWritten();
+        if (c == written) index->bo().addWriter();
         Bindings b;
         b.buffers = {{data.get(), 0}};
         for (unsigned i = 0; i < 4; ++i) {
@@ -11108,6 +11108,45 @@ TEST(cover_load_appended_stream_rebases_only_the_childs_loads) {
     CHECK_EQ(r.fake->stats().tileLoads, 1u);
     CHECK_EQ(r.fake->stats().tileStores, 2u);
     CHECK_EQ(main->counts().coverLoads, 1u);
+}
+
+// (Bo::writers) counted from the first recorded write of a command buffer to its end, once each: what the GPU wrote and
+// finished is settled, whether it was committed, thrown away or appended to another.
+TEST(memory_is_settled_when_its_writers_have_finished) {
+    Rig r;
+    std::string why;
+    auto a = newBuffer(*r.gpu, 4096, &why), b = newBuffer(*r.gpu, 4096, &why);
+    CHECK_EQ(b->bo().writers(), 0u);
+    {
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->copy(*a, 0, *b, 0, 256));
+        CHECK(cb->copy(*a, 0, *b, 256, 256));
+        CHECK_EQ(b->bo().writers(), 1u);
+        CHECK_EQ(a->bo().writers(), 0u);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK_EQ(b->bo().writers(), 0u);
+    }
+    CHECK_EQ(b->bo().writers(), 0u);
+    {
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->copy(*a, 0, *b, 0, 256));
+        CHECK_EQ(b->bo().writers(), 1u);
+    }
+    CHECK_EQ(b->bo().writers(), 0u);   // (never committed)
+    for (bool both : {false, true}) {
+        auto parent = r.queue->commandBuffer(), child = r.queue->commandBuffer();
+        if (both) CHECK(parent->copy(*a, 0, *b, 0, 256));
+        CHECK(child->copy(*a, 0, *b, 256, 256));
+        CHECK_EQ(b->bo().writers(), both ? 2u : 1u);
+        CHECK(parent->append(*child));
+        CHECK(b->bo().writers() >= 1u);
+        child.reset();
+        CHECK(b->bo().writers() >= 1u);
+        parent->commit();
+        parent->waitUntilCompleted();
+        CHECK_EQ(b->bo().writers(), 0u);
+    }
 }
 
 TEST(cover_matrix_bounds_effects_and_aliases) {

@@ -1307,6 +1307,7 @@ CommandBuffer::~CommandBuffer() {
     }
     // the record of its last pass, with its streams' memory, for the next command buffer's first pass (render.cpp)
     if (sparePass_ != nullptr) sparepass::give(sparePass_.release(), [](void* p) { delete static_cast<OpenPass*>(p); });
+    dropWriters();   // (one recorded and never committed: its buffers are kept until after this)
     // ...and its list of the buffers it used, for the next one's (CommandQueue::commandBuffer)
     if (uses_.capacity() != 0) {
         SpareUses& u = spareUses();
@@ -1326,6 +1327,8 @@ void CommandBuffer::finish(Status s, bool recycle) {
     for (const BoUse& u : uses_) {
         if (u.write && u.bo->host()) queue_.gpu().written(*u.bo);
     }
+    if (recycle) dropWriters();
+    writersHeld_ = false;   // (not recycled: the GPU may write yet, and they stay counted for good)
     status_ = s;
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
     if (s == kCompleted && tuning_) {
