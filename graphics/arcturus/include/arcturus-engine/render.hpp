@@ -578,10 +578,12 @@ inline bool fragCoordAlone = false;
 // process's, set before its first command buffer.
 inline bool tileQuiet = false;
 // arcturus_engine_set_fs_waves(N): fragment stages in waves of 64 though their registers fit 128 (kernel.hpp's
-// doubleThreadsize): 1 those with a framebuffer fetch, 2 the others, 3 all. On the A650 a fetch in raster order leaves the
+// doubleThreadsize): 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at most N instruction
+// words. On the A650 a fetch in raster order leaves the
 // short stages after it, and in the next tile, at a third of their speed in waves of 128, and does nothing of the kind in
 // waves of 64: eight full layers, one of them a fetch, 4.37 ms against 2.27 (2.22 without a fetch), 3.67 against 1.42 on a
-// compressed target; the layers of a pass without a fetch take the same either way (2026-12-30). A stage's code and
+// compressed target; the layers of a pass without a fetch take the same either way (2026-12-30). A long stage is the quicker in 128: the
+// return's blur pass, 85 of 105 draws fetching with up to 896 words, 3.01 ms against 3.33. A stage's code and
 // registers are the same in both; one that works across its subgroup never had 128. The whole process's, set before its
 // first command buffer.
 inline uint32_t narrowWaves = 0;

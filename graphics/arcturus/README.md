@@ -441,7 +441,7 @@ at every draw and 559 with a framebuffer fetch. It now takes 163, 163 and 182.
 |---|---|---|---|
 | `metal_tile_nowait` | on | A fetch in tiles gets `CACHE_INVALIDATE` alone. A wait for idle before a tile's first draw left the fragment stage running one wave at a time for the rest of the tile | `=0` |
 | `metal_tile_quiet` | on | A pass that fetches has no cache invalidate at each tile's start; the first fetch has its own. The plain layers straight behind the event ran at a third of their speed: 11 full layers with one fetch in the middle took 5.83 ms, 4.60 without it | `=0` |
-| `metal_fs_wave=N` | 0 | Fragment stages in waves of 64 where their registers fit 128: 1 those with a framebuffer fetch, 2 the others, 3 all. A fetch in raster order leaves the short stages after it at a third of their speed in waves of 128 |
+| `metal_fs_wave=N` | 0 | Fragment stages in waves of 64 where their registers fit 128: 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at most N instruction words. A fetch in raster order leaves the short stages after it at a third of their speed in waves of 128; a long stage is the quicker in 128 |
 | `metal_frag_coord` | on | A stage that reads only its position's x and y asks for no barycentric with them | `=0` |
 | `metal_mrt_count` | on | The output count stops at the last target a draw writes. Counting every output a stage declares made a layer of a three-output stage into one target take 392 µs instead of 161 | `=0` |
 | `metal_gmem_off` | 512 in every process | The window server puts only its fetching draws in raster order | `=640` in the window server |

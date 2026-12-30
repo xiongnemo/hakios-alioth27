@@ -701,9 +701,10 @@ TEST(fragment_waves_of_64_are_asked_for_by_a_digit) {
         CHECK_EQ(hm_fs_wave(0x06050002, "metal_fs_wave=3", a.c_str()), n);   // (its own first)
         CHECK_EQ(hm_fs_wave(0x06030001, a.c_str(), nullptr), 0u);
     }
-    for (const char* a : {"", "metal_fs_wave", "metal_fs_wave=4", "metal_fs_wave=33", "metal_fs_wave=backboardd", "metal_fs_wave=1 metal_fs_wave=2"})
+    for (const char* a : {"", "metal_fs_wave", "metal_fs_wave=", "metal_fs_wave=0256", "metal_fs_wave=123456", "metal_fs_wave=25x", "metal_fs_wave=-1", "metal_fs_wave=backboardd", "metal_fs_wave=1 metal_fs_wave=2"})
         CHECK_EQ(hm_fs_wave(0x06050002, a, nullptr), 0u);
     CHECK_EQ(hm_fs_wave(0x06050002, "metal_fs_wave=3", "metal_fb=gmem:ArcFetch"), 3u);
+    CHECK_EQ(hm_fs_wave(0x06050002, "metal_fs_wave=256", nullptr), 256u);
 }
 
 TEST(single_fetch_trial_requires_the_native_compositor_policy) {

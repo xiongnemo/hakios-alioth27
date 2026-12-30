@@ -1446,6 +1446,10 @@ bool writesDeviceBuffers(const Program& program) {
 // A draw, either WHOLE (its own pass: the batch start, the pass begin, the clears, the draw, the tail) or inside a pass
 // encodeBegin opened (the draw's state and the draw alone: TABLE is then the draw's own, holding only its descriptors;
 // the pass's table, which the batch start pointed the border colours at and the tail writes, is the pass's)
+static bool narrowWave(const Stage& fs) {
+    return narrowWaves > 3 ? fs.k.numWords <= narrowWaves : (narrowWaves & (fs.fbRead ? 1u : 2u)) != 0;
+}
+
 bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings,
                 const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
                 const Options& oIn, bool whole, const GmemPlan* gmem = nullptr, bool afterFetch = false, pm4::Stream* statics = nullptr,
@@ -1879,7 +1883,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             if (attachmentOf(pass, i).texture != nullptr && ((o.deadMrt >> i) & 1) == 0) mrts[i].baseGmem = gmem->base[i];
         }
     }
-    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize && (narrowWaves & (fs.fbRead ? 1u : 2u)) == 0 ? THREAD128 : THREAD64;   // (narrowWaves)
+    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize && !narrowWave(fs) ? THREAD128 : THREAD64;
     const uint32_t* ij = fs.ijRegid;
 
     if (whole) {

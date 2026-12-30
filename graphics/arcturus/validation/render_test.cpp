@@ -7955,7 +7955,7 @@ TEST(the_output_count_stops_at_the_last_target_written) {
 // (narrowWaves) a stage whose registers fit twice runs in waves of 128 unless its kind is asked for in 64, (both
 // registers that hold the size say the same: the fake checks that); a stage compiled for 64 stays there.
 TEST(fragment_stages_run_in_waves_of_64_where_asked) {
-    for (uint32_t which = 0; which < 4; ++which) for (bool fetch : {false, true}) for (bool wide : {false, true}) {
+    for (uint32_t which : {0u, 1u, 2u, 3u, 31u, 32u}) for (bool fetch : {false, true}) for (bool wide : {false, true}) {
         Rig r;
         auto t = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
         RenderPass a;
@@ -7971,7 +7971,7 @@ TEST(fragment_stages_run_in_waves_of_64_where_asked) {
         render::narrowWaves = 0;
         CHECK(cb->status() == CommandBuffer::kCompleted);
         CHECK_EQ(r.fake->stats().faults, 0u);
-        const bool want = wide && (which & (fetch ? 1u : 2u)) == 0;
+        const bool want = wide && (which > 3 ? p.fs.k.numWords > which : (which & (fetch ? 1u : 2u)) == 0);
         CHECK_EQ(r.fake->stats().lastDraw.fsWide, want);
     }
 }

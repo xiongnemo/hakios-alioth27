@@ -760,7 +760,8 @@ void arcturus_engine_set_frag_coord(int on);
 void arcturus_engine_set_mrt_count(int on);
 /* 1: no cache invalidate at the start of a tile, the first fetch has its own (render::tileQuiet) */
 void arcturus_engine_set_tile_quiet(int on);
-/* fragment stages in waves of 64: 1 those with a framebuffer fetch, 2 the others, 3 all (render::narrowWaves) */
+/* fragment stages in waves of 64: 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at
+ * most N instruction words (render::narrowWaves) */
 void arcturus_engine_set_fs_waves(unsigned which);
 /* a measuring program's record of its own command buffers, a line at a time (engine::streamDump); NULL: none */
 void arcturus_engine_set_stream_dump(void (*emit)(const char *line));
