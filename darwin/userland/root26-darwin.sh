@@ -12,6 +12,7 @@
 # JOBS="label ..." replaces the named jobs; OSLOG as for mkjobs.py; RC_JOBS=FILE: what com.hakios.demo runs.
 # ACTION_MARKS=1: timestamp gestures and the export in a foreground RC_JOBS tour.
 # ASTC_PROBE=1 adds the guarded sampler trial, also manual.
+# IO_TOP=1 adds io_top, which says what each process has written. It never runs automatically.
 # SNAPSHOT_PROBE=1 adds an optional synthetic IOSurface test. It never runs automatically.
 # APPCHECK=1 includes a read-only registry metadata probe. It is never run automatically.
 # INSTALL27_SOURCE=PATH adds one private, unchanged app to the 24B119 test kit.
@@ -135,6 +136,12 @@ if [ -n "${INSTALL27_SOURCE:-}" ]; then
 		# (installcoordinationd takes no request from a client without it)
 		"$LDID" -S"$RN/userland/ipainstall.entitlements" "$T/bin/ipainstall"
 	)
+fi
+if [ "${IO_TOP:-0}" = 1 ]; then
+	$DYN -Wall -Wextra -o "$OBJ/io_top" "$RN/userland/io_top.c"
+	pac_strip "$OBJ/io_top"
+	cp "$OBJ/io_top" "$T/bin/io_top"
+	"$LDID" -S "$T/bin/io_top"
 fi
 if [ "${ASTC_PROBE:-0}" = 1 ]; then
 	$DYN -Wall -Wextra -fobjc-arc -fblocks -framework Foundation -framework Metal -o "$OBJ/astc_probe" "$RN/userland/astc_probe.m" -lobjc
