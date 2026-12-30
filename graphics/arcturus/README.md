@@ -495,6 +495,25 @@ plus length in decimal bytes. Only the matching kernel distinguishes linear
 scanout from other surfaces. No CPU address, physical page, application name
 or payload is included in a binding detail. Keep these diagnostics local.
 
+`n` counts transitions from the native multi-attachment button target to
+a small half-float producer. A zero count says nothing about command size.
+`raw` counts a conflicting reader found while deciding whether to park
+or keep a pass parked. Either shader stage's texture and buffer bindings
+and the index buffer are checked against **every** earlier colour target.
+A conservative alias rejection also counts. A single draw can bind several
+conflicting resources and only the first conflict counts for that check.
+
+For a backdrop read, follow `frP:` records **within one submission**.
+Bit P of `src` identifies the most recent colour-zero producer P for a
+bound texture. A smaller target binding the preceding full-size result,
+followed by connected blur and downsample draws, is consistent with a
+backdrop filter. These labels and bindings do not establish actual shader
+loads. Preserve that dependency. Moving a real reader ahead of its writer
+would sample an old image even with fresh output storage. A sequence of
+independent cleared masks whose composites all sample a separate common
+background is a different case. Check each producer's inputs and all of
+the consumer's attachments before considering it for reordering.
+
 Run `ArcFetch --merge-check --args metal_merge=0` and repeat with
 `metal_merge=ArcFetch`. In addition to the three ordering checks this compares every
 pixel of twenty button composites and their producers. Require 19 joins with
