@@ -352,6 +352,31 @@ graph_missing(id input, id stage)
 }
 
 #include "camera_graph.h"
+
+#ifdef __OBJC__
+/* This method returns an OSStatus to the graph builder. Only translate
+ * the synchronous 24B119 pool mismatch at this boundary. Returning an
+ * error makes the session unwind without claiming a prepared graph. */
+static IMP was_pools;
+static int32_t
+prepare_pools(id node, SEL cmd, id prior)
+{
+	typedef int32_t (*allocate_fn)(id, SEL, id);
+	if (!hakios_camera_single_live()) return ((allocate_fn)was_pools)(node, cmd, prior);
+	@try {
+		return ((allocate_fn)was_pools)(node, cmd, prior);
+	} @catch (id ex) {
+		id name = graph_object(ex, "name");
+		id reason = graph_object(ex, "reason");
+		if (!name || !reason || !CFEqual((CFStringRef)name, CFSTR("NSInternalInconsistencyException")) ||
+		    !CFStringHasPrefix((CFStringRef)reason, CFSTR("Internal inconsistency, output pixel format (")) ||
+		    !CFStringFind((CFStringRef)reason, CFSTR("pixelBufferPool"), 0).length) @throw;
+		say("hakios: cameracaptured: IMX582 pool format mismatch, refusing session\n");
+		return -12780;
+	}
+}
+#endif
+
 #endif
 
 typedef id (*factory_fn)(Class, SEL, void *);
@@ -576,6 +601,10 @@ camera_init(void)
 	original_factory = (factory_fn)was;
 #ifdef HAKIOS_IOS27
 	graph_hooks();
+#ifdef __OBJC__
+	replace("BWMultiStreamCameraSourceNode", "allocateOrReuseBufferPoolsFromSourceNode:",
+	    "i@:@", (IMP)prepare_pools, &was_pools);
+#endif
 #endif
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationMethod", "i@:", (IMP)no_stabilization, NULL);
 	replace("FigVideoCaptureConnectionConfiguration", "videoStabilizationType", "i@:", (IMP)no_stabilization, NULL);
