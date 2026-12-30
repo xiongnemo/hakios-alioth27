@@ -577,6 +577,9 @@ inline bool fragCoordAlone = false;
 // middle took 5.83 ms, 4.60 without it. Not where a fetch has no such barrier (metal_gmem_off's 64 and 128). The whole
 // process's, set before its first command buffer.
 inline bool tileQuiet = false;
+// Before the first command buffer only. Suppress the two redundant Z events at
+// the quick start of the second of two small colour-only sysmem passes.
+inline bool trimPassZ = false;
 // arcturus_engine_set_fs_waves(N): fragment stages in waves of 64 though their registers fit 128 (kernel.hpp's
 // doubleThreadsize): 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at most N instruction
 // words. On the A650 a fetch in raster order leaves the

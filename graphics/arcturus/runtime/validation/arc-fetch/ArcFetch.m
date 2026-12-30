@@ -216,6 +216,7 @@ static BOOL verify(const struct plan *test)
 #include "winding.h"
 #include "fill.h"
 #include "glass.h"
+#include "fixed.h"
 #include "tiles.h"
 
 int main(int argc, char **argv)
@@ -279,6 +280,7 @@ int main(int argc, char **argv)
         if (fill && argv[2][0] == 'm') return runTiles(device, q, argv[2]);
         if (fill && argv[2][0] == 'n') return runMixed(device, q, argv[2]);
         if (fill && !strcmp(argv[2], "glass")) return runGlass(device, q);
+        if (fill && !strcmp(argv[2], "fixed")) return runFixed(device, q);
         if (fill) return runFill(device, q, argv[2]);
         if (order) return runOrder(device, q);
         if (winding || init) return runWinding(device, q, init, unorm);

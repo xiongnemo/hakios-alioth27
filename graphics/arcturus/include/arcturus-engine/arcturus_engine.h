@@ -769,6 +769,8 @@ void arcturus_engine_set_frag_coord(int on);
 void arcturus_engine_set_mrt_count(int on);
 /* 1: no cache invalidate at the start of a tile, the first fetch has its own (render::tileQuiet) */
 void arcturus_engine_set_tile_quiet(int on);
+/* A650 only. Before the first command buffer (render::trimPassZ). */
+void arcturus_engine_set_pass_trim(int on);
 /* fragment stages in waves of 64: 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at
  * most N instruction words (render::narrowWaves) */
 void arcturus_engine_set_fs_waves(unsigned which);
@@ -864,6 +866,8 @@ void arcturus_engine_cb_log_passes(arcturus_engine_cb *cb, unsigned min_us, unsi
 /* each draw of CB's sysmem passes timed alone (CommandBuffer::setProfileDraws, before anything is recorded) and, once it
  * has completed, draw I's program name (valid while CB lives) and microseconds; the count is returned, -1 past them */
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb *cb, int on);
+void arcturus_engine_cb_set_pass_clock(arcturus_engine_cb *cb, unsigned nth, unsigned window, int detail);
+void arcturus_engine_cb_log_pass_clock(arcturus_engine_cb *cb, void (*emit)(const char *));
 void arcturus_engine_cb_set_glass(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_log_glass(arcturus_engine_cb *cb, void (*emit)(const char *));
 int arcturus_engine_cb_draw_time(arcturus_engine_cb *cb, unsigned i, const char **name, double *us);

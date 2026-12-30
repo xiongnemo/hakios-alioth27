@@ -944,6 +944,44 @@ bodies and jobs over 512 draws, 8192 replay slots or 12 MiB of new command
 storage. A `skip` leaves the original stream intact. Leave merge, split,
 per-draw profiling and other counter probes off for this run.
 
+### Time a heavy compositor pass
+
+On A650, use `gpu_cost_at=S metal_pass_time=N` with pass profiling enabled.
+Keep `pT:` and the `tl: q` timeline. The first four seconds starting at S and
+the optional second window at `gpu_cost_next=T` each select the Nth backboardd
+buffer of at least 28,000 primary words. N is 1 through 65535, default zero.
+`metal_glass` takes precedence. Use one probe per run.
+
+By default this reads existing pass and command buffer timestamps. `a` and `z`
+are ticks since buffer start at 19.2 MHz. Packet counts cover the primary
+stream, including conditional bodies whether executed or skipped. `ib` counts
+draw list references. `dual` flags both routes recorded on the CPU. Only the
+selected route reaches the GPU. `ubwc` describes colour zero of a draw pass.
+The hexadecimal masks describe the pass tail, tile loads and stores, and
+the same extra flags as `edP`.
+
+For a second run add `metal_pass_parts=1`. This inserts clock reads without
+new waits. Each row partitions the CP timeline into setup, binning with
+visibility synchronization, tile load or clear, draw replay, store, idle
+waits and cache operations with their polls. In sysmem all draws including
+inter-draw barriers share one span. In tiles a conditional body stays intact.
+Earlier asynchronous work may drain in a later interval. A clock read has a
+cost of its own. Check comparable pass shapes against the first run before
+interpreting the breakdown. Out-of-order or saturated profiles and oversized
+samples are rejected. Neither mode logs shader data or addresses.
+
+### Trim repeated depth events
+
+On A650, `metal_pass_trim=backboardd` (off by default, `=0` disables,
+`=1` or `=NAME` selects clients) tests two consecutive sysmem draw passes.
+Both must have only colour targets up to 448×448, one sample, no resolve,
+depth or stencil and LRZ disabled. No parked, merged or dual route qualifies.
+Only the quick start of the second pass omits the depth CCU invalidate and
+the LRZ flush already issued at the first pass's tail. All waits, the colour
+clean and invalidate, and the texture cache invalidate remain. In frame maps
+`x` is hexadecimal. Bit `0x20` marks an actual trim. Check the frame maps
+before comparing times. Startup alone does not show a hit.
+
 ### Inspect a short compositor submission
 
 On the A650 add `metal_frame_map=backboardd` alongside `gpu_cost_at=S gpu_log=1 metal_fps`

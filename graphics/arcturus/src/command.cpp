@@ -705,6 +705,225 @@ void glassStamp(pm4::Stream& s, uint64_t addr, bool after) {
 }
 } // namespace
 
+// Read IB1 only after choosing the final route and applying cover. In particular
+// the other half of a dual recording has no PM4 execution time. Nothing here
+// edits an IB2, creates a wait, or touches the command processor's predicates.
+void CommandBuffer::setPassClock(unsigned nth, unsigned window, bool detail) {
+    if (!nth || !window || window > 2 || passClock_ || (!stream_.words().empty() && !counterPair_) ||
+        counts_.draws || a6xx::kChipId != 0x06050002u) return;
+    passClock_ = std::make_unique<PassClock>();
+    passClock_->nth = nth;
+    passClock_->window = window;
+    passClock_->detail = detail;
+    if (!counterPair_) setProfile(true);
+}
+
+void CommandBuffer::instrumentPassClock() {
+    using namespace a6xx;
+    using C = PassClock;
+    static std::atomic<unsigned> seen[2]{};
+    auto& c = *passClock_;
+    const auto& w = stream_.words();
+    if (w.size() < 28000 || seen[c.window-1].fetch_add(1) + 1 != c.nth) {
+        passClock_.reset();
+        return;
+    }
+    c.words = w.size();
+    c.reject = "profile";
+    if (!counterPair_ || !profileStamps_ || profiled_.empty() || (cost_ && cost_->overflow) ||
+        glass_ || profileDraws_ || perfStamps_ || w.size() > pm4::kMaxIbWords) return;
+    const uint64_t base = profileStamps_->gpuAddress();
+    c.rows.resize(profiled_.size());
+    // A parked pass may re-stamp its start, and a saturated profile may
+    // alias its final pair. Reject either rather than sum nested intervals.
+    c.reject = "order";
+    size_t next = 0;
+    for (size_t i = 0; i < w.size();) {
+        const auto h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kBad || h.count >= w.size()-i) return;
+        if (h.opcode == CP_REG_TO_MEM && h.count == 3) {
+            const uint64_t offset = (w[i+2] | (uint64_t(w[i+3]) << 32)) - base;
+            if (offset < 16 * kMaxProfiled) {
+                if (offset != next * 8 || next / 2 >= c.rows.size()) return;
+                auto& r = c.rows[next / 2];
+                if (next & 1) r.end = i;
+                else r.begin = i + 4;
+                ++next;
+            }
+        }
+        i += 1 + h.count;
+    }
+    if (next != c.rows.size()*2) return;
+    c.reject = "packet";
+    for (auto& r : c.rows) {
+        // Group *all* sysmem draws (including inter-draw barriers) into
+        // a single interval. Even in detail mode never bracket each draw.
+        size_t first = r.end, last = 0;
+        for (size_t i = r.begin; i < r.end;) {
+            const auto h = pm4::decode(w[i]);
+            if (h.opcode == CP_DRAW_INDX_OFFSET || h.opcode == CP_DRAW_INDIRECT_MULTI) {
+                first = std::min(first, i);
+                last = i + h.count + 1;
+            }
+            i += 1 + h.count;
+        }
+        auto change = [&](size_t i, C::Part part) {
+            if (r.last == part) return;
+            if (i != r.begin && c.detail) {
+                r.edges.push_back({i, r.last});
+                ++c.slots;
+            }
+            r.last = part;
+        };
+        C::Part region = C::Setup;
+        for (size_t i = r.begin; i < r.end;) {
+            const auto h = pm4::decode(w[i]);
+            size_t end = i + 1 + h.count;
+            // PRED_TEST and its counted body are indivisible. Read the
+            // entire body to classify it, put both clocks outside it.
+            if (h.opcode == CP_COND_REG_EXEC) {
+                if (h.count != 2 || w[i+1] != kCondRegExecPredTest || w[i+2] > r.end-end) return;
+                end += w[i+2];
+                ++r.conditional;
+            }
+            bool idle = false, cache = false, body = false, load = false;
+            for (size_t j = i; j < end;) {
+                const auto a = pm4::decode(w[j]);
+                if (a.kind == pm4::Header::kBad || a.count >= end-j) return;
+                if (a.kind == pm4::Header::kRegisters && a.reg == REG_A6XX_RB_BLIT_DST_INFO) load = true;
+                if (a.opcode == CP_SET_MARKER && a.count) {
+                    switch (w[j+1] & A6XX_CP_SET_MARKER_0_MODE__MASK) {
+                        case RM6_BIN_VISIBILITY: region = C::Bin; break;
+                        case RM6_BIN_RENDER_START: region = C::Setup; break;
+                        case RM6_BIN_END_OF_DRAWS:
+                        case RM6_BIN_RESOLVE: region = C::Store; break;
+                        case RM6_BIN_RENDER_END: region = C::Setup; break;
+                    }
+                }
+                if (a.opcode == pm4::kIndirectBuffer) { ++r.ib; body = true; }
+                if (a.opcode == pm4::kWaitForIdle) { ++r.wfi; idle = true; }
+                if (a.opcode == CP_WAIT_REG_MEM || a.opcode == CP_WAIT_MEM_GTE) { ++r.wait; cache = true; }
+                if (a.opcode == CP_EVENT_WRITE && a.count) {
+                    switch (w[j+1] & 0xff) {
+                        case PC_CCU_FLUSH_COLOR_TS: case PC_CCU_FLUSH_DEPTH_TS:
+                        case PC_CCU_RESOLVE_TS: case CACHE_FLUSH_TS: case RB_DONE_TS:
+                        case CACHE_FLUSH: case LRZ_FLUSH: ++r.clean; cache = true; break;
+                        case CACHE_INVALIDATE: case PC_CCU_INVALIDATE_COLOR:
+                        case PC_CCU_INVALIDATE_DEPTH: ++r.invalidate; cache = true; break;
+                    }
+                }
+                j += a.count + 1;
+            }
+            if (region != C::Bin && region != C::Store) {
+                if (load) region = C::Load;
+                if (body) region = C::Draw;
+            }
+            // A timing bucket includes queued work that drains at this
+            // boundary. It isn't a hardware utilization counter.
+            C::Part part = region;
+            if (i >= first && i < last) part = C::Draw;
+            else if (region != C::Bin && !body) {
+                if (idle) part = C::Idle;
+                else if (cache) part = C::Cache;
+            }
+            // RB_CCU_CNTL is not pipelined. Preserve its adjacent WFI
+            // as an indivisible unit even when timing mode changes.
+            if (r.last == C::Idle && h.kind == pm4::Header::kRegisters &&
+                h.reg == REG_A6XX_RB_CCU_CNTL) part = C::Idle;
+            change(i, part);
+            i = end;
+        }
+    }
+    if (!c.slots) { c.reject = nullptr; return; }
+    c.reject = "budget";
+    if (c.slots > 4096 || w.size()+4*c.slots > pm4::kMaxIbWords || uses_.size() >= 8190) return;
+    std::string why;
+    auto buf = queue_.takeBuffer(8*c.slots, &why);
+    if (!buf) return;
+    memset(buf->contents(), 0, 8*c.slots);
+    pm4::Stream out;
+    out.reserve(w.size() + 4*c.slots);
+    std::vector<size_t> shifted;
+    shifted.reserve(c.slots);
+    size_t start = 0;
+    for (const auto& r : c.rows) for (const auto& edge : r.edges) {
+        out.appendWords(w.data()+start, edge.at-start);
+        const uint64_t at = buf->gpuAddress() + 8*shifted.size();
+        const uint32_t words[] = {CP_REG_TO_MEM_0_REG(0x0980) | CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B,
+                                  uint32_t(at), uint32_t(at >> 32)};
+        out.packet(CP_REG_TO_MEM, words, 3);
+        shifted.push_back(edge.at);
+        start = edge.at;
+    }
+    out.appendWords(w.data()+start, w.size()-start);
+    // Late uploads patch the final IB1 by word index, not by address.
+    for (auto& up : uploads_) for (auto& pos : up.words)
+        pos += 4 * (std::upper_bound(shifted.begin(), shifted.end(), pos) - shifted.begin());
+    stream_ = std::move(out);
+    keep(buf);
+    use(*buf, true);
+    c.stamps = std::move(buf);
+    c.reject = nullptr;
+}
+
+void CommandBuffer::logPassClock(void (*emit)(const char*)) const {
+    if (!emit || !passClock_ || status() != kCompleted || !fence_) return;
+    const auto& c = *passClock_;
+    char line[192];
+    auto skip = [&](const char* why) {
+        snprintf(line, sizeof(line), "pT: q=%u skip=%s!", fence_, why);
+        emit(line);
+    };
+    if (c.reject) return skip(c.reject);
+    const auto* ticks = static_cast<const uint64_t*>(profileStamps_->contents());
+    const auto* extra = c.stamps ? static_cast<const uint64_t*>(c.stamps->contents()) : nullptr;
+    const auto begin = ticks[2*kMaxProfiled], end = ticks[2*kMaxProfiled+1];
+    size_t slot = 0;
+    uint64_t prev = begin;
+    if (!begin || end <= begin || end-begin > UINT32_MAX) return skip("clock");
+    for (size_t p = 0; p < c.rows.size(); ++p) {
+        if (ticks[2*p] < prev || ticks[2*p+1] < ticks[2*p] || ticks[2*p+1] > end) return skip("clock");
+        prev = ticks[2*p];
+        for (size_t j = 0; j < c.rows[p].edges.size(); ++j) {
+            if (extra[slot] < prev || extra[slot] > ticks[2*p+1]) return skip("edge");
+            prev = extra[slot++];
+        }
+        prev = ticks[2*p+1];
+    }
+    snprintf(line, sizeof(line), "pT: q=%u begin=%zu words=%zu parts=%u cuts=%zu ticks=%llu!", fence_,
+             c.rows.size(), c.words, unsigned(c.detail), c.slots, (unsigned long long)(end-begin));
+    emit(line);
+    slot = 0;
+    for (size_t p = 0; p < c.rows.size(); ++p) {
+        const auto& r = c.rows[p];
+        const auto& m = profiled_[p];
+        snprintf(line, sizeof(line), "pT: q=%u p=%zu %ux%u k=%u d=%u f=%u t=%u a=%u z=%u w=%zu idle=%u clean=%u inv=%u wait=%u ib=%u cond=%u!",
+                 fence_, p, m.width, m.height, unsigned(m.kind), m.draws, m.fetches, m.tiles, unsigned(ticks[2*p]-begin),
+                 unsigned(ticks[2*p+1]-begin), r.end-r.begin, r.wfi, r.clean, r.invalidate, r.wait, r.ib, r.conditional);
+        emit(line);
+        if (cost_) {
+            const auto& x = cost_->passes[p];
+            snprintf(line, sizeof(line), "pT: q=%u pass=%zu dual=%u ubwc=%u tail=%x load=%x store=%x x=%x!",
+                     fence_, p, unsigned(x.dualRecorded), unsigned(x.rtCompressed), x.tail, x.tileLoad, x.tileStore, x.extra);
+            emit(line);
+        }
+        if (!c.detail) continue;
+        uint64_t sums[PassClock::Parts]{};
+        uint64_t a = ticks[2*p];
+        for (const auto& e : r.edges) {
+            sums[e.before] += extra[slot]-a;
+            a = extra[slot++];
+        }
+        sums[r.last] += ticks[2*p+1]-a;
+        snprintf(line, sizeof(line), "pT: q=%u part=%zu setup=%u bin=%u load=%u draw=%u store=%u idle=%u cache=%u!",
+                 fence_, p, unsigned(sums[0]), unsigned(sums[1]), unsigned(sums[2]), unsigned(sums[3]),
+                 unsigned(sums[4]), unsigned(sums[5]), unsigned(sums[6]));
+        emit(line);
+    }
+    snprintf(line, sizeof(line), "pT: q=%u end=%zu!", fence_, c.rows.size());
+    emit(line);
+}
+
 void CommandBuffer::setGlass(uint32_t nth, uint32_t window) {
     if (!nth || !window || window > 2 || glass_ || counts_.draws || a6xx::kChipId != 0x06050002u) return;
     glass_ = std::make_unique<Glass>();
@@ -1529,6 +1748,7 @@ CommandBuffer::~CommandBuffer() {
     if (finished_ && owner_ != nullptr) {
         queue_.giveBuffer(std::move(profileStamps_));
         queue_.giveBuffer(std::move(drawStamps_));
+        if (passClock_) queue_.giveBuffer(std::move(passClock_->stamps));
         if (glass_) queue_.giveBuffer(std::move(glass_->stamps));
     }
     // the record of its last pass, with its streams' memory, for the next command buffer's first pass (render.cpp)
@@ -1557,7 +1777,7 @@ void CommandBuffer::finish(Status s, bool recycle) {
     writersHeld_ = false;   // (not recycled: the GPU may write yet, and they stay counted for good)
     status_ = s;
     if (s == kCompleted && counts_.binnedPasses != 0) queue_.checkVsc();
-    if (s == kCompleted && tuning_ && !(glass_ && glass_->stamps)) {
+    if (s == kCompleted && tuning_ && !(passClock_ && passClock_->stamps) && !(glass_ && glass_->stamps)) {
         for (const PassTime& t : passTimes()) {
             if (t.tuneKey != 0) queue_.tuned(t.tuneKey, t.tiles != 0, t.us);
         }
@@ -1925,6 +2145,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         cb->perfStamp(true);
         cb->stream_.waitMemWrites();
     }
+    if (cb->passClock_) cb->instrumentPassClock();
     if (cb->glass_) cb->instrumentGlass();
     if (cost) cost->at[C::EndPass] = gpu_.transport().nowNs();
     const std::vector<uint32_t>& w = cb->stream_.words();

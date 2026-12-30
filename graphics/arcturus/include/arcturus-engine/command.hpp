@@ -361,7 +361,7 @@ public:
                 return firstBuffer == b.firstBuffer && firstOffset == b.firstOffset && firstW == b.firstW &&
                        firstH == b.firstH && firstFormat == b.firstFormat;
             }
-            bool conditional = false, changed = false, singleChanged = false;
+            bool conditional = false, changed = false, singleChanged = false, dualRecorded = false;
             const char* splitReason = nullptr;
             uint32_t splitLast = 0, splitAt = 0, splitFirst = 0, splitRest = 0;
             uint32_t prefixDraws = 0;
@@ -416,6 +416,9 @@ public:
     struct DrawTime { std::string name; double us; uint32_t pass = 0, area[4] = {}; int32_t slot = -1; };
     static constexpr uint32_t kMaxProfiledDraws = 512;
     void setProfileDraws(bool on) { profileDraws_ = on; }
+    // Reuse pass profiles. Detail adds clocks only at phase boundaries.
+    void setPassClock(unsigned nth, unsigned window, bool detail);
+    void logPassClock(void (*emit)(const char*)) const;
     // One isolated-draw sample in each armed four-second window. Record
     // offsets, instrument only at submit, after routing and late culling.
     void setGlass(uint32_t nth, uint32_t window);
@@ -634,6 +637,25 @@ private:
     std::unique_ptr<Glass> glass_;
     void glassSys();
     void instrumentGlass();
+    struct PassClock {
+        enum Part : unsigned { Setup, Bin, Load, Draw, Store, Idle, Cache, Parts };
+        struct Edge { size_t at; Part before; };
+        struct Row {
+            size_t begin = 0, end = 0;
+            unsigned wfi = 0, clean = 0, invalidate = 0, wait = 0, ib = 0, conditional = 0;
+            Part last = Setup;
+            std::vector<Edge> edges;
+        };
+        unsigned nth, window;
+        bool detail;
+        size_t words = 0, slots = 0;
+        const char* reject = "incomplete";
+        std::vector<Row> rows;
+        std::shared_ptr<Buffer> stamps;
+    };
+
+    std::unique_ptr<PassClock> passClock_;
+    void instrumentPassClock();
     bool profileDraws_ = false;
     std::vector<DrawTime> drawsProfiled_;
     uint32_t timedDraws_ = 0;   // (drawsProfiled_ with stamps: the next one's slot)

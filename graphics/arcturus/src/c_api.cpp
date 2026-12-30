@@ -1658,6 +1658,7 @@ void arcturus_engine_set_stream_dump(void (*emit)(const char*)) { streamDump = e
 void arcturus_engine_set_frag_coord(int on) { render::fragCoordAlone = on != 0; }
 void arcturus_engine_set_mrt_count(int on) { render::mrtWritten = on != 0; }
 void arcturus_engine_set_tile_quiet(int on) { render::tileQuiet = on != 0; }
+void arcturus_engine_set_pass_trim(int on) { render::trimPassZ = on != 0; }
 void arcturus_engine_set_fs_waves(unsigned which) { render::narrowWaves = which; }
 void arcturus_engine_set_tile_waits(int on) { render::tileWaits = on != 0; }
 
@@ -1949,6 +1950,15 @@ void arcturus_engine_cb_log_passes(arcturus_engine_cb* cb, unsigned minUs, unsig
                                    int (*emit)(const char*, void*), void* context) {
     // Completion callback only. Do not wait on the deferrer or fence.
     cb->cb->logPasses(minUs, draws, emit, context);
+}
+
+void arcturus_engine_cb_set_pass_clock(arcturus_engine_cb* cb, unsigned nth, unsigned window, int detail) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setPassClock(nth, window, detail); });
+    cb->cb->setPassClock(nth, window, detail);
+}
+
+void arcturus_engine_cb_log_pass_clock(arcturus_engine_cb* cb, void (*emit)(const char*)) {
+    cb->cb->logPassClock(emit);
 }
 
 void arcturus_engine_cb_set_glass(arcturus_engine_cb* cb, unsigned nth, unsigned window) {

@@ -717,6 +717,17 @@ pitches, binning on and off, and a byte comparison of the full BGRA
 surface including row padding. The row model checks tiling and overlap.
 Only a device can measure the resulting GPU cost.
 
+### A650 pass clocks and short passes
+
+The `pass_clock_` and `pass_trim_` cases in `graphics/arcturus/validation/render_test.cpp`
+check stream identity at boundaries, conditional bodies, recorded clock spans,
+the colour dependency and vetoes for trimming depth events. Run the reference
+checks in `graphics/arcturus/runtime/validation/arc-fetch` with
+`cc -std=c11 -Wall -Wextra -Werror -O2 test_glass.c -lm -o /tmp/test-glass && /tmp/test-glass`.
+`test_glass.c` checks the expected order and pixel values. Device timings
+require `ArcFetch --fill fixed` from `fixed.h`. The `rc.fill-fixed` job runs
+the same targets twice with different rendering routes.
+
 ### A650 auxiliary attachment split
 
 The device companion in `graphics/arcturus/runtime/validation/arc-fetch/split_check.h`
