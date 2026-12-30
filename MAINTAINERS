@@ -235,6 +235,11 @@ F:	drivers/iokit/MiniIOShot.h
 F:	graphics/arcturus/
 T:	graphics/arcturus/tools/seed_replay_test.py (local A650 host worker, AIR fixtures and image seed)
 T:	graphics/arcturus/tools/pass_preview_test.py (A650 pass trace replay)
+F:	graphics/arcturus/runtime/validation/arc-fetch/fixed.h
+F:	graphics/arcturus/runtime/validation/arc-fetch/fixed_reference.h
+F:	graphics/arcturus/runtime/validation/arc-fetch/rc.fill-fixed
+T:	graphics/arcturus/runtime/validation/arc-fetch/fixed.h (ArcFetch --fill fixed on A650)
+T:	graphics/arcturus/runtime/validation/arc-fetch/test_glass.c (host reference for glass and short passes)
 T:	graphics/arcturus/runtime/validation/arc-fetch/split_check.h (ArcFetch --split-check on A650)
 T:	graphics/arcturus/validation/archive_test.cpp (run by the Arcturus Makefile below)
 T:	graphics/arcturus/validation/c_api_test.cpp (run by the Arcturus Makefile below)

@@ -28,6 +28,9 @@ For cover and native routing use `=0` to disable, `=NAME` to select only that pr
 | `metal_cover` | `backboardd` | Skip draws hidden by a proven overwrite and eligible colour-zero tile loads. |
 | `metal_cover_part` | on with cover | Use `metal_cover_part=0` to limit cover to full-pass overwrites. |
 | `metal_gmem_native` | `backboardd` | Reconsider native and padded full-screen passes for GMEM. |
+| `metal_pass_time` | off | With `gpu_cost_at`, time passes of the Nth backboardd buffer of at least 28000 words per window. `metal_glass` takes precedence. |
+| `metal_pass_parts` | off | Set to 1 with `metal_pass_time=N` to read extra phase clocks without adding idle waits. |
+| `metal_pass_trim` | off | Use `metal_pass_trim=backboardd` to omit two redundant depth events between eligible small colour passes. |
 | `metal_gmem_split` | off | Use `metal_gmem_split=backboardd` to try splitting after the last auxiliary colour use. |
 
 To restore the previous defaults use `metal_cover=0 metal_gmem_native=0 metal_fs_wave=0` and omit the split trial.

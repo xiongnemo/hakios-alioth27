@@ -69,6 +69,8 @@ class Repository(unittest.TestCase):
         for key in ('metal_cover', 'metal_gmem_native'):
             self.assertIn(f'| `{key}` | `backboardd` |', section)
         self.assertIn('| `metal_cover_part` | on with cover |', section)
+        for probe in ('metal_pass_time', 'metal_pass_parts', 'metal_pass_trim'):
+            self.assertIn(f'| `{probe}` | off |', section)
         self.assertIn('| `metal_gmem_split` | off |', section)
         self.assertIn('`metal_cover_part=0`', section)
         self.assertIn('`metal_cover=0 metal_gmem_native=0 metal_fs_wave=0`', section)
