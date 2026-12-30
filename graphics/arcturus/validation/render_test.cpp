@@ -12144,3 +12144,88 @@ TEST(glass_only_samples_heavy_submissions_and_preserves_binning_and_culling) {
     CHECK(off == run(2,1,true,false,true));
     CHECK(lines.empty()); // a third heavy frame does not consume another sample
 }
+
+// Full IB comparison, including the colour write/read dependency. No other
+// event, wait, or register write can disappear with the two Z events.
+TEST(pass_trim_leaves_the_sysmem_colour_dependency_intact) {
+    using namespace a6xx;
+    enum Shape { chain, clear, large, depthFirst, depthNext, mrt, merged, tiled, noLrzTail };
+    static std::vector<uint32_t> main;
+    for (Shape shape : {chain, clear, large, depthFirst, depthNext, mrt, merged, tiled, noLrzTail}) {
+        std::vector<uint32_t> ref;
+        std::vector<uint8_t> pixels[2];
+        for (int on : {0, 1}) {
+            Rig r;
+            auto a = target(r), b = target(r, shape == large ? 449 : 64), z = depthTarget(r), aux = target(r);
+            RenderPass p, q;
+            p.color0 = a.get();
+            q.color0 = b.get();
+            if (shape == clear) p.load = q.load = LoadAction::kClear;
+            if (shape == depthFirst) p.depth = z.get();
+            if (shape == depthNext) q.depth = z.get();
+            if (shape == mrt) {
+                q.more[0].texture = aux.get();
+                q.more[0].load = LoadAction::kClear;
+            }
+            Sampler s = nearestClamp();
+            Bindings fs;
+            fs.textures = {a.get()};
+            fs.samplers = {&s};
+            render::Options opt;
+            opt.tailLrzFlush = shape != noLrzTail;
+            arcturus_engine_set_pass_trim(on);
+            auto cb = r.queue->commandBuffer();
+            cb->setGmem(shape == tiled);
+            cb->setPassMerge(shape == merged);
+            CHECK(cb->draw(flatProgram(), p, wholeDraw(), {}, {}, opt));
+            CHECK(cb->draw(texProgram(), q, wholeDraw(6, b->width(), b->height()), {}, fs));
+            main.clear();
+            streamDump = [](const char* row) {
+                int start = 0;
+                std::sscanf(row, "aib %*u 0 %*x %*u %*u%n", &start);
+                if (!start) return;
+                unsigned word;
+                int consumed;
+                for (row += start; std::sscanf(row, " %x%n", &word, &consumed) == 1; row += consumed) main.push_back(word);
+            };
+            cb->commit();
+            cb->waitUntilCompleted();
+            streamDump = nullptr;
+            arcturus_engine_set_pass_trim(0);
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            CHECK_EQ(cb->counts().passes, 2u);
+            CHECK(!main.empty());
+            pixels[on].resize(b->width() * b->height() * 4);
+            CHECK(b->read(0, 0, b->width(), b->height(), pixels[on].data(), b->width() * 4, nullptr));
+            if (!on) ref = main;
+        }
+        CHECK(pixels[0] == pixels[1]);
+        if (ARCTURUS_ENGINE_CHIP == 650 && (shape == chain || shape == clear || shape == mrt)) {
+            unsigned heads = 0, trims = 0;
+            std::vector<uint32_t> want;
+            for (size_t i = 0; i < ref.size();) {
+                const pm4::Header h = pm4::decode(ref[i]);
+                const size_t end = i + 1 + h.count;
+                if (end > ref.size()) { CHECK(false); return; }
+                if (h.kind == pm4::Header::kCommand && h.opcode == CP_EVENT_WRITE && h.count == 1 &&
+                    ref[i+1] == eventWrite0(PC_CCU_INVALIDATE_COLOR, false) && i + 8 <= ref.size() &&
+                    ref[i+2] == pm4::type7(CP_EVENT_WRITE, 1) && ref[i+3] == eventWrite0(PC_CCU_INVALIDATE_DEPTH, false)) {
+                    if (++heads == 2) {
+                        CHECK_EQ(ref[i+5], eventWrite0(CACHE_INVALIDATE, false));
+                        CHECK_EQ(ref[i+7], eventWrite0(LRZ_FLUSH, false));
+                        want.insert(want.end(), ref.begin() + i, ref.begin() + i + 2);
+                        want.insert(want.end(), ref.begin() + i + 4, ref.begin() + i + 6);
+                        i += 8;
+                        ++trims;
+                        continue;
+                    }
+                }
+                want.insert(want.end(), ref.begin() + i, ref.begin() + end);
+                i = end;
+            }
+            CHECK_EQ(trims, 1u);
+            CHECK(main == want);
+        } else CHECK(main == ref);
+    }
+}

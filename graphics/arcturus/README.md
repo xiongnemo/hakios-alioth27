@@ -959,6 +959,18 @@ cost of its own. Check comparable pass shapes against the first run before
 interpreting the breakdown. Out-of-order or saturated profiles and oversized
 samples are rejected. Neither mode logs shader data or addresses.
 
+### Trim repeated depth events
+
+On A650, `metal_pass_trim=backboardd` (off by default, `=0` disables,
+`=1` or `=NAME` selects clients) tests two consecutive sysmem draw passes.
+Both must have only colour targets up to 448×448, one sample, no resolve,
+depth or stencil and LRZ disabled. No parked, merged or dual route qualifies.
+Only the quick start of the second pass omits the depth CCU invalidate and
+the LRZ flush already issued at the first pass's tail. All waits, the colour
+clean and invalidate, and the texture cache invalidate remain. In frame maps
+`x` is hexadecimal. Bit `0x20` marks an actual trim. Check the frame maps
+before comparing times. Startup alone does not show a hit.
+
 ### Inspect a short compositor submission
 
 On the A650 add `metal_frame_map=backboardd` alongside `gpu_cost_at=S gpu_log=1 metal_fps`
