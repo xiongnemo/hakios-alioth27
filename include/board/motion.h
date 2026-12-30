@@ -81,6 +81,7 @@ void hakios_ssc_dsp_down(void);
  * What it is for: LOOK asks the hub which of the sensors above it has and starts none. TRY streams the light,
  * accelerometer and gyroscope for the caller alone (hakios_ssc_slpi_read(), _say()): the sysctls stay empty and the
  * brightness hears nothing. GIVE has them for the system: what sensors_wanted says streams, and the sysctls have it.
+ * With slpi_mag=1 GIVE also serves the magnetometer at 50 Hz while requested.
  * Tick on a worker (e.g. every 100 ms), outside QRTR callbacks. It may send one request or return a
  * transient error such as ETIMEDOUT. Keep ticking for retries. Close before retiring the router.
  * None of these starts the DSP or a thread. The existing motion, motion_ring and sensors_wanted apply. */

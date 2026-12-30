@@ -202,6 +202,53 @@ streams(void)
 	hakios_ssc_slpi_close();
 }
 
+/* The system asks for the compass once a client sets a positive report interval. */
+static void
+compass(void)
+{
+	const uint8_t xyz[] = { 10, 12, 0, 0, 0x80, 0x3f, 0, 0, 0, 0xc0, 0, 0, 0x40, 0x40, 16, 3 };
+	const uint8_t freq[] = { 13, 0, 0, 0x48, 0x42 };
+	const unsigned mag = HAKIOS_MOTION_MAG, bit = 1u << mag;
+	struct hakios_motion_ring ring;
+	struct sysctl_req req = { .oldptr = &ring, .oldlen = sizeof(ring) };
+
+	inline_reply = true;
+	wanted = bit;
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
+	CHECK(hakios_ssc_slpi_tick() == 0 && !sends);       /* unchanged unless opted in */
+	hakios_ssc_slpi_close();
+
+	boot_args = "slpi_mag=1";
+	wanted = 1u << HAKIOS_MOTION_STEPS | 1u << HAKIOS_MOTION_PICKUP;
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_GIVE) == 0);
+	CHECK(hakios_ssc_slpi_tick() == 0 && !sends);
+	wanted |= bit;
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 1 && !memcmp(sent + 49, "mag\020\001\030\001", 7));
+	name("mag", 9);
+	CHECK(ssc.motion.found == bit && !ssc.motion.streaming);
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 2 && sent[15] == 9 && !memcmp(sent + 47, freq, sizeof(freq)));
+	deliver(9, 768, freq, sizeof(freq));
+	deliver(9, 1025, freq, sizeof(freq));                 /* no one-axis compass */
+	CHECK(!ssc.ring.count[mag]);
+	deliver(9, 1025, xyz, sizeof(xyz));
+	CHECK(ssc.motion.streaming == bit && ssc.motion.rate[mag] == 0x42480000 && !reports);
+	CHECK(sysctl_motion_ring(NULL, NULL, 0, &req) == 0);
+	CHECK(ring.count[mag] == 1 && !memcmp(ring.sample[mag][0].v, xyz + 2, 12));
+	CHECK(ssc.motion.sample[mag].accuracy == 3);
+	wanted &= ~bit;
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 3 && sent[15] == 9 && sent[33] == 10);
+	deliver(9, 1025, xyz, sizeof(xyz));                   /* delayed sample after disable */
+	CHECK(!ssc.motion.streaming && !ssc.motion.rate[mag] && ssc.ring.count[mag] == 1);
+	wanted |= bit;
+	CHECK(hakios_ssc_slpi_tick() == 0 && sends == 4 && hub.enabled == bit);
+	hakios_ssc_slpi_close();
+
+	CHECK(hakios_ssc_slpi_open(&ops, 0, HAKIOS_SSC_TRY) == 0);
+	for (unsigned i = 0; i < 4; i++) CHECK(hakios_ssc_slpi_tick() == 0);
+	CHECK(sends == 7 && !(hub.subscribed & bit));         /* step 7 still tries just three sensors */
+	hakios_ssc_slpi_close();
+}
+
 static void
 bad_frames(void)
 {
@@ -448,7 +495,7 @@ int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
-		{ "wire_format", wire_format }, { "streams", streams }, { "bad_frames", bad_frames },
+		{ "wire_format", wire_format }, { "streams", streams }, { "compass", compass }, { "bad_frames", bad_frames },
 		{ "batch", batch }, { "ownership", ownership }, { "look_only", look_only }, { "try_alone", try_alone },
 		{ "asked_again", asked_again }, { "no_client_number", no_client_number },
 	};
