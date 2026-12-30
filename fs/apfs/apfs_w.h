@@ -48,6 +48,7 @@ struct apfs_wiolist {
 	struct apfs_wio *v;
 	uint32_t         n, room;
 	uint32_t         super_from;    /* the first of the container superblock's writes */
+	bool             coalesce;      /* group adjacent pre-publication blocks after the transaction closes */
 	uint64_t         xid;           /* the transaction they make live */
 };
 

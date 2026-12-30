@@ -50,6 +50,7 @@
 #include <libkern/OSAtomic.h>
 #include <os/atomic_private.h>
 #include <mach/vm_param.h>
+#include <pexpert/pexpert.h>
 #include <sys/attr.h>
 #include <sys/buf.h>
 #include <sys/content_protection.h>
@@ -114,6 +115,7 @@ struct apfs_rwmount {
 	const char          *rm_broken_why;
 	bool                 rm_stopping;
 	bool                 rm_committer_on;
+	bool                 rm_coalesce;
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
 	uint64_t             rm_commits, rm_commit_us, rm_commit_us_max, rm_ops, rm_fsyncs, rm_purged;
@@ -488,6 +490,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 		return error;
 	}
 	l = apfs_w_take_io(&rm->rm_w);
+	if (l) l->coalesce = rm->rm_coalesce;
 	rw_unlock(rm);
 	/* the writes, without the lock */
 	error = l != NULL ? apfs_w_io_write(&rm->rm_dev, rm->rm_w.bs, l) : 0;
@@ -2437,6 +2440,9 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	rm->rm_devvp = devvp;
 	rm->rm_devblock = devblock;
 	rm->rm_volume = volume < 0 ? 0 : volume;
+	/* apfs_coalesce=1: order deferred metadata by block before the first flush. Off by default. */
+	int coalesce = 0;
+	rm->rm_coalesce = PE_parse_boot_argn("apfs_coalesce", &coalesce, sizeof(coalesce)) && coalesce == 1;
 	rm->rm_hash = kalloc_type(struct apfs_rwnode *, APFS_RW_HASH, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	rm->rm_dev.ctx = rm;
 	rm->rm_dev.read = rw_dev_read;

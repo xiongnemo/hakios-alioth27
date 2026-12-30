@@ -1281,6 +1281,28 @@ apfs_w_take_io(struct apfs_w *w)
 	return l;
 }
 
+/* The deferred list owns its blocks. Before the first flush none of
+ * them publishes a checkpoint, so they can be issued in address order.
+ * Preserve equal-address order, leave the ring NXSB and block zero last,
+ * and use only the existing transfer buffer as scratch for descriptors.
+ * Larger transactions retain the streaming order and 64-block runs. */
+static void
+io_order(struct apfs_wio *v, uint32_t n, struct apfs_wio *scratch, size_t room)
+{
+	if (n > room || n < 2) return;
+	for (uint32_t width = 1; width < n; width *= 2) {
+		for (uint32_t i = 0; i + width < n; i += 2 * width) {
+			uint32_t mid = i + width, end = mid + width < n ? mid + width : n;
+			uint32_t x = i, y = mid;
+			if (v[mid - 1].addr <= v[mid].addr) continue;
+			for (uint32_t j = i; j < end; ++j) {
+				scratch[j] = (y == end || (x < mid && v[x].addr <= v[y].addr)) ? v[x++] : v[y++];
+			}
+			for (uint32_t j = i; j < end; ++j) v[j] = scratch[j];
+		}
+	}
+}
+
 /* The blocks before the superblock, a flush, the superblock's, a flush: the order that keeps the last checkpoint whole */
 int
 apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wiolist *l)
@@ -1292,6 +1314,9 @@ apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wioli
 	if (run == NULL) {
 		return ENOMEM;
 	}
+	if (l->coalesce && l->super_from < l->n) {
+		io_order(l->v, l->super_from, (struct apfs_wio *)(void *)run, (size_t)most * bs / sizeof(*l->v));
+	}
 	for (uint32_t i = 0; i < l->n && err == 0;) {
 		uint32_t j = i + 1;
 
@@ -1301,10 +1326,15 @@ apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wioli
 		while (j < l->n && j != l->super_from && j - i < most && l->v[j].addr == l->v[j - 1].addr + 1) {
 			j++;
 		}
-		for (uint32_t k = i; k < j; k++) {
-			memcpy(run + (size_t)(k - i) * bs, l->v[k].data, bs);
+		if (j == i + 1) {
+			err = dev->write(dev->ctx, l->v[i].addr * bs, l->v[i].data, bs);
+		} else {
+			/* The device takes one contiguous pointer for the whole run. */
+			for (uint32_t k = i; k < j; k++) {
+				memcpy(run + (size_t)(k - i) * bs, l->v[k].data, bs);
+			}
+			err = dev->write(dev->ctx, l->v[i].addr * bs, run, (size_t)(j - i) * bs);
 		}
-		err = dev->write(dev->ctx, l->v[i].addr * bs, run, (size_t)(j - i) * bs);
 		i = j;
 	}
 	if (err == 0 && dev->flush != NULL) {

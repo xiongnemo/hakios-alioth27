@@ -24,7 +24,7 @@ struct tally { unsigned file, metadata, blocks, flush, cuts; };
 static struct tally t;
 static struct apfs_dev dev;
 static int fd;
-static bool cutting, commit;
+static bool cutting, commit, sorted;
 static uint64_t visible;
 static unsigned files;
 
@@ -169,22 +169,28 @@ transaction(struct apfs_w *w, unsigned start, unsigned count, unsigned bytes, bo
 	}
 	apfs_wvol_close(&v);
 	commit = true;
+	l->coalesce = sorted;
 	OK(apfs_w_io_write(&dev, BS, l));
+	for (unsigned k = 0; k < l->n; ++k) {
+		OK(read_at(NULL, l->v[k].addr * BS, data, BS));
+		assert(!memcmp(data, l->v[k].data, BS));
+	}
 	assert(t.flush == 2 && t.blocks == l->n + t.file);
 	apfs_w_io_done(w, l, 0);
 	commit = false;
 	if (trace) printf("  metadata=%u file=%u KiB=%u flush=%u cuts=%u\n", t.metadata, t.file, t.blocks * 4, t.flush, t.cuts);
 }
 
-int
-main(int argc, char **argv)
+static void
+workload(const char *path)
 {
-	assert(argc == 2);
+	printf("coalesce=%d\n", sorted);
 	FILE *f = tmpfile();
 	assert(f);
 	fd = fileno(f);
 	dev = (struct apfs_dev){.read = read_at, .read_data = read_at, .write = write_at, .flush = flush, .size = CAPACITY};
-	seed(argv[1]);
+	t = (struct tally){0};
+	seed(path);
 	struct apfs_w w;
 	OK(apfs_w_open(&w, &dev));
 	visible = w.durable;
@@ -192,14 +198,14 @@ main(int argc, char **argv)
 	apfs_w_set_deferred(&w, true);
 	cutting = true;
 	transaction(&w, 0, 1, BS, true, true);
-	assert(t.cuts == 18 && t.blocks == 18 && t.metadata == 12);
+	assert(t.cuts == 18 && t.blocks == 18 && t.metadata == (sorted ? 8u : 12u));
 	transaction(&w, 0, 1, BS, true, true);
-	assert(t.cuts == 18 && t.blocks == 18 && t.metadata == 12);
+	assert(t.cuts == 18 && t.blocks == 18 && t.metadata == (sorted ? 8u : 12u));
 	cutting = false;
 	transaction(&w, 0, 1, BS, false, true);
-	assert(t.blocks == 17 && t.metadata == 12);
+	assert(t.blocks == 17 && t.metadata == (sorted ? 7u : 12u));
 	transaction(&w, 0, 1, 1, false, true);
-	assert(t.blocks == 17 && t.metadata == 12);
+	assert(t.blocks == 17 && t.metadata == (sorted ? 7u : 12u));
 	transaction(&w, 0, 8, BS, true, false);
 	for (unsigned group = 1; group <= 8; group *= 8) {
 		struct tally total = {0};
@@ -219,5 +225,14 @@ main(int argc, char **argv)
 	transaction(&w, 501, 1, BS, false, true);
 	apfs_w_close(&w);
 	fclose(f);
+}
+
+int
+main(int argc, char **argv)
+{
+	assert(argc == 2);
+	workload(argv[1]);
+	sorted = true;
+	workload(argv[1]);
 	return 0;
 }
