@@ -46,14 +46,17 @@ hm_cover_part_requested(const char *name, const char *args, const char *probe, b
 
 /* Only ArcFetch itself can arm the per-command-buffer comparison.
  * Reading this from ARC_ARGS keeps the pair independent of boot defaults. */
-static inline bool
-hm_split_probe_requested(uint32_t chip, const char *name, const char *own)
+static inline unsigned
+hm_split_probe_tiles(uint32_t chip, const char *name, const char *own)
 {
-	const char *v;
-	size_t n;
-	return chip == 0x06050002u && name && !strcmp(name, "ArcFetch") && own &&
-		   hm_device_option(own, "metal_gmem_split", &v, &n) && v &&
-		   n == strlen(name) && !memcmp(v, name, n);
+	const char *a, *b;
+	size_t n, m;
+	if (chip != 0x06050002u || !name || strcmp(name, "ArcFetch") || !own ||
+	    !hm_device_option(own, "metal_gmem_split", &a, &n) ||
+	    !hm_device_option(own, "metal_gmem_split30", &b, &m) || (a && b)) return 0;
+	if (a && n == strlen(name) && !memcmp(a, name, n)) return 44;
+	if (b && m == strlen(name) && !memcmp(b, name, m)) return 30;
+	return 0;
 }
 
 /* Match the profiling overhead on ArcFetch's explicit control run too.

@@ -3811,7 +3811,8 @@ static bool hm_gmem_prefix;
 static bool hm_merge_rename;
 static bool hm_merge_stamps;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
-static bool hm_cover, hm_cover_part, hm_cover_probe, hm_split_probe;
+static bool hm_cover, hm_cover_part, hm_cover_probe;
+static unsigned hm_split_probe;
 static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single, hm_gmem_split, hm_gmem_split30;
 
 static void
@@ -4725,7 +4726,7 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_prefix = hm_gmem_prefix_requested(chip, name, args,
 		    !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL);
 		const char *coverArgs = !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL;
-		hm_split_probe = hm_split_probe_requested(chip, name, coverArgs);
+		hm_split_probe = hm_split_probe_tiles(chip, name, coverArgs);
 		hm_cover = hm_cover_requested(chip, name, args, coverArgs);
 		hm_cover_part = hm_cover_part_requested(name, args, coverArgs, hm_cover);
 		hm_cover_probe = hm_cover_probe_requested(chip, name, coverArgs, hm_cover);
@@ -9919,7 +9920,8 @@ hm_touch_lat_on(void)
 	}
 	if (!hm_split_probe || !_cb || hm_fb_path != HM_FB_AUTO) return NO;
 	arcturus_engine_cb_skip_refused(_cb, 0);
-	arcturus_engine_cb_set_gmem_split(_cb, enable);
+	if (hm_split_probe == 30) arcturus_engine_cb_set_gmem_split30(_cb, enable);
+	else arcturus_engine_cb_set_gmem_split(_cb, enable);
 	return YES;
 }
 - (BOOL)arcturusSplitResult:(struct arcturus_split_result *)out

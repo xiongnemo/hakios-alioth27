@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// A fresh queue for each arm keeps the first 44-tile layout in both.
+// A fresh queue for each arm keeps the initial grid in both.
 // Compare every BGRA byte against the control and an independent pattern.
 #include "../../../include/arcturus-engine/arcturus_engine.h"
 
@@ -36,12 +36,13 @@ static BOOL spDone(id<MTLCommandBuffer> cb)
 }
 
 static BOOL spArm(id<MTLDevice> device, id<MTLRenderPipelineState> const *ps, unsigned mode, BOOL compressed,
-                  BOOL enabled, uint8_t *out, struct arcturus_split_result *info)
+                  BOOL two, BOOL enabled, uint8_t *out, struct arcturus_split_result *info)
 {
     id<MTLCommandQueue> q = [device newCommandQueue];
     if (!q) return NO;
     id<MTLTexture> t[4] = {};
     for (unsigned i = 0; i < 4; ++i) {
+        if (two && i == 2) continue;
         const BOOL aux = i == 1 || i == 2;
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:spFormats[aux ? i : 0]
             width:SpW height:SpH mipmapped:NO];
@@ -68,7 +69,7 @@ static BOOL spArm(id<MTLDevice> device, id<MTLRenderPipelineState> const *ps, un
     if (!spDone(init)) return NO;
 
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < (two ? 2u : 3u); ++i) {
         pass.colorAttachments[i].texture = t[i];
         pass.colorAttachments[i].loadAction = i ? MTLLoadActionDontCare : MTLLoadActionLoad;
         pass.colorAttachments[i].storeAction = i ? MTLStoreActionDontCare : MTLStoreActionStore;
@@ -80,8 +81,11 @@ static BOOL spArm(id<MTLDevice> device, id<MTLRenderPipelineState> const *ps, un
     if (!e) return NO;
     for (unsigned i = 0; i < SpDraws; ++i) {
         const BOOL late = mode == SpLateRead || mode == SpLateWrite;
+        // Twenty ordinary additive draws between runs of fetches. The
+        // first sets blue, the others leave saturated blue unchanged.
+        const BOOL add = (mode == SpBlend && i == SpDraws-1) || (two && i >= 10 && i <= 105 && i%5 == 0);
         const unsigned op = i < 5 ? SpBlue : i < 8 || (mode == SpLateWrite && i == 56) ? SpWrite :
-            i == 8 || (late && i == 57) ? SpRead : mode == SpBlend && i == SpDraws-1 ? SpAdd : SpSwap;
+            i == 8 || (late && i == 57) ? SpRead : add ? SpAdd : SpSwap;
         [e setRenderPipelineState:ps[op]];
         if (op == SpWrite) {
             const uint32_t key = i == 56 ? 1u : 0u;
@@ -109,6 +113,8 @@ static BOOL spArm(id<MTLDevice> device, id<MTLRenderPipelineState> const *ps, un
 
 static int runSplitCheck(id<MTLDevice> device)
 {
+    const BOOL two = mgOption(getenv("ARC_ARGS"), "metal_gmem_split30") == MgNamed;
+    const unsigned base = two ? 30 : 44;
     static const char *const label[] = {"exact","late-read","late-write-read","clip","blend-fetch"};
     static const char *const stage[] = {"sp_blue","sp_blue","sp_write","sp_read","sp_swap","sp_blue"};
     NSError *error = nil;
@@ -118,7 +124,7 @@ static int runSplitCheck(id<MTLDevice> device)
         MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
         p.vertexFunction = [lib newFunctionWithName:@"sp_v"];
         p.fragmentFunction = [lib newFunctionWithName:@(stage[i])];
-        for (unsigned k = 0; k < (i == SpSeed ? 1u : 3u); ++k) p.colorAttachments[k].pixelFormat = spFormats[k];
+        for (unsigned k = 0; k < (i == SpSeed ? 1u : two ? 2u : 3u); ++k) p.colorAttachments[k].pixelFormat = spFormats[k];
         if (i == SpAdd) {
             p.colorAttachments[0].blendingEnabled = YES;
             p.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
@@ -135,22 +141,24 @@ static int runSplitCheck(id<MTLDevice> device)
     for (unsigned z = 0; z < 2; ++z) for (unsigned k = 0; k < SpCases; ++k) {
         struct arcturus_split_result r[2] = {};
         for (unsigned arm = 0; arm < 2; ++arm) @autoreleasepool {
-            if (!spArm(device, ps, k, z, arm, arm ? got.mutableBytes : ref.mutableBytes, &r[arm])) {
+            if (!spArm(device, ps, k, z, two, arm, arm ? got.mutableBytes : ref.mutableBytes, &r[arm])) {
                 report("FAIL split %s ubwc=%u arm=%u setup or completion", label[k], z, arm);
                 return 1;
             }
         }
         const BOOL late = k == SpLateRead || k == SpLateWrite;
-        const BOOL route = r[0].draws == SpDraws && !r[0].cut && !r[0].proposed && r[0].first == 44 &&
+        const BOOL route = r[0].draws == SpDraws && !r[0].cut && !r[0].proposed && r[0].first == base &&
             r[1].draws == SpDraws && r[1].proposed == 9 && r[1].last == (late ? 58u : 9u) &&
-            r[1].cut == (late ? 0u : 9u) && r[1].first == (k == SpClip ? 1u : 44u) && r[1].rest == (late ? 0u : 10u);
+            r[1].cut == (late ? 0u : 9u) && r[1].first == (k == SpClip ? 1u : base) && r[1].rest == (late ? 0u : 10u);
         const uint8_t *a = ref.bytes, *b = got.bytes;
         unsigned diff = 0, bad = 0;
         // 105 swaps normally, 56 after the late read, 104 before additive blue.
+        // With two targets, 20 swaps become adds (10 after the late read).
+        // Red/green parity stays the same and the last add restores blue.
         for (unsigned y = 0; y < SpH; ++y) for (unsigned x = 0; x < SpW; ++x, a += 4, b += 4) {
             const BOOL outside = k == SpClip && (x < 163 || x >= 490 || y < 721 || y >= 829);
             const unsigned red = (x ^ (y >> 2) ^ (k == SpLateWrite) ^ (!late && k != SpBlend)) & 1u;
-            const uint8_t pixel[4] = {outside || k == SpBlend ? 255 : 0, outside || red ? 0 : 255, !outside && red ? 255 : 0, 255};
+            const uint8_t pixel[4] = {outside || k == SpBlend || two ? 255 : 0, outside || red ? 0 : 255, !outside && red ? 255 : 0, 255};
             diff += memcmp(a,b,4) != 0;
             bad += memcmp(a,pixel,4) != 0 || memcmp(b,pixel,4) != 0;
         }

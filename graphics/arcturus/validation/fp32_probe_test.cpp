@@ -697,12 +697,19 @@ TEST(astc_repack_scoped_to_probe_or_compositor) {
 
 TEST(gmem_split_arcfetch_requires_its_own_switch) {
     const char* on = "metal_gmem_split=ArcFetch";
-    CHECK(hm_split_probe_requested(0x06050002, "ArcFetch", on));
-    CHECK(!hm_split_probe_requested(0x06050002, "backboardd", on));
-    CHECK(!hm_split_probe_requested(0x06030500, "ArcFetch", on));
-    CHECK(!hm_split_probe_requested(0x06050002, "ArcFetch", nullptr));
-    CHECK(!hm_split_probe_requested(0x06050002, "ArcFetch", "metal_gmem_split=1"));
-    CHECK(!hm_split_probe_requested(0x06050002, "ArcFetch", "metal_gmem_split=ArcFetch metal_gmem_split=0"));
+    CHECK_EQ(hm_split_probe_tiles(0x06050002, "ArcFetch", on), 44u);
+    const char* both = "metal_gmem_split30=ArcFetch metal_gmem_split=ArcFetch";
+    CHECK_EQ(hm_split_probe_tiles(0x06050002, "ArcFetch", both), 0u);
+    const char* two = "metal_gmem_split30=ArcFetch metal_merge=0";
+    CHECK_EQ(hm_split_probe_tiles(0x06050002, "ArcFetch", two), 30u);
+    CHECK(!hm_split_probe_tiles(0x06050002, "backboardd", two));
+    CHECK(!hm_split_probe_tiles(0x06050002, "ArcFetch", "metal_gmem_split30=1"));
+    CHECK(!hm_split_probe_tiles(0x06050002, "ArcFetch", "metal_gmem_split30=ArcFetch metal_gmem_split30=0"));
+    CHECK(!hm_split_probe_tiles(0x06050002, "backboardd", on));
+    CHECK(!hm_split_probe_tiles(0x06030500, "ArcFetch", on));
+    CHECK(!hm_split_probe_tiles(0x06050002, "ArcFetch", nullptr));
+    CHECK(!hm_split_probe_tiles(0x06050002, "ArcFetch", "metal_gmem_split=1"));
+    CHECK(!hm_split_probe_tiles(0x06050002, "ArcFetch", "metal_gmem_split=ArcFetch metal_gmem_split=0"));
 }
 
 TEST(gmem_split_named_compositor_only) {

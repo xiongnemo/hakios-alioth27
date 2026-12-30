@@ -402,6 +402,15 @@ each pass all five cases. The control must run one 44-tile grid.
 | clip | 9 | 9 | 9 | 1+10 |
 | late-read, late-write-read | 9 | 58 | 0 | 44+0 |
 
+To test the two-target variant separately run
+`ArcFetch --split-check --args metal_gmem_split30=ArcFetch+metal_merge=0`.
+Only this program reads the probe selector from `ARC_ARGS`. Omit the
+44-tile selector. This arm omits R32F and interleaves 20 additive blue
+draws with the colour-zero fetches. The exact case has 114 draws and
+86 fetches. Replace 44 with 30 in the table and require `base=30` in
+every case. The clipped prefix still fits in one tile. Both layouts
+must agree with each other and with the blue-saturated reference.
+
 Here `last` counts draws up to and including the final auxiliary use.
 The two late cases must propose a boundary and then cancel it. A missing
 proposal fails even with identical pixels. Require `route=1 diff=0 bad=0`
