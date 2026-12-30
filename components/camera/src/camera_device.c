@@ -2289,6 +2289,20 @@ static const struct base_class device_base = {
 static const struct device_class device_derived = { 3, NULL, device_request_streams, device_relinquish_streams, NULL };
 static const struct vtable device_vtable = { NULL, &device_base, &device_derived };
 
+#ifdef HAKIOS_IOS27
+/* 24B119 builds its optional filter-thumbnail pipeline after the preview.
+ * The single live camera has no thumbnail tap. A nil list enumerates zero
+ * requests, leaving the preview, still image and video connections alone. */
+static bool single_live_camera;
+void *hakios_camera_thumbnail_sinks(void *requested);
+
+void *
+hakios_camera_thumbnail_sinks(void *requested)
+{
+	return __atomic_load_n(&single_live_camera, __ATOMIC_ACQUIRE) ? NULL : requested;
+}
+#endif
+
 /* The vendor's device create function (as H10ISPCaptureDeviceCreate is called). */
 OSStatus hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out);
 
@@ -2340,6 +2354,9 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	CFRelease(stream[0]);
 	if (stream[1]) CFRelease(stream[1]);
+#ifdef HAKIOS_IOS27
+	__atomic_store_n(&single_live_camera, main_only, __ATOMIC_RELEASE);
+#endif
 	*out = device;
 	if (main_only) say("the device made: IMX582 back camera only, fixed focus");
 	else say("the device made: two streams, the back camera and the front one");
