@@ -46,15 +46,15 @@ constexpr uint32_t kMaxType7Count = 0x3fff;   // a type-7 count has 14 bits
 // buffer's size modulo 2^20 -- the rest of it never, or the cut at a packet's middle read on as packets
 constexpr uint32_t kMaxIbWords = 0xfffff;
 
-// A measuring program's own values for some registers (metal_regs=REG:VALUE,... in ARC_ARGS, ArcFetch alone): whatever
-// the engine would write there. None, and one compare a write, everywhere else.
-struct RegisterOverride { uint32_t reg, value; };
+// A measuring program's own values for some registers (metal_regs=REG:VALUE[/MASK],... in ARC_ARGS, ArcFetch alone):
+// whatever the engine would write there, or MASK's bits of it alone. None, and one compare a write, everywhere else.
+struct RegisterOverride { uint32_t reg, value, mask = ~0u; };
 inline constexpr unsigned kMaxOverrides = 16;
 inline RegisterOverride overrides[kMaxOverrides];
 inline unsigned overrideCount = 0;
 inline uint32_t overridden(uint32_t reg, uint32_t value) {
     for (unsigned i = 0; i < overrideCount; i++) {
-        if (overrides[i].reg == reg) return overrides[i].value;
+        if (overrides[i].reg == reg) return (value & ~overrides[i].mask) | overrides[i].value;
     }
     return value;
 }

@@ -17,3 +17,9 @@ sleep 60
 /hakios/bin/ArcFetch --xy-check --args metal_fb=gmem:ArcFetch+metal_cover=ArcFetch
 /hakios/bin/ArcFetch --merge-check --args metal_fb=gmem:ArcFetch+metal_cover=ArcFetch
 /hakios/bin/ArcFetch --fill nA metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0
+/hakios/bin/ArcFetch --fill nB metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_regs=a980:1000000/1000000
+/hakios/bin/ArcFetch --fill nC metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_regs=a980:2000000/2000000
+/hakios/bin/ArcFetch --fill nD metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_regs=a980:0/100000,b980:0/1
+/hakios/bin/ArcFetch --fill nE metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_regs=a980:3000000/3000000
+/hakios/bin/ArcFetch --fill nF metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_tile_quiet=0
+/hakios/bin/ArcFetch --fill nA2 metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0

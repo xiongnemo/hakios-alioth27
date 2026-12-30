@@ -1641,7 +1641,13 @@ unsigned arcturus_engine_override_registers(const char* text) {
         const char* v = end + 1;
         const unsigned long value = strtoul(v, &end, 16);
         if (end == v) break;
-        pm4::overrides[pm4::overrideCount++] = {uint32_t(r), uint32_t(value)};
+        unsigned long mask = ~0u;
+        if (*end == '/') {
+            const char* m = end + 1;
+            mask = strtoul(m, &end, 16);
+            if (end == m || (value & ~mask) != 0) break;
+        }
+        pm4::overrides[pm4::overrideCount++] = {uint32_t(r), uint32_t(value), uint32_t(mask)};
         text = *end == ',' ? end + 1 : nullptr;
     }
     return pm4::overrideCount;

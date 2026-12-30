@@ -13,6 +13,7 @@ static NSString *const fillSource =
     "vertex V fl_vert(uint i [[vertex_id]], constant float4 &r [[buffer(1)]]) {\n"
     " float2 c = float2(i & 1u, i >> 1); V o; o.p = float4(r.xy + c*r.zw, 0.f, 1.f); o.uv = float2(c.x, 1.f - c.y); return o; }\n"
     "fragment half4 fl_half(constant float4 &s [[buffer(0)]]) { return half4(s); }\n"
+    "fragment half4 fl_vary(V in [[stage_in]]) { return half4(in.uv.xyxy)*0.25h; }\n"   // (CoreAnimation's plain colour: from the vertices)
     "fragment half4 fl_half2(constant float4 &s [[buffer(0)]]) { return half4(s.bgra); }\n"
     "fragment float4 fl_float(constant float4 &s [[buffer(0)]]) { return s; }\n"
     "fragment half4 fl_tex(V in [[stage_in]], texture2d<half> t [[texture(0)]]) {\n"

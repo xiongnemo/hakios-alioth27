@@ -8505,6 +8505,11 @@ TEST(register_overrides_replace_what_the_engine_writes) {
     CHECK_EQ(s.words()[1], 0x1234u);
     CHECK_EQ(s.words()[2], 0xffffffffu);
     CHECK_EQ(s.words()[3], 9u);
+    CHECK_EQ(arcturus_engine_override_registers("a980:1000000/1100000,b980:0/1"), 2u);   // (some bits alone)
+    CHECK_EQ(pm4::overridden(0xa980, 0x80100102u), 0x81000102u);
+    CHECK_EQ(pm4::overridden(0xb980, 0x3u), 0x2u);
+    CHECK_EQ(pm4::overridden(0xa981, 0x3u), 0x3u);
+    CHECK_EQ(arcturus_engine_override_registers("a980:3/1"), 0u);
     CHECK_EQ(arcturus_engine_override_registers("80zz"), 0u);
     CHECK_EQ(arcturus_engine_override_registers(nullptr), 0u);
     pm4::Stream t;

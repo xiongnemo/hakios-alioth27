@@ -96,13 +96,14 @@ static int runTiles(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
 }
 // (--fill n...) One layer that reads the target among plain ones, as the wallpaper's pass has it: "f" at that place, "p" the
 // plain ones, all of the whole screen; "r" reads and adds a dithered ramp as CoreAnimation's does. What each costs alone is
-// known (fill, wallpaper); the sum is what the mixed ones should take.
+// known (fill, wallpaper); the sum is what the mixed ones should take. "v" is plain too, its colour from the vertices. On
+// both of fill's targets, "p" private (compressed) and "s" shared (linear).
 static int runMixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *variant)
 {
     NSError *error = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:fillSource options:nil error:&error];
-    id<MTLTexture> target = fillTarget(device, MTLStorageModeShared);
-    if (!lib || !target) return 1;
+    id<MTLTexture> targets[2] = {fillTarget(device, MTLStorageModeShared), fillTarget(device, MTLStorageModePrivate)};
+    if (!lib || !targets[0] || !targets[1]) return 1;
     id<MTLTexture> small[2];
     for (unsigned i = 0; i < 2; ++i) {
         MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:i ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA16Float
@@ -114,10 +115,13 @@ static int runMixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
     }
     static const char *const cases[] = {"pppp", "pppppppp", "ppppppppppp", "f", "ffffffff", "pppppppf", "fppppppp", "ppppfpppppp", "ppppfffpppp",
                                         "r", "pppppppr", "rppppppp", "pppprpppppp", "bbbbbbbb", "bbbbfbbbbbb",
-                                        "tttttttt", "tttttttf", "fttttttt", "ttttftttttt"};
+                                        "tttttttt", "tttttttf", "fttttttt", "ttttftttttt",
+                                        "vvvv", "vvvvvvvv", "vvvvvvvf", "fvvvvvvv", "vvvvfvvvvvv", "vvvvvvvvvvv", "vvvvrvvvvvv"};
     unsigned good = 0;
-    const unsigned count = sizeof(cases)/sizeof(cases[0]);
-    for (unsigned j = 0; j < count; ++j) @autoreleasepool {
+    const unsigned count = 2*sizeof(cases)/sizeof(cases[0]);
+    for (unsigned n = 0; n < count; ++n) @autoreleasepool {
+        const unsigned j = n % (count/2);
+        id<MTLTexture> target = targets[n / (count/2)];
         double best = 1e9;
         NSString *perf = nil;
         bool ran = true;
@@ -135,7 +139,7 @@ static int runMixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
             [e setFragmentTexture:small[0] atIndex:1];
             [e setFragmentTexture:small[1] atIndex:2];
             for (const char *c = cases[j]; *c; ++c) {
-                id<MTLRenderPipelineState> p = fillPipe(device, lib, *c == 'f' ? "fl_fetch" : *c == 'r' ? "fl_rampf" : *c == 't' ? "fl_tex" : "fl_half", *c == 'b');
+                id<MTLRenderPipelineState> p = fillPipe(device, lib, *c == 'f' ? "fl_fetch" : *c == 'r' ? "fl_rampf" : *c == 't' ? "fl_tex" : *c == 'v' ? "fl_vary" : "fl_half", *c == 'b');
                 if (!p) return 1;
                 if (c == cases[j] || c[0] != c[-1]) [e setRenderPipelineState:p];
                 [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
@@ -151,7 +155,7 @@ static int runMixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
             }
         }
         if (ran) good++;
-        report("%s v=%s case=%s gpu=%.1f %s", ran ? "mixed" : "FAIL mixed", variant, cases[j], best, perf ? perf.UTF8String : "-");
+        report("%s v=%s rt=%s case=%s gpu=%.1f %s", ran ? "mixed" : "FAIL mixed", variant, n < count/2 ? "s" : "p", cases[j], best, perf ? perf.UTF8String : "-");
     }
     report("%s done mixed v=%s cases=%u/%u", good == count ? "PASS" : "FAIL", variant, good, count);
     return good == count ? 0 : 1;
