@@ -127,6 +127,19 @@ fb_swap_lingers(uint32_t swap, uint32_t options, bool issued, uint32_t issued_sw
 	    waited_us < (grace_us > 2000 ? 2000 : grace_us);
 }
 
+enum fb_flip_action { FB_FLIP_IDLE, FB_FLIP_WAIT, FB_FLIP_ACCEPT, FB_FLIP_TIMEOUT };
+enum { FB_FLIP_POLLS = 250 };
+
+/* Check the current pending flip under the lock after each 100 us delay.
+ * A client may have accepted it already, including in the last delay. */
+static inline enum fb_flip_action
+fb_flip_check(bool pending, bool taken, unsigned waited)
+{
+	if (!pending) return FB_FLIP_IDLE;
+	if (taken) return FB_FLIP_ACCEPT;
+	return waited >= FB_FLIP_POLLS ? FB_FLIP_TIMEOUT : FB_FLIP_WAIT;
+}
+
 /* One user client per counter set. Bucket by completion time, not GPU
  * time. A successful asynchronous send is not a user-space receipt. */
 enum fb_pulse_event { FB_PULSE_VBL, FB_PULSE_END, FB_PULSE_WAIT };

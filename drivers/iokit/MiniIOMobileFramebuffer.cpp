@@ -324,9 +324,6 @@ static TUNABLE(uint32_t, gHwc, "fb_hwc", 0);
  * direct flips, fb_swap_guard=2 and the matching engine and loader, no fb_hwc, recording, diff,
  * CPU pixel access or linear screenshots, oem screenshot requests a fenced GPU decode). */
 static TUNABLE(uint32_t, gUbwc, "fb_ubwc", 0);
-/* Boot-arg fb_ubwc_settle=0: with fb_ubwc=1 the presenter goes on once a compressed frame is issued, as with a linear one,
- * and the panel's taking it is confirmed later with the same checks. 1 (default) waits for it each time, most of a refresh. */
-static TUNABLE(uint32_t, gUbwcSettle, "fb_ubwc_settle", 1);
 static bool aliothDisplayClock(void);
 /* Boot-arg fb_pulse=1 reports half-second per-client VSync sends, SwapEnd and SwapWait costs on verified alioth 120 Hz. */
 static TUNABLE(uint32_t, gPulse, "fb_pulse", 0);
@@ -799,11 +796,14 @@ public:
 	void flipStart(void);
 	bool flushAddress(uint64_t address, uint32_t upper = 0, bool restore = false, uint32_t meta = 0);
 	void aliothStop(void);
+	void aliothDisableLocked(void);
+	void aliothRecover(void);
 	bool aliothLatch(uint64_t address);
 	bool flipTaken(void);
 	MiniIOSurface * acceptFlip(MiniIOSurface **upper);
 	unsigned flipBack(void);
-	bool pollFlipSettle(void);
+	void pollFlipSettle(void);
+	enum fb_flip_action checkFlip(unsigned waited);
 	void flipSettle(void);
 	void flipShow(unsigned buffer);
 	void flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIOSurface **pair);
@@ -1140,8 +1140,8 @@ IOMobileFramebuffer::start(IOService * provider)
 				/* A compressed first frame cannot establish the normal copy latch. */
 				if (fUbwc.saved) {
 					fAliothLatched = true;
-					IOLog("fb-ubwc: armed slots=4 v=1 map_kib=%u flags=%u pitch=%u/%u settle=%u, CPU access refused\n",
-					    FB_UBWC_MAP >> 10, FB_UBWC_META, FB_UBWC_PITCH, FB_UBWC_META_PITCH, gUbwcSettle);
+					IOLog("fb-ubwc: armed slots=4 v=1 map_kib=%u flags=%u pitch=%u/%u, CPU access refused\n",
+					    FB_UBWC_MAP >> 10, FB_UBWC_META, FB_UBWC_PITCH, FB_UBWC_META_PITCH);
 				}
 				if (hakios_alioth_fast_requested()) gAliothFast = hakios_alioth_fast_start();
 			} else {
@@ -1726,15 +1726,28 @@ IOMobileFramebuffer::releaseFront(MiniIOSurface *bottom, MiniIOSurface *upper)
 	if (bottom) OSDecrementAtomic((volatile SInt32 *)&bottom->shownReading);
 }
 
-/* Keep both generations of both planes on an unconfirmed firmware latch. */
+/* Prevent subsequent polls from accepting a flip claimed for recovery. */
+void
+IOMobileFramebuffer::aliothDisableLocked(void)
+{
+	fFlipCount = 0;
+	fScanoutOK = false;
+	fBase = fFlipVirt[0];
+}
+
 void
 IOMobileFramebuffer::aliothStop(void)
 {
 	IOLockLock(fFlipLock);
-	fFlipCount = 0;
-	fScanoutOK = false;
-	fBase = fFlipVirt[0];
+	aliothDisableLocked();
 	IOLockUnlock(fFlipLock);
+	aliothRecover();
+}
+
+/* Keep both generations of both planes on an unconfirmed firmware latch. */
+void
+IOMobileFramebuffer::aliothRecover(void)
+{
 	const uint32_t error = fUbwc.saved && aliothDisplayClock() ? fb_ubwc_error(&fUbwc) : 0;
 	bool restored = aliothLatch(fFlipPhys[0]);
 	if (fUbwc.saved) {
@@ -1742,10 +1755,12 @@ IOMobileFramebuffer::aliothStop(void)
 		IOLog("fb-ubwc: STOP error=%#x restored=%u keeping_readers=%u\n", error, restored, !restored);
 	}
 	if (restored) {
+		IOLockLock(fFlipLock);
 		MiniIOSurface * held[4] = { fFrontSurface, fFrontUpper, fPendingSurface, fPendingUpper };
 		releaseFront(fFrontSurface, fFrontUpper);
 		releaseFront(fPendingSurface, fPendingUpper);
 		fFrontSurface = fPendingSurface = fFrontUpper = fPendingUpper = NULL;
+		IOLockUnlock(fFlipLock);
 		for (unsigned i = 0; i < 4; i++) {
 			if (held[i]) MiniIOSurfaceDrop(held[i]);
 		}
@@ -1829,71 +1844,51 @@ IOMobileFramebuffer::acceptFlip(MiniIOSurface **upper)
 	return drop;
 }
 
-bool
+void
 IOMobileFramebuffer::pollFlipSettle(void)
 {
-	MiniIOSurface * drop = NULL, *upper = NULL;
+	if (fFlipQuiescing || !fFlipLock || !fGraphics || !fCtlRegs) return;
+	checkFlip(0);       /* SwapWait and GPU submission may accept, only the presenter may time out. */
+}
 
-	if (fFlipQuiescing || fFlipLock == NULL || !fGraphics || fFlipCount == 0 || fCtlRegs == NULL) {
-		return false;
-	}
-	IOLockLock(fFlipLock);
-	if (fFlipCount != 0 && (fPending != FLIP_NONE || fPendingSurface != NULL) && flipTaken()) {
+/* There is only one issuer. Take the final hardware sample and claim
+ * acceptance or recovery under the same lock as every other poll. */
+enum fb_flip_action
+IOMobileFramebuffer::checkFlip(unsigned waited)
+{
+	MiniIOSurface *drop = NULL, *upper = NULL;
+
+	if (fFlipQuiescing) return FB_FLIP_IDLE;
+	if (fFlipLock) IOLockLock(fFlipLock);
+	const bool pending = fFlipCount && !fFlipQuiescing && (fPending != FLIP_NONE || fPendingSurface != NULL);
+	const enum fb_flip_action action = fb_flip_check(pending, pending && flipTaken(), waited);
+	if (action == FB_FLIP_TIMEOUT && fFlush.alioth) {
+		aliothDisableLocked();
+	} else if (action == FB_FLIP_ACCEPT || action == FB_FLIP_TIMEOUT) {
+		/* Preserve the video panel's fallback on a late flush. */
 		drop = acceptFlip(&upper);
 	}
-	IOLockUnlock(fFlipLock);
+	if (fFlipLock) IOLockUnlock(fFlipLock);
 	if (upper) MiniIOSurfaceDrop(upper);
-	if (drop != NULL) {
-		MiniIOSurfaceDrop(drop);
-		return true;
-	}
-	return false;
+	if (drop) MiniIOSurfaceDrop(drop);
+	return action;
 }
 
 void
 IOMobileFramebuffer::flipSettle(void)
 {
-	bool pending = false;
-
 	if (fFlush.alioth && !aliothDisplayClock()) {
 		aliothStop();
 		return;
 	}
-	if (!fFlipQuiescing && fFlipLock != NULL) {
-		IOLockLock(fFlipLock);
-		pending = fPending != FLIP_NONE || fPendingSurface != NULL;
-		IOLockUnlock(fFlipLock);
-	} else {
-		pending = fPending != FLIP_NONE || fPendingSurface != NULL;
-	}
-	if (pending) {
-		bool taken = false;
-
-		for (uint32_t waited = 0; waited < 250 && !taken; waited++) {          /* (25 ms: three refreshes) */
-			taken = flipTaken();
-			if (!taken) {
-				delay_for_interval(100, NSEC_PER_USEC);
-			}
+	for (unsigned waited = 0;; ++waited) {
+		const enum fb_flip_action action = checkFlip(waited);
+		if (action == FB_FLIP_TIMEOUT) {
+			++fStatFlushLate;
+			if (fFlush.alioth) aliothRecover();
 		}
-		fStatFlushLate += !taken;
-		if (!taken && fFlush.alioth) {
-			aliothStop();
-			return;
-		}
-		MiniIOSurface * drop = NULL, *upper = NULL;
-		if (!fFlipQuiescing && fFlipLock != NULL) {
-			IOLockLock(fFlipLock);
-		}
-		if (fPending != FLIP_NONE || fPendingSurface != NULL) {
-			drop = acceptFlip(&upper);
-		}
-		if (!fFlipQuiescing && fFlipLock != NULL) {
-			IOLockUnlock(fFlipLock);
-		}
-		if (upper) MiniIOSurfaceDrop(upper);
-		if (drop != NULL) {
-			MiniIOSurfaceDrop(drop);
-		}
+		if (action != FB_FLIP_WAIT) break;
+		delay_for_interval(100, NSEC_PER_USEC);
 	}
 	if (fFlush.alioth) {
 		return;
@@ -3881,7 +3876,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	} else if (flipTo != FLIP_NONE) {
 		flipShow(flipTo);
 	}
-	if (fb_ubwc_settles(&fUbwc, gUbwcSettle, fUbwcFrames) && fFlipCount) flipSettle();
+	if (fUbwc.dirty && fFlipCount) flipSettle();
 	if (fUbwcStop) return discardLocked();
 	if (fHwc.dirty && fFlipCount) {
 		/* A stationary last pair also needs a bounded verification,

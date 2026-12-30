@@ -906,25 +906,26 @@ test_ubwc_flip(void)
 	assert(!memcmp(before, vig, sizeof(vig)));
 }
 
-/* fb_ubwc_settle: 1 stays with every compressed flip, 0 only with the first ones and the way back to the linear layout */
+/* A GPU submit or SwapWait can accept during the final delay. The
+ * presenter then sees no pending flip and must neither stop nor retire twice. */
 static void
-test_ubwc_settle(void)
+test_flip_timeout(void)
 {
-	struct fb_ubwc s = {0};
-	assert(!fb_ubwc_settles(&s, 1, 100) && !fb_ubwc_settles(&s, 0, 0));
-	s.dirty = true;
-	s.meta = 0x90000000;
-	assert(fb_ubwc_settles(&s, 1, 0) && fb_ubwc_settles(&s, 1, 100000));
-	assert(fb_ubwc_settles(&s, 0, 0) && fb_ubwc_settles(&s, 0, 7));
-	assert(!fb_ubwc_settles(&s, 0, 8) && !fb_ubwc_settles(&s, 0, 100000));
-	s.meta = 0;
-	assert(fb_ubwc_settles(&s, 0, 100000));
+	for (unsigned i = 0; i < FB_FLIP_POLLS; i++) {
+		assert(fb_flip_check(true, false, i) == FB_FLIP_WAIT);
+	}
+	assert(fb_flip_check(true, true, 0) == FB_FLIP_ACCEPT);
+	assert(fb_flip_check(false, false, FB_FLIP_POLLS) == FB_FLIP_IDLE);
+	assert(fb_flip_check(true, true, FB_FLIP_POLLS) == FB_FLIP_ACCEPT);
+	assert(fb_flip_check(true, false, FB_FLIP_POLLS) == FB_FLIP_TIMEOUT);
+	/* Timeout has disabled further polls even if the registers now match. */
+	assert(fb_flip_check(false, true, 0) == FB_FLIP_IDLE);
 }
 
 int
 main(void)
 {
-	test_ubwc_settle();
+	test_flip_timeout();
 	test_ubwc_first_frame();
 	test_ubwc_slot();
 	test_ubwc_flip();
