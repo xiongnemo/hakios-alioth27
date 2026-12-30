@@ -1,7 +1,14 @@
+#ifndef HAKIOS_CHECKED_LP_H
+#define HAKIOS_CHECKED_LP_H
 /* Strict liblp reader for the K40's data handoff. Keep oem dsu's legacy
  * read-only discovery separate. Reject a bad second copy even if the first
  * copy would have sufficed. The only media callbacks used here are reads. */
+#if __has_include("board/dsu_map.h")
 #include "board/dsu_map.h"
+#else
+/* In-tree single-file builds with only the generated board include. */
+#include "../../../../drivers/board/dsu_map.h"
+#endif
 #include "dsu_sha256.h"
 
 static uint32_t
@@ -150,3 +157,4 @@ d27_scan(struct d27_map *m, efi_block_io *meta, efi_block_io *data)
 	m->magic = D27_MAGIC;
 	return 1;
 }
+#endif
