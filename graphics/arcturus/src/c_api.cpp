@@ -1762,13 +1762,14 @@ void arcturus_engine_cb_log_cover(arcturus_engine_cb* cb, void (*emit)(const cha
             emit(line);
         }
         // ...and the draws looked at as their buffer was submitted (CommandBuffer::dropCovered)
-        static std::atomic<uint32_t> asked{0}, known{0}, full{0}, dropped{0};
+        static std::atomic<uint32_t> asked{0}, known{0}, full{0}, dropped{0}, loads{0};
         const auto& c = cb->cb->counts();
         const auto a = asked.fetch_add(c.coverAsked, order) + c.coverAsked, k = known.fetch_add(c.coverKnown, order) + c.coverKnown;
         const auto f = full.fetch_add(c.coverFull, order) + c.coverFull, x = dropped.fetch_add(c.coverDropped, order) + c.coverDropped;
+        const auto l = loads.fetch_add(c.coverLoads, order) + c.coverLoads;
         if (n == 1 || !(n % 256)) {
-            char line[112];
-            snprintf(line, sizeof(line), "frP: cover late buffers=%u asked=%u known=%u full=%u dropped=%u!", n, a, k, f, x);
+            char line[152];
+            snprintf(line, sizeof(line), "frP: cover late buffers=%u asked=%u known=%u full=%u dropped=%u loads=%u!", n, a, k, f, x, l);
             emit(line);
             char reasons[400];
             size_t used = size_t(snprintf(reasons, sizeof(reasons), "frP: cover why"));

@@ -240,7 +240,7 @@ public:
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
     struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0;
-                    uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0; };   // (dropCovered: rectangles looked at, understood, over the whole pass, and draws left out)
+                    uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0, coverLoads = 0; };   // rectangles examined, known, full, draws and load events omitted
    // (gmemPasses of the passes drawn in tiles, binnedPasses of those binned)
     const Counts& counts() const { return counts_; }
     // With profiling on, the command processor writes its always-on counter (CP_ALWAYS_ON_COUNTER, 19.2 MHz) at the start
@@ -415,12 +415,12 @@ public:
     void setGmemNative(bool on) { gmemNative_ = on; }
     void setGmemGrid(bool on) { gmemGrid_ = on; }
     void setGmemScroll(bool on) { gmemScroll_ = on; }
-    // Keep raster ordering from the first colour fetch through the end of a pass.
     void setCover(bool on) { cover_ = on; }
     // The draws under a later one that covers the whole pass, left out as the buffer is submitted (CommandQueue::submit):
     // CoreAnimation's vertices are in buffers it may write until its commit, so that is the first moment they can be read.
     // A draw's packet becomes a NOP of its length; its state, events and waits stay.
     void dropCovered();
+    // Keep raster ordering from the first colour fetch through the end of a pass.
     void setGmemPrefix(bool on) { gmemPrefix_ = on; }
     void setGmemSingle(bool on) { gmemSingle_ = on; }
     // A pass in tiles stays open while passes that do not meet it are recorded, and takes the draws of the next pass into
@@ -553,9 +553,12 @@ private:
         std::vector<pm4::Packet> packets;
         std::vector<std::pair<uint32_t, CoverGeometry>> covers;
         size_t pass;
+        // The draw packets may be in an IB. Loads are ALWAYS in stream_,
+        // at word offsets which survive appending another pass or buffer.
+        std::vector<pm4::Packet> loads;
     };
     std::vector<LateCover> late_;
-    void noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base);
+    LateCover* noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base);
     bool gmemPrefix_ = false;
     bool gmemHeavy_ = false, gmemNative_ = false, gmemGrid_ = false, gmemScroll_ = false, gmemSingle_ = false;
     ScrollStats scrollStats_;

@@ -266,6 +266,40 @@ inline bool opaque(const Program& p, const RenderPass& pass, const Bindings& vs,
     return true;
 }
 
+// Decide on the final tile layout, after shrinking the render window,
+// sharing GMEM and choosing between the two recordings. A subset of a
+// larger image is not proof for a whole event-blit granule. In particular
+// an unaligned last row can share a granule with another layer or mip.
+inline bool wholeLoad(const RenderPass& pass, const render::GmemPlan& plan) {
+    const auto* t = pass.color0;
+    if (!t || pass.load != LoadAction::kLoad || pass.level || pass.slice || pass.resolve ||
+        pass.depth || pass.stencil || t->samples() != 1 || plan.samples != 1 ||
+        plan.dead || plan.unplanned || !plan.room[0] || !plan.tiles() || plan.x0 || plan.y0 ||
+        plan.area[0] || plan.area[1] || plan.area[2] != t->width() - 1 || plan.area[3] != t->height() - 1 ||
+        t->height() % a6xx::kGmemAlignH) return false;
+    for (const auto& a : pass.more) if (a.resolve) return false;
+    return true;
+}
+
+// Preflight ALL offsets before editing any. Only the event launches the
+// transfer. Preserve the setup registers, predicate, body length and every
+// following event (including any fetch invalidate).
+inline bool omitLoads(pm4::Stream& stream, const std::vector<pm4::Packet>& loads) {
+    using namespace a6xx;
+    const auto& w = stream.words();
+    size_t next = 4;
+    for (const auto& p : loads) {
+        if (p.count != 1 || p.at < next || p.at >= w.size() || w.size() - p.at < 2 ||
+            w[p.at - 4] != pm4::type4(REG_A6XX_RB_BLIT_BASE_GMEM, 1) || w[p.at - 3] != 0 ||
+            w[p.at - 2] != pm4::type4(REG_A6XX_RB_BLIT_INFO, 1) ||
+            w[p.at - 1] != rbBlitInfo(BLIT_EVENT_LOAD, false) ||
+            w[p.at] != pm4::type7(CP_EVENT_WRITE, 1) || w[p.at + 1] != eventWrite0(BLIT, false)) return false;
+        next = p.at + 2;
+    }
+    stream.omitPackets(loads);
+    return !loads.empty();
+}
+
 // Only remove draws, never the register writes, draw-state groups, events
 // or waits they left for the next draw. Check both candidate streams
 // completely before changing either. The unsubmitted stream is CPU-owned.

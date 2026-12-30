@@ -10498,7 +10498,7 @@ TEST(cover_rejects_unchanged_including_all_draw_groups_and_tables) {
 }
 
 // (dropCovered) vertices in a buffer the application may write until its commit: what stands there at the submit counts. The
-// load stays; a draw made smaller, or a buffer the GPU has written, keeps every draw.
+// load can go only on a complete overwrite. A smaller draw or GPU write keeps it.
 TEST(cover_reads_a_buffers_vertices_as_it_is_submitted) {
     enum Case { whole, grown, shrunk, written, off };
     for (Case c : {whole, grown, shrunk, written, off}) for (bool tile : {false, true}) for (bool dual : {false, true}) {
@@ -10536,7 +10536,10 @@ TEST(cover_reads_a_buffers_vertices_as_it_is_submitted) {
         CHECK_EQ(cb->counts().coverDropped, drops ? 3u : 0u);
         if (!sampled) CHECK_EQ(r.fake->stats().draws, drops ? 1u : 4u);
         else CHECK_EQ(r.fake->stats().draws, cb->counts().tiles * (drops ? 1u : 4u));
-        if (sampled) CHECK(r.fake->stats().tileLoads > 0);
+        const auto loads = sampled && !drops ? cb->counts().tiles : 0u;
+        CHECK_EQ(r.fake->stats().tileLoads, loads);
+        CHECK_EQ(cb->submitCost()->passes[0].tileLoad, unsigned(loads != 0));
+        CHECK_EQ(cb->submitCost()->passes[0].coverLoad, unsigned(loads != 0));
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
@@ -10597,6 +10600,7 @@ TEST(cover_reads_an_indexed_draws_first_six_indices) {
         CHECK_EQ(cb->counts().coverDropped, drops ? 3u : 0u);
         CHECK_EQ(cb->submitCost()->passes[0].dead, drops ? 3u : 0u);
         CHECK_EQ(r.fake->stats().draws, (tile && !dual ? cb->counts().tiles : 1u) * (drops ? 1u : 4u));
+        CHECK_EQ(r.fake->stats().tileLoads, tile && !dual && !drops ? cb->counts().tiles : 0u);
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
     // (a vertex before the buffer's place, which no GPU may be asked for)
@@ -10640,6 +10644,251 @@ TEST(cover_reads_an_indexed_draws_first_six_indices) {
     m[10] = .5f;
     for (unsigned i = 0; i < 4; ++i) v[4 * i + 2] = .5f;   // (.25 - .25)
     CHECK(!cover::measure(g).known);
+}
+
+// The model runs the real load/store, conditionals and IBs, and shades the
+// scissored rows. The last rectangle overwrites every byte including alpha.
+// Compare a late proof with a complete reference (the earlier load is real).
+TEST(cover_load_late_overwrite_keeps_the_whole_picture_and_conditional_tiles) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (bool binned : {false, true}) for (bool one : {false, true}) {
+        std::vector<uint8_t> image;
+        for (bool enabled : {false, true}) {
+            Rig r;
+            constexpr unsigned W = 1080, H = 2400;
+            auto t = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+            auto* dst = static_cast<uint8_t*>(t->contents());
+            CHECK(dst);
+            if (!dst) return;
+            std::memset(dst, 0x38, t->bytesPerRow() * H);
+            r.fake->setTestShadeRow([](uint8_t* v, uint32_t pixels, bool) {
+                for (; pixels; --pixels, v += 4) {
+                    v[0] = 0x31; v[1] = 0xd5; v[2] = 0xc2; v[3] = 0xff;
+                }
+            }, true);
+            RenderPass pass;
+            pass.color0 = t.get();
+            auto cb = r.queue->commandBuffer();
+            cb->setProfile(true);
+            cb->enableSubmitCost(1);
+            cb->setCover(enabled);
+            cb->setGmem(true);
+            cb->setGmemBinning(binned);
+            std::string why;
+            auto data = newBuffer(*r.gpu, 4096, &why);
+            auto* v = static_cast<float*>(data->contents());
+            for (unsigned i = one ? 3 : 0; i < 4; ++i) {
+                coverQuad(v + i * 64, .25f);
+                Bindings vs;
+                vs.buffers = {{data.get(), 256u * i}};
+                auto d = wholeDraw(6, W, H);
+                if (i < 3) d.scissor = {0,0,64,64};
+                CHECK(cb->draw(coverProgram(), pass, d, vs, {}));
+            }
+            cb->endRenderEncoder();
+            coverQuad(v + 3 * 64); // grow only after the tiles are encoded
+            cb->commit();
+            cb->waitUntilCompleted();
+            const auto& s = r.fake->stats();
+            if (s.faults) std::printf("       %s\n", s.lastFault.c_str());
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(s.faults, 0u);
+            CHECK_EQ(cb->counts().tiles, 10u);
+            CHECK_EQ(cb->counts().binnedPasses, unsigned(binned));
+            CHECK_EQ(s.tileStores, 10u);
+            CHECK_EQ(s.tileLoads, enabled ? 0u : 10u);
+            CHECK_EQ(cb->counts().coverLoads, enabled ? 10u : 0u);
+            CHECK_EQ(cb->counts().coverDropped, enabled && !one ? 3u : 0u);
+            const auto& m = cb->submitCost()->passes[0];
+            CHECK_EQ(m.tileLoad, unsigned(!enabled));
+            CHECK_EQ(m.coverLoad, unsigned(!enabled));
+            CHECK_EQ(m.tileStore, 1u);
+            CHECK_EQ(unsigned(m.conditional), unsigned(binned));
+            bool exact = true;
+            if (!enabled) image.resize(size_t(W)*H*4);
+            for (unsigned y = 0; y < H; ++y) {
+                auto* actual = dst + y * t->bytesPerRow();
+                auto* ref = image.data() + y * W * 4;
+                if (!enabled) std::memcpy(ref, actual, W * 4);
+                else exact &= !std::memcmp(ref, actual, W * 4);
+                for (unsigned x = 0; x < W; ++x, actual += 4)
+                    exact &= actual[0] == 0xc2 && actual[1] == 0xd5 && actual[2] == 0x31 && actual[3] == 0xff;
+            }
+            CHECK(exact);
+        }
+    }
+}
+
+// Proving a load-only candidate at draw zero must not consume the last
+// slot for an overwrite later in the pass, even after an early proof.
+TEST(cover_load_first_candidate_preserves_late_draw_budget) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (bool early : {false, true}) {
+        Rig r;
+        auto t = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        auto cb = r.queue->commandBuffer();
+        cb->setCover(true);
+        cb->setGmem(true);
+        std::string why;
+        auto b = newBuffer(*r.gpu, 8192, &why);
+        for (unsigned i = 0; i <= 16; ++i) {
+            Bindings vs;
+            vs.buffers = {{b.get(), 256u * i}};
+            auto d = wholeDraw(6);
+            if (!i && early) d.vertexBytes[0] = 96;
+            coverQuad(static_cast<float*>(b->contents()) + i * 64, i == 16 || (!i && early) ? 1.f : .5f);
+            CHECK(cb->draw(coverProgram(), pass, d, vs, {}));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().coverDropped, 16u);
+        CHECK_EQ(cb->counts().coverLoads, unsigned(!early));
+        CHECK_EQ(r.fake->stats().tileLoads, 0u);
+        CHECK_EQ(r.fake->stats().draws, 1u);
+    }
+}
+
+TEST(cover_load_only_c0_event_headers_change_even_inside_predicates) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    Rig r;
+    auto c0 = target(r, 768, 512), c1 = target(r, 768, 512);
+    RenderPass pass;
+    pass.color0 = c0.get();
+    pass.more[0].texture = c1.get();
+    render::GmemPlan plan;
+    CHECK(render::gmemPlan(pass, &plan, nullptr));
+    CHECK(plan.tiles() > 1 && cover::wholeLoad(pass, plan));
+    for (bool bin : {false, true}) {
+        pm4::Stream s, ref;
+        std::vector<pm4::Packet> loads;
+        render::Options o;
+        o.gmemBinning = bin;
+        auto encode = [&](pm4::Stream& out, std::vector<pm4::Packet>* events) {
+            render::encodeGmem(out, pass, plan, {{0x200000u, 4u}}, 0x300000u, o, 3, 3, true,
+                               0, nullptr, bin ? 0x400000u : 0, 0, events);
+        };
+        encode(ref, nullptr);
+        encode(s, &loads);
+        CHECK(s.words() == ref.words());
+        CHECK_EQ(loads.size(), plan.tiles());
+        if (loads.size() < 2) return;
+        auto bad = loads;
+        ++bad.back().at; // malformed final entry must leave the first one intact
+        CHECK(!cover::omitLoads(s, bad));
+        CHECK(s.words() == ref.words());
+        auto expected = ref.words();
+        for (const auto& p : loads) expected[p.at] = pm4::type7(pm4::kNop, 1);
+        CHECK(cover::omitLoads(s, loads));
+        CHECK(s.words() == expected);
+    }
+    auto part = plan;
+    --part.area[2];
+    CHECK(!cover::wholeLoad(pass, part));
+    CHECK(render::gmemPlan(pass, &part, nullptr, 1));
+    CHECK_EQ(part.unplanned, 2u);
+    CHECK(!cover::wholeLoad(pass, part));
+    part = plan;
+    part.dead = 2;
+    CHECK(!cover::wholeLoad(pass, part));
+    pass.more[0].resolve = c1.get();
+    CHECK(!cover::wholeLoad(pass, plan));
+}
+
+TEST(cover_load_no_partial_proofs_no_spills_and_no_other_attachments) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    enum Trial { Scissor, ShortWindow, LastGranule, Msaa, Resolve, Likely, Dead, EarlierMrt, LaterMrt };
+    for (Trial which : {Scissor, ShortWindow, LastGranule, Msaa, Resolve, Likely, Dead, EarlierMrt, LaterMrt}) {
+        Rig r;
+        const bool ms = which == Msaa || which == Resolve;
+        const unsigned H = which == LastGranule ? 63 : 64;
+        const unsigned W = which == ShortWindow ? 48 : 64;
+        auto t = ms ? msTarget(r) : target(r, 64, H);
+        auto aux = target(r, W, H);
+        RenderPass pass;
+        pass.color0 = t.get();
+        if (which == Resolve) pass.resolve = aux.get();
+        if (which == ShortWindow || which == Likely || which == Dead || which == EarlierMrt || which == LaterMrt)
+            pass.more[0].texture = aux.get();
+        if (which == Dead) pass.more[0].store = StoreAction::kDontCare;
+        auto cb = r.queue->commandBuffer();
+        cb->setProfile(true);
+        cb->enableSubmitCost(1);
+        cb->setGmem(true);
+        cb->setCover(true);
+        if (which == Likely || which == Dead) {
+            cb->setGmemMinDraws(1);
+            r.queue->noteTouched(render::tuneKeyOf(pass), 0, which == Dead ? 3 : 1);
+        }
+        std::string why;
+        auto data = newBuffer(*r.gpu, 4096, &why);
+        float* v = static_cast<float*>(data->contents());
+        coverQuad(v, .5f);
+        coverQuad(v + 64);
+        Bindings b;
+        b.buffers = {{data.get(), 0}};
+        const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "both"};
+        auto p = coverProgram();
+        if (ms) p.samples = 4;
+        auto d = wholeDraw(6, W, H);
+        if (which == EarlierMrt) CHECK(cb->draw(mrt, pass, d, {}, {}));
+        CHECK(cb->draw(p, pass, d, b, {}));
+        if (which == Scissor) d.scissor = {1, 0, W - 1, H};
+        b.buffers[0].offset = 256;
+        CHECK(cb->draw(p, pass, d, b, {}));
+        if (which == LaterMrt) CHECK(cb->draw(mrt, pass, d, {}, {}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const auto n = cb->counts().tiles;
+        if (which == ShortWindow) {
+            // A smaller attached image already forces the sysmem path.
+            CHECK(has(cb->gmemRefusal(), "not the window's size"));
+            CHECK_EQ(n, 0u);
+            CHECK_EQ(r.fake->stats().tileLoads, 0u);
+            CHECK_EQ(cb->counts().coverLoads, 0u);
+            CHECK_EQ(cb->counts().coverDropped, 0u);
+            continue;
+        }
+        CHECK(n > 0);
+        const auto mask = which == LaterMrt ? 2u : which == EarlierMrt ? 3u : 1u;
+        CHECK_EQ(cb->submitCost()->passes[0].tileLoad, mask);
+        CHECK_EQ(r.fake->stats().tileLoads, which == EarlierMrt ? 2*n : n);
+        CHECK_EQ(cb->counts().coverLoads, which == LaterMrt ? n : 0u);
+    }
+}
+
+TEST(cover_load_appended_stream_rebases_only_the_childs_loads) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    Rig r;
+    auto a = target(r), b = target(r);
+    auto main = r.queue->commandBuffer(), child = r.queue->commandBuffer();
+    std::string why;
+    auto data = newBuffer(*r.gpu, 4096, &why);
+    auto* v = static_cast<float*>(data->contents());
+    for (bool second : {false, true}) {
+        RenderPass pass;
+        pass.color0 = second ? b.get() : a.get();
+        auto& cb = second ? child : main;
+        cb->setCover(true);
+        cb->setGmem(true);
+        Bindings vs;
+        vs.buffers = {{data.get(), second ? 256u : 0u}};
+        coverQuad(v + (second ? 64 : 0), .5f);
+        CHECK(cb->draw(coverProgram(), pass, wholeDraw(6), vs, {}));
+    }
+    CHECK(main->append(*child));
+    coverQuad(v + 64);
+    main->commit();
+    main->waitUntilCompleted();
+    CHECK(main->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(r.fake->stats().tileLoads, 1u);
+    CHECK_EQ(r.fake->stats().tileStores, 2u);
+    CHECK_EQ(main->counts().coverLoads, 1u);
 }
 
 TEST(cover_matrix_bounds_effects_and_aliases) {

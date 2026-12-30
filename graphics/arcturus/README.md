@@ -516,9 +516,20 @@ immutable inline vertex data to estimate the clipped area of six-vertex
 rectangles. When a single-sample rectangle overwrites every pixel of
 colour zero, earlier side-effect-free draws in that pass can be omitted
 along with the tile load. Unknown inputs keep the scissor estimate.
-Mutable buffers never supply proof, even if mapped. Use `metal_frame_map=backboardd`
-with a timing window to see `known`, `full`, `dead` and the actual colour-zero
-tile `load` in the frame map. Rebuild the stage cache for the new layout.
+For mutable geometry the queue checks the vertices, transform and any
+first six indices at submission. GPU-written or unreadable inputs cannot
+prove an overwrite. After removing the complete draw prefix, an intact
+full-size single-sample GMEM plan can also skip the colour-zero load in
+each tile. This keeps predicates, register writes, waits, other attachments
+and stores. Partial tiles crossing the last row, narrowed attachment plans,
+resolves and continued passes retain their loads.
+
+In `frP: cover late`, `dropped` counts draws and `loads` counts load events
+replaced at submission, including conditional ones. These counts do not
+measure bus traffic. A first draw can save loads on its own. Use
+`metal_frame_map=backboardd` with a timing window to see `known`, `full`,
+`dead` and the resulting colour-zero `load` bit in each pass. The `gm`
+masks retain the other attachments and `ls` records the requested actions.
 See `runtime/validation/arc-fetch/rc.cover` for the isolated pixel check.
 
 The A650 trial `metal_gmem_prefix=backboardd` is off by default.
