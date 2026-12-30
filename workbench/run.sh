@@ -65,7 +65,7 @@ if command -v clang > /dev/null && command -v lld-link > /dev/null; then
 	# (in a directory of its own, with the identity that has nothing of Apple's: identity.h is made from an IPSW,
 	# and one made here must not decide whether this compiles)
 	mkdir -p "$WORK/loader"
-	cp -r "$HERE/../arch/arm64/boot/loader.c" "$HERE/../arch/arm64/boot/efi.h" "$HERE/../arch/arm64/boot/src" "$WORK/loader/"
+	cp -r "$HERE/../arch/arm64/boot/loader.c" "$HERE/../arch/arm64/boot/efi.h" "$HERE/../arch/arm64/boot/src" "$HERE/../arch/arm64/boot/shared" "$WORK/loader/"
 	cp "$WORK/identity/identity.h" "$WORK/loader/"
 	if clang --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
 		-mgeneral-regs-only -O1 -Wall -Wextra -Werror -Wno-unused-parameter -I"$BOARDS" -iquote "$HERE/../drivers" -c "$WORK/loader/loader.c" -o "$WORK/loader.obj" &&

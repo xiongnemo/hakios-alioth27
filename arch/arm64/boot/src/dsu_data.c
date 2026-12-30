@@ -1,7 +1,8 @@
+/* Part of the loader (included by loader.c, not compiled alone): the bounded K40 Data disk. */
 /* Only the resident loader turns logical DSU data requests into physical
  * Block I/O on userdata. A private map survives the handoff, independent of
  * the kernel's copy and the oem dsu read/patch cursor. */
-#include "dsu_checked.h"
+#include "../shared/dsu_checked.h"
 static int starts_with(const char *s, const char *prefix);
 static struct d27_map d27_private;
 static int d27_requested, d27_part = -1;
