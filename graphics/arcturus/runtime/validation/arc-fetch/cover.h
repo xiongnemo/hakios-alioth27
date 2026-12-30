@@ -151,6 +151,78 @@ static BOOL coverCase(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib
     return !bad;
 }
 
+// Plates that are not the whole screen (metal_cover_part): twelve passes of twenty rectangles on a target of the phone's size,
+// many of them exactly on or inside one another, at edges between the pixels. Each pass is drawn twice from the same vertices:
+// once as it is, and once with six more vertices of no area behind every rectangle, which nothing may take away. Every byte
+// of the two pictures has to be the same.
+static BOOL coverPlates(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib)
+{
+    enum { W = 1080, H = 2400, Draws = 20, Passes = 12 };
+    id<MTLRenderPipelineState> plain = coverPipeline(d, lib, CoverOpaque), blend = coverPipeline(d, lib, CoverBlend);
+    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+    t.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    t.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out[2] = { [d newTextureWithDescriptor:t], [d newTextureWithDescriptor:t] };
+    id<MTLBuffer> vertices = [d newBufferWithLength:Draws * 12 * 16 options:MTLResourceStorageModeShared];
+    NSMutableData *image[2] = { [NSMutableData dataWithLength:W * H * 4], [NSMutableData dataWithLength:W * H * 4] };
+    if (!plain || !blend || !out[0] || !out[1] || !vertices.contents || !image[0] || !image[1]) return NO;
+    uint32_t seed = 650;
+    unsigned bad = 0;
+#define NEXT(n) ((seed = seed * 1664525u + 1013904223u) >> 8) % (n)
+    for (unsigned pass = 0; pass < Passes; ++pass) {
+        float (*v)[4] = vertices.contents;
+        float box[4] = { 0, 0, W, H };
+        uint32_t blended = 0;
+        for (unsigned i = 0; i < Draws; ++i) {
+            const unsigned how = NEXT(4);   // (0, 1: the last one again; 2: some of its edges moved; 3: a new one)
+            if (how == 2) for (unsigned k = 0; k < 4; ++k) { if (NEXT(2)) box[k] += ((float)(NEXT(400)) - 200) / 100; }
+            if (how == 3) {
+                box[0] = NEXT(50000) / 100.f, box[1] = NEXT(100000) / 100.f;
+                box[2] = box[0] + 50 + NEXT(50000) / 100.f, box[3] = box[1] + 50 + NEXT(120000) / 100.f;
+            }
+            if (NEXT(4) == 0) blended |= 1u << i;
+            const float l = 2 * box[0] / W - 1, r = 2 * box[2] / W - 1, a = 1 - 2 * box[1] / H, b = 1 - 2 * box[3] / H;
+            const float quad[6][4] = { { l, b, .5f, 1 }, { r, b, .5f, 1 }, { l, a, .5f, 1 }, { l, a, .5f, 1 }, { r, b, .5f, 1 }, { r, a, .5f, 1 } };
+            memcpy(v[12 * i], quad, sizeof(quad));
+            for (unsigned k = 6; k < 12; ++k) memcpy(v[12 * i + k], quad[0], 16);
+        }
+        for (unsigned whole = 0; whole < 2; ++whole) {
+            memset(image[whole].mutableBytes, 0x40, W * H * 4);
+            [out[whole] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:image[whole].bytes bytesPerRow:4 * W];
+            MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+            p.colorAttachments[0].texture = out[whole];
+            p.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            p.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+            if (!e) return NO;
+            for (unsigned i = 0; i < Draws; ++i) {
+                const float c[4] = { (i * 37 % 256) / 255.f, (i * 91 % 256) / 255.f, (pass * 53 + i) % 256 / 255.f, 1 };
+                [e setRenderPipelineState:blended >> i & 1 ? blend : plain];
+                [e setVertexBuffer:vertices offset:192 * i atIndex:0];
+                [e setFragmentBytes:c length:sizeof(c) atIndex:0];
+                [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:whole ? 12 : 6];
+            }
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
+                report("FAIL cover case=plates status=%lu code=%ld", (unsigned long)cb.status, (long)cb.error.code);
+                return NO;
+            }
+            [out[whole] getBytes:image[whole].mutableBytes bytesPerRow:4 * W fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        }
+        const uint32_t *x = image[0].bytes, *y = image[1].bytes;
+        for (unsigned i = 0; i < W * H; ++i) {
+            if (x[i] == y[i]) continue;
+            if (!bad++) report("cover first case=plates pass=%u xy=%u,%u got=%08x want=%08x", pass, i % W, i / W, x[i], y[i]);
+        }
+    }
+#undef NEXT
+    report("cover case=plates pixels=%u bad=%u", W * H * Passes, bad);
+    return !bad;
+}
+
 static int runCover(id<MTLDevice> d, id<MTLCommandQueue> q)
 {
     MTLCompileOptions *opts = [MTLCompileOptions new];
@@ -161,13 +233,17 @@ static int runCover(id<MTLDevice> d, id<MTLCommandQueue> q)
         report("FAIL cover setup=%ld", (long)err.code);
         return 1;
     }
-    const unsigned count = sizeof(coverNames) / sizeof(coverNames[0]);
+    const unsigned named = sizeof(coverNames) / sizeof(coverNames[0]), count = named + 1;
     unsigned passed = 0;
-    for (unsigned kind = 0; kind < count; ++kind) {
+    for (unsigned kind = 0; kind < named; ++kind) {
         @autoreleasepool {
             if (coverCase(d, q, lib, kind)) ++passed;
             else report("FAIL cover case=%s", coverNames[kind]);
         }
+    }
+    @autoreleasepool {
+        if (coverPlates(d, q, lib)) ++passed;
+        else report("FAIL cover case=plates");
     }
     report("%s cover cases=%u/%u", passed == count ? "PASS" : "FAIL", passed, count);
     return passed == count ? 0 : 1;

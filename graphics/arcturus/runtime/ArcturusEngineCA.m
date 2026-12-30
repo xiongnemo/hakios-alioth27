@@ -3784,7 +3784,7 @@ hm_color_fb_path(const char *arg, const char *name)
 
 static bool hm_gmem_prefix;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
-static bool hm_cover, hm_cover_probe, hm_split_probe;
+static bool hm_cover, hm_cover_part, hm_cover_probe, hm_split_probe;
 static bool hm_gmem_heavy, hm_gmem_native, hm_gmem_grid, hm_gmem_scroll, hm_gmem_single, hm_gmem_split;
 
 static void
@@ -4693,8 +4693,9 @@ hm_device_policy(uint32_t chip)
 		const char *coverArgs = !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL;
 		hm_split_probe = hm_split_probe_requested(chip, name, coverArgs);
 		hm_cover = hm_cover_requested(chip, name, args, coverArgs);
+		hm_cover_part = hm_cover_part_requested(name, args, coverArgs, hm_cover);
 		hm_cover_probe = hm_cover_probe_requested(chip, name, coverArgs, hm_cover);
-		if (hm_cover || hm_cover_probe) hm_print("frP: cover startup active=%u in %s\n", (unsigned)hm_cover, name);
+		if (hm_cover || hm_cover_probe) hm_print("frP: cover startup active=%u part=%u in %s\n", (unsigned)hm_cover, (unsigned)hm_cover_part, name);
 		hm_gmem_single = hm_gmem_single_requested(chip, name, args);
 		hm_gmem_split = hm_gmem_split_requested(chip, name, args);
 		hm_gmem_scroll = hm_gmem_scroll_requested(chip, name, args);
@@ -9616,7 +9617,7 @@ hm_touch_lat_on(void)
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on() || hm_cover_probe);
-		if (hm_cover || hm_cover_probe) arcturus_engine_cb_set_cover(_cb, hm_cover, hm_cover_probe);
+		if (hm_cover || hm_cover_probe) arcturus_engine_cb_set_cover(_cb, hm_cover_part ? 3 : hm_cover, hm_cover_probe);
 		if (hm_cost_epoch && !hm_cover_probe) {
 			unsigned window = hm_cost_window(hm_cost_epoch, hm_cost_next, hm_now_us());
 			if (window && hm_cost_next && hm_frame_map) arcturus_engine_cb_enable_window_cost(_cb, window);

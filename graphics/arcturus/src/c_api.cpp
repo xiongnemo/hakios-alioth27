@@ -1740,6 +1740,7 @@ void arcturus_engine_cb_set_cover(arcturus_engine_cb* cb, int on, int probe) {
         cb->cover = on != 0;
         cb->coverProbe = probe != 0;
         cb->cb->setCover(cb->cover);
+        cb->cb->setCoverPart((on & 2) != 0);
         // ArcFetch only wants counters, including on a deferred recorder.
         // No recorder CPU durations are reported as client timings.
         if (probe) cb->cb->enableSubmitCost();
@@ -1769,14 +1770,15 @@ void arcturus_engine_cb_log_cover(arcturus_engine_cb* cb, void (*emit)(const cha
             emit(line);
         }
         // ...and the draws looked at as their buffer was submitted (CommandBuffer::dropCovered)
-        static std::atomic<uint32_t> asked{0}, known{0}, full{0}, dropped{0}, loads{0};
+        static std::atomic<uint32_t> asked{0}, known{0}, full{0}, dropped{0}, loads{0}, plates{0}, hidden{0};
         const auto& c = cb->cb->counts();
         const auto a = asked.fetch_add(c.coverAsked, order) + c.coverAsked, k = known.fetch_add(c.coverKnown, order) + c.coverKnown;
         const auto f = full.fetch_add(c.coverFull, order) + c.coverFull, x = dropped.fetch_add(c.coverDropped, order) + c.coverDropped;
         const auto l = loads.fetch_add(c.coverLoads, order) + c.coverLoads;
+        const auto pl = plates.fetch_add(c.coverPlates, order) + c.coverPlates, h = hidden.fetch_add(c.coverHidden, order) + c.coverHidden;
         if (n == 1 || !(n % 256)) {
-            char line[152];
-            snprintf(line, sizeof(line), "frP: cover late buffers=%u asked=%u known=%u full=%u dropped=%u loads=%u!", n, a, k, f, x, l);
+            char line[192];
+            snprintf(line, sizeof(line), "frP: cover late buffers=%u asked=%u known=%u full=%u dropped=%u loads=%u plates=%u hidden=%u!", n, a, k, f, x, l, pl, h);
             emit(line);
             char reasons[400];
             size_t used = size_t(snprintf(reasons, sizeof(reasons), "frP: cover why"));
@@ -1824,9 +1826,9 @@ void arcturus_engine_cb_log_cover(arcturus_engine_cb* cb, void (*emit)(const cha
         if (p.kind != CommandBuffer::kPassDraw) continue;
         const auto& m = cost->passes[i];
         char line[160];
-        snprintf(line, sizeof(line), "frP: cover q=%u p=%zu %ux%u d=%u t=%u dead=%u load=%u known=%u!",
+        snprintf(line, sizeof(line), "frP: cover q=%u p=%zu %ux%u d=%u t=%u dead=%u hidden=%u load=%u known=%u!",
                  cb->cb->fenceNumber(), i, p.width, p.height, p.draws, p.tiles,
-                 unsigned(m.dead), unsigned(m.coverLoad), unsigned(m.known));
+                 unsigned(m.dead), unsigned(m.hidden), unsigned(m.coverLoad), unsigned(m.known));
         emit(line);
     }
 }

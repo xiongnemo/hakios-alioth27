@@ -11204,6 +11204,79 @@ TEST(memory_is_settled_when_its_writers_have_finished) {
     }
 }
 
+// (setCoverPart) a draw goes when any one later solid draw of its pass covers it, wherever it is. Nested plates of one rectangle
+// at fractional edges, a smaller one under a larger, and only those: every case that leaves a pixel of the lower one keeps it.
+TEST(cover_hides_a_plate_under_any_later_one_that_covers_it) {
+    struct Quad { float x0, y0, x1, y1; };   // (in the target's pixels)
+    enum Kind { solid, blend, many, effect };
+    struct Case { const char* name; Quad low, high; Kind lowKind, highKind; unsigned between; bool goes; };
+    const Case cases[] = {
+        {"the same rectangle, edges between the pixels", {101.4f, 203.37f, 700.6f, 900.41f}, {101.4f, 203.37f, 700.6f, 900.41f}, solid, solid, 0, true},
+        {"smaller under larger", {120, 220, 600, 800}, {101.4f, 203.37f, 700.6f, 900.41f}, solid, solid, 1, true},
+        {"a blended picture under a solid plate", {120, 220, 600, 800}, {100, 200, 700, 900}, blend, solid, 1, true},
+        {"larger under smaller", {100, 200, 700, 900}, {120, 220, 600, 800}, solid, solid, 0, false},
+        {"one column out", {99, 200, 700, 900}, {100, 200, 700, 900}, solid, solid, 0, false},
+        {"one row out", {100, 200, 700, 901}, {100, 200, 700, 900}, solid, solid, 0, false},
+        {"an edge that differs by less than a pixel and may take one more column", {100.45f, 200, 700, 900}, {100.55f, 200, 700, 900}, solid, solid, 0, false},
+        {"beside it", {10, 20, 60, 90}, {100, 200, 700, 900}, solid, solid, 0, false},
+        {"under a blended one", {120, 220, 600, 800}, {100, 200, 700, 900}, solid, blend, 0, false},
+        {"two rectangles in one draw", {120, 220, 600, 800}, {100, 200, 700, 900}, many, solid, 0, false},
+        {"something with another effect between them", {120, 220, 600, 800}, {100, 200, 700, 900}, solid, solid, 9, false},
+    };
+    const uint32_t w = 1080, h = 2400;
+    const auto put = [&](float* v, const Quad& q) {
+        const auto x = [&](float p) { return p / w * 2 - 1; };
+        const auto y = [&](float p) { return 1 - p / h * 2; };
+        const float at[6][2] = {{x(q.x0), y(q.y0)}, {x(q.x1), y(q.y0)}, {x(q.x0), y(q.y1)}, {x(q.x1), y(q.y0)}, {x(q.x1), y(q.y1)}, {x(q.x0), y(q.y1)}};
+        for (const auto& p : at) *v++ = p[0], *v++ = p[1], *v++ = 0, *v++ = 1;
+    };
+    for (const Case& c : cases) for (unsigned mode : {0u, 1u, 2u}) for (bool part : {false, true}) {
+        const bool tile = mode > 0, dual = mode == 2;
+        Rig r;
+        auto t = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        RenderPass a;
+        a.color0 = t.get();
+        a.load = LoadAction::kLoad;
+        auto cb = r.queue->commandBuffer();
+        cb->setCover(true);
+        cb->setCoverPart(part);
+        cb->setGmem(tile);
+        if (dual) cb->setGmemMinDraws(32);
+        std::string why;
+        auto data = newBuffer(*r.gpu, 8192, &why), effectData = newBuffer(*r.gpu, 4096, &why);
+        auto* v = static_cast<float*>(data->contents());
+        unsigned n = 0;
+        const auto draw = [&](const Quad& q, Kind kind) {
+            Program p = coverProgram();
+            if (kind == blend) p.blend.enabled = true, p.blend.dstRgb = 1;
+            Bindings vs, fs;
+            vs.buffers = {{data.get(), 512 * n}};
+            put(v + 128 * n, q);
+            if (kind == many) put(v + 128 * n + 24, {800, 1000, 900, 1100});
+            if (kind == effect) {
+                p.fs.k.numSsbos = p.fs.k.numIbos = 1;
+                p.ssboWrites = 2;
+                fs.buffers = {{effectData.get(), 0}};
+            }
+            CHECK(cb->draw(p, a, wholeDraw(kind == many ? 12 : 6, w, h), vs, fs));
+            n++;
+        };
+        draw(c.low, c.lowKind);
+        if (c.between) draw({110, 210, 500, 600}, c.between == 9 ? effect : blend);
+        draw(c.high, c.highKind);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        // (the blended one between them lies under the upper plate as well)
+        const unsigned expected = part && c.goes && a6xx::kChipId == 0x06050002u ? 1 + (c.between == 1) : 0;
+        if (cb->counts().coverHidden != expected) std::fprintf(stderr, "       %s, mode %u: %u hidden, %u expected\n", c.name, mode, cb->counts().coverHidden, expected);
+        CHECK_EQ(cb->counts().coverHidden, expected);
+        CHECK_EQ(cb->counts().coverDropped, 0u);
+        if (!tile || dual) CHECK_EQ(r.fake->stats().draws, n - expected);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
 // (metal_cover) a kernel's constants and a stage that only reads its device buffer leave the memory they lie in settled;
 // the slot a kernel declares, and a stage with a store, do not. Without metal_cover every one of them counts as written.
 TEST(memory_only_read_by_kernels_and_stages_stays_settled) {

@@ -801,6 +801,7 @@ void arcturus_engine_cb_set_gmem_grid(arcturus_engine_cb *cb, int on);
 unsigned arcturus_engine_cb_grid_changes(arcturus_engine_cb *cb);
 /* Try system memory for a short native pass with one fetching draw. */
 void arcturus_engine_cb_set_gmem_prefix(arcturus_engine_cb *cb, int on);
+/* ON: 1 the draws under a later one over the whole pass, 3 also a draw under any later one that covers it. */
 void arcturus_engine_cb_set_cover(arcturus_engine_cb *cb, int on, int probe);
 void arcturus_engine_cb_log_cover(arcturus_engine_cb *cb, void (*emit)(const char *));
 void arcturus_engine_cb_set_gmem_split(arcturus_engine_cb *cb, int on);

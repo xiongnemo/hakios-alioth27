@@ -4972,6 +4972,16 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 open_->covers.emplace_back(open_->draws, g);
             }
         }
+        // (a pass smaller than half a million pixels gains less than it costs; and as above nothing after a draw with an
+        // effect beyond colour zero, which might have seen what is to go)
+        if (coverPart_ && !open_->coverUnsafe && !open_->dead && open_->plates.size() < kMaxPlates && !d.indirect &&
+            uint64_t(pass.color0->width()) * pass.color0->height() >= 1u << 19) {
+            cover::probing = true;
+            CoverGeometry g;
+            if (cover::describe(program, pass, d, *vsb, uses_, true, &g))
+                open_->plates.push_back({open_->draws, cover::opaque(program, pass, *vsb, *fsb), d.vertexCount == 6, g});
+            cover::probing = false;
+        }
     }
     if (open_->gmem) {
         if (open_->canRefit) {
@@ -5716,8 +5726,9 @@ bool CommandBuffer::park(const RenderPass& pass, const Program& program, const D
 
 // (dropCovered) the open pass's draws in WORDS from AT on, as they are about to go into IB, or into STREAM_ from BASE on
 CommandBuffer::LateCover* CommandBuffer::noteCovers(const pm4::Stream& words, size_t at, uint32_t* ib, size_t base) {
-    LateCover late{ib, {}, std::move(open_->covers), open_->tuneIdx, {}};
+    LateCover late{ib, {}, std::move(open_->covers), std::move(open_->plates), open_->tuneIdx, {}};
     open_->covers.clear();
+    open_->plates.clear();
     if (open_->dead != 0 || !cover::gather(words, at, open_->draws, late.packets)) return nullptr;
     for (pm4::Packet& p : late.packets) p.at += base;
     late_.push_back(std::move(late));
@@ -5747,6 +5758,31 @@ void CommandBuffer::noteShape(const Program& program, const RenderPass& pass, co
     cost_->shapes.push_back(s);
 }
 
+// (setCoverPart) the packets of the draws that a later one of the same pass covers, from draw GONE on (the ones before are out
+// already). What lies between the two may have read the lower one's pixels, but only the pixel it writes itself, and the upper
+// one writes that again: noted only while every draw so far does nothing but colour zero (coverUnsafe).
+std::vector<pm4::Packet> CommandBuffer::hidePlates(const std::vector<Plate>& plates, uint32_t gone, const std::vector<pm4::Packet>& packets) const {
+    struct Read { const Plate* plate; cover::Footprint at; };
+    std::vector<Read> seen;
+    std::vector<pm4::Packet> out;
+    seen.reserve(plates.size());
+    cover::probing = true;
+    for (const Plate& p : plates) {
+        Read r{&p, {}};
+        if (p.draw >= gone && p.draw < packets.size() && !cover::unsettled(p.from) && cover::measure(p.from, &r.at).known) seen.push_back(r);
+    }
+    cover::probing = false;
+    for (size_t i = 0; i < seen.size(); ++i) {
+        if (!seen[i].plate->one) continue;
+        for (size_t k = seen.size(); --k > i;) {
+            if (!seen[k].plate->solid || !cover::hides(seen[k].at, seen[k].plate->from.clip, seen[i].at, seen[i].plate->from.clip)) continue;
+            out.push_back(packets[seen[i].plate->draw]);
+            break;
+        }
+    }
+    return out;
+}
+
 void CommandBuffer::dropCovered() {
     for (size_t i = 0; cost_ && i < cost_->shapes.size(); ++i) {
         SubmitCost::Shape& s = cost_->shapes[i];
@@ -5766,6 +5802,8 @@ void CommandBuffer::dropCovered() {
         s.from = {};
     }
     for (LateCover& late : late_) {
+        uint32_t gone = 0;
+        const std::vector<pm4::Packet> all = late.plates.size() > 1 ? late.packets : std::vector<pm4::Packet>{};
         for (size_t k = late.covers.size(); k-- > 0;) {
             const auto& [draws, g] = late.covers[k];
             if (cover::unsettled(g)) {
@@ -5800,8 +5838,19 @@ void CommandBuffer::dropCovered() {
             }
             counts_.coverDropped += draws;
             if (cost_ && late.pass < kMaxProfiled) cost_->passes[late.pass].dead = draws;
+            gone = draws;
             break;   // (the last such draw covers the ones before it too)
         }
+        if (all.empty()) continue;
+        const std::vector<pm4::Packet> hidden = hidePlates(late.plates, gone, all);
+        if (late.ib != nullptr) {
+            for (const pm4::Packet& p : hidden) late.ib[p.at] = pm4::type7(pm4::kNop, p.count);
+        } else {
+            stream_.omitPackets(hidden);
+        }
+        counts_.coverPlates += uint32_t(late.plates.size());
+        counts_.coverHidden += uint32_t(hidden.size());
+        if (cost_ && late.pass < kMaxProfiled) cost_->passes[late.pass].hidden = uint32_t(hidden.size());
     }
     late_.clear();
 }
@@ -5866,7 +5915,7 @@ void CommandBuffer::closePass(bool flushCache) {
         queue_.noteTouched(open_->kind, open_->ordinal, open_->written | open_->read | open_->clears | open_->missed);
         if (open_->read != 0) queue_.noteRead(open_->kind, open_->ordinal, open_->read);
     }
-    if (!open_->covers.empty() && !open_->gmem && !open_->dual) noteCovers(stream_, open_->coverBegin, nullptr, 0);
+    if (open_->wantsLate() && !open_->gmem && !open_->dual) noteCovers(stream_, open_->coverBegin, nullptr, 0);
     const uint32_t effMinClose = (open_->pass.color0 != nullptr && open_->pass.color0->width() >= 512 &&
                                   open_->pass.color0->height() >= 512 && !(gmemOff_ & kGmemAlwaysDual))
                                      ? (open_->plan.tiles() <= 16 ? std::min(gmemMinDraws_, 10u)
@@ -5890,7 +5939,7 @@ void CommandBuffer::closePass(bool flushCache) {
         } else {
             appendStream(stream_, open_->sysStream);
             // (counted back from the end: appendStream puts a word of its own first)
-            if (!open_->covers.empty()) noteCovers(open_->sysStream, open_->coverSys, nullptr, stream_.size() - open_->sysStream.size());
+            if (open_->wantsLate()) noteCovers(open_->sysStream, open_->coverSys, nullptr, stream_.size() - open_->sysStream.size());
             open_->gmem = false;
             if (direct) {
                 if (cost_ && open_->tuneIdx < kMaxProfiled) cost_->passes[open_->tuneIdx].singleChanged = true;
@@ -5975,7 +6024,7 @@ void CommandBuffer::closePass(bool flushCache) {
             return;
         }
         std::memcpy(ib.contents(), w.data(), 4 * w.size());
-        LateCover* late = open_->covers.empty() ? nullptr :
+        LateCover* late = !open_->wantsLate() ? nullptr :
             noteCovers(open_->bodies, 0, reinterpret_cast<uint32_t*>(ib.contents()), 0);
         // Decide after attachment sharing and clipping. An early decision
         // could increase a one-target pass from ten bins to twelve. The
