@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "glass_reference.h"
+#include "fixed_reference.h"
 #include <assert.h>
 #include <stdio.h>
 
@@ -53,8 +54,56 @@ static void checkPair(enum glassKind kind)
            kind == GlassEdge ? "edge" : "lens", zero, partial, GlassPixels-zero-partial, d.worst);
 }
 
+static void checkFixed(void)
+{
+    unsigned total = 0, tag = 0;
+    for (unsigned round = 0; round <= FixedRounds; ++round) {
+        unsigned mask = 0;
+        for (unsigned step = 0; step < 2*FixedCounts; ++step) {
+            struct fixedTrial t = fixedTrialAt(round, step);
+            unsigned target = fixedCounts[t.index]-1;
+            assert(t.tag == ++tag && t.tag + 128 <= 255);
+            assert(t.index == (round%2 ? 3-step/2 : step/2));
+            assert(t.draw == (round+step)%2 && target < FixedMax);
+            mask |= 1u << (t.index*2+t.draw);
+            total += target+1;
+            for (unsigned i = 0; i <= target; ++i) {
+                for (unsigned inside = 0; inside < 2; ++inside) {
+                    float c[4];
+                    fixedColour(i, t.tag, inside, c);
+                    // Metal returns half through fl_half. The UNORM8
+                    // conversion must survive half rounding on the quad.
+                    for (unsigned ch = 0; ch < 4; ++ch) {
+                        float f = inside ? (float)(_Float16)c[ch] : c[ch];
+                        assert((unsigned)(255.f*f+.5f) == (ch == 3 ? 255 : (ch == 1 ? t.tag : i+1) + inside*128));
+                    }
+                }
+            }
+        }
+        assert(mask == 255);
+    }
+    assert(total == 1050);
+    unsigned char image[4*64*64];
+    struct fixedTrial draw = fixedTrialAt(1, 0);
+    assert(draw.draw == 1 && draw.index == 3 && draw.tag == 9);
+    for (unsigned i = 0; i < 64*64; ++i) memcpy(image+4*i, (unsigned char[]){44, 9, 44, 255}, 4);
+    assert(fixedBad(image, 64, 43, draw) == 32*32);
+    for (unsigned y = 16; y < 48; ++y) for (unsigned x = 16; x < 48; ++x)
+        memcpy(image+4*(y*64+x), (unsigned char[]){172, 137, 172, 255}, 4);
+    assert(!fixedBad(image, 64, 43, draw));
+    assert(fixedBad(image, 64, 42, draw) == 4096);
+    assert(fixedBad(image, 64, 43, fixedTrialAt(1, 1)) == 4096);
+    image[sizeof(image)-1] = 0;
+    assert(fixedBad(image, 64, 43, draw) == 1);
+    struct fixedFit fit = fixedFitTime((double[]){5.25, 21, 52.5, 102});
+    assert(fit.slope == 2.25 && fit.base == 3.);
+    assert(fixedMedian((double[]){8., 3., -4., 30., 1., 5.}) == 4.);
+    puts("fixed reference PASS");
+}
+
 int main(void)
 {
+    checkFixed();
     glassBackdrop(backdrop);
     assert(glassSample(backdrop, 0., 0., 0) == 212./255.);
     assert(glassSample(backdrop, .25, .25, 0) == 211.25/255.);
