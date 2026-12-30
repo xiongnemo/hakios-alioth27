@@ -277,12 +277,79 @@ phone_child(Class phone, const char *name)
 	return Nil;
 }
 
+struct native_screen {
+	CGRect bounds;
+	double scale, native;
+	int valid, embedded;
+};
+
+static struct native_screen
+read_screen(id screen)
+{
+	SEL embed = sel_registerName("_isEmbeddedScreen"), bounds = sel_registerName("_nativeDisplayBounds");
+	SEL scale = sel_registerName("_scale"), native = sel_registerName("_nativeScale");
+	struct native_screen d = {0};
+	d.valid = (has_signature(screen, embed, "B16@0:8") || has_signature(screen, embed, "c16@0:8")) &&
+	    has_signature(screen, bounds, "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8") &&
+	    has_signature(screen, scale, "d16@0:8") && has_signature(screen, native, "d16@0:8");
+	d.embedded = d.valid && ((BOOL (*)(id, SEL))objc_msgSend)(screen, embed);
+	if (d.embedded) {
+		d.bounds = ((CGRect (*)(id, SEL))objc_msgSend)(screen, bounds);
+		d.scale = ((double (*)(id, SEL))objc_msgSend)(screen, scale);
+		d.native = ((double (*)(id, SEL))objc_msgSend)(screen, native);
+	}
+	return d;
+}
+
+/* 24B119 FixedSplit applies this metric to the compact trailing constraint.
+ * Its class offset is also used for expanded leading geometry: leave that
+ * alone. Add only the inherited instance getter to our selected subclass.
+ * The compact constraints are built once, before later mode/rotation changes. */
+static void
+install_trailing(Class wide, double points)
+{
+	SEL sel = sel_registerName("trailingCenteringEdgeInset");
+	SEL reference = sel_registerName("referenceScreenScale");
+	SEL bar = sel_registerName("statusBar"), target = sel_registerName("_effectiveTargetScreen");
+	Method inherited = class_getInstanceMethod(wide, sel);
+	if (!inherited || inherited != class_getInstanceMethod(class_getSuperclass(wide), sel) ||
+	    !has_signature((id)wide, reference, "d16@0:8")) return;
+	const char *types = method_getTypeEncoding(inherited);
+	if (!types || strcmp(types, "d16@0:8")) return;
+	double ref = ((double (*)(id, SEL))objc_msgSend)((id)wide, reference);
+	double (*original)(id, SEL) = (double (*)(id, SEL))method_getImplementation(inherited);
+	__block unsigned logged = 0;
+	double (^metric)(id) = ^double(id self) {
+		double base = original(self, sel);
+		if (object_getClass(self) != wide || !has_signature(self, bar, "@16@0:8")) return base;
+		id (*obj)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+		id status = obj(self, bar);
+		if (!has_signature(status, target, "@16@0:8")) return base;
+		struct native_screen d = read_screen(obj(status, target));
+		enum statusbar_layout layout = statusbar_layout(1, d.embedded, 0,
+		    d.bounds.size.width, d.bounds.size.height, d.scale, d.native);
+		double delta = statusbar_trailing_delta(layout, points, ref);
+		if (!delta) return base;
+		if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) {
+			int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+			if (fd >= 0) {
+				dprintf(fd, "status-native: %s[%d] trailing=%s shift_pt=%.3f shift_px=%.1f ref=%.2f edge=%.3f->%.3f\n",
+				    getprogname(), getpid(), class_getName(wide), points, delta * ref, ref, base, base + delta);
+				close(fd);
+			}
+		}
+		return base + delta;
+	};
+	IMP hook = imp_implementationWithBlock((id)(void *)metric);
+	if (hook && !class_addMethod(wide, sel, hook, types)) imp_removeBlock(hook);
+}
+
 /* 24B119 normally finds a split provider by native width AND scaled cutout.
  * Our N104 cutout can miss every class at 3x. Observe the phone's result here,
  * before the outer chooser replaces nil with its network/battery-only fallback.
  * Never replace a successful match, including any DynamicSplit variant. */
 static int
-hook_phone(int mode, const char *name, const char *wide, const char *regular)
+hook_phone(int mode, double trailing, const char *name, const char *wide, const char *regular)
 {
 	Class phone = objc_getClass(name);
 	SEL sel = sel_registerName("visualProviderSubclassForScreen:visualProviderInfo:");
@@ -296,26 +363,20 @@ hook_phone(int mode, const char *name, const char *wide, const char *regular)
 	Class (^choose)(id, id, id) = ^Class(id self, id screen, id info) {
 		Class prior = original(self, sel, screen, info);
 		if ((Class)self != phone || !screen) return prior;
-		SEL embed = sel_registerName("_isEmbeddedScreen"), bounds = sel_registerName("_nativeDisplayBounds");
-		SEL scale = sel_registerName("_scale"), native = sel_registerName("_nativeScale");
-		SEL area = sel_registerName("_exclusionArea"), rect = sel_registerName("rect");
-		const char *rect_type = "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
-		int valid = (has_signature(screen, embed, "B16@0:8") || has_signature(screen, embed, "c16@0:8")) &&
-		    has_signature(screen, bounds, rect_type) && has_signature(screen, scale, "d16@0:8") &&
-		    has_signature(screen, native, "d16@0:8");
-		int embedded = valid && ((BOOL (*)(id, SEL))objc_msgSend)(screen, embed);
-		CGRect box = {0}, cut = {0};
-		double s = 0, n = 0;
+		struct native_screen d = read_screen(screen);
+		int valid = d.valid, embedded = d.embedded;
+		CGRect box = d.bounds, cut = {0};
+		double s = d.scale, n = d.native;
 		if (embedded) {
-			box = ((CGRect (*)(id, SEL))objc_msgSend)(screen, bounds);
-			s = ((double (*)(id, SEL))objc_msgSend)(screen, scale);
-			n = ((double (*)(id, SEL))objc_msgSend)(screen, native);
+			SEL area = sel_registerName("_exclusionArea"), rect = sel_registerName("rect");
+			const char *rect_type = "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
 			id a = has_signature(screen, area, "@16@0:8") ? ((id (*)(id, SEL))objc_msgSend)(screen, area) : nil;
 			if (has_signature(a, rect, rect_type)) cut = ((CGRect (*)(id, SEL))objc_msgSend)(a, rect);
 		}
 		enum statusbar_layout pick = statusbar_layout(mode, embedded, prior != Nil, box.size.width, box.size.height, s, n);
 		Class result = (pick == SPLIT_1080_WIDE && p1080) ? p1080 :
 		    (pick == SPLIT_1125 && p1125) ? p1125 : prior;
+		if (pick == SPLIT_1080_WIDE && p1080 && trailing > 0) install_trailing(p1080, trailing);
 		unsigned flag = !valid ? 1 : !embedded ? 2 : prior ? 4 : result ? 8 : 16;
 		if (!(__atomic_fetch_or(&logged, flag, __ATOMIC_RELAXED) & flag)) {
 			int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
@@ -437,9 +498,10 @@ native_layout_init(void)
 	}
 	int mode = statusbar_mode(args);
 	if (!mode) return;
-	int stui = hook_phone(mode, "STUIStatusBarVisualProvider_Phone",
+	double trailing = statusbar_trailing(args);
+	int stui = hook_phone(mode, trailing, "STUIStatusBarVisualProvider_Phone",
 	    "STUIStatusBarVisualProvider_Split1080_Wide", "STUIStatusBarVisualProvider_Split1125");
-	int ui = hook_phone(mode, "_UIStatusBarVisualProvider_Phone",
+	int ui = hook_phone(mode, trailing, "_UIStatusBarVisualProvider_Phone",
 	    "_UIStatusBarVisualProvider_Split1080_Wide", "_UIStatusBarVisualProvider_Split1125");
 	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (fd >= 0) {
