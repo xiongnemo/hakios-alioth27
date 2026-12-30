@@ -18,6 +18,7 @@
 #include <IOSurface/IOSurfaceRef.h>
 #include <stdlib.h>
 #include <sys/sysctl.h>
+#include "camera_live.h"
 
 #define PRIMARY_RECT "primaryCaptureRectModificationEnabled"
 
@@ -167,7 +168,11 @@ preview_sink_render(id self, SEL selector, void *sample_buffer, id input)
 	if (tell && sample_buffer != NULL) {
 		preview_picture(sample_buffer, frame);
 	}
-	was_sink_render(self, selector, sample_buffer, input);
+	if (graph_observe && hakios_camera_single_live()) {
+		live_render(self, selector, sample_buffer, input, was_sink_render);
+	} else {
+		was_sink_render(self, selector, sample_buffer, input);
+	}
 	if (tell) {
 		preview_numbers(self, frame);
 	}
@@ -245,5 +250,9 @@ preview_hooks(void)
 	if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)preview_sink_render, &was)) {
 		was_sink_render = (preview_render_fn)was;
 	}
+#ifdef __OBJC__
+	if (have_args && preview_boot_word(args, "cam_graph_trace=1"))
+		live_install(was_sink_render != NULL);
+#endif
 }
 #endif

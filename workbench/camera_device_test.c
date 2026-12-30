@@ -1060,6 +1060,7 @@ replace(const char *cls, const char *method, const char *types, IMP hook, IMP *s
 #undef say
 #define say graph_test_log
 #include "../components/camera/src/camera_graph.h"
+#include "../components/camera/src/camera_live.h"
 #undef say
 
 static void
@@ -1413,12 +1414,62 @@ scenario_floats_from_the_graph(void)
 	device_end();
 }
 
+/* The second sink never announces a live format. Stop must not be
+ * necessary for real PrimaryScaler buffers to pass our tracing shim. */
+static unsigned observed, at_sink;
+static bool still_active;
+static void watch_graph(id g) { if (g) observed++; }
+static void receive_preview(id node, SEL sel, void *picture, id input)
+{
+	(void)sel;
+	int locked = pthread_mutex_trylock(&live_lock);
+	CHECK(locked == 0, "observer has released its lock before calling the real sink");
+	if (!locked) pthread_mutex_unlock(&live_lock);
+	CHECK(node == stream_back && input == stream_back && picture && !still_active, "only the preview is live");
+	at_sink++;
+}
+static void primary_given(void *block, CVPixelBufferRef pb, CMTime time)
+{
+	picture_given(block, pb, time);
+	live_source_result(0);
+	live_render(stream_back, NULL, pb, stream_back, receive_preview);
+}
+
+static void
+scenario_live_preview(void)
+{
+	size_t bytes = HAKIOS_CAMERA_RAW + HAKIOS_CAMERA_PAGE;
+	void *p = mmap(NULL, bytes, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	CHECK(p != MAP_FAILED, "a read-only test frame");
+	if (p == MAP_FAILED) return;
+	raw_address = ((uintptr_t)p + HAKIOS_CAMERA_PAGE - 1) & ~(uintptr_t)(HAKIOS_CAMERA_PAGE - 1);
+	kernel.fault_after = 4;
+	device_make();
+	handler_block.invoke = primary_given;
+	preview_configure(stream_back);
+	graph_hooks();
+	CHECK(graph_start(stream_back, NULL, NULL) && !observed, "off by default");
+	graph_observe = watch_graph;
+	CHECK(graph_start(stream_back, NULL, NULL) && observed == 1, "armed before stream start");
+	CHECK(stream_start(stream_back) == 0, "live with the StillImage port present and idle");
+	CHECK(wait_for(worker_ended, 20000), "three leased frames and the simulated fault");
+	CHECK(at_sink == 3 && !stream_of(stream_back)->stills_given && !finished, "preview before graph completion");
+	CHECK(stream_stop(stream_back) == 0 && returned == 3 && !loan_token, "all leases returned");
+	live_source_result(-99);
+	CHECK(live_counts.calls == 4 && live_counts.errors == 1 && live_counts.last == -99 &&
+	    live_counts.sink == 3, "source errors are distinct from renders");
+	device_end();
+	CHECK(!outstanding, "observation kept no pictures");
+	munmap(p, bytes);
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
 	{ "frames", scenario_frames },
 	{ "imx582", scenario_imx582 },
+	{ "live_preview", scenario_live_preview },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },

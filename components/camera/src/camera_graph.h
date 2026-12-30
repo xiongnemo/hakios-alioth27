@@ -33,6 +33,7 @@ install_plain_source(bool requested, bool sink_disabled)
 }
 
 typedef id (*graph_getter)(id, SEL);
+static void (*graph_observe)(id);
 static IMP was_connect, was_commit, was_start, was_finished;
 
 #define CAMERA_SESSION_CLASS "FigCaptureSessionParsedConfiguration"
@@ -93,6 +94,7 @@ graph_commit(id graph, SEL cmd, int64_t number, id *error)
 static bool
 graph_start(id graph, SEL cmd, id *error)
 {
+	if (graph_observe && hakios_camera_single_live()) graph_observe(graph);
 	bool ok = ((bool (*)(id, SEL, id *))was_start)(graph, cmd, error);
 	if (!ok && hakios_camera_single_live())
 		say("hakios: cameracaptured: IMX582 graph start failed\n");
