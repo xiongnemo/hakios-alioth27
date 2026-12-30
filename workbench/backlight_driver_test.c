@@ -1215,6 +1215,27 @@ automatic_from_boot_arg(void)
 	CHECK(get("auto") == 1 && logged(", automatic"), "auto %u: %s", get("auto"), log_text);
 }
 
+/* bl_auto=1 in a dark room: dim from the start and not one brighter command before the light sensor speaks, then its level */
+static void
+automatic_waits_for_the_light(void)
+{
+	phone("alioth", false);
+	boot_args = "backlight=2 bl_auto=1 bl_tick=8";
+	hakios_backlight_init();
+	settle();
+	const uint32_t dim = bl_level_to_raw(BL_LEVEL_UNSEEN, 1, 2047), office = bl_level_to_raw(530, 1, 2047);
+	usleep(300000);
+	for (unsigned i = 0; i < m.sent_n; i++) CHECK(m.sent[i] <= dim, "command %u: %u over %u before any light", i, m.sent[i], dim);
+	CHECK(m.sent_n && last_sent() == dim, "at the start %u, not %u", last_sent(), dim);
+	hakios_als_report(0, "test");
+	const uint32_t night = bl_level_to_raw(60, 1, 2047);   /* (the last step may stop one short) */
+	WAIT_FOR(last_sent() <= night + 1, 3000);
+	CHECK(last_sent() <= night + 1, "a dark room: %u, not %u", last_sent(), night);
+	hakios_als_report(300000, "test");
+	WAIT_FOR(last_sent() + 3 >= office, 3000);
+	CHECK(last_sent() + 3 >= office && last_sent() <= office, "an office: %u, not %u", last_sent(), office);
+}
+
 /* the soft backend on a board whose DCS profile has a level to restore: nothing is sent at the run's end */
 static void
 soft_quiesce(void)
@@ -1249,6 +1270,7 @@ main(int argc, char **argv)
 		{ "backend_from_boot_arg", backend_from_boot_arg }, { "incomplete_profile", incomplete_profile }, { "no_controller", no_controller },
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },
+		{ "automatic_waits_for_the_light", automatic_waits_for_the_light },
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
 	};
 

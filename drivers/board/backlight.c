@@ -49,8 +49,8 @@
  *   bl_min= bl_max=    the panel's numbers for the lowest and the highest brightness
  *   bl_bytes=1|2       how many bytes the panel's 0x51 takes; bl_le=1: least significant first
  *   bl_lp=0|1          the command at the DSI's high speed or in its low power mode
- *   bl_level=N         the level at boot (default 600)
- *   bl_auto=1          automatic brightness from the start
+ *   bl_level=N         the level at boot (default 600; 130 with bl_auto=1)
+ *   bl_auto=1          automatic brightness from the start: bl_level= is held until the light sensor's first reading
  *   bl_tick=N          milliseconds between two steps of the light on its way, 8 to 50 (default 50: 20 steps a
  *                      second, which the eye sees as steps; 16 is one a frame at 60 Hz)
  *   bl_trace=1         log every level the panel was brought to, with the number it was given
@@ -208,6 +208,7 @@ static volatile uint32_t power = 1;             /* the display: 0 off, 1 on, 2 d
 static volatile uint32_t thermal_cap = BL_LEVEL_MAX;    /* the most the panel may show while the phone is hot */
 static volatile int32_t auto_offset;            /* the user's move of the curve */
 static volatile uint32_t ambient_mlx = 300000;  /* the light around, thousandths of a lux (an office until told) */
+static volatile int ambient_seen;               /* a sensor, or the sysctl, has told */
 static const char *ambient_source = "virtual";
 static volatile uint32_t shown_level;           /* on the panel now, 0 to 1000 */
 static volatile uint32_t shown_raw;
@@ -728,7 +729,7 @@ rehearse_thread(__unused void *argument, __unused wait_result_t result)
 	else
 		thread_block(THREAD_CONTINUE_NULL);
 
-	uint32_t level = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
+	uint32_t level = bl_wanted(automatic, ambient_seen, user_level, ambient_mlx, auto_offset);
 	uint32_t cap = thermal_cap;
 	if (level > cap) level = cap;
 	uint32_t dim = bl_level_to_raw(level > BL_DIMMED_MAX ? BL_DIMMED_MAX : level, profile.raw_min, profile.raw_max);
@@ -748,7 +749,7 @@ static void
 bl_thread(__unused void *argument, __unused wait_result_t result)
 {
 	uint32_t now = user_level << 10;        /* in 1024ths of a level */
-	uint32_t reference_mlx = ambient_mlx, target = automatic ? bl_auto_target(ambient_mlx, auto_offset) : user_level;
+	uint32_t reference_mlx = ambient_mlx, target = bl_wanted(automatic, ambient_seen, user_level, ambient_mlx, auto_offset);
 	bool dark = false;
 	bool behind = !apply(user_level);       /* the panel not told what `now' is: to be tried again */
 	uint32_t told = UINT32_MAX;             /* (bl_trace) the level last logged */
@@ -760,7 +761,7 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		 * and the next turn sees it).
 		 */
 		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
-		bool by_hand = automatic == 0;
+		bool by_hand = automatic == 0 || !ambient_seen;
 
 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
 		if (on == 0) {
@@ -869,6 +870,7 @@ hakios_als_report(uint32_t millilux, const char *source)
 {
 	ambient_mlx = millilux;
 	ambient_source = source;
+	ambient_seen = 1;
 	if (automatic) {
 		bl_poke();
 	}
@@ -892,7 +894,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	if (arg1 == &user_level) {
 		value = value > BL_LEVEL_MAX ? BL_LEVEL_MAX : value;
 		user_level = value;
-		if (automatic) {
+		if (automatic && ambient_seen) {
 			/* by hand while automatic: the curve moves by the difference */
 			auto_offset = (int32_t)value - (int32_t)bl_auto_level(ambient_mlx);
 		}
@@ -911,6 +913,7 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
+		ambient_seen = 1;
 	}
 	bl_poke();
 	return 0;
@@ -956,11 +959,14 @@ hakios_backlight_init(void)
 	uint32_t value;
 
 	bl_choose();
-	if (PE_parse_boot_argn("bl_level", &value, sizeof(value))) {
-		user_level = value > BL_LEVEL_MAX ? BL_LEVEL_MAX : value;
-	}
 	if (PE_parse_boot_argn("bl_auto", &value, sizeof(value))) {
 		automatic = value != 0;
+		if (automatic) {
+			user_level = BL_LEVEL_UNSEEN;
+		}
+	}
+	if (PE_parse_boot_argn("bl_level", &value, sizeof(value))) {
+		user_level = value > BL_LEVEL_MAX ? BL_LEVEL_MAX : value;
 	}
 	PE_parse_boot_argn("bl_trace", &trace, sizeof(trace));
 	if (PE_parse_boot_argn("bl_tick", &value, sizeof(value))) {

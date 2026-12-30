@@ -110,6 +110,10 @@ test_lux(void)
 	CHECK(bl_auto_target(300000, 200) == 730, "%u", bl_auto_target(300000, 200));
 	CHECK(bl_auto_target(300000, -900) == 0, "%u", bl_auto_target(300000, -900));
 	CHECK(bl_auto_target(100000000, 300) == 1000, "%u", bl_auto_target(100000000, 300));
+	/* until a light sensor has spoken the slider's level holds, whatever the light is taken for */
+	CHECK(bl_wanted(1, 0, BL_LEVEL_UNSEEN, 300000, 0) == 130 && bl_wanted(1, 0, 60, 30000000, 400) == 60, "held");
+	CHECK(bl_wanted(1, 1, 60, 300000, 0) == bl_auto_target(300000, 0) && bl_wanted(1, 1, 700, 0, 0) == 60, "told");
+	CHECK(bl_wanted(0, 1, 700, 0, 0) == 700 && bl_wanted(0, 0, 700, 0, 0) == 700, "by hand");
 	/* hysteresis: 10% no, 50% yes, either way */
 	CHECK(!bl_lux_moved(110000, 100000), "10%% is a flicker");
 	CHECK(bl_lux_moved(150000, 100000), "50%% up is a change");

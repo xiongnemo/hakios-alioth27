@@ -138,6 +138,10 @@ bl_auto_level(uint32_t millilux)
 	return bl_auto_curve[BL_AUTO_POINTS - 1].level;
 }
 
+/* The level at boot when the brightness is automatic and no bl_level= is given: what two lux ask for. The light sensor
+ * speaks half a minute after the start, and a bright panel in a dark room until then is worse than a dim one by day. */
+#define BL_LEVEL_UNSEEN         130
+
 /* the curve moved by the user's own preference (the slider moved while the brightness is automatic) */
 static inline uint32_t
 bl_auto_target(uint32_t millilux, int32_t offset)
@@ -145,6 +149,13 @@ bl_auto_target(uint32_t millilux, int32_t offset)
 	int32_t level = (int32_t)bl_auto_level(millilux) + offset;
 
 	return level < 0 ? 0 : level > BL_LEVEL_MAX ? BL_LEVEL_MAX : (uint32_t)level;
+}
+
+/* What the light should be: the slider's level by hand, and also while no light sensor has said anything yet. */
+static inline uint32_t
+bl_wanted(int automatic, int light_seen, uint32_t slider, uint32_t millilux, int32_t offset)
+{
+	return automatic && light_seen ? bl_auto_target(millilux, offset) : slider;
 }
 
 /*

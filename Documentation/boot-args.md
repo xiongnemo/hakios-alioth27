@@ -72,13 +72,13 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `alioth_panel` | alioth_panel=120: the panel's timing goes through the same FIFO (board/alioth_panel.h), which wants the length register as the firmware left it; and at the run's end nobody is left to give the lock back |
 | `backlight` | backlight=1 the profile's backend, read only: the DSI controller's version and state logged |
-| `bl_auto` | bl_auto=1 automatic brightness from the start |
+| `bl_auto` | bl_auto=1 automatic brightness from the start: bl_level= is held until the light sensor's first reading |
 | `bl_backend` | bl_backend=dcs\|soft\|none |
 | `bl_bytes` | bl_bytes=1\|2 how many bytes the panel's 0x51 takes; bl_le=1: least significant first |
 | `bl_dsi` | bl_dsi=ADDRESS the DSI controller's registers (physical) |
 | `bl_floor` | bl_floor=N backend soft: what is kept of a pixel at level 0, of 256 (default 24) |
 | `bl_le` | bl_bytes=1\|2 how many bytes the panel's 0x51 takes; bl_le=1: least significant first |
-| `bl_level` | bl_level=N the level at boot (default 600) |
+| `bl_level` | bl_auto=1 automatic brightness from the start: bl_level= is held until the light sensor's first reading |
 | `bl_lp` | bl_lp=0\|1 the command at the DSI's high speed or in its low power mode |
 | `bl_max` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |
 | `bl_min` | bl_min= bl_max= the panel's numbers for the lowest and the highest brightness |
