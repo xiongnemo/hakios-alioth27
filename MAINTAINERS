@@ -510,8 +510,11 @@ F:	drivers/iokit/MiniFairPlay.cpp
 T:	workbench/minicrypto_test.c
 
 STORAGE
+F:	drivers/board/dsu_map.h
 F:	drivers/board/ufs.c
+F:	drivers/board/dsu_map.h
 F:	drivers/board/ufshc.c
+F:	drivers/board/dsu_map.h
 F:	drivers/board/ufshc.h
 F:	drivers/board/virtio_blk.c
 F:	drivers/iokit/BoardMedia.cpp
