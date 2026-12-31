@@ -1658,6 +1658,13 @@ void arcturus_engine_set_stream_dump(void (*emit)(const char*)) { streamDump = e
 void arcturus_engine_set_frag_coord(int on) { render::fragCoordAlone = on != 0; }
 void arcturus_engine_set_mrt_count(int on) { render::mrtWritten = on != 0; }
 void arcturus_engine_set_tile_quiet(int on) { render::tileQuiet = on != 0; }
+void arcturus_engine_cb_small_clear(arcturus_engine_cb* cb, unsigned* alone, unsigned* heads) {
+    syncOne(cb);
+    const auto& c = cb->cb->counts();
+    *alone = c.smallClears;
+    *heads = c.smallHeads;
+}
+void arcturus_engine_set_small_clear(int on) { render::smallClear3D = on != 0; }
 void arcturus_engine_set_pass_trim(int on) { render::trimPassZ = on != 0; }
 void arcturus_engine_set_fs_waves(unsigned which) { render::narrowWaves = which; }
 void arcturus_engine_set_tile_waits(int on) { render::tileWaits = on != 0; }

@@ -239,7 +239,7 @@ public:
     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
-    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0;
+    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0, smallClears = 0, smallHeads = 0;
                     // Last tiled pass, for the single-pass device pixel check.
                     uint32_t splitProposed = 0, splitLast = 0, splitAt = 0, splitFirst = 0, splitRest = 0;
                     uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0, coverLoads = 0, coverPlates = 0, coverHidden = 0; };   // rectangles examined, known, full, draws and load events omitted
@@ -835,6 +835,7 @@ private:
         // their area together (frP: att)
         Span spans[2][2];
         uint32_t wide[4] = {~0u, ~0u, 0, 0};
+        bool solidHead = false;  // direct 3D clear, still in the CCU
         bool coverUnsafe = false, overwrite = false;
         std::vector<std::pair<uint32_t, CoverGeometry>> covers;   // opaque draws whose rectangle is to be read at the submit
         std::vector<Plate> plates;
@@ -995,6 +996,7 @@ private:
         uint64_t gpuAddress() const { return buffer->gpuAddress() + offset; }
         uint8_t* contents() const { return static_cast<uint8_t*>(buffer->contents()) + offset; }
     };
+    bool smallClearHead(pm4::Stream&, const RenderPass&, const Piece&, const render::Options&, bool trimZ);
     bool piece(uint64_t bytes, Piece* out, std::string* why, bool zero = true);
     std::shared_ptr<Buffer> slab_;
     // ...and the draw-state groups' own (appendGrouped): small and many, kept apart from the tables and uploads so that

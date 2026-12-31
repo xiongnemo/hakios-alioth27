@@ -581,6 +581,7 @@ inline bool tileQuiet = false;
 // Before the first command buffer only. Suppress the two redundant Z events at
 // the quick start of the second of two small colour-only sysmem passes.
 inline bool trimPassZ = false;
+inline bool smallClear3D = false;
 // arcturus_engine_set_fs_waves(N): fragment stages in waves of 64 though their registers fit 128 (kernel.hpp's
 // doubleThreadsize): 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at most N instruction
 // words. On the A650 a fetch in raster order leaves the

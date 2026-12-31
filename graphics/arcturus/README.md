@@ -1011,6 +1011,26 @@ For a local pixel check, rebuild both the plug-in and ArcFetch and run
 fixture via its own environment. The production size and name checks
 stay in force for backboardd.
 
+### Small direct-render clears
+
+On A650, `metal_small_clear=backboardd` (default off, `=0` off, `=1`
+or `=NAME` to select clients) tests a full-viewport triangle for a
+single Clear/Store colour target instead of a 2D fill. It uses the
+2D clear's quantized colour, covers the entire attachment before
+the application scissor, and leaves the pass tail intact. The triangle
+and the next draw use the same colour cache. A first draw which can
+read that storage via another binding keeps the 2D fill. A later
+alias forces a pass boundary before the read.
+
+Only single-sample 2D level-zero RGBA8/BGRA8 unorm or RGBA16Float at
+most 448 on each side and at least 65,536 pixels qualify. No depth,
+stencil, resolve, external targets, dual recording or pass merging.
+The switch also covers standalone clears, which are direct even
+under forced GMEM. Ordinary draws in GMEM keep their tile clears.
+Check `small-clear: alone=` and `head=` for hits. Use ArcFetch
+`rc.fill-fixed16` and `rc.fill-fixed-ab` for the isolated comparison.
+This experiment has no measured speedup yet.
+
 ### Trim repeated depth events
 
 On A650, `metal_pass_trim=backboardd` (off by default, `=0` disables,

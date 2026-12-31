@@ -4614,6 +4614,56 @@ void CommandBuffer::moveMask(OpenPass& p, MaskMove& move) {
     ++merge_.renamed;
 }
 
+// A2D needs a colour flush, a timestamp wait and an invalidate before the
+// first draw. A triangle in the same direct-render pass stays in the CCU.
+// Build in isolation: any unsupported colour, program or allocation falls
+// back to the complete 2D head, never to a pass with a missing clear.
+bool CommandBuffer::smallClearHead(pm4::Stream& head, const RenderPass& pass, const Piece& table,
+                                   const render::Options& opts, bool trimZ) {
+    const Texture* t = pass.color0;
+    if (ARCTURUS_ENGINE_CHIP != 650 || pass.load != LoadAction::kClear || pass.store != StoreAction::kStore ||
+        pass.level || pass.slice || passMerge_ || parked_ || profileDraws_ || !render::smallColor(pass, opts) ||
+        t->width() * t->height() < 65536 || t->type() != TextureType::k2D || t->staging() ||
+        t->surface() || t->buffer()->bo().surfaceId() || t->buffer()->bo().host() ||
+        t->buffer()->bo().protectedScanout() || !opts.passBegin || !opts.tailCacheFlush) return false;
+    for (const auto& a : pass.more) if (a.texture) return false;
+    const Program* solid = smallClearProgram(t->format());
+    if (!solid) return false;
+
+    std::string why;
+    double rounded[4];
+    render::ClearWords words;
+    if (!render::clearWords(t->info(), t->clearComponents(pass.clearColor, rounded), &words, &why)) return false;
+    float rgba[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        if (t->format() == PixelFormat::kRGBA16Float) {
+            // Export the exact half chosen by the old clear. Avoid special
+            // values and denormals: the shader may flush them or change -0.
+            const unsigned h = words.value[i], e = (h >> 10) & 31;
+            if ((!e && h) || e == 31) return false;
+            rgba[i] = h ? std::ldexp(float((h & 1023) + 1024), int(e) - 25) * ((h & 32768) ? -1 : 1) : 0;
+        } else {
+            rgba[i] = float(words.value[i]) / 255.0f;
+        }
+    }
+    const uint64_t vs = programAddress(solid->vs.k, &why);
+    const uint64_t fs = programAddress(solid->fs.k, &why);
+    Piece color;
+    if (!vs || !fs || !piece(64, &color, &why)) return false;
+    memcpy(color.contents(), rgba, sizeof rgba);
+    Bindings fragment;
+    fragment.buffers.push_back({color.buffer.get(), color.offset});
+    Draw triangle;
+    triangle.vertexCount = 3;
+    triangle.viewport = {0, 0, double(t->width()), double(t->height()), 0, 1};
+    pm4::Stream candidate;
+    if (!render::encodeHead(candidate, pass, table.gpuAddress(), table.contents(), &why, opts, 1, trimZ) ||
+        !render::encodeInPass(candidate, *solid, pass, triangle, {}, fragment, vs, fs,
+                              table.gpuAddress(), table.contents(), &why)) return false;
+    head = std::move(candidate);
+    return true;
+}
+
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& input, const Bindings& vsBindings, const Bindings& fsBindings,
                          const render::Options& options) {
     if (status_ > kEnqueued) {
@@ -4716,6 +4766,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         return is;
     };
     bool joins = open_ != nullptr && same(*open_);
+    // A later binding can read the cleared pixels through another view.
+    // Drain the CCU before it can sample from memory (the next pass loads).
+    if (joins && open_->solidHead &&
+        (!render::gmemDrawOk(program, pass, d, *vsb, *fsb, nullptr) ||
+         !disjointRenderBindings(pass, d, *vsb, *fsb, &merge_))) {
+        closePass(true);
+        joins = false;
+    }
     if (parked_ != nullptr) {
         // Check the returning encoder as well. Matching attachments do not
         // prove a normal sampler isn't also reading a view of the target.
@@ -5011,7 +5069,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (singleExtra) dual = true;
     Piece passTable;
     pm4::Stream head, headSys;
-    bool seedQuick = false, trimZ = false;
+    bool seedQuick = false, trimZ = false, solidHead = false;
     bool seedNoCcu = false;
     pm4::Stream& body = drawBody_;
     pm4::Stream& bodySys = drawBodySys_;
@@ -5045,7 +5103,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         seedQuick = passOpts.batchQuick;
         seedNoCcu = !passOpts.ccuCntl;
         trimZ = afterSmallColor && !gmem && !dual && passOpts.batchQuick && !passOpts.ccuCntl && render::smallColor(pass, passOpts);
-        if (!render::encodeHead(head, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts, gmemClears_, trimZ) ||
+        solidHead = render::smallClear3D && !gmem && !dual && !passMerge_ && !parked_ &&
+                    pass.load == LoadAction::kClear && render::smallColor(pass, passOpts) &&
+                    !program.fs.fbRead && !d.indirect && !d.visibility &&
+                    render::gmemDrawOk(program, pass, d, *vsb, *fsb, nullptr) &&
+                    disjointRenderBindings(pass, d, *vsb, *fsb, &merge_) &&
+                    smallClearHead(head, pass, passTable, passOpts, trimZ);
+        if ((!solidHead && !render::encodeHead(head, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts, gmemClears_, trimZ)) ||
             (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts))) {
             gmemClears_ = 0;
             return refuseWork(why);
@@ -5299,6 +5363,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             !pass.level && !pass.slice && !pass.resolve && !pass.depth && !pass.stencil &&
             plan.samples == 1 && plan.binW == 576 && plan.cols == 2 &&
             (plan.rows == 22 || (gmemScroll_ && plan.rows == 15));
+        if (solidHead) {
+            ++counts_.smallHeads;
+            open_->solidHead = true;
+            const Program* solid = smallClearProgram(pass.color0->format());
+            open_->lastProgramWords = std::max(solid->vs.k.numWords, solid->fs.k.numWords);
+            open_->coverUnsafe = true;
+        }
         open_->clears = gmemClears_;
         memcpy(open_->clearWords, gmemClearWords_, sizeof open_->clearWords);
         gmemClears_ = 0;
@@ -6969,7 +7040,10 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     render::Options passOpts = options;
     if (hwInited_) passOpts.batchQuick = true;
     if (ccuSysmem_) passOpts.ccuCntl = false;
-    if (!render::encodeClear(added, pass, table.gpuAddress(), table.contents(), &why, passOpts)) {
+    if (render::smallClear3D && smallClearHead(added, pass, table, passOpts, false)) {
+        render::encodeEnd(added, pass, table.gpuAddress(), passOpts);
+        ++counts_.smallClears;
+    } else if (!render::encodeClear(added, pass, table.gpuAddress(), table.contents(), &why, passOpts)) {
         return refuseWork(why);
     }
     hwInited_ = true;

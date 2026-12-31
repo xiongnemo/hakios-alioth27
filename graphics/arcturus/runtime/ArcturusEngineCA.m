@@ -3814,6 +3814,7 @@ static bool hm_gmem_prefix;
 static bool hm_merge_rename;
 static bool hm_merge_stamps;
 static bool hm_glass_fold, hm_glass_probe;
+static bool hm_small_clear;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_part, hm_cover_probe;
 static unsigned hm_split_probe;
@@ -4823,6 +4824,12 @@ hm_device_policy(uint32_t chip)
 		const bool counted = hm_vendor_way(chip, name, args, mine, "metal_mrt_count");
 		if (counted) arcturus_engine_set_mrt_count(1);
 		if (hm_vendor_way(chip, name, args, mine, "metal_tile_quiet")) arcturus_engine_set_tile_quiet(1);
+		hm_small_clear = chip == 0x06050002u && hm_metal_opt_in(chip, name,
+		    mine && strstr(mine, "metal_small_clear=") ? mine : args, "metal_small_clear");
+		if (hm_small_clear) {
+			arcturus_engine_set_small_clear(1);
+			hm_print("small-clear: direct 3D enabled\n");
+		}
 		if (hm_metal_opt_in(chip, name, mine && strstr(mine, "metal_pass_trim=") ? mine : args, "metal_pass_trim")) {
 			arcturus_engine_set_pass_trim(1);
 			hm_print("metal-pass-trim: trimming redundant depth events in %s\n", name);
@@ -9938,6 +9945,12 @@ hm_touch_lat_on(void)
 /* (a completed buffer's passes that joined one left open before them: validation/arc-fetch) */
 - (BOOL)arcturusMergeForcedGMEM { return hm_fb_path == HM_FB_GMEM; }
 - (NSUInteger)arcturusMergedPasses { return arcturus_engine_cb_merged_passes(_cb); }
+- (NSUInteger)arcturusSmallClears
+{
+	unsigned alone = 0, heads = 0;
+	if (hm_small_clear && _cb) arcturus_engine_cb_small_clear(_cb, &alone, &heads);
+	return (NSUInteger)alone + heads;
+}
 - (CFTimeInterval)GPUEndTime      { return (double)arcturus_engine_cb_device_times(_cb).end / 1e9; }
 
 /* --- the encoders --- */
@@ -11646,6 +11659,17 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	if (hm_gmem_heavy || hm_gmem_native) arcturus_engine_cb_log_gmem_heavy(cb, hm_gmem_heavy_completed);
 	if (hm_passlog_active()) {
 		arcturus_engine_cb_log_passes(cb, hm_passlog.minUs, hm_passlog.draws, hm_passlog_emit, NULL);
+	}
+	if (hm_small_clear) {
+		static unsigned long long total[2];
+		unsigned n[2];
+		arcturus_engine_cb_small_clear(cb, &n[0], &n[1]);
+		for (unsigned i = 0; i < 2; ++i) {
+			if (!n[i]) continue;
+			unsigned long long was = __atomic_fetch_add(&total[i], n[i], __ATOMIC_RELAXED), now = was + n[i];
+			if (!was || __builtin_clzll(was) != __builtin_clzll(now))
+				hm_print("small-clear: %s=%llu\n", i ? "head" : "alone", now);
+		}
 	}
 	if (hm_pass_merge) hm_merge_note(cb);
 	if (hm_fps_on()) {
