@@ -4768,7 +4768,7 @@ hm_device_policy(uint32_t chip)
 		hm_same_skip = hm_same_mode(chip, name, !strcmp(name, "ArcFetch") ? coverArgs : args);
 		if (hm_same_skip) {
 			hm_same_arc = !strcmp(name, "ArcFetch");
-			hm_same_us = hm_passlog_number("metal_same_skip_us=", 100, 2000);
+			hm_same_us = hm_passlog_number("metal_same_skip_us=", 1000, 2000);
 			arcturus_engine_same_probe(1);
 			hm_print("same-skip: armed check=%u!\n", (unsigned)(hm_same_skip == 2));
 		}
