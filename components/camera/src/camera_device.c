@@ -534,6 +534,7 @@ struct stream {
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            preview4;
+	unsigned        ae30;
 	unsigned        render_four;    /* complete conversions during this timing window */
 	bool            main_only;      /* IMX582 live, no switch or lens motor */
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
@@ -683,6 +684,20 @@ done:
 }
 #endif
 
+static double
+stream_maximum(struct stream *s)
+{
+	double fps;
+	__atomic_load(&s->max_fps, &fps, __ATOMIC_RELAXED);
+	return fps;
+}
+
+static unsigned
+preview_cadence(struct stream *s, bool leased)
+{
+	return leased && s->main_only && stream_maximum(s) >= 30 ? s->ae30 : 0;
+}
+
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
 {
@@ -720,7 +735,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "MinimumFrameRate")) {
 		value = number_f(s->min_fps);
 	} else if (key_is(key, "MaximumFrameRate")) {
-		value = number_f(s->max_fps);
+		value = number_f(stream_maximum(s));
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "TorchLevel") || key_is(key, "ExposureBias")) {
@@ -827,7 +842,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "MaxIntegrationTime")) {
 		value = number_i(1000000 / 15);
 	} else if (key_is(key, "MaximumAllowedFrameRate")) {
-		value = number_f(s->max_fps);
+		value = number_f(stream_maximum(s));
 	} else {
 		say_once("stream: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
@@ -951,7 +966,8 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
 		}
-		*(key_is(key, "MinimumFrameRate") ? &s->min_fps : &s->max_fps) = fps;
+		if (key_is(key, "MinimumFrameRate")) s->min_fps = fps;
+		else __atomic_store(&s->max_fps, &fps, __ATOMIC_RELAXED);
 		say_once("stream: set", key, value);
 		return 0;
 	}
@@ -1101,31 +1117,40 @@ torch_set(struct stream *s, CFTypeRef value)
 
 /* Read once, only for the live rear stream. The kernel also checks this
  * whole word and rejects duplicates before any camera hardware is used. */
-static bool
-preview4_requested(const char *args)
+static unsigned
+preview_option(const char *args, const char *key, unsigned limit)
 {
-	bool seen = false;
+	unsigned mode = 0;
+	const size_t k = strlen(key);
 	while (*args) {
 		args += strspn(args, " \t");
 		size_t n = strcspn(args, " \t");
-		if (n >= 8 && !memcmp(args, "cam_isp4", 8)) {
-			if (seen || n != 10 || memcmp(args + 8, "=1", 2)) return false;
-			seen = true;
+		if (n >= k && !memcmp(args, key, k)) {
+			if (mode || n != k + 2 || args[k] != '=' || args[k + 1] < '1' ||
+			    (unsigned)(args[k + 1] - '0') > limit) return 0;
+			mode = (unsigned)(args[k + 1] - '0');
 		}
 		args += n;
 	}
-	return seen;
+	return mode;
 }
 
 static bool
-preview4_enabled(void)
+preview4_requested(const char *args)
+{
+	return preview_option(args, "cam_isp4", 1) != 0;
+}
+
+static void
+preview_policy(struct stream *s)
 {
 	char args[2048] = "";
 #if defined(HAKIOS_IOS27) && defined(__APPLE__)
 	size_t n = sizeof(args) - 1;
-	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0)) return false;
+	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0)) return;
 #endif
-	return preview4_requested(args);
+	s->preview4 = preview4_requested(args);
+	s->ae30 = preview_option(args, "cam_ae30", 2);
 }
 
 struct render_job {
@@ -1939,6 +1964,14 @@ worker(void *context)
 		if (window_start == 0) window_start = r0;
 		t_wait += r0 - mark;
 		t_read += r1 - r0;
+		if (mapped && s->main_only && s->ae30) {
+			isp.ae30 = preview_cadence(s, mapped);
+			isp_ae_feedback(&isp, f);
+			if (!s->frames || s->frames % 60 == 0) {
+				say("IMX582 ae30 mode=%u active=%u lines=%u frame=%u gain256=%u digital=%.3f pending=%u",
+				    s->ae30, isp.ae30, f->exposure_lines, f->frame_lines, f->gain, isp.digital, isp.pending_digital != 0);
+			}
+		}
 		isp_measure(&isp, f, raw, &st);
 		isp_awb(&isp, &st);
 		if (f->sensor != tuned_for) {
@@ -1965,7 +1998,10 @@ worker(void *context)
 		}
 		isp.turned = f->upside_down;
 		if (isp_ae(&isp, f, &st, &c)) {
-			(void)write(device, &c, sizeof(c));
+			if (write(device, &c, sizeof(c)) != (ssize_t)sizeof(c) && isp.ae30) {
+				isp_ae_refused(&isp);
+				if (s->frames % 60 == 0) say("IMX582 ae30 request refused, retry from current frame");
+			}
 		}
 		if (!mapped && s->af_now) {
 			s->af_now = false;
@@ -2544,7 +2580,7 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 		return ERR_UNSUPPORTED;
 	}
 	stream_of(stream[0])->main_only = main_only;
-	stream_of(stream[0])->preview4 = main_only && preview4_enabled();
+	if (main_only) preview_policy(stream_of(stream[0]));
 #ifdef HAKIOS_IOS27
 	if (main_only) stream_of(stream[0])->zoom_mode = camera_zoom_mode();
 #endif

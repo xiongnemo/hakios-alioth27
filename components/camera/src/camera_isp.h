@@ -79,6 +79,8 @@ struct isp {
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
+	unsigned        ae30;           /* IMX582 cadence trial, zero keeps the ordinary exposure policy */
+	float           pending_digital; /* apply only on the frame that reports the requested hardware values */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };
@@ -99,6 +101,8 @@ float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, flo
 /* the levels, from every 8th cell of every 8th pair of lines (with the processor's lens shading and white balance, if isp) */
 void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
 /* the exposure for the frames to come: true, and the command filled in, when it should change */
+void isp_ae_feedback(struct isp *isp, const struct hakios_camera_frame *f);
+void isp_ae_refused(struct isp *isp);
 bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c);
 /*
  * The white balance: grey world -- of the nearly grey, when enough is -- kept to the line of the
