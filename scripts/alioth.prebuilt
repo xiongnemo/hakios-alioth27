@@ -1,6 +1,6 @@
 # shellcheck shell=sh disable=SC2034
 # Our programs for scripts/alioth.sh, ready made: the release they are in, and what the file must be. Written when a kit is
 # published (scripts/alioth-kit.sh); empty: this commit has none, and BUILD=1 builds them.
-PREBUILT_NAME=
-PREBUILT_URL=
-PREBUILT_SHA=
+PREBUILT_NAME=alioth27-prebuilt-0.1.tar.gz
+PREBUILT_URL=https://github.com/xiongnemo/hakios-alioth27/releases/download/kit27-v0.1/alioth27-prebuilt-0.1.tar.gz
+PREBUILT_SHA=b1bf9e2ba48c70983556d99e3a8b606c59416a2ec0e7413cae9a0e81cbfbf1a9
