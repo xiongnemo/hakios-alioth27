@@ -481,6 +481,8 @@ scroll_hook(int mode)
 	return hook != NULL;
 }
 
+#include "compass_dial.h"
+
 /* Observe only calls Compass already makes. Sample the first result
  * and at most one per second thereafter. No subscriptions or timers. */
 static void
@@ -567,6 +569,11 @@ native_layout_init(void)
 	size_t size = sizeof(args);
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !size || size > sizeof(args) || args[size - 1]) return;
 	if (!strcmp(getprogname(), "Compass") && heading_enabled(args)) heading_install();
+	if (!strcmp(getprogname(), "Compass") && dial_enabled(args)) {
+		dial.trace = heading_enabled(args);
+		int armed = dial_install();
+		dial_log("armed", 0, 0, armed);
+	}
 	rate_start(args);
 	int rate = scroll_rate_mode(args, getprogname());
 	if (rate) {

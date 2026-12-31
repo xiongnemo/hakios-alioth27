@@ -188,6 +188,7 @@ T:	workbench/appcheck_test.c
 T:	workbench/install27_test.c
 T:	workbench/install27_test.py
 T:	components/statusbar/native_layout_test.c
+T:	components/statusbar/dial_test.c
 T:	workbench/chrono_reply_test.c
 T:	workbench/poster_tmp_test.c
 T:	workbench/darwin_tools_test.py
