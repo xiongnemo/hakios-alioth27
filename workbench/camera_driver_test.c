@@ -241,7 +241,7 @@ on_cci(vm_offset_t address)
  * No frame memory is dereferenced by this interrupt/ownership model. */
 static struct {
 	bool active, short_frame, dma_fault, overflow, early;
-	unsigned sample, updates, bad_address, pinned, release;
+	unsigned sample, updates, bad_address, pinned, release, frame;
 	uint32_t events[24], gap[24], status1, violation0, violation1;
 } lite;
 
@@ -250,20 +250,20 @@ hakios_test_rd(vm_offset_t address)
 {
 	if (lite.active) {
 		if (address == ife + K_BUS_IRQ_STATUS0) {
-			if (poll_ns && lite.sample == 6 && lite.events[6] == K_BUS_DONE0) {
-				/* Simulate a client still holding frame five throughout
+			if (lite.frame && lite.sample == lite.frame) {
+				/* Simulate a client holding the preceding frame throughout
 				 * the ambiguous transition (only two slots available). */
 				for (unsigned i = 0; i < RING; ++i) {
-					if (place[i].state == PLACE_READY && place[i].sequence == 5) {
+					if (place[i].state == PLACE_READY && place[i].sequence == lite.frame - 1) {
 						place[i].state = PLACE_READING;
 						lite.pinned = i + 1;
-						darwin_given = 5;
+						darwin_given = lite.frame - 1;
 					}
 				}
 			}
 			if (lite.pinned && lite.sample == lite.release) {
 				unsigned slot = lite.pinned - 1;
-				if (place[slot].state != PLACE_READING || place[slot].sequence != 5) lite.early = true;
+				if (place[slot].state != PLACE_READING || place[slot].sequence != lite.frame - 1) lite.early = true;
 				else place[slot].state = PLACE_FREE;
 			}
 			if (lite.sample == 2 && !(lite.events[1] & K_BUS_RUP0) && place[0].state == PLACE_READY) lite.early = true;
@@ -1034,7 +1034,8 @@ alioth_completion(void)
 	/* CAM19 saw 6 completions, 5 loans, then a repeated DONE with
 	 * RUP 71 ms later. The log does not contain the following poll.
 	 * Replay both possible orders and a further repeat before RUP. */
-	for (unsigned trial = 0; trial < 4; ++trial) {
+	for (unsigned replay = 0; replay < 8; ++replay) {
+		unsigned trial = replay % 4, frame = replay < 4 ? 6 : 12;
 		memset(&lite, 0, sizeof(lite));
 		memset(place, 0, sizeof(place));
 		lite.active = true;
@@ -1045,10 +1046,11 @@ alioth_completion(void)
 		poll_ns = 1000ull * NSEC_PER_MSEC;
 		place[0].state = PLACE_WRITING;
 		lite.events[0] = K_BUS_RUP0;
-		for (unsigned i = 1; i <= 5; ++i) lite.events[i] = K_BUS_DONE0 | K_BUS_RUP0;
-		lite.events[6] = K_BUS_DONE0;
-		lite.gap[6] = 71;
-		unsigned k = 7;
+		lite.frame = frame;
+		for (unsigned i = 1; i < frame; ++i) lite.events[i] = K_BUS_DONE0 | K_BUS_RUP0;
+		lite.events[frame] = K_BUS_DONE0;
+		lite.gap[frame] = frame == 6 ? 71 : 99;
+		unsigned k = frame + 1;
 		if (trial == 2) lite.events[k++] = K_BUS_DONE0;
 		lite.events[k++] = K_BUS_DONE0 | K_BUS_RUP0;
 		if (trial == 1 || trial == 3) lite.events[k++] = K_BUS_RUP0;
@@ -1058,17 +1060,18 @@ alioth_completion(void)
 		lite.events[k++] = K_BUS_RUP0;
 		bool ok = kona_frames();
 		poll_ns = 0;
-		if (!trial) CHECK(logged("duplicate DONE n=1 rup=1 elapsed=71 ms"), "CAM19 event missing");
-		CHECK(lite.pinned && !lite.early, "reader lost frame five %u", trial);
+		if (!trial) CHECK(logged(frame == 6 ? "duplicate DONE n=1 rup=1 elapsed=71 ms" :
+		    "duplicate DONE n=1 rup=1 elapsed=99 ms"), "CAM19 event missing");
+		CHECK(lite.pinned && !lite.early, "reader lost leased slot %u", trial);
 		CHECK(ok == (trial != 3), "CAM19 duplicate + RUP trial %u", trial);
-		CHECK(!lite.bad_address && darwin_given == 5, "address or loan changed %u", trial);
+		CHECK(!lite.bad_address && darwin_given == frame - 1, "address or loan changed %u", trial);
 		unsigned ready = 0;
 		for (unsigned i = 0; i < RING; ++i) {
-			if (place[i].state != PLACE_READY || place[i].sequence <= 5) continue;
-			CHECK(place[i].sequence == 7, "ambiguous frame published %u", trial);
+			if (place[i].state != PLACE_READY || place[i].sequence < frame) continue;
+			CHECK(place[i].sequence == frame + 1, "ambiguous frame published %u", trial);
 			++ready;
 		}
-		CHECK(ready == (trial == 3 ? 0 : 1) && darwin_frames_done == (trial == 3 ? 6 : 7),
+		CHECK(ready == (trial == 3 ? 0 : 1) && darwin_frames_done == frame + (trial != 3),
 		    "fresh frame after duplicate %u", trial);
 	}
 

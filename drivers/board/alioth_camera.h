@@ -109,7 +109,7 @@ kona_frames(void)
 {
 	const bool live = level == 5;
 	const uint32_t payload = level == 3 ? 1600u * 1200 * 10 / 8 : 4000u * 3000 * 10 / 8;
-	uint64_t last = darwin_ms();
+	uint64_t last = darwin_ms(), polled = last, ae_ms = 0;
 	int writing = 0, next = 0;
 	bool started = false, complete = false, discard = false, gap = false;
 	unsigned drops = 0;
@@ -124,6 +124,8 @@ kona_frames(void)
 		wait_ms(1);
 		if (leaving) return false;
 		uint64_t now = darwin_ms();
+		uint64_t poll_ms = now - polled;
+		polled = now;
 		uint32_t bus = rd(ife + K_BUS_IRQ_STATUS0);
 		uint32_t rdi = rd(csid + K_CSID_RDI0_IRQ_STATUS);
 		/* All 736 successful 16.5 K40 captures reported STATUS1=1,
@@ -162,9 +164,17 @@ kona_frames(void)
 				discard = true;
 				resync = true;
 				done = false;
-				if (++drops <= 4 || !(drops & 63))
-					say("camera: alioth: drop duplicate DONE n=%u rup=%u elapsed=%llu ms\n",
-					    drops, (unsigned)rup, now - last);
+				++drops;
+				if (drops <= 4 || !(drops & 63)) {
+					lck_mtx_lock(&darwin_lock);
+					unsigned readers = 0;
+					for (unsigned i = 0; i < RING; ++i)
+						readers += place[i].state == PLACE_READING;
+					lck_mtx_unlock(&darwin_lock);
+					say("camera: alioth: drop duplicate DONE n=%u rup=%u elapsed=%llu ms "
+					    "poll_ms=%llu ae_ms=%llu held=%u frame=%llu\n",
+					    drops, (unsigned)rup, now - last, poll_ms, ae_ms, readers, darwin_frames_done);
+				}
 			} else if (!started || complete || ping != payload || (darwin_frames_done && pong != payload)) {
 				say("camera: alioth: frame refused started=%u complete=%u rup=%u bytes=%u/%u need=%u\n",
 				    (unsigned)started, (unsigned)complete, (unsigned)rup, ping, pong, payload);
@@ -245,9 +255,12 @@ kona_frames(void)
 				say("camera: alioth: DONE resynced drops=%u frame=%llu\n", drops, darwin_frames_done);
 			resync = false;
 		}
+		ae_ms = 0;
 		if (ask) {
+			uint64_t before = darwin_ms();
 			exposure_limits(&lines, &gain, &length);
 			if (!exposure_write(lines, gain, length)) return false;
+			ae_ms = darwin_ms() - before;
 			darwin_next.lines = lines;
 			darwin_next.gain = gain;
 			darwin_next.frame_lines = length;
