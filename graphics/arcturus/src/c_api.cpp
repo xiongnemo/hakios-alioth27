@@ -1666,7 +1666,7 @@ void arcturus_engine_cb_small_clear(arcturus_engine_cb* cb, unsigned* alone, uns
 }
 void arcturus_engine_set_small_clear(int on) { render::smallClear3D = on != 0; }
 void arcturus_engine_set_clear_2d(unsigned how) {
-    render::clear2dWord = how & 1 ? A6XX_RB_2D_BLIT_CNTL_UNK17_2 : 0;
+    render::clear2dWord = how & 1 ? a6xx::A6XX_RB_2D_BLIT_CNTL_UNK17_2 : 0;
     render::clear2dMarker = (how & 2) != 0;
 }
 void arcturus_engine_set_pass_trim(int on) { render::trimPassZ = on != 0; }
