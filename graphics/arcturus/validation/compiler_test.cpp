@@ -3694,6 +3694,36 @@ TEST(vertex_input_types_reach_the_link_and_survive_a_disk_cache_roundtrip) {
     CHECK(program && program->program.vertexDescriptor.floatInputs == 3);
 }
 
+// Every attribute a vertex descriptor has: NIR names sixteen generic ones, and the front end refused the others.
+TEST(all_thirty_one_vertex_attributes_reach_the_shader) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the attributes did not run)\n");
+        return;
+    }
+    const std::vector<uint8_t> bc = bitcodeOf("attributes_31_vs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    auto vs = compileStage(bc.data(), bc.size(), &why);
+    CHECK(vs != nullptr);
+    if (!vs) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(vs->stage.numAttributes, 31u);
+    CHECK_EQ(vs->floatVertexAttributes, 0x7fffffffu);
+    uint64_t seen = 0;
+    for (uint32_t i = 0; i < vs->stage.numInputs; i++) {
+        const auto& in = vs->stage.inputs[i];
+        if (!in.sysval && in.slot >= 15 && in.slot < 15 + 31) seen |= uint64_t(1) << (in.slot - 15);
+    }
+    CHECK_EQ(seen, uint64_t(0x7fffffff));
+    auto fs = compileStage(kernels::tri_color_fs_bc, kernels::tri_color_fs_bc_size, &why);
+    auto program = linkProgram(std::move(vs), std::move(fs), PixelFormat::kRGBA8Unorm, &why);
+    CHECK(program != nullptr);
+    if (!program) std::printf("       %s\n", why.c_str());
+}
+
 TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
     // The cache's files are read back as they lie: a count that its file cannot hold (four billion words) was a vector
     // resized to it before anything was checked, and a Stage past compileStage's limits (1000 inputs, which the draw
