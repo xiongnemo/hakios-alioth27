@@ -959,15 +959,10 @@ void CommandBuffer::setSameSkip(unsigned mode, uint64_t budgetNs) {
         return;
     }
     if (same_) return;
-    samemap::Stats init{};
-    samemap::Meter timer{queue_.gpu().transport(), init};
     same_ = std::make_shared<samemap::Job>();
     same_->mode = mode;
     if (mode == 2) queue_.gpu().checkReadback();
     same_->budget = budgetNs;
-    same_->candidates.reserve(32);
-    timer.end(true);
-    same_->stats = init;
 }
 unsigned CommandBuffer::sameHits() const {
     return same_ && same_->mode ? same_->stats.hit : 0;
@@ -996,7 +991,7 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
     using namespace samemap;
     auto& j = *same_;
     auto& s = j.stats;
-    if (!s.seen) return;
+    if (j.candidates.empty()) return;
     auto& gpu = queue_.gpu();
     auto& clock = gpu.transport();
     Meter meter{clock,s};
@@ -1025,29 +1020,43 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
     if (feasible) j.done = std::make_shared<std::atomic<int>>(0);
     const auto generation = gpu.sameGeneration();
     size_t previous = 0;
+    Mappings maps;
+    s.plans = unsigned(j.plans.size());
     // Collect only indices during the decision. Rotate over actual hits,
     // independent of cold misses and pass order in the rest of the frame.
     struct Sample { Candidate* c; uint64_t epoch; } samples[32];
     bool exhausted = expired && allowed;
+    uint64_t begin = meter.used();
     for (auto& c : j.candidates) {
         if (!feasible || exhausted) { s.refuse(exhausted); continue; }
-        const auto begin = meter.used();
         if (over(begin)) { s.refuse(true); exhausted = true; continue; }
         if (c.why || c.begin < previous || c.end <= c.begin || c.end > stream_.size()) {
-            ++s.invalid[0]; continue;
+            ++s.invalid[0]; begin=meter.used(); continue;
         }
         previous = c.end;
+        if (c.headEnd) {
+            const auto& w = stream_.words();
+            size_t at=c.begin;
+            const auto limit=std::min(c.headEnd,c.begin+1024);
+            c.begin=c.end;
+            while (at<limit) {
+                const auto h=pm4::decode(w[at]);
+                if (h.kind==pm4::Header::kBad || at+1+h.count>c.headEnd) break;
+                if (h.kind==pm4::Header::kRegisters && h.reg==a6xx::REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL) {
+                    c.begin=at;
+                    break;
+                }
+                at+=1+h.count;
+            }
+            if (c.begin>=c.end) { ++s.invalid[0]; begin=meter.used(); continue; }
+        }
         auto t = c.target.lock();
-        if (!t || !t->samePrivate()) { ++s.invalid[2]; continue; }
+        if (!t || !t->samePrivate()) { ++s.invalid[2]; begin=meter.used(); continue; }
         auto& bo = t->buffer()->bo();
         // One target, one write. Includes unsubmitted writers on any
         // queue. Device epochs also advance on blits, compute, CPU writes
         // and jobs that never enrolled in this optimisation.
-        if (j.writerCount(&bo)!=1) { ++s.invalid[3]; continue; }
-        const auto packStart = meter.used();
-        if (!c.pack()) { ++s.invalid[1]; continue; }
-        const auto packed = meter.used();
-        s.pack += packed-packStart;
+        if (j.writerCount(&bo)!=1) { ++s.invalid[3]; begin=meter.used(); continue; }
         const uint64_t epoch = bo.sameEpoch(), id = bo.instance();
         Saved* row = nullptr;
         for (auto& r : pool->rows) if (r.id == id) { row = &r; break; }
@@ -1055,18 +1064,24 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
         // queue. A held but unsubmitted writer has no such epoch. Neither
         // can authorize an omission until its completion was successful.
         const unsigned writers = bo.writers();
-        const bool pending = row && row->done && !row->done->load() &&
-            row->target.lock()==t && row->epoch==epoch && row->generation==generation;
-        if (writers != 1 && !(writers == 2 && pending)) { ++s.invalid[3]; continue; }
+        const bool live = row && row->epoch==epoch && row->generation==generation && row->target.lock()==t;
+        const int done = live && row->done ? row->done->load() : -1;
+        const bool pending = done==0;
+        if (writers != 1 && !(writers == 2 && pending)) { ++s.invalid[3]; begin=meter.used(); continue; }
+        const auto packStart = meter.used();
+        bool equal=false;
+        if (!c.pack(maps,live ? &row->key : nullptr,equal)) { ++s.invalid[1]; begin=meter.used(); continue; }
+        const auto packed = meter.used();
+        s.pack += packed-packStart;
         if (!row) {
             row = &pool->rows[pool->next++ % 64];
             ++s.invalid[4];
-        } else if (row->generation != generation || row->target.lock() != t || row->epoch != epoch) {
+        } else if (!live) {
             ++s.invalid[2];
-        } else if (!row->done || row->done->load() != 1 || bo.writers()!=1 || !t->samePrivate()) {
-            if (pending && row->key == c.state) ++s.busy;
+        } else if (done != 1 || bo.writers()!=1 || !t->samePrivate()) {
+            if (pending && equal) ++s.busy;
             ++s.invalid[3];
-        } else if (row->key != c.state) {
+        } else if (!equal) {
             ++s.invalid[4];
         } else {
             ++s.hit;
@@ -1081,7 +1096,9 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
         const auto end = meter.used();
         s.lookup += (packStart-begin)+(end-packed);
         exhausted = over(end);
+        begin = end;
     }
+    s.maps = maps.used;
     if (check && s.hit) {
         static constexpr unsigned quota = 6;
         j.checks.reserve(quota);
@@ -1151,6 +1168,8 @@ void CommandBuffer::logSameSkip(void (*emit)(const char*)) const {
         a.busy+=s.busy; a.equal+=s.equal; a.differ+=s.differ;
         i.wall+=s.fallback;
         a.budgetOnly+=s.budgetOnly;
+        a.record+=s.record; a.pack+=s.pack; a.lookup+=s.lookup;
+        a.maps+=s.maps; a.plans+=s.plans;
         for (unsigned k=0;k<Texture::Matchable;++k) a.gate[k]+=s.gate[k];
         uint64_t now = queue_.gpu().transport().nowNs();
         if (i.last && now-i.last<1000000000ull) return;
@@ -1159,9 +1178,11 @@ void CommandBuffer::logSameSkip(void (*emit)(const char*)) const {
         if (same_->mode==2)
             std::snprintf(gates,sizeof gates," gate=%u/%u/%u/%u/%u/%u/%u/%u",
                 a.gate[0],a.gate[1],a.gate[2],a.gate[3],a.gate[4],a.gate[5],a.gate[6],a.gate[7]);
-        std::snprintf(line,sizeof line,"same-skip: seen=%u hit=%u px=%llu invalid=%u/%u/%u/%u/%u/%u cpu_us=%llu max=%llu cb=%u seq=%u invalid busy=%u%s budget=%u clock=%u%s!",
+        std::snprintf(line,sizeof line,"same-skip: seen=%u hit=%u px=%llu invalid=%u/%u/%u/%u/%u/%u cpu_us=%llu max=%llu cb=%u seq=%u invalid busy=%u%s budget=%u clock=%u%s record_us=%llu read_us=%llu cmp_us=%llu maps=%u plans=%u!",
             a.seen,a.hit,(unsigned long long)a.pixels,a.invalid[0],a.invalid[1],a.invalid[2],a.invalid[3],a.invalid[4],a.invalid[5],
-            (unsigned long long)((a.ns+999)/1000),(unsigned long long)((i.peak+999)/1000),i.count,++i.seq,a.busy,suffix,a.budgetOnly,i.wall,gates);
+            (unsigned long long)((a.ns+999)/1000),(unsigned long long)((i.peak+999)/1000),i.count,++i.seq,a.busy,suffix,a.budgetOnly,i.wall,gates,
+            (unsigned long long)((a.record+999)/1000),(unsigned long long)((a.pack+999)/1000),
+            (unsigned long long)((a.lookup+999)/1000),a.maps,a.plans);
         i.last=now; i.peak=i.count=i.wall=0; a={};
     }
     emit(line);
@@ -1191,18 +1212,32 @@ void CommandBuffer::sameDraw(const Program& p, const RenderPass& a, const Draw& 
     if (j.mode) {
         auto& s = j.stats;
         if (!first) {
-            if (open_->sameIdx < j.candidates.size()) j.candidates[open_->sameIdx].why = "multi";
+            j.rejectLast(open_->sameIdx);
+            open_->sameIdx = ~size_t(0);
             return;
         }
         ++s.seen;
+        if (!safe || !ordered || (open_->gmem && !open_->dual) || open_->smallTile ||
+            profileDraws_ || glass_ || passClock_ || !samemap::Candidate::eligible(p,a,d)) {
+            ++s.invalid[0];
+            return;
+        }
         if (j.candidates.size() >= 32) { s.refuse(false); return; }
         if (j.mode == 1 && s.ns >= j.budget) { s.refuse(true); return; }
+        const uint64_t start=s.ns, wall=s.wall;
         samemap::Meter timer{queue_.gpu().transport(), s};
+        if (j.candidates.empty() && !j.candidates.capacity()) j.candidates.reserve(32);
         open_->sameIdx = j.candidates.size();
         auto& c = j.candidates.emplace_back();
         c.area = uint64_t(a.color0->width()) * a.color0->height();
-        c.why = !ordered || !safe ? "state" : c.describe(p,a,d,vs,fs,true);
+        c.why = c.describe(p,a,d,vs,fs,&j.plans);
         timer.end(true);
+        c.recordNs=s.ns-start;
+        c.recordWall=s.wall-wall;
+        if (c.why) {
+            j.rejectLast(open_->sameIdx);
+            open_->sameIdx = ~size_t(0);
+        }
         return;
     }
     if (!first) {

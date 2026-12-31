@@ -12511,6 +12511,78 @@ struct SameClockGpu : FakeGpu {
 };
 }
 
+TEST(same_skip_rejects_never_exhaust_the_table_or_consume_candidate_time) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    auto clock = std::make_unique<SameClockGpu>();
+    auto* fake = clock.get();
+    SkipRig rig(std::move(clock));
+    auto other = rig.make();
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (unsigned i=0;i<20;++i) targets.push_back(rig.make());
+    auto plain = [&](unsigned hits) {
+        auto cb = rig.job();
+        for (auto& t: targets) rig.encode(*cb,*t);
+        rig.complete(cb,hits,20-hits);
+        uint64_t stats[15]{};
+        CHECK(cb->sameStats(stats));
+        return stats[7];
+    };
+    plain(0);
+    const auto cost = plain(20);
+    sameLog.clear();
+    auto before = fake->ticks.load();
+    auto empty = rig.job(1,0);
+    rig.prog.samePipeline = 0;
+    for (unsigned i=0;i<36;++i) rig.encode(*empty,*other);
+    rig.complete(empty,0,36);
+    uint64_t v[15]{};
+    CHECK(empty->sameStats(v));
+    CHECK_EQ(v[0],36u);
+    CHECK_EQ(v[6],0u);
+    CHECK_EQ(v[7],0u);
+    CHECK_EQ(fake->ticks.load(),before);
+    auto mixed = rig.job(1,cost+100);
+    for (unsigned i=0;i<36;++i) rig.encode(*mixed,*other);
+    rig.prog.samePipeline = 1;
+    for (unsigned i=0;i<35;++i) {
+        rig.encode(*mixed,*other);
+        RenderPass load;
+        load.color0 = other.get();
+        CHECK(mixed->draw(handProgram(),load,wholeDraw(),{},{}));
+    }
+    for (auto& t : targets) rig.encode(*mixed,*t);
+    rig.complete(mixed,20,106);
+    CHECK(mixed->sameStats(v));
+    CHECK_EQ(v[0],71u);
+    CHECK_EQ(v[6],0u);
+    CHECK_EQ(v[7],cost);
+    CHECK_EQ(v[14],91u);
+    mixed->logSameSkip(sameLine);
+    CHECK(sameLog.find(" maps=2 plans=1!") != std::string::npos);
+}
+
+TEST(same_skip_shared_plan_keeps_binding_offsets_and_expired_ranges_drawn) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig s;
+    auto a=s.make(), b=s.make();
+    auto run=[&](uint64_t offset,unsigned hit) {
+        auto cb=s.job();
+        s.encode(*cb,*a);
+        Bindings vs,fs;
+        vs.buffers={{s.vertices.get(),0}};
+        fs.buffers={{},{s.constants.get(),offset}};
+        CHECK(cb->draw(s.prog,clearPass(b.get(),.25,0,0,1),wholeDraw(6),vs,fs));
+        s.complete(cb,hit,2-hit);
+    };
+    run(0,0);
+    run(0,2);
+    s.fb[256+47]=1;
+    run(256,1);
+    run(256,2);
+    run(4096-16,1);
+    run(256,1);
+}
+
 TEST(same_skip_preemption_and_a_budget_exhausted_inside_twenty_proofs) {
     if (a6xx::kChipId != 0x06050002u) return;
     SkipRig rig(std::make_unique<SameClockGpu>());
@@ -12524,7 +12596,8 @@ TEST(same_skip_preemption_and_a_budget_exhausted_inside_twenty_proofs) {
         CHECK(cb->sameStats(detail));
         CHECK_EQ(detail[14],20u);
         CHECK_EQ(detail[13],1u);
-        CHECK(detail[8] > 100000);
+        if (budget) CHECK(detail[8] > 100000);
+        else CHECK_EQ(detail[8],0u); // rejected before any recording or submit meter
         CHECK(detail[7] >= detail[10]+detail[11]+detail[12]);
         unsigned refs = hits;
         for (unsigned i=0;i<6;++i) refs += unsigned(detail[i]);

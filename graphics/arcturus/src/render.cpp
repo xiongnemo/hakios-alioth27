@@ -7258,7 +7258,6 @@ void CommandBuffer::closePass(bool flushCache) {
         }
     }
     if (same_ && same_->mode && open_->sameIdx < same_->candidates.size()) {
-        samemap::Meter timer{queue_.gpu().transport(), same_->stats};
         auto& c = same_->candidates[open_->sameIdx];
         // The late profilers can insert packets at submit. The stamp
         // allocations do not exist yet, so veto on the request itself.
@@ -7270,21 +7269,10 @@ void CommandBuffer::closePass(bool flushCache) {
             c.begin = open_->sameStart;
             c.end = sharedEnd ? beforeTail : stream_.size();
             c.profile = open_->tuneIdx;
-            if (open_->sameFull) {
-                const auto& w = stream_.words();
-                size_t at = c.begin;
-                c.begin = c.end;
-                while (at < beforeTail && at < open_->sameStart+1024) {
-                    const auto h = pm4::decode(w[at]);
-                    if (h.kind == pm4::Header::kBad || at+1+h.count > beforeTail) break;
-                    if (h.kind == pm4::Header::kRegisters && h.reg == a6xx::REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL) {
-                        c.begin = at; break;
-                    }
-                    at += 1+h.count;
-                }
-            }
-        } else c.why = "route";
-        timer.end(true);
+            // Delay the optional PM4 prefix walk until the final
+            // candidate list is known. Its time belongs to the proof.
+            if (open_->sameFull) c.headEnd = beforeTail;
+        } else same_->rejectLast(open_->sameIdx);
     }
     stampEnd(open_->tuneIdx);
     if (small && !flushCache) {

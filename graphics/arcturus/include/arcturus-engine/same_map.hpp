@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// CPU evidence only. This observer never chooses a route or changes an IB.
+// The CPU observer is read-only. The separate same-skip path admits
+// whole-pass omissions only on completed, byte-identical private targets.
 #pragma once
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/texture.hpp"
@@ -48,9 +49,52 @@ struct Entry {
     unsigned frame = 0;
     std::shared_ptr<std::atomic<int>> done;
 };
+// Only immutable parts of the link live here. A binding, dynamic
+// stride or byte offset captured from the first draw cannot be reused.
+// Layouts belong to one Job, so neither address reuse nor an evicted
+// pipeline can resurrect a plan across submissions.
+struct Layout {
+    struct Range { unsigned slot, offset, size, stride; bool fs; };
+    std::vector<Range> inputs;
+    unsigned attrs = 0;
+    BytesOf signature;
+    uint64_t pipeline = 0;
+    const SameStage *vs = nullptr, *fs = nullptr;
+};
+
+// No pointer survives submission. These allocations are retained by
+// the CB's BO list. In particular a cache hit never conveys permission
+// to read a pending GPU writer, nor does it cache a binding's offset.
+struct Mappings {
+    struct Span { const Buffer* b; const uint8_t* data; uint64_t bytes; };
+    Span spans[64];
+    unsigned used = 0;
+    const uint8_t* get(Binding b, uint64_t extra, uint32_t n, uint64_t* left = nullptr) {
+        const auto* buf = b.buffer;
+        if (!buf || buf->gpuOnly() || buf->bo().writers()) return nullptr;
+        unsigned i = 0;
+        while (i<used && spans[i].b != buf) ++i;
+        if (i == used) {
+            auto& bo = buf->bo();
+            if (i==64 || bo.host() || bo.surfaceId() || bo.readOnlyHost() || buf->uploadCopy()) return nullptr;
+            const auto* base = reinterpret_cast<const uint8_t*>(bo.cpuAddress());
+            if (!base) return nullptr;
+            spans[used++] = {buf,base,std::min(buf->length(),bo.cpuSize())};
+        }
+        const auto& s = spans[i];
+        if (b.offset > s.bytes || extra > s.bytes-b.offset || n > s.bytes-b.offset-extra) return nullptr;
+        if (left) *left = s.bytes-b.offset-extra;
+        return s.data+b.offset+extra;
+    }
+};
 struct Candidate {
     size_t begin = 0, end = 0, profile = ~size_t(0);
     bool omit = false;
+    const Layout* layout = nullptr;
+    uint16_t strides[16]{};
+    size_t headEnd = 0;
+    std::vector<Binding> inputs;
+    uint64_t recordNs = 0, recordWall = 0;
     unsigned ordinal = 0;
     uint64_t area = 0;
     const char* why = nullptr;
@@ -67,7 +111,43 @@ struct Candidate {
         state.insert(state.end(), p, p + sizeof v);
     }
 
-    const char* describe(const Program& p, const RenderPass& a, const Draw& d, const Bindings& vs, const Bindings& fs, bool fast = false) {
+    static bool eligible(const Program& p, const RenderPass& a, const Draw& d) {
+        // No CPU mapping, queue lock, device query or pipeline lookup.
+        // Restrict the optimization to the private shape maps measured
+        // by the probe. The independent observer still sees all formats.
+        if (!a.color0 || a.load != LoadAction::kClear || a.store != StoreAction::kStore ||
+            a.color0->format()!=PixelFormat::kRGBA16Float ||
+            uint64_t(a.color0->width())*a.color0->height() > 512*512 ||
+            a.level || a.slice || a.depth || a.stencil || a.resolve || a.color0->samples()!=1 ||
+            p.samples!=1 || !p.samePipeline || !p.sameVs || !p.sameFs || p.ssboWrites ||
+            p.fs.fbRead || p.vs.fbRead || p.fetchRewrite || d.indirect || d.visibility ||
+            d.visibilityMode || d.vertexCount>16 || d.instanceCount!=1) return false;
+        for (auto* k : {&p.vs.k,&p.fs.k})
+            if (k->numSsbos || k->numIbos || k->numSamp || k->numTextureSlots) return false;
+        return a.color0->samePrivate();
+    }
+
+    bool bind(const Layout& plan, const Bindings& vs, const Bindings& fs, const Draw& d) {
+        inputs.reserve(plan.inputs.size());
+        for (auto& r : plan.inputs) {
+            const auto& b = r.fs ? fs : vs;
+            if (r.slot >= b.buffers.size()) return false;
+            inputs.push_back(b.buffers[r.slot]);
+            if (inputs.size() <= plan.attrs)
+                strides[inputs.size()-1] = r.stride == kDynamicVertexStride ? d.vertexStrides[r.slot] : r.stride;
+            if (r.stride == kDynamicVertexStride) {
+                const unsigned stride = d.vertexStrides[r.slot];
+                if (!stride || stride > 4095 || r.offset > stride || r.size > stride-r.offset) return false;
+                field(stride);
+            }
+        }
+        layout = &plan;
+        state.insert(state.end(),plan.signature.begin(),plan.signature.end());
+        return true;
+    }
+
+    const char* describe(const Program& p, const RenderPass& a, const Draw& d, const Bindings& vs, const Bindings& fs, std::vector<std::unique_ptr<Layout>>* plans = nullptr) {
+        const bool fast = plans != nullptr;
         const auto& t = *a.color0;
         target = t.weak_from_this();
         if (a.level || a.slice || a.depth || a.stencil || a.resolve || p.samples != 1 || t.samples() != 1 ||
@@ -85,8 +165,6 @@ struct Candidate {
             if (!p.samePipeline || p.ssboWrites || d.vertexCount > 16 || p.vs.numInputs > 16 ||
                 p.sameVs->narrow.size() + p.sameFs->narrow.size() > 32) return "limit";
             state.reserve(2048);
-            attrs.reserve(p.vs.numInputs);
-            constants[1].reserve(p.sameVs->narrow.size()+p.sameFs->narrow.size());
             field(p.samePipeline);
         }
         field(t.width()); field(t.height()); field(t.format()); field(t.compressed());
@@ -114,7 +192,19 @@ struct Candidate {
             base = d.baseVertex;
         } else start = d.vertexStart;
         field(indexBytes); field(base); field(start);
+        // Push placement (and thus early-copy rejection) is per draw,
+        // even with an identical immutable shader and vertex descriptor.
         uint64_t copies = 0;
+        Layout* cached = nullptr;
+        if (fast) for (auto& l : *plans)
+            if (l->pipeline==p.samePipeline && l->vs==p.sameVs && l->fs==p.sameFs) { cached=l.get(); break; }
+        const size_t prefix = state.size();
+        std::unique_ptr<Layout> made;
+        if (fast && !cached) {
+            if (plans->size() >= 32) return "limit";
+            made = std::make_unique<Layout>();
+            made->inputs.reserve(p.vs.numInputs+p.sameVs->narrow.size()+p.sameFs->narrow.size());
+        }
         for (unsigned stage = 0; stage != 2; ++stage) {
             const auto& k = stage ? p.fs.k : p.vs.k;
             const auto& plan = *(stage ? p.sameFs : p.sameVs);
@@ -124,13 +214,15 @@ struct Candidate {
             // Reject every stage with an actual texture, IBO or sampler.
             if (!fast) for (auto& x : b.buffers) if (x.buffer) bound.push_back(x.buffer);
             if (plan.key.size() > 512) return "plan";
-            field(uint32_t(plan.key.size()));
-            state.insert(state.end(), plan.key.begin(), plan.key.end());
-            for (unsigned narrow = fast ? 1 : 0; narrow != 2; ++narrow) {
-                for (auto& r : narrow ? plan.narrow : plan.wide) {
-                    if (r.binding >= b.buffers.size() || !r.size || r.size > Bytes) return "constant";
-                    constants[narrow].push_back({b.buffers[r.binding], fast ? "" : (stage ? "fs" : "vs")+std::to_string(r.binding),
-                                                 r.offset, r.size, 0, !(r.offset & 3)});
+            if (!cached) {
+                field(uint32_t(plan.key.size()));
+                state.insert(state.end(),plan.key.begin(),plan.key.end());
+                if (!fast) for (unsigned narrow = 0; narrow != 2; ++narrow) {
+                    for (auto& r : narrow ? plan.narrow : plan.wide) {
+                        if (r.binding >= b.buffers.size() || !r.size || r.size > Bytes) return "constant";
+                        constants[narrow].push_back({b.buffers[r.binding], (stage ? "fs" : "vs")+std::to_string(r.binding),
+                                                     r.offset, r.size, 0, !(r.offset & 3)});
+                    }
                 }
             }
             // A push copied into the draw table at encode time (short
@@ -151,6 +243,7 @@ struct Candidate {
                 }
             }
         }
+        if (cached) return bind(*cached,vs,fs,d) ? nullptr : "binding";
         for (unsigned i = 0; i < p.vs.numInputs; ++i) {
             const auto& x = p.vs.inputs[i];
             if (x.sysval || x.regid == a6xx::kRegidNone) continue;
@@ -168,8 +261,23 @@ struct Candidate {
             if (f == 42) size = 4;
             if (f >= 45 && f <= 53) size = f < 49 ? 1 : 2;
             if (!size || !stride || stride > 4095 || attr.offset > stride || size > stride-attr.offset) return "format";
-            field(x); field(slot); field(f); field(stride); field(attr.offset);
-            attrs.push_back({vs.buffers[slot],fast ? "" : "vb"+std::to_string(slot),attr.offset,size,stride,f>=28 && f<=31});
+            field(x); field(slot); field(f); field(fast ? l.stride : stride); field(attr.offset);
+            if (fast) made->inputs.push_back({slot,attr.offset,size,l.stride,false});
+            else attrs.push_back({vs.buffers[slot],"vb"+std::to_string(slot),attr.offset,size,stride,f>=28 && f<=31});
+        }
+        if (fast) {
+            made->attrs = unsigned(made->inputs.size());
+            for (unsigned stage=0;stage<2;++stage)
+                for (auto& r : (stage ? p.sameFs : p.sameVs)->narrow) {
+                    if (!r.size || r.size > 2048) return "constant";
+                    made->inputs.push_back({r.binding,r.offset,r.size,0,bool(stage)});
+                }
+            made->signature.assign(state.begin()+prefix,state.end());
+            state.resize(prefix);
+            made->pipeline=p.samePipeline;
+            made->vs=p.sameVs; made->fs=p.sameFs;
+            if (!bind(*made,vs,fs,d)) return "binding";
+            plans->push_back(std::move(made));
         }
         return nullptr;
     }
@@ -192,26 +300,23 @@ struct Candidate {
     // Within a single immutable link, the attribute and narrow constant
     // lengths and their order are fixed. Index type/count and actual stride
     // are part of the state. No pointer, arena offset or hash as a proxy.
-    bool pack() {
+    bool pack(Mappings& maps, const BytesOf* old, bool& equal) {
         auto add = [&](Binding b, uint64_t off, unsigned size) {
             if (!size || size > 2048 || state.size() > 2048-size) return false;
-            auto p = at(b,off,size);
+            auto p = maps.get(b,off,size);
             if (!p) return false;
             state.insert(state.end(),p,p+size);
             return true;
         };
-        if (attrs.size() > 16 || count > 16) return false;
+        if (!layout || layout->attrs > 16 || count > 16) return false;
         // Validate each consumed attribute's mapping once, not per vertex.
         // The binding and the mapping live through submission. Keep the
         // bounds check for every referenced vertex (including indices).
         struct Span { const uint8_t* data; uint64_t bytes; };
         Span spans[16];
-        unsigned k = 0;
-        for (auto& attr : attrs) {
-            auto b = attr.binding;
-            auto p = at(b,0,0);
-            if (!p) return false;
-            spans[k++] = {p, std::min(b.buffer->length(),b.buffer->bo().cpuSize()) - b.offset};
+        for (unsigned k=0; k<layout->attrs; ++k) {
+            spans[k].data = maps.get(inputs[k],0,0,&spans[k].bytes);
+            if (!spans[k].data) return false;
         }
         const auto idx = state.size();
         if (indexBytes && !add(indices,0,count*indexBytes)) return false;
@@ -224,16 +329,25 @@ struct Candidate {
                 v = int64_t(raw)+base;
             }
             if (v < 0 || v > UINT32_MAX) return false;
-            k = 0;
-            for (auto& a : attrs) {
-                const uint64_t off = uint64_t(v)*a.stride+a.offset;
-                const auto& span = spans[k++];
+            for (unsigned k=0; k<layout->attrs; ++k) {
+                const auto& a = layout->inputs[k];
+                const uint64_t off = uint64_t(v)*strides[k]+a.offset;
+                const auto& span = spans[k];
                 if (!a.size || off > UINT32_MAX || off+a.size > span.bytes ||
                     state.size()+a.size > 2048) return false;
                 state.insert(state.end(),span.data+off,span.data+off+a.size);
             }
         }
-        for (auto& r : constants[1]) if (!add(r.binding,r.offset,r.size)) return false;
+        // A geometry mismatch ends the comparison. Still collect the
+        // current constants into the replacement key for the next frame.
+        const size_t geo = state.size();
+        equal = old && old->size() >= geo && !std::memcmp(old->data(),state.data(),geo);
+        for (unsigned k=layout->attrs; k<inputs.size(); ++k) {
+            const auto& r = layout->inputs[k];
+            if (!add(inputs[k],r.offset,r.size)) return false;
+        }
+        equal = equal && old->size()==state.size() &&
+            !std::memcmp(old->data()+geo,state.data()+geo,state.size()-geo);
         return state.size() <= 2048;
     }
 
@@ -311,6 +425,7 @@ struct Stats {
     unsigned seen = 0, hit = 0, invalid[6]{}, busy = 0, equal = 0, differ = 0;
     uint64_t pixels = 0, ns = 0, wall = 0, record = 0, pack = 0, lookup = 0;
     unsigned budgetOnly = 0, gate[Texture::Matchable]{};
+    unsigned maps = 0, plans = 0;
     bool fallback = false;
     void refuse(bool budget) {
         ++invalid[5];
@@ -363,6 +478,19 @@ struct Job {
     unsigned nth = 0, win = 0, threshold = 0;
     bool append = false, overflow = false;
     std::vector<Candidate> candidates;
+    std::vector<std::unique_ptr<Layout>> plans;
+    void rejectLast(size_t index) {
+        // A later draw can revoke the first one's provisional slot. It
+        // must not charge the budget or displace a later real candidate.
+        if (index>=candidates.size()) return;
+        if (index+1!=candidates.size()) { overflow=true; return; }
+        auto& c=candidates[index];
+        stats.record-=c.recordNs;
+        stats.ns-=c.recordNs;
+        stats.wall-=c.recordWall;
+        ++stats.invalid[0];
+        candidates.pop_back();
+    }
     std::unordered_map<const Bo*,unsigned> writes;
     std::shared_ptr<std::atomic<int>> done;
     std::vector<std::string> lines;
