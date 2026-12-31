@@ -1,0 +1,5 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 75
+/hakios/bin/ArcFetch --fill key metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_gmem_off=512+metal_fs_wave=256+metal_gmem_split=ArcFetch
+/hakios/bin/ArcFetch --fill key-unordered metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_gmem_off=512+metal_fs_wave=256+metal_gmem_split=ArcFetch+metal_regs=80a0:0/18
