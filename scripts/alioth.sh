@@ -34,6 +34,8 @@ umask 022
 TOP=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$TOP"
 export IOS=${IOS:-$(dirname "$TOP")/ios27}
+case "$TOP$IOS" in *[[:space:]]*) echo "alioth.sh: use paths without spaces for the tree and IOS directory" >&2; exit 1 ;; esac
+[[ "$IOS" = /* && "$IOS" != / ]] || { echo "alioth.sh: IOS must name a dedicated absolute directory" >&2; exit 1; }
 PREBUILT=${PREBUILT:-$TOP/prebuilt}
 FIRMWARE=$TOP/firmware/alioth
 BUILD_ID=24B119
@@ -47,17 +49,30 @@ say() { printf '\n== %s\n' "$*"; }
 note() { printf '   %s\n' "$*"; }
 die() { printf 'alioth.sh: %s\n' "$*" >&2; exit 1; }
 wsl() { grep -qi microsoft /proc/version 2> /dev/null; }
-ask() { REPLY=; [ -z "${YES:-}" ] && [ -t 0 ] || return 0; read -r -p "$1" REPLY || REPLY=; }
+ask() { REPLY=; [ "${YES:-0}" != 1 ] && [ -t 0 ] || return 0; read -r -p "$1" REPLY || REPLY=; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 # FILE URL SHA256: there and right, or fetched (continued where it stopped) and checked
 fetch() {
 	local file=$1 url=$2 want=$3
+	[[ $want =~ ^[0-9a-f]{64}$ ]] || die "missing SHA-256 for $(basename "$file")"
+	[ ! -L "$file" ] && [ ! -L "$file.part" ] || die "refusing a download through a symbolic link"
 	[ ! -f "$file" ] || [ "$(sha "$file")" != "$want" ] || return 0
 	mkdir -p "$(dirname "$file")"
 	note "$(basename "$file")"
+	if [ -f "$file.part" ] && [ "$(sha "$file.part")" = "$want" ]; then
+		mv "$file.part" "$file"
+		return 0
+	fi
 	local how=(--progress-bar)
 	[ -t 2 ] || how=(-sS)
-	curl -fL --retry 5 --retry-delay 3 -C - -o "$file.part" "${how[@]}" "$url" || die "not fetched: $url (run this again: it goes on where it stopped)"
+	local rc=0
+	curl -fL --retry 5 --retry-delay 3 -C - -o "$file.part" "${how[@]}" "$url" || rc=$?
+	# A stale partial file or a server without range support must not break every retry.
+	if [ "$rc" = 33 ] || [ "$rc" = 36 ]; then
+		curl -fL --retry 5 --retry-delay 3 -o "$file.part" "${how[@]}" "$url" || die "not fetched: $url"
+	elif [ "$rc" != 0 ]; then
+		die "not fetched: $url (run this again to resume, or move $file.part aside to start over)"
+	fi
 	if [ "$(sha "$file.part")" != "$want" ]; then
 		rm -f "$file.part"
 		die "$(basename "$file") is not the file it should be (its SHA-256 differs): deleted, run this again"
@@ -71,21 +86,34 @@ case "$(uname -s) $(uname -m)" in
 	"Linux aarch64") ARCH=aarch64 ;;
 	*) ARCH= ;;
 esac
-seven() { command -v "$1" > /dev/null && [ "$("$1" 2>&1 | grep -o '7-Zip[^0-9]*[0-9]*' | head -1 | grep -o '[0-9]*$')" -ge 23 ] 2> /dev/null; }
+seven() {
+	local banner
+	command -v "$1" >/dev/null || return 1
+	banner=$("$1" 2>&1) || return 1
+	[[ "$banner" =~ 7-Zip[^0-9]*([0-9]+) ]] && (( BASH_REMATCH[1] >= 23 ))
+}
+# Resolve defaults again after step_tools. On a fresh WSL install there is no adb.exe yet.
 use_tools() {
 	export PATH=$TOOLS/bin:$PATH
-	if [ -z "${ADB:-}" ]; then
-		if wsl && [ -f "$TOOLS/platform-tools/adb.exe" ]; then ADB=$TOOLS/platform-tools/adb.exe; else ADB=adb; fi
+	if wsl; then
+		export ADB=${ADB:-$TOOLS/platform-tools/adb.exe} FASTBOOT=${FASTBOOT:-$TOOLS/platform-tools/fastboot.exe}
+	else
+		export ADB=${ADB:-adb} FASTBOOT=${FASTBOOT:-fastboot}
 	fi
-	export ADB
 }
 
 step_check() {
 	say "this computer"
+	local c
 	[ -n "$ARCH" ] || die "a Linux on x86_64 or aarch64 is needed (on Windows: WSL). This is $(uname -s) $(uname -m)"
-	case "$TOP$IOS" in *[[:space:]]*) die "a path with a space in it: move it ($TOP, $IOS)" ;; esac
-	local lacks=() c
-	for c in python3:python3 cc:build-essential make:build-essential curl:curl unzip:unzip xz:xz-utils git:git file:file; do
+	if wsl; then
+		for c in wslpath powershell.exe cmd.exe; do
+			command -v "$c" >/dev/null || die "WSL cannot run $c. Enable Windows interop and check PATH."
+		done
+	fi
+	local lacks=()
+	for c in python3:python3 cc:build-essential make:build-essential curl:curl unzip:unzip xz:xz-utils git:git file:file \
+		tar:tar gzip:gzip flock:util-linux timeout:coreutils awk:mawk sha256sum:coreutils openssl:openssl; do
 		command -v "${c%%:*}" > /dev/null || lacks+=("${c#*:}")
 	done
 	if command -v cc > /dev/null; then
@@ -97,29 +125,39 @@ step_check() {
 		mapfile -t lacks < <(printf '%s\n' "${lacks[@]}" | sort -u)
 		note "missing: ${lacks[*]}"
 		command -v apt-get > /dev/null || die "install them, then run this again"
-		if [ -z "${YES:-}" ]; then
-			ask "   install them with apt? [Y/n] "
-			case "$REPLY" in [nN]*) die "install them, then run this again" ;; esac
+		if [ "${YES:-0}" != 1 ]; then
+			ask "   install them with apt? [y/N] "
+			case "$REPLY" in y|Y|yes|YES) ;; *) die "install the missing packages, then run this again" ;; esac
 		fi
 		local sudo=
-		[ "$(id -u)" = 0 ] || sudo=sudo
+		if [ "$(id -u)" != 0 ]; then
+			command -v sudo >/dev/null || die "no sudo: ask an administrator to install the missing packages"
+			sudo=sudo
+		fi
 		$sudo apt-get update -qq
 		$sudo apt-get install -y -qq "${lacks[@]}" > /dev/null
 	fi
-	mkdir -p "$IOS"
-	# iOS's file names differ in case only, which a Windows drive cannot keep apart
-	rm -f "$IOS/.case" "$IOS/.CASE"
-	: > "$IOS/.case"
-	if [ -e "$IOS/.CASE" ]; then
-		rm -f "$IOS/.case"
-		die "$IOS is where file names differing in case only are one (a Windows drive?): set IOS= to a Linux directory"
+	(umask 077; mkdir -p "$IOS")
+	local probe
+	probe=$(mktemp -d "$IOS/.kit-check.XXXXXXXX")
+	: > "$probe/case"
+	if [ -e "$probe/CASE" ]; then
+		rm -f "$probe/case"; rmdir "$probe"
+		die "set IOS to a case-sensitive Linux directory"
 	fi
-	rm -f "$IOS/.case"
+	rm -f "$probe/case"; rmdir "$probe"
 	if [ ! -f "$IOS/.stripped" ] && [ -z "${IOS_FROM:-}" ]; then
-		local free
+		local free partial=0
+		# Do not require another 60 GiB on top of a partially downloaded IPSW.
+		for c in "$IOS/$IPSW_NAME" "$IOS/$IPSW_NAME.part"; do
+			[ -f "$c" ] || continue
+			partial=$(($(stat -c %s "$c") >> 30))
+			[ "$partial" -le 11 ] || partial=0
+			break
+		done
 		free=$(($(df -Pk "$IOS" | awk 'NR == 2 { print $4 }') >> 20))
-		note "$free GB free at $IOS"
-		[ "$free" -ge 60 ] || die "60 GB are wanted there (IOS=DIR for another place)"
+		note "$free GiB free at $IOS"
+		[ "$((free + partial))" -ge 60 ] || die "60 GiB including the IPSW are wanted there (IOS=DIR for another place)"
 	fi
 	note "ok"
 }
@@ -127,7 +165,7 @@ step_check() {
 step_tools() {
 	say "the tools, by their makers"
 	mkdir -p "$TOOLS/bin"
-	local d=$TOOLS/downloads
+	local c d=$TOOLS/downloads
 	if [ "$ARCH" = x86_64 ]; then
 		fetch "$d/ipsw.tar.gz" https://github.com/blacktop/ipsw/releases/download/v3.1.739/ipsw_3.1.739_linux_x86_64.tar.gz 8124bdba7902e7627bae1bb2e1117c9cfcdc31de0f65ec55e341565ac6029a01
 		fetch "$d/ldid" https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64 d7d8c8b06ec913b2778e3e2e0306b5383e83fafe994a3f8acf25f4a525e2a9e9
@@ -137,33 +175,52 @@ step_tools() {
 		fetch "$d/ldid" https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_aarch64 8878c8fb918b4047df94e703346913ba92d5901054095e3d5b7dfa192f9a624e
 		seven 7z || fetch "$d/7z.tar.xz" https://github.com/ip7z/7zip/releases/download/25.01/7z2501-linux-arm64.tar.xz 39c5140f02ce4436599303c59a149f654cb1bbc47cdc105a942120d747ae040d
 	fi
-	[ -x "$TOOLS/bin/ipsw" ] || tar -xzf "$d/ipsw.tar.gz" -C "$TOOLS/bin" ipsw
-	[ -x "$TOOLS/bin/ldid" ] || install -m755 "$d/ldid" "$TOOLS/bin/ldid"
-	if [ -f "$d/7z.tar.xz" ] && [ ! -x "$TOOLS/bin/7z" ]; then
+	# Install from the verified inputs on every retry, including an interrupted extraction.
+	tar -xzf "$d/ipsw.tar.gz" -C "$TOOLS/bin" ipsw
+	install -m755 "$d/ldid" "$TOOLS/bin/ldid"
+	if ! seven 7z; then
 		tar -xJf "$d/7z.tar.xz" -C "$TOOLS/bin" 7zz
 		ln -sf 7zz "$TOOLS/bin/7z"
 	fi
-	# Google's own, whose newest file has no fixed sum: Windows' adb and fastboot in WSL, which has no USB of its own
-	if wsl && [ ! -f "$TOOLS/platform-tools/fastboot.exe" ]; then
-		note "platform-tools for Windows"
-		curl -fsSL --retry 5 -o "$d/platform-tools.zip" https://dl.google.com/android/repository/platform-tools-latest-windows.zip
-		unzip -q -o "$d/platform-tools.zip" -d "$TOOLS"
+	# Stable channel in Google's repository2-1.xml. Pin both downloads.
+	if wsl; then
+		fetch "$d/platform-tools-win.zip" https://dl.google.com/android/repository/platform-tools_r37.0.3-win.zip 89d108360a3bf2924d3bea837239edaccc22fd6ff5befd3787c4348a9fe4f09d
+		unzip -q -o "$d/platform-tools-win.zip" -d "$TOOLS"
 		chmod +x "$TOOLS"/platform-tools/*.exe
-	elif ! wsl && ! { command -v adb && command -v fastboot; } > /dev/null; then
+	elif ! { command -v "$ADB" && command -v "$FASTBOOT"; } >/dev/null || [ -e "$d/platform-tools-linux.zip" ]; then
 		[ "$ARCH" = x86_64 ] || die "adb and fastboot: apt install adb fastboot"
-		note "platform-tools for Linux"
-		curl -fsSL --retry 5 -o "$d/platform-tools.zip" https://dl.google.com/android/repository/platform-tools-latest-linux.zip
-		unzip -q -o "$d/platform-tools.zip" -d "$TOOLS"
+		fetch "$d/platform-tools-linux.zip" https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip 214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1
+		unzip -q -o "$d/platform-tools-linux.zip" -d "$TOOLS"
 		ln -sf ../platform-tools/adb ../platform-tools/fastboot "$TOOLS/bin/"
 	fi
 	use_tools
 	ipsw version > /dev/null 2>&1 || die "ipsw does not run here"
+	for c in "$ADB" "$FASTBOOT" ldid; do
+		command -v "$c" >/dev/null || die "cannot find $c"
+	done
 	seven 7z || die "no 7-Zip of version 23 or newer"
 	note "ok"
 }
 
+unpacked() {
+	[ -f "$IOS/.stripped" ] || return 1
+	local part
+	for part in BuildManifest.plist cryptex DeviceTree.bin rootfs var.skel dyld-strip dyld; do
+		[ -e "$IOS/$part" ] || die "incomplete IOS workspace ($part missing): use a fresh IOS directory"
+	done
+	[ -s "$IOS/dyld-strip/dyld_shared_cache_arm64e" ] || die "incomplete dyld cache in $IOS"
+	python3 -IB - "$IOS/BuildManifest.plist" "$BUILD_ID" <<'PY' || die "wrong IPSW in $IOS: choose a fresh IOS directory"
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    m = plistlib.load(f)
+sys.exit(m.get("ProductBuildVersion") != sys.argv[2] or "iPhone12,1" not in m.get("SupportedProductTypes", []))
+PY
+}
+
+CHECKED_IPSW=
 step_ipsw() {
-	[ -z "${IOS_FROM:-}" ] && [ ! -f "$IOS/.stripped" ] || return 0
+	[ -z "${IOS_FROM:-}" ] || return 0
+	unpacked && return 0
 	say "iOS 27.2 for the iPhone 11, from Apple's servers: 11 GB"
 	if [ -n "${IPSW:-}" ]; then
 		[ -f "$IPSW" ] || die "no $IPSW"
@@ -172,6 +229,7 @@ step_ipsw() {
 	else
 		fetch "$IOS/$IPSW_NAME" "$IPSW_URL" "$IPSW_SHA"
 	fi
+	CHECKED_IPSW=$IPSW_NAME
 	note "ok"
 }
 
@@ -181,7 +239,9 @@ pacstrip() {
 }
 
 step_unpack() {
-	if [ -f "$IOS/.stripped" ]; then return 0; fi
+	unpacked && return 0
+	# A separate invocation of "unpack" must check the IPSW just as "all" does.
+	if [ -z "${IOS_FROM:-}" ] && [ "${CHECKED_IPSW:-}" != "$IPSW_NAME" ]; then step_ipsw; fi
 	say "Apple's files: unpacked, their pointer authentication taken out"
 	pacstrip
 	if [ -n "${IOS_FROM:-}" ]; then
@@ -201,15 +261,28 @@ step_unpack() {
 			F0BBB5196E13FC74FEF80014965B915B0882AD557535BCAA07E34BA4959771D1
 	fi
 	touch "$IOS/.stripped"
+	unpacked
 	[ ! -f "$IOS/$IPSW_NAME" ] || note "the IPSW is not needed any more: $IOS/$IPSW_NAME (11 GB) may be deleted"
 }
 
 phone_firmware() { [ -s "$FIRMWARE/fw/a650_sqe.fw" ] && [ -s "$FIRMWARE/fw/adsp.mdt" ]; }
+select_android() {
+	local rows
+	rows=$("$ADB" devices | tr -d '\r') || die "adb could not list the phones"
+	SERIAL=$(printf '%s\n' "$rows" | awk -v pick="${SERIAL:-}" '
+		$1 != "List" && NF >= 2 && $1 !~ /^\*/ && (pick == "" || ("_" $1) == ("_" pick)) {
+			n++; if ($2 == "device" && $1 !~ /[?]/) id=$1
+		}
+		END { if (n==1 && id!="") print id; else exit 1 }') ||
+		die "one ready Android phone is needed. Approve USB debugging, disconnect other devices or set SERIAL"
+	export SERIAL
+}
 step_firmware() {
 	if phone_firmware && [ -z "${AGAIN:-}" ]; then
 		note "the phone's firmware is there already ($FIRMWARE; AGAIN=1 reads it again)"
 	else
 		say "the phone's firmware, from its Android (USB debugging on; allow root for the shell when the phone asks)"
+		select_android
 		darwin/tools/pull-alioth-firmware.sh
 	fi
 	[ ! -f "$FIRMWARE/fw/network" ] || return 0
@@ -230,6 +303,12 @@ step_uefi() {
 	note "ok"
 }
 
+verify_programs() {
+	[ -z "${BUILD:-}" ] || return 0
+	[ -s "$PREBUILT/BUILD" ] && [ -s "$PREBUILT/SHA256SUMS" ] &&
+		(cd "$PREBUILT" && sha256sum --strict --quiet -c SHA256SUMS) ||
+		die "missing or damaged prebuilt programs: run programs or unpack the matching kit again"
+}
 step_programs() {
 	say "our kernel, loader, Metal driver and libraries"
 	if [ -n "${BUILD:-}" ]; then
@@ -248,12 +327,13 @@ step_programs() {
 		mkdir -p "$PREBUILT"
 		tar -xzf "$TOOLS/downloads/$PREBUILT_NAME" -C "$PREBUILT"
 	fi
-	(cd "$PREBUILT" && sha256sum --quiet -c SHA256SUMS) || die "$PREBUILT is damaged: unpack the kit again"
+	verify_programs
 	note "ready made: $(head -1 "$PREBUILT/BUILD")"
 }
 
 step_images() {
-	[ -f "$IOS/.stripped" ] || die "Apple's files first: scripts/alioth.sh unpack"
+	unpacked || die "Apple's files first: scripts/alioth.sh unpack"
+	verify_programs
 	phone_firmware || die "the phone's firmware first: scripts/alioth.sh firmware"
 	pacstrip
 	local slpi=()
@@ -295,25 +375,43 @@ out_folder() {
 		[ -z "$home" ] || OUT=$(wslpath -u "$home")/ios27-alioth
 	fi
 }
-step_package() {
+step_package() (
+	verify_programs
 	out_folder
 	say "the folder that starts iOS: $OUT"
 	[ -s "$IOS/root26-darwin.apfs" ] || die "the images first: scripts/alioth.sh images"
-	# one made before is replaced whole; your settings.txt stays
-	local kept=
+	# Never dismantle a working folder before the replacement has been built.
+	umask 077
+	OUT=${OUT%/}
+	[ -n "$OUT" ] && [ ! -L "$OUT" ] || die "OUT must be a dedicated directory"
+	local stage parent tools=()
+	parent=$(dirname "$OUT")
+	mkdir -p "$parent"
+	stage=$(mktemp -d "$parent/.alioth-package.XXXXXXXX")
+	trap 'if [ -e "$stage/previous" ]; then echo "Previous package preserved in $stage/previous" >&2; else rm -rf -- "$stage"; fi' EXIT
 	if [ -e "$OUT" ]; then
-		[ -f "$OUT/start.ps1" ] && [ -d "$OUT/boot" ] || die "$OUT is something else: OUT=DIR for another place"
-		if [ -f "$OUT/settings.txt" ]; then kept=$(mktemp); cp "$OUT/settings.txt" "$kept"; fi
-		rm -rf "$OUT/boot" "$OUT/bin"
-		rm -f "$OUT/start.ps1" "$OUT/start.bat" "$OUT/settings.txt" "$OUT/SHA256SUMS"
-		rmdir "$OUT" 2> /dev/null || die "$OUT has files of yours in it: move them, or OUT=DIR"
+		[ -f "$OUT/start.ps1" ] && [ -d "$OUT/boot" ] || die "$OUT is something else: choose another OUT"
+		python3 -IB - "$OUT" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+allowed = set("start.ps1 start.bat settings.txt SHA256SUMS boot bin boot/loader.img boot/run.payload boot/system.apfs bin/adb.exe bin/fastboot.exe bin/AdbWinApi.dll bin/AdbWinUsbApi.dll".split())
+for p in root.rglob("*"):
+    if p.is_symlink() or p.relative_to(root).as_posix() not in allowed or p.is_dir() != (p.parent == root and p.name in {"boot", "bin"}):
+        sys.exit("Unknown files in the output directory. Keep it and choose another OUT.")
+PY
 	fi
-	local tools=()
 	[ ! -f "$TOOLS/platform-tools/fastboot.exe" ] || tools=(--platform-tools "$TOOLS/platform-tools")
-	python3 scripts/ram-package.py "$OUT" --board alioth --defconfig alioth --kernel "$(kernel_file)" --loader "$(loader_file)" \
+	python3 scripts/ram-package.py "$stage/new" --board alioth --defconfig alioth --kernel "$(kernel_file)" --loader "$(loader_file)" \
 		--ios "$IOS" --system "${SYSTEM_IMAGE:-$IOS/system27.apfs}" "${tools[@]}"
-	[ -z "$kept" ] || { cp "$kept" "$OUT/settings.txt"; rm -f "$kept"; }
-}
+	[ ! -f "$OUT/settings.txt" ] || cp "$OUT/settings.txt" "$stage/new/settings.txt"
+	[ ! -e "$OUT" ] || mv -T -- "$OUT" "$stage/previous"
+	if ! mv -T -- "$stage/new" "$OUT"; then
+		[ ! -d "$stage/previous" ] || mv -T -- "$stage/previous" "$OUT"
+		die "could not replace $OUT"
+	fi
+	rm -rf -- "$stage/previous"
+)
 
 step_start() {
 	out_folder
@@ -325,6 +423,17 @@ step_start() {
 		return
 	fi
 	[ -s "$IOS/root26-darwin.apfs" ] || die "nothing to start yet: scripts/alioth.sh all"
+	verify_programs
+	[ -s "${SYSTEM_IMAGE:-$IOS/system27.apfs}" ] || die "the system image is missing"
+	local existing model
+	existing=$("$FASTBOOT" devices) || die "fastboot could not list the phones"
+	[ -z "$existing" ] || die "start in Android with no other phone in fastboot"
+	select_android
+	model=$("$ADB" -s "$SERIAL" shell getprop ro.product.device | tr -d '\r')
+	case "$model" in alioth|aliothin) ;; *) die "the selected phone is not alioth" ;; esac
+	[ "$("$ADB" -s "$SERIAL" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] || die "wait for Android to finish starting"
+	export BENCH_KIT_SERIAL=$SERIAL BENCH_KIT_ADB=$ADB BENCH_KIT_FASTBOOT=$FASTBOOT
+	umask 077
 	# ./bench is the way on Linux: the loader by `fastboot boot`, the system image into RAM, the kernel
 	python3 arch/arm64/boot/mkidentity.py --blob "$FIRMWARE/identity.bin" "$IOS/DeviceTree.bin" > /dev/null
 	[ -n "${BUILD:-}" ] || install -m644 "$PREBUILT/loader.efi" arch/arm64/boot/loader.efi
@@ -337,7 +446,11 @@ step_start() {
 
 use_tools
 case "${1:-}" in
-	all) for step in check tools ipsw unpack firmware uefi programs images package; do "step_$step"; done
+	all) if [ -z "${BUILD:-}" ] && [ ! -s "$PREBUILT/SHA256SUMS" ]; then
+			(source "$TOP/scripts/alioth.prebuilt"; [ -n "${PREBUILT_URL:-}" ] && [[ ${PREBUILT_SHA:-} =~ ^[0-9a-f]{64}$ ]]) ||
+				die "no ready-made programs for this checkout. Use the matching kit, set PREBUILT or follow Documentation/building.md"
+		fi
+		for step in check tools ipsw unpack firmware uefi programs images package; do "step_$step"; done
 		say "done. Start iOS: $(wsl && echo "double-click start.bat in $OUT, or ")scripts/alioth.sh start" ;;
 	check | tools | ipsw | unpack | firmware | uefi | programs | images | package | start)
 		for step in "$@"; do declare -F "step_$step" > /dev/null || die "no step \"$step\""; done

@@ -66,9 +66,32 @@ L=arch/arm64/boot/loader.efi
 mkdir -p logs
 PHONE=${XDG_RUNTIME_DIR:-/tmp}/hakios-phone
 # adb's server inherits every open descriptor: started during a run it would keep the run's lock (8)
-adb() { command adb "$@" 8>&-; }
+adb() {
+	if [ -n "${BENCH_KIT_SERIAL:-}" ]; then
+		if [ "$1" = devices ]; then
+			"$BENCH_KIT_ADB" devices 8>&- | awk -v id="$BENCH_KIT_SERIAL" '("_" $1)==("_" id)'
+		else
+			"$BENCH_KIT_ADB" -s "$BENCH_KIT_SERIAL" "$@" 8>&-
+		fi
+	else
+		command adb "$@" 8>&-
+	fi
+}
 # one fastboot at a time (a run in one terminal, a screenshot in another)
-fb() { flock -w 90 "$PHONE.lock" timeout "${FB_TIMEOUT:-10}" fastboot "$@" 2>&1; }
+# For the RAM kit the phone changes to the common USB serial of the loader.
+fb_target() {
+	FB_TARGET=("${BENCH_KIT_FASTBOOT:-fastboot}")
+	[ -n "${BENCH_KIT_SERIAL:-}" ] || return 0
+	local serial
+	serial=$(fastboot_serials) || return 1
+	[ "$serial" = "$BENCH_KIT_SERIAL" ] || [ "$serial" = xnuloader ] || return 1
+	FB_TARGET+=(-s "$serial")
+}
+fb() {
+	local FB_TARGET
+	fb_target || return 1
+	flock -w 90 "$PHONE.lock" timeout "${FB_TIMEOUT:-10}" "${FB_TARGET[@]}" "$@" 2>&1
+}
 say() { echo "bench: $*"; }
 die() { echo "bench: $*" >&2; exit 1; }
 
@@ -107,7 +130,11 @@ BOARD_ARGS=$(sed -n 's/^bootargs=//p' <<< "$INFO")
 # unauthorized (Android, but this computer is not allowed on adb), absent.
 # Each is asked of the USB device itself, not guessed from what did not answer: fastboot lists ours and
 # the phone's alike, so a loader too busy to say its product is not taken for the phone's bootloader.
-fastboot_serials() { fastboot devices 2>/dev/null | awk '$2 == "fastboot" { print $1 }'; }
+fastboot_serials() {
+	"${BENCH_KIT_FASTBOOT:-fastboot}" devices 2>/dev/null | awk -v id="${BENCH_KIT_SERIAL:-}" '
+		$2 == "fastboot" { n++; s=$1; if (id=="") print s }
+		END { if (id!="" && n==1 && (("_" s)==("_" id) || s=="xnuloader")) print s }'
+}
 state() {
 	if [ -n "$(fastboot_serials)" ]; then
 		local product
@@ -171,7 +198,7 @@ recover_phone() {
 		else
 			case "$s" in
 			android) say "the phone is back in Android"; return 0 ;;
-			fastboot) say "the phone stopped in its bootloader: sending it on to Android"; timeout 10 fastboot reboot > /dev/null 2>&1 ;;
+			fastboot) say "the phone stopped in its bootloader: sending it on to Android"; FB_TIMEOUT=10 fb reboot > /dev/null 2>&1 ;;
 			loader*) fb reboot > /dev/null ;;
 			esac
 		fi
@@ -189,6 +216,7 @@ check_product() {
 	local product
 	product=$(FB_TIMEOUT=5 fb getvar product | sed -n 's/^product: *//p')
 	[ "$product" = "$PRODUCT" ] && return 0
+	if [ -n "${BENCH_KIT_SERIAL:-}" ] && [ "$PRODUCT" = alioth ] && [ "$product" = aliothin ]; then return 0; fi
 	die "the phone's bootloader says it is \"$product\", the board $BOARD is \"$PRODUCT\": nothing started (BENCH_BOARD)"
 }
 
@@ -257,8 +285,9 @@ staged() {
 	rm -f "$file.new"
 	# shellcheck disable=SC2086  # (the command's words: "oem log" is two of them for fastboot)
 	(flock -w 90 9 || exit 1
-		timeout 10 fastboot $2 2>&1 | grep -q OKAY || exit 1
-		timeout "$wait" fastboot get_staged "$file.new" > /dev/null 2>&1) 9> "$PHONE.lock" &&
+		fb_target || exit 1
+		timeout 10 "${FB_TARGET[@]}" $2 2>&1 | grep -q OKAY || exit 1
+		timeout "$wait" "${FB_TARGET[@]}" get_staged "$file.new" > /dev/null 2>&1) 9> "$PHONE.lock" &&
 		[ -s "$file.new" ] && mv "$file.new" "$file"
 }
 
@@ -327,7 +356,7 @@ run() { # run OEM-COMMAND LABEL
 		# (the loader puts some 200 bytes of its own first, and the kernel takes 1024 in all: loader/loader.c BOOT_LINE_LENGTH;
 		# what is past that is cut, and the loader says so in its log)
 		[ ${#args} -le 780 ] || say "warning: the run's arguments are ${#args} bytes: past some 800 the end of them is cut"
-		say "$BOARD: $args"
+		if [ -n "${BENCH_KIT_SERIAL:-}" ]; then say "$BOARD: RAM kit"; else say "$BOARD: $args"; fi
 		local identity=${BENCH_IDENTITY:-firmware/$BOARD/identity.bin}
 		if [ -s "$identity" ]; then
 			# (a device tree made into the blob the loader reads; a blob as it is)

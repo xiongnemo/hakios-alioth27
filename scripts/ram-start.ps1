@@ -20,8 +20,9 @@ function Invoke-Tool([string]$Exe, [string[]]$Arguments, [int]$Seconds = 30) {
         if ($line -match 'reboot bootloader$') { $script:Phase = 'fastboot' }
         if ($line -match ' boot ') { $script:Phase = 'loader' }
         if ($line -eq 'devices') {
-            if ($Exe -eq $Adb) { return $(if ($script:Phase -eq 'android') { "PHONE`tdevice" } else { '' }) }
-            return $(if ($script:Phase -eq 'android') { '' } else { "PHONE`tfastboot" })
+            $id = if ($Serial) { $Serial } else { 'PHONE' }
+            if ($Exe -eq $Adb) { return $(if ($script:Phase -eq 'android') { "$id`tdevice" } else { '' }) }
+            return $(if ($script:Phase -eq 'android') { '' } else { "$id`tfastboot" })
         }
         if ($line -match 'boot_completed') { return '1' }
         if ($line -match 'getprop') { return $Product }
@@ -45,7 +46,7 @@ function Invoke-Tool([string]$Exe, [string[]]$Arguments, [int]$Seconds = 30) {
 function Get-Listed([string]$Exe, [string]$State) {
     # (an emulator on this computer is no phone: not even asked what it is)
     (Invoke-Tool $Exe @('devices') 20) -split "`r?`n" | Where-Object { $_ -match "^\S+\s+$State\s*$" } |
-        ForEach-Object { ($_ -split '\s+')[0] } | Where-Object { $_ -notmatch '^(emulator-\d+|127\.0\.0\.1:\d+|localhost:\d+)$' }
+        ForEach-Object { ($_ -split '\s+')[0] } | Where-Object { $_ -notmatch '^(\?+|emulator-\d+|127\.0\.0\.1:\d+|localhost:\d+)$' }
 }
 
 # the payload with this moment's time and the arguments of settings.txt: "XNUP", bytes; entries name[16], bytes, 0, data
@@ -96,10 +97,10 @@ foreach ($file in $Adb, $Fastboot) {
 }
 if ($Screenshot) {
     $script:Phase = 'loader'
-    $loader = @(Get-Listed $Fastboot 'fastboot')
+    $loader = @(Get-Listed $Fastboot 'fastboot' | Where-Object { -not $Serial -or $_ -ceq $Serial })
     if ($loader.Count -ne 1) { throw 'no iOS started from here is running' }
     $s = @('-s', $loader[0])
-    if ((Invoke-Tool $Fastboot ($s + @('getvar', 'product'))) -notmatch 'product:\s*xnuloader') { throw 'the phone is in its own fastboot' }
+    if ((Invoke-Tool $Fastboot ($s + @('getvar', 'product'))) -notmatch 'product:\s*xnuloader(\s|$)') { throw 'the phone is in its own fastboot' }
     $null = Invoke-Tool $Fastboot ($s + @('oem', 'screenshot')) 60
     $null = Invoke-Tool $Fastboot ($s + @('get_staged', $Screenshot)) 120
     Write-Host "$Screenshot : BGRA; width, height, bytes a row: $(Invoke-Tool $Fastboot ($s + @('getvar', 'screen')))"
@@ -121,18 +122,30 @@ if (Test-Path -LiteralPath $own) {
 }
 
 Say 'the phone / 手机'
-$phones = @(Get-Listed $Fastboot 'fastboot')
+# The loader uses a common USB serial (arch/arm64/boot/src/usb.c). It must be new to this run.
+$before = @(Get-Listed $Fastboot 'fastboot')
+if ($before -contains 'xnuloader') { throw 'a loader is already connected: restart or disconnect it first / 请先重启或断开已连接的引导程序' }
+$phones = @($before | Where-Object { -not $Serial -or $_ -ceq $Serial })
+if ($phones.Count -gt 1) { throw 'multiple phones in fastboot: use -Serial to select one' }
+if (-not $Serial -or $phones.Count -eq 0) {
+    $listed = @(Get-Listed $Adb 'device' | Where-Object { -not $Serial -or $_ -ceq $Serial })
+    if ($phones.Count -and $listed.Count) { throw 'devices in both Android and fastboot: use -Serial to select one' }
+}
 if ($phones.Count -eq 0) {
-    $android = @(Get-Listed $Adb 'device' | Where-Object { -not $Serial -or $_ -eq $Serial } | Where-Object {
+    $android = @($listed | Where-Object {
         (Invoke-Tool $Adb @('-s', $_, 'shell', 'getprop', 'ro.product.device') 15) -match "^$([regex]::Escape($Product))(in)?$" })
     if ($android.Count -ne 1) { throw "one $Product in Android with USB debugging on is wanted, there are $($android.Count) / 需要恰好一台已开启 USB 调试的 $Product" }
     if ((Invoke-Tool $Adb @('-s', $android[0], 'shell', 'getprop', 'sys.boot_completed') 15) -ne '1') { throw 'Android is still starting / Android 还没启动完' }
     try { $null = Invoke-Tool $Adb @('-s', $android[0], 'reboot', 'bootloader') } catch { }
-    for ($i = 0; $i -lt 40 -and $phones.Count -eq 0; $i++) { if (-not $DryRun) { Start-Sleep -Seconds 1 }; $phones = @(Get-Listed $Fastboot 'fastboot') }
-} elseif ($Serial) {
-    $phones = @($phones | Where-Object { $_ -eq $Serial })
+    # Ignore other phones and incomplete serials during USB re-enumeration.
+    for ($i = 0; $i -lt 40 -and $phones.Count -eq 0; $i++) {
+        if (-not $DryRun) { Start-Sleep -Seconds 1 }
+        $seen = @(Get-Listed $Fastboot 'fastboot')
+        if ($seen -contains 'xnuloader') { throw 'another loader is already connected: disconnect it first' }
+        $phones = @($seen | Where-Object { $_ -ceq $android[0] })
+    }
+    if ($phones.Count -ne 1) { throw "expected exactly one phone with serial $($android[0]) in fastboot. Check the USB driver and retry from fastboot." }
 }
-if ($phones.Count -ne 1) { throw "one phone in fastboot is wanted, there are $($phones.Count)" }
 $phone = $phones[0]
 $name = Invoke-Tool $Fastboot @('-s', $phone, 'getvar', 'product')
 if ($name -match 'product:\s*xnuloader') { throw 'the loader is there already: restart the phone first / 请先重启手机' }
@@ -142,8 +155,11 @@ Say 'the loader, into RAM / 引导程序（只进内存）'
 $null = Invoke-Tool $Fastboot @('-s', $phone, 'boot', $image) 90
 $up = $null
 for ($i = 0; $i -lt 60 -and -not $up; $i++) {
-    foreach ($candidate in $phone, 'xnuloader') {
-        try { if ((Invoke-Tool $Fastboot @('-s', $candidate, 'getvar', 'product') 10) -match 'product:\s*xnuloader') { $up = $candidate; break } } catch { }
+    $candidates = @(Get-Listed $Fastboot 'fastboot' | Where-Object { $_ -ceq $phone -or $_ -ceq 'xnuloader' })
+    if ($candidates.Count -gt 1) { throw 'multiple possible loaders: disconnect other phones and retry' }
+    if ($candidates.Count -eq 1) {
+        $candidate = $candidates[0]
+        try { if ((Invoke-Tool $Fastboot @('-s', $candidate, 'getvar', 'product') 10) -match 'product:\s*xnuloader(\s|$)') { $up = $candidate } } catch { }
     }
     if (-not $up) { Start-Sleep -Seconds 1 }
 }

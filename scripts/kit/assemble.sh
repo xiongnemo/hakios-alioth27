@@ -8,7 +8,7 @@
 # case only and everything is many times faster; only the finished folder is written beside the kit. ALIOTH_WORK=DIR:
 # another place for the work.
 set -euo pipefail
-umask 022
+umask 077
 KIT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 [ -f "$KIT/source/scripts/alioth.sh" ] && [ -f "$KIT/prebuilt/SHA256SUMS" ] || { echo "assemble: this is not an unpacked kit ($KIT)" >&2; exit 1; }
 WORK=$KIT
@@ -23,7 +23,9 @@ case "$KIT" in
 	;;
 esac
 export PREBUILT=${PREBUILT:-$WORK/prebuilt} IOS=${IOS:-$WORK/ios27} OUT=${OUT:-$(dirname "$KIT")/ios27-alioth}
-find "$WORK/source" -name '*.sh' -exec chmod +x {} +
-chmod +x "$WORK/source/bench"
+find "$WORK/source" \( -name '*.sh' -o -name '*.py' \) -type f -exec chmod u+x {} +
+chmod u+x "$WORK/source/bench"
+# Programs copied into the small image need their original modes, even on a Windows extraction.
+find "$WORK/prebuilt/programs" -type f -exec chmod 755 {} +
 if [ $# = 0 ]; then set -- all; fi
 exec bash "$WORK/source/scripts/alioth.sh" "$@"

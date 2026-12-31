@@ -7,13 +7,14 @@ where wsl > nul 2>&1
 if errorlevel 1 goto nowsl
 wsl -e true > nul 2>&1
 if errorlevel 1 goto nodistro
-set "KIT=%~dp0"
-set "KIT=%KIT:~0,-1%"
-for /f "usebackq delims=" %%p in (`wsl wslpath -a "%KIT%"`) do set "WKIT=%%p"
-wsl bash "%WKIT%/assemble.sh" %*
+set "WKIT="
+for /f "usebackq delims=" %%p in (`wsl -e wslpath -a "%~dp0."`) do set "WKIT=%%p"
+if not defined WKIT goto nodistro
+wsl -e bash "%WKIT%/assemble.sh" %*
+set "RC=%ERRORLEVEL%"
 echo.
 pause
-exit /b
+exit /b %RC%
 
 :nowsl
 echo 需要 WSL：在「管理员」PowerShell 里运行 wsl --install，重启电脑后再运行这个文件。
