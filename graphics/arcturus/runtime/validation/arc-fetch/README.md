@@ -746,3 +746,41 @@ to distinguish interpolation overhead shared by both. A useful run needs
 both final lines (26 ordered and one timing-only), no errors, and counter
 cycles divided by microseconds near 670 in all repetitions. The host
 reference is checked by compiling and running test_key.c with a C11 compiler.
+
+### UV interpolation versus fragment position (ArcFetch --fill xy)
+
+Run `rc.fill-xy` with the same 670 MHz setup as the ordered key stack.
+The command also accepts `--fill xy` without a settings argument. It keeps
+the ordered GMEM policy and requires compressed private BGRA8 surfaces.
+Keep `ArcFetch` in the recorded log. This command is separate from
+`--xy-check`, which checks sample locations.
+
+Both variants use the key grid, five layers and 5,475,600 raster pixels.
+They fetch the destination, use the same centre position to tag quadrants
+and take one linear LOD-zero sample from the same immutable striped image.
+Each box has independent scale and offset per axis. The i variant evaluates
+the affine function at vertices and interpolates at pixel centres. The x
+variant evaluates it at the fragment position using constant-buffer values.
+The second group adds another independent UV pair whose squared components
+feed red and green. It still samples only once.
+
+Each group warms both pipelines once and runs six pairs. The first variant
+alternates i/x, swapping targets. Resets and full-frame readbacks are outside
+the timed GPU submissions. Each pair reports microseconds, CP cycles and
+the signed saving i minus x. The three total columns are separate medians,
+including the median of the six paired savings. Check cycles per microsecond
+on each arm before comparing. A warm-up or a clock change can skew a pair.
+
+Require `PASS xyfill groups=2 pairs=12` and all twelve pixel checks. The
+RGBA maxima and channel counts cover the full frame. Each pixel contributes
+at most once to diff, even when multiple channels differ. Rows and columns
+count changed pixels in the 5 by 4 grid. The TL,TR,BL,BR strip has 4,680
+pixel centres on its shared diagonal across the grid and 9,320 immediately
+beside it. The seam, near, rest and outside counts partition diff. A channel
+error over one code or any difference outside the boxes fails. An independent
+blue and alpha check also catches missing writes on the reference arm.
+
+Run the host checks with
+`cc -std=c11 -O2 test_xy_fill.c -lm -o /tmp/test_xy_fill && /tmp/test_xy_fill`.
+These verify the input coordinates and pixel accounting. Compiling MSL and
+measuring interpolation and sampler rounding require the target device.
