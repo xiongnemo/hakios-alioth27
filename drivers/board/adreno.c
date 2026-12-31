@@ -4801,7 +4801,7 @@ static uint64_t gpu_ticks;              /* how long the core has worked on the s
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
-/* Boot-arg adreno_recover=1 restarts K40 GMU and GX after a hang, off by default, incompatible with gpu_recover=1. */
+/* Boot-arg adreno_recover=1 (default) restarts K40 GMU and GX after a hang, 0 leaves the core stopped, incompatible with gpu_recover=1. */
 static bool adreno_recover;
 static uint32_t gpu_restarts;
 static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
@@ -7372,8 +7372,9 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
-			unsigned enable = 0;
-			if (PE_parse_boot_argn("adreno_recover", &enable, sizeof(enable)) && enable == 1) {
+			unsigned enable = 1;
+			PE_parse_boot_argn("adreno_recover", &enable, sizeof(enable));
+			if (enable == 1) {
 				adreno_recover = !gpu_recover && alioth_board(hakios_board()) && GPU_IS_A650;
 				hakios_say("gpu-restart: full=%u legacy=%u\n", (unsigned)adreno_recover, gpu_recover);
 			}
