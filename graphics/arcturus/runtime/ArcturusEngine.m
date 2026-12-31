@@ -1312,7 +1312,8 @@ commandBufferError(id self, __unused SEL _cmd)
 	if (c == NULL || !c->committed || arcturus_engine_cb_status(c->cb) != ARCTURUS_ENGINE_ERROR) {
 		return nil;
 	}
-	return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+	MTLCommandBufferError code = arcturus_engine_cb_fence_timed_out(c->cb) ? MTLCommandBufferErrorTimeout : MTLCommandBufferErrorInternal;
+	return [NSError errorWithDomain:MTLCommandBufferErrorDomain code:code
 	    userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:arcturus_engine_cb_error(c->cb)] }];
 }
 

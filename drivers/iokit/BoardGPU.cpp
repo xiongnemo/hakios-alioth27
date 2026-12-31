@@ -50,6 +50,8 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include "GPUCost.h"
 #include "SurfaceSnapshot.h"
 #include "GPUHost.h"
+#include "GPURecovery.h"
+extern "C" uint64_t proc_uniqueid(proc_t);
 #include "GPUDisjoint.h"
 #include "MiniIOShot.h"
 #include <vm/vm_kern_xnu.h>             /* kmem_alloc for the allocation diagnostic (gemNew) */
@@ -91,6 +93,8 @@ void hakios_gpu_submission_dropped(void);
 void hakios_gpu_ib(uint64_t ib[2]);
 static void gpuSayWhose(void);
 bool hakios_gpu_recover(void);
+bool hakios_gpu_restart_enabled(void);
+const char *hakios_gpu_restart(uint32_t *done);
 void hakios_gpu_stop(void);
 
 bool HakiosGPUStart(void);
@@ -273,6 +277,14 @@ gpuRefusalSaid(void)
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
+static struct gpu_history gHistory;
+static uint64_t gpuCostUs(void);
+
+static bool
+gpuProduced(uint32_t fence)
+{
+	return hakios_gpu_done(fence) && gpu_history_result(&gHistory, fence) == GPU_WAIT_OK;
+}
 static uint64_t gShotEpoch;
 static MiniIOSurface *gShotPin;
 static uint32_t gShotFence;
@@ -334,6 +346,8 @@ static struct {
 static struct {
 	uint32_t fence;
 	int32_t pid;
+	uint64_t client, issued;
+	char name[32];
 } gGPUOwners[GPU_OWNERS];
 /* Same lifetime as gGPUOwners. The caller of submit and the swapper may
  * differ. Record the former, not the process that opened the user client. */
@@ -345,11 +359,18 @@ static uint64_t gGPUGuiltyAt;
 extern "C" void loader_log_line(const char *line);
 
 static void
-gpuOwnerNote(uint32_t fence, int pid)
+gpuOwnerNote(uint32_t fence, int pid, uint64_t client, const char *name)
 {
 	if (fence != 0) {
 		gGPUOwners[fence % GPU_OWNERS].fence = fence;
-		gGPUOwners[fence % GPU_OWNERS].pid = pid;
+		auto &owner = gGPUOwners[fence % GPU_OWNERS];
+		owner.pid = pid;
+		if (client) {
+			owner.issued = gpuCostUs();
+			owner.client = client;
+			strlcpy(owner.name, name, sizeof(owner.name));
+			gpu_history_sent(&gHistory, fence);
+		}
 	}
 }
 
@@ -420,6 +441,26 @@ gpuBlame(int pid, uint32_t fence)
 static void
 gpuStopped(const char * why)
 {
+	if (hakios_gpu_restart_enabled()) {
+		const uint64_t began = gpuCostUs();
+		const uint32_t sent = hakios_gpu_last();
+		uint32_t done = sent;
+		const char *failure = hakios_gpu_restart(&done);
+		if (failure && !strcmp(failure, "late")) return;
+		++gShotEpoch;
+		gGPUReported = failure != NULL;
+		const uint32_t fence = done != sent ? gpu_next_fence(done) : 0;
+		const auto &owner = gGPUOwners[fence % GPU_OWNERS];
+		const bool known = fence && owner.fence == fence && owner.client;
+		const unsigned strikes = !failure ? gpu_history_drop(&gHistory, done, known ? owner.client : 0, began) : 0;
+		/* Elapsed since the doorbell includes any work queued in
+		 * front of this fence. The GPU timer has another epoch. */
+		blameSay("gpu-recover: pid=%d name=%s fence=%u sent=%u run_us=%llu stage=%s pause_us=%llu strikes=%u\n",
+		    known ? owner.pid : -1, known ? owner.name : "?", fence, sent,
+		    (unsigned long long)(known && began >= owner.issued ? began - owner.issued : 0),
+		    failure ? failure : "ready", (unsigned long long)(gpuCostUs() - began), strikes);
+		return;
+	}
 	uint32_t stuck = 0;
 	int guilty = gpuStuckOwner(&stuck);
 
@@ -443,6 +484,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
 	for (uint32_t iter = 0;; iter++) {
 		if (hakios_gpu_done(fence)) {
+			if (gpu_history_result(&gHistory, fence) != GPU_WAIT_OK) return false;
 			if (gpu_smmu_watching) hakios_gpu_smmu_idle();
 			if (iter != 0) {
 				gGPUStat.waits++;
@@ -467,7 +509,9 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	 * wait has failed, and says so: the submission did not finish.
 	 */
 	if (milliseconds >= 1000 && !gGPUReported) {
+		if (hakios_gpu_restart_enabled() && gpuProduced(fence)) return true;
 		gpuStopped("no answer");
+		if (hakios_gpu_restart_enabled() && !gGPUReported) return gpuProduced(fence);
 	}
 	return false;
 }
@@ -501,7 +545,7 @@ MiniIOSurfacePinScanout(MiniIOSurface *s, uint32_t fence)
 	if (!gGPULock || !s || !s->ubwcOwner || !fence) return false;
 	IOLockLock(gGPULock);
 	const bool ok = hakios_gpu_ready() && !gGPUReported &&
-	    __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == fence && hakios_gpu_done(fence);
+	    __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) == fence && gpuProduced(fence);
 	if (ok) {
 		__atomic_add_fetch(&s->pairAccess.readers, 1u, __ATOMIC_SEQ_CST);
 		OSIncrementAtomic((volatile SInt32 *)&s->shownReading);
@@ -519,7 +563,7 @@ MiniIOSurfacePinPair(MiniIOSurface *bottom, MiniIOSurface *upper, uint32_t first
 	IOLockLock(gGPULock);
 	const bool ok = hakios_gpu_ready() && !gGPUReported &&
 	    gpu_pair_ready(first, second, __atomic_load_n(&bottom->drawn, __ATOMIC_ACQUIRE),
-	    __atomic_load_n(&upper->drawn, __ATOMIC_ACQUIRE), hakios_gpu_done(first), hakios_gpu_done(second)) &&
+	    __atomic_load_n(&upper->drawn, __ATOMIC_ACQUIRE), gpuProduced(first), gpuProduced(second)) &&
 	    fb_pair_enter(&bottom->pairAccess, &upper->pairAccess, __atomic_load_n(&bottom->fbUnlocked, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&upper->fbUnlocked, __ATOMIC_ACQUIRE));
 	if (ok) {
@@ -2461,6 +2505,18 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	uint64_t watchMax = 0;
 	bool watchSurface = false;
 	uint32_t heldSid = 0;
+	uint64_t client = 0;
+	int callerPid = fPid;
+	char callerName[32] = {};
+	if (hakios_gpu_restart_enabled()) {
+		proc_t p = proc_self();
+		if (!p) return kIOReturnNotReady;
+		client = proc_uniqueid(p);
+		callerPid = proc_pid(p);
+		proc_rele(p);
+		if (!client) return kIOReturnNotReady;
+		strlcpy(callerName, callerPid == fPid ? fName : "transferred", sizeof(callerName));
+	}
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
@@ -2689,9 +2745,22 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	    !shotHandle || !shotRead || !MiniDisplayShotsEnabled() ||
 	    __atomic_load_n(&loader_scan_shot()->request, __ATOMIC_ACQUIRE) != fShotTicket ||
 	    __atomic_load_n(&fShotSource->drawn, __ATOMIC_ACQUIRE) != fShotWriter ||
-	    !hakios_gpu_done(fShotWriter))) {
+	    !gpuProduced(fShotWriter))) {
 		IOLockUnlock(gGPULock);
 		goto out;
+	}
+	/* The fairness and scanout waits above can both drop the lock.
+	 * Check identity here and again on the ring-full retry. Never
+	 * evict a live owner even if the CP prefetches past a hang. */
+	if (client) {
+		const auto &slot = gGPUOwners[gpu_next_fence(hakios_gpu_last()) % GPU_OWNERS];
+		if (gGPUReported || gpu_history_blocked(&gHistory, client) ||
+		    (slot.fence && !hakios_gpu_done(slot.fence))) {
+			ret = gGPUReported ? kIOReturnNotReady :
+			    gpu_history_blocked(&gHistory, client) ? kIOReturnNotPermitted : kIOReturnBusy;
+			IOLockUnlock(gGPULock);
+			goto out;
+		}
 	}
 	request->fence = hakios_gpu_submit(addresses, words, count, !fYields && proc_selfpid() == fPid);
 	/*
@@ -2702,11 +2771,11 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 */
 	if (request->fence == 0 && !gGPUReported) {
 		gpuStopped("the ring is full");
-		if (!gGPUReported && !fShotClient) {
+		if (!gGPUReported && !fShotClient && (!client || !gpu_history_blocked(&gHistory, client))) {
 			request->fence = hakios_gpu_submit(addresses, words, count, !fYields && proc_selfpid() == fPid);
 		}
 	}
-	if (request->fence == 0) {
+	if (request->fence == 0 && (!client || !gpu_history_blocked(&gHistory, client))) {
 		hakios_gpu_submission_dropped();
 	}
 	if (sample) gpu_cost_mark(&cost, GPU_COST_RING, gpuCostUs());
@@ -2727,7 +2796,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		__atomic_add_fetch(&gShotPin->pairAccess.readers, 1u, __ATOMIC_SEQ_CST);
 		OSIncrementAtomic((volatile SInt32 *)&gShotPin->shownReading);
 	}
-	gpuOwnerNote(request->fence, fPid);
+	gpuOwnerNote(request->fence, callerPid, client, callerName);
 	/* (after the submission given again, too: clientClose() and gpu_fair_ms wait for this one) */
 	fLastFence = request->fence != 0 ? request->fence : fLastFence;
 	if (gpu_log && request->fence != 0) {
@@ -3045,7 +3114,7 @@ HakiosGPUUserClient::shot(struct scan_shot_call *r)
 		if (!fClosed && !fShotTicket && !gShotPin && !gShotOutput && ticket > gShotTaken &&
 		    ticket == __atomic_load_n(&link->request, __ATOMIC_ACQUIRE)) {
 			gShotTaken = ticket;
-			if (front && !gGPUReported && hakios_gpu_ready() && hakios_gpu_done(writer)) {
+			if (front && !gGPUReported && hakios_gpu_ready() && gpuProduced(writer)) {
 				fShotSource = front;
 				fShotWriter = writer;
 				fShotEpoch = gShotEpoch;
@@ -3197,7 +3266,14 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		}
 		patience = millisecondsUntil(&r.waitFence.timeout);
 		if (!gpuWait(r.waitFence.fence, patience)) {
-			ret = kIOReturnTimeout;
+			/* Timeout alone cannot release buffers to the allocator.
+			 * A confirmed reset reports the head and its suffix
+			 * separately to every waiter, including late arrivals. */
+			switch (gpu_history_result(&gHistory, r.waitFence.fence)) {
+			case GPU_WAIT_TIMEOUT: ret = kIOReturnNotResponding; break;
+			case GPU_WAIT_CANCEL: ret = kIOReturnAborted; break;
+			default: ret = kIOReturnTimeout; break;
+			}
 			if (patience == 0) {
 				waitOver(&r.waitFence.timeout, r.waitFence.fence);
 			}

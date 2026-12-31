@@ -957,6 +957,9 @@ enum arcturus_engine_status arcturus_engine_cb_observe(arcturus_engine_cb *cb, u
 unsigned arcturus_engine_cb_completed_draws(arcturus_engine_cb *cb);
 /* why it ended in ARCTURUS_ENGINE_ERROR, or "" */
 const char *arcturus_engine_cb_error(arcturus_engine_cb *cb);
+/* Nonblocking. True only for a terminal error from this command buffer's
+ * fence wait timing out, including when the kernel recovered the GPU. */
+int arcturus_engine_cb_fence_timed_out(arcturus_engine_cb *cb);
 /* Host uptime in nanoseconds at submit, return from successful submit, and observation of the fence.
  * All zero until successful completion. These do not expose GPU counter values. */
 struct arcturus_engine_host_times { uint64_t submit, accepted, fence; };

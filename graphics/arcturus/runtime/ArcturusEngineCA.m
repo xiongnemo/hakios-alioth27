@@ -9902,7 +9902,8 @@ hm_touch_lat_on(void)
 	}
 	@synchronized (self) {
 		if (_error == nil && failed) {
-			_error = [[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
+			MTLCommandBufferError code = arcturus_engine_cb_fence_timed_out(_cb) ? MTLCommandBufferErrorTimeout : MTLCommandBufferErrorInternal;
+			_error = [[NSError errorWithDomain:MTLCommandBufferErrorDomain code:code
 						  userInfo:@{ NSLocalizedDescriptionKey: why != nil ? why : @"(no reason recorded)" }] retain];
 		}
 		return _error;

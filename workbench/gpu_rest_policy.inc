@@ -258,7 +258,155 @@ rest_policy_fast_trip(void)
 	    "an immediate hard trip overrides the resume sample");
 }
 
+/* Model the full restart boundary, including the synthetic retirement.
+ * Each case starts from the normal cold boot in its own process. */
+static void
+rp_recover(void)
+{
+	adreno_recover = true;
+	++gpu_hangs;
+	rp_restart();
+	*rp_done = gpu_timed = ++gpu_fence;
+	++gpu_restarts;
+}
+
+static void
+recovery_policy_cycle(void)
+{
+	rp_start(true);
+	rp_boost();
+	dvfs.policy.ceiling = 3;
+	dvfs.policy.recoveries = 2;
+	dvfs.pending = gpu_fence;
+	alioth_frame_tag(gpu_fence, true);
+	frame_peak_us = frame_latest_slow_us = 12000;
+	boost.pending = true;
+	boost.start = cmd_us;
+	dvfs_ticks += 1800000;
+	rp_recover();
+	CHECK(recovery_policy_resume() && !dvfs_blocked && !dvfs.policy.locked && dvfs.policy.need_progress &&
+	    dvfs.confirmed == 1 && dvfs_last_hz == rest_gmu_hz && dvfs.policy.target == 1 &&
+	    !dvfs.pending && dvfs.completed == gpu_fence && dvfs.ticks == dvfs_ticks &&
+	    !frame_peak_us && !frame_jobs[gpu_fence - 1].fence && !boost.start && !boost.pending &&
+	    dvfs.policy.ceiling == 3 && dvfs.policy.recoveries == 2 && !dvfs.epoch.acknowledged &&
+	    gpu_hangs == 1 && gpu_restarts == 1, "verified restart preserves health, limits and rearm budget");
+	cmd_us += 2000;
+	physical_touch = mach_absolute_time();
+	CHECK(alioth_runtime_new_touch() && !clock_test.bells && dvfs.policy.need_progress,
+	    "even fresh input cannot promote before a new completion");
+	physical_touch = 0;
+	dvfs_ticks += 900000;
+	CHECK(runtime_clock_tick(30302) == 50 && !clock_test.bells && dvfs.confirmed == 1 &&
+	    !dvfs.policy.locked, "no boost from lost work or elapsed time");
+	rp_boost();
+	CHECK(!dvfs.policy.need_progress && !gpu_dropped && gpu_hangs == 1, "only fresh progress unlocks votes");
+	++gpu_hangs;
+	runtime_clock_tick(30350);
+	CHECK(dvfs.policy.locked && !dvfs.policy.cooling && dvfs.confirmed == 1,
+	    "an unacknowledged hang still locks the floor");
+}
+
+static void
+recovery_policy_rearm(void)
+{
+	rp_start(true);
+	rp_recover();
+	*reg(0x0c2650c0) = 0;
+	CHECK(recovery_policy_resume() && dvfs.policy.locked && dvfs.policy.cooling &&
+	    dvfs.confirmed == 1 && !dvfs_blocked && !clock_test.bells, "sensor loss keeps verified floor");
+	*reg(0x0c2650c0) = TSENS_VALID | 410;
+	for (unsigned i = 1; i <= ALIOTH_GPU_REARM_SAMPLES; ++i) runtime_clock_tick(30250 + 50 * i);
+	CHECK(!dvfs.policy.locked && dvfs.policy.recoveries == 1 && dvfs.policy.ceiling == 2 &&
+	    dvfs.policy.need_progress && !clock_test.bells, "sensor rearm needs 40 new samples and new progress");
+	rp_boost();
+}
+
+static void
+recovery_policy_cooling(void)
+{
+	rp_start(true);
+	*reg(0x0c2630dc) = TSENS_VALID | (10 * ALIOTH_GPU_HOT + 100);
+	runtime_clock_tick(300);
+	*reg(0x0c2630dc) = TSENS_VALID | 420;
+	for (unsigned i = 1; i < 40; ++i) runtime_clock_tick(300 + 50 * i);
+	CHECK(dvfs.policy.stopped && dvfs.policy.cooling && dvfs.policy.good == 39, "cooldown underway");
+	rp_recover();
+	CHECK(recovery_policy_resume() && dvfs.policy.locked && dvfs.policy.stopped &&
+	    dvfs.policy.cooling && !dvfs.policy.good, "restart preserves STOP and resets cool time");
+	for (unsigned i = 1; i <= 200; ++i) runtime_clock_tick(30250 + 50 * i);
+	CHECK(dvfs.policy.locked && !clock_test.bells, "less than ten seconds since the first fresh sample");
+	runtime_clock_tick(40300);
+	CHECK(!dvfs.policy.locked && dvfs.policy.need_progress && !clock_test.bells,
+	    "normal thermal recovery still requires a new fence");
+}
+
+static void
+recovery_policy_guards(void)
+{
+	rp_start(true);
+	rp_recover();
+	dvfs.policy.rearm = false;
+	*reg(0x0c2630dc) = TSENS_VALID | (10 * ALIOTH_GPU_HOT + 100);
+	CHECK(recovery_policy_resume() && dvfs.policy.locked && !dvfs.policy.cooling &&
+	    dvfs.policy.stopped && !dvfs_blocked && !clock_test.bells, "hard trip with rearm off stays at 305");
+	*reg(0x0c2630dc) = TSENS_VALID | 420;
+	rp_recover();
+	CHECK(recovery_policy_resume() && dvfs.policy.locked && !dvfs_blocked &&
+	    dvfs.confirmed == 1 && !clock_test.bells && gpu_hangs == 2, "prior floor lock survives another reset");
+}
+
+static void
+recovery_policy_unarmed(void)
+{
+	rp_start(false);
+	rp_recover();
+	CHECK(recovery_policy_resume() && !dvfs_armed && !dvfs.policy.mode && !dvfs.confirmed &&
+	    !clock_test.bells && !runtime_clock_tick(30300), "no governor added on recovery");
+}
+
+static void
+recovery_policy_failed_epoch(void)
+{
+	rp_start(true);
+	dvfs.epoch.failed = true;
+	rp_recover();
+	CHECK(recovery_policy_resume() && dvfs.policy.locked && !dvfs.policy.cooling &&
+	    !dvfs_blocked && dvfs.epoch.failed && dvfs.confirmed == 1 && !clock_test.bells,
+	    "old vote failure stays terminal with fresh verified floor");
+}
+
+static void
+rp_invalid_recovery(unsigned what)
+{
+	rp_start(true);
+	rp_recover();
+	if (what == 0) rest_gmu_hz = 305500000;
+	if (what == 1) hfi->queue[1].write += 4;
+	if (what == 2) gpu_dropped++;
+	if (what == 3) gpu_timed--;
+	if (what == 4) hfi_number = 6;
+	CHECK(!recovery_policy_resume() && dvfs_blocked && dvfs.policy.locked &&
+	    !dvfs_last_hz && !clock_test.bells, "unverified restart %u cannot vote", what);
+}
+
+static void recovery_policy_bad_count(void) { rp_invalid_recovery(0); }
+static void recovery_policy_reply(void) { rp_invalid_recovery(1); }
+static void recovery_policy_drop(void) { rp_invalid_recovery(2); }
+static void recovery_policy_timed(void) { rp_invalid_recovery(3); }
+static void recovery_policy_sequence(void) { rp_invalid_recovery(4); }
+
 #define GPU_REST_POLICY_SCENARIOS \
+	{ "recovery_policy_cycle", recovery_policy_cycle }, \
+	{ "recovery_policy_rearm", recovery_policy_rearm }, \
+	{ "recovery_policy_cooling", recovery_policy_cooling }, \
+	{ "recovery_policy_guards", recovery_policy_guards }, \
+	{ "recovery_policy_unarmed", recovery_policy_unarmed }, \
+	{ "recovery_policy_failed_epoch", recovery_policy_failed_epoch }, \
+	{ "recovery_policy_bad_count", recovery_policy_bad_count }, \
+	{ "recovery_policy_reply", recovery_policy_reply }, \
+	{ "recovery_policy_drop", recovery_policy_drop }, \
+	{ "recovery_policy_timed", recovery_policy_timed }, \
+	{ "recovery_policy_sequence", recovery_policy_sequence }, \
 	{ "rest_policy_settle", rest_policy_settle }, \
 	{ "rest_policy_cycle", rest_policy_cycle }, { "rest_policy_floor", rest_policy_floor }, \
 	{ "rest_policy_unarmed", rest_policy_unarmed }, { "rest_policy_refuse", rest_policy_refuse }, \

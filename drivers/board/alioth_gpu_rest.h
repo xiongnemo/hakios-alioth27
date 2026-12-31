@@ -78,7 +78,7 @@ gx_quiet(void)
 	return !dvfs_blocked && !core_stuck && !gpu_gx_lost && core_runs && zap_is_loaded &&
 	    gmu_space_is_on && core_space_is_on && core_ring.memory && core_scratch.memory &&
 	    !__atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE) &&
-	    !__atomic_load_n(&gpu_hangs, __ATOMIC_RELAXED) && !__atomic_load_n(&gpu_dropped, __ATOMIC_RELAXED) &&
+	    gpu_recovery_health_ok() &&
 	    gpu_completed_fence() == gpu_fence && ring_at == ring_sent && rest_llc_ready() &&
 	    gx_queues_idle() && rd(rscc.base + RSCC_SEQ_MEM_0_DRV0) == 0xeaaae5a0 &&
 	    !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP) && !rd(rscc.base + RSCC_SEQ_BUSY_DRV0) &&

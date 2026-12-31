@@ -4483,7 +4483,7 @@ stale_stop(void)
  * the same interface, and one that cannot read its messages does not answer "slumber".
  */
 static bool
-core_bus_halt(bool for_good)
+gpu_bus_drain(bool for_good, bool retain)
 {
 	bool acknowledged = true;
 
@@ -4499,7 +4499,7 @@ core_bus_halt(bool for_good)
 	for (int i = 0; i < 10000 && !(rd(gbif.base + GBIF_HALT_ACK) & 1); i++) {
 		spin_us(10);
 	}
-	if (kll.changed && !(rd(gbif.base + GBIF_HALT_ACK) & 1)) {
+	if ((kll.changed || retain) && !(rd(gbif.base + GBIF_HALT_ACK) & 1)) {
 		hakios_say("gpu-llc: first halt ack missing\n");
 		acknowledged = false;
 	}
@@ -4508,13 +4508,19 @@ core_bus_halt(bool for_good)
 		spin_us(10);
 	}
 	acknowledged &= (rd(gbif.base + GBIF_HALT_ACK) & 3) == 3;
-	/* The lease ends under the halt, never while transactions can restart.
-	 * GPU recovery is incompatible with the lease and was rejected up front. */
-	if (kll.changed && !kll.poisoned && !kll_stop(acknowledged)) acknowledged = false;
+	/* Only the full K40 restart keeps both routes and all mappings.
+	 * Final shutdown still returns the lease under the halt. */
+	if (!retain && kll.changed && !kll.poisoned && !kll_stop(acknowledged)) acknowledged = false;
 	if (!for_good) {
 		wr(gbif.base + GBIF_HALT, 0);
 	}
 	return acknowledged;
+}
+
+static bool
+core_bus_halt(bool for_good)
+{
+	return gpu_bus_drain(for_good, false);
 }
 
 static bool core_stuck;                 /* the 3D core has not finished what it was given, and is not waited for */
@@ -4795,6 +4801,9 @@ static uint64_t gpu_ticks;              /* how long the core has worked on the s
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
+/* Boot-arg adreno_recover=1 restarts K40 GMU and GX after a hang, off by default, incompatible with gpu_recover=1. */
+static bool adreno_recover;
+static uint32_t gpu_restarts;
 static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
 static uint32_t gpu_recoveries;         /* ... and how many times that has been done in this run */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
@@ -4975,10 +4984,15 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
 	case 0x06:                              /* GMEM_BASE */
 	case 0x08:                              /* PP_PGTABLE */
-	case 0x09:                              /* FAULTS */
 	case 0x0a:                              /* SUSPENDS */
 	case 0x11:                              /* RAYTRACING */
 		*value = 0;
+		return true;
+	case 0x48524631:                        /* HRF1: wait reports the individual fence outcome */
+		*value = adreno_recover;
+		return true;
+	case 0x09:                              /* FAULTS: successful full resets, independent of health telemetry */
+		*value = __atomic_load_n(&gpu_restarts, __ATOMIC_ACQUIRE);
 		return true;
 	case 0x02:                              /* GMEM_SIZE */
 		*value = gpu_profile->gmem_bytes;
@@ -6190,6 +6204,15 @@ alioth_runtime_args(uint32_t *mode, uint32_t *cap)
 	return true;
 }
 
+/* Never erase a stall from telemetry. Only a completed restart
+ * admits this many stalls to a fresh governor epoch. */
+static bool
+gpu_recovery_health_ok(void)
+{
+	return !gpu_recoveries && !__atomic_load_n(&gpu_dropped, __ATOMIC_RELAXED) &&
+	    __atomic_load_n(&gpu_hangs, __ATOMIC_RELAXED) == (adreno_recover ? gpu_restarts : 0u);
+}
+
 #include "alioth_gpu_runtime.h"
 
 static void
@@ -6276,6 +6299,144 @@ alioth_guard_tick(uint64_t now_ms)
 }
 
 #include "alioth_gpu_rest.h"
+
+/*
+ * Recovery is serialized with submission, retirement, the thermal guard
+ * and stop. Never tear down the address space or return pages to a
+ * client while the old CP can still access them. Preserve the K40 LLC
+ * lease exactly as for slumber, but a wedged CP cannot accept slumber.
+ */
+bool
+hakios_gpu_restart_enabled(void)
+{
+	return adreno_recover;
+}
+
+static bool
+restart_gmu_context(void)
+{
+	const struct gpu_space *s = &gmu_space;
+	if (!gmu_space_is_on || s->context != 1 || !s->root || !s->tables || !s->table_count ||
+	    s->tables[0].table != s->root) return false;
+	const uint64_t root = s->tables[0].phys | (1ull << 48);
+	vm_offset_t cb = smmu.base + smmu_context(s);
+	return rd(smmu.base + SMMU_SMR(GMU_MATCH)) == (SMMU_SMR_VALID | (SMMU_STREAM_MASK << 16) | GMU_STREAM) &&
+	    (rd(smmu.base + SMMU_S2CR(GMU_MATCH)) & 0x300ffu) == 1 &&
+	    (rd(smmu.base + smmu_page + SMMU_CBAR(1)) & 0x30000u) == (SMMU_CBAR_STAGE_1 & 0x30000u) &&
+	    rd(smmu.base + smmu_page + SMMU_CBA2R(1)) == SMMU_CBA2R_64_BIT &&
+	    (rd(cb + SMMU_CB_SCTLR) & ~(1u << 12)) == ((SMMU_SCTLR_ON | s->control) & ~(1u << 12)) &&
+	    rd(cb + SMMU_CB_TTBR0) == (uint32_t)root && rd(cb + SMMU_CB_TTBR0 + 4) == (uint32_t)(root >> 32) &&
+	    rd(cb + SMMU_CB_TCR) == SMMU_TCR_39_BITS && (rd(cb + SMMU_CB_TCR2) & ~0x60u) == SMMU_TCR2 &&
+	    rd(cb + SMMU_CB_MAIR0) == SMMU_MAIR0 && !rd(cb + SMMU_CB_MAIR1) &&
+	    !(rd(cb + SMMU_CB_TLBSTATUS) & 1) && !(rd(cb + SMMU_CB_FSR) & SMMU_FSR_ALL);
+}
+
+/* The return is NULL only on success. DONE is sampled after both
+ * bus halt acknowledgments, when no earlier writer can advance it.
+ * A refused or partial restart never fabricates completion. */
+const char *
+hakios_gpu_restart(uint32_t *done)
+{
+	if (done && core_scratch.memory && gpu_kept) *done = gpu_completed_fence();
+	if (!adreno_recover || !gpu_kept || !done || !core_scratch.memory ||
+	    !core_ring.memory || !gpu_fence || dvfs_blocked || gpu_gx_lost || core_stuck ||
+	    gx_rest.phase != GX_UP || !zap_is_loaded || !core_runs || !core_space_is_on ||
+	    !gpu_recovery_health_ok() || gpu_restarts >= GPU_RECOVERIES ||
+	    !__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&dvfs_quiesced, __ATOMIC_ACQUIRE)) return "preflight";
+
+	if (*done == gpu_fence) return "late";
+	if ((int32_t)(gpu_fence - *done) <= 0) return "fence";
+	const uint32_t saved_step = step, saved_newest = newest_step;
+	const bool saved_quiet = quiet;
+	const char *failed = "power";
+	gx_measure_gate(true);
+	__atomic_store_n(&dvfs_last_hz, 0, __ATOMIC_RELEASE);
+	gx_rest.phase = GX_DRAIN;
+	quiet = true;
+	gpu_count_event(&gpu_hangs);
+	if (!rest_llc_awake() || !rest_gmu_ready() || !gx_queues_idle() ||
+	    rd(rscc.base + RSCC_SEQ_BUSY_DRV0) || (rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) goto out;
+	failed = "contexts";
+	if (!restart_gmu_context() || !rest_llc_ready()) goto out;
+
+	/* As on 16.5: open the AHB fence BEFORE CM3 reset. Do not reuse
+	 * core_bus_halt(true)'s final-stop release of live LLC slices. */
+	failed = "cm3";
+	wr(gmu.base + GMU_AHB_FENCE_STATUS_CLR, 7);
+	wr(gmu.base + GMU_AO_AHB_FENCE_CTRL, 0);
+	if (rd(gmu.base + GMU_AO_AHB_FENCE_CTRL) != 0) goto out;
+	wr(gmu.base + GMU_CM3_SYSRESET, 1);
+	gmu_runs = gmu_talks = false;
+	if (rd(gmu.base + GMU_CM3_SYSRESET) != 1) goto out;
+	failed = "halt";
+	if (!rest_cx_live() || !(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) ||
+	    (rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0u) || !gpu_bus_drain(true, true)) goto out;
+	*done = gpu_completed_fence();
+	if ((int32_t)(gpu_fence - *done) < 0) goto out;
+	failed = "gx";
+	if (!(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) ||
+	    (rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS) & 0xc0u)) goto out;
+	wr(gpu.base + RBBM_SW_RESET_CMD, 1);
+	(void)rd(gpu.base + RBBM_SW_RESET_CMD);
+	spin_us(100);
+	wr(gpu.base + RBBM_SW_RESET_CMD, 0);
+	core_runs = core_is_on = false;
+	gx_rest.phase = GX_DOWN;
+	gx_off();
+	if (!rest_cx_live() || (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) goto out;
+	wr(gbif.base + GBIF_HALT, 0);
+	if (rd(gbif.base + GBIF_HALT)) goto out;
+	failed = "rscc";
+	if (!gx_rscc_sleep() || !restart_gmu_context()) goto out;
+	gx_rest.phase = GX_WAKING;
+	failed = "gmu";
+	if (!rest_gmu_restart()) goto out;
+	failed = "route";
+	if (!rest_llc_resume() || !restart_gmu_context()) goto out;
+
+	/* No replay. A stale sentinel or a nonzero RPTR must never pass. */
+	*(volatile uint32_t *)core_scratch.memory = 0;
+	to_memory(core_scratch.memory, 64);
+	ring_at = ring_sent = 0;
+	step = 20;
+	failed = "sqe";
+	if (!step_core_start()) goto out;
+	step = 21;
+	failed = "selftest";
+	if (!step_core_commands() || !rest_llc_ready() || !restart_gmu_context() ||
+	    !gx_queues_idle() || gpu_completed_fence() != *done || ring_at != ring_sent ||
+	    rd(gpu.base + CP_RB_RPTR) != ring_at || (rd(gpu.base + RBBM_STATUS) & ~1u) ||
+	    rd(gpu.base + CP_HW_FAULT)) goto out;
+
+	/* All abandoned IBs are now unreachable. Publish the same epoch to
+	 * the guard and every fence consumer under the submission lock. */
+	*(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) = gpu_fence;
+	to_memory(core_scratch.memory + GPU_FENCE_AT, 4);
+	gpu_timed = gpu_fence;
+	__atomic_add_fetch(&gpu_restarts, 1, __ATOMIC_RELEASE);
+	failed = "guard";
+	if (!recovery_policy_resume()) {
+		/* No waiter can interleave under gGPULock. Leave even a
+		 * failed post-test handoff quarantined. */
+		__atomic_sub_fetch(&gpu_restarts, 1, __ATOMIC_RELEASE);
+		*(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) = *done;
+		to_memory(core_scratch.memory + GPU_FENCE_AT, 4);
+		gpu_timed = *done;
+		goto out;
+	}
+	gx_rest.phase = GX_UP;
+	gx_rest.idle = 0;
+	gx_measure_gate(false);
+	failed = NULL;
+out:
+	step = saved_step;
+	newest_step = saved_newest;
+	quiet = saved_quiet;
+	if (failed && gx_rest.phase != GX_FAILED) (void)gx_rest_fail(failed);
+	return failed;
+}
+
 
 /*
  * Boot-arg gpu_rest=1 tests one GX cycle before publication on alioth, 2 sleeps when idle (lit or dark) and wakes at submission, default 0.
@@ -7192,6 +7353,11 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
+			unsigned enable = 0;
+			if (PE_parse_boot_argn("adreno_recover", &enable, sizeof(enable)) && enable == 1) {
+				adreno_recover = !gpu_recover && alioth_board(hakios_board()) && GPU_IS_A650;
+				hakios_say("gpu-restart: full=%u legacy=%u\n", (unsigned)adreno_recover, gpu_recover);
+			}
 			/* before any client exists: gpu_address_span() must not change under a live buffer */
 			PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
 			cb_watch_start();

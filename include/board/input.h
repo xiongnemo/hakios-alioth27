@@ -200,6 +200,8 @@ void hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t b
 void hakios_gpu_report(const char *why);
 void hakios_gpu_submission_dropped(void);
 bool hakios_gpu_recover(void);
+bool hakios_gpu_restart_enabled(void);
+const char *hakios_gpu_restart(uint32_t *done);
 void hakios_gpu_stop(void);
 #endif
 

@@ -3715,6 +3715,10 @@ enum arcturus_engine_status arcturus_engine_cb_status(arcturus_engine_cb* cb) {
     return static_cast<enum arcturus_engine_status>(cb->cb->status());
 }
 
+int arcturus_engine_cb_fence_timed_out(arcturus_engine_cb* cb) {
+    return cb && cb->cb->fenceTimedOut();
+}
+
 const char* arcturus_engine_cb_error(arcturus_engine_cb* cb) {
     syncOne(cb);
     return cb->cb->error().c_str();

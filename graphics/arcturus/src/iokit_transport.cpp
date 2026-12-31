@@ -30,6 +30,8 @@ public:
         case kIOReturnNoMemory: return ENOMEM;
         case kIOReturnBadArgument: return EINVAL;
         case kIOReturnTimeout: return ETIMEDOUT;
+        case kIOReturnNotResponding: return request == kWaitFence ? ETIME : EIO;
+        case kIOReturnAborted: return request == kWaitFence ? ECANCELED : EIO;
         case kIOReturnBusy: return EBUSY;
         case kIOReturnNotFound: return ENOENT;
         case kIOReturnUnsupported: return ENOSYS;

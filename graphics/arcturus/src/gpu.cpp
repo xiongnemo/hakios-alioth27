@@ -20,6 +20,14 @@ MsmTimespec deadline(Transport& t, int64_t ns) {
 }
 }  // namespace
 
+Gpu::Gpu(std::unique_ptr<Transport> transport, bool shotWorker)
+    : shotWorker_(shotWorker), t_(std::move(transport)) {
+#if ARCTURUS_ENGINE_CHIP == 650
+    uint64_t version = 0;
+    fenceRecovery_ = chipId() == 0x06050002u && param(kParamFenceRecovery, &version) == 0 && version == 1;
+#endif
+}
+
 int Gpu::param(uint32_t which, uint64_t* value) {
     MsmParam p{};
     p.pipe = kPipe3D;
