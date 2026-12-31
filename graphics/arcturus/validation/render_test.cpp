@@ -7731,6 +7731,45 @@ TEST(generate_mipmaps_of_a_cube_makes_each_faces_own_levels) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// generateMipmaps of a volume: each plane of a level the average of the two above it, and of four pixels in each. Planes
+// of 0x20, 0x60, 0x40 and 0x80 give 0x40 and 0x60, and those 0x50.
+TEST(generate_mipmaps_of_a_volume_averages_its_planes) {
+    Rig r;
+    std::string why;
+    TextureDesc d;
+    d.type = TextureType::k3D;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = d.height = 16;
+    d.depth = 4;
+    d.mipLevels = 3;
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    auto t = Texture::make(*r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) return;
+    const uint32_t value[4] = {0x20202020u, 0x60606060u, 0x40404040u, 0x80808080u};
+    for (uint32_t z = 0; z < 4; z++) {
+        const std::vector<uint32_t> plane(16 * 16, value[z]);
+        CHECK(t->replaceSlices(0, 0, 0, z, 16, 16, 1, plane.data(), 64, 0, &why));
+    }
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->generateMipmaps(*t));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    auto all = [&](uint32_t l, uint32_t z, uint32_t side, uint32_t want) {
+        std::vector<uint32_t> got(side * side, 0);
+        CHECK(t->readSlices(l, 0, 0, z, side, side, 1, got.data(), side * 4, 0, &why));
+        for (uint32_t v : got) if (v != want) return false;
+        return true;
+    };
+    CHECK(all(1, 0, 8, 0x40404040u));
+    CHECK(all(1, 1, 8, 0x60606060u));
+    CHECK(all(2, 0, 4, 0x50505050u));
+    CHECK(all(0, 3, 16, 0x80808080u));
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 // RGB10A2Unorm, Resident Evil 4's main colour target: FMT 10_10_10_2_UNORM to the TP and 10_10_10_2_UNORM_DEST to the
 // RB (fd6_format_table.c's colour column) -- a draw into it names the second in RB_MRT_BUF_INFO, and a 2D copy reads
 // the first and writes the second, giving the words back as they were. The twin: RGBA8, whose two columns are one.

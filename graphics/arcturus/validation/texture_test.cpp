@@ -201,7 +201,9 @@ TEST(texture_make_lays_the_memory_out_and_refuses_by_name) {
     d.type = TextureType::k3D;
     d.mipLevels = 2;
     d.width = d.height = 4;
-    CHECK(has(refusedMake(r, d), "a 3D texture 1 deep of 2 levels: 1 to 2048 slices are served, of one level for a 3D texture"));
+    d.format = PixelFormat::kDepth32Float;   // a tiled plane has no volume
+    d.usage = kTextureUsageRenderTarget;
+    CHECK(has(refusedMake(r, d), "a 3D texture 1 deep of 2 levels: 1 to 2048 slices are served"));
     d = TextureDesc{};
     d.depth = 2;
     CHECK(has(refusedMake(r, d), "a depth of 2 for a texture of type 2: only a 3D texture or a 2D array has slices"));
@@ -862,9 +864,6 @@ TEST(a_compressed_volume_is_mip_major_with_a_minimum_slice_pitch) {
     d.format = PixelFormat::kASTC_4x4_HDR;
     CHECK(!Texture::make(r.gpu, d, &why));
     d.format = PixelFormat::kETC2_RGB8;
-    d.type = TextureType::k2DArray;
-    CHECK(!Texture::make(r.gpu, d, &why));
-    d.type = TextureType::k3D;
     d.depth = 16;
     d.width = d.height = 6;
     d.mipLevels = 5;   // 16 in Z gives five levels, despite X and Y being 6
@@ -879,6 +878,149 @@ TEST(a_compressed_volume_is_mip_major_with_a_minimum_slice_pitch) {
     CHECK(t->replaceSlices(4, 0, 0, 0, 1, 1, 1, src, 8, 0, &why));
     CHECK(memcmp(static_cast<const uint8_t*>(t->contents()) + 30 * 4096, src, 8) == 0);
     CHECK(!t->replaceSlices(4, 0, 0, 1, 1, 1, 1, src, 8, 0, &why));
+}
+
+// What System Check's metal.bounds.regions does: every slice of every level written, and only then all of them read back,
+// so that two that share memory show. Sides that are no multiple of any block.
+static void everySliceKeepsItsOwnBytes(Rig& r, TextureDesc d) {
+    std::string why;
+    d.width = 37;
+    d.height = d.type == TextureType::kCube || d.type == TextureType::kCubeArray ? 37 : 23;
+    d.mipLevels = 6;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (!t) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    const FormatInfo& f = t->info();
+    auto bytesOf = [&](uint32_t l, uint32_t z, size_t size) {
+        std::vector<uint8_t> v(size);
+        uint32_t x = 0x9e3779b9u * (1 + z + 64 * l);
+        for (auto& b : v) b = uint8_t((x = x * 1664525u + 1013904223u) >> 16);
+        return v;
+    };
+    for (int back = 0; back < 2; back++) {
+        for (uint32_t l = 0; l < d.mipLevels; l++) {
+            const uint32_t w = std::max(1u, d.width >> l), h = std::max(1u, d.height >> l);
+            const uint32_t slices = d.type == TextureType::k3D ? std::max(1u, d.depth >> l) : d.depth;
+            const uint64_t row = uint64_t((w + f.blockW - 1) / f.blockW) * f.bytesPerPixel, rows = (h + f.blockH - 1) / f.blockH;
+            for (uint32_t z = 0; z < slices; z++) {
+                const auto want = bytesOf(l, z, row * rows);
+                if (!back) {
+                    CHECK(t->replaceSlices(l, 0, 0, z, w, h, 1, want.data(), row, 0, &why));
+                } else {
+                    std::vector<uint8_t> got(row * rows);
+                    CHECK(t->readSlices(l, 0, 0, z, w, h, 1, got.data(), row, 0, &why));
+                    CHECK(got == want);
+                }
+            }
+        }
+    }
+}
+
+TEST(every_level_and_slice_of_an_array_a_cube_and_a_volume_is_its_own) {
+    Rig r;
+    for (PixelFormat f : {PixelFormat::kETC2_RGB8, PixelFormat::kEAC_RGBA8, PixelFormat::kASTC_4x4_LDR, PixelFormat::kASTC_5x5_LDR,
+                          PixelFormat::kASTC_8x5_LDR, PixelFormat::kASTC_10x6_LDR, PixelFormat::kASTC_12x12_LDR, PixelFormat::kRGBA8Unorm}) {
+        TextureDesc d;
+        d.format = f;
+        d.usage = kTextureUsageRead;
+        d.type = TextureType::k2DArray;
+        d.depth = 3;
+        everySliceKeepsItsOwnBytes(r, d);
+        d.type = TextureType::kCube;
+        d.depth = 6;
+        everySliceKeepsItsOwnBytes(r, d);
+        d.type = TextureType::kCubeArray;
+        d.depth = 12;
+        everySliceKeepsItsOwnBytes(r, d);
+    }
+    for (PixelFormat f : {PixelFormat::kR8Unorm, PixelFormat::kRG8Unorm, PixelFormat::kRGBA8Unorm, PixelFormat::kBGRA8Unorm,
+                          PixelFormat::kRGB10A2Unorm, PixelFormat::kR32Float, PixelFormat::kRGBA16Float, PixelFormat::kRGBA32Float}) {
+        TextureDesc d;
+        d.format = f;
+        d.usage = kTextureUsageRead | kTextureUsageWrite;
+        d.type = TextureType::k3D;
+        d.depth = 5;
+        everySliceKeepsItsOwnBytes(r, d);
+    }
+}
+
+// A cube of blocks with levels: the 2D block layout six times over, the descriptor a cube's.
+// 64 x 64 ETC2_RGB8, 3 levels: 16, 8, 4 blocks across are 128, 64, 32 bytes, 512 aligned; 16 + 8 + 4 rows, 14336 bytes,
+// 16384 a face.
+TEST(a_cube_of_compressed_blocks_is_six_chains_of_levels) {
+    using namespace a6xx;
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kETC2_RGB8;
+    d.type = TextureType::kCube;
+    d.width = d.height = 64;
+    d.depth = 6;
+    d.mipLevels = 3;
+    d.usage = kTextureUsageRead;
+    std::string why;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK_EQ(t->sliceBytes(), 16384u);
+    CHECK_EQ(t->buffer()->length(), 6 * 16384u);
+    CHECK_EQ(t->level(1).offset, 16 * 512u);
+    CHECK_EQ(t->level(2).offset, 24 * 512u);
+    const TexConst c = t->sampledDescriptor();
+    CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_MIPLVLS__MASK) >> A6XX_TEX_CONST_0_MIPLVLS__SHIFT, 2u);
+    CHECK_EQ((c.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_CUBE));
+    CHECK_EQ((c.dword[3] & A6XX_TEX_CONST_3_ARRAY_PITCH__MASK) >> A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT, 4u);
+    CHECK_EQ((c.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 1u);
+    d.usage = kTextureUsageRead | kTextureUsageWrite;   // still sampled alone
+    CHECK(has(refusedMake(r, d), "a compressed format is sampled alone"));
+    d.usage = kTextureUsageRead;
+    d.type = TextureType::k1DArray;
+    d.height = 1;
+    CHECK(Texture::make(r.gpu, d, &why) == nullptr);
+}
+
+// A plain volume with levels: the layout of a compressed one with blocks of one pixel, sampled and stored level by level.
+// 128 x 64 x 8 RGBA8, 3 levels: 512 bytes a row and 32 KiB a plane, 256 and 8 KiB, 256 (the pitch stops halving) and 4 KiB.
+TEST(a_plain_volume_has_levels) {
+    using namespace a6xx;
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.type = TextureType::k3D;
+    d.width = 128;
+    d.height = 64;
+    d.depth = 8;
+    d.mipLevels = 3;
+    d.usage = kTextureUsageRead | kTextureUsageWrite;
+    std::string why;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK_EQ(t->sliceBytes(0), 32768u);
+    CHECK_EQ(t->sliceBytes(1), 8192u);
+    CHECK_EQ(t->sliceBytes(2), 4096u);
+    CHECK_EQ(t->level(1).offset, 8 * 32768u);
+    CHECK_EQ(t->level(2).offset, 8 * 32768u + 4 * 8192u);
+    CHECK_EQ(t->buffer()->length(), 8 * 32768u + 4 * 8192u + 2 * 4096u);
+    const TexConst c = t->sampledDescriptor();
+    CHECK_EQ((c.dword[0] & A6XX_TEX_CONST_0_MIPLVLS__MASK) >> A6XX_TEX_CONST_0_MIPLVLS__SHIFT, 2u);
+    CHECK_EQ((c.dword[3] & A6XX_TEX_CONST_3_ARRAY_PITCH__MASK) >> A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT, 8u);
+    CHECK_EQ((c.dword[3] & A6XX_TEX_CONST_3_MIN_LAYERSZ__MASK) >> A6XX_TEX_CONST_3_MIN_LAYERSZ__SHIFT, 1u);
+    CHECK_EQ((c.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 8u);
+    // a kernel's store into level 1: that level's memory, size and planes (level 0's until 2027-01-01)
+    const TexConst i = t->storageDescriptor(1);
+    CHECK_EQ(i.dword[4] | uint64_t(i.dword[5] & 0x1ffff) << 32, t->gpuAddress() + 8 * 32768u);
+    CHECK_EQ((i.dword[1] & A6XX_TEX_CONST_1_WIDTH__MASK) >> A6XX_TEX_CONST_1_WIDTH__SHIFT, 64u);
+    CHECK_EQ((i.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_3D));
+    CHECK_EQ((i.dword[3] & A6XX_TEX_CONST_3_ARRAY_PITCH__MASK) >> A6XX_TEX_CONST_3_ARRAY_PITCH__SHIFT, 2u);
+    CHECK_EQ((i.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 4u);
+    d.mipLevels = 1;   // one level: the rows it has and no more, as before
+    d.height = 9;
+    t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t) CHECK_EQ(t->sliceBytes(), 8192u);
 }
 
 // A 2D array, one level: its layers laid out as a 3D texture's slices (4096-aligned each), its descriptor the TP's 2D
@@ -1667,8 +1809,13 @@ TEST(compressed_volume_slices_match_fdl6) {
         {PixelFormat::kASTC_10x6_sRGB, PIPE_FORMAT_ASTC_10x6_SRGB},
         {PixelFormat::kETC2_RGB8, PIPE_FORMAT_ETC2_RGB8},
         {PixelFormat::kEAC_RG11Snorm, PIPE_FORMAT_ETC2_RG11_SNORM},
+        {PixelFormat::kR8Unorm, PIPE_FORMAT_R8_UNORM},
+        {PixelFormat::kRGBA8Unorm, PIPE_FORMAT_R8G8B8A8_UNORM},
+        {PixelFormat::kRGBA16Float, PIPE_FORMAT_R16G16B16A16_FLOAT},
+        {PixelFormat::kRGBA32Float, PIPE_FORMAT_R32G32B32A32_FLOAT},
     };
     const unsigned shapes[][4] = {{8,8,4,2}, {12,32,3,1}, {17,129,5,5}, {512,128,8,4}, {764,39,7,10}, {128,289,11,6}};
+    unsigned refused = 0;
     for (const auto& fmt : formats) for (const auto& shape : shapes) {
         TextureDesc d;
         d.allowBlock3D = true;
@@ -1682,6 +1829,15 @@ TEST(compressed_volume_slices_match_fdl6) {
         CHECK(fdl6_layout(&layout, dev, fmt.pipe, 1, d.width, d.height, d.depth, d.mipLevels, 1, true, false, false, nullptr));
         std::string why;
         auto t = Texture::make(r.gpu, d, &why);
+        // MIN_LAYERSZ has four bits of 4 KiB: a chain whose smallest slice is larger has no descriptor (wide texels in a
+        // tall and narrow volume), and is refused for that alone
+        const auto& last = layout.slices[d.mipLevels - 1];
+        if (last.size0 > 15 * 4096 && last.size0 != layout.slices[0].size0 >> (2 * (d.mipLevels - 1))) {
+            CHECK(t == nullptr);
+            CHECK(why.find("MIN_LAYERSZ") != std::string::npos);
+            refused++;
+            continue;
+        }
         CHECK(t != nullptr);
         if (!t) continue;
         CHECK_EQ(t->buffer()->length(), layout.size);
@@ -1691,6 +1847,7 @@ TEST(compressed_volume_slices_match_fdl6) {
             CHECK_EQ(t->sliceBytes(l), layout.slices[l].size0);
         }
     }
+    CHECK_EQ(refused, 4u);
 }
 #endif
 

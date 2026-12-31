@@ -282,7 +282,7 @@ TEST(unaligned_copies_go_through_the_2d_engine_byte_for_byte) {
     CHECK_EQ(pb[21029], 0xee);
 }
 
-TEST(copies_outside_a_buffer_and_unaligned_fills_are_refused) {
+TEST(copies_and_fills_outside_a_buffer_are_refused) {
     Rig r;
     auto a = buffer(r, 4096), b = buffer(r, 4096);
     auto cb = r.queue->commandBuffer();
@@ -296,7 +296,37 @@ TEST(copies_outside_a_buffer_and_unaligned_fills_are_refused) {
     CHECK_EQ(handled.load(), 1);
     CHECK_EQ(r.fake->stats().submits, 0u);    // nothing of it reached the GPU
     auto cb2 = r.queue->commandBuffer();
-    CHECK(!cb2->fill(*b, 2, 4, 0));
+    CHECK(!cb2->fill(*b, 4093, 4, 0));
+    CHECK(!cb2->fill(*b, 4097, 1, 0));
+}
+
+// Metal asks for multiples of 4 on macOS alone. Every offset in a word with every short length, and long ones at odd
+// places: the bytes asked for, and none beside them. (System Check's blits: 25 bytes at 23901 ended the command buffer.)
+TEST(a_fill_of_any_offset_and_length_writes_those_bytes_alone) {
+    Rig r;
+    constexpr uint32_t kBytes = 1 << 16;
+    auto b = buffer(r, kBytes);
+    auto* p = static_cast<uint8_t*>(b->contents());
+    auto check = [&](uint64_t at, uint64_t length) {
+        memset(p, 0x11, kBytes);
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->fill(*b, at, length, 0xa5));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        bool ok = true;
+        for (uint64_t i = 0; i < kBytes; i++) ok = ok && p[i] == (i >= at && i < at + length ? 0xa5 : 0x11);
+        CHECK(ok);
+        if (!ok) std::printf("       %llu bytes at %llu\n", (unsigned long long)length, (unsigned long long)at);
+    };
+    for (uint64_t at = 60; at < 68; at++) {
+        for (uint64_t length = 1; length <= 12; length++) check(at, length);
+    }
+    check(23901, 25);
+    check(1, kBytes - 2);
+    check(kBytes - 3, 3);
+    check(4099, 40000);
+    CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
 TEST(enqueued_commands_hold_later_commits_and_withdraw_abandoned_reservations) {

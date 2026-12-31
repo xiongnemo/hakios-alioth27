@@ -7366,13 +7366,21 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 							   faces ? (unsigned)[descriptor width] : type == MTLTextureType1DArray ? 1 : (unsigned)[descriptor height],
 							   (unsigned)layers, (unsigned)[descriptor mipmapLevelCount], (unsigned)usage);
 	} else if ([descriptor textureType] == MTLTextureType3D) {
-		unsigned bw, bh, bytes;
-		const BOOL blocks = arcturus_engine_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && bw > 1;
 		if ([descriptor depth] > UINT32_MAX || [descriptor mipmapLevelCount] > UINT32_MAX)
 			return hm_refuse_texture(@"the volume depth or level count exceeds 32 bits");
 		texture = arcturus_engine_texture_new_layered(_gpu, MTLTextureType3D, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 							   (unsigned)[descriptor height], (unsigned)[descriptor depth],
-							   blocks ? (unsigned)[descriptor mipmapLevelCount] : 1, (unsigned)usage);
+							   (unsigned)[descriptor mipmapLevelCount], (unsigned)usage);
+		/* (a chain of levels this GPU's descriptor cannot hold -- MIN_LAYERSZ, texture.cpp -- as the one level every volume
+		 * had until 2027-01-01, and said) */
+		if (texture == NULL && [descriptor mipmapLevelCount] > 1) {
+			HM_ONCE("a %lux%lux%lu volume of %lu levels has only its first: %s\n", (unsigned long)[descriptor width],
+				(unsigned long)[descriptor height], (unsigned long)[descriptor depth], (unsigned long)[descriptor mipmapLevelCount],
+				arcturus_engine_error());
+			texture = arcturus_engine_texture_new_layered(_gpu, MTLTextureType3D, (unsigned)[descriptor pixelFormat],
+								   (unsigned)[descriptor width], (unsigned)[descriptor height],
+								   (unsigned)[descriptor depth], 1, (unsigned)usage);
+		}
 	} else if (hm_compress(descriptor, usage)) {
 		texture = arcturus_engine_texture_new_compressed(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
 							      (unsigned)[descriptor height], (unsigned)usage);

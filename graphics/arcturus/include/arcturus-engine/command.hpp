@@ -7,9 +7,9 @@
 //   CommandBuffer       Metal's states (not enqueued, enqueued, committed, scheduled, completed, error); its
 //                       packets go into a buffer of the queue's (returned to the queue once the GPU is done with it)
 //   BlitEncoder         copy and fill of buffers, by the command processor: CP_MEMCPY and CP_MEM_WRITE (pm4.hpp).
-//                       Offsets and lengths are in bytes and must be multiples of 4: the command processor moves
-//                       words. Metal on macOS asks the same of copies; a blit that is not aligned is refused with
-//                       the reason, and the command buffer ends in the error state, as Metal's does on a bad blit.
+//                       Offsets and lengths are in bytes. The command processor moves words: what is not a whole
+//                       word goes through the 2D engine, byte for byte. A blit outside a buffer is refused with the
+//                       reason, and the command buffer ends in the error state, as Metal's does on a bad blit.
 #pragma once
 
 #include <atomic>
@@ -202,6 +202,7 @@ private:
 public:
     // -generateMipmapsForTexture:: every level past 0 made from the one above it, halved with linear filtering, in order
     bool generateMipmaps(const Texture& texture, const render::Options& options = render::Options{});
+    bool generateVolumeLevels(const Texture& t, const render::Options& options);   // generateMipmaps of a 3D texture
     // a blit the caller could not record (a buffer not in the GPU's memory, say): the buffer ends in the error state
     void refuse(const std::string& why) { fail(why); }
     // a buffer it uses, kept alive until it completes (the owner may let go of it before that)

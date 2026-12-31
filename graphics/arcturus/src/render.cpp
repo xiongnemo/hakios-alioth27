@@ -150,7 +150,7 @@ MrtWords mrtWords(const Texture& t, uint32_t level, uint32_t slice = 0) {
     const TextureLevel L = t.level(level);
     MrtWords m{};
     // (a layer, a face or a depth plane: the slices are one 2D layout each, sliceBytes apart -- fd6_layout.c's layer_size)
-    const uint64_t base = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes() : 0);
+    const uint64_t base = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes(level) : 0);
     // (a compressed one tiled, its components WZYX whatever the format's swap: "CCU ignores swap and always uses WZYX
     // when tiled", fd6_pipe2swap in fd6_format_table.c:370-375, which is what the sampled view reads it with)
     m.bufInfo = rbMrtBufInfo(colorFmt(f), t.compressed() ? TILE6_3 : TILE6_LINEAR, t.compressed() ? WZYX : f.swap);
@@ -1039,7 +1039,7 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
     const bool wholeLayout = tile != TILE6_LINEAR && target.samples() > 1;
     const uint32_t W = wholeLayout ? uint32_t(L.pitch / f.bytesPerPixel) : L.width * target.samples();
     const uint32_t H = wholeLayout ? (L.height + 15) / 16 * 16 : L.height;
-    const uint64_t at = target.levelAddress(level) + (slice != 0 ? uint64_t(slice) * target.sliceBytes() : 0);
+    const uint64_t at = target.levelAddress(level) + (slice != 0 ? uint64_t(slice) * target.sliceBytes(level) : 0);
     const uint32_t blit = rb2dBlitCntlClear(colorFmt(f), c.ifmt) | clear2dWord;
     reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
     reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
@@ -1952,7 +1952,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (pass.depth != nullptr && (!staticsCached || (ex & kStaticsZs))) {
         const Texture& d = *pass.depth;
         // (a depth array's layer: that many tiled planes on, sliceBytes apart)
-        const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
+        const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes(pass.depthLevel);
         // (in a tile the depths are in their bin, BASE_GMEM the plan's: tu6_emit_zs's tu_attachment_gmem_offset)
         regs(sZs, REG_A6XX_RB_DEPTH_BUFFER_INFO,
              {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
@@ -2688,7 +2688,7 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
         // the bottom the rows after the last (turnip: tu_attachment_store_unaligned, "x2/y2 can be unaligned if equal
         // to the size of the image, since it will write into padding space"). What it stores there is what it
         // loaded, but both must lie inside the texture's buffer.
-        const uint64_t base = t.levelAddress(a.level) + (a.slice != 0 ? uint64_t(a.slice) * t.sliceBytes() : 0);
+        const uint64_t base = t.levelAddress(a.level) + (a.slice != 0 ? uint64_t(a.slice) * t.sliceBytes(a.level) : 0);
         const uint64_t start = base - t.buffer()->gpuAddress();
         if (L.pitch < uint64_t(alignUp(W, kGmemAlignW)) * f.bytesPerPixel * S || L.pitch % 64 != 0 ||
             start + uint64_t(alignUp(H, kGmemAlignH)) * L.pitch > t.buffer()->length()) {
@@ -2993,7 +2993,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         const Texture& t = resolving ? *a.resolve : *a.texture;
         const uint32_t level = resolving ? a.resolveLevel : a.level, slice = resolving ? 0 : a.slice;
         const FormatInfo& f = t.info();
-        const uint64_t base = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes() : 0);
+        const uint64_t base = t.levelAddress(level) + (slice != 0 ? uint64_t(slice) * t.sliceBytes(level) : 0);
         const uint32_t samples = t.samples() == 4 ? A6XX_RB_BLIT_DST_INFO_SAMPLES(MSAA_FOUR) : t.samples() == 2 ? A6XX_RB_BLIT_DST_INFO_SAMPLES(MSAA_TWO) : 0u;
         if (t.compressed()) {
             // A UBWC attachment: the destination as fdl6_view_init gives it for a blit (RB_BLIT_DST_INFO: TILE6_3, the
@@ -6219,6 +6219,51 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     return true;
 }
 
+// A volume's levels. The 2D engine filters within one plane, so a plane of the smaller level is made in two steps: the two
+// planes it lies between are each halved into the odd and the even rows of an image twice as high, and that image is halved
+// in its height, which averages the two.
+bool CommandBuffer::generateVolumeLevels(const Texture& t, const render::Options& options) {
+    const uint64_t base = t.gpuAddress() - t.buffer()->gpuAddress();
+    std::string why;
+    auto rows = [&](const std::shared_ptr<Buffer>& buffer, uint64_t offset, uint64_t pitch, uint32_t w, uint32_t h) {
+        TextureDesc d;
+        d.format = t.format();
+        d.width = w;
+        d.height = h;
+        d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+        std::shared_ptr<Texture> made = Texture::overBuffer(buffer, offset, pitch, d, &why);
+        if (made != nullptr) keepAlive(made);
+        return made;
+    };
+    for (uint32_t l = 1; l < t.levels(); l++) {
+        const TextureLevel a = t.level(l - 1), b = t.level(l);
+        const uint32_t from = std::max(1u, t.depth() >> (l - 1)), to = std::max(1u, t.depth() >> l);
+        std::shared_ptr<Buffer> pair;
+        if (from > 1) {
+            pair = queue_.takeBuffer(2 * b.pitch * b.height, &why, false);
+            if (pair == nullptr) return fail("no memory for a volume's level " + std::to_string(l) + ": " + why);
+            slabs_.push_back(pair);
+        }
+        for (uint32_t z = 0; z < to; z++) {
+            const render::BlitRect whole{0, 0, a.width, a.height}, half{0, 0, b.width, b.height};
+            auto target = rows(t.buffer(), base + b.offset + uint64_t(z) * t.sliceBytes(l), b.pitch, b.width, b.height);
+            if (target == nullptr) return fail("a volume's level " + std::to_string(l) + ": " + why);
+            for (uint32_t k = 0; k < (from > 1 ? 2u : 1u); k++) {
+                auto plane = rows(t.buffer(), base + a.offset + uint64_t(std::min(2 * z + k, from - 1)) * t.sliceBytes(l - 1), a.pitch, a.width, a.height);
+                auto into = from > 1 ? rows(pair, k * b.pitch, 2 * b.pitch, b.width, b.height) : target;
+                if (plane == nullptr || into == nullptr) return fail("a volume's level " + std::to_string(l) + ": " + why);
+                if (!blit(*plane, 0, whole, *into, 0, half, true, options)) return false;
+            }
+            if (from > 1) {
+                auto both = rows(pair, 0, b.pitch, b.width, 2 * b.height);
+                if (both == nullptr) return fail("a volume's level " + std::to_string(l) + ": " + why);
+                if (!blit(*both, 0, render::BlitRect{0, 0, b.width, 2 * b.height}, *target, 0, half, true, options)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool CommandBuffer::generateMipmaps(const Texture& t, const render::Options& options) {
     // an array's or a cube's levels are every layer's: level by level, slice by slice, each (level, slice) the one-level
     // 2D view of it -- the blit addresses a level of slice 0 only
@@ -6241,6 +6286,7 @@ bool CommandBuffer::generateMipmaps(const Texture& t, const render::Options& opt
         }
         return true;
     }
+    if (t.type() == TextureType::k3D && t.levels() > 1) return generateVolumeLevels(t, options);
     for (uint32_t l = 1; l < t.levels(); l++) {
         const TextureLevel a = t.level(l - 1), b = t.level(l);
         if (!blit(t, l - 1, render::BlitRect{0, 0, a.width, a.height}, t, l, render::BlitRect{0, 0, b.width, b.height}, true, options)) {

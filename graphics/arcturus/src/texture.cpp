@@ -468,6 +468,10 @@ VolumeLevel volumeLevel(const TextureDesc& desc, const FormatInfo& f, uint32_t l
 }
 }  // namespace
 
+// A volume laid out level by level, each a stack of slices (volumeLevel): one with a chain of levels, or of blocks. A
+// plain volume of one level keeps the layout it had, whole rows and no more.
+static bool isVolumeChain(const TextureDesc& d, const FormatInfo& f) { return d.type == TextureType::k3D && (f.blockW > 1 || d.mipLevels > 1); }
+
 bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t* pitchOut, uint64_t* bytesOut, std::string* why) {
     // 1D is a 2D layout one row high under the TP's 1D type (fd6_view.c:247, fdl6_tex_type): CoreAnimation keeps its
     // gamma tables in them. 3D is that 2D layout once a depth slice, each slice 4096-aligned (fd6_layout.c's size0 for a
@@ -513,10 +517,14 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     const bool block3D = desc.allowBlock3D && desc.type == TextureType::k3D && info != nullptr && info->blockW > 1 &&
                          desc.format < PixelFormat::kASTC_4x4_HDR;
-    if (slices && (desc.depth == 0 || desc.depth > 2048 || (desc.type == TextureType::k3D && !block3D && desc.mipLevels != 1))) {
+    // (a plain colour volume's levels, laid out as a compressed one's: fd6_layout.c has one rule for both)
+    const bool levels3D = desc.type == TextureType::k3D && desc.mipLevels > 1 && info != nullptr && info->blockW == 1 && !info->depth &&
+                          !info->stencil && !info->twoPlane && info->pvrtcBpp == 0 && desc.samples == 1 && !desc.compressed;
+    const bool volume = block3D || levels3D;
+    if (slices && (desc.depth == 0 || desc.depth > 2048 || (desc.type == TextureType::k3D && !volume && desc.mipLevels != 1))) {
         refuse(why, std::string(desc.type == TextureType::k3D ? "a 3D texture " : "a 2D array of ") + n(desc.depth) +
                         (desc.type == TextureType::k3D ? " deep" : " layers") + " of " + n(desc.mipLevels) +
-                        " levels: 1 to 2048 slices are served, of one level for a 3D texture");
+                        " levels: 1 to 2048 slices are served, and levels of a plain colour volume or of a compressed one where the device has them");
         return false;
     }
     if (!slices && desc.depth != 1) {
@@ -549,7 +557,7 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         return false;
     }
     uint32_t most = 1;
-    const uint32_t extent = std::max(std::max(desc.width, desc.height), block3D ? desc.depth : 1u);
+    const uint32_t extent = std::max(std::max(desc.width, desc.height), volume ? desc.depth : 1u);
     while ((extent >> most) != 0) most++;
     if (desc.mipLevels == 0 || desc.mipLevels > most || desc.mipLevels > 16) {
         refuse(why, "a " + n(desc.width) + " x " + n(desc.height) + " texture of " + n(desc.mipLevels) + " mip levels: 1 to " + n(std::min<uint32_t>(most, 16)) +
@@ -560,14 +568,16 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
         refuse(why, std::string("a ") + info->name + " texture with usage " + n(desc.usage) + ": a compressed format is sampled alone (1), not stored or drawn into");
         return false;
     }
-    if (block3D) {
+    if (volume) {
         if (extent > 2048 || desc.compressed)
-            return refuse(why, "a compressed volume needs linear block storage and dimensions in 1..2048");
+            return refuse(why, "a volume with levels needs linear storage and dimensions in 1..2048");
+        if ((desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0)
+            return refuse(why, "a volume with levels, drawn into and never sampled (1) or stored by a kernel (2), is not served");
         const VolumeLevel first = volumeLevel(desc, *info, 0), last = volumeLevel(desc, *info, desc.mipLevels - 1);
         // MIN_LAYERSZ has four bits in 4-KiB units. It does not affect a
         // chain stopped before the first departure from exact quartering.
         if (last.slice > 15 * 4096 && last.slice != (first.slice >> (2 * (desc.mipLevels - 1))))
-            return refuse(why, "compressed volume minimum slice size exceeds MIN_LAYERSZ");
+            return refuse(why, "the volume's smallest slice size exceeds MIN_LAYERSZ");
         *infoOut = info;
         *pitchOut = first.image.pitch;
         *bytesOut = last.image.offset + last.slice * last.depth;
@@ -604,10 +614,14 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     // (a depth 2D array -- a shadow map's cascades -- is each layer a tiled depth plane, drawn into and sampled: one level,
     // no stencil plane; what the depth check above already asked of its usage)
     const bool depthArray = info->depth && !info->stencil && desc.type == TextureType::k2DArray && desc.mipLevels == 1 && desc.samples == 1;
-    if (slices && !depthArray && (info->depth || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
+    // (an array's or a cube's layers of blocks: each the 2D block layout, levels and all, a layer apart; sampled alone, as
+    // the check of a block format's usage above has it. A 1D array of blocks there is none)
+    const bool blockLayers = info->blockW > 1 && !desc.compressed &&
+                             (desc.type == TextureType::k2DArray || desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray);
+    if (slices && !depthArray && (info->depth || info->twoPlane || (info->blockW > 1 && !blockLayers) || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
                    (desc.usage & ~sliceUsage) != 0)) {
         refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : desc.type == TextureType::kCubeArray ? "cube array " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
-                        ": one of an uncompressed colour format, sampled (1)" + (desc.type == TextureType::kCubeArray ? "" : " or stored by a kernel (2)") +
+                        ": one of a colour format, sampled (1)" + (desc.type == TextureType::kCubeArray ? "" : " or stored by a kernel (2)") +
                         ", and drawn into a slice at a time too (4), is served");
         return false;
     }
@@ -1026,7 +1040,7 @@ TextureLevel Texture::level(uint32_t l) const {
     // (a level past the texture's is the caller's to refuse, and some ask before they refuse -- a draw's default
     // viewport, of the application's attachment level: answered as the last, not walked to, which for 0xffffffff never ended)
     l = std::min(l, desc_.mipLevels - 1);
-    if (desc_.type == TextureType::k3D && info_->blockW > 1) return volumeLevel(desc_, *info_, l).image;
+    if (isVolumeChain(desc_, *info_)) return volumeLevel(desc_, *info_, l).image;
     if (info_->depth) return depthLevel(*info_, desc_.width, desc_.height, l);
     return linearLevel(*info_, desc_.width, desc_.height, desc_.mipLevels, l, pitch_);
 }
@@ -1226,7 +1240,7 @@ uint64_t Texture::sliceBytes(uint32_t level) const {
     }
     if (layerPitch_ != 0) return layerPitch_;
     if (level >= desc_.mipLevels) return 0;
-    if (desc_.type == TextureType::k3D && info_->blockW > 1) return volumeLevel(desc_, *info_, level).slice;
+    if (isVolumeChain(desc_, *info_)) return volumeLevel(desc_, *info_, level).slice;
     if (info_->depth) return depthBytes(*info_, desc_.width, desc_.height);   // a depth array's layer: a tiled plane
     if (desc_.mipLevels > 1 && desc_.type != TextureType::k3D) return textureBytes(*info_, desc_.width, desc_.height, desc_.mipLevels);
     return (uint64_t(blocksDown(*info_, desc_.height)) * pitch_ + 4095) / 4096 * 4096;
@@ -1461,10 +1475,20 @@ a6xx::TexConst Texture::storageDescriptor() const {
 }
 
 a6xx::TexConst Texture::storageDescriptor(uint32_t l) const {
-    if (l == 0 || desc_.type != TextureType::k2D) return storageDescriptor();
+    const bool layers = desc_.type == TextureType::k2DArray || desc_.type == TextureType::k3D || desc_.type == TextureType::kCube;
+    if (l == 0 || !(desc_.type == TextureType::k2D || layers)) return storageDescriptor();
     const TextureLevel lv = level(l);
-    return image2d(gpuAddress() + lv.offset, lv.width, lv.height, uint32_t(lv.pitch), info_->fmt6,
-                   info_->swap, info_->hasAlpha, info_->srgb);
+    a6xx::TexConst d = image2d(gpuAddress() + lv.offset, lv.width, lv.height, uint32_t(lv.pitch), info_->fmt6,
+                               info_->swap, info_->hasAlpha, info_->srgb);
+    if (layers) {
+        // the level's own planes: a volume has half as many of them at each level, a slice of that level apart; an array
+        // has all its layers, each the whole chain apart
+        const bool is3d = desc_.type == TextureType::k3D;
+        d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(is3d ? A6XX_TEX_3D : A6XX_TEX_2D);
+        d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(sliceBytes(l))) | (is3d ? A6XX_TEX_CONST_3_MIN_LAYERSZ(uint32_t(sliceBytes(l))) : 0u);
+        d.dword[5] = (d.dword[5] & ~A6XX_TEX_CONST_5_DEPTH__MASK) | A6XX_TEX_CONST_5_DEPTH(is3d ? std::max(1u, desc_.depth >> l) : desc_.depth);
+    }
+    return d;
 }
 
 bool Texture::isShaped(const KernelTexture& t) const {
@@ -1882,8 +1906,10 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
         d.mipLevels = levels;
         // The last mip of a volume pads its block rows to four. A prefix
         // can therefore imply a different Z stride from the parent's.
-        if (type == TextureType::k3D && info->blockW > 1 && levels < p.levels() &&
-            volumeLevel(d, *info, levels - 1).slice != p.sliceBytes(levels - 1)) {
+        // A plain volume of one level counts no more rows than it has.
+        if (type == TextureType::k3D && levels < p.levels() &&
+            (isVolumeChain(d, *info) ? volumeLevel(d, *info, levels - 1).slice
+                                     : (uint64_t(d.height) * p.pitch_ + 4095) / 4096 * 4096) != p.sliceBytes(levels - 1)) {
             refuse(why, asked + ": the shortened volume would change the last level's slice stride");
             return nullptr;
         }

@@ -2339,15 +2339,34 @@ bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint
     if (status_ > kEnqueued) {
         return fail("fill after commit");
     }
-    if (offset % 4 || length % 4) {
-        return fail("fill of " + std::to_string(length) + " bytes at " + std::to_string(offset) +
-                    ": the command processor writes words, so both must be multiples of 4");
-    }
     if (offset > b.length() || length > b.length() - offset) {
         return fail("fill outside the buffer");
     }
     if (length == 0) {
         return true;
+    }
+    if (offset % 4 || length % 4) {
+        // The command processor writes words. Metal asks for multiples of 4 on macOS alone, so the bytes before the first
+        // whole word and after the last go through the 2D engine from a few bytes of the value, as an odd copy does.
+        const uint64_t end = offset + length, first = (offset + 3) & ~uint64_t(3), last = end & ~uint64_t(3);
+        std::string why;
+        Piece source;
+        if (!piece(64, &source, &why)) return fail("no memory for a fill's bytes: " + why);
+        memset(source.contents(), value, 64);
+        auto edge = [&](uint64_t at, uint64_t bytes) {
+            Piece table;
+            if (!piece(render::kTableBytes, &table, &why)) return fail("no memory for a fill's table: " + why);
+            pm4::Stream added;
+            render::encodeBytes(added, source.gpuAddress(), b.gpuAddress() + at, bytes, table.gpuAddress(), table.contents());
+            appendStream(stream_, added);
+            return true;
+        };
+        use(b, true);
+        if (first >= last) return edge(offset, length);   // six bytes at most, and no whole word among them
+        if (first != offset && !edge(offset, first - offset)) return false;
+        if (last != end && !edge(last, end - last)) return false;
+        offset = first;
+        length = last - first;
     }
     uint32_t word = uint32_t(value) * 0x01010101u;
     uint64_t words = length / 4, base = b.gpuAddress() + offset;
