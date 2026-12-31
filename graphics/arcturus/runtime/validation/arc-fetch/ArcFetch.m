@@ -216,6 +216,7 @@ static BOOL verify(const struct plan *test)
 #include "winding.h"
 #include "fill.h"
 #include "glass.h"
+#include "glass_check.h"
 #include "fixed.h"
 #include "tiles.h"
 
@@ -235,6 +236,8 @@ int main(int argc, char **argv)
         BOOL alphaView = argc == 2 && strcmp(argv[1], "--alpha-view") == 0;
         BOOL covered = argc == 2 && strcmp(argv[1], "--cover") == 0;
         BOOL xy = argc == 2 && strcmp(argv[1], "--xy-check") == 0;
+        BOOL glassCheckMode = argc == 2 && strcmp(argv[1], "--glass-check") == 0;
+        if (glassCheckMode && !getenv("ARC_ARGS")) setenv("ARC_ARGS", "metal_glass_fold=ArcFetch", 1);
         BOOL split = argc == 2 && strcmp(argv[1], "--split-check") == 0;
         if (split && !getenv("ARC_ARGS")) setenv("ARC_ARGS", "metal_gmem_split=ArcFetch metal_merge=0", 1);
         if (split && mgOption(getenv("ARC_ARGS"), "metal_merge") != MgOff) {
@@ -256,12 +259,12 @@ int main(int argc, char **argv)
             for (char *p = own; *p; ++p) if (*p == '+') *p = ' ';
             setenv("ARC_ARGS", own, 1);
         }
-        if (argc != 1 && !covered && !xy && !merge && !split && !fill && !init && !switches && !layers && !alphaView && !cover && !order && !winding) {
-            report("FAIL usage ArcFetch [--cover|--xy-check|--merge-check|--split-check|--tile-load|--switch|--layers|--alpha-view|--coverage|--prim-order|--winding|--winding-init|--winding-u8|--fill VARIANT ARGS]");
+        if (argc != 1 && !covered && !xy && !merge && !split && !glassCheckMode && !fill && !init && !switches && !layers && !alphaView && !cover && !order && !winding) {
+            report("FAIL usage ArcFetch [--cover|--xy-check|--merge-check|--split-check|--glass-check|--tile-load|--switch|--layers|--alpha-view|--coverage|--prim-order|--winding|--winding-init|--winding-u8|--fill VARIANT ARGS]");
             return 2;
         }
         const unsigned count = cover ? CoverageCount : switches ? Trials : FixedOnly;
-        report("%s", covered ? "begin cover" : xy ? "begin xy" : merge ? "begin merge" : split ? "begin split" : fill ? "begin fill" : unorm ? "begin winding-u8" : init ? "begin winding-init" : winding ? "begin winding" : order ? "begin prim-order" : cover ? "begin coverage" : alphaView ? "begin alpha-view" : layers ? "begin layers" : switches ? "begin switch" : "begin");
+        report("%s", glassCheckMode ? "begin glass-check" : covered ? "begin cover" : xy ? "begin xy" : merge ? "begin merge" : split ? "begin split" : fill ? "begin fill" : unorm ? "begin winding-u8" : init ? "begin winding-init" : winding ? "begin winding" : order ? "begin prim-order" : cover ? "begin coverage" : alphaView ? "begin alpha-view" : layers ? "begin layers" : switches ? "begin switch" : "begin");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC),
             dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 report("FAIL timeout 120s");
@@ -277,6 +280,7 @@ int main(int argc, char **argv)
         if (xy) return runXYCheck(device, q);
         if (merge) return runMergeCheck(device, q);
         if (split) return runSplitCheck(device);
+        if (glassCheckMode) return runGlassCheck(device, q);
         if (fill && argv[2][0] == 'm') return runTiles(device, q, argv[2]);
         if (fill && argv[2][0] == 'n') return runMixed(device, q, argv[2]);
         if (fill && !strcmp(argv[2], "glass")) return runGlass(device, q);

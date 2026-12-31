@@ -992,7 +992,7 @@ cost of its own. Check comparable pass shapes against the first run before
 interpreting the breakdown. Out-of-order or saturated profiles and oversized
 samples are rejected. Neither mode logs shader data or addresses.
 
-### Trim repeated depth events
+### Glass background specialisation
 
 On A650, `metal_glass_fold=backboardd` (off by default, `=0` disables) tries
 specialising the large SDF glass background program on binding 1. It requires
@@ -1005,6 +1005,13 @@ An unavailable mask or a variant no shorter than the original keeps the original
 Use `glass-fold:` to distinguish activation, a mutable or short binding, control
 byte count, compile size, disk hits and reuse. Compare like-for-like passes and
 check the moving edges against the original before considering any default.
+
+For a local pixel check, rebuild both the plug-in and ArcFetch and run
+`ArcFetch --glass-check`. Only this program can request the short synthetic
+fixture via its own environment. The production size and name checks
+stay in force for backboardd.
+
+### Trim repeated depth events
 
 On A650, `metal_pass_trim=backboardd` (off by default, `=0` disables,
 `=1` or `=NAME` selects clients) tests two consecutive sysmem draw passes.

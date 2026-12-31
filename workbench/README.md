@@ -728,6 +728,15 @@ checks in `graphics/arcturus/runtime/validation/arc-fetch` with
 require `ArcFetch --fill fixed` from `fixed.h`. The `rc.fill-fixed` job runs
 the same targets twice with different rendering routes.
 
+### A650 glass specialisation
+
+Run `glass_probe_` in the A650 host suite
+and build `graphics/arcturus/runtime/validation/arc-fetch/test_glass.c` with C11 and
+`-lm`. The host oracle checks both keys, changing tail bytes and
+identical corruption in both arms. Use `ArcFetch --glass-check` with
+the matching plug-in for actual device pixels. Require 5/5 including
+four specialised draws and a mutable-buffer rejection.
+
 ### A650 auxiliary attachment split
 
 The device companion in `graphics/arcturus/runtime/validation/arc-fetch/split_check.h`

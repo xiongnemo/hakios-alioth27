@@ -479,3 +479,27 @@ the four samples are nonlinear or the clocks differ substantially.
 Expect 36 round lines, six totals with `bad=0` and `PASS done fill v=fixed`
 per process. The same `test_glass.c` command above checks the schedule,
 byte reference and fit. It does not time hardware.
+
+### Glass control words and framebuffer bytes
+
+Run `/hakios/bin/ArcFetch --glass-check` with the matching plug-in. The
+process selects `ARC_ARGS=metal_glass_fold=ArcFetch` before opening its
+device. An inherited conflicting value, disabled specialisation or a
+missing probe causes failure. No global boot argument is needed.
+
+A synthetic, seeded rounded-box fragment uses the same 288-byte block,
+four-observation mask, asynchronous specialiser and shorter-program check
+as the compositor. Only the probe admits the short fixture. Each pair
+renders to separate cleared 128×96 BGRA8 textures. A pipeline-local switch
+forces the unspecialised program even on a hot key. The first two keys
+can wait up to 500 draws each for a hit. The next two draws reuse the keys
+with different position, radius and colour beyond byte 255. The last pair
+binds an ordinary buffer at slot 1 with exactly the bytes of a hot key.
+
+Require `PASS glass-check 5/5`. All five rows need `base=0 diff=0 bad=0`.
+Rows 0–3 require `hits=1` and row 4 requires `mutable=1 hits=0`.
+`diff` counts pixels differing between arms. `bad` counts pixels where
+either arm differs from an independent integer reference, including
+alpha. Missing specialisation, completion errors and any differing byte
+fail the run. The global 120-second timeout still applies. A passing
+fixture checks the mechanism. It cannot certify all system shaders.

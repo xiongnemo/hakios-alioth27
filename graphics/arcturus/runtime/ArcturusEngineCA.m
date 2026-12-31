@@ -2474,6 +2474,7 @@ struct hm_spec_note {
 	 * the uber shader, and a specialisation is one for each content of the bytes that choose */
 	uint8_t _specFold[256];
 	struct hm_glass_history *_glassHistory;
+	BOOL _glassReference;
 	BOOL _specFoldKnown, _specFoldAsked;
 	/* the specialisations compiled so far, and the time they took together (hakiosProgramFor:: cheap ones are compiled in
 	 * the draw that first needs them) */
@@ -3812,7 +3813,7 @@ hm_color_fb_path(const char *arg, const char *name)
 static bool hm_gmem_prefix;
 static bool hm_merge_rename;
 static bool hm_merge_stamps;
-static bool hm_glass_fold;
+static bool hm_glass_fold, hm_glass_probe;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_part, hm_cover_probe;
 static unsigned hm_split_probe;
@@ -4827,6 +4828,7 @@ hm_device_policy(uint32_t chip)
 			hm_print("metal-pass-trim: trimming redundant depth events in %s\n", name);
 		}
 		hm_glass_fold = hm_glass_fold_requested(chip, name, args);
+		hm_glass_probe = hm_glass_probe_requested(chip, name, coverArgs);
 		if (hm_glass_fold) hm_print("glass-fold: armed prefix=%u limit=%u\n", HM_GLASS_PREFIX, HM_GLASS_LIMIT);
 		const unsigned wave = hm_fs_wave(chip, args, mine);
 		if (wave != 0) {
@@ -13480,6 +13482,20 @@ hm_spec_words(void)
 	return (unsigned)words;
 }
 
+/* ArcFetch encodes serially on a single pipeline. The reference draw
+ * must bypass the cache even when the corresponding key is already hot. */
+- (BOOL)arcturusGlassTrial:(BOOL)enabled
+{
+	if (!hm_glass_probe || !_glassHistory) return NO;
+	_glassReference = !enabled;
+	return YES;
+}
+
+- (unsigned)arcturusGlassHits
+{
+	return hm_glass_probe && _glassHistory ? __atomic_load_n(&_glassHistory->uses, __ATOMIC_RELAXED) : 0;
+}
+
 /* An uber shader -- a fragment stage of thousands of instructions that reads a small constant buffer -- takes its path
  * through them by that buffer's bytes in every fragment: CoreAnimation's fixed_frag_lph_cpf is 15 000 instructions and
  * one of its draws took 9.6 ms over 1.2 million pixels with its textures' reads gone or not, when the path its
@@ -13490,14 +13506,17 @@ hm_spec_words(void)
 	_specBinding = -1;
 	/* (Exclude iconservicesagent explicitly and non-window-server buffers above index 1 so RenderBox's uber_fragment buffer 6
 	 * never specialises into partial icons, while SpringBoard/Preferences/Control Center uber shaders do.) */
-	if (hm_spec_off() || arcturus_engine_program_stage_words(_program, 1) < hm_spec_words() || hm_spec_process_excluded()) return;
+	const bool fixture = hm_glass_probe && hm_glass_fixture(arcturus_engine_program_name(_program));
+	if (hm_spec_off() || (!fixture && arcturus_engine_program_stage_words(_program, 1) < hm_spec_words()) ||
+	    hm_spec_process_excluded()) return;
 	for (unsigned i = 0; i < arcturus_engine_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
 		if (arcturus_engine_program_resource(_program, 1, i, &kind, &index, &size) != 0 ||
 		    kind != ARCTURUS_ENGINE_RESOURCE_CONSTANT_BUFFER) continue;
-		if (hm_glass_fold && count <= 64 && hm_glass_block(arcturus_engine_program_name(_program),
-		        arcturus_engine_program_stage_words(_program, 1), index, size) && !hm_boot_arg_set("metal_spec_whole=1")) {
+		if (count <= 64 && ((hm_glass_fold && hm_glass_block(arcturus_engine_program_name(_program),
+		        arcturus_engine_program_stage_words(_program, 1), index, size)) ||
+		        (fixture && index == 1 && size == HM_GLASS_BLOCK)) && !hm_boot_arg_set("metal_spec_whole=1")) {
 			_glassHistory = calloc(1, sizeof(*_glassHistory));
 			if (_glassHistory) {
 				_specBinding = (int)index;
@@ -13804,7 +13823,7 @@ hm_prewarm_start(void)
 	static unsigned turn;
 	static dispatch_once_t once;
 
-	if (_specBinding < 0) return _program;
+	if (_specBinding < 0 || _glassReference) return _program;
 	if (note) {
 		note->pipeline = (unsigned)_hakiosUniqueIdentifier;
 		note->decision = 'B';

@@ -257,6 +257,22 @@ hm_glass_block(const char *program, unsigned words, unsigned index, unsigned siz
 	return fs && !strcmp(fs + 1, "glass_background_sdf_all_lph") && words >= 4096 && index == 1 && size == HM_GLASS_BLOCK;
 }
 
+/* The small synthetic fixture is never eligible in a client. An explicit
+ * process-local request, not even a global "=1", arms this test. */
+static inline bool
+hm_glass_probe_requested(uint32_t chip, const char *name, const char *own)
+{
+	return chip == 0x06050002u && name && !strcmp(name, "ArcFetch") &&
+	       own && !strcmp(own, "metal_glass_fold=ArcFetch");
+}
+
+static inline bool
+hm_glass_fixture(const char *program)
+{
+	const char *fs = program ? strrchr(program, '+') : NULL;
+	return fs && !strcmp(fs + 1, "arc_fold_sdf");
+}
+
 static inline bool
 hm_glass_bytes(uint64_t copied, uint64_t length, uint64_t at)
 {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "glass_reference.h"
+#include "glass_check_reference.h"
 #include "fixed_reference.h"
 #include <assert.h>
 #include <stdio.h>
@@ -101,8 +102,43 @@ static void checkFixed(void)
     puts("fixed reference PASS");
 }
 
+static void checkFold(void)
+{
+    static uint8_t ref[FoldPairs][FoldBytes], a[FoldBytes], b[FoldBytes];
+    struct FoldBlock block[FoldPairs];
+    for (unsigned i = 0; i < FoldPairs; ++i) {
+        foldBlock(&block[i], i);
+        foldReference(&block[i], ref[i]);
+        const uint32_t *box = block[i].shape[i & 1u];
+        unsigned cx = box[0] + block[i].edge[0], cy = box[1] + block[i].edge[1];
+        unsigned edge = cx + box[2] + block[i].edge[2];
+        const uint8_t *row = ref[i] + 4*FoldW*cy;
+        assert(edge + 3 < FoldW);
+        assert(row[4*cx] == (i >= 2 ? 255 : 0));
+        assert(row[4*edge+2] == 255 && row[4*edge+1] == 0);
+        assert(row[4*(edge+1)+1] == 255 && row[4*(edge+3)+1] == 0);
+        assert(!foldCompare(ref[i], ref[i], ref[i]).bad);
+        for (unsigned j = 0; j < i; ++j) {
+            assert((memcmp(&block[i], &block[j], 256) == 0) == ((i & 1u) == (j & 1u)));
+            assert(foldCompare(ref[i], ref[j], ref[i]).diff > 0);
+        }
+    }
+    memcpy(a, ref[0], sizeof(a));
+    memcpy(b, a, sizeof(b));
+    b[0] ^= 1;
+    b[1] ^= 1;
+    struct FoldDiff d = foldCompare(a, b, ref[0]);
+    assert(d.diff == 1 && d.bad == 1);
+    d = foldCompare(b, b, ref[0]);
+    assert(d.diff == 0 && d.bad == 1);
+    a[FoldBytes-1] ^= 1;
+    d = foldCompare(a, b, ref[0]);
+    assert(d.diff == 2 && d.bad == 2);
+}
+
 int main(void)
 {
+    checkFold();
     checkFixed();
     glassBackdrop(backdrop);
     assert(glassSample(backdrop, 0., 0., 0) == 212./255.);

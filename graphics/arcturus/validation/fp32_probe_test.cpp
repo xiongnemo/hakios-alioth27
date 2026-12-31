@@ -864,6 +864,20 @@ TEST(glass_controls_require_an_explicit_compositor_and_the_large_constant_block)
     CHECK(!hm_glass_block(p,1280,1,288));
 }
 
+TEST(glass_probe_must_be_local_named_and_synthetic) {
+    const char *arg = "metal_glass_fold=ArcFetch";
+    CHECK(hm_glass_probe_requested(0x06050002, "ArcFetch", arg));
+    CHECK(!hm_glass_probe_requested(0x06030001, "ArcFetch", arg));
+    CHECK(!hm_glass_probe_requested(0x06050002, "backboardd", arg));
+    CHECK(!hm_glass_probe_requested(0x06050002, "ArcFetch", nullptr));
+    CHECK(!hm_glass_probe_requested(0x06050002, "ArcFetch", "metal_glass_fold=1"));
+    CHECK(!hm_glass_probe_requested(0x06050002, "ArcFetch", "metal_glass_fold=ArcFetch metal_glass_fold=0"));
+    CHECK(hm_glass_fixture("vs+arc_fold_sdf"));
+    CHECK(!hm_glass_fixture("vs+arc_fold_sdf2"));
+    CHECK(!hm_glass_fixture("vs+glass_background_sdf_all_lph"));
+    CHECK(!hm_glass_block("vs+arc_fold_sdf", 8192, 1, 288));
+}
+
 TEST(glass_learn_only_constant_words_and_recheck_every_key) {
     hm_glass_history h{};
     uint8_t fold[256], data[288]={}, key[256], next[256];
