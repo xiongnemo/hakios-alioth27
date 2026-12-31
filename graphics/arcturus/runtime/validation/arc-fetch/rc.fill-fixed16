@@ -1,0 +1,7 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --fill fixed16 metal_perfctr=ArcFetch+metal_fb=sysmem:ArcFetch+metal_small_clear=0
+/hakios/bin/ArcFetch --fill fixed16 metal_perfctr=ArcFetch+metal_fb=sysmem:ArcFetch+metal_small_clear=1
+/hakios/bin/ArcFetch --fill fixed16 metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_small_clear=1
+/hakios/bin/ArcFetch --fill fixed16 metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_small_clear=0

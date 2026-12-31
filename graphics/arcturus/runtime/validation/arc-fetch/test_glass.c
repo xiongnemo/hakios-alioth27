@@ -102,6 +102,49 @@ static void checkFixed(void)
     puts("fixed reference PASS");
 }
 
+static void checkFixedSizes(void)
+{
+    static unsigned char image[8*448*448];
+    const struct fixedShape expected[] = {{64,64}, {192,192}, {448,448}, {256,320}};
+    assert(FixedSizes + 1 == sizeof(expected)/sizeof(expected[0]));
+    for (unsigned i = 0; i <= FixedSizes; ++i) {
+        struct fixedShape s = fixedShapeAt(i);
+        assert(s.w == expected[i].w && s.h == expected[i].h && s.w*4 % 256 == 0);
+        unsigned bytes = 4*s.w*s.h;
+        assert(bytes > 0 && bytes <= sizeof(image));
+        struct fixedTrial clear = fixedTrialAt(0, 0), draw = fixedTrialAt(0, 1);
+        memset(image, 0xa5, bytes);
+        assert(fixedBadRect(image, s.w, s.h, 0, clear) == s.w*s.h);
+        for (unsigned j = 0; j < bytes; j += 4) memcpy(image+j, (unsigned char[]){1,1,1,255}, 4);
+        assert(!fixedBadRect(image, s.w, s.h, 0, clear));
+        for (unsigned j = 1; j < bytes; j += 4) image[j] = 2;
+        assert(fixedBadRect(image, s.w, s.h, 0, draw) == s.w*s.h/4);
+        for (unsigned y = 0; y < s.h/2; ++y) for (unsigned x = 0; x < s.w/2; ++x)
+            memcpy(image + 4*((s.h/4+y)*s.w+s.w/4+x), (unsigned char[]){129,130,129,255}, 4);
+        assert(!fixedBadRect(image, s.w, s.h, 0, draw));
+        image[0] ^= 1;
+        image[bytes-1] ^= 1;
+        assert(fixedBadRect(image, s.w, s.h, 0, draw) == 2);
+
+        if (s.w*s.h < 65536) continue;
+        for (unsigned d = 0; d < 2; ++d) {
+            struct fixedTrial t = fixedTrialAt(6, 6+d);
+            assert(t.draw == d && t.index == 3);
+            for (unsigned y = 0; y < s.h; ++y) for (unsigned x = 0; x < s.w; ++x) {
+                unsigned centre = d && x-s.w/4 < s.w/2 && y-s.h/4 < s.h/2;
+                float c[4];
+                fixedColourScale(43, t.tag, centre, 256.f, c);
+                _Float16 rgba[4] = {c[0], c[1], c[2], c[3]};
+                memcpy(image+8*(s.w*y+x), rgba, 8);
+            }
+            assert(!fixedBad16(image, s.w, s.h, 43, t));
+            assert(fixedBad16(image, s.w, s.h, 42, t) == s.w*s.h);
+            for (unsigned c = 0; c < 8; ++c) image[bytes*2-1-9*c] ^= 1;
+            assert(fixedBad16(image, s.w, s.h, 43, t) == 8);
+        }
+    }
+}
+
 static void checkFold(void)
 {
     static uint8_t ref[FoldPairs][FoldBytes], a[FoldBytes], b[FoldBytes];
@@ -140,6 +183,7 @@ int main(void)
 {
     checkFold();
     checkFixed();
+    checkFixedSizes();
     glassBackdrop(backdrop);
     assert(glassSample(backdrop, 0., 0., 0) == 212./255.);
     assert(glassSample(backdrop, .25, .25, 0) == 211.25/255.);

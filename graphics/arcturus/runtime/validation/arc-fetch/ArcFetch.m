@@ -227,9 +227,9 @@ int main(int argc, char **argv)
         // ... --args ARGS after any mode: the settings of this process, '+' for a space, before Metal is first asked for
         if (argc > 2 && strcmp(argv[argc - 2], "--args") == 0) {
             char own[256];
-            strlcpy(own, argv[argc - 1], sizeof(own));
+            if (strlcpy(own, argv[argc - 1], sizeof(own)) >= sizeof(own)) return 2;
             for (char *p = own; *p; ++p) if (*p == '+') *p = ' ';
-            setenv("ARC_ARGS", own, 1);
+            if (setenv("ARC_ARGS", own, 1)) return 2;
             argc -= 2;
         }
         BOOL switches = argc == 2 && strcmp(argv[1], "--switch") == 0;
@@ -256,15 +256,24 @@ int main(int argc, char **argv)
         BOOL key = (argc == 3 || argc == 4) && !strcmp(argv[1], "--fill") &&
             (!strcmp(argv[2], "key") || !strcmp(argv[2], "key-unordered"));
         BOOL unordered = key && !strcmp(argv[2], "key-unordered");
-        BOOL fill = key || (argc == 4 && strcmp(argv[1], "--fill") == 0);
+        BOOL fixed = (argc == 3 || argc == 4) && !strcmp(argv[1], "--fill") &&
+            (!strcmp(argv[2], "fixed") || !strcmp(argv[2], "fixed16"));
+        BOOL fill = key || fixed || (argc == 4 && strcmp(argv[1], "--fill") == 0);
         if (fill) {
             char own[256];
             if (key && argc == 3) {
                 strlcpy(own, "metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_gmem_off=512+metal_fs_wave=256+metal_gmem_split=ArcFetch", sizeof(own));
                 if (unordered) strlcat(own, "+metal_regs=80a0:0/18", sizeof(own));
-            } else if (strlcpy(own, argv[3], sizeof(own)) >= sizeof(own)) return 2;
+            } else {
+                const char *args = argc == 4 ? argv[3] : getenv("ARC_ARGS");
+                if (!args || strlcpy(own, args, sizeof(own)) >= sizeof(own)) return 2;
+            }
             for (char *p = own; *p; ++p) if (*p == '+') *p = ' ';
-            setenv("ARC_ARGS", own, 1);
+            if (fixed && !fixedArgs(own, sizeof(own), argv[2])) {
+                report("FAIL fixed arguments or layout probe");
+                return 2;
+            }
+            if (setenv("ARC_ARGS", own, 1)) return 2;
         }
         if (argc != 1 && !covered && !xy && !merge && !split && !glassCheckMode && !fill && !init && !switches && !layers && !alphaView && !cover && !order && !winding) {
             report("FAIL usage ArcFetch [--cover|--xy-check|--merge-check|--split-check|--glass-check|--tile-load|--switch|--layers|--alpha-view|--coverage|--prim-order|--winding|--winding-init|--winding-u8|--fill VARIANT ARGS]");
@@ -293,7 +302,7 @@ int main(int argc, char **argv)
         if (fill && argv[2][0] == 'm') return runTiles(device, q, argv[2]);
         if (fill && argv[2][0] == 'n') return runMixed(device, q, argv[2]);
         if (fill && !strcmp(argv[2], "glass")) return runGlass(device, q);
-        if (fill && !strcmp(argv[2], "fixed")) return runFixed(device, q);
+        if (fixed) return runFixed(device, q, argv[2]);
         if (fill) return runFill(device, q, argv[2]);
         if (order) return runOrder(device, q);
         if (winding || init) return runWinding(device, q, init, unorm);

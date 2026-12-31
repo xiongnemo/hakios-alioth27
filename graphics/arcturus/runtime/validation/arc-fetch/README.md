@@ -460,13 +460,25 @@ Use `rc.fill-fixed` with ArcFetch in `metal_procs` and `keep_words`. It
 requests sysmem first, then GMEM. For one run use the corresponding line
 from that file. Leave per-draw profiling and other counter users off.
 
-`--fill fixed` records N independent shared BGRA8 targets back to back
-in one command buffer per sample. For each of 64, 192 and 448 square,
-`draw=0` measures Clear + Store. `draw=1` adds one unblended quad on the
-middle quarter of the pixels. Use the latter to study render passes.
-The standalone clear uses `CommandBuffer::clear` in sysmem even when
-GMEM is requested. Each submission and target has a distinct colour.
-All outputs are read after timing and must match every byte.
+`--fill fixed` measures shared then private BGRA8 targets at 64×64,
+192×192, 448×448 and 256×320. `--fill fixed16` measures only the two
+larger private targets in RGBA16Float. Use the separate `rc.fill-fixed16`
+for sysmem and GMEM A/B runs with a plug-in supporting `metal_small_clear`.
+With either mode, pass a plus-separated argument or set `ARC_ARGS` before
+launch. Each process reports the requested options. Check the engine log
+for the actual route and switch hits.
+
+Each sample records N independent targets in one command buffer.
+`draw=0` measures Clear + Store. This standalone clear uses
+`CommandBuffer::clear` in sysmem even when GMEM is requested.
+`draw=1` adds one unblended quad on the middle quarter of the pixels.
+Each submission and target has a distinct colour. Private outputs go
+through a separate blit after sampling the counters. Every byte must
+match, including all four half channels encoded as exact multiples of
+1/256. The layout probe uses the per-process `metal_gmem_split=ArcFetch`
+option without calling `arcturusSplitTrial:`. All 44 textures in a
+group must have the expected layout. Only private targets of at least
+65536 pixels should report `actual=compressed`.
 
 After warm-up, six rounds alternate the order of the counts and the two
 variants. `us` always lists the GPU times for N = 1, 8, 22, 44 in that
@@ -476,9 +488,15 @@ bookkeeping on the GPU. It cannot isolate one wait or one flush. Use
 the change with area to check for pixel costs. Reject a comparison if
 the four samples are nonlinear or the clocks differ substantially.
 
-Expect 36 round lines, six totals with `bad=0` and `PASS done fill v=fixed`
-per process. The same `test_glass.c` command above checks the schedule,
-byte reference and fit. It does not time hardware.
+| Variant | Layouts | Round lines | Totals with bad=0 | Outputs checked |
+| --- | ---: | ---: | ---: | ---: |
+| `fixed` | 8 | 96 | 16 | 8400 |
+| `fixed16` | 2 | 24 | 4 | 2100 |
+
+Require `PASS done fill v=VARIANT` in each process. The original shared
+square groups retain their `side=` rows and totals. Other groups include
+size, format, requested storage mode and observed layout. The same
+`test_glass.c` command above checks the schedule, byte reference and fit.
 
 ### Glass control words and framebuffer bytes
 
