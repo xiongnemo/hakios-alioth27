@@ -265,7 +265,10 @@ public:
     // Check mode only. Caller holds the single recorded writer and has
     // established successful completion of the preceding/current fence.
     // Copy the entire FDL allocation including UBWC flags and row padding.
-    bool sameSnapshot(std::vector<uint8_t>& out) const;
+    // Result indexes the check-only gate histogram, never the reuse decision.
+    enum Snapshot { Limit, Size, Mapping, Prep, Epoch, Writers, Finish, Reserved, Matchable };
+    Snapshot sameSnapshot(std::vector<uint8_t>& out, uint64_t epoch,
+                          uint64_t generation, bool completed) const;
     void excludeSame() const { buffer_->bo().excludeSame(); }
     // Factory provenance is diagnostic only. No tag can make a BO eligible.
     void maskOrigin(const char* why) { maskOrigin_ = why; }

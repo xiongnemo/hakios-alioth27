@@ -654,27 +654,37 @@ bool Texture::samePrivate() const {
            buffer_->gpuOnly() && !buffer_->discarded();
 }
 
-bool Texture::sameSnapshot(std::vector<uint8_t>& out) const {
+Texture::Snapshot Texture::sameSnapshot(std::vector<uint8_t>& out, uint64_t epoch,
+                                          uint64_t generation, bool completed) const {
     out.clear();
     const Bo& bo = buffer_->bo();
     Gpu& gpu = bo.gpu_;
-    const auto epoch = bo.sameEpoch(), generation = gpu.sameGeneration();
     const auto size = buffer_->length();
-    const auto stable = [&] {
-        return samePrivate() && bo.writers() == 1 && bo.sameEpoch() == epoch &&
-               gpu.sameGeneration() == generation;
+    if (!size || size > 2*1024*1024 || size > bo.size()) return Size;
+    if (size > bo.cpuSize() || !(bo.flags_ & kBoWriteCombined)) return Mapping;
+    // After our successful fence a recorded, unsubmitted writer is not a
+    // hardware writer. No later submission can pass noteSameWrite while
+    // sampling. An already submitted writer has changed the epoch. Still
+    // require NOSYNC for readers, including uses from another queue.
+    // This exception applies only to the diagnostic after-image. Never
+    // admit the original hit with more than its one declared writer.
+    std::lock_guard<std::mutex> lock(gpu.checkRead_);
+    auto status = [&] {
+        if (!samePrivate() || bo.sameEpoch()!=epoch || gpu.sameGeneration()!=generation) return Epoch;
+        const auto n = bo.writers();
+        return n == 1 || (completed && n > 1) ? Matchable : Writers;
     };
-    if (!stable() || !size || size > bo.cpuSize() || size > bo.size() || size > SIZE_MAX ||
-        !(bo.flags_ & kBoWriteCombined)) return false;
+    const auto first = status();
+    if (first != Matchable) return first;
     // cpu() exposes a retained writable pointer. This private readback
     // never hands out the mapping. Do not remap a renamed allocation.
     void* const p = bo.cpu_.load(std::memory_order_acquire);
-    if (!p) return false;
+    if (!p) return Mapping;
     out.resize(size_t(size));
     constexpr uint32_t readNoSync = 0x01 | 0x04; // MSM_PREP_READ | MSM_PREP_NOSYNC
     if (gpu.cpuPrep(bo, readNoSync, 0)) {
         out.clear();
-        return false;
+        return completed ? Finish : Prep;
     }
     // CPU_PREP confirms the BO's latest fence without blocking. The
     // submitted pass must have flushed the CCU and the GPU cache. The
@@ -692,8 +702,9 @@ bool Texture::sameSnapshot(std::vector<uint8_t>& out) const {
     memcpy(out.data(), p, size_t(size));
     barrier();
     gpu.cpuFini(bo);
-    if (!stable() || bo.cpu_.load(std::memory_order_acquire) != p) out.clear();
-    return !out.empty();
+    const auto last = bo.cpu_.load(std::memory_order_acquire) != p ? Mapping : status();
+    if (last != Matchable) out.clear();
+    return last;
 }
 
 bool Texture::prepareRename() {

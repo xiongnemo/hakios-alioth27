@@ -963,6 +963,7 @@ void CommandBuffer::setSameSkip(unsigned mode, uint64_t budgetNs) {
     samemap::Meter timer{queue_.gpu().transport(), init};
     same_ = std::make_shared<samemap::Job>();
     same_->mode = mode;
+    if (mode == 2) queue_.gpu().checkReadback();
     same_->budget = budgetNs;
     same_->candidates.reserve(32);
     timer.end(true);
@@ -1024,6 +1025,9 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
     if (feasible) j.done = std::make_shared<std::atomic<int>>(0);
     const auto generation = gpu.sameGeneration();
     size_t previous = 0;
+    // Collect only indices during the decision. Rotate over actual hits,
+    // independent of cold misses and pass order in the rest of the frame.
+    struct Sample { Candidate* c; uint64_t epoch; } samples[32];
     bool exhausted = expired && allowed;
     for (auto& c : j.candidates) {
         if (!feasible || exhausted) { s.refuse(exhausted); continue; }
@@ -1068,10 +1072,7 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
             ++s.hit;
             s.pixels += c.area;
             c.omit = !check;
-            if (check && j.checks.size()<2 && t->buffer()->length() <= 2*1024*1024) {
-                Check v{t,epoch+1,generation,{}};
-                if (t->sameSnapshot(v.raw)) j.checks.push_back(std::move(v));
-            }
+            if (check) samples[s.hit-1] = {&c,epoch};
         }
         // Even a hit counts as a declared producer for hazard tracking.
         // It is reusable only after successful completion, never just on
@@ -1080,6 +1081,25 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
         const auto end = meter.used();
         s.lookup += (packStart-begin)+(end-packed);
         exhausted = over(end);
+    }
+    if (check && s.hit) {
+        static constexpr unsigned quota = 6;
+        j.checks.reserve(quota);
+        const unsigned first = pool->cursor % s.hit;
+        for (unsigned i=0; i<s.hit; ++i) {
+            if (j.checks.size() == quota) {
+                s.gate[Texture::Limit] += s.hit-i;
+                break;
+            }
+            const auto& v = samples[(first+i)%s.hit];
+            auto t = v.c->target.lock();
+            if (!t) { ++s.gate[Texture::Epoch]; continue; }
+            Check sample{t,v.epoch+1,generation,{}};
+            auto reason = t->sameSnapshot(sample.raw,v.epoch,generation,false);
+            if (reason == Texture::Matchable) j.checks.push_back(std::move(sample));
+            else ++s.gate[reason];
+        }
+        pool->cursor = (first + quota) % s.hit;
     }
     if (!check && s.hit) {
         std::vector<std::pair<uint32_t,uint32_t>> kept;
@@ -1113,12 +1133,12 @@ void CommandBuffer::logSameSkip(void (*emit)(const char*)) const {
     if (!same_ || !same_->mode || !same_->stats.seen || !emit) return;
     struct Interval {
         samemap::Stats total;
-        unsigned count = 0, seq = 0;
+        unsigned count = 0, seq = 0, wall = 0;
         uint64_t last = 0, peak = 0;
     };
     static Interval stats[2];
     static std::mutex lock;
-    char line[384], suffix[96]{};
+    char line[512], suffix[112]{}, gates[112]{};
     {
         std::lock_guard<std::mutex> g(lock);
         auto& i = stats[same_->mode-1];
@@ -1129,14 +1149,20 @@ void CommandBuffer::logSameSkip(void (*emit)(const char*)) const {
         i.peak=std::max(i.peak,s.ns);
         for (unsigned k=0;k<6;++k) a.invalid[k]+=s.invalid[k];
         a.busy+=s.busy; a.equal+=s.equal; a.differ+=s.differ;
+        i.wall+=s.fallback;
+        a.budgetOnly+=s.budgetOnly;
+        for (unsigned k=0;k<Texture::Matchable;++k) a.gate[k]+=s.gate[k];
         uint64_t now = queue_.gpu().transport().nowNs();
         if (i.last && now-i.last<1000000000ull) return;
         if (same_->mode==2)
             std::snprintf(suffix,sizeof suffix," check equal=%u differ=%u skipped=%u",a.equal,a.differ,a.hit-a.equal-a.differ);
-        std::snprintf(line,sizeof line,"same-skip: seen=%u hit=%u px=%llu invalid=%u/%u/%u/%u/%u/%u cpu_us=%llu max=%llu cb=%u seq=%u invalid busy=%u%s!",
+        if (same_->mode==2)
+            std::snprintf(gates,sizeof gates," gate=%u/%u/%u/%u/%u/%u/%u/%u",
+                a.gate[0],a.gate[1],a.gate[2],a.gate[3],a.gate[4],a.gate[5],a.gate[6],a.gate[7]);
+        std::snprintf(line,sizeof line,"same-skip: seen=%u hit=%u px=%llu invalid=%u/%u/%u/%u/%u/%u cpu_us=%llu max=%llu cb=%u seq=%u invalid busy=%u%s budget=%u clock=%u%s!",
             a.seen,a.hit,(unsigned long long)a.pixels,a.invalid[0],a.invalid[1],a.invalid[2],a.invalid[3],a.invalid[4],a.invalid[5],
-            (unsigned long long)((a.ns+999)/1000),(unsigned long long)((i.peak+999)/1000),i.count,++i.seq,a.busy,suffix);
-        i.last=now; i.peak=i.count=0; a={};
+            (unsigned long long)((a.ns+999)/1000),(unsigned long long)((i.peak+999)/1000),i.count,++i.seq,a.busy,suffix,a.budgetOnly,i.wall,gates);
+        i.last=now; i.peak=i.count=i.wall=0; a={};
     }
     emit(line);
 }
@@ -2132,15 +2158,19 @@ void CommandBuffer::finish(Status s, bool recycle) {
     if (same_ && same_->mode == 2 && s == kCompleted) {
         auto& g = queue_.gpu();
         samemap::Meter timer{g.transport(), same_->stats};
+        samemap::BytesOf now;
         for (auto& v : same_->checks) {
-            samemap::BytesOf now;
-            if (g.sameGeneration() != v.generation || v.texture->buffer()->bo().sameEpoch()!=v.epoch ||
-                !v.texture->sameSnapshot(now)) continue;
-            if (v.raw == now) ++same_->stats.equal;
+            auto reason = v.texture->sameSnapshot(now,v.epoch,v.generation,true);
+            if (reason != Texture::Matchable) ++same_->stats.gate[reason];
+            else if (v.raw == now) ++same_->stats.equal;
             else { ++same_->stats.differ; g.sameFault(); }
         }
         same_->checks.clear();
         timer.end();
+    }
+    if (same_ && same_->mode == 2 && s != kCompleted) {
+        same_->stats.gate[Texture::Finish] += unsigned(same_->checks.size());
+        same_->checks.clear();
     }
     if (same_ && same_->done) same_->done->store(s == kCompleted ? 1 : -1);
     if (recycle) dropWriters();

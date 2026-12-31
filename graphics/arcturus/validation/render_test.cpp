@@ -12690,7 +12690,7 @@ TEST(same_skip_waits_for_a_completed_producer) {
     CHECK_EQ(next->sameHits(),0u);
     sameLog.clear();
     next->logSameSkip(sameLine);
-    CHECK(has(sameLog,"invalid busy=1!"));
+    CHECK(has(sameLog,"invalid busy=1 budget=0 clock="));
     CHECK_EQ(s.r.fake->stats().draws,2u);
     s.one(*a,1);
 }
@@ -12733,7 +12733,7 @@ TEST(same_skip_submission_failure_cancellation_and_reset_poison_device_history) 
     }
 }
 
-TEST(same_skip_check_mode_executes_hits_and_compares_at_most_two_targets) {
+TEST(same_skip_check_mode_executes_hits_and_poison_interrupts_sampling) {
     if (a6xx::kChipId != 0x06050002u) return;
     struct Corrupt : FakeGpu {
         const Bo* change = nullptr;
@@ -12764,7 +12764,76 @@ TEST(same_skip_check_mode_executes_hits_and_compares_at_most_two_targets) {
     sameLog.clear();
     check->logSameSkip(sameLine);
     CHECK(has(sameLog,"check equal=1 differ=1 skipped=1"));
+    CHECK(has(sameLog,"gate=0/0/0/0/1/0/0/0"));
     s.one(*c,0); // a difference invalidates even the unchecked producer
+}
+
+TEST(same_skip_rotates_across_all_twenty_and_accounts_for_every_missed_snapshot) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    struct Inspect : FakeGpu {
+        std::vector<uint32_t> reads;
+        unsigned deny = 0;
+        std::atomic<int64_t> tick{0};
+        int64_t nowNs() override { return FakeGpu::nowNs()+tick; }
+        int call(uint32_t req, void* data, size_t bytes) override {
+            if (req == kGemCpuPrep) {
+                auto* p = static_cast<MsmGemCpuPrep*>(data);
+                CHECK_EQ(p->op,5u);
+                reads.push_back(p->handle);
+                if (reads.size()==deny) return EBUSY;
+            }
+            return FakeGpu::call(req,data,bytes);
+        }
+    };
+    auto fake = std::make_unique<Inspect>();
+    auto* driver = fake.get();
+    SkipRig rig(std::move(fake));
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (unsigned i=0; i<20; ++i) targets.push_back(rig.make());
+    for (auto& t : targets) rig.one(*t,0);
+    for (unsigned n=0; n<20; ++n) {
+        driver->reads.clear();
+        driver->tick += 2000000000;
+        driver->deny = n==18 ? 1 : n==19 ? 7 : 0;
+        auto cb = rig.job(2);
+        for (auto& t : targets) rig.encode(*cb,*t);
+        rig.complete(cb,20,20);
+        sameLog.clear();
+        cb->logSameSkip(sameLine);
+        CHECK_EQ(driver->reads.size(),n==18 ? 13u : 12u);
+        if (n < 18) {
+            CHECK(has(sameLog,"check equal=6 differ=0 skipped=14"));
+            CHECK(has(sameLog,"gate=14/0/0/0/0/0/0/0"));
+            for (unsigned i=0; i<driver->reads.size(); ++i)
+                CHECK_EQ(driver->reads[i],targets[(6*n+i%6)%20]->buffer()->bo().handle());
+        } else if (n==18) CHECK(has(sameLog,"gate=13/0/0/1/0/0/0/0"));
+        else CHECK(has(sameLog,"check equal=5 differ=0 skipped=15") &&
+                   has(sameLog,"gate=14/0/0/0/0/0/1/0"));
+    }
+}
+
+TEST(same_skip_diagnostic_never_uses_a_late_snapshot_to_admit_a_hit) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig rig;
+    auto t = rig.make();
+    rig.one(*t,0);
+    auto inspect = rig.job(2);
+    auto& bo = t->buffer()->bo();
+    auto epoch = bo.sameEpoch(), generation = rig.r.gpu->sameGeneration();
+    std::vector<uint8_t> bytes;
+    auto held = rig.job();
+    rig.encode(*held,*t);
+    rig.encode(*inspect,*t);
+    CHECK_EQ(t->sameSnapshot(bytes,epoch,generation,false),Texture::Writers);
+    // Simulate the completed producer before dropWriters with a second
+    // writer still recording. An after-image may be compared, never used
+    // for deciding to skip a draw.
+    CHECK_EQ(t->sameSnapshot(bytes,epoch,generation,true),Texture::Matchable);
+    CHECK_EQ(t->sameSnapshot(bytes,epoch+1,generation,true),Texture::Epoch);
+    CHECK_EQ(t->sameSnapshot(bytes,epoch,generation+1,true),Texture::Epoch);
+    rig.complete(inspect,0,1);
+    rig.complete(held,0,1);
+    CHECK_EQ(t->sameSnapshot(bytes,epoch,generation,true),Texture::Epoch);
 }
 
 TEST(same_maps_observe_twelve_adjacent_submissions_including_the_light_ones) {

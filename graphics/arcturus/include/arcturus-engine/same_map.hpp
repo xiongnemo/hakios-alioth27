@@ -298,7 +298,7 @@ struct Saved {
 };
 struct Cache {
     Saved rows[64];
-    unsigned next = 0;
+    unsigned next = 0, cursor = 0;
     static inline std::atomic<unsigned> active{0};
     ~Cache() { --active; }
 };
@@ -310,7 +310,7 @@ struct Check {
 struct Stats {
     unsigned seen = 0, hit = 0, invalid[6]{}, busy = 0, equal = 0, differ = 0;
     uint64_t pixels = 0, ns = 0, wall = 0, record = 0, pack = 0, lookup = 0;
-    unsigned budgetOnly = 0;
+    unsigned budgetOnly = 0, gate[Texture::Matchable]{};
     bool fallback = false;
     void refuse(bool budget) {
         ++invalid[5];

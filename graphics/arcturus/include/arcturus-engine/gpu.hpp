@@ -304,6 +304,7 @@ public:
     uint64_t sameGeneration() const { return sameGeneration_.load(std::memory_order_acquire); }
     void sameFault() { sameGeneration_.fetch_add(1, std::memory_order_acq_rel); }
     bool samePoll();
+    void checkReadback() { checking_.store(true); }
 
     // Once, before the first import. No other client may reinterpret a tagged slot as rows.
     void setScanoutUbwc(bool on) { scanoutUbwc_ = on; }
@@ -370,6 +371,11 @@ public:
 
 private:
     friend class Bo;
+    friend class Texture;
+    // Diagnostic only. Serialize the checker's read against publication
+    // of the next write epoch. Never wait on a GPU fence under this lock.
+    std::atomic<bool> checking_{false};
+    std::mutex checkRead_;
     struct PooledBo {
         uint32_t handle;
         uint32_t flags;

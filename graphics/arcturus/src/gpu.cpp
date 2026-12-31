@@ -478,7 +478,14 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
         }
         // Once per written backing across all queues, even on unsampled
         // submissions. A subsequently rejected submit invalidates conservatively.
-        if (firstWrite) u.bo->noteSameWrite();
+        if (firstWrite) {
+            if (checking_.load() && u.bo->same_.load() == Bo::Same::Private) {
+                std::lock_guard<std::mutex> lock(checkRead_);
+                u.bo->noteSameWrite();
+            } else {
+                u.bo->noteSameWrite();
+            }
+        }
         if (!seen) {
             bos.push_back(MsmSubmitBo{u.write ? kSubmitBoWrite : kSubmitBoRead, u.bo->handle(), u.bo->gpuAddress()});
         }
