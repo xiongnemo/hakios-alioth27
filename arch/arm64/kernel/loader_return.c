@@ -12,6 +12,9 @@
  * Only valid while the kernel does not drive hardware that UEFI also uses.
  */
 #include <mach/mach_types.h>
+#include <mach/mach_time.h>
+#include <console/video_console.h>
+#include "boot_picture.h"
 #include "../../iokit/Kernel/MiniIOShot.h"
 #include <machine/atomic.h>
 #include <kern/cpu_number.h>
@@ -25,6 +28,8 @@
 #include <arm64/psci_smp.h>
 #include <arm64/proc_reg.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
+#include <pexpert/arm64/boot.h>
 #include <pexpert/arm64/board_config.h>
 #include <vm/vm_page.h>
 #include <vm/vm_compressor_xnu.h>  /* xnu-12377 split */
@@ -45,6 +50,7 @@ extern void gic_v3_irq_cpu_shutdown(void);
 #endif
 
 void loader_log_putc(char c);
+void loader_log_line(const char *line);
 void loader_return(void);
 extern void hakios_adreno_quiesce(void);
 extern void hakios_adreno_stop(void);
@@ -165,6 +171,119 @@ static uint32_t loader_keep_len;
 static char     loader_keep_line[512];
 static uint32_t loader_keep_line_len;
 static volatile bool loader_keep_replaying;
+
+/* The loader has already put XNU in graphics mode. Use only the console's
+ * existing uncached mapping, only until its first release. Do not acquire
+ * the console to show an error: that would allocate and clear the screen. */
+extern struct vc_info vinfo;
+extern unsigned char iso_font[256 * 16];
+static struct boot_picture loader_picture;
+static uintptr_t loader_picture_va;
+static bool loader_picture_enabled;
+static void loader_picture_publish(bool fatal);
+
+bool loader_picture_active(void);
+void loader_picture_release(void);
+void loader_picture_panic(void);
+void loader_picture_shaders(uint32_t done);
+
+static bool
+loader_picture_valid(void)
+{
+	return vinfo.v_baseaddr && !(vinfo.v_baseaddr & 3) && boot_picture_native(vinfo.v_physaddr,
+	    vinfo.v_width, vinfo.v_height, vinfo.v_rowbytes, vinfo.v_depth, vinfo.v_rotate);
+}
+
+static void
+loader_picture_start(void)
+{
+	uint32_t logo = 0;
+	DTEntry chosen;
+	const void *name;
+	unsigned int size;
+	const boot_args *args = PE_state.bootArgs;
+
+	/* boot-arg boot_logo=1 on the K40 without -v keeps the menu picture until the first frame,
+	 * with a warning on panic or ten seconds without progress (default off). */
+	if (!PE_parse_boot_argn("boot_logo", &logo, sizeof(logo)) || logo != 1) return;
+	/* Another board has the same framebuffer address. Only trust the
+	 * loader's board name and an original frame outside XNU's window. */
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "darwin-board", &name, &size) != kSuccess ||
+	    size != sizeof("alioth") || memcmp(name, "alioth", size) || !args ||
+	    !boot_picture_reserved(args->physBase, args->memSize)) return;
+	loader_picture_va = vinfo.v_baseaddr;
+	/* ARM clears vinfo.v_type. The loader's graphics flag is in PE_state. */
+	loader_picture_enabled = boot_picture_arm(&loader_picture, logo, PE_state.video.v_display == 1,
+	    loader_picture_va != 0, loader_picture_valid());
+}
+
+bool
+loader_picture_active(void)
+{
+	return boot_picture_owned(&loader_picture);
+}
+
+void
+loader_picture_release(void)
+{
+	if (!loader_picture_active() && !boot_picture_busy(&loader_picture)) return;
+	boot_picture_close(&loader_picture);
+	/* The writer is non-preemptible and takes no locks. No new writer can
+	 * start, even if it was already due when the first fence was pinned. */
+	while (boot_picture_busy(&loader_picture)) __asm__ volatile ("yield");
+	loader_log_line("boot-logo: console handed over\n");
+}
+
+static bool
+loader_picture_message(bool fatal)
+{
+	if (!loader_picture_active()) return false;
+	uint64_t daif = __builtin_arm_rsr64("DAIF");
+	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
+	bool painted = false;
+	if (boot_picture_claim(&loader_picture, fatal)) {
+		if (loader_picture_valid() && vinfo.v_baseaddr == loader_picture_va) {
+			boot_picture_line((volatile uint32_t *)loader_picture_va, iso_font, fatal);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			painted = true;
+		}
+		boot_picture_done(&loader_picture);
+	}
+	__builtin_arm_wsr64("DAIF", daif);
+	return painted;
+}
+
+void
+loader_picture_panic(void)
+{
+	if (loader_picture_enabled) loader_picture_publish(true);
+	(void)loader_picture_message(true);
+}
+
+void
+loader_picture_shaders(uint32_t done)
+{
+	if (loader_picture_active() && done && done <= 800) boot_picture_stage(&loader_picture, 100 + done);
+}
+
+/* Milestones already present in the console stream. Same or earlier
+ * stages never extend a deadline, nor does incidental console output. */
+static void
+loader_picture_line(const char *line)
+{
+	static const char *const markers[] = {
+		"MiniIOMobileFramebuffer: flipping:", "=== init: process 1,", "[ ok ] create the directories",
+		"[ ok ] the system image has", "[ ok ] devfs is mounted", "exec: backboardd gets ",
+		"MiniIOMobileFramebuffer: opened by backboardd[", "ArcturusEngine[backboardd "
+	};
+	for (unsigned i = 0; i < sizeof(markers) / sizeof(markers[0]); ++i) {
+		if (!strncmp(line, markers[i], strlen(markers[i]))) {
+			boot_picture_stage(&loader_picture, i + 1);
+			break;
+		}
+	}
+}
 
 static bool
 loader_keep_wanted(const char *line)
@@ -288,6 +407,7 @@ loader_keep_char(char c)
 		return;
 	}
 	loader_keep_line[loader_keep_line_len] = 0;
+	if (loader_picture_active()) loader_picture_line(loader_keep_line);
 	if (loader_keep_wanted(loader_keep_line) && loader_keep_len + loader_keep_line_len + 1 < LOADER_KEEP_SIZE) {
 		__builtin_memcpy(loader_keep + loader_keep_len, loader_keep_line, loader_keep_line_len);
 		loader_keep_len += loader_keep_line_len;
@@ -319,8 +439,6 @@ loader_log_putc(char c)
  * A whole line at once, under the lock: lines written from several processors at the same time
  * (tools/latency.py's "tl:" lines, a frame's on one and a touch's on another) are not mixed up.
  */
-void loader_log_line(const char *line);
-
 void
 loader_log_line(const char *line)
 {
@@ -421,7 +539,12 @@ struct loader_live {
 	volatile uint64_t screen_seq;
 	volatile uint64_t screen_geometry;
 	struct scan_shot_link shot;
+	uint64_t magic6;                 /* follows the entire screenshot mailbox */
+	volatile uint64_t picture_state; /* 0 before the boot timer, 1 kernel watches, 2 panic (also after handover) */
 };
+
+_Static_assert(__builtin_offsetof(struct loader_live, magic6) == 5272, "loader picture ABI");
+_Static_assert(__builtin_offsetof(struct loader_live, picture_state) == 5280, "loader picture state ABI");
 
 /*
  * A screen recording (the display driver makes one with boot-arg rec_secs): where it is, for the
@@ -439,7 +562,15 @@ struct loader_live loader_live = {
 	.magic3 = 0x334556494c554e58ULL,
 	.magic4 = 0x344556494c554e58ULL,
 	.shot = { .magic = SCAN_SHOT_MAGIC },
+	.magic6 = 0x364556494c554e58ULL,
 };
+
+static void
+loader_picture_publish(bool fatal)
+{
+	boot_picture_publish(&loader_live.picture_state, fatal);
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
 
 struct scan_shot_link *loader_scan_shot(void);
 struct scan_shot_link *
@@ -693,6 +824,7 @@ loader_return(void)
 void
 loader_checkpoint(uint64_t n)
 {
+	if (n == 20) loader_picture_start();  /* PE_create_console completed */
 	loader_live.crumb = n;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (loader_stub_slot[2] == n) {
@@ -833,12 +965,18 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
  * end the run ("bench stop") by setting loader_live.stop. Look once a second.
  */
 static thread_call_t loader_stop_call;
+static uint64_t loader_picture_interval;
 
 static void
 loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	uint64_t deadline;
 
+	if (loader_picture_active() &&
+	    boot_picture_due(&loader_picture, mach_absolute_time(), loader_picture_interval) &&
+	    loader_picture_message(false)) {
+		loader_log_line("boot-logo: no progress for 10 seconds, still waiting for first frame\n");
+	}
 	if (loader_live.stop) {
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
 		for (const char *c = banner; *c; c++) {
@@ -861,6 +999,11 @@ __startup_func
 static void
 loader_stop_poll_init(void)
 {
+	if (loader_picture_active()) {
+		nanoseconds_to_absolutetime(10ULL * NSEC_PER_SEC, &loader_picture_interval);
+		loader_picture_publish(false);
+		loader_log_line("boot-logo: armed, waiting for first frame\n");
+	}
 	loader_stop_call = thread_call_allocate(loader_stop_poll, NULL);
 	loader_stop_poll(NULL, NULL);
 }

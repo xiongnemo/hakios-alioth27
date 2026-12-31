@@ -2092,7 +2092,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c
-@@ -2779,6 +2779,47 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
+@@ -2779,6 +2779,54 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
  	simple_unlock(&vc_progress_lock);
  }
  
@@ -2107,6 +2107,9 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 +static bool     hakios_bar_gone;
 +static uint32_t hakios_bar_drawn = UINT32_MAX;
 +
++extern bool loader_picture_active(void);
++extern void loader_picture_release(void);
++extern void loader_picture_shaders(uint32_t done);
 +void hakios_boot_progress(uint32_t done, uint32_t expected);
 +
 +void
@@ -2114,6 +2117,10 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 +{
 +	uint32_t width, height, x0, fill;
 +
++	if (loader_picture_active()) {
++		if (expected) loader_picture_shaders(done);
++		return;
++	}
 +	if (hakios_bar_y == 0 || expected == 0 || hakios_bar_gone || vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
 +		return;
 +	}
@@ -2140,7 +2147,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  static void
  vc_initialize(__unused struct vc_info * vinfo_p)
  {
-@@ -2791,8 +2832,13 @@ vc_initialize(__unused struct vc_info * vinfo_p)
+@@ -2791,8 +2839,13 @@ vc_initialize(__unused struct vc_info * vinfo_p)
  	} else if (!vc_uiscale) {
  		vc_uiscale = 1;
  	}
@@ -2154,15 +2161,22 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  void
  initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  {
-@@ -2801,6 +2847,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2801,6 +2854,14 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  	boolean_t graphics_now;
  	uint32_t delay;
  
 +	loader_checkpoint(56);   /* hakios: entered initialize_screen */
++	/* Revoke before remapping or releasing, never on a rejected swap.
++	 * Keep the original graphics mode even on a request for text. */
++	if (boot_vinfo || op == kPEReleaseScreen) {
++		loader_picture_release();
++	} else if ((op == kPETextScreen || op == kPETextMode) && loader_picture_active()) {
++		return;
++	}
  	if (boot_vinfo) {
  		struct vc_info new_vinfo = vinfo;
  		boolean_t makeMapping = FALSE;
-@@ -2847,6 +2894,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2847,6 +2908,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  #ifndef __LP64__
  			new_vinfo.v_physaddr |= (((uint64_t) boot_vinfo->v_baseAddrHigh) << 32);
  #endif
@@ -2170,7 +2184,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			kprintf("initialize_screen: b=%08llX, w=%08X, h=%08X, r=%08X, d=%08X\n",                  /* (BRINGUP) */
  			    new_vinfo.v_physaddr, new_vinfo.v_width, new_vinfo.v_height, new_vinfo.v_rowbytes, new_vinfo.v_type);       /* (BRINGUP) */
  		}
-@@ -2860,8 +2908,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2860,8 +2922,12 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_acquired = TRUE;
  		} else {
  			if (makeMapping) {
@@ -2184,7 +2198,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  				 * Framebuffers would normally use VM_WIMG_RT, which
  				 * io_map doesn't support.  However this buffer is set up
  				 * by the bootloader and doesn't require D$ cleaning, so
-@@ -2877,7 +2929,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2877,7 +2943,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  				} else {
  					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
  				}
@@ -2194,7 +2208,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  			}
  			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
  		}
-@@ -2927,6 +2981,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2927,6 +2995,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_ops.show_cursor  = vc_reverse_cursor;
  			gc_ops.update_color = vc_update_color;
  			gc_initialize(&vinfo);
@@ -2202,7 +2216,7 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  		}
  	}
  
-@@ -3004,6 +3059,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -3004,6 +3073,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  		break;
  
  	case kPEReleaseScreen:

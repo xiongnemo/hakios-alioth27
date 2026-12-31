@@ -6,6 +6,7 @@
 #include "../drivers/board/board.h"
 #include "../drivers/iokit/MiniIOMobileFramebuffer.h"
 #include "../drivers/iokit/MiniIOUbwc.h"
+#include "../arch/arm64/kernel/boot_picture.h"
 
 static const struct hakios_board k40 = {
 	.name = "alioth",
@@ -938,6 +939,94 @@ test_ubwc_first_frame(void)
 	}
 }
 
+/* The first valid direct frame ends the right to paint diagnostics. No
+ * timing change, rejected page or busy fence is itself a handover. */
+static void
+test_boot_picture(void)
+{
+	volatile uint64_t word = 0;
+	boot_picture_publish(&word, false);
+	assert(word == 1);
+	boot_picture_publish(&word, true);
+	assert(word == 2);
+	boot_picture_publish(&word, false);
+	assert(word == 2);
+
+	struct boot_picture p = {0};
+	assert(boot_picture_reserved(0xf7000000, 0x200000000ULL));
+	assert(boot_picture_reserved(0x80000000, 0x1c000000));
+	assert(!boot_picture_reserved(0x80000000, 0x1c000001));
+	assert(!boot_picture_reserved(0x9c000000, 0x1000));
+	assert(!boot_picture_reserved(0x9c000000 + 4320 * 2400 - 1, 0x10000));
+	assert(!boot_picture_reserved(0xf7000000, UINT64_MAX));
+	assert(boot_picture_native(0x9c000000, 1080, 2400, 4320, 32, 0));
+	assert(!boot_picture_native(0x19c000000ULL, 1080, 2400, 4320, 32, 0));
+	assert(!boot_picture_native(0x9c000000, 1080, 2400, 4352, 32, 0));
+	assert(!boot_picture_native(0x9c000000, 1080, 2400, 4320, 32, 1));
+	assert(!boot_picture_native(0x9c000000, 1080, 2400, 4320, 16, 0));
+	assert(!boot_picture_arm(&p, 0, true, true, true));
+	assert(!boot_picture_arm(&p, 2, true, true, true));
+	assert(!boot_picture_arm(&p, 1, false, true, true)); /* -v */
+	assert(!boot_picture_arm(&p, 1, true, false, true));
+	assert(!boot_picture_arm(&p, 1, true, true, false));
+	assert(!boot_picture_due(&p, 200, 10) && !boot_picture_claim(&p, true));
+
+	assert(boot_picture_arm(&p, 1, true, true, true));
+	assert(!boot_picture_due(&p, 1, 10));
+	assert(!boot_picture_due(&p, 10, 10));
+	boot_picture_stage(&p, 3);
+	assert(!boot_picture_due(&p, 11, 10));
+	boot_picture_stage(&p, 101);
+	assert(!boot_picture_due(&p, 20, 10));
+	boot_picture_stage(&p, 101);
+	boot_picture_stage(&p, 6);
+	assert(!boot_picture_due(&p, 29, 10));
+	assert(boot_picture_due(&p, 30, 10));
+	assert(boot_picture_claim(&p, false));
+	assert(!boot_picture_claim(&p, true)); /* interrupted writer cannot block panic */
+	boot_picture_done(&p);
+	assert(!boot_picture_due(&p, 50, 10) && !boot_picture_claim(&p, false));
+	assert(boot_picture_claim(&p, true)); /* replaces the delay warning */
+	boot_picture_done(&p);
+	assert(!boot_picture_claim(&p, true));
+	boot_picture_close(&p);
+	assert(!boot_picture_owned(&p) && !boot_picture_busy(&p));
+
+	struct boot_picture race = {0};
+	assert(boot_picture_arm(&race, 1, true, true, true));
+	assert(!fb_try_direct(false, 2, true, true, true, 0, false));
+	assert(boot_picture_owned(&race) && boot_picture_claim(&race, false));
+	assert(fb_try_direct(false, 2, true, true, true, 17, false));
+	boot_picture_close(&race); /* completed, pinned first fence */
+	assert(!boot_picture_owned(&race) && boot_picture_busy(&race));
+	boot_picture_done(&race);
+	assert(!boot_picture_busy(&race));
+	assert(!boot_picture_claim(&race, true) && !boot_picture_claim(&race, false));
+
+	struct boot_picture late = {0};
+	assert(boot_picture_arm(&late, 1, true, true, true));
+	assert(!boot_picture_due(&late, 1, 10) && boot_picture_due(&late, 11, 10));
+	boot_picture_close(&late); /* first linear frame won, before timeout took the gate */
+	assert(!boot_picture_claim(&late, false) && !boot_picture_claim(&late, true));
+
+	static uint32_t frame[1080 * 2400];
+	static unsigned char font[256 * 16];
+	font['N' * 16] = 1;
+	font['K' * 16] = 128;
+	const unsigned first = 1600 * 1080 + 108;
+	memset(frame, 0xa5, sizeof(frame));
+	boot_picture_line(frame, font, false);
+	assert(frame[first] == 0x00b0b0b0 && !frame[first + 3]);
+	boot_picture_line(frame, font, true);
+	assert(!frame[first] && frame[first + 21] == 0x00b0b0b0);
+	for (unsigned y = 0; y < 2400; ++y) {
+		for (unsigned x = 0; x < 1080; ++x) {
+			bool banner = y >= 1600 && y < 1648 && x >= 108 && x < 972;
+			assert((frame[y * 1080 + x] != 0xa5a5a5a5u) == banner);
+		}
+	}
+}
+
 static void
 test_ubwc_flip(void)
 {
@@ -1057,6 +1146,7 @@ main(void)
 	test_ubwc_first_frame();
 	test_ubwc_auto();
 	test_ubwc_slot();
+	test_boot_picture();
 	test_ubwc_flip();
 	test_phase();
 	test_lock_60hz();
