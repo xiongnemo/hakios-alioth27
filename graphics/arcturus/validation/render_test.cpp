@@ -23,6 +23,7 @@
 #include "arcturus-engine/fake_gpu.hpp"
 #include "arcturus-engine/render.hpp"
 #include "arcturus-engine/cover.hpp"
+#include "arcturus-engine/input_probe.hpp"
 #include "arcturus-engine/texture.hpp"
 #include "arcturus-engine/fetch_policy.hpp"
 #include "fixtures/end_only.hpp"
@@ -12888,7 +12889,7 @@ TEST(cover_matrix_bounds_effects_and_aliases) {
 namespace {
 std::vector<std::string> sampleLines;
 std::vector<uint8_t> sampleFrame(unsigned nth, unsigned window, bool heavy, bool tiled, bool capture,
-                                 unsigned clock = 0, uint32_t* waits = nullptr) {
+                                 unsigned clock = 0, uint32_t* waits = nullptr, unsigned inputs = 0) {
     sampleLines.clear();
     FILE* file = capture ? std::tmpfile() : nullptr;
     CHECK(!capture || file);
@@ -12906,7 +12907,7 @@ std::vector<uint8_t> sampleFrame(unsigned nth, unsigned window, bool heavy, bool
     auto cb = r.queue->commandBuffer();
     cb->setProfile(true);
     if (clock) cb->setPassClock(nth, window, clock == 2);
-    else cb->setGlass(nth, window);
+    else if (inputs != 1) cb->setGlass(nth, window, inputs == 2);
     cb->enableSubmitCost(1);
     cb->setCover(true);
     cb->setGmem(true);
@@ -12921,7 +12922,9 @@ std::vector<uint8_t> sampleFrame(unsigned nth, unsigned window, bool heavy, bool
         vs.buffers = {{data.get(), 256u*i}};
         auto d = wholeDraw(6, w, h);
         if (i != 2) d.scissor = {0,0,64,64};
-        CHECK(cb->draw(coverProgram(), pass, d, vs, {}));
+        auto program = coverProgram();
+        if (inputs && i == 2) program.fs.fbRead = 1;
+        CHECK(cb->draw(program, pass, d, vs, {}));
     }
     cb->endRenderEncoder();
     coverQuad(v + 128);
@@ -12931,9 +12934,9 @@ std::vector<uint8_t> sampleFrame(unsigned nth, unsigned window, bool heavy, bool
     cb->waitUntilCompleted();
     if (r.fake->stats().faults) std::fprintf(stderr, "%s\n", r.fake->stats().lastFault.c_str());
     CHECK_EQ(cb->status(), CommandBuffer::kCompleted);
-    CHECK_EQ(cb->counts().coverDropped, 2u);
+    CHECK_EQ(cb->counts().coverDropped, inputs ? 0u : 2u);
     CHECK_EQ(cb->counts().binnedPasses, unsigned(tiled));
-    CHECK_EQ(cb->counts().tiles, tiled ? 10u : 0u);
+    CHECK_EQ(cb->counts().tiles, tiled ? 10u : inputs ? 1u : 0u);
     auto log = [](const char* s) { sampleLines.emplace_back(s); };
     if (waits) *waits = r.fake->stats().waitsForIdle;
     if (clock) cb->logPassClock(log);
@@ -13135,4 +13138,218 @@ TEST(pass_trim_leaves_the_sysmem_colour_dependency_intact) {
             CHECK(main == want);
         } else CHECK(main == ref);
     }
+}
+
+TEST(input_probe_measures_corner_and_diagonal_ulp) {
+    using input_probe::measure;
+    const float sq[6][2] = {{0,0},{1,0},{1,1},{-0.f,0},{1,1},{0,1}};
+    const float zero[6] = {};
+    auto e = measure(sq, zero);
+    CHECK(e.valid && e.constant && e.affine && !e.corner16 && !e.corner32 && !e.diagonal16 && !e.diagonal32);
+
+    const float signedZero[] = {0,-0.f,0,-0.f,0,0};
+    e = measure(sq, signedZero);
+    CHECK(e.valid && !e.constant && e.affine && !e.corner32 && !e.diagonal32);
+
+    // AC shared. D perturbed by exactly one float ULP. Test both windings
+    // and every cyclic rotation of both triangles, also with ABC second.
+    const float one = 1 + 0x1p-23f;
+    const float step[] = {1,1,1,1,1,one};
+    int order[6] = {0,1,2,3,4,5};
+    for (int flip = 0; flip < 2; ++flip) {
+        do {
+            do {
+                float p[6][2], v[6];
+                for (int i = 0; i < 6; ++i) {
+                    const int j = order[(i + 3 * flip) % 6];
+                    p[i][0] = sq[j][0];
+                    p[i][1] = sq[j][1];
+                    v[i] = step[j];
+                }
+                e = measure(p, v);
+                CHECK(e.valid && !e.affine && !e.constant);
+                CHECK(e.corner32 == 1 && e.corner16 == 0x1p-13);
+                CHECK(e.diagonal32 == .5 && e.diagonal16 == 0x1p-14);
+            } while (std::next_permutation(order + 3, order + 6));
+        } while (std::next_permutation(order, order + 3));
+    }
+
+    const float mismatch[] = {1,1,1,one,1,1};
+    e = measure(sq, mismatch);
+    CHECK(e.valid && !e.affine && !e.constant && e.corner32 == 1 && e.diagonal32 == .5);
+    const float cancel[] = {1,1,1,one,1 - 0x1p-23f,1};
+    e = measure(sq, cancel);
+    CHECK(e.valid && !e.affine && e.corner32 == 2 && !e.diagonal32);
+
+    const float trap[6][2] = {{0,0},{1,0},{2,1},{0,0},{2,1},{0,1}};
+    float plane[] = {1,3,8,1,8,4};  // 1 + 2x + 3y
+    e = measure(trap, plane);
+    CHECK(e.valid && !e.constant && e.affine && !e.corner32 && !e.diagonal32);
+    plane[5] += 0x1p-21f;
+    e = measure(trap, plane);
+    CHECK(e.valid && !e.affine && e.corner32 == 1 && e.diagonal32 == 2./3);
+    const float skew[6][2] = {{0,0},{3,1},{4,3},{0,0},{4,3},{1,2}};
+    const float linear[] = {0,5,5,0,5,0};  // 2x - y
+    CHECK(measure(skew, linear).affine);
+
+    const float tiny = std::numeric_limits<float>::denorm_min();
+    const float huge = std::numeric_limits<float>::max();
+    const float low[] = {0,0,0,0,0,tiny};
+    e = measure(sq, low);
+    CHECK(!e.affine && e.corner32 == 1 && e.diagonal32 == .5);
+    CHECK(e.corner16 == 0x1p-125 && e.diagonal16 == 0x1p-126);
+    const float high[] = {huge,huge,huge,huge,huge,std::nextafter(huge, 0.f)};
+    e = measure(sq, high);
+    CHECK(!e.affine && e.corner32 == 1 && e.diagonal32 == .5);
+    CHECK(e.corner16 == 0x1p99 && e.diagonal16 == 0x1p98);
+    const float below[] = {2,1,-tiny,2,-tiny,0}; // exact AC midpoint just below 1
+    e = measure(sq, below);
+    CHECK(e.diagonal32 == 0x1p23 && e.diagonal16 == 0x1p10);
+    const float loss[] = {huge,huge,tiny,huge,tiny,0};
+    for (float w : {tiny, huge}) {
+        const float box[6][2] = {{0,0},{w,0},{w,w},{0,0},{w,w},{0,w}};
+        e = measure(box, loss);
+        CHECK(e.valid && !e.affine && e.corner32 == 1 && e.diagonal32 > 0);
+        const float exact[] = {huge,huge,tiny,huge,tiny,tiny};
+        CHECK(measure(box, exact).affine);
+    }
+
+    // Area terms cancel after adding very distant vertices. The first
+    // triangle is the zero plane, so the corner error is exactly one.
+    const float thin[6][2] = {{0,0x1p-24f},{1,0x1p-24f},{0x1p54f,1},
+                              {0x1p54f,1},{0,0x1p-24f},{-1,1}};
+    const float unit[] = {0,0,0,0,0,1};
+    e = measure(thin, unit);
+    CHECK(e.valid && !e.affine && e.corner16 == 1024 && e.corner32 == 8388608);
+
+    float bad[6][2] = {{0,0},{1,0},{1,1},{0,0},{1,1},{0,0}};
+    CHECK(!measure(bad, zero).valid); // degenerate
+    bad[5][0] = 1;
+    CHECK(!measure(bad, zero).valid); // duplicate triangle
+    bad[5][0] = .5f;
+    CHECK(!measure(bad, zero).valid); // same side
+    bad[5][1] = .5f;
+    CHECK(!measure(bad, zero).valid); // collinear
+    bad[5][0] = -1;
+    bad[5][1] = -.5f;
+    CHECK(!measure(bad, zero).valid); // concave
+    bad[5][1] = 1;
+    bad[3][0] = .25f;
+    CHECK(!measure(bad, zero).valid); // single shared point
+    bad[3][0] = std::numeric_limits<float>::infinity();
+    CHECK(!measure(bad, zero).valid);
+    plane[2] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!measure(sq, plane).valid);
+}
+
+TEST(input_probe_checks_the_link_and_reads_indexed_attributes_only_at_submission) {
+    Rig r;
+    auto dst = target(r,1080,2400,kTextureUsageRenderTarget|kTextureUsageRead,PixelFormat::kBGRA8Unorm);
+    auto p = coverProgram();
+    p.fs.fbRead = 1;
+    p.fs.ijRegid[a6xx::IJ_LINEAR_PIXEL] = 0;
+    p.fs.totalIn = 3;
+    p.fs.numInputs = 2;
+    p.fs.inputs[0] = StageInput{34,0,3,0,0,1,0,0};
+    p.fs.inputs[1] = StageInput{32,0,1,2,0,1,0,0};
+    std::vector<InputLane> lanes{{32,0,3,1,0,0,0},{34,0,1,0,3,1,0},{34,1,1,1,3,1,4}};
+    p.inputLanes = &lanes;
+    p.vertexDescriptor.attributes[1] = {VertexFormat::kFloat2,0,1};
+    p.vertexDescriptor.attributes[3] = {VertexFormat::kHalf4,0,2};
+    p.vertexDescriptor.layouts[1].stride = kDynamicVertexStride;
+    p.vertexDescriptor.layouts[2].stride = 8;
+    RenderPass pass;
+    pass.color0 = dst.get();
+    std::string why;
+    auto data = newBuffer(*r.gpu,4096,&why);
+    auto idx = newBuffer(*r.gpu,32,&why);
+    Bindings vs;
+    vs.buffers = {{data.get(),0},{data.get(),128},{data.get(),256},{data.get(),384}};
+    auto d = wholeDraw(6,1080,2400);
+    d.vertexStrides[1] = 8;
+    d.indexBuffer = idx.get();
+    d.baseVertex = -2;
+    const uint16_t indices[] = {2,3,4,4,3,5};
+    std::memcpy(idx->contents(),indices,sizeof indices);
+    float* v = static_cast<float*>(data->contents());
+    for (int i=0;i<4;++i) {
+        v[i*4] = i&1 ? 1 : -1;
+        v[i*4+1] = i&2 ? 1 : -1;
+        v[i*4+3] = 1;
+        v[32+2*i] = float(i&1);
+        v[33+2*i] = float(i/2);
+    }
+    auto capture = [&]() {
+        input_probe::Sample s;
+        input_probe::capture(s,p,pass,d,vs,{});
+        return s;
+    };
+    auto read = [&]() {
+        auto s = capture();
+        input_probe::inspect(s);
+        return s;
+    };
+    CHECK_EQ(read().group,'C'); // zero scale and uniform colour
+    auto pending = capture();
+    v[96] = 1;
+    v[97] = 2;
+    input_probe::inspect(pending);
+    CHECK_EQ(pending.group,'A');
+    CHECK_EQ(pending.fields.size(),2u);
+    CHECK_EQ(pending.fields[0].kind,'A');
+    CHECK_EQ(pending.fields[1].kind,'C');
+    v[38] = 1 + 0x1p-23f;
+    auto bend = read();
+    CHECK_EQ(bend.group,'N');
+    CHECK_EQ(bend.fields[0].error.corner32,1.);
+    CHECK(bend.fields[0].error.diagonal32 == 1.); // shared-edge value .5, half the ULP at 1
+    v[38] = 1;
+    _Float16 half = 1;
+    std::memcpy(reinterpret_cast<char*>(v)+256+3*8+2,&half,2);
+    CHECK_EQ(read().fields[1].kind,'N');
+    data->bo().addWriter();
+    CHECK_EQ(read().group,'U');
+    data->bo().dropWriter();
+    idx->bo().addWriter();
+    CHECK_EQ(read().group,'U');
+    idx->bo().dropWriter();
+    vs.buffers[2].offset = 4096-24;
+    CHECK_EQ(read().group,'U'); // last half beyond the buffer
+    vs.buffers[2].offset = 256;
+    vs.buffers[3].offset = 4096-12;
+    CHECK_EQ(read().group,'U');
+    vs.buffers[3].offset = 384;
+    d.baseVertex = -3;
+    CHECK_EQ(read().group,'U');
+    d.baseVertex = -2;
+    p.fs.inputs[0].flat = 1;
+    CHECK_EQ(read().fields.size(),1u);
+    p.inputLanes = nullptr;
+    CHECK_EQ(read().group,'U');
+    p.fs.inputs[1].flat = 1;
+    CHECK_EQ(read().group,'Z');
+}
+
+TEST(input_probe_stamps_only_native_fetch_draws_in_the_selected_heavy_job) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    auto run = [](bool heavy, bool tile, bool probe) {
+        return sampleFrame(1,1+!tile,heavy,tile,false,0,nullptr,probe ? 2 : 1);
+    };
+    run(false,true,true);
+    CHECK(sampleLines.empty());
+    auto plain = run(true,true,false);
+    CHECK(sampleLines.empty());
+    CHECK(plain == run(true,true,true));
+    CHECK_EQ(sampleLines.size(),4u);
+    if (sampleLines.size()==4) {
+        CHECK(sampleLines[0].find("inp: q=")==0 && sampleLines[0].find(" draws=1!")!=std::string::npos);
+        CHECK(sampleLines[2].find(" p=0 i=2 ")!=std::string::npos);
+        CHECK(sampleLines[2].find(" hit=10 group=Z ")!=std::string::npos);
+        CHECK(sampleLines[3].find("end bad=0 capture_ns=")!=std::string::npos);
+    }
+    run(true,true,true);
+    CHECK(sampleLines.empty()); // already consumed this window
+    run(true,false,true);
+    CHECK_EQ(sampleLines.size(),2u);
+    CHECK(sampleLines[0].find(" draws=0!")!=std::string::npos);
 }

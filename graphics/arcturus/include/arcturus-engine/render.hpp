@@ -245,6 +245,13 @@ struct ColorBlend {
     uint32_t writeMask = 0xf;
 };
 
+// Optional VS provenance for the submission-time input diagnostic. No executable
+// data or buffer pointers on disk. A lane is either an attribute or attr * scale
+// + bias, with both coefficients in the same UBO, eight bytes apart.
+struct InputLane {
+    uint8_t slot, lane, attribute, channel, ubo, scaled;
+    uint16_t offset;
+};
 struct PatchProgram;
 struct Program {
     Stage vs;
@@ -265,6 +272,7 @@ struct Program {
     uint8_t ssboWrites = 3;
     const PatchProgram* patch = nullptr;   // owner is the linked CompiledProgram
     bool reducePhysicalDepth = false;   // Private depth Min/Max reads the stored depth in slot 0.
+    const std::vector<InputLane>* inputLanes = nullptr;  // owned by the linked VS, as for its instruction words
     uint8_t fetchRewrite = 0;  // pass diagnostics: 1 dead read, 2 source-over
 };
 

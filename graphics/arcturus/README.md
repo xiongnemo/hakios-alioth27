@@ -948,7 +948,7 @@ and the image queue in the live graph, then verify the viewfinder on screen.
 On A650, `gpu_cost_at=S metal_glass=N` instruments only the Nth backboardd
 submission with at least 28,000 primary words in the four-second window.
 `gpu_cost_next=T` gives a second window with a separate counter. Use positive
-N, at most 65535. Omit `metal_glass` or set it to zero to disable the probe.
+N, at most 65535. Set `metal_glass=0` to disable sampling.
 Keep `glD:`. Use a separate control run without instrumentation.
 
 Each executed drawing replay gets its own counter pair. Binning uses the original
@@ -965,6 +965,30 @@ The probe skips incompatible recording modes, indirect draws, unsupported
 bodies and jobs over 512 draws, 8192 replay slots or 12 MiB of new command
 storage. A `skip` leaves the original stream intact. Leave merge, split,
 per-draw profiling and other counter probes off for this run.
+
+### Check interpolated inputs of native framebuffer reads
+
+With `metal_input_probe=1` keep `inp:` instead of `glD:`. Use the same windows
+and `metal_glass=N` (first eligible submission if N is omitted). Rebuild the
+seed with this compiler so the VS output descriptions survive a cache hit.
+The counter stream and its overhead are the same as above. The extra CPU time
+in ns covers descriptor collection and the selected submission's analysis
+separately, excluding log output. Reject a missing trailer or nonzero bad count.
+
+For 1080×2400 draws with framebuffer reads, the CPU reads the indexed or
+sequential triangle pair at submission. Direct attributes and scaled/biased UV
+use linked VS slots and the observed A650 float MAD order. C means bit-identical
+values, including copies of the shared vertices. A means the six values agree
+with one affine plane, N means neither. U covers unsupported inputs, geometry,
+unavailable or still-written storage. Z has no interpolated input. Count each
+draw's `r` once, including all its executed tiles. Only all-C draws contribute
+to the constant estimate. No vertex bytes or uniform values are printed.
+
+Per input, h/f give the maximum corner residual from the first triangle's
+plane in binary16/32 ULP. dh/df compare the two diagonals at their intersection,
+including duplicate endpoints. All are observations of the CPU model. GPU
+subpixel snapping, coefficient rounding, derivatives and pixel-centre arithmetic
+would need separate verification before replacing an interpolation.
 
 ### Time a heavy compositor pass
 

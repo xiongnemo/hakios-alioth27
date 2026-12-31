@@ -28,6 +28,7 @@ For cover and native routing use `=0` to disable, `=NAME` to select only that pr
 | `metal_cover` | `backboardd` | Skip draws hidden by a proven overwrite and eligible colour-zero tile loads. |
 | `metal_cover_part` | on with cover | Use `metal_cover_part=0` to limit cover to full-pass overwrites. |
 | `metal_gmem_native` | `backboardd` | Reconsider native and padded full-screen passes for GMEM. |
+| `metal_input_probe=1` | off | A650 backboardd only. With `gpu_cost_at` sample the `metal_glass` heavy submission (default first). Log `inp:` input classes and measured RB pixels of native framebuffer reads. Timing is intrusive. |
 | `metal_pass_time` | off | With `gpu_cost_at`, time passes of the Nth backboardd buffer of at least 28000 words per window. `metal_glass` takes precedence. |
 | `metal_pass_parts` | off | Set to 1 with `metal_pass_time=N` to read extra phase clocks without adding idle waits. |
 | `metal_glass_fold` | off | Use `metal_glass_fold=backboardd` on A650 to specialise the large SDF glass fragment program on verified inline controls. |

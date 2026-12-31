@@ -22,6 +22,7 @@
 #include "arcturus-engine/texture.hpp"
 #include "arcturus-engine/stencil_copy.h"
 #include "arcturus-engine/cover.hpp"
+#include "arcturus-engine/input_probe.hpp"
 
 namespace arcturus::engine {
 
@@ -5828,6 +5829,15 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             for (; *name && rec.key.size() < 480; ++name)
                 rec.key += *name > ' ' && *name <= '~' ? *name : '_';
             if (*name) g.reject = "long-key";
+            if (g.inputs && program.fs.fbRead && pass.color0 &&
+                pass.color0->width() == 1080 && pass.color0->height() == 2400 && !pass.level) {
+                auto& timer = queue_.gpu().transport();
+                auto start = timer.nowNs();
+                rec.sample = std::make_shared<input_probe::Sample>();
+                input_probe::capture(*rec.sample, program, pass, d, *vsb, uses_);
+                ++g.samples;
+                g.captureNs += std::max<int64_t>(0, timer.nowNs() - start);
+            }
             g.draws.push_back(std::move(rec));
         }
     }

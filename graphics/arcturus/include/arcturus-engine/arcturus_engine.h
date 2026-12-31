@@ -879,6 +879,7 @@ void arcturus_engine_cb_log_passes(arcturus_engine_cb *cb, unsigned min_us, unsi
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_pass_clock(arcturus_engine_cb *cb, unsigned nth, unsigned window, int detail);
 void arcturus_engine_cb_log_pass_clock(arcturus_engine_cb *cb, void (*emit)(const char *));
+void arcturus_engine_cb_set_input_probe(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_set_glass(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_log_glass(arcturus_engine_cb *cb, void (*emit)(const char *));
 int arcturus_engine_cb_draw_time(arcturus_engine_cb *cb, unsigned i, const char **name, double *us);

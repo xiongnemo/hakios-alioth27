@@ -508,6 +508,7 @@ struct Phases {
 // Stage copy what they keep: the words, the immediates, the tables).
 struct Translation {
     CoverPosition cover{};
+    std::vector<InputLane> inputLanes;
     void* mem = nullptr;                  // ralloc context: the function constants, the NIR, the front end's info
     nir_shader* nir = nullptr;
     air_shader_info info{};
@@ -1534,6 +1535,8 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why, const XrW
     if (nir_shader_intrinsics_pass(nir, widenHalfVarying, nir_metadata_control_flow, nullptr)) {
         ir3_optimize_loop(compiler, &t.shader->options.nir_options, nir);
     }
+    if (nir->info.stage == MESA_SHADER_VERTEX)
+        t.inputLanes = cover_nir::inputLanes(nir);
     // Only the surviving per-control-point loads need HS map entries.
     // air.patch_control_point_input declares arrays, not direct VS inputs.
     // Without gathering, ir3 computes a zero-word map for live DS inputs.
@@ -2454,6 +2457,7 @@ void stageCacheEncode(CacheWriter& w, const CompiledStage& s) {
     w.u32(a6xx::kChipId);
     Stage disk = s.stage;
     disk.pad3[0] = 1;   // CoverPosition v1. sizeof(Stage) also changes the seed and archive generation.
+    disk.pad3[1] = !s.inputLanes.empty();
     clearCachePointers(disk.k);
     w.raw(&disk, sizeof(disk));
     w.u32(uint32_t(s.words.size()));
@@ -2484,6 +2488,11 @@ void stageCacheEncode(CacheWriter& w, const CompiledStage& s) {
     w.u32(s.writesMemory ? 1 : 0);
     w.str(s.name);
     w.str(s.listing);
+    if (!s.inputLanes.empty()) {
+        static_assert(sizeof(InputLane) == 8);
+        w.u32(uint32_t(s.inputLanes.size()));
+        w.raw(s.inputLanes.data(), s.inputLanes.size() * sizeof(InputLane));
+    }
     if (s.stage.kind == kStageVertex && s.stage.numAttributes) w.u32(kVertexInputTypes | s.floatVertexAttributes);
 }
 
@@ -2581,6 +2590,17 @@ std::unique_ptr<CompiledStage> stageCacheDecode(CacheReader r, uint32_t fetchFor
     s->writesMemory = r.u32() != 0;
     s->name = r.str();
     s->listing = r.str();
+    if (s->stage.pad3[1]) {
+        if (s->stage.pad3[1] != 1 || s->stage.kind != kStageVertex) return nullptr;
+        s->stage.pad3[1] = 0;
+        const unsigned n = r.count(sizeof(InputLane));
+        if (!n || n > 4*kMaxStageOutputs) return nullptr;
+        s->inputLanes.resize(n);
+        if (!r.raw(s->inputLanes.data(), n*sizeof(InputLane))) return nullptr;
+        for (const InputLane& l : s->inputLanes)
+            if (l.lane >= 4 || l.attribute >= kMaxVertexAttributes || l.channel >= 4 ||
+                l.ubo >= kMaxVertexBuffers || l.scaled > 1 || l.offset % 4) return nullptr;
+    }
     if (s->stage.kind == kStageVertex && s->stage.numAttributes) {
         const uint32_t types = r.u32();
         if (!(types & kVertexInputTypes)) return nullptr;
@@ -3449,6 +3469,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
     if (!fillKernel(t, home, highestSampler, why)) return nullptr;
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
+    out->inputLanes = std::move(t.inputLanes);
     // ir3 preserves a slot and register but not the source language type. AIR supplies the destination
     // type of each fetch. Index by Metal location, not by argument order or the dense driver_location.
     if (domain) {
@@ -3882,7 +3903,12 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     out->program.fs = F;
     if (!vs->varyingSpans.empty() || !fs->varyingSpans.empty()) {
         if (!linkPackedVaryings(*vs, *fs, out->program.vs, out->program.fs, why)) return nullptr;
-    } else if (!linkVaryingNames(*vs, *fs, out->program.fs, why)) return nullptr;
+    } else {
+        if (!linkVaryingNames(*vs, *fs, out->program.fs, why)) return nullptr;
+        // The FS copy now has VS slots. Packed links can split one input
+        // across exports and must stay unknown until their lanes are remapped.
+        if (!vs->inputLanes.empty()) out->program.inputLanes = &vs->inputLanes;
+    }
     if (!render::link(out->program.vs, out->program.fs, &out->program.link, why)) return nullptr;
     {
         // ir3_link_shaders (ir3_shader.h:1311-1361) reads inputs[], inputs_count, outputs[], outputs_count and total_in,

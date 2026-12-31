@@ -1,4 +1,5 @@
 #include "arcturus-engine/command.hpp"
+#include "arcturus-engine/input_probe.hpp"
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/texture.hpp"
 
@@ -946,9 +947,10 @@ void CommandBuffer::logPassClock(void (*emit)(const char*)) const {
     emit(line);
 }
 
-void CommandBuffer::setGlass(uint32_t nth, uint32_t window) {
+void CommandBuffer::setGlass(uint32_t nth, uint32_t window, bool inputs) {
     if (!nth || !window || window > 2 || glass_ || counts_.draws || a6xx::kChipId != 0x06050002u) return;
     glass_ = std::make_unique<Glass>();
+    glass_->inputs = inputs;
     glass_->nth = nth;
     glass_->window = window;
 }
@@ -956,9 +958,9 @@ void CommandBuffer::setGlass(uint32_t nth, uint32_t window) {
 void CommandBuffer::instrumentGlass() {
     // Eligibility depends on the final, uninstrumented IB1 length, just
     // like tl: Q. Sample the Nth heavy job once per window per process.
-    static std::atomic<unsigned> seen[2]{};
+    static std::atomic<unsigned> seen[2][2]{};
     auto& g = *glass_;
-    if (stream_.size() < 28000 || seen[g.window - 1].fetch_add(1) + 1 != g.nth) {
+    if (stream_.size() < 28000 || seen[g.inputs][g.window - 1].fetch_add(1) + 1 != g.nth) {
         glass_.reset();
         return;
     }
@@ -1087,11 +1089,22 @@ void CommandBuffer::instrumentGlass() {
     use(*stamps, true);
     g.stamps = std::move(stamps);
     g.reject = nullptr;
+    if (g.inputs) {
+        auto& timer = queue_.gpu().transport();
+        auto start = timer.nowNs();
+        for (auto& d : g.draws) if (d.sample) {
+            input_probe::inspect(*d.sample);
+            d.sample->channels.clear();
+            d.sample->position = {};
+        }
+        g.submitNs = std::max<int64_t>(0, timer.nowNs() - start);
+    }
 }
 
 void CommandBuffer::logGlass(void (*emit)(const char*)) const {
     if (!glass_ || !emit || status() != kCompleted) return;
     const auto& g = *glass_;
+    const char* tag = g.inputs ? "inp" : "glD";
     char s[640];
     // Keep even long variant names within the IOLog limit after the
     // process header. The reader requires consecutive parts and a trailer.
@@ -1099,23 +1112,25 @@ void CommandBuffer::logGlass(void (*emit)(const char*)) const {
         char line[160];
         for (unsigned i = 0;; ++i) {
             size_t left = strlen(payload);
-            snprintf(line, sizeof line, "glD: q=%u +%u%c%.120s!", fence_, i, left > 120 ? '+' : '=', payload);
+            snprintf(line, sizeof line, "%s: q=%u +%u%c%.120s!", tag, fence_, i, left > 120 ? '+' : '=', payload);
             emit(line);
             if (left <= 120) break;
             payload += 120;
         }
     };
     if (g.reject || !g.stamps) {
-        snprintf(s, sizeof s, "glD: q=%u skip=%s", fence_, g.reject ? g.reject : "missing");
+        snprintf(s, sizeof s, "%s: q=%u skip=%s", tag, fence_, g.reject ? g.reject : "missing");
         emit(s);
         return;
     }
-    snprintf(s, sizeof s, "begin words=%u draws=%u tiles=%u", g.words, unsigned(g.draws.size()), g.slots);
+    if (g.inputs) snprintf(s, sizeof s, "begin words=%u draws=%u", g.words, g.samples);
+    else snprintf(s, sizeof s, "begin words=%u draws=%u tiles=%u", g.words, unsigned(g.draws.size()), g.slots);
     record(s);
     const auto* data = static_cast<const uint64_t*>(g.stamps->contents());
     std::map<std::string, unsigned> ids;
     unsigned bad = 0, index = 0, executed = 0;
     for (const auto& d : g.draws) {
+        if (g.inputs && !d.sample) { ++index; continue; }
         auto it = ids.emplace(d.key, unsigned(ids.size()));
         const unsigned id = it.first->second;
         if (it.second) {
@@ -1139,13 +1154,29 @@ void CommandBuffer::logGlass(void (*emit)(const char*)) const {
                 else sum[i] += b[i] - a[i];
             }
         }
+        if (d.sample) {
+            auto& sample = *d.sample;
+            snprintf(s, sizeof s, "d=%u p=%u i=%u id=%u r=%llu hit=%u group=%c n=%u why=%s",
+                     index++, d.pass, d.index, id, sum[2], hit, sample.group, unsigned(sample.fields.size()), sample.why);
+            record(s);
+            for (auto& f : sample.fields) {
+                auto& e = f.error;
+                snprintf(s, sizeof s, "v=%u mask=%x kind=%c h=%.8g f=%.8g dh=%.8g df=%.8g",
+                         f.slot, f.mask, f.kind, e.corner16, e.corner32, e.diagonal16, e.diagonal32);
+                record(s);
+            }
+            continue;
+        }
         snprintf(s, sizeof s, "d=%u p=%u i=%u id=%u G=%u hit=%u clip=%llu t=%llu c=%llu r=%llu h=%llu f=%llu a=%llu x=%llu",
                  index++, d.pass, d.index, id, d.tiles, hit, (unsigned long long)d.clip,
                  sum[0], sum[1], sum[2], sum[3], sum[4], sum[5], sum[6]);
         executed += hit;
         record(s);
     }
-    snprintf(s, sizeof s, "end bad=%u", bad + unsigned(!executed));
+    if (g.inputs)
+        snprintf(s, sizeof s, "end bad=%u capture_ns=%llu submit_ns=%llu", bad,
+                 (unsigned long long)g.captureNs, (unsigned long long)g.submitNs);
+    else snprintf(s, sizeof s, "end bad=%u", bad + unsigned(!executed));
     record(s);
 }
 
