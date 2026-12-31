@@ -277,7 +277,7 @@ t_stat(const char *path, struct stat *st)
 	return 0;
 }
 
-static int cc_root;
+static int cc_root, cc_result, cc_checked, cc_timeout;
 static int cc_model, cc_binds, cc_refuse, cc_undos, cc_bad, cc_mode;
 static const char *const cc_targets[] = { CC_SUPPORT, CC_DAEMONS, CC_XPC };
 static const char *const cc_sources[] = { CC_SRC "/Support", CC_SRC "/LaunchDaemons", CC_SRC "/xpc" };
@@ -295,6 +295,12 @@ cc_stat(const char *path, struct stat *st)
 		st->st_mode = cc_root == 4 ? S_IFLNK : S_IFBLK;
 		st->st_rdev = cc_root == 5 ? 0 : 0x6000000;
 		return cc_root == 3 ? -1 : 0;
+	}
+	if (!strcmp(path, "/hakios") || !strcmp(path, "/dev/md1")) {
+		st->st_mode = path[1] == 'h' ? S_IFDIR : cc_root == 7 ? S_IFLNK : S_IFBLK;
+		st->st_dev = cc_root == 6 ? 0x6000002 : 0x6000001;
+		st->st_rdev = 0x6000001;
+		return cc_root == 8 ? -1 : 0;
 	}
 	for (int i = 0; i < 3; i++) {
 		if (!strcmp(path, cc_sources[i]) || !strcmp(path, cc_targets[i])) {
@@ -451,6 +457,11 @@ mini_syscall(long number, long a, long b, long c, long d, long e, long f)
 		dsu_unmounts++;
 		return 0;
 	}
+	if (cc_model && number == SYS_kill) {
+		if (a <= 4000 || b != 9) cc_bad++;
+		cc_timeout++;
+		return 0;
+	}
 	if (cc_model && number == 159) {
 		int i = cc_refuse - 1 - cc_undos++;
 		if (i < 0 || i > 1 || strcmp((const char *)a, cc_targets[i]) || b) cc_bad++;
@@ -569,6 +580,13 @@ pid_t
 t_wait4(pid_t pid, int *status, int options, void *rusage)
 {
 	(void)rusage;
+	if (cc_model && (options & WNOHANG)) {
+		if (cc_binds || pid != 4000 + forks || !status) cc_bad++;
+		cc_checked++;
+		if (cc_result < 0) return 0;
+		*status = cc_result;
+		return pid;
+	}
 	if (options & WNOHANG) {
 		return 0;
 	}
@@ -1365,6 +1383,11 @@ static void
 scenario_cc_probe(void)
 {
 	const char *save = base;
+#define CC_LINE "cc_probe=1 mdm=7 mdm_probe=1 mdm_probe_serial=1 dt_baseband=1 mdm_match=1 mdm_qmux=1"
+	const char *const unsafe[] = {CC_LINE " dsu_data=a", CC_LINE " var_store=a", CC_LINE " var_apfs=a",
+	    CC_LINE " root_apfs=a", CC_LINE " dsu_format=1", CC_LINE " dsu_probe=1", CC_LINE " ufs_write=1",
+	    CC_LINE " rd=md1", CC_LINE " rd=md0 rd=md0", CC_LINE " cc_probe=0", CC_LINE " mdm=0",
+	    CC_LINE "\tmdm_probe=1", "cc_probe=1", "rd=md0 cc_probe=1 mdm=7", CC_LINE " ufs=2"};
 	const char *const off[] = { "rd=md0", "rd=md0 cc_probe=0", "rd=md0 cc_probe=11", "rd=md1 cc_probe=1",
 		"cc_probe=1 dsu_data=darwin27data_gsi", "cc_probe=1 var_store=data", "cc_probe=1 var_apfs=data", "cc_probe=1 root_apfs=flash",
 		"rd=md0 cc_probe=1 root_apfs=flash", "rd=md0 var_store=1 cc_probe=1", "rd=md0 cc_probe=1 var_apfs=data" };
@@ -1372,15 +1395,35 @@ scenario_cc_probe(void)
 	base = "/hakios";
 	cc_model = 1;
 	cc_refuse = -1;
+	cc_mode = 1;
+	cc_result = 77 << 8;
+	for (unsigned i = 0; i < sizeof(unsafe) / sizeof(unsafe[0]); i++) {
+		boot_line = unsafe[i];
+		cc_probe();
+		CHECK(!cc_binds && !cc_checked, "unsafe trial %u refused before launch", i);
+		cc_binds = 0;
+	}
+	boot_line = CC_LINE;
+	const int invalid[] = {0, 1 << 8, 127 << 8, 9, (77 << 8) | 6, -1};
+	for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		cc_result = invalid[i];
+		cc_checked = cc_timeout = 0;
+		cc_probe();
+		CHECK(!cc_binds && cc_checked && cc_checked < 300 && !cc_bad &&
+		    cc_timeout == (cc_result < 0), "no cache import on missing snapshot, unsupported helper, crash or timeout %u", i);
+		cc_binds = 0;
+	}
+	cc_result = 77 << 8;
+	cc_checked = 0;
 	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
 		boot_line = off[i];
 		cc_probe();
 		CHECK(cc_binds == 0, "no trial with %s", boot_line);
 	}
 	/* The kernel consumes rd=md0 before PID 1 can read kern.bootargs. */
-	boot_line = "lowdma_mb=128        vm_compression_limit=262144 cc_probe=1";
+	boot_line = "lowdma_mb=128        vm_compression_limit=262144 " CC_LINE;
 	cc_probe();
-	CHECK(cc_binds == 3, "root on md0, rd already consumed");
+	CHECK(cc_binds == 3 && cc_checked == 1 && !cc_bad, "root on md0, rd already consumed");
 	cc_binds = 0;
 	flash_root_mode = 1;
 	cc_probe();
@@ -1390,33 +1433,38 @@ scenario_cc_probe(void)
 	cc_probe();
 	CHECK(!cc_binds, "foreign payload must refuse");
 	base = "/hakios";
-	for (cc_root = 1; cc_root <= 5; cc_root++) {
+	for (cc_root = 1; cc_root <= 8; cc_root++) {
 		cc_probe();
 		CHECK(!cc_binds, "missing or invalid root evidence %d", cc_root);
-		boot_line = "rd=md0 cc_probe=1";
+		boot_line = "rd=md0 " CC_LINE;
 		cc_probe();
 		CHECK(!cc_binds, "rd alone cannot prove md0 %d", cc_root);
-		boot_line = "cc_probe=1";
+		boot_line = CC_LINE;
 	}
 	cc_root = 0;
-	boot_line = "rd=md0 cc_probe=1";
+	boot_line = "rd=md0 " CC_LINE;
 	for (cc_mode = 2; cc_mode <= 6; cc_mode++) {
 		cc_probe();
 		CHECK(!cc_binds, "preflight %d", cc_mode);
 	}
-	for (cc_mode = 0; cc_mode <= 1; cc_mode++) {
+	cc_mode = 0;
+	cc_probe();
+	CHECK(!cc_binds, "the alternate definition is not the cellular job");
+	cc_mode = 1;
+	{
 		for (cc_refuse = -1; cc_refuse < 3; cc_refuse++) {
 			cc_binds = cc_undos = cc_bad = 0;
 			forget_said();
 			cc_probe();
 			CHECK(!cc_bad, "only expected read-only mounts, cache last");
 			if (cc_refuse < 0) {
-				CHECK(cc_binds == 3 && !cc_undos && init_said(cc_mode ? "variant=cellular" : "variant=noncellular"), "single variant");
+				CHECK(cc_binds == 3 && !cc_undos && init_said("variant=cellular"), "single variant");
 			} else {
 				CHECK(cc_binds == cc_refuse + 1 && cc_undos == cc_refuse && init_said("rollback=1"), "failed bind %d undone", cc_refuse);
 			}
 		}
 	}
+#undef CC_LINE
 	cc_model = 0;
 	boot_line = "";
 	base = save;
