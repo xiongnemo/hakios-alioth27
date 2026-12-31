@@ -25,7 +25,7 @@
  *                      end of our log every two seconds, and after a bus that hangs that is all there is)
  *   wifi_new=K         steps K and later are new and wait (default: the last one asked for)
  *   wifi_return=1      when the steps are over, back to the loader instead of starting the system
- *   wifi_mhi_start=1   QCA6390 only (default off): wait for the QCA6390 mission event and M0, refresh event
+ *   wifi_mhi_start=1   QCA6390 only (default off, the K40's board.dts turns it on): wait for the QCA6390 mission event and M0, refresh event
  *                      doorbells, start the channels directly and allow one full retry before the driver's handoff.
  *   wifi_loud=1        with wifi=1: nothing of what the steps and the driver say is kept back
  *

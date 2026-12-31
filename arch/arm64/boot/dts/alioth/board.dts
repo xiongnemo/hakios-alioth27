@@ -317,8 +317,9 @@
 		cpus = <1>;
 		// The cores at speed and held back when hot, and the battery read: run 2026-12-27. The speeds and the
 		// battery are as the 16.5 port has them every day. The GPU's slice of the system cache: runs 2026-12-28, a
-		// frame of the interface in 4 to 11 % less time (gpu_llc=0 leaves it out).
-		bootargs = "cpufreq=1", "thermal=2", "battery=1", "gpu_llc=1";
+		// frame of the interface in 4 to 11 % less time (gpu_llc=0 leaves it out). The radio's start waits for the
+		// firmware's own word (runs 2026-12-31, 25 starts of 25 up; without it 3 of about 86 failed; wifi_mhi_start=0).
+		bootargs = "cpufreq=1", "thermal=2", "battery=1", "gpu_llc=1", "wifi_mhi_start=1";
 		// The 37-bit kernel ran out of shared addresses for IOSurfaces and page-ins with the 24 GB zone map.
 		// Keep the ramfs slabs off that range too. Explicit boot arguments take precedence over both defaults.
 		zone-va-gb = <16>;
