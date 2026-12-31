@@ -845,3 +845,66 @@ TEST(a650_compositor_default_selection_and_overrides) {
     CHECK(!hm_gmem_route_armed("Other", true, false, 512u));
     CHECK(!hm_gmem_route_armed("Other", false, true, 512u));
 }
+
+TEST(glass_controls_require_an_explicit_compositor_and_the_large_constant_block) {
+    const auto request=[](const char *args) { return hm_glass_fold_requested(0x06050002,"backboardd",args); };
+    CHECK(request("metal_glass_fold=1"));
+    CHECK(request("metal_glass_fold=backboardd"));
+    for (auto arg : {"","metal_glass_fold=0","xmetal_glass_fold=1","metal_glass_fold=1 metal_glass_fold=0",
+                     "metal_glass_fold=other","metal_glass_fold=10"}) CHECK(!request(arg));
+    CHECK(!hm_glass_fold_requested(0x06030001,"backboardd","metal_glass_fold=1"));
+    CHECK(!hm_glass_fold_requested(0x06050002,"ArcFetch","metal_glass_fold=1"));
+    const char *p="vertex+glass_background_sdf_all_lph";
+    CHECK(hm_glass_block(p,5024,1,288));
+    CHECK(!hm_glass_block("vertex+glass_background_sdf_all_lph2",5024,1,288));
+    CHECK(!hm_glass_block(nullptr,5024,1,288));
+    CHECK(!hm_glass_block(p,5024,6,288));
+    CHECK(!hm_glass_block(p,5024,1,287));
+    CHECK(!hm_glass_block(p,5024,1,289));
+    CHECK(!hm_glass_block(p,1280,1,288));
+}
+
+TEST(glass_learn_only_constant_words_and_recheck_every_key) {
+    hm_glass_history h{};
+    uint8_t fold[256], data[288]={}, key[256], next[256];
+    memset(fold,1,sizeof(fold));
+    fold[20]=0;
+    data[1]=11; data[255]=86;
+    for (unsigned i=1;i<=4;i++) {
+        data[7]=i; data[32]=i; data[256]=i;
+        CHECK_EQ(hm_glass_key(&h,data,fold,key), i==4);
+    }
+    CHECK_EQ(h.controls,244u);
+    CHECK_EQ(key[1],11);
+    CHECK_EQ(key[255],86);
+    CHECK_EQ(key[7],0);
+    CHECK_EQ(key[32],0);
+    data[4]++; data[21]++; data[256]++; data[287]++;
+    CHECK(hm_glass_key(&h,data,fold,next));
+    CHECK_EQ(memcmp(key,next,256),0);
+    data[255]++;
+    CHECK(hm_glass_key(&h,data,fold,next));
+    CHECK(memcmp(key,next,256)!=0);
+    CHECK_EQ(h.samples,4u);
+    CHECK_EQ(h.controls,244u);
+}
+
+TEST(glass_dynamic_or_untrusted_inputs_keep_original) {
+    hm_glass_history h{};
+    uint8_t fold[256], data[288]={}, key[256];
+    memset(fold,1,sizeof(fold));
+    for (unsigned i=0;i<6;i++) {
+        memset(data,i,sizeof(data));
+        CHECK(!hm_glass_key(&h,data,fold,key));
+    }
+    CHECK_EQ(h.controls,0u);
+    CHECK(hm_glass_bytes(288,512,224));
+    CHECK(!hm_glass_bytes(0,512,224));
+    CHECK(!hm_glass_bytes(287,512,224));
+    CHECK(!hm_glass_bytes(288,511,224));
+    CHECK(!hm_glass_bytes(288,512,UINT64_MAX));
+    CHECK(!hm_glass_shorter(5024,0));
+    CHECK(!hm_glass_shorter(5024,5024));
+    CHECK(!hm_glass_shorter(5024,5056));
+    CHECK(hm_glass_shorter(5024,2144));
+}

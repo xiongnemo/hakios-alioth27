@@ -2473,6 +2473,7 @@ struct hm_spec_note {
 	 * colours, opacities, sizes, which change every frame of an animation -- are read by the specialised program as by
 	 * the uber shader, and a specialisation is one for each content of the bytes that choose */
 	uint8_t _specFold[256];
+	struct hm_glass_history *_glassHistory;
 	BOOL _specFoldKnown, _specFoldAsked;
 	/* the specialisations compiled so far, and the time they took together (hakiosProgramFor:: cheap ones are compiled in
 	 * the draw that first needs them) */
@@ -2499,7 +2500,7 @@ struct hm_spec_note {
 - (BOOL)hakiosPathZeroes;
 - (unsigned)hakiosColorWrites;
 - (void)hakiosKeepFragment:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count;
-- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count trace:(struct hm_spec_note *)note;
+- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers copied:(NSUInteger)copied offsets:(const uint64_t *)offsets count:(unsigned)count trace:(struct hm_spec_note *)note;
 - (void)hakiosSpecSaid:(unsigned)why;
 @end
 
@@ -2635,6 +2636,7 @@ struct hm_spec_note {
 	ArcturusBuffer *_fsBuffers[HM_MAX_BUFFERS];
 	arcturus_engine_buffer *_vsBufPtr[HM_MAX_BUFFERS];
 	arcturus_engine_buffer *_fsBufPtr[HM_MAX_BUFFERS];
+	NSUInteger _fsOneBytes;   /* only encoder-owned setFragmentBytes: at binding 1 */
 	uint64_t _vsOffsets[HM_MAX_BUFFERS], _fsOffsets[HM_MAX_BUFFERS];
 	unsigned _vsHighest, _fsHighest;            /* one past the highest index bound, per stage */
 	ArcturusTexture *_fsTextures[HM_MAX_TEXTURES];         /* the fragment stage's [[texture(n)]], retained */
@@ -3810,6 +3812,7 @@ hm_color_fb_path(const char *arg, const char *name)
 static bool hm_gmem_prefix;
 static bool hm_merge_rename;
 static bool hm_merge_stamps;
+static bool hm_glass_fold;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_part, hm_cover_probe;
 static unsigned hm_split_probe;
@@ -4823,6 +4826,8 @@ hm_device_policy(uint32_t chip)
 			arcturus_engine_set_pass_trim(1);
 			hm_print("metal-pass-trim: trimming redundant depth events in %s\n", name);
 		}
+		hm_glass_fold = hm_glass_fold_requested(chip, name, args);
+		if (hm_glass_fold) hm_print("glass-fold: armed prefix=%u limit=%u\n", HM_GLASS_PREFIX, HM_GLASS_LIMIT);
 		const unsigned wave = hm_fs_wave(chip, args, mine);
 		if (wave != 0) {
 			arcturus_engine_set_fs_waves(wave);
@@ -13416,6 +13421,7 @@ HM_REFUSES_OUT_LOUD
 	for (id v in [_specialised objectEnumerator]) {
 		if ([v isKindOfClass:[NSValue class]]) arcturus_engine_program_free((arcturus_engine_program *)[v pointerValue]);
 	}
+	free(_glassHistory);
 	[_specTrace release];
 	[_specialised release];
 	[_fsAir release];
@@ -13488,8 +13494,18 @@ hm_spec_words(void)
 	for (unsigned i = 0; i < arcturus_engine_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
-		if (arcturus_engine_program_resource(_program, 1, i, &kind, &index, &size) == 0 && kind == ARCTURUS_ENGINE_RESOURCE_CONSTANT_BUFFER &&
-		    size != 0 && size <= 256 && (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
+		if (arcturus_engine_program_resource(_program, 1, i, &kind, &index, &size) != 0 ||
+		    kind != ARCTURUS_ENGINE_RESOURCE_CONSTANT_BUFFER) continue;
+		if (hm_glass_fold && count <= 64 && hm_glass_block(arcturus_engine_program_name(_program),
+		        arcturus_engine_program_stage_words(_program, 1), index, size) && !hm_boot_arg_set("metal_spec_whole=1")) {
+			_glassHistory = calloc(1, sizeof(*_glassHistory));
+			if (_glassHistory) {
+				_specBinding = (int)index;
+				_specLength = HM_GLASS_PREFIX;
+				break;
+			}
+		}
+		if (size != 0 && size <= 256 && (_specBinding < 0 || (unsigned)index < (unsigned)_specBinding)) {
 			_specBinding = (int)index;
 			_specLength = size;
 		}
@@ -13782,7 +13798,7 @@ hm_prewarm_start(void)
 	[paths release];
 }
 
-- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count trace:(struct hm_spec_note *)note
+- (arcturus_engine_program *)hakiosProgramFor:(arcturus_engine_buffer *const *)buffers copied:(NSUInteger)copied offsets:(const uint64_t *)offsets count:(unsigned)count trace:(struct hm_spec_note *)note
 {
 	static dispatch_queue_t compiling[HM_SPEC_QUEUES];
 	static unsigned turn;
@@ -13794,8 +13810,13 @@ hm_prewarm_start(void)
 		note->decision = 'B';
 	}
 	if ((unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return [self hakiosSpecSaid:1], _program;
-	const uint8_t *bytes = (const uint8_t *)arcturus_engine_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = arcturus_engine_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
+	if (_glassHistory && !hm_glass_bytes(copied, length, at)) {
+		const unsigned n = __atomic_add_fetch(&_glassHistory->skipped, 1, __ATOMIC_RELAXED);
+		if (n == 1 || !(n % 120)) hm_print("glass-fold: skipped=%u reason=mutable-or-short\n", n);
+		return _program;
+	}
+	const uint8_t *bytes = (const uint8_t *)arcturus_engine_buffer_contents(buffers[_specBinding]);
 	if (bytes == NULL || at > length || length - at < _specLength) return [self hakiosSpecSaid:1], _program;
 	dispatch_once(&once, ^{
 		/* Run background shader specialization at USER_INITIATED so missing glass variants finish rapidly on A78 cores
@@ -13833,10 +13854,10 @@ hm_prewarm_start(void)
 									      (unsigned)_specBinding, _specLength, fold) : -1;
 			unsigned control = 0;
 			for (unsigned i = 0; i < _specLength; i++) {
-				if (ok != 0) fold[i] = 1;   /* (not said: every byte, as before) */
+				if (ok != 0) fold[i] = _glassHistory ? 0 : 1;   /* abandon the trial if the compiler cannot prove a mask */
 				control += fold[i] != 0;
 			}
-			if (hm_fps_on()) {
+			if (!_glassHistory && hm_fps_on()) {
 				hm_print("specialise: %s: %u of the %u bytes of its buffer %d choose its path%s\n", arcturus_engine_program_name(_program),
 					 control, _specLength, _specBinding, ok != 0 ? (whole ? " (metal_spec_whole=1)" : " (not said: all of them)") : "");
 			}
@@ -13854,10 +13875,21 @@ hm_prewarm_start(void)
 	}
 	uint8_t chosen[256];
 	uint64_t fastHash = 0xcbf29ce484222325ull;
-	for (unsigned i = 0; i < _specLength; i++) {
-		const uint8_t v = _specFold[i] != 0 ? bytes[at + i] : 0;
-		chosen[i] = v;
-		fastHash = (fastHash ^ v) * 0x100000001b3ull;
+	const uint8_t *compileFold = _specFold;
+	if (_glassHistory) {
+		pthread_mutex_lock(&_specLock);
+		const bool last = _glassHistory->samples == 3;
+		const bool ready = hm_glass_key(_glassHistory, bytes + at, _specFold, chosen);
+		pthread_mutex_unlock(&_specLock);
+		if (last) hm_print("glass-fold: controls=%u/%u after=4\n", _glassHistory->controls, HM_GLASS_PREFIX);
+		if (!ready) return _program;
+		compileFold = _glassHistory->mask;
+	} else {
+		for (unsigned i = 0; i < _specLength; i++) {
+			const uint8_t v = _specFold[i] != 0 ? bytes[at + i] : 0;
+			chosen[i] = v;
+			fastHash = (fastHash ^ v) * 0x100000001b3ull;
+		}
 	}
 	arcturus_engine_program *found = _program;
 	BOOL start = NO, cheap = NO, capped = NO;
@@ -13896,7 +13928,7 @@ hm_prewarm_start(void)
 				_specFast[slot].variant = (uint16_t)variant;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
-		} else if (have == nil && [_specialised count] < HM_SPEC_MAX) {
+		} else if (have == nil && [_specialised count] < (_glassHistory ? HM_GLASS_LIMIT : HM_SPEC_MAX)) {
 			[_specialised setObject:[NSNull null] forKey:key];
 			if (note) {
 				if (!_specTrace) _specTrace = [[NSMutableDictionary alloc] init];
@@ -13907,7 +13939,7 @@ hm_prewarm_start(void)
 			unsigned fast = 0;
 			for (unsigned i = 0; i < 8; i++) fast += _specRecentNs[i] != 0 && _specRecentNs[i] <= (uint32_t)HM_SPEC_SYNC_US * 1000;
 			/* (most of the last 8: the first of a module is its translation, 0.15-1 s, and a few miss the stage cache) */
-			cheap = _specCompiled >= HM_SPEC_SYNC_AFTER && fast >= 6;
+			cheap = !_glassHistory && _specCompiled >= HM_SPEC_SYNC_AFTER && fast >= 6;
 		} else if (have == nil) {
 			capped = YES;
 		}
@@ -13920,6 +13952,10 @@ hm_prewarm_start(void)
 			(progress & SpecRefused) ? 'R' : (progress & SpecRunning) ? 'C' : 'W';
 	}
 	if (found != _program) {
+		if (_glassHistory) {
+			const unsigned n = __atomic_add_fetch(&_glassHistory->uses, 1, __ATOMIC_RELAXED);
+			if (n == 1 || !(n % 60)) hm_print("glass-fold: hits=%u words=%u\n", n, arcturus_engine_program_stage_words(found, 1));
+		}
 		[self hakiosSpecSaid:0];
 		return found;
 	}
@@ -13930,7 +13966,7 @@ hm_prewarm_start(void)
 
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		arcturus_engine_program *p = arcturus_engine_program_specialize_part(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
-									      _fsConstantCount, (unsigned)_specBinding, [key bytes], _specFold,
+									      _fsConstantCount, (unsigned)_specBinding, [key bytes], compileFold,
 									      [key length]);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		pthread_mutex_lock(&_specLock);
@@ -13966,8 +14002,14 @@ hm_prewarm_start(void)
 		/* (one the stage cache holds, from this boot or an earlier one, taken here and now: no compile, a file read, the
 		 * frame not drawn by the uber shader meanwhile) */
 		arcturus_engine_program *p = arcturus_engine_program_specialize_cached(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
-										 _fsConstantCount, (unsigned)_specBinding, [key bytes], _specFold,
+										 _fsConstantCount, (unsigned)_specBinding, [key bytes], compileFold,
 										 [key length]);
+		if (p && _glassHistory && !hm_glass_shorter(arcturus_engine_program_stage_words(_program, 1),
+		        arcturus_engine_program_stage_words(p, 1))) {
+			arcturus_engine_program_free(p);
+			hm_print("glass-fold: rejected cache reason=length\n");
+			return _program;
+		}
 		if (p != NULL) {
 			pthread_mutex_lock(&_specLock);
 			[_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
@@ -13979,6 +14021,7 @@ hm_prewarm_start(void)
 				_specFast[slot].variant = (uint16_t)variant;
 				memcpy(_specFast[slot].bytes, chosen, _specLength);
 			}
+			if (_glassHistory) hm_print("glass-fold: disk hit words=%u\n", arcturus_engine_program_stage_words(p, 1));
 			if (note) note->decision = 'D';
 			pthread_mutex_unlock(&_specLock);
 			[self hakiosSpecSaid:0];
@@ -13999,10 +14042,18 @@ hm_prewarm_start(void)
 
 			clock_gettime(CLOCK_MONOTONIC, &t0);
 			arcturus_engine_program *p = arcturus_engine_program_specialize_part(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
-										      _fsConstantCount, (unsigned)_specBinding, [key bytes], _specFold,
+										      _fsConstantCount, (unsigned)_specBinding, [key bytes], compileFold,
 										      [key length]);
 			clock_gettime(CLOCK_MONOTONIC, &t1);
-			if (p == NULL) {
+			if (_glassHistory) {
+				const unsigned base = arcturus_engine_program_stage_words(_program, 1);
+				const unsigned words = p ? arcturus_engine_program_stage_words(p, 1) : 0;
+				if (p && !hm_glass_shorter(base, words)) {
+					arcturus_engine_program_free(p);
+					p = NULL;
+				}
+				hm_print("glass-fold: base=%u words=%u kept=%u\n", base, words, p != NULL);
+			} else if (p == NULL) {
 				hm_print("specialise: %s for its buffer %d: %s; its own program goes on\n", arcturus_engine_program_name(_program), _specBinding,
 					 arcturus_engine_error());
 			} else if (hm_fps_on()) {
@@ -14338,6 +14389,7 @@ hm_prewarm_start(void)
 
 - (void)setFragmentBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
+	if (index == 1) _fsOneBytes = 0;
 	[self hakiosBind:buffer offset:offset atIndex:index stage:"fragment" table:_fsBuffers ptrs:_fsBufPtr offsets:_fsOffsets highest:&_fsHighest];
 }
 
@@ -14353,6 +14405,7 @@ hm_prewarm_start(void)
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
 	if (index < HM_MAX_BUFFERS && _fsBuffers[index] != nil) {
+		if (index == 1) _fsOneBytes = 0;
 		_fsOffsets[index] = offset;
 	}
 }
@@ -14467,6 +14520,7 @@ hm_prewarm_start(void)
 
 	if (buffer != nil) {
 		[self setFragmentBuffer:buffer offset:offset atIndex:index];
+		if (index == 1) _fsOneBytes = length;
 	}
 }
 
@@ -15288,7 +15342,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	 * can be matched to its earlier compile. No extra GPU work or waits. */
 	const BOOL trace = hm_passlog.spec && __atomic_load_n(&hm_passlog_written, __ATOMIC_RELAXED) < hm_passlog.limit;
 	arcturus_engine_program *program = patch ? [_pipeline hakiosProgram]
-	    : [_pipeline hakiosProgramFor:_fsBufPtr offsets:_fsOffsets count:_fsHighest trace:trace ? &note : NULL];
+	    : [_pipeline hakiosProgramFor:_fsBufPtr copied:_fsOneBytes offsets:_fsOffsets count:_fsHighest trace:trace ? &note : NULL];
 
 	if (hm_compat_stats && strstr(arcturus_engine_program_name(program), "fa16dhipa4")) {
 		static dispatch_once_t first;
@@ -15718,6 +15772,7 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 	if (gpuRange && !args) return;
 	/* ICB replay replaces the tables directly. Also forget inherited ranges
 	 * after replay, even when the original buffer handles are restored. */
+	_fsOneBytes = 0;
 	memset(_pass.vertex.vertexBytes, 0, sizeof(_pass.vertex.vertexBytes));
 	NSUInteger record = 0;
 	unsigned skipped = arcturus_engine_cb_skipped(cb, NULL);
