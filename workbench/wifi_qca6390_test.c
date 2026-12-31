@@ -1334,6 +1334,9 @@ reset_disconnect(unsigned where)
 static void reset_drop_write(void) { reset_disconnect(1); }
 static void reset_drop_poll(void) { reset_disconnect(2); }
 
+/* mhi_look closes the channel before qca_thread drops qca_lock and
+ * reports the event. In both tests inspect the log after the thread
+ * has stopped, not while the message can still be on its way. */
 /* The firmware gives up while the radio is in use: said once, what is sent then comes back at once, the end is in order. */
 static int
 crash_in_use(void)
@@ -1344,7 +1347,6 @@ crash_in_use(void)
 	radio_event(0, 0, 0xffu << 24, 0x20u << 16);
 	pthread_mutex_unlock(&bus_mutex);
 	WAIT_FOR(!qca.mhi.open, 2000);
-	CHECK(SAID("THE RADIO'S LINK IS GONE: THE FIRMWARE HAS GIVEN UP"), "said");
 	CHECK(transport->send(driver_port, 7, 0x4010, "x", 1) != 0, "nothing goes any more");
 	transport->close(driver_port);
 	return EIO;
@@ -1357,6 +1359,7 @@ firmware_gives_up(void)
 	driver_starts = crash_in_use;
 	hakios_wifi_init();
 	quieted("a firmware that gave up");
+	CHECK(SAID("THE RADIO'S LINK IS GONE: THE FIRMWARE HAS GIVEN UP"), "said");
 }
 
 /* ... and when it was asked to switch off, that is how it does, and no fault */
@@ -1369,8 +1372,6 @@ off_as_it_does(void)
 	radio_event(0, 0, 0xffu << 24, 0x20u << 16);
 	pthread_mutex_unlock(&bus_mutex);
 	WAIT_FOR(!qca.mhi.open, 2000);
-	usleep(20000);
-	CHECK(!SAID("THE RADIO'S LINK IS GONE") && SAID("this is how it does"), "no alarm");
 	transport->close(driver_port);
 	return 0;
 }
@@ -1382,6 +1383,7 @@ switched_off(void)
 	driver_starts = off_as_it_does;
 	hakios_wifi_init();
 	quieted("switched off");
+	CHECK(!SAID("THE RADIO'S LINK IS GONE") && SAID("this is how it does"), "no alarm");
 }
 
 /* QRTR DATA, QMI WLAN_MODE_REQ (0x22), TLV 1 = OFF. */
