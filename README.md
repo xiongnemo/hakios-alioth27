@@ -43,7 +43,7 @@ iOS 27.2 on a Redmi K40, 27 to 29 December 2026, drawn by the phone's GPU.
     <td width="25%">The lock screen.</td>
     <td width="25%">The home screen at the panel's own 1080 x 2400, with the Notes and Calendar widgets.</td>
     <td width="25%">Calculator.</td>
-    <td width="25%">Settings > General > About. The system takes the phone for an iPhone 11. It runs from RAM, so there is no storage to show; the serial number is covered.</td>
+    <td width="25%">Settings > General > About. The system takes the phone for an iPhone 11. This run used RAM. The serial number is covered.</td>
   </tr>
   <tr>
     <td align="center"><img src="Documentation/assets/alioth/ios27-bluetooth-2026-12-28.jpg" width="195" alt="Bluetooth settings on iOS 27.2 on the Redmi K40, another phone connected"></td>
@@ -61,36 +61,43 @@ iOS 27.2 on a Redmi K40, 27 to 29 December 2026, drawn by the phone's GPU.
 
 ## Status
 
-As of 29 December 2026. **iOS 27.2 boots to the home screen and its apps open, all drawn by the GPU.** It runs from RAM
-only: nothing is written to the phone, nothing is kept over a reboot, and the reboot brings Android back.
+As of 31 December 2026, **iOS 27.2 boots to the home screen on a Redmi K40**. The RAM setup loses its
+changes on reboot. A separate storage trial keeps data across reboots. The table distinguishes what the
+**owner** tried on the phone from what the phone's **logs** recorded. A host test alone does not count.
 
-| What | State |
-| --- | --- |
-| Boot | To the lock screen in about a minute after the kernel starts, from RAM. |
-| Touch | Works. |
-| GPU (Adreno 650), Metal | Works, through the Arcturus Engine, HakiOS's own Metal driver. The Metal tests of our app [System Check](https://github.com/xiongnemo/ios-system-check): 189 passed, 0 failed, 5 skipped of 194 (build 84, 29 December, nothing switched on for them). Tessellation, depth resolves, extended colours, binary archives and commands written by the GPU are there for every application ([what is on by default](graphics/arcturus/README.md#per-process-defaults-on-alioth)), and memory is shared with the GPU without a copy where its layout allows it; the driver still calls itself an Apple2 device. Its speed follows the load, 305 to 670 MHz, and is held back when it gets warm. |
-| Smoothness | With no display options the screen runs at 60 Hz. The [alioth preset](arch/arm64/configs/alioth_defconfig) requests 120 Hz and keeps `fb_hz=60` until the panel timing is verified. At 120 Hz the frame rate still depends on the scene. In one native scrolling test, letting CoreAnimation use a third surface raised driver completions from 61 to 86 per second. On 28 December, twelve tests of 120 Hz all returned to 60 Hz at exit. |
-| Picture size | The preset uses 1080 x 2400 direct scanout and `statusbar_native=1` for the clock. At this size the compact right-hand items move 55 px inward. `statusbar_trailing=PT` sets the shift in screen points (0–32, 0 restores the old position). With verified 120 Hz at this size and at least three direct slots, `fb_swap_wait=2` (default) reports when a frame reaches and leaves the panel. Elsewhere it answers immediately, including at 60 Hz and the standard 828 x 1792. Use `fb_swap_wait=0` to answer immediately everywhere, or `1` to force tracking. The pool stays the same size. A brief tear was seen when opening Settings. |
-| Brightness | Works, from Control Center and by itself, without visible steps with `bl_tick=16`; off unless asked for. |
-| CPU speeds and heat | Work: up to 2419 and 2841 MHz, by load, held back when the phone gets warm. |
-| Battery | The real charge, from the phone's fuel gauge. |
-| Speakers | iOS's own sounds come out of both, only at a low level so far. Off unless asked for. |
-| Accelerometer, gyroscope | Work, off unless asked for. |
-| Light sensor | Found, and gives iOS its reading; tried only in the dark. Off unless asked for. |
-| Vibration motor | Felt in the hand (28 December), though not in the first minutes of a run: not understood yet. Off unless asked for. |
-| Side and volume keys | Work: the side button turns the screen off and on, the volume keys are taken. |
-| Wi-Fi | Joins a network, on 5 GHz where there is one, and carries traffic. Off unless asked for. |
-| Bluetooth | iOS has the chip and Settings says it is on, beside the touch screen, Wi-Fi, sound and 120 Hz. Another phone was found, paired with the code on both screens, and connected (28 December). No headphones, keyboard or other accessory tried yet. Off unless asked for. |
-| NFC | The chip answers; no card has been read yet with iOS 27. Off unless asked for. |
-| Infrared LED, flashlight | The infrared LED's engine sends a test signal, not tried on a television. The flashlight's module answers and has not been lit yet. Both off unless asked for. |
-| GPS | The receiver in the modem works: indoors, without any help data, the first position came after four minutes. iOS's own location service has not been tried with it yet. Off unless asked for. |
-| Microphones, cameras, telephony | Not working. |
-| Notes and Calendar widgets | Have their content since 29 December. |
-| The lock screen's Customize | Opens since 29 December; nothing has been changed and kept with it yet. |
+| What | State | What was checked |
+| --- | --- | --- |
+| Boot from RAM | Works | Logs · About a minute from kernel start to the lock screen. Reboot returns to Android. |
+| Boot from storage | Partly | Logs · Experimental Android DSU setup. The loader read the system image from storage. iOS reached the home screen with a 48 GiB data volume. A note survived a reboot. |
+| Display | Works | Owner and logs · 1080 × 2400 direct scanout at 120 Hz, with compression on compatible builds. The panel returned to 60 Hz at exit. App switching can still stutter. |
+| Brightness | Works | Owner · Adjusted in Control Center and automatically. |
+| Touch | Works | Owner and logs · Taps, scrolling and switching apps on the touchscreen. |
+| Side and volume buttons | Works | Owner · Screen off and on, volume up and down. |
+| Adreno 650 / Metal | Works | Logs · Arcturus draws the home screen and apps. [System Check](https://github.com/xiongnemo/ios-system-check) ran 194 graphics tests on 31 December. **189 passed, 0 failed, 5 skipped**, no crashes. |
+| CPU and thermal control | Works | Logs · CPU clusters reached 2,419 and 2,841 MHz. The phone reduces clocks as it warms up. |
+| Wi-Fi | Works | Owner and logs · Joined a network, transferred data on both bands and browsed in Safari. |
+| Bluetooth | Partly | Owner · Paired and connected with another phone. Headphones and other accessories are untested. |
+| Audio output | Partly | Owner and logs · Both speakers play system sounds. The [daily preset](arch/arm64/configs/alioth_defconfig) caps the amplifiers at −30 dB relative to full scale (`sound_below=240`). Room sound levels were not measured. |
+| Microphone input | Not tested | Logs · The codec delivered digital test zeros. No recording from a real microphone was verified. |
+| Rear camera | Partly | Logs · The main IMX582 gives a live preview. Photos taken at 1× and at a 2× crop reached Photos. Stills are 4224 × 2376 (16:9). The 4:3 mode is under test. |
+| Other cameras and video | Not tested | Logs · Only the main rear camera is driven. No video recording result yet. |
+| Flashlight | Works | Owner and logs · On, off and brightness changes from Control Center. |
+| NFC | Partly | Owner and logs · The test reader repeatedly read a contactless card. Core NFC and payments are unverified. |
+| GPS | Partly | Logs · The receiver obtained a standalone fix. The iOS location test received no positions. |
+| Cellular service | No | Logs · Only low-power modem diagnostics with no SIM. No calls, texts or mobile data. |
+| Battery gauge | Works | Logs · iOS reads the phone's fuel gauge. The percentage can differ from Android. |
+| Charging | Partly | Logs · The phone detected a PC USB port with a 500 mA input limit. Under load the battery may still discharge. Wall and fast charging are untested. |
+| Accelerometer and gyroscope | Works | Logs · Both supplied readings. |
+| Light sensor | Works | Owner and logs · iOS received readings and adjusted brightness. |
+| Vibration | Partly | Owner · Felt after the first few minutes of a run. |
+| Infrared | Partly | Logs · The controller sent a test frame. No receiver was used. |
+| Notes and Calendar widgets | Partly | Logs · They show content on a RAM boot. Some storage boots showed grey placeholders. |
+| Lock screen customization | Partly | Logs · The editor opens. Saving a change has not been verified. |
 
-"Seen on the phone", "runs in QEMU" and "passes the host tests" are three different things here, as upstream says. The
-table above is what was seen on the phone, unless it says otherwise. Details, boot arguments and the files each part needs:
-[the board's README](arch/arm64/boot/dts/alioth/README.md).
+Panel refresh rate and app frame rate can differ. A brief tear was seen when opening Settings. See the
+[board notes](arch/arm64/boot/dts/alioth/README.md) for timing, firmware and boot options. The GPU
+runs at 305–670 MHz depending on load and temperature. Arcturus reports the Apple2 family.
+See [Metal features enabled by default](graphics/arcturus/README.md#per-process-defaults-on-alioth).
 
 For a [display clock check](workbench/alioth-panel.md) at 60 Hz, set `alioth_scan_probe=1 alioth_panel=2`.
 This temporarily routes the MDP clock to a counter and disables page flips for that run.
@@ -103,9 +110,8 @@ It sends no panel commands and makes no voltage request. The check is off by def
   instructions in Darwin's files on your computer, and the kernel emulates the rest by trapping them
   (`arch/arm64/kernel/a64emu.c`). This branch adds counts of those traps by CPU, kind and address, in the loader's log
   (`a64emu_stats.c`), to see what the emulation costs.
-- **No `darwin` partition.** The system image is meant to live in an Android DSU image, which the loader serves as the
-  partition `dsu`, as the 16.5 port does. Not tried with iOS 27: the boots so far take the image into RAM, which is why
-  it has to stay under 4 GiB.
+- **No dedicated `darwin` partition.** The RAM test image must fit in a single download under 4 GiB.
+  The experimental storage setup uses separate Android DSU partitions for the iOS 27 system image and its data volume.
 - **The phone's UEFI** (a Mu-Silicium build) carries its vendor's drivers, so it is not published.
 
 Did you know? [Why Notes on its side looks like an iPad's, or like an iPhone's](Documentation/did-you-know.md).
