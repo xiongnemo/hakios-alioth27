@@ -90,8 +90,8 @@ struct SurfaceInfo {
 
 // GET_PARAM's numbers (msm_drm.h's MSM_PARAM_*), the ones the kernel answers. GPU_ID is 0 there: the chip id says
 // what the GPU is, 0x06030500 (dt qcom,chipid, an A635-family part, "Adreno 7c+ Gen 3" to Mesa) with the phone's
-// speed bin in the word above it. FAULTS counts the GPU's resets after hangs (boot-arg gpu_recover=1): a submission
-// that completes after the count rose was given up by a reset, not run (command.cpp uses it that way).
+// speed bin in the word above it. FAULTS counts resets globally. Only legacy kernels require a conservative
+// cross-check of that count to detect fences retired by a reset.
 enum : uint32_t {
     kPipe3D = 1,
     kParamGpuId = 1,
@@ -103,6 +103,7 @@ enum : uint32_t {
     kParamPriorities = 7,
     kParamPpPgtable = 8,
     kParamFaults = 9,
+    kParamFenceRecovery = 0x48524631u,   // optional K40 extension, version 1 gives per-fence wait outcomes
     kParamSuspends = 10,
     kParamHighestBankBit = 0x10,
     kParamRaytracing = 0x11,
@@ -244,8 +245,8 @@ bool serviceScanoutShot(Gpu& gpu, uint32_t queue, uint64_t& lastTicket, void (*r
 
 class Gpu {
 public:
-    explicit Gpu(std::unique_ptr<Transport> transport, bool shotWorker = false)
-        : shotWorker_(shotWorker), t_(std::move(transport)) {}
+    explicit Gpu(std::unique_ptr<Transport> transport, bool shotWorker = false);
+    bool fenceRecovery() const { return fenceRecovery_; }
     bool shotWorker() const { return shotWorker_; }
     // (after every CommandQueue over it is gone: QueueHold)
     ~Gpu();
@@ -325,7 +326,8 @@ public:
                uint32_t* fence, int64_t* callAt = nullptr);
     static constexpr size_t kMaxSubmitCmds = 128;   // the kernel's GPU_SUBMIT_CMDS (drivers/iokit/BoardGPU.cpp)
 
-    // until the fence has passed, or TIMEOUT_NS: 0, ETIMEDOUT, or another errno
+    // With fenceRecovery(): 0 for completion, ETIME for the timed-out fence discarded by
+    // recovery, ECANCELED for another discarded fence, ETIMEDOUT if still unresolved.
     int wait(uint32_t queue, uint32_t fence, int64_t timeoutNs);
 
     // until the GPU is done with the buffer (as Metal's -waitUntilCompleted needs for a buffer the CPU reads next)
@@ -362,6 +364,7 @@ private:
     bool paused_ = false;  // under poolLock_, independent of closing_
     bool closing_ = false;
     void release(Bo& bo);
+    bool fenceRecovery_ = false;
     const bool shotWorker_;
     std::unique_ptr<Transport> t_;
 };

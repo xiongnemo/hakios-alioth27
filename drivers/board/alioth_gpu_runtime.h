@@ -531,19 +531,16 @@ dvfs_sensor_floor(void)
 	dvfs_lock_report("temperature or sampling", p->reason);
 }
 
-/* Called only for runtime rest, after draining, never for the startup
- * self-test. The service, health counters and immutable OPP record must
- * survive the cycle. A system without a governor can only stay at 305. */
+/* Both runtime sleep and a full restart must prove the live queues,
+ * completed fence and immutable boot OPP before trusting the new GMU. */
 static bool
-rest_policy_ready(bool restarted)
+policy_transport_ready(bool restarted)
 {
 	const struct hfi_vote_epoch *e = &dvfs.epoch;
 	struct hfi_cursor a[HFI_QUEUES], b[HFI_QUEUES];
 	bool armed = __atomic_load_n(&dvfs_armed, __ATOMIC_ACQUIRE);
-	if (rest_policy_disabled || dvfs_blocked || dvfs.policy.locked || e->failed || alioth_hfi_watch ||
-	    !dvfs_running() || !core_scratch.memory || gpu_recoveries ||
-	    !__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE) ||
-	    __atomic_load_n(&gpu_hangs, __ATOMIC_RELAXED) || __atomic_load_n(&gpu_dropped, __ATOMIC_RELAXED) ||
+	if (dvfs_blocked || alioth_hfi_watch || !dvfs_running() || !core_scratch.memory ||
+	    !__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE) || !gpu_recovery_health_ok() ||
 	    gpu_opp.boot_index != 1 || gpu_opp.requested_khz != ALIOTH_GPU_FLOOR_KHZ ||
 	    gpu_opp.measured_hz < 304500000 || gpu_opp.measured_hz >= 305500000 ||
 	    armed != (dvfs.policy.mode != ALIOTH_GPU_OFF) || (armed && !dvfs_live()) ||
@@ -554,6 +551,12 @@ rest_policy_ready(bool restarted)
 	if (restarted || !e->acknowledged) return hfi_number == HFI_VOTE_SEED;
 	return armed && hfi_number == e->acknowledged && hfi_number <= HFI_VOTE_LAST &&
 	    a[0].write == e->command_end && a[1].read == e->answer_end;
+}
+
+static bool
+rest_policy_ready(bool restarted)
+{
+	return !rest_policy_disabled && !dvfs.policy.locked && !dvfs.epoch.failed && policy_transport_ready(restarted);
 }
 
 /* Read both sensors when monitoring is configured. Never count the
@@ -639,23 +642,18 @@ rest_policy_cancel(void)
 	__atomic_store_n(&dvfs_last_hz, dvfs.measured, __ATOMIC_RELEASE);
 }
 
-static bool
-rest_policy_resume(void)
+static void
+policy_restart_baseline(void)
 {
-	if (!rest_policy_prepared || !rest_policy_ready(true) || rest_gmu_hz < 304500000 ||
-	    rest_gmu_hz >= 305500000 || !rest_policy_temperature() || !dvfs_running()) {
-		return rest_policy_failed();
-	}
 	/* rest_gmu_restart has reset the firmware and all three queues and
 	 * consumed exactly five startup answers. Do not reset the event
 	 * generation, health counts, user statistics or the guard's ceiling. */
-	dvfs.epoch = (struct hfi_vote_epoch){ 0 };
+	if (!dvfs.epoch.failed) dvfs.epoch = (struct hfi_vote_epoch){ 0 };
 	dvfs.last_request = dvfs.last_level = dvfs.pending = 0;
 	dvfs.published = false;
 	dvfs.fence = dvfs.completed = gpu_fence;
 	dvfs.ticks = dvfs_ticks;
 	dvfs.report = dvfs.touch_at = 0;
-	if (boost.duration_us) dvfs.touch_cutoff = mach_absolute_time();
 	dvfs.touch_cutoff = mach_absolute_time();
 	boost.last_submit = boost.start = 0;
 	boost.pending = boost.fast = false;
@@ -675,11 +673,51 @@ rest_policy_resume(void)
 	rest_guard_restart = true;
 	rest_policy_prepared = false;
 	if (rest_enabled()) rest_change_at(1, mach_absolute_time());
+}
+
+static bool
+rest_policy_resume(void)
+{
+	if (!rest_policy_prepared || !rest_policy_ready(true) || rest_gmu_hz < 304500000 ||
+	    rest_gmu_hz >= 305500000 || !rest_policy_temperature() || !dvfs_running()) {
+		return rest_policy_failed();
+	}
+	policy_restart_baseline();
 	return true;
 }
 
-/* Called before a recovery attempt, with the same IOKit lock. Even if
- * recovery succeeds, never re-enable dynamic votes until the next boot. */
+/* gGPULock held. The caller has verified the ring, retired lost work
+ * and accounted for the hang. The synthetic fence earns no promotion.
+ * A governor lock survives the restart, even at a newly verified floor. */
+static bool
+recovery_policy_resume(void)
+{
+	if (!adreno_recover || !__atomic_load_n(&gpu_restarts, __ATOMIC_ACQUIRE) ||
+	    rest_policy_prepared || gpu_timed != gpu_fence ||
+	    rest_gmu_hz < 304500000 || rest_gmu_hz >= 305500000 || !policy_transport_ready(true))
+		return rest_policy_failed();
+	policy_restart_baseline();
+	struct alioth_gpu_policy *p = &dvfs.policy;
+	if (!p->mode) return true;
+	p->need_progress = true;
+	p->good = 0;  /* time spent restarting cannot count towards sensor recovery */
+	if (rest_policy_disabled || dvfs.epoch.failed) (void)alioth_gpu_policy_fail(p);
+	if (p->locked && !p->cooling) return true;
+
+	/* A sensor fault can still render at the measured floor. Only the
+	 * ordinary cooldown rules may lift a thermal lock, never this reset. */
+	struct alioth_gpu_sample sample = { .time_ms = dvfs.at };
+	sample.valid = alioth_gpu_pair(sample.tenths, dvfs.raw);
+	if (!dvfs_running()) return rest_policy_failed();
+	bool stop = alioth_gpu_at_stop(p, &sample);
+	const char *bad = stop ? "stop" : alioth_gpu_bad_sample(p, dvfs.at, &sample);
+	if (bad) (void)alioth_gpu_cooldown(p, dvfs.at, &sample, bad, stop);
+	else if (th_hottest(sample.tenths, 2) > alioth_gpu_policy_limit(p, ALIOTH_GPU_POLICY_CLEAR)) p->ceiling = 1;
+	return true;
+}
+
+/* Legacy GX-only recovery cannot verify a new firmware epoch. Keep
+ * its original terminal floor lock until the next boot. */
 static void
 alioth_runtime_fault(void)
 {
@@ -728,8 +766,8 @@ dvfs_tick(uint64_t ms, unsigned valid, const int32_t pair[2], bool touched)
 		dvfs_lock_report("blocked", "transport");
 		return;
 	}
-	if (!core_scratch.memory || gpu_recoveries || !__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE) ||
-	    __atomic_load_n(&gpu_hangs, __ATOMIC_RELAXED) || __atomic_load_n(&gpu_dropped, __ATOMIC_RELAXED)) {
+	if (!core_scratch.memory || !__atomic_load_n(&gpu_health_started, __ATOMIC_ACQUIRE) ||
+	    !gpu_recovery_health_ok()) {
 		dvfs_lock_floor("health", false, false);
 		return;
 	}

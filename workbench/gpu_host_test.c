@@ -6,6 +6,7 @@
 #include <string.h>
 #include "../drivers/iokit/GPUDisjoint.h"
 #include "../drivers/iokit/GPUHost.h"
+#include "../drivers/iokit/GPURecovery.h"
 #include "../drivers/iokit/MiniIOShot.h"
 
 struct page_segment {
@@ -220,8 +221,51 @@ static void shot_contract(void)
 	}
 }
 
+
+static void recovery_waits(void)
+{
+	struct gpu_history h = {0};
+	gpu_history_sent(&h, 44);
+	assert(!gpu_history_drop(&h, 44, 21, 1));
+	assert(gpu_history_drop(&h, 41, 21, 100) == 1);
+	assert(gpu_history_result(&h, 41) == GPU_WAIT_OK);
+	assert(gpu_history_result(&h, 42) == GPU_WAIT_TIMEOUT);
+	assert(gpu_history_result(&h, 43) == GPU_WAIT_CANCEL);
+	assert(gpu_history_result(&h, 44) == GPU_WAIT_CANCEL);
+	assert(!gpu_history_blocked(&h, 21));
+	gpu_history_sent(&h, 45);
+	assert(gpu_history_result(&h, 45) == GPU_WAIT_OK);
+	gpu_history_sent(&h, 46);
+	assert(gpu_history_drop(&h, 45, 77, 200) == 1);
+	gpu_history_sent(&h, 1110);
+	assert(gpu_history_drop(&h, 1108, 21, 60000099) == 2);
+	assert(gpu_history_blocked(&h, 21) && !gpu_history_blocked(&h, 77));
+	assert(gpu_history_result(&h, 42) == GPU_WAIT_TIMEOUT);
+	assert(gpu_history_result(&h, 45) == GPU_WAIT_OK);
+	assert(gpu_history_result(&h, 46) == GPU_WAIT_TIMEOUT);
+	assert(gpu_history_result(&h, 1108) == GPU_WAIT_OK);
+	assert(gpu_history_result(&h, 1109) == GPU_WAIT_TIMEOUT);
+	assert(gpu_history_result(&h, 1110) == GPU_WAIT_CANCEL);
+	gpu_history_sent(&h, 1111);
+	assert(gpu_history_drop(&h, 1110, 77, 60000200) == 1);
+	assert(!gpu_history_blocked(&h, 77));
+	gpu_history_sent(&h, UINT32_MAX);
+	gpu_history_sent(&h, 2);
+	assert(gpu_history_drop(&h, UINT32_MAX - 1, 17, 60000300) == 1);
+	assert(gpu_history_result(&h, UINT32_MAX) == GPU_WAIT_TIMEOUT);
+	assert(gpu_history_result(&h, 0) == GPU_WAIT_OK);
+	assert(gpu_history_result(&h, 1) == GPU_WAIT_CANCEL);
+	assert(gpu_history_result(&h, 2) == GPU_WAIT_CANCEL);
+	gpu_history_sent(&h, 42);
+	assert(gpu_history_result(&h, 42) == GPU_WAIT_OK);
+	assert(gpu_history_drop(&h, 41, 99, 60000400) == 1);
+	assert(gpu_history_result(&h, 42) == GPU_WAIT_TIMEOUT);
+	assert(gpu_next_fence(UINT32_MAX) == 1);
+}
+
 int main(void)
 {
+	recovery_waits();
 	page_contract();
 	stamp_contract();
 	shot_contract();

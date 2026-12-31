@@ -2188,7 +2188,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;
-    cb->faultsAtCommit_ = gpu_.faults();
+    if (!gpu_.fenceRecovery()) cb->faultsAtCommit_ = gpu_.faults();
     cb->hostTimes_.submit = hostUptimeNs(gpu_);
     if (cost) cost->at[C::Faults] = gpu_.transport().nowNs();
     int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_, cost ? &cost->at[C::Pack] : nullptr);
@@ -2227,26 +2227,25 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
         cb->hostTimes_.fence = hostUptimeNs(gpu_);
         cb->completedAt_ = gpu_.transport().nowNs();
-        // A fence that passed is not yet a submission that ran. When the kernel resets a hung GPU (gpu_recover=1) it
-        // gives up everything the GPU had been given, the hung submission and those behind it in the ring, by setting
-        // the fence word to the last submission's number -- so their waits end as if they had run (hakios_gpu_recover:
-        // "submissions up to N are given up as done"). FAULTS counts the resets; one more since the commit says so.
-        uint64_t faults = gpu_.faults();
-        bool givenUp = faults > cb->faultsAtCommit_;
-        if (e == 0 && givenUp) {
+        // Legacy drivers can advance the fence word over a whole discarded batch.
+        // With per-fence results a reset on another queue says nothing about this
+        // wait. In particular it cannot release memory after an unresolved timeout.
+        const bool exact = gpu_.fenceRecovery();
+        const bool legacyReset = !exact && gpu_.faults() > cb->faultsAtCommit_;
+        const bool recoveredTimeout = exact && e == ETIME;
+        const bool poisoned = e == ETIMEDOUT && !legacyReset;
+        if (e == 0 && legacyReset) {
             cb->error_ = "given up by a reset of the GPU (it hung on this submission or on one before it): not run";
             e = EIO;
-        } else if (e == ETIMEDOUT) {
-            cb->error_ = givenUp ? "the GPU did not finish it in 5 s: it hung, and the kernel has reset it (reset " +
-                                       std::to_string(faults) + " of this run)"
-                                 : "the GPU did not finish it in 5 s and is not answering; without gpu_recover=1 the "
-                                   "kernel waits for nothing again in this run";
+        } else if (e == ETIMEDOUT || recoveredTimeout) {
+            cb->fenceTimedOut_ = true;
+            cb->error_ = poisoned ? "the GPU fence wait timed out with no reset confirmed (for example without gpu_recover=1)"
+                                  : "the GPU fence wait timed out and the kernel reset the GPU";
+        } else if (exact && e == ECANCELED) {
+            cb->error_ = "discarded during GPU recovery after a different fence timed out";
         } else if (e != 0) {
             cb->error_ = std::string("waiting for it failed: ") + strerror(e);
         }
-        // a timeout with no reset means the GPU is still able to be running this submission: its command BO, slabs and
-        // stamp buffers must not be reused or freed under it
-        const bool poisoned = (e == ETIMEDOUT && !givenUp);
         if (poisoned) {
             // held for the queue's life; its commands_ and buffers are never touched again. Put there before its
             // handlers run and its waiters wake, so that what they ask of the queue then says so (quarantinedCount

@@ -136,6 +136,8 @@ public:
 
     Status status() const { return status_.load(); }
     const std::string& error() const { return error_; }
+    // finish publishes the wait result with the terminal status before calling handlers.
+    bool fenceTimedOut() const { return status() == kError && fenceTimedOut_; }
 
     // run after completion (or error), on the queue's thread, in the order of commit; only before commit
     void addCompletedHandler(std::function<void(CommandBuffer&)> handler);
@@ -1031,6 +1033,7 @@ private:
     std::shared_ptr<CommandQueue> owner_;
     CommandQueue& queue_;
     std::atomic<Status> status_{kNotEnqueued};
+    bool fenceTimedOut_ = false;
     std::string error_;
     pm4::Stream stream_;
     // a draw's own words before they join the pass (render.cpp: draw), kept from one draw to the next: made anew for
@@ -1063,7 +1066,7 @@ private:
 public:
     uint32_t fenceNumber() const { return fence_; }   // its submission's, once committed (0 before; metal_canary)
 private:
-    uint64_t faultsAtCommit_ = 0;                       // the GPU's reset count then: one more by completion = given up, not run
+    uint64_t faultsAtCommit_ = 0;                       // legacy drivers only, for conservative reset detection
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
     HostTimes hostTimes_{};

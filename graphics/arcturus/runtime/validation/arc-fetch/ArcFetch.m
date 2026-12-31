@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/sysctl.h>
+#include "recovery.h"
 #include "reference.h"
 
 static const MTLPixelFormat formats[Targets] = {MTLPixelFormatRGBA16Float, MTLPixelFormatRG32Float, MTLPixelFormatRGBA16Float};
@@ -224,6 +226,22 @@ static BOOL verify(const struct plan *test)
 int main(int argc, char **argv)
 {
     @autoreleasepool {
+        enum recoveryRequest request = recoveryRequested(argc, argv, getenv("ARC_ARGS"));
+        if (request == RecoverySkip) {
+            report("SKIP recovery requires explicit one-shot arguments and no inherited ARC_ARGS");
+            return RecoverySkipped;
+        }
+        if (request == RecoveryOnce) {
+            char boot[4096];
+            size_t n = sizeof(boot);
+            if (sysctlbyname("kern.bootargs", boot, &n, NULL, 0) || n > sizeof(boot) || !recoveryBoot(boot, n)) {
+                report("SKIP recovery missing unique adreno_recover=1 in kern.bootargs");
+                return RecoverySkipped;
+            }
+            fixedRecovery = YES;
+            --argc;
+            report("recovery boot adreno_recover=1");
+        }
         // ... --args ARGS after any mode: the settings of this process, '+' for a space, before Metal is first asked for
         if (argc > 2 && strcmp(argv[argc - 2], "--args") == 0) {
             char own[256];

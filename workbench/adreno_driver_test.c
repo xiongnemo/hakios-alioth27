@@ -3269,6 +3269,7 @@ alioth_probe(void)
 #include "gpu_rest_llc.inc"
 #include "gpu_rest_policy.inc"
 #include "gpu_rest_cycle.inc"
+#include "gpu_rest_recovery.inc"
 
 static unsigned watch_reads, watch_syn;
 static void
@@ -3376,6 +3377,15 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		GPU_REST_POLICY_SCENARIOS
 		GPU_REST_CYCLE_SCENARIOS
+		{ "restart_plain", recovery_plain },
+		{ "restart_llc", recovery_llc },
+		{ "restart_off", recovery_off },
+		{ "restart_halt", recovery_halt },
+		{ "restart_power", recovery_power },
+		{ "restart_cb0", recovery_cb0 },
+		{ "restart_cb1", recovery_cb1 },
+		{ "restart_gmu", recovery_gmu },
+		{ "restart_stale", recovery_stale },
 		{ "gpu_smmu_first", gpu_smmu_first }, { "gpu_smmu_mixed", gpu_smmu_mixed },
 		{ "gpu_smmu_exit", gpu_smmu_exit },
 		{ "gpu_rest_hfi_ok", gpu_rest_hfi_ok },

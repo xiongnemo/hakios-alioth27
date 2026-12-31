@@ -1979,3 +1979,88 @@ TEST(astc_repack_refuses_pin_queue_and_submit_but_stops_on_missing_completion) {
         free(p);
     }
 }
+
+TEST(c_api_fence_timeout_survives_recovery_and_the_next_submission) {
+    using namespace arcturus::engine;
+    // Script the kernel's wait replies. A recovered timeout and a dropped
+    // fence both see a changed reset count, but only one timed out.
+    struct Replies : FakeGpu {
+        bool exact = false;
+        unsigned probes = 0;
+        std::atomic<unsigned> resets{0};
+        std::atomic<int> waitError{0};
+        std::atomic<bool> resetOnWait{false}, refuseSubmit{false};
+        int call(uint32_t key, void* data, size_t size) override {
+            if (key == kGetParam && static_cast<MsmParam*>(data)->param == kParamFenceRecovery) {
+                ++probes;
+                if (!exact) return EINVAL;
+                static_cast<MsmParam*>(data)->value = 1;
+                return 0;
+            }
+            if (key == kGemSubmit && refuseSubmit.exchange(false)) return ETIMEDOUT;
+            const int result = FakeGpu::call(key, data, size);
+            if (result) return result;
+            if (key == kGetParam) {
+                auto& p = *static_cast<MsmParam*>(data);
+                if (p.param == kParamFaults) p.value += resets.load();
+            } else if (key == kWaitFence) {
+                if (resetOnWait.exchange(false)) ++resets;
+                return waitError.exchange(0);
+            }
+            return 0;
+        }
+    };
+    for (int deferred : {0, 1}) for (bool exact : {false, true}) {
+        if (exact && ARCTURUS_ENGINE_CHIP != 650) continue;
+        auto model = std::make_unique<Replies>();
+        model->exact = exact;
+        auto* replies = model.get();
+        auto* device = openFakeDevice(std::move(model));
+        auto* queue = arcturus_engine_queue_new(device);
+        arcturus_engine_queue_set_deferred(queue, deferred);
+        auto* dst = arcturus_engine_buffer_new(device, 4096);
+        auto run = [&](int wait, bool reset, bool submitFailure, unsigned char pattern) {
+            auto* cb = arcturus_engine_cb_new(queue);
+            CHECK_EQ(arcturus_engine_cb_fence_timed_out(cb), 0);
+            replies->waitError = wait;
+            replies->resetOnWait = reset;
+            replies->refuseSubmit = submitFailure;
+            CHECK_EQ(arcturus_engine_cb_fill(cb, dst, 0, 4096, pattern), 0);
+            std::atomic<int> seen{-1};
+            arcturus_engine_cb_commit(cb, [](arcturus_engine_cb* done, void* context) {
+                *static_cast<std::atomic<int>*>(context) = arcturus_engine_cb_fence_timed_out(done);
+            }, &seen);
+            arcturus_engine_cb_wait(cb);
+            const bool failed = wait != 0 || (!exact && reset) || submitFailure;
+            const bool expired = wait == ETIMEDOUT || (exact && wait == ETIME);
+            CHECK_EQ(arcturus_engine_cb_status(cb), failed ? ARCTURUS_ENGINE_ERROR : ARCTURUS_ENGINE_COMPLETED);
+            CHECK_EQ(seen.load(), int(expired));
+            CHECK_EQ(arcturus_engine_cb_fence_timed_out(cb), int(expired));
+            if (!failed) CHECK_EQ(static_cast<unsigned char*>(arcturus_engine_buffer_contents(dst))[4095], pattern);
+            if (expired) {
+                CHECK(strstr(arcturus_engine_cb_error(cb), "timed out") != nullptr);
+                CHECK_EQ(arcturus_engine_cb_host_times(cb).fence, 0ull);
+            }
+            return cb;
+        };
+        auto* expired = run(exact ? ETIME : ETIMEDOUT, true, false, 1);
+        arcturus_engine_cb_free(run(0, false, false, 2));   // same queue, after reset
+        CHECK_EQ(arcturus_engine_cb_fence_timed_out(expired), 1);
+        arcturus_engine_cb_free(expired);
+        arcturus_engine_cb_free(run(exact ? ECANCELED : EIO, true, false, 3));  // dropped
+        arcturus_engine_cb_free(run(0, true, false, 4));    // reset elsewhere, good fence on new driver
+        CHECK_EQ(replies->probes, unsigned(ARCTURUS_ENGINE_CHIP == 650));
+        arcturus_engine_cb_free(run(0, false, true, 5));    // submit refused, no fence
+        arcturus_engine_cb_free(run(0, false, false, 6));
+        auto* bad = arcturus_engine_cb_new(queue);
+        arcturus_engine_cb_fail(bad, "a request timed out before encoding");
+        arcturus_engine_cb_commit(bad, nullptr, nullptr);
+        arcturus_engine_cb_wait(bad);
+        CHECK_EQ(arcturus_engine_cb_status(bad), ARCTURUS_ENGINE_ERROR);
+        CHECK_EQ(arcturus_engine_cb_fence_timed_out(bad), 0);
+        arcturus_engine_cb_free(bad);
+        arcturus_engine_buffer_free(dst);
+        arcturus_engine_queue_free(queue);
+        arcturus_engine_close(device);
+    }
+}

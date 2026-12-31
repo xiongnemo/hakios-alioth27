@@ -606,6 +606,7 @@ TEST(a_command_buffer_behind_a_hang_is_given_up_not_run) {
     cb->waitUntilCompleted();
     CHECK(cb->status() == CommandBuffer::kError);
     CHECK(cb->error().find("given up") != std::string::npos);
+    CHECK(!cb->fenceTimedOut());
     CHECK_EQ(static_cast<uint8_t*>(b->contents())[0], 0);     // and indeed nothing of it ran
     CHECK_EQ(r.gpu->faults(), 1ull);
     // committed after the reset: runs
@@ -660,6 +661,7 @@ TEST(a_hang_with_no_reset_quarantines_the_command_buffers_memory) {
     cb->waitUntilCompleted();
     CHECK(cb->status() == CommandBuffer::kError);
     CHECK_EQ(r.queue->quarantinedCount(), size_t(1));   // its memory held, not pooled
+    CHECK(cb->fenceTimedOut());
 }
 
 TEST(a_fence_never_handed_out_is_a_hang) {
@@ -769,5 +771,34 @@ TEST(submit_cost_keeps_submission_phases_distinct_and_opt_in) {
             sum += v[i];
         }
         CHECK_EQ(sum, total);
+    }
+}
+
+TEST(fence_recovery_never_recycles_an_unresolved_timeout) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    struct Recovering : FakeGpu {
+        std::atomic<unsigned> resets{0};
+        int call(uint32_t key, void* data, size_t size) override {
+            if (key == kGetParam) {
+                auto& p = *static_cast<MsmParam*>(data);
+                if (p.param == kParamFenceRecovery) { p.value = 1; return 0; }
+                if (p.param == kParamFaults) { p.value = resets.load(); return 0; }
+            }
+            const int result = FakeGpu::call(key, data, size);
+            if (!result && key == kWaitFence) return (++resets == 1) ? ETIME : ETIMEDOUT;
+            return result;
+        }
+    };
+    Gpu gpu(std::make_unique<Recovering>());
+    std::string why;
+    auto q = CommandQueue::make(gpu, &why);
+    auto dst = newBuffer(gpu, 4096, &why);
+    for (size_t i = 0; i < 2; ++i) {
+        auto cb = q->commandBuffer();
+        CHECK(cb->fill(*dst, 0, 4096, 0x4d));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->fenceTimedOut());
+        CHECK_EQ(q->quarantinedCount(), i); // second wait unresolved despite a rising global count
     }
 }

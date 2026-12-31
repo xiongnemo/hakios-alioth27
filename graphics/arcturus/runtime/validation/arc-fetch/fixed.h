@@ -7,6 +7,44 @@
 - (NSUInteger)arcturusSmallClears;
 @end
 
+// One isolated command buffer. Only an actual Metal timeout delivered
+// to the handler qualifies. Complete, internal error and silence all fail.
+static BOOL fixedRecovery, fixedTimeout;
+
+static BOOL fixedRecoverySubmit(id<MTLCommandBuffer> cb)
+{
+    if (![cb respondsToSelector:@selector(arcturusMergeForcedGMEM)] ||
+        ![(id<MergeCount>)cb arcturusMergeForcedGMEM]) {
+        report("FAIL recovery forced GMEM unavailable");
+        return NO;
+    }
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    __block BOOL timeout = NO;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        NSError *error = done.error;
+        const BOOL metal = [error.domain isEqualToString:MTLCommandBufferErrorDomain];
+        timeout = done.status == MTLCommandBufferStatusError && metal && error.code == MTLCommandBufferErrorTimeout;
+        report("recovery callback status=%lu metal=%d code=%ld timeout=%d", (unsigned long)done.status,
+               metal, (long)error.code, timeout);
+        dispatch_semaphore_signal(completed);
+    }];
+    report("recovery submit size=64x64 draw=1 n=1 tag=2");
+    [cb commit];
+    if (dispatch_semaphore_wait(completed, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC))) {
+        report("FAIL recovery missing completion callback");
+        return NO;
+    }
+    [cb waitUntilCompleted];
+    if (!timeout || cb.status != MTLCommandBufferStatusError ||
+        ![cb.error.domain isEqualToString:MTLCommandBufferErrorDomain] || cb.error.code != MTLCommandBufferErrorTimeout) {
+        report("FAIL recovery expected Metal timeout");
+        return NO;
+    }
+    report("recovery observed timeout only");
+    fixedTimeout = YES;
+    return YES;
+}
+
 // One configuration per process. Leave the original inherited runs alone.
 static struct {
     BOOL enabled, check, gmem;
@@ -129,6 +167,7 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
         for (unsigned step = 0; step < 2*FixedCounts; ++step) @autoreleasepool {
             struct fixedTrial trial = fixedTrialAt(round, step);
             unsigned n = fixedCounts[trial.index];
+            if (fixedRecovery && !recoveryTrial(round, trial)) continue;
             id<MTLCommandBuffer> cb = [q commandBuffer];
             for (unsigned i = 0; i < n; ++i) {
                 float c[4];
@@ -154,6 +193,7 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
                 }
                 [enc endEncoding];
             }
+            if (fixedRecovery) return fixedRecoverySubmit(cb);
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
@@ -194,6 +234,10 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
                 }
             }
         }
+        if (fixedRecovery) {
+            report("FAIL recovery missing trial");
+            return NO;
+        }
         if (!round) continue;
         for (unsigned d = 0; d < 2; ++d) {
             const double *a = us[d], *b = mhz[d];
@@ -218,6 +262,10 @@ static int runFixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
     if (!q || !pipe) {
         report("FAIL fixed setup code=%ld %.120s", (long)error.code, error ? error.localizedDescription.UTF8String : "-");
         return 1;
+    }
+    if (fixedRecovery) {
+        BOOL observed = fixedSize(device, q, pipe, 64, 64, NO, format);
+        return observed && fixedTimeout ? RecoveryObserved : 1;
     }
     report("fixed n=1,8,22,44 rounds=%u", FixedRounds);
     for (unsigned priv = fp16 ? 1 : 0; priv < 2; ++priv) {

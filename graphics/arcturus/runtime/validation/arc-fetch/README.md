@@ -508,6 +508,78 @@ square groups retain their `side=` rows and totals. Other groups include
 size, format, requested storage mode and observed layout. The same
 `test_glass.c` command above checks the schedule, byte reference and fit.
 
+### Manual A650 recovery check
+
+**Lab device only.** The middle step deliberately hangs the GPU. It can
+freeze the display and force a reboot. Save work first. Keep an independent
+console and a way to reboot available. Use one fresh boot, the matching
+kernel and Metal plug-in, with no previous GPU fault. Never install this
+test in an rc job, trigger it in the background or retry it in a loop.
+Stop on any missing evidence, unexpected result or second hang.
+
+Record one continuous log including ArcFetch, ArcturusEngine, gpu-recover:
+and backboardd. Include ArcFetch and backboardd in the Metal process list
+and enable `metal_fps=1`. Before the control, boot with exactly one
+`adreno_recover=1` token. Leave register overrides out of the boot arguments.
+Use a foreground shell with ARC_ARGS unset. Confirm the recovery-enabled
+kernel is installed. The app reads the boot request, which by itself
+cannot establish that the kernel implements recovery.
+
+1. **Control.** Check that backboardd presents frames during a gesture.
+   Note its PID and run the unmodified workload. Use exactly this command
+   again after recovery.
+
+```sh
+unset ARC_ARGS
+/hakios/bin/ArcFetch --fill fixed metal_perfctr=ArcFetch
+```
+
+Require exit 0 and `PASS done fill v=fixed` with the eight layouts and
+16 `bad=0` totals above. No `metal_regs:` line should appear for this PID.
+
+2. **One fault.** With the flag off or unreadable the command must print
+   `SKIP recovery` and exit 77 before calling Metal. Duplicate or malformed
+   flags, a missing final confirmation or an inherited ARC_ARGS also skip.
+   Never try the fault on an older ArcFetch binary. Check the build first.
+
+```sh
+/hakios/bin/ArcFetch --fill fixed metal_perfctr=ArcFetch+metal_fb=gmem:ArcFetch+metal_regs=8e07:8/8 --recovery-once
+printf 'one-shot exit %s\n' "$?"
+```
+
+This selects only the first 64×64 shared BGRA8 draw from the warm-up.
+No later batch is submitted. Before continuing, require all of these
+records for the same new PID N, exactly one reset, and exit 76.
+
+```text
+ArcFetch[N] recovery boot adreno_recover=1
+ArcturusEngine[ArcFetch N]: metal_regs: 1 taken of 8e07:8/8
+ArcFetch[N] recovery submit size=64x64 draw=1 n=1 tag=2
+gpu-recover: pid=N name=ArcFetch fence=F sent=S run_us=R stage=ready pause_us=P strikes=1
+ArcFetch[N] recovery callback status=5 metal=1 code=2 timeout=1
+ArcFetch[N] recovery observed timeout only
+```
+
+Record the fence, sent fence, run time and pause from the actual kernel
+line. Exit 76 means only that the completion handler and the finished
+buffer reported `MTLCommandBufferErrorTimeout` in the Metal error domain.
+An ordinary completion, another error, no callback within 20 seconds,
+the app watchdog, missing driver record or a different culprit all fail.
+A skip cannot establish recovery. There is no PASS line for the fault.
+
+3. **Fresh process and window server.** On that same boot repeat the exact
+   control command with no override. Require a third PID, exit 0, all
+   control checks above and no further gpu-recover line. Move the UI and
+   confirm the display updates. Require the original backboardd PID and
+   two new `ArcturusEngine[backboardd PID]: fps:` intervals with positive
+   presented frames and command buffers. The first interval can straddle
+   the fault. Reject a reboot, process restart, static screen or stale log
+   replay even if ArcFetch passes.
+
+Host gate test from this directory, with no Metal submission or device
+access, uses `cc -std=c11 -O2 -Wall -Wextra -Werror test_recovery.c -o /tmp/test_recovery && /tmp/test_recovery`.
+It covers argument and boot-token rejection and the selected warm-up trial.
+
 ### Glass control words and framebuffer bytes
 
 Run `/hakios/bin/ArcFetch --glass-check` with the matching plug-in. The
