@@ -371,16 +371,16 @@ scenario_preview4(void)
 		memset(a.uv, 0xa5, a.uv_stride * a.height / 2);
 		memset(b.y, 0xa5, b.y_stride * b.height);
 		memset(b.uv, 0xa5, b.uv_stride * b.height / 2);
-		CHECK(!isp_render_nv12(&isp, &fr.f, fr.raw, a.y, a.y_stride, a.uv, a.uv_stride, 1504, 1128, 0, 1128, false),
+		CHECK(isp_render_nv12(&isp, &fr.f, fr.raw, a.y, a.y_stride, a.uv, a.uv_stride, 1504, 1128, 0, 1128, false) == ISP_NEAREST,
 		    "disabled path");
 		isp.preview4 = true;
 		for (unsigned i = 0; i < 8; ++i) {
 			unsigned first = (i * 141) & ~1u, end = ((i + 1) * 141) & ~1u;
 			bool oom = i == 3 && pass >= 3;
 			if (oom) refuse = allocations + (pass == 3 ? 1 : 4);
-			bool four = isp_render_nv12(&isp, &fr.f, fr.raw, b.y, b.y_stride, b.uv, b.uv_stride, 1504, 1128, first, end, false);
+			enum isp_path path = isp_render_nv12(&isp, &fr.f, fr.raw, b.y, b.y_stride, b.uv, b.uv_stride, 1504, 1128, first, end, false);
 			refuse = 0;
-			CHECK(four == !oom && outstanding == 0, "piece %d/%u route and lifetime", pass, i);
+			CHECK(path == (oom ? ISP_REFERENCE : ISP_FOUR) && outstanding == 0, "piece %d/%u route and lifetime", pass, i);
 		}
 		if (pass < 3) {
 			CHECK(!memcmp(a.y, b.y, a.y_stride * a.height) && !memcmp(a.uv, b.uv, a.uv_stride * a.height / 2),
@@ -390,8 +390,8 @@ scenario_preview4(void)
 	for (int i = 0; i < 6; ++i) {
 		fr.f.bayer = i < 3 ? 1 + i : 0;
 		isp.zoom = i == 3 ? 2 : 1;
-		CHECK(!isp_render_nv12(&isp, &fr.f, fr.raw, b.y, b.y_stride, b.uv, b.uv_stride,
-		    i == 4 ? 1503 : 1504, 1128, 0, 2, i == 5), "non-qualifying format or zoom %d", i);
+		CHECK(isp_render_nv12(&isp, &fr.f, fr.raw, b.y, b.y_stride, b.uv, b.uv_stride,
+		    i == 4 ? 1503 : 1504, 1128, 0, 2, i == 5) == (i == 3 ? ISP_BILINEAR : ISP_NEAREST), "non-qualifying format or zoom %d", i);
 	}
 	picture_free(&a);
 	picture_free(&b);

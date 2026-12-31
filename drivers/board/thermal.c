@@ -51,6 +51,7 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/board/cpu_mhz.h>
 #include <sys/board/input.h>        /* hakios_cpufreq_hold() */
 #include <sys/errno.h>
 #include <sys/sysctl.h>
@@ -178,6 +179,12 @@ row_mhz(unsigned d, uint32_t row)
 	return cpufreq_hw_khz(rd(epss[d] + cpufreq_hw_row(layout, row))) / 1000;
 }
 
+static uint32_t
+limit_mhz(unsigned d)
+{
+	return CPUFREQ_HW_XO_KHZ * (rd(epss[d] + layout->limit) & layout->limit_mask) / 1000;
+}
+
 /* the line of this look: the hottest, each group's frequency allowed and asked, the GPU's */
 static void
 tell_look(int32_t t, unsigned which)
@@ -187,7 +194,7 @@ tell_look(int32_t t, unsigned which)
 	uint64_t now_ns;
 
 	for (unsigned d = 0; d < groups && epss[d] != 0; d++) {
-		al += (size_t)snprintf(limits + al, sizeof(limits) - al, "%s%u", d ? "," : "", CPUFREQ_HW_XO_KHZ * (rd(epss[d] + layout->limit) & layout->limit_mask) / 1000);
+		al += (size_t)snprintf(limits + al, sizeof(limits) - al, "%s%u", d ? "," : "", limit_mhz(d));
 		aa += (size_t)snprintf(asked + aa, sizeof(asked) - aa, "%s%u", d ? "," : "", row_mhz(d, rd(epss[d] + layout->perf_state)));
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
@@ -349,6 +356,26 @@ SYSCTL_UINT(_hw_thermal, OID_AUTO, step, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATI
     "how far held back");
 SYSCTL_UINT(_hw_thermal, OID_AUTO, most, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &most), 0,
     "how far it can be held back");
+/* Publish only fully initialized mappings. As with the thermal log, no
+ * vote, governor lock or TSENS transaction is needed for these reads. */
+static bool mhz_ready;
+static int
+sysctl_cpu_mhz_v1 SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	struct hakios_cpu_mhz_v1 mhz = { 0 };
+
+	if (!__atomic_load_n(&mhz_ready, __ATOMIC_ACQUIRE)) return ENOENT;
+	mhz.groups = groups;
+	for (unsigned d = 0; d < groups; ++d) {
+		mhz.limit[d] = limit_mhz(d);
+		mhz.asked[d] = row_mhz(d, rd(epss[d] + layout->perf_state));
+	}
+	return SYSCTL_OUT(req, &mhz, sizeof(mhz));
+}
+SYSCTL_PROC(_hw_thermal, OID_AUTO, cpu_mhz_v1, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_cpu_mhz_v1, "S,hakios_cpu_mhz_v1", "CPU groups' current EPSS limits and requests in MHz");
+
 /* a threshold root sets: 0 to TH_THRESHOLD_MOST, or refused (EINVAL) and left as it was */
 static int
 sysctl_threshold SYSCTL_HANDLER_ARGS
@@ -450,6 +477,11 @@ hakios_thermal_init(void)
 		if (mode >= 2) {
 			most = top_row[d] - floor_row[d] > most ? top_row[d] - floor_row[d] : most;
 		}
+	}
+	if (!scmi && groups && groups <= HAKIOS_MHZ_GROUPS && layout == &cpufreq_hw_layouts[HAKIOS_CPUFREQ_EPSS]) {
+		unsigned d = 0;
+		while (d < groups && epss[d]) ++d;
+		if (d == groups) __atomic_store_n(&mhz_ready, true, __ATOMIC_RELEASE);
 	}
 	{
 		char tops[48], floors[48];

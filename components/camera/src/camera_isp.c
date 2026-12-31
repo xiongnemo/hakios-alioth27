@@ -1088,19 +1088,19 @@ render_nv12_bilinear(const struct isp *isp, const struct hakios_camera_frame *f,
 	return true;
 }
 
-bool
+enum isp_path
 isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
 {
 	uint8_t line[2][3 * 8192];
 
-	if (width > 8192) return false;
+	if (width > 8192) return ISP_SKIPPED;
 	bool four = isp->preview4 && !video_range && isp->zoom == 1 && f->format == 1 && f->bayer == 0 &&
 	    f->width == 4000 && f->height == 3000 && f->stride == 5008 && width == 1504 && height == 1128;
 	if (!isp_reference && render_nv12_nearest(isp, f, raw, y, y_stride, uv, uv_stride,
-	    width, height, first_row, end_row, video_range, four)) return four;
+	    width, height, first_row, end_row, video_range, four)) return four ? ISP_FOUR : ISP_NEAREST;
 	if (!isp_reference && render_nv12_bilinear(isp, f, raw, y, y_stride, uv, uv_stride,
-	    width, height, first_row, end_row, video_range)) return false;
+	    width, height, first_row, end_row, video_range)) return ISP_BILINEAR;
 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
 		bool second = row + 1 < height;
 
@@ -1109,7 +1109,7 @@ isp_render_nv12(const struct isp *isp, const struct hakios_camera_frame *f, cons
 		nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
 		    uv + (size_t)(row / 2) * uv_stride, video_range);
 	}
-	return false;
+	return ISP_REFERENCE;
 }
 
 void
