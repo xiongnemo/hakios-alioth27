@@ -3193,6 +3193,54 @@ TEST(a_clear_without_a_draw_is_a_pass_of_its_own) {
     CHECK_EQ(r.fake->stats().submits, 1u);
 }
 
+// arcturus_engine_set_clear_2d: 0 leaves the stream as it was; 1 is one bit in both copies of the blit word and nothing else;
+// 2 is the marker before the fill and the pass's own after it. The pixels are the same.
+TEST(the_vendors_way_to_clear_changes_one_bit_and_one_marker) {
+    using namespace a6xx;
+    std::vector<uint32_t> words[4];
+    for (unsigned how = 0; how < 4; how++) {
+        Rig r;
+        auto t = target(r, 48, 20);
+        seed(*t);
+        RenderPass pass = clearPass(t.get(), 0.0, 0.0, 1.0, 1.0);
+        arcturus_engine_set_clear_2d(how);
+        auto cb = clearOnce(r, pass);
+        pm4::Stream s;
+        std::string why;
+        auto table = newBuffer(*r.gpu, render::kTableBytes, &why);
+        CHECK(render::encodeClear(s, pass, 0x100000, static_cast<uint8_t*>(table->contents()), &why));
+        arcturus_engine_set_clear_2d(0);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().fills, 1u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const uint8_t blue[4] = {0, 0, 255, 255};
+        CHECK(allPixels(*t, blue, 4));
+        unsigned rb = 0, gras = 0;
+        std::vector<uint32_t> markers;
+        for (size_t i = 0; i < s.words().size();) {
+            const uint32_t w = s.words()[i];
+            const pm4::Header h = pm4::decode(w);
+            uint32_t v = h.count ? s.words()[i + 1] : 0;
+            if (h.kind == pm4::Header::kRegisters && h.reg == REG_A6XX_RB_2D_BLIT_CNTL) rb = v;
+            if (h.kind == pm4::Header::kRegisters && h.reg == REG_A6XX_GRAS_2D_BLIT_CNTL) gras = v;
+            if (h.kind == pm4::Header::kCommand && h.opcode == CP_SET_MARKER) markers.push_back(v & 15);
+            if (h.kind == pm4::Header::kCommand && h.opcode == CP_BLIT) markers.push_back(100);
+            i += 1 + h.count;
+        }
+        CHECK_EQ(rb, gras);
+        CHECK_EQ(rb >> 17 & 3, how & 1 ? 2u : 0u);
+        const std::vector<uint32_t> want = how & 2 ? std::vector<uint32_t>{RM6_DIRECT_RENDER, RM6_BLIT2DSCALE, 100, RM6_DIRECT_RENDER}
+                                                   : std::vector<uint32_t>{RM6_DIRECT_RENDER, 100};
+        CHECK(markers == want);
+        words[how] = s.words();
+    }
+    CHECK_EQ(words[1].size(), words[0].size());
+    size_t differ = 0;
+    for (size_t i = 0; i < words[0].size() && i < words[1].size(); i++) differ += words[0][i] != words[1][i];
+    CHECK_EQ(differ, size_t(2));
+    CHECK_EQ(words[2].size(), words[0].size() + 4);
+}
+
 TEST(a_clear_refuses_a_colour_it_cannot_pack) {
     Rig r;
     auto t = target(r);

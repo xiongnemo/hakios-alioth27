@@ -1036,7 +1036,7 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
     const uint32_t W = wholeLayout ? uint32_t(L.pitch / f.bytesPerPixel) : L.width * target.samples();
     const uint32_t H = wholeLayout ? (L.height + 15) / 16 * 16 : L.height;
     const uint64_t at = target.levelAddress(level) + (slice != 0 ? uint64_t(slice) * target.sliceBytes() : 0);
-    const uint32_t blit = rb2dBlitCntlClear(colorFmt(f), c.ifmt);
+    const uint32_t blit = rb2dBlitCntlClear(colorFmt(f), c.ifmt) | clear2dWord;
     reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
     reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
     reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, blit);
@@ -1058,11 +1058,13 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
 }
 
 void clearStream(pm4::Stream& stream, const Texture& target, const ClearWords& c, uint64_t ts, uint32_t level = 0, uint32_t slice = 0) {
+    if (clear2dMarker) command1(stream, CP_SET_MARKER, setMarker0(RM6_BLIT2DSCALE));
     fillStream(stream, target, c, TILE6_LINEAR, level, slice);
     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, ts, kClearFlushValue, false);
     waitForWord(stream, ts, kClearFlushValue);
     event(stream, PC_CCU_INVALIDATE_COLOR);
     stream.waitForIdle();
+    if (clear2dMarker) command1(stream, CP_SET_MARKER, setMarker0(RM6_DIRECT_RENDER));
 }
 
 // A depth Clear: the same fill into the depth texture as Z32_FLOAT is cleared (r2d_clear_value's R2D_FLOAT32 branch:

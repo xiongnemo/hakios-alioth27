@@ -582,6 +582,10 @@ inline bool tileQuiet = false;
 // the quick start of the second of two small colour-only sysmem passes.
 inline bool trimPassZ = false;
 inline bool smallClear3D = false;
+// arcturus_engine_set_clear_2d(N), before the first command buffer: what the vendor's driver does for a clear by the 2D engine
+// and we did not. 1: bit 18 of the blit word (UNK17 = 2). 2: CP_SET_MARKER RM6_BLIT2DSCALE around it.
+inline uint32_t clear2dWord = 0;
+inline bool clear2dMarker = false;
 // arcturus_engine_set_fs_waves(N): fragment stages in waves of 64 though their registers fit 128 (kernel.hpp's
 // doubleThreadsize): 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at most N instruction
 // words. On the A650 a fetch in raster order leaves the

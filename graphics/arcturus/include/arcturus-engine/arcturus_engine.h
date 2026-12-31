@@ -771,6 +771,8 @@ void arcturus_engine_set_mrt_count(int on);
 void arcturus_engine_set_tile_quiet(int on);
 /* A650 experiment. Select before recording starts. */
 void arcturus_engine_set_small_clear(int on);
+/* 1: the blit word's bit 18 in a clear by the 2D engine, 2: the marker around it, 3: both. Before recording starts. */
+void arcturus_engine_set_clear_2d(unsigned how);
 void arcturus_engine_cb_small_clear(arcturus_engine_cb* cb, unsigned* alone, unsigned* heads);
 /* A650 only. Before the first command buffer (render::trimPassZ). */
 void arcturus_engine_set_pass_trim(int on);

@@ -4826,6 +4826,14 @@ hm_device_policy(uint32_t chip)
 		if (hm_vendor_way(chip, name, args, mine, "metal_tile_quiet")) arcturus_engine_set_tile_quiet(1);
 		hm_small_clear = chip == 0x06050002u && hm_metal_opt_in(chip, name,
 		    mine && strstr(mine, "metal_small_clear=") ? mine : args, "metal_small_clear");
+		/* metal_clear_2d_bit=1, metal_clear_2d_marker=1: a clear by the 2D engine as the vendor's driver writes it (off) */
+		const unsigned clear2d = chip != 0x06050002u ? 0 :
+		    (hm_metal_opt_in(chip, name, mine && strstr(mine, "metal_clear_2d_bit=") ? mine : args, "metal_clear_2d_bit") ? 1 : 0) |
+		    (hm_metal_opt_in(chip, name, mine && strstr(mine, "metal_clear_2d_marker=") ? mine : args, "metal_clear_2d_marker") ? 2 : 0);
+		if (clear2d) {
+			arcturus_engine_set_clear_2d(clear2d);
+			hm_print("clear-2d: %u (1 the word's bit 18, 2 the marker)\n", clear2d);
+		}
 		if (hm_small_clear) {
 			arcturus_engine_set_small_clear(1);
 			hm_print("small-clear: direct 3D enabled\n");
