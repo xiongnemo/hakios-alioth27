@@ -52,7 +52,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | `cam_noiris=1` | on | The K40 rear camera (`alioth_cam=1 cam=5`) gives stills without the paired movie, so the capture format and the Camera app say that Live Photos are not supported. Without those two words only when asked for. Use `cam_noiris=0` to keep their own answers. |
 | `cam_graph_trace=1` | off | Report IMX582 node and connection state two seconds into each of the first four graph starts. No frame data. |
 | `cam_preview_trace=1` | off | Log a bounded sample of preview rectangle and fence requests. |
-| `cam_zoom=1` | off | In rear Photo mode show 1x full frame and 2x centered digital crop on supported dials. Use `cam_zoom=2` to trace the original zoom points without changing them. |
+| `cam_zoom=1` | on | With the K40 rear camera (`alioth_cam=1 cam=5`), in rear Photo mode show 1x full frame and 2x centered digital crop on supported dials. Without those two words only when asked for. Use `cam_zoom=0` to keep the original zoom points, `cam_zoom=2` to trace them without changing them. |
 
 ## Display, graphics and input
 
