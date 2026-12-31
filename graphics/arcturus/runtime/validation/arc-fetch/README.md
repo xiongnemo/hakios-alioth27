@@ -503,3 +503,40 @@ either arm differs from an independent integer reference, including
 alpha. Missing specialisation, completion errors and any differing byte
 fail the run. The global 120-second timeout still applies. A passing
 fixture checks the mechanism. It cannot certify all system shaders.
+
+### A650 key stack (ArcFetch --fill key)
+
+Run the two commands in `rc.fill-key` as separate processes. The defaults
+in ArcFetch request GMEM, perf counters, no program-change wait, the normal
+512 ordering policy and 256-word wave policy. The split argument enables
+the layout query used to check UBWC. No split trial is submitted. The
+second process additionally clears only the SINGLE_PRIM_MODE bits via
+the existing ArcFetch register test. Require one override accepted. Its
+pixels may be wrong. Only use its time to compare with fetch. Changing
+512 to 516 would insert extra invalidations as well.
+
+Each command measures a 1080 by 2400 private BGRA8 target at 670 MHz.
+The run prints six counter pairs after a warm-up and the median of each
+column. Divide rasterized area by CP cycles for pixels per cycle. All
+ordered cases compare every byte of every final target against integer
+source-over after the last repetition, including the untouched area.
+The seed, explicit snapshot, final readback and CPU check are untimed.
+
+| Compare | Variable |
+|---|---|
+| fetch / fixed | Shader fetch vs fixed source-over with the same alpha and layer colours |
+| per, lin, xy, perxy, linxy / fetch | One perspective or linear varying, fragment coordinates, or both. Compare the corresponding fix case to fixed as well |
+| tex1, tex3 / xy | One or three bilinear taps of one texture |
+| snap1, snap3 / tex1, tex3 | Sample an immutable copy of initial c0 instead of a separately rendered identical image. Never bind the changing output as a sampled texture |
+| multi3 / tex3 | Three separate textures in place of three bindings of one |
+| alu5, alu50, alu200 | One program with a runtime count of five dependent FMAs per iteration. Loop overhead is included |
+| spread / stack | Five passes of twenty disjoint vs four groups of five overlapping draws each. One screen cannot hold all 100 disjoint squares |
+| large / fetch | Five 468 by 468 squares vs twenty 234 by 234 squares, five layers each |
+| deriv, kill0 / xy and kill50 / kill0 | X derivative, live discard branch, and dropping half the pixels |
+
+Every arm covers 5,475,600 raster pixels before discard. Coordinates and
+varyings split a square into quadrants. Compare the fetch/ordinary ratios
+to distinguish interpolation overhead shared by both. A useful run needs
+both final lines (26 ordered and one timing-only), no errors, and counter
+cycles divided by microseconds near 670 in all repetitions. The host
+reference is checked by compiling and running test_key.c with a C11 compiler.

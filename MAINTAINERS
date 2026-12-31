@@ -236,6 +236,11 @@ F:	drivers/iokit/MiniIOShot.h
 F:	graphics/arcturus/
 T:	graphics/arcturus/tools/seed_replay_test.py (local A650 host worker, AIR fixtures and image seed)
 T:	graphics/arcturus/tools/pass_preview_test.py (A650 pass trace replay)
+F:	graphics/arcturus/runtime/validation/arc-fetch/key.h
+F:	graphics/arcturus/runtime/validation/arc-fetch/key_reference.h
+F:	graphics/arcturus/runtime/validation/arc-fetch/rc.fill-key
+T:	graphics/arcturus/runtime/validation/arc-fetch/test_key.c (host arithmetic and key geometry)
+T:	graphics/arcturus/runtime/validation/arc-fetch/key.h (ArcFetch --fill key on A650)
 F:	graphics/arcturus/runtime/validation/arc-fetch/fixed.h
 F:	graphics/arcturus/runtime/validation/arc-fetch/fixed_reference.h
 F:	graphics/arcturus/runtime/validation/arc-fetch/rc.fill-fixed
