@@ -104,6 +104,7 @@
 struct pcie_port {
 	vm_offset_t gcc, parf, phy, dbi, atu, config, bar;
 	bool mapped;
+	bool lost;                      /* sticky until another PERST and training */
 	bool touched;                   /* something of the port was written: pcie_quiet() has work */
 	bool enumerated;                /* the device has answered and has its window */
 	bool master;                    /* the device may make requests */
@@ -178,6 +179,29 @@ pcie_linked(const struct pcie_port *p)
 	}
 	link = rd(p->dbi + DBI_LINK);
 	return link != PCIE_NOBODY && (link & DBI_LINK_ACTIVE) != 0;
+}
+
+/* Only the local controller can be polled without a live link.
+ * The caller owns the port or holds qca_lock through the access.
+ * A transient return of DLL active does not restore an enumeration. */
+static bool
+pcie_endpoint(struct pcie_port *p)
+{
+	if (!p->lost && pcie_linked(p)) return true;
+	p->lost = true;
+	return false;
+}
+
+static uint32_t
+pcie_ep_read(struct pcie_port *p, vm_offset_t address)
+{
+	return pcie_endpoint(p) ? rd(address) : PCIE_NOBODY;
+}
+
+static void
+pcie_ep_write(struct pcie_port *p, vm_offset_t address, uint32_t value)
+{
+	if (pcie_endpoint(p)) wr(address, value);
 }
 
 /* A register's bits changed, the others kept. False: nobody answers there, and nothing was written. */
@@ -342,6 +366,7 @@ static const char *
 pcie_hold(struct pcie_port *p)
 {
 	p->touched = true;
+	p->lost = false;
 	if (!pcie_drive(p, hakios_board()->wifi.perst, false, PIN_RESET)) {
 		return "the pin controller does not answer";
 	}
@@ -447,8 +472,8 @@ pcie_find_radio(struct pcie_port *p)
 	if (!pcie_window(p, 0, 4, b->pcie.config, b->pcie.config + 0xfff, 0x01000000)) {
 		return "the port's first window does not open";
 	}
-	for (unsigned ms = 0; ms < 1000 && (id = rd(p->config)) != DEVICE_QCA6390; ms++) {
-		if (!pcie_linked(p)) {
+	for (unsigned ms = 0; ms < 1000 && (id = pcie_ep_read(p, p->config)) != DEVICE_QCA6390; ms++) {
+		if (p->lost) {
 			break;
 		}
 		pcie_pause(p, 1000);
@@ -458,13 +483,13 @@ pcie_find_radio(struct pcie_port *p)
 	if (id != DEVICE_QCA6390) {
 		return "NOT A QCA6390 is behind the link";
 	}
-	command = rd(p->config + DEVICE_COMMAND);
-	bar = rd(p->config + DEVICE_BAR);
+	command = pcie_ep_read(p, p->config + DEVICE_COMMAND);
+	bar = pcie_ep_read(p, p->config + DEVICE_BAR);
 	if (command == PCIE_NOBODY || bar == PCIE_NOBODY || (bar & 1) || ((bar >> 1) & 1)) {
 		return "the radio does not say how its window is to be set";
 	}
-	wr(p->config + DEVICE_COMMAND, ((command & 0xffff) & ~7u) | COMMAND_NO_LINES);
-	if (rd(p->config + DEVICE_COMMAND) & COMMAND_MASTER) {
+	pcie_ep_write(p, p->config + DEVICE_COMMAND, ((command & 0xffff) & ~7u) | COMMAND_NO_LINES);
+	if (pcie_ep_read(p, p->config + DEVICE_COMMAND) & COMMAND_MASTER) {
 		return "the radio does not let go of the bus";
 	}
 	/* the table of streams holds whatever it woke up with: emptied, so that no request of anybody's is taken for one */
@@ -474,16 +499,16 @@ pcie_find_radio(struct pcie_port *p)
 			return "the port's table of streams does not take what is written";
 		}
 	}
-	wr(p->config + DEVICE_BAR, b->pcie.bar | (bar & 15));
+	pcie_ep_write(p, p->config + DEVICE_BAR, b->pcie.bar | (bar & 15));
 	if ((bar & 6) == 4) {
-		wr(p->config + DEVICE_BAR + 4, 0);
+		pcie_ep_write(p, p->config + DEVICE_BAR + 4, 0);
 	}
 	if (!pcie_window(p, 1, 0, b->pcie.bar, b->pcie.bar + BAR_SIZE - 1, b->pcie.bar)) {
 		return "the port's second window does not open";
 	}
 	wr(p->dbi + DBI_COMMAND, COMMAND_MEMORY);
-	wr(p->config + DEVICE_COMMAND, ((command & 0xffff) & ~7u) | COMMAND_MEMORY | COMMAND_NO_LINES);
-	if ((rd(p->config + DEVICE_COMMAND) & 7) != COMMAND_MEMORY || (rd(p->config + DEVICE_BAR) & ~15u) != b->pcie.bar) {
+	pcie_ep_write(p, p->config + DEVICE_COMMAND, ((command & 0xffff) & ~7u) | COMMAND_MEMORY | COMMAND_NO_LINES);
+	if ((pcie_ep_read(p, p->config + DEVICE_COMMAND) & 7) != COMMAND_MEMORY || (pcie_ep_read(p, p->config + DEVICE_BAR) & ~15u) != b->pcie.bar) {
 		return "the radio does not take its window";
 	}
 	p->enumerated = true;
@@ -498,23 +523,23 @@ pcie_find_radio(struct pcie_port *p)
 static const char *
 pcie_radio_power(struct pcie_port *p)
 {
-	uint32_t window = rd(p->bar + RADIO_WINDOW_SELECT), power, now;
+	uint32_t window = pcie_ep_read(p, p->bar + RADIO_WINDOW_SELECT), power, now;
 	const char *problem = "the radio's window does not move";
 
 	if (window == PCIE_NOBODY || window == 0xdeadbeef) {
 		return "the radio's registers do not answer";
 	}
-	wr(p->bar + RADIO_WINDOW_SELECT, RADIO_WINDOW_ON | RADIO_WLAON_WINDOW);
-	if ((rd(p->bar + RADIO_WINDOW_SELECT) & (RADIO_WINDOW_ON | RADIO_WLAON_WINDOW)) == (RADIO_WINDOW_ON | RADIO_WLAON_WINDOW)) {
-		power = rd(p->bar + RADIO_WINDOW_AT + RADIO_WLAON_POWER);
+	pcie_ep_write(p, p->bar + RADIO_WINDOW_SELECT, RADIO_WINDOW_ON | RADIO_WLAON_WINDOW);
+	if ((pcie_ep_read(p, p->bar + RADIO_WINDOW_SELECT) & (RADIO_WINDOW_ON | RADIO_WLAON_WINDOW)) == (RADIO_WINDOW_ON | RADIO_WLAON_WINDOW)) {
+		power = pcie_ep_read(p, p->bar + RADIO_WINDOW_AT + RADIO_WLAON_POWER);
 		problem = "the radio's power control does not answer";
 		if (power != PCIE_NOBODY && power != 0xdeadbeef) {
-			wr(p->bar + RADIO_WINDOW_AT + RADIO_WLAON_POWER, power & ~5u);
-			now = rd(p->bar + RADIO_WINDOW_AT + RADIO_WLAON_POWER);
+			pcie_ep_write(p, p->bar + RADIO_WINDOW_AT + RADIO_WLAON_POWER, power & ~5u);
+			now = pcie_ep_read(p, p->bar + RADIO_WINDOW_AT + RADIO_WLAON_POWER);
 			problem = now == (power & ~5u) ? NULL : "the radio's power control does not take what is written";
 		}
 	}
-	wr(p->bar + RADIO_WINDOW_SELECT, window);
+	pcie_ep_write(p, p->bar + RADIO_WINDOW_SELECT, window);
 	return problem;
 }
 
@@ -525,13 +550,13 @@ pcie_radio_power(struct pcie_port *p)
 static const char *
 pcie_msi_on(struct pcie_port *p, uint64_t address, uint32_t data)
 {
-	uint32_t at = rd(p->config + DEVICE_CAPABILITIES) & 0xff;
+	uint32_t at = pcie_ep_read(p, p->config + DEVICE_CAPABILITIES) & 0xff;
 
 	if ((address & 3) || data > 0xffff || (data & 31)) {
 		return "no address a vector can be raised at";
 	}
 	for (unsigned i = 0; i < 48 && at >= 0x40 && at <= 0xfc && !(at & 3); i++) {
-		uint32_t header = rd(p->config + at);
+		uint32_t header = pcie_ep_read(p, p->config + at);
 
 		if (header == PCIE_NOBODY) {
 			break;
@@ -543,17 +568,18 @@ pcie_msi_on(struct pcie_port *p, uint64_t address, uint32_t data)
 			if (((header >> 17) & 7) < 5 || !(header & PCIE_BIT(24)) || (!wide && address > 0xffffffffu) || mask > 0xfc) {
 				return "the radio's interrupts are not of the kind this knows";
 			}
-			wr(p->config + at, header & ~PCIE_BIT(16));
-			wr(p->config + mask, 0xffffffffu);
-			wr(p->config + at + 4, (uint32_t)address);
+			pcie_ep_write(p, p->config + at, header & ~PCIE_BIT(16));
+			pcie_ep_write(p, p->config + mask, 0xffffffffu);
+			pcie_ep_write(p, p->config + at + 4, (uint32_t)address);
 			if (wide) {
-				wr(p->config + at + 8, (uint32_t)(address >> 32));
+				pcie_ep_write(p, p->config + at + 8, (uint32_t)(address >> 32));
 			}
-			wr(p->config + word, data);
-			wr(p->config + mask, 0xfffffff8u);
-			wr(p->config + at, (header & ~(0x71u << 16)) | (0x51u << 16));
+			pcie_ep_write(p, p->config + word, data);
+			pcie_ep_write(p, p->config + mask, 0xfffffff8u);
+			pcie_ep_write(p, p->config + at, (header & ~(0x71u << 16)) | (0x51u << 16));
 			p->msi = at;
-			return rd(p->config + at) & PCIE_BIT(16) ? NULL : "the radio's interrupts do not come on";
+			header = pcie_ep_read(p, p->config + at);
+			return header != PCIE_NOBODY && (header & PCIE_BIT(16)) ? NULL : "the radio's interrupts do not come on";
 		}
 		at = (header >> 8) & 0xff;
 	}
@@ -588,14 +614,14 @@ pcie_let_go(struct pcie_port *p, uint32_t stream)
 	if (!pcie_change(p, p->parf + PARF_BDF_TO_SID_CFG, 1, 0) || (rd(p->parf + PARF_BDF_TO_SID_CFG) & 1)) {
 		return "the port passes its table of streams by";
 	}
-	command = rd(p->config + DEVICE_COMMAND);
+	command = pcie_ep_read(p, p->config + DEVICE_COMMAND);
 	if (command == PCIE_NOBODY || (command & 7) != COMMAND_MEMORY) {
 		return "the radio does not answer as it was left";
 	}
 	wr(p->dbi + DBI_COMMAND, COMMAND_MEMORY | COMMAND_MASTER);
 	p->master = true;                               /* (set first: from here there is something to stop) */
-	wr(p->config + DEVICE_COMMAND, (command & 0xffff) | COMMAND_MASTER);
-	return (rd(p->config + DEVICE_COMMAND) & 7) == (COMMAND_MEMORY | COMMAND_MASTER) ? NULL :
+	pcie_ep_write(p, p->config + DEVICE_COMMAND, (command & 0xffff) | COMMAND_MASTER);
+	return (pcie_ep_read(p, p->config + DEVICE_COMMAND) & 7) == (COMMAND_MEMORY | COMMAND_MASTER) ? NULL :
 	       "the radio does not take leave to make requests";
 }
 
@@ -616,14 +642,15 @@ pcie_quiet(struct pcie_port *p)
 		return;
 	}
 	dark = pcie_dark(p);
-	if (dark == NULL && !p->spin && p->enumerated && pcie_linked(p)) {
-		uint32_t command = rd(p->config + DEVICE_COMMAND);
+	if (dark == NULL && !p->spin && p->enumerated && !p->lost) {
+		uint32_t command = pcie_ep_read(p, p->config + DEVICE_COMMAND);
 
 		if (p->msi != 0) {
-			(void)pcie_change(p, p->config + p->msi, PCIE_BIT(16), 0);
+			uint32_t msi = pcie_ep_read(p, p->config + p->msi);
+			if (msi != PCIE_NOBODY) pcie_ep_write(p, p->config + p->msi, msi & ~PCIE_BIT(16));
 		}
 		if (command != PCIE_NOBODY) {
-			wr(p->config + DEVICE_COMMAND, (command & 0xffff) & ~COMMAND_MASTER);
+			pcie_ep_write(p, p->config + DEVICE_COMMAND, (command & 0xffff) & ~COMMAND_MASTER);
 		}
 	}
 	if (dark == NULL) {

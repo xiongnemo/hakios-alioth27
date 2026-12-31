@@ -105,6 +105,10 @@ static const struct {
 } mhi_event_rings[MHI_EVENT_RINGS] = { { 32, 1, 0 }, { 256, 2, 0 }, { 32, 0, 1u << 16 } };
 
 struct hakios_mhi {
+	bool (*linked)(void);           /* root port only, including between halves of a doorbell */
+	bool sync_start;
+	uint32_t ee_event, cmd, channel;
+	uint64_t pending;
 	vm_offset_t bar;                /* the device's window */
 	uint8_t *memory;                /* what both sides see, laid out by mhi_begin() ... */
 	uint64_t address;               /* ... and the device's address of it */
@@ -193,16 +197,27 @@ mhi_pause(const struct hakios_mhi *m, uint32_t us)
 
 /* ---- registers ---------------------------------------------------------------------------------------- */
 
-static uint32_t
-mhi_reg(const struct hakios_mhi *m, uint32_t at)
+static const char *mhi_break(struct hakios_mhi *, const char *);
+
+static bool
+mhi_access(struct hakios_mhi *m)
 {
+	if (m->linked()) return true;
+	(void)mhi_break(m, "PCIe link lost");
+	return false;
+}
+
+static uint32_t
+mhi_reg(struct hakios_mhi *m, uint32_t at)
+{
+	if (!mhi_access(m)) return 0xffffffffu;
 	return rd(m->bar + at);
 }
 
 static void
 mhi_set(struct hakios_mhi *m, uint32_t at, uint32_t value)
 {
-	wr(m->bar + at, value);
+	if (mhi_access(m)) wr(m->bar + at, value);
 }
 
 /* an address: the high half first, as the low one is what rings a doorbell; what it leads to is in memory before it */
@@ -230,11 +245,14 @@ mhi_break(struct hakios_mhi *m, const char *why)
  * boot ROM must be what runs, and its registers where they fit into a page. Only reads the device. NULL, or what is wrong.
  */
 static const char *
-mhi_begin(struct hakios_mhi *m, vm_offset_t bar, uint8_t *memory, uint64_t address, uint64_t image, uint64_t low, uint64_t high)
+mhi_begin(struct hakios_mhi *m, vm_offset_t bar, uint8_t *memory, uint64_t address, uint64_t image, uint64_t low, uint64_t high,
+    bool (*linked)(void), bool sync_start)
 {
 	uint32_t at = MHI_PAGE((uint32_t)image), length, version;
 
 	bzero(m, sizeof(*m));
+	m->linked = linked;
+	m->sync_start = sync_start;
 	m->bar = bar;
 	m->memory = memory;
 	m->address = address;
@@ -304,7 +322,8 @@ mhi_wait_transfer(struct hakios_mhi *m, uint32_t at, uint32_t number, bool numbe
 {
 	for (uint32_t ms = 0; ms < MHI_LONG_MS && !mhi_cut_short(m); ms++) {
 		m->status = mhi_reg(m, at);
-		if (m->status == 0xffffffffu || m->status >> 30 == 3) {
+		if (m->status == 0xffffffffu || (m->status >> 30 == 3 &&
+		    (!m->sync_start || !numbered || (m->status & 0x3fffffff) == number))) {
 			return mhi_break(m, "the device does not take the firmware");
 		}
 		if (m->status >> 30 == 2 && (!numbered || (m->status & 0x3fffffff) == number)) {
@@ -407,7 +426,8 @@ mhi_wake(struct hakios_mhi *m)
 		if (m->status == 0xffffffffu || (m->status & MHI_STATUS_ERROR)) {
 			return mhi_break(m, "the device gives up on its way to M0");
 		}
-		if (MHI_STATUS_STATE(m->status) == MHI_STATE_M0) {
+		if (MHI_STATUS_STATE(m->status) == MHI_STATE_M0 &&
+		    (!m->sync_start || mhi_reg(m, m->bhi + BHI_ENVIRONMENT) == MHI_IN_SBL)) {
 			m->ready = true;
 			return NULL;
 		}
@@ -430,6 +450,10 @@ mhi_load_rest(struct hakios_mhi *m)
 		mhi_put_address(piece + 4 * i, m->address + (uint64_t)i * MHI_PIECE);
 		mhi_put_address(piece + 4 * i + 2, left < MHI_PIECE ? left : MHI_PIECE);
 	}
+	/* Reset may leave the last completed BHIE sequence in the register.
+	 * Do not let that transfer acknowledge this image. */
+	if (m->sync_start && (mhi_reg(m, m->bhie + BHIE_STATUS) & 0x3fffffffu) == number)
+		number = ++m->transfers;
 	mhi_set_address(m, m->bhie + BHIE_ADDRESS, m->address + m->pieces);
 	mhi_set(m, m->bhie + BHIE_SIZE, count * 16);
 	hakios_barrier();
@@ -456,7 +480,12 @@ mhi_load(struct hakios_mhi *m, const uint8_t *image)
 {
 	const char *problem = m->broken;
 
-	if (problem == NULL && (problem = mhi_load_first(m, image)) == NULL && (problem = mhi_wake(m)) == NULL) {
+	if (!problem && !(problem = mhi_load_first(m, image))) {
+		tell("wifi-start: BHI accepted, setting up rings and M0\n");
+		problem = mhi_wake(m);
+	}
+	if (!problem) {
+		tell("wifi-start: M0, giving BHIE table\n");
 		problem = mhi_load_rest(m);
 	}
 	return problem;
@@ -542,17 +571,21 @@ mhi_look(struct hakios_mhi *m)
 			if (type == MHI_EVENT_TRANSFER && r == MHI_CHANNEL_EVENTS) {
 				(void)mhi_transferred(m, pointer, code, length, channel);
 			} else if (type == MHI_EVENT_COMMAND) {
-				m->code = code != 0 ? code : 0xff;
+				if (!m->sync_start || (r == 0 && m->pending && m->pending == pointer)) {
+					m->code = code != 0 ? code : 0xff;
+					m->pending = 0;
+				}
 			} else if (type == MHI_EVENT_STATE) {
 				m->state = code;
 				if (code == MHI_STATE_ERROR) {
 					(void)mhi_break(m, "THE FIRMWARE HAS GIVEN UP");
 				}
 			} else if (type == MHI_EVENT_ENVIRONMENT) {
-				m->environment = code;
+				if (r == 0) m->ee_event = code;
+				if (!m->sync_start) m->environment = code;
 			}
 		}
-		if (taken != 0) {
+		if (taken != 0 && !m->broken) {
 			/* (the entry before the next to be read: free up to there) */
 			uint32_t free_to = (m->event_read[r] + count - 1) % count;
 
@@ -570,6 +603,11 @@ mhi_command(struct hakios_mhi *m, uint32_t command, uint32_t channel)
 {
 	uint32_t *entry = mhi_words(m, m->command_ring) + m->command_slot * 4;
 
+	tell("wifi-start: posting cmd=%u ch=%u slot=%u event=%u state=%u\n",
+	    command, channel, m->command_slot, m->ee_event, m->state);
+	m->cmd = command;
+	m->channel = channel;
+	m->pending = m->address + m->command_ring + m->command_slot * 16;
 	mhi_put_address(entry, 0);
 	((volatile uint32_t *)entry)[2] = 0;
 	((volatile uint32_t *)entry)[3] = channel << 24 | command << 16;
@@ -590,6 +628,33 @@ mhi_command(struct hakios_mhi *m, uint32_t command, uint32_t channel)
 	return mhi_break(m, mhi_cut_short(m) ? "the run ends" : "the device does not answer a command");
 }
 
+/* The SBL's M0 and the mission firmware's EE register can both
+ * precede the firmware's own announcement on the control ring.
+ * Poll with the command ring EMPTY. As in the M0 transition in the
+ * phone's driver, advertise the current free places, never the initial
+ * ones again: event consumption may already have wrapped the ring. */
+static const char *
+mhi_mission(struct hakios_mhi *m)
+{
+	for (unsigned ms = 0; ms < 1000 && !mhi_cut_short(m); ms++) {
+		if (mhi_look(m)) return m->broken;
+		m->status = mhi_reg(m, MHI_REG_STATUS);
+		if (m->status == 0xffffffffu || (m->status & MHI_STATUS_ERROR))
+			return mhi_break(m, "status lost before opening channels");
+		if ((m->ee_event == MHI_IN_AMSS || m->ee_event == MHI_IN_WLAN) &&
+		    MHI_STATUS_STATE(m->status) == MHI_STATE_M0) {
+			tell("wifi-start: mission event=%u M0 after %u ms, refresh ER pointers\n", m->ee_event, ms);
+			for (unsigned r = 0; r < MHI_EVENT_RINGS; r++) {
+				uint32_t *context = mhi_words(m, m->events) + r * MHI_CONTEXT;
+				mhi_set_address(m, m->event_bells + r * 8, mhi_get_address(context + 9));
+			}
+			return m->broken;
+		}
+		mhi_pause(m, 1000);
+	}
+	return mhi_break(m, mhi_cut_short(m) ? "the run ends" : "no mission event and M0");
+}
+
 /* The router's channel opened both ways, and the device given buffers for what it has to say. NULL, or what went wrong. */
 static const char *
 mhi_open(struct hakios_mhi *m)
@@ -599,14 +664,15 @@ mhi_open(struct hakios_mhi *m)
 	if (m->broken != NULL || !m->ready) {
 		return m->broken != NULL ? m->broken : "the firmware was not started";
 	}
+	if (m->sync_start && (problem = mhi_mission(m))) return problem;
 	m->out_write = m->out_done = m->in_write = m->sent = m->received = 0;
 	mhi_context(m, mhi_words(m, m->channels) + MHI_OUT * MHI_CONTEXT, 1u | 2u << 8, 1, MHI_CHANNEL_EVENTS, m->out_ring,
 	    MHI_SLOTS * 16, 0);
 	mhi_context(m, mhi_words(m, m->channels) + MHI_IN * MHI_CONTEXT, 1u | 2u << 8, 2, MHI_CHANNEL_EVENTS, m->in_ring,
 	    MHI_SLOTS * 16, 0);
 	hakios_barrier();
-	/* (what it has said of its states so far is taken first, then a command that does nothing, as the phone's own driver) */
-	if ((problem = mhi_look(m)) != NULL || (problem = mhi_command(m, MHI_COMMAND_NOTHING, 0)) != NULL ||
+	/* The old path starts with a NOP. The vendor starts the channels directly. */
+	if ((problem = mhi_look(m)) != NULL || (!m->sync_start && (problem = mhi_command(m, MHI_COMMAND_NOTHING, 0))) ||
 	    (problem = mhi_command(m, MHI_COMMAND_START, MHI_OUT)) != NULL ||
 	    (problem = mhi_command(m, MHI_COMMAND_START, MHI_IN)) != NULL) {
 		return problem;
@@ -615,6 +681,7 @@ mhi_open(struct hakios_mhi *m)
 		mhi_give(m, (uint8_t)i);
 	}
 	mhi_set_address(m, m->channel_bells + MHI_IN * 8, m->address + m->in_ring + m->in_write * 16);
+	if (m->broken) return m->broken;
 	m->open = true;
 	return NULL;
 }
@@ -644,7 +711,7 @@ mhi_send(struct hakios_mhi *m, const void *data, uint32_t length)
 	m->sent++;
 	mhi_put_address(mhi_words(m, m->channels) + MHI_OUT * MHI_CONTEXT + 9, m->address + m->out_ring + m->out_write % MHI_SLOTS * 16);
 	mhi_set_address(m, m->channel_bells + MHI_OUT * 8, m->address + m->out_ring + m->out_write % MHI_SLOTS * 16);
-	return NULL;
+	return m->broken;
 }
 
 /* ---- the stop ----------------------------------------------------------------------------------------- */
@@ -654,7 +721,7 @@ mhi_send(struct hakios_mhi *m, const void *data, uint32_t length)
  * memory then. Whether it answers or not, its reset pin follows (the caller's). Only while the link is up. True: it did.
  */
 static bool
-mhi_stop(struct hakios_mhi *m, bool (*linked)(void))
+mhi_stop(struct hakios_mhi *m)
 {
 	uint32_t control;
 
@@ -662,15 +729,13 @@ mhi_stop(struct hakios_mhi *m, bool (*linked)(void))
 	if (m->broken == NULL) {
 		m->broken = "stopped";
 	}
-	if (m->bar == 0 || !linked() || (control = mhi_reg(m, MHI_REG_CONTROL)) == 0xffffffffu) {
+	if (m->bar == 0 || (control = mhi_reg(m, MHI_REG_CONTROL)) == 0xffffffffu) {
 		return false;
 	}
-	if (!linked()) return false;
 	mhi_set(m, MHI_REG_CONTROL, control | MHI_CONTROL_RESET);
 	for (uint32_t ms = 0; ms < 250; ms++) {
 		/* RESET itself, or the wait between polls, can cost the link.
 		 * An all-ones check after a read cannot protect a dead BAR. */
-		if (!linked()) return false;
 		control = mhi_reg(m, MHI_REG_CONTROL);
 		if (control == 0xffffffffu) {
 			return false;

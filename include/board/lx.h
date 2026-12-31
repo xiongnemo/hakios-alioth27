@@ -68,6 +68,7 @@ int	 lx_os_rproc_boot(void);
  */
 void	 lx_os_rproc_shutdown(void);
 void	*lx_os_radio_registers(unsigned long *size);
+int	 lx_os_radio_io(unsigned select, unsigned offset, unsigned write, unsigned *value);
 int	 lx_os_radio_firmware_memory(unsigned type, unsigned long size, void **memory, unsigned long long *address);
 void	 lx_os_radio_off_asked(void);
 /* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */

@@ -197,15 +197,31 @@ window(struct ath11k_base *ab, u32 offset)
 	return (0);				/* (refused() has kept such a one out) */
 }
 
+/* Drain the last selected-window access before publishing a close.
+ * Do not hold window across bus_quiet(), which waits for workers. */
+static void
+bus_close_window(void)
+{
+	if (bus.pcie) mutex_lock(&bus.window);
+	WRITE_ONCE(bus.closed, true);
+	if (bus.pcie) mutex_unlock(&bus.window);
+}
+
 /* A QCA6390's second 512K show what its register says (pci.c: ath11k_pci_select_window()): moved there first. */
 static void
-window_move(struct ath11k_base *ab, u32 offset)
+radio_io(struct ath11k_base *ab, u32 offset, bool write, u32 *value)
 {
-	if (bus.pcie && offset >= ATH11K_PCI_WINDOW_START) {
-		iowrite32(ATH11K_PCI_WINDOW_ENABLE_BIT | FIELD_GET(ATH11K_PCI_WINDOW_VALUE_MASK, offset),
-		    (u8 *)ab->mem + ATH11K_PCI_WINDOW_REG_ADDRESS);
-		ioread32((u8 *)ab->mem + ATH11K_PCI_WINDOW_REG_ADDRESS);
+	u32 select = offset < ATH11K_PCI_WINDOW_START ? 0 :
+	    ATH11K_PCI_WINDOW_ENABLE_BIT | FIELD_GET(ATH11K_PCI_WINDOW_VALUE_MASK, offset);
+
+	/* The cached mapping alone cannot authorize I/O. The board holds
+	 * its port lock through selection, readback and the actual access. */
+	mutex_lock(&bus.window);
+	if (bus.mission && !bus.closed && lx_os_radio_io(select, window(ab, offset), write, value)) {
+		if (!write) *value = 0;
+		WRITE_ONCE(bus.closed, true);
 	}
+	mutex_unlock(&bus.window);
 }
 
 /*
@@ -223,11 +239,11 @@ refused(struct ath11k_base *ab, u32 offset)
 	if (bus.pcie) {
 		known = (offset & 3) == 0 && offset <= (ATH11K_PCI_WINDOW_VALUE_MASK | ATH11K_PCI_WINDOW_RANGE_MASK);
 	}
-	if (known && bus.mission && !bus.closed) {
+	if (known && READ_ONCE(bus.mission) && !READ_ONCE(bus.closed)) {
 		return (false);
 	}
 	if (bus.refused++ < 8) {
-		lx_tell("lx: the chip's %#x is reached for %s: NOT DONE\n", offset, !known ? "which no window shows" : bus.closed ?
+		lx_tell("lx: the chip's %#x is reached for %s: NOT DONE\n", offset, !known ? "which no window shows" : READ_ONCE(bus.closed) ?
 		    "after the bus was stopped" : "while the firmware is not in mission mode");
 	}
 	return (true);
@@ -290,12 +306,9 @@ bus_read32(struct ath11k_base *ab, u32 offset)
 	bus.reads++;
 	if (bus.how >= 2 && ab->mem != NULL) {
 		if (bus.pcie) {
-			mutex_lock(&bus.window);
-			window_move(ab, offset);
-		}
-		value = ioread32((u8 *)ab->mem + window(ab, offset));
-		if (bus.pcie) {
-			mutex_unlock(&bus.window);
+			radio_io(ab, offset, false, &value);
+		} else {
+			value = ioread32((u8 *)ab->mem + window(ab, offset));
 		}
 	}
 	if (bus.said < SAID_FIRST) {
@@ -321,13 +334,10 @@ bus_write32(struct ath11k_base *ab, u32 offset, u32 value)
 	}
 	if (bus.how >= 2 && ab->mem != NULL) {
 		if (bus.pcie) {
-			mutex_lock(&bus.window);
-			window_move(ab, offset);
-		}
-		__asm __volatile("dsb sy");	/* (what was written to a ring is in memory before the radio is told of it) */
-		iowrite32(value, (u8 *)ab->mem + window(ab, offset));
-		if (bus.pcie) {
-			mutex_unlock(&bus.window);
+			radio_io(ab, offset, true, &value);
+		} else {
+			__asm __volatile("dsb sy"); /* ring contents before the doorbell */
+			iowrite32(value, (u8 *)ab->mem + window(ab, offset));
 		}
 	}
 }
@@ -558,7 +568,9 @@ lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi
 		if (mode != ATH11K_FIRMWARE_MODE_NORMAL) {
 			bus_quiet();
 		}
-		bus.mission = mode == ATH11K_FIRMWARE_MODE_NORMAL;
+		if (bus.pcie) mutex_lock(&bus.window);
+		WRITE_ONCE(bus.mission, mode == ATH11K_FIRMWARE_MODE_NORMAL);
+		if (bus.pcie) mutex_unlock(&bus.window);
 		lx_tell("lx: the firmware is asked for mode %u (0: mission, 4: off, 7: calibration)\n", mode);
 	}
 	return (qmi_send_request(qmi, sq, txn, msg_id, largest, ei, structure));
@@ -726,7 +738,7 @@ static void
 bus_stop(struct ath11k_base *ab)
 {
 	bus_quiet();
-	bus.closed = true;
+	bus_close_window();
 	timer_delete_sync(&ab->rx_replenish_retry);
 	ath11k_ce_cleanup_pipes(ab);
 	printf("lx: the driver stops the bus (%u reads and %u writes of the chip's registers in all, %u of the writes a ring's "
@@ -940,10 +952,13 @@ start_cut_short(void)
 static bool
 qca_again(struct ath11k_base *ab, const char *why)
 {
-	const unsigned off = lx_os_option("wifi_off_ms"), tries = off != 0 ? 5 : 3;
+	const unsigned off = lx_os_option("wifi_off_ms");
+	const unsigned tries = lx_os_option("wifi_mhi_start") == 1 ? 2 : (off != 0 ? 5 : 3);
 
 	lx_tell("lx: %s: the firmware is started again\n", why);
 	for (unsigned attempt = 1; attempt <= tries && !start_cut_short(); attempt++) {
+		if (attempt > 1)
+			lx_tell("wifi-start: post-calibration retry %u/%u, port reset and firmware reload\n", attempt - 1, tries - 1);
 		ath11k_hif_power_down(ab, false);
 		clear_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
 		if (off != 0) {
@@ -1105,13 +1120,13 @@ bring_up(void)
 		 * mode. After a restart the driver's work may still wait for an answer of the firmware before it, ten seconds, and
 		 * then says that it failed: that is not the new one's)
 		 */
-		if (bus.pcie && !bus.mission && again < 2 && (waited > 15000000000ull || (failed && (again == 0 || waited > 12000000000ull)))) {
+		if (bus.pcie && !READ_ONCE(bus.mission) && again < 2 && (waited > 15000000000ull || (failed && (again == 0 || waited > 12000000000ull)))) {
 			again++;
 			goes_on = qca_again(ab, "it does not get ready");
 			since = lx_os_nanoseconds();
 			continue;
 		}
-		if (failed && (!bus.pcie || bus.mission || again >= 2)) {
+		if (failed && (!bus.pcie || READ_ONCE(bus.mission) || again >= 2)) {
 			break;
 		}
 		lx_pause_ms(10);
@@ -1137,7 +1152,7 @@ bring_up(void)
 		 * DSP does not answer, and the phone resets without a word)
 		 */
 		bus_quiet();
-		bus.closed = true;
+		bus_close_window();
 		ath11k_qmi_deinit_service(ab);
 		if (bus.ready) {
 			return (0);		/* (wifi_lx=1 on a QCA6390: as far as it goes) */
@@ -1234,7 +1249,7 @@ driver_down(void)
 		/* (a start that gave up, or one cut short: whatever of the bus it started is stopped, and the registers closed,
 		 * before the DSP is shut down) */
 		bus_quiet();
-		bus.closed = true;
+		bus_close_window();
 		return;
 	}
 	/*
@@ -1277,7 +1292,7 @@ lx_stop(void)
 	if (starting) {
 		lx_tell("lx: the driver's start goes on past the wait for it: the bus is stopped under it\n");
 		bus_quiet();
-		bus.closed = true;
+		bus_close_window();
 		return;
 	}
 	driver_down();
