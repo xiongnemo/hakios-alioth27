@@ -50,6 +50,8 @@ thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
 void (*stageLookedUp)() = nullptr;
 static std::atomic<bool> cacheReadOnly{false};
 void compilerCacheReadOnly(bool enabled) { cacheReadOnly.store(enabled); }
+static std::atomic<bool> sameProbe{false};
+void setSameProbe(bool enabled) { sameProbe.store(enabled); }
 static std::atomic<bool> apple3Trial{false};
 bool compilerSetApple3(bool enabled) { return apple3Trial.exchange(enabled); }
 bool compilerApple3Enabled() { return apple3Trial.load(); }
@@ -1489,7 +1491,9 @@ static bool lowerXr(nir_shader* nir, const XrWrites& writes, std::string* why) {
     return true;
 }
 
-bool compileVariant(Translation& t, PassOrder order, std::string* why, const XrWrites* xr = nullptr) {
+// Stop at the same optimized NIR for an offline read-set query on a cache
+// hit. This part neither generates instructions nor publishes a shader.
+bool prepareVariant(Translation& t, PassOrder order, std::string* why, const XrWrites* xr) {
     ir3_compiler* compiler = theCompiler();
     nir_shader* nir = t.nir;
     // what the consumer owes before ir3: the front end emits NIR's own system values, as the SPIR-V one does
@@ -1542,6 +1546,13 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why, const XrW
     // Without gathering, ir3 computes a zero-word map for live DS inputs.
     if (apple3() && nir->info.stage == MESA_SHADER_TESS_EVAL)
         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    return true;
+}
+
+bool compileVariant(Translation& t, PassOrder order, std::string* why, const XrWrites* xr = nullptr) {
+    if (!prepareVariant(t, order, why, xr)) return false;
+    ir3_compiler* compiler = t.shader->compiler;
+    nir_shader* nir = t.nir;
     ir3_shader_variant* v = static_cast<ir3_shader_variant*>(rzalloc_size(t.shader, sizeof(ir3_shader_variant)));
     t.v = v;
     v->type = t.shader->type;   // the key stays zero: no ucp, msaa, sample shading or rasterflat (ir3_cmdline.c:336, 504)
@@ -2864,9 +2875,111 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
     return nullptr;
 }
 
+namespace {
+bool packVaryings(Translation& t, CompiledStage& out, std::string* why);
+
+// Include colour and coordinate operands as well as branch conditions.
+// knownBufferControlBytes alone would miss loads used only by the result.
+// The CP's pushed ranges are padded, sometimes by as much as 48 bytes.
+bool sameRanges(const CompiledStage& s, const void* bitcode, size_t size, const FunctionConstants& constants,
+                const KnownBuffer* known, SameStage& out) {
+    const Kernel& k = s.stage.k;
+    uint32_t declared[kMaxVertexBuffers]{}, end[kMaxVertexBuffers]{};
+    bool bound[kMaxVertexBuffers]{};
+    for (const Resource& r : s.resources) {
+        if (r.kind != Resource::kConstantBuffer || r.argbufSet != ~0u || r.index >= kMaxVertexBuffers ||
+            r.write || r.irWrite || bound[r.index]) return false;
+        bound[r.index] = true;
+        declared[r.index] = r.sizeBytes;
+    }
+    if (s.resources.empty()) return !k.numUbos && !k.numUboRanges;
+
+    Translation t;
+    CompiledStage scratch;
+    std::string why;
+    if (!translate(bitcode, size, t, &why, constants, known) ||
+        t.nir->info.stage != (s.stage.kind == kStageVertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT) ||
+        !packVaryings(t, scratch, &why) || !prepareVariant(t, PassOrder::kGraphics, &why, nullptr)) return false;
+    std::vector<SameRange> reads;
+    nir_foreach_function_impl(impl, t.nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(ins, block) {
+                if (ins->type != nir_instr_type_intrinsic) continue;
+                const nir_intrinsic_instr* in = nir_instr_as_intrinsic(ins);
+                if (in->intrinsic == nir_intrinsic_load_ubo_vec4 || in->intrinsic == nir_intrinsic_load_global ||
+                    in->intrinsic == nir_intrinsic_load_global_constant || in->intrinsic == nir_intrinsic_load_ssbo) return false;
+                if (in->intrinsic != nir_intrinsic_load_ubo) continue;
+                if (!nir_src_is_const(in->src[0]) || !nir_src_is_const(in->src[1]) || in->def.bit_size % 8) return false;
+                const uint64_t b = nir_src_as_uint(in->src[0]), off = nir_src_as_uint(in->src[1]);
+                const uint32_t n = in->def.num_components * (in->def.bit_size / 8);
+                if (!n || b >= kMaxVertexBuffers || !bound[b] || off > UINT32_MAX - n ||
+                    (declared[b] && off + n > declared[b]) || reads.size() >= 1024) return false;
+                end[b] = std::max(end[b], uint32_t(off + n));
+                reads.push_back({uint32_t(b), uint32_t(off), n});
+            }
+        }
+    }
+    // A descriptor or push with no corresponding load means this proof
+    // does not account for the executable's accesses.
+    if (k.numUbos && reads.empty()) return false;
+    for (unsigned i = 0; i < k.numUboRanges; ++i) {
+        const unsigned b = k.uboRanges[i].block;
+        if (b >= kMaxVertexBuffers || !end[b]) return false;
+    }
+    for (unsigned b = 0; b < kMaxVertexBuffers; ++b) {
+        // constant T* can have no declared length. Never infer one from
+        // the arena or CP padding. Use the last statically read byte.
+        if (end[b]) out.wide.push_back({b, 0, declared[b] ? declared[b] : end[b]});
+    }
+    std::sort(reads.begin(), reads.end(), [](const SameRange& a, const SameRange& b) {
+        return a.binding != b.binding ? a.binding < b.binding : a.offset < b.offset;
+    });
+    for (const SameRange& r : reads) {
+        if (!out.narrow.empty()) {
+            auto& last = out.narrow.back();
+            if (last.binding == r.binding && r.offset <= last.offset + last.size) {
+                last.size = std::max(last.size, r.offset + r.size - last.offset);
+                continue;
+            }
+        }
+        out.narrow.push_back(r);
+    }
+    return true;
+}
+
+// Shared by fresh compiles and all stage-cache hits, including old read-only
+// seeds. No disk ABI change. Stable nodes outlive deferred encoders and cache
+// trims. Do not hold this lock while entering the compiler.
+const SameStage* sameInfo(const CompiledStage& s, const void* bitcode, size_t size, const FunctionConstants& constants,
+                          uint32_t iboBase, const KnownBuffer* known, uint32_t fbSamples, uint32_t fetchFormat) {
+    const Kernel& k = s.stage.k;
+    if (s.stage.kind > kStageFragment || fbSamples != 1 || fetchFormat || s.stage.fbRead || s.writesMemory ||
+        k.numSsbos || k.numIbos || k.numSamp || k.numTextureSlots || s.stage.numSamplerPrefetch) return nullptr;
+    const std::string key = stageCacheName(bitcode, size, constants, iboBase, known, fbSamples, fetchFormat, true);
+    static std::mutex lock;
+    static std::unordered_map<std::string, SameStage> entries;
+    constexpr size_t limit = 1024;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        auto it = entries.find(key);
+        if (it != entries.end()) return &it->second;
+        if (entries.size() >= limit) return nullptr;
+    }
+    SameStage facts;
+    facts.key = key;
+    facts.known = sameRanges(s, bitcode, size, constants, known, facts);
+    std::lock_guard<std::mutex> guard(lock);
+    if (entries.size() >= limit) return nullptr;
+    return &entries.emplace(key, std::move(facts)).first->second;
+}
+}  // namespace
+
 std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase,
                                                  const KnownBuffer* known, uint32_t fbSamples, uint32_t fetchFormat) {
-    return compileStageCachedInto(bitcode, size, constants, iboBase, known, fbSamples, fetchFormat, nullptr);
+    auto stage = compileStageCachedInto(bitcode, size, constants, iboBase, known, fbSamples, fetchFormat, nullptr);
+    if (stage && sameProbe.load(std::memory_order_relaxed))
+        stage->same = sameInfo(*stage, bitcode, size, constants, iboBase, known, fbSamples, fetchFormat);
+    return stage;
 }
 
 std::unique_ptr<CompiledDomain> compilePatchDomain(const void* bitcode, size_t size, const CompiledHull& hull,
@@ -2971,6 +3084,8 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         if (!fetchFormat) seedRequest(cached, 'S', bitcode, size, constants, iboBase, fbSamples, known, nullptr, false);
         storeStageMem(cached, std::make_shared<const CompiledStage>(*cloneStage(*chosen)));
     }
+    if (chosen && sameProbe.load(std::memory_order_relaxed))
+        chosen->same = sameInfo(*chosen, bitcode, size, constants, iboBase, known, fbSamples, fetchFormat);
     return timer.result(std::move(chosen), false);
 }
 
@@ -3901,6 +4016,12 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     auto out = std::make_unique<CompiledProgram>();
     out->program.vs = V;
     out->program.fs = F;
+    out->program.sameVs = vs->same;
+    out->program.sameFs = fs->same;
+    if (vs->same && fs->same) {
+        static std::atomic<uint64_t> next{1};
+        out->program.samePipeline = next.fetch_add(1,std::memory_order_relaxed);
+    }
     if (!vs->varyingSpans.empty() || !fs->varyingSpans.empty()) {
         if (!linkPackedVaryings(*vs, *fs, out->program.vs, out->program.fs, why)) return nullptr;
     } else {

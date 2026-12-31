@@ -2,9 +2,27 @@
 #include "arcturus-engine/pm4.hpp"
 
 #include <cerrno>
+#include <time.h>
 #include <cstring>
 
 namespace arcturus::engine {
+
+int64_t Transport::threadNs() {
+#if defined(CLOCK_THREAD_CPUTIME_ID)
+    // A nominal thread clock with a scheduler-tick resolution (e.g.
+    // 15.625 ms under WSL1) regularly charges zero for the whole job.
+    static const bool precise = [] {
+        struct timespec res{};
+        return clock_getres(CLOCK_THREAD_CPUTIME_ID, &res) == 0 &&
+               res.tv_sec == 0 && res.tv_nsec > 0 && res.tv_nsec <= 1000;
+    }();
+    if (!precise) return -1;
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        return int64_t(ts.tv_sec) * 1000000000ll + ts.tv_nsec;
+#endif
+    return -1;
+}
 
 namespace {
 constexpr uint64_t kPage = 0x4000;  // Darwin's page; the driver rounds to its own (4 KB) inside it
@@ -109,6 +127,21 @@ uint32_t Gpu::chipId() {
 uint64_t Gpu::faults() {
     uint64_t v = 0;
     return param(kParamFaults, &v) == 0 ? v : 0;
+}
+
+bool Gpu::samePoll() {
+    uint64_t faults = 0;
+    if (param(kParamFaults, &faults)) {
+        sameFault();
+        return false;
+    }
+    if (sameFaults_.load(std::memory_order_acquire) != faults) {
+        // Publish the invalidation before another queue can observe the
+        // new counter. Concurrent polls may redundantly invalidate.
+        sameFault();
+        sameFaults_.store(faults, std::memory_order_release);
+    }
+    return true;
 }
 
 std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool zero, bool* reused) {
@@ -255,7 +288,8 @@ std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error, bool a
 }
 
 bool Bo::unmapForRename() {
-    void* const address = cpu();
+    // Revoking the mapping does not hand out a writable pointer.
+    void* const address = cpu_.load(std::memory_order_acquire);
     if (!address || !owned_ || !counted_ || !poolable_ || host_ || protectedScanout_ ||
         gpu_.shotWorker() || writers() || size_ > (2u << 20)) return false;
     // A renamed allocation retains its GEM handle and IOVA until release.
@@ -267,6 +301,7 @@ bool Bo::unmapForRename() {
 }
 
 void Gpu::disown(Bo& bo) {
+    bo.excludeSame();
     if (void* address = bo.cpu()) {
         if (!bo.host_) t_->unmap(bo.handle_, address);
         bo.cpu_ = nullptr;
@@ -413,12 +448,13 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
                 uint32_t* fence, int64_t* callAt) {
     // (each run is a CP_INDIRECT_BUFFER of its own in the kernel's ring, whose IB_SIZE holds 20 bits: a longer one would
     // run cut short, so it is refused here, as is a count the kernel would refuse)
+    auto failed = [this](int e) { sameFault(); return e; };
     if (runs.empty() || runs.size() > kMaxSubmitCmds) {
-        return EINVAL;
+        return failed(EINVAL);
     }
     for (const auto& [offsetBytes, words] : runs) {
         if (words == 0 || words > pm4::kMaxIbWords || offsetBytes % 4 != 0 || offsetBytes + 4ull * words > commands.size()) {
-            return EINVAL;
+            return failed(EINVAL);
         }
     }
     // the command buffer is the first of the buffers; the others follow it once each, read or written
@@ -426,16 +462,28 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     bos.reserve(uses.size() + 1);
     bos.push_back(MsmSubmitBo{kSubmitBoRead, commands.handle(), commands.gpuAddress()});
     for (const BoUse& u : uses) {
-        if (u.write && u.bo->readOnlyHost()) return EACCES;
+        if (u.write && u.bo->readOnlyHost()) return failed(EACCES);
         if (u.bo == &commands) {
             continue;
         }
         bool seen = false;
+        bool firstWrite = u.write;
         for (MsmSubmitBo& b : bos) {
             if (b.handle == u.bo->handle()) {
+                firstWrite = u.write && !(b.flags & kSubmitBoWrite);
                 b.flags |= u.write ? kSubmitBoWrite : kSubmitBoRead;
                 seen = true;
                 break;
+            }
+        }
+        // Once per written backing across all queues, even on unsampled
+        // submissions. A subsequently rejected submit invalidates conservatively.
+        if (firstWrite) {
+            if (checking_.load() && u.bo->same_.load() == Bo::Same::Private) {
+                std::lock_guard<std::mutex> lock(checkRead_);
+                u.bo->noteSameWrite();
+            } else {
+                u.bo->noteSameWrite();
             }
         }
         if (!seen) {
@@ -459,10 +507,9 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     s.queueid = queue;
     if (callAt) *callAt = t_->nowNs();
     int e = t_->call(kGemSubmit, &s, sizeof(s));
-    if (e == 0) {
-        *fence = s.fence;
-    }
-    return e;
+    if (e) return failed(e);
+    *fence = s.fence;
+    return 0;
 }
 
 int Gpu::wait(uint32_t queue, uint32_t fence, int64_t timeoutNs) {
@@ -470,10 +517,13 @@ int Gpu::wait(uint32_t queue, uint32_t fence, int64_t timeoutNs) {
     w.fence = fence;
     w.timeout = deadline(*t_, timeoutNs);
     w.queueid = queue;
-    return t_->call(kWaitFence, &w, sizeof(w));
+    const int e = t_->call(kWaitFence, &w, sizeof(w));
+    if (e) sameFault();
+    return e;
 }
 
 int Gpu::cpuPrep(const Bo& bo, uint32_t op, int64_t timeoutNs) {
+    if (op & 0x02) bo.excludeSame(); // MSM_PREP_WRITE
     MsmGemCpuPrep p{bo.handle(), op, deadline(*t_, timeoutNs)};
     return t_->call(kGemCpuPrep, &p, sizeof(p));
 }

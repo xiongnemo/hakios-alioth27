@@ -33,6 +33,7 @@
 namespace arcturus::engine {
 
 class CommandQueue;
+namespace samemap { struct Job; struct Window; struct Cache; }
 class Texture;
 namespace input_probe { struct Sample; }
 
@@ -426,6 +427,13 @@ public:
     void logPassClock(void (*emit)(const char*)) const;
     // One isolated-draw sample in each armed four-second window. Record
     // offsets, instrument only at submit, after routing and late culling.
+    // A zero threshold is used only by host tests with short streams.
+    void setSameMap(unsigned nth, unsigned window, unsigned threshold = 28000);
+    void logSameMap(void (*emit)(const char*)) const;
+    void setSameSkip(unsigned mode, uint64_t budgetNs = 100000);
+    unsigned sameHits() const;
+    bool sameStats(uint64_t out[15]) const;
+    void logSameSkip(void (*emit)(const char*)) const;
     void setGlass(uint32_t nth, uint32_t window, bool inputs = false);
     void logGlass(void (*emit)(const char*)) const;
     // The pass log lists programs without adding per-draw idle waits.
@@ -436,6 +444,12 @@ public:
     std::vector<DrawTime> drawTimes() const;
     // render::Options::gmem for this buffer's draws besides each draw's own (both must allow it): the C API's switch
     void setGmem(bool on) { gmem_ = on; }
+    struct ClearAroundStats {
+        uint64_t passes = 0, asked = 0, cleared = 0, accepted = 0, empty = 0;
+        uint64_t route = 0, state = 0, shader = 0, alias = 0, source = 0, busy = 0, shape = 0, cost = 0, moved = 0;
+    };
+    void setClearAround(bool on) { clearAround_ = on; }
+    const ClearAroundStats& clearAroundStats() const { return aroundStats_; }
     void setSmallTile(bool on) { smallTile_ = on; }
     void setSmallTileLimits(unsigned tiles, unsigned draws) {
         smallTileMax_ = tiles >= 1 && tiles <= 3 ? tiles : 1;
@@ -650,6 +664,13 @@ private:
         uint64_t captureNs = 0, submitNs = 0;
         const char* reject = nullptr;
     };
+    std::shared_ptr<samemap::Job> same_;
+    void sameWrite(const Bo* bo);
+    void sameAppend(CommandBuffer& other);
+    void sameDraw(const Program&, const RenderPass&, const Draw&, const Bindings&, const Bindings&,
+                  bool first, bool direct, bool safe);
+    void sameSubmit(size_t words);
+    void skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs);
     std::unique_ptr<Glass> glass_;
     void glassSys();
     void instrumentGlass();
@@ -714,6 +735,17 @@ private:
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
     bool gmemBinning_ = false;
+    struct FrameClear {
+        CoverGeometry from;
+        size_t at = 0;
+        bool direct = false;
+        unsigned block = 0;
+        pm4::Stream original;
+    };
+    bool clearAround_ = false;
+    ClearAroundStats aroundStats_;
+    std::vector<FrameClear> frames_;
+    void clearAroundFirstDraw();
     bool smallTile_ = false;
     unsigned smallTileMax_ = 1, smallDrawMax_ = 1;
     // A small colour job left the CCU in GMEM mode. Its table
@@ -742,6 +774,7 @@ private:
     // (each entry of uses_ that writes counts once in its Bo's writers, from here to the finish: finish, append, ~CommandBuffer)
     static void setWrites(BoUse& u) {
         if (!u.write) u.bo->addWriter();
+        else u.repeated = true;
         u.write = true;
     }
     bool writersHeld_ = true;
@@ -752,6 +785,7 @@ private:
     }
     void use(const Buffer& b, bool write) {
         const Bo* bo = &b.bo();
+        if (write && same_) sameWrite(bo);
         const size_t h = ((reinterpret_cast<uintptr_t>(bo) >> 5) & (kUseHash - 1)) & ~size_t(1);
         UseSlot& s0 = useHash_[h];
         if (s0.bo == bo && s0.idx < uses_.size() && uses_[s0.idx].bo == bo) {
@@ -841,6 +875,7 @@ public:
 private:
     // the pass draws are joining (render.cpp: draw), closed by its tail before anything else is recorded or it is submitted
     struct OpenPass {
+        size_t clearFrame = ~size_t(0);
         RenderPass pass;
         render::Options options;
         uint64_t table;   // the GPU address of the pass's table: a piece (below), kept by the command buffer
@@ -858,6 +893,8 @@ private:
         Span spans[2][2];
         uint32_t wide[4] = {~0u, ~0u, 0, 0};
         bool solidHead = false;  // direct 3D clear, still in the CCU
+        size_t sameStart = 0, sameIdx = ~size_t(0);
+        bool sameFull = false;
         bool smallTile = false, sameCcu = false, smallReplay = true;
         uint64_t precedingResolve = 0;
         bool coverUnsafe = false, overwrite = false;
@@ -1232,6 +1269,9 @@ private:
     uint32_t privatePerFiber_[2] = {0, 0};
     uint32_t id_;
     std::mutex lock_;
+    std::shared_ptr<samemap::Window> sameWindows_[2];
+    std::shared_ptr<samemap::Cache> sameCache_;
+    uint64_t sameSerial_ = 0;
     struct Tune { double us[2] = {0, 0}; uint32_t runs[2] = {0, 0}; uint32_t passes = 0; };
     std::unordered_map<uint64_t, Tune> tune_;   // (under lock_) preferGmem's, by target
     std::unordered_map<uint64_t, uint32_t> lastDraws_;   // (under lock_) noteDraws', by kind and ordinal

@@ -30,14 +30,15 @@ static void coverRect(float v[6][4], unsigned x0, unsigned x1)
     memcpy(v, quad, sizeof(quad));
 }
 
-static id<MTLRenderPipelineState> coverPipeline(id<MTLDevice> d, id<MTLLibrary> lib, unsigned kind)
+static id<MTLRenderPipelineState> coverPipelineFormat(id<MTLDevice> d, id<MTLLibrary> lib, unsigned kind,
+                                                      MTLPixelFormat format)
 {
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
     p.vertexFunction = [lib newFunctionWithName:@"cover_v"];
     p.fragmentFunction = [lib newFunctionWithName:kind == CoverKill ? @"cover_cut" : @"cover_f"];
     if (!p.vertexFunction || !p.fragmentFunction) return nil;
     MTLRenderPipelineColorAttachmentDescriptor *c = p.colorAttachments[0];
-    c.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    c.pixelFormat = format;
     if (kind == CoverBlend) {
         c.blendingEnabled = YES;
         c.sourceRGBBlendFactor = c.destinationRGBBlendFactor = MTLBlendFactorOne;
@@ -48,6 +49,11 @@ static id<MTLRenderPipelineState> coverPipeline(id<MTLDevice> d, id<MTLLibrary> 
     id<MTLRenderPipelineState> ps = [d newRenderPipelineStateWithDescriptor:p error:&err];
     if (!ps) report("FAIL cover pipeline=%ld", (long)err.code);
     return ps;
+}
+
+static id<MTLRenderPipelineState> coverPipeline(id<MTLDevice> d, id<MTLLibrary> lib, unsigned kind)
+{
+    return coverPipelineFormat(d, lib, kind, MTLPixelFormatBGRA8Unorm);
 }
 
 static BOOL coverCase(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> lib, unsigned kind)

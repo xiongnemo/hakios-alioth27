@@ -137,6 +137,7 @@ struct CompiledStage {
     uint32_t fetchFormat = 0, fetchRewrite = 0;
     Stage stage{};
     std::vector<InputLane> inputLanes;
+    const SameStage* same = nullptr;  // optional metadata, never serialized
     uint32_t floatVertexAttributes = 0;        // AIR float or half inputs, by [[attribute(n)]]; absent from ir3's input table
     std::vector<uint32_t> words;
     std::vector<uint32_t> immediates;

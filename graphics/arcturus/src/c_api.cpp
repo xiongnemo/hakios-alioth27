@@ -1325,6 +1325,12 @@ uint64_t arcturus_engine_texture_resource_id(arcturus_engine_texture* t) { retur
 uint64_t arcturus_engine_sampler_resource_id(arcturus_engine_sampler* s) { return s->sampler.id; }
 
 void arcturus_engine_texture_free(arcturus_engine_texture* t) { delete t; }
+void arcturus_engine_texture_same_private(arcturus_engine_texture* t) {
+    if (t && t->texture) t->texture->setSamePrivate();
+}
+void arcturus_engine_texture_same_exclude(arcturus_engine_texture* t) {
+    if (t && t->texture) t->texture->excludeSame();
+}
 bool arcturus_engine_texture_prepare_rename(arcturus_engine_texture* t) {
     return t && t->texture && t->texture->prepareRename();
 }
@@ -1338,7 +1344,10 @@ void arcturus_engine_texture_exclude_rename(arcturus_engine_texture* t) {
     if (t && t->texture) t->texture->excludeRename();
 }
 
-void arcturus_engine_texture_set_gpu_only(arcturus_engine_texture* t, int on) { t->texture->buffer()->setGpuOnly(on != 0); }
+void arcturus_engine_texture_set_gpu_only(arcturus_engine_texture* t, int on) {
+    if (!on) t->texture->excludeSame();
+    t->texture->buffer()->setGpuOnly(on != 0);
+}
 void* arcturus_engine_texture_contents(arcturus_engine_texture* t) { return t->texture->contents(); }
 uint64_t arcturus_engine_texture_bytes_per_row(arcturus_engine_texture* t) { return t->texture->bytesPerRow(); }
 uint64_t arcturus_engine_texture_gpu_address(arcturus_engine_texture* t) { return t->texture->gpuAddress(); }
@@ -1732,6 +1741,16 @@ void arcturus_engine_cb_set_gmem(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmem(on != 0);
 }
 
+void arcturus_engine_cb_set_clear_around(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setClearAround(on != 0); });
+    cb->cb->setClearAround(on != 0);
+}
+arcturus_clear_around arcturus_engine_cb_clear_around(arcturus_engine_cb* cb) {
+    syncOne(cb);
+    const auto& s = cb->cb->clearAroundStats();
+    return {s.passes, s.asked, s.cleared, s.accepted, s.empty,
+            s.route, s.state, s.shader, s.alias, s.source, s.busy, s.shape, s.cost, s.moved};
+}
 void arcturus_engine_cb_set_small_tile(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setSmallTile(on != 0); });
     cb->cb->setSmallTile(on != 0);
@@ -1998,6 +2017,34 @@ void arcturus_engine_cb_log_pass_clock(arcturus_engine_cb* cb, void (*emit)(cons
     cb->cb->logPassClock(emit);
 }
 
+void arcturus_engine_same_probe(int on) { setSameProbe(on != 0); }
+void arcturus_engine_cb_set_same_probe(arcturus_engine_cb* cb, unsigned nth, unsigned window) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setSameMap(nth, window); });
+    cb->cb->setSameMap(nth, window);
+}
+void arcturus_engine_cb_log_same(arcturus_engine_cb* cb, void (*emit)(const char*)) {
+    cb->cb->logSameMap(emit);
+}
+void arcturus_engine_cb_set_same_skip(arcturus_engine_cb* cb, unsigned mode) {
+    arcturus_engine_cb_set_same_limit(cb, mode, 100);
+}
+void arcturus_engine_cb_set_same_limit(arcturus_engine_cb* cb, unsigned mode, unsigned usec) {
+    const uint64_t budget = 1000ull * (usec <= 2000 ? usec : 100);
+    if (!cb) return;
+    if (mode > 2) mode = 0;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setSameSkip(mode, budget); });
+    cb->cb->setSameSkip(mode, budget);
+}
+unsigned arcturus_engine_cb_same_hits(arcturus_engine_cb* cb) {
+    // Completion may run on the recorder. Do not drain its own pending jobs.
+    return cb && cb->cb->status() == CommandBuffer::kCompleted ? cb->cb->sameHits() : 0;
+}
+int arcturus_engine_cb_same_stats(arcturus_engine_cb* cb, uint64_t out[15]) {
+    return cb && cb->cb->status() == CommandBuffer::kCompleted && cb->cb->sameStats(out);
+}
+void arcturus_engine_cb_log_same_skip(arcturus_engine_cb* cb, void (*emit)(const char*)) {
+    if (cb && emit) cb->cb->logSameSkip(emit);
+}
 void arcturus_engine_cb_set_input_probe(arcturus_engine_cb* cb, unsigned nth, unsigned window) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setGlass(nth, window, true); });
     cb->cb->setGlass(nth, window, true);

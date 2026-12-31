@@ -454,6 +454,40 @@ the actual route, clock stability and repeated paired rounds before
 interpreting a difference. Passing verifies this workload only. The
 compiler may promote half or execute both arms of a branch.
 
+## Clearing around the first draw
+
+`rc.fill-around` runs `--fill around` once per process on A650. The first
+process uses `metal_clear_around=0`, the second `metal_clear_around=ArcFetch`.
+Both force sysmem and disable the other small-pass experiments. Include
+ArcFetch in `metal_procs` and `keep_words`. The two commands in that file
+also work individually. An explicit `=1` selects the same enabled check.
+
+Each process checks shared linear and private UBWC textures in BGRA8Unorm
+and RGBA16Float. Each of the four layouts gets four 448×448 passes with
+a 386×385 rectangle and a fifth pass covering a 256×320 texture. The
+integer rectangle starts at (31,31). The half-pixel case moves both axes
+by +0.5 and checks pixel centres using the top-left rule. The blend adds
+all four source and destination channels. The kill discards alternate
+pixels in a checkerboard. Clear and draw colours differ across cases.
+The CPU compares every channel of every pixel, including the border.
+Private targets are copied to a staging buffer in a separate submission.
+
+Require 20 `around on=` rows with `bad=0` and a final
+`PASS done fill v=around` for each process. That covers 3,538,944 pixels
+per process. With the switch off both diagnostic counters stay zero.
+With it on, check the following per-command-buffer results.
+
+| Case | Accepted passes (`hits`) | Pixels cleared (`filled`) |
+|---|---:|---:|
+| opaque | 1 | at least 52,094 and less than 200,704 |
+| blend, kill | 0 | 200,704 |
+| half | 0 or 1 | 200,704 on fallback, otherwise a conservative border |
+| whole | 1 | 0 |
+
+Expect 8–12 accepted passes in the enabled process. A full fallback for
+the integer opaque rectangle fails the test even when the pixels agree.
+This is a correctness check. Use the fixed variants for timing.
+
 ## Fixed cost of small passes
 
 Use `rc.fill-fixed` with ArcFetch in `metal_procs` and `keep_words`. It
@@ -712,3 +746,76 @@ to distinguish interpolation overhead shared by both. A useful run needs
 both final lines (26 ordered and one timing-only), no errors, and counter
 cycles divided by microseconds near 670 in all repetitions. The host
 reference is checked by compiling and running test_key.c with a C11 compiler.
+
+### UV interpolation versus fragment position (ArcFetch --fill xy)
+
+Run `rc.fill-xy` with the same 670 MHz setup as the ordered key stack.
+The command also accepts `--fill xy` without a settings argument. It keeps
+the ordered GMEM policy and requires compressed private BGRA8 surfaces.
+Keep `ArcFetch` in the recorded log. This command is separate from
+`--xy-check`, which checks sample locations.
+
+Both variants use the key grid, five layers and 5,475,600 raster pixels.
+They fetch the destination, use the same centre position to tag quadrants
+and take one linear LOD-zero sample from the same immutable striped image.
+Each box has independent scale and offset per axis. The i variant evaluates
+the affine function at vertices and interpolates at pixel centres. The x
+variant evaluates it at the fragment position using constant-buffer values.
+The second group adds another independent UV pair whose squared components
+feed red and green. It still samples only once.
+
+Each group warms both pipelines once and runs six pairs. The first variant
+alternates i/x, swapping targets. Resets and full-frame readbacks are outside
+the timed GPU submissions. Each pair reports microseconds, CP cycles and
+the signed saving i minus x. The three total columns are separate medians,
+including the median of the six paired savings. Check cycles per microsecond
+on each arm before comparing. A warm-up or a clock change can skew a pair.
+
+Require `PASS xyfill groups=2 pairs=12` and all twelve pixel checks. The
+RGBA maxima and channel counts cover the full frame. Each pixel contributes
+at most once to diff, even when multiple channels differ. Rows and columns
+count changed pixels in the 5 by 4 grid. The TL,TR,BL,BR strip has 4,680
+pixel centres on its shared diagonal across the grid and 9,320 immediately
+beside it. The seam, near, rest and outside counts partition diff. A channel
+error over one code or any difference outside the boxes fails. An independent
+blue and alpha check also catches missing writes on the reference arm.
+
+Run the host checks with
+`cc -std=c11 -O2 test_xy_fill.c -lm -o /tmp/test_xy_fill && /tmp/test_xy_fill`.
+These verify the input coordinates and pixel accounting. Compiling MSL and
+measuring interpolation and sampler rounding require the target device.
+
+### Reusing an unchanged target (ArcFetch --fill same)
+
+Use `rc.fill-same` and keep `ArcFetch` and `same-skip:` lines. The command
+without a settings argument sets the same three process options. The
+probe selects system memory rendering and verifies UBWC for every private
+shape target. Each target is a standalone 448 by 448 RGBA16F texture with
+one slice, mip and sample. Each draw clears the target, draws a four-vertex
+strip and stores it. A separate GPU blit reads every pixel back for a
+binary16 comparison, including the clear border.
+
+Require `PASS samefill cases=13 pairs=6`. A cold draw must miss. Four
+identical draws and a change to byte 31 between two live constant fields
+must hit. Each remaining trial must miss. The trials change a live
+constant byte, a vertex byte, the clear colour, a function constant,
+the target or the command queue. Other trials insert a clear-only pass,
+a texture blit, a CPU overwrite or a volatile/empty purgeability request.
+The CPU trial uses a shared texture and checks exclusion before and after
+replaceRegion. The three overwrites must also produce an all-zero image
+before the tested draw. Previous submission failure is exercised in the
+host engine tests. This executable never requests a GPU failure.
+
+The timing group warms twenty distinct targets and requires every enabled
+trial to skip twenty shapes. A common 16 by 16 clear-only pass keeps the
+counter interval measurable. Six pairs alternate off/on and on/off.
+Each disabled trial invalidates the old versions, so a separate untimed
+enabled submission redraws the targets before the next hit. Readback and
+pixel checks are also outside the measured commands. The total reports
+the medians of the two times and the six paired off-minus-on savings.
+Check cycles per microsecond on both arms. The geometry and shader here
+are synthetic and the GPU interval excludes CPU key construction.
+
+Check the input bytes, independent pixel reference and hit-count assertions
+with `cc -std=c11 -O2 test_same.c -o /tmp/test_same && /tmp/test_same`.
+The executable still needs a device run for MSL compilation and hit checks.

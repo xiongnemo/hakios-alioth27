@@ -638,6 +638,75 @@ std::unordered_map<uint64_t, std::weak_ptr<Texture>> gTextures;
 std::unordered_map<uint64_t, Sampler> gSamplers;
 }  // namespace
 
+bool Texture::setSamePrivate() {
+    Bo& bo = buffer_->bo();
+    if (!ubwc_ || !id_ || surface_ || overBuffer_ || staging_ || xr_ || bo.surfaceId() ||
+        bo.rename_.load(std::memory_order_acquire) != Bo::Rename::Fresh ||
+        bo.host() || bo.protectedScanout() || !buffer_->gpuOnly() || buffer_.use_count() != 1 ||
+        type() != TextureType::k2D || depth() != 1 || levels() != 1 || samples() != 1 ||
+        usage() != (kTextureUsageRead | kTextureUsageRenderTarget)) return false;
+    auto expected = Bo::Same::Fresh;
+    return bo.same_.compare_exchange_strong(expected, Bo::Same::Private);
+}
+
+bool Texture::samePrivate() const {
+    return buffer_->bo().same_.load(std::memory_order_acquire) == Bo::Same::Private &&
+           buffer_->gpuOnly() && !buffer_->discarded();
+}
+
+Texture::Snapshot Texture::sameSnapshot(std::vector<uint8_t>& out, uint64_t epoch,
+                                          uint64_t generation, bool completed) const {
+    out.clear();
+    const Bo& bo = buffer_->bo();
+    Gpu& gpu = bo.gpu_;
+    const auto size = buffer_->length();
+    if (!size || size > 2*1024*1024 || size > bo.size()) return Size;
+    if (size > bo.cpuSize() || !(bo.flags_ & kBoWriteCombined)) return Mapping;
+    // After our successful fence a recorded, unsubmitted writer is not a
+    // hardware writer. No later submission can pass noteSameWrite while
+    // sampling. An already submitted writer has changed the epoch. Still
+    // require NOSYNC for readers, including uses from another queue.
+    // This exception applies only to the diagnostic after-image. Never
+    // admit the original hit with more than its one declared writer.
+    std::lock_guard<std::mutex> lock(gpu.checkRead_);
+    auto status = [&] {
+        if (!samePrivate() || bo.sameEpoch()!=epoch || gpu.sameGeneration()!=generation) return Epoch;
+        const auto n = bo.writers();
+        return n == 1 || (completed && n > 1) ? Matchable : Writers;
+    };
+    const auto first = status();
+    if (first != Matchable) return first;
+    // cpu() exposes a retained writable pointer. This private readback
+    // never hands out the mapping. Do not remap a renamed allocation.
+    void* const p = bo.cpu_.load(std::memory_order_acquire);
+    if (!p) return Mapping;
+    out.resize(size_t(size));
+    constexpr uint32_t readNoSync = 0x01 | 0x04; // MSM_PREP_READ | MSM_PREP_NOSYNC
+    if (gpu.cpuPrep(bo, readNoSync, 0)) {
+        out.clear();
+        return completed ? Finish : Prep;
+    }
+    // CPU_PREP confirms the BO's latest fence without blocking. The
+    // submitted pass must have flushed the CCU and the GPU cache. The
+    // driver normally maps WC, but gpu_cached can enable CPU caching.
+    gpu.transport().forget(p, size);
+    const auto barrier = [] {
+#if defined(__aarch64__)
+        // Include external device traffic in this diagnostic readback.
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    };
+    barrier();
+    memcpy(out.data(), p, size_t(size));
+    barrier();
+    gpu.cpuFini(bo);
+    const auto last = bo.cpu_.load(std::memory_order_acquire) != p ? Mapping : status();
+    if (last != Matchable) out.clear();
+    return last;
+}
+
 bool Texture::prepareRename() {
     if (format() != PixelFormat::kRGBA16Float || type() != TextureType::k2D || depth() != 1 ||
         levels() != 1 || samples() != 1 || usage() != (kTextureUsageRead | kTextureUsageRenderTarget) ||
@@ -646,6 +715,9 @@ bool Texture::prepareRename() {
     auto expected = Bo::Rename::Fresh;
     if (!bo.rename_.compare_exchange_strong(expected, Bo::Rename::Preparing))
         return expected == Bo::Rename::Ready && renameable();
+    // A rename can redirect a draw to a different physical allocation.
+    // Keep that optimisation independent of same-target reuse.
+    excludeSame();
     // UBWC already hides its rows from contents(). Its flags were initialized
     // through the BO's mapping, which must be removed just as for linear data.
     if (buffer_.use_count() != 1 || !bo.unmapForRename()) {
@@ -667,12 +739,12 @@ const char* Texture::maskExclusion() const {
     if (bo.rename_.load(std::memory_order_acquire) == Bo::Rename::Excluded) return "view";
     if (!buffer_->gpuOnly()) return "nonprivate";
     if (usage() != (kTextureUsageRead | kTextureUsageRenderTarget)) return "usage";
-    return bo.cpu() ? "mapped" : "unprepared";
+    return bo.cpuAddress() ? "mapped" : "unprepared";
 }
 
 bool Texture::renameable() const {
     const Bo& bo = buffer_->bo();
-    return bo.rename_.load(std::memory_order_acquire) == Bo::Rename::Ready && !bo.cpu() && buffer_->gpuOnly();
+    return bo.rename_.load(std::memory_order_acquire) == Bo::Rename::Ready && !bo.cpuAddress() && buffer_->gpuOnly();
 }
 
 void Texture::excludeRename() {
@@ -682,7 +754,10 @@ void Texture::excludeRename() {
 std::shared_ptr<Texture> Texture::adopt(Texture* t, bool standalone) {
     // Only make() opts in. Views (including swizzles), overBuffer and
     // imported textures exclude the shared backing before publication.
-    if (!standalone) t->excludeRename();
+    if (!standalone) {
+        t->excludeRename();
+        t->excludeSame();
+    }
     std::lock_guard<std::mutex> g(gIdLock);
     t->id_ = gNextId++;
     const uint64_t id = t->id_;
@@ -841,6 +916,10 @@ std::shared_ptr<Texture> Texture::compressedImage(Gpu& gpu, const TextureDesc& d
     t->ubwcLogH_ = log2ceil((desc.height + bh - 1) / bh);
     t->stale_ = staging != nullptr;  // the flag buffer's zeros are not known to read as zeros
     t->staging_ = std::move(staging);
+    // Only this factory has a standalone compressed colour allocation.
+    // Flag initialization above precedes any possible public CPU access.
+    if (!surface && !t->staging_ && !gpu.shotWorker())
+        t->buffer_->bo().same_.store(Bo::Same::Fresh, std::memory_order_release);
     // Screenshot-only textures have no public resource ID or global map entry.
     return gpu.shotWorker() ? std::shared_ptr<Texture>(t) : adopt(t, !surface);
 }
@@ -1059,6 +1138,7 @@ void decodePvrtc(const uint8_t* data, uint32_t w, uint32_t h, uint32_t bpp, uint
 
 bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* bytes, uint64_t bytesPerRow, std::string* why) {
     if (info_->blockW > 1 && buffer_->bo().readOnlyHost()) return refuse(why, "read-only imported block texture");
+    if (ubwc_) excludeSame();
     if (staging_ != nullptr) {
         const bool ok = staging_->replace(level, x, y, w, h, bytes, bytesPerRow, why);
         if (ok) stale_ = true;
@@ -1195,6 +1275,7 @@ bool slicesFit(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_
 bool Texture::replaceSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, const void* bytes,
                             uint64_t bytesPerRow, uint64_t bytesPerImage, std::string* why) {
     if (info_->blockW > 1 && buffer_->bo().readOnlyHost()) return refuse(why, "read-only imported block texture");
+    if (ubwc_) excludeSame();
     SliceCopy c;
     if (!slicesFit(*this, level, x, y, z, w, h, d, bytes, bytesPerRow, bytesPerImage, sliceBytes(level), c, why)) return false;
     for (uint32_t s = 0; s < d; s++) {

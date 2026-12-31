@@ -58,8 +58,8 @@ extern std::atomic<uint64_t> builtBy[8], staticOverlap;   // (render.cpp: the st
 
 namespace {
 struct Rig {
-    explicit Rig(FILE* capture = nullptr) {
-        std::unique_ptr<FakeGpu> f = capture ? std::make_unique<Capture>(capture) : std::make_unique<FakeGpu>();
+    explicit Rig(FILE* capture = nullptr, std::unique_ptr<FakeGpu> f = nullptr) {
+        if (!f) f = capture ? std::make_unique<Capture>(capture) : std::make_unique<FakeGpu>();
         fake = f.get();
         gpu = std::make_unique<Gpu>(std::move(f));
         std::string why;
@@ -12237,8 +12237,1003 @@ TEST(cover_rejects_unchanged_including_all_draw_groups_and_tables) {
     }
 }
 
+namespace {
+std::string sameLog;
+void sameLine(const char* s) { sameLog += std::string(s)+"\n"; }
+
+struct ShapeRig {
+    Rig r;
+    std::string why;
+    std::shared_ptr<Buffer> vertices = newBuffer(*r.gpu,4096,&why);
+    std::shared_ptr<Buffer> constants = newBuffer(*r.gpu,4096,&why);
+    SameStage v{"vs-key", {}, {}, true};
+    SameStage f{"fs-key", {{1,0,272}}, {{1,0,48}}, true};
+    Program prog = attrProgram();
+    uint8_t* vb = static_cast<uint8_t*>(vertices->contents());
+    uint8_t* fb = static_cast<uint8_t*>(constants->contents());
+    explicit ShapeRig(std::unique_ptr<FakeGpu> gpu = nullptr) : r(nullptr,std::move(gpu)) {
+        prog.sameVs = &v;
+        prog.sameFs = &f;
+        std::memset(vb,0,4096);
+        std::memset(fb,0,4096);
+    }
+    std::shared_ptr<Texture> make(unsigned edge = 64) {
+        TextureDesc d;
+        d.width = d.height = edge;
+        d.format = PixelFormat::kRGBA16Float;
+        d.compressed = true;
+        d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto t = Texture::make(*r.gpu,d,&why);
+        CHECK(t);
+        t->buffer()->setGpuOnly(true);
+        CHECK(t->setSamePrivate());
+        return t;
+    }
+    std::shared_ptr<CommandBuffer> start() {
+        auto job = r.queue->commandBuffer();
+        job->setGmem(false);
+        job->setSameMap(1,1,0);
+        return job;
+    }
+    void encode(CommandBuffer& cb, Texture& t, double red = .25) {
+        Bindings vs,fs;
+        vs.buffers = {{vertices.get(),0}};
+        fs.buffers.resize(2);
+        fs.buffers[1] = {constants.get(),0};
+        CHECK(cb.draw(prog,clearPass(&t,red,0,0,1),wholeDraw(6),vs,fs));
+    }
+    std::string finish(std::shared_ptr<CommandBuffer> job) {
+        job->commit();
+        job->waitUntilCompleted();
+        CHECK(job->status() == CommandBuffer::kCompleted);
+        sameLog.clear();
+        job->logSameMap(sameLine);
+        return sameLog;
+    }
+    std::string frame(Texture& t, double red = .25) {
+        auto job = start();
+        encode(*job,t,red);
+        return finish(job);
+    }
+};
+} // namespace
+
+namespace {
+// The fake runs clears and copies but never rasterizes. Count the actual
+// CP draws and fills separately from the declared hit count.
+struct SkipRig : ShapeRig {
+    explicit SkipRig(std::unique_ptr<FakeGpu> fake = std::make_unique<FakeGpu>()) : ShapeRig(std::move(fake)) {
+        prog.samePipeline = 1;
+        prog.ssboWrites = 0;
+    }
+    std::shared_ptr<CommandBuffer> job(unsigned mode = 1, uint64_t ns = 1000000000, CommandQueue* q = nullptr) {
+        auto cmd = (q ? q : r.queue.get())->commandBuffer();
+        cmd->setGmem(false);
+        cmd->setSameSkip(mode, ns);
+        return cmd;
+    }
+    void complete(const std::shared_ptr<CommandBuffer>& cmd, unsigned hits, unsigned draws) {
+        auto before = r.fake->stats();
+        cmd->commit();
+        cmd->waitUntilCompleted();
+        auto after = r.fake->stats();
+        CHECK(cmd->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cmd->sameHits(), hits);
+        CHECK_EQ(after.draws-before.draws, draws);
+        CHECK_EQ(after.faults, before.faults);
+        if (hits && !draws) CHECK_EQ(after.fills, before.fills);
+    }
+    void one(Texture& t, unsigned hits, double red = .25) {
+        auto cmd = job();
+        encode(*cmd,t,red);
+        complete(cmd,hits,1-hits);
+    }
+    void prime(Texture& t) { one(t,0); one(t,1); }
+};
+} // namespace
+
+TEST(same_skip_omits_whole_passes_keeps_the_consumer_and_rechecks_submit_bytes) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig s;
+    auto a = s.make(), dst = s.make();
+    s.prime(*a);
+    s.one(*a,1);
+    auto read = s.job();
+    s.encode(*read,*a);
+    s.fb[67] ^= 1; // inside the declared block, outside the read range
+    render::BlitRect rect{0,0,64,64};
+    CHECK(read->blit(*a,0,rect,*dst,0,rect,false));
+    const auto copies = s.r.fake->stats().copies;
+    s.complete(read,1,0);
+    CHECK_EQ(s.r.fake->stats().copies, copies+1);
+    s.one(*a,1); // the blit read alone does not change the source
+    for (auto* p : {s.fb+47, s.vb+71}) {
+        auto cmd = s.job();
+        s.encode(*cmd,*a);
+        *p ^= 1; // mutation after draw recording
+        s.complete(cmd,0,1);
+        s.one(*a,1);
+    }
+    s.one(*a,0,.75);
+    s.one(*a,1,.75);
+    s.prog.blend.writeMask = 13;
+    s.one(*a,0,.75);
+    ++s.prog.samePipeline; // same names, different specialization
+    s.one(*a,0,.75);
+    s.one(*a,1,.75);
+    s.one(*dst,0,.75); // equal input, different live target
+    auto other = CommandQueue::make(*s.r.gpu,&s.why);
+    auto q = s.job(1,1000000000,other.get());
+    s.encode(*q,*a,.75);
+    s.complete(q,0,1);
+    s.one(*a,0,.75); // the other queue changed the epoch
+    auto late = s.job(0);
+    CHECK(late->clear(clearPass(a.get(),1,0,0,1)));
+    late->setSameSkip(1,1000000000);
+    s.encode(*late,*a,.75);
+    s.complete(late,0,1);
+}
+
+TEST(same_skip_tracks_indices_and_only_the_referenced_vertices) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig s;
+    auto t = s.make();
+    const uint16_t ids[] = {0,1,2,2,1,3};
+    auto idx = bufferWith(s.r,ids,sizeof ids);
+    auto* indices = static_cast<uint16_t*>(idx->contents());
+    const auto trial = [&](unsigned change, unsigned hit) {
+        auto cb = s.job();
+        Bindings vs,fs;
+        vs.buffers = {{s.vertices.get(),0}};
+        fs.buffers = {{nullptr,0},{s.constants.get(),0}};
+        Draw d = wholeDraw(6);
+        d.indexBuffer = idx.get();
+        d.indexType = 0;
+        CHECK(cb->draw(s.prog,clearPass(t.get(),.25,0,0,1),d,vs,fs));
+        if (change == 1) s.vb[4*12] ^= 1;
+        if (change == 2) indices[5] = 4;
+        if (change == 3) s.vb[4*12] ^= 1;
+        if (change == 4) std::swap(indices[0],indices[1]);
+        s.complete(cb,hit,1-hit);
+    };
+    trial(0,0); trial(1,1); trial(2,0); trial(3,0); trial(4,0); trial(0,1);
+}
+
+TEST(same_skip_rejects_nonexclusive_targets_and_unreadable_inputs) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    enum Reason { CPU, View, Alias, NewBacking, InputPrivate, InputWriter, TargetWriter, NoPlan,
+                  NoIdentity, SideEffect, TooManyBytes, TooManyRanges, Joined, SecondWrite, End };
+    for (int i = 0; i < End; ++i) {
+        SkipRig s;
+        auto a = s.make();
+        s.prime(*a);
+        if (i == CPU) {
+            auto* p = static_cast<uint8_t*>(a->buffer()->contents());
+            CHECK(p);
+            if (p) p[0] ^= 1;
+        }
+        if (i == View) {
+            auto v = Texture::view(a,a->format(),TextureType::k2D,0,1,0,1,&s.why);
+            CHECK(v);
+        }
+        if (i == Alias) a->excludeSame(); // volatile, empty and makeAliasable
+        if (i == NewBacking) {
+            auto id = a->buffer()->bo().instance();
+            a.reset();
+            a = s.make();
+            CHECK(a->buffer()->bo().instance() != id);
+        }
+        if (i == InputPrivate) s.vertices->setGpuOnly(true);
+        if (i == NoPlan) s.prog.sameVs = nullptr;
+        if (i == NoIdentity) s.prog.samePipeline = 0;
+        if (i == SideEffect) s.prog.ssboWrites = 1;
+        if (i == TooManyBytes) s.f.narrow[0].size = 2049;
+        if (i == TooManyRanges) s.f.narrow.resize(33,s.f.narrow.front());
+        auto cb = s.job();
+        s.encode(*cb,*a);
+        if (i == InputWriter) s.constants->bo().addWriter();
+        std::shared_ptr<CommandBuffer> pending;
+        if (i == TargetWriter) {
+            pending = s.r.queue->commandBuffer();
+            CHECK(pending->clear(clearPass(a.get(),0,1,0,0)));
+        }
+        if (i == Joined) {
+            RenderPass load;
+            load.color0 = a.get();
+            CHECK(cb->draw(handProgram(),load,wholeDraw(),{},{}));
+        }
+        if (i == SecondWrite) CHECK(cb->clear(clearPass(a.get(),0,1,0,1)));
+        s.complete(cb,0,i == Joined ? 2 : 1);
+        if (i == InputWriter) s.constants->bo().dropWriter();
+        if (i == CPU || i == View || i == Alias || i == TooManyBytes || i == TooManyRanges)
+            s.one(*a,0); // neither the unsafe texture nor a truncated key can be learned
+    }
+}
+
+TEST(same_skip_invalidates_unobserved_clear_blit_compute_disabled_and_exhausted_writes) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    enum Writer { Clear, Blit, Compute, Disabled, Exhausted, End };
+    for (int i = 0; i < End; ++i) {
+        SkipRig s;
+        auto a = s.make(), b = s.make();
+        s.prime(*a);
+        auto write = i == Exhausted ? s.job(1,1) : s.job(0);
+        if (i == Clear) CHECK(write->clear(clearPass(a.get(),1,0,0,1)));
+        if (i == Blit) {
+            render::BlitRect rect{0,0,64,64};
+            CHECK(write->clear(clearPass(b.get(),1,0,0,1)));
+            CHECK(write->blit(*b,0,rect,*a,0,rect,false));
+        }
+        if (i == Compute) {
+            const uint32_t groups[] = {16,1,1}, local[] = {64,1,1};
+            CHECK(write->dispatch(kernels::fill_id_air,groups,local,
+                                  {Binding{a->buffer().get(),0},Binding{s.constants.get(),256}}));
+        }
+        if (i == Disabled || i == Exhausted) s.encode(*write,*a);
+        s.complete(write,0,i == Disabled || i == Exhausted ? 1 : 0);
+        s.one(*a,0);
+        s.one(*a,1);
+    }
+}
+
+TEST(same_skip_preserves_mixed_batches_and_bounds_candidates_and_history) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig s;
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (unsigned i = 0; i < 65; ++i) targets.push_back(s.make());
+    auto batch = [&](unsigned first, unsigned count, unsigned change, unsigned hits) {
+        auto cb = s.job();
+        for (unsigned i = first; i < first+count; ++i)
+            s.encode(*cb,*targets[i],i == change ? .75 : .25);
+        s.complete(cb,hits,count-hits);
+    };
+    batch(0,20,99,0);
+    batch(0,20,99,20);
+    batch(0,20,7,19);
+    batch(0,20,7,20);
+    batch(20,12,99,0);
+    batch(0,33,7,32); // pass 33 must execute
+    batch(32,32,99,0);
+    s.one(*targets[64],0);
+    s.one(*targets[0],0); // oldest of the 64 entries was displaced
+}
+
+namespace {
+struct SameClockGpu : FakeGpu {
+    std::atomic<int64_t> ticks{0};
+    bool missing = false;
+    int64_t threadNs() override { return missing ? -1 : (ticks += 100); }
+    int64_t nowNs() override {
+        // Every pair of wall reads includes far more than our 100 us
+        // budget. Neither sleeping nor queue time consumes CPU work.
+        return FakeGpu::nowNs() + ticks*10000;
+    }
+};
+}
+
+TEST(same_skip_rejects_never_exhaust_the_table_or_consume_candidate_time) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    auto clock = std::make_unique<SameClockGpu>();
+    auto* fake = clock.get();
+    SkipRig rig(std::move(clock));
+    auto other = rig.make();
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (unsigned i=0;i<20;++i) targets.push_back(rig.make());
+    auto plain = [&](unsigned hits) {
+        auto cb = rig.job();
+        for (auto& t: targets) rig.encode(*cb,*t);
+        rig.complete(cb,hits,20-hits);
+        uint64_t stats[15]{};
+        CHECK(cb->sameStats(stats));
+        return stats[7];
+    };
+    plain(0);
+    const auto cost = plain(20);
+    sameLog.clear();
+    auto before = fake->ticks.load();
+    auto empty = rig.job(1,0);
+    rig.prog.samePipeline = 0;
+    for (unsigned i=0;i<36;++i) rig.encode(*empty,*other);
+    rig.complete(empty,0,36);
+    uint64_t v[15]{};
+    CHECK(empty->sameStats(v));
+    CHECK_EQ(v[0],36u);
+    CHECK_EQ(v[6],0u);
+    CHECK_EQ(v[7],0u);
+    CHECK_EQ(fake->ticks.load(),before);
+    auto mixed = rig.job(1,cost+100);
+    for (unsigned i=0;i<36;++i) rig.encode(*mixed,*other);
+    rig.prog.samePipeline = 1;
+    for (unsigned i=0;i<35;++i) {
+        rig.encode(*mixed,*other);
+        RenderPass load;
+        load.color0 = other.get();
+        CHECK(mixed->draw(handProgram(),load,wholeDraw(),{},{}));
+    }
+    for (auto& t : targets) rig.encode(*mixed,*t);
+    rig.complete(mixed,20,106);
+    CHECK(mixed->sameStats(v));
+    CHECK_EQ(v[0],71u);
+    CHECK_EQ(v[6],0u);
+    CHECK_EQ(v[7],cost);
+    CHECK_EQ(v[14],91u);
+    mixed->logSameSkip(sameLine);
+    CHECK(sameLog.find(" maps=2 plans=1!") != std::string::npos);
+}
+
+TEST(same_skip_shared_plan_keeps_binding_offsets_and_expired_ranges_drawn) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig s;
+    auto a=s.make(), b=s.make();
+    auto run=[&](uint64_t offset,unsigned hit) {
+        auto cb=s.job();
+        s.encode(*cb,*a);
+        Bindings vs,fs;
+        vs.buffers={{s.vertices.get(),0}};
+        fs.buffers={{},{s.constants.get(),offset}};
+        CHECK(cb->draw(s.prog,clearPass(b.get(),.25,0,0,1),wholeDraw(6),vs,fs));
+        s.complete(cb,hit,2-hit);
+    };
+    run(0,0);
+    run(0,2);
+    s.fb[256+47]=1;
+    run(256,1);
+    run(256,2);
+    run(4096-16,1);
+    run(256,1);
+}
+
+TEST(same_skip_preemption_and_a_budget_exhausted_inside_twenty_proofs) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig rig(std::make_unique<SameClockGpu>());
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (unsigned i=0; i<20; ++i) targets.push_back(rig.make());
+    auto run = [&](uint64_t budget, unsigned hits) {
+        auto cb = rig.job(1,budget);
+        for (auto& t: targets) rig.encode(*cb,*t);
+        rig.complete(cb,hits,20-hits);
+        uint64_t detail[15]{};
+        CHECK(cb->sameStats(detail));
+        CHECK_EQ(detail[14],20u);
+        CHECK_EQ(detail[13],1u);
+        if (budget) CHECK(detail[8] > 100000);
+        else CHECK_EQ(detail[8],0u); // rejected before any recording or submit meter
+        CHECK(detail[7] >= detail[10]+detail[11]+detail[12]);
+        unsigned refs = hits;
+        for (unsigned i=0;i<6;++i) refs += unsigned(detail[i]);
+        CHECK_EQ(refs,20u);
+        CHECK_EQ(detail[5],detail[6]);
+        if (budget == detail[10]+350) CHECK_EQ(detail[6],20-hits);
+        return detail[10];
+    };
+    run(100000,0);
+    uint64_t record = run(100000,20);
+    // 100 ns per meter read. One complete proof fits. Keep its IB cut
+    // even though splicing runs and the final clock read exceed the limit.
+    run(record+350,1);
+    run(100000,1); // the other 19 were really written and invalidate old keys
+    run(100000,20);
+    run(0,0);
+}
+
+TEST(same_skip_missing_thread_clock_falls_back_and_excludes_non_budget_vetoes) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    auto clock = std::make_unique<SameClockGpu>();
+    clock->missing = true;
+    SkipRig rig(std::move(clock));
+    auto t = rig.make();
+    auto cb = rig.job();
+    rig.encode(*cb,*t);
+    rig.complete(cb,0,1);
+    uint64_t detail[15]{};
+    CHECK(cb->sameStats(detail));
+    CHECK_EQ(detail[13],0u);
+    CHECK_EQ(detail[4],1u);
+    CHECK_EQ(detail[6],0u);
+    CHECK(detail[7] && detail[8] >= detail[7]);
+    CHECK(!cb->sameStats(nullptr));
+    auto off = rig.job(0);
+    CHECK(!off->sameStats(detail));
+}
+
+TEST(same_skip_twenty_private_targets_report_the_whole_submission) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig rig;
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (unsigned i=0; i<20; ++i) targets.push_back(rig.make(448));
+    const bool bench = std::getenv("SAME_TIMING") != nullptr;
+    for (unsigned n=0; n<(bench ? 101u : 2u); ++n) {
+        auto cb = rig.job();
+        for (auto& t : targets) rig.encode(*cb,*t);
+        rig.complete(cb,n ? 20 : 0,n ? 0 : 20);
+        uint64_t v[15]{};
+        CHECK(cb->sameStats(v));
+        CHECK_EQ(v[14],20u);
+        CHECK_EQ(v[4],n ? 0u : 20u);
+        CHECK_EQ(v[6],0u);
+        if (bench)
+            std::printf("same-cost %u %u %llu %llu %llu %llu %llu\n",n,unsigned(v[13]),
+                        (unsigned long long)v[7],(unsigned long long)v[8],(unsigned long long)v[10],
+                        (unsigned long long)v[11],(unsigned long long)v[12]);
+    }
+}
+
+TEST(same_skip_never_learns_an_imported_surface_or_a_shared_texture) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig s;
+    s.r.fake->addSurface(7,64,64,256,0x42475241u);
+    TextureDesc d;
+    d.format = PixelFormat::kBGRA8Unorm;
+    d.width = d.height = 64;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto surface = Texture::wrapSurface(*s.r.gpu,7,d,&s.why);
+    CHECK(surface);
+    if (!surface) return;
+    surface->buffer()->setGpuOnly(true);
+    CHECK(!surface->setSamePrivate());
+    d.compressed = true;
+    auto shared = Texture::make(*s.r.gpu,d,&s.why);
+    CHECK(shared);
+    if (!shared) return;
+    CHECK(!shared->setSamePrivate());
+    for (auto* t : {surface.get(),shared.get()}) {
+        s.one(*t,0);
+        s.one(*t,0);
+    }
+}
+
+TEST(same_skip_refuses_a_constant_push_frozen_during_recording) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    for (unsigned words : {16u,400u}) {
+        SkipRig s;
+        auto a = s.make();
+        auto& k = s.prog.fs.k;
+        k.numUboRanges = 1;
+        k.uboRanges[0] = {1,0,0,words};
+        k.constlen = words / 4;
+        Bindings vs, fs;
+        vs.buffers = {{s.vertices.get(),0}};
+        fs.buffers.resize(2);
+        fs.buffers[1] = {s.constants.get(),4};
+        for (unsigned frame : {0u,1u}) {
+            auto cb = s.job();
+            s.fb[4] = uint8_t(frame);
+            CHECK(cb->draw(s.prog,clearPass(a.get(),0,0,0,1),wholeDraw(6),vs,fs));
+            // Submit sees the same bytes, but the oversized unaligned
+            // range did not fit in the GPU copy area. Its IB holds 1.
+            s.fb[4] = 0;
+            unsigned hit = frame && words == 16;
+            s.complete(cb,hit,1-hit);
+        }
+    }
+}
+
+TEST(same_skip_preserves_the_first_head_and_quick_heads_in_a_trimmed_batch) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig s;
+    auto a = s.make(), b = s.make(), c = s.make();
+    const auto before = render::trimPassZ;
+    render::trimPassZ = true;
+    for (unsigned i=0; i<2; ++i) {
+        auto cb = s.job();
+        cb->setGmem(true);
+        cb->setGmemMinDraws(32);
+        s.encode(*cb,*a);
+        s.encode(*cb,*b);
+        s.encode(*cb,*c,i*.25);
+        s.complete(cb,i*2,3-i*2);
+    }
+    render::trimPassZ = before;
+}
+
+TEST(same_skip_never_cuts_a_stream_owned_by_a_late_packet_instrumenter) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    for (unsigned mode : {0u,1u,2u}) {
+        SkipRig s;
+        auto a = s.make();
+        s.prime(*a);
+        auto cmd = s.job();
+        // The profiler only chooses its sample after closePass(). Even
+        // on a short stream the original offsets must not be authorised.
+        cmd->setProfile(true);
+        if (mode == 0) cmd->setGlass(1,1);
+        else cmd->setPassClock(1,1,mode == 2);
+        s.encode(*cmd,*a);
+        s.complete(cmd,0,1);
+        s.one(*a,0); // do not train on a stream handed to an instrumenter
+    }
+}
+
+TEST(same_skip_waits_for_a_completed_producer) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig s(std::make_unique<FakeGpu>(true));
+    auto a = s.make();
+    auto first = s.job(), next = s.job();
+    s.encode(*first,*a);
+    s.r.fake->pause();
+    first->commit();
+    s.encode(*next,*a);
+    next->commit();
+    s.r.fake->resume();
+    first->waitUntilCompleted();
+    next->waitUntilCompleted();
+    CHECK(first->status() == CommandBuffer::kCompleted);
+    CHECK(next->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(first->sameHits(),0u);
+    CHECK_EQ(next->sameHits(),0u);
+    sameLog.clear();
+    next->logSameSkip(sameLine);
+    CHECK(has(sameLog,"invalid busy=1 budget=0 clock="));
+    CHECK_EQ(s.r.fake->stats().draws,2u);
+    s.one(*a,1);
+}
+
+TEST(same_skip_submission_failure_cancellation_and_reset_poison_device_history) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    struct Driver : FakeGpu {
+        bool refuse = false;
+        std::atomic<int> nextWait{0};
+        std::atomic<unsigned> resets{0};
+        int call(uint32_t key, void* data, size_t size) override {
+            if (key == kGetParam) {
+                auto& p = *static_cast<MsmParam*>(data);
+                if (p.param == kParamFenceRecovery) { p.value = 1; return 0; }
+                if (p.param == kParamFaults) { p.value = resets.load(); return 0; }
+            }
+            if (key == kGemSubmit && refuse) { refuse = false; return EIO; }
+            const int result = FakeGpu::call(key,data,size);
+            if (!result && key == kWaitFence) return nextWait.exchange(0);
+            return result;
+        }
+    };
+    for (const int fault : {EIO, ETIME, ECANCELED}) {
+        auto d = std::make_unique<Driver>();
+        auto* driver = d.get();
+        SkipRig s(std::move(d));
+        auto a = s.make(), b = s.make();
+        s.prime(*a);
+        auto failed = s.job();
+        s.encode(*failed,*b);
+        if (fault == EIO) driver->refuse = true;
+        else driver->nextWait = fault;
+        failed->commit();
+        failed->waitUntilCompleted();
+        CHECK(failed->status() == CommandBuffer::kError);
+        s.one(*b,0);
+        s.prime(*a); // a separate target, successfully completed before the failure
+        ++driver->resets; // e.g. recovery on a different queue
+        s.prime(*a);
+    }
+}
+
+TEST(same_skip_check_mode_executes_hits_and_poison_interrupts_sampling) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    struct Corrupt : FakeGpu {
+        const Bo* change = nullptr;
+        int call(uint32_t key, void* data, size_t size) override {
+            const int result = FakeGpu::call(key,data,size);
+            if (!result && key == kGemSubmit && change) {
+                // Model a different GPU result without exposing a CPU pointer to the engine.
+                auto* raw = static_cast<uint8_t*>(map(change->handle(),change->size()));
+                CHECK(raw);
+                if (raw) {
+                    *raw ^= 1;
+                    unmap(change->handle(),raw);
+                }
+                change = nullptr;
+            }
+            return result;
+        }
+    };
+    auto fake = std::make_unique<Corrupt>();
+    auto* driver = fake.get();
+    SkipRig s(std::move(fake));
+    auto a = s.make(), b = s.make(), c = s.make();
+    for (auto* t : {a.get(),b.get(),c.get()}) s.one(*t,0);
+    auto check = s.job(2);
+    for (auto* t : {a.get(),b.get(),c.get()}) s.encode(*check,*t);
+    driver->change = &b->buffer()->bo();
+    s.complete(check,3,3);
+    sameLog.clear();
+    check->logSameSkip(sameLine);
+    CHECK(has(sameLog,"check equal=1 differ=1 skipped=1"));
+    CHECK(has(sameLog,"gate=0/0/0/0/1/0/0/0"));
+    s.one(*c,0); // a difference invalidates even the unchecked producer
+}
+
+TEST(same_skip_rotates_across_all_twenty_and_accounts_for_every_missed_snapshot) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    struct Inspect : FakeGpu {
+        std::vector<uint32_t> reads;
+        unsigned deny = 0;
+        std::atomic<int64_t> tick{0};
+        int64_t nowNs() override { return FakeGpu::nowNs()+tick; }
+        int call(uint32_t req, void* data, size_t bytes) override {
+            if (req == kGemCpuPrep) {
+                auto* p = static_cast<MsmGemCpuPrep*>(data);
+                CHECK_EQ(p->op,5u);
+                reads.push_back(p->handle);
+                if (reads.size()==deny) return EBUSY;
+            }
+            return FakeGpu::call(req,data,bytes);
+        }
+    };
+    auto fake = std::make_unique<Inspect>();
+    auto* driver = fake.get();
+    SkipRig rig(std::move(fake));
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (unsigned i=0; i<20; ++i) targets.push_back(rig.make());
+    for (auto& t : targets) rig.one(*t,0);
+    for (unsigned n=0; n<20; ++n) {
+        driver->reads.clear();
+        driver->tick += 2000000000;
+        driver->deny = n==18 ? 1 : n==19 ? 7 : 0;
+        auto cb = rig.job(2);
+        for (auto& t : targets) rig.encode(*cb,*t);
+        rig.complete(cb,20,20);
+        sameLog.clear();
+        cb->logSameSkip(sameLine);
+        CHECK_EQ(driver->reads.size(),n==18 ? 13u : 12u);
+        if (n < 18) {
+            CHECK(has(sameLog,"check equal=6 differ=0 skipped=14"));
+            CHECK(has(sameLog,"gate=14/0/0/0/0/0/0/0"));
+            for (unsigned i=0; i<driver->reads.size(); ++i)
+                CHECK_EQ(driver->reads[i],targets[(6*n+i%6)%20]->buffer()->bo().handle());
+        } else if (n==18) CHECK(has(sameLog,"gate=13/0/0/1/0/0/0/0"));
+        else CHECK(has(sameLog,"check equal=5 differ=0 skipped=15") &&
+                   has(sameLog,"gate=14/0/0/0/0/0/1/0"));
+    }
+}
+
+TEST(same_skip_diagnostic_never_uses_a_late_snapshot_to_admit_a_hit) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig rig;
+    auto t = rig.make();
+    rig.one(*t,0);
+    auto inspect = rig.job(2);
+    auto& bo = t->buffer()->bo();
+    auto epoch = bo.sameEpoch(), generation = rig.r.gpu->sameGeneration();
+    std::vector<uint8_t> bytes;
+    auto held = rig.job();
+    rig.encode(*held,*t);
+    rig.encode(*inspect,*t);
+    CHECK_EQ(t->sameSnapshot(bytes,epoch,generation,false),Texture::Writers);
+    // Simulate the completed producer before dropWriters with a second
+    // writer still recording. An after-image may be compared, never used
+    // for deciding to skip a draw.
+    CHECK_EQ(t->sameSnapshot(bytes,epoch,generation,true),Texture::Matchable);
+    CHECK_EQ(t->sameSnapshot(bytes,epoch+1,generation,true),Texture::Epoch);
+    CHECK_EQ(t->sameSnapshot(bytes,epoch,generation+1,true),Texture::Epoch);
+    rig.complete(inspect,0,1);
+    rig.complete(held,0,1);
+    CHECK_EQ(t->sameSnapshot(bytes,epoch,generation,true),Texture::Epoch);
+}
+
+TEST(same_maps_observe_twelve_adjacent_submissions_including_the_light_ones) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    ShapeRig s;
+    auto a = s.make(), b = s.make(), c = s.make();
+    std::string log;
+    for (unsigned i = 0; i < 12; ++i) {
+        auto job = s.start();
+        if (i != 6) s.encode(*job,i == 2 ? *b : *a);
+        if (!i) s.encode(*job,*c);
+        if (i == 6) CHECK(job->clear(clearPass(b.get(),0,0,0,0)));
+        if (i == 3) s.fb[72] ^= 1; // padding outside the actual reads
+        if (i == 4) s.fb[5] ^= 1;  // inside the narrow range
+        if (i == 5) s.vb[1] ^= 1;  // after encoding
+        const auto row = s.finish(job);
+        log += row;
+        if (!i) CHECK(has(row,"C=1/4096 D=1/4096"));
+        if (i == 1) CHECK(has(row,"A=1/4096"));
+        if (i == 2) CHECK(has(row,"B=1/4096"));
+        if (i == 3) {
+            CHECK(has(row,"k=w n=1 px=4096 A=0/0 B=0/0 C=0/0 D=1/4096"));
+            CHECK(has(row,"k=n n=1 px=4096 A=1/4096"));
+            CHECK(has(row,"bytes=1 at=fs1+72"));
+        }
+        if (i == 4) CHECK(has(row,"bytes=1 at=fs1+5:0>"));
+        if (i == 5) CHECK(has(row,"bytes=1 at=vb0+1"));
+        if (i == 6) CHECK(has(row,"n=0 px=0"));
+        if (i == 11) CHECK(has(row,"same: end win=1 frames=12") && has(row,"bad=0!"));
+    }
+    CHECK(s.frame(*a).empty());
+    CHECK_EQ(s.r.fake->stats().draws,13u);
+    CHECK_EQ(s.r.fake->stats().faults,0u);
+}
+
+TEST(same_maps_keep_geometry_words_when_the_four_offsets_need_more_than_one_line) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    ShapeRig s;
+    auto a = s.make();
+    float u = 1.314159f, v = -25371.654f;
+    std::memcpy(s.fb,&u,4);
+    s.frame(*a);
+    std::memcpy(s.fb,&v,4);
+    const auto row = s.frame(*a);
+    CHECK(has(row,"bytes=4 at=fs1+0,fs1+1,fs1+2,fs1+3!"));
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(has(row,("same: values win=1 f=1 k=n p=0 at=fs1+"+std::to_string(i)+":1.314").c_str()));
+}
+
+TEST(same_maps_do_not_reuse_a_mip_or_a_slice_or_incomplete_windows) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    for (bool mip : {true,false}) {
+        ShapeRig s;
+        TextureDesc desc;
+        desc.type = mip ? TextureType::k2D : TextureType::k2DArray;
+        desc.width = desc.height = mip ? 128 : 64;
+        desc.depth = mip ? 1 : 2;
+        desc.mipLevels = mip ? 2 : 1;
+        desc.format = PixelFormat::kRGBA16Float;
+        desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto owner = Texture::make(*s.r.gpu,desc,&s.why);
+        CHECK(owner);
+        auto view = Texture::view(owner,desc.format,TextureType::k2D,mip ? 1 : 0,1,mip ? 0 : 1,1,&s.why);
+        CHECK(view);
+        if (!view) continue;
+        view->buffer()->setGpuOnly(true);
+        CHECK(!view->setSamePrivate());
+        CHECK(has(s.frame(*view),"U=1/4096"));
+        auto gap = s.r.queue->commandBuffer();
+        CHECK(gap->clear(clearPass(view.get(),0,0,0,0)));
+        gap->commit();
+        gap->waitUntilCompleted();
+        for (int i = 1; i < 12; ++i) {
+            const auto row = s.frame(*view);
+            CHECK(has(row,"U=1/4096"));
+            if (i == 11) CHECK(has(row,"bad=1!"));
+        }
+    }
+}
+
+TEST(same_maps_reject_changed_inputs_aliases_and_intervening_writers) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    enum Why { Vertex, Constant, Specialization, Clear, CPU, GPU, View, Alias, Writer, Multi, Joined, Mask, Private, NoPlan, End };
+    for (int i = 0; i < End; ++i) {
+        ShapeRig s;
+        auto a = s.make();
+        CHECK(has(s.frame(*a),"D=1/4096"));
+        if (i == GPU) {
+            auto q = CommandQueue::make(*s.r.gpu,&s.why);
+            auto other = q->commandBuffer(); // not sampled
+            CHECK(other->clear(clearPass(a.get(),0,0,1,1)));
+            other->commit();
+            other->waitUntilCompleted();
+            CHECK(other->status() == CommandBuffer::kCompleted);
+        }
+        if (i == CPU) {
+            auto* ptr = static_cast<uint8_t*>(a->buffer()->contents());
+            CHECK(ptr);
+            ptr[0] ^= 1;
+        }
+        if (i == View) {
+            auto v = Texture::view(a,a->format(),TextureType::k2D,0,1,0,1,&s.why);
+            CHECK(v);
+        }
+        if (i == Alias) a->excludeSame();
+        if (i == Private) s.vertices->setGpuOnly(true);
+        if (i == Specialization) s.f.key += "-different";
+        if (i == Mask) s.prog.blend.writeMask = 13;
+        if (i == NoPlan) s.prog.sameVs = nullptr;
+        auto job = s.start();
+        s.encode(*job,*a,i == Clear ? .75 : .25);
+        if (i == Joined) {
+            RenderPass pass;
+            pass.color0 = a.get();
+            CHECK(job->draw(handProgram(),pass,wholeDraw(),{},{}));
+        }
+        if (i == Writer) s.vertices->bo().addWriter();
+        if (i == Vertex) s.vb[2] ^= 1;
+        if (i == Constant) s.fb[17] ^= 1;
+        if (i == Multi) CHECK(job->clear(clearPass(a.get(),0,0,1,1)));
+        auto row = s.finish(job);
+        if (i == Writer) s.vertices->bo().dropWriter();
+        CHECK(has(row,"A=0/0 B=0/0 C=0/0"));
+        CHECK(!has(row,"A=1/") && !has(row,"B=1/") && !has(row,"C=1/"));
+        if (i <= Clear || i == Mask) CHECK(has(row,"D=1/4096"));
+        else CHECK(has(row,"U=1/4096"));
+        CHECK_EQ(s.r.fake->stats().faults,0u);
+    }
+}
+
 // (dropCovered) vertices in a buffer the application may write until its commit: what stands there at the submit counts. The
 // load can go only on a complete overwrite. A smaller draw or GPU write keeps it.
+// The fake executes every 2D packet but no shader. Compare the original
+// bytes inside the hole and a reference full clear everywhere else. This
+// catches even a one-pixel gap on any side independently of the counters.
+TEST(clear_around_has_no_missing_border_pixels) {
+    for (bool comp : {false, true}) for (bool half : {false, true}) {
+        Rig r;
+        constexpr unsigned w = 448, h = 448;
+        TextureDesc desc;
+        desc.width = w;
+        desc.height = h;
+        desc.format = half ? PixelFormat::kRGBA16Float : PixelFormat::kBGRA8Unorm;
+        desc.compressed = comp;
+        desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        std::string why;
+        auto dst = Texture::make(*r.gpu, desc, &why);
+        auto aux = Texture::make(*r.gpu, desc, &why);
+        CHECK(dst && aux);
+        const unsigned bpp = half ? 8 : 4;
+        const size_t pitch = dst->level(0).pitch;
+        const auto bytes = [&] { return r.fake->memory(dst->gpuAddress(), h*pitch); };
+        auto vertices = newBuffer(*r.gpu, 4096, &why);
+        float* v = static_cast<float*>(vertices->contents());
+        Bindings vs;
+        vs.buffers = {{vertices.get(), 0}};
+        RenderPass pass = clearPass(dst.get(), 1, .5, .25, 1);
+        pass.more[0].texture = aux.get();
+        pass.more[0].load = LoadAction::kLoad;
+        pass.more[0].store = StoreAction::kStore;
+        auto trial = [&](bool on, unsigned which) {
+            auto cb = r.queue->commandBuffer();
+            cb->setCover(true);
+            cb->setCoverPart(true);
+            cb->setGmem(false);
+            cb->setClearAround(on);
+            auto d = wholeDraw(6,w,h);
+            coverQuad(v);
+            if (which == 2) d.scissor = {1,2,420,424};
+            if (which == 3) d.scissor = {0,0,w-1,h};
+            if (which == 4) d.scissor = {0,0,w-1,h-1};
+            if (which == 5) d.scissor = {0,1,w-1,h-2};
+            if (which == 6) d.scissor = {0,0,20,20};
+            if (which == 7) {
+                d.primitive = Primitive::kTriangleStrip;
+                d.vertexCount = 4;
+                std::memcpy(v+12,v+20,16);
+            }
+            CHECK(cb->draw(coverProgram(), pass, d, vs, {}));
+            if (which == 0 || which == 1 || which == 7) {
+                // The encoder saw a full-screen quad. The application
+                // shrinks it before commit. Half edges must err inwards.
+                float phase = which == 1 ? .5f : 0;
+                for (unsigned i = 0; i < d.vertexCount; ++i) {
+                    auto* x = v + 4*i;
+                    x[0] = ((x[0] > 0 ? 417 : 31) + phase)*2/w-1;
+                    x[1] = 1-((x[1] > 0 ? 31 : 416) + phase)*2/h;
+                }
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            return cb->clearAroundStats();
+        };
+        const auto old = r.fake->stats();
+        trial(false,0);
+        const auto reference = bytes();
+        const auto waits = r.fake->stats().waitsForIdle - old.waitsForIdle;
+        const auto idle = r.fake->memory(aux->gpuAddress(), h*pitch);
+        CHECK_EQ(reference.size(), h*pitch);
+        for (unsigned which = 0; which < 9; ++which) {
+            auto seed = r.queue->commandBuffer();
+            seed->setGmem(false);
+            CHECK(seed->clear(clearPass(dst.get(),0,0,0,0)));
+            seed->commit();
+            seed->waitUntilCompleted();
+            const auto before = bytes();
+            const auto prev = r.fake->stats();
+            auto a = trial(true,which);
+            const auto after = bytes();
+            const auto cur = r.fake->stats();
+            const bool hit = which != 6 && a6xx::kChipId == 0x06050002u;
+            unsigned l = 0, t = 0, b = h, z = w;
+            if (which < 2 || which == 7) {
+                t = l = which == 1 ? 32 : 31; z = 417; b = 416;
+            } else if (which == 2) {
+                l=1; t=2; z=421; b=426;
+            } else if (which >= 3 && which <= 5) {
+                z--; if (which >= 4) b--; if (which == 5) t++;
+            }
+            if (comp) {
+                if (l) l = l > 16 ? 32 : 16;
+                if (t) t = t > 16 ? 32 : 16;
+                if (z < w) z = z >= 432 ? 432 : 416;
+                if (b < h) b = b >= 432 ? 432 : b == 426 ? 424 : 416;
+            }
+            const unsigned untouched = hit ? (z-l)*(b-t) : 0;
+            const unsigned fills = hit ? unsigned(t>0)+(l>0)+(z<w)+(b<h) : 1u;
+            CHECK_EQ(a.asked, w*h);
+            CHECK_EQ(a.cleared, w*h - untouched);
+            CHECK_EQ(a.accepted, unsigned(hit));
+            CHECK_EQ(a.empty, unsigned(fills==0));
+            CHECK_EQ(cur.fills-prev.fills, fills);
+            CHECK_EQ(cur.waitsForIdle-prev.waitsForIdle, waits-unsigned(!fills));
+            CHECK_EQ(cur.faults, 0u);
+            CHECK(r.fake->memory(aux->gpuAddress(), h*pitch) == idle);
+            unsigned bad = 0;
+            for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+                const bool skip = hit && x >= l && x < z && y >= t && y < b;
+                const size_t off = y*pitch + x*bpp;
+                bad += std::memcmp(&after[off], &(skip ? before : reference)[off], bpp) != 0;
+            }
+            CHECK_EQ(bad, 0u);
+        }
+    }
+}
+
+TEST(clear_around_rebases_the_direct_arm_and_leaves_tiles_alone) {
+    for (bool tile : {false,true}) for (bool child : {false,true}) {
+        Rig r;
+        auto dst = target(r);
+        auto cb = r.queue->commandBuffer();
+        auto enc = child ? r.queue->commandBuffer() : cb;
+        cb->setClearAround(true);
+        enc->setClearAround(true);
+        enc->setGmem(true);
+        enc->setGmemMinDraws(tile ? 1 : 32);
+        std::string why;
+        auto data = newBuffer(*r.gpu,4096,&why);
+        auto* v = static_cast<float*>(data->contents());
+        coverQuad(v);
+        std::memcpy(v+12,v+20,16);
+        auto idx = newBuffer(*r.gpu,4096,&why);
+        const uint16_t six[] = {0,1,2,2,1,3};
+        std::memcpy(idx->contents(),six,sizeof six);
+        Bindings vs;
+        vs.buffers = {{data.get(),0}};
+        auto d = wholeDraw(6);
+        d.indexBuffer = idx.get();
+        auto pass = clearPass(dst.get(),1,0,1,1);
+        CHECK(enc->draw(coverProgram(),pass,d,vs,{}));
+        if (child) CHECK(cb->append(*enc));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults,0u);
+        const bool hit = !tile && a6xx::kChipId == 0x06050002u;
+        CHECK_EQ(cb->clearAroundStats().empty,unsigned(hit));
+        CHECK_EQ(cb->counts().gmemPasses,unsigned(tile));
+        CHECK_EQ(r.fake->stats().fills,unsigned(!tile && !hit));
+    }
+}
+
+TEST(clear_around_rejects_unsafe_first_draws) {
+    enum Reason { Blend, Mask, Kill, NotRGBA, Odd, Pending, Clip, Depth, Tiny, Alias, AuxClear, AuxAlias, Store, Count };
+    for (int i = 0; i < Count; ++i) {
+        Rig r;
+        auto t = target(r), a = target(r);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(false);
+        cb->setClearAround(true);
+        auto pass = clearPass(t.get(),1,0,0,1);
+        Draw d = wholeDraw(6);
+        auto p = coverProgram();
+        std::string why;
+        auto data = newBuffer(*r.gpu, 4096, &why);
+        auto* v = static_cast<float*>(data->contents());
+        coverQuad(v);
+        Bindings vs, fs;
+        vs.buffers = {{data.get(),0}};
+        switch (i) {
+        case Blend: p.blend.enabled = true; p.blend.dstRgb = 1; break;
+        case Mask: p.blend.writeMask = 13; break;
+        case Kill: p.fs.hasKill = true; break;
+        case NotRGBA: p.fs.cover.rgba = 0; break;
+        case Odd: v[12] = -.4f; break;
+        case Pending: data->bo().addWriter(); break;
+        case Clip: v[2] = -.1f; break;
+        case Depth: d.depth.compare = 1; break;
+        case Tiny: coverQuad(v,-.2f,-.2f); break;
+        case Alias: fs.textures = {t.get()}; break;
+        case AuxClear: pass.more[0].texture = a.get(); pass.more[0].load = LoadAction::kClear; break;
+        case AuxAlias: pass.more[0].texture = t.get(); break;
+        case Store: pass.store = StoreAction::kDontCare; break;
+        }
+        CHECK(cb->draw(p,pass,d,vs,fs));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto& s = cb->clearAroundStats();
+        CHECK_EQ(s.accepted, 0u);
+        CHECK_EQ(s.cleared, 64u*64u);
+        CHECK_EQ(r.fake->stats().fills, 1u + (i == AuxClear));
+        if (i == Pending) data->bo().dropWriter();
+    }
+}
+
 TEST(cover_reads_a_buffers_vertices_as_it_is_submitted) {
     enum Case { whole, grown, shrunk, written, off };
     for (Case c : {whole, grown, shrunk, written, off}) for (bool tile : {false, true}) for (bool dual : {false, true}) {

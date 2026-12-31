@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
@@ -257,6 +258,18 @@ public:
     // For a newly made private target, before handing it to a caller. A
     // successful preparation permanently removes the BO's CPU mapping.
     bool prepareRename();
+    // Called by the factory before exposing an independent private RT.
+    // Observational only: no change to the mapping, storage or rename policy.
+    bool setSamePrivate();
+    bool samePrivate() const;
+    // Check mode only. Caller holds the single recorded writer and has
+    // established successful completion of the preceding/current fence.
+    // Copy the entire FDL allocation including UBWC flags and row padding.
+    // Result indexes the check-only gate histogram, never the reuse decision.
+    enum Snapshot { Limit, Size, Mapping, Prep, Epoch, Writers, Finish, Reserved, Matchable };
+    Snapshot sameSnapshot(std::vector<uint8_t>& out, uint64_t epoch,
+                          uint64_t generation, bool completed) const;
+    void excludeSame() const { buffer_->bo().excludeSame(); }
     // Factory provenance is diagnostic only. No tag can make a BO eligible.
     void maskOrigin(const char* why) { maskOrigin_ = why; }
     const char* maskExclusion() const;
@@ -348,8 +361,9 @@ public:
     const std::shared_ptr<Buffer>& buffer() const { return buffer_; }
     uint64_t gpuAddress() const { return buffer_->gpuAddress() + offset_; }
     void* contents() const {                                          // the rows, write-combined (nullptr for a surface the driver maps nowhere, or a compressed texture)
+        if (ubwc_) return nullptr;
         auto* rows = static_cast<uint8_t*>(buffer_->contents());
-        return rows && !ubwc_ ? rows + offset_ : nullptr;
+        return rows ? rows + offset_ : nullptr;
     }
     // TextureDesc::compressed: its flag buffer (the compression's metadata) in the GPU's memory, that buffer's pitch and
     // layer size in bytes, and its blocks across and down as log2 (fdl_layout's)

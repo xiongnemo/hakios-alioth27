@@ -24,5 +24,6 @@ struct CoverGeometry {
     uint32_t stride = 0;
     double width = 0, height = 0;
     uint32_t clip[4] = {};
+    bool strip = false;
 };
 }

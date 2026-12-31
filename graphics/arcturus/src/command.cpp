@@ -1,5 +1,6 @@
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/input_probe.hpp"
+#include "arcturus-engine/same_map.hpp"
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/texture.hpp"
 
@@ -947,6 +948,378 @@ void CommandBuffer::logPassClock(void (*emit)(const char*)) const {
     emit(line);
 }
 
+
+void CommandBuffer::setSameSkip(unsigned mode, uint64_t budgetNs) {
+    // Enrolling halfway through a command buffer loses its earlier
+    // writers. Profile and perf stamps may already be present.
+    if (counts_.draws || counts_.clears || counts_.dispatches || counts_.copies || counts_.passes ||
+        status() != kNotEnqueued || mode > 2 || a6xx::kChipId != 0x06050002u) return;
+    if (!mode) {
+        if (same_ && same_->mode) same_.reset();
+        return;
+    }
+    if (same_) return;
+    same_ = std::make_shared<samemap::Job>();
+    same_->mode = mode;
+    if (mode == 2) queue_.gpu().checkReadback();
+    same_->budget = budgetNs;
+}
+unsigned CommandBuffer::sameHits() const {
+    return same_ && same_->mode ? same_->stats.hit : 0;
+}
+
+bool CommandBuffer::sameStats(uint64_t out[15]) const {
+    if (!out || !same_ || !same_->mode) return false;
+    const auto& s = same_->stats;
+    for (unsigned i=0; i<6; ++i) out[i] = s.invalid[i];
+    out[6] = s.budgetOnly;
+    out[7] = s.ns;
+    out[8] = s.wall;
+    out[9] = s.busy;
+    out[10] = s.record;
+    out[11] = s.pack;
+    out[12] = s.lookup;
+    out[13] = !s.fallback;
+    out[14] = s.seen;
+    return true;
+}
+
+// IB entries name runs in the *original* packed stream. Never move a
+// relocation or drop a profile stamp, submission fence or shared head.
+// A cut may cross the kernel's size split, but never a PM4 packet.
+void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) {
+    using namespace samemap;
+    auto& j = *same_;
+    auto& s = j.stats;
+    if (j.candidates.empty()) return;
+    auto& gpu = queue_.gpu();
+    auto& clock = gpu.transport();
+    Meter meter{clock,s};
+    const bool check = j.mode == 2;
+    auto over = [&](uint64_t n) { return !check && s.ns + n >= j.budget; };
+    auto& pool = queue_.sameCache_;
+    // Reuse the already deduplicated writer list. A hash eviction may
+    // leave several entries for a BO, so count those as well as repeated
+    // writes in a single entry. Never time each render/blit writer.
+    if (uses_.size() > 2048) j.overflow = true;
+    else for (const auto& use : uses_) {
+        if (!use.write) continue;
+        j.write(use.bo);
+        if (use.repeated) j.write(use.bo);
+        if (j.overflow) break;
+    }
+    const bool allowed = !glass_ && !passClock_ && !j.append && !j.overflow &&
+        runs.size()+j.candidates.size() <= Gpu::kMaxSubmitCmds;
+    const bool expired = over(0);
+    if (allowed && !expired && !pool) {
+        // At most 4 * 64 * 2048 bytes of cached packed keys per process.
+        if (Cache::active.fetch_add(1) < 4) pool = std::make_shared<Cache>();
+        else --Cache::active;
+    }
+    const bool feasible = allowed && !expired && pool && gpu.samePoll();
+    if (feasible) j.done = std::make_shared<std::atomic<int>>(0);
+    const auto generation = gpu.sameGeneration();
+    size_t previous = 0;
+    Mappings maps;
+    s.plans = unsigned(j.plans.size());
+    // Collect only indices during the decision. Rotate over actual hits,
+    // independent of cold misses and pass order in the rest of the frame.
+    struct Sample { Candidate* c; uint64_t epoch; } samples[32];
+    bool exhausted = expired && allowed;
+    uint64_t begin = meter.used();
+    for (auto& c : j.candidates) {
+        if (!feasible || exhausted) { s.refuse(exhausted); continue; }
+        if (over(begin)) { s.refuse(true); exhausted = true; continue; }
+        if (c.why || c.begin < previous || c.end <= c.begin || c.end > stream_.size()) {
+            ++s.invalid[0]; begin=meter.used(); continue;
+        }
+        previous = c.end;
+        if (c.headEnd) {
+            const auto& w = stream_.words();
+            size_t at=c.begin;
+            const auto limit=std::min(c.headEnd,c.begin+1024);
+            c.begin=c.end;
+            while (at<limit) {
+                const auto h=pm4::decode(w[at]);
+                if (h.kind==pm4::Header::kBad || at+1+h.count>c.headEnd) break;
+                if (h.kind==pm4::Header::kRegisters && h.reg==a6xx::REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL) {
+                    c.begin=at;
+                    break;
+                }
+                at+=1+h.count;
+            }
+            if (c.begin>=c.end) { ++s.invalid[0]; begin=meter.used(); continue; }
+        }
+        auto t = c.target.lock();
+        if (!t || !t->samePrivate()) { ++s.invalid[2]; begin=meter.used(); continue; }
+        auto& bo = t->buffer()->bo();
+        // One target, one write. Includes unsubmitted writers on any
+        // queue. Device epochs also advance on blits, compute, CPU writes
+        // and jobs that never enrolled in this optimisation.
+        if (j.writerCount(&bo)!=1) { ++s.invalid[3]; begin=meter.used(); continue; }
+        const uint64_t epoch = bo.sameEpoch(), id = bo.instance();
+        Saved* row = nullptr;
+        for (auto& r : pool->rows) if (r.id == id) { row = &r; break; }
+        // Count only a *matching* producer already submitted on this
+        // queue. A held but unsubmitted writer has no such epoch. Neither
+        // can authorize an omission until its completion was successful.
+        const unsigned writers = bo.writers();
+        const bool live = row && row->epoch==epoch && row->generation==generation && row->target.lock()==t;
+        const int done = live && row->done ? row->done->load() : -1;
+        const bool pending = done==0;
+        if (writers != 1 && !(writers == 2 && pending)) { ++s.invalid[3]; begin=meter.used(); continue; }
+        const auto packStart = meter.used();
+        bool equal=false;
+        if (!c.pack(maps,live ? &row->key : nullptr,equal)) { ++s.invalid[1]; begin=meter.used(); continue; }
+        const auto packed = meter.used();
+        s.pack += packed-packStart;
+        if (!row) {
+            row = &pool->rows[pool->next++ % 64];
+            ++s.invalid[4];
+        } else if (!live) {
+            ++s.invalid[2];
+        } else if (done != 1 || bo.writers()!=1 || !t->samePrivate()) {
+            if (pending && equal) ++s.busy;
+            ++s.invalid[3];
+        } else if (!equal) {
+            ++s.invalid[4];
+        } else {
+            ++s.hit;
+            s.pixels += c.area;
+            c.omit = !check;
+            if (check) samples[s.hit-1] = {&c,epoch};
+        }
+        // Even a hit counts as a declared producer for hazard tracking.
+        // It is reusable only after successful completion, never just on
+        // command recording. Failed submissions poison the device epoch.
+        *row = {id,epoch+1,generation,c.target,j.done,std::move(c.state)};
+        const auto end = meter.used();
+        s.lookup += (packStart-begin)+(end-packed);
+        exhausted = over(end);
+        begin = end;
+    }
+    s.maps = maps.used;
+    if (check && s.hit) {
+        static constexpr unsigned quota = 6;
+        j.checks.reserve(quota);
+        const unsigned first = pool->cursor % s.hit;
+        for (unsigned i=0; i<s.hit; ++i) {
+            if (j.checks.size() == quota) {
+                s.gate[Texture::Limit] += s.hit-i;
+                break;
+            }
+            const auto& v = samples[(first+i)%s.hit];
+            auto t = v.c->target.lock();
+            if (!t) { ++s.gate[Texture::Epoch]; continue; }
+            Check sample{t,v.epoch+1,generation,{}};
+            auto reason = t->sameSnapshot(sample.raw,v.epoch,generation,false);
+            if (reason == Texture::Matchable) j.checks.push_back(std::move(sample));
+            else ++s.gate[reason];
+        }
+        pool->cursor = (first + quota) % s.hit;
+    }
+    if (!check && s.hit) {
+        std::vector<std::pair<uint32_t,uint32_t>> kept;
+        kept.reserve(runs.size()+s.hit);
+        for (auto [bytes,len] : runs) {
+            size_t pos = bytes/4, end = pos+len;
+            for (const auto& c : j.candidates) {
+                if (!c.omit || c.end <= pos || c.begin >= end) continue;
+                if (pos < c.begin) kept.emplace_back(4*pos,c.begin-pos);
+                pos = c.end;
+            }
+            if (pos < end) kept.emplace_back(4*pos,end-pos);
+        }
+        // Budget limits new proofs. Finish splicing the bounded prefix
+        // even if the last successful proof exhausted the budget. Only a
+        // safety veto can take away an already proven omission.
+        if (kept.empty() || generation != gpu.sameGeneration()) {
+            s.invalid[5] += s.hit;
+            s.hit = 0;
+            s.pixels = 0;
+        } else {
+            runs.swap(kept);
+            for (auto& c : j.candidates)
+                if (c.omit && c.profile < profiled_.size()) profiled_[c.profile].tuneKey = 0;
+        }
+    }
+    meter.end();
+}
+
+void CommandBuffer::logSameSkip(void (*emit)(const char*)) const {
+    if (!same_ || !same_->mode || !same_->stats.seen || !emit) return;
+    struct Interval {
+        samemap::Stats total;
+        unsigned count = 0, seq = 0, wall = 0;
+        uint64_t last = 0, peak = 0;
+    };
+    static Interval stats[2];
+    static std::mutex lock;
+    char line[512], suffix[112]{}, gates[112]{};
+    {
+        std::lock_guard<std::mutex> g(lock);
+        auto& i = stats[same_->mode-1];
+        auto& s = same_->stats;
+        auto& a = i.total;
+        ++i.count;
+        a.seen+=s.seen; a.hit+=s.hit; a.pixels+=s.pixels; a.ns+=s.ns;
+        i.peak=std::max(i.peak,s.ns);
+        for (unsigned k=0;k<6;++k) a.invalid[k]+=s.invalid[k];
+        a.busy+=s.busy; a.equal+=s.equal; a.differ+=s.differ;
+        i.wall+=s.fallback;
+        a.budgetOnly+=s.budgetOnly;
+        a.record+=s.record; a.pack+=s.pack; a.lookup+=s.lookup;
+        a.maps+=s.maps; a.plans+=s.plans;
+        for (unsigned k=0;k<Texture::Matchable;++k) a.gate[k]+=s.gate[k];
+        uint64_t now = queue_.gpu().transport().nowNs();
+        if (i.last && now-i.last<1000000000ull) return;
+        if (same_->mode==2)
+            std::snprintf(suffix,sizeof suffix," check equal=%u differ=%u skipped=%u",a.equal,a.differ,a.hit-a.equal-a.differ);
+        if (same_->mode==2)
+            std::snprintf(gates,sizeof gates," gate=%u/%u/%u/%u/%u/%u/%u/%u",
+                a.gate[0],a.gate[1],a.gate[2],a.gate[3],a.gate[4],a.gate[5],a.gate[6],a.gate[7]);
+        std::snprintf(line,sizeof line,"same-skip: seen=%u hit=%u px=%llu invalid=%u/%u/%u/%u/%u/%u cpu_us=%llu max=%llu cb=%u seq=%u invalid busy=%u%s budget=%u clock=%u%s record_us=%llu read_us=%llu cmp_us=%llu maps=%u plans=%u!",
+            a.seen,a.hit,(unsigned long long)a.pixels,a.invalid[0],a.invalid[1],a.invalid[2],a.invalid[3],a.invalid[4],a.invalid[5],
+            (unsigned long long)((a.ns+999)/1000),(unsigned long long)((i.peak+999)/1000),i.count,++i.seq,a.busy,suffix,a.budgetOnly,i.wall,gates,
+            (unsigned long long)((a.record+999)/1000),(unsigned long long)((a.pack+999)/1000),
+            (unsigned long long)((a.lookup+999)/1000),a.maps,a.plans);
+        i.last=now; i.peak=i.count=i.wall=0; a={};
+    }
+    emit(line);
+}
+
+void CommandBuffer::setSameMap(unsigned nth, unsigned window, unsigned threshold) {
+    if (!nth || !window || window > 2 || same_ || counts_.draws || a6xx::kChipId != 0x06050002u) return;
+    same_ = std::make_shared<samemap::Job>();
+    same_->nth = nth;
+    same_->win = window;
+    same_->threshold = threshold;
+}
+
+void CommandBuffer::sameWrite(const Bo* bo) {
+    auto& j = *same_;
+    if (!j.mode) ++j.writes[bo]; // same_probe only, skip uses the submit list
+}
+
+void CommandBuffer::sameAppend(CommandBuffer& other) {
+    if (same_) same_->append = true;
+    other.same_.reset();
+}
+
+void CommandBuffer::sameDraw(const Program& p, const RenderPass& a, const Draw& d, const Bindings& vs,
+                                    const Bindings& fs, bool first, bool ordered, bool safe) {
+    auto& j = *same_;
+    if (j.mode) {
+        auto& s = j.stats;
+        if (!first) {
+            j.rejectLast(open_->sameIdx);
+            open_->sameIdx = ~size_t(0);
+            return;
+        }
+        ++s.seen;
+        if (!safe || !ordered || (open_->gmem && !open_->dual) || open_->smallTile ||
+            profileDraws_ || glass_ || passClock_ || !samemap::Candidate::eligible(p,a,d)) {
+            ++s.invalid[0];
+            return;
+        }
+        if (j.candidates.size() >= 32) { s.refuse(false); return; }
+        if (j.mode == 1 && s.ns >= j.budget) { s.refuse(true); return; }
+        const uint64_t start=s.ns, wall=s.wall;
+        samemap::Meter timer{queue_.gpu().transport(), s};
+        if (j.candidates.empty() && !j.candidates.capacity()) j.candidates.reserve(32);
+        open_->sameIdx = j.candidates.size();
+        auto& c = j.candidates.emplace_back();
+        c.area = uint64_t(a.color0->width()) * a.color0->height();
+        c.why = c.describe(p,a,d,vs,fs,&j.plans);
+        timer.end(true);
+        c.recordNs=s.ns-start;
+        c.recordWall=s.wall-wall;
+        if (c.why) {
+            j.rejectLast(open_->sameIdx);
+            open_->sameIdx = ~size_t(0);
+        }
+        return;
+    }
+    if (!first) {
+        if (!j.candidates.empty()) j.candidates.back().why = "multi";
+        return;
+    }
+    if (j.candidates.size() >= samemap::Passes) { j.overflow = true; return; }
+    auto& c = j.candidates.emplace_back();
+    c.ordinal = unsigned(j.candidates.size()-1);
+    c.area = uint64_t(a.color0->level(a.level).width) * a.color0->level(a.level).height;
+    c.why = !ordered ? "order" : !safe ? "state" : c.describe(p,a,d,vs,fs);
+}
+
+// Called under the submitting queue lock, after encoding and upload
+// relocation, before GPU::submit advances the target's write serial.
+void CommandBuffer::sameSubmit(size_t words) {
+    using namespace samemap;
+    auto& j = *same_;
+    auto& slot = queue_.sameWindows_[j.win-1];
+    if (!slot) slot = std::make_shared<Window>();
+    auto& w = *slot;
+    const auto serial = ++queue_.sameSerial_;
+    if (w.frames >= Frames) return;
+    if (!w.frames) {
+        if (words < j.threshold || ++w.heavy != j.nth) return;
+        // Only the selected queue owns this window in the process.
+        static std::atomic<bool> taken[2]{};
+        if (j.threshold && taken[j.win-1].exchange(true)) { w.frames = Frames; return; }
+    } else if (serial != w.expected) ++w.bad;
+    w.expected = serial+1;
+    const auto begin = queue_.gpu().transport().nowNs();
+    if (j.overflow || j.append || !error_.empty()) ++w.bad;
+    j.done = std::make_shared<std::atomic<int>>(0);
+    Tally tally[2];
+    uint64_t area = 0;
+    for (auto& c : j.candidates) {
+        area += c.area;
+        Entry now;
+        now.frame = w.frames;
+        now.done = j.done;
+        if (const char* why = j.append ? "append" : c.read(now,j.writes)) {
+            for (auto& t : tally) t.note(4,c.area,why);
+            continue;
+        }
+        for (unsigned k = 0; k < 2; ++k) classify(w,c,now,k,tally[k],j);
+        w.past.push_back(std::move(now));
+    }
+    const auto end = queue_.gpu().transport().nowNs();
+    for (unsigned k = 0; k < 2; ++k) {
+        const auto& t = tally[k];
+        char buf[196];
+        for (auto& [reason,n] : t.why) {
+            std::snprintf(buf,sizeof buf,"same: unknown win=%u f=%u k=%c why=%s n=%u!",
+                          j.win,w.frames,"wn"[k],reason.c_str(),n);
+            j.lines.emplace_back(buf);
+        }
+        std::snprintf(buf,sizeof buf,"same: frame win=%u f=%u q=@ k=%c n=%zu px=%llu",
+                      j.win,w.frames,"wn"[k],j.candidates.size(),(unsigned long long)area);
+        std::string row = buf;
+        for (unsigned i = 0; i < 5; ++i) {
+            w.totals[k][i] += t.n[i];
+            row += " " + std::string(1,"ABCDU"[i])+"="+std::to_string(t.n[i])+"/"+std::to_string(t.px[i]);
+        }
+        j.lines.push_back(row+" us="+std::to_string((end-begin)/1000)+"!");
+    }
+    j.candidates.clear();
+    if (++w.frames == Frames) {
+        j.lines.emplace_back("same: end win="+std::to_string(j.win)+" frames="+std::to_string(Frames)+
+            " w="+totals(w.totals[0])+" n="+totals(w.totals[1])+" bad="+std::to_string(w.bad)+"!");
+        w.past.clear();
+    }
+}
+
+void CommandBuffer::logSameMap(void (*emit)(const char*)) const {
+    if (!same_ || !emit || status() != kCompleted) return;
+    for (auto line : same_->lines) {
+        auto pos = line.find("q=@");
+        if (pos != std::string::npos) line.replace(pos+2,1,std::to_string(fence_));
+        emit(line.c_str());
+    }
+}
+
 void CommandBuffer::setGlass(uint32_t nth, uint32_t window, bool inputs) {
     if (!nth || !window || window > 2 || glass_ || counts_.draws || a6xx::kChipId != 0x06050002u) return;
     glass_ = std::make_unique<Glass>();
@@ -1816,6 +2189,25 @@ void CommandBuffer::finish(Status s, bool recycle) {
     for (const BoUse& u : uses_) {
         if (u.write && u.bo->host()) queue_.gpu().written(*u.bo);
     }
+    if (s != kCompleted) queue_.gpu().sameFault();
+    if (same_ && same_->mode == 2 && s == kCompleted) {
+        auto& g = queue_.gpu();
+        samemap::Meter timer{g.transport(), same_->stats};
+        samemap::BytesOf now;
+        for (auto& v : same_->checks) {
+            auto reason = v.texture->sameSnapshot(now,v.epoch,v.generation,true);
+            if (reason != Texture::Matchable) ++same_->stats.gate[reason];
+            else if (v.raw == now) ++same_->stats.equal;
+            else { ++same_->stats.differ; g.sameFault(); }
+        }
+        same_->checks.clear();
+        timer.end();
+    }
+    if (same_ && same_->mode == 2 && s != kCompleted) {
+        same_->stats.gate[Texture::Finish] += unsigned(same_->checks.size());
+        same_->checks.clear();
+    }
+    if (same_ && same_->done) same_->done->store(s == kCompleted ? 1 : -1);
     if (recycle) dropWriters();
     writersHeld_ = false;   // (not recycled: the GPU may write yet, and they stay counted for good)
     status_ = s;
@@ -2106,7 +2498,7 @@ void dumpStream(const std::vector<BoUse>& uses, uint64_t at, const uint32_t* w, 
     const auto host = [&](uint64_t a, uint64_t words) -> const uint32_t* {
         for (const BoUse& u : uses) {
             const uint64_t base = u.bo->gpuAddress();
-            if (u.bo->cpu() != nullptr && a >= base && a + 4 * words <= base + u.bo->size()) return reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(u.bo->cpu()) + (a - base));
+            if (a >= base && a + 4 * words <= base + u.bo->size() && u.bo->cpuAddress()) return reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(u.bo->cpu()) + (a - base));
         }
         return nullptr;
     };
@@ -2177,6 +2569,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     cb->closePass(true);   // the last pass's tail
     cb->dropCovered();
+    if (!cb->frames_.empty()) cb->clearAroundFirstDraw();
     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();
@@ -2227,6 +2620,9 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
     if (cost) cost->at[C::QueueLock] = gpu_.transport().nowNs();
+    if (cb->same_ && cb->same_->mode) cb->skipSubmit(runs);
+    else if (cb->same_) cb->sameSubmit(w.size());
+    else if (sameSerial_) ++sameSerial_;
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;

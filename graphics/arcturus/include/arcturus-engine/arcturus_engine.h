@@ -312,6 +312,8 @@ void arcturus_engine_texture_free(arcturus_engine_texture *texture);
  * pass leaves undefined in it (a pass in tiles that does not store it) is not loaded by the next (Buffer::setGpuOnly) */
 /* Unpublished standalone private textures ONLY. Successful preparation
  * relinquishes the CPU mapping permanently, including for views. */
+void arcturus_engine_texture_same_private(arcturus_engine_texture *texture);
+void arcturus_engine_texture_same_exclude(arcturus_engine_texture *texture);
 bool arcturus_engine_texture_prepare_rename(arcturus_engine_texture *texture);
 void arcturus_engine_texture_mask_origin(arcturus_engine_texture *texture, bool heap, bool priv, bool remapped, bool usage);
 void arcturus_engine_texture_exclude_rename(arcturus_engine_texture *texture);
@@ -816,6 +818,12 @@ bool arcturus_engine_cb_split_result(arcturus_engine_cb *cb, struct arcturus_spl
 /* tiled rendering (render::Options::gmem) for CB's passes from now on, on by default; and of what CB holds, the passes
  * drawn in GMEM and their tiles, and pass I's tiles as profiled (0: in sysmem, -1 past them) */
 void arcturus_engine_cb_set_gmem(arcturus_engine_cb *cb, int on);
+typedef struct {
+    uint64_t passes, asked, cleared, accepted, empty;
+    uint64_t route, state, shader, alias, source, busy, shape, cost, moved;
+} arcturus_clear_around;
+void arcturus_engine_cb_set_clear_around(arcturus_engine_cb *cb, int on);
+arcturus_clear_around arcturus_engine_cb_clear_around(arcturus_engine_cb *cb);
 void arcturus_engine_cb_set_small_tile(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_small_tile_limits(arcturus_engine_cb *cb, unsigned tiles, unsigned draws);
 unsigned arcturus_engine_cb_small_tiles(arcturus_engine_cb *cb);
@@ -879,6 +887,18 @@ void arcturus_engine_cb_log_passes(arcturus_engine_cb *cb, unsigned min_us, unsi
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_pass_clock(arcturus_engine_cb *cb, unsigned nth, unsigned window, int detail);
 void arcturus_engine_cb_log_pass_clock(arcturus_engine_cb *cb, void (*emit)(const char *));
+void arcturus_engine_same_probe(int on);
+void arcturus_engine_cb_set_same_probe(arcturus_engine_cb *cb, unsigned nth, unsigned window);
+void arcturus_engine_cb_log_same(arcturus_engine_cb *cb, void (*emit)(const char*));
+/* Set before recording. 0 disables, 1 reuses an exact match, 2 draws and compares.
+ * Results are read on completion. */
+void arcturus_engine_cb_set_same_skip(arcturus_engine_cb *cb, unsigned mode);
+void arcturus_engine_cb_set_same_limit(arcturus_engine_cb *cb, unsigned mode, unsigned usec);
+unsigned arcturus_engine_cb_same_hits(arcturus_engine_cb *cb);
+/* Completed ArcFetch trial: six refusals, budget subset, CPU and wall ns, busy,
+ * record/pack/lookup ns, thread clock available, number of passes seen. */
+int arcturus_engine_cb_same_stats(arcturus_engine_cb *cb, uint64_t out[15]);
+void arcturus_engine_cb_log_same_skip(arcturus_engine_cb *cb, void (*emit)(const char *));
 void arcturus_engine_cb_set_input_probe(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_set_glass(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_log_glass(arcturus_engine_cb *cb, void (*emit)(const char *));

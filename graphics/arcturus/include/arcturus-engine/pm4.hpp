@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <algorithm>
 #include <vector>
 
 namespace arcturus::engine::pm4 {
@@ -120,6 +121,14 @@ public:
     void replaceAddress(size_t at, uint64_t address) {
         words_[at] = uint32_t(address);
         words_[at + 1] = uint32_t(address >> 32);
+    }
+    // A reserved packet sequence can be rewritten in place only when the
+    // entire original still matches. No offsets or enclosing sizes change.
+    bool rewrite(size_t at, const Stream& original, const std::vector<uint32_t>& replacement) {
+        if (original.size() != replacement.size() || at > size() || size() - at < original.size() ||
+            !std::equal(original.words().begin(), original.words().end(), words_.begin() + at)) return false;
+        std::copy(replacement.begin(), replacement.end(), words_.begin() + at);
+        return true;
     }
     void omitPackets(const std::vector<Packet>& packets) {
         for (const Packet& p : packets) words_[p.at] = type7(kNop, p.count);
