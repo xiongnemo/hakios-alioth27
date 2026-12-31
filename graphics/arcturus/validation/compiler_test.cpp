@@ -3595,6 +3595,9 @@ TEST(vertex_input_types_reach_the_link_and_survive_a_disk_cache_roundtrip) {
     CHECK(utime(file.c_str(), &oldTime) == 0);
     auto cached = compileStageCached(bc, len);
     CHECK(cached && cached->floatVertexAttributes == 3);
+    CHECK(first && !first->inputLanes.empty());
+    CHECK(cached && first && first->inputLanes.size() == cached->inputLanes.size() &&
+          !std::memcmp(first->inputLanes.data(), cached->inputLanes.data(), first->inputLanes.size()*sizeof(InputLane)));
     // A stage written before the vertex input word existed must miss under the exact same name.
     CHECK(st.st_size > 4 && truncate(file.c_str(), st.st_size - 4) == 0);
     CHECK(compileStageCached(bc, len) == nullptr);

@@ -483,6 +483,7 @@ hm_now_us(void)
 static uint64_t hm_cost_epoch, hm_cost_next;
 static bool hm_frame_map;
 static unsigned hm_glass, hm_pass_time, hm_pass_parts;
+static bool hm_input_probe;
 
 struct hm_sg_cb {
 	uint64_t caller;
@@ -4709,11 +4710,14 @@ hm_device_policy(uint32_t chip)
 		hm_sg_arm(hm_sg_epoch(chip, name, args));
 		hm_cost_epoch = hm_trace_epoch(chip, name, args, "gpu_cost_at");
 		if (hm_cost_epoch && chip == 0x06050002u && !strcmp(name, "backboardd")) {
-			hm_glass = hm_passlog_number("metal_glass=", 0, 65535);
+			const char *probe = NULL;
+			size_t len = 0;
+			hm_input_probe = hm_device_option(args, "metal_input_probe", &probe, &len) && probe && len == 1 && *probe == '1';
+			hm_glass = hm_passlog_number("metal_glass=", hm_input_probe ? 1 : 0, 65535);
 			hm_pass_time = hm_glass ? 0 : hm_passlog_number("metal_pass_time=", 0, 65535);
 			hm_pass_parts = hm_passlog_number("metal_pass_parts=", 0, 1);
 			if (hm_pass_time) hm_print("pT: armed nth=%u min=28000 parts=%u!\n", hm_pass_time, hm_pass_parts);
-			if (hm_glass) hm_print("glD: armed nth=%u min=28000\n", hm_glass);
+			if (hm_glass) hm_print("%s: armed nth=%u min=28000\n", hm_input_probe ? "inp" : "glD", hm_glass);
 		}
 		hm_frame_map = hm_cost_epoch && hm_metal_opt_in(chip, name, args, "metal_frame_map");
 		if (hm_cost_epoch) hm_cost_next = hm_cost_second(hm_cost_epoch, hm_trace_epoch(chip, name, args, "gpu_cost_next"));
@@ -9725,7 +9729,8 @@ hm_touch_lat_on(void)
 		if (hm_cost_epoch && !hm_cover_probe) {
 			unsigned window = hm_cost_window(hm_cost_epoch, hm_cost_next, hm_now_us());
 			if (window && hm_pass_time) arcturus_engine_cb_set_pass_clock(_cb, hm_pass_time, window, hm_pass_parts);
-			if (window && hm_glass) arcturus_engine_cb_set_glass(_cb, hm_glass, window);
+			if (window && hm_glass && hm_input_probe) arcturus_engine_cb_set_input_probe(_cb, hm_glass, window);
+			else if (window && hm_glass) arcturus_engine_cb_set_glass(_cb, hm_glass, window);
 			if (window && hm_cost_next && hm_frame_map) arcturus_engine_cb_enable_window_cost(_cb, window);
 			else if (window) arcturus_engine_cb_enable_submit_cost(_cb);
 		}

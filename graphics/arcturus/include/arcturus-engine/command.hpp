@@ -34,6 +34,7 @@ namespace arcturus::engine {
 
 class CommandQueue;
 class Texture;
+namespace input_probe { struct Sample; }
 
 // GPU-written ICBs retain one real index stream for their lifetime.
 // Only CPU state can name or replace an allocation used by CP_DRAW.
@@ -425,7 +426,7 @@ public:
     void logPassClock(void (*emit)(const char*)) const;
     // One isolated-draw sample in each armed four-second window. Record
     // offsets, instrument only at submit, after routing and late culling.
-    void setGlass(uint32_t nth, uint32_t window);
+    void setGlass(uint32_t nth, uint32_t window, bool inputs = false);
     void logGlass(void (*emit)(const char*)) const;
     // The pass log lists programs without adding per-draw idle waits.
     // Start before recording, read after successful completion.
@@ -629,6 +630,7 @@ private:
             std::string key;
             size_t at = 0, alt = 0;
             uint32_t pass = 0, index = 0, tiles = 0, slot = 0;
+            std::shared_ptr<input_probe::Sample> sample;
             bool maySkip = false;
             uint64_t clip = 0;
         };
@@ -643,6 +645,9 @@ private:
         std::vector<Replay> replays;
         std::shared_ptr<Buffer> stamps;
         uint32_t nth = 0, window = 0, words = 0, slots = 0;
+        bool inputs = false;
+        unsigned samples = 0;
+        uint64_t captureNs = 0, submitNs = 0;
         const char* reject = nullptr;
     };
     std::unique_ptr<Glass> glass_;
