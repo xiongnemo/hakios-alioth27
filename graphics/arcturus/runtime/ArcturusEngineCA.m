@@ -4706,8 +4706,8 @@ hm_same_mode(uint32_t chip, const char *name, const char *args)
 	size_t len = 0;
 	if (chip != 0x06050002u || !name || (strcmp(name, "backboardd") && strcmp(name, "ArcFetch"))) return 0;
 	/* On by itself in the window server since 2027-01-01, metal_same_skip=0 leaves it out. */
-	if (!hm_device_option(args, "metal_same_skip", &value, &len)) return !strcmp(name, "backboardd");
-	if (!value) return 0;
+	if (!hm_device_option(args, "metal_same_skip", &value, &len)) return 0;	/* (malformed or named twice) */
+	if (!value) return !strcmp(name, "backboardd");
 	if (len == strlen(name) && !memcmp(value, name, len)) return 1;
 	if (!strcmp(name, "backboardd") && len == sizeof("check:backboardd") - 1 && !memcmp(value, "check:backboardd", len)) return 2;
 	return 0;
