@@ -41,14 +41,14 @@ inline bool no(unsigned code) {
 
 // A side effect other than colour zero survives even a full overwrite.
 // Only a single written target is eligible, including the entire prefix.
-inline bool harmless(const Program& p, const RenderPass& pass, const Draw& d, const render::Options& opt) {
+inline bool harmless(const Program& p, const RenderPass& pass, const Draw& d, const render::Options& opt, bool firstClear = false) {
     if (!pass.color0) return no(1);
     if (pass.color0->samples() != 1 || p.samples != 1) return no(2);
     if (pass.color0->xrRounded()) return no(3);
     if (pass.level || pass.slice) return no(4);
     if (pass.depth || pass.stencil) return no(5);
     if (pass.resolve) return no(6);
-    if (pass.load == LoadAction::kClear) return no(7);
+    if (!firstClear && pass.load == LoadAction::kClear) return no(7);
     if (d.visibilityMode || d.visibility) return no(8);
     if (d.indirect) return no(9);
     if (d.patchInputs || p.patch) return no(11);
@@ -106,17 +106,18 @@ inline bool small(float x) {
 }
 
 inline bool describe(const Program& p, const RenderPass& pass, const Draw& d, const Bindings& vs,
-                     const std::vector<BoUse>& uses, bool late, CoverGeometry* g) {
+                     const std::vector<BoUse>& uses, bool late, CoverGeometry* g, bool allowStrip = false) {
     const auto& v = d.viewport;
     auto c = p.vs.cover;
     if (late && !c.kind) return no(48);
-    if (late && d.primitive != Primitive::kTriangle) return no(49);
-    if (late && d.vertexCount < 6) return no(57);
+    const bool strip = allowStrip && late && d.primitive == Primitive::kTriangleStrip && d.vertexCount == 4;
+    if (late && !strip && d.primitive != Primitive::kTriangle) return no(49);
+    if (late && !strip && d.vertexCount < 6) return no(57);
     if (late && d.cullMode) return no(50);
     if (late && d.instanceCount != 1) return no(51);
     // (late, only whether it is over the whole pass is asked: more triangles after the first two take nothing away from that)
-    if (!c.kind || !pass.color0 || pass.level || pass.slice || p.patch || d.primitive != Primitive::kTriangle ||
-        (late ? d.vertexCount < 6 : d.vertexCount != 6) || d.instanceCount != 1 ||
+    if (!c.kind || !pass.color0 || pass.level || pass.slice || p.patch || (!strip && d.primitive != Primitive::kTriangle) ||
+        (!strip && (late ? d.vertexCount < 6 : d.vertexCount != 6)) || d.instanceCount != 1 ||
         d.vertexStart > 0xffff || d.baseInstance || d.cullMode || d.depthClipMode || d.indirect || (d.indexBuffer && !late) ||
         p.vs.clipMask || p.vs.cullMask || p.vs.writesLayer || p.vs.writesViewport || p.vs.k.numSsbos ||
         c.input >= kMaxVertexAttributes || v.x != 0 || v.y != 0 || v.znear != 0 || v.zfar != 1 ||
@@ -140,14 +141,15 @@ inline bool describe(const Program& p, const RenderPass& pass, const Draw& d, co
         const Buffer* ib = d.indexBuffer;
         const unsigned size = d.indexType == 0 ? 2 : 4;
         if (d.indexType > 1 || ib->gpuOnly() || !ib->contents() || d.indexOffset % size || d.indexOffset > ib->length() ||
-            6 * size > ib->length() - d.indexOffset) return no(58);
+            (strip ? 4 : 6) * size > ib->length() - d.indexOffset) return no(58);
         g->indices = ib;
         g->indicesAt = d.indexOffset;
         g->indexSize = size;
         g->baseVertex = d.baseVertex;
         // (which vertices: measure's to check against the buffer's length)
         if (!source(d, vs, uses, slot, offset, 16, late, &g->vertices, &g->verticesAt)) return no(61);
-    } else if (!source(d, vs, uses, slot, uint64_t(d.vertexStart) * stride + offset, 5 * stride + 16, late, &g->vertices, &g->verticesAt)) return late ? no(61) : false;
+    } else if (!source(d, vs, uses, slot, uint64_t(d.vertexStart) * stride + offset, (strip ? 3 : 5) * stride + 16, late, &g->vertices, &g->verticesAt)) return late ? no(61) : false;
+    g->strip = strip;
     g->stride = stride;
     g->width = v.width;
     g->height = v.height;
@@ -233,7 +235,7 @@ inline Rect measure(const CoverGeometry& v, Footprint* out = nullptr) {
     if (v.indices) {
         const uint8_t* at = static_cast<const uint8_t*>(v.indices->contents()) + v.indicesAt;
         const uint64_t room = v.vertices->length() - v.verticesAt;   // (16 or more: describe)
-        for (unsigned j = 0; j < 6; j++) {
+        for (unsigned j = 0; j < (v.strip ? 4u : 6u); j++) {
             uint16_t half = 0;
             uint32_t index = 0;
             if (v.indexSize == 2) std::memcpy(&half, at + 2 * j, 2), index = half;
@@ -243,6 +245,11 @@ inline Rect measure(const CoverGeometry& v, Footprint* out = nullptr) {
             if (which < 0 || uint64_t(which) > (room - 16) / stride) return fails(43);
             vertex[j] = uint64_t(which);
         }
+    }
+    if (v.strip) { // 012, 213. Expand only after checking the four indices.
+        vertex[5] = vertex[3];
+        vertex[4] = vertex[1];
+        vertex[3] = vertex[2];
     }
     for (unsigned j = 0; j < 6; j++) std::memcpy(corners[j].raw, start + vertex[j] * stride, 16);
     for (unsigned j = 0; j < 6; j++) {

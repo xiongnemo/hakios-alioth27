@@ -1080,6 +1080,30 @@ ArcFetch's `rc.fill-fixed-tile` checks the original single-tile path.
 per-pixel seam checks on shared and compressed textures. See the
 [fixture and expected counts](runtime/validation/arc-fetch/README.md#two-and-three-tile-rows).
 
+### Clearing the border of an opaque quad
+
+On A650, `metal_clear_around=NAME` opts one process in, `=1` opts all in.
+The default is off. A direct Clear + Store (including the selected
+direct arm of a dual recording) may clear up to four rectangles if the
+first draw overwrites at least 30% of the target. Only single-sample
+RGBA8/BGRA8 unorm and RGBA16Float colour 0 at level and slice zero
+qualify. Other bound colours must be idle with no clear or resolve.
+A parked/merged pass, the 3D clear, fetching, blending, clipping in Z,
+discard, tests or a possible target alias keep the ordinary clear.
+
+At submit the engine rereads the actual four strip vertices or six
+triangle vertices and any indices and transformation. It requires two
+triangles sharing an exact diagonal, no pending writer, and clips the
+interior to the scissor. The inset protects sample centres. UBWC fills
+meet on block boundaries. Any remaining fill keeps the original flush,
+poll, invalidate and idle wait. Complete coverage removes that sequence
+with the fill. The pass start and end remain intact.
+
+Use `rc.fill-around` in `runtime/validation/arc-fetch` for the two
+pixel checks. Keep `clear-around:` for counts per sampled submission.
+`asked` and `cleared` are colour-zero pixel counts, charging refused
+routes in full. `hit` includes the `empty` subset with no fill.
+
 ### Small direct-render clears
 
 On A650, `metal_small_clear=backboardd` (default off, `=0` off, `=1`

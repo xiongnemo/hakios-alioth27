@@ -12239,6 +12239,201 @@ TEST(cover_rejects_unchanged_including_all_draw_groups_and_tables) {
 
 // (dropCovered) vertices in a buffer the application may write until its commit: what stands there at the submit counts. The
 // load can go only on a complete overwrite. A smaller draw or GPU write keeps it.
+// The fake executes every 2D packet but no shader. Compare the original
+// bytes inside the hole and a reference full clear everywhere else. This
+// catches even a one-pixel gap on any side independently of the counters.
+TEST(clear_around_has_no_missing_border_pixels) {
+    for (bool comp : {false, true}) for (bool half : {false, true}) {
+        Rig r;
+        constexpr unsigned w = 448, h = 448;
+        TextureDesc desc;
+        desc.width = w;
+        desc.height = h;
+        desc.format = half ? PixelFormat::kRGBA16Float : PixelFormat::kBGRA8Unorm;
+        desc.compressed = comp;
+        desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        std::string why;
+        auto dst = Texture::make(*r.gpu, desc, &why);
+        auto aux = Texture::make(*r.gpu, desc, &why);
+        CHECK(dst && aux);
+        const unsigned bpp = half ? 8 : 4;
+        const size_t pitch = dst->level(0).pitch;
+        const auto bytes = [&] { return r.fake->memory(dst->gpuAddress(), h*pitch); };
+        auto vertices = newBuffer(*r.gpu, 4096, &why);
+        float* v = static_cast<float*>(vertices->contents());
+        Bindings vs;
+        vs.buffers = {{vertices.get(), 0}};
+        RenderPass pass = clearPass(dst.get(), 1, .5, .25, 1);
+        pass.more[0].texture = aux.get();
+        pass.more[0].load = LoadAction::kLoad;
+        pass.more[0].store = StoreAction::kStore;
+        auto trial = [&](bool on, unsigned which) {
+            auto cb = r.queue->commandBuffer();
+            cb->setCover(true);
+            cb->setCoverPart(true);
+            cb->setGmem(false);
+            cb->setClearAround(on);
+            auto d = wholeDraw(6,w,h);
+            coverQuad(v);
+            if (which == 2) d.scissor = {1,2,420,424};
+            if (which == 3) d.scissor = {0,0,w-1,h};
+            if (which == 4) d.scissor = {0,0,w-1,h-1};
+            if (which == 5) d.scissor = {0,1,w-1,h-2};
+            if (which == 6) d.scissor = {0,0,20,20};
+            if (which == 7) {
+                d.primitive = Primitive::kTriangleStrip;
+                d.vertexCount = 4;
+                std::memcpy(v+12,v+20,16);
+            }
+            CHECK(cb->draw(coverProgram(), pass, d, vs, {}));
+            if (which == 0 || which == 1 || which == 7) {
+                // The encoder saw a full-screen quad. The application
+                // shrinks it before commit. Half edges must err inwards.
+                float phase = which == 1 ? .5f : 0;
+                for (unsigned i = 0; i < d.vertexCount; ++i) {
+                    auto* x = v + 4*i;
+                    x[0] = ((x[0] > 0 ? 417 : 31) + phase)*2/w-1;
+                    x[1] = 1-((x[1] > 0 ? 31 : 416) + phase)*2/h;
+                }
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            return cb->clearAroundStats();
+        };
+        const auto old = r.fake->stats();
+        trial(false,0);
+        const auto reference = bytes();
+        const auto waits = r.fake->stats().waitsForIdle - old.waitsForIdle;
+        const auto idle = r.fake->memory(aux->gpuAddress(), h*pitch);
+        CHECK_EQ(reference.size(), h*pitch);
+        for (unsigned which = 0; which < 9; ++which) {
+            auto seed = r.queue->commandBuffer();
+            seed->setGmem(false);
+            CHECK(seed->clear(clearPass(dst.get(),0,0,0,0)));
+            seed->commit();
+            seed->waitUntilCompleted();
+            const auto before = bytes();
+            const auto prev = r.fake->stats();
+            auto a = trial(true,which);
+            const auto after = bytes();
+            const auto cur = r.fake->stats();
+            const bool hit = which != 6 && a6xx::kChipId == 0x06050002u;
+            unsigned l = 0, t = 0, b = h, z = w;
+            if (which < 2 || which == 7) {
+                t = l = which == 1 ? 32 : 31; z = 417; b = 416;
+            } else if (which == 2) {
+                l=1; t=2; z=421; b=426;
+            } else if (which >= 3 && which <= 5) {
+                z--; if (which >= 4) b--; if (which == 5) t++;
+            }
+            if (comp) {
+                if (l) l = l > 16 ? 32 : 16;
+                if (t) t = t > 16 ? 32 : 16;
+                if (z < w) z = z >= 432 ? 432 : 416;
+                if (b < h) b = b >= 432 ? 432 : b == 426 ? 424 : 416;
+            }
+            const unsigned untouched = hit ? (z-l)*(b-t) : 0;
+            const unsigned fills = hit ? unsigned(t>0)+(l>0)+(z<w)+(b<h) : 1u;
+            CHECK_EQ(a.asked, w*h);
+            CHECK_EQ(a.cleared, w*h - untouched);
+            CHECK_EQ(a.accepted, unsigned(hit));
+            CHECK_EQ(a.empty, unsigned(fills==0));
+            CHECK_EQ(cur.fills-prev.fills, fills);
+            CHECK_EQ(cur.waitsForIdle-prev.waitsForIdle, waits-unsigned(!fills));
+            CHECK_EQ(cur.faults, 0u);
+            CHECK(r.fake->memory(aux->gpuAddress(), h*pitch) == idle);
+            unsigned bad = 0;
+            for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+                const bool skip = hit && x >= l && x < z && y >= t && y < b;
+                const size_t off = y*pitch + x*bpp;
+                bad += std::memcmp(&after[off], &(skip ? before : reference)[off], bpp) != 0;
+            }
+            CHECK_EQ(bad, 0u);
+        }
+    }
+}
+
+TEST(clear_around_rebases_the_direct_arm_and_leaves_tiles_alone) {
+    for (bool tile : {false,true}) for (bool child : {false,true}) {
+        Rig r;
+        auto dst = target(r);
+        auto cb = r.queue->commandBuffer();
+        auto enc = child ? r.queue->commandBuffer() : cb;
+        cb->setClearAround(true);
+        enc->setClearAround(true);
+        enc->setGmem(true);
+        enc->setGmemMinDraws(tile ? 1 : 32);
+        std::string why;
+        auto data = newBuffer(*r.gpu,4096,&why);
+        auto* v = static_cast<float*>(data->contents());
+        coverQuad(v);
+        std::memcpy(v+12,v+20,16);
+        auto idx = newBuffer(*r.gpu,4096,&why);
+        const uint16_t six[] = {0,1,2,2,1,3};
+        std::memcpy(idx->contents(),six,sizeof six);
+        Bindings vs;
+        vs.buffers = {{data.get(),0}};
+        auto d = wholeDraw(6);
+        d.indexBuffer = idx.get();
+        auto pass = clearPass(dst.get(),1,0,1,1);
+        CHECK(enc->draw(coverProgram(),pass,d,vs,{}));
+        if (child) CHECK(cb->append(*enc));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults,0u);
+        const bool hit = !tile && a6xx::kChipId == 0x06050002u;
+        CHECK_EQ(cb->clearAroundStats().empty,unsigned(hit));
+        CHECK_EQ(cb->counts().gmemPasses,unsigned(tile));
+        CHECK_EQ(r.fake->stats().fills,unsigned(!tile && !hit));
+    }
+}
+
+TEST(clear_around_rejects_unsafe_first_draws) {
+    enum Reason { Blend, Mask, Kill, NotRGBA, Odd, Pending, Clip, Depth, Tiny, Alias, AuxClear, AuxAlias, Store, Count };
+    for (int i = 0; i < Count; ++i) {
+        Rig r;
+        auto t = target(r), a = target(r);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(false);
+        cb->setClearAround(true);
+        auto pass = clearPass(t.get(),1,0,0,1);
+        Draw d = wholeDraw(6);
+        auto p = coverProgram();
+        std::string why;
+        auto data = newBuffer(*r.gpu, 4096, &why);
+        auto* v = static_cast<float*>(data->contents());
+        coverQuad(v);
+        Bindings vs, fs;
+        vs.buffers = {{data.get(),0}};
+        switch (i) {
+        case Blend: p.blend.enabled = true; p.blend.dstRgb = 1; break;
+        case Mask: p.blend.writeMask = 13; break;
+        case Kill: p.fs.hasKill = true; break;
+        case NotRGBA: p.fs.cover.rgba = 0; break;
+        case Odd: v[12] = -.4f; break;
+        case Pending: data->bo().addWriter(); break;
+        case Clip: v[2] = -.1f; break;
+        case Depth: d.depth.compare = 1; break;
+        case Tiny: coverQuad(v,-.2f,-.2f); break;
+        case Alias: fs.textures = {t.get()}; break;
+        case AuxClear: pass.more[0].texture = a.get(); pass.more[0].load = LoadAction::kClear; break;
+        case AuxAlias: pass.more[0].texture = t.get(); break;
+        case Store: pass.store = StoreAction::kDontCare; break;
+        }
+        CHECK(cb->draw(p,pass,d,vs,fs));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto& s = cb->clearAroundStats();
+        CHECK_EQ(s.accepted, 0u);
+        CHECK_EQ(s.cleared, 64u*64u);
+        CHECK_EQ(r.fake->stats().fills, 1u + (i == AuxClear));
+        if (i == Pending) data->bo().dropWriter();
+    }
+}
+
 TEST(cover_reads_a_buffers_vertices_as_it_is_submitted) {
     enum Case { whole, grown, shrunk, written, off };
     for (Case c : {whole, grown, shrunk, written, off}) for (bool tile : {false, true}) for (bool dual : {false, true}) {

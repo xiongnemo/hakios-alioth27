@@ -454,6 +454,40 @@ the actual route, clock stability and repeated paired rounds before
 interpreting a difference. Passing verifies this workload only. The
 compiler may promote half or execute both arms of a branch.
 
+## Clearing around the first draw
+
+`rc.fill-around` runs `--fill around` once per process on A650. The first
+process uses `metal_clear_around=0`, the second `metal_clear_around=ArcFetch`.
+Both force sysmem and disable the other small-pass experiments. Include
+ArcFetch in `metal_procs` and `keep_words`. The two commands in that file
+also work individually. An explicit `=1` selects the same enabled check.
+
+Each process checks shared linear and private UBWC textures in BGRA8Unorm
+and RGBA16Float. Each of the four layouts gets four 448×448 passes with
+a 386×385 rectangle and a fifth pass covering a 256×320 texture. The
+integer rectangle starts at (31,31). The half-pixel case moves both axes
+by +0.5 and checks pixel centres using the top-left rule. The blend adds
+all four source and destination channels. The kill discards alternate
+pixels in a checkerboard. Clear and draw colours differ across cases.
+The CPU compares every channel of every pixel, including the border.
+Private targets are copied to a staging buffer in a separate submission.
+
+Require 20 `around on=` rows with `bad=0` and a final
+`PASS done fill v=around` for each process. That covers 3,538,944 pixels
+per process. With the switch off both diagnostic counters stay zero.
+With it on, check the following per-command-buffer results.
+
+| Case | Accepted passes (`hits`) | Pixels cleared (`filled`) |
+|---|---:|---:|
+| opaque | 1 | at least 52,094 and less than 200,704 |
+| blend, kill | 0 | 200,704 |
+| half | 0 or 1 | 200,704 on fallback, otherwise a conservative border |
+| whole | 1 | 0 |
+
+Expect 8–12 accepted passes in the enabled process. A full fallback for
+the integer opaque rectangle fails the test even when the pixels agree.
+This is a correctness check. Use the fixed variants for timing.
+
 ## Fixed cost of small passes
 
 Use `rc.fill-fixed` with ArcFetch in `metal_procs` and `keep_words`. It

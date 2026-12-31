@@ -436,6 +436,12 @@ public:
     std::vector<DrawTime> drawTimes() const;
     // render::Options::gmem for this buffer's draws besides each draw's own (both must allow it): the C API's switch
     void setGmem(bool on) { gmem_ = on; }
+    struct ClearAroundStats {
+        uint64_t passes = 0, asked = 0, cleared = 0, accepted = 0, empty = 0;
+        uint64_t route = 0, state = 0, shader = 0, alias = 0, source = 0, busy = 0, shape = 0, cost = 0, moved = 0;
+    };
+    void setClearAround(bool on) { clearAround_ = on; }
+    const ClearAroundStats& clearAroundStats() const { return aroundStats_; }
     void setSmallTile(bool on) { smallTile_ = on; }
     void setSmallTileLimits(unsigned tiles, unsigned draws) {
         smallTileMax_ = tiles >= 1 && tiles <= 3 ? tiles : 1;
@@ -714,6 +720,17 @@ private:
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
     bool gmemBinning_ = false;
+    struct FrameClear {
+        CoverGeometry from;
+        size_t at = 0;
+        bool direct = false;
+        unsigned block = 0;
+        pm4::Stream original;
+    };
+    bool clearAround_ = false;
+    ClearAroundStats aroundStats_;
+    std::vector<FrameClear> frames_;
+    void clearAroundFirstDraw();
     bool smallTile_ = false;
     unsigned smallTileMax_ = 1, smallDrawMax_ = 1;
     // A small colour job left the CCU in GMEM mode. Its table
@@ -841,6 +858,7 @@ public:
 private:
     // the pass draws are joining (render.cpp: draw), closed by its tail before anything else is recorded or it is submitted
     struct OpenPass {
+        size_t clearFrame = ~size_t(0);
         RenderPass pass;
         render::Options options;
         uint64_t table;   // the GPU address of the pass's table: a piece (below), kept by the command buffer

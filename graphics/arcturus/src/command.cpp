@@ -2177,6 +2177,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     cb->closePass(true);   // the last pass's tail
     cb->dropCovered();
+    if (!cb->frames_.empty()) cb->clearAroundFirstDraw();
     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();

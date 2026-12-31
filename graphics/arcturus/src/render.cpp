@@ -2579,7 +2579,7 @@ static bool smallColor(const RenderPass& p, const Options& o, unsigned edge = 44
 }
 
 static bool encodeHead(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why,
-                       const Options& o, uint32_t skipClears, bool trimZ) {
+                       const Options& o, uint32_t skipClears, bool trimZ, pm4::Stream* separateClear = nullptr) {
     if (!checkTarget(pass, why)) {
         return false;
     }
@@ -2589,7 +2589,7 @@ static bool encodeHead(pm4::Stream& stream, const RenderPass& pass, uint64_t tab
     }
     tableStart(tableCpu);
     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o, trimZ);
-    clearAll(stream, pass, clears, table, skipClears);
+    clearAll(separateClear ? *separateClear : stream, pass, clears, table, skipClears);
     zsClears(stream, pass, table, skipClears);
     return true;
 }
@@ -5170,6 +5170,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (singleExtra) dual = true;
     Piece passTable;
     pm4::Stream head, headSys;
+    std::optional<FrameClear> frame;
+    uint64_t ClearAroundStats::*deny = nullptr;
     bool seedQuick = false, trimZ = false, solidHead = false;
     bool seedNoCcu = false;
     pm4::Stream& body = drawBody_;
@@ -5217,8 +5219,39 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             tileHead.ccuCntl = false;
             if (sameCcu) tileHead.batchQuick = true;
         }
-        if ((!solidHead && !render::encodeHead(head, pass, passTable.gpuAddress(), passTable.contents(), &why, tileHead, gmemClears_, trimZ)) ||
-            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts))) {
+        // Only the first real draw of a direct pass. Keep the clear out
+        // of register deduplication: the exact packets will be checked
+        // again at submission, after the application finishes its writes.
+        if (clearAround_ && pass.color0 && pass.load == LoadAction::kClear) {
+            const bool probing = cover::probing;
+            cover::probing = true;
+            const auto fmt = pass.color0->format();
+            if (a6xx::kChipId != 0x06050002u || (gmem && !dual) || solidHead || (!dual && gmemClears_) || reload ||
+                passMerge_ || parked_ || !options.rast || options.gmemBinningStage || options.visCullUse)
+                deny = &ClearAroundStats::route;
+            else if (pass.store != StoreAction::kStore || d.depth.compare != 7 ||
+                     (fmt != PixelFormat::kBGRA8Unorm && fmt != PixelFormat::kRGBA8Unorm && fmt != PixelFormat::kRGBA16Float) ||
+                     !cover::harmless(program, pass, d, options, true))
+                deny = &ClearAroundStats::state;
+            else if (!cover::opaque(program, pass, *vsb, *fsb))
+                deny = &ClearAroundStats::shader;
+            else if (!disjointRenderBindings(pass, d, *vsb, *fsb, &merge_))
+                deny = &ClearAroundStats::alias;
+            else {
+                frame.emplace();
+                if (pass.color0->compressed()) frame->block = fmt == PixelFormat::kRGBA16Float ? 8 : 16;
+                if (d.vertexCount != (d.primitive == Primitive::kTriangleStrip ? 4u : 6u) ||
+                    !cover::describe(program, pass, d, *vsb, uses_, true, &frame->from, true)) {
+                    deny = &ClearAroundStats::source;
+                    frame.reset();
+                }
+            }
+            cover::probing = probing;
+        }
+        if ((!solidHead && !render::encodeHead(head, pass, passTable.gpuAddress(), passTable.contents(), &why, tileHead, gmemClears_, trimZ,
+                                                frame && !dual ? &frame->original : nullptr)) ||
+            (dual && !render::encodeHead(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts, 0, false,
+                                         frame ? &frame->original : nullptr))) {
             gmemClears_ = 0;
             return refuseWork(why);
         }
@@ -5466,6 +5499,25 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             appendDeduped(stream_, head, open_->regs);
         } else {
             appendStream(stream_, head);
+        }
+        if (frame || deny) {
+            auto l = pass.color0->level(pass.level);
+            ++aroundStats_.passes;
+            const uint64_t pixels = uint64_t(l.width) * l.height;
+            aroundStats_.asked += pixels;
+            aroundStats_.cleared += pixels;
+            if (deny) ++(aroundStats_.*deny);
+            else {
+                auto& dest = dual ? open_->sysStream : stream_;
+                frame->at = dest.size();
+                frame->direct = !dual;
+                if (dual) open_->clearFrame = frames_.size();
+                // Three additional TL/BR + BLIT pairs, or padding. Stream
+                // offsets, profile slots and all subsequent packets stay put.
+                frame->original.nop(14);
+                dest.appendWords(frame->original.words());
+                frames_.push_back(std::move(*frame));
+            }
         }
         open_->dual = dual;
         open_->single = single;
@@ -6319,6 +6371,18 @@ bool CommandBuffer::append(CommandBuffer& other) {
     appendStream(stream_, other.stream_);
     // A child loses its stream and resources here. Its packet offsets must
     // neither escape into a reused child nor point at the parent's prefix.
+    if (clearAround_) {
+        for (auto& frame : other.frames_) {
+            frame.at += stream_.size() - other.stream_.size();
+            frames_.push_back(std::move(frame));
+        }
+        auto& a = aroundStats_;
+        const auto& b = other.aroundStats_;
+        a.passes += b.passes; a.asked += b.asked; a.cleared += b.cleared;
+        a.route += b.route; a.state += b.state; a.shader += b.shader; a.alias += b.alias; a.source += b.source;
+    }
+    other.frames_.clear();
+    other.aroundStats_ = {};
     if (cover_) {
         const size_t base = stream_.size() - other.stream_.size();
         for (auto& late : other.late_) {
@@ -6537,6 +6601,90 @@ std::vector<pm4::Packet> CommandBuffer::hidePlates(const std::vector<Plate>& pla
     return out;
 }
 
+// A sysmem clear whose first draw is known only at submission. Work
+// exclusively on a copy until both geometry and the original packets
+// are proved. Any failure leaves the ordinary clear, including its wait.
+void CommandBuffer::clearAroundFirstDraw() {
+    using namespace a6xx;
+    auto& stats = aroundStats_;
+    const bool probing = cover::probing;
+    cover::probing = true;
+    std::vector<uint32_t> patched;
+    for (const auto& f : frames_) {
+        if (!f.direct) { ++stats.route; continue; }
+        const auto& g = f.from;
+        if (cover::unsettled(g)) { ++stats.busy; continue; }
+        cover::Footprint foot;
+        if (!cover::measure(g, &foot).known) { ++stats.shape; continue; }
+        const auto* e = foot.edge;
+        const auto* c = g.clip;
+        const uint32_t w = uint32_t(g.width), h = uint32_t(g.height);
+        // Closed pixel centres are at i+0.5. Keep at least 0.25 px
+        // inside each edge (measure bounds transform error to 1/16).
+        // Intersect the active scissor, including its last pixel.
+        const auto inset = [&](unsigned i, uint32_t size, unsigned block) {
+            uint32_t lo = uint32_t(std::max(double(c[i]), std::ceil(e[i] - .25)));
+            uint32_t hi = uint32_t(std::max(0., std::min(double(c[i+2]+1), std::floor(e[i+2] + .25))));
+            if (f.block) {
+                // Round into the draw. A narrow strip grows to at least
+                // 16 pixels. Adjacent fills never share a UBWC block.
+                if (lo) lo = (std::max(16u, lo) + block-1) / block * block;
+                if (hi < size) hi = std::min(hi, size > 16 ? size-16 : 0u) / block * block;
+            }
+            return std::make_pair(lo, hi);
+        };
+        const auto [l,r] = inset(0, w, f.block); // 8x4 FP16 or 16x4 RGBA8
+        const auto [t,b] = inset(1, h, 4);
+        const uint64_t skip = l < r && t < b ? uint64_t(r-l) * (b-t) : 0;
+        const uint64_t area = uint64_t(w) * h;
+        if (!skip || skip * 10 < area * 3) { ++stats.cost; continue; }
+
+        const auto& src = f.original.words();
+        if (skip == area) {
+            // The BLIT and its private timestamp, poll, invalidate and
+            // WFI disappear together. Never remove a pass boundary.
+            patched.assign(src.size(), 0);
+            patched[0] = pm4::type7(pm4::kNop, uint32_t(src.size()-1));
+        } else {
+            size_t tl = 0, blit = 0;
+            for (size_t i = 0; i < src.size();) {
+                const auto a = pm4::decode(src[i]);
+                if (a.kind == pm4::Header::kBad || a.count >= src.size()-i) { blit = 0; break; }
+                if (src[i] == pm4::type4(REG_A6XX_GRAS_2D_DST_TL, 2)) tl = i;
+                if (src[i] == pm4::type7(CP_BLIT, 1)) blit = i;
+                i += a.count + 1;
+            }
+            if (!tl || blit < tl+3 || blit+2+15 >= src.size() || src[blit+1] != cpBlit0(BLIT_OP_SCALE) ||
+                src[src.size()-15] != pm4::type7(pm4::kNop, 14)) { ++stats.moved; continue; }
+            patched.assign(src.begin(), src.begin()+blit+2);
+            unsigned n = 0;
+            const auto fill = [&](unsigned x, unsigned y, unsigned x1, unsigned y1) {
+                if (x >= x1 || y >= y1) return;
+                const auto a = regXY(x,y), z = regXY(x1-1,y1-1);
+                if (!n++) { patched[tl+1] = a; patched[tl+2] = z; }
+                else patched.insert(patched.end(), {src[tl], a, z, src[blit], src[blit+1]});
+            };
+            fill(0,0,w,t);
+            fill(0,b,w,h);
+            fill(0,t,l,b);
+            fill(r,t,w,b);
+            // One setup, one original flush and wait before the first
+            // draw, even if part of its edge was also painted by a fill.
+            patched.insert(patched.end(), src.begin()+blit+2, src.end()-15);
+            if (patched.size() < src.size()) {
+                patched.push_back(pm4::type7(pm4::kNop, uint32_t(src.size()-patched.size()-1)));
+                patched.resize(src.size());
+            }
+        }
+        if (!stream_.rewrite(f.at, f.original, patched)) { ++stats.moved; continue; }
+        ++stats.accepted;
+        stats.empty += skip == area;
+        stats.cleared -= skip;
+    }
+    cover::probing = probing;
+    frames_.clear();
+}
+
 void CommandBuffer::dropCovered() {
     for (size_t i = 0; cost_ && i < cost_->shapes.size(); ++i) {
         SubmitCost::Shape& s = cost_->shapes[i];
@@ -6722,6 +6870,13 @@ void CommandBuffer::closePass(bool flushCache) {
             }
         }
         open_->dual = false;
+    }
+    // A dual recording's frame lives only in the direct alternative.
+    // Rebase after the choice, never patch the tiles or a discarded arm.
+    if (!open_->gmem && open_->clearFrame < frames_.size()) {
+        auto& f = frames_[open_->clearFrame];
+        f.at += stream_.size() - open_->sysStream.size();
+        f.direct = true;
     }
     uint32_t shaderResolve = 0;
     if (open_->gmem && open_->bodies.size() != 0) {

@@ -816,6 +816,12 @@ bool arcturus_engine_cb_split_result(arcturus_engine_cb *cb, struct arcturus_spl
 /* tiled rendering (render::Options::gmem) for CB's passes from now on, on by default; and of what CB holds, the passes
  * drawn in GMEM and their tiles, and pass I's tiles as profiled (0: in sysmem, -1 past them) */
 void arcturus_engine_cb_set_gmem(arcturus_engine_cb *cb, int on);
+typedef struct {
+    uint64_t passes, asked, cleared, accepted, empty;
+    uint64_t route, state, shader, alias, source, busy, shape, cost, moved;
+} arcturus_clear_around;
+void arcturus_engine_cb_set_clear_around(arcturus_engine_cb *cb, int on);
+arcturus_clear_around arcturus_engine_cb_clear_around(arcturus_engine_cb *cb);
 void arcturus_engine_cb_set_small_tile(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_small_tile_limits(arcturus_engine_cb *cb, unsigned tiles, unsigned draws);
 unsigned arcturus_engine_cb_small_tiles(arcturus_engine_cb *cb);

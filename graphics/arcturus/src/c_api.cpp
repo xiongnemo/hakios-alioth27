@@ -1732,6 +1732,16 @@ void arcturus_engine_cb_set_gmem(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmem(on != 0);
 }
 
+void arcturus_engine_cb_set_clear_around(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setClearAround(on != 0); });
+    cb->cb->setClearAround(on != 0);
+}
+arcturus_clear_around arcturus_engine_cb_clear_around(arcturus_engine_cb* cb) {
+    syncOne(cb);
+    const auto& s = cb->cb->clearAroundStats();
+    return {s.passes, s.asked, s.cleared, s.accepted, s.empty,
+            s.route, s.state, s.shader, s.alias, s.source, s.busy, s.shape, s.cost, s.moved};
+}
 void arcturus_engine_cb_set_small_tile(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setSmallTile(on != 0); });
     cb->cb->setSmallTile(on != 0);

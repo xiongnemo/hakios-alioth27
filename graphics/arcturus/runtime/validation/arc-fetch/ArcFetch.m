@@ -220,6 +220,7 @@ static BOOL verify(const struct plan *test)
 #include "glass.h"
 #include "glass_check.h"
 #include "fixed.h"
+#include "around.h"
 #include "tiles.h"
 #include "key.h"
 
@@ -276,7 +277,8 @@ int main(int argc, char **argv)
         BOOL unordered = key && !strcmp(argv[2], "key-unordered");
         BOOL fixed = (argc == 3 || argc == 4) && !strcmp(argv[1], "--fill") &&
             (!strcmp(argv[2], "fixed") || !strcmp(argv[2], "fixed16"));
-        BOOL fill = key || fixed || (argc == 4 && strcmp(argv[1], "--fill") == 0);
+        BOOL around = (argc == 3 || argc == 4) && !strcmp(argv[1], "--fill") && !strcmp(argv[2], "around");
+        BOOL fill = key || fixed || around || (argc == 4 && strcmp(argv[1], "--fill") == 0);
         if (fill) {
             char own[256];
             if (key && argc == 3) {
@@ -287,6 +289,10 @@ int main(int argc, char **argv)
                 if (!args || strlcpy(own, args, sizeof(own)) >= sizeof(own)) return 2;
             }
             for (char *p = own; *p; ++p) if (*p == '+') *p = ' ';
+            if (around && !aroundArgs(own, sizeof(own))) {
+                report("FAIL around requires sysmem, explicit clear_around and isolated layout probe");
+                return 2;
+            }
             if (fixed && !fixedArgs(own, sizeof(own), argv[2])) {
                 report("FAIL fixed arguments or layout probe");
                 return 2;
@@ -321,6 +327,7 @@ int main(int argc, char **argv)
         if (fill && argv[2][0] == 'n') return runMixed(device, q, argv[2]);
         if (fill && !strcmp(argv[2], "glass")) return runGlass(device, q);
         if (fixed) return runFixed(device, q, argv[2]);
+        if (around) return runAround(device, q);
         if (fill) return runFill(device, q, argv[2]);
         if (order) return runOrder(device, q);
         if (winding || init) return runWinding(device, q, init, unorm);

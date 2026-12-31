@@ -3815,7 +3815,7 @@ static bool hm_gmem_prefix;
 static bool hm_merge_rename;
 static bool hm_merge_stamps;
 static bool hm_glass_fold, hm_glass_probe;
-static bool hm_small_clear, hm_small_tile;
+static bool hm_small_clear, hm_small_tile, hm_clear_around;
 static unsigned hm_small_tile_max, hm_small_draw_max;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_part, hm_cover_probe;
@@ -4829,6 +4829,8 @@ hm_device_policy(uint32_t chip)
 		const bool counted = hm_vendor_way(chip, name, args, mine, "metal_mrt_count");
 		if (counted) arcturus_engine_set_mrt_count(1);
 		if (hm_vendor_way(chip, name, args, mine, "metal_tile_quiet")) arcturus_engine_set_tile_quiet(1);
+		hm_clear_around = hm_device_process(name) && hm_a650_way(chip, name, args, mine, "metal_clear_around", false);
+		if (hm_clear_around) hm_print("clear-around: A650 direct clear at submit enabled\n");
 		hm_small_tile = hm_device_process(name) && hm_a650_way(chip, name, args, mine, "metal_small_tile", false);
 		if (hm_small_tile) {
 			hm_small_tile_max = hm_small_cap(args, mine, "metal_small_tile_max", 3);
@@ -9746,6 +9748,7 @@ hm_touch_lat_on(void)
 		const unsigned minDraws = hm_fb_path == HM_FB_GMEM ? 0u : hm_gmem_draws();
 		const BOOL binning = gmem && hm_binning_on();
 		arcturus_engine_cb_set_gmem(_cb, gmem);
+		if (hm_clear_around) arcturus_engine_cb_set_clear_around(_cb, 1);
 		if (hm_small_tile) {
 			arcturus_engine_cb_set_small_tile(_cb, 1);
 			arcturus_engine_cb_set_small_tile_limits(_cb, hm_small_tile_max, hm_small_draw_max);
@@ -9972,6 +9975,8 @@ hm_touch_lat_on(void)
 - (BOOL)arcturusMergeForcedGMEM { return hm_fb_path == HM_FB_GMEM; }
 - (NSUInteger)arcturusMergedPasses { return arcturus_engine_cb_merged_passes(_cb); }
 - (NSUInteger)arcturusSmallBlocks { return _cb ? arcturus_engine_cb_small_blocks(_cb) : 0; }
+- (unsigned long long)arcturusClearAroundPasses { return _cb ? arcturus_engine_cb_clear_around(_cb).accepted : 0; }
+- (unsigned long long)arcturusClearAroundPixels { return _cb ? arcturus_engine_cb_clear_around(_cb).cleared : 0; }
 - (NSUInteger)arcturusSmallTiles { return _cb ? arcturus_engine_cb_small_tiles(_cb) : 0; }
 - (NSUInteger)arcturusSmallClears
 {
@@ -11697,6 +11702,16 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 			unsigned long long was = __atomic_fetch_add(&total[i], n[i], __ATOMIC_RELAXED), now = was + n[i];
 			if (!was || __builtin_clzll(was) != __builtin_clzll(now))
 				hm_print("small-clear: %s=%llu\n", i ? "head" : "alone", now);
+		}
+	}
+	if (hm_clear_around) {
+		static unsigned heavy, light;
+		const arcturus_clear_around a = arcturus_engine_cb_clear_around(cb);
+		if (a.passes) {
+			const unsigned n = __atomic_add_fetch(a.passes >= 16 ? &heavy : &light, 1, __ATOMIC_RELAXED);
+			if (n <= (a.passes >= 16 ? 128u : 8u) || !(n & 255))
+				hm_print("clear-around: n=%u passes=%llu asked=%llu cleared=%llu hit=%llu empty=%llu route=%llu state=%llu shader=%llu alias=%llu source=%llu busy=%llu shape=%llu cost=%llu moved=%llu\n",
+				    n, a.passes, a.asked, a.cleared, a.accepted, a.empty, a.route, a.state, a.shader, a.alias, a.source, a.busy, a.shape, a.cost, a.moved);
 		}
 	}
 	if (hm_pass_merge) hm_merge_note(cb);
