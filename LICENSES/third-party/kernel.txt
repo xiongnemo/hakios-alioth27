@@ -1,0 +1,4002 @@
+Kernel dependencies | HakiOS on alioth
+======================================
+
+The kernel build uses the Apple sources below. The optional Wi-Fi object
+also uses Linux ath11k and FreeBSD headers. These notices cover the source
+versions in components/upstream.dts. The Apple Public Source License 2.0
+is in LICENSES/other/APSL-2.0.
+
+Apple libdispatch 1415.100.11 | Apache-2.0
+==========================================
+
+https://github.com/apple-oss-distributions/libdispatch/tree/a641558f447659d90ad002ef0ee6f0212273fbfc
+
+os/firehose_buffer_private.h, src/firehose/firehose_buffer.c,
+src/firehose/firehose_buffer_internal.h, src/firehose/firehose_inline_internal.h,
+src/firehose/firehose_internal.h, src/firehose/firehose_types.defs
+
+Copyright (c) 2015 Apple Inc. All rights reserved.
+
+@APPLE_APACHE_LICENSE_HEADER_START@
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+@APPLE_APACHE_LICENSE_HEADER_END@
+
+Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+Apple libpthread 514.100.2 | Kernel extension
+=============================================
+
+https://github.com/apple-oss-distributions/libpthread/tree/a6c70ca0e544347a0377babf748f831577ec24f9
+
+kern/kern_init.c
+
+pthread.c
+pthread
+
+Created by Matt Wright on 9/13/12.
+Copyright (c) 2012 Matt Wright. All rights reserved.
+
+kern/kern_support.c
+
+Copyright (c) 2000-2017 Apple Inc. All rights reserved.
+
+@APPLE_OSREFERENCE_LICENSE_HEADER_START@
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. The rights granted to you under the License
+may not be used to create, or enable the creation or redistribution of,
+unlawful or unlicensed copies of an Apple operating system, or to
+circumvent, violate, or enable the circumvention or violation of, any
+terms of an Apple operating system software license agreement.
+
+Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+@APPLE_OSREFERENCE_LICENSE_HEADER_END@
+Copyright (c) 1995-2005 Apple Computer, Inc. All Rights Reserved
+
+kern/kern_synch.c
+
+Copyright (c) 2000-2012 Apple Inc. All rights reserved.
+
+@APPLE_OSREFERENCE_LICENSE_HEADER_START@
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. The rights granted to you under the License
+may not be used to create, or enable the creation or redistribution of,
+unlawful or unlicensed copies of an Apple operating system, or to
+circumvent, violate, or enable the circumvention or violation of, any
+terms of an Apple operating system software license agreement.
+
+Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+@APPLE_OSREFERENCE_LICENSE_HEADER_END@
+Copyright (c) 1995-2005 Apple Computer, Inc. All Rights Reserved
+
+kern/kern_internal.h, kern/kern_trace.h
+
+Copyright (c) 2000-2003 Apple Computer, Inc. All rights reserved.
+
+@APPLE_OSREFERENCE_LICENSE_HEADER_START@
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. The rights granted to you under the License
+may not be used to create, or enable the creation or redistribution of,
+unlawful or unlicensed copies of an Apple operating system, or to
+circumvent, violate, or enable the circumvention or violation of, any
+terms of an Apple operating system software license agreement.
+
+Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+@APPLE_OSREFERENCE_LICENSE_HEADER_END@
+
+kern/synch_internal.h
+
+Copyright (c) 2000-2013 Apple Inc. All rights reserved.
+
+@APPLE_LICENSE_HEADER_START@
+
+This file contains Original Code and/or Modifications of Original Code
+as defined in and that are subject to the Apple Public Source License
+Version 2.0 (the 'License'). You may not use this file except in
+compliance with the License. Please obtain a copy of the License at
+http://www.opensource.apple.com/apsl/ and read it before using this
+file.
+
+The Original Code and all software distributed under the License are
+distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
+EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
+INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
+Please see the License for the specific language governing rights and
+limitations under the License.
+
+@APPLE_LICENSE_HEADER_END@
+
+Linux 7.0.14 | ath11k | BSD-3-Clause-Clear
+==========================================
+
+https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.0.14.tar.xz
+SHA-256 de9999b784d2293f00d39c62d8f92a08ab8a54bc4e80ffd250a0c09cb07a0f98
+Directory drivers/net/wireless/ath/ath11k/
+
+ce.c
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+
+ce.h, hal_tx.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2022, 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+
+cfr.h
+Copyright (c) 2020-2021 The Linux Foundation. All rights reserved.
+Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+
+core.c, core.h, debug.h, dp_rx.c, hal.c, hal.h, hw.h, mac.c, reg.c, wmi.c, wmi.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+
+coredump.h
+Copyright (c) 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+
+dbring.c, dbring.h
+Copyright (c) 2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+
+debugfs.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2022, 2025 Qualcomm Innovation Center, Inc. All rights reserved.
+
+debugfs_htt_stats.h, htc.c
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+
+debugfs_sta.h
+Copyright (c) 2018-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2021 Qualcomm Innovation Center, Inc. All rights reserved.
+
+dp.c, qmi.c
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+
+dp.h, mac.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2023, 2025 Qualcomm Innovation Center, Inc. All rights reserved.
+
+dp_rx.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+
+dp_tx.c
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+
+dp_tx.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021, 2023-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+
+fw.c
+Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+
+fw.h
+Copyright (c) 2022-2023, Qualcomm Innovation Center, Inc. All rights reserved.
+
+hal_desc.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2022 Qualcomm Innovation Center, Inc. All rights reserved.
+
+hal_rx.c, qmi.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+
+hal_rx.h, peer.c, peer.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+
+hal_tx.c, rx_desc.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+
+hif.h
+Copyright (c) 2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+
+htc.h, testmode.h
+Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
+
+hw.c
+Copyright (c) 2018-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+
+p2p.c, p2p.h
+Copyright (c) 2024 Qualcomm Innovation Center, Inc. All rights reserved.
+
+pcic.h
+Copyright (c) 2019-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2022, Qualcomm Innovation Center, Inc. All rights reserved.
+
+reg.h
+Copyright (c) 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+
+spectral.h
+Copyright (c) 2019-2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+
+thermal.h
+Copyright (c) 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+
+trace.h
+Copyright (c) 2019 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2022 Qualcomm Innovation Center, Inc. All rights reserved.
+
+wow.h
+Copyright (c) 2020 The Linux Foundation. All rights reserved.
+Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
+
+The Clear BSD License
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted (subject to the limitations in the disclaimer
+below) provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+ * Neither the name of the respective copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+NO EXPRESS OR IMPLIED LICENSES TO ANY PARTY'S PATENT RIGHTS ARE GRANTED BY
+THIS LICENSE. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT
+NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Linux 7.0.14 | drivers/net/wireless/ath/spectral_common.h | ISC
+===============================================================
+
+Copyright (c) 2013 Qualcomm Atheros, Inc.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+FreeBSD 15.1-RELEASE | LinuxKPI and kernel headers
+==================================================
+
+https://download.freebsd.org/releases/amd64/15.1-RELEASE/src.txz
+SHA-256 cf5762da53fd52e1eaf0f9ceee9bf58cbe314c821031d0d9ffa76823185a89e1
+Local changes are in kernel/lx/patches/.
+
+The compilation of software known as FreeBSD is distributed under the
+following terms:
+
+Copyright (c) 1992-2025 The FreeBSD Project.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+The 4.4BSD and 4.4BSD-Lite software is distributed under the following
+terms:
+
+All of the documentation and software included in the 4.4BSD and 4.4BSD-Lite
+Releases is copyrighted by The Regents of the University of California.
+
+Copyright 1979, 1980, 1983, 1986, 1988, 1989, 1991, 1992, 1993, 1994
+	The Regents of the University of California.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. All advertising materials mentioning features or use of this software
+   must display the following acknowledgement:
+This product includes software developed by the University of
+California, Berkeley and its contributors.
+4. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+The Institute of Electrical and Electronics Engineers and the American
+National Standards Committee X3, on Information Processing Systems have
+given us permission to reprint portions of their documentation.
+
+In the following statement, the phrase ``this text'' refers to portions
+of the system documentation.
+
+Portions of this text are reprinted and reproduced in electronic form in
+the second BSD Networking Software Release, from IEEE Std 1003.1-1988, IEEE
+Standard Portable Operating System Interface for Computer Environments
+(POSIX), copyright C 1988 by the Institute of Electrical and Electronics
+Engineers, Inc.  In the event of any discrepancy between these versions
+and the original IEEE Standard, the original IEEE Standard is the referee
+document.
+
+In the following statement, the phrase ``This material'' refers to portions
+of the system documentation.
+
+This material is reproduced with permission from American National
+Standards Committee X3, on Information Processing Systems.  Computer and
+Business Equipment Manufacturers Association (CBEMA), 311 First St., NW,
+Suite 500, Washington, DC 20001-2178.  The developmental work of
+Programming Language C was completed by the X3J11 Technical Committee.
+
+The views and conclusions contained in the software and documentation are
+those of the authors and should not be interpreted as representing official
+policies, either expressed or implied, of the Regents of the University
+of California.
+
+
+NOTE: The copyright of UC Berkeley's Berkeley Software Distribution ("BSD")
+source has been updated.  The copyright addendum may be found at
+ftp://ftp.cs.berkeley.edu/pub/4bsd/README.Impt.License.Change and is
+included below.
+
+July 22, 1999
+
+To All Licensees, Distributors of Any Version of BSD:
+
+As you know, certain of the Berkeley Software Distribution ("BSD") source
+code files require that further distributions of products containing all or
+portions of the software, acknowledge within their advertising materials
+that such products contain software developed by UC Berkeley and its
+contributors.
+
+Specifically, the provision reads:
+
+"     * 3. All advertising materials mentioning features or use of this software
+      *    must display the following acknowledgement:
+      *    This product includes software developed by the University of
+      *    California, Berkeley and its contributors."
+
+Effective immediately, licensees and distributors are no longer required to
+include the acknowledgement within advertising materials.  Accordingly, the
+foregoing paragraph of those BSD Unix files containing it is hereby deleted
+in its entirety.
+
+William Hoskins
+Director, Office of Technology Licensing
+University of California, Berkeley
+
+FreeBSD file notices
+====================
+
+Paths are relative to the FreeBSD source tree. The file list is based on
+the 22 compiler dependency files of a local build with these release and
+patch versions. It includes the inputs to generated interface headers.
+Attributions sharing identical terms are grouped. The terms follow each
+group of file names and credits. The compiler may omit unused definitions.
+
+FreeBSD | Shared terms 01
+------------------------------------------
+
+sys/arm64/include/_armreg.h, sys/arm64/include/armreg.h
+Copyright (c) 2013, 2014 Andrew Turner
+Copyright (c) 2015,2021 The FreeBSD Foundation
+
+Portions of this software were developed by Andrew Turner
+under sponsorship from the FreeBSD Foundation.
+
+sys/arm64/include/atomic.h
+Copyright (c) 2013 Andrew Turner <andrew@freebsd.org>
+All rights reserved.
+
+sys/arm64/include/bus_dma_impl.h
+Copyright (c) 2013 The FreeBSD Foundation
+
+This software was developed by Konstantin Belousov <kib@FreeBSD.org>
+under sponsorship from the FreeBSD Foundation.
+
+sys/arm64/include/counter.h
+Copyright (c) 2012 Konstantin Belousov <kib@FreeBSD.org>
+All rights reserved.
+
+sys/arm64/include/cpufunc.h
+Copyright (c) 2014 Andrew Turner
+All rights reserved.
+
+sys/arm64/include/elf.h
+Copyright (c) 1996-1997 John D. Polstra.
+All rights reserved.
+
+sys/arm64/include/frame.h
+Copyright (c) 2014 Andrew Turner
+Copyright (c) 2014 The FreeBSD Foundation
+All rights reserved.
+
+This software was developed by Andrew Turner under
+sponsorship from the FreeBSD Foundation.
+
+sys/arm64/include/pcpu_aux.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2019 The FreeBSD Foundation
+
+This software was developed by Konstantin Belousov <kib@FreeBSD.org>
+under sponsorship from the FreeBSD Foundation.
+
+sys/arm64/include/pte.h, sys/arm64/include/setjmp.h, sys/arm64/include/ucontext.h
+Copyright (c) 2014 Andrew Turner
+Copyright (c) 2014-2015 The FreeBSD Foundation
+All rights reserved.
+
+This software was developed by Andrew Turner under
+sponsorship from the FreeBSD Foundation.
+
+sys/arm64/include/sf_buf.h
+Copyright (c) 2003, 2005 Alan L. Cox <alc@cs.rice.edu>
+All rights reserved.
+
+sys/arm64/include/vm.h
+Copyright (c) 2009 Alan L. Cox <alc@cs.rice.edu>
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/asm/topology.h,
+sys/compat/linuxkpi/common/include/linux/memcontrol.h
+Copyright (c) 2025 The FreeBSD Foundation
+Copyright (c) 2025 Jean-Sébastien Pédron <dumbbell@FreeBSD.org>
+
+This software was developed by Jean-Sébastien Pédron under sponsorship
+from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/asm/unaligned.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2020,2023 The FreeBSD Foundation
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/asm-generic/io.h,
+sys/compat/linuxkpi/common/include/linux/mmap_lock.h,
+sys/compat/linuxkpi/common/include/linux/typecheck.h
+Copyright (c) 2022 Beckhoff Automation GmbH & Co. KG
+
+sys/compat/linuxkpi/common/include/crypto/hash.h,
+sys/compat/linuxkpi/common/include/linux/ethtool.h,
+sys/compat/linuxkpi/common/include/linux/tracepoint.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2022 Bjoern A. Zeeb
+
+sys/compat/linuxkpi/common/include/linux/atomic.h
+Copyright (c) 2017 Mark Johnston <markj@FreeBSD.org>
+
+sys/compat/linuxkpi/common/include/linux/average.h,
+sys/compat/linuxkpi/common/include/linux/cpu.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2020-2021 The FreeBSD Foundation
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/backlight.h,
+sys/compat/linuxkpi/common/include/linux/dmi.h,
+sys/compat/linuxkpi/common/include/linux/mod_devicetable.h,
+sys/compat/linuxkpi/common/include/linux/numa.h,
+sys/compat/linuxkpi/common/include/linux/pagemap.h,
+sys/compat/linuxkpi/common/include/linux/refcount.h,
+sys/compat/linuxkpi/common/include/linux/sizes.h,
+sys/compat/linuxkpi/common/include/linux/wait_bit.h
+Copyright (c) 2020 The FreeBSD Foundation
+
+This software was developed by Emmanuel Vadot under sponsorship
+from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/bitfield.h,
+sys/compat/linuxkpi/common/include/linux/pm.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2020-2024 The FreeBSD Foundation
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/cgroup.h,
+sys/compat/linuxkpi/common/include/linux/kernel_stat.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2025 Jean-Sébastien Pédron <dumbbell@FreeBSD.org>
+
+sys/compat/linuxkpi/common/include/linux/debugfs.h,
+sys/compat/linuxkpi/common/include/linux/seq_file.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2016-2018, Matthew Macy <mmacy@freebsd.org>
+
+sys/compat/linuxkpi/common/include/linux/eventfd.h,
+sys/compat/linuxkpi/common/include/linux/topology.h
+Copyright (c) 2025 The FreeBSD Foundation
+Copyright (c) 2025 Jean-Sébastien Pédron
+
+This software was developed by Jean-Sébastien Pédron under sponsorship
+from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/firmware.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2020-2021 The FreeBSD Foundation
+Copyright (c) 2022 Bjoern A. Zeeb
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/gpf.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2024 Serenity Cyber Security, LLC.
+
+sys/compat/linuxkpi/common/include/linux/highmem.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2016 Matthew Macy (mmacy@mattmacy.io)
+Copyright (c) 2017 Mellanox Technologies, Ltd.
+Copyright (c) 2021 Vladimir Kondratyev <wulf@FreeBSD.org>
+
+sys/compat/linuxkpi/common/include/linux/ieee80211.h
+Copyright (c) 2020-2026 The FreeBSD Foundation
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/ioport.h,
+sys/compat/linuxkpi/common/include/linux/limits.h,
+sys/compat/linuxkpi/common/include/linux/nodemask.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2023 Serenity Cyber Security, LLC.
+
+sys/compat/linuxkpi/common/include/linux/kconfig.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2020 The FreeBSD Foundation
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/math.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2013-2015 Mellanox Technologies, Ltd.
+Copyright (c) 2014-2015 François Tigeot
+Copyright (c) 2016 Matt Macy <mmacy@FreeBSD.org>
+Copyright (c) 2019 Johannes Lundberg <johalun@FreeBSD.org>
+Copyright (c) 2023 Serenity Cyber Security, LLC.
+
+sys/compat/linuxkpi/common/include/linux/minmax.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2015 Mellanox Technologies, Ltd.
+Copyright (c) 2014-2015 François Tigeot
+Copyright (c) 2015 Hans Petter Selasky <hselasky@FreeBSD.org>
+Copyright (c) 2016 Matt Macy <mmacy@FreeBSD.org>
+Copyright (c) 2023 Serenity Cyber Security, LLC.
+
+sys/compat/linuxkpi/common/include/linux/nl80211.h
+Copyright (c) 2020-2024 The FreeBSD Foundation
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/page-flags.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2022 Jean-Sébastien Pédron <dumbbell@FreeBSD.org>
+
+sys/compat/linuxkpi/common/include/linux/sched/mm.h
+Copyright (c) 2021 Beckhoff Automation GmbH & Co. KG
+
+sys/compat/linuxkpi/common/include/linux/shrinker.h
+Copyright (c) 2020 Emmanuel Vadot <manu@FreeBSD.org>
+
+sys/compat/linuxkpi/common/include/linux/skbuff.h
+Copyright (c) 2020-2025 The FreeBSD Foundation
+Copyright (c) 2021-2025 Bjoern A. Zeeb
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/swap.h
+Copyright (c) 2018 Intel Corporation
+
+sys/compat/linuxkpi/common/include/linux/uuid.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2021,2023 The FreeBSD Foundation
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/net/cfg80211.h
+Copyright (c) 2020-2026 The FreeBSD Foundation
+Copyright (c) 2021-2022 Bjoern A. Zeeb
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/net/mac80211.h
+Copyright (c) 2020-2026 The FreeBSD Foundation
+Copyright (c) 2020-2025 Bjoern A. Zeeb
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/net/regulatory.h
+Copyright (c) 2020-2021 The FreeBSD Foundation
+Copyright (c) 2021-2022 Bjoern A. Zeeb
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/contrib/ck/include/ck_cc.h, sys/contrib/ck/include/gcc/ck_cc.h
+Copyright 2009-2015 Samy Al Bahra.
+Copyright 2014 Paul Khuong.
+All rights reserved.
+
+sys/contrib/ck/include/ck_epoch.h
+Copyright 2011-2015 Samy Al Bahra.
+All rights reserved.
+
+sys/contrib/ck/include/ck_limits.h, sys/contrib/ck/include/ck_stdint.h
+Copyright 2010-2015 Samy Al Bahra.
+All rights reserved.
+
+sys/contrib/ck/include/ck_pr.h
+Copyright 2009-2015 Samy Al Bahra.
+Copyright 2011 David Joseph.
+All rights reserved.
+
+sys/contrib/ck/include/ck_queue.h
+Copyright 2012-2015 Samy Al Bahra.
+All rights reserved.
+
+sys/contrib/ck/include/ck_stack.h
+Copyright 2009-2015 Samy Al Bahra.
+All rights reserved.
+
+sys/contrib/ck/include/ck_stdbool.h, sys/contrib/ck/include/ck_stddef.h
+Copyright 2015 Olivier Houchard.
+All rights reserved.
+
+sys/contrib/ck/include/gcc/aarch64/ck_pr.h,
+sys/contrib/ck/include/gcc/aarch64/ck_pr_llsc.h
+Copyright 2009-2016 Samy Al Bahra.
+Copyright 2013-2016 Olivier Houchard.
+All rights reserved.
+
+sys/contrib/ck/include/gcc/ck_pr.h
+Copyright 2010 Samy Al Bahra.
+All rights reserved.
+
+sys/net/debugnet.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2019 Isilon Systems, LLC.
+Copyright (c) 2005-2014 Sandvine Incorporated
+Copyright (c) 2000 Darrell Anderson <anderson@cs.duke.edu>
+All rights reserved.
+
+sys/net/vnet.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2006-2009 University of Zagreb
+Copyright (c) 2006-2009 FreeBSD Foundation
+All rights reserved.
+
+This software was developed by the University of Zagreb and the
+FreeBSD Foundation under sponsorship by the Stichting NLnet and the
+FreeBSD Foundation.
+
+Copyright (c) 2009 Jeffrey Roberson <jeff@freebsd.org>
+Copyright (c) 2009 Robert N. M. Watson
+All rights reserved.
+
+sys/netinet/tcp_lro.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2006, Myricom Inc.
+Copyright (c) 2008, Intel Corporation.
+Copyright (c) 2016-2021 Mellanox Technologies.
+All rights reserved.
+
+sys/sys/_blockcount.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2020 The FreeBSD Foundation
+
+This software was developed by Mark Johnston under sponsorship from
+the FreeBSD Foundation.
+
+sys/sys/_bus_dma.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright 2006 John-Mark Gurney.
+All rights reserved.
+
+sys/sys/_eventhandler.h, sys/sys/eventhandler.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1999 Michael Smith <msmith@freebsd.org>
+All rights reserved.
+
+sys/sys/_pctrie.h, sys/vm/_vm_radix.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2013 EMC Corp.
+Copyright (c) 2011 Jeffrey Roberson <jeff@freebsd.org>
+Copyright (c) 2008 Mayur Shardul <mayur.shardul@gmail.com>
+All rights reserved.
+
+sys/sys/_rwlock.h, sys/sys/rwlock.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2006 John Baldwin <jhb@FreeBSD.org>
+
+sys/sys/_stdint.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2011 David E. O'Brien <obrien@FreeBSD.org>
+Copyright (c) 2001 Mike Barcroft <mike@FreeBSD.org>
+All rights reserved.
+
+sys/sys/_task.h, sys/sys/taskqueue.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2000 Doug Rabson
+All rights reserved.
+
+sys/sys/_timeval.h, sys/sys/_types.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2002 Mike Barcroft <mike@FreeBSD.org>
+All rights reserved.
+
+sys/sys/acl.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1999-2001 Robert N. M. Watson
+Copyright (c) 2008 Edward Tomasz Napierała <trasz@FreeBSD.org>
+All rights reserved.
+
+This software was developed by Robert Watson for the TrustedBSD Project.
+
+sys/sys/atomic_common.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2017 The FreeBSD Foundation
+
+This software was developed by Konstantin Belousov <kib@FreeBSD.org>
+under sponsorship from the FreeBSD Foundation.
+
+sys/sys/backlight.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2020 Emmanuel Vadot <manu@FreeBSD.org>
+
+sys/sys/buf_ring.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2007-2009 Kip Macy <kmacy@freebsd.org>
+All rights reserved.
+Copyright (c) 2024 Arm Ltd
+
+sys/sys/bufobj.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2004 Poul-Henning Kamp
+All rights reserved.
+
+sys/sys/bus.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1997,1998,2003 Doug Rabson
+All rights reserved.
+
+sys/sys/caprights.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2013 FreeBSD Foundation
+
+This software was developed by Pawel Jakub Dawidek under sponsorship from
+the FreeBSD Foundation.
+
+sys/sys/condvar.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2000 Jake Burkholder <jake@freebsd.org>.
+All rights reserved.
+
+sys/sys/counter.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2012 Gleb Smirnoff <glebius@FreeBSD.org>
+All rights reserved.
+
+sys/sys/elf32.h, sys/sys/elf64.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1996-1998 John D. Polstra.
+All rights reserved.
+
+sys/sys/elf_common.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2017, 2018 Dell EMC
+Copyright (c) 2000, 2001, 2008, 2011, David E. O'Brien
+Copyright (c) 1998 John D. Polstra.
+All rights reserved.
+
+sys/sys/elf_generic.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1998 John D. Polstra.
+All rights reserved.
+
+sys/sys/endian.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2002 Thomas Moestl <tmm@FreeBSD.org>
+All rights reserved.
+
+sys/sys/epoch.h, sys/sys/kpilite.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2018, Matthew Macy <mmacy@freebsd.org>
+
+sys/sys/event.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1999,2000,2001 Jonathan Lemon <jlemon@FreeBSD.org>
+All rights reserved.
+
+sys/sys/eventfd.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2020 Val Packett
+
+sys/sys/jail.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1999 Poul-Henning Kamp.
+Copyright (c) 2009 James Gritton.
+All rights reserved.
+
+sys/sys/kobj.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2000,2003 Doug Rabson
+All rights reserved.
+
+sys/sys/linker.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1997-2000 Doug Rabson
+All rights reserved.
+
+sys/sys/mac.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1999-2002 Robert N. M. Watson
+Copyright (c) 2001-2005 Networks Associates Technology, Inc.
+Copyright (c) 2005-2006 SPARTA, Inc.
+All rights reserved.
+
+This software was developed by Robert Watson for the TrustedBSD Project.
+
+This software was developed for the FreeBSD Project in part by Network
+Associates Laboratories, the Security Research Division of Network
+Associates, Inc. under DARPA/SPAWAR contract N66001-01-C-8035 ("CBOSS"),
+as part of the DARPA CHATS research program.
+
+This software was enhanced by SPARTA ISSO under SPAWAR contract
+N66001-04-C-6019 ("SEFOS").
+
+sys/sys/module.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1997 Doug Rabson
+All rights reserved.
+
+sys/sys/refcount.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2005 John Baldwin <jhb@FreeBSD.org>
+
+sys/sys/seqc.h
+Copyright (c) 2014 Mateusz Guzik <mjg@FreeBSD.org>
+
+sys/sys/sf_buf.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2014 Gleb Smirnoff <glebius@FreeBSD.org>
+Copyright (c) 2003-2004 Alan L. Cox <alc@cs.rice.edu>
+All rights reserved.
+
+sys/sys/sleepqueue.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2004 John Baldwin <jhb@FreeBSD.org>
+
+sys/sys/stddef.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2002 Maxime Henrion <mux@FreeBSD.org>
+All rights reserved.
+
+sys/sys/stdint.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2001 Mike Barcroft <mike@FreeBSD.org>
+All rights reserved.
+
+sys/sys/syscallsubr.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2002 Ian Dowse.  All rights reserved.
+
+sys/vm/uma_align_mask.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2023 The FreeBSD Foundation
+
+This software was developed by Olivier Certner <olce.freebsd@certner.fr>
+at Kumacom SAS under sponsorship from the FreeBSD Foundation.
+
+sys/kern/bus_if.m, sys/kern/device_if.m
+Copyright (c) 1998-2004 Doug Rabson
+All rights reserved.
+
+sys/dev/pci/pci_if.m
+Copyright (c) 1998 Doug Rabson
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 02
+------------------------------------------
+
+sys/compat/linuxkpi/common/include/asm/atomic-long.h,
+sys/compat/linuxkpi/common/include/linux/bitops.h,
+sys/compat/linuxkpi/common/include/linux/compat.h,
+sys/compat/linuxkpi/common/include/linux/gfp.h,
+sys/compat/linuxkpi/common/include/linux/mutex.h,
+sys/compat/linuxkpi/common/include/linux/printk.h,
+sys/compat/linuxkpi/common/include/linux/rwsem.h,
+sys/compat/linuxkpi/common/include/linux/spinlock.h,
+sys/compat/linuxkpi/common/include/linux/string.h,
+sys/compat/linuxkpi/common/include/linux/types.h,
+sys/compat/linuxkpi/common/include/linux/workqueue.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2017 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/asm/atomic.h,
+sys/compat/linuxkpi/common/include/linux/fs.h,
+sys/compat/linuxkpi/common/include/linux/radix-tree.h,
+sys/compat/linuxkpi/common/include/linux/sched.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2018 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/asm/atomic64.h
+Copyright (c) 2016-2017 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/asm/barrier.h,
+sys/compat/linuxkpi/common/include/linux/stdarg.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2021 Vladimir Kondratyev <wulf@FreeBSD.org>
+
+sys/compat/linuxkpi/common/include/asm/byteorder.h,
+sys/compat/linuxkpi/common/include/linux/err.h,
+sys/compat/linuxkpi/common/include/linux/errno.h,
+sys/compat/linuxkpi/common/include/linux/idr.h,
+sys/compat/linuxkpi/common/include/linux/jiffies.h,
+sys/compat/linuxkpi/common/include/linux/list.h,
+sys/compat/linuxkpi/common/include/linux/moduleparam.h,
+sys/compat/linuxkpi/common/include/linux/notifier.h,
+sys/compat/linuxkpi/common/include/linux/page.h,
+sys/compat/linuxkpi/common/include/linux/pci_ids.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2016 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/asm/pgtable.h,
+sys/compat/linuxkpi/common/include/asm/types.h,
+sys/compat/linuxkpi/common/include/asm/uaccess.h,
+sys/compat/linuxkpi/common/include/linux/completion.h,
+sys/compat/linuxkpi/common/include/linux/dma-attrs.h,
+sys/compat/linuxkpi/common/include/linux/dma-mapping.h,
+sys/compat/linuxkpi/common/include/linux/dmapool.h,
+sys/compat/linuxkpi/common/include/linux/kdev_t.h,
+sys/compat/linuxkpi/common/include/linux/kmod.h,
+sys/compat/linuxkpi/common/include/linux/kobject.h,
+sys/compat/linuxkpi/common/include/linux/lockdep.h,
+sys/compat/linuxkpi/common/include/linux/module.h,
+sys/compat/linuxkpi/common/include/linux/net.h,
+sys/compat/linuxkpi/common/include/linux/rbtree.h,
+sys/compat/linuxkpi/common/include/linux/rwlock.h,
+sys/compat/linuxkpi/common/include/linux/semaphore.h,
+sys/compat/linuxkpi/common/include/linux/sysfs.h,
+sys/compat/linuxkpi/common/include/linux/timer.h,
+sys/compat/linuxkpi/common/include/linux/vmalloc.h,
+sys/compat/linuxkpi/common/include/net/if_inet6.h,
+sys/compat/linuxkpi/common/include/net/ipv6.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013, 2014 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/asm/set_memory.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2016 Matt Macy (mmacy@nextbsd.org)
+Copyright (c) 2017 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/bitmap.h
+Copyright (c) 2013-2017 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/bottom_half.h
+Copyright (c) 2017 Hans Petter Selasky
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/build_bug.h
+Copyright (c) 2017 Mark Johnston <markj@FreeBSD.org>
+Copyright (c) 2018 Johannes Lundberg <johalun0@gmail.com>
+Copyright (c) 2021 The FreeBSD Foundation
+Copyright (c) 2021 Vladimir Kondratyev <wulf@FreeBSD.org>
+Copyright (c) 2023 Serenity Cyber Security, LLC
+
+Portions of this software were developed by Bjoern A. Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/capability.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2015 Rimvydas Jasinskas
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/compiler.h,
+sys/compat/linuxkpi/common/include/linux/uaccess.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2016 Mellanox Technologies, Ltd.
+Copyright (c) 2015 François Tigeot
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/container_of.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2017 Matt Macy <mmacy@FreeBSD.org>
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/dcache.h,
+sys/compat/linuxkpi/common/include/linux/irqreturn.h
+Copyright (c) 2017 Limelight Networks, Inc.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/device.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2016 Mellanox Technologies, Ltd.
+All rights reserved.
+Copyright (c) 2021-2025 The FreeBSD Foundation
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/etherdevice.h
+Copyright (c) 2015-2016 Mellanox Technologies, Ltd. All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/export.h
+Copyright (c) 2018 Johannes Lundberg <johalun0@gmail.com>
+
+sys/compat/linuxkpi/common/include/linux/hardirq.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/hrtimer.h
+Copyright (c) 2017 Mark Johnston <markj@FreeBSD.org>
+
+sys/compat/linuxkpi/common/include/linux/if_ether.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013 Mellanox Technologies, Ltd.
+All rights reserved.
+Copyright (c) 2021-2022 The FreeBSD Foundation
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/interrupt.h,
+sys/compat/linuxkpi/common/include/linux/io.h,
+sys/compat/linuxkpi/common/include/linux/log2.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2015 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/jump_label.h
+Copyright (c) 2016-2020 François Tigeot <ftigeot@wolfpond.org>
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/kernel.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2016 Mellanox Technologies, Ltd.
+Copyright (c) 2014-2015 François Tigeot
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/kref.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2015 Mellanox Technologies, Ltd.
+Copyright (c) 2013 François Tigeot
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/kstrtox.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2017-2018 Mellanox Technologies, Ltd.
+All rights reserved.
+Copyright (c) 2018 Johannes Lundberg <johalun0@gmail.com>
+Copyright (c) 2020-2022 The FreeBSD Foundation
+Copyright (c) 2021 Vladimir Kondratyev <wulf@FreeBSD.org>
+Copyright (c) 2023 Serenity Cyber Security, LLC
+
+Portions of this software were developed by Bjoern A. Zeeb and
+Emmanuel Vadot under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/ktime.h
+Copyright (c) 2018 Limelight Networks, Inc.
+Copyright (c) 2014-2018 Mellanox Technologies, Ltd.
+Copyright (c) 2015 François Tigeot
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/math64.h
+Copyright (c) 2007 Cisco Systems, Inc.  All rights reserved.
+Copyright (c) 2014-2015 Mellanox Technologies, Ltd. All rights reserved.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/mm.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2017 Mellanox Technologies, Ltd.
+Copyright (c) 2015 François Tigeot
+Copyright (c) 2015 Matthew Dillon <dillon@backplane.com>
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/mm_types.h,
+sys/compat/linuxkpi/common/include/linux/pfn.h,
+sys/compat/linuxkpi/common/include/linux/pid.h,
+sys/compat/linuxkpi/common/include/linux/preempt.h,
+sys/compat/linuxkpi/common/include/linux/stringify.h
+Copyright (c) 2017 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/netdev_features.h
+Copyright (c) 2020-2025 The FreeBSD Foundation
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/netdevice.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2019 Mellanox Technologies, Ltd.
+All rights reserved.
+Copyright (c) 2020-2025 The FreeBSD Foundation
+Copyright (c) 2020-2022 Bjoern A. Zeeb
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/pci.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2016 Mellanox Technologies, Ltd.
+All rights reserved.
+Copyright (c) 2020-2025 The FreeBSD Foundation
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/random.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2016 Mellanox Technologies, Ltd.
+All rights reserved.
+Copyright 2023 The FreeBSD Foundation
+
+Portions of this software was developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/rculist.h
+Copyright (c) 2015 François Tigeot
+Copyright (c) 2016-2020 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/rcupdate.h
+Copyright (c) 2016-2017 Mellanox Technologies, Ltd.
+All rights reserved.
+Copyright (c) 2024-2025 The FreeBSD Foundation
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/scatterlist.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2017 Mellanox Technologies, Ltd.
+Copyright (c) 2015 Matthew Dillon <dillon@backplane.com>
+Copyright (c) 2016 Matthew Macy
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/slab.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2021 Mellanox Technologies, Ltd.
+All rights reserved.
+Copyright (c) 2024-2026 The FreeBSD Foundation
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/srcu.h
+Copyright (c) 2015-2020 Mellanox Technologies, Ltd.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/string_choices.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2023 Jean-Sébastien Pédron <dumbbell@FreeBSD.org>
+
+sys/compat/linuxkpi/common/include/linux/time.h
+Copyright (c) 2014-2015 François Tigeot
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/wait.h
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013, 2014 Mellanox Technologies, Ltd.
+Copyright (c) 2017 Mark Johnston <markj@FreeBSD.org>
+All rights reserved.
+
+sys/dev/pci/pci_private.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1997, Stefan Esser <se@freebsd.org>
+Copyright (c) 2000, Michael Smith <msmith@freebsd.org>
+Copyright (c) 2000, BSDi
+All rights reserved.
+
+sys/dev/pci/pcireg.h, sys/dev/pci/pcivar.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright 1997, Stefan Esser <se@freebsd.org>
+
+sys/sys/_bitset.h, sys/sys/_cpuset.h, sys/sys/bitset.h, sys/sys/cpuset.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2008, Jeffrey Roberson <jeff@freebsd.org>
+All rights reserved.
+
+Copyright (c) 2008 Nokia Corporation
+All rights reserved.
+
+sys/sys/_domainset.h, sys/sys/domainset.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2017,	Jeffrey Roberson <jeff@freebsd.org>
+All rights reserved.
+
+sys/sys/_smr.h, sys/sys/smr_types.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2019, 2020 Jeffrey Roberson <jeff@FreeBSD.org>
+
+sys/sys/interrupt.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1997, Stefan Esser <se@freebsd.org>
+All rights reserved.
+
+sys/sys/pciio.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1997, Stefan Esser <se@FreeBSD.ORG>
+Copyright (c) 1997, 1998, 1999, Kenneth D. Merry <ken@FreeBSD.ORG>
+All rights reserved.
+
+sys/sys/rangelock.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2009 Konstantin Belousov <kib@FreeBSD.org>
+All rights reserved.
+
+sys/sys/sched.h
+Copyright (c) 2002-2008, Jeffrey Roberson <jeff@freebsd.org>
+All rights reserved.
+
+sys/vm/uma.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2002, 2003, 2004, 2005 Jeffrey Roberson <jeff@FreeBSD.org>
+Copyright (c) 2004, 2005 Bosko Milekic <bmilekic@FreeBSD.org>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice unmodified, this list of conditions, and the following
+   disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 03
+------------------------------------------
+
+sys/arm64/include/_types.h
+Copyright (c) 2002 Mike Barcroft <mike@FreeBSD.org>
+Copyright (c) 1990, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/arm64/include/pmap.h
+Copyright (c) 1991 Regents of the University of California.
+All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+the Systems Programming Group of the University of Utah Computer
+Science Department and William Jolitz of UUNET Technologies Inc.
+
+sys/net/bpf.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1990, 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+
+This code is derived from the Stanford/CMU enet packet filter,
+(net/enet.c) distributed as part of 4.3BSD, and code contributed
+to Berkeley by Steven McCanne and Van Jacobson both of Lawrence
+Berkeley Laboratory.
+
+sys/net/if.h, sys/net/if_var.h, sys/net/ifq.h, sys/sys/file.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1989, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/net/if_dl.h, sys/sys/filedesc.h, sys/sys/sigio.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1990, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/net/route.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1980, 1986, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/netinet/in.h, sys/sys/sockbuf.h, sys/sys/socketvar.h, sys/sys/sockopt.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1990, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/netinet/in_pcb.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1990, 1993
+	The Regents of the University of California.
+Copyright (c) 2010-2011 Juniper Networks, Inc.
+All rights reserved.
+
+Portions of this software were developed by Robert N. M. Watson under
+contract to Juniper Networks, Inc.
+
+sys/netinet/in_var.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1985, 1986, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/netinet6/in6.h
+Copyright (c) 1982, 1986, 1990, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/netinet6/in6_var.h
+Copyright (c) 1985, 1986, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/_callout.h, sys/sys/callout.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1990, 1993
+	The Regents of the University of California.  All rights reserved.
+(c) UNIX System Laboratories, Inc.
+All or some portions of this file are derived from material licensed
+to the University of California by American Telephone and Telegraph
+Co. or Unix System Laboratories, Inc. and are reproduced herein with
+the permission of UNIX System Laboratories, Inc.
+
+sys/sys/_endian.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1987, 1991 Regents of the University of California.
+All rights reserved.
+
+sys/sys/_iovec.h, sys/sys/_uio.h, sys/sys/uio.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1993, 1994
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/_pv_entry.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 2003 Peter Wemm.
+All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+the Systems Programming Group of the University of Utah Computer
+Science Department and William Jolitz of UUNET Technologies Inc.
+
+sys/sys/_sigaltstack.h, sys/sys/_sigset.h, sys/sys/_sigval.h, sys/sys/signal.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1989, 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+(c) UNIX System Laboratories, Inc.
+All or some portions of this file are derived from material licensed
+to the University of California by American Telephone and Telegraph
+Co. or Unix System Laboratories, Inc. and are reproduced herein with
+the permission of UNIX System Laboratories, Inc.
+
+sys/sys/_sockaddr_storage.h, sys/sys/socket.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1985, 1986, 1988, 1993, 1994
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/_timespec.h, sys/sys/protosw.h, sys/sys/resource.h, sys/sys/time.h,
+sys/sys/timespec.h, sys/sys/vmmeter.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/_visible.h, sys/sys/cdefs.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+Berkeley Software Design, Inc.
+
+sys/sys/bitcount.h, sys/sys/types.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1991, 1993, 1994
+	The Regents of the University of California.  All rights reserved.
+(c) UNIX System Laboratories, Inc.
+All or some portions of this file are derived from material licensed
+to the University of California by American Telephone and Telegraph
+Co. or Unix System Laboratories, Inc. and are reproduced herein with
+the permission of UNIX System Laboratories, Inc.
+
+sys/sys/conf.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1990, 1993
+	The Regents of the University of California.  All rights reserved.
+Copyright (c) 2000
+	Poul-Henning Kamp.  All rights reserved.
+(c) UNIX System Laboratories, Inc.
+All or some portions of this file are derived from material licensed
+to the University of California by American Telephone and Telegraph
+Co. or Unix System Laboratories, Inc. and are reproduced herein with
+the permission of UNIX System Laboratories, Inc.
+
+sys/sys/ctype.h, sys/sys/systm.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1988, 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+(c) UNIX System Laboratories, Inc.
+All or some portions of this file are derived from material licensed
+to the University of California by American Telephone and Telegraph
+Co. or Unix System Laboratories, Inc. and are reproduced herein with
+the permission of UNIX System Laboratories, Inc.
+
+sys/sys/errno.h, sys/sys/param.h, sys/sys/stat.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1989, 1993
+	The Regents of the University of California.  All rights reserved.
+(c) UNIX System Laboratories, Inc.
+All or some portions of this file are derived from material licensed
+to the University of California by American Telephone and Telegraph
+Co. or Unix System Laboratories, Inc. and are reproduced herein with
+the permission of UNIX System Laboratories, Inc.
+
+sys/sys/ioccom.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1990, 1993, 1994
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/libkern.h, sys/sys/select.h, sys/sys/selinfo.h, sys/tools/vnode_if.awk,
+sys/vm/vm_extern.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1992, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/limits.h, sys/sys/syslimits.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1988, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/malloc.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1987, 1993
+	The Regents of the University of California.
+Copyright (c) 2005, 2009 Robert N. M. Watson
+All rights reserved.
+
+sys/sys/mbuf.h, sys/sys/syslog.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1988, 1993
+	The Regents of the University of California.
+All rights reserved.
+
+sys/sys/mount.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1989, 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/proc.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1986, 1989, 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+(c) UNIX System Laboratories, Inc.
+All or some portions of this file are derived from material licensed
+to the University of California by American Telephone and Telegraph
+Co. or Unix System Laboratories, Inc. and are reproduced herein with
+the permission of UNIX System Laboratories, Inc.
+
+sys/sys/queue.h, sys/sys/signalvar.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/sysctl.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1989, 1993
+	The Regents of the University of California.  All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+Mike Karels at Berkeley Software Design, Inc.
+
+sys/sys/ucred.h, sys/sys/vnode.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1989, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/vm/swap_pager.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1990 University of Utah.
+Copyright (c) 1991 The Regents of the University of California.
+All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+the Systems Programming Group of the University of Utah Computer
+Science Department.
+
+sys/kern/vnode_if.src
+Copyright (c) 1992, 1993
+	The Regents of the University of California.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 04
+------------------------------------------
+
+sys/arm64/include/_bus.h
+Copyright (c) 2005 The FreeBSD Foundation.
+
+SPDX-License-Identifier: BSD-2-Clause
+
+Derived in part from NetBSD's bus.h files by (alphabetically):
+	Christopher G. Demetriou
+	Charles M. Hannum
+	Jason Thorpe
+	The NetBSD Foundation.
+
+sys/arm64/include/sdt_machdep.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2024 Mark Johnston <markj@FreeBSD.org>
+
+sys/compat/linuxkpi/common/include/linux/array_size.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/atomic/atomic-arch-fallback.h,
+sys/compat/linuxkpi/common/include/linux/atomic/atomic-instrumented.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2026 The FreeBSD Foundation
+
+sys/compat/linuxkpi/common/include/linux/bits.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2016 Kip Macy
+Copyright (c) 2018 Johannes Lundberg
+
+sys/compat/linuxkpi/common/include/linux/cleanup.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2024-2026 The FreeBSD Foundation
+
+This software was developed by Björn Zeeb under sponsorship from
+the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/compiler_attributes.h,
+sys/compat/linuxkpi/common/include/linux/compiler_types.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2010 Isilon Systems, Inc.
+Copyright (c) 2010 iX Systems, Inc.
+Copyright (c) 2010 Panasas, Inc.
+Copyright (c) 2013-2016 Mellanox Technologies, Ltd.
+Copyright (c) 2015 François Tigeot
+All rights reserved.
+
+sys/compat/linuxkpi/common/include/linux/device/driver.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2021 Bjoern A. Zeeb
+Copyright (c) 2024 The FreeBSD Foundation
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/compat/linuxkpi/common/include/linux/hex.h
+Copyright (c) 2022-2026 Bjoern A. Zeeb
+
+SPDX-License-Identifier: BSD-2-Clause
+
+sys/compat/linuxkpi/common/include/linux/instruction_pointer.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2021 Neel Chauhan
+Copyright (c) 2026 The FreeBSD Foundation
+
+sys/compat/linuxkpi/common/include/linux/string_helpers.h
+Copyright (c) 2025 The FreeBSD Foundation
+
+SPDX-License-Identifier: BSD-2-Clause
+
+sys/compat/linuxkpi/common/include/linux/wordpart.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2019 Jean-Sébastien Pédron
+
+sys/sys/_exterr.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2025 The FreeBSD Foundation
+All rights reserved.
+
+This software were developed by Konstantin Belousov <kib@FreeBSD.org>
+under sponsorship from the FreeBSD Foundation.
+
+sys/sys/abi_types.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright 2026 The FreeBSD Foundation
+
+Portions of this software were developed by Konstantin Belousov
+under sponsorship from the FreeBSD Foundation.
+
+sys/sys/devctl.h
+Copyright 2020 M. Warner Losh <imp@FreeBSD.org>
+
+SPDX-License-Identifier: BSD-2-Clause
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 05
+------------------------------------------
+
+sys/compat/linuxkpi/common/include/asm/processor.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2021 Vladimir Kondratyev <wulf@FreeBSD.org>
+
+sys/net80211/_ieee80211.h, sys/net80211/ieee80211_crypto.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2001 Atsushi Onoe
+Copyright (c) 2002-2008 Sam Leffler, Errno Consulting
+All rights reserved.
+
+sys/net80211/ieee80211.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2001 Atsushi Onoe
+Copyright (c) 2002-2009 Sam Leffler, Errno Consulting
+All rights reserved.
+Copyright (c) 2020-2025 The FreeBSD Foundation
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+sys/net80211/ieee80211_ageq.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2009 Sam Leffler, Errno Consulting
+All rights reserved.
+
+sys/net80211/ieee80211_dfs.h, sys/net80211/ieee80211_ht.h, sys/net80211/ieee80211_phy.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2007-2008 Sam Leffler, Errno Consulting
+All rights reserved.
+
+sys/net80211/ieee80211_freebsd.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2003-2008 Sam Leffler, Errno Consulting
+All rights reserved.
+
+sys/net80211/ieee80211_ioctl.h, sys/net80211/ieee80211_node.h,
+sys/net80211/ieee80211_proto.h, sys/net80211/ieee80211_var.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2001 Atsushi Onoe
+Copyright (c) 2002-2009 Sam Leffler, Errno Consulting
+All rights reserved.
+
+sys/net80211/ieee80211_power.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2002-2008 Sam Leffler, Errno Consulting
+All rights reserved.
+
+sys/net80211/ieee80211_scan.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2005-2009 Sam Leffler, Errno Consulting
+All rights reserved.
+
+sys/sys/_null.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2003 Marcel Moolenaar
+All rights reserved.
+
+sys/sys/kdb.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2004 Marcel Moolenaar
+All rights reserved.
+
+sys/sys/tree.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright 2002 Niels Provos <provos@citi.umich.edu>
+All rights reserved.
+
+sys/sys/tslog.h
+Copyright (c) 2017 Colin Percival
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 06
+------------------------------------------
+
+sys/sys/_lockmgr.h, sys/sys/lockmgr.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2008 Attilio Rao <attilio@FreeBSD.org>
+All rights reserved.
+
+sys/sys/_sx.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2007 Attilio Rao <attilio@freebsd.org>
+All rights reserved.
+
+sys/sys/sema.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (C) 2001 Jason Evans <jasone@freebsd.org>.  All rights reserved.
+
+sys/sys/sx.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2007 Attilio Rao <attilio@freebsd.org>
+Copyright (c) 2001 Jason Evans <jasone@freebsd.org>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice(s), this list of conditions and the following disclaimer as
+   the first lines of this file unmodified other than the possible
+   addition of one or more copyright notices.
+2. Redistributions in binary form must reproduce the above copyright
+   notice(s), this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER(S) ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT HOLDER(S) BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+DAMAGE.
+
+FreeBSD | Shared terms 07
+------------------------------------------
+
+sys/arm64/include/_align.h, sys/arm64/include/param.h
+Copyright (c) 1990 The Regents of the University of California.
+All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+William Jolitz.
+
+sys/arm64/include/_limits.h
+Copyright (c) 1988, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/sys/_clock_id.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2021 Netflix, Inc.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 08
+------------------------------------------
+
+sys/arm64/include/_stdint.h
+Copyright (c) 2001, 2002 Mike Barcroft <mike@FreeBSD.org>
+Copyright (c) 2001 The NetBSD Foundation, Inc.
+All rights reserved.
+
+This code is derived from software contributed to The NetBSD Foundation
+by Klaus Klein.
+
+sys/arm64/include/bus.h
+Copyright (c) 1996, 1997, 1998, 2001 The NetBSD Foundation, Inc.
+All rights reserved.
+
+This code is derived from software contributed to The NetBSD Foundation
+by Jason R. Thorpe of the Numerical Aerospace Simulation Facility,
+NASA Ames Research Center.
+
+sys/sys/bus_dma.h
+SPDX-License-Identifier: (BSD-2-Clause AND BSD-4-Clause)
+
+Copyright (c) 1996, 1997 The NetBSD Foundation, Inc.
+All rights reserved.
+
+This code is derived from software contributed to The NetBSD Foundation
+by Jason R. Thorpe of the Numerical Aerospace Simulation Facility,
+NASA Ames Research Center.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE NETBSD FOUNDATION, INC. AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION OR CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 09
+------------------------------------------
+
+sys/sys/_nv.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2009-2013 The FreeBSD Foundation
+
+This software was developed by Pawel Jakub Dawidek under sponsorship from
+the FreeBSD Foundation.
+
+sys/sys/nv.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2009-2013 The FreeBSD Foundation
+Copyright (c) 2013-2015 Mariusz Zaborski <oshogbo@FreeBSD.org>
+All rights reserved.
+
+This software was developed by Pawel Jakub Dawidek under sponsorship from
+the FreeBSD Foundation.
+
+sys/sys/osd.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2007 Pawel Jakub Dawidek <pjd@FreeBSD.org>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 10
+------------------------------------------
+
+sys/fs/pseudofs/pseudofs.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 2001 Dag-Erling Smørgrav
+All rights reserved.
+
+sys/sys/_ucontext.h, sys/sys/ucontext.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1999 Marcel Moolenaar
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer
+   in this position and unchanged.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. The name of the author may not be used to endorse or promote products
+   derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 11
+------------------------------------------
+
+sys/sys/_rmlock.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 2007 Stephan Uphoff <ups@FreeBSD.org>
+All rights reserved.
+
+sys/sys/pcpu.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 2001 Wind River Systems, Inc.
+All rights reserved.
+Written by: John Baldwin <jhb@FreeBSD.org>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the author nor the names of any co-contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 12
+------------------------------------------
+
+sys/vm/pmap.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+The Mach Operating System project at Carnegie-Mellon University.
+
+sys/vm/vm_pageout.h
+SPDX-License-Identifier: (BSD-3-Clause AND MIT-CMU)
+
+Copyright (c) 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+The Mach Operating System project at Carnegie-Mellon University.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+
+Copyright (c) 1987, 1990 Carnegie-Mellon University.
+All rights reserved.
+
+Author: Avadis Tevanian, Jr.
+
+Permission to use, copy, modify and distribute this software and
+its documentation is hereby granted, provided that both the copyright
+notice and this permission notice appear in all copies of the
+software, derivative works or modified versions, and any portions
+thereof, and that both notices appear in supporting documentation.
+
+CARNEGIE MELLON ALLOWS FREE USE OF THIS SOFTWARE IN ITS "AS IS"
+CONDITION.  CARNEGIE MELLON DISCLAIMS ANY LIABILITY OF ANY KIND
+FOR ANY DAMAGES WHATSOEVER RESULTING FROM THE USE OF THIS SOFTWARE.
+
+Carnegie Mellon requests users of this software to return to
+
+ Software Distribution Coordinator  or  Software.Distribution@CS.CMU.EDU
+ School of Computer Science
+ Carnegie Mellon University
+ Pittsburgh PA 15213-3890
+
+any improvements or extensions that they make and grant Carnegie the
+rights to redistribute these changes.
+
+FreeBSD | Shared terms 13
+------------------------------------------
+
+sys/vm/vm.h
+SPDX-License-Identifier: (BSD-3-Clause AND MIT-CMU)
+
+Copyright (c) 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+
+sys/vm/vm_kern.h, sys/vm/vm_object.h, sys/vm/vm_page.h, sys/vm/vm_param.h
+SPDX-License-Identifier: (BSD-3-Clause AND MIT-CMU)
+
+Copyright (c) 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+The Mach Operating System project at Carnegie-Mellon University.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+Copyright (c) 1987, 1990 Carnegie-Mellon University.
+All rights reserved.
+
+Authors: Avadis Tevanian, Jr., Michael Wayne Young
+
+Permission to use, copy, modify and distribute this software and
+its documentation is hereby granted, provided that both the copyright
+notice and this permission notice appear in all copies of the
+software, derivative works or modified versions, and any portions
+thereof, and that both notices appear in supporting documentation.
+
+CARNEGIE MELLON ALLOWS FREE USE OF THIS SOFTWARE IN ITS "AS IS"
+CONDITION.  CARNEGIE MELLON DISCLAIMS ANY LIABILITY OF ANY KIND
+FOR ANY DAMAGES WHATSOEVER RESULTING FROM THE USE OF THIS SOFTWARE.
+
+Carnegie Mellon requests users of this software to return to
+
+ Software Distribution Coordinator  or  Software.Distribution@CS.CMU.EDU
+ School of Computer Science
+ Carnegie Mellon University
+ Pittsburgh PA 15213-3890
+
+any improvements or extensions that they make and grant Carnegie the
+rights to redistribute these changes.
+
+FreeBSD | Shared terms 14
+------------------------------------------
+
+sys/arm64/include/bus.h
+Copyright (c) 1996 Charles M. Hannum.  All rights reserved.
+Copyright (c) 1996 Christopher G. Demetriou.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. All advertising materials mentioning features or use of this software
+   must display the following acknowledgement:
+     This product includes software developed by Christopher G. Demetriou
+	for the NetBSD Project.
+4. The name of the author may not be used to endorse or promote products
+   derived from this software without specific prior written permission
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+From: sys/arm/include/bus.h
+
+FreeBSD | Shared terms 15
+------------------------------------------
+
+sys/arm64/include/cpu.h
+Copyright (c) 1990 The Regents of the University of California.
+Copyright (c) 2014-2016 The FreeBSD Foundation
+All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+William Jolitz.
+
+Portions of this software were developed by Andrew Turner
+under sponsorship from the FreeBSD Foundation
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+	from: FreeBSD: src/sys/i386/include/cpu.h,v 1.62 2001/06/29
+
+FreeBSD | Shared terms 16
+------------------------------------------
+
+sys/arm64/include/endian.h
+Copyright (c) 2001 David E. O'Brien
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+$NetBSD: endian.h,v 1.7 1999/08/21 05:53:51 simonb Exp $
+
+FreeBSD | Shared terms 17
+------------------------------------------
+
+sys/arm64/include/proc.h
+Copyright (c) 1991 Regents of the University of California.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+	from: FreeBSD: src/sys/i386/include/proc.h,v 1.11 2001/06/29
+
+FreeBSD | Shared terms 18
+------------------------------------------
+
+sys/arm64/include/signal.h
+Copyright (c) 1986, 1989, 1991, 1993
+     The Regents of the University of California.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+	from: FreeBSD: src/sys/i386/include/signal.h,v 1.13 2000/11/09
+	from: FreeBSD: src/sys/sparc64/include/signal.h,v 1.6 2001/09/30 18:52:17
+
+FreeBSD | Shared terms 19
+------------------------------------------
+
+sys/arm64/include/vmparam.h
+Copyright (c) 1990 The Regents of the University of California.
+All rights reserved.
+Copyright (c) 1994 John S. Dyson
+All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+William Jolitz.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+	from: FreeBSD: src/sys/i386/include/vmparam.h,v 1.33 2000/03/30
+
+FreeBSD | Shared terms 20
+------------------------------------------
+
+sys/bsm/audit.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 2005-2009 Apple Inc.
+Copyright (c) 2016 Robert N. M. Watson
+All rights reserved.
+
+Portions of this software were developed by BAE Systems, the University of
+Cambridge Computer Laboratory, and Memorial University under DARPA/AFRL
+contract FA8650-15-C-7558 ("CADETS"), as part of the DARPA Transparent
+Computing (TC) research program.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1.  Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+2.  Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in the
+    documentation and/or other materials provided with the distribution.
+3.  Neither the name of Apple Inc. ("Apple") nor the names of
+    its contributors may be used to endorse or promote products derived
+    from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY APPLE AND ITS CONTRIBUTORS "AS IS" AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL APPLE OR ITS CONTRIBUTORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 21
+------------------------------------------
+
+sys/compat/linuxkpi/common/include/linux/overflow.h
+SPDX-License-Identifier: GPL-2.0 OR MIT
+The MIT option applies here.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+FreeBSD | Shared terms 22
+------------------------------------------
+
+sys/contrib/ck/include/ck_md.h
+Copyright 2018 Samy Al Bahra.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+$FreeBSD: head/sys/contrib/ck/include/ck_md.h 329388 2018-02-16 17:50:06Z cog
+net $
+
+FreeBSD | Shared terms 23
+------------------------------------------
+
+sys/contrib/ck/include/ck_queue.h
+Copyright (c) 1991, 1993
+	The Regents of the University of California.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+4. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+	@(#)queue.h	8.5 (Berkeley) 8/20/94
+$FreeBSD: release/9.0.0/sys/sys/queue.h 221843 2011-05-13 15:49:23Z mdf $
+
+FreeBSD | Shared terms 24
+------------------------------------------
+
+sys/net/altq/if_altq.h
+Copyright (C) 1997-2003
+	Sony Computer Science Laboratories Inc.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY SONY CSL AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL SONY CSL OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+$KAME: if_altq.h,v 1.12 2005/04/13 03:44:25 suz Exp $
+
+FreeBSD | Shared terms 25
+------------------------------------------
+
+sys/net/dlt.h
+Copyright (c) 1990, 1991, 1992, 1993, 1994, 1995, 1996, 1997
+	The Regents of the University of California.  All rights reserved.
+
+This code is derived from the Stanford/CMU enet packet filter,
+(net/enet.c) distributed as part of 4.3BSD, and code contributed
+to Berkeley by Steven McCanne and Van Jacobson both of Lawrence
+Berkeley Laboratory.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+     @(#)bpf.h       7.1 (Berkeley) 5/7/91
+
+FreeBSD | Shared terms 26
+------------------------------------------
+
+sys/net/if_media.h
+SPDX-License-Identifier: BSD-4-Clause
+
+Copyright (c) 1997
+	Jonathan Stone and Jason R. Thorpe.  All rights reserved.
+
+This software is derived from information provided by Matt Thomas.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. All advertising materials mentioning features or use of this software
+   must display the following acknowledgement:
+	This product includes software developed by Jonathan Stone
+	and Jason R. Thorpe for the NetBSD Project.
+4. The names of the authors may not be used to endorse or promote products
+   derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 27
+------------------------------------------
+
+sys/net/if_types.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1989, 1993, 1994
+	The Regents of the University of California.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+$NetBSD: if_types.h,v 1.16 2000/04/19 06:30:53 itojun Exp $
+
+FreeBSD | Shared terms 28
+------------------------------------------
+
+sys/net80211/ieee80211_radiotap.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 2003, 2004 David Young.  All rights reserved.
+Copyright (c) 2021-2026 The FreeBSD Foundation
+
+Portions of this software were developed by Björn Zeeb
+under sponsorship from the FreeBSD Foundation.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. The name of David Young may not be used to endorse or promote
+   products derived from this software without specific prior
+   written permission.
+
+THIS SOFTWARE IS PROVIDED BY DAVID YOUNG ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL DAVID
+YOUNG BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 29
+------------------------------------------
+
+sys/netinet6/in6.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (C) 1995, 1996, 1997, and 1998 WIDE Project.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the project nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE PROJECT AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE PROJECT OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+	$KAME: in6.h,v 1.89 2001/05/27 13:28:35 itojun Exp $
+
+FreeBSD | Shared terms 30
+------------------------------------------
+
+sys/netinet6/in6_var.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (C) 1995, 1996, 1997, and 1998 WIDE Project.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the project nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE PROJECT AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE PROJECT OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+	$KAME: in6_var.h,v 1.56 2001/03/29 05:34:31 itojun Exp $
+
+FreeBSD | Shared terms 31
+------------------------------------------
+
+sys/netinet6/nd6.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (C) 1995, 1996, 1997, and 1998 WIDE Project.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the project nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE PROJECT AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE PROJECT OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+	$KAME: nd6.h,v 1.76 2001/12/18 02:10:31 itojun Exp $
+
+FreeBSD | Shared terms 32
+------------------------------------------
+
+sys/sys/_lock.h, sys/sys/_mutex.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1997 Berkeley Software Design, Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Berkeley Software Design Inc's name may not be used to endorse or
+   promote products derived from this software without specific prior
+   written permission.
+
+THIS SOFTWARE IS PROVIDED BY BERKELEY SOFTWARE DESIGN INC ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL BERKELEY SOFTWARE DESIGN INC BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 33
+------------------------------------------
+
+sys/sys/_param.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1982, 1986, 1989, 1993
+	The Regents of the University of California.  All rights reserved.
+(c) UNIX System Laboratories, Inc.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from this
+   software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 34
+------------------------------------------
+
+sys/sys/_pthreadtypes.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1993, 1994 by Chris Provenzano, proven@mit.edu
+Copyright (c) 1995-1998 by John Birrell <jb@cimlogic.com.au>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. All advertising materials mentioning features or use of this software
+   must display the following acknowledgement:
+ This product includes software developed by Chris Provenzano.
+4. The name of Chris Provenzano may not be used to endorse or promote
+	  products derived from this software without specific prior written
+	  permission.
+
+THIS SOFTWARE IS PROVIDED BY CHRIS PROVENZANO ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL CHRIS PROVENZANO BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 35
+------------------------------------------
+
+sys/sys/_stdarg.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 2002 David E. O'Brien.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 36
+------------------------------------------
+
+sys/sys/bus_dma.h
+Copyright (c) 1996 Charles M. Hannum.  All rights reserved.
+Copyright (c) 1996 Christopher G. Demetriou.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. All advertising materials mentioning features or use of this software
+   must display the following acknowledgement:
+     This product includes software developed by Christopher G. Demetriou
+	for the NetBSD Project.
+4. The name of the author may not be used to endorse or promote products
+   derived from this software without specific prior written permission
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 37
+------------------------------------------
+
+sys/sys/kassert.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1999 Eivind Eklund <eivind@FreeBSD.org>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 38
+------------------------------------------
+
+sys/sys/kernel.h
+SPDX-License-Identifier: BSD-4-Clause
+
+Copyright (c) 1995 Terrence R. Lambert
+All rights reserved.
+
+Copyright (c) 1990, 1993
+	The Regents of the University of California.  All rights reserved.
+(c) UNIX System Laboratories, Inc.
+All or some portions of this file are derived from material licensed
+to the University of California by American Telephone and Telegraph
+Co. or Unix System Laboratories, Inc. and are reproduced herein with
+the permission of UNIX System Laboratories, Inc.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. All advertising materials mentioning features or use of this software
+   must display the following acknowledgement:
+	This product includes software developed by the University of
+	California, Berkeley and its contributors.
+4. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 39
+------------------------------------------
+
+sys/sys/ktr.h, sys/sys/ktr_class.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1996 Berkeley Software Design, Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Berkeley Software Design Inc's name may not be used to endorse or
+   promote products derived from this software without specific prior
+   written permission.
+
+THIS SOFTWARE IS PROVIDED BY BERKELEY SOFTWARE DESIGN INC ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL BERKELEY SOFTWARE DESIGN INC BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+	from BSDI $Id: ktr.h,v 1.10.2.7 2000/03/16 21:44:42 cp Exp $
+
+FreeBSD | Shared terms 40
+------------------------------------------
+
+sys/sys/lock.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 1997 Berkeley Software Design, Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Berkeley Software Design Inc's name may not be used to endorse or
+   promote products derived from this software without specific prior
+   written permission.
+
+THIS SOFTWARE IS PROVIDED BY BERKELEY SOFTWARE DESIGN INC ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL BERKELEY SOFTWARE DESIGN INC BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+	from BSDI Id: mutex.h,v 2.7.2.35 2000/04/27 03:10:26 cp
+
+FreeBSD | Shared terms 41
+------------------------------------------
+
+sys/sys/lock_profile.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2006 Kip Macy kmacy@FreeBSD.org
+Copyright (c) 2006 Kris Kennaway kris@FreeBSD.org
+Copyright (c) 2006 Dag-Erling Smorgrav des@des.no
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHAL THE AUTHORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 42
+------------------------------------------
+
+sys/sys/lockstat.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2008-2009 Stacey Son <sson@FreeBSD.org>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 43
+------------------------------------------
+
+sys/sys/mutex.h
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1997 Berkeley Software Design, Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Berkeley Software Design Inc's name may not be used to endorse or
+   promote products derived from this software without specific prior
+   written permission.
+
+THIS SOFTWARE IS PROVIDED BY BERKELEY SOFTWARE DESIGN INC ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL BERKELEY SOFTWARE DESIGN INC BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+	from BSDI $Id: mutex.h,v 2.7.2.35 2000/04/27 03:10:26 cp Exp $
+
+FreeBSD | Shared terms 44
+------------------------------------------
+
+sys/sys/priority.h, sys/sys/rtprio.h
+SPDX-License-Identifier: BSD-4-Clause
+
+Copyright (c) 1994, Henrik Vestergaard Draboel
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. All advertising materials mentioning features or use of this software
+   must display the following acknowledgement:
+	This product includes software developed by Henrik Vestergaard Draboel.
+4. The name of the author may not be used to endorse or promote products
+   derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 45
+------------------------------------------
+
+sys/sys/priv.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2006 nCircle Network Security, Inc.
+All rights reserved.
+
+This software was developed by Robert N. M. Watson for the TrustedBSD
+Project under contract to nCircle Network Security, Inc.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR, NCIRCLE NETWORK SECURITY,
+INC., OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 46
+------------------------------------------
+
+sys/sys/random.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2000-2015, 2017 Mark R. V. Murray
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer
+   in this position and unchanged.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
+IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 47
+------------------------------------------
+
+sys/sys/sbuf.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2000-2008 Poul-Henning Kamp
+Copyright (c) 2000-2008 Dag-Erling Smørgrav
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer
+   in this position and unchanged.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 48
+------------------------------------------
+
+sys/sys/sched.h
+SPDX-License-Identifier: (BSD-4-Clause AND BSD-2-Clause)
+
+Copyright (c) 1996, 1997
+     HD Associates, Inc.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. All advertising materials mentioning features or use of this software
+   must display the following acknowledgement:
+     This product includes software developed by HD Associates, Inc
+     and Jukka Antero Ukkonen.
+4. Neither the name of the author nor the names of any co-contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY HD ASSOCIATES AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL HD ASSOCIATES OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+FreeBSD | Shared terms 49
+------------------------------------------
+
+sys/sys/sdt.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright 2006-2008 John Birrell <jb@FreeBSD.org>
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+Statically Defined Tracing (SDT) definitions.
+
+FreeBSD | Shared terms 50
+------------------------------------------
+
+sys/vm/_vm_phys.h
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2002-2006 Rice University
+Copyright (c) 2007 Alan L. Cox <alc@cs.rice.edu>
+All rights reserved.
+
+This software was developed for the FreeBSD Project by Alan L. Cox,
+Olivier Crameri, Peter Druschel, Sitaram Iyer, and Juan Navarro.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT
+HOLDERS OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
+OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY
+WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+FreeBSD | Shared terms 51
+------------------------------------------
+
+sys/tools/makeobjops.awk
+SPDX-License-Identifier: BSD-3-Clause
+
+Copyright (c) 1992, 1993
+       The Regents of the University of California.  All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+From src/sys/kern/makedevops.pl,v 1.12 1999/11/22 14:40:04 n_hibma Exp
+From src/sys/kern/makeobjops.pl,v 1.8 2001/11/16 02:02:42 joe Exp
+
+FreeBSD | Individual notices
+------------------------------------------
+
+sys/arm64/include/resource.h
+Copyright 1998 Massachusetts Institute of Technology
+
+Permission to use, copy, modify, and distribute this software and
+its documentation for any purpose and without fee is hereby
+granted, provided that both the above copyright notice and this
+permission notice appear in all copies, that both the above
+copyright notice and this permission notice appear in all
+supporting documentation, and that the name of M.I.T. not be used
+in advertising or publicity pertaining to distribution of the
+software without specific, written prior permission.  M.I.T. makes
+no representations about the suitability of this software for any
+purpose.  It is provided "as is" without express or implied
+warranty.
+
+THIS SOFTWARE IS PROVIDED BY M.I.T. ``AS IS''.  M.I.T. DISCLAIMS
+ALL EXPRESS OR IMPLIED WARRANTIES WITH REGARD TO THIS SOFTWARE,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE. IN NO EVENT
+SHALL M.I.T. BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF
+USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+sys/compat/linuxkpi/common/include/asm/cpufeature.h,
+sys/compat/linuxkpi/common/include/asm/memtype.h,
+sys/compat/linuxkpi/common/include/linux/fwnode.h,
+sys/compat/linuxkpi/common/include/linux/llist.h,
+sys/compat/linuxkpi/common/include/linux/mmzone.h,
+sys/compat/linuxkpi/common/include/linux/ratelimit.h,
+sys/compat/linuxkpi/common/include/linux/suspend.h
+Public domain.
+
+sys/compat/linuxkpi/common/include/linux/stddef.h
+Public domain
+
+sys/sys/_seqc.h
+This file is in the public domain.
+
+sys/sys/fnv_hash.h
+Fowler / Noll / Vo Hash (FNV Hash)
+http://www.isthe.com/chongo/tech/comp/fnv/
+
+This is an implementation of the algorithms posted above.
+This file is placed in the public domain by Peter Wemm.
+
+sys/sys/smp.h
+SPDX-License-Identifier: Beerware
+
+----------------------------------------------------------------------------
+"THE BEER-WARE LICENSE" (Revision 42):
+<phk@FreeBSD.org> wrote this file.  As long as you retain this notice you
+can do whatever you want with this stuff. If we meet some day, and you think
+this stuff is worth it, you can buy me a beer in return.   Poul-Henning Kamp
+----------------------------------------------------------------------------
