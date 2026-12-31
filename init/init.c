@@ -1949,6 +1949,106 @@ kept_directory(const char *path, int32_t dev)
 	return st.st_dev == dev && (st.st_mode & S_IFMT) == S_IFDIR ? 1 : -1;
 }
 
+/* kept_notify=1 on a previously initialized 24B119 DSU. SpringBoard lists
+ * Bundles at start and can look up one name later. Leave its other entries
+ * (including a cryptex link) visible. Both devices are read-only RAM disks.
+ * The builder checks the stock resources. Compare the two SystemVersions
+ * before creating even an empty, mount-lifetime synthetic entry. */
+#define NOTIFY_DIR "/System/Library/UserNotifications/Bundles"
+#define NOTIFY_SRC "/hakios/share/notify"
+#define NOTIFY_VER "/System/Library/CoreServices/SystemVersion.plist"
+#define NOTIFY_APP "/com.apple.Passbook.bundle"
+#define NOTIFY_UI  "/com.apple.PassbookUIService.bundle"
+
+static void
+kept_notify(void)
+{
+	static const char *const from[] = { NOTIFY_SRC NOTIFY_APP, NOTIFY_SRC NOTIFY_UI };
+	static const char *const to[] = { NOTIFY_DIR NOTIFY_APP, NOTIFY_DIR NOTIFY_UI };
+	static const char *const info[] = { NOTIFY_DIR NOTIFY_APP "/Info.plist", NOTIFY_DIR NOTIFY_UI "/Info.plist" };
+	static const int bytes[] = { 1521, 1106 };
+	char a[1024], b[1024];
+	struct stat sys, small, dev, st;
+	int bound = 0, rollback = 1;
+
+	if (kept_option("kept_notify") != 1) {
+		return;
+	}
+	if (strcmp(base, "/hakios") || flash_root_mode || !cc_ram_root() || lstat("/", &sys) ||
+	    lstat(base, &small) || lstat("/dev/md1", &dev) || (dev.st_mode & S_IFMT) != S_IFBLK ||
+	    dev.st_rdev == 0 || dev.st_rdev == -1 || small.st_dev != dev.st_rdev || small.st_dev == sys.st_dev ||
+	    kept_directory(NOTIFY_SRC, small.st_dev) != 1 || kept_directory(NOTIFY_DIR, sys.st_dev) != 1 ||
+	    !cc_regular(NOTIFY_VER, 0, 571) || !cc_regular(NOTIFY_SRC "/SystemVersion.plist", 0, 571) ||
+	    read_whole(NOTIFY_VER, a, sizeof(a)) != 571 || read_whole(NOTIFY_SRC "/SystemVersion.plist", b, sizeof(b)) != 571 ||
+	    memcmp(a, b, 571)) {
+		printf("kept: notify incompatible system or small image, unchanged\n");
+		return;
+	}
+	for (int i = 0; i < 2; i++) {
+		if (kept_directory(to[i], sys.st_dev) != 0 || kept_directory(from[i], small.st_dev) != 1 ||
+		    !cc_regular(join(from[i], "/", "Info.plist"), 0, bytes[i])) {
+			printf("kept: notify preflight=%d present or incomplete, unchanged\n", i);
+			return;
+		}
+	}
+	for (int i = 0; i < 2; i++) {
+		if (!synthetic_dir(to[i])) {
+			printf("kept: notify synthetic=%d failed, mounted=0\n", i);
+			return;
+		}
+	}
+	while (bound < 2 && bind_dir(from[bound], to[bound])) {
+		int i = bound++;
+		if (lstat(info[i], &st) || (st.st_mode & S_IFMT) != S_IFREG || st.st_size != bytes[i]) {
+			goto undo;
+		}
+	}
+	if (bound == 2) {
+		printf("kept: notify mounted=2 readonly=1\n");
+		return;
+	}
+undo:
+	while (bound > 0) {
+		if (mini_syscall(159 /* SYS_unmount */, (long)to[--bound], 0, 0, 0, 0, 0)) {
+			rollback = 0;
+		}
+	}
+	printf("kept: notify bind or lookup failed rollback=%d\n", rollback);
+}
+
+/* kept_chrono=1: one boot with an empty timeline cache. Require the
+ * original directory and do not even chmod it if the mount did not change
+ * devices. No rename, copy, deletion or change to the archive policy. */
+static void
+kept_chrono(void)
+{
+	struct stat data, old, fresh;
+
+	if (kept_option("kept_chrono") != 1) {
+		return;
+	}
+	if (kept_option("kept_widgets") || lstat("/private/var", &data) ||
+	    kept_directory("/private/var/mobile", data.st_dev) != 1 || kept_directory(KEPT_LIBRARY, data.st_dev) != 1 ||
+	    lstat(KEPT_CHRONO, &old) || old.st_dev != data.st_dev || (old.st_mode & S_IFMT) != S_IFDIR ||
+	    old.st_uid != 501 || old.st_gid != 501 || (old.st_mode & 07000)) {
+		printf("kept: chrono unsafe directory or conflicting mode, unchanged\n");
+		return;
+	}
+	if (mount("ramfs", KEPT_CHRONO, 0, NULL)) {
+		printf("kept: chrono mount failed errno=%d\n", errno);
+		return;
+	}
+	if (lstat(KEPT_CHRONO, &fresh) || fresh.st_dev == old.st_dev || (fresh.st_mode & S_IFMT) != S_IFDIR ||
+	    chown(KEPT_CHRONO, old.st_uid, old.st_gid) || chmod(KEPT_CHRONO, old.st_mode & 0777) ||
+	    lstat(KEPT_CHRONO, &fresh) || fresh.st_dev == old.st_dev || fresh.st_mode != old.st_mode ||
+	    fresh.st_uid != old.st_uid || fresh.st_gid != old.st_gid) {
+		int undone = !mini_syscall(159 /* SYS_unmount */, (long)KEPT_CHRONO, 0, 0, 0, 0, 0);
+		printf("kept: chrono verification failed rollback=%d\n", undone);
+		return;
+	}
+	printf("kept: chrono ram=1\n");
+}
+
 static int
 kept_move(const char *from, const char *to)
 {
@@ -2027,7 +2127,12 @@ restore_var(int dsu)
 		}
 		launchservices_for_this_image();
 		if (dsu == DSU_MOUNTED) {
-			kept_widgets();
+			kept_notify();
+			if (kept_option("kept_chrono")) {
+				kept_chrono();
+			} else {
+				kept_widgets();
+			}
 		}
 		return;
 	}
