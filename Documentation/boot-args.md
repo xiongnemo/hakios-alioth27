@@ -80,7 +80,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 | `adreno_only` | adreno_only=K step K alone (what steps 6 to 10 need, they check for themselves: within one session of the loader, power and clocks stay as an earlier run left them) |
 | `adreno_pause` | "adreno=21 adreno_skip=0x1c00 adreno_pause=0 adreno_keep=1" asks for at length: the steps that only look (10 to 12) left out, no pauses, no watch. |
 | `adreno_protect` | adreno_protect=0 leaves the protection off, as before. |
-| `adreno_recover` | adreno_recover=1 restarts K40 GMU and GX after a hang, off by default, incompatible with gpu_recover=1. |
+| `adreno_recover` | adreno_recover=1 (default) restarts K40 GMU and GX after a hang, 0 leaves the core stopped, incompatible with gpu_recover=1. |
 | `adreno_return` | adreno_return=1 when all is over, go back to the loader instead of starting the system |
 | `adreno_skip` | "adreno=21 adreno_skip=0x1c00 adreno_pause=0 adreno_keep=1" asks for at length: the steps that only look (10 to 12) left out, no pauses, no watch. |
 | `adreno_speed` | adreno_speed=N step 17 asks the GMU for entry N in the board's speeds-khz list (counting from 1), using default-speed for an absent or invalid index (on alioth 305, 400, 490, 587 and 670 MHz, default 1 measured at 305 MHz) |

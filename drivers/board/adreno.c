@@ -4801,7 +4801,7 @@ static uint64_t gpu_ticks;              /* how long the core has worked on the s
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
-/* Boot-arg adreno_recover=1 restarts K40 GMU and GX after a hang, off by default, incompatible with gpu_recover=1. */
+/* Boot-arg adreno_recover=1 (default) restarts K40 GMU and GX after a hang, 0 leaves the core stopped, incompatible with gpu_recover=1. */
 static bool adreno_recover;
 static uint32_t gpu_restarts;
 static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
@@ -6331,6 +6331,24 @@ restart_gmu_context(void)
 	    !(rd(cb + SMMU_CB_TLBSTATUS) & 1) && !(rd(cb + SMMU_CB_FSR) & SMMU_FSR_ALL);
 }
 
+/* What the core stood on, before anything is reset: hakios_gpu_report()'s
+ * registers in one line, read only, and as there without the command
+ * addresses while the SMMU watch keeps CB0's evidence. */
+static void
+restart_state(void)
+{
+	const bool at = !gpu_smmu_watching;
+
+	hakios_say("gpu-recover: state sent=%u done=%u rptr=%u wptr=%u status=%#x ints=%#x fault=%#x cp=%#x protect=%#x "
+	    "ib1=%#llx+%u ib2=%#llx+%u\n", gpu_fence, gpu_completed_fence(), rd(gpu.base + CP_RB_RPTR), ring_at,
+	    rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS), rd(gpu.base + CP_HW_FAULT),
+	    rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS),
+	    at ? (unsigned long long)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0ull,
+	    at ? rd(gpu.base + CP_IB1_REM_SIZE) : 0,
+	    at ? (unsigned long long)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0ull,
+	    at ? rd(gpu.base + CP_IB2_REM_SIZE) : 0);
+}
+
 /* The return is NULL only on success. DONE is sampled after both
  * bus halt acknowledgments, when no earlier writer can advance it.
  * A refused or partial restart never fabricates completion. */
@@ -6355,6 +6373,7 @@ hakios_gpu_restart(uint32_t *done)
 	gx_rest.phase = GX_DRAIN;
 	quiet = true;
 	gpu_count_event(&gpu_hangs);
+	restart_state();
 	if (!rest_llc_awake() || !rest_gmu_ready() || !gx_queues_idle() ||
 	    rd(rscc.base + RSCC_SEQ_BUSY_DRV0) || (rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) goto out;
 	failed = "contexts";
@@ -7353,8 +7372,9 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
-			unsigned enable = 0;
-			if (PE_parse_boot_argn("adreno_recover", &enable, sizeof(enable)) && enable == 1) {
+			unsigned enable = 1;
+			PE_parse_boot_argn("adreno_recover", &enable, sizeof(enable));
+			if (enable == 1) {
 				adreno_recover = !gpu_recover && alioth_board(hakios_board()) && GPU_IS_A650;
 				hakios_say("gpu-restart: full=%u legacy=%u\n", (unsigned)adreno_recover, gpu_recover);
 			}
