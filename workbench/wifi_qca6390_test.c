@@ -73,6 +73,20 @@ static struct {
 
 /* what the model counts */
 static unsigned hung, port_writes, any_writes, refused_dma, scribbled;
+/* An endpoint can disappear before the root's link status catches up.
+ * Count every attempt, even reads, from the last outgoing bell onward. */
+static bool cut_on_off, stale_link, panic_check, stale_boot, stuck_perst;
+static unsigned late_io, panic_io, disabled_before_start, early_access;
+static bool cut_at_sctlr;
+
+static void
+audit_access(vm_offset_t at)
+{
+	bool ep = (at >= CONFIG_AT && at < CONFIG_AT + 0x1000) || (at >= BAR_AT && at < BAR_AT + 0x100000);
+	if (stale_link && ep) late_io++;
+	if (panic_check && (ep || (at >= DBI_AT && at < DBI_AT + 0x1000))) panic_io++;
+	if (stale_boot && !disabled_before_start && (ep || (at >= RSC_AT && at < RSC_AT + 0x10000))) early_access++;
+}
 static uint32_t last_stray;                     /* the address of the last access that hung */
 static unsigned amss_starts, sbl_starts, mhi_resets, hellos, frames_in;
 static uint32_t writes_to_go;                   /* the panic scenarios: a panic at that many writes from now; 0: none */
@@ -418,6 +432,10 @@ radio_hears(const uint8_t *bytes, uint32_t length)
 		radio.lengths[radio.frames] = length;
 	}
 	radio.frames++;
+	if (cut_on_off && frame.type == 1 && frame.size == 14) {
+		wrong.link_dead = stale_link = true;
+		return;
+	}
 	if (frame.type == 2) {
 		struct frame hello = { 1, 2, 7, 0xfffffffe, 0, 20, 1, 0xfffffffe, { 2 } };
 
@@ -608,6 +626,7 @@ registers_open(void)
 static uint32_t
 bus_rd(vm_offset_t address)
 {
+	audit_access(address);
 	uint32_t *reg;
 
 	if (address >= GCC_AT && address < GCC_AT + GCC_BYTES) {
@@ -627,10 +646,10 @@ bus_rd(vm_offset_t address)
 			return hangs(address);
 		}
 		if (address == DBI_AT + 0x80) {
-			return link_up() ? 0x30120000 : 0x10010000;
+			return stale_link || link_up() ? 0x30120000 : 0x10010000;
 		}
 		if (address == DBI_AT + 0xf28) {
-			return link_up() ? 1u << 10 : 0;
+			return stale_link || link_up() ? 1u << 10 : 0;
 		}
 		if (address == PHY_AT + 0x814) {
 			return wrong.phy_dead || phy[0x844 / 4] != 3 || !branch_on(P.refgen_branch) ? 1u << 6 : 0;
@@ -670,6 +689,7 @@ bus_wr(vm_offset_t address, uint32_t value)
 {
 	uint32_t *reg;
 
+	audit_access(address);
 	any_writes++;
 	if (address >= GCC_AT && address < GCC_AT + GCC_BYTES) {
 		uint32_t offset = (uint32_t)address - GCC_AT;
@@ -677,7 +697,9 @@ bus_wr(vm_offset_t address, uint32_t value)
 		/* (a clock's source takes at once; the hardware's bits are not the driver's) */
 		GCC(offset) = offset == P.aux_rcg || offset == P.refgen_rcg ? value & ~1u : value & ~(1u << 31);
 	} else if (address >= TLMM_AT && address < TLMM_AT + 0x100000) {
+		if (stuck_perst && address == TLMM_AT + PIN_PERST_AT * 0x1000 + 4) value |= 2;
 		tlmm_model_wr(address, value);
+		if (stale_boot && !pin_high(PIN_ENABLE_AT) && !pin_high(PIN_PERST_AT)) disabled_before_start++;
 	} else if (address >= RSC_AT && address < RSC_AT + 0x10000) {
 		rsc_model_wr(address, value);
 	} else if (address >= SMMU_AT && address < SMMU_AT + SMMU_BYTES) {
@@ -744,6 +766,10 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 {
 	pthread_mutex_lock(&bus_mutex);
 	bus_wr(address, value);
+	if (cut_at_sctlr && address == CONTEXT_AT(6) && (value & 1)) {
+		cut_at_sctlr = false;
+		panic_now();
+	}
 	if (writes_to_go != 0 && --writes_to_go == 0) {
 		panic_now();                    /* (does not come back) */
 	}
@@ -1358,6 +1384,161 @@ switched_off(void)
 	quieted("switched off");
 }
 
+/* QRTR DATA, QMI WLAN_MODE_REQ (0x22), TLV 1 = OFF. */
+static const uint8_t mode_off[] = { 0, 5, 0, 0x22, 0, 7, 0, 1, 4, 0, 4, 0, 0, 0 };
+
+static int
+drop_at_off(void)
+{
+	exchange();
+	hakios_wifi_radio_off_asked();
+	uint32_t n;
+	CHECK(!hakios_wifi_radio_registers(&n), "the driver cannot get the window after asking for OFF");
+	CHECK(transport->send(driver_port, 7, 0x4010, "other", 5) != 0, "no competing message takes the last bell");
+	pthread_mutex_lock(&bus_mutex);
+	cut_on_off = true;
+	pthread_mutex_unlock(&bus_mutex);
+	CHECK(!transport->send(driver_port, 7, 0x4010, mode_off, sizeof(mode_off)), "OFF still delivered");
+	lck_mtx_lock(&qca_lock);
+	CHECK(stale_link && !qca.mhi.open && !qca.mhi.ready, "link sealed in the last send");
+	lck_mtx_unlock(&qca_lock);
+	CHECK(transport->send(driver_port, 7, 0x4010, mode_off, sizeof(mode_off)) != 0, "no second OFF");
+	CHECK(lx_os_radio_io(0, 0x48, 0, &n) != 0, "a late window worker is refused");
+	transport->close(driver_port);
+	hakios_wifi_radio_down();
+	CHECK(!late_io && !mhi_resets, "OFF must be the last endpoint access (%u late)", late_io);
+	return 0;
+}
+
+static void
+off_fast_drop(void)
+{
+	phone("wifi_step=5 wifi_pause=0");
+	driver_starts = drop_at_off;
+	hakios_wifi_init();
+	quieted("the endpoint vanishes at OFF with DLL still active");
+}
+
+static int
+remove_service(void)
+{
+	exchange();
+	struct frame gone = { 1, 5, 7, 0xfffffffe, 0, 20, 1, 0xfffffffe, { 5, 0x45, 0x101, 7, 0x4010 } };
+	lck_mtx_lock(&qca_lock);
+	pthread_mutex_lock(&bus_mutex);
+	radio_says(&gone, 52);
+	wrong.link_dead = stale_link = true;
+	pthread_mutex_unlock(&bus_mutex);
+	(void)mhi_look(&qca.mhi);
+	CHECK(!qca.mhi.open && !qca.mhi.ready, "no ring after disconnect");
+	lck_mtx_unlock(&qca_lock);
+	WAIT_FOR(services_gone, 2000);
+	CHECK(services_gone, "service withdrawal still delivered");
+	transport->close(driver_port);
+	hakios_wifi_radio_down();
+	CHECK(!late_io, "no transfer/event bell or configuration after WLFW leaves (%u late)", late_io);
+	return 0;
+}
+
+static void
+wlfw_fast_drop(void)
+{
+	phone("wifi_step=5 wifi_pause=0 wifi_mhi_start=1");
+	driver_starts = remove_service;
+	hakios_wifi_init();
+	quieted("WLFW disconnect with DLL still active");
+}
+
+/* The previous CPU stopped with both output latches high. A new
+ * session must observe BOTH low before reapplying the supplies. */
+static void
+inherited(bool stuck)
+{
+	phone("wifi_step=3 wifi_pause=0");
+	model.cfg[PIN_PERST_AT] = model.cfg[PIN_ENABLE_AT] = 1u << 9;
+	model.io[PIN_PERST_AT] = model.io[PIN_ENABLE_AT] = 2;
+	stale_boot = true;
+	stuck_perst = stuck;
+	settle();
+	hakios_wifi_init();
+	CHECK(!early_access, "no power-up or endpoint access before cold reset (%u)", early_access);
+	if (stuck) {
+		CHECK(!sbl_starts && !port_writes && !pin_high(PIN_ENABLE_AT), "stuck PERST: no training, enable low");
+	} else {
+		CHECK(disabled_before_start && sbl_starts == 1, "radio held off before new start");
+		quieted("fresh start after panic");
+	}
+}
+
+static void previous_panic(void) { inherited(false); }
+static void perst_stuck(void) { inherited(true); }
+
+static int
+close_and_reopen(void)
+{
+	exchange();
+	hakios_wifi_radio_off_asked();
+	/* mode + optional hw_debug, as in a real request. */
+	uint8_t off[18];
+	memcpy(off, mode_off, sizeof(mode_off));
+	off[5] = 11;
+	memcpy(off + 14, (uint8_t[]){ 0x10, 1, 0, 0 }, 4);
+	CHECK(!transport->send(driver_port, 7, 0x4010, off, sizeof(off)), "OFF with option");
+	hakios_wifi_radio_down();
+	CHECK(!mhi_resets && !pin_high(PIN_PERST_AT), "no RESET after OFF");
+	CHECK(hakios_wifi_radio_up() == 0, "retrain may reopen the endpoint");
+	WAIT_FOR(services_up == 2, 2000);
+	CHECK(services_up == 2 && hakios_wifi_radio_registers(&(uint32_t){ 0 }) == BAR_AT, "fresh window");
+	transport->close(driver_port);
+	return 0;
+}
+
+static void
+off_restart(void)
+{
+	phone("wifi_step=5 wifi_pause=0 wifi_mhi_start=1");
+	driver_starts = close_and_reopen;
+	hakios_wifi_init();
+	quieted("retrain after a sealed endpoint");
+}
+
+static int
+legacy_off(void)
+{
+	exchange();
+	hakios_wifi_radio_off_asked();
+	CHECK(!transport->send(driver_port, 7, 0x4010, mode_off, sizeof(mode_off)), "legacy OFF");
+	transport->close(driver_port);
+	return 0;
+}
+
+static void
+off_opt_out(void)
+{
+	phone("wifi_step=5 wifi_pause=0 wifi_off_guard=0");
+	driver_starts = legacy_off;
+	hakios_wifi_init();
+	CHECK(mhi_resets == 1 && !SAID("endpoint closed"), "comparison keeps the old handshake");
+	quieted("comparison");
+}
+
+static void
+panic_no_dbi(void)
+{
+	phone("wifi=1");
+	driver_starts = exchange;
+	hakios_wifi_init();
+	WAIT_FOR(!whole_runs, 5000);
+	CHECK(link_up(), "test requires a live link");
+	/* Freeze the receiver as on the one remaining CPU. */
+	lck_mtx_lock(&qca_lock);
+	panic_check = true;
+	hakios_wifi_quiesce();
+	CHECK(!panic_io, "panic made %u endpoint or DBI accesses", panic_io);
+	quieted("panic with a live port");
+	lck_mtx_unlock(&qca_lock);
+}
+
 /* What the radio writes is not believed: a place outside its ring, a message in no buffer, one too long, one never given. */
 static int
 lies(void)
@@ -1521,6 +1702,16 @@ panics(void)
 	CHECK(hung == 0, "a panic at write %u: an access nobody answers, at %#x", panics_at, last_stray);
 	CHECK(quiet_now(), "a panic at write %u: the radio is not off", panics_at);
 	_exit(failures != 0);
+}
+
+static void
+panic_enabling_dma(void)
+{
+	phone("wifi_step=3 wifi_pause=0");
+	panic_now = panics;
+	cut_at_sctlr = true;
+	hakios_wifi_init();
+	CHECK(false, "did not reach the enabling write");
 }
 
 static unsigned
@@ -2034,6 +2225,9 @@ static const struct {
 	{ "reset_drop_poll", reset_drop_poll },
 	{ "firmware_gives_up", firmware_gives_up },
 	{ "switched_off", switched_off },
+	{ "off_fast_drop", off_fast_drop }, { "wlfw_fast_drop", wlfw_fast_drop },
+	{ "panic_enabling_dma", panic_enabling_dma }, { "off_restart", off_restart }, { "off_opt_out", off_opt_out },
+	{ "previous_panic", previous_panic }, { "perst_stuck", perst_stuck }, { "panic_no_dbi", panic_no_dbi },
 	{ "the_radio_lies", the_radio_lies },
 	{ "rings_go_round", rings_go_round },
 	{ "seven_hundred_messages", seven_hundred_messages },

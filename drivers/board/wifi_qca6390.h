@@ -27,6 +27,8 @@
  *   wifi_return=1      when the steps are over, back to the loader instead of starting the system
  *   wifi_mhi_start=1   QCA6390 only (default off, the K40's board.dts turns it on): wait for the QCA6390 mission event and M0, refresh event
  *                      doorbells, start the channels directly and allow one full retry before the driver's handoff.
+ *   wifi_off_guard=0   QCA6390 only (default 1): 0 disables the OFF and WLFW endpoint gate, panic GPIO path and checked
+ *                      cold reset before training (for comparison only).
  *   wifi_loud=1        with wifi=1: nothing of what the steps and the driver say is kept back
  *
  * Memory: none of the SoC's low addresses is needed and none of a reservation's: ordinary memory of the kernel's, in
@@ -34,7 +36,7 @@
  * sees nothing else: 5 MB for MHI and the firmware's file, 7.5 MB the firmware runs in, 64 MB for ath11k's rings and
  * buffers. The GPU has an SMMU of its own, and the DSPs contexts of their own in this one.
  *
- * The way out is one, qca_stop(): the driver down (its "mode off"), the link's thread ended, MHI's reset, the radio off the
+ * The way out is one, qca_stop(): the driver down (its "mode off"), the link's thread ended, the radio off the
  * bus and in reset with its enable low, the port reset, and only then its context of the SMMU taken away. It is taken after
  * the steps however far they went, at a run's end and, without sleeping or a lock, on a panic's way back to the loader.
  */
@@ -257,10 +259,59 @@ qca_irq_wait(uint32_t before)
 	}
 }
 
+/* qca_lock is the common gate for the window, MHI worker and QRTR
+ * senders. A hard IRQ only schedules work. The lock also drains any
+ * window transaction that passed the earlier off_asked test. Keep the
+ * ring memory pinned until PERST, but retire ALL device access now. */
+static void
+qca_seal(const char *reason)
+{
+	if (qca.port.sealed) return;
+	qca.port.sealed = true;
+	qca.mhi.ready = false;
+	(void)mhi_break(&qca.mhi, reason);
+	hakios_barrier();
+	tell("wifi-start: attempt=%u endpoint closed (%s)\n", qca.attempt, reason);
+}
+
+/* lx_qmi_send_request marks OFF before draining CE/DP workers. A racing
+ * RESUME_TX or another service's message must not consume the last send.
+ * ath11k qmi.c puts mandatory mode TLV 1 first, optional HW debug after it.
+ * The bytes here are our own v1 QRTR frame (qrtr_out_packet). */
+static bool
+qca_is_off(const void *data, uint32_t length)
+{
+	const struct qrtr_header *h = data;
+	const uint8_t *qmi = (const uint8_t *)(h + 1);
+	static const uint8_t mode[] = { 1, 4, 0, 4, 0, 0, 0 };
+
+	return length >= sizeof(*h) + 14 && h->type == QRTR_DATA && h->size >= 14 &&
+	    h->size <= length - sizeof(*h) && qmi[0] == 0 && qmi[3] == 0x22 && qmi[4] == 0 &&
+	    (uint32_t)(qmi[5] | qmi[6] << 8) == h->size - 7 && !memcmp(qmi + 7, mode, sizeof(mode));
+}
+
+/* The link may also disappear unsolicited. Notice the control packet
+ * before returning the RX slot or acknowledging the event ring, not
+ * later when qrtr_input delivers the queued service notification. */
+static bool
+qca_disconnect(const uint8_t *data, uint32_t length)
+{
+	struct qrtr_header h;
+	uint32_t at;
+	struct qrtr_control ctl = { 0 };
+
+	if (qrtr_frame(data, length, &h, &at) != QRTR_FRAME_OK || h.to_port != QRTR_CONTROL ||
+	    h.size < sizeof(ctl.command)) return false;
+	memcpy(&ctl, data + at, h.size < sizeof(ctl) ? h.size : sizeof(ctl));
+	return ctl.command == QRTR_BYE || (ctl.command == QRTR_DEL_SERVER &&
+	    h.size >= sizeof(ctl) && ctl.words[0] == SERVICE_WLFW);
+}
+
 /* (from mhi_look(), with the lock held) */
 static void
 qca_message(__unused void *context, const uint8_t *data, uint32_t length)
 {
+	if (qca.port.guard && qca_disconnect(data, length)) qca_seal("WLFW disconnect");
 	struct qca_packet *packet = kalloc_data(sizeof(*packet) + length, Z_WAITOK);
 
 	if (packet == NULL) {
@@ -288,7 +339,8 @@ qca_send(const void *data, uint32_t length)
 	}
 	for (unsigned ms = 0; ms < 5000; ms++) {
 		lck_mtx_lock(&qca_lock);
-		if (!qca.mhi.open) {
+		bool final = qca.port.guard && qca.off_asked;
+		if (!qca.mhi.open || (final && !qca_is_off(data, length))) {
 			lck_mtx_unlock(&qca_lock);
 			return ENOTCONN;
 		}
@@ -297,7 +349,11 @@ qca_send(const void *data, uint32_t length)
 			qca_irq_kick();
 		}
 		if (problem != NULL && strcmp(problem, MHI_SAYS_FULL) == 0) {
-			(void)mhi_look(&qca.mhi);
+			(void)mhi_look(&qca.mhi);    /* not posted yet */
+		} else if (final) {
+			/* The low TX doorbell is the last MMIO. Never unlock
+			 * between it and sealing, even on an ambiguous error. */
+			qca_seal(problem ? "OFF failed" : "OFF sent");
 		}
 		lck_mtx_unlock(&qca_lock);
 		if (problem == NULL) {
@@ -526,7 +582,13 @@ qca_port_down(void)
 		qca_irq.survey = false;       /* mhi_begin() clears the ring counters on restart */
 		qca_irq_off("radio down");
 	}
-	if (asked && !qca.port.spin) {
+	/* The 300 ms mode-off timeout is translated to ENETRESET in lx.
+	 * It is not permission to poll RESET for a further 250 ms. Also
+	 * cover an aborted send and shutdown during an unfinished start. */
+	if (qca.port.guard && (qca.off_asked || qca.port.spin || (ending && whole)))
+		qca_seal(qca.port.spin ? "panic" : "shutdown");
+	bool skip = qca.port.sealed;
+	if (asked && !qca.port.spin && !skip) {
 		answered = mhi_stop(&qca.mhi);
 		if (qca.port.lost) tell("wifi: MHI reset: link lost, skipping the remaining BAR accesses\n");
 	}
@@ -534,12 +596,13 @@ qca_port_down(void)
 	pcie_quiet(&qca.port);
 	if (!leaving && whole)
 		tell("wifi-start: attempt=%u port down lost=%u MHI reset=%s\n", qca.attempt, (unsigned)qca.port.lost,
-		    !asked ? "unused" : answered ? "answered" : "unconfirmed");
+		    !asked ? "unused" : skip ? "skipped" : answered ? "answered" : "unconfirmed");
 	if (asked) {
 		if (qca.port.spin) {
 			tell("wifi: %u: the radio is off the bus: MHI reset skipped on panic\n", step);
 			return;
 		}
+		if (skip) return;
 		printf("wifi: %u: the radio is off the bus: MHI's reset %s, the radio in reset, its enable low, the port reset\n", step,
 		    answered ? "answered" : "not answered (its reset pin ends it all the same)");
 	}
@@ -591,6 +654,10 @@ qca_firmware_up(void)
 		return "no firmware, or no memory for it";
 	}
 	lck_mtx_lock(&qca_lock);
+	if (qca.port.guard && (qca.port.sealed || !qca.port.enumerated || ending)) {
+		lck_mtx_unlock(&qca_lock);
+		return "the port is closed";
+	}
 	problem = mhi_begin(&qca.mhi, qca.port.bar, qca.memory, qca.address, size, RADIO_ADDRESSES, RADIO_ADDRESSES + RADIO_ADDRESSES_SIZE,
 	    qca_access, qca.sync_start);
 	qca.mhi.ending = &ending;
@@ -773,7 +840,7 @@ hakios_wifi_radio_registers(uint32_t *size)
 	uintptr_t bar = 0;
 
 	lck_mtx_lock(&qca_lock);
-	if (on_pcie() && qca.mhi.open && qca_access()) bar = qca.port.bar;
+	if (on_pcie() && qca.mhi.open && !(qca.port.guard && qca.off_asked) && qca_access()) bar = qca.port.bar;
 	lck_mtx_unlock(&qca_lock);
 	return bar;
 }
@@ -926,13 +993,20 @@ qca_step_link(void)
 	snprintf(last_write, sizeof(last_write), "step %u switched the radio's supplies and its port on", step);
 	qca.on = true;
 	if (qca_port_up() && !qca_retry()) return false;
+	lck_mtx_lock(&qca_lock);
+	if (qca.port.guard && (ending || qca.port.sealed || !qca.port.enumerated)) {
+		lck_mtx_unlock(&qca_lock);
+		return false;
+	}
 	window = pcie_ep_read(&qca.port, qca.port.bar + MHI_REG_VERSION);
 	uint32_t bhi = pcie_ep_read(&qca.port, qca.port.bar + MHI_REG_BHI);
 	uint32_t ee = bhi <= 0x1000 - 0x40 && !(bhi & 3) ?
 	    pcie_ep_read(&qca.port, qca.port.bar + bhi + BHI_ENVIRONMENT) : 99;
+	bool lost = qca.port.lost;
+	lck_mtx_unlock(&qca_lock);
 	printf("wifi: %u: A QCA6390 IS BEHIND THE LINK (17cb:1101), its window open at %#x: MHI's version there %#x, environment %u\n", step,
 	    hakios_board()->pcie.bar, window, ee);
-	return !qca.port.lost || qca_retry();
+	return !lost || qca_retry();
 }
 
 static bool
@@ -1105,7 +1179,9 @@ qca_init(void)
 	}
 	apps_smmu.phys = b->smmu.apps;
 	rsc.phys = b->rpmh.rsc;
-	uint32_t sync = 0;
+	uint32_t sync = 0, guard = 1;
+	qca.port.guard = !PE_parse_boot_argn("wifi_off_guard", &guard, sizeof(guard)) || guard != 0;
+	qca.port.sealed = qca.port.guard;
 	qca.sync_start = PE_parse_boot_argn("wifi_mhi_start", &sync, sizeof(sync)) && sync == 1;
 	qca_pins = ml_io_map(b->pins.tlmm, TLMM_SIZE);
 	if (qca_pins == 0 || !pcie_map(&qca.port)) {

@@ -104,6 +104,8 @@
 struct pcie_port {
 	vm_offset_t gcc, parf, phy, dbi, atu, config, bar;
 	bool mapped;
+	bool guard;                     /* wifi_off_guard: GPIO first, never probe a retired endpoint */
+	bool sealed;                    /* under qca_lock, reopened only by successful training */
 	bool lost;                      /* sticky until another PERST and training */
 	bool touched;                   /* something of the port was written: pcie_quiet() has work */
 	bool enumerated;                /* the device has answered and has its window */
@@ -177,6 +179,10 @@ pcie_linked(const struct pcie_port *p)
 	if (!p->mapped || pcie_dark(p) != NULL) {
 		return false;
 	}
+	if (p->guard) {
+		uint32_t physical = rd(p->dbi + DBI_ELBI_STATUS);
+		if (physical == PCIE_NOBODY || !(physical & PCIE_BIT(10))) return false;
+	}
 	link = rd(p->dbi + DBI_LINK);
 	return link != PCIE_NOBODY && (link & DBI_LINK_ACTIVE) != 0;
 }
@@ -187,6 +193,7 @@ pcie_linked(const struct pcie_port *p)
 static bool
 pcie_endpoint(struct pcie_port *p)
 {
+	if (p->sealed) return false;   /* no link test either, the controller may be going away */
 	if (!p->lost && pcie_linked(p)) return true;
 	p->lost = true;
 	return false;
@@ -359,14 +366,43 @@ pcie_window(struct pcie_port *p, unsigned window, uint32_t type, uint32_t from, 
 	return pcie_wait(p, at + ATU_ENABLE, PCIE_BIT(31), PCIE_BIT(31), 1000);
 }
 
+/* Check the TLMM output latch AND GPIO mux/direction. This cannot tell
+ * us the electrical level on a broken wire. No access to the port here. */
+static bool
+pcie_pin_low(unsigned pin)
+{
+	uint32_t cfg = rd(GPIO_CFG(pin));
+	return cfg != PCIE_NOBODY && (cfg & (CFG_OUTPUT | CFG_FUNCTION(15))) == CFG_OUTPUT && !(rd(GPIO_IO(pin)) & 2);
+}
+
+static bool
+pcie_low(struct pcie_port *p, unsigned pin, uint32_t configuration)
+{
+	return pcie_drive(p, pin, false, configuration) && pcie_pin_low(pin);
+}
+
 /*
  * Before the supplies are asked for: the device in reset. Pins only.
  */
 static const char *
 pcie_hold(struct pcie_port *p)
 {
+	const struct hakios_board *b = hakios_board();
 	p->touched = true;
 	p->lost = false;
+	p->sealed = p->guard;
+	if (p->guard) {
+		/* A panic can leave both enables high and the old DLL status
+		 * asserted. Give that case the full cold restart interval. */
+		bool cold = !pcie_pin_low(b->wifi.perst) || !pcie_pin_low(b->wifi.enable);
+		bool held = pcie_low(p, b->wifi.perst, PIN_RESET);
+		pcie_pause(p, 1000);
+		if (!pcie_low(p, b->wifi.enable, PIN_ENABLE) || !held) return "PERST or WLAN_EN not low";
+		if (cold) pcie_pause(p, 100000);
+		if (!pcie_pin_low(b->wifi.perst) || !pcie_pin_low(b->wifi.enable)) return "radio did not stay in reset";
+		tell("wifi-start: PERST=low enable=low cold=%u guard=1\n", (unsigned)cold);
+		return NULL;
+	}
 	if (!pcie_drive(p, hakios_board()->wifi.perst, false, PIN_RESET)) {
 		return "the pin controller does not answer";
 	}
@@ -453,6 +489,11 @@ pcie_train(struct pcie_port *p)
 		return "THE LINK DOES NOT COME UP";
 	}
 	p->link = rd(p->dbi + DBI_LINK);
+	if (p->guard) {
+		if (p->link == PCIE_NOBODY || !(p->link & DBI_LINK_ACTIVE) || !pcie_linked(p)) return "link fell during training";
+		p->sealed = false;
+		tell("wifi-start: PHY and DLL up, opening endpoint for enumeration\n");
+	}
 	return NULL;
 }
 
@@ -641,6 +682,23 @@ pcie_quiet(struct pcie_port *p)
 	if (!p->touched || !p->mapped) {
 		return;
 	}
+	if (p->guard && (p->spin || p->sealed)) {
+		/* OFF and panic: no config, BAR, DBI or MHI handshake. Even
+		 * local link status may still describe the previous endpoint.
+		 * Stop DMA before returning its stream to the SMMU. */
+		p->sealed = true;
+		bool held = pcie_low(p, b->wifi.perst, PIN_RESET);
+		pcie_pause(p, 1000);
+		bool disabled = pcie_low(p, b->wifi.enable, PIN_ENABLE);
+		hakios_barrier();
+		tell("wifi-start: pins PERST_low=%u enable_low=%u panic=%u\n",
+		    (unsigned)held, (unsigned)disabled, (unsigned)p->spin);
+		/* PARF is local; only use it if the GCC says it is powered.
+		 * A panic must not write clock or reset registers in the GCC. */
+		if (pcie_dark(p) == NULL) (void)pcie_change(p, p->parf + PARF_LTSSM, PCIE_BIT(8), 0);
+		if (!p->spin) (void)pcie_reset_port(p);
+		goto quiet;
+	}
 	dark = pcie_dark(p);
 	if (dark == NULL && !p->spin && p->enumerated && !p->lost) {
 		uint32_t command = pcie_ep_read(p, p->config + DEVICE_COMMAND);
@@ -664,6 +722,8 @@ pcie_quiet(struct pcie_port *p)
 	}
 	/* (always: a way in that ended inside this reset has left the port in it. Only the clock controller is written) */
 	(void)pcie_reset_port(p);
+quiet:
+	p->sealed = p->guard;
 	p->msi = 0;
 	p->enumerated = p->master = p->touched = false;
 }

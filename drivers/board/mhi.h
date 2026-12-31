@@ -542,6 +542,7 @@ mhi_transferred(struct hakios_mhi *m, uint64_t pointer, uint32_t code, uint32_t 
 		m->received++;
 		if (m->message != NULL && length != 0) {
 			m->message(m->context, m->memory + m->in_buffers + buffer * MHI_MESSAGE_MOST, length);
+			if (m->broken) return m->broken; /* service withdrawn: do not ring either doorbell */
 		}
 		mhi_give(m, buffer);
 		mhi_set_address(m, m->channel_bells + MHI_IN * 8, m->address + m->in_ring + m->in_write * 16);

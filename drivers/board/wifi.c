@@ -3705,8 +3705,10 @@ radio_space_on(void)
 		}
 		sleep_ms(1);
 	}
+	/* A panic at the enabling write itself must already know to undo it. */
+	radio_space.on = true;
+	hakios_barrier();
 	put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, SMMU_SCTLR_ON);
-	radio_space.on = true;                  /* (from here on there is something to take back) */
 	put(&apps_smmu, "s2cr", s2cr, radio_space.context);
 	put(&apps_smmu, "smr", smr, sees);
 
