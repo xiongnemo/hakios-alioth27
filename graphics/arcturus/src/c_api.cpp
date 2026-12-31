@@ -2026,10 +2026,14 @@ void arcturus_engine_cb_log_same(arcturus_engine_cb* cb, void (*emit)(const char
     cb->cb->logSameMap(emit);
 }
 void arcturus_engine_cb_set_same_skip(arcturus_engine_cb* cb, unsigned mode) {
+    arcturus_engine_cb_set_same_limit(cb, mode, 100);
+}
+void arcturus_engine_cb_set_same_limit(arcturus_engine_cb* cb, unsigned mode, unsigned usec) {
+    const uint64_t budget = 1000ull * (usec <= 2000 ? usec : 100);
     if (!cb) return;
     if (mode > 2) mode = 0;
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setSameSkip(mode); });
-    cb->cb->setSameSkip(mode);
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setSameSkip(mode, budget); });
+    cb->cb->setSameSkip(mode, budget);
 }
 unsigned arcturus_engine_cb_same_hits(arcturus_engine_cb* cb) {
     // Completion may run on the recorder. Do not drain its own pending jobs.
