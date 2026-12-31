@@ -12367,6 +12367,11 @@ TEST(same_skip_omits_whole_passes_keeps_the_consumer_and_rechecks_submit_bytes) 
     s.encode(*q,*a,.75);
     s.complete(q,0,1);
     s.one(*a,0,.75); // the other queue changed the epoch
+    auto late = s.job(0);
+    CHECK(late->clear(clearPass(a.get(),1,0,0,1)));
+    late->setSameSkip(1,1000000000);
+    s.encode(*late,*a,.75);
+    s.complete(late,0,1);
 }
 
 TEST(same_skip_tracks_indices_and_only_the_referenced_vertices) {
@@ -12514,6 +12519,68 @@ TEST(same_skip_never_learns_an_imported_surface_or_a_shared_texture) {
     for (auto* t : {surface.get(),shared.get()}) {
         s.one(*t,0);
         s.one(*t,0);
+    }
+}
+
+TEST(same_skip_refuses_a_constant_push_frozen_during_recording) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    for (unsigned words : {16u,400u}) {
+        SkipRig s;
+        auto a = s.make();
+        auto& k = s.prog.fs.k;
+        k.numUboRanges = 1;
+        k.uboRanges[0] = {1,0,0,words};
+        k.constlen = words / 4;
+        Bindings vs, fs;
+        vs.buffers = {{s.vertices.get(),0}};
+        fs.buffers.resize(2);
+        fs.buffers[1] = {s.constants.get(),4};
+        for (unsigned frame : {0u,1u}) {
+            auto cb = s.job();
+            s.fb[4] = uint8_t(frame);
+            CHECK(cb->draw(s.prog,clearPass(a.get(),0,0,0,1),wholeDraw(6),vs,fs));
+            // Submit sees the same bytes, but the oversized unaligned
+            // range did not fit in the GPU copy area. Its IB holds 1.
+            s.fb[4] = 0;
+            unsigned hit = frame && words == 16;
+            s.complete(cb,hit,1-hit);
+        }
+    }
+}
+
+TEST(same_skip_preserves_the_first_head_and_quick_heads_in_a_trimmed_batch) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig s;
+    auto a = s.make(), b = s.make(), c = s.make();
+    const auto before = render::trimPassZ;
+    render::trimPassZ = true;
+    for (unsigned i=0; i<2; ++i) {
+        auto cb = s.job();
+        cb->setGmem(true);
+        cb->setGmemMinDraws(32);
+        s.encode(*cb,*a);
+        s.encode(*cb,*b);
+        s.encode(*cb,*c,i*.25);
+        s.complete(cb,i*2,3-i*2);
+    }
+    render::trimPassZ = before;
+}
+
+TEST(same_skip_never_cuts_a_stream_owned_by_a_late_packet_instrumenter) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    for (unsigned mode : {0u,1u,2u}) {
+        SkipRig s;
+        auto a = s.make();
+        s.prime(*a);
+        auto cmd = s.job();
+        // The profiler only chooses its sample after closePass(). Even
+        // on a short stream the original offsets must not be authorised.
+        cmd->setProfile(true);
+        if (mode == 0) cmd->setGlass(1,1);
+        else cmd->setPassClock(1,1,mode == 2);
+        s.encode(*cmd,*a);
+        s.complete(cmd,0,1);
+        s.one(*a,0); // do not train on a stream handed to an instrumenter
     }
 }
 

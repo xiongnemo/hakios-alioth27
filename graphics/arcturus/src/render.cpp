@@ -621,6 +621,8 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
 // one IBO table, and each keeps its own sixteen 16-byte sampler slots.
 constexpr uint32_t kConstCopyEnd = kTableFsAt + 4096;
 constexpr uint32_t kCompactCopies = kTableFsAt + 2 * (kCompactDrawTextureSlots * 64 + kMaxDrawSamplerSlots * 16);
+static_assert(kConstCopyEnd >= kCompactCopies + samemap::CopyRoom && kTableVsAt <= kTableFsAt,
+              "the shape key must reject every CPU-frozen push");
 constexpr uint32_t kWideBytes = 2 * (kMaxDrawTextureSlots * 64 + kMaxDrawSamplerSlots * 16);
 static_assert(kMaxDrawTextureSlots <= kMaxTextureSlots && kTableVsAt + kMaxVertexBuffers * 64 + kWideBytes < kConstCopyEnd,
               "the largest descriptor tables leave room for constants");
@@ -5459,7 +5461,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_ = takePass();
         if (same_ && same_->mode) {
             open_->sameStart = stream_.size();
-            open_->sameFull = !seedQuick || !seedNoCcu;
+            // A following trimmed colour pass can inherit depth/LRZ
+            // preparation from this head, even if no draw survives here.
+            open_->sameFull = render::trimPassZ || !seedQuick || !seedNoCcu;
         }
         if (move.temp) moveMask(*parked_, move);
         open_->pass = pass;
@@ -7254,10 +7258,13 @@ void CommandBuffer::closePass(bool flushCache) {
         }
     }
     if (same_ && same_->mode && open_->sameIdx < same_->candidates.size()) {
+        const auto started = queue_.gpu().transport().nowNs();
         auto& c = same_->candidates[open_->sameIdx];
+        // The late profilers can insert packets at submit. The stamp
+        // allocations do not exist yet, so veto on the request itself.
         if (!c.why && !open_->gmem && !open_->smallTile && !open_->wroteSsbo && !open_->bufferStores &&
             !open_->precedingResolve && !open_->goesOn && !open_->missed && open_->draws == 1 && !profileDraws_ &&
-            !(glass_ && glass_->stamps) && !(passClock_ && passClock_->stamps)) {
+            !glass_ && !passClock_) {
             // A static init or a CCU transition can be inherited even by a
             // later pass with a different target. Only remove the local IB.
             c.begin = open_->sameStart;
@@ -7277,6 +7284,7 @@ void CommandBuffer::closePass(bool flushCache) {
                 }
             }
         } else c.why = "route";
+        same_->stats.ns += queue_.gpu().transport().nowNs()-started;
     }
     stampEnd(open_->tuneIdx);
     if (small && !flushCache) {

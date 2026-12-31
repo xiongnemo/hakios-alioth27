@@ -10,6 +10,8 @@
 #include <cstring>
 
 namespace arcturus::engine::samemap {
+// No textures and no IBOs, so drawTable uses its compact layout.
+constexpr unsigned CopyRoom = 1536;
 constexpr unsigned Frames = 12, Passes = 64, Vertices = 64, Bytes = 8192;
 using BytesOf = std::vector<uint8_t>;
 
@@ -110,6 +112,7 @@ struct Candidate {
             base = d.baseVertex;
         } else start = d.vertexStart;
         field(indexBytes); field(base); field(start);
+        uint64_t copies = 0;
         for (unsigned stage = 0; stage != 2; ++stage) {
             const auto& k = stage ? p.fs.k : p.vs.k;
             const auto& plan = *(stage ? p.sameFs : p.sameVs);
@@ -137,6 +140,13 @@ struct Candidate {
                 const auto& x = b.buffers[r.block];
                 if (x.offset > x.buffer->bo().size() ||
                     (uint64_t(r.startDword)+r.sizeDwords)*4 > x.buffer->bo().size()-x.offset) return "padded";
+                // placeCopies shares the GPU copy area across VS and FS.
+                // An unaligned push that cannot fit is snapped by the CPU
+                // during draw(), so final submit bytes cannot authorize it.
+                if ((x.buffer->gpuAddress()+x.offset+4ull*r.startDword) & 15) {
+                    copies += 4ull*r.sizeDwords;
+                    if (copies > CopyRoom) return "early-copy";
+                }
             }
         }
         for (unsigned i = 0; i < p.vs.numInputs; ++i) {

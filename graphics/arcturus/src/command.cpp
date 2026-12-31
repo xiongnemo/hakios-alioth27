@@ -950,17 +950,22 @@ void CommandBuffer::logPassClock(void (*emit)(const char*)) const {
 
 
 void CommandBuffer::setSameSkip(unsigned mode, uint64_t budgetNs) {
-    if (counts_.draws || status() != kNotEnqueued || mode > 2 || a6xx::kChipId != 0x06050002u) return;
+    // Enrolling halfway through a command buffer loses its earlier
+    // writers. Profile and perf stamps may already be present.
+    if (counts_.draws || counts_.clears || counts_.dispatches || counts_.copies || counts_.passes ||
+        status() != kNotEnqueued || mode > 2 || a6xx::kChipId != 0x06050002u) return;
     if (!mode) {
         if (same_ && same_->mode) same_.reset();
         return;
     }
     if (same_) return;
+    const auto start = queue_.gpu().transport().nowNs();
     same_ = std::make_shared<samemap::Job>();
     same_->mode = mode;
     same_->budget = budgetNs;
     same_->candidates.reserve(32);
     same_->writes.reserve(64);
+    same_->stats.ns = queue_.gpu().transport().nowNs()-start;
 }
 unsigned CommandBuffer::sameHits() const {
     return same_ && same_->mode ? same_->stats.hit : 0;
@@ -985,7 +990,7 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
         if (Cache::active.fetch_add(1) < 4) pool = std::make_shared<Cache>();
         else --Cache::active;
     }
-    const bool feasible = pool && !j.append && !j.overflow && !over() &&
+    const bool feasible = !glass_ && !passClock_ && pool && !j.append && !j.overflow && !over() &&
         runs.size()+j.candidates.size() <= Gpu::kMaxSubmitCmds && gpu.samePoll();
     j.done = std::make_shared<std::atomic<int>>(0);
     const auto generation = gpu.sameGeneration();
@@ -1105,8 +1110,16 @@ void CommandBuffer::setSameMap(unsigned nth, unsigned window, unsigned threshold
 }
 
 void CommandBuffer::sameWrite(const Bo* bo) {
-    if (same_->mode && same_->writes.size() >= 128) same_->overflow = true;
-    else ++same_->writes[bo];
+    auto& j = *same_;
+    if (!j.mode) { ++j.writes[bo]; return; }
+    if (j.overflow || j.writes.size() >= 128 || (j.mode == 1 && j.stats.ns >= j.budget)) {
+        j.overflow = true;
+        return;
+    }
+    auto& timer = queue_.gpu().transport();
+    const auto now = timer.nowNs();
+    ++j.writes[bo];
+    j.stats.ns += timer.nowNs()-now;
 }
 
 void CommandBuffer::sameAppend(CommandBuffer& other) {
