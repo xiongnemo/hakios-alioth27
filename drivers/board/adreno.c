@@ -2163,7 +2163,8 @@ gmu_start(bool waking)
 	 */
 	if (waking) {
 		hakios_barrier();
-		if ((rd(gmu.base + GMU_RSCC_CONTROL_ACK) & 2) || rd(rscc.base + RSCC_SEQ_BUSY_DRV0)) return false;
+		/* (the sequencer is busy while its channel sleeps: it is waited for below, after the request) */
+		if (rd(gmu.base + GMU_RSCC_CONTROL_ACK) & 2) return false;
 	} else {
 		rscc_show();
 	}
@@ -2989,8 +2990,7 @@ rest_gmu_restart(void)
 	rest_gmu_hz = 0;
 	if (gmu_runs || gmu_talks || core_is_on || rsc_awake || !rest_gmu_ready() ||
 	    rd(gmu.base + GMU_CM3_SYSRESET) != 1 || (rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON) ||
-	    !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP) || rd(rscc.base + RSCC_SEQ_BUSY_DRV0) ||
-	    (rd(gmu.base + GMU_RSCC_CONTROL_ACK) & 2)) {
+	    !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP) || (rd(gmu.base + GMU_RSCC_CONTROL_ACK) & 2)) {
 		hakios_say("gpu-rest: GMU restart refused before step 14\n");
 		return false;
 	}

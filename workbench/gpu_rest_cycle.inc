@@ -5,7 +5,7 @@ static uint32_t gx_model_ring[RING_WORDS];
 static unsigned gx_model_commands;
 static bool gx_omit_write, gx_no_halt, gx_inject, gx_drop_req;
 enum gx_after_req {
-	GX_OK, GX_HANDSHAKE, GX_SEQ_STUCK, GX_NOT_HELD, GX_NO_CLOCK, GX_NO_CONTEXT,
+	GX_OK, GX_HANDSHAKE, GX_NOT_HELD, GX_NO_CLOCK, GX_NO_CONTEXT,
 	GX_PLAIN_MAIR, GX_DOMAIN_ON, GX_LOST_TLB
 };
 static enum gx_after_req gx_fault;
@@ -52,12 +52,11 @@ gx_model_write(vm_offset_t addr, uint32_t value)
 		*reg(rscc.base + RSCC_RSC_STATUS0_DRV0) &= ~RSCC_ASLEEP;
 	if (addr == GMU + GMU_RSCC_CONTROL_REQ && value == 1) {
 		gx_req = true;
-		if (gx_fault == GX_HANDSHAKE || gx_fault == GX_SEQ_STUCK) *reg(rscc.base + RSCC_SEQ_BUSY_DRV0) = 0x11;
+		if (gx_fault == GX_HANDSHAKE) *reg(rscc.base + RSCC_SEQ_BUSY_DRV0) = 0x11;
 	}
 	if (addr == GMU + GMU_RSCC_CONTROL_REQ && !value && gx_req) {
 		vm_offset_t cb = SMMU + smmu_context(&core_space);
 		switch (gx_fault) {
-		case GX_HANDSHAKE: *reg(rscc.base + RSCC_SEQ_BUSY_DRV0) = 0; break;
 		case GX_NOT_HELD: *reg(rscc.base + RSCC_RSC_STATUS0_DRV0) = 0x1000000; break;
 		case GX_NO_CLOCK: *reg(GPUCC + GPUCC_SMMU_VOTE_CBCR) = CBCR_OFF; break;
 		case GX_NO_CONTEXT: *reg(cb + SMMU_CB_TCR) = 0x4; break;
@@ -231,17 +230,19 @@ static void gx_no_rscc(void) {
 	    "report the missing sleep bit, release the request");
 }
 
-/* A sequencer which waits for the request to drop must still be idle
- * and the sleep bit must still hold before this can count as a sleep. */
+/* Asleep, the sequencer stands in its program and stays busy until the
+ * wake request: on the phone it read 1 for 128 ms and the restart after
+ * a hang gave up over it (rec163, 12-31). Linux does not look at it here
+ * either. The sleep bit must still hold. */
 static void
 gx_release_first(void)
 {
 	gx_setup(false, false);
 	gx_fault = GX_HANDSHAKE;
 	CHECK(gx_rest_start() && logged("cycle PASS") && logged("seq_req=0x11") &&
-	    logged("seq_end=0 ") && logged("CB0 ok llc=0 mair1=0") &&
+	    logged("seq_end=0x11 ") && logged("CB0 ok llc=0 mair1=0") &&
 	    gx_rest.wakes == 1 && !kll.changed && !kll.online && !kll_mapping,
-	    "no LLC, sequencer idle on release: %s", log_text);
+	    "no LLC, sequencer busy while asleep: %s", log_text);
 }
 static void
 gx_after_drop(enum gx_after_req fault, bool lease, const char *cause, const char *value)
@@ -255,7 +256,16 @@ gx_after_drop(enum gx_after_req fault, bool lease, const char *cause, const char
 	    !hakios_gpu_submit(NULL, NULL, 0, false) && logged(cause) && logged(value),
 	    "named failure on drop: %s", log_text);
 }
-static void gx_seq_stuck(void) { gx_after_drop(GX_SEQ_STUCK, false, "FAILED RSCC sequencer", "seq_end=0x11"); }
+/* ...and after the wake request it must come to rest, or nothing more is written to the GMU. */
+static void
+gx_seq_stuck(void)
+{
+	gx_setup(true, false);
+	CHECK(gx_sleep() && gx_rest.phase == GX_SLEEP, "asleep with a busy sequencer: %s", log_text);
+	rest_hfi_fault = REST_HFI_BUSY;
+	CHECK(!gx_wake() && gx_rest.phase == GX_FAILED && dvfs_blocked && !gx_rest.wakes && !core_runs &&
+	    !*reg(GMU + GMU_RSCC_CONTROL_REQ), "a sequencer that never rests: %s", log_text);
+}
 static void gx_not_held(void) { gx_after_drop(GX_NOT_HELD, true, "FAILED RSCC lost sleep", "status_end=0x1000000"); }
 static void gx_cx_gate(void) { gx_after_drop(GX_NO_CLOCK, false, "FAILED CX clocks", "SMMU_VOTE_CBCR=0x80000000"); }
 static void gx_cb_tcr(void) { gx_after_drop(GX_NO_CONTEXT, true, "FAILED CB0", "TCR=0x4 "); }

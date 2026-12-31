@@ -126,9 +126,13 @@ gx_retained(void)
 static bool
 gx_rscc_sleep(void)
 {
-	/* alioth 16.5 releases REQ as soon as STATUS0[16] is seen, also
-	 * on timeout. Check that the sequencer drains AFTER that edge and
-	 * sleep remains asserted. Never log while holding the request up. */
+	/* alioth 16.5 and Linux (a6xx_rpmh_stop) release REQ as soon as
+	 * STATUS0[16] is seen, also on timeout. The sequencer is NOT waited
+	 * for: asleep, it stands in its program until the wake request and
+	 * says busy all the while (1 after 128 ms on the phone, rec163,
+	 * 12-31). The wake waits for it (rest_gmu_restart's step, as
+	 * a6xx_rpmh_start). Sleep must remain asserted once REQ is down.
+	 * Never log while holding the request up. */
 	uint64_t begin = now_us();
 	wr(gmu.base + GMU_RSCC_CONTROL_REQ, 1);
 	uint32_t status = gx_rscc_wait(RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP);
@@ -136,10 +140,9 @@ gx_rscc_sleep(void)
 	wr(gmu.base + GMU_RSCC_CONTROL_REQ, 0);
 	rsc_awake = false;
 	uint64_t release = now_us();
-	uint32_t end = gx_rscc_wait(RSCC_SEQ_BUSY_DRV0, ~0u, 0);
+	uint32_t end = rd(rscc.base + RSCC_SEQ_BUSY_DRV0);
 	uint32_t held = rd(rscc.base + RSCC_RSC_STATUS0_DRV0);
-	const char *reason = !(status & RSCC_ASLEEP) ? "RSCC asleep" : end ? "RSCC sequencer" :
-	    !(held & RSCC_ASLEEP) ? "RSCC lost sleep" : NULL;
+	const char *reason = !(status & RSCC_ASLEEP) ? "RSCC asleep" : !(held & RSCC_ASLEEP) ? "RSCC lost sleep" : NULL;
 	if (reason || gx_rest.mode == 1 || !gx_rest.wakes)
 		hakios_say("gpu-rest: RSCC status_req=%#x seq_req=%#x seq_end=%#x status_end=%#x req_us=%llu drain_us=%llu\n",
 		    status, seq, end, held, (unsigned long long)(release - begin), (unsigned long long)(now_us() - release));

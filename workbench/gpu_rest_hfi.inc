@@ -18,7 +18,10 @@ rest_hfi_write(vm_offset_t address, uint32_t value)
 	boot_hfi_write(address, value);
 	if (address == GMU + GMU_RSCC_CONTROL_REQ) {
 		*reg(GMU + GMU_RSCC_CONTROL_ACK) = rest_hfi_fault == REST_HFI_NO_ACK ? 0 : value;
+		/* (as on the phone: busy as long as the channel sleeps) */
 		if (value == 1) *reg(rscc.base + RSCC_RSC_STATUS0_DRV0) |= RSCC_ASLEEP;
+		if (value == 1) *reg(rscc.base + RSCC_SEQ_BUSY_DRV0) = 1;
+		if (value == 2) *reg(rscc.base + RSCC_SEQ_BUSY_DRV0) = 0;
 		if (value == 2 && rest_hfi_fault != REST_HFI_ASLEEP) *reg(rscc.base + RSCC_RSC_STATUS0_DRV0) &= ~RSCC_ASLEEP;
 		if (value == 2 && rest_hfi_fault == REST_HFI_BUSY) *reg(rscc.base + RSCC_SEQ_BUSY_DRV0) = 1;
 	}
