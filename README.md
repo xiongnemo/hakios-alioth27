@@ -74,7 +74,7 @@ iOS 27.2 on a Redmi K40, 27 to 29 December 2026, drawn by the phone's GPU.
 
 ## Status
 
-As of 31 December 2026, **iOS 27.2 boots to the home screen on a Redmi K40**. The RAM setup loses its
+As of 1 January 2027, **iOS 27.2 boots to the home screen on a Redmi K40**. The RAM setup loses its
 changes on reboot. The table also covers separate development tests, including persistent storage and camera capture. The kit uses RAM only. The table distinguishes what the
 **owner** tried on the phone from what the phone's **logs** recorded. A host test alone does not count.
 
@@ -86,13 +86,13 @@ changes on reboot. The table also covers separate development tests, including p
 | Brightness | Works | Owner · Adjusted in Control Center and automatically. |
 | Touch | Works | Owner and logs · Taps, scrolling and switching apps on the touchscreen. |
 | Side and volume buttons | Works | Owner · Screen off and on, volume up and down. |
-| Adreno 650 / Metal | Works | Logs · Arcturus draws the home screen and apps. [System Check](https://github.com/xiongnemo/ios-system-check) ran 194 graphics tests on 31 December. **189 passed, 0 failed, 5 skipped**, no crashes. |
+| Adreno 650 / Metal | Works | Logs · Arcturus draws the home screen and apps. [System Check](https://github.com/xiongnemo/ios-system-check) ran 194 graphics tests on 1 January 2027. **189 passed, 0 failed, 5 skipped**, no crashes. A hung GPU is restarted after about five seconds and the system carries on: three of three in tests. |
 | CPU and thermal control | Works | Logs · CPU clusters reached 2,419 and 2,841 MHz. The phone reduces clocks as it warms up. |
 | Wi-Fi | Works | Owner and logs · Joined a network, transferred data on both bands and browsed in Safari. |
 | Bluetooth | Partly | Owner · Paired and connected with another phone. Headphones and other accessories are untested. |
 | Audio output | Partly | Owner and logs · Both speakers play system sounds. The amplifiers stop at −12 dB relative to full scale, or at −30 dB without the phone's own calibration files. Room sound levels were not measured. |
 | Microphone input | Not tested | Logs · The codec delivered digital test zeros. No recording from a real microphone was verified. |
-| Rear camera | Partly | Logs · The main IMX582 gives a live preview. Photos taken at 1× and at a 2× crop reached Photos. Camera is off in the kit. In camera tests, stills default to 4224 × 2376 (16:9). The 4:3 mode is experimental. |
+| Rear camera | Partly | Logs · The main IMX582 gives a live preview. Photos taken at 1× and at a 2× crop reached Photos. Camera is off in the kit. In camera tests, stills default to 4:3 and show the same view as the viewfinder. Colour and focus have not been judged by a person. |
 | Other cameras and video | Not tested | Logs · Only the main rear camera is driven. No video recording result yet. |
 | Flashlight | Works | Owner and logs · On, off and brightness changes from Control Center. |
 | NFC | Partly | Owner and logs · The test reader repeatedly read a contactless card. Core NFC and payments are unverified. |
@@ -104,7 +104,7 @@ changes on reboot. The table also covers separate development tests, including p
 | Light sensor | Works | Owner and logs · iOS received readings and adjusted brightness. |
 | Vibration | Partly | Owner · Felt after the first few minutes of a run. |
 | Infrared | Partly | Logs · The controller sent a test frame. No receiver was used. |
-| Notes and Calendar widgets | Partly | Logs · They show content on a RAM boot. Some storage boots showed grey placeholders. |
+| Notes and Calendar widgets | Partly | Logs · They show content on a RAM boot and on a storage boot with data kept from an earlier run. |
 | Lock screen customization | Partly | Logs · The editor opens. Saving a change has not been verified. |
 
 Panel refresh rate and app frame rate can differ. A brief tear was seen when opening Settings. See the

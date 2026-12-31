@@ -97,7 +97,9 @@ foreach ($file in $Adb, $Fastboot) {
 }
 if ($Screenshot) {
     $script:Phase = 'loader'
-    $loader = @(Get-Listed $Fastboot 'fastboot' | Where-Object { -not $Serial -or $_ -ceq $Serial })
+    # (the running loader has a USB serial of its own: the phone's, as Android says it, does not name it)
+    $loader = @(Get-Listed $Fastboot 'fastboot')
+    if ($Serial -and $loader -ccontains $Serial) { $loader = @($Serial) }
     if ($loader.Count -ne 1) { throw 'no iOS started from here is running' }
     $s = @('-s', $loader[0])
     if ((Invoke-Tool $Fastboot ($s + @('getvar', 'product'))) -notmatch 'product:\s*xnuloader(\s|$)') { throw 'the phone is in its own fastboot' }
