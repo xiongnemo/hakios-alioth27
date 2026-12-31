@@ -611,12 +611,8 @@ struct GmemPlan {
     // the attachments given no share (a mask): gmemPlan's LIKELY left them out. A draw that would write or read one
     // cannot be drawn in these tiles (gmemNeeds); its pass ends there, as at any draw a tile cannot replay.
     uint32_t unplanned = 0;
-    // Of those, the ones written for nothing: stored by nothing (DontCare, no resolve) and read by no draw of the pass's
-    // like (a framebuffer fetch: CommandQueue::everRead). CoreAnimation's main pass writes its path renderer's colour
-    // into attachment 1, RGBA16F, which it then throws away; with a bin of its own (8 bytes a pixel of the pass's 16)
-    // the screen was 38 bins, not 20, and a pass of 14 draws took 4.8 ms. A draw's output to one is not written (no
-    // register for the slot, RB_MRT_CONTROL 0: Options::deadMrt), and a draw that reads one ends the tiles before it, as
-    // a draw into an unplanned one does -- its like then never has it dead again.
+    // Disable output registers for slots without storage. The first
+    // actual write or fetch ends this plan before encoding that draw.
     uint32_t dead = 0;
     // the render area, X0 Y0 X1 Y1 inclusive (what the draws can touch), the grid's corner (aligned to the tile
     // alignment) and the bins over it

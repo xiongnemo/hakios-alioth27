@@ -746,6 +746,13 @@ The first command buffer logs `frP: order startup`. In a sampled frame
 map, `frP: order` reports the prefix and ordered draw counts and whether
 the pass needed a transition. These count encoded draws before binning.
 
+GMEM reserves space from recent attachment history. Every actual colour
+write and framebuffer fetch takes priority over the prediction, including
+a read and write to the same slot. A first use outside that plan ends
+the current piece before the draw and starts a full plan. A colour written
+or cleared earlier survives this internal boundary even if its final
+store is DontCare. Bit 31 of `metal_gmem_off` is now redundant.
+
 For a separate A650 trial use `metal_gmem_split=backboardd` (off by
 default). Leave automatic GMEM, normal draw thresholds and static groups
 at their shipping settings. Keep `metal_gmem_native=backboardd` identical
