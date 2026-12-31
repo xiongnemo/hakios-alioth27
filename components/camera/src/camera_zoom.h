@@ -8,20 +8,26 @@
 
 #define CAMERA_WIDE_BASE 2.0
 
+/* 1: the two buttons, 2: only traced, 0: as Apple has them. The K40's live rear camera (alioth_cam=1 cam=5) has the buttons
+ * by itself since both were seen right on the phone. A word given twice or with another value leaves everything alone. */
 static inline unsigned
 camera_zoom_option(const char *args)
 {
-	unsigned mode = 0;
+	static const char *const keys[] = { "cam_zoom=", "alioth_cam=", "cam=" };
+	int value[3] = { -1, -1, -1 };
 	for (const char *p = args; *p;) {
 		while (*p == ' ') ++p;
 		size_t n = strcspn(p, " ");
-		if (n >= 9 && !memcmp(p, "cam_zoom=", 9)) {
-			if (mode || n != 10 || (p[9] != '1' && p[9] != '2')) return 0;
-			mode = (unsigned)(p[9] - '0');
+		for (unsigned k = 0; k < 3; ++k) {
+			size_t l = strlen(keys[k]);
+			if (n < l || memcmp(p, keys[k], l)) continue;
+			if (value[k] != -1 || n != l + 1 || p[l] < '0' || p[l] > '9') return 0;
+			value[k] = p[l] - '0';
 		}
 		p += n;
 	}
-	return mode;
+	if (value[0] == -1) return value[1] == 1 && value[2] == 5;
+	return value[0] <= 2 ? (unsigned)value[0] : 0;
 }
 
 static inline unsigned

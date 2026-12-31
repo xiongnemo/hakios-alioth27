@@ -1240,6 +1240,13 @@ check_zoom_points(struct stream *s)
 	CHECK(camera_zoom_option("cam=5 cam_zoom=1 x=0") == 1 && camera_zoom_option("cam_zoom=2") == 2 &&
 	    !camera_zoom_option("cam_zoom=10") && !camera_zoom_option("xcam_zoom=1") &&
 	    !camera_zoom_option("cam_zoom=1 cam_zoom=2"), "whole, unambiguous boot word");
+	CHECK(camera_zoom_option("alioth_cam=1 cam=5 cam_graph_trace=1") == 1 && camera_zoom_option("cam=5 alioth_cam=1") == 1,
+	    "the K40's rear camera has the two buttons by itself");
+	CHECK(!camera_zoom_option("alioth_cam=1 cam=5 cam_zoom=0") && camera_zoom_option("cam_zoom=2 alioth_cam=1 cam=5") == 2,
+	    "the word still decides");
+	CHECK(!camera_zoom_option("cam=5") && !camera_zoom_option("alioth_cam=1 cam=1") && !camera_zoom_option("") &&
+	    !camera_zoom_option("alioth_cam=1 cam=5 cam_zoom=3") && !camera_zoom_option("alioth_cam=1 cam=5 cam_zoom=1 cam_zoom=1"),
+	    "another board, another step or an unclear word is left alone");
 	CHECK(camera_zoom_plan(1, 0, 6, false, 3, &dual, &result) &&
 	    result.raw[0] == 2 && result.raw[1] == 4 && result.raw[2] == 10 &&
 	    result.display[0] == 1 && result.display[1] == 2 && result.display[2] == 5, "two buttons and dial end");
