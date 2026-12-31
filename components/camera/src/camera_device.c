@@ -1047,6 +1047,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 * each ask.
 		 */
 		pthread_mutex_lock(&s->lock);
+		if (s->main_only && __atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
+			pthread_mutex_unlock(&s->lock);
+			return ERR_NOT_AVAILABLE;
+		}
 		s->stills_wanted++;
 		pthread_mutex_unlock(&s->lock);
 		say_once("stream: a photograph asked for", key, value);
@@ -1950,6 +1954,37 @@ same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame
  */
 static bool kernel_fault;
 
+/* The pixel handler accepts only real pictures. Do not feed it a null
+ * buffer or carry an unfulfilled shutter over into the next session. */
+static void
+worker_finished(struct stream *s)
+{
+	pthread_mutex_lock(&s->lock);
+	if (s->main_only) {
+		s->graph_running = false;
+		s->stills_wanted = 0;
+	}
+	__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&s->lock);
+}
+
+/* A cleanly unwound IMX582 session returns EPIPE until close. Only EIO
+ * forbids future opens. The kernel owns the restart budget. */
+static bool
+end_of_session(const struct stream *s, int error)
+{
+	if (s->main_only && error == EPIPE) {
+		say("IMX582 session ended, closing for a fresh reservation");
+		return true;
+	}
+	if (error == EIO) {
+		say("the kernel's camera has had a fault: no more frames");
+		__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
+		return true;
+	}
+	return false;
+}
+
 static void *
 worker(void *context)
 {
@@ -1967,6 +2002,7 @@ worker(void *context)
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
+	int open_error = device < 0 ? errno : 0;
 
 	pthread_setname_np("hakios-camera");
 	/*
@@ -1976,12 +2012,9 @@ worker(void *context)
 	 */
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	if (device < 0) {
-		if (errno == EIO) {
-			__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
-		}
-		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(errno));
-		/* (the next start takes this one back and makes a worker anew: not taken for one still running) */
-		__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
+		(void)end_of_session(s, open_error);
+		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(open_error));
+		worker_finished(s);
 		return NULL;
 	}
 	isp_init(&isp);
@@ -2004,11 +2037,7 @@ worker(void *context)
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
-				if (n < 0 && errno == EIO) {
-					say("the kernel's camera has had a fault: no frames");
-					__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
-					break;
-				}
+				if (n < 0 && end_of_session(s, errno)) break;
 				continue;
 			}
 			if (head.unused == HAKIOS_CAMERA_LOAN) {
@@ -2059,6 +2088,7 @@ worker(void *context)
 		}
 		uint64_t r0 = mach_absolute_time();
 		n = read(device, mapped ? (void *)&loan : (void *)buffer, bytes);
+		int read_error = n < 0 ? errno : 0;
 		uint64_t r1 = mach_absolute_time();
 
 		const struct hakios_camera_frame *f = mapped ? &loan.frame : (const void *)buffer;
@@ -2081,12 +2111,8 @@ worker(void *context)
 			continue;
 		}
 		if (n != (ssize_t)bytes) {
-			if (n < 0 && errno == EIO) {
-				say("the kernel's camera has had a fault: no more frames");
-				__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
-				break;
-			}
-			failures += n < 0 && errno == EAGAIN ? 0 : 1;
+			if (n < 0 && end_of_session(s, read_error)) break;
+			failures += read_error == EAGAIN ? 0 : 1;
 			continue;
 		}
 		failures = 0;
@@ -2271,7 +2297,7 @@ worker(void *context)
 	}
 	say("the frames stopped (%llu)", s->frames);
 	/* (ended by itself -- faults, reads that kept failing -- or asked to: either way ended, so a start starts it again) */
-	__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
+	worker_finished(s);
 	return NULL;
 }
 
@@ -2299,15 +2325,17 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	OSStatus status = 0;
 
 	pthread_mutex_lock(&run_lock);
-	if (graph) {
-		pthread_mutex_lock(&s->lock);
-		s->graph_running = true;
-		pthread_mutex_unlock(&s->lock);
-		say("stream: the graph starts the stream (format %d)", s->format_index);
-	}
-	if (s->worker_started && !__atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
+	/* Publish delivery to a running worker under the same lock as
+	 * worker_finished. If it already ended, publish it to the new one. */
+	if (graph) pthread_mutex_lock(&s->lock);
+	bool active = s->worker_started && !__atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&kernel_fault, __ATOMIC_ACQUIRE);
+	if (active && graph) s->graph_running = true;
+	if (graph) pthread_mutex_unlock(&s->lock);
+	if (active) {
+		if (graph) say("stream: the graph starts the stream (format %d)", s->format_index);
 		pthread_mutex_unlock(&run_lock);
-		return 0;               /* (its frames are coming) */
+		return 0;
 	}
 	if (__atomic_load_n(&kernel_fault, __ATOMIC_ACQUIRE)) {
 		static bool said;
@@ -2337,12 +2365,19 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
 	}
+	if (graph) {
+		pthread_mutex_lock(&s->lock);
+		s->graph_running = true;
+		pthread_mutex_unlock(&s->lock);
+		say("stream: the graph starts the stream (format %d)", s->format_index);
+	}
 	__atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&s->worker_done, false, __ATOMIC_RELEASE);
 	s->frames = 0;
 	say("stream: frames begin (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
+		worker_finished(s);
 		status = ERR_UNSUPPORTED;
 	} else {
 		s->worker_started = true;
@@ -2625,7 +2660,10 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
 
 			if (st != NULL) {
-				(void)stream_begin(st, false);
+				/* A permanently unavailable IMX582 must fail the reservation,
+				 * before another preview graph and its pools are built. */
+				OSStatus status = stream_begin(st, false);
+				if (status && stream_of(st)->main_only) return status;
 			}
 		}
 	}

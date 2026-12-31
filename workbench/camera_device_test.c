@@ -675,6 +675,7 @@ static struct {
 	uint32_t        sensor;         /* whose frames it gives */
 	uint64_t        sequence;
 	uint64_t        fault_after;    /* frames given before the camera has a fault (0: never) */
+	unsigned        pipe_at, pipe_errors; /* simulate a session that restored and needs a new fd */
 	bool            broken;         /* EIO, for the rest of the run, as the kernel's give_up() */
 } kernel = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static const char *tuning_path;         /* what /hakios/fw/camera-<chip>.isp is here (NULL: none) */
@@ -730,6 +731,12 @@ test_read(int fd, void *buffer, size_t bytes)
 	usleep(500);                    /* (a frame's time, short) */
 	pthread_mutex_lock(&kernel.lock);
 	kernel.reads++;
+	if (kernel.pipe_at == kernel.opens && (kernel.opens == 2 || kernel.sequence == 5)) {
+		kernel.pipe_errors++;
+		pthread_mutex_unlock(&kernel.lock);
+		errno = EPIPE;
+		return -1;
+	}
 	if (!kernel.broken && kernel.fault_after != 0 && kernel.sequence >= kernel.fault_after) {
 		kernel.broken = true;
 	}
@@ -751,7 +758,7 @@ test_read(int fd, void *buffer, size_t bytes)
 		f.darwin_front = HAKIOS_CAMERA_NONE;
 		f.focus = 300;  /* even a reported position must not enable a motor */
 		memcpy(f.chip, "IMX582", 7);
-		if (bytes == sizeof(f) && f.sequence == 1) {
+		if (bytes == sizeof(f) && (f.sequence == 1 || kernel.opens > 1)) {
 			memcpy(buffer, &f, sizeof(f));
 			return sizeof(f);
 		}
@@ -1633,6 +1640,53 @@ scenario_restarts_leave_nothing(void)
 	unlink(path);
 }
 
+/* Four delivered previews following a header, then a restored session
+ * ends. Reopening may also fail before its first header. Only a terminal
+ * EIO blocks all future reservations. */
+static void
+scenario_imx582_reopen(void)
+{
+	size_t bytes = HAKIOS_CAMERA_RAW + HAKIOS_CAMERA_PAGE;
+	void *p = mmap(NULL, bytes, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	CHECK(p != MAP_FAILED, "a read-only test frame");
+	if (p == MAP_FAILED) return;
+	raw_address = ((uintptr_t)p + HAKIOS_CAMERA_PAGE - 1) & ~(uintptr_t)(HAKIOS_CAMERA_PAGE - 1);
+	device_make();
+	struct stream *s = stream_of(stream_back);
+	CFArrayRef only = NULL;
+	device_copy_property(device_made, CFSTR("StreamArray"), NULL, &only);
+	CHECK(s->main_only && CFArrayGetCount(only) == 1, "the single rear device");
+	preview_configure(stream_back);
+	kernel.pipe_at = 1;
+	CHECK(stream_start(stream_back) == 0, "live");
+	CHECK(wait_for(worker_ended, 20000), "recoverable end during preview");
+	CHECK(returned == 4 && pictures == 4 && !loan_token, "four real frames before interruption");
+	CHECK(!s->graph_running && kernel.pipe_errors == 1 && kernel.closes == 1, "a broken fd is closed immediately");
+	CHECK(stream_set_property(stream_back, CFSTR("StillImageCaptureNow"), kCFBooleanTrue) == ERR_NOT_AVAILABLE &&
+	    !s->stills_wanted, "a stalled stream cannot accept a shutter");
+	CHECK(!kernel_fault, "a clean end does not latch a hard fault");
+
+	kernel.pipe_at = 2;
+	CHECK(device_request_streams(device_made, only, NULL) == 0, "reservation can reopen");
+	CHECK(wait_for(worker_ended, 20000), "recoverable end before the header");
+	CHECK(kernel.pipe_errors == 2 && kernel.closes == 2 && pictures == 4 && !kernel_fault, "no repeats or fake frames");
+	kernel.fault_after = 7;
+	CHECK(stream_start(stream_back) == 0, "restart on a new descriptor");
+	CHECK(wait_for(worker_ended, 20000), "permanent end after one more preview");
+	CHECK(returned == 5 && pictures == 5 && !bad_loan && !loan_token && !s->stills_given, "only a fresh preview");
+	CHECK(kernel_fault && !s->graph_running, "EIO keeps the stream down");
+	for (unsigned i = 0; i < 50; ++i) {
+		CHECK(device_request_streams(device_made, only, NULL) == ERR_NOT_AVAILABLE, "reject before graph allocation");
+	}
+	CHECK(stream_start(stream_back) == ERR_NOT_AVAILABLE && !s->graph_running, "a failed start cannot deliver");
+	CHECK(kernel.tries == 3 && kernel.closes == 3, "no more workers");
+	CFRelease(only);
+	CHECK(stream_stop(stream_back) == 0, "a failed stream still stops");
+	device_end();
+	CHECK(!outstanding, "all handles released");
+	munmap(p, bytes);
+}
+
 /*
  * The kernel's camera has a fault while it streams: EIO at once, from then on, for the rest of the run (open() too). The
  * frames end; the graph's later reservations and starts make no worker that fails at once each time, and a start
@@ -1832,6 +1886,7 @@ static const struct {
 	{ "photo43", scenario_photo43 },
 	{ "live_preview", scenario_live_preview },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
+	{ "imx582_reopen", scenario_imx582_reopen },
 	{ "fault_is_final", scenario_fault_is_final },
 	{ "floats_from_the_graph", scenario_floats_from_the_graph },
 };
