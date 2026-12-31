@@ -834,7 +834,20 @@ static void *test_dlsym(void *handle, const char *name);
 #pragma clang diagnostic ignored "-Wformat"
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #include "../components/camera/src/camera_isp.c"
+/* Feed the real device factory the same boot line as the live service. */
+static const char *camera_args = "";
+static int
+sysctlbyname(const char *key, void *dst, size_t *len, void *src, size_t size)
+{
+	if (strcmp(key, "kern.bootargs") || src || size || *len <= strlen(camera_args)) return -1;
+	*len = strlen(camera_args) + 1;
+	memcpy(dst, camera_args, *len);
+	return 0;
+}
+#pragma push_macro("__APPLE__")
+#define __APPLE__ 1
 #include "../components/camera/src/camera_device.c"
+#pragma pop_macro("__APPLE__")
 #pragma clang diagnostic pop
 #undef malloc
 #undef calloc
@@ -1306,6 +1319,117 @@ check_zoom_points(struct stream *s)
 	s->zoom_asked = 0;
 }
 
+static int
+dimension(CFDictionaryRef d, CFStringRef key)
+{
+	CFNumberRef n = CFDictionaryGetValue(d, key);
+	return n && n->type == T_NUMBER ? (int)n->integer : -1;
+}
+
+static bool wide_still;
+static void
+photo_given(void *block, CVPixelBufferRef pb, CMTime t)
+{
+	(void)block;
+	(void)t;
+	uint8_t *y = pb->plane[0];
+	size_t stride = pb->row_bytes[0];
+	CHECK(pb->format == PF_420F && pb->width == (wide_still ? 4224u : 4032u) &&
+	    pb->height == (wide_still ? 2376u : 3024u), "the graph owns the full-sized still pool");
+	CHECK((y[0] > 200) == !wide_still && (y[stride * (pb->height - 1)] > 200) == !wide_still &&
+	    !y[stride * (pb->height / 2)], "both edge bands survive 4:3, both fall outside explicit wide");
+	pictures++;
+}
+
+static void
+scenario_photo43(void)
+{
+	const char *on = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=1 cam_isp4=1 cam_43=1";
+	const char *off[] = { on, "", "cam_43=0", "cam_43=2", "cam_43=1 cam_43=1", "xcam_43=1", "cam_43=01" };
+	struct hakios_camera_frame f = { .width = 4000, .height = 3000, .stride = 5008, .format = 1, .black = 64 };
+	uint8_t *raw = calloc(f.height, f.stride);
+	CHECK(raw != NULL, "synthetic RAW10");
+	if (!raw) return;
+	for (unsigned i = 0; i < sizeof(off) / sizeof(*off); i++) {
+		raw_address = i ? (uintptr_t)raw : 0; /* first case has two cameras */
+		camera_args = off[i];
+		device_make();
+		CFDictionaryRef fes = CFArrayGetValueAtIndex(stream_of(stream_back)->formats, 1);
+		CFDictionaryRef outputs = CFDictionaryGetValue(fes, CFSTR("SupportedOutputs"));
+		CFDictionaryRef still = CFDictionaryGetValue(outputs, CFSTR("StillImage"));
+		CHECK(dimension(fes, CFSTR("SensorCropWidth")) == 4224 && dimension(fes, CFSTR("SensorCropHeight")) == 2376 &&
+		    dimension(still, CFSTR("NativeWidth")) == 4224 && dimension(still, CFSTR("NativeHeight")) == 2376,
+		    "unchanged without opt-in and live node");
+		device_end();
+	}
+
+	camera_args = on;
+	device_make();
+	struct stream *s = stream_of(stream_back);
+	CFArrayRef formats = NULL;
+	CHECK(!stream_copy_property(stream_back, CFSTR("SupportedFormatsArray"), NULL, &formats) &&
+	    CFArrayGetCount(formats) == 3 && s->preview4 && s->zoom_mode == 1, "three formats, preview and zoom intact");
+	CFDictionaryRef fes = CFArrayGetValueAtIndex(formats, 1);
+	CFDictionaryRef outputs = CFDictionaryGetValue(fes, CFSTR("SupportedOutputs"));
+	CFDictionaryRef still = CFDictionaryGetValue(outputs, CFSTR("StillImage"));
+	int w = dimension(still, CFSTR("NativeWidth")), h = dimension(still, CFSTR("NativeHeight"));
+	CHECK(w == 4032 && h == 3024, "Photo with format 1 must advertise a 4:3 still before pool creation");
+	CHECK(dimension(fes, CFSTR("SensorWidth")) == 4224 && dimension(fes, CFSTR("SensorHeight")) == 3168 &&
+	    dimension(fes, CFSTR("VideoMaxFrameRate")) == 30 && dimension(fes, CFSTR("FrontEndScalerOutputWidth")) == 2304 &&
+	    dimension(fes, CFSTR("FrontEndScalerOutputHeight")) == 1728, "same sensor, rate and FES match");
+	CHECK(dimension(fes, CFSTR("SensorCropWidth")) == w && dimension(fes, CFSTR("SensorCropHeight")) == h &&
+	    dimension(fes, CFSTR("PreGDCSensorCropWidth")) == w && dimension(fes, CFSTR("PreGDCSensorCropHeight")) == h &&
+	    dimension(fes, CFSTR("PostGDCCropWidth")) == w && dimension(fes, CFSTR("PostGDCCropHeight")) == h &&
+	    dimension(fes, CFSTR("GeometricDistortionCorrectedNativeWidth")) == w &&
+	    dimension(fes, CFSTR("GeometricDistortionCorrectedNativeHeight")) == h, "all crop dimensions agree");
+	for (int i = 0; i < 2; ++i) {
+		CFDictionaryRef scaler = CFDictionaryGetValue(outputs, i ? CFSTR("SecondaryScaler") : CFSTR("PrimaryScaler"));
+		CHECK(dimension(scaler, CFSTR("NativeWidth")) == 2304 && dimension(scaler, CFSTR("NativeHeight")) == 1728,
+		    "moving outputs keep their size");
+	}
+	CFDictionaryRef photo = CFArrayGetValueAtIndex(formats, 0), video = CFArrayGetValueAtIndex(formats, 2);
+	CHECK(dimension(photo, CFSTR("SensorCropWidth")) == 4032 && dimension(photo, CFSTR("SensorCropHeight")) == 3024 &&
+	    dimension(video, CFSTR("SensorCropWidth")) == 4224 && dimension(video, CFSTR("SensorCropHeight")) == 2376,
+	    "Photo and Video-60 untouched");
+	CFRelease(formats);
+	if (w <= 0 || h <= 0) {
+		device_end();
+		free(raw);
+		return;
+	}
+	CFNumberRef index = number_i(1);
+	CHECK(!stream_set_property(stream_back, CFSTR("FormatIndex"), index), "CAM17 selects FES-30");
+	CFRelease(index);
+	handler_block.invoke = photo_given;
+	preview_configure(stream_back);
+	struct isp isp;
+	isp_init(&isp);
+	/* White bands at both edges of the 1x and 2x fields on an otherwise black sensor. */
+	for (unsigned row = 0; row < f.height; row++) {
+		if (row < 16 || row >= 2984 || (row >= 744 && row < 760) || (row >= 2240 && row < 2256))
+			memset(raw + row * f.stride, 255, f.stride);
+	}
+	for (int i = 0; i < 3; ++i) {
+		wide_still = i == 2;
+		isp.zoom = wide_crop(i ? 4 : 2);
+		uint32_t x, y, cw, ch, px, py, pw, ph;
+		crop(&isp, &f, 1504, 1128, &px, &py, &pw, &ph);
+		int width = wide_still ? 4224 : w, height = wide_still ? 2376 : h;
+		crop(&isp, &f, width, height, &x, &y, &cw, &ch);
+		CHECK(x == px && cw == pw && (wide_still ? y > py && ch < ph : y == py && ch == ph),
+		    "only the explicit wide pool crops the preview field");
+		CFMutableDictionaryRef config = (CFMutableDictionaryRef)new_dict();
+		put(config, "BufferPool", pool_make(width, height, PF_420F));
+		set_one(stream_back, "VideoOutputConfigurations", "StillImage", config);
+		CFRelease(config);
+		CHECK(deliver(s, &s->out[2], &isp, &f, raw, NULL, NULL, QOS_CLASS_USER_INTERACTIVE), "full-size still delivered");
+	}
+	CHECK(pictures == 3 && !raw_allocs, "three photos, no RAW copy");
+	device_end();
+	free(raw);
+	CHECK(!outstanding, "no allocations left");
+}
+
 static void
 scenario_imx582(void)
 {
@@ -1582,6 +1706,7 @@ static const struct {
 } scenarios[] = {
 	{ "frames", scenario_frames },
 	{ "imx582", scenario_imx582 },
+	{ "photo43", scenario_photo43 },
 	{ "live_preview", scenario_live_preview },
 	{ "restarts_leave_nothing", scenario_restarts_leave_nothing },
 	{ "fault_is_final", scenario_fault_is_final },

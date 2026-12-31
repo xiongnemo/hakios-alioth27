@@ -1142,7 +1142,7 @@ preview4_requested(const char *args)
 }
 
 static void
-preview_policy(struct stream *s)
+live_policy(struct stream *s, struct fmt formats[FORMATS])
 {
 	char args[2048] = "";
 #if defined(HAKIOS_IOS27) && defined(__APPLE__)
@@ -1151,6 +1151,16 @@ preview_policy(struct stream *s)
 #endif
 	s->preview4 = preview4_requested(args);
 	s->ae30 = preview_option(args, "cam_ae30", 2);
+	/* Photo on N104 can select Video-FullSensor-FES-30 (index 1).
+	 * Keep the sensor, cadence and both FES scalers. Give the graph
+	 * Photo's 4:3 crop for StillImage and GDC before it builds pools.
+	 * An explicit wide pool still controls the ISP crop in deliver(). */
+	struct fmt *fes = &formats[1];
+	if (preview_option(args, "cam_43", 1) && fes->fes_width == 2304 && fes->fes_height == 1728) {
+		fes->crop_width = formats[0].crop_width;
+		fes->crop_height = formats[0].crop_height;
+		say("IMX582 cam_43 format=1 StillImage native=%dx%d", fes->crop_width, fes->crop_height);
+	}
 }
 
 struct render_job {
@@ -2040,7 +2050,7 @@ worker(void *context)
 
 			/*
 			 * The scalers' outputs are the moving picture and are given every frame. The still image
-			 * output is the whole sensor (4032x3024) and is the photograph: a frame goes to it only
+			 * output takes its size from the graph's pool. A frame goes to it only
 			 * when the graph has asked for one, which is not something to make thirty times a second.
 			 */
 			bool still = strcmp(out->name, "StillImage") == 0;
@@ -2374,7 +2384,7 @@ static const struct stream_class stream_derived = { 2, stream_start, stream_stop
 static const struct vtable stream_vtable = { NULL, &stream_base, &stream_derived };
 
 static CMBaseObjectRef
-stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef port)
+stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef port, bool main_only)
 {
 	CMBaseObjectRef o = NULL;
 	struct stream *s;
@@ -2402,8 +2412,12 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	CFDictionaryRef f[FORMATS];
 	int n = 0;
 
-	for (; n < FORMATS && camera->formats[n].width != 0; n++) {
-		f[n] = format(&camera->formats[n], false, camera->fov);
+	struct fmt formats[FORMATS];
+	memcpy(formats, camera->formats, sizeof(formats));
+	s->main_only = main_only;
+	if (main_only) live_policy(s, formats);
+	for (; n < FORMATS && formats[n].width != 0; n++) {
+		f[n] = format(&formats[n], false, camera->fov);
 	}
 	s->formats = CFArrayCreate(NULL, (const void **)f, n, &kCFTypeArrayCallBacks);
 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));
@@ -2576,15 +2590,13 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
+	if ((stream[0] = stream_create(allocator, &cameras[0], port_back, main_only)) == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	stream_of(stream[0])->main_only = main_only;
-	if (main_only) preview_policy(stream_of(stream[0]));
 #ifdef HAKIOS_IOS27
 	if (main_only) stream_of(stream[0])->zoom_mode = camera_zoom_mode();
 #endif
-	if (!main_only && (stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
+	if (!main_only && (stream[1] = stream_create(allocator, &cameras[1], port_front, false)) == NULL) {
 		CFRelease(stream[0]);
 		return ERR_UNSUPPORTED;
 	}
