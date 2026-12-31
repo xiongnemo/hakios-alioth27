@@ -12237,6 +12237,195 @@ TEST(cover_rejects_unchanged_including_all_draw_groups_and_tables) {
     }
 }
 
+namespace {
+std::string sameLog;
+void sameLine(const char* s) { sameLog += std::string(s)+"\n"; }
+
+struct ShapeRig {
+    Rig r;
+    std::string why;
+    std::shared_ptr<Buffer> vertices = newBuffer(*r.gpu,4096,&why);
+    std::shared_ptr<Buffer> constants = newBuffer(*r.gpu,4096,&why);
+    SameStage v{"vs-key", {}, {}, true};
+    SameStage f{"fs-key", {{1,0,272}}, {{1,0,48}}, true};
+    Program prog = attrProgram();
+    uint8_t* vb = static_cast<uint8_t*>(vertices->contents());
+    uint8_t* fb = static_cast<uint8_t*>(constants->contents());
+    ShapeRig() {
+        prog.sameVs = &v;
+        prog.sameFs = &f;
+        std::memset(vb,0,4096);
+        std::memset(fb,0,4096);
+    }
+    std::shared_ptr<Texture> make() {
+        TextureDesc d;
+        d.width = d.height = 64;
+        d.format = PixelFormat::kRGBA16Float;
+        d.compressed = true;
+        d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto t = Texture::make(*r.gpu,d,&why);
+        CHECK(t);
+        t->buffer()->setGpuOnly(true);
+        CHECK(t->setSamePrivate());
+        return t;
+    }
+    std::shared_ptr<CommandBuffer> start() {
+        auto job = r.queue->commandBuffer();
+        job->setGmem(false);
+        job->setSameMap(1,1,0);
+        return job;
+    }
+    void encode(CommandBuffer& cb, Texture& t, double red = .25) {
+        Bindings vs,fs;
+        vs.buffers = {{vertices.get(),0}};
+        fs.buffers.resize(2);
+        fs.buffers[1] = {constants.get(),0};
+        CHECK(cb.draw(prog,clearPass(&t,red,0,0,1),wholeDraw(6),vs,fs));
+    }
+    std::string finish(std::shared_ptr<CommandBuffer> job) {
+        job->commit();
+        job->waitUntilCompleted();
+        CHECK(job->status() == CommandBuffer::kCompleted);
+        sameLog.clear();
+        job->logSameMap(sameLine);
+        return sameLog;
+    }
+    std::string frame(Texture& t, double red = .25) {
+        auto job = start();
+        encode(*job,t,red);
+        return finish(job);
+    }
+};
+} // namespace
+
+TEST(same_maps_observe_twelve_adjacent_submissions_including_the_light_ones) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    ShapeRig s;
+    auto a = s.make(), b = s.make(), c = s.make();
+    std::string log;
+    for (unsigned i = 0; i < 12; ++i) {
+        auto job = s.start();
+        if (i != 6) s.encode(*job,i == 2 ? *b : *a);
+        if (!i) s.encode(*job,*c);
+        if (i == 6) CHECK(job->clear(clearPass(b.get(),0,0,0,0)));
+        if (i == 3) s.fb[72] ^= 1; // padding outside the actual reads
+        if (i == 4) s.fb[5] ^= 1;  // inside the narrow range
+        if (i == 5) s.vb[1] ^= 1;  // after encoding
+        const auto row = s.finish(job);
+        log += row;
+        if (!i) CHECK(has(row,"C=1/4096 D=1/4096"));
+        if (i == 1) CHECK(has(row,"A=1/4096"));
+        if (i == 2) CHECK(has(row,"B=1/4096"));
+        if (i == 3) {
+            CHECK(has(row,"k=w n=1 px=4096 A=0/0 B=0/0 C=0/0 D=1/4096"));
+            CHECK(has(row,"k=n n=1 px=4096 A=1/4096"));
+            CHECK(has(row,"bytes=1 at=fs1+72"));
+        }
+        if (i == 4) CHECK(has(row,"bytes=1 at=fs1+5:0>"));
+        if (i == 5) CHECK(has(row,"bytes=1 at=vb0+1"));
+        if (i == 6) CHECK(has(row,"n=0 px=0"));
+        if (i == 11) CHECK(has(row,"same: end win=1 frames=12") && has(row,"bad=0!"));
+    }
+    CHECK(s.frame(*a).empty());
+    CHECK_EQ(s.r.fake->stats().draws,13u);
+    CHECK_EQ(s.r.fake->stats().faults,0u);
+}
+
+TEST(same_maps_keep_geometry_words_when_the_four_offsets_need_more_than_one_line) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    ShapeRig s;
+    auto a = s.make();
+    float u = 1.314159f, v = -25371.654f;
+    std::memcpy(s.fb,&u,4);
+    s.frame(*a);
+    std::memcpy(s.fb,&v,4);
+    const auto row = s.frame(*a);
+    CHECK(has(row,"bytes=4 at=fs1+0,fs1+1,fs1+2,fs1+3!"));
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(has(row,("same: values win=1 f=1 k=n p=0 at=fs1+"+std::to_string(i)+":1.314").c_str()));
+}
+
+TEST(same_maps_do_not_reuse_a_mip_or_a_slice_or_incomplete_windows) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    for (bool mip : {true,false}) {
+        ShapeRig s;
+        TextureDesc desc;
+        desc.type = mip ? TextureType::k2D : TextureType::k2DArray;
+        desc.width = desc.height = mip ? 128 : 64;
+        desc.depth = mip ? 1 : 2;
+        desc.mipLevels = mip ? 2 : 1;
+        desc.format = PixelFormat::kRGBA16Float;
+        desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto owner = Texture::make(*s.r.gpu,desc,&s.why);
+        CHECK(owner);
+        auto view = Texture::view(owner,desc.format,TextureType::k2D,mip ? 1 : 0,1,mip ? 0 : 1,1,&s.why);
+        CHECK(view);
+        if (!view) continue;
+        view->buffer()->setGpuOnly(true);
+        CHECK(!view->setSamePrivate());
+        CHECK(has(s.frame(*view),"U=1/4096"));
+        auto gap = s.r.queue->commandBuffer();
+        CHECK(gap->clear(clearPass(view.get(),0,0,0,0)));
+        gap->commit();
+        gap->waitUntilCompleted();
+        for (int i = 1; i < 12; ++i) {
+            const auto row = s.frame(*view);
+            CHECK(has(row,"U=1/4096"));
+            if (i == 11) CHECK(has(row,"bad=1!"));
+        }
+    }
+}
+
+TEST(same_maps_reject_changed_inputs_aliases_and_intervening_writers) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    enum Why { Vertex, Constant, Specialization, Clear, CPU, GPU, View, Alias, Writer, Multi, Joined, Mask, Private, NoPlan, End };
+    for (int i = 0; i < End; ++i) {
+        ShapeRig s;
+        auto a = s.make();
+        CHECK(has(s.frame(*a),"D=1/4096"));
+        if (i == GPU) {
+            auto q = CommandQueue::make(*s.r.gpu,&s.why);
+            auto other = q->commandBuffer(); // not sampled
+            CHECK(other->clear(clearPass(a.get(),0,0,1,1)));
+            other->commit();
+            other->waitUntilCompleted();
+            CHECK(other->status() == CommandBuffer::kCompleted);
+        }
+        if (i == CPU) {
+            auto* ptr = static_cast<uint8_t*>(a->buffer()->contents());
+            CHECK(ptr);
+            ptr[0] ^= 1;
+        }
+        if (i == View) {
+            auto v = Texture::view(a,a->format(),TextureType::k2D,0,1,0,1,&s.why);
+            CHECK(v);
+        }
+        if (i == Alias) a->excludeSame();
+        if (i == Private) s.vertices->setGpuOnly(true);
+        if (i == Specialization) s.f.key += "-different";
+        if (i == Mask) s.prog.blend.writeMask = 13;
+        if (i == NoPlan) s.prog.sameVs = nullptr;
+        auto job = s.start();
+        s.encode(*job,*a,i == Clear ? .75 : .25);
+        if (i == Joined) {
+            RenderPass pass;
+            pass.color0 = a.get();
+            CHECK(job->draw(handProgram(),pass,wholeDraw(),{},{}));
+        }
+        if (i == Writer) s.vertices->bo().addWriter();
+        if (i == Vertex) s.vb[2] ^= 1;
+        if (i == Constant) s.fb[17] ^= 1;
+        if (i == Multi) CHECK(job->clear(clearPass(a.get(),0,0,1,1)));
+        auto row = s.finish(job);
+        if (i == Writer) s.vertices->bo().dropWriter();
+        CHECK(has(row,"A=0/0 B=0/0 C=0/0"));
+        CHECK(!has(row,"A=1/") && !has(row,"B=1/") && !has(row,"C=1/"));
+        if (i <= Clear || i == Mask) CHECK(has(row,"D=1/4096"));
+        else CHECK(has(row,"U=1/4096"));
+        CHECK_EQ(s.r.fake->stats().faults,0u);
+    }
+}
+
 // (dropCovered) vertices in a buffer the application may write until its commit: what stands there at the submit counts. The
 // load can go only on a complete overwrite. A smaller draw or GPU write keeps it.
 // The fake executes every 2D packet but no shader. Compare the original

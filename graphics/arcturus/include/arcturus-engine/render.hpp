@@ -252,6 +252,17 @@ struct InputLane {
     uint8_t slot, lane, attribute, channel, ubo, scaled;
     uint16_t offset;
 };
+// Host-only metadata for metal_same_probe. Byte ranges are relative to a
+// stage's own Metal buffer bindings. An empty list is meaningful only
+// when known. The key identifies the specialization, never the bindings.
+struct SameRange { uint32_t binding, offset, size; };
+struct SameStage {
+    std::string key;
+    std::vector<SameRange> wide, narrow;
+    bool known = false;
+};
+void setSameProbe(bool enabled);
+
 struct PatchProgram;
 struct Program {
     Stage vs;
@@ -274,6 +285,7 @@ struct Program {
     bool reducePhysicalDepth = false;   // Private depth Min/Max reads the stored depth in slot 0.
     const std::vector<InputLane>* inputLanes = nullptr;  // owned by the linked VS, as for its instruction words
     uint8_t fetchRewrite = 0;  // pass diagnostics: 1 dead read, 2 source-over
+    const SameStage *sameVs = nullptr, *sameFs = nullptr;  // immutable process-lifetime entries
 };
 
 namespace render {

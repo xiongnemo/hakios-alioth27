@@ -2802,6 +2802,91 @@ TEST(a_stage_compiled_for_its_constant_buffer_reads_none_of_it) {
     CHECK(other != nullptr && other->listing.find("c0.x") != std::string::npos);
 }
 
+TEST(same_probe_reads_colour_and_control_bytes_but_never_counts_padding_or_dynamic_loads) {
+    if (!hasCompiler()) return;
+    const auto loop = bitcodeOf("tri_cloop_fs"), dynamic = bitcodeOf("tri_upos_vs");
+    CHECK(!loop.empty() && !dynamic.empty());
+    if (loop.empty() || dynamic.empty()) return;
+    std::string why;
+    setSameProbe(true);
+    auto fs = compileStage(loop.data(), loop.size(), &why);
+    auto vs = compileStage(dynamic.data(), dynamic.size(), &why);
+    // Specialize away only the loop bound. Its colour remains an input.
+    KnownBuffer known;
+    known.bytes.resize(32);
+    known.fold.resize(32);
+    known.bytes[0] = 3;
+    std::fill_n(known.fold.begin(), 4, 1);
+    auto folded = compileStage(loop.data(), loop.size(), &why, {}, 0, &known);
+    setSameProbe(false);
+    CHECK(vs && vs->same && !vs->same->known);
+    const SameStage* s = fs ? fs->same : nullptr;
+    CHECK(s && s->known && !s->key.empty() && s->wide.size() == 1 && s->narrow.size() == 2);
+    if (s && s->wide.size() == 1 && s->narrow.size() == 2) {
+        CHECK(!s->wide[0].binding && !s->wide[0].offset && s->wide[0].size == 32);
+        CHECK(!s->narrow[0].binding && !s->narrow[0].offset && s->narrow[0].size == 4);
+        CHECK(!s->narrow[1].binding && s->narrow[1].offset == 16 && s->narrow[1].size == 16);
+    }
+    const SameStage* after = folded ? folded->same : nullptr;
+    CHECK(s && after && after->known && after->key != s->key && after->narrow.size() == 1 &&
+          after->narrow[0].offset == 16 && after->narrow[0].size == 16);
+}
+
+TEST(same_probe_specializations_are_stable_after_link_and_include_function_constants) {
+    if (!hasCompiler()) return;
+    const auto vertex = bitcodeOf("tri_flat_vs"), fragment = bitcodeOf("tri_fc_fs");
+    CHECK(!vertex.empty() && !fragment.empty());
+    if (vertex.empty() || fragment.empty()) return;
+    std::string why;
+    setSameProbe(true);
+    auto vs = compileStage(vertex.data(), vertex.size(), &why);
+    auto first = compileStage(fragment.data(), fragment.size(), &why, {{0, 7}, {1, 1}});
+    auto second = compileStage(fragment.data(), fragment.size(), &why, {{0, 8}, {1, 1}});
+    auto again = compileStage(fragment.data(), fragment.size(), &why, {{0, 7}, {1, 1}});
+    setSameProbe(false);
+    CHECK(first && second && again && first->same && second->same && first->name == second->name &&
+          first->same->key != second->same->key && first->same == again->same);
+    if (!vs || !first) { CHECK(false); return; }
+    auto linked = linkProgram(std::move(vs), std::move(first), PixelFormat::kRGBA8Unorm, &why);
+    CHECK(linked && linked->program.sameVs && linked->program.sameFs);
+    if (!linked) return;
+    const SameStage *v = linked->program.sameVs, *f = linked->program.sameFs;
+    linked.reset();
+    CHECK(v && f && v->known && f->known && v->key != f->key && !v->key.empty() && !f->key.empty());
+    CHECK(v && f && v->wide.empty() && f->narrow.empty());
+}
+
+TEST(same_probe_recovers_ranges_from_an_uninstrumented_seed_without_changing_code) {
+    if (!hasCompiler()) return;
+    const auto bc = bitcodeOf("tri_cflat_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char dir[] = "/tmp/arcturus-same-cache-XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(false); return; }
+    std::string why;
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    setenv("ARCTURUS_ENGINE_CACHE", dir, 1);
+    auto off = compileStage(bc.data(), bc.size(), &why);
+    const auto name = stageCacheFileName(bc.data(), bc.size(), {}, 0, nullptr);
+    CHECK(off && !off->same && !name.empty());
+    unsetenv("ARCTURUS_ENGINE_CACHE");
+    setenv("ARCTURUS_ENGINE_CACHE_SEED", dir, 1);
+    unsigned stages, kernels;
+    trimCompilerCaches(stages, kernels);
+    setSameProbe(true);
+    auto seed = compileStageCached(bc.data(), bc.size());
+    unsetenv("ARCTURUS_ENGINE_CACHE_SEED");
+    auto fresh = compileStage(bc.data(), bc.size(), &why);
+    setSameProbe(false);
+    CHECK(off && seed && fresh && seed->words == off->words && seed->immediates == off->immediates &&
+          fresh->words == off->words && fresh->immediates == off->immediates);
+    const SameStage* s = seed ? seed->same : nullptr;
+    CHECK(s && s->known && s->narrow.size() == 1 && s->narrow[0].size == 16 && s->key == name);
+    CHECK(fresh && fresh->same == s);
+    if (!name.empty()) unlink((std::string(dir) + name).c_str());
+    rmdir(dir);
+}
+
 // What a stage's control flow depends on in its constant buffer, and a specialisation that folds that alone: tri_cloop_fs
 // adds the float4 at bytes 16 to 31 as many times as the uint at bytes 0 to 3 says. The loop's bound is a control byte,
 // the float4 is not; compiled for n = 3 with only the control bytes known, the stage reads the float4 from the buffer

@@ -312,6 +312,8 @@ void arcturus_engine_texture_free(arcturus_engine_texture *texture);
  * pass leaves undefined in it (a pass in tiles that does not store it) is not loaded by the next (Buffer::setGpuOnly) */
 /* Unpublished standalone private textures ONLY. Successful preparation
  * relinquishes the CPU mapping permanently, including for views. */
+void arcturus_engine_texture_same_private(arcturus_engine_texture *texture);
+void arcturus_engine_texture_same_exclude(arcturus_engine_texture *texture);
 bool arcturus_engine_texture_prepare_rename(arcturus_engine_texture *texture);
 void arcturus_engine_texture_mask_origin(arcturus_engine_texture *texture, bool heap, bool priv, bool remapped, bool usage);
 void arcturus_engine_texture_exclude_rename(arcturus_engine_texture *texture);
@@ -885,6 +887,9 @@ void arcturus_engine_cb_log_passes(arcturus_engine_cb *cb, unsigned min_us, unsi
 void arcturus_engine_cb_set_profile_draws(arcturus_engine_cb *cb, int on);
 void arcturus_engine_cb_set_pass_clock(arcturus_engine_cb *cb, unsigned nth, unsigned window, int detail);
 void arcturus_engine_cb_log_pass_clock(arcturus_engine_cb *cb, void (*emit)(const char *));
+void arcturus_engine_same_probe(int on);
+void arcturus_engine_cb_set_same_probe(arcturus_engine_cb *cb, unsigned nth, unsigned window);
+void arcturus_engine_cb_log_same(arcturus_engine_cb *cb, void (*emit)(const char*));
 void arcturus_engine_cb_set_input_probe(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_set_glass(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_log_glass(arcturus_engine_cb *cb, void (*emit)(const char *));

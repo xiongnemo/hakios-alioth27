@@ -169,7 +169,16 @@ public:
     uint32_t handle() const { return handle_; }
     uint64_t size() const { return size_; }
     uint64_t gpuAddress() const { return iova_; }
-    void* cpu() const { return cpu_.load(std::memory_order_acquire); }      // write-combined: write it in order, read it rarely
+    // A writable pointer can be retained and used again without notifying
+    // the engine. Offset/range checks must use cpuAddress() instead.
+    void* cpu() const {
+        void* p = cpu_.load(std::memory_order_acquire);
+        if (p) excludeSame();
+        return p;
+    }
+    uintptr_t cpuAddress() const { return uintptr_t(cpu_.load(std::memory_order_acquire)); }
+    uint64_t sameEpoch() const { return sameEpoch_.load(std::memory_order_acquire); }
+    bool sameUnsafe() const { return same_.load(std::memory_order_acquire) == Same::Unsafe; }
     uint64_t cpuSize() const { return cpuSize_; }  // only meaningful with a live cpu() mapping
     bool sameDevice(const Bo& other) const { return &gpu_ == &other.gpu_; }
     bool readOnlyHost() const { return host_ && (flags_ & kBoGpuReadOnly); }
@@ -206,6 +215,20 @@ private:
     enum class Rename : uint8_t { Fresh, Preparing, Ready, Excluded };
     std::atomic<Rename> rename_{Rename::Fresh};
     bool unmapForRename();
+    // same_probe observes the backing shared by all descriptors. Reusing
+    // a pooled GEM handle constructs a new Bo with a new instance().
+    enum class Same : uint8_t { Off, Fresh, Private, Unsafe };
+    mutable std::atomic<Same> same_{Same::Off};
+    mutable std::atomic<uint64_t> sameEpoch_{0};
+    void excludeSame() const {
+        const auto state = same_.load(std::memory_order_acquire);
+        if (state == Same::Fresh || state == Same::Private)
+            same_.store(Same::Unsafe, std::memory_order_release);
+    }
+    void noteSameWrite() const {
+        if (same_.load(std::memory_order_acquire) == Same::Private &&
+            sameEpoch_.fetch_add(1, std::memory_order_acq_rel) == UINT64_MAX) excludeSame();
+    }
     Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu, uint32_t flags = 0)
         : gpu_(gpu), handle_(handle), size_(size), iova_(iova), cpu_(cpu), flags_(flags) {}
     Gpu& gpu_;

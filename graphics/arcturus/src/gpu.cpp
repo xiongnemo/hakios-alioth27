@@ -255,7 +255,8 @@ std::unique_ptr<Bo> Gpu::hostBo(void* address, uint64_t size, int* error, bool a
 }
 
 bool Bo::unmapForRename() {
-    void* const address = cpu();
+    // Revoking the mapping does not hand out a writable pointer.
+    void* const address = cpu_.load(std::memory_order_acquire);
     if (!address || !owned_ || !counted_ || !poolable_ || host_ || protectedScanout_ ||
         gpu_.shotWorker() || writers() || size_ > (2u << 20)) return false;
     // A renamed allocation retains its GEM handle and IOVA until release.
@@ -267,6 +268,7 @@ bool Bo::unmapForRename() {
 }
 
 void Gpu::disown(Bo& bo) {
+    bo.excludeSame();
     if (void* address = bo.cpu()) {
         if (!bo.host_) t_->unmap(bo.handle_, address);
         bo.cpu_ = nullptr;
@@ -431,13 +433,18 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
             continue;
         }
         bool seen = false;
+        bool firstWrite = u.write;
         for (MsmSubmitBo& b : bos) {
             if (b.handle == u.bo->handle()) {
+                firstWrite = u.write && !(b.flags & kSubmitBoWrite);
                 b.flags |= u.write ? kSubmitBoWrite : kSubmitBoRead;
                 seen = true;
                 break;
             }
         }
+        // Once per written backing across all queues, even on unsampled
+        // submissions. A subsequently rejected submit invalidates conservatively.
+        if (firstWrite) u.bo->noteSameWrite();
         if (!seen) {
             bos.push_back(MsmSubmitBo{u.write ? kSubmitBoWrite : kSubmitBoRead, u.bo->handle(), u.bo->gpuAddress()});
         }

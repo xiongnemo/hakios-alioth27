@@ -484,6 +484,7 @@ static uint64_t hm_cost_epoch, hm_cost_next;
 static bool hm_frame_map;
 static unsigned hm_glass, hm_pass_time, hm_pass_parts;
 static bool hm_input_probe;
+static unsigned hm_same_probe;
 
 struct hm_sg_cb {
 	uint64_t caller;
@@ -4712,6 +4713,11 @@ hm_device_policy(uint32_t chip)
 		if (hm_cost_epoch && chip == 0x06050002u && !strcmp(name, "backboardd")) {
 			const char *probe = NULL;
 			size_t len = 0;
+			hm_same_probe = hm_passlog_number("metal_same_probe=", 0, 65535);
+			if (hm_same_probe) {
+				arcturus_engine_same_probe(1);
+				hm_print("same: armed nth=%u frames=12 min=28000!\n", hm_same_probe);
+			}
 			hm_input_probe = hm_device_option(args, "metal_input_probe", &probe, &len) && probe && len == 1 && *probe == '1';
 			hm_glass = hm_passlog_number("metal_glass=", hm_input_probe ? 1 : 0, 65535);
 			hm_pass_time = hm_glass ? 0 : hm_passlog_number("metal_pass_time=", 0, 65535);
@@ -7379,6 +7385,13 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 	}
 	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
 	arcturus_engine_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
+	/* The probe needs creation provenance. The public storageMode answer
+	 * alone cannot distinguish this allocation from memoryless or heap use. */
+	if (hm_same_probe && !hm_heap_texture && !memoryless && !remap &&
+	    [descriptor storageMode] == MTLStorageModePrivate && [descriptor textureType] == MTLTextureType2D &&
+	    [descriptor depth] == 1 && [descriptor arrayLength] == 1 &&
+	    [descriptor usage] == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead))
+		arcturus_engine_texture_same_private(texture);
 	if (hm_merge_rename) {
 		arcturus_engine_texture_mask_origin(texture, hm_heap_texture != 0, [descriptor storageMode] == MTLStorageModePrivate,
 		    remap, [descriptor usage] == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead));
@@ -8389,12 +8402,14 @@ HM_REFUSES_OUT_LOUD
 /* a texture is its own kernel allocation, as a buffer is; there is no heap to alias within */
 - (void)makeAliasable
 {
+	if (hm_same_probe && _texture) arcturus_engine_texture_same_exclude(_texture);
 	HM_ONCE("a texture was asked to become aliasable; every texture here is its own allocation and none aliases another\n");
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
 	if (state == MTLPurgeableStateVolatile || state == MTLPurgeableStateEmpty) {
+		if (hm_same_probe && _texture) arcturus_engine_texture_same_exclude(_texture);
 		HM_ONCE("a texture was asked to become purgeable; the kernel does not purge GPU memory here, so it stays non-volatile\n");
 	}
 	return MTLPurgeableStateNonVolatile;
@@ -8743,6 +8758,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	/* A full-range identity view bypasses Texture::adopt. Its descriptor
 	 * aliases the original storage for the rest of this BO's lifetime. */
 	if (_unmappedMask) arcturus_engine_texture_exclude_rename(storage);
+	if (hm_same_probe) arcturus_engine_texture_same_exclude(storage);
 	view->_parent = [self retain];
 	view->_device = [_device retain];
 	view->_texture = own != NULL ? own : storage;
@@ -8833,6 +8849,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	}
 	arcturus_engine_texture *storage = [self hakiosTexture];
 	if (!storage) return;
+	if (hm_same_probe) arcturus_engine_texture_same_exclude(storage);
 	/* a 2D array's layer SLICE, or a cube's face: the core's slice copy, one slice at the layer */
 	if (hm_layered(arcturus_engine_texture_type(storage))) {
 		if (arcturus_engine_texture_replace_3d(storage, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)slice, (unsigned)region.size.width,
@@ -9730,6 +9747,7 @@ hm_touch_lat_on(void)
 		if (hm_cover || hm_cover_probe) arcturus_engine_cb_set_cover(_cb, hm_cover_part ? 3 : hm_cover, hm_cover_probe);
 		if (hm_cost_epoch && !hm_cover_probe) {
 			unsigned window = hm_cost_window(hm_cost_epoch, hm_cost_next, hm_now_us());
+			if (window && hm_same_probe) arcturus_engine_cb_set_same_probe(_cb, hm_same_probe, window);
 			if (window && hm_pass_time) arcturus_engine_cb_set_pass_clock(_cb, hm_pass_time, window, hm_pass_parts);
 			if (window && hm_glass && hm_input_probe) arcturus_engine_cb_set_input_probe(_cb, hm_glass, window);
 			else if (window && hm_glass) arcturus_engine_cb_set_glass(_cb, hm_glass, window);
@@ -11657,6 +11675,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	}
 	if (hm_cover || hm_cover_probe) arcturus_engine_cb_log_cover(cb, hm_cost_emit);
 	if (hm_pass_time) arcturus_engine_cb_log_pass_clock(cb, hm_cost_emit);
+	if (hm_same_probe) arcturus_engine_cb_log_same(cb, hm_cost_emit);
 	if (hm_glass) arcturus_engine_cb_log_glass(cb, hm_cost_emit);
 	if (!hm_cover_probe && hm_frame_map) arcturus_engine_cb_log_frame_map(cb, hm_cost_emit);
 	else if (!hm_cover_probe && hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);

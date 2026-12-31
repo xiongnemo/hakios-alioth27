@@ -638,6 +638,21 @@ std::unordered_map<uint64_t, std::weak_ptr<Texture>> gTextures;
 std::unordered_map<uint64_t, Sampler> gSamplers;
 }  // namespace
 
+bool Texture::setSamePrivate() {
+    Bo& bo = buffer_->bo();
+    if (!ubwc_ || !id_ || surface_ || overBuffer_ || staging_ || xr_ || bo.surfaceId() ||
+        bo.host() || bo.protectedScanout() || !buffer_->gpuOnly() || buffer_.use_count() != 1 ||
+        type() != TextureType::k2D || depth() != 1 || levels() != 1 || samples() != 1 ||
+        usage() != (kTextureUsageRead | kTextureUsageRenderTarget)) return false;
+    auto expected = Bo::Same::Fresh;
+    return bo.same_.compare_exchange_strong(expected, Bo::Same::Private);
+}
+
+bool Texture::samePrivate() const {
+    return buffer_->bo().same_.load(std::memory_order_acquire) == Bo::Same::Private &&
+           buffer_->gpuOnly() && !buffer_->discarded();
+}
+
 bool Texture::prepareRename() {
     if (format() != PixelFormat::kRGBA16Float || type() != TextureType::k2D || depth() != 1 ||
         levels() != 1 || samples() != 1 || usage() != (kTextureUsageRead | kTextureUsageRenderTarget) ||
@@ -667,12 +682,12 @@ const char* Texture::maskExclusion() const {
     if (bo.rename_.load(std::memory_order_acquire) == Bo::Rename::Excluded) return "view";
     if (!buffer_->gpuOnly()) return "nonprivate";
     if (usage() != (kTextureUsageRead | kTextureUsageRenderTarget)) return "usage";
-    return bo.cpu() ? "mapped" : "unprepared";
+    return bo.cpuAddress() ? "mapped" : "unprepared";
 }
 
 bool Texture::renameable() const {
     const Bo& bo = buffer_->bo();
-    return bo.rename_.load(std::memory_order_acquire) == Bo::Rename::Ready && !bo.cpu() && buffer_->gpuOnly();
+    return bo.rename_.load(std::memory_order_acquire) == Bo::Rename::Ready && !bo.cpuAddress() && buffer_->gpuOnly();
 }
 
 void Texture::excludeRename() {
@@ -682,7 +697,10 @@ void Texture::excludeRename() {
 std::shared_ptr<Texture> Texture::adopt(Texture* t, bool standalone) {
     // Only make() opts in. Views (including swizzles), overBuffer and
     // imported textures exclude the shared backing before publication.
-    if (!standalone) t->excludeRename();
+    if (!standalone) {
+        t->excludeRename();
+        t->excludeSame();
+    }
     std::lock_guard<std::mutex> g(gIdLock);
     t->id_ = gNextId++;
     const uint64_t id = t->id_;
@@ -841,6 +859,10 @@ std::shared_ptr<Texture> Texture::compressedImage(Gpu& gpu, const TextureDesc& d
     t->ubwcLogH_ = log2ceil((desc.height + bh - 1) / bh);
     t->stale_ = staging != nullptr;  // the flag buffer's zeros are not known to read as zeros
     t->staging_ = std::move(staging);
+    // Only this factory has a standalone compressed colour allocation.
+    // Flag initialization above precedes any possible public CPU access.
+    if (!surface && !t->staging_ && !gpu.shotWorker())
+        t->buffer_->bo().same_.store(Bo::Same::Fresh, std::memory_order_release);
     // Screenshot-only textures have no public resource ID or global map entry.
     return gpu.shotWorker() ? std::shared_ptr<Texture>(t) : adopt(t, !surface);
 }

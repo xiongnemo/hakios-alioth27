@@ -990,6 +990,35 @@ including duplicate endpoints. All are observations of the CPU model. GPU
 subpixel snapping, coefficient rounding, derivatives and pixel-centre arithmetic
 would need separate verification before replacing an interpolation.
 
+### Repeated private colour maps
+
+On A650, `metal_same_probe=N` opts backboardd into observation at
+`gpu_cost_at` and optionally `gpu_cost_next`. Start at the Nth submission
+of at least 28,000 words, then keep that and eleven consecutive submissions
+on its queue, even the short ones. Leave other probes and merge off.
+Use `same:` to retain the lines. The default is off. The probe changes
+neither emitted packets nor shader cache format. It costs CPU time and
+can repeat the front end on a seed hit to establish constant ranges.
+
+Each `frame` lists counts and full target pixels. The wide key reads
+the declared constant extents. The narrow one reads the union of
+statically addressed loads in optimized NIR. Both include specialization,
+draw and attachment state, the index sequence and referenced vertices.
+Unbounded dynamic reads, other writers, external buffers, reserved or
+aliased storage, multiple draws and unproved resources stay unknown.
+
+* A matches the previous completed write to this private backing.
+* C matches an earlier producer in this submission, otherwise B matches
+  another still-live, intact backing from a prior submission.
+* D has no equal key in the window. Differences are counted in bytes
+  against the nearest earlier key. The first four offsets are qualified
+  by slot, with finite float interpretations where available.
+* U includes equal keys without proof that the old pixels survive.
+  Each reason has its own count. Retain a complete window with `bad=0`.
+
+No class suppresses work. These records contain local geometry and
+should be kept private.
+
 ### Time a heavy compositor pass
 
 On A650, use `gpu_cost_at=S metal_pass_time=N` with pass profiling enabled.

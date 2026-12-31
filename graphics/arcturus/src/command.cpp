@@ -1,5 +1,6 @@
 #include "arcturus-engine/command.hpp"
 #include "arcturus-engine/input_probe.hpp"
+#include "arcturus-engine/same_map.hpp"
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/texture.hpp"
 
@@ -947,6 +948,105 @@ void CommandBuffer::logPassClock(void (*emit)(const char*)) const {
     emit(line);
 }
 
+
+void CommandBuffer::setSameMap(unsigned nth, unsigned window, unsigned threshold) {
+    if (!nth || !window || window > 2 || same_ || counts_.draws || a6xx::kChipId != 0x06050002u) return;
+    same_ = std::make_shared<samemap::Job>();
+    same_->nth = nth;
+    same_->win = window;
+    same_->threshold = threshold;
+}
+
+void CommandBuffer::sameWrite(const Bo* bo) { ++same_->writes[bo]; }
+
+void CommandBuffer::sameAppend(CommandBuffer& other) {
+    if (same_) same_->append = true;
+    other.same_.reset();
+}
+
+void CommandBuffer::sameDraw(const Program& p, const RenderPass& a, const Draw& d, const Bindings& vs,
+                                    const Bindings& fs, bool first, bool ordered, bool safe) {
+    auto& j = *same_;
+    if (!first) {
+        if (!j.candidates.empty()) j.candidates.back().why = "multi";
+        return;
+    }
+    if (j.candidates.size() >= samemap::Passes) { j.overflow = true; return; }
+    auto& c = j.candidates.emplace_back();
+    c.ordinal = unsigned(j.candidates.size()-1);
+    c.area = uint64_t(a.color0->level(a.level).width) * a.color0->level(a.level).height;
+    c.why = !ordered ? "order" : !safe ? "state" : c.describe(p,a,d,vs,fs);
+}
+
+// Called under the submitting queue lock, after encoding and upload
+// relocation, before GPU::submit advances the target's write serial.
+void CommandBuffer::sameSubmit(size_t words) {
+    using namespace samemap;
+    auto& j = *same_;
+    auto& slot = queue_.sameWindows_[j.win-1];
+    if (!slot) slot = std::make_shared<Window>();
+    auto& w = *slot;
+    const auto serial = ++queue_.sameSerial_;
+    if (w.frames >= Frames) return;
+    if (!w.frames) {
+        if (words < j.threshold || ++w.heavy != j.nth) return;
+        // Only the selected queue owns this window in the process.
+        static std::atomic<bool> taken[2]{};
+        if (j.threshold && taken[j.win-1].exchange(true)) { w.frames = Frames; return; }
+    } else if (serial != w.expected) ++w.bad;
+    w.expected = serial+1;
+    const auto begin = queue_.gpu().transport().nowNs();
+    if (j.overflow || j.append || !error_.empty()) ++w.bad;
+    j.done = std::make_shared<std::atomic<int>>(0);
+    Tally tally[2];
+    uint64_t area = 0;
+    for (auto& c : j.candidates) {
+        area += c.area;
+        Entry now;
+        now.frame = w.frames;
+        now.done = j.done;
+        if (const char* why = j.append ? "append" : c.read(now,j.writes)) {
+            for (auto& t : tally) t.note(4,c.area,why);
+            continue;
+        }
+        for (unsigned k = 0; k < 2; ++k) classify(w,c,now,k,tally[k],j);
+        w.past.push_back(std::move(now));
+    }
+    const auto end = queue_.gpu().transport().nowNs();
+    for (unsigned k = 0; k < 2; ++k) {
+        const auto& t = tally[k];
+        char buf[196];
+        for (auto& [reason,n] : t.why) {
+            std::snprintf(buf,sizeof buf,"same: unknown win=%u f=%u k=%c why=%s n=%u!",
+                          j.win,w.frames,"wn"[k],reason.c_str(),n);
+            j.lines.emplace_back(buf);
+        }
+        std::snprintf(buf,sizeof buf,"same: frame win=%u f=%u q=@ k=%c n=%zu px=%llu",
+                      j.win,w.frames,"wn"[k],j.candidates.size(),(unsigned long long)area);
+        std::string row = buf;
+        for (unsigned i = 0; i < 5; ++i) {
+            w.totals[k][i] += t.n[i];
+            row += " " + std::string(1,"ABCDU"[i])+"="+std::to_string(t.n[i])+"/"+std::to_string(t.px[i]);
+        }
+        j.lines.push_back(row+" us="+std::to_string((end-begin)/1000)+"!");
+    }
+    j.candidates.clear();
+    if (++w.frames == Frames) {
+        j.lines.emplace_back("same: end win="+std::to_string(j.win)+" frames="+std::to_string(Frames)+
+            " w="+totals(w.totals[0])+" n="+totals(w.totals[1])+" bad="+std::to_string(w.bad)+"!");
+        w.past.clear();
+    }
+}
+
+void CommandBuffer::logSameMap(void (*emit)(const char*)) const {
+    if (!same_ || !emit || status() != kCompleted) return;
+    for (auto line : same_->lines) {
+        auto pos = line.find("q=@");
+        if (pos != std::string::npos) line.replace(pos+2,1,std::to_string(fence_));
+        emit(line.c_str());
+    }
+}
+
 void CommandBuffer::setGlass(uint32_t nth, uint32_t window, bool inputs) {
     if (!nth || !window || window > 2 || glass_ || counts_.draws || a6xx::kChipId != 0x06050002u) return;
     glass_ = std::make_unique<Glass>();
@@ -1816,6 +1916,7 @@ void CommandBuffer::finish(Status s, bool recycle) {
     for (const BoUse& u : uses_) {
         if (u.write && u.bo->host()) queue_.gpu().written(*u.bo);
     }
+    if (same_ && same_->done) same_->done->store(s == kCompleted ? 1 : -1);
     if (recycle) dropWriters();
     writersHeld_ = false;   // (not recycled: the GPU may write yet, and they stay counted for good)
     status_ = s;
@@ -2106,7 +2207,7 @@ void dumpStream(const std::vector<BoUse>& uses, uint64_t at, const uint32_t* w, 
     const auto host = [&](uint64_t a, uint64_t words) -> const uint32_t* {
         for (const BoUse& u : uses) {
             const uint64_t base = u.bo->gpuAddress();
-            if (u.bo->cpu() != nullptr && a >= base && a + 4 * words <= base + u.bo->size()) return reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(u.bo->cpu()) + (a - base));
+            if (a >= base && a + 4 * words <= base + u.bo->size() && u.bo->cpuAddress()) return reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(u.bo->cpu()) + (a - base));
         }
         return nullptr;
     };
@@ -2228,6 +2329,8 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
     if (cost) cost->at[C::QueueLock] = gpu_.transport().nowNs();
+    if (cb->same_) cb->sameSubmit(w.size());
+    else if (sameSerial_) ++sameSerial_;
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;

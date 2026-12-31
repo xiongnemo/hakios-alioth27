@@ -33,6 +33,7 @@
 namespace arcturus::engine {
 
 class CommandQueue;
+namespace samemap { struct Job; struct Window; }
 class Texture;
 namespace input_probe { struct Sample; }
 
@@ -426,6 +427,9 @@ public:
     void logPassClock(void (*emit)(const char*)) const;
     // One isolated-draw sample in each armed four-second window. Record
     // offsets, instrument only at submit, after routing and late culling.
+    // A zero threshold is used only by host tests with short streams.
+    void setSameMap(unsigned nth, unsigned window, unsigned threshold = 28000);
+    void logSameMap(void (*emit)(const char*)) const;
     void setGlass(uint32_t nth, uint32_t window, bool inputs = false);
     void logGlass(void (*emit)(const char*)) const;
     // The pass log lists programs without adding per-draw idle waits.
@@ -656,6 +660,12 @@ private:
         uint64_t captureNs = 0, submitNs = 0;
         const char* reject = nullptr;
     };
+    std::shared_ptr<samemap::Job> same_;
+    void sameWrite(const Bo* bo);
+    void sameAppend(CommandBuffer& other);
+    void sameDraw(const Program&, const RenderPass&, const Draw&, const Bindings&, const Bindings&,
+                  bool first, bool direct, bool safe);
+    void sameSubmit(size_t words);
     std::unique_ptr<Glass> glass_;
     void glassSys();
     void instrumentGlass();
@@ -769,6 +779,7 @@ private:
     }
     void use(const Buffer& b, bool write) {
         const Bo* bo = &b.bo();
+        if (write && same_) sameWrite(bo);
         const size_t h = ((reinterpret_cast<uintptr_t>(bo) >> 5) & (kUseHash - 1)) & ~size_t(1);
         UseSlot& s0 = useHash_[h];
         if (s0.bo == bo && s0.idx < uses_.size() && uses_[s0.idx].bo == bo) {
@@ -1250,6 +1261,8 @@ private:
     uint32_t privatePerFiber_[2] = {0, 0};
     uint32_t id_;
     std::mutex lock_;
+    std::shared_ptr<samemap::Window> sameWindows_[2];
+    uint64_t sameSerial_ = 0;
     struct Tune { double us[2] = {0, 0}; uint32_t runs[2] = {0, 0}; uint32_t passes = 0; };
     std::unordered_map<uint64_t, Tune> tune_;   // (under lock_) preferGmem's, by target
     std::unordered_map<uint64_t, uint32_t> lastDraws_;   // (under lock_) noteDraws', by kind and ordinal

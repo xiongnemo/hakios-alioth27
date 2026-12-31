@@ -4165,7 +4165,7 @@ static const char* addressConflict(const Bo& x, uint32_t as, const Bo& y, uint32
     if (overlaps(x.gpuAddress(), x.size(), y.gpuAddress(), y.size())) return "iova";
     // Only a caller proving physical separation can disregard CPU padding.
     // The single-fetch and original 44-tile trials keep testing the full BO.
-    const uintptr_t a = uintptr_t(x.cpu()), b = uintptr_t(y.cpu());
+    const uintptr_t a = x.cpuAddress(), b = y.cpuAddress();
     const auto invalidCpu = [](uintptr_t p, const Bo& bo) {
         return p && (!bo.cpuSize() || bo.cpuSize() > bo.size() || bo.cpuSize() > UINTPTR_MAX - p);
     };
@@ -5760,6 +5760,15 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->smallReplay = open_->draws < smallDrawMax_ && tileable &&
             smallReplayable(pass, program, d, *vsb, *fsb);
     }
+    // A joining draw carries Load. Judge candidacy by the first draw
+    // and invalidate its record before considering the second.
+    if (same_ && open_->pass.load == LoadAction::kClear && pass.color0 && open_->pass.store == StoreAction::kStore) {
+        const bool first = !open_->draws;
+        sameDraw(program, pass, d, *vsb, *fsb, first, !passMerge_ && !parked_ && !reload && !missed,
+                 first && render::drawnAttachments(program, pass) == 1 && !options.deadMrt &&
+                 options.rast && options.vfd && options.mrt && options.viewportScissor &&
+                 !options.visCullUse && !options.gmemBinningStage);
+    }
     open_->draws++;
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
     if (prefix) {
@@ -6368,6 +6377,7 @@ bool CommandBuffer::append(CommandBuffer& other) {
     }
     closePass(true);         // each pass ends in its own stream: nothing of this one's continues into the other's
     other.closePass(true);
+    if (same_ || other.same_) sameAppend(other);
     appendStream(stream_, other.stream_);
     // A child loses its stream and resources here. Its packet offsets must
     // neither escape into a reused child nor point at the parent's prefix.
