@@ -25,6 +25,7 @@
  * Addresses of things inside the dyld shared cache are those of Darwin 16.5 (20F66) for iPhone10,3;
  * every one is checked against what is expected to be there before it is touched.
  */
+#include "heading_stats.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
@@ -1353,6 +1354,9 @@ motion_wake(const struct hakios_motion_ring *r)
 	}
 }
 
+static int heading_trace;
+static struct heading_source heading_window;
+
 /* 50 times a second: every sample the kernel has had since, to whoever asked for it; the orientation when it changes. */
 static void
 motion_tick(void)
@@ -1409,6 +1413,8 @@ motion_tick(void)
 			double x = float_of(v[0]), y = float_of(v[1]), z = float_of(v[2]);
 			IOHIDEventRef event;
 
+			if (heading_trace)
+				heading_received(&heading_window, s, time, r.sample[s][(c - 1) % MOTION_RING].accuracy);
 			if (s == 0) {
 				x = -x / STANDARD_GRAVITY;
 				y = -y / STANDARD_GRAVITY;
@@ -1424,7 +1430,11 @@ motion_tick(void)
 			event = s == 0 ? IOHIDEventCreateAccelerometerEvent(NULL, time, x, y, z, 0) :
 			    s == 1 ? IOHIDEventCreateGyroEvent(NULL, time, x, y, z, 0) : IOHIDEventCreateCompassEvent(NULL, time, x, y, z, 0);
 			if (event != NULL) {
-				IOHIDVirtualServiceClientDispatchEvent(motion.sensor[s], event);
+				Boolean ack = IOHIDVirtualServiceClientDispatchEvent(motion.sensor[s], event);
+				if (heading_trace) {
+					heading_window.built[s]++;
+					heading_window.accepted[s] += ack != 0;
+				}
 				CFRelease(event);
 				if (motion.sent[s]++ == 0) {
 					say("hakios: motion: the first %s event to a client (every %d us)\n", s == 0 ? "accelerometer" : s == 1 ?
@@ -1433,6 +1443,20 @@ motion_tick(void)
 			}
 		}
 		motion.seen[s] = count;
+	}
+	if (heading_trace && motion.ticks % 100 == 0) {
+		static unsigned lines;
+		struct heading_source *w = &heading_window;
+		if ((motion.wanted & 4) && lines < 40) {
+			say("mag: hid A/G/M seen=%u/%u/%u advance=%u/%u/%u built=%u/%u/%u ret1=%u/%u/%u magacc=%u\n",
+			    w->seen[0], w->seen[1], w->seen[2], w->advances[0], w->advances[1], w->advances[2],
+			    w->built[0], w->built[1], w->built[2], w->accepted[0], w->accepted[1], w->accepted[2], w->positive);
+			lines++;
+		}
+		uint64_t last[3];
+		memcpy(last, w->last, sizeof(last));
+		memset(w, 0, sizeof(*w));
+		memcpy(w->last, last, sizeof(last));
 	}
 	motion_light(&r);
 	motion_proximity(&r);
@@ -1477,6 +1501,7 @@ ssc_motion_start(IOHIDEventSystemClientRef client)
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0 || strstr(arguments, "sensors=1") == NULL) {
 		return;
 	}
+	heading_trace = heading_enabled(arguments);
 	if (strstr(arguments, "motion_force=") != NULL) {
 		motion.forced = atoi(strstr(arguments, "motion_force=") + strlen("motion_force="));
 		motion.forced = motion.forced >= 1 && motion.forced <= 6 ? motion.forced : 0;

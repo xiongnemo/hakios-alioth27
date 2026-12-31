@@ -25,6 +25,7 @@
  *    ForceCoreGPSAvailable / UseLegacyLibXpc) live in /private/var and come back from the store only when
  *    a run ends in order; this does not depend on them.
  */
+#include "../../userland/userland/src/heading_stats.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -168,6 +169,7 @@ static const struct patch patches[] = {
 
 static intptr_t locationd_slide;
 static bool locationd_found;
+static unsigned heading_applied;
 
 static void
 apply_patches(void)
@@ -208,6 +210,7 @@ apply_patches(void)
 		memcpy((void *)(uintptr_t)at, p->now, size);
 		vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
 		sys_icache_invalidate((void *)(uintptr_t)at, size);
+		if (k >= 2 && k <= 7) heading_applied |= 1u << k;
 		note("#hklocd,patch,applied,%d,words,%d", (int)k, (int)p->n);
 	}
 }
@@ -436,6 +439,15 @@ init(void)
 		if (fd >= 0) { dup2(fd, 2); close(fd); }
 	}
 	apply_patches();
+	char args[2048] = "";
+	size_t bytes = sizeof(args) - 1;
+	if (!sysctlbyname("kern.bootargs", args, &bytes, NULL, 0) && heading_enabled(args)) {
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+		if (fd >= 0) {
+			dprintf(fd, "mag: loc image=%d applied=%02x\n", locationd_found, heading_applied);
+			close(fd);
+		}
+	}
 	steps_start();          /* (the phone's step counter, as the sensor processor's: 8 above) */
 }
 
