@@ -1347,6 +1347,9 @@ dimension(CFDictionaryRef d, CFStringRef key)
 }
 
 static bool wide_still;
+static double graph_request;
+static CFStringRef still_zoom_key;
+
 static void
 photo_given(void *block, CVPixelBufferRef pb, CMTime t)
 {
@@ -1358,6 +1361,24 @@ photo_given(void *block, CVPixelBufferRef pb, CMTime t)
 	    pb->height == (wide_still ? 2376u : 3024u), "the graph owns the full-sized still pool");
 	CHECK((y[0] > 200) == !wide_still && (y[stride * (pb->height - 1)] > 200) == !wide_still &&
 	    !y[stride * (pb->height / 2)], "both edge bands survive 4:3, both fall outside explicit wide");
+	/* CAM18. StillImage is stream-output index 3 on the source, not
+	 * the primary scaler. In the single-wide graph with a 1x base the
+	 * source uses the format factor here, not the ordinary ZoomFactor. */
+	struct cf *sb = cf_new(T_OTHER);
+	sb->pool = (struct cf *)pb; /* borrowed image */
+	CHECK(!stream_add_attachments(stream_back, sb, NULL), "attach the still to the sample");
+	CFDictionaryRef md = CMGetAttachment(sb, md_attachment, NULL);
+	const struct cf *zoom = md ? CFDictionaryGetValue(md, md_key[MD_ZOOM]) : NULL;
+	const struct cf *format = md ? CFDictionaryGetValue(md, still_zoom_key) : NULL;
+	double applied = format && format->type == T_NUMBER && format->number > 1 ? format->number : 1;
+	CHECK(zoom && zoom->number == graph_request, "ordinary per-frame zoom survives");
+	CHECK(applied == graph_request, "StillImage has its own applied zoom %g, got %g", graph_request, applied);
+	double remaining = graph_request > applied ? graph_request / applied : 1;
+	CHECK(remaining == 1, "the graph would crop by %gx a second time", remaining);
+	size_t first = (size_t)((1 - 1 / remaining) * .5 * pb->height);
+	CHECK(wide_still || (y[first * stride] > 200 && y[(pb->height - 1 - first) * stride] > 200),
+	    "edge bands still visible after the graph crop");
+	CFRelease(sb);
 	pictures++;
 }
 
@@ -1365,7 +1386,8 @@ static void
 scenario_photo43(void)
 {
 	const char *on = "alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom=1 cam_isp4=1 cam_43=1";
-	const char *off[] = { on, "", "cam_43=0", "cam_43=2", "cam_43=1 cam_43=1", "xcam_43=1", "cam_43=01" };
+	const char *off[] = { on, "", "alioth_cam=1 cam=5 cam_43=0", "cam=5", "alioth_cam=1", "alioth_cam=1 cam=1",
+	    "alioth_cam=1 cam=5 cam_43=1 cam_43=0", "cam_43=0", "cam_43=2", "cam_43=1 cam_43=1", "xcam_43=1", "cam_43=01" };
 	struct hakios_camera_frame f = { .width = 4000, .height = 3000, .stride = 5008, .format = 1, .black = 64 };
 	uint8_t *raw = calloc(f.height, f.stride);
 	CHECK(raw != NULL, "synthetic RAW10");
@@ -1383,6 +1405,12 @@ scenario_photo43(void)
 		device_end();
 	}
 
+	camera_args = "alioth_cam=1 cam=5 alioth_cam_nom=1";
+	device_make();
+	CFDictionaryRef def = CFArrayGetValueAtIndex(stream_of(stream_back)->formats, 1);
+	CHECK(dimension(def, CFSTR("SensorCropWidth")) == 4032 && dimension(def, CFSTR("SensorCropHeight")) == 3024,
+	    "K40 live rear sensor defaults to Photo aspect");
+	device_end();
 	camera_args = on;
 	device_make();
 	struct stream *s = stream_of(stream_back);
@@ -1429,6 +1457,10 @@ scenario_photo43(void)
 		if (row < 16 || row >= 2984 || (row >= 744 && row < 760) || (row >= 2240 && row < 2256))
 			memset(raw + row * f.stride, 255, f.stride);
 	}
+	CFStringRef old = md_attachment, key = md_key[MD_ZOOM];
+	md_attachment = CFSTR("sample");
+	md_key[MD_ZOOM] = CFSTR("ZoomFactor");
+	still_zoom_key = CFSTR("NondisruptiveSwitchingFormatZoomFactor");
 	for (int i = 0; i < 3; ++i) {
 		wide_still = i == 2;
 		isp.zoom = wide_crop(i ? 4 : 2);
@@ -1442,8 +1474,38 @@ scenario_photo43(void)
 		put(config, "BufferPool", pool_make(width, height, PF_420F));
 		set_one(stream_back, "VideoOutputConfigurations", "StillImage", config);
 		CFRelease(config);
-		CHECK(deliver(s, &s->out[2], &isp, &f, raw, NULL, NULL, QOS_CLASS_USER_INTERACTIVE, NULL), "full-size still delivered");
+		struct isp_stats st = {0};
+		graph_request = i ? 4 : 2;
+		CFDictionaryRef md = frame_metadata(&isp, &f, &st, s->port, s, (float)graph_request);
+		/* Simulate a new dial request while the previous picture is in flight. */
+		s->zoom_asked = i ? 2 : 4;
+		CHECK(deliver(s, &s->out[2], &isp, &f, raw, md, NULL, QOS_CLASS_USER_INTERACTIVE, NULL), "full-size still delivered");
+		CHECK(!CFDictionaryGetValue(md, still_zoom_key), "no format factor leaked into the shared preview metadata");
+		CFRelease(md);
 	}
+	/* Do not invent an applied zoom without the per-frame number, on
+	 * unrelated streams, or when the graph already provided the key. */
+	CFMutableDictionaryRef trial = (CFMutableDictionaryRef)new_dict();
+	still_format_zoom(s, trial);
+	CHECK(!CFDictionaryGetValue(trial, still_zoom_key), "missing zoom is not borrowed from the new request");
+	md_put(trial, MD_ZOOM, number_f(2));
+	s->main_only = false;
+	still_format_zoom(s, trial);
+	CHECK(!CFDictionaryGetValue(trial, still_zoom_key), "other camera configurations stay unchanged");
+	s->main_only = true;
+	for (unsigned mode = 0; mode <= 2; mode += 2) {
+		s->zoom_mode = mode;
+		still_format_zoom(s, trial);
+		CHECK(!CFDictionaryGetValue(trial, still_zoom_key), "original/observer modes stay unchanged");
+	}
+	s->zoom_mode = 1;
+	put(trial, "NondisruptiveSwitchingFormatZoomFactor", number_f(1.25));
+	still_format_zoom(s, trial);
+	const struct cf *keep = CFDictionaryGetValue(trial, still_zoom_key);
+	CHECK(keep && keep->number == 1.25, "keep explicit metadata");
+	CFRelease(trial);
+	md_attachment = old;
+	md_key[MD_ZOOM] = key;
 	CHECK(pictures == 3 && !raw_allocs, "three photos, no RAW copy");
 	CHECK(!mhz_reads, "boot arguments and three full-size stills never sample the primary clock");
 	device_end();

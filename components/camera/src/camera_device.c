@@ -1120,21 +1120,27 @@ torch_set(struct stream *s, CFTypeRef value)
 /* Read once, only for the live rear stream. The kernel also checks this
  * whole word and rejects duplicates before any camera hardware is used. */
 static unsigned
-preview_option(const char *args, const char *key, unsigned limit)
+preview_option_or(const char *args, const char *key, unsigned limit, unsigned absent)
 {
 	unsigned mode = 0;
 	const size_t k = strlen(key);
 	while (*args) {
 		args += strspn(args, " \t");
 		size_t n = strcspn(args, " \t");
-		if (n >= k && !memcmp(args, key, k)) {
+		if (n >= k && !memcmp(args, key, k) && (n == k || args[k] == '=')) {
 			if (mode || n != k + 2 || args[k] != '=' || args[k + 1] < '1' ||
 			    (unsigned)(args[k + 1] - '0') > limit) return 0;
 			mode = (unsigned)(args[k + 1] - '0');
 		}
 		args += n;
 	}
-	return mode;
+	return mode ? mode : absent;
+}
+
+static unsigned
+preview_option(const char *args, const char *key, unsigned limit)
+{
+	return preview_option_or(args, key, limit, 0);
 }
 
 static bool
@@ -1158,7 +1164,8 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 	 * Photo's 4:3 crop for StillImage and GDC before it builds pools.
 	 * An explicit wide pool still controls the ISP crop in deliver(). */
 	struct fmt *fes = &formats[1];
-	if (preview_option(args, "cam_43", 1) && fes->fes_width == 2304 && fes->fes_height == 1728) {
+	bool live_rear = preview_option(args, "alioth_cam", 1) && preview_option(args, "cam", 5) == 5;
+	if (preview_option_or(args, "cam_43", 1, live_rear) && fes->fes_width == 2304 && fes->fes_height == 1728) {
 		fes->crop_width = formats[0].crop_width;
 		fes->crop_height = formats[0].crop_height;
 		say("IMX582 cam_43 format=1 StillImage native=%dx%d", fes->crop_width, fes->crop_height);
@@ -1408,6 +1415,27 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	return m;
 }
 
+#ifdef HAKIOS_IOS27
+/* On 24B119 the primary scaler accounts for ZoomFactor. StillImage
+ * (stream output 3) instead accounts for the format's zoom when
+ * computing the remaining crop. The frame is already in the requested
+ * field of view, including the wide camera's base factor. Pass that
+ * factor in graph units, only in this still's own metadata. Preserve
+ * separate application crops and never consult the next frame's zoom. */
+static void
+still_format_zoom(const struct stream *s, CFMutableDictionaryRef m)
+{
+	if (!s->main_only || s->zoom_mode != 1 || !m || !md_key[MD_ZOOM]) return;
+	CFStringRef key = CFSTR("NondisruptiveSwitchingFormatZoomFactor");
+	CFNumberRef z = CFDictionaryGetValue(m, md_key[MD_ZOOM]);
+	double factor = 0;
+	if (!z || CFGetTypeID(z) != CFNumberGetTypeID() || !CFNumberGetValue(z, kCFNumberDoubleType, &factor) ||
+	    !(factor > 1 && factor <= MAX_ZOOM) || CFDictionaryGetValue(m, key)) return;
+	CFDictionarySetValue(m, key, z);
+	say("IMX582 StillImage applied zoom=%.3f crop=%.3f", factor, wide_crop((float)factor));
+}
+#endif
+
 /* a locked buffer's planes, as render_piece() writes them: each there, with the rows and the bytes of a row drawn */
 static bool
 planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height)
@@ -1527,6 +1555,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	if (metadata != NULL) {
 		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 
+		if (!m) {
+			CVPixelBufferRelease(pb);
+			return false;
+		}
+#ifdef HAKIOS_IOS27
+		if (job.still) still_format_zoom(s, m);
+#endif
 		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(m);
 	}
