@@ -51,6 +51,7 @@
 #include <unistd.h>
 #include "camera_isp.h"
 #include "../../../include/board/camera_map.h"
+#include "../../../include/board/cpu_mhz.h"
 #ifdef HAKIOS_IOS27
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -535,6 +536,7 @@ struct stream {
 	CFStringRef     port;
 	bool            preview4;
 	unsigned        ae30;
+	uint64_t        render_wall, render_busy, render_cpu_ns;
 	unsigned        render_four;    /* complete conversions during this timing window */
 	bool            main_only;      /* IMX582 live, no switch or lens motor */
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
@@ -1163,6 +1165,76 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 	}
 }
 
+/* Split each existing 60-frame interval by the applied sensor crop and
+ * the route actually taken by all the pieces of the primary preview.
+ * Keep only bounded sums, including when zoom changes every frame. */
+struct preview_sample {
+	struct hakios_cpu_mhz_v1 mhz;
+	uint64_t cpu_ns, wall;
+	unsigned paths;
+};
+
+struct preview_bin {
+	uint64_t cpu_ns, wall, read, stats;
+	uint32_t frames, samples;
+	struct hakios_cpu_mhz_v1 sum;
+};
+
+enum { PREVIEW_1X, PREVIEW_2X, PREVIEW_OTHER, PREVIEW_CROPS };
+static const char *const preview_crops[] = { "1x", "2x", "other" };
+static const char *const preview_paths[] = { "nearest", "isp4", "bilinear", "reference", "bgra", "mixed" };
+#define PREVIEW_PATHS (sizeof(preview_paths) / sizeof(preview_paths[0]))
+struct preview_window {
+	struct preview_bin bin[PREVIEW_CROPS][PREVIEW_PATHS];
+};
+
+static void
+preview_add(struct preview_window *w, const struct preview_sample *p, float crop, uint64_t read, uint64_t stats)
+{
+	if (!p->paths || (p->paths & ISP_SKIPPED)) return;
+	unsigned z = crop == 1 ? PREVIEW_1X : crop == 2 ? PREVIEW_2X : PREVIEW_OTHER;
+	unsigned i = 0;
+	while (i + 1 < PREVIEW_PATHS && p->paths != (1u << i)) ++i;
+	struct preview_bin *b = &w->bin[z][i];
+	++b->frames;
+	b->cpu_ns += p->cpu_ns;
+	b->wall += p->wall;
+	b->read += read;
+	b->stats += stats;
+
+	unsigned n = p->mhz.groups;
+	if (!n || n > HAKIOS_MHZ_GROUPS || (b->samples && b->sum.groups != n)) return;
+	for (unsigned d = 0; d < n; ++d)
+		if (!p->mhz.limit[d] || !p->mhz.asked[d]) return;
+	b->sum.groups = n;
+	++b->samples;
+	for (unsigned d = 0; d < n; ++d) {
+		b->sum.limit[d] += p->mhz.limit[d];
+		b->sum.asked[d] += p->mhz.asked[d];
+	}
+}
+
+static void
+preview_report(struct preview_window *w, uint64_t end, double ms)
+{
+	for (unsigned z = 0; z < PREVIEW_CROPS; ++z) {
+		for (unsigned i = 0; i < PREVIEW_PATHS; ++i) {
+			struct preview_bin *b = &w->bin[z][i];
+			if (!b->frames) continue;
+			char freq[128] = " unavailable";
+			size_t at = 0;
+			for (unsigned d = 0; d < b->sum.groups && at < sizeof(freq); ++d)
+				at += (size_t)snprintf(freq + at, sizeof(freq) - at, " g%u=%u/%u", d,
+				    b->sum.limit[d] / b->samples, b->sum.asked[d] / b->samples);
+			double k = ms / b->frames;
+			say("IMX582 timing end=%llu crop=%s path=%s n=%u cpu_ms=%.2f wall_ms=%.2f read_ms=%.2f stats_ms=%.2f "
+			    "samples=%u limit/asked_MHz%s", (unsigned long long)end, preview_crops[z], preview_paths[i],
+			    b->frames, b->cpu_ns / 1e6 / b->frames, b->wall * k, b->read * k, b->stats * k, b->samples, freq);
+		}
+	}
+	memset(w, 0, sizeof(*w));
+}
+
 struct render_job {
 	const struct isp *isp;
 	const struct hakios_camera_frame *f;
@@ -1170,13 +1242,12 @@ struct render_job {
 	CVPixelBufferRef pb;
 	uint32_t format, width, height, pieces;
 	bool still;                     /* the photograph: every pixel of the sensor (isp_render_still_nv12) */
-	volatile uint32_t four;         /* pieces rendered four pixels at a time */
+	struct preview_sample *preview;
+	volatile uint32_t paths;
 	volatile uint32_t done;         /* pieces finished (see the wait after dispatch_apply_f) */
 	volatile uint64_t busy;         /* the pieces' time, summed (against the job's own: how many cores it had) */
 	volatile uint64_t cpu_ns;       /* ...and the processor time they had (the rest of `busy' was waiting for a core) */
 };
-
-static uint64_t render_wall, render_busy, render_cpu_ns;   /* (the moving picture's jobs since the last "timing:" line) */
 
 static void
 render_piece(void *context, size_t i)
@@ -1195,13 +1266,22 @@ render_piece(void *context, size_t i)
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0), CVPixelBufferGetBaseAddressOfPlane(j->pb, 1),
 		    CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end, j->format == PF_420V);
 	} else {
-		bool four = isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
+		enum isp_path path = isp_render_nv12(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddressOfPlane(j->pb, 0), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 0),
 		    CVPixelBufferGetBaseAddressOfPlane(j->pb, 1), CVPixelBufferGetBytesPerRowOfPlane(j->pb, 1), j->width, j->height, first, end,
 		    j->format == PF_420V);
-		if (four) __atomic_fetch_add(&j->four, 1, __ATOMIC_RELAXED);
+		if (j->preview) __atomic_fetch_or(&j->paths, path, __ATOMIC_RELAXED);
 	}
 	__atomic_fetch_add(&j->busy, mach_absolute_time() - t0, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&j->cpu_ns, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - c0, __ATOMIC_RELAXED);
+#ifdef HAKIOS_IOS27
+	/* Once per primary job, on completion of its first strip. Keep
+	 * the query out of thread CPU time and publish before done. */
+	if (i == 0 && j->preview) {
+		size_t size = sizeof(j->preview->mhz);
+		if (sysctlbyname("hw.thermal.cpu_mhz_v1", &j->preview->mhz, &size, NULL, 0) ||
+		    size != sizeof(j->preview->mhz)) j->preview->mhz.groups = 0;
+	}
+#endif
 	__atomic_fetch_add(&j->done, 1, __ATOMIC_RELEASE);
 }
 
@@ -1344,7 +1424,7 @@ planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t heigh
 /* True: a picture went to the output (no buffer free, or one of a shape this does not draw: false) */
 static bool
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata, pthread_mutex_t *lock, dispatch_qos_class_t qos)
+    CFDictionaryRef metadata, pthread_mutex_t *lock, dispatch_qos_class_t qos, struct preview_sample *preview)
 {
 	CVPixelBufferRef pb = NULL;
 	uint32_t pf, width, height;
@@ -1395,7 +1475,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return false;
 	}
 
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
+	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA, preview };
 	uint64_t began = mach_absolute_time();
 
 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(qos, 0), &job, render_piece);
@@ -1418,10 +1498,16 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		usleep(200);
 	}
 	if (!job.still) {
-		if (isp->preview4 && __atomic_load_n(&job.four, __ATOMIC_RELAXED) == job.pieces) ++s->render_four;
-		render_wall += mach_absolute_time() - began;
-		render_busy += __atomic_load_n(&job.busy, __ATOMIC_RELAXED);
-		render_cpu_ns += __atomic_load_n(&job.cpu_ns, __ATOMIC_RELAXED);
+		uint64_t wall = mach_absolute_time() - began;
+		if (preview && __atomic_load_n(&job.done, __ATOMIC_ACQUIRE) == job.pieces) {
+			preview->paths = pf == PF_BGRA ? ISP_BGRA : __atomic_load_n(&job.paths, __ATOMIC_RELAXED);
+			preview->cpu_ns = __atomic_load_n(&job.cpu_ns, __ATOMIC_RELAXED);
+			preview->wall = wall;
+			if (preview->paths == ISP_FOUR) ++s->render_four;
+		}
+		s->render_wall += wall;
+		s->render_busy += __atomic_load_n(&job.busy, __ATOMIC_RELAXED);
+		s->render_cpu_ns += __atomic_load_n(&job.cpu_ns, __ATOMIC_RELAXED);
 	}
 	if (job.still) {
 		static mach_timebase_info_data_t tb;
@@ -1500,7 +1586,7 @@ still_work(void *context)
 {
 	struct still_job *j = context;
 
-	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
+	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY, NULL);
 	say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
 	free(j->raw);
 	if (j->metadata != NULL) {
@@ -1866,12 +1952,14 @@ worker(void *context)
 	isp_init(&isp);
 	const bool use_four = s->main_only && s->preview4;
 	s->render_four = 0;
+	s->render_wall = s->render_busy = s->render_cpu_ns = 0;
 	if (use_four) say("IMX582 isp4 armed for 1504x1128 420f at 1x");
 	/* (where a frame's time goes, said every 60 frames: the read, the statistics and exposure, the focus, each output) */
 	mach_timebase_info_data_t tb;
 	mach_timebase_info(&tb);
 	uint64_t t_read = 0, t_stats = 0, t_af = 0, t_out[OUTPUTS] = { 0 }, n_out[OUTPUTS] = { 0 }, t_wait = 0, window_start = 0, window_frames = 0;
 	uint64_t mark = mach_absolute_time();
+	struct preview_window previews = { 0 };
 	unsigned trace_frames = 0;
 	uint64_t trace_from = 0, trace_cpu = 0, trace_busy = 0, trace_wall = 0;
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
@@ -2044,6 +2132,7 @@ worker(void *context)
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
 		pthread_mutex_lock(&s->lock);
+		struct preview_sample primary = { 0 };
 		uint64_t d_first = mach_absolute_time();
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
@@ -2069,14 +2158,15 @@ worker(void *context)
 				say("a photograph queued");
 			} else if (still) {
 				/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
-				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE)) {
+				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE, NULL)) {
 					say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&s->stills_given, 1,
 					    __ATOMIC_RELAXED));
 				} else {
 					still = false;
 				}
 			} else {
-				deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE);
+				deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE,
+				    i == 0 && mapped && s->main_only ? &primary : NULL);
 			}
 			t_out[i] += mach_absolute_time() - d0;
 			n_out[i]++;
@@ -2099,6 +2189,7 @@ worker(void *context)
 			}
 		}
 		mark = mach_absolute_time();
+		preview_add(&previews, &primary, isp.zoom, r1 - r0, a0 - r1);
 		/* (after a photograph, each frame said: where the next seconds' time goes) */
 		if (trace_frames > 0) {
 			double k1 = (double)tb.numer / tb.denom / 1e6;
@@ -2106,25 +2197,27 @@ worker(void *context)
 			trace_frames--;
 			say("after the photograph: frame %llu at %.1f ms: read %.1f, statistics and focus %.1f, pictures %.1f (processor %.1f, "
 			    "%.1f cores)", (unsigned long long)f->sequence, (double)(mark - trace_from) * k1, (double)(r1 - r0) * k1,
-			    (double)(d_first - r1) * k1, (double)(mark - d_first) * k1, (double)(render_cpu_ns - trace_cpu) / 1e6,
-			    render_wall - trace_wall ? (double)(render_busy - trace_busy) / (render_wall - trace_wall) : 0.0);
+			    (double)(d_first - r1) * k1, (double)(mark - d_first) * k1, (double)(s->render_cpu_ns - trace_cpu) / 1e6,
+			    s->render_wall - trace_wall ? (double)(s->render_busy - trace_busy) / (s->render_wall - trace_wall) : 0.0);
 		}
-		trace_cpu = render_cpu_ns, trace_busy = render_busy, trace_wall = render_wall;
+		trace_cpu = s->render_cpu_ns, trace_busy = s->render_busy, trace_wall = s->render_wall;
 		if (++window_frames == 60) {
 			double span = (double)(mark - window_start) * tb.numer / tb.denom / 1e9, k = (double)tb.numer / tb.denom / 1e6 / 60;
 
 			say("timing: 60 frames in %.2f s (%.1f a second); a frame: waiting %.1f ms, read %.1f, statistics %.1f, focus %.1f; "
 			    "pictures on %.1f cores (%.1f ms of processor a picture); %s %.1f ms x %llu, %s %.1f x %llu, %s %.1f x %llu", span,
-			    60 / span, t_wait * k, t_read * k, t_stats * k, t_af * k, render_wall ? (double)render_busy / render_wall : 0.0,
-			    n_out[0] ? render_cpu_ns / 1e6 / n_out[0] : 0.0,
+			    60 / span, t_wait * k, t_read * k, t_stats * k, t_af * k, s->render_wall ? (double)s->render_busy / s->render_wall : 0.0,
+			    n_out[0] ? s->render_cpu_ns / 1e6 / n_out[0] : 0.0,
 			    output_names[0], n_out[0] ? t_out[0] * k * 60 / n_out[0] : 0.0, (unsigned long long)n_out[0], output_names[1],
 			    n_out[1] ? t_out[1] * k * 60 / n_out[1] : 0.0, (unsigned long long)n_out[1], output_names[2],
 			    n_out[2] ? t_out[2] * k * 60 / n_out[2] : 0.0, (unsigned long long)n_out[2]);
 			if (use_four) say("IMX582 isp4: %u complete conversions in 60 frames", s->render_four);
+			if (mapped && s->main_only) preview_report(&previews, s->frames, k * 60);
 			s->render_four = 0;
 			window_frames = 0;
 			window_start = mark;
-			render_wall = render_busy = render_cpu_ns = 0;
+			s->render_wall = s->render_busy = s->render_cpu_ns = 0;
+			trace_cpu = trace_busy = trace_wall = 0;
 			t_read = t_stats = t_af = t_wait = 0;
 			for (int i = 0; i < OUTPUTS; i++) t_out[i] = n_out[i] = 0;
 		}

@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include "../userland/userland/src/board/camera.h"
 #include "../include/board/camera_map.h"
+#include "../include/board/cpu_mhz.h"
 
 static int failures, checks;
 
@@ -776,11 +777,18 @@ test_read(int fd, void *buffer, size_t bytes)
 	return (ssize_t)n;
 }
 
+static unsigned mhz_reads;
+static char timing[2048];
+
 static ssize_t
 test_write(int fd, const void *buffer, size_t bytes)
 {
 	const struct hakios_camera_command *c = buffer;
 
+	if (fd == 2 && memmem(buffer, bytes, "IMX582 timing", 13) && bytes < sizeof(timing) - strlen(timing)) {
+		memcpy(timing + strlen(timing), buffer, bytes);
+		return (ssize_t)bytes;
+	}
 	if (fd != CAMERA_FD) {
 		return write(fd, buffer, bytes);
 	}
@@ -834,15 +842,27 @@ static void *test_dlsym(void *handle, const char *name);
 #pragma clang diagnostic ignored "-Wformat"
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #include "../components/camera/src/camera_isp.c"
-/* Feed the real device factory the same boot line as the live service. */
+/* The live device reads the boot line at creation and CPU limits only
+ * on the primary render. Count only successful frequency samples. */
 static const char *camera_args = "";
 static int
 sysctlbyname(const char *key, void *dst, size_t *len, void *src, size_t size)
 {
-	if (strcmp(key, "kern.bootargs") || src || size || *len <= strlen(camera_args)) return -1;
-	*len = strlen(camera_args) + 1;
-	memcpy(dst, camera_args, *len);
-	return 0;
+	if (!key || !dst || !len || src || size) return -1;
+	if (!strcmp(key, "kern.bootargs")) {
+		if (*len <= strlen(camera_args)) return -1;
+		*len = strlen(camera_args) + 1;
+		memcpy(dst, camera_args, *len);
+		return 0;
+	}
+	if (!strcmp(key, "hw.thermal.cpu_mhz_v1")) {
+		const struct hakios_cpu_mhz_v1 sample = { 3, { 1000, 2000, 2500 }, { 1200, 2100, 3000 } };
+		if (*len != sizeof(sample)) return -1;
+		memcpy(dst, &sample, sizeof(sample));
+		++mhz_reads;
+		return 0;
+	}
+	return -1;
 }
 #pragma push_macro("__APPLE__")
 #define __APPLE__ 1
@@ -1422,9 +1442,10 @@ scenario_photo43(void)
 		put(config, "BufferPool", pool_make(width, height, PF_420F));
 		set_one(stream_back, "VideoOutputConfigurations", "StillImage", config);
 		CFRelease(config);
-		CHECK(deliver(s, &s->out[2], &isp, &f, raw, NULL, NULL, QOS_CLASS_USER_INTERACTIVE), "full-size still delivered");
+		CHECK(deliver(s, &s->out[2], &isp, &f, raw, NULL, NULL, QOS_CLASS_USER_INTERACTIVE, NULL), "full-size still delivered");
 	}
 	CHECK(pictures == 3 && !raw_allocs, "three photos, no RAW copy");
+	CHECK(!mhz_reads, "boot arguments and three full-size stills never sample the primary clock");
 	device_end();
 	free(raw);
 	CHECK(!outstanding, "no allocations left");
@@ -1482,6 +1503,7 @@ scenario_imx582(void)
 	CHECK(wait_for(worker_ended, 20000), "worker stopped at the simulated fault");
 	CHECK(stream_stop(stream_back) == 0, "a live stop");
 	CHECK(pictures == 4 && large_previews == 3 && s->stills_given == 1, "three previews and one still");
+	CHECK(mhz_reads == 3, "one read per primary, no still read");
 	CHECK(s->render_four == 2, "the still request stays on the original path, then two full eight-piece previews");
 	CHECK(returned == 3 && !loan_token, "all leases returned after rendering");
 	CHECK(!bad_loan && !kernel.sensor_commands, "only a header, leases, releases and exposure commands");
@@ -1700,11 +1722,50 @@ scenario_live_preview(void)
 	munmap(p, bytes);
 }
 
+static void
+scenario_timing(void)
+{
+	struct hakios_cpu_mhz_v1 sample = { 0 };
+	size_t bytes = sizeof(sample);
+	CHECK(sysctlbyname("hw.thermal.unknown", &sample, &bytes, NULL, 0) && !mhz_reads, "reject other keys");
+	CHECK(!sysctlbyname("hw.thermal.cpu_mhz_v1", &sample, &bytes, NULL, 0) && bytes == sizeof(sample) &&
+	    sample.groups == 3 && sample.limit[0] == 1000 && sample.asked[2] == 3000 && mhz_reads == 1, "clock reply");
+	struct preview_window w = { 0 };
+	struct preview_sample p = { .paths = ISP_FOUR, .cpu_ns = 1000000, .wall = 5,
+	    .mhz = { 3, { 1100, 2200, 2500 }, { 1200, 2400, 3000 } } };
+	preview_add(&w, &p, 1, 10, 12);
+	p.mhz.limit[0] = 1300;
+	p.cpu_ns = 3000000;
+	preview_add(&w, &p, 1, 20, 14);
+	p.paths = ISP_NEAREST;
+	preview_add(&w, &p, 1, 30, 20);
+	p.paths = ISP_BILINEAR;
+	p.mhz.groups = 0;
+	preview_add(&w, &p, 2, 40, 20);
+	p.mhz.groups = 5;
+	preview_add(&w, &p, 2, 40, 20);
+	p.paths = ISP_REFERENCE | ISP_FOUR;
+	preview_add(&w, &p, 1.99f, 10, 12);
+	p.paths = ISP_SKIPPED;
+	preview_add(&w, &p, 1, 10, 12);
+	preview_report(&w, 60, 1);
+	CHECK(strstr(timing, "end=60 crop=1x path=isp4 n=2 cpu_ms=2.00 wall_ms=5.00 read_ms=15.00 stats_ms=13.00 "
+	    "samples=2 limit/asked_MHz g0=1200/1200 g1=2200/2400 g2=2500/3000"), "primary sums and averages: %s", timing);
+	CHECK(strstr(timing, "crop=1x path=nearest n=1"), "same zoom and different path");
+	CHECK(strstr(timing, "crop=2x path=bilinear n=2") && strstr(timing, "samples=0 limit/asked_MHz unavailable"),
+	    "missing clock data keeps timing");
+	CHECK(strstr(timing, "crop=other path=mixed n=1") && !strstr(timing, "crop=1x path=mixed"), "partial fallback and zoom");
+	timing[0] = 0;
+	preview_report(&w, 120, 1);
+	CHECK(!timing[0], "no stale data from previous interval");
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
 	{ "frames", scenario_frames },
+	{ "timing", scenario_timing },
 	{ "imx582", scenario_imx582 },
 	{ "photo43", scenario_photo43 },
 	{ "live_preview", scenario_live_preview },

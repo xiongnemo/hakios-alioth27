@@ -39,6 +39,20 @@ GPU driver wants to follow.
 `sysctl hw.thermal`: `hottest` (tenths of a degree), `step`, `most`, and `trip`/`clear`/`critical`, which root can
 change while running, for tuning without a new kernel.
 
+The read-only `hw.thermal.cpu_mhz_v1` returns the structure in `include/board/cpu_mhz.h` with
+one EPSS limit and requested frequency per CPU group, in board order. Each read samples the same
+registers as the thermal log, independently of the temperature timer. These frequencies can change
+between reads and cannot give a thread's cycle count. The query returns ENOENT without an initialized
+EPSS mapping, including with `thermal=0`.
+
+The IMX582 capture library samples once as strip zero of each primary preview finishes. Every 60 frames
+it logs separate `IMX582 timing` lines for the applied sensor crop (1x, 2x or other) and the ISP path.
+A partial fallback counts as mixed. Each line gives the end frame, render count, mean render thread
+CPU sum and parallel wall time, mean read and statistics times, valid sample count and mean MHz
+(limit/request per group). The query is inside the wall interval and outside the thread CPU sum.
+On an older kernel or a failed read the render still counts. Zero samples give `unavailable`.
+For comparisons select full 60-render windows of the same crop and exclude stills and restarts.
+
 ## Device data
 
 The driver reads the board's row (`hakios_board()`): `thermal { }` and `cpufreq { }` of the SoC's file, and

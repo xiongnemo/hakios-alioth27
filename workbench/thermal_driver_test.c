@@ -238,6 +238,15 @@ looks_by_default(void)
 	    "the line: %.200s", tl_lines);
 }
 
+static int
+read_mhz(struct hakios_cpu_mhz_v1 *mhz)
+{
+	struct sysctl_req req = { .oldptr = mhz, .oldlen = sizeof(*mhz) };
+	int error = sysctl_cpu_mhz_v1(NULL, NULL, 0, &req);
+	CHECK(error || req.oldidx == sizeof(*mhz), "complete MHz snapshot");
+	return error;
+}
+
 /* thermal=0: nothing read at all */
 static void
 off_when_asked(void)
@@ -246,6 +255,8 @@ off_when_asked(void)
 	boot_args = "thermal=0";
 	hakios_thermal_init();
 	usleep(100000);
+	struct hakios_cpu_mhz_v1 mhz;
+	CHECK(read_mhz(&mhz) == ENOENT, "off means no clock reads");
 	CHECK(writes == 0 && foreign == 0 && perf[0] == ROWS - 1 && tl_lines[0] == 0, "nothing touched");
 }
 
@@ -261,7 +272,13 @@ throttled_by_the_hardware(void)
 	hakios_thermal_init();
 	WAIT_FOR(strstr(tl_lines, "limit") != NULL, 1000);
 	CHECK(strstr(tl_lines, " hottest 820 sensor 21 limit 1920,1209,1920 asked 1920,1920,1920 ") != NULL, "the line: %.200s", tl_lines);
-	CHECK(writes == 0, "looking only: nothing written");
+	struct hakios_cpu_mhz_v1 mhz = { 0 };
+	CHECK(!read_mhz(&mhz) && mhz.groups == 3 && mhz.limit[0] == 1920 && mhz.limit[1] == 1209 &&
+	    mhz.limit[2] == 1920 && mhz.asked[1] == 1920 && !mhz.asked[3] && !mhz.limit[3],
+	    "all groups, limit and request distinct, unused entries cleared");
+	perf[2] = 0;
+	CHECK(!read_mhz(&mhz) && mhz.asked[2] == 300 && mhz.limit[2] == 1920, "fresh vote, no thermal tick required");
+	CHECK(writes == 0 && !foreign, "looking only: nothing written");
 }
 
 static void
@@ -343,6 +360,8 @@ osm_chip(void)
 	boot_args = "thermal=2 th_period_ms=100";
 	hakios_thermal_init();
 	WAIT_FOR(strstr(tl_lines, "limit") != NULL, 1000);
+	struct hakios_cpu_mhz_v1 mhz;
+	CHECK(read_mhz(&mhz) == ENOENT, "OSM has no EPSS limits");
 	CHECK(strstr(tl_lines, " hottest 600 sensor 3 limit 1920,11520 asked 1920,1920 ") != NULL, "the line: %.200s", tl_lines);
 	CHECK(get("most") == 5, "the small group from row 8 to its floor row 3: %u", get("most"));
 	temperature(0, 3, 720);
