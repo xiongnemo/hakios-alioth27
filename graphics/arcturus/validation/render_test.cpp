@@ -2921,6 +2921,50 @@ TEST(d32s8_region_copy_uses_both_tiled_addresses_and_pitches) {
     CHECK_EQ(count, 2u);
 }
 
+#if ARCTURUS_ENGINE_CHIP == 650
+TEST(small_tile_uses_one_unconditional_clear_draw_store_per_target) {
+    for (bool compressed : {false, true}) for (bool half : {false, true}) for (bool square : {false, true}) {
+        Rig r;
+        auto cb = r.queue->commandBuffer();
+        cb->setGmemBinning(true);
+        cb->setGmemMinDraws(32);
+        cb->setSyncProgLong(1024);
+        cb->setSmallTile(true);
+        TextureDesc t;
+        t.width = square ? 448 : 256;
+        t.height = square ? 448 : 320;
+        t.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        t.compressed = compressed;
+        t.format = half ? PixelFormat::kRGBA16Float : PixelFormat::kBGRA8Unorm;
+        std::vector<std::shared_ptr<Texture>> targets;
+        std::string why;
+        for (unsigned i = 0; i < 8; ++i) {
+            auto image = Texture::make(*r.gpu, t, &why);
+            CHECK(image && image->compressed() == compressed);
+            targets.push_back(image);
+            const auto p = clearPass(image.get(), (i + 1) / 255., 84 / 255., (i + 1) / 255., 1.);
+            auto d = wholeDraw(6, t.width, t.height);
+            d.viewport = {t.width / 4., t.height / 4., t.width / 2., t.height / 2., 0, 1};
+            CHECK(cb->draw(flatProgram(), p, d, {}, {}));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        CHECK_EQ(s.draws, 8u);
+        CHECK_EQ(s.binningPasses, 0u);
+        CHECK_EQ(s.binData, 0u);
+        CHECK_EQ(s.tileLoads, 0u);
+        const unsigned n = half && square ? 0 : 8;
+        CHECK_EQ(s.tileClears, n);
+        CHECK_EQ(s.tileStores, n);
+        CHECK_EQ(s.ubwcStores, compressed ? n : 0u);
+        CHECK_EQ(cb->counts().smallTiles, n);
+    }
+}
+#endif
+
 #if defined(ARCTURUS_ENGINE_MESA) && ARCTURUS_ENGINE_CHIP == 650
 TEST(small_clear_draws_a_full_triangle_only_on_direct_single_colour_heads) {
     for (bool withDraw : {false, true}) {
@@ -3785,6 +3829,174 @@ Sampler nearestClamp() {
 }
 }  // namespace
 
+
+#if ARCTURUS_ENGINE_CHIP == 650
+namespace {
+struct TileTape : FakeGpu {
+    std::vector<uint32_t> w;
+    int call(uint32_t req, void* data, size_t bytes) override {
+        if (req == kGemSubmit) {
+            auto& s = *static_cast<MsmGemSubmit*>(data);
+            auto bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
+            auto cmds = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s.cmds));
+            for (unsigned i = 0; i < s.nr_cmds; ++i) {
+                auto c = cmds[i];
+                auto ib = memory(bos[c.submit_idx].presumed + c.submit_offset, c.size);
+                size_t n = w.size();
+                w.resize(n + ib.size() / 4);
+                memcpy(&w[n], ib.data(), ib.size());
+            }
+        }
+        return FakeGpu::call(req, data, bytes);
+    }
+};
+
+// The fake completes events synchronously. Check the producer, address,
+// value and location of each wait as if the writes were still pending.
+bool tileFences(const std::vector<uint32_t>& w, bool dependent) {
+    using namespace a6xx;
+    unsigned tile = 0, mode = 0;
+    enum { Start, Clear, Draw, Drain, Store, Resolve, Clean, Flush, Wait, Read, Invalidate, Done } state = Start;
+    size_t prev = 0, resolve = 0, flush = 0;
+    for (size_t i = 0; i < w.size();) {
+        auto h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kBad || i + h.count >= w.size()) return false;
+        auto addr = [&](size_t j) { return uint64_t(w[j + 2]) | uint64_t(w[j + 3]) << 32; };
+        if (h.kind == pm4::Header::kRegisters && h.reg == REG_A6XX_RB_CCU_CNTL) {
+            if (!i || w[prev] != pm4::type7(pm4::kWaitForIdle, 0) || h.count != 1) return false;
+            if (mode++ == 0) {
+                if (state != Start || w[i + 1] != 0x8a400000) return false;
+                state = Clear;
+            } else if (state != Done || w[i + 1] != rbCcuCntlSysmem()) return false;
+        } else if (h.kind == pm4::Header::kCommand) {
+            if (h.opcode == CP_WAIT_REG_MEM) return false;
+            if (h.opcode == pm4::kIndirectBuffer) {
+                if (state != Draw) return false;
+                state = Drain;
+            }
+            if (h.opcode == pm4::kWaitForIdle && state == Drain) state = Store;
+            if (h.opcode == CP_EVENT_WRITE && h.count) {
+                const auto e = w[i + 1] & CP_EVENT_WRITE_0_EVENT__MASK;
+                if (e == CACHE_INVALIDATE && state == Invalidate) state = Clear;
+                if (e == BLIT) {
+                    if (state != Clear && state != Store) return false;
+                    state = state == Clear ? Draw : Resolve;
+                } else if (e == PC_CCU_RESOLVE_TS) {
+                    if (state != Resolve || h.count != 4 || w[i+4] != render::kBlitFlushValue ||
+                        (resolve && addr(i) == addr(resolve))) return false;
+                    resolve = i;
+                    state = Clean;
+                } else if (e == PC_CCU_FLUSH_COLOR_TS && state == Clean) {
+                    if (h.count != 4 || addr(i) + render::kTableBlitFlushAt != addr(resolve) || w[i+4] != 1) return false;
+                    state = Flush;
+                } else if (e == CACHE_FLUSH_TS) {
+                    if (state != Flush || h.count != 4 || addr(i) + render::kTableBlitFlushAt != addr(resolve) + 4 ||
+                        w[i+4] != 2) return false;
+                    flush = i;
+                    state = Wait;
+                }
+            } else if (h.opcode == CP_WAIT_MEM_GTE) {
+                if (h.count != 4 || (state != Wait && state != Read)) return false;
+                size_t source = state == Read ? resolve : flush;
+                if (addr(i) != addr(source) || w[i+4] != w[source+4]) return false;
+                if (state == Read) state = Invalidate;
+                else state = ++tile == 2 ? Done : dependent ? Read : Invalidate;
+            }
+        }
+        prev = i;
+        i += 1 + h.count;
+    }
+    return tile == 2 && mode == 2 && state == Done;
+}
+} // namespace
+
+TEST(small_tile_does_not_force_unsupported_passes) {
+    for (unsigned i = 0; i < 9; ++i) {
+        Rig r;
+        auto t = target(r, i == 5 ? 449 : 64), other = target(r);
+        auto cb = r.queue->commandBuffer();
+        cb->setSmallTile(i != 0);
+        cb->setGmem(i != 1);
+        cb->setGmemMinDraws(32);
+        auto p = clearPass(t.get(), 0, 1, 0, 1);
+        if (i == 2) p.load = LoadAction::kLoad;
+        if (i == 3) p.store = StoreAction::kDontCare;
+        if (i == 4) p.more[0].texture = other.get();
+        render::Options opt;
+        if (i == 6) cb->setPassMerge(true);
+        if (i == 7) opt.gmem = false;
+        CHECK(cb->draw(flatProgram(), p, wholeDraw(), {}, {}, opt));
+        if (i == 8) {
+            p.load = LoadAction::kLoad;
+            CHECK(cb->draw(flatProgram(), p, wholeDraw(), {}, {}, opt));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().smallTiles, 0u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+TEST(small_tile_waits_guard_their_own_resolve_and_the_next_sampler) {
+    for (bool read : {false, true}) {
+        auto f = std::make_unique<TileTape>();
+        auto* tap = f.get();
+        Gpu gpu(std::move(f));
+        std::string why;
+        auto queue = CommandQueue::make(gpu, &why);
+        auto cb = queue->commandBuffer();
+        cb->setSmallTile(true);
+        cb->setGmemBinning(true);
+        cb->setGmemTuned(true);
+        cb->setGmemMinDraws(32);
+        TextureDesc t;
+        t.width = t.height = 256;
+        t.format = PixelFormat::kBGRA8Unorm;
+        t.compressed = true;
+        t.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto first = Texture::make(gpu, t, &why), second = Texture::make(gpu, t, &why);
+        Sampler sampler = nearestClamp();
+        Bindings fs;
+        if (read) {
+            fs.textures = {first.get()};
+            fs.samplers = {&sampler};
+        }
+        auto d = wholeDraw(6, 256, 256);
+        CHECK(cb->draw(flatProgram(), clearPass(first.get(), 1, 0, 0, 1), d, {}, {}));
+        CHECK(cb->draw(read ? texProgram() : flatProgram(), clearPass(second.get(), 0, 1, 0, 1), d, {}, fs));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().smallTiles, 2u);
+        CHECK_EQ(tap->stats().faults, 0u);
+        const auto& w = tap->w;
+        CHECK(tileFences(w, read));
+        for (size_t i = 0; i < w.size();) {
+            auto h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_WAIT_MEM_GTE) {
+                auto bad = w;
+                bad[i+2] ^= 4; // same number of waits but polling the wrong word
+                CHECK(!tileFences(bad, read));
+                bad = w;
+                bad[i+4] = 0;
+                CHECK(!tileFences(bad, read));
+                bad = w;
+                bad[i] = pm4::type7(pm4::kNop, h.count);
+                CHECK(!tileFences(bad, read));
+            }
+            if (w[i] == pm4::type7(pm4::kWaitForIdle, 0) && i+1 < w.size() &&
+                (pm4::decode(w[i+1]).reg == a6xx::REG_A6XX_RB_CCU_CNTL ||
+                 pm4::decode(w[i+1]).opcode == a6xx::CP_SKIP_IB2_ENABLE_GLOBAL)) {
+                auto bad = w;
+                bad[i] = pm4::type7(pm4::kNop, 0);
+                CHECK(!tileFences(bad, read));
+            }
+            i += 1 + h.count;
+        }
+    }
+}
+#endif
 TEST(colour_trace_pairs_two_passes_without_logging_addresses_or_changing_commands) {
     Rig r;
     auto t = target(r), u = target(r), s = target(r, 8, 8, kTextureUsageRead);

@@ -1,0 +1,7 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --fill fixed metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_small_clear=0+metal_small_tile=0
+/hakios/bin/ArcFetch --fill fixed metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_small_clear=0+metal_small_tile=1
+/hakios/bin/ArcFetch --fill fixed16 metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_small_clear=0+metal_small_tile=1
+/hakios/bin/ArcFetch --fill fixed16 metal_perfctr=ArcFetch+metal_sync_prog=1024+metal_small_clear=0+metal_small_tile=0

@@ -108,6 +108,38 @@ static void checkFixed(void)
     puts("fixed reference PASS");
 }
 
+static void checkFixedTiles(void)
+{
+    unsigned hits[2] = {0}, batches = 0, outputs = 0;
+    assert(fixedCounts[0] == 1 && fixedCounts[1] == 8);
+    for (unsigned priv = 0; priv < 2; ++priv) for (unsigned j = 0; j <= FixedSizes; ++j) {
+        const struct fixedShape s = fixedShapeAt(j);
+        if (s.w*s.h < 65536) continue;
+        for (unsigned r = 0; r <= FixedRounds; ++r) {
+            unsigned mask = 0;
+            for (unsigned k = 0; k < 2*FixedCounts; ++k) {
+                const struct fixedTrial t = fixedTrialAt(r, k);
+                const unsigned n = fixedCounts[t.index];
+                if (n > fixedCounts[1]) continue;
+                assert(t.index < 2 && t.draw < 2);
+                mask |= 1u << (t.index*2+t.draw);
+                for (unsigned fp = 0; fp < 2; ++fp) {
+                    assert(!fixedExpectedTiles(0, 0, s.w, s.h, fp, t));
+                    assert(!fixedExpectedTiles(1, 1, s.w, s.h, fp, t));
+                    unsigned got = fixedExpectedTiles(1, 0, s.w, s.h, fp, t);
+                    assert(got == (t.draw && s.w*s.h*(fp ? 8 : 4) <= 1024*1024 ? n : 0));
+                    hits[fp] += got;
+                }
+                ++batches;
+                outputs += n;
+            }
+            assert(mask == 15);
+        }
+    }
+    assert(batches == 112 && outputs == 504 && hits[0] == 252 && hits[1] == 126);
+    puts("fixed tile schedule PASS");
+}
+
 static void checkFixedSizes(void)
 {
     static unsigned char image[8*448*448];
@@ -190,6 +222,7 @@ int main(void)
     checkFold();
     checkFixed();
     checkFixedSizes();
+    checkFixedTiles();
     glassBackdrop(backdrop);
     assert(glassSample(backdrop, 0., 0., 0) == 212./255.);
     assert(glassSample(backdrop, .25, .25, 0) == 211.25/255.);

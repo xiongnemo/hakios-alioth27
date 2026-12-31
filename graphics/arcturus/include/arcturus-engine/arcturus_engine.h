@@ -816,6 +816,8 @@ bool arcturus_engine_cb_split_result(arcturus_engine_cb *cb, struct arcturus_spl
 /* tiled rendering (render::Options::gmem) for CB's passes from now on, on by default; and of what CB holds, the passes
  * drawn in GMEM and their tiles, and pass I's tiles as profiled (0: in sysmem, -1 past them) */
 void arcturus_engine_cb_set_gmem(arcturus_engine_cb *cb, int on);
+void arcturus_engine_cb_set_small_tile(arcturus_engine_cb *cb, int on);
+unsigned arcturus_engine_cb_small_tiles(arcturus_engine_cb *cb);
 /* GMEM's refinements turned off (CommandBuffer::setGmemOff's bits: 1 whole area, 2 every attachment, 4 fetch barrier) */
 void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb *cb, unsigned bits);
 /* GMEM or sysmem for each of CB's passes by what such passes cost the queue before (CommandBuffer::setGmemTuned) */
