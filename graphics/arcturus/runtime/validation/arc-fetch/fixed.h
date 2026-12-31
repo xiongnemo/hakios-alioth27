@@ -1,25 +1,128 @@
 // SPDX-License-Identifier: MIT
 // One submission per measurement. No added waits between passes.
 #include "fixed_reference.h"
+#include "../../gmem_heavy.h"
+
+@protocol FixedClearCount
+- (NSUInteger)arcturusSmallClears;
+@end
+
+// One configuration per process. Leave the original inherited runs alone.
+static struct {
+    BOOL enabled, check, gmem;
+    unsigned batches, hits;
+} fixedSmall;
+
+// The per-process probe exposes the layout. Only arcturusSplitTrial:
+// changes routing, and this benchmark never calls that selector.
+static BOOL fixedArgs(char *args, size_t cap, const char *variant)
+{
+    const char *fb, *clear;
+    size_t f, c;
+    if (!hm_device_option(args, "metal_fb", &fb, &f) ||
+        !hm_device_option(args, "metal_small_clear", &clear, &c)) return NO;
+    const BOOL sysmem = f == strlen("sysmem:ArcFetch") && !memcmp(fb, "sysmem:ArcFetch", f);
+    fixedSmall.gmem = f == strlen("gmem:ArcFetch") && !memcmp(fb, "gmem:ArcFetch", f);
+    fixedSmall.enabled = (c == 1 && *clear == '1') || (c == strlen("ArcFetch") && !memcmp(clear, "ArcFetch", c));
+    fixedSmall.check = (sysmem || fixedSmall.gmem) && (fixedSmall.enabled || (c == 1 && *clear == '0'));
+    if (!hm_split_probe_tiles(0x06050002u, "ArcFetch", args)) {
+        if (strlcat(args, " metal_gmem_split=ArcFetch", cap) >= cap ||
+            !hm_split_probe_tiles(0x06050002u, "ArcFetch", args)) return NO;
+    }
+    report("fixed config v=%s requested_fb=%.*s requested_small_clear=%.*s", variant,
+           fb ? (int)f : 7, fb ? fb : "inherit", clear ? (int)c : 7, clear ? clear : "inherit");
+    return YES;
+}
+
+static BOOL fixedCheckClears(id<MTLCommandBuffer> cb, unsigned pixels, struct fixedTrial trial, const char *label)
+{
+    if (!fixedSmall.check && !fixedSmall.enabled) return YES;
+    if (![cb respondsToSelector:@selector(arcturusSmallClears)]) {
+        report("FAIL fixed missing arcturusSmallClears");
+        return NO;
+    }
+    if (!fixedSmall.check) return YES;
+    if (![cb respondsToSelector:@selector(arcturusMergeForcedGMEM)] ||
+        [(id<MergeCount>)cb arcturusMergeForcedGMEM] != fixedSmall.gmem) {
+        report("FAIL fixed route %s wanted_gmem=%d tag=%u", label, fixedSmall.gmem, trial.tag);
+        return NO;
+    }
+    const unsigned want = fixedExpectedClears(fixedSmall.enabled, fixedSmall.gmem, pixels, trial);
+    const NSUInteger got = [(id<FixedClearCount>)cb arcturusSmallClears];
+    if (got != want) {
+        report("FAIL fixed clears %s draw=%u tag=%u got=%lu want=%u", label, trial.draw, trial.tag, (unsigned long)got, want);
+        return NO;
+    }
+    ++fixedSmall.batches;
+    fixedSmall.hits += (unsigned)got;
+    return YES;
+}
+
+// One untimed submission for all private outputs. The per-image offsets
+// and row pitches are multiples of 256 bytes for every shape in this test.
+static BOOL fixedCopy(id<MTLCommandQueue> q, id<MTLTexture> const *targets, id<MTLBuffer> staging,
+                      unsigned n, unsigned w, unsigned h, unsigned pitch)
+{
+    const unsigned bytes = pitch*h;
+    memset(staging.contents, 0xa5, n*bytes);
+    id<MTLCommandBuffer> copy = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [copy blitCommandEncoder];
+    if (!blit) return NO;
+    for (unsigned i = 0; i < n; ++i)
+        [blit copyFromTexture:targets[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                   sourceSize:MTLSizeMake(w,h,1) toBuffer:staging destinationOffset:i*bytes
+          destinationBytesPerRow:pitch destinationBytesPerImage:bytes];
+    [blit endEncoding];
+    [copy commit];
+    [copy waitUntilCompleted];
+    return copy.status == MTLCommandBufferStatusCompleted && !copy.error;
+}
 
 static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderPipelineState> pipe,
-                      unsigned side)
+                      unsigned w, unsigned h, BOOL priv, MTLPixelFormat format)
 {
+    const BOOL fp16 = format == MTLPixelFormatRGBA16Float;
+    const float scale = fp16 ? 256.f : 255.f;
     id<MTLTexture> targets[FixedMax] = {nil};
-    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-        width:side height:side mipmapped:NO];
-    t.storageMode = MTLStorageModeShared;
+    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+        width:w height:h mipmapped:NO];
+    t.storageMode = priv ? MTLStorageModePrivate : MTLStorageModeShared;
     t.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    const MTLRegion region = MTLRegionMake2D(0, 0, side, side);
-    NSMutableData *image = [NSMutableData dataWithLength:side*side*4];
-    if (!image) return NO;
+    const char *storage = priv ? "private" : "shared";
+    const MTLRegion region = MTLRegionMake2D(0, 0, w, h);
+    const unsigned pitch = w*(fp16 ? 8 : 4), bytes = pitch*h;
+    NSMutableData *image = [NSMutableData dataWithLength:bytes];
+    id<MTLBuffer> staging = priv ? [device newBufferWithLength:FixedMax*bytes options:MTLResourceStorageModeShared] : nil;
+    if (!image || (priv && !staging.contents)) {
+        report("FAIL fixed readback allocation size=%ux%u request=%s", w, h, storage);
+        return NO;
+    }
+    unsigned compressed = 0;
     for (unsigned i = 0; i < FixedMax; ++i) {
         targets[i] = [device newTextureWithDescriptor:t];
-        if (!targets[i]) {
-            report("FAIL fixed texture side=%u i=%u", side, i);
+        // storageMode describes the mapped memory, even for a private
+        // request. Check the original descriptor and the GPU layout separately.
+        if (![targets[i] respondsToSelector:@selector(arcturusSplitCompressed)] ||
+            ![targets[i] respondsToSelector:@selector(unfilteredResourceOptions)] ||
+            ([(id<MgTextureOptions>)targets[i] unfilteredResourceOptions] & MTLResourceStorageModeMask) !=
+            (t.resourceOptions & MTLResourceStorageModeMask)) {
+            report("FAIL fixed texture size=%ux%u request=%s i=%u", w, h, storage, i);
             return NO;
         }
+        compressed += [(id<SplitCheck>)targets[i] arcturusSplitCompressed] != NO;
     }
+    char label[80];
+    snprintf(label, sizeof(label), "size=%ux%u fmt=%s request=%s actual=%s", w, h, fp16 ? "rgba16f" : "bgra8", storage,
+             !compressed ? "linear" : compressed == FixedMax ? "compressed" : "mixed");
+    report("fixed layout %s ubwc=%u/%u", label, compressed, FixedMax);
+    // The device keeps small private RTs linear. Reject a silent fallback
+    // on eligible sizes, where a disabled layout probe also returns NO.
+    if (compressed != (priv && w*h >= 65536 ? FixedMax : 0)) {
+        report("FAIL fixed layout %s", label);
+        return NO;
+    }
+    // Keep the existing square shared data rows byte-for-byte compatible.
+    if (!priv && w == h) snprintf(label, sizeof(label), "side=%u", w);
     double slopes[2][FixedRounds];
     for (unsigned round = 0; round <= FixedRounds; ++round) {
         double us[2][FixedCounts], mhz[2][FixedCounts];
@@ -29,7 +132,7 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
             id<MTLCommandBuffer> cb = [q commandBuffer];
             for (unsigned i = 0; i < n; ++i) {
                 float c[4];
-                fixedColour(i, trial.tag, 0, c);
+                fixedColourScale(i, trial.tag, 0, scale, c);
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[0];
                 a.texture = targets[i];
@@ -38,12 +141,12 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
                 a.storeAction = MTLStoreActionStore;
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
                 if (!enc) {
-                    report("FAIL fixed encoder side=%u n=%u tag=%u target=%u", side, n, trial.tag, i);
+                    report("FAIL fixed encoder %s n=%u tag=%u target=%u", label, n, trial.tag, i);
                     return NO;
                 }
                 if (trial.draw) {
                     const float rect[4] = {-.5f, -.5f, 1.f, 1.f};
-                    fixedColour(i, trial.tag, 1, c);
+                    fixedColourScale(i, trial.tag, 1, scale, c);
                     [enc setRenderPipelineState:pipe];
                     [enc setVertexBytes:rect length:sizeof(rect) atIndex:1];
                     [enc setFragmentBytes:c length:sizeof(c) atIndex:0];
@@ -54,9 +157,14 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.status != MTLCommandBufferStatusCompleted || cb.error) {
-                report("FAIL fixed execution side=%u n=%u tag=%u code=%ld", side, n, trial.tag, (long)cb.error.code);
+                report("FAIL fixed execution %s n=%u tag=%u code=%ld", label, n, trial.tag, (long)cb.error.code);
                 return NO;
             }
+            if (![cb respondsToSelector:@selector(arcturusMergedPasses)] || [(id<MergeCount>)cb arcturusMergedPasses]) {
+                report("FAIL fixed pass count %s n=%u tag=%u", label, n, trial.tag);
+                return NO;
+            }
+            if (!fixedCheckClears(cb, w*h, trial, label)) return NO;
             NSString *perf = [(id)cb respondsToSelector:@selector(arcturusPerf)] ? [(id<FillPerf>)cb arcturusPerf] : nil;
             struct glassTime sample;
             if (!glassReadTime(perf.UTF8String, &sample)) {
@@ -66,12 +174,22 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
             }
             us[trial.draw][trial.index] = sample.us;
             mhz[trial.draw][trial.index] = sample.cycles/sample.us;
+            if (priv && !fixedCopy(q, targets, staging, n, w, h, pitch)) {
+                report("FAIL fixed copy %s n=%u tag=%u", label, n, trial.tag);
+                return NO;
+            }
             for (unsigned i = 0; i < n; ++i) {
-                memset(image.mutableBytes, 0xa5, image.length);
-                [targets[i] getBytes:image.mutableBytes bytesPerRow:side*4 fromRegion:region mipmapLevel:0];
-                unsigned bad = fixedBad(image.bytes, side, i, trial);
+                if (priv) {
+                    // Read the write-combined mapping sequentially, then
+                    // check channels on a cacheable CPU copy.
+                    memcpy(image.mutableBytes, (const unsigned char *)staging.contents + i*bytes, bytes);
+                } else {
+                    memset(image.mutableBytes, 0xa5, bytes);
+                    [targets[i] getBytes:image.mutableBytes bytesPerRow:pitch fromRegion:region mipmapLevel:0];
+                }
+                unsigned bad = fp16 ? fixedBad16(image.bytes, w, h, i, trial) : fixedBadRect(image.bytes, w, h, i, trial);
                 if (bad) {
-                    report("FAIL fixed side=%u n=%u tag=%u target=%u bad=%u", side, n, trial.tag, i, bad);
+                    report("FAIL fixed %s n=%u tag=%u target=%u bad=%u", label, n, trial.tag, i, bad);
                     return NO;
                 }
             }
@@ -81,31 +199,38 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
             const double *a = us[d], *b = mhz[d];
             struct fixedFit fit = fixedFitTime(a);
             slopes[d][round-1] = fit.slope;
-            report("fixed side=%u draw=%u round=%u us=%.2f,%.2f,%.2f,%.2f slope=%.3f base=%.3f MHz=%.0f,%.0f,%.0f,%.0f",
-                   side, d, round, a[0], a[1], a[2], a[3], fit.slope, fit.base, b[0], b[1], b[2], b[3]);
+            report("fixed %s draw=%u round=%u us=%.2f,%.2f,%.2f,%.2f slope=%.3f base=%.3f MHz=%.0f,%.0f,%.0f,%.0f",
+                   label, d, round, a[0], a[1], a[2], a[3], fit.slope, fit.base, b[0], b[1], b[2], b[3]);
         }
     }
     for (unsigned d = 0; d < 2; ++d)
-        report("fixed total side=%u draw=%u median_us=%.3f bad=0", side, d, fixedMedian(slopes[d]));
+        report("fixed total %s draw=%u median_us=%.3f bad=0", label, d, fixedMedian(slopes[d]));
     return YES;
 }
 
-static int runFixed(id<MTLDevice> device, id<MTLCommandQueue> q)
+static int runFixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *variant)
 {
+    const BOOL fp16 = !strcmp(variant, "fixed16");
+    const MTLPixelFormat format = fp16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
     NSError *error = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:fillSource options:nil error:&error];
-    id<MTLRenderPipelineState> pipe = lib ? fillPipe(device, lib, "fl_half", false) : nil;
+    id<MTLRenderPipelineState> pipe = lib ? fillPipeFormat(device, lib, "fl_half", false, format) : nil;
     if (!q || !pipe) {
         report("FAIL fixed setup code=%ld %.120s", (long)error.code, error ? error.localizedDescription.UTF8String : "-");
         return 1;
     }
     report("fixed n=1,8,22,44 rounds=%u", FixedRounds);
-    for (unsigned j = 0; j < FixedSizes; ++j) @autoreleasepool {
-        if (!fixedSize(device, q, pipe, fixedSides[j])) {
-            report("FAIL done fill v=fixed side=%u", fixedSides[j]);
-            return 1;
+    for (unsigned priv = fp16 ? 1 : 0; priv < 2; ++priv) {
+        for (unsigned j = 0; j <= FixedSizes; ++j) @autoreleasepool {
+            const struct fixedShape size = fixedShapeAt(j);
+            if (fp16 && size.w*size.h < 65536) continue;
+            if (!fixedSize(device, q, pipe, size.w, size.h, priv, format)) {
+                report("FAIL done fill v=%s size=%ux%u request=%s", variant, size.w, size.h, priv ? "private" : "shared");
+                return 1;
+            }
         }
     }
-    report("PASS done fill v=fixed");
+    if (fixedSmall.check) report("small-clears checked=%u hits=%u", fixedSmall.batches, fixedSmall.hits);
+    report("PASS done fill v=%s", variant);
     return 0;
 }

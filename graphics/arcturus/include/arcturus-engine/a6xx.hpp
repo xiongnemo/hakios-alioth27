@@ -345,6 +345,7 @@ enum a6xx_marker : uint32_t {
     RM6_BIN_RESOLVE = 6,           // adreno_pm4.xml.h:524  the tile's store to memory (tu6_emit_tile_store)
     RM6_BIN_RENDER_END = 7,        // adreno_pm4.xml.h:525
     RM6_COMPUTE = 8,               // adreno_pm4.xml.h:526
+    RM6_BLIT2DSCALE = 12,          // adreno_pm4.xml.h:527  the 2D engine at work (the vendor's driver before a clear)
 };
 
 enum cp_cond_function : uint32_t {
@@ -4485,6 +4486,7 @@ enum a6xx_2d_ifmt : uint32_t {
 // RB_2D_BLIT_CNTL and GRAS_2D_BLIT_CNTL take the same word (r2d_setup_common writes one value to both)
 inline constexpr uint32_t REG_A6XX_RB_2D_BLIT_CNTL = 0x8c00;                                // a6xx.xml.h:6555
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_ROTATE__MASK = 0x00000007;                   // a6xx.xml: a6xx_rotation, bits 0..2
+inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_UNK17_2 = 0x00040000;                         // a6xx.xml UNK17 (bits 17 and 18) = 2: in the vendor's clears
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_SOLID_COLOR = 128;                           // a6xx.xml.h:6569
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__MASK = 0x0000ff00;             // a6xx.xml.h:6570
 inline constexpr uint32_t A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__SHIFT = 8;                     // a6xx.xml.h:6571

@@ -72,17 +72,18 @@ static const struct fillCase fillRead[] = {
     {"rcg", "fl_tex", NULL, true, 1, false}, {"rcg", "fl_tex", NULL, true, 4, false},
 };
 
-static id<MTLRenderPipelineState> fillPipe(id<MTLDevice> device, id<MTLLibrary> lib, const char *fs, bool blend)
+static id<MTLRenderPipelineState> fillPipeFormat(id<MTLDevice> device, id<MTLLibrary> lib, const char *fs,
+                                                  bool blend, MTLPixelFormat format)
 {
     static NSMutableDictionary *made;
-    NSString *key = [NSString stringWithFormat:@"%s/%d", fs, blend];
+    NSString *key = [NSString stringWithFormat:@"%s/%d/%lu", fs, blend, (unsigned long)format];
     if (!made) made = [NSMutableDictionary new];
     if (made[key]) return made[key];
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"fl_vert"];
     d.fragmentFunction = [lib newFunctionWithName:@(fs)];
     MTLRenderPipelineColorAttachmentDescriptor *a = d.colorAttachments[0];
-    a.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    a.pixelFormat = format;
     a.blendingEnabled = blend;
     if (blend) {
         a.sourceRGBBlendFactor = a.sourceAlphaBlendFactor = MTLBlendFactorOne;
@@ -93,6 +94,11 @@ static id<MTLRenderPipelineState> fillPipe(id<MTLDevice> device, id<MTLLibrary> 
     if (!p) report("FAIL fill pipeline %s code=%ld", fs, (long)error.code);
     else made[key] = p;
     return p;
+}
+
+static id<MTLRenderPipelineState> fillPipe(id<MTLDevice> device, id<MTLLibrary> lib, const char *fs, bool blend)
+{
+    return fillPipeFormat(device, lib, fs, blend, MTLPixelFormatBGRA8Unorm);
 }
 
 static id<MTLTexture> fillTarget(id<MTLDevice> device, MTLStorageMode mode)

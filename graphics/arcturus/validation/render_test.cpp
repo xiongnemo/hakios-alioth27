@@ -2921,6 +2921,111 @@ TEST(d32s8_region_copy_uses_both_tiled_addresses_and_pitches) {
     CHECK_EQ(count, 2u);
 }
 
+#if defined(ARCTURUS_ENGINE_MESA) && ARCTURUS_ENGINE_CHIP == 650
+TEST(small_clear_draws_a_full_triangle_only_on_direct_single_colour_heads) {
+    for (bool withDraw : {false, true}) {
+        for (bool on : {false, true}) {
+            Rig r;
+            auto t = target(r, 256, 320);
+            auto p = clearPass(t.get(), .25, .5, .75, 1.);
+            render::Options o;
+            o.gmem = false;
+            auto cb = r.queue->commandBuffer();
+            arcturus_engine_set_small_clear(on);
+            const bool ok = withDraw ? cb->draw(flatProgram(), p, wholeDraw(6, 256, 320), {}, {}, o) : cb->clear(p, o);
+            arcturus_engine_set_small_clear(0);
+            CHECK(ok);
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            const auto& s = r.fake->stats();
+            CHECK_EQ(s.faults, 0u);
+            CHECK_EQ(s.fills, unsigned(!on));
+            CHECK_EQ(s.draws, unsigned(withDraw) + unsigned(on));
+            CHECK_EQ(cb->counts().draws, unsigned(withDraw));
+            CHECK_EQ(cb->counts().smallHeads, unsigned(on && withDraw));
+            CHECK_EQ(cb->counts().smallClears, unsigned(on && !withDraw));
+            if (on && !withDraw) {
+                CHECK_EQ(s.lastDraw.numIndices, 3u);
+                const float exact[] = {64.f / 255, 128.f / 255, 191.f / 255, 1.f};
+                bool found = false;
+                for (const auto& l : s.lastDraw.fsConsts)
+                    found |= l.words.size() >= 4 && !memcmp(l.words.data(), exact, 16);
+                CHECK(found);
+            }
+            if (withDraw) CHECK_EQ(s.lastDraw.numIndices, 6u);
+        }
+    }
+}
+TEST(small_clear_writes_quantized_rgba16_into_the_ubwc_draw_and_falls_back_for_denormals) {
+    for (bool subnormal : {false, true}) {
+        Rig r;
+        TextureDesc t;
+        t.width = t.height = 448;
+        t.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        t.compressed = true;
+        t.format = PixelFormat::kRGBA16Float;
+        std::string why;
+        auto image = Texture::make(*r.gpu, t, &why);
+        CHECK(image && image->compressed());
+        if (!image) continue;
+        auto p = clearPass(image.get(), subnormal ? 0x1p-21 : -0.25, 0.50001, 1.501953125, 0.);
+        auto cb = r.queue->commandBuffer();
+        arcturus_engine_set_small_clear(1);
+        bool ok = cb->clear(p);
+        arcturus_engine_set_small_clear(0);
+        CHECK(ok);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto& s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        CHECK_EQ(s.ubwcDraws, unsigned(!subnormal));
+        CHECK_EQ(s.fills, unsigned(subnormal));
+        if (subnormal) continue;
+        CHECK_EQ(s.lastDraw.mrtBase, image->gpuAddress());
+        CHECK_EQ(s.lastDraw.mrtCount, 1u);
+        CHECK_EQ(s.lastDraw.renderComponents, 15u);
+        bool found = false;
+        const float exact[] = {-.25f, .5f, 1.501953125f, 0.f};
+        for (const auto& l : s.lastDraw.fsConsts)
+            found |= l.words.size() >= 4 && !memcmp(l.words.data(), exact, 16);
+        CHECK(found);
+    }
+}
+
+TEST(small_clear_keeps_2d_for_other_layouts_and_unprofitable_sizes) {
+    enum Case { tiny, large, mrt, gamma, merge, profiling, mip };
+    for (Case c : {tiny, large, mrt, gamma, merge, profiling, mip}) {
+        Rig r;
+        TextureDesc desc;
+        desc.width = c == tiny ? 192 : c == large ? 449 : 448;
+        desc.height = c == tiny ? 192 : 448;
+        desc.format = c == gamma ? PixelFormat::kBGRA8UnormSrgb : PixelFormat::kBGRA8Unorm;
+        desc.mipLevels = c == mip ? 2 : 1;
+        desc.usage = kTextureUsageRenderTarget;
+        std::string why;
+        auto image = Texture::make(*r.gpu, desc, &why);
+        auto aux = target(r, 448, 448);
+        auto p = clearPass(image.get(), .25, .5, .75, 1.);
+        if (c == mrt) p.more[0].texture = aux.get();
+        if (c == mip) p.level = 1;
+        auto cb = r.queue->commandBuffer();
+        cb->setPassMerge(c == merge);
+        cb->setProfileDraws(c == profiling);
+        arcturus_engine_set_small_clear(1);
+        bool ok = cb->clear(p);
+        arcturus_engine_set_small_clear(0);
+        CHECK(ok);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().fills, 1u);
+        CHECK_EQ(r.fake->stats().draws, 0u);
+    }
+}
+#endif
+
 TEST(a_clear_fills_the_target_through_the_2d_engine_before_the_draw) {
     using namespace a6xx;
     Rig r;
@@ -3086,6 +3191,54 @@ TEST(a_clear_without_a_draw_is_a_pass_of_its_own) {
     CHECK(!c->clear(clearPass(plain.get(), 0, 0, 0, 0)));
     expectRefusal(c->error(), "the 64 x 64 RGBA8Unorm texture was made without render-target usage (MTLTextureUsageRenderTarget, 4); a draw needs it");
     CHECK_EQ(r.fake->stats().submits, 1u);
+}
+
+// arcturus_engine_set_clear_2d: 0 leaves the stream as it was; 1 is one bit in both copies of the blit word and nothing else;
+// 2 is the marker before the fill and the pass's own after it. The pixels are the same.
+TEST(the_vendors_way_to_clear_changes_one_bit_and_one_marker) {
+    using namespace a6xx;
+    std::vector<uint32_t> words[4];
+    for (unsigned how = 0; how < 4; how++) {
+        Rig r;
+        auto t = target(r, 48, 20);
+        seed(*t);
+        RenderPass pass = clearPass(t.get(), 0.0, 0.0, 1.0, 1.0);
+        arcturus_engine_set_clear_2d(how);
+        auto cb = clearOnce(r, pass);
+        pm4::Stream s;
+        std::string why;
+        auto table = newBuffer(*r.gpu, render::kTableBytes, &why);
+        CHECK(render::encodeClear(s, pass, 0x100000, static_cast<uint8_t*>(table->contents()), &why));
+        arcturus_engine_set_clear_2d(0);
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().fills, 1u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const uint8_t blue[4] = {0, 0, 255, 255};
+        CHECK(allPixels(*t, blue, 4));
+        unsigned rb = 0, gras = 0;
+        std::vector<uint32_t> markers;
+        for (size_t i = 0; i < s.words().size();) {
+            const uint32_t w = s.words()[i];
+            const pm4::Header h = pm4::decode(w);
+            uint32_t v = h.count ? s.words()[i + 1] : 0;
+            if (h.kind == pm4::Header::kRegisters && h.reg == REG_A6XX_RB_2D_BLIT_CNTL) rb = v;
+            if (h.kind == pm4::Header::kRegisters && h.reg == REG_A6XX_GRAS_2D_BLIT_CNTL) gras = v;
+            if (h.kind == pm4::Header::kCommand && h.opcode == CP_SET_MARKER) markers.push_back(v & 15);
+            if (h.kind == pm4::Header::kCommand && h.opcode == CP_BLIT) markers.push_back(100);
+            i += 1 + h.count;
+        }
+        CHECK_EQ(rb, gras);
+        CHECK_EQ(rb >> 17 & 3, how & 1 ? 2u : 0u);
+        const std::vector<uint32_t> want = how & 2 ? std::vector<uint32_t>{RM6_DIRECT_RENDER, RM6_BLIT2DSCALE, 100, RM6_DIRECT_RENDER}
+                                                   : std::vector<uint32_t>{RM6_DIRECT_RENDER, 100};
+        CHECK(markers == want);
+        words[how] = s.words();
+    }
+    CHECK_EQ(words[1].size(), words[0].size());
+    size_t differ = 0;
+    for (size_t i = 0; i < words[0].size() && i < words[1].size(); i++) differ += words[0][i] != words[1][i];
+    CHECK_EQ(differ, size_t(2));
+    CHECK_EQ(words[2].size(), words[0].size() + 4);
 }
 
 TEST(a_clear_refuses_a_colour_it_cannot_pack) {
@@ -12364,6 +12517,38 @@ TEST(glass_only_samples_heavy_submissions_and_preserves_binning_and_culling) {
 
 // Full IB comparison, including the colour write/read dependency. No other
 // event, wait, or register write can disappear with the two Z events.
+#if defined(ARCTURUS_ENGINE_MESA) && ARCTURUS_ENGINE_CHIP == 650
+TEST(small_clear_never_exposes_dirty_colour_to_a_sample_through_an_alias) {
+    for (bool late : {false, true}) {
+        Rig r;
+        auto t = target(r, 256, 320);
+        auto p = clearPass(t.get(), .25, .5, .75, 1.);
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(false);
+        Sampler s = nearestClamp();
+        Bindings fs;
+        fs.textures = {t.get()};
+        fs.samplers = {&s};
+        arcturus_engine_set_small_clear(1);
+        if (late) {
+            CHECK(cb->draw(flatProgram(), p, wholeDraw(6, 256, 320), {}, {}));
+            p.load = LoadAction::kLoad;
+        }
+        bool ok = cb->draw(texProgram(), p, wholeDraw(6, 256, 320), {}, fs);
+        arcturus_engine_set_small_clear(0);
+        CHECK(ok);
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().smallHeads, unsigned(late));
+        CHECK_EQ(cb->counts().passes, late ? 2u : 1u);
+        CHECK_EQ(r.fake->stats().fills, unsigned(!late));
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+#endif
+
 TEST(pass_trim_leaves_the_sysmem_colour_dependency_intact) {
     using namespace a6xx;
     enum Shape { chain, clear, large, depthFirst, depthNext, mrt, merged, tiled, noLrzTail };

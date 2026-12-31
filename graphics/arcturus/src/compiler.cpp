@@ -126,6 +126,7 @@ std::unique_ptr<CompiledKernel> compileXrKernel(const void*, size_t, const Funct
 }
 
 bool hasCompiler() { return false; }
+const Program* smallClearProgram(PixelFormat) { return nullptr; }
 const Program* xrResolveProgram(uint32_t, PixelFormat, std::string* why) {
     if (why) *why = "an XR resolve needs the Mesa compiler";
     return nullptr;
@@ -3520,7 +3521,7 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
 // MTLCompilerService, a CPU mapping or an extra submission. Use the same ir3 path,
 // texture table, late-Z export and linker as a client draw.
 std::shared_ptr<CompiledStage> depthReductionStage(bool vertex, uint32_t samples, bool maximum, std::string* why,
-                                                    const XrWrites* xr = nullptr) {
+                                                    const XrWrites* xr = nullptr, bool solid = false) {
     ir3_compiler* compiler = theCompiler();
     if (!compiler) {
         refuse(why, kNoCompiler);
@@ -3529,9 +3530,9 @@ std::shared_ptr<CompiledStage> depthReductionStage(bool vertex, uint32_t samples
     Translation t;
     nir_builder b = nir_builder_init_simple_shader(vertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
                                                   ir3_get_compiler_options(compiler), "depth_%s_%u",
-                                                  vertex ? "triangle" : xr ? "xr_mean" : maximum ? "max" : "min", samples);
+                                                  vertex ? "triangle" : solid ? "solid" : xr ? "xr_mean" : maximum ? "max" : "min", samples);
     t.mem = t.nir = b.shader;
-    nir_variable* result = nir_variable_create(t.nir, nir_var_shader_out, vertex || xr ? glsl_vec4_type() : glsl_float_type(), "result");
+    nir_variable* result = nir_variable_create(t.nir, nir_var_shader_out, vertex || xr || solid ? glsl_vec4_type() : glsl_float_type(), "result");
     result->data.driver_location = t.nir->num_outputs++;
     if (vertex) {
         // (-1,-1), (3,-1), (-1,3). The interpolated depth is never the answer.
@@ -3543,6 +3544,16 @@ std::shared_ptr<CompiledStage> depthReductionStage(bool vertex, uint32_t samples
         nir_def* x = nir_bcsel(&b, nir_ieq_imm(&b, id, 1), high, low);
         nir_def* y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), high, low);
         nir_store_var(&b, result, nir_vec4(&b, x, y, nir_imm_float(&b, 0), nir_imm_float(&b, 1)), 0xf);
+    } else if (solid) {
+        result->data.location = FRAG_RESULT_DATA0;
+        t.nir->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+        t.nir->info.fs.origin_upper_left = true;
+        t.nir->info.num_ubos = 1;
+        _nir_load_ubo_indices fields{};
+        fields.align_mul = 16;
+        fields.range = 16;
+        nir_def* rgba = _nir_build_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), fields);
+        nir_store_var(&b, result, rgba, 15);
     } else {
         result->data.location = xr ? FRAG_RESULT_DATA0 : FRAG_RESULT_DEPTH;
         t.nir->info.outputs_written = BITFIELD64_BIT(result->data.location);
@@ -3700,6 +3711,26 @@ bool linkVaryingNames(const CompiledStage& vs, const CompiledStage& fs, Stage& l
     return true;
 }
 }  // namespace
+
+// A full viewport, one constant per pass, no client pipeline state.
+const Program* smallClearProgram(PixelFormat format) {
+    unsigned i;
+    switch (format) {
+    case PixelFormat::kRGBA8Unorm: i = 0; break;
+    case PixelFormat::kBGRA8Unorm: i = 1; break;
+    case PixelFormat::kRGBA16Float: i = 2; break;
+    default: return nullptr;
+    }
+    static std::once_flag once[3];
+    static std::unique_ptr<CompiledProgram> solid[3];
+    std::call_once(once[i], [&] {
+        std::string why;
+        auto vs = depthReductionStage(true, 1, false, &why);
+        auto fs = depthReductionStage(false, 1, false, &why, nullptr, true);
+        if (vs && fs) solid[i] = linkProgram(vs, fs, format, &why);
+    });
+    return solid[i] ? &solid[i]->program : nullptr;
+}
 
 // Reuse the depth reducer's triangle and multisample reads. A colour
 // resolve averages all lanes in linear float32, then runs xrStore once.

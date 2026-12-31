@@ -769,6 +769,11 @@ void arcturus_engine_set_frag_coord(int on);
 void arcturus_engine_set_mrt_count(int on);
 /* 1: no cache invalidate at the start of a tile, the first fetch has its own (render::tileQuiet) */
 void arcturus_engine_set_tile_quiet(int on);
+/* A650 experiment. Select before recording starts. */
+void arcturus_engine_set_small_clear(int on);
+/* 1: the blit word's bit 18 in a clear by the 2D engine, 2: the marker around it, 3: both. Before recording starts. */
+void arcturus_engine_set_clear_2d(unsigned how);
+void arcturus_engine_cb_small_clear(arcturus_engine_cb* cb, unsigned* alone, unsigned* heads);
 /* A650 only. Before the first command buffer (render::trimPassZ). */
 void arcturus_engine_set_pass_trim(int on);
 /* fragment stages in waves of 64: 1 those with a framebuffer fetch, 2 the others, 3 all, a larger N those of at
