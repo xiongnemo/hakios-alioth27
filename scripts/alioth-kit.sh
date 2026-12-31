@@ -66,6 +66,14 @@ cp -r LICENSES NOTICE.md "$P/licenses/"
 } > "$P/BUILD"
 [ "$(head -c 4 "$P/mach.development.bcm2837" | od -An -tx1 | tr -d ' \n')" = cffaedfe ] || die "$KERNEL is no kernel"
 [ "$(head -c 2 "$P/loader.efi")" = MZ ] || die "$LOADER is no loader"
+# (Linux's tables of the speakers' amplifiers are GPL-2.0-only, the kernel is under Apple's licence: they come as a file)
+python3 - "$P/mach.development.bcm2837" <<'PY' || die "$KERNEL has Linux's CS35L41 tables compiled into it"
+import sys
+sys.path.insert(0, 'darwin/tools')
+import cs35l41_trims as trims
+kernel, tables = open(sys.argv[1], 'rb').read(), trims.tables(open('drivers/board/cs35l41_otp.h').read())
+sys.exit(any(trims.pack([t, []])[12:12 + 8 * 8] in kernel for t in tables))
+PY
 # (an identity or an image in what is packed would be Apple's; a home directory or an address is the packer's)
 while IFS= read -r -d '' file; do
 	case "$(head -c 4 "$file")" in XNUP | IDNT) die "$file is an image or an identity" ;; esac

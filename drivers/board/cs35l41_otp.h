@@ -3,14 +3,14 @@
  * Copyright 2018 Cirrus Logic, Inc.
  *
  * (As the 16.5 ports of the Mi 10 and the Redmi K40 have them: where each field of the chip's fuses goes, in the fuses'
- * order; register 0: nowhere. For board/speaker_cs35l41.h.)
+ * order; register 0: nowhere. Not compiled into the kernel: darwin/tools/cs35l41_trims.py makes a file of them, which
+ * board/speaker_cs35l41.h reads.)
  */
 #ifndef HAKIOS_CS35L41_OTP_H
 #define HAKIOS_CS35L41_OTP_H
 
-#include <stdint.h>
+#include "cs35l41_core.h"
 
-struct cs35l41_trim { uint32_t reg; uint8_t shift, size; };
 static const struct cs35l41_trim cs35l41_trims_1[] = {
 	/* addr         shift   size */
 	{0x00002030,	0,	4}, /*TRIM_OSC_FREQ_TRIM*/

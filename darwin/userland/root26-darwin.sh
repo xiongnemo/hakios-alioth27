@@ -344,6 +344,8 @@ if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 			echo "  SHARE=1: fw/network left out"
 		fi
 	fi
+	# where the fuses of the CS35L41 amplifiers go: Linux's tables, a file here and never in the kernel (their licence)
+	[ ! -d "$T/fw/cs35l41" ] || python3 -IB "$RN/tools/cs35l41_trims.py" "$T/fw/cs35l41/trims.bin"
 	PLAIN=(--plain fw)
 	echo "  firmware of $BOARD: $(find "$T/fw" -type f | wc -l) files"
 else

@@ -17,7 +17,8 @@
  * The files are the phone's own, in the small image's fw/cs35l41/ and not in this repository: the protection's firmware
  * (cs35l41-dsp1-spk-prot-revb2.wmfw), its tuning for the top and the bottom speaker (cs35l41-dsp1-spk-prot-RCV-revb2.bin,
  * cs35l41-dsp1-spk-prot-revb2.bin) from /vendor/firmware, and what the factory measured of each (cs35l41_cal_right.bin,
- * cs35l41_cal.bin) from /mnt/vendor/persist.
+ * cs35l41_cal.bin) from /mnt/vendor/persist. One beside them is not: trims.bin, where the chip's fuses go
+ * (darwin/tools/cs35l41_trims.py).
  *
  * From the 16.5 port of the Redmi K40, whose code for these began as that of JopangJovan's Mi 10 (umi) port; the sequences are
  * those of Cirrus Logic's driver as Linux (sound/soc/codecs/cs35l41.c, cs35l41-lib.c, wm_adsp.c) and Xiaomi's kernel have it.
@@ -33,7 +34,6 @@
 #define HAKIOS_SPEAKER_CS35L41_H
 
 #include "cs35l41_core.h"
-#include "cs35l41_otp.h"
 
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);     /* board/image.c */
 
@@ -323,26 +323,31 @@ cs_answers(const struct cs_amplifier *a)
 
 /* ---- setting one up ---------------------------------------------------------------------------------------------------- */
 
-/* the chip's trims out of its fuses, into the registers its table says */
+static const uint8_t *cs_file(const char *name, uint64_t *size);
+
+/* the chip's trims out of its fuses, into the registers the file says */
 static bool
 cs_trims(const struct cs_amplifier *a)
 {
 	uint32_t id = 0, words[CS35L41_FUSE_WORDS];
-	const struct cs35l41_trim *map;
+	const uint8_t *file, *fields = NULL;
+	uint64_t size = 0;
 	unsigned count, bit = 80;               /* (all these layouts begin at bit 16 of the third word) */
 	bool done = true, closed;
 
 	if (!cs_read(a, CS_OTPID, &id)) {
 		return false;
 	}
-	if (id == 1 || id == 8) {
-		map = cs35l41_trims_1;
-		count = sizeof(cs35l41_trims_1) / sizeof(cs35l41_trims_1[0]);
-	} else if (id == 2 || id == 6) {
-		map = cs35l41_trims_2;
-		count = sizeof(cs35l41_trims_2) / sizeof(cs35l41_trims_2[0]);
-	} else {
+	if (id != 1 && id != 8 && id != 2 && id != 6) {
 		say("speaker: the amplifier %#x: its fuses' layout %#x is not one known\n", a->address, id);
+		return false;
+	}
+	if ((file = cs_file("trims.bin", &size)) == NULL) {
+		say("speaker: no trims.bin in the small image's fw/cs35l41/ (darwin/tools/cs35l41_trims.py makes it)\n");
+		return false;
+	}
+	if ((count = cs35l41_trims(file, size, id, &fields)) == 0) {
+		say("speaker: trims.bin IS NOT WHAT IT SHOULD BE (%llu bytes)\n", (unsigned long long)size);
 		return false;
 	}
 	for (unsigned i = 0; i < CS35L41_FUSE_WORDS; i++) {
@@ -354,11 +359,12 @@ cs_trims(const struct cs_amplifier *a)
 		return false;
 	}
 	for (unsigned i = 0; done && i < count; i++) {
+		const struct cs35l41_trim t = cs35l41_trim_at(fields, i);
 		uint32_t value = 0;
 
-		done = map[i].shift + map[i].size <= 32 && cs35l41_fuses(words, bit, map[i].size, &value) &&
-		    (map[i].reg == 0 || cs_update(a, map[i].reg, (uint32_t)((1ull << map[i].size) - 1) << map[i].shift, value << map[i].shift));
-		bit += map[i].size;
+		done = cs35l41_fuses(words, bit, t.size, &value) &&
+		    (t.reg == 0 || cs_update(a, t.reg, (uint32_t)((1ull << t.size) - 1) << t.shift, value << t.shift));
+		bit += t.size;
 	}
 	closed = cs_write(a, CS_TEST_KEY, 0xcc) && cs_write(a, CS_TEST_KEY, 0x33);
 	say("speaker: the amplifier %#x: %u trims of its fuses (layout %#x) %s\n", a->address, count, id, done && closed ? "are in place" :

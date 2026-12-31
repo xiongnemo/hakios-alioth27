@@ -270,6 +270,57 @@ cs35l41_fuses(const uint32_t words[CS35L41_FUSE_WORDS], unsigned bit, unsigned s
 	return true;
 }
 
+/*
+ * Where the fuses' fields go, from the file darwin/tools/cs35l41_trims.py makes: "CS41TRM1", how many fields the first and the
+ * second table have (16 bits each), then eight bytes a field: its register, its lowest bit, its size, two zeros. The tables are
+ * Linux's under its licence, so they are given to the kernel as a file and never compiled into it.
+ */
+struct cs35l41_trim { uint32_t reg; uint8_t shift, size; };
+
+static inline struct cs35l41_trim
+cs35l41_trim_at(const uint8_t *fields, unsigned i)
+{
+	const uint8_t *p = fields + 8 * i;
+
+	return (struct cs35l41_trim){ cs35l41_le32(p), p[4], p[5] };
+}
+
+/*
+ * The fields of the chip's layout `id' (as its CS_OTPID says it) in FIELDS, and how many; 0 when the file is none, when it has
+ * a field that cannot be one, or that would go to a register which switches an output or its clock (0x2014, 0x2024, 0x6000).
+ */
+static inline unsigned
+cs35l41_trims(const uint8_t *file, uint64_t size, uint32_t id, const uint8_t **fields)
+{
+	static const char magic[8] = { 'C', 'S', '4', '1', 'T', 'R', 'M', '1' };
+	unsigned first, second, count, bits = 80;
+
+	if (file == NULL || size < 12 || (id != 1 && id != 8 && id != 2 && id != 6)) {
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof(magic); i++) {
+		if (file[i] != (uint8_t)magic[i]) {
+			return 0;
+		}
+	}
+	first = file[8] | (unsigned)file[9] << 8;
+	second = file[10] | (unsigned)file[11] << 8;
+	if (size != 12 + 8ull * (first + second)) {
+		return 0;
+	}
+	*fields = file + 12 + (id == 1 || id == 8 ? 0 : 8 * first);
+	count = id == 1 || id == 8 ? first : second;
+	for (unsigned i = 0; i < count; i++) {
+		struct cs35l41_trim t = cs35l41_trim_at(*fields, i);
+
+		if (t.size == 0 || t.shift > 31 || t.size > 32 - t.shift || (t.reg & 3) != 0 || t.reg == 0x2014 || t.reg == 0x2024 ||
+		    t.reg == 0x6000 || (bits += t.size) > 32 * CS35L41_FUSE_WORDS) {
+			return 0;
+		}
+	}
+	return count;
+}
+
 /* a bit for each bank of a memory of `size' in banks of `bank'; 0 for what cannot be a memory's */
 static inline uint32_t
 cs35l41_banks(uint32_t size, uint32_t bank)

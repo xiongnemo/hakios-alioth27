@@ -55,7 +55,9 @@ fetch() {
 	[ ! -f "$file" ] || [ "$(sha "$file")" != "$want" ] || return 0
 	mkdir -p "$(dirname "$file")"
 	note "$(basename "$file")"
-	curl -fL --retry 5 --retry-delay 3 -C - -o "$file.part" --progress-bar "$url" || die "not fetched: $url (run this again: it goes on where it stopped)"
+	local how=(--progress-bar)
+	[ -t 2 ] || how=(-sS)
+	curl -fL --retry 5 --retry-delay 3 -C - -o "$file.part" "${how[@]}" "$url" || die "not fetched: $url (run this again: it goes on where it stopped)"
 	if [ "$(sha "$file.part")" != "$want" ]; then
 		rm -f "$file.part"
 		die "$(basename "$file") is not the file it should be (its SHA-256 differs): deleted, run this again"

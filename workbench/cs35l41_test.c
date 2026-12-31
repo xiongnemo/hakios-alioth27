@@ -329,6 +329,48 @@ the_trims_fit(void)
 	}
 }
 
+/* the file the driver reads them from: whole and right, or nothing at all */
+static void
+the_trims_as_a_file(void)
+{
+	static uint8_t file[12 + 8 * 512];
+	const unsigned first = sizeof(cs35l41_trims_1) / sizeof(cs35l41_trims_1[0]), second = sizeof(cs35l41_trims_2) / sizeof(cs35l41_trims_2[0]);
+	const uint64_t size = 12 + 8 * (first + second);
+	const uint8_t *fields = NULL;
+	uint8_t *p = file + 12;
+
+	memcpy(file, "CS41TRM1", 8);
+	file[8] = first & 0xff, file[9] = first >> 8, file[10] = second & 0xff, file[11] = second >> 8;
+	for (unsigned i = 0; i < first + second; i++, p += 8) {
+		const struct cs35l41_trim *t = i < first ? &cs35l41_trims_1[i] : &cs35l41_trims_2[i - first];
+
+		p[0] = t->reg & 0xff, p[1] = t->reg >> 8 & 0xff, p[2] = t->reg >> 16 & 0xff, p[3] = t->reg >> 24;
+		p[4] = t->shift, p[5] = t->size;
+	}
+	CHECK(cs35l41_trims(file, size, 1, &fields) == first && fields == file + 12 && cs35l41_trims(file, size, 8, &fields) == first, "the first");
+	CHECK(cs35l41_trims(file, size, 2, &fields) == second && fields == file + 12 + 8 * first && cs35l41_trims(file, size, 6, &fields) == second, "the second");
+	for (unsigned i = 0; i < second; i++) {
+		struct cs35l41_trim t = cs35l41_trim_at(fields, i);
+
+		CHECK(t.reg == cs35l41_trims_2[i].reg && t.shift == cs35l41_trims_2[i].shift && t.size == cs35l41_trims_2[i].size, "field %u", i);
+	}
+	CHECK(!cs35l41_trims(NULL, size, 1, &fields) && !cs35l41_trims(file, size, 5, &fields) && !cs35l41_trims(file, size, 0, &fields), "no file, no such layout");
+	CHECK(!cs35l41_trims(file, size - 8, 1, &fields) && !cs35l41_trims(file, size + 1, 1, &fields) && !cs35l41_trims(file, 11, 1, &fields), "cut short, or longer");
+	static const struct { uint32_t reg; uint8_t shift, size; } bad[] = {
+		{ 0x2030, 0, 0 }, { 0x2030, 1, 32 }, { 0x2030, 32, 1 }, { 0x2030, 255, 2 }, { 0x2031, 0, 4 }, { 0x2014, 0, 1 }, { 0x2024, 0, 1 }, { 0x6000, 0, 1 },
+	};
+	p = file + 12 + 8 * 40;
+	uint8_t kept[8];
+	memcpy(kept, p, 8);
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		p[0] = bad[i].reg & 0xff, p[1] = bad[i].reg >> 8 & 0xff, p[4] = bad[i].shift, p[5] = bad[i].size;
+		CHECK(!cs35l41_trims(file, size, 1, &fields) && cs35l41_trims(file, size, 2, &fields) == second, "a field that is none: %u", i);
+	}
+	memcpy(p, kept, 8);
+	file[7] = '2';
+	CHECK(!cs35l41_trims(file, size, 1, &fields), "another kind of file");
+}
+
 static void
 a_memorys_banks(void)
 {
@@ -354,6 +396,7 @@ main(int argc, char **argv)
 	the_speakers_calibration();
 	the_fuses_taken_apart();
 	the_trims_fit();
+	the_trims_as_a_file();
 	a_memorys_banks();
 	fprintf(stderr, "cs35l41_test: %d checks, %d failed\n", checks, failures);
 	return failures != 0;

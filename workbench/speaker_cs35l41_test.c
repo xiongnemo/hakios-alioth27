@@ -306,7 +306,7 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys, vm_size_t size __unused) { return 
 
 static uint8_t firmware[2048], tuning[2][512], calibration[2][4];
 static uint32_t firmware_size, tuning_size[2];
-static bool file_missing[5];            /* the firmware, the two tunings, the two calibrations */
+static bool file_missing[6];            /* the firmware, the two tunings, the two calibrations, where the fuses go */
 
 static void
 le32_at(uint8_t *at, uint32_t value)
@@ -381,15 +381,35 @@ files(void)
 	le32_at(calibration[1], 9200);
 }
 
+/* trims.bin as darwin/tools/cs35l41_trims.py makes it */
+#include "board/cs35l41_otp.h"
+static uint8_t trims_file[12 + 8 * 512];
+
+static uint32_t
+trims_size(void)
+{
+	const unsigned first = sizeof(cs35l41_trims_1) / sizeof(cs35l41_trims_1[0]), second = sizeof(cs35l41_trims_2) / sizeof(cs35l41_trims_2[0]);
+
+	memcpy(trims_file, "CS41TRM1", 8);
+	le32_at(trims_file + 8, first | second << 16);
+	for (unsigned i = 0; i < first + second; i++) {
+		const struct cs35l41_trim *t = i < first ? &cs35l41_trims_1[i] : &cs35l41_trims_2[i - first];
+
+		le32_at(trims_file + 12 + 8 * i, t->reg);
+		le32_at(trims_file + 16 + 8 * i, t->shift | (uint32_t)t->size << 8);
+	}
+	return 12 + 8 * (first + second);
+}
+
 const uint8_t *
 hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk __unused)
 {
 	static const char *const names[] = { "cs35l41-dsp1-spk-prot-revb2.wmfw", "cs35l41-dsp1-spk-prot-RCV-revb2.bin",
-		                             "cs35l41-dsp1-spk-prot-revb2.bin", "cs35l41_cal_right.bin", "cs35l41_cal.bin" };
-	const uint8_t *const data[] = { firmware, tuning[0], tuning[1], calibration[0], calibration[1] };
-	const uint32_t sizes[] = { firmware_size, tuning_size[0], tuning_size[1], 4, 4 };
+		                             "cs35l41-dsp1-spk-prot-revb2.bin", "cs35l41_cal_right.bin", "cs35l41_cal.bin", "trims.bin" };
+	const uint8_t *const data[] = { firmware, tuning[0], tuning[1], calibration[0], calibration[1], trims_file };
+	const uint32_t sizes[] = { firmware_size, tuning_size[0], tuning_size[1], 4, 4, trims_size() };
 
-	for (unsigned i = 0; i < 5; i++) {
+	for (unsigned i = 0; i < 6; i++) {
 		if (strcmp(dir, "fw/cs35l41") == 0 && strcmp(name, names[i]) == 0 && !file_missing[i]) {
 			*size = sizes[i];
 			return data[i];
@@ -810,6 +830,7 @@ a_set_up_that_fails(void)
 		"NOT THE CS35L41 EXPECTED", "no cs35l41-dsp1-spk-prot-revb2.wmfw in the small image's fw/cs35l41/", "NOT THE PROTECTION KNOWN",
 		"a piece for no memory", "not for this firmware", "DOES NOT READ BACK AS WRITTEN, three times", "ITS PROTECTION DOES NOT RUN",
 		"HAS NOT STARTED after its reset", "nobody at I2C address 0x43", "fuses' layout 0x5 is not one known",
+		"no trims.bin in the small image's fw/cs35l41/",
 	};
 
 	phone();
@@ -823,6 +844,7 @@ a_set_up_that_fails(void)
 	case 6: no_protection = true; break;
 	case 7: *word(&chips[0], 0x1001c) = 0; break;
 	case 8: absent[1] = true; break;
+	case 10: file_missing[5] = true; break;
 	default: *word(&chips[0], 0x10) = 5; break;
 	}
 	CHECK(!hakios_speaker_prepare(NULL, 0) && logged(said[which]), "case %d: said: %s", which, log_text);
@@ -921,7 +943,7 @@ main(int argc, char **argv)
 		{ "started", started, 1 }, { "the_volume_and_a_stop", the_volume_and_a_stop, 1 },
 		{ "an_output_that_stays_on", an_output_that_stays_on, 1 }, { "a_fault_while_playing", a_fault_while_playing, 7 },
 		{ "one_bad_look", one_bad_look, 1 }, { "a_read_that_went_wrong_writes_nothing", a_read_that_went_wrong_writes_nothing, 1 },
-		{ "a_start_that_fails", a_start_that_fails, 3 }, { "a_set_up_that_fails", a_set_up_that_fails, 10 },
+		{ "a_start_that_fails", a_start_that_fails, 3 }, { "a_set_up_that_fails", a_set_up_that_fails, 11 },
 		{ "a_piece_written_again", a_piece_written_again, 1 }, { "given_up_on_the_way", given_up_on_the_way, 1 },
 		{ "a_panic_in_a_set_up", a_panic_in_a_set_up, 1 }, { "a_panic_while_playing", a_panic_while_playing, 1 },
 		{ "a_fault_for_a_test", a_fault_for_a_test, 1 },

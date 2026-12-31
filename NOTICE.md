@@ -20,7 +20,8 @@
 - `fs/apfs/libdeflate/` (the tree's `bsd/miscfs/apfs/libdeflate/`), `apfs_deflate.c`: libdeflate, MIT (Eric Biggers; Google LLC)
 - `fs/apfs/libzbitmap/`, `apfs_zbitmap.c`: libzbitmap, GPL-2.0+ OR MIT, taken under MIT (Corellium LLC)
 - `drivers/board/cs35l41_otp.h`: where the CS35L41 amplifier's fuses go, two tables of Linux's `cs35l41-tables.c`,
-  GPL-2.0-only (Cirrus Logic, Inc.)
+  GPL-2.0-only (Cirrus Logic, Inc.; `LICENSES/other/GPL-2.0`). Not compiled into the kernel: `darwin/tools/cs35l41_trims.py`
+  makes a file of them on the computer that makes the small image, and the driver reads that
 
 ## Linux
 
