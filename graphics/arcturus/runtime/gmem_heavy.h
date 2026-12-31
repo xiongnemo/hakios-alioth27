@@ -18,6 +18,18 @@ hm_a650_way(uint32_t chip, const char *name, const char *args, const char *own, 
 	return (n == 1 && *v == '1') || (n == strlen(name) && !memcmp(v, name, n));
 }
 
+/* Only ArcFetch supplies own. Malformed, repeated or out-of-range
+ * values must never increase the amount of work replayed. */
+static inline unsigned
+hm_small_cap(const char *args, const char *own, const char *key, unsigned limit)
+{
+	const char *v = NULL;
+	size_t n = 0;
+	if (own && !hm_device_option(own, key, &v, &n)) return 1;
+	if (!v && !hm_device_option(args, key, &v, &n)) return 1;
+	return v && n == 1 && *v >= '1' && *v <= '0' + (int)limit ? (unsigned)(*v - '0') : 1;
+}
+
 static inline bool
 hm_compositor_way(uint32_t chip, const char *name, const char *args, const char *own, const char *key)
 {

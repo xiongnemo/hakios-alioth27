@@ -2922,6 +2922,51 @@ TEST(d32s8_region_copy_uses_both_tiled_addresses_and_pitches) {
 }
 
 #if ARCTURUS_ENGINE_CHIP == 650
+TEST(small_tile_fp16_capacity_and_idle_auxiliaries) {
+    for (unsigned cap : {1u, 2u, 3u}) for (bool compressed : {false, true})
+    for (unsigned w : {384u, 448u}) for (unsigned h : {448u, 640u}) for (unsigned aux : {0u, 1u, 2u, 3u}) {
+        Rig r;
+        auto cb = r.queue->commandBuffer();
+        cb->setSmallTile(true);
+        cb->setSmallTileLimits(cap, 1);
+        cb->setGmemBinning(true);
+        cb->setGmemMinDraws(32);
+        TextureDesc t;
+        t.width = w;
+        t.height = h;
+        t.format = PixelFormat::kRGBA16Float;
+        t.compressed = compressed;
+        t.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        std::string why;
+        auto image = Texture::make(*r.gpu, t, &why);
+        auto second = Texture::make(*r.gpu, t, &why);
+        CHECK(image && second);
+        auto p = clearPass(image.get(), 0, 1, 0, 1);
+        if (aux) {
+            p.more[0].texture = aux == 3 ? image.get() : second.get();
+            p.more[0].load = aux == 2 ? LoadAction::kClear : LoadAction::kLoad;
+            p.more[0].store = StoreAction::kStore;
+        }
+        CHECK(cb->draw(flatProgram(), p, wholeDraw(6,w,h), {}, {}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        const auto s = r.fake->stats();
+        const unsigned n = h == 640 && w == 448 ? 3 : 2;
+        const bool fast = cap >= n && (h == 448 || cap == 3) && aux < 2;
+        CHECK_EQ(cb->counts().smallTiles, unsigned(fast));
+        CHECK_EQ(cb->counts().smallBlocks, fast ? n : 0u);
+        CHECK_EQ(s.tileClears, fast ? n : 0u);
+        CHECK_EQ(s.tileStores, fast ? n : 0u);
+        CHECK_EQ(s.ubwcStores, fast && compressed ? n : 0u);
+        CHECK_EQ(s.tileLoads, 0u);
+        CHECK_EQ(s.draws, fast ? n : 1u);
+        CHECK_EQ(s.binData, 0u);
+        CHECK_EQ(s.binningPasses, 0u);
+        CHECK_EQ(s.faults, 0u);
+    }
+}
+
 TEST(small_tile_uses_one_unconditional_clear_draw_store_per_target) {
     for (bool compressed : {false, true}) for (bool half : {false, true}) for (bool square : {false, true}) {
         Rig r;
@@ -3853,10 +3898,11 @@ struct TileTape : FakeGpu {
 
 // The fake completes events synchronously. Check the producer, address,
 // value and location of each wait as if the writes were still pending.
-bool tileFences(const std::vector<uint32_t>& w, bool dependent) {
+bool tileFences(const std::vector<uint32_t>& w, bool dependent, unsigned blocks = 1) {
+    unsigned block = 0;
     using namespace a6xx;
     unsigned tile = 0, mode = 0;
-    enum { Start, Clear, Draw, Drain, Store, Resolve, Clean, Flush, Wait, Read, Invalidate, Done } state = Start;
+    enum { Start, Clear, Draw, Drain, Store, Reuse, Resolve, Clean, Flush, Wait, Read, Invalidate, Done } state = Start;
     size_t prev = 0, resolve = 0, flush = 0;
     for (size_t i = 0; i < w.size();) {
         auto h = pm4::decode(w[i]);
@@ -3875,12 +3921,15 @@ bool tileFences(const std::vector<uint32_t>& w, bool dependent) {
                 state = Drain;
             }
             if (h.opcode == pm4::kWaitForIdle && state == Drain) state = Store;
+            if (h.opcode == pm4::kWaitForIdle && state == Reuse) state = Clear;
             if (h.opcode == CP_EVENT_WRITE && h.count) {
                 const auto e = w[i + 1] & CP_EVENT_WRITE_0_EVENT__MASK;
                 if (e == CACHE_INVALIDATE && state == Invalidate) state = Clear;
                 if (e == BLIT) {
                     if (state != Clear && state != Store) return false;
-                    state = state == Clear ? Draw : Resolve;
+                    if (state == Clear) state = Draw;
+                    else if (++block < blocks) state = Reuse;
+                    else { state = Resolve; block = 0; }
                 } else if (e == PC_CCU_RESOLVE_TS) {
                     if (state != Resolve || h.count != 4 || w[i+4] != render::kBlitFlushValue ||
                         (resolve && addr(i) == addr(resolve))) return false;
@@ -3911,7 +3960,7 @@ bool tileFences(const std::vector<uint32_t>& w, bool dependent) {
 } // namespace
 
 TEST(small_tile_does_not_force_unsupported_passes) {
-    for (unsigned i = 0; i < 9; ++i) {
+    for (unsigned i = 0; i < 11; ++i) {
         Rig r;
         auto t = target(r, i == 5 ? 449 : 64), other = target(r);
         auto cb = r.queue->commandBuffer();
@@ -3919,6 +3968,10 @@ TEST(small_tile_does_not_force_unsupported_passes) {
         cb->setGmem(i != 1);
         cb->setGmemMinDraws(32);
         auto p = clearPass(t.get(), 0, 1, 0, 1);
+        if (i >= 9) {
+            cb->setSmallTileLimits(3, 4);
+            p.load = i == 9 ? LoadAction::kLoad : LoadAction::kDontCare;
+        }
         if (i == 2) p.load = LoadAction::kLoad;
         if (i == 3) p.store = StoreAction::kDontCare;
         if (i == 4) p.more[0].texture = other.get();
@@ -3935,6 +3988,246 @@ TEST(small_tile_does_not_force_unsupported_passes) {
         CHECK(cb->status() == CommandBuffer::kCompleted);
         CHECK_EQ(cb->counts().smallTiles, 0u);
         CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+TEST(small_tile_multiblock_drains_each_store_before_reuse_and_polls_before_sampling) {
+    for (unsigned n : {2u, 3u}) for (bool late : {false, true}) {
+        auto f = std::make_unique<TileTape>();
+        auto* tap = f.get();
+        Gpu gpu(std::move(f));
+        std::string why;
+        auto queue = CommandQueue::make(gpu, &why);
+        auto cb = queue->commandBuffer();
+        cb->setSmallTile(true);
+        cb->setSmallTileLimits(n, late ? 2 : 1);
+        cb->setGmemBinning(true);
+        cb->setGmemMinDraws(32);
+        TextureDesc t;
+        t.width = 448;
+        t.height = n == 2 ? 448 : 640;
+        t.format = PixelFormat::kRGBA16Float;
+        t.compressed = true;
+        t.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto first = Texture::make(gpu, t, &why), second = Texture::make(gpu, t, &why);
+        Sampler sampler = nearestClamp();
+        Bindings fs;
+        fs.textures = {first.get()};
+        fs.samplers = {&sampler};
+        auto d = wholeDraw(6, t.width, t.height);
+        CHECK(cb->draw(flatProgram(), clearPass(first.get(), 1, 0, 0, 1), d, {}, {}));
+        auto p = clearPass(second.get(), 0, 1, 0, 1);
+        if (late) {
+            CHECK(cb->draw(flatProgram(), p, d, {}, {}));
+            p.load = LoadAction::kLoad;
+        }
+        CHECK(cb->draw(texProgram(), p, d, {}, fs));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().smallBlocks, n*2);
+        CHECK_EQ(cb->counts().smallTiles, 2u);
+        CHECK_EQ(tap->stats().faults, 0u);
+        const auto& w = tap->w;
+        CHECK(tileFences(w, true, n));
+        unsigned drains = 0, reuse = 0;
+        size_t prev = 0;
+        for (size_t i = 0; i < w.size();) {
+            auto h = pm4::decode(w[i]);
+            auto last = pm4::decode(w[prev]);
+            if (w[i] == pm4::type7(pm4::kWaitForIdle, 0) && last.kind == pm4::Header::kCommand &&
+                (last.opcode == pm4::kIndirectBuffer || last.opcode == a6xx::CP_EVENT_WRITE)) {
+                if (last.opcode == pm4::kIndirectBuffer) ++drains;
+                else ++reuse;
+                auto bad = w;
+                bad[i] = pm4::type7(pm4::kNop, 0);
+                CHECK(!tileFences(bad, true, n));
+            }
+            prev = i;
+            i += 1 + h.count;
+        }
+        CHECK_EQ(drains, 2*n);
+        CHECK_EQ(reuse, 2*(n-1));
+    }
+}
+
+TEST(small_tile_rechecks_late_draws_and_keeps_the_second_attachment) {
+    const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "late_mrt"};
+    Program read{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "late_read"};
+    read.fs.k.textures[0].fbTarget = 2;
+    for (unsigned k = 0; k != 7; ++k) {
+        Rig r;
+        auto cb = r.queue->commandBuffer();
+        cb->setSmallTile(true);
+        cb->setSmallTileLimits(2, k == 1 ? 1 : 4);
+        cb->setGmemMinDraws(32);
+        cb->setGmemBinning(true);
+        if (k == 6) cb->setGmemOff(CommandBuffer::kGmemNoShare);
+        auto a = target(r, 448, 448, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto b = target(r, 448, 448, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        auto p = clearPass(a.get(), 0, 0, 0, 0);
+        p.more[0].texture = b.get();
+        p.more[0].load = LoadAction::kLoad;
+        p.more[0].store = StoreAction::kStore;
+        const auto d = wholeDraw(6,448,448);
+        CHECK(cb->draw(flatProgram(), p, d, {}, {}));
+        p.load = LoadAction::kLoad;
+        CHECK(cb->draw(k == 3 ? mrt : k == 4 ? read : flatProgram(), p, d, {}, {}));
+        if (k == 5) {
+            Sampler sampler = nearestClamp();
+            Bindings fs;
+            fs.textures = {b.get()};
+            fs.samplers = {&sampler};
+            CHECK(cb->draw(texProgram(), p, d, {}, fs));
+        }
+        if (k == 2) for (unsigned i=0; i<3; ++i) CHECK(cb->draw(flatProgram(), p, d, {}, {}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().smallTiles, unsigned(k == 0));
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        if (k == 3) CHECK_EQ(r.fake->stats().lastDraw.mrtCount, 2u);
+    }
+}
+
+TEST(small_tile_late_auxiliary_keeps_full_bins_even_without_direct_fallback) {
+    for (bool write : {false, true}) {
+        Rig r;
+        auto cb = r.queue->commandBuffer();
+        cb->setSmallTile(true);
+        cb->setSmallTileLimits(2, 4);
+        cb->setGmemMinDraws(0);
+        cb->setGmemBinning(true);
+        auto a = target(r, 448, 448, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        auto b = target(r, 448, 448, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        auto p = clearPass(a.get(), 0, 0, 0, 0);
+        p.more[0].texture = b.get();
+        p.more[0].load = LoadAction::kLoad;
+        p.more[0].store = StoreAction::kStore;
+        auto d = wholeDraw(6, 448, 448);
+        CHECK(cb->draw(flatProgram(), p, d, {}, {}));
+        p.load = LoadAction::kLoad;
+        Program read{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "late_read"};
+        read.fs.k.textures[0].fbTarget = 2;
+        const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "late_mrt"};
+        if (write) CHECK(cb->draw(mrt, p, d, {}, {}));
+        CHECK(cb->draw(read, p, d, {}, {}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().smallTiles, 0u);
+        CHECK_EQ(cb->counts().smallBlocks, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+        const auto tiles = cb->counts().tiles;
+        CHECK(tiles > 2);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.tileLoads, tiles);
+        CHECK_EQ(s.tileStores, tiles*(1+write));
+        CHECK_EQ(s.binData, 0u);
+        CHECK_EQ(s.faults, 0u);
+    }
+}
+
+TEST(small_tile_nineteen_half_targets_keep_auxiliary_contents_and_report_actual_blocks) {
+    for (bool enabled : {false, true}) {
+        Rig r;
+        auto cb = r.queue->commandBuffer();
+        cb->setSmallTile(enabled);
+        cb->setSmallTileLimits(2, 1);
+        cb->setSyncProgLong(1024);
+        cb->setGmemOff(CommandBuffer::kGmemNoStatics | CommandBuffer::kGmemFetchWeight);
+        cb->setGmemMinDraws(32);
+        cb->setGmemBinning(true);
+        cb->setGmemTuned(true);
+        cb->setProfile(true);
+        cb->enableSubmitCost(1);
+        std::vector<std::shared_ptr<Texture>> images;
+        for (unsigned i=0; i<19; ++i) {
+            TextureDesc t;
+            t.width = (i & 1) ? 384 : 448;
+            t.height = 448;
+            t.compressed = true;
+            t.format = PixelFormat::kRGBA16Float;
+            t.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+            std::string why;
+            auto a = Texture::make(*r.gpu, t, &why);
+            CHECK(a && a->compressed());
+            images.push_back(a);
+            auto p = clearPass(a.get(), i/32., 0, 0, 1);
+            for (unsigned j=0; j<2; ++j) {
+                t.format = j ? PixelFormat::kR32Float : PixelFormat::kRGBA16Float;
+                t.compressed = false;
+                auto aux = Texture::make(*r.gpu, t, &why);
+                CHECK(aux && aux->contents());
+                std::memset(aux->contents(), 0x5e, aux->bytesPerRow()*t.height);
+                p.more[j].texture = aux.get();
+                p.more[j].load = LoadAction::kLoad;
+                p.more[j].store = StoreAction::kStore;
+                images.push_back(aux);
+            }
+            CHECK(cb->draw(flatProgram(), p, wholeDraw(6,t.width,t.height), {}, {}));
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        const auto s = r.fake->stats();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(s.faults, 0u);
+        CHECK_EQ(cb->counts().smallTiles, enabled ? 19u : 0u);
+        CHECK_EQ(cb->counts().smallBlocks, enabled ? 38u : 0u);
+        CHECK_EQ(s.draws, enabled ? 38u : 19u);
+        CHECK_EQ(s.tileClears, enabled ? 38u : 0u);
+        CHECK_EQ(s.tileStores, enabled ? 38u : 0u);
+        CHECK_EQ(s.tileLoads, 0u);
+        CHECK_EQ(s.binData, 0u);
+        for (unsigned i=0; i<19; ++i) {
+            const auto& m = cb->submitCost()->passes[i];
+            if (!enabled) CHECK(!m.smallReason);
+            else {
+                CHECK(m.smallReason && !std::strcmp(m.smallReason, "taken"));
+                CHECK_EQ(m.smallAttached, 7);
+                CHECK_EQ(m.smallCleared, 1);
+                CHECK_EQ(m.smallNeeded, 1);
+            }
+            for (unsigned j=1; j<=2; ++j) {
+                const auto& aux = images[3*i+j];
+                auto first = static_cast<uint8_t*>(aux->contents());
+                CHECK(std::all_of(first, first + aux->bytesPerRow()*448, [](uint8_t b) { return b == 0x5e; }));
+            }
+        }
+    }
+}
+
+TEST(small_tile_four_draws_preserve_clear_and_scissor_across_seams) {
+    for (unsigned h : {448u, 640u}) {
+        Rig r;
+        constexpr unsigned w = 448;
+        auto a = target(r, w, h, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        r.fake->setTestShadeRow([](uint8_t* row, uint32_t count, bool) {
+            for (; count; --count, row += 8) row[2] += 3;
+        }, true, false, true);
+        auto cb = r.queue->commandBuffer();
+        cb->setSmallTile(true);
+        cb->setSmallTileLimits(3, 4);
+        cb->setGmemMinDraws(32);
+        cb->setGmemBinning(true);
+        std::vector<uint8_t> expected(h * a->bytesPerRow(), 0);
+        auto p = clearPass(a.get(), 0, 0, 0, 0);
+        for (unsigned i = 0; i < 4; ++i) {
+            auto d = wholeDraw(6,w,h);
+            const Scissor clip{2+i*7, 3+i, w-40, h-32-i*11};
+            d.scissor = clip;
+            CHECK(cb->draw(flatProgram(), p, d, {}, {}));
+            p.load = LoadAction::kLoad;
+            for (unsigned y=clip.y; y<clip.y+clip.height; ++y)
+                for (unsigned x=clip.x; x<clip.x+clip.width; ++x)
+                    expected[y*a->bytesPerRow()+8*x+2] += 3;
+        }
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(cb->counts().smallBlocks, h == 448 ? 2u : 3u);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(std::memcmp(expected.data(), a->contents(), expected.size()), 0);
     }
 }
 

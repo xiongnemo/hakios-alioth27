@@ -866,6 +866,15 @@ void CommandBuffer::instrumentPassClock() {
     c.reject = nullptr;
 }
 
+static void logSmallPass(void (*emit)(const char*), uint32_t fence, size_t p, const CommandBuffer::SubmitCost::Pass& x) {
+    if (!x.smallReason) return;
+    char line[192];
+    snprintf(line, sizeof(line), "frP: small q=%u p=%zu why=%s att=%x clear=%x need=%x fmt=%u!",
+             fence, p, x.smallReason, unsigned(x.smallAttached), unsigned(x.smallCleared),
+             unsigned(x.smallNeeded), x.format);
+    emit(line);
+}
+
 void CommandBuffer::logPassClock(void (*emit)(const char*)) const {
     if (!emit || !passClock_ || status() != kCompleted || !fence_) return;
     const auto& c = *passClock_;
@@ -913,6 +922,7 @@ void CommandBuffer::logPassClock(void (*emit)(const char*)) const {
                          fence_, p, x.previous, (unsigned long long)x.sampled, x.load, x.store);
                 emit(line);
             }
+            logSmallPass(emit, fence_, p, x);
             if (gmemSplit30_ && x.splitReason) {
                 snprintf(line, sizeof(line), "frP: split30 q=%u p=%zu why=%s last=%d cut=%u tiles=%u+%u!",
                          fence_, p, x.splitReason, int(x.splitLast)-1, x.splitAt, x.splitFirst, x.splitRest);
@@ -1632,6 +1642,7 @@ bool CommandBuffer::logFrameMap(void (*emit)(const char*), std::atomic<unsigned>
                  m.tileStore, m.region, unsigned(m.conditional), unsigned(m.changed),
                  m.blur, m.downsample, m.glass, passRoute(p), m.extra, m.tail, detail);
         emit(line);
+        if (!passClock_ || passClock_->reject) logSmallPass(emit, fence_, i, m);
         if (m.splitReason) {
             snprintf(line, sizeof(line), "frP: split q=%u p=%zu draws=%u why=%s last=%d cut=%u tiles=%u+%u gm=%x/%x%s!",
                      fence_, i, p.draws, m.splitReason, int(m.splitLast) - 1, m.splitAt, m.splitFirst, m.splitRest, m.tileLoad,

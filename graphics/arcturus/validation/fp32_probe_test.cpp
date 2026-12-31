@@ -922,3 +922,15 @@ TEST(glass_dynamic_or_untrusted_inputs_keep_original) {
     CHECK(!hm_glass_shorter(5024,5056));
     CHECK(hm_glass_shorter(5024,2144));
 }
+
+TEST(small_tile_caps_default_to_one_and_never_enable_the_route) {
+    const char* key = "metal_small_tile_max";
+    for (auto s : {"", "metal_small_tile_max", "metal_small_tile_max=-1", "metal_small_tile_max=23",
+                   "metal_small_tile_max=2 metal_small_tile_max=3", "metal_small_tile_max=4", "metal_small_tile_max=0"})
+        CHECK_EQ(hm_small_cap(s, nullptr, key, 3), 1u);
+    CHECK_EQ(hm_small_cap("metal_small_tile_max=2", nullptr, key, 3), 2u);
+    CHECK_EQ(hm_small_cap("metal_small_tile_max=2", "metal_small_tile_max=3", key, 3), 3u);
+    CHECK_EQ(hm_small_cap("metal_small_tile_max=2", "metal_small_tile_max=", key, 3), 1u);
+    CHECK_EQ(hm_small_cap("metal_small_tile_draws=4", nullptr, "metal_small_tile_draws", 4), 4u);
+    CHECK(!hm_a650_way(0x06050002, "backboardd", "metal_small_tile_max=2", nullptr, "metal_small_tile", false));
+}
