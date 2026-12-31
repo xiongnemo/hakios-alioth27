@@ -83,7 +83,7 @@ mkdir -p "$K"
 git archive --prefix=source/ HEAD | tar -xf - -C "$K"
 cp -r "$P" "$K/prebuilt"
 install -m755 scripts/kit/assemble.sh "$K/assemble.sh"
-install -m644 scripts/kit/assemble.bat "$K/assemble.bat"
+sed 's/\r$//; s/$/\r/' scripts/kit/assemble.bat > "$K/assemble.bat"        # (cmd.exe wants its line ends)
 cp Documentation/alioth-kit.md "$K/README.md"
 cp Documentation/alioth-kit.zh.md "$K/README.zh.md"
 find "$K" -exec touch -d "$WHEN" {} +
