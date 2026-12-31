@@ -508,36 +508,6 @@ square groups retain their `side=` rows and totals. Other groups include
 size, format, requested storage mode and observed layout. The same
 `test_glass.c` command above checks the schedule, byte reference and fit.
 
-### Small single-tile comparison
-
-Run `rc.fill-fixed-tile` with the same process permissions and counters.
-It uses the normal framebuffer policy (leave boot overrides off), keeps
-`metal_small_clear=0` and `metal_sync_prog=1024` fixed, and alternates
-the two orders across formats. For a single process, for example, use
-
-```sh
-ARC_ARGS="metal_perfctr=ArcFetch metal_sync_prog=1024 metal_small_clear=0 metal_small_tile=1" /hakios/bin/ArcFetch --fill fixed16
-```
-
-An explicit `metal_small_tile=0` or `1` in the job selects only 1 and 8
-passes. Both formats now check 448×448 and 256×320 in shared linear and
-private UBWC layouts. The warm-up and six timed rounds retain the same
-colours and partial quad as the full schedule. For each submission,
-`arcturusSmallTiles` on the completed buffer must return exactly the
-number of passes taking this path. A missing selector or an unexpected
-count fails the run. Expect `small_tiles=1,8` only for enabled draws
-that fit (both BGRA8 shapes and 256×320 RGBA16Float). Off, forced
-sysmem, clear-only and 448×448 RGBA16Float must show `0,0`. Zero says
-nothing about which fallback ran.
-
-Require four layouts, eight totals with `bad=0`, 504 checked outputs,
-`small-tiles checked=112` including warm-up and PASS per process.
-Expected hits in job order are 0, 252, 126, 0. Compare the two
-`median_us` values for N=1,8 against like-for-like vendor batches at
-matching clocks. Each round reports the corresponding `us`, `MHz` and
-`small_tiles` pairs. The separate `slope_us` is the median of the six
-paired differences (time for eight minus time for one, divided by seven).
-
 ### Two and three tile rows
 
 Use `rc.fill-fixed-caps` for four independent `fixed16` processes in
@@ -579,6 +549,36 @@ every row, `passes=2 blocks=4` or `passes=2 blocks=6` on hits, and
 pixel mismatch fails the run. Require `PASS done fill v=fixed16` for
 each PID. The host `test_glass.c` checks counts and deliberate byte
 errors on either side of the seams, at the outer edges and across tags.
+
+### Small single-tile comparison
+
+Run `rc.fill-fixed-tile` with the same process permissions and counters.
+It uses the normal framebuffer policy (leave boot overrides off), keeps
+`metal_small_clear=0` and `metal_sync_prog=1024` fixed, and alternates
+the two orders across formats. For a single process, for example, use
+
+```sh
+ARC_ARGS="metal_perfctr=ArcFetch metal_sync_prog=1024 metal_small_clear=0 metal_small_tile=1" /hakios/bin/ArcFetch --fill fixed16
+```
+
+An explicit `metal_small_tile=0` or `1` in the job selects only 1 and 8
+passes. Both formats now check 448×448 and 256×320 in shared linear and
+private UBWC layouts. The warm-up and six timed rounds retain the same
+colours and partial quad as the full schedule. For each submission,
+`arcturusSmallTiles` on the completed buffer must return exactly the
+number of passes taking this path. A missing selector or an unexpected
+count fails the run. Expect `small_tiles=1,8` only for enabled draws
+that fit (both BGRA8 shapes and 256×320 RGBA16Float). Off, forced
+sysmem, clear-only and 448×448 RGBA16Float must show `0,0`. Zero says
+nothing about which fallback ran.
+
+Require four layouts, eight totals with `bad=0`, 504 checked outputs,
+`small-tiles checked=112` including warm-up and PASS per process.
+Expected hits in job order are 0, 252, 126, 0. Compare the two
+`median_us` values for N=1,8 against like-for-like vendor batches at
+matching clocks. Each round reports the corresponding `us`, `MHz` and
+`small_tiles` pairs. The separate `slope_us` is the median of the six
+paired differences (time for eight minus time for one, divided by seven).
 
 ### Glass control words and framebuffer bytes
 
