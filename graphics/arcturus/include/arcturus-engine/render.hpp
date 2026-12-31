@@ -34,6 +34,7 @@
 //                 and a wait for it, which is what puts the colour in memory; LRZ_FLUSH; CACHE_FLUSH_TS and its wait.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include "arcturus-engine/cover_position.hpp"
 #include <string>
@@ -666,6 +667,9 @@ uint64_t tuneKeyOf(const RenderPass& pass);
 uint32_t drawnAttachments(const Program& program, const RenderPass& pass);
 // The A650 split trial accepts only the original native 44-tile plan.
 bool splitTarget(const RenderPass& pass, const GmemPlan& plan, bool split30 = false);
+// How many long passes of 30 tiles metal_gmem_split30 has met, how many it cut, and why the last whole one stayed whole.
+inline std::atomic<uint32_t> split30Seen{0}, split30Done{0};
+inline std::atomic<const char*> split30Why{nullptr};
 // whether a draw may be replayed per tile: the replay runs its vertex stage once a tile and reads the targets' memory
 // as it was before the pass, so no stage that writes buffers (Program::ssboWrites), no visibility result, no texture over an attachment's
 // memory (a framebuffer fetch reads the attachment's bin in GMEM instead: encodeInPass)

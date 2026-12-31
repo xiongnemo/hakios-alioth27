@@ -10862,7 +10862,7 @@ struct SplitRun {
 };
 SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false, bool keep = false,
                       unsigned n = 114, unsigned end = 9, bool masked = false, bool alias = false, bool rewrite = false,
-                      unsigned layout30 = 0) {
+                      unsigned layout30 = 0, bool again = false) {
     constexpr unsigned W = 1080, H = 2400;
     auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
     auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
@@ -10906,7 +10906,9 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
         plain.moreBlend[0].writeMask = 0;
     }
     for (unsigned i = 0; i < n; ++i) {
-        const bool write = (i >= end - 4 && i < end - 1) || (rewrite && i == 56), consume = i == end - 1 || (late && i == 57);
+        // (again: c1 is read twice, a plain draw between the two: the first place to cut is the wrong one)
+        const bool write = (i >= end - 4 && i < end - (again ? 3u : 1u)) || (rewrite && i == 56);
+        const bool consume = i == end - 1 || (late && i == 57) || (again && i == end - 3);
         Draw d = wholeDraw(6, W, H);
         Scissor s = i < end ? (partial ? Scissor{163, 721, 327, 108} : Scissor{0,0,W,H})
                             : (i == end ? Scissor{0,0,W,H} : Scissor{(i*31)%980,(i*53)%2300,87,85});
@@ -10937,8 +10939,9 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
     if (!on) CHECK(lines.find("frP: split") == std::string::npos);
     if (alias) CHECK(lines.find("why=binding") != std::string::npos);
     if (layout30 && on && n >= 96 && !alias) {
-        CHECK(lines.find(late ? "why=late last=57 cut=0 tiles=30+0" :
-                                "why=split last=8 cut=9 tiles=30+10") != std::string::npos);
+        char cut[64];
+        std::snprintf(cut, sizeof(cut), "why=split last=%u cut=%u tiles=30+10", end - 1, end);
+        CHECK(lines.find(late ? "why=late last=57 cut=0 tiles=30+0" : cut) != std::string::npos);
     }
     if (!layout30 && on && !late && !partial && !keep && !masked && !alias && n == 114 && end == 9) {
         if (bin) CHECK(lines.find("changed=1") != std::string::npos);
@@ -10975,6 +10978,21 @@ TEST(gmem_split30_replays_only_the_colour_tail) {
         CHECK_EQ(run(true, true, false).tiles, 30u);
         CHECK_EQ(run(true, false, true).tiles, 30u);
         CHECK_EQ(run(true, false, false, 91).tiles, 30u);
+    }
+}
+
+// A swipe moves the passes about: the same pass of the next picture has its last read of c1 on another draw. Every cut is
+// proven on its own pass, so none waits for a second like it, and a read after a cut only moves the cut.
+TEST(gmem_split30_follows_a_cut_that_moves) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (unsigned layout : {1u, 2u}) {
+        Rig r;
+        for (unsigned end : {9u, 7u, 9u, 6u, 7u, 9u})
+            CHECK_EQ(splitPicture(r, true, false, true, false, false, 114, end, false, false, false, layout).tiles, 40u);
+        CHECK_EQ(splitPicture(r, true, false, true, false, false, 114, 9, false, false, false, layout, true).tiles, 40u);
+        // a read far behind still keeps it whole, and spoils nothing for the next
+        CHECK_EQ(splitPicture(r, true, true, true, false, false, 114, 9, false, false, false, layout).tiles, 30u);
+        CHECK_EQ(splitPicture(r, true, false, true, false, false, 114, 7, false, false, false, layout).tiles, 40u);
     }
 }
 

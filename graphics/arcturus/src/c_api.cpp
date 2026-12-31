@@ -1809,6 +1809,11 @@ void arcturus_engine_cb_log_cover(arcturus_engine_cb* cb, void (*emit)(const cha
             char line[192];
             snprintf(line, sizeof(line), "frP: cover late buffers=%u asked=%u known=%u full=%u dropped=%u loads=%u plates=%u hidden=%u!", n, a, k, f, x, l, pl, h);
             emit(line);
+            if (const uint32_t seen = render::split30Seen.load(order)) {
+                const char* whole = render::split30Why.load(order);
+                snprintf(line, sizeof(line), "frP: split30 so far cut=%u of=%u whole=%s!", render::split30Done.load(order), seen, whole ? whole : "none");
+                emit(line);
+            }
             char reasons[400];
             size_t used = size_t(snprintf(reasons, sizeof(reasons), "frP: cover why"));
             for (unsigned i = 0; i < 65; i++) {

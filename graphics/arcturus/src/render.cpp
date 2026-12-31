@@ -4396,11 +4396,17 @@ void CommandBuffer::markSplit(const Program& program, const Draw& draw, uint32_t
     }
     if (needs & ~1u) {
         s.last = p.draws + 1; // include a draw which both reads and writes c1
+        // The first place was too early: take the cut back, a later one is as good (its recording shadows start anew too).
+        if (gmemSplit30_ && s.cut && s.last <= 16) {
+            s.cut = 0;
+            s.rest[0] = s.rest[1] = ~0u;
+            s.rest[2] = s.rest[3] = 0;
+        }
         return;
     }
     // A cut of 9 followed by 105 draws occurs on the very first
     // promotion from a light history. Allow that first observation.
-    if (!s.cut && s.last && s.last == p.draws && s.last <= 16 && (!s.hints || (s.hints & (1u << s.last))) &&
+    if (!s.cut && s.last && s.last == p.draws && s.last <= 16 && (gmemSplit30_ || !s.hints || (s.hints & (1u << s.last))) &&
         (p.written & 1) && (p.written & ~1u) && (p.read & ~1u)) {
         s.words = p.bodies.size();
         s.cut = p.draws;
@@ -6684,7 +6690,7 @@ void CommandBuffer::closePass(bool flushCache) {
         Piece next;
         if (s.watch && !open_->goesOn && !open_->missed && !open_->wroteSsbo && !open_->bufferStores &&
             !open_->clears && !resolving && !shaderResolve && !open_->pinned && !open_->parked &&
-            enoughFetch && queue_.acceptSplit(open_->kind, open_->ordinal, open_->draws, s.last) &&
+            enoughFetch && (gmemSplit30_ || queue_.acceptSplit(open_->kind, open_->ordinal, open_->draws, s.last)) &&
             s.cut && s.last == s.cut && open_->draws - s.cut >= 40 && splitGrid &&
             bodies.size() == 1 && s.words && s.words < w.size() && s.written == open_->written &&
             s.rest[0] <= s.rest[2] && s.rest[1] <= s.rest[3]) {
@@ -6732,17 +6738,25 @@ void CommandBuffer::closePass(bool flushCache) {
             counts_.splitFirst = start.tiles();
             counts_.splitRest = split ? rest.tiles() : 0;
         }
-        if (gmemSplit_ && cost_ && open_->tuneIdx < kMaxProfiled && open_->draws >= 96 && splitGrid) {
-            auto& m = cost_->passes[open_->tuneIdx];
-            m.splitReason = split ? "split" : s.veto ? s.veto : !s.watch ? "layout" :
+        if (gmemSplit_ && open_->draws >= 96 && splitGrid) {
+            const char* reason = split ? "split" : s.veto ? s.veto : !s.watch ? "layout" :
                 open_->goesOn || open_->missed || open_->wroteSsbo || open_->bufferStores ? "unsafe" :
                 s.cut && s.last != s.cut ? "late" : !s.last || s.last > 16 ? "shape" :
-                !enoughFetch ? "fetch" : !s.cut ? "hint" : "history-or-plan";
+                !enoughFetch ? "fetch" : !s.cut ? "hint" : gmemSplit30_ ? "plan" : "history-or-plan";
+            if (gmemSplit30_) {
+                render::split30Seen.fetch_add(1, std::memory_order_relaxed);
+                if (split) render::split30Done.fetch_add(1, std::memory_order_relaxed);
+                else render::split30Why.store(reason, std::memory_order_relaxed);
+            }
+            if (cost_ && open_->tuneIdx < kMaxProfiled) {
+            auto& m = cost_->passes[open_->tuneIdx];
+            m.splitReason = reason;
             m.splitLast = counts_.splitLast;
             m.splitAt = counts_.splitAt;
             m.splitFirst = counts_.splitFirst;
             m.splitRest = counts_.splitRest;
             m.tileStore = store;
+            }
         }
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* r = i == 0 ? open_->pass.resolve : open_->pass.more[i - 1].resolve;
