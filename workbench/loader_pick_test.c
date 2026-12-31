@@ -54,6 +54,52 @@ dimming(void)
 	CHECK(regs[0x3c/4] == 13 && regs[0x4c/4] == 27 && regs[0x84/4] == 11);
 }
 
+/* The drawn menu: every word's runs fill its picture exactly, nothing leaves the screen, the chosen card alone is lit,
+ * and the bar is as long as the seconds left. */
+static uint32_t panel[1080 * 2400];
+static unsigned blts, outside;
+static void
+blt_test(const uint32_t *p, unsigned x, unsigned y, unsigned w, unsigned h)
+{
+	blts++;
+	if (x + w > 1080 || y + h > 2400) { outside++; return; }
+	for (unsigned j = 0; j < h; j++) memcpy(&panel[(y + j) * 1080 + x], p + j * w, w * 4);
+}
+#define PICK_BLT blt_test
+#include "shared/pick_draw.h"
+
+static void
+drawing(void)
+{
+	static const struct pick_text all[] = { PICK_TEXT_IOS165, PICK_TEXT_IOS27, PICK_TEXT_ANDROID, PICK_TEXT_TITLE, PICK_TEXT_KEYS,
+	    PICK_TEXT_LEFT, PICK_TEXT_DIGIT0, PICK_TEXT_DIGIT1, PICK_TEXT_DIGIT2, PICK_TEXT_DIGIT3, PICK_TEXT_DIGIT4, PICK_TEXT_DIGIT5,
+	    PICK_TEXT_DIGIT6 };
+	for (unsigned i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+		unsigned pixels = 0;
+		for (uint32_t k = 0; k < all[i].n; k++) pixels += (all[i].runs[k] & 15u) + 1;
+		CHECK(pixels == (unsigned)all[i].w * all[i].h && all[i].w <= PICK_CARD_W && all[i].h <= PICK_CARD_H);
+	}
+	for (unsigned chosen = 0; chosen < PICK_COUNT; chosen++) {
+		for (unsigned left = 0; left <= 6; left++) {
+			memset(panel, 0, sizeof(panel));
+			pick_draw(chosen, left, 6, 1);
+			for (unsigned i = 0; i < PICK_COUNT; i++) {
+				const uint32_t *row = &panel[(PICK_CARD_Y + i * PICK_CARD_STEP + 1) * 1080];
+				CHECK(row[540] == (i == chosen ? 0x3d8fd1u : 0x1b1b1du));
+				CHECK(row[PICK_CARD_X - 1] == 0 && panel[(PICK_CARD_Y + i * PICK_CARD_STEP) * 1080 + PICK_CARD_X] == 0);
+			}
+			unsigned lit = 0;
+			for (unsigned x = 0; x < 1080; x++) lit += panel[(PICK_CARD_Y + 3 * PICK_CARD_STEP + 270) * 1080 + x] == 0x2f6f9f;
+			CHECK(lit == PICK_CARD_W * left / 6);
+		}
+	}
+	/* a word larger than its room is left out whole */
+	uint32_t small[4 * 4] = { 0 };
+	pick_write(small, 4, 16, 0, 0, all[0], 0xffffff);
+	for (unsigned i = 0; i < 16; i++) CHECK(!small[i]);
+	CHECK(blts == 3 * 7 * 7 && !outside);
+}
+
 static efi_status
 read_test(efi_block_io *io, uint32_t id, uint64_t lba, uint64_t bytes, void *out)
 {
@@ -434,6 +480,7 @@ main(int argc, char **argv)
 	for (unsigned i = 1; i < PICK_TICKS; i++) early |= pick_step(&m, 0, 0, 0) != -1;
 	CHECK(!early && pick_step(&m, 0, 0, 0) == PICK_ANDROID && PICK_ERROR_SECONDS == 6);
 	CHECK(pick_disk() == NULL);
+	drawing();
 	maps();
 	select_menu();
 	dimming();

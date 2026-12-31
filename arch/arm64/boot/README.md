@@ -101,6 +101,7 @@ as when it was one file.
 | `src/download.c` | Where a download over USB goes, and how much of it fits. |
 | `src/screenshot.c` | The frame on the panel, copied right after a page change and staged for the host (`oem screenshot`). |
 | `src/commands.c` | The commands taken over USB. |
+| `shared/pick_draw.h`, `shared/pick_text.h` | The K40 menu's cards, drawn with the firmware's Blt, and its words as pictures (`mkpicktext.py` makes them from Noto Sans SC). Where a Blt fails the menu is in the console's letters. |
 | `src/pick_system.c` | K40 menu child only. Read `darwin27_gsi` into the resident system reservation. |
 | `src/ramfb.c` | QEMU's display in the shape of the phone's screen. |
 

@@ -132,7 +132,9 @@ typedef struct {
 typedef struct efi_gop {
 	efi_status (EFIAPI *query_mode)(struct efi_gop *self, uint32_t mode, uint64_t *info_size, efi_gop_mode_info **info);
 	efi_status (EFIAPI *set_mode)(struct efi_gop *self, uint32_t mode);
-	void *blt;
+	/* OP 0 fills with one pixel (blue, green, red, 0), 2 puts PIXELS on the screen; DELTA is their row in bytes, 0: as wide as W */
+	efi_status (EFIAPI *blt)(struct efi_gop *self, uint32_t *pixels, uint32_t op, uint64_t from_x, uint64_t from_y, uint64_t x,
+	    uint64_t y, uint64_t w, uint64_t h, uint64_t delta);
 	efi_gop_mode *mode;
 } efi_gop;
 

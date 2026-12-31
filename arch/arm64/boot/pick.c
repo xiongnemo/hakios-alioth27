@@ -31,8 +31,10 @@ print(const char *s)
 #define PICK_PAUSE(us) BS->stall(us)
 #include "shared/pick_dim.h"
 
+static efi_gop *screen;                 /* the K40's own, or NULL */
+
 static void
-dim_menu(void)
+find_screen(void)
 {
 	static const efi_guid guid = EFI_GOP_GUID;
 	efi_gop *gop = NULL;
@@ -40,6 +42,37 @@ dim_menu(void)
 	    !gop || !gop->mode || !gop->mode->info || gop->mode->info->width != 1080 ||
 	    gop->mode->info->height != 2400 || gop->mode->fb_base != platform_alioth.fb_base)
 		return;
+	screen = gop;
+}
+
+static int drawn = 1;                   /* 0 from the first Blt that fails: the menu is in the console's letters then */
+
+static void
+put_pixels(uint32_t *pixels, unsigned x, unsigned y, unsigned w, unsigned h)
+{
+	if (drawn && EFI_ERROR(screen->blt(screen, pixels, 2, 0, 0, x, y, w, h, 0))) drawn = 0;
+}
+#define PICK_BLT put_pixels
+#include "shared/pick_draw.h"
+
+static int
+draw(unsigned selected, unsigned seconds)
+{
+	static int before;
+	if (!screen || !screen->blt || !drawn) return 0;
+	if (!before) {
+		uint32_t black = 0;
+		if (EFI_ERROR(screen->blt(screen, &black, 0, 0, 0, 0, 0, 1080, 2400, 0))) return drawn = 0;
+	}
+	pick_draw(selected, seconds, PICK_TICKS / 20, !before);
+	before = 1;
+	return drawn;
+}
+
+static void
+dim_menu(void)
+{
+	if (!screen) return;
 	for (unsigned i = 0; i < hakios_board_count; i++) {
 		const struct hakios_board *b = &hakios_boards[i];
 		if (str_eq(b->name, "alioth") && b->backlight.type == HAKIOS_BACKLIGHT_DCS &&
@@ -62,6 +95,7 @@ show(unsigned selected, unsigned seconds)
 {
 	static const char *titles[] = { "iOS 16.5", "iOS 27", "Android" };
 	efi_text_output *out = ST->con_out;
+	if (draw(selected, seconds)) return;
 	/* Dim text on black, including the selection. No bright inverted
 	 * rectangle, even when DSI is unavailable. */
 	if (out->set_attribute) out->set_attribute(out, 8);
@@ -130,6 +164,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	IMAGE = image;
 	BS->set_watchdog_timer(0, 0, 0, NULL);
 	if (ST->con_out && ST->con_out->output_string) {
+		find_screen();
 		dim_menu();
 		int choice = choose();
 		if (choice != PICK_ANDROID) {
@@ -137,6 +172,7 @@ efi_main(efi_handle image, efi_system_table *st)
 			const char *error = pick_select(choice, (uint8_t *)(uintptr_t)PAYLOAD_BASE, &child);
 			__asm__ volatile("dsb sy" ::: "memory");
 			if (!error) error = start_child(&child);
+			if (ST->con_out->clear_screen) ST->con_out->clear_screen(ST->con_out);
 			print("\n");
 			print(error);
 			print("\nAndroid in 6 seconds.\n");
