@@ -214,6 +214,10 @@ python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for
 # the template of /private/var, which init makes at every boot; the time zone's links point at the data the
 # system ships (the template's go in a circle until the time zone daemon has run), in this machine's zone
 cp "$IOS/var.skel" "$T/etc/var.skel"
+# Stock source descriptions missing on an older, already installed 24B119 system.
+if [ "${KEPT_NOTIFY:-0}" = 1 ]; then
+	python3 -IB "$RN/tools/notify_overlay.py" "$IOS/rootfs" "$T/share/notify"
+fi
 # Optional first-use DSU seed for an explicitly requested dsu_format.
 if [ -n "${DSU_DATA_TMPL:-}" ]; then
 	[ -s "$DSU_DATA_TMPL" ] || { echo "root26-darwin.sh: no DSU data template" >&2; exit 1; }

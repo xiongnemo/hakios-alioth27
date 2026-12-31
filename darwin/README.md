@@ -186,3 +186,22 @@ time window, with `status=refused` reported separately. Later hits in one run ca
 - [Documentation/backlight.md](../Documentation/backlight.md): what `inject_backlight.c` and `inject_brightness.c` talk to.
 - [Documentation/porting.md](../Documentation/porting.md), step 7: the user-space side of a new phone.
 - [arch/arm64/boot/dts/README.md](../arch/arm64/boot/dts/README.md): the board file, and the tables made of it.
+
+### Diagnostics on an existing 24B119 DSU data volume
+
+For a pruned system already installed without the two Wallet notification
+sources, build the small image with `KEPT_NOTIFY=1`. Its builder checks both
+stock bundles against the local IPSW. Keep this image private.
+On an already initialized Data boot, `kept_notify=1` compares the installed
+SystemVersion to the one in the small image. Before launchd, init adds
+two temporary APFS names and read-only bind mounts at the missing bundle
+paths in /System/Library/UserNotifications/Bundles. It leaves other entries
+and the saved notification decisions alone. Check for `kept: notify mounted=2 readonly=1`.
+On failure the mounts are rolled back. A synthetic directory lasts until
+unmount. Stop the comparison on any failure and reboot without the option.
+
+Separately, `kept_chrono=1` mounts a fresh writable ramfs over the existing
+mobile chronod directory for this boot. It requires a mobile-owned directory,
+restores its owner and mode on the new mount and excludes the persistent
+`kept_widgets` rename test. Check for `kept: chrono ram=1`. Changes there vanish
+on reboot. Other Data writes persist normally. Both options default to off.

@@ -390,6 +390,38 @@ class Pruned(unittest.TestCase):
             self.assertFalse(mkimage26.pruned(rel), rel)
 
 
+class NotificationOverlay(unittest.TestCase):
+    def test_stage(self):
+        overlay = load('notify_overlay')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'stage'
+            version = root / 'System/Library/CoreServices/SystemVersion.plist'
+            version.parent.mkdir(parents=True)
+            version.write_bytes(plistlib.dumps(dict(ProductBuildVersion='24B119')))
+            hashes = {}
+            for ident in overlay.BUNDLES:
+                bundle = root / 'System/Library/UserNotifications/Bundles' / (ident + '.bundle')
+                bundle.mkdir(parents=True)
+                info = bundle / 'Info.plist'
+                info.write_bytes(plistlib.dumps(dict(CFBundleIdentifier=ident, CFBundlePackageType='BNDL',
+                                                     CFBundleExecutable=ident)))
+                hashes[ident] = overlay.digest(bundle)
+            with mock.patch.object(overlay, 'BUNDLES', hashes):
+                overlay.stage(root, out)
+                self.assertEqual(sorted(p.name for p in out.iterdir()),
+                                 sorted(['SystemVersion.plist'] + [k + '.bundle' for k in hashes]))
+                shutil.rmtree(out)
+                (bundle / 'link').symlink_to(info)
+                self.assertRaises(ValueError, overlay.stage, root, out)
+                (bundle / 'link').unlink()
+                info.write_bytes(plistlib.dumps(dict(CFBundleIdentifier='other', CFBundlePackageType='BNDL')))
+                self.assertRaises(ValueError, overlay.stage, root, out)
+                hashes[ident] = overlay.digest(bundle)
+                self.assertRaises(ValueError, overlay.stage, root, out)
+                self.assertFalse(out.exists())
+
+
 class Kept(unittest.TestCase):
     """What a program ends without stays, whatever its size and suffix."""
 

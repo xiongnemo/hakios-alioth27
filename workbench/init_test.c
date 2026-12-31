@@ -130,6 +130,15 @@ static const char *in_root(const char *path);
 static const char *kernel_version;      /* kern.version, when a scenario gives one */
 static long long rtc_answer = -1;       /* hw.rtc_seconds, when a scenario gives one (the PMIC clock's count) */
 
+#define NT_DIR "/System/Library/UserNotifications/Bundles"
+#define NT_SRC "/hakios/share/notify"
+#define NT_ONE "/com.apple.Passbook.bundle"
+#define NT_TWO "/com.apple.PassbookUIService.bundle"
+#define NT_VER "/System/Library/CoreServices/SystemVersion.plist"
+static int overlays, nsynth, nbound, nundo, ram, overlay_fault, own, perms;
+static const char *const targets[] = { NT_DIR NT_ONE, NT_DIR NT_TWO };
+static const char *const sources[] = { NT_SRC NT_ONE, NT_SRC NT_TWO };
+
 /* PATH as the host is to see it */
 static const char *
 host_path(const char *path)
@@ -138,6 +147,8 @@ host_path(const char *path)
 	static int next;
 	char *out = buf[next++ % 4];
 
+	if (overlays && !strcmp(path, NT_VER)) return in_root("/os-ver");
+	if (overlays && !strcmp(path, NT_SRC "/SystemVersion.plist")) return in_root("/source-ver");
 	if (!strcmp(path, IMAGE_ID)) {
 		return in_root("/test-image-id");
 	}
@@ -307,9 +318,64 @@ cc_stat(const char *path, struct stat *st)
 	return 0;
 }
 
+static int
+overlay_stat(const char *path, struct stat *st)
+{
+	memset(st, 0, sizeof(*st));
+	st->st_mode = S_IFDIR | 0700;
+	st->st_dev = 30;
+	if (!strcmp(path, KEPT_CHRONO)) {
+		st->st_uid = ram ? own : 501;
+		st->st_gid = st->st_uid;
+		if (ram) {
+			if (overlay_fault != 11) st->st_dev = 40;
+			st->st_mode = S_IFDIR | perms;
+		} else if (overlay_fault == 10) st->st_mode = S_IFLNK;
+		return 0;
+	}
+	if (!strcmp(path, "/") || !strcmp(path, "/dev/md0")) return cc_stat(path, st);
+	if (!strcmp(path, "/dev/md1")) {
+		st->st_mode = S_IFBLK;
+		st->st_rdev = 20;
+		return 0;
+	}
+	if (!strcmp(path, "/private/var") || !strcmp(path, "/private/var/mobile") || !strcmp(path, KEPT_LIBRARY)) return 0;
+	st->st_dev = !strncmp(path, "/hakios", 7) ? 20 : 0x6000000;
+	if (!strcmp(path, NT_DIR) || !strcmp(path, NT_SRC) || !strcmp(path, "/hakios")) return 0;
+	if (!strcmp(path, NT_VER) || !strcmp(path, NT_SRC "/SystemVersion.plist")) {
+		st->st_mode = S_IFREG | 0644;
+		st->st_size = 571;
+		return 0;
+	}
+	for (int i = 0; i < 2; i++) {
+		if (!strcmp(path, sources[i])) {
+			if (i && overlay_fault == 1) st->st_mode = S_IFLNK;
+			return 0;
+		}
+		if (!strcmp(path, targets[i])) {
+			if (i < nsynth || (i && overlay_fault == 2)) return 0;
+			init_errno = i && overlay_fault == 3 ? 5 : 2;
+			return -1;
+		}
+		int source = !strcmp(path, i ? NT_SRC NT_TWO "/Info.plist" : NT_SRC NT_ONE "/Info.plist");
+		if (source || (i < nbound && !strcmp(path, i ? NT_DIR NT_TWO "/Info.plist" : NT_DIR NT_ONE "/Info.plist"))) {
+			st->st_mode = S_IFREG | 0644;
+			st->st_size = i ? 1106 : 1521;
+			if (i && (overlay_fault == 4 || (!source && overlay_fault == 7))) st->st_size--;
+			return 0;
+		}
+	}
+	init_errno = 2;
+	return -1;
+}
+
 int
 t_lstat(const char *path, struct stat *st)
 {
+	if (overlays && (strncmp(path, "/private/", 9) || !strcmp(path, "/private/var") ||
+	    !strcmp(path, "/private/var/mobile") || !strcmp(path, KEPT_LIBRARY) || !strcmp(path, KEPT_CHRONO))) {
+		return overlay_stat(path, st);
+	}
 	if (cc_model || dsu_model) return cc_stat(path, st);
 	struct host_statx x;
 
@@ -323,6 +389,11 @@ t_lstat(const char *path, struct stat *st)
 int
 t_chown(const char *path, int uid, int gid)
 {
+	if (overlays) {
+		CHECK(ram && !strcmp(path, KEPT_CHRONO) && uid == 501 && gid == 501, "chown fresh root only");
+		own = uid;
+		return overlay_fault == 12 ? -1 : 0;
+	}
 	return answer(chown(host_path(path), (unsigned)uid, (unsigned)gid));
 }
 
@@ -341,7 +412,19 @@ int rename(const char *from, const char *to);
 long
 mini_syscall(long number, long a, long b, long c, long d, long e, long f)
 {
+	if (overlays && number == 159) {
+		if (ram) {
+			CHECK(!strcmp((const char *)a, KEPT_CHRONO) && !b, "undo ramfs only");
+			ram = 0;
+		} else {
+			CHECK(nbound > 0 && !strcmp((const char *)a, targets[nbound - 1]) && !b, "reverse bind order");
+			nbound--;
+		}
+		nundo++;
+		return 0;
+	}
 	if (number == 488) {
+		if (overlays) { CHECK(0, "no persistent rename with a RAM control"); return -1; }
 		struct stat st;
 
 		CHECK(a == -2 && c == -2 && e == 4 && !f, "rename with exclusive destination");
@@ -380,6 +463,11 @@ mini_syscall(long number, long a, long b, long c, long d, long e, long f)
 int
 t_chmod(const char *path, int mode)
 {
+	if (overlays) {
+		CHECK(ram && !strcmp(path, KEPT_CHRONO) && mode == 0700, "restore mode on fresh root");
+		perms = mode;
+		return overlay_fault == 13 ? -1 : 0;
+	}
 	return answer(chmod(host_path(path), (unsigned)mode));
 }
 
@@ -400,6 +488,13 @@ sysctlbyname(const char *name, void *oldp, size_t *oldlenp, const void *newp, si
 {
 	(void)newp;
 	(void)newlen;
+	if (overlays && !strcmp(name, "kern.apfs_synthetic")) {
+		CHECK(nsynth < 2 && newlen == strlen(targets[nsynth]) && !memcmp(newp, targets[nsynth], newlen),
+		    "only create the two absent mount points");
+		if (nsynth == 1 && overlay_fault == 5) return -1;
+		nsynth++;
+		return 0;
+	}
 	if (strcmp(name, "kern.bootargs") == 0 && oldp != NULL && oldlenp != NULL) {
 		size_t n = strlen(boot_line);
 
@@ -529,6 +624,18 @@ t_gettimeofday(struct timeval *tv, void *tz)
 int
 t_mount(const char *type, const char *dir, int flags, void *data)
 {
+	if (overlays) {
+		if (!strcmp(type, "ramfs")) {
+			CHECK(!strcmp(dir, KEPT_CHRONO) && !data && !flags, "only the timeline cache");
+			ram++;
+			return 0;
+		}
+		CHECK(nsynth == 2 && nbound < 2 && !strcmp(type, "bindfs") && flags == MNT_RDONLY &&
+		    !strcmp(dir, targets[nbound]) && !strcmp((const char *)data, sources[nbound]), "bind just each bundle read-only");
+		if (nbound == 1 && overlay_fault == 6) return -1;
+		nbound++;
+		return 0;
+	}
 	if (dsu_model) {
 		dsu_mounts++;
 		CHECK(!strcmp(type, "apfs") && !strcmp(dir, "/private/var") && !flags && data &&
@@ -1437,6 +1544,56 @@ scenario_dsu(void)
 }
 
 static void
+scenario_overlays(void)
+{
+	const char *off[] = {"", "kept_notify=0", "kept_notify=2", "kept_notify=01", "kept_notify=1 kept_notify=0",
+	    "kept_chrono=1 kept_widgets=1", "kept_chrono=2", "kept_chrono=1 kept_chrono=1"};
+	base = "/hakios";
+	char version[572];
+	memset(version, 'a', 571);
+	version[571] = 0;
+	put_file(in_root("/os-ver"), version);
+	version[0] = 'b';
+	put_file(in_root("/source-ver"), version);
+	version[0] = 'a';
+	overlays = 1;
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+		boot_line = off[i];
+		restore_var(DSU_MOUNTED);
+		CHECK(!nsynth && !nbound && !ram, "stay off for %s", boot_line);
+	}
+	boot_line = "kept_notify=1";
+	restore_var(DSU_MOUNTED);
+	CHECK(!nsynth && !nbound, "different system version");
+	put_file(in_root("/source-ver"), version);
+	restore_var(DSU_NONE);
+	CHECK(!nsynth && !nbound, "never overlay an unrelated volume");
+	for (overlay_fault = 0; overlay_fault <= 7; overlay_fault++) {
+		nsynth = nbound = nundo = 0;
+		forget_said();
+		restore_var(DSU_MOUNTED);
+		if (!overlay_fault) {
+			CHECK(nbound == 2 && init_said("notify mounted=2"), "both system sources before launchd");
+		} else {
+			CHECK(!nbound && !init_said("notify mounted=2"), "no partial sources after fault %d", overlay_fault);
+			CHECK(overlay_fault >= 5 ? nundo == overlay_fault - 5 : !nsynth, "preflight and rollback %d", overlay_fault);
+		}
+	}
+	nsynth = 0;
+	boot_line = "kept_chrono=1";
+	for (overlay_fault = 9; overlay_fault <= 13; overlay_fault++) {
+		ram = nundo = own = perms = 0;
+		restore_var(DSU_MOUNTED);
+		CHECK(!nsynth && !nbound && ram == (overlay_fault == 9), "separate RAM control %d", overlay_fault);
+		CHECK(overlay_fault != 9 || (own == 501 && perms == 0700), "preserve mobile and mode");
+		CHECK(overlay_fault != 11 || (!own && !perms), "same device never changed");
+	}
+	overlays = ram = overlay_fault = 0;
+	CHECK(!strcmp(file_text(in_root(KEPT_BB)), "private decision") &&
+	    !strcmp(file_text(in_root(KEPT_CHRONO "/test")), "old timeline"), "saved state untouched");
+}
+
+static void
 scenario_kept(void)
 {
 	static const char *const bad[] = {
@@ -1472,6 +1629,7 @@ scenario_kept(void)
 	CHECK(init_said("database kept") && !init_said("make again"), "first reboot with same system keeps LS");
 	kept_trace("ready");
 	CHECK(!init_said("ready bb"), "no trace by default");
+	scenario_overlays();
 	put_file(in_root("/test-image-id"), "image-B\n");
 	dsu_first_image();
 	CHECK(!strcmp(file_text(in_root(IMAGE_ID_KEPT)), "image-A\n"), "never relabel existing identity");
