@@ -1,4 +1,5 @@
 /* cc -std=c11 -Wall -Wextra -Werror native_layout_test.c -o /tmp/statusbar_test */
+#include "../../userland/userland/src/heading_stats.h"
 #include "scroll_rate.h"
 #include <math.h>
 #include <assert.h>
@@ -169,5 +170,21 @@ main(void)
 	puts("statusbar native layout PASS");
 	trailing_test();
 	scroll_test();
+	assert(!heading_enabled("") && !heading_enabled("mag_trace=1") && !heading_enabled("slpi_mag=1"));
+	assert(!heading_enabled("slpi_mag=1 xmag_trace=1") && !heading_enabled("slpi_mag=1 mag_trace=10"));
+	assert(!heading_enabled("slpi_mag=1 mag_trace=1 mag_trace=0"));
+	assert(heading_enabled("sensors=1 mag_trace=1\tslpi_mag=1 "));
+	struct heading_stats samples = {0};
+	heading_observe(&samples, 0, 0, 0, 0);
+	heading_observe(&samples, 1, 1, -1, -1);
+	heading_observe(&samples, 1, 1, 0, 1);
+	heading_observe(&samples, 1, 2, 1, 1);
+	assert(samples.calls == 4 && samples.samples == 3 && samples.progress == 2 &&
+	    samples.calibrated == 1 && samples.valid == 2);
+	struct heading_source source = {0};
+	heading_received(&source, 2, 11, 0);
+	heading_received(&source, 2, 11, 1);
+	heading_received(&source, 2, 10, 9);
+	assert(source.seen[2] == 3 && source.advances[2] == 1 && source.positive == 1);
 	app_rate_test();
 }

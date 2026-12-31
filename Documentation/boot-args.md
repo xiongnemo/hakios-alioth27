@@ -39,6 +39,12 @@ Explicit `metal_gmem_off`, `metal_gmem_draws` or `metal_gmem_cycle` disables nat
 Active `metal_merge` or a grid, single or scroll trial excludes splitting. Cover remains independent.
 See the [engine policy](../graphics/arcturus/README.md#a650-compositor-options) for the full rules.
 
+## Compass diagnostics (user space)
+
+| Argument | Default | Use |
+| --- | --- | --- |
+| `mag_trace=1` | off | With `slpi_mag=1`, print aggregate `mag:` diagnostics for HID, locationd and the Compass app. No positions, headings or raw magnetic field values. |
+
 ## Single rear camera (user space)
 
 These settings apply to the live IMX582. They do not start the sensor.
