@@ -484,7 +484,7 @@ static uint64_t hm_cost_epoch, hm_cost_next;
 static bool hm_frame_map;
 static unsigned hm_glass, hm_pass_time, hm_pass_parts;
 static bool hm_input_probe;
-static unsigned hm_same_probe, hm_same_skip;
+static unsigned hm_same_probe, hm_same_skip, hm_same_us = 100;
 static bool hm_same_arc;
 
 static bool
@@ -4766,6 +4766,7 @@ hm_device_policy(uint32_t chip)
 		hm_same_skip = hm_same_mode(chip, name, !strcmp(name, "ArcFetch") ? coverArgs : args);
 		if (hm_same_skip) {
 			hm_same_arc = !strcmp(name, "ArcFetch");
+			hm_same_us = hm_passlog_number("metal_same_skip_us=", 100, 2000);
 			arcturus_engine_same_probe(1);
 			hm_print("same-skip: armed check=%u!\n", (unsigned)(hm_same_skip == 2));
 		}
@@ -9774,7 +9775,7 @@ hm_touch_lat_on(void)
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on() || hm_cover_probe);
-		if (hm_same_skip && !hm_same_arc) arcturus_engine_cb_set_same_skip(_cb, hm_same_skip);
+		if (hm_same_skip && !hm_same_arc) arcturus_engine_cb_set_same_limit(_cb, hm_same_skip, hm_same_us);
 		if (hm_cover || hm_cover_probe) arcturus_engine_cb_set_cover(_cb, hm_cover_part ? 3 : hm_cover, hm_cover_probe);
 		if (hm_cost_epoch && !hm_cover_probe) {
 			unsigned window = hm_cost_window(hm_cost_epoch, hm_cost_next, hm_now_us());
@@ -10008,7 +10009,7 @@ hm_touch_lat_on(void)
 {
 	if (!hm_same_arc || !_cb || _committed) return NO;
 	arcturus_engine_cb_skip_refused(_cb, 0);
-	arcturus_engine_cb_set_same_skip(_cb, enabled ? 1 : 0);
+	arcturus_engine_cb_set_same_limit(_cb, enabled ? 1 : 0, hm_same_us);
 	return YES;
 }
 - (unsigned)arcturusSameHits
