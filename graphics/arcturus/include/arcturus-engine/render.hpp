@@ -286,6 +286,7 @@ struct Program {
     const std::vector<InputLane>* inputLanes = nullptr;  // owned by the linked VS, as for its instruction words
     uint8_t fetchRewrite = 0;  // pass diagnostics: 1 dead read, 2 source-over
     const SameStage *sameVs = nullptr, *sameFs = nullptr;  // immutable process-lifetime entries
+    uint64_t samePipeline = 0;  // process-unique link identity, not a digest of its name
 };
 
 namespace render {

@@ -641,6 +641,7 @@ std::unordered_map<uint64_t, Sampler> gSamplers;
 bool Texture::setSamePrivate() {
     Bo& bo = buffer_->bo();
     if (!ubwc_ || !id_ || surface_ || overBuffer_ || staging_ || xr_ || bo.surfaceId() ||
+        bo.rename_.load(std::memory_order_acquire) != Bo::Rename::Fresh ||
         bo.host() || bo.protectedScanout() || !buffer_->gpuOnly() || buffer_.use_count() != 1 ||
         type() != TextureType::k2D || depth() != 1 || levels() != 1 || samples() != 1 ||
         usage() != (kTextureUsageRead | kTextureUsageRenderTarget)) return false;
@@ -653,6 +654,48 @@ bool Texture::samePrivate() const {
            buffer_->gpuOnly() && !buffer_->discarded();
 }
 
+bool Texture::sameSnapshot(std::vector<uint8_t>& out) const {
+    out.clear();
+    const Bo& bo = buffer_->bo();
+    Gpu& gpu = bo.gpu_;
+    const auto epoch = bo.sameEpoch(), generation = gpu.sameGeneration();
+    const auto size = buffer_->length();
+    const auto stable = [&] {
+        return samePrivate() && bo.writers() == 1 && bo.sameEpoch() == epoch &&
+               gpu.sameGeneration() == generation;
+    };
+    if (!stable() || !size || size > bo.cpuSize() || size > bo.size() || size > SIZE_MAX ||
+        !(bo.flags_ & kBoWriteCombined)) return false;
+    // cpu() exposes a retained writable pointer. This private readback
+    // never hands out the mapping. Do not remap a renamed allocation.
+    void* const p = bo.cpu_.load(std::memory_order_acquire);
+    if (!p) return false;
+    out.resize(size_t(size));
+    constexpr uint32_t readNoSync = 0x01 | 0x04; // MSM_PREP_READ | MSM_PREP_NOSYNC
+    if (gpu.cpuPrep(bo, readNoSync, 0)) {
+        out.clear();
+        return false;
+    }
+    // CPU_PREP confirms the BO's latest fence without blocking. The
+    // submitted pass must have flushed the CCU and the GPU cache. The
+    // driver normally maps WC, but gpu_cached can enable CPU caching.
+    gpu.transport().forget(p, size);
+    const auto barrier = [] {
+#if defined(__aarch64__)
+        // Include external device traffic in this diagnostic readback.
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    };
+    barrier();
+    memcpy(out.data(), p, size_t(size));
+    barrier();
+    gpu.cpuFini(bo);
+    if (!stable() || bo.cpu_.load(std::memory_order_acquire) != p) out.clear();
+    return !out.empty();
+}
+
 bool Texture::prepareRename() {
     if (format() != PixelFormat::kRGBA16Float || type() != TextureType::k2D || depth() != 1 ||
         levels() != 1 || samples() != 1 || usage() != (kTextureUsageRead | kTextureUsageRenderTarget) ||
@@ -661,6 +704,9 @@ bool Texture::prepareRename() {
     auto expected = Bo::Rename::Fresh;
     if (!bo.rename_.compare_exchange_strong(expected, Bo::Rename::Preparing))
         return expected == Bo::Rename::Ready && renameable();
+    // A rename can redirect a draw to a different physical allocation.
+    // Keep that optimisation independent of same-target reuse.
+    excludeSame();
     // UBWC already hides its rows from contents(). Its flags were initialized
     // through the BO's mapping, which must be removed just as for linear data.
     if (buffer_.use_count() != 1 || !bo.unmapForRename()) {
@@ -1081,6 +1127,7 @@ void decodePvrtc(const uint8_t* data, uint32_t w, uint32_t h, uint32_t bpp, uint
 
 bool Texture::replace(uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* bytes, uint64_t bytesPerRow, std::string* why) {
     if (info_->blockW > 1 && buffer_->bo().readOnlyHost()) return refuse(why, "read-only imported block texture");
+    if (ubwc_) excludeSame();
     if (staging_ != nullptr) {
         const bool ok = staging_->replace(level, x, y, w, h, bytes, bytesPerRow, why);
         if (ok) stale_ = true;
@@ -1217,6 +1264,7 @@ bool slicesFit(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_
 bool Texture::replaceSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d, const void* bytes,
                             uint64_t bytesPerRow, uint64_t bytesPerImage, std::string* why) {
     if (info_->blockW > 1 && buffer_->bo().readOnlyHost()) return refuse(why, "read-only imported block texture");
+    if (ubwc_) excludeSame();
     SliceCopy c;
     if (!slicesFit(*this, level, x, y, z, w, h, d, bytes, bytesPerRow, bytesPerImage, sliceBytes(level), c, why)) return false;
     for (uint32_t s = 0; s < d; s++) {

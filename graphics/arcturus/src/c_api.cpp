@@ -1344,7 +1344,10 @@ void arcturus_engine_texture_exclude_rename(arcturus_engine_texture* t) {
     if (t && t->texture) t->texture->excludeRename();
 }
 
-void arcturus_engine_texture_set_gpu_only(arcturus_engine_texture* t, int on) { t->texture->buffer()->setGpuOnly(on != 0); }
+void arcturus_engine_texture_set_gpu_only(arcturus_engine_texture* t, int on) {
+    if (!on) t->texture->excludeSame();
+    t->texture->buffer()->setGpuOnly(on != 0);
+}
 void* arcturus_engine_texture_contents(arcturus_engine_texture* t) { return t->texture->contents(); }
 uint64_t arcturus_engine_texture_bytes_per_row(arcturus_engine_texture* t) { return t->texture->bytesPerRow(); }
 uint64_t arcturus_engine_texture_gpu_address(arcturus_engine_texture* t) { return t->texture->gpuAddress(); }
@@ -2021,6 +2024,19 @@ void arcturus_engine_cb_set_same_probe(arcturus_engine_cb* cb, unsigned nth, uns
 }
 void arcturus_engine_cb_log_same(arcturus_engine_cb* cb, void (*emit)(const char*)) {
     cb->cb->logSameMap(emit);
+}
+void arcturus_engine_cb_set_same_skip(arcturus_engine_cb* cb, unsigned mode) {
+    if (!cb) return;
+    if (mode > 2) mode = 0;
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setSameSkip(mode); });
+    cb->cb->setSameSkip(mode);
+}
+unsigned arcturus_engine_cb_same_hits(arcturus_engine_cb* cb) {
+    // Completion may run on the recorder. Do not drain its own pending jobs.
+    return cb && cb->cb->status() == CommandBuffer::kCompleted ? cb->cb->sameHits() : 0;
+}
+void arcturus_engine_cb_log_same_skip(arcturus_engine_cb* cb, void (*emit)(const char*)) {
+    if (cb && emit) cb->cb->logSameSkip(emit);
 }
 void arcturus_engine_cb_set_input_probe(arcturus_engine_cb* cb, unsigned nth, unsigned window) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [=] { cb->cb->setGlass(nth, window, true); });

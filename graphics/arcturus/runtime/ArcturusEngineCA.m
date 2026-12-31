@@ -484,7 +484,14 @@ static uint64_t hm_cost_epoch, hm_cost_next;
 static bool hm_frame_map;
 static unsigned hm_glass, hm_pass_time, hm_pass_parts;
 static bool hm_input_probe;
-static unsigned hm_same_probe;
+static unsigned hm_same_probe, hm_same_skip;
+static bool hm_same_arc;
+
+static bool
+hm_same_tracking(void)
+{
+	return hm_same_probe || hm_same_skip;
+}
 
 struct hm_sg_cb {
 	uint64_t caller;
@@ -4690,6 +4697,20 @@ hm_scanout_shots(void *unused)
 	return NULL;
 }
 
+/* The boot flag belongs to backboardd alone. ArcFetch opts in through
+ * its own arguments and chooses the arm before recording each buffer. */
+static unsigned
+hm_same_mode(uint32_t chip, const char *name, const char *args)
+{
+	const char *value = NULL;
+	size_t len = 0;
+	if (chip != 0x06050002u || !name || (strcmp(name, "backboardd") && strcmp(name, "ArcFetch")) ||
+	    !hm_device_option(args, "metal_same_skip", &value, &len) || !value) return 0;
+	if (len == strlen(name) && !memcmp(value, name, len)) return 1;
+	if (!strcmp(name, "backboardd") && len == sizeof("check:backboardd") - 1 && !memcmp(value, "check:backboardd", len)) return 2;
+	return 0;
+}
+
 static void
 hm_device_policy(uint32_t chip)
 {
@@ -4742,6 +4763,12 @@ hm_device_policy(uint32_t chip)
 		hm_gmem_prefix = hm_gmem_prefix_requested(chip, name, args,
 		    !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL);
 		const char *coverArgs = !strcmp(name, "ArcFetch") ? getenv("ARC_ARGS") : NULL;
+		hm_same_skip = hm_same_mode(chip, name, !strcmp(name, "ArcFetch") ? coverArgs : args);
+		if (hm_same_skip) {
+			hm_same_arc = !strcmp(name, "ArcFetch");
+			arcturus_engine_same_probe(1);
+			hm_print("same-skip: armed check=%u!\n", (unsigned)(hm_same_skip == 2));
+		}
 		hm_split_probe = hm_split_probe_tiles(chip, name, coverArgs);
 		hm_cover = hm_cover_requested(chip, name, args, coverArgs);
 		hm_cover_part = hm_cover_part_requested(name, args, coverArgs, hm_cover);
@@ -7387,7 +7414,7 @@ hm_memoryless_give(ArcturusTrim *owner, arcturus_engine_texture *t, unsigned typ
 	arcturus_engine_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
 	/* The probe needs creation provenance. The public storageMode answer
 	 * alone cannot distinguish this allocation from memoryless or heap use. */
-	if (hm_same_probe && !hm_heap_texture && !memoryless && !remap &&
+	if (hm_same_tracking() && !hm_heap_texture && !memoryless && !remap &&
 	    [descriptor storageMode] == MTLStorageModePrivate && [descriptor textureType] == MTLTextureType2D &&
 	    [descriptor depth] == 1 && [descriptor arrayLength] == 1 &&
 	    [descriptor usage] == (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead))
@@ -8311,6 +8338,9 @@ HM_REFUSES_OUT_LOUD
 
 - (void)dealloc
 {
+	/* A deferred recorder can still retain the engine descriptor after
+	 * its Metal owner ends. Expire it before any return to the pool. */
+	if (hm_same_skip && _texture && !_parent) arcturus_engine_texture_same_exclude(_texture);
 	if (_texture != NULL && _parent == nil && _poolable && _iosurface == NULL) {
 		hm_memoryless_give(_device->_trim, _texture, _shape[0], _shape[1], _shape[2], _shape[3], _shape[4], _usage);
 	} else if (_texture != NULL && (_parent == nil || _ownsView)) {
@@ -8356,7 +8386,7 @@ HM_REFUSES_OUT_LOUD
 
 - (BOOL)arcturusSplitCompressed
 {
-	return hm_split_probe && _texture && arcturus_engine_texture_origin(_texture) == 3;
+	return (hm_split_probe || hm_same_arc) && _texture && arcturus_engine_texture_origin(_texture) == 3;
 }
 - (arcturus_engine_texture *)hakiosTexture
 {
@@ -8402,14 +8432,14 @@ HM_REFUSES_OUT_LOUD
 /* a texture is its own kernel allocation, as a buffer is; there is no heap to alias within */
 - (void)makeAliasable
 {
-	if (hm_same_probe && _texture) arcturus_engine_texture_same_exclude(_texture);
+	if (hm_same_tracking() && _texture) arcturus_engine_texture_same_exclude(_texture);
 	HM_ONCE("a texture was asked to become aliasable; every texture here is its own allocation and none aliases another\n");
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
 	if (state == MTLPurgeableStateVolatile || state == MTLPurgeableStateEmpty) {
-		if (hm_same_probe && _texture) arcturus_engine_texture_same_exclude(_texture);
+		if (hm_same_tracking() && _texture) arcturus_engine_texture_same_exclude(_texture);
 		HM_ONCE("a texture was asked to become purgeable; the kernel does not purge GPU memory here, so it stays non-volatile\n");
 	}
 	return MTLPurgeableStateNonVolatile;
@@ -8758,7 +8788,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	/* A full-range identity view bypasses Texture::adopt. Its descriptor
 	 * aliases the original storage for the rest of this BO's lifetime. */
 	if (_unmappedMask) arcturus_engine_texture_exclude_rename(storage);
-	if (hm_same_probe) arcturus_engine_texture_same_exclude(storage);
+	if (hm_same_tracking()) arcturus_engine_texture_same_exclude(storage);
 	view->_parent = [self retain];
 	view->_device = [_device retain];
 	view->_texture = own != NULL ? own : storage;
@@ -8849,7 +8879,7 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	}
 	arcturus_engine_texture *storage = [self hakiosTexture];
 	if (!storage) return;
-	if (hm_same_probe) arcturus_engine_texture_same_exclude(storage);
+	if (hm_same_tracking()) arcturus_engine_texture_same_exclude(storage);
 	/* a 2D array's layer SLICE, or a cube's face: the core's slice copy, one slice at the layer */
 	if (hm_layered(arcturus_engine_texture_type(storage))) {
 		if (arcturus_engine_texture_replace_3d(storage, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)slice, (unsigned)region.size.width,
@@ -9744,6 +9774,7 @@ hm_touch_lat_on(void)
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on() || hm_cover_probe);
+		if (hm_same_skip && !hm_same_arc) arcturus_engine_cb_set_same_skip(_cb, hm_same_skip);
 		if (hm_cover || hm_cover_probe) arcturus_engine_cb_set_cover(_cb, hm_cover_part ? 3 : hm_cover, hm_cover_probe);
 		if (hm_cost_epoch && !hm_cover_probe) {
 			unsigned window = hm_cost_window(hm_cost_epoch, hm_cost_next, hm_now_us());
@@ -9971,6 +10002,18 @@ hm_touch_lat_on(void)
 	char line[1024];
 
 	return arcturus_engine_cb_perf_counters(_cb, line, sizeof(line)) > 0 ? @(line) : nil;
+}
+/* ArcFetch owns both arms and calls this before any encoder. */
+- (BOOL)arcturusSameEnabled:(BOOL)enabled
+{
+	if (!hm_same_arc || !_cb || _committed) return NO;
+	arcturus_engine_cb_skip_refused(_cb, 0);
+	arcturus_engine_cb_set_same_skip(_cb, enabled ? 1 : 0);
+	return YES;
+}
+- (unsigned)arcturusSameHits
+{
+	return hm_same_arc ? arcturus_engine_cb_same_hits(_cb) : 0;
 }
 /* Explicitly scoped to the ArcFetch pixel check, before any commands. */
 - (BOOL)arcturusSplitTrial:(BOOL)enable
@@ -11676,6 +11719,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 	if (hm_cover || hm_cover_probe) arcturus_engine_cb_log_cover(cb, hm_cost_emit);
 	if (hm_pass_time) arcturus_engine_cb_log_pass_clock(cb, hm_cost_emit);
 	if (hm_same_probe) arcturus_engine_cb_log_same(cb, hm_cost_emit);
+	if (hm_same_skip) arcturus_engine_cb_log_same_skip(cb, hm_cost_emit);
 	if (hm_glass) arcturus_engine_cb_log_glass(cb, hm_cost_emit);
 	if (!hm_cover_probe && hm_frame_map) arcturus_engine_cb_log_frame_map(cb, hm_cost_emit);
 	else if (!hm_cover_probe && hm_cost_epoch) arcturus_engine_cb_log_submit_cost(cb, hm_cost_emit);

@@ -111,6 +111,21 @@ uint64_t Gpu::faults() {
     return param(kParamFaults, &v) == 0 ? v : 0;
 }
 
+bool Gpu::samePoll() {
+    uint64_t faults = 0;
+    if (param(kParamFaults, &faults)) {
+        sameFault();
+        return false;
+    }
+    if (sameFaults_.load(std::memory_order_acquire) != faults) {
+        // Publish the invalidation before another queue can observe the
+        // new counter. Concurrent polls may redundantly invalidate.
+        sameFault();
+        sameFaults_.store(faults, std::memory_order_release);
+    }
+    return true;
+}
+
 std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool zero, bool* reused) {
     *error = 0;
     if (reused != nullptr) *reused = false;
@@ -415,12 +430,13 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
                 uint32_t* fence, int64_t* callAt) {
     // (each run is a CP_INDIRECT_BUFFER of its own in the kernel's ring, whose IB_SIZE holds 20 bits: a longer one would
     // run cut short, so it is refused here, as is a count the kernel would refuse)
+    auto failed = [this](int e) { sameFault(); return e; };
     if (runs.empty() || runs.size() > kMaxSubmitCmds) {
-        return EINVAL;
+        return failed(EINVAL);
     }
     for (const auto& [offsetBytes, words] : runs) {
         if (words == 0 || words > pm4::kMaxIbWords || offsetBytes % 4 != 0 || offsetBytes + 4ull * words > commands.size()) {
-            return EINVAL;
+            return failed(EINVAL);
         }
     }
     // the command buffer is the first of the buffers; the others follow it once each, read or written
@@ -428,7 +444,7 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     bos.reserve(uses.size() + 1);
     bos.push_back(MsmSubmitBo{kSubmitBoRead, commands.handle(), commands.gpuAddress()});
     for (const BoUse& u : uses) {
-        if (u.write && u.bo->readOnlyHost()) return EACCES;
+        if (u.write && u.bo->readOnlyHost()) return failed(EACCES);
         if (u.bo == &commands) {
             continue;
         }
@@ -466,10 +482,9 @@ int Gpu::submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<
     s.queueid = queue;
     if (callAt) *callAt = t_->nowNs();
     int e = t_->call(kGemSubmit, &s, sizeof(s));
-    if (e == 0) {
-        *fence = s.fence;
-    }
-    return e;
+    if (e) return failed(e);
+    *fence = s.fence;
+    return 0;
 }
 
 int Gpu::wait(uint32_t queue, uint32_t fence, int64_t timeoutNs) {
@@ -477,10 +492,13 @@ int Gpu::wait(uint32_t queue, uint32_t fence, int64_t timeoutNs) {
     w.fence = fence;
     w.timeout = deadline(*t_, timeoutNs);
     w.queueid = queue;
-    return t_->call(kWaitFence, &w, sizeof(w));
+    const int e = t_->call(kWaitFence, &w, sizeof(w));
+    if (e) sameFault();
+    return e;
 }
 
 int Gpu::cpuPrep(const Bo& bo, uint32_t op, int64_t timeoutNs) {
+    if (op & 0x02) bo.excludeSame(); // MSM_PREP_WRITE
     MsmGemCpuPrep p{bo.handle(), op, deadline(*t_, timeoutNs)};
     return t_->call(kGemCpuPrep, &p, sizeof(p));
 }

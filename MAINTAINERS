@@ -246,6 +246,11 @@ T:	graphics/arcturus/runtime/validation/arc-fetch/key.h (ArcFetch --fill key on 
 F:	graphics/arcturus/runtime/validation/arc-fetch/xy_fill.h
 F:	graphics/arcturus/runtime/validation/arc-fetch/xy_fill_reference.h
 F:	graphics/arcturus/runtime/validation/arc-fetch/rc.fill-xy
+F:	graphics/arcturus/runtime/validation/arc-fetch/same_fill.h
+F:	graphics/arcturus/runtime/validation/arc-fetch/same_reference.h
+F:	graphics/arcturus/runtime/validation/arc-fetch/rc.fill-same
+T:	graphics/arcturus/runtime/validation/arc-fetch/test_same.c (host key-change and pixel oracle)
+T:	graphics/arcturus/runtime/validation/arc-fetch/same_fill.h (ArcFetch --fill same on A650)
 T:	graphics/arcturus/runtime/validation/arc-fetch/test_xy_fill.c (host UV and error checks)
 T:	graphics/arcturus/runtime/validation/arc-fetch/xy_fill.h (ArcFetch --fill xy on A650)
 F:	graphics/arcturus/runtime/validation/arc-fetch/fixed.h

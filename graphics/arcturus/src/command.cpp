@@ -949,6 +949,153 @@ void CommandBuffer::logPassClock(void (*emit)(const char*)) const {
 }
 
 
+void CommandBuffer::setSameSkip(unsigned mode, uint64_t budgetNs) {
+    if (counts_.draws || status() != kNotEnqueued || mode > 2 || a6xx::kChipId != 0x06050002u) return;
+    if (!mode) {
+        if (same_ && same_->mode) same_.reset();
+        return;
+    }
+    if (same_) return;
+    same_ = std::make_shared<samemap::Job>();
+    same_->mode = mode;
+    same_->budget = budgetNs;
+    same_->candidates.reserve(32);
+    same_->writes.reserve(64);
+}
+unsigned CommandBuffer::sameHits() const {
+    return same_ && same_->mode ? same_->stats.hit : 0;
+}
+
+// IB entries name runs in the *original* packed stream. Never move a
+// relocation or drop a profile stamp, submission fence or shared head.
+// A cut may cross the kernel's size split, but never a PM4 packet.
+void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) {
+    using namespace samemap;
+    auto& j = *same_;
+    auto& s = j.stats;
+    if (!s.seen) return;
+    auto& gpu = queue_.gpu();
+    auto& clock = gpu.transport();
+    const auto start = clock.nowNs();
+    const bool check = j.mode == 2;
+    auto over = [&] { return !check && s.ns + clock.nowNs()-start >= j.budget; };
+    auto& pool = queue_.sameCache_;
+    if (!pool && !over()) {
+        // At most 4 * 64 * 2048 bytes of cached packed keys per process.
+        if (Cache::active.fetch_add(1) < 4) pool = std::make_shared<Cache>();
+        else --Cache::active;
+    }
+    const bool feasible = pool && !j.append && !j.overflow && !over() &&
+        runs.size()+j.candidates.size() <= Gpu::kMaxSubmitCmds && gpu.samePoll();
+    j.done = std::make_shared<std::atomic<int>>(0);
+    const auto generation = gpu.sameGeneration();
+    size_t previous = 0;
+    for (auto& c : j.candidates) {
+        if (!feasible || over()) { ++s.invalid[5]; continue; }
+        if (c.why || c.begin < previous || c.end <= c.begin || c.end > stream_.size()) {
+            ++s.invalid[0]; continue;
+        }
+        previous = c.end;
+        auto t = c.target.lock();
+        if (!t || !t->samePrivate()) { ++s.invalid[2]; continue; }
+        auto& bo = t->buffer()->bo();
+        // One target, one write. Includes unsubmitted writers on any
+        // queue. Device epochs also advance on blits, compute, CPU writes
+        // and jobs that never enrolled in this optimisation.
+        const auto it = j.writes.find(&bo);
+        if (it==j.writes.end() || it->second!=1) { ++s.invalid[3]; continue; }
+        if (!c.pack()) { ++s.invalid[1]; continue; }
+        const uint64_t epoch = bo.sameEpoch(), id = bo.instance();
+        Saved* row = nullptr;
+        for (auto& r : pool->rows) if (r.id == id) { row = &r; break; }
+        // Count only a *matching* producer already submitted on this
+        // queue. A held but unsubmitted writer has no such epoch. Neither
+        // can authorize an omission until its completion was successful.
+        const unsigned writers = bo.writers();
+        const bool pending = row && row->done && !row->done->load() &&
+            row->target.lock()==t && row->epoch==epoch && row->generation==generation;
+        if (writers != 1 && !(writers == 2 && pending)) { ++s.invalid[3]; continue; }
+        if (!row) {
+            row = &pool->rows[pool->next++ % 64];
+            ++s.invalid[4];
+        } else if (row->generation != generation || row->target.lock() != t || row->epoch != epoch) {
+            ++s.invalid[2];
+        } else if (!row->done || row->done->load() != 1 || bo.writers()!=1 || !t->samePrivate()) {
+            if (pending && row->key == c.state) ++s.busy;
+            ++s.invalid[3];
+        } else if (row->key != c.state) {
+            ++s.invalid[4];
+        } else {
+            ++s.hit;
+            s.pixels += c.area;
+            c.omit = !check;
+            if (check && j.checks.size()<2 && t->buffer()->length() <= 2*1024*1024) {
+                Check v{t,epoch+1,generation,{}};
+                if (t->sameSnapshot(v.raw)) j.checks.push_back(std::move(v));
+            }
+        }
+        // Even a hit counts as a declared producer for hazard tracking.
+        // It is reusable only after successful completion, never just on
+        // command recording. Failed submissions poison the device epoch.
+        *row = {id,epoch+1,generation,c.target,j.done,std::move(c.state)};
+    }
+    if (!check && s.hit) {
+        std::vector<std::pair<uint32_t,uint32_t>> kept;
+        kept.reserve(runs.size()+s.hit);
+        for (auto [bytes,len] : runs) {
+            size_t pos = bytes/4, end = pos+len;
+            for (const auto& c : j.candidates) {
+                if (!c.omit || c.end <= pos || c.begin >= end) continue;
+                if (pos < c.begin) kept.emplace_back(4*pos,c.begin-pos);
+                pos = c.end;
+            }
+            if (pos < end) kept.emplace_back(4*pos,end-pos);
+        }
+        if (kept.empty() || over() || generation != gpu.sameGeneration()) {
+            s.invalid[5] += s.hit;
+            s.hit = 0;
+            s.pixels = 0;
+        } else {
+            runs.swap(kept);
+            for (auto& c : j.candidates)
+                if (c.omit && c.profile < profiled_.size()) profiled_[c.profile].tuneKey = 0;
+        }
+    }
+    s.ns += clock.nowNs()-start;
+}
+
+void CommandBuffer::logSameSkip(void (*emit)(const char*)) const {
+    if (!same_ || !same_->mode || !same_->stats.seen || !emit) return;
+    struct Interval {
+        samemap::Stats total;
+        unsigned count = 0, seq = 0;
+        uint64_t last = 0, peak = 0;
+    };
+    static Interval stats[2];
+    static std::mutex lock;
+    char line[384], suffix[96]{};
+    {
+        std::lock_guard<std::mutex> g(lock);
+        auto& i = stats[same_->mode-1];
+        auto& s = same_->stats;
+        auto& a = i.total;
+        ++i.count;
+        a.seen+=s.seen; a.hit+=s.hit; a.pixels+=s.pixels; a.ns+=s.ns;
+        i.peak=std::max(i.peak,s.ns);
+        for (unsigned k=0;k<6;++k) a.invalid[k]+=s.invalid[k];
+        a.busy+=s.busy; a.equal+=s.equal; a.differ+=s.differ;
+        uint64_t now = queue_.gpu().transport().nowNs();
+        if (i.last && now-i.last<1000000000ull) return;
+        if (same_->mode==2)
+            std::snprintf(suffix,sizeof suffix," check equal=%u differ=%u skipped=%u",a.equal,a.differ,a.hit-a.equal-a.differ);
+        std::snprintf(line,sizeof line,"same-skip: seen=%u hit=%u px=%llu invalid=%u/%u/%u/%u/%u/%u cpu_us=%llu max=%llu cb=%u seq=%u invalid busy=%u%s!",
+            a.seen,a.hit,(unsigned long long)a.pixels,a.invalid[0],a.invalid[1],a.invalid[2],a.invalid[3],a.invalid[4],a.invalid[5],
+            (unsigned long long)((a.ns+999)/1000),(unsigned long long)((i.peak+999)/1000),i.count,++i.seq,a.busy,suffix);
+        i.last=now; i.peak=i.count=0; a={};
+    }
+    emit(line);
+}
+
 void CommandBuffer::setSameMap(unsigned nth, unsigned window, unsigned threshold) {
     if (!nth || !window || window > 2 || same_ || counts_.draws || a6xx::kChipId != 0x06050002u) return;
     same_ = std::make_shared<samemap::Job>();
@@ -957,7 +1104,10 @@ void CommandBuffer::setSameMap(unsigned nth, unsigned window, unsigned threshold
     same_->threshold = threshold;
 }
 
-void CommandBuffer::sameWrite(const Bo* bo) { ++same_->writes[bo]; }
+void CommandBuffer::sameWrite(const Bo* bo) {
+    if (same_->mode && same_->writes.size() >= 128) same_->overflow = true;
+    else ++same_->writes[bo];
+}
 
 void CommandBuffer::sameAppend(CommandBuffer& other) {
     if (same_) same_->append = true;
@@ -967,6 +1117,22 @@ void CommandBuffer::sameAppend(CommandBuffer& other) {
 void CommandBuffer::sameDraw(const Program& p, const RenderPass& a, const Draw& d, const Bindings& vs,
                                     const Bindings& fs, bool first, bool ordered, bool safe) {
     auto& j = *same_;
+    if (j.mode) {
+        auto& s = j.stats;
+        if (!first) {
+            if (open_->sameIdx < j.candidates.size()) j.candidates[open_->sameIdx].why = "multi";
+            return;
+        }
+        ++s.seen;
+        if (j.candidates.size() >= 32 || (j.mode == 1 && s.ns >= j.budget)) { ++s.invalid[5]; return; }
+        const auto start = queue_.gpu().transport().nowNs();
+        open_->sameIdx = j.candidates.size();
+        auto& c = j.candidates.emplace_back();
+        c.area = uint64_t(a.color0->width()) * a.color0->height();
+        c.why = !ordered || !safe ? "state" : c.describe(p,a,d,vs,fs,true);
+        s.ns += queue_.gpu().transport().nowNs()-start;
+        return;
+    }
     if (!first) {
         if (!j.candidates.empty()) j.candidates.back().why = "multi";
         return;
@@ -1916,6 +2082,20 @@ void CommandBuffer::finish(Status s, bool recycle) {
     for (const BoUse& u : uses_) {
         if (u.write && u.bo->host()) queue_.gpu().written(*u.bo);
     }
+    if (s != kCompleted) queue_.gpu().sameFault();
+    if (same_ && same_->mode == 2 && s == kCompleted) {
+        auto& g = queue_.gpu();
+        const auto begin = g.transport().nowNs();
+        for (auto& v : same_->checks) {
+            samemap::BytesOf now;
+            if (g.sameGeneration() != v.generation || v.texture->buffer()->bo().sameEpoch()!=v.epoch ||
+                !v.texture->sameSnapshot(now)) continue;
+            if (v.raw == now) ++same_->stats.equal;
+            else { ++same_->stats.differ; g.sameFault(); }
+        }
+        same_->checks.clear();
+        same_->stats.ns += g.transport().nowNs()-begin;
+    }
     if (same_ && same_->done) same_->done->store(s == kCompleted ? 1 : -1);
     if (recycle) dropWriters();
     writersHeld_ = false;   // (not recycled: the GPU may write yet, and they stay counted for good)
@@ -2329,7 +2509,8 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
     if (cost) cost->at[C::QueueLock] = gpu_.transport().nowNs();
-    if (cb->same_) cb->sameSubmit(w.size());
+    if (cb->same_ && cb->same_->mode) cb->skipSubmit(runs);
+    else if (cb->same_) cb->sameSubmit(w.size());
     else if (sameSerial_) ++sameSerial_;
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());

@@ -224,6 +224,7 @@ static BOOL verify(const struct plan *test)
 #include "tiles.h"
 #include "key.h"
 #include "xy_fill.h"
+#include "same_fill.h"
 
 int main(int argc, char **argv)
 {
@@ -280,10 +281,13 @@ int main(int argc, char **argv)
             (!strcmp(argv[2], "fixed") || !strcmp(argv[2], "fixed16"));
         BOOL around = (argc == 3 || argc == 4) && !strcmp(argv[1], "--fill") && !strcmp(argv[2], "around");
         BOOL xyFill = (argc == 3 || argc == 4) && !strcmp(argv[1], "--fill") && !strcmp(argv[2], "xy");
-        BOOL fill = xyFill || key || fixed || around || (argc == 4 && strcmp(argv[1], "--fill") == 0);
+        BOOL sameFill = (argc == 3 || argc == 4) && !strcmp(argv[1], "--fill") && !strcmp(argv[2], "same");
+        BOOL fill = sameFill || xyFill || key || fixed || around || (argc == 4 && strcmp(argv[1], "--fill") == 0);
         if (fill) {
             char own[256];
-            if ((key || xyFill) && argc == 3) {
+            if (sameFill && argc == 3) {
+                strlcpy(own, SAME_FILL_ARGS, sizeof(own));
+            } else if ((key || xyFill) && argc == 3) {
                 strlcpy(own, "metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_gmem_off=512+metal_fs_wave=256+metal_gmem_split=ArcFetch", sizeof(own));
                 if (unordered) strlcat(own, "+metal_regs=80a0:0/18", sizeof(own));
             } else {
@@ -324,6 +328,7 @@ int main(int argc, char **argv)
         if (merge) return runMergeCheck(device, q);
         if (split) return runSplitCheck(device);
         if (glassCheckMode) return runGlassCheck(device, q);
+        if (sameFill) return runSameFill(device, q);
         if (xyFill) return runXYFill(device, q);
         if (key) return runKey(device, q, unordered);
         if (fill && argv[2][0] == 'm') return runTiles(device, q, argv[2]);

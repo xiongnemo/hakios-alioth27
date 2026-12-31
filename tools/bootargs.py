@@ -194,6 +194,7 @@ def render(found):
         '| `metal_gmem_native` | `backboardd` | Reconsider native and padded full-screen passes for GMEM. |',
         '| `metal_clear_around=NAME` | off | A650. Clear only the border of a direct colour target when the first opaque quad proves the interior at submit. `=1` enables all processes. `clear-around:` reports pixels and refusals. |',
         '| `metal_same_probe=N` | off | A650 backboardd only. From heavy submission N in each `gpu_cost_at` / `gpu_cost_next` window record twelve consecutive submissions. `same:` compares private shape inputs without skipping draws. |',
+        '| `metal_same_skip=backboardd` | off | A650 only. Skip matching single-draw private Clear/Store passes after a successful producer on the same queue. `check:backboardd` redraws and compares up to two raw UBWC targets per submission. See `same-skip:`. |',
         '| `metal_input_probe=1` | off | A650 backboardd only. With `gpu_cost_at` sample the `metal_glass` heavy submission (default first). Log `inp:` input classes and measured RB pixels of native framebuffer reads. Timing is intrusive. |',
         '| `metal_pass_time` | off | With `gpu_cost_at`, time passes of the Nth backboardd buffer of at least 28000 words per window. `metal_glass` takes precedence. |',
         '| `metal_pass_parts` | off | Set to 1 with `metal_pass_time=N` to read extra phase clocks without adding idle waits. |',

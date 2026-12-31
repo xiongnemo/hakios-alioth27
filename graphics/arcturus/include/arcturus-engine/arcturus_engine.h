@@ -890,6 +890,11 @@ void arcturus_engine_cb_log_pass_clock(arcturus_engine_cb *cb, void (*emit)(cons
 void arcturus_engine_same_probe(int on);
 void arcturus_engine_cb_set_same_probe(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_log_same(arcturus_engine_cb *cb, void (*emit)(const char*));
+/* Set before recording. 0 disables, 1 reuses an exact match, 2 draws and compares.
+ * Results are read on completion. */
+void arcturus_engine_cb_set_same_skip(arcturus_engine_cb *cb, unsigned mode);
+unsigned arcturus_engine_cb_same_hits(arcturus_engine_cb *cb);
+void arcturus_engine_cb_log_same_skip(arcturus_engine_cb *cb, void (*emit)(const char *));
 void arcturus_engine_cb_set_input_probe(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_set_glass(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_log_glass(arcturus_engine_cb *cb, void (*emit)(const char *));

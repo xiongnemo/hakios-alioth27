@@ -4018,6 +4018,10 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
     out->program.fs = F;
     out->program.sameVs = vs->same;
     out->program.sameFs = fs->same;
+    if (vs->same && fs->same) {
+        static std::atomic<uint64_t> next{1};
+        out->program.samePipeline = next.fetch_add(1,std::memory_order_relaxed);
+    }
     if (!vs->varyingSpans.empty() || !fs->varyingSpans.empty()) {
         if (!linkPackedVaryings(*vs, *fs, out->program.vs, out->program.fs, why)) return nullptr;
     } else {

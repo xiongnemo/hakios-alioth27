@@ -33,7 +33,7 @@
 namespace arcturus::engine {
 
 class CommandQueue;
-namespace samemap { struct Job; struct Window; }
+namespace samemap { struct Job; struct Window; struct Cache; }
 class Texture;
 namespace input_probe { struct Sample; }
 
@@ -430,6 +430,9 @@ public:
     // A zero threshold is used only by host tests with short streams.
     void setSameMap(unsigned nth, unsigned window, unsigned threshold = 28000);
     void logSameMap(void (*emit)(const char*)) const;
+    void setSameSkip(unsigned mode, uint64_t budgetNs = 100000);
+    unsigned sameHits() const;
+    void logSameSkip(void (*emit)(const char*)) const;
     void setGlass(uint32_t nth, uint32_t window, bool inputs = false);
     void logGlass(void (*emit)(const char*)) const;
     // The pass log lists programs without adding per-draw idle waits.
@@ -666,6 +669,7 @@ private:
     void sameDraw(const Program&, const RenderPass&, const Draw&, const Bindings&, const Bindings&,
                   bool first, bool direct, bool safe);
     void sameSubmit(size_t words);
+    void skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs);
     std::unique_ptr<Glass> glass_;
     void glassSys();
     void instrumentGlass();
@@ -887,6 +891,8 @@ private:
         Span spans[2][2];
         uint32_t wide[4] = {~0u, ~0u, 0, 0};
         bool solidHead = false;  // direct 3D clear, still in the CCU
+        size_t sameStart = 0, sameIdx = ~size_t(0);
+        bool sameFull = false;
         bool smallTile = false, sameCcu = false, smallReplay = true;
         uint64_t precedingResolve = 0;
         bool coverUnsafe = false, overwrite = false;
@@ -1262,6 +1268,7 @@ private:
     uint32_t id_;
     std::mutex lock_;
     std::shared_ptr<samemap::Window> sameWindows_[2];
+    std::shared_ptr<samemap::Cache> sameCache_;
     uint64_t sameSerial_ = 0;
     struct Tune { double us[2] = {0, 0}; uint32_t runs[2] = {0, 0}; uint32_t passes = 0; };
     std::unordered_map<uint64_t, Tune> tune_;   // (under lock_) preferGmem's, by target

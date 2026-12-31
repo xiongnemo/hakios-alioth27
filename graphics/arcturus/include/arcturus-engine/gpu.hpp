@@ -295,6 +295,12 @@ public:
     uint32_t chipId();
     // how many times the kernel has reset a hung GPU in this run (0 when it cannot say)
     uint64_t faults();
+    // All queues of a connection share one invalidation serial. Poll once
+    // before consulting old keys, even on kernels with exact fence status:
+    // the wait thread may not have observed a recovery yet.
+    uint64_t sameGeneration() const { return sameGeneration_.load(std::memory_order_acquire); }
+    void sameFault() { sameGeneration_.fetch_add(1, std::memory_order_acq_rel); }
+    bool samePoll();
 
     // Once, before the first import. No other client may reinterpret a tagged slot as rows.
     void setScanoutUbwc(bool on) { scanoutUbwc_ = on; }
@@ -377,6 +383,7 @@ private:
     std::mutex queuesLock_;
     std::condition_variable queuesGone_;
     uint32_t queues_ = 0;   // (under queuesLock_) QueueHolds alive
+    std::atomic<uint64_t> sameGeneration_{1}, sameFaults_{0};
     std::atomic<uint64_t> allocated_{0};
     std::mutex poolLock_;
     std::vector<PooledBo> pool_;

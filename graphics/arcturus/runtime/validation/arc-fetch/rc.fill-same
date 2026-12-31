@@ -1,0 +1,4 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+sleep 60
+/hakios/bin/ArcFetch --fill same metal_same_skip=ArcFetch+metal_fb=sysmem:ArcFetch+metal_perfctr=ArcFetch

@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "arcturus-engine/a6xx.hpp"
 #include "arcturus-engine/command.hpp"
@@ -261,6 +262,10 @@ public:
     // Observational only: no change to the mapping, storage or rename policy.
     bool setSamePrivate();
     bool samePrivate() const;
+    // Check mode only. Caller holds the single recorded writer and has
+    // established successful completion of the preceding/current fence.
+    // Copy the entire FDL allocation including UBWC flags and row padding.
+    bool sameSnapshot(std::vector<uint8_t>& out) const;
     void excludeSame() const { buffer_->bo().excludeSame(); }
     // Factory provenance is diagnostic only. No tag can make a BO eligible.
     void maskOrigin(const char* why) { maskOrigin_ = why; }

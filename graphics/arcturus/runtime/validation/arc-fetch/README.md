@@ -784,3 +784,38 @@ Run the host checks with
 `cc -std=c11 -O2 test_xy_fill.c -lm -o /tmp/test_xy_fill && /tmp/test_xy_fill`.
 These verify the input coordinates and pixel accounting. Compiling MSL and
 measuring interpolation and sampler rounding require the target device.
+
+### Reusing an unchanged target (ArcFetch --fill same)
+
+Use `rc.fill-same` and keep `ArcFetch` and `same-skip:` lines. The command
+without a settings argument sets the same three process options. The
+probe selects system memory rendering and verifies UBWC for every private
+shape target. Each target is a standalone 448 by 448 RGBA16F texture with
+one slice, mip and sample. Each draw clears the target, draws a four-vertex
+strip and stores it. A separate GPU blit reads every pixel back for a
+binary16 comparison, including the clear border.
+
+Require `PASS samefill cases=13 pairs=6`. A cold draw must miss. Four
+identical draws and a change to byte 31 between two live constant fields
+must hit. Each remaining trial must miss. The trials change a live
+constant byte, a vertex byte, the clear colour, a function constant,
+the target or the command queue. Other trials insert a clear-only pass,
+a texture blit, a CPU overwrite or a volatile/empty purgeability request.
+The CPU trial uses a shared texture and checks exclusion before and after
+replaceRegion. The three overwrites must also produce an all-zero image
+before the tested draw. Previous submission failure is exercised in the
+host engine tests. This executable never requests a GPU failure.
+
+The timing group warms twenty distinct targets and requires every enabled
+trial to skip twenty shapes. A common 16 by 16 clear-only pass keeps the
+counter interval measurable. Six pairs alternate off/on and on/off.
+Each disabled trial invalidates the old versions, so a separate untimed
+enabled submission redraws the targets before the next hit. Readback and
+pixel checks are also outside the measured commands. The total reports
+the medians of the two times and the six paired off-minus-on savings.
+Check cycles per microsecond on both arms. The geometry and shader here
+are synthetic and the GPU interval excludes CPU key construction.
+
+Check the input bytes, independent pixel reference and hit-count assertions
+with `cc -std=c11 -O2 test_same.c -o /tmp/test_same && /tmp/test_same`.
+The executable still needs a device run for MSL compilation and hit checks.

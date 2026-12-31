@@ -6,6 +6,7 @@
 //
 // SPDX-License-Identifier: MIT
 #include "arcturus-engine/render.hpp"
+#include "arcturus-engine/same_map.hpp"
 
 #include <mutex>
 #include <optional>
@@ -5456,6 +5457,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
         open_ = takePass();
+        if (same_ && same_->mode) {
+            open_->sameStart = stream_.size();
+            open_->sameFull = !seedQuick || !seedNoCcu;
+        }
         if (move.temp) moveMask(*parked_, move);
         open_->pass = pass;
         open_->smallTile = small;
@@ -7216,6 +7221,8 @@ void CommandBuffer::closePass(bool flushCache) {
         m.tail = small ? 7u : deferEnd ? 8u : 1u | (open_->options.tailCcuFlush ? 2u : 0u) |
                                  (open_->options.tailCacheFlush && (flushCache || open_->wroteSsbo) ? 4u : 0u);
     }
+    const size_t beforeTail = stream_.size();
+    const bool sharedEnd = flushCache || needEndCcuFlush_ || !dirtyCcu_.empty();
     if (small) {
         ++counts_.smallTiles;
         dirtyCcu_.clear();
@@ -7245,6 +7252,31 @@ void CommandBuffer::closePass(bool flushCache) {
             dirtyCcu_.clear();
             needEndCcuFlush_ = false;
         }
+    }
+    if (same_ && same_->mode && open_->sameIdx < same_->candidates.size()) {
+        auto& c = same_->candidates[open_->sameIdx];
+        if (!c.why && !open_->gmem && !open_->smallTile && !open_->wroteSsbo && !open_->bufferStores &&
+            !open_->precedingResolve && !open_->goesOn && !open_->missed && open_->draws == 1 && !profileDraws_ &&
+            !(glass_ && glass_->stamps) && !(passClock_ && passClock_->stamps)) {
+            // A static init or a CCU transition can be inherited even by a
+            // later pass with a different target. Only remove the local IB.
+            c.begin = open_->sameStart;
+            c.end = sharedEnd ? beforeTail : stream_.size();
+            c.profile = open_->tuneIdx;
+            if (open_->sameFull) {
+                const auto& w = stream_.words();
+                size_t at = c.begin;
+                c.begin = c.end;
+                while (at < beforeTail && at < open_->sameStart+1024) {
+                    const auto h = pm4::decode(w[at]);
+                    if (h.kind == pm4::Header::kBad || at+1+h.count > beforeTail) break;
+                    if (h.kind == pm4::Header::kRegisters && h.reg == a6xx::REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL) {
+                        c.begin = at; break;
+                    }
+                    at += 1+h.count;
+                }
+            }
+        } else c.why = "route";
     }
     stampEnd(open_->tuneIdx);
     if (small && !flushCache) {

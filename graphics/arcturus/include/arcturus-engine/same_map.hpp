@@ -47,6 +47,8 @@ struct Entry {
     std::shared_ptr<std::atomic<int>> done;
 };
 struct Candidate {
+    size_t begin = 0, end = 0, profile = ~size_t(0);
+    bool omit = false;
     unsigned ordinal = 0;
     uint64_t area = 0;
     const char* why = nullptr;
@@ -63,7 +65,7 @@ struct Candidate {
         state.insert(state.end(), p, p + sizeof v);
     }
 
-    const char* describe(const Program& p, const RenderPass& a, const Draw& d, const Bindings& vs, const Bindings& fs) {
+    const char* describe(const Program& p, const RenderPass& a, const Draw& d, const Bindings& vs, const Bindings& fs, bool fast = false) {
         const auto& t = *a.color0;
         target = t.weak_from_this();
         if (a.level || a.slice || a.depth || a.stencil || a.resolve || p.samples != 1 || t.samples() != 1 ||
@@ -77,6 +79,12 @@ struct Candidate {
         if (!p.sameVs || !p.sameFs || !p.sameVs->known || !p.sameFs->known ||
             p.sameVs->key.empty() || p.sameFs->key.empty()) return "plan";
 
+        if (fast) {
+            if (!p.samePipeline || p.ssboWrites || d.vertexCount > 16 || p.vs.numInputs > 16 ||
+                p.sameVs->narrow.size() + p.sameFs->narrow.size() > 32) return "limit";
+            state.reserve(2048);
+            field(p.samePipeline);
+        }
         field(t.width()); field(t.height()); field(t.format()); field(t.compressed());
         field(a.load); field(a.store); field(a.clearColor);
         for (auto& aux : a.more) {
@@ -86,13 +94,14 @@ struct Candidate {
             if (aux.load == LoadAction::kClear || aux.level || aux.slice || aux.texture->samples() != 1 ||
                 aux.texture->buffer()->bo().handle() == t.buffer()->bo().handle() ||
                 aux.texture->surface() || aux.texture->buffer()->bo().host()) return "aux";
+            if (fast) { field(aux.texture->width()); field(aux.texture->height()); }
             field(aux.load); field(aux.store); field(aux.texture->format()); field(aux.texture->compressed());
         }
         field(d.primitive); field(d.cullMode); field(d.winding); field(d.depthClipMode);
         field(d.vertexCount); field(d.viewport); field(d.scissor); field(d.blendColor);
         field(p.blend.enabled); field(p.blend.rgbOp); field(p.blend.alphaOp);
         field(p.blend.srcRgb); field(p.blend.dstRgb); field(p.blend.srcAlpha); field(p.blend.dstAlpha);
-        field(p.blend.writeMask); field(p.link); field(p.vertexDescriptor.floatInputs);
+        field(p.blend.writeMask); if (!fast) field(p.link); field(p.vertexDescriptor.floatInputs);
         count = d.vertexCount;
         if (d.indexBuffer) {
             if (d.indexType > 1) return "index";
@@ -108,14 +117,14 @@ struct Candidate {
             if (k.numSsbos || k.numIbos || k.numSamp || k.numTextureSlots) return "resource";
             // A stale binding that neither stage references has no effect.
             // Reject every stage with an actual texture, IBO or sampler.
-            for (auto& x : b.buffers) if (x.buffer) bound.push_back(x.buffer);
+            if (!fast) for (auto& x : b.buffers) if (x.buffer) bound.push_back(x.buffer);
             if (plan.key.size() > 512) return "plan";
             field(uint32_t(plan.key.size()));
             state.insert(state.end(), plan.key.begin(), plan.key.end());
-            for (unsigned narrow = 0; narrow != 2; ++narrow) {
+            for (unsigned narrow = fast ? 1 : 0; narrow != 2; ++narrow) {
                 for (auto& r : narrow ? plan.narrow : plan.wide) {
                     if (r.binding >= b.buffers.size() || !r.size || r.size > Bytes) return "constant";
-                    constants[narrow].push_back({b.buffers[r.binding], (stage ? "fs" : "vs")+std::to_string(r.binding),
+                    constants[narrow].push_back({b.buffers[r.binding], fast ? "" : (stage ? "fs" : "vs")+std::to_string(r.binding),
                                                  r.offset, r.size, 0, !(r.offset & 3)});
                 }
             }
@@ -148,7 +157,7 @@ struct Candidate {
             if (f >= 45 && f <= 53) size = f < 49 ? 1 : 2;
             if (!size || !stride || stride > 4095 || attr.offset > stride || size > stride-attr.offset) return "format";
             field(x); field(slot); field(f); field(stride); field(attr.offset);
-            attrs.push_back({vs.buffers[slot],"vb"+std::to_string(slot),attr.offset,size,stride,f>=28 && f<=31});
+            attrs.push_back({vs.buffers[slot],fast ? "" : "vb"+std::to_string(slot),attr.offset,size,stride,f>=28 && f<=31});
         }
         return nullptr;
     }
@@ -166,6 +175,37 @@ struct Candidate {
         const uint64_t limit = std::min(x.buffer->length(), x.buffer->bo().cpuSize());
         if (x.offset > limit || extra > limit - x.offset || n > limit - x.offset - extra) return nullptr;
         return static_cast<const uint8_t*>(x.buffer->contents()) + x.offset + extra;
+    }
+
+    // Within a single immutable link, the attribute and narrow constant
+    // lengths and their order are fixed. Index type/count and actual stride
+    // are part of the state. No pointer, arena offset or hash as a proxy.
+    bool pack() {
+        auto add = [&](Binding b, uint64_t off, unsigned size) {
+            if (!size || size > 2048 || state.size() > 2048-size) return false;
+            auto p = at(b,off,size);
+            if (!p) return false;
+            state.insert(state.end(),p,p+size);
+            return true;
+        };
+        const auto idx = state.size();
+        if (indexBytes && !add(indices,0,count*indexBytes)) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            int64_t v = int64_t(start)+i;
+            if (indexBytes) {
+                uint32_t raw = 0;
+                std::memcpy(&raw,state.data()+idx+i*indexBytes,indexBytes);
+                if (raw == (indexBytes == 2 ? 65535u : UINT32_MAX)) return false;
+                v = int64_t(raw)+base;
+            }
+            if (v < 0 || v > UINT32_MAX) return false;
+            for (auto& a : attrs) {
+                const uint64_t off = uint64_t(v)*a.stride+a.offset;
+                if (off > UINT32_MAX || !add(a.binding,off,a.size)) return false;
+            }
+        }
+        for (auto& r : constants[1]) if (!add(r.binding,r.offset,r.size)) return false;
+        return state.size() <= 2048;
     }
 
     const char* read(Entry& e, const std::unordered_map<const Bo*,unsigned>& writes) const {
@@ -219,7 +259,34 @@ struct Candidate {
     }
 };
 
+// Only a completed producer on this queue can establish reusable contents.
+// Weak targets never pin the surface or extend a pool lease.
+struct Saved {
+    uint64_t id = 0, epoch = 0, generation = 0;
+    std::weak_ptr<const Texture> target;
+    std::shared_ptr<std::atomic<int>> done;
+    BytesOf key;
+};
+struct Cache {
+    Saved rows[64];
+    unsigned next = 0;
+    static inline std::atomic<unsigned> active{0};
+    ~Cache() { --active; }
+};
+struct Check {
+    std::shared_ptr<const Texture> texture;
+    uint64_t epoch, generation;
+    BytesOf raw;
+};
+struct Stats {
+    unsigned seen = 0, hit = 0, invalid[6]{}, busy = 0, equal = 0, differ = 0;
+    uint64_t pixels = 0, ns = 0;
+};
 struct Job {
+    unsigned mode = 0;
+    uint64_t budget = 0;
+    Stats stats{};
+    std::vector<Check> checks;
     unsigned nth = 0, win = 0, threshold = 0;
     bool append = false, overflow = false;
     std::vector<Candidate> candidates;
