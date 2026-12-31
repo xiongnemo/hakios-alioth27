@@ -66,6 +66,12 @@ static void checkFixed(void)
             assert(t.tag == ++tag && t.tag + 128 <= 255);
             assert(t.index == (round%2 ? 3-step/2 : step/2));
             assert(t.draw == (round+step)%2 && target < FixedMax);
+            for (unsigned g = 0; g < 2; ++g) {
+                assert(!fixedExpectedClears(0, g, 448*448, t));
+                assert(!fixedExpectedClears(1, g, 65535, t));
+                assert(fixedExpectedClears(1, g, 65536, t) == (g && t.draw ? 0 : target+1));
+                assert(fixedExpectedClears(1, g, 256*320, t) == (g && t.draw ? 0 : target+1));
+            }
             mask |= 1u << (t.index*2+t.draw);
             total += target+1;
             for (unsigned i = 0; i <= target; ++i) {

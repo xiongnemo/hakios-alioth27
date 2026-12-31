@@ -3,6 +3,16 @@
 #include "fixed_reference.h"
 #include "../../gmem_heavy.h"
 
+@protocol FixedClearCount
+- (NSUInteger)arcturusSmallClears;
+@end
+
+// One configuration per process. Leave the original inherited runs alone.
+static struct {
+    BOOL enabled, check, gmem;
+    unsigned batches, hits;
+} fixedSmall;
+
 // The per-process probe exposes the layout. Only arcturusSplitTrial:
 // changes routing, and this benchmark never calls that selector.
 static BOOL fixedArgs(char *args, size_t cap, const char *variant)
@@ -11,12 +21,40 @@ static BOOL fixedArgs(char *args, size_t cap, const char *variant)
     size_t f, c;
     if (!hm_device_option(args, "metal_fb", &fb, &f) ||
         !hm_device_option(args, "metal_small_clear", &clear, &c)) return NO;
+    const BOOL sysmem = f == strlen("sysmem:ArcFetch") && !memcmp(fb, "sysmem:ArcFetch", f);
+    fixedSmall.gmem = f == strlen("gmem:ArcFetch") && !memcmp(fb, "gmem:ArcFetch", f);
+    fixedSmall.enabled = (c == 1 && *clear == '1') || (c == strlen("ArcFetch") && !memcmp(clear, "ArcFetch", c));
+    fixedSmall.check = (sysmem || fixedSmall.gmem) && (fixedSmall.enabled || (c == 1 && *clear == '0'));
     if (!hm_split_probe_tiles(0x06050002u, "ArcFetch", args)) {
         if (strlcat(args, " metal_gmem_split=ArcFetch", cap) >= cap ||
             !hm_split_probe_tiles(0x06050002u, "ArcFetch", args)) return NO;
     }
     report("fixed config v=%s requested_fb=%.*s requested_small_clear=%.*s", variant,
            fb ? (int)f : 7, fb ? fb : "inherit", clear ? (int)c : 7, clear ? clear : "inherit");
+    return YES;
+}
+
+static BOOL fixedCheckClears(id<MTLCommandBuffer> cb, unsigned pixels, struct fixedTrial trial, const char *label)
+{
+    if (!fixedSmall.check && !fixedSmall.enabled) return YES;
+    if (![cb respondsToSelector:@selector(arcturusSmallClears)]) {
+        report("FAIL fixed missing arcturusSmallClears");
+        return NO;
+    }
+    if (!fixedSmall.check) return YES;
+    if (![cb respondsToSelector:@selector(arcturusMergeForcedGMEM)] ||
+        [(id<MergeCount>)cb arcturusMergeForcedGMEM] != fixedSmall.gmem) {
+        report("FAIL fixed route %s wanted_gmem=%d tag=%u", label, fixedSmall.gmem, trial.tag);
+        return NO;
+    }
+    const unsigned want = fixedExpectedClears(fixedSmall.enabled, fixedSmall.gmem, pixels, trial);
+    const NSUInteger got = [(id<FixedClearCount>)cb arcturusSmallClears];
+    if (got != want) {
+        report("FAIL fixed clears %s draw=%u tag=%u got=%lu want=%u", label, trial.draw, trial.tag, (unsigned long)got, want);
+        return NO;
+    }
+    ++fixedSmall.batches;
+    fixedSmall.hits += (unsigned)got;
     return YES;
 }
 
@@ -126,6 +164,7 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
                 report("FAIL fixed pass count %s n=%u tag=%u", label, n, trial.tag);
                 return NO;
             }
+            if (!fixedCheckClears(cb, w*h, trial, label)) return NO;
             NSString *perf = [(id)cb respondsToSelector:@selector(arcturusPerf)] ? [(id<FillPerf>)cb arcturusPerf] : nil;
             struct glassTime sample;
             if (!glassReadTime(perf.UTF8String, &sample)) {
@@ -191,6 +230,7 @@ static int runFixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
             }
         }
     }
+    if (fixedSmall.check) report("small-clears checked=%u hits=%u", fixedSmall.batches, fixedSmall.hits);
     report("PASS done fill v=%s", variant);
     return 0;
 }

@@ -27,6 +27,12 @@ static inline struct fixedTrial fixedTrialAt(unsigned round, unsigned step)
                                1 + round*2*FixedCounts + step};
 }
 
+// A clear-only pass stays in sysmem. A GMEM draw clears its tile instead.
+static inline unsigned fixedExpectedClears(unsigned enabled, unsigned gmem, unsigned pixels, struct fixedTrial t)
+{
+    return enabled && pixels >= 65536 && (!t.draw || !gmem) ? fixedCounts[t.index] : 0;
+}
+
 // R=B, so both BGRA and RGBA must match. The central quad covers 1/4 of
 // the pixels. Unique colour per target and trial even on the quad itself.
 static inline void fixedColourScale(unsigned target, unsigned tag, unsigned centre, float scale, float out[4])

@@ -462,11 +462,21 @@ from that file. Leave per-draw profiling and other counter users off.
 
 `--fill fixed` measures shared then private BGRA8 targets at 64×64,
 192×192, 448×448 and 256×320. `--fill fixed16` measures only the two
-larger private targets in RGBA16Float. Use the separate `rc.fill-fixed16`
-for sysmem and GMEM A/B runs with a plug-in supporting `metal_small_clear`.
-With either mode, pass a plus-separated argument or set `ARC_ARGS` before
-launch. Each process reports the requested options. Check the engine log
-for the actual route and switch hits.
+larger private targets in RGBA16Float. Use `rc.fill-fixed16` for sysmem
+off/on then GMEM on/off, or `rc.fill-fixed-ab` for BGRA8 sysmem off/on.
+Both A/B jobs use `metal_sync_prog=1024` throughout to match backboardd.
+Pass a plus-separated argument or set `ARC_ARGS` before launch.
+
+With an explicit `metal_small_clear=0` or `1` and a forced route, each
+completed sample including warm-up must report the requested GMEM policy
+and the expected count from `arcturusSmallClears`. A missing selector
+fails the comparison. Off requires zero. On requires one hit per target
+of at least 65536 pixels, except GMEM draws which require zero. This covers
+the clear at the head of a sysmem draw and a standalone clear on either
+route. Check `small-clears checked=...` before PASS. For fixed16 expect
+112 batches and 0 / 2100 / 1050 / 0 hits in job order. For fixed expect
+448 batches and 0 / 4200 hits. The original `rc.fill-fixed` leaves the
+switch inherited and does not require the new selector.
 
 Each sample records N independent targets in one command buffer.
 `draw=0` measures Clear + Store. This standalone clear uses
