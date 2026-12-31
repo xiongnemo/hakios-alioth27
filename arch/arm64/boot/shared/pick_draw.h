@@ -91,7 +91,7 @@ pick_words(unsigned y, const struct pick_text *t, unsigned count, unsigned gap, 
 	PICK_BLT(pick_canvas, PICK_CARD_X, y, PICK_CARD_W, h);
 }
 
-/* FIRST: the words that never change too. SECONDS of WHOLE left before Android. */
+/* FIRST: the words that never change too. SECONDS of WHOLE left before Android; more than WHOLE: no countdown is shown. */
 static void
 pick_draw(unsigned selected, unsigned seconds, unsigned whole, int first)
 {
@@ -100,14 +100,15 @@ pick_draw(unsigned selected, unsigned seconds, unsigned whole, int first)
 	static const struct pick_text digits[] = { PICK_TEXT_DIGIT0, PICK_TEXT_DIGIT1, PICK_TEXT_DIGIT2, PICK_TEXT_DIGIT3,
 		PICK_TEXT_DIGIT4, PICK_TEXT_DIGIT5, PICK_TEXT_DIGIT6 };
 	const struct pick_text left[] = { digits[seconds > 6 ? 6 : seconds], PICK_TEXT_LEFT };
-	const unsigned lit = whole ? PICK_CARD_W * (seconds > whole ? whole : seconds) / whole : 0;
+	const int counting = seconds <= whole;
+	const unsigned lit = whole && counting ? PICK_CARD_W * seconds / whole : 0;
 	if (first) {
 		pick_words(560, &title, 1, 0, 0xa0a0a4);
 		pick_words(PICK_CARD_Y + 3 * PICK_CARD_STEP + 60, &keys, 1, 0, 0x86868a);
 	}
 	for (unsigned i = 0; i < 3; i++) pick_card(i, cards[i], i == selected);
-	pick_words(PICK_CARD_Y + 3 * PICK_CARD_STEP + 180, left, 2, 16, 0x86868a);
+	pick_words(PICK_CARD_Y + 3 * PICK_CARD_STEP + 180, left, 2, 16, counting ? 0x86868a : 0);
 	for (unsigned y = 0; y < 8; y++)
-		for (unsigned x = 0; x < PICK_CARD_W; x++) pick_canvas[y * PICK_CARD_W + x] = x < lit ? 0x2f6f9f : 0x141416;
+		for (unsigned x = 0; x < PICK_CARD_W; x++) pick_canvas[y * PICK_CARD_W + x] = x < lit ? 0x2f6f9f : counting ? 0x141416 : 0;
 	PICK_BLT(pick_canvas, PICK_CARD_X, PICK_CARD_Y + 3 * PICK_CARD_STEP + 270, PICK_CARD_W, 8);
 }

@@ -157,8 +157,9 @@ port), stock firmware under QEMU.
 
 Use `build-pick.sh DIR` and `mkpick.py --help` for local builds. Keep both
 outputs private. The picker reads the existing 16.5 bundle at its original
-offset. Volume moves the highlight, Power confirms, six seconds of inactivity
-select Android. The return path is a cold reset. A normal boot must still
+offset. Volume moves the highlight, Power confirms. With no key at all
+the menu selects Android after six seconds. A volume key ends that countdown,
+and the menu then waits a minute. The return path is a cold reset. A normal boot must still
 select Android. **Use the v1 menu `boot.img` with `fastboot boot` only.**
 Installing that image as the normal boot path can cause a reset loop.
 

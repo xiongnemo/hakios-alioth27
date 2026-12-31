@@ -111,6 +111,7 @@ show(unsigned selected, unsigned seconds)
 	}
 	print("   Volume: move   Power: start\n");
 	char line[64];
+	if (seconds > PICK_TICKS / 20) return;
 	format_into(line, sizeof(line), "   Android in %u s\n", seconds);
 	print(line);
 }
@@ -129,7 +130,7 @@ choose(void)
 	/* Discard queued keys from fastboot entry. */
 	for (unsigned i = 0; i < 16 && !EFI_ERROR(in->read(in, &key)); i++) {}
 	for (;;) {
-		if (menu.remaining % 20 == 0) show(menu.selected, menu.remaining / 20);
+		if (menu.remaining == PICK_STAY || (menu.remaining <= PICK_TICKS && menu.remaining % 20 == 0)) show(menu.selected, menu.remaining / 20);
 		BS->stall(50000);
 		key = (struct menu_key){ 0, 0 };
 		int pressed = !EFI_ERROR(in->read(in, &key));

@@ -93,11 +93,19 @@ drawing(void)
 			CHECK(lit == PICK_CARD_W * left / 6);
 		}
 	}
+	/* the countdown ended by a key: no number, no bar */
+	memset(panel, 0xff, sizeof(panel));
+	pick_draw(PICK_27, PICK_STAY / 20, 6, 1);
+	for (unsigned y = PICK_CARD_Y + 3 * PICK_CARD_STEP + 180; y < PICK_CARD_Y + 3 * PICK_CARD_STEP + 278; y++) {
+		unsigned seen = 0;
+		for (unsigned x = PICK_CARD_X; x < PICK_CARD_X + PICK_CARD_W; x++) seen += panel[y * 1080 + x] != 0 && panel[y * 1080 + x] != 0xffffffff;
+		CHECK(!seen);
+	}
 	/* a word larger than its room is left out whole */
 	uint32_t small[4 * 4] = { 0 };
 	pick_write(small, 4, 16, 0, 0, all[0], 0xffffff);
 	for (unsigned i = 0; i < 16; i++) CHECK(!small[i]);
-	CHECK(blts == 3 * 7 * 7 && !outside);
+	CHECK(blts == (3 * 7 + 1) * 7 && !outside);
 }
 
 static efi_status
@@ -476,9 +484,14 @@ main(int argc, char **argv)
 	CHECK(pick_step(&m, 1, 0, 0) == PICK_16);
 	CHECK(pick_step(&m, 1, 1, 0) == -1 && m.selected == PICK_ANDROID);
 	CHECK(pick_step(&m, 1, 2, 0) == -1 && m.selected == PICK_16);
+	/* a key has been pressed: the menu waits a minute, not 6 s */
 	int early = 0;
+	for (unsigned i = 1; i < PICK_STAY; i++) early |= pick_step(&m, 0, 0, 0) != -1;
+	CHECK(!early && pick_step(&m, 0, 0, 0) == PICK_ANDROID && PICK_ERROR_SECONDS == 6 && PICK_STAY == 1200);
+	/* nobody there: 6 s */
+	m = (struct pick_menu){ PICK_ANDROID, PICK_TICKS };
 	for (unsigned i = 1; i < PICK_TICKS; i++) early |= pick_step(&m, 0, 0, 0) != -1;
-	CHECK(!early && pick_step(&m, 0, 0, 0) == PICK_ANDROID && PICK_ERROR_SECONDS == 6);
+	CHECK(!early && pick_step(&m, 0, 0, 0) == PICK_ANDROID && PICK_TICKS == 120);
 	CHECK(pick_disk() == NULL);
 	drawing();
 	maps();

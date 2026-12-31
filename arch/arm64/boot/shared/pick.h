@@ -1,7 +1,9 @@
 /* K40 RAM picker. Keep the formats exact: no USB stanza, duplicate kernel,
  * extra staging address, or accidental fall-through into a recovery menu. */
 enum { PICK_16, PICK_27, PICK_ANDROID, PICK_COUNT };
-enum { PICK_TICKS = 6 * 20 };
+/* Android after 6 s with nobody there. A volume key ends that countdown: somebody is choosing, and the menu stays. Left alone
+ * for a minute it counts down again, so that a key pressed in a pocket does not keep the screen lit. */
+enum { PICK_TICKS = 6 * 20, PICK_STAY = 60 * 20 };
 struct pick_menu {
 	unsigned selected, remaining;
 };
@@ -11,7 +13,7 @@ pick_step(struct pick_menu *menu, int key, unsigned scan, unsigned unicode)
 {
 	if (key && (scan == 1 || scan == 2)) {
 		menu->selected = (menu->selected + (scan == 1 ? PICK_COUNT - 1 : 1)) % PICK_COUNT;
-		menu->remaining = PICK_TICKS;
+		menu->remaining = PICK_STAY;
 	} else if (key && (unicode == 13 || !unicode)) {
 		/* K40 ConIn has two navigation keys and a non-printing Power
 		 * key. Some firmwares translate Power to Enter. */
