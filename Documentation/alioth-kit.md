@@ -54,7 +54,7 @@ Start with the same phone in Android. On Windows double-click `start.bat` in the
 
 The phone switches to fastboot. The computer starts a temporary loader and transfers the system image, then the kernel. **Keep the cable in during transfer.** This can take several minutes. Allow another minute or two for the lock screen. No step calls for flashing, erasing or formatting a partition. If you see such a request, stop.
 
-Open Settings and try scrolling. Apps can pause while shaders compile on first use. A 120 Hz panel does not guarantee 120 frames per second. Switching apps can still drop frames. The camera is off by default. In separate camera tests, 1× stills could be cropped a second time. Cellular service and app installation are unavailable. The speakers are deliberately quiet (amplifier limit −30 dB). Use Android for calls and anything you need to keep.
+Open Settings and try scrolling. Apps can pause while shaders compile on first use. A 120 Hz panel does not guarantee 120 frames per second. Switching apps can still drop frames. The camera is off by default. It is still being tested. Cellular service and app installation are unavailable. The speakers play at the 16.5 port's level, below Android's. If they are very quiet, the kit did not find the phone's own speaker calibration. Use Android for calls and anything you need to keep.
 
 Hold the power key until the phone restarts into Android. To try again with the same setup, repeat only the start step.
 

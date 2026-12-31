@@ -40,11 +40,11 @@ side_siri=0
 wifi=1
 bt=2
 
-# the audio DSP and the speakers, no louder than -30 dB so far; the microphones and the motor off
+# the audio DSP and the speakers (12 dB under full scale at the loudest, 30 without the phone's own
+# calibration files); the microphones and the motor off
 adsp=1
 battmgr=0
 sound=4
-sound_below=240
 
 # accelerometer, gyroscope and light, through the sensor DSP
 sensors=1

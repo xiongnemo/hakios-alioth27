@@ -90,9 +90,9 @@ changes on reboot. The table also covers separate development tests, including p
 | CPU and thermal control | Works | Logs · CPU clusters reached 2,419 and 2,841 MHz. The phone reduces clocks as it warms up. |
 | Wi-Fi | Works | Owner and logs · Joined a network, transferred data on both bands and browsed in Safari. |
 | Bluetooth | Partly | Owner · Paired and connected with another phone. Headphones and other accessories are untested. |
-| Audio output | Partly | Owner and logs · Both speakers play system sounds. The [daily preset](arch/arm64/configs/alioth_defconfig) caps the amplifiers at −30 dB relative to full scale (`sound_below=240`). Room sound levels were not measured. |
+| Audio output | Partly | Owner and logs · Both speakers play system sounds. The amplifiers stop at −12 dB relative to full scale, or at −30 dB without the phone's own calibration files. Room sound levels were not measured. |
 | Microphone input | Not tested | Logs · The codec delivered digital test zeros. No recording from a real microphone was verified. |
-| Rear camera | Partly | Logs · The main IMX582 gives a live preview. Photos taken at 1× and at a 2× crop reached Photos. Camera is off in the kit. In camera tests, stills default to 4224 × 2376 (16:9). Known issue in this build: a 1× photo can be cropped a second time and look like the 2× preview. The 4:3 mode is experimental. |
+| Rear camera | Partly | Logs · The main IMX582 gives a live preview. Photos taken at 1× and at a 2× crop reached Photos. Camera is off in the kit. In camera tests, stills default to 4224 × 2376 (16:9). The 4:3 mode is experimental. |
 | Other cameras and video | Not tested | Logs · Only the main rear camera is driven. No video recording result yet. |
 | Flashlight | Works | Owner and logs · On, off and brightness changes from Control Center. |
 | NFC | Partly | Owner and logs · The test reader repeatedly read a contactless card. Core NFC and payments are unverified. |
