@@ -4704,8 +4704,10 @@ hm_same_mode(uint32_t chip, const char *name, const char *args)
 {
 	const char *value = NULL;
 	size_t len = 0;
-	if (chip != 0x06050002u || !name || (strcmp(name, "backboardd") && strcmp(name, "ArcFetch")) ||
-	    !hm_device_option(args, "metal_same_skip", &value, &len) || !value) return 0;
+	if (chip != 0x06050002u || !name || (strcmp(name, "backboardd") && strcmp(name, "ArcFetch"))) return 0;
+	/* On by itself in the window server since 2027-01-01, metal_same_skip=0 leaves it out. */
+	if (!hm_device_option(args, "metal_same_skip", &value, &len)) return !strcmp(name, "backboardd");
+	if (!value) return 0;
 	if (len == strlen(name) && !memcmp(value, name, len)) return 1;
 	if (!strcmp(name, "backboardd") && len == sizeof("check:backboardd") - 1 && !memcmp(value, "check:backboardd", len)) return 2;
 	return 0;
@@ -4863,7 +4865,7 @@ hm_device_policy(uint32_t chip)
 		const bool counted = hm_vendor_way(chip, name, args, mine, "metal_mrt_count");
 		if (counted) arcturus_engine_set_mrt_count(1);
 		if (hm_vendor_way(chip, name, args, mine, "metal_tile_quiet")) arcturus_engine_set_tile_quiet(1);
-		hm_clear_around = hm_device_process(name) && hm_a650_way(chip, name, args, mine, "metal_clear_around", false);
+		hm_clear_around = hm_device_process(name) && hm_a650_way(chip, name, args, mine, "metal_clear_around", !strcmp(name, "backboardd"));
 		if (hm_clear_around) hm_print("clear-around: A650 direct clear at submit enabled\n");
 		hm_small_tile = hm_device_process(name) && hm_a650_way(chip, name, args, mine, "metal_small_tile", false);
 		if (hm_small_tile) {

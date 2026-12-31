@@ -1111,8 +1111,8 @@ per-pixel seam checks on shared and compressed textures. See the
 
 ### Clearing the border of an opaque quad
 
-On A650, `metal_clear_around=NAME` opts one process in, `=1` opts all in.
-The default is off. A direct Clear + Store (including the selected
+On A650 this is on for the window server. `metal_clear_around=0` turns it off,
+`metal_clear_around=NAME` opts one process in, `=1` opts all in. A direct Clear + Store (including the selected
 direct arm of a dual recording) may clear up to four rectangles if the
 first draw overwrites at least 30% of the target. Only single-sample
 RGBA8/BGRA8 unorm and RGBA16Float colour 0 at level and slice zero
