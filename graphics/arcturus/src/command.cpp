@@ -959,16 +959,33 @@ void CommandBuffer::setSameSkip(unsigned mode, uint64_t budgetNs) {
         return;
     }
     if (same_) return;
-    const auto start = queue_.gpu().transport().nowNs();
+    samemap::Stats init{};
+    samemap::Meter timer{queue_.gpu().transport(), init};
     same_ = std::make_shared<samemap::Job>();
     same_->mode = mode;
     same_->budget = budgetNs;
     same_->candidates.reserve(32);
-    same_->writes.reserve(64);
-    same_->stats.ns = queue_.gpu().transport().nowNs()-start;
+    timer.end(true);
+    same_->stats = init;
 }
 unsigned CommandBuffer::sameHits() const {
     return same_ && same_->mode ? same_->stats.hit : 0;
+}
+
+bool CommandBuffer::sameStats(uint64_t out[15]) const {
+    if (!out || !same_ || !same_->mode) return false;
+    const auto& s = same_->stats;
+    for (unsigned i=0; i<6; ++i) out[i] = s.invalid[i];
+    out[6] = s.budgetOnly;
+    out[7] = s.ns;
+    out[8] = s.wall;
+    out[9] = s.busy;
+    out[10] = s.record;
+    out[11] = s.pack;
+    out[12] = s.lookup;
+    out[13] = !s.fallback;
+    out[14] = s.seen;
+    return true;
 }
 
 // IB entries name runs in the *original* packed stream. Never move a
@@ -981,22 +998,37 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
     if (!s.seen) return;
     auto& gpu = queue_.gpu();
     auto& clock = gpu.transport();
-    const auto start = clock.nowNs();
+    Meter meter{clock,s};
     const bool check = j.mode == 2;
-    auto over = [&] { return !check && s.ns + clock.nowNs()-start >= j.budget; };
+    auto over = [&](uint64_t n) { return !check && s.ns + n >= j.budget; };
     auto& pool = queue_.sameCache_;
-    if (!pool && !over()) {
+    // Reuse the already deduplicated writer list. A hash eviction may
+    // leave several entries for a BO, so count those as well as repeated
+    // writes in a single entry. Never time each render/blit writer.
+    if (uses_.size() > 2048) j.overflow = true;
+    else for (const auto& use : uses_) {
+        if (!use.write) continue;
+        j.write(use.bo);
+        if (use.repeated) j.write(use.bo);
+        if (j.overflow) break;
+    }
+    const bool allowed = !glass_ && !passClock_ && !j.append && !j.overflow &&
+        runs.size()+j.candidates.size() <= Gpu::kMaxSubmitCmds;
+    const bool expired = over(0);
+    if (allowed && !expired && !pool) {
         // At most 4 * 64 * 2048 bytes of cached packed keys per process.
         if (Cache::active.fetch_add(1) < 4) pool = std::make_shared<Cache>();
         else --Cache::active;
     }
-    const bool feasible = !glass_ && !passClock_ && pool && !j.append && !j.overflow && !over() &&
-        runs.size()+j.candidates.size() <= Gpu::kMaxSubmitCmds && gpu.samePoll();
-    j.done = std::make_shared<std::atomic<int>>(0);
+    const bool feasible = allowed && !expired && pool && gpu.samePoll();
+    if (feasible) j.done = std::make_shared<std::atomic<int>>(0);
     const auto generation = gpu.sameGeneration();
     size_t previous = 0;
+    bool exhausted = expired && allowed;
     for (auto& c : j.candidates) {
-        if (!feasible || over()) { ++s.invalid[5]; continue; }
+        if (!feasible || exhausted) { s.refuse(exhausted); continue; }
+        const auto begin = meter.used();
+        if (over(begin)) { s.refuse(true); exhausted = true; continue; }
         if (c.why || c.begin < previous || c.end <= c.begin || c.end > stream_.size()) {
             ++s.invalid[0]; continue;
         }
@@ -1007,9 +1039,11 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
         // One target, one write. Includes unsubmitted writers on any
         // queue. Device epochs also advance on blits, compute, CPU writes
         // and jobs that never enrolled in this optimisation.
-        const auto it = j.writes.find(&bo);
-        if (it==j.writes.end() || it->second!=1) { ++s.invalid[3]; continue; }
+        if (j.writerCount(&bo)!=1) { ++s.invalid[3]; continue; }
+        const auto packStart = meter.used();
         if (!c.pack()) { ++s.invalid[1]; continue; }
+        const auto packed = meter.used();
+        s.pack += packed-packStart;
         const uint64_t epoch = bo.sameEpoch(), id = bo.instance();
         Saved* row = nullptr;
         for (auto& r : pool->rows) if (r.id == id) { row = &r; break; }
@@ -1043,6 +1077,9 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
         // It is reusable only after successful completion, never just on
         // command recording. Failed submissions poison the device epoch.
         *row = {id,epoch+1,generation,c.target,j.done,std::move(c.state)};
+        const auto end = meter.used();
+        s.lookup += (packStart-begin)+(end-packed);
+        exhausted = over(end);
     }
     if (!check && s.hit) {
         std::vector<std::pair<uint32_t,uint32_t>> kept;
@@ -1056,7 +1093,10 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
             }
             if (pos < end) kept.emplace_back(4*pos,end-pos);
         }
-        if (kept.empty() || over() || generation != gpu.sameGeneration()) {
+        // Budget limits new proofs. Finish splicing the bounded prefix
+        // even if the last successful proof exhausted the budget. Only a
+        // safety veto can take away an already proven omission.
+        if (kept.empty() || generation != gpu.sameGeneration()) {
             s.invalid[5] += s.hit;
             s.hit = 0;
             s.pixels = 0;
@@ -1066,7 +1106,7 @@ void CommandBuffer::skipSubmit(std::vector<std::pair<uint32_t,uint32_t>>& runs) 
                 if (c.omit && c.profile < profiled_.size()) profiled_[c.profile].tuneKey = 0;
         }
     }
-    s.ns += clock.nowNs()-start;
+    meter.end();
 }
 
 void CommandBuffer::logSameSkip(void (*emit)(const char*)) const {
@@ -1111,15 +1151,7 @@ void CommandBuffer::setSameMap(unsigned nth, unsigned window, unsigned threshold
 
 void CommandBuffer::sameWrite(const Bo* bo) {
     auto& j = *same_;
-    if (!j.mode) { ++j.writes[bo]; return; }
-    if (j.overflow || j.writes.size() >= 128 || (j.mode == 1 && j.stats.ns >= j.budget)) {
-        j.overflow = true;
-        return;
-    }
-    auto& timer = queue_.gpu().transport();
-    const auto now = timer.nowNs();
-    ++j.writes[bo];
-    j.stats.ns += timer.nowNs()-now;
+    if (!j.mode) ++j.writes[bo]; // same_probe only, skip uses the submit list
 }
 
 void CommandBuffer::sameAppend(CommandBuffer& other) {
@@ -1137,13 +1169,14 @@ void CommandBuffer::sameDraw(const Program& p, const RenderPass& a, const Draw& 
             return;
         }
         ++s.seen;
-        if (j.candidates.size() >= 32 || (j.mode == 1 && s.ns >= j.budget)) { ++s.invalid[5]; return; }
-        const auto start = queue_.gpu().transport().nowNs();
+        if (j.candidates.size() >= 32) { s.refuse(false); return; }
+        if (j.mode == 1 && s.ns >= j.budget) { s.refuse(true); return; }
+        samemap::Meter timer{queue_.gpu().transport(), s};
         open_->sameIdx = j.candidates.size();
         auto& c = j.candidates.emplace_back();
         c.area = uint64_t(a.color0->width()) * a.color0->height();
         c.why = !ordered || !safe ? "state" : c.describe(p,a,d,vs,fs,true);
-        s.ns += queue_.gpu().transport().nowNs()-start;
+        timer.end(true);
         return;
     }
     if (!first) {
@@ -2098,7 +2131,7 @@ void CommandBuffer::finish(Status s, bool recycle) {
     if (s != kCompleted) queue_.gpu().sameFault();
     if (same_ && same_->mode == 2 && s == kCompleted) {
         auto& g = queue_.gpu();
-        const auto begin = g.transport().nowNs();
+        samemap::Meter timer{g.transport(), same_->stats};
         for (auto& v : same_->checks) {
             samemap::BytesOf now;
             if (g.sameGeneration() != v.generation || v.texture->buffer()->bo().sameEpoch()!=v.epoch ||
@@ -2107,7 +2140,7 @@ void CommandBuffer::finish(Status s, bool recycle) {
             else { ++same_->stats.differ; g.sameFault(); }
         }
         same_->checks.clear();
-        same_->stats.ns += g.transport().nowNs()-begin;
+        timer.end();
     }
     if (same_ && same_->done) same_->done->store(s == kCompleted ? 1 : -1);
     if (recycle) dropWriters();

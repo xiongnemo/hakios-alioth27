@@ -2035,6 +2035,9 @@ unsigned arcturus_engine_cb_same_hits(arcturus_engine_cb* cb) {
     // Completion may run on the recorder. Do not drain its own pending jobs.
     return cb && cb->cb->status() == CommandBuffer::kCompleted ? cb->cb->sameHits() : 0;
 }
+int arcturus_engine_cb_same_stats(arcturus_engine_cb* cb, uint64_t out[15]) {
+    return cb && cb->cb->status() == CommandBuffer::kCompleted && cb->cb->sameStats(out);
+}
 void arcturus_engine_cb_log_same_skip(arcturus_engine_cb* cb, void (*emit)(const char*)) {
     if (cb && emit) cb->cb->logSameSkip(emit);
 }

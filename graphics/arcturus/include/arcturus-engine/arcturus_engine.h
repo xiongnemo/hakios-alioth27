@@ -894,6 +894,9 @@ void arcturus_engine_cb_log_same(arcturus_engine_cb *cb, void (*emit)(const char
  * Results are read on completion. */
 void arcturus_engine_cb_set_same_skip(arcturus_engine_cb *cb, unsigned mode);
 unsigned arcturus_engine_cb_same_hits(arcturus_engine_cb *cb);
+/* Completed ArcFetch trial: six refusals, budget subset, CPU and wall ns, busy,
+ * record/pack/lookup ns, thread clock available, number of passes seen. */
+int arcturus_engine_cb_same_stats(arcturus_engine_cb *cb, uint64_t out[15]);
 void arcturus_engine_cb_log_same_skip(arcturus_engine_cb *cb, void (*emit)(const char *));
 void arcturus_engine_cb_set_input_probe(arcturus_engine_cb *cb, unsigned nth, unsigned window);
 void arcturus_engine_cb_set_glass(arcturus_engine_cb *cb, unsigned nth, unsigned window);

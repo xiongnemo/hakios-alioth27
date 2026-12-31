@@ -10011,6 +10011,10 @@ hm_touch_lat_on(void)
 	arcturus_engine_cb_set_same_skip(_cb, enabled ? 1 : 0);
 	return YES;
 }
+- (BOOL)arcturusSameStats:(uint64_t *)out
+{
+	return hm_same_arc && arcturus_engine_cb_same_stats(_cb, out);
+}
 - (unsigned)arcturusSameHits
 {
 	return hm_same_arc ? arcturus_engine_cb_same_hits(_cb) : 0;

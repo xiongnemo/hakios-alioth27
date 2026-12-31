@@ -23,6 +23,32 @@ static inline int sameAccept(unsigned actual, unsigned expected, unsigned bad)
     return actual == expected && !bad;
 }
 
+// The first six counters are the per-submission invalid counts. Budget
+// is the subset of the sixth attributable only to running out of time.
+enum { SameBudget = 6, SameCPUTime, SameWallTime, SameBusy, SameRecord, SamePack,
+       SameLookup, SameClock, SameSeen, SameStatCount, SameRetryLimit = 3 };
+enum sameDecision { SameReject, SameAccept, SameRetry };
+
+static inline enum sameDecision sameDecide(const uint64_t *s, unsigned targets, unsigned hits,
+                                           unsigned expected, unsigned bad, unsigned retries)
+{
+    if (!s || bad || hits > expected || expected > targets || s[SameSeen] != targets ||
+        s[SameClock] > 1 || s[SameBusy] > s[3] || s[SameBudget] != s[5]) return SameReject;
+    unsigned remaining = targets - hits;
+    for (unsigned i = 0; i < 6; ++i) {
+        if (s[i] > remaining) return SameReject;
+        remaining -= (unsigned)s[i];
+    }
+    if (remaining) return SameReject;
+    if (!s[SameBudget]) return hits == expected ? SameAccept : SameReject;
+    // A warm draw may miss only for budget. A partial cold write can
+    // legitimately contain cold keys and epochs invalidated by an off arm.
+    // A budget-only negative trial is inconclusive and needs a fresh case.
+    if (retries >= SameRetryLimit || (expected ? hits + s[SameBudget] != expected
+            : s[2] + s[4] + s[SameBudget] != targets)) return SameReject;
+    return SameRetry;
+}
+
 struct sameInputs { float vertices[4][2], rgba[16], clear[4]; };
 static inline struct sameInputs sameData(unsigned test, unsigned image)
 {

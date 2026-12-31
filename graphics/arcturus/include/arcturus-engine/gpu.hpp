@@ -146,6 +146,8 @@ public:
     virtual bool unmapChecked(uint32_t, void*) { return false; }
     // now, in nanoseconds of the clock the driver's deadlines are in (mach_continuous_time on the phone)
     virtual int64_t nowNs() = 0;
+    // Only for CPU work accounting. Never use for timers or fence deadlines.
+    virtual int64_t threadNs();
     // the processor's cached copies of this process's ordinary memory given up: the GPU, which writes past the cache, has
     // written it (host memory only; the buffers the driver makes are write-combined and never cached)
     virtual void forget(void* address, uint64_t size) { (void)address; (void)size; }
@@ -257,6 +259,7 @@ private:
 struct BoUse {
     const Bo* bo;
     bool write;
+    bool repeated = false;  // more than one write in this use-hash entry
 };
 
 // the surface buffers command.cpp's surfaceBuffer keeps past their last user for GPU, let go (before GPU itself goes)

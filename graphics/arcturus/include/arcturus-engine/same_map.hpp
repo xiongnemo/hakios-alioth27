@@ -85,6 +85,8 @@ struct Candidate {
             if (!p.samePipeline || p.ssboWrites || d.vertexCount > 16 || p.vs.numInputs > 16 ||
                 p.sameVs->narrow.size() + p.sameFs->narrow.size() > 32) return "limit";
             state.reserve(2048);
+            attrs.reserve(p.vs.numInputs);
+            constants[1].reserve(p.sameVs->narrow.size()+p.sameFs->narrow.size());
             field(p.samePipeline);
         }
         field(t.width()); field(t.height()); field(t.format()); field(t.compressed());
@@ -198,6 +200,19 @@ struct Candidate {
             state.insert(state.end(),p,p+size);
             return true;
         };
+        if (attrs.size() > 16 || count > 16) return false;
+        // Validate each consumed attribute's mapping once, not per vertex.
+        // The binding and the mapping live through submission. Keep the
+        // bounds check for every referenced vertex (including indices).
+        struct Span { const uint8_t* data; uint64_t bytes; };
+        Span spans[16];
+        unsigned k = 0;
+        for (auto& attr : attrs) {
+            auto b = attr.binding;
+            auto p = at(b,0,0);
+            if (!p) return false;
+            spans[k++] = {p, std::min(b.buffer->length(),b.buffer->bo().cpuSize()) - b.offset};
+        }
         const auto idx = state.size();
         if (indexBytes && !add(indices,0,count*indexBytes)) return false;
         for (unsigned i = 0; i < count; ++i) {
@@ -209,9 +224,13 @@ struct Candidate {
                 v = int64_t(raw)+base;
             }
             if (v < 0 || v > UINT32_MAX) return false;
+            k = 0;
             for (auto& a : attrs) {
                 const uint64_t off = uint64_t(v)*a.stride+a.offset;
-                if (off > UINT32_MAX || !add(a.binding,off,a.size)) return false;
+                const auto& span = spans[k++];
+                if (!a.size || off > UINT32_MAX || off+a.size > span.bytes ||
+                    state.size()+a.size > 2048) return false;
+                state.insert(state.end(),span.data+off,span.data+off+a.size);
             }
         }
         for (auto& r : constants[1]) if (!add(r.binding,r.offset,r.size)) return false;
@@ -290,13 +309,57 @@ struct Check {
 };
 struct Stats {
     unsigned seen = 0, hit = 0, invalid[6]{}, busy = 0, equal = 0, differ = 0;
-    uint64_t pixels = 0, ns = 0;
+    uint64_t pixels = 0, ns = 0, wall = 0, record = 0, pack = 0, lookup = 0;
+    unsigned budgetOnly = 0;
+    bool fallback = false;
+    void refuse(bool budget) {
+        ++invalid[5];
+        budgetOnly += budget;
+    }
+};
+
+// Each interval starts and ends on one thread. Recording, submitting and
+// completing may run on three different threads. Never subtract clocks
+// belonging to different threads, nor charge sleep between intervals.
+struct Meter {
+    Transport& clock;
+    Stats& s;
+    int64_t wall = clock.nowNs(), cpu = clock.threadNs();
+    mutable uint64_t last = 0;
+    uint64_t used() const {
+        const int64_t now = clock.threadNs();
+        if (cpu >= 0 && now >= cpu && uint64_t(now-cpu) >= last)
+            return last = uint64_t(now-cpu);
+        s.fallback = true;
+        return last = std::max(last,uint64_t(std::max<int64_t>(0,clock.nowNs()-wall)));
+    }
+    void end(bool recording = false) const {
+        const auto n = used();
+        s.ns += n;
+        s.wall += uint64_t(std::max<int64_t>(0,clock.nowNs()-wall));
+        if (recording) s.record += n;
+    }
 };
 struct Job {
     unsigned mode = 0;
     uint64_t budget = 0;
     Stats stats{};
     std::vector<Check> checks;
+    // Skip needs only multiplicity, never allocates a hash node per writer.
+    struct Writer { const Bo* bo; unsigned count; };
+    Writer producers[128];
+    unsigned producersUsed = 0;
+    unsigned writerCount(const Bo* bo) const {
+        for (unsigned i=0; i<producersUsed; ++i)
+            if (producers[i].bo == bo) return producers[i].count;
+        return 0;
+    }
+    void write(const Bo* bo) {
+        for (unsigned i=0; i<producersUsed; ++i)
+            if (producers[i].bo == bo) { ++producers[i].count; return; }
+        if (producersUsed == 128) overflow = true;
+        else producers[producersUsed++] = {bo,1};
+    }
     unsigned nth = 0, win = 0, threshold = 0;
     bool append = false, overflow = false;
     std::vector<Candidate> candidates;

@@ -7258,7 +7258,7 @@ void CommandBuffer::closePass(bool flushCache) {
         }
     }
     if (same_ && same_->mode && open_->sameIdx < same_->candidates.size()) {
-        const auto started = queue_.gpu().transport().nowNs();
+        samemap::Meter timer{queue_.gpu().transport(), same_->stats};
         auto& c = same_->candidates[open_->sameIdx];
         // The late profilers can insert packets at submit. The stamp
         // allocations do not exist yet, so veto on the request itself.
@@ -7284,7 +7284,7 @@ void CommandBuffer::closePass(bool flushCache) {
                 }
             }
         } else c.why = "route";
-        same_->stats.ns += queue_.gpu().transport().nowNs()-started;
+        timer.end(true);
     }
     stampEnd(open_->tuneIdx);
     if (small && !flushCache) {

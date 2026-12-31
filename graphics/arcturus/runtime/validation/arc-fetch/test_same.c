@@ -46,8 +46,46 @@ static void simulate(unsigned test, unsigned image)
     }
 }
 
+static void budgetTests(void)
+{
+    _Static_assert(SameStatCount == 15 && SameRetryLimit == 3, "same stats ABI");
+    uint64_t s[SameStatCount] = {[SameClock]=1, [SameSeen]=1};
+    assert(sameDecide(s,1,1,1,0,0) == SameAccept);
+    assert(sameDecide(s,1,1,0,0,0) == SameReject);
+    s[4] = 1;
+    assert(sameDecide(s,1,0,0,0,0) == SameAccept);
+    assert(sameDecide(s,1,0,1,0,0) == SameReject);
+    s[4] = 0;
+    s[5] = 1;
+    assert(sameDecide(s,1,0,1,0,0) == SameReject);  // capacity, not time
+    s[SameBudget] = 1;
+    for (unsigned i = 0; i < SameRetryLimit; ++i) {
+        assert(sameDecide(s,1,0,1,0,i) == SameRetry);
+        assert(sameDecide(s,1,0,0,0,i) == SameRetry);
+    }
+    assert(sameDecide(s,1,0,1,1,0) == SameReject);
+    assert(sameDecide(s,1,0,1,0,3) == SameReject);
+    assert(sameDecide(s,1,0,0,0,3) == SameReject);
+    s[SameSeen] = 20;
+    s[SameClock] = 0; // wall fallback
+    s[5] = s[SameBudget] = 6;
+    assert(sameDecide(s,20,14,20,0,0) == SameRetry);
+    assert(sameDecide(s,20,14,20,0,3) == SameReject);
+    assert(sameDecide(s,20,14,0,0,0) == SameReject);
+    assert(sameDecide(s,20,13,20,0,0) == SameReject); // missing invalid count
+    s[4] = 1;
+    assert(sameDecide(s,20,13,20,0,0) == SameReject); // true key mismatch
+    s[4] = 10;
+    s[2] = 4;
+    assert(sameDecide(s,20,0,0,0,0) == SameRetry);
+    s[1] = 1;
+    --s[2];
+    assert(sameDecide(s,20,0,0,0,0) == SameReject);
+}
+
 int main(void)
 {
+    budgetTests();
     _Static_assert(sizeof(pixels) == SameBytes, "packed 448-square RGBA16F");
     _Static_assert(sizeof(((struct sameInputs *)0)->rgba) == 64, "64-byte fragment block");
     assert(SameTargets == 20 && SameW*SameH*SameTargets == 4014080 && SamePairs == 6 && SameTests == 13);

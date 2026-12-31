@@ -432,6 +432,7 @@ public:
     void logSameMap(void (*emit)(const char*)) const;
     void setSameSkip(unsigned mode, uint64_t budgetNs = 100000);
     unsigned sameHits() const;
+    bool sameStats(uint64_t out[15]) const;
     void logSameSkip(void (*emit)(const char*)) const;
     void setGlass(uint32_t nth, uint32_t window, bool inputs = false);
     void logGlass(void (*emit)(const char*)) const;
@@ -773,6 +774,7 @@ private:
     // (each entry of uses_ that writes counts once in its Bo's writers, from here to the finish: finish, append, ~CommandBuffer)
     static void setWrites(BoUse& u) {
         if (!u.write) u.bo->addWriter();
+        else u.repeated = true;
         u.write = true;
     }
     bool writersHeld_ = true;

@@ -12257,9 +12257,9 @@ struct ShapeRig {
         std::memset(vb,0,4096);
         std::memset(fb,0,4096);
     }
-    std::shared_ptr<Texture> make() {
+    std::shared_ptr<Texture> make(unsigned edge = 64) {
         TextureDesc d;
-        d.width = d.height = 64;
+        d.width = d.height = edge;
         d.format = PixelFormat::kRGBA16Float;
         d.compressed = true;
         d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
@@ -12496,6 +12496,93 @@ TEST(same_skip_preserves_mixed_batches_and_bounds_candidates_and_history) {
     batch(32,32,99,0);
     s.one(*targets[64],0);
     s.one(*targets[0],0); // oldest of the 64 entries was displaced
+}
+
+namespace {
+struct SameClockGpu : FakeGpu {
+    std::atomic<int64_t> ticks{0};
+    bool missing = false;
+    int64_t threadNs() override { return missing ? -1 : (ticks += 100); }
+    int64_t nowNs() override {
+        // Every pair of wall reads includes far more than our 100 us
+        // budget. Neither sleeping nor queue time consumes CPU work.
+        return FakeGpu::nowNs() + ticks*10000;
+    }
+};
+}
+
+TEST(same_skip_preemption_and_a_budget_exhausted_inside_twenty_proofs) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig rig(std::make_unique<SameClockGpu>());
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (unsigned i=0; i<20; ++i) targets.push_back(rig.make());
+    auto run = [&](uint64_t budget, unsigned hits) {
+        auto cb = rig.job(1,budget);
+        for (auto& t: targets) rig.encode(*cb,*t);
+        rig.complete(cb,hits,20-hits);
+        uint64_t detail[15]{};
+        CHECK(cb->sameStats(detail));
+        CHECK_EQ(detail[14],20u);
+        CHECK_EQ(detail[13],1u);
+        CHECK(detail[8] > 100000);
+        CHECK(detail[7] >= detail[10]+detail[11]+detail[12]);
+        unsigned refs = hits;
+        for (unsigned i=0;i<6;++i) refs += unsigned(detail[i]);
+        CHECK_EQ(refs,20u);
+        CHECK_EQ(detail[5],detail[6]);
+        if (budget == detail[10]+350) CHECK_EQ(detail[6],20-hits);
+        return detail[10];
+    };
+    run(100000,0);
+    uint64_t record = run(100000,20);
+    // 100 ns per meter read. One complete proof fits. Keep its IB cut
+    // even though splicing runs and the final clock read exceed the limit.
+    run(record+350,1);
+    run(100000,1); // the other 19 were really written and invalidate old keys
+    run(100000,20);
+    run(0,0);
+}
+
+TEST(same_skip_missing_thread_clock_falls_back_and_excludes_non_budget_vetoes) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    auto clock = std::make_unique<SameClockGpu>();
+    clock->missing = true;
+    SkipRig rig(std::move(clock));
+    auto t = rig.make();
+    auto cb = rig.job();
+    rig.encode(*cb,*t);
+    rig.complete(cb,0,1);
+    uint64_t detail[15]{};
+    CHECK(cb->sameStats(detail));
+    CHECK_EQ(detail[13],0u);
+    CHECK_EQ(detail[4],1u);
+    CHECK_EQ(detail[6],0u);
+    CHECK(detail[7] && detail[8] >= detail[7]);
+    CHECK(!cb->sameStats(nullptr));
+    auto off = rig.job(0);
+    CHECK(!off->sameStats(detail));
+}
+
+TEST(same_skip_twenty_private_targets_report_the_whole_submission) {
+    if (a6xx::kChipId != 0x06050002u) return;
+    SkipRig rig;
+    std::vector<std::shared_ptr<Texture>> targets;
+    for (unsigned i=0; i<20; ++i) targets.push_back(rig.make(448));
+    const bool bench = std::getenv("SAME_TIMING") != nullptr;
+    for (unsigned n=0; n<(bench ? 101u : 2u); ++n) {
+        auto cb = rig.job();
+        for (auto& t : targets) rig.encode(*cb,*t);
+        rig.complete(cb,n ? 20 : 0,n ? 0 : 20);
+        uint64_t v[15]{};
+        CHECK(cb->sameStats(v));
+        CHECK_EQ(v[14],20u);
+        CHECK_EQ(v[4],n ? 0u : 20u);
+        CHECK_EQ(v[6],0u);
+        if (bench)
+            std::printf("same-cost %u %u %llu %llu %llu %llu %llu\n",n,unsigned(v[13]),
+                        (unsigned long long)v[7],(unsigned long long)v[8],(unsigned long long)v[10],
+                        (unsigned long long)v[11],(unsigned long long)v[12]);
+    }
 }
 
 TEST(same_skip_never_learns_an_imported_surface_or_a_shared_texture) {

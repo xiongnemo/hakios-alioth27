@@ -2,9 +2,27 @@
 #include "arcturus-engine/pm4.hpp"
 
 #include <cerrno>
+#include <time.h>
 #include <cstring>
 
 namespace arcturus::engine {
+
+int64_t Transport::threadNs() {
+#if defined(CLOCK_THREAD_CPUTIME_ID)
+    // A nominal thread clock with a scheduler-tick resolution (e.g.
+    // 15.625 ms under WSL1) regularly charges zero for the whole job.
+    static const bool precise = [] {
+        struct timespec res{};
+        return clock_getres(CLOCK_THREAD_CPUTIME_ID, &res) == 0 &&
+               res.tv_sec == 0 && res.tv_nsec > 0 && res.tv_nsec <= 1000;
+    }();
+    if (!precise) return -1;
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        return int64_t(ts.tv_sec) * 1000000000ll + ts.tv_nsec;
+#endif
+    return -1;
+}
 
 namespace {
 constexpr uint64_t kPage = 0x4000;  // Darwin's page; the driver rounds to its own (4 KB) inside it
