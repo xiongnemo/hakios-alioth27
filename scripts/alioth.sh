@@ -338,7 +338,9 @@ step_images() {
 	pacstrip
 	local slpi=()
 	[ ! -s "$FIRMWARE/slpi/slpi.mdt" ] || slpi=(SLPI_FW_DIR="$FIRMWARE/slpi" SLPI_REGISTRY=1)
-	local common=(BOARD=alioth HAKIOS_BOARD=alioth BUILD=$BUILD_ID OBJ="$IOS/obj" JB=0)
+	# (MKAPFS=none: a computer that happens to have mkapfs would make an empty data volume for the flash, which a start from
+	# RAM never reads; on WSL 1 its scratch file takes 8 GB of the disk)
+	local common=(BOARD=alioth HAKIOS_BOARD=alioth BUILD=$BUILD_ID OBJ="$IOS/obj" JB=0 MKAPFS=none)
 	say "the small image: our programs, the phone's firmware"
 	mkdir -p "$IOS/obj"
 	[ -n "${BUILD:-}" ] || common+=(PREBUILT="$PREBUILT/programs")

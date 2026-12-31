@@ -38,9 +38,9 @@ scan -lI -e "/Users/[a-z]" -e "/private/tmp/[a-z]*-[0-9]*/" | grep -v "^./tools/
 # (and a Linux home of somebody's: /home/NAME/ -- the build machine's generic /home/user/ and /home/runner/ aside)
 scan -HIoE "/home/[a-z][a-z0-9_-]*/" | grep -vE ":/home/(user|runner)/$" | grep -v "^./tools/check-publishable.sh:" | while read -r f; do echo "home path: $f"; done | grep . && bad=1
 scan -lIE "(ghp_[A-Za-z0-9]{20}|github_pat_|AKIA[0-9A-Z]{16}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)" | grep -v "^./tools/check-publishable.sh$" | while read -r f; do echo "secret: $f"; done | grep . && bad=1
-# e-mail addresses other than the author's (git config user.email)
+# e-mail addresses other than the author's (git config user.email); those in others' copyright notices belong there
 me=$(git config user.email)
-scan -HIoE "[A-Za-z0-9._%+-]+@(gmail|qq|163|outlook|hotmail|icloud|me)\\.com" | grep -v ":$me\$" | while read -r f; do echo "e-mail: $f"; done | grep . && bad=1
+scan -HIoE "[A-Za-z0-9._%+-]+@(gmail|qq|163|outlook|hotmail|icloud|me)\\.com" | grep -v ":$me\$" | grep -v "^./LICENSES/third-party/" | while read -r f; do echo "e-mail: $f"; done | grep . && bad=1
 # names of the tools used to write this (the repository is the author's own)
 scan -lIi "cl[a]ude\\|anthrop[i]c" | while read -r f; do echo "tool name: $f"; done | grep . && bad=1
 # the project's old name (it is HakiOS now)
