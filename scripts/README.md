@@ -5,6 +5,9 @@ starting something new, making a release. The tools the builds and the checks ru
 
 | Script | What it does |
 | --- | --- |
+| `alioth.sh all`, `alioth.sh start` | iOS 27.2 on a Redmi K40 / POCO F3 / Mi 11X by one command: the tools, the IPSW from Apple, the firmware from the phone, our programs (ready made, or built with `BUILD=1`), the images, a folder with `start.bat`; then iOS started, all in the phone's RAM. [The guide](../Documentation/alioth-kit.md) |
+| `alioth.prebuilt` | Where `alioth.sh` finds our programs ready made, and the SHA-256 of that file; read by it, not run. |
+| `alioth-kit.sh VERSION ...` | Packs the kit for that phone: the sources at HEAD and our programs ready made (`kit/` has its `assemble.bat` and `assemble.sh`). Stops at anything that must not be published; uploads nothing. |
 | `package.sh` | Builds the selected components and runs the packaging tool for the requested device. |
 | `ram-package.py OUT --board NAME --defconfig NAME` | A folder that starts iOS on the phone from Windows, all in its RAM: the images and `start.bat` (`ram-start.ps1`), which does what `./bench` does. For its maker's own phone: Apple's files and the phone's firmware are in it. |
 | `setup-ubuntu.sh [--check] [WHAT...]` | Installs, or only looks for, what the repository needs of an Ubuntu machine, by what it is for: `check`, `kernel`, `loader`, `qemu`, `phone`. |

@@ -8,6 +8,7 @@
 #           only device package here with a uefi { } node; none: an image without a phone's firmware
 #   LDID    ldid (procursus' or theos'), for the signatures of what we build
 #   DARWIN_SDK, DARWIN_LD  the iPhoneOS 16.5 SDK and ld64, when they are not theos' (sdks/, toolchain/)
+#   PREBUILT  a directory of our programs ready made (scripts/alioth-kit.sh): root26-darwin.sh takes them, no compiler wanted
 #
 # and they get US, the user-space sources of the first generation that iOS 26/27 still uses
 # (userland/userland: init, the injected libraries, mkjobs.py), and the cross compiler, xnu-clang, from
@@ -15,7 +16,7 @@
 IOS_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 # shellcheck source=../../kernel/env.sh
 source "$IOS_REPO/kernel/env.sh"
-[ -x "$XNUDEPS/host/bin/xnu-clang" ] || { echo "the cross compiler is made by kernel/build.sh: build the kernel first" >&2; exit 1; }
+[ -n "${PREBUILT:-}" ] || [ -x "$XNUDEPS/host/bin/xnu-clang" ] || { echo "the cross compiler is made by kernel/build.sh: build the kernel first" >&2; exit 1; }
 US=$IOS_REPO/userland/userland
 # the image's configuration: build.config.darwin27 at the repository's top (with build.config.common), or the file
 # there that DARWIN_BUILD_CONFIG names; what the environment sets already is kept
@@ -42,7 +43,9 @@ SDK=${DARWIN_SDK:-$THEOS/sdks/iPhoneOS16.5.sdk}   # (DARWIN_SDK: another place o
 # (pac_strip below), as Documentation/darwin26-boot.md found to load (there is no PAC to take out of arm64 code)
 DARWIN_LD=${DARWIN_LD:-$THEOS/toolchain/linux/iphone/bin/ld}
 # shellcheck disable=SC2034  # for the scripts that source this file
-if [ -x "$DARWIN_LD" ]; then
+if [ -n "${PREBUILT:-}" ]; then
+	DYN=false                       # (nothing is compiled)
+elif [ -x "$DARWIN_LD" ]; then
 	DYN="xnu-clang -arch arm64e -isysroot $SDK -O1 -mios-version-min=16.0 --ld-path=$DARWIN_LD"
 	DARWIN_LLD=0
 else

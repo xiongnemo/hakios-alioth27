@@ -45,12 +45,19 @@ JOBS=${JOBS-"
 # (lockdownd: the keeper of the device's name -- Settings > General > About's name is set through it, it writes the
 # system configuration's ComputerName, which bluetoothd follows and names its radio by; it has no Mach service, only
 # its sockets, so it is named here rather than left to mkjobs.py --rest. devname_test sets and reads the name.)
+# PREBUILT=DIR: our programs and libraries, ready made (scripts/alioth-kit.sh), instead of what inj26.sh and the lines below build
+if [ -n "${PREBUILT:-}" ]; then
+	mkdir -p "$OBJ"
+	cp -p "$PREBUILT"/* "$OBJ/"
+	chmod u+w "$OBJ"/*
+fi
 [ -f "$OBJ/libhakios.dylib" ] || { echo "root26-darwin.sh: no libraries in $OBJ: darwin/userland/inj26.sh first" >&2; exit 1; }
 [ -s "$IOS/var.skel" ] || { echo "root26-darwin.sh: no $IOS/var.skel: darwin/tools/unpack.sh makes it" >&2; exit 1; }
 
 # --- our programs ------------------------------------------------------------------------------------
 # process 1 and the job runner (init), and the system image's /sbin/launchd (stage0, which mounts this
 # image on /hakios and starts init): static, without libc or dyld (libmini)
+if [ -z "${PREBUILT:-}" ]; then
 CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
@@ -100,6 +107,7 @@ pac_strip "$OBJ/blue_test"
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
 pac_strip "$OBJ/oslog"
 "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+fi
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"

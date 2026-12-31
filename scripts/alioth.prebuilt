@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# Our programs for scripts/alioth.sh, ready made: the release they are in, and what the file must be. Written when a kit is
+# published (scripts/alioth-kit.sh); empty: this commit has none, and BUILD=1 builds them.
+PREBUILT_NAME=
+PREBUILT_URL=
+PREBUILT_SHA=

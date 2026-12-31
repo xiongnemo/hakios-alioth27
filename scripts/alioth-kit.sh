@@ -1,0 +1,113 @@
+#!/bin/bash
+# alioth-kit.sh -- packs the kit of iOS 27 for the Redmi K40 / POCO F3 / Mi 11X: this repository's sources at HEAD and our
+# programs, ready made, so that nobody needs the kernel's toolchain, theos and Mesa to try it.
+#
+#   scripts/alioth-kit.sh VERSION --kernel FILE --loader FILE --programs DIR --built-from COMMIT [--out DIR]
+#
+#   --kernel      mach.development.bcm2837 of the workflow `alioth` (or of kernel/build.sh)
+#   --loader      its loader.efi, built with the placeholder identity: the payload carries the real one
+#   --programs    the directory OBJ of inj26.sh, arcturus.sh and root26-darwin.sh
+#   --built-from  the commit all of them were built from
+#
+# Writes OUT/alioth27-prebuilt-VERSION.tar.gz (the programs alone, for scripts/alioth.sh in a clone) and
+# OUT/alioth27-kit-VERSION.zip (sources, programs, assemble.bat, assemble.sh). Stops at anything that must not be published:
+# nothing of Apple's, of the phone's maker or of the packer's computer may be in it. Uploads nothing.
+set -euo pipefail
+umask 022
+TOP=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$TOP"
+die() { echo "alioth-kit.sh: $*" >&2; exit 1; }
+VERSION=${1:-}
+[[ "$VERSION" =~ ^[0-9][0-9A-Za-z.-]*$ ]] || die "usage: scripts/alioth-kit.sh VERSION --kernel FILE --loader FILE --programs DIR --built-from COMMIT [--out DIR]"
+shift
+KERNEL='' LOADER='' PROGRAMS='' FROM='' OUT=$TOP/build/kit
+while [ $# -gt 0 ]; do
+	[ $# -ge 2 ] || die "$1 wants a value"
+	case "$1" in
+	--kernel) KERNEL=$2 ;;
+	--loader) LOADER=$2 ;;
+	--programs) PROGRAMS=$2 ;;
+	--built-from) FROM=$2 ;;
+	--out) OUT=$2 ;;
+	*) die "unknown option $1" ;;
+	esac
+	shift 2
+done
+[ -s "$KERNEL" ] && [ -s "$LOADER" ] && [ -d "$PROGRAMS" ] || die "--kernel, --loader and --programs are wanted"
+FROM=$(git rev-parse --verify "$FROM^{commit}") || die "--built-from is no commit"
+[ -z "$(git status --porcelain --untracked-files=no)" ] || die "the checkout has changes that are not committed"
+# what the programs were built from must be what the kit's sources say: only documents and these scripts may differ
+CHANGED=$(git diff --name-only "$FROM" HEAD -- arch drivers kernel init lib graphics/arcturus/src graphics/arcturus/include graphics/arcturus/runtime \
+	components userland darwin/userland include iokit boot | grep -vE '\.md$|^darwin/userland/(env|root26-darwin)\.sh$|/validation/' || true)
+[ -z "$CHANGED" ] || die "sources changed since $FROM: $CHANGED"
+
+# our programs by name: a library that only an option nobody has here asks for stays out, and nothing else gets in by accident
+OURS="init stage0 child var_store to_bench net_test rwtouch apfsrw_test xtra_fetch pm_test cpu_test torch_test record_test
+	devname_test blue_test oslog HakiosAudio ArcturusEngine hakios-tweaktest.dylib libhakios.dylib libhakios-app.dylib
+	libhakios-backlight.dylib libhakios-bluetool.dylib libhakios-brightness.dylib libhakios-camapp.dylib libhakios-capture.dylib
+	libhakios-chrono.dylib libhakios-console.dylib libhakios-gnss.dylib libhakios-heic.dylib libhakios-island.dylib
+	libhakios-layers.dylib libhakios-locationd.dylib libhakios-mad.dylib libhakios-poster.dylib libhakios-rate.dylib
+	libhakios-sb.dylib libhakios-setup.dylib libhakios-statusbar.dylib libhakios-tweaks.dylib libhakios-wallpaper.dylib
+	libhakios-weather.dylib liblocationd-silo.dylib"
+rm -rf "$OUT/work"
+P=$OUT/work/prebuilt
+mkdir -p "$P/programs" "$P/licenses"
+for name in $OURS; do
+	[ -s "$PROGRAMS/$name" ] || die "no $PROGRAMS/$name"
+	install -m755 "$PROGRAMS/$name" "$P/programs/$name"
+done
+install -m644 "$KERNEL" "$P/mach.development.bcm2837"
+install -m644 "$LOADER" "$P/loader.efi"
+cp -r LICENSES NOTICE.md "$P/licenses/"
+{
+	echo "alioth27 $VERSION, built from ${FROM:0:12} of github.com/xiongnemo/hakios-alioth27"
+	echo "iOS 27.2 (24B119), Redmi K40 / POCO F3 / Mi 11X (alioth)"
+	echo "sources: this commit, in the kit's source/ and at that address"
+} > "$P/BUILD"
+[ "$(head -c 4 "$P/mach.development.bcm2837" | od -An -tx1 | tr -d ' \n')" = cffaedfe ] || die "$KERNEL is no kernel"
+[ "$(head -c 2 "$P/loader.efi")" = MZ ] || die "$LOADER is no loader"
+# (an identity or an image in what is packed would be Apple's; a home directory or an address is the packer's)
+while IFS= read -r -d '' file; do
+	case "$(head -c 4 "$file")" in XNUP | IDNT) die "$file is an image or an identity" ;; esac
+	if strings -n 6 "$file" | grep -vE '/home/(runner|user)/' | grep -E '/home/|/Users/|/mnt/[a-z]/|[A-Z]:\\Users|([0-9a-f]{2}:){5}[0-9a-f]{2}|192\.168\.' | grep -vE '(00:){5}00|(ff:){5}ff' | head -3 | grep .; then
+		die "$file names somebody's computer or network"
+	fi
+done < <(find "$P" -type f -print0)
+(cd "$P" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
+WHEN=@$(git log -1 --format=%ct)
+find "$P" -exec touch -d "$WHEN" {} +
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="$WHEN" -C "$P" -cf - . | gzip -n9 > "$OUT/alioth27-prebuilt-$VERSION.tar.gz"
+
+K=$OUT/work/alioth27-kit-$VERSION
+mkdir -p "$K"
+git archive --prefix=source/ HEAD | tar -xf - -C "$K"
+cp -r "$P" "$K/prebuilt"
+install -m755 scripts/kit/assemble.sh "$K/assemble.sh"
+install -m644 scripts/kit/assemble.bat "$K/assemble.bat"
+cp Documentation/alioth-kit.md "$K/README.md"
+cp Documentation/alioth-kit.zh.md "$K/README.zh.md"
+find "$K" -exec touch -d "$WHEN" {} +
+rm -f "$OUT/alioth27-kit-$VERSION.zip"
+(cd "$OUT/work" && python3 - "alioth27-kit-$VERSION" "$OUT/alioth27-kit-$VERSION.zip" <<'PY'
+import os, sys, time, zipfile
+top, out = sys.argv[1:]
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for folder, folders, names in os.walk(top):
+        folders.sort()
+        for name in sorted(names):
+            path = os.path.join(folder, name)
+            info = zipfile.ZipInfo(path, time.gmtime(os.stat(path, follow_symlinks=False).st_mtime)[:6])
+            info.create_system = 3
+            info.compress_type = zipfile.ZIP_DEFLATED
+            if os.path.islink(path):
+                info.external_attr = 0o120777 << 16
+                z.writestr(info, os.readlink(path))
+            else:
+                info.external_attr = (0o100755 if os.access(path, os.X_OK) else 0o100644) << 16
+                with open(path, 'rb') as f:
+                    z.writestr(info, f.read())
+PY
+)
+rm -rf "$OUT/work"
+(cd "$OUT" && sha256sum "alioth27-kit-$VERSION.zip" "alioth27-prebuilt-$VERSION.tar.gz" | tee "SHA256SUMS-$VERSION")
+ls -la "$OUT"

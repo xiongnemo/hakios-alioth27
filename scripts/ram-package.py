@@ -100,7 +100,11 @@ def main():
         resident.write_bytes(image.payload_pack([('loader.efi', loader.read_bytes()), ('identity', identity), ('usb', b'1\0')]))
         subprocess.run([sys.executable, str(ROOT / 'arch/arm64/boot/mkboot.py'), '--board', name, '-p', str(resident),
                         '-o', str(out / 'boot/loader.img')], check=True, stdout=subprocess.DEVNULL)
-    shutil.copyfile(system, out / 'boot/system.apfs')
+    # (4 GB: another name for the same file where the disk can, a copy where it cannot)
+    try:
+        os.link(system, out / 'boot/system.apfs')
+    except OSError:
+        shutil.copyfile(system, out / 'boot/system.apfs')
     product = board.get('boot', {}).get('fastboot_product', name)
     # (Windows PowerShell 5.1 takes a file without a byte order mark for the computer's own code page)
     script = (ROOT / 'scripts/ram-start.ps1').read_text(encoding='utf-8').replace('@PRODUCT@', product)

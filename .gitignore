@@ -54,6 +54,9 @@ qemu-kernel.log
 /run-payload.bin
 /run-identity.bin
 
+# our programs ready made, unpacked by scripts/alioth.sh
+/prebuilt/
+
 # made by arch/arm64/boot/build.sh from the device tree of your own IPSW (arch/arm64/boot/mkidentity.py): Apple's data
 /arch/arm64/boot/identity.h
 
