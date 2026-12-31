@@ -206,7 +206,7 @@ def render(found):
     out += [
         '## Compass diagnostics (user space)', '',
         '| Argument | Default | Use |', '| --- | --- | --- |',
-        '| `mag_dial=1` | off | With `slpi_mag=1` on alioth only, Compass can show an approximate magnetic bearing from fresh foreground CoreMotion samples after 0.5 s without device motion. No true north or calibration. |',
+        '| `mag_dial=1` | off | With `slpi_mag=1` on alioth only, Compass can show an approximate magnetic bearing from fresh foreground CoreMotion samples after 0.5 s without device motion. Aim with the top edge when flat or the back when upright. The direction blends from 40 to 60 degrees of tilt. No true north or calibration. |',
         '| `mag_trace=1` | off | With `slpi_mag=1`, print aggregate `mag:` diagnostics for HID, locationd and the Compass app. No positions, headings or raw magnetic field values. |', '',
         '## Single rear camera (user space)',
         '',
