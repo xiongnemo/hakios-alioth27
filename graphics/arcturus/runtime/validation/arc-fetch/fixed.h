@@ -7,24 +7,41 @@
 - (NSUInteger)arcturusSmallClears;
 @end
 
+@protocol FixedTileCount
+- (NSUInteger)arcturusSmallTiles;
+@end
+
 // One configuration per process. Leave the original inherited runs alone.
 static struct {
     BOOL enabled, check, gmem;
     unsigned batches, hits;
 } fixedSmall;
 
+static struct {
+    BOOL check, enabled, sysmem;
+    unsigned batches, hits;
+} fixedTile;
+
 // The per-process probe exposes the layout. Only arcturusSplitTrial:
 // changes routing, and this benchmark never calls that selector.
 static BOOL fixedArgs(char *args, size_t cap, const char *variant)
 {
-    const char *fb, *clear;
-    size_t f, c;
+    const char *fb, *clear, *tile;
+    size_t f, c, t;
     if (!hm_device_option(args, "metal_fb", &fb, &f) ||
-        !hm_device_option(args, "metal_small_clear", &clear, &c)) return NO;
+        !hm_device_option(args, "metal_small_clear", &clear, &c) ||
+        !hm_device_option(args, "metal_small_tile", &tile, &t)) return NO;
     const BOOL sysmem = f == strlen("sysmem:ArcFetch") && !memcmp(fb, "sysmem:ArcFetch", f);
     fixedSmall.gmem = f == strlen("gmem:ArcFetch") && !memcmp(fb, "gmem:ArcFetch", f);
     fixedSmall.enabled = (c == 1 && *clear == '1') || (c == strlen("ArcFetch") && !memcmp(clear, "ArcFetch", c));
     fixedSmall.check = (sysmem || fixedSmall.gmem) && (fixedSmall.enabled || (c == 1 && *clear == '0'));
+    if (tile) {
+        fixedTile.enabled = (t == 1 && *tile == '1') || (t == strlen("ArcFetch") && !memcmp(tile, "ArcFetch", t));
+        if (!fixedTile.enabled && !(t == 1 && *tile == '0')) return NO;
+        fixedTile.check = YES;
+        fixedTile.sysmem = sysmem;
+        report("fixed requested_small_tile=%.*s", (int)t, tile);
+    }
     if (!hm_split_probe_tiles(0x06050002u, "ArcFetch", args)) {
         if (strlcat(args, " metal_gmem_split=ArcFetch", cap) >= cap ||
             !hm_split_probe_tiles(0x06050002u, "ArcFetch", args)) return NO;
@@ -58,6 +75,27 @@ static BOOL fixedCheckClears(id<MTLCommandBuffer> cb, unsigned pixels, struct fi
     return YES;
 }
 
+// The option requests a policy. Only the completed command buffer can
+// tell us whether any of these passes actually used the small-tile path.
+static BOOL fixedCheckTiles(id<MTLCommandBuffer> cb, unsigned w, unsigned h, BOOL fp16,
+                            struct fixedTrial trial, const char *label, unsigned *hits)
+{
+    if (![cb respondsToSelector:@selector(arcturusSmallTiles)]) {
+        report("FAIL fixed missing arcturusSmallTiles");
+        return NO;
+    }
+    const unsigned want = fixedExpectedTiles(fixedTile.enabled, fixedTile.sysmem, w, h, fp16, trial);
+    const NSUInteger got = [(id<FixedTileCount>)cb arcturusSmallTiles];
+    if (got != want) {
+        report("FAIL fixed tiles %s draw=%u tag=%u got=%lu want=%u", label, trial.draw, trial.tag, (unsigned long)got, want);
+        return NO;
+    }
+    ++fixedTile.batches;
+    fixedTile.hits += (unsigned)got;
+    *hits = (unsigned)got;
+    return YES;
+}
+
 // One untimed submission for all private outputs. The per-image offsets
 // and row pitches are multiples of 256 bytes for every shape in this test.
 static BOOL fixedCopy(id<MTLCommandQueue> q, id<MTLTexture> const *targets, id<MTLBuffer> staging,
@@ -83,6 +121,7 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
 {
     const BOOL fp16 = format == MTLPixelFormatRGBA16Float;
     const float scale = fp16 ? 256.f : 255.f;
+    const unsigned limit = fixedTile.check ? fixedCounts[1] : FixedMax;
     id<MTLTexture> targets[FixedMax] = {nil};
     MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
         width:w height:h mipmapped:NO];
@@ -92,13 +131,13 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
     const MTLRegion region = MTLRegionMake2D(0, 0, w, h);
     const unsigned pitch = w*(fp16 ? 8 : 4), bytes = pitch*h;
     NSMutableData *image = [NSMutableData dataWithLength:bytes];
-    id<MTLBuffer> staging = priv ? [device newBufferWithLength:FixedMax*bytes options:MTLResourceStorageModeShared] : nil;
+    id<MTLBuffer> staging = priv ? [device newBufferWithLength:limit*bytes options:MTLResourceStorageModeShared] : nil;
     if (!image || (priv && !staging.contents)) {
         report("FAIL fixed readback allocation size=%ux%u request=%s", w, h, storage);
         return NO;
     }
     unsigned compressed = 0;
-    for (unsigned i = 0; i < FixedMax; ++i) {
+    for (unsigned i = 0; i < limit; ++i) {
         targets[i] = [device newTextureWithDescriptor:t];
         // storageMode describes the mapped memory, even for a private
         // request. Check the original descriptor and the GPU layout separately.
@@ -113,22 +152,24 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
     }
     char label[80];
     snprintf(label, sizeof(label), "size=%ux%u fmt=%s request=%s actual=%s", w, h, fp16 ? "rgba16f" : "bgra8", storage,
-             !compressed ? "linear" : compressed == FixedMax ? "compressed" : "mixed");
-    report("fixed layout %s ubwc=%u/%u", label, compressed, FixedMax);
+             !compressed ? "linear" : compressed == limit ? "compressed" : "mixed");
+    report("fixed layout %s ubwc=%u/%u", label, compressed, limit);
     // The device keeps small private RTs linear. Reject a silent fallback
     // on eligible sizes, where a disabled layout probe also returns NO.
-    if (compressed != (priv && w*h >= 65536 ? FixedMax : 0)) {
+    if (compressed != (priv && w*h >= 65536 ? limit : 0)) {
         report("FAIL fixed layout %s", label);
         return NO;
     }
     // Keep the existing square shared data rows byte-for-byte compatible.
-    if (!priv && w == h) snprintf(label, sizeof(label), "side=%u", w);
-    double slopes[2][FixedRounds];
+    if (!fixedTile.check && !priv && w == h) snprintf(label, sizeof(label), "side=%u", w);
+    double slopes[2][FixedRounds], times[2][2][FixedRounds];
     for (unsigned round = 0; round <= FixedRounds; ++round) {
         double us[2][FixedCounts], mhz[2][FixedCounts];
+        unsigned hits[2][2];
         for (unsigned step = 0; step < 2*FixedCounts; ++step) @autoreleasepool {
             struct fixedTrial trial = fixedTrialAt(round, step);
             unsigned n = fixedCounts[trial.index];
+            if (n > limit) continue; // Retain the same ordering, tags and colours for N=1,8.
             id<MTLCommandBuffer> cb = [q commandBuffer];
             for (unsigned i = 0; i < n; ++i) {
                 float c[4];
@@ -165,6 +206,7 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
                 return NO;
             }
             if (!fixedCheckClears(cb, w*h, trial, label)) return NO;
+            if (fixedTile.check && !fixedCheckTiles(cb, w, h, fp16, trial, label, &hits[trial.draw][trial.index])) return NO;
             NSString *perf = [(id)cb respondsToSelector:@selector(arcturusPerf)] ? [(id<FillPerf>)cb arcturusPerf] : nil;
             struct glassTime sample;
             if (!glassReadTime(perf.UTF8String, &sample)) {
@@ -197,14 +239,26 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
         if (!round) continue;
         for (unsigned d = 0; d < 2; ++d) {
             const double *a = us[d], *b = mhz[d];
+            if (fixedTile.check) {
+                for (unsigned i = 0; i < 2; ++i) times[d][i][round-1] = a[i];
+                slopes[d][round-1] = (a[1] - a[0]) / (fixedCounts[1] - fixedCounts[0]);
+                report("fixed %s draw=%u round=%u us=%.2f,%.2f MHz=%.0f,%.0f small_tiles=%u,%u",
+                       label, d, round, a[0], a[1], b[0], b[1], hits[d][0], hits[d][1]);
+                continue;
+            }
             struct fixedFit fit = fixedFitTime(a);
             slopes[d][round-1] = fit.slope;
             report("fixed %s draw=%u round=%u us=%.2f,%.2f,%.2f,%.2f slope=%.3f base=%.3f MHz=%.0f,%.0f,%.0f,%.0f",
                    label, d, round, a[0], a[1], a[2], a[3], fit.slope, fit.base, b[0], b[1], b[2], b[3]);
         }
     }
-    for (unsigned d = 0; d < 2; ++d)
-        report("fixed total %s draw=%u median_us=%.3f bad=0", label, d, fixedMedian(slopes[d]));
+    for (unsigned d = 0; d < 2; ++d) {
+        if (fixedTile.check)
+            report("fixed total %s draw=%u median_us=%.3f,%.3f slope_us=%.3f bad=0", label, d,
+                   fixedMedian(times[d][0]), fixedMedian(times[d][1]), fixedMedian(slopes[d]));
+        else
+            report("fixed total %s draw=%u median_us=%.3f bad=0", label, d, fixedMedian(slopes[d]));
+    }
     return YES;
 }
 
@@ -219,17 +273,18 @@ static int runFixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
         report("FAIL fixed setup code=%ld %.120s", (long)error.code, error ? error.localizedDescription.UTF8String : "-");
         return 1;
     }
-    report("fixed n=1,8,22,44 rounds=%u", FixedRounds);
-    for (unsigned priv = fp16 ? 1 : 0; priv < 2; ++priv) {
+    report("fixed n=%s rounds=%u", fixedTile.check ? "1,8" : "1,8,22,44", FixedRounds);
+    for (unsigned priv = fp16 && !fixedTile.check ? 1 : 0; priv < 2; ++priv) {
         for (unsigned j = 0; j <= FixedSizes; ++j) @autoreleasepool {
             const struct fixedShape size = fixedShapeAt(j);
-            if (fp16 && size.w*size.h < 65536) continue;
+            if ((fp16 || fixedTile.check) && size.w*size.h < 65536) continue;
             if (!fixedSize(device, q, pipe, size.w, size.h, priv, format)) {
                 report("FAIL done fill v=%s size=%ux%u request=%s", variant, size.w, size.h, priv ? "private" : "shared");
                 return 1;
             }
         }
     }
+    if (fixedTile.check) report("small-tiles checked=%u hits=%u", fixedTile.batches, fixedTile.hits);
     if (fixedSmall.check) report("small-clears checked=%u hits=%u", fixedSmall.batches, fixedSmall.hits);
     report("PASS done fill v=%s", variant);
     return 0;

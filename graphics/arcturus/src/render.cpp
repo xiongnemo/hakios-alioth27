@@ -2955,16 +2955,20 @@ static void cpRegWrite(pm4::Stream& stream, reg_tracker tracker, uint32_t r, uin
 
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc,
-                uint32_t resolve, std::vector<pm4::Packet>* colorLoads) {
+                uint32_t resolve, std::vector<pm4::Packet>* colorLoads, TileRun run) {
     const auto [W, H] = windowOf(pass);
-    // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
-    stream.waitForIdle();
+    const bool small = run != TileRun::Normal;
     uint32_t ccu = rbCcuCntlGmem();
     // On A650 a fetch after a tile clear to zero can see an old texel, now and then: in RGBA16F and in BGRA8 targets
     // (ArcFetch --winding-init, --winding-u8). Clearing to a nonzero tag and loading zeros both work. Keep the blits
     // but request a full clear for a pass that clears and fetches, whatever the format and the value.
     if (ARCTURUS_ENGINE_CHIP == 650 && fetch && clear != 0) ccu |= A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE;
-    reg(stream, REG_A6XX_RB_CCU_CNTL, ccu);
+    // Never move the cache without draining the pipeline first. An
+    // adjacent one-tile pass uses precisely the same colour partition.
+    if (run != TileRun::Next) {
+        stream.waitForIdle();
+        reg(stream, REG_A6XX_RB_CCU_CNTL, ccu);
+    }
     // the event blit's state common to every load and store (event_blit_setup): over the render area in granules
     // (tu6_emit_blit_scissor with align), single-sampled
     const uint32_t bx1 = std::min(alignUp(plan.area[2] + 1, kGmemAlignW), alignUp(W, kGmemAlignW)) - 1;
@@ -3211,6 +3215,9 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             // (an IB2: the draws' words once in memory, not once a tile in the stream; IB2s, past what one IB_SIZE counts)
             for (const auto& [at, words] : bodies) into.indirect(at, words);
             if (&into == &tileDrawn) condExec(stream, tileDrawn);
+            // A650, one tile: drain the only draw *before* resolving.
+            // No visibility queue, conditional IB or second tile.
+            if (small) stream.waitForIdle();
             crumb(0x300 + ty * plan.cols + tx);
             // The command processor queues each tile's streams and lets one go only at this marker (tu6_render_tile's,
             // under hw binning): without it the third tile's CP_SET_BIN_DATA5 found the queue full and its draws hung
@@ -3231,7 +3238,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 // a store whose destination has fewer samples than GMEM)
                 if ((resolve >> i) & 1) blit(i, BLIT_EVENT_STORE, true);
             }
-            if (o.gmemTileWfi) stream.waitForIdle();
+            if (!small && o.gmemTileWfi) stream.waitForIdle();
             command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_RENDER_END));
             crumb(0x400 + ty * plan.cols + tx);
         }
@@ -3244,6 +3251,17 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     // the stores out of the blit cache (tu6_tile_render_end's FD_CCU_CLEAN_BLIT_CACHE: PC_CCU_RESOLVE_TS on A6XX), waited
     // for as the tail waits for its flushes; then the CCU back where every other pass here expects it
     eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
+    if (small) {
+        // One ordinary wait per tile. Issue the blit clean before the
+        // cache timestamp. A subsequent reader also waits on the exact
+        // resolve word (unlike ts+0, never reused by a deferred flush).
+        const uint64_t ts = table + kTableTimestampsAt;
+        event(stream, LRZ_FLUSH);
+        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, ts, 1, false);
+        eventTimestamp(stream, CACHE_FLUSH_TS, ts + 4, 2, false);
+        waitForWordAtLeast(stream, ts + 4, 2);
+        return;  // batchStart will invalidate before the next draw
+    }
     waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
     stream.waitForIdle();
     reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
@@ -4304,6 +4322,30 @@ static bool disjointRenderBindings(const RenderPass& pass, const Draw& d, const 
     return true;
 }
 
+// Ask the real layout planner first. Neither compression nor a small
+// viewport reduces a Clear's footprint in GMEM.
+static bool oneTileCandidate(const render::GmemPlan& plan, const RenderPass& p, const render::Options& o,
+                             const Program& program, const Draw& d, const Bindings& vs, const Bindings& fs) {
+    if (plan.tiles() != 1 || plan.samples != 1 || plan.unplanned || plan.dead ||
+        p.load != LoadAction::kClear || p.store != StoreAction::kStore || p.level || p.slice ||
+        !render::smallColor(p, o) || !o.ccuCntl || !o.marker || !o.passBegin || !o.renderCntl ||
+        !o.tailCacheFlush || o.tailRbDone || o.tailTimestampBit || o.ccuConcurrentResolve ||
+        o.gmemBinningStage || o.gmemBinningTrace || !o.gmemTileWfi || o.visCullUse ||
+        d.indirect || d.visibility || d.visibilityMode || program.patch || program.fs.fbRead ||
+        program.vs.k.numSsbos || program.fs.k.numSsbos || program.fs.dualSrcBlend ||
+        render::drawnAttachments(program, p) != 1) return false;
+    for (const auto& a : p.more) if (a.texture || a.resolve) return false;
+    const Texture& t = *p.color0;
+    if (t.type() != TextureType::k2D || t.levels() != 1 || t.staging() || t.overBufferRows() ||
+        t.xrConverted() || t.surface() || t.buffer()->bo().surfaceId() || t.buffer()->bo().host() ||
+        t.buffer()->bo().protectedScanout() || (t.format() != PixelFormat::kBGRA8Unorm &&
+        t.format() != PixelFormat::kRGBA8Unorm && t.format() != PixelFormat::kRGBA16Float)) return false;
+    double rounded[4];
+    uint32_t packed[4];
+    return render::gmemClearWords(t.info(), t.clearComponents(p.clearColor, rounded), packed) &&
+           disjointRenderBindings(p, d, vs, fs);
+}
+
 static MergePin mergePin(const Program& program, const RenderPass& pass, const Draw& d,
                          const Bindings& vs, const Bindings& fs, MergeStats& stats, MergeDetail& detail,
                          uint32_t draw, bool resume = false) {
@@ -4768,6 +4810,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         return is;
     };
     bool joins = open_ != nullptr && same(*open_);
+    // A second draw can be the first consumer of the previous tile.
+    // This wait precedes even the dual prefix moving onto stream_.
+    if (joins && open_->precedingResolve) {
+        render::waitForWordAtLeast(stream_, open_->precedingResolve, render::kBlitFlushValue);
+        render::event(stream_, a6xx::CACHE_INVALIDATE);
+        open_->precedingResolve = 0;
+    }
     // A later binding can read the cleared pixels through another view.
     // Drain the CCU before it can sample from memory (the next pass loads).
     if (joins && open_->solidHead &&
@@ -4924,6 +4973,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (!joins && parked_ != nullptr) parked_->passed++;
     render::GmemPlan plan;
     bool gmem = false, dual = false, promoted = false, tunedChoice = false;
+    bool small = false;
     const bool button = passMerge_ && !joins && mergeScreen(pass) && a6xx::kChipId == 0x06050002u &&
         !gmemGrid_ && !gmemScroll_ && !gmemSingle_ && !gmemHeavy_ && gmemMinDraws_ == 32 &&
         (gmemOff_ & ~(kGmemNoStatics | kGmemOrderAll)) == kGmemFetchWeight;
@@ -4941,7 +4991,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             gmem = false;
             gmemWhy_ = "more tiles than gmemMaxTiles";
         }
-        if (gmem && plan.samples > 1) {
+        small = smallTile_ && ARCTURUS_ENGINE_CHIP == 650 && gmem && !passMerge_ && !parked_ &&
+                !missed && !profileDraws_ && !(gmemOff_ & (kGmemEveryAttachment | kGmemAlwaysDual)) &&
+                oneTileCandidate(plan, pass, options, program, d, *vsb, *fsb);
+        if (small) {
+            // Keep the normal direct alternative until we know this
+            // really is one draw. Never override a hardware rejection.
+            dual = gmemMinDraws_ != 0;
+        } else if (gmem && plan.samples > 1) {
             // A multisample pass in tiles whatever its draws (turnip's fallback_use_bypass: never sysmem with MSAA): in
             // sysmem every sample goes through memory -- Maps' 4x pass, its screen's colour, depth and stencil, 34 ms a
             // frame, a full-screen draw 1 to 7 ms -- where in the bins they never leave the chip and the store writes
@@ -5066,6 +5123,20 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
         }
     }
+    // Capture the CCU mode before stampStart can append timing packets.
+    // The only way to carry this mode over is straight from closePass(false).
+    const bool sameCcu = small && smallResolve_;
+    const auto readsTile = [&] {
+        if (!vsb->textures.empty() || !fsb->textures.empty()) return true;
+        const auto aliases = [&](const Buffer* input) {
+            return input && (input->bo().host() || addressConflict(smallTarget_->bo(), 0, input->bo(), 0));
+        };
+        if (aliases(d.indexBuffer)) return true;
+        for (auto b : {vsb, fsb})
+            for (const auto& v : b->buffers) if (aliases(v.buffer)) return true;
+        return false;
+    };
+    const bool waitResolve = smallResolve_ && (!small || readsTile());
     const bool single = !joins && singleDraw && gmem && !heavyPeak && plan.samples == 1;
     const bool singleExtra = single && !dual;
     if (singleExtra) dual = true;
@@ -5111,13 +5182,19 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                     render::gmemDrawOk(program, pass, d, *vsb, *fsb, nullptr) &&
                     disjointRenderBindings(pass, d, *vsb, *fsb, &merge_) &&
                     smallClearHead(head, pass, passTable, passOpts, trimZ);
-        if ((!solidHead && !render::encodeHead(head, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts, gmemClears_, trimZ)) ||
+        auto tileHead = passOpts;
+        if (small) {
+            // No sysmem operation in this head. A dual recording's
+            // sysmem head below still needs its own normal CCU switch.
+            tileHead.ccuCntl = false;
+            if (sameCcu) tileHead.batchQuick = true;
+        }
+        if ((!solidHead && !render::encodeHead(head, pass, passTable.gpuAddress(), passTable.contents(), &why, tileHead, gmemClears_, trimZ)) ||
             (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, passOpts))) {
             gmemClears_ = 0;
             return refuseWork(why);
         }
-        hwInited_ = true;
-        ccuSysmem_ = true;
+        if (!smallResolve_) hwInited_ = ccuSysmem_ = true;
     }
     if (joins && open_->split.watch) markSplit(program, d, needs, *vsb, *fsb);
     render::Options encodeOptions = options;
@@ -5226,7 +5303,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     if (gmem && (gmemOff_ & kGmemHeavyBarrier)) encodeOptions.fbReadBarrierLight = false;
     const bool afterFetch = joins && open_->lastFetched;
     // (a binned pass's draws are skipped by the tiles they miss: USE_VISIBILITY, which an override of 1 ignores)
-    if (gmem && (options.gmemBinning || gmemBinning_) && queue_.binningOk() && options.gmemBinningStage < 3) encodeOptions.visCullUse = true;
+    if (gmem && !(joins ? open_->smallTile : small) && (options.gmemBinning || gmemBinning_) &&
+        queue_.binningOk() && options.gmemBinningStage < 3) encodeOptions.visCullUse = true;
     if (staticFound >= 0 && (gmemOff_ & kGmemVerifyStatics) && !open_->statics[size_t(staticFound)].copy.empty()) {
         // the static words this draw would have made, against the group found by its key (the table is written again
         // by the draw's own encoding below, with the same words)
@@ -5294,6 +5372,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     if (!joins) {
+        // A refusal above appends neither head. Do not publish a CCU
+        // transition which the GPU will never see (skipRefused).
+        if (smallResolve_) hwInited_ = ccuSysmem_ = true;
+        if (waitResolve) render::waitForWordAtLeast(stream_, smallResolve_, render::kBlitFlushValue);
         size_t tuneIdx = ~size_t(0);
         {
             const Texture* first = pass.color0 != nullptr ? pass.color0 : pass.depth;
@@ -5315,6 +5397,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_ = takePass();
         if (move.temp) moveMask(*parked_, move);
         open_->pass = pass;
+        open_->smallTile = small;
+        open_->sameCcu = sameCcu;
+        open_->precedingResolve = waitResolve ? 0 : smallResolve_;
+        smallResolve_ = 0;
+        smallTarget_.reset();
         if (reload & 1u) open_->pass.load = LoadAction::kLoad;
         for (uint32_t i = 1; reload && i < kMaxColorOutputs; ++i) {
             if (reload & (1u << i)) open_->pass.more[i - 1].load = LoadAction::kLoad;
@@ -5603,7 +5690,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         const bool next = syncProgWords_ == 0 || std::max(longer, open_->lastProgramWords) > syncProgWords_;   // (setSyncProgLong)
         open_->lastProgramWords = longer;
         if (syncProg_ && next) {
-            into.waitForIdle();
+            // The very first program is already behind either the
+            // CCU mode-switch WFI or the preceding tile's draw drain.
+            if (!open_->smallTile || joins) into.waitForIdle();
             if (open_->dual) open_->sysStream.waitForIdle();
         }
     }
@@ -6214,6 +6303,7 @@ bool CommandBuffer::append(CommandBuffer& other) {
     counts_.copies += other.counts_.copies;
     counts_.clears += other.counts_.clears;
     counts_.gmemPasses += other.counts_.gmemPasses;
+    counts_.smallTiles += other.counts_.smallTiles;
     counts_.binnedPasses += other.counts_.binnedPasses;
     counts_.tiles += other.counts_.tiles;
     gridChanges_ += other.gridChanges_;
@@ -6475,6 +6565,14 @@ void CommandBuffer::closePass(bool flushCache) {
         open_ = std::move(parked_);
     }
     if (open_ == nullptr) {
+        // The draw after a small tile could be refused before it
+        // recorded a head. Non-render work must still see sysmem.
+        if (flushCache && smallResolve_) {
+            stream_.waitForIdle();
+            render::reg(stream_, a6xx::REG_A6XX_RB_CCU_CNTL, a6xx::rbCcuCntlSysmem());
+            smallResolve_ = 0;
+            smallTarget_.reset();
+        }
         if (flushCache && (!dirtyCcu_.empty() || needEndCcuFlush_)) {
             Piece tbl;
             std::string why;
@@ -6534,9 +6632,11 @@ void CommandBuffer::closePass(bool flushCache) {
                                      ? (open_->plan.tiles() <= 16 ? std::min(gmemMinDraws_, 10u)
                                                                    : open_->plan.tiles() <= 38 ? std::min(gmemMinDraws_, 12u) : gmemMinDraws_)
                                      : gmemMinDraws_;
+    const bool small = open_->smallTile && open_->gmem && open_->draws == 1 && !open_->goesOn &&
+        open_->clears == 1 && !open_->read && open_->written == 1 && !open_->wroteSsbo && !open_->missed;
     if (open_->dual) {
         // recorded both ways: tiles for a pass of enough draws (gmemWeight), else the sysmem words, head and all
-        const bool preferTiles = open_->singleExtra || weight >= effMinClose || open_->plan.samples > 1 || open_->promoted || layers >= kTileLayers;
+        const bool preferTiles = small || open_->singleExtra || weight >= effMinClose || open_->plan.samples > 1 || open_->promoted || layers >= kTileLayers;
         bool direct = false;
         if (preferTiles && open_->single && open_->draws >= 8 && open_->draws <= 11 && open_->fetches == 1 &&
             !open_->goesOn && !open_->clears && !open_->missed && open_->written == 1 && open_->read == 1 &&
@@ -6699,7 +6799,7 @@ void CommandBuffer::closePass(bool flushCache) {
         // alert left out of most frames while a finger moved on it. Such a pass draws every draw in its few tiles: its
         // draws' USE_VISIBILITY is ignored under CP_SET_VISIBILITY_OVERRIDE 1.
         uint64_t vsc = 0;
-        if ((open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0) {
+        if (!open_->smallTile && (open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0) {
             std::shared_ptr<Buffer> v = queue_.vscBuffer(&why);
             if (v == nullptr) {
                 retirePass();
@@ -6797,7 +6897,8 @@ void CommandBuffer::closePass(bool flushCache) {
             ++counts_.passes;
         } else {
             render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
-                               open_->clears, open_->clearWords, vsc, resolving, loads);
+                               open_->clears, open_->clearWords, vsc, resolving, loads,
+                               !small ? render::TileRun::Normal : open_->sameCcu ? render::TileRun::Next : render::TileRun::First);
         }
         if (gmemSplit_) {
             counts_.splitProposed = s.cut;
@@ -6891,10 +6992,20 @@ void CommandBuffer::closePass(bool flushCache) {
         m.coverLoad = open_->gmem ? (m.tileLoad & 1u) : 0; // actual GMEM target load only
         if (open_->wroteSsbo || open_->bufferStores) m.extra |= 2;
         // Outer pass tail only. GMEM also has its tile loads, stores and waits.
-        m.tail = deferEnd ? 8u : 1u | (open_->options.tailCcuFlush ? 2u : 0u) |
+        m.tail = small ? 7u : deferEnd ? 8u : 1u | (open_->options.tailCcuFlush ? 2u : 0u) |
                                  (open_->options.tailCacheFlush && (flushCache || open_->wroteSsbo) ? 4u : 0u);
     }
-    if (deferEnd) {
+    if (small) {
+        ++counts_.smallTiles;
+        dirtyCcu_.clear();
+        needEndCcuFlush_ = false;
+        if (flushCache) {
+            // Crossing a non-render boundary (including commit). A
+            // following ordinary render head does its own mode switch.
+            stream_.waitForIdle();
+            render::reg(stream_, a6xx::REG_A6XX_RB_CCU_CNTL, a6xx::rbCcuCntlSysmem());
+        }
+    } else if (deferEnd) {
         if (!open_->gmem) {
             if (open_->pass.color0 != nullptr) dirtyCcu_.push_back(open_->pass.color0->buffer().get());
             for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
@@ -6915,6 +7026,10 @@ void CommandBuffer::closePass(bool flushCache) {
         }
     }
     stampEnd(open_->tuneIdx);
+    if (small && !flushCache) {
+        smallResolve_ = open_->table + render::kTableBlitFlushAt;
+        smallTarget_ = open_->pass.color0->buffer();
+    }
     // A pass drawn in sysmem has its samples in memory: its resolves are the 2D engine's, after it (as the plug-in's
     // copy at -endEncoding was), each pixel's samples averaged into the resolveTexture
     const bool tiled = open_->gmem;

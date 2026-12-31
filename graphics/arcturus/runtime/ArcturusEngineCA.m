@@ -3814,7 +3814,7 @@ static bool hm_gmem_prefix;
 static bool hm_merge_rename;
 static bool hm_merge_stamps;
 static bool hm_glass_fold, hm_glass_probe;
-static bool hm_small_clear;
+static bool hm_small_clear, hm_small_tile;
 static bool hm_pass_merge;   /* metal_merge=NAME, or 1: a pass in tiles left open past passes that do not meet it (hm_device_policy) */
 static bool hm_cover, hm_cover_part, hm_cover_probe;
 static unsigned hm_split_probe;
@@ -4824,6 +4824,8 @@ hm_device_policy(uint32_t chip)
 		const bool counted = hm_vendor_way(chip, name, args, mine, "metal_mrt_count");
 		if (counted) arcturus_engine_set_mrt_count(1);
 		if (hm_vendor_way(chip, name, args, mine, "metal_tile_quiet")) arcturus_engine_set_tile_quiet(1);
+		hm_small_tile = hm_device_process(name) && hm_a650_way(chip, name, args, mine, "metal_small_tile", false);
+		if (hm_small_tile) hm_print("small-tile: A650 single colour clear and draw requested\n");
 		hm_small_clear = chip == 0x06050002u && hm_metal_opt_in(chip, name,
 		    mine && strstr(mine, "metal_small_clear=") ? mine : args, "metal_small_clear");
 		/* metal_clear_2d_bit=1, metal_clear_2d_marker=1: a clear by the 2D engine as the vendor's driver writes it (off) */
@@ -9733,6 +9735,7 @@ hm_touch_lat_on(void)
 		const unsigned minDraws = hm_fb_path == HM_FB_GMEM ? 0u : hm_gmem_draws();
 		const BOOL binning = gmem && hm_binning_on();
 		arcturus_engine_cb_set_gmem(_cb, gmem);
+		if (hm_small_tile) arcturus_engine_cb_set_small_tile(_cb, 1);
 		arcturus_engine_cb_set_gmem_min_draws(_cb, minDraws);
 		if (hm_fetch_blend) arcturus_engine_cb_set_fetch_log(_cb);
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
@@ -9953,6 +9956,7 @@ hm_touch_lat_on(void)
 /* (a completed buffer's passes that joined one left open before them: validation/arc-fetch) */
 - (BOOL)arcturusMergeForcedGMEM { return hm_fb_path == HM_FB_GMEM; }
 - (NSUInteger)arcturusMergedPasses { return arcturus_engine_cb_merged_passes(_cb); }
+- (NSUInteger)arcturusSmallTiles { return _cb ? arcturus_engine_cb_small_tiles(_cb) : 0; }
 - (NSUInteger)arcturusSmallClears
 {
 	unsigned alone = 0, heads = 0;

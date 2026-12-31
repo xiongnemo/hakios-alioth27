@@ -1011,6 +1011,26 @@ For a local pixel check, rebuild both the plug-in and ArcFetch and run
 fixture via its own environment. The production size and name checks
 stay in force for backboardd.
 
+### A650 single-tile colour pass
+
+`metal_small_tile=1` or `=NAME` opts in. It defaults to off. `=0` disables
+it. One Clear/Store colour attachment, one ordinary draw and one GMEM
+tile are required. The encoder skips visibility binning and executes the
+draw unconditionally. Only level-zero single-sample 2D RGBA8/BGRA8
+unorm or RGBA16Float targets up to 448 on each axis qualify. External
+surfaces, aliases, framebuffer fetch, device writes, depth, stencil,
+resolves, merge and a forced sysmem route stay out. A further draw can
+still select the ordinary direct recording. Clear alone is unchanged.
+
+A series keeps the GMEM CCU partition between tiles. Each draw drains
+before the store. The resolve clean precedes the colour and cache flush
+timestamps. The next texture consumer also waits on the resolve word
+before invalidation. The last tile restores sysmem after an idle wait.
+The experiment leaves RB_CCU_CNTL and RB_BLIT_INFO values unchanged.
+Use ArcFetch's `rc.fill-fixed-tile` and check the actual small-tile hit
+counts as well as the readbacks. A 448-square RGBA16Float target needs
+two tiles and serves as a negative control.
+
 ### Small direct-render clears
 
 On A650, `metal_small_clear=backboardd` (default off, `=0` off, `=1`

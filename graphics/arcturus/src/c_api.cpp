@@ -1732,6 +1732,15 @@ void arcturus_engine_cb_set_gmem(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmem(on != 0);
 }
 
+void arcturus_engine_cb_set_small_tile(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setSmallTile(on != 0); });
+    cb->cb->setSmallTile(on != 0);
+}
+unsigned arcturus_engine_cb_small_tiles(arcturus_engine_cb* cb) {
+    syncOne(cb);
+    return cb->cb->counts().smallTiles;
+}
+
 void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb* cb, unsigned bits) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
     cb->cb->setGmemOff(bits);

@@ -239,7 +239,7 @@ public:
     // What the buffer holds, counted as it is recorded: passes opened (each a pass start, its flushes and the wait for
     // idle at its tail, which is a fixed cost whatever is drawn), the draws in them, and dispatches, copies and clears
     // (each a pass of its own). What a frame's GPU time goes to is read off these beside the time (metal_fps).
-    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0, smallClears = 0, smallHeads = 0;
+    struct Counts { uint32_t passes = 0, draws = 0, dispatches = 0, copies = 0, clears = 0, gmemPasses = 0, tiles = 0, binnedPasses = 0, mergedPasses = 0, smallClears = 0, smallHeads = 0, smallTiles = 0;
                     // Last tiled pass, for the single-pass device pixel check.
                     uint32_t splitProposed = 0, splitLast = 0, splitAt = 0, splitFirst = 0, splitRest = 0;
                     uint32_t coverAsked = 0, coverKnown = 0, coverFull = 0, coverDropped = 0, coverLoads = 0, coverPlates = 0, coverHidden = 0; };   // rectangles examined, known, full, draws and load events omitted
@@ -431,6 +431,7 @@ public:
     std::vector<DrawTime> drawTimes() const;
     // render::Options::gmem for this buffer's draws besides each draw's own (both must allow it): the C API's switch
     void setGmem(bool on) { gmem_ = on; }
+    void setSmallTile(bool on) { smallTile_ = on; }
     // GMEM's refinements off, for a bisect on the phone: kGmemWholeArea tiles the whole window whatever the draws touch,
     // kGmemEveryAttachment loads and stores every attachment, kGmemFetchBarrier orders a fetch by the barrier;
     // kGmemFetchNoBarrier leaves a tile's fetch to the rasterizer's ordering alone, kGmemOrderAll puts every draw of a
@@ -700,6 +701,11 @@ private:
     struct HeavyChange { uint32_t peak, draws, fetches, tiles; };
     std::vector<HeavyChange> heavyChanges_;   // independent of profiling and its stamp limit
     bool gmemBinning_ = false;
+    bool smallTile_ = false;
+    // A one-tile colour job left the CCU in GMEM mode. Its table
+    // remains live for an explicit dependency on the resolve event.
+    uint64_t smallResolve_ = 0;
+    std::shared_ptr<Buffer> smallTarget_;
     bool syncProg_ = kSyncProgDefault;   // (setSyncProg)
     uint32_t syncProgWords_ = 0;         // (setSyncProgLong; 0: whatever the length)
     bool nullFsTextures_ = false;
@@ -760,6 +766,8 @@ private:
         useEvict_ = 0;
         hwInited_ = false;
         ccuSysmem_ = false;
+        smallResolve_ = 0;
+        smallTarget_.reset();
         dirtyCcu_.clear();
         needEndCcuFlush_ = false;
         nullTex_.reset();
@@ -836,6 +844,8 @@ private:
         Span spans[2][2];
         uint32_t wide[4] = {~0u, ~0u, 0, 0};
         bool solidHead = false;  // direct 3D clear, still in the CCU
+        bool smallTile = false, sameCcu = false;
+        uint64_t precedingResolve = 0;
         bool coverUnsafe = false, overwrite = false;
         std::vector<std::pair<uint32_t, CoverGeometry>> covers;   // opaque draws whose rectangle is to be read at the submit
         std::vector<Plate> plates;
