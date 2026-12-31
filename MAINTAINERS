@@ -603,6 +603,8 @@ T:	workbench/phone_ready_test.py
 T:	workbench/release_test.py
 D:	tools/README.md
 D:	scripts/README.md
+D:	Documentation/alioth-kit.md
+D:	Documentation/alioth-kit.zh.md
 D:	workbench/README.md
 D:	CONTRIBUTING.md
 D:	Documentation/release.ru.md
