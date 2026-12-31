@@ -10862,7 +10862,7 @@ struct SplitRun {
 };
 SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false, bool keep = false,
                       unsigned n = 114, unsigned end = 9, bool masked = false, bool alias = false, bool rewrite = false,
-                      unsigned layout30 = 0, bool again = false) {
+                      unsigned layout30 = 0, bool again = false, bool recut = false, bool compressed = false) {
     constexpr unsigned W = 1080, H = 2400;
     auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
     auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kR32Float);
@@ -10874,9 +10874,29 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
     pass.more[1].store = StoreAction::kDontCare;
     pass.more[0].load = keep ? LoadAction::kLoad : LoadAction::kDontCare;
     pass.more[1].load = LoadAction::kDontCare;
-    const auto sz = a->bytesPerRow()*H;
+    auto rows = a;
+    const auto sz = rows->bytesPerRow()*H;
     auto* pixels = static_cast<uint8_t*>(a->contents());
     std::memset(pixels, 0x32, sz);
+    auto transfer = [&](Texture& src, Texture& dst) {
+        auto cmd = r.queue->commandBuffer();
+        const render::BlitRect box{0, 0, W, H};
+        CHECK(cmd->blit(src, 0, box, dst, 0, box, false));
+        cmd->commit();
+        cmd->waitUntilCompleted();
+        CHECK(cmd->status() == CommandBuffer::kCompleted);
+    };
+    if (compressed) {
+        TextureDesc desc = a->desc();
+        desc.compressed = true;
+        std::string why;
+        a = Texture::make(*r.gpu, desc, &why);
+        if (!a && why.find("this build has none") != std::string::npos) return {~0u, 0, 0};
+        CHECK(a && a->compressed());
+        if (!a) return {};
+        pass.color0 = a.get();
+        transfer(*rows, *a);
+    }
     std::memset(b->contents(), 0x28, b->bytesPerRow()*H);
     std::vector<uint8_t> ref(pixels, pixels + sz), mask(b->bytesPerRow()*H, 0x28);
     r.fake->setTestShadePair(pairRow);
@@ -10907,8 +10927,8 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
     }
     for (unsigned i = 0; i < n; ++i) {
         // (again: c1 is read twice, a plain draw between the two: the first place to cut is the wrong one)
-        const bool write = (i >= end - 4 && i < end - (again ? 3u : 1u)) || (rewrite && i == 56);
-        const bool consume = i == end - 1 || (late && i == 57) || (again && i == end - 3);
+        const bool write = (recut && (i == 2 || i == 7)) || (i >= end - 4 && i < end - (again ? 3u : 1u)) || (rewrite && i == 56);
+        const bool consume = (recut && (i == 3 || i == 10)) || i == end - 1 || (late && i == 57) || (again && i == end - 3);
         Draw d = wholeDraw(6, W, H);
         Scissor s = i < end ? (partial ? Scissor{163, 721, 327, 108} : Scissor{0,0,W,H})
                             : (i == end ? Scissor{0,0,W,H} : Scissor{(i*31)%980,(i*53)%2300,87,85});
@@ -10917,11 +10937,11 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
         Bindings vs;
         if (alias && i + 1 == n) vs.buffers.push_back({b->buffer().get(), 0});
         // Twenty runs separated by a plain draw, 85 c0 fetches plus the early c1 read.
-        bool fetch = i >= end && (layout30 ? (i-end >= 100 || (i-end)%5 != 1) : i < end+85);
+        bool fetch = recut ? i > 3 : i >= end && (layout30 ? (i-end >= 100 || (i-end)%5 != 1) : i < end+85);
         CHECK(cb->draw(write ? mrt : consume ? read : fetch ? fb : plain, pass, d, vs, {}));
         for (unsigned y = s.y; y < s.y + s.height; ++y) {
             auto* m = mask.data() + y * b->bytesPerRow() + 8*s.x;
-            pairRow(ref.data() + y*a->bytesPerRow() + 4*s.x, write ? m : nullptr, consume ? m : nullptr, s.width);
+            pairRow(ref.data() + y*rows->bytesPerRow() + 4*s.x, write ? m : nullptr, consume ? m : nullptr, s.width);
         }
     }
     cb->commit();
@@ -10930,6 +10950,7 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
     if (after.faults != before.faults) std::printf("       %s\n", after.lastFault.c_str());
     CHECK(cb->status() == CommandBuffer::kCompleted);
     CHECK_EQ(after.faults, before.faults);
+    if (compressed) transfer(*a, *rows);
     CHECK(!std::memcmp(ref.data(), pixels, sz));
     if (keep) CHECK(!std::memcmp(mask.data(), b->contents(), mask.size()));
     static std::string lines;
@@ -10938,7 +10959,7 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
     CHECK_EQ(cb->logFrameMap([](const char* line) { lines += line; }, seen), n >= 60);
     if (!on) CHECK(lines.find("frP: split") == std::string::npos);
     if (alias) CHECK(lines.find("why=binding") != std::string::npos);
-    if (layout30 && on && n >= 96 && !alias) {
+    if (layout30 && on && n >= 96 && !alias && end <= 16) {
         char cut[64];
         std::snprintf(cut, sizeof(cut), "why=split last=%u cut=%u tiles=30+10", end - 1, end);
         CHECK(lines.find(late ? "why=late last=57 cut=0 tiles=30+0" : cut) != std::string::npos);
@@ -10993,6 +11014,22 @@ TEST(gmem_split30_follows_a_cut_that_moves) {
         // a read far behind still keeps it whole, and spoils nothing for the next
         CHECK_EQ(splitPicture(r, true, true, true, false, false, 114, 9, false, false, false, layout).tiles, 30u);
         CHECK_EQ(splitPicture(r, true, false, true, false, false, 114, 7, false, false, false, layout).tiles, 40u);
+    }
+}
+
+// c1 read at draw 4, write at 8, read at 11, write again then last read at
+// 16 or 17 (one-based). The rest must begin with a valid c0 fetch after
+// each reset. Cross the length limit in both directions on one queue.
+TEST(gmem_split30_repeated_restarts_at_the_cut_limit) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    for (bool compressed : {false, true}) for (unsigned layout : {1u, 2u}) {
+        Rig r;
+        for (unsigned end : {16u, 17u, 16u}) {
+            const auto result = splitPicture(r, true, false, true, false, false, 120, end, false, false,
+                                             false, layout, false, true, compressed);
+            if (compressed && result.tiles == ~0u) break; // Mesa layout helper unavailable
+            CHECK_EQ(result.tiles, end == 16 ? 40u : 30u);
+        }
     }
 }
 
