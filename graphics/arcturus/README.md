@@ -1011,25 +1011,50 @@ For a local pixel check, rebuild both the plug-in and ArcFetch and run
 fixture via its own environment. The production size and name checks
 stay in force for backboardd.
 
-### A650 single-tile colour pass
+### A650 small colour passes
 
-`metal_small_tile=1` or `=NAME` opts in. It defaults to off. `=0` disables
-it. One Clear/Store colour attachment, one ordinary draw and one GMEM
-tile are required. The encoder skips visibility binning and executes the
-draw unconditionally. Only level-zero single-sample 2D RGBA8/BGRA8
-unorm or RGBA16Float targets up to 448 on each axis qualify. External
-surfaces, aliases, framebuffer fetch, device writes, depth, stencil,
-resolves, merge and a forced sysmem route stay out. A further draw can
-still select the ordinary direct recording. Clear alone is unchanged.
+`metal_small_tile=1` or `=NAME` opts in. It defaults to off. Use
+`=0` to disable it. The following limits never enable the path.
 
-A series keeps the GMEM CCU partition between tiles. Each draw drains
-before the store. The resolve clean precedes the colour and cache flush
-timestamps. The next texture consumer also waits on the resolve word
-before invalidation. The last tile restores sysmem after an idle wait.
-The experiment leaves RB_CCU_CNTL and RB_BLIT_INFO values unchanged.
-Use ArcFetch's `rc.fill-fixed-tile` and check the actual small-tile hit
-counts as well as the readbacks. A 448-square RGBA16Float target needs
-two tiles and serves as a negative control.
+| Word | Default | Effect |
+| --- | --- | --- |
+| `metal_small_tile_max=N` | 1 | Cap the actual tile count at 1, 2 or 3. At 3 the longer edge can reach 640 pixels. Otherwise both edges must fit 448. |
+| `metal_small_tile_draws=N` | 1 | Accept 1 through 4 ordinary draws, each safe to run in every tile. |
+
+An absent, duplicate, malformed or out-of-range limit gives 1. The
+single-sample level-zero 2D target must be RGBA8/BGRA8 unorm or
+RGBA16Float with Clear and Store. External targets, alias hazards,
+fetches, queries, indirect draws, storage writes, depth, stencil,
+resolves, merge and forced sysmem stay out. Clear alone is unchanged.
+At caps 2 and 3 the encoder can also accept bound auxiliary colours
+that the entire pass leaves untouched. It sizes c0 on a trial layout,
+retains the complete layout while recording and checks every later draw.
+A read, write, clear or resolve of another attachment disqualifies
+the shortcut. Direct fallback retains the whole pass. Forced GMEM
+retains bins for the actual dependencies.
+
+Every tile executes the draw buffer without a visibility stream. The
+draws drain before the store and each intermediate store drains before
+the next clear reuses GMEM. A series keeps the GMEM CCU partition.
+The last store's resolve clean precedes colour and cache flush
+timestamps. A consumer waits for the resolve word before sampling,
+including when the first texture access arrives on a later draw.
+The final boundary restores sysmem after an idle wait. RB_CCU_CNTL
+and RB_BLIT_INFO retain their original values.
+
+Start with `metal_small_tile=backboardd metal_small_tile_max=2`.
+Check the existing sampled pass log for `frP: small`. Match q and p
+with `pT:` or the frame map. The hexadecimal att, clear and need
+masks identify bound, cleared and drawn or fetched colours.
+`why=taken` confirms the shortcut. Use the corresponding t field
+for actual tiles. A candidate exceeding the draw cap reports count,
+a later incompatible access reports later. No reads or writes to the
+device are added for this log.
+
+ArcFetch's `rc.fill-fixed-tile` checks the original single-tile path.
+`rc.fill-fixed-caps` checks two- and three-tile FP16 passes with
+per-pixel seam checks on shared and compressed textures. See the
+[fixture and expected counts](runtime/validation/arc-fetch/README.md#two-and-three-tile-rows).
 
 ### Small direct-render clears
 

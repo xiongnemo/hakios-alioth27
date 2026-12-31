@@ -1736,6 +1736,14 @@ void arcturus_engine_cb_set_small_tile(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setSmallTile(on != 0); });
     cb->cb->setSmallTile(on != 0);
 }
+void arcturus_engine_cb_set_small_tile_limits(arcturus_engine_cb* cb, unsigned tiles, unsigned draws) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, tiles, draws] { cb->cb->setSmallTileLimits(tiles, draws); });
+    cb->cb->setSmallTileLimits(tiles, draws);
+}
+unsigned arcturus_engine_cb_small_blocks(arcturus_engine_cb* cb) {
+    syncOne(cb);
+    return cb->cb->counts().smallBlocks;
+}
 unsigned arcturus_engine_cb_small_tiles(arcturus_engine_cb* cb) {
     syncOne(cb);
     return cb->cb->counts().smallTiles;

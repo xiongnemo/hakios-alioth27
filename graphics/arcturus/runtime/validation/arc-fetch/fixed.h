@@ -9,6 +9,7 @@
 
 @protocol FixedTileCount
 - (NSUInteger)arcturusSmallTiles;
+- (NSUInteger)arcturusSmallBlocks;
 @end
 
 // One isolated command buffer. Only an actual Metal timeout delivered
@@ -56,19 +57,21 @@ static struct {
 } fixedSmall;
 
 static struct {
-    BOOL check, enabled, sysmem;
-    unsigned batches, hits;
+    BOOL check, enabled, sysmem, extended;
+    unsigned batches, hits, blocks, cap;
 } fixedTile;
 
 // The per-process probe exposes the layout. Only arcturusSplitTrial:
 // changes routing, and this benchmark never calls that selector.
 static BOOL fixedArgs(char *args, size_t cap, const char *variant)
 {
-    const char *fb, *clear, *tile;
-    size_t f, c, t;
+    const char *fb, *clear, *tile, *capArg;
+    size_t f, c, t, m;
     if (!hm_device_option(args, "metal_fb", &fb, &f) ||
         !hm_device_option(args, "metal_small_clear", &clear, &c) ||
-        !hm_device_option(args, "metal_small_tile", &tile, &t)) return NO;
+        !hm_device_option(args, "metal_small_tile", &tile, &t) ||
+        !hm_device_option(args, "metal_small_tile_max", &capArg, &m)) return NO;
+    if (capArg && (!tile || m != 1 || *capArg < '1' || *capArg > '3')) return NO;
     const BOOL sysmem = f == strlen("sysmem:ArcFetch") && !memcmp(fb, "sysmem:ArcFetch", f);
     fixedSmall.gmem = f == strlen("gmem:ArcFetch") && !memcmp(fb, "gmem:ArcFetch", f);
     fixedSmall.enabled = (c == 1 && *clear == '1') || (c == strlen("ArcFetch") && !memcmp(clear, "ArcFetch", c));
@@ -78,6 +81,9 @@ static BOOL fixedArgs(char *args, size_t cap, const char *variant)
         if (!fixedTile.enabled && !(t == 1 && *tile == '0')) return NO;
         fixedTile.check = YES;
         fixedTile.sysmem = sysmem;
+        fixedTile.extended = capArg != NULL;
+        fixedTile.cap = capArg ? (unsigned)(*capArg - '0') : 1;
+        if (fixedTile.extended) report("fixed requested_small_tile_max=%u", fixedTile.cap);
         report("fixed requested_small_tile=%.*s", (int)t, tile);
     }
     if (!hm_split_probe_tiles(0x06050002u, "ArcFetch", args)) {
@@ -115,22 +121,23 @@ static BOOL fixedCheckClears(id<MTLCommandBuffer> cb, unsigned pixels, struct fi
 
 // The option requests a policy. Only the completed command buffer can
 // tell us whether any of these passes actually used the small-tile path.
-static BOOL fixedCheckTiles(id<MTLCommandBuffer> cb, unsigned w, unsigned h, BOOL fp16,
-                            struct fixedTrial trial, const char *label, unsigned *hits)
+static BOOL fixedRoute(id<MTLCommandBuffer> cb, const char *label, unsigned want, unsigned blocks,
+                       unsigned *hits, unsigned *actual)
 {
-    if (![cb respondsToSelector:@selector(arcturusSmallTiles)]) {
-        report("FAIL fixed missing arcturusSmallTiles");
+    if (!blocks || ![cb respondsToSelector:@selector(arcturusSmallTiles)] ||
+        (fixedTile.extended && ![cb respondsToSelector:@selector(arcturusSmallBlocks)])) {
+        report("FAIL fixed missing plan or small-tile counters %s", label);
         return NO;
     }
-    const unsigned want = fixedExpectedTiles(fixedTile.enabled, fixedTile.sysmem, w, h, fp16, trial);
     const NSUInteger got = [(id<FixedTileCount>)cb arcturusSmallTiles];
-    if (got != want) {
-        report("FAIL fixed tiles %s draw=%u tag=%u got=%lu want=%u", label, trial.draw, trial.tag, (unsigned long)got, want);
+    const NSUInteger count = fixedTile.extended ? [(id<FixedTileCount>)cb arcturusSmallBlocks] : 0;
+    if (got != want || (fixedTile.extended && count != want*blocks)) {
+        report("FAIL fixed tiles %s passes=%lu want=%u blocks=%lu want_blocks=%u", label, (unsigned long)got, want,
+               (unsigned long)count, want*blocks);
         return NO;
     }
-    ++fixedTile.batches;
-    fixedTile.hits += (unsigned)got;
     *hits = (unsigned)got;
+    *actual = (unsigned)count;
     return YES;
 }
 
@@ -153,6 +160,8 @@ static BOOL fixedCopy(id<MTLCommandQueue> q, id<MTLTexture> const *targets, id<M
     [copy waitUntilCompleted];
     return copy.status == MTLCommandBufferStatusCompleted && !copy.error;
 }
+
+#include "fixed_seam.h"
 
 static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderPipelineState> pipe,
                       unsigned w, unsigned h, BOOL priv, MTLPixelFormat format)
@@ -198,12 +207,16 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
         report("FAIL fixed layout %s", label);
         return NO;
     }
+    const unsigned blocks = fixedBlocks(w, h, fp16);
+    const unsigned eligible = fixedExpectedPasses(fixedTile.enabled, fixedTile.sysmem, fixedTile.cap, blocks, 1);
+    if (fixedTile.extended)
+        report("fixed plan %s max=%u blocks=%u expected_draw_hit=%u", label, fixedTile.cap, blocks, eligible);
     // Keep the existing square shared data rows byte-for-byte compatible.
     if (!fixedTile.check && !priv && w == h) snprintf(label, sizeof(label), "side=%u", w);
     double slopes[2][FixedRounds], times[2][2][FixedRounds];
     for (unsigned round = 0; round <= FixedRounds; ++round) {
         double us[2][FixedCounts], mhz[2][FixedCounts];
-        unsigned hits[2][2];
+        unsigned hits[2][2], actual[2][2];
         for (unsigned step = 0; step < 2*FixedCounts; ++step) @autoreleasepool {
             struct fixedTrial trial = fixedTrialAt(round, step);
             unsigned n = fixedCounts[trial.index];
@@ -246,7 +259,16 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
                 return NO;
             }
             if (!fixedCheckClears(cb, w*h, trial, label)) return NO;
-            if (fixedTile.check && !fixedCheckTiles(cb, w, h, fp16, trial, label, &hits[trial.draw][trial.index])) return NO;
+            if (fixedTile.check) {
+                const unsigned d = trial.draw, k = trial.index;
+                if (!fixedRoute(cb, label, eligible && d ? n : 0, blocks, &hits[d][k], &actual[d][k])) {
+                    report("FAIL fixed route n=%u draw=%u tag=%u", n, d, trial.tag);
+                    return NO;
+                }
+                ++fixedTile.batches;
+                fixedTile.hits += hits[d][k];
+                fixedTile.blocks += actual[d][k];
+            }
             NSString *perf = [(id)cb respondsToSelector:@selector(arcturusPerf)] ? [(id<FillPerf>)cb arcturusPerf] : nil;
             struct glassTime sample;
             if (!glassReadTime(perf.UTF8String, &sample)) {
@@ -286,8 +308,10 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
             if (fixedTile.check) {
                 for (unsigned i = 0; i < 2; ++i) times[d][i][round-1] = a[i];
                 slopes[d][round-1] = (a[1] - a[0]) / (fixedCounts[1] - fixedCounts[0]);
-                report("fixed %s draw=%u round=%u us=%.2f,%.2f MHz=%.0f,%.0f small_tiles=%u,%u",
-                       label, d, round, a[0], a[1], b[0], b[1], hits[d][0], hits[d][1]);
+                char extra[40] = "";
+                if (fixedTile.extended) snprintf(extra, sizeof(extra), " blocks=%u,%u", actual[d][0], actual[d][1]);
+                report("fixed %s draw=%u round=%u us=%.2f,%.2f MHz=%.0f,%.0f small_tiles=%u,%u%s",
+                       label, d, round, a[0], a[1], b[0], b[1], hits[d][0], hits[d][1], extra);
                 continue;
             }
             struct fixedFit fit = fixedFitTime(a);
@@ -303,6 +327,10 @@ static BOOL fixedSize(id<MTLDevice> device, id<MTLCommandQueue> q, id<MTLRenderP
         else
             report("fixed total %s draw=%u median_us=%.3f bad=0", label, d, fixedMedian(slopes[d]));
     }
+    if (fixedTile.extended && fp16 && blocks > 1 && !fixedSeam(q, targets, staging, image, w, h, label)) {
+        report("FAIL fixed seam %s", label);
+        return NO;
+    }
     return YES;
 }
 
@@ -311,9 +339,15 @@ static int runFixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
     const BOOL fp16 = !strcmp(variant, "fixed16");
     const MTLPixelFormat format = fp16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
     NSError *error = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:fillSource options:nil error:&error];
+    const BOOL extend = fp16 && fixedTile.extended;
+    NSString *source = extend ? [fillSource stringByAppendingString:fixedSeamSource] : fillSource;
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
     id<MTLRenderPipelineState> pipe = lib ? fillPipeFormat(device, lib, "fl_half", false, format) : nil;
-    if (!q || !pipe) {
+    if (extend && lib) {
+        fixedGrid[0] = fillPipeFormat(device, lib, "fl_grid", false, format);
+        fixedGrid[1] = fillPipeFormat(device, lib, "fl_next", false, format);
+    }
+    if (!q || !pipe || (extend && (!fixedGrid[0] || !fixedGrid[1]))) {
         report("FAIL fixed setup code=%ld %.120s", (long)error.code, error ? error.localizedDescription.UTF8String : "-");
         return 1;
     }
@@ -323,8 +357,8 @@ static int runFixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
     }
     report("fixed n=%s rounds=%u", fixedTile.check ? "1,8" : "1,8,22,44", FixedRounds);
     for (unsigned priv = fp16 && !fixedTile.check ? 1 : 0; priv < 2; ++priv) {
-        for (unsigned j = 0; j <= FixedSizes; ++j) @autoreleasepool {
-            const struct fixedShape size = fixedShapeAt(j);
+        for (unsigned j = 0; j <= FixedSizes + (extend ? FixedExtra : 0); ++j) @autoreleasepool {
+            const struct fixedShape size = j <= FixedSizes ? fixedShapeAt(j) : fixedExtra[j-FixedSizes-1];
             if ((fp16 || fixedTile.check) && size.w*size.h < 65536) continue;
             if (!fixedSize(device, q, pipe, size.w, size.h, priv, format)) {
                 report("FAIL done fill v=%s size=%ux%u request=%s", variant, size.w, size.h, priv ? "private" : "shared");
@@ -332,7 +366,8 @@ static int runFixed(id<MTLDevice> device, id<MTLCommandQueue> q, const char *var
             }
         }
     }
-    if (fixedTile.check) report("small-tiles checked=%u hits=%u", fixedTile.batches, fixedTile.hits);
+    if (fixedTile.extended) report("small-tiles checked=%u hits=%u blocks=%u", fixedTile.batches, fixedTile.hits, fixedTile.blocks);
+    else if (fixedTile.check) report("small-tiles checked=%u hits=%u", fixedTile.batches, fixedTile.hits);
     if (fixedSmall.check) report("small-clears checked=%u hits=%u", fixedSmall.batches, fixedSmall.hits);
     report("PASS done fill v=%s", variant);
     return 0;

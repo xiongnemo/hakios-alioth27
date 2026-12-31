@@ -508,6 +508,48 @@ square groups retain their `side=` rows and totals. Other groups include
 size, format, requested storage mode and observed layout. The same
 `test_glass.c` command above checks the schedule, byte reference and fit.
 
+### Two and three tile rows
+
+Use `rc.fill-fixed-caps` for four independent `fixed16` processes in
+the order off/2, on/2, on/3, off/3. To repeat one arm, run its command
+from that file. Keep the automatic framebuffer route, clocks and counters
+as above. An explicit `metal_small_tile_max=1`, `2` or `3` beside
+`metal_small_tile=0` or `1` selects the extended test. The cap alone
+cannot enable the route. The app rejects ambiguous or missing switch
+values in this test. Omitting the cap retains the single-tile job above.
+
+The FP16 workload checks the same four shapes in both shared linear and
+private UBWC storage at every cap. The fixture uses the full clear area.
+The expected number of tile rows per pass is one for 256×320, two for
+448×448 and 384×448, and three for 448×640. Require eight layout and
+plan rows, 96 timed rows, 16 totals with `bad=0`, and 1,008 checked
+images including warm-up. The plan row states the expectation. In each
+completed command buffer `arcturusSmallTiles` counts actual fast passes
+and `arcturusSmallBlocks` counts their tiles. The measured `small_tiles`
+and `blocks` pairs both follow N=1,8. A two-row hit must give
+`small_tiles=1,8 blocks=2,16`, for example. Off, clear-only, forced
+sysmem and shapes exceeding the cap require zero in both counters.
+
+| FP16 policy | checked | hits | blocks |
+| --- | ---: | ---: | ---: |
+| Off at any cap | 224 | 0 | 0 |
+| On, max 1 | 224 | 126 | 126 |
+| On, max 2 | 224 | 378 | 630 |
+| On, max 3 | 224 | 504 | 1008 |
+
+The above counts exclude 12 untimed `fixed seam` rows, two per multi-row
+shape and layout. Each uses a single command buffer. A scissored draw
+writes pixel coordinates, a changing tag and a clear border. The next
+pass immediately samples that texture one pixel diagonally away, with
+clamped edges and permuted channels. The second trial reverses direction
+and reuses the same textures. The CPU checks every half-float byte of
+both images against independently computed values. Require `bad=0` in
+every row, `passes=2 blocks=4` or `passes=2 blocks=6` on hits, and
+`passes=0 blocks=0` otherwise. A missing counter, incorrect route or
+pixel mismatch fails the run. Require `PASS done fill v=fixed16` for
+each PID. The host `test_glass.c` checks counts and deliberate byte
+errors on either side of the seams, at the outer edges and across tags.
+
 ### Small single-tile comparison
 
 Run `rc.fill-fixed-tile` with the same process permissions and counters.

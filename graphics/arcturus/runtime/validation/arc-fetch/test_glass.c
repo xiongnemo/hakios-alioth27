@@ -140,6 +140,76 @@ static void checkFixedTiles(void)
     puts("fixed tile schedule PASS");
 }
 
+static void checkFixedSeams(unsigned w, unsigned h)
+{
+    static _Float16 a[448*640][4], b[448*640][4];
+    assert(w <= 448 && h <= 640 && (w*8)%256 == 0);
+    for (unsigned flip = 0; flip < 2; ++flip) {
+        // Construct A in clear and scissored-draw order. Sample that
+        // actual host image into B independently of the pixel oracle.
+        for (unsigned i = 0; i < w*h; ++i)
+            memcpy(a[i], (_Float16[]){flip, 1, 1-flip, 1}, 8);
+        for (unsigned y = 5; y < h-11; ++y) for (unsigned x = 3; x < w-7; ++x) {
+            const unsigned key = 1 + (x >> 8) + 4*(y >> 8) + flip*64;
+            memcpy(a[w*y+x], (_Float16[]){(x&255)/256.f, (y&255)/256.f, key/256.f, .5f}, 8);
+        }
+        for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+            const int dx = flip ? -1 : 1;
+            unsigned u = (unsigned)fmin(w-1, fmax(0, (int)x+dx));
+            unsigned v = (unsigned)fmin(h-1, fmax(0, (int)y-dx));
+            const _Float16 *p = a[v*w+u];
+            memcpy(b[y*w+x], (_Float16[]){p[1],p[2],p[0],p[3]}, 8);
+        }
+        for (unsigned read = 0; read < 2; ++read) {
+            unsigned char *raw = (unsigned char *)(read ? b : a);
+            assert(!fixedSeamDiff(raw, w, h, flip, read).bad);
+            assert(fixedSeamDiff(raw, w, h, 1-flip, read).bad == w*h);
+            // Corrupt the top and bottom edges, both sides of row 224
+            // and, on the three-row image, both sides of row 448.
+            const unsigned rows[] = {0, h-1, 223, 224, 447, 448};
+            const unsigned count = h == 640 ? 6 : 4;
+            for (unsigned i = 0; i < count; ++i) raw[8*(w*rows[i] + 11)+i] ^= 1;
+            struct fixedDiff d = fixedSeamDiff(raw, w, h, flip, read);
+            assert(d.bad == count && d.first == 11);
+        }
+    }
+}
+
+static void checkFixedCaps(void)
+{
+    const unsigned expectedHits[] = {0,126,378,504}, expectedBlocks[] = {0,126,630,1008};
+    const struct fixedShape sizes[] = {{256,320}, {448,448}, {384,448}, {448,640}};
+    const unsigned plans[] = {1,2,2,3};
+    assert(FixedExtra == 2 && !fixedBlocks(384,448,0));
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned w = sizes[i].w, h = sizes[i].h;
+        assert(fixedBlocks(w, h, 1) == plans[i]);
+        if (i >= 2) assert(fixedExtra[i-2].w == w && fixedExtra[i-2].h == h);
+        if (i) checkFixedSeams(w, h);
+    }
+    for (unsigned cap = 1; cap <= 3; ++cap) for (unsigned on = 0; on <= 1; ++on) {
+        unsigned hits = 0, blocks = 0, batches = 0, outputs = 0, pairs = 0;
+        for (unsigned layout = 0; layout < 2; ++layout) for (unsigned i = 0; i < 4; ++i) {
+            unsigned n = plans[i];
+            assert(!fixedExpectedPasses(on, 1, cap, n, 8));
+            if (n > 1) pairs += 2*fixedExpectedPasses(on, 0, cap, n, 2);
+            for (unsigned r = 0; r <= FixedRounds; ++r) for (unsigned k = 0; k < 2*FixedCounts; ++k) {
+                const struct fixedTrial t = fixedTrialAt(r,k);
+                if (t.index > 1) continue;
+                unsigned got = fixedExpectedPasses(on, 0, cap, n, t.draw ? fixedCounts[t.index] : 0);
+                hits += got;
+                blocks += got*n;
+                outputs += fixedCounts[t.index];
+                ++batches;
+            }
+        }
+        assert(batches == 224 && outputs == 1008);
+        assert(hits == expectedHits[cap*on] && blocks == expectedBlocks[cap*on]);
+        assert(pairs == (!on || cap == 1 ? 0u : cap == 2 ? 16u : 24u));
+    }
+    puts("fixed caps and seam references PASS");
+}
+
 static void checkFixedSizes(void)
 {
     static unsigned char image[8*448*448];
@@ -223,6 +293,7 @@ int main(void)
     checkFixed();
     checkFixedSizes();
     checkFixedTiles();
+    checkFixedCaps();
     glassBackdrop(backdrop);
     assert(glassSample(backdrop, 0., 0., 0) == 212./255.);
     assert(glassSample(backdrop, .25, .25, 0) == 211.25/255.);
