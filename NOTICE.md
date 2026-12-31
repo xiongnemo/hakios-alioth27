@@ -1,5 +1,32 @@
 # Licences and third-party notices
 
+## Source and notices for the alioth pre-release
+
+**Source for the APSL-covered software is available under the Apple Public Source License 2.0.**
+The kit has a `source/` tree. For a separate prebuilt archive, use the build commit in its `BUILD` file
+in the [source repository](https://github.com/xiongnemo/hakios-alioth27). Check out that exact revision.
+`kernel/UPSTREAM` pins [XNU](https://github.com/apple-oss-distributions/xnu/tree/ac9718fb1af618d5ce8678d0dc6e8a58f252216f).
+The changes, build scripts and dependency versions are in this repository. The loader, init programs,
+HakiOS libraries and kernel changes retain their original licences, as described below. See
+[APSL 2.0](LICENSES/other/APSL-2.0) and the [project MIT notice](LICENSES/preferred/MIT).
+
+Keep this notice, the complete `LICENSES/` directory and both Arcturus files listed below together
+in each distribution. Paths here are relative to the source tree or to the archive's `licenses/` directory.
+
+| Component | Files to retain |
+| --- | --- |
+| Arcturus Engine | [LICENSE](graphics/arcturus/LICENSE) and [NOTICE](graphics/arcturus/NOTICE) |
+| Mesa 25.0.7 compiler, Freedreno and support code linked into Arcturus | [Third-party notices](LICENSES/third-party/Mesa-25.0.7-NOTICES.txt) |
+| Kernel dependencies, including libdispatch, libpthread and the Wi-Fi build's ath11k and FreeBSD headers | [Kernel dependency notices](LICENSES/third-party/kernel.txt) and [Apache 2.0](LICENSES/other/Apache-2.0) |
+| XNU source inputs and individual file terms | [Selected upstream notices](LICENSES/third-party/xnu.txt) |
+| OpenSolaris-derived code in XNU | [CDDL for those files](LICENSES/other/OPENSOLARIS.LICENSE) |
+| APFS decompression | [libdeflate](LICENSES/third-party/libdeflate.txt) and [libzbitmap](LICENSES/third-party/libzbitmap.txt) |
+| CS35L41 table sources | [GNU GPL v2](LICENSES/other/GPL-2.0) |
+
+These notices apply to the identified components. They grant no rights to redistribute an IPSW,
+device firmware, personal data or any separately licensed input. Check the terms of every input
+before publishing a binary. A source file's own terms take precedence over a project summary.
+
 ## Our work
 
 - `kernel/overlay/`, `kernel/patches/` and the parts of the kernel's tree kept at the top (`arch/arm64/kernel/`, `arch/arm64/include/`, `arch/arm64/configs/xnu/`, `crypto/`, `fs/`, `security/`; `kernel/lib.sh` lists them) modify and extend Apple's xnu, published under the Apple Public Source
@@ -28,8 +55,7 @@ Our drivers (`bsd/dev/board/*.c`, `BoardGPU.cpp`, ...) name the Linux drivers wh
 order they follow (msm/adreno, qcom clocks and PHYs, cs35l41, spi-geni, ...). They are written for xnu, not copied.
 The optional Wi-Fi build script (`kernel/lx/build.sh`) fetches Linux's ath11k
 (BSD-3-Clause-Clear, with an ISC header) and FreeBSD's LinuxKPI headers (BSD-2-Clause).
-Those fetched sources are not in this repository. The current Renoir configuration does not link
-an external Wi-Fi object.
+Those fetched sources are not in this repository. The Renoir configuration omits that object. The alioth build includes it.
 
 The sensor hub's messages and the calls its DSP reads its files with are written from what the open libssc and hexagonrpcd
 do, not from their code: `board/ssc.c`, `board/fastrpc.c`, `board/slpi_rpc.h`. The sensor DSP's bring-up on the Redmi K40
