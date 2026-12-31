@@ -6690,7 +6690,7 @@ void CommandBuffer::closePass(bool flushCache) {
         Piece next;
         if (s.watch && !open_->goesOn && !open_->missed && !open_->wroteSsbo && !open_->bufferStores &&
             !open_->clears && !resolving && !shaderResolve && !open_->pinned && !open_->parked &&
-            enoughFetch && (gmemSplit30_ || queue_.acceptSplit(open_->kind, open_->ordinal, open_->draws, s.last)) &&
+            enoughFetch && (gmemSplit30_ ? open_->draws >= 96 : queue_.acceptSplit(open_->kind, open_->ordinal, open_->draws, s.last)) &&
             s.cut && s.last == s.cut && open_->draws - s.cut >= 40 && splitGrid &&
             bodies.size() == 1 && s.words && s.words < w.size() && s.written == open_->written &&
             s.rest[0] <= s.rest[2] && s.rest[1] <= s.rest[3]) {

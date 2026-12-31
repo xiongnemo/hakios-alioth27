@@ -11033,6 +11033,19 @@ TEST(gmem_split30_repeated_restarts_at_the_cut_limit) {
     }
 }
 
+// Enough reads back but fewer than 96 draws: not worth two passes, and not counted among the long ones either.
+TEST(gmem_split30_leaves_a_shorter_pass_whole) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    Rig r;
+    const uint32_t seen = render::split30Seen.load(), done = render::split30Done.load();
+    CHECK_EQ(splitPicture(r, true, false, true, false, false, 91, 16, false, false, false, 1, false, true).tiles, 30u);
+    CHECK_EQ(render::split30Seen.load() - seen, 0u);
+    CHECK_EQ(render::split30Done.load() - done, 0u);
+    CHECK_EQ(splitPicture(r, true, false, true, false, false, 96, 16, false, false, false, 1, false, true).tiles, 40u);
+    CHECK_EQ(render::split30Seen.load() - seen, 1u);
+    CHECK_EQ(render::split30Done.load() - done, 1u);
+}
+
 TEST(gmem_split_native_full_prefix_and_single_colour_suffix) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
     for (bool bin : {false, true}) for (bool on : {false, true}) {
