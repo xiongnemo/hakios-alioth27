@@ -68,6 +68,89 @@ blt_test(const uint32_t *p, unsigned x, unsigned y, unsigned w, unsigned h)
 #define PICK_BLT blt_test
 #include "shared/pick_draw.h"
 
+#include "shared/pick_splash.h"
+
+static efi_system_table table, *ST = &table;
+static efi_boot_services services, *BS = &services;
+static unsigned notices, scheduled, closed;
+static efi_status
+message(efi_text_output *out, const char16 *s)
+{
+	CHECK(s && s[0] == 13 && s[2] == 'B');
+	notices++;
+	return 0;
+}
+static efi_status
+event_create(uint32_t type, uint64_t tpl, void (*notify)(void *, void *), void *ctx, void **event)
+{
+	CHECK(type == 0x80000200 && tpl == 8 && notify && !ctx);
+	*event = ST;
+	return 0;
+}
+static efi_status
+event_timer(void *event, int kind, uint64_t interval)
+{
+	CHECK(event == ST && kind == 2 && interval == 100000000);
+	scheduled++;
+	return 0;
+}
+static efi_status
+event_close(void *event)
+{
+	CHECK(event == ST);
+	closed++;
+	return 0;
+}
+#include "shared/pick_progress.h"
+
+static void
+splash(void)
+{
+	struct pick_art art = { .width = 2, .height = 2, .count = 1, .runs = { 0xf3 } };
+	CHECK(pick_art_valid(&art));
+	memset(panel, 0, sizeof(panel));
+	pick_splash(&art);
+	CHECK(!outside && panel[1199 * 1080 + 539] == 0xdadada && panel[1200 * 1080 + 540] == 0xdadada);
+	CHECK(!panel[1198 * 1080 + 539] && !panel[1200 * 1080 + 541]);
+	art.runs[0]--;
+	CHECK(!pick_art_valid(&art));
+	art.runs[0] += 2;
+	CHECK(!pick_art_valid(&art));
+	art.runs[0] = 3;
+	CHECK(!pick_art_valid(&art));
+	art.count = PICK_ART_LIMIT + 1;
+	CHECK(!pick_art_valid(&art));
+	art.width = art.height = 65535;
+	CHECK(!pick_art_valid(&art));
+	/* Missing or broken data selects a built-in neutral caption. */
+	memset(panel, 0, sizeof(panel));
+	pick_splash(&art);
+	unsigned lit = 0;
+	for (unsigned i = 0; i < 1080 * 2400; i++) lit += panel[i] != 0;
+	CHECK(!outside && lit > 500);
+	efi_text_output out = { .output_string = message };
+	ST->con_out = &out;
+	CHECK(!pick_watch());
+	BS->create_event = event_create;
+	BS->set_timer = event_timer;
+	BS->close_event = event_close;
+	CHECK(pick_watch() && scheduled == 1);
+	pick_progress();
+	CHECK(scheduled == 2 && !notices);
+	pick_timeout(ST, NULL);
+	pick_timeout(ST, NULL);
+	pick_progress();
+	CHECK(scheduled == 2 && notices == 1);
+	pick_unwatch();
+	pick_unwatch();
+	CHECK(closed == 1 && pick_watch() && scheduled == 3);
+	pick_unwatch();
+	pick_timeout(ST, NULL);
+	CHECK(closed == 2 && notices == 1);
+	ST->con_out = NULL;
+}
+
+
 static void
 drawing(void)
 {
@@ -494,6 +577,7 @@ main(int argc, char **argv)
 	CHECK(!early && pick_step(&m, 0, 0, 0) == PICK_ANDROID && PICK_TICKS == 120);
 	CHECK(pick_disk() == NULL);
 	drawing();
+	splash();
 	maps();
 	select_menu();
 	dimming();
@@ -501,6 +585,23 @@ main(int argc, char **argv)
 #define LINE(str) pick_line((const uint8_t *)(str), sizeof(str))
 	CHECK(LINE("bootcpu=7 loader_return_after=180") == PICK_RAM);
 	CHECK(LINE(NORMAL) == PICK_DATA);
+	int picture = 0;
+#define MODE(str) pick_policy((const uint8_t *)(str), sizeof(str), &picture)
+	CHECK(MODE(NORMAL " boot_logo=1") == PICK_DATA && picture);
+	CHECK(MODE(NORMAL " boot_logo=0 -v") == PICK_DATA && !picture);
+	CHECK(!LINE(NORMAL " boot_logo=1 -v"));
+	CHECK(!LINE(NORMAL " boot_logo=1 boot_logo=0"));
+	CHECK(!LINE(NORMAL " boot_logo=10"));
+	CHECK(pick_window_free(0xf7004000, 0x104000000ULL));
+	CHECK(pick_window_free(0x9c9e3400, 0x4000));
+	CHECK(pick_window_free(0x90000000, 0xc000000));
+	CHECK(!pick_window_free(0x9c9e33ff, 4096));
+	CHECK(!pick_window_free(0x90000000, 0xc000001));
+	CHECK(!pick_window_free(0xf7004000, UINT64_MAX));
+	CHECK(!LINE(NORMAL " -boot_logo=1"));
+	CHECK(!LINE("bootcpu=7 loader_return_after=240 boot_logo=1"));
+	CHECK(LINE("bootcpu=7 loader_return_after=240 -v") == PICK_RAM);
+#undef MODE
 	CHECK(!LINE(NORMAL " ufs=2"));
 	CHECK(!LINE(NORMAL " dsu_data=darwin27data_gsi"));
 	CHECK(!LINE(NORMAL " -dsu_format=49152"));

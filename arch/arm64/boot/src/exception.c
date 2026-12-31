@@ -11,6 +11,12 @@ exception_handler(int64_t type, uint64_t *ctx)
 	    ctx[EXC_CTX_ESR], ctx[EXC_CTX_FAR], ctx[EXC_CTX_LR], ctx[EXC_CTX_SP], ctx[EXC_CTX_SPSR]);
 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
 	    ctx[EXC_CTX_ELR] - (uint64_t)(uintptr_t)&__ImageBase);
+#ifdef K40_PICK_CHILD
+	if (screen_quiet) {
+		print_shown("Firmware exception during startup.\n");
+		BS->stall(3000000);
+	}
+#endif
 	flush_log();
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 	for (;;) {

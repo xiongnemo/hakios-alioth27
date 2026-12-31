@@ -569,7 +569,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "display-rotation", 0);
 	/* Advertise the live GPU screenshot protocol only with a complete,
 	 * matching kernel mailbox and a resident loader on a separate core. */
-	if (kernel_mpidr != this_mpidr && kernel_live && sizeof(*kernel_live) <= kern_hi - (uintptr_t)kernel_live &&
+	if (kernel_mpidr != this_mpidr && kernel_live && KERNEL_LIVE_V4_SIZE <= kern_hi - (uintptr_t)kernel_live &&
 	    kernel_live->magic2 == KERNEL_LIVE_MAGIC2 && kernel_live->magic3 == KERNEL_LIVE_MAGIC3 &&
 	    kernel_live->magic4 == KERNEL_LIVE_MAGIC4 && kernel_live->shot.magic == SCAN_SHOT_MAGIC)
 		dt_prop_u64(&w, SCAN_SHOT_PROPERTY, SCAN_SHOT_MAGIC);
@@ -856,6 +856,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
 
+#ifdef K40_PICK_CHILD
+	/* From here on even a timer callback must not touch firmware graphics. */
+	pick_unwatch();
+	picture_monitor = screen_quiet && kernel_live && sizeof(*kernel_live) <= kern_hi - (uintptr_t)kernel_live &&
+	    kernel_live->magic6 == 0x364556494c554e58ULL;
+	if (screen_quiet && !picture_monitor) {
+		print_shown("Kernel lacks the picture handoff.\n");
+		return 0;
+	}
+#endif
 	/* --- hand off (UEFI is left resident, see loader_save_ctx) ------------ */
 	if (loader_save_ctx() == 0) {
 		/*
@@ -892,6 +902,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				/* a kernel that hung may have left its own transfer list in the controller */
 				hc_take_back(status == OTHER_CPU_HUNG ? "the kernel hung" : "the kernel did not start");
 			}
+#ifdef K40_PICK_CHILD
+			if (status && screen_quiet)
+				picture_error(status == OTHER_CPU_HUNG ? "no heartbeat from XNU" : "kernel core did not start");
+#endif
 			if (status == OTHER_CPU_HUNG) {
 				/* the kernel still has that core; what it logged can be had all the same */
 				print("THE KERNEL HUNG on core %x: no sign of life for %d seconds; its log follows\n", kernel_mpidr,
@@ -1004,6 +1018,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	const char *klog = (const char *)loader_ctx[CTX_LOG_PA];
 	uint64_t klog_len = loader_ctx[CTX_LOG_LEN];
 	uint64_t reason = loader_ctx[CTX_REASON];
+#ifdef K40_PICK_CHILD
+	if (picture_monitor && (kernel_live->picture_state == 2 || reason == 1 || reason == 2))
+		picture_error(kernel_live->picture_state == 2 ? "kernel panic" :
+		    (reason == 1 ? "early kernel exception" : "checkpoint"));
+#endif
 	if (checkpoint == CHECKPOINT_SELFTEST) {
 		print("return-path self test passed\n");
 		set_result("selftest-ok", 0, 0);

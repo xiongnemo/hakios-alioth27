@@ -32,6 +32,7 @@ def main():
     f = ImageFont.truetype(font, 46); f.set_variation_by_axes([500])
     for d in DIGITS:
         im = Image.new('L', (int(f.getlength(d)) + 2, 40), 0); ImageDraw.Draw(im).text((1, 36), d, 255, font=f, anchor='ls'); items.append(('digit' + d, im))
+    items.append(('starting', picture(font, '正在启动…', 58, 400)))
     for name, im in items:
         r = runs(im); body.append('static const uint8_t pick_%s[] = {\n%s};\n' % (name, ''.join('\t' + ', '.join('0x%02x' % b for b in r[i:i + 20]) + ',\n' for i in range(0, len(r), 20))))
         table.append('#define PICK_TEXT_%s { %d, %d, pick_%s, sizeof(pick_%s) }\n' % (name.upper(), im.width, im.height, name, name))

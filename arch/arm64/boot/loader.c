@@ -46,6 +46,7 @@
 #include "src/dsu_place.c"        /* the DSU image found on the phone, and read through its extents */
 #include "src/dsu_data.c"         /* the K40 Data volume through its checked DSU extents */
 #ifdef K40_PICK_CHILD
+#include "shared/pick_progress.h"
 #include "shared/pick_disk.h"
 #endif
 #include "src/ufs_service.c"      /* ufs=2, the service itself: the storage's units and partitions listed, the kernel's requests answered */
@@ -98,6 +99,14 @@ efi_main(efi_handle image, efi_system_table *st)
 			if (platforms[i]->fb_base == SCREEN.base)
 				PLAT = platforms[i];
 	}
+#ifdef K40_PICK_CHILD
+	int picture = 0;
+	int have_payload = parse_payload(&pi, 0);
+	if (GOP && SCREEN.base == platform_alioth.fb_base && SCREEN.width == 1080 && SCREEN.height == 2400 &&
+	    SCREEN.stride == 4320 && GOP->mode->fb_size >= 4320u * 2400 && have_payload && pi.cmdline &&
+	    pick_policy((const uint8_t *)pi.cmdline, str_len(pi.cmdline) + 1, &picture) == PICK_DATA && picture)
+		screen_quiet = pick_watch();
+#endif
 	console_banner(PLAT->banner, PLAT->description, GOP != NULL);
 	print("XNULOADER v3  |  UEFI recovery\n");
 	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
@@ -118,10 +127,10 @@ efi_main(efi_handle image, efi_system_table *st)
 	install_exception_hook();
 	wdt_arm();
 
-	int have_payload = parse_payload(&pi, 0);
 #ifdef K40_PICK_CHILD
 	/* No recovery channel and no ordinary-boot fallback in the RAM menu. */
 	if (!have_payload || pi.usb_mode || !pi.kernel || !pick_system(&pi) || !run_kernel(0, 0)) {
+		pick_unwatch();
 		print_shown("iOS 27 failed. Returning to Android in 6 seconds.\n");
 		for (int n = 0; n < PICK_ERROR_SECONDS; n++) {
 			wdt_pet();
@@ -129,6 +138,7 @@ efi_main(efi_handle image, efi_system_table *st)
 		}
 	}
 #else
+	int have_payload = parse_payload(&pi, 0);
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the
 	 * phone: bring up the same fastboot channel used by --usb payloads so the

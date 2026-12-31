@@ -169,6 +169,20 @@ Installing that image as the normal boot path can cause a reset loop.
 | `rehearsal` | embedded in the temporary image | timed RAM run even if Boot is absent |
 | `persistent` | separate Boot file | existing 48 GiB Data, no timed return |
 
+Persistent menus request `boot_logo=1` on 27 and show a neutral starting
+message. Use `--no-boot-logo` for the original text path. RAM, rehearsal
+and USB boots keep their existing displays. The 16.5 loader controls its
+screen once it starts. The matching 27 kernel keeps the startup picture
+until it releases the console. A timeout line is diagnostic only.
+
+An optional private `--boot-picture FILE` replaces the message in the
+local menu image. The file has a little-endian width and height (u16),
+a run count (u32), and that many bytes of coverage as in `pick_text.h`.
+The limit is 240 × 240 and 32,768 runs. The packer modifies a copy of
+the menu's blank .picture section in memory. Keep the input and both
+resulting images private. Replacing only the 27 slot cannot update an
+installed menu's picture.
+
 The separate `darwin27boot_gsi.bin` is exactly 64 MiB. Only the persistent
 build's file belongs on the read-only `darwin27boot_gsi` partition. The
 menu verifies XNUP size and SHA-256 before loading the child. All modes

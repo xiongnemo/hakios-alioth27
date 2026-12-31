@@ -20,7 +20,7 @@ static void print(const char *fmt, ...);
 static void
 console_attribute(uint64_t attribute)
 {
-	if (ST->con_out != NULL && ST->con_out->set_attribute != NULL) {
+	if (!screen_quiet && ST->con_out != NULL && ST->con_out->set_attribute != NULL) {
 		ST->con_out->set_attribute(ST->con_out, attribute);
 	}
 }
@@ -158,7 +158,7 @@ console_banner(const char *banner, const char *description, int screen)
 	static const char16 heart[2] = { HEART, 0 };
 	int hearts;
 
-	if (ST->con_out != NULL && ST->con_out->clear_screen != NULL) {
+	if (!screen_quiet && ST->con_out != NULL && ST->con_out->clear_screen != NULL) {
 		ST->con_out->clear_screen(ST->con_out);
 	}
 	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
@@ -172,7 +172,7 @@ console_banner(const char *banner, const char *description, int screen)
 		print("  Open XNU boot environment  /  %s\n\n", description);
 		return;
 	}
-	hearts = screen && ST->con_out != NULL && console_heart();
+	hearts = !screen_quiet && screen && ST->con_out != NULL && console_heart();
 	print("  ");
 	for (const char *c = banner; *c != 0; c++) {
 		if (hearts && c[0] == '<' && c[1] == '3') {

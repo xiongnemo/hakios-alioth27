@@ -77,6 +77,41 @@ def check_pe(path):
             f'{path.name}: not an arm64 EFI application')
 
 
+def menu_picture(pe, picture=b''):
+    """Patch just the blank data section of a private copy of the picker."""
+    need = 20 + 32768
+    require(len(pe) >= 64 and pe[:2] == b'MZ', 'invalid menu')
+    header, = struct.unpack_from('<I', pe, 60)
+    require(64 <= header <= len(pe) - 24 and pe[header:header+6] == b'PE\0\0\x64\xaa', 'bad menu PE')
+    count, = struct.unpack_from('<H', pe, header + 6)
+    optional, = struct.unpack_from('<H', pe, header + 20)
+    table = header + 24 + optional
+    require(0 < count <= 32 and table + 40 * count <= len(pe), 'bad section count')
+    regions = []
+    found = 0
+    for i in range(count):
+        pos = table + i * 40
+        name, size, _, raw, off = struct.unpack_from('<8s4I', pe, pos)
+        if raw:
+            require(table + count * 40 <= off <= len(pe) - raw and
+                    all(off + raw <= a or b <= off for a, b in regions), 'overlapping PE')
+            regions.append((off, off + raw))
+        if name == b'.picture':
+            flags, = struct.unpack_from('<I', pe, pos + 36)
+            require(not found and size == need and raw >= need and flags & 0x20000060 == 0x40 and
+                    pe[off:off+8] == b'HKPICT01' and not any(pe[off+8:off+raw]), 'invalid picture slot')
+            found = off
+    require(found, 'rebuild menu with a picture section')
+    if picture:
+        require(8 < len(picture) <= need - 12, 'invalid RLE length')
+        w, h, n = struct.unpack_from('<HHI', picture)
+        require(0 < w <= 240 and 0 < h <= 240 and len(picture) == n + 8 and
+                any(r >> 4 for r in picture[8:]) and sum((r & 15) + 1 for r in picture[8:]) == w*h,
+                'invalid RLE data')
+    return pe[:found+8] + struct.pack('<I', 1) + picture + pe[found+12+len(picture):]
+
+
+
 def boot_line(args, seconds, epoch, persistent=False):
     require((seconds == 0 if persistent else 30 <= seconds <= 3600) and 0 < epoch <= 0xffffffff,
             'invalid return time or epoch')
@@ -129,6 +164,8 @@ def menu_line(a):
     args = image.boot_arguments(image.board_of('alioth')[1], str(config)).split()
     # The child applies its own board defaults once to the completed XNU line.
     args += ['wifi_mac=' + wifi_address(a.wifi_mac)]
+    if a.mode == 'persistent' and not getattr(a, 'no_boot_logo', False):
+        args = [word for word in args if word != '-v'] + ['boot_logo=1']
     require(len({w.partition('=')[0] for w in args}) == len(args), 'duplicate K40 argument')
     require({'fb_alioth_flip=2', 'fb_alioth_native=1', 'fb_swap_guard=2', 'wifi=1', 'bt=2', 'sound=4', 'sensors=1'} <= set(args),
             'need the K40 display, radio, audio and sensor profile')
@@ -168,12 +205,24 @@ def build(a, tmp):
         require(b'ios27.ram' in picker.read_bytes() and b'Data handoff changed or unavailable' in child_bytes,
                 'rebuild both picker and child with build-pick.sh')
     line = menu_line(a)
+    logo = a.mode == 'persistent' and not a.no_boot_logo
+    require(not a.boot_picture or logo, 'a private picture requires a persistent picture boot')
+    picker_entry = picker
+    if logo:
+        picture = b''
+        if a.boot_picture:
+            require(8 < a.boot_picture.stat().st_size <= 32776, 'invalid private image size')
+            picture = a.boot_picture.read_bytes()
+        picker_entry = menu_picture(picker.read_bytes(), picture)
     path = a.kernel or a.parts / 'mach.development.bcm2837'
     require(path.is_file() and 32 <= path.stat().st_size <= ROOM - BLOCK, 'bad kernel size')
     kernel = path.read_bytes()
     require(kernel[:4] == b'\xcf\xfa\xed\xfe', 'wrong kernel')
     if a.kernel_sha256 is not None:
         require(hashlib.sha256(kernel).hexdigest() == a.kernel_sha256.lower(), 'kernel SHA-256 mismatch')
+    if logo:
+        require(b'XNULIVE6' in kernel and b'boot-logo: armed' in kernel,
+                'need a matching kernel for picture startup, or use --no-boot-logo')
     root = a.parts / 'root26-darwin.apfs'
     ident = (a.parts / 'identity.bin').read_bytes()
     require(len(ident) >= 72 and ident[:12] == struct.pack('<4sII', b'IDNT', 1, len(ident)), 'bad identity')
@@ -187,7 +236,7 @@ def build(a, tmp):
         require(b'darwin27data_gsi' in kernel and b'ufs_darwin27_data' in kernel,
                 'need a kernel with iOS 27 Data support')
         check_data_init(root)
-    outer = [('loader.efi', picker), ('ios16.efi', a.bootpart), ('bundle', b'boot_a 4000000\0')]
+    outer = [('loader.efi', picker_entry), ('ios16.efi', a.bootpart), ('bundle', b'boot_a 4000000\0')]
     with (tmp / LABEL).open('w+b') as f:
         f.write(bytes(BLOCK))
         n = emit_xnup(f, [('loader.efi', child_bytes), ('kernel', kernel), ('ramdisk', root),
@@ -230,6 +279,8 @@ def main():
     p.add_argument('--kernel', type=Path, help='override PARTS/mach.development.bcm2837')
     p.add_argument('--kernel-sha256', metavar='HEX', help='require this SHA-256 of the packaged kernel')
     p.add_argument('--wifi-mac', type=Path, help='private address file or local cmdline for persistent/rehearsal')
+    p.add_argument('--boot-picture', type=Path, help='optional private RLE data for a persistent menu')
+    p.add_argument('--no-boot-logo', action='store_true', help='keep firmware text on a persistent boot')
     p.add_argument('--seconds', type=int, help='30..3600 seconds (default 180), persistent only accepts 0')
     p.add_argument('--epoch', type=int, default=int(time.time()))
     a = p.parse_args()

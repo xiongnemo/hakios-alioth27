@@ -1,5 +1,21 @@
 /* Part of the loader (included by loader.c, not compiled alone): the kernel on another core: started through the firmware's power interface, watched. */
-/* For the record: how much the kernel on the other core has logged so far, and the end of it. */
+#ifdef K40_PICK_CHILD
+static int picture_monitor;
+
+/* Once the kernel owns the watchdog, console output must wait until XNU
+ * has returned. Never touch the live scanout from the parked loader. */
+static void
+picture_error(const char *reason)
+{
+	print_shown("\nBoot stopped: %s\n", reason);
+	for (int i = 0; i < PICK_ERROR_SECONDS; i++) {
+		wdt_pet();
+		BS->stall(1000000);
+	}
+}
+#endif
+
+/* How much the kernel on the other core has logged so far, and the end of it. */
 static void
 note_kernel_progress(const struct kernel_live *live, uint64_t slide, uint64_t seconds)
 {
@@ -67,6 +83,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	int64_t status;
 	int arrived = 0, watching_only = 0;
 
+#ifdef K40_PICK_CHILD
+	uint64_t logo_second = 0, logo_change = 0, crumb = 0;
+	int waiting = picture_monitor;
+#endif
 	running_live = live;
 	running_slide = slide;
 	other_cpu_start.entry = entry;
@@ -169,6 +189,20 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			charger_poll();
 			last_battery = READ_SYSREG(CNTVCT_EL0);
 		}
+#ifdef K40_PICK_CHILD
+		if (waiting && arrived && seconds_since(started) != logo_second) {
+			logo_second = seconds_since(started);
+			if (live->picture_state || live->screen || live->heartbeat || watching_only) {
+				waiting = 0;
+			} else if (live->crumb != crumb) {
+				crumb = live->crumb;
+				logo_change = logo_second;
+			} else if (logo_second - logo_change >= 10) {
+				waiting = 0;
+				print_shown("\nNo progress for 10 s before kernel console startup.\n");
+			}
+		}
+#endif
 		if (arrived && live != NULL) {
 			if (live->heartbeat != last_beat) {
 				last_beat = live->heartbeat;

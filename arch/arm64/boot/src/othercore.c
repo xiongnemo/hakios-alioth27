@@ -265,7 +265,16 @@ struct kernel_live {
 	uint64_t screen_seq;            /* odd while the kernel changes SCREEN and SCREEN_GEOMETRY */
 	uint64_t screen_geometry;       /* width | height << 16 | bytes per row << 32 of the frame at SCREEN; 0: SCREEN's own */
 	struct scan_shot_link shot;
+#ifdef K40_PICK_CHILD
+	uint64_t magic6;
+	volatile uint64_t picture_state;
+#endif
 };
+#ifdef K40_PICK_CHILD
+_Static_assert(offsetof(struct kernel_live, magic6) == 5272 && offsetof(struct kernel_live, picture_state) == 5280,
+    "startup picture handoff");
+#endif
+#define KERNEL_LIVE_V4_SIZE (offsetof(struct kernel_live, shot) + sizeof(struct scan_shot_link))
 #define KERNEL_LIVE_MAGIC3      0x334556494c554e58ULL
 #define KERNEL_LIVE_MAGIC4      0x344556494c554e58ULL
 

@@ -9,9 +9,12 @@
 
 static uint8_t ufs_buffer[1024 * 1024] __attribute__((aligned(4096)));
 
+static int showing_picture;
+
 static void
 print(const char *s)
 {
+	if (showing_picture) return;
 	while (*s) {
 		char16 c[] = { (char16)*s++, 0, 0 };
 		if (c[0] == '\n') {
@@ -22,6 +25,9 @@ print(const char *s)
 	}
 }
 
+_Static_assert(PAYLOAD_BASE >= 0x9c9e3400ULL || PAYLOAD_BASE + PAYLOAD_MAX_SIZE <= 0x9c000000ULL,
+    "the payload must not overwrite the K40 boot framebuffer");
+#include "shared/pick_progress.h"
 #include "shared/pick_disk.h"
 #include "shared/pick.h"
 #include "src/platform.h"
@@ -54,6 +60,29 @@ put_pixels(uint32_t *pixels, unsigned x, unsigned y, unsigned w, unsigned h)
 }
 #define PICK_BLT put_pixels
 #include "shared/pick_draw.h"
+#include "shared/pick_splash.h"
+
+/* Leave a data slot in the unsigned menu. The original built file is empty.
+ * Packing a persistent menu sets the flag in a private copy only. */
+__attribute__((section(".picture"), used))
+struct pick_art menu_picture = { .magic = "HKPICT01" };
+
+static void
+start_picture(void)
+{
+	if (menu_picture.enabled != 1 || memcmp(menu_picture.magic, "HKPICT01", 8)) return;
+	uint32_t black = 0;
+	if (drawn && screen && screen->blt && screen->mode->fb_size >= 4320u * 2400 &&
+	    !EFI_ERROR(screen->blt(screen, &black, 0, 0, 0, 0, 0, 1080, 2400, 0))) {
+		pick_splash(&menu_picture);
+		if (drawn && pick_watch()) {
+			showing_picture = 1;
+			return;
+		}
+	}
+	if (ST->con_out->clear_screen) ST->con_out->clear_screen(ST->con_out);
+	print("Starting...\n");
+}
 
 static int
 draw(unsigned selected, unsigned seconds)
@@ -153,6 +182,7 @@ start_child(const struct pick_image *child)
 	efi_status status = load(0, IMAGE, NULL, normal, child->n, &image);
 	BS->free_pool(normal);
 	if (EFI_ERROR(status) || !image) return "UEFI LoadImage failed";
+	pick_unwatch();
 	status = start(image, NULL, NULL);
 	return EFI_ERROR(status) ? "UEFI StartImage failed" : "Loader returned";
 }
@@ -169,10 +199,13 @@ efi_main(efi_handle image, efi_system_table *st)
 		dim_menu();
 		int choice = choose();
 		if (choice != PICK_ANDROID) {
+			start_picture();
 			struct pick_image child = { 0 };
 			const char *error = pick_select(choice, (uint8_t *)(uintptr_t)PAYLOAD_BASE, &child);
 			__asm__ volatile("dsb sy" ::: "memory");
 			if (!error) error = start_child(&child);
+			pick_unwatch();
+			showing_picture = 0;
 			if (ST->con_out->clear_screen) ST->con_out->clear_screen(ST->con_out);
 			print("\n");
 			print(error);

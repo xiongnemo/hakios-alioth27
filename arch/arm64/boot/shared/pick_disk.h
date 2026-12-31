@@ -40,6 +40,9 @@ pick_read(efi_block_io *data, const struct d27_volume *v, uint32_t first,
 				return 0;
 			}
 			if (bounce) memcpy(out, ufs_buffer, bytes);
+#ifdef PICK_PROGRESS
+			PICK_PROGRESS();
+#endif
 			out += bytes;
 			first += take;
 			n -= take;
