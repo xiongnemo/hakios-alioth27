@@ -8,7 +8,7 @@ These steps load iOS into RAM. They do not flash a boot partition, install iOS o
 
 - Check the model. This port is for `alioth` or `aliothin` only. Use a phone with an **already unlocked bootloader** and rooted Android. The kit does neither task. Back up anything important before testing.
 - Boot Android fully, unlock the screen and enable USB debugging in Developer options. Connect just this phone with a **data** cable. Disconnect other phones and stop Android emulators. Keep the phone charged. It can use more power than a computer USB port supplies.
-- Use Linux or Windows with a working Linux distribution in WSL. A recent Debian or Ubuntu installation is the easiest path. On Windows, check `wsl -l -v` in PowerShell. If no distribution is ready, follow [Microsoft's WSL setup](https://learn.microsoft.com/windows/wsl/install), open the distribution once and finish creating the Linux account. Use WSL 2 for a first attempt. WSL 1 is unverified.
+- Use Linux or Windows with a working Linux distribution in WSL. A recent Debian or Ubuntu installation is the easiest path. On Windows, check `wsl -l -v` in PowerShell. If no distribution is ready, follow [Microsoft's WSL setup](https://learn.microsoft.com/windows/wsl/install), open the distribution once and finish creating the Linux account. The kit was assembled and started here with WSL 1 on Windows 10. WSL 2 and plain Linux have not been tried by the team.
 - Allow **at least 60 GiB free in the Linux workspace** for the current fresh-build check, plus about 5 GB for the finished folder. On Windows check the drive holding WSL as well as the destination. Use a private directory outside cloud sync. Choose a short path without spaces. Linux needs a case-sensitive file system.
 - Stay online for assembly. The script downloads the iPhone 11 IPSW for iOS 27.2 (24B119, about 11 GB) from Apple, tools and UEFI files. It may offer to install missing Linux packages with `apt`. The Linux password prompt is for your computer.
 
@@ -57,6 +57,10 @@ The phone switches to fastboot. The computer starts a temporary loader and trans
 Open Settings and try scrolling. Apps can pause while shaders compile on first use. A 120 Hz panel does not guarantee 120 frames per second. Switching apps can still drop frames. The camera is off by default. In separate camera tests, 1× stills could be cropped a second time. Cellular service and app installation are unavailable. The speakers are deliberately quiet (amplifier limit −30 dB). Use Android for calls and anything you need to keep.
 
 Hold the power key until the phone restarts into Android. To try again with the same setup, repeat only the start step.
+
+**A start can fail now and then.** The Wi-Fi chip does not always come up: in about one start of forty iOS runs without Wi-Fi, and
+rarely the kernel stops. White text running over a black screen is normal while iOS starts. If no lock screen has come after
+five minutes, go back to Android and start again. We are working on it.
 
 ## 5. Retry or report a problem
 

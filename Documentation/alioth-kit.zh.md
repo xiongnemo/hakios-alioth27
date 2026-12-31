@@ -8,7 +8,7 @@
 
 - 核对机型，只适用于 `alioth` 或 `aliothin`。手机必须**已经解锁引导加载程序**，Android 已有 root 权限。kit 不负责解锁或获取 root。试机前先备份重要数据。
 - 等 Android 完全启动，解锁屏幕，在开发者选项中打开 USB 调试。用能传数据的线连接这台手机，拔掉其他手机，关闭安卓模拟器。先充足电，电脑 USB 口的供电可能抵不过手机耗电。
-- 电脑用 Linux，或有可用 WSL 发行版的 Windows。推荐近期的 Debian 或 Ubuntu。Windows 用户先在 PowerShell 运行 `wsl -l -v`。还没有可用发行版时，按[微软的 WSL 安装说明](https://learn.microsoft.com/zh-cn/windows/wsl/install)操作，首次打开 Linux 时完成账户设置。建议先用 WSL 2，WSL 1 未验证。
+- 电脑用 Linux，或有可用 WSL 发行版的 Windows。推荐近期的 Debian 或 Ubuntu。Windows 用户先在 PowerShell 运行 `wsl -l -v`。还没有可用发行版时，按[微软的 WSL 安装说明](https://learn.microsoft.com/zh-cn/windows/wsl/install)操作，首次打开 Linux 时完成账户设置。我们是在 Windows 10 的 WSL 1 上组装和启动的，WSL 2 和纯 Linux 还没试过。
 - 按当前脚本的首次检查，**Linux 工作区至少留 60 GiB**，成品文件夹另留约 5 GB。Windows 下也要检查存放 WSL 的磁盘和成品所在盘。选自己独用、不做云同步的目录，路径尽量短、不带空格。Linux 工作区必须区分文件名大小写。
 - 组装期间保持联网。脚本从 Apple 下载 iPhone 11 对应的 iOS 27.2 系统包（IPSW，24B119，约 11 GB），另行下载工具和 UEFI 文件。电脑缺少依赖时，脚本可能询问是否用 `apt` 安装。此时的 Linux 密码提示属于电脑。
 
@@ -57,6 +57,9 @@ scripts/alioth.sh start
 进入主屏幕后可以先打开“设置”试试滚动。第一次开 App 要编译着色器，可能卡一下。屏幕刷新率为 120 Hz 时，应用帧率也可能更低，切换应用仍会掉帧。相机默认关闭，单独的相机试验中还发现 1× 成片会多裁一次。蜂窝通信不可用，不能安装应用。扬声器音量刻意限制得很低，功放上限为 −30 dB。打电话或要长期保存的内容请用 Android。
 
 长按电源键，直到手机重启回 Android。以后在同一台手机上试用相同版本，只需重复启动这一步。
+
+**偶尔会启动失败。** Wi-Fi 芯片不是每次都能起来：大约四十次里有一次 iOS 没有 Wi-Fi，极少数时候内核会停下。
+启动时黑底白字滚动是正常的。五分钟后还没有锁屏，就回到 Android 再启动一次，我们正在修。
 
 ## 5. 中断、重试和反馈
 
