@@ -6331,6 +6331,24 @@ restart_gmu_context(void)
 	    !(rd(cb + SMMU_CB_TLBSTATUS) & 1) && !(rd(cb + SMMU_CB_FSR) & SMMU_FSR_ALL);
 }
 
+/* What the core stood on, before anything is reset: hakios_gpu_report()'s
+ * registers in one line, read only, and as there without the command
+ * addresses while the SMMU watch keeps CB0's evidence. */
+static void
+restart_state(void)
+{
+	const bool at = !gpu_smmu_watching;
+
+	hakios_say("gpu-recover: state sent=%u done=%u rptr=%u wptr=%u status=%#x ints=%#x fault=%#x cp=%#x protect=%#x "
+	    "ib1=%#llx+%u ib2=%#llx+%u\n", gpu_fence, gpu_completed_fence(), rd(gpu.base + CP_RB_RPTR), ring_at,
+	    rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS), rd(gpu.base + CP_HW_FAULT),
+	    rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS),
+	    at ? (unsigned long long)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0ull,
+	    at ? rd(gpu.base + CP_IB1_REM_SIZE) : 0,
+	    at ? (unsigned long long)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0ull,
+	    at ? rd(gpu.base + CP_IB2_REM_SIZE) : 0);
+}
+
 /* The return is NULL only on success. DONE is sampled after both
  * bus halt acknowledgments, when no earlier writer can advance it.
  * A refused or partial restart never fabricates completion. */
@@ -6355,6 +6373,7 @@ hakios_gpu_restart(uint32_t *done)
 	gx_rest.phase = GX_DRAIN;
 	quiet = true;
 	gpu_count_event(&gpu_hangs);
+	restart_state();
 	if (!rest_llc_awake() || !rest_gmu_ready() || !gx_queues_idle() ||
 	    rd(rscc.base + RSCC_SEQ_BUSY_DRV0) || (rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) goto out;
 	failed = "contexts";
