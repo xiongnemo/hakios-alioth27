@@ -35,7 +35,7 @@ static struct {
 
 /* Only the camera worker sets this. A hardware refusal or incomplete
  * restore must never be converted into a retry just because close raced it. */
-enum kona_start_issue { KONA_START_OK, KONA_OWNER_GONE, KONA_NO_PAGES };
+enum kona_start_issue { KONA_START_OK, KONA_OWNER_GONE, KONA_NO_PAGES, KONA_INTERRUPTED };
 static enum kona_start_issue kona_issue;
 
 static bool
@@ -114,6 +114,8 @@ kona_end_request(void)
 	kona_loan.serving = false;
 	if (darwin_open && !broken && !leaving && kona_issue == KONA_NO_PAGES)
 		kona_loan.read_error = ENOMEM;
+	if (darwin_open && !broken && !leaving && kona_issue == KONA_INTERRUPTED)
+		kona_loan.read_error = EPIPE;
 	wakeup(&kona_loan.serving);
 	wakeup(&darwin_frames_done);
 }
@@ -121,7 +123,8 @@ kona_end_request(void)
 static bool
 kona_can_retry(bool restored)
 {
-	return restored && !broken && !leaving && kona_issue != KONA_START_OK;
+	return restored && !broken && !leaving &&
+	    (kona_issue == KONA_OWNER_GONE || kona_issue == KONA_NO_PAGES);
 }
 
 static bool
@@ -202,6 +205,9 @@ kona_check_read(uint64_t size)
 {
 	if (!kona_owner()) return EPERM;
 	if (kona_loan.publishing || kona_loan.map) return EBUSY;
+	/* No read can restart the failed stream. Only a successful new
+	 * open resets this error. ENOMEM remains a one-read notification. */
+	if (kona_loan.read_error == EPIPE) return EPIPE;
 	return size == sizeof(struct hakios_camera_frame) || size == sizeof(struct hakios_camera_lease) ? 0 : EINVAL;
 }
 

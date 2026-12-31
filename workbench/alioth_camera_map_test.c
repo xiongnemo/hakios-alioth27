@@ -147,6 +147,15 @@ int main(void)
 	readonly = false; CHECK(kona_camera_open(&who) == EPERM); readonly = true;
 	CHECK(!kona_camera_open(&who));
 	CHECK(kona_camera_open(&who) == EBUSY);
+	lck_mtx_lock(&darwin_lock);
+	kona_begin_request();
+	kona_issue = KONA_INTERRUPTED;
+	CHECK(!kona_can_retry(true)); /* never retry on the same descriptor */
+	kona_end_request();
+	CHECK(kona_check_read(sizeof(f)) == EPIPE && kona_check_read(sizeof(f)) == EPIPE);
+	lck_mtx_unlock(&darwin_lock);
+	kona_camera_close();
+	CHECK(!kona_camera_open(&who) && !kona_check_read(sizeof(f)));
 	version++; CHECK(kona_check_read(sizeof(f)) == EPERM); version--;
 	id++; CHECK(kona_check_read(sizeof(f)) == EPERM); id--;
 	CHECK(!kona_check_read(sizeof(f)));
