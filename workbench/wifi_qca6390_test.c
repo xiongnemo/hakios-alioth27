@@ -60,6 +60,9 @@ static pthread_mutex_t bus_mutex;               /* one access at a time, whoever
 static struct {
 	bool domain_dead, clock_dead, phy_dead, link_dead, other_device, no_msi;
 	bool sbl_refused, sbl_error, never_ready, m0_error, amss_refused, amss_silent, amss_crashes;
+	unsigned late_ee, premature, ignore_starts, drop_command, late_m0, stale_event;
+	bool suppress_ee, need_bells, stale_bhie;
+	unsigned fresh_bells;
 	bool commands_silent, commands_refused, no_service, silent;
 	unsigned drop_reset;                    /* lose the link at RESET (1) or after a busy reply (2) */
 	bool sticky_reset;                      /* MHI's reset is never answered */
@@ -237,6 +240,7 @@ radio_reset(void)
 	REG(0x28) = BHI_AT;
 	REG(0x2c) = BHIE_AT;
 	REG(BHI_AT + 4) = 1;
+	if (wrong.stale_bhie && amss_starts) REG(BHIE_AT + 0x44) = 0x80000002;
 	radio.window[0] = 6;
 }
 
@@ -496,6 +500,7 @@ radio_wr(uint32_t offset, uint32_t value)
 			good = piece != NULL && got + length <= firmware_size && memcmp(piece, firmware + got, length) == 0;
 			got += length;
 		}
+		if (wrong.stale_bhie && amss_starts && value == 2) wrong.premature++;
 		if (wrong.amss_refused || !good || got != firmware_size) {
 			REG(BHIE_AT + 0x44) = 3u << 30 | (value & 0x3fffffff);
 			return;
@@ -510,8 +515,17 @@ radio_wr(uint32_t offset, uint32_t value)
 			radio.environment = 3;
 		} else if (!wrong.amss_silent) {
 			radio.environment = 2;
-			radio_event(0, 0, 2u << 24, 0x40u << 16);
+			wrong.fresh_bells = 0;
+			if (!wrong.late_ee && !wrong.suppress_ee)
+				radio_event(0, 0, 2u << 24, 0x40u << 16);
+			if (wrong.late_m0) REG(0x48) = 0x101;
 		}
+	} else if (offset >= EVENT_BELLS && offset < EVENT_BELLS + 24 && !(offset & 7) && radio.environment == 2) {
+		unsigned r = (offset - EVENT_BELLS) / 8;
+		if (reg64(offset) == table_address(0x60, r, 9))
+			wrong.fresh_bells |= 1u << r;
+	} else if (offset == 0x74 && wrong.drop_command) {
+		wrong.link_dead = true;         /* high word landed, low word must not */
 	} else if (offset == 0x70) {                            /* a command */
 		uint64_t ring = table_address(0x68, 0, 3);
 
@@ -520,7 +534,15 @@ radio_wr(uint32_t offset, uint32_t value)
 			uint32_t word = dma_word(entry + 12), channel = word >> 24;
 
 			radio.command_read = (radio.command_read + 1) % 128;
-			if (wrong.commands_silent) {
+			if (wrong.late_ee || wrong.suppress_ee || wrong.late_m0 || (wrong.need_bells && wrong.fresh_bells != 7)) {
+				wrong.premature++;
+				continue;
+			}
+			if (wrong.stale_event && radio.command_read == 2) {
+				radio_event(0, entry - 16, 1u << 24, 0x21u << 16);
+				continue;
+			}
+			if (wrong.commands_silent || amss_starts <= wrong.ignore_starts) {
 				continue;
 			}
 			if ((word >> 16 & 0xff) == 18) {
@@ -629,6 +651,12 @@ bus_rd(vm_offset_t address)
 		}
 		if (!registers_open()) {
 			return NOBODY;
+		}
+		if (offset == 0x48 && radio.environment == 2) {
+			if (wrong.late_ee && !--wrong.late_ee)
+				radio_event(0, 0, 2u << 24, 0x40u << 16);
+			else if (wrong.late_m0 && !--wrong.late_m0)
+				REG(0x48) = 0x201;
 		}
 		if (offset == 0x38 && wrong.drop_reset == 2 && mhi_resets) wrong.link_dead = true;
 		return offset == BHI_AT + 0x28 ? radio.environment : offset < 0x1000 ? REG(offset) : offset == 0x310c ? radio.window[1] :
@@ -1906,10 +1934,69 @@ mhi_irq_lost(void)
 	CHECK(!qca_irq_idle(100), "no automatic rearm");
 }
 
+/* The EE register can run ahead of its event and the new M0. No
+ * command is accepted in that interval. Exercise the real wifi=1 path. */
+static void
+start_checked(bool success, unsigned starts)
+{
+	phone("wifi=1 wifi_mhi_start=1");
+	driver_starts = exchange;
+	hakios_wifi_init();
+	WAIT_FOR(!whole_runs, 6000);
+	CHECK(!whole_runs && !!SAID("THE RADIO IS UP") == success, "bring-up result");
+	CHECK(sbl_starts == starts && !wrong.premature, "%u boots, %u premature commands", sbl_starts, wrong.premature);
+	CHECK(SAID("wifi-start:") && !!SAID("retry 1/1") == (starts == 2 || wrong.drop_command), "live stages and one retry");
+	if (!success) CHECK(!link_runs && !hellos, "nothing to deliver");
+	hakios_wifi_stop();
+	quieted("checked boot");
+}
+static void
+lost_window(void)
+{
+	unsigned value = 0;
+
+	phone("wifi=1 wifi_mhi_start=1");
+	driver_starts = exchange;
+	hakios_wifi_init();
+	WAIT_FOR(!whole_runs, 5000);
+	CHECK(qca.mhi.open && !lx_os_radio_io(0, MHI_REG_STATUS, 0, &value) && value == 0x201, "running");
+	wrong.link_dead = true;
+	CHECK(lx_os_radio_io(0x4000003fu, 0x8031c, 0, &value) == ENXIO && !value, "no read on link loss");
+	wrong.link_dead = false;
+	CHECK(lx_os_radio_io(0, 0x38, 1, &value) == ENXIO && !qca.mhi.open, "no resurrection without training");
+	hakios_wifi_stop();
+	CHECK(lx_os_radio_io(0, 0x38, 1, &value) == ENXIO, "no access through a cached mapping after stop");
+	quieted("late driver access");
+}
+static void
+warm_mission(void)
+{
+	phone("wifi_step=5 wifi_pause=0 wifi_mhi_start=1");
+	driver_starts = exchange_and_restart;
+	wrong.need_bells = wrong.stale_bhie = true;
+	hakios_wifi_init();
+	CHECK(!wrong.premature && sbl_starts == 3 && services_up == 3, "new image sequence, live ERs and channels after each reset");
+	quieted("two warm restarts");
+}
+static void late_mission(void) { wrong.late_ee = 23; wrong.late_m0 = 12; wrong.need_bells = true; start_checked(true, 1); }
+static void no_mission(void) { wrong.suppress_ee = true; start_checked(false, 2); }
+static void late_command(void) { wrong.ignore_starts = 1; start_checked(true, 2); }
+static void silent_command(void) { wrong.commands_silent = true; start_checked(false, 2); }
+static void stale_command(void) { wrong.stale_event = 1; start_checked(false, 2); }
+static void lost_doorbell(void)
+{
+	wrong.drop_command = 1;
+	start_checked(false, 1); /* second train cannot find the absent endpoint */
+	CHECK(wrong.link_dead && SAID("retry 1/1"), "lost link, retrained once");
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+	{ "warm_mission", warm_mission }, { "lost_window", lost_window }, { "late_mission", late_mission }, { "no_mission", no_mission },
+	{ "late_command", late_command }, { "silent_command", silent_command },
+	{ "stale_command", stale_command }, { "lost_doorbell", lost_doorbell },
 	{ "nothing_asked", nothing_asked },
 	{ "look", look },
 	{ "look_at_a_port_left_on", look_at_a_port_left_on },

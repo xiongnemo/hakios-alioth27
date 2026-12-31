@@ -25,6 +25,8 @@
  *                      end of our log every two seconds, and after a bus that hangs that is all there is)
  *   wifi_new=K         steps K and later are new and wait (default: the last one asked for)
  *   wifi_return=1      when the steps are over, back to the loader instead of starting the system
+ *   wifi_mhi_start=1   QCA6390 only (default off): wait for the QCA6390 mission event and M0, refresh event
+ *                      doorbells, start the channels directly and allow one full retry before the driver's handoff.
  *   wifi_loud=1        with wifi=1: nothing of what the steps and the driver say is kept back
  *
  * Memory: none of the SoC's low addresses is needed and none of a reservation's: ordinary memory of the kernel's, in
@@ -69,6 +71,8 @@ static struct {
 	unsigned long long address;
 	uint32_t memory_size;
 	struct qca_packet *first, *last;        /* what the radio has said and nobody has read yet */
+	unsigned attempt;               /* includes a failed port train */
+	bool sync_start, retried;
 	unsigned starts;                /* of the firmware, in this run */
 	bool off_asked;                 /* the driver has asked the firmware for the mode "off": what it says after is no fault */
 } qca;
@@ -94,6 +98,8 @@ qca_option(const char *name, uint32_t *value)
 {
 	if (strcmp(name, "wifi_lx") == 0) {
 		*value = whole || last_step >= QCA_STEPS ? 2 : 1;
+	} else if (strcmp(name, "wifi_mhi_start") == 0) {
+		*value = qca.sync_start;
 	} else if (strcmp(name, "wifi_scan") == 0) {
 		*value = !whole && last_step >= QCA_STEPS;
 	} else if (strcmp(name, "wifi_station") == 0) {
@@ -480,7 +486,12 @@ qca_supplies(void)
 static const char *
 qca_port_up(void)
 {
-	const char *problem = pcie_hold(&qca.port);
+	const char *problem;
+
+	lck_mtx_lock(&qca_lock);
+	qca.attempt++;
+	tell("wifi-start: attempt=%u step=%u port reset and train sync=%u\n", qca.attempt, step, (unsigned)qca.sync_start);
+	problem = pcie_hold(&qca.port);
 
 	if (problem == NULL && !qca_supplies()) {
 		problem = "the radio's supplies are not all there";
@@ -493,17 +504,16 @@ qca_port_up(void)
 	if (problem != NULL) {
 		printf("wifi: %u: the port: %s (the last word looked at: %#x at %#x)\n", step, problem, qca.port.read, qca.port.at);
 	}
+	tell("wifi-start: attempt=%u port %s\n", qca.attempt, problem ? problem : "link up, enumerated");
+	lck_mtx_unlock(&qca_lock);
 	return problem;
 }
 
-/* Consult the root port, never the endpoint, during a normal stop. A
- * missing link cuts the wait short. PERST still follows in pcie_quiet. */
+/* This is also the gate for the last status read after a timeout. */
 static bool
-qca_reset_linked(void)
+qca_access(void)
 {
-	if (pcie_linked(&qca.port)) return true;
-	printf("wifi: MHI reset: link lost, skipping the remaining BAR accesses\n");
-	return false;
+	return qca.port.enumerated && pcie_endpoint(&qca.port);
 }
 
 /* The radio off the bus and in reset, whatever it was doing; its context of the SMMU stays (qca_stop() takes it away). */
@@ -517,11 +527,19 @@ qca_port_down(void)
 		qca_irq_off("radio down");
 	}
 	if (asked && !qca.port.spin) {
-		answered = mhi_stop(&qca.mhi, qca_reset_linked);
+		answered = mhi_stop(&qca.mhi);
+		if (qca.port.lost) tell("wifi: MHI reset: link lost, skipping the remaining BAR accesses\n");
 	}
 	qca.mhi.open = qca.mhi.ready = false;
 	pcie_quiet(&qca.port);
+	if (!leaving && whole)
+		tell("wifi-start: attempt=%u port down lost=%u MHI reset=%s\n", qca.attempt, (unsigned)qca.port.lost,
+		    !asked ? "unused" : answered ? "answered" : "unconfirmed");
 	if (asked) {
+		if (qca.port.spin) {
+			tell("wifi: %u: the radio is off the bus: MHI reset skipped on panic\n", step);
+			return;
+		}
 		printf("wifi: %u: the radio is off the bus: MHI's reset %s, the radio in reset, its enable low, the port reset\n", step,
 		    answered ? "answered" : "not answered (its reset pin ends it all the same)");
 	}
@@ -573,26 +591,31 @@ qca_firmware_up(void)
 		return "no firmware, or no memory for it";
 	}
 	lck_mtx_lock(&qca_lock);
-	problem = mhi_begin(&qca.mhi, qca.port.bar, qca.memory, qca.address, size, RADIO_ADDRESSES, RADIO_ADDRESSES + RADIO_ADDRESSES_SIZE);
+	problem = mhi_begin(&qca.mhi, qca.port.bar, qca.memory, qca.address, size, RADIO_ADDRESSES, RADIO_ADDRESSES + RADIO_ADDRESSES_SIZE,
+	    qca_access, qca.sync_start);
 	qca.mhi.ending = &ending;
 	qca.mhi.message = qca_message;
 	if (problem == NULL && (problem = pcie_radio_power(&qca.port)) == NULL && (problem = pcie_msi_on(&qca.port, msi, data)) == NULL &&
 	    (problem = pcie_let_go(&qca.port, RADIO_STREAM)) == NULL) {
+		tell("wifi-start: attempt=%u firmware BHI\n", qca.attempt);
 		problem = mhi_load(&qca.mhi, file);
 	}
-	lck_mtx_unlock(&qca_lock);
+	tell("wifi-start: attempt=%u firmware %s ee=%u status=%#x\n", qca.attempt,
+	    problem ? problem : "running", qca.mhi.environment, qca.mhi.status);
 	if (problem != NULL) {
 		uint32_t at = qca.mhi.bhi + BHI_ERROR;
 
 		printf("wifi: %u: MHI: %s (its last word %#x, environment %u)\n", step, problem, qca.mhi.status, qca.mhi.environment);
-		if (at <= 0x1000 - 16 && pcie_linked(&qca.port)) {
+		if (qca.mhi.bhi <= 0x1000 - 0x40 && !(qca.mhi.bhi & 3) && qca_access()) {
 			printf("wifi: %u: the boot ROM's error %#x, and %#x %#x %#x\n", step, mhi_reg(&qca.mhi, at), mhi_reg(&qca.mhi, at + 4),
 			    mhi_reg(&qca.mhi, at + 8), mhi_reg(&qca.mhi, at + 12));
 		}
+		lck_mtx_unlock(&qca_lock);
 		return problem;
 	}
 	qca.starts++;
 	qca.off_asked = false;
+	lck_mtx_unlock(&qca_lock);
 	printf("wifi: %u: THE RADIO'S FIRMWARE RUNS (%llu bytes in %u pieces; environment %u), %llu ms after its first piece was given\n",
 	    step, size, (qca.mhi.image_size + MHI_PIECE - 1) / MHI_PIECE, qca.mhi.environment, (now_us() - began) / 1000);
 	return NULL;
@@ -607,7 +630,17 @@ qca_channel_up(void)
 	int error;
 
 	lck_mtx_lock(&qca_lock);
+	tell("wifi-start: attempt=%u open channels\n", qca.attempt);
 	problem = mhi_open(&qca.mhi);
+	if (problem) {
+		struct hakios_mhi *m = &qca.mhi;
+		uint32_t *cmd = mhi_words(m, m->commands), *er = mhi_words(m, m->events);
+
+		tell("wifi-start: attempt=%u %s lost=%u cmd=%u ch=%u status=%#x ee=%u event=%u state=%u CR=%u/%u ER0=%u/%u\n",
+		    qca.attempt, problem, (unsigned)qca.port.lost, m->cmd, m->channel, m->status, m->environment,
+		    m->ee_event, m->state, mhi_slot(m, m->command_ring, MHI_COMMAND_SLOTS, mhi_get_address(cmd + 7)),
+		    m->command_slot, mhi_slot(m, m->event_ring[0], mhi_event_rings[0].entries, mhi_get_address(er + 7)), m->event_read[0]);
+	}
 	lck_mtx_unlock(&qca_lock);
 	if (problem != NULL) {
 		printf("wifi: %u: MHI's channel: %s (status %#x)\n", step, problem, qca.mhi.status);
@@ -615,6 +648,7 @@ qca_channel_up(void)
 	}
 	qrtr_hellos = 1;                                /* (ours goes first; the radio's is not answered with another) */
 	error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, 0xffffffffu, QRTR_CONTROL, &hello, sizeof(hello));
+	tell("wifi-start: attempt=%u open, hello=%d\n", qca.attempt, error);
 	printf("wifi: %u: MHI's channel is open (%u from us, %u to us), and hello is %s\n", step, MHI_OUT, MHI_IN,
 	    error == 0 ? "said" : "NOT said");
 	return error == 0 ? NULL : "hello cannot be said";
@@ -694,14 +728,13 @@ qca_stop(const char *why)
 int
 hakios_wifi_radio_up(void)
 {
-	if (qca.mhi.open) {
-		return 0;
-	}
-	if (!on_pcie() || !qca.on || ending) {
-		return ENXIO;
-	}
+	if (!on_pcie() || !qca.on || ending) return ENXIO;
+	lck_mtx_lock(&qca_lock);
+	bool already = qca.mhi.open;
+	lck_mtx_unlock(&qca_lock);
+	if (already) return 0;
 	printf("wifi: %u: the driver wants the firmware started again\n", step);
-	if (qca_port_up() != NULL || qca_firmware_up() != NULL || qca_channel_up() != NULL) {
+	if (qca_port_up() != NULL || ending || qca_firmware_up() != NULL || ending || qca_channel_up() != NULL) {
 		lck_mtx_lock(&qca_lock);
 		qca_port_down();
 		lck_mtx_unlock(&qca_lock);
@@ -727,7 +760,9 @@ hakios_wifi_radio_down(void)
 void
 hakios_wifi_radio_off_asked(void)
 {
+	lck_mtx_lock(&qca_lock);
 	qca.off_asked = true;
+	lck_mtx_unlock(&qca_lock);
 }
 
 /* The radio's window, mapped; 0: the link is not up. */
@@ -735,7 +770,45 @@ uintptr_t
 hakios_wifi_radio_registers(uint32_t *size)
 {
 	*size = BAR_SIZE;
-	return on_pcie() && qca.port.enumerated ? qca.port.bar : 0;
+	uintptr_t bar = 0;
+
+	lck_mtx_lock(&qca_lock);
+	if (on_pcie() && qca.mhi.open && qca_access()) bar = qca.port.bar;
+	lck_mtx_unlock(&qca_lock);
+	return bar;
+}
+
+/* Only from the sleeping ath11k bus path, never a hard IRQ. A cached
+ * BAR from before calibration confers no permission. Serialize with
+ * qca_port_down and re-check the link at each endpoint transaction. */
+int
+lx_os_radio_io(unsigned select, unsigned offset, unsigned write, unsigned *value)
+{
+	int error = ENXIO;
+
+	if ((offset & 3) || offset >= BAR_SIZE || !value) return EINVAL;
+	lck_mtx_lock(&qca_lock);
+	if (!qca.mhi.open || qca.off_asked || !qca.port.master || !qca.port.enumerated) goto out;
+	if (select) {
+		pcie_ep_write(&qca.port, qca.port.bar + RADIO_WINDOW_SELECT, select);
+		(void)pcie_ep_read(&qca.port, qca.port.bar + RADIO_WINDOW_SELECT);
+	}
+	if (write) {
+		hakios_barrier();
+		pcie_ep_write(&qca.port, qca.port.bar + offset, *value);
+	} else {
+		uint32_t word = pcie_ep_read(&qca.port, qca.port.bar + offset);
+		*value = qca.port.lost ? 0 : word;
+	}
+	if (!qca.port.lost) {
+		error = 0;
+	} else {
+		(void)mhi_break(&qca.mhi, "PCIe link lost");
+		tell("wifi-start: attempt=%u lost link in the driver, window closed\n", qca.attempt);
+	}
+out:
+	lck_mtx_unlock(&qca_lock);
+	return error;
 }
 
 /* Memory the firmware has asked for, by its type: ours, and its address for the radio. The same each time. 0, or an errno. */
@@ -820,24 +893,46 @@ qca_step_look(void)
 	return missing == 0;
 }
 
+/* One pre-HELLO retry for the whole start. No QRTR peer, driver
+ * worker or receiver exists yet. Keep the SMMU and allocated memory,
+ * clear any early packets and let mhi_begin rebuild every context.
+ * Calibration restarts have their own loop in lx_bus, never nest it. */
+static bool
+qca_retry(void)
+{
+	if (!whole || !qca.sync_start || qca.retried || ending || leaving || link_runs) return false;
+	qca.retried = true;
+	tell("wifi-start: retry 1/1 before HELLO, port reset and firmware reload\n");
+	lck_mtx_lock(&qca_lock);
+	qca_port_down();
+	while (qca.first) {
+		struct qca_packet *packet = qca.first;
+		qca.first = packet->next;
+		kfree_data(packet, sizeof(*packet) + packet->length);
+	}
+	qca.last = NULL;
+	lck_mtx_unlock(&qca_lock);
+	sleep_ms(100);
+	return !ending && !leaving && !qca_port_up();
+}
+
 static bool
 qca_step_link(void)
 {
-	const char *problem;
 	uint32_t window;
 
 	announce("WRITES: the radio held in reset, its supplies asked of RPMh, its enable high, the PCIe port's power domain, "
 	    "clocks and PHY on, the link trained, the radio asked who it is (it may reach no memory)");
 	snprintf(last_write, sizeof(last_write), "step %u switched the radio's supplies and its port on", step);
 	qca.on = true;
-	if ((problem = qca_port_up()) != NULL) {
-		return false;
-	}
-	window = rd(qca.port.bar + MHI_REG_VERSION);
+	if (qca_port_up() && !qca_retry()) return false;
+	window = pcie_ep_read(&qca.port, qca.port.bar + MHI_REG_VERSION);
+	uint32_t bhi = pcie_ep_read(&qca.port, qca.port.bar + MHI_REG_BHI);
+	uint32_t ee = bhi <= 0x1000 - 0x40 && !(bhi & 3) ?
+	    pcie_ep_read(&qca.port, qca.port.bar + bhi + BHI_ENVIRONMENT) : 99;
 	printf("wifi: %u: A QCA6390 IS BEHIND THE LINK (17cb:1101), its window open at %#x: MHI's version there %#x, environment %u\n", step,
-	    hakios_board()->pcie.bar, window, rd(qca.port.bar + MHI_REG_BHI) <= 0x1000 - 0x40 ?
-	    rd(qca.port.bar + rd(qca.port.bar + MHI_REG_BHI) + BHI_ENVIRONMENT) : 99);
-	return true;
+	    hakios_board()->pcie.bar, window, ee);
+	return !qca.port.lost || qca_retry();
 }
 
 static bool
@@ -857,7 +952,7 @@ qca_step_firmware(void)
 			return false;
 		}
 	}
-	return qca_firmware_up() == NULL;
+	return !qca_firmware_up() || (qca_retry() && !ending && !qca_firmware_up());
 }
 
 static bool
@@ -866,6 +961,10 @@ qca_link_up(void)
 	thread_t thread;
 
 	qrtr_in = qrtr_out = 0;
+	if (qca.sync_start && qca_channel_up() != NULL) {
+		/* An open channel means a HELLO was already attempted. */
+		if (!qca.mhi.broken || qca.mhi.sent || !qca_retry() || ending || qca_firmware_up() || qca_channel_up()) return false;
+	}
 	link_wanted = link_runs = true;
 	if (kernel_thread_start(qca_thread, NULL, &thread) != KERN_SUCCESS) {
 		link_wanted = link_runs = false;
@@ -874,14 +973,18 @@ qca_link_up(void)
 	}
 	link_thread_is = thread;
 	thread_deallocate(thread);
-	if (qca_channel_up() != NULL) {
+	if (!qca.sync_start && qca_channel_up() != NULL) {
 		return false;
 	}
 	for (unsigned ms = 0; ms < 5000 && !ending; ms++) {
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
-			if (qrtr_servers[i].there && qrtr_servers[i].service == SERVICE_WLFW) {
+			lck_mtx_lock(&qrtr_lock);
+			bool there = qrtr_servers[i].there && qrtr_servers[i].service == SERVICE_WLFW;
+			uint32_t node = qrtr_servers[i].node;
+			lck_mtx_unlock(&qrtr_lock);
+			if (there) {
 				printf("wifi: %u: THE FIRMWARE'S SERVICE FOR A WI-FI DRIVER IS THERE (%#x at node %u), %u ms after hello\n",
-				    step, SERVICE_WLFW, qrtr_servers[i].node, ms);
+				    step, SERVICE_WLFW, node, ms);
 				return true;
 			}
 		}
@@ -1002,6 +1105,8 @@ qca_init(void)
 	}
 	apps_smmu.phys = b->smmu.apps;
 	rsc.phys = b->rpmh.rsc;
+	uint32_t sync = 0;
+	qca.sync_start = PE_parse_boot_argn("wifi_mhi_start", &sync, sizeof(sync)) && sync == 1;
 	qca_pins = ml_io_map(b->pins.tlmm, TLMM_SIZE);
 	if (qca_pins == 0 || !pcie_map(&qca.port)) {
 		printf("wifi: the PCIe port's registers cannot be mapped\n");
