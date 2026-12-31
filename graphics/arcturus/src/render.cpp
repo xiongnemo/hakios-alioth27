@@ -4775,15 +4775,13 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // draw they cannot replay, and the pass goes on in a pass of its own planned anew; its like's next time has a bin
     // for it -- closePass notes it as touched)
     const uint32_t needs = render::gmemNeeds(program, pass);
-    // (a dead attachment's writes are dropped, not missed; a read of one is: GmemPlan::dead)
-    const uint32_t fetched = needs & ~render::drawnAttachments(program, pass);
-    const uint32_t deadNow = joins && open_->gmem ? open_->plan.dead : 0u;
-    const uint32_t wanted = (needs & ~deadNow) | fetched;
-    const bool missed = tileable && joins && open_->gmem && (wanted & open_->plan.unplanned) != 0;
+    // StoreDontCare applies at encoder end. Even the first write to an
+    // unplanned colour must open a bin now. A later fetch may need it,
+    // including a draw which both reads and writes that same colour.
+    const bool missed = tileable && joins && open_->gmem && (needs & open_->plan.unplanned) != 0;
     if (missed) {
-        open_->missed |= wanted & open_->plan.unplanned;
-        if ((fetched & deadNow) != 0) queue_.noteRead(open_->kind, open_->ordinal, fetched & deadNow);
-        gmemWhy = "a draw into attachments " + std::to_string(wanted & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
+        open_->missed |= needs & open_->plan.unplanned;
+        gmemWhy = "a draw into attachments " + std::to_string(needs & open_->plan.unplanned) + ", which the pass's like had not touched: no bin";
     }
     // A native BGRA Load/Store costs a full read and write even for
     // the lightest tiled pass. Keep an alternative only until we know
@@ -4816,6 +4814,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_->coverUnsafe = true;  // the prefix has moved into another stream
         open_->dual = open_->gmem = false;
     }
+    // Keep every previously written/cleared attachment live across an
+    // internal spill, even when the encoder began with a DontCare load.
+    const uint32_t reload = missed ? open_->written | open_->clears : 0;
     if (joins && open_->gmem && (!tileable || missed)) {
         gmemWhy_ = gmemWhy;
         joins = false;
@@ -4984,7 +4985,8 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         // passes, which have no depth, still narrowed)
         // The new dual recording must admit a late fetch of any attachment without splitting
         // the pass or dropping an earlier write from the fallback recording.
-        if (gmem && !button && !heavyPeak && kind != 0 && pass.depth == nullptr && pass.stencil == nullptr &&
+        // Reopen a missed plan at full capacity to avoid cascading spills.
+        if (gmem && !missed && !button && !heavyPeak && kind != 0 && pass.depth == nullptr && pass.stencil == nullptr &&
             !(gmemOff_ & (kGmemEveryAttachment | kGmemNoLikely))) {
             uint32_t likely = queue_.likelyTouched(kind, ordinal), attached = 0;
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -4995,21 +4997,11 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 if ((i == 0 ? pass.load : pass.more[i - 1].load) == LoadAction::kClear ||
                     (i == 0 ? pass.resolve : pass.more[i - 1].resolve) != nullptr) likely |= 1u << i;
             }
-            // (an attachment past 0 stored by nothing and never read by its like: GmemPlan::dead -- not on a first sight,
-            // everRead ~0u, nor where a store, a resolve or this draw's fetch wants it)
-            uint32_t dead = 0;
-            const uint32_t read = queue_.everRead(kind, ordinal);
-            for (uint32_t i = 1; i < kMaxColorOutputs && !(gmemOff_ & kGmemKeepDead) && read != ~0u; i++) {
-                const ColorAttachment& a = pass.more[i - 1];
-                if (a.texture != nullptr && a.store == StoreAction::kDontCare && a.resolve == nullptr && ((read >> i) & 1) == 0 &&
-                    ((fetched >> i) & 1) == 0) {
-                    dead |= 1u << i;
-                }
-            }
-            likely = (likely | needs) & ~dead;
+            // History only predicts space. A new draw takes precedence.
+            likely |= needs;
             render::GmemPlan narrow;
             if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, nullptr, likely, (gmemOff_ & kGmemSquareBins) != 0)) {
-                narrow.dead = dead & narrow.unplanned;
+                narrow.dead = narrow.unplanned;
                 plan = narrow;
             }
         }
@@ -5257,6 +5249,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         open_ = takePass();
         if (move.temp) moveMask(*parked_, move);
         open_->pass = pass;
+        if (reload & 1u) open_->pass.load = LoadAction::kLoad;
+        for (uint32_t i = 1; reload && i < kMaxColorOutputs; ++i) {
+            if (reload & (1u << i)) open_->pass.more[i - 1].load = LoadAction::kLoad;
+        }
         if (mergeRename_ && passMerge_ && !maskRefusal(pass, program, d) &&
             disjointRenderBindings(pass, d, *vsb, *fsb)) {
             open_->producerStart = stream_.size();
@@ -5464,12 +5460,12 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             }
             open_->covered += area;
         }
-        open_->written |= render::drawnAttachments(program, pass) & ~open_->plan.dead;   // (a dead one's writes dropped)
+        open_->written |= render::drawnAttachments(program, pass);
         for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
             if (program.fs.k.textures[i].fbTarget != 0) open_->read |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
         }
         if (cost_ && (needs & 6u) != 0) {
-            const uint32_t writes = render::drawnAttachments(program, pass) & ~open_->plan.dead;
+            const uint32_t writes = render::drawnAttachments(program, pass);
             uint32_t reads = 0;
             for (uint32_t i = 0; i < kMaxDrawTextureSlots && i < program.fs.k.numTextureSlots; i++) {
                 if (program.fs.k.textures[i].fbTarget != 0) reads |= 1u << (program.fs.k.textures[i].fbTarget - 1u);
@@ -6458,7 +6454,6 @@ void CommandBuffer::closePass(bool flushCache) {
     // what it touched, for its like's GMEM next time (gmemPlan's LIKELY): known of a pass drawn for tiles, either way
     if (open_->kind != 0 && open_->gmem) {
         queue_.noteTouched(open_->kind, open_->ordinal, open_->written | open_->read | open_->clears | open_->missed);
-        if (open_->read != 0) queue_.noteRead(open_->kind, open_->ordinal, open_->read);
     }
     if (open_->wantsLate() && !open_->gmem && !open_->dual) noteCovers(stream_, open_->coverBegin, nullptr, 0);
     const uint32_t effMinClose = (open_->pass.color0 != nullptr && open_->pass.color0->width() >= 512 &&

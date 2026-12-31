@@ -7618,12 +7618,9 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
     (void)tiles4;
 }
 
-// ...and none for an attachment written for nothing: stored by nothing (DontCare) and never read by its like
-// (GmemPlan::dead). CoreAnimation's main pass writes its path renderer's colour into an RGBA16Float attachment it then
-// throws away; its bin made the phone's screen 38 bins where the screen alone takes some 20. Its like's first frame
-// shares GMEM among all (no history), the second among the two drawn into, the third among the screen alone -- the
-// second's writes dropped (no register for the slot) and the screen still right in every bin.
-TEST(an_attachment_written_for_nothing_has_no_bin) {
+// A later draw may fetch even a colour whose final store is DontCare.
+// Its bin must outlive the writes, including across like frames without reads.
+TEST(an_auxiliary_write_keeps_its_bin_even_after_frames_without_fetch) {
     Rig r;
     const Program mrt{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "tri_mrt"};
     auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
@@ -7664,7 +7661,7 @@ TEST(an_attachment_written_for_nothing_has_no_bin) {
     CHECK_EQ(tiles1, allThree);
     CHECK_EQ(tiles2, theTwo);
     CHECK(c3.gmemPasses == 1 && c3.passes == 1 && c4.passes == 1);
-    CHECK(tiles3 < tiles2 && tiles3 * 2 < tiles2 + 8);
+    CHECK_EQ(tiles3, theTwo);
     CHECK_EQ(tiles4, tiles3);
     CHECK_EQ(coordsWrong(*t), 0u);
     // (kept as before: the second's bin again)
@@ -10853,8 +10850,9 @@ TEST(native_default_feedback_keeps_the_whole_tile_layout) {
 namespace {
 void pairRow(uint8_t* c0, uint8_t* c1, const uint8_t* read, uint32_t n) {
     for (unsigned x = 0; x < n; ++x) {
+        const uint8_t prior = read ? read[8*x] : 13;
         if (c1) c1[8*x] = uint8_t(3 * c0[4*x+1] + 7);
-        c0[4*x+1] = uint8_t(5 * c0[4*x+1] + (read ? read[8*x] : 13));
+        c0[4*x+1] = uint8_t(5 * c0[4*x+1] + prior);
     }
 }
 struct SplitRun {
@@ -10883,7 +10881,6 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
     // The TQ transition was promoted out of a light eight-draw history.
     if (layout30 == 2) {
         r.queue->noteTouched(render::tuneKeyOf(pass), 0, 3);
-        r.queue->noteRead(render::tuneKeyOf(pass), 0, 2);
     } else if (bin) r.queue->noteDraws(render::tuneKeyOf(pass), 0, 8);
     const auto before = r.fake->stats();
     auto cb = r.queue->commandBuffer();
@@ -10959,6 +10956,103 @@ SplitRun splitPicture(Rig& r, bool on, bool late, bool bin, bool partial = false
     }
     return {cb->counts().tiles, after.tileLoads - before.tileLoads, after.tileStores - before.tileStores};
 }
+}
+
+// Record a c0-only frame, then a frame of the same kind and ordinal
+// which writes c1 three times and consumes the last value through fetch.
+// Exercise a first-draw write and a late one, with no split feature enabled.
+TEST(gmem_auxiliary_fetch_after_c0_history) {
+    for (bool late : {false, true}) for (bool dual : {false, true}) {
+        Rig r;
+        constexpr unsigned W = 384, H = 256;
+        auto a = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+        auto b = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kRGBA16Float);
+        RenderPass pass;
+        pass.color0 = a.get();
+        pass.more[0].texture = b.get();
+        pass.more[0].load = LoadAction::kDontCare;
+        pass.more[0].store = StoreAction::kDontCare;
+        const Program plain = flatProgram();
+        const Program write{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "aux_write"};
+        Program read{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "aux_read"};
+        read.fs.k.textures[0].fbTarget = 2;
+        r.fake->setTestShadePair(pairRow);
+        const size_t bytes = H * a->bytesPerRow();
+        std::memset(a->contents(), 0x32, bytes);
+        std::vector<uint8_t> ref(bytes, 0x32), aux(H * b->bytesPerRow(), 0);
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            auto cb = r.queue->commandBuffer();
+            cb->setGmemMinDraws(1);
+            cb->setGmemOff(dual ? CommandBuffer::kGmemAlwaysDual : 0u);
+            cb->setProfile(true);
+            cb->enableSubmitCost(2);
+            const unsigned first = late ? 5 : 0;
+            for (unsigned i = 0; i < 10; ++i) {
+                const bool put = frame && i >= first && i < first + 3;
+                const bool get = frame && i == first + 3;
+                CHECK(cb->draw(put ? write : get ? read : plain, pass, wholeDraw(6, W, H), {}, {}));
+                for (unsigned y = 0; y < H; ++y) {
+                    auto* m = aux.data() + y * b->bytesPerRow();
+                    pairRow(ref.data() + y * a->bytesPerRow(), put ? m : nullptr, get ? m : nullptr, W);
+                }
+            }
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            unsigned writes = 0, reads = 0;
+            for (const auto& piece : cb->submitCost()->passes) {
+                writes += piece.spans[0][0].count;
+                reads += piece.spans[0][1].count;
+            }
+            CHECK_EQ(writes, frame ? 3u : 0u);
+            CHECK_EQ(reads, frame ? 1u : 0u);
+            CHECK_EQ(std::memcmp(ref.data(), a->contents(), bytes), 0);
+            CHECK_EQ(cb->counts().passes, late && frame == 1 ? 2u : 1u);
+        }
+    }
+}
+
+// A late c2 read breaks the pass between the c1 write and the c1
+// read/modify/write. The initial DontCare must not discard the spill.
+TEST(gmem_auxiliary_reload_across_another_miss) {
+    Rig r;
+    constexpr unsigned W = 384, H = 256;
+    auto make = [&](PixelFormat f) { return target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead, f); };
+    auto a = make(PixelFormat::kBGRA8Unorm), b = make(PixelFormat::kRGBA16Float), c = make(PixelFormat::kRGBA16Float);
+    RenderPass pass;
+    pass.color0 = a.get();
+    pass.more[0].texture = b.get();
+    pass.more[0].load = LoadAction::kDontCare;
+    pass.more[0].store = StoreAction::kDontCare;
+    pass.more[1].texture = c.get();
+    pass.more[1].load = LoadAction::kLoad;
+    r.queue->noteTouched(render::tuneKeyOf(pass), 0, 3);
+    std::memset(a->contents(), 33, H * a->bytesPerRow());
+    std::memset(c->contents(), 41, H * c->bytesPerRow());
+    r.fake->setTestShadePair(pairRow);
+    const Program write{kernels::tri_flat_vs_air, kernels::tri_mrt_fs_air, Linkage{}, "write_c1"};
+    Program read{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "read_c2"};
+    read.fs.k.textures[0].fbTarget = 3;
+    Program both = read;
+    both.fs.k.textures[0].fbTarget = 2;
+    both.fs.numColorOutputs = 2;
+    both.fs.colorRegid[1] = both.fs.colorRegid[0];
+    auto cb = r.queue->commandBuffer();
+    cb->setGmemMinDraws(1);
+    for (const Program* p : std::initializer_list<const Program*>{&write, &read, &both})
+        CHECK(cb->draw(*p, pass, wholeDraw(6, W, H), {}, {}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(cb->counts().gmemPasses, 2u);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    const uint8_t expected = uint8_t(5 * (5 * (5 * 33 + 13) + 41) + (3 * 33 + 7));
+    unsigned bad = 0;
+    for (unsigned y = 0; y < H; ++y)
+        for (unsigned x = 0; x < W; ++x)
+            bad += static_cast<uint8_t*>(a->contents())[y*a->bytesPerRow()+4*x+1] != expected;
+    CHECK_EQ(bad, 0u);
 }
 
 // Replay a long screen with c1 last read on draw 8. Test both an absent
@@ -11736,8 +11830,8 @@ TEST(cover_load_only_c0_event_headers_change_even_inside_predicates) {
 
 TEST(cover_load_no_partial_proofs_no_spills_and_no_other_attachments) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
-    enum Trial { Scissor, ShortWindow, LastGranule, Msaa, Resolve, Likely, Dead, EarlierMrt, LaterMrt };
-    for (Trial which : {Scissor, ShortWindow, LastGranule, Msaa, Resolve, Likely, Dead, EarlierMrt, LaterMrt}) {
+    enum Trial { Scissor, ShortWindow, LastGranule, Msaa, Resolve, Likely, Dead, Retained, EarlierMrt, LaterMrt };
+    for (Trial which : {Scissor, ShortWindow, LastGranule, Msaa, Resolve, Likely, Dead, Retained, EarlierMrt, LaterMrt}) {
         Rig r;
         const bool ms = which == Msaa || which == Resolve;
         const unsigned H = which == LastGranule ? 63 : 64;
@@ -11747,17 +11841,17 @@ TEST(cover_load_no_partial_proofs_no_spills_and_no_other_attachments) {
         RenderPass pass;
         pass.color0 = t.get();
         if (which == Resolve) pass.resolve = aux.get();
-        if (which == ShortWindow || which == Likely || which == Dead || which == EarlierMrt || which == LaterMrt)
+        if (which == ShortWindow || which == Likely || which == Dead || which == Retained || which == EarlierMrt || which == LaterMrt)
             pass.more[0].texture = aux.get();
-        if (which == Dead) pass.more[0].store = StoreAction::kDontCare;
+        if (which == Dead || which == Retained) pass.more[0].store = StoreAction::kDontCare;
         auto cb = r.queue->commandBuffer();
         cb->setProfile(true);
         cb->enableSubmitCost(1);
         cb->setGmem(true);
         cb->setCover(true);
-        if (which == Likely || which == Dead) {
+        if (which == Likely || which == Dead || which == Retained) {
             cb->setGmemMinDraws(1);
-            r.queue->noteTouched(render::tuneKeyOf(pass), 0, which == Dead ? 3 : 1);
+            r.queue->noteTouched(render::tuneKeyOf(pass), 0, which == Retained ? 3 : 1);
         }
         std::string why;
         auto data = newBuffer(*r.gpu, 4096, &why);
@@ -11791,6 +11885,14 @@ TEST(cover_load_no_partial_proofs_no_spills_and_no_other_attachments) {
             continue;
         }
         CHECK(n > 0);
+        // A retained DontCare attachment still has its bin. This case has
+        // no auxiliary writes, so the full plan may drop the c0 load.
+        if (which == Retained) {
+            CHECK_EQ(cb->submitCost()->passes[0].tileLoad, 0u);
+            CHECK_EQ(r.fake->stats().tileLoads, 0u);
+            CHECK_EQ(cb->counts().coverLoads, n);
+            continue;
+        }
         const auto mask = which == LaterMrt ? 2u : which == EarlierMrt ? 3u : 1u;
         CHECK_EQ(cb->submitCost()->passes[0].tileLoad, mask);
         CHECK_EQ(r.fake->stats().tileLoads, which == EarlierMrt ? 2*n : n);

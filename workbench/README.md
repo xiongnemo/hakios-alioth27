@@ -735,6 +735,12 @@ runs as `ArcFetch --split-check`. Require ten passes including the
 late-use vetoes. Rebuild both ArcFetch and the plug-in. See the ArcFetch
 README for the expected tile counts.
 
+Run `gmem_auxiliary_` in the A650 host suite. After a frame touching
+only c0, the next one writes c1 three times and fetches it. Check every
+c0 byte and the recorded read and write counts, including a late first
+write and dual recording. A separate c2 miss must preserve c1 across
+the internal store and reload for a read-modify-write.
+
 Run `gmem_split_` in the A650 host suite. The cases in
 `graphics/arcturus/validation/render_test.cpp` compare tiled output
 against a linear row model for a full prefix, offset scissors and a
