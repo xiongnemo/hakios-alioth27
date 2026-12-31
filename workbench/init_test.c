@@ -1594,8 +1594,10 @@ scenario_dsu(void)
 static void
 scenario_overlays(void)
 {
-	const char *off[] = {"", "kept_notify=0", "kept_notify=2", "kept_notify=01", "kept_notify=1 kept_notify=0",
-	    "kept_chrono=1 kept_widgets=1", "kept_chrono=2", "kept_chrono=1 kept_chrono=1"};
+	/* (both are on by themselves since 12-31: =0 and anything that is not plainly =1 leaves them out) */
+	const char *off[] = {"kept_notify=0 kept_chrono=0", "kept_notify=2 kept_chrono=0", "kept_notify=01 kept_chrono=01",
+	    "kept_notify=1 kept_notify=0 kept_chrono=0", "kept_notify=0 kept_chrono=1 kept_widgets=1", "kept_notify=0 kept_chrono=2",
+	    "kept_notify=0 kept_chrono=1 kept_chrono=1", "kept_notify kept_chrono"};
 	base = "/hakios";
 	char version[572];
 	memset(version, 'a', 571);
@@ -1610,7 +1612,7 @@ scenario_overlays(void)
 		restore_var(DSU_MOUNTED);
 		CHECK(!nsynth && !nbound && !ram, "stay off for %s", boot_line);
 	}
-	boot_line = "kept_notify=1";
+	boot_line = "kept_chrono=0";
 	restore_var(DSU_MOUNTED);
 	CHECK(!nsynth && !nbound, "different system version");
 	put_file(in_root("/source-ver"), version);
@@ -1628,7 +1630,13 @@ scenario_overlays(void)
 		}
 	}
 	nsynth = 0;
-	boot_line = "kept_chrono=1";
+	overlay_fault = 0;
+	boot_line = "";
+	ram = nbound = 0;
+	restore_var(DSU_MOUNTED);
+	CHECK(nbound == 2, "a line that names neither: the sources");
+	nsynth = nbound = 0;
+	boot_line = "kept_notify=0";
 	for (overlay_fault = 9; overlay_fault <= 13; overlay_fault++) {
 		ram = nundo = own = perms = 0;
 		restore_var(DSU_MOUNTED);

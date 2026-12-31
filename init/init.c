@@ -1924,9 +1924,10 @@ dsu_first_image(void)
 #define KEPT_AFTER   KEPT_LIBRARY "/.hakios-chronod-after"
 #define KEPT_BB      KEPT_LIBRARY "/BulletinBoard/VersionedSectionInfo.plist"
 
-/* An experiment must be explicit and unambiguous, also with tab separators. */
+/* An experiment must be explicit and unambiguous, also with tab separators; what is on by itself takes ABSENT for a line that
+ * does not name it, and is off for a line that names it in any way but =1. */
 static int
-kept_option(const char *name)
+kept_word(const char *name, int absent)
 {
 	char args[1024];
 	size_t len = sizeof(args) - 1, n = strlen(name);
@@ -1954,7 +1955,13 @@ kept_option(const char *name)
 			value = arg[n + 1] - '0';
 		}
 	}
-	return value;
+	return found ? value : absent;
+}
+
+static int
+kept_option(const char *name)
+{
+	return kept_word(name, 0);
 }
 
 /* Only inode, size and mtime, never a notification, decision or timeline. */
@@ -1992,7 +1999,7 @@ kept_directory(const char *path, int32_t dev)
 	return st.st_dev == dev && (st.st_mode & S_IFMT) == S_IFDIR ? 1 : -1;
 }
 
-/* kept_notify=1 on a previously initialized 24B119 DSU. SpringBoard lists
+/* kept_notify=0 leaves it out (on by itself since 12-31, storage session n11). A previously initialized 24B119 DSU. SpringBoard lists
  * Bundles at start and can look up one name later. Leave its other entries
  * (including a cryptex link) visible. Both devices are read-only RAM disks.
  * The builder checks the stock resources. Compare the two SystemVersions
@@ -2014,7 +2021,7 @@ kept_notify(void)
 	struct stat sys, small, dev, st;
 	int bound = 0, rollback = 1;
 
-	if (kept_option("kept_notify") != 1) {
+	if (kept_word("kept_notify", 1) != 1) {
 		return;
 	}
 	if (strcmp(base, "/hakios") || flash_root_mode || !cc_ram_root() || lstat("/", &sys) ||
@@ -2059,7 +2066,7 @@ undo:
 	printf("kept: notify bind or lookup failed rollback=%d\n", rollback);
 }
 
-/* kept_chrono=1: one boot with an empty timeline cache. Require the
+/* kept_chrono=0 leaves it out (on by itself since 12-31, storage session n11). One boot with an empty timeline cache. Require the
  * original directory and do not even chmod it if the mount did not change
  * devices. No rename, copy, deletion or change to the archive policy. */
 static void
@@ -2067,7 +2074,7 @@ kept_chrono(void)
 {
 	struct stat data, old, fresh;
 
-	if (kept_option("kept_chrono") != 1) {
+	if (kept_word("kept_chrono", 1) != 1) {
 		return;
 	}
 	if (kept_option("kept_widgets") || lstat("/private/var", &data) ||
@@ -2171,10 +2178,10 @@ restore_var(int dsu)
 		launchservices_for_this_image();
 		if (dsu == DSU_MOUNTED) {
 			kept_notify();
-			if (kept_option("kept_chrono")) {
-				kept_chrono();
-			} else {
+			if (kept_option("kept_widgets") && !kept_option("kept_chrono")) {
 				kept_widgets();
+			} else {
+				kept_chrono();
 			}
 		}
 		return;
