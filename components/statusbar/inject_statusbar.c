@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <objc/message.h>
 #include <sys/sysctl.h>
+#include "../../userland/userland/src/heading_stats.h"
 #include "scroll_rate.h"
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
@@ -480,12 +481,92 @@ scroll_hook(int mode)
 	return hook != NULL;
 }
 
+/* Observe only calls Compass already makes. Sample the first result
+ * and at most one per second thereafter. No subscriptions or timers. */
+static void
+heading_report(const char *event, id mgr, unsigned long requested, id sample)
+{
+	static struct heading_stats stats;
+	static double next;
+	static unsigned lines;
+	if (!pthread_main_np() || lines >= 48) return;
+	Class cls = objc_getClass("CMMotionManager");
+	double now = CFAbsoluteTimeGetCurrent();
+	if (mgr && !requested) {
+		if (now < next) { heading_observe(&stats, sample != nil, 0, -1, -1); return; }
+		next = now + 1;
+	}
+	int cal = -1, valid = -1;
+	double stamp = 0;
+	if (sample) {
+		Class sc = object_getClass(sample);
+		SEL lev = sel_registerName("magneticFieldCalibrationLevel");
+		SEL hd = sel_registerName("heading"), ts = sel_registerName("timestamp");
+		Method mc = class_getInstanceMethod(sc, lev);
+		const char *type = mc ? method_getTypeEncoding(mc) : NULL;
+		if (type && (*type == 'i' || *type == 'I')) cal = ((int (*)(id, SEL))objc_msgSend)(sample, lev) != 0;
+		if (type && (*type == 'q' || *type == 'Q')) cal = ((long (*)(id, SEL))objc_msgSend)(sample, lev) != 0;
+		if (class_getInstanceMethod(sc, hd)) {
+			double value = ((double (*)(id, SEL))objc_msgSend)(sample, hd);
+			valid = value >= 0 && value < 360;
+		}
+		if (class_getInstanceMethod(sc, ts)) stamp = ((double (*)(id, SEL))objc_msgSend)(sample, ts);
+	}
+	if (mgr && !requested) heading_observe(&stats, sample != nil, stamp, cal, valid);
+	unsigned long mask = ((unsigned long (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("availableAttitudeReferenceFrames"));
+	unsigned long ref = ((unsigned long (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("attitudeReferenceFrame"));
+	int active = ((BOOL (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("isDeviceMotionActive"));
+	double interval = ((double (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("deviceMotionUpdateInterval"));
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (fd >= 0) {
+		dprintf(fd, "mag: app %s req=%lu mask=%lx ref=%lu active=%d interval_ok=%d calls=%u samples=%u advance=%u cal=%d valid=%d\n",
+		    event, requested, mask, ref, active, interval > 0, stats.calls, stats.samples, stats.progress, cal, valid);
+		close(fd);
+	}
+	lines++;
+}
+
+static void
+heading_install(void)
+{
+	Class cls = objc_getClass("CMMotionManager");
+	SEL get = sel_registerName("deviceMotion"), start = sel_registerName("startDeviceMotionUpdatesUsingReferenceFrame:");
+	Method gm = cls ? class_getInstanceMethod(cls, get) : NULL, sm = cls ? class_getInstanceMethod(cls, start) : NULL;
+	int model = cls && class_getClassMethod(cls, sel_registerName("availableAttitudeReferenceFrames")) &&
+	    class_getInstanceMethod(cls, sel_registerName("attitudeReferenceFrame")) &&
+	    class_getInstanceMethod(cls, sel_registerName("isDeviceMotionActive")) &&
+	    class_getInstanceMethod(cls, sel_registerName("deviceMotionUpdateInterval"));
+	int armed = 0;
+	if (model && gm && !strcmp(method_getTypeEncoding(gm), "@16@0:8")) {
+		id (*prior)(id, SEL) = (id (*)(id, SEL))method_getImplementation(gm);
+		id (^read_motion)(id) = ^id (id self) {
+			id sample = prior(self, get);
+			heading_report("read", self, 0, sample);
+			return sample;
+		};
+		IMP hook = imp_implementationWithBlock((id)(void *)read_motion);
+		if (hook) { method_setImplementation(gm, hook); armed |= 1; }
+	}
+	if (model && sm && !strcmp(method_getTypeEncoding(sm), "v24@0:8Q16")) {
+		void (*prior)(id, SEL, unsigned long) = (void (*)(id, SEL, unsigned long))method_getImplementation(sm);
+		void (^start_motion)(id, unsigned long) = ^(id self, unsigned long req) {
+			prior(self, start, req);
+			heading_report("start", self, req, nil);
+		};
+		IMP hook = imp_implementationWithBlock((id)(void *)start_motion);
+		if (hook) { method_setImplementation(sm, hook); armed |= 2; }
+	}
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (fd >= 0) { dprintf(fd, "mag: app armed=%d model=%d\n", armed, model); close(fd); }
+}
+
 static void
 native_layout_init(void)
 {
 	char args[4096];
 	size_t size = sizeof(args);
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) || !size || size > sizeof(args) || args[size - 1]) return;
+	if (!strcmp(getprogname(), "Compass") && heading_enabled(args)) heading_install();
 	rate_start(args);
 	int rate = scroll_rate_mode(args, getprogname());
 	if (rate) {

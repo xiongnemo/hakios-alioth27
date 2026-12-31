@@ -1047,6 +1047,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		 * each ask.
 		 */
 		pthread_mutex_lock(&s->lock);
+		if (s->main_only && __atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
+			pthread_mutex_unlock(&s->lock);
+			return ERR_NOT_AVAILABLE;
+		}
 		s->stills_wanted++;
 		pthread_mutex_unlock(&s->lock);
 		say_once("stream: a photograph asked for", key, value);
@@ -1120,21 +1124,27 @@ torch_set(struct stream *s, CFTypeRef value)
 /* Read once, only for the live rear stream. The kernel also checks this
  * whole word and rejects duplicates before any camera hardware is used. */
 static unsigned
-preview_option(const char *args, const char *key, unsigned limit)
+preview_option_or(const char *args, const char *key, unsigned limit, unsigned absent)
 {
 	unsigned mode = 0;
 	const size_t k = strlen(key);
 	while (*args) {
 		args += strspn(args, " \t");
 		size_t n = strcspn(args, " \t");
-		if (n >= k && !memcmp(args, key, k)) {
+		if (n >= k && !memcmp(args, key, k) && (n == k || args[k] == '=')) {
 			if (mode || n != k + 2 || args[k] != '=' || args[k + 1] < '1' ||
 			    (unsigned)(args[k + 1] - '0') > limit) return 0;
 			mode = (unsigned)(args[k + 1] - '0');
 		}
 		args += n;
 	}
-	return mode;
+	return mode ? mode : absent;
+}
+
+static unsigned
+preview_option(const char *args, const char *key, unsigned limit)
+{
+	return preview_option_or(args, key, limit, 0);
 }
 
 static bool
@@ -1158,7 +1168,8 @@ live_policy(struct stream *s, struct fmt formats[FORMATS])
 	 * Photo's 4:3 crop for StillImage and GDC before it builds pools.
 	 * An explicit wide pool still controls the ISP crop in deliver(). */
 	struct fmt *fes = &formats[1];
-	if (preview_option(args, "cam_43", 1) && fes->fes_width == 2304 && fes->fes_height == 1728) {
+	bool live_rear = preview_option(args, "alioth_cam", 1) && preview_option(args, "cam", 5) == 5;
+	if (preview_option_or(args, "cam_43", 1, live_rear) && fes->fes_width == 2304 && fes->fes_height == 1728) {
 		fes->crop_width = formats[0].crop_width;
 		fes->crop_height = formats[0].crop_height;
 		say("IMX582 cam_43 format=1 StillImage native=%dx%d", fes->crop_width, fes->crop_height);
@@ -1408,6 +1419,27 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	return m;
 }
 
+#ifdef HAKIOS_IOS27
+/* On 24B119 the primary scaler accounts for ZoomFactor. StillImage
+ * (stream output 3) instead accounts for the format's zoom when
+ * computing the remaining crop. The frame is already in the requested
+ * field of view, including the wide camera's base factor. Pass that
+ * factor in graph units, only in this still's own metadata. Preserve
+ * separate application crops and never consult the next frame's zoom. */
+static void
+still_format_zoom(const struct stream *s, CFMutableDictionaryRef m)
+{
+	if (!s->main_only || s->zoom_mode != 1 || !m || !md_key[MD_ZOOM]) return;
+	CFStringRef key = CFSTR("NondisruptiveSwitchingFormatZoomFactor");
+	CFNumberRef z = CFDictionaryGetValue(m, md_key[MD_ZOOM]);
+	double factor = 0;
+	if (!z || CFGetTypeID(z) != CFNumberGetTypeID() || !CFNumberGetValue(z, kCFNumberDoubleType, &factor) ||
+	    !(factor > 1 && factor <= MAX_ZOOM) || CFDictionaryGetValue(m, key)) return;
+	CFDictionarySetValue(m, key, z);
+	say("IMX582 StillImage applied zoom=%.3f crop=%.3f", factor, wide_crop((float)factor));
+}
+#endif
+
 /* a locked buffer's planes, as render_piece() writes them: each there, with the rows and the bytes of a row drawn */
 static bool
 planes_drawable(CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height)
@@ -1527,6 +1559,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	if (metadata != NULL) {
 		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 
+		if (!m) {
+			CVPixelBufferRelease(pb);
+			return false;
+		}
+#ifdef HAKIOS_IOS27
+		if (job.still) still_format_zoom(s, m);
+#endif
 		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(m);
 	}
@@ -1915,6 +1954,37 @@ same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame
  */
 static bool kernel_fault;
 
+/* The pixel handler accepts only real pictures. Do not feed it a null
+ * buffer or carry an unfulfilled shutter over into the next session. */
+static void
+worker_finished(struct stream *s)
+{
+	pthread_mutex_lock(&s->lock);
+	if (s->main_only) {
+		s->graph_running = false;
+		s->stills_wanted = 0;
+	}
+	__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&s->lock);
+}
+
+/* A cleanly unwound IMX582 session returns EPIPE until close. Only EIO
+ * forbids future opens. The kernel owns the restart budget. */
+static bool
+end_of_session(const struct stream *s, int error)
+{
+	if (s->main_only && error == EPIPE) {
+		say("IMX582 session ended, closing for a fresh reservation");
+		return true;
+	}
+	if (error == EIO) {
+		say("the kernel's camera has had a fault: no more frames");
+		__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
+		return true;
+	}
+	return false;
+}
+
 static void *
 worker(void *context)
 {
@@ -1932,6 +2002,7 @@ worker(void *context)
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
+	int open_error = device < 0 ? errno : 0;
 
 	pthread_setname_np("hakios-camera");
 	/*
@@ -1941,12 +2012,9 @@ worker(void *context)
 	 */
 	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	if (device < 0) {
-		if (errno == EIO) {
-			__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
-		}
-		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(errno));
-		/* (the next start takes this one back and makes a worker anew: not taken for one still running) */
-		__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
+		(void)end_of_session(s, open_error);
+		say("no %s (%s): no frames", HAKIOS_CAMERA_DEVICE, strerror(open_error));
+		worker_finished(s);
 		return NULL;
 	}
 	isp_init(&isp);
@@ -1969,11 +2037,7 @@ worker(void *context)
 			n = read(device, &head, sizeof(head));
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
-				if (n < 0 && errno == EIO) {
-					say("the kernel's camera has had a fault: no frames");
-					__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
-					break;
-				}
+				if (n < 0 && end_of_session(s, errno)) break;
 				continue;
 			}
 			if (head.unused == HAKIOS_CAMERA_LOAN) {
@@ -2024,6 +2088,7 @@ worker(void *context)
 		}
 		uint64_t r0 = mach_absolute_time();
 		n = read(device, mapped ? (void *)&loan : (void *)buffer, bytes);
+		int read_error = n < 0 ? errno : 0;
 		uint64_t r1 = mach_absolute_time();
 
 		const struct hakios_camera_frame *f = mapped ? &loan.frame : (const void *)buffer;
@@ -2046,12 +2111,8 @@ worker(void *context)
 			continue;
 		}
 		if (n != (ssize_t)bytes) {
-			if (n < 0 && errno == EIO) {
-				say("the kernel's camera has had a fault: no more frames");
-				__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
-				break;
-			}
-			failures += n < 0 && errno == EAGAIN ? 0 : 1;
+			if (n < 0 && end_of_session(s, read_error)) break;
+			failures += read_error == EAGAIN ? 0 : 1;
 			continue;
 		}
 		failures = 0;
@@ -2236,7 +2297,7 @@ worker(void *context)
 	}
 	say("the frames stopped (%llu)", s->frames);
 	/* (ended by itself -- faults, reads that kept failing -- or asked to: either way ended, so a start starts it again) */
-	__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
+	worker_finished(s);
 	return NULL;
 }
 
@@ -2264,15 +2325,17 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	OSStatus status = 0;
 
 	pthread_mutex_lock(&run_lock);
-	if (graph) {
-		pthread_mutex_lock(&s->lock);
-		s->graph_running = true;
-		pthread_mutex_unlock(&s->lock);
-		say("stream: the graph starts the stream (format %d)", s->format_index);
-	}
-	if (s->worker_started && !__atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE)) {
+	/* Publish delivery to a running worker under the same lock as
+	 * worker_finished. If it already ended, publish it to the new one. */
+	if (graph) pthread_mutex_lock(&s->lock);
+	bool active = s->worker_started && !__atomic_load_n(&s->worker_done, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&kernel_fault, __ATOMIC_ACQUIRE);
+	if (active && graph) s->graph_running = true;
+	if (graph) pthread_mutex_unlock(&s->lock);
+	if (active) {
+		if (graph) say("stream: the graph starts the stream (format %d)", s->format_index);
 		pthread_mutex_unlock(&run_lock);
-		return 0;               /* (its frames are coming) */
+		return 0;
 	}
 	if (__atomic_load_n(&kernel_fault, __ATOMIC_ACQUIRE)) {
 		static bool said;
@@ -2302,12 +2365,19 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
 	}
+	if (graph) {
+		pthread_mutex_lock(&s->lock);
+		s->graph_running = true;
+		pthread_mutex_unlock(&s->lock);
+		say("stream: the graph starts the stream (format %d)", s->format_index);
+	}
 	__atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&s->worker_done, false, __ATOMIC_RELEASE);
 	s->frames = 0;
 	say("stream: frames begin (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
+		worker_finished(s);
 		status = ERR_UNSUPPORTED;
 	} else {
 		s->worker_started = true;
@@ -2590,7 +2660,10 @@ device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef op
 			CMBaseObjectRef st = (CMBaseObjectRef)CFArrayGetValueAtIndex(streams, i);
 
 			if (st != NULL) {
-				(void)stream_begin(st, false);
+				/* A permanently unavailable IMX582 must fail the reservation,
+				 * before another preview graph and its pools are built. */
+				OSStatus status = stream_begin(st, false);
+				if (status && stream_of(st)->main_only) return status;
 			}
 		}
 	}

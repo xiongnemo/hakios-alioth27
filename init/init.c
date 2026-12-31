@@ -14,6 +14,7 @@
  * commands.
  */
 #include "mini.h"
+#include "cc_trial.h"
 #include "../drivers/iokit/build_date.h"        /* (the kernel's floor under the clock, read as the kernel reads it) */
 
 #define PATTERN_SIZE    300000
@@ -138,6 +139,37 @@ cc_ram_root(void)
 	    md.st_rdev != 0 && md.st_rdev != -1 && root.st_dev == md.st_rdev;
 }
 
+#ifndef WNOHANG
+#define WNOHANG         1
+#endif
+
+/* Check the read-only IOKit snapshot before the FIRST bind, while launchd
+ * still cannot see the job. This child needs dyld, PID 1 itself does not. */
+static int
+cc_inventory(void)
+{
+	char *const argv[] = { "/hakios/bin/cc_watch", "--inventory", NULL };
+	char *const envp[] = { "HOME=/", NULL };
+	if (!cc_regular(argv[0], 1, 0)) return 0;
+	pid_t child = fork();
+	if (child == 0) {
+		execve(argv[0], argv, envp);
+		_exit(127);
+	}
+	if (child < 2) return 0;
+	int status = 0;
+	for (int i = 0; i < 240; i++) {
+		pid_t got = wait4(child, &status, WNOHANG, NULL);
+		if (got == child) return WIFEXITED(status) && WEXITSTATUS(status) == CC_INVENTORY_OK;
+		if (got != 0) return 0;
+		usleep(100000);
+	}
+	/* Bound even a stuck dynamic loader. Never let a late success through. */
+	(void)mini_syscall(SYS_kill, child, 9, 0, 0, 0, 0);
+	(void)wait4(child, &status, WNOHANG, NULL);
+	return 0;
+}
+
 static void
 cc_probe(void)
 {
@@ -149,10 +181,16 @@ cc_probe(void)
 	if (!arg || strcmp(arg, "1")) {
 		return;
 	}
-	arg = boot_arg("rd");
-	if ((arg && strcmp(arg, "md0")) || flash_root_mode || strcmp(base, "/hakios") || boot_arg("root_apfs") ||
-	    boot_arg("var_apfs") || boot_arg("var_store") || boot_arg("dsu_data") || !cc_ram_root()) {
-		printf("cc-probe: RAM system and temporary data required\n");
+	char line[2048];
+	size_t len = sizeof(line) - 1;
+	if (flash_root_mode || strcmp(base, "/hakios") || !cc_trial_ram() ||
+	    sysctlbyname("kern.bootargs", line, &len, NULL, 0) || len >= sizeof(line) - 1) {
+		printf("cc-probe: RAM system and complete arguments required\n");
+		return;
+	}
+	line[len] = 0;
+	if (!cc_trial_args(line)) {
+		printf("cc-probe: RAM system, temporary data and serial no-card trial required\n");
 		return;
 	}
 	for (int i = 0; i < 3; i++) {
@@ -164,7 +202,7 @@ cc_probe(void)
 	}
 	int cellular = cc_regular(CC_SRC "/LaunchDaemons/com.apple.CommCenter.plist", 0, 0);
 	int other = cc_regular(CC_SRC "/LaunchDaemons/com.apple.CommCenter-noncellular.plist", 0, 0);
-	if (cellular == other || lstat(CC_SUPPORT "/CommCenter", &st) == 0 || errno != 2 /* ENOENT */ ||
+	if (!cellular || other || lstat(CC_SUPPORT "/CommCenter", &st) == 0 || errno != 2 /* ENOENT */ ||
 	    !cc_regular(CC_XPC "/launchd.plist", 0, 1121316) ||
 	    !cc_regular(CC_SRC "/Support/CommCenter", 1, 40386384) ||
 	    !cc_regular(CC_SRC "/Support/CommCenterRootHelper", 1, 0) ||
@@ -174,6 +212,11 @@ cc_probe(void)
 		printf("cc-probe: incompatible or incomplete image, unchanged\n");
 		return;
 	}
+	if (!cc_inventory()) {
+		printf("cc-probe: no verified empty low-power inventory, unchanged\n");
+		return;
+	}
+	printf("cc-probe: confirmed low power and empty slots before overlay\n");
 	for (int i = 0; i < 3; i++) {
 		if (!bind_dir(src[i], dst[i])) {
 			int rolled = 1;
@@ -188,7 +231,7 @@ cc_probe(void)
 			return;
 		}
 	}
-	printf("cc-probe: overlay ready variant=%s, launch not yet verified\n", cellular ? "cellular" : "noncellular");
+	printf("cc-probe: overlay ready variant=cellular, launch not yet verified\n");
 }
 
 /* An empty directory that is not on the volume, for a mount point (sysctl kern.apfs_synthetic). */
@@ -2757,10 +2800,6 @@ test_writable(void)
 
 	list_tree("/tmp/t", 1);
 }
-
-#ifndef WNOHANG
-#define WNOHANG         1
-#endif
 
 /* The children started in the background that have ended since: taken back, not left as zombies to the end of the list */
 static void

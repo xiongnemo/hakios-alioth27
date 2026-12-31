@@ -1,6 +1,6 @@
 /*
- * Diagnostic RAM image only. Run from rc.jobs, after launchd has imported its
- * cache. Do not make the lookup until we have actually seen the same daemon
+ * Diagnostic RAM image only. The init child checks the inventory before
+ * any overlay. rc.jobs observes the process after cache import. Do not make the lookup until we have actually seen the same daemon
  * for a minute: on-demand launch would spoil a test of its RunAtLoad entry.
  * A Mach send right is NOT a reply from CoreTelephony. Never send a message.
  */
@@ -8,25 +8,20 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef CC_WATCH_TEST
+#include <sys/stat.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#endif
+#include "../../../init/cc_trial.h"
+
+/* Only the checked QMUX snapshot has these four fields. An empty
+ * dictionary, a plain device-tree node or a SET reply proves nothing. */
 static int
-wanted(const char *line)
+empty_snapshot(int services, unsigned valid, int64_t mode, int64_t revision, int64_t slots, int64_t present)
 {
-	int selected = 0, ram = 0;
-	for (const char *p = line; *p;) {
-		p += strspn(p, " \t");
-		size_t n = strcspn(p, " \t");
-		if (n >= 9 && !strncmp(p, "cc_probe=", 9)) {
-			if (selected || n != 10 || p[9] != '1') return 0;
-			selected = 1;
-		} else if (n >= 3 && !strncmp(p, "rd=", 3)) {
-			if (ram || n != 6 || strncmp(p, "rd=md0", 6)) return 0;
-			ram = 1;
-		} else if (!strncmp(p, "root_apfs=", 10) || !strncmp(p, "var_apfs=", 9) || !strncmp(p, "var_store=", 10)) {
-			return 0;
-		}
-		p += n;
-	}
-	return selected && ram;
+	return services == 1 && valid == 15 && mode == 1 && revision == 1 &&
+	    (slots == 1 || slots == 2) && present == 0;
 }
 
 /* bindfs may report the covered path or the backing vnode of the RAM image. */
@@ -66,19 +61,33 @@ int main(void)
 	assert(cc_path("/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter"));
 	assert(cc_path("/hakios/share/cc27/Support/CommCenter"));
 	assert(!cc_path("/hakios/share/cc27/Support/CommCenterRootHelper") && !cc_path("/tmp/CommCenter"));
-	assert(wanted("rd=md0 cc_probe=1"));
-	assert(wanted(" debug=1 cc_probe=1\trd=md0  "));
-	const char *off[] = {"", "cc_probe=1", "rd=md0", "rd=md0 xcc_probe=1", "rd=md0 cc_probe=11",
-	    "rd=md0 cc_probe=1 cc_probe=1", "rd=md0 cc_probe=1 root_apfs=x", "rd=md0 cc_probe=1 var_store=0",
-	    "rd=md0 cc_probe=1 var_apfs=x", "rd=md0 cc_probe=1 rd=x"};
-	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) assert(!wanted(off[i]));
+#define ARGS "cc_probe=1 mdm=7 mdm_probe=1 mdm_probe_serial=1 dt_baseband=1 mdm_match=1 mdm_qmux=1"
+	assert(cc_trial_args(ARGS));
+	assert(cc_trial_args("rd=md0 " ARGS));
+	assert(cc_trial_args(" debug=1     " ARGS "\trd=md0  "));
+	const char *off[] = {"", "cc_probe=1", "rd=md0", "rd=md0 cc_probe=1", "rd=md0 cc_probe=11",
+	    ARGS " cc_probe=1", ARGS " root_apfs=x", ARGS " var_store=0", ARGS " dsu_data=x",
+	    ARGS " var_apfs=x", ARGS " rd=x", ARGS " mdm_qmux=0", ARGS " rd=md0 rd=md0"};
+	for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) assert(!cc_trial_args(off[i]));
+	for (unsigned fields = 0; fields < 16; fields++)
+		assert(empty_snapshot(1, fields, 1, 1, 2, 0) == (fields == 15));
+	assert(empty_snapshot(1, 15, 1, 1, 1, 0));
+	assert(!empty_snapshot(0, 15, 1, 1, 2, 0));
+	assert(!empty_snapshot(2, 15, 1, 1, 2, 0));
+	assert(!empty_snapshot(1, 15, 0, 1, 2, 0));
+	assert(!empty_snapshot(1, 15, 5, 1, 2, 0));
+	assert(!empty_snapshot(1, 15, 1, 0, 2, 0));
+	assert(!empty_snapshot(1, 15, 1, 1, 0, 0));
+	assert(!empty_snapshot(1, 15, 1, 1, 3, 0));
+	assert(!empty_snapshot(1, 15, 1, 1, 2, 1));
+	assert(!empty_snapshot(1, 15, 1, 1, 2, (int64_t)1 << 32));
 	assert(observe(&w, 0, 0) == WAITING && observe(&w, 0, 120) == MISSING);
 	assert(observe(&w, 21, 7) == FIRST);
 	assert(observe(&w, 21, 66) == WAITING);
 	assert(observe(&w, 0, 67) == LOST && observe(&w, 22, 67) == REPLACED);
 	assert(observe(&w, -1, 67) == AMBIGUOUS);
 	assert(observe(&w, 21, 67) == STABLE);
-	puts("cc_watch: 12 boot lines, 4 paths and 8 observations OK");
+	puts("cc_watch: 16 boot lines, 26 snapshots, 4 paths and 8 observations OK");
 }
 #else
 #include <mach/mach.h>
@@ -124,11 +133,64 @@ lookup(void)
 	return ok;
 }
 
-int main(void)
+/* No IOServiceOpen or modem transport. Read the four public boot counts
+ * from one service. Do not enumerate or print other device properties. */
+static int
+snapshot(void)
+{
+	io_iterator_t it = 0;
+	CFMutableDictionaryRef match = IOServiceMatching("AppleBaseband");
+	if (!match || IOServiceGetMatchingServices(0, match, &it) != KERN_SUCCESS || !it) return -1;
+	io_service_t service = IOIteratorNext(it);
+	io_service_t second = service ? IOIteratorNext(it) : 0;
+	int valid = IOIteratorIsValid(it);
+	IOObjectRelease(it);
+	if (second) IOObjectRelease(second);
+	if (!service) return valid ? 0 : -1;
+	int64_t values[4] = {0};
+	unsigned fields = 0;
+	const CFStringRef keys[] = {CFSTR("x55-probe-mode"), CFSTR("x55-probe-revision-present"),
+	    CFSTR("x55-probe-slot-count"), CFSTR("x55-probe-present-count")};
+	for (unsigned i = 0; i < 4; i++) {
+		CFTypeRef v = IORegistryEntryCreateCFProperty(service, keys[i], NULL, 0);
+		if (!v) continue;
+		if (CFGetTypeID(v) == CFNumberGetTypeID() && !CFNumberIsFloatType((CFNumberRef)v) &&
+		    CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &values[i])) fields |= 1u << i;
+		CFRelease(v);
+	}
+	IOObjectRelease(service);
+	return valid && empty_snapshot(second ? 2 : 1, fields, values[0], values[1], values[2], values[3]) ? 1 : -1;
+}
+
+int main(int argc, char **argv)
 {
 	char line[2048] = {0};
 	size_t n = sizeof(line) - 1;
-	if (sysctlbyname("kern.bootargs", line, &n, NULL, 0) || n >= sizeof(line) || !wanted(line)) return 0;
+	if (sysctlbyname("kern.bootargs", line, &n, NULL, 0) || n >= sizeof(line) - 1 ||
+	    !cc_trial_args(line) || !cc_trial_ram()) {
+		puts("cc-watch: refused RAM or trial arguments");
+		return 1;
+	}
+	if (argc == 2 && !strcmp(argv[1], "--inventory")) {
+		for (unsigned tick = 0; tick < 200; tick++) {
+			int result = snapshot();
+			if (result > 0) {
+				puts("cc-watch: verified mode=1 revision=1 slots=valid present=0");
+				return CC_INVENTORY_OK;
+			}
+			if (result < 0) {
+				puts("cc-watch: inventory missing fields, invalid or ambiguous");
+				return 1;
+			}
+			usleep(100000);
+		}
+		puts("cc-watch: inventory timeout");
+		return 1;
+	}
+	if (argc != 1 || snapshot() != 1) {
+		puts("cc-watch: no verified service after launch");
+		return 1;
+	}
 	struct watch w = {0};
 	const char *const names[] = {"waiting", "first", "stable", "lost", "replaced", "missing", "ambiguous"};
 	setvbuf(stdout, NULL, _IONBF, 0);

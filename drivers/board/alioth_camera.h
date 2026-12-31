@@ -109,10 +109,11 @@ kona_frames(void)
 {
 	const bool live = level == 5;
 	const uint32_t payload = level == 3 ? 1600u * 1200 * 10 / 8 : 4000u * 3000 * 10 / 8;
-	uint64_t last = darwin_ms();
+	uint64_t last = darwin_ms(), polled = last, ae_ms = 0;
 	int writing = 0, next = 0;
-	bool started = false, complete = false, discard = false;
+	bool started = false, complete = false, discard = false, gap = false;
 	unsigned drops = 0;
+	bool resync = false;
 	if (live) {
 		lck_mtx_lock(&darwin_lock);
 		darwin_streaming = true;
@@ -123,6 +124,8 @@ kona_frames(void)
 		wait_ms(1);
 		if (leaving) return false;
 		uint64_t now = darwin_ms();
+		uint64_t poll_ms = now - polled;
+		polled = now;
 		uint32_t bus = rd(ife + K_BUS_IRQ_STATUS0);
 		uint32_t rdi = rd(csid + K_CSID_RDI0_IRQ_STATUS);
 		/* All 736 successful 16.5 K40 captures reported STATUS1=1,
@@ -157,12 +160,21 @@ kona_frames(void)
 			 * completed. With frame_inc=0 the WM can only stay put or
 			 * latch the queued address. Quarantine this one result up
 			 * to RUP, without advancing time, exposure or sequence. */
-			if (live && started && complete && !discard && ping == payload && pong == payload) {
+			if (live && started && complete && ping == payload && pong == payload) {
 				discard = true;
+				resync = true;
 				done = false;
-				if (++drops <= 4 || !(drops & 63))
-					say("camera: alioth: drop duplicate DONE n=%u rup=%u elapsed=%llu ms\n",
-					    drops, (unsigned)rup, now - last);
+				++drops;
+				if (drops <= 4 || !(drops & 63)) {
+					lck_mtx_lock(&darwin_lock);
+					unsigned readers = 0;
+					for (unsigned i = 0; i < RING; ++i)
+						readers += place[i].state == PLACE_READING;
+					lck_mtx_unlock(&darwin_lock);
+					say("camera: alioth: drop duplicate DONE n=%u rup=%u elapsed=%llu ms "
+					    "poll_ms=%llu ae_ms=%llu held=%u frame=%llu\n",
+					    drops, (unsigned)rup, now - last, poll_ms, ae_ms, readers, darwin_frames_done);
+				}
 			} else if (!started || complete || ping != payload || (darwin_frames_done && pong != payload)) {
 				say("camera: alioth: frame refused started=%u complete=%u rup=%u bytes=%u/%u need=%u\n",
 				    (unsigned)started, (unsigned)complete, (unsigned)rup, ping, pong, payload);
@@ -200,14 +212,25 @@ kona_frames(void)
 		if (rup) {
 			uint32_t addr;
 			if (started) {
-				if (!complete || (unsigned)next >= RING || next == writing ||
-				    place[next].state != PLACE_QUEUED || place[writing].state != PLACE_WRITING ||
-				    (!discard && !place_written(writing, next))) {
+				/* The two IRQ bits are latches, not counts. A repeated
+				 * DONE and a register update can have coalesced across
+				 * a frame. Allow one following RUP without a fresh DONE
+				 * to retire (never lend) that destination as well. RUP
+				 * still has to acknowledge an actual queued slot. */
+				bool missing = gap && !complete;
+				if ((!complete && !missing) || (unsigned)next >= RING || next == writing ||
+				    place[next].state != PLACE_QUEUED || place[writing].state != PLACE_WRITING) {
 					lck_mtx_unlock(&darwin_lock);
+					say("camera: alioth: RUP refused complete=%u gap=%u writer=%d next=%d\n",
+					    (unsigned)complete, (unsigned)gap, writing, next);
 					return false;
 				}
-				if (discard) place[writing].state = PLACE_FREE;
-				else publish = true;
+				if (discard || missing) {
+					place[writing].state = PLACE_FREE;
+				} else {
+					publish = place_written(writing, next);
+				}
+				gap = discard;
 				discard = complete = false;
 			}
 			started = true;
@@ -222,11 +245,22 @@ kona_frames(void)
 		uint32_t lines = darwin_ask.lines, gain = darwin_ask.gain, length = darwin_ask.frame_lines;
 		if (ask) darwin_ask.pending = false;
 		lck_mtx_unlock(&darwin_lock);
-		if (!ok) return false;
-		if (publish) wakeup(&darwin_frames_done);
+		if (!ok) {
+			say("camera: alioth: cannot queue next writer=%d next=%d\n", writing, next);
+			return false;
+		}
+		if (publish) {
+			wakeup(&darwin_frames_done);
+			if (resync && (drops <= 4 || !(drops & 63)))
+				say("camera: alioth: DONE resynced drops=%u frame=%llu\n", drops, darwin_frames_done);
+			resync = false;
+		}
+		ae_ms = 0;
 		if (ask) {
+			uint64_t before = darwin_ms();
 			exposure_limits(&lines, &gain, &length);
 			if (!exposure_write(lines, gain, length)) return false;
+			ae_ms = darwin_ms() - before;
 			darwin_next.lines = lines;
 			darwin_next.gain = gain;
 			darwin_next.frame_lines = length;
@@ -235,6 +269,27 @@ kona_frames(void)
 		}
 	}
 	return live && !broken;
+}
+
+/* After a failed capture, permit a new open, never a restart behind
+ * an outstanding read. The worker owns this budget for the whole boot.
+ * An unconfirmed shutdown, a failed revoke, or an outstanding write
+ * cannot be made safe by clearing the error on the descriptor. */
+static bool
+kona_allow_reopen(bool restored)
+{
+	static unsigned reopens;
+	if (!kona_live() || !restored || broken || leaving || kprog.last || kprog.quarantine ||
+	    kona_dma.quarantine || kona_dma.active || kona_dma.taken || ring || page_tables ||
+	    kona_issue != KONA_START_OK) return false;
+	if (reopens >= 3) {
+		say("camera: alioth: clean restart limit reached (3)\n");
+		return false;
+	}
+	kona_issue = KONA_INTERRUPTED;
+	++reopens;
+	say("camera: alioth: stream interrupted, restored, close and reopen (%u/3)\n", reopens);
+	return true;
 }
 
 static bool
@@ -294,6 +349,7 @@ kona_session(void)
 		    kona_issue == KONA_OWNER_GONE ? "owner closed during start" : "out of pages");
 		return true;
 	}
+	if (!ok && kona_allow_reopen(restored)) return true;
 	return ok && restored && !broken;
 }
 

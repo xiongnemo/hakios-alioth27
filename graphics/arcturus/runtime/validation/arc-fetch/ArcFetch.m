@@ -219,6 +219,7 @@ static BOOL verify(const struct plan *test)
 #include "glass_check.h"
 #include "fixed.h"
 #include "tiles.h"
+#include "key.h"
 
 int main(int argc, char **argv)
 {
@@ -252,10 +253,16 @@ int main(int argc, char **argv)
         BOOL unorm = argc == 2 && strcmp(argv[1], "--winding-u8") == 0;
         BOOL init = unorm || (argc == 2 && strcmp(argv[1], "--winding-init") == 0);
         // --fill VARIANT ARGS: the settings of this process, '+' for a space, before Metal is first asked for
-        BOOL fill = argc == 4 && strcmp(argv[1], "--fill") == 0;
+        BOOL key = (argc == 3 || argc == 4) && !strcmp(argv[1], "--fill") &&
+            (!strcmp(argv[2], "key") || !strcmp(argv[2], "key-unordered"));
+        BOOL unordered = key && !strcmp(argv[2], "key-unordered");
+        BOOL fill = key || (argc == 4 && strcmp(argv[1], "--fill") == 0);
         if (fill) {
             char own[256];
-            strlcpy(own, argv[3], sizeof(own));
+            if (key && argc == 3) {
+                strlcpy(own, "metal_fb=gmem:ArcFetch+metal_perfctr=ArcFetch+metal_sync_prog=0+metal_gmem_off=512+metal_fs_wave=256+metal_gmem_split=ArcFetch", sizeof(own));
+                if (unordered) strlcat(own, "+metal_regs=80a0:0/18", sizeof(own));
+            } else if (strlcpy(own, argv[3], sizeof(own)) >= sizeof(own)) return 2;
             for (char *p = own; *p; ++p) if (*p == '+') *p = ' ';
             setenv("ARC_ARGS", own, 1);
         }
@@ -265,9 +272,10 @@ int main(int argc, char **argv)
         }
         const unsigned count = cover ? CoverageCount : switches ? Trials : FixedOnly;
         report("%s", glassCheckMode ? "begin glass-check" : covered ? "begin cover" : xy ? "begin xy" : merge ? "begin merge" : split ? "begin split" : fill ? "begin fill" : unorm ? "begin winding-u8" : init ? "begin winding-init" : winding ? "begin winding" : order ? "begin prim-order" : cover ? "begin coverage" : alphaView ? "begin alpha-view" : layers ? "begin layers" : switches ? "begin switch" : "begin");
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC),
+        const unsigned timeout = key ? (unordered ? 20 : 100) : 120;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, timeout * NSEC_PER_SEC),
             dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                report("FAIL timeout 120s");
+                report("FAIL timeout %us", timeout);
                 _exit(2);
             });
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -281,6 +289,7 @@ int main(int argc, char **argv)
         if (merge) return runMergeCheck(device, q);
         if (split) return runSplitCheck(device);
         if (glassCheckMode) return runGlassCheck(device, q);
+        if (key) return runKey(device, q, unordered);
         if (fill && argv[2][0] == 'm') return runTiles(device, q, argv[2]);
         if (fill && argv[2][0] == 'n') return runMixed(device, q, argv[2]);
         if (fill && !strcmp(argv[2], "glass")) return runGlass(device, q);

@@ -80,7 +80,10 @@ typedef int vm_prot_t;
 vm_offset_t io_map(vm_map_offset_t p __unused, vm_size_t s __unused, unsigned int f __unused,
     vm_prot_t prot __unused, bool temporary __unused) { abort(); }
 void ml_io_unmap(vm_offset_t addr __unused, vm_size_t size __unused) { abort(); }
+static uint64_t poll_ns;
+#define mach_absolute_time() (poll_ns ? poll_ns : mach_absolute_time())
 #include "board/camera.c"
+#undef mach_absolute_time
 #undef printf
 #include "cmd_db_image.h"               /* (RPMh's database, where the camera's rails are looked up) */
 
@@ -238,8 +241,8 @@ on_cci(vm_offset_t address)
  * No frame memory is dereferenced by this interrupt/ownership model. */
 static struct {
 	bool active, short_frame, dma_fault, overflow, early;
-	unsigned sample, updates, bad_address;
-	uint32_t events[8], status1, violation0, violation1;
+	unsigned sample, updates, bad_address, pinned, release, frame;
+	uint32_t events[24], gap[24], status1, violation0, violation1;
 } lite;
 
 uint32_t
@@ -247,8 +250,25 @@ hakios_test_rd(vm_offset_t address)
 {
 	if (lite.active) {
 		if (address == ife + K_BUS_IRQ_STATUS0) {
+			if (lite.frame && lite.sample == lite.frame) {
+				/* Simulate a client holding the preceding frame throughout
+				 * the ambiguous transition (only two slots available). */
+				for (unsigned i = 0; i < RING; ++i) {
+					if (place[i].state == PLACE_READY && place[i].sequence == lite.frame - 1) {
+						place[i].state = PLACE_READING;
+						lite.pinned = i + 1;
+						darwin_given = lite.frame - 1;
+					}
+				}
+			}
+			if (lite.pinned && lite.sample == lite.release) {
+				unsigned slot = lite.pinned - 1;
+				if (place[slot].state != PLACE_READING || place[slot].sequence != lite.frame - 1) lite.early = true;
+				else place[slot].state = PLACE_FREE;
+			}
 			if (lite.sample == 2 && !(lite.events[1] & K_BUS_RUP0) && place[0].state == PLACE_READY) lite.early = true;
-			if (lite.sample >= 8 || !lite.events[lite.sample]) { darwin_open = false; return 0; }
+			if (lite.sample >= 24 || !lite.events[lite.sample]) { darwin_open = false; return 0; }
+			if (poll_ns) poll_ns += (uint64_t)lite.gap[lite.sample] * NSEC_PER_MSEC;
 			return lite.events[lite.sample++];
 		}
 		if (address == csid + K_CSID_RDI0_BYTES_PING || address == csid + K_CSID_RDI0_BYTES_PONG)
@@ -978,9 +998,14 @@ alioth_completion(void)
 				lite.events[pos++] = K_BUS_DONE0;
 				lite.events[pos] = K_BUS_RUP0;
 			}
-			if (trial == 16) lite.events[3] = K_BUS_DONE0; /* stuck */
+			if (trial == 16) { /* repeated DONE cannot extend the deadline */
+				poll_ns = NSEC_PER_MSEC;
+				lite.events[3] = K_BUS_DONE0;
+				lite.gap[2] = FRAME_TIMEOUT_MS + 1;
+			}
 		}
 		bool ok = kona_frames();
+		poll_ns = 0;
 		if (trial >= 13) {
 			CHECK(ok == (trial != 16), "duplicate DONE %u", trial);
 			CHECK(!lite.early && !lite.bad_address && !place[0].sequence &&
@@ -1005,6 +1030,67 @@ alioth_completion(void)
 			CHECK(lite.updates == 2 && place[0].sequence == 1 && place[1].state == PLACE_WRITING &&
 			    place[2].state == PLACE_QUEUED, "rotation %u", trial);
 		}
+	}
+	/* CAM19 saw 6 completions, 5 loans, then a repeated DONE with
+	 * RUP 71 ms later. The log does not contain the following poll.
+	 * Replay both possible orders and a further repeat before RUP. */
+	for (unsigned replay = 0; replay < 8; ++replay) {
+		unsigned trial = replay % 4, frame = replay < 4 ? 6 : 12;
+		memset(&lite, 0, sizeof(lite));
+		memset(place, 0, sizeof(place));
+		lite.active = true;
+		lite.status1 = 1;
+		darwin_frames_done = 0;
+		darwin_given = 0;
+		darwin_open = true;
+		poll_ns = 1000ull * NSEC_PER_MSEC;
+		place[0].state = PLACE_WRITING;
+		lite.events[0] = K_BUS_RUP0;
+		lite.frame = frame;
+		for (unsigned i = 1; i < frame; ++i) lite.events[i] = K_BUS_DONE0 | K_BUS_RUP0;
+		lite.events[frame] = K_BUS_DONE0;
+		lite.gap[frame] = frame == 6 ? 71 : 99;
+		unsigned k = frame + 1;
+		if (trial == 2) lite.events[k++] = K_BUS_DONE0;
+		lite.events[k++] = K_BUS_DONE0 | K_BUS_RUP0;
+		if (trial == 1 || trial == 3) lite.events[k++] = K_BUS_RUP0;
+		if (trial == 3) lite.events[k++] = K_BUS_RUP0; /* no endless resync */
+		lite.release = k;
+		lite.events[k++] = K_BUS_DONE0;
+		lite.events[k++] = K_BUS_RUP0;
+		bool ok = kona_frames();
+		poll_ns = 0;
+		if (!trial) CHECK(logged(frame == 6 ? "duplicate DONE n=1 rup=1 elapsed=71 ms" :
+		    "duplicate DONE n=1 rup=1 elapsed=99 ms"), "CAM19 event missing");
+		CHECK(lite.pinned && !lite.early, "reader lost leased slot %u", trial);
+		CHECK(ok == (trial != 3), "CAM19 duplicate + RUP trial %u", trial);
+		CHECK(!lite.bad_address && darwin_given == frame - 1, "address or loan changed %u", trial);
+		unsigned ready = 0;
+		for (unsigned i = 0; i < RING; ++i) {
+			if (place[i].state != PLACE_READY || place[i].sequence < frame) continue;
+			CHECK(place[i].sequence == frame + 1, "ambiguous frame published %u", trial);
+			++ready;
+		}
+		CHECK(ready == (trial == 3 ? 0 : 1) && darwin_frames_done == frame + (trial != 3),
+		    "fresh frame after duplicate %u", trial);
+	}
+
+	CHECK(!kona_allow_reopen(true), "live DMA/ring allowed retry");
+	kona_dma.active = false;
+	ring = frames = 0;
+	CHECK(!kona_allow_reopen(false), "restore failure allowed retry");
+	kona_dma.quarantine = true;
+	CHECK(!kona_allow_reopen(true), "DMA quarantine allowed retry");
+	kona_dma.quarantine = false;
+	kprog.quarantine = true;
+	CHECK(!kona_allow_reopen(true), "path quarantine allowed retry");
+	kprog.quarantine = false;
+	for (unsigned attempt = 1; attempt <= 4; ++attempt) {
+		darwin_open = true;
+		kona_begin_request();
+		CHECK(kona_allow_reopen(true) == (attempt <= 3), "clean retry %u", attempt);
+		kona_end_request();
+		CHECK(!kona_loan.serving && (attempt > 3 || kona_loan.read_error == EPIPE), "request tail %u", attempt);
 	}
 }
 
