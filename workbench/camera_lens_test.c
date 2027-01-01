@@ -107,6 +107,13 @@ struct fake_lock hakios_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
 static size_t storage_from;
 static unsigned loans;
 static uint64_t loan_bytes;
+/* what goes wrong in the session that runs: the module answers nothing at all; it acknowledges nothing it is sent from that byte of the
+ * session's on, so many times; camcc's PLL does not lock; the domain does not go off; a loan whose end nobody confirms */
+#define AT_EXPOSURE     ~0u                             /* (from the first exposure the service asks for) */
+static struct ill {
+	bool deaf, unlocked, stays_on, held;
+	unsigned mute, times;
+} ill;
 void *
 hakios_cam_storage(uint64_t n, vm_offset_t *a)
 {
@@ -116,7 +123,7 @@ hakios_cam_storage(uint64_t n, vm_offset_t *a)
 /* (the page tables that came after it are given back before it) */
 void hakios_cam_drop(void *m __unused) { frees++; memory_used = storage_from; }
 void *hakios_cam_readonly(void *m, uint64_t o, uint64_t n, uint64_t *a) { loans++; loan_bytes = n; *a = (uint64_t)m + o; return &loans; }
-bool hakios_cam_revoke(void *m) { loans -= m == &loans; return m == &loans; }
+bool hakios_cam_revoke(void *m) { loans -= m == &loans; return m == &loans && !ill.held; }
 /* (no preview goes straight to a surface here: cam_gpu=1 is the capture service's, camera_device_test) */
 bool hakios_cam_direct(uint32_t sid __unused) { return false; }
 
@@ -365,6 +372,7 @@ static struct { uint32_t cfg, io; } pin[128], pin_found[128];
 static uint64_t running_at;                             /* since when the sensor is out of reset, 0: it is not */
 static uint8_t chip_reg[65536];
 static unsigned chip_writes, sent_early, wrong_chip_asked;
+static unsigned writes_before;                          /* ... and how many there were when the session began */
 static bool pictures;                                   /* the sensor is streaming */
 static uint64_t stopped_at;                             /* ... and when it was told to stop */
 static void stream_changed(void);
@@ -486,6 +494,9 @@ device_there(struct wire *w, unsigned address)
 		amiss("a sensor that is not the one asked for, spoken to", address | w->sda << 8);
 		return false;
 	}
+	if (ill.deaf) {
+		return false;
+	}
 	if (!sensor_lives()) {
 		sent_early++;
 		amiss("the sensor spoken to before it listens", address);
@@ -508,6 +519,9 @@ byte_taken(struct wire *w, uint8_t v)
 		}
 	} else if (w->bytes <= 3) {
 		w->at = (w->at << 8 | v) & 0xffff;
+	} else if (w->sda != 48 && ill.times && ill.mute != AT_EXPOSURE && chip_writes - writes_before >= ill.mute) {
+		ill.times -= ill.times != ~0u;
+		return false;
 	} else {
 		device_written(w, v);
 	}
@@ -603,6 +617,8 @@ pin_wr(vm_offset_t a, uint32_t v)
 		}
 		if (!high_now) {
 			running_at = 0;
+			pictures = false;       /* (held in reset it sends nothing, whether or not it was told to stop) */
+			stream_changed();
 		}
 	}
 	if (clocked != clock_on_pin()) {
@@ -691,7 +707,7 @@ cc_wr(vm_offset_t a, uint32_t v)
 
 	cc_check(a);
 	if (a == TITAN_AT) {
-		*cell(a) = v & 1 ? v & ~OFF : v | OFF;
+		*cell(a) = v & 1 ? (ill.stays_on ? *cell(a) : v & ~OFF) : v | OFF;
 	} else if (is_root(o)) {
 		*cell(a) = v & ~1u;
 	} else if (is_branch(o)) {
@@ -700,7 +716,7 @@ cc_wr(vm_offset_t a, uint32_t v)
 		*cell(a) = v;
 	}
 	if (o == 0x38) {
-		*cell(CC_AT) = v & 1 ? *cell(CC_AT) | OFF : *cell(CC_AT) & ~OFF;
+		*cell(CC_AT) = v & 1 && !ill.unlocked ? *cell(CC_AT) | OFF : *cell(CC_AT) & ~OFF;
 	}
 	if (o == 0) {
 		*cell(a) = (v & ~OFF) | (*cell(CC_AT + 0x38) & 1 ? OFF : 0);
@@ -1230,12 +1246,13 @@ same_as_before(const char *args, unsigned reads, unsigned writes, uint64_t hash,
 struct turn {
 	unsigned sensor, frames;                        /* how many it is lent; ~0u: no more sessions */
 	enum { WHOLE, KEEPS_ONE, CHOOSES_NONE, LEAVES_EARLY } how;      /* (dies with a frame lent; never chooses; dies while the sensor is set up) */
+	struct ill ill;
 };
 static const struct turn *turn;
 static unsigned turns, lent;                            /* its sessions over; frames lent in this one */
 static int told[16];                                    /* what each ended with: 0 its own close, else the answer that ended it */
 static bool holding, headed, calling;
-static unsigned writes_before;
+static int waiting = -1;                                /* what a read says that waits while the driver has a fault and puts its session back */
 #define TURN(module, many, ...) { .sensor = (module), .frames = (many), __VA_ARGS__ }
 #define NO_MORE { .sensor = ~0u }
 
@@ -1318,7 +1335,9 @@ next_session(void)
 		hang_up(error);
 	}
 	for (; turn && turn->sensor != ~0u; turn++) {
-		all_back();             /* (the session before is over in every step, before the next one's sensor is chosen) */
+		if (!kprog.quarantine) {
+			all_back();     /* (the session before is over in every step, before the next one's sensor is chosen) */
+		}
 		CHECK(!kona_loan.serving && !darwin_open && !loans, "session %u while the last is served", turns);
 		int error = pick_up();
 
@@ -1335,6 +1354,7 @@ next_session(void)
 		chip_reg[lens->id_at] = (uint8_t)(lens->id >> 8);
 		chip_reg[lens->id_at + 1] = (uint8_t)lens->id;
 		happenings = 0;
+		ill = turn->ill;
 		turn++;
 		darwin_wanted = true;
 		darwin_last_read = darwin_ms();
@@ -1361,7 +1381,16 @@ reader_comes(void)
 static void
 service_dies(void)
 {
-	if (!holding || calling || (turn - 1)->how != LEAVES_EARLY || chip_writes < writes_before + 2 || pictures) {
+	if (!holding || calling) {
+		return;
+	}
+	if (broken && kona_loan.serving && waiting < 0 && !pthread_mutex_trylock(&darwin_lock.mutex)) {
+		struct hakios_camera_frame head;
+
+		pthread_mutex_unlock(&darwin_lock.mutex);
+		waiting = ask(false, &head, sizeof(head));
+	}
+	if ((turn - 1)->how != LEAVES_EARLY || chip_writes < writes_before + 2 || pictures) {
 		return;
 	}
 	uint64_t then = now_ns;
@@ -1415,12 +1444,17 @@ service_turn(void)
 	CHECK(command(HAKIOS_CAMERA_GPU, (uint32_t)l.token, (uint32_t)(l.token >> 32), l.slot, 7) == (t->sensor ? EPERM : EINVAL), "lent to the GPU");
 	if (++lent == 2) {
 		CHECK(!command(HAKIOS_CAMERA_EXPOSURE, 400 + t->sensor, lens->data_bytes == 2 ? 64 : 512, 0, 0), "no exposure taken");
+		if (ill.mute == AT_EXPOSURE) {
+			ill.mute = 0;
+		}
 	}
 	if (lent == 5) {
 		CHECK((unsigned)(chip_reg[0x202] << 8 | chip_reg[0x203]) == 400 + t->sensor && l.frame.exposure_lines == 400 + t->sensor,
 		    "%s: %u lines written, %u said", lens->chip, chip_reg[0x202] << 8 | chip_reg[0x203], l.frame.exposure_lines);
 	}
-	if (lent < t->frames || t->how != KEEPS_ONE) {
+	if (ill.held) {
+		CHECK(command(HAKIOS_CAMERA_RELEASE, (uint32_t)l.token, (uint32_t)(l.token >> 32), l.slot, 0) == EIO, "its end confirmed");
+	} else if (lent < t->frames || t->how != KEEPS_ONE) {
 		CHECK(!command(HAKIOS_CAMERA_RELEASE, (uint32_t)l.token, (uint32_t)(l.token >> 32), l.slot, 0) && !loans, "not given back");
 	}
 	if (lent >= t->frames) {
@@ -1513,6 +1547,134 @@ switch_early(void)
 {
 	in_turn(LIVE " cam_front=1 cam_wide=1", (const struct turn[]){ TURN(0, 2), TURN(1, 9, .how = LEAVES_EARLY),
 	    TURN(0, 9, .how = LEAVES_EARLY), TURN(2, 9, .how = LEAVES_EARLY), TURN(1, 2), TURN(2, 2), TURN(0, 2), NO_MORE });
+}
+
+#define ALL_THREE       LIVE " cam_front=1 cam_wide=1"
+
+static void
+told_all(const int *with, unsigned n)
+{
+	CHECK(turns == n, "%u sessions, not %u:\n%s", turns, n, log_text);
+	for (unsigned i = 0; i < n && i < turns; i++) {
+		CHECK(told[i] == with[i], "session %u ended with %d, not %d:\n%s", i, told[i], with[i], log_text);
+	}
+	CHECK(!faults, "%u accesses the phone would not have taken", faults);
+}
+
+/* One write of a module's that is not acknowledged -- of a table, or of an exposure while it streams -- ends that session. It may be opened
+ * again, and the other modules never know. */
+static void
+module_lost_one(void)
+{
+	static const int with[] = { 0, EPIPE, 0, EPIPE, 0, 0, EPIPE, 0 };
+
+	all_modules();
+	served(ALL_THREE, (const struct turn[]){ TURN(0, 3), TURN(1, 9, .ill = { .mute = 4, .times = 1 }), TURN(0, 3),
+	    TURN(1, 9, .ill = { .mute = AT_EXPOSURE, .times = 1 }), TURN(1, 3), TURN(2, 3), TURN(2, 9, .ill = { .mute = AT_EXPOSURE, .times = 1 }),
+	    TURN(2, 3), NO_MORE });
+	told_all(with, 8);
+	CHECK(!broken && kona_there == 7 && said("restored=1 quarantine=0") == 8, "not put back, or more refused than this:\n%s", log_text);
+	CHECK(said("close and reopen (1/3)") == 2 && said("close and reopen (2/3)") == 1, "not each module's own count:\n%s", log_text);
+	all_back();
+}
+
+/* A module that stops answering for good while it streams cannot acknowledge its standby either. Its supplies are off: it is refused from
+ * then on, by its number, and the other two are served. */
+static void
+module_gone(void)
+{
+	static const int with[] = { 0, EPIPE, 0, ENXIO, 0, EPIPE, 0, ENXIO, 0 };
+
+	all_modules();
+	served(ALL_THREE, (const struct turn[]){ TURN(1, 3), TURN(1, 9, .ill = { .mute = AT_EXPOSURE, .times = ~0u }), TURN(0, 3), TURN(1, 3), TURN(2, 3),
+	    TURN(2, 9, .ill = { .mute = AT_EXPOSURE, .times = ~0u }), TURN(0, 3), TURN(2, 3), TURN(0, 3), NO_MORE });
+	told_all(with, 9);
+	CHECK(!broken && kona_there == 1 && said("S5K3T2 is refused for the rest of this run") == 1 && said("IMX355 is refused for the rest") == 1 &&
+	    !said("close and reopen"), "not each refused, once:\n%s", log_text);
+	all_back();
+}
+
+/* A module that does not answer at all (not fitted, a loose cable) is tried as often as its own count allows, and no other's is spent: the
+ * main one's three are still there after it, and the ultra-wide's. */
+static void
+module_deaf(void)
+{
+#define DEAF(module) TURN(module, 1, .ill = { .deaf = true })
+	static const int with[] = { EPIPE, 0, EPIPE, EPIPE, 0, EPIPE, ENXIO, EPIPE, 0, EPIPE, 0 };
+
+	all_modules();
+	served(ALL_THREE, (const struct turn[]){ DEAF(1), TURN(0, 3), DEAF(1), DEAF(1), TURN(0, 3), DEAF(1), DEAF(1), DEAF(2), TURN(2, 3), DEAF(0), TURN(0, 3),
+	    NO_MORE });
+	told_all(with, 11);
+	CHECK(!broken && kona_there == 5 && said("S5K3T2 is refused for the rest of this run") == 1 && said("is refused for") == 1 &&
+	    said("close and reopen (1/3)") == 3 && said("close and reopen (3/3)") == 1, "not its own count alone:\n%s", log_text);
+	all_back();
+}
+
+/* A fault of a block all three share is not tried again with that module, and its reader is not told the camera is gone before the session is
+ * down; the others are tried with it, and here they run. */
+static void
+module_fault(void)
+{
+	static const int with[] = { 0, EPIPE, 0, ENXIO, 0 };
+
+	all_modules();
+	served(ALL_THREE, (const struct turn[]){ TURN(0, 2), TURN(2, 2, .ill = { .unlocked = true }), TURN(0, 2), TURN(2, 2), TURN(1, 2), NO_MORE });
+	told_all(with, 5);
+	CHECK(logged("a PLL that does not lock") && !broken && kona_there == 3, "not the ultra-wide one alone:\n%s", log_text);
+	CHECK(waiting == EAGAIN, "a read under it was told %d", waiting);
+	all_back();
+}
+
+/* What ends every camera still does, whichever module it was: a step that is not confirmed down, and memory somebody may still read. */
+static void
+module_not_down(void)
+{
+	static const int with[] = { 0, 0, EIO, EIO };
+
+	all_modules();
+	served(ALL_THREE, (const struct turn[]){ TURN(0, 2), TURN(1, 2, .ill = { .stays_on = true }), TURN(0, 2), TURN(2, 2), NO_MORE });
+	told_all(with, 4);
+	CHECK(broken && kprog.quarantine && said("restored=0 quarantine=1") == 1 && !said("is refused for"), "forgiven:\n%s", log_text);
+}
+
+static void
+module_still_lent(void)
+{
+	static const int with[] = { 0, 0, EIO };
+
+	all_modules();
+	served(ALL_THREE, (const struct turn[]){ TURN(0, 2), TURN(1, 1, .ill = { .held = true }), TURN(0, 2), NO_MORE });
+	told_all(with, 3);
+	CHECK(broken && logged("camera mapping release unconfirmed") && !said("is refused for"), "forgiven:\n%s", log_text);
+	all_back();
+}
+
+/* The main camera alone is as it was: one write not acknowledged ends it, and so does the fourth start that brings no answer. */
+static void
+main_alone(void)
+{
+	static const int with[] = { 0, EIO, EIO };
+
+	all_modules();
+	served(LIVE, (const struct turn[]){ TURN(0, 2, .how = CHOOSES_NONE), TURN(0, 9, .how = CHOOSES_NONE, .ill = { .mute = AT_EXPOSURE, .times = 1 }),
+	    TURN(0, 2, .how = CHOOSES_NONE), NO_MORE });
+	told_all(with, 3);
+	CHECK(broken && logged("a sensor write nobody acknowledged: nothing more is written in this run"), "not as before:\n%s", log_text);
+	all_back();
+}
+
+static void
+main_deaf(void)
+{
+	static const int with[] = { EPIPE, EPIPE, EPIPE, EIO, EIO };
+	const struct turn none = TURN(0, 1, .how = CHOOSES_NONE, .ill = { .deaf = true });
+
+	all_modules();
+	served(LIVE, (const struct turn[]){ none, none, none, none, none, NO_MORE });
+	told_all(with, 5);
+	CHECK(broken && logged("clean restart limit reached (3)") && logged("alioth session refused"), "not as before:\n%s", log_text);
+	all_back();
 }
 
 /* without the front module's file there is no second sensor, and the main one is served as ever */
@@ -2098,7 +2260,9 @@ main(int argc, char **argv)
 		{ "another_board", another_board }, { "another_file", another_file }, { "another_step", another_step },
 		{ "no_such_picture", no_such_picture }, { "switch_front", switch_front }, { "switch_back", switch_back },
 		{ "no_front_file", no_front_file }, { "no_switch_running", no_switch_running }, { "switch_wide", switch_wide },
-		{ "switch_all", switch_all }, { "switch_untidy", switch_untidy }, { "switch_early", switch_early }, { "no_wide_file", no_wide_file },
+		{ "switch_all", switch_all }, { "switch_untidy", switch_untidy }, { "switch_early", switch_early },
+		{ "module_lost_one", module_lost_one }, { "module_gone", module_gone }, { "module_deaf", module_deaf }, { "module_fault", module_fault },
+		{ "module_not_down", module_not_down }, { "module_still_lent", module_still_lent }, { "main_alone", main_alone }, { "main_deaf", main_deaf }, { "no_wide_file", no_wide_file },
 		{ "not_asked_for", not_asked_for }, { "no_choice", no_choice }, { "wide_gone", wide_gone },
 	};
 

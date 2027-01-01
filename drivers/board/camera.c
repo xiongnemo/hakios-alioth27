@@ -131,6 +131,27 @@ give_up(const char *why)
 	}
 }
 
+/* K40, cam=5: a reader may ask for another module than the main one. */
+static bool
+kona_choice(void)
+{
+	return kona && (kr.front || kr.wide);
+}
+
+/*
+ * A sensor that did not take what it was sent: its own wires, or its own file. Where a reader has a choice of modules this ends the
+ * session and no more, for the others are on other wires: kona_session() says what becomes of this one. Else it ends the camera.
+ */
+static void
+sensor_fault(const char *why)
+{
+	if (kona_choice()) {
+		say("camera: %s: %s: its session ends\n", kona_part->at.chip, why);
+	} else {
+		give_up(why);
+	}
+}
+
 /* ---- pins ------------------------------------------------------------------------------------------ */
 
 #define TLMM_PHYS               (hakios_board()->pins.tlmm)     /* the SoC file's pins { } */
@@ -2623,7 +2644,7 @@ sensor_table(const char *name)
 		if (e[i].operation != 0 || e[i].address_bytes < 1 || e[i].address_bytes > 2 || e[i].data_bytes < 1 || e[i].data_bytes > 2) {
 			say("camera: \"%s\" %u: an operation not known here (%u, %u/%u bytes)\n", name, i, e[i].operation, e[i].address_bytes,
 			    e[i].data_bytes);
-			give_up("a sensor table not understood");
+			sensor_fault("a sensor table not understood");
 			return false;
 		}
 		if (e[i].address_bytes == 2) {
@@ -2636,7 +2657,7 @@ sensor_table(const char *name)
 		out[n++] = (uint8_t)e[i].data;
 		if (broken || (kona ? !kona_send(out, n) : !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0))) {
 			say("camera: \"%s\" %u: %#x <- %#x not acknowledged\n", name, i, e[i].address, e[i].data);
-			give_up("a sensor write nobody acknowledged");
+			sensor_fault("a sensor write nobody acknowledged");
 			return false;
 		}
 		if (e[i].delay_us != 0) {
@@ -3375,7 +3396,7 @@ exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 	}
 	}
 	if (!ok) {
-		give_up("a sensor write nobody acknowledged");
+		sensor_fault("a sensor write nobody acknowledged");
 		return false;
 	}
 	return true;
@@ -3933,7 +3954,7 @@ camdev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			lck_mtx_unlock(&darwin_lock);
 			return error;
 		}
-		if (broken || (kona_live() && leaving)) {
+		if (kona_live() ? kona_ended() : broken) {
 			lck_mtx_unlock(&darwin_lock);
 			return EIO;
 		}

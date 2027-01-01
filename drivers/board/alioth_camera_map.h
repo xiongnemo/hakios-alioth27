@@ -32,6 +32,7 @@ static struct {
 	int version;
 	unsigned slot, sensor;
 	bool detached, publishing, serving, gpu, selected;
+	bool lost;              /* a mapping nobody confirmed the end of */
 	int read_error;
 } kona_loan;
 
@@ -44,6 +45,24 @@ static bool
 kona_live(void)
 {
 	return kona && level == 5 && !fake;
+}
+
+/* No more frames in this run. A fault under a session, where a reader has
+ * a choice of modules, is not yet that: kona_session() decides it when the
+ * session is down in every step, and its reader waits for the answer. */
+static bool
+kona_ended(void)
+{
+	return leaving || (broken && (!kona_choice() || !kona_loan.serving || kona_loan.lost));
+}
+
+/* Memory a client or the GPU may still read: no session of any module after
+ * this one. The caller holds darwin_lock. */
+static void
+kona_lost(const char *why)
+{
+	kona_loan.lost = true;
+	give_up(why);
 }
 
 /* The mode bits alone would also admit arbitrary applications of mobile.
@@ -80,7 +99,7 @@ kona_camera_open(proc_t p)
 	lck_mtx_lock(&darwin_lock);
 	/* A relaunch can reach open while the old session is still powering
 	 * down. No handoff during that interval, even to the very same pid. */
-	for (unsigned n = 0; n < 20 && !darwin_open && kona_loan.serving && !broken && !leaving; ++n) {
+	for (unsigned n = 0; n < 20 && !darwin_open && kona_loan.serving && !kona_ended(); ++n) {
 		struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
 		int rc = msleep(&kona_loan.serving, &darwin_lock, PZERO | PCATCH, "camera-drain", &ts);
 		if (rc && rc != EWOULDBLOCK) {
@@ -88,7 +107,7 @@ kona_camera_open(proc_t p)
 			return rc;
 		}
 	}
-	int e = broken || leaving ? EIO : (darwin_open || kona_loan.serving || darwin_streaming || kona_loan.memory ||
+	int e = kona_ended() ? EIO : (darwin_open || kona_loan.serving || darwin_streaming || kona_loan.memory ||
 	    kona_loan.publishing || kona_loan.map || darwin_readers) ? EBUSY : 0;
 	if (!e) {
 		kona_loan.read_error = 0;
@@ -200,7 +219,7 @@ kona_revoke(void)
 	bool ok = hakios_cam_revoke(kona_loan.map);
 	kona_loan.map = NULL;
 	if (!ok) {
-		give_up("camera mapping release unconfirmed");
+		kona_lost("camera mapping release unconfirmed");
 		return false;
 	}
 	if (!kona_loan.detached && place[kona_loan.slot].state == PLACE_READING)
@@ -219,7 +238,7 @@ kona_camera_close(void)
 	/* The caller vanished with a live GPU reader or could not confirm
 	 * completion. Keep the descriptor and its mapping, including across
 	 * ring_free, and never lend the slot again. No device write here. */
-	if (kona_loan.gpu) give_up("unconfirmed GPU reader, RAW ring quarantined");
+	if (kona_loan.gpu) kona_lost("unconfirmed GPU reader, RAW ring quarantined");
 	else (void)kona_revoke();
 	lck_mtx_unlock(&darwin_lock);
 	wakeup(&darwin_frames_done);
@@ -297,7 +316,7 @@ kona_lend(const struct hakios_camera_frame *f, unsigned slot, struct uio *uio)
 		if (f->sequence <= 3 || !(f->sequence % 300))
 			say("camera: RAW10 wired frame %llu, %u bytes, read-only, copied 0\n", f->sequence, reply.bytes);
 	} else if (mapping && !hakios_cam_revoke(mapping)) {
-		give_up("camera mapping rollback unconfirmed");
+		kona_lost("camera mapping rollback unconfirmed");
 	}
 	return e;
 }

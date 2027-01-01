@@ -33,7 +33,7 @@ static int who, service, other, darwin_lock, parent = 1, version = 123, uid = 50
 static vnode_t executable = &service;
 static uint64_t id = 1234567;
 static bool readonly = true, broken, leaving, darwin_open, darwin_streaming, darwin_wanted;
-static bool kona = true, fake;
+static bool kona = true, fake, choice;
 static int level = 5, darwin_readers;
 static uint64_t darwin_frames_done, ring_bytes, ring_frame_bytes = HAKIOS_CAMERA_RAW;
 static vm_offset_t ring;
@@ -47,6 +47,7 @@ static void lck_mtx_lock(int *l) { CHECK(!*l); *l = 1; }
 static void lck_mtx_unlock(int *l) { CHECK(*l); *l = 0; }
 static void wakeup(void *c) { (void)c; }
 static void give_up(const char *why) { (void)why; broken = true; }
+static bool kona_choice(void) { return choice; }
 #define say(...) ((void)0)
 static proc_t current_proc(void) { return &who; }
 static int kauth_getuid(void) { return uid; }
@@ -402,6 +403,19 @@ int main(void)
 	fail = FAIL_UNMAP;
 	c.a = (uint32_t)l->token;
 	CHECK(kona_lease_release(&c) == EIO && broken && place[2].state == PLACE_READING);
+
+	/* A fault is final at once where there is one module. With a choice it is the session's until that is down, unless memory is still
+	 * lent, and then no module's reader is let in. */
+	for (unsigned i = 0; i < 16; i++) {
+		broken = i & 1;
+		choice = i & 2;
+		kona_loan.serving = i & 4;
+		kona_loan.lost = i & 8;
+		CHECK(kona_ended() == (broken && !(choice && kona_loan.serving && !kona_loan.lost)));
+		leaving = true;
+		CHECK(kona_ended());
+		leaving = false;
+	}
 	lck_mtx_unlock(&darwin_lock);
 	kona_camera_close();
 	hakios_cam_drop(kona_storage_detach());

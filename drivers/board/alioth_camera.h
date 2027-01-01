@@ -127,6 +127,14 @@ kona_release(void)
 	return kona_unwind(&kprog, &kr, kona_down) && !kona_off_error;
 }
 
+/* Nothing of a session's is left: its steps, its receiver, its supplies, its memory. */
+static bool
+kona_at_rest(void)
+{
+	return !kprog.last && !kprog.quarantine && !kona_dma.quarantine && !kona_dma.active && !kona_dma.taken &&
+	    !ring && !page_tables && !kp.active && !darwin_sensor_on;
+}
+
 /* RDI0 RUP and composite DONE share the low IRQ word on Titan 480.
  * As in the K40 16.5 driver, poll the latched status. No CPU interrupt
  * handler owns these lines. Never publish a range which may still be
@@ -387,24 +395,50 @@ kona_report(void)
 }
 
 /* After a failed capture, permit a new open, never a restart behind
- * an outstanding read. The worker owns this budget for the whole boot.
+ * an outstanding read. The worker owns this budget for the whole boot,
+ * each module its own: one that does not answer must not spend the others'.
  * An unconfirmed shutdown, a failed revoke, or an outstanding write
  * cannot be made safe by clearing the error on the descriptor. */
 static bool
 kona_allow_reopen(bool restored)
 {
-	static unsigned reopens;
-	if (!kona_live() || !restored || broken || leaving || kprog.last || kprog.quarantine ||
-	    kona_dma.quarantine || kona_dma.active || kona_dma.taken || ring || page_tables ||
-	    kona_issue != KONA_START_OK) return false;
-	if (reopens >= 3) {
+	static unsigned reopens[3];
+	unsigned *spent = &reopens[kona_loan.sensor % 3];
+	if (!kona_live() || !restored || broken || leaving || !kona_at_rest() || kona_issue != KONA_START_OK) return false;
+	if (*spent >= 3) {
 		say("camera: alioth: clean restart limit reached (3)\n");
 		return false;
 	}
 	kona_issue = KONA_INTERRUPTED;
-	++reopens;
-	say("camera: alioth: stream interrupted, restored, close and reopen (%u/3)\n", reopens);
+	++*spent;
+	say("camera: alioth: stream interrupted, restored, close and reopen (%u/3)\n", *spent);
 	return true;
+}
+
+/* A module that failed for good, where a reader has a choice: it alone is
+ * refused from here on, at the command that asks for it, and the others
+ * are served as before. Its reader is told as at any end of a session.
+ * Only when every step of its session is confirmed down. Its standby may
+ * be the one thing that is not (a sensor that no longer answers cannot
+ * acknowledge it either): its supplies are off, which ends its stream too.
+ * A fault of the shared blocks is judged the same way, and is not tried
+ * again with this module. Nothing is forgiven that left memory lent. */
+static bool
+kona_refuse(unsigned sensor)
+{
+	if (!kona_choice() || leaving || !kona_at_rest()) return false;
+	lck_mtx_lock(&darwin_lock);
+	const bool alone = !kona_loan.lost;
+	if (alone) {
+		kona_there &= ~(1u << sensor);
+		broken = false;
+		kona_issue = KONA_INTERRUPTED;
+	}
+	lck_mtx_unlock(&darwin_lock);
+	if (alone)
+		say("camera: %s is refused for the rest of this run, every step of it put back; the others are served (%#x)\n",
+		    alioth_cam_parts[sensor].at.chip, kona_there);
+	return alone;
 }
 
 static bool
@@ -424,7 +458,7 @@ kona_session(void)
 	/* (the sensor the reader asked for before its first read: nothing of the last one's runs here) */
 	if (kona_live() && !kona_take(kona_loan.sensor)) {
 		say("camera: alioth: sensor %u cannot be taken\n", kona_loan.sensor);
-		return false;
+		return kona_refuse(kona_loan.sensor);
 	}
 	lck_mtx_lock(&darwin_lock);
 	darwin_frames_done = darwin_given = darwin_writes_late = 0;
@@ -477,7 +511,7 @@ kona_session(void)
 		return true;
 	}
 	if (!ok && kona_allow_reopen(restored)) return true;
-	return ok && restored && !broken;
+	return (ok && restored && !broken) || kona_refuse(kona_loan.sensor);
 }
 
 /* The module's own PHY, mapped once. They are 0x2000 apart. The board file says where PHY1 is. */
@@ -500,8 +534,7 @@ kona_take(unsigned sensor)
 {
 	if (sensor >= sensor_count || sensor > 2 || !(kona_there & 1u << sensor)) return false;
 	if (kona_part == &alioth_cam_parts[sensor] && hw_index == sensor && ctab) return true;
-	if (kprog.last || kprog.quarantine || kona_dma.active || kona_dma.quarantine || ring || page_tables ||
-	    kp.active || darwin_sensor_on || broken || leaving) return false;
+	if (!kona_at_rest() || broken || leaving) return false;
 	kona_part = &alioth_cam_parts[sensor];
 	return kona_receiver(kona_part->at.phy, kona_part->at.lanes) && kona_phy_map() && darwin_select(sensor, ~0u);
 }
