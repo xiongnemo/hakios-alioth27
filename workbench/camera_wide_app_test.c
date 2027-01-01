@@ -23,7 +23,7 @@ static bool yes(id obj, SEL cmd) { (void)obj; (void)cmd; return true; }
 static bool no(id obj, SEL cmd) { (void)obj; (void)cmd; return false; }
 #define CAP(key) { "CAMCaptureCapabilities", key, "B16@0:8", (IMP)yes }
 static struct method answers[] = {
-	CAP("isBackWideDualSupported"), CAP("isBackSuperWideSupported"),
+	CAP("isBackWideDualSupported"), CAP("isBackSuperWideSupported"), CAP("zoomControlSupported"),
 	CAP("isBackCameraSupported"), CAP("isBackDualSupported"), CAP("isBackTripleCameraSupported"), CAP("isBackTelephotoSupported"),
 	CAP("isFrontCameraSupported"), CAP("isFrontSuperWideSupported"), CAP("isFrontPearlSupported"), CAP("isFrontTimeOfFlightSupported"),
 	CAP("isFrontPortraitModeSupported"), CAP("isFrontSingleCameraPortraitModeSupported"),
@@ -75,7 +75,8 @@ told(const char *args, bool node, bool installed)
 			CHECK(wide_published() == (installed && device));
 			CHECK(ask(0) == (installed && device ? false : (bool)model));
 			CHECK(ask(1) == (installed && device ? true : (bool)model));
-			for (unsigned i = 2; i < ANSWERS; ++i) CHECK(ask(i) == (bool)model);
+			CHECK(ask(2) == (installed && device ? true : (bool)model));      /* the dial, or the old slider (wide1) */
+			for (unsigned i = 3; i < ANSWERS; ++i) CHECK(ask(i) == (bool)model);
 		}
 	}
 }
@@ -85,7 +86,7 @@ told(const char *args, bool node, bool installed)
 enum { MAIN = 2, ULTRA = 5, DUAL = 6 };
 
 /* +shouldEmulateWideDualCameraZoomForMode: in Photo, for an identity without a telephoto */
-static bool emulates(void) { return !ask(0) && ask(1) && ask(2); }
+static bool emulates(void) { return !ask(0) && ask(1) && ask(3); }
 
 /* -preferredDeviceForPosition: for Photo's [triple, dual wide, dual]: else the main one. What the session finds of it is another matter. */
 static long preferred(void) { return ask(0) ? DUAL : MAIN; }
@@ -132,7 +133,7 @@ main(void)
 	inherited = true;
 	told(WIDE, true, false);
 	inherited = false;
-	for (unsigned i = 0; i < 2; i++) {      /* (either getter another than known: neither is touched) */
+	for (unsigned i = 0; i < 3; i++) {      /* (one getter another than known: none is touched) */
 		answers[i].type = i ? NULL : "q16@0:8";
 		told(WIDE, true, false);
 		answers[i].type = "B16@0:8";
@@ -142,7 +143,7 @@ main(void)
 	native(true);
 	there = true;
 	CHECK(front_capabilities_install(WIDE " cam_front=1", true) && wide_capabilities_install(WIDE " cam_front=1", true, device_there));
-	CHECK(!ask(0) && ask(1) && ask(6) && !ask(7) && !ask(8) && ask(19));
+	CHECK(!ask(0) && ask(1) && ask(7) && !ask(8) && !ask(9) && ask(20));
 	CHECK(iris_requested(WIDE) && !iris_install(true, true));       /* (no Live Photo getters in this model) */
 
 	/* As it is today: a dual camera wanted that no session finds, and the dial of one lens. */

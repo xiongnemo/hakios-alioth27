@@ -318,10 +318,11 @@ unit_is_free(void)
 	    hakios_pll_running(&pll0) || hakios_pll_voted(&pll0)) {
 		return no("somebody uses the unit, or a kernel before this one has left it on");
 	}
-	/* 720, 1014, 1098 and 1332 MHz are the root's rates and 240, 338, 366 and 444 the unit's: both dividers are by three. They
-	 * are read only to both drivers, and with another one the codec would run too fast */
-	if ((rd(videocc.base + CC_MVS0C_DIVIDER) & 3) != 2 || (rd(videocc.base + CC_MVS0_DIVIDER) & 3) != 2) {
-		return no("the unit's clock dividers are not by three");
+	/* 720, 1014, 1098 and 1332 MHz are the root's rates and 240, 338, 366 and 444 the codec's: its divider is by three, and
+	 * the control part's by two, as its name says (video_cc_mvs0c_div2_div_clk_src, in both drivers; the phone: 1 and 2, vn1
+	 * 2027-01-02). They are read only to both drivers, and with another one the codec would run too fast */
+	if ((rd(videocc.base + CC_MVS0C_DIVIDER) & 3) != 1 || (rd(videocc.base + CC_MVS0_DIVIDER) & 3) != 2) {
+		return no("the unit's clock dividers are not by two and by three");
 	}
 	return true;
 }

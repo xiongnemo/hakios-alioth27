@@ -110,9 +110,12 @@ front_capabilities_install(const char *args, bool loan_node)
  * session finds. Here CMCapture disables the dual one (its streams would
  * have to run together), and the ultra-wide is there when AVFoundation has
  * it. So ask for that device, and with it say what is true of both. Without
- * it nothing changes: no camera is claimed that the session cannot open. */
+ * it nothing changes: no camera is claimed that the session cannot open.
+ * -zoomControlSupported (1bf83d9b0) is a third one: it knows dual, triple and
+ * quad cameras, and with none of them CameraUI leaves the whole dial out and
+ * goes back to the old slider (wide1: no 1x and no 2x either). */
 static bool (*wide_device)(void);
-static bool (*native_answer[2])(id, SEL);
+static bool (*native_answer[3])(id, SEL);
 
 static inline bool
 wide_published(void)
@@ -132,24 +135,30 @@ wide_supported(id self, SEL cmd)
 	return wide_published() || native_answer[1](self, cmd);
 }
 
+static bool
+wide_dial_supported(id self, SEL cmd)
+{
+	return wide_published() || native_answer[2](self, cmd);
+}
+
 static inline bool
 wide_capabilities_install(const char *args, bool loan_node, bool (*there)(void))
 {
-	static const char *const names[] = { "isBackWideDualSupported", "isBackSuperWideSupported" };
+	static const char *const names[] = { "isBackWideDualSupported", "isBackSuperWideSupported", "zoomControlSupported" };
+	static const IMP answers[] = { (IMP)wide_dual_supported, (IMP)wide_supported, (IMP)wide_dial_supported };
 	if (!loan_node || !preview_live_wide(args)) return false;
 	Class cls = objc_getClass("CAMCaptureCapabilities");
-	Method methods[2];
-	for (unsigned i = 0; i < 2; ++i) {
+	Method methods[3];
+	for (unsigned i = 0; i < 3; ++i) {
 		methods[i] = camera_boolean_getter(cls, names[i]);
 		if (!methods[i]) {
 			say("hakios: Camera: no 0.5x, no matching %s\n", names[i]);
 			return false;
 		}
 	}
-	for (unsigned i = 0; i < 2; ++i) native_answer[i] = (bool (*)(id, SEL))method_getImplementation(methods[i]);
+	for (unsigned i = 0; i < 3; ++i) native_answer[i] = (bool (*)(id, SEL))method_getImplementation(methods[i]);
 	wide_device = there;
-	method_setImplementation(methods[0], (IMP)wide_dual_supported);
-	method_setImplementation(methods[1], (IMP)wide_supported);
+	for (unsigned i = 0; i < 3; ++i) method_setImplementation(methods[i], answers[i]);
 	say("hakios: Camera: two rear cameras, the ultra-wide when AVFoundation has it\n");
 	return true;
 }

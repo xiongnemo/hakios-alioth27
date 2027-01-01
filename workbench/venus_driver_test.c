@@ -1313,7 +1313,7 @@ phone(void)
 	memcpy(stream + STREAM_HEADER, as.flat ? "\0\0\0\1\x61" : "\0\0\0\1\x65", 5);
 	gcc_words[0x7d054 / 4] = gcc_words[0x7d06c / 4] = 1;
 	cc_words[0xbf8 / 4] = cc_words[0xd18 / 4] = 0x00222001;
-	cc_words[0xc54 / 4] = 2;
+	cc_words[0xc54 / 4] = 1;
 	cc_words[0xd54 / 4] = as.divider ? 0 : 2;
 	if (as.in_use) {
 		gcc_words[0xb004 / 4] = 1;
@@ -1576,7 +1576,7 @@ refused(const char *arguments, const char *says, const char *calls)
 }
 
 static void in_use(void) { as.in_use = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: somebody uses the unit", ""); CHECK(cc_writes == 0 && unit_touches == 0, "not touched"); as_found(); }
-static void divider(void) { as.divider = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: the unit's clock dividers are not by three", ""); CHECK(cc_writes == 0, "not touched"); as_found(); }
+static void divider(void) { as.divider = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: the unit's clock dividers are not by two and by three", ""); CHECK(cc_writes == 0, "not touched"); as_found(); }
 static void controller_dead(void) { as.controller_dead = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: the clock controller does not answer", ""); CHECK(cc_writes == 0, "not touched"); as_found(); }
 static void pll_stuck(void) { as.pll_stuck = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: the PLL does not lock", ""); CHECK(unit_touches == 0, "not touched"); as_found(); }
 static void domain_stuck(void) { as.domain_stuck = true; refused("venus=1 venus_step=4 venus_pause=0", "step=1 failed: a power domain", ""); CHECK(unit_touches == 0, "not touched"); as_found(); }
