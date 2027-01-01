@@ -108,6 +108,7 @@ bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct i
  * The white balance: grey world -- of the nearly grey, when enough is -- kept to the line of the
  * tuning's reference lights when there is one, a little of the way at a time.
  */
+void isp_awb_begin(struct isp *isp);       /* (with a sensor's tuning just joined) */
 void isp_awb(struct isp *isp, const struct isp_stats *s);
 /*
  * A picture of the frame, width x height, of the sensor's middle part with the picture's proportions

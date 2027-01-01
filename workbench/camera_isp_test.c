@@ -718,6 +718,29 @@ scenario_gpu(void)
 	free(raw);
 }
 
+/* The first picture, and a room too dark to say anything about its light: daylight's gains of this very sensor, not none
+ * (a raw picture without them is green). */
+static void
+scenario_first_white(void)
+{
+	static struct isp_tuning t = { .refs = 4, .ref = { { 0.9f, 0.4f, 2856 }, { 0.7f, 0.45f, 4000 }, { 0.58f, 0.5f, 5100 }, { 0.5f, 0.6f, 6500 } } };
+	struct isp_stats dark = { .cells = 1000, .mean = { 1, 3, 1 } }, grey = { .cells = 1000, .mean = { 90, 100, 45 } };
+	struct isp isp;
+
+	isp_init(&isp);
+	isp_awb_begin(&isp);
+	CHECK(isp.wb[0] == 1 && isp.wb[1] == 1 && isp.wb[2] == 1, "no tuning, nothing known");
+	isp.tuning = &t;
+	isp_awb(&isp, &dark);
+	isp_awb_begin(&isp);
+	for (int i = 0; i < 100; i++) {
+		CHECK(fabsf(isp.wb[0] - 1 / 0.58f) < 1e-3f && isp.wb[1] == 1 && fabsf(isp.wb[2] - 2) < 1e-3f, "the 5100 K light's gains, call %d", i);
+		isp_awb(&isp, &dark);
+	}
+	for (int i = 0; i < 100; i++) isp_awb(&isp, &grey);
+	CHECK(isp.wb[0] < 1.3f, "from there to a lamp's light as before (%.3f)", isp.wb[0]);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -730,6 +753,7 @@ main(int argc, char **argv)
 		{ "cadence", scenario_cadence },
 		{ "continuous", scenario_continuous },
 		{ "gpu", scenario_gpu },
+		{ "first_white", scenario_first_white },
 	};
 
 	if (argc < 2) {

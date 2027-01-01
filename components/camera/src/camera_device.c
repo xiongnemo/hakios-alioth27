@@ -2429,6 +2429,7 @@ worker(void *context)
 		if (f->sensor != tuned_for) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f);
+			isp_awb_begin(&isp);
 		}
 		/*
 		 * Slowly, a second or so: the colour temperature is guessed from the white balance, the tuning it

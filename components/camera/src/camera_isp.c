@@ -421,6 +421,31 @@ isp_cct(const struct isp *isp)
 	return t->ref[i][2] + u * (t->ref[i + 1][2] - t->ref[i][2]);
 }
 
+/*
+ * Before anything is known of the scene's light: the reference light nearest 5000 K. From gains of 1 the first second was
+ * green, and a room too dark to measure stayed so.
+ */
+void
+isp_awb_begin(struct isp *isp)
+{
+	const struct isp_tuning *t = isp->tuning;
+	uint32_t best = 0;
+
+	if (t == NULL || t->refs < 2) {
+		return;
+	}
+	for (uint32_t i = 1; i < t->refs; i++) {
+		if (fabsf(t->ref[i][2] - 5000) < fabsf(t->ref[best][2] - 5000)) {
+			best = i;
+		}
+	}
+	for (int c = 0; c < 2; c++) {
+		float gain = t->ref[best][c] > 0 ? 1 / t->ref[best][c] : 1;
+
+		isp->wb[c * 2] = gain < 0.5f ? 0.5f : gain > 4 ? 4 : gain;
+	}
+}
+
 void
 isp_awb(struct isp *isp, const struct isp_stats *s)
 {
