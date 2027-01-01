@@ -272,10 +272,10 @@ motion_start(const char *args)
 	uintptr_t slide = start - 0x180000000UL;
 	enum motion_state state = motion_look(slide, start, length);
 	unsigned done = 0;
-	/* (the rate's word after the five, and only where the hub gives that rate) */
-	unsigned words = MOTION_WORDS + (motion_rate_wanted(args) && motion_rate_look(slide, start, length));
+	/* (the rate's words after the five, and only where the hub gives that rate) */
+	unsigned words = MOTION_WORDS + (motion_rate_wanted(args) && motion_rate_look(slide, start, length) ? MOTION_RATE_WORDS : 0);
 	for (unsigned i = 0; state == MOTION_AS_SHIPPED && i < words; i++) {
-		const struct motion_word *word = i < MOTION_WORDS ? &motion_words[i] : &motion_rate_word;
+		const struct motion_word *word = i < MOTION_WORDS ? &motion_words[i] : &motion_rate_words[i - MOTION_WORDS];
 		uint32_t *at = (uint32_t *)((uintptr_t)word->at + slide);
 		vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
 		if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) break;

@@ -112,8 +112,18 @@ static struct {
 
 static void say_raw(unsigned s, uint32_t message, const uint8_t *data, size_t length);
 
-/* The hub stamps a sample when it was taken, with a timer that runs as ours does (19.2 MHz); a message takes its time, now
- * more, now less. The quickest so far says how far the two clocks are apart. 200 ms late: the hub began again. */
+/* The hub's stamps count 19.2 MHz, whatever our own clock is told to count: iOS is given 24 MHz (platform: hakios_timebase_24). */
+static uint64_t
+hub_ticks(uint64_t hub_time)
+{
+	uint64_t ticks;
+
+	nanoseconds_to_absolutetime(hub_time / 12 * 625 + hub_time % 12 * 625 / 12, &ticks);
+	return ticks;
+}
+
+/* The hub stamps a sample when it was taken; a message takes its time, now more, now less. The quickest so far says how far
+ * its clock and ours are apart. 200 ms late: the hub began again. HUB_TIME in our ticks. */
 struct hub_clock {
 	uint64_t apart, last;
 	bool known;
@@ -122,9 +132,13 @@ struct hub_clock {
 static uint64_t
 hub_clock_at(struct hub_clock *c, uint64_t hub_time, uint64_t now)
 {
+	static uint64_t hub_late;       /* (200 ms in our ticks) */
 	uint64_t apart = now - hub_time, time;
 
-	if (!c->known || (int64_t)(apart - c->apart) < 0 || apart - c->apart > 3840000) {
+	if (hub_late == 0) {
+		nanoseconds_to_absolutetime(200000000, &hub_late);
+	}
+	if (!c->known || (int64_t)(apart - c->apart) < 0 || apart - c->apart > hub_late) {
 		c->apart = apart;
 		c->known = true;
 	}
@@ -1236,7 +1250,7 @@ slpi_event(uint64_t low, uint64_t high, struct pr r, int *millilux)
 			for (unsigned j = 0; j < count; j++) {
 				if ((v[j] & 0x7f800000u) == 0x7f800000u) return;
 			}
-			keep_sample_at(s, timestamp, hub_clock_at(&hub.clock[s], timestamp, mach_absolute_time()), v, accuracy);
+			keep_sample_at(s, timestamp, hub_clock_at(&hub.clock[s], hub_ticks(timestamp), mach_absolute_time()), v, accuracy);
 			if (s == HAKIOS_MOTION_LIGHT) {
 				long long lux = milli(v[0]);
 

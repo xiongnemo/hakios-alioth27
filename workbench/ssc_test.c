@@ -4,6 +4,14 @@
  */
 #include "fakekernel.h"
 #define KERNEL 1
+
+/* our clock as iOS is given it: 24 MHz */
+static void
+ticks_24(uint64_t nanoseconds, uint64_t *ticks)
+{
+	*ticks = nanoseconds * 3 / 125;
+}
+#define nanoseconds_to_absolutetime ticks_24
 #include "board/ssc.c"
 
 static int failures;
@@ -262,6 +270,20 @@ hub_clock(void)
 	CHECK(hub_clock_at(&c, 1310, 5300) == 5300 && hub_clock_at(&c, 1311, 5301) == 5301);
 	CHECK(hub_clock_at(&c, 7, 9000000) == 9000000);       /* the hub began again */
 	CHECK(hub_clock_at(&c, 107, 9000100) == 9000100);
+
+	/* iOS counts 24 MHz, the hub 19.2: ten minutes of samples 9.8 ms apart, each up to 2 ms under way, keep their distances */
+	memset(&c, 0, sizeof(c));
+	CHECK(hub_ticks(19200000) == 24000000 && hub_ticks(7) == 8);
+	uint64_t first = 0, before = 0, wrong = 0;
+	for (uint64_t i = 1; i <= 61000; i++) {
+		uint64_t taken = i * 188160, now = 5000000 + taken * 5 / 4 + i * 7919 % 48 * 1000;
+		uint64_t time = hub_clock_at(&c, hub_ticks(taken), now);
+
+		wrong += time > now || now - time > 48000 || (i > 1000 && (time - before < 235199 || time - before > 235201));
+		if (i == 1000) first = time;
+		before = time;
+	}
+	CHECK(wrong == 0 && before - first == 60000ull * 235200);
 }
 
 /* The system asks for the compass once a client sets a positive report interval. */

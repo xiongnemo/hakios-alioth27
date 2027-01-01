@@ -28,18 +28,27 @@ static const struct motion_word {
 };
 #define MOTION_WORDS (sizeof(motion_words) / sizeof(motion_words[0]))
 
-/* CLSensorFusionService's own constructor: the gyroscope's interval, 5 ms, made the accelerometer's, 10 (fcsel d0, d1, d0, ne
- * -> ldr d0, [x21], stored just before). Only with the one rate for everybody: userland/userland/src/motion_pace.h. */
-static const struct motion_word motion_rate_word = { 0x1a8774d28ULL, 0x1e601c20, 0xfd4002a0 };
+/* CLSensorFusionService's own constructor: 10 ms for the accelerometer and the gyroscope alike. Its choice of 20 ms for a
+ * process that is to go slower is left out (fcsel d0, d1, d0, ne -> nop: d0 is the 10 ms), and the gyroscope's 5 become what
+ * was just stored for the accelerometer (the same fcsel -> ldr d0, [x21]). Only with the one rate for everybody:
+ * userland/userland/src/motion_pace.h. */
+static const struct motion_word motion_rate_words[] = {
+	{ 0x1a8774cc0ULL, 0x1e601c20, 0xd503201f },
+	{ 0x1a8774d28ULL, 0x1e601c20, 0xfd4002a0 },
+};
+#define MOTION_RATE_WORDS (sizeof(motion_rate_words) / sizeof(motion_rate_words[0]))
 
 enum motion_state { MOTION_OTHER_BUILD, MOTION_AS_SHIPPED, MOTION_DONE };
 
-/* Whether the word of the rate can be changed as well: it is the known one, inside the cache. */
+/* Whether the words of the rate can be changed as well: both the known ones, inside the cache. */
 static inline int
 motion_rate_look(uintptr_t slide, uintptr_t start, size_t length)
 {
-	uintptr_t at = (uintptr_t)motion_rate_word.at + slide;
-	return length >= 4 && at >= start && at - start <= length - 4 && *(const uint32_t *)at == motion_rate_word.was;
+	for (unsigned i = 0; i < MOTION_RATE_WORDS; i++) {
+		uintptr_t at = (uintptr_t)motion_rate_words[i].at + slide;
+		if (length < 4 || at < start || at - start > length - 4 || *(const uint32_t *)at != motion_rate_words[i].was) return 0;
+	}
+	return 1;
 }
 
 /* SLIDE and RANGE: where the cache is mapped here and how long it is. Nothing is read outside it. */

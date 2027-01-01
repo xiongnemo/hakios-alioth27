@@ -1,12 +1,12 @@
 /*
  * One rate for everybody who adds the gyroscope up: 100 samples a second, the most an application may ask for on an iPhone.
  *
- * CoreMotion counts every sample as long as the interval it asked for, whatever its time and however many come. The same
- * sensors feed three sums, each with an interval of its own: the fusion behind CMDeviceMotion (the accelerometer every 10 ms,
- * the gyroscope every 5) in the application and, for gravity, in locationd; and locationd's compass (every 20). From a hub at
- * 50 Hz an attitude turned by a quarter of the phone's turn and the heading was right; at 200 Hz the attitude was nearly right
- * and the heading turned 2.5 times as far (both seen on the phone, 1 January 2027). So the two that are not 10 ms are made so
- * (components/statusbar/app_motion.h, components/location/inject_locationd_gnss.c), and the hub gives 100 Hz while one runs.
+ * CoreMotion's fusion counts every sample as long as the interval it asked for, whatever its time and however many come: the
+ * gyroscope's 5 ms in an application (CMDeviceMotion), 20 in locationd, whose compass takes its direction from there. One hub
+ * feeds both. At 50 Hz the heading was right and an attitude turned by a quarter of the phone's turn; at 160 samples a second
+ * the attitude turned by four fifths and the heading 2.5 times as far (both seen on the phone, 1 January 2027). So both are
+ * made 10 ms (components/statusbar/app_motion.h, components/location/inject_locationd_gnss.c), and the hub gives 100 Hz
+ * while one of them runs.
  */
 #ifndef HAKIOS_MOTION_PACE_H
 #define HAKIOS_MOTION_PACE_H
