@@ -14,6 +14,21 @@ photo_get(id object, SEL selector)
 	return ((id (*)(id, SEL))objc_msgSend)(object, selector);
 }
 
+/* The file type AVFoundation reports for the finished photograph, which is
+ * also where CameraUI takes the file's name from ("public.jpeg"). */
+static const char *
+photo_type(id result, char out[32])
+{
+	SEL photo_sel = sel_registerName("capturePhoto"), type_sel = sel_registerName("processedFileType");
+	Method m = class_getInstanceMethod(object_getClass(result), photo_sel);
+	const char *abi = m ? method_getTypeEncoding(m) : NULL;
+	id photo = abi && !strcmp(abi, "@16@0:8") ? photo_get(result, photo_sel) : NULL;
+	m = photo ? class_getInstanceMethod(object_getClass(photo), type_sel) : NULL;
+	abi = m ? method_getTypeEncoding(m) : NULL;
+	id type = abi && !strcmp(abi, "@16@0:8") ? photo_get(photo, type_sel) : NULL;
+	return type && CFStringGetCString((CFStringRef)type, out, 32, kCFStringEncodingUTF8) ? out : "-";
+}
+
 static void
 photo_begin(id self, SEL cmd, id request)
 {
@@ -29,7 +44,9 @@ photo_captured(id self, SEL cmd, id request, id result)
 	bool ok = result && object_getClass(result) == photo_capture_class && !photo_get(result, photo_error_sel);
 	struct photo_time t = photo_record(ok ? PHOTO_CAPTURED : PHOTO_CANCEL, (uintptr_t)request, now,
 	    ok ? (uintptr_t)result : 0);
-	if (t.number) say("hakios: photo app=%u stage=capture ok=%d\n", t.number, ok);
+	char type[32];
+	if (t.number)
+		say("hakios: photo app=%u stage=capture ok=%d type=%s\n", t.number, ok, ok ? photo_type(result, type) : "-");
 	((photo_result_fn)photo_original[1])(self, cmd, request, result);
 }
 

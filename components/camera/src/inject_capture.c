@@ -537,6 +537,7 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 }
 
 #ifdef HAKIOS_IOS27
+#include <IOSurface/IOSurfaceRef.h>
 #include "camera_photo_capture.h"
 #include "camera_video.h"
 #endif
