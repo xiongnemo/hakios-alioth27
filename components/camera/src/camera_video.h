@@ -45,14 +45,29 @@ video_period_ms(const struct video_counts *c)
 	    (c->last - c->first) / ((c->frames - 1) * 1e6) : 0;
 }
 
-/* Only while BWGraph is stopping. Keep the final 100 ms relative
+/* 24B119: BWFileCoordinatorNode gives the compressor pictures only while
+ * it records, and sends a marker behind the last of them: a sample buffer
+ * without a picture, its attachment FileWriterAction saying what the file's
+ * writer is to do. It goes through the compressor, in order, to the file.
+ * 1: the recording is over there. -1: it goes on or begins. 0: neither. */
+static int
+video_marker(const char *action)
+{
+	if (!strcmp(action, "Stop") || !strcmp(action, "Terminate")) return 1;
+	return !strcmp(action, "Start") || !strcmp(action, "Resume") ? -1 : 0;
+}
+
+/* Only while BWGraph is stopping, and never a picture of the recording:
+ * those come before its marker, however long they have waited here, and
+ * the graph may be stopped long after the recording (ended: that marker's
+ * time, 0 until it has come by). Keep the final 100 ms relative
  * to stop, not relative to the time a slow encoder reaches a frame.
  * The K40 timestamps come from CMClockMakeHostTimeFromSystemUnits.
  * Unknown timestamps, timebases and non-movie formats pass through. */
 static bool
-video_backlog(uint64_t stop, uint64_t pts, int width, int height, uint32_t format, int64_t count)
+video_backlog(uint64_t stop, uint64_t ended, uint64_t pts, int width, int height, uint32_t format, int64_t count)
 {
-	return count == 1 && format == 0x34323076 /* 420v */ &&
+	return ended && pts > ended && count == 1 && format == 0x34323076 /* 420v */ &&
 	    ((width == 1920 && height == 1080) || (width == 1280 && height == 720)) &&
 	    pts && stop > pts && stop - pts > UINT64_C(100000000) && stop - pts < UINT64_C(120000000000);
 }
@@ -164,7 +179,7 @@ video_session(id self)
  * Arm only after a real compressed video sample reached the standard
  * QuickTime sink in Camera's own graph. Associations die with the graph.
  * No pointer to a sample, writer or graph is held by the service here. */
-static char video_has_movie, video_stopping;
+static char video_has_movie, video_stopping, video_ended;
 static IMP video_stop_original;
 static Class video_drop_class;
 static SEL video_drop_make, video_drop_handle;
@@ -221,19 +236,36 @@ video_stop(id graph, SEL cmd, id *error)
 	return ok;
 }
 
+/* The end of the recording as the compressor is told it, kept with the node. */
+static void
+video_follow(id self, CMSampleBufferRef sample)
+{
+	CFTypeRef action = sample ? CMGetAttachment(sample, CFSTR("FileWriterAction"), NULL) : NULL;
+	char text[24];
+	if (!action || CFGetTypeID(action) != CFStringGetTypeID() ||
+	    !CFStringGetCString(action, text, sizeof(text), kCFStringEncodingASCII)) return;
+	int what = video_marker(text);
+	if (!what) return;
+	uint64_t at = what > 0 ? photo_key(CMSampleBufferGetPresentationTimeStamp(sample)) : 0;
+	CFNumberRef end = at ? CFNumberCreate(NULL, kCFNumberSInt64Type, &at) : NULL;
+	objc_setAssociatedObject(self, &video_ended, (id)end, OBJC_ASSOCIATION_RETAIN);
+	if (end) CFRelease(end);
+}
+
 static bool
 video_drain_late(id self, CMSampleBufferRef sample, id input)
 {
 	id graph = graph_object(self, "graph");
 	id marker = graph ? objc_getAssociatedObject(graph, &video_stopping) : nil;
-	uint64_t stop = 0;
-	if (!marker || !sample || !input || !CFNumberGetValue((CFNumberRef)marker, kCFNumberSInt64Type, &stop) ||
+	id end = objc_getAssociatedObject(self, &video_ended);
+	uint64_t stop = 0, ended = 0;
+	if (!marker || !end || !CFNumberGetValue((CFNumberRef)end, kCFNumberSInt64Type, &ended) || !sample || !input || !CFNumberGetValue((CFNumberRef)marker, kCFNumberSInt64Type, &stop) ||
 	    !CMSampleBufferDataIsReady(sample) || !CMSampleBufferGetImageBuffer(sample)) return false;
 	CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
 	if (!fmt || CMFormatDescriptionGetMediaType(fmt) != kCMMediaType_Video) return false;
 	CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
 	CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(fmt);
-	if (!video_backlog(stop, photo_key(pts), d.width, d.height, CMFormatDescriptionGetMediaSubType(fmt),
+	if (!video_backlog(stop, ended, photo_key(pts), d.width, d.height, CMFormatDescriptionGetMediaSubType(fmt),
 	    CMSampleBufferGetNumSamples(sample))) return false;
 	/* 24B119 BWDroppedSampleReasonLateFrame = @"LateFrame". Native
 	 * handleDroppedSample:forInput: forwards the event to the sink.
@@ -254,7 +286,10 @@ video_drain_late(id self, CMSampleBufferRef sample, id input)
 static void
 video_compress(id self, SEL cmd, CMSampleBufferRef sample, id input)
 {
-	if (video_drain && video_drain_late(self, sample, input)) return;
+	if (video_drain) {
+		video_follow(self, sample);
+		if (video_drain_late(self, sample, input)) return;
+	}
 	if (video_trace) video_sample(VIDEO_ENCODE, sample);
 	((void (*)(id, SEL, CMSampleBufferRef, id))video_renders[0])(self, cmd, sample, input);
 	video_session(self);
