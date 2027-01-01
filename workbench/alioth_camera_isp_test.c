@@ -92,11 +92,11 @@ static vm_offset_t jam, corrupt, stuck_rcg;
 static bool damaged;
 static vm_offset_t trace[512];
 
-static const vm_offset_t cb[] = {
+static vm_offset_t cb[] = {
 	camcc + 0xc0f4, camcc + 0xc040, camcc + 0xc018, camcc + 0xc034, camcc + 0xc03c, camcc + 0x603c,
 	camcc + 0x6038, camcc + 0xc11c, camcc + 0xc114, camcc + 0xc044, gcc + 0xb02c, gcc + 0xb030
 };
-static const uint16_t rcg[] = { 0x7058, 0xc0f8, 0xa068, 0x6020, 0xc01c, 0xc000 };
+static uint16_t rcg[] = { 0x7058, 0xc0f8, 0xa068, 0x6020, 0xc01c, 0xc000 };
 static const uint16_t source[] = { 0x20e, 0x301, 0x301, 0x203, 0x301, 0x301 };
 
 static uint32_t
@@ -435,6 +435,53 @@ check_faults(void)
 	}
 }
 
+/* The other three sensors' receivers: their PHY's root and branches in the
+ * places of the main one's, no other PHY's touched, and the lanes they have. */
+static void
+check_receivers(void)
+{
+	static const struct { unsigned phy, lanes, assign, root, clock, timer; } wired[] = {
+		{ 4, 4, 0x3210, 0x6080, 0x609c, 0x6098 }, { 2, 4, 0x3210, 0x6040, 0x605c, 0x6058 }, { 0, 2, 0x10, 0x6000, 0x601c, 0x6018 },
+		{ 1, 4, 0x3210, 0x6020, 0x603c, 0x6038 },
+	};
+	setup();
+	for (unsigned phy = 0; phy < 8; phy++) {
+		for (unsigned lanes = 0; lanes < 6; lanes++) {
+			bool known = (lanes == 4 && (phy == 1 || phy == 2 || phy == 4)) || (lanes == 2 && phy == 0);
+			assert(kona_receiver(phy, lanes) == known);
+		}
+	}
+	assert(!writes);
+	for (unsigned i = 0; i < 4; i++) {
+		rcg[3] = (uint16_t)wired[i].root;
+		cb[5] = camcc + wired[i].clock;
+		cb[6] = camcc + wired[i].timer;
+		setup();
+		assert(kona_receiver(wired[i].phy, wired[i].lanes));
+		assert(kona_clocks_up() && !kona_receiver(1, 4) && kona_phy == wired[i].phy);
+		for (unsigned o = 0x6000; o < 0x60c0; o += 4) {
+			bool ours = o == wired[i].root || o == wired[i].root + 4 || o == wired[i].clock || o == wired[i].timer;
+			bool moved = REG(camcc + o) != initial[o / 4];
+			/* (the root's command is back at rest: its update is over) */
+			assert(moved == (ours && o != wired[i].root));
+		}
+		assert(kona_csid_reset());
+		unsigned n = writes;
+		for (unsigned j = 0; j < 4; j++) {
+			if (j != i) assert(!kona_csid_config((int)wired[j].phy, wired[j].lanes, wired[j].assign, 0, 2592, 1944, false));
+		}
+		assert(!kona_csid_config((int)wired[i].phy, 6 - wired[i].lanes, wired[i].assign, 0, 2592, 1944, false));
+		assert(!kona_csid_config((int)wired[i].phy, wired[i].lanes, wired[i].lanes == 4 ? 0x10 : 0x3210, 0, 2592, 1944, false));
+		assert(!kona_csid_config((int)wired[i].phy, wired[i].lanes, wired[i].assign, K_TPG_VC, 2592, 1944, false));
+		assert(writes == n);
+		assert(kona_csid_config((int)wired[i].phy, wired[i].lanes, wired[i].assign, 0, 2592, 1944, false));
+		assert(rd(csid + K_CSID_CSI2_RX_CFG0) == ((wired[i].lanes - 1) | wired[i].assign << 4 | wired[i].phy << 20));
+		assert(kona_ife_config(DEST, 3248, 0) && rd(ife + K_WM0_IMAGE_CFG_2) == 3248);
+		assert(kona_paths_down());
+		restored();
+	}
+}
+
 int
 main(void)
 {
@@ -442,6 +489,7 @@ main(void)
 	check_inherited();
 	check_frame();
 	check_faults();
+	check_receivers();
 	printf("alioth_camera_isp_test: %u scenarios, 0 failed\n", scenarios);
 	return 0;
 }

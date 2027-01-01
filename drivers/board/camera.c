@@ -108,6 +108,7 @@
 static uint32_t level;
 static bool kona;
 static struct kona_request kr;
+static const struct alioth_cam_part *kona_part = &alioth_cam_parts[0]; /* the module the stages work on */
 static bool kona_send(const uint8_t *, unsigned);
 static bool kona_session(void);
 static bool broken, leaving;

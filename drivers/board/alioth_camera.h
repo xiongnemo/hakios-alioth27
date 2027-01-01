@@ -41,6 +41,7 @@ kona_up(unsigned step)
 	if (broken || leaving) return false;
 	switch (step) {
 	case K_SENSOR:
+		kp.part = kona_part;
 		kp.limit = kr.limit;
 		return test ? alioth_cam_domain_on(&kp) : alioth_cam_power_on(&kp, hakios_board(), true);
 	case K_INIT: return kp.verified && sensor_table("init");
@@ -52,11 +53,12 @@ kona_up(unsigned step)
 		if (kona_live() && kona_dma.no_tables) kona_issue = KONA_NO_PAGES;
 		return false;
 	case K_CSID:
-		return kona_csid_reset() && kona_csid_config(test ? -1 : 1, 4, 0x3210, test ? K_TPG_VC : 0, w, h, false);
+		return kona_csid_reset() && (test ? kona_csid_config(-1, 4, 0x3210, K_TPG_VC, w, h, false) :
+		    kona_csid_config((int)kona_phy, kona_lanes, kona_lane_order(), 0, w, h, false));
 	case K_IFE:
 		return kona_addr(0, &addr) && kona_ife_config(addr, stride, 0);
 	case K_PHY:
-		return csiphy_up(4, false, 0x3210, darwin_mode->settle, (uint64_t)darwin_mode->pixel_clock * 10 / 4);
+		return csiphy_up(kona_lanes, false, kona_lane_order(), darwin_mode->settle, (uint64_t)darwin_mode->pixel_clock * 10 / kona_lanes);
 	case K_START:
 		if (test) return kona_tpg_start();
 		darwin_sensor_on = true; /* even a failed last byte can have started the sensor */
@@ -359,6 +361,7 @@ kona_prepare(void)
 	const struct hakios_board *b = hakios_board();
 	if (leaving || !alioth_cam_plan(b) || b->clocks.gcc != 0x100000 ||
 	    !b->alioth_camera.camcc || !b->alioth_camera.ife_lite0 || !b->alioth_camera.csiphy1) return false;
+	if (!kona_receiver(kona_part->at.phy, kona_part->at.lanes)) return false;
 	gcc = ml_io_map(GCC_PHYS, 0x30000);
 	if (!gcc) return false;
 	if (kr.limit == 1) return true;
@@ -377,7 +380,8 @@ kona_prepare(void)
 	ife = ml_io_map(b->alioth_camera.ife_lite0, 0x2200);
 	if (!ife) return false;
 	csid = ife + 0x200;
-	if (level != 3 && !(csiphy = ml_io_map(b->alioth_camera.csiphy1, 0x2000))) return false;
+	/* (the PHYs are 0x2000 apart; the board file says where PHY1 is) */
+	if (level != 3 && !(csiphy = ml_io_map(b->alioth_camera.csiphy1 - 0x2000 + 0x2000ul * kona_part->at.phy, 0x2000))) return false;
 	return kr.nom && kona_ife_votes();
 }
 
