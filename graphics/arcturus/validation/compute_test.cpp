@@ -1236,6 +1236,18 @@ std::unique_ptr<CompiledKernel> compiledKernel(const char* name) {
 }
 }  // namespace
 
+TEST(isam_falls_back_to_ldib_for_ordered_image_writes_or_a_full_sampler_table) {
+    if (ARCTURUS_ENGINE_CHIP != 650) return;
+    const bool saved = compilerSetIsamSsbo(true);
+    for (const char* name : {"isam_ordered", "isam_full"}) {
+        auto shader = compiledKernel(name);
+        if (!shader) continue;
+        for (auto b : shader->kernel.isamBuffer) CHECK_EQ(b, 0u);
+        CHECK(shader->listing.find("ldib.") != std::string::npos);
+    }
+    compilerSetIsamSsbo(saved);
+}
+
 TEST(isam_compute_reads_words_and_halves_after_a_buffer_writer_but_leaves_bytes_on_ldib) {
     if (ARCTURUS_ENGINE_CHIP != 650) return;
     const bool saved = compilerSetIsamSsbo(false);
@@ -1274,7 +1286,7 @@ TEST(isam_compute_reads_words_and_halves_after_a_buffer_writer_but_leaves_bytes_
     auto alias = inputs;
     alias.buffers[0] = Binding{out->buffer().get(), 4};
     Encoded overlapping(r, k, kGroups8x4, kLocal8x8, alias);
-    CHECK(!overlapping.ok && overlapping.error.find("ISAM") != std::string::npos);
+    CHECK(overlapping.ok);
 
     // In one submission, fill_id writes the same offset the new kernel samples.
     // Suppress both optional invalidations to isolate the mandatory ISAM one.

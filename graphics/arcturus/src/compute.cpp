@@ -371,21 +371,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
                     t >= k.numSamp || k.textures[t].kind == kTexSampled || !o.texState ||
                     slot >= buffers.size() || !buffers[slot].buffer)
                     return refuse(why, "ISAM needs a bound buffer and texture state");
-                // A writable image can share a device buffer. Different Metal
-                // slots or GPU virtual addresses are not proof of disjoint pages.
-                const Bo& x = buffers[slot].buffer->bo();
-                for (uint32_t i = 0; i < kMaxTextureSlots; ++i) {
-                    const auto& image = k.textures[i];
-                    if (image.kind != kTexImage || !image.write) continue;
-                    const uint32_t at = image.levelOf ? image.levelOf - 1u : i;
-                    const auto* dst = at < bindings.textures.size() ? bindings.textures[at] : nullptr;
-                    if (!dst || !dst->buffer()) return refuse(why, "ISAM cannot identify a writable image");
-                    const Bo& y = dst->buffer()->bo();
-                    const bool separate = x.sameDevice(y) && x.handle() && y.handle() && x.handle() != y.handle() &&
-                        !x.host() && !y.host() && !x.surfaceId() && !y.surfaceId();
-                    if (!separate && !x.stampedApart(y))
-                        return refuse(why, "ISAM input may alias a writable image");
-                }
+                // Ordered image-to-buffer reads are left on LDIB by AIR.
+                // Backing identity is not an alias test (heaps, IOSurfaces,
+                // suballocations and no-copy buffers can share a mapping).
                 // R32 even for a ushort: ir3-ssbo-subdword.patch widens
                 // the load to a word and extracts the requested half.
                 auto* src = tableCpu + kTableIbosAt + 64 * slot;

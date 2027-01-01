@@ -512,6 +512,7 @@ struct Phases {
 // The front end's output and everything ir3 built on it, freed together when the compile is over (the Kernel and the
 // Stage copy what they keep: the words, the immediates, the tables).
 struct Translation {
+    bool sampleBuffers = compilerIsamSsboEnabled();
     CoverPosition cover{};
     std::vector<InputLane> inputLanes;
     void* mem = nullptr;                  // ralloc context: the function constants, the NIR, the front end's info
@@ -851,7 +852,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         if (splitLocals()) key ^= kSplitLocalsTag;
         if (apple3()) key ^= kApple3Tag;
         if (compilerGpuIcbEnabled()) key ^= kGpuIcbTag;
-        if (compilerIsamSsboEnabled()) key ^= kIsamTag;
+        if (t.sampleBuffers) key ^= kIsamTag;
         key ^= probe().mask << 1;
         translatedAgain(key, t);
     }
@@ -893,7 +894,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
         options.split_grid = splitGrid;
         options.split_locals = splitLocals();
         options.apple3 = apple3();
-        options.isam_ssbo = compilerIsamSsboEnabled();
+        options.isam_ssbo = t.sampleBuffers;
         options.constants = constants;
         options.num_constants = numConstants;
         air_stage_in stageIn{};
@@ -1758,7 +1759,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler, 
     // ir3_image.c assigns slots on first use, not by argument number. In
     // particular the FS slot already includes any VS prefix in the IBO table.
     const auto& map = v->image_mapping;
-    if (map.num_tex > 0 && (!compilerIsamSsboEnabled() ||
+    if (map.num_tex > 0 && (!t.sampleBuffers ||
                             map.tex_base + map.num_tex > kMaxDrawSamplerSlots))
         return refuse(why, "ISAM texture or sampler table overflow");
     for (unsigned j = 0; j < map.num_tex; ++j) {
@@ -2255,12 +2256,13 @@ bool compilerProbe(unsigned mask, unsigned* ir3Flags) {
     return mode.mask == mask && (mask ? mode.ready : !getenv("IR3_SHADER_DEBUG") && theCompiler() && !ir3_shader_debug);
 }
 
-std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid, const XrWrites* xr = nullptr) {
+std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, bool splitGrid, const XrWrites* xr = nullptr, bool sampleBuffers = true) {
     if (theCompiler() == nullptr) {
         refuse(why, kNoCompiler);
         return nullptr;
     }
     Translation t(&timer);
+    t.sampleBuffers &= sampleBuffers;
     if (!translate(bitcode, size, t, why, constants, nullptr, splitGrid)) return nullptr;
     if (t.nir->info.stage != MESA_SHADER_COMPUTE) {
         refuse(why, std::string(t.info.entry_point ? t.info.entry_point : "the function") +
@@ -2275,7 +2277,13 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
     if (!inlineSamplersOf(t, &out->inlineSamplers, why)) return nullptr;
     if (!compileVariant(t, PassOrder::kCompute, why, xr)) return nullptr;
     KernelHome home{out->kernel, out->words, out->immediates, out->resources, out->name, out->listing};
-    if (!fillKernel(t, home, highestSampler, why)) return nullptr;
+    if (!fillKernel(t, home, highestSampler, why)) {
+        // The final ir3 layout may use more slots than the AIR estimate.
+        // Retry only this translation. Never toggle the process-wide trial.
+        if (!t.sampleBuffers || !t.v->image_mapping.num_tex) return nullptr;
+        if (why) why->clear();
+        return compileAirOnce(timer, bitcode, size, why, constants, splitGrid, xr, false);
+    }
     out->threadgroupBytes = t.info.threadgroup_bytes;
     out->matrix32 = t.info.matrix32;
     out->hasThreadgroupArg = t.info.has_threadgroup_arg;
@@ -2288,7 +2296,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(Phases& timer, const void* bitcod
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain = nullptr, uint32_t fetchFormat = 0, const XrWrites* xr = nullptr);
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain = nullptr, uint32_t fetchFormat = 0, const XrWrites* xr = nullptr, bool sampleBuffers = true);
 }  // namespace
 
 // A stage compiled as turnip compiles it, unless that spills: ir3's preamble pass hoists what is uniform into a
@@ -3554,8 +3562,9 @@ bool packVaryings(Translation& t, CompiledStage& out, std::string* why) {
 }
 
 std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain, uint32_t fetchFormat, const XrWrites* xr) {
+                                                const KnownBuffer* known, uint32_t fbSamples, CompiledDomain* domain, uint32_t fetchFormat, const XrWrites* xr, bool sampleBuffers) {
     Translation t(&timer);
+    t.sampleBuffers &= sampleBuffers;
     if (fetchFormat && (a6xx::kChipId != 0x06050002u || fbSamples != 1 || !tLinked.empty() ||
                         (fetchFormat != uint32_t(PixelFormat::kRGBA8Unorm) && fetchFormat != uint32_t(PixelFormat::kBGRA8Unorm)))) {
         refuse(why, "unsupported framebuffer fetch trial");
@@ -3614,7 +3623,13 @@ std::unique_ptr<CompiledStage> compileStageOnce(Phases& timer, const void* bitco
     out->fetchFormat = t.fetchFormat;
     out->fetchRewrite = t.fetchRewrite;
     KernelHome home{out->stage.k, out->words, out->immediates, out->resources, out->name, out->listing};
-    if (!fillKernel(t, home, highestSampler, why)) return nullptr;
+    if (!fillKernel(t, home, highestSampler, why)) {
+        // The final ir3 layout may use more slots than the AIR estimate.
+        // Retry only this translation. Never toggle the process-wide trial.
+        if (!t.sampleBuffers || !t.v->image_mapping.num_tex) return nullptr;
+        if (why) why->clear();
+        return compileStageOnce(timer, bitcode, size, why, constants, iboBase, known, fbSamples, domain, fetchFormat, xr, false);
+    }
     if (!fillStage(t, classes, out->stage, why)) return nullptr;
     out->inputLanes = std::move(t.inputLanes);
     // ir3 preserves a slot and register but not the source language type. AIR supplies the destination

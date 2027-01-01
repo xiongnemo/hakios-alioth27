@@ -1218,8 +1218,8 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, bool simdgroup)
     * the image's 10 242 do, and 106 of those stop here (components/metal/docs/air.md 10).
     */
    uint64_t flags = 2;
-   if (in->num_operands > 1)
-      air_const_uint(in->operands[1], &flags); /* left alone when not readable */
+   if (in->num_operands <= 1 || !air_const_uint(in->operands[1], &flags) || (flags & ~15ull))
+      c->ordered_ssbo = true;
 
    nir_variable_mode modes = 0;
    if (flags & 1)

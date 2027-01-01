@@ -10365,15 +10365,38 @@ allow_buffer_sampling(struct air_ctx *c)
         s->info.stage != MESA_SHADER_FRAGMENT))
       return;
 
+   bool writable_image = false;
    uint32_t seen = 0;
    for (unsigned i = 0; i < si->num_resources; ++i) {
       const struct air_resource *r = &si->resources[i];
+      if (r->kind == AIR_RESOURCE_IMAGE && r->write)
+         writable_image = true;
       if (r->kind != AIR_RESOURCE_DEVICE_BUFFER)
          continue;
       if (!r->read || r->write || r->ir_write || r->argbuf_set != ~0u ||
           r->index >= 32 || (seen & (1u << r->index)))
          return;
       seen |= 1u << r->index;
+   }
+
+   /* An image write can become visible through an aliasing buffer
+    * after a device/texture barrier. Such stages must keep LDIB, on
+    * both graphics and compute. Do this before marking ANY load.
+    * Atomics and unknown barrier scopes are excluded at translation. */
+   if (writable_image) {
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_barrier &&
+                   (nir_intrinsic_memory_modes(in) &
+                    (nir_var_mem_ssbo | nir_var_mem_global | nir_var_image)))
+                  return;
+            }
+         }
+      }
    }
 
    /* ir3 appends one s2en slot per distinct buffer after the last texture.
