@@ -177,6 +177,7 @@ F:	lib/
 F:	components/apple-id/
 F:	tools/sapd/
 F:	components/location/
+F:	components/cellular/
 F:	components/chrono/
 F:	components/statusbar/
 F:	components/tweaks/

@@ -126,6 +126,10 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
 # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib -framework CoreFoundation -o "$O/libhakios-locationd.dylib" \
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
+# CommCenter's baseband manager without the iPhone's power budgets (components/cellular/inject_commcenter.m). Built always,
+# inserted only by an image that starts CommCenter.
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-commcenter.dylib -framework Foundation -lobjc \
+	-o "$O/libhakios-commcenter.dylib" "$RN/../components/cellular/inject_commcenter.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"
