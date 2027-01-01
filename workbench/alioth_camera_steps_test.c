@@ -102,6 +102,26 @@ int main(void)
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zoom", &r));
 	REQUIRE(!kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_zooms=1", &r));
 	REQUIRE(kona_request_parse("foo=3 cam=1\talioth_cam=1 cam_step=3", &r) && r.limit == 3);
+	/* another module, for a trial: cam=1, 2 and 4. None named is the main one, and so is 0; its own bars with cam=4 alone */
+	REQUIRE(r.lens == 0 && !r.bars);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=1 cam_lens=3 cam_step=2", &r) && r.lens == 3 && r.limit == 2 && r.last == K_SENSOR);
+	REQUIRE(kona_request_parse("cam_lens=2 alioth_cam=1 cam=2", &r) && r.lens == 2 && r.last == K_MODE && !r.nom);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=4 alioth_cam_nom=1 cam_bars=1 cam_lens=1", &r) && r.lens == 1 && r.bars && r.last == K_START);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=4 alioth_cam_nom=1 cam_lens=1 cam_bars=0 cam_step=2", &r) && !r.bars && r.last == K_DMA);
+	REQUIRE(kona_request_parse("alioth_cam=1 cam=5 alioth_cam_nom=1 cam_lens=0 cam_bars=0 cam_zoom=1", &r) && !r.lens && !r.bars && r.cam == 5);
+	static const char *const other[] = { "cam=5 alioth_cam_nom=1 cam_lens=1", "cam=3 alioth_cam_nom=1 cam_lens=1", "cam=5 cam_fake=1 cam_lens=1",
+	    "cam=1 cam_lens=4", "cam=1 cam_lens=9", "cam=1 cam_lens", "cam=1 cam_lens=", "cam=1 cam_lens=12", "cam=1 cam_lens=x", "cam=1 cam_lens=1 cam_lens=1",
+	    "cam=1 cam_lens=0 cam_lens=1", "cam=1 cam_bars=1", "cam=2 cam_bars=1", "cam=3 alioth_cam_nom=1 cam_bars=1",
+	    "cam=5 alioth_cam_nom=1 cam_bars=1", "cam=4 alioth_cam_nom=1 cam_bars=2", "cam=4 alioth_cam_nom=1 cam_bars=1 cam_bars=1",
+	    "cam=4 alioth_cam_nom=1 cam_bars=1 cam_step=5", "cam=4 cam_bars=1", "cam=4 alioth_cam_nom=1 cam_bar=1", "cam=1 cam_lenses=1" };
+	for (unsigned i = 0; i < sizeof(other) / sizeof(*other); ++i) {
+		char args[96];
+		snprintf(args, sizeof(args), "alioth_cam=1 %s", other[i]);
+		REQUIRE(!kona_request_parse(args, &r));
+	}
+	walk("alioth_cam=1 cam=1 cam_lens=1", "1");
+	walk("alioth_cam=1 cam=2 cam_lens=3", "123");
+	walk("alioth_cam=1 cam=4 alioth_cam_nom=1 cam_lens=2 cam_bars=1", "123456789");
 	walk("alioth_cam=1 cam=1", "1");
 	walk("alioth_cam=1 cam=2 cam_step=1", "12");
 	walk("alioth_cam=1 cam=2", "123");

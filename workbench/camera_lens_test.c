@@ -13,7 +13,7 @@
  *
  * The tables are made up here (RWCTAB02 as the driver reads it), nothing of a phone's.
  *
- *   camera_lens_test SCENARIO      one scenario a process
+ *   camera_lens_test SCENARIO      one scenario a process (LENS_SHOW=1: with what the driver said)
  */
 #include <setjmp.h>
 #include <sys/mman.h>
@@ -327,6 +327,7 @@ static uint64_t running_at;                             /* since when the sensor
 static uint8_t chip_reg[65536];
 static unsigned chip_writes, sent_early, wrong_chip_asked;
 static bool pictures;                                   /* the sensor is streaming */
+static uint64_t stopped_at;                             /* ... and when it was told to stop */
 static void stream_changed(void);
 
 static unsigned
@@ -402,6 +403,7 @@ device_written(struct wire *w, uint8_t v)
 		chip_writes++;
 		chip_reg[at & 0xffff] = v;
 		if ((at & 0xffff) == 0x100) {
+			stopped_at = pictures && !(v & 1) ? now_ns : stopped_at;
 			pictures = v & 1;
 			stream_changed();
 		}
@@ -677,11 +679,12 @@ cc_wr(vm_offset_t a, uint32_t v)
 #define SMMU_AT         0x15000000ul
 #define PAGES           128
 static uint64_t next_start, done_at;
-static uint32_t taken_address, frames_made, frames_wanted;  /* (wanted: the service's reader goes away after that many) */
+static uint32_t taken_address, written_address, frames_made, frames_wanted;  /* (wanted: the service's reader goes away after that many) */
 static uint32_t leave_at;                               /* the kernel leaves at that frame, its threads where they are */
 static bool address_waiting;
 static uint8_t bars_order = 0xff;                       /* 0xff: the module's own */
-static unsigned damage;                                 /* 1: lines one word longer; 2: seven colours; 3: a short frame; 4: all black */
+static unsigned damage;                                 /* 1: lines too short; 2: seven colours; 3: a short frame; 4: all black; 5: no frame;
+                                                         * 6: the first frame short; 7: one frame's end said twice */
 static uint32_t line_errors;
 
 static uint8_t *
@@ -733,7 +736,7 @@ inside_pattern(void)
 static bool
 frames_come(void)
 {
-	return (*cell(IFE_AT + K_WM0_CFG) & 1) && (inside_pattern() || (pictures && phy_runs()));
+	return damage != 5 && (*cell(IFE_AT + K_WM0_CFG) & 1) && (inside_pattern() || (pictures && phy_runs()));
 }
 
 static void
@@ -834,6 +837,7 @@ frames_until_now(void)
 	for (;;) {
 		if (done_at && done_at <= now_ns) {
 			frame_written(taken_address);
+			written_address = taken_address;
 			frames_made++;
 			done_at = 0;
 			*cell(IFE_AT + K_BUS_IRQ_STATUS0) |= K_BUS_DONE0;
@@ -882,8 +886,10 @@ ife_rd(vm_offset_t a)
 {
 	block_check(a);
 	if (a == CSID_AT + K_CSID_RDI0_BYTES_PING || a == CSID_AT + K_CSID_RDI0_BYTES_PONG) {
-		return frames_made + (a == CSID_AT + K_CSID_RDI0_BYTES_PING) > 1 || a == CSID_AT + K_CSID_RDI0_BYTES_PING ?
-		       frame_width() * 10 / 8 * (frame_height() - (damage == 3)) : 0;
+		/* (two counters in turn: the frame just done, and the one before it) */
+		unsigned frame = frames_made - (a == CSID_AT + K_CSID_RDI0_BYTES_PONG);
+
+		return frame ? frame_width() * 10 / 8 * (frame_height() - (damage == 3 || (damage == 6 && frame == 1))) : 0;
 	}
 	if (a == CSID_AT + K_CSID_CSI2_RX_CRC) {
 		return line_errors;
@@ -910,8 +916,16 @@ ife_wr(vm_offset_t a, uint32_t v)
 		*cell(IFE_AT + K_IFE_IRQ_STATUS0) |= K_IFE_RESET_DONE;
 		*cell(IFE_AT + K_WM0_CFG) = 0;
 	} else if (a == IFE_AT + K_BUS_IRQ_GLOBAL_CLEAR) {
+		bool end = (*cell(IFE_AT + K_BUS_IRQ_STATUS0) & (K_BUS_DONE0 | K_BUS_RUP0)) == K_BUS_DONE0;
+
 		*cell(IFE_AT + K_BUS_IRQ_STATUS0) &= ~*cell(IFE_AT + K_BUS_IRQ_CLEAR0);
 		*cell(IFE_AT + K_BUS_IRQ_CLEAR0) = 0;
+		if (damage == 7 && end && frames_made > 1) {
+			*cell(IFE_AT + K_BUS_IRQ_STATUS0) |= K_BUS_DONE0;
+			damage = 0;
+			now_ns += 100;  /* (and the poll after it comes before the next start) */
+			next_start += 2000000;
+		}
 	} else if (a == IFE_AT + K_IFE_REG_UPDATE) {
 		address_waiting = v & 1;
 	} else {
@@ -944,7 +958,9 @@ model_rd(vm_offset_t a)
 	if (a >= PHY_AT(0) && a < PHY_AT(6)) {
 		unsigned n = (unsigned)((a - PHY_AT(0)) >> 13);
 
-		if (n != lens->phy || (*cell(CC_AT + 0x601c + 0x20 * n) & (OFF | 1)) != 1) {
+		/* (its own branch, and its timer's, from PLL0's 600 MHz by two) */
+		if (n != lens->phy || (*cell(CC_AT + 0x601c + 0x20 * n) & (OFF | 1)) != 1 || (*cell(CC_AT + 0x6018 + 0x20 * n) & (OFF | 1)) != 1 ||
+		    (*cell(CC_AT + 0x6004 + 0x20 * n) & 0x371f) != 0x203) {
 			amiss("a PHY that is not the sensor's or has no clock", a);
 		}
 		return *cell(a);
@@ -1312,6 +1328,284 @@ in_use(void)
 	CHECK(alioth_cam_power_on(&p, hakios_board(), true) && alioth_cam_power_off(&p) && !faults, "not free again");
 }
 
+/* ---- a trial of each, from the boot arguments on ------------------------------------------------------------------------ */
+
+static void
+start(unsigned n, const char *stage)
+{
+	static char args[128];
+
+	phone(&modules[n]);
+	snprintf(args, sizeof(args), "debug=0x14e %s cam_lens=%u alioth_cam=1 -v", stage, n);
+	boot(args);
+	CHECK(!strcmp(table_name, modules[n].tab), "%s: the file asked for is %s", lens->chip, table_name);
+}
+
+/* the last line of a session, and the phone as it was */
+static void
+ended(unsigned cam, unsigned stage, unsigned frames, bool ok)
+{
+	char line[160];
+
+	snprintf(line, sizeof(line), "camera: alioth: cam=%u stage=%u power=4 frames=%u lent=0 ok=%u restored=1 quarantine=0 nom=%u", cam, stage, frames,
+	    ok, cam == 4);
+	CHECK(logged(line), "%s: no \"%s\" in\n%s", lens->chip, line, log_text);
+	CHECK(!faults, "%s: %u accesses the phone would not have taken", lens->chip, faults);
+	all_back();
+}
+
+static void
+identified(unsigned n)
+{
+	start(n, "cam=1");
+	ended(1, 1, 0, true);
+	CHECK(in_order(in_order(0, lens->up, false, "up"), lens->down, n == 3, "down") == happenings, "%s: other steps than its file's", lens->chip);
+	CHECK(!chip_writes && !corner_requests && !memory_used, "%s: %u writes to the sensor, %u requests, memory", lens->chip, chip_writes, corner_requests);
+}
+static void front_identified(void) { identified(1); }
+static void ultra_identified(void) { identified(2); }
+static void macro_identified(void) { identified(3); }
+
+static void
+set_up(unsigned n)
+{
+	start(n, "cam=2");
+	ended(2, 3, 0, true);
+	/* the initialisation and the picture's own table, to the last register; never a start */
+	CHECK(chip_reg[0x3105] == (lens->data_bytes == 2 ? 0x42 : 0) && chip_reg[0x3104] == (lens->data_bytes == 2 ? 0 : 0x42), "%s: its initialisation", lens->chip);
+	CHECK((chip_reg[0x034c] << 8 | chip_reg[0x034d]) == (int)lens->width && (chip_reg[0x0340] << 8 | chip_reg[0x0341]) == (int)lens->frame,
+	    "%s: its picture is %u wide", lens->chip, chip_reg[0x034c] << 8 | chip_reg[0x034d]);
+	CHECK(!chip_reg[0x100] && !frames_made, "%s: started", lens->chip);
+}
+static void front_set_up(void) { set_up(1); }
+static void ultra_set_up(void) { set_up(2); }
+static void macro_set_up(void) { set_up(3); }
+
+/* (the rows' colour order: red first, green first of red's line, green first of blue's, blue first) */
+static void
+bars(unsigned n)
+{
+	char line[200];
+
+	start(n, "cam=4 alioth_cam_nom=1 cam_bars=1");
+	ended(4, 9, 8, true);
+	snprintf(line, sizeof(line), "camera: %s trial: frames=8/8 %ux%u rate=", lens->chip, lens->width, lens->height);
+	CHECK(logged(line) && logged(" ecc=0 crc=0 short=0 again=0 gaps=0"), "no \"%s\" in\n%s", line, log_text);
+	snprintf(line, sizeof(line), "camera: %s bars=1 order=%u want=%u mirrored=0 runs=8 strange=", lens->chip, lens->order, lens->order);
+	CHECK(logged(line) && logged("by eighths: 1023/1023/1023 "), "no \"%s\" in\n%s", line, log_text);
+	snprintf(line, sizeof(line), "camera: %s trial: id=0x%04x whole=1 bars=1 ok=1", lens->chip, lens->id);
+	CHECK(logged(line) && logged("copied 0"), "no \"%s\" in\n%s", line, log_text);
+	unsigned up = in_order(0, lens->up, false, "up");
+	CHECK(in_order(up, lens->down, n == 3, "down") == happenings, "%s: other steps than its file's", lens->chip);
+	/* the exposure in the sensor's own way, all but 40 lines of the frame, eight times the gain: a Sony's register is a code */
+	CHECK((chip_reg[0x0202] << 8 | chip_reg[0x0203]) == (int)lens->frame - 40 &&
+	    (chip_reg[0x0204] << 8 | chip_reg[0x0205]) == (n == 1 || n == 3 ? 256 : 896), "%s: %u lines, gain %#x", lens->chip,
+	    chip_reg[0x0202] << 8 | chip_reg[0x0203], chip_reg[0x0204] << 8 | chip_reg[0x0205]);
+	CHECK(chip_reg[0x100] == 0 && chip_reg[0x101] == 0, "%s: its stop is not its own", lens->chip);
+	CHECK(corner_requests == 1 && frees == 2, "%u requests, %u frees", corner_requests, frees);
+	/* the picture looked at is the eighth, and the write master had been given another place by then */
+	uint32_t place_bytes = (uint32_t)round_page(RAW10_STRIDE(lens->width) * lens->height) + PLACE_SPARE;
+	snprintf(line, sizeof(line), "camera: %s picture in place %u, ", lens->chip, (written_address - 0x40000000u) / place_bytes);
+	CHECK(logged(line) && written_address == 0x40000000u + 7 % 3 * place_bytes && *cell(IFE_AT + K_WM0_IMAGE_ADDR) == 0x40000000u + 8 % 3 * place_bytes,
+	    "%s: written at %#x, the next at %#x:\n%s", lens->chip, written_address, *cell(IFE_AT + K_WM0_IMAGE_ADDR), log_text);
+	CHECK(up < happenings && happened[up].at - stopped_at >= (n == 3 ? 30000000u : 0), "%s: switched off %llu us after its stop", lens->chip,
+	    (unsigned long long)(happened[up].at - stopped_at) / 1000);
+}
+static void main_bars(void) { bars(0); }
+static void front_bars(void) { bars(1); CHECK(logged("whenever it is read") && logged("(mode 1: 2592x1940"), "the other picture:\n%s", log_text); }
+static void ultra_bars(void) { bars(2); }
+static void macro_bars(void) { bars(3); }
+
+/* its picture, which is no bars and is not asked to be */
+static void
+picture(unsigned n)
+{
+	char line[200];
+
+	start(n, "cam=4 alioth_cam_nom=1");
+	ended(4, 9, 8, true);
+	snprintf(line, sizeof(line), "camera: %s trial: id=0x%04x whole=1 bars=not-asked ok=1", lens->chip, lens->id);
+	CHECK(logged(line) && !logged(" bars=0") && !logged(" bars=1"), "no \"%s\" in\n%s", line, log_text);
+	CHECK(!chip_reg[0x600] && !chip_reg[0x601], "%s: its pattern", lens->chip);
+}
+static void front_picture(void) { picture(1); }
+static void ultra_picture(void) { picture(2); }
+static void macro_picture(void) { picture(3); }
+
+/* a sensor that turns its bars round, or has them in another order, is no fault of the receiver's: said, and taken */
+static void
+bars_turned(void)
+{
+	bars_order = 1;
+	start(1, "cam=4 alioth_cam_nom=1 cam_bars=1");
+	ended(4, 9, 8, true);
+	CHECK(logged("S5K3T2 bars=1 order=1 want=2 "), "not said:\n%s", log_text);
+}
+
+/* what comes is not what was sent: found out, and everything put back all the same */
+static void
+not_bars(unsigned n, unsigned what)
+{
+	char line[200];
+
+	damage = what;
+	start(n, "cam=4 alioth_cam_nom=1 cam_bars=1");
+	ended(4, 9, 8, false);
+	snprintf(line, sizeof(line), "camera: %s trial: id=0x%04x whole=1 bars=0 ok=0", lens->chip, lens->id);
+	CHECK(logged(line), "no \"%s\" in\n%s", line, log_text);
+}
+static void bars_leaning(void) { not_bars(2, 1); }
+static void bars_seven(void) { not_bars(3, 2); }
+static void bars_black(void) { not_bars(1, 4); }
+
+static void
+frames_short(void)
+{
+	damage = 3;
+	start(3, "cam=4 alioth_cam_nom=1 cam_bars=1");
+	ended(4, 9, 0, false);
+	CHECK(logged("a short frame after 0: bytes=6295320/0 need=6298560") && logged("frame refused") &&
+	    logged("S5K5E9 trial: no whole frames after 0:"), "taken:\n%s", log_text);
+	CHECK(frames_made == 9, "%u frames", frames_made);
+}
+
+/* the first one short, the rest whole: looked at, said, and no success */
+static void
+frame_short_first(void)
+{
+	damage = 6;
+	start(3, "cam=4 alioth_cam_nom=1 cam_bars=1");
+	ended(4, 9, 8, false);
+	CHECK(logged("frames=8/8") && logged(" short=1 ") && logged("S5K5E9 trial: id=0x559b whole=0 bars=1 ok=0"), "not said:\n%s", log_text);
+}
+
+/* a frame whose end is said twice before the next begins is one frame: another has to come for the eighth */
+static void
+frame_twice(void)
+{
+	damage = 7;
+	start(2, "cam=4 alioth_cam_nom=1 cam_bars=1");
+	ended(4, 9, 8, true);
+	CHECK(!damage && logged(" short=0 again=1 gaps=0") && frames_made == 8, "%u frames made:\n%s", frames_made, log_text);
+}
+
+static void
+frames_missing(void)
+{
+	damage = 5;
+	start(2, "cam=4 alioth_cam_nom=1 cam_bars=1");
+	ended(4, 9, 0, false);
+	CHECK(logged("frame timeout") && logged("IMX355 trial: no whole frames after 0:") && logged("CSIPHY 2 with no whole frames"), "no reason:\n%s",
+	    log_text);
+}
+
+static void
+wires_noisy(void)
+{
+	line_errors = 3;
+	start(2, "cam=4 alioth_cam_nom=1 cam_bars=1");
+	ended(4, 9, 8, false);
+	CHECK(logged("ecc=0 crc=3") && logged("whole=1 bars=1 ok=0"), "taken:\n%s", log_text);
+}
+
+/* the kernel leaves in the middle of it: the same way down, whichever sensor is up */
+static void
+leaves(unsigned n)
+{
+	leave_at = 3;
+	start(n, "cam=4 alioth_cam_nom=1 cam_bars=1");
+	CHECK(!faults && frames_made == 3, "%u faults, %u frames", faults, frames_made);
+	CHECK(in_order(in_order(0, lens->up, false, "up"), lens->down, n == 3, "down") == happenings, "%s: other steps than its file's", lens->chip);
+	all_back();
+}
+static void front_leaving(void) { leaves(1); }
+static void ultra_leaving(void) { leaves(2); }
+static void macro_leaving(void) { leaves(3); }
+
+/* ---- what is not done ------------------------------------------------------------------------------------------------------- */
+
+static void
+untouched(const char *what)
+{
+	CHECK(!trace.reads && !trace.writes && !happenings && !memory_used, "%s: %u reads, %u writes", what, trace.reads, trace.writes);
+	all_back();
+}
+
+/* an argument that says something else, or one of the other sensors' where there is no way for it: nothing is read or written */
+static void
+arguments(void)
+{
+	static const char *const no[] = {
+		"alioth_cam=1 cam=5 alioth_cam_nom=1 cam_lens=1", "alioth_cam=1 cam=3 alioth_cam_nom=1 cam_lens=2", "alioth_cam=1 cam=1 cam_lens=4",
+		"alioth_cam=1 cam=1 cam_lens=", "alioth_cam=1 cam=1 cam_lens", "alioth_cam=1 cam=1 cam_lens=01", "alioth_cam=1 cam=1 cam_lens=1 cam_lens=1",
+		"alioth_cam=1 cam=1 cam_lens=1 cam_lens=2", "alioth_cam=1 cam=1 cam_lens=ultra", "alioth_cam=1 cam=1 cam_lens=-1",
+		"alioth_cam=1 cam=1 cam_lens=1 cam_bars=1", "alioth_cam=1 cam=2 cam_bars=1", "alioth_cam=1 cam=4 cam_lens=1",
+		"alioth_cam=1 cam=5 alioth_cam_nom=1 cam_bars=1", "alioth_cam=1 cam=4 alioth_cam_nom=1 cam_bars=2",
+		"alioth_cam=1 cam=4 alioth_cam_nom=1 cam_step=3 cam_bars=1", "alioth_cam=1 cam=5 cam_fake=1 cam_lens=1", "cam=1 cam_lens=1",
+		"cam_lens=1", "cam=0 cam_lens=1", "alioth_cam=1 cam=1 cam_lense=1",
+	};
+
+	phone(&modules[1]);
+	for (unsigned i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
+		boot(no[i]);
+		CHECK(!kona && !level, "\"%s\" taken", no[i]);
+	}
+	untouched("arguments");
+	CHECK(!table_name[0], "the file %s asked for", table_name);
+}
+
+/* the board's row is not the fitted one's; the module's file is another's, or has one step of its power changed */
+static void
+another_board(void)
+{
+	phone(&modules[2]);
+	static struct hakios_board copy;
+
+	copy = *hakios_board();
+	copy.alioth_camera.cell[2].reset++;
+	found = &copy;
+	boot("alioth_cam=1 cam=1 cam_lens=2");
+	CHECK(logged("arguments or board refused, no start") && !kona, "taken");
+	untouched("another board");
+}
+
+static void
+another_file(void)
+{
+	phone(&modules[1]);
+	make_table(&modules[0]);        /* (the same address, and the main module's file under the front one's name) */
+	table_size = table_at;
+	boot("alioth_cam=1 cam=1 cam_lens=1");
+	CHECK(logged("S5K3T2 table rejected") && logged("the module's table or mode refused"), "taken:\n%s", log_text);
+	untouched("another module's file");
+}
+
+static void
+another_step(void)
+{
+	phone(&modules[3]);
+	for (size_t at = 40; at < table_at; at += 4) {
+		if (!memcmp(table + at, "pwrup", 6)) {
+			table[at + 12 + 12 * 5 + 8]--;          /* the wait after its reset, a microsecond less */
+		}
+	}
+	boot("alioth_cam=1 cam=2 cam_lens=3");
+	CHECK(logged("S5K5E9 table rejected"), "taken:\n%s", log_text);
+	untouched("another step");
+}
+
+static void
+no_such_picture(void)
+{
+	phone(&modules[2]);
+	table[40 + 40] = 0x60;          /* (a rate of 60000: 0xea60) */
+	table[40 + 41] = 0xea;
+	table[40 + 42] = 0;
+	boot("alioth_cam=1 cam=4 alioth_cam_nom=1 cam_lens=2");
+	CHECK(logged("the module's table or mode refused"), "taken:\n%s", log_text);
+	untouched("no picture at 30 frames a second");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1319,7 +1613,15 @@ main(int argc, char **argv)
 		{ "main_power", main_power }, { "main_tables", main_tables }, { "main_inside", main_inside }, { "main_frames", main_frames },
 		{ "main_live", main_live }, { "main_leaving", main_leaving }, { "front_power", front_power }, { "ultra_power", ultra_power },
 		{ "macro_power", macro_power }, { "other_sensor", other_sensor }, { "silent_digital", silent_digital },
-		{ "silent_panel", silent_panel }, { "in_use", in_use },
+		{ "silent_panel", silent_panel }, { "in_use", in_use }, { "front_identified", front_identified },
+		{ "ultra_identified", ultra_identified }, { "macro_identified", macro_identified }, { "front_set_up", front_set_up },
+		{ "ultra_set_up", ultra_set_up }, { "macro_set_up", macro_set_up }, { "main_bars", main_bars }, { "front_bars", front_bars },
+		{ "ultra_bars", ultra_bars }, { "macro_bars", macro_bars }, { "front_picture", front_picture }, { "ultra_picture", ultra_picture },
+		{ "macro_picture", macro_picture }, { "bars_turned", bars_turned }, { "bars_leaning", bars_leaning }, { "bars_seven", bars_seven },
+		{ "bars_black", bars_black }, { "frames_short", frames_short }, { "frame_short_first", frame_short_first }, { "frame_twice", frame_twice }, { "frames_missing", frames_missing }, { "wires_noisy", wires_noisy },
+		{ "front_leaving", front_leaving }, { "ultra_leaving", ultra_leaving }, { "macro_leaving", macro_leaving }, { "arguments", arguments },
+		{ "another_board", another_board }, { "another_file", another_file }, { "another_step", another_step },
+		{ "no_such_picture", no_such_picture },
 	};
 
 	if (argc < 2) {
@@ -1334,6 +1636,9 @@ main(int argc, char **argv)
 				return 2;
 			}
 			scenarios[i].run();
+			if (getenv("LENS_SHOW")) {
+				fputs(log_text, stderr);
+			}
 			fprintf(stderr, "%-24s %s\n", argv[1], failures ? "FAILED" : "ok");
 			return failures ? 1 : 0;
 		}

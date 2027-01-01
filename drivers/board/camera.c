@@ -1035,8 +1035,8 @@ ctab_load(void)
 	const uint8_t *at, *end;
 
 	ctab = (const struct ctab_head *)hakios_wifi_file(hw->tab, &ctab_size);
-	if (kona && !alioth_imx582_table_valid(ctab, ctab_size)) {
-		say("camera: IMX582 table rejected\n");
+	if (kona && !alioth_cam_table_valid(kona_part, ctab, ctab_size)) {
+		say("camera: %s table rejected\n", kona_part->at.chip);
 		return false;
 	}
 	if (ctab == NULL || ctab_size < sizeof(*ctab) || memcmp(ctab->magic, "RWCTAB02", 8) != 0 || ctab->modes == 0 ||
@@ -3345,9 +3345,11 @@ exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 	bool ok;
 
 	if (kona) {
-		if (gain < 256 || gain > 4096) return false;
-		uint32_t code = 1024 - (1024u * 256 + gain / 2) / gain;
-		gain = code > 960 ? 960 : code;
+		if (gain < GAIN_UNITY || gain > GAIN_MAX) return false;
+		if (kona_part->sony) {          /* (a Samsung's register is the gain itself) */
+			uint32_t code = 1024 - (1024u * 256 + gain / 2) / gain;
+			gain = code > 960 ? 960 : code;
+		}
 	}
 	switch (hw->regs) {
 	case REGS_SMIA:
@@ -4165,6 +4167,8 @@ camdev_make(void)
 static bool
 darwin_mode_fits(const struct ctab_mode *o)
 {
+	if (kona && kona_part != &alioth_cam_parts[0]) return !o->cphy && o->data_type == RAW10_DT &&
+	    alioth_cam_part_mode(kona_part, o->width, o->height, o->lanes, o->settle, o->pixel_clock, o->fps_milli);
 	if (kona) return o->width == 4000 && o->height == 3000 && o->lanes == 4 && !o->cphy &&
 	    o->data_type == RAW10_DT && o->pixel_clock == 478080000 && o->line_length == 7872 &&
 	    o->frame_length == 3054 && o->fps_milli == 30020 && o->settle == 14;
@@ -4195,7 +4199,8 @@ darwin_select(unsigned index, uint32_t mode_n)
 			const struct ctab_mode *o = &ctab_modes[m];
 			uint64_t pixels = (uint64_t)o->width * o->height;
 
-			if (o->width * 3 == o->height * 4 && darwin_mode_fits(o) && pixels > best) {
+			/* (two of the K40's modules are a few lines off 4:3) */
+			if ((o->width * 3 == o->height * 4 || (kona && kona_part != &alioth_cam_parts[0])) && darwin_mode_fits(o) && pixels > best) {
 				best = pixels;
 				mode_n = m;
 			}
@@ -4617,13 +4622,17 @@ hakios_camera_init(void)
 		/* Boot-arg alioth_cam=1 opts into the K40 main camera stages, with the owner present for every hardware write.
 		 * Boot-arg alioth_cam_nom=1 explicitly permits the shared MMCX and MX votes to stay until reset for IFE trials.
 		 * Boot-arg cam_step=N stops an alioth stage at the specified substep before starting the next block.
+		 * Boot-arg cam_lens=N names the K40 module that cam=1, 2 or 4 works on: 0 main (as without it), 1 front, 2 ultra-wide, 3 macro.
+		 * Boot-arg cam_bars=1 has that sensor send its own colour bars with cam=4 and looks for them in the last of 8 frames.
 		 */
-		uint32_t enable = 0, nom = 0, step = 0;
+		uint32_t enable = 0, nom = 0, step = 0, which = 0, bars = 0;
 		if (PE_parse_boot_argn("alioth_cam", &enable, sizeof(enable))) {
 			(void)PE_parse_boot_argn("alioth_cam_nom", &nom, sizeof(nom));
 			(void)PE_parse_boot_argn("cam_step", &step, sizeof(step));
+			(void)PE_parse_boot_argn("cam_lens", &which, sizeof(which));
+			(void)PE_parse_boot_argn("cam_bars", &bars, sizeof(bars));
 			if (enable != 1 || !kona_request_parse(PE_boot_args(), &kr) ||
-			    nom != (unsigned)kr.nom || !alioth_cam_plan(b)) {
+			    nom != (unsigned)kr.nom || which != kr.lens || bars != (unsigned)kr.bars || !alioth_cam_plan(b)) {
 				say("camera: alioth: arguments or board refused, no start\n");
 				return;
 			}
