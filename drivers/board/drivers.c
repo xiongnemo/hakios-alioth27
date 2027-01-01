@@ -38,6 +38,7 @@ extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_fuel_gauge_init(void);       /* bsd/dev/board/fuel_gauge.c */
 extern void hakios_sdx55_init(void);            /* bsd/dev/board/sdx55.c */
+extern void hakios_venus_init(void);            /* bsd/dev/board/venus.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -140,6 +141,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_MODEM_SDX55) {
 		hakios_sdx55_init();  /* boot-arg mdm=N: an external SDX55, step by step up to its GNSS receiver (board feature "modem-sdx55") */
+	}
+	if (CONFIG_QCOM_VENUS) {
+		hakios_venus_init();  /* venus=1 venus_step=N: the SM8250's video unit, step by step (board feature "venus") */
 	}
 
 	/* sound, and the parts that are looked at or switched by hand */

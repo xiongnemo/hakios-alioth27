@@ -65,6 +65,8 @@ extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
 extern void hakios_sdx55_stop(void);
 extern void hakios_sdx55_quiesce(void);
+extern void hakios_venus_stop(void);
+extern void hakios_venus_quiesce(void);
 extern void hakios_ddr_quiesce(void);
 extern void hakios_haptic_quiesce(void);
 extern void hakios_nfc_quiesce(void);
@@ -163,7 +165,7 @@ loader_log_lock_take(void)
  * time (its line each minute is not kept: the ring's end has the last); apfs's page-ins and reads whose
  * pages could not be mapped into the kernel, the 1st, 2nd, 4th... time; the kernel's address ranges as
  * carved at boot (vm_kern.c's "kmem: " lines); and the external modem's start and its receiver ("mdm: ", "loc: ":
- * a minute in the middle of the boot).
+ * a minute in the middle of the boot), and the video unit's steps ("venus: "), twenty seconds beside it.
  */
 #define LOADER_KEEP_SIZE (96 * 1024)
 static char     loader_keep[LOADER_KEEP_SIZE];
@@ -290,7 +292,7 @@ loader_keep_wanted(const char *line)
 {
 	static const char *const prefixes[] = { "dtouch: ", "dgpu: ", "hakios26: ", "exec: ", "hakios: crash ", "hakios:   x0 ",
 		"hakios:   frame ", "ramfs: slabs ", "ramfs: ramfs_map=1 ", "ramfs: no new slab ", "ramfs: IOKit's ",
-		"apfs: no kernel mapping ", "kmem: ", "mdm: ", "loc: " };
+		"apfs: no kernel mapping ", "kmem: ", "mdm: ", "loc: ", "venus: " };
 	static unsigned dyld_lines;
 
 	/* boot-arg keep_words="a,b": any line containing one of them (e.g. the wallpaper's: keep_words=oster,allpaper) */
@@ -776,6 +778,7 @@ loader_return(void)
 	hakios_slpi_quiesce();         /* nor the sensor DSP */
 	hakios_mpss_quiesce();         /* nor the modem */
 	hakios_sdx55_quiesce();        /* ... or one outside the SoC: in reset, off its PCIe port and out of our memory */
+	hakios_venus_quiesce();        /* nor the video unit: it writes into memory of ours */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
 	hakios_nfc_quiesce();          /* the NFC chip switched off, if it was on */
@@ -911,6 +914,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hakios_slpi_stop();            /* and the sensor DSP */
 		hakios_mpss_stop();            /* and the modem */
 		hakios_sdx55_stop();           /* ... or the one outside the SoC */
+		hakios_venus_stop();           /* and the video unit's steps, if they still run */
 	}
 	/*
 	 * The return is the boot processor's to make (it is the core the loader gave the kernel; the others
@@ -989,6 +993,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		hakios_slpi_stop();
 		hakios_mpss_stop();
 		hakios_sdx55_stop();
+		hakios_venus_stop();
 		loader_return();
 	}
 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);

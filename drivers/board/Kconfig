@@ -286,6 +286,19 @@ config MODEM_SDX55
 	  files served, and its GNSS receiver through QMI LOC (board/sdx55.c with board/gnss.c, the board's "modem-sdx55",
 	  mdm=N). No telephony.
 
+config QCOM_VENUS
+	bool "SM8250's video unit: powered, its firmware started and spoken to, in steps"
+	default y
+	select QCOM_SCM
+	select QCOM_SMMU
+	select QCOM_RPMH
+	select QCOM_GCC
+	help
+	  The hardware that encodes and decodes H.264 and HEVC on alioth, in steps (venus=1 venus_step=N, board/venus.c, the
+	  board's "venus"). 1 switches it on, reads its version and switches it off; 2 has TrustZone check and start its
+	  firmware; 3 speaks to that; 4 reads what it can do. Without the arguments nothing is touched. No program of the
+	  system's uses it yet.
+
 config SPEAKER_AMPS
 	bool "A look at the speaker amplifiers on I2C"
 	default y
