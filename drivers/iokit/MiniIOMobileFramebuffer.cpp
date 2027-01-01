@@ -45,6 +45,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOMobileFramebuffer.h"
 #include "MiniIOUbwc.h"
 #include "MiniIOHealth.h"
+#include "MiniIOBlack.h"
 #include "../../bsd/sys/board/cpu_mhz.h"     /* (not on the include paths here) */
 extern "C" bool hakios_alioth_dark(void);
 extern "C" void hakios_health_cpu(struct hakios_cpu_mhz_v1 *);
@@ -338,6 +339,9 @@ static TUNABLE(uint32_t, gPulse, "fb_pulse", 0);
 /* Boot-arg fb_vsync_lock=1 gives backboardd confirmed Presentation_time samples on verified
  * alioth 120 Hz and times subscribed refresh callbacks from the panel. Nominal Hz is unchanged. */
 static TUNABLE(uint32_t, gVsyncLock, "fb_vsync_lock", 0);
+/* Boot-arg fb_black=1 (K40, off by default) checks exact black at up to 24 by 28 points of the
+ * viewfinder on each confirmed linear 1080x2400 front (use fb_ubwc=0, no pixel reads on UBWC). */
+static TUNABLE(uint32_t, gFbBlack, "fb_black", 0);
 /* Boot-arg fb_health=1 (K40, off by default) reports TOP0 status OR, underruns, passive MISR comparisons, DSI0
  * errors and MDP busy/write pointer times every 5 s, clearing only TOP0 bit 26. */
 static TUNABLE(uint32_t, gFbHealth, "fb_health", 0);
@@ -709,6 +713,12 @@ public:
 	uint32_t        fPipePhys, fCtlPhys, fIntfPhys;
 	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
 	struct fb_flush fFlush;
+	struct fb_black *fBlack;
+	thread_call_t fBlackCall;
+	uint32_t fBlackSid, fBlackFence;
+	void blackStart(void);
+	void blackLatch(struct fb_black_event &e, uint64_t at);
+	static void blackFired(thread_call_param_t self, thread_call_param_t unused);
 	struct fb_health fHealth;
 	struct fb_link fLink;
 	const volatile uint32_t *fHealthDsi, *fHealthCc;
@@ -837,8 +847,8 @@ public:
 	void pollFlipSettle(void);
 	enum fb_flip_action checkFlip(unsigned waited);
 	void flipSettle(void);
-	void flipShow(unsigned buffer);
-	void flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIOSurface **pair);
+	void flipShow(unsigned buffer, uint32_t sid = 0, uint32_t fence = 0);
+	void flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIOSurface **pair, uint32_t fence);
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
 	void pipeScaled(MiniIOSurface * s);
 	void pipeUnscaled(void);
@@ -1294,6 +1304,7 @@ IOMobileFramebuffer::start(IOService * provider)
 			    gCompare60, (unsigned)gAliothFast, (unsigned)fPhaseActive, gHwc);
 		}
 	}
+	blackStart();
 	healthStart();
 	registerService();
 	return true;
@@ -1665,6 +1676,132 @@ aliothDisplayClock(void)
 {
 	uint32_t frame, line;
 	return hakios_display_scan(&frame, &line);
+}
+
+/* A single, permanent display service. The timer only reports counters.
+ * All pixel reads happen in checkFlip, synchronously in a presenter,
+ * SwapWait or GPU-submit thread, never from a display interrupt. */
+void
+IOMobileFramebuffer::blackStart(void)
+{
+	if (gFbBlack != 1 || !fFlush.alioth) return;
+	if (!fb_black_enable(gFbBlack, fFlush.alioth, fWidth, fHeight) ||
+	    !fFlipLock || !fFlipCount || !fb_alioth_unscaled(fPanelWidth, fPanelHeight)) {
+		IOLog("fb-black: unavailable, requires native 1080x2400 flips\n");
+		return;
+	}
+	fBlack = IONewZero(struct fb_black, 1);
+	if (!fBlack) {
+		IOLog("fb-black: unavailable memory\n");
+		return;
+	}
+	fBlackCall = thread_call_allocate_with_options(&IOMobileFramebuffer::blackFired, this,
+	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+	if (!fBlackCall) {
+		IODelete(fBlack, struct fb_black, 1);
+		fBlack = NULL;
+		IOLog("fb-black: unavailable timer\n");
+		return;
+	}
+	IOLog("fb-black: armed 1080x2400 24x28 limit_us=300\n");
+}
+
+void
+IOMobileFramebuffer::blackFired(thread_call_param_t self, thread_call_param_t unused __unused)
+{
+	IOMobileFramebuffer *fb = (IOMobileFramebuffer *)self;
+	if (__atomic_load_n(&fb->fHealthStop, __ATOMIC_ACQUIRE)) return;
+	IOLockLock(fb->fFlipLock);
+	struct fb_black &b = *fb->fBlack;
+	struct fb_black_window &w = b.w;
+	unsigned n = w.zero + w.low + w.high;
+	unsigned mid = fb_black_mid(&w);
+	unsigned zero = w.zero, low = w.low, high = w.high, race = w.race, skip = w.skip;
+	unsigned edges = w.edges, back = w.back, min = w.min, max = w.max, lost = w.lost;
+	unsigned win = ++b.windows, total = b.events, points = 672u >> b.step;
+	bzero(&w, sizeof(w));
+	b.armed = false;
+	IOLockUnlock(fb->fFlipLock);
+	IOLog("fb-black: win=%u n=%u zero=%u low=%u high=%u race=%u skip=%u edge=%u back=%u total=%u us=%u/%u/%u lost=%u points=%u\n",
+	    win, n, zero, low, high, race, skip, edges, back, total, min, mid, max, lost, points);
+}
+
+/* fFlipLock keeps the accepted generation and its reader alive. Take no
+ * surface/GPU locks here. The boot-lifetime scanout pool is mapped Normal
+ * NC throughout. Never use a compressed surface's CPU alias or fBase (the
+ * latter can already point at a back buffer). Check the stamp we actually
+ * waited for even though a later writer normally waits for shownReading. */
+void
+IOMobileFramebuffer::blackLatch(struct fb_black_event &e, uint64_t at)
+{
+	MiniIOSurface *s = fFrontSurface;
+	const unsigned front = fFront, latch = fAliothLatches;
+	e.swap = fPanelSwap;
+	e.sid = s ? s->sid : fBlackSid;
+	e.fence = fBlackFence;
+	e.copy = !s;
+	enum fb_black_kind kind = FB_BLACK_SKIP;
+	const void *pixels = NULL;
+	unsigned pitch = 0, elapsed = 0;
+	uint64_t bytes = 0;
+	if (s && s->ubwcOwner) {
+		kind = FB_BLACK_UBWC;
+	} else if (!fFrontUpper) {
+		if (s && s->scanoutWComb && s->kpixels && fb_alioth_unscaled(s->info.width, s->info.height) &&
+		    s->info.offset == 0 && s->info.pixelFormat == 0x42475241 && s->info.bytesPerRow == 4352 &&
+		    s->holds(0, 2400ull * 4352)) {
+			pixels = s->pixels();
+			pitch = s->info.bytesPerRow;
+			bytes = s->info.allocSize;
+		} else if (!s && front < fFlipCount && fRowBytes == 4320) {
+			pixels = fFlipVirt[front];
+			pitch = fRowBytes;
+			bytes = fFlipBytes;
+		}
+	}
+	if (pixels) {
+		const uint32_t seed = s ? __atomic_load_n(&s->shared()->seed, __ATOMIC_ACQUIRE) : 0;
+		const uint32_t writing = s ? __atomic_load_n(&s->writers, __ATOMIC_ACQUIRE) : 0;
+		const uint32_t first = s ? __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) : 0;
+		kind = FB_BLACK_BUSY;
+		if (!s || (!writing && first && first == e.fence)) {
+			kind = FB_BLACK_RACE;
+			uint64_t begin = mach_absolute_time();
+			bool valid = fb_black_map(&e.frame, pixels, pitch, bytes, fBlack->step);
+			__builtin_arm_dmb(0xf); /* order pixel reads before checking the generation again */
+			elapsed = (unsigned)micros(mach_absolute_time() - begin);
+			if (valid && !__atomic_load_n(&fHealthStop, __ATOMIC_ACQUIRE) && !fFlipQuiescing &&
+			    fFlipCount && fFrontSurface == s && fFront == front && fPanelSwap == e.swap &&
+			    fAliothLatches == latch && (!s || fb_black_stable(first, __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE),
+			    seed, __atomic_load_n(&s->shared()->seed, __ATOMIC_ACQUIRE), writing,
+			    __atomic_load_n(&s->writers, __ATOMIC_ACQUIRE)))) kind = FB_BLACK_OK;
+		}
+	}
+	fb_black_record(fBlack, &e, &e.frame, kind, at, elapsed);
+	if (!fBlack->armed && kind != FB_BLACK_UBWC && !__atomic_load_n(&fHealthStop, __ATOMIC_ACQUIRE)) {
+		fBlack->armed = true;
+		thread_call_enter_delayed(fBlackCall, mach_absolute_time() + usToAbs(5000000));
+	}
+}
+
+/* Outside fFlipLock. Keep each line below hakios_tl's 192-byte limit. */
+static void
+blackLog(const struct fb_black_event &e, bool compressed)
+{
+	if (e.layout) {
+		if (compressed) IOLog("fb-black: ubwc=1 skip, use fb_ubwc=0\n");
+		else IOLog("fb-black: ubwc=0 linear\n");
+	}
+	if (e.end) IOLog("fb-black: next=%u swap=%u whole=%d stood_us=%llu points=%u\n",
+	    e.end, e.swap, e.whole, e.stood, 672u >> e.step);
+	if (!e.start) return;
+	IOLog("fb-black: event=%u at_us=%llu swap=%u sid=%u fence=%u copy=%u black=%u points=%u\n",
+	    e.start, e.at, e.swap, e.sid, e.fence, e.copy, e.frame.black, 672u >> e.step);
+	for (unsigned i = 0; i < 28; i += 14) {
+		const uint32_t *r = e.frame.row + i;
+		IOLog("fb-black: event=%u row=%u %06x %06x %06x %06x %06x %06x %06x %06x %06x %06x %06x %06x %06x %06x\n",
+		    e.start, i, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13]);
+	}
 }
 
 /* Independent of CA's subscription. Watch the command panel's transfer
@@ -2078,6 +2215,8 @@ enum fb_flip_action
 IOMobileFramebuffer::checkFlip(unsigned waited)
 {
 	MiniIOSurface *drop = NULL, *upper = NULL;
+	struct fb_black_event event;
+	bool sampled = false, compressed = false;
 
 	if (fFlipQuiescing) return FB_FLIP_IDLE;
 	if (fFlipLock) IOLockLock(fFlipLock);
@@ -2087,9 +2226,16 @@ IOMobileFramebuffer::checkFlip(unsigned waited)
 		aliothDisableLocked();
 	} else if (action == FB_FLIP_ACCEPT || action == FB_FLIP_TIMEOUT) {
 		/* Preserve the video panel's fallback on a late flush. */
+		uint64_t at = fBlack ? micros(mach_absolute_time()) : 0;
 		drop = acceptFlip(&upper);
+		if (fBlack && action == FB_FLIP_ACCEPT && !__atomic_load_n(&fHealthStop, __ATOMIC_ACQUIRE)) {
+			compressed = fFrontSurface && fFrontSurface->ubwcOwner;
+			blackLatch(event, at);
+			sampled = true;
+		}
 	}
 	if (fFlipLock) IOLockUnlock(fFlipLock);
+	if (sampled) blackLog(event, compressed);
 	if (upper) MiniIOSurfaceDrop(upper);
 	if (drop) MiniIOSurfaceDrop(drop);
 	return action;
@@ -2246,7 +2392,7 @@ IOMobileFramebuffer::flushAddress(uint64_t address, uint32_t upper, bool restore
 
 /* BUFFER, drawn, to the panel at the next refresh */
 void
-IOMobileFramebuffer::flipShow(unsigned buffer)
+IOMobileFramebuffer::flipShow(unsigned buffer, uint32_t sid, uint32_t fence)
 {
 	if (fFlush.alioth && !aliothDisplayClock()) {
 		if (!fFlipQuiescing) {
@@ -2264,6 +2410,10 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 	}
 	fPending = buffer;
 	fPendingSurface = NULL;
+	if (fBlack) {
+		fBlackSid = sid;
+		fBlackFence = fence;
+	}
 	fPendingSwap = fShowingSwap;
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockUnlock(fFlipLock);
@@ -2282,7 +2432,7 @@ IOMobileFramebuffer::flipShow(unsigned buffer)
 /* the window server's surface S itself (at ADDRESS) to the panel at the next refresh, stretched by the pipe: held, and its
  * shownReading up, until another frame has taken its place on the panel (flipSettle) */
 void
-IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIOSurface **pair)
+IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIOSurface **pair, uint32_t fence)
 {
 	MiniIOSurface * held = pair[0] ? pair[0] : MiniIOSurfaceCopy(s->sid);
 	if (!held) return;
@@ -2315,6 +2465,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address, MiniIO
 	fPending = FLIP_NONE;
 	fPendingSurface = held;
 	fPendingUpper = pair[1];
+	if (fBlack) fBlackFence = fence;
 	fPendingSwap = fShowingSwap;
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockUnlock(fFlipLock);
@@ -3759,7 +3910,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS,
-		    fGuard ? &stamps[layer] : NULL)) {
+		    (fGuard || (fBlack && !layer)) ? &stamps[layer] : NULL)) {
 			static unsigned unfinishedReports;
 
 			if (unfinishedReports < 4) {
@@ -4126,9 +4277,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	if (scanned != NULL) {
 		if (gTimeAt) fIssueUs = 0;
-		flipShowSurface(scanned, scannedAt, pair);
+		flipShowSurface(scanned, scannedAt, pair, stamps[0].fence);
 	} else if (flipTo != FLIP_NONE) {
-		flipShow(flipTo);
+		flipShow(flipTo, fBlack && surfaces[0] ? surfaces[0]->sid : 0, stamps[0].fence);
 	}
 	if (fUbwc.dirty && fFlipCount) flipSettle();
 	if (fUbwcStop) return discardLocked();
