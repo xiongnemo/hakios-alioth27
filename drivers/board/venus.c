@@ -1,8 +1,8 @@
 /*
  * The video unit of the SM8250 on alioth (Qualcomm's "Venus", here the IRIS2; qcom,vidc@aa00000), which encodes and decodes
- * H.264 and HEVC: powered, its firmware started and spoken to, in steps. Nothing of the system uses it yet.
+ * H.264 and HEVC: powered, its firmware started and spoken to, in steps, and offered to programs: the camera makes its movies with it.
  *
- * Boot-arg venus=1 requests the video unit on alioth, 2 offers its encoder to programs (board/venus_service.h). Off by default.
+ * Boot-arg venus=2 offers the video unit's encoder to programs (board/venus_service.h), the default on alioth; 1 asks for the steps below, 0 for nothing.
  * Boot-arg venus_step=N performs the steps up to N, each run one more than the run before it proved. Missing or unsupported steps do nothing.
  *
  *   1  powers   the unit: bus votes, its two power domains, its clock controller's PLL, its clocks; reads its version

@@ -72,7 +72,7 @@ enum { WORK_KEPT, WORK_BINS, WORK_LINES, WORK_REFERENCES, WORK_ROOM, WORKS = WOR
 static const uint32_t work_kind[WORK_ROOM] = { 4, 6, 7, 8 };    /* HFI_BUFFER_INTERNAL_PERSIST, _SCRATCH, _SCRATCH_1, _SCRATCH_2 */
 
 static struct service_session {
-	bool open, begun, failed, ended, last_back;
+	bool open, begun, failed, ended, last_back, stopping;
 	uint32_t id, number;                    /* the unit's name for it; the sessions so far */
 	struct hakios_video_begin asked;
 	uint32_t lines;                         /* of the light, as the unit counts them: the height, whole in 32 */
@@ -159,6 +159,9 @@ session_room_done(struct service_session *s, int words)
 		}
 	}
 	s->last_back = s->last_back || (flags & HFI_FLAG_END) != 0;
+	if (s->stopping) {                              /* (the rooms nothing came into are given back with the stop: error 0x1006) */
+		return;
+	}
 	if (message[5] != 0 || (flags & (HFI_FLAG_CORRUPT | HFI_FLAG_DROPPED)) != 0 || bytes == 0) {
 		if (message[5] != 0) {
 			s->failed = true;
@@ -507,6 +510,7 @@ service_session_end(struct service_session *s)
 	if (!s->begun) {
 		return;
 	}
+	s->stopping = true;
 	if (!service_sick && !ending && !s->failed) {
 		over = service_simple(s, HFI_CMD_SESSION_STOP, HFI_MSG_SESSION_STOP_DONE, "stop") &&
 		    service_simple(s, HFI_CMD_SESSION_UNLOAD, HFI_MSG_SESSION_UNLOAD_DONE, "unloading");
@@ -557,7 +561,7 @@ service_begin(struct service_session *s, struct hakios_video_begin *a)
 	s->number = ++sessions;
 	s->id = 0x6b350000u + s->number;
 	s->at = REGION_AT + HFI_REGION_SAID + (uint32_t)(s - service_session) * SERVICE_WINDOW;
-	s->ended = s->last_back = false;
+	s->ended = s->last_back = s->stopping = false;
 	s->ready_count = 0;
 	s->given = s->taken = s->taken_bytes = 0;
 	s->began = now_us();

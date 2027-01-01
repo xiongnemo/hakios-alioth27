@@ -335,6 +335,12 @@ programs_told(const uint32_t *p, uint32_t words)
 
 			fw_says(1, back, 10);
 		}
+		for (; s->rooms != 0; s->rooms--) {             /* (and the rooms, with an error and nothing in them, as the phone's does) */
+			const uint32_t room[19] = { 76, 0x221008, s->id, 0, 0, 0x1006, 0, 0, 0, 0, 0, s->room[s->rooms - 1].bytes, 0, 0, s->room[s->rooms - 1].tag, 0x7f002000,
+				s->room[s->rooms - 1].at };
+
+			fw_says(1, room, 19);
+		}
 		m[1] = 0x221003;
 		fw_says(1, m, 4);
 		break;
@@ -499,7 +505,7 @@ movie(void)
 		comes(0, crc[i], 1000000 + i * 33333, false);
 	}
 	CHECK(take(0, &t, 1000) == 0 && t.last && t.bytes == 0, "the last");
-	CHECK(done(0) == 0 && logged("session 1 over: 40 pictures given, 40 taken"), "closed");
+	CHECK(done(0) == 0 && logged("session 1 over: 40 pictures given, 40 taken") && !logged("is not encoded"), "closed, and nothing said of empty rooms");
 	CHECK(device(0) == 0 && begin(0, HAKIOS_VIDEO_H264, 1280, 720, 1280) == 0, "another, without a new start");
 	CHECK(!strcmp(scm_calls, "?hpsv"), "%s", scm_calls);
 	CHECK(done(0) == 0, "closed");

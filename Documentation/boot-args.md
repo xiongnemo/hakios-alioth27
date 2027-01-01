@@ -905,7 +905,7 @@ These settings apply to the live IMX582. They do not start the sensor.
 
 | Argument | What the source says |
 | --- | --- |
-| `venus` | venus=1 requests the video unit on alioth, 2 offers its encoder to programs (board/venus_service.h). |
+| `venus` | venus=2 offers the video unit's encoder to programs (board/venus_service.h), the default on alioth; 1 asks for the steps below, 0 for nothing. |
 | `venus_pause` | venus_pause=MS: how long the run waits after each line that says what it is about to do, for the loader to have it (default 2200). |
 | `venus_step` | venus_step=N performs the steps up to N, each run one more than the run before it proved. |
 
