@@ -149,9 +149,11 @@ F:	components/camera/src/camera_iris.h
 F:	include/board/camera.h
 F:	include/board/camera_map.h
 T:	components/camera/tools/test_alioth_camera.py
+T:	workbench/alioth_camera_bars_test.c (run by workbench/run.sh)
 T:	workbench/alioth_camera_dma_test.c (run by workbench/run.sh)
 T:	workbench/alioth_camera_isp_test.c (run by workbench/run.sh)
 T:	workbench/alioth_camera_map_test.c (run by workbench/run.sh)
+T:	workbench/alioth_camera_parts_test.c (run by workbench/run.sh)
 T:	workbench/alioth_camera_power_test.c (run by workbench/run.sh)
 T:	workbench/alioth_camera_steps_test.c (run by workbench/run.sh)
 T:	workbench/alioth_camera_table_test.c (run by workbench/run.sh)
@@ -159,6 +161,7 @@ T:	workbench/alioth_camera_votes_test.c (run by workbench/run.sh)
 T:	workbench/camera_device_test.c
 T:	workbench/camera_driver_test.c
 T:	workbench/camera_isp_test.c
+T:	workbench/camera_lens_test.c
 T:	workbench/camera_wiring_test.c
 T:	workbench/torch_driver_test.c
 K:	camera-sm7325, torch-pm8350c, torch-pm8150l; cam=, torch=
