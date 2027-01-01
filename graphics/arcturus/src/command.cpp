@@ -2637,7 +2637,14 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         static std::atomic<unsigned> dumped{0};
         dumpStream(cb->uses_, 0, w.data(), w.size(), 0, dumped.fetch_add(1));
     }
-    std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
+    // The fences of one queue are handed out in commit order: one commit at a time from here to the list of those in
+    // flight, under a lock that only commits take. The kernel may keep a submission until the program's last one is done
+    // (gpu_fair_ms, for every application), and the waiter needs lock_ between two buffers, as anybody does who begins
+    // one: with lock_ held over the kernel's call a completed handler ran 0.26 ms late in the middle, 1.9 ms for one in
+    // ten and 4 ms at worst (System Check metal.gputime.many, K40).
+    const std::shared_ptr<CommandQueue> self = shared_from_this();   // (the waiter may let go of the last buffer, and it of us)
+    std::unique_lock<std::mutex> order(order_);
+    std::unique_lock<std::mutex> g(lock_);
     if (cost) cost->at[C::QueueLock] = gpu_.transport().nowNs();
     if (cb->same_ && cb->same_->mode) cb->skipSubmit(runs);
     else if (cb->same_) cb->sameSubmit(w.size());
@@ -2648,13 +2655,16 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     if (!gpu_.fenceRecovery()) cb->faultsAtCommit_ = gpu_.faults();
     cb->hostTimes_.submit = hostUptimeNs(gpu_);
     if (cost) cost->at[C::Faults] = gpu_.transport().nowNs();
+    g.unlock();
     int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_, cost ? &cost->at[C::Pack] : nullptr);
     if (cost) cost->at[C::Call] = gpu_.transport().nowNs();
     cb->hostTimes_.accepted = hostUptimeNs(gpu_);
+    g.lock();
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
         idle_.push_back(std::move(cb->commands_));
-        g.unlock();                         // (the handlers may commit more: not under the queue's lock)
+        g.unlock();                         // (the handlers may commit more: under neither of the queue's locks)
+        order.unlock();
         cb->finish(CommandBuffer::kError);
         return;
     }

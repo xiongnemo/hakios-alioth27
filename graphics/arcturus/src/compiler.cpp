@@ -2294,7 +2294,7 @@ struct CacheReader {
     bool ok = true;
     bool raw(void* dst, size_t n) {
         if (!ok || size_t(end - p) < n) return ok = false;
-        memcpy(dst, p, n);
+        if (n) memcpy(dst, p, n);   // (an empty vector has no address)
         p += n;
         return true;
     }
