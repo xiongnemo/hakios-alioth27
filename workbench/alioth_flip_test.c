@@ -1292,9 +1292,110 @@ test_link(void)
 	assert(w->mdp.over==1 && w->mdp.near==1);
 }
 
+#include "../drivers/iokit/MiniIOBlack.h"
+
+static uint64_t viewfinder[2400u * 4352 / 8];
+static void
+test_black(void)
+{
+	/* Index, address, alpha and pitch each change the result. */
+	struct fb_black_frame f = {0};
+	struct fb_black b = {0};
+	struct fb_black_event e;
+	assert(fb_black_enable(1, true, 1080, 2400));
+	assert(!fb_black_enable(0, true, 1080, 2400) && !fb_black_enable(2, true, 1080, 2400));
+	assert(!fb_black_enable(1, false, 1080, 2400) && !fb_black_enable(1, true, 1125, 2436));
+	assert(!fb_black_enable(1, true, 1080, 2399));
+	assert(!fb_black_map(&f, NULL, 4352, sizeof(viewfinder), 0));
+	assert(!fb_black_map(&f, viewfinder, 4352, sizeof(viewfinder)-1, 0));
+	assert(!fb_black_map(&f, viewfinder, 4344, sizeof(viewfinder), 0));
+	assert(!fb_black_map(&f, (const char *)viewfinder+1, 4320, sizeof(viewfinder), 0));
+	assert(!fb_black_map(&f, viewfinder, 4352, sizeof(viewfinder), 5));
+	for (unsigned pitch = 4320; pitch <= 4352; pitch += 32) {
+		memset(viewfinder, 0, sizeof(viewfinder));
+		for (unsigned r = 0; r < 28; r++)
+			for (unsigned c = 0; c < 24; c++) {
+				/* Put a nonblack point only at each cell centre.
+				 * First 9, middle and last are black, alpha varies. */
+				unsigned x = 22 + c * 45, y = 482 + (r * 1286 + 643) / 28;
+				uint32_t px = 1u << ((c % 3) * 8);
+				if ((!r && c < 9) || (r == 14 && c == 8) || (r == 27 && c == 23))
+					px = (r+c) << 24;
+				memcpy((char *)viewfinder + pitch*y + 4*x, &px, 4);
+			}
+		assert(fb_black_map(&f, viewfinder, pitch, sizeof(viewfinder), 0));
+		assert(f.black == 11 && f.row[0] == 511 && f.row[14] == 256 && f.row[27] == 0x800000);
+		for (unsigned i = 1; i < 27; i++) if (i != 14) assert(!f.row[i]);
+	}
+	memset(viewfinder, 0, sizeof(viewfinder));
+	for (unsigned i = 0; i < 5; i++) {
+		assert(fb_black_map(&f, viewfinder, 4352, sizeof(viewfinder), i));
+		assert(f.black == (672u >> i));
+	}
+	assert(fb_black_stable(17, 17, 23, 23, 0, 0));
+	assert(!fb_black_stable(17, 18, 23, 23, 0, 0));
+	assert(!fb_black_stable(17, 17, 23, 24, 0, 0));
+	assert(!fb_black_stable(17, 17, 23, 23, 0, 1));
+	assert(!fb_black_stable(17, 17, 23, 23, 1, 0));
+	uint64_t now = 21000000;
+#define LATCH(n, kind, us) do { \
+		f.black = (n); now += 8244; \
+		fb_black_record(&b, &e, &f, (kind), now, (us)); \
+	} while (0)
+	LATCH(9, FB_BLACK_OK, 15); /* no previous known zero */
+	LATCH(0, FB_BLACK_OK, 11);
+	LATCH(8, FB_BLACK_OK, 7);
+	LATCH(21, FB_BLACK_OK, 10); /* eight to 21 is not a flash from zero */
+	LATCH(0, FB_BLACK_OK, 13);
+	assert(!b.events && b.w.zero == 2 && b.w.low == 2 && b.w.high == 1);
+	assert(b.w.min == 7 && b.w.max == 15 && fb_black_mid(&b.w) == 11);
+	LATCH(9, FB_BLACK_OK, 10);
+	assert(e.start == 1 && !e.end && b.events == 1);
+	memset(&b.w, 0, sizeof(b.w)); /* across the five-second boundary */
+	LATCH(0, FB_BLACK_OK, 10);
+	assert(e.end == 1 && e.whole == 1 && e.stood == 8244);
+	LATCH(20, FB_BLACK_OK, 10);
+	assert(e.start == 2);
+	LATCH(3, FB_BLACK_OK, 10);
+	assert(e.end == 2 && e.whole == 0 && b.w.back == 1);
+	LATCH(0, FB_BLACK_OK, 10);
+	LATCH(58, FB_BLACK_RACE, 13);
+	LATCH(12, FB_BLACK_OK, 10);
+	assert(!e.start && b.w.race == 1 && b.w.high == 0);
+	LATCH(0, FB_BLACK_OK, 10);
+	LATCH(21, FB_BLACK_OK, 10);
+	LATCH(0, FB_BLACK_UBWC, 0);
+	assert(e.end == 3 && e.whole == -1 && e.layout && b.w.skip == 1);
+	unsigned reads = b.w.n;
+	LATCH(0, FB_BLACK_BUSY, 0);
+	assert(b.w.n == reads && b.w.race == 2);
+	LATCH(0, FB_BLACK_UBWC, 0);
+	assert(!e.layout && b.w.skip == 2);
+	LATCH(9, FB_BLACK_OK, 10);
+	assert(!e.start);
+	for (unsigned i = 4; i <= 23; i++) {
+		LATCH(0, FB_BLACK_OK, 10);
+		LATCH(9, FB_BLACK_OK, 10);
+		assert(e.start == (i <= 20 ? i : 0));
+	}
+	assert(b.events == 23);
+	LATCH(0, FB_BLACK_OK, 300);
+	assert(!e.end && b.step == 0);
+	for (unsigned i = 1; i <= 5; ++i) {
+		LATCH(0, FB_BLACK_OK, 301);
+		assert(b.step == (i < 5 ? i : 4));
+	}
+	assert(b.w.max == 301);
+	for (unsigned i = 0; i < 810; i++) LATCH(1, FB_BLACK_OK, 9);
+	assert(b.w.lost && fb_black_mid(&b.w) == 9);
+#undef LATCH
+	puts("alioth_flip: linear BGRA grid, alpha, thresholds, races, next latch, detail cap and budget");
+}
+
 int
 main(void)
 {
+	test_black();
 	test_health();
 	test_link();
 	test_flip_timeout();
