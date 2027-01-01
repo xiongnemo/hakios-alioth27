@@ -33,6 +33,17 @@ preview_option_or(const char *args, const char *key, unsigned limit, unsigned ab
 	return preview_digit(args, key, limit, &mode) ? mode : 0;
 }
 
+/* A word that the K40's live rear camera (alioth_cam=1 cam=5) has on by
+ * itself. Its own =1 or =0 decides; twice or another value turns it off. */
+static inline bool
+preview_live_word(const char *args, const char *key)
+{
+	unsigned own = 2, live = 0, cam = 0;
+	if (!preview_digit(args, key, 1, &own)) return false;
+	if (own != 2) return own;
+	return preview_digit(args, "alioth_cam", 9, &live) && live == 1 && preview_digit(args, "cam", 9, &cam) && cam == 5;
+}
+
 static unsigned
 preview_option(const char *args, const char *key, unsigned limit)
 {

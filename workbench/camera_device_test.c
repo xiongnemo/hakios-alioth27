@@ -1228,6 +1228,11 @@ static void
 check_iris(void)
 {
 	/* the K40's own camera word turns it on by itself; cam_noiris=0 leaves Apple's answers alone */
+	CHECK(preview_live_word("cam=5 alioth_cam=1", "cam_photo_jpeg") && preview_live_word("cam_photo_jpeg=1", "cam_photo_jpeg"), "JPEG by itself with the K40's rear camera, or when asked");
+	CHECK(!preview_live_word("cam=5 alioth_cam=1 cam_photo_jpeg=0", "cam_photo_jpeg") && !preview_live_word("cam_photo_jpeg=0 cam=5 alioth_cam=1", "cam_photo_jpeg") &&
+	    !preview_live_word("", "cam_photo_jpeg") && !preview_live_word("cam=5", "cam_photo_jpeg") && !preview_live_word("cam=1 alioth_cam=1", "cam_photo_jpeg") &&
+	    !preview_live_word("cam=5 alioth_cam=10", "cam_photo_jpeg") && !preview_live_word("cam=5 alioth_cam=1 cam_photo_jpeg=2", "cam_photo_jpeg") &&
+	    !preview_live_word("cam=5 alioth_cam=1 cam_photo_jpeg=1 cam_photo_jpeg=1", "cam_photo_jpeg"), "not without it, not when turned off, not on an unclear word");
 	CHECK(iris_requested("cam=5 alioth_cam=1 cam_graph_trace=1") && iris_requested("alioth_cam=1\tcam=5"), "on by itself with the K40's rear camera");
 	CHECK(!iris_requested("cam=5 alioth_cam=1 cam_noiris=0") && !iris_requested("cam_noiris=0 cam=5 alioth_cam=1"), "the word turns it off, wherever it stands");
 	CHECK(!iris_requested("cam=5") && !iris_requested("cam=1 alioth_cam=1") && !iris_requested("cam=5 alioth_cam=10") &&

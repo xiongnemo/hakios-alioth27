@@ -342,7 +342,7 @@ camera_app_init(void)
 		video_pick_install();
 	}
 	if (capture_option_enabled("cam_video_avc")) video_avc_install();
-	if (capture_option_enabled("cam_photo_jpeg")) photo_jpeg_install();
+	if (capture_option_default("cam_photo_jpeg")) photo_jpeg_install();
 #endif
 	preview_class = objc_getClass("AVCaptureVideoPreviewLayer");
 	bounds = class_getInstanceMethod(layer, sel_registerName("setBounds:"));

@@ -30,16 +30,20 @@ static inline bool photo_trace_option(const char *args) { return capture_trace_o
 static inline bool video_trace_option(const char *args) { return capture_trace_option(args, "cam_video_trace"); }
 
 #ifdef HAKIOS_IOS27
+#include "camera_live_options.h"
+
 static bool
-capture_option_enabled(const char *key)
+capture_option_read(const char *key, bool (*asked)(const char *, const char *))
 {
 	char args[2048] = "";
 	size_t n = sizeof(args) - 1;
 	struct stat st;
-	return !sysctlbyname("kern.bootargs", args, &n, NULL, 0) && capture_trace_option(args, key) &&
+	return !sysctlbyname("kern.bootargs", args, &n, NULL, 0) && asked(args, key) &&
 	    !stat(HAKIOS_CAMERA_DEVICE, &st) && S_ISCHR(st.st_mode) &&
 	    st.st_uid == HAKIOS_CAMERA_LOAN_UID && (st.st_mode & 0777) == 0600;
 }
+static inline bool capture_option_enabled(const char *key) { return capture_option_read(key, capture_trace_option); }
+static inline bool capture_option_default(const char *key) { return capture_option_read(key, preview_live_word); }
 static inline bool photo_trace_enabled(void) { return capture_option_enabled("cam_photo_trace"); }
 static inline bool video_trace_enabled(void) { return capture_option_enabled("cam_video_trace"); }
 #endif
