@@ -152,7 +152,16 @@ video_session(id self)
 	int active = -1;
 	if (copy && hw && !copy(session, *hw, NULL, &hardware) && hardware &&
 	    CFGetTypeID(hardware) == CFBooleanGetTypeID()) active = CFBooleanGetValue(hardware);
-	say("hakios: video session encoder=%s hardware=%d\n", text[0] ? text : "unknown", active);
+	/* What the graph was built with: the codec asked for, whatever encoder answered. */
+	Ivar field = class_getInstanceVariable(object_getClass(self), "_compressionSettings");
+	CFTypeRef settings = field ? (CFTypeRef)object_getIvar(self, field) : NULL;
+	CFTypeRef codec = settings && CFGetTypeID(settings) == CFDictionaryGetTypeID() ?
+	    CFDictionaryGetValue((CFDictionaryRef)settings, CFSTR("AVVideoCodecKey")) : NULL;
+	char asked[16] = "";
+	if (codec && CFGetTypeID(codec) == CFStringGetTypeID())
+		(void)CFStringGetCString(codec, asked, sizeof(asked), kCFStringEncodingASCII);
+	say("hakios: video session asked=%s encoder=%s hardware=%d\n", asked[0] ? asked : "-",
+	    text[0] ? text : "unknown", active);
 	if (hardware) CFRelease(hardware);
 	if (name) CFRelease(name);
 	CFRelease(session);

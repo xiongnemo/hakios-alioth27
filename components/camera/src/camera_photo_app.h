@@ -178,6 +178,48 @@ video_avc_install(void)
 	say("hakios: video app avc armed=1\n");
 }
 
+/* 24B119 CameraUI: the start of a recording asks this class method for the
+ * codec: the wanted one if the movie output's list has it, else the list's
+ * first. Say what it was given and what it chose; change nothing. */
+typedef id (*video_pick_fn)(id, SEL, id, long);
+static video_pick_fn video_original_pick;
+
+static const char *
+video_codec_name(id codec, char out[24])
+{
+	return codec && CFStringGetCString((CFStringRef)codec, out, 24, kCFStringEncodingUTF8) ? out : "-";
+}
+
+static id
+video_pick(id self, SEL cmd, id available, long behavior)
+{
+	id chosen = video_original_pick(self, cmd, available, behavior);
+	char list[96] = "", name[24];
+	long count = available ? CFArrayGetCount((CFArrayRef)available) : 0;
+	for (long i = 0; i < count && i < 4; ++i) {
+		size_t used = strlen(list);
+		snprintf(list + used, sizeof(list) - used, "%s%s", i ? "," : "",
+		    video_codec_name((id)CFArrayGetValueAtIndex((CFArrayRef)available, i), name));
+	}
+	say("hakios: video app codec wanted=%ld list=%s of %ld chosen=%s\n", behavior, *list ? list : "-", count,
+	    video_codec_name(chosen, name));
+	return chosen;
+}
+
+static void
+video_pick_install(void)
+{
+	if (video_original_pick) return;
+	Method m = class_getClassMethod(objc_getClass("CAMCaptureEncodingUtilities"),
+	    sel_registerName("selectVideoCodecFromAvailableCodecs:withBehavior:"));
+	const char *abi = m ? method_getTypeEncoding(m) : NULL;
+	if (!abi || strcmp(abi, "@32@0:8@16q24") || !(video_original_pick = (video_pick_fn)method_getImplementation(m))) {
+		say("hakios: video app codec choice unavailable\n");
+		return;
+	}
+	method_setImplementation(m, (IMP)video_pick);
+}
+
 /* 24B119: CAMCaptureMovieFileOutput forwards this final notification
  * to its wrapped delegate. Observe just the outer call, once per file.
  * A completed movie can carry a warning. This says nothing about Photos. */

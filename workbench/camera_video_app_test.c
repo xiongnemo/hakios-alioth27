@@ -18,6 +18,11 @@ static CFTypeRef CFDictionaryGetValue(CFDictionaryRef d, const char *key)
 static bool CFEqual(CFTypeRef a, CFTypeRef b) { return a == b; }
 static void CFRelease(CFTypeRef info) { if (info) releases++; }
 
+typedef const struct list { long count; const void *v[6]; } *CFArrayRef;
+static long CFArrayGetCount(CFArrayRef a) { return a->count; }
+static const void *CFArrayGetValueAtIndex(CFArrayRef a, long i) { return a->v[i]; }
+#define class_getClassMethod(c, s) class_getInstanceMethod(c, s)
+
 #define HAKIOS_IOS27 1
 #define main camera_photo_test_main
 #include "camera_photo_test.c"
@@ -127,9 +132,42 @@ avc_test(void)
 	}
 }
 
+static unsigned picked;
+static id
+native_pick(id self, SEL cmd, id list, long behavior)
+{
+	CHECK(self == &controller && cmd == controller.methods[0].sel);
+	++picked;
+	return list ? (id)((CFArrayRef)list)->v[behavior] : NULL;
+}
+
+/* The codec's choice is said and not changed: every argument and the answer go through. */
+static void
+pick_test(void)
+{
+	static const struct list both = { 2, { "avc1", "hvc1" } }, many = { 6, { "a", "b", "c", "d", "e", "f" } }, none = { 0, { NULL } };
+	controller = (struct owner){ "CAMCaptureEncodingUtilities", 1, {
+		{ "selectVideoCodecFromAvailableCodecs:withBehavior:", "@32@0:8@16i24", (IMP)native_pick }
+	} };
+	Method m = controller.methods;
+	video_pick_install();
+	CHECK(m->fn == (IMP)native_pick);
+	m->abi = "@32@0:8@16q24";
+	video_pick_install();
+	video_pick_install();
+	CHECK(m->fn == (IMP)video_pick);
+	CHECK(video_pick(&controller, m->sel, (id)&both, 1) == (id)both.v[1] && picked == 1);
+	CHECK(!strcmp(line, "hakios: video app codec wanted=1 list=avc1,hvc1 of 2 chosen=hvc1\n"));
+	CHECK(video_pick(&controller, m->sel, (id)&many, 5) == (id)many.v[5]);
+	CHECK(!strcmp(line, "hakios: video app codec wanted=5 list=a,b,c,d of 6 chosen=f\n"));
+	CHECK(video_pick(&controller, m->sel, (id)&none, 0) == NULL && video_pick(&controller, m->sel, NULL, 0) == NULL);
+	CHECK(!strcmp(line, "hakios: video app codec wanted=0 list=- of 0 chosen=-\n"));
+}
+
 int main(void)
 {
 	avc_test();
+	pick_test();
 	drain_test();
 	CHECK(video_trace_option("cam_photo_trace=0 cam_video_trace=1"));
 	CHECK(!video_trace_option("cam_video_trace=1 cam_video_trace=0"));

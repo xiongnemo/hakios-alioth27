@@ -332,7 +332,10 @@ camera_app_init(void)
 	camera_capabilities_install(true);
 	camera_zoom_install();
 	if (photo_trace_enabled()) photo_app_install();
-	if (video_trace_enabled()) video_app_install();
+	if (video_trace_enabled()) {
+		video_app_install();
+		video_pick_install();
+	}
 	if (capture_option_enabled("cam_video_avc")) video_avc_install();
 	if (capture_option_enabled("cam_photo_jpeg")) photo_jpeg_install();
 #endif
