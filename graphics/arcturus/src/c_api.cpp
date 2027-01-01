@@ -1,4 +1,5 @@
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -9,6 +10,7 @@
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #include <pthread.h>
+#include <sched.h>
 #endif
 
 #include <dirent.h>
@@ -61,28 +63,55 @@ namespace {
 // Deferred recording (arcturus_engine_queue_set_deferred): what a command buffer is told to record is done by one thread
 // of the queue's own, in the order it was told, while the caller goes on -- CoreAnimation's render thread then spends
 // on a draw only the copy of its arguments, and the encoding (some 40 us a draw on the phone, 2 November) runs on
-// another core beside its next work. One thread for all of a queue's command buffers: CommandQueue's pools are not made
-// for two recorders at once, and commits stay in order. What the caller asks back waits for that buffer's work first.
+// another core beside its next work. One thread for all of a queue's command buffers, so that commits stay in order. What
+// the caller asks back waits for that buffer's work first.
+//
+// HANDS_IN (set_deferred's 2, the window server's way): a commit comes back once the kernel has the submission, as it
+// does without a recorder. The window server hands its surface to the display right after -commit, and work of another
+// queue must not reach the one ring before it. The draws were encoded meanwhile, so little is left to wait for. And a
+// buffer stays on its caller's thread until it is a long one (arcturus_engine_cb::later): the many of one or two draws
+// would pay a wake of the recorder for less work than that.
+struct DrawCopy;   // a draw's arguments, copied (with the draws below)
 class Deferrer {
 public:
-    Deferrer() : thread_([this] { run(); }) {}
-    ~Deferrer() {
-        {
-            std::lock_guard<std::mutex> g(m_);
-            quit_ = true;
-        }
-        more_.notify_all();
-        thread_.join();
-    }
+    // (longer than any frame: a recorder that is held up -- by the kernel, or by a handler that wants a lock of the
+    // caller's -- must not hold its caller for ever)
+    static constexpr int kHandInMs = 100;
+    explicit Deferrer(bool handsIn = false) : handsIn_(handsIn), thread_([this] { run(); }) {}
+    ~Deferrer();
+    bool handsIn() const { return handsIn_; }
+    // (HANDS_IN) whether the last buffer of the queue was a long one: the next is taken for one from its first draw on
+    static constexpr uint32_t kDrawsHere = 12, kLong = 32;
+    bool longOnes() const { return lastDraws_.load(std::memory_order_relaxed) >= kLong; }
+    void noteDraws(uint32_t n) { lastDraws_.store(n, std::memory_order_relaxed); }
     void post(std::shared_ptr<std::atomic<int>> pending, std::function<void()> f) {
-        reapRetired();
-        pending->fetch_add(1);
-        {
-            std::lock_guard<std::mutex> g(m_);
-            q_.push_back(Job{std::move(pending), std::move(f)});
-        }
-        more_.notify_one();
+        put(Job{std::move(pending), std::move(f), nullptr, nullptr});
     }
+    // an empty copy for a draw, and the draw: its copy goes back to the pool once it is encoded (CoreAnimation makes some
+    // 250 draws a frame, and fourteen allocations for each were half of what a posted draw cost its thread)
+    std::unique_ptr<DrawCopy> takeCopy();
+    void post(arcturus_engine_cb* cb, std::shared_ptr<std::atomic<int>> pending, std::unique_ptr<DrawCopy> draw);
+    // until the jobs posted for one command buffer are done, its commit the last of them; false: given up after kHandInMs
+    bool handIn(const std::shared_ptr<std::atomic<int>>& pending) {
+        const auto from = std::chrono::steady_clock::now();
+        const int left = pending->load() - 1;
+        for (unsigned i = 0; i < kLooks && pending->load(std::memory_order_acquire) != 0; i++) rest();
+        bool done = pending->load(std::memory_order_acquire) == 0;
+        if (!done) {
+            std::unique_lock<std::mutex> g(m_);
+            done = done_.wait_for(g, std::chrono::milliseconds(kHandInMs), [&] { return pending->load() == 0; });
+        }
+        const auto us = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - from).count());
+        std::lock_guard<std::mutex> g(m_);
+        account_.commits++;
+        account_.waitUs += us;
+        account_.longestUs = std::max(account_.longestUs, us);
+        account_.behind += uint32_t(std::max(left, 0));
+        account_.late += done ? 0 : 1;
+        return done;
+    }
+    // what the recorder did since the last time it was asked, at most every five seconds (arcturus_engine_queue_recorder_line)
+    bool line(char* out, size_t size);
     // until the jobs posted for one command buffer are done
     void drain(std::atomic<int>* pending) {
         if (pending->load() == 0 || inWorker()) return;
@@ -112,32 +141,75 @@ private:
         { std::lock_guard<std::mutex> g(retireLock()); dead.swap(retired()); }
         // (cleared here, off any worker thread: each Deferrer's own thread is joined by this one, never by itself)
     }
-    struct Job { std::shared_ptr<std::atomic<int>> pending; std::function<void()> f; };
-    void run() {
+    struct Job {
+        std::shared_ptr<std::atomic<int>> pending;
+        std::function<void()> f;
+        arcturus_engine_cb* cb;            // the draw's, with its copy: F is empty then
+        std::unique_ptr<DrawCopy> draw;
+        // (out of line: DrawCopy is not known here)
+        Job(std::shared_ptr<std::atomic<int>> p, std::function<void()> g, arcturus_engine_cb* c, std::unique_ptr<DrawCopy> d);
+        Job(Job&&);
+        Job& operator=(Job&&) = delete;
+        ~Job();
+    };
+    void put(Job j) {
+        reapRetired();
+        j.pending->fetch_add(1);
+        bool wake;
+        {
+            std::lock_guard<std::mutex> g(m_);
 #ifdef __APPLE__
-        // Match the compositor's UI QoS so deferred recording and GPU submission stay on performance cores during animation.
-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            if (handsIn_ && !pthread_equal(pthread_self(), caller_)) {
+                caller_ = pthread_self();
+                standing_ = pthread_getschedparam(caller_, &policy_, &param_) == 0;
+            }
 #endif
-        worker_ = true;
-        std::unique_lock<std::mutex> g(m_);
-        for (;;) {
-            more_.wait(g, [this] { return quit_ || !q_.empty(); });
-            if (q_.empty()) return;
-            Job j = std::move(q_.front());
-            q_.pop_front();
-            busy_ = true;
-            g.unlock();
-            j.f();
-            g.lock();
-            j.pending->fetch_sub(1);
-            busy_ = false;
-            done_.notify_all();
+            account_.draws += j.draw != nullptr;
+            q_.push_back(std::move(j));
+            queued_.store(true, std::memory_order_release);
+            wake = asleep_;
+            account_.woken += wake;
         }
+        if (wake) more_.notify_one();
     }
+    void work(Job& j);
+    // A short rest between two looks at a word another core is about to write. CoreAnimation's own work between two draws
+    // is some 20 to 60 us: a sleep and a wake for each would cost both threads more than the looking does. About a
+    // tenth of a millisecond, then the thread sleeps. Counted, not timed: reading the clock is a trap on this phone.
+    static constexpr unsigned kLooks = 4000;
+    static void rest() {
+#if defined(__aarch64__)
+        __asm__ volatile("isb" ::: "memory");
+#elif defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    void run();
     std::mutex m_;
     std::condition_variable more_, done_;
     std::deque<Job> q_;
-    bool busy_ = false, quit_ = false;
+    std::vector<std::unique_ptr<DrawCopy>> spare_;
+    static constexpr size_t kSpare = 512;
+    bool busy_ = false, quit_ = false, asleep_ = false;
+    std::atomic<uint32_t> lastDraws_{0};
+    std::atomic<bool> queued_{false};   // Q_ is not empty, or QUIT_: for the looking, without the lock
+    const bool handsIn_;
+#ifdef __APPLE__
+    // The caller's place in the scheduler, which a recorder it waits for must have too. CoreAnimation puts the window
+    // server's threads at SCHED_FIFO 54 and 55 (CA::Render::Server::set_thread_priority, 24B119), above every thread of
+    // a quality-of-service class: a recorder in the highest of those (47) would stand behind the application that opens.
+    pthread_t caller_{};
+    int policy_ = 0;
+    sched_param param_{};
+    bool standing_ = false;   // POLICY_ and PARAM_ are new: the recorder takes them before its next job
+    void stand();
+#endif
+    struct Account {
+        uint32_t commits = 0, draws = 0, woken = 0, late = 0, longestUs = 0, behind = 0, on[8] = {};
+        uint64_t waitUs = 0;
+    } account_;
+    int sched_[2] = {-1, -1};   // the recorder's own policy and priority, for the line (-1: not asked)
+    std::chrono::steady_clock::time_point told_{};   // (so the first hand-in is told at once: the log shows that it works)
     static thread_local bool worker_;
     std::thread thread_;   // last: started once the members above exist
 };
@@ -262,6 +334,10 @@ struct arcturus_engine_cb {
     uint64_t indirectOffset = 0;
     uint64_t nextSelection = 0;         // optional pass-log annotation, consumed even on a refused draw
     std::shared_ptr<Deferrer> deferrer;   // the queue's, when it records deferred
+    // ...the same for a queue that hands in, until the buffer has shown itself to be a long one (longer): all before that
+    // is recorded by the caller
+    std::shared_ptr<Deferrer> later;
+    uint32_t draws = 0;   // told on the caller's thread
     // jobs posted for this buffer and not yet done; shared so a job counting itself done keeps the counter alive even
     // if the command buffer was freed inside that job (a completion handler releasing the last reference)
     std::shared_ptr<std::atomic<int>> pending = std::make_shared<std::atomic<int>>(0);
@@ -292,6 +368,12 @@ namespace {
 // deferred recording: whether this call is to be posted rather than done here, and copies of what it names that outlive
 // the caller's (the handles are a shared_ptr each: a copy keeps the object alive whatever the caller frees meanwhile)
 bool deferring(arcturus_engine_cb* cb) { return cb->deferrer != nullptr && !Deferrer::inWorker(); }
+// one more draw told: whether this buffer goes to the recorder from here on
+void longer(arcturus_engine_cb* cb) {
+    if (Deferrer::inWorker()) return;
+    cb->draws++;
+    if (cb->later != nullptr && (cb->draws > Deferrer::kDrawsHere || cb->later->longOnes())) cb->deferrer = std::move(cb->later);
+}
 void syncAll(arcturus_engine_cb* cb) { if (cb->deferrer != nullptr) cb->deferrer->drainAll(); }
 void syncOne(arcturus_engine_cb* cb) { if (cb->deferrer != nullptr) cb->deferrer->drain(cb->pending.get()); }
 template <class H>
@@ -311,9 +393,10 @@ struct Handles {
         }
     }
     H* const* get() const { return given ? ptrs.data() : nullptr; }
+    void clear() { copies.clear(), ptrs.clear(), given = false; }
 };
 template <class T>
-std::vector<T> copyOf(const T* a, unsigned n) { return a != nullptr ? std::vector<T>(a, a + n) : std::vector<T>(); }
+void copyInto(std::vector<T>& to, const T* a, unsigned n) { if (a != nullptr) to.assign(a, a + n); else to.clear(); }
 template <class T>
 const T* ptrOf(const std::vector<T>& v, const T* original) { return original != nullptr ? v.data() : nullptr; }
 // a render pass and the textures and buffer it names (made in place: it points into itself)
@@ -323,6 +406,7 @@ struct PassCopy {
     arcturus_engine_buffer visibility;
     bool given = false;
     void take(const arcturus_engine_render_pass* p) {
+        clear();
         if (p == nullptr) return;
         given = true;
         pass = *p;
@@ -338,6 +422,14 @@ struct PassCopy {
         }
     }
     const arcturus_engine_render_pass* get() const { return given ? &pass : nullptr; }
+    void clear() {
+        if (!given) return;
+        given = false;
+        for (arcturus_engine_texture* t : {&color0, &depth, &stencil}) *t = {};
+        for (auto& t : more) t = {};
+        for (auto& t : resolve) t = {};
+        visibility = {};
+    }
 };
 // a draw done on the queue's thread is refused there: what the caller would have done with a refusal, done there
 // Deferred recording has already consumed the load action on the caller's
@@ -1503,8 +1595,15 @@ void arcturus_engine_queue_free(arcturus_engine_queue* q) {
 }
 
 void arcturus_engine_queue_set_deferred(arcturus_engine_queue* q, int on) {
-    if (on && q->deferrer == nullptr) q->deferrer = std::make_shared<Deferrer>();
+    if (on && q->deferrer != nullptr && q->deferrer->handsIn() != (on == 2)) q->deferrer.reset();
+    if (on && q->deferrer == nullptr) q->deferrer = std::make_shared<Deferrer>(on == 2);
     if (!on) q->deferrer.reset();
+}
+
+void arcturus_engine_cb_keep_here(arcturus_engine_cb* cb) { cb->later.reset(); }
+
+int arcturus_engine_queue_recorder_line(arcturus_engine_queue* q, char* out, size_t size) {
+    return q != nullptr && q->deferrer != nullptr && q->deferrer->handsIn() && q->deferrer->line(out, size) ? 1 : 0;
 }
 
 arcturus_engine_cb* arcturus_engine_cb_new(arcturus_engine_queue* q) {
@@ -1513,7 +1612,7 @@ arcturus_engine_cb* arcturus_engine_cb_new(arcturus_engine_queue* q) {
     if (q->orderBufferWrites) r->patchGpu = &q->queue->gpu();
     r->depthExtrema = q->depthExtrema;
     r->drawOptions.orderBufferWrites = q->orderBufferWrites || compilerIsamSsboEnabled();
-    r->deferrer = q->deferrer;
+    (q->deferrer != nullptr && q->deferrer->handsIn() ? r->later : r->deferrer) = q->deferrer;
     return r;
 }
 
@@ -1526,10 +1625,10 @@ void arcturus_engine_cb_free(arcturus_engine_cb* cb) {
     if (s == CommandBuffer::kCommitted || s == CommandBuffer::kScheduled) {
         cb->cb->waitUntilCompleted();
     }
-    if (Deferrer::inWorker() && cb->deferrer != nullptr) {
+    for (auto* d : {&cb->deferrer, &cb->later}) {
         // freed from inside a deferred job, on the deferrer's own thread: hand its reference to the graveyard so that
         // delete cb below cannot drop the last one here and join the worker thread to itself
-        Deferrer::retire(std::move(cb->deferrer));
+        if (Deferrer::inWorker() && *d != nullptr) Deferrer::retire(std::move(*d));
     }
     delete cb;
 }
@@ -3399,8 +3498,15 @@ void arcturus_engine_cb_set_vertex_textures(arcturus_engine_cb* cb, arcturus_eng
 }
 
 namespace {
-// a draw's arguments as the C interface takes them, copied (deferred recording)
+// a draw's arguments as the C interface takes them, copied (deferred recording). A copy is used again by a later draw
+// (Deferrer::takeCopy), so TAKE sets every member, whatever the draw before had, and CLEAR lets go of all that one held.
 struct DrawCopy {
+    // (the numbers of arcturus_engine_cb_draw3, or of arcturus_engine_cb_draw_indexed: INDEXED)
+    bool indexed = false;
+    unsigned primitive = 0, start = 0, count = 0, instances = 0, baseInstance = 0, indexType = 0;
+    uint64_t indexOffset = 0;
+    int baseVertex = 0;
+    unsigned vsCount = 0, fsCount = 0, textureCount = 0, samplerCount = 0;
     arcturus_engine_program program;
     PassCopy pass;
     std::optional<arcturus_engine_viewport> viewport;
@@ -3415,24 +3521,150 @@ struct DrawCopy {
               const struct arcturus_engine_scissor* sc, arcturus_engine_buffer* const* vsb, const uint64_t* vso, unsigned vsn,
               arcturus_engine_buffer* const* fsb, const uint64_t* fso, unsigned fsn, arcturus_engine_texture* const* fst, unsigned fstn,
               arcturus_engine_sampler* const* fss, unsigned fssn) {
+        vsCount = vsn, fsCount = fsn, textureCount = fstn, samplerCount = fssn;
         program = *p;
         pass.take(rp);
+        viewport.reset();
+        scissor.reset();
         if (v != nullptr) viewport = *v;
         if (sc != nullptr) scissor = *sc;
         vs.take(vsb, vsn);
         fs.take(fsb, fsn);
-        vsOffsets = copyOf(vso, vsn);
-        fsOffsets = copyOf(fso, fsn);
+        copyInto(vsOffsets, vso, vsn);
+        copyInto(fsOffsets, fso, fsn);
         vsOffsetsGiven = vso;
         fsOffsetsGiven = fso;
         fsTextures.take(fst, fstn);
         fsSamplers.take(fss, fssn);
     }
+    void clear() {
+        program = arcturus_engine_program{};
+        pass.clear();
+        vs.clear();
+        fs.clear();
+        fsTextures.clear();
+        fsSamplers.clear();
+        index.buffer.reset();
+    }
+    void encode(arcturus_engine_cb* cb);
     const arcturus_engine_viewport* vp() const { return viewport ? &*viewport : nullptr; }
     const arcturus_engine_scissor* sc() const { return scissor ? &*scissor : nullptr; }
     const uint64_t* vso() const { return ptrOf(vsOffsets, vsOffsetsGiven); }
     const uint64_t* fso() const { return ptrOf(fsOffsets, fsOffsetsGiven); }
 };
+
+void DrawCopy::encode(arcturus_engine_cb* cb) {
+    refusedThere(cb, pass.get(),
+                 indexed ? arcturus_engine_cb_draw_indexed(cb, &program, pass.get(), vp(), sc(), primitive, count, indexType, &index, indexOffset, instances,
+                                                           baseVertex, baseInstance, vs.get(), vso(), vsCount, fs.get(), fso(), fsCount, fsTextures.get(),
+                                                           textureCount, fsSamplers.get(), samplerCount)
+                         : arcturus_engine_cb_draw3(cb, &program, pass.get(), vp(), sc(), primitive, start, count, instances, baseInstance, vs.get(), vso(),
+                                                    vsCount, fs.get(), fso(), fsCount, fsTextures.get(), textureCount, fsSamplers.get(), samplerCount));
+}
+
+Deferrer::Job::Job(std::shared_ptr<std::atomic<int>> p, std::function<void()> g, arcturus_engine_cb* c, std::unique_ptr<DrawCopy> d)
+    : pending(std::move(p)), f(std::move(g)), cb(c), draw(std::move(d)) {}
+Deferrer::Job::Job(Job&&) = default;
+Deferrer::Job::~Job() = default;
+
+Deferrer::~Deferrer() {
+    {
+        std::lock_guard<std::mutex> g(m_);
+        quit_ = true;
+        queued_.store(true);
+    }
+    more_.notify_all();
+    thread_.join();
+}
+
+std::unique_ptr<DrawCopy> Deferrer::takeCopy() {
+    {
+        std::lock_guard<std::mutex> g(m_);
+        if (!spare_.empty()) {
+            auto c = std::move(spare_.back());
+            spare_.pop_back();
+            return c;
+        }
+    }
+    return std::make_unique<DrawCopy>();
+}
+
+void Deferrer::post(arcturus_engine_cb* cb, std::shared_ptr<std::atomic<int>> pending, std::unique_ptr<DrawCopy> draw) {
+    put(Job{std::move(pending), {}, cb, std::move(draw)});
+}
+
+void Deferrer::work(Job& j) {
+    if (j.draw == nullptr) return j.f();
+    j.draw->encode(j.cb);
+    j.draw->clear();   // (what the copy held is let go before the buffer's work counts as done)
+}
+
+void Deferrer::run() {
+#ifdef __APPLE__
+    // Match the compositor's UI QoS so deferred recording and GPU submission stay on performance cores during animation.
+    // (one that hands in takes its caller's place instead: stand)
+    if (!handsIn_) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    pthread_setname_np("arcturus recorder");
+#endif
+    worker_ = true;
+    std::unique_lock<std::mutex> g(m_);
+    for (;;) {
+        if (q_.empty() && !quit_ && handsIn_) {
+            g.unlock();
+            for (unsigned i = 0; i < kLooks && !queued_.load(std::memory_order_acquire); i++) rest();
+            g.lock();
+        }
+        asleep_ = true;
+        more_.wait(g, [this] { return quit_ || !q_.empty(); });
+        asleep_ = false;
+        if (q_.empty()) return;
+#ifdef __APPLE__
+        if (standing_) stand();
+#endif
+        Job j = std::move(q_.front());
+        q_.pop_front();
+        if (q_.empty() && !quit_) queued_.store(false, std::memory_order_relaxed);
+        busy_ = true;
+        g.unlock();
+        unsigned cpu = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+        uint64_t tpidr;
+        __asm__ volatile("mrs %0, TPIDR_EL0" : "=r"(tpidr));   // (the processor's number: set_thread_registers, cswitch.s)
+        cpu = unsigned(tpidr & 7);
+#endif
+        work(j);
+        g.lock();
+        account_.on[cpu]++;
+        if (j.draw != nullptr && spare_.size() < kSpare) spare_.push_back(std::move(j.draw));
+        j.pending->fetch_sub(1);
+        busy_ = false;
+        done_.notify_all();
+    }
+}
+
+#ifdef __APPLE__
+// (under M_, on the recorder)
+void Deferrer::stand() {
+    standing_ = false;
+    if (policy_ == SCHED_FIFO || policy_ == SCHED_RR) pthread_setschedparam(pthread_self(), policy_, &param_);
+    else pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    sched_param now{};
+    if (pthread_getschedparam(pthread_self(), &sched_[0], &now) == 0) sched_[1] = now.sched_priority;
+}
+#endif
+
+bool Deferrer::line(char* out, size_t size) {
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> g(m_);
+    if (now - told_ < std::chrono::seconds(5) || account_.commits == 0) return false;
+    told_ = now;
+    const Account a = account_;
+    account_ = Account{};
+    snprintf(out, size, "recorder: commits=%u draws=%u behind=%u wait_us=%u/%u late=%u woken=%u on=%u,%u,%u,%u,%u,%u,%u,%u sched=%d/%d!", a.commits,
+             a.draws, a.behind / a.commits, unsigned(a.waitUs / a.commits), a.longestUs, a.late, a.woken, a.on[0], a.on[1], a.on[2], a.on[3], a.on[4],
+             a.on[5], a.on[6], a.on[7], sched_[0], sched_[1]);
+    return true;
+}
 }  // namespace
 
 int arcturus_engine_cb_draw_patches(arcturus_engine_cb* cb, arcturus_engine_program* p, const arcturus_engine_render_pass* pass,
@@ -3620,15 +3852,9 @@ int arcturus_engine_cb_draw2(arcturus_engine_cb* cb, arcturus_engine_program* p,
                           const uint64_t* vsOffsets, unsigned vsCount, arcturus_engine_buffer* const* fsBuffers, const uint64_t* fsOffsets, unsigned fsCount,
                           arcturus_engine_texture* const* fsTextures, unsigned fsTextureCount, arcturus_engine_sampler* const* fsSamplers,
                           unsigned fsSamplerCount) {
-    if (deferring(cb)) {
-        auto c = std::make_shared<DrawCopy>();
-        c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
-        cb->deferrer->post(cb->pending, [=] {
-            refusedThere(cb, c->pass.get(), arcturus_engine_cb_draw2(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
-                                                   c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(), fsTextureCount,
-                                                   c->fsSamplers.get(), fsSamplerCount));
-        });
-        return 0;
+    if (deferring(cb) || cb->later != nullptr) {
+        return arcturus_engine_cb_draw3(cb, p, pass, viewport, scissor, primitive, vertexStart, vertexCount, instanceCount, 0, vsBuffers, vsOffsets, vsCount,
+                                        fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
     }
     return drawCommon(cb, p, pass, viewport, scissor, primitive, vertexStart, vertexCount, instanceCount, nullptr, 0, 0, 0, 0, vsBuffers, vsOffsets, vsCount,
                       fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount, nullptr);
@@ -3640,14 +3866,13 @@ int arcturus_engine_cb_draw3(arcturus_engine_cb* cb, arcturus_engine_program* p,
                           const uint64_t* vsOffsets, unsigned vsCount, arcturus_engine_buffer* const* fsBuffers, const uint64_t* fsOffsets, unsigned fsCount,
                           arcturus_engine_texture* const* fsTextures, unsigned fsTextureCount, arcturus_engine_sampler* const* fsSamplers,
                           unsigned fsSamplerCount) {
+    longer(cb);
     if (deferring(cb)) {
-        auto c = std::make_shared<DrawCopy>();
+        auto c = cb->deferrer->takeCopy();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
-        cb->deferrer->post(cb->pending, [=] {
-            refusedThere(cb, c->pass.get(), arcturus_engine_cb_draw3(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
-                                                   baseInstance, c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(),
-                                                   fsTextureCount, c->fsSamplers.get(), fsSamplerCount));
-        });
+        c->indexed = false;
+        c->primitive = primitive, c->start = vertexStart, c->count = vertexCount, c->instances = instanceCount, c->baseInstance = baseInstance;
+        cb->deferrer->post(cb, cb->pending, std::move(c));
         return 0;
     }
     return drawCommon(cb, p, pass, viewport, scissor, primitive, vertexStart, vertexCount, instanceCount, nullptr, 0, 0, 0, baseInstance, vsBuffers, vsOffsets,
@@ -3660,6 +3885,7 @@ int arcturus_engine_cb_draw_indexed(arcturus_engine_cb* cb, arcturus_engine_prog
                                  int baseVertex, unsigned baseInstance, arcturus_engine_buffer* const* vsBuffers, const uint64_t* vsOffsets, unsigned vsCount,
                                  arcturus_engine_buffer* const* fsBuffers, const uint64_t* fsOffsets, unsigned fsCount, arcturus_engine_texture* const* fsTextures,
                                  unsigned fsTextureCount, arcturus_engine_sampler* const* fsSamplers, unsigned fsSamplerCount) {
+    longer(cb);
     if (deferring(cb) && indexBuffer == nullptr) {
         // (refused on the recording thread, in its place among the jobs: here it would write the command buffer's error
         // while that thread records into the same buffer)
@@ -3668,15 +3894,13 @@ int arcturus_engine_cb_draw_indexed(arcturus_engine_cb* cb, arcturus_engine_prog
         return -1;
     }
     if (deferring(cb)) {
-        auto c = std::make_shared<DrawCopy>();
+        auto c = cb->deferrer->takeCopy();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
+        c->indexed = true;
         c->index = *indexBuffer;
-        cb->deferrer->post(cb->pending, [=] {
-            refusedThere(cb, c->pass.get(), arcturus_engine_cb_draw_indexed(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, indexCount, indexType, &c->index,
-                                                          indexOffset, instanceCount, baseVertex, baseInstance, c->vs.get(), c->vso(), vsCount,
-                                                          c->fs.get(), c->fso(), fsCount, c->fsTextures.get(), fsTextureCount, c->fsSamplers.get(),
-                                                          fsSamplerCount));
-        });
+        c->primitive = primitive, c->start = 0, c->count = indexCount, c->instances = instanceCount, c->baseInstance = baseInstance;
+        c->indexType = indexType, c->indexOffset = indexOffset, c->baseVertex = baseVertex;
+        cb->deferrer->post(cb, cb->pending, std::move(c));
         return 0;
     }
     if (indexBuffer == nullptr) {
@@ -3730,7 +3954,16 @@ void arcturus_engine_cb_fail(arcturus_engine_cb* cb, const char* why) {
 }
 
 void arcturus_engine_cb_commit(arcturus_engine_cb* cb, void (*callback)(arcturus_engine_cb*, void*), void* context) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { arcturus_engine_cb_commit(cb, callback, context); });
+    if (cb->later != nullptr) cb->later->noteDraws(cb->draws);
+    if (deferring(cb)) {
+        // (CB may be gone once its commit has run: its completion frees it)
+        const auto recorder = cb->deferrer;
+        const auto pending = cb->pending;
+        recorder->noteDraws(cb->draws);
+        recorder->post(pending, [cb, callback, context] { arcturus_engine_cb_commit(cb, callback, context); });
+        if (recorder->handsIn()) recorder->handIn(pending);
+        return;
+    }
     cb->cb->beginSubmitCost();
     // The encoded work retains all tessellation allocations through completion.
     cb->patchMemory.reset();
