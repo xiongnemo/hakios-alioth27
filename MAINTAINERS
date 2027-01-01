@@ -601,10 +601,13 @@ F:	drivers/board/venus_encode.h
 F:	drivers/board/venus_service.h
 F:	drivers/iokit/BoardVideo.cpp
 F:	include/board/video.h
+F:	components/camera/src/video_unit.h
+F:	components/camera/src/video_check.c
 F:	tools/venus-stream.py
 T:	workbench/venus_hfi_test.c
 T:	workbench/venus_driver_test.c
 T:	workbench/venus_service_test.c
+T:	workbench/video_unit_test.c
 T:	workbench/tools_test.py
 K:	venus; venus=, venus_step=
 
