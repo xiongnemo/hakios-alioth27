@@ -244,6 +244,9 @@ TEST(apple3_options_default_to_every_valid_client_on_alioth) {
     CHECK(!hm_apple3_requested(0x06030500u, "SystemCheck", "metal_apple3=SystemCheck"));
     CHECK(!hm_apple3_requested(0x06050002u, nullptr, "metal_apple3=SystemCheck"));
     CHECK(!hm_apple3_requested(0x06050002u, "1", "metal_apple3=1"));
+    CHECK(hm_isam_requested(0x06050002u, "SystemCheck", "") && hm_isam_requested(0x06050002u, "backboardd", "metal_isam_ssbo=1"));
+    CHECK(!hm_isam_requested(0x06050002u, "SystemCheck", "metal_isam_ssbo=0") && !hm_isam_requested(0x06030500u, "SystemCheck", ""));
+    CHECK(hm_isam_requested(0x06050002u, "SystemCheck", "metal_isam_ssbo=SystemCheck") && !hm_isam_requested(0x06050002u, "ArcFetch", "metal_isam_ssbo=SystemCheck"));
     CHECK(!on(nullptr));
     CHECK(on(""));
     CHECK(on("other_metal_apple3=SystemCheck"));

@@ -146,7 +146,7 @@ empty or repeated key disables that option.
 
 | Option | Operation and cost |
 |---|---|
-| `metal_isam_ssbo` | Off. A650 only. Set to 1 or a process name for ir3 texture-cache loads of direct read-only device arguments. This changes the shader cache generation. |
+| `metal_isam_ssbo` | On for the A650. Direct read-only device arguments are loaded through the texture cache. Set to 0 to keep LDIB, or to a process name for that client alone. This changes the shader cache generation. |
 | `metal_apple3` | Selected Apple3 features including patch draws, depth resolves and 16 KiB of memory per threadgroup. Draws that write device buffers use sysmem. Explicit stage barriers and encoder boundaries preserve ordering. |
 | `metal_archive` | Private binary archives on request. A strict miss fails pipeline creation. |
 | `metal_icb_gpu` | GPU-encoded indirect commands and GPU-selected ranges. Each range selection adds a compute dispatch. The [compute and render options](#indirect-command-buffers-on-alioth) still apply. |
@@ -1210,7 +1210,7 @@ the sysmem prediction. Check the pass count, stamps and full records before draw
 
 ### Read-only device buffers on A650
 
-With `metal_isam_ssbo=1`, AIR may mark 16- and 32-bit device loads reorderable when the parameter explicitly permits only reads.
+Unless `metal_isam_ssbo=0`, AIR may mark 16- and 32-bit device loads reorderable when the parameter explicitly permits only reads.
 A device writer anywhere in the stage, ambiguous or computed bindings, ordered or volatile accesses, fetch and oversized tables keep the original path.
 Byte loads stay on LDIB. The subword lowering reads a word and selects a half, so both widths use the same R32_UINT descriptor.
 The IBO and each extra slot assigned by ir3 share the 64-byte aligned base, starting texel and count of complete words.

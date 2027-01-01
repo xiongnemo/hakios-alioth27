@@ -309,6 +309,14 @@ hm_apple3_requested(uint32_t chip, const char *name, const char *args)
 	return hm_metal_option(chip, name, args, "metal_apple3");
 }
 
+/* metal_isam_ssbo: read-only device buffers read through the texture cache (the phone, 1 January 2027: 1.1 times a texture's
+ * cost where it was 4.0, every number right). */
+static inline bool
+hm_isam_requested(uint32_t chip, const char *name, const char *args)
+{
+	return hm_metal_option(chip, name, args, "metal_isam_ssbo");
+}
+
 static inline bool
 hm_xr_round_requested(uint32_t chip, const char *name, const char *args)
 {

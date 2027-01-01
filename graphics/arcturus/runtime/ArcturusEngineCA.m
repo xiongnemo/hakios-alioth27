@@ -4792,7 +4792,7 @@ hm_device_policy(uint32_t chip)
 			if (hm_archive) hm_print("metal-archive: enabled for %s\n", name);
 			hm_apple3 = hm_apple3_requested(chip, name, args);
 			arcturus_engine_compiler_apple3(hm_apple3);
-			hm_isam_ssbo = hm_metal_opt_in(chip, name, args, "metal_isam_ssbo");
+			hm_isam_ssbo = hm_isam_requested(chip, name, args);
 			arcturus_engine_compiler_isam_ssbo(hm_isam_ssbo);
 			if (hm_apple3) hm_patch_setters = hm_install_patch_setters();
 			if (hm_apple3_shared_bytes(hm_apple3) &&
